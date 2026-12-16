@@ -50,6 +50,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+mod carry;
 mod external;
 mod host_rules;
 mod typed;
@@ -57,7 +58,7 @@ mod typed;
 #[cfg(test)]
 mod rules_tests;
 
-pub use typed::{TypedStats, scan_typed};
+pub use typed::{TypedOptions, TypedStats, scan_typed, scan_typed_with_options, typed_target_directory};
 
 /// Arguments for the internal closure scan or a bounded external workspace scan.
 #[derive(clap::Args, Debug, Default)]
@@ -83,6 +84,9 @@ pub struct Args {
     /// Skip the typed pass: run the lexical pre-pass alone (fast, but not a determinism check).
     #[arg(long)]
     pub lexical_only: bool,
+    /// Ignore the typed-pass carry cache and run `cargo rustc` for every target.
+    #[arg(long)]
+    pub no_carry: bool,
 }
 
 /// The lockstep-closure list, relative to the workspace root.
@@ -696,7 +700,12 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
         let closure = load_closure(root)?;
         let mut report = scan_closure(root, &closure)?;
         if !args.lexical_only {
-            scan_typed(root, &closure, &mut report)?;
+            let env_no_carry = std::env::var_os("REGIA_DET_SCAN_NO_CARRY").is_some_and(|v| v == "1");
+            let opts = TypedOptions {
+                carry: !args.no_carry && !env_no_carry,
+                ..TypedOptions::default()
+            };
+            scan_typed_with_options(root, &closure, &mut report, &opts)?;
         }
         report
     };
@@ -743,6 +752,9 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
                 report.typed.bodies,
                 if report.typed.bodies == 1 { "y" } else { "ies" },
             );
+            if report.typed.carried_targets > 0 {
+                print!(" ({} carried)", report.typed.carried_targets);
+            }
         }
         println!();
     }
@@ -1439,7 +1451,7 @@ fn allow_for(line: &str, above: Option<&str>, rule: &str) -> Allow {
     Allow::None
 }
 
-/// The closure's line matcher: a forbidden method called as `x.m(`, `f32::m(`, `f64::m(` (and `Float::m(`,
+/// A partner game's matcher: a forbidden method called as `x.m(`, `f32::m(`, `f64::m(` (and `Float::m(`,
 /// `<f32 as Float>::m(`). The path forms also match a function used as a value (`.map(f32::sin)`,
 /// `fold(0.0, f32::max)`; review row F3). An [`ORDER_METHODS`] name in method or `>::` form needs a
 /// float hint on the line, and its argument-less `.m()` form (`Iterator::max`) never matches.
@@ -2273,9 +2285,10 @@ mod tests {
         );
     }
 
-    /// Every forbidden method in every call form is caught; module functions, `libm` calls,
-    /// declarations and test modules are not. `powi` is forbidden (ADR-8012 A-4), and a trailing
-    /// comment does not hide the live call before it.
+    /// A partner game's source-scan test, ported (adapt): every forbidden method in every call form is caught;
+    /// module functions, `libm` calls, declarations and test modules are not. Two of a partner game's
+    /// assertions changed with the named issues in the header: `powi` is now forbidden (ADR-8012 A-4),
+    /// and a trailing comment no longer hides the live call before it.
     #[test]
     fn non_test_sources_use_math_module_for_transcendentals() {
         for method in FORBIDDEN_METHODS {
@@ -2313,7 +2326,7 @@ mod tests {
         );
         assert_eq!(forbidden_method("x.tanh()"), Some("tanh"), "not read as `tan`");
 
-        // Only the comment is blanked: a trailing `//` does not hide the live call before it.
+        // Adapted: a partner game skipped a line with any `//`; now only the comment is blanked.
         let lines = live_lines("x.cos(); // stay on std\nlet y = x.tan();\n");
         assert_eq!(lines.len(), 2);
         assert!(forbidden_method(&lines[0].1).is_some());

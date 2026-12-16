@@ -54,13 +54,14 @@ fn instance_json(registry: &ViewportInstances, id: u64) -> Value {
         return Value::Null;
     };
     let view = &record.instance;
-    let show = view.layout.show;
+    let active_display = view.layout.active_display();
+    let show = active_display.show;
     json!({
         "id": id,
         "live": registry.is_live(id),
         "frame": record.frame,
         "camera": camera_json(&view.camera),
-        "quality": view.layout.quality.name(),
+        "quality": active_display.quality.name(),
         "layout": view.layout.layout_name(),
         "near": view.camera.near,
         "far": view.camera.far,
@@ -223,7 +224,7 @@ impl InstanceEdits {
             }
         }
         if let Some(quality) = self.quality {
-            view.layout.quality = quality;
+            view.layout.active_display_mut().quality = quality;
         }
         if let Some(name) = &self.layout {
             view.layout.set_layout_name(name);
@@ -233,7 +234,7 @@ impl InstanceEdits {
             view.camera.far = far.unwrap_or(view.camera.far);
         }
         for (name, value) in &self.flags {
-            let show = &mut view.layout.show;
+            let show = &mut view.layout.active_display_mut().show;
             let slot = match *name {
                 "grid" => {
                     show.grid = *value;
@@ -345,15 +346,15 @@ fn capture_viewport_instance(world: &mut World, params: &Value) -> Result<Value,
         })?,
         None => ViewKind::Perspective,
     };
+    let pane = view.layout.pane_index_for_kind(kind);
     if let Some(name) = str_param(params, "quality") {
-        view.layout.quality = ViewportQuality::from_name(name)
+        view.layout.display_mut(pane).quality = ViewportQuality::from_name(name)
             .ok_or_else(|| RpcError::invalid_params(format!("unknown quality `{name}`")))?;
     }
     if let Some(game_view) = params.get("game_view").and_then(Value::as_bool) {
         view.layout.game_view = game_view;
     }
     let device = crate::agent_ext::viewport_device(world)?;
-    let pane = view.layout.panes.iter().position(|p| p.kind == kind).unwrap_or(0);
     let (kind, camera) = view.pane_camera(pane);
     let request = crate::render::PaneRequest {
         pane,

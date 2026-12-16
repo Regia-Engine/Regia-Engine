@@ -15,6 +15,11 @@
 //! - [`layout`]: canvas-local comment frames and ordered wire points with host-owned wire keys.
 //! - [`overlay`]: a [`layout`] on a snarl canvas: recorded pins, frames painted behind the
 //!   nodes, wires drawn through their points, and the grips that edit them.
+//! - [`connect_feedback`]: live connect feedback while a wire is dragged (valid pins ringed, a
+//!   refusing pin's reason by the pointer) and the pin modifiers: Alt + click breaks a pin's
+//!   wires, a Command drag picks wires up to move them.
+//! - [`wire_gestures`]: the wire-editing gestures every graph canvas shares: the Alt cut stroke,
+//!   the node-onto-wire splice and the Command wire-end relink, with their pointer state.
 //! - [`snarl`]: the node canvas crate the kit draws on, so an extension builds a graph editor
 //!   with the editor's own copy.
 //!
@@ -33,6 +38,10 @@ pub mod search;
 pub mod layout;
 pub mod overlay;
 
+pub mod connect_feedback;
+
+pub mod wire_gestures;
+
 pub use egui_snarl as snarl;
 
 #[cfg(test)]
@@ -40,3 +49,8 @@ mod tests;
 
 pub(crate) mod clipboard;
 pub(crate) mod tabs;
+
+pub(crate) mod authoring;
+
+/// Layered node placement with stable ordering and pinned-node preservation.
+pub mod arrange;

@@ -77,7 +77,7 @@ File paths in requests are confined (ADR-1816). No method, under any rule, reach
   parent is checked with symlinks resolved. Used by `render.out_start` `out`, `render.out_job`'s paths, `abilities.validate`,
   `abilities.add_attributes`, `content.set_source`, every `out_dir`, `editor.save_level`, `editor.set_reference`,
   `editor.view_asset`, `editor.thumbnails`, `editor.spawn_gltf_hierarchy`, `editor.collision_layer`,
-  `editor.play_sound`, `editor.model_report`, `editor.model_extensions`, `editor.theme_panel_open`/`_save`, the animation editor's paths,
+  `editor.play_sound`, `editor.model_report`, `editor.model_extensions`, `editor.model_nodes`, `editor.model_pick`, `editor.model_preview`, `editor.theme_panel_open`/`_save`, the animation editor's paths,
   `editor.bake_set`/`bake_gi` `out`, `editor.procgen_capture` `out`, and `photo.capture` `directory` (also under the
   session pictures folder; ADR-8795). `demo.inspect`, `demo.seek_plan` and
   `replay.load` read under the same roots; `replay.load` also under `replay_roots` and the host's `ReplayRoots`.

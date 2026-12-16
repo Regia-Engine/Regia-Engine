@@ -52,7 +52,10 @@ as `"80ms"`, easings as written). With `type`, `types` holds the authored defini
 root first, and `resolved` is `{ type, chain, state, size, props }`: the look the resolver gives a node of that
 type in that state (background, border, radius, text color, focus ring, opacity, height, padding_x, `padding`
 as `{ left, top, right, bottom }`, `min_width`, `min_height`, `max_width`, `max_height`, translate, scale, ...),
-computed by the same resolver the live UI uses.
+computed by the same resolver the live UI uses. `elevation` is the type's elevation step and `elevation_shadow` the
+drop shadow that step draws under the node, `{ color, blur, offset: [x, y] }` in UI px (the `elevation.<step>.y`,
+`.blur` and `.alpha` tokens, tinted by `elevation.color`), or null when the step draws none. An explicit `Shadow`
+component on a node replaces it.
 
 ### `ui.theme_set`
 

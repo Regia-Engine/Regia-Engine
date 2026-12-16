@@ -44,7 +44,7 @@ The call takes tens of milliseconds on a 4K map. Do not call it every frame.
 ## How to use it
 
 - **After sculpting**, `save.clamped_samples > 0` means the brush went above the top or below the
-  bottom of the heightfield's range. The saved map (and DO27's simulation) will be flat there.
+  bottom of the heightfield's range. The saved map (and a partner game's simulation) will be flat there.
   Lower the edit, or widen the map's height scale.
 - **When you see a crack** in a screenshot, call `terrain.parity` with `eye` set to the camera
   position from that shot. `lod.worst_at` points at the worst edge. If `lod.crack_free` is true,
@@ -52,7 +52,7 @@ The call takes tens of milliseconds on a 4K map. Do not call it every frame.
 - **Collision**: build the physics collider with `TerrainMap::collision_heightfield` (Rust). A
   collider filled from the map's own height array is mirrored about the X = Z diagonal.
   `collision.max_bilinear_delta_m` is the remaining difference between physics and a bilinear
-  simulation such as DO27's sampler.
+  simulation such as a partner game's sampler.
 
 ## Errors
 

@@ -5,7 +5,7 @@
 //! triangles, and a shoreline water plane.
 //!
 //! Specification: `docs/specs/26-terrain-vfx-highend.md` §§ 1–2 (terrain rows) and
-//! `docs/specs/25-sim-bridge-and-do27.md` § 4 (Terrain row). Layer files are format v4
+//! `docs/specs/25-sim-bridge.md` § 4 (Terrain row). Layer files are format v4
 //! (`docs/formats/terrain.md`); algorithm sources are listed in `docs/provenance.md`.
 //!
 //! # Sim / render agreement
@@ -43,8 +43,8 @@ pub mod brush;
 pub mod cdlod;
 pub mod collision;
 pub mod deform;
-pub mod do27_gap;
 pub mod edit;
+pub mod gap_shot;
 pub mod generate;
 pub mod gpu;
 pub mod grass;
@@ -87,13 +87,13 @@ pub use collision::{CollisionChunk, CollisionHeightfield, SaveDrift};
 pub use deform::{
     Crater, DirtyRect, MAX_SCORCH_MARKS, ScorchList, ScorchMark, apply_crater, crater_dirty_rect,
 };
-pub use do27_gap::{GapShot, GapSun, render_gap_shot};
 pub use edit::{
     EDIT_CELL_SIZE, HeightPatchUndo, MAX_COOK_TILE_SIZE, RecookError, STROKE_LOG_CAP, StrokeUndo,
     TerrainBrushPreview, TerrainEditError, TerrainEdits, TerrainPaint, TerrainStrokeLog, apply_height_patch,
     apply_stroke, brush_outline, cook_all_tiles, cook_heightfield_tile, raycast as raycast_terrain,
     recook_tiles,
 };
+pub use gap_shot::{GapShot, GapSun, render_gap_shot};
 pub use generate::{ErosionParams, droplet_erode, ridged_fbm, synthetic_mountains, thermal_erode};
 // The terrain's anisotropic tap path per adapter (ADR-3957).
 pub use gpu::{
@@ -143,7 +143,7 @@ pub use runtime_patch::{
     MAX_QUEUED_PATCH_SAMPLES, PatchFrameStats, PatchQueueState, PatchTarget, TerrainHeightPatches,
     TerrainHeightsChanged, apply_terrain_height_patches,
 };
-// The DO27 contract's millimetre edits over the patch queue (spec 25 § 7.4, ADR-7585).
+// The partner contract's millimetre edits over the patch queue (spec 25 § 7.4, ADR-7585).
 pub use runtime_patch::{
     HeightEdit, HeightEditError, MAX_EDIT_SIDE, MAX_EDITS_PER_FRAME, TerrainHeightEdits,
 };
@@ -210,9 +210,8 @@ pub use scatter::{
 // The stored placement origin of a `.scatter.ron` set (v3, ADR-10530).
 pub use scatter::{SCATTER_SET_V2_VERSION, ScatterPlacementOrigin};
 pub use sim::{
-    AgreementFlag, CLIFF_DELTA_M, DO27_PACKAGE_BUDGET_BYTES, DO27_SIM_RESOLUTION, DO27_VISUAL_RESOLUTION,
-    DO27_WORLD_WIDTH_M, DRIVEABLE_DELTA_M, DRIVEABLE_SLOPE_RAD, GpuBudget, SimGround, agreement_flag,
-    do27_gpu_budgets, visual_sim_delta,
+    AgreementFlag, CLIFF_DELTA_M, DRIVEABLE_DELTA_M, DRIVEABLE_SLOPE_RAD, GpuBudget, SimGround,
+    agreement_flag, partner_gpu_budgets, visual_sim_delta,
 };
 pub use stream::{
     CookedHeightfieldTile, CookedTiledHeightfield, DEFAULT_TILE_SIZE, MemoryTileSource, PakTileSource,
@@ -234,6 +233,7 @@ pub use water_body::{
     WaterObstacle, WaterPlugin, WaterRenderer, WaterRendererWarm, WaterSettings, WaterShape, WaterState,
     WaterTier, triangulate_outline, validate_outline,
 };
+pub use water_body::{LAVA_CYCLE_SECS, LavaLook};
 // Ground variation and late-winter surfaces (ADR-1408).
 pub mod ground_look;
 pub use ground_look::{
@@ -244,7 +244,8 @@ pub mod far_layers;
 // Terrain debug views switchable on a running draw (ADR-1447).
 pub mod debug_view;
 pub use debug_view::{
-    TERRAIN_DEBUG_VIEWS, TerrainDebugView, TerrainDebugViewControl, TerrainDebugViewHandle,
+    TERRAIN_COST_VIEWS, TERRAIN_DEBUG_VIEWS, TerrainDebugView, TerrainDebugViewControl,
+    TerrainDebugViewHandle,
 };
 // Far-field splat reconstruction (CPU mirror of the shader's math, ADR-1456).
 pub mod far_splat;
@@ -626,7 +627,7 @@ impl Plugin for TerrainPlugin {
 
 /// Top levels of the cooked layer arrays a preset leaves out
 /// ([`TerrainSharedDraw::set_layer_mip_skip`]): one on the Steam Deck and mobile (a quarter
-/// of the layer memory; DO27's 2 K layers sample at 1 K there), none on desktop.
+/// of the layer memory; a partner game's 2 K layers sample at 1 K there), none on desktop.
 #[must_use]
 pub fn layer_mip_skip_for(preset: regia_render::RenderProfilePreset) -> u32 {
     use regia_render::RenderProfilePreset as P;
@@ -729,7 +730,7 @@ pub use edit_layers::{
 pub mod overview;
 pub mod source;
 
-// Heightfield operators: noise, domain warp, terraces, craters, flattened pads (DO27 absorb C-18, ADR-8465).
+// Heightfield operators: noise, domain warp, terraces, craters, flattened pads (partner absorb C-18, ADR-8465).
 pub mod ops;
 // Cooked photoreal terrain: exact heights, holes and a pak-backed material in the cooked map (ADR-8024).
 pub mod cooked_terrain;
@@ -769,4 +770,17 @@ pub mod tile_atlas;
 pub use tile_atlas::{
     PackedTileAtlas, TerrainTileAtlasHandle, TileAtlas, TileAtlasError, TileAtlasHit, TileAtlasReport,
     TileRect,
+};
+// Water bodies shaped by an imported triangle mesh (ADR-14610).
+pub use water_body::{MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, WaterMeshVertex};
+// Canonical section cells of streamed mesh-layer chunks (ADR-14800).
+pub use mesh_layer::{LayerChunkCells, layer_chunk_cells};
+// Terrain region mask and erosion sculpt brushes (ADR-14465).
+pub use brush::{RegionMask, RegionMaskUndo, TerrainRegionMask};
+pub use edit::apply_stroke_masked;
+// Bake reports and a pre-run memory estimate (spec 62 § 5.2, ADR-15252).
+pub mod bake_report;
+pub use bake_report::{
+    BakeError, BakePlan, BakeReport, BakeStep, BakeStepReport, BakeTotals, BakeWarning, PlatformClass, bake,
+    estimate_peak_bytes,
 };

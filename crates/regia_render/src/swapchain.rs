@@ -23,6 +23,9 @@
 //! - **Mailbox** ([`PresentPolicy::Mailbox`], ADR-10907) is `Mailbox` on every backend that lists
 //!   it, DX12 included (a flip-model swapchain presenting with sync interval 0 and no tearing
 //!   flag), else FIFO: no tearing and no wait for the display. It never takes `Immediate`.
+//! - **Strict FIFO** ([`PresentPolicy::Fifo`], ADR-14603) is `Fifo` on every backend, whatever the
+//!   window's present mode: `AutoVsync` would resolve to `FifoRelaxed` where the surface lists it,
+//!   which tears a late frame. FIFO is required of every surface, so there is no fallback.
 //! - **Alpha** is `Opaque` when the surface lists it: a game window never blends with the desktop.
 //! - **Frame latency** is [`FRAME_LATENCY`] on every backend (DXGI `SetMaximumFrameLatency`, the
 //!   Vulkan swapchain image count). [`FRAME_LATENCY_ENV`] overrides it for an A/B run of one
@@ -214,7 +217,8 @@ pub fn plan_swapchain(caps: &wgpu::SurfaceCapabilities, request: &SwapchainReque
 ///
 /// [`PresentPolicy::Vsync`] keeps the window's mapping (`Vsync` → `AutoVsync`, `VsyncRelaxed` →
 /// `FifoRelaxed` when listed, `Immediate` → `AutoNoVsync`). VRR on DX12 takes `Immediate` when
-/// listed (the module docs say why). Everything else is [`select_present_mode`].
+/// listed (the module docs say why). [`PresentPolicy::Fifo`] is `Fifo`, ignoring the window's
+/// present mode. Everything else is [`select_present_mode`].
 #[must_use]
 pub fn plan_present_mode(request: &SwapchainRequest, supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     use regia_platform::PresentMode as Window;
@@ -233,6 +237,7 @@ pub fn plan_present_mode(request: &SwapchainRequest, supported: &[wgpu::PresentM
         {
             wgpu::PresentMode::Immediate
         }
+        PresentPolicy::Fifo => wgpu::PresentMode::Fifo,
         policy => select_present_mode(policy, supported),
     }
 }
@@ -900,6 +905,54 @@ mod tests {
         }
     }
 
+    /// `PresentPolicy::Fifo` is `Fifo` on every backend and for every window present mode, also
+    /// where the surface offers `FifoRelaxed` (which `AutoVsync` would resolve to) and `Mailbox`.
+    #[test]
+    fn the_fifo_policy_is_strict_fifo_whatever_the_window_asks() {
+        use regia_platform::PresentMode as Window;
+        let offered = [
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Mailbox,
+        ];
+        assert_eq!(
+            select_present_mode(PresentPolicy::Fifo, &offered),
+            wgpu::PresentMode::Fifo
+        );
+        for backend in [
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Dx12,
+            wgpu::Backend::Metal,
+            wgpu::Backend::Gl,
+        ] {
+            for window_present in [Window::Vsync, Window::VsyncRelaxed, Window::Immediate] {
+                let mut req = request(backend, PresentPolicy::Fifo, HdrOutput::Sdr);
+                req.window_present = window_present;
+                let planned = plan_present_mode(&req, &offered);
+                assert_eq!(planned, wgpu::PresentMode::Fifo, "{backend:?} {window_present:?}");
+                assert_eq!(effective_present_mode(planned, &offered), wgpu::PresentMode::Fifo);
+                for caps in [dx12_caps(true), dx12_caps(false), vulkan_caps()] {
+                    assert_eq!(
+                        plan_present_mode(&req, &caps.present_modes),
+                        wgpu::PresentMode::Fifo,
+                        "{backend:?} {window_present:?} {:?}",
+                        caps.present_modes
+                    );
+                }
+            }
+        }
+        // The vsync policy keeps its automatic mapping, which may resolve to adaptive FIFO.
+        let vsync = plan_present_mode(
+            &request(wgpu::Backend::Vulkan, PresentPolicy::Vsync, HdrOutput::Sdr),
+            &offered,
+        );
+        assert_eq!(vsync, wgpu::PresentMode::AutoVsync);
+        assert_eq!(
+            effective_present_mode(vsync, &offered),
+            wgpu::PresentMode::FifoRelaxed
+        );
+    }
+
     #[test]
     fn vrr_on_dx12_presents_with_tearing_allowed_when_it_can() {
         let vrr = |backend, caps: &wgpu::SurfaceCapabilities| {
@@ -1096,7 +1149,7 @@ mod tests {
     }
 
     /// The vsync-off modes `effective_present_mode` resolves `AutoNoVsync` to skip the callback when focused,
-    /// whatever the surface offers (the DO27 Hyprland case: vsync off is `Immediate`).
+    /// whatever the surface offers (the partner game Hyprland case: vsync off is `Immediate`).
     #[test]
     fn a_focused_vsync_off_window_skips_the_frame_callback_on_every_surface() {
         use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};

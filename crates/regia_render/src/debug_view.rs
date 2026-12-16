@@ -69,6 +69,8 @@ impl DebugView {
                 | DebugViewMode::CloudShadowMap
                 | DebugViewMode::ImageLight
                 | DebugViewMode::ImageLightOcclusion
+                | DebugViewMode::DiffuseIbl
+                | DebugViewMode::SpecularIbl
         ) || crate::debug_surface::DebugSurfaceFrame::handles(mode)
             || crate::lightmap_debug::handles(mode)
             || crate::lights_views::shading_view_code(mode) != 0
@@ -86,6 +88,7 @@ pub const DEFAULT_DENSITY_TOLERANCE: f32 = 0.1;
 impl DebugView {
     /// The implemented mode a stable lower-case name (`lit`, `wireframe`, `uv_checker`,
     /// `texel_density`, `material_id`, `cloud_shadow_map`, `image_light`, `image_light_occlusion`,
+    /// `diffuse_ibl`, `specular_ibl`,
     /// `lightmap_density`, `lightmap_only`, `lightmap_invalid`, `unlit`, `normals`, `base_color`,
     /// `roughness`, `metallic`, `ambient_occlusion`, `overdraw`, `light_complexity`,
     /// `shadow_cascades`, `lod_color`, `motion_vectors`, `mip_level`, `shadow_texel_density`,
@@ -120,6 +123,8 @@ impl DebugView {
             "cloud_shadow_map" => Some(DebugViewMode::CloudShadowMap),
             "image_light" => Some(DebugViewMode::ImageLight),
             "image_light_occlusion" => Some(DebugViewMode::ImageLightOcclusion),
+            "diffuse_ibl" => Some(DebugViewMode::DiffuseIbl),
+            "specular_ibl" => Some(DebugViewMode::SpecularIbl),
             "lightmap_density" => Some(DebugViewMode::LightmapDensity),
             "lightmap_only" => Some(DebugViewMode::LightmapOnly),
             "lightmap_invalid" => Some(DebugViewMode::LightmapInvalid),

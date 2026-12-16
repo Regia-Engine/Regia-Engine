@@ -424,6 +424,86 @@ impl WeatherConfig {
             .chain(self.presets.iter().map(|def| def.name.clone()))
             .collect()
     }
+
+    /// Adds a named weather at run time, or replaces the one with the same name, after checking
+    /// it as [`WeatherConfig::validate`] checks a file's presets. Returns the replaced definition.
+    ///
+    /// A new preset goes after every other, so its `base` may be any built-in or config preset; a
+    /// replacement keeps its place, so its `base` must still be a built-in or a preset before it.
+    /// Override values are clamped to their ranges as a file's are ([`WeatherConfig::preset`]),
+    /// but must be finite. On error the config is unchanged.
+    ///
+    /// ```
+    /// use regia_vfx::weather::WeatherPresetDef;
+    /// use regia_vfx::{Weather, WeatherConfig, WeatherConfigError, WeatherState};
+    ///
+    /// # fn main() -> Result<(), WeatherConfigError> {
+    /// let mut config = WeatherConfig::default();
+    /// let mut weather = Weather::new(WeatherState::CLEAR);
+    /// config.insert_preset(WeatherPresetDef {
+    ///     name: "squall".into(),
+    ///     base: "storm".into(),
+    ///     gustiness: Some(0.9),
+    ///     ..WeatherPresetDef::default()
+    /// })?;
+    /// if let Some(squall) = config.preset("squall") {
+    ///     weather.transition_to(squall, 30.0);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// [`WeatherConfigError::Invalid`] for an empty name, a built-in name, an unknown or later
+    /// base, or a non-finite override.
+    pub fn insert_preset(
+        &mut self,
+        def: WeatherPresetDef,
+    ) -> Result<Option<WeatherPresetDef>, WeatherConfigError> {
+        finite_overrides(&def)?;
+        let mut presets = self.presets.clone();
+        let replaced = match presets.iter_mut().find(|other| other.name == def.name) {
+            Some(slot) => Some(std::mem::replace(slot, def)),
+            None => {
+                presets.push(def);
+                None
+            }
+        };
+        let candidate = Self {
+            presets,
+            ..Self::default()
+        };
+        // Only the preset list changes; names are only added or kept, so `start` stays valid.
+        candidate.validate()?;
+        self.presets = candidate.presets;
+        Ok(replaced)
+    }
+}
+
+/// A preset's override values are finite.
+fn finite_overrides(def: &WeatherPresetDef) -> Result<(), WeatherConfigError> {
+    let wind = def.wind_m_per_s.unwrap_or_default();
+    let values = [
+        ("coverage", def.coverage),
+        ("cloud_type", def.cloud_type),
+        ("density", def.density),
+        ("wind_m_per_s", Some(wind[0])),
+        ("wind_m_per_s", Some(wind[1])),
+        ("precipitation", def.precipitation),
+        ("temperature_c", def.temperature_c),
+        ("gustiness", def.gustiness),
+    ];
+    for (field, value) in values {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            return Err(invalid(format!(
+                "preset `{}`: `{field}` must be finite, got {value}",
+                def.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What became of `config/weather.ron` at startup (`render.get_weather`'s `config`).
@@ -599,6 +679,115 @@ mod tests {
         assert_eq!((b.gustiness, b.temperature_c), (0.9, -4.0));
         assert_eq!(b.coverage, WeatherState::STORM.coverage);
         assert_eq!(config.preset_names().len(), WEATHER_PRESETS.len() + 2);
+    }
+
+    /// A preset inserted at run time can be reached by a transition (ADR-14509).
+    #[test]
+    fn an_inserted_preset_is_reached_by_a_transition() {
+        use crate::weather::Weather;
+        let mut config = WeatherConfig::default();
+        let squall = WeatherPresetDef {
+            name: "squall".into(),
+            base: "storm".into(),
+            gustiness: Some(0.9),
+            temperature_c: Some(4.0),
+            ..WeatherPresetDef::default()
+        };
+        assert_eq!(config.insert_preset(squall.clone()), Ok(None));
+        let target = config.preset("squall").expect("the inserted preset resolves");
+        assert_eq!((target.gustiness, target.temperature_c), (0.9, 4.0));
+        assert_eq!(
+            target.coverage,
+            WeatherState::STORM.coverage,
+            "the rest is the base"
+        );
+
+        let mut weather = Weather::new(WeatherState::preset("fair").expect("fair"));
+        weather.transition_to(target, 2.0);
+        assert!(weather.transitioning());
+        for _ in 0..240 {
+            weather.step(1.0 / 60.0);
+        }
+        assert!(!weather.transitioning());
+        assert_eq!(weather.current(), target);
+
+        // Same name: replaced in place, and the old definition comes back.
+        let calmer = WeatherPresetDef {
+            gustiness: Some(0.2),
+            ..squall.clone()
+        };
+        assert_eq!(config.insert_preset(calmer), Ok(Some(squall)));
+        assert_eq!(config.presets.len(), 1);
+        assert_eq!(config.preset("squall").map(|s| s.gustiness), Some(0.2));
+    }
+
+    #[test]
+    fn a_bad_inserted_preset_is_an_error_and_changes_nothing() {
+        let mut config = WeatherConfig::default();
+        let good = WeatherPresetDef {
+            name: "partner-game-dust".into(),
+            base: "overcast".into(),
+            ..WeatherPresetDef::default()
+        };
+        assert_eq!(config.insert_preset(good), Ok(None));
+        let kept = config.clone();
+        for (def, needle) in [
+            (
+                WeatherPresetDef {
+                    name: String::new(),
+                    base: "fair".into(),
+                    ..Default::default()
+                },
+                "no name",
+            ),
+            (
+                WeatherPresetDef {
+                    name: "storm".into(),
+                    base: "fair".into(),
+                    ..Default::default()
+                },
+                "built-in",
+            ),
+            (
+                WeatherPresetDef {
+                    name: "a".into(),
+                    base: "nope".into(),
+                    ..Default::default()
+                },
+                "nope",
+            ),
+            (
+                WeatherPresetDef {
+                    name: "a".into(),
+                    base: "a".into(),
+                    ..Default::default()
+                },
+                "unknown base",
+            ),
+            (
+                WeatherPresetDef {
+                    name: "a".into(),
+                    base: "fair".into(),
+                    coverage: Some(f32::NAN),
+                    ..Default::default()
+                },
+                "coverage",
+            ),
+            (
+                WeatherPresetDef {
+                    name: "a".into(),
+                    base: "fair".into(),
+                    wind_m_per_s: Some([0.0, f32::INFINITY]),
+                    ..Default::default()
+                },
+                "wind_m_per_s",
+            ),
+        ] {
+            let err = config.insert_preset(def).expect_err(needle);
+            assert_eq!(err.code(), "weather_config_invalid");
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+            assert_eq!(config, kept, "a refused preset leaves the config as it was");
+        }
     }
 
     /// A missing file is the defaults, not an error; a bad file is the error.

@@ -453,7 +453,7 @@ pub(crate) fn recover_failed_write(
 }
 
 /// Renders the exact Auto-Cloud configuration for the package output (`steamcloud.md`): what to
-/// enter on the Steamworks partner site so `user://` (settings and game-written files — all DO27
+/// enter on the Steamworks partner site so `user://` (settings and game-written files — all a partner game
 /// needs, specs/24 § 2) syncs between machines.
 /// The Root values are the partner site's documented roots that cover Regia Engine's `user://`
 /// directory `<data dir>/RegiaEngine/<exe name>/`:
@@ -847,17 +847,14 @@ mod tests {
 
     #[test]
     fn autocloud_document_contains_the_user_dir_paths() {
-        let doc = autocloud_document("direct_order_27");
+        let doc = autocloud_document("partner_game");
         assert!(doc.contains("WinAppDataRoaming"), "windows root: {doc}");
         assert!(
-            doc.contains("RegiaEngine\\direct_order_27\\"),
+            doc.contains("RegiaEngine\\partner_game\\"),
             "windows subdir: {doc}"
         );
         assert!(doc.contains("LinuxXdgDataHome"), "linux root: {doc}");
-        assert!(
-            doc.contains("RegiaEngine/direct_order_27/"),
-            "linux subdir: {doc}"
-        );
+        assert!(doc.contains("RegiaEngine/partner_game/"), "linux subdir: {doc}");
         assert!(doc.contains("Root Overrides"), "cross-platform guidance: {doc}");
         // ADR-3102: the `*` pattern also syncs the local previous copies; the quota says so.
         assert!(

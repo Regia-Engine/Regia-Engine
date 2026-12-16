@@ -88,7 +88,7 @@ The full field list is in `docs/formats/render-job-ron.md`.
 | In a running app | `render.out_job { file \| job, date?, dry_run? }`, then `render.out_progress` and `render.out_cancel`. The app needs no game renderer. |
 
 - **`package`** is a `regia.viewer_package/1` folder ([Product viewer packages](viewer-pack.md)), checked when it opens.
-- **`build`** is a `jewelry.build/1` file: frame 0's picks and view. Without it the product starts on its first sold
+- **`build`** is a `jewelry.build/2` file: frame 0's picks and view. Without it the product starts on its first sold
   picks and its default view. It must be this product's and still sold.
 - **`options`** is the option-change track. A pick applies before its frame draws, as `setPick` would. `adjust: true` is
   `setPick`'s `adjust`.

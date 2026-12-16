@@ -2,7 +2,7 @@
 //! Dynamic internal resolution. A pure controller: it returns a render-scale permille and
 //! writes nothing.
 //!
-//! DO27 saw the scale fall from 1000 to 500 permille over a few minutes while the game stayed
+//! A partner game saw the scale fall from 1000 to 500 permille over a few minutes while the game stayed
 //! near 15 fps. The frame was CPU-bound (about 31 ms of GPU time inside a 66 ms wall frame), and
 //! a budget check on GPU time alone kept stepping the scale down. This controller steps down
 //! only when the rolling median GPU time is over the budget and the current frame is
@@ -13,7 +13,7 @@
 //! # Hold
 //!
 //! Menu, loading and pause frames are cheap, so fed to the controller they step the scale up to
-//! native, and play steps it down again (DO27's oscillation). [`DynResController::hold`] stops
+//! native, and play steps it down again (a partner game's oscillation). [`DynResController::hold`] stops
 //! that: while held, [`DynResController::update`] returns the current permille and records
 //! nothing. [`DynResController::resume`] clears the rolling window, so no stale sample from before
 //! the hold moves the scale; the scale moves again once a full window of play frames has been
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn cpu_bound_scene_keeps_native_permille_for_three_minutes() {
-        // DO27: the scale fell 1000 → 500 while fps stayed ~15. GPU 31 ms, wall 66 ms
+        // A partner game: the scale fell 1000 → 500 while fps stayed ~15. GPU 31 ms, wall 66 ms
         // (~15 fps), budget 16.6 ms. Three minutes of those frames must stay at 1000.
         let mut controller = DynResController::new(DynResConfig::default(), 1000);
         let frames = 3 * 60 * 1000 / 66;
@@ -961,7 +961,7 @@ mod tests {
         assert_eq!(DynResController::new(config, 100).permille(), 500);
     }
 
-    /// GPU time of DO27-like play frames at `permille`: 20 ms at native, scaling with the pixel
+    /// GPU time of partner-like play frames at `permille`: 20 ms at native, scaling with the pixel
     /// count. GPU-bound (the frame is the GPU time).
     fn play_gpu_ms(permille: u32) -> f32 {
         let scale = permille as f32 / 1000.0;

@@ -271,11 +271,7 @@ fn run_slide(tag: &str, takes: &'static [(&'static str, u64, u64)], slide: Slide
     app.insert_resource(time);
     app.insert_resource(Spin(0.0));
     app.insert_resource(deterministic_settings());
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.add_systems(FixedUpdate, spin_mesh);
     app.add_systems(
         PostUpdate,

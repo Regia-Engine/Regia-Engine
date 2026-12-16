@@ -155,6 +155,8 @@ pub mod capsule_rig;
 pub mod anim_tools;
 // Constraint-driven motion synthesis from a motion database (gap C59-ML1, ADR-10991).
 pub mod motion_synthesis;
+// Ranged clip notifies: begin, tick and end with the pairing rule (ANI-06, ADR-14932).
+pub mod notify_window;
 // Secondary-motion animation dynamics layer on regia_phys_core (ADR-14316).
 pub mod dynamics_layer;
 

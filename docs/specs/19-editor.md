@@ -310,7 +310,7 @@ Chooser and Data table (`editor.create_asset` kinds `procgen_graph`, `vfx_system
 `chooser`, `data_table`, each at its current version, the same bytes as the menu; `editor.asset_kinds` lists them);
 one asset-open dispatcher (`asset_open`, `editor.open_asset`) behind the Content Browser's double click and the
 Output Log's asset links, opening every authoring kind with a panel (`book/agents/content-browser.md`; a
-`.audiopatch.ron` suffix opens in the read-only inspector and its dock tab is unset); and a folder row's Validate, Reference graph, Size map and Audit actions scoped to the folder
+`.audiopatch.ron` suffix opens in the DSP Graph dock and the open itself does not write the file, ADR-15103); and a folder row's Validate, Reference graph, Size map and Audit actions scoped to the folder
 (spec 32 § 8, the panel methods' `folder` param).
 
 ### As built (ADR-7468, create prefab, Create menu actors, helpers, Show ▸ Navigation)
@@ -338,6 +338,14 @@ saved entity components (ADR-7741 deferred them).
 Amended (ADR-12507): `WaterBody` and `FogVolumeComponent` are reflected scene components (scene format v16), and
 the Create menu places a **Water plane** (a still 10 x 10 m world-space plane centered on the focus point) and a
 **Fog volume** (a 4 m box of density 0.05 that follows the entity's translation and scale) the same way.
+Amended (ADR-14915): the Create menu places a **River**, **Lake** and **Ocean edge**: a `Spline` carrying water
+attributes (`water_kind`, per-point width, depth and speed, carve blend and band) from which the editor derives a
+`WaterBody` (a ribbon, a closed outline at the first point's height, or a one-sided sea) and, on release of an edit,
+a lower-only terrain carve that owns only the samples it changed and gives them back bit for bit. The pattern for a
+Create entry whose runtime data is derived: the entry places the authored source (here the spline), the editor keeps
+the derived component in step each frame, and the derived component saves with the level so a reload rebuilds
+nothing. Width, depth and flow handles edit a river in the viewport; `editor.water_spline` is the agent surface
+(`book/agents/water-splines.md`). Carving follows the project's terrain-edit policy (`[procgen] terrain_edits`).
 
 ### As built (ADR-7306, large projects)
 
@@ -673,6 +681,19 @@ equal depth. While an entity or asset drag rests on a closed row or folder, the 
 s; rows opened that way close again when the drag leaves them or ends without a drop inside them.
 `editor.outliner_reorder`, `editor.outliner_move_siblings`, `editor.outliner_drag_hover`.
 
+**Folder persistence and pinned rows (ADR-14151, OUT-07, OUT-10).** Empty Outliner folders saved in
+`LevelFolders` (scene format v16) are absorbed into the session on level open and rendered
+immediately in the Outliner tree and `editor.outliner_rows`; opening a replacement level or
+creating a new level clears stale session folders so they never leak across levels. Both
+creation-order sort and hierarchy sort's top-level order honor saved `CreationOrdinal` values
+across save and reload. Folder rows answer Shift+F10 from either their expand/collapse arrow or
+their label button. Any entity row with an `EntityGuid` can be pinned to the top of the tree via
+the row menu (**Pin to top** / **Unpin from top**), unpinned via its row pin button or **Unpin all
+rows** in the **Columns** menu, or controlled via `editor.outliner_pin`. Pinned rows stay at the
+top in pin order across every sort, search filter, folder layout, and category/level grouping
+without duplicating rows in the tree; pins live in `.regia/outliner_view.ron` (view state only,
+off the undo stack).
+
 ### 10.7 Inspector
 
 - **Property search** (fuzzy) and a modified-only filter (3215). `editor.inspect_selection` takes `query`, `modified`.
@@ -817,6 +838,35 @@ the editor session. Asset layouts and runtime formats keep their existing shapes
 - The procedural graph's existing notes and reroutes must load from the existing document
   representation and retain the same execution semantics. The panel presents them as layout.
   The extension example uses the public toolkit with its own document and wire identities.
+
+#### Behavior tree canvas (LOG-10, ADR-14365)
+
+- A canvas card represents a node by its existing arena index. A single-child modifier appears
+  on its child's card. Consecutive childless conditions and comparisons immediately before
+  another kind of child in a sequence appear on that next child's card. Terminal conditions and
+  conditions under other composites remain cards. Each stacked row retains its own index, so
+  selection, diagnostics, clipboard actions and live status still refer to the original node.
+- The badges count from one in root-first depth-first order, following each node's stored child
+  order and including each stacked row before its card's node. This shows traversal priority.
+  The runtime may skip, repeat or run branches in parallel. Disconnected nodes and their
+  descendants appear without badges. In malformed drafts a node appears once, using the first
+  encountered edge. Missing edges are skipped and modifiers without exactly one displayable
+  child remain cards.
+- From top to bottom, each card's row is its depth in the projected tree. From left to right,
+  leaves occupy successive slots in traversal order and parents sit at the midpoint of their
+  leaf spans. One leaf slot uses two column units. Calculate the projection once per document
+  revision. The panel uses theme spacing to convert these coordinates and clips offscreen cards.
+  The existing outline can provide a keyboard path to every original node.
+- The author declares key names for the open tab's pickers. The catalog is editor view state and
+  uses exact, case-sensitive names. Display existing references even when the catalog is empty or
+  they are undeclared. A selection can assign only a declared name, with an empty choice for the
+  optional comparison right-hand key or modifier observer key. Choosing a right-hand key
+  replaces the comparison's literal operand in the same command. The catalog does not affect file
+  edits through `ai.bt_edit` or raw operations through `editor.bt_edit`. Assignment uses one global
+  undo command. The catalog itself is outside undo and is reset on open or new. Saving writes the
+  existing behavior tree format.
+- Agents use `editor.bt_canvas` to read projected cards and keys, `editor.bt_key_catalog` to replace
+  the tab's key catalog, and `editor.bt_set_key` to make the same validated assignment as the picker.
 
 ### 10.11 Animation, sequences, effects, audio
 
@@ -1012,21 +1062,28 @@ order) and names its actual written target attachments (`target`, `targets`,
 translucent), and `oit_accum` (`oit_accum`, `oit_revealage`). `editor.frame_draw` also accepts
 `identity` (error `frame_draw_identity`). Partial images: single-draw replay below.
 
-Single-draw replay (ADR-12474, amends ADR-8224 and ADR-11559; SP-17): `editor.frame_capture`
+Single-draw replay (ADR-12474, amends ADR-8224 and ADR-11559; SP-17; ADR-14117): `editor.frame_capture`
 `start` takes `replay`, a draw identity. On the captured frame a pass that implements replay
-logs the encoder calls of its draw loop (pipeline, bind groups, vertex/index buffers, draws)
-and, right after its own pass and on the same encoder, records one extra render pass into a
-capture-owned scratch target shaped like the pass's target: clear, replay the logged calls up
-to and including the requested draw, copy to staging within `budget_bytes`. Live targets,
-pass order and pass results are unchanged; without a `replay` request no log is kept outside
-the capture frame and no replay pass, scratch or copy is made. The depth prepass implements
-it for its phase-1 draws on single-sample, single-layer frames (image: the depth target, `depth_ramp`).
+logs the encoder calls of its draw loop (pipeline, bind groups, vertex/index buffers, viewport,
+scissor and draws) and, right after its own pass and on the same encoder, records one extra
+render pass into a capture-owned scratch target shaped like the pass's target: clear, replay
+the logged calls up to and including the requested draw, copy to staging within `budget_bytes`.
+Live targets, pass order and pass results are unchanged; without a `replay` request no log is
+kept outside the capture frame and no replay pass, scratch or copy is made. The depth prepass
+implements it for its phase-1 draws on single-sample, single-layer frames (image: the depth
+target, `depth_ramp`). The forward pass implements it for its opaque draws on the same kind of
+frame (image: the color target the draw names, `hdr_color` with `linear_clamp` on a linear HDR
+frame, otherwise `output` with `display`). That replay clears color to the forward clear and
+depth to 1, then draws the opaque draws up to and including the requested one. The Frame
+Debugger shows that partial image and Replay this draw, which starts a capture with `replay`
+set to the selected draw's identity. The button is view state and is not an undo command.
 State `replay` and the draw's `partial_image` (`png_base64` from `editor.frame_draw`) carry
 the result; a pass row's `partial_images` is `replay_on_request` for a replaying pass. Codes:
 `draw_replay_not_requested` (another draw of a replaying pass), `draw_replay_not_found`
 (identity not in the capture), and `draw_replay_unsupported`, which stays pass-specific for
-`shadows`, `visbuffer_resolve`, `subsurface_draws`, `forward`, `oit_accum`, depth prepass
-phase 2, multisampled frames and layered depth targets. No format or wire change.
+`shadows`, `visbuffer_resolve`, `subsurface_draws`, forward glass and translucent draws,
+`oit_accum`, depth prepass phase 2, multisampled frames and layered targets. Forward opaque
+draws on a single-sample single-layer frame are outside that list. No format or wire change.
 
 ### Build and launch parity (w12 § 19, ADR-7843)
 
@@ -1116,15 +1173,51 @@ from reset until their owners define defaults; this limitation is explicit on th
 
 ### Workspace mode and area-control follow-up (ADR-8197, proposed)
 
-Workspaces select an optional World, Terrain, 2D tiles, Animation or UI design mode, with
-session mode overrides and existing tool palettes plus a related-panel toolbar. Terrain and
+Workspaces select an optional World, Terrain, 2D tiles, Animation, UI design or Modeling mode,
+with persisted mode overrides (`layout.workspace_modes` in `editor_prefs.ron`) and persisted
+per-mode layout overrides (`<user config>/regia/layouts/modes/<mode>.editor_layout.ron`,
+`editor-layout` v4; ADR-14111, ADR-14298), existing tool palettes and a related-panel toolbar.
+Only the built-in workspace that declares a mode (`animation`, `ui`, `terrain`, `tiles2d`) owns
+new writes to that mode's file and reads its override. Automatic writes require a layout edit
+(a change to saved tabs, their tree or floating geometry after placement): the feature profile's pass over a new dock, game tabs, extension tabs and the
+shown tab are not edits. `level`, user and extension workspaces own no override file; the other
+built-in World-mode workspaces keep `layouts/modes/ws_<workspace>.editor_layout.ron`. Terrain and
 2D tiles have dedicated built-in workspaces; World keeps the general World mode. The existing
-layout document shape stays unchanged. User mode overrides last for the session only.
+layout document shape stays unchanged. Named layouts and user workspaces save and restore
+utility panel tabs (`utility:<id>`), resolving their definitions on restore and dropping any
+missing ones. Hiding or closing a panel records its exact dock slot (tab index and neighbors,
+collapsed split geometry, or the floating window's last rectangle, also for the tab close button)
+so showing it again restores it to its old slot.
+
+### Workspace persistence corrections (ADR-14380)
+
+Workspace layout comparisons and override saves restore temporarily profile-hidden panels in a
+canonical dock. Automatic profile passes do not replace the entry baseline or erase queued user
+edits. Floating movement and resizing after initial placement count as edits; screen clamping does
+not. Maximized closes update the saved dock. Existing Modeling overrides retain read-only access
+on built-in workspaces, while new Modeling mode saves remain refused. User and extension workspace
+files and all saved format versions are unchanged. See `book/agents/editor-layouts.md` for legacy
+file recovery and the corresponding agent-driven regressions.
+
 Area menus support atomic join of neighboring leaves and swap of complete tab stacks.
 There is no layout undo history in the current shell; these remain view-only operations.
 Extension workspaces register a name, layout and mode through the editor context, with owner
 lifecycle tracking and an extension mark. Contracts: book/agents/editor-layouts.md and
 book/agents/editor-extensions.md.
+
+### Dock drop targets and layout files (ADR-13290, proposed; LAY-09, LAY-10)
+
+Each tab group of the dock is an area with one zone: on the main surface the largest is `center`, a wider-than-tall area
+a `row`, a taller-than-wide one a `column`; a group in a floating window is `window`. Each panel accepts a set of zones
+(`regia_editor::dock_targets::accepted_zones`). While a tab is dragged, only accepting groups are outlined; over a
+refusing group the drop preview is muted and a release leaves the layout unchanged. The tab context menu and the Add
+panel menu have **Move to**, a keyboard-operable map of the areas at their places plus New window, which queues the same
+move as `editor.panel_move`; `editor.dock_targets` reports zones, acceptance and the live drag. Moves are view changes
+and stay off the document undo stack.
+
+View ▸ Layouts exports a named layout to a file (`editor.layout_export`) and imports one as a named layout
+(`editor.layout_import`), in the current `editor_layout.ron` shape (format version 4) with panel instances; an import is
+checked to build a dock before it is saved. This change does not change the format. Agent contract: `book/agents/editor-layouts.md`.
 
 ### Polygon modeling follow-up (spec 127, ADR-10315; proposed)
 
@@ -1213,25 +1306,49 @@ Focused timeline track names use Up/Down and Home/End to navigate the whole trac
 list. A requested track scrolls into view before taking focus, so virtualization
 does not remove its keyboard menu path. Navigation remains session state.
 
-### 10.23 Editor radial context menu (P-031, ADR-12513)
+### 10.23 Editor radial context menu (P-031, ADR-12513, ADR-14139)
 
-The editor offers a transient radial context menu using `regia_ui::radial`'s geometry and input
-state machine. Shift+F10 opens it at the pointer (or the window center); arrow keys step through
-enabled entries, Enter invokes the highlighted command, Escape cancels. Mouse pointing highlights
-an entry and a primary click confirms. Undo, redo, duplicate, delete, copy and frame selection use
-the existing editor operations and their enablement checks. Opening, hovering and cancelling never
-dirty the document or enter undo. The menu scales with the editor UI and uses egui theme tokens
-for surfaces, text, selection and disabled text. `editor.radial_menu` exposes the same operations
-and reports the entries and selection. No saved format changes.
+The editor offers a transient radial menu for fast access to favorite commands, built on
+`regia_ui::radial`'s geometry and input state machine.
 
-### 10.24 Numeric field fill-down and effect mesh drops (P-127, P-176)
+- **Hold-to-open and release-to-confirm:** holding the rebindable key command `view.radial_menu`
+  (default `` ` ``, listed in `HOLD_COMMANDS` and editable in the Keymap) or holding the configured
+  mouse button (`radial_menu.mouse_button`: `none`, `middle`, `extra1`, `extra2`, `secondary`) opens
+  the wheel at the pointer (clamped inside the window). Moving the pointer outside the center dead
+  zone highlights a sector with hysteresis; releasing the held trigger invokes the highlighted
+  enabled command and closes the wheel, or cancels cleanly when released in the center dead zone or
+  on a disabled entry. Pressing Escape while held cancels and keeps the wheel closed until the
+  trigger is released. A key press with Ctrl/Cmd or Alt that the hold chord does not name is left
+  to the other shortcut on that key (Ctrl+`` ` `` steps the gizmo reference space), and the hold
+  honors `keymap.physical_keys` like the other held tools.
+- **Keyboard and toggle accessibility path:** Shift+F10 or running `view.radial_menu` from the
+  Command Palette opens the wheel in toggle mode. Arrow keys and Tab/Shift+Tab step through enabled
+  entries and move egui keyboard focus to the highlighted sector button (so screen readers announce
+  it and the keyboard focus ring paints on it); Enter, Space or a primary click confirms; Escape or
+  clicking the center dead zone or outside the wheel cancels. Every sector exposes a localized
+  spoken name.
+- **Favorite commands:** `radial_menu.favorites` stores 2 to 12 comma-separated command ids (empty
+  uses the six defaults: Undo, Redo, Duplicate, Delete, Copy and Frame selection). Commands run
+  through the existing editor operations and their enablement checks, so document edits push one
+  global undo step and view/preference changes stay off the undo stack.
+- **Visuals and agent surface:** the wheel scales with `appearance.ui_scale` and uses active theme
+  tokens for the disc, border, center dead zone, active sector ray, text, selection and disabled
+  state. `editor.radial_menu` exposes `state`, `open`, `hold_start`, `hold_release`, `step`,
+  `point`, `confirm`, `cancel`, `set_favorites` and `reset_favorites`. No saved format changes.
 
-A single component Inspector supports Shift-dragging a top-level numeric label down to a later
-numeric label. Its Fill down section also offers drag handles and a keyboard From/Through picker
-and Apply button. The source value is copied through fields of the same concrete numeric type;
-protected, disabled or out-of-range targets reject the entire operation. The commit uses the
-shared prefab-aware undo stack as one step. Transient ranges retain field names; hiding a chosen
-field disables Apply until a visible range is chosen. `editor.field_fill_down` exposes explicit targets.
+### 10.24 Numeric field fill-down and effect mesh drops (P-127, P-176, ADR-14139)
+
+Single-entity and multi-entity component Inspectors support Shift-dragging any stacked scalar
+numeric field label (top-level or nested struct) downward or upward across neighboring numeric
+labels, painting a live theme-token span highlight while dragging. Non-numeric labels never start a
+fill-down drag. The Fill down section also offers accessible drag handles and a keyboard
+From/Through picker and Apply button. The source value is copied through fields of the same concrete
+numeric type; protected, disabled or out-of-range targets (including on any entity in a
+multi-selection or any protected ancestor struct) reject the entire operation atomically before any
+write. In a multi-selection the source value is the primary entity the Inspector displays. The
+commit uses the shared prefab-aware undo stack as one step. Transient ranges retain field
+names; hiding a chosen field disables Apply until a visible range is chosen. `editor.field_fill_down`
+exposes explicit dotted target paths on one `entity` or an `entities` array.
 
 The effect editor's Mesh asset field accepts Content Browser mesh drops and a typed project-relative
 path with an Assign mesh button. Assignment selects mesh rendering, stores the existing mesh field,
@@ -1239,3 +1356,69 @@ and registers the loaded visible geometry with the preview library. Agent `edito
 `assign_mesh` shares that validation and edit path. Mesh drafts follow the selected document/emitter
 and reset to the authored path when the document revision changes. Both features use theme tokens, keyboard controls
 and existing frozen formats; no shape or version changes.
+
+### Place, replace and drop modifiers (ADR-14938, proposed)
+
+Right-clicking a viewport pane opens a place menu when no gizmo drag, tool or possession is active.
+**Place here** puts the Content Browser's selected mesh, prefab or sound at the clicked surface point.
+That point is the mesh hit, else the terrain, else the orbit-target depth. **Replace selected**
+replaces each selected entity with a new instance of the asset. The new entity keeps the old guid,
+transform, parent, level and folder, and the old entity's children move to it. Members of a prefab
+instance are refused. Each command is one undo entry. A replacement reports references that live
+components hold to guids it removed. The menu is keyboard operable and closes with Escape.
+
+Content Browser drops read the modifiers held at release. Shift parents a placed asset under the
+primary selection and keeps its world position. Alt sets a dropped material on every mesh of the hit
+object, meaning the nearest prefab instance, else the hierarchy root's subtree. Without Alt, the
+material goes on the mesh under the cursor. A texture drop offers **Make material**, which writes a
+material next to the texture with it as the base-color map, then assigns it. Each drop is one undo
+entry, and the material file stays on disk after an undo. The default drop is unchanged at the level
+root. During a drag, a hint line at the bottom of the pane names what the release does. The 2D pane
+shares the viewport drop path. Per-part material slots within one mesh need a format change and are
+not covered.
+
+The registered methods are `editor.place_asset`, `editor.replace_with_asset`, `editor.drop_asset`
+and `editor.drop_hint`.
+
+## Grid-block blockout
+
+Create ▸ Blockout can push and pull axis-aligned cubes one face at a time on a
+movable construction plane. The plane is the ground (`xz`, normal +Y), the front
+(`xy`, normal +Z) or the side (`yz`, normal +X). Cell `(i, j, k)` occupies the
+unit cube from that index to the next along the plane's two axes and its normal.
+The cube's edge is the cell size in meters. Its center is half a cell out from
+the low corner. The plane itself sits `offset` cell steps along the normal.
+
+Each cube is an ordinary blockout box brush: add, identity rotation, unparented,
+stair count 1, and the cursor's group and material slot. Push and pull of one
+gesture are one command on the editor's global undo stack. Undo restores the
+brushes. The same group's bake is the existing blockout bake; no second exporter
+is used.
+
+The construction plane, its offset, the cell size, the group, the cursor cell,
+the face direction, the count and the material are view state. They are not
+saved and they are not undone. Changing the plane also sets the viewport grid
+plane and leaves the grid's other settings as they are. A ray with an origin
+and a direction, on push or pull only, aims at the entered face of the nearest
+grid cube in the group, or at the construction plane when no cube is strictly
+closer. A failed push or pull changes nothing, including the cursor. A group
+still holds at most 128 brushes.
+
+### Preview sun popup and gizmo look (ADR-13270, proposed)
+
+**Preview sun and sky.** Show ▸ Preview sun and sky… (also in quick settings) opens a popup that aims the viewport's
+preview sun: a direction disc (drag or arrow keys, 5 degree steps) and altitude and azimuth fields. The direction is
+view state (`regia_editor::preview_sun::PreviewSun`): never saved, never undone; both render paths (the live pane
+and the tiled capture) read it. **Add to level** spawns a `Sun` entity with a `DirectionalLight` aimed, colored and
+lit like the preview at the camera's focus point and, when the level's sky follows a clock, clears
+`atmosphere.time_of_day`, all in one undo step. It is refused while the level already has a visible sun. Agent:
+`editor.preview_sun`, `editor.preview_sun_add` (`book/agents/preview-sun.md`).
+
+**Gizmo and selection look.** The theme's `overlay` section gains `selection_hover` (the hover ring, drawn at half
+strength), `selection_locked` (the outline of locked selected entities), `gizmo_hover` (the hovered or dragged
+handle; transparent keeps the axis color), `gizmo_size` (points, 20 to 300, default 75) and `gizmo_opacity` (handles
+the pointer is not on, 0.1 to 1, default 0.7). The interactive gizmo takes its axis colors, size, opacity and hover
+color from these tokens; the captured gizmo scales with the size. Preferences ▸ Theme ▸ Selection and gizmo lays
+user overrides (`appearance.color_selection*`, `appearance.color_gizmo_hover`, `appearance.gizmo_size`,
+`appearance.gizmo_opacity`) over the theme. No content format changes: theme files store tokens as the
+`editor.get_theme` JSON (unknown keys ignored, absent keys default) and preferences are a key map.

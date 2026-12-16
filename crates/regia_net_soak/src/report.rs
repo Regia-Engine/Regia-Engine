@@ -446,7 +446,7 @@ pub struct LockstepMeasures {
     pub late_stamp_flagged: Vec<u16>,
 }
 
-/// The numbers spec 120 § 15.3 and DO27's 40-seat record ask for (N215, ADR-8454): server CPU,
+/// The numbers spec 120 § 15.3 and a partner game's 40-seat record ask for (N215, ADR-8454): server CPU,
 /// memory, bandwidth per seat, allocations per tick and why players left.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScaleMetrics {
@@ -1516,8 +1516,11 @@ pub fn measure_lockstep(s: &Scenario, r: &LockstepRecord) -> LockstepMeasures {
 ///
 /// Of the harness's bars, `involuntary_disconnects` fails when a seat's connection ended and
 /// `no_wedged_client` when a seat never connected, did not keep up with the frames or was dropped
-/// as lagging; `reconnect_within_grace` does not apply (the lockstep workload never rejoins). The
-/// profile's spec 120 bars come from [`spec120_bars`], like every run's.
+/// as lagging. `reconnect_within_grace` stays not applicable when [`LockstepRecord::rejoins`] is
+/// empty (a lockstep-mix run never drops a seat). A recorded rejoin of a `lockstep-mix+rejoin` run
+/// is judged against [`RECONNECT_GRACE_MS`]: connected after `link_up_ms` plus that grace is a
+/// violation, and so is a rejoin that never connected, did not resume its seat or never stepped to
+/// the live edge again. The profile's spec 120 bars come from [`spec120_bars`], like every run's.
 pub fn evaluate_lockstep(
     s: &Scenario,
     r: &LockstepRecord,
@@ -1545,6 +1548,25 @@ pub fn evaluate_lockstep(
             .entry(format!("client:{cause}"))
             .or_insert(0) += 1;
     }
+    // The rejoins, in the summary's numbers and rows.
+    for rc in &r.rejoins {
+        metrics.reconnects += 1;
+        if let Some(t) = rc.connected_ms {
+            metrics.reconnects_ok += 1;
+            metrics.reconnect_max_ms = metrics.reconnect_max_ms.max(t.saturating_sub(rc.link_up_ms));
+        }
+    }
+    let reconnects = r
+        .rejoins
+        .iter()
+        .map(|rc| Reconnect {
+            client: usize::from(rc.seat),
+            kind: rc.kind.clone(),
+            start_ms: rc.start_ms,
+            link_up_ms: rc.link_up_ms,
+            connected_ms: rc.connected_ms,
+        })
+        .collect();
     let mut bars = vec![
         judged(
             "involuntary_disconnects",
@@ -1554,12 +1576,18 @@ pub fn evaluate_lockstep(
                 .collect(),
             format!("0 of {remote} seat connections ended"),
         ),
-        judged(
-            "reconnect_within_grace",
-            Vec::new(),
-            "not applicable to a lockstep run: its workload never rejoins".into(),
-        ),
+        lockstep_reconnect_bar(&r.rejoins, s.duration_ms),
     ];
+    // A seat the `+rejoin` script took out falls a frame log behind by construction (the server
+    // holds its peer dormant for the silence timeout, past the log) and returns through a
+    // catch-up. Once it stepped to the live edge again it is not wedged; its rejoin record says
+    // whether it did (`reconnect_within_grace` judges that).
+    let returned: Vec<u16> = r
+        .rejoins
+        .iter()
+        .filter(|rc| rc.caught_up_ms.is_some())
+        .map(|rc| rc.seat)
+        .collect();
     let mut wedged: Vec<String> = m
         .never_connected
         .iter()
@@ -1574,6 +1602,7 @@ pub fn evaluate_lockstep(
     wedged.extend(
         m.lagging
             .iter()
+            .filter(|seat| !returned.contains(*seat))
             .map(|seat| format!("seat {seat} fell a frame log behind and was dropped from the frame stream")),
     );
     bars.push(judged(
@@ -1594,7 +1623,7 @@ pub fn evaluate_lockstep(
         bars,
         metrics,
         ends: Vec::new(),
-        reconnects: Vec::new(),
+        reconnects,
         wedges: Vec::new(),
         hostile: None,
         server_totals: regia_net::status::EndpointTotals::default(),
@@ -2127,6 +2156,66 @@ pub fn measure(r: &RunRecord) -> Measures {
 
 fn judged(id: &str, violations: Vec<String>, ok: String) -> Bar {
     bar(id, violations.into_iter().map(|v| (v, None)).collect(), ok)
+}
+
+/// `reconnect_within_grace` for a lockstep record, over a run that ended at `end_ms`. An empty
+/// list is the lockstep-mix case: the driver never rejoins, so the bar is not a finding. A
+/// recorded rejoin (a `lockstep-mix+rejoin` run) is judged the way the replication workload judges
+/// [`Reconnect`](crate::workload::Reconnect): connected after `link_up_ms` plus
+/// [`RECONNECT_GRACE_MS`] is a violation, and so is a rejoin that never connected once its grace
+/// had passed by the end of the run (one still inside its grace at the end is not judged). A
+/// lockstep return is more than a transport connect: the host has to resume the seat on its
+/// peer's return, and the seat has to step to the live edge again.
+fn lockstep_reconnect_bar(rejoins: &[super::lockstep::LockstepRejoin], end_ms: u64) -> Bar {
+    if rejoins.is_empty() {
+        return judged(
+            "reconnect_within_grace",
+            Vec::new(),
+            "not applicable to a lockstep run: its workload never rejoins".into(),
+        );
+    }
+    let mut violations = Vec::new();
+    let mut longest = 0u64;
+    for rc in rejoins {
+        let deadline = rc.link_up_ms.saturating_add(RECONNECT_GRACE_MS);
+        let Some(t) = rc.connected_ms else {
+            if deadline <= end_ms {
+                violations.push(format!(
+                    "seat {} {} rejoin from {} ms never connected (link up at {} ms)",
+                    rc.seat, rc.kind, rc.start_ms, rc.link_up_ms
+                ));
+            }
+            continue;
+        };
+        let took = t.saturating_sub(rc.link_up_ms);
+        longest = longest.max(took);
+        if t > deadline {
+            violations.push(format!(
+                "seat {} {} rejoin took {took} ms after its link was up (start {} ms)",
+                rc.seat, rc.kind, rc.start_ms
+            ));
+        }
+        if rc.resumed_ms.is_none() {
+            violations.push(format!(
+                "seat {} {} rejoin connected at {t} ms but the host did not resume the seat on its peer's return",
+                rc.seat, rc.kind
+            ));
+        }
+        if rc.caught_up_ms.is_none() {
+            violations.push(format!(
+                "seat {} {} rejoin connected at {t} ms but never stepped to the live edge again",
+                rc.seat, rc.kind
+            ));
+        }
+    }
+    judged(
+        "reconnect_within_grace",
+        violations,
+        format!(
+            "{} rejoins, longest {longest} ms after the link was up (grace {RECONNECT_GRACE_MS} ms)",
+            rejoins.len()
+        ),
+    )
 }
 
 /// `pause_exercised`: what a `+pause` run's script asked of the pause ledger happened.
@@ -2799,16 +2888,19 @@ impl SoakReport {
             let m = &r.metrics;
             let ends: u64 = m.ends_by_cause.values().sum();
             if r.lockstep.is_some() {
-                // A lockstep run has no rejoins, predictions or snapshots: its own numbers are in
-                // the lockstep table below.
+                // A lockstep run has no predictions or snapshots: its own numbers are in the
+                // lockstep table below. Its rejoins are a `lockstep-mix+rejoin` run's (none on
+                // every other lockstep profile).
                 let _ = writeln!(
                     s,
-                    "| {} | {} | {}/{} | {} | - | {:.2} % ({:.1} %) | - | - | - | - | {:.1} | {:.1} |",
+                    "| {} | {} | {}/{} | {} | {} ({}) | {:.2} % ({:.1} %) | - | - | - | - | {:.1} | {:.1} |",
                     r.label,
                     if r.passed { "pass" } else { "FAIL" },
                     m.joined,
                     r.scenario.clients,
                     ends,
+                    m.reconnects,
+                    m.reconnect_max_ms,
                     100.0 * m.server_ticks_missed as f64
                         / (m.server_ticks_missed + m.server_ticks_with_input).max(1) as f64,
                     100.0 * m.worst_missed_fraction,

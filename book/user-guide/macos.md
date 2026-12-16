@@ -106,8 +106,8 @@ or one from its developer). `spctl -a -vv <app>` reports such an app as `rejecte
 Developer ID and notarized.
 
 `CursorGrab::Confined` is not available, so a Confined request is sent as Locked and logged once
-per process. Locked stays Locked. Spec 11: only the primary window becomes an operating-system
-window (ADR-2252).
+per process. Locked stays Locked. Spec 11: every `Window` entity becomes an operating-system
+window, the same as on Linux (ADR-14074).
 
 Install and day-to-day development on Linux are [Linux](linux.md) and
 [Installing Regia Engine](../start/install.md). `regia doctor --platform macos` runs on the Mac

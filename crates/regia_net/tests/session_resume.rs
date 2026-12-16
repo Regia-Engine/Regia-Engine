@@ -686,7 +686,7 @@ fn three_streams_survive_a_five_second_outage_at_four_times_the_rate_flappy() {
     streams_survive_outage(FLAPPY, SessionSettings::default().stream_share, 5_000);
 }
 
-/// DO27's 8 s stall edge (spec 120 § 10.1) with the whole budget given to streams: about 1.5 MB
+/// A partner game's 8 s stall edge (spec 120 § 10.1) with the whole budget given to streams: about 1.5 MB
 /// queue in the outage, past the transport's 1024-fragment reliable window, which used to end
 /// the player with `reliable_overflow` and no grace.
 #[test]

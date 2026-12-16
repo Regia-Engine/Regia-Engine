@@ -40,7 +40,7 @@ the package wins again unless the player chose a preset. `render.get_profile` an
 4. **Confirm (optional; off by default since v0.1.0, `AutoQuality::with_confirm(true)` turns it
    on).** Its GPU timings were not yet trustworthy on the RTX 5080 when v0.1.0 shipped (ADR-173), so
    a first launch uses the table's pick. Once the boot splash is gone and the
-   game-frame warm is back, a probe renderer on a warm worker draws the host's first scene (DO27's
+   game-frame warm is back, a probe renderer on a warm worker draws the host's first scene (a partner game's
    lobby) offscreen at the window's size, back to back, so the GPU reaches its clocks: at least
    0.75 s and 30 frames of warm-up, then 2.25 s timed with GPU timestamps. The visible frames and
    the runtime renderer are untouched, and the splash is never held (ADR-173; before v0.1.0 the
@@ -82,7 +82,7 @@ qualify since v0.8, after the RX 7900 XTX measured the same quality and no extra
 Windows is left out until the texture is measured there. A shared terrain
 draw then caches its photoreal surface in the terrain virtual texture (ADR-117 `Surface` cache,
 both LODs per pixel, so Low's FXAA frame shows no grain). Measured on a GTX 1080 at 1080p on
-DO27's Switchbacks, this took the median from 39 to 76 fps and the 1 % low from 24 to 43, for
+a partner game's Switchbacks, this took the median from 39 to 76 fps and the 1 % low from 24 to 43, for
 about 670 MB more VRAM (card peak 1.9 GB of 8 GB). The texture also stores the terrain horizon,
 so shadowed walls keep the depth they have without it: Europa's Jupiter-shine and Mars's
 circumsolar glow are hidden behind ridges as before. The remaining cost is in the look: ground
@@ -146,7 +146,7 @@ case-insensitively. Every row says where its tier comes from:
 | `steam_deck` | Van Gogh (0x163f), Sephiroth (0x1435) | Deck | measured (`vfx_lab --deck-check` on a Steam Deck OLED (APU 0932; earlier text said LCD), 2026-10-14: GPU 10.3 ms mean in a 25 ms budget; see [Steam Deck](steam-deck.md)) |
 | `adreno_7_8` (Adreno 730–750, 825–840), `mali_high` / `mobile_low` | phones | MobileHigh / MobileLow | guess |
 
-Measured rows come from `cargo xtask bench-do27`: DO27's two maps, three path segments, 1800
+Measured rows come from `cargo xtask bench-partner`: a partner game's two maps, three path segments, 1800
 frames after warm-up, GPU frame p50 / p95. The 5080 was run at 1440p and 4K, the 3080 Ti and the
 GTX 1080 at 1080p. A **by class** row is not measured: it takes the tier of the nearest measured
 row, scaled by public relative performance. A **guess** has no measured neighbor. The probe
@@ -174,7 +174,7 @@ needs 11 000 MiB, High 7 600 MiB, Medium 5 600 MiB (the memory budgets in `memor
 
 ### Adding a GPU
 
-Measure it (`cargo xtask bench-do27`), then add a row above the rows it would otherwise hit:
+Measure it (`cargo xtask bench-partner`), then add a row above the rows it would otherwise hit:
 
 ```ron
 (
@@ -182,7 +182,7 @@ Measure it (`cargo xtask bench-do27`), then add a row above the rows it would ot
     vendor: Some(0x10de),
     any: ["rtx 4070 ti"],
     tier: High,
-    evidence: Measured("RTX 4070 Ti, bench-do27 2026-10-12: High 1440p p95 9.8 / 12.1 ms"),
+    evidence: Measured("RTX 4070 Ti, bench-partner 2026-10-12: High 1440p p95 9.8 / 12.1 ms"),
 )
 ```
 

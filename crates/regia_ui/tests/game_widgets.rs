@@ -2054,9 +2054,9 @@ fn ui_ron_lobby_widgets_refuse_bad_definitions() {
         parse_ui_ron(&typo, "typo", &UiMigrators::default()).is_err(),
         "unknown label fields are refused"
     );
-    let future = LOBBY_WIDGETS_RON.replacen("version: 12", "version: 13", 1);
-    let err = parse_ui_ron(&future, "future", &UiMigrators::default()).expect_err("v13");
-    assert!(err.to_string().contains("13"), "{err}");
+    let future = LOBBY_WIDGETS_RON.replacen("version: 12", "version: 14", 1);
+    let err = parse_ui_ron(&future, "future", &UiMigrators::default()).expect_err("v14");
+    assert!(err.to_string().contains("14"), "{err}");
 }
 
 #[test]
@@ -2086,4 +2086,87 @@ fn preview_samples_fill_empty_widgets_and_leave_full_ones_alone() {
     fill_preview_samples(app.world_mut());
     let world = app.world_mut();
     assert_eq!(world.query::<&RadarBlip>().iter(world).count(), 4);
+}
+
+/// The v13 fields (ADR-14598) round-trip through `write_ui_ron` and spawn: an authored list
+/// selection becomes the list's `ListSelection` and marks its rows `Selected`, the two-element
+/// list spawns none, and a named filter resolves through `UiInputFilters` (any text until a rule
+/// is registered under that name, the rule once it is, any text again once it is unregistered).
+#[test]
+fn ui_ron_authors_list_selection_and_named_filters() {
+    use regia_ui::authoring::TextFilterDef;
+    use regia_ui::list::list_info;
+    use regia_ui::{InputFilter, ListRow, NamedInputFilter, Selected, TextInput, UiInputFilters};
+    let src = include_str!("fixtures/ui.v13.example.ui.ron");
+    let file = parse_ui_ron(src, "v13.ui.ron", &UiMigrators::default()).expect("parses");
+    let written = write_ui_ron(&file).expect("writes");
+    let back = parse_ui_ron(&written, "written", &UiMigrators::default()).expect("reads back");
+    assert_eq!(back, file, "{written}");
+
+    let mut app = ui_app();
+    app.world_mut()
+        .resource_mut::<UiLibrary>()
+        .templates
+        .insert("v13".to_owned(), back);
+    let _root = spawn_ui(app.world_mut(), "v13").expect("spawns");
+    frames(&mut app, 3);
+
+    let info = |app: &mut App, name: &str| {
+        let n = named(app, name);
+        list_info(app.world(), n).expect("a list")
+    };
+    let plain = info(&mut app, "plain");
+    assert_eq!((plain.selection_mode, plain.selected.len()), ("none", 0));
+    let weapons = info(&mut app, "weapons");
+    assert_eq!((weapons.selection_mode, weapons.selected), ("single", vec![4]));
+    let perks = info(&mut app, "perks");
+    assert_eq!((perks.selection_mode, perks.selected), ("multi", vec![0, 2, 5]));
+    let perks_e = named(&mut app, "perks");
+    let world = app.world_mut();
+    let mut marked: Vec<usize> = world
+        .query::<(&ListRow, Has<Selected>)>()
+        .iter(world)
+        .filter(|(row, selected)| row.list == perks_e && *selected)
+        .map(|(row, _)| row.index)
+        .collect();
+    marked.sort_unstable();
+    assert_eq!(marked, [0, 2, 5], "the selected rows are marked");
+
+    let code = named(&mut app, "code");
+    let tag = named(&mut app, "tag");
+    let filter = |app: &App, e: Entity| app.world().get::<TextInput>(e).expect("input").filter;
+    assert_eq!(
+        app.world().get::<NamedInputFilter>(code).map(|f| f.name.as_str()),
+        Some("hex")
+    );
+    assert_eq!(filter(&app, code), InputFilter::Any, "unregistered: any text");
+    fn hex(s: &str) -> bool {
+        s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+    app.world_mut()
+        .resource_mut::<UiInputFilters>()
+        .register("hex", hex);
+    frames(&mut app, 1);
+    assert!(
+        matches!(filter(&app, code), InputFilter::Custom(_)),
+        "registered later, applied"
+    );
+    assert!(!filter(&app, code).accepts("xyz") && filter(&app, code).accepts("c0de"));
+    assert_eq!(
+        filter(&app, tag),
+        InputFilter::Any,
+        "another name stays unregistered"
+    );
+    app.world_mut().resource_mut::<UiInputFilters>().unregister("hex");
+    frames(&mut app, 1);
+    assert_eq!(
+        filter(&app, code),
+        InputFilter::Any,
+        "unregistered again: any text"
+    );
+    // A field spawned after the rule exists takes it at once.
+    let mut registered = UiInputFilters::default();
+    registered.register("clan_tag", hex);
+    let resolved = TextFilterDef::Named("clan_tag".to_owned()).resolve(Some(&registered));
+    assert!(!resolved.accepts("xyz") && resolved.accepts("c0de"));
 }

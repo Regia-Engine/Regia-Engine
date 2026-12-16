@@ -104,7 +104,9 @@ fn an_empty_tests_panel_is_one_sentence() {
         regia_editor::tests_panel::tests_panel,
     );
     assert!(
-        texts.iter().any(|t| t == regia_editor::tests_panel::TESTS_EMPTY),
+        texts
+            .iter()
+            .any(|t| *t == regia_editor::tests_panel::TESTS_EMPTY.text()),
         "{texts:?}"
     );
     for header in ["tags", "owner", "last"] {
@@ -127,7 +129,7 @@ fn size_map_and_reference_graph_without_an_asset_are_one_sentence() {
     assert!(
         texts
             .iter()
-            .any(|t| t == regia_editor::asset_panels::SIZE_MAP_EMPTY),
+            .any(|t| *t == regia_editor::asset_panels::SIZE_MAP_EMPTY.text()),
         "{texts:?}"
     );
     let mut world = World::new();
@@ -139,7 +141,7 @@ fn size_map_and_reference_graph_without_an_asset_are_one_sentence() {
     assert!(
         texts
             .iter()
-            .any(|t| t == regia_editor::asset_panels::REFERENCE_GRAPH_EMPTY),
+            .any(|t| *t == regia_editor::asset_panels::REFERENCE_GRAPH_EMPTY.text()),
         "{texts:?}"
     );
 }

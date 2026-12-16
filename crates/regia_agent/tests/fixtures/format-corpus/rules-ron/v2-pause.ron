@@ -1,5 +1,5 @@
 // The v2 step of `.rules.ron` (spec 124 § 18, ADR-10374): the top-level `pause:` patch, every
-// `PausePolicy` field optional (here: DO27's shape of § 5.4). v1 files have no `pause` field;
+// `PausePolicy` field optional (here: a partner game's shape of § 5.4). v1 files have no `pause` field;
 // the v1 -> v2 migrator rewrites the version number only.
 (
     format_version: 2,

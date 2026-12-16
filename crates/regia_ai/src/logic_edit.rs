@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::BtTaskRegistry;
 use crate::logic::{
-    ActionDef, Binding, EntityVarDef, LOGIC_FORMAT_VERSION, LocalDef, LogicEvent, LogicGraph, LogicGraphDef,
-    LogicGraphError, MAX_RULES, RuleDef, WorldVarDef,
+    ActionDef, Binding, EntityVarDef, LOGIC_FORMAT_VERSION, LocalDef, LogicCommentFrame, LogicEvent,
+    LogicGraph, LogicGraphDef, LogicGraphError, LogicReroute, MAX_RULES, RuleDef, WorldVarDef,
 };
 use crate::state_tree::{Condition, Literal};
 
@@ -126,6 +126,12 @@ pub struct LogicGraphDoc {
     pub rules: Vec<NodeId>,
     /// The id the next added node gets.
     pub next_id: NodeId,
+    /// Comment frames preserved from the `.logic.ron` v3 document (LOG-06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comment_frames: Vec<LogicCommentFrame>,
+    /// Wire reroute points preserved from the `.logic.ron` v3 document (LOG-06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reroutes: Vec<LogicReroute>,
 }
 
 impl Default for LogicGraphDoc {
@@ -229,6 +235,8 @@ impl LogicGraphDoc {
             wires: BTreeMap::new(),
             rules: Vec::new(),
             next_id: 1,
+            comment_frames: Vec::new(),
+            reroutes: Vec::new(),
         }
     }
 
@@ -244,6 +252,8 @@ impl LogicGraphDoc {
             world: def.world.clone(),
             entity_vars: def.entity_vars.clone(),
             world_vars: def.world_vars.clone(),
+            comment_frames: def.comment_frames.clone(),
+            reroutes: def.reroutes.clone(),
             ..Self::new()
         };
         for (ri, rule) in def.rules.iter().enumerate() {
@@ -433,6 +443,8 @@ impl LogicGraphDoc {
             entity_vars: self.entity_vars.clone(),
             world_vars: self.world_vars.clone(),
             rules,
+            comment_frames: self.comment_frames.clone(),
+            reroutes: self.reroutes.clone(),
         }
     }
 

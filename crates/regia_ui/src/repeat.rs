@@ -54,6 +54,53 @@ pub struct RepeatBound {
     pub key: Arc<str>,
 }
 
+/// Automatic per-row height measurement for a virtualized [`RepeatHost`] list (ADR-10239 § 7c,
+/// ADR-14479).
+///
+/// Materialized rows lay out at their natural content height (`height: Auto`) at the list's width;
+/// [`measure_repeat_row_heights`] records each laid-out height by item key into the list's
+/// [`ListHeights`] prefix-sum cache while unmeasured off-screen items keep `estimated_height` (or
+/// [`ListView::item_height`] when `None`). Resizing the list width or scale clears cached heights
+/// so wrapped rows re-measure. No `.ui.ron` format change is required.
+#[derive(Component, Debug, Clone, Default)]
+pub struct MeasuredRowHeights {
+    /// Fallback height (UI px) for items that have not been materialized yet; `None` uses
+    /// [`ListView::item_height`].
+    pub estimated_height: Option<f32>,
+    by_key: HashMap<Arc<str>, f32>,
+    last_width: f32,
+    last_scale: f32,
+}
+
+impl MeasuredRowHeights {
+    /// Creates a measured-height tracker with an explicit `estimated_height` (UI px) for
+    /// unmeasured rows.
+    #[must_use]
+    pub fn new(estimated_height: f32) -> Self {
+        Self {
+            estimated_height: Some(estimated_height.max(1.0)),
+            ..Self::default()
+        }
+    }
+
+    /// Number of distinct item keys whose height has been measured.
+    #[must_use]
+    pub fn measured_count(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// Cached measured height (UI px) for `key`, if measured.
+    #[must_use]
+    pub fn height_of(&self, key: &str) -> Option<f32> {
+        self.by_key.get(key).copied()
+    }
+
+    /// Clears all cached measured heights so visible rows re-measure on the next layout pass.
+    pub fn clear(&mut self) {
+        self.by_key.clear();
+    }
+}
+
 /// What the last pass of a host did (`ui.collection_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RepeatStats {
@@ -104,6 +151,7 @@ struct ViewKey {
     overscan: u32,
     heights: Option<Tick>,
     tiles: bool,
+    measured: bool,
 }
 
 /// One generated copy of the template.
@@ -634,6 +682,7 @@ fn view_key(world: &World, entity: Entity) -> Option<ViewKey> {
         overscan: list.overscan,
         heights: node.get_ref::<ListHeights>().map(|h| h.last_changed()),
         tiles: node.contains::<ListTiles>(),
+        measured: node.contains::<MeasuredRowHeights>(),
     })
 }
 
@@ -724,6 +773,10 @@ fn reconcile_virtual(
     let total = new_keys
         .as_ref()
         .map_or_else(|| host.window.as_ref().map_or(0, |w| w.keys.len()), Vec::len);
+    let has_measured = world.get::<MeasuredRowHeights>(entity).is_some();
+    if has_measured && let Some(keys) = &new_keys {
+        sync_measured_list_heights(world, entity, keys);
+    }
     let view = list_view(world, entity, total);
 
     let Some(mut host) = world.get_mut::<RepeatHost>(entity) else {
@@ -820,7 +873,12 @@ fn reconcile_virtual(
     if let Some(v) = &view {
         for (i, instance) in next.iter().enumerate() {
             let index = range.start + i;
-            let style = crate::list::abs_style(v.geometry.item_rect(index, v.width));
+            let rect = v.geometry.item_rect(index, v.width);
+            let style = if has_measured {
+                crate::list::abs_style_auto_height(rect)
+            } else {
+                crate::list::abs_style(rect)
+            };
             let Some(&row) = instance.roots.first() else {
                 continue;
             };
@@ -1202,6 +1260,7 @@ pub fn agent_collection_state(world: &World, params: &Value) -> Value {
             "error": host.error,
         });
         if host.is_virtual() {
+            let measured = world.get::<MeasuredRowHeights>(entity);
             row["virtual"] = json!(true);
             row["items"] = json!(host.item_count());
             row["materialized"] = json!(host.instance_count());
@@ -1212,6 +1271,8 @@ pub fn agent_collection_state(world: &World, params: &Value) -> Value {
             row["recycled_total"] = json!(host.recycled_total());
             row["row_height"] = json!(host.row_height.name());
             row["row_px"] = json!(world.get::<ListView>(entity).map(|l| l.item_height));
+            row["measured_heights"] = json!(measured.is_some());
+            row["measured_count"] = json!(measured.map_or(0, MeasuredRowHeights::measured_count));
         } else {
             row["virtual"] = json!(false);
         }
@@ -1221,6 +1282,164 @@ pub fn agent_collection_state(world: &World, params: &Value) -> Value {
         out.push(row);
     }
     json!({ "hosts": out, "instances": total, "errors": errors })
+}
+
+/// Rebuilds [`ListHeights`] for a [`MeasuredRowHeights`] list when its collection keys change,
+/// keeping cached heights for surviving keys and pruning removed ones.
+fn sync_measured_list_heights(world: &mut World, entity: Entity, keys: &[Arc<str>]) {
+    let default_h = world
+        .get::<ListView>(entity)
+        .map_or(32.0, |l| l.item_height)
+        .max(1.0);
+    let heights: Vec<f32> = {
+        let Some(mut measured) = world.get_mut::<MeasuredRowHeights>(entity) else {
+            return;
+        };
+        let keep: HashSet<&str> = keys.iter().map(|k| &**k).collect();
+        measured.by_key.retain(|k, _| keep.contains(&**k));
+        let fallback = measured.estimated_height.unwrap_or(default_h).max(1.0);
+        keys.iter()
+            .map(|k| measured.by_key.get(k).copied().unwrap_or(fallback).max(1.0))
+            .collect()
+    };
+    let unchanged = world
+        .get::<ListHeights>(entity)
+        .is_some_and(|existing| existing.0 == heights);
+    if !unchanged {
+        world.entity_mut(entity).insert(ListHeights(heights));
+    }
+}
+
+/// `PostUpdate` (after layout): records laid-out heights of materialized rows on virtualized
+/// repeat lists that carry [`MeasuredRowHeights`] into [`ListHeights`], keeping the scroll anchor
+/// stationary when an overscan row above the viewport changes height (ADR-10239 § 7c, ADR-14479).
+pub fn measure_repeat_row_heights(world: &mut World) {
+    let _span = tracing::trace_span!("ui_repeat_measure_heights").entered();
+    let hosts: Vec<Entity> = match world.get_resource::<RepeatHosts>() {
+        Some(h) => {
+            h.0.iter()
+                .copied()
+                .filter(|&e| world.get::<MeasuredRowHeights>(e).is_some())
+                .collect()
+        }
+        None => return,
+    };
+    if hosts.is_empty() {
+        return;
+    }
+    const EPSILON_UI_PX: f32 = 0.5;
+    let mut any_dirty = false;
+    for entity in hosts {
+        let (width, viewport, scale, default_h) = {
+            let Ok(node) = world.get_entity(entity) else {
+                continue;
+            };
+            let Some(computed) = node.get::<ComputedNode>() else {
+                continue;
+            };
+            let Some(list) = node.get::<ListView>() else {
+                continue;
+            };
+            let scale = computed.scale.max(0.001);
+            let width = computed.rect[2] / scale;
+            let viewport = computed.rect[3] / scale;
+            if width <= 0.0 || !width.is_finite() {
+                continue;
+            }
+            (width, viewport, scale, list.item_height.max(1.0))
+        };
+        let (key_count, anchor_index, samples): (usize, Option<usize>, Vec<(usize, Arc<str>, f32)>) = {
+            let Some(host) = world.get::<RepeatHost>(entity) else {
+                continue;
+            };
+            let Some(window) = &host.window else {
+                continue;
+            };
+            let anchor_index = window
+                .anchor
+                .as_ref()
+                .and_then(|(k, _)| host.positions.get(k).map(|&i| i as usize));
+            let mut samples = Vec::with_capacity(host.instances.len());
+            for (offset, instance) in host.instances.iter().enumerate() {
+                let Some(&row) = instance.roots.first() else {
+                    continue;
+                };
+                let Some(computed) = world.get::<ComputedNode>(row) else {
+                    continue;
+                };
+                let h_ui = computed.rect[3] / scale;
+                if h_ui.is_finite() && h_ui > 0.0 {
+                    samples.push((window.start + offset, instance.key.clone(), h_ui.max(1.0)));
+                }
+            }
+            (window.keys.len(), anchor_index, samples)
+        };
+        let mut changed = false;
+        let mut scroll_delta_ui = 0.0_f32;
+        let existing_len = world.get::<ListHeights>(entity).map(|h| h.0.len());
+        let fallback = {
+            let Some(mut measured) = world.get_mut::<MeasuredRowHeights>(entity) else {
+                continue;
+            };
+            let resized = measured.last_width > 0.0
+                && ((width - measured.last_width).abs() > EPSILON_UI_PX
+                    || (scale - measured.last_scale).abs() > 1e-4);
+            if resized {
+                measured.by_key.clear();
+                changed = true;
+            }
+            measured.last_width = width;
+            measured.last_scale = scale;
+            let fallback = measured.estimated_height.unwrap_or(default_h).max(1.0);
+            for (index, key, h_ui) in samples {
+                let prev = measured.by_key.get(&key).copied().unwrap_or(fallback);
+                let delta = h_ui - prev;
+                let was_known = measured.by_key.contains_key(&key);
+                if delta.abs() > EPSILON_UI_PX || !was_known {
+                    measured.by_key.insert(key, h_ui);
+                }
+                if delta.abs() > EPSILON_UI_PX {
+                    changed = true;
+                    if anchor_index.is_some_and(|a| index < a) {
+                        scroll_delta_ui += delta;
+                    }
+                }
+            }
+            fallback
+        };
+        // The per-item table is rebuilt only when a height or the item count changed; an idle
+        // pass reads the materialized rows and copies nothing that grows with the collection.
+        if changed || existing_len != Some(key_count) {
+            let heights: Vec<f32> = {
+                let (Some(host), Some(measured)) = (
+                    world.get::<RepeatHost>(entity),
+                    world.get::<MeasuredRowHeights>(entity),
+                ) else {
+                    continue;
+                };
+                let Some(window) = &host.window else {
+                    continue;
+                };
+                window
+                    .keys
+                    .iter()
+                    .map(|k| measured.by_key.get(k).copied().unwrap_or(fallback).max(1.0))
+                    .collect()
+            };
+            let total_h: f32 = heights.iter().copied().sum();
+            world.entity_mut(entity).insert(ListHeights(heights));
+            if scroll_delta_ui.abs() > EPSILON_UI_PX
+                && let Some(mut scroll) = world.get_mut::<ScrollOffset>(entity)
+            {
+                let max_scroll = (total_h - viewport).max(0.0) * scale;
+                scroll.0[1] = (scroll.0[1] + scroll_delta_ui * scale).clamp(0.0, max_scroll);
+            }
+            any_dirty = true;
+        }
+    }
+    if any_dirty && let Some(mut dirty) = world.get_resource_mut::<crate::layout::LayoutDirty>() {
+        dirty.mark();
+    }
 }
 
 #[cfg(test)]

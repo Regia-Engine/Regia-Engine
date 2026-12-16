@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/tunnel_sense.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-106, mark: as-is (Stage A: unchanged; the file is the same at regia-absorb-1).
-// Edits: module paths in doc links, doc comments (DO27 plan names dropped, missing docs added).
 
 //! Who hears, sees and takes what underground (the tunnel sense rules).
 //!

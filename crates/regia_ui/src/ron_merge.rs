@@ -848,7 +848,7 @@ mod tests {
     const SOURCE: &str = r#"// HUD layout, hand-written.
 #![enable(implicit_some)]
 (
-    version: 12, // bumped by hand
+    version: 13, // bumped by hand
     root: (
         // Column root.
         style: (direction: column, padding: 16, gap: (8, 8)),
@@ -1054,7 +1054,7 @@ mod tests {
     #[test]
     fn an_older_file_changes_only_its_version_line_when_opened_and_saved() {
         // The designer merges against the upgraded text, so the version line is the only change.
-        let v2 = SOURCE.replacen("version: 12", "version: 2", 1);
+        let v2 = SOURCE.replacen("version: 13", "version: 2", 1);
         let upgraded = crate::authoring::upgrade_ui_ron(&v2, "t").expect("upgrade");
         let old = tree(&upgraded);
         let text = merge_ui_ron(&upgraded, &old, &old).expect("merge");

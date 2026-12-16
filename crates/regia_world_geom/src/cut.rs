@@ -477,3 +477,198 @@ pub fn collar(lattice: &LatticeConstants, counts: &[u16], cut: &LatticeCut) -> V
     }
     out
 }
+
+/// The cut set a cooked section stores: every set bit of `bitmaps` (one [`CutBitmap`] per ground
+/// tile, ascending tile index) as a `(j, i, t)` key. Bits past a tile's cells, and bitmaps of
+/// tiles off the map, are ignored.
+#[must_use]
+pub fn cut_set_of(lattice: &LatticeConstants, bitmaps: &[CutBitmap]) -> BTreeSet<(u32, u32, CellTriangle)> {
+    let per_side = lattice.tiles_per_side();
+    let mut out = BTreeSet::new();
+    for bitmap in bitmaps {
+        let (a, b) = (bitmap.tile % per_side, bitmap.tile / per_side);
+        if b >= per_side {
+            continue;
+        }
+        let (x0, x1) = lattice.tile_cells(a);
+        let (z0, z1) = lattice.tile_cells(b);
+        let cols = u64::from(x1 - x0);
+        let total = 2 * cols * u64::from(z1 - z0);
+        for (w, &word) in bitmap.bits.iter().enumerate() {
+            let mut rest = word;
+            while rest != 0 {
+                let bit = w as u64 * 64 + u64::from(rest.trailing_zeros());
+                rest &= rest - 1;
+                if bit >= total {
+                    continue;
+                }
+                let cell = bit / 2;
+                let t = (bit % 2) as CellTriangle;
+                let (ci, cj) = ((cell % cols) as u32, (cell / cols) as u32);
+                out.insert((z0 + cj, x0 + ci, t));
+            }
+        }
+    }
+    out
+}
+
+/// One edge-connected component of a cut set and its ring loops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutComponent {
+    /// The component's lattice triangles, keys `(j, i, t)`.
+    pub cut: BTreeSet<(u32, u32, CellTriangle)>,
+    /// Its ring loops, each a closed list of lattice vertices (the first not repeated), starting at
+    /// its smallest `(j, i)` vertex; the cut lies on the left of each directed edge.
+    pub rings: Vec<Vec<LatticeVertex>>,
+}
+
+/// Splits `cut` (keys `(j, i, t)`) into components of triangles that share an edge, in ascending
+/// order of each component's smallest key, and walks each component's rings with the cook's own
+/// ring walk. A cooked cut reproduces the cook's union rings, component by component.
+///
+/// # Errors
+///
+/// [`CutError::OffMap`] when a component reaches the map edge, [`CutError::NotSimple`] when a
+/// component's boundary touches itself at a vertex (the cook refuses both, so a cooked cut that
+/// fails here is not a cook's output). The error names the component as `cut@(i,j)`, its smallest
+/// triangle's cell.
+pub fn cut_components(
+    cells: u32,
+    cut: &BTreeSet<(u32, u32, CellTriangle)>,
+) -> Result<Vec<CutComponent>, CutError> {
+    let mut left = cut.clone();
+    let mut out = Vec::new();
+    while let Some(&seed) = left.iter().next() {
+        left.remove(&seed);
+        let mut component = BTreeSet::from([seed]);
+        let mut stack = vec![seed];
+        while let Some((j, i, t)) = stack.pop() {
+            for e in 0..3u8 {
+                if let Some((ni, nj, nt)) = neighbor(cells, i, j, t, e)
+                    && left.remove(&(nj, ni, nt))
+                {
+                    component.insert((nj, ni, nt));
+                    stack.push((nj, ni, nt));
+                }
+            }
+        }
+        let name = format!("cut@({},{})", seed.1, seed.0);
+        let rings = rings_of(cells, &name, &component)?;
+        out.push(CutComponent {
+            cut: component,
+            rings,
+        });
+    }
+    Ok(out)
+}
+
+/// The lattice triangle holding world `(x_mm, z_mm)`: the cell by bisection on the vertex
+/// positions (the last cell closed), then the side of the cell's `(i, j + 1)`–`(i + 1, j)`
+/// diagonal (on it: triangle 0). `None` off the map.
+fn locate_mm(lattice: &LatticeConstants, x_mm: i64, z_mm: i64) -> Option<LatticeTri> {
+    let cells = lattice.cells();
+    let axis = |v: i64| -> Option<u32> {
+        if cells == 0 || v < lattice.vertex_mm(0) || v > lattice.vertex_mm(cells) {
+            return None;
+        }
+        // The largest i < cells with vertex_mm(i) <= v.
+        let (mut lo, mut hi) = (0u32, cells);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if lattice.vertex_mm(mid) <= v {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    };
+    let (i, j) = (axis(x_mm)?, axis(z_mm)?);
+    let (x0, x1) = (lattice.vertex_mm(i), lattice.vertex_mm(i + 1));
+    let (z0, z1) = (lattice.vertex_mm(j), lattice.vertex_mm(j + 1));
+    let (dx, dz) = (i128::from(x1 - x0), i128::from(z1 - z0));
+    let s = i128::from(x_mm - x0) * dz + i128::from(z_mm - z0) * dx;
+    Some((i, j, u8::from(s > dx * dz)))
+}
+
+/// The cooked mouths: the cooked cut ([`cut_set_of`] of `cooked.cut_bitmaps`) split into
+/// [`cut_components`], each named by the mouth portals ([`crate::cooked::CookedPortal::mouth`])
+/// that reach it, and the components of one name merged into one [`MouthCut`] (cut and rings),
+/// in ascending id order.
+///
+/// A component takes the mouth with the most portal points (polygon vertices and nav point, in
+/// XZ) on its triangles, ties to the smaller id; a component no portal point lands on takes the
+/// mouth with the portal point nearest one of its ring vertices (squared millimetres, ties to the
+/// smaller id). A component is left out only when the section has no mouth portal at all.
+///
+/// The cooked cut is the union of every mouth's cut, so two mouths whose cuts share an edge form
+/// one component and come back as one [`MouthCut`] under the id that wins it; the other mouth has
+/// no entry. The cooked section keeps no per-mouth cut to split such a component by.
+///
+/// # Errors
+///
+/// As [`cut_components`].
+pub fn cooked_mouth_cuts(cooked: &crate::cooked::WorldGeomCooked) -> Result<Vec<MouthCut>, CutError> {
+    let lattice = &cooked.lattice;
+    let cut = cut_set_of(lattice, &cooked.cut_bitmaps);
+    let components = cut_components(lattice.cells(), &cut)?;
+    // Mouth portal points in XZ millimetres, by mouth id.
+    let mut points: BTreeMap<&str, Vec<[i64; 2]>> = BTreeMap::new();
+    for portal in &cooked.portals {
+        let Some(mouth) = portal.mouth.as_deref() else {
+            continue;
+        };
+        let at = points.entry(mouth).or_default();
+        at.extend(
+            portal
+                .polygon_mm
+                .iter()
+                .chain(std::iter::once(&portal.nav_mm))
+                .map(|p| [i64::from(p[0]), i64::from(p[2])]),
+        );
+    }
+    let mut by_id: BTreeMap<&str, MouthCut> = BTreeMap::new();
+    for component in components {
+        let mut best: Option<(&str, usize)> = None;
+        for (&id, pts) in &points {
+            let votes = pts
+                .iter()
+                .filter_map(|p| locate_mm(lattice, p[0], p[1]))
+                .filter(|&t| component.cut.contains(&tri_key(t)))
+                .count();
+            if votes > 0 && best.is_none_or(|(_, b)| votes > b) {
+                best = Some((id, votes));
+            }
+        }
+        let id = match best {
+            Some((id, _)) => Some(id),
+            None => {
+                let mut near: Option<(&str, i128)> = None;
+                for (&id, pts) in &points {
+                    for p in pts {
+                        for &(vi, vj) in component.rings.iter().flatten() {
+                            let dx = i128::from(p[0] - lattice.vertex_mm(vi));
+                            let dz = i128::from(p[1] - lattice.vertex_mm(vj));
+                            let d = dx * dx + dz * dz;
+                            if near.is_none_or(|(_, n)| d < n) {
+                                near = Some((id, d));
+                            }
+                        }
+                    }
+                }
+                near.map(|(id, _)| id)
+            }
+        };
+        let Some(id) = id else {
+            continue;
+        };
+        let entry = by_id.entry(id).or_insert_with(|| MouthCut {
+            id: id.to_owned(),
+            cut: BTreeSet::new(),
+            rings: Vec::new(),
+        });
+        entry.cut.extend(component.cut);
+        entry.rings.extend(component.rings);
+    }
+    Ok(by_id.into_values().collect())
+}

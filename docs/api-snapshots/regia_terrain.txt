@@ -52,6 +52,42 @@ BackdropStatus impl PartialEq	derive(PartialEq)
 BackdropStatus impl Resource	derive(Resource)
 BackdropStatus impl Serialize	derive(Serialize)
 BackdropStatus::not_built	pub fn not_built(_: BackdropRing) -> Self
+BakeError	pub enum BakeError { InvalidParams { param: &'static str, message: String }, LimitExceeded { limit: &'static str, estimate: u64, budget: u64 } }
+BakeError impl Clone	derive(Clone)
+BakeError impl Debug	derive(Debug)
+BakeError impl Eq	derive(Eq)
+BakeError impl PartialEq	derive(PartialEq)
+BakePlan	pub struct BakePlan { pub resolution: u32, pub seed: u64, pub world_width: f32, pub height_scale: f32, pub steps: Vec<BakeStep>, pub erosion: ErosionParams, pub talus: f32, pub amount: f32, pub thermal_iterations: u32 }
+BakePlan impl Clone	derive(Clone)
+BakePlan impl Debug	derive(Debug)
+BakeReport	pub struct BakeReport { pub seed: u64, pub resolution: u32, pub steps: Vec<BakeStepReport>, pub totals: BakeTotals }
+BakeReport impl Clone	derive(Clone)
+BakeReport impl Debug	derive(Debug)
+BakeReport impl Eq	derive(Eq)
+BakeReport impl PartialEq	derive(PartialEq)
+BakeStep	pub enum BakeStep { Mountains, Droplet, Thermal }
+BakeStep impl Clone	derive(Clone)
+BakeStep impl Copy	derive(Copy)
+BakeStep impl Debug	derive(Debug)
+BakeStep impl Eq	derive(Eq)
+BakeStep impl PartialEq	derive(PartialEq)
+BakeStep::id	pub const fn id(self) -> &'static str
+BakeStep::parse	pub fn parse(_: &str) -> Option<Self>
+BakeStepReport	pub struct BakeStepReport { pub id: &'static str, pub ms: u64, pub peak_bytes: u64, pub warnings: Vec<BakeWarning> }
+BakeStepReport impl Clone	derive(Clone)
+BakeStepReport impl Debug	derive(Debug)
+BakeStepReport impl Eq	derive(Eq)
+BakeStepReport impl PartialEq	derive(PartialEq)
+BakeTotals	pub struct BakeTotals { pub steps: u32, pub ms: u64, pub peak_bytes: u64, pub warnings: Vec<&'static str> }
+BakeTotals impl Clone	derive(Clone)
+BakeTotals impl Debug	derive(Debug)
+BakeTotals impl Eq	derive(Eq)
+BakeTotals impl PartialEq	derive(PartialEq)
+BakeWarning	pub struct BakeWarning { pub reason: &'static str, pub message: String }
+BakeWarning impl Clone	derive(Clone)
+BakeWarning impl Debug	derive(Debug)
+BakeWarning impl Eq	derive(Eq)
+BakeWarning impl PartialEq	derive(PartialEq)
 BandDrawCounts	pub struct BandDrawCounts { pub color: u64, pub depth: u64, pub velocity: u64, pub receiver: u64, pub cascades: [u64; 4], pub cascade_regions: [u64; 4], pub precip_tile: u64 }
 BandDrawCounts impl Clone	derive(Clone)
 BandDrawCounts impl Copy	derive(Copy)
@@ -95,7 +131,7 @@ Brush impl PartialEq	derive(PartialEq)
 Brush impl Serialize	derive(Serialize)
 Brush::smear	pub fn smear(&self, _: Vec2, _: Vec2, _: Vec2, _: impl FnMut(IVec2, f32))
 Brush::stamp	pub fn stamp(&self, _: Vec2, _: Vec2, _: impl FnMut(IVec2, f32))
-BrushMode	pub enum BrushMode { Raise { amount: f32 }, Lower { amount: f32 }, Flatten, Assign { value: f32 }, Smooth { kernel_radius: u32 }, Noise { amount: f32, wavelength: f32, seed: u32 }, Ramp { start: [f32; 2], end: [f32; 2], start_value: f32, end_value: f32 } }
+BrushMode	pub enum BrushMode { Raise { amount: f32 }, Lower { amount: f32 }, Flatten, Assign { value: f32 }, Smooth { kernel_radius: u32 }, Noise { amount: f32, wavelength: f32, seed: u32 }, Ramp { start: [f32; 2], end: [f32; 2], start_value: f32, end_value: f32 }, ThermalErosion { talus: f32, iterations: u32 }, HydraulicErosion { iterations: u32, rain: f32, sediment: f32, seed: u32 } }
 BrushMode impl Clone	derive(Clone)
 BrushMode impl Copy	derive(Copy)
 BrushMode impl Debug	derive(Debug)
@@ -104,6 +140,7 @@ BrushMode impl Deserialize	derive(Deserialize)
 BrushMode impl PartialEq	derive(PartialEq)
 BrushMode impl Serialize	derive(Serialize)
 BrushMode::inverted	pub fn inverted(self) -> Self
+BrushMode::is_erosion	pub fn is_erosion(&self) -> bool
 BrushMode::name	pub fn name(&self) -> &'static str
 BrushMode::noise_at	pub fn noise_at(_: IVec2, _: f32, _: u32) -> f32
 BrushMode::ramp_at	pub fn ramp_at(_: IVec2, _: [f32; 2], _: [f32; 2], _: f32, _: f32) -> f32
@@ -276,10 +313,6 @@ DEFAULT_GRID_SIZE	pub const DEFAULT_GRID_SIZE: u32
 DEFAULT_LAYER_FADE_FRAMES	pub const DEFAULT_LAYER_FADE_FRAMES: u32
 DEFAULT_PATCH_BUDGET	pub const DEFAULT_PATCH_BUDGET: u32
 DEFAULT_TILE_SIZE	pub const DEFAULT_TILE_SIZE: u32
-DO27_PACKAGE_BUDGET_BYTES	pub const DO27_PACKAGE_BUDGET_BYTES: u64
-DO27_SIM_RESOLUTION	pub const DO27_SIM_RESOLUTION: u32
-DO27_VISUAL_RESOLUTION	pub const DO27_VISUAL_RESOLUTION: u32
-DO27_WORLD_WIDTH_M	pub const DO27_WORLD_WIDTH_M: f32
 DRIVEABLE_DELTA_M	pub const DRIVEABLE_DELTA_M: f32
 DRIVEABLE_SLOPE_RAD	pub const DRIVEABLE_SLOPE_RAD: f32
 DensityMap	pub struct DensityMap { .. }
@@ -767,6 +800,7 @@ LATTICE_RELIEF_RAMP_CELLS	pub const LATTICE_RELIEF_RAMP_CELLS: u32
 LATTICE_RING_FADE_CELLS	pub const LATTICE_RING_FADE_CELLS: u32
 LATTICE_WINDOW_CELLS	pub const LATTICE_WINDOW_CELLS: u32
 LATTICE_WINDOW_MODE	pub const LATTICE_WINDOW_MODE: u32
+LAVA_CYCLE_SECS	pub const LAVA_CYCLE_SECS: f64
 LAYER_WEIGHTS_FORMAT_VERSION	pub const LAYER_WEIGHTS_FORMAT_VERSION: u32
 LEAF_RANK_SCALE	pub const LEAF_RANK_SCALE: f32
 LOD_FADE_FRAMES	pub const LOD_FADE_FRAMES: u64
@@ -809,6 +843,19 @@ LatticeWindow impl Clone	derive(Clone)
 LatticeWindow impl Debug	derive(Debug)
 LatticeWindow impl PartialEq	derive(PartialEq)
 LatticeWindow::byte_at	pub fn byte_at(&self, _: f32, _: f32, _: f32) -> Option<(u8, bool)>
+LavaLook	pub struct LavaLook { pub emissive: [f32; 3], pub luminance: f32, pub ramp: [f32; 3], pub crust_color: [f32; 3], pub crust_coverage: f32, pub crust_scale: f32, pub crust_glow: f32 }
+LavaLook impl Clone	derive(Clone)
+LavaLook impl Copy	derive(Copy)
+LavaLook impl Debug	derive(Debug)
+LavaLook impl Default	impl Default for LavaLook
+LavaLook impl Deserialize	derive(Deserialize)
+LavaLook impl PartialEq	derive(PartialEq)
+LavaLook impl Reflect	derive(Reflect)
+LavaLook impl Serialize	derive(Serialize)
+LavaLook::heat_at	pub fn heat_at(&self, _: [f32; 2]) -> (f32, f32)
+LavaLook::heat_flowing	pub fn heat_flowing(&self, _: [f32; 2], _: [f32; 2], _: f64) -> (f32, f32)
+LavaLook::radiance	pub fn radiance(&self, _: f32) -> [f32; 3]
+LavaLook::validate	pub fn validate(&self) -> Result<(), WaterBodyError>
 LayerAlbedo	pub struct LayerAlbedo { pub name: String, pub tint: [f32; 3], pub texture_mean: Option<[f32; 3]>, pub effective: [f32; 3], pub warning: Option<&'static str> }
 LayerAlbedo impl Clone	derive(Clone)
 LayerAlbedo impl Debug	derive(Debug)
@@ -817,6 +864,14 @@ LayerBakeChunk	pub struct LayerBakeChunk { pub layer: String, pub x: u32, pub z:
 LayerBakeChunk impl Clone	derive(Clone)
 LayerBakeChunk impl Debug	derive(Debug)
 LayerBakeChunk impl PartialEq	derive(PartialEq)
+LayerChunkCells	pub struct LayerChunkCells { pub cells: Vec<u16>, pub unsectioned: bool }
+LayerChunkCells impl Clone	derive(Clone)
+LayerChunkCells impl Component	derive(Component)
+LayerChunkCells impl Debug	derive(Debug)
+LayerChunkCells impl Default	derive(Default)
+LayerChunkCells impl Eq	derive(Eq)
+LayerChunkCells impl PartialEq	derive(PartialEq)
+LayerChunkCells::vis_cell	pub fn vis_cell(&self) -> Option<u16>
 LayerChunkGrid	pub struct LayerChunkGrid { pub span_m: f32, pub root_level: u32, pub chunk_level: u32, pub grid_size: u32, pub range_factor: f32, pub origin: [f32; 2] }
 LayerChunkGrid impl Clone	derive(Clone)
 LayerChunkGrid impl Copy	derive(Copy)
@@ -993,6 +1048,8 @@ MAX_HOLE_RASTER_SIDE	pub const MAX_HOLE_RASTER_SIDE: u32
 MAX_HOLE_WINDOWS	pub const MAX_HOLE_WINDOWS: usize
 MAX_IMPORT_UNDO_SAMPLES	pub const MAX_IMPORT_UNDO_SAMPLES: usize
 MAX_LAYERS	pub const MAX_LAYERS: usize
+MAX_MESH_TRIANGLES	pub const MAX_MESH_TRIANGLES: usize
+MAX_MESH_VERTICES	pub const MAX_MESH_VERTICES: usize
 MAX_PAINTED_INSTANCES	pub const MAX_PAINTED_INSTANCES: usize
 MAX_PAINT_DENSITY	pub const MAX_PAINT_DENSITY: f32
 MAX_PATCH_BUDGET	pub const MAX_PATCH_BUDGET: u32
@@ -1201,6 +1258,14 @@ PlacementOrigin impl Debug	derive(Debug)
 PlacementOrigin impl Default	derive(Default)
 PlacementOrigin impl From	impl From<ScatterPlacementOrigin> for PlacementOrigin
 PlacementOrigin impl PartialEq	derive(PartialEq)
+PlatformClass	pub enum PlatformClass { Desktop, Android }
+PlatformClass impl Clone	derive(Clone)
+PlatformClass impl Copy	derive(Copy)
+PlatformClass impl Debug	derive(Debug)
+PlatformClass impl Eq	derive(Eq)
+PlatformClass impl PartialEq	derive(PartialEq)
+PlatformClass::host	pub fn host() -> Self
+PlatformClass::memory_budget	pub const fn memory_budget(self) -> u64
 ProcgenLayerTarget	pub struct ProcgenLayerTarget { pub graph: String, pub output: String }
 ProcgenLayerTarget impl Clone	derive(Clone)
 ProcgenLayerTarget impl Debug	derive(Debug)
@@ -1264,6 +1329,36 @@ ReferenceChunks impl Debug	derive(Debug)
 ReferenceChunks impl Default	derive(Default)
 ReferenceChunks impl Eq	derive(Eq)
 ReferenceChunks impl PartialEq	derive(PartialEq)
+RegionMask	pub struct RegionMask { .. }
+RegionMask impl Clone	derive(Clone)
+RegionMask impl Debug	derive(Debug)
+RegionMask impl Eq	derive(Eq)
+RegionMask impl PartialEq	derive(PartialEq)
+RegionMask impl StrokeSource	impl StrokeSource<u8> for RegionMask
+RegionMask impl StrokeTarget	impl StrokeTarget<u8> for RegionMask
+RegionMask::bounds	pub fn bounds(&self) -> Option<DirtyRect>
+RegionMask::clear	pub fn clear(&mut self) -> Vec<(IVec2, u8)>
+RegionMask::dimensions	pub fn dimensions(&self) -> UVec2
+RegionMask::from_bytes	pub fn from_bytes(_: u32, _: u32, _: Vec<u8>) -> Option<Self>
+RegionMask::get	pub fn get(&self, _: u32, _: u32) -> u8
+RegionMask::height	pub fn height(&self) -> u32
+RegionMask::invert	pub fn invert(&mut self)
+RegionMask::is_active	pub fn is_active(&self) -> bool
+RegionMask::masked_samples	pub fn masked_samples(&self) -> u64
+RegionMask::new	pub fn new(_: u32, _: u32) -> Option<Self>
+RegionMask::samples	pub fn samples(&self) -> &[u8]
+RegionMask::set	pub fn set(&mut self, _: u32, _: u32, _: u8) -> bool
+RegionMask::set_rect	pub fn set_rect(&mut self, _: u32, _: u32, _: u32, _: u32, _: u8) -> Vec<StrokeSample<u8>>
+RegionMask::weight	pub fn weight(&self, _: IVec2) -> f32
+RegionMask::width	pub fn width(&self) -> u32
+RegionMaskUndo	pub enum RegionMaskUndo { Samples(Vec<StrokeSample<u8>>), Invert, Clear(Vec<(IVec2, u8)>) }
+RegionMaskUndo impl Clone	derive(Clone)
+RegionMaskUndo impl Debug	derive(Debug)
+RegionMaskUndo impl PartialEq	derive(PartialEq)
+RegionMaskUndo::changed	pub fn changed(&self, _: u64) -> u64
+RegionMaskUndo::is_empty	pub fn is_empty(&self) -> bool
+RegionMaskUndo::redo	pub fn redo(&self, _: &mut RegionMask)
+RegionMaskUndo::undo	pub fn undo(&self, _: &mut RegionMask)
 RenderedSurface	pub struct RenderedSurface { .. }
 RenderedSurface impl Clone	derive(Clone)
 RenderedSurface impl Default	derive(Default)
@@ -1849,6 +1944,7 @@ SwellWave::speed	pub fn speed(&self) -> f32
 SwellWave::unit_direction	pub fn unit_direction(&self) -> [f32; 2]
 SwellWave::wave_number	pub fn wave_number(&self) -> f32
 TAIL_MIP	pub const TAIL_MIP: u8
+TERRAIN_COST_VIEWS	pub const TERRAIN_COST_VIEWS: &[TerrainDebugView]
 TERRAIN_DEBUG_VIEWS	pub const TERRAIN_DEBUG_VIEWS: &[TerrainDebugView]
 TERRAIN_FINAL_HEIGHTS_FORMAT_VERSION	pub const TERRAIN_FINAL_HEIGHTS_FORMAT_VERSION: u32
 TERRAIN_LAYERS_FORMAT_VERSION	pub const TERRAIN_LAYERS_FORMAT_VERSION: u32
@@ -1920,6 +2016,8 @@ TerrainDrawStats::last_prepare_ms	pub fn last_prepare_ms(&self) -> f32
 TerrainDrawStats::portal_culled_nodes	pub fn portal_culled_nodes(&self) -> u32
 TerrainDrawStats::selected_nodes	pub fn selected_nodes(&self) -> u32
 TerrainDrawStats::set_record_camera_nodes	pub fn set_record_camera_nodes(&self, _: bool)
+TerrainDrawStats::underside_draws	pub fn underside_draws(&self) -> u64
+TerrainDrawStats::underside_nodes	pub fn underside_nodes(&self) -> u32
 TerrainDrawStats::view_band_draws	pub fn view_band_draws(&self) -> BandDrawCounts
 TerrainDrawStats::virtual_texture	pub fn virtual_texture(&self) -> Option<super::vt::VtStats>
 TerrainDrawStats::virtual_texture_edits	pub fn virtual_texture_edits(&self) -> super::VtEditCounters
@@ -2100,8 +2198,11 @@ TerrainHoles::new_linked	pub fn new_linked() -> Self
 TerrainHoles::request	pub fn request(&self, _: HolesMask)
 TerrainHoles::request_bands	pub fn request_bands(&self, _: Option<std::sync::Arc<crate::mesh_layer::MouthBands>>)
 TerrainHoles::request_lattice	pub fn request_lattice(&self, _: Option<LatticeHoleCut>)
+TerrainHoles::request_underside	pub fn request_underside(&self, _: Option<HolesMask>)
 TerrainHoles::set_filled_by_layer	pub fn set_filled_by_layer(&self, _: &[String])
 TerrainHoles::state	pub fn state(&self) -> TerrainHolesState
+TerrainHoles::underside_pending	pub fn underside_pending(&self) -> bool
+TerrainHoles::underside_shapes	pub fn underside_shapes(&self) -> Option<usize>
 TerrainHoles::with_applied	pub fn with_applied<R>(&self, _: impl FnOnce(&HolesMask) -> R) -> Option<R>
 TerrainHolesIndex	pub struct TerrainHolesIndex { pub bytes: u64 }
 TerrainHolesIndex impl Clone	derive(Clone)
@@ -2133,6 +2234,8 @@ TerrainLayerStream.budget_bytes	pub budget_bytes: u64
 TerrainLayerStream.fade_frames	pub fade_frames: u32
 TerrainLayerStream.max_loads_per_step	pub max_loads_per_step: usize
 TerrainLayerStream.visible_radius	pub visible_radius: f32
+TerrainLayerStream::cell_tagged	pub fn cell_tagged(&self) -> u32
+TerrainLayerStream::chunk_cells	pub fn chunk_cells(&self, _: ChunkKey) -> Option<&LayerChunkCells>
 TerrainLayerStream::fading	pub fn fading(&self) -> u32
 TerrainLayerStream::new	pub fn new(_: f32, _: u64) -> Self
 TerrainLayerStream::reset	pub fn reset(&mut self)
@@ -2294,6 +2397,12 @@ TerrainRayHit impl Clone	derive(Clone)
 TerrainRayHit impl Copy	derive(Copy)
 TerrainRayHit impl Debug	derive(Debug)
 TerrainRayHit impl PartialEq	derive(PartialEq)
+TerrainRegionMask	pub struct TerrainRegionMask(pub RegionMask);
+TerrainRegionMask impl Clone	derive(Clone)
+TerrainRegionMask impl Component	derive(Component)
+TerrainRegionMask impl Debug	derive(Debug)
+TerrainRegionMask impl Eq	derive(Eq)
+TerrainRegionMask impl PartialEq	derive(PartialEq)
 TerrainRelief	pub struct TerrainRelief { pub strata_strength: f32, pub strata_bed_m: f32, pub strata_warp_m: f32, pub strata_ledge: f32, pub strata_dip_deg: f32, pub strata_dip_azimuth_deg: f32, pub strata_drift_m: f32, pub rock_detail: f32, pub talus: f32, pub self_shadow_reach_m: f32, pub cavity: f32, pub glints: f32, pub near_detail: f32, pub mid_relief: f32, pub bounce: f32, pub cliff_relief: f32, pub layer_occlusion: f32 }
 TerrainRelief impl Clone	derive(Clone)
 TerrainRelief impl Copy	derive(Copy)
@@ -2368,6 +2477,7 @@ TerrainSharedDraw::set_splat_weights	pub fn set_splat_weights(&mut self, _: Opti
 TerrainSharedDraw::set_tile_atlas	pub fn set_tile_atlas(&mut self, _: Option<&crate::tile_atlas::TileAtlas>) -> Result<(), TerrainError>
 TerrainSharedDraw::set_tile_atlas_side_cap	pub fn set_tile_atlas_side_cap(&mut self, _: u32)
 TerrainSharedDraw::set_trace_proxy_settings	pub fn set_trace_proxy_settings(&mut self, _: crate::TraceProxySettings)
+TerrainSharedDraw::set_underside	pub fn set_underside(&mut self, _: Option<&crate::HolesMask>)
 TerrainSharedDraw::set_virtual_texture	pub fn set_virtual_texture(&mut self, _: Option<super::vt::VirtualTextureSettings>) -> Result<(), TerrainError>
 TerrainSharedDraw::sky_ambient	pub fn sky_ambient(&self) -> Option<SkyAmbient>
 TerrainSharedDraw::stats	pub fn stats(&self) -> Arc<TerrainDrawStats>
@@ -2377,6 +2487,7 @@ TerrainSharedDraw::tile_atlas	pub fn tile_atlas(&self) -> Option<super::TileAtla
 TerrainSharedDraw::tile_atlas_handle	pub fn tile_atlas_handle(&self) -> crate::tile_atlas::TerrainTileAtlasHandle
 TerrainSharedDraw::trace_proxy_handle	pub fn trace_proxy_handle(&self) -> crate::TerrainTraceProxyHandle
 TerrainSharedDraw::trace_proxy_stats	pub fn trace_proxy_stats(&self) -> Option<crate::TraceProxyStats>
+TerrainSharedDraw::underside	pub fn underside(&self) -> Option<&crate::HolesMask>
 TerrainSharedDraw::update_heights	pub fn update_heights(&mut self, _: &TerrainMap, _: &crate::deform::DirtyRect)
 TerrainSharedDraw::view_count	pub fn view_count(&self) -> usize
 TerrainSharedDraw::vt_handle	pub fn vt_handle(&self) -> super::vt::TerrainVtHandle
@@ -2689,7 +2800,7 @@ VtStats impl Debug	derive(Debug)
 VtStats impl Default	derive(Default)
 VtStats impl PartialEq	derive(PartialEq)
 VtStats impl Serialize	derive(Serialize)
-WaterBody	pub struct WaterBody { pub shape: WaterShape, pub look: WaterLook, pub obstacles: Vec<WaterObstacle>, pub ice: Option<IceShelf>, pub manning_n: f32, pub swell: Option<Swell>, pub ocean: Option<FftOcean>, pub parked_ocean: Option<FftOcean> }
+WaterBody	pub struct WaterBody { pub shape: WaterShape, pub look: WaterLook, pub obstacles: Vec<WaterObstacle>, pub ice: Option<IceShelf>, pub manning_n: f32, pub swell: Option<Swell>, pub ocean: Option<FftOcean>, pub parked_ocean: Option<FftOcean>, pub tier: Option<WaterTier> }
 WaterBody impl Clone	derive(Clone)
 WaterBody impl Component	derive(Component)
 WaterBody impl Debug	derive(Debug)
@@ -2704,9 +2815,12 @@ WaterBody::bounds	pub fn bounds(&self) -> ([f32; 3], [f32; 3])
 WaterBody::bounds_at	pub fn bounds_at(&self, _: bool, _: &WaterClock) -> ([f32; 3], [f32; 3])
 WaterBody::bounds_on	pub fn bounds_on(&self, _: bool) -> ([f32; 3], [f32; 3])
 WaterBody::drawn_for	pub fn drawn_for(&self, _: WaterTier, _: bool) -> Cow<'_, WaterBody>
+WaterBody::drawn_tier	pub fn drawn_tier(&self, _: WaterTier) -> WaterTier
 WaterBody::drawn_with	pub fn drawn_with(&self, _: WaterTier, _: bool) -> Cow<'_, WaterBody>
 WaterBody::fallback_swell	pub fn fallback_swell(&self) -> Option<Cow<'_, Swell>>
 WaterBody::length	pub fn length(&self) -> f32
+WaterBody::low_refraction_at	pub fn low_refraction_at(&self, _: WaterTier) -> bool
+WaterBody::mesh	pub fn mesh(_: Vec<WaterMeshVertex>, _: Vec<u32>, _: regia_core::glam::Mat4, _: WaterLook) -> Result<Self, WaterBodyError>
 WaterBody::outline	pub fn outline(_: f32, _: Vec<[f32; 2]>, _: WaterLook) -> Self
 WaterBody::outline_with_holes	pub fn outline_with_holes(_: f32, _: Vec<[f32; 2]>, _: Vec<Vec<[f32; 2]>>, _: WaterLook) -> Self
 WaterBody::plane	pub fn plane(_: [f32; 3], _: [f32; 2], _: WaterLook) -> Self
@@ -2714,13 +2828,15 @@ WaterBody::point_speeds	pub fn point_speeds(&self) -> Vec<f32>
 WaterBody::probe	pub fn probe(&self, _: f32, _: f32) -> Option<WaterPoint>
 WaterBody::raycast	pub fn raycast(&self, _: [f32; 3], _: [f32; 3], _: f32, _: &WaterClock) -> Option<WaterHit>
 WaterBody::raycast_on	pub fn raycast_on(&self, _: [f32; 3], _: [f32; 3], _: f32, _: &WaterClock, _: Option<&ShoreField>) -> Option<WaterHit>
+WaterBody::reads_scene_at	pub fn reads_scene_at(&self, _: WaterTier) -> bool
 WaterBody::ribbon	pub fn ribbon(_: Vec<RibbonPoint>, _: WaterLook) -> Self
+WaterBody::set_surface_mesh	pub fn set_surface_mesh(&mut self, _: Vec<WaterMeshVertex>, _: Vec<u32>) -> Result<(), WaterBodyError>
 WaterBody::set_wave_mode	pub fn set_wave_mode(&mut self, _: WaveMode) -> Result<(), WaterBodyError>
 WaterBody::surface	pub fn surface(&self, _: f32, _: f32, _: &WaterClock) -> Option<WaterSurface>
 WaterBody::surface_on	pub fn surface_on(&self, _: f32, _: f32, _: &WaterClock, _: Option<&ShoreField>) -> Option<WaterSurface>
 WaterBody::validate	pub fn validate(&self) -> Result<(), WaterBodyError>
 WaterBody::wave_mode	pub fn wave_mode(&self) -> Option<WaveMode>
-WaterBodyError	pub enum WaterBodyError { TooFewPoints(usize), NotFinite(&'static str), NotPositive(&'static str), OutOfRange { name: &'static str, value: f32, min: f32, max: f32 }, DuplicatePoint(usize, usize), TooManyWaves { got: usize, max: usize }, SwellFolds(f32), SwellNeedsPlane, OceanNeedsPlane, OceanTiles, OceanGrid(u32), CausticsTier, ShaftSteps(u32), OutlineTooFewPoints(usize), OutlineTooManyPoints { got: usize, max: usize }, OutlineTooManyHoles { got: usize, max: usize }, OutlineDegenerate(&'static str), OutlineSelfIntersects, OutlineInvalidHole { index: usize, reason: &'static str } }
+WaterBodyError	pub enum WaterBodyError { TooFewPoints(usize), NotFinite(&'static str), NotPositive(&'static str), OutOfRange { name: &'static str, value: f32, min: f32, max: f32 }, DuplicatePoint(usize, usize), TooManyWaves { got: usize, max: usize }, SwellFolds(f32), SwellNeedsPlane, OceanNeedsPlane, OceanTiles, OceanGrid(u32), CausticsTier, ShaftSteps(u32), OutlineTooFewPoints(usize), OutlineTooManyPoints { got: usize, max: usize }, OutlineTooManyHoles { got: usize, max: usize }, OutlineDegenerate(&'static str), OutlineSelfIntersects, OutlineInvalidHole { index: usize, reason: &'static str }, MeshIndices(&'static str), MeshDegenerate(&'static str), MeshTooLarge { what: &'static str, got: usize, max: usize } }
 WaterBodyError impl Clone	derive(Clone)
 WaterBodyError impl Debug	derive(Debug)
 WaterBodyError impl Error	derive(Error)
@@ -2757,7 +2873,7 @@ WaterHit impl Copy	derive(Copy)
 WaterHit impl Debug	derive(Debug)
 WaterHit impl PartialEq	derive(PartialEq)
 WaterHit impl Serialize	derive(Serialize)
-WaterLook	pub struct WaterLook { pub absorption: [f32; 3], pub scattering: f32, pub scatter_color: [f32; 3], pub roughness: f32, pub normal_strength: f32, pub ripple_scale: f32, pub refraction: f32, pub wet_height: f32, pub wet_width: f32, pub wet_darkening: f32, pub foam: f32, pub glint: f32, pub caustics: WaterCaustics }
+WaterLook	pub struct WaterLook { pub absorption: [f32; 3], pub scattering: f32, pub scatter_color: [f32; 3], pub roughness: f32, pub normal_strength: f32, pub ripple_scale: f32, pub refraction: f32, pub low_refraction: bool, pub wet_height: f32, pub wet_width: f32, pub wet_darkening: f32, pub foam: f32, pub glint: f32, pub caustics: WaterCaustics, pub lava: Option<LavaLook> }
 WaterLook impl Clone	derive(Clone)
 WaterLook impl Copy	derive(Copy)
 WaterLook impl Debug	derive(Debug)
@@ -2767,9 +2883,21 @@ WaterLook impl PartialEq	derive(PartialEq)
 WaterLook impl Reflect	derive(Reflect)
 WaterLook impl Serialize	derive(Serialize)
 WaterLook::clear_stream	pub fn clear_stream() -> Self
+WaterLook::is_lava	pub fn is_lava(&self) -> bool
 WaterLook::lake	pub fn lake() -> Self
+WaterLook::lava	pub fn lava(_: LavaLook) -> Self
 WaterLook::ocean	pub fn ocean() -> Self
 WaterLook::validate	pub fn validate(&self) -> Result<(), WaterBodyError>
+WaterMeshVertex	pub struct WaterMeshVertex { pub position: [f32; 3], pub flow: [f32; 2], pub depth: Option<f32> }
+WaterMeshVertex impl Clone	derive(Clone)
+WaterMeshVertex impl Copy	derive(Copy)
+WaterMeshVertex impl Debug	derive(Debug)
+WaterMeshVertex impl Deserialize	derive(Deserialize)
+WaterMeshVertex impl PartialEq	derive(PartialEq)
+WaterMeshVertex impl Reflect	derive(Reflect)
+WaterMeshVertex impl Serialize	derive(Serialize)
+WaterMeshVertex::at	pub const fn at(_: [f32; 3]) -> Self
+WaterMeshVertex::transformed	pub fn transformed(self, _: &Mat4) -> Self
 WaterObstacle	pub struct WaterObstacle { pub position: [f32; 3], pub radius: f32, pub strength: f32 }
 WaterObstacle impl Clone	derive(Clone)
 WaterObstacle impl Copy	derive(Copy)
@@ -2867,7 +2995,7 @@ WaterShadeInput impl Clone	derive(Clone)
 WaterShadeInput impl Copy	derive(Copy)
 WaterShadeInput impl Debug	derive(Debug)
 WaterShadeInput impl PartialEq	derive(PartialEq)
-WaterShape	pub enum WaterShape { Plane { center: [f32; 3], half_extent: [f32; 2], flow: [f32; 2] }, Ribbon { points: Vec<RibbonPoint> }, Outline { level: f32, outline: Vec<[f32; 2]>, holes: Vec<Vec<[f32; 2]>>, flow: [f32; 2] } }
+WaterShape	pub enum WaterShape { Plane { center: [f32; 3], half_extent: [f32; 2], flow: [f32; 2] }, Ribbon { points: Vec<RibbonPoint> }, Outline { level: f32, outline: Vec<[f32; 2]>, holes: Vec<Vec<[f32; 2]>>, flow: [f32; 2] }, Mesh { vertices: Vec<WaterMeshVertex>, indices: Vec<u32> } }
 WaterShape impl Clone	derive(Clone)
 WaterShape impl Debug	derive(Debug)
 WaterShape impl Deserialize	derive(Deserialize)
@@ -2895,7 +3023,9 @@ WaterTier impl Default	derive(Default)
 WaterTier impl Deserialize	derive(Deserialize)
 WaterTier impl Eq	derive(Eq)
 WaterTier impl Hash	derive(Hash)
+WaterTier impl Ord	derive(Ord)
 WaterTier impl PartialEq	derive(PartialEq)
+WaterTier impl PartialOrd	derive(PartialOrd)
 WaterTier impl Reflect	derive(Reflect)
 WaterTier impl Serialize	derive(Serialize)
 WaterTier::composites	pub fn composites(self) -> bool
@@ -2941,6 +3071,7 @@ apply_op	pub fn apply_op(_: &mut World, _: Entity, _: &EditLayerOp) -> Result<Ed
 apply_scatter_stroke	pub fn apply_scatter_stroke(_: &Terrain, _: &mut TerrainScatterPaint, _: &mut TerrainEdits, _: &ScatterSet, _: &ScatterBrush, _: &[Vec2]) -> Result<StrokeUndo, ScatterPaintError>
 apply_stroke	pub fn apply_stroke(_: &mut Terrain, _: Option<&mut TerrainPaint>, _: &mut TerrainEdits, _: &Brush, _: &[Vec2]) -> Result<StrokeUndo, TerrainEditError>
 apply_stroke_local	pub fn apply_stroke_local(_: &mut Terrain, _: Option<&mut TerrainPaint>, _: &mut TerrainEdits, _: &Brush, _: &[Vec2], _: &OriginOffset) -> Result<StrokeUndo, TerrainEditError>
+apply_stroke_masked	pub fn apply_stroke_masked(_: &mut Terrain, _: Option<&mut TerrainPaint>, _: &mut TerrainEdits, _: &Brush, _: &[Vec2], _: Option<std::sync::Arc<brush::RegionMask>>) -> Result<StrokeUndo, TerrainEditError>
 apply_terrain_height_patches	pub fn apply_terrain_height_patches(_: Commands, _: Option<Res<TerrainHeightPatches>>, _: Query<(Entity, &mut crate::Terrain, Option<&mut crate::TerrainEdits>, Option<&mut crate::TerrainEditLayers>)>, _: MessageWriter<TerrainHeightsChanged>)
 attach_ring	pub fn attach_ring(_: &Terrain, _: &HeightMips, _: &LodSelection, _: [f32; 2], _: &[[f32; 3]]) -> Vec<[f32; 3]>
 attach_ring_detail	pub fn attach_ring_detail(_: &Terrain, _: &HeightMips, _: &LodSelection, _: [f32; 2], _: &[[f32; 3]]) -> Vec<RingAttach>
@@ -2962,6 +3093,18 @@ backdrop::RingProfileOverlay	pub use RingProfileOverlay
 backdrop::RingWidth	pub use RingWidth
 backdrop::build_visual_map	pub use build_visual_map
 backdrop::extend_visual_map	pub use extend_visual_map
+bake	pub fn bake(_: &BakePlan, _: u64) -> Result<BakeReport, BakeError>
+bake_report	pub mod bake_report
+bake_report::BakeError	pub use BakeError
+bake_report::BakePlan	pub use BakePlan
+bake_report::BakeReport	pub use BakeReport
+bake_report::BakeStep	pub use BakeStep
+bake_report::BakeStepReport	pub use BakeStepReport
+bake_report::BakeTotals	pub use BakeTotals
+bake_report::BakeWarning	pub use BakeWarning
+bake_report::PlatformClass	pub use PlatformClass
+bake_report::bake	pub use bake
+bake_report::estimate_peak_bytes	pub use estimate_peak_bytes
 bake_scenery_colliders	pub fn bake_scenery_colliders(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin, _: impl FnMut(&str) -> Option<MeshExtent>, _: &SceneryColliderSettings) -> Result<Vec<SceneryCollider>, ScatterError>
 bake_scenery_colliders_with_painted	pub fn bake_scenery_colliders_with_painted(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin, _: &PaintedScatter, _: impl FnMut(&str) -> Option<MeshExtent>, _: &SceneryColliderSettings) -> Result<Vec<SceneryCollider>, ScatterError>
 bounce	pub mod bounce
@@ -3010,6 +3153,7 @@ brush::BrushSender impl Debug	derive(Debug)
 brush::BrushSender::draw_pixel	impl<V> BrushSender<V>: pub fn draw_pixel(&self, _: IVec2, _: f32, _: f32) -> bool
 brush::BrushSender::end_stroke	impl<V> BrushSender<V>: pub fn end_stroke(&self) -> bool
 brush::BrushSender::start_stroke	impl<V> BrushSender<V>: pub fn start_stroke(&self, _: Brush, _: Arc<GridSnapshot<V>>, _: u32) -> bool
+brush::BrushSender::start_stroke_masked	impl<V> BrushSender<V>: pub fn start_stroke_masked(&self, _: Brush, _: Arc<GridSnapshot<V>>, _: u32, _: Option<Arc<RegionMask>>) -> bool
 brush::BrushShape	pub use BrushShape
 brush::BrushStroke	pub struct BrushStroke<V> { .. }
 brush::BrushStroke impl Clone	derive(Clone)
@@ -3019,23 +3163,28 @@ brush::BrushStroke::draw_pixel	impl<V: BrushValue> BrushStroke<V>: pub fn draw_p
 brush::BrushStroke::finish	impl<V: BrushValue> BrushStroke<V>: pub fn finish(self, _: UVec2) -> StrokeRecord<V>
 brush::BrushStroke::finish_into	impl<V: BrushValue> BrushStroke<V>: pub fn finish_into(mut self, _: &mut impl StrokeTarget<V>) -> StrokeRecord<V>
 brush::BrushStroke::flush	impl<V: BrushValue> BrushStroke<V>: pub fn flush(&mut self, _: &mut impl StrokeTarget<V>) -> StrokeFlush
+brush::BrushStroke::needs_resolve	impl<V: BrushValue> BrushStroke<V>: pub fn needs_resolve(&self) -> bool
 brush::BrushStroke::new	impl<V: BrushValue> BrushStroke<V>: pub fn new(_: Brush, _: u32) -> Self
 brush::BrushStroke::pending	impl<V: BrushValue> BrushStroke<V>: pub fn pending(&self) -> usize
+brush::BrushStroke::resolve_erosion	impl<V: BrushValue> BrushStroke<V>: pub fn resolve_erosion(&mut self, _: &impl StrokeSource<V>)
 brush::BrushStroke::smear	impl<V: BrushValue> BrushStroke<V>: pub fn smear(&mut self, _: &impl StrokeSource<V>, _: Vec2, _: Vec2, _: Vec2, _: f32)
 brush::BrushStroke::stamp	impl<V: BrushValue> BrushStroke<V>: pub fn stamp(&mut self, _: &impl StrokeSource<V>, _: Vec2, _: Vec2, _: f32)
 brush::BrushStroke::take_batch	impl<V: BrushValue> BrushStroke<V>: pub fn take_batch(&mut self, _: UVec2) -> StrokeBatch<V>
 brush::BrushStroke::touched	impl<V: BrushValue> BrushStroke<V>: pub fn touched(&self) -> usize
+brush::BrushStroke::with_mask	impl<V: BrushValue> BrushStroke<V>: pub fn with_mask(_: Brush, _: u32, _: Option<Arc<RegionMask>>) -> Self
 brush::BrushTarget	pub use BrushTarget
 brush::BrushThread	pub use BrushThread
 brush::BrushThreadEvent	pub enum BrushThreadEvent<V> { Batch(StrokeBatch<V>), Finished(StrokeRecord<V>) }
 brush::BrushThreadEvent impl Clone	derive(Clone)
 brush::BrushThreadEvent impl Debug	derive(Debug)
-brush::BrushThreadMessage	pub enum BrushThreadMessage<V> { StartStroke { brush: Brush, source: Arc<GridSnapshot<V>>, tile_size: u32 }, EndStroke, Pixel(BrushPixelMessage) }
+brush::BrushThreadMessage	pub enum BrushThreadMessage<V> { StartStroke { brush: Brush, source: Arc<GridSnapshot<V>>, tile_size: u32 }, StartStrokeMasked { brush: Brush, source: Arc<GridSnapshot<V>>, tile_size: u32, mask: Option<Arc<RegionMask>> }, EndStroke, Pixel(BrushPixelMessage) }
 brush::BrushThreadMessage impl Clone	derive(Clone)
 brush::BrushThreadMessage impl Debug	derive(Debug)
 brush::BrushValue	pub trait BrushValue: Copy + Default + PartialEq + std::fmt::Debug + Send + Sync + 'static { fn raise(self, _: f32) -> Self; fn lerp_to(self, _: f32, _: f32) -> Self; fn to_mean(self) -> f32; fn smooth_to(self, _: f32, _: f32) -> Self; .. }
 brush::BrushValue impl BrushValue	impl BrushValue for f32
 brush::BrushValue impl BrushValue	impl BrushValue for u8
+brush::BrushValue::from_height_f32	fn from_height_f32(_: f32) -> Option<Self> { .. }
+brush::BrushValue::to_height_f64	fn to_height_f64(self) -> Option<f64> { .. }
 brush::CircleRaster	pub struct CircleRaster(pub f32);
 brush::CircleRaster impl BrushRaster	impl BrushRaster for CircleRaster
 brush::CircleRaster impl Clone	derive(Clone)
@@ -3079,6 +3228,8 @@ brush::RectRaster	pub struct RectRaster(pub f32, pub f32);
 brush::RectRaster impl BrushRaster	impl BrushRaster for RectRaster
 brush::RectRaster impl Clone	derive(Clone)
 brush::RectRaster impl Debug	derive(Debug)
+brush::RegionMask	pub use RegionMask
+brush::RegionMaskUndo	pub use RegionMaskUndo
 brush::SmearPixels	pub struct SmearPixels<R> { .. }
 brush::SmearPixels impl Clone	derive(Clone)
 brush::SmearPixels impl Debug	derive(Debug)
@@ -3122,6 +3273,7 @@ brush::StrokeData::len	impl<V: Copy> StrokeData<V>: pub fn len(&self) -> usize
 brush::StrokeData::original_pixel_value	impl<V: Copy> StrokeData<V>: pub fn original_pixel_value(&self, _: IVec2) -> Option<&V>
 brush::StrokeData::set_latest	impl<V: Copy> StrokeData<V>: pub fn set_latest(&mut self, _: IVec2, _: V)
 brush::StrokeData::sorted	impl<V: Copy> StrokeData<V>: pub fn sorted(&self) -> Vec<(IVec2, StrokeElement<V>)>
+brush::StrokeData::strength	impl<V: Copy> StrokeData<V>: pub fn strength(&self, _: IVec2) -> f32
 brush::StrokeData::update_strength	impl<V: Copy> StrokeData<V>: pub fn update_strength(&mut self, _: IVec2, _: f32, _: impl FnOnce() -> Option<V>) -> Option<V>
 brush::StrokeElement	pub struct StrokeElement<V> { pub strength: f32, pub original_value: V, pub latest_value: V }
 brush::StrokeElement impl Clone	derive(Clone)
@@ -3142,13 +3294,29 @@ brush::StrokeSample impl PartialEq	derive(PartialEq)
 brush::StrokeSource	pub trait StrokeSource<V> { fn size(&self) -> UVec2; fn read(&self, _: IVec2) -> Option<V>; .. }
 brush::StrokeSource::read_clamped	fn read_clamped(&self, _: IVec2) -> Option<V> { .. }
 brush::StrokeTarget	pub trait StrokeTarget<V>: StrokeSource<V> { fn write(&mut self, _: IVec2, _: V); .. }
+brush::TerrainRegionMask	pub use TerrainRegionMask
 brush::TileCoord	pub type TileCoord = (u32, u32)
 brush::accept_messages	pub fn accept_messages<V: BrushValue>(_: &Receiver<BrushThreadMessage<V>>, _: &Sender<BrushThreadEvent<V>>)
 brush::chunks	pub mod chunks
 brush::chunks::StrokeChunks	pub use brush::StrokeChunks
 brush::chunks::TileCoord	pub use brush::TileCoord
 brush::chunks::union_rect	pub use brush::union_rect
+brush::erosion	pub mod erosion
+brush::erosion::DEFAULT_EROSION_ITERATIONS	pub const DEFAULT_EROSION_ITERATIONS: u32
+brush::erosion::DEFAULT_HYDRAULIC_RAIN	pub const DEFAULT_HYDRAULIC_RAIN: f32
+brush::erosion::DEFAULT_HYDRAULIC_SEDIMENT	pub const DEFAULT_HYDRAULIC_SEDIMENT: f32
+brush::erosion::DEFAULT_THERMAL_TALUS	pub const DEFAULT_THERMAL_TALUS: f32
+brush::erosion::MAX_EROSION_ITERATIONS	pub const MAX_EROSION_ITERATIONS: u32
+brush::erosion::MAX_EROSION_SOLVE_SAMPLES	pub const MAX_EROSION_SOLVE_SAMPLES: u64
+brush::erosion::MAX_HYDRAULIC_FACTOR	pub const MAX_HYDRAULIC_FACTOR: f32
+brush::erosion::MAX_THERMAL_TALUS	pub const MAX_THERMAL_TALUS: f32
+brush::erosion::MIN_HYDRAULIC_FACTOR	pub const MIN_HYDRAULIC_FACTOR: f32
 brush::map_scale	pub fn map_scale(_: &crate::TerrainMap) -> Vec2
+brush::mask	pub mod mask
+brush::mask::MAX_REGION_MASK_SIDE	pub const MAX_REGION_MASK_SIDE: u32
+brush::mask::RegionMask	pub use RegionMask
+brush::mask::RegionMaskUndo	pub use RegionMaskUndo
+brush::mask::TerrainRegionMask	pub use TerrainRegionMask
 brush::raster	pub mod raster
 brush::raster::BrushPixel	pub use brush::BrushPixel
 brush::raster::BrushRaster	pub use brush::BrushRaster
@@ -3254,6 +3422,7 @@ brush::source::StampMask::new	pub fn new(_: u32, _: u32, _: Vec<f32>) -> Option<
 brush::source::StampMask::sample	pub fn sample(&self, _: Vec2, _: bool) -> f32
 brush::source::StampMask::size	pub fn size(&self) -> (u32, u32)
 brush::stroke_heights	pub fn stroke_heights(_: &mut crate::TerrainMap, _: &Brush, _: &[Vec2], _: u32) -> StrokeRecord<f32>
+brush::stroke_heights_masked	pub fn stroke_heights_masked(_: &mut crate::TerrainMap, _: &Brush, _: &[Vec2], _: u32, _: Option<Arc<RegionMask>>) -> StrokeRecord<f32>
 brush::union_rect	pub fn union_rect(_: DirtyRect, _: DirtyRect) -> DirtyRect
 brush::world_to_sample	pub fn world_to_sample(_: &crate::TerrainMap, _: f32, _: f32) -> Vec2
 brush_outline	pub fn brush_outline(_: &TerrainMap, _: Vec2, _: &brush::BrushShape, _: u32) -> Vec<glam::Vec3>
@@ -3326,6 +3495,7 @@ cooked_terrain::r16_height	pub fn r16_height(_: u16, _: f32, _: f32) -> f32
 couple_scene_wind	pub fn couple_scene_wind(_: Commands, _: Option<Res<regia_scene::weather::SceneWind>>, _: Option<ResMut<TerrainWind>>, _: Local<Option<TerrainWind>>)
 crater_dirty_rect	pub fn crater_dirty_rect(_: &TerrainMap, _: &Crater) -> DirtyRect
 debug_view	pub mod debug_view
+debug_view::TERRAIN_COST_VIEWS	pub use TERRAIN_COST_VIEWS
 debug_view::TERRAIN_DEBUG_VIEWS	pub use TERRAIN_DEBUG_VIEWS
 debug_view::TerrainDebugView	pub use TerrainDebugView
 debug_view::TerrainDebugViewControl	pub use TerrainDebugViewControl
@@ -3345,11 +3515,6 @@ deform::ScorchMark	pub use ScorchMark
 deform::apply_crater	pub use apply_crater
 deform::crater_dirty_rect	pub use crater_dirty_rect
 despawn_other_levels	pub fn despawn_other_levels(_: &mut World, _: &str) -> usize
-do27_gap	pub mod do27_gap
-do27_gap::GapShot	pub use GapShot
-do27_gap::GapSun	pub use GapSun
-do27_gap::render_gap_shot	pub use render_gap_shot
-do27_gpu_budgets	pub fn do27_gpu_budgets() -> &'static[GpuBudget]
 droplet_erode	pub fn droplet_erode(_: &mut[f32], _: u32, _: &ErosionParams, _: u64)
 edit	pub mod edit
 edit::EDIT_CELL_SIZE	pub use EDIT_CELL_SIZE
@@ -3368,6 +3533,7 @@ edit::TerrainStrokeSession	pub use TerrainStrokeSession
 edit::apply_height_patch	pub use apply_height_patch
 edit::apply_stroke	pub use apply_stroke
 edit::apply_stroke_local	pub use apply_stroke_local
+edit::apply_stroke_masked	pub use apply_stroke_masked
 edit::brush_outline	pub use brush_outline
 edit::brush_outline_local	pub use brush_outline_local
 edit::cook_all_tiles	pub use cook_all_tiles
@@ -3440,6 +3606,7 @@ edit_layers::reconcile_world_base	pub fn reconcile_world_base(_: &mut World, _: 
 edit_layers::set_active_layer	pub use set_active_layer
 edit_layers_path	pub fn edit_layers_path(_: &Path) -> PathBuf
 encode_r16	pub fn encode_r16(_: &Heightfield, _: RawEndian) -> Vec<u8>
+estimate_peak_bytes	pub fn estimate_peak_bytes(_: &BakePlan) -> Result<u64, BakeError>
 eval_node_vertex_filtered	pub fn eval_node_vertex_filtered(_: &TerrainMap, _: &crate::height_mips::HeightMips, _: &CdlodConfig, _: QuadNode, _: u32, _: u32, _: u32, _: f32) -> [f32; 3]
 export_heights	pub fn export_heights(_: &TerrainMap) -> HeightExport
 extend_visual_map	pub fn extend_visual_map(_: &TerrainMap, _: &BackdropRing) -> Result<TerrainMap, BackdropError>
@@ -3477,6 +3644,10 @@ fill_visibility	pub fn fill_visibility(_: FillCanyonScope, _: f32, _: f32, _: f3
 final_heights_migration_sources	pub fn final_heights_migration_sources() -> &'static[u32]
 final_heights_schema_fingerprint	pub fn final_heights_schema_fingerprint() -> String
 foliage_transmission_words	pub fn foliage_transmission_words() -> [[f32; 4]; 2]
+gap_shot	pub mod gap_shot
+gap_shot::GapShot	pub use GapShot
+gap_shot::GapSun	pub use GapSun
+gap_shot::render_gap_shot	pub use render_gap_shot
 generate	pub mod generate
 generate::ErosionParams	pub use ErosionParams
 generate::droplet_erode	pub use droplet_erode
@@ -3536,6 +3707,7 @@ gpu::TerrainGpu::dense_node_count	pub fn dense_node_count(&self) -> usize
 gpu::TerrainGpu::depth_format	pub fn depth_format(&self) -> wgpu::TextureFormat
 gpu::TerrainGpu::draw_mouth_bands	pub fn draw_mouth_bands<'a>(&'a self, _: &mut wgpu::RenderPass<'a>, _: regia_render::SharedPass) -> bool
 gpu::TerrainGpu::draw_shared	pub fn draw_shared<'a>(&'a self, _: &mut wgpu::RenderPass<'a>, _: regia_render::SharedPass, _: &LodSelection, _: usize)
+gpu::TerrainGpu::draw_underside	pub fn draw_underside<'a>(&'a self, _: &mut wgpu::RenderPass<'a>, _: regia_render::SharedPass, _: &LodSelection) -> bool
 gpu::TerrainGpu::encode_sun_shadow	pub fn encode_sun_shadow(&self, _: &mut wgpu::CommandEncoder)
 gpu::TerrainGpu::encode_vt_after	pub fn encode_vt_after(&self, _: &mut wgpu::CommandEncoder)
 gpu::TerrainGpu::encode_vt_before	pub fn encode_vt_before(&self, _: &mut wgpu::CommandEncoder)
@@ -3603,6 +3775,7 @@ gpu::TerrainGpu::set_sssr_codes	pub fn set_sssr_codes(&mut self, _: bool)
 gpu::TerrainGpu::set_texture_lod_bias	pub fn set_texture_lod_bias(&mut self, _: f32)
 gpu::TerrainGpu::set_tile_atlas	pub fn set_tile_atlas(&mut self, _: Option<&crate::tile_atlas::TileAtlas>) -> Result<(), TerrainError>
 gpu::TerrainGpu::set_tile_atlas_side_cap	pub fn set_tile_atlas_side_cap(&mut self, _: u32)
+gpu::TerrainGpu::set_underside	pub fn set_underside(&mut self, _: Option<&HolesMask>)
 gpu::TerrainGpu::set_virtual_texture	pub fn set_virtual_texture(&mut self, _: Option<vt::VirtualTextureSettings>) -> Result<(), TerrainError>
 gpu::TerrainGpu::set_virtual_texture_from_budget	pub fn set_virtual_texture_from_budget(&mut self, _: &regia_render::TerrainBudget)
 gpu::TerrainGpu::set_virtual_texture_from_profile	pub fn set_virtual_texture_from_profile(&mut self, _: bool)
@@ -3617,6 +3790,10 @@ gpu::TerrainGpu::surface_weather_report	pub fn surface_weather_report(&self) -> 
 gpu::TerrainGpu::texture_bytes	pub fn texture_bytes(&self) -> u64
 gpu::TerrainGpu::tile_atlas	pub fn tile_atlas(&self) -> Option<TileAtlasStats>
 gpu::TerrainGpu::tile_atlas_handle	pub fn tile_atlas_handle(&self) -> crate::tile_atlas::TerrainTileAtlasHandle
+gpu::TerrainGpu::underside	pub fn underside(&self) -> Option<&HolesMask>
+gpu::TerrainGpu::underside_generation	pub fn underside_generation(&self) -> u64
+gpu::TerrainGpu::underside_nodes	pub fn underside_nodes(&self) -> u32
+gpu::TerrainGpu::underside_pipelines_built	pub fn underside_pipelines_built(&self) -> bool
 gpu::TerrainGpu::update_heights	pub fn update_heights(&self, _: &TerrainMap, _: &DirtyRect)
 gpu::TerrainGpu::upload_cascades	pub fn upload_cascades(&self, _: &[[[f32; 4]; 4]; 4])
 gpu::TerrainGpu::upload_engine_csm	pub fn upload_engine_csm(&self, _: &regia_render::SharedFrameInfo)
@@ -3704,6 +3881,7 @@ gpu::shared::shared_grid_for_render_height	pub use gpu::shared_grid_for_render_h
 gpu::shared_cell_px	pub fn shared_cell_px(_: &CdlodConfig, _: u32, _: f32) -> (f32, f32)
 gpu::shared_grid_for_render_height	pub fn shared_grid_for_render_height(_: u32) -> u32
 gpu::shared_source	pub fn shared_source(_: bool, _: bool) -> String
+gpu::shared_source_with_far	pub fn shared_source_with_far(_: bool, _: bool, _: bool) -> String
 gpu::terrain_offscreen_counters	pub use terrain_offscreen_counters
 gpu::terrain_warm_formats	pub use terrain_warm_formats
 gpu::terrain_warm_job	pub use terrain_warm_job
@@ -3769,9 +3947,11 @@ gpu::warm::warm_terrain_pipelines	pub use warm_terrain_pipelines
 gpu::warm_terrain_pipelines	pub use warm_terrain_pipelines
 gpu::with_engine_gi	pub fn with_engine_gi(_: &str) -> String
 gpu::with_engine_lights	pub fn with_engine_lights(_: &str) -> String
+gpu::with_far_occluder_storage	pub fn with_far_occluder_storage(_: &str) -> String
 gpu::without_aniso_footprint	pub fn without_aniso_footprint(_: &str) -> String
 gpu::without_cloud_map	pub fn without_cloud_map(_: &str) -> String
 gpu::without_cost_views	pub fn without_cost_views(_: &str) -> String
+gpu::without_debug_views	pub fn without_debug_views(_: &str) -> String
 gpu::without_ground_look	pub fn without_ground_look(_: &str) -> String
 gpu::without_surface_weather	pub fn without_surface_weather(_: &str) -> String
 grass	pub mod grass
@@ -4192,6 +4372,7 @@ hot::reload_terrain_files	pub use reload_terrain_files
 import_heights	pub fn import_heights(_: &mut Terrain, _: &mut TerrainEdits, _: &Heightfield) -> Result<HeightImport, HeightIoError>
 install_stack	pub fn install_stack(_: &mut World, _: Entity, _: Option<&TerrainEditLayers>, _: Option<TerrainEditLayers>) -> Result<usize, EditLayerError>
 layer_albedo_report	pub fn layer_albedo_report(_: &TerrainLayers, _: &[Option<[f32; 3]>]) -> Vec<LayerAlbedo>
+layer_chunk_cells	pub fn layer_chunk_cells(_: &regia_world_geom::cooked::WorldGeomCooked, _: &LayerChunkGrid) -> BTreeMap<ChunkKey, LayerChunkCells>
 layer_mesh_resident_bytes	pub fn layer_mesh_resident_bytes(_: &RenderMesh) -> u64
 layer_mip_skip_for	pub fn layer_mip_skip_for(_: regia_render::RenderProfilePreset) -> u32
 layer_paint	pub mod layer_paint
@@ -4304,6 +4485,7 @@ mesh_layer::CookedLayerChunk	pub use CookedLayerChunk
 mesh_layer::CopiedTri	pub use CopiedTri
 mesh_layer::DEFAULT_LAYER_FADE_FRAMES	pub use DEFAULT_LAYER_FADE_FRAMES
 mesh_layer::LayerBakeChunk	pub use LayerBakeChunk
+mesh_layer::LayerChunkCells	pub use LayerChunkCells
 mesh_layer::LayerChunkGrid	pub use LayerChunkGrid
 mesh_layer::LayerColliderPiece	pub use LayerColliderPiece
 mesh_layer::LayerMouth	pub use LayerMouth
@@ -4344,6 +4526,7 @@ mesh_layer::chunk_lod_asset_path	pub use chunk_lod_asset_path
 mesh_layer::collar_triangles	pub use collar_triangles
 mesh_layer::heightfield_triangles	pub use heightfield_triangles
 mesh_layer::lattice_triangle_centroid	pub fn lattice_triangle_centroid(_: [f32; 2], _: f32, _: u32, _: u32, _: u8) -> [f32; 2]
+mesh_layer::layer_chunk_cells	pub use layer_chunk_cells
 mesh_layer::layer_mesh_resident_bytes	pub use layer_mesh_resident_bytes
 mesh_layer::layer_rock_albedo	pub use layer_rock_albedo
 mesh_layer::load_layer_chunk_mesh	pub use load_layer_chunk_mesh
@@ -4365,6 +4548,7 @@ mesh_layer::stream::CookedLayer	pub use CookedLayer
 mesh_layer::stream::CookedLayerChunk	pub use CookedLayerChunk
 mesh_layer::stream::DEFAULT_LAYER_FADE_FRAMES	pub use DEFAULT_LAYER_FADE_FRAMES
 mesh_layer::stream::LAYER_WARM_MATERIALS_SOURCE	pub const LAYER_WARM_MATERIALS_SOURCE: &str
+mesh_layer::stream::LayerChunkCells	pub use LayerChunkCells
 mesh_layer::stream::LayerChunkGrid	pub use LayerChunkGrid
 mesh_layer::stream::LayerPresentationError	pub use LayerPresentationError
 mesh_layer::stream::LayerStreamStats	pub use LayerStreamStats
@@ -4378,6 +4562,7 @@ mesh_layer::stream::TerrainMeshLayersCooked	pub use TerrainMeshLayersCooked
 mesh_layer::stream::chunk_lod_asset_id	pub use chunk_lod_asset_id
 mesh_layer::stream::chunk_lod_asset_path	pub use chunk_lod_asset_path
 mesh_layer::stream::drive_layer_stream	pub fn drive_layer_stream(_: Commands, _: Option<ResMut<TerrainLayerStream>>, _: Option<Res<regia_scene::streaming::StreamViews>>, _: Query<(Entity, &super::TerrainMeshLayers)>, _: Option<ResMut<regia_asset::AssetServer>>, _: Option<Res<super::ShellSettings>>, _: Option<ResMut<regia_render::RuntimeRenderer>>)
+mesh_layer::stream::layer_chunk_cells	pub use layer_chunk_cells
 mesh_layer::stream::layer_chunk_material	pub fn layer_chunk_material() -> Arc<regia_render::CpuMaterial>
 mesh_layer::stream::layer_material	pub fn layer_material(_: &CookedLayer, _: Option<&regia_asset::AssetServer>, _: Option<&std::path::Path>) -> Arc<regia_render::CpuMaterial>
 mesh_layer::stream::layer_mesh_resident_bytes	pub use layer_mesh_resident_bytes
@@ -4642,6 +4827,8 @@ ops::tube::TubeParams impl Serialize	derive(Serialize)
 ops::tube::lava_tube	pub fn lava_tube(_: &TubeParams) -> Result<TubeMesh, OpError>
 ops::value_noise	pub fn value_noise(_: f64, _: f64, _: u32) -> f64
 overview	pub mod overview
+overview::IMPASSABLE_HATCH_PIXELS	pub const IMPASSABLE_HATCH_PIXELS: u32
+overview::IMPASSABLE_RGB	pub const IMPASSABLE_RGB: [u8; 3]
 overview::LETTERBOX_RGB	pub const LETTERBOX_RGB: [u8; 3]
 overview::MARKER_ARM_PIXELS	pub const MARKER_ARM_PIXELS: u32
 overview::MARKER_RGB	pub const MARKER_RGB: [u8; 3]
@@ -4665,6 +4852,16 @@ overview::OverviewImage::dimensions	pub fn dimensions(&self) -> [u32; 2]
 overview::OverviewImage::encode_png	pub fn encode_png(&self) -> Result<Vec<u8>, SourceError>
 overview::OverviewImage::missing_pixels	pub fn missing_pixels(&self) -> usize
 overview::OverviewImage::rgb	pub fn rgb(&self) -> &[u8]
+overview::OverviewLayer	pub enum OverviewLayer { Shaded, Slope }
+overview::OverviewLayer impl Clone	derive(Clone)
+overview::OverviewLayer impl Copy	derive(Copy)
+overview::OverviewLayer impl Debug	derive(Debug)
+overview::OverviewLayer impl Default	derive(Default)
+overview::OverviewLayer impl Eq	derive(Eq)
+overview::OverviewLayer impl Hash	derive(Hash)
+overview::OverviewLayer impl PartialEq	derive(PartialEq)
+overview::OverviewLayer::as_str	pub fn as_str(self) -> &'static str
+overview::OverviewLayer::parse	pub fn parse(_: &str) -> Option<Self>
 overview::OverviewLegend	pub struct OverviewLegend { pub elevation_range_m: [f64; 2], pub scale_bar_m: f64, pub scale_bar_px: f64 }
 overview::OverviewLegend impl Clone	derive(Clone)
 overview::OverviewLegend impl Copy	derive(Copy)
@@ -4691,7 +4888,7 @@ overview::OverviewProgress impl Copy	derive(Copy)
 overview::OverviewProgress impl Debug	derive(Debug)
 overview::OverviewProgress impl Eq	derive(Eq)
 overview::OverviewProgress impl PartialEq	derive(PartialEq)
-overview::OverviewSettings	pub struct OverviewSettings { pub size: [u32; 2], pub max_pixels: usize, pub relief: f32, pub contour_step_m: Option<f32>, pub blur_passes: u8, pub light: [f32; 3], pub ambient: f32, pub contrast: f32, pub frame_pixels: u32, pub fit: OverviewFit }
+overview::OverviewSettings	pub struct OverviewSettings { pub size: [u32; 2], pub max_pixels: usize, pub relief: f32, pub contour_step_m: Option<f32>, pub blur_passes: u8, pub light: [f32; 3], pub ambient: f32, pub contrast: f32, pub frame_pixels: u32, pub fit: OverviewFit, pub layer: OverviewLayer, pub passable_max_slope_deg: Option<f32> }
 overview::OverviewSettings impl Clone	derive(Clone)
 overview::OverviewSettings impl Debug	derive(Debug)
 overview::OverviewSettings impl Default	impl Default for OverviewSettings
@@ -4703,9 +4900,12 @@ overview::RegisteredOverview	pub struct RegisteredOverview { pub image: Overview
 overview::RegisteredOverview impl Clone	derive(Clone)
 overview::RegisteredOverview impl Debug	derive(Debug)
 overview::RegisteredOverview impl PartialEq	derive(PartialEq)
+overview::SLOPE_RAMP_MAX_DEG	pub const SLOPE_RAMP_MAX_DEG: f32
+overview::SLOPE_RAMP_RGB	pub const SLOPE_RAMP_RGB: [[u8; 3]; 3]
 overview::bake_overview	pub fn bake_overview(_: &TerrainSource, _: &OverviewSettings) -> Result<OverviewImage, SourceError>
 overview::bake_overview_registered	pub fn bake_overview_registered(_: &TerrainSource, _: &OverviewSettings, _: impl FnMut(OverviewProgress) -> ControlFlow<()>) -> Result<RegisteredOverview, SourceError>
 overview::draw_markers	pub fn draw_markers(_: &mut OverviewImage, _: &OverviewMapping, _: &[OverviewMarker]) -> Vec<PlacedMarker>
+overview::slope_rgb	pub fn slope_rgb(_: f32) -> [u8; 3]
 overview_artifact	pub mod overview_artifact
 overview_artifact::OVERVIEW_ALGORITHM_VERSION	pub const OVERVIEW_ALGORITHM_VERSION: u32
 overview_artifact::OVERVIEW_DESCRIPTOR_MAX_BYTES	pub const OVERVIEW_DESCRIPTOR_MAX_BYTES: usize
@@ -4754,6 +4954,7 @@ parked_draw::WithheldTerrainDraw.withheld	pub withheld: u64
 parked_draw::WithheldTerrainDraw::is_withheld	pub fn is_withheld(&self) -> bool
 parked_draw::terrain_drawn	pub fn terrain_drawn(_: bool, _: Option<&InheritedVisibility>) -> bool
 parked_draw::withhold_parked_terrain_draw	pub fn withhold_parked_terrain_draw(_: Query<(Has<LayerParked>, Option<&InheritedVisibility>), With<Terrain>>, _: Option<ResMut<RuntimeRenderer>>, _: ResMut<WithheldTerrainDraw>)
+partner_gpu_budgets	pub fn partner_gpu_budgets() -> &'static[GpuBudget]
 pick	pub mod pick
 pick::TerrainHolesRef	pub use TerrainHolesRef
 pick::TerrainRayHit	pub use TerrainRayHit
@@ -5469,16 +5670,12 @@ shader_contract_rows	pub fn shader_contract_rows() -> Vec<regia_render::Contract
 sim	pub mod sim
 sim::AgreementFlag	pub use AgreementFlag
 sim::CLIFF_DELTA_M	pub use CLIFF_DELTA_M
-sim::DO27_PACKAGE_BUDGET_BYTES	pub use DO27_PACKAGE_BUDGET_BYTES
-sim::DO27_SIM_RESOLUTION	pub use DO27_SIM_RESOLUTION
-sim::DO27_VISUAL_RESOLUTION	pub use DO27_VISUAL_RESOLUTION
-sim::DO27_WORLD_WIDTH_M	pub use DO27_WORLD_WIDTH_M
 sim::DRIVEABLE_DELTA_M	pub use DRIVEABLE_DELTA_M
 sim::DRIVEABLE_SLOPE_RAD	pub use DRIVEABLE_SLOPE_RAD
 sim::GpuBudget	pub use GpuBudget
 sim::SimGround	pub use SimGround
 sim::agreement_flag	pub use agreement_flag
-sim::do27_gpu_budgets	pub use do27_gpu_budgets
+sim::partner_gpu_budgets	pub use partner_gpu_budgets
 sim::visual_sim_delta	pub use visual_sim_delta
 slope_mips	pub mod slope_mips
 slope_mips::dependent_rect	pub fn dependent_rect(_: &TerrainMap, _: &HeightMips, _: u32, _: (u32, u32, u32, u32)) -> (u32, u32, u32, u32)
@@ -5993,8 +6190,17 @@ water_body::FloaterState impl PartialEq	derive(PartialEq)
 water_body::FloaterState impl Serialize	derive(Serialize)
 water_body::GRAVITY	pub const GRAVITY: f32
 water_body::IceShelf	pub use IceShelf
+water_body::LAVA_CYCLE_SECS	pub use LAVA_CYCLE_SECS
+water_body::LavaLook	pub use LavaLook
+water_body::LavaPhases	pub struct LavaPhases { pub a: f32, pub b: f32, pub weight_a: f32 }
+water_body::LavaPhases impl Clone	derive(Clone)
+water_body::LavaPhases impl Copy	derive(Copy)
+water_body::LavaPhases impl Debug	derive(Debug)
+water_body::LavaPhases impl PartialEq	derive(PartialEq)
 water_body::MAX_BODIES	pub const MAX_BODIES: usize
 water_body::MAX_FLOW_SPEED	pub const MAX_FLOW_SPEED: f32
+water_body::MAX_MESH_TRIANGLES	pub use MAX_MESH_TRIANGLES
+water_body::MAX_MESH_VERTICES	pub use MAX_MESH_VERTICES
 water_body::MAX_OBSTACLES	pub const MAX_OBSTACLES: usize
 water_body::MAX_OUTLINE_HOLES	pub const MAX_OUTLINE_HOLES: usize
 water_body::MAX_OUTLINE_POINTS	pub const MAX_OUTLINE_POINTS: usize
@@ -6002,6 +6208,11 @@ water_body::MAX_SLOPE	pub const MAX_SLOPE: f32
 water_body::MIN_FETCH	pub const MIN_FETCH: f32
 water_body::MIN_FLOW_SPEED	pub const MIN_FLOW_SPEED: f32
 water_body::MIN_SLOPE	pub const MIN_SLOPE: f32
+water_body::MeshSample	pub struct MeshSample { pub height: f32, pub normal: [f32; 3], pub flow: [f32; 2], pub depth: Option<f32> }
+water_body::MeshSample impl Clone	derive(Clone)
+water_body::MeshSample impl Copy	derive(Copy)
+water_body::MeshSample impl Debug	derive(Debug)
+water_body::MeshSample impl PartialEq	derive(PartialEq)
 water_body::OCEAN_PASS_NAME	pub const OCEAN_PASS_NAME: &str
 water_body::OceanCost	pub struct OceanCost { pub size: u32, pub frames: u32, pub dispatches: u32, pub modes: u64, pub gpu_bytes: u64, pub compute_ms: Option<f64>, pub copy_ms: Option<f64>, pub submit_ms: f64, pub tables_ms: f64, pub upload_ms: f64, pub history_bytes: u64, pub history_dispatches: u32 }
 water_body::OceanCost impl Clone	derive(Clone)
@@ -6144,7 +6355,7 @@ water_body::WaterDrawnOceans impl Eq	derive(Eq)
 water_body::WaterDrawnOceans impl PartialEq	derive(PartialEq)
 water_body::WaterDrawnOceans impl Resource	derive(Resource)
 water_body::WaterDrawnOceans::ocean_drawn	pub fn ocean_drawn(_: Option<&Self>, _: Entity, _: WaterTier, _: bool) -> bool
-water_body::WaterFrameStats	pub struct WaterFrameStats { pub bodies: u32, pub vertices: u32, pub triangles: u32, pub obstacles: u32, pub frames_drawn: u64, pub composite: bool, pub hdr: bool, pub tier: WaterTier, pub tick: u64, pub swell_bodies: u32, pub swell_waves: u32, pub swell_waves_dropped: u32, pub ring_cell_m: f32, pub ring_half_cells: u32, pub rings: u32, pub ring_vertices: u32, pub ring_triangles: u32, pub ring_triangles_drawn: u32, pub ring_chunks: u32, pub ring_chunks_culled: u32, pub ring_origin: [f64; 2], pub shore_fields: u32, pub shore_fields_dropped: u32, pub shore_texels: u64, pub ocean_bodies: u32, pub ocean_dropped: u32, pub ocean_refused: Option<OceanGridError>, pub ocean_size: u32, pub ocean_dispatches: u32, pub ocean_evolves: u64, pub ocean_history_bytes: u64, pub ocean_history_steps: u64, pub ocean_history_restarts: u64, pub gpu_ms: f32, pub frame_gpu_ms: f32, pub gpu_ms_pixels: u32, pub gpu_ms_samples: u64, pub gpu_ms_supported: bool, pub underwater: bool, pub underwater_depth_m: f32, pub portal_restricted: bool, pub bodies_drawn: u32, pub portal_culled_bodies: u32, pub portal_culled_ring_chunks: u32, pub extra_lights: u32, pub extra_light_shadows: u32 }
+water_body::WaterFrameStats	pub struct WaterFrameStats { pub bodies: u32, pub vertices: u32, pub triangles: u32, pub obstacles: u32, pub frames_drawn: u64, pub composite: bool, pub hdr: bool, pub tier: WaterTier, pub drawn_tier: WaterTier, pub pinned_bodies: u32, pub low_refraction_bodies: u32, pub tick: u64, pub swell_bodies: u32, pub swell_waves: u32, pub swell_waves_dropped: u32, pub ring_cell_m: f32, pub ring_half_cells: u32, pub rings: u32, pub ring_vertices: u32, pub ring_triangles: u32, pub ring_triangles_drawn: u32, pub ring_chunks: u32, pub ring_chunks_culled: u32, pub ring_origin: [f64; 2], pub shore_fields: u32, pub shore_fields_dropped: u32, pub shore_texels: u64, pub ocean_bodies: u32, pub ocean_dropped: u32, pub ocean_refused: Option<OceanGridError>, pub ocean_size: u32, pub ocean_dispatches: u32, pub ocean_evolves: u64, pub ocean_history_bytes: u64, pub ocean_history_steps: u64, pub ocean_history_restarts: u64, pub gpu_ms: f32, pub frame_gpu_ms: f32, pub gpu_ms_pixels: u32, pub gpu_ms_samples: u64, pub gpu_ms_supported: bool, pub underwater: bool, pub underwater_depth_m: f32, pub portal_restricted: bool, pub bodies_drawn: u32, pub portal_culled_bodies: u32, pub portal_culled_ring_chunks: u32, pub extra_lights: u32, pub extra_light_shadows: u32, pub planar_reflection: bool, pub planar_reflection_bodies: u32 }
 water_body::WaterFrameStats impl Clone	derive(Clone)
 water_body::WaterFrameStats impl Copy	derive(Copy)
 water_body::WaterFrameStats impl Debug	derive(Debug)
@@ -6158,6 +6369,7 @@ water_body::WaterMesh impl Clone	derive(Clone)
 water_body::WaterMesh impl Debug	derive(Debug)
 water_body::WaterMesh impl Default	derive(Default)
 water_body::WaterMesh impl PartialEq	derive(PartialEq)
+water_body::WaterMeshVertex	pub use WaterMeshVertex
 water_body::WaterObstacle	pub use WaterObstacle
 water_body::WaterPlugin	pub use WaterPlugin
 water_body::WaterPoint	pub struct WaterPoint { pub surface_height: f32, pub flow: [f32; 2], pub lateral: f32, pub half_width: f32, pub depth: Option<f32>, pub distance_along: f32 }
@@ -6314,6 +6526,15 @@ water_body::gpu::ring_vertex	pub fn ring_vertex(_: &WaterBody, _: &RingGrid, _: 
 water_body::gpu::ring_vertex_ocean	pub fn ring_vertex_ocean(_: &WaterBody, _: Option<&ShoreField>, _: &OceanFrame, _: (&RingGrid, [f64; 2]), _: f64, _: usize, _: [f32; 2]) -> Option<[f32; 3]>
 water_body::gpu::ring_vertex_on	pub fn ring_vertex_on(_: &WaterBody, _: Option<&ShoreField>, _: &RingGrid, _: [f64; 2], _: f64, _: usize, _: [f32; 2]) -> Option<[f32; 3]>
 water_body::gpu::ring_vertex_snapped	pub fn ring_vertex_snapped(_: &WaterBody, _: Option<&ShoreField>, _: &RingFrame<'_>, _: f64, _: usize, _: [f32; 2]) -> Option<[f32; 3]>
+water_body::lava	pub mod lava
+water_body::lava::LAVA_CYCLE_SECS	pub use LAVA_CYCLE_SECS
+water_body::lava::LAYER_B_OFFSET	pub const LAYER_B_OFFSET: [f32; 2]
+water_body::lava::LavaLook	pub use LavaLook
+water_body::lava::LavaPhases	pub use water_body::LavaPhases
+water_body::lava::lava_heat	pub fn lava_heat(_: [f32; 2], _: f32, _: f32, _: f32) -> (f32, f32)
+water_body::lava::lava_phases	pub use water_body::lava_phases
+water_body::lava::worley	pub fn worley(_: [f32; 2]) -> (f32, f32)
+water_body::lava_phases	pub fn lava_phases(_: f64) -> LavaPhases
 water_body::manning_speed	pub fn manning_speed(_: f32, _: f32, _: f32, _: f32) -> f32
 water_body::mesh	pub mod mesh
 water_body::mesh::PLANE_GRID	pub const PLANE_GRID: u32
@@ -6330,6 +6551,17 @@ water_body::mesh::build_ring_grid	pub fn build_ring_grid(_: &RingGrid) -> (Vec<[
 water_body::mesh::build_ring_grid_chunks	pub fn build_ring_grid_chunks(_: &RingGrid) -> (Vec<[f32; 2]>, Vec<u32>, Vec<RingChunk>)
 water_body::mesh::build_ring_mesh	pub fn build_ring_mesh(_: &RingGrid, _: &[(u32, [f32; 2])]) -> WaterMesh
 water_body::mesh::lateral_profile	pub fn lateral_profile(_: f32) -> f32
+water_body::mesh_shape	pub mod mesh_shape
+water_body::mesh_shape::MAX_MESH_TRIANGLES	pub use MAX_MESH_TRIANGLES
+water_body::mesh_shape::MAX_MESH_VERTICES	pub use MAX_MESH_VERTICES
+water_body::mesh_shape::MIN_PLAN_AREA	pub const MIN_PLAN_AREA: f32
+water_body::mesh_shape::MeshSample	pub use water_body::MeshSample
+water_body::mesh_shape::WaterMeshVertex	pub use WaterMeshVertex
+water_body::mesh_shape::mesh_bounds	pub fn mesh_bounds(_: &[WaterMeshVertex], _: &[u32]) -> Option<([f32; 3], [f32; 3])>
+water_body::mesh_shape::mesh_plan_area	pub fn mesh_plan_area(_: &[WaterMeshVertex], _: &[u32]) -> f32
+water_body::mesh_shape::raycast	pub fn raycast(_: &[WaterMeshVertex], _: &[u32], _: [f32; 3], _: [f32; 3], _: f32) -> Option<(f32, bool)>
+water_body::mesh_shape::sample	pub fn sample(_: &[WaterMeshVertex], _: &[u32], _: f32, _: f32) -> Option<MeshSample>
+water_body::mesh_shape::validate_mesh	pub use water_body::validate_mesh
 water_body::normal_map	pub mod normal_map
 water_body::normal_map::RIPPLE_MAP_SIZE	pub const RIPPLE_MAP_SIZE: u32
 water_body::normal_map::RMS_SLOPE	pub const RMS_SLOPE: f32
@@ -6585,6 +6817,7 @@ water_body::swell::ring_fade_cell	pub fn ring_fade_cell(_: [f32; 2], _: f32, _: 
 water_body::terrain_plane_body	pub fn terrain_plane_body(_: &WaterPlane, _: &crate::TerrainMap) -> WaterBody
 water_body::tier_for_preset	pub fn tier_for_preset(_: regia_render::RenderProfilePreset) -> WaterTier
 water_body::triangulate_outline	pub use triangulate_outline
+water_body::validate_mesh	pub fn validate_mesh(_: &[WaterMeshVertex], _: &[u32]) -> Result<(), WaterBodyError>
 water_body::validate_outline	pub use validate_outline
 wind	pub mod wind
 wind::SCENE_WIND_REFERENCE_M_PER_S	pub use SCENE_WIND_REFERENCE_M_PER_S

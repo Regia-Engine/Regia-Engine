@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Weapon effects players see every second: hits on hulls and buildings, muzzle flashes and
-//! tracers, keyed to DO27's real weapons and to the level's air.
+//! tracers, keyed to host-defined weapons and the level's atmosphere.
 //!
 //! **Hits** ([`WeaponHit`], a command): sparks, a short flash, and a surface mark.
 //! - **Metal** (hulls, guntowers): hot steel sparks on the hot-streak ramp, a few molten
@@ -26,8 +26,7 @@
 //! reads on white ice and on a black sky alike. The additive hot core is kept small and below
 //! the clip point.
 //!
-//! [`DO27_WEAPONS`] maps every DO27 weapon (map pickups, pilot weapons, turrets) to its muzzle,
-//! tracer and hit.
+//! [`WeaponCatalog`] maps host-defined weapon ids to muzzle, tracer and hit effects.
 
 use regia_core::math::{Mat4, Vec3};
 use regia_ecs::prelude::*;
@@ -154,10 +153,10 @@ pub enum HitKind {
     Beam,
 }
 
-/// One DO27 weapon's effects.
+/// One host weapon's effects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeaponFx {
-    /// The DO27 weapon id (`chaincannon`, `rifle`, …).
+    /// Host-defined weapon id.
     pub weapon: &'static str,
     /// Muzzle effect, if it has one.
     pub muzzle: Option<&'static str>,
@@ -167,116 +166,30 @@ pub struct WeaponFx {
     pub hit: HitKind,
 }
 
-/// DO27's weapons: the eight map pickups (`maps/*/layout.json` `weapon_pickups`), the pilot
-/// weapons (`pilots/`) and the two turrets (`units/sentry`, `buildings/guntower`, both with
-/// muzzle sockets).
-pub const DO27_WEAPONS: &[WeaponFx] = &[
-    WeaponFx {
-        weapon: "rifle",
-        muzzle: Some("muzzle_flash"),
-        tracer: Some("tracer"),
-        hit: HitKind::Bullet(Calibre::Light),
-    },
-    WeaponFx {
-        weapon: "sidearm",
-        muzzle: Some("muzzle_flash"),
-        tracer: None,
-        hit: HitKind::Bullet(Calibre::Light),
-    },
-    WeaponFx {
-        weapon: "support",
-        muzzle: Some("muzzle_flash"),
-        tracer: Some("tracer"),
-        hit: HitKind::Bullet(Calibre::Light),
-    },
-    WeaponFx {
-        weapon: "sniper",
-        muzzle: Some("muzzle_flash"),
-        tracer: None,
-        hit: HitKind::Bullet(Calibre::Heavy),
-    },
-    WeaponFx {
-        weapon: "chaincannon",
-        muzzle: Some("muzzle_cannon"),
-        tracer: Some("tracer_heavy"),
-        hit: HitKind::Bullet(Calibre::Medium),
-    },
-    WeaponFx {
-        weapon: "spikegun",
-        muzzle: Some("muzzle_flash"),
-        tracer: None,
-        hit: HitKind::Bullet(Calibre::Medium),
-    },
-    WeaponFx {
-        weapon: "ricochet",
-        muzzle: Some("muzzle_flash"),
-        tracer: Some("tracer"),
-        hit: HitKind::Bullet(Calibre::Medium),
-    },
-    WeaponFx {
-        weapon: "thumpgun",
-        muzzle: Some("muzzle_launcher"),
-        tracer: None,
-        hit: HitKind::Explosive(0.5),
-    },
-    WeaponFx {
-        weapon: "arcmortar",
-        muzzle: Some("muzzle_launcher"),
-        tracer: None,
-        hit: HitKind::Explosive(0.8),
-    },
-    WeaponFx {
-        weapon: "quakeshell",
-        muzzle: Some("muzzle_launcher"),
-        tracer: None,
-        hit: HitKind::Explosive(1.0),
-    },
-    WeaponFx {
-        weapon: "heatseeker",
-        muzzle: Some("muzzle_launcher"),
-        tracer: None,
-        hit: HitKind::Explosive(0.7),
-    },
-    WeaponFx {
-        weapon: "frag",
-        muzzle: None,
-        tracer: None,
-        hit: HitKind::Explosive(0.6),
-    },
-    WeaponFx {
-        weapon: "cutterbeam",
-        muzzle: None,
-        tracer: None,
-        hit: HitKind::Beam,
-    },
-    WeaponFx {
-        weapon: "sentry",
-        muzzle: Some("muzzle_cannon"),
-        tracer: Some("tracer_heavy"),
-        hit: HitKind::Bullet(Calibre::Medium),
-    },
-    WeaponFx {
-        weapon: "guntower",
-        muzzle: Some("muzzle_cannon"),
-        tracer: Some("tracer_heavy"),
-        hit: HitKind::Bullet(Calibre::Heavy),
-    },
-];
+/// Host-supplied weapon metadata for agent inspection and hit lookup.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct WeaponCatalog(
+    /// Entries supplied by the host, in inspection order.
+    pub Vec<WeaponFx>,
+);
 
-/// The effects of DO27 weapon `weapon`.
-#[must_use]
-pub fn weapon_fx(weapon: &str) -> Option<&'static WeaponFx> {
-    DO27_WEAPONS.iter().find(|w| w.weapon == weapon)
-}
+impl WeaponCatalog {
+    /// Find a host weapon by its exact id.
+    #[must_use]
+    pub fn get(&self, weapon: &str) -> Option<&WeaponFx> {
+        let _span = tracing::trace_span!("vfx::weapon_catalog_get", entries = self.0.len()).entered();
+        self.0.iter().find(|w| w.weapon == weapon)
+    }
 
-/// The calibre of a weapon's hit (beams are light; explosives are heavy).
-#[must_use]
-pub fn weapon_calibre(weapon: &str) -> Option<Calibre> {
-    weapon_fx(weapon).map(|w| match w.hit {
-        HitKind::Bullet(c) => c,
-        HitKind::Explosive(_) => Calibre::Heavy,
-        HitKind::Beam => Calibre::Light,
-    })
+    /// The hit caliber of a host weapon (beams are light; explosives are heavy).
+    #[must_use]
+    pub fn calibre(&self, weapon: &str) -> Option<Calibre> {
+        self.get(weapon).map(|w| match w.hit {
+            HitKind::Bullet(c) => c,
+            HitKind::Explosive(_) => Calibre::Heavy,
+            HitKind::Beam => Calibre::Light,
+        })
+    }
 }
 
 /// Base names of every combat effect (hits, muzzles, tracers).
@@ -322,6 +235,8 @@ fn system(name: &str, budget: u32, emitters: Vec<EmitterDef>) -> VfxSystemDef {
                 distances: vec![40.0, 150.0],
                 rate_scale: vec![1.0, 0.5, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters,
     }
@@ -756,7 +671,7 @@ pub fn hit_glass(medium: &VfxMedium) -> VfxSystemDef {
     system("hit_glass", 256, emitters)
 }
 
-/// A cannon's muzzle (chaincannon, sentry, guntower): a small hot core, saturated flame tongues
+/// A cannon's muzzle: a small hot core, saturated flame tongues
 /// drawn over the scene (they read on bright ice), bore sparks, a lit smoke puff and a short
 /// light. Same instance convention as [`crate::showcase::muzzle_flash`] (forward = −fire).
 #[must_use]
@@ -878,7 +793,7 @@ fn muzzle_in(mut def: VfxSystemDef, medium: &VfxMedium) -> VfxSystemDef {
     def
 }
 
-/// A heavy tracer (chaincannon, sentry, guntower): a thicker, longer core than
+/// A heavy tracer: a thicker, longer core than
 /// [`crate::showcase::tracer`] at a cannon's rate of fire.
 #[must_use]
 pub fn tracer_heavy() -> VfxSystemDef {
@@ -921,14 +836,20 @@ pub struct WeaponHit {
 }
 
 impl WeaponHit {
-    /// A hit from DO27 weapon `weapon` ([`weapon_calibre`]; unknown weapons hit as medium).
+    /// A hit resolved through a host catalog; unknown ids hit as medium.
     #[must_use]
-    pub fn by_weapon(weapon: &str, position: Vec3, normal: Vec3, surface: HitSurface) -> Self {
+    pub fn by_weapon(
+        catalog: &WeaponCatalog,
+        weapon: &str,
+        position: Vec3,
+        normal: Vec3,
+        surface: HitSurface,
+    ) -> Self {
         Self {
             position,
             normal,
             surface,
-            calibre: weapon_calibre(weapon).unwrap_or(Calibre::Medium),
+            calibre: catalog.calibre(weapon).unwrap_or(Calibre::Medium),
             target: None,
             seed: None,
         }
@@ -1123,33 +1044,20 @@ mod tests {
     }
 
     #[test]
-    fn every_do27_weapon_maps_to_real_effects() {
-        let earth = VfxMedium::earth();
-        for name in [
-            "chaincannon",
-            "spikegun",
-            "thumpgun",
-            "arcmortar",
-            "heatseeker",
-            "ricochet",
-            "quakeshell",
-            "cutterbeam",
-            "rifle",
-            "sidearm",
-            "sniper",
-            "support",
-            "frag",
-            "sentry",
-            "guntower",
-        ] {
-            let fx = weapon_fx(name).unwrap_or_else(|| panic!("{name} missing"));
-            for effect in [fx.muzzle, fx.tracer].into_iter().flatten() {
-                assert!(combat_effect_in(effect, &earth).is_some(), "{name}: {effect}");
-            }
-            assert!(weapon_calibre(name).is_some());
+    fn host_weapon_catalog_maps_to_real_effects() {
+        assert!(WeaponCatalog::default().0.is_empty());
+        let catalog = WeaponCatalog(vec![WeaponFx {
+            weapon: "sample_round",
+            muzzle: Some("muzzle_flash"),
+            tracer: Some("tracer"),
+            hit: HitKind::Bullet(Calibre::Light),
+        }]);
+        let fx = catalog.get("sample_round").expect("host entry");
+        for effect in [fx.muzzle, fx.tracer].into_iter().flatten() {
+            assert!(combat_effect_in(effect, &VfxMedium::earth()).is_some());
         }
-        assert_eq!(weapon_calibre("guntower"), Some(Calibre::Heavy));
-        assert_eq!(weapon_calibre("rifle"), Some(Calibre::Light));
+        assert_eq!(catalog.calibre("sample_round"), Some(Calibre::Light));
+        assert_eq!(catalog.calibre("unknown"), None);
     }
 
     #[test]
@@ -1290,7 +1198,18 @@ mod tests {
             &mut world,
             &WeaponHit {
                 target: Some(canopy),
-                ..WeaponHit::by_weapon("rifle", Vec3::new(0.5, 2.5, 0.0), Vec3::Z, HitSurface::Glass)
+                ..WeaponHit::by_weapon(
+                    &WeaponCatalog(vec![WeaponFx {
+                        weapon: "sample_round",
+                        muzzle: None,
+                        tracer: None,
+                        hit: HitKind::Bullet(Calibre::Light),
+                    }]),
+                    "sample_round",
+                    Vec3::new(0.5, 2.5, 0.0),
+                    Vec3::Z,
+                    HitSurface::Glass,
+                )
             },
         );
         assert_eq!(out.glass_impact, Some(0));
@@ -1350,7 +1269,8 @@ mod tests {
         world.insert_resource(VfxScene::new(crate::scene::VfxLibrary::new()));
         world.insert_resource(DecalPool::new(8));
         world.commands().queue(WeaponHit::by_weapon(
-            "chaincannon",
+            &WeaponCatalog::default(),
+            "unregistered_round",
             Vec3::ZERO,
             Vec3::Y,
             HitSurface::Concrete,

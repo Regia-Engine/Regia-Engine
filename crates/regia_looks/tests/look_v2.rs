@@ -40,7 +40,7 @@ fn camera() -> LookCamera {
 
 fn stone(cut_type: CutType, id: &str, tilt_deg: f32) -> LookScene {
     let lib = Library::builtin().expect("library");
-    let cut = GemCut::new(cut_type, [6.0, 6.0]);
+    let cut = GemCut::new(cut_type, [6.0, 6.0]).expect("stand-in");
     LookScene {
         camera: camera(),
         items: vec![LookItem {
@@ -303,6 +303,31 @@ fn princess_stays_stable_during_a_slow_drag() {
         ratio <= 0.10,
         "single-frame ratio {ratio:.4} > 0.10 (ADR-2514's bar)"
     );
+}
+
+/// A flat princess crown facet aligned with a key-light half-vector must not blow out to solid
+/// white across the facet (the key-light surface glint uses the same step-cut cap as the studio
+/// reflection so the green pavilion still reads underneath).
+#[test]
+fn princess_crown_does_not_blow_out_white() {
+    let Some(mut r) = renderer() else { return };
+    for tilt in [12.0f32, 14.0, 16.0, 18.0, 22.0] {
+        let scene = stone(CutType::Princess, "emerald-green", tilt);
+        let px = rgb(&r.render_still(&scene, SIZE, SIZE).expect("frame"));
+        let on_stone = mask(&mut r, &scene, &px);
+        let stone_n = on_stone.iter().filter(|&&m| m).count().max(1);
+        let blown_white = px
+            .iter()
+            .zip(&on_stone)
+            .filter(|(c, m)| **m && c[0] > 0.86 && c[1] > 0.86 && c[2] > 0.86)
+            .count();
+        let share = blown_white as f32 / stone_n as f32;
+        eprintln!("METRIC princess whiteout tilt {tilt}: {blown_white}/{stone_n} ({share:.4})");
+        assert!(
+            share < 0.005,
+            "tilt {tilt}: princess crown blew out white on {blown_white}/{stone_n} pixels ({share:.4})"
+        );
+    }
 }
 
 /// Connected components of colorful stone pixels: (largest as a share of the stone, how many).

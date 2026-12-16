@@ -394,6 +394,12 @@ fn main() -> ExitCode {
             },
         ),
         move |app| {
+            // Release and shipping builds quit fast: the window hides at once, the pipeline cache
+            // flushes inside a bounded budget, and the process ends without tearing the world down.
+            // Debug builds keep the clean exit, whose ordered teardown tests and leak checks read.
+            if cfg!(not(debug_assertions)) {
+                app.insert_resource(regia::platform::ExitMode::Fast);
+            }
             if let Some(bot_for) = bot {
                 app.insert_resource(PadSource::Bot(Bot::new(0.0, 30, bot_for)));
             } else {

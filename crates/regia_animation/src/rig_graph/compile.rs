@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use regia_core::math::{Mat4, Quat, Vec3};
+use regia_core::math::{Mat4, Quat, Vec3, det};
 
 use super::mirror::{JointMirror, mirror_name};
 use super::{
@@ -390,11 +390,13 @@ impl RigGraphDocument {
             let (pt, qt) = frames.control_world(&compiled.controls[target]);
             let (rest_translation, rest_rotation) = match &constraint.kind {
                 ConstraintKind::Point { .. } => (po - pt, Quat::IDENTITY),
-                ConstraintKind::Orient { .. } => (Vec3::ZERO, (qt.inverse() * qo).normalize()),
-                ConstraintKind::Parent { .. } => (qt.inverse() * (po - pt), (qt.inverse() * qo).normalize()),
+                ConstraintKind::Orient { .. } => (Vec3::ZERO, det::quat_normalize(qt.inverse() * qo)),
+                ConstraintKind::Parent { .. } => {
+                    (qt.inverse() * (po - pt), det::quat_normalize(qt.inverse() * qo))
+                }
                 ConstraintKind::Aim { axis, up, .. } => {
                     let aimed = aim_rotation(qo, po, pt, *axis, *up);
-                    (Vec3::ZERO, (aimed.inverse() * qo).normalize())
+                    (Vec3::ZERO, det::quat_normalize(aimed.inverse() * qo))
                 }
             };
             compiled.constraints.push(CompiledConstraint {
@@ -620,7 +622,7 @@ impl Frames {
         for j in 0..n.min(pose.len()) {
             let local = pose.rotations[j];
             self.rotations[j] = match skeleton.parent_of(j) {
-                Some(p) => (self.rotations[p] * local).normalize(),
+                Some(p) => det::quat_normalize(self.rotations[p] * local),
                 None => local,
             };
         }
@@ -652,7 +654,7 @@ impl Frames {
                     .unwrap_or(Mat4::IDENTITY);
                 (
                     global.transform_point3(offset.translation),
-                    (self.rotation(*joint) * offset.rotation).normalize(),
+                    det::quat_normalize(self.rotation(*joint) * offset.rotation),
                 )
             }
             CompiledSpace::World(offset) => (offset.translation, offset.rotation),
@@ -669,13 +671,13 @@ pub(super) fn aim_rotation(rotation: Quat, from: Vec3, to: Vec3, axis: Vec3, up:
     if dir == Vec3::ZERO || axis_world == Vec3::ZERO {
         return rotation;
     }
-    let mut aimed = (Quat::from_rotation_arc(axis_world, dir) * rotation).normalize();
+    let mut aimed = det::quat_normalize(det::quat_from_rotation_arc(axis_world, dir) * rotation);
     if let Some(up) = up {
         let up_world = aimed * up;
         let a = (up_world - dir * up_world.dot(dir)).normalize_or_zero();
         let b = (Vec3::Y - dir * Vec3::Y.dot(dir)).normalize_or_zero();
         if a != Vec3::ZERO && b != Vec3::ZERO {
-            aimed = (Quat::from_rotation_arc(a, b) * aimed).normalize();
+            aimed = det::quat_normalize(det::quat_from_rotation_arc(a, b) * aimed);
         }
     }
     aimed

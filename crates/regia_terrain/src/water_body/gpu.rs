@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use regia_render::{
-    FramePass, FramePassContext, GraphSlot, LayerCamera, LayerLightShadows, MAX_EXTRA_DIRECTIONAL,
-    RenderDevice, RenderError, TranslucentLayer,
+    FramePass, FramePassContext, GraphSlot, LayerCamera, LayerLightShadows, LayerPlanarReflection,
+    MAX_EXTRA_DIRECTIONAL, RenderDevice, RenderError, TranslucentLayer,
 };
 use serde::Serialize;
 
@@ -202,6 +202,14 @@ pub struct WaterFrameStats {
     pub hdr: bool,
     /// The tier in effect.
     pub tier: WaterTier,
+    /// The costliest tier any drawn body drew at: [`Self::tier`], or higher when a body pins a
+    /// higher one with [`WaterBody::tier`] (ADR-14609). Frame-wide work (the scene copy, the swell
+    /// ring grid, the ocean maps, the obstacle list) follows it.
+    pub drawn_tier: WaterTier,
+    /// Drawn bodies that pin their own tier ([`WaterBody::tier`]).
+    pub pinned_bodies: u32,
+    /// Drawn bodies on Low with the one-tap refraction on ([`WaterBody::low_refraction_at`]).
+    pub low_refraction_bodies: u32,
     /// The tick the last frame animated.
     pub tick: u64,
     /// Plane bodies drawn with a swell on the ring grid (ADR-1620).
@@ -288,6 +296,12 @@ pub struct WaterFrameStats {
     /// Of them, those the water looked up in the frame's shadow atlas (a shadow tile code was
     /// bound with the tile list); the rest are shaded unshadowed.
     pub extra_light_shadows: u32,
+    /// The last frame had a planar reflection bound for its camera (ADR-14835): the one the frame
+    /// renderer drew through `TranslucentLayer::bind_planar_reflection`.
+    pub planar_reflection: bool,
+    /// Plane bodies whose surface lay on that reflection's plane and sampled it; the others (and
+    /// every ribbon) kept the screen-space reflection.
+    pub planar_reflection_bodies: u32,
 }
 
 #[repr(C)]
@@ -312,6 +326,79 @@ struct FrameUniform {
     extra_dir: [[f32; 4]; 2 * MAX_EXTRA_DIRECTIONAL],
     /// `xyz` the bodies' origin offset, `w` the lit extra slots.
     extra_origin: [f32; 4],
+    /// Lava crust layers (ADR-14606): phase a, phase b, weight a, then the output scale the
+    /// emission is multiplied by (radiance to target units).
+    lava: [f32; 4],
+    /// The planar reflection's clip space from the frame's world (ADR-14835; zero without one).
+    planar_clip: [[f32; 4]; 4],
+    /// The reflection's plane in the frame's world: normal `xyz`, `normal · p` in `w`.
+    planar_plane: [f32; 4],
+    /// `x` 1 with a reflection bound, `y` the factor from a sampled texel to radiance × out_scale,
+    /// `z` the ripple distortion (m), `w` the table slots sampling it (bit per slot).
+    planar_misc: [f32; 4],
+}
+
+/// How far (m) a plane body's surface may lie from a planar reflection's plane and still sample it.
+const PLANAR_LEVEL_TOLERANCE_M: f32 = 0.25;
+
+/// How far (m) the tangential part of the surface normal moves the reflected point before it is
+/// projected into the planar reflection: the ripples' distortion.
+const PLANAR_DISTORTION_M: f32 = 0.35;
+
+/// A planar reflection bound to the water for one frame (ADR-14835).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlanarInputs {
+    /// Clip space of the mirrored view from the frame's world.
+    clip_from_world: [[f32; 4]; 4],
+    /// The plane in the frame's world (normal, `normal · p`).
+    plane: [f32; 4],
+    /// Table slots whose surface lies on the plane (bit per slot).
+    slots: u32,
+}
+
+/// The factor from a texel of the display-referred planar reflection to exposed radiance at mid
+/// grey: the reflection was tonemapped with AgX into an sRGB target, so its linear value `v` is
+/// taken back with `k · v / (1 − v)`, whose `k` returns middle grey (0.18) exactly. The curve
+/// approximates the inverse tonemap: exact at mid grey, close over the mid tones, and it caps
+/// bright highlights (the 8-bit image clipped them anyway).
+fn planar_mid_grey_factor() -> f32 {
+    let display = regia_render::tonemap_agx([0.18; 3])[1];
+    let linear = regia_core::math::srgb_to_linear(display);
+    if linear > 0.0 && linear < 1.0 {
+        0.18 * (1.0 - linear) / linear
+    } else {
+        1.0
+    }
+}
+
+/// The table slots (bit per slot) of the plane `bodies` whose surface lies on `plane` (the frame's
+/// world; `origin` the bodies' origin offset): a horizontal plane within
+/// [`PLANAR_LEVEL_TOLERANCE_M`] of the surface. Ribbons follow their bed and never sample it.
+fn planar_slots<'a>(
+    bodies: impl Iterator<Item = (&'a WaterBody, Option<u32>)>,
+    plane: [f32; 4],
+    origin: [f32; 3],
+) -> u32 {
+    if plane[1] < 0.999 {
+        return 0;
+    }
+    let mut slots = 0;
+    for (body, slot) in bodies {
+        let Some(slot) = slot.filter(|slot| (*slot as usize) < MAX_BODIES) else {
+            continue;
+        };
+        let level = match &body.shape {
+            WaterShape::Plane { center, .. } => center[1],
+            WaterShape::Outline { level, .. } => *level,
+            _ => continue,
+        };
+        // The plane's height in the frame's world; the body's level is in body space.
+        let height = plane[3] / plane[1];
+        if (level - origin[1] - height).abs() <= PLANAR_LEVEL_TOLERANCE_M {
+            slots |= 1 << slot;
+        }
+    }
+    slots
 }
 
 #[repr(C)]
@@ -325,13 +412,50 @@ struct BodyUniform {
     ice_color: [f32; 4],
     /// Caustics (ADR-2432): strength (0 off), pattern scale, chromatic spread, shaft steps.
     caustic: [f32; 4],
+    /// Lava (ADR-14606): hottest radiance (emissive × luminance), crust plate size (0: water).
+    lava_emit: [f32; 4],
+    /// Lava crust albedo, crust coverage.
+    lava_crust: [f32; 4],
+    /// Lava temperature-ramp exponents, crust glow.
+    lava_ramp: [f32; 4],
+    /// Lava far field: per-channel mean of `heat^ramp`, mean crust cover
+    /// ([`super::lava::LavaLook::far_mean`]).
+    lava_mean: [f32; 4],
+    /// The body's drawn tier (ADR-14609): path (0 Low blend, 1 Low one-tap refraction, 2 the
+    /// composite of High and Ultra), reflection march steps, sun shadow steps, obstacle budget.
+    tier: [f32; 4],
+}
+
+/// The screen-space ray work of `tier`: reflection march steps, hit refinement steps (one per
+/// eight march steps) and sun shadow steps.
+fn tier_rays(tier: WaterTier) -> (f32, f32, f32) {
+    match tier {
+        WaterTier::Low => (0.0, 0.0, 0.0),
+        WaterTier::High => (tier.ssr_steps() as f32, 3.0, 10.0),
+        WaterTier::Ultra => (tier.ssr_steps() as f32, 6.0, 16.0),
+    }
+}
+
+/// The `tier` row of a body drawn at `tier` under the plugin's `plugin_tier` (ADR-14609).
+fn body_tier_row(body: &WaterBody, plugin_tier: WaterTier) -> [f32; 4] {
+    let drawn = body.drawn_tier(plugin_tier);
+    let path = if drawn.composites() {
+        2.0
+    } else if body.low_refraction_at(plugin_tier) {
+        1.0
+    } else {
+        0.0
+    };
+    let (steps, _, shadow) = tier_rays(drawn);
+    [path, steps, shadow, drawn.obstacle_budget() as f32]
 }
 
 impl BodyUniform {
     fn of(body: &WaterBody, tier: WaterTier) -> Self {
         let l = &body.look;
         let c: &WaterCaustics = &l.caustics;
-        let on = c.active_at(tier);
+        // Lava has no caustics: its surface is opaque.
+        let on = c.active_at(body.drawn_tier(tier)) && l.lava.is_none();
         let ice = body.ice.unwrap_or_default();
         Self {
             absorption: [l.absorption[0], l.absorption[1], l.absorption[2], l.scattering],
@@ -355,6 +479,23 @@ impl BodyUniform {
             } else {
                 [0.0; 4]
             },
+            lava_emit: l.lava.map_or([0.0; 4], |v| {
+                let e = v.radiance(1.0);
+                [e[0], e[1], e[2], v.crust_scale]
+            }),
+            lava_crust: l.lava.map_or([0.0; 4], |v| {
+                [
+                    v.crust_color[0],
+                    v.crust_color[1],
+                    v.crust_color[2],
+                    v.crust_coverage,
+                ]
+            }),
+            lava_ramp: l
+                .lava
+                .map_or([0.0; 4], |v| [v.ramp[0], v.ramp[1], v.ramp[2], v.crust_glow]),
+            lava_mean: l.lava.map_or([0.0; 4], |v| v.far_mean()),
+            tier: body_tier_row(body, tier),
         }
     }
 }
@@ -379,6 +520,8 @@ struct FrameInputs {
     extra: [[f32; 4]; 2 * MAX_EXTRA_DIRECTIONAL],
     /// The bodies' origin offset (the frame's world is body space minus it).
     origin: [f32; 3],
+    /// The planar reflection bound this frame (ADR-14835), `None` without one.
+    planar: Option<PlanarInputs>,
 }
 
 /// `misc.w` of the frame uniform (ADR-2342): 0 with the underwater view off (the surface is not
@@ -419,6 +562,7 @@ fn frame_uniform(camera: &LayerCamera, clock: &WaterClock, inputs: &FrameInputs)
         underwater,
         extra,
         origin,
+        planar,
     } = *inputs;
     use regia_core::glam::Vec3;
     let width = camera.width.max(1);
@@ -457,11 +601,7 @@ fn frame_uniform(camera: &LayerCamera, clock: &WaterClock, inputs: &FrameInputs)
     };
     let (sa, sb) = (scroll(SCROLL[0]), scroll(SCROLL[1]));
     let s = |c: [f32; 3]| [c[0] * out_scale, c[1] * out_scale, c[2] * out_scale, 0.0];
-    let (steps, refine, shadow) = match tier {
-        WaterTier::Low => (0.0, 0.0, 0.0),
-        WaterTier::High => (tier.ssr_steps() as f32, 3.0, 10.0),
-        WaterTier::Ultra => (tier.ssr_steps() as f32, 6.0, 16.0),
-    };
+    let (steps, refine, shadow) = tier_rays(tier);
     let to_sun = Vec3::from_array(camera.sun_direction).normalize_or(Vec3::Y);
     let (extra_dir, extra_lit) = super::receive::scaled_extra_rows(&extra, out_scale);
     FrameUniform {
@@ -516,6 +656,30 @@ fn frame_uniform(camera: &LayerCamera, clock: &WaterClock, inputs: &FrameInputs)
         ],
         extra_dir,
         extra_origin: [origin[0], origin[1], origin[2], extra_lit as f32],
+        lava: {
+            let p = super::lava::lava_phases(seconds);
+            [p.a, p.b, p.weight_a, out_scale]
+        },
+        planar_clip: planar.map_or([[0.0; 4]; 4], |p| p.clip_from_world),
+        planar_plane: planar.map_or([0.0; 4], |p| p.plane),
+        planar_misc: match planar {
+            // Display-referred texel → exposed radiance (× k), then into this pass's units: the
+            // HDR target holds radiance × pre-exposure, a display pass radiance × the exposure.
+            Some(p) if p.slots != 0 => {
+                let display = if camera.display_exposure.is_finite() && camera.display_exposure > 0.0 {
+                    camera.display_exposure
+                } else {
+                    1.0
+                };
+                [
+                    1.0,
+                    planar_mid_grey_factor() * out_scale / display,
+                    PLANAR_DISTORTION_M,
+                    p.slots as f32,
+                ]
+            }
+            _ => [0.0; 4],
+        },
     }
 }
 
@@ -643,7 +807,8 @@ fn fill_swell<'a>(
             continue;
         };
         let slot = (slot as usize).min(MAX_BODIES - 1);
-        let instant = swell.instant(seconds, origin, cap);
+        // A body pinned to a tier draws that tier's waves (ADR-14609).
+        let instant = swell.instant(seconds, origin, body.tier.map_or(cap, WaterTier::swell_waves));
         let n = instant.terms().len().min(MAX_SWELL_TABLE - cursor);
         dropped += (instant.terms().len() - n) as u32;
         let base = 1 + 3 * slot;
@@ -959,25 +1124,38 @@ fn ring_cull_reach(ocean: &FftOcean, size: u32, seconds: f64) -> (f32, f32) {
     ocean_reach(ocean, size, seconds)
 }
 
-/// Whether `eye` is under `body`'s level surface (plane or outline lake), and the surface height
-/// there.
+/// Whether `eye` is under `body`'s surface (plane, outline lake, mesh or ribbon), and the surface
+/// height there.
 ///
 /// An eye outside the bounds widened by the shift bound, or above the rise bound, is not under
-/// water and does not build an ocean frame. An eye that might be under samples the surface.
-fn plane_eye_under(body: &WaterBody, eye: [f32; 3], clock: &WaterClock) -> Option<f32> {
+/// water and does not build an ocean frame. An eye that might be under samples the surface. With a
+/// shore field (the shore switch on) a plane's or an outline lake's bed above the water level
+/// dries the point (spec 87 § 3), so an eye inside a dry bank is not under water; the rise bound
+/// is widened by [`super::shore::SHOAL_MAX`] because shoaling can raise the swell it bounds.
+fn body_eye_under(
+    body: &WaterBody,
+    eye: [f32; 3],
+    clock: &WaterClock,
+    shore: Option<&ShoreField>,
+) -> Option<f32> {
     match &body.shape {
         WaterShape::Plane {
             center, half_extent, ..
         } => {
             let (rise, shift) = plane_query_reach(body, clock);
+            let grow = if shore.is_some() {
+                super::shore::SHOAL_MAX
+            } else {
+                1.0
+            };
             let pad = 1.0e-3;
             let outside = (eye[0] - center[0]).abs() > half_extent[0] + shift + pad
                 || (eye[2] - center[2]).abs() > half_extent[1] + shift + pad;
-            if outside || eye[1] >= center[1] + rise + pad {
+            if outside || eye[1] >= center[1] + rise * grow + pad {
                 return None;
             }
-            let height = body.surface(eye[0], eye[2], clock)?.height;
-            (height.is_finite() && eye[1] < height).then_some(height)
+            let surface = body.surface_on(eye[0], eye[2], clock, shore)?;
+            (surface.height.is_finite() && eye[1] < surface.height).then_some(surface.height)
         }
         WaterShape::Outline {
             level,
@@ -992,9 +1170,28 @@ fn plane_eye_under(body: &WaterBody, eye: [f32; 3], clock: &WaterClock) -> Optio
             if eye[0] < lo_x || eye[0] > hi_x || eye[2] < lo_z || eye[2] > hi_z {
                 return None;
             }
-            super::outline::contains(outline, holes, eye[0], eye[2]).then_some(*level)
+            if !super::outline::contains(outline, holes, eye[0], eye[2]) {
+                return None;
+            }
+            // An island hole or a dry bank (bed above the level) is not water, even inside the
+            // outline (spec 87 § 3).
+            if shore.is_some_and(|f| f.sample(eye[0], eye[2]).is_some_and(|s| s.depth <= 0.0)) {
+                return None;
+            }
+            Some(*level)
         }
-        WaterShape::Ribbon { .. } => None,
+        // A mesh (ADR-14610): under the triangle above the eye, at that triangle's height there.
+        WaterShape::Mesh { .. } => {
+            let surface = body.surface_on(eye[0], eye[2], clock, shore)?;
+            (surface.height.is_finite() && eye[1] < surface.height).then_some(surface.height)
+        }
+        // A ribbon: its sloped surface (the banks are its bounds). The fog below treats the
+        // surface height at the eye as a local level, which is the generic volume path for a
+        // stream (ADR-2342 § 9).
+        WaterShape::Ribbon { .. } => {
+            let surface = body.surface_on(eye[0], eye[2], clock, None)?;
+            (surface.height.is_finite() && eye[1] < surface.height).then_some(surface.height)
+        }
     }
 }
 
@@ -1420,12 +1617,18 @@ struct WaterGpu {
     receive: super::receive::LightReceive,
     /// The render pipelines' group 2 layout (the tile list and the atlas).
     receive_layout: wgpu::BindGroupLayout,
-    /// The group 2 built for `receive.generation`.
-    receive_group: Option<(u64, wgpu::BindGroup)>,
+    /// The group 2 built for `receive.generation` and `planar_generation`.
+    receive_group: Option<((u64, u64), wgpu::BindGroup)>,
     /// One zeroed tile and a 1 x 1 far-plane texel, bound until a frame binds its own.
     receive_stand_in: (wgpu::Buffer, wgpu::TextureView),
     /// The fragment stage reads the tile list (else the shader's private stand-in).
     fragment_storage: bool,
+    /// The planar reflection bound for this frame's camera (ADR-14835): its color and inputs.
+    planar: Option<(wgpu::TextureView, PlanarInputs)>,
+    /// Calls that changed the bound planar reflection's view (group 2 is rebuilt on the next draw).
+    planar_generation: u64,
+    /// A 1 x 1 texel bound at group 2 binding 18 until a frame binds a planar reflection.
+    planar_stand_in: wgpu::TextureView,
 }
 
 impl WaterGpu {
@@ -1643,12 +1846,16 @@ impl WaterGpu {
             receive_group: None,
             receive_stand_in,
             fragment_storage,
+            planar: None,
+            planar_generation: 0,
+            planar_stand_in: planar_stand_in(device),
         }
     }
 
-    /// The render pipelines' group 2: the bound tile list and atlas, or the stand-ins.
+    /// The render pipelines' group 2: the bound tile list, atlas and planar reflection, or the
+    /// stand-ins.
     fn receive_group(&mut self) -> wgpu::BindGroup {
-        let generation = self.receive.generation;
+        let generation = (self.receive.generation, self.planar_generation);
         if let Some((g, group)) = &self.receive_group
             && *g == generation
         {
@@ -1661,7 +1868,7 @@ impl WaterGpu {
             .map_or((&self.receive_stand_in.0, &self.receive_stand_in.1), |(t, a)| {
                 (t, a)
             });
-        let mut entries = Vec::with_capacity(2);
+        let mut entries = Vec::with_capacity(3);
         if self.fragment_storage {
             entries.push(wgpu::BindGroupEntry {
                 binding: 16,
@@ -1672,6 +1879,14 @@ impl WaterGpu {
             binding: 17,
             resource: wgpu::BindingResource::TextureView(atlas),
         });
+        entries.push(wgpu::BindGroupEntry {
+            binding: super::receive::PLANAR_BINDING,
+            resource: wgpu::BindingResource::TextureView(
+                self.planar
+                    .as_ref()
+                    .map_or(&self.planar_stand_in, |(view, _)| view),
+            ),
+        });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water light shadows bind"),
             layout: &self.receive_layout,
@@ -1679,6 +1894,30 @@ impl WaterGpu {
         });
         self.receive_group = Some((generation, group.clone()));
         group
+    }
+
+    /// Takes the frame's planar reflection (`None`: none for this camera, back to the stand-in).
+    /// Group 2 is rebuilt only when the bound view changes.
+    fn take_planar(&mut self, reflection: Option<&LayerPlanarReflection<'_>>) {
+        let next = reflection.map(|r| {
+            (
+                r.view.clone(),
+                PlanarInputs {
+                    clip_from_world: r.clip_from_world,
+                    plane: r.plane,
+                    slots: 0,
+                },
+            )
+        });
+        let same_view = match (&self.planar, &next) {
+            (Some((a, _)), Some((b, _))) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_view {
+            self.planar_generation = self.planar_generation.wrapping_add(1);
+        }
+        self.planar = next;
     }
 
     fn set_bodies(&mut self, bodies: &[&WaterBody]) {
@@ -1759,6 +1998,17 @@ impl WaterGpu {
         }
     }
 
+    /// The costliest tier a drawn body draws at under the plugin's tier ([`WaterBody::drawn_tier`],
+    /// ADR-14609): the frame-wide work (ring grid, ocean maps, obstacle list) follows it.
+    fn frame_tier(&self) -> WaterTier {
+        self.bodies
+            .iter()
+            .zip(&self.slots)
+            .filter(|(_, slot)| slot.is_some())
+            .map(|(body, _)| body.drawn_tier(self.tier))
+            .fold(self.tier, WaterTier::max)
+    }
+
     /// Writes the bodies' uniform for the current tier (caustics are gated by it).
     fn upload_body_uniforms(&mut self) {
         let mut uniforms = [BodyUniform::zeroed(); MAX_BODIES];
@@ -1792,7 +2042,7 @@ impl WaterGpu {
         for (body, slot) in self.bodies.iter().zip(&self.slots) {
             let Some(slot) = slot else { continue };
             let c = &body.look.caustics;
-            if !c.active_at(self.tier) {
+            if !c.active_at(body.drawn_tier(self.tier)) || body.look.is_lava() {
                 continue;
             }
             self.caustics.stats.bodies += 1;
@@ -1807,7 +2057,7 @@ impl WaterGpu {
                     let level = match &body.shape {
                         WaterShape::Plane { center, .. } => Some(center[1]),
                         WaterShape::Outline { level, .. } => Some(*level),
-                        WaterShape::Ribbon { .. } => None,
+                        WaterShape::Ribbon { .. } | WaterShape::Mesh { .. } => None,
                     };
                     if let Some(level) = level
                         && level < camera.eye[1]
@@ -1956,7 +2206,7 @@ impl WaterGpu {
         let mut frame = swell_frame_for(
             self.swell_slots.iter().map(|(_, i)| &self.bodies[*i]),
             camera,
-            self.tier,
+            self.frame_tier(),
         )?;
         if !self.ring_snap {
             // Off: every ring rides the inner grid's snap, as before the per-ring snap.
@@ -2056,7 +2306,7 @@ impl WaterGpu {
     fn plane_flow(body: &WaterBody) -> [f32; 2] {
         match &body.shape {
             WaterShape::Plane { flow, .. } | WaterShape::Outline { flow, .. } => *flow,
-            WaterShape::Ribbon { .. } => [0.0, 0.0],
+            WaterShape::Ribbon { .. } | WaterShape::Mesh { .. } => [0.0, 0.0],
         }
     }
 
@@ -2152,12 +2402,18 @@ impl WaterGpu {
     /// the `after_opaque` pass runs it first, `simulate` again for frames that skip the slot.
     fn evolve_ocean(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let size = if self.enabled && self.ocean_draw {
-            self.tier.ocean_size()
+            self.frame_tier().ocean_size()
         } else {
             0
         };
-        self.ocean
-            .select(&self.device, &self.queue, &self.bodies, &self.slots, size);
+        self.ocean.select(
+            &self.device,
+            &self.queue,
+            &self.bodies,
+            &self.slots,
+            size,
+            self.tier,
+        );
         self.ocean.evolve(&self.queue, encoder, self.clock.seconds());
         self.stats.ocean_bodies = self.ocean.selection.bodies;
         self.stats.ocean_dropped = self.ocean.selection.dropped;
@@ -2212,8 +2468,22 @@ impl WaterGpu {
         self.depth = Some(depth.clone());
         // A composite needs the HDR scene copy; without it (display pass, copy refused) the
         // frame blends.
-        self.composite = self.tier.composites() && camera.hdr && self.scene.is_some();
-        let obstacles = nearest_obstacles(&self.obstacles, camera.eye, self.tier.obstacle_budget());
+        // A body pinned to a costlier tier lifts the frame-wide work to it (ADR-14609); the copy
+        // is made when any drawn body reads it (a composite tier or the Low one-tap refraction).
+        let frame_tier = self.frame_tier();
+        let drawn = || {
+            self.bodies
+                .iter()
+                .zip(&self.slots)
+                .filter(|(_, slot)| slot.is_some())
+                .map(|(body, _)| body)
+        };
+        let reads_scene = drawn().any(|b| b.reads_scene_at(self.tier));
+        self.stats.drawn_tier = frame_tier;
+        self.stats.pinned_bodies = drawn().filter(|b| b.tier.is_some()).count() as u32;
+        self.stats.low_refraction_bodies = drawn().filter(|b| b.low_refraction_at(self.tier)).count() as u32;
+        self.composite = reads_scene && camera.hdr && self.scene.is_some();
+        let obstacles = nearest_obstacles(&self.obstacles, camera.eye, frame_tier.obstacle_budget());
         let mut packed = [[0.0f32; 4]; MAX_OBSTACLES];
         packed[..obstacles.len()].copy_from_slice(&obstacles);
         self.queue
@@ -2224,11 +2494,21 @@ impl WaterGpu {
         let underwater = self.underwater_at(camera.eye);
         self.stats.underwater = underwater.is_some();
         self.stats.underwater_depth_m = underwater.map_or(0.0, |(_, y)| y - camera.eye[1]);
+        let planar = self.planar.as_ref().map(|(_, bound)| PlanarInputs {
+            slots: planar_slots(
+                self.source.iter().zip(self.slots.iter().copied()),
+                bound.plane,
+                offset,
+            ),
+            ..*bound
+        });
+        self.stats.planar_reflection = planar.is_some();
+        self.stats.planar_reflection_bodies = planar.map_or(0, |p| p.slots.count_ones());
         let uniform = frame_uniform(
             camera,
             &self.clock,
             &FrameInputs {
-                tier: self.tier,
+                tier: frame_tier,
                 composite: self.composite,
                 obstacles: obstacles.len() as u32,
                 sky,
@@ -2238,6 +2518,7 @@ impl WaterGpu {
                 underwater,
                 extra: self.receive.rows,
                 origin: offset,
+                planar,
             },
         );
         (self.stats.extra_lights, self.stats.extra_light_shadows) = self.receive.counts();
@@ -2384,28 +2665,44 @@ impl WaterGpu {
         Ok(Some(ms))
     }
 
-    /// The plane body (table slot) whose surface lies above `eye`, and the surface's height there
-    /// (the swell included): `None` when underwater is off, the eye is over every plane, or it is
-    /// outside them.
+    /// The body (table slot) whose surface lies above `eye`, and the surface's height there (the
+    /// swell included): `None` when underwater is off or the eye is over every body. Overlapping
+    /// bodies answer the one whose surface lies highest (the "highest wet surface" of spec 87 § 4,
+    /// ties by the lower slot), so a camera under two overlapping bodies reports the top one, as
+    /// [`super::surface_at`] does.
     fn underwater_at(&self, eye: [f32; 3]) -> Option<(u32, f32)> {
         if !self.underwater {
             return None;
         }
-        // The authored bodies: an ocean plane answers its FFT surface, not the drawn stand-in.
-        self.source.iter().zip(&self.slots).find_map(|(body, slot)| {
-            let slot = (*slot)?;
-            if !matches!(body.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
-                return None;
-            }
-            let height = plane_eye_under(body, eye, &self.clock)?;
-            Some((slot, height))
-        })
+        // The authored bodies: an ocean plane answers its FFT surface, not the drawn stand-in; a
+        // ribbon answers its sloped surface; a bound shore field dries a bank (spec 87 § 3).
+        //
+        // The shore field index is the body's position in `set_bodies` order (per `set_shores`),
+        // not the compacted draw slot: a body that drew no surface (failed to validate, or the
+        // buffer capped) leaves a gap in `self.slots` that would otherwise shift which field the
+        // eye is judged against.
+        self.source
+            .iter()
+            .zip(&self.slots)
+            .enumerate()
+            .filter_map(|(i, (body, slot))| {
+                let slot = (*slot)?;
+                // Lava is opaque rock: the eye is never "under" it.
+                if body.look.is_lava() {
+                    return None;
+                }
+                let shore = self.shore.per_body.get(i).and_then(|f| f.as_deref());
+                let height = body_eye_under(body, eye, &self.clock, shore)?;
+                Some((slot, height))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
     }
 
-    /// Binds this frame's shore fields (High and Ultra; none on Low): the texture is rebuilt only
-    /// when the set of fields changes, the uniform (field rectangles, slot map) every frame.
+    /// Binds this frame's shore fields (bodies drawn at High and Ultra; none on Low): the texture
+    /// is rebuilt only when the set of fields changes, the uniform (field rectangles, slot map)
+    /// every frame.
     fn prepare_shore(&mut self) {
-        let gate = self.tier != WaterTier::Low;
+        let gate = self.frame_tier() != WaterTier::Low;
         let mut layers: Vec<Arc<ShoreField>> = Vec::new();
         let mut map = [0.0f32; MAX_BODIES];
         let mut dropped = 0u32;
@@ -2414,7 +2711,9 @@ impl WaterGpu {
                 let (Some(slot), Some(field)) = (slot, field) else {
                     continue;
                 };
-                if !matches!(body.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
+                if !matches!(body.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. })
+                    || body.drawn_tier(self.tier) == WaterTier::Low
+                {
                     continue;
                 }
                 let layer = match layers.iter().position(|f| Arc::ptr_eq(f, field)) {
@@ -3142,6 +3441,46 @@ impl TranslucentLayer for WaterLayer {
     fn is_water_pass(&self) -> bool {
         self.gpu.lock().is_ok_and(|gpu| gpu.armed)
     }
+
+    fn bind_planar_reflection(&self, reflection: Option<&LayerPlanarReflection<'_>>) {
+        if let Ok(mut gpu) = self.gpu.lock() {
+            gpu.take_planar(reflection);
+        }
+    }
+}
+
+/// The group 2 planar reflection stand-in (ADR-14835): one black texel, never sampled (no slot
+/// bit is set without a reflection).
+fn planar_stand_in(device: &RenderDevice) -> wgpu::TextureView {
+    let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("water planar reflection stand-in"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    device.queue.write_texture(
+        texture.as_image_copy(),
+        &[0, 0, 0, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// The group 2 stand-ins (ADR-10495): one zeroed tile (no light names it) and a 1 x 1 texel at the
@@ -3248,6 +3587,7 @@ mod tests {
             underwater: None,
             extra: [[0.0; 4]; 2 * MAX_EXTRA_DIRECTIONAL],
             origin: [0.0; 3],
+            planar: None,
         }
     }
 
@@ -3515,7 +3855,7 @@ mod tests {
         };
         super::super::ocean::test_reset_ocean_counts();
         let eye_y = strict.rise_bound + 2.0;
-        assert!(plane_eye_under(&body, [0.0, eye_y, 0.0], &clock).is_none());
+        assert!(body_eye_under(&body, [0.0, eye_y, 0.0], &clock, None).is_none());
         assert_eq!(
             super::super::ocean::test_ocean_evolves(),
             0,
@@ -3566,6 +3906,7 @@ mod tests {
             &FrameInputs {
                 extra,
                 origin: [1.0, 2.0, 3.0],
+                planar: None,
                 ..inputs(WaterTier::High, true, 0)
             },
         );
@@ -3584,9 +3925,162 @@ mod tests {
 
     #[test]
     fn uniform_sizes_match_the_shader() {
-        // 12 rows, then the extra lights' 6 rows and their origin row (ADR-10495).
-        assert_eq!(size_of::<FrameUniform>(), 128 + 19 * 16);
-        assert_eq!(size_of::<BodyUniform>(), 7 * 16);
+        // 12 rows, then the extra lights' 6 rows and their origin row (ADR-10495), the lava row
+        // (ADR-14606), then the planar reflection's matrix and two rows (ADR-14835); a body is 7
+        // rows, the lava look's 4 rows and the tier row.
+        assert_eq!(size_of::<FrameUniform>(), 128 + 20 * 16 + 64 + 2 * 16);
+        assert_eq!(size_of::<BodyUniform>(), 12 * 16);
+        let module = naga::front::wgsl::parse_str(SHADER).expect("water_body.wgsl parses");
+        let wgsl_size = |name: &str| {
+            module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some(name))
+                .map(|(_, ty)| ty.inner.size(module.to_ctx()) as usize)
+        };
+        assert_eq!(wgsl_size("Frame"), Some(size_of::<FrameUniform>()));
+        assert_eq!(wgsl_size("Body"), Some(size_of::<BodyUniform>()));
+    }
+
+    /// The shader takes a body's hit refinement as one step per eight march steps.
+    #[test]
+    fn refinement_is_an_eighth_of_the_march() {
+        for tier in [WaterTier::Low, WaterTier::High, WaterTier::Ultra] {
+            let (steps, refine, _) = tier_rays(tier);
+            assert_eq!(steps, 8.0 * refine, "{tier:?}");
+        }
+    }
+
+    /// A body's tier row (ADR-14609): its pin wins over the plugin's tier, and the one-tap path
+    /// needs Low, the opt-in and a refraction strength.
+    #[test]
+    fn body_tier_rows_follow_the_pin_and_the_opt_in() {
+        let mut body = WaterBody::plane([0.0; 3], [10.0, 10.0], super::super::WaterLook::lake());
+        assert_eq!(body_tier_row(&body, WaterTier::Low), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(body_tier_row(&body, WaterTier::High), [2.0, 24.0, 10.0, 32.0]);
+        assert_eq!(
+            body_tier_row(&body, WaterTier::Ultra),
+            [2.0, 48.0, 16.0, MAX_OBSTACLES as f32]
+        );
+        body.look.low_refraction = true;
+        assert_eq!(body_tier_row(&body, WaterTier::Low)[0], 1.0);
+        assert_eq!(body_tier_row(&body, WaterTier::High)[0], 2.0);
+        body.look.refraction = 0.0;
+        assert_eq!(body_tier_row(&body, WaterTier::Low)[0], 0.0);
+        body.look.refraction = 0.5;
+        body.tier = Some(WaterTier::High);
+        assert_eq!(body_tier_row(&body, WaterTier::Low), [2.0, 24.0, 10.0, 32.0]);
+        body.tier = Some(WaterTier::Low);
+        assert_eq!(body_tier_row(&body, WaterTier::Ultra), [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Caustics follow the body's drawn tier, not the plugin's.
+    #[test]
+    fn caustics_follow_the_pinned_tier() {
+        let mut body = WaterBody::plane([0.0; 3], [10.0, 10.0], super::super::WaterLook::lake());
+        body.look.caustics = WaterCaustics {
+            enabled: true,
+            ..WaterCaustics::default()
+        };
+        let high = BodyUniform::of(&body, WaterTier::High).caustic;
+        assert!(high[0] > 0.0);
+        body.tier = Some(WaterTier::High);
+        assert_eq!(BodyUniform::of(&body, WaterTier::Low).caustic, high);
+        body.tier = Some(WaterTier::Low);
+        assert_eq!(BodyUniform::of(&body, WaterTier::High).caustic, [0.0; 4]);
+    }
+
+    /// A planar reflection is sampled by the plane and outline bodies on its plane only (ADR-14835):
+    /// within the level tolerance, in the frame's world (the origin offset taken off), never by a
+    /// ribbon, a body without a table slot, or any body of a plane that is not horizontal.
+    #[test]
+    fn planar_reflection_slots_are_the_bodies_on_the_plane() {
+        use super::super::{RibbonPoint, WaterLook};
+        let pond = WaterBody::plane([0.0, 2.0, 0.0], [10.0, 10.0], WaterLook::lake());
+        let lower = WaterBody::plane([30.0, 1.0, 0.0], [10.0, 10.0], WaterLook::lake());
+        let lake = WaterBody::outline(
+            2.1,
+            vec![[50.0, 0.0], [60.0, 0.0], [55.0, 8.0]],
+            WaterLook::lake(),
+        );
+        let point = |x: f32| RibbonPoint {
+            position: [x, 2.0, 40.0],
+            width: 3.0,
+            depth: 1.0,
+            speed: None,
+        };
+        let river = WaterBody::ribbon(vec![point(0.0), point(10.0)], WaterLook::clear_stream());
+        let bodies = [&pond, &lower, &lake, &river, &pond];
+        let table = [Some(0), Some(1), Some(2), Some(3), None];
+        let slots = |plane: [f32; 4], origin: [f32; 3]| {
+            planar_slots(bodies.iter().copied().zip(table), plane, origin)
+        };
+        assert_eq!(slots([0.0, 1.0, 0.0, 2.0], [0.0; 3]), 0b0101);
+        assert_eq!(slots([0.0, 1.0, 0.0, 1.0], [0.0; 3]), 0b0010);
+        assert_eq!(slots([0.0, 1.0, 0.0, 1.5], [0.0; 3]), 0);
+        // Bodies 0.5 m up in their own space sit on the frame's y = 1.5.
+        assert_eq!(slots([0.0, 1.0, 0.0, 1.5], [0.0, 0.5, 0.0]), 0b0101);
+        assert_eq!(slots([0.6, 0.8, 0.0, 1.6], [0.0; 3]), 0);
+    }
+
+    /// Without a planar reflection, or with one no body lies on, the uniform's planar rows are zero
+    /// (the shader's branch is skipped and the water draws as before); with one, they carry the
+    /// matrix, the plane, the slots and the texel factor in this pass's units.
+    #[test]
+    fn planar_reflection_rows_of_the_frame_uniform() {
+        let clock = WaterClock::default();
+        let off = frame_uniform(&camera(true), &clock, &inputs(WaterTier::High, true, 0));
+        assert_eq!(off.planar_clip, [[0.0; 4]; 4]);
+        assert_eq!(off.planar_plane, [0.0; 4]);
+        assert_eq!(off.planar_misc, [0.0; 4]);
+        let reflection = PlanarInputs {
+            clip_from_world: regia_core::glam::Mat4::from_scale(regia_core::glam::Vec3::splat(2.0))
+                .to_cols_array_2d(),
+            plane: [0.0, 1.0, 0.0, 1.5],
+            slots: 0,
+        };
+        let with = |slots: u32, hdr: bool| {
+            frame_uniform(
+                &camera(hdr),
+                &clock,
+                &FrameInputs {
+                    planar: Some(PlanarInputs { slots, ..reflection }),
+                    ..inputs(WaterTier::High, hdr, 0)
+                },
+            )
+        };
+        assert_eq!(with(0, true).planar_misc, [0.0; 4]);
+        let on = with(0b1001, true);
+        assert_eq!(on.planar_clip, reflection.clip_from_world);
+        assert_eq!(on.planar_plane, reflection.plane);
+        let k = planar_mid_grey_factor();
+        let cam = camera(true);
+        assert_eq!(on.planar_misc[0], 1.0);
+        assert!((on.planar_misc[1] - k / cam.exposure).abs() <= 1.0e-6 * k / cam.exposure);
+        assert_eq!(on.planar_misc[2], PLANAR_DISTORTION_M);
+        assert_eq!(on.planar_misc[3], 9.0);
+        // A display pass writes radiance x the exposure: the texel comes back as exposed radiance.
+        assert!((with(0b1, false).planar_misc[1] - k).abs() <= 1.0e-6);
+    }
+
+    /// The texel-to-radiance curve returns middle grey through the AgX tonemap and the sRGB
+    /// target exactly, and stays close to the inverse tonemap over the mid tones.
+    #[test]
+    fn planar_texel_curve_inverts_the_tonemap_at_mid_grey() {
+        let k = planar_mid_grey_factor();
+        let back = |radiance: f32| {
+            let display = regia_render::tonemap_agx([radiance; 3])[1];
+            let v = regia_core::math::srgb_to_linear(display);
+            k * v / (1.0 - v).max(1.0 / 16.0)
+        };
+        assert!((back(0.18) - 0.18).abs() <= 1.0e-4, "{}", back(0.18));
+        for radiance in [0.05f32, 0.1, 0.3, 0.6] {
+            let got = back(radiance);
+            assert!(
+                (got / radiance - 1.0).abs() <= 0.35,
+                "{radiance} came back as {got}"
+            );
+        }
     }
 
     /// ADR-026 (no struct/array function locals in SPIR-V 1.6) and the DX12 checks (ADR-367).

@@ -1,0 +1,37 @@
+(
+    version: 1,
+    name: "trailer_batch",
+    entries: [
+        (
+            name: "intro",
+            enabled: true,
+            source: Sequence("assets/cine/intro.seq.ron"),
+            overrides: (
+                out: Some("renders/intro"),
+                format: Some("png"),
+                start: Some(0),
+                end: Some(120),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30),
+            ),
+        ),
+        (
+            name: "outro",
+            enabled: true,
+            source: JobFile("assets/cine/outro.render_job.ron"),
+            level: Some("assets/levels/main.level.ron"),
+            overrides: (
+                out: Some("renders/outro"),
+                path: Some("{take}/{take}"),
+                format: Some("exr"),
+                width: Some(1280),
+                height: Some(720),
+                fps: Some(24),
+                bindings: {
+                    "CameraTrack": Name("CameraTrack"),
+                },
+            ),
+        ),
+    ],
+)

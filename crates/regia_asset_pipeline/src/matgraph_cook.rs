@@ -35,6 +35,14 @@ pub(crate) fn is_material_function(source: &Path) -> bool {
         .is_some_and(|n| crate::cook::name_ends_with(n, ".matfunc.ron"))
 }
 
+/// True for a material layer file (cooked as part of the stacked graphs that reference it).
+pub(crate) fn is_material_layer(source: &Path) -> bool {
+    source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| crate::cook::name_ends_with(n, ".matlayer.ron"))
+}
+
 /// What [`cook_matgraph`] produced.
 pub(crate) struct MatgraphCook {
     pub importer: String,
@@ -128,6 +136,36 @@ pub(crate) fn cook_matgraph(
             Ok(text)
         })
         .map_err(|e| CookError::MaterialGraph(e.to_string()))?;
+    if !graph.layers.is_empty() {
+        let composed = regia_matgraph::compose_layer_stack(
+            &graph,
+            &mut |path| {
+                let full = crate::cook::join_in_project(project_root, path)
+                    .map_err(regia_matgraph::LayerReadError::Io)?;
+                match std::fs::read_to_string(&full) {
+                    Ok(text) => {
+                        deps.update(path.as_bytes());
+                        deps.update(text.as_bytes());
+                        Ok(text)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Err(regia_matgraph::LayerReadError::NotFound(path.to_string()))
+                    }
+                    Err(e) => Err(regia_matgraph::LayerReadError::Io(e.to_string())),
+                }
+            },
+            &regia_matgraph::LayerComposeOptions::default(),
+        )
+        .map_err(|errs| {
+            let msg = errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            CookError::MaterialGraph(msg)
+        })?;
+        graph = composed.graph;
+    }
     // Code nodes' `#include` files (ADR-7852): a missing one fails the compile on its line.
     graph.resolve_code_includes(&mut |name| {
         let path = regia_matgraph::code::include_path(project_root, name)

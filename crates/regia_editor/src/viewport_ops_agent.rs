@@ -254,7 +254,8 @@ fn set_snap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-/// `editor.set_tool`: the viewport tool (Q select, W translate, E rotate, R scale; Space cycles).
+/// `editor.set_tool`: the viewport tool (Q select, W translate, E rotate, R scale, the unbound
+/// combined tool; Space cycles).
 fn set_tool(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let cycle = opt_bool(params, "cycle")?.unwrap_or(false);
     if cycle && params.get("tool").is_some_and(|v| !v.is_null()) {
@@ -270,8 +271,8 @@ fn set_tool(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             RpcError::new(
                 INVALID_PARAMS,
                 "tool_unknown",
-                format!("tool {value} (select, translate, rotate, scale)"),
-                "pass one of select, translate, rotate, scale",
+                format!("tool {value} (select, translate, rotate, scale, combined)"),
+                "pass one of select, translate, rotate, scale, combined",
             )
         })?;
         world.get_resource_or_insert_with(GizmoState::default).mode = mode;
@@ -533,7 +534,7 @@ fn modal_transform_call(world: &mut World, params: &Value) -> Result<Value, RpcE
         let mode = start
             .as_str()
             .and_then(GizmoMode::from_name)
-            .filter(|mode| *mode != GizmoMode::Select)
+            .filter(|mode| !matches!(mode, GizmoMode::Select | GizmoMode::Combined))
             .ok_or_else(|| RpcError::invalid_params("`start` must be translate, rotate or scale"))?;
         if world
             .get_resource::<crate::selection::Selection>()
@@ -557,8 +558,11 @@ fn modal_transform_call(world: &mut World, params: &Value) -> Result<Value, RpcE
                     "no keyboard transform is running",
                     "call with `start` and let the viewport draw a frame; `live` then names the tool",
                 ),
-                ModalError::BadAmount => RpcError::invalid_params(
-                    "`amount` must be a finite number of at most 32 characters (positive for scale)",
+                ModalError::BadAmount(error) => RpcError::new(
+                    INVALID_PARAMS,
+                    error.code,
+                    error.message,
+                    "pass a typed entry: a finite number, `x,y[,z]`, `@dx,dy[,dz]`, `<angle`, or `distance@angle` (a bare positive number for scale)",
                 ),
             })?
             .1;
@@ -569,6 +573,7 @@ fn modal_transform_call(world: &mut World, params: &Value) -> Result<Value, RpcE
         "live": status.live.map(GizmoMode::name),
         "constraint": constraint_json(status.constraint),
         "typed": status.typed,
+        "field": status.field,
         "committed": committed,
         "canceled": cancel,
     }))
@@ -576,7 +581,7 @@ fn modal_transform_call(world: &mut World, params: &Value) -> Result<Value, RpcE
 
 fn gizmo_drag_session_call(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mode = GizmoMode::from_name(str_param(params, "mode")?)
-        .filter(|mode| *mode != GizmoMode::Select)
+        .filter(|mode| !matches!(mode, GizmoMode::Select | GizmoMode::Combined))
         .ok_or_else(|| RpcError::invalid_params("`mode` must be translate, rotate or scale"))?;
     let space = match params.get("space").filter(|value| !value.is_null()) {
         Some(value) => value
@@ -1181,20 +1186,21 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.set_tool",
                 tool: "set_tool",
                 description: "The viewport tool (ADR-7756): select (Q, no gizmo: a click picks, a drag \
-                    box-selects), translate (W), rotate (E) or scale (R); `cycle` steps translate, \
+                    box-selects), translate (W), rotate (E), scale (R) or combined (move, rotate and \
+                    scale handles at once; no default key, ADR-14914); `cycle` steps translate, \
                     rotate, scale (Space). Without `tool` or `cycle`, reads it.",
                 params: &[
                     ParamSchema {
                         name: "tool",
                         kind: "string",
                         required: false,
-                        description: "select, translate, rotate or scale.",
+                        description: "select, translate, rotate, scale or combined.",
                     },
                     ParamSchema {
                         name: "cycle",
                         kind: "boolean",
                         required: false,
-                        description: "Step to the next tool: translate, rotate, scale, translate (select goes to translate).",
+                        description: "Step to the next tool: translate, rotate, scale, translate (select and combined go to translate).",
                     },
                 ],
                 result: "{ tool, gizmo }",
@@ -1228,7 +1234,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "amount",
                         kind: "string",
                         required: false,
-                        description: "The typed amount (number or numeric string): meters, degrees, or a scale factor; empty clears it.",
+                        description: "The typed amount (number or typed entry): a finite number with optional length/angle unit, `x,y[,z]`, `@dx,dy[,dz]`, `<angle`, or `distance@angle` (bare positive number for scale); empty clears it.",
                     },
                     ParamSchema {
                         name: "confirm",
@@ -1243,7 +1249,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Restore the starting poses (Esc or a right-click).",
                     },
                 ],
-                result: "{ pending, live, constraint: { axis, plane, space } | null, typed, committed, canceled }",
+                result: "{ pending, live, constraint: { axis, plane, space } | null, typed, field, committed, canceled }",
                 mutating: true,
                 permission: Permission::EditScene,
             },

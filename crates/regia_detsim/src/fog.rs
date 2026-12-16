@@ -1,22 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/fog.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (plan row S-16, ADR-8154). Lines 1-215 of the source. What changed and why:
-// - The sight table is data (`SightTable`), not a const table naming game content; the four default
-//   radii are kept as the defaults (`DEFAULT_*_SIGHT_M`), and kind overrides are rows a game adds.
-// - The game state type is a seam: `FogWorld` (entities as `FogEntity` rows, the alliance query)
-//   replaces the game's own state struct; "dead or zero health" is the row's `alive` flag; the
-//   on-foot rule (a pilot flag or the pilot kind) is the row's `SightClass::OnFoot`.
-// - The four-team cap is a setting (`FogRules::team_count`); team 0 stays the neutral/observer team.
-// - A line-of-sight hook (`crate::los::LineOfSight`) gates each watcher; `OpenGround` reproduces the
-//   source's "open ground" behavior exactly.
-// - `TeamVision` gathers a viewer's watchers once, so a whole snapshot filters in O(watchers x
-//   entities) without re-reading the sight table per pair; it answers the same as the free functions.
-// - The presentation grid's cell size and fallback half extent are parameters; `stamp` visits only
-//   the cells inside the radius's bounding box (the same cells as the full scan, tested).
-// The radius test (`dx * dx + dz * dz <= r * r` on XZ) and every visibility rule are the source's.
-// Fog v2 (ADR-8473) is Regia's own code, not from the source: the compiled kind index, the indexed
-// `TeamVision`, the visible layer and `CellState`, `FogMemory` ghosts, stealth and detectors, eye heights
-// and the elevation rule. With their defaults off, every answer is the source's.
 
 //! Fog of war: team visibility as a pure function of sim state (plan row S-16, ADR-8154).
 //!

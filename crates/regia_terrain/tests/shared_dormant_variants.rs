@@ -2,7 +2,7 @@
 //! The terrain's shared colour pass compiles dormant paths only where they run (ADR-7886).
 //!
 //! The shader sits at a compiler cliff (ADR-1452, ADR-5943): code behind a uniform test that a
-//! frame never takes still costs the pass. Two such paths were compiled into every DO27 frame:
+//! frame never takes still costs the pass. Two such paths were compiled into every partner frame:
 //!
 //! - the anisotropic footprint path (ADR-3957). `layer_tap` is inlined at every texture tap site
 //!   and each site carried the footprint assembly (a loop of up to 16 trilinear taps) behind a
@@ -11,7 +11,7 @@
 //!   and the haze's ray march over the map, behind the map's switch, off in a frame without a
 //!   cloud layer.
 //!
-//! On an RTX 5090 (DO27 switchbacks census, same card, interleaved) compiling both out took the
+//! On an RTX 5090 (a partner game switchbacks census, same card, interleaved) compiling both out took the
 //! terrain forward pass from 2.26 to 2.14 ms with the same image. The shared pipelines of a
 //! terrain whose footprint path is off compile `without_aniso_footprint`; those of a frame
 //! without a cloud map compile `without_cloud_map`.

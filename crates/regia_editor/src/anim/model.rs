@@ -32,6 +32,10 @@ use regia_core::math::{Quat, Vec3};
 /// A model node id (stable for the editing session; not saved in the asset).
 pub type NodeId = u32;
 
+/// The compile error of a graph with no output node. The error string is also the agent
+/// protocol's message, so the panel matches on it to show its localized text.
+pub const NO_OUTPUT_NODE: &str = "the graph has no output node (connect a node to Output)";
+
 /// Which canvas a node lives on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Scope {
@@ -988,12 +992,7 @@ impl GraphModel {
     ///
     /// As [`Self::compile`], with the node.
     pub fn compile_blamed(&self) -> Result<Compiled, (String, Option<NodeId>)> {
-        let root = self.output.ok_or_else(|| {
-            (
-                "the graph has no output node (connect a node to Output)".to_string(),
-                None,
-            )
-        })?;
+        let root = self.output.ok_or_else(|| (NO_OUTPUT_NODE.to_string(), None))?;
         let mut paths = BTreeMap::new();
         let blame = std::cell::Cell::new(None);
         let node = self

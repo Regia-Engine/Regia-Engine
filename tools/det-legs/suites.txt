@@ -16,3 +16,4 @@ navdet  | all    | crates/regia_nav_det/goldens     | -p regia_nav_det | lib,tes
 wgeom   | all    | crates/regia_world_geom/goldens  | -p regia_world_geom --features stage_b,stats,fixtures | lib,tests
 terrain | native | -                                | -p regia_asset_pipeline --test terrain_raster_cook --test terrain_tile_import --test terrain_source_cook_mapping | terrain_raster_cook,terrain_tile_import,terrain_source_cook_mapping
 netsoak | native | -                                | -p regia_net_soak --test lockstep_golden | lockstep_golden
+character | all | - | -p regia_phys_core --test character_golden --test character_family --test oracle_partner_character | character_golden,character_family,oracle_partner_character

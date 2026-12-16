@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT-0
-//! The hitch soak on a DO27 content bundle named on the command line (`do27_chase --content <dir>`):
+//! The hitch soak on a partner content bundle named on the command line (`partner_chase --content <dir>`):
 //! a read-only layout check, deterministic camera paths and a per-frame hitch CSV.
 //!
-//! The bundle is DO27's content drop (`<dir>/<map>/level.ron` and the files beside it, or a
-//! DO27 content root with `<dir>/maps/<map>/level.ron`, which is what the chase loads). Nothing
+//! The bundle is a partner game's content drop (`<dir>/<map>/level.ron` and the files beside it, or a
+//! partner content root with `<dir>/maps/<map>/level.ron`, which is what the chase loads). Nothing
 //! here writes into it: [`write_hitch_csv`] refuses an output path inside the bundle. The camera
 //! paths are pure functions of the frame number, so a before/after pair of runs differs only by
 //! the engine.
@@ -19,9 +19,9 @@ use crate::soak::{SoakCut, event_tags};
 /// A frame is a hitch when its wall time exceeds this multiple of the run's median.
 pub const HITCH_RATIO: f32 = 2.0;
 
-/// A DO27 content bundle: a directory of per-map folders, each holding a `level.ron`.
+/// A partner content bundle: a directory of per-map folders, each holding a `level.ron`.
 ///
-/// The DO27 content root (`REGIA_DO27_CONTENT`, whose maps sit in `maps/<map>/`) is a bundle
+/// The partner content root (`REGIA_PARTNER_CONTENT`, whose maps sit in `maps/<map>/`) is a bundle
 /// too: the chase loads its maps from `<content>/maps/<map>`, so both spellings must open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
@@ -48,7 +48,7 @@ impl Bundle {
     /// Checks the layout of `root` (read-only) and lists its maps, sorted by name.
     ///
     /// The maps are the `<root>/<map>/level.ron` folders, or, when there are none, the
-    /// `<root>/maps/<map>/level.ron` folders of a DO27 content root. Either way the whole of
+    /// `<root>/maps/<map>/level.ron` folders of a partner content root. Either way the whole of
     /// `root` is the read-only bundle.
     ///
     /// # Errors

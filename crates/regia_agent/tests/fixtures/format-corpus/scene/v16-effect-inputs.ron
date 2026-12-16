@@ -1,0 +1,69 @@
+SceneFile(
+    format_version: 16,
+    entities: [
+        (
+            guid: "00000000-0000-0000-0000-0000000000e1",
+            name: Some("FountainA"),
+            components: {
+                "regia_scene::effect_inputs::EffectInputOverrides": (
+                    applied: [
+                        (
+                            name: "tint",
+                            kind: Color,
+                            number: 0.0,
+                            color: (1.0, 0.0, 0.0, 1.0),
+                            curve: [],
+                        ),
+                    ],
+                    orphans: [],
+                ),
+            },
+        ),
+    ],
+    resources: {
+        "regia_scene::effect_inputs::LevelEffectInputs": (
+            copies: [
+                (
+                    id: 1,
+                    asset: "vfx/fountain.vfx.ron",
+                    overrides: (
+                        applied: [
+                            (
+                                name: "tint",
+                                kind: Color,
+                                number: 0.0,
+                                color: (1.0, 0.0, 0.0, 1.0),
+                                curve: [],
+                            ),
+                        ],
+                        orphans: [],
+                    ),
+                ),
+                (
+                    id: 2,
+                    asset: "vfx/fountain.vfx.ron",
+                    overrides: (
+                        applied: [
+                            (
+                                name: "tint",
+                                kind: Color,
+                                number: 0.0,
+                                color: (0.0, 0.0, 1.0, 1.0),
+                                curve: [],
+                            ),
+                        ],
+                        orphans: [
+                            (
+                                name: "gone",
+                                kind: Float,
+                                number: 3.0,
+                                color: (0.0, 0.0, 0.0, 0.0),
+                                curve: [],
+                            ),
+                        ],
+                    ),
+                ),
+            ],
+        ),
+    },
+)

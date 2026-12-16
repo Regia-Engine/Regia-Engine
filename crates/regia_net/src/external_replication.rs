@@ -100,7 +100,7 @@ impl ExternalKey for NetId {
 
 /// What the game tells the engine about its entities on a send tick.
 pub trait ExternalSource<K: ExternalKey> {
-    /// The game's priority multiplier for `key` as seen by `client` (>= 0; DO27's combat-heat term
+    /// The game's priority multiplier for `key` as seen by `client` (>= 0; a partner game's combat-heat term
     /// is one such input). `distance` is the metres to the client's nearest viewpoint (`None`
     /// without a viewpoint or for a world-relevant entity without one). Default 1.
     fn priority(&self, key: K, client: PeerId, distance: Option<f32>) -> f32 {

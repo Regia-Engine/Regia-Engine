@@ -62,6 +62,39 @@ pub type SpanTimes = Vec<(&'static str, Duration)>;
 /// Number of frames [`FrameProfiler`] keeps.
 pub const HISTORY_FRAMES: usize = 300;
 
+/// Default TCP listen port used by the Tracy profiler client (`TRACY_PORT` overrides it).
+pub const DEFAULT_TRACY_PORT: u16 = 8086;
+
+/// Tracy Profiler GUI release matching the workspace's `tracy-client-sys 0.30.0` /
+/// `tracy-client 0.19.0` / `tracing-tracy 0.12.0` protocol (ADR-14637, ADR-14889).
+pub const TRACY_GUI_VERSION: &str = "0.14.1";
+
+/// Whether this binary was compiled with the `tracy` profiling feature.
+#[must_use]
+pub const fn tracy_enabled() -> bool {
+    cfg!(feature = "tracy")
+}
+
+/// Pure helper resolving the Tracy listen port from a compile flag and an optional `TRACY_PORT`
+/// environment value. Returns `None` when `tracy_compiled` is `false`.
+#[must_use]
+pub fn tracy_listen_port_from_env(tracy_compiled: bool, env_value: Option<&str>) -> Option<u16> {
+    if !tracy_compiled {
+        return None;
+    }
+    let parsed = env_value
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|&port| port != 0);
+    Some(parsed.unwrap_or(DEFAULT_TRACY_PORT))
+}
+
+/// Returns the Tracy TCP listen port for this process, or `None` when built without `tracy`.
+#[must_use]
+pub fn tracy_listen_port() -> Option<u16> {
+    let raw = std::env::var("TRACY_PORT").ok();
+    tracy_listen_port_from_env(tracy_enabled(), raw.as_deref())
+}
+
 /// One recorded frame.
 #[derive(Debug, Clone)]
 struct FrameRecord {
@@ -124,6 +157,31 @@ struct TimelineEvent {
 /// frames, a history full at this cap holds about 118 MB; a frame that runs fewer spans holds less.
 pub const MAX_TIMELINE_SPANS_PER_FRAME: usize = 8192;
 
+/// Size in bytes of one internal timeline span record (`TimelineEvent`).
+pub const TIMELINE_EVENT_BYTES: usize = std::mem::size_of::<TimelineEvent>();
+
+/// Payload bytes of a full retained timeline history at [`HISTORY_FRAMES`] ×
+/// [`MAX_TIMELINE_SPANS_PER_FRAME`] spans (98.30 MB at 40 bytes per record on 64-bit targets,
+/// strictly under the 118 MB budget).
+pub const TIMELINE_HISTORY_CAP_BYTES: usize =
+    HISTORY_FRAMES * MAX_TIMELINE_SPANS_PER_FRAME * TIMELINE_EVENT_BYTES;
+
+/// Snapshot of memory retained by [`FrameProfiler`] for its per-thread timeline history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimelineMemoryStats {
+    /// Retained frames currently in the history ring (at most [`HISTORY_FRAMES`]).
+    pub frames: usize,
+    /// Retained timeline span records across all retained frames.
+    pub spans: usize,
+    /// Bytes occupied by live timeline span records (`spans * TIMELINE_EVENT_BYTES`).
+    pub event_bytes: usize,
+    /// Allocated heap capacity in bytes for retained timeline buffers (frame event vectors,
+    /// thread tables, the frame ring backing buffer, and `end_frame` scratch buffers).
+    pub capacity_bytes: usize,
+    /// Theoretical payload cap in bytes ([`TIMELINE_HISTORY_CAP_BYTES`]).
+    pub cap_bytes: usize,
+}
+
 /// One span of a [`TimelineFrame`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineSpan {
@@ -166,6 +224,57 @@ impl TimelineFrame {
     #[must_use]
     pub fn span_count(&self) -> usize {
         self.threads.iter().map(|t| t.spans.len()).sum()
+    }
+}
+
+/// Converts raw frame events (copied under the frame-state lock) into a sorted [`TimelineFrame`].
+fn build_timeline_frame(
+    number: u64,
+    start_ns: u64,
+    end_ns: u64,
+    mut events: Vec<TimelineEvent>,
+    threads: Vec<(u32, Arc<str>)>,
+    dropped: u64,
+) -> TimelineFrame {
+    events.sort_unstable_by_key(|e| (e.thread, e.start_ns, e.depth, e.end_ns));
+    let mut out: Vec<TimelineThread> = Vec::new();
+    for event in events {
+        if out.last().is_none_or(|t| t.index != event.thread) {
+            let name = threads
+                .iter()
+                .find(|(index, _)| *index == event.thread)
+                .map_or_else(
+                    || Arc::from(format!("thread {}", event.thread)),
+                    |(_, n)| Arc::clone(n),
+                );
+            out.push(TimelineThread {
+                index: event.thread,
+                name,
+                spans: Vec::new(),
+            });
+        }
+        let name: Cow<'static, str> = match event.label {
+            TimelineLabel::Static(name) => Cow::Borrowed(name),
+            TimelineLabel::System(slot) => {
+                Cow::Owned(system_name(slot).map_or_else(|| "system".to_owned(), |n| n.to_string()))
+            }
+        };
+        let start = event.start_ns.saturating_sub(start_ns);
+        let end = event.end_ns.saturating_sub(start_ns).max(start);
+        if let Some(thread) = out.last_mut() {
+            thread.spans.push(TimelineSpan {
+                name,
+                start_ns: start,
+                end_ns: end,
+                depth: event.depth,
+            });
+        }
+    }
+    TimelineFrame {
+        number,
+        duration_ns: end_ns.saturating_sub(start_ns),
+        threads: out,
+        dropped,
     }
 }
 
@@ -420,10 +529,10 @@ static HOST_NAMES: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::ne
 /// Span-target prefixes timed as host sections when the host sets none, besides the running
 /// executable's own name ([`default_host_span_prefix`]). Kept for hosts written before the
 /// executable's name was the default.
-pub const DEFAULT_HOST_SPAN_PREFIXES: &[&str] = &["do27::"];
+pub const DEFAULT_HOST_SPAN_PREFIXES: &[&str] = &["partner::"];
 
 /// The default host-section prefix: the running executable's name as a crate path
-/// (`direct-order.exe` → `direct_order::`), which is what the game's own spans use as their
+/// (`partner-game.exe` → `partner_game::`), which is what the game's own spans use as their
 /// target. `None` when that name is unknown, empty, starts with `regia`, or starts with a
 /// reserved crate name (`wgpu`, `naga`, `winit`, `egui`, `bevy`, `tracing`, `std`, `core`,
 /// `alloc`, `rapier`, `kira`). Non-alphanumeric characters in the stem become `_`.
@@ -528,7 +637,7 @@ fn on_frame_thread() -> bool {
 /// Call it once at startup, before the spans are created: the list can be set once per process,
 /// and a later call returns `false` and changes nothing.
 ///
-/// When this has not succeeded, a span matches [`DEFAULT_HOST_SPAN_PREFIXES`] (`do27::`) or
+/// When this has not succeeded, a span matches [`DEFAULT_HOST_SPAN_PREFIXES`] (`partner::`) or
 /// [`default_host_span_prefix`] (the executable's name plus `::`, when that name is usable).
 /// A successful call replaces both.
 pub fn set_host_span_prefixes<I, P>(prefixes: I) -> bool
@@ -1218,7 +1327,7 @@ impl FrameProfiler {
     #[must_use]
     pub fn timeline_frame(&self, number: Option<u64>) -> Option<TimelineFrame> {
         // Copy the frame's events under the lock; names and the sort come after it.
-        let (number, start_ns, end_ns, mut events, threads, dropped) = {
+        let raw = {
             let state = self.shared.state.lock();
             let frame = match number {
                 None => state.frames.back()?,
@@ -1233,46 +1342,117 @@ impl FrameProfiler {
                 frame.timeline_dropped,
             )
         };
-        events.sort_unstable_by_key(|e| (e.thread, e.start_ns, e.depth, e.end_ns));
-        let mut out: Vec<TimelineThread> = Vec::new();
-        for event in events {
-            if out.last().is_none_or(|t| t.index != event.thread) {
-                let name = threads
-                    .iter()
-                    .find(|(index, _)| *index == event.thread)
-                    .map_or_else(
-                        || Arc::from(format!("thread {}", event.thread)),
-                        |(_, n)| Arc::clone(n),
-                    );
-                out.push(TimelineThread {
-                    index: event.thread,
-                    name,
-                    spans: Vec::new(),
-                });
-            }
-            let name: Cow<'static, str> = match event.label {
-                TimelineLabel::Static(name) => Cow::Borrowed(name),
-                TimelineLabel::System(slot) => {
-                    Cow::Owned(system_name(slot).map_or_else(|| "system".to_owned(), |n| n.to_string()))
-                }
-            };
-            let start = event.start_ns.saturating_sub(start_ns);
-            let end = event.end_ns.saturating_sub(start_ns).max(start);
-            if let Some(thread) = out.last_mut() {
-                thread.spans.push(TimelineSpan {
-                    name,
-                    start_ns: start,
-                    end_ns: end,
-                    depth: event.depth,
-                });
-            }
+        Some(build_timeline_frame(raw.0, raw.1, raw.2, raw.3, raw.4, raw.5))
+    }
+
+    /// Up to `max_frames` consecutive retained timeline frames ending at `end_frame` (`None`: the
+    /// newest), oldest first, copied under a single frame-state lock acquisition so multi-frame
+    /// reads up to [`HISTORY_FRAMES`] stay consistent and avoid lock churn. Returns an empty vector
+    /// when `max_frames == 0`, no frames have ended, or `end_frame` is not in the retained history.
+    #[must_use]
+    pub fn timeline_frames_window(&self, end_frame: Option<u64>, max_frames: usize) -> Vec<TimelineFrame> {
+        if max_frames == 0 {
+            return Vec::new();
         }
-        Some(TimelineFrame {
-            number,
-            duration_ns: end_ns.saturating_sub(start_ns),
-            threads: out,
-            dropped,
-        })
+        let raw: Vec<_> = {
+            let state = self.shared.state.lock();
+            let Some(end_idx) = (match end_frame {
+                None => state.frames.len().checked_sub(1),
+                Some(n) => state.frames.iter().position(|f| f.number == n),
+            }) else {
+                return Vec::new();
+            };
+            let count = max_frames.min(HISTORY_FRAMES);
+            let start_idx = end_idx.saturating_sub(count.saturating_sub(1));
+            state
+                .frames
+                .range(start_idx..=end_idx)
+                .map(|frame| {
+                    (
+                        frame.number,
+                        frame.start_ns,
+                        frame.end_ns,
+                        frame.timeline.clone(),
+                        frame.timeline_threads.clone(),
+                        frame.timeline_dropped,
+                    )
+                })
+                .collect()
+        };
+        raw.into_iter()
+            .map(|(n, s, e, ev, th, d)| build_timeline_frame(n, s, e, ev, th, d))
+            .collect()
+    }
+
+    /// Retained timeline frames whose frame numbers fall within `first_frame..=last_frame`, oldest
+    /// first, copied under a single lock acquisition. The returned boolean is `true` when the
+    /// requested range extended past the oldest or newest retained frame (or the history is empty).
+    #[must_use]
+    pub fn timeline_frames_range(&self, first_frame: u64, last_frame: u64) -> (Vec<TimelineFrame>, bool) {
+        let (lo, hi) = if first_frame <= last_frame {
+            (first_frame, last_frame)
+        } else {
+            (last_frame, first_frame)
+        };
+        let (raw, clipped) = {
+            let state = self.shared.state.lock();
+            let (Some(oldest), Some(newest)) = (
+                state.frames.front().map(|f| f.number),
+                state.frames.back().map(|f| f.number),
+            ) else {
+                return (Vec::new(), true);
+            };
+            let clipped = lo < oldest || hi > newest;
+            let raw: Vec<_> = state
+                .frames
+                .iter()
+                .filter(|f| f.number >= lo && f.number <= hi)
+                .map(|frame| {
+                    (
+                        frame.number,
+                        frame.start_ns,
+                        frame.end_ns,
+                        frame.timeline.clone(),
+                        frame.timeline_threads.clone(),
+                        frame.timeline_dropped,
+                    )
+                })
+                .collect();
+            (raw, clipped)
+        };
+        let frames = raw
+            .into_iter()
+            .map(|(n, s, e, ev, th, d)| build_timeline_frame(n, s, e, ev, th, d))
+            .collect();
+        (frames, clipped)
+    }
+
+    /// Measures the memory currently retained by the per-thread timeline history buffers.
+    #[must_use]
+    pub fn timeline_memory_stats(&self) -> TimelineMemoryStats {
+        let (frames, spans, mut capacity_bytes) = {
+            let state = self.shared.state.lock();
+            let mut spans = 0usize;
+            let mut cap = state.frames.capacity() * std::mem::size_of::<FrameRecord>();
+            for record in &state.frames {
+                spans += record.timeline.len();
+                cap += record.timeline.capacity() * TIMELINE_EVENT_BYTES;
+                cap += record.timeline_threads.capacity() * std::mem::size_of::<(u32, Arc<str>)>();
+            }
+            (state.frames.len(), spans, cap)
+        };
+        {
+            let scratch = self.shared.scratch.lock();
+            capacity_bytes += scratch.timeline.capacity() * TIMELINE_EVENT_BYTES;
+            capacity_bytes += scratch.threads.capacity() * std::mem::size_of::<(u32, Arc<str>)>();
+        }
+        TimelineMemoryStats {
+            frames,
+            spans,
+            event_bytes: spans * TIMELINE_EVENT_BYTES,
+            capacity_bytes,
+            cap_bytes: TIMELINE_HISTORY_CAP_BYTES,
+        }
     }
 
     /// ns since this profiler's epoch.
@@ -1367,6 +1547,11 @@ impl FrameProfiler {
             drop(flame);
             let mut events = shard.timeline.lock();
             if !events.is_empty() {
+                let needed = timeline.len() + events.len();
+                if needed > timeline.capacity() {
+                    let target = needed.next_power_of_two().min(MAX_TIMELINE_SPANS_PER_FRAME);
+                    timeline.reserve_exact(target.saturating_sub(timeline.len()));
+                }
                 timeline.extend_from_slice(&events);
                 events.clear();
                 if let Some(name) = shard.thread_name.get() {
@@ -1861,15 +2046,15 @@ mod tests {
     use super::*;
     use tracing_subscriber::layer::SubscriberExt;
 
-    /// Unset host prefixes match `do27::` and the executable stem. A set list replaces both.
+    /// Unset host prefixes match `partner::` and the executable stem. A set list replaces both.
     /// The process lock stays unset: nothing in this crate calls [`set_host_span_prefixes`].
     #[test]
-    fn unset_host_prefixes_match_do27_and_the_executable_stem() {
+    fn unset_host_prefixes_match_partner_and_the_executable_stem() {
         assert!(
             HOST_PREFIXES.get().is_none(),
             "set_host_span_prefixes ran in this process; the unset path was not what this test saw"
         );
-        assert!(host_prefix_matches("do27::tick"));
+        assert!(host_prefix_matches("partner::tick"));
         match default_host_span_prefix() {
             Some(prefix) => {
                 let target = format!("{prefix}tick");
@@ -1887,13 +2072,13 @@ mod tests {
         let mods: &[String] = &mods;
         let none: &[String] = &[];
         assert!(host_prefixes_match("arena::tick", None, Some("arena::")));
-        assert!(host_prefixes_match("do27::tick", None, Some("arena::")));
+        assert!(host_prefixes_match("partner::tick", None, Some("arena::")));
         assert!(!host_prefixes_match("mods::tick", None, Some("arena::")));
         assert!(!host_prefixes_match("arena::tick", None, None));
-        assert!(host_prefixes_match("do27::tick", None, None));
+        assert!(host_prefixes_match("partner::tick", None, None));
         assert!(host_prefixes_match("mods::tick", Some(mods), Some("arena::")));
         assert!(!host_prefixes_match("arena::tick", Some(mods), Some("arena::")));
-        assert!(!host_prefixes_match("do27::tick", Some(mods), Some("arena::")));
+        assert!(!host_prefixes_match("partner::tick", Some(mods), Some("arena::")));
         assert!(!host_prefixes_match("mods::tick", Some(none), Some("arena::")));
     }
 
@@ -2196,16 +2381,16 @@ mod tests {
             mark_main_thread();
             let _ = take_host_times(&mut main, &mut other);
             {
-                let _outer = tracing::info_span!(target: "do27::frame", "do27.test_outer").entered();
+                let _outer = tracing::info_span!(target: "partner::frame", "partner.test_outer").entered();
                 spin(Duration::from_millis(2));
-                let _inner = tracing::info_span!(target: "do27::frame", "do27.test_inner").entered();
+                let _inner = tracing::info_span!(target: "partner::frame", "partner.test_inner").entered();
                 spin(Duration::from_millis(1));
             }
             let _ignored = tracing::info_span!(target: "regia_render", "not_host").entered();
             let d = dispatch.clone();
             std::thread::spawn(move || {
                 tracing::dispatcher::with_default(&d, || {
-                    let _sim = tracing::info_span!(target: "do27::sim", "do27.test_sim").entered();
+                    let _sim = tracing::info_span!(target: "partner::sim", "partner.test_sim").entered();
                     spin(Duration::from_millis(1));
                 });
             })
@@ -2215,13 +2400,13 @@ mod tests {
         let top = take_host_times(&mut main, &mut other);
         let name = |slot: u32| host_span_name(slot).map(|(n, _)| n);
         let main_names: Vec<_> = main.iter().filter_map(|&(s, _, _)| name(s)).collect();
-        assert!(main_names.contains(&"do27.test_outer") && main_names.contains(&"do27.test_inner"));
+        assert!(main_names.contains(&"partner.test_outer") && main_names.contains(&"partner.test_inner"));
         assert!(!main_names.contains(&"not_host"));
-        assert!(other.iter().any(|&(s, _, _)| name(s) == Some("do27.test_sim")));
+        assert!(other.iter().any(|&(s, _, _)| name(s) == Some("partner.test_sim")));
         // Top-level time counts the outer section once (the inner one nests in it).
         let outer = main
             .iter()
-            .find(|&&(s, _, _)| name(s) == Some("do27.test_outer"))
+            .find(|&&(s, _, _)| name(s) == Some("partner.test_outer"))
             .expect("outer")
             .1;
         assert!(
@@ -2239,13 +2424,13 @@ mod tests {
         // A fresh thread: `IS_MAIN` is thread-local and starts false.
         std::thread::spawn(move || {
             tracing::dispatcher::with_default(&dispatch, || {
-                let span = tracing::info_span!(target: "do27::frame", "do27.test_straddle").entered();
+                let span = tracing::info_span!(target: "partner::frame", "partner.test_straddle").entered();
                 mark_main_thread();
                 drop(span);
             });
             // Read without draining: other tests take the shared counters.
             let slot = (0..host_span_count() as u32)
-                .find(|&slot| host_span_name(slot).map(|(n, _)| n) == Some("do27.test_straddle"))
+                .find(|&slot| host_span_name(slot).map(|(n, _)| n) == Some("partner.test_straddle"))
                 .expect("host span interned");
             assert_eq!(
                 HOST_MAIN_CALLS[slot as usize].load(Ordering::Relaxed),
@@ -2781,7 +2966,7 @@ mod tests {
         assert!(off.flame_graph(1).roots.is_empty());
     }
 
-    /// v0.5.1 (DO27 telemetry-hitch-floor): a worker's span is background, never frame-thread
+    /// v0.5.1 (a partner game telemetry-hitch-floor): a worker's span is background, never frame-thread
     /// time. The launch hitch was named after a warm worker's 692 ms span. No wall-clock bar: the
     /// worker's time is only asserted to be in the background list and absent from the frame list.
     #[test]
@@ -2832,5 +3017,100 @@ mod tests {
         for name in ["split_main_work", "split_worker_job", "split_render_work"] {
             assert!(time_of(&all, name).is_some(), "{name}: {all:?}");
         }
+    }
+
+    #[test]
+    fn timeline_frames_window_and_range_read_in_one_batch_and_report_clipping() {
+        let profiler = FrameProfiler::new();
+        profiler.set_timeline_enabled(true);
+        with_profiler(&profiler, || {
+            for _ in 0..10 {
+                scope!("batch_work");
+                profiler.end_frame();
+            }
+        });
+        let window = profiler.timeline_frames_window(Some(7), 4);
+        let nums: Vec<u64> = window.iter().map(|f| f.number).collect();
+        assert_eq!(nums, [4, 5, 6, 7]);
+        let all = profiler.timeline_frames_window(None, HISTORY_FRAMES);
+        assert_eq!(all.len(), 10);
+        assert_eq!(all.first().map(|f| f.number), Some(0));
+        assert_eq!(all.last().map(|f| f.number), Some(9));
+        assert!(profiler.timeline_frames_window(Some(99), 4).is_empty());
+
+        let (sub, clipped) = profiler.timeline_frames_range(2, 5);
+        assert!(!clipped);
+        assert_eq!(sub.iter().map(|f| f.number).collect::<Vec<_>>(), [2, 3, 4, 5]);
+
+        let (past_end, clipped_hi) = profiler.timeline_frames_range(8, 12);
+        assert!(clipped_hi);
+        assert_eq!(past_end.iter().map(|f| f.number).collect::<Vec<_>>(), [8, 9]);
+    }
+
+    #[test]
+    fn timeline_history_memory_is_bounded_at_the_cap() {
+        let profiler = FrameProfiler::new();
+        profiler.set_timeline_enabled(true);
+        let start = Instant::now();
+        let end = start + Duration::from_micros(10);
+        // Exercise irregular frame counts (5000 then full cap) across more than HISTORY_FRAMES
+        // frames to verify buffer capacities never exceed MAX_TIMELINE_SPANS_PER_FRAME.
+        for frame_idx in 0..(HISTORY_FRAMES + 5) {
+            let count = if frame_idx < 5 {
+                5_000
+            } else {
+                MAX_TIMELINE_SPANS_PER_FRAME + 16
+            };
+            for _ in 0..count {
+                profiler.record_timeline(TimelineLabel::Static("cap_span"), start, end, 0);
+            }
+            profiler.end_frame();
+        }
+        let stats = profiler.timeline_memory_stats();
+        println!(
+            "TIMELINE_MEMORY_CAP: frames={} spans={} event_bytes={} ({:.2} MB) capacity_bytes={} ({:.2} MB) cap_bytes={}",
+            stats.frames,
+            stats.spans,
+            stats.event_bytes,
+            stats.event_bytes as f64 / 1_000_000.0,
+            stats.capacity_bytes,
+            stats.capacity_bytes as f64 / 1_000_000.0,
+            stats.cap_bytes
+        );
+        assert_eq!(stats.frames, HISTORY_FRAMES);
+        assert_eq!(stats.spans, HISTORY_FRAMES * MAX_TIMELINE_SPANS_PER_FRAME);
+        const {
+            assert!(
+                TIMELINE_EVENT_BYTES > 0 && TIMELINE_EVENT_BYTES <= 48,
+                "TimelineEvent size grew past 48 bytes"
+            );
+        }
+        assert_eq!(stats.event_bytes, TIMELINE_HISTORY_CAP_BYTES);
+        // At 40 bytes per TimelineEvent on 64-bit targets, the 300 x 8192 payload is 98.30 MB
+        // (98.70 MB total retained capacity including scratch + VecDeque storage), strictly under
+        // the 118 MB history cap.
+        assert!(
+            stats.capacity_bytes <= 118_000_000,
+            "retained timeline capacity exceeded bound: {} bytes ({:.2} MB)",
+            stats.capacity_bytes,
+            stats.capacity_bytes as f64 / 1_000_000.0
+        );
+    }
+
+    #[test]
+    fn tracy_listen_port_respects_feature_and_env() {
+        assert_eq!(TRACY_GUI_VERSION, "0.14.1");
+        assert_eq!(tracy_listen_port_from_env(false, None), None);
+        assert_eq!(tracy_listen_port_from_env(false, Some("9000")), None);
+        assert_eq!(tracy_listen_port_from_env(true, None), Some(DEFAULT_TRACY_PORT));
+        assert_eq!(tracy_listen_port_from_env(true, Some("9123")), Some(9123));
+        assert_eq!(
+            tracy_listen_port_from_env(true, Some("0")),
+            Some(DEFAULT_TRACY_PORT)
+        );
+        assert_eq!(
+            tracy_listen_port_from_env(true, Some("not-a-port")),
+            Some(DEFAULT_TRACY_PORT)
+        );
     }
 }

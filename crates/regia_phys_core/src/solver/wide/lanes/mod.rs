@@ -35,9 +35,10 @@ pub const MAX_SIMD_WIDTH: usize = 8;
 
 /// Wide SIMD backend selection for [`crate::Mode::Fast`] steps.
 ///
-/// [`crate::Mode::Strict`] always runs single-threaded on the 4-wide scalar backend regardless of
-/// this setting. In a wide [`crate::Mode::Fast`] step (`ExecConfig::wide_solver`), every variant
-/// produces the same simulation bits.
+/// [`crate::Mode::Strict`] ignores this setting and always runs single-threaded on the bit-identical
+/// 4-wide backend (SSE2 on `x86_64`, NEON on `aarch64`, scalar fallback elsewhere). In a wide
+/// [`crate::Mode::Fast`] step (`ExecConfig::wide_solver`), every variant produces the same
+/// simulation bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SimdWidth {
     /// Detect the widest hardware SIMD backend at runtime (AVX2 8-wide on `x86_64` when available,
@@ -89,16 +90,46 @@ pub fn detect_simd_width() -> usize {
     if is_avx2_available() { 8 } else { 4 }
 }
 
-/// A fixed-width float lane backend (`LANES` = 4 or 8).
+/// Hints the CPU to fetch the cache line containing `ptr` ahead of a random-access lookup.
+/// Pure cache hint (no-op on targets without an intrinsic); never alters arithmetic or state.
+#[inline(always)]
+pub(crate) fn prefetch_read<T>(ptr: *const T) {
+    // det-scan: allow(arch_cfg): microarchitectural cache hint only, zero arithmetic effect
+    #[cfg(target_arch = "x86_64")]
+    sse2::prefetch_t0(ptr);
+    // det-scan: allow(arch_cfg): no-op fallback on other architectures
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// Hints the CPU to fetch the cache line `byte_offset` bytes past the start of `value`.
+#[inline(always)]
+pub(crate) fn prefetch_offset<T>(value: &T, byte_offset: usize) {
+    prefetch_read(core::ptr::from_ref(value).cast::<u8>().wrapping_add(byte_offset));
+}
+
+/// A fixed-width float lane backend (`LANES` = 1, 4 or 8).
 ///
 /// All operations are pure value transforms with IEEE single-precision semantics and no fused
 /// multiply-add contraction.
 pub(crate) trait SimdWide: Copy + Sized {
-    /// Number of `f32` lanes (4 or 8).
+    /// Number of `f32` lanes (1, 4 or 8).
     const LANES: usize;
 
     /// The opaque wide float register / lane array.
     type Float: Copy + Send + Sync;
+
+    /// Fixed-width lane index array (`[i32; 4]` for 4-wide, `[i32; 8]` for 8-wide).
+    type Indices: Copy + Send + Sync + AsRef<[i32]> + AsMut<[i32]>;
+
+    /// Fixed-width scalar float array matching `Self::LANES` (`[f32; 4]` or `[f32; 8]`).
+    type Lanes: Copy + Default + AsRef<[f32]> + AsMut<[f32]>;
+
+    /// All lanes `0`.
+    fn zero_indices() -> Self::Indices;
+
+    /// Scalar lane array filled with `value`.
+    fn splat_lanes(value: f32) -> Self::Lanes;
 
     /// All lanes `+0.0`.
     fn zero() -> Self::Float;
@@ -137,6 +168,7 @@ pub(crate) trait SimdWide: Copy + Sized {
     fn sqrt(a: Self::Float) -> Self::Float;
 
     /// Lane-wise `a + b * c` (two roundings, never fused).
+    #[cfg(test)]
     #[inline(always)]
     fn add_mul(a: Self::Float, b: Self::Float, c: Self::Float) -> Self::Float {
         Self::add(a, Self::mul(b, c))
@@ -155,6 +187,7 @@ pub(crate) trait SimdWide: Copy + Sized {
     fn or(a: Self::Float, b: Self::Float) -> Self::Float;
 
     /// Lane mask `index_a[lane] == 0 || index_b[lane] == 0`.
+    #[cfg(test)]
     fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float;
 
     /// Lane mask `a > b`.
@@ -182,11 +215,15 @@ pub(crate) trait SimdWide: Copy + Sized {
 
     /// Gather `Self::LANES` awake body states by 1-based `indices` (0 means static/identity) from
     /// a color-disjoint state buffer.
-    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32]) -> BodyStateW<Self>;
+    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyStateW<Self>;
+
+    /// Gather only linear and angular velocities for `Self::LANES` awake bodies by 1-based
+    /// `indices` (0 means static/zero) from a color-disjoint state buffer.
+    fn gather_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyVelW<Self>;
 
     /// Scatter `Self::LANES` velocities back into dynamic awake body states (0 or non-dynamic
     /// skipped) in a color-disjoint state buffer.
-    fn scatter_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32], body: &BodyStateW<Self>);
+    fn scatter_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices, vel: &BodyVelW<Self>);
 }
 
 /// Wide 2D vector (Box3D's `b3Vec2W`).
@@ -202,14 +239,6 @@ impl<W: SimdWide> Vec2W<W> {
         Self {
             x: W::zero(),
             y: W::zero(),
-        }
-    }
-
-    #[inline(always)]
-    pub fn add(self, b: Self) -> Self {
-        Self {
-            x: W::add(self.x, b.x),
-            y: W::add(self.y, b.y),
         }
     }
 }
@@ -266,16 +295,6 @@ impl<W: SimdWide> Vec3W<W> {
         }
     }
 
-    /// `self - s * b`.
-    #[inline(always)]
-    pub fn sub_scaled(self, s: W::Float, b: Self) -> Self {
-        Self {
-            x: W::sub(self.x, W::mul(s, b.x)),
-            y: W::sub(self.y, W::mul(s, b.y)),
-            z: W::sub(self.z, W::mul(s, b.z)),
-        }
-    }
-
     /// `(x*x + y*y) + z*z`.
     #[inline(always)]
     pub fn dot(self, b: Self) -> W::Float {
@@ -320,6 +339,7 @@ pub(crate) struct QuatW<W: SimdWide> {
     pub s: W::Float,
 }
 
+#[cfg(test)]
 impl<W: SimdWide> QuatW<W> {
     /// Inverse-rotate `a` by `self` (Box3D's `b3InvRotateVectorW`).
     #[inline(always)]
@@ -368,6 +388,7 @@ impl<W: SimdWide> SymMatrix2W<W> {
 }
 
 /// Wide symmetric 3×3 matrix (Box3D's `b3SymMatrix3W`).
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct SymMatrix3W<W: SimdWide> {
     pub cxx: W::Float,
@@ -378,32 +399,8 @@ pub(crate) struct SymMatrix3W<W: SimdWide> {
     pub czz: W::Float,
 }
 
+#[cfg(test)]
 impl<W: SimdWide> SymMatrix3W<W> {
-    #[inline(always)]
-    pub fn zero() -> Self {
-        let z = W::zero();
-        Self {
-            cxx: z,
-            cxy: z,
-            cxz: z,
-            cyy: z,
-            cyz: z,
-            czz: z,
-        }
-    }
-
-    #[inline(always)]
-    pub fn add(self, b: Self) -> Self {
-        Self {
-            cxx: W::add(self.cxx, b.cxx),
-            cxy: W::add(self.cxy, b.cxy),
-            cxz: W::add(self.cxz, b.cxz),
-            cyy: W::add(self.cyy, b.cyy),
-            cyz: W::add(self.cyz, b.cyz),
-            czz: W::add(self.czz, b.czz),
-        }
-    }
-
     /// `self * a` with Box3D's right-associated sum order (`b3MulMVW`).
     #[inline(always)]
     pub fn mul_v(self, a: Vec3W<W>) -> Vec3W<W> {
@@ -421,18 +418,6 @@ impl<W: SimdWide> SymMatrix3W<W> {
                 W::add(W::mul(self.cyz, a.y), W::mul(self.czz, a.z)),
             ),
         }
-    }
-
-    /// `a - self * b` (Box3D's `b3MulSubMVW`).
-    #[inline(always)]
-    pub fn mul_sub_v(self, a: Vec3W<W>, b: Vec3W<W>) -> Vec3W<W> {
-        a.sub(self.mul_v(b))
-    }
-
-    /// `a + self * b` (Box3D's `b3MulAddMVW`).
-    #[inline(always)]
-    pub fn mul_add_v(self, a: Vec3W<W>, b: Vec3W<W>) -> Vec3W<W> {
-        a.add(self.mul_v(b))
     }
 
     /// Inverse of a symmetric 3×3 matrix (Box3D's `b3InvertSymW`).
@@ -463,13 +448,43 @@ impl<W: SimdWide> SymMatrix3W<W> {
     }
 }
 
+/// Wide body linear and angular velocities for velocity-only solver stages.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyVelW<W: SimdWide> {
+    pub v: Vec3W<W>,
+    pub w: Vec3W<W>,
+}
+
+impl<W: SimdWide> BodyVelW<W> {
+    #[inline(always)]
+    pub fn zero() -> Self {
+        Self {
+            v: Vec3W::zero(),
+            w: Vec3W::zero(),
+        }
+    }
+}
+
 /// Wide body state (Box3D's `b3BodyStateW`).
 #[derive(Clone, Copy)]
 pub(crate) struct BodyStateW<W: SimdWide> {
-    pub v: Vec3W<W>,
-    pub w: Vec3W<W>,
+    pub vel: BodyVelW<W>,
     pub dp: Vec3W<W>,
     pub dq: QuatW<W>,
+}
+
+impl<W: SimdWide> BodyStateW<W> {
+    #[inline(always)]
+    pub fn identity() -> Self {
+        Self {
+            vel: BodyVelW::zero(),
+            dp: Vec3W::zero(),
+            dq: QuatW {
+                v: Vec3W::zero(),
+                s: W::splat(1.0),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -612,7 +627,7 @@ mod tests {
         W::store(&mut out[..W::LANES], res);
     }
 
-    fn test_gather_scatter<W: SimdWide>(run_gather_scatter: impl Fn(&mut [BodyState], &[i32])) {
+    fn test_gather_scatter<W: SimdWide>(run_gather_scatter: impl Fn(&mut [BodyState], &W::Indices)) {
         let mut states_ref = vec![
             BodyState {
                 v: Vec3::new(1.0, -2.0, 3.5),
@@ -655,24 +670,32 @@ mod tests {
         }
         let mut states_big_simd = states_big.clone();
         let unique_idx = [1, 0, 2, 3, 4, 5, 6, 7];
-        let uidx = &unique_idx[..W::LANES];
+        let mut uidx_w = W::zero_indices();
+        uidx_w.as_mut().copy_from_slice(&unique_idx[..W::LANES]);
         let _ = (idx, &mut states_ref, &mut states_simd);
 
         // Reference scalar gather + bump + scatter.
         if W::LANES == 4 {
+            let uidx4 = [1, 0, 2, 3];
             let s = SyncSlice::from_slice(&mut states_big);
-            let mut b = ScalarW4::gather_bodies(s, uidx);
-            b.v = b.v.add(b.dp);
-            b.w = b.w.sub(b.dq.v);
-            ScalarW4::scatter_bodies(s, uidx, &b);
+            let mut b = ScalarW4::gather_bodies(s, &uidx4);
+            let vel = ScalarW4::gather_vel(s, &uidx4);
+            assert_eq!(b.vel.v.x.map(f32::to_bits), vel.v.x.map(f32::to_bits));
+            assert_eq!(b.vel.w.z.map(f32::to_bits), vel.w.z.map(f32::to_bits));
+            b.vel.v = b.vel.v.add(b.dp);
+            b.vel.w = b.vel.w.sub(b.dq.v);
+            ScalarW4::scatter_vel(s, &uidx4, &b.vel);
         } else {
             let s = SyncSlice::from_slice(&mut states_big);
-            let mut b = ScalarW8::gather_bodies(s, uidx);
-            b.v = b.v.add(b.dp);
-            b.w = b.w.sub(b.dq.v);
-            ScalarW8::scatter_bodies(s, uidx, &b);
+            let mut b = ScalarW8::gather_bodies(s, &unique_idx);
+            let vel = ScalarW8::gather_vel(s, &unique_idx);
+            assert_eq!(b.vel.v.x.map(f32::to_bits), vel.v.x.map(f32::to_bits));
+            assert_eq!(b.vel.w.z.map(f32::to_bits), vel.w.z.map(f32::to_bits));
+            b.vel.v = b.vel.v.add(b.dp);
+            b.vel.w = b.vel.w.sub(b.dq.v);
+            ScalarW8::scatter_vel(s, &unique_idx, &b.vel);
         }
-        run_gather_scatter(&mut states_big_simd, uidx);
+        run_gather_scatter(&mut states_big_simd, &uidx_w);
         assert_eq!(states_big, states_big_simd);
         // Kinematic bodies (flags == 0) must keep exact velocity bits and flags.
         assert_eq!(states_big_simd[1].flags, 0);
@@ -718,10 +741,11 @@ mod tests {
         compare_backend::<ScalarW4, sse2::Sse2W4>(exercise_ops::<ScalarW4>, exercise_ops::<sse2::Sse2W4>, 4);
         test_gather_scatter::<sse2::Sse2W4>(|states, uidx| {
             let s = SyncSlice::from_slice(states);
-            let mut b = sse2::Sse2W4::gather_bodies(s, uidx);
-            b.v = b.v.add(b.dp);
-            b.w = b.w.sub(b.dq.v);
-            sse2::Sse2W4::scatter_bodies(s, uidx, &b);
+            let b = sse2::Sse2W4::gather_bodies(s, uidx);
+            let mut vel = sse2::Sse2W4::gather_vel(s, uidx);
+            vel.v = vel.v.add(b.dp);
+            vel.w = vel.w.sub(b.dq.v);
+            sse2::Sse2W4::scatter_vel(s, uidx, &vel);
         });
         let vals = [3.5f32, 1.25, 4.0, 1.25];
         assert_eq!(
@@ -744,12 +768,13 @@ mod tests {
         }
         #[target_feature(enable = "avx2")]
         // SAFETY: this test returns first when `is_avx2_available()` is false.
-        unsafe fn run_gs_avx2(states: &mut [BodyState], uidx: &[i32]) {
+        unsafe fn run_gs_avx2(states: &mut [BodyState], uidx: &[i32; 8]) {
             let s = SyncSlice::from_slice(states);
-            let mut b = avx2::Avx2W8::gather_bodies(s, uidx);
-            b.v = b.v.add(b.dp);
-            b.w = b.w.sub(b.dq.v);
-            avx2::Avx2W8::scatter_bodies(s, uidx, &b);
+            let b = avx2::Avx2W8::gather_bodies(s, uidx);
+            let mut vel = avx2::Avx2W8::gather_vel(s, uidx);
+            vel.v = vel.v.add(b.dp);
+            vel.w = vel.w.sub(b.dq.v);
+            avx2::Avx2W8::scatter_vel(s, uidx, &vel);
         }
         #[target_feature(enable = "avx2")]
         // SAFETY: this test returns first when `is_avx2_available()` is false.
@@ -781,10 +806,11 @@ mod tests {
         compare_backend::<ScalarW4, neon::NeonW4>(exercise_ops::<ScalarW4>, exercise_ops::<neon::NeonW4>, 4);
         test_gather_scatter::<neon::NeonW4>(|states, uidx| {
             let s = SyncSlice::from_slice(states);
-            let mut b = neon::NeonW4::gather_bodies(s, uidx);
-            b.v = b.v.add(b.dp);
-            b.w = b.w.sub(b.dq.v);
-            neon::NeonW4::scatter_bodies(s, uidx, &b);
+            let b = neon::NeonW4::gather_bodies(s, uidx);
+            let mut vel = neon::NeonW4::gather_vel(s, uidx);
+            vel.v = vel.v.add(b.dp);
+            vel.w = vel.w.sub(b.dq.v);
+            neon::NeonW4::scatter_vel(s, uidx, &vel);
         });
         let vals = [3.5f32, 1.25, 4.0, 1.25];
         assert_eq!(

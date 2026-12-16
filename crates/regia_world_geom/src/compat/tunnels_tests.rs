@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/tunnels.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1324-1648 (the module's tests), mark: as-is (Stage A: unchanged).
-// Edits: module paths (the tests cover `compat::mesh` and `compat::ground` together, so they live
-// beside both), lint attributes, one comment naming the host constant. Re-synced from regia-absorb-1
-// (d6ed37677, lines 1430-1785) by W-02 (ADR-8167): no `sticky` or `previous` arguments, `step_ok` at
-// the 50 mm bound.
 
-//! DO27's `tunnels.rs` tests: the collision mesh, the wall push, the ceiling clamp, the nav overlay and
-//! the floor query.
+//! Collision mesh, wall push, ceiling clamp, navigation overlay and floor query tests.
 
 #![allow(clippy::unwrap_used)]
 

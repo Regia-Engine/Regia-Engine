@@ -1,0 +1,11 @@
+(
+    format: "matparams",
+    entries: [
+        (
+            version: 1,
+            file: "v1.matparams.ron",
+            origin: "handwritten for ADR-14432 (format batch 4)",
+            exercises: "v1 baseline: project-wide shared material parameter set with Float and Color defaults, categories, tooltips and range",
+        ),
+    ],
+)

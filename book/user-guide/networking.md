@@ -45,8 +45,9 @@ The task procedures are [Host a game](../how-to/online/host-a-game.md) and
   session is an owner procedure ([Steam real run](steam-real-run.md)). Record a PASS in `docs/specs/24-steam.md` § 4
   before treating a real match as done. **QUIC is partial.** `regia_net::quic` and a loopback QUIC socket exist, and
   the packet budgets later on this page describe that socket. v0.5 session scope names raw UDP and Steam sockets.
-  A shipped session uses raw UDP, or the Steam socket path once that owner session is recorded. This guide does not
-  treat QUIC as a supported session transport.
+  A shipped session uses raw UDP, or the Steam socket path once that owner session is recorded. QUIC is not a
+  session transport in v0.9: `regia_net::quic` stays one connection bound to `127.0.0.1` (any other address is
+  `quic_bind`). The park is in `docs/versions.md` under "QUIC session transport".
 - **Lobbies and matchmaking.** `LobbyPlugin` adds the `Lobbies` resource: a local in-process backend
   (`LocalLobbyHub`) for tests and LAN builds, a lobby hub you run, or Steam lobbies through
   `regia_steam::SteamLobbyPlugin`. Players gather, mark themselves ready, and the owner launches; every member then
@@ -129,6 +130,25 @@ Change a running server's admission password with `server.set_password(Some("rep
 or open it with `server.set_password(None)`. Existing players and the authoritative match continue;
 subsequent joins use the new gate and salt. The agent control is `net.password_set`; see
 [server sends and live password gates](../agents/net-server-api.md) for its contract.
+
+A password-protected server slows down password guessing per source. After
+`ServerConfig::password_backoff.failures_before_delay` wrong passwords (default 5) from one source, the
+next attempt from that source waits `initial_delay_ms` (default 1 s), and each further wrong password
+doubles the wait up to `max_delay_ms` (default 60 s). A source is one IPv4 address or one IPv6 /64, so
+rotating addresses inside a /64 does not reset the count, and players behind one NAT address share it.
+Attempts during the wait get no answer and do not lengthen it; the client's own handshake resends get
+in once the wait is over. A right password clears its source at once, and a source that stays quiet for
+`forget_after_ms` (default 10 min) is forgotten. Only proofs from a source that answered the challenge
+cookie count, so a spoofed address cannot spend a real player's allowance, and players already in the
+match are never interrupted. Each wrong password raises `ServerEvent::PasswordRefused { addr, block,
+attempts, retry_after_ms }`; it carries no password or proof bytes. `PasswordBackoff::off()` turns the
+wait off. Relay addresses are not slowed (their `attempts` reads 0): the relay's own limits apply.
+
+After a host stall (a long load, a hitch), `server.skip_ticks(n)` moves the authoritative tick forward by
+`n` at once. The next tick sync tells new clients to take the new tick as is instead of slewing toward it
+over many seconds, so they are within one tick at that sync. Clients built before this keep working and
+slew as before. Inputs that were waiting to merge into a tick before the skip are dropped with the skipped
+ticks. `net.status` shows the skip as `tick_timeline` on the server and on each client that followed it.
 
 `advance_tick` hands your simulation the inputs that arrived for that tick, in peer-id order. A player whose input
 did not arrive is absent from the map; your rules decide how to cover the gap (repeat the last input, stand still).
@@ -250,8 +270,12 @@ reports how early or late each player's inputs arrive (a `LinkFeedback` with eve
 missing input), and the client sets its lead from that: enough that 95 % of inputs arrive at least a tick before they
 are needed, raised at once when they arrive late and lowered a tick after five calm seconds (ADR-8077). This keeps
 inputs on time when the player's download is queued behind a big transfer, where the client's own round trip cannot
-tell which direction is slow. The tick estimate never moves backward; it speeds up or slows down by at most 5 %, and
-jumps forward only when it is more than 8 ticks behind. It starts on the server's tick: the accept anchors it with
+tell which direction is slow. The tick estimate speeds up or slows down by at most 5 %, and jumps forward only when it
+is more than 8 ticks behind. It jumps backward only once after the server fell silent while the client was polling and
+came back steady and more than 8 ticks behind (a server that stalled and skipped its ticks), by at most the silence,
+and only when the round trip did not grow across the silence (a download that starts mid-match delays the syncs too,
+and is slewed toward instead; syncs queued during a client poll stall coalesce in one poll and do not step back)
+(ADR-14458, ADR-15913). It starts on the server's tick: the accept anchors it with
 the round trip the handshake measured, and the first lead already covers the way to the server, so a player on a
 slow path stamps inputs for ticks they can still reach from the first frame (ADR-10096). `ClientEvent::InputsLate { margin_p5 }` tells a HUD that inputs
 arrived late (the lead has already been raised), `client.link_feedback()` returns the last report, and `net.status`
@@ -1338,6 +1362,14 @@ the wire format unchanged:
   trips in a row delivered less than half of it. Random loss does not shrink it. A peer that
   acknowledges almost nothing is held to a few packets per round trip. Unreliable data
   (inputs, state frames, voice) is not held by it.
+- **Sent window** (ADR-14458). A connection remembers its last 1,024 packets. When every
+  acknowledgment is lost while the sender keeps sending (unreliable state, inputs), a packet
+  can leave that window with no verdict. Its reliable fragments are then treated as lost: they
+  are sent again on the repair path above and delivered once, and its flow-control credits are
+  advertised again. Before, such a fragment was never sent again. The packet counts in
+  `packets_lost`; it sends no congestion signal, since nothing showed congestion.
+  `Connection::sent_window_evictions` counts these packets; on a link whose acknowledgments
+  arrive it stays 0.
 - **Outage recovery** as described under "Silence, interruption and outage recovery".
 
 `LinkStats` reports the result: `packets_lost` and `loss_fraction` follow the loss the link
@@ -1580,6 +1612,30 @@ server buffer. If the server uses a custom `input_buffer_ticks`, call
 the RTT contribution, not elapsed real simulation time. `net.status` totals and `net.peers` rows
 report `inputs_too_far_ahead` when received samples exceed the horizon; old inputs are not counted.
 
+### One-shot inputs and the input acknowledgment (partner request R89)
+
+The server acknowledges every input tick it has simulated, not only the inputs it received: the
+`LinkFeedback::newest_contiguous_tick` it sends is the newest tick up to which every input arrived *or no longer
+matters* because its tick was already simulated. A tick whose input was late or lost in every redundant copy is
+simulated without it (the server repeats or predicts the seat's input) and is acknowledged all the same. The client then
+drops that input from its redundancy history and never sends it again. Input redundancy covers ordinary loss, but a
+burst that swallows every copy before the tick is simulated loses that tick's input for good.
+
+For held state (a stick, a held trigger) the next input repairs it. A **one-shot** action carried in a single tick's
+input (a button pressed for one tick, "fire once", "use item") is gone. A game that needs every one-shot action to land
+does one of these:
+
+- **Repeat it until it is consumed.** Keep the action in every input until the game's own replicated state shows it
+  happened. A per-seat counter in the input (`presses: u8`, incremented once per press) instead of an edge flag lets the
+  simulation fire once per increment however many inputs repeat it.
+- **Send it reliably.** Send the action on a reliable channel (`NetClient::send` with `Channel::GAME_RPC` or a reliable
+  game channel), stamped with the tick it belongs to, and apply it on the server at that tick or the first tick after it
+  arrives.
+
+`inputs_missing` and `inputs_late` in `LinkFeedback` and in `net.status` `input_timing` count ticks simulated without
+their input, so a non-zero count on a link where one-shot actions matter is the cue. This is a contract note; the
+acknowledgment's meaning and the wire format are unchanged.
+
 State frame assembly accounts for the actual connection and bridge framing even if
 `replication.mtu_bytes` is larger than the transport cap. The bridge omits an oversized unreliable
 frame, and the next state tick heals it; it never promotes a snapshot to ordered delivery. A single
@@ -1777,6 +1833,33 @@ naming both versions: replay it with the build that wrote it. In a development b
 [`net.desync_inject`](../agents/net-desync.md) and reads the verdict, the rows, the bundle path and the replay with
 `net.desync`.
 
+### When there is no desync bundle
+
+A bundle needs a running host that saw the probe. When all you have is each player's session log (a tester drop, a
+match that ended before the probe answered, a build without your `DesyncReplay` hook), find the divergence from the
+logs instead (ADR-14448):
+
+1. Before the match, turn on the per-tick hash line on every seat and on the host:
+   `seat.set_tick_hash_log(true)` and `host.set_tick_hash_log(true)`. Each live tick then writes one INFO event with
+   target `regia::net::tick_hash` (`regia_net::lockstep::TICK_HASH_LOG_TARGET`) and the fields `seat`, `tick` and
+   `hash` (the vote hash as 16 hex digits). It is a log line only: the state hash, the votes, the wire bytes and
+   replays are the same with it on or off. Replayed ticks (a self-check or a state transfer) are not logged, so each
+   tick appears once per seat. It is off by default and not part of `LockstepConfig`, so a saved or sent config never
+   carries it. At 60 Hz it is 60 lines a second per seat; turn it on for test matches, not for every player.
+2. Collect one session log per seat and run
+   `regia net desync-bisect host=host.jsonl c1=client1.jsonl c2=client2.jsonl`. It prints the first tick whose hash
+   differs between seats, the last tick they all agreed on, which seats had no hash at that tick, and five ticks of each
+   seat's log on either side (`--context N`). Exit 0 means no divergence, 1 a divergence, 2 bad input.
+3. Read the seats side by side around that tick with
+   `regia logs merge host=host.jsonl c1=client1.jsonl c2=client2.jsonl --from-tick 1190 --to-tick 1210`, which merges
+   every line into one timeline ordered by tick, then by wall time, each line prefixed with its seat.
+
+A tick only one seat logged is not compared; a tick some seats did not log (a late join, a dropped log line) is compared
+across the seats that have it and counted as partial. `desync-bisect` also reads hashes from your own log lines: a JSON
+`hash` or `state_hash` field next to a `tick` field, or text such as `tick 120 hash 0x1f2e`. If a long test match also
+grows in memory, `regia logs rss-trend` on the same logs fits the resident-memory slope after warmup
+([Multi-seat logs](../agents/logs-multiseat.md)).
+
 ### Host migration: the match goes on when the host quits
 
 In a lockstep match every seat holds the whole world, so the match does not have to end when the host's process quits
@@ -1814,7 +1897,9 @@ only it is hashed and voted on. After a state transfer or a catch-up call `runne
 `InputRules` on the host and the seats. A player whose round trip is longer than the delay plus the window covers is not
 waited for: the host builds frames without holding them for that seat and merges its late inputs, so only that player
 feels the bad link (`net.lockstep` `seats[].hold_released`). Set `LockstepConfig::release_slow_seat_hold = false` if
-every player should wait for the slowest instead. See [Net lockstep (agents)](../agents/net-lockstep.md#rollback-lockstep).
+every player should wait for the slowest instead. Set `LockstepConfig::rollback_seat_lead = true` to have that player
+stamp inputs ahead so they arrive in time: the player feels more input latency instead of late corrections.
+See [Net lockstep (agents)](../agents/net-lockstep.md#rollback-lockstep).
 
 ## Predicting a step the game owns (spec 120 § 9.5)
 
@@ -2181,3 +2266,24 @@ first (`send_spectator_record`) to step from the current state.
 The server's `status().spectators` (and `net.status`, see [Networking (agents)](../agents/net.md)) reports the slots,
 the delay, the joins refused for full slots, the messages and bytes held, and the released, shed and refused
 (backpressure) counts.
+
+## Conversations
+
+An NPC conversation every player of a session sees: the server runs it, each player hears and reads it in their own
+language at the same moment. Add `regia::framework::conversation::net::NetConversationPlugin` on every process, after
+`NetPlugin` and `ConversationPlugin` (it adds two net messages, so a game without it keeps its protocol hash). On the
+server, start a run with the audience and choice rules you want:
+
+<!-- ignore-reason: a fragment of a server system; the peer, NPC position and resources come from the game -->
+```rust,ignore
+let mut start = NetConversationStart::new("gate_guard");
+start.initiator = Some(talking_player_peer);
+start.rules = ChoiceRules::vote(600, TieRule::Initiator); // or ChoiceRules::new(ChoicePolicy::FirstPick)
+start.audience = Audience::Radius { center: npc_position, radius: 15.0 };
+let run = conversations.start(&library, start)?;
+```
+
+Conditions and events run on the server only (`NetConversations::flags`, `add_source`, `NetConversationEvent`); a
+player picks with `NetConversationClient::pick(run, option)` after a `NetConversationChoiceOffered`, and the server
+refuses a pick it does not allow with a counted reason. A player who joins mid-line hears the rest of it. See
+[Conversations over the network](../agents/net-conversations.md).

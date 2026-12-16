@@ -120,6 +120,84 @@ fn poll(
     }
 }
 
+/// Starts the sample with `args` and connects to its agent.
+fn connect(screen: &Screen, scratch: &Path, args: &[&str]) -> (Running, Client) {
+    let mut running = Running(
+        sample(screen, scratch)
+            .args(args)
+            .spawn()
+            .expect("start the sample"),
+    );
+    let agent_dir = scratch.join("agent");
+    let deadline = Instant::now() + HANG_BOUND;
+    let mut client = loop {
+        if let Ok((endpoint, token)) = regia_agent::endpoint::read(&agent_dir)
+            && let Ok(client) = Client::connect(&endpoint.url, &token)
+        {
+            break client;
+        }
+        if let Ok(Some(status)) = running.0.try_wait() {
+            panic!("the sample ended early ({status}); log:\n{}", log(scratch));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no agent endpoint; log:\n{}",
+            log(scratch)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    client.set_read_timeout(Some(HANG_BOUND)).expect("read timeout");
+    (running, client)
+}
+
+/// ADR-14499: a window created larger than its monitor is clamped on its first frame, not at its
+/// first resize. The X server keeps a 10000x10000 window as asked, so without the clamp it stays
+/// larger than the screen and `applied_logical_size` stays empty.
+#[test]
+fn a_window_created_larger_than_its_monitor_is_clamped_on_the_first_frame() {
+    let screen = match screen() {
+        Ok(screen) => screen,
+        Err(why) => {
+            eprintln!("skip oversized creation window: {why}");
+            return;
+        }
+    };
+    let scratch = unique_temp_dir("display-creation-window");
+    let (running, mut client) = connect(&screen, &scratch, &["--window-size", "10000x10000"]);
+    let get = json!({ "path": "display.resolution" });
+    // The first presented frame: the window layer has seen the window several frames before.
+    let first = poll(&mut client, &scratch, "settings.get", &get, |a| {
+        !a["applied"]["display"]["swapchain"].is_null()
+    });
+    let applied = &first["applied"]["display"];
+    assert_eq!(applied["logical_size"], json!([10000.0, 10000.0]), "{first}");
+    let monitor = applied["monitor_logical_size"].clone();
+    assert!(monitor.is_array(), "the server reports its screen: {first}");
+    assert_eq!(applied["applied_logical_size"], monitor, "{first}");
+    assert_eq!(applied["refused"], Value::Null, "{first}");
+    // The OS window follows the clamped request: the private server's screen at scale 1, or any
+    // size smaller than the request on a native display (its scale is not reported here).
+    let private = matches!(screen, Screen::Private(_));
+    let shrunk = poll(&mut client, &scratch, "settings.get", &get, |a| {
+        let size = &a["applied"]["display"]["physical_size"];
+        let (w, h) = (
+            size[0].as_f64().unwrap_or(f64::MAX),
+            size[1].as_f64().unwrap_or(f64::MAX),
+        );
+        if private {
+            json!([w, h]) == monitor
+        } else {
+            w < 10000.0 && h < 10000.0
+        }
+    });
+    let lines = log(&scratch).matches("window creation size").count();
+    println!("first frame: {first}\nshrunk: {shrunk}\nclamp log lines: {lines}");
+    assert!(lines <= 1, "the clamp is logged once at most: {lines}");
+    let _ = client.call("quit.request", json!({}));
+    drop(running);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn vsync_and_resolution_apply_to_the_live_window() {
     let screen = match screen() {
@@ -130,26 +208,7 @@ fn vsync_and_resolution_apply_to_the_live_window() {
         }
     };
     let scratch = unique_temp_dir("display-settings-window");
-    let mut running = Running(sample(&screen, &scratch).spawn().expect("start the sample"));
-    let agent_dir = scratch.join("agent");
-    let deadline = Instant::now() + HANG_BOUND;
-    let mut client = loop {
-        if let Ok((endpoint, token)) = regia_agent::endpoint::read(&agent_dir)
-            && let Ok(client) = Client::connect(&endpoint.url, &token)
-        {
-            break client;
-        }
-        if let Ok(Some(status)) = running.0.try_wait() {
-            panic!("the sample ended early ({status}); log:\n{}", log(&scratch));
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no agent endpoint; log:\n{}",
-            log(&scratch)
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    client.set_read_timeout(Some(HANG_BOUND)).expect("read timeout");
+    let (running, mut client) = connect(&screen, &scratch, &[]);
 
     let get_display = json!({ "path": "display.vsync" });
     // The baseline: a surface, vsync on.

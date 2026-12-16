@@ -5,10 +5,12 @@
 //! the start of every step and are neither saved nor hashed.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{Controller, Seam, SeamBody, SeamParams, StandIn};
 use crate::arena::EntityId;
 use crate::collide::StepParams;
+use crate::geom::CollisionModel;
 use crate::hash::{Mix, StateHash};
 use crate::joint::JointId;
 use crate::linalg::{Quaternion, Vec3};
@@ -246,9 +248,132 @@ fn sorted_unique<T>(items: &[T], key: impl Fn(&T) -> EntityId) -> bool {
     items.windows(2).all(|w| key(&w[0]) < key(&w[1]))
 }
 
+/// Domain separator folded into [`Seam::hash_into`] when any attached [`CollisionModel`] exists.
+const SEAM_HULL_HASH_TAG: u64 = u64::from_le_bytes(*b"SEAMHULL");
+
+fn hash_collision_model(model: &CollisionModel, mix: &mut Mix) {
+    mix.u64(model.parts.len() as u64);
+    for p in &model.parts {
+        p.name.as_bytes().hash_into(mix);
+        mix.u64(p.vertices.len() as u64);
+        for v in &p.vertices {
+            mix.f32(v[0]);
+            mix.f32(v[1]);
+            mix.f32(v[2]);
+        }
+        mix.u64(p.planes.len() as u64);
+        for pl in &p.planes {
+            mix.f32(pl[0]);
+            mix.f32(pl[1]);
+            mix.f32(pl[2]);
+            mix.f32(pl[3]);
+        }
+        mix.u64(p.edges.len() as u64);
+        for e in &p.edges {
+            mix.u64(u64::from(e[0]));
+            mix.u64(u64::from(e[1]));
+        }
+        for c in p.centre {
+            mix.f32(c);
+        }
+        mix.f32(p.radius);
+    }
+    for c in model.centre {
+        mix.f32(c);
+    }
+    mix.f32(model.radius);
+    for c in model.lo {
+        mix.f32(c);
+    }
+    for c in model.hi {
+        mix.f32(c);
+    }
+}
+
+fn save_hull_table(
+    controller_hulls: &[Option<Arc<CollisionModel>>],
+    body_hulls: &[Option<Arc<CollisionModel>>],
+    w: &mut DetWriter,
+) {
+    let mut encoded: Vec<Vec<u8>> = Vec::new();
+    let mut index_of = |slot: &Option<Arc<CollisionModel>>, w: &mut DetWriter| -> u32 {
+        let Some(model) = slot.as_ref() else {
+            return 0;
+        };
+        let bytes = match model.encode() {
+            Ok(b) => b,
+            Err(err) => {
+                w.fail(DetStateError::bad_value(err.to_string()));
+                return 0;
+            }
+        };
+        if let Some(pos) = encoded.iter().position(|b| b == &bytes) {
+            return (pos + 1) as u32;
+        }
+        encoded.push(bytes);
+        encoded.len() as u32
+    };
+
+    let mut ctrl_idx = Vec::with_capacity(controller_hulls.len());
+    for h in controller_hulls {
+        ctrl_idx.push(index_of(h, w));
+    }
+    let mut body_idx = Vec::with_capacity(body_hulls.len());
+    for h in body_hulls {
+        body_idx.push(index_of(h, w));
+    }
+    w.seq(&encoded, |w, b| w.bytes(b));
+    w.seq(&ctrl_idx, |w, &idx| w.u32(idx));
+    w.seq(&body_idx, |w, &idx| w.u32(idx));
+}
+
+type HullSlots = Vec<Option<Arc<CollisionModel>>>;
+
+fn load_hull_table(
+    controller_count: usize,
+    body_count: usize,
+    r: &mut DetReader<'_>,
+) -> Result<(HullSlots, HullSlots), DetStateError> {
+    let models = r.seq(|r| {
+        let bytes = r.bytes()?;
+        CollisionModel::decode(bytes)
+            .map(Arc::new)
+            .map_err(|e| DetStateError::bad_value(format!("seam collision model: {e}")))
+    })?;
+    let resolve = |idx: u32| -> Result<Option<Arc<CollisionModel>>, DetStateError> {
+        if idx == 0 {
+            return Ok(None);
+        }
+        models
+            .get((idx - 1) as usize)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| DetStateError::bad_value("seam hull index out of range"))
+    };
+    let ctrl_idx = r.seq(DetReader::u32)?;
+    if ctrl_idx.len() != controller_count {
+        return Err(DetStateError::bad_value(
+            "seam controller hull table length mismatch",
+        ));
+    }
+    let body_idx = r.seq(DetReader::u32)?;
+    if body_idx.len() != body_count {
+        return Err(DetStateError::bad_value("seam body hull table length mismatch"));
+    }
+    let mut controller_hulls = Vec::with_capacity(controller_count);
+    for idx in ctrl_idx {
+        controller_hulls.push(resolve(idx)?);
+    }
+    let mut body_hulls = Vec::with_capacity(body_count);
+    for idx in body_idx {
+        body_hulls.push(resolve(idx)?);
+    }
+    Ok((controller_hulls, body_hulls))
+}
+
 impl DetState for Seam {
     const STATE_TAG: [u8; 8] = *b"physeam\0";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
 
     fn save(&self, w: &mut DetWriter) {
         let _span = tracing::trace_span!("phys_seam.save").entered();
@@ -266,6 +391,7 @@ impl DetState for Seam {
             w.f32(speed);
         }
         w.state(&self.world);
+        save_hull_table(&self.controller_hulls, &self.body_hulls, w);
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
@@ -290,6 +416,7 @@ impl DetState for Seam {
             touches.insert(key, r.f32()?);
         }
         let world: World = r.state()?;
+        let (controller_hulls, body_hulls) = load_hull_table(controllers.len(), bodies.len(), r)?;
         let count = world.body_count();
         let in_world = |id: BodyId| id.raw() >= 0 && id.index() < count;
         let links_ok = controllers
@@ -303,14 +430,17 @@ impl DetState for Seam {
         }
         let mut seam = Seam::from_parts(world, params);
         seam.controllers = controllers;
+        seam.controller_hulls = controller_hulls;
         seam.bodies = bodies;
+        seam.body_hulls = body_hulls;
         seam.touches = touches;
         Ok(seam)
     }
 }
 
 impl StateHash for Seam {
-    /// Parameters, controllers, seam bodies, touch streaks and the solver world, in that order.
+    /// Parameters, controllers, seam bodies, touch streaks, the solver world, and (when any
+    /// per-part collision model is attached) the attached collision models, in that order.
     fn hash_into(&self, mix: &mut Mix) {
         let _span = tracing::trace_span!("phys_seam.hash").entered();
         self.params.hash_into(mix);
@@ -331,5 +461,22 @@ impl StateHash for Seam {
             mix.f32(speed);
         }
         self.world.hash_into(mix);
+        if self.controller_hulls.iter().any(Option::is_some) || self.body_hulls.iter().any(Option::is_some) {
+            mix.u64(SEAM_HULL_HASH_TAG);
+            for (i, slot) in self.controller_hulls.iter().enumerate() {
+                if let Some(model) = slot {
+                    mix.u64(0);
+                    mix.u64(i as u64);
+                    hash_collision_model(model, mix);
+                }
+            }
+            for (j, slot) in self.body_hulls.iter().enumerate() {
+                if let Some(model) = slot {
+                    mix.u64(1);
+                    mix.u64(j as u64);
+                    hash_collision_model(model, mix);
+                }
+            }
+        }
     }
 }

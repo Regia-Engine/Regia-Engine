@@ -27,8 +27,9 @@ Each hit is one line: `path:line: [rule] `words`: comment text`. The last line c
 | `sha` | A commit SHA after a word such as "at", "on", "since" or "commit". |
 | `release` | Which release or gate a line came from: "since v0.7.3", "the v0.8.0 gate". |
 | `people` | Partner, agent and machine names. |
+| `sibling_source` | Sibling source paths, snapshot history and copied/adapted origin attribution. |
 
-The code senses of the same words are not hits: `owner` as ECS, network, lobby or lock ownership, `lane` as a GPU, SIMD, road or navigation lane, `lead` as a lead distance or time, and "the gate" of an upload plan or a trigger. Two kinds of line are exempt. A copy-attribution line ("Portions copied from …", "Adapted from …") stays, because `cargo xtask notices` checks its source path and commit. A line that cites an upstream source (a repository, tag or licence) may keep its commit.
+The code senses of the same words are not hits: `owner` as ECS, network, lobby or lock ownership, `lane` as a GPU, SIMD, road or navigation lane, `lead` as a lead distance or time, and "the gate" of an upload plan or a trigger. Two kinds of line are exempt. A third-party copy-attribution line ("Portions copied from …", "Adapted from …") stays, because `cargo xtask notices` checks its source path and commit. A line that cites a third-party upstream source (a repository, tag or license) may keep its commit. Sibling origin history receives no such exemption.
 
 ## Fix a hit
 

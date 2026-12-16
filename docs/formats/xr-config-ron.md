@@ -11,7 +11,7 @@ since ADR-2316.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `format_version` | u32 | 1 | Must be 1 (0 and newer values are refused). |
-| `backend` | `Auto`, `OpenXr`, `Simulator`, `Off` | `Auto` | Which backend opens. `Auto` and `OpenXr` resolve to `Off` with the reason `xr_no_loader` in this build (the real OpenXR binding is not built); `Simulator` runs the scripted backend with no GPU or headset. |
+| `backend` | `Auto`, `OpenXr`, `Simulator`, `Off` | `Auto` | Which backend opens. `Auto` and `OpenXr` resolve to `Off` with the reason `xr_no_loader` in the default build (the loader binding is behind the desktop-only `openxr-loader` feature, default off); with that feature on they open an instance when a runtime and a head-mounted system are present, and no graphics session is created; `Simulator` runs the scripted backend with no GPU or headset. |
 | `required` | bool | false | True: the app refuses to start without a session. False: a missing headset leaves the desktop game running. |
 | `tracking_space` | `Local`, `Stage`, `LocalFloor` | `Stage` | Requested space; the actual one may fall back (`LocalFloor` is emulated from `Local` plus `comfort.eye_height_m`). |
 | `render_scale` | f32 | 1.0 | Multiplier on the runtime's recommended per-eye size, 0.5 to 2.0. |

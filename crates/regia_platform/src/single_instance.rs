@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/single_instance.rs, commit c9513623f), ADR-8012.
 //! One running instance per user and app (ADR-8833, absorb plan P-07).
 //!
 //! A game started twice by the same user (a launcher retry, a double click, a relaunch that

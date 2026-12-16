@@ -102,8 +102,8 @@ pub(super) fn set_shared_engine_inputs(
                 .filter(|_| cloud_params[3] > 0.5)
                 .map(|view| (view, cloud_params)),
         );
-        // The same condition as `SharedFrameInfo::sky_ambient`: meshes take the
-        // atmosphere bake as IBL this frame.
+        // The condition under which `SharedFrameInfo::sky_ambient` is the atmosphere bake:
+        // meshes take it as IBL this frame.
         let sky_irradiance = if scene.ibl && planet_ibl && regia_core::brand::env_var_os("T_NO_DIR").is_none()
         {
             ibl.as_ref().map(|ibl| (&ibl.irradiance, &ibl.brdf))

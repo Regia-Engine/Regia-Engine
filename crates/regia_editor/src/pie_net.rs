@@ -55,6 +55,16 @@ impl PieNetMode {
         }
     }
 
+    /// The mode's label in the editor's language (the Play panel's picker).
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Offline => tr!("ed-pie-net-mode-offline", "offline"),
+            Self::Listen => tr!("ed-pie-net-mode-listen", "listen"),
+            Self::Dedicated => tr!("ed-pie-net-mode-dedicated", "dedicated"),
+        }
+    }
+
     /// Parses a name from [`PieNetMode::as_str`].
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
@@ -375,16 +385,16 @@ fn draw(ui: &mut egui::Ui, net: &mut PieNet) -> PanelAction {
     };
     ui.horizontal(|ui| {
         egui::ComboBox::from_label(tr!("ed-pie-net-mode", "Mode"))
-            .selected_text(mode.as_str())
+            .selected_text(mode.label())
             .show_ui(ui, |ui| {
                 for m in [PieNetMode::Offline, PieNetMode::Listen, PieNetMode::Dedicated] {
-                    ui.selectable_value(&mut mode, m, m.as_str());
+                    ui.selectable_value(&mut mode, m, m.label());
                 }
             });
         ui.add(
             egui::DragValue::new(&mut clients)
                 .range(0..=MAX_PIE_CLIENTS)
-                .prefix("clients "),
+                .prefix(tr!("ed-pie-net-clients-prefix", "clients ")),
         );
         egui::ComboBox::from_label(tr!("ed-pie-net-conditions", "Conditions"))
             .selected_text(preset.clone())

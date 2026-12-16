@@ -168,6 +168,7 @@ mod bind_plan;
 pub use bind_plan::{
     BindPlan, BindPlanError, BindPolicy, ConflictChoice, apply_planned_bind, plan_bind, shift_home_row,
 };
+pub use bind_plan::{BindingClash, context_clashes};
 pub use bind_plan::{ShiftClash, home_row_shift_clashes};
 pub use bind_plan::{reset_group, resolve_planned_bind, shift_home_row_world};
 
@@ -177,3 +178,11 @@ pub use web_input::{
     STANDARD_BUTTONS, SafeArea, WebActivation, WebGamepadRemap, WebGamepads, WebInputGuard, WebInputStatus,
     WebSignal, apply_web_input_guard, route_key, scroll_suppressed, standard_layout,
 };
+
+// The keyboard's OS layout lookups and their change notice (ADR-14602).
+mod os_keymap;
+pub use os_keymap::{KeyboardLayoutChanged, KeymapSource, announce_keyboard_layout, refresh_os_keymap};
+
+// Gyro aiming: the gyro binding's frame and a pad's latest gyro reading.
+pub use config::GyroSpace;
+pub use gamepad::{MAX_GYRO_RATE, PadGyro};

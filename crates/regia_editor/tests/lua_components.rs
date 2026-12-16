@@ -181,3 +181,103 @@ fn props_round_trip_through_script_values_for_the_agent_surface() {
     assert_eq!(values["target"].to_json(), json!({ "entity": 7 }));
     let _ = json!({ "vec3": [0.0, 1.0, 0.0] });
 }
+
+const LUA_TYPE: &str = "regia_script_lua::components::LuaComponent";
+
+/// Every text egui painted in `shapes`.
+fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+#[test]
+fn modified_only_and_the_search_filter_a_script_components_properties() {
+    let (mut app, entity) = app_with_mod();
+    let world = app.world_mut();
+    // Fresh from the declaration: nothing differs from the defaults.
+    let modified = inspector::defaults::modified_fields(world, entity, LUA_TYPE).expect("the component");
+    assert!(
+        modified.is_empty(),
+        "an unedited script component is not modified: {modified:?}"
+    );
+
+    world
+        .get_mut::<LuaComponent>(entity)
+        .expect("attached")
+        .props
+        .insert("speed".to_owned(), LuaValue::Number(9.0));
+    let modified = inspector::defaults::modified_fields(world, entity, LUA_TYPE).expect("the component");
+    assert_eq!(modified.into_iter().collect::<Vec<_>>(), ["props.speed"]);
+
+    let value = world.get::<LuaComponent>(entity).expect("attached").clone();
+    let modified_only = inspector::search::InspectorSearch {
+        modified_only: true,
+        ..Default::default()
+    };
+    let filter =
+        inspector::search::row_filter(world, entity, LUA_TYPE, &value, &modified_only).expect("filter on");
+    assert!(filter.has_rows());
+    assert!(filter.row_visible("props.speed"));
+    assert!(!filter.row_visible("props.mode"), "mode is at its default");
+
+    let search = inspector::search::InspectorSearch {
+        query: "mode".to_owned(),
+        ..Default::default()
+    };
+    let filter = inspector::search::row_filter(world, entity, LUA_TYPE, &value, &search).expect("filter on");
+    assert!(filter.row_visible("props.mode"));
+    assert!(!filter.row_visible("props.speed"));
+
+    // Both: no property is both modified and named like the query.
+    let both = inspector::search::InspectorSearch {
+        query: "mode".to_owned(),
+        modified_only: true,
+        ..Default::default()
+    };
+    let filter = inspector::search::row_filter(world, entity, LUA_TYPE, &value, &both).expect("filter on");
+    assert!(!filter.has_rows());
+}
+
+#[test]
+fn a_pinned_script_property_shows_in_a_pinned_section() {
+    let (mut app, entity) = app_with_mod();
+    let world = app.world_mut();
+    let mut pins = inspector::pinned::InspectorPins {
+        loaded: true,
+        ..Default::default()
+    };
+    pins.set(LUA_TYPE, "mover.speed", true);
+    world.insert_resource(pins);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 1200.0),
+        )),
+        ..Default::default()
+    };
+    let mut changes = Vec::new();
+    let mut output = ctx.run_ui(raw, |ui| {
+        changes = inspector::component_ui(ui, world, entity, LUA_TYPE, &[]);
+    });
+    output.textures_delta.clear();
+    assert!(changes.is_empty(), "{changes:?}");
+    let texts = painted_texts(&output.shapes);
+    assert!(texts.iter().any(|t| t == "Pinned"), "a Pinned section: {texts:?}");
+    assert_eq!(
+        texts.iter().filter(|t| *t == "speed").count(),
+        2,
+        "speed in the Pinned section and in its place: {texts:?}"
+    );
+    assert_eq!(texts.iter().filter(|t| *t == "mode").count(), 1, "{texts:?}");
+}

@@ -59,7 +59,7 @@ count; any other value prints 30 rows):
 ```console
 $ REGIA_SPAN_REPORT=25 cargo run --release -p arena -- --bench
 $ REGIA_SPAN_REPORT=25 cargo run --release -p render_lab -- sponza_1080p_runtime_fps
-$ REGIA_SPAN_REPORT=25 cargo run --release -p terrain_lab -- --do27-chase --variants base
+$ REGIA_SPAN_REPORT=25 cargo run --release -p terrain_lab -- --partner-chase --variants base
 ```
 
 In your own bench, call `RunTotals::install_from_env()` first thing in `main`: it starts logging
@@ -203,11 +203,11 @@ page.
 | Tool | What it measures |
 |---|---|
 | `render_lab` (`samples/render_lab`) | Reference render scenes; `render_lab outdoor` prints atmosphere, cloud and froxel-fog pass times on a Desktop High frame |
-| `samples/lookdev` (`look_r2`, `default_look`, `do27_chase`) | The look-dev shots with measurements; `do27_chase` replays a vehicle chase on *Direct Order 27*'s content and prints wall, CPU and per-pass GPU p50/p99 |
+| `samples/lookdev` (`look_r2`, `default_look`, `partner_chase`) | The look-dev shots with measurements; `partner_chase` replays a vehicle chase on *a partner game*'s content and prints wall, CPU and per-pass GPU p50/p99 |
 | `arena --bench` | The arena's bot simulation without rendering |
 | `cargo xtask build-times` | Clean and incremental build times against the workspace budgets |
 
-[Performance and benches](../user-guide/perf-benches.md) covers the DO27 frame bench in detail.
+[Performance and benches](../user-guide/perf-benches.md) covers the partner frame bench in detail.
 
 ## Budgets to keep in mind
 

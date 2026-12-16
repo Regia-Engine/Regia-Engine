@@ -63,6 +63,9 @@ impl SampleClock {
 pub(crate) struct OutputClock {
     frames: AtomicU64,
     sample_rate: AtomicU32,
+    /// The rate the mixer was opened at (kira's `Effect::init`, before the first block), or the
+    /// rate a device change moved it to; 0 before any open.
+    opened_rate: AtomicU32,
 }
 
 impl OutputClock {
@@ -77,6 +80,16 @@ impl OutputClock {
 struct OutputClockEffect(Arc<OutputClock>);
 
 impl Effect for OutputClockEffect {
+    // kira calls `init` while `AudioManager::new` builds the main track, with the rate the
+    // backend opened (a cpal device runs at its default config's rate, not the settings' rate).
+    fn init(&mut self, sample_rate: u32, _internal_buffer_size: usize) {
+        self.0.opened_rate.store(sample_rate, Ordering::Relaxed);
+    }
+
+    fn on_change_sample_rate(&mut self, sample_rate: u32) {
+        self.0.opened_rate.store(sample_rate, Ordering::Relaxed);
+    }
+
     fn process(&mut self, input: &mut [Frame], dt: f64, _info: &Info) {
         if dt > 0.0 {
             self.0
@@ -242,6 +255,13 @@ pub(crate) struct OutputBackend {
     flame: Arc<regia_core::profiling::AtomicFlameContext>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test fixture: a non-headless open on this thread runs an offline mixer at this rate in
+    /// place of the default device, modelling a device whose own rate differs from the settings.
+    pub(crate) static TEST_DEVICE_RATE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The output itself.
 enum Output {
     /// The default output device through cpal. The manager sits behind a mutex (boxed to keep the
@@ -280,9 +300,17 @@ impl OutputBackend {
         let clock = Arc::new(OutputClock::default());
         let echo_tap = Arc::new(EchoTapShared::default());
         let flame = Arc::new(regia_core::profiling::AtomicFlameContext::new());
+        #[cfg(test)]
+        let device_stand_in = (!settings.headless)
+            .then(|| TEST_DEVICE_RATE.with(std::cell::Cell::get))
+            .flatten();
+        #[cfg(not(test))]
+        let device_stand_in: Option<u32> = None;
         let output = if settings.headless {
             tracing::debug!(target: "regia_audio", "headless: using the offline audio backend");
             Output::offline(settings.sample_rate, &limiter, &clock, &echo_tap, &flame)
+        } else if let Some(rate) = device_stand_in {
+            Output::offline(rate, &limiter, &clock, &echo_tap, &flame)
         } else {
             match Output::device(&limiter, &clock, &echo_tap, &flame) {
                 Some(manager) => {
@@ -444,6 +472,20 @@ impl OutputBackend {
             return None;
         }
         self.echo_tap.drain_analysis(out)
+    }
+
+    /// The sample rate the output's mixer was opened at: the device's rate for a device output,
+    /// the settings' rate offline. `None` before an output was ever opened.
+    pub(crate) fn opened_sample_rate(&self) -> Option<u32> {
+        let rate = self.clock.opened_rate.load(Ordering::Relaxed);
+        (rate > 0).then_some(rate)
+    }
+
+    /// Models the device output moving to another rate on its own (kira's cpal backend reopens
+    /// the stream on a default-device change and reports the new rate), a test fixture.
+    #[cfg(test)]
+    pub(crate) fn set_opened_rate_for_test(&self, rate: u32) {
+        self.clock.opened_rate.store(rate, Ordering::Relaxed);
     }
 
     /// True when this is the offline renderer.
@@ -767,6 +809,29 @@ mod tests {
         );
     }
 
+    /// A mixer opened through kira's mock backend at 44.1 kHz reports 44.1 kHz, whatever rate
+    /// the settings asked for: the rate comes from the backend, not from `AudioSettings`.
+    #[test]
+    fn the_opened_rate_is_the_backend_rate() {
+        use kira::backend::mock::{MockBackend, MockBackendSettings};
+        let limiter = Arc::new(LimiterShared::default());
+        let clock = Arc::new(OutputClock::default());
+        let flame = Arc::new(regia_core::profiling::AtomicFlameContext::new());
+        let mut manager = AudioManager::<MockBackend>::new(AudioManagerSettings {
+            backend_settings: MockBackendSettings { sample_rate: 44_100 },
+            main_track_builder: main_track(&limiter, Some(&clock), None, &flame),
+            ..AudioManagerSettings::default()
+        })
+        .expect("mock backend");
+        assert_eq!(clock.opened_rate.load(Ordering::Relaxed), 44_100);
+        manager.backend_mut().set_sample_rate(32_000);
+        assert_eq!(
+            clock.opened_rate.load(Ordering::Relaxed),
+            32_000,
+            "a device rate change follows"
+        );
+    }
+
     #[test]
     fn a_suspended_output_has_no_sample_clock() {
         let backend = OutputBackend {
@@ -775,6 +840,7 @@ mod tests {
             clock: Arc::new(OutputClock {
                 frames: AtomicU64::new(96),
                 sample_rate: AtomicU32::new(48_000),
+                opened_rate: AtomicU32::new(48_000),
             }),
             echo_tap: Arc::default(),
             stashed: None,

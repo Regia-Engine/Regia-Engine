@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/decimate.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 1-128: `cluster` and `cluster_once`; its plane test is in vertex_cluster_tests.rs).
 
 //! Vertex-cluster far LOD for multi-piece meshes (ADR-8464).
 //!
@@ -26,13 +24,6 @@
 //! moves at most as far as its farthest corner. [`ClusterLod::max_error`] reports that shift as
 //! measured, and the silhouette of the result lies within it of the source's (features thinner
 //! than a cell may vanish, as with any clustering).
-//!
-//! Adapted from Direct Order 27's far-rig decimation (`decimate.rs`, `regia-absorb-1` =
-//! d6ed37677, owner copy exception ADR A-1). Changes, each for a named issue: one grid for all
-//! pieces (seam cracks), duplicate triangles after the snap are dropped (z-fighting copies that
-//! also count against the target), the 64-triangle floor and the pass schedule are
-//! [`VertexClusterSettings`] fields (DO27 caps become settings), and the result reports its
-//! error bound so a host can pick the switch distance.
 
 use std::collections::HashMap;
 use std::collections::HashSet;

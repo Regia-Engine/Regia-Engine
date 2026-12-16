@@ -725,7 +725,7 @@ mod tests {
         );
     }
 
-    /// The DO27 shape: one pilot mesh (bound to joint 0 only, two joints submitted so it does not
+    /// The partner game shape: one pilot mesh (bound to joint 0 only, two joints submitted so it does not
     /// fold) drawn rigid by a hand-built pilot, then skinned by a pilot the sim spawned, next to a
     /// rigid hull. `skinned_first` swaps the two pilots in the submission.
     fn pilot_pair_scene(skinned_first: bool) -> LabScene {

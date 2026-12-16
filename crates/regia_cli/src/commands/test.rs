@@ -60,6 +60,15 @@ pub struct TestArgs {
     /// Repeat the set until the game exits (soak use).
     #[arg(long = "loop")]
     pub looped: bool,
+    /// Reload the level before every test, as the `isolated` tag does for one test.
+    #[arg(long)]
+    pub isolated: bool,
+    /// Run a saved preset of the project's `config/test_presets.ron` (or a built-in: `All`,
+    /// `Failed last run`, `Smoke`) instead of `--filter`/`--tag`: its tests in the level's order, its
+    /// repeat count, stop-on-failure and reload setting. Tests the preset names that the level does
+    /// not have are listed and the rest run. `Failed last run` reads the previous `--report` file.
+    #[arg(long, conflicts_with_all = ["filter", "tag", "looped"])]
+    pub preset: Option<String>,
     /// A built game executable to run instead of building the project's launcher.
     #[arg(long)]
     pub exe: Option<PathBuf>,
@@ -201,6 +210,7 @@ fn run_device(args: &TestArgs) -> Result<u8> {
         .project
         .canonicalize()
         .with_context(|| format!("project directory {} not found", args.project.display()))?;
+    let preset = resolve_preset(&project, args)?;
     let (endpoint, token) = session::remote_endpoint(&args.address, &project)?;
     let instance = Instance {
         role: "device".into(),
@@ -209,7 +219,7 @@ fn run_device(args: &TestArgs) -> Result<u8> {
     let poll = Poll::default();
     let connector = ws_connector();
     let mut link = connect_ready(&connector, &instance, &endpoint, &token, poll).map_err(|e| anyhow!(e))?;
-    let report = drive_link(link.as_mut(), args, poll, &mut || false, None)?;
+    let report = drive_selection(link.as_mut(), args, poll, &mut || false, None, preset.as_ref())?;
     write_reports(&report, args)?;
     print_summary(&report);
     Ok(report.exit_code() as u8)
@@ -253,6 +263,8 @@ fn run_level(args: &TestArgs) -> Result<u8> {
         .as_deref()
         .ok_or_else(|| anyhow!("--level is required (the level whose tests to run)"))
         .and_then(|l| crate::commands::run::resolve_level(&project, l))?;
+    // A bad preset name or file fails before anything is built or launched.
+    let preset = resolve_preset(&project, args)?;
     let exe = match &args.exe {
         Some(exe) => exe.clone(),
         None => {
@@ -287,7 +299,14 @@ fn run_level(args: &TestArgs) -> Result<u8> {
     // A level outside the project has no project-relative form: the game runs the one it started
     // on (`REGIA_START_LEVEL`) and `functest.run` names none.
     let relative = project_relative_level(&project, &level);
-    let driven = drive(&mut process, &instance, args, poll, relative.as_deref());
+    let driven = drive(
+        &mut process,
+        &instance,
+        args,
+        poll,
+        relative.as_deref(),
+        preset.as_ref(),
+    );
     let exit = process.stop(poll);
     let report = match driven {
         Ok(report) => report,
@@ -330,17 +349,188 @@ fn drive(
     args: &TestArgs,
     poll: Poll,
     level: Option<&str>,
+    preset: Option<&PresetRun>,
 ) -> Result<TestReport> {
     let (endpoint, token) = wait_ready(process, poll)?;
     let connector = ws_connector();
     let mut link = connect_ready(&connector, instance, &endpoint, &token, poll).map_err(|e| anyhow!(e))?;
-    drive_link(
+    drive_selection(
         link.as_mut(),
         args,
         poll,
         &mut || process.exited().is_some(),
         level,
+        preset,
     )
+}
+
+/// A preset `regia test --preset` runs, resolved before the game starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresetRun {
+    /// The preset's name.
+    name: String,
+    /// The selected test names; empty selects every enabled test (with `tags`).
+    names: Vec<String>,
+    /// Tags every selected test carries (the `Smoke` built-in).
+    tags: Vec<String>,
+    /// Repeat count, stop on failure and the reload setting.
+    run: regia_framework::functional::presets::RunSettings,
+    /// The preset selects nothing at all (`Failed last run` after a run without failures).
+    empty: bool,
+}
+
+/// The preset `--preset` names: a built-in, or one of the project's `config/test_presets.ron`.
+fn resolve_preset(project: &Path, args: &TestArgs) -> Result<Option<PresetRun>> {
+    use regia_framework::functional::Verdict;
+    use regia_framework::functional::presets::{self, BUILTIN_PRESETS, RunSettings};
+    let Some(name) = args.preset.as_deref() else {
+        return Ok(None);
+    };
+    let builtin = |names: Vec<String>, tags: Vec<String>, empty: bool| PresetRun {
+        name: name.to_owned(),
+        names,
+        tags,
+        run: RunSettings::default(),
+        empty,
+    };
+    let resolved = match name {
+        "All" => builtin(Vec::new(), Vec::new(), false),
+        "Smoke" => builtin(Vec::new(), vec!["smoke".to_owned()], false),
+        "Failed last run" => {
+            let path = args.report.as_deref().filter(|p| p.is_file()).ok_or_else(|| {
+                anyhow!("--preset \"Failed last run\" reads the last run's report: pass --report FILE")
+            })?;
+            let text =
+                std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            let last = TestReport::from_json(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+            let failed: Vec<String> = last
+                .tests
+                .iter()
+                .filter(|t| {
+                    !t.skipped && matches!(t.verdict, Verdict::Failed | Verdict::Aborted | Verdict::Undecided)
+                })
+                .map(|t| t.name.clone())
+                .collect();
+            let empty = failed.is_empty();
+            builtin(failed, Vec::new(), empty)
+        }
+        _ => {
+            let file = presets::load(project).map_err(|e| anyhow!("{e}"))?;
+            let Some(preset) = file.find(name) else {
+                let saved: Vec<&str> = file.presets.iter().map(|p| p.name.as_str()).collect();
+                bail!(
+                    "no preset is named `{name}` in {} (saved: {}; built-in: {})",
+                    presets::TEST_PRESETS_PATH,
+                    if saved.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        saved.join(", ")
+                    },
+                    BUILTIN_PRESETS.join(", ")
+                );
+            };
+            PresetRun {
+                name: preset.name.clone(),
+                names: preset.selection.clone(),
+                tags: Vec::new(),
+                run: preset.run,
+                empty: false,
+            }
+        }
+    };
+    Ok(Some(resolved))
+}
+
+/// Runs `--preset` or the plain `--filter`/`--tag` selection over an agent link.
+fn drive_selection(
+    link: &mut dyn session::AgentLink,
+    args: &TestArgs,
+    poll: Poll,
+    exited: &mut dyn FnMut() -> bool,
+    level: Option<&str>,
+    preset: Option<&PresetRun>,
+) -> Result<TestReport> {
+    match preset {
+        None => drive_link(link, args, poll, exited, level),
+        Some(preset) => {
+            let (report, missing) = drive_preset(link, args, poll, exited, level, preset)?;
+            for line in preset_lines(preset, &missing) {
+                println!("{line}");
+            }
+            Ok(report)
+        }
+    }
+}
+
+/// What `regia test --preset` prints before the summary: the preset and the tests it names that
+/// the level does not have.
+fn preset_lines(preset: &PresetRun, missing: &[String]) -> Vec<String> {
+    let mut lines = vec![format!("preset {}", preset.name)];
+    if preset.empty {
+        lines.push("the preset selects no test (the last report has no failed test)".to_owned());
+    }
+    if !missing.is_empty() {
+        lines.push(format!("missing tests (not run): {}", missing.join(", ")));
+    }
+    lines
+}
+
+/// Runs a preset: lists the level's tests, runs the selected ones that exist (in the level's
+/// order) once per repetition, and answers the report plus the selected names the level lacks.
+/// The report is the first repetition that did not pass, else the last one; stop-on-failure
+/// skips the repetitions after a failing one.
+fn drive_preset(
+    link: &mut dyn session::AgentLink,
+    args: &TestArgs,
+    poll: Poll,
+    exited: &mut dyn FnMut() -> bool,
+    level: Option<&str>,
+    preset: &PresetRun,
+) -> Result<(TestReport, Vec<String>)> {
+    if preset.empty {
+        return Ok((TestReport::new("", args.seed), Vec::new()));
+    }
+    let mut list = json!({});
+    if let Some(level) = level {
+        list["level"] = json!(level);
+    }
+    let listed = link
+        .call("functest.list", list)
+        .map_err(|e| anyhow!("functest.list: {e}"))?;
+    let known: std::collections::BTreeSet<&str> = listed["tests"]
+        .as_array()
+        .map(|tests| tests.iter().filter_map(|t| t["name"].as_str()).collect())
+        .unwrap_or_default();
+    let (present, missing): (Vec<String>, Vec<String>) = preset
+        .names
+        .iter()
+        .cloned()
+        .partition(|name| known.contains(name.as_str()));
+    if !preset.names.is_empty() && present.is_empty() {
+        return Ok((TestReport::new("", args.seed), missing));
+    }
+    let mut one = args.clone();
+    one.preset = None;
+    one.filter = present;
+    one.tag.clone_from(&preset.tags);
+    one.isolated = args.isolated || preset.run.isolated_reload;
+    let repeat = preset
+        .run
+        .repeat
+        .clamp(1, regia_framework::functional::presets::MAX_REPEAT);
+    let mut kept: Option<TestReport> = None;
+    for _ in 0..repeat {
+        let report = drive_link(link, &one, poll, exited, level)?;
+        let failed = report.exit_code() != 0;
+        // A repetition that did not pass is kept; a later one never hides it.
+        if kept.as_ref().is_none_or(|k| k.exit_code() == 0) {
+            kept = Some(report);
+        }
+        if failed && preset.run.stop_on_failure {
+            break;
+        }
+    }
+    Ok((kept.unwrap_or_else(|| TestReport::new("", args.seed)), missing))
 }
 
 /// Project-relative `level` with `/` separators, the form `functest.run` accepts (ADR-1816);
@@ -382,6 +572,10 @@ fn drive_link(
     });
     if let Some(level) = level {
         call["level"] = json!(level);
+    }
+    // Sent only when asked for, so a game whose agent predates the parameter still runs.
+    if args.isolated {
+        call["isolated"] = json!(true);
     }
     let started = link.call("functest.run", call);
     if let Err(e) = started {
@@ -809,6 +1003,8 @@ mod tests {
         /// status call, so `drive_link` sees what a game process would answer.
         struct GameLink {
             app: App,
+            /// The parameters of every `functest.run`.
+            runs: Vec<Value>,
         }
 
         impl session::AgentLink for GameLink {
@@ -820,13 +1016,23 @@ mod tests {
                         .unwrap_or_default()
                 };
                 match method {
+                    "functest.list" => {
+                        let names: Vec<String> =
+                            regia_framework::functional::discover(self.app.world_mut(), "")
+                                .into_iter()
+                                .map(|t| t.name)
+                                .collect();
+                        Ok(json!({ "tests": names.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>() }))
+                    }
                     "functest.run" => {
+                        self.runs.push(params.clone());
                         let selection = Selection {
                             name_globs: strings("filter"),
                             tags: strings("tags"),
                         };
                         let opts = RunOptions {
                             seed: params["seed"].as_u64().unwrap_or(0),
+                            reload_each_test: params["isolated"] == true,
                             ..RunOptions::default()
                         };
                         self.app
@@ -867,7 +1073,10 @@ mod tests {
                     },
                 ));
             }
-            GameLink { app }
+            GameLink {
+                app,
+                runs: Vec::new(),
+            }
         }
 
         /// Spec 41 § 8 test 13 (in process; the spawned-game run is the lead's): two passing tests and one
@@ -910,6 +1119,133 @@ mod tests {
             let report = drive_link(&mut link, &passing, poll, &mut || false, None).expect("report");
             assert_eq!(report.exit_code(), 0, "{:?}", summary_lines(&report));
             assert_eq!(report.summary().passed, 2);
+        }
+
+        fn quick() -> Poll {
+            Poll {
+                interval: std::time::Duration::ZERO,
+                max_attempts: 200,
+            }
+        }
+
+        /// `regia test --preset NAME` runs the preset's tests that the level has, in the level's
+        /// order, lists the ones it does not have, sends the preset's reload setting, fails on a
+        /// failing test, and repeats a passing preset as often as it says.
+        #[test]
+        fn prf_16_a_saved_preset_runs_its_tests_lists_the_missing_and_exits_non_zero_on_a_failure() {
+            use regia_framework::functional::presets::{self, TestPreset, TestPresetsFile};
+            let project = regia_test_utils::unique_temp_dir("regia_test_preset");
+            let mut file = TestPresetsFile::default();
+            let mut doors = TestPreset::named("Doors");
+            doors.selection = vec!["c_door_jammed".into(), "ghost".into(), "a_door_opens".into()];
+            doors.run.isolated_reload = true;
+            file.upsert(doors).expect("valid");
+            let mut green = TestPreset::named("Green");
+            green.selection = vec!["b_door_opens_again".into(), "a_door_opens".into()];
+            green.run.repeat = 2;
+            file.upsert(green).expect("valid");
+            presets::save(&project, &file).expect("save");
+
+            let a = args(&["--level", "levels/doors.level.ron", "--preset", "Doors"]);
+            let preset = resolve_preset(&project, &a).expect("resolves").expect("a preset");
+            let mut link = game();
+            let (report, missing) =
+                drive_preset(&mut link, &a, quick(), &mut || false, None, &preset).expect("report");
+            assert_eq!(missing, ["ghost"]);
+            let ran: Vec<&str> = report.tests.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(
+                ran,
+                ["a_door_opens", "c_door_jammed"],
+                "the level's order, not the preset's"
+            );
+            assert_eq!(report.exit_code(), 1, "a failing test fails the run");
+            assert_eq!(link.runs.len(), 1);
+            assert_eq!(
+                link.runs[0]["isolated"], true,
+                "the preset's reload setting is sent"
+            );
+            let lines = preset_lines(&preset, &missing);
+            assert_eq!(lines, ["preset Doors", "missing tests (not run): ghost"]);
+
+            let g = args(&["--level", "levels/doors.level.ron", "--preset", "Green"]);
+            let preset = resolve_preset(&project, &g).expect("resolves").expect("a preset");
+            let mut link = game();
+            let (report, missing) =
+                drive_preset(&mut link, &g, quick(), &mut || false, None, &preset).expect("report");
+            assert!(missing.is_empty());
+            assert_eq!(report.exit_code(), 0);
+            assert_eq!(report.summary().passed, 2);
+            assert_eq!(link.runs.len(), 2, "repeat 2 runs the set twice");
+            assert!(
+                link.runs[0].get("isolated").is_none(),
+                "no reload asked for: the parameter is not sent"
+            );
+
+            let err = resolve_preset(&project, &args(&["--preset", "Nightly"])).expect_err("unknown");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("Nightly") && text.contains("Doors, Green") && text.contains("Smoke"),
+                "{text}"
+            );
+            let _ = std::fs::remove_dir_all(&project);
+        }
+
+        /// The built-ins resolve without a presets file: `Smoke` selects by tag, `Failed last run`
+        /// reads the previous report and stops with nothing to run when nothing failed; `--preset`
+        /// does not combine with `--filter`, `--tag` or `--loop`.
+        #[test]
+        fn prf_16_builtin_presets_and_flag_conflicts() {
+            let project = regia_test_utils::unique_temp_dir("regia_test_preset_builtin");
+            let smoke = resolve_preset(&project, &args(&["--preset", "Smoke"]))
+                .expect("resolves")
+                .expect("a preset");
+            assert_eq!(
+                (smoke.names.len(), smoke.tags.as_slice()),
+                (0, &["smoke".to_owned()][..])
+            );
+            assert!(
+                resolve_preset(&project, &args(&["--preset", "Failed last run"])).is_err(),
+                "needs --report"
+            );
+
+            let mut last = TestReport::new("", 0);
+            let mut link = game();
+            let all = drive_link(&mut link, &args(&[]), quick(), &mut || false, None).expect("report");
+            last.tests = all.tests;
+            let report_path = project.join("last.json");
+            std::fs::create_dir_all(&project).expect("dir");
+            std::fs::write(&report_path, last.to_json().expect("json")).expect("write");
+            let path = report_path.display().to_string();
+            let failed = resolve_preset(
+                &project,
+                &args(&["--preset", "Failed last run", "--report", &path]),
+            )
+            .expect("resolves")
+            .expect("a preset");
+            assert_eq!(failed.names, ["c_door_jammed"]);
+            last.tests.retain(|t| t.name != "c_door_jammed");
+            std::fs::write(&report_path, last.to_json().expect("json")).expect("write");
+            let none = resolve_preset(
+                &project,
+                &args(&["--preset", "Failed last run", "--report", &path]),
+            )
+            .expect("resolves")
+            .expect("a preset");
+            assert!(none.empty);
+            let (report, _) =
+                drive_preset(&mut game(), &args(&[]), quick(), &mut || false, None, &none).expect("report");
+            assert_eq!(report.exit_code(), 3, "nothing to run is not a pass");
+
+            for argv in [
+                &["--preset", "Smoke", "--filter", "a*"][..],
+                &["--preset", "Smoke", "--tag", "x"][..],
+                &["--preset", "Smoke", "--loop"][..],
+            ] {
+                let mut full = vec!["regia-test"];
+                full.extend_from_slice(argv);
+                assert!(Cli::try_parse_from(full).is_err(), "{argv:?}");
+            }
+            let _ = std::fs::remove_dir_all(&project);
         }
     }
 }

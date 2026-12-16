@@ -255,7 +255,7 @@ const REFERENCE_EXPOSURE: f32 = 1.0 / (1.2 * 23_170.475);
 /// hook fits a single ortho frustum around [`TerrainFrame::shadow_focus`].
 ///
 /// 2048² on desktop: at the 200 m maximum radius a 1024² map has 39 cm texels, which
-/// printed as stair-stepped terrain shadows in the DO27 beauty frames. Android keeps
+/// printed as stair-stepped terrain shadows in the partner game beauty frames. Android keeps
 /// 1024² (4 MiB instead of 16 MiB of depth).
 #[cfg(not(target_os = "android"))]
 const SUN_SHADOW_MAP: u32 = 2048;
@@ -433,7 +433,7 @@ struct MaterialUniform {
     /// `tiles` per side, `1/tiles`, 0 (the old one-lane residency mask; [`Self::macro_mask`]
     /// replaced it, ADR-3367), macro texel.
     tiles: [f32; 4], // @48
-    /// Road segment world XZ: `ax, az, bx, bz`.
+    /// Road segment world XZ: `ax, az, bx, b_z`.
     road0: [f32; 4], // @64
     /// `half_width` metres, road colour rgb. `half_width <= 0` disables the decal.
     road1: [f32; 4], // @80
@@ -525,7 +525,7 @@ pub struct TerrainRelief {
     pub cliff_relief: f32,
     /// Strength of the layers' ORM occlusion (R channel) on the indirect light, `0..=1`
     /// (1 = as authored, 0 = ignored): glTF 2.0 `occlusionTexture.strength`, for layer sets
-    /// whose baked occlusion carries more than texture-scale crevices (DO27's aerial-scan
+    /// whose baked occlusion carries more than texture-scale crevices (a partner game's aerial-scan
     /// sand bakes dune-scale shading into it).
     pub layer_occlusion: f32,
 }
@@ -920,33 +920,40 @@ fn frame_bind_group(
     sky_irradiance: &wgpu::TextureView,
     sky_sampler: &wgpu::Sampler,
     brdf: &wgpu::TextureView,
-    occluders: &wgpu::Buffer,
+    (occluders, occluders_far): (&wgpu::Buffer, Option<&wgpu::Buffer>),
 ) -> wgpu::BindGroup {
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::TextureView(sky_irradiance),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Sampler(sky_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(brdf),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: occluders.as_entire_binding(),
+        },
+    ];
+    if let Some(far) = occluders_far {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 5,
+            resource: far.as_entire_binding(),
+        });
+    }
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terrain frame bind"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(sky_irradiance),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(sky_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(brdf),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: occluders.as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     })
 }
 
@@ -1163,6 +1170,16 @@ pub struct TerrainGpu {
     /// `MeshOccluderBlock` of the shared frame (zero count elsewhere), group 0 binding 4.
     occluder_buffer: wgpu::Buffer,
     occluder_bytes: Vec<u8>,
+    /// Device supports the far-band storage buffer binding at group 0 binding 5 (ADR-14739).
+    far_occluder_storage: bool,
+    /// Storage buffer for [`regia_render::FarOccluderBand`] when `far_occluder_storage` is true.
+    occluder_far_buffer: Option<wgpu::Buffer>,
+    /// Allocated blob capacity of [`Self::occluder_far_buffer`].
+    occluder_far_cap: usize,
+    /// Cached uploaded bytes of [`Self::occluder_far_buffer`].
+    occluder_far_bytes: Vec<u8>,
+    /// Pending far-band payload handed by `TerrainSharedDraw` before `upload_shared`.
+    occluder_far_pending: regia_render::FarOccluderBand,
     frame_bind: wgpu::BindGroup,
     /// Sky irradiance map bound at `@group(0) @binding(1)` (placeholder when off).
     sky_irradiance: wgpu::TextureView,
@@ -1207,6 +1224,10 @@ pub struct TerrainGpu {
     /// pipelines and the virtual texture run the full shared source, not `without_cost_views`'s
     /// (ADR-1491). Set by [`TerrainGpu::upload_shared`].
     shared_cost_view: bool,
+    /// The frame's debug view is non-zero: the shared colour pipelines and the virtual texture
+    /// keep the debug-view branches instead of [`without_debug_views`] (ADR-14360). Set by
+    /// [`TerrainGpu::upload_shared`].
+    shared_debug_view: bool,
     /// The frame has surface weather or precipitation extinction: the shared colour pipelines and
     /// the virtual texture run the `@surface-weather` code ([`without_surface_weather`] strips it
     /// otherwise, spec 99 § 6.4). Set by [`TerrainGpu::upload_shared`].
@@ -1392,6 +1413,19 @@ pub struct TerrainGpu {
     /// draw nothing, like a fully covered node, and are not rebuilt every frame; kept until
     /// the mask changes.
     hole_cut_nodes: std::collections::HashSet<QuadNode>,
+    /// The cells whose underside draws ([`Self::set_underside`]); `None` draws no underside.
+    underside: Option<HolesMask>,
+    /// Bumped by every [`Self::set_underside`] that changed the mask.
+    underside_generation: u64,
+    /// Per node: whether it touches the underside mask, kept until the mask changes.
+    underside_states: HashMap<QuadNode, bool>,
+    /// Per node of the selection being staged: it touches the underside mask.
+    slot_underside: Vec<bool>,
+    /// The front-face-culled pipelines (depth prepass, color, velocity), built once an underside
+    /// mask is set and the shared pipelines exist.
+    shared_underside: Option<UndersidePipelines>,
+    /// Index into `draw_lists` of the underside's list (the camera list's nodes under the mask).
+    underside_list: Option<usize>,
     /// Hole-culled index lists the last node upload built ([`crate::holes::build_node_indices`]).
     hole_index_builds_last: u32,
 
@@ -1673,49 +1707,63 @@ impl TerrainGpu {
             },
             count: None,
         };
+        let far_occluder_storage = regia_render::far_occluder_storage_supported(&d.limits());
         // Frame and terrain groups are visible to compute too: the virtual texture's bake
         // (`cs_vt_bake`) runs the surface on them.
+        let mut frame_entries = vec![
+            uniform_entry(
+                0,
+                wgpu::ShaderStages::VERTEX.union(wgpu::ShaderStages::FRAGMENT),
+                false,
+            ),
+            // The engine's sky irradiance map (shared frames with IBL; a 1×1 placeholder
+            // otherwise) and its filtering sampler: `set_sky_irradiance`.
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // The engine's split-sum BRDF table for the sky reflection.
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            // Large meshes' occlusion proxies (`MeshOccluderBlock`; count 0 off the shared
+            // pass): `upload_shared`.
+            uniform_entry(4, wgpu::ShaderStages::FRAGMENT, false),
+        ];
+        if far_occluder_storage {
+            frame_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
         let frame_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain frame layout"),
-            entries: &with_compute(vec![
-                uniform_entry(
-                    0,
-                    wgpu::ShaderStages::VERTEX.union(wgpu::ShaderStages::FRAGMENT),
-                    false,
-                ),
-                // The engine's sky irradiance map (shared frames with IBL; a 1×1 placeholder
-                // otherwise) and its filtering sampler: `set_sky_irradiance`.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // The engine's split-sum BRDF table for the sky reflection.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                // Large meshes' occlusion proxies (`MeshOccluderBlock`; count 0 off the shared
-                // pass): `upload_shared`.
-                uniform_entry(4, wgpu::ShaderStages::FRAGMENT, false),
-            ]),
+            entries: &with_compute(frame_entries),
         });
         let shadow_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain sun shadow layout"),
@@ -1912,6 +1960,19 @@ impl TerrainGpu {
             "terrain mesh occluders",
             size_of::<regia_render::MeshOccluderBlock>() as u64,
         );
+        let (occluder_far_buffer, occluder_far_cap) = if far_occluder_storage {
+            (
+                Some(d.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain mesh occluders far"),
+                    size: size_of::<regia_render::FarOccluderBlob>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })),
+                1usize,
+            )
+        } else {
+            (None, 0usize)
+        };
         let sky_irradiance_dummy = d
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("terrain sky irradiance placeholder"),
@@ -1945,7 +2006,7 @@ impl TerrainGpu {
             &sky_irradiance_dummy,
             &sky_sampler,
             &sky_irradiance_dummy,
-            &occluder_buffer,
+            (&occluder_buffer, occluder_far_buffer.as_ref()),
         );
 
         let shadow_texture = d.create_texture(&wgpu::TextureDescriptor {
@@ -2398,6 +2459,11 @@ impl TerrainGpu {
             frame_buffer,
             occluder_buffer,
             occluder_bytes: Vec::new(),
+            far_occluder_storage,
+            occluder_far_buffer,
+            occluder_far_cap,
+            occluder_far_bytes: Vec::new(),
+            occluder_far_pending: regia_render::FarOccluderBand::default(),
             frame_bind,
             sky_irradiance: sky_irradiance_dummy.clone(),
             sky_brdf: sky_irradiance_dummy.clone(),
@@ -2425,6 +2491,7 @@ impl TerrainGpu {
             surface_weather_frames: 0,
             warm_surface_weather: false,
             shared_cost_view: false,
+            shared_debug_view: false,
             offscreen: std::sync::OnceLock::new(),
             offscreen_holes: std::sync::OnceLock::new(),
             offscreen_layouts,
@@ -2511,6 +2578,12 @@ impl TerrainGpu {
             slot_holes: Vec::new(),
             hole_tests_last: 0,
             hole_cut_nodes: std::collections::HashSet::new(),
+            underside: None,
+            underside_generation: 0,
+            underside_states: HashMap::new(),
+            slot_underside: Vec::new(),
+            shared_underside: None,
+            underside_list: None,
             hole_index_builds_last: 0,
             scatter_params_buffer,
             scatter_bind,
@@ -3740,6 +3813,7 @@ impl TerrainGpu {
         if self.shared_holes.is_some() {
             self.shared_holes = Some(self.cached_pipeline_set(&source, &shader, format, true, lights));
         }
+        self.refresh_shared_underside();
         if self.vt.is_some() {
             self.vt = None;
             self.shared_color_vt = None;
@@ -3747,11 +3821,13 @@ impl TerrainGpu {
         }
     }
 
-    /// Selects the shader for the configured cost view during prewarm as well as frame upload.
+    /// Selects the shader for the configured debug/cost view during prewarm as well as frame upload.
     pub(crate) fn set_cost_view(&mut self, view: u32) {
         let cost_view = cost_view_needs_full_shader(view);
-        if cost_view != self.shared_cost_view {
+        let debug_view = view != 0;
+        if cost_view != self.shared_cost_view || debug_view != self.shared_debug_view {
             self.shared_cost_view = cost_view;
+            self.shared_debug_view = debug_view;
             self.rebuild_ground_look_variant();
         }
     }
@@ -3760,13 +3836,15 @@ impl TerrainGpu {
     /// light variant `lights`), once per device; `None` while every ground-look row is zero
     /// (the shared pipelines then run [`without_ground_look`]'s source). ADR-1452. The full
     /// source also holds the cost debug views, so a frame with one of them on runs it too
-    /// (ADR-1491; the look's code draws nothing at zero rows).
+    /// (ADR-1491; the look's code draws nothing at zero rows), and any non-zero debug view keeps
+    /// the plain debug views instead of [`without_debug_views`] (ADR-14360).
     fn ground_look_shader(&self, lights: bool) -> Option<(String, wgpu::ShaderModule)> {
         let full = self.shared_ground_look || self.shared_cost_view;
-        if !full && !self.shared_surface_weather && !self.shared_cloud_map {
+        if !full && !self.shared_surface_weather && !self.shared_cloud_map && !self.shared_debug_view {
             return None;
         }
-        let mut source = shared_source(self.height_sampler.is_some(), lights);
+        let mut source =
+            shared_source_with_far(self.height_sampler.is_some(), lights, self.far_occluder_storage);
         if !self.shared_surface_weather {
             source = without_surface_weather(&source);
         }
@@ -3775,6 +3853,9 @@ impl TerrainGpu {
         }
         if !full {
             source = without_cost_views(&without_ground_look(&source));
+        }
+        if !self.shared_debug_view {
+            source = without_debug_views(&source);
         }
         let source = device_source(&self.device, self.footprint_source(source));
         let shader = self.shared_pipelines.get_or_create(
@@ -4103,8 +4184,24 @@ impl TerrainGpu {
             &self.sky_irradiance,
             &self.sky_sampler,
             &self.sky_brdf,
-            &self.occluder_buffer,
+            (&self.occluder_buffer, self.occluder_far_buffer.as_ref()),
         );
+    }
+
+    /// Sets the storage-backed far-band contact blobs for the next [`Self::upload_shared`]
+    /// (ADR-14739), moved by `origin_offset` from the frame's local space into the terrain's
+    /// world-anchored space.
+    pub(crate) fn set_mesh_occluder_far_band(
+        &mut self,
+        far_band: &regia_render::FarOccluderBand,
+        origin_offset: [f32; 3],
+    ) {
+        // Copied into the pending band in place: a steady frame reuses its allocation.
+        self.occluder_far_pending.blobs.clear();
+        self.occluder_far_pending.blobs.extend_from_slice(&far_band.blobs);
+        if origin_offset != [0.0; 3] {
+            self.occluder_far_pending.shift(origin_offset);
+        }
     }
 
     fn rebuild_engine_csm_bind(&mut self) {
@@ -4380,6 +4477,45 @@ impl TerrainGpu {
             &self.occluder_buffer,
             bytemuck::bytes_of(&occluders),
         );
+        if self.far_occluder_storage {
+            let empty_band = regia_render::FarOccluderBand::default();
+            let band = if info.linear_hdr {
+                &self.occluder_far_pending
+            } else {
+                &empty_band
+            };
+            let needed = band.len().max(1);
+            if self.occluder_far_buffer.is_none() || needed > self.occluder_far_cap {
+                let next_cap = needed.next_power_of_two().max(needed);
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain mesh occluders far"),
+                    size: (next_cap * size_of::<regia_render::FarOccluderBlob>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.occluder_far_buffer = Some(buf);
+                self.occluder_far_cap = next_cap;
+                self.occluder_far_bytes.clear();
+                self.frame_bind = frame_bind_group(
+                    &self.device,
+                    &self.frame_layout,
+                    &self.frame_buffer,
+                    &self.sky_irradiance,
+                    &self.sky_sampler,
+                    &self.sky_brdf,
+                    (&self.occluder_buffer, self.occluder_far_buffer.as_ref()),
+                );
+            }
+            if let Some(buf) = self.occluder_far_buffer.as_ref() {
+                let zero_blob = regia_render::FarOccluderBlob::default();
+                let bytes = if band.is_empty() {
+                    bytemuck::bytes_of(&zero_blob)
+                } else {
+                    band.as_bytes()
+                };
+                upload.write_if_changed(&mut self.occluder_far_bytes, buf, bytes);
+            }
+        }
         let csm = Self::engine_csm_uniform(
             info,
             self.engine_ao_on,
@@ -4899,6 +5035,7 @@ impl TerrainGpu {
             (mask, _) => mask.map_or_else(|| vec![0u32; 4], HolesMask::gpu_words),
         };
         self.band_positions_at = append_band_words(&mut words, self.mouth_bands.as_deref());
+        append_underside_words(&mut words, self.underside.as_ref());
         self.holes_buffer = upload_bytes(
             &self.device,
             "terrain holes",
@@ -5039,6 +5176,295 @@ impl TerrainGpu {
     #[must_use]
     pub fn holes_buffer(&self) -> &wgpu::Buffer {
         &self.holes_buffer
+    }
+
+    /// Sets the cells whose underside draws: where `mask` covers the ground (and no hole cuts
+    /// it), the camera passes (depth prepass, color, velocity) draw the surface a second time
+    /// with its front faces culled, so a camera below it, in a cave under raised terrain or
+    /// looking up through a hole, sees its underside instead of the sky. The underside shades
+    /// with the ground's material and its normal reversed: no sun, sky dome, sky-body fill or
+    /// sunlit-ground light reaches it, only the frame's local lights, its extra directional
+    /// lights and the irradiance probes. The mask is a [`HolesMask`] in the same world XZ as
+    /// [`Self::set_holes`]'s; `None` or an empty mask draws no underside, builds no pipeline and
+    /// adds no draw. Takes effect on the next node upload.
+    pub fn set_underside(&mut self, mask: Option<&HolesMask>) {
+        let mask = mask.filter(|m| !m.is_empty());
+        if mask == self.underside.as_ref() {
+            return;
+        }
+        let _span = tracing::info_span!("terrain_set_underside").entered();
+        self.underside = mask.cloned();
+        self.underside_states.clear();
+        if self.underside.is_none() {
+            self.shared_underside = None;
+        }
+        self.write_hole_words();
+        self.ensure_shared_underside();
+        self.underside_generation += 1;
+        // The hole words moved to a new buffer: every bind group over it is rebuilt.
+        self.holes_generation += 1;
+        self.rebuild_node_bind();
+    }
+
+    /// The underside mask in use ([`Self::set_underside`]).
+    #[must_use]
+    pub fn underside(&self) -> Option<&HolesMask> {
+        self.underside.as_ref()
+    }
+
+    /// Bumped by every [`Self::set_underside`] that changed the mask.
+    #[must_use]
+    pub fn underside_generation(&self) -> u64 {
+        self.underside_generation
+    }
+
+    /// Whether the underside pipelines are built: only while an underside mask is set and the
+    /// shared pipelines exist.
+    #[must_use]
+    pub fn underside_pipelines_built(&self) -> bool {
+        self.shared_underside.is_some()
+    }
+
+    /// Nodes the last upload put in the underside's draw list (0 without an underside).
+    #[must_use]
+    pub fn underside_nodes(&self) -> u32 {
+        self.underside_list
+            .and_then(|i| self.draw_lists.get(i))
+            .map_or(0, |list| list.len)
+    }
+
+    /// Fills [`Self::slot_underside`] for `selection` from [`Self::underside_states`], testing
+    /// only the nodes not seen since the mask last changed.
+    fn stage_underside_states(&mut self, selection: &LodSelection) {
+        self.slot_underside.clear();
+        let Some(mask) = &self.underside else {
+            return;
+        };
+        let _span = tracing::info_span!("terrain_underside_states").entered();
+        if self.underside_states.len() > HOLE_STATE_CACHE_MAX {
+            self.underside_states.clear();
+        }
+        let (world, root, origin) = (self.quad_width(), self.root_level, self.grid_origin);
+        for draw in &selection.nodes {
+            let touches = *self.underside_states.entry(draw.node).or_insert_with(|| {
+                node_hole_state_lattice_at(mask, None, draw.node, world, root, origin) != NodeHoleState::Empty
+            });
+            self.slot_underside.push(touches);
+        }
+    }
+
+    /// Appends the underside's draw list to the staged lists: the nodes of the camera list
+    /// (`lists[UNDERSIDE_SOURCE_LIST]`) that touch the underside mask, regular grid first, then
+    /// the fine grid. A node a hole covers entirely is left out; the underside's fragment cut
+    /// discards the rest of every hole.
+    fn stage_underside_list(&mut self, selection: &LodSelection, lists: &[&[u32]]) {
+        self.underside_list = None;
+        let Some(camera) = lists
+            .get(UNDERSIDE_SOURCE_LIST)
+            .filter(|_| self.underside.is_some())
+        else {
+            return;
+        };
+        let start = self.slot_scratch.len() as u32;
+        self.list_dense.clear();
+        for &slot in *camera {
+            let i = slot as usize;
+            if !self.slot_underside.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(draw) = selection.nodes.get(i) else {
+                continue;
+            };
+            if self.hole_cut_nodes.contains(&draw.node)
+                || self.slot_holes.get(i).copied() == Some(NodeHoleState::Full)
+            {
+                continue;
+            }
+            if self.dense_cpu.get(i).copied().unwrap_or(false) {
+                self.list_dense.push(slot);
+            } else {
+                self.slot_scratch.push(slot);
+            }
+        }
+        let plain = self.slot_scratch.len() as u32 - start;
+        let dense = std::mem::take(&mut self.list_dense);
+        self.slot_scratch.extend_from_slice(&dense);
+        let dense_n = dense.len() as u32;
+        self.list_dense = dense;
+        self.draw_lists.push(DrawList {
+            start,
+            plain,
+            dense: dense_n,
+            len: plain + dense_n,
+        });
+        self.underside_list = Some(self.draw_lists.len() - 1);
+    }
+
+    /// Draws the underside's list into a camera pass (depth prepass, color, velocity) with the
+    /// underside pipelines; returns whether it drew. Nothing without an underside mask, in the
+    /// shadow and decal-receiver passes, or before [`Self::ensure_shared`].
+    pub fn draw_underside<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        kind: regia_render::SharedPass,
+        selection: &LodSelection,
+    ) -> bool {
+        let (Some(set), Some(list)) = (self.shared_underside.as_ref(), self.underside_list) else {
+            return false;
+        };
+        let pipeline = match kind {
+            regia_render::SharedPass::Depth => &set.depth,
+            regia_render::SharedPass::Color => &set.color,
+            regia_render::SharedPass::Velocity => &set.velocity,
+            regia_render::SharedPass::Shadow { .. } | regia_render::SharedPass::Receiver => return false,
+        };
+        if self.draw_lists.get(list).is_none_or(|l| l.len == 0) {
+            return false;
+        }
+        let _span = tracing::trace_span!("terrain_draw_underside", ?kind).entered();
+        if self.bind_shared(pass, kind).is_none() {
+            return false;
+        }
+        // Same bind group layouts as the pass's own pipeline: the groups just bound stay bound.
+        pass.set_pipeline(pipeline);
+        self.draw_list(pass, selection, list, false, None);
+        true
+    }
+
+    /// Builds the underside pipelines once an underside mask is set and the shared pipelines
+    /// exist (the color one from the ground-look shader when the look is on).
+    fn ensure_shared_underside(&mut self) {
+        if self.shared_underside.is_some() || self.underside.is_none() {
+            return;
+        }
+        let (Some(shader), Some(format), Some(source)) = (
+            self.shared_shader.as_ref(),
+            self.shared_format,
+            self.shared_source.as_deref(),
+        ) else {
+            return;
+        };
+        let _span = tracing::info_span!("terrain_underside_pipelines").entered();
+        let key = regia_render::device_pipelines::pipeline_key(&(
+            "regia_terrain shared underside",
+            source,
+            format,
+            self.depth_format,
+        ));
+        let mut set = self
+            .shared_pipelines
+            .get_or_create(key, || self.underside_pipeline_set(shader, format));
+        if let Some((ground_source, ground_shader)) = self.ground_look_shader(self.shared_shader_lights) {
+            let key = regia_render::device_pipelines::pipeline_key(&(
+                "regia_terrain shared underside color ground look",
+                ground_source.as_str(),
+                format,
+                self.depth_format,
+            ));
+            set.color = self.shared_pipelines.get_or_create(key, || {
+                self.shared_color_pipeline(&ground_shader, format, false, true, true)
+            });
+        }
+        self.shared_underside = Some(set);
+    }
+
+    /// Drops and rebuilds the underside pipelines after the shared ones changed (format, light
+    /// variant, ground look).
+    fn refresh_shared_underside(&mut self) {
+        self.shared_underside = None;
+        self.ensure_shared_underside();
+    }
+
+    /// The underside's three pipelines for color `format` ([`UndersidePipelines`]).
+    fn underside_pipeline_set(
+        &self,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+    ) -> UndersidePipelines {
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain shared underside layout"),
+                bind_group_layouts: &[
+                    Some(&self.frame_layout),
+                    Some(&self.terrain_layout),
+                    Some(&self.node_layout),
+                ],
+                immediate_size: 0,
+            });
+        let primitive = wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Front),
+            ..Default::default()
+        };
+        let depth = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain shared depth (underside)"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_depth_holes"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_underside"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                primitive,
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: self.depth_format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: regia_render::pipeline_cache::cache_for(&self.device).as_deref(),
+            });
+        let velocity = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain shared velocity (underside)"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_velocity_holes"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_velocity_underside"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive,
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: self.depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: regia_render::pipeline_cache::cache_for(&self.device).as_deref(),
+            });
+        UndersidePipelines {
+            depth,
+            color: self.shared_color_pipeline(shader, format, false, false, true),
+            velocity,
+        }
     }
 
     /// Side of the quadtree square, metres: the longer of the map's X and Z extents
@@ -5254,6 +5680,7 @@ impl TerrainGpu {
     pub fn ensure_shared(&mut self, format: wgpu::TextureFormat) {
         if self.shared_format == Some(format) && self.shared_color.is_some() {
             self.ensure_shared_holes();
+            self.ensure_shared_underside();
             return;
         }
         // Four pipeline compiles: a frame-time spike if the first frame pays it.
@@ -5277,6 +5704,7 @@ impl TerrainGpu {
         self.vt = None;
         self.shared_color_vt = None;
         self.ensure_shared_holes();
+        self.refresh_shared_underside();
         self.ensure_vt();
     }
 
@@ -5305,9 +5733,13 @@ impl TerrainGpu {
     /// with the look or a cost view on come from [`Self::ground_look_shader`].
     fn shared_variant(&self, lights: bool) -> (String, wgpu::ShaderModule, bool) {
         let lights = lights && self.local_lights;
-        let source = without_cloud_map(&without_surface_weather(&without_cost_views(
-            &without_ground_look(&shared_source(self.height_sampler.is_some(), lights)),
-        )));
+        let source = without_debug_views(&without_cloud_map(&without_surface_weather(&without_cost_views(
+            &without_ground_look(&shared_source_with_far(
+                self.height_sampler.is_some(),
+                lights,
+                self.far_occluder_storage,
+            )),
+        ))));
         let source = device_source(&self.device, self.footprint_source(source));
         // Once per device: every terrain (and the warm job's) shares the module and the sets.
         let shader = self.shared_pipelines.get_or_create(
@@ -5360,6 +5792,7 @@ impl TerrainGpu {
         self.shared_source = Some(source);
         self.shared_shader_lights = lights;
         self.ensure_shared_holes();
+        self.refresh_shared_underside();
     }
 
     /// The shared sets (plain and hole-cut) and, with the virtual texture on, its colour
@@ -5885,19 +6318,22 @@ impl TerrainGpu {
             self.depth_format,
             holes,
         ));
-        self.shared_pipelines
-            .get_or_create(key, || self.shared_color_pipeline(shader, format, holes, true))
+        self.shared_pipelines.get_or_create(key, || {
+            self.shared_color_pipeline(shader, format, holes, true, false)
+        })
     }
 
     /// The shared colour pipeline (`fs_shared`) of `shader` for colour `format`; `holes`
     /// compiles the hole cut in; `ground_look` (`shader` is [`Self::ground_look_shader`]'s)
-    /// names it.
+    /// names it; `underside` draws the underside ([`Self::set_underside`]): front faces culled,
+    /// `underside_pass` on.
     fn shared_color_pipeline(
         &self,
         shader: &wgpu::ShaderModule,
         format: wgpu::TextureFormat,
         holes: bool,
         ground_look: bool,
+        underside: bool,
     ) -> wgpu::RenderPipeline {
         let layout = self
             .device
@@ -5913,11 +6349,13 @@ impl TerrainGpu {
             });
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(match (holes, ground_look) {
-                    (false, false) => "terrain shared color",
-                    (true, false) => "terrain shared color (holes)",
-                    (false, true) => "terrain shared color (ground look)",
-                    (true, true) => "terrain shared color (holes, ground look)",
+                label: Some(match (holes, ground_look, underside) {
+                    (_, false, true) => "terrain shared color (underside)",
+                    (_, true, true) => "terrain shared color (underside, ground look)",
+                    (false, false, false) => "terrain shared color",
+                    (true, false, false) => "terrain shared color (holes)",
+                    (false, true, false) => "terrain shared color (ground look)",
+                    (true, true, false) => "terrain shared color (holes, ground look)",
                 }),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -5929,7 +6367,11 @@ impl TerrainGpu {
                 fragment: Some(wgpu::FragmentState {
                     module: shader,
                     entry_point: Some("fs_shared"),
-                    compilation_options: hole_cut_options(holes),
+                    compilation_options: if underside {
+                        underside_options()
+                    } else {
+                        hole_cut_options(holes)
+                    },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -5939,7 +6381,11 @@ impl TerrainGpu {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
+                    cull_mode: Some(if underside {
+                        wgpu::Face::Front
+                    } else {
+                        wgpu::Face::Back
+                    }),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -6217,7 +6663,7 @@ impl TerrainGpu {
                 multiview_mask: None,
                 cache: regia_render::pipeline_cache::cache_for(&self.device).as_deref(),
             });
-        let color = self.shared_color_pipeline(shader, format, holes, false);
+        let color = self.shared_color_pipeline(shader, format, holes, false, false);
         let shadow = shadow_layout.as_ref().map(|shadow_layout| {
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -6414,6 +6860,7 @@ impl TerrainGpu {
     fn stage_lists(&mut self, selection: &LodSelection, lists: &[&[u32]]) -> Vec<std::ops::Range<usize>> {
         self.slot_scratch.clear();
         self.draw_lists.clear();
+        self.stage_underside_states(selection);
         for list in lists {
             let start = self.slot_scratch.len() as u32;
             self.list_holes.clear();
@@ -6461,6 +6908,7 @@ impl TerrainGpu {
                 len: self.slot_scratch.len() as u32 - start,
             });
         }
+        self.stage_underside_list(selection, lists);
         let needed = (self.slot_scratch.len() as u32).max(1);
         if needed > self.slot_capacity {
             let _span = tracing::info_span!("terrain_slot_grow").entered();
@@ -7660,6 +8108,9 @@ fn engine_gi(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, eye: vec
 fn engine_gi_has_fill() -> bool {{
     return (ddgi.ctrl.w & 9u) == 9u;
 }}
+fn deferred_ground_sun(base_xz: vec2<f32>, rn: vec3<f32>, cloud_sun: f32, fallback: f32) -> f32 {{
+    return shared_ground_sun(base_xz, rn, cloud_sun);
+}}
 {}",
         &source[..start],
         regia_render::ddgi_shading_wgsl(),
@@ -7787,12 +8238,28 @@ pub fn without_cost_views(source: &str) -> String {
     )
 }
 
+/// `source` without the terrain plain debug views and surface-cost probe (ADR-14360): every line
+/// between the `// @debug-views-begin` and `-end` markers removed and each `// @debug-views-off`
+/// comment made code. For `debug_view == 0` every stripped branch is false, so the stripped
+/// shader draws the same pixels while releasing the live variables held only for debug output.
+/// The shared colour pipelines compile this whenever `debug_view == 0`.
+#[must_use]
+pub fn without_debug_views(source: &str) -> String {
+    strip_marked(
+        source,
+        "// @debug-views-begin",
+        "// @debug-views-end",
+        "// @debug-views-off ",
+    )
+}
+
 /// Whether debug view `view` (`TerrainFrame::debug_view`) needs the shared colour pass's full
-/// shader: the cost views 78-92 (`terrain.wgsl` `cost_off` / `ab_off`, compiled out by
-/// [`without_cost_views`] otherwise). ADR-1491.
+/// shader: the cost views 70-95 (`terrain.wgsl` `cost_off` / `ab_off`, compiled out by
+/// [`without_cost_views`] otherwise; 70 is the full shader with nothing switched off).
+/// ADR-1491, ADR-14127.
 #[must_use]
 pub fn cost_view_needs_full_shader(view: u32) -> bool {
-    (78..=92).contains(&view)
+    (70..=95).contains(&view)
 }
 
 /// Every line from a `begin` line to the next `end` line removed, and each `off <code>` line
@@ -7825,6 +8292,76 @@ fn strip_marked(source: &str, begin: &str, end: &str, off: &str) -> String {
     if inside { source.to_owned() } else { out }
 }
 
+/// `source` (terrain.wgsl) rewritten to read far-band contact blobs from the read-only storage
+/// buffer at `@group(0) @binding(5)` (ADR-14739), matching `lab_forward.wgsl`'s
+/// `MESH_OCCLUDER_FAR_STORAGE` branch.
+#[must_use]
+pub fn with_far_occluder_storage(source: &str) -> String {
+    const BINDING_ANCHOR: &str = "@group(0) @binding(4) var<uniform> mesh_occ: MeshOccluders;";
+    const BINDING_WITH_FAR: &str = "@group(0) @binding(4) var<uniform> mesh_occ: MeshOccluders;\n@group(0) @binding(5) var<storage, read> mesh_occ_far: array<FarOccluderBlob>;";
+    const UNIFORM_FAR_FN: &str = r#"fn occ_far_blobs(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    var out = vec2<f32>(0.0, 1.0);
+    let count = min(u32(mesh_occ.header.z + 0.5), 128u);
+    let reach = mesh_occ.grid.w;
+    var lo = 0u;
+    var hi = count;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (mesh_occ.far[mid].x < p.x - reach) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    for (var i = lo; i < count; i++) {
+        let b = mesh_occ.far[i];
+        if (b.x > p.x + reach) {
+            break;
+        }
+        let t = mesh_occ.far_top[i >> 2u];
+        let lane = i & 3u;
+        let top = select(select(t.x, t.y, lane == 1u), select(t.z, t.w, lane == 3u), lane >= 2u);
+        let o = occ_blob(p, n, b.xy, b.z, b.w, top);
+        out = vec2<f32>(out.x + o, out.y * (1.0 - o));
+    }
+    return out;
+}"#;
+    const STORAGE_FAR_FN: &str = r#"fn occ_far_blobs(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    var out = vec2<f32>(0.0, 1.0);
+    let count = min(u32(mesh_occ.header.z + 0.5), arrayLength(&mesh_occ_far));
+    let reach = mesh_occ.grid.w;
+    var lo = 0u;
+    var hi = count;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (mesh_occ_far[mid].geom.x < p.x - reach) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    for (var i = lo; i < count; i++) {
+        let blob = mesh_occ_far[i];
+        let b = blob.geom;
+        if (b.x > p.x + reach) {
+            break;
+        }
+        let o = occ_blob(p, n, b.xy, b.z, b.w, blob.top.x);
+        out = vec2<f32>(out.x + o, out.y * (1.0 - o));
+    }
+    return out;
+}"#;
+    let rewritten =
+        source
+            .replacen(BINDING_ANCHOR, BINDING_WITH_FAR, 1)
+            .replacen(UNIFORM_FAR_FN, STORAGE_FAR_FN, 1);
+    debug_assert!(
+        rewritten.contains("arrayLength(&mesh_occ_far)"),
+        "terrain.wgsl occ_far_blobs anchor drifted out of sync with with_far_occluder_storage"
+    );
+    rewritten
+}
+
 /// The shared colour pass's terrain source: `terrain.wgsl` (with the hardware-filtered height
 /// read when `hw_height`), the engine's irradiance probes, and the engine's point and spot
 /// lights when `local_lights` (the engine-CSM group then carries their bindings). The ground
@@ -7832,10 +8369,22 @@ fn strip_marked(source: &str, begin: &str, end: &str, off: &str) -> String {
 /// off (ADR-1452).
 #[must_use]
 pub fn shared_source(hw_height: bool, local_lights: bool) -> String {
+    shared_source_with_far(hw_height, local_lights, false)
+}
+
+/// [`shared_source`] with the storage-backed far-band occluder path when `far_storage` is true
+/// (ADR-14739).
+#[must_use]
+pub fn shared_source_with_far(hw_height: bool, local_lights: bool, far_storage: bool) -> String {
     let base = if hw_height {
         hw_height_source()
     } else {
         include_str!("terrain.wgsl").to_owned()
+    };
+    let base = if far_storage {
+        with_far_occluder_storage(&base)
+    } else {
+        base
     };
     let source = with_engine_gi(&base);
     if local_lights {
@@ -8005,6 +8554,16 @@ fn hole_cut_options(holes: bool) -> wgpu::PipelineCompilationOptions<'static> {
     const CUT: &[(&str, f64)] = &[("hole_cut", 1.0)];
     wgpu::PipelineCompilationOptions {
         constants: if holes { CUT } else { &[] },
+        ..Default::default()
+    }
+}
+
+/// The underside color pipeline's `terrain.wgsl` override: `underside_pass` on (the normal
+/// reversed, no sun, sky or sky-body light, the cut to the underside mask less the holes).
+fn underside_options() -> wgpu::PipelineCompilationOptions<'static> {
+    const UNDERSIDE: &[(&str, f64)] = &[("underside_pass", 1.0)];
+    wgpu::PipelineCompilationOptions {
+        constants: UNDERSIDE,
         ..Default::default()
     }
 }
@@ -8433,6 +8992,26 @@ fn append_band_words(words: &mut Vec<u32>, bands: Option<&crate::mesh_layer::Mou
     at
 }
 
+/// The list of [`TerrainGpu::upload_shared`] the underside's draw list is taken from: the
+/// camera's (the depth prepass, color and velocity passes draw it).
+const UNDERSIDE_SOURCE_LIST: usize = 4;
+
+/// Appends the underside mask ([`TerrainGpu::set_underside`]) to the hole words: its
+/// [`HolesMask::gpu_words`], then one word holding the index of their first word, which
+/// `terrain.wgsl`'s `in_underside_mask` reads from the buffer's last word. Without a mask nothing
+/// is appended.
+fn append_underside_words(words: &mut Vec<u32>, mask: Option<&HolesMask>) {
+    let Some(mask) = mask else {
+        return;
+    };
+    if words.len() < 4 {
+        words.resize(4, 0);
+    }
+    let start = words.len() as u32;
+    words.extend(mask.gpu_words());
+    words.push(start);
+}
+
 fn holes_storage(device: &wgpu::Device, mask: Option<&HolesMask>) -> wgpu::Buffer {
     let words = mask.map_or_else(|| vec![0u32; 4], HolesMask::gpu_words);
     upload_bytes(
@@ -8441,6 +9020,15 @@ fn holes_storage(device: &wgpu::Device, mask: Option<&HolesMask>) -> wgpu::Buffe
         bytemuck::cast_slice(&words),
         wgpu::BufferUsages::STORAGE,
     )
+}
+
+/// The underside's pipelines ([`TerrainGpu::set_underside`]): the camera passes with front
+/// faces culled and the underside cut (`terrain.wgsl`'s `underside_kept`).
+#[derive(Clone)]
+struct UndersidePipelines {
+    depth: wgpu::RenderPipeline,
+    color: wgpu::RenderPipeline,
+    velocity: wgpu::RenderPipeline,
 }
 
 /// One shared pass's pipelines ([`TerrainGpu::ensure_shared`]).
@@ -9051,6 +9639,52 @@ mod vt_key_tests {
         assert_eq!(vt_key_sun(held, turn(base, VT_SUN_TOLERANCE_RAD * 0.5)), base);
         // A degenerate sun never keeps a stale key.
         assert_eq!(vt_key_sun(held, [0.0; 3]), [0.0; 3]);
+    }
+}
+
+#[cfg(test)]
+mod underside_word_tests {
+    use super::{HolesMask, append_underside_words};
+    use crate::HoleShape;
+
+    /// The underside block follows the hole words, and the last word points at its start:
+    /// `terrain.wgsl`'s `in_underside_mask` finds it from the buffer's length alone.
+    #[test]
+    fn the_underside_block_is_appended_with_its_start_last() {
+        let mask = HolesMask::from_shapes(vec![HoleShape::Rect {
+            center: [1.0, 2.0],
+            half_extents: [4.0, 3.0],
+            rotation_radians: 0.0,
+        }])
+        .expect("mask");
+        let mut words = vec![0u32; 4];
+        append_underside_words(&mut words, None);
+        assert_eq!(words, vec![0u32; 4], "no mask appends nothing");
+        let mut words = vec![7u32; 9];
+        append_underside_words(&mut words, Some(&mask));
+        let block = mask.gpu_words();
+        assert_eq!(words.last().copied(), Some(9));
+        assert_eq!(&words[9..words.len() - 1], block.as_slice());
+        assert_eq!(&words[..9], &[7u32; 9]);
+        // A short head is padded to the four header words the hole tests read.
+        let mut words = Vec::new();
+        append_underside_words(&mut words, Some(&mask));
+        assert_eq!(words.last().copied(), Some(4));
+        assert_eq!(&words[..4], &[0u32; 4]);
+    }
+
+    /// The underside variants exist in the shader the pipelines name.
+    #[test]
+    fn terrain_wgsl_has_the_underside_entry_points() {
+        let terrain = include_str!("terrain.wgsl");
+        for needle in [
+            "override underside_pass: bool",
+            "fn fs_underside(",
+            "fn fs_velocity_underside(",
+            "fn underside_kept(",
+        ] {
+            assert!(terrain.contains(needle), "terrain.wgsl lacks {needle}");
+        }
     }
 }
 

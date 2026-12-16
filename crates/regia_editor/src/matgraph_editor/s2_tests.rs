@@ -379,6 +379,30 @@ fn typed_table() -> Vec<TypedRow> {
             vec![],
             vec![("a", "x")],
         ),
+        (
+            "SharedParam",
+            r#"SharedParam(set: "weather", name: "tint", ty: Vec3)"#,
+            vec![
+                ("set", Text("weather".into())),
+                ("name", Text("tint".into())),
+                ("ty", Text("Vec3".into())),
+            ],
+            vec![],
+        ),
+        // A named reroute's name changes through the rename op (`named_reroutes::rename`), which
+        // keeps every usage bound; a typed row would rename one end only. Its wire is `input`.
+        (
+            "NamedRerouteDecl",
+            r#"NamedRerouteDecl(name: "", input: "x")"#,
+            vec![],
+            vec![("input", "x")],
+        ),
+        (
+            "NamedRerouteUse",
+            r#"NamedRerouteUse("albedo")"#,
+            vec![("name", Text("albedo".into()))],
+            vec![],
+        ),
     ]
 }
 
@@ -425,6 +449,9 @@ fn typed_edits_clamp_and_refuse_bad_values() {
     assert!(set_field(&blend, "mode", FieldValue::Text("Sideways".into())).is_err());
     let swizzle = Node::default_of("Swizzle").expect("swizzle");
     assert!(set_field(&swizzle, "channels", FieldValue::Text("xq".into())).is_err());
+    let shared = Node::default_of("SharedParam").expect("shared");
+    assert!(set_field(&shared, "ty", FieldValue::Text("Mat4".into())).is_err());
+    assert!(set_field(&shared, "ty", FieldValue::Float(1.0)).is_err());
 }
 
 // -- (3) Canvas productivity -------------------------------------------------------------------
@@ -975,6 +1002,71 @@ fn undo_restores_graph_and_layout_bytes_for_each_new_edit_kind() {
 }
 
 // -- Agent surface ------------------------------------------------------------------------------
+
+/// The v7 kinds' typed rows over the protocol: a `NamedRerouteUse` picks from the graph's
+/// declared reroutes, a `SharedParam` offers the four value types, and a set row writes the node.
+#[test]
+fn v7_kinds_answer_typed_rows_with_pickers() {
+    let mut world = World::new();
+    world.insert_resource(UndoStack::new());
+    ok(&mut world, "editor.matgraph_open", json!({ "create": true }));
+    for (name, node) in [
+        ("k", "Float(0.5)"),
+        ("decl", r#"NamedRerouteDecl(name: "albedo", input: "k")"#),
+        ("use", r#"NamedRerouteUse("")"#),
+        ("shared", r#"SharedParam(set: "", name: "", ty: Float)"#),
+    ] {
+        ok(
+            &mut world,
+            "editor.matgraph_edit",
+            json!({ "op": "add", "name": name, "node": node }),
+        );
+    }
+    let rows = ok(
+        &mut world,
+        "editor.matgraph_node_fields",
+        json!({ "name": "use" }),
+    );
+    assert_eq!(rows["fields"][0]["kind"], "reroute");
+    assert_eq!(rows["fields"][0]["options"], json!(["albedo"]));
+    ok(
+        &mut world,
+        "editor.matgraph_node_set",
+        json!({ "name": "use", "field": "name", "value": "albedo" }),
+    );
+    assert_eq!(
+        world.resource::<MatGraphEditor>().doc.graph.nodes["use"],
+        Node::NamedRerouteUse("albedo".into())
+    );
+    let rows = ok(
+        &mut world,
+        "editor.matgraph_node_fields",
+        json!({ "name": "shared" }),
+    );
+    let kinds: Vec<&str> = rows["fields"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|r| r["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, ["shared_set", "name", "value_type"]);
+    assert_eq!(
+        rows["fields"][2]["options"],
+        json!(["Float", "Vec2", "Vec3", "Vec4"])
+    );
+    ok(
+        &mut world,
+        "editor.matgraph_node_set",
+        json!({ "name": "shared", "field": "ty", "value": "Vec4" }),
+    );
+    assert!(matches!(
+        world.resource::<MatGraphEditor>().doc.graph.nodes["shared"],
+        Node::SharedParam {
+            ty: regia_matgraph::ValueType::Vec4,
+            ..
+        }
+    ));
+}
 
 /// The Stage 2 methods over the protocol: typed fields, search-add, clipboard, arrange,
 /// annotate, preview shapes and a node preview's refusal for an unknown node.

@@ -24,7 +24,7 @@
 //! [`VfxInstance::set_intensity`](crate::sim::VfxInstance::set_intensity).
 //!
 //! The ECS surface is the [`HoverWash`] component: gameplay sets the ground point under the hull
-//! and the height above it each frame (DO27's simulation knows both), and [`drive_hover_washes`]
+//! and the height above it each frame (a partner game's simulation knows both), and [`drive_hover_washes`]
 //! keeps one effect instance per hull.
 
 use std::collections::HashMap;
@@ -41,7 +41,7 @@ use crate::format::{
 use crate::medium::{VfxAtmosphere, VfxMedium};
 use crate::scene::VfxScene;
 
-/// The footprint radius the hover effects are authored for, metres (a mid-size DO27 hull: the
+/// The footprint radius the hover effects are authored for, metres (a mid-size partner hull: the
 /// Kraken and Manta are 3.5–4.5 m half-width, the gleaner 4.4 m, the X11 1.5 m).
 pub const HOVER_REFERENCE_RADIUS: f32 = 3.0;
 
@@ -268,6 +268,8 @@ pub fn hover_wash_in(surface: HoverSurface, medium: &VfxMedium) -> VfxSystemDef 
                 distances: vec![60.0, 160.0, 400.0],
                 rate_scale: vec![1.0, 0.5, 0.25, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters,
     }
@@ -976,7 +978,7 @@ mod tests {
 
     /// Asserts that no visible particle of emitter `name` in any air wash is a streak (see
     /// [`MAX_SOFT_ASPECT`] and [`MAX_SOFT_STRETCH`]): every surface, in Earth air and on Mars, for
-    /// a quarter of the reference footprint (a 0.75 m drone; DO27's own strength curve scales a
+    /// a quarter of the reference footprint (a 0.75 m drone; a partner game's own strength curve scales a
     /// parked wash down to about 0.41) to twice it, parked or cruising at full brownout speed
     /// (16 m/s, where the hull's motion adds the most inherited velocity). Launch speeds scale by
     /// √scale and sizes by scale, so the smallest hull draws the longest quads for its width.
@@ -1006,8 +1008,8 @@ mod tests {
 
     /// The air wash's outflow sheet reads as a flat, soft layer of dust: no visible particle is
     /// drawn as a long thin streak. The sheet used to stretch at `velocity_scale 0.25`:
-    /// 1.5-2.75 m quads about ten times longer than wide (DO27's live tour, 2026-10-10: "long
-    /// smeared streaks", a "hairy ring"), and DO27 played its own dust effect instead.
+    /// 1.5-2.75 m quads about ten times longer than wide (a partner game's live tour, 2026-10-10: "long
+    /// smeared streaks", a "hairy ring"), and a partner game played its own dust effect instead.
     #[test]
     fn wash_sheet_has_no_streak() {
         assert_air_wash_emitter_has_no_streak("sheet");

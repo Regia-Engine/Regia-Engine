@@ -147,3 +147,12 @@ at a 0.6 m one (step height 0.35 m) and slides down a 50° slope with a 45° lim
 Earth walker with a rocket suit and two low-g walkers, mode A and mode B, on a procedural field of
 swells and terraces) is in `crates/regia_detsim/goldens/walker_mix.detgold` with a hash per target
 ([Determinism goldens](det-golden.md)).
+
+For configurable kick/drift ordering, size/slope rules, posture clearance and layered-floor impact
+probes, pass the optional `family` object described in [Character family](character-family.md).
+Omitting it retains this page's existing walker and bit contract.
+
+When `family` selects the configurable physics-core model, its stable errors are
+`character_bad_dt`, `character_bad_input`, `character_bad_params`, `character_bad_result` and
+`character_bad_state`. See [Character family](character-family.md) for their meanings and the
+family settings, floor planes and landing reports. Omitting `family` keeps the existing walker errors.

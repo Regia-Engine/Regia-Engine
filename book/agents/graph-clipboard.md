@@ -44,3 +44,7 @@ editor.undo {}
 `graph_clipboard_refused` reports an unopened graph, an empty or incompatible fragment, invalid
 positions or node IDs, an edit rejected by its document, or a tab that cannot be switched or
 closed. `F0002` reports an invalid method parameter. Clipboard requests use scene-edit permission.
+
+`auto_arrange` arranges selected nodes, or all nodes when selection is empty, in source-to-consumer
+columns as one undo command. See [Graph arrangement and frames](graph-arrangement-frames.md) for
+supported canvases, pins, nested movement and tint controls.

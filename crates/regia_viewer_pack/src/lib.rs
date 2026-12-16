@@ -829,7 +829,10 @@ mod tests {
             probe_version(br#"{"schema": "regia.viewer_package/1", "format_version": 1}"#),
             Ok(Some(1))
         );
-        assert_eq!(probe_version(br#"{"schema": "jewelry.build/1"}"#), Ok(None));
+        for major in [1, 2] {
+            let build = format!(r#"{{"schema":"jewelry.build/{major}"}}"#);
+            assert_eq!(probe_version(build.as_bytes()), Ok(None));
+        }
         assert_eq!(probe_version(b"not json"), Ok(None));
     }
 

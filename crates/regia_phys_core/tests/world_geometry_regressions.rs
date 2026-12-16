@@ -606,9 +606,9 @@ fn changed_snapshot_layouts_reject_v1() {
             "bad_version"
         );
     }
-    check(&HeightField::from_grid(grid()).expect("valid test fixture"), 2);
-    // World moved to the sectioned version 3 layout (ADR-14304) and then to version 4.
-    check(&regia_phys_core::world::World::new(Default::default()), 4);
+    check(&HeightField::from_grid(grid()).expect("valid test fixture"), 3);
+    // The current contact layout includes the per-feature support impulse.
+    check(&regia_phys_core::world::World::new(Default::default()), 5);
 }
 
 #[test]

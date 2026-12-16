@@ -3,7 +3,8 @@
 //!
 //! The boot tier's warm frame ([`crate::pipeline_warm::boot_warm_frame`]) builds the pipelines the
 //! first game frame needs on a warm worker, and the runtime renderer adopts them
-//! ([`crate::FrameRenderer::adopt_warm_pipelines`]) only while it has built none of its own. A game
+//! ([`crate::FrameRenderer::adopt_warm_pipelines`]) whole only while it has built none of its own
+//! (a renderer with its own sets takes only the keyed sets it lacks, not the variant caches). A game
 //! without a boot splash drew its first scene at once, so on the first start after install the
 //! frame thread compiled the whole set itself while the worker compiled the same set beside it,
 //! and the warm's pipelines were then dropped. With the hold on, the window holds the scene

@@ -170,7 +170,7 @@ pub fn preset(kind: &str) -> Option<UiNodeDef> {
         "image" => {
             node.image = Some(regia_ui::authoring::ImageDef::raw(0));
         }
-        "list" => node.widget = Some(WidgetDef::List(0, 32.0)),
+        "list" => node.widget = Some(WidgetDef::List(0, 32.0, Default::default())),
         "scroll" => node.widget = Some(WidgetDef::Scroll(0.3, true)),
         "lobby_list" => {
             node.widget = Some(WidgetDef::LobbyList(Default::default()));
@@ -1232,6 +1232,22 @@ impl SharedDoc for DesignHistory {
             .and_then(UiDesigner::doc)
             .map(|doc| (doc.serial, doc.history_path()))
     }
+
+    fn live_docs(world: &World) -> Option<Vec<u64>> {
+        Some(
+            world
+                .get_resource::<UiDesigner>()
+                .map(|designer| {
+                    designer
+                        .doc
+                        .iter()
+                        .chain(designer.parents.iter())
+                        .map(|open| open.serial)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
+    }
 }
 
 /// The designer: at most one open document, plus the documents an entered component returns to.
@@ -1453,6 +1469,17 @@ fn interactive(node: &UiNodeDef) -> bool {
 /// Lints a document; `models` (the registered view models, when known) enables the model and
 /// field checks. Findings are in tree order.
 pub fn lint(file: &UiFile, models: Option<&ViewModels>) -> Vec<LintFinding> {
+    lint_with_filters(file, models, None)
+}
+
+/// [`lint`] with the names of the registered text-input filters (`regia_ui::UiInputFilters`),
+/// when known: a `named` filter that is not among them is `text_input_filter_unknown`. Without the
+/// list only an empty name is reported.
+pub fn lint_with_filters(
+    file: &UiFile,
+    models: Option<&ViewModels>,
+    filters: Option<&[String]>,
+) -> Vec<LintFinding> {
     let mut out = Vec::new();
     let mut names: std::collections::BTreeMap<String, String> = Default::default();
     let root = &file.root;
@@ -1530,8 +1557,82 @@ pub fn lint(file: &UiFile, models: Option<&ViewModels>) -> Vec<LintFinding> {
         }
         lint_container(node, &mut push);
         lint_nav(node, &named, &mut push);
+        lint_widget_data(node, filters, &mut push);
     });
     out
+}
+
+/// The v13 widget data checks (ADR-14598): `text_input_filter_unknown` for a `named` filter with
+/// no registered rule (the input then accepts any text), and `list_selection_invalid` for an
+/// authored selection the runtime ignores in part.
+fn lint_widget_data(
+    node: &UiNodeDef,
+    filters: Option<&[String]>,
+    push: &mut dyn FnMut(&'static str, &'static str, String),
+) {
+    match &node.widget {
+        Some(WidgetDef::TextInput(_, _, options)) => {
+            let Some(name) = options.filter.name() else {
+                return;
+            };
+            if name.trim().is_empty() {
+                push(
+                    "text_input_filter_unknown",
+                    "warning",
+                    "the named filter has an empty name; the input accepts any text".to_owned(),
+                );
+            } else if let Some(known) = filters
+                && !known.iter().any(|k| k == name)
+            {
+                let list = if known.is_empty() {
+                    "none are registered".to_owned()
+                } else {
+                    format!("registered: {}", known.join(", "))
+                };
+                push(
+                    "text_input_filter_unknown",
+                    "warning",
+                    format!(
+                        "no filter named {name:?} is registered in UiInputFilters ({list}); the input accepts \
+                         any text until one is"
+                    ),
+                );
+            }
+        }
+        Some(WidgetDef::List(count, _, selection)) => {
+            use regia_ui::authoring::ListSelectModeDef as Mode;
+            let picked = &selection.selected;
+            if selection.mode == Mode::None && !picked.is_empty() {
+                push(
+                    "list_selection_invalid",
+                    "warning",
+                    "`selected` is ignored while `mode` is none; set mode single or multi".to_owned(),
+                );
+            } else if selection.mode == Mode::Single && picked.len() > 1 {
+                push(
+                    "list_selection_invalid",
+                    "warning",
+                    format!(
+                        "single mode keeps one item; only index {} of {picked:?} is selected",
+                        picked.last().copied().unwrap_or_default()
+                    ),
+                );
+            }
+            // A repeat sets the item count at runtime; only a fixed count is checked.
+            if node.repeat.is_none()
+                && *count > 0
+                && selection.mode != Mode::None
+                && let Some(past) = picked.iter().find(|i| **i >= *count)
+            {
+                push(
+                    "list_selection_invalid",
+                    "warning",
+                    format!("selected index {past} is past the list's {count} items and is dropped"),
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether the runtime makes the node focusable (a navigation target): the widgets that spawn
@@ -1760,7 +1861,7 @@ fn lint_repeat(
     // template root of another fixed height overlaps or leaves gaps. `row_height: template`
     // (ADR-7751) takes the first template node's fixed height instead of the list's.
     let from_template = repeat.row_height == RepeatRowHeight::Template;
-    if let Some(WidgetDef::List(_, list_row)) = node.widget {
+    if let Some(WidgetDef::List(_, list_row, _)) = node.widget {
         let row_height = match (from_template, RepeatDef::template_row_height(&node.children)) {
             (true, Some(h)) => h,
             (true, None) => {
@@ -2554,7 +2655,7 @@ mod tests {
             vec![2, 6],
             "only the version and the text input lines: {saved}"
         );
-        assert_eq!(new[2], "    version: 12, // v10");
+        assert_eq!(new[2], "    version: 13, // v10");
         assert!(
             new[6].contains("max_chars: 4") && new[6].ends_with("// four digits"),
             "{}",
@@ -2574,7 +2675,7 @@ mod tests {
     fn saving_one_edit_changes_one_line() {
         const SOURCE: &str = r#"// Inventory screen, hand-written.
 (
-    version: 12,
+    version: 13,
     root: (
         // key order here is not the canonical order
         children: [
@@ -3232,5 +3333,62 @@ mod tests {
             .map(|f| (f.code, f.node))
             .collect();
         assert_eq!(found, [("repeat_on_list", "/2".to_owned())]);
+    }
+
+    /// The v13 widget data (ADR-14598): a named text-input filter with no registered rule and an
+    /// authored list selection the runtime drops in part are warnings at their nodes.
+    #[test]
+    fn lint_reports_unknown_named_filters_and_invalid_list_selections() {
+        let src = r#"(version: 13, root: (children: [
+            (widget: text_input("PIN", false, (filter: named("pin")))),
+            (widget: text_input("Code", false, (filter: named("hex")))),
+            (widget: text_input("Blank", false, (filter: named(" ")))),
+            (widget: text_input("Digits", false, (filter: integer))),
+            (widget: list(10, 30.0, (mode: multi, selected: [1, 3]))),
+            (widget: list(10, 30.0, (selected: [2]))),
+            (widget: list(10, 30.0, (mode: single, selected: [1, 2]))),
+            (widget: list(4, 30.0, (mode: multi, selected: [2, 9]))),
+            (repeat: (source: "Vm.rows", key: "id"), widget: list(0, 30.0, (mode: single, selected: [40])),
+                children: [(name: "row")]),
+        ]))"#;
+        let file = parse_ui_ron(src, "t", &UiMigrators::default()).expect("parse");
+        let registered = vec!["pin".to_owned(), "zip".to_owned()];
+        let found: Vec<(&str, String)> = lint_with_filters(&file, None, Some(&registered))
+            .into_iter()
+            .filter(|f| matches!(f.code, "text_input_filter_unknown" | "list_selection_invalid"))
+            .inspect(|f| assert_eq!(f.severity, "warning", "{}", f.code))
+            .map(|f| (f.code, f.node))
+            .collect();
+        let expected = [
+            ("text_input_filter_unknown", "/1"),
+            ("text_input_filter_unknown", "/2"),
+            ("list_selection_invalid", "/5"),
+            ("list_selection_invalid", "/6"),
+            ("list_selection_invalid", "/7"),
+        ];
+        let expected: Vec<(&str, String)> = expected.iter().map(|(c, n)| (*c, (*n).to_owned())).collect();
+        assert_eq!(found, expected);
+        let unknown = lint_with_filters(&file, None, Some(&registered))
+            .into_iter()
+            .find(|f| f.node == "/1")
+            .expect("finding");
+        assert!(
+            unknown.message.contains("\"hex\"") && unknown.message.contains("pin, zip"),
+            "{}",
+            unknown.message
+        );
+        // Without the registry only the empty name is known to be wrong.
+        let without: Vec<String> = lint(&file, None)
+            .into_iter()
+            .filter(|f| f.code == "text_input_filter_unknown")
+            .map(|f| f.node)
+            .collect();
+        assert_eq!(without, ["/2"]);
+        // An empty registry: every name is unknown.
+        let empty = lint_with_filters(&file, None, Some(&[]))
+            .into_iter()
+            .filter(|f| f.code == "text_input_filter_unknown")
+            .count();
+        assert_eq!(empty, 3);
     }
 }

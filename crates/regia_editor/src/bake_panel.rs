@@ -216,6 +216,16 @@ impl BakeQuality {
         }
     }
 
+    /// The preset's label in the editor's language.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Draft => tr!("ed-bake-panel-quality-draft", "draft"),
+            Self::Normal => tr!("ed-bake-panel-quality-normal", "normal"),
+            Self::High => tr!("ed-bake-panel-quality-high", "high"),
+        }
+    }
+
     /// The preset named `name`.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1256,7 +1266,7 @@ fn drag3(ui: &mut egui::Ui, label: &str, values: &mut [f32; 3], speed: f32, enab
                     egui::DragValue::new(v)
                         .speed(speed)
                         .range(-MAX_EXTENT..=MAX_EXTENT)
-                        .suffix(" m"),
+                        .suffix(" m"), // l10n: verbatim
                 );
             }
         });
@@ -1275,8 +1285,20 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
     );
     ui.separator();
     ui.label(tr!("ed-bake-panel-volume", "Volume"));
-    drag3(ui, "Center", &mut state.volume.center, 0.25, editable);
-    drag3(ui, "Size  ", &mut state.volume.size, 0.25, editable);
+    drag3(
+        ui,
+        &tr!("ed-bake-panel-volume-center", "Center"),
+        &mut state.volume.center,
+        0.25,
+        editable,
+    );
+    drag3(
+        ui,
+        &tr!("ed-bake-panel-volume-size", "Size"),
+        &mut state.volume.size,
+        0.25,
+        editable,
+    );
     ui.horizontal(|ui| {
         ui.add_enabled_ui(editable, |ui| {
             ui.label(tr!("ed-bake-panel-probe-spacing", "Probe spacing"));
@@ -1327,7 +1349,7 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
         ui.horizontal(|ui| {
             for quality in BakeQuality::ALL {
                 let on = state.settings.quality() == Some(quality);
-                if ui.selectable_label(on, quality.name()).clicked() {
+                if ui.selectable_label(on, quality.label()).clicked() {
                     let (seed, filter) = (state.settings.seed, state.settings.filter);
                     state.settings = BakeSettings {
                         seed,

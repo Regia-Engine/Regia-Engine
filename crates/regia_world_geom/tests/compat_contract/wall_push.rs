@@ -346,14 +346,14 @@ fn scene(rng: &mut Rng) -> Scene {
     wall(&mut tris, [x0, zc], [x1, zc], floor_y, ceiling_y);
     // A raised floor with risers: a ledge, or a step a hull climbs.
     let rise = rng.range(0.2, 4.0);
-    let (bx0, bz0) = (rng.range(-half[0], 0.0), rng.range(-half[1], 0.0));
-    let (bx1, bz1) = (bx0 + rng.range(2.0, half[0]), bz0 + rng.range(2.0, half[1]));
+    let (min_x, min_z) = (rng.range(-half[0], 0.0), rng.range(-half[1], 0.0));
+    let (max_x, max_z) = (min_x + rng.range(2.0, half[0]), min_z + rng.range(2.0, half[1]));
     let top = floor_y + rise;
-    floor_quad(&mut tris, bx0, bx1, bz0, bz1, top);
-    wall(&mut tris, [bx0, bz0], [bx1, bz0], floor_y, top);
-    wall(&mut tris, [bx1, bz0], [bx1, bz1], floor_y, top);
-    wall(&mut tris, [bx1, bz1], [bx0, bz1], floor_y, top);
-    wall(&mut tris, [bx0, bz1], [bx0, bz0], floor_y, top);
+    floor_quad(&mut tris, min_x, max_x, min_z, max_z, top);
+    wall(&mut tris, [min_x, min_z], [max_x, min_z], floor_y, top);
+    wall(&mut tris, [max_x, min_z], [max_x, max_z], floor_y, top);
+    wall(&mut tris, [max_x, max_z], [min_x, max_z], floor_y, top);
+    wall(&mut tris, [min_x, max_z], [min_x, min_z], floor_y, top);
     Scene {
         terrain,
         tunnels: TunnelsState::<()>::with_mesh(true, TunnelCollisionMesh::new(tris)),

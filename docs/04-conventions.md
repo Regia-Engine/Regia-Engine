@@ -137,6 +137,30 @@ system calls Miri cannot run.
 | `regia_dlss::ngx` | raw Vulkan handles and NGX, built only with the SDK | `tests/gpu_smoke.rs` on an NVIDIA card |
 | `regia_test_utils::alloc_counter` | the global allocator of every allocation test binary; a wrong forward corrupts their heap | `alloc_counter::tests` (every alignment, `realloc` both ways, zeroed, refused requests, threads, hooks), **Miri** |
 
+### Foreign-language libraries (ADR-14637)
+
+Until the v1.0-alpha tag a library in any language may be linked through FFI or run as an external tool (ADR-14637).
+Each one follows these rules on top of the policy above:
+
+- **Wrapper seam.** One crate-private module of the owning crate holds the FFI: the `extern` declarations or the
+  `-sys` crate's calls, every `unsafe` block, and every conversion between foreign and Rust types. The crate's public
+  API exposes Rust types only; no foreign type, raw pointer or C string crosses it, so the rewrite after the alpha
+  replaces one module and no caller changes.
+- **`// SAFETY:` on every unsafe FFI call.** The comment names the foreign function's contract the call relies on
+  (pointer validity and lifetime, buffer length, thread affinity, who frees what), as for any other `unsafe` here.
+- **Opt-out row.** The owning crate gets a row in the table above naming ADR-14637 and the module, the same way codec
+  crates name ADR-1593; a crate with no other `unsafe` lists that module as its only site.
+- **Untrusted input.** Sizes, counts and lengths are checked in Rust before the call; a parser fed files or network
+  data gets a fuzz target that drives the wrapper.
+- **Feature and fallback.** An optional library, or one that some target cannot build, sits behind a Cargo feature of
+  the owning crate; a target that cannot build it compiles the crate without the feature and uses the fallback
+  ADR-14637 item 5 describes.
+- **Never on a deterministic path.** No FFI, foreign-language dependency or bundled assembly in the crates and modules
+  of `docs/ci/lockstep-closure.toml`, `regia_detsim`, the physics v2 step, the netcode sim or replay (ADR-14637 item 3).
+  The two exemptions are the ones that item names: `blake3`, and operating-system calls through `libc` or
+  `windows-sys` that never touch sim state (the tick profiler's thread clock).
+- **Ledger.** Each library adds one line to `docs/alpha-rewrite-ledger.md`.
+
 ## 6. Logging and profiling
 
 - `tracing` macros only (no `println!` outside CLI output). Targets are crate names.
@@ -201,7 +225,7 @@ a short summary (the failing step, its last 40 lines, the command, and the fix w
    public item of a stable crate; `docs/api-snapshots/README.md`). A public item leaves the API only after a
    `#[deprecated(since, note)]` window (one minor release before 1.0, two after) listed in the release fragment's
    Upgrade section; a deliberate break is recorded with `--update --breaking` and `docs/api-review.md` "API policy"
-   says what counts as public (ADR-2527)
+   says what counts as public (ADR-2527), `comment-lint --check` (§ 16), `check-partner-names` (§ 17)
 7. `check-features`: the feature matrix (below; skip it with `--no-features`)
 8. `cargo test --workspace --no-run` (skip it with `--no-build`)
 
@@ -335,10 +359,10 @@ exceed its ignore ceiling, and one without a crate-level compiled example needs 
 
 Sim-data JSON consumers inherit workspace `serde_json = { version = "=1.0.151", features =
 ["alloc", "float_roundtrip", "raw_value"] }` (ADR-8194); parser upgrades require explicit review and token-pin reruns in
-Regia and both DO27 workspaces. `cargo test --locked -p regia_world_geom --test parser_policy` is the
+Regia and both a partner game workspaces. `cargo test --locked -p regia_world_geom --test parser_policy` is the
 Cargo-deny-style gate: every workspace consumer must inherit the exact requirement and feature,
 and every lockstep-closure crate's resolved runtime graph (default/all features, all targets) must
-use only version 1.0.151 with `alloc,default,float_roundtrip,raw_value,std`. `--test float_tokens` checks DO27's
+use only version 1.0.151 with `alloc,default,float_roundtrip,raw_value,std`. `--test float_tokens` checks a partner game's
 3,486 original numeric occurrences against both committed tables through the production map parser
 and the runtime loader where the input is baked, plus a feature-sensitive f32 canary. Never replace
 these external expectations with Regia-generated text or silently accept a parser-feature change.
@@ -363,3 +387,35 @@ A comment (`//`, `///`, `//!`, `/* */`, WGSL `//`) says what the code does and t
 `--by-dir` counts per crate, `--rule ID` and `--path PREFIX` narrow the run, `--check` exits 1 on a hit. A hit that is
 a technical fact anyway gets a row with a reason in `docs/ci/comment-lint.toml`. `preflight`, CI and the merge gate run
 `comment-lint --check`: a hit fails them.
+
+## 17. No partner-game names
+
+Regia never names the partner games that build on it, or the original games they come from (ADR-14223). That holds
+for crate, module, type, function and test names, string literals, file names, feature flags, config keys, agent
+methods, book and docs pages, release-notes fragment names, ADR titles, branch and lane names, and commit subjects.
+
+- **Prose:** "a partner game", "partner request R32" for a numbered request, "partner report" for a bug report or
+  review that came from one. The replacements in `xtask/public-export.toml` are the reference wording.
+- **Code and fixtures:** generic words. A test fixture's game id is `partner-game`; a function is `partner_policy`,
+  not the game's short code; a file is `hub_partner_requests.rs`.
+- **Provenance:** code that came from a partner game's repository is the owner's own code. Its
+  `docs/provenance.md` row reads "the owner's own code, moved from a sibling project without attribution", with no
+  project name and no origin line.
+- **No identifier allowance:** use neutral axis names such as `z_lo` and `z_hi` instead of a prohibited
+  short code, including in suffixed identifiers. Development prose also uses generic project descriptions.
+
+`cargo xtask check-partner-names` scans the tracked and untracked, not-ignored files: every line and every path. A
+term is matched in any case. The prohibited two-letter short code has no identifier exception:
+standalone, lowercase and suffixed identifiers are all hits. Use neutral variable names, including for vector
+components and numbered indices. Strings, comments, file names and branch names must also be free of it.
+`--branch NAME`
+(repeatable) checks a branch or lane name before it is created, with no allowance. The matcher is one module,
+`xtask/src/partner_names.rs`; the terms are data in `xtask/partner-names.toml`, which the public export leaves out.
+`preflight`, CI and the merge gate's cheap checks (§ 11) run it: a hit fails them.
+
+**The public tree (ADR-14227)** names neither partner game, in any file, path or binary header, with no allowance.
+Game-only material (`docs/partner/`, the partner spec, tests that read them) stays private; frozen values such as a
+replay magic, serialized schema identifier or file extension retain their original decoded values. Numeric and
+escaped literals and lossless hex fixture storage keep those values compatible while public labels remain generic.
+`cargo xtask public-export` scans what it wrote and removes the whole export on a hit, and
+`cargo xtask check-public-names DIR` repeats the scan on a built tree with `file:line` per hit.

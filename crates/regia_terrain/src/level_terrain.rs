@@ -389,6 +389,14 @@ pub fn load_level_terrain(
         load.paint = Some(paint);
     }
     load.mesh_layers = load_mesh_layers(&load.files.meshlayers, cooked);
+    if let Some(layers) = load.mesh_layers.as_mut()
+        && !layers.mouths().is_empty()
+    {
+        add_mouth_holes(&load.files.meshlayers, layers, &mut load.holes);
+        if let Some(t) = load.terrain.as_mut() {
+            t.holes.clone_from(&load.holes);
+        }
+    }
     if let Some(bytes) = read_capped(&load.files.grass_density)? {
         load.grass_density = Some(
             GrassDensityPaint::from_bytes(&bytes).map_err(|e| decode_err(&load.files.grass_density, e))?,
@@ -583,6 +591,9 @@ fn load_geom_checked(bytes: &[u8]) -> Result<regia_world_geom::WorldGeom, regia_
 
 /// Reads `<map>.meshlayers` (spec 26 § 2a.5): the canonical section into a [`regia_world_geom::WorldGeom`]
 /// and the presentation section into the layer chunks, whose LOD meshes stream from `cooked`.
+/// The layers carry one open mouth per cooked mouth cut ([`regia_world_geom::cut::cooked_mouth_cuts`])
+/// but no holes mask: [`load_level_terrain`] adds each mouth's named hole to the level's mask (and
+/// drops a mouth the mask refuses), so a caller drawing the ground cut adds the holes itself.
 /// A missing file is `None` with no log. A file that does not load is `None` and an error log
 /// with its code (`geom_*` or `meshlayers_presentation_*`): the map draws as if it had none.
 #[must_use]
@@ -608,13 +619,123 @@ pub fn load_mesh_layers(path: &Path, cooked: &Path) -> Option<crate::mesh_layer:
         .and_then(|parts| {
             crate::mesh_layer::TerrainMeshLayersCooked::decode(parts.chunks).map_err(|e| e.code())
         });
-    let layers = crate::mesh_layer::TerrainMeshLayers::with_geom(std::sync::Arc::new(geom));
+    let mouths = cooked_layer_mouths(path, &geom);
+    let mut layers = crate::mesh_layer::TerrainMeshLayers::with_geom(std::sync::Arc::new(geom));
+    for mouth in mouths {
+        layers.push_mouth(mouth);
+    }
     match presentation {
         Ok(Some(p)) => Some(layers.with_presentation(p, Some(cooked.to_path_buf()))),
         Ok(None) => Some(layers),
         Err(code) => {
             tracing::error!(target: "regia_terrain", path = %path.display(), code, "mesh layers not loaded: the chunk section does not decode (cook again)");
             None
+        }
+    }
+}
+
+/// The mouths the cooked cut holds (ADR-14800): one open [`crate::mesh_layer::LayerMouth`] per
+/// mouth id of [`regia_world_geom::cut::cooked_mouth_cuts`], its rings at the lattice vertices'
+/// world XZ and the pinned ring heights (the ground's own vertex height where a vertex has no pin).
+/// The band, collar, throat and body stay empty: the cooked canonical and presentation sections
+/// already hold that geometry. A cut that does not split into mouths logs a warning with its code
+/// (`mouth_off_map`, `mouth_not_simple`) and gives none.
+fn cooked_layer_mouths(
+    path: &Path,
+    geom: &regia_world_geom::WorldGeom,
+) -> Vec<crate::mesh_layer::LayerMouth> {
+    use regia_world_geom::ground::{GroundLattice, vertex_m};
+    let cooked = geom.cooked();
+    let cuts = match regia_world_geom::cut::cooked_mouth_cuts(cooked) {
+        Ok(cuts) => cuts,
+        Err(e) => {
+            tracing::warn!(target: "regia_terrain", path = %path.display(), code = e.code(), error = %e, "cooked mouths not read: the layers load without mouths");
+            return Vec::new();
+        }
+    };
+    if cuts.is_empty() {
+        return Vec::new();
+    }
+    let lattice = &cooked.lattice;
+    let n = lattice.lattice_n;
+    let ground = GroundLattice::new(cooked);
+    let height = |i: u32, j: u32| -> f32 {
+        let vertex = j * n + i;
+        match cooked.ring_pins.binary_search_by_key(&vertex, |p| p.vertex) {
+            Ok(k) => regia_world_geom::mm_to_m(0, cooked.ring_pins[k].height_mm),
+            Err(_) => {
+                let last = n.saturating_sub(2);
+                let tile = ground.tile_of_cell(i.min(last), j.min(last));
+                ground.vertex_height_in_tile(tile, i, j).unwrap_or(0.0)
+            }
+        }
+    };
+    cuts.into_iter()
+        .map(|m| crate::mesh_layer::LayerMouth {
+            rings: m
+                .rings
+                .iter()
+                .map(|ring| {
+                    ring.iter()
+                        .map(|&(i, j)| [vertex_m(lattice, i), height(i, j), vertex_m(lattice, j)])
+                        .collect()
+                })
+                .collect(),
+            hole: m.id,
+            band: crate::mesh_layer::BandMesh::default(),
+            collar: Vec::new(),
+            throat: Vec::new(),
+            body: Vec::new(),
+            open: true,
+        })
+        .collect()
+}
+
+/// Gives every mouth of `layers` its named hole in `holes` (ADR-14800): the shape is the mouth's
+/// rings in XZ ([`crate::holes::HoleShape::lattice_rings`]), so the CPU hole test and the drawn
+/// lattice cut name the same ground. A named hole the level's holes file already has keeps its
+/// `open` flag (the mouth follows it) and takes the ring shape. A mouth whose hole cannot be added
+/// (no ring shape, a bad id, more than [`crate::MAX_HOLE_WINDOWS`] shapes) logs a warning and is
+/// dropped, so the layers never draw a mouth the holes mask lacks.
+fn add_mouth_holes(
+    path: &Path,
+    layers: &mut crate::mesh_layer::TerrainMeshLayers,
+    holes: &mut Option<HolesMask>,
+) {
+    use crate::holes::{HoleShape, NamedHole};
+    let mouths: Vec<(String, Vec<Vec<[f32; 2]>>)> = layers
+        .mouths()
+        .iter()
+        .map(|m| {
+            let flat = m
+                .rings
+                .iter()
+                .map(|r| r.iter().map(|p| [p[0], p[2]]).collect())
+                .collect();
+            (m.hole.clone(), flat)
+        })
+        .collect();
+    for (id, flat) in mouths {
+        let Some(shape) = HoleShape::lattice_rings(&flat) else {
+            tracing::warn!(target: "regia_terrain", path = %path.display(), hole = %id, "cooked mouth dropped: its rings make no hole shape");
+            layers.remove_mouth(&id);
+            continue;
+        };
+        let mask = holes.get_or_insert_with(HolesMask::default);
+        let open = mask.named_hole(&id).is_none_or(|h| h.open);
+        match mask.set_named(NamedHole {
+            id: id.clone(),
+            open,
+            shape,
+        }) {
+            Ok(_) if !open => {
+                layers.set_open(&id, false);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(target: "regia_terrain", path = %path.display(), hole = %id, error = %e, "cooked mouth dropped: its named hole was refused");
+                layers.remove_mouth(&id);
+            }
         }
     }
 }

@@ -247,9 +247,6 @@ impl KeepAlive {
 /// this value when the level has none.
 pub const VIEWPORT_EXPOSURE_EV: f32 = 14.5;
 
-/// The preview sun's travel direction (the M10 viewport's key light).
-const PREVIEW_SUN: [f32; 3] = [-0.577, -0.577, -0.577];
-
 /// GPU cache keys for the proxy cube, its material and the backdrop sky (stable across frames).
 const PROXY_CUBE_KEY: u64 = 0xed17_1001;
 const PROXY_MATERIAL_KEY: u64 = 0xed17_1002;
@@ -284,9 +281,9 @@ struct TerrainPreview {
     mesh: TerrainMesh,
 }
 
-/// Preview meshes of every visible terrain as `(mesh key, object key, mesh)`. Cached per world
-/// and rebuilt when the terrain or its paint changes (a stroke rebuilds once per frame batch).
-fn terrain_meshes(world: &mut World) -> Vec<(u64, u64, TerrainMesh)> {
+/// Preview meshes of every visible terrain as `(entity, mesh key, object key, mesh)`. Cached per
+/// world and rebuilt when the terrain or its paint changes (a stroke rebuilds once per frame batch).
+fn terrain_meshes(world: &mut World) -> Vec<(Entity, u64, u64, TerrainMesh)> {
     let mut cache = world.remove_resource::<TerrainPreviewCache>().unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = Vec::new();
@@ -321,6 +318,7 @@ fn terrain_meshes(world: &mut World) -> Vec<(u64, u64, TerrainMesh)> {
         }
         if let Some(entry) = cache.entries.get(&entity) {
             out.push((
+                entity,
                 entry.key,
                 TERRAIN_MESH_KEY ^ entity.to_bits(),
                 Arc::clone(&entry.mesh),
@@ -720,10 +718,11 @@ fn sync_terrain(world: &World, device: &RenderDevice, renderer: &mut FrameRender
             let Some(terrain) = world.get::<regia_terrain::Terrain>(entity) else {
                 return;
             };
+            let layers = effective_terrain_layers(world, entity, &terrain.layers);
             match regia_terrain::TerrainSharedDraw::new(
                 device,
                 terrain.map.clone(),
-                &terrain.layers,
+                &layers,
                 terrain.cdlod.clone(),
                 terrain.root_level,
             ) {
@@ -752,6 +751,33 @@ fn sync_terrain(world: &World, device: &RenderDevice, renderer: &mut FrameRender
             }
         }
     }
+}
+
+/// The terrain layers drawn for `entity`, multiplying each layer's albedo by any resolved
+/// [`regia_render::RenderOverride`] tint (such as the Edit in place context dim) while keeping
+/// every channel finite and within `0..=1`.
+pub(crate) fn effective_terrain_layers(
+    world: &World,
+    entity: Entity,
+    layers: &regia_terrain::TerrainLayers,
+) -> regia_terrain::TerrainLayers {
+    let mut out = layers.clone();
+    if let Some(over) = regia_render::resolve_render_override(world, entity)
+        && let Some(tint) = over.tint
+        && tint != [1.0; 4]
+    {
+        for layer in &mut out.layers {
+            for (ch, &scale) in layer.albedo.iter_mut().zip(tint.iter()) {
+                let s = if scale.is_finite() {
+                    scale.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                *ch = (*ch * s).clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
 }
 
 /// The terrain the bridge draws, with its rebuild key: the first [`regia_terrain::Terrain`] that
@@ -786,6 +812,10 @@ pub(crate) fn drawn_terrain(world: &World) -> Option<(u64, Entity)> {
         entity
             .get::<regia_terrain::TerrainEdits>()
             .map(regia_terrain::TerrainEdits::generation)
+            .hash(&mut key);
+        regia_render::resolve_render_override(world, entity.id())
+            .and_then(|over| over.tint)
+            .map(|tint| tint.map(f32::to_bits))
             .hash(&mut key);
         Some((key.finish(), entity.id()))
     })
@@ -888,15 +918,22 @@ pub fn capture_instance_pane(
     let mut request = request.clone();
     request.ids = true;
     let mut frame = render_instance_pane(device, world, instance, &request)?;
-    crate::overlays::paint_capture_overlays_for(
+    crate::overlays::paint_capture_overlays_with_switches(
         &mut frame,
         world,
         request.kind,
         &instance.layout,
+        request.pane,
+        instance.settings.grid,
         instance.settings.audio,
     );
     // Show ▸ Post volumes (ADR-7593).
-    crate::volume_overlay::paint_capture_post_volumes(&mut frame, world, Some(&instance.layout));
+    crate::volume_overlay::paint_capture_post_volumes_for_pane(
+        &mut frame,
+        world,
+        Some(&instance.layout),
+        request.pane,
+    );
     Some(frame)
 }
 
@@ -1080,12 +1117,17 @@ pub fn render_play_window_gpu(
         .get_resource::<ViewportLayout>()
         .cloned()
         .unwrap_or_default();
+    let quality = layout.pane_quality(0);
     layout.quad = false;
     layout.active = 0;
     layout.game_view = true;
     layout.possessed = possess;
-    // The game's picture: no pane view mode, exposure or screen percentage (ADR-7770).
-    layout.panes[0].display = crate::views::PaneDisplay::default();
+    // The game's picture: reset pane view mode, exposure and screen percentage (ADR-7770) while
+    // keeping pane 0's chosen quality preset so play frames match `play_warm`.
+    layout.panes[0].display = crate::views::PaneDisplay {
+        quality,
+        ..crate::views::PaneDisplay::default()
+    };
     let request = PaneRequest {
         pane: 0,
         kind: ViewKind::Perspective,
@@ -1117,10 +1159,10 @@ pub fn render_play_window_gpu(
     })
 }
 
-/// The frame quality of pane `pane`: the layout's preset, scaled by the pane's screen percentage
-/// (ADR-7770).
+/// The frame quality of pane `pane`: the pane's preset, scaled by the pane's screen percentage
+/// (ADR-7770, ADR-14089).
 fn pane_frame_quality(world: &World, layout: &ViewportLayout, pane: usize) -> FrameQuality {
-    let mut quality = layout.quality.frame_quality(world);
+    let mut quality = layout.pane_quality(pane).frame_quality(world);
     let screen_percentage = layout.display(pane).screen_percentage();
     if screen_percentage != 100 {
         let permille = u32::from(quality.render_scale_permille) * u32::from(screen_percentage) / 100;
@@ -1140,6 +1182,188 @@ pub(crate) fn possessed_frame_quality(world: &World, layout: &ViewportLayout, pa
     }
     quality
 }
+
+/// A play world's frame as [`render_pane_core`] draws it in pane 0 through the editor camera (one
+/// player in a level without a camera, or Simulate): the editor look, owned so `crate::play_warm`
+/// can draw it on its own thread ([`draw_editor_look`]). Built from the same layout, quality,
+/// post and editor additions as the pane, so the warm builds the pipelines the pane's first
+/// frame would.
+pub(crate) struct EditorLookFrame {
+    /// The extracted frame with the editor camera's view, the pane's quality and fog.
+    frame: ExtractedFrame,
+    /// The editor camera.
+    view: ViewCamera,
+    /// The masked instances the pane installs.
+    mask_decals: Vec<regia_render::mask_decals::MaskDecalInstance>,
+    /// Character shading models by material.
+    shading: regia_render::ExtractedMaterialShading,
+    /// The editor profile's look applies (no preset settings, editor additions on).
+    editor_profile: bool,
+    /// The pane's exposure in the editor profile.
+    exposure_ev: f32,
+    /// The plain post stack a scaled pane draws through in the editor profile.
+    scaled_post: Option<regia_render::PostSettings>,
+    /// Proxy cubes draw (the pane's show flag); the warm draws one whether or not the edit world
+    /// has a proxy entity, since play can spawn one.
+    proxies: bool,
+    /// The backdrop sky draws (no physical atmosphere).
+    backdrop: bool,
+}
+
+/// The editor-look frame of pane 0 for `extracted` (the world's extraction) seen through
+/// `camera`, mirroring the non-possessed path of [`render_pane_core`] with the lit view mode.
+pub(crate) fn editor_look_frame(
+    world: &mut World,
+    mut extracted: ExtractedFrame,
+    layout: &ViewportLayout,
+    camera: &EditorCamera,
+) -> EditorLookFrame {
+    let pane = 0;
+    let mask_decals = regia_render::mask_decals::collect_mask_decals(&extracted.meshes, |entity| {
+        world
+            .get::<regia_render::MaskDecals>(entity)
+            .or_else(|| world.get::<regia_render::MaskDecals>(pick_owner(world, entity)))
+            .cloned()
+    });
+    let settings = layout.pane_quality(pane).settings(world);
+    let mut quality = pane_frame_quality(world, layout, pane);
+    let display = *layout.display(pane);
+    let pane_ev = pane_exposure_ev(world, display.exposure);
+    let screen_percentage = display.screen_percentage();
+    let view = ViewCamera::of(ViewKind::Perspective, camera);
+    let mut post = settings
+        .as_ref()
+        .map_or_else(regia_render::PostSettings::default, |s| preset_post(world, s));
+    if let Some(ev) = pane_ev {
+        post.auto_exposure = false;
+        post.use_physical_camera = false;
+        post.exposure_ev = ev;
+    }
+    extracted.views = vec![ExtractedView {
+        camera: ExtractedCamera {
+            eye: view.eye.to_array(),
+            target: view.target.to_array(),
+            fov_y: view.fov_y,
+            near: view.near,
+            far: view.far,
+        },
+        viewport: [0.0, 0.0, 1.0, 1.0],
+        order: 0,
+        clear: true,
+        target: ExtractedTarget::Window,
+        layer_mask: u32::MAX,
+        post,
+    }];
+    // The play world draws through its own runtime renderer.
+    if layout.quad || crate::viewport_instance::ViewportInstances::shared_history(world) {
+        quality.taau = false;
+    }
+    extracted.quality = quality;
+    crate::chrome_color_vision::apply_viewport_color_vision(world, &mut extracted);
+    let suppress = editor_look_suppressed(layout, false);
+    let editor_profile = settings.is_none() && !suppress;
+    if editor_profile {
+        extracted.fog = regia_render::FogSettings::default();
+    }
+    extracted
+        .meshes
+        .retain(|mesh| !is_user_hidden(world, pick_owner(world, mesh.entity)));
+    extracted.lights_views.shading_view = regia_render::DebugViewMode::Lit;
+    let lit = regia_render::DebugViewMode::Lit;
+    let view_mode = if display.view_mode.debug_view() == lit {
+        display.view_mode
+    } else {
+        crate::views::ViewMode::of_debug_view(lit)
+    };
+    if let Some(surface) = view_mode.surface() {
+        extracted.meshes = plain_surface_meshes(&extracted.meshes, surface);
+    }
+    let show = layout.effective_show();
+    if !suppress && show.preview_light && extracted.directional.is_none() {
+        extracted.directional = Some(DirectionalLightUniform::new(
+            crate::preview_sun::travel(world),
+            crate::preview_sun::PREVIEW_COLOR,
+            crate::preview_sun::PREVIEW_LUX,
+        ));
+    }
+    let shading = regia_render::ExtractedMaterialShading::from_world(world, &extracted.meshes);
+    EditorLookFrame {
+        backdrop: !quality.physical_atmosphere && !suppress,
+        frame: extracted,
+        view,
+        mask_decals,
+        shading,
+        editor_profile,
+        exposure_ev: pane_ev.unwrap_or(VIEWPORT_EXPOSURE_EV),
+        scaled_post: (screen_percentage != 100).then(|| regia_render::PostSettings {
+            auto_exposure: false,
+            use_physical_camera: false,
+            exposure_ev: pane_ev.unwrap_or(VIEWPORT_EXPOSURE_EV),
+            ..regia_render::PostSettings::default()
+        }),
+        proxies: show.proxies,
+    }
+}
+
+/// Draws `look` with `renderer` as the GPU pane does (live offscreen, the pane's colour format) at
+/// `width`×`height`, with the renderer state [`render_pane_core`] installs.
+///
+/// # Errors
+///
+/// The frame failed to draw.
+pub(crate) fn draw_editor_look(
+    device: &RenderDevice,
+    renderer: &mut FrameRenderer,
+    look: &EditorLookFrame,
+    width: u32,
+    height: u32,
+) -> Result<OffscreenTarget, RenderError> {
+    let frame = &look.frame;
+    renderer.set_material_shading(look.shading.entries());
+    renderer.set_outdoor(frame.outdoor.clone());
+    renderer.set_interior_scene(frame.enclosure.clone());
+    renderer.set_morph_instances(&frame.morphs);
+    renderer.set_image_light_view(regia_render::DebugViewMode::Lit);
+    renderer.set_lights_views(&frame.lights_views);
+    renderer.set_mask_decals(&look.mask_decals);
+    let mut scene = frame.frame_scene(0, width, height);
+    if look.editor_profile {
+        scene.post = look.scaled_post.as_ref();
+        scene.exposure_ev = look.exposure_ev;
+    }
+    let grey = proxy_material();
+    let cube = proxy_cube();
+    let sky_mat = sky_material();
+    let sky = sky_sphere();
+    if look.proxies {
+        // One cube in front of the camera: the proxy material's pipelines.
+        let at = look.view.target;
+        scene.meshes.push(FrameMesh {
+            is_static: false,
+            mesh_key: PROXY_CUBE_KEY,
+            material_key: PROXY_MATERIAL_KEY,
+            object_key: WARM_PROXY_OBJECT_KEY,
+            vertices: &cube.vertices,
+            indices: &cube.indices,
+            material: &grey,
+            model: Mat4::from_translation(at).to_cols_array_2d(),
+            joints: &[],
+            receiver_layer: 0,
+            shadow: regia_render::ShadowCast::All,
+            uv1: &[],
+            lod_dither: 0.0,
+        });
+    }
+    if look.backdrop {
+        let radius = look.view.far - (look.view.far - look.view.near) * 0.02;
+        push_sky(&mut scene.meshes, &sky.0, &sky.1, &sky_mat, look.view.eye, radius);
+    }
+    renderer.begin_offscreen_live(device, &scene, wgpu::TextureFormat::Rgba8Unorm)
+}
+
+/// The object key of the warm's stand-in proxy cube (no entity's: [`proxy_object_key`] keys
+/// proxies by entity).
+const WARM_PROXY_OBJECT_KEY: u64 = 0xed17_1f00;
 
 /// Editor additions stay off in game view and while a possessed play view uses the game camera.
 ///
@@ -1295,6 +1519,7 @@ fn render_pane_core(
     // `pie_render` play span (`crate::profiler_model::PIE_SPANS`), with the play flame context
     // for the systems a parallel extract hands to the compute pool, so the Profiler's play source
     // holds them and the edit source no longer does.
+    crate::ortho_panes::ensure_cache(world);
     let play = world.contains_resource::<PlayWorld>();
     let _play_span = play.then(|| tracing::info_span!(target: "regia_editor", "pie_render").entered());
     let _play_context = play.then(|| regia_core::profiling::flame_context("pie_render"));
@@ -1309,7 +1534,7 @@ fn render_pane_core(
     // pose in the resolve, so it runs after.
     regia_scene::prelude::propagate_transforms(world);
     resolve_mesh_sources(world);
-    let show = layout.effective_show();
+    let show = layout.pane_show(request.pane);
     // Headless captures do not run the shell's project-settings load. A malformed palette is
     // reported by its settings/agent surface; rendering still uses the existing fallback colors.
     if !world.contains_resource::<PlayWorld>() {
@@ -1341,7 +1566,7 @@ fn render_pane_core(
     let window_views = extracted.window_views();
     let game_view_index = window_views.first().map(|(index, _)| *index);
     let possessed = world.contains_resource::<PlayWorld>() && layout.possessed && game_view_index.is_some();
-    let quality_preset = layout.quality;
+    let quality_preset = layout.pane_quality(request.pane);
     let settings = quality_preset.settings(world);
     let mut quality: FrameQuality = pane_frame_quality(world, layout, request.pane);
     // The pane's display settings (ADR-7770): exposure, screen percentage, view mode surface.
@@ -1365,7 +1590,7 @@ fn render_pane_core(
             ortho: false,
         }
     } else {
-        let view = ViewCamera::of(request.kind, &request.camera);
+        let view = crate::ortho_panes::pane_view(world, request.kind, &request.camera);
         let mut post = settings
             .as_ref()
             .map_or_else(regia_render::PostSettings::default, |s| preset_post(world, s));
@@ -1419,6 +1644,8 @@ fn render_pane_core(
     extracted
         .meshes
         .retain(|mesh| !is_user_hidden(world, pick_owner(world, mesh.entity)));
+    // A forced pane level of detail, before the LOD coloring view reads the draw keys.
+    crate::pane_lod::apply_pane_lod(world, &mut extracted.meshes, display.lod);
     // Surface debug views (UV checker, texel density, material ID) swap in debug twins.
     let mut debug_legend = Vec::new();
     {
@@ -1478,12 +1705,15 @@ fn render_pane_core(
     if let Some(surface) = view_mode.surface() {
         extracted.meshes = plain_surface_meshes(&extracted.meshes, surface);
     }
+    if !possessed {
+        crate::uv_editor::apply_level_uv_previews(world, &mut extracted.meshes);
+    }
     let preview_sun = !suppress_editor_look && show.preview_light && extracted.directional.is_none();
     if preview_sun {
         extracted.directional = Some(DirectionalLightUniform::new(
-            PREVIEW_SUN,
-            [1.0, 0.97, 0.92],
-            100_000.0,
+            crate::preview_sun::travel(world),
+            crate::preview_sun::PREVIEW_COLOR,
+            crate::preview_sun::PREVIEW_LUX,
         ));
     }
 
@@ -1559,7 +1789,7 @@ fn render_pane_core(
         let radius = view.far - (view.far - view.near) * 0.02;
         push_sky(&mut scene.meshes, &sky.0, &sky.1, &sky_mat, view.eye, radius);
     }
-    for (mesh_key, object_key, mesh) in &terrains {
+    for (_, mesh_key, object_key, mesh) in &terrains {
         scene.meshes.push(FrameMesh {
             is_static: false,
             mesh_key: *mesh_key,
@@ -1577,14 +1807,22 @@ fn render_pane_core(
         });
     }
     if let Some((mesh_key, mesh)) = &model_preview {
+        let (material_key, material) = if crate::uv_editor::is_checker_preview_active(world) {
+            (
+                crate::uv_editor::MODEL_CHECKER_MATERIAL_KEY,
+                crate::uv_editor::checker_preview_material().as_ref(),
+            )
+        } else {
+            (PROXY_MATERIAL_KEY, &grey)
+        };
         scene.meshes.push(FrameMesh {
             is_static: false,
             mesh_key: *mesh_key,
-            material_key: PROXY_MATERIAL_KEY,
+            material_key,
             object_key: crate::modeling::MODEL_PREVIEW_OBJECT_KEY,
             vertices: &mesh.0,
             indices: &mesh.1,
-            material: &grey,
+            material,
             model: Mat4::IDENTITY.to_cols_array_2d(),
             joints: &[],
             receiver_layer: 0,
@@ -1620,8 +1858,13 @@ fn render_pane_core(
             let owner = pick_owner(world, entity);
             (owner != entity).then_some(owner)
         });
-    // Proxy cubes take their entity's override too (the Edit in place context's dim, P-160).
+    // Proxy cubes and terrain previews take their entity's override too (Edit in place context dim).
     overrides.keys.extend(proxy_overrides(world, &proxies));
+    for &(entity, _, object_key, _) in &terrains {
+        if let Some(over) = regia_render::resolve_render_override(world, entity) {
+            overrides.keys.push((object_key, over));
+        }
+    }
     // Per-vertex scalar overlays (skin-weight and deformation heatmaps, damage brushes).
     let scalar_overlays = regia_render::ExtractedScalarOverlays::from_world(world, &extracted.meshes);
     // Character shading models (skin, eye, sheen) by material.
@@ -1932,14 +2175,14 @@ pub fn render_pane_id_window(
         .unwrap_or_default();
     regia_scene::prelude::propagate_transforms(world);
     resolve_mesh_sources(world);
-    let show = layout.effective_show();
+    let show = layout.pane_show(request.pane);
     let mut extracted = extract(world);
     let possessed =
         world.contains_resource::<PlayWorld>() && layout.possessed && !extracted.window_views().is_empty();
     if possessed {
         return None;
     }
-    let view = ViewCamera::of(request.kind, &request.camera);
+    let view = crate::ortho_panes::pane_view(world, request.kind, &request.camera);
     extracted
         .meshes
         .retain(|mesh| !is_user_hidden(world, pick_owner(world, mesh.entity)));
@@ -1997,9 +2240,28 @@ pub fn capture_pane(device: &RenderDevice, world: &mut World, request: &PaneRequ
     let mut request = request.clone();
     request.ids = true;
     let mut frame = render_pane(device, world, &request)?;
-    crate::overlays::paint_capture_overlays(&mut frame, world, request.kind);
+    let layout = world
+        .get_resource::<ViewportLayout>()
+        .cloned()
+        .unwrap_or_default();
+    let audio_on = world
+        .get_resource::<crate::viewport::ViewportSettings>()
+        .is_none_or(|settings| settings.audio);
+    crate::overlays::paint_capture_overlays_for_pane(
+        &mut frame,
+        world,
+        request.kind,
+        &layout,
+        request.pane,
+        audio_on,
+    );
     // Show ▸ Post volumes (ADR-7593).
-    crate::volume_overlay::paint_capture_post_volumes(&mut frame, world, None);
+    crate::volume_overlay::paint_capture_post_volumes_for_pane(
+        &mut frame,
+        world,
+        Some(&layout),
+        request.pane,
+    );
     Some(frame)
 }
 
@@ -2263,10 +2525,11 @@ pub(crate) fn prepare_tiled_job(
         && let Some((_, entity)) = drawn_terrain(world)
         && let Some(terrain) = world.get::<regia_terrain::Terrain>(entity)
     {
+        let layers = effective_terrain_layers(world, entity, &terrain.layers);
         match regia_terrain::TerrainSharedDraw::new(
             device,
             terrain.map.clone(),
-            &terrain.layers,
+            &layers,
             terrain.cdlod.clone(),
             terrain.root_level,
         ) {
@@ -2289,10 +2552,12 @@ pub(crate) fn prepare_tiled_job(
     extracted
         .meshes
         .retain(|mesh| !is_user_hidden(world, pick_owner(world, mesh.entity)));
-    let settings = layout.quality.settings(world);
-    let mut quality = layout.quality.frame_quality(world);
+    crate::pane_lod::apply_pane_lod(world, &mut extracted.meshes, layout.display(request.pane).lod);
+    let quality_preset = layout.pane_quality(request.pane);
+    let settings = quality_preset.settings(world);
+    let mut quality = quality_preset.frame_quality(world);
     quality.taau = false;
-    let view = ViewCamera::of(request.kind, &request.camera);
+    let view = crate::ortho_panes::pane_view(world, request.kind, &request.camera);
     if view.ortho {
         // The live pane's telephoto rule: no aerial haze or volumes over the ortho slab.
         quality.physical_atmosphere = false;
@@ -2335,12 +2600,12 @@ pub(crate) fn prepare_tiled_job(
         extracted.fog = regia_render::FogSettings::default();
         extracted.outdoor.fog = regia_render::VolumetricFogSettings::default();
     }
-    let show = layout.effective_show();
+    let show = layout.pane_show(request.pane);
     if !suppress && show.preview_light && extracted.directional.is_none() {
         extracted.directional = Some(DirectionalLightUniform::new(
-            PREVIEW_SUN,
-            [1.0, 0.97, 0.92],
-            100_000.0,
+            crate::preview_sun::travel(world),
+            crate::preview_sun::PREVIEW_COLOR,
+            crate::preview_sun::PREVIEW_LUX,
         ));
     }
     extracted.lights_views.shading_view = request.debug_view;
@@ -2368,7 +2633,7 @@ pub(crate) fn prepare_tiled_job(
     let scalars = regia_render::ExtractedScalarOverlays::from_world(world, &extracted.meshes);
     let shading = regia_render::ExtractedMaterialShading::from_world(world, &extracted.meshes);
     let mut info = PaneInfo {
-        quality: layout.quality.name(),
+        quality: quality_preset.name(),
         profile: quality.profile_name(),
         taau: false,
         meshes: extracted.meshes.len(),
@@ -2530,8 +2795,9 @@ pub(crate) fn paint_stitched_helpers(
         ids,
         info,
     };
-    crate::overlays::paint_capture_overlays_for(&mut frame, world, kind, layout, audio);
-    crate::volume_overlay::paint_capture_post_volumes(&mut frame, world, None);
+    let pane = layout.pane_index_for_kind(kind);
+    crate::overlays::paint_capture_overlays_for_pane(&mut frame, world, kind, layout, pane, audio);
+    crate::volume_overlay::paint_capture_post_volumes_for_pane(&mut frame, world, Some(layout), pane);
     *image = frame.image;
 }
 
@@ -2773,6 +3039,98 @@ mod tests {
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    /// Context terrain during Edit in place takes the `RenderOverride` dim tint: `drawn_terrain`
+    /// changes its rebuild key, `effective_terrain_layers` scales every layer's albedo by
+    /// `CONTEXT_DIM_FACTOR` while staying valid, and closing Edit in place restores full brightness.
+    #[test]
+    fn edit_in_place_dims_context_terrain_and_restores_on_exit() {
+        let dir = regia_test_utils::unique_temp_dir("editor_terrain_context_dim");
+        std::fs::create_dir_all(dir.join("assets/props")).expect("dir");
+        let mut app = regia_app::prelude::App::new();
+        app.add_plugins(regia_scene::ScenePlugin);
+        app.world_mut().insert_resource(crate::agent_ext::EditorProject {
+            root: Some(dir.clone()),
+        });
+        let open = crate::level_io::new_level(app.world_mut());
+        app.world_mut().insert_resource(open);
+        app.insert_resource(crate::command::UndoStack::new());
+
+        let prefab = dir.join("assets/props/crate.prefab.ron");
+        std::fs::write(
+            &prefab,
+            r#"( format_version: 16, entities: [
+                ( guid: "8b6f2a11-0000-4000-8000-000000000001", name: "Crate",
+                  components: { "regia_scene::transform::Transform": () } ),
+            ] )"#,
+        )
+        .expect("prefab");
+        let inst = crate::content::spawn_prefab_asset(app.world_mut(), &prefab, Vec3::ZERO).expect("spawn");
+        let other_level = regia_scene::prelude::LevelId(regia_core::id::Guid::new_random());
+        let terrain_entity = app
+            .world_mut()
+            .spawn((
+                small_terrain(),
+                regia_scene::prelude::EntityGuid::new_random(),
+                regia_scene::prelude::Transform::default(),
+                regia_scene::prelude::LevelMember::from_level(other_level),
+            ))
+            .id();
+        let orig_albedo = app
+            .world()
+            .get::<regia_terrain::Terrain>(terrain_entity)
+            .expect("terrain")
+            .layers
+            .layers[0]
+            .albedo;
+        let (key_before, _) = drawn_terrain(app.world()).expect("terrain drawn before");
+
+        crate::prefab_edit::enter_prefab_edit_in_context(app.world_mut(), inst).expect("enter edit in place");
+        let (key_during, during_entity) = drawn_terrain(app.world()).expect("terrain drawn during");
+        assert_eq!(during_entity, terrain_entity);
+        assert_ne!(
+            key_during, key_before,
+            "entering Edit in place changes the terrain rebuild key so the dim tint uploads"
+        );
+        let tinted = effective_terrain_layers(
+            app.world(),
+            terrain_entity,
+            &app.world()
+                .get::<regia_terrain::Terrain>(terrain_entity)
+                .expect("terrain")
+                .layers,
+        );
+        tinted.validate().expect("dimmed terrain layers stay valid");
+        let f = crate::prefab_edit::CONTEXT_DIM_FACTOR;
+        for (got, orig) in tinted.layers[0].albedo.iter().zip(orig_albedo.iter()) {
+            assert!(
+                (*got - *orig * f).abs() < 1e-5,
+                "expected dimmed albedo {}, got {got}",
+                orig * f
+            );
+        }
+
+        crate::prefab_edit::exit_prefab_edit(app.world_mut(), false).expect("exit edit in place");
+        let (key_after, restored) = drawn_terrain(app.world()).expect("terrain drawn after exit");
+        assert_eq!(restored, terrain_entity);
+        assert_eq!(
+            key_after, key_before,
+            "exiting Edit in place restores the terrain rebuild key"
+        );
+        let restored_layers = effective_terrain_layers(
+            app.world(),
+            restored,
+            &app.world()
+                .get::<regia_terrain::Terrain>(restored)
+                .expect("terrain")
+                .layers,
+        );
+        assert_eq!(
+            restored_layers.layers[0].albedo, orig_albedo,
+            "exiting Edit in place restores full terrain brightness"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

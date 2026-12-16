@@ -16,11 +16,14 @@ use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
 use regia_terrain::brush::BrushFalloff;
+use regia_terrain::brush::erosion::{
+    MAX_EROSION_ITERATIONS, MAX_HYDRAULIC_FACTOR, MAX_THERMAL_TALUS, MIN_HYDRAULIC_FACTOR,
+};
 use regia_terrain::brush::source::{
     BrushSourceKind, FlattenDirection, MAX_PATTERN_SCALE, MAX_TERRACE_STEP, MAX_TILING, MIN_PATTERN_SCALE,
     MaskChannel,
 };
-use regia_terrain::{BrushMode, BrushShape, MAX_PAINT_DENSITY};
+use regia_terrain::{BrushMode, BrushShape, BrushTarget, MAX_PAINT_DENSITY};
 use serde_json::{Value, json};
 
 use crate::terrain_tool::TerrainTool;
@@ -39,7 +42,9 @@ const CURVES: [(&str, BrushFalloff); 4] = [
 
 /// Which value the panel's Strength slider edits for the tool's current mode, and its range.
 fn strength_kind(tool: &TerrainTool) -> (&'static str, f32, f32) {
-    if tool.paint_density {
+    if tool.paint_mask {
+        ("opacity", 0.0, 1.0)
+    } else if tool.paint_density {
         ("density_target", 0.0, 1.0)
     } else if tool.paint_scatter {
         ("scatter_density", 0.001, MAX_PAINT_DENSITY)
@@ -55,6 +60,9 @@ fn strength_kind(tool: &TerrainTool) -> (&'static str, f32, f32) {
 
 /// The current strength value (see [`strength_kind`]).
 fn strength(tool: &TerrainTool) -> f32 {
+    if tool.paint_mask {
+        return tool.brush.alpha;
+    }
     if tool.paint_density {
         return tool.density_target;
     }
@@ -67,9 +75,37 @@ fn strength(tool: &TerrainTool) -> f32 {
     }
 }
 
-/// The brush's state: `{ shape, size, length, strength, strength_kind, falloff, curve, source,
-/// image, channel, rotation, tiling, pattern_scale, pressure_size, pressure_strength,
-/// pen_pressure, flatten_direction, flatten_slope, terrace_step }`.
+/// Current mode name reported by `editor.terrain_brush_set`.
+fn mode_name(tool: &TerrainTool) -> &'static str {
+    if tool.paint_mask {
+        "mask"
+    } else if tool.paint_density {
+        "grass_density"
+    } else if tool.paint_scatter {
+        "scatter"
+    } else if tool.cut_holes {
+        "hole"
+    } else if matches!(tool.brush.target, BrushTarget::LayerWeight { .. }) {
+        "paint"
+    } else {
+        tool.brush.mode.name()
+    }
+}
+
+/// Active erosion iteration count reported by `editor.terrain_brush_set`.
+fn current_iterations(tool: &TerrainTool) -> u32 {
+    match tool.brush.mode {
+        BrushMode::ThermalErosion { iterations, .. } | BrushMode::HydraulicErosion { iterations, .. } => {
+            iterations
+        }
+        _ => tool.thermal_iterations,
+    }
+}
+
+/// The brush's state: `{ mode, shape, size, length, strength, strength_kind, falloff, curve,
+/// source, image, channel, rotation, tiling, pattern_scale, pressure_size, pressure_strength,
+/// pen_pressure, flatten_direction, flatten_slope, terrace_step, talus, iterations, rain,
+/// sediment }`.
 #[must_use]
 pub fn state(world: &World) -> Value {
     let fresh;
@@ -88,7 +124,16 @@ pub fn state(world: &World) -> Value {
         .iter()
         .find(|(_, c)| *c == tool.brush.falloff)
         .map_or("smooth", |(name, _)| *name);
+    let talus = match tool.brush.mode {
+        BrushMode::ThermalErosion { talus, .. } => talus,
+        _ => tool.thermal_talus,
+    };
+    let (rain, sediment) = match tool.brush.mode {
+        BrushMode::HydraulicErosion { rain, sediment, .. } => (rain, sediment),
+        _ => (tool.hydraulic_rain, tool.hydraulic_sediment),
+    };
     json!({
+        "mode": mode_name(tool),
         "shape": shape,
         "size": size,
         "length": length,
@@ -108,6 +153,10 @@ pub fn state(world: &World) -> Value {
         "flatten_direction": tool.flatten.direction.name(),
         "flatten_slope": tool.flatten.slope,
         "terrace_step": tool.flatten.terrace_step,
+        "talus": talus,
+        "iterations": current_iterations(tool),
+        "rain": rain,
+        "sediment": sediment,
     })
 }
 
@@ -319,18 +368,118 @@ fn apply_source_edits(tool: &mut TerrainTool, edits: SourceEdits) {
     }
 }
 
+/// Parses an optional brush mode name for `editor.terrain_brush_set`.
+fn parse_mode(params: &Value) -> Result<Option<&'static str>, RpcError> {
+    let Some(val) = params.get("mode") else {
+        return Ok(None);
+    };
+    let s = val.as_str().ok_or_else(|| {
+        refuse(
+            "terrain_brush_bad_mode",
+            "`mode` must be raise, lower, flatten, assign, smooth, noise, ramp, paint, thermal_erosion, hydraulic_erosion or mask".into(),
+        )
+    })?;
+    let canonical = match s {
+        "raise" => "raise",
+        "lower" => "lower",
+        "flatten" => "flatten",
+        "assign" => "assign",
+        "smooth" => "smooth",
+        "noise" => "noise",
+        "ramp" => "ramp",
+        "paint" => "paint",
+        "thermal_erosion" => "thermal_erosion",
+        "hydraulic_erosion" => "hydraulic_erosion",
+        "mask" => "mask",
+        _ => {
+            return Err(refuse(
+                "terrain_brush_bad_mode",
+                format!(
+                    "unknown mode `{s}`: raise, lower, flatten, assign, smooth, noise, ramp, paint, thermal_erosion, hydraulic_erosion or mask"
+                ),
+            ));
+        }
+    };
+    Ok(Some(canonical))
+}
+
+fn strength_range_for_mode(tool: &TerrainTool, requested_mode: Option<&str>) -> (f32, f32) {
+    match requested_mode {
+        Some("raise" | "lower" | "noise") => (0.01, 1000.0),
+        Some(_) => (0.0, 1.0),
+        None => {
+            let (_, lo, hi) = strength_kind(tool);
+            (lo, hi)
+        }
+    }
+}
+
+fn apply_mode(tool: &mut TerrainTool, mode: &str) {
+    match mode {
+        "raise" => tool.select_mode(1),
+        "lower" => tool.select_mode(2),
+        "flatten" => tool.select_mode(3),
+        "smooth" => tool.select_mode(4),
+        "paint" => tool.select_mode(5),
+        "noise" => tool.select_mode(6),
+        "ramp" => tool.select_mode(7),
+        "assign" => {
+            tool.cut_holes = false;
+            tool.paint_scatter = false;
+            tool.paint_density = false;
+            tool.paint_mask = false;
+            tool.brush.mode = BrushMode::Assign { value: 0.0 };
+            tool.brush.target = BrushTarget::Height;
+        }
+        "thermal_erosion" => tool.select_thermal_erosion(),
+        "hydraulic_erosion" => tool.select_hydraulic_erosion(),
+        "mask" => tool.select_mask_mode(),
+        _ => {}
+    }
+}
+
 fn handler(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     // Validate every parameter before any write: a refused call leaves the brush as it was.
     world.init_resource::<TerrainTool>();
+    let requested_mode = parse_mode(params)?;
     let (lo, hi, circle) = {
         let tool = world.resource::<TerrainTool>();
-        let (_, lo, hi) = strength_kind(tool);
+        let (lo, hi) = strength_range_for_mode(tool, requested_mode);
         (lo, hi, matches!(tool.brush.shape, BrushShape::Circle { .. }))
     };
     let size = number(params, "size", "terrain_brush_bad_size", 0.01, MAX_SIZE)?;
     let length = number(params, "length", "terrain_brush_bad_length", 0.01, MAX_SIZE)?;
     let new_strength = number(params, "strength", "terrain_brush_bad_strength", lo, hi)?;
     let falloff = number(params, "falloff", "terrain_brush_bad_falloff", 0.0, 1.0)?;
+    let talus = number(params, "talus", "terrain_brush_bad_talus", 0.0, MAX_THERMAL_TALUS)?;
+    let iterations = params
+        .get("iterations")
+        .map(|v| {
+            v.as_u64()
+                .filter(|&n| (1..=u64::from(MAX_EROSION_ITERATIONS)).contains(&n))
+                .map(|n| n as u32)
+                .ok_or_else(|| {
+                    refuse(
+                        "terrain_brush_bad_iterations",
+                        format!("`iterations` is an integer from 1 to {MAX_EROSION_ITERATIONS}"),
+                    )
+                })
+        })
+        .transpose()?;
+    let rain = number(
+        params,
+        "rain",
+        "terrain_brush_bad_rain",
+        MIN_HYDRAULIC_FACTOR,
+        MAX_HYDRAULIC_FACTOR,
+    )?;
+    let sediment = number(
+        params,
+        "sediment",
+        "terrain_brush_bad_sediment",
+        MIN_HYDRAULIC_FACTOR,
+        MAX_HYDRAULIC_FACTOR,
+    )?;
     let curve = params
         .get("curve")
         .map(|v| {
@@ -353,6 +502,43 @@ fn handler(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }
     let edits = source_edits(world, params)?;
     let mut tool = world.resource_mut::<TerrainTool>();
+    if let Some(mode) = requested_mode {
+        apply_mode(&mut tool, mode);
+    }
+    if let Some(v) = talus {
+        tool.thermal_talus = v;
+        if let BrushMode::ThermalErosion { talus: t, .. } = &mut tool.brush.mode {
+            *t = v;
+        }
+    }
+    if let Some(n) = iterations {
+        match &mut tool.brush.mode {
+            BrushMode::ThermalErosion { iterations: it, .. } => {
+                *it = n;
+                tool.thermal_iterations = n;
+            }
+            BrushMode::HydraulicErosion { iterations: it, .. } => {
+                *it = n;
+                tool.hydraulic_iterations = n;
+            }
+            _ => {
+                tool.thermal_iterations = n;
+                tool.hydraulic_iterations = n;
+            }
+        }
+    }
+    if let Some(v) = rain {
+        tool.hydraulic_rain = v;
+        if let BrushMode::HydraulicErosion { rain: r, .. } = &mut tool.brush.mode {
+            *r = v;
+        }
+    }
+    if let Some(v) = sediment {
+        tool.hydraulic_sediment = v;
+        if let BrushMode::HydraulicErosion { sediment: s, .. } = &mut tool.brush.mode {
+            *s = v;
+        }
+    }
     apply_source_edits(&mut tool, edits);
     match &mut tool.brush.shape {
         BrushShape::Circle { radius } => {
@@ -370,7 +556,9 @@ fn handler(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
     }
     if let Some(v) = new_strength {
-        if tool.paint_density {
+        if tool.paint_mask {
+            tool.brush.alpha = v;
+        } else if tool.paint_density {
             tool.density_target = v;
         } else if tool.paint_scatter {
             tool.scatter_density = v;
@@ -402,6 +590,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 sets its size, strength, falloff and falloff curve, the brush source (an image stamp or a \
                 world-aligned pattern), the pen pressure response and the Flatten options, as the panel does.",
             params: &[
+                ParamSchema {
+                    name: "mode",
+                    kind: "string",
+                    required: false,
+                    description: "Sculpt or paint mode: raise, lower, flatten, assign, smooth, noise, ramp, \
+                        paint, thermal_erosion, hydraulic_erosion or mask.",
+                },
                 ParamSchema {
                     name: "size",
                     kind: "number",
@@ -508,10 +703,34 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "Flatten in terraces this many meters apart, 0 (off) to 10000.",
                 },
+                ParamSchema {
+                    name: "talus",
+                    kind: "number",
+                    required: false,
+                    description: "Thermal erosion talus threshold in meters per cell, 0 to 100.",
+                },
+                ParamSchema {
+                    name: "iterations",
+                    kind: "integer",
+                    required: false,
+                    description: "Thermal or hydraulic erosion passes per stroke, 1 to 64.",
+                },
+                ParamSchema {
+                    name: "rain",
+                    kind: "number",
+                    required: false,
+                    description: "Hydraulic erosion rain intensity multiplier, 0.01 to 10.",
+                },
+                ParamSchema {
+                    name: "sediment",
+                    kind: "number",
+                    required: false,
+                    description: "Hydraulic erosion sediment carrying capacity multiplier, 0.01 to 10.",
+                },
             ],
-            result: "{ shape, size, length, strength, strength_kind, falloff, curve, source, image, channel, \
-                rotation, tiling, pattern_scale, pressure_size, pressure_strength, pen_pressure, \
-                flatten_direction, flatten_slope, terrace_step }",
+            result: "{ mode, shape, size, length, strength, strength_kind, falloff, curve, source, image, \
+                channel, rotation, tiling, pattern_scale, pressure_size, pressure_strength, pen_pressure, \
+                flatten_direction, flatten_slope, terrace_step, talus, iterations, rain, sediment }",
             mutating: true,
             permission: Permission::EditScene,
         },

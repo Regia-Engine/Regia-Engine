@@ -1424,7 +1424,7 @@ mod tests {
     }
 
     /// A straight 20 m cliff, 0.6 m thick, running at 37° to the grid over a 0.3125 m
-    /// heightfield (the DO27 visual spacing): the shape of the trench walls in the parity
+    /// heightfield (the partner game visual spacing): the shape of the trench walls in the parity
     /// plates.
     fn diagonal_wall_map() -> (TerrainMap, [f32; 2], [f32; 2]) {
         let n = 513u32;

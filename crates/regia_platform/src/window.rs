@@ -271,6 +271,12 @@ pub struct Window {
     pub logical_size: (f64, f64),
     /// Fullscreen mode.
     pub mode: WindowMode,
+    /// The monitor a fullscreen mode covers; `None` is [`MonitorSelector::Current`](crate::MonitorSelector).
+    /// Read when the window is created fullscreen and on every fullscreen request; a change while
+    /// fullscreen moves the window. An exclusive request whose
+    /// [`VideoModeRequest::monitor`](crate::VideoModeRequest) names a monitor uses that one.
+    /// [`WindowStatus::fullscreen_monitor`] says which monitor was used.
+    pub monitor: Option<crate::MonitorSelector>,
     /// Presentation mode.
     pub present_mode: PresentMode,
     /// User can resize.
@@ -298,6 +304,7 @@ impl Default for Window {
             title: "Regia Engine".into(),
             logical_size: (1280.0, 720.0),
             mode: WindowMode::Windowed,
+            monitor: None,
             present_mode: PresentMode::Vsync,
             resizable: true,
             decorations: true,
@@ -379,7 +386,8 @@ impl MonitorExtent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowRefusal {
     /// Stable lowercase code: [`WINDOW_SIZE_INVALID`], [`WINDOW_SIZE_TOO_SMALL`],
-    /// [`WINDOW_SIZE_FIXED`] or [`WINDOW_MODE_FIXED`].
+    /// [`WINDOW_SIZE_FIXED`], [`WINDOW_MODE_FIXED`] or
+    /// [`FULLSCREEN_NO_MONITOR`](crate::FULLSCREEN_NO_MONITOR).
     pub code: &'static str,
     /// The requested logical size.
     pub requested_size: (f64, f64),
@@ -415,13 +423,54 @@ pub struct WindowStatus {
     /// windowed and borderless mode.
     pub applied_video_mode: Option<crate::VideoModeInfo>,
     /// Why the last exclusive request was applied as borderless (an `EXCLUSIVE_*` code), or
-    /// [`crate::MONITOR_NOT_FOUND`] when it went to the current monitor instead of the named one.
+    /// [`crate::MONITOR_NOT_FOUND`] when a fullscreen request went to the fallback monitor instead
+    /// of the selected one ([`Window::monitor`], [`crate::VideoModeRequest::monitor`]).
     pub fullscreen_fallback: Option<&'static str>,
     /// The exclusive window has given the display back while unfocused (Windows: left fullscreen
     /// and minimized; ADR-10274). Cleared when focus returns and exclusive is entered again.
     pub exclusive_yielded: bool,
     /// Times an exclusive window gave the display back on focus loss.
     pub exclusive_yields: u64,
+    /// The index in [`crate::Monitors::monitors`] of the monitor the last fullscreen request
+    /// covered (borderless or exclusive); `None` in windowed mode and before a fullscreen request.
+    pub fullscreen_monitor: Option<usize>,
+    /// That monitor's OS name, when the OS gives one.
+    pub fullscreen_monitor_name: Option<String>,
+}
+
+/// Refusal code: the platform has one fixed OS window (Android, iOS), so a non-primary
+/// [`Window`] gets no OS window of its own (ADR-14074).
+pub const WINDOW_EXTRA_FIXED_PLATFORM: &str = "window_extra_fixed_platform";
+/// Refusal code: the OS refused to create a non-primary [`Window`]'s OS window (ADR-14074).
+pub const WINDOW_EXTRA_CREATE_FAILED: &str = "window_extra_create_failed";
+
+/// Why a non-primary [`Window`] was given no OS window (ADR-14074).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraWindowRefusal {
+    /// The platform has one fixed OS window (Android, iOS).
+    FixedWindowPlatform,
+    /// The OS refused to create the window.
+    CreateFailed,
+}
+
+impl ExtraWindowRefusal {
+    /// The stable lowercase code: [`WINDOW_EXTRA_FIXED_PLATFORM`] or [`WINDOW_EXTRA_CREATE_FAILED`].
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::FixedWindowPlatform => WINDOW_EXTRA_FIXED_PLATFORM,
+            Self::CreateFailed => WINDOW_EXTRA_CREATE_FAILED,
+        }
+    }
+}
+
+/// Set by the window layer on a non-primary [`Window`] that was given no OS window (ADR-14074).
+///
+/// The runner does not ask the OS again while this component is present, so a refused create is
+/// not retried every frame. Removing the component (and keeping the `Window`) asks once more.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraWindowRefused {
+    /// Why the window was refused.
+    pub reason: ExtraWindowRefusal,
 }
 
 /// The logical size the window layer asks the OS for when a window requests `requested`
@@ -472,6 +521,69 @@ pub fn orient_monitor(monitor: (f64, f64), current: (f64, f64)) -> Option<(f64, 
         Some((monitor.1, monitor.0))
     } else {
         None
+    }
+}
+
+/// What the window layer does on a new window's first frame with the size it was created at
+/// (ADR-14499). The creation request goes out before the window has a monitor to clamp to, so it
+/// is planned once the window exists.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(has_window), allow(dead_code))]
+pub(crate) enum CreationSize {
+    /// The creation size fits: it is the applied size and no further request goes out.
+    Keep((f64, f64)),
+    /// The creation size is larger than the monitor: this clamped size is requested.
+    Clamp((f64, f64)),
+    /// The OS has not reported the window's size, so the monitor's orientation is unknown: the
+    /// creation size stands until the size arrives and the request is planned again (ADR-7979).
+    Unoriented((f64, f64)),
+}
+
+/// Plans a new window's creation size `requested` against `monitor` (its logical size, when the OS
+/// reports one) and the window's `current` logical size. `None` when the size would be refused
+/// ([`plan_window_size`]): the window keeps what the OS made of the creation request.
+///
+/// The monitor is oriented by the window's size as for any request ([`orient_monitor`]). When that
+/// fails because the OS kept a window larger than the monitor both ways (X11 makes a 10000x10000
+/// window as asked), the window's size says nothing about the orientation, and the request's own
+/// aspect picks it: a landscape request gets the landscape extent, a portrait one the portrait
+/// extent, a square one the report as is.
+#[cfg_attr(not(has_window), allow(dead_code))]
+pub(crate) fn plan_creation_size(
+    requested: (f64, f64),
+    monitor: Option<(f64, f64)>,
+    current: (f64, f64),
+) -> Option<CreationSize> {
+    let known = current.0 > 0.0 && current.1 > 0.0;
+    let extent = match monitor {
+        Some(_) if !known => {
+            return plan_window_size(requested, None, false)
+                .ok()
+                .map(CreationSize::Unoriented);
+        }
+        Some(monitor) => {
+            Some(orient_monitor(monitor, current).unwrap_or_else(|| aspect_extent(monitor, requested)))
+        }
+        None => None,
+    };
+    let size = plan_window_size(requested, extent, false).ok()?;
+    Some(if size == requested {
+        CreationSize::Keep(size)
+    } else {
+        CreationSize::Clamp(size)
+    })
+}
+
+/// `monitor` turned to the aspect of `requested`; a square request keeps the report as is.
+#[cfg_attr(not(has_window), allow(dead_code))]
+fn aspect_extent(monitor: (f64, f64), requested: (f64, f64)) -> (f64, f64) {
+    let (long, short) = (monitor.0.max(monitor.1), monitor.0.min(monitor.1));
+    if requested.0 > requested.1 {
+        (long, short)
+    } else if requested.0 < requested.1 {
+        (short, long)
+    } else {
+        monitor
     }
 }
 
@@ -666,5 +778,59 @@ mod tests {
         assert_eq!(orient_monitor((1920.0, 1080.0), (0.0, 720.0)), None);
         // A window larger than the monitor either way: the report is not trusted, no clamp.
         assert_eq!(orient_monitor((1280.0, 720.0), (2560.0, 1440.0)), None);
+    }
+
+    /// A window created at 10000x10000 on a 1920x1080 monitor (ADR-14499): its first frame plans
+    /// the creation size, whether the OS clamped the window itself (Win32 caps it near the desktop)
+    /// or kept it as asked (X11).
+    #[test]
+    fn an_oversized_creation_size_is_clamped_on_the_first_frame() {
+        let monitor = Some((1920.0, 1080.0));
+        let request = (10000.0, 10000.0);
+        let win32 = plan_creation_size(request, monitor, (1920.0, 1057.0));
+        assert_eq!(win32, Some(CreationSize::Clamp((1920.0, 1080.0))));
+        let x11 = plan_creation_size(request, monitor, request);
+        assert_eq!(x11, Some(CreationSize::Clamp((1920.0, 1080.0))));
+        // A 1920x1080 request on a 1024x768 session.
+        let small = plan_creation_size((1920.0, 1080.0), Some((1024.0, 768.0)), (1920.0, 1080.0));
+        assert_eq!(small, Some(CreationSize::Clamp((1024.0, 768.0))));
+    }
+
+    #[test]
+    fn a_creation_size_that_fits_is_kept_and_an_unknown_window_size_waits() {
+        let monitor = Some((1920.0, 1080.0));
+        assert_eq!(
+            plan_creation_size((1280.0, 720.0), monitor, (1280.0, 720.0)),
+            Some(CreationSize::Keep((1280.0, 720.0)))
+        );
+        assert_eq!(
+            plan_creation_size((1280.0, 720.0), None, (1280.0, 720.0)),
+            Some(CreationSize::Keep((1280.0, 720.0)))
+        );
+        assert_eq!(
+            plan_creation_size((4000.0, 3000.0), monitor, (0.0, 0.0)),
+            Some(CreationSize::Unoriented((4000.0, 3000.0)))
+        );
+        assert_eq!(plan_creation_size((10.0, 10.0), monitor, (10.0, 10.0)), None);
+    }
+
+    /// An unrotated panel report (the Steam Deck's 800x1280) and an oversized window the OS kept:
+    /// the request's aspect orients the clamp, so a landscape request is not cut to width 800.
+    #[test]
+    fn an_oversized_creation_size_takes_the_monitor_turned_to_its_aspect() {
+        let deck = Some((800.0, 1280.0));
+        assert_eq!(
+            plan_creation_size((4000.0, 3000.0), deck, (4000.0, 3000.0)),
+            Some(CreationSize::Clamp((1280.0, 800.0)))
+        );
+        assert_eq!(
+            plan_creation_size((3000.0, 4000.0), Some((1920.0, 1080.0)), (3000.0, 4000.0)),
+            Some(CreationSize::Clamp((1080.0, 1920.0)))
+        );
+        // The window fits the report once turned: the ordinary orientation, as for any request.
+        assert_eq!(
+            plan_creation_size((1280.0, 800.0), deck, (1280.0, 800.0)),
+            Some(CreationSize::Keep((1280.0, 800.0)))
+        );
     }
 }

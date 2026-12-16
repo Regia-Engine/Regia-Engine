@@ -66,6 +66,14 @@ pub struct PanelState {
     ring_applied: Option<NodeId>,
     /// The bottom-left tab.
     tab: BottomTab,
+    /// Which `scene.resolve_entity` nodes resolve in the edit world (the node title and badge).
+    resolve: super::drop::ResolveCache,
+    /// When (`input.time`) the resolve cache was last refreshed without an edit.
+    resolve_at: f64,
+    /// Where the canvas drew each pin this pass (graph space, by snarl pin id).
+    pins: crate::graph_kit::overlay::SharedPins,
+    /// Live connect feedback and the pin modifiers (LOG-08, LOG-09).
+    feedback: crate::graph_kit::connect_feedback::ConnectFeedback,
     /// The frame (`cumulative_frame_nr`) debugger edits were last taken in: egui may run the
     /// panel twice in one frame, and a breakpoint toggle must happen once.
     debug_frame: Option<u64>,
@@ -87,10 +95,18 @@ pub struct PanelState {
     bindings: Option<((u64, u64), std::sync::Arc<binding_ui::BindingView>)>,
     /// The type name typed for "New handler".
     handler_name: String,
+    canvas_doc: Option<(u64, bool, std::sync::Arc<LogicGraphDoc>)>,
+    variable_rows: Option<(u64, std::sync::Arc<Vec<super::variables::VarRow>>)>,
+    variable_row: usize,
+    variable_focus: Option<usize>,
 }
 
 impl PanelState {
     /// Drops the cached issues (the binding catalog changed, so task checks may differ).
+    pub(super) fn forget_canvas(&mut self) {
+        self.snarl_rev = None;
+    }
+
     pub(super) fn forget_issues(&mut self) {
         self.issues = None;
     }
@@ -280,6 +296,14 @@ pub enum PanelEdit {
     GoToNode(NodeId),
     /// A Variables list change (one undo step).
     Variable(VariableEdit),
+    /// Place a variable read or assignment at a canvas point.
+    VariableNode(VarScope, String, bool, [f32; 2]),
+    /// Promote an action data input to a local.
+    PromoteInput(NodeId, String),
+    /// Use a transient starter event, optionally wired to a node.
+    Starter(usize, Option<NodeId>),
+    /// Use a hint with a newly chosen palette node in one command.
+    StarterAdd(usize, LogicOp, [f32; 2]),
     /// Pin an entry to the Watch list.
     WatchAdd(WatchItem),
     /// Unpin a Watch list entry.
@@ -296,6 +320,8 @@ pub enum PanelEdit {
     OpenUsage(usize),
     /// Rescan the binding catalog (the game code's tasks, the project's events; ADR-13127).
     RescanBindings,
+    /// Something dropped on the canvas: on a node or at a canvas position (`editor.logic_drop`).
+    Drop(super::drop::DropSource, Option<NodeId>, [f32; 2]),
     /// Write a handler stub named `.1` in the game code, point action `.0` at it and open the code
     /// editor there (COD-03, ADR-13127).
     NewHandler(NodeId, String),
@@ -646,6 +672,9 @@ struct Viewer<'a> {
     pulse: &'a super::watch::Pulse,
     /// The pulse color (theme token `accents.active`).
     pulse_color: egui::Color32,
+    hint_fill: egui::Color32,
+    hint_color: egui::Color32,
+    hints: [bool; 2],
     /// Whether debugger edits may be taken this pass (once per frame).
     fresh: bool,
     /// The search text of a dropped wire's menu.
@@ -659,6 +688,10 @@ struct Viewer<'a> {
     ring_applied: &'a mut Option<NodeId>,
     /// Where the canvas drew nodes and pins this pass (the wire hover test).
     geometry: &'a mut PinGeometry,
+    /// Which `scene.resolve_entity` nodes resolve in the edit world.
+    resolve: &'a super::drop::ResolveCache,
+    /// Records each pin's center for the connect feedback.
+    pins: &'a crate::graph_kit::overlay::SharedPins,
     /// SpaceMouse View2D motion for this frame's canvas pass.
     spacemouse: Option<crate::spacemouse_panes::CanvasMotion>,
 }
@@ -719,6 +752,16 @@ impl PinGeometry {
         self.pointer = ui.ctx().pointer_hover_pos().map(|p| from_global * p);
     }
 
+    /// The node under the pointer, if any.
+    #[must_use]
+    pub fn node_at_pointer(&self) -> Option<NodeId> {
+        let pointer = self.pointer?;
+        self.nodes
+            .iter()
+            .find(|(_, r)| r.contains(pointer))
+            .map(|(id, _)| *id)
+    }
+
     /// The wire under the pointer: `(from, to)` of `wires`, nearest first, within
     /// [`WIRE_HOVER_DISTANCE`] (scaled with the zoom) of the path the wire takes: a run out of the
     /// out pin, a straight span, a run into the in pin. `None` while the pointer is over a node.
@@ -760,6 +803,85 @@ impl PinGeometry {
         }
         best.map(|(_, wire)| wire)
     }
+}
+
+/// The live connect feedback over the canvas just drawn and the pin modifiers (LOG-08, LOG-09):
+/// rings on the pins a dragged wire may land on and the reason a hovered pin refuses it; Alt +
+/// click on a pin breaks its wire; a Command drag that picked a wire up and was released off a
+/// pin removes it (on a pin the canvas's connect frees the old wire in the same step). Returns
+/// whether picked-up wires were released (the canvas then rebuilds from the document).
+fn wire_feedback(
+    ctx: &egui::Context,
+    doc: &LogicGraphDoc,
+    revision: u64,
+    snarl: &Snarl<NodeId>,
+    to_global: egui::emath::TSTransform,
+    state: &mut PanelState,
+    edits: &mut Vec<PanelEdit>,
+) -> bool {
+    use crate::graph_kit::connect_feedback::PointerRead;
+    use crate::graph_kit::overlay::PinKey;
+    let pins = crate::graph_kit::overlay::lock(&state.pins).pins();
+    let read = PointerRead::read(ctx);
+    let ids: BTreeMap<egui_snarl::NodeId, NodeId> =
+        snarl.nodes_pos_ids().map(|(sid, _, id)| (sid, *id)).collect();
+    let sids: BTreeMap<NodeId, egui_snarl::NodeId> = ids.iter().map(|(sid, id)| (*id, *sid)).collect();
+    let out_pin = |id: NodeId| {
+        sids.get(&id)
+            .map(|&node| PinKey::Out(OutPinId { node, output: 0 }))
+    };
+    let in_pin = |id: NodeId| sids.get(&id).map(|&node| PinKey::In(InPinId { node, input: 0 }));
+    let remotes = |pin: PinKey| -> Vec<PinKey> {
+        match pin {
+            PinKey::In(p) => ids.get(&p.node).and_then(|&b| doc.wire_into(b)).and_then(out_pin),
+            PinKey::Out(p) => ids
+                .get(&p.node)
+                .and_then(|b| doc.wires.get(b))
+                .and_then(|&b| in_pin(b)),
+        }
+        .into_iter()
+        .collect()
+    };
+    let verdict = |out: OutPinId, inp: InPinId| match (ids.get(&out.node), ids.get(&inp.node)) {
+        (Some(&a), Some(&b)) => super::wires::connect_verdict(doc, a, b),
+        _ => Ok(()),
+    };
+    state
+        .feedback
+        .update(&read, to_global, revision, &pins, remotes, verdict);
+    state.feedback.paint(ctx, to_global, &pins);
+    if let Some(pin) = state.feedback.take_break(&read, to_global, &pins) {
+        let (node, side) = match pin {
+            PinKey::In(p) => (ids.get(&p.node), super::watch::PinSide::In),
+            PinKey::Out(p) => (ids.get(&p.node), super::watch::PinSide::Out),
+        };
+        if let Some(&node) = node {
+            let ops = super::wires::break_ops(doc, node, side);
+            if !ops.is_empty() {
+                edits.push(PanelEdit::Ops("break wires".into(), None, ops));
+            }
+        }
+    }
+    let Some((yank, _)) = state.feedback.take_yank_release(&read, to_global, &pins) else {
+        return false;
+    };
+    let connected = edits
+        .iter()
+        .any(|e| matches!(e, PanelEdit::Ops(label, ..) if label == "connect"));
+    if !connected {
+        let ops: Vec<LogicOp> = yank
+            .wires()
+            .into_iter()
+            .filter_map(|(out, inp)| {
+                let (from, to) = (*ids.get(&out.node)?, *ids.get(&inp.node)?);
+                (doc.wires.get(&from) == Some(&to)).then_some(LogicOp::Disconnect { from, to })
+            })
+            .collect();
+        if !ops.is_empty() {
+            edits.push(PanelEdit::Ops("pick up wire".into(), None, ops));
+        }
+    }
+    true
 }
 
 /// The tooltip of the wire under the pointer while a graph is watched: what the wire carries (its
@@ -847,6 +969,13 @@ impl Viewer<'_> {
         let hits = |query: &str| palette_search(doc, tasks, query, Some(from));
         let label = |(group, label, _): &(&'static str, String, LogicOp)| format!("{group}: {label}");
         if let Some((_, _, op)) = list.show(ui, self.wire_search, hits, label) {
+            if let WireFrom::Output(id) = from
+                && let Some(index) = self.hint_index(id)
+            {
+                self.edits.push(PanelEdit::StarterAdd(index, op, [pos.x, pos.y]));
+                ui.close();
+                return;
+            }
             self.edits.push(PanelEdit::Ops(
                 "add and connect".into(),
                 None,
@@ -854,6 +983,13 @@ impl Viewer<'_> {
             ));
             ui.close();
         }
+    }
+
+    fn hint_index(&self, id: NodeId) -> Option<usize> {
+        super::starters::IDS
+            .iter()
+            .position(|hint| *hint == id)
+            .filter(|index| self.hints[*index])
     }
 
     fn kind(&self, id: NodeId) -> Option<&LogicNodeKind> {
@@ -907,6 +1043,12 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         _outputs: &[OutPin],
         snarl: &Snarl<NodeId>,
     ) -> egui::Frame {
+        if snarl
+            .get_node(node)
+            .is_some_and(|id| self.hint_index(*id).is_some())
+        {
+            return default.fill(self.hint_fill);
+        }
         // The keyboard focus ring of the Nodes list's focused row, on its canvas node.
         match snarl.get_node(node) {
             Some(id) if self.focused == Some(*id) => {
@@ -963,7 +1105,23 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         let Some(id) = snarl.get_node(node).copied() else {
             return;
         };
-        let title = self.title(&id);
+        let mut title = self.title(&id);
+        if let Some(index) = self.hint_index(id) {
+            ui.weak(super::starters::label(index));
+            if ui
+                .button(tr!("ed-logic-graph-editor-starter-use", "Use event"))
+                .clicked()
+                && self.fresh
+            {
+                self.edits.push(PanelEdit::Starter(index, None));
+            }
+            return;
+        }
+        let resolved = self.resolve.get(id);
+        if let Some(Some(name)) = resolved {
+            // An entity reference shows the entity's name (LOG-07).
+            title = name.to_string();
+        }
         // The gutter dot of a rule head: a rule breakpoint (filled), disabled (ring), none (dim).
         if let Some(LogicNodeKind::Event { rule, .. }) = self.kind(id) {
             let rule = rule.clone();
@@ -1007,6 +1165,15 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
             // Spoken as the error, in the theme's error color (graph_kit::badges).
             crate::graph_kit::badges::badge(ui, crate::graph_kit::badges::Severity::Error, err);
         }
+        if let Some(None) = resolved {
+            let guid = super::drop::resolve_guid(self.doc, id).unwrap_or_default();
+            let message = tr!(
+                "ed-logic-graph-editor-entity-unresolved",
+                "No entity with GUID { $guid } in the open scene; the action fails until one exists.",
+                guid = guid
+            );
+            crate::graph_kit::badges::badge(ui, crate::graph_kit::badges::Severity::Warning, &message);
+        }
     }
 
     fn current_transform(&mut self, to_global: &mut egui::emath::TSTransform, _snarl: &mut Snarl<NodeId>) {
@@ -1020,6 +1187,55 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         match self.kind(*node) {
             Some(LogicNodeKind::Event { .. }) | None => 0,
             Some(_) => 1,
+        }
+    }
+
+    fn has_body(&mut self, node: &NodeId) -> bool {
+        matches!(self.kind(*node),Some(LogicNodeKind::Action {set,..}) if !set.is_empty())
+    }
+
+    fn show_body(
+        &mut self,
+        node: egui_snarl::NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeId>,
+    ) {
+        let _span = tracing::trace_span!(target: "regia_editor", "logic_action_inputs").entered();
+        let Some(id) = snarl.get_node(node).copied() else {
+            return;
+        };
+        let Some(LogicNodeKind::Action { set, .. }) = self.kind(id) else {
+            return;
+        };
+        let keys: Vec<_> = set
+            .keys()
+            .take(regia_ai::logic::MAX_SET_ENTRIES)
+            .cloned()
+            .collect();
+        for key in keys {
+            ui.horizontal(|ui| {
+                let name = tr!(
+                    "ed-logic-graph-editor-promote-input",
+                    "Promote input { $name }",
+                    name = key
+                );
+                let input = ui.button(tr!(
+                    "ed-logic-graph-editor-data-input",
+                    "Input: { $name }",
+                    name = key
+                ));
+                input.context_menu(|ui| {
+                    if ui.button(&name).clicked() && self.fresh {
+                        self.edits.push(PanelEdit::PromoteInput(id, key.clone()));
+                        ui.close();
+                    }
+                });
+                if ui.button(name).clicked() && self.fresh {
+                    self.edits.push(PanelEdit::PromoteInput(id, key.clone()));
+                }
+            });
         }
     }
 
@@ -1039,10 +1255,15 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         self.pin_hover(label, id, super::watch::PinSide::In);
         let color = self.kind(id).map_or(egui::Color32::GRAY, kind_color);
         let info = PinInfo::circle().with_fill(color);
-        match self.doc.wire_into(id) {
+        let info = match self.doc.wire_into(id) {
             Some(from) => self.pulse_pin(info, from, id, color),
             None => info,
-        }
+        };
+        crate::graph_kit::overlay::RecordedPin::new(
+            info,
+            crate::graph_kit::overlay::PinKey::In(pin.id),
+            self.pins.clone(),
+        )
     }
 
     fn show_output(
@@ -1055,12 +1276,21 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         let label = ui.label(tr!("ed-logic-graph-editor-then", "then"));
         self.geometry.outputs.insert(id, label.rect.center().y);
         self.pin_hover(label, id, super::watch::PinSide::Out);
-        let color = self.kind(id).map_or(egui::Color32::GRAY, kind_color);
+        let color = if self.hint_index(id).is_some() {
+            self.hint_color
+        } else {
+            self.kind(id).map_or(egui::Color32::GRAY, kind_color)
+        };
         let info = PinInfo::triangle().with_fill(color);
-        match self.doc.wires.get(&id) {
+        let info = match self.doc.wires.get(&id) {
             Some(&to) => self.pulse_pin(info, id, to, color),
             None => info,
-        }
+        };
+        crate::graph_kit::overlay::RecordedPin::new(
+            info,
+            crate::graph_kit::overlay::PinKey::Out(pin.id),
+            self.pins.clone(),
+        )
     }
 
     fn connect(&mut self, from: &OutPin, to: &InPin, snarl: &mut Snarl<NodeId>) {
@@ -1070,6 +1300,10 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
             snarl.get_node(from.id.node).copied(),
             snarl.get_node(to.id.node).copied(),
         ) {
+            if let Some(index) = self.hint_index(a) {
+                self.edits.push(PanelEdit::Starter(index, Some(b)));
+                return;
+            }
             self.edits.push(PanelEdit::Ops(
                 "connect".into(),
                 None,
@@ -1166,8 +1400,8 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         }
     }
 
-    fn has_node_menu(&mut self, _node: &NodeId) -> bool {
-        true
+    fn has_node_menu(&mut self, node: &NodeId) -> bool {
+        self.hint_index(*node).is_none()
     }
 
     fn show_node_menu(
@@ -1296,6 +1530,42 @@ pub fn apply(world: &mut World, edits: Vec<PanelEdit>, _dragging: bool) {
                 if let Err(err) = super::edit(world, &label, merge, &ops) {
                     world.get_resource_or_insert_with(LogicEditor::default).toast =
                         format!("{label}: {} ({})", err.error.message, err.error.code);
+                }
+            }
+            PanelEdit::StarterAdd(index, op, at) => {
+                if let Err((code, message)) =
+                    super::starters::use_hint_with_node(world, index, None, Some((op, at)))
+                {
+                    world.resource_mut::<LogicEditor>().toast = format!("{message} ({code})");
+                }
+            }
+            PanelEdit::Starter(index, to) => {
+                if let Err((code, message)) = super::starters::use_hint(world, index, to) {
+                    world.resource_mut::<LogicEditor>().toast = format!("{message} ({code})");
+                }
+            }
+            PanelEdit::VariableNode(scope, name, write, at) => {
+                if let Err((code, message)) =
+                    crate::graph_kit::authoring::variable_node(world, scope, &name, write, at)
+                {
+                    world.resource_mut::<LogicEditor>().toast = format!("{message} ({code})");
+                }
+            }
+            PanelEdit::PromoteInput(node, input) => {
+                if let Err((code, message)) =
+                    crate::graph_kit::authoring::promote_input(world, node, &input, None)
+                {
+                    world.resource_mut::<LogicEditor>().toast = format!("{message} ({code})");
+                }
+            }
+            PanelEdit::Drop(source, node, at) => {
+                if let Err((code, message)) = super::drop::drop_onto(world, &source, node, at) {
+                    world.get_resource_or_insert_with(LogicEditor::default).toast = tr!(
+                        "ed-logic-graph-editor-drop-refused",
+                        "Drop refused: { $message } ({ $code })",
+                        message = message,
+                        code = code
+                    );
                 }
             }
             PanelEdit::Select(node) => {
@@ -1542,6 +1812,13 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
     let frame = ui.ctx().cumulative_frame_nr();
     let fresh = state.debug_frame != Some(frame);
     state.issues = Some((revision, issues.clone()));
+    // Entity references re-resolve on each edit and once a second (a renamed or deleted entity).
+    let now = ui.input(|input| input.time);
+    let force = (now - state.resolve_at).abs() >= 1.0;
+    if force {
+        state.resolve_at = now;
+    }
+    state.resolve.refresh(world, &editor.doc, revision, force);
     let owners = match &state.owners {
         Some((rev, owners)) if *rev == revision => owners.clone(),
         _ => {
@@ -1575,6 +1852,16 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
         edits.push(edit);
     }
     if editor.is_open() {
+        ui.horizontal(|ui| {
+            for index in 0..2 {
+                if super::starters::visible(&editor, index)
+                    && ui.button(super::starters::label(index)).clicked()
+                    && fresh
+                {
+                    edits.push(PanelEdit::Starter(index, None));
+                }
+            }
+        });
         clipboard = clip::toolbar(ui, editor.selected.is_some(), true, state.clipboard_at);
         let errors: BTreeMap<NodeId, String> = issues
             .iter()
@@ -1638,8 +1925,21 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
                     live_ui(ui, &editor, &mut state, &mut edits);
                 }
             });
+        let canvas_doc = match &state.canvas_doc {
+            Some((revision, hints, doc))
+                if *revision == editor.revision && *hints == editor.starter_hints =>
+            {
+                doc.clone()
+            }
+            _ => {
+                let _span = tracing::trace_span!(target:"regia_editor", "logic_canvas_hints").entered();
+                let doc = std::sync::Arc::new(super::starters::canvas_doc(&editor));
+                state.canvas_doc = Some((editor.revision, editor.starter_hints, doc.clone()));
+                doc
+            }
+        };
         if state.snarl_rev != Some(editor.revision) || state.snarl.is_none() {
-            state.snarl = Some(build_snarl(&editor.doc));
+            state.snarl = Some(build_snarl(&canvas_doc));
             state.snarl_rev = Some(editor.revision);
         }
         if let Some(mut snarl) = state.snarl.take() {
@@ -1662,47 +1962,103 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
                     .focused()
                     .and_then(|row| editor.doc.nodes.keys().nth(row).copied());
                 state.ring_applied = None;
-                let mut viewer = Viewer {
-                    doc: &editor.doc,
-                    tasks: &tasks,
-                    errors: &errors,
-                    live: editor.live.as_ref(),
-                    owners: &owners,
-                    selected: editor.selected,
-                    picked: &state.clipboard_selection,
-                    transform: Default::default(),
-                    edits: &mut edits,
-                    breakpoints: &bps,
-                    snapshot: editor.watches.snapshot.as_ref(),
-                    pulse: &editor.pulse,
-                    pulse_color: tokens.accents.active,
-                    fresh,
-                    wire_search: &mut wire_search,
-                    focused: state.ring,
-                    focus_color: crate::canvas_keys::focus_color(ui.ctx()),
-                    ring_applied: &mut state.ring_applied,
-                    geometry: &mut state.geometry,
-                    spacemouse: crate::spacemouse_panes::CanvasMotion::for_graph_canvas(
-                        ui,
-                        egui::Id::new("regia_editor.logic_canvas"),
-                    ),
+                // The viewer borrows `edits` and `state`. End that borrow before connect feedback.
+                let (response, to_global, widget) = {
+                    let mut viewer = Viewer {
+                        doc: &canvas_doc,
+                        tasks: &tasks,
+                        errors: &errors,
+                        live: editor.live.as_ref(),
+                        owners: &owners,
+                        selected: editor.selected,
+                        picked: &state.clipboard_selection,
+                        transform: Default::default(),
+                        edits: &mut edits,
+                        breakpoints: &bps,
+                        snapshot: editor.watches.snapshot.as_ref(),
+                        pulse: &editor.pulse,
+                        pulse_color: tokens.accents.active,
+                        hint_fill: tokens.shade,
+                        hint_color: tokens.muted,
+                        hints: [
+                            super::starters::visible(&editor, 0),
+                            super::starters::visible(&editor, 1),
+                        ],
+                        fresh,
+                        wire_search: &mut wire_search,
+                        focused: state.ring,
+                        focus_color: crate::canvas_keys::focus_color(ui.ctx()),
+                        ring_applied: &mut state.ring_applied,
+                        geometry: &mut state.geometry,
+                        resolve: &state.resolve,
+                        pins: &state.pins,
+                        spacemouse: crate::spacemouse_panes::CanvasMotion::for_graph_canvas(
+                            ui,
+                            egui::Id::new("regia_editor.logic_canvas"),
+                        ),
+                    };
+                    viewer.geometry.begin();
+                    crate::graph_kit::overlay::lock(&state.pins).clear();
+                    let style = SnarlStyle {
+                        collapsible: Some(false),
+                        ..SnarlStyle::new()
+                    };
+                    let salt = ("logic-canvas", editor.session, state.frame_epoch);
+                    let name = tr!(
+                        "ed-logic-graph-editor-clipboard-logic-canvas",
+                        "Logic graph canvas, { $count } nodes",
+                        count = editor.doc.nodes.len()
+                    );
+                    let widget = SnarlWidget::new().id_salt(salt).style(style);
+                    let response =
+                        crate::graph_kit::canvas::show(ui, &widget, &mut snarl, &mut viewer, framed, &name);
+                    let to_global = viewer.transform;
+                    if fresh
+                        && egui::DragAndDrop::has_payload_of_type::<VariableDrag>(ui.ctx())
+                        && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
+                    {
+                        let local = to_global.inverse() * pointer;
+                        if !viewer.geometry.nodes.values().any(|r| r.contains(local))
+                            && let Some(payload) = response.dnd_release_payload::<VariableDrag>()
+                        {
+                            viewer.edits.push(PanelEdit::VariableNode(
+                                payload.scope,
+                                payload.name.clone(),
+                                ui.input(|i| i.modifiers.shift),
+                                [local.x, local.y],
+                            ));
+                        }
+                    }
+                    (response, to_global, widget)
                 };
-                viewer.geometry.begin();
-                let style = SnarlStyle {
-                    collapsible: Some(false),
-                    ..SnarlStyle::new()
-                };
-                let salt = ("logic-canvas", editor.session, state.frame_epoch);
-                let name = tr!(
-                    "ed-logic-graph-editor-clipboard-logic-canvas",
-                    "Logic graph canvas, { $count } nodes",
-                    count = editor.doc.nodes.len()
-                );
-                let widget = SnarlWidget::new().id_salt(salt).style(style);
-                let response =
-                    crate::graph_kit::canvas::show(ui, &widget, &mut snarl, &mut viewer, framed, &name);
-                if let Some(at) = clip::cursor(&response, viewer.transform) {
+                if wire_feedback(
+                    ui.ctx(),
+                    &editor.doc,
+                    editor.revision,
+                    &snarl,
+                    to_global,
+                    &mut state,
+                    &mut edits,
+                ) {
+                    // The canvas dropped picked-up wires itself: rebuild it from the document.
+                    state.snarl_rev = None;
+                }
+                if let Some(at) = clip::cursor(&response, to_global) {
                     state.clipboard_at = at;
+                }
+                // An Outliner entity or a Content Browser asset released on the canvas (LOG-07).
+                if let Some(payload) = response.dnd_release_payload::<crate::dnd::EntityDrag>() {
+                    edits.push(PanelEdit::Drop(
+                        super::drop::DropSource::Entity(payload.entity),
+                        None,
+                        state.clipboard_at,
+                    ));
+                } else if let Some(payload) = response.dnd_release_payload::<crate::dnd::ContentDrag>() {
+                    edits.push(PanelEdit::Drop(
+                        super::drop::DropSource::Asset(payload.path.clone()),
+                        state.geometry.node_at_pointer(),
+                        state.clipboard_at,
+                    ));
                 }
                 if framed.is_none()
                     && let Some(nodes) =
@@ -1750,6 +2106,10 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
                 | PanelEdit::OpenUsage(_)
                 | PanelEdit::RescanBindings
                 | PanelEdit::NewHandler(..)
+                | PanelEdit::Starter(..)
+                | PanelEdit::StarterAdd(..)
+                | PanelEdit::VariableNode(..)
+                | PanelEdit::PromoteInput(..)
         )
     });
     if !fresh {
@@ -1767,6 +2127,10 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::A
                     | PanelEdit::OpenUsage(_)
                     | PanelEdit::RescanBindings
                     | PanelEdit::NewHandler(..)
+                    | PanelEdit::Starter(..)
+                    | PanelEdit::StarterAdd(..)
+                    | PanelEdit::VariableNode(..)
+                    | PanelEdit::PromoteInput(..)
             )
         });
     } else if debug_edit {
@@ -1928,10 +2292,10 @@ fn toolbar(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edit
                 ui.close();
             }
         });
-        let path = editor
-            .path
-            .as_ref()
-            .map_or_else(|| "(unsaved graph)".to_string(), |p| p.display().to_string());
+        let path = editor.path.as_ref().map_or_else(
+            || tr!("ed-logic-graph-editor-unsaved-graph", "(unsaved graph)"),
+            |p| p.display().to_string(),
+        );
         ui.strong(path);
         if editor.dirty() && editor.is_open() {
             ui.weak(tr!("ed-logic-graph-editor-unsaved", "● unsaved"));
@@ -2278,6 +2642,16 @@ fn inspector_ui(
             for (key, binding) in set {
                 ui.horizontal(|ui| {
                     ui.label(key);
+                    if ui
+                        .button(tr!(
+                            "ed-logic-graph-editor-promote-input",
+                            "Promote input { $name }",
+                            name = key
+                        ))
+                        .clicked()
+                    {
+                        edits.push(PanelEdit::PromoteInput(id, key.clone()));
+                    }
                     let kind = params
                         .iter()
                         .find(|p| p.name == key)
@@ -2769,190 +3143,279 @@ fn literal_text(value: &Literal) -> String {
 /// untyped entity keys the graph uses (rename), then fields to declare a local, a board, an entity
 /// variable or a world variable. Each change is one undo step.
 fn variables_ui(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edits: &mut Vec<PanelEdit>) {
-    egui::ScrollArea::vertical()
+    let _span = tracing::trace_span!(target: "regia_editor", "logic_variable_list").entered();
+    let rows = match &state.variable_rows {
+        Some((revision, rows)) if *revision == editor.revision => rows.clone(),
+        _ => {
+            let _span = tracing::trace_span!(target:"regia_editor", "logic_variable_rows").entered();
+            let rows = std::sync::Arc::new(super::variables::rows(&editor.doc));
+            state.variable_rows = Some((editor.revision, rows.clone()));
+            rows
+        }
+    };
+    state.variable_row = state.variable_row.min(rows.len().saturating_sub(1));
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                state.variable_row > 0,
+                egui::Button::new(tr!(
+                    "ed-logic-graph-editor-variable-previous",
+                    "Previous variable"
+                )),
+            )
+            .clicked()
+        {
+            state.variable_row -= 1;
+            state.variable_focus = Some(state.variable_row);
+        }
+        if ui
+            .add_enabled(
+                state.variable_row + 1 < rows.len(),
+                egui::Button::new(tr!("ed-logic-graph-editor-variable-next", "Next variable")),
+            )
+            .clicked()
+        {
+            state.variable_row += 1;
+            state.variable_focus = Some(state.variable_row);
+        }
+    });
+    let row_height = ui.spacing().interact_size.y;
+    let creation_height = 4.0 * row_height + 6.0 * ui.spacing().item_spacing.y;
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("logic-variables")
-        .show(ui, |ui| {
-            egui::Grid::new("logic-variables-grid")
-                .striped(true)
-                .show(ui, |ui| {
-                    for row in super::variables::rows(&editor.doc) {
-                        let scope = row.scope;
-                        ui.weak(scope.name());
-                        let key = format!("{}:{}", scope.name(), row.name);
-                        if let Some(to) = var_field(
-                            ui,
-                            state,
-                            &format!("name:{key}"),
-                            &row.name,
-                            &format!("Rename {} variable {}", scope.name(), row.name),
-                        ) && to != row.name
-                        {
-                            edits.push(PanelEdit::Variable(VariableEdit::Rename {
-                                scope,
-                                from: row.name.clone(),
-                                to,
-                            }));
-                        }
-                        match &row.default {
-                            Some(default) => {
-                                let current = VarType::of(default);
-                                let combo = egui::ComboBox::from_id_salt(("logic-var-type", &key))
-                                    .selected_text(current.name())
-                                    .show_ui(ui, |ui| {
-                                        for ty in VarType::ALL {
-                                            if ui.selectable_label(ty == current, ty.name()).clicked()
-                                                && ty != current
-                                            {
-                                                edits.push(PanelEdit::Variable(VariableEdit::Set {
-                                                    scope,
-                                                    name: row.name.clone(),
-                                                    ty: Some(ty),
-                                                    default: None,
-                                                }));
-                                            }
-                                        }
-                                    });
-                                crate::a11y_audit::name(
-                                    combo.response,
-                                    egui::WidgetType::ComboBox,
-                                    &tr!(
-                                        "ed-logic-graph-editor-type-of",
-                                        "Type of { $name }",
-                                        name = row.name
-                                    ),
-                                );
-                                if let Some(text) = var_field(
-                                    ui,
-                                    state,
-                                    &format!("default:{key}"),
-                                    &literal_text(default),
-                                    &format!("Default of {}", row.name),
-                                ) {
-                                    let value = current.convert(&Literal::String(text));
-                                    edits.push(PanelEdit::Variable(VariableEdit::Set {
-                                        scope,
-                                        name: row.name.clone(),
-                                        ty: Some(current),
-                                        default: Some(value),
-                                    }));
-                                }
-                            }
-                            None => {
-                                ui.weak(match scope {
-                                    VarScope::World => "board",
-                                    _ => "entity key",
-                                });
-                                ui.label("");
-                            }
-                        }
-                        ui.weak(tr!(
-                            "ed-logic-graph-editor-uses",
-                            "{ $uses } uses",
-                            uses = row.uses
-                        ));
-                        // A used entity key has nothing to remove; a declared one (v2) does.
-                        if (scope != VarScope::Entity || row.default.is_some())
-                            && crate::a11y_audit::glyph_button(
-                                ui,
-                                "✕",
-                                &tr!(
-                                    "ed-logic-graph-editor-remove-variable",
-                                    "Remove { $name } variable { $name2 }",
-                                    name = scope.name(),
-                                    name2 = row.name
-                                ),
-                            )
-                            .clicked()
-                        {
-                            edits.push(PanelEdit::Variable(VariableEdit::Remove {
+        .max_height((ui.available_height() - creation_height).max(row_height));
+    if let Some(row) = state.variable_focus {
+        area = area.vertical_scroll_offset(row as f32 * (row_height + ui.spacing().item_spacing.y));
+    }
+    area.show_rows(ui, ui.spacing().interact_size.y, rows.len(), |ui, range| {
+        egui::Grid::new("logic-variables-grid")
+            .striped(true)
+            .show(ui, |ui| {
+                for (offset, row) in rows[range.clone()].iter().enumerate() {
+                    let index = range.start + offset;
+                    let scope = row.scope;
+                    if scope != VarScope::World || row.name.contains('/') {
+                        let label = tr!(
+                            "ed-logic-graph-editor-variable-read",
+                            "Read { $name }",
+                            name = row.name
+                        );
+                        let source = ui.dnd_drag_source(
+                            egui::Id::new(("logic-variable-drag", scope.name(), &row.name)),
+                            VariableDrag {
                                 scope,
                                 name: row.name.clone(),
-                            }));
+                            },
+                            |ui| ui.button(label),
+                        );
+                        if state.variable_focus == Some(index) {
+                            source.inner.request_focus();
+                            state.variable_focus = None;
                         }
-                        ui.end_row();
+                        if source.inner.clicked() {
+                            state.variable_row = index;
+                            edits.push(PanelEdit::VariableNode(
+                                scope,
+                                row.name.clone(),
+                                false,
+                                state.clipboard_at,
+                            ));
+                        }
+                        if ui
+                            .button(tr!(
+                                "ed-logic-graph-editor-variable-write",
+                                "Write { $name }",
+                                name = row.name
+                            ))
+                            .clicked()
+                        {
+                            edits.push(PanelEdit::VariableNode(
+                                scope,
+                                row.name.clone(),
+                                true,
+                                state.clipboard_at,
+                            ));
+                        }
+                    } else {
+                        ui.label("");
+                        ui.label("");
                     }
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                let ty = state.new_local_type.unwrap_or(VarType::Int);
-                if let Some(name) = var_field(ui, state, "new_local", "", "New local name")
-                    && !name.is_empty()
-                {
-                    edits.push(PanelEdit::Variable(VariableEdit::Set {
-                        scope: VarScope::Local,
-                        name,
-                        ty: Some(ty),
-                        default: None,
-                    }));
-                }
-                let combo = egui::ComboBox::from_id_salt("logic-new-local-type")
-                    .selected_text(ty.name())
-                    .show_ui(ui, |ui| {
-                        for t in VarType::ALL {
-                            if ui.selectable_label(t == ty, t.name()).clicked() {
-                                state.new_local_type = Some(t);
+                    ui.weak(scope.name());
+                    let key = format!("{}:{}", scope.name(), row.name);
+                    if let Some(to) = var_field(
+                        ui,
+                        state,
+                        &format!("name:{key}"),
+                        &row.name,
+                        &format!("Rename {} variable {}", scope.name(), row.name),
+                    ) && to != row.name
+                    {
+                        edits.push(PanelEdit::Variable(VariableEdit::Rename {
+                            scope,
+                            from: row.name.clone(),
+                            to,
+                        }));
+                    }
+                    match &row.default {
+                        Some(default) => {
+                            let current = VarType::of(default);
+                            let combo = egui::ComboBox::from_id_salt(("logic-var-type", &key))
+                                .selected_text(current.name())
+                                .show_ui(ui, |ui| {
+                                    for ty in VarType::ALL {
+                                        if ui.selectable_label(ty == current, ty.name()).clicked()
+                                            && ty != current
+                                        {
+                                            edits.push(PanelEdit::Variable(VariableEdit::Set {
+                                                scope,
+                                                name: row.name.clone(),
+                                                ty: Some(ty),
+                                                default: None,
+                                            }));
+                                        }
+                                    }
+                                });
+                            crate::a11y_audit::name(
+                                combo.response,
+                                egui::WidgetType::ComboBox,
+                                &tr!(
+                                    "ed-logic-graph-editor-type-of",
+                                    "Type of { $name }",
+                                    name = row.name
+                                ),
+                            );
+                            if let Some(text) = var_field(
+                                ui,
+                                state,
+                                &format!("default:{key}"),
+                                &literal_text(default),
+                                &format!("Default of {}", row.name),
+                            ) {
+                                let value = current.convert(&Literal::String(text));
+                                edits.push(PanelEdit::Variable(VariableEdit::Set {
+                                    scope,
+                                    name: row.name.clone(),
+                                    ty: Some(current),
+                                    default: Some(value),
+                                }));
                             }
                         }
-                    });
-                crate::a11y_audit::name(
-                    combo.response,
-                    egui::WidgetType::ComboBox,
-                    &tr!("ed-logic-graph-editor-new-local-type", "New local type"),
-                );
-                ui.weak(tr!("ed-logic-graph-editor-local", "local"));
-            });
-            ui.horizontal(|ui| {
-                if let Some(name) = var_field(ui, state, "new_board", "", "New world board name")
-                    && !name.is_empty()
-                {
-                    edits.push(PanelEdit::Variable(VariableEdit::Set {
-                        scope: VarScope::World,
-                        name,
-                        ty: None,
-                        default: None,
-                    }));
+                        None => {
+                            ui.weak(match scope {
+                                VarScope::World => "board",
+                                _ => "entity key",
+                            });
+                            ui.label("");
+                        }
+                    }
+                    ui.weak(tr!(
+                        "ed-logic-graph-editor-uses",
+                        "{ $uses } uses",
+                        uses = row.uses
+                    ));
+                    // A used entity key has nothing to remove; a declared one (v2) does.
+                    if (scope != VarScope::Entity || row.default.is_some())
+                        && crate::a11y_audit::glyph_button(
+                            ui,
+                            "✕",
+                            &tr!(
+                                "ed-logic-graph-editor-remove-variable",
+                                "Remove { $name } variable { $name2 }",
+                                name = scope.name(),
+                                name2 = row.name
+                            ),
+                        )
+                        .clicked()
+                    {
+                        edits.push(PanelEdit::Variable(VariableEdit::Remove {
+                            scope,
+                            name: row.name.clone(),
+                        }));
+                    }
+                    ui.end_row();
                 }
-                ui.weak(tr!("ed-logic-graph-editor-world-board", "world board"));
             });
-            // `.logic.ron` v2 (ADR-8900): typed entity and world variables, with the type the
-            // local type menu shows.
-            ui.horizontal(|ui| {
-                let ty = state.new_local_type.unwrap_or(VarType::Int);
-                if let Some(name) = var_field(ui, state, "new_entity_var", "", "New entity variable name")
-                    && !name.is_empty()
-                {
-                    edits.push(PanelEdit::Variable(VariableEdit::Set {
-                        scope: VarScope::Entity,
-                        name,
-                        ty: Some(ty),
-                        default: None,
-                    }));
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        let ty = state.new_local_type.unwrap_or(VarType::Int);
+        if let Some(name) = var_field(ui, state, "new_local", "", "New local name")
+            && !name.is_empty()
+        {
+            edits.push(PanelEdit::Variable(VariableEdit::Set {
+                scope: VarScope::Local,
+                name,
+                ty: Some(ty),
+                default: None,
+            }));
+        }
+        let combo = egui::ComboBox::from_id_salt("logic-new-local-type")
+            .selected_text(ty.name())
+            .show_ui(ui, |ui| {
+                for t in VarType::ALL {
+                    if ui.selectable_label(t == ty, t.name()).clicked() {
+                        state.new_local_type = Some(t);
+                    }
                 }
-                ui.weak(tr!(
-                    "ed-logic-graph-editor-entity-variable",
-                    "entity variable ({ $name })",
-                    name = ty.name()
-                ));
             });
-            ui.horizontal(|ui| {
-                let ty = state.new_local_type.unwrap_or(VarType::Int);
-                if let Some(name) = var_field(ui, state, "new_world_var", "", "New world variable, board/key")
-                    && !name.is_empty()
-                {
-                    edits.push(PanelEdit::Variable(VariableEdit::Set {
-                        scope: VarScope::World,
-                        name,
-                        ty: Some(ty),
-                        default: None,
-                    }));
-                }
-                ui.weak(tr!(
-                    "ed-logic-graph-editor-world-variable-board-key",
-                    "world variable board/key ({ $name })",
-                    name = ty.name()
-                ));
-            });
-        });
+        crate::a11y_audit::name(
+            combo.response,
+            egui::WidgetType::ComboBox,
+            &tr!("ed-logic-graph-editor-new-local-type", "New local type"),
+        );
+        ui.weak(tr!("ed-logic-graph-editor-local", "local"));
+    });
+    ui.horizontal(|ui| {
+        if let Some(name) = var_field(ui, state, "new_board", "", "New world board name")
+            && !name.is_empty()
+        {
+            edits.push(PanelEdit::Variable(VariableEdit::Set {
+                scope: VarScope::World,
+                name,
+                ty: None,
+                default: None,
+            }));
+        }
+        ui.weak(tr!("ed-logic-graph-editor-world-board", "world board"));
+    });
+    // `.logic.ron` v2 (ADR-8900): typed entity and world variables, with the type the
+    // local type menu shows.
+    ui.horizontal(|ui| {
+        let ty = state.new_local_type.unwrap_or(VarType::Int);
+        if let Some(name) = var_field(ui, state, "new_entity_var", "", "New entity variable name")
+            && !name.is_empty()
+        {
+            edits.push(PanelEdit::Variable(VariableEdit::Set {
+                scope: VarScope::Entity,
+                name,
+                ty: Some(ty),
+                default: None,
+            }));
+        }
+        ui.weak(tr!(
+            "ed-logic-graph-editor-entity-variable",
+            "entity variable ({ $name })",
+            name = ty.name()
+        ));
+    });
+    ui.horizontal(|ui| {
+        let ty = state.new_local_type.unwrap_or(VarType::Int);
+        if let Some(name) = var_field(ui, state, "new_world_var", "", "New world variable, board/key")
+            && !name.is_empty()
+        {
+            edits.push(PanelEdit::Variable(VariableEdit::Set {
+                scope: VarScope::World,
+                name,
+                ty: Some(ty),
+                default: None,
+            }));
+        }
+        ui.weak(tr!(
+            "ed-logic-graph-editor-world-variable-board-key",
+            "world variable board/key ({ $name })",
+            name = ty.name()
+        ));
+    });
 }
 
 /// The Watch list: pinned variables and condition results with their values at the snapshot, the
@@ -3028,4 +3491,279 @@ fn watch_ui(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edi
             ui.end_row();
         }
     });
+}
+
+#[derive(Clone)]
+struct VariableDrag {
+    scope: VarScope,
+    name: String,
+}
+
+#[cfg(test)]
+mod authoring_tests {
+    use super::*;
+    use crate::canvas_keys::test_input::raw;
+    use crate::command::{UndoStack, undo_world};
+
+    fn frame(
+        ctx: &egui::Context,
+        world: &mut World,
+        mut events: Vec<egui::Event>,
+        shift: bool,
+    ) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let modifiers = egui::Modifiers {
+            shift,
+            ..egui::Modifiers::NONE
+        };
+        for event in &mut events {
+            if let egui::Event::PointerButton { modifiers: held, .. } = event {
+                *held = modifiers;
+            }
+        }
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        let input = raw([1800.0, 1100.0], events);
+        let mut out = ctx.run_ui(input, |ui| logic_graph_panel(ui, world));
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accessibility enabled")
+    }
+
+    fn button(update: &egui::accesskit::TreeUpdate, name: &str) -> egui::Pos2 {
+        let bounds = update
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.role() == egui::accesskit::Role::Button && n.label() == Some(name))
+                    .then(|| n.bounds())
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("no button {name}"));
+        egui::pos2(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        )
+    }
+
+    #[test]
+    fn log12_variables_drag_from_list_to_empty_canvas_reads_or_writes() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let mut editor = LogicEditor::default();
+        editor.new_graph(None);
+        editor.ui.show_tab(BottomTab::Variables);
+        world.insert_resource(editor);
+        super::super::variables::apply(
+            &mut world,
+            &VariableEdit::Set {
+                scope: VarScope::Local,
+                name: "count".into(),
+                ty: Some(VarType::Int),
+                default: Some(Literal::Int(9)),
+            },
+        )
+        .expect("declare");
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut world, vec![], false);
+        for write in [false, true] {
+            let update = frame(&ctx, &mut world, vec![], false);
+            let from = button(&update, "Read count");
+            let geometry = &world.resource::<LogicEditor>().ui.geometry;
+            let transform = geometry.layer.expect("canvas layer").1;
+            let to = [
+                egui::pos2(950.0, 250.0),
+                egui::pos2(950.0, 500.0),
+                egui::pos2(1250.0, 400.0),
+            ]
+            .into_iter()
+            .find(|p| {
+                !geometry
+                    .nodes
+                    .values()
+                    .any(|r| r.expand(20.0).contains(transform * *p))
+            })
+            .expect("empty canvas point");
+            let expected = transform * to;
+            let depth = world.resource::<UndoStack>().undo_depth();
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&ctx, &mut world, vec![egui::Event::PointerMoved(from)], false);
+            frame(&ctx, &mut world, vec![pointer(from, true)], false);
+            frame(
+                &ctx,
+                &mut world,
+                vec![egui::Event::PointerMoved(from + egui::vec2(20.0, 0.0))],
+                false,
+            );
+            assert!(
+                egui::DragAndDrop::has_payload_of_type::<VariableDrag>(&ctx),
+                "variable drag payload"
+            );
+            frame(&ctx, &mut world, vec![egui::Event::PointerMoved(to)], write);
+            frame(&ctx, &mut world, vec![pointer(to, false)], write);
+            let e = world.resource::<LogicEditor>();
+            assert_eq!(e.doc.nodes.len(), 1, "drop makes one node: {}", e.toast);
+            let node = e.doc.nodes.values().next().expect("placed");
+            assert!((node.pos[0] - expected.x).abs() < 0.01 && (node.pos[1] - expected.y).abs() < 0.01);
+            if write {
+                assert!(
+                    matches!(&node.kind,LogicNodeKind::Action {task,set} if task=="logic::SetBlackboard" && set["value"]==Binding::Literal(Literal::Int(9)))
+                );
+            } else {
+                assert_eq!(
+                    node.kind,
+                    LogicNodeKind::Condition {
+                        condition: Condition::Has("local/count".into())
+                    }
+                );
+            }
+            assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+            assert!(undo_world(&mut world));
+            assert!(world.resource::<LogicEditor>().doc.nodes.is_empty());
+        }
+    }
+
+    #[test]
+    fn log13_hint_canvas_and_palette_connection_share_one_undo_command() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let mut editor = LogicEditor::default();
+        editor.new_graph(None);
+        world.insert_resource(editor);
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut world, vec![], false);
+        assert_eq!(
+            world.resource::<LogicEditor>().ui.geometry.nodes.len(),
+            2,
+            "both hints are drawn"
+        );
+        assert!(
+            world.resource::<LogicEditor>().doc.nodes.is_empty(),
+            "drawing hints does not edit"
+        );
+        let op = LogicOp::AddAction {
+            task: "logic::SetBlackboard".into(),
+            set: BTreeMap::new(),
+            id: None,
+            at: None,
+        };
+        apply(
+            &mut world,
+            vec![PanelEdit::StarterAdd(1, op, [240.0, 160.0])],
+            false,
+        );
+        let e = world.resource::<LogicEditor>();
+        assert_eq!(e.doc.nodes.len(), 2);
+        assert_eq!(e.doc.wires.len(), 1);
+        assert_eq!(
+            e.doc.to_def().rules[0].event,
+            LogicEvent::Timer {
+                every_ticks: 1,
+                jitter_ticks: 0
+            }
+        );
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        assert!(undo_world(&mut world));
+        assert!(world.resource::<LogicEditor>().doc.nodes.is_empty());
+        frame(&ctx, &mut world, vec![], false);
+        assert_eq!(
+            world.resource::<LogicEditor>().ui.geometry.nodes.len(),
+            2,
+            "undo restores the hints"
+        );
+    }
+
+    #[test]
+    fn log12_keyboard_navigation_reaches_virtualized_variable_rows() {
+        use crate::canvas_keys::test_input::{focused_name, frame as keys_frame, key, tab_to};
+        fn list(ui: &mut egui::Ui, world: &mut World) {
+            let mut editor = world.remove_resource::<LogicEditor>().expect("editor");
+            let mut state = std::mem::take(&mut editor.ui);
+            let mut edits = Vec::new();
+            variables_ui(ui, &editor, &mut state, &mut edits);
+            editor.ui = state;
+            world.insert_resource(editor);
+            apply(world, edits, false);
+        }
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let mut editor = LogicEditor::default();
+        editor.new_graph(None);
+        editor.doc.locals = (0..32)
+            .map(|i| regia_ai::logic::LocalDef {
+                name: format!("v{i:02}"),
+                default: Literal::Int(i),
+            })
+            .collect();
+        world.insert_resource(editor);
+        let ctx = egui::Context::default();
+        let size = [900.0, 280.0];
+        keys_frame(&ctx, size, vec![], |ui| list(ui, &mut world));
+        for index in 1..32 {
+            tab_to(&ctx, size, "Next variable", true, 80, |ui| list(ui, &mut world));
+            keys_frame(
+                &ctx,
+                size,
+                vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                |ui| list(ui, &mut world),
+            );
+            let tree = keys_frame(&ctx, size, vec![], |ui| list(ui, &mut world));
+            assert_eq!(focused_name(&tree), Some(format!("Read v{index:02}")));
+        }
+        keys_frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            |ui| list(ui, &mut world),
+        );
+        let e = world.resource::<LogicEditor>();
+        assert_eq!(e.doc.nodes.len(), 1);
+        assert_eq!(
+            e.doc.nodes.values().next().expect("read").kind,
+            LogicNodeKind::Condition {
+                condition: Condition::Has("local/v31".into())
+            }
+        );
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    }
+
+    #[test]
+    fn log13_authored_high_ids_are_not_rendered_as_hints() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let mut editor = LogicEditor::default();
+        editor.new_graph(None);
+        world.insert_resource(editor);
+        super::super::edit(
+            &mut world,
+            "fixture",
+            None,
+            &[LogicOp::AddCondition {
+                condition: Condition::Always,
+                id: Some(NodeId::MAX),
+                at: Some([240.0, 0.0]),
+            }],
+        )
+        .expect("authored high id");
+        let ctx = egui::Context::default();
+        let tree = frame(&ctx, &mut world, vec![], false);
+        let labels = crate::canvas_keys::test_input::labels_of(&tree, egui::accesskit::Role::Button);
+        assert_eq!(
+            labels.iter().filter(|name| name.as_str() == "Use event").count(),
+            1,
+            "{labels:?}"
+        );
+        assert!(
+            world
+                .resource::<LogicEditor>()
+                .doc
+                .nodes
+                .contains_key(&NodeId::MAX)
+        );
+    }
 }

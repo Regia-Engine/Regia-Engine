@@ -7,7 +7,7 @@
             preset: "MobileLow",
             width: 160,
             height: 90,
-            warm: (frames: 4, render_passes: 52, compute_passes: 4, dispatches: 4, workgroups: 112, indirect_dispatches: 0, draws: 76, indirect_draws: 0, triangles: 340, instances: 76, pipeline_sets: 68, bind_group_sets: 108, submits: 4, pipelines_created: 18, bind_groups_created: 24, buffers_created: 26, buffer_bytes: 5981368, textures_created: 8, texture_bytes: 622160, upload_bytes: 115200, heap_allocations: Some(2120995)),
+            warm: (frames: 4, render_passes: 52, compute_passes: 4, dispatches: 4, workgroups: 112, indirect_dispatches: 0, draws: 76, indirect_draws: 0, triangles: 340, instances: 76, pipeline_sets: 68, bind_group_sets: 108, submits: 4, pipelines_created: 18, bind_groups_created: 24, buffers_created: 29, buffer_bytes: 5981368, textures_created: 8, texture_bytes: 622160, upload_bytes: 115200, heap_allocations: Some(2120995)),
             steady: (frames: 2, render_passes: 26, compute_passes: 2, dispatches: 2, workgroups: 56, indirect_dispatches: 0, draws: 38, indirect_draws: 0, triangles: 170, instances: 38, pipeline_sets: 34, bind_group_sets: 54, submits: 2, pipelines_created: 0, bind_groups_created: 0, buffers_created: 0, buffer_bytes: 0, textures_created: 0, texture_bytes: 0, upload_bytes: 0, heap_allocations: Some(740)),
         ),
         (
@@ -15,7 +15,7 @@
             preset: "MobileHigh",
             width: 160,
             height: 90,
-            warm: (frames: 4, render_passes: 64, compute_passes: 4, dispatches: 4, workgroups: 180, indirect_dispatches: 0, draws: 96, indirect_draws: 0, triangles: 448, instances: 96, pipeline_sets: 84, bind_group_sets: 132, submits: 4, pipelines_created: 19, bind_groups_created: 28, buffers_created: 28, buffer_bytes: 6202664, textures_created: 8, texture_bytes: 635824, upload_bytes: 115200, heap_allocations: Some(1720894)),
+            warm: (frames: 4, render_passes: 64, compute_passes: 4, dispatches: 4, workgroups: 180, indirect_dispatches: 0, draws: 96, indirect_draws: 0, triangles: 448, instances: 96, pipeline_sets: 84, bind_group_sets: 132, submits: 4, pipelines_created: 19, bind_groups_created: 28, buffers_created: 31, buffer_bytes: 6202664, textures_created: 8, texture_bytes: 635824, upload_bytes: 115200, heap_allocations: Some(1720894)),
             steady: (frames: 2, render_passes: 32, compute_passes: 2, dispatches: 2, workgroups: 90, indirect_dispatches: 0, draws: 48, indirect_draws: 0, triangles: 224, instances: 48, pipeline_sets: 42, bind_group_sets: 66, submits: 2, pipelines_created: 0, bind_groups_created: 0, buffers_created: 0, buffer_bytes: 0, textures_created: 0, texture_bytes: 0, upload_bytes: 0, heap_allocations: Some(838)),
         ),
         (
@@ -103,7 +103,7 @@
             preset: "MobileLow",
             width: 160,
             height: 90,
-            warm: (frames: 4, render_passes: 52, compute_passes: 4, dispatches: 4, workgroups: 112, indirect_dispatches: 0, draws: 64, indirect_draws: 0, triangles: 393268, instances: 64, pipeline_sets: 68, bind_group_sets: 88, submits: 4, pipelines_created: 16, bind_groups_created: 22, buffers_created: 25, buffer_bytes: 5981288, textures_created: 8, texture_bytes: 622160, upload_bytes: 2100704, heap_allocations: Some(1666877)),
+            warm: (frames: 4, render_passes: 52, compute_passes: 4, dispatches: 4, workgroups: 112, indirect_dispatches: 0, draws: 64, indirect_draws: 0, triangles: 393268, instances: 64, pipeline_sets: 68, bind_group_sets: 88, submits: 4, pipelines_created: 16, bind_groups_created: 22, buffers_created: 28, buffer_bytes: 5981288, textures_created: 8, texture_bytes: 622160, upload_bytes: 2100704, heap_allocations: Some(1666877)),
             steady: (frames: 2, render_passes: 26, compute_passes: 2, dispatches: 2, workgroups: 56, indirect_dispatches: 0, draws: 32, indirect_draws: 0, triangles: 196634, instances: 32, pipeline_sets: 34, bind_group_sets: 44, submits: 2, pipelines_created: 0, bind_groups_created: 0, buffers_created: 0, buffer_bytes: 0, textures_created: 0, texture_bytes: 0, upload_bytes: 0, heap_allocations: Some(740)),
         ),
         (
@@ -111,7 +111,7 @@
             preset: "MobileHigh",
             width: 160,
             height: 90,
-            warm: (frames: 4, render_passes: 64, compute_passes: 4, dispatches: 4, workgroups: 180, indirect_dispatches: 0, draws: 80, indirect_draws: 0, triangles: 524352, instances: 80, pipeline_sets: 84, bind_group_sets: 108, submits: 4, pipelines_created: 19, bind_groups_created: 26, buffers_created: 27, buffer_bytes: 6202584, textures_created: 8, texture_bytes: 635824, upload_bytes: 2100704, heap_allocations: Some(1720788)),
+            warm: (frames: 4, render_passes: 64, compute_passes: 4, dispatches: 4, workgroups: 180, indirect_dispatches: 0, draws: 80, indirect_draws: 0, triangles: 524352, instances: 80, pipeline_sets: 84, bind_group_sets: 108, submits: 4, pipelines_created: 19, bind_groups_created: 26, buffers_created: 30, buffer_bytes: 6202584, textures_created: 8, texture_bytes: 635824, upload_bytes: 2100704, heap_allocations: Some(1720788)),
             steady: (frames: 2, render_passes: 32, compute_passes: 2, dispatches: 2, workgroups: 90, indirect_dispatches: 0, draws: 40, indirect_draws: 0, triangles: 262176, instances: 40, pipeline_sets: 42, bind_group_sets: 54, submits: 2, pipelines_created: 0, bind_groups_created: 0, buffers_created: 0, buffer_bytes: 0, textures_created: 0, texture_bytes: 0, upload_bytes: 0, heap_allocations: Some(838)),
         ),
         (
@@ -151,7 +151,7 @@
             preset: "MobileLow",
             width: 160,
             height: 90,
-            warm: (frames: 4, render_passes: 52, compute_passes: 4, dispatches: 4, workgroups: 112, indirect_dispatches: 0, draws: 100, indirect_draws: 0, triangles: 628, instances: 100, pipeline_sets: 64, bind_group_sets: 160, submits: 4, pipelines_created: 16, bind_groups_created: 28, buffers_created: 29, buffer_bytes: 5981592, textures_created: 8, texture_bytes: 622160, upload_bytes: 125344, heap_allocations: Some(1666979)),
+            warm: (frames: 4, render_passes: 52, compute_passes: 4, dispatches: 4, workgroups: 112, indirect_dispatches: 0, draws: 100, indirect_draws: 0, triangles: 628, instances: 100, pipeline_sets: 64, bind_group_sets: 160, submits: 4, pipelines_created: 16, bind_groups_created: 28, buffers_created: 32, buffer_bytes: 5981592, textures_created: 8, texture_bytes: 622160, upload_bytes: 125344, heap_allocations: Some(1666979)),
             steady: (frames: 2, render_passes: 26, compute_passes: 2, dispatches: 2, workgroups: 56, indirect_dispatches: 0, draws: 50, indirect_draws: 0, triangles: 314, instances: 50, pipeline_sets: 32, bind_group_sets: 80, submits: 2, pipelines_created: 0, bind_groups_created: 0, buffers_created: 0, buffer_bytes: 0, textures_created: 0, texture_bytes: 0, upload_bytes: 0, heap_allocations: Some(696)),
         ),
         (

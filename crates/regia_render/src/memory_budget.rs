@@ -15,7 +15,7 @@ use crate::memory::{MemoryCategory, MemoryReport};
 /// A hardware tier the budgets are set for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BudgetTier {
-    /// The discrete-GPU minimum (DO27's): RTX 2080 class, 8 GB VRAM, 16 GB RAM, NVMe.
+    /// The discrete-GPU minimum (a partner game's): RTX 2080 class, 8 GB VRAM, 16 GB RAM, NVMe.
     Minimum,
     /// Steam Deck: 16 GB unified (the GPU's share is set in the BIOS; 4 GB default carve-out
     /// plus GTT), budgets from `docs/evidence/perf/memory-20261007.md`.

@@ -99,7 +99,8 @@ level, subfolders first. New folder (header button, Ctrl+Shift+N) makes "New Fol
 entities on a folder row to move them in (a child entity leaves its parent first); drop them on the
 space under the tree to move them out. A folder row's menu renames it, makes a folder inside it,
 moves the selection into it, or deletes it; deleting keeps its entities (they and its subfolders move
-up a level). A folder row is a button: Tab reaches it, Enter opens or closes it, F2 renames it and
+up a level). A folder row is a button: Tab reaches both its expand/collapse arrow and its label,
+Enter opens or closes it, Shift+F10 opens its context menu from either control, F2 renames it and
 Delete deletes it.
 
 | Method | Params | Answers |
@@ -128,6 +129,67 @@ applies under the new parent). It answers `{ pasted, parent, undoable }`; an emp
 `outliner_error: "paste_clipboard_empty"`, a missing or internal parent the `hierarchy_*` codes of
 [Outliner hierarchy edits](hierarchy.md). `editor.menu_invoke` takes `Edit/Paste as child` and
 `Edit/Paste at original position` too.
+
+## Paste as sibling and paste replacing
+
+Edit ▸ Paste as sibling (and the row menu's Paste as sibling) pastes the clipboard next to the
+selected entity, under its parent (the top level when it has none). Edit ▸ Paste replacing selection
+(and the row menu's Paste replacing) pastes one copy of the clipboard in place of each selected
+entity: the copy goes under that entity's parent with that entity's local transform, and the replaced
+entity is deleted. When a selected entity is a descendant of another selected entity, only the
+ancestor is replaced. Both are one undo step and select the pasted roots.
+
+| Call | Answer |
+|---|---|
+| `editor.paste { sibling_of }` | `{ pasted, parent, undoable }`: `parent` is the parent of `sibling_of` (null = the top level) |
+| `editor.paste { replace: [entity] }` | `{ pasted, parent: null, replaced, undoable }`: `replaced` lists the deleted entities |
+
+Give at most one of `into`/`at_original`, `sibling_of` and `replace`; more than one, or an empty
+`replace`, answers `outliner_error: "paste_bad_params"`. An empty clipboard answers
+`paste_clipboard_empty`; a missing entity the `hierarchy_*` codes. `editor.menu_invoke` takes
+`Edit/Paste as sibling` (answers `{ pasted, parent }`) and `Edit/Paste replacing selection` (answers
+`{ pasted, replaced }`), both acting on the selection.
+
+## Entity references
+
+The row menu's Copy reference (guid) and Copy reference (path) put a text reference to the entity on
+the system clipboard, for scripts and agents, and remember it for the Inspector: an entity field's
+Paste reference button sets the field to the copied entity (one undo step).
+
+- **guid**: the entity's stable guid, `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Only entities with a guid
+  have one (a saved or spawned entity does).
+- **path**: `/` followed by the display names from the top level down, separated by `/`. A `\`, `/` or
+  `[` inside a name is escaped with `\`. When earlier siblings (in Outliner order) share the name, the
+  segment ends in `[n]` for the n-th such entity, counting from 0; `[0]` is never written. A path
+  follows renames and moves, so it is for reading the hierarchy, not for long-lived links.
+
+| Method | Params | Answer |
+|---|---|---|
+| `editor.entity_reference_copy` | `entity`, `form` (`"guid"`, the default, or `"path"`) | `{ reference, form, entity }` |
+| `editor.entity_reference_resolve` | `reference` (a leading `/` means a path) | `{ entity, form }` |
+| `editor.entity_reference_paste` | `entity`, `component`, `field`, `reference` (absent = the last copied reference) | `{ before, after, changed, undoable }` |
+
+```text
+editor.entity_reference_copy {"entity": 42, "form": "guid"}
+editor.entity_reference_resolve {"reference": "/Lamp"}
+editor.entity_reference_paste {"entity": 7, "component": "Falloff", "field": "target", "reference": "/Lamp"}
+```
+
+Copy and resolve edit nothing in the level (copy remembers the reference for Paste reference); paste
+is one undo step on the global stack (no step when the field
+already holds the entity). Refusals carry the code in `data.reason`:
+
+| Code | Meaning |
+|---|---|
+| `reference_entity_missing` | the entity to reference no longer exists |
+| `reference_no_guid` | the entity has no guid; copy its path instead |
+| `reference_no_path` | the entity has no hierarchy path |
+| `reference_malformed` | the reference is neither a guid nor a well-formed path |
+| `reference_not_found` | no entity has this guid or path (`F0003`) |
+| `reference_bad_form` | `form` is not `guid` or `path` |
+| `reference_none_copied` | no `reference` given and nothing copied yet |
+| `reference_field_unknown` | the component or field does not exist on the entity |
+| `reference_field_not_entity` | the field does not hold an entity |
 
 Duplicates (Ctrl+D, `editor.duplicate`) are named after their original with the next free number:
 "Lamp", "Lamp 2", "Lamp 3". A name splits into a stem and a trailing number after a space (a bare
@@ -202,7 +264,10 @@ The Outliner's rows carry more than a name (ADR-7772):
   camera's projection, keeping the fields both share (same name and type; a point light's `radius`
   is the other lights' `range`) and the children, as one undo step. Components the new light type
   requires (a directional light brings `InheritedVisibility`) arrive with it and leave with it on
-  undo, so undo restores the entity's exact component set.
+  undo, so undo restores the entity's exact component set. A light turned into a point or spot light
+  gains `regia_render::LightLayers` at every layer when it has none (as Create ▸ Point light makes
+  it); point to spot keeps an edited mask; a swap to a rectangle, tube or directional light drops the
+  mask, which those lights do not read. Undo restores the mask (ADR-14112).
 - **Unique name.** The *Unique name* toggle adds the saved `UniqueName` component. Two marked
   entities never share a name: toggling it on, or renaming a marked entity, to a name another marked
   entity holds is refused (`unique_name_taken`), and a new copy (duplicate, paste) of a marked
@@ -213,8 +278,8 @@ The Outliner's rows carry more than a name (ADR-7772):
   wherever it sits in the tree with `regia_scene::unique_name::find_unique(world, "Door")`.
 
 Keyboard: the Columns menu is a button (Tab to it, Space or Enter opens it) and every entry inside it
-is a checkbox, a width field or a radio button. The row context menu opens with a right click; its
-actions are also the agent methods below.
+is a checkbox, a width field or a radio button. Both entity rows and folder rows open their context menu
+with a right click or Shift+F10; the row actions are also the agent methods below.
 
 ## `editor.outliner_columns`
 
@@ -224,7 +289,7 @@ Mutating, needs `edit_scene`: `set`, `widths` and `sort` write the per-user view
 points, 24 to 400), `sort` (`name` or `creation`), `tree` (default `main`), `entity` (return that
 row's cells, badges and cell hovers).
 
-Result: `{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }`. `hovers` maps a
+Result: `{ tree, shown, widths, sort, cells?, badges?, hovers?, pinned, file, file_error }`. `hovers` maps a
 column name to the cell's hover text where it has one (`prefab_source`, `revision`); in the panel a
 non-empty cell with a hover also takes keyboard focus (Tab) and shows the same text while focused. Column names: `type`,
 `layer`, `prefab_source`, `tags`, `visible_locked`, `revision`. `file_error` is `null`, or why the
@@ -241,7 +306,7 @@ Errors: `unknown_column`, `unknown_sort`, `no_such_entity`, `F0002` (a wrong par
 Read-only. The columns of a tree instance, their widths and the row sort, and with `entity` that
 row's cells, badges and cell hovers. Params: `tree` (default `main`), `entity`. Writes nothing.
 
-Result: `{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }` (as
+Result: `{ tree, shown, widths, sort, cells?, badges?, hovers?, pinned, file, file_error }` (as
 `editor.outliner_columns`).
 
 Errors: `view_is_read_only` (the call passed `set`, `widths` or `sort`; use
@@ -293,9 +358,11 @@ component), `no_code_editor` (no `code.editor_command`, project code editor or `
 Read-only. Re-runs the checks of the entities that changed since the last update, then lists the
 warnings. Params: `entity` (one entity; absent = every warned entity).
 
-Result: `{ entities: [{ entity, name, warnings: [{ code, text, fix_hint }], descendant_warned }],
+Result: `{ entities: [{ entity, name, warnings: [{ code, text, fix_hint, field }], descendant_warned }],
 warned, evaluated, evaluations, checks }`. `evaluated` is how many entities this call re-checked
-(0 when nothing changed); `evaluations` is the running total.
+(0 when nothing changed); `evaluations` is the running total. `field` is `{ type, path }` when the fix
+hint names one field (the full component type path and the field's reflect path), else `null`; pass it to
+`editor.inspector_reveal` ([Inspector](inspector.md)) to show the field.
 
 Errors: `F0002` (a wrong `entity`, or an entity that does not exist).
 
@@ -316,7 +383,9 @@ kinds). Kinds: `point_light`, `spot_light`, `rect_light`, `tube_light`, `directi
 `collider_box`, `collider_sphere`, `collider_capsule`, `collider_cylinder`, `collider_cone`,
 `camera_perspective`, `camera_orthographic`.
 
-Result: `{ entity, from?, to?, kept?, current, compatible }`; `kept` names the carried fields.
+Result: `{ entity, from?, to?, kept?, current, compatible }`; `kept` names the carried fields. A
+change to `point_light` or `spot_light` adds `LightLayers` (every layer) when the entity lacks it; a
+change to another light kind removes it; both are part of the same undo step.
 
 Errors: `no_such_entity`, `unknown_kind`, `kind_not_compatible` (the entity has nothing that kind can
 replace), `already_that_kind`, `kind_reflect_failed` (the component type is not registered).
@@ -418,6 +487,53 @@ A refused entity or parent uses the hierarchy codes of `editor.reparent`
 (`hierarchy_no_entities`, `hierarchy_entity_missing`, `hierarchy_entity_internal`,
 `hierarchy_feed_owned`, `hierarchy_parent_missing`, `hierarchy_parent_internal`,
 `hierarchy_cycle`).
+
+# Outliner pinned rows
+
+Pin any entity row so it stays at the top of the Outliner tree in pin order, whatever the active
+sort (`name`, `creation`, or `hierarchy`), search filter, folder structure, or category/level
+grouping (OUT-10, ADR-14151). Each pinned entity appears once at the top (never duplicated inside
+the rest of the tree); unpinned descendants remain attached under it and obey any active search
+filter. When unpinned, the entity returns to its normal place in the hierarchy or folder.
+
+Pins live in the per-user, per-project view state file `.regia/outliner_view.ron` keyed by entity
+guid, so they survive reload and never touch the saved level or the undo stack. From the panel:
+choose **Pin to top** / **Unpin from top** from a row's context menu (right-click or Shift+F10),
+click or activate the 📌 button on a pinned row (`Unpin <name> from top`) from the keyboard, or
+choose **Unpin all rows** from the **Columns** menu. Each entity row returned by
+`editor.outliner_rows` reports `"pinned": true | false`, and `editor.outliner_view` /
+`editor.outliner_columns` report the ordered `pinned` guid list.
+
+## `editor.outliner_pin`
+
+Mutating (per-user view state only; never pushes to the undo stack), needs `edit_scene`. Pins or
+unpins one or more entity rows, or clears all pins, and writes `.regia/outliner_view.ron`.
+
+Params:
+
+- `entity` (integer, optional): one entity id to pin or unpin.
+- `entities` (array of integers, optional): entity ids to pin or unpin. When none of `entity`,
+  `entities`, or `clear` is supplied, the call acts on the current editor selection.
+- `pinned` (boolean, optional, default `true`): `true` pins, `false` unpins.
+- `clear` (boolean, optional, default `false`): `true` unpins every pinned row (cannot be combined
+  with `entity` or `entities`).
+
+Result: `{ pinned, entities, changed, cleared, file, file_error }`. `pinned` is the ordered array
+of pinned entity guids; `entities` is the ordered array of live pinned entity ids in the open
+level; `changed` lists the entity ids whose pin state changed; `cleared` is the number of pins
+removed by `clear: true`.
+
+| Code | Meaning |
+|---|---|
+| `no_entities` | Neither `clear: true`, `entity`, `entities`, nor a non-empty selection was given. |
+| `no_such_entity` | An entity id does not exist or is editor-internal. |
+| `no_guid` | The entity has no saved `EntityGuid`, so its pin cannot persist across reloads. |
+| `pin_clear_conflict` | `clear: true` was passed together with `entity` or `entities`. |
+
+```json
+{"method":"editor.outliner_pin","params":{"entities":[4294967260],"pinned":true}}
+{"method":"editor.outliner_pin","params":{"clear":true}}
+```
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

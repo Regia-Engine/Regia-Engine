@@ -187,6 +187,10 @@ impl Surface for NativeSurface {
     ) -> Result<Box<dyn Swapchain>, crate::SurfaceError> {
         profiling::scope!("Device::create_swapchain");
         let functor = khr::swapchain::Device::new(&self.instance.raw, &device.shared.raw);
+        // Regia patch (ADR-14604): present wait only on a device that enabled both extensions.
+        let regia_present_wait = (device.shared.enabled_extensions.contains(&khr::present_id::NAME)
+            && device.shared.enabled_extensions.contains(&khr::present_wait::NAME))
+        .then(|| khr::present_wait::Device::new(&self.instance.raw, &device.shared.raw));
 
         let old_swapchain = provided_old_swapchain
             .as_ref()
@@ -299,6 +303,8 @@ impl Surface for NativeSurface {
             next_acquire_index: 0,
             present_semaphores,
             next_present_time: None,
+            regia_present_wait,
+            regia_next_present_id: None,
         }))
     }
 
@@ -365,6 +371,13 @@ pub(crate) struct NativeSwapchain {
     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
+
+    /// Regia patch (ADR-14604): `vkWaitForPresentKHR`, loaded when the device enabled
+    /// `VK_KHR_present_id` and `VK_KHR_present_wait` (`regia_present_wait.rs`).
+    regia_present_wait: Option<khr::present_wait::Device>,
+    /// Regia patch (ADR-14604): the present id chained to the next present. Only set when
+    /// `regia_present_wait` is loaded (so both extensions are enabled).
+    regia_next_present_id: Option<u64>,
 }
 
 impl Drop for NativeSwapchain {
@@ -614,6 +627,18 @@ impl Swapchain for NativeSwapchain {
             vk_info
         };
 
+        // Regia patch (ADR-14604): the present id the host tagged this present with.
+        let mut regia_present_id;
+        let regia_present_ids;
+        let vk_info = if let Some(id) = self.regia_next_present_id.take() {
+            regia_present_ids = [id];
+            regia_present_id = vk::PresentIdKHR::default().present_ids(&regia_present_ids);
+            // SAFETY: `regia_next_present_id` is only set when VK_KHR_present_id is enabled.
+            vk_info.push_next(&mut regia_present_id)
+        } else {
+            vk_info
+        };
+
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
@@ -665,6 +690,43 @@ impl NativeSwapchain {
                 features
             );
         }
+    }
+
+    /// Regia patch (ADR-14604): tags the next present with `id` (`VkPresentIdKHR`). `false`, and
+    /// nothing tagged, when the device did not enable present id and present wait, or `id` is 0
+    /// (the specification's "no id").
+    pub(crate) fn regia_set_next_present_id(&mut self, id: u64) -> bool {
+        if self.regia_present_wait.is_none() || id == 0 {
+            return false;
+        }
+        self.regia_next_present_id = Some(id);
+        true
+    }
+
+    /// Regia patch (ADR-14604): whether presents on this swapchain can be tagged and waited for.
+    pub(crate) fn regia_present_wait_enabled(&self) -> bool {
+        self.regia_present_wait.is_some()
+    }
+
+    /// Regia patch (ADR-14604): `vkWaitForPresentKHR(id, timeout_ns)`. `None` when the device did
+    /// not enable present wait. The caller holds the surface's swapchain lock, which the
+    /// specification's external synchronization of `swapchain` needs.
+    pub(crate) fn regia_wait_for_present(
+        &self,
+        id: u64,
+        timeout_ns: u64,
+    ) -> Option<Result<crate::vulkan::regia_present_wait::PresentWaitPoll, vk::Result>> {
+        let present_wait = self.regia_present_wait.as_ref()?;
+        // SAFETY: `self.raw` is this live swapchain, its device enabled VK_KHR_present_wait (the
+        // loader exists only then), and the caller holds the swapchain lock.
+        let code = match unsafe { present_wait.wait_for_present(self.raw, id, timeout_ns) } {
+            Ok(()) => vk::Result::SUCCESS,
+            Err(code) => code,
+        };
+        Some(
+            crate::vulkan::regia_present_wait::classify_wait_result(code.as_raw())
+                .map_err(vk::Result::from_raw),
+        )
     }
 
     /// Mark the current frame finished, advancing to the next acquire semaphore.

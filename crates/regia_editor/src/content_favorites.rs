@@ -223,6 +223,11 @@ pub struct ContentNav {
     /// The collection the Delete key or the context menu asked to delete, waiting for the
     /// confirmation (review row 18), and whether its Delete button takes the focus next frame.
     confirm_delete: Option<(String, bool)>,
+    /// The confirmation deletes the collection's child collections too.
+    confirm_children: bool,
+    /// The collection New child collection was picked on: the next created collection goes under
+    /// it (cleared by the form's ✕ or after the create).
+    new_child_of: Option<String>,
     /// The folders "Hide empty folders" keeps, for one index generation (review row 17).
     keep_cache: Option<(u64, Arc<HashSet<String>>)>,
     /// Keep sets built so far (once per index generation, never on an idle frame).
@@ -540,12 +545,167 @@ enum PaneAction {
         from: usize,
         to: usize,
     },
-    DeleteCollection(String),
+    DeleteCollection {
+        name: String,
+        /// Its child collections go too (otherwise they move up to its parent).
+        children: bool,
+    },
     CreateCollection {
         name: String,
         scope: CollectionScope,
         query: Option<String>,
+        /// The parent collection (the new one takes its scope).
+        parent: Option<String>,
     },
+    /// Reparent, recolor or toggle Include child collections (one undo step each).
+    EditCollection {
+        name: String,
+        change: crate::content_collections::CollectionChange,
+    },
+}
+
+/// A collection row being dragged (its name), to nest it under another collection.
+#[derive(Debug, Clone)]
+struct CollectionDrag(String);
+
+/// The collections in tree order: each top-level collection followed by its children, depth
+/// first, with their depth (personal first, each file in file order). A parent missing from the
+/// file lists the child at the top level.
+fn collection_tree(
+    library: &ContentLibrary,
+) -> Vec<(
+    CollectionScope,
+    &regia_asset::asset_collections::AssetCollection,
+    usize,
+)> {
+    let mut out = Vec::new();
+    for scope in [CollectionScope::Personal, CollectionScope::Shared] {
+        let file = library.file(scope);
+        let mut stack: Vec<(&regia_asset::asset_collections::AssetCollection, usize)> = file
+            .collections
+            .iter()
+            .filter(|c| c.parent.as_deref().is_none_or(|p| file.find(p).is_none()))
+            .rev()
+            .map(|c| (c, 0))
+            .collect();
+        let mut seen = 0usize;
+        while let Some((collection, depth)) = stack.pop() {
+            // A cycle never validates; the bound keeps a corrupt in-memory file from looping.
+            seen += 1;
+            if seen > file.collections.len() {
+                break;
+            }
+            out.push((scope, collection, depth));
+            for child in file.children(&collection.name).into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// A collection row's context menu: New child collection, Color, Include child collections, Move
+/// to the top level, Delete (and Delete with child collections).
+fn collection_menu(
+    ui: &mut egui::Ui,
+    collection: &regia_asset::asset_collections::AssetCollection,
+    has_children: bool,
+    nav: &mut ContentNav,
+    actions: &mut Vec<PaneAction>,
+) {
+    let edit = |change: crate::content_collections::CollectionChange| PaneAction::EditCollection {
+        name: collection.name.clone(),
+        change,
+    };
+    if ui
+        .button(tr!(
+            "ed-content-favorites-new-child-collection",
+            "New child collection"
+        ))
+        .clicked()
+    {
+        nav.new_child_of = Some(collection.name.clone());
+        ui.close();
+    }
+    ui.menu_button(tr!("ed-content-favorites-collection-color", "Color"), |ui| {
+        if ui
+            .radio(
+                collection.color.is_none(),
+                tr!("ed-content-favorites-none", "None"),
+            )
+            .clicked()
+        {
+            actions.push(edit(crate::content_collections::CollectionChange {
+                color: Some(None),
+                ..Default::default()
+            }));
+            ui.close();
+        }
+        for token in FOLDER_COLORS {
+            if ui
+                .radio(collection.color.as_deref() == Some(token), token)
+                .clicked()
+            {
+                actions.push(edit(crate::content_collections::CollectionChange {
+                    color: Some(Some(token.to_string())),
+                    ..Default::default()
+                }));
+                ui.close();
+            }
+        }
+    });
+    let mut include = collection.include_children;
+    if ui
+        .checkbox(
+            &mut include,
+            tr!(
+                "ed-content-favorites-include-child-collections",
+                "Include child collections"
+            ),
+        )
+        .clicked()
+    {
+        actions.push(edit(crate::content_collections::CollectionChange {
+            include_children: Some(include),
+            ..Default::default()
+        }));
+        ui.close();
+    }
+    if collection.parent.is_some()
+        && ui
+            .button(tr!(
+                "ed-content-favorites-move-to-top-level",
+                "Move to the top level"
+            ))
+            .clicked()
+    {
+        actions.push(edit(crate::content_collections::CollectionChange {
+            parent: Some(None),
+            ..Default::default()
+        }));
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .button(tr!("ed-content-favorites-delete-collection", "Delete collection"))
+        .clicked()
+    {
+        nav.confirm_delete = Some((collection.name.clone(), true));
+        nav.confirm_children = false;
+        ui.close();
+    }
+    if has_children
+        && ui
+            .button(tr!(
+                "ed-content-favorites-delete-with-children",
+                "Delete with child collections"
+            ))
+            .clicked()
+    {
+        nav.confirm_delete = Some((collection.name.clone(), true));
+        nav.confirm_children = true;
+        ui.close();
+    }
 }
 
 /// The new-collection form under the Collections section (an edit-world resource).
@@ -631,8 +791,8 @@ pub fn folder_pane(
             }
         });
 
-    // Collections: click to list, drop an asset on a static one to add it, Delete on the focused
-    // collection asks to delete it (its assets stay).
+    // Collections: click to list, drop an asset on a static one to add it, drag one collection onto
+    // another to nest it, Delete on the focused collection asks to delete it (its assets stay).
     egui::CollapsingHeader::new(tr!("ed-content-favorites-collections", "Collections"))
         .id_salt("content-collections")
         .default_open(true)
@@ -640,21 +800,52 @@ pub fn folder_pane(
             for error in &library.errors {
                 ui.colored_label(tokens.warn, error);
             }
-            for (scope, collection) in library.all() {
+            let indent = ui.spacing().indent;
+            for (scope, collection, depth) in collection_tree(&library) {
+                let has_children = !library.file(scope).children(&collection.name).is_empty();
                 let glyph = if collection.is_dynamic() {
                     "\u{1f50d}"
                 } else {
                     "\u{25a4}"
                 };
                 let chosen = nav.collection.as_deref() == Some(collection.name.as_str());
-                let response = ui
-                    .selectable_label(chosen, format!("{glyph} {}", collection.name))
-                    .on_hover_text(match (&collection.query, scope) {
-                        (Some(query), _) => format!("Saved search: {query} ({})", scope.name()),
-                        (None, _) => format!("{} asset(s), {}", collection.assets.len(), scope.name()),
-                    });
+                let color = collection
+                    .color
+                    .as_deref()
+                    .and_then(|name| folder_color(&tokens, name));
+                let row = ui.horizontal(|ui| {
+                    ui.add_space(indent * depth as f32);
+                    let mut text = egui::RichText::new(format!("{glyph} {}", collection.name));
+                    if let Some(color) = color {
+                        text = text.color(color);
+                    }
+                    ui.add(egui::Button::selectable(chosen, text))
+                        .interact(egui::Sense::drag())
+                });
+                // Screen readers and the focus order hear the row as its visible label.
+                let response = crate::a11y_audit::spoken_only(
+                    row.inner,
+                    egui::WidgetType::SelectableLabel,
+                    &format!("{glyph} {}", collection.name),
+                );
+                let response = response.on_hover_text(match &collection.query {
+                    Some(query) => format!("Saved search: {query} ({})", scope.name()),
+                    None => format!("{} asset(s), {}", collection.assets.len(), scope.name()),
+                });
                 if response.clicked() {
                     actions.push(PaneAction::ShowCollection(collection.name.clone()));
+                }
+                response.dnd_set_drag_payload(CollectionDrag(collection.name.clone()));
+                if let Some(dragged) = response.dnd_release_payload::<CollectionDrag>()
+                    && !dragged.0.eq_ignore_ascii_case(&collection.name)
+                {
+                    actions.push(PaneAction::EditCollection {
+                        name: dragged.0.clone(),
+                        change: crate::content_collections::CollectionChange {
+                            parent: Some(Some(collection.name.clone())),
+                            ..Default::default()
+                        },
+                    });
                 }
                 if !collection.is_dynamic()
                     && let Some(drag) = response.dnd_release_payload::<ContentDrag>()
@@ -668,26 +859,28 @@ pub fn folder_pane(
                     any_focus = true;
                     if ui.input_mut(|i| consume_exact(i, Modifiers::NONE, Key::Delete)) {
                         nav.confirm_delete = Some((collection.name.clone(), true));
+                        nav.confirm_children = false;
                     }
                 }
                 response.context_menu(|ui| {
-                    if ui
-                        .button(tr!("ed-content-favorites-delete-collection", "Delete collection"))
-                        .clicked()
-                    {
-                        nav.confirm_delete = Some((collection.name.clone(), true));
-                        ui.close();
-                    }
+                    collection_menu(ui, collection, has_children, &mut nav, &mut actions);
                 });
                 if let Some((name, focus)) = nav.confirm_delete.clone()
                     && name == collection.name
                 {
+                    let children = nav.confirm_children;
                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.label(match scope {
-                            CollectionScope::Shared => {
+                        ui.label(match (scope, children) {
+                            (CollectionScope::Shared, false) => {
                                 format!("Delete {name} for everyone on the project? Its assets stay.")
                             }
-                            CollectionScope::Personal => format!("Delete {name}? Its assets stay."),
+                            (CollectionScope::Shared, true) => format!(
+                                "Delete {name} and its child collections for everyone on the project? Their assets stay."
+                            ),
+                            (CollectionScope::Personal, false) => format!("Delete {name}? Its assets stay."),
+                            (CollectionScope::Personal, true) => {
+                                format!("Delete {name} and its child collections? Their assets stay.")
+                            }
                         });
                         ui.horizontal(|ui| {
                             let yes = ui.button(tr!("ed-content-favorites-delete", "Delete"));
@@ -705,13 +898,38 @@ pub fn folder_pane(
                                 nav.confirm_delete = Some((name.clone(), false));
                             }
                             if yes.clicked() {
-                                actions.push(PaneAction::DeleteCollection(name.clone()));
+                                actions.push(PaneAction::DeleteCollection {
+                                    name: name.clone(),
+                                    children,
+                                });
                                 nav.confirm_delete = None;
                             }
                             if ui.button(tr!("ed-content-favorites-cancel", "Cancel")).clicked() {
                                 nav.confirm_delete = None;
                             }
                         });
+                    });
+                }
+            }
+            // While a collection is dragged, a drop here moves it to the top level.
+            if let Some(dragged) = egui::DragAndDrop::payload::<CollectionDrag>(ui.ctx()) {
+                let zone = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr!(
+                            "ed-content-favorites-drop-for-top-level",
+                            "Drop here for the top level"
+                        ))
+                        .weak(),
+                    )
+                    .sense(egui::Sense::hover()),
+                );
+                if zone.dnd_release_payload::<CollectionDrag>().is_some() {
+                    actions.push(PaneAction::EditCollection {
+                        name: dragged.0.clone(),
+                        change: crate::content_collections::CollectionChange {
+                            parent: Some(None),
+                            ..Default::default()
+                        },
                     });
                 }
             }
@@ -724,6 +942,27 @@ pub fn folder_pane(
                     || state.search.clone(),
                     |filter| filter.search_text(&state.search),
                 );
+            if let Some(parent) = nav.new_child_of.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(tr!(
+                        "ed-content-favorites-new-child-under",
+                        "Under { $parent }",
+                        parent = parent
+                    ));
+                    if crate::a11y_audit::glyph_button(
+                        ui,
+                        "\u{2715}",
+                        &tr!(
+                            "ed-content-favorites-create-at-top-level",
+                            "Create at the top level instead"
+                        ),
+                    )
+                    .clicked()
+                    {
+                        nav.new_child_of = None;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut form.name)
@@ -758,6 +997,7 @@ pub fn folder_pane(
                             CollectionScope::Personal
                         },
                         query,
+                        parent: nav.new_child_of.take(),
                     });
                 }
             });
@@ -850,7 +1090,7 @@ pub fn folder_pane(
                 // A folder's menu: Validate, Reference graph, Size map, Audit (ADR-7725; the same
                 // menu as the flat list's).
                 if row.path != "assets" {
-                    crate::content::folder_context_menu(&response, state, &row.path);
+                    crate::content::folder_context_menu(&response, world, state, &row.path);
                 }
                 if response.double_clicked() && row.has_children {
                     let path = row.path.clone();
@@ -918,6 +1158,10 @@ pub fn folder_pane(
             PaneAction::MoveAsset { .. }
                 | PaneAction::AddToCollection { .. }
                 | PaneAction::MoveFavorite { .. }
+                | PaneAction::EditCollection {
+                    change: crate::content_collections::CollectionChange { parent: Some(_), .. },
+                    ..
+                }
         )
     });
     let run_drops = !drop_ok || nav.first_action_this_frame(frame);
@@ -943,8 +1187,11 @@ pub fn folder_pane(
             PaneAction::MoveFavorite { from, to } if run_drops => {
                 move_favorite(world, from, to);
             }
-            PaneAction::DeleteCollection(name) => {
-                let result = world.resource_mut::<ContentLibrary>().delete(&name);
+            PaneAction::DeleteCollection { name, children } => {
+                let label = format!("Delete collection {name}");
+                let result = crate::content_collections::recorded(world, &label, |library| {
+                    library.delete_tree(&name, children)
+                });
                 if nav.collection.as_deref() == Some(name.as_str()) {
                     nav.collection = None;
                 }
@@ -953,14 +1200,39 @@ pub fn folder_pane(
                     Err(e) => e.message,
                 });
             }
-            PaneAction::CreateCollection { name, scope, query } => {
-                let result = world
-                    .resource_mut::<ContentLibrary>()
-                    .create(scope, &name, query.as_deref());
+            PaneAction::CreateCollection {
+                name,
+                scope,
+                query,
+                parent,
+            } => {
+                // A child takes its parent's scope (one file holds a tree).
+                let scope = parent
+                    .as_deref()
+                    .and_then(|p| {
+                        world
+                            .get_resource::<ContentLibrary>()?
+                            .find(p, None)
+                            .map(|(s, _)| s)
+                    })
+                    .unwrap_or(scope);
+                let label = format!("Create collection {name}");
+                let result = crate::content_collections::recorded(world, &label, |library| {
+                    library.create_child(scope, &name, query.as_deref(), parent.as_deref())
+                });
                 state.toast = Some(match result {
                     Ok(()) => format!("Created the collection {name}"),
                     Err(e) => e.message,
                 });
+            }
+            PaneAction::EditCollection { name, change } if run_drops || change.parent.is_none() => {
+                let label = format!("Edit collection {name}");
+                let result = crate::content_collections::recorded(world, &label, |library| {
+                    library.change(&name, &change)
+                });
+                if let Err(e) = result {
+                    state.toast = Some(e.message);
+                }
             }
             _ => {}
         }
@@ -1159,6 +1431,7 @@ pub fn settings_menu(ui: &mut egui::Ui, world: &mut World, state: &ContentBrowse
                 }
             },
         );
+        crate::content_columns::view_menu_items(ui, world, state);
     });
     let _ = response.response.on_hover_text(tr!(
         "ed-content-favorites-browser-settings-empty-folders-folder",
@@ -2046,7 +2319,11 @@ mod tests {
         let personal = crate::content_collections::personal_path(&root);
         std::fs::create_dir_all(personal.parent().expect("parent")).expect("dirs");
         // A newer editor's file: unreadable here, and it must survive.
-        let newer = b"(format_version: 2, collections: [(name: \"Mine\")], favorites: [\"assets/tex\"])";
+        let newer = format!(
+            "(format_version: {}, collections: [(name: \"Mine\")], favorites: [\"assets/tex\"])",
+            regia_asset::asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION + 1
+        );
+        let newer = newer.as_bytes();
         regia_test_utils::write_atomic(&personal, newer).expect("write");
         let _ = content_favorites_method(&mut world, &json!({}));
         assert_eq!(

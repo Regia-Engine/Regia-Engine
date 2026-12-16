@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Mesh and material cache residency (`CacheResidency`, DO27 PERF_JANK item 6).
+//! Mesh and material cache residency (`CacheResidency`, a partner game PERF_JANK item 6).
 //!
 //! A unit that leaves the view (the host stops submitting it) and comes back 20 s later draws
 //! without re-uploading its buffers or textures while the caches fit their budget. Over the

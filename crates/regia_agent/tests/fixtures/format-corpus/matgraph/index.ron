@@ -41,7 +41,13 @@
             version: 6,
             file: "v6.matgraph.ron",
             origin: "handwritten on work item v08-matgraph-format-v6 (ADR-10496, format batch 3)",
-            exercises: "the current version; adds SwitchDecl tiers (a switch value per render tier) and a Code node with two outputs read as node.output, one through a Switch",
+            exercises: "v6: SwitchDecl tiers (a switch value per render tier) and a Code node with two outputs read as node.output, one through a Switch",
+        ),
+        (
+            version: 7,
+            file: "v7.matgraph.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v7: shared_param_sets, layers stack, SharedParam node, NamedRerouteDecl and NamedRerouteUse",
         ),
     ],
 )

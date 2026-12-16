@@ -6,7 +6,9 @@
 //! balance, drag, rolling resistance) and Milliken and Milliken (roll stiffness). Every test runs a
 //! fixed number of steps; no GPU, window or wall clock.
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::RigidBodyBuilder;
 use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::PhysicsWorld;
@@ -22,39 +24,47 @@ const DT: f32 = 1.0 / 60.0;
 const G: f32 = 9.81;
 const RPM_PER_RAD_S: f32 = 60.0 / std::f32::consts::TAU;
 
+/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -G, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(Vec3::new(0.0, -G, 0.0), DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(Vec3::new(0.0, -G, 0.0)),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// A world with a 30 km flat plane at y = 0, long enough for a top-speed run.

@@ -1,0 +1,14 @@
+// car-accel: the proving launch on flat ground. Drivers notice the sprint time and the speed the
+// run ends at. Limits: ADR-14792.
+(
+    format_version: 1,
+    alignment: SameTicks,
+    channels: {
+        "speed": (abs: 0.1, rel: 0.01),
+    },
+    metrics: [
+        (name: "time_to_20_m_s", kind: TimeToThreshold(threshold: 20.0, rising: true), channel: "speed", abs: 0.0, rel: 0.02),
+        (name: "final_speed", kind: Final, channel: "speed", abs: 0.0, rel: 0.01),
+        (name: "final_gear", kind: Final, channel: "gear", abs: 0.0, rel: 0.0),
+    ],
+)

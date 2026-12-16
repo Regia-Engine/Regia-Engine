@@ -316,6 +316,14 @@ pub enum RemoteTarget {
         /// The bearer token.
         token: String,
     },
+    /// A validated loopback or private-LAN socket address and bearer token selected via
+    /// [`crate::remote_sessions::RemoteSessions`] (ADR-14889).
+    LanAddr {
+        /// Private LAN or loopback socket address.
+        addr: std::net::SocketAddr,
+        /// The bearer token.
+        token: String,
+    },
     /// An agent directory (`endpoint.json` + `token`), read again on every connection attempt:
     /// a PIE child writes it once it is up.
     AgentDir(PathBuf),
@@ -480,15 +488,21 @@ fn worker_panicked(last: &RemoteSnapshot) -> RemoteSnapshot {
 }
 
 fn connect(target: &RemoteTarget) -> Result<Client, String> {
-    let (url, token) = match target {
-        RemoteTarget::Url { url, token } => (url.clone(), token.clone()),
+    let mut client = match target {
+        RemoteTarget::Url { url, token } => Client::connect(url, token).map_err(|e| e.to_string())?,
+        RemoteTarget::LanAddr { addr, token } => {
+            if addr.ip().is_loopback() {
+                Client::connect(&format!("ws://{addr}"), token).map_err(|e| e.to_string())?
+            } else {
+                Client::connect_remote(*addr, token).map_err(|e| e.to_string())?
+            }
+        }
         RemoteTarget::AgentDir(dir) => {
             let (endpoint, token) = regia_agent::endpoint::read(dir)
                 .map_err(|e| format!("no endpoint in {} yet: {e}", dir.display()))?;
-            (endpoint.url, token)
+            Client::connect(&endpoint.url, &token).map_err(|e| e.to_string())?
         }
     };
-    let mut client = Client::connect(&url, &token).map_err(|e| e.to_string())?;
     client
         .set_read_timeout(Some(CALL_TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -921,6 +935,28 @@ impl ProfilerView {
     pub fn strip_frames(&self) -> usize {
         self.timeline_frames.clamp(1, MAX_TIMELINE_FRAMES)
     }
+
+    /// A view that shows one opened capture and leaves every other field at its default.
+    ///
+    /// The source, worker and frozen history stay private, so another module cannot fill
+    /// `opened` with a struct update.
+    #[must_use]
+    pub fn with_opened(path: impl Into<String>, capture: ProfileCapture) -> Self {
+        Self {
+            opened: Some((path.into(), capture)),
+            ..Self::default()
+        }
+    }
+
+    /// A view that shows one opened capture instead of the live tree.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn showing(path: impl Into<String>, capture: ProfileCapture) -> Self {
+        Self {
+            opened: Some((path.into(), capture)),
+            ..Self::default()
+        }
+    }
 }
 
 /// The Profiler panel's tabs.
@@ -1033,6 +1069,40 @@ pub fn set_source(world: &mut World, source: ProfilerSource) -> Result<(), (&'st
     let mut view = world.get_resource_or_insert_with(ProfilerView::default);
     view.source = source;
     view.worker = worker;
+    view.frozen = None;
+    view.frozen_history = None;
+    view.error = None;
+    Ok(())
+}
+
+/// Connects [`ProfilerView`] to a loopback or private-LAN session instance selected via
+/// [`crate::remote_sessions::RemoteSessions`] (ADR-14889).
+///
+/// # Errors
+/// `profiler_bad_address` when `addr` is a public IP address, or `profiler_worker_failed` if the
+/// polling thread cannot spawn.
+pub fn set_lan_remote_source(
+    world: &mut World,
+    addr: std::net::SocketAddr,
+    token: String,
+) -> Result<(), (&'static str, String)> {
+    if !crate::remote_sessions::is_lan_ip(addr.ip()) {
+        return Err((
+            "profiler_bad_address",
+            format!("`{addr}` is not a loopback or private LAN address"),
+        ));
+    }
+    let worker = RemoteWorker::start(RemoteTarget::LanAddr {
+        addr,
+        token: token.clone(),
+    })
+    .map_err(|e| ("profiler_worker_failed", e.to_string()))?;
+    let mut view = world.get_resource_or_insert_with(ProfilerView::default);
+    view.source = ProfilerSource::Remote {
+        address: format!("ws://{addr}"),
+        token,
+    };
+    view.worker = Some(worker);
     view.frozen = None;
     view.frozen_history = None;
     view.error = None;
@@ -1281,8 +1351,8 @@ fn read_live_source(world: &mut World, frame: u64, memory: bool, memory_every: u
     }
 }
 
-/// Most frames the Timeline tab lays out on one strip axis (ADR-7409).
-pub const MAX_TIMELINE_FRAMES: usize = 8;
+/// Most frames the Timeline tab lays out on one strip axis (ADR-7409, ADR-14888).
+pub const MAX_TIMELINE_FRAMES: usize = HISTORY_FRAMES;
 
 /// What the Timeline tab shows for the current source.
 #[derive(Clone, Debug, Default)]
@@ -1354,18 +1424,13 @@ pub fn read_timeline_with(world: &mut World, frames: usize) -> TimelineData {
                 .filter(|(k, num, len, _)| *k == kind && Some(*num) == number && *len == n)
                 .map(|(_, _, _, strip)| strip);
             let converted = cached.or_else(|| {
-                // The strip ends at the held (or newest) frame; fewer when the history is short.
-                let numbers = profiler.frame_numbers();
-                let end = match number {
-                    Some(wanted) => numbers.iter().position(|&k| k == wanted)?,
-                    None => return None,
-                };
-                let first = end.saturating_sub(n - 1);
-                let pieces: Vec<CaptureTimelineFrame> = numbers[first..=end]
+                // Single-lock window fetch ending at the held (or newest) frame, oldest first.
+                let per_frame = profiler.timeline_frames_window(number, n);
+                let end_number = per_frame.last()?.number;
+                let pieces: Vec<CaptureTimelineFrame> = per_frame
                     .iter()
-                    .filter_map(|num| profiler.timeline_frame(Some(*num)))
                     .map(|frame| {
-                        let whole = CaptureTimelineFrame::from_frame(&frame);
+                        let whole = CaptureTimelineFrame::from_frame(frame);
                         crate::thread_timeline::split_timeline(&whole, kind == "pie")
                     })
                     .collect();
@@ -1392,7 +1457,7 @@ pub fn read_timeline_with(world: &mut World, frames: usize) -> TimelineData {
                 };
                 let strip = Arc::new(strip);
                 if let Some(mut view) = world.get_resource_mut::<ProfilerView>() {
-                    view.timeline_converted = Some((kind, numbers[end], n, Arc::clone(&strip)));
+                    view.timeline_converted = Some((kind, end_number, n, Arc::clone(&strip)));
                 }
                 Some(strip)
             });
@@ -1453,7 +1518,7 @@ pub fn stop_timeline_polls(world: &World) {
 
 /// `editor.profiler_timeline { frame?, frames?, zoom?, pan?, width?, max_bars? }`: the Timeline
 /// tab's frame for its source, laid out in the given view (default the tab's own), through the
-/// tab's layout cache. `frames` (1-8, default the tab's) lays that many consecutive frames on
+/// tab's layout cache. `frames` (1-300, default the tab's) lays that many consecutive frames on
 /// one strip axis and the answer's `frames` lists each with its start offset; `frame` holds the
 /// tab on that frame (the strip ends at it), as the tab's click does.
 fn profiler_timeline(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -1854,7 +1919,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_timeline",
                 tool: "profiler_timeline",
-                description: "Read the editor Profiler panel's Timeline tab for its source (edit world, play, a PIE process or a dev build): the per-thread timeline (the held frame or the newest) laid out in a view, one block of rows per thread and one row per nesting depth; sub-pixel spans merge into one bar carrying their count. frames (1-8, default the tab's) lays that many consecutive frames on one strip axis: the answer's frames list each with its start offset and the boundary the panel draws. frame holds the tab on a frame (the strip ends at it). Answers profiler_no_timeline while the source's timeline is off or has no frame.",
+                description: "Read the editor Profiler panel's Timeline tab for its source (edit world, play, a PIE process or a dev build): the per-thread timeline (the held frame or the newest) laid out in a view, one block of rows per thread and one row per nesting depth; sub-pixel spans merge into one bar carrying their count. frames (1-300, default the tab's) lays that many consecutive frames on one strip axis: the answer's frames list each with its start offset and the boundary the panel draws. frame holds the tab on a frame (the strip ends at it). Answers profiler_no_timeline while the source's timeline is off or has no frame.",
                 params: &[
                     ParamSchema {
                         name: "frame",
@@ -1866,7 +1931,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "frames",
                         kind: "integer",
                         required: false,
-                        description: "Consecutive frames on one strip axis, 1-8 (default the tab's, initially 1).",
+                        description: "Consecutive frames on one strip axis, 1-300 (default the tab's, initially 1).",
                     },
                     ParamSchema {
                         name: "zoom",
@@ -1917,6 +1982,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             profiler_freeze as Handler,
         ),
     ]
+    .into_iter()
+    .chain(crate::profiler_range::methods())
+    .chain(crate::profiler_task_graph::methods())
+    .chain(crate::profiler_captures::methods())
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2618,7 +2688,8 @@ mod tests {
             Some(0),
             "a held frame ends the strip: {held:#}"
         );
-        let refused = timeline(&mut world, &json!({ "frames": 9 })).expect_err("out of range");
+        let refused =
+            timeline(&mut world, &json!({ "frames": MAX_TIMELINE_FRAMES + 1 })).expect_err("out of range");
         assert_eq!(
             refused
                 .data
@@ -3259,6 +3330,14 @@ mod tests {
         assert_eq!(out["shown"][0]["name"], NAME, "{out:#}");
         assert_eq!(out["shown"][0]["summary"]["last"], 5.0, "{out:#}");
         assert_eq!(out["counters_error"], Value::Null);
+        // Selecting a graph point on a remote source reads its value and frame number.
+        let inspected = monitors(&mut world, &json!({ "sample": 0 })).expect("select sample 0");
+        assert_eq!(inspected["selected"]["index"], json!(0), "{inspected:#}");
+        assert_eq!(inspected["selected"]["values"][0]["name"], json!(NAME));
+        assert_eq!(inspected["selected"]["values"][0]["value"], json!(5.0));
+        assert!(inspected["selected"]["values"][0]["frame"].is_u64());
+        let cleared = monitors(&mut world, &json!({ "clear_sample": true })).expect("clear sample");
+        assert_eq!(cleared["selected"], Value::Null);
         // The panel lists the process's counter: Tab reaches its row and Space takes it off the chart.
         use crate::canvas_keys::test_input::{focused_name, frame, key, tab_to};
         let ctx = egui::Context::default();

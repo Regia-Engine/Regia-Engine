@@ -106,11 +106,7 @@ fn app() -> App {
     app.init_resource::<ViewVisibilityStats>();
     app.init_resource::<VisCellStats>();
     app.init_resource::<VisCellCulled>();
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 0.0,
-        double_sided: false,
-    });
+    app.insert_resource(Environment::new(false, 0.0));
     app.insert_resource(LodViewport {
         width: 96,
         height: 64,

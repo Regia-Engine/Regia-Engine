@@ -44,7 +44,7 @@ cook (which cannot stop part-way) puts the old `.meta` back and cooks it again. 
 | `editor.import_settings_edit { field, value }` | Sets one field: a bool, a choice string, a number, a string, or RON text for a raw block (`generate_lods`, `limits`, `collision_hulls`, ...). `null` removes it. Not written until apply. |
 | `editor.import_settings_apply { async? }` | **Apply** as job `import_settings:<n>`: waits for it and answers `{ result, state, job }` (`result` has `editor.set_import_settings`'s shape: `path`, `settings`, `cooked`, `skipped`, `errors`); with `async: true` answers `{ job, state }` at once. |
 | `editor.import_settings_revert {}` | **Revert**. |
-| `editor.import_settings_state {}` | The state: `{ open, path, importer, dirty, settings, saved, fields: [{key, label, kind, set, value, default, choices?}], other_fields, problem, error, invalid, can_apply, recooks, last_apply, applying }`. A write that ended since the last frame is applied first. |
+| `editor.import_settings_state {}` | The state: `{ open, path, importer, dirty, pending_reimport, settings, saved, fields: [{key, label, kind, set, value, default, choices?}], other_fields, problem, error, invalid, can_apply, recooks, last_apply, applying }`. A write that ended since the last frame is applied first. `pending_reimport` lists the open sources whose edits are not written: the Content Browser marks their **Re-import with options…** item **(settings pending)**, and that re-import starts from the edits and writes them (the list empties once it lands). |
 | `editor.set_import_settings { path, settings?, async? }` | The same write without the panel (`book/agents/editor.md`), as the same job: waits and answers `{ path, settings, cooked, skipped, errors, job }`, or `{ job }` at once with `async: true`. |
 
 `importer` is `texture`, `gltf`, `obj`, `fbx` or `audio`; a field's `kind` is `opt_bool`, `bool`,
@@ -85,6 +85,27 @@ by default). `editor.view_asset { path, overlay }` draws the same overlays over 
 
 The result's `info.overlays` lists what was drawn (`{ overlay, set, triangles }`,
 `{ overlay, normals }` or `{ overlay, source, hulls, triangles }`).
+
+## Size per platform target (ADR-14937)
+
+Under its mip line the Asset Viewer's texture view has a **Size per platform target** grid: one row
+for each packaging target the project enables (each `[platforms.<os>]` table of `Regia.toml`, set on
+Project Settings ▸ Platforms), with the format the cook picks for that target, the size after the
+`.meta` **Max size** (and the cook's texture size cap), the mip count, the GPU memory of the mip
+chain and the cooked file's size. Each row's accessible name reads the whole row ("`<target>`:
+`<format>`, `<width>`×`<height>`, `<memory>` in memory, `<disk>` on disk"). The figures follow the import settings: turning
+**Compress** off shows RGBA8, lowering **Max size** halves the size. No target enabled shows a note
+instead of the grid.
+
+`editor.view_asset { path }` on a texture returns the same rows in `info.targets`, each
+`{ platform, format, width, height, mips, memory_bytes, disk_bytes }` (`format` is a label such as
+`BC7 sRGB`, `BC5`, `ASTC 6x6 sRGB`, `ETC2 RGBA8 sRGB` or `RGBA8`).
+
+The estimate is computed from the source's size and alpha, the import settings and the manifest's
+`[cook]` texture keys, without encoding (`regia_asset_pipeline::texture_target_size`). Memory is the
+mip chain's bytes in the chosen format; on disk is the cooked texture file, which a real cook
+matches to within a few bytes. HDR, EXR, DDS and KTX2 sources have no estimate: `info.targets` is
+`[]` and `info.targets_note` says why (the viewer shows the note).
 
 ## Errors
 
@@ -264,8 +285,8 @@ source; derive an editable copy with `editor.prefab_from_model` ([Create prefab 
 | Method | What it does |
 |---|---|
 | `editor.import_dialog_open { paths, folder? }` / `{ reimport }` / `{ close: true }` | Opens the dialog as Content ▸ Import… / Re-import with options… do; answers the state. `close: true` is the dialog's Cancel: it closes the dialog, imports nothing and answers the state. |
-| `editor.import_dialog_state` | `{ open, mode, folder, current, files: [{ source, name, reimport, importer, skipped, settings, invalid, problem, preview, part_options, scene: { meshes: [{ name, key, import, primitives, triangles }], materials: [{ name, key, mode, path, asset, base_color, textures }], clips: [{ animation, duration, frames, import, name, ranges: [{ name, start, end, start_frame, end_frame }] }] } }], error, last_result, material_assets: [{ path, asset }] }`. `mode` is `embedded`, `extract` or `replace`; `part_options` is true for glTF/GLB, FBX and OBJ. |
-| `editor.import_with { paths \| path \| reimport, folder?, file?, settings?, preset?, items?, skip?, apply_to_all? }` | What Import does, in one call: `paths`/`reimport` build the dialog model for this call (the window is untouched); without them the open dialog is imported and closes. `items`: `[{ kind: "clip", animation, import?, name?, ranges?: [{ name, start, end } or { name, start_frame, end_frame }] }]`, `{ kind: "mesh", mesh: <key>, import }` and `{ kind: "material", material: <key>, mode: "embedded" \| "extract" \| "replace", path? }` (extract: an optional `assets/….material.ron`, default next to the model; replace: a path from `material_assets`) for the file at `file` (default the shown one). Answers `{ imported, cooked, skipped, errors, cancelled, settings }` (a re-import: `editor.set_import_settings`' result plus `settings`). |
+| `editor.import_dialog_state` | `{ open, mode, folder, current, files: [{ source, name, reimport, importer, skipped, settings, invalid, problem, preview, part_options, scene: { meshes: [{ name, key, import, primitives, triangles }], materials: [{ name, key, mode, path, asset, base_color, textures }], clips: [{ animation, duration, frames, import, name, ranges: [{ name, start, end, start_frame, end_frame }] }] } }], error, last_result, material_assets: [{ path, asset }], confirming }`. On a re-import each file also carries `structure`: `{ meshes, materials, clips }`, each `{ added, removed }` (mesh keys, material keys, clip names), comparing what the source cooks now with the sub-assets its `.meta` lists from the last cook (`null` when the model was never cooked). `confirming` is true while the window's before/after list asks to apply or cancel. `mode` is `embedded`, `extract` or `replace`; `part_options` is true for glTF/GLB, FBX and OBJ. |
+| `editor.import_with { paths \| path \| reimport, folder?, file?, settings?, preset?, items?, skip?, apply_to_all?, confirm? }` | What Import does, in one call: `paths`/`reimport` build the dialog model for this call (the window is untouched); without them the open dialog is imported and closes. `items`: `[{ kind: "clip", animation, import?, name?, ranges?: [{ name, start, end } or { name, start_frame, end_frame }] }]`, `{ kind: "mesh", mesh: <key>, import }` and `{ kind: "material", material: <key>, mode: "embedded" \| "extract" \| "replace", path? }` (extract: an optional `assets/….material.ron`, default next to the model; replace: a path from `material_assets`) for the file at `file` (default the shown one). Answers `{ imported, cooked, skipped, errors, cancelled, settings }` (a re-import: `editor.set_import_settings`' result plus `settings`). A re-import whose `structure` adds or removes anything is refused with `reimport_structure_changed` (nothing written) unless `confirm: true`. |
 
 | Code (`data.reason`) | When |
 |---|---|
@@ -281,6 +302,7 @@ source; derive an editable copy with `editor.prefab_from_model` ([Create prefab 
 | `import_item_unsupported` | An item kind other than clip, mesh and material, or a mesh/material item on a file that is not a model (glTF/GLB, FBX, OBJ). |
 | `import_material_not_found` | A material item's replace `path` is not a material asset of the project (a `.material.ron` under `assets/` with a `.meta`). |
 | `import_failed` | The `.meta` could not be written before the copy, the import could not start, or an extracted material could not be read or written. |
+| `reimport_structure_changed` | `import_with` on a re-import that adds or removes meshes, materials or clips, without `confirm: true`. Nothing is written; `data.structure` is `[{ name, reimport, changes }]` (`changes` as a file's `structure`). On the open dialog the window shows the same before/after list. |
 | `asset_settings_invalid`, `tools_busy`, `asset_not_imported`, `path_outside_project` | As in the Import settings panel above. |
 
 Tests: `cargo test -p regia_editor --lib import_presets import_dialog` (`save_apply_to_a_selection_and_delete_a_preset`,
@@ -293,7 +315,22 @@ import_dialog` (`a_skipped_mesh_is_not_cooked`, `an_extracted_material_is_writte
 `a_replaced_material_points_at_the_chosen_asset`, `choices_survive_a_reimport`, `part_option_refusals_carry_their_codes`,
 the keyboard test `mesh_and_material_rows_work_from_the_keyboard`) and `cargo test -p regia_asset_pipeline --lib gltf`
 (`gltf_part_keys_match_the_imported_mesh_and_material_paths`, `a_skipped_gltf_mesh_is_not_imported_and_no_other_path_moves`,
-`a_replaced_gltf_material_rebinds_the_model_parts`).
+`a_replaced_gltf_material_rebinds_the_model_parts`). Re-import review (ADR-13431): `cargo test -p regia_editor --lib
+import_dialog` (`reimport_review_lists_a_removed_material_and_can_be_cancelled`,
+`reimport_review_asks_in_the_window_before_importing`, `structure_changes_compare_the_last_cook_with_the_source`,
+`pending_settings_mark_the_reimport_until_it_lands`).
+
+The headless dispatcher regression `reimport_structure_review_from_a_client` in
+`cargo test -p regia_editor --test panels_over_agent` removes one source material,
+checks the review and cancellation, then confirms a re-import with pending
+settings and checks that the marker clears.
+`pending_settings_clear_after_the_window_reimport_job` also checks the window's
+background worker path: the marker stays pending until the worker completes and
+the editor applies its result.
+Large re-import reviews scroll their changed parts while keeping Apply and Cancel
+below the list. The agent's `structure` response retains every change.
+Structural confirmation refusals use `F0002` in `data.code`,
+`reimport_structure_changed` in `data.reason`, and the changes in `data.structure`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

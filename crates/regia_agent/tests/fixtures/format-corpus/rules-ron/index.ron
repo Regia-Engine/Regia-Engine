@@ -29,7 +29,7 @@
             version: 2,
             file: "v2-pause.ron",
             origin: "written by hand for the v2 step (spec 124 § 18, ADR-10374, format batch 3)",
-            exercises: "the top-level `pause:` patch with DO27's policy of § 5.4: rights, a request routing, the either-first budget, resume rights, both countdowns and every remaining field",
+            exercises: "the top-level `pause:` patch with a partner game's policy of § 5.4: rights, a request routing, the either-first budget, resume rights, both countdowns and every remaining field",
         ),
     ],
 )

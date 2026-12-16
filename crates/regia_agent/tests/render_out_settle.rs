@@ -137,11 +137,7 @@ fn run(tag: &str, script: impl FnOnce(&mut Client, &Path) + Send + 'static) -> P
     time.paused = true;
     app.insert_resource(time);
     app.insert_resource(taa_settings());
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 2.6));
     app.world_mut().spawn((
         camera,

@@ -113,7 +113,7 @@ pub fn outline(cut_type: &str, length_mm: f32, width_mm: f32) -> Option<Vec<Vec2
                 v
             }
         }
-        "princess" | "square" => {
+        "princess" => {
             let (a, b) = (l * 0.5, w * 0.5);
             vec![
                 Vec2::new(-a, -b),
@@ -122,6 +122,55 @@ pub fn outline(cut_type: &str, length_mm: f32, width_mm: f32) -> Option<Vec<Vec2
                 Vec2::new(-a, b),
             ]
         }
+        "emerald" | "baguette" | "asscher" | "radiant" => {
+            let (a, b) = (l * 0.5, w * 0.5);
+            let c = (0.14 * w).min(a * 0.45).min(b * 0.45);
+            vec![
+                Vec2::new(-a + c, -b),
+                Vec2::new(a - c, -b),
+                Vec2::new(a, -b + c),
+                Vec2::new(a, b - c),
+                Vec2::new(a - c, b),
+                Vec2::new(-a + c, b),
+                Vec2::new(-a, b - c),
+                Vec2::new(-a, -b + c),
+            ]
+        }
+        "tapered_baguette" => {
+            let (a, b) = (l * 0.5, w * 0.5);
+            let nb = b * 0.6;
+            let c = (0.14 * w).min(a * 0.45).min(nb * 0.45);
+            vec![
+                Vec2::new(-a + c, -nb),
+                Vec2::new(a - c, -b),
+                Vec2::new(a, -b + c),
+                Vec2::new(a, b - c),
+                Vec2::new(a - c, b),
+                Vec2::new(-a + c, nb),
+                Vec2::new(-a, nb - c),
+                Vec2::new(-a, -nb + c),
+            ]
+        }
+        "cushion" => (0..n)
+            .map(|i| {
+                let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                let (c, s) = (t.cos(), t.sin());
+                Vec2::new(
+                    c.signum() * c.abs().sqrt().sqrt() * l * 0.5,
+                    s.signum() * s.abs().sqrt().sqrt() * w * 0.5,
+                )
+            })
+            .collect(),
+        "trillion" => {
+            let (a, b) = (l * 0.5, w * 0.5);
+            vec![Vec2::new(a, 0.0), Vec2::new(-a, b), Vec2::new(-a, -b)]
+        }
+        "rose" => (0..n)
+            .map(|i| {
+                let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                Vec2::new(a.cos(), a.sin()) * (w * 0.5)
+            })
+            .collect(),
         _ => return None,
     };
     Some(pts)
@@ -656,6 +705,14 @@ mod tests {
             ("pear", 4.0, 2.5),
             ("oval", 4.0, 3.0),
             ("princess", 2.0, 2.0),
+            ("emerald", 4.2, 3.0),
+            ("baguette", 5.0, 2.0),
+            ("tapered_baguette", 3.2, 2.0),
+            ("trillion", 3.0, 3.0),
+            ("cushion", 3.0, 3.0),
+            ("radiant", 3.0, 3.0),
+            ("asscher", 3.0, 3.0),
+            ("rose", 3.0, 3.0),
         ] {
             let f = cut_facets(cut, l, w).expect("ok");
             let m = convex_mesh(&f, l, cut, "gem").expect("ok");
@@ -665,10 +722,12 @@ mod tests {
             assert!((hi.y - lo.y - w).abs() < 0.05 * w, "{cut} width {}", hi.y - lo.y);
             assert!(closed(&m), "{cut} closes");
         }
-        assert!(
-            cut_facets("heart", 1.0, 1.0).is_none(),
-            "concave cuts are not stand-ins here"
-        );
+        for unknown in ["heart", "cabochon", "other", "square", "ovl", ""] {
+            assert!(
+                cut_facets(unknown, 1.0, 1.0).is_none(),
+                "{unknown:?} has no convex stand-in here"
+            );
+        }
     }
 
     #[test]

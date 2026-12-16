@@ -614,7 +614,7 @@ pub enum MigrationAction {
     },
 }
 
-/// What the game shows during a migration (DO27's "HOST LOST -> CONNECTION ESTABLISHED -> GAME
+/// What the game shows during a migration (a partner game's "HOST LOST -> CONNECTION ESTABLISHED -> GAME
 /// RESUMING IN 5..1").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationEvent {

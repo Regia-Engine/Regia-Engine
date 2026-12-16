@@ -9,8 +9,8 @@ use regia_ecs::reflect::AppTypeRegistry;
 use regia_scene::components::{EntityGuid, Name, Static, Tags};
 use regia_scene::cooked::CookedScene;
 use regia_scene::level_dir::{
-    self, ENTITIES_DIR, HEADER_FILE, LevelDirtySet, entity_file_text, entity_rel_path, read_level_dir,
-    read_level_source, write_level_dir, write_level_dir_dirty,
+    self, ENTITIES_DIR, HEADER_FILE, LevelDirtySet, entity_file_text, entity_rel_path, read_level_as_stored,
+    read_level_dir, read_level_source, write_level_dir, write_level_dir_dirty,
 };
 use regia_scene::prelude::*;
 use regia_test_utils::unique_temp_dir;
@@ -150,6 +150,54 @@ fn prefab_instances_and_nested_parents_survive_the_round_trip() {
     let mut expected = scene;
     expected.entities.sort_by_key(|e| e.guid);
     assert_eq!(back, expected);
+}
+
+/// A directory with a layer file beside it converts whole under another stem: `merge_level_dir`
+/// folds the layer records of the directory it reads, not of the output, so the output is the
+/// level as its readers see it, and the source keeps its records and its layer file.
+#[test]
+fn a_directory_with_a_layer_file_merges_its_layer_into_another_stem() {
+    let mut whole = generated(2);
+    whole.entities[1].components.insert(
+        "regia_scene::layers::LayerMembership".into(),
+        raw(r#"(layers: ["props"])"#),
+    );
+    let sorted = |scene: &SceneFile| {
+        let mut guids: Vec<Guid> = scene.entities.iter().map(|e| e.guid).collect();
+        guids.sort();
+        guids
+    };
+    let separated: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::from(["props".to_string()]);
+    let (rest, files) = regia_scene::layer_file::split_layers(&whole, &separated);
+    assert_eq!(
+        rest.entities.len(),
+        1,
+        "the member leaves the level's own records"
+    );
+    let tmp = unique_temp_dir("level-dir-layer");
+    let dir = tmp.join("yard.level.d");
+    write_level_dir(&dir, &rest).expect("write the directory form");
+    let layer = regia_scene::layer_file::layer_file_path(&dir, "props");
+    std::fs::write(&layer, files["props"].to_ron_string().expect("ron")).expect("layer file");
+
+    let out = tmp.join("merged.level.ron");
+    level_dir::merge_level_dir(&dir, &out).expect("merge");
+    let merged = read_level_source(&out).expect("the merged level loads");
+    assert_eq!(
+        sorted(&merged),
+        sorted(&whole),
+        "the output holds the layer's record too"
+    );
+    assert!(
+        regia_scene::layer_file::list_layer_files(&out)
+            .expect("list")
+            .is_empty(),
+        "nothing is written beside the output"
+    );
+    let source = read_level_as_stored(&dir).expect("the source still loads");
+    assert_eq!(sorted(&source), sorted(&whole));
+    assert!(layer.is_file(), "the source keeps its layer file");
 }
 
 #[test]

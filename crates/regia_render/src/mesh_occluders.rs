@@ -34,10 +34,28 @@ use crate::runtime::{ExtractedFrame, MeshRenderer};
 /// Most occluders a frame shades at full quality (the nearest to the eye are kept).
 pub const MAX_MESH_OCCLUDERS: usize = 32;
 
-/// Most far-band contact blobs a frame shades past the nearest [`MAX_MESH_OCCLUDERS`] (ADR-7970):
-/// the next nearest proxies that opted in with [`MeshOccluder::far_band`]. Each costs 20 bytes of
-/// the occluder uniform (2.5 KiB for all 128; the block stays under the 16 KiB mobile floor).
+/// Most far-band contact blobs a frame shades past the nearest [`MAX_MESH_OCCLUDERS`] in the
+/// inline uniform block (ADR-7970): the next nearest proxies that opted in with
+/// [`MeshOccluder::far_band`]. Each costs 20 bytes of the occluder uniform (2.5 KiB for all 128;
+/// the block stays under the 16 KiB mobile floor). Storage-capable devices shade beyond this cap
+/// through [`FarOccluderBand`] (ADR-14739).
 pub const MAX_FAR_MESH_OCCLUDERS: usize = 128;
+
+/// Minimum fragment-stage storage buffers required to bind [`FarOccluderBand`] as a read-only
+/// storage buffer (`@group(0) @binding(40)` in forward, `@group(0) @binding(5)` in terrain;
+/// ADR-14739). Devices below this limit keep the inline [`MAX_FAR_MESH_OCCLUDERS`] uniform
+/// fallback so Mobile/minspec (8) and visbuffer/bindless (11-13) limits stay intact.
+pub const FAR_OCCLUDER_MIN_STORAGE_BUFFERS: u32 = 16;
+
+/// Default host budget for far-band contact blobs on the storage backend (4096 × 32 B = 128 KiB;
+/// ADR-14739). Hosts can override it with `FrameRenderer::set_far_occluder_budget`.
+pub const DEFAULT_FAR_OCCLUDER_BUDGET: usize = 4096;
+
+/// Forward view bind group binding index for [`FarOccluderBand`] (`lab_forward.wgsl` group 0).
+pub const FAR_OCCLUDER_STORAGE_BINDING: u32 = 40;
+
+/// Shader define enabled on devices whose view layout carries [`FAR_OCCLUDER_STORAGE_BINDING`].
+pub const FAR_OCCLUDER_STORAGE_DEF: &str = "MESH_OCCLUDER_FAR_STORAGE";
 
 /// Metres over which a far-band proxy's full-quality term fades into its contact blob as its
 /// distance key nears the nearest far-band proxy's (ADR-7970): no hull pops at the
@@ -98,7 +116,9 @@ pub struct MeshOccluder {
 struct OccluderBuildCache {
     occluders: Vec<MeshOccluder>,
     light: OccluderLighting,
+    far_capacity: usize,
     block: MeshOccluderBlock,
+    far_band: FarOccluderBand,
 }
 
 thread_local! {
@@ -107,27 +127,53 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn cached_occluder_block(occluders: &[MeshOccluder], light: &OccluderLighting) -> Option<MeshOccluderBlock> {
+/// Returns the cached block when the inputs match the last pack, copying its far band into
+/// `far_band` in place so a steady frame reuses the caller's allocation.
+fn cached_occluder_pack(
+    occluders: &[MeshOccluder],
+    light: &OccluderLighting,
+    far_capacity: usize,
+    far_band: &mut FarOccluderBand,
+) -> Option<MeshOccluderBlock> {
     OCCLUDER_BUILD.with(|slot| {
         let cache = slot.borrow();
         let cache = cache.as_ref()?;
-        (cache.light == *light && cache.occluders.as_slice() == occluders).then_some(cache.block)
+        let hit = cache.far_capacity == far_capacity
+            && cache.light == *light
+            && cache.occluders.as_slice() == occluders;
+        if !hit {
+            return None;
+        }
+        far_band.blobs.clear();
+        far_band.blobs.extend_from_slice(&cache.far_band.blobs);
+        Some(cache.block)
     })
 }
 
-fn store_cached_occluders(occluders: &[MeshOccluder], light: &OccluderLighting, block: MeshOccluderBlock) {
+fn store_cached_occluders(
+    occluders: &[MeshOccluder],
+    light: &OccluderLighting,
+    far_capacity: usize,
+    block: MeshOccluderBlock,
+    far_band: &FarOccluderBand,
+) {
     OCCLUDER_BUILD.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(cache) = slot.as_mut() {
             cache.occluders.clear();
             cache.occluders.extend_from_slice(occluders);
             cache.light = *light;
+            cache.far_capacity = far_capacity;
             cache.block = block;
+            cache.far_band.blobs.clear();
+            cache.far_band.blobs.extend_from_slice(&far_band.blobs);
         } else {
             *slot = Some(OccluderBuildCache {
                 occluders: occluders.to_vec(),
                 light: *light,
+                far_capacity,
                 block,
+                far_band: far_band.clone(),
             });
         }
     });
@@ -671,6 +717,157 @@ pub struct MeshOccluderBlock {
     pub far_top: [[f32; 4]; MAX_FAR_MESH_OCCLUDERS / 4],
 }
 
+/// One far-band contact blob as stored in the far-band storage buffer (32 bytes; ADR-14739).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct FarOccluderBlob {
+    /// `xy` = footprint center `(x, z)`, `z` = footprint radius, `w` = ground plane height.
+    pub geom: [f32; 4],
+    /// `x` = top height above the ground plane; `yzw` unused.
+    pub top: [f32; 4],
+}
+
+const _: () = assert!(size_of::<FarOccluderBlob>() == 32);
+
+/// Owned far-band contact blob payload for the storage backend (sorted by `geom[0]`; ADR-14739).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FarOccluderBand {
+    /// Sorted contact blobs (`x` ascending) for binary search in the forward and terrain shaders.
+    pub blobs: Vec<FarOccluderBlob>,
+}
+
+impl FarOccluderBand {
+    /// Whether the band contains no far-band blobs.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.blobs.is_empty()
+    }
+
+    /// Number of far-band blobs packed in this band.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.blobs.len()
+    }
+
+    /// Raw bytes of [`Self::blobs`] for GPU upload.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.blobs)
+    }
+
+    /// Moves every far-band blob by `by` (floating-origin rebase, spec 78 § 12.2). Adding a
+    /// constant offset to `x` preserves the sorted order.
+    pub fn shift(&mut self, by: [f32; 3]) {
+        for blob in &mut self.blobs {
+            blob.geom[0] += by[0];
+            blob.geom[1] += by[2];
+            blob.geom[3] += by[1];
+        }
+    }
+
+    /// Evaluates the far-band blobs at `p` (normal `n`) with maximum XZ reach `reach`:
+    /// `(hidden sky share, fill visibility)`. CPU mirror of the storage path in `occ_far_blobs`.
+    #[must_use]
+    pub fn shade_at(&self, reach: f32, p: Vec3, n: Vec3) -> (f32, f32) {
+        let (mut hidden, mut vis) = (0.0, 1.0);
+        if self.blobs.is_empty() {
+            return (hidden, vis);
+        }
+        let start = self.blobs.partition_point(|b| b.geom[0] < p.x - reach);
+        for b in self.blobs.iter().skip(start) {
+            if b.geom[0] > p.x + reach {
+                break;
+            }
+            let o = blob_occlusion(p, n, [b.geom[0], b.geom[1], b.geom[2], b.geom[3], b.top[0]]);
+            hidden += o;
+            vis *= 1.0 - o;
+        }
+        (hidden, vis)
+    }
+}
+
+/// Which GPU backend carries the far-band contact blobs for a device (ADR-14739).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OccluderFarBackend {
+    /// Inline `MeshOccluderBlock::far` / `far_top` uniform arrays (capped at [`MAX_FAR_MESH_OCCLUDERS`]).
+    #[default]
+    Uniform,
+    /// Dedicated read-only storage buffer (`FarOccluderBand`, binding 40 in forward / binding 5 in terrain).
+    Storage,
+}
+
+impl OccluderFarBackend {
+    /// Stable lowercase identifier for diagnostics and the agent protocol.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Uniform => "uniform",
+            Self::Storage => "storage",
+        }
+    }
+}
+
+/// Active far-band backend, effective capacity and host budget reported by diagnostics (ADR-14739).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OccluderFarDiagnostics {
+    /// Selected backend (`Uniform` on low-limit devices or before a device frame; `Storage` otherwise).
+    pub backend: OccluderFarBackend,
+    /// Effective maximum far-band blobs for the active backend and host budget.
+    pub capacity: usize,
+    /// Configured host budget (default [`DEFAULT_FAR_OCCLUDER_BUDGET`]).
+    pub host_budget: usize,
+}
+
+impl Default for OccluderFarDiagnostics {
+    fn default() -> Self {
+        Self {
+            backend: OccluderFarBackend::Uniform,
+            capacity: MAX_FAR_MESH_OCCLUDERS,
+            host_budget: DEFAULT_FAR_OCCLUDER_BUDGET,
+        }
+    }
+}
+
+/// Whether `limits` support binding [`FarOccluderBand`] as a fragment-stage storage buffer
+/// (ADR-14739). Both forward and terrain select the storage backend with this check.
+#[must_use]
+pub fn far_occluder_storage_supported(limits: &wgpu::Limits) -> bool {
+    limits.max_storage_buffers_per_shader_stage >= FAR_OCCLUDER_MIN_STORAGE_BUFFERS
+        && limits.max_storage_buffer_binding_size
+            >= ((MAX_FAR_MESH_OCCLUDERS + 1) * size_of::<FarOccluderBlob>()) as u64
+}
+
+/// Selects the far-band backend and effective blob capacity for `limits` and `host_budget`
+/// (ADR-14739).
+#[must_use]
+pub fn far_occluder_capacity(limits: &wgpu::Limits, host_budget: usize) -> (OccluderFarBackend, usize) {
+    if far_occluder_storage_supported(limits) {
+        let device_max =
+            usize::try_from(limits.max_storage_buffer_binding_size / size_of::<FarOccluderBlob>() as u64)
+                .unwrap_or(usize::MAX);
+        (OccluderFarBackend::Storage, host_budget.min(device_max))
+    } else {
+        (
+            OccluderFarBackend::Uniform,
+            host_budget.min(MAX_FAR_MESH_OCCLUDERS),
+        )
+    }
+}
+
+/// Adds [`FAR_OCCLUDER_STORAGE_DEF`] to forward shader defines when `device` supports the
+/// far-band storage binding.
+pub(crate) fn add_forward_defs(
+    device: &wgpu::Device,
+    defs: &mut std::collections::HashMap<String, naga_oil::compose::ShaderDefValue>,
+) {
+    if far_occluder_storage_supported(&device.limits()) {
+        defs.insert(
+            FAR_OCCLUDER_STORAGE_DEF.to_string(),
+            naga_oil::compose::ShaderDefValue::Bool(true),
+        );
+    }
+}
+
 /// How a frame's proxies split between the bands (`render.mesh_occluders` `bands`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OccluderBands {
@@ -837,22 +1034,59 @@ impl MeshOccluderBlock {
 
     /// Packs `occluders` (nearest [`MAX_MESH_OCCLUDERS`] to the eye) with their face radiance,
     /// and the next nearest [`MAX_FAR_MESH_OCCLUDERS`] that opted into the far band
-    /// ([`MeshOccluder::far_band`]) as contact blobs.
+    /// ([`MeshOccluder::far_band`]) as contact blobs in the inline uniform block.
     #[must_use]
     pub fn build(occluders: &[MeshOccluder], light: &OccluderLighting) -> Self {
+        Self::build_with_far_band(occluders, light, MAX_FAR_MESH_OCCLUDERS).0
+    }
+
+    /// Packs `occluders` with up to `far_capacity` opted-in far-band contact blobs (ADR-14739).
+    ///
+    /// Returns the uniform [`MeshOccluderBlock`] (whose `header[2]` records the full packed far
+    /// count, `header[3]` records proxies dropped past `MAX_MESH_OCCLUDERS + far_capacity`,
+    /// `grid[3]` records the maximum reach across all packed far blobs, and `far`/`far_top` hold
+    /// up to the first [`MAX_FAR_MESH_OCCLUDERS`] blobs) together with the complete
+    /// [`FarOccluderBand`] for storage-backed shaders.
+    #[must_use]
+    pub fn build_with_far_band(
+        occluders: &[MeshOccluder],
+        light: &OccluderLighting,
+        far_capacity: usize,
+    ) -> (Self, FarOccluderBand) {
+        let mut far_band = FarOccluderBand::default();
+        let block = Self::build_with_far_band_into(occluders, light, far_capacity, &mut far_band);
+        (block, far_band)
+    }
+
+    /// [`Self::build_with_far_band`] writing the far band into `far_band`, whose allocation is
+    /// reused: a frame whose proxies and lighting match the previous pack copies the cached
+    /// blobs without allocating.
+    pub fn build_with_far_band_into(
+        occluders: &[MeshOccluder],
+        light: &OccluderLighting,
+        far_capacity: usize,
+        far_band: &mut FarOccluderBand,
+    ) -> Self {
         if occluders.is_empty() {
+            far_band.blobs.clear();
             return Self::default();
         }
-        if let Some(block) = cached_occluder_block(occluders, light) {
+        if let Some(block) = cached_occluder_pack(occluders, light, far_capacity, far_band) {
             return block;
         }
-        let block = assemble_occluder_block(occluders, light);
-        store_cached_occluders(occluders, light, block);
+        let (block, built) = assemble_occluder_pack(occluders, light, far_capacity);
+        store_cached_occluders(occluders, light, far_capacity, block, &built);
+        far_band.blobs.clear();
+        far_band.blobs.extend_from_slice(&built.blobs);
         block
     }
 }
 
-fn assemble_occluder_block(occluders: &[MeshOccluder], light: &OccluderLighting) -> MeshOccluderBlock {
+fn assemble_occluder_pack(
+    occluders: &[MeshOccluder],
+    light: &OccluderLighting,
+    far_capacity: usize,
+) -> (MeshOccluderBlock, FarOccluderBand) {
     let mut block = MeshOccluderBlock::default();
     let pi = std::f32::consts::PI;
     let l = Vec3::from_array(light.toward_sun).normalize_or_zero();
@@ -893,13 +1127,13 @@ fn assemble_occluder_block(occluders: &[MeshOccluder], light: &OccluderLighting)
         .map(|o| ((Vec3::from_array(o.center) - eye).length() - o.radius(), o))
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // The far band (ADR-7970): the next nearest opted-in proxies past the full-quality cap, as
-    // contact blobs sorted by x (the shaders binary-search the x range a pixel can reach).
+    // The far band (ADR-7970, ADR-14739): the next nearest opted-in proxies past the full-quality
+    // cap, up to `far_capacity`, as contact blobs sorted by x for the shaders' binary search.
     let mut far: Vec<(f32, [f32; 5])> = order
         .iter()
         .skip(MAX_MESH_OCCLUDERS)
         .filter(|(_, o)| o.far_band)
-        .take(MAX_FAR_MESH_OCCLUDERS)
+        .take(far_capacity)
         .map(|(key, o)| (*key, o.contact_blob()))
         .collect();
     // The nearest far-band proxy's key: an opted-in near proxy within `FAR_BAND_FADE` of it
@@ -907,9 +1141,16 @@ fn assemble_occluder_block(occluders: &[MeshOccluder], light: &OccluderLighting)
     let cut = far.first().map(|(key, _)| *key);
     far.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
     let mut far_reach: f32 = 0.0;
+    let mut far_blobs_out = Vec::with_capacity(far.len());
     for (i, (_, blob)) in far.iter().enumerate() {
-        block.far[i] = [blob[0], blob[1], blob[2], blob[3]];
-        block.far_top[i / 4][i % 4] = blob[4];
+        if i < MAX_FAR_MESH_OCCLUDERS {
+            block.far[i] = [blob[0], blob[1], blob[2], blob[3]];
+            block.far_top[i / 4][i % 4] = blob[4];
+        }
+        far_blobs_out.push(FarOccluderBlob {
+            geom: [blob[0], blob[1], blob[2], blob[3]],
+            top: [blob[4], 0.0, 0.0, 0.0],
+        });
         far_reach = far_reach.max(BLOB_OUTER * blob[2].max(BLOB_MIN));
     }
     let far_count = far.len();
@@ -940,7 +1181,7 @@ fn assemble_occluder_block(occluders: &[MeshOccluder], light: &OccluderLighting)
     block.header = [count as f32, FILL_SHADOW_RADIUS, far_count as f32, dropped as f32];
     block.build_grid(count);
     block.grid[3] = far_reach;
-    block
+    (block, FarOccluderBand { blobs: far_blobs_out })
 }
 
 /// A sphere holding every point the occluder's terms reach: the box term within
@@ -1050,6 +1291,19 @@ fn gpu_occluder(
 /// `terrain` selects the terrain receiver (no ground-shadow polygon; the hidden light is sky).
 #[must_use]
 pub fn occluder_light(block: &MeshOccluderBlock, p: Vec3, n: Vec3, terrain: bool) -> ([f32; 3], f32) {
+    occluder_light_with_far(block, None, p, n, terrain)
+}
+
+/// [`occluder_light`] using `far` (when `Some`) for the far-band storage backend (ADR-14739), or
+/// the inline uniform arrays of `block` when `None`.
+#[must_use]
+pub fn occluder_light_with_far(
+    block: &MeshOccluderBlock,
+    far: Option<&FarOccluderBand>,
+    p: Vec3,
+    n: Vec3,
+    terrain: bool,
+) -> ([f32; 3], f32) {
     let mut delta = Vec3::ZERO;
     let mut fill_vis = 1.0;
     let sky = Vec3::from_slice(&block.sky[..3]);
@@ -1156,7 +1410,10 @@ pub fn occluder_light(block: &MeshOccluderBlock, p: Vec3, n: Vec3, terrain: bool
             fill_vis *= fill_near;
         }
     }
-    let (hidden, vis) = far_blobs(block, p, n);
+    let (hidden, vis) = match far {
+        Some(band) => band.shade_at(block.grid[3], p, n),
+        None => far_blobs(block, p, n),
+    };
     delta -= sky * hidden;
     fill_vis *= vis;
     (delta.to_array(), fill_vis)
@@ -1227,7 +1484,22 @@ fn far_blobs(block: &MeshOccluderBlock, p: Vec3, n: Vec3) -> (f32, f32) {
 /// terms'.
 #[must_use]
 pub fn far_band_shade(block: &MeshOccluderBlock, p: Vec3, n: Vec3) -> f32 {
-    let mut vis = far_blobs(block, p, n).1;
+    far_band_shade_with_far(block, None, p, n)
+}
+
+/// [`far_band_shade`] using `far` (when `Some`) for the far-band storage backend (ADR-14739), or
+/// the inline uniform arrays of `block` when `None`.
+#[must_use]
+pub fn far_band_shade_with_far(
+    block: &MeshOccluderBlock,
+    far: Option<&FarOccluderBand>,
+    p: Vec3,
+    n: Vec3,
+) -> f32 {
+    let mut vis = match far {
+        Some(band) => band.shade_at(block.grid[3], p, n).1,
+        None => far_blobs(block, p, n).1,
+    };
     let listed = block.cell_mask(p);
     let n_occ = block.count().min(MAX_MESH_OCCLUDERS);
     for (index, (occ, bound)) in block.items.iter().zip(&block.bounds).take(n_occ).enumerate() {
@@ -1372,6 +1644,8 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
                 shadow
             }
         ),
+        // The far-band storage element (`mesh_occ_far`, forward group 0 binding 40).
+        crate::contract_row!("", "FarOccluderBlob", FarOccluderBlob { geom, top }),
     ]
 }
 
@@ -2244,5 +2518,82 @@ mod tests {
         moved.eye[0] += 25.0;
         let _ = MeshOccluderBlock::build(&proxies, &moved);
         assert_eq!(hull_calls(), 2, "a moved eye rebuilds the hull");
+    }
+
+    #[test]
+    fn storage_far_band_packs_beyond_160_and_agrees_with_shift() {
+        let proxies: Vec<MeshOccluder> = (0..200)
+            .map(|k| hull_at(Vec3::new(8.0 * (k % 20) as f32, 0.5, 8.0 * (k / 20) as f32)))
+            .collect();
+        let light = europa_at_origin();
+        let (block, far_band) = MeshOccluderBlock::build_with_far_band(&proxies, &light, 512);
+        assert_eq!(
+            block.bands(),
+            OccluderBands {
+                near: MAX_MESH_OCCLUDERS,
+                far: 200 - MAX_MESH_OCCLUDERS,
+                dropped: 0,
+            }
+        );
+        assert_eq!(far_band.len(), 200 - MAX_MESH_OCCLUDERS);
+        assert!(
+            far_band.blobs.windows(2).all(|w| w[0].geom[0] <= w[1].geom[0]),
+            "storage far band stays sorted by x"
+        );
+        // The farthest proxy (past uniform slot 128) still shades the ground under it.
+        let farthest = proxies.last().expect("farthest proxy");
+        let under = Vec3::new(farthest.center[0], farthest.ground_y, farthest.center[2]);
+        let storage_vis = far_band_shade_with_far(&block, Some(&far_band), under, Vec3::Y);
+        assert!(
+            storage_vis < 0.85,
+            "storage far band shades past 128: {storage_vis}"
+        );
+
+        // Floating-origin rebase shifts both block and storage far band identically.
+        let by = Vec3::new(1024.0, 3.0, -2048.0);
+        let mut shifted_block = block;
+        shifted_block.shift(by.to_array());
+        let mut shifted_far = far_band.clone();
+        shifted_far.shift(by.to_array());
+        for o in [&proxies[0], &proxies[100], farthest] {
+            let p = Vec3::new(o.center[0] + 0.5, o.ground_y, o.center[2] - 0.3);
+            let a = occluder_light_with_far(&block, Some(&far_band), p, Vec3::Y, true);
+            let b = occluder_light_with_far(&shifted_block, Some(&shifted_far), p + by, Vec3::Y, true);
+            for c in 0..3 {
+                assert!((a.0[c] - b.0[c]).abs() < 1e-3, "delta[{c}]: {a:?} vs {b:?}");
+            }
+            assert!((a.1 - b.1).abs() < 1e-3, "fill: {a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn far_occluder_capacity_selects_storage_or_uniform_fallback() {
+        let desktop = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: FAR_OCCLUDER_MIN_STORAGE_BUFFERS,
+            max_storage_buffer_binding_size: 1 << 20,
+            ..Default::default()
+        };
+        assert_eq!(
+            far_occluder_capacity(&desktop, DEFAULT_FAR_OCCLUDER_BUDGET),
+            (OccluderFarBackend::Storage, DEFAULT_FAR_OCCLUDER_BUDGET)
+        );
+        assert_eq!(
+            far_occluder_capacity(&desktop, 256),
+            (OccluderFarBackend::Storage, 256)
+        );
+
+        let mut mobile = desktop.clone();
+        mobile.max_storage_buffers_per_shader_stage = FAR_OCCLUDER_MIN_STORAGE_BUFFERS - 1;
+        assert_eq!(
+            far_occluder_capacity(&mobile, DEFAULT_FAR_OCCLUDER_BUDGET),
+            (OccluderFarBackend::Uniform, MAX_FAR_MESH_OCCLUDERS)
+        );
+
+        let mut tight_binding = desktop;
+        tight_binding.max_storage_buffer_binding_size = (200 * size_of::<FarOccluderBlob>()) as u64;
+        assert_eq!(
+            far_occluder_capacity(&tight_binding, DEFAULT_FAR_OCCLUDER_BUDGET),
+            (OccluderFarBackend::Storage, 200)
+        );
     }
 }

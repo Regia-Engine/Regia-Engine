@@ -807,11 +807,10 @@ impl Joint {
         })
     }
 
-    /// Box3D's `b3PrepareJoint` and the shared head of every `b3Prepare*Joint`.
-    pub(crate) fn prepare(&mut self, a: &JointBody, b: &JointBody, ctx: &JointContext<'_>) {
+    fn build_prep(&self, a: &JointBody, b: &JointBody, ctx: &JointContext<'_>) -> Prep {
         let hertz = det_min(self.constraint_hertz, 0.25 * ctx.inv_h);
         let inv_sum = a.inv_inertia_world.add_m(b.inv_inertia_world);
-        self.prep = Prep {
+        Prep {
             inv_mass_a: a.inv_mass,
             inv_mass_b: b.inv_mass,
             inv_i_a: a.inv_inertia_world,
@@ -829,7 +828,12 @@ impl Joint {
                 b.transform.q.mul_quat(self.local_frame_b.q),
             ),
             delta_center: b.center - a.center,
-        };
+        }
+    }
+
+    /// Box3D's `b3PrepareJoint` and the shared head of every `b3Prepare*Joint`.
+    pub(crate) fn prepare(&mut self, a: &JointBody, b: &JointBody, ctx: &JointContext<'_>) {
+        self.prep = self.build_prep(a, b, ctx);
         let p = &self.prep;
         match &mut self.kind {
             JointKind::Distance(j) => j.prepare(p, ctx),
@@ -844,6 +848,73 @@ impl Joint {
             JointKind::SwingTwist(j) => j.prepare(p, ctx),
             JointKind::SixDof(j) => j.prepare(p, ctx),
         }
+    }
+
+    /// Apply this joint's prepared warm-start wrench to `states` using stack-local state copies,
+    /// without mutating the stored joint or allocating for boxed joint variants.
+    pub(crate) fn preview_warm_start(
+        &self,
+        a: &JointBody,
+        b: &JointBody,
+        ctx: &JointContext<'_>,
+        states: &mut [BodyState],
+    ) {
+        let p = self.build_prep(a, b, ctx);
+        let (mut sa, mut sb) = load_states(states, &p);
+        match &self.kind {
+            JointKind::Distance(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Filter => return,
+            JointKind::Motor(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Prismatic(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Revolute(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Spherical(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Weld(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Wheel(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::Cone(j) => {
+                let mut copy = j.clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::SwingTwist(j) => {
+                let mut copy = (**j).clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+            JointKind::SixDof(j) => {
+                let mut copy = (**j).clone();
+                copy.prepare(&p, ctx);
+                copy.warm_start(&p, &mut sa, &mut sb);
+            }
+        }
+        store_states(states, &p, &sa, &sb);
     }
 
     /// Box3D's `b3WarmStartJoint`.
@@ -902,6 +973,27 @@ impl Joint {
             JointKind::SixDof(j) => (j.linear_impulse(&self.prep), j.torque(&self.prep, inv_h)),
         };
         (linear_impulse * inv_h, torque.length())
+    }
+
+    /// The world-space linear and angular impulses (`N*s`, `N*m*s`) the joint applied on the last
+    /// substep, the vector form of [`Self::reaction`] before it is divided by the substep.
+    /// `axis` is the unit anchor-to-anchor direction a distance joint pushes along (zero when the
+    /// anchors coincide). Every kind's torque is its angular impulse scaled by `inv_h`, so the
+    /// angular impulse is the torque at `inv_h = 1`.
+    pub(crate) fn reaction_impulses(&self, axis: Vec3) -> (Vec3, Vec3) {
+        match &self.kind {
+            JointKind::Distance(j) => (axis.scale(j.axial_impulse()), Vec3::ZERO),
+            JointKind::Filter => (Vec3::ZERO, Vec3::ZERO),
+            JointKind::Motor(j) => (j.linear_impulse_vec(), j.torque(1.0)),
+            JointKind::Prismatic(j) => (j.linear_impulse_vec(), j.torque(1.0)),
+            JointKind::Revolute(j) => (j.linear_impulse, j.torque(1.0)),
+            JointKind::Spherical(j) => (j.linear_impulse, j.torque(1.0)),
+            JointKind::Weld(j) => (j.linear_impulse, j.angular_impulse),
+            JointKind::Wheel(j) => (j.linear_impulse_vec(&self.prep), j.torque(&self.prep, 1.0)),
+            JointKind::Cone(j) => (j.point.total_lambda, j.torque(1.0)),
+            JointKind::SwingTwist(j) => (j.point.total_lambda, j.torque(&self.prep, 1.0)),
+            JointKind::SixDof(j) => (j.linear_impulse_vec(&self.prep), j.torque(&self.prep, 1.0)),
+        }
     }
 
     /// Whether the joint holds the two anchor points together.
@@ -1187,6 +1279,31 @@ impl JointSet {
             order.extend_from_slice(list);
         }
         order
+    }
+
+    /// Populate `out` with the solve order (overflow first, then colors `0..OVERFLOW_INDEX`),
+    /// reusing `color_lists` and `out` to avoid steady-state per-step heap allocations.
+    pub(crate) fn fill_stage_order(&self, color_lists: &mut Vec<Vec<i32>>, out: &mut Vec<i32>) {
+        out.clear();
+        if self.joints.is_empty() {
+            return;
+        }
+        color_lists.resize_with(GRAPH_COLOR_COUNT, Vec::new);
+        for list in color_lists.iter_mut() {
+            list.clear();
+        }
+        for (id, j) in self.joints.iter().enumerate() {
+            if let Some(j) = j
+                && j.enabled
+                && j.color != NULL
+            {
+                color_lists[j.color as usize].push(id as i32);
+            }
+        }
+        out.extend_from_slice(&color_lists[OVERFLOW_INDEX]);
+        for list in &color_lists[..OVERFLOW_INDEX] {
+            out.extend_from_slice(list);
+        }
     }
 
     /// Prepare every joint in `order` (Box3D's `b3PrepareJointsTask`) and clear the threshold flags.

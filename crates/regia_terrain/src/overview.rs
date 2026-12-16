@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU-only north-up shaded terrain overviews (ADR-8063).
 //!
-//! Behavior requirements: DO27 `tools/ops/gen_map_overviews.py`, d6ed37677
-//! (regia-absorb-1). Original Rust implementation;
-//! no Python, map presets or game assets. Area averaging, a separable five-tap
+//! Area averaging, a separable five-tap
 //! binomial Gaussian approximation, finite-difference Lambert shading, percentile
 //! elevation and contour bands operate only on this preview, never the source.
 //!
@@ -13,6 +11,11 @@
 //! observer ([`bake_overview_registered`]). The registered artifact (descriptor, cache, atomic
 //! publication) is `crate::overview_artifact`. Overview images are presentation-only: nothing in
 //! the simulation reads them.
+//!
+//! ADR-14179 adds a slope layer ([`OverviewLayer::Slope`]: each pixel colored by the ground's
+//! slope on a 0 to [`SLOPE_RAMP_MAX_DEG`] ramp, [`slope_rgb`]) and a passability overlay
+//! ([`OverviewSettings::passable_max_slope_deg`]: pixels steeper than a walker's maximum slope are
+//! hatched with [`IMPASSABLE_RGB`]).
 
 use std::ops::ControlFlow;
 
@@ -51,6 +54,70 @@ impl OverviewFit {
     }
 }
 
+/// What an overview pixel's color shows (ADR-14179).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverviewLayer {
+    /// Gray Lambert relief modulated by elevation (the legacy look).
+    #[default]
+    Shaded,
+    /// The ground's slope through [`slope_rgb`]: green when flat, yellow at half of
+    /// [`SLOPE_RAMP_MAX_DEG`], dark brown at it and steeper. `relief` does not scale it.
+    Slope,
+}
+
+impl OverviewLayer {
+    /// The stable name (`"shaded"`, `"slope"`) the agent, CLI and descriptor use.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shaded => "shaded",
+            Self::Slope => "slope",
+        }
+    }
+
+    /// Parses [`Self::as_str`]'s names.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "shaded" => Some(Self::Shaded),
+            "slope" => Some(Self::Slope),
+            _ => None,
+        }
+    }
+}
+
+/// The slope, in degrees, at the steep end of the [`OverviewLayer::Slope`] ramp.
+pub const SLOPE_RAMP_MAX_DEG: f32 = 45.0;
+
+/// The [`OverviewLayer::Slope`] ramp's colors at 0, half of and all of [`SLOPE_RAMP_MAX_DEG`]; a
+/// slope between two stops blends them linearly.
+pub const SLOPE_RAMP_RGB: [[u8; 3]; 3] = [[46, 125, 50], [240, 220, 70], [120, 60, 30]];
+
+/// The hatch color of pixels steeper than [`OverviewSettings::passable_max_slope_deg`]: cyan,
+/// never a shade of the gray relief, a color of the slope ramp, [`MISSING_RGB`],
+/// [`LETTERBOX_RGB`] or [`MARKER_RGB`].
+pub const IMPASSABLE_RGB: [u8; 3] = [0, 255, 255];
+
+/// The hatch period in pixels: an impassable pixel `(x, y)` is painted [`IMPASSABLE_RGB`] when
+/// `(x + y) % IMPASSABLE_HATCH_PIXELS == 0`, so the layer under it stays readable.
+pub const IMPASSABLE_HATCH_PIXELS: u32 = 4;
+
+/// The [`OverviewLayer::Slope`] color of a slope in degrees (NaN reads as flat).
+#[must_use]
+pub fn slope_rgb(slope_deg: f32) -> [u8; 3] {
+    let t = if slope_deg.is_nan() {
+        0.0
+    } else {
+        (slope_deg / SLOPE_RAMP_MAX_DEG).clamp(0.0, 1.0) * 2.0
+    };
+    let (a, b, f) = if t <= 1.0 {
+        (SLOPE_RAMP_RGB[0], SLOPE_RAMP_RGB[1], t)
+    } else {
+        (SLOPE_RAMP_RGB[1], SLOPE_RAMP_RGB[2], t - 1.0)
+    };
+    std::array::from_fn(|i| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * f).round() as u8)
+}
+
 /// Appearance and output budgets of a terrain preview.
 #[derive(Clone, Debug)]
 pub struct OverviewSettings {
@@ -76,6 +143,12 @@ pub struct OverviewSettings {
     pub frame_pixels: u32,
     /// How the source rectangle fills `size` (ADR-8596); the default is the legacy stretch.
     pub fit: OverviewFit,
+    /// What the pixel colors show (ADR-14179); the default is the legacy shaded relief.
+    pub layer: OverviewLayer,
+    /// A walker's maximum slope in degrees, in `(0, 90)`: pixels steeper than it are hatched with
+    /// [`IMPASSABLE_RGB`] over either layer. `None` (the default) draws no hatch. A navmesh
+    /// agent's `max_slope` is in radians: convert it.
+    pub passable_max_slope_deg: Option<f32>,
 }
 
 impl Default for OverviewSettings {
@@ -91,6 +164,8 @@ impl Default for OverviewSettings {
             contrast: 1.0,
             frame_pixels: 0,
             fit: OverviewFit::Stretch,
+            layer: OverviewLayer::Shaded,
+            passable_max_slope_deg: None,
         }
     }
 }
@@ -333,11 +408,7 @@ pub fn bake_overview_registered(
 ) -> Result<RegisteredOverview, SourceError> {
     let [width, height] = settings.size;
     let count = u64::from(width) * u64::from(height);
-    if width < 2 || height < 2 || count > settings.max_pixels as u64 || count > (usize::MAX / 24) as u64 {
-        return Err(SourceError(
-            "overview size must be at least 2x2 and fit max_pixels".into(),
-        ));
-    }
+    validate_settings(settings)?;
     let content_px = match settings.fit {
         OverviewFit::Stretch => [0, 0, width, height],
         OverviewFit::PreserveAspect => fit_content(source, settings.size),
@@ -345,7 +416,8 @@ pub fn bake_overview_registered(
     let mapping = OverviewMapping::of_source(source, settings.size, content_px);
     let mut inner = settings.clone();
     inner.size = [content_px[2], content_px[3]];
-    let (content, elevation_range_m) = bake_content(source, &inner, &mut observer)?;
+    let (content, elevation_range_m) =
+        bake_content(source, &inner, [content_px[0], content_px[1]], &mut observer)?;
     let image = if content_px == [0, 0, width, height] {
         content
     } else {
@@ -445,21 +517,17 @@ pub fn draw_markers(
         .collect()
 }
 
-/// The bake of the source rectangle at `settings.size`, and the elevation range of its brightness.
-fn bake_content(
-    source: &TerrainSource,
-    settings: &OverviewSettings,
-    observer: &mut dyn FnMut(OverviewProgress) -> ControlFlow<()>,
-) -> Result<(OverviewImage, [f64; 2]), SourceError> {
+/// Validates `settings` before any cache lookup or pixel allocation.
+pub(crate) fn validate_settings(settings: &OverviewSettings) -> Result<(), SourceError> {
     let [width, height] = settings.size;
     let count = u64::from(width) * u64::from(height);
-    let light = settings.light.map(f64::from);
-    let light_len = light.iter().map(|v| v * v).sum::<f64>().sqrt();
     if width < 2 || height < 2 || count > settings.max_pixels as u64 || count > (usize::MAX / 24) as u64 {
         return Err(SourceError(
             "overview size must be at least 2x2 and fit max_pixels".into(),
         ));
     }
+    let light = settings.light.map(f64::from);
+    let light_len = light.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !settings.relief.is_finite()
         || settings.relief < 0.0
         || settings.blur_passes > 8
@@ -473,11 +541,32 @@ fn bake_content(
             .contour_step_m
             .is_some_and(|v| !v.is_finite() || v <= 0.0)
         || settings.frame_pixels > width.min(height) / 2
+        || settings
+            .passable_max_slope_deg
+            .is_some_and(|v| !(v > 0.0 && v < 90.0))
     {
         return Err(SourceError(
-            "invalid overview relief, blur, light, ambient, contrast, contour or frame".into(),
+            "invalid overview relief, blur, light, ambient, contrast, contour, frame or passable slope"
+                .into(),
         ));
     }
+    Ok(())
+}
+
+/// The bake of the source rectangle at `settings.size`, and the elevation range of its brightness.
+/// `hatch_origin` is the rectangle's top-left pixel in the final image so the passability hatch
+/// stays aligned with image pixel coordinates `(px, py)` under [`OverviewFit::PreserveAspect`].
+fn bake_content(
+    source: &TerrainSource,
+    settings: &OverviewSettings,
+    hatch_origin: [u32; 2],
+    observer: &mut dyn FnMut(OverviewProgress) -> ControlFlow<()>,
+) -> Result<(OverviewImage, [f64; 2]), SourceError> {
+    validate_settings(settings)?;
+    let [width, height] = settings.size;
+    let count = u64::from(width) * u64::from(height);
+    let light = settings.light.map(f64::from);
+    let light_len = light.iter().map(|v| v * v).sum::<f64>().sqrt();
     let light = light.map(|v| v / light_len);
     let masked = source.missing_samples() > 0;
     let steps = 2 * height + u32::from(settings.blur_passes);
@@ -539,6 +628,33 @@ fn bake_content(
             }
             let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
             let (top, bottom) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            // Rise over run of the preview heights, unexaggerated.
+            let sx = (at(y * w + right, value) - at(y * w + left, value)) / ((right - left) as f64 * dx);
+            let sz = (at(bottom * w + x, value) - at(top * w + x, value)) / ((bottom - top) as f64 * dz);
+            let slope_deg = sx.hypot(sz).atan().to_degrees();
+            let contour = settings.contour_step_m.is_some_and(|step| {
+                let band = |v: f64| (v / f64::from(step)).floor();
+                (x > 0 && band(value) != band(at(y * w + x - 1, value)))
+                    || (y > 0 && band(value) != band(at((y - 1) * w + x, value)))
+            });
+            let impassable = !framed
+                && settings
+                    .passable_max_slope_deg
+                    .is_some_and(|max| slope_deg > f64::from(max));
+            if impassable
+                && (x + hatch_origin[0] as usize + y + hatch_origin[1] as usize)
+                    .is_multiple_of(IMPASSABLE_HATCH_PIXELS as usize)
+            {
+                rgb.extend_from_slice(&IMPASSABLE_RGB);
+                continue;
+            }
+            if settings.layer == OverviewLayer::Slope && !framed {
+                let color = slope_rgb(slope_deg as f32);
+                let k = if contour { 0.7 } else { 1.0 };
+                rgb.extend(color.map(|c| (f64::from(c) * k).round() as u8));
+                continue;
+            }
+            // The legacy expression order keeps shaded images byte-identical to earlier releases.
             let gx = (at(y * w + right, value) - at(y * w + left, value)) * f64::from(settings.relief)
                 / ((right - left) as f64 * dx);
             let gy = (at(bottom * w + x, value) - at(top * w + x, value)) * f64::from(settings.relief)
@@ -554,13 +670,8 @@ fn bake_content(
             let mut lum =
                 (f64::from(settings.ambient) + (shade - flat) * f64::from(settings.contrast)).clamp(0.0, 1.0);
             lum *= 0.7 + 0.3 * elevation;
-            if let Some(step) = settings.contour_step_m {
-                let band = |v: f64| (v / f64::from(step)).floor();
-                if (x > 0 && band(value) != band(at(y * w + x - 1, value)))
-                    || (y > 0 && band(value) != band(at((y - 1) * w + x, value)))
-                {
-                    lum *= 0.7;
-                }
+            if contour {
+                lum *= 0.7;
             }
             if framed {
                 lum = 0.5;

@@ -403,6 +403,26 @@ pub struct GemCut {
     pub size_mm: Vec<f64>,
 }
 
+/// Every `cut_type` value allowed by `jewelry.part_kit/1`.
+pub const CONTRACT_CUT_TYPES: [&str; 16] = [
+    "round_brilliant",
+    "marquise",
+    "pear",
+    "princess",
+    "heart",
+    "oval",
+    "emerald",
+    "baguette",
+    "tapered_baguette",
+    "trillion",
+    "cushion",
+    "radiant",
+    "asscher",
+    "rose",
+    "cabochon",
+    "other",
+];
+
 impl PartKit {
     /// Parse a kit from JSON bytes.
     pub fn from_json(bytes: &[u8]) -> Result<Self, LoadError> {
@@ -413,6 +433,14 @@ impl PartKit {
                 "`{}` is not a part kit (schema `{}`)",
                 kit.kit_id, kit.schema
             )));
+        }
+        for cut in &kit.gem_cuts {
+            if !CONTRACT_CUT_TYPES.contains(&cut.cut_type.as_str()) {
+                return Err(LoadError::bad(format!(
+                    "part kit `{}`: gem cut `{}` has unknown cut_type `{}`",
+                    kit.kit_id, cut.cut_id, cut.cut_type
+                )));
+            }
         }
         Ok(kit)
     }
@@ -504,5 +532,40 @@ impl MaterialLibrary {
                 let material = gem?.get("material")?.as_str()?;
                 self.materials.iter().find(|m| m.material_id == material)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_kit_refuses_unknown_or_missing_cut_type() {
+        let missing = br#"{
+            "schema": "jewelry.part_kit/1",
+            "kit_id": "test-kit",
+            "house": "shared",
+            "gem_cuts": [{ "cut_id": "c1", "size_mm": [3.0] }]
+        }"#;
+        assert!(PartKit::from_json(missing).is_err());
+
+        let unknown = br#"{
+            "schema": "jewelry.part_kit/1",
+            "kit_id": "test-kit",
+            "house": "shared",
+            "gem_cuts": [{ "cut_id": "c1", "cut_type": "ovl", "size_mm": [3.0] }]
+        }"#;
+        let err = PartKit::from_json(unknown).expect_err("unknown cut_type");
+        assert!(err.to_string().contains("c1"), "{err}");
+        assert!(err.to_string().contains("ovl"), "{err}");
+
+        let valid = br#"{
+            "schema": "jewelry.part_kit/1",
+            "kit_id": "test-kit",
+            "house": "shared",
+            "gem_cuts": [{ "cut_id": "c1", "cut_type": "oval", "size_mm": [4.2, 3.0] }]
+        }"#;
+        let kit = PartKit::from_json(valid).expect("valid contract cut");
+        assert_eq!(kit.gem_cuts[0].cut_type, "oval");
     }
 }

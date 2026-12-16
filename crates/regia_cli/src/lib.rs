@@ -29,3 +29,5 @@ pub mod package_codecs;
 pub mod play_physical;
 // The browser game package: `regia.web_package/1`, budgets, header recipes (spec 141 § 2, ADR-11454).
 pub mod web_package;
+// Shared project upgrade inspection and migrators (ADR-11497).
+pub use regia_project_upgrade::upgrade_project;

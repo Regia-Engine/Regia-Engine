@@ -23,7 +23,7 @@
 //! | the `Passages` render mesh (presentation section, [`crate::render`]): every canonical face subdivided, displacement 0, the mouth cut quads | yes (W-07) | |
 //! | displaced render detail (`look.detail`): a sum of absolute displacements above 0.05 m is `render_off_collision`; a smaller non-zero displacement is refused | `render_off_collision` / refused | W-16 |
 //!
-//! **Load-time conditioning is a cook step (E6).** T3 conditions DO27's tunnel mesh when it loads
+//! **Load-time conditioning is a cook step (E6).** T3 conditions a partner game's tunnel mesh when it loads
 //! it; here the cook does it once and the run time never conditions:
 //! - **weld**: a floor vertex up to [`WELD_MAX_MM`] over the ground goes onto it (every triangle
 //!   sharing that vertex moves with it, so the mesh stays closed);
@@ -89,7 +89,7 @@ pub struct CookInputs<'a> {
     pub document: &'a [u8],
     /// The heightfield.
     pub ground: &'a GroundInput,
-    /// The Stage A terrain the `Passages` mesher samples (DO27's sampler over the same heightfield);
+    /// The Stage A terrain the `Passages` mesher samples (a partner game's sampler over the same heightfield);
     /// `None` meshes on flat ground, as the Stage A mesher does.
     pub terrain: Option<&'a TerrainSampler>,
     /// Reads a file the document names (path as written in the document).
@@ -262,9 +262,10 @@ pub struct GroundReport {
     pub mouths: Vec<CookedMouth>,
     /// The ring loops of all mouths together (the cut's boundary; overlapping mouths share one).
     pub rings: Vec<Vec<LatticeVertex>>,
-    /// The sim-geometry bytes of the canonical section (spec 121 § 11): `pitch::sim_ground_bytes`
-    /// plus, with `stage_b`, the run-time query structures a load builds (the query index with its
-    /// segment tables, the height pyramid, the ground axis table; ADR-10394).
+    /// The sim-geometry bytes of the canonical section (spec 121 § 11): `pitch::sim_ground_bytes`,
+    /// which with `stage_b` includes the run-time query structures a load keeps (the query index
+    /// with its segment tables and the height pyramid; ADR-10448). The ground-coordinate axis is
+    /// not counted: the load does not keep it.
     pub sim_bytes: u64,
     /// The budget those bytes are held to.
     pub budget_bytes: u64,
@@ -606,14 +607,14 @@ fn xz(p: [i32; 3]) -> (f64, f64) {
 fn plane_height_at(t: &WorldTriangleMm, x: f64, z: f64) -> Option<f64> {
     let [a, b, c] = t.v;
     let (ax, az) = xz(a);
-    let (bx, bz) = xz(b);
+    let (bx, b_z) = xz(b);
     let (cx, cz) = xz(c);
-    let det = (bx - ax) * (cz - az) - (cx - ax) * (bz - az);
+    let det = (bx - ax) * (cz - az) - (cx - ax) * (b_z - az);
     if det == 0.0 {
         return None;
     }
     let l1 = ((x - ax) * (cz - az) - (cx - ax) * (z - az)) / det;
-    let l2 = ((bx - ax) * (z - az) - (x - ax) * (bz - az)) / det;
+    let l2 = ((bx - ax) * (z - az) - (x - ax) * (b_z - az)) / det;
     let l0 = 1.0 - l1 - l2;
     (l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0)
         .then(|| l0 * f64::from(a[1]) + l1 * f64::from(b[1]) + l2 * f64::from(c[1]))
@@ -671,9 +672,9 @@ pub fn trim(tris: &mut [WorldTriangleMm], ground: Option<&GroundInput>, lattice:
         for &i in members {
             let [a, b, c] = tris[i].v;
             let (ax, az) = xz(a);
-            let (bx, bz) = xz(b);
+            let (bx, b_z) = xz(b);
             let (cx, cz) = xz(c);
-            area += ((bx - ax) * (cz - az) - (cx - ax) * (bz - az)).abs() * 0.5;
+            area += ((bx - ax) * (cz - az) - (cx - ax) * (b_z - az)).abs() * 0.5;
             for (p, q) in [(a, b), (b, c), (c, a)] {
                 *boundary.entry(edge(p, q)).or_default() += 1;
             }
@@ -816,12 +817,12 @@ fn ulp_wedges(
             let ax = vertex_m(lattice, i0);
             let az = vertex_m(lattice, j0);
             let bx = vertex_m(lattice, i1);
-            let bz = vertex_m(lattice, j1);
+            let b_z = vertex_m(lattice, j1);
             let y0 = f64::from(pin(i0, j0));
             let y1 = f64::from(pin(i1, j1));
             for step in [0.0f32, 0.25, 0.5, 0.75] {
                 let x = ax + (bx - ax) * step;
-                let z = az + (bz - az) * step;
+                let z = az + (b_z - az) * step;
                 let pin_y = y0 + (y1 - y0) * f64::from(step);
                 for (px, pz) in [
                     (x, z),
@@ -1646,9 +1647,9 @@ fn footprints(
         }
         let top = t.v.iter().map(|p| i64::from(p[1])).max().unwrap_or(i64::MIN);
         let (ax, bx) = span(r[0][0] - band_mm, r[1][0] + band_mm);
-        let (az, bz) = span(r[0][1] - band_mm, r[1][1] + band_mm);
+        let (az, b_z) = span(r[0][1] - band_mm, r[1][1] + band_mm);
         let mut ground = i64::MAX;
-        for b in az..=bz {
+        for b in az..=b_z {
             for a in ax..=bx {
                 ground = ground.min(low[(b * per_side + a) as usize]);
             }
@@ -1890,15 +1891,15 @@ fn shell_cover_report(
         (cell(cover.origin_m[0]) - 1).max(0) / side,
         (cell(max[0]) + 1).min(cells - 1) / side,
     );
-    let (bz0, bz1) = (
+    let (bz0, b_z1) = (
         (cell(cover.origin_m[1]) - 1).max(0) / side,
         (cell(max[1]) + 1).min(cells - 1) / side,
     );
     let mut mine = 0u32;
     if hidden_nodes > 0 {
-        for bz in bz0..=bz1 {
+        for b_z in bz0..=b_z1 {
             for bx in bx0..=bx1 {
-                blocks.insert((bx, bz));
+                blocks.insert((bx, b_z));
                 mine += 1;
             }
         }

@@ -1232,11 +1232,11 @@ fn set_property_on_a_nested_variant_member_records_and_applies_the_override() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// KI-ED-033 boundary: when the base nests the same prefab twice, a variant override of the
-/// shared local id would set both copies, so the variant is not offered for that override and
-/// the default Apply still refuses (with a reason that says why); nothing is written.
+/// KI-ED-033: when the base nests the same prefab twice, a variant override writes a `via` path
+/// so `variant` is offered as the default target, Apply writes `via` into `.variant.ron`, only
+/// the targeted copy changes (leaving its twin untouched), and one undo restores the file.
 #[test]
-fn a_prefab_nested_twice_in_a_variant_keeps_the_variant_out_of_the_choices() {
+fn a_prefab_nested_twice_in_a_variant_applies_to_the_variant_with_via() {
     let (mut app, dir) = app_with_project("overrides-variant-nested-twice");
     let inner = write_crate(&dir);
     let inner_id = crate::content::prefab_asset_id(&inner).expect("meta").0;
@@ -1260,38 +1260,99 @@ fn a_prefab_nested_twice_in_a_variant_keeps_the_variant_out_of_the_choices() {
         .expect("variant");
     let variant_before = std::fs::read(&variant).expect("variant");
     let a = crate::content::spawn_prefab_asset(app.world_mut(), &variant, Vec3::ZERO).expect("a");
-    let lids: Vec<Entity> = {
-        let world = app.world_mut();
+    let b = crate::content::spawn_prefab_asset(app.world_mut(), &variant, Vec3::Z * 5.0).expect("b");
+    let lids_in = |world: &mut World, root: Entity| -> Vec<Entity> {
         let mut links = world.query::<(Entity, &PrefabLink)>();
-        links
+        let all: Vec<Entity> = links
             .iter(world)
             .filter(|(_, link)| link.local_id == LID)
             .map(|(entity, _)| entity)
-            .collect()
+            .collect();
+        let mut found: Vec<Entity> = all
+            .into_iter()
+            .filter(|&e| {
+                let mut at = e;
+                while let Some(p) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+                    if p == root {
+                        return true;
+                    }
+                    at = p;
+                }
+                false
+            })
+            .collect();
+        found.sort_by_key(|&e| {
+            let mut at = e;
+            while let Some(p) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+                if world.get::<PrefabInstance>(p).is_some()
+                    && let Some(link) = world.get::<PrefabLink>(p)
+                {
+                    return link.local_id;
+                }
+                at = p;
+            }
+            0
+        });
+        found
     };
-    assert_eq!(lids.len(), 2, "two copies of the lid");
+    let a_lids = lids_in(app.world_mut(), a);
+    let b_lids = lids_in(app.world_mut(), b);
+    assert_eq!(a_lids.len(), 2, "two copies of the lid");
+    assert_eq!(b_lids.len(), 2, "two copies of the lid in b");
     inspector::edit_value(
         app.world_mut(),
-        &[lids[0]],
+        &[a_lids[0]],
         "Transform",
         "translation",
         Box::new(Vec3::new(0.0, 4.0, 0.0)),
     )
     .expect("edit");
     let (choices, default) =
-        crate::inspector::multi::prefab_apply_targets(app.world(), lids[0], "Transform", "translation");
+        crate::inspector::multi::prefab_apply_targets(app.world(), a_lids[0], "Transform", "translation");
     assert!(
-        choices.iter().all(|c| c.target != ApplyTarget::Variant),
+        choices
+            .iter()
+            .any(|c| c.target == ApplyTarget::Variant && c.file == variant),
         "{choices:?}"
     );
-    assert_eq!(default, None);
-    let err =
-        crate::inspector::multi::apply_prefab_override(app.world_mut(), lids[0], "Transform", "translation")
-            .expect_err("ambiguous");
-    assert_eq!(err.code, "prefab_apply_failed");
-    assert!(err.message.contains("more than once"), "{}", err.message);
+    assert_eq!(default, Some(ApplyTarget::Variant));
+    crate::inspector::multi::apply_prefab_override(app.world_mut(), a_lids[0], "Transform", "translation")
+        .expect("applies to variant with via");
+    let variant_text = std::fs::read_to_string(&variant).expect("variant");
+    let parsed = regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(&variant_text).expect("parse");
+    let entry = parsed
+        .base
+        .overrides
+        .iter()
+        .find(|o| o.target == Guid::from_u128(LID))
+        .expect("override written");
+    assert_eq!(
+        entry.via,
+        vec![Guid::from_u128(0x6e0c_0000_0000_4000_8000_0000_0000_0002)],
+        "{variant_text}"
+    );
+    assert_eq!(
+        app.world().get::<Transform>(a_lids[0]).expect("t").translation.y,
+        4.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(a_lids[1]).expect("t").translation.y,
+        1.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(b_lids[0]).expect("t").translation.y,
+        4.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(b_lids[1]).expect("t").translation.y,
+        1.0
+    );
+    assert!(undo_world(app.world_mut()));
     assert_eq!(std::fs::read(&variant).expect("variant"), variant_before);
-    let _ = a;
+    assert_eq!(
+        app.world().get::<Transform>(b_lids[0]).expect("t").translation.y,
+        1.0
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2146,5 +2207,718 @@ fn po_238_structural_apply_without_a_prefab_file_is_refused_and_keeps_the_overri
         "no undo step"
     );
     assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Prefabs nested two levels deep with duplicate sibling copies (Room -> 2x Fixture -> 2x Crate,
+/// four copies of `LID`): edits on one copy survive save and reload without moving twins, Apply
+/// to a variant writes a `via` path and updates only the matching copy on other variant instances,
+/// Apply to the outer prefab writes a `via` path on the nested record and updates only that copy,
+/// and Revert restores one copy while leaving another twin's override intact.
+#[test]
+fn nested_prefabs_two_levels_deep_and_twins_apply_revert_and_round_trip() {
+    let (mut app, dir) = app_with_project("overrides-nested-two-deep-twins");
+    crate::agent_ext::install(app.world_mut());
+    let crate_path = write_crate(&dir);
+    let crate_id = crate::content::prefab_asset_id(&crate_path)
+        .expect("crate meta")
+        .0;
+
+    // Fixture nests Crate twice (two sibling copies of LID).
+    let fix_a = Guid::from_u128(0x6e0c_1000_0000_4000_8000_0000_0000_0002);
+    let fix_b = Guid::from_u128(0x6e0c_1000_0000_4000_8000_0000_0000_0003);
+    let fixture_path = dir.join("assets/props/fixture.prefab.ron");
+    let fixture_text = format!(
+        r#"( format_version: 16, entities: [
+        ( guid: "6e0c1000-0000-4000-8000-000000000001", name: "Fixture",
+          components: {{ "regia_scene::transform::Transform": () }} ),
+        ( guid: "{fix_a}", name: "CrateA", parent: Some("6e0c1000-0000-4000-8000-000000000001"),
+          components: {{ "regia_scene::transform::Transform": () }},
+          prefab_instance: ( prefab: "asset:{crate_id}" ) ),
+        ( guid: "{fix_b}", name: "CrateB", parent: Some("6e0c1000-0000-4000-8000-000000000001"),
+          components: {{ "regia_scene::transform::Transform": ( translation: (2.0, 0.0, 0.0) ) }},
+          prefab_instance: ( prefab: "asset:{crate_id}" ) ),
+    ] )"#
+    );
+    std::fs::write(&fixture_path, fixture_text).expect("fixture");
+    crate::prefab_variant_edit::register_prefab_file(app.world_mut(), &crate_path).expect("crate");
+    let fixture_id = crate::content::prefab_asset_id(&fixture_path)
+        .expect("fix meta")
+        .0;
+
+    // Room nests Fixture twice (two levels deep, four copies of LID).
+    let room_left = Guid::from_u128(0x6e0c_2000_0000_4000_8000_0000_0000_0002);
+    let room_right = Guid::from_u128(0x6e0c_2000_0000_4000_8000_0000_0000_0003);
+    let room_path = dir.join("assets/props/room.prefab.ron");
+    let room_text = format!(
+        r#"( format_version: 16, entities: [
+        ( guid: "6e0c2000-0000-4000-8000-000000000001", name: "Room",
+          components: {{ "regia_scene::transform::Transform": () }} ),
+        ( guid: "{room_left}", name: "Left", parent: Some("6e0c2000-0000-4000-8000-000000000001"),
+          components: {{ "regia_scene::transform::Transform": () }},
+          prefab_instance: ( prefab: "asset:{fixture_id}" ) ),
+        ( guid: "{room_right}", name: "Right", parent: Some("6e0c2000-0000-4000-8000-000000000001"),
+          components: {{ "regia_scene::transform::Transform": ( translation: (10.0, 0.0, 0.0) ) }},
+          prefab_instance: ( prefab: "asset:{fixture_id}" ) ),
+    ] )"#
+    );
+    std::fs::write(&room_path, room_text).expect("room");
+    crate::prefab_variant_edit::register_prefab_file(app.world_mut(), &fixture_path).expect("fixture");
+
+    let variant_path = dir.join("assets/props/room_tall.variant.ron");
+    crate::prefab_variant_edit::create_prefab_variant(app.world_mut(), &room_path, &variant_path, None)
+        .expect("variant");
+    let variant_before = std::fs::read(&variant_path).expect("variant before");
+
+    let inst_a = crate::content::spawn_prefab_asset(app.world_mut(), &variant_path, Vec3::ZERO).expect("a");
+    let inst_b =
+        crate::content::spawn_prefab_asset(app.world_mut(), &variant_path, Vec3::Z * 20.0).expect("b");
+
+    // Find the four copies of LID under one instance by their (room_side, fix_side) ancestor path.
+    let lid_at = |world: &mut World, root: Entity, side: Guid, slot: Guid| -> Entity {
+        let mut q = world.query::<(Entity, &PrefabLink)>();
+        let candidates: Vec<Entity> = q
+            .iter(world)
+            .filter(|(_, link)| link.local_id == LID)
+            .map(|(e, _)| e)
+            .collect();
+        candidates
+            .into_iter()
+            .find(|&e| {
+                let mut saw_slot = false;
+                let mut saw_side = false;
+                let mut at = e;
+                while let Some(parent) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+                    if parent == root {
+                        return saw_slot && saw_side;
+                    }
+                    if let Some(link) = world.get::<PrefabLink>(parent) {
+                        if link.guid() == slot {
+                            saw_slot = true;
+                        } else if link.guid() == side {
+                            saw_side = true;
+                        }
+                    }
+                    at = parent;
+                }
+                false
+            })
+            .expect("lid copy at path")
+    };
+
+    let a_right_b = lid_at(app.world_mut(), inst_a, room_right, fix_b);
+    let a_right_a = lid_at(app.world_mut(), inst_a, room_right, fix_a);
+    let a_left_b = lid_at(app.world_mut(), inst_a, room_left, fix_b);
+    let b_right_b = lid_at(app.world_mut(), inst_b, room_right, fix_b);
+    let b_right_a = lid_at(app.world_mut(), inst_b, room_right, fix_a);
+
+    // Edit two distinct twins on inst_a: Right/CrateB -> y=5, Left/CrateB -> y=7.
+    inspector::edit_value(
+        app.world_mut(),
+        &[a_right_b],
+        "Transform",
+        "translation",
+        Box::new(Vec3::new(0.0, 5.0, 0.0)),
+    )
+    .expect("edit right_b");
+    inspector::edit_value(
+        app.world_mut(),
+        &[a_left_b],
+        "Transform",
+        "translation",
+        Box::new(Vec3::new(0.0, 7.0, 0.0)),
+    )
+    .expect("edit left_b");
+
+    // Saving and reloading the level preserves both twin overrides independently via `via`.
+    let snap =
+        regia_scene::prelude::snapshot_scene(app.world_mut(), &regia_scene::spawn::SnapshotFilter::default())
+            .expect("snapshot");
+    let ron = snap.to_ron_string().expect("ron");
+    assert!(
+        ron.contains("via:"),
+        "ambiguous nested overrides write via: {ron}"
+    );
+    {
+        let mut fresh = App::new();
+        fresh.add_plugins(regia_scene::ScenePlugin);
+        *fresh
+            .world_mut()
+            .resource_mut::<regia_scene::prelude::PrefabLibrary>() = app
+            .world()
+            .resource::<regia_scene::prelude::PrefabLibrary>()
+            .clone();
+        let parsed = SceneFile::from_ron_str(&ron).expect("parse");
+        regia_scene::prelude::spawn_scene(
+            fresh.world_mut(),
+            &parsed,
+            &regia_scene::prelude::SpawnOptions::default(),
+        )
+        .expect("respawn");
+        let fresh_a = {
+            let mut q = fresh
+                .world_mut()
+                .query_filtered::<(Entity, &PrefabInstance, &Transform), Without<PrefabLink>>();
+            q.iter(fresh.world())
+                .find(|(_, _, t)| t.translation == Vec3::ZERO)
+                .map(|(e, _, _)| e)
+                .expect("fresh a")
+        };
+        let r_b = lid_at(fresh.world_mut(), fresh_a, room_right, fix_b);
+        let r_a = lid_at(fresh.world_mut(), fresh_a, room_right, fix_a);
+        let l_b = lid_at(fresh.world_mut(), fresh_a, room_left, fix_b);
+        assert_eq!(fresh.world().get::<Transform>(r_b).expect("t").translation.y, 5.0);
+        assert_eq!(fresh.world().get::<Transform>(l_b).expect("t").translation.y, 7.0);
+        assert_eq!(fresh.world().get::<Transform>(r_a).expect("t").translation.y, 1.0);
+    }
+
+    // Revert Left/CrateB: only that twin reverts; Right/CrateB keeps its override.
+    crate::inspector::multi::revert_prefab_override(app.world_mut(), a_left_b, "Transform", "translation")
+        .expect("revert left_b");
+    assert_eq!(
+        app.world().get::<Transform>(a_left_b).expect("t").translation.y,
+        1.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(a_right_b).expect("t").translation.y,
+        5.0
+    );
+
+    // Apply Right/CrateB to the variant (KI-ED-033): offered as default, writes `via`,
+    // updates only Right/CrateB on inst_b, leaves twins untouched, and undoes in one step.
+    let (choices, default) =
+        crate::inspector::multi::prefab_apply_targets(app.world(), a_right_b, "Transform", "translation");
+    assert!(
+        choices
+            .iter()
+            .any(|c| c.target == ApplyTarget::Variant && c.file == variant_path),
+        "variant is offered for nested twins: {choices:?}"
+    );
+    assert_eq!(default, Some(ApplyTarget::Variant));
+    let depth = app.world().resource::<UndoStack>().undo_depth();
+    crate::inspector::multi::apply_prefab_override(app.world_mut(), a_right_b, "Transform", "translation")
+        .expect("apply nested twin to variant");
+    assert_eq!(app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    let variant_text = std::fs::read_to_string(&variant_path).expect("variant");
+    let variant_parsed =
+        regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(&variant_text).expect("parse");
+    let applied = variant_parsed
+        .base
+        .overrides
+        .iter()
+        .find(|o| o.target == Guid::from_u128(LID))
+        .expect("override in variant");
+    assert_eq!(applied.via, vec![room_right, fix_b], "{variant_text}");
+    assert_eq!(
+        app.world().get::<Transform>(a_right_b).expect("t").translation.y,
+        5.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(a_right_a).expect("t").translation.y,
+        1.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(b_right_b).expect("t").translation.y,
+        5.0,
+        "matching copy on another variant instance follows"
+    );
+    assert_eq!(
+        app.world().get::<Transform>(b_right_a).expect("t").translation.y,
+        1.0,
+        "non-matching twin on another variant instance stays untouched"
+    );
+
+    // Undo restores the variant file, the override, and inst_b.
+    assert!(undo_world(app.world_mut()));
+    assert_eq!(std::fs::read(&variant_path).expect("variant"), variant_before);
+    assert_eq!(
+        app.world().get::<Transform>(b_right_b).expect("t").translation.y,
+        1.0
+    );
+
+    // Apply Right/CrateB to the base prefab (Room.prefab.ron): writes `via: [fix_b]` onto the
+    // Right nested record in Room.prefab.ron, updating only Right/CrateB on other instances.
+    let room_before = std::fs::read(&room_path).expect("room before");
+    crate::inspector::multi::apply_prefab_override_to(
+        app.world_mut(),
+        a_right_b,
+        "Transform",
+        "translation",
+        Some(ApplyTarget::Base),
+    )
+    .expect("apply nested twin to base");
+    let room_after = std::fs::read_to_string(&room_path).expect("room after");
+    let room_file = SceneFile::from_ron_str(&room_after).expect("room parse");
+    let right_rec = room_file
+        .entities
+        .iter()
+        .find(|e| e.guid == room_right)
+        .and_then(|e| e.prefab_instance.as_ref())
+        .expect("right nested record");
+    let nested_entry = right_rec
+        .overrides
+        .iter()
+        .find(|o| o.target == Guid::from_u128(LID))
+        .expect("override on Right record");
+    assert_eq!(nested_entry.via, vec![fix_b], "{room_after}");
+    assert_eq!(
+        app.world().get::<Transform>(b_right_b).expect("t").translation.y,
+        5.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(b_right_a).expect("t").translation.y,
+        1.0
+    );
+    assert!(undo_world(app.world_mut()));
+    assert_eq!(std::fs::read(&room_path).expect("room"), room_before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overlapping overrides: a wildcard entry and a `via`-scoped one on the same nested field
+
+/// The root of the prefab that nests the crate twice.
+const TWINS_ROOT: Guid = Guid::from_u128(0x6e0c_3000_0000_4000_8000_0000_0000_0001);
+/// The nested instance root of the first crate ("CrateA").
+const SLOT_A: Guid = Guid::from_u128(0x6e0c_3000_0000_4000_8000_0000_0000_0002);
+/// The nested instance root of the second crate ("CrateB").
+const SLOT_B: Guid = Guid::from_u128(0x6e0c_3000_0000_4000_8000_0000_0000_0003);
+/// The level record that instances the twins prefab.
+const TWIN_LEVEL: Guid = Guid::from_u128(0x7a00_0000_0000_4000_8000_0000_0000_0001);
+
+/// Writes the crate and a prefab that nests it twice (two sibling copies of `LID`); both are
+/// registered. Returns the twins file.
+fn write_twins(app: &mut App, dir: &Path) -> PathBuf {
+    let crate_path = write_crate(dir);
+    let crate_id = crate::content::prefab_asset_id(&crate_path)
+        .expect("crate meta")
+        .0;
+    let path = dir.join("assets/props/twins.prefab.ron");
+    let text = format!(
+        r#"( format_version: 16, entities: [
+        ( guid: "{TWINS_ROOT}", name: "Twins", components: {{ "regia_scene::transform::Transform": () }} ),
+        ( guid: "{SLOT_A}", name: "CrateA", parent: Some("{TWINS_ROOT}"),
+          components: {{ "regia_scene::transform::Transform": () }}, prefab_instance: ( prefab: "asset:{crate_id}" ) ),
+        ( guid: "{SLOT_B}", name: "CrateB", parent: Some("{TWINS_ROOT}"),
+          components: {{ "regia_scene::transform::Transform": ( translation: (2.0, 0.0, 0.0) ) }},
+          prefab_instance: ( prefab: "asset:{crate_id}" ) ),
+    ] )"#
+    );
+    std::fs::write(&path, text).expect("twins");
+    crate::prefab_variant_edit::register_prefab_file(app.world_mut(), &crate_path).expect("crate");
+    crate::prefab_variant_edit::register_prefab_file(app.world_mut(), &path).expect("twins");
+    path
+}
+
+/// An override of `LID`'s `Transform.translation` that lifts it to `y`, addressed to every copy
+/// (`via` empty) or to the copy under `via`. The value is the RON the inspector writes, so a
+/// hand-authored entry and an edited one compare equal.
+fn lid_translation(world: &World, y: f32, via: &[Guid]) -> regia_scene::format::PrefabOverride {
+    let registry = world.resource::<AppTypeRegistry>().clone();
+    let ron = ReflectCodec::new(&registry.read())
+        .to_ron_typed(&Vec3::new(0.0, y, 0.0))
+        .expect("ron");
+    regia_scene::format::PrefabOverride {
+        target: Guid::from_u128(LID),
+        component: "regia_scene::transform::Transform".into(),
+        path: ".translation".into(),
+        value: ron::value::RawValue::from_ron(&ron).expect("raw").to_owned(),
+        via: via.to_vec(),
+    }
+}
+
+/// Spawns a level record that instances the twins prefab with `entries` on the instance, in the
+/// order given, as a hand-authored or an older file may hold them. The loader applies the
+/// matching entries in list order, so the last one gives each copy its value.
+fn spawn_twin_level(app: &mut App, dir: &Path, entries: &[regia_scene::format::PrefabOverride]) -> Entity {
+    let twins = write_twins(app, dir);
+    let prefab =
+        regia_scene::format::SceneAssetRef(crate::content::prefab_asset_id(&twins).expect("twins meta").0);
+    let mut components = std::collections::BTreeMap::new();
+    components.insert(
+        "regia_scene::transform::Transform".to_string(),
+        ron::value::RawValue::from_ron("()").expect("raw").to_owned(),
+    );
+    let mut file = SceneFile::new();
+    file.entities.push(regia_scene::format::SceneEntity {
+        guid: TWIN_LEVEL,
+        name: Some("Twin level".into()),
+        parent: None,
+        components,
+        prefab_instance: Some(regia_scene::format::PrefabInstanceData {
+            prefab,
+            overrides: entries.to_vec(),
+            ..regia_scene::format::PrefabInstanceData::plain(prefab)
+        }),
+    });
+    regia_scene::prelude::spawn_scene(
+        app.world_mut(),
+        &file,
+        &regia_scene::prelude::SpawnOptions::default(),
+    )
+    .expect("spawn the level")
+    .roots[0]
+}
+
+/// The live copy of `LID` under the instance `root` whose enclosing nested instance is `slot`.
+fn lid_under(world: &mut World, root: Entity, slot: Guid) -> Entity {
+    let candidates: Vec<Entity> = {
+        let mut links = world.query::<(Entity, &PrefabLink)>();
+        links
+            .iter(world)
+            .filter(|(_, link)| link.local_id == LID)
+            .map(|(entity, _)| entity)
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .find(|&entity| {
+            let mut at = entity;
+            while let Some(parent) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+                if parent == root {
+                    return false;
+                }
+                if world
+                    .get::<PrefabLink>(parent)
+                    .is_some_and(|link| link.guid() == slot)
+                {
+                    return true;
+                }
+                at = parent;
+            }
+            false
+        })
+        .expect("a copy of LID under the slot")
+}
+
+fn lid_y(world: &World, entity: Entity) -> f32 {
+    world.get::<Transform>(entity).expect("transform").translation.y
+}
+
+/// The `LID` translation overrides on the instance `root`, as `(via, value)`.
+fn lid_overrides(world: &World, root: Entity) -> Vec<(Vec<u128>, String)> {
+    world
+        .get::<PrefabInstance>(root)
+        .expect("instance")
+        .overrides
+        .iter()
+        .filter(|entry| entry.target == LID && entry.path.ends_with("translation"))
+        .map(|entry| (entry.via.clone(), entry.value.clone()))
+        .collect()
+}
+
+fn overrides_of(entries: &[regia_scene::format::PrefabOverride]) -> Vec<(Vec<u128>, String)> {
+    entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.via.iter().map(|g| g.as_u128()).collect(),
+                entry.value.get_ron().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// What a save and a reload of `app`'s scene give the `LID` copy under `slot`: the loader
+/// applies the instance record's entries in list order, so the live world must show the same.
+fn reloaded_lid_y(app: &mut App, slot: Guid) -> f32 {
+    let snapshot =
+        regia_scene::prelude::snapshot_scene(app.world_mut(), &regia_scene::spawn::SnapshotFilter::default())
+            .expect("snapshot");
+    let ron = snapshot.to_ron_string().expect("ron");
+    let mut fresh = App::new();
+    fresh.add_plugins(regia_scene::ScenePlugin);
+    *fresh.world_mut().resource_mut::<PrefabLibrary>() = app.world().resource::<PrefabLibrary>().clone();
+    let parsed = SceneFile::from_ron_str(&ron).expect("parse");
+    let _ = regia_scene::prelude::spawn_scene(
+        fresh.world_mut(),
+        &parsed,
+        &regia_scene::prelude::SpawnOptions::default(),
+    )
+    .expect("respawn");
+    let root = {
+        let mut records = fresh.world_mut().query::<(Entity, &EntityGuid)>();
+        records
+            .iter(fresh.world())
+            .find(|(_, guid)| guid.0 == TWIN_LEVEL)
+            .map(|(entity, _)| entity)
+    }
+    .expect("the level record after a reload");
+    let lid = lid_under(fresh.world_mut(), root, slot);
+    lid_y(fresh.world(), lid)
+}
+
+/// Both copies show `(a, b)` live and after a save and a reload.
+fn assert_twins(app: &mut App, a: Entity, b: Entity, values: [f32; 2], what: &str) {
+    let live = [lid_y(app.world(), a), lid_y(app.world(), b)];
+    assert_eq!(live, values, "{what}: live");
+    let reloaded = [reloaded_lid_y(app, SLOT_A), reloaded_lid_y(app, SLOT_B)];
+    assert_eq!(reloaded, values, "{what}: a save and a reload");
+}
+
+/// A wildcard override and a `via`-scoped one on the same nested field, in either order. The
+/// loader applies matching entries in list order, so the last one gives each copy its value.
+/// Revert through a copy drops that entry, restores every copy it addressed to what the
+/// remaining entries give, and leaves the live world equal to a save and a reload; one undo
+/// brings the entry and both values back.
+#[test]
+fn reverting_overlapping_wildcard_and_scoped_overrides_keeps_live_equal_to_a_reload() {
+    for (order, scoped_first, start, after, undo_back) in [
+        // The scoped entry first: the wildcard gives both copies 4; dropping it leaves the
+        // scoped 9 on A and the prefab's 1 on B.
+        ("scoped, then wildcard", true, [4.0, 4.0], [9.0, 1.0], [4.0, 4.0]),
+        // The wildcard first: the scoped entry gives A 9; dropping it leaves the wildcard's 4
+        // on A and touches nothing on B.
+        ("wildcard, then scoped", false, [9.0, 4.0], [4.0, 4.0], [9.0, 4.0]),
+    ] {
+        let (mut app, dir) = app_with_project("overrides-overlapping");
+        let scoped = lid_translation(app.world(), 9.0, &[SLOT_A]);
+        let wildcard = lid_translation(app.world(), 4.0, &[]);
+        let (entries, expected_left) = if scoped_first {
+            (vec![scoped.clone(), wildcard.clone()], overrides_of(&[scoped]))
+        } else {
+            (vec![wildcard.clone(), scoped.clone()], overrides_of(&[wildcard]))
+        };
+        let root = spawn_twin_level(&mut app, &dir, &entries);
+        let a = lid_under(app.world_mut(), root, SLOT_A);
+        let b = lid_under(app.world_mut(), root, SLOT_B);
+        assert_twins(&mut app, a, b, start, &format!("{order}: as loaded"));
+        assert_eq!(
+            lid_overrides(app.world(), root),
+            overrides_of(&entries),
+            "{order}"
+        );
+
+        let depth = app.world().resource::<UndoStack>().undo_depth();
+        crate::inspector::revert_prefab_override(app.world_mut(), a, "Transform", "translation")
+            .expect("revert through the first copy");
+        assert_eq!(
+            app.world().resource::<UndoStack>().undo_depth(),
+            depth + 1,
+            "{order}: one undo step"
+        );
+        assert_twins(&mut app, a, b, after, &format!("{order}: after the revert"));
+        assert_eq!(
+            lid_overrides(app.world(), root),
+            expected_left,
+            "{order}: the other entry stays"
+        );
+
+        assert!(undo_world(app.world_mut()), "{order}: undo");
+        assert_twins(&mut app, a, b, undo_back, &format!("{order}: after undo"));
+        assert_eq!(
+            lid_overrides(app.world(), root),
+            overrides_of(&entries),
+            "{order}: the entry is back"
+        );
+        assert!(redo_world(app.world_mut()), "{order}: redo");
+        assert_twins(&mut app, a, b, after, &format!("{order}: after redo"));
+        assert_eq!(
+            lid_overrides(app.world(), root),
+            expected_left,
+            "{order}: after redo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The inspector's edit of one copy over an existing wildcard override (KI-ED-033): the writer
+/// keeps the wildcard and appends a scoped entry. Revert drops the scoped entry and restores the
+/// wildcard's value, which still addresses the copy; before it wrote the prefab's own value,
+/// which a reload replaced with the wildcard's.
+#[test]
+fn reverting_an_edit_made_over_a_wildcard_override_restores_the_wildcards_value() {
+    let (mut app, dir) = app_with_project("overrides-edit-over-wildcard");
+    let wildcard = lid_translation(app.world(), 4.0, &[]);
+    let root = spawn_twin_level(&mut app, &dir, std::slice::from_ref(&wildcard));
+    let a = lid_under(app.world_mut(), root, SLOT_A);
+    let b = lid_under(app.world_mut(), root, SLOT_B);
+    assert_twins(&mut app, a, b, [4.0, 4.0], "the wildcard as loaded");
+
+    inspector::edit_value(
+        app.world_mut(),
+        &[a],
+        "Transform",
+        "translation",
+        Box::new(Vec3::new(0.0, 9.0, 0.0)),
+    )
+    .expect("edit the first copy");
+    let scoped = lid_translation(app.world(), 9.0, &[SLOT_A]);
+    assert_eq!(
+        lid_overrides(app.world(), root),
+        overrides_of(&[wildcard.clone(), scoped.clone()]),
+        "the wildcard stays and the scoped entry is appended"
+    );
+    assert_twins(&mut app, a, b, [9.0, 4.0], "after the edit");
+
+    inspector::revert_prefab_override(app.world_mut(), a, "Transform", "translation")
+        .expect("revert the edit");
+    assert_eq!(
+        lid_overrides(app.world(), root),
+        overrides_of(std::slice::from_ref(&wildcard))
+    );
+    assert_twins(&mut app, a, b, [4.0, 4.0], "after the revert");
+    assert!(undo_world(app.world_mut()));
+    assert_twins(&mut app, a, b, [9.0, 4.0], "after undo");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wildcard entry addresses every copy, so its revert restores all of them: the Overrides
+/// window lists it once per copy, and Revert all of those rows is one undo step that drops the
+/// entry once. Before, only the row's own copy was restored and the other kept the override's
+/// value until a reload.
+#[test]
+fn reverting_a_wildcard_restores_every_copy_it_addressed() {
+    let (mut app, dir) = app_with_project("overrides-wildcard-copies");
+    let wildcard = lid_translation(app.world(), 4.0, &[]);
+    let root = spawn_twin_level(&mut app, &dir, std::slice::from_ref(&wildcard));
+    let a = lid_under(app.world_mut(), root, SLOT_A);
+    let b = lid_under(app.world_mut(), root, SLOT_B);
+    assert_twins(&mut app, a, b, [4.0, 4.0], "the wildcard as loaded");
+
+    let depth = app.world().resource::<UndoStack>().undo_depth();
+    crate::inspector::revert_prefab_override(app.world_mut(), b, "Transform", "translation")
+        .expect("revert through the second copy");
+    assert_eq!(app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    assert!(lid_overrides(app.world(), root).is_empty());
+    assert_twins(&mut app, a, b, [1.0, 1.0], "both copies after the revert");
+    assert!(undo_world(app.world_mut()));
+    assert_twins(&mut app, a, b, [4.0, 4.0], "one undo restores both copies");
+    assert_eq!(
+        lid_overrides(app.world(), root),
+        overrides_of(std::slice::from_ref(&wildcard))
+    );
+    assert!(redo_world(app.world_mut()));
+    assert_twins(&mut app, a, b, [1.0, 1.0], "after redo");
+    assert!(undo_world(app.world_mut()));
+    assert_twins(&mut app, a, b, [4.0, 4.0], "back before the revert");
+
+    // Revert all: two rows, one entry, one undo step.
+    let list = override_rows(app.world(), root).expect("rows");
+    let rows = all_rows(app.world(), &list, None);
+    assert_eq!(rows.len(), 2, "one row per copy: {:?}", list.rows);
+    let depth = app.world().resource::<UndoStack>().undo_depth();
+    let report = revert_rows(app.world_mut(), &rows).expect("revert all");
+    assert_eq!(report.done, 2);
+    assert_eq!(report.undo_depth, depth + 1, "one undo step");
+    assert!(lid_overrides(app.world(), root).is_empty());
+    assert_twins(&mut app, a, b, [1.0, 1.0], "after Revert all");
+    assert!(undo_world(app.world_mut()));
+    assert_twins(
+        &mut app,
+        a,
+        b,
+        [4.0, 4.0],
+        "one undo restores the entry and both copies",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Revert all of rows that share a field (a scoped entry and a wildcard on the same copy) drops
+/// every entry behind them in one undo step, and a row with no override behind it still fails
+/// the batch and puts the rows already reverted back.
+#[test]
+fn revert_all_of_overlapping_rows_drops_every_entry_in_one_undo_step() {
+    let (mut app, dir) = app_with_project("overrides-overlapping-rows");
+    let scoped = lid_translation(app.world(), 9.0, &[SLOT_A]);
+    let wildcard = lid_translation(app.world(), 4.0, &[]);
+    let root = spawn_twin_level(&mut app, &dir, &[scoped.clone(), wildcard.clone()]);
+    let a = lid_under(app.world_mut(), root, SLOT_A);
+    let b = lid_under(app.world_mut(), root, SLOT_B);
+    assert_twins(&mut app, a, b, [4.0, 4.0], "as loaded");
+
+    let list = override_rows(app.world(), root).expect("rows");
+    let field_rows = list
+        .rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Field && row.path == "translation")
+        .count();
+    assert_eq!(
+        field_rows, 3,
+        "the scoped entry on A, the wildcard on A and on B: {:?}",
+        list.rows
+    );
+    let depth = app.world().resource::<UndoStack>().undo_depth();
+    let rows = all_rows(app.world(), &list, None);
+    let report = revert_rows(app.world_mut(), &rows).expect("revert all");
+    assert_eq!(report.done, 3);
+    assert_eq!(report.undo_depth, depth + 1, "one undo step");
+    assert!(lid_overrides(app.world(), root).is_empty(), "every entry is gone");
+    assert_twins(&mut app, a, b, [1.0, 1.0], "after Revert all");
+    assert!(undo_world(app.world_mut()));
+    assert_twins(&mut app, a, b, [4.0, 4.0], "one undo restores both entries");
+
+    // A row with no override behind it fails the batch and rolls back the rows before it.
+    let before =
+        regia_scene::prelude::snapshot_scene(app.world_mut(), &regia_scene::spawn::SnapshotFilter::default())
+            .expect("snapshot")
+            .to_ron_string()
+            .expect("ron");
+    let stale = RowRef {
+        entity: a,
+        component: "Transform".into(),
+        path: "scale".into(),
+        target: None,
+    };
+    let depth = app.world().resource::<UndoStack>().undo_depth();
+    let first_row = all_rows(app.world(), &list, None)[0].clone();
+    let err = revert_rows(app.world_mut(), &[first_row, stale]).expect_err("the second row has no override");
+    assert_eq!(err.code, "override_absent");
+    assert_eq!(app.world().resource::<UndoStack>().undo_depth(), depth);
+    assert_twins(&mut app, a, b, [4.0, 4.0], "the first row is put back");
+    assert_eq!(
+        regia_scene::prelude::snapshot_scene(app.world_mut(), &regia_scene::spawn::SnapshotFilter::default())
+            .expect("snapshot")
+            .to_ron_string()
+            .expect("ron"),
+        before,
+        "the scene is as it was"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A field override dropped while an override of its whole component remains: the field shows the
+/// component override's value, as it does after a reload (an entry on an ancestor path is one of
+/// the remaining overrides that give the field its value). Before, the prefab's own value came
+/// back.
+#[test]
+fn reverting_a_field_under_a_whole_component_override_restores_that_value() {
+    let (mut app, dir) = app_with_project("overrides-field-under-component");
+    let whole = regia_scene::format::PrefabOverride {
+        target: Guid::from_u128(LID),
+        component: "regia_scene::transform::Transform".into(),
+        path: String::new(),
+        value: ron::value::RawValue::from_ron(
+            "(translation: (0.0, 6.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))",
+        )
+        .expect("raw")
+        .to_owned(),
+        via: Vec::new(),
+    };
+    let scoped = lid_translation(app.world(), 9.0, &[SLOT_A]);
+    let root = spawn_twin_level(&mut app, &dir, &[whole.clone(), scoped.clone()]);
+    let a = lid_under(app.world_mut(), root, SLOT_A);
+    let b = lid_under(app.world_mut(), root, SLOT_B);
+    assert_twins(&mut app, a, b, [9.0, 6.0], "as loaded");
+
+    crate::inspector::revert_prefab_override(app.world_mut(), a, "Transform", "translation")
+        .expect("revert the field");
+    let left: Vec<(String, Vec<u128>)> = app
+        .world()
+        .get::<PrefabInstance>(root)
+        .expect("instance")
+        .overrides
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.via.clone()))
+        .collect();
+    assert_eq!(
+        left,
+        vec![(String::new(), Vec::new())],
+        "the component override stays"
+    );
+    assert_twins(&mut app, a, b, [6.0, 6.0], "after the revert");
+    assert!(undo_world(app.world_mut()));
+    assert_twins(&mut app, a, b, [9.0, 6.0], "after undo");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Photoreal terrain DATA-path cook: tiled 16-bit heightfields and tiled macro/layer textures for
-//! Direct Order 27's 4096² heightfields and 8K maps.
+//! A partner game's 4096² heightfields and 8K maps.
 //!
 //! This module is the *cook* half of the terrain data path (the runtime half is
 //! `regia_terrain::stream`). It turns source images into a virtual-texture layout:
@@ -938,7 +938,7 @@ pub struct RenderProfile {
     pub tile_budget_bytes: u64,
 }
 
-/// The three GPU profiles the terrain data path targets (spec 26 acceptance, DO27 floor/mid tiers).
+/// The three GPU profiles the terrain data path targets (spec 26 acceptance, a partner game floor/mid tiers).
 ///
 /// The budget is the *resident tile cache* allowance per profile (a fraction of VRAM / unified
 /// memory), not the total device memory. The full per-map footprint is small enough that streaming
@@ -1005,7 +1005,7 @@ pub fn tiled_texture_bytes(size: u32, tile_size: u32, block_bytes: u64) -> u64 {
     tiles * tile_bytes + tail_bytes
 }
 
-/// The canonical DO27 terrain-map texture set (one map).
+/// The canonical partner terrain-map texture set (one map).
 #[derive(Clone, Copy, Debug)]
 pub struct TerrainMapParams {
     /// Heightfield width in samples (e.g. 4096).
@@ -1018,7 +1018,7 @@ pub struct TerrainMapParams {
     pub layer_count: u32,
     /// Material-layer texture resolution in pixels (2048..4096).
     pub layer_size: u32,
-    /// Number of maps in the package (DO27 targets 2).
+    /// Number of maps in the package (partner targets 2).
     pub map_count: u32,
 }
 

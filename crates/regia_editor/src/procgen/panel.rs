@@ -147,7 +147,12 @@ pub struct ProcPanelUi {
     layout_drag: Option<LayoutDrag<usize>>,
     /// Pin centers the canvas drew this frame: where the guided wires start and end.
     recorded: SharedPins,
+    /// Live connect feedback, the pin-break modifier and wire pick-up for the canvas.
+    feedback: crate::graph_kit::connect_feedback::ConnectFeedback,
 }
+
+/// One saved edge by node id and pin name: `(from, to)`.
+type EdgeRef = ((u32, String), (u32, String));
 
 /// What the cached node badges were built from.
 #[derive(Clone, PartialEq)]
@@ -178,6 +183,9 @@ enum PanelEdit {
     Remove(BTreeSet<u32>),
     Connect((u32, String), (u32, String)),
     Disconnect((u32, String), (u32, String)),
+    /// Removes the first edge list and then connects the second, as one undo entry labeled
+    /// with the first field (pin break, wire pick-up and wire move).
+    Rewire(&'static str, Vec<EdgeRef>, Vec<EdgeRef>),
     Move(u32, (f64, f64)),
     /// A keyboard move: its own undo entry (no merge key).
     Nudge(u32, (f64, f64)),
@@ -373,6 +381,29 @@ impl Viewer<'_> {
                 .unwrap_or(""),
         }
     }
+
+    /// The saved edge behind one canvas wire, or `None` when either end is not on the canvas.
+    fn edge_ref(
+        &self,
+        snarl: &Snarl<u32>,
+        out: egui_snarl::OutPinId,
+        inp: egui_snarl::InPinId,
+    ) -> Option<EdgeRef> {
+        let a = snarl.get_node(out.node).copied()?;
+        let b = snarl.get_node(inp.node).copied()?;
+        Some((
+            (a, self.output_name(a, out.output).to_string()),
+            (b, self.input_name(b, inp.input).to_string()),
+        ))
+    }
+
+    /// Queues one undoable "break wires" edit for `edges` (a right-click on a pin).
+    fn break_edges(&mut self, edges: Vec<EdgeRef>) {
+        if !edges.is_empty() {
+            self.edits
+                .push(PanelEdit::Rewire("break wires", edges, Vec::new()));
+        }
+    }
 }
 
 impl SnarlViewer<u32> for Viewer<'_> {
@@ -540,6 +571,11 @@ impl SnarlViewer<u32> for Viewer<'_> {
         ) else {
             return;
         };
+        // A refused wire is not made; the live feedback showed the reason during the drag.
+        let mut check = WireCheck::new(self.graph, self.pins, self.read_only);
+        if check.verdict((a, from.id.output), (b, to.id.input)).is_err() {
+            return;
+        }
         let out = self.output_name(a, from.id.output).to_string();
         let inp = self.input_name(b, to.id.input).to_string();
         self.edits.push(PanelEdit::Connect((a, out), (b, inp)));
@@ -557,6 +593,26 @@ impl SnarlViewer<u32> for Viewer<'_> {
         let inp = self.input_name(b, to.id.input).to_string();
         self.edits.push(PanelEdit::Disconnect((a, out), (b, inp)));
         snarl.disconnect(from.id, to.id);
+    }
+
+    fn drop_inputs(&mut self, pin: &InPin, snarl: &mut Snarl<u32>) {
+        let edges = pin
+            .remotes
+            .iter()
+            .filter_map(|r| self.edge_ref(snarl, *r, pin.id))
+            .collect();
+        self.break_edges(edges);
+        snarl.drop_inputs(pin.id);
+    }
+
+    fn drop_outputs(&mut self, pin: &OutPin, snarl: &mut Snarl<u32>) {
+        let edges = pin
+            .remotes
+            .iter()
+            .filter_map(|r| self.edge_ref(snarl, pin.id, *r))
+            .collect();
+        self.break_edges(edges);
+        snarl.drop_outputs(pin.id);
     }
 
     fn has_graph_menu(&mut self, _pos: egui::Pos2, _snarl: &mut Snarl<u32>) -> bool {
@@ -925,6 +981,211 @@ fn badge_row(ui: &mut egui::Ui, b: &super::badges::NodeBadges) {
     }
 }
 
+/// A saved edge the canvas draws: the edge and its two canvas pins.
+type CanvasEdge = (EdgeRef, egui_snarl::OutPinId, egui_snarl::InPinId);
+
+/// The saved edges `snarl` draws: both ends on the canvas and both pins resolved (as
+/// [`build_snarl`] wires them).
+fn canvas_edges(graph: &ProcGraph, pins: &BTreeMap<u32, PinSpec>, snarl: &Snarl<u32>) -> Vec<CanvasEdge> {
+    let ids: BTreeMap<u32, egui_snarl::NodeId> = snarl.node_ids().map(|(sid, id)| (*id, sid)).collect();
+    let index = |id: u32, name: &str, input: bool| -> Option<usize> {
+        match graph.nodes.get(&id).map(|n| n.ty.as_str()) {
+            Some("reroute") => Some(0),
+            _ if input => pins.get(&id)?.input(name),
+            _ => pins.get(&id)?.output(name),
+        }
+    };
+    graph
+        .edges
+        .iter()
+        .filter_map(|e| {
+            let out = egui_snarl::OutPinId {
+                node: *ids.get(&e.from.0)?,
+                output: index(e.from.0, &e.from.1, false)?,
+            };
+            let inp = egui_snarl::InPinId {
+                node: *ids.get(&e.to.0)?,
+                input: index(e.to.0, &e.to.1, true)?,
+            };
+            Some(((e.from.clone(), e.to.clone()), out, inp))
+        })
+        .collect()
+}
+
+/// The canvas edges on `pin`.
+fn edges_on(edges: &[CanvasEdge], pin: PinKey) -> impl Iterator<Item = &CanvasEdge> {
+    edges.iter().filter(move |(_, out, inp)| match pin {
+        PinKey::In(p) => *inp == p,
+        PinKey::Out(p) => *out == p,
+    })
+}
+
+/// Node ids with a path of edges into `node`, `node` included.
+fn upstream_of(graph: &ProcGraph, node: u32) -> BTreeSet<u32> {
+    let mut into: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for e in &graph.edges {
+        into.entry(e.to.0).or_default().push(e.from.0);
+    }
+    let mut seen = BTreeSet::from([node]);
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        for from in into.get(&n).into_iter().flatten() {
+            if seen.insert(*from) {
+                stack.push(*from);
+            }
+        }
+    }
+    seen
+}
+
+/// Decides whether a wire may connect on the procedural canvas. A variant's read-only parent,
+/// pin kinds that never meet and a wire that would close a cycle are refused (the compiler's
+/// `pin_kind_mismatch` and `graph_cycle`). Upstream sets are memoized per source node, so one
+/// drag walks the edges once.
+struct WireCheck<'a> {
+    graph: &'a ProcGraph,
+    pins: &'a BTreeMap<u32, PinSpec>,
+    read_only: bool,
+    upstream: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+impl<'a> WireCheck<'a> {
+    fn new(graph: &'a ProcGraph, pins: &'a BTreeMap<u32, PinSpec>, read_only: bool) -> Self {
+        Self {
+            graph,
+            pins,
+            read_only,
+            upstream: BTreeMap::new(),
+        }
+    }
+
+    /// The verdict for output `from.1` of node `from.0` wired to input `to.1` of node `to.0`.
+    fn verdict(
+        &mut self,
+        from: (u32, usize),
+        to: (u32, usize),
+    ) -> crate::graph_kit::connect_feedback::Verdict {
+        use crate::graph_kit::connect_feedback::{CYCLE, READ_ONLY, Refusal, TYPE_MISMATCH};
+        if self.read_only {
+            return Err(Refusal::new(
+                READ_ONLY,
+                tr!(
+                    "ed-procgen-connect-read-only",
+                    "A variant is open: the parent graph is read-only."
+                ),
+            ));
+        }
+        let graph = self.graph;
+        let reroute = |id: u32| graph.nodes.get(&id).is_some_and(|n| n.ty == "reroute");
+        let produced = self
+            .pins
+            .get(&from.0)
+            .and_then(|p| p.outputs.get(from.1))
+            .map(|p| p.kinds);
+        let accepted = self
+            .pins
+            .get(&to.0)
+            .and_then(|p| p.inputs.get(to.1))
+            .map(|p| p.kinds);
+        if let (Some(produced), Some(accepted)) = (produced, accepted)
+            && !reroute(from.0)
+            && !reroute(to.0)
+            && !produced.intersects(accepted)
+        {
+            return Err(Refusal::new(
+                TYPE_MISMATCH,
+                tr!(
+                    "ed-procgen-connect-kind-mismatch",
+                    "The output produces { $produced } but the input accepts { $accepted }.",
+                    produced = produced.names().join(", "),
+                    accepted = accepted.names().join(", ")
+                ),
+            ));
+        }
+        let upstream = self
+            .upstream
+            .entry(from.0)
+            .or_insert_with(|| upstream_of(graph, from.0));
+        if upstream.contains(&to.0) {
+            return Err(Refusal::new(
+                CYCLE,
+                tr!("ed-procgen-connect-cycle", "This wire would close a cycle."),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Live connect feedback, the Alt + click pin break and the Command wire pick-up on the
+/// procedural canvas. `canvas_edits` is where this pass's canvas edits start in `edits`; a
+/// pick-up released onto a pin folds that pass's connects into one "move wire" edit. Returns
+/// whether picked-up wires were released (the canvas dropped them itself, so it is rebuilt from
+/// the document).
+fn wire_feedback(
+    ctx: &egui::Context,
+    panel: &mut ProcPanelUi,
+    d: &ProcGraphDoc,
+    pins: &BTreeMap<u32, PinSpec>,
+    snarl: &Snarl<u32>,
+    edits: &mut Vec<PanelEdit>,
+    canvas_edits: usize,
+) -> bool {
+    use crate::graph_kit::connect_feedback::PointerRead;
+    let to_global = panel.view_tf.unwrap_or(egui::emath::TSTransform::IDENTITY);
+    let recorded = overlay::lock(&panel.recorded).pins();
+    let read = PointerRead::read(ctx);
+    // The edge list is built only when a gesture needs it (a pick-up start, a break or a release).
+    let cell = std::cell::OnceCell::new();
+    let edges = || cell.get_or_init(|| canvas_edges(&d.graph, pins, snarl));
+    let mut check = WireCheck::new(&d.graph, pins, d.read_only());
+    let feedback = &mut panel.feedback;
+    feedback.update(
+        &read,
+        to_global,
+        d.revision,
+        &recorded,
+        |pin| {
+            edges_on(edges(), pin)
+                .map(|(_, out, inp)| match pin {
+                    PinKey::In(_) => PinKey::Out(*out),
+                    PinKey::Out(_) => PinKey::In(*inp),
+                })
+                .collect()
+        },
+        |out, inp| match (snarl.get_node(out.node), snarl.get_node(inp.node)) {
+            (Some(a), Some(b)) => check.verdict((*a, out.output), (*b, inp.input)),
+            _ => Ok(()),
+        },
+    );
+    feedback.paint(ctx, to_global, &recorded);
+    if let Some(pin) = feedback.take_break(&read, to_global, &recorded) {
+        let on_pin: Vec<EdgeRef> = edges_on(edges(), pin).map(|(e, ..)| e.clone()).collect();
+        if !on_pin.is_empty() {
+            edits.push(PanelEdit::Rewire("break wires", on_pin, Vec::new()));
+        }
+    }
+    let Some((yank, _)) = feedback.take_yank_release(&read, to_global, &recorded) else {
+        return false;
+    };
+    let picked: Vec<EdgeRef> = edges_on(edges(), yank.pin).map(|(e, ..)| e.clone()).collect();
+    let mut added = Vec::new();
+    for edit in edits.split_off(canvas_edits.min(edits.len())) {
+        match edit {
+            PanelEdit::Connect(a, b) => added.push((a, b)),
+            other => edits.push(other),
+        }
+    }
+    if !picked.is_empty() || !added.is_empty() {
+        let label = if added.is_empty() {
+            "pick up wire"
+        } else {
+            "move wire"
+        };
+        edits.push(PanelEdit::Rewire(label, picked, added));
+    }
+    true
+}
+
 /// `only` is a sorted list of graph ids. `None` inserts every node. `pos_override` keeps a drag
 /// that has not been written back to the document yet (snarl has no position setter after insert).
 fn build_snarl(
@@ -1213,7 +1474,11 @@ fn toolbar(ui: &mut egui::Ui, world: &World, d: &ProcGraphDoc, edits: &mut Vec<P
         {
             edits.push(PanelEdit::SetStarter(starter));
         }
-        ui.strong(d.path.as_deref().unwrap_or("(no graph)"));
+        ui.strong(
+            d.path
+                .clone()
+                .unwrap_or_else(|| tr!("ed-procgen-no-graph", "(no graph)")),
+        );
         if d.dirty() {
             ui.weak(tr!("ed-procgen-unsaved", "● unsaved"));
         }
@@ -1271,11 +1536,11 @@ fn toolbar(ui: &mut egui::Ui, world: &World, d: &ProcGraphDoc, edits: &mut Vec<P
 fn tool_row(ui: &mut egui::Ui, world: &World, panel: &mut ProcPanelUi, edits: &mut Vec<PanelEdit>) {
     use super::tools::{ALL_KINDS, ToolKind};
     let armed = world.get_resource::<super::tools::ProcViewportMode>();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-procgen-procedural-tool", "Procedural tool"));
         let kind = panel.tool_kind.unwrap_or(ToolKind::Path);
         for k in ALL_KINDS {
-            if ui.selectable_label(kind == k, k.name()).clicked() && kind != k {
+            if ui.selectable_label(kind == k, k.label()).clicked() && kind != k {
                 panel.tool_kind = Some(k);
                 panel.tool_preset.clear();
             }
@@ -1369,7 +1634,11 @@ fn tool_row(ui: &mut egui::Ui, world: &World, panel: &mut ProcPanelUi, edits: &m
             ui.add(egui::DragValue::new(&mut b.seed).prefix("seed "));
         }
         let is_armed = armed.is_some_and(|m| m.kind == kind && m.preset == panel.tool_preset);
-        let label = if is_armed { "Update" } else { "Arm" };
+        let label = if is_armed {
+            tr!("ed-procgen-tool-update", "Update")
+        } else {
+            tr!("ed-procgen-tool-arm", "Arm")
+        };
         if !panel.tool_preset.is_empty()
             && ui
                 .button(label)
@@ -1504,7 +1773,7 @@ fn preview_bar(ui: &mut egui::Ui, world: &World, edits: &mut Vec<PanelEdit>) {
         egui::WidgetType::ComboBox,
         &tr!("ed-procgen-preview-on-2", "Preview on"),
     );
-    let tier_label = tier.map(|t| t.name()).unwrap_or("Running");
+    let tier_label = tier.map_or_else(|| tr!("ed-procgen-running", "Running"), |t| t.name().to_owned());
     let combo = egui::ComboBox::from_id_salt("procgen-tier")
         .selected_text(tier_label)
         .show_ui(ui, |ui| {
@@ -1887,6 +2156,8 @@ fn body(
         panel.keys.frame = Some(node);
         panel.keys.frame_epoch += 1;
     }
+    // Where this pass's canvas edits start: a wire pick-up folds its connects into one edit.
+    let canvas_edits = edits.len();
     let salt = (
         "procgen-canvas",
         d.path.as_deref().unwrap_or(""),
@@ -1971,6 +2242,10 @@ fn body(
             panel.clipboard_at = at;
         }
     }
+    if wire_feedback(ui.ctx(), panel, d, &pins, &snarl, edits, canvas_edits) {
+        // The canvas dropped the picked-up wires itself: rebuild it from the document.
+        panel.shown_rev = None;
+    }
     panel.canvas_framed = true;
     if !framed
         && let Some(nodes) = clip::snarl_box(
@@ -2054,6 +2329,7 @@ fn nodes_ui(
             .unwrap_or_default()
     };
     let kinds = |row: usize, filter: &str| entries(row, filter).into_iter().map(|e| e.ty).collect();
+    let nodes_heading = tr!("ed-procgen-nodes", "Nodes");
     let rows = GraphRows {
         len: ids.len(),
         name: &name,
@@ -2063,7 +2339,7 @@ fn nodes_ui(
         read_only: d.read_only(),
         input_pins: true,
         deletable: true,
-        heading: "Nodes",
+        heading: &nodes_heading,
         noun: "node",
     };
     let actions = graph_keys_ui(ui, "procgen-nodes", &mut panel.keys, &rows);
@@ -2691,6 +2967,15 @@ fn apply(ctx: &egui::Context, world: &mut World, edits: Vec<PanelEdit>, pointer_
                 doc::disconnect(c.graph, (a.0, &a.1), (b.0, &b.1));
                 Ok(())
             }),
+            PanelEdit::Rewire(label, remove, add) => doc::edit(world, label, None, |c| {
+                for (a, b) in &remove {
+                    doc::disconnect(c.graph, (a.0, &a.1), (b.0, &b.1));
+                }
+                for (a, b) in &add {
+                    doc::connect(c, (a.0, &a.1), (b.0, &b.1))?;
+                }
+                Ok(())
+            }),
             PanelEdit::Move(id, at) => doc::edit(world, "move node", Some(format!("move:{id}")), |c| {
                 doc::move_node(c.graph, id, at)
             }),
@@ -3284,6 +3569,196 @@ mod cull_tests {
         assert!(
             (width_b - super::super::legacy_layout::NOTE_MIN_WIDTH).abs() < 1.0,
             "graph A's note resize must not leak to graph B's note 20: width {width_b}"
+        );
+    }
+
+    fn kind_pin(name: &str, kinds: &[DataKind]) -> regia_procgen::nodes::PinDesc {
+        regia_procgen::nodes::PinDesc {
+            name: name.into(),
+            kinds: KindSet::of(kinds),
+            multi: false,
+            required: false,
+        }
+    }
+
+    /// Nodes 1 (points out), 2 (points in and out) and 3 (table in), with 1 wired into 2.
+    fn kind_graph() -> (ProcGraph, BTreeMap<u32, PinSpec>) {
+        let mut g = ProcGraph::default();
+        for id in [1, 2, 3] {
+            g.nodes
+                .insert(id, regia_procgen::graph::NodeEntry::new("test.node"));
+        }
+        g.edges.push(regia_procgen::graph::Edge::new(1, "out", 2, "in"));
+        let points = [DataKind::Points];
+        let pins = BTreeMap::from([
+            (1, PinSpec::new(Vec::new(), vec![kind_pin("out", &points)])),
+            (
+                2,
+                PinSpec::new(vec![kind_pin("in", &points)], vec![kind_pin("out", &points)]),
+            ),
+            (
+                3,
+                PinSpec::new(vec![kind_pin("in", &[DataKind::Table])], Vec::new()),
+            ),
+        ]);
+        (g, pins)
+    }
+
+    #[test]
+    fn log08_procgen_wire_check_names_kind_cycle_and_read_only() {
+        use crate::graph_kit::connect_feedback::{CYCLE, READ_ONLY, TYPE_MISMATCH};
+        let (g, pins) = kind_graph();
+        let mut check = WireCheck::new(&g, &pins, false);
+        assert!(
+            check.verdict((1, 0), (2, 0)).is_ok(),
+            "points into points connects"
+        );
+        let reason = |v: crate::graph_kit::connect_feedback::Verdict| v.err().map(|r| r.reason);
+        assert_eq!(reason(check.verdict((1, 0), (3, 0))), Some(TYPE_MISMATCH));
+        // 1 already feeds 2, so a wire from 2 back into 1 closes a loop.
+        assert_eq!(reason(check.verdict((2, 0), (1, 0))), Some(CYCLE));
+        let mut read_only = WireCheck::new(&g, &pins, true);
+        assert_eq!(reason(read_only.verdict((1, 0), (2, 0))), Some(READ_ONLY));
+    }
+
+    #[test]
+    fn log09_procgen_canvas_edges_follow_the_pins_a_pick_up_moves() {
+        let (g, pins) = kind_graph();
+        let snarl = build_snarl(&g, &pins, None, &BTreeMap::new());
+        let edges = canvas_edges(&g, &pins, &snarl);
+        assert_eq!(edges.len(), 1, "one saved edge, one canvas wire");
+        let (edge, out, inp) = edges[0].clone();
+        assert_eq!(edge, ((1, "out".to_string()), (2, "in".to_string())));
+        assert_eq!(edges_on(&edges, PinKey::Out(out)).count(), 1);
+        assert_eq!(edges_on(&edges, PinKey::In(inp)).count(), 1);
+        let other = egui_snarl::InPinId {
+            node: inp.node,
+            input: inp.input + 1,
+        };
+        assert_eq!(edges_on(&edges, PinKey::In(other)).count(), 0);
+        // A canvas that culls node 1 draws no wire for the edge, so a pick-up leaves it alone.
+        let culled = build_snarl(&g, &pins, Some(&[2, 3]), &BTreeMap::new());
+        assert!(canvas_edges(&g, &pins, &culled).is_empty());
+    }
+
+    /// The screen position of node `id`'s pin as the canvas recorded it last pass.
+    fn recorded_pin_screen(world: &World, id: u32, pin: impl Fn(egui_snarl::NodeId) -> PinKey) -> egui::Pos2 {
+        let ui = world.resource::<ProcPanelUi>();
+        let snarl = ui.shown.as_ref().expect("canvas snarl");
+        let sid = snarl
+            .node_ids()
+            .find(|(_, n)| **n == id)
+            .map(|(s, _)| s)
+            .expect("node on the canvas");
+        let tf = ui.view_tf.expect("canvas transform");
+        let want = pin(sid);
+        let at = overlay::lock(&ui.recorded)
+            .pins()
+            .into_iter()
+            .find(|(k, _)| *k == want)
+            .map(|(_, at)| at)
+            .expect("recorded pin");
+        tf * at
+    }
+
+    #[test]
+    fn log09_procgen_alt_click_on_a_pin_breaks_its_wires_in_one_undo_step() {
+        let g = doc::blank_graph();
+        let mut app = note_test_app(BTreeMap::from([("wires.pgraph.ron".into(), g.to_ron())]));
+        doc::open(app.world_mut(), "wires.pgraph.ron").expect("open");
+        set_culling(app.world_mut(), false);
+        let ctx = egui::Context::default();
+        let mut frame_nr = 0;
+        for _ in 0..4 {
+            panel_step(&ctx, app.world_mut(), &mut frame_nr, Vec::new());
+            app.update();
+        }
+        let edges_into_3 = |world: &World| {
+            world
+                .resource::<ProcGraphDoc>()
+                .graph
+                .edges
+                .iter()
+                .filter(|e| e.to.0 == 3)
+                .count()
+        };
+        assert_eq!(edges_into_3(app.world()), 1, "the blank graph wires 2 into 3");
+        let depth = app.world().resource::<crate::command::UndoStack>().undo_depth();
+        let at = recorded_pin_screen(app.world(), 3, |node| {
+            PinKey::In(egui_snarl::InPinId { node, input: 0 })
+        });
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::ALT,
+        };
+        panel_step(
+            &ctx,
+            app.world_mut(),
+            &mut frame_nr,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                egui::Event::PointerMoved(at),
+                button(true),
+            ],
+        );
+        panel_step(&ctx, app.world_mut(), &mut frame_nr, vec![button(false)]);
+        panel_step(
+            &ctx,
+            app.world_mut(),
+            &mut frame_nr,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+        );
+        app.update();
+        assert_eq!(
+            edges_into_3(app.world()),
+            0,
+            "Alt + click on the input pin breaks its wire"
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1,
+            "one undo step"
+        );
+        assert_eq!(
+            app.world().resource::<ProcGraphDoc>().graph.edges.len(),
+            1,
+            "the other wire stays"
+        );
+    }
+
+    #[test]
+    fn log09_procgen_rewire_moves_a_wire_in_one_undo_step() {
+        let g = doc::blank_graph();
+        let mut app = note_test_app(BTreeMap::from([("move.pgraph.ron".into(), g.to_ron())]));
+        doc::open(app.world_mut(), "move.pgraph.ron").expect("open");
+        let ctx = egui::Context::default();
+        let depth = app.world().resource::<crate::command::UndoStack>().undo_depth();
+        let old: EdgeRef = ((2, "out".into()), (3, "in".into()));
+        let new: EdgeRef = ((1, "out".into()), (3, "in".into()));
+        apply(
+            &ctx,
+            app.world_mut(),
+            vec![PanelEdit::Rewire("move wire", vec![old], vec![new])],
+            false,
+        );
+        let edges: Vec<(u32, u32)> = app
+            .world()
+            .resource::<ProcGraphDoc>()
+            .graph
+            .edges
+            .iter()
+            .map(|e| (e.from.0, e.to.0))
+            .collect();
+        assert!(
+            edges.contains(&(1, 3)) && !edges.contains(&(2, 3)),
+            "moved: {edges:?}"
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1,
+            "remove and connect are one undo step"
         );
     }
 }

@@ -1,47 +1,48 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The `phys_v2` backend (ADR-14796): the facade's step runs on the `regia_phys_core` world.
+//! The `phys_v2` backend (ADR-14796, ADR-15468): the `regia_phys_core` world is the authoritative
+//! simulation store behind the physics facade.
 //!
-//! The rapier sets stay as the facade's handle and description store: bodies, colliders and
-//! joints are still inserted, edited and removed there by every facade system, and queries keep
-//! running on rapier's broad-phase tree. The rapier pipeline never steps. Each step:
+//! Facade mutations (`BodyOps`, `ShapeOps`, `JointOps`) enter an ordered mutation queue drained
+//! before solving in submission order. Engine systems (ECS pose/velocity write-back, sleep
+//! transitions, spatial queries, events, stats, state digests) read committed core state plus any
+//! pending facade overlay directly. Raw rapier sets (`bodies`, `colliders`, `islands`,
+//! `broad_phase`) remain lazy compatibility views materialized on demand; an ordinary `phys_v2`
+//! step performs no eager rapier write-back and maintains no rapier query tree.
 //!
-//! 1. mirrors every rapier body into a core body (rebuilt when its type, colliders, damping or
-//!    shape set changes), with the collider shapes baked into the body frame and the rapier mass
-//!    properties copied in, so `apply_impulse` on the rapier side and the core solver agree;
-//! 2. pushes the facade's writes since the last step (teleports, velocity sets, impulses,
-//!    kinematic targets, user forces and torques, wake-ups, gravity) into the core body;
-//! 3. mirrors every rapier impulse joint into a core six-dof joint (or a distance joint for
-//!    coupled linear axes);
+//! Each step:
+//! 1. drains the ordered facade mutation stream and any raw compatibility barriers into the core
+//!    world (removing dependent joints before bodies and preserving deterministic handle order);
+//! 2. applies persistent user forces and position-based kinematic targets (writing zero velocity
+//!    to position-based kinematic bodies without a new target);
+//! 3. synchronizes any live impulse or multibody joints and installs contact hooks when present;
 //! 4. steps the core world (`solver_iterations` substeps);
-//! 5. closes translation-locked anchors the soft point row left apart (awake dynamic bodies
-//!    only; velocities are unchanged);
-//! 6. closes six-dof rotation limits the soft angular row left past their bounds, rotating
-//!    about the anchors (a free rotation axis is left alone);
-//! 7. closes the anchors once more, because a hinge correction can separate the next joint;
-//! 8. for a body locked on every axis, puts the pose back to the pre-step pose carried by the
-//!    locked velocity and writes that velocity back (a partial lock stays a gap);
-//! 9. writes the core poses, velocities and sleep states back into the rapier bodies and their
-//!    colliders, and refreshes rapier's broad-phase tree so queries see the new poses;
-//! 10. turns the core's touching contact pairs, sensor overlaps and joint reactions into the
-//!     facade's raw events and joint loads.
+//! 5. closes translation-locked anchors and six-dof rotation limits when joints are present, and
+//!    restores any fully axis-locked bodies;
+//! 6. emits contact, sensor and joint events directly from core state (skipping contact scans
+//!    when no collider subscribes to events and no sensors or joints exist);
+//! 7. invalidates lazy compatibility views in O(1) without copying.
 //!
-//! Every write the core cannot express is a gap with a capability name, counted and reported by
-//! [`crate::PhysicsWorld::backend_info`] and warned about once.
+//! Facade ray-cast vehicles and hover craft apply their impulses through the raw compatibility
+//! body view before this step. The drain pushes the resulting linear and angular velocity into
+//! the core body, the core integrates it and resolves the chassis contact, and the next ray reads
+//! the core pose (ADR-15624). Parentless static colliders inserted straight into the collider set
+//! mirror as static core bodies, so they support bodies and report contacts (ADR-15671).
 //!
 //! Positions are `f32` (the `Pos` alias of the core): precision degrades past about 16 km from
 //! the origin.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use rapier3d::dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, LockedAxes, MotorModel, RigidBody,
-    RigidBodyAdditionalMassProps, RigidBodyHandle, RigidBodyType,
+    RigidBodyAdditionalMassProps, RigidBodyHandle, RigidBodySet, RigidBodyType,
 };
-use rapier3d::geometry::{ColliderHandle, TypedShape};
+use rapier3d::geometry::{Collider, ColliderHandle, ColliderSet, TypedShape};
 use rapier3d::math::Pose;
 use rapier3d::pipeline::ActiveEvents;
-use rapier3d::pipeline::{QueryFilter, QueryFilterFlags};
-use regia_core::math::Vec3;
+use regia_core::math::{Quat, Vec3};
 use regia_phys_core::constants::SPECULATIVE_DISTANCE;
 use regia_phys_core::det_math::{DetMath, PinnedLibm};
 use regia_phys_core::geom::compound::{Compound, CompoundChild};
@@ -57,12 +58,16 @@ use regia_phys_core::{
     BodyDef, BodyId as CoreBodyId, BodyType, Filter, MassData, Quaternion, Shape, ShapeDef, World, WorldDef,
 };
 
-use super::{StepOutcome, StepParams};
+use super::phys_v2_query::{CoreQueryIndex, collider_world_pose};
+use super::{BodyId, BodyState, ImpulseOutcome, StepOutcome, StepParams};
 use crate::components::ColliderHandle as Cid;
-use crate::contact_view::{CorePair, ManifoldView, PairRef, PairView, PointView};
-use crate::convert::{from_rapier_pose, from_rapier_vec3};
+use crate::contact_view::{CoreManifolds, CorePair, ManifoldView, PairRef, PairView, PointView};
+use crate::convert::{
+    from_rapier_pose, from_rapier_rotation, from_rapier_vec3, to_rapier_pose, to_rapier_vec3,
+};
 use crate::events::RawEvent;
-use crate::world::PhysicsWorld;
+use crate::tracked_sets::CompatIslandView;
+use crate::world::{BodyMassInfo, PhysicsStats, PhysicsWorld};
 
 /// Segments around a cylinder or cone when it becomes a core hull.
 const ROUND_SUBDIVISIONS: u32 = 16;
@@ -72,61 +77,162 @@ const ROUND_SUBDIVISIONS: u32 = 16;
 const PLACEHOLDER_RADIUS: f32 = 0.01;
 
 /// Near-contact depth the swept-CCD clamp treats as already owned by the step.
-///
-/// The core keeps resting contacts inside `SPECULATIVE_DISTANCE` (4 × linear slop). Pairs
-/// inside that band stay with the solver unless part of the body swings through the contact
-/// plane during the step.
 const PREDICTION_DISTANCE: f32 = regia_phys_core::constants::SPECULATIVE_DISTANCE;
 
 /// Capability names the phys_v2 backend reports as unsupported (spec 15 § 8 names where one
 /// exists). A facade path that needs one keeps rapier's description but the core step ignores it.
+/// Ray-cast vehicles and hover craft are not listed: their impulses are velocity writes the core
+/// integrates (ADR-15624).
 pub(crate) const UNSUPPORTED: &[&str] = &[
-    "vehicles",
     "locked-axes",
     "combine-rules",
     "dynamic-mesh",
     "joint-friction",
-    "islands",
     "compound-children",
     "soft-bodies",
 ];
 
-/// One mirrored body.
+/// Generation-checked binding from a facade body slot to its authoritative core body, plus static
+/// metadata needed by facade reads without touching rapier's compatibility body set.
 #[derive(Debug, Clone)]
-struct BodyMirror {
-    /// The core body.
+pub(crate) struct BodyMirror {
+    /// Facade handle generation at this slot index.
+    pub(crate) generation: u32,
+    /// Authoritative core body id.
+    pub(crate) id: CoreBodyId,
+    /// Structural definition fingerprint; a change rebuilds the core body.
+    signature: Vec<u32>,
+    /// Facade collider handle for each core compound child, in child order.
+    children: Vec<ColliderHandle>,
+    /// Mass-input fingerprint; a change recomputes and copies mass properties.
+    mass: Vec<u32>,
+    /// Authored rapier body kind (preserves `KinematicPositionBased` vs `KinematicVelocityBased`).
+    body_type: RigidBodyType,
+    /// Whether continuous collision detection is enabled on this body.
+    is_ccd: bool,
+    /// Axis lock flags.
+    locked_axes: LockedAxes,
+    /// Gravity scale factor.
+    gravity_scale: f32,
+    /// Dominance group.
+    dominance: i8,
+    /// Inverse mass (0 for non-dynamic or massless bodies).
+    inv_mass: f32,
+    /// Local center of mass.
+    local_com: Vec3,
+    /// Local principal moments of inertia.
+    principal_inertia: Vec3,
+    /// Inverse principal moments of inertia.
+    inv_principal_inertia: Vec3,
+    /// Local principal inertia frame.
+    principal_frame: Quat,
+}
+
+impl BodyMirror {
+    fn capture_meta(&mut self, rb: &RigidBody) {
+        self.body_type = rb.body_type();
+        self.is_ccd = rb.is_ccd_enabled();
+        self.locked_axes = rb.locked_axes();
+        self.gravity_scale = rb.gravity_scale();
+        self.dominance = rb.dominance_group();
+        self.capture_mass(rb);
+    }
+
+    fn capture_mass(&mut self, rb: &RigidBody) {
+        let local = &rb.mass_properties().local_mprops;
+        self.inv_mass = if rb.is_dynamic() { local.inv_mass } else { 0.0 };
+        self.local_com = from_rapier_vec3(rb.local_center_of_mass());
+        self.principal_inertia = from_rapier_vec3(local.principal_inertia());
+        self.inv_principal_inertia = if rb.is_dynamic() {
+            from_rapier_vec3(local.inv_principal_inertia)
+        } else {
+            Vec3::ZERO
+        };
+        self.principal_frame = from_rapier_rotation(local.principal_inertia_local_frame);
+    }
+
+    /// Computes linear and angular velocity deltas for `(impulse, torque_impulse)` matching
+    /// rapier's mass and locked-axis conventions.
+    fn impulse_delta(&self, world_rot: Quat, impulse: Vec3, torque_impulse: Vec3) -> (Vec3, Vec3) {
+        let mut dv = impulse * self.inv_mass;
+        if self.locked_axes.contains(LockedAxes::TRANSLATION_LOCKED_X) {
+            dv.x = 0.0;
+        }
+        if self.locked_axes.contains(LockedAxes::TRANSLATION_LOCKED_Y) {
+            dv.y = 0.0;
+        }
+        if self.locked_axes.contains(LockedAxes::TRANSLATION_LOCKED_Z) {
+            dv.z = 0.0;
+        }
+        let frame = world_rot * self.principal_frame;
+        let local_t = frame.inverse() * torque_impulse;
+        let local_dw = Vec3::new(
+            local_t.x * self.inv_principal_inertia.x,
+            local_t.y * self.inv_principal_inertia.y,
+            local_t.z * self.inv_principal_inertia.z,
+        );
+        let mut dw = frame * local_dw;
+        if self.locked_axes.contains(LockedAxes::ROTATION_LOCKED_X) {
+            dw.x = 0.0;
+        }
+        if self.locked_axes.contains(LockedAxes::ROTATION_LOCKED_Y) {
+            dw.y = 0.0;
+        }
+        if self.locked_axes.contains(LockedAxes::ROTATION_LOCKED_Z) {
+            dw.z = 0.0;
+        }
+        (dv, dw)
+    }
+}
+
+/// One mirrored parentless (static) collider (ADR-15671).
+#[derive(Debug, Clone)]
+struct OrphanMirror {
+    /// The rapier handle generation of the collider at its slot index.
+    generation: u32,
+    /// The static core body carrying this collider's shape.
     id: CoreBodyId,
     /// What the core body was built from; a change rebuilds it.
     signature: Vec<u32>,
-    /// The collider of each core child, in child order (child `-1` is the first).
-    children: Vec<ColliderHandle>,
-    /// The rapier state as last written by this backend: a difference is a facade write.
-    written: Written,
-    /// What the core mass was copied from (see [`mass_key`]); a change re-copies it.
-    mass: Vec<u32>,
 }
 
-/// A body's rapier state as this backend last left it.
+/// A body's rapier compatibility state as last synchronized by `phys_v2`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Written {
-    pose: [u32; 7],
-    linear: [u32; 3],
-    angular: [u32; 3],
-    sleeping: bool,
+pub(crate) struct Written {
+    pub(crate) pose: [u32; 7],
+    /// Kinematic target pose (`next_position`); equal to `pose` for dynamic and static bodies.
+    pub(crate) next: [u32; 7],
+    pub(crate) linear: [u32; 3],
+    pub(crate) angular: [u32; 3],
+    pub(crate) sleeping: bool,
+    pub(crate) gravity_scale: u32,
+    pub(crate) dominance: i8,
 }
 
 impl Written {
-    fn of(rb: &RigidBody) -> Self {
-        let p = rb.position();
-        let (t, r) = (p.translation, p.rotation);
-        let (l, a) = (rb.linvel(), rb.angvel());
+    /// Captures the exact bit fingerprint of `rb`.
+    pub(crate) fn of(rb: &RigidBody) -> Self {
         Self {
-            pose: [t.x, t.y, t.z, r.x, r.y, r.z, r.w].map(f32::to_bits),
-            linear: [l.x, l.y, l.z].map(f32::to_bits),
-            angular: [a.x, a.y, a.z].map(f32::to_bits),
+            pose: pose_bits(rb.position()),
+            next: pose_bits(rb.next_position()),
+            linear: vec_bits(rb.linvel()),
+            angular: vec_bits(rb.angvel()),
             sleeping: rb.is_sleeping(),
+            gravity_scale: rb.gravity_scale().to_bits(),
+            dominance: rb.dominance_group(),
         }
     }
+}
+
+/// A pose's translation and rotation bits, for exact comparison.
+fn pose_bits(p: &Pose) -> [u32; 7] {
+    let (t, r) = (p.translation, p.rotation);
+    [t.x, t.y, t.z, r.x, r.y, r.z, r.w].map(f32::to_bits)
+}
+
+/// A vector's component bits, for exact comparison.
+fn vec_bits(v: rapier3d::math::Vector) -> [u32; 3] {
+    [v.x, v.y, v.z].map(f32::to_bits)
 }
 
 /// One mirrored joint.
@@ -135,40 +241,152 @@ struct JointMirror {
     id: CoreJointId,
     signature: Vec<u32>,
     /// Length of the structural prefix of `signature` (bodies, masks, frames, limit range).
-    /// A change past this index is a motor tune and is written onto the live joint.
     structure_len: usize,
 }
 
-/// An ordered collider pair key (raw index and generation of each side).
-type PairKey = ((u32, u32), (u32, u32));
+/// One entry in the transient ordered facade mutation stream (ADR-15468).
+#[derive(Debug, Clone)]
+pub(crate) enum FacadeMutation {
+    /// A body was inserted through `BodyOps::insert_body`.
+    InsertBody { handle: RigidBodyHandle },
+    /// A body was removed through `BodyOps::remove_body_id` / `PhysicsWorld::remove_body`.
+    RemoveBody { handle: RigidBodyHandle },
+    /// A collider was attached to `body` through `ShapeOps`.
+    AttachCollider { body: RigidBodyHandle },
+    /// A collider was removed through `ShapeOps` / `PhysicsWorld::remove_collider`.
+    RemoveCollider { body: Option<RigidBodyHandle> },
+    /// Next target pose of a position-based kinematic body.
+    SetKinematicTarget {
+        handle: RigidBodyHandle,
+        translation: Vec3,
+        rotation: Quat,
+    },
+    /// Linear and angular velocity write, waking the body.
+    SetVelocity {
+        handle: RigidBodyHandle,
+        linear: Vec3,
+        angular: Vec3,
+    },
+    /// Persistent user force and torque replacement, waking the body.
+    SetForce {
+        handle: RigidBodyHandle,
+        force: Vec3,
+        torque: Vec3,
+    },
+    /// Linear and angular impulse on a dynamic body, waking the body.
+    ApplyImpulse {
+        handle: RigidBodyHandle,
+        impulse: Vec3,
+        torque_impulse: Vec3,
+    },
+    /// Wakes every sleeping dynamic body (e.g. gravity change).
+    WakeSleepingDynamic,
+    /// A joint was inserted, toggled or removed through `JointOps`.
+    SyncJoints,
+    /// Compatibility barrier recorded when raw mutable access touched `bodies` or `colliders`.
+    RawBarrier { body: Option<u32> },
+}
 
-/// The phys_v2 backend's state inside [`PhysicsWorld`].
+/// Pending facade-side edits for one body slot that have been queued in [`V2State::mutations`]
+/// and must be visible to reads before the next step commits them into the core world.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingBodyOverlay {
+    pub(crate) pose: Option<(Vec3, Quat)>,
+    pub(crate) linear: Option<Vec3>,
+    pub(crate) angular: Option<Vec3>,
+    pub(crate) kinematic_target: Option<(Vec3, Quat)>,
+    pub(crate) force: Option<(Vec3, Vec3)>,
+    pub(crate) wake: bool,
+    /// Impulses queued while the body is still staged (mass properties not yet computed).
+    pub(crate) staged_impulses: Vec<(Vec3, Vec3)>,
+}
+
+/// An ordered collider pair key (raw index and generation of each side).
+pub(crate) type PairKey = ((u32, u32), (u32, u32));
+
+/// The authoritative `phys_v2` backend state inside [`PhysicsWorld`].
 pub(crate) struct V2State {
-    /// The core world.
-    world: World,
-    /// Rapier body (index, generation) → its core mirror.
-    bodies: BTreeMap<(u32, u32), BodyMirror>,
-    /// Rapier joint (index, generation) → its core mirror.
+    /// The authoritative core simulation world.
+    pub(crate) world: World,
+    /// Facade body index → its generation-checked core binding.
+    pub(crate) bodies: Vec<Option<BodyMirror>>,
+    /// Parentless rapier collider index → its static core mirror (ADR-15671).
+    orphans: Vec<Option<OrphanMirror>>,
+    /// Rapier joint (index, generation) → its core binding.
     joints: BTreeMap<(u32, u32), JointMirror>,
-    /// Solid collider pairs touching after the last step.
+    /// Solid collider pairs touching after the last step (only populated when collision events are
+    /// active).
     touching: BTreeSet<PairKey>,
     /// Sensor overlaps after the last step.
     sensing: BTreeSet<PairKey>,
     /// Joint (force N, torque N·m) after the last step.
     pub(crate) joint_loads: BTreeMap<(u32, u32), (f32, f32)>,
-    /// Multibody (articulated) joint → its core mirror, keyed by the joint handle.
+    /// Multibody (articulated) joint → its core binding, keyed by the joint handle.
     multibody_joints: BTreeMap<(u32, u32), JointMirror>,
     /// Step length (s) of the last step, used to scale motor impulses into N·m.
     step_dt: f32,
     /// Gap capability → times hit.
     pub(crate) gaps: BTreeMap<&'static str, u64>,
+    /// Ordered transient facade mutation queue drained before solving.
+    mutations: Vec<FacadeMutation>,
+    /// Reusable swap buffer for draining `mutations` without reallocating in steady state.
+    mutations_scratch: Vec<FacadeMutation>,
+    /// Pending facade overlays keyed by `(index, generation)`, cleared when `mutations` drain.
+    pending_overlays: BTreeMap<(u32, u32), PendingBodyOverlay>,
+    /// Whether `WakeSleepingDynamic` is pending before the next step.
+    pending_wake_all_dynamic: bool,
+    /// Explicit live list of bodies carrying a non-zero persistent user force or torque.
+    persistent_forces: BTreeMap<(u32, u32), (Vec3, Vec3)>,
+    /// Explicit live list of position-based kinematic bodies (bodies without a new target receive
+    /// zero velocity each step).
+    kinematic_position_bodies: BTreeSet<(u32, u32)>,
+    /// Explicit live list of bodies with `LockedAxes::all()`.
+    full_lock_bodies: BTreeSet<(u32, u32)>,
+    /// Body indices whose core creation failed and must be retried each step.
+    retry_bodies: BTreeSet<u32>,
+    /// Parentless collider indices the core refused to create, retried on the next step.
+    resync_orphans: BTreeSet<u32>,
+    /// Live colliders subscribed to `ActiveEvents::COLLISION_EVENTS`, keyed by `(index, gen)`.
+    collision_event_colliders: BTreeSet<(u32, u32)>,
+    /// Live colliders subscribed to `ActiveEvents::CONTACT_FORCE_EVENTS`, keyed by `(index, gen)`.
+    force_event_colliders: BTreeSet<(u32, u32)>,
+    /// Live enabled sensor colliders (excluding query-only and query twins), keyed by `(index, gen)`.
+    active_sensors: BTreeSet<(u32, u32)>,
+    /// Set when a raw collider mutation may have changed event or sensor flags.
+    colliders_meta_dirty: bool,
+    /// Lazy core `AabbTree` query index, synchronized only when a query or sensor pass runs.
+    query_index: Mutex<CoreQueryIndex>,
+    /// Whether `query_index` needs synchronization before the next query.
+    query_index_dirty: AtomicBool,
+    /// Reusable per-step index scratch for raw barrier draining.
+    sync_scratch: Vec<u32>,
+    /// Reused list of persistent forces copied out before they are re-applied.
+    per_step_forces: Vec<((u32, u32), (Vec3, Vec3))>,
+    /// Reused list of position-based kinematic bodies that may need a zero velocity.
+    per_step_kinematics: Vec<(u32, u32)>,
+    /// Reusable core-body-index → facade-body-index lookup table.
+    by_core_scratch: Vec<Option<u32>>,
+    /// The step's list of parentless collider indices to sync, reused across steps.
+    orphan_scratch: Vec<u32>,
+    /// Debug builds only, on by default: verifies that no body changed outside the tracked sets
+    /// and ordered mutation queue and that every generation binding matches.
+    #[cfg(debug_assertions)]
+    pub(crate) verify_dirty_set: bool,
+    /// Last hook-presence flags seen by `step_world`; a change rebuilds bodies so core shapes
+    /// carry the updated `enable_custom_filtering` / `enable_pre_solve_events` bits.
+    last_has_filter: bool,
+    last_has_pre_solve: bool,
+    /// Set once any committed body carries a non-zero local center of mass, so steady worlds with
+    /// centered shapes skip the per-step `canonicalize_moving_centers` sweep in O(1).
+    has_nonzero_local_center: bool,
 }
 
 impl Default for V2State {
     fn default() -> Self {
         Self {
             world: World::new(WorldDef::default()),
-            bodies: BTreeMap::new(),
+            bodies: Vec::new(),
+            orphans: Vec::new(),
             joints: BTreeMap::new(),
             touching: BTreeSet::new(),
             sensing: BTreeSet::new(),
@@ -176,11 +394,295 @@ impl Default for V2State {
             multibody_joints: BTreeMap::new(),
             step_dt: 0.0,
             gaps: BTreeMap::new(),
+            mutations: Vec::new(),
+            mutations_scratch: Vec::new(),
+            pending_overlays: BTreeMap::new(),
+            pending_wake_all_dynamic: false,
+            persistent_forces: BTreeMap::new(),
+            kinematic_position_bodies: BTreeSet::new(),
+            full_lock_bodies: BTreeSet::new(),
+            retry_bodies: BTreeSet::new(),
+            resync_orphans: BTreeSet::new(),
+            collision_event_colliders: BTreeSet::new(),
+            force_event_colliders: BTreeSet::new(),
+            active_sensors: BTreeSet::new(),
+            colliders_meta_dirty: false,
+            query_index: Mutex::new(CoreQueryIndex::default()),
+            query_index_dirty: AtomicBool::new(true),
+            sync_scratch: Vec::new(),
+            per_step_forces: Vec::new(),
+            per_step_kinematics: Vec::new(),
+            by_core_scratch: Vec::new(),
+            orphan_scratch: Vec::new(),
+            #[cfg(debug_assertions)]
+            verify_dirty_set: true,
+            last_has_filter: false,
+            last_has_pre_solve: false,
+            has_nonzero_local_center: false,
         }
     }
 }
 
 impl V2State {
+    /// Marks collider event/sensor metadata dirty so the next step rebuilds the active lists.
+    #[inline]
+    pub(crate) fn mark_colliders_meta_dirty(&mut self) {
+        self.colliders_meta_dirty = true;
+    }
+
+    /// Pending facade overlay for `handle`, if any.
+    #[inline]
+    pub(crate) fn pending_overlay(&self, handle: RigidBodyHandle) -> Option<&PendingBodyOverlay> {
+        self.pending_overlays.get(&key(handle))
+    }
+
+    /// Marks the lazy core query index dirty so the next query refreshes it on demand.
+    #[inline]
+    pub(crate) fn mark_query_index_dirty(&self) {
+        self.query_index_dirty.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn query_index_is_dirty(&self) -> bool {
+        self.query_index_dirty.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn clear_query_index_dirty(&self) {
+        self.query_index_dirty.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn lock_query_index(&self) -> MutexGuard<'_, CoreQueryIndex> {
+        self.query_index.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Appends a raw compatibility barrier into the ordered mutation stream.
+    ///
+    /// Consecutive raw barriers without an intervening facade mutation coalesce into a single
+    /// `RawBarrier { body: None }` (which drains the bounded dirty index sets in `bodies.changes`
+    /// and `colliders.changes`), so repeated raw `get_mut` loops allocate nothing in steady state.
+    pub(crate) fn record_raw_barrier(&mut self, body: Option<u32>) {
+        match self.mutations.last_mut() {
+            Some(FacadeMutation::RawBarrier { body: prev }) => {
+                if *prev != body {
+                    *prev = None;
+                }
+            }
+            _ => self.mutations.push(FacadeMutation::RawBarrier { body }),
+        }
+        if body.is_none() {
+            self.colliders_meta_dirty = true;
+        }
+        self.mark_query_index_dirty();
+    }
+
+    /// Reads committed simulation state (with any pending facade overlay) through a
+    /// generation-checked binding. Returns `None` if `pending_raw` shows a raw compatibility edit
+    /// that supersedes the committed core state, or if the body is not yet committed.
+    pub(crate) fn body_state_with_raw(
+        &self,
+        body: BodyId,
+        pending_raw: Option<(&RigidBody, Option<Written>)>,
+    ) -> Option<BodyState> {
+        let k = body.to_handle().into_raw_parts();
+        let binding = body_get(&self.bodies, k)?;
+        let (kind, xf, lin, ang) = self.world.body_kinematics(binding.id)?;
+        if let Some((rb, last_written)) = pending_raw {
+            let written_changed = last_written.is_none_or(|w| Written::of(rb) != w);
+            if written_changed
+                || rb.is_dynamic() != (kind == BodyType::Dynamic)
+                || rb.is_kinematic() != (kind == BodyType::Kinematic)
+            {
+                return None;
+            }
+        }
+        let overlay = if self.pending_overlays.is_empty() {
+            None
+        } else {
+            self.pending_overlays.get(&k)
+        };
+        let (translation, rotation) = if let Some((t, r)) = overlay.and_then(|o| o.pose) {
+            (t, r)
+        } else {
+            (
+                Vec3::new(xf.p.x, xf.p.y, xf.p.z),
+                Quat::from_xyzw(xf.q.v.x, xf.q.v.y, xf.q.v.z, xf.q.s),
+            )
+        };
+        let linear = overlay
+            .and_then(|o| o.linear)
+            .unwrap_or_else(|| Vec3::new(lin.x, lin.y, lin.z));
+        let angular = overlay
+            .and_then(|o| o.angular)
+            .unwrap_or_else(|| Vec3::new(ang.x, ang.y, ang.z));
+        Some(BodyState {
+            is_dynamic: kind == BodyType::Dynamic,
+            is_kinematic: kind == BodyType::Kinematic,
+            translation,
+            rotation,
+            linear,
+            angular,
+        })
+    }
+
+    /// Authoritative world pose of a committed body (including any pending facade pose overlay).
+    pub(crate) fn authoritative_body_pose(&self, handle: RigidBodyHandle) -> Option<Pose> {
+        let k = key(handle);
+        if let Some((t, r)) = self.pending_overlays.get(&k).and_then(|o| o.pose) {
+            return Some(to_rapier_pose(t, r));
+        }
+        let binding = body_get(&self.bodies, k)?;
+        if !self.world.is_alive(binding.id) {
+            return None;
+        }
+        Some(Pose::from_parts(
+            rv(self.world.position(binding.id)),
+            rq(self.world.rotation(binding.id)),
+        ))
+    }
+
+    /// Whether a body is dynamic (checking committed bindings first, then untracked staged set).
+    pub(crate) fn is_body_dynamic_or_untracked(
+        &self,
+        physics: &PhysicsWorld,
+        handle: RigidBodyHandle,
+    ) -> bool {
+        if !physics.bodies.has_pending_change_for(handle)
+            && let Some(binding) = body_get(&self.bodies, key(handle))
+            && self.world.is_alive(binding.id)
+        {
+            return self.world.body_type(binding.id) == BodyType::Dynamic;
+        }
+        physics
+            .bodies
+            .with_untracked(|store| store.set.get(handle).is_some_and(RigidBody::is_dynamic))
+    }
+
+    /// Whether a body is static/fixed (checking committed bindings first, then untracked staged set).
+    pub(crate) fn is_body_static_or_untracked(
+        &self,
+        physics: &PhysicsWorld,
+        handle: RigidBodyHandle,
+    ) -> bool {
+        if !physics.bodies.has_pending_change_for(handle)
+            && let Some(binding) = body_get(&self.bodies, key(handle))
+            && self.world.is_alive(binding.id)
+        {
+            return self.world.body_type(binding.id) == BodyType::Static;
+        }
+        physics
+            .bodies
+            .with_untracked(|store| store.set.get(handle).is_some_and(RigidBody::is_fixed))
+    }
+
+    /// Reads inverse mass directly from the committed binding without touching rapier bodies.
+    pub(crate) fn body_inv_mass(&self, handle: RigidBodyHandle) -> Option<f32> {
+        let binding = body_get(&self.bodies, key(handle))?;
+        if !self.world.is_alive(binding.id) {
+            return None;
+        }
+        Some(binding.inv_mass)
+    }
+
+    /// Reads mass properties directly from the committed binding without touching rapier bodies.
+    pub(crate) fn body_mass_info(&self, handle: RigidBodyHandle) -> Option<BodyMassInfo> {
+        let binding = body_get(&self.bodies, key(handle))?;
+        let mass = if binding.inv_mass > 0.0 {
+            1.0 / binding.inv_mass
+        } else {
+            0.0
+        };
+        Some(BodyMassInfo {
+            mass,
+            center_of_mass: binding.local_com,
+            principal_inertia: binding.principal_inertia,
+        })
+    }
+
+    /// Reads body velocity and world center of mass directly from core state for `point_velocity`.
+    pub(crate) fn body_point_velocity(&self, handle: RigidBodyHandle, point: Vec3) -> Option<Vec3> {
+        let k = key(handle);
+        let binding = body_get(&self.bodies, k)?;
+        if !self.world.is_alive(binding.id) {
+            return None;
+        }
+        let overlay = self.pending_overlays.get(&k);
+        let linvel = overlay
+            .and_then(|o| o.linear)
+            .unwrap_or_else(|| from_rapier_vec3(rv(self.world.linear_velocity(binding.id))));
+        let angvel = overlay
+            .and_then(|o| o.angular)
+            .unwrap_or_else(|| from_rapier_vec3(rv(self.world.angular_velocity(binding.id))));
+        let com = if let Some((t, r)) = overlay.and_then(|o| o.pose) {
+            t + r * binding.local_com
+        } else {
+            from_rapier_vec3(rv(self.world.center_of_mass(binding.id)))
+        };
+        Some(linvel + angvel.cross(point - com))
+    }
+
+    /// Reads body kinematics and inverse mass directly from committed core state (with any
+    /// pending facade overlay) without materializing rapier's compatibility body set.
+    pub(crate) fn body_motion(
+        &self,
+        entity: Option<regia_ecs::prelude::Entity>,
+        handle: RigidBodyHandle,
+    ) -> Option<crate::contact_query::BodyMotion> {
+        let k = key(handle);
+        let binding = body_get(&self.bodies, k)?;
+        if !self.world.is_alive(binding.id) {
+            return None;
+        }
+        let overlay = if self.pending_overlays.is_empty() {
+            None
+        } else {
+            self.pending_overlays.get(&k)
+        };
+        let linear = overlay
+            .and_then(|o| o.linear)
+            .unwrap_or_else(|| from_rapier_vec3(rv(self.world.linear_velocity(binding.id))));
+        let angular = overlay
+            .and_then(|o| o.angular)
+            .unwrap_or_else(|| from_rapier_vec3(rv(self.world.angular_velocity(binding.id))));
+        let dynamic = binding.body_type == RigidBodyType::Dynamic;
+        let center_of_mass = if let Some((t, r)) = overlay.and_then(|o| o.pose) {
+            t + r * binding.local_com
+        } else if dynamic && binding.inv_mass > 0.0 {
+            from_rapier_vec3(rv(self.world.center_of_mass(binding.id)))
+        } else {
+            let t = from_rapier_vec3(rv(self.world.position(binding.id)));
+            let r = from_rapier_rotation(rq(self.world.rotation(binding.id)));
+            t + r * binding.local_com
+        };
+        let inverse_mass = if dynamic && binding.inv_mass.is_finite() {
+            binding.inv_mass
+        } else {
+            0.0
+        };
+        Some(crate::contact_query::BodyMotion {
+            body: entity,
+            linear,
+            angular,
+            center_of_mass,
+            dynamic,
+            inverse_mass,
+        })
+    }
+
+    /// Reads angular velocity Y directly from core state for `ground_yaw`.
+    pub(crate) fn body_yaw_rate(&self, handle: RigidBodyHandle) -> Option<f32> {
+        let k = key(handle);
+        let binding = body_get(&self.bodies, k)?;
+        if !self.world.is_alive(binding.id) {
+            return None;
+        }
+        if let Some(ang) = self.pending_overlays.get(&k).and_then(|o| o.angular) {
+            return Some(ang.y);
+        }
+        Some(self.world.angular_velocity(binding.id).y)
+    }
+
     /// Counts a gap and warns the first time it is hit.
     fn gap(&mut self, capability: &'static str) {
         let count = self.gaps.entry(capability).or_insert(0);
@@ -207,9 +709,6 @@ impl V2State {
     }
 
     /// Drive torque (N·m) of the joint `key` after the last step, or `0` when it has no motor load.
-    ///
-    /// The value is the three angular motor rows only. [`World::joint_reaction`] also includes
-    /// limit and lock rows, which are not a drive.
     pub(crate) fn drive_torque(&self, key: (u32, u32)) -> f32 {
         let Some(mirror) = self.joints.get(&key) else {
             return 0.0;
@@ -222,21 +721,107 @@ impl V2State {
             .unwrap_or(0.0)
     }
 
-    /// Saves the core world and the pair sets the next step diffs against.
+    /// Saves the core world, the parentless-collider mirror table and the pair sets the next step diffs against.
     pub(crate) fn save(&self) -> Result<V2Snapshot, String> {
         let core = self.world.save_snapshot().map_err(|e| format!("{e:?}"))?;
         Ok(V2Snapshot {
             core,
+            orphans: self.orphans.clone(),
+            resync_orphans: self.resync_orphans.clone(),
             touching: self.touching.clone(),
             sensing: self.sensing.clone(),
         })
     }
 }
 
-/// A saved phys_v2 state: the core world bytes and the event pair sets.
+// Free accessors over the slot store, so a caller borrows only the `bodies` field and keeps
+// `state.world` separately borrowable.
+
+/// The mirror of the rapier body `key`, when its index slot holds that generation.
+pub(crate) fn body_get(bodies: &[Option<BodyMirror>], key: (u32, u32)) -> Option<&BodyMirror> {
+    let slot = bodies.get(key.0 as usize)?.as_ref()?;
+    (slot.generation == key.1).then_some(slot)
+}
+
+/// Mutable mirror of the rapier body `key`, when its index slot holds that generation.
+fn body_get_mut(bodies: &mut [Option<BodyMirror>], key: (u32, u32)) -> Option<&mut BodyMirror> {
+    let slot = bodies.get_mut(key.0 as usize)?.as_mut()?;
+    (slot.generation == key.1).then_some(slot)
+}
+
+/// Removes and returns the mirror of the rapier body `key`, when its generation matches.
+fn body_remove(bodies: &mut [Option<BodyMirror>], key: (u32, u32)) -> Option<BodyMirror> {
+    let slot = bodies.get_mut(key.0 as usize)?;
+    if slot.as_ref().is_some_and(|m| m.generation == key.1) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+/// Stores `mirror` at its index slot, growing the store to cover it, records its generation and
+/// returns the stored mirror.
+fn body_insert(
+    bodies: &mut Vec<Option<BodyMirror>>,
+    key: (u32, u32),
+    mut mirror: BodyMirror,
+) -> &mut BodyMirror {
+    mirror.generation = key.1;
+    let index = key.0 as usize;
+    if index >= bodies.len() {
+        bodies.resize_with(index + 1, || None);
+    }
+    bodies[index].insert(mirror)
+}
+
+/// Every mirror with its rapier key, in ascending index order (the slot order).
+fn body_entries(bodies: &[Option<BodyMirror>]) -> impl Iterator<Item = ((u32, u32), &BodyMirror)> {
+    bodies.iter().enumerate().filter_map(|(index, slot)| {
+        slot.as_ref()
+            .map(|mirror| ((index as u32, mirror.generation), mirror))
+    })
+}
+
+/// The mirror of the parentless collider `key`, when its index slot holds that generation.
+fn orphan_get(orphans: &[Option<OrphanMirror>], key: (u32, u32)) -> Option<&OrphanMirror> {
+    let slot = orphans.get(key.0 as usize)?.as_ref()?;
+    (slot.generation == key.1).then_some(slot)
+}
+
+/// Removes and returns the mirror of the parentless collider `key`, when its generation matches.
+fn orphan_remove(orphans: &mut [Option<OrphanMirror>], key: (u32, u32)) -> Option<OrphanMirror> {
+    let slot = orphans.get_mut(key.0 as usize)?;
+    if slot.as_ref().is_some_and(|m| m.generation == key.1) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+/// Stores `mirror` at its collider index slot, growing the store to cover it.
+fn orphan_insert(orphans: &mut Vec<Option<OrphanMirror>>, key: (u32, u32), mut mirror: OrphanMirror) {
+    mirror.generation = key.1;
+    let index = key.0 as usize;
+    if index >= orphans.len() {
+        orphans.resize_with(index + 1, || None);
+    }
+    orphans[index] = Some(mirror);
+}
+
+/// Every parentless-collider mirror with its rapier key, in ascending index order.
+fn orphan_entries(orphans: &[Option<OrphanMirror>]) -> impl Iterator<Item = ((u32, u32), &OrphanMirror)> {
+    orphans.iter().enumerate().filter_map(|(index, slot)| {
+        slot.as_ref()
+            .map(|mirror| ((index as u32, mirror.generation), mirror))
+    })
+}
+
+/// A saved phys_v2 state: the core world bytes, the parentless-collider mirror table and the event pair sets.
 #[derive(Debug, Clone)]
 pub(crate) struct V2Snapshot {
     core: Vec<u8>,
+    orphans: Vec<Option<OrphanMirror>>,
+    resync_orphans: BTreeSet<u32>,
     touching: BTreeSet<PairKey>,
     sensing: BTreeSet<PairKey>,
 }
@@ -249,11 +834,19 @@ fn cv(v: rapier3d::math::Vector) -> regia_phys_core::Vec3 {
     regia_phys_core::Vec3::new(v.x, v.y, v.z)
 }
 
+fn cv_glam(v: Vec3) -> regia_phys_core::Vec3 {
+    regia_phys_core::Vec3::new(v.x, v.y, v.z)
+}
+
 fn rv(v: regia_phys_core::Vec3) -> rapier3d::math::Vector {
     rapier3d::math::Vector::new(v.x, v.y, v.z)
 }
 
 fn cq(r: rapier3d::math::Rotation) -> Quaternion {
+    Quaternion::new(regia_phys_core::Vec3::new(r.x, r.y, r.z), r.w)
+}
+
+fn cq_glam(r: Quat) -> Quaternion {
     Quaternion::new(regia_phys_core::Vec3::new(r.x, r.y, r.z), r.w)
 }
 
@@ -269,11 +862,11 @@ fn key(handle: RigidBodyHandle) -> (u32, u32) {
     handle.into_raw_parts()
 }
 
-fn ckey(handle: ColliderHandle) -> (u32, u32) {
+pub(crate) fn ckey(handle: ColliderHandle) -> (u32, u32) {
     handle.into_raw_parts()
 }
 
-fn pair(a: ColliderHandle, b: ColliderHandle) -> PairKey {
+pub(crate) fn pair(a: ColliderHandle, b: ColliderHandle) -> PairKey {
     let (ka, kb) = (ckey(a), ckey(b));
     if ka <= kb { (ka, kb) } else { (kb, ka) }
 }
@@ -339,7 +932,9 @@ fn collider_geometry(shape: &dyn rapier3d::parry::shape::Shape, pose: &Pose, out
 /// The core body definition of a rapier body: its shape, filter and material from its solid
 /// colliders, and the collider of each core child.
 fn body_def(
-    physics: &PhysicsWorld,
+    colliders: &ColliderSet,
+    has_filter: bool,
+    has_pre_solve: bool,
     rb: &RigidBody,
     gaps: &mut Vec<&'static str>,
 ) -> (BodyDef, Vec<ColliderHandle>) {
@@ -358,7 +953,7 @@ fn body_def(
     let mut children: Vec<ColliderHandle> = Vec::new();
     let mut first_solid = None;
     for &handle in rb.colliders() {
-        let Some(co) = physics.colliders.get(handle) else {
+        let Some(co) = colliders.get(handle) else {
             continue;
         };
         if co.is_sensor() || !co.is_enabled() {
@@ -415,13 +1010,10 @@ fn body_def(
     let mut shape_def = ShapeDef::new(
         geometry.unwrap_or_else(|| Shape::sphere(regia_phys_core::Vec3::ZERO, PLACEHOLDER_RADIUS)),
     );
-    // The core only calls the custom-filter and pre-solve callbacks when the corresponding
-    // per-shape switch is set; both are on whenever the facade has a hook installed, so the
-    // hook sees every pair. Without a hook the switch costs a branch and the callback is a no-op.
-    shape_def.enable_custom_filtering = physics.contact_filter.is_some();
-    shape_def.enable_pre_solve_events = physics.contact_pre_solve.is_some();
+    shape_def.enable_custom_filtering = has_filter;
+    shape_def.enable_pre_solve_events = has_pre_solve;
     if solid {
-        if let Some(co) = first_solid.and_then(|h| physics.colliders.get(h)) {
+        if let Some(co) = first_solid.and_then(|h| colliders.get(h)) {
             let groups = co.collision_groups();
             shape_def.filter = Filter {
                 category_bits: u64::from(groups.memberships.bits()),
@@ -431,11 +1023,9 @@ fn body_def(
             shape_def.material.friction = co.friction();
             shape_def.material.restitution = co.restitution();
         }
-        // The core samples a contact's pre-solve normal velocity only for shapes with hit events,
-        // and that sample is the closing speed a `CollisionStarted` carries.
         shape_def.enable_hit_events = children
             .iter()
-            .any(|&h| has(physics, h, ActiveEvents::COLLISION_EVENTS));
+            .any(|&h| has_in(colliders, h, ActiveEvents::COLLISION_EVENTS));
     } else {
         children.clear();
         shape_def.is_sensor = true;
@@ -485,10 +1075,18 @@ fn ccd_safety_factor(shape: &Shape, default: f32) -> f32 {
 
 /// Writes a body's rebuild signature into `sig` (cleared first, so the caller reuses the buffer
 /// across bodies). Returns whether the body still exists. What a core body is rebuilt on: type,
-/// enabled flag, damping, CCD, and each collider's handle, shape-change counter and offset bits.
-fn body_signature_into(physics: &PhysicsWorld, handle: RigidBodyHandle, sig: &mut Vec<u32>) -> bool {
+/// enabled flag, damping, CCD, sleep permission, and each collider's handle, sensor and enabled
+/// flags, collision groups, friction, restitution and local bounds.
+fn body_signature_into(
+    bodies: &RigidBodySet,
+    colliders: &ColliderSet,
+    has_filter: bool,
+    has_pre_solve: bool,
+    handle: RigidBodyHandle,
+    sig: &mut Vec<u32>,
+) -> bool {
     sig.clear();
-    let Some(rb) = physics.bodies.get(handle) else {
+    let Some(rb) = bodies.get(handle) else {
         return false;
     };
     sig.extend_from_slice(&[
@@ -498,13 +1096,13 @@ fn body_signature_into(physics: &PhysicsWorld, handle: RigidBodyHandle, sig: &mu
         rb.angular_damping().to_bits(),
         u32::from(rb.is_ccd_enabled()),
         u32::from(can_sleep(rb)),
-        u32::from(physics.contact_filter.is_some()),
-        u32::from(physics.contact_pre_solve.is_some()),
+        u32::from(has_filter),
+        u32::from(has_pre_solve),
     ]);
     for &handle in rb.colliders() {
         let (index, generation) = ckey(handle);
         sig.extend_from_slice(&[index, generation]);
-        if let Some(co) = physics.colliders.get(handle) {
+        if let Some(co) = colliders.get(handle) {
             sig.push(
                 u32::from(co.is_sensor())
                     | (u32::from(co.is_enabled()) << 1)
@@ -513,7 +1111,6 @@ fn body_signature_into(physics: &PhysicsWorld, handle: RigidBodyHandle, sig: &mu
             let groups = co.collision_groups();
             sig.extend_from_slice(&[groups.memberships.bits(), groups.filter.bits()]);
             sig.extend_from_slice(&[co.friction().to_bits(), co.restitution().to_bits()]);
-            // The shape's local bounds stand in for its geometry: a resized shape changes them.
             let local = co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY);
             let aabb = co.shape().compute_aabb(&local);
             for v in [aabb.mins, aabb.maxs] {
@@ -531,13 +1128,15 @@ fn can_sleep(rb: &RigidBody) -> bool {
 }
 
 /// Writes a body's mass-input key into `key` (cleared first, so the caller reuses the buffer
-/// across bodies). Returns whether the body still exists. The key is the inputs of a body's mass:
-/// its additional (explicit) mass properties and each collider's density. Rapier recomputes the
-/// mass from these in its pipeline, which never runs here, so a change is what tells this backend
-/// to recompute and re-copy it.
-fn mass_key_into(physics: &PhysicsWorld, handle: RigidBodyHandle, key: &mut Vec<u32>) -> bool {
+/// across bodies). Returns whether the body still exists.
+fn mass_key_into(
+    bodies: &RigidBodySet,
+    colliders: &ColliderSet,
+    handle: RigidBodyHandle,
+    key: &mut Vec<u32>,
+) -> bool {
     key.clear();
-    let Some(rb) = physics.bodies.get(handle) else {
+    let Some(rb) = bodies.get(handle) else {
         return false;
     };
     match rb.mass_properties().additional_local_mprops.as_deref() {
@@ -554,12 +1153,7 @@ fn mass_key_into(physics: &PhysicsWorld, handle: RigidBodyHandle, key: &mut Vec<
         }
     }
     for &handle in rb.colliders() {
-        key.push(
-            physics
-                .colliders
-                .get(handle)
-                .map_or(0, |co| co.density().to_bits()),
-        );
+        key.push(colliders.get(handle).map_or(0, |co| co.density().to_bits()));
     }
     true
 }
@@ -758,26 +1352,460 @@ fn set_component(v: &mut regia_phys_core::Vec3, i: usize, value: f32) {
     }
 }
 
-/// The rotation X·Y·Z by per-axis angles, with the core's pinned sine and cosine (the bits feed
-/// the lockstep state).
+/// Inverse of the angular motor coordinate on each Rapier axis, `angle_i = 2 asin(q_i)`.
+/// A compound drive specifies the three imaginary components of one unit quaternion.
 fn orientation_from_angles(angles: [f32; 3]) -> Quaternion {
     let math = PinnedLibm;
-    let axis_quat = |i: usize, angle: f32| {
-        let (s, c) = math.sin_cos(0.5 * angle);
-        let mut v = regia_phys_core::Vec3::ZERO;
-        set_component(&mut v, i, s);
-        Quaternion::new(v, c)
+    let mut imaginary = regia_phys_core::Vec3::ZERO;
+    let mut cosine = 1.0;
+    let mut axes = 0;
+    for (i, angle) in angles.into_iter().enumerate() {
+        if angle != 0.0 {
+            let (s, c) = math.sin_cos(0.5 * angle);
+            set_component(&mut imaginary, i, s);
+            cosine = c;
+            axes += 1;
+        }
+    }
+    if axes <= 1 {
+        return Quaternion::new(imaginary, cosine);
+    }
+    let length_squared = imaginary.dot(imaginary);
+    if length_squared > 1.0 {
+        // Independently authored targets can lie outside the unit ball. The closest feasible
+        // imaginary vector is on its surface, a half turn about the requested axis.
+        return Quaternion::new(imaginary.normalize(), 0.0);
+    }
+    Quaternion::new(imaginary, math.sqrt(1.0 - length_squared))
+}
+
+// ---------------------------------------------------------------------------
+// Ordered facade mutation submission (ADR-15468)
+// ---------------------------------------------------------------------------
+
+/// Invalidates every lazy compatibility view in O(1) without allocating, when `phys_v2` owns
+/// committed core bodies or pending facade overlays (leaving raw rapier-only worlds untouched).
+#[inline]
+fn invalidate_compat_views(physics: &mut PhysicsWorld) {
+    let active = {
+        let state = physics.backend.v2.read();
+        !state.bodies.is_empty() || !state.pending_overlays.is_empty() || state.pending_wake_all_dynamic
     };
-    let mul = |a: Quaternion, b: Quaternion| {
-        Quaternion::new(
-            a.v.cross(b.v) + b.v.scale(a.s) + a.v.scale(b.s),
-            a.s * b.s - a.v.dot(b.v),
-        )
+    if !active {
+        return;
+    }
+    physics.bodies.invalidate_compat();
+    physics.colliders.invalidate_compat();
+    physics.islands.invalidate_compat();
+    physics.broad_phase.invalidate_compat();
+}
+
+/// Flushes pending raw compatibility edits ONLY for already-committed core bodies ahead of a
+/// later facade state mutation (`SetVelocity`, `ApplyImpulse`, `SetForce`, `SetKinematicTarget`,
+/// `WakeSleepingDynamic`), so raw-then-facade interleavings keep exact submission order without
+/// prematurely building staged bodies or touching raw rapier-only worlds.
+fn flush_committed_raw_if_any(physics: &mut PhysicsWorld, target: Option<RigidBodyHandle>) {
+    if !physics.bodies.has_pending_changes() && !physics.colliders.has_pending_changes() {
+        return;
+    }
+    let should_flush = {
+        let state = physics.backend.v2.read();
+        if state.bodies.is_empty() {
+            false
+        } else if let Some(handle) = target {
+            body_get(&state.bodies, key(handle)).is_some()
+        } else {
+            true
+        }
     };
-    mul(
-        mul(axis_quat(0, angles[0]), axis_quat(1, angles[1])),
-        axis_quat(2, angles[2]),
-    )
+    if !should_flush {
+        return;
+    }
+    let v2 = physics.backend.v2.clone();
+    let mut state = v2.write();
+    drain_mutations_and_sync(physics, &mut state, None);
+    drop(state);
+    invalidate_compat_views(physics);
+}
+
+/// Updates the active collider event and sensor live lists for one collider handle.
+fn update_collider_meta(
+    state: &mut V2State,
+    handle: ColliderHandle,
+    co: &Collider,
+    is_query_only: bool,
+    is_query_twin: bool,
+) {
+    let k = ckey(handle);
+    let events = co.active_events();
+    if events.contains(ActiveEvents::COLLISION_EVENTS) {
+        state.collision_event_colliders.insert(k);
+    } else {
+        state.collision_event_colliders.remove(&k);
+    }
+    if events.contains(ActiveEvents::CONTACT_FORCE_EVENTS) {
+        state.force_event_colliders.insert(k);
+    } else {
+        state.force_event_colliders.remove(&k);
+    }
+    if co.is_sensor() && co.is_enabled() && !is_query_only && !is_query_twin {
+        state.active_sensors.insert(k);
+    } else {
+        state.active_sensors.remove(&k);
+    }
+}
+
+/// Rebuilds collider event/sensor live lists from the untracked collider store after a raw edit.
+fn rebuild_collider_meta(physics: &PhysicsWorld, state: &mut V2State) {
+    if !state.colliders_meta_dirty {
+        return;
+    }
+    state.collision_event_colliders.clear();
+    state.force_event_colliders.clear();
+    state.active_sensors.clear();
+    physics.colliders.with_untracked(|colliders| {
+        for (handle, co) in colliders.iter() {
+            let is_qo = physics.query_only.contains_key(&handle);
+            let is_twin = physics.query_twins.contains_key(&handle);
+            update_collider_meta(state, handle, co, is_qo, is_twin);
+        }
+    });
+    state.colliders_meta_dirty = false;
+}
+
+/// Queues a facade body insertion (`BodyOps::insert_body`).
+pub(crate) fn enqueue_insert_body(physics: &mut PhysicsWorld, handle: RigidBodyHandle) {
+    {
+        let mut state = physics.backend.v2.write();
+        state.mutations.push(FacadeMutation::InsertBody { handle });
+        state.mark_query_index_dirty();
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a facade body removal (`BodyOps::remove_body_id` / `PhysicsWorld::remove_body`).
+pub(crate) fn enqueue_remove_body(
+    physics: &mut PhysicsWorld,
+    handle: RigidBodyHandle,
+    removed_colliders: &[ColliderHandle],
+) {
+    let k = key(handle);
+    {
+        let mut state = physics.backend.v2.write();
+        state.pending_overlays.remove(&k);
+        state.persistent_forces.remove(&k);
+        state.kinematic_position_bodies.remove(&k);
+        state.full_lock_bodies.remove(&k);
+        for &ch in removed_colliders {
+            let ck = ckey(ch);
+            state.collision_event_colliders.remove(&ck);
+            state.force_event_colliders.remove(&ck);
+            state.active_sensors.remove(&ck);
+        }
+        state.mutations.push(FacadeMutation::RemoveBody { handle });
+        state.mark_query_index_dirty();
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a facade collider attachment (`ShapeOps::insert_collider_for` / `insert_shape_collider`).
+pub(crate) fn enqueue_attach_collider(
+    physics: &mut PhysicsWorld,
+    body: RigidBodyHandle,
+    collider: ColliderHandle,
+) {
+    let is_qo = physics.query_only.contains_key(&collider);
+    let is_twin = physics.query_twins.contains_key(&collider);
+    let v2 = physics.backend.v2.clone();
+    {
+        let mut state = v2.write();
+        physics.colliders.with_untracked(|colliders| {
+            if let Some(co) = colliders.get(collider) {
+                update_collider_meta(&mut state, collider, co, is_qo, is_twin);
+            }
+        });
+        state.mutations.push(FacadeMutation::AttachCollider { body });
+        state.mark_query_index_dirty();
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a facade collider removal (`ShapeOps::remove_collider_id` / `PhysicsWorld::remove_collider`).
+pub(crate) fn enqueue_remove_collider(
+    physics: &mut PhysicsWorld,
+    body: Option<RigidBodyHandle>,
+    collider: ColliderHandle,
+) {
+    {
+        let ck = ckey(collider);
+        let mut state = physics.backend.v2.write();
+        state.collision_event_colliders.remove(&ck);
+        state.force_event_colliders.remove(&ck);
+        state.active_sensors.remove(&ck);
+        state.mutations.push(FacadeMutation::RemoveCollider { body });
+        state.mark_query_index_dirty();
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a position-based kinematic target pose (`BodyOps::set_next_kinematic_pose`).
+///
+/// A target that already matches the committed pose is dropped. Posting it would allocate an
+/// overlay node and a mutation on every step, and the per-step drain already writes zero
+/// velocity for a position kinematic that received no new target.
+pub(crate) fn enqueue_set_kinematic_target(
+    physics: &mut PhysicsWorld,
+    handle: RigidBodyHandle,
+    translation: Vec3,
+    rotation: Quat,
+) {
+    flush_committed_raw_if_any(physics, Some(handle));
+    let k = key(handle);
+    let already_there = {
+        let state = physics.backend.v2.read();
+        let pending_target = state
+            .pending_overlays
+            .get(&k)
+            .is_some_and(|overlay| overlay.kinematic_target.is_some());
+        if pending_target {
+            false
+        } else if let Some(mirror) = body_get(&state.bodies, k)
+            && state.world.is_alive(mirror.id)
+            && mirror.body_type == RigidBodyType::KinematicPositionBased
+        {
+            let target = Transform::new(cv_glam(translation), cq_glam(rotation));
+            state.world.position(mirror.id) == target.p && state.world.rotation(mirror.id) == target.q
+        } else {
+            false
+        }
+    };
+    if already_there {
+        return;
+    }
+    {
+        let mut state = physics.backend.v2.write();
+        state.pending_overlays.entry(k).or_default().kinematic_target = Some((translation, rotation));
+        state.mutations.push(FacadeMutation::SetKinematicTarget {
+            handle,
+            translation,
+            rotation,
+        });
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a velocity write (`BodyOps::set_body_velocity`), waking the body.
+pub(crate) fn enqueue_set_velocity(
+    physics: &mut PhysicsWorld,
+    handle: RigidBodyHandle,
+    linear: Vec3,
+    angular: Vec3,
+) {
+    flush_committed_raw_if_any(physics, Some(handle));
+    let k = key(handle);
+    {
+        let mut state = physics.backend.v2.write();
+        let ov = state.pending_overlays.entry(k).or_default();
+        ov.linear = Some(linear);
+        ov.angular = Some(angular);
+        ov.wake = true;
+        ov.staged_impulses.clear();
+        state.mutations.push(FacadeMutation::SetVelocity {
+            handle,
+            linear,
+            angular,
+        });
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a persistent user force and torque replacement (`BodyOps::set_body_force`).
+pub(crate) fn enqueue_set_force(
+    physics: &mut PhysicsWorld,
+    handle: RigidBodyHandle,
+    force: Vec3,
+    torque: Vec3,
+) {
+    flush_committed_raw_if_any(physics, Some(handle));
+    let k = key(handle);
+    {
+        let mut state = physics.backend.v2.write();
+        let ov = state.pending_overlays.entry(k).or_default();
+        ov.force = Some((force, torque));
+        ov.wake = true;
+        state.mutations.push(FacadeMutation::SetForce {
+            handle,
+            force,
+            torque,
+        });
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a linear and angular impulse on a dynamic body (`BodyOps::apply_body_impulse`).
+pub(crate) fn enqueue_apply_impulse(
+    physics: &mut PhysicsWorld,
+    handle: RigidBodyHandle,
+    impulse: Vec3,
+    torque_impulse: Vec3,
+) -> ImpulseOutcome {
+    flush_committed_raw_if_any(physics, Some(handle));
+    let k = key(handle);
+    let v2 = physics.backend.v2.clone();
+    let outcome = {
+        let mut state = v2.write();
+        if let Some(mirror) = body_get(&state.bodies, k)
+            && state.world.is_alive(mirror.id)
+        {
+            if state.world.body_type(mirror.id) != BodyType::Dynamic {
+                return ImpulseOutcome::NotDynamic;
+            }
+            let id = mirror.id;
+            let (world_rot, cur_lin, cur_ang) = {
+                let ov = state.pending_overlays.get(&k);
+                let rot = ov
+                    .and_then(|o| o.pose.map(|(_, r)| r))
+                    .unwrap_or_else(|| from_rapier_rotation(rq(state.world.rotation(id))));
+                let lin = ov
+                    .and_then(|o| o.linear)
+                    .unwrap_or_else(|| from_rapier_vec3(rv(state.world.linear_velocity(id))));
+                let ang = ov
+                    .and_then(|o| o.angular)
+                    .unwrap_or_else(|| from_rapier_vec3(rv(state.world.angular_velocity(id))));
+                (rot, lin, ang)
+            };
+            let (dv, dw) = mirror.impulse_delta(world_rot, impulse, torque_impulse);
+            let ov = state.pending_overlays.entry(k).or_default();
+            ov.linear = Some(cur_lin + dv);
+            ov.angular = Some(cur_ang + dw);
+            ov.wake = true;
+            state.mutations.push(FacadeMutation::ApplyImpulse {
+                handle,
+                impulse,
+                torque_impulse,
+            });
+            ImpulseOutcome::Applied
+        } else {
+            // Staged (inserted this step, not yet committed) or non-existent body.
+            let staged = physics.bodies.with_untracked(|store| {
+                let rb = store.set.get(handle)?;
+                if !rb.is_dynamic() {
+                    return Some(Err(ImpulseOutcome::NotDynamic));
+                }
+                let local = &rb.mass_properties().local_mprops;
+                let inv_mass = local.inv_mass;
+                let inv_inertia = from_rapier_vec3(local.inv_principal_inertia);
+                let principal_frame = from_rapier_rotation(local.principal_inertia_local_frame);
+                let locked = rb.locked_axes();
+                let rot = from_rapier_rotation(*rb.rotation());
+                let lin = from_rapier_vec3(rb.linvel());
+                let ang = from_rapier_vec3(rb.angvel());
+                Some(Ok((
+                    inv_mass,
+                    inv_inertia,
+                    principal_frame,
+                    locked,
+                    rot,
+                    lin,
+                    ang,
+                )))
+            });
+            match staged {
+                None => return ImpulseOutcome::NoBody,
+                Some(Err(not_dyn)) => return not_dyn,
+                Some(Ok((inv_mass, inv_inertia, principal_frame, locked, base_rot, base_lin, base_ang))) => {
+                    let ov = state.pending_overlays.entry(k).or_default();
+                    let world_rot = ov.pose.map_or(base_rot, |(_, r)| r);
+                    let cur_lin = ov.linear.unwrap_or(base_lin);
+                    let cur_ang = ov.angular.unwrap_or(base_ang);
+                    let mut dv = impulse * inv_mass;
+                    if locked.contains(LockedAxes::TRANSLATION_LOCKED_X) {
+                        dv.x = 0.0;
+                    }
+                    if locked.contains(LockedAxes::TRANSLATION_LOCKED_Y) {
+                        dv.y = 0.0;
+                    }
+                    if locked.contains(LockedAxes::TRANSLATION_LOCKED_Z) {
+                        dv.z = 0.0;
+                    }
+                    let frame = world_rot * principal_frame;
+                    let local_t = frame.inverse() * torque_impulse;
+                    let mut dw = frame
+                        * Vec3::new(
+                            local_t.x * inv_inertia.x,
+                            local_t.y * inv_inertia.y,
+                            local_t.z * inv_inertia.z,
+                        );
+                    if locked.contains(LockedAxes::ROTATION_LOCKED_X) {
+                        dw.x = 0.0;
+                    }
+                    if locked.contains(LockedAxes::ROTATION_LOCKED_Y) {
+                        dw.y = 0.0;
+                    }
+                    if locked.contains(LockedAxes::ROTATION_LOCKED_Z) {
+                        dw.z = 0.0;
+                    }
+                    ov.linear = Some(cur_lin + dv);
+                    ov.angular = Some(cur_ang + dw);
+                    ov.wake = true;
+                    ov.staged_impulses.push((impulse, torque_impulse));
+                    state.mutations.push(FacadeMutation::ApplyImpulse {
+                        handle,
+                        impulse,
+                        torque_impulse,
+                    });
+                    ImpulseOutcome::Applied
+                }
+            }
+        }
+    };
+    invalidate_compat_views(physics);
+    outcome
+}
+
+/// Queues a wake of every sleeping dynamic body (`WorldBackend::wake_sleeping_dynamic_bodies`).
+pub(crate) fn enqueue_wake_sleeping_dynamic(physics: &mut PhysicsWorld) {
+    flush_committed_raw_if_any(physics, None);
+    {
+        let mut state = physics.backend.v2.write();
+        state.pending_wake_all_dynamic = true;
+        state.mutations.push(FacadeMutation::WakeSleepingDynamic);
+    }
+    invalidate_compat_views(physics);
+}
+
+/// Queues a facade joint insertion (`JointOps::insert_joint`).
+pub(crate) fn enqueue_insert_joint(physics: &mut PhysicsWorld, _handle: ImpulseJointHandle) {
+    physics
+        .backend
+        .v2
+        .write()
+        .mutations
+        .push(FacadeMutation::SyncJoints);
+}
+
+/// Queues a joint contacts toggle (`JointOps::set_joint_contacts_enabled`).
+pub(crate) fn enqueue_set_joint_contacts(
+    physics: &mut PhysicsWorld,
+    _handle: ImpulseJointHandle,
+    _enabled: bool,
+) {
+    physics
+        .backend
+        .v2
+        .write()
+        .mutations
+        .push(FacadeMutation::SyncJoints);
+}
+
+/// Queues a joint removal (`PhysicsWorld::remove_joint_of`).
+pub(crate) fn enqueue_remove_joint(physics: &mut PhysicsWorld, _handle: ImpulseJointHandle) {
+    physics
+        .backend
+        .v2
+        .write()
+        .mutations
+        .push(FacadeMutation::SyncJoints);
 }
 
 // ---------------------------------------------------------------------------
@@ -788,158 +1816,1184 @@ fn orientation_from_angles(angles: [f32; 3]) -> Quaternion {
 pub(crate) fn step_world(physics: &mut PhysicsWorld, gravity: Vec3, params: StepParams) -> StepOutcome {
     let _span = tracing::trace_span!("phys_v2.step").entered();
     let started = std::time::Instant::now();
-    let mut state = std::mem::take(&mut physics.backend.v2);
+    let v2 = physics.backend.v2.clone();
+    {
+        let mut state = v2.write();
 
-    if gravity.is_finite() {
-        state
-            .world
-            .set_gravity(regia_phys_core::Vec3::new(gravity.x, gravity.y, gravity.z));
+        if gravity.is_finite() {
+            state
+                .world
+                .set_gravity(regia_phys_core::Vec3::new(gravity.x, gravity.y, gravity.z));
+        }
+        let substeps = params.solver_iterations.max(1);
+        state.world.set_substeps(substeps);
+        state.step_dt = params.dt;
+
+        let hooks_before = (state.last_has_filter, state.last_has_pre_solve);
+        drain_mutations_and_sync(physics, &mut state, Some(params.dt));
+        let hooks_changed = hooks_before != (state.last_has_filter, state.last_has_pre_solve);
+        sync_orphans(physics, &mut state, hooks_changed);
+        sync_joints(physics, &mut state);
+        sync_multibody_joints(physics, &mut state);
+        // The facade's contact filter and pre-solve hooks run inside the core step (body order, no
+        // allocation per contact). Installed fresh each step so the core-id → handle map stays current.
+        install_hooks(physics, &mut state);
+        // Snapshot after the facade's velocity writes, so a lock sees the velocity it was given.
+        // Stationary full locks also set core motion locks so joints, contacts and post-step
+        // projections see infinite mass/inertia during the step while floor contacts remain live.
+        let mut locks = capture_full_locks(&state);
+        apply_full_locks(&mut state.world, &mut locks);
+
+        state.world.step_without_bullet_speed_cap(params.dt);
+        // After the step, before a full-body lock overwrites the pose. See ADR-15067 and ADR-15914.
+        // Anchors and rotation limits alternate. Joints with a movable endpoint resting in a
+        // sticking non-partner contact project only the excess beyond the 0.5 mm deadband so soft
+        // joint springs keep their elastic sag (~0.3 mm) without ratcheting across supports while
+        // landed stepping ankles stay stiff, and unsupported/active joints keep 0.1 mm full
+        // closure so standing and stepping ragdolls stay stiff and high-speed impact separations
+        // stay bounded well below 0.05 m. The last pass is anchors, so a hinge correction cannot
+        // leave the next anchor open, and the lock restore still sees the closed pose.
+        const POST_STEP_ANCHOR_DEADBAND: f32 = 0.5e-3;
+        if !state.joints.is_empty() || !state.multibody_joints.is_empty() {
+            for _ in 0..8 {
+                state
+                    .world
+                    .project_locked_anchors_with_contact_deadband(1, POST_STEP_ANCHOR_DEADBAND);
+                state.world.project_rotation_limits(1);
+            }
+            state
+                .world
+                .project_locked_anchors_with_contact_deadband(1, POST_STEP_ANCHOR_DEADBAND);
+        }
+        restore_full_locks(&mut state.world, &locks, params.dt, substeps);
+        canonicalize_moving_centers(&mut state);
+
+        state.mark_query_index_dirty();
+        emit_events(physics, &mut state, params.dt);
     }
-    let substeps = params.solver_iterations.max(1);
-    state.world.set_substeps(substeps);
-    state.step_dt = params.dt;
-
-    sync_bodies(physics, &mut state, params.dt);
-    sync_joints(physics, &mut state);
-    sync_multibody_joints(physics, &mut state);
-    // The facade's contact filter and pre-solve hooks run inside the core step (body order, no
-    // allocation per contact). Installed fresh each step so the core-id → handle map stays current.
-    install_hooks(physics, &mut state);
-    // Snapshot after the facade's velocity writes, so a lock sees the velocity it was given.
-    let locks = capture_full_locks(physics, &state);
-
-    state.world.step(params.dt);
-    // After the step, before a full-body lock overwrites the pose. See ADR-15067.
-    // Anchors and rotation limits alternate. The last pass is anchors, so a hinge correction
-    // cannot leave the next anchor open, and the lock restore still sees the closed pose.
-    for _ in 0..8 {
-        state.world.project_locked_anchors(1);
-        state.world.project_rotation_limits(1);
-    }
-    state.world.project_locked_anchors(1);
-    restore_full_locks(&mut state.world, &locks, params.dt, substeps);
-
-    write_back(physics, &mut state);
-    refresh_colliders(physics);
-    emit_events(physics, &mut state, params.dt);
-
-    physics.backend.v2 = state;
+    invalidate_compat_views(physics);
     StepOutcome {
         elapsed_secs: started.elapsed().as_secs_f64(),
         prediction_distance: PREDICTION_DISTANCE,
     }
 }
 
-/// Mirrors the rapier bodies into core bodies and pushes the facade's writes.
-fn sync_bodies(physics: &mut PhysicsWorld, state: &mut V2State, dt: f32) {
-    // Bodies gone from rapier leave the core first. The core does not destroy a body's joints,
-    // and a joint destroyed after its body would unlink from an island the body removal already
-    // tore down, so the joint mirrors go before any body.
-    // Removed bodies are found with an O(1) generation-checked set lookup instead of building a
-    // live key set first; `contains` checks the generation, so a re-used index is not a hit.
-    let gone: Vec<(u32, u32)> = state
-        .bodies
-        .keys()
-        .filter(|&k| !physics.bodies.contains(RigidBodyHandle::from_raw_parts(k.0, k.1)))
-        .copied()
-        .collect();
-    if !gone.is_empty() {
-        drop_joints(state);
-    }
-    for k in gone {
-        if let Some(mirror) = state.bodies.remove(&k) {
-            state.world.destroy_body(mirror.id);
+/// Drains the ordered facade mutation stream and any raw compatibility barriers into the core
+/// world. When `step_dt` is `Some(dt)`, also applies per-step persistent forces and position-based
+/// kinematic target velocities (zeroing kinematic bodies without a new target). When `step_dt` is
+/// `None` (a pre-step flush before a later facade mutation), pending `SetKinematicTarget` entries
+/// are retained for the real step.
+fn drain_mutations_and_sync(physics: &mut PhysicsWorld, state: &mut V2State, step_dt: Option<f32>) {
+    let has_filter = physics.contact_filter.is_some();
+    let has_pre_solve = physics.contact_pre_solve.is_some();
+    let hooks_changed = has_filter != state.last_has_filter || has_pre_solve != state.last_has_pre_solve;
+    state.last_has_filter = has_filter;
+    state.last_has_pre_solve = has_pre_solve;
+
+    let raw_pending = physics.bodies.has_pending_changes() || physics.colliders.has_pending_changes();
+    let has_mutations = !state.mutations.is_empty();
+    let has_retries = !state.retry_bodies.is_empty();
+    let has_per_step = step_dt.is_some()
+        && (!state.persistent_forces.is_empty() || !state.kinematic_position_bodies.is_empty());
+
+    // Fast path for steady-state steps with zero mutations, zero raw edits, zero retries, and no
+    // persistent forces or position-based kinematics.
+    if !hooks_changed && !raw_pending && !has_mutations && !has_retries && !has_per_step {
+        #[cfg(debug_assertions)]
+        if state.verify_dirty_set && step_dt.is_some() {
+            verify_dirty_set(physics, state, &[]);
         }
+        return;
     }
-    let handles: Vec<RigidBodyHandle> = physics.bodies.iter().map(|(h, _)| h).collect();
+
+    let _span = tracing::trace_span!("phys_v2.drain").entered();
+
     let mut gaps = Vec::new();
-    // A body's signature and mass key are compared against the mirror's stored values each step;
-    // these scratch buffers are reused across bodies, so the per-step comparison allocates nothing
-    // (a rebuild or a mass change copies the buffer into the mirror, which is rare).
     let mut signature = Vec::new();
     let mut mass = Vec::new();
-    for handle in handles {
-        let k = key(handle);
-        if !body_signature_into(physics, handle, &mut signature) {
-            continue;
+    let mut pending_builds: BTreeSet<u32> = BTreeSet::new();
+    let mut kinematic_targeted: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut deferred_kinematic: Vec<FacadeMutation> = Vec::new();
+    let mut synced_raw = std::mem::take(&mut state.sync_scratch);
+    synced_raw.clear();
+
+    if hooks_changed {
+        let bodies = &physics.bodies.store_mut_untracked().set;
+        for (handle, _) in bodies.iter() {
+            pending_builds.insert(key(handle).0);
         }
-        let rebuild = state.bodies.get(&k).is_none_or(|m| m.signature != signature);
-        if rebuild {
-            if let Some(old) = state.bodies.remove(&k) {
-                // Joints go before their body (see above); the joint pass rebuilds them against
-                // the new core body.
-                drop_joints(state);
-                state.world.destroy_body(old.id);
-            }
-            if let Some(rb) = physics.bodies.get_mut(handle) {
-                rb.recompute_mass_properties_from_colliders(&physics.colliders);
-            }
-            let Some(rb) = physics.bodies.get(handle) else {
-                continue;
-            };
-            if !rb.is_enabled() {
-                continue;
-            }
-            let (mut def, children) = body_def(physics, rb, &mut gaps);
-            // A start-asleep body (`RigidBody::start_asleep`) is woken in rapier for its first
-            // step and put back to sleep after it; the facade never pushes a sleep into the core,
-            // so the core body is created asleep with the core's own start-asleep rule (asleep at
-            // its placed pose until something touches it). Otherwise the core runs it awake and
-            // the next write-back wakes it in rapier, a wake message nothing caused.
-            def.start_asleep = def.body_type == BodyType::Dynamic
-                && def.enable_sleep
-                && physics.start_asleep_running.contains(&handle);
-            let Ok(id) = state.world.create_body(&def) else {
-                gaps.push("body-def");
-                continue;
-            };
-            // Any other body created asleep in rapier starts awake in the core; the write-back
-            // after the step reports the core's sleep state.
-            copy_mass(&mut state.world, id, rb);
-            mass_key_into(physics, handle, &mut mass);
-            let mirror = state.bodies.entry(k).or_insert(BodyMirror {
-                id,
-                signature: signature.clone(),
-                children,
-                written: Written::of(rb),
-                mass: mass.clone(),
-            });
-            // The per-step writes a definition does not carry (a kinematic body's next pose,
-            // user forces) apply to a rebuilt body too: a fixed body turned kinematic this step
-            // already has its first target, which the write-back would otherwise overwrite.
-            push_writes(&mut state.world, mirror, rb, dt);
-            continue;
-        }
-        let Some(mirror) = state.bodies.get_mut(&k) else {
-            continue;
-        };
-        if !mass_key_into(physics, handle, &mut mass) {
-            continue;
-        }
-        if mirror.mass != mass {
-            let PhysicsWorld {
-                bodies, colliders, ..
-            } = &mut *physics;
-            if let Some(rb) = bodies.get_mut(handle) {
-                rb.recompute_mass_properties_from_colliders(colliders);
-                copy_mass(&mut state.world, mirror.id, rb);
-            }
-            std::mem::swap(&mut mirror.mass, &mut mass);
-        }
-        let Some(rb) = physics.bodies.get(handle) else {
-            continue;
-        };
-        push_writes(&mut state.world, mirror, rb, dt);
     }
+    if !state.retry_bodies.is_empty() {
+        let retries: Vec<u32> = state.retry_bodies.iter().copied().collect();
+        for idx in retries {
+            pending_builds.insert(idx);
+        }
+    }
+
+    // Drain raw change logs once into `raw_indices` (used when RawBarrier entries execute).
+    let mut raw_indices: Vec<u32> = Vec::new();
+    let raw_all = physics.bodies.changes_mut().drain_into(&mut raw_indices)
+        | physics.colliders.changes_mut().drain_into(&mut raw_indices);
+    if raw_all {
+        let bodies = &physics.bodies.store_mut_untracked().set;
+        raw_indices.clear();
+        raw_indices.extend(bodies.iter().map(|(h, _)| key(h).0));
+    }
+    raw_indices.sort_unstable();
+    raw_indices.dedup();
+
+    let flush_builds = |physics: &mut PhysicsWorld,
+                        state: &mut V2State,
+                        pending_builds: &mut BTreeSet<u32>,
+                        gaps: &mut Vec<&'static str>,
+                        signature: &mut Vec<u32>,
+                        mass: &mut Vec<u32>| {
+        if pending_builds.is_empty() {
+            return;
+        }
+        let indices: Vec<u32> = std::mem::take(pending_builds).into_iter().collect();
+        for index in indices {
+            let handle = physics
+                .bodies
+                .store_mut_untracked()
+                .set
+                .get_unknown_gen(index)
+                .map(|(_, h)| h);
+            let Some(handle) = handle else {
+                state.retry_bodies.remove(&index);
+                continue;
+            };
+            build_or_rebuild_body(
+                physics,
+                state,
+                handle,
+                has_filter,
+                has_pre_solve,
+                gaps,
+                signature,
+                mass,
+            );
+        }
+    };
+
+    let mut raw_barrier_executed = false;
+    let mut mutations = std::mem::take(&mut state.mutations_scratch);
+    mutations.clear();
+    std::mem::swap(&mut state.mutations, &mut mutations);
+    state.pending_overlays.clear();
+    state.pending_wake_all_dynamic = false;
+
+    // A body's rapier compatibility slot stores only its final raw values as of its latest raw
+    // barrier in this drain. Record the last barrier position per body so an earlier barrier
+    // (e.g. a spawn-frame property touch before `SetVelocity`) does not prematurely consume raw
+    // edits made after `SetVelocity`.
+    let mut last_global_raw: Option<usize> = None;
+    let mut last_body_raw: BTreeMap<u32, usize> = BTreeMap::new();
+    for (pos, m) in mutations.iter().enumerate() {
+        match m {
+            FacadeMutation::RawBarrier { body: None } => last_global_raw = Some(pos),
+            FacadeMutation::RawBarrier { body: Some(idx) } => {
+                last_body_raw.insert(*idx, pos);
+            }
+            _ => {}
+        }
+    }
+
+    for (pos, mutation) in mutations.drain(..).enumerate() {
+        match mutation {
+            FacadeMutation::InsertBody { handle } => {
+                let k = key(handle);
+                // Only build if this generation is still present in the staged store.
+                if physics.bodies.store_mut_untracked().set.contains(handle) {
+                    pending_builds.insert(k.0);
+                }
+            }
+            FacadeMutation::AttachCollider { body } => {
+                if physics.bodies.store_mut_untracked().set.contains(body) {
+                    pending_builds.insert(key(body).0);
+                }
+            }
+            FacadeMutation::RemoveCollider { body } => {
+                if let Some(b) = body
+                    && physics.bodies.store_mut_untracked().set.contains(b)
+                {
+                    pending_builds.insert(key(b).0);
+                }
+            }
+            FacadeMutation::RemoveBody { handle } => {
+                let k = key(handle);
+                pending_builds.remove(&k.0);
+                state.retry_bodies.remove(&k.0);
+                state.persistent_forces.remove(&k);
+                state.kinematic_position_bodies.remove(&k);
+                state.full_lock_bodies.remove(&k);
+                if let Some(mirror) = body_remove(&mut state.bodies, k) {
+                    if !state.joints.is_empty() || !state.multibody_joints.is_empty() {
+                        drop_joints(state);
+                    }
+                    state.world.destroy_body(mirror.id);
+                }
+            }
+            FacadeMutation::SetKinematicTarget {
+                handle,
+                translation,
+                rotation,
+            } => {
+                if let Some(dt) = step_dt {
+                    flush_builds(
+                        physics,
+                        state,
+                        &mut pending_builds,
+                        &mut gaps,
+                        &mut signature,
+                        &mut mass,
+                    );
+                    let k = key(handle);
+                    if let Some(mirror) = body_get(&state.bodies, k)
+                        && state.world.is_alive(mirror.id)
+                        && mirror.body_type == RigidBodyType::KinematicPositionBased
+                    {
+                        let target = Transform::new(cv_glam(translation), cq_glam(rotation));
+                        let cur_pos = state.world.position(mirror.id);
+                        let cur_rot = state.world.rotation(mirror.id);
+                        if target.p != cur_pos || target.q != cur_rot {
+                            state.world.wake_body(mirror.id);
+                            state.world.set_target_transform(mirror.id, target, dt, true);
+                        } else {
+                            state
+                                .world
+                                .set_linear_velocity(mirror.id, regia_phys_core::Vec3::ZERO);
+                            state
+                                .world
+                                .set_angular_velocity(mirror.id, regia_phys_core::Vec3::ZERO);
+                        }
+                        kinematic_targeted.insert(k);
+                    }
+                } else {
+                    let k = key(handle);
+                    state.pending_overlays.entry(k).or_default().kinematic_target =
+                        Some((translation, rotation));
+                    deferred_kinematic.push(FacadeMutation::SetKinematicTarget {
+                        handle,
+                        translation,
+                        rotation,
+                    });
+                }
+            }
+            FacadeMutation::SetVelocity {
+                handle,
+                linear,
+                angular,
+            } => {
+                flush_builds(
+                    physics,
+                    state,
+                    &mut pending_builds,
+                    &mut gaps,
+                    &mut signature,
+                    &mut mass,
+                );
+                if let Some(mirror) = body_get(&state.bodies, key(handle))
+                    && state.world.is_alive(mirror.id)
+                {
+                    state.world.wake_body(mirror.id);
+                    state.world.set_linear_velocity(mirror.id, cv_glam(linear));
+                    state.world.set_angular_velocity(mirror.id, cv_glam(angular));
+                }
+            }
+            FacadeMutation::SetForce {
+                handle,
+                force,
+                torque,
+            } => {
+                flush_builds(
+                    physics,
+                    state,
+                    &mut pending_builds,
+                    &mut gaps,
+                    &mut signature,
+                    &mut mass,
+                );
+                let k = key(handle);
+                if let Some(mirror) = body_get(&state.bodies, k)
+                    && state.world.is_alive(mirror.id)
+                {
+                    state.world.wake_body(mirror.id);
+                    if force == Vec3::ZERO && torque == Vec3::ZERO {
+                        state.persistent_forces.remove(&k);
+                    } else if state.world.body_type(mirror.id) == BodyType::Dynamic {
+                        state.persistent_forces.insert(k, (force, torque));
+                    }
+                }
+            }
+            FacadeMutation::ApplyImpulse {
+                handle,
+                impulse,
+                torque_impulse,
+            } => {
+                flush_builds(
+                    physics,
+                    state,
+                    &mut pending_builds,
+                    &mut gaps,
+                    &mut signature,
+                    &mut mass,
+                );
+                let k = key(handle);
+                if let Some(mirror) = body_get(&state.bodies, k)
+                    && state.world.is_alive(mirror.id)
+                    && state.world.body_type(mirror.id) == BodyType::Dynamic
+                {
+                    let id = mirror.id;
+                    let world_rot = from_rapier_rotation(rq(state.world.rotation(id)));
+                    let (dv, dw) = mirror.impulse_delta(world_rot, impulse, torque_impulse);
+                    let cur_lin = from_rapier_vec3(rv(state.world.linear_velocity(id)));
+                    let cur_ang = from_rapier_vec3(rv(state.world.angular_velocity(id)));
+                    state.world.wake_body(id);
+                    state.world.set_linear_velocity(id, cv_glam(cur_lin + dv));
+                    state.world.set_angular_velocity(id, cv_glam(cur_ang + dw));
+                }
+            }
+            FacadeMutation::WakeSleepingDynamic => {
+                flush_builds(
+                    physics,
+                    state,
+                    &mut pending_builds,
+                    &mut gaps,
+                    &mut signature,
+                    &mut mass,
+                );
+                for (_, mirror) in body_entries(&state.bodies) {
+                    if state.world.is_alive(mirror.id)
+                        && state.world.body_type(mirror.id) == BodyType::Dynamic
+                        && !state.world.is_awake(mirror.id)
+                    {
+                        state.world.wake_body(mirror.id);
+                    }
+                }
+            }
+            FacadeMutation::SyncJoints => {
+                // `sync_joints` reconciles all live joints against the core right after this drain.
+            }
+            FacadeMutation::RawBarrier { body } => {
+                let is_last_raw_for = |index: u32| -> bool {
+                    last_global_raw.is_none_or(|g| pos >= g)
+                        && last_body_raw.get(&index).is_none_or(|&b| pos >= b)
+                };
+                match body {
+                    Some(index) => {
+                        if is_last_raw_for(index) {
+                            flush_builds(
+                                physics,
+                                state,
+                                &mut pending_builds,
+                                &mut gaps,
+                                &mut signature,
+                                &mut mass,
+                            );
+                            raw_barrier_executed = true;
+                            sync_raw_gone_bodies(physics, state);
+                            synced_raw.push(index);
+                            sync_raw_body(
+                                physics,
+                                state,
+                                index,
+                                step_dt,
+                                has_filter,
+                                has_pre_solve,
+                                &mut gaps,
+                                &mut signature,
+                                &mut mass,
+                                &mut kinematic_targeted,
+                            );
+                        }
+                    }
+                    None => {
+                        let any_due = raw_indices.iter().any(|&index| is_last_raw_for(index));
+                        if any_due {
+                            flush_builds(
+                                physics,
+                                state,
+                                &mut pending_builds,
+                                &mut gaps,
+                                &mut signature,
+                                &mut mass,
+                            );
+                            raw_barrier_executed = true;
+                            sync_raw_gone_bodies(physics, state);
+                            for &index in &raw_indices {
+                                if !is_last_raw_for(index) {
+                                    continue;
+                                }
+                                synced_raw.push(index);
+                                sync_raw_body(
+                                    physics,
+                                    state,
+                                    index,
+                                    step_dt,
+                                    has_filter,
+                                    has_pre_solve,
+                                    &mut gaps,
+                                    &mut signature,
+                                    &mut mass,
+                                    &mut kinematic_targeted,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Flush any remaining batched builds (e.g., InsertBody + AttachCollider without trailing ops).
+    flush_builds(
+        physics,
+        state,
+        &mut pending_builds,
+        &mut gaps,
+        &mut signature,
+        &mut mass,
+    );
+
+    // If raw changes arrived without a matching RawBarrier (e.g., untracked changes log only),
+    // process them now in ascending handle order.
+    if raw_pending && !raw_barrier_executed {
+        sync_raw_gone_bodies(physics, state);
+        for &index in &raw_indices {
+            synced_raw.push(index);
+            sync_raw_body(
+                physics,
+                state,
+                index,
+                step_dt,
+                has_filter,
+                has_pre_solve,
+                &mut gaps,
+                &mut signature,
+                &mut mass,
+                &mut kinematic_targeted,
+            );
+        }
+    }
+
+    // Return the drained mutation buffer to preserve its allocated capacity across steps.
+    state.mutations_scratch = mutations;
+
+    // Re-queue any deferred SetKinematicTarget mutations (pre-step flush only).
+    if !deferred_kinematic.is_empty() {
+        state.mutations.extend(deferred_kinematic);
+    }
+
+    // Per-step persistent forces and position-based kinematic stops (only when actually stepping).
+    if step_dt.is_some() {
+        // Persistent forces: the core clears applied forces each step, so re-apply every live one.
+        let mut forces = std::mem::take(&mut state.per_step_forces);
+        forces.clear();
+        forces.extend(state.persistent_forces.iter().map(|(&k, &v)| (k, v)));
+        for &(k, (force, torque)) in &forces {
+            let Some(mirror) = body_get(&state.bodies, k) else {
+                state.persistent_forces.remove(&k);
+                continue;
+            };
+            let id = mirror.id;
+            if !state.world.is_alive(id) || state.world.body_type(id) != BodyType::Dynamic {
+                continue;
+            }
+            let com = state.world.center_of_mass(id);
+            if force != Vec3::ZERO {
+                state.world.apply_force(id, cv_glam(force), com, true);
+            }
+            if torque != Vec3::ZERO {
+                apply_torque(&mut state.world, id, cv_glam(torque), com);
+            }
+        }
+        state.per_step_forces = forces;
+
+        // Position-based kinematic bodies without a new target this step stand still (zero
+        // velocity), since the core retains a kinematic body's last velocity across steps.
+        let mut kin_bodies = std::mem::take(&mut state.per_step_kinematics);
+        kin_bodies.clear();
+        kin_bodies.extend(state.kinematic_position_bodies.iter().copied());
+        for k in kin_bodies.iter().copied() {
+            if kinematic_targeted.contains(&k) {
+                continue;
+            }
+            let Some(mirror) = body_get(&state.bodies, k) else {
+                state.kinematic_position_bodies.remove(&k);
+                continue;
+            };
+            if state.world.is_alive(mirror.id) {
+                state
+                    .world
+                    .set_linear_velocity(mirror.id, regia_phys_core::Vec3::ZERO);
+                state
+                    .world
+                    .set_angular_velocity(mirror.id, regia_phys_core::Vec3::ZERO);
+            }
+        }
+        state.per_step_kinematics = kin_bodies;
+
+        rebuild_collider_meta(physics, state);
+    }
+
+    synced_raw.sort_unstable();
+    synced_raw.dedup();
+    #[cfg(debug_assertions)]
+    if state.verify_dirty_set && step_dt.is_some() {
+        verify_dirty_set(physics, state, &synced_raw);
+    }
+    state.sync_scratch = synced_raw;
+
     for g in gaps {
         state.gap(g);
     }
 }
 
+/// Tag bit in the event pass's core-index table: the entry is a parentless collider index, not a
+/// facade body index.
+const ORPHAN_SLOT: u32 = 1 << 31;
+
+/// Writes a parentless collider's rebuild signature into `sig`. Returns `false` when the collider
+/// is absent or attached to a body. `hooks` is `(has_contact_filter, has_pre_solve)`.
+fn orphan_signature_into(
+    colliders: &ColliderSet,
+    hooks: (bool, bool),
+    handle: ColliderHandle,
+    sig: &mut Vec<u32>,
+) -> bool {
+    sig.clear();
+    let Some(co) = colliders.get(handle) else {
+        return false;
+    };
+    if co.parent().is_some() {
+        return false;
+    }
+    sig.extend_from_slice(&[
+        u32::from(hooks.0),
+        u32::from(hooks.1),
+        u32::from(co.is_sensor())
+            | (u32::from(co.is_enabled()) << 1)
+            | (u32::from(co.active_events().contains(ActiveEvents::COLLISION_EVENTS)) << 2),
+    ]);
+    sig.extend_from_slice(&pose_bits(co.position()));
+    let groups = co.collision_groups();
+    sig.extend_from_slice(&[groups.memberships.bits(), groups.filter.bits()]);
+    sig.extend_from_slice(&[co.friction().to_bits(), co.restitution().to_bits()]);
+    let shape = co.shape();
+    sig.push(shape.shape_type() as u32);
+    let aabb = shape.compute_local_aabb();
+    for v in [aabb.mins, aabb.maxs] {
+        sig.extend_from_slice(&[v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]);
+    }
+    let identity = std::sync::Arc::as_ptr(&co.shared_shape().0).cast::<()>().addr() as u64;
+    sig.extend_from_slice(&[identity as u32, (identity >> 32) as u32]);
+    true
+}
+
+/// Builds the static core body definition for a solid, enabled parentless collider.
+fn orphan_def(hooks: (bool, bool), co: &Collider, gaps: &mut Vec<&'static str>) -> Option<BodyDef> {
+    if co.is_sensor() || !co.is_enabled() {
+        return None;
+    }
+    let mut shapes = Vec::new();
+    if !collider_geometry(co.shape(), &Pose::IDENTITY, &mut shapes) {
+        gaps.push("dynamic-mesh");
+    }
+    let geometry = match shapes.len() {
+        0 => None,
+        1 => shapes.pop(),
+        _ => {
+            let parts: Vec<CompoundChild> = shapes
+                .iter()
+                .cloned()
+                .map(|s| CompoundChild::new(s, Transform::IDENTITY))
+                .collect();
+            match Compound::new(parts) {
+                Ok(compound) => Some(Shape::compound(compound)),
+                Err(_) => {
+                    gaps.push("compound-children");
+                    shapes.into_iter().next()
+                }
+            }
+        }
+    }?;
+    let mut shape_def = ShapeDef::new(geometry);
+    shape_def.enable_custom_filtering = hooks.0;
+    shape_def.enable_pre_solve_events = hooks.1;
+    let groups = co.collision_groups();
+    shape_def.filter = Filter {
+        category_bits: u64::from(groups.memberships.bits()),
+        mask_bits: u64::from(groups.filter.bits()),
+        group_index: 0,
+    };
+    shape_def.material.friction = co.friction();
+    shape_def.material.restitution = co.restitution();
+    shape_def.enable_hit_events = co.active_events().contains(ActiveEvents::COLLISION_EVENTS);
+    let pose = co.position();
+    let mut def = BodyDef::new(BodyType::Static, cv(pose.translation), shape_def);
+    def.rotation = cq(pose.rotation);
+    Some(def)
+}
+
+/// Mirrors parentless (static) rapier colliders into static core bodies (ADR-15671).
+///
+/// Parentless colliders carry their own world pose, so they are read from the collider set
+/// without materializing parented poses. Only the indices in the parentless-collider change log
+/// (plus earlier refusals) are re-checked; `hooks_changed` re-checks every one, since the hook
+/// flags are part of each shape definition.
+fn sync_orphans(physics: &mut PhysicsWorld, state: &mut V2State, hooks_changed: bool) {
+    let hooks = (
+        physics.contact_filter.is_some(),
+        physics.contact_pre_solve.is_some(),
+    );
+    let mut indices = std::mem::take(&mut state.orphan_scratch);
+    indices.clear();
+    let all = physics.colliders.orphan_changes_mut().drain_into(&mut indices) || hooks_changed;
+    if !all && indices.is_empty() && state.resync_orphans.is_empty() && state.orphans.is_empty() {
+        #[cfg(debug_assertions)]
+        if state.verify_dirty_set {
+            physics
+                .colliders
+                .with_untracked(|colliders| verify_orphan_dirty_set(colliders, hooks, state, &indices));
+        }
+        state.orphan_scratch = indices;
+        return;
+    }
+    let _span = tracing::trace_span!("phys_v2.sync_orphans").entered();
+    let mut gaps = Vec::new();
+    let mut signature = Vec::new();
+    physics.colliders.with_untracked(|colliders| {
+        let gone: Vec<(u32, u32)> = orphan_entries(&state.orphans)
+            .filter(|&(k, _)| {
+                colliders
+                    .get(collider_from_key(k))
+                    .is_none_or(|co| co.parent().is_some())
+            })
+            .map(|(k, _)| k)
+            .collect();
+        for k in gone {
+            state.resync_orphans.remove(&k.0);
+            if let Some(mirror) = orphan_remove(&mut state.orphans, k) {
+                state.world.destroy_body(mirror.id);
+            }
+        }
+
+        if all {
+            indices.clear();
+            indices.extend(
+                colliders
+                    .iter()
+                    .filter(|(_, co)| co.parent().is_none())
+                    .map(|(h, _)| ckey(h).0),
+            );
+        } else {
+            indices.extend(state.resync_orphans.iter().copied());
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        for &index in &indices {
+            let Some((co, handle)) = colliders.get_unknown_gen(index) else {
+                state.resync_orphans.remove(&index);
+                continue;
+            };
+            if co.parent().is_some() {
+                state.resync_orphans.remove(&index);
+                continue;
+            }
+            let k = ckey(handle);
+            if !orphan_signature_into(colliders, hooks, handle, &mut signature) {
+                continue;
+            }
+            if orphan_get(&state.orphans, k).is_some_and(|m| m.signature == signature) {
+                state.resync_orphans.remove(&index);
+                continue;
+            }
+            if let Some(old) = orphan_remove(&mut state.orphans, k) {
+                state.world.destroy_body(old.id);
+            }
+            let Some(def) = orphan_def(hooks, co, &mut gaps) else {
+                state.resync_orphans.remove(&index);
+                continue;
+            };
+            let Ok(id) = state.world.create_body(&def) else {
+                gaps.push("body-def");
+                state.resync_orphans.insert(index);
+                continue;
+            };
+            state.resync_orphans.remove(&index);
+            orphan_insert(
+                &mut state.orphans,
+                k,
+                OrphanMirror {
+                    generation: k.1,
+                    id,
+                    signature: signature.clone(),
+                },
+            );
+        }
+        #[cfg(debug_assertions)]
+        if state.verify_dirty_set {
+            verify_orphan_dirty_set(colliders, hooks, state, &indices);
+        }
+    });
+    state.orphan_scratch = indices;
+    for g in gaps {
+        state.gap(g);
+    }
+}
+
+/// Debug-only exactness backstop for parentless colliders: panics when a parentless collider's
+/// mirror is stale and its index was not in this step's synced set.
+#[cfg(debug_assertions)]
+fn verify_orphan_dirty_set(colliders: &ColliderSet, hooks: (bool, bool), state: &V2State, synced: &[u32]) {
+    let mut signature = Vec::new();
+    for (handle, co) in colliders.iter() {
+        if co.parent().is_some() {
+            continue;
+        }
+        let k = ckey(handle);
+        if !orphan_signature_into(colliders, hooks, handle, &mut signature) {
+            continue;
+        }
+        let mirror = orphan_get(&state.orphans, k);
+        let needs_mirror = !co.is_sensor() && co.is_enabled();
+        let changed = if needs_mirror {
+            mirror.is_none_or(|m| m.signature != signature)
+        } else {
+            mirror.is_some()
+        };
+        if changed && synced.binary_search(&k.0).is_err() && !state.resync_orphans.contains(&k.0) {
+            panic!(
+                "phys_v2: parentless collider {} changed outside the orphan dirty set",
+                k.0
+            );
+        }
+    }
+}
+
+/// Keeps each moving body's stored center on `p + R local_center` after the step, so a later
+/// facade pose push (a restore) lands on the same center as a body the push never overwrote
+/// (ADR-15669). Bodies with a zero local center are unchanged.
+fn canonicalize_moving_centers(state: &mut V2State) {
+    if !state.has_nonzero_local_center {
+        return;
+    }
+    for mirror in state.bodies.iter().flatten() {
+        if mirror.body_type != RigidBodyType::Fixed && state.world.is_awake(mirror.id) {
+            state.world.canonicalize_body_center(mirror.id);
+        }
+    }
+}
+
+/// Destroys core bodies whose rapier compatibility handle was removed directly via raw access.
+fn sync_raw_gone_bodies(physics: &mut PhysicsWorld, state: &mut V2State) {
+    let gone: Vec<(u32, u32)> = {
+        let set = &physics.bodies.store_mut_untracked().set;
+        body_entries(&state.bodies)
+            .filter(|&(k, _)| !set.contains(RigidBodyHandle::from_raw_parts(k.0, k.1)))
+            .map(|(k, _)| k)
+            .collect()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    if !state.joints.is_empty() || !state.multibody_joints.is_empty() {
+        drop_joints(state);
+    }
+    for k in gone {
+        state.retry_bodies.remove(&k.0);
+        state.persistent_forces.remove(&k);
+        state.kinematic_position_bodies.remove(&k);
+        state.full_lock_bodies.remove(&k);
+        if let Some(mirror) = body_remove(&mut state.bodies, k) {
+            state.world.destroy_body(mirror.id);
+        }
+    }
+}
+
+/// Builds or rebuilds one core body from the staged/compatibility body + collider stores.
+#[allow(clippy::too_many_arguments)]
+fn build_or_rebuild_body(
+    physics: &mut PhysicsWorld,
+    state: &mut V2State,
+    handle: RigidBodyHandle,
+    has_filter: bool,
+    has_pre_solve: bool,
+    gaps: &mut Vec<&'static str>,
+    signature: &mut Vec<u32>,
+    mass: &mut Vec<u32>,
+) {
+    let k = key(handle);
+    {
+        let bodies = &physics.bodies.store_mut_untracked().set;
+        let colliders = physics.colliders.untracked_mut();
+        if !body_signature_into(bodies, colliders, has_filter, has_pre_solve, handle, signature) {
+            return;
+        }
+        mass_key_into(bodies, colliders, handle, mass);
+    }
+
+    let existing = body_get(&state.bodies, k);
+    let rebuild = existing.is_none_or(|m| m.signature != *signature);
+    if !rebuild {
+        // Only mass may have changed (e.g. collider density update).
+        let mass_changed = existing.is_some_and(|m| m.mass != *mass);
+        if mass_changed {
+            let PhysicsWorld {
+                bodies, colliders, ..
+            } = physics;
+            let store = bodies.store_mut_untracked();
+            let colliders_set = colliders.untracked_mut();
+            if let Some(rb) = store.set.get_mut(handle) {
+                rb.recompute_mass_properties_from_colliders(colliders_set);
+                if let Some(mirror) = body_get_mut(&mut state.bodies, k) {
+                    copy_mass(&mut state.world, mirror.id, rb);
+                    if state.world.local_center(mirror.id) != regia_phys_core::Vec3::ZERO {
+                        state.has_nonzero_local_center = true;
+                    }
+                    mirror.capture_mass(rb);
+                    std::mem::swap(&mut mirror.mass, mass);
+                }
+            }
+        }
+        return;
+    }
+
+    // Preserve committed dynamic/kinematic pose and velocity across a structural rebuild (such as
+    // attaching a second collider to a live body) when the body was already in the core and has
+    // no raw overwrite pending.
+    let preserved = body_get(&state.bodies, k).and_then(|old| {
+        if !state.world.is_alive(old.id) {
+            return None;
+        }
+        let awake = state.world.is_awake(old.id);
+        Some((
+            state.world.position(old.id),
+            state.world.rotation(old.id),
+            state.world.linear_velocity(old.id),
+            state.world.angular_velocity(old.id),
+            awake,
+        ))
+    });
+
+    if let Some(old) = body_remove(&mut state.bodies, k) {
+        if !state.joints.is_empty() || !state.multibody_joints.is_empty() {
+            drop_joints(state);
+        }
+        state.world.destroy_body(old.id);
+    }
+
+    let PhysicsWorld {
+        bodies,
+        colliders,
+        start_asleep_running,
+        ..
+    } = physics;
+    let store = bodies.store_mut_untracked();
+    let colliders_set = colliders.untracked_mut();
+    if let Some(rb) = store.set.get_mut(handle) {
+        rb.recompute_mass_properties_from_colliders(colliders_set);
+    }
+    let Some(rb) = store.set.get(handle) else {
+        return;
+    };
+    if !rb.is_enabled() {
+        state.persistent_forces.remove(&k);
+        state.kinematic_position_bodies.remove(&k);
+        state.full_lock_bodies.remove(&k);
+        return;
+    }
+    let (mut def, children) = body_def(colliders_set, has_filter, has_pre_solve, rb, gaps);
+    if let Some((pos, rot, lin, ang, _)) = preserved
+        && !store.written_differs(handle, rb)
+    {
+        def.position = pos;
+        def.rotation = rot;
+        def.linear_velocity = lin;
+        def.angular_velocity = ang;
+    }
+    def.start_asleep =
+        def.body_type == BodyType::Dynamic && def.enable_sleep && start_asleep_running.contains(&handle);
+    let Ok(id) = state.world.create_body(&def) else {
+        gaps.push("body-def");
+        state.retry_bodies.insert(k.0);
+        return;
+    };
+    state.retry_bodies.remove(&k.0);
+    copy_mass(&mut state.world, id, rb);
+    if state.world.local_center(id) != regia_phys_core::Vec3::ZERO {
+        state.has_nonzero_local_center = true;
+    }
+    state.world.set_gravity_scale(id, rb.gravity_scale());
+    state.world.set_dominance(id, rb.dominance_group());
+
+    let mut mirror = BodyMirror {
+        generation: k.1,
+        id,
+        signature: signature.clone(),
+        children,
+        mass: mass.clone(),
+        body_type: rb.body_type(),
+        is_ccd: rb.is_ccd_enabled(),
+        locked_axes: rb.locked_axes(),
+        gravity_scale: rb.gravity_scale(),
+        dominance: rb.dominance_group(),
+        inv_mass: 0.0,
+        local_com: Vec3::ZERO,
+        principal_inertia: Vec3::ZERO,
+        inv_principal_inertia: Vec3::ZERO,
+        principal_frame: Quat::IDENTITY,
+    };
+    mirror.capture_meta(rb);
+
+    if mirror.body_type == RigidBodyType::KinematicPositionBased {
+        state.kinematic_position_bodies.insert(k);
+    } else {
+        state.kinematic_position_bodies.remove(&k);
+    }
+    if mirror.locked_axes == LockedAxes::all() {
+        state.full_lock_bodies.insert(k);
+    } else {
+        state.full_lock_bodies.remove(&k);
+    }
+    let force = from_rapier_vec3(rb.user_force());
+    let torque = from_rapier_vec3(rb.user_torque());
+    if rb.is_dynamic() && (force != Vec3::ZERO || torque != Vec3::ZERO) {
+        state.persistent_forces.insert(k, (force, torque));
+    }
+
+    if store.written_of(handle).is_none() {
+        let written = Written::of(rb);
+        store.set_written(handle, written);
+    }
+    body_insert(&mut state.bodies, k, mirror);
+}
+
+/// Reconciles one body index touched through raw compatibility access (`bodies.get_mut`, etc.)
+/// into the core world.
+#[allow(clippy::too_many_arguments)]
+fn sync_raw_body(
+    physics: &mut PhysicsWorld,
+    state: &mut V2State,
+    index: u32,
+    step_dt: Option<f32>,
+    has_filter: bool,
+    has_pre_solve: bool,
+    gaps: &mut Vec<&'static str>,
+    signature: &mut Vec<u32>,
+    mass: &mut Vec<u32>,
+    kinematic_targeted: &mut BTreeSet<(u32, u32)>,
+) {
+    let handle = physics
+        .bodies
+        .store_mut_untracked()
+        .set
+        .get_unknown_gen(index)
+        .map(|(_, h)| h);
+    let Some(handle) = handle else {
+        state.retry_bodies.remove(&index);
+        return;
+    };
+    let k = key(handle);
+
+    let (sig_ok, now, was) = {
+        let store = physics.bodies.store_mut_untracked();
+        let colliders = physics.colliders.untracked_mut();
+        let ok = body_signature_into(
+            &store.set,
+            colliders,
+            has_filter,
+            has_pre_solve,
+            handle,
+            signature,
+        );
+        if !ok {
+            return;
+        }
+        mass_key_into(&store.set, colliders, handle, mass);
+        let Some(rb) = store.set.get(handle) else {
+            return;
+        };
+        (ok, Written::of(rb), store.get_written(handle))
+    };
+    if !sig_ok {
+        return;
+    }
+
+    let needs_rebuild = body_get(&state.bodies, k).is_none_or(|m| m.signature != *signature);
+    if needs_rebuild {
+        // Before rebuilding from a raw edit, ensure `store.written` reflects the raw edit as new
+        // if it existed, so `build_or_rebuild_body` uses the raw body's pose/velocity.
+        build_or_rebuild_body(
+            physics,
+            state,
+            handle,
+            has_filter,
+            has_pre_solve,
+            gaps,
+            signature,
+            mass,
+        );
+    }
+
+    let Some(mirror_id) = body_get(&state.bodies, k).map(|m| m.id) else {
+        return;
+    };
+    if !state.world.is_alive(mirror_id) {
+        return;
+    }
+
+    // Mass property update if collider densities or additional mass props changed.
+    let mass_changed = body_get(&state.bodies, k).is_some_and(|m| m.mass != *mass);
+    if mass_changed {
+        let PhysicsWorld {
+            bodies, colliders, ..
+        } = physics;
+        let store = bodies.store_mut_untracked();
+        let colliders_set = colliders.untracked_mut();
+        if let Some(rb) = store.set.get_mut(handle) {
+            rb.recompute_mass_properties_from_colliders(colliders_set);
+            if let Some(mirror) = body_get_mut(&mut state.bodies, k) {
+                copy_mass(&mut state.world, mirror.id, rb);
+                if state.world.local_center(mirror.id) != regia_phys_core::Vec3::ZERO {
+                    state.has_nonzero_local_center = true;
+                }
+                mirror.capture_mass(rb);
+                std::mem::swap(&mut mirror.mass, mass);
+            }
+        }
+    }
+
+    let store = physics.bodies.store_mut_untracked();
+    let Some(rb) = store.set.get(handle) else {
+        return;
+    };
+
+    if let Some(mirror) = body_get_mut(&mut state.bodies, k) {
+        mirror.capture_meta(rb);
+    }
+    if rb.body_type() == RigidBodyType::KinematicPositionBased {
+        state.kinematic_position_bodies.insert(k);
+    } else {
+        state.kinematic_position_bodies.remove(&k);
+    }
+    if rb.locked_axes() == LockedAxes::all() {
+        state.full_lock_bodies.insert(k);
+    } else {
+        state.full_lock_bodies.remove(&k);
+    }
+
+    // Apply only the fields that actually changed relative to `was` (or all fields for a fresh
+    // raw-inserted body).
+    let changed_sleep = was.is_none_or(|w| now.sleeping != w.sleeping);
+    if changed_sleep && !now.sleeping {
+        state.world.wake_body(mirror_id);
+    }
+    if was.is_none_or(|w| now.pose != w.pose) {
+        // A near-unit facade quaternion keeps its bits. Renormalizing it here makes a restored
+        // pose diverge from a body the step never overwrote (ADR-15669).
+        state
+            .world
+            .set_body_transform_preserved(mirror_id, ct(rb.position()), true);
+    }
+    if was.is_none_or(|w| now.linear != w.linear) {
+        state.world.set_linear_velocity(mirror_id, cv(rb.linvel()));
+    }
+    if was.is_none_or(|w| now.angular != w.angular) {
+        state.world.set_angular_velocity(mirror_id, cv(rb.angvel()));
+    }
+    if rb.body_type() == RigidBodyType::KinematicPositionBased {
+        let next = rb.next_position();
+        let current = rb.position();
+        if next.translation != current.translation || next.rotation != current.rotation {
+            if let Some(dt) = step_dt {
+                state.world.wake_body(mirror_id);
+                state.world.set_target_transform(mirror_id, ct(next), dt, true);
+                kinematic_targeted.insert(k);
+            } else {
+                let (t, r) = from_rapier_pose(next);
+                state.pending_overlays.entry(k).or_default().kinematic_target = Some((t, r));
+                state.mutations.push(FacadeMutation::SetKinematicTarget {
+                    handle,
+                    translation: t,
+                    rotation: r,
+                });
+            }
+        }
+    }
+    state.world.set_gravity_scale(mirror_id, rb.gravity_scale());
+    state.world.set_dominance(mirror_id, rb.dominance_group());
+
+    if rb.is_dynamic() {
+        let force = from_rapier_vec3(rb.user_force());
+        let torque = from_rapier_vec3(rb.user_torque());
+        if force != Vec3::ZERO || torque != Vec3::ZERO {
+            state.persistent_forces.insert(k, (force, torque));
+        } else {
+            state.persistent_forces.remove(&k);
+        }
+    } else {
+        state.persistent_forces.remove(&k);
+    }
+    store.set_written(handle, now);
+}
+
+/// Debug-only exactness backstop: checks generation bindings and verifies that no raw
+/// compatibility edit bypassed the tracked sets (never triggers compatibility materialization).
+#[cfg(debug_assertions)]
+fn verify_dirty_set(physics: &PhysicsWorld, state: &V2State, synced_raw: &[u32]) {
+    let has_filter = physics.contact_filter.is_some();
+    let has_pre_solve = physics.contact_pre_solve.is_some();
+    let mut signature = Vec::new();
+    let mut mass = Vec::new();
+    physics.bodies.with_untracked(|store| {
+        physics.colliders.with_untracked(|colliders| {
+            // Every live binding must point to an alive core body and match its rapier generation.
+            for ((index, generation), mirror) in body_entries(&state.bodies) {
+                let handle = RigidBodyHandle::from_raw_parts(index, generation);
+                assert!(
+                    state.world.is_alive(mirror.id),
+                    "phys_v2: stale dead core body for slot ({index}, {generation})"
+                );
+                assert!(
+                    store.set.contains(handle),
+                    "phys_v2: stale generation binding ({index}, {generation}) missing from body set"
+                );
+            }
+            for (handle, rb) in store.set.iter() {
+                let k = key(handle);
+                if !body_signature_into(
+                    &store.set,
+                    colliders,
+                    has_filter,
+                    has_pre_solve,
+                    handle,
+                    &mut signature,
+                ) {
+                    continue;
+                }
+                let mirror = body_get(&state.bodies, k);
+                if (mirror.is_none() && !rb.is_enabled()) || state.retry_bodies.contains(&k.0) {
+                    continue;
+                }
+                mass_key_into(&store.set, colliders, handle, &mut mass);
+                let written_changed = store.written_differs(handle, rb);
+                let changed =
+                    mirror.is_none_or(|m| m.signature != signature || m.mass != mass) || written_changed;
+                if changed && synced_raw.binary_search(&k.0).is_err() {
+                    panic!(
+                        "phys_v2: body {} changed outside the dirty set (signature/written/mass mismatch)",
+                        k.0
+                    );
+                }
+            }
+        });
+    });
+}
+
 /// Destroys every core joint and forgets the joint mirrors, ahead of a core body removal.
 fn drop_joints(state: &mut V2State) {
-    // Dropping every mirror makes the joint pass re-create the survivors against the current
-    // bodies (body removals and rebuilds are rare: a despawn, a collider or a type change).
     let ids: Vec<CoreJointId> = state.joints.values().map(|j| j.id).collect();
     for id in ids {
         let _ = state.world.destroy_joint(id);
@@ -952,66 +3006,18 @@ fn drop_joints(state: &mut V2State) {
     state.multibody_joints.clear();
 }
 
-/// Pushes the facade's rapier writes since the last step into the core body.
-fn push_writes(world: &mut World, mirror: &mut BodyMirror, rb: &RigidBody, dt: f32) {
-    let id = mirror.id;
-    let now = Written::of(rb);
-    let was = mirror.written;
-    if now.sleeping != was.sleeping && !now.sleeping {
-        world.wake_body(id);
-    }
-    if now.pose != was.pose {
-        world.set_body_transform(id, ct(rb.position()), true);
-    }
-    if now.linear != was.linear {
-        world.set_linear_velocity(id, cv(rb.linvel()));
-    }
-    if now.angular != was.angular {
-        world.set_angular_velocity(id, cv(rb.angvel()));
-    }
-    if rb.body_type() == RigidBodyType::KinematicPositionBased {
-        // A position-based kinematic body moves exactly to its next pose each step, at the
-        // velocity that pose delta implies, and stands still (zero velocity) when it has no new
-        // pose; a teleport moves the current pose with the next one and so implies no velocity.
-        // The core keeps a kinematic body's last velocity until told otherwise, so both cases
-        // are written every step. A velocity-based kinematic body is driven by the velocity
-        // written above and keeps it across steps.
-        let next = rb.next_position();
-        let current = rb.position();
-        if next.translation != current.translation || next.rotation != current.rotation {
-            // Woken first: the core leaves a sleeping body asleep when the implied velocity is
-            // under its sleep threshold, which would stall a slow platform.
-            world.wake_body(id);
-            world.set_target_transform(id, ct(next), dt, true);
-        } else {
-            world.set_linear_velocity(id, regia_phys_core::Vec3::ZERO);
-            world.set_angular_velocity(id, regia_phys_core::Vec3::ZERO);
-        }
-    }
-    world.set_gravity_scale(id, rb.gravity_scale());
-    world.set_dominance(id, rb.dominance_group());
-    if rb.is_dynamic() {
-        let force = rb.user_force();
-        let torque = rb.user_torque();
-        let com = world.center_of_mass(id);
-        if force != rapier3d::math::Vector::ZERO {
-            world.apply_force(id, cv(force), com, true);
-        }
-        if torque != rapier3d::math::Vector::ZERO {
-            apply_torque(world, id, cv(torque), com);
-        }
-    }
-}
-
 /// Applies `torque` as two opposite forces about `com`: `F` at `com + r` and `−F` at `com − r`
 /// with `r ⊥ τ` and `F = |τ| / (2|r|) · (τ̂ × r̂)`, so the net force is zero and the moment is `τ`.
+///
+/// Lengths use [`regia_phys_core::linalg::sqrt`] (pinned libm, canonical NaN). A non-finite
+/// length returns before the axis is used.
 fn apply_torque(
     world: &mut World,
     id: CoreBodyId,
     torque: regia_phys_core::Vec3,
     com: regia_phys_core::Vec3,
 ) {
-    let length = torque.dot(torque).sqrt();
+    let length = regia_phys_core::linalg::sqrt(torque.dot(torque));
     if !(length.is_finite() && length > 0.0) {
         return;
     }
@@ -1023,7 +3029,7 @@ fn apply_torque(
         regia_phys_core::Vec3::new(0.0, 1.0, 0.0)
     };
     let u = axis.cross(helper);
-    let u = u.scale(1.0 / u.dot(u).sqrt());
+    let u = u.scale(1.0 / regia_phys_core::linalg::sqrt(u.dot(u)));
     let r = u.scale(0.5);
     // Moment of F at +r and −F at −r: 2 · (r × F) = 2 · 0.5 · |F| · (u × (τ̂ × u)) = |F| · τ̂.
     let force = axis.cross(u).scale(length);
@@ -1033,13 +3039,16 @@ fn apply_torque(
 
 /// Mirrors the rapier impulse joints into core joints.
 fn sync_joints(physics: &PhysicsWorld, state: &mut V2State) {
+    if physics.impulse_joints.is_empty() && state.joints.is_empty() {
+        return;
+    }
     let mut live = BTreeSet::new();
     let mut gaps = Vec::new();
     for (handle, joint) in physics.impulse_joints.iter() {
         let k = handle.into_raw_parts();
         let (Some(a), Some(b)) = (
-            state.bodies.get(&key(joint.body1())).map(|m| m.id),
-            state.bodies.get(&key(joint.body2())).map(|m| m.id),
+            body_get(&state.bodies, key(joint.body1())).map(|m| m.id),
+            body_get(&state.bodies, key(joint.body2())).map(|m| m.id),
         ) else {
             continue;
         };
@@ -1110,6 +3119,7 @@ fn sync_joints(physics: &PhysicsWorld, state: &mut V2State) {
 /// translate the core body ids back to the facade's rapier body handles. Rebuilt each step so the
 /// core-id → handle map stays current as bodies come and go.
 fn install_hooks(physics: &PhysicsWorld, state: &mut V2State) {
+    let _span = tracing::trace_span!("phys_v2.install_hooks").entered();
     if physics.contact_filter.is_none() && physics.contact_pre_solve.is_none() {
         state
             .world
@@ -1119,15 +3129,18 @@ fn install_hooks(physics: &PhysicsWorld, state: &mut V2State) {
         );
         return;
     }
-    let reverse: BTreeMap<CoreBodyId, RigidBodyHandle> = state
-        .bodies
-        .iter()
-        .map(|(&(index, generation), mirror)| (mirror.id, RigidBodyHandle::from_raw_parts(index, generation)))
-        .collect();
+    // The hook closures share the same body-handle lookup for this step.
+    let reverse = std::sync::Arc::new(
+        body_entries(&state.bodies)
+            .map(|((index, generation), mirror)| {
+                (mirror.id, RigidBodyHandle::from_raw_parts(index, generation))
+            })
+            .collect::<BTreeMap<CoreBodyId, RigidBodyHandle>>(),
+    );
     match &physics.contact_filter {
         Some(filter) => {
             let filter = filter.clone();
-            let reverse = reverse.clone();
+            let reverse = std::sync::Arc::clone(&reverse);
             state
                 .world
                 .set_custom_filter(Some(move |a: CoreBodyId, b: CoreBodyId| {
@@ -1144,7 +3157,7 @@ fn install_hooks(physics: &PhysicsWorld, state: &mut V2State) {
     match &physics.contact_pre_solve {
         Some(pre_solve) => {
             let pre_solve = pre_solve.clone();
-            let reverse = reverse.clone();
+            let reverse = std::sync::Arc::clone(&reverse);
             state.world.set_pre_solve(Some(
                 move |a: CoreBodyId,
                       b: CoreBodyId,
@@ -1172,6 +3185,9 @@ fn to_glam(v: regia_phys_core::Vec3) -> Vec3 {
 /// descriptions as the impulse joints (a multibody link's `GenericJoint`), so an articulated chain
 /// is really constrained by the core solver instead of left free.
 fn sync_multibody_joints(physics: &PhysicsWorld, state: &mut V2State) {
+    if physics.multibody_joints.iter().next().is_none() && state.multibody_joints.is_empty() {
+        return;
+    }
     let mut live = BTreeSet::new();
     let mut gaps = Vec::new();
     for (handle, _link_id, multibody, link) in physics.multibody_joints.iter() {
@@ -1184,8 +3200,8 @@ fn sync_multibody_joints(physics: &PhysicsWorld, state: &mut V2State) {
         };
         let data = &link.joint().data;
         let (Some(a), Some(b)) = (
-            state.bodies.get(&key(parent.rigid_body_handle())).map(|m| m.id),
-            state.bodies.get(&key(link.rigid_body_handle())).map(|m| m.id),
+            body_get(&state.bodies, key(parent.rigid_body_handle())).map(|m| m.id),
+            body_get(&state.bodies, key(link.rigid_body_handle())).map(|m| m.id),
         ) else {
             continue;
         };
@@ -1237,28 +3253,66 @@ fn sync_multibody_joints(physics: &PhysicsWorld, state: &mut V2State) {
     }
 }
 
-/// Writes the core state back into the rapier bodies.
-fn write_back(physics: &mut PhysicsWorld, state: &mut V2State) {
-    for (&(index, generation), mirror) in state.bodies.iter_mut() {
+// ---------------------------------------------------------------------------
+// Lazy compatibility materialization (on-demand only; never called during a normal step)
+// ---------------------------------------------------------------------------
+
+/// Materializes committed core body poses, velocities, sleep flags and pending overlays into the
+/// lazy rapier compatibility body store when a raw caller accesses `PhysicsWorld::bodies`.
+///
+/// Bodies already recorded in `pending_changes` carry unflushed raw compatibility mutations in
+/// `store` (for example a raw `apply_impulse` followed by a facade collider edit before the step)
+/// and must not be overwritten with pre-edit core state before the raw barrier drains.
+pub(crate) fn materialize_bodies(
+    state: &V2State,
+    store: &mut crate::tracked_sets::CompatBodyStore,
+    pending_changes: &crate::tracked_sets::ChangeLog,
+) {
+    for ((index, generation), mirror) in body_entries(&state.bodies) {
+        if pending_changes.contains(index) {
+            continue;
+        }
         let handle = RigidBodyHandle::from_raw_parts(index, generation);
-        let Some(rb) = physics.bodies.get_mut(handle) else {
+        let Some(rb) = store.set.get_mut(handle) else {
             continue;
         };
         let id = mirror.id;
+        if !state.world.is_alive(id) {
+            continue;
+        }
+        let ov = state.pending_overlays.get(&(index, generation));
+        let mut pose = Pose::from_parts(rv(state.world.position(id)), rq(state.world.rotation(id)));
+        let mut kinematic_next = pose;
+        let mut linear = rv(state.world.linear_velocity(id));
+        let mut angular = rv(state.world.angular_velocity(id));
+        let mut awake = state.world.is_awake(id);
+        if let Some(ov) = ov {
+            if let Some((t, r)) = ov.pose {
+                pose = to_rapier_pose(t, r);
+                kinematic_next = pose;
+            }
+            if let Some(v) = ov.linear {
+                linear = to_rapier_vec3(v);
+            }
+            if let Some(w) = ov.angular {
+                angular = to_rapier_vec3(w);
+            }
+            if let Some((t, r)) = ov.kinematic_target {
+                kinematic_next = to_rapier_pose(t, r);
+            }
+            if ov.wake {
+                awake = true;
+            }
+        }
+        if state.pending_wake_all_dynamic && rb.is_dynamic() {
+            awake = true;
+        }
         if rb.is_dynamic() || rb.is_kinematic() {
-            let pose = Pose::from_parts(rv(state.world.position(id)), rq(state.world.rotation(id)));
             rb.set_position(pose, false);
             if rb.is_kinematic() {
-                rb.set_next_kinematic_position(pose);
+                rb.set_next_kinematic_position(kinematic_next);
             }
-            let (linear, angular) = (
-                rv(state.world.linear_velocity(id)),
-                rv(state.world.angular_velocity(id)),
-            );
             if rb.body_type() == RigidBodyType::KinematicPositionBased {
-                // Rapier's velocity setters ignore a position-based kinematic body (its own
-                // pipeline derives the velocity from the pose delta), so the core's implied
-                // velocity is written under the velocity-based type and the type is restored.
                 rb.set_body_type(RigidBodyType::KinematicVelocityBased, false);
                 rb.set_linvel(linear, false);
                 rb.set_angvel(angular, false);
@@ -1267,245 +3321,668 @@ fn write_back(physics: &mut PhysicsWorld, state: &mut V2State) {
                 rb.set_linvel(linear, false);
                 rb.set_angvel(angular, false);
             }
-            let awake = state.world.is_awake(id);
             if awake && rb.is_sleeping() {
                 rb.wake_up(false);
             } else if !awake && !rb.is_sleeping() {
                 rb.sleep();
             }
         }
-        mirror.written = Written::of(rb);
+        if rb.is_dynamic()
+            && let Some((f, t)) = ov
+                .and_then(|o| o.force)
+                .or_else(|| state.persistent_forces.get(&(index, generation)).copied())
+        {
+            rb.reset_forces(false);
+            rb.reset_torques(false);
+            rb.add_force(to_rapier_vec3(f), false);
+            rb.add_torque(to_rapier_vec3(t), false);
+        }
+        let written = Written::of(rb);
+        store.set_written(handle, written);
+    }
+
+    // Apply pending facade overlays for staged (not-yet-committed) bodies too.
+    for (&(index, generation), ov) in &state.pending_overlays {
+        if body_get(&state.bodies, (index, generation)).is_some() {
+            continue;
+        }
+        let handle = RigidBodyHandle::from_raw_parts(index, generation);
+        let Some(rb) = store.set.get_mut(handle) else {
+            continue;
+        };
+        if let Some((t, r)) = ov.pose {
+            let p = to_rapier_pose(t, r);
+            rb.set_position(p, false);
+            if rb.is_kinematic() {
+                rb.set_next_kinematic_position(p);
+            }
+        }
+        if let Some((t, r)) = ov.kinematic_target
+            && rb.is_kinematic()
+        {
+            rb.set_next_kinematic_position(to_rapier_pose(t, r));
+        }
+        if let Some(v) = ov.linear {
+            rb.set_linvel(to_rapier_vec3(v), false);
+        }
+        if let Some(w) = ov.angular {
+            rb.set_angvel(to_rapier_vec3(w), false);
+        }
+        if let Some((f, t)) = ov.force
+            && rb.is_dynamic()
+        {
+            rb.reset_forces(false);
+            rb.reset_torques(false);
+            rb.add_force(to_rapier_vec3(f), false);
+            rb.add_torque(to_rapier_vec3(t), false);
+        }
+        if ov.wake && rb.is_sleeping() {
+            rb.wake_up(false);
+        }
+        let written = Written::of(rb);
+        store.set_written(handle, written);
     }
 }
 
-/// Moves every attached collider to its body's new pose and refreshes the broad-phase tree the
-/// queries run on.
-fn refresh_colliders(physics: &mut PhysicsWorld) {
-    let PhysicsWorld {
-        bodies,
-        colliders,
-        broad_phase,
-        ..
-    } = physics;
-    // Without the rapier pipeline nothing clears a collider's change flags, so the modified list
-    // stops growing after a collider's first edit. Every collider is passed instead; the tree
-    // skips the ones whose flags say nothing changed.
-    drop(colliders.take_modified());
-    let removed: Vec<ColliderHandle> = colliders.take_removed();
-    let attached: Vec<(ColliderHandle, Pose)> = colliders
-        .iter()
-        .filter_map(|(handle, co)| {
-            let parent = bodies.get(co.parent()?)?;
-            let local = co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY);
-            let world = *parent.position() * local;
-            (world != *co.position()).then_some((handle, world))
-        })
-        .collect();
-    for (handle, pose) in attached {
-        if let Some(co) = colliders.get_mut(handle) {
-            co.set_position(pose);
+/// Materializes attached collider world poses from authoritative core body poses when a raw caller
+/// accesses `PhysicsWorld::colliders` or `PhysicsWorld::broad_phase`.
+pub(crate) fn materialize_colliders(
+    state: &V2State,
+    colliders: &mut ColliderSet,
+    removed_for_bp: &mut Vec<ColliderHandle>,
+) {
+    removed_for_bp.extend(colliders.take_removed());
+    for (_, co) in colliders.iter_mut() {
+        let Some(parent) = co.parent() else {
+            continue;
+        };
+        let Some(parent_pose) = state.authoritative_body_pose(parent) else {
+            continue;
+        };
+        let local = co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY);
+        let world = parent_pose * local;
+        if world != *co.position() {
+            co.set_position(world);
         }
     }
     drop(colliders.take_modified());
-    let modified: Vec<ColliderHandle> = colliders.iter().map(|(handle, _)| handle).collect();
-    let params = rapier3d::dynamics::IntegrationParameters::default();
-    let mut events = Vec::new();
-    broad_phase.update(&params, colliders, bodies, &modified, &removed, &mut events);
 }
 
-fn has(physics: &PhysicsWorld, handle: ColliderHandle, flag: ActiveEvents) -> bool {
-    physics
-        .colliders
+/// Materializes the compatibility island view (`active_bodies`, `num_active_bodies`,
+/// `persistent_island_of`) from authoritative core state in deterministic handle order.
+pub(crate) fn materialize_islands(state: &V2State) -> CompatIslandView {
+    let mut active = Vec::new();
+    let mut islands = std::collections::HashMap::new();
+    for ((index, generation), mirror) in body_entries(&state.bodies) {
+        let id = mirror.id;
+        if !state.world.is_alive(id) {
+            continue;
+        }
+        let body_type = state.world.body_type(id);
+        if body_type == BodyType::Static {
+            continue;
+        }
+        let handle = RigidBodyHandle::from_raw_parts(index, generation);
+        let awake = state.world.is_awake(id)
+            || state
+                .pending_overlays
+                .get(&(index, generation))
+                .is_some_and(|o| o.wake)
+            || (state.pending_wake_all_dynamic && body_type == BodyType::Dynamic);
+        if awake {
+            active.push(handle);
+        }
+        if let Some(island_id) = state.world.body_island_id(id) {
+            islands.insert(handle, island_id);
+        }
+    }
+    CompatIslandView { active, islands }
+}
+
+// ---------------------------------------------------------------------------
+// Direct core facade reads (sleep transitions, stats, state digest)
+// ---------------------------------------------------------------------------
+
+/// Compares every dynamic body's committed core sleep state with `physics.asleep_bodies` and
+/// buffers sleep/wake transitions in deterministic handle order without materializing compat sets.
+pub(crate) fn push_sleep_transitions(physics: &mut PhysicsWorld) {
+    let _span = tracing::debug_span!("phys_v2.push_sleep_transitions").entered();
+    let step = physics.step_count;
+    let v2 = physics.backend.v2.clone();
+    let state = v2.read();
+    let PhysicsWorld {
+        bodies,
+        body_entities,
+        asleep_bodies,
+        event_buffer,
+        ..
+    } = physics;
+    if asleep_bodies.is_empty()
+        && state.world.sleeping_body_count() == 0
+        && !state.pending_wake_all_dynamic
+        && state.pending_overlays.is_empty()
+        && state.mutations.is_empty()
+        && state.retry_bodies.is_empty()
+        && !bodies.has_pending_changes()
+    {
+        return;
+    }
+    bodies.with_untracked(|store| {
+        for (handle, rb) in store.set.iter() {
+            let k = key(handle);
+            let asleep = if let Some(mirror) = body_get(&state.bodies, k)
+                && state.world.is_alive(mirror.id)
+            {
+                let is_dyn = state.world.body_type(mirror.id) == BodyType::Dynamic;
+                let awake = state.world.is_awake(mirror.id)
+                    || state.pending_overlays.get(&k).is_some_and(|o| o.wake)
+                    || (state.pending_wake_all_dynamic && is_dyn);
+                is_dyn && !awake
+            } else {
+                rb.is_dynamic()
+                    && rb.is_sleeping()
+                    && !state.pending_overlays.get(&k).is_some_and(|o| o.wake)
+                    && !state.pending_wake_all_dynamic
+            };
+            if asleep == asleep_bodies.contains(&handle) {
+                continue;
+            }
+            if asleep {
+                asleep_bodies.insert(handle);
+            } else {
+                asleep_bodies.remove(&handle);
+            }
+            if let Some(&entity) = body_entities.get(&handle) {
+                event_buffer.push(RawEvent::Sleep {
+                    entity,
+                    step,
+                    slept: asleep,
+                });
+            }
+        }
+    });
+}
+
+/// Authoritative world statistics read directly from core state without materializing compat sets
+/// or allocating a contact pair list.
+pub(crate) fn stats(physics: &PhysicsWorld) -> PhysicsStats {
+    let state = physics.backend.v2.read();
+    let mut out = PhysicsStats {
+        query_only_shapes: physics.query_only.len(),
+        complex_query_shapes: physics.twin_of.len(),
+        joints: physics.impulse_joints.len(),
+        steps: physics.step_count,
+        last_step_ms: physics.last_step_secs * 1000.0,
+        non_finite_inputs: physics.non_finite_inputs,
+        events_last_frame: physics.event_log.events_last_frame(),
+        ..PhysicsStats::default()
+    };
+    physics.bodies.with_untracked(|store| {
+        out.bodies = store.set.len();
+        for (handle, rb) in store.set.iter() {
+            let k = key(handle);
+            if !physics.bodies.has_pending_change_for(handle)
+                && let Some(mirror) = body_get(&state.bodies, k)
+                && state.world.is_alive(mirror.id)
+            {
+                match state.world.body_type(mirror.id) {
+                    BodyType::Dynamic => {
+                        out.dynamic += 1;
+                        let awake = state.world.is_awake(mirror.id)
+                            || state.pending_overlays.get(&k).is_some_and(|o| o.wake)
+                            || state.pending_wake_all_dynamic;
+                        if awake {
+                            out.awake_dynamic += 1;
+                        } else {
+                            out.sleeping_dynamic += 1;
+                        }
+                        if mirror.is_ccd {
+                            out.ccd_bodies += 1;
+                        }
+                    }
+                    BodyType::Kinematic => out.kinematic += 1,
+                    BodyType::Static => out.fixed += 1,
+                }
+            } else if rb.is_dynamic() {
+                out.dynamic += 1;
+                let awake = !rb.is_sleeping()
+                    || state.pending_overlays.get(&k).is_some_and(|o| o.wake)
+                    || state.pending_wake_all_dynamic;
+                if awake {
+                    out.awake_dynamic += 1;
+                } else {
+                    out.sleeping_dynamic += 1;
+                }
+                if rb.is_ccd_enabled() {
+                    out.ccd_bodies += 1;
+                }
+            } else if rb.is_kinematic() {
+                out.kinematic += 1;
+            } else {
+                out.fixed += 1;
+            }
+        }
+    });
+    physics.colliders.with_untracked(|colliders| {
+        out.colliders = colliders.len().saturating_sub(physics.query_twins.len());
+        out.sensors = colliders
+            .iter()
+            .filter(|(h, c)| {
+                c.is_sensor() && !physics.query_twins.contains_key(h) && !physics.query_only.contains_key(h)
+            })
+            .count();
+    });
+    // Count active touching solid contact pairs without allocating PairView/manifolds.
+    let by_core = mirrors_by_id(&state);
+    let mut pairs = 0usize;
+    for contact in state.world.touching_pairs() {
+        let a = by_core
+            .get(contact.body_a.index())
+            .copied()
+            .flatten()
+            .and_then(|m| m.collider(contact.child_a));
+        let b = by_core
+            .get(contact.body_b.index())
+            .copied()
+            .flatten()
+            .and_then(|m| m.collider(contact.child_b));
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            pairs += 1;
+        }
+    }
+    out.contact_pairs = pairs;
+    out
+}
+
+/// Bit-exact FNV-1a 64-bit simulation digest read directly from committed core state + pending
+/// overlays, in rapier handle order, without materializing compat sets.
+pub(crate) fn state_digest(physics: &PhysicsWorld) -> u64 {
+    let state = physics.backend.v2.read();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut write_u32 = |value: u32| {
+        for byte in value.to_le_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    physics.bodies.with_untracked(|store| {
+        for (handle, rb) in store.set.iter() {
+            let k = key(handle);
+            write_u32(k.0);
+            write_u32(k.1);
+            let raw_dirty =
+                physics.bodies.has_pending_change_for(handle) && store.written_differs(handle, rb);
+            let (pose, lin, ang, sleeping) = if !raw_dirty
+                && let Some(mirror) = body_get(&state.bodies, k)
+                && state.world.is_alive(mirror.id)
+                && (rb.is_dynamic() || rb.is_kinematic())
+            {
+                let id = mirror.id;
+                let ov = state.pending_overlays.get(&k);
+                let pose = if let Some((t, r)) = ov.and_then(|o| o.pose) {
+                    to_rapier_pose(t, r)
+                } else {
+                    Pose::from_parts(rv(state.world.position(id)), rq(state.world.rotation(id)))
+                };
+                let lin = ov
+                    .and_then(|o| o.linear)
+                    .map(to_rapier_vec3)
+                    .unwrap_or_else(|| rv(state.world.linear_velocity(id)));
+                let ang = ov
+                    .and_then(|o| o.angular)
+                    .map(to_rapier_vec3)
+                    .unwrap_or_else(|| rv(state.world.angular_velocity(id)));
+                let awake = state.world.is_awake(id)
+                    || ov.is_some_and(|o| o.wake)
+                    || (state.pending_wake_all_dynamic && rb.is_dynamic());
+                (pose, lin, ang, !awake)
+            } else {
+                let ov = state.pending_overlays.get(&k);
+                let pose = ov
+                    .and_then(|o| o.pose)
+                    .map_or(*rb.position(), |(t, r)| to_rapier_pose(t, r));
+                let lin = ov.and_then(|o| o.linear).map_or(rb.linvel(), to_rapier_vec3);
+                let ang = ov.and_then(|o| o.angular).map_or(rb.angvel(), to_rapier_vec3);
+                let sleeping =
+                    if ov.is_some_and(|o| o.wake) || (state.pending_wake_all_dynamic && rb.is_dynamic()) {
+                        false
+                    } else {
+                        rb.is_sleeping()
+                    };
+                (pose, lin, ang, sleeping)
+            };
+            let t = pose.translation;
+            let r = pose.rotation;
+            for value in [
+                t.x, t.y, t.z, r.x, r.y, r.z, r.w, lin.x, lin.y, lin.z, ang.x, ang.y, ang.z,
+            ] {
+                write_u32(value.to_bits());
+            }
+            write_u32(u32::from(sleeping));
+        }
+    });
+    h
+}
+
+/// Whether `handle` carries `flag` in `colliders`.
+fn has_in(colliders: &ColliderSet, handle: ColliderHandle, flag: ActiveEvents) -> bool {
+    colliders
         .get(handle)
         .is_some_and(|co| co.active_events().contains(flag))
 }
 
-/// A core body's id is its dense slot index, so a `Vec` indexed by `BodyId::index()` maps a core
-/// body to its mirror (and children) in O(1) with one allocation — cheaper than the `BTreeMap` it
-/// replaces. A destroyed body's slot stays `None`.
-fn mirrors_by_id(state: &V2State) -> Vec<Option<&BodyMirror>> {
-    let max = state.bodies.values().map(|m| m.id.index()).max().unwrap_or(0);
+/// How a core body maps back to its facade collider(s).
+#[derive(Clone, Copy)]
+enum CoreColliderSource<'a> {
+    Body(&'a BodyMirror),
+    Orphan(ColliderHandle),
+}
+
+impl CoreColliderSource<'_> {
+    fn collider(self, index: i32) -> Option<ColliderHandle> {
+        match self {
+            Self::Body(mirror) => mirror.children.get(index.max(0) as usize).copied(),
+            Self::Orphan(handle) => Some(handle),
+        }
+    }
+}
+
+/// Maps each live core body (parented body or parentless static collider) to its facade collider
+/// source by `BodyId::index`.
+///
+/// `BodyId` is the slot index and has no generation, which is the same key the per-step
+/// `BTreeMap` used. One `Vec` replaces that map. A slot with no live mirror is `None`. A slot
+/// that `sync_bodies` / `sync_orphans` freed and reused earlier in this step holds the new
+/// occupant's mirror: `World::destroy_body` drops the previous occupant's contacts before the
+/// slot can be reused, and the callers read contacts only after `World::step`, so a contact's
+/// `BodyId` names the body that stepped in that slot.
+fn mirrors_by_id(state: &V2State) -> Vec<Option<CoreColliderSource<'_>>> {
+    let max_body = body_entries(&state.bodies)
+        .map(|(_, m)| m.id.index())
+        .max()
+        .unwrap_or(0);
+    let max_orphan = orphan_entries(&state.orphans)
+        .map(|(_, m)| m.id.index())
+        .max()
+        .unwrap_or(0);
+    let max = max_body.max(max_orphan);
     let mut by_id = vec![None; max + 1];
-    for mirror in state.bodies.values() {
-        by_id[mirror.id.index()] = Some(mirror);
+    for (_, mirror) in body_entries(&state.bodies) {
+        by_id[mirror.id.index()] = Some(CoreColliderSource::Body(mirror));
+    }
+    for (k, mirror) in orphan_entries(&state.orphans) {
+        by_id[mirror.id.index()] = Some(CoreColliderSource::Orphan(collider_from_key(k)));
     }
     by_id
 }
 
 /// Turns the step's touching pairs, sensor overlaps and joint reactions into the facade's
-/// events and joint loads.
+/// events and joint loads. Skips the contact/sensor work in O(1) when nothing subscribes.
 fn emit_events(physics: &mut PhysicsWorld, state: &mut V2State, dt: f32) {
-    // Solid contacts.
-    let by_core = mirrors_by_id(state);
-    let child = |body: CoreBodyId, index: i32| -> Option<ColliderHandle> {
-        by_core
-            .get(body.index())
-            .copied()
-            .flatten()?
-            .children
-            .get(index.max(0) as usize)
-            .copied()
-    };
-    // Pre-solve closing speed per collider pair: the largest `-normal_velocity` over the points
-    // of every core contact between the two colliders (the sign is the same whichever way the
-    // contact orders its shapes, since flipping swaps both the normal and the velocity difference).
-    let mut closing: BTreeMap<PairKey, f32> = BTreeMap::new();
-    let mut cursor = 0;
-    while let Some((next, slot)) = state.world.touching_slot(cursor) {
-        cursor = next;
-        let Some(contact) = state.world.touching_contact(slot) else {
-            continue;
+    let need_collision = !state.collision_event_colliders.is_empty()
+        || !state.touching.is_empty()
+        || !physics.removed_stepped.is_empty();
+    let need_force = !state.force_event_colliders.is_empty();
+    let need_sensors = !state.active_sensors.is_empty() || !state.sensing.is_empty();
+    let need_joints = !state.joints.is_empty() || !state.joint_loads.is_empty();
+
+    if !need_collision && !need_force && !need_sensors && !need_joints {
+        return;
+    }
+
+    if need_collision || need_force {
+        // Populate reusable core-index -> facade-body-index lookup table.
+        let mut by_core = std::mem::take(&mut state.by_core_scratch);
+        by_core.clear();
+        let max_core = body_entries(&state.bodies)
+            .map(|(_, m)| m.id.index())
+            .chain(orphan_entries(&state.orphans).map(|(_, m)| m.id.index()))
+            .max()
+            .unwrap_or(0);
+        if by_core.len() <= max_core {
+            by_core.resize(max_core + 1, None);
+        }
+        for ((index, _), mirror) in body_entries(&state.bodies) {
+            by_core[mirror.id.index()] = Some(index);
+        }
+        for ((index, _), mirror) in orphan_entries(&state.orphans) {
+            by_core[mirror.id.index()] = Some(ORPHAN_SLOT | index);
+        }
+        let child = |bodies: &[Option<BodyMirror>],
+                     orphans: &[Option<OrphanMirror>],
+                     body: CoreBodyId,
+                     idx: i32|
+         -> Option<ColliderHandle> {
+            let slot = (*by_core.get(body.index())?)?;
+            if slot & ORPHAN_SLOT != 0 {
+                let index = slot & !ORPHAN_SLOT;
+                let generation = orphans.get(index as usize)?.as_ref()?.generation;
+                return Some(ColliderHandle::from_raw_parts(index, generation));
+            }
+            let body_idx = slot as usize;
+            bodies
+                .get(body_idx)?
+                .as_ref()?
+                .children
+                .get(idx.max(0) as usize)
+                .copied()
         };
-        let (Some(a), Some(b)) = (
-            child(contact.body_a, contact.child_a),
-            child(contact.body_b, contact.child_b),
-        ) else {
-            continue;
-        };
-        let mut speed = 0.0f32;
-        for manifold in contact.manifolds {
-            for point in manifold.points() {
-                speed = speed.max(-point.normal_velocity);
+
+        let mut closing: BTreeMap<PairKey, f32> = BTreeMap::new();
+        if need_collision {
+            let mut cursor = 0;
+            while let Some((next, slot)) = state.world.touching_slot(cursor) {
+                cursor = next;
+                let Some(contact) = state.world.touching_contact(slot) else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = (
+                    child(&state.bodies, &state.orphans, contact.body_a, contact.child_a),
+                    child(&state.bodies, &state.orphans, contact.body_b, contact.child_b),
+                ) else {
+                    continue;
+                };
+                if !state.collision_event_colliders.contains(&ckey(a))
+                    && !state.collision_event_colliders.contains(&ckey(b))
+                {
+                    continue;
+                }
+                let mut speed = 0.0f32;
+                for manifold in contact.manifolds {
+                    for point in manifold.points() {
+                        speed = speed.max(-point.normal_velocity);
+                    }
+                }
+                let entry = closing.entry(pair(a, b)).or_insert(0.0);
+                *entry = entry.max(speed);
             }
         }
-        let entry = closing.entry(pair(a, b)).or_insert(0.0);
-        *entry = entry.max(speed);
-    }
-    let mut touching = BTreeSet::new();
-    let mut forces: Vec<(ColliderHandle, ColliderHandle, f32)> = Vec::new();
-    for contact in state.world.touching_pairs() {
-        let (Some(a), Some(b)) = (
-            child(contact.body_a, contact.child_a),
-            child(contact.body_b, contact.child_b),
-        ) else {
-            continue;
-        };
-        if a == b {
-            continue;
-        }
-        touching.insert(pair(a, b));
-        let force = if dt > 0.0 {
-            contact.normal_impulse / dt
-        } else {
-            0.0
-        };
-        forces.push((a, b, force));
-    }
-    // Sensor overlaps, through the rapier query tree refreshed above.
-    let mut sensing = BTreeSet::new();
-    {
-        let sensors: Vec<ColliderHandle> = physics
-            .colliders
-            .iter()
-            .filter(|(_, co)| co.is_sensor() && co.is_enabled())
-            .map(|(h, _)| h)
-            .collect();
-        for sensor in sensors {
-            let Some(co) = physics.colliders.get(sensor) else {
+
+        let mut touching = BTreeSet::new();
+        let mut forces: Vec<(ColliderHandle, ColliderHandle, f32)> = Vec::new();
+        for contact in state.world.touching_pairs() {
+            let (Some(a), Some(b)) = (
+                child(&state.bodies, &state.orphans, contact.body_a, contact.child_a),
+                child(&state.bodies, &state.orphans, contact.body_b, contact.child_b),
+            ) else {
                 continue;
             };
-            let filter = QueryFilter {
-                flags: QueryFilterFlags::EXCLUDE_SENSORS,
-                groups: Some(co.collision_groups()),
-                ..Default::default()
-            };
-            let pipeline = physics.query_pipeline(filter);
-            let sensor_parent = co.parent();
-            let sensor_moves = sensor_parent
-                .and_then(|p| physics.bodies.get(p))
-                .is_some_and(|rb| !rb.is_fixed());
-            for (other, other_co) in pipeline.intersect_shape(*co.position(), co.shape()) {
-                if other == sensor || (sensor_parent.is_some() && other_co.parent() == sensor_parent) {
-                    continue;
+            if a == b {
+                continue;
+            }
+            if need_collision
+                && (state.collision_event_colliders.contains(&ckey(a))
+                    || state.collision_event_colliders.contains(&ckey(b)))
+            {
+                touching.insert(pair(a, b));
+            }
+            if need_force
+                && (state.force_event_colliders.contains(&ckey(a))
+                    || state.force_event_colliders.contains(&ckey(b)))
+            {
+                let force = if dt > 0.0 {
+                    contact.normal_impulse / dt
+                } else {
+                    0.0
+                };
+                forces.push((a, b, force));
+            }
+        }
+        state.by_core_scratch = by_core;
+
+        if need_collision {
+            let collision = ActiveEvents::COLLISION_EVENTS;
+            physics.colliders.with_untracked(|colliders| {
+                for &(ka, kb) in state.touching.difference(&touching) {
+                    let (a, b) = (collider_from_key(ka), collider_from_key(kb));
+                    let removed = !colliders.contains(a) || !colliders.contains(b);
+                    if removed || has_in(colliders, a, collision) || has_in(colliders, b, collision) {
+                        physics.event_buffer.push(RawEvent::Pair {
+                            started: false,
+                            a: Cid::from_rapier(a),
+                            b: Cid::from_rapier(b),
+                            closing_speed: 0.0,
+                        });
+                    }
                 }
-                let other_moves = other_co
-                    .parent()
-                    .and_then(|p| physics.bodies.get(p))
-                    .is_some_and(|rb| rb.is_dynamic());
-                if !(sensor_moves || other_moves) {
-                    continue;
+                for &(ka, kb) in touching.difference(&state.touching) {
+                    let (a, b) = (collider_from_key(ka), collider_from_key(kb));
+                    if has_in(colliders, a, collision) || has_in(colliders, b, collision) {
+                        physics.event_buffer.push(RawEvent::Pair {
+                            started: true,
+                            a: Cid::from_rapier(a),
+                            b: Cid::from_rapier(b),
+                            closing_speed: closing.get(&(ka, kb)).copied().unwrap_or(0.0),
+                        });
+                    }
                 }
-                sensing.insert(pair(sensor, other));
-            }
+            });
+            state.touching = touching;
         }
-    }
-    let collision = ActiveEvents::COLLISION_EVENTS;
-    for (set, old) in [(&touching, &state.touching), (&sensing, &state.sensing)] {
-        for &(ka, kb) in old.difference(set) {
-            let (a, b) = (collider_from_key(ka), collider_from_key(kb));
-            // A removed collider still reports its `Stopped` pairs (the flush resolves it).
-            let removed = !physics.colliders.contains(a) || !physics.colliders.contains(b);
-            if removed || has(physics, a, collision) || has(physics, b, collision) {
-                physics.event_buffer.push(RawEvent::Pair {
-                    started: false,
-                    a: Cid::from_rapier(a),
-                    b: Cid::from_rapier(b),
-                    closing_speed: 0.0,
-                });
-            }
-        }
-        for &(ka, kb) in set.difference(old) {
-            let (a, b) = (collider_from_key(ka), collider_from_key(kb));
-            if has(physics, a, collision) || has(physics, b, collision) {
-                physics.event_buffer.push(RawEvent::Pair {
-                    started: true,
-                    a: Cid::from_rapier(a),
-                    b: Cid::from_rapier(b),
-                    closing_speed: closing.get(&(ka, kb)).copied().unwrap_or(0.0),
-                });
-            }
-        }
-    }
-    for (a, b, magnitude) in forces {
-        let threshold = [a, b]
-            .into_iter()
-            .filter(|h| has(physics, *h, ActiveEvents::CONTACT_FORCE_EVENTS))
-            .filter_map(|h| {
-                physics
-                    .colliders
-                    .get(h)
-                    .map(|co| co.contact_force_event_threshold())
-            })
-            .fold(f32::INFINITY, f32::min);
-        if (threshold.is_finite() && magnitude > threshold) || (threshold == 0.0 && magnitude > 0.0) {
-            physics.event_buffer.push(RawEvent::Force {
-                a: Cid::from_rapier(a),
-                b: Cid::from_rapier(b),
-                magnitude,
+
+        if need_force {
+            physics.colliders.with_untracked(|colliders| {
+                for (a, b, magnitude) in forces {
+                    let threshold = [a, b]
+                        .into_iter()
+                        .filter(|h| has_in(colliders, *h, ActiveEvents::CONTACT_FORCE_EVENTS))
+                        .filter_map(|h| colliders.get(h).map(|co| co.contact_force_event_threshold()))
+                        .fold(f32::INFINITY, f32::min);
+                    if (threshold.is_finite() && magnitude > threshold)
+                        || (threshold == 0.0 && magnitude > 0.0)
+                    {
+                        physics.event_buffer.push(RawEvent::Force {
+                            a: Cid::from_rapier(a),
+                            b: Cid::from_rapier(b),
+                            magnitude,
+                        });
+                    }
+                }
             });
         }
     }
-    state.touching = touching;
-    state.sensing = sensing;
-    // Joint loads for `break_force` / `break_torque`.
-    state.joint_loads.clear();
-    for (&k, mirror) in &state.joints {
-        if let Ok((force, torque)) = state.world.joint_reaction(mirror.id, dt) {
-            state.joint_loads.insert(k, (force, torque));
+
+    if need_sensors {
+        let sensing = if state.active_sensors.is_empty() {
+            BTreeSet::new()
+        } else {
+            let sensors: Vec<ColliderHandle> = state
+                .active_sensors
+                .iter()
+                .map(|&k| collider_from_key(k))
+                .collect();
+            physics.colliders.with_untracked(|colliders| {
+                super::phys_v2_query::sensor_overlaps(physics, state, colliders, &sensors, &state.sensing)
+            })
+        };
+        let collision = ActiveEvents::COLLISION_EVENTS;
+        physics.colliders.with_untracked(|colliders| {
+            for &(ka, kb) in state.sensing.difference(&sensing) {
+                let (a, b) = (collider_from_key(ka), collider_from_key(kb));
+                let removed = !colliders.contains(a) || !colliders.contains(b);
+                if removed || has_in(colliders, a, collision) || has_in(colliders, b, collision) {
+                    physics.event_buffer.push(RawEvent::Pair {
+                        started: false,
+                        a: Cid::from_rapier(a),
+                        b: Cid::from_rapier(b),
+                        closing_speed: 0.0,
+                    });
+                }
+            }
+            for &(ka, kb) in sensing.difference(&state.sensing) {
+                let (a, b) = (collider_from_key(ka), collider_from_key(kb));
+                if has_in(colliders, a, collision) || has_in(colliders, b, collision) {
+                    physics.event_buffer.push(RawEvent::Pair {
+                        started: true,
+                        a: Cid::from_rapier(a),
+                        b: Cid::from_rapier(b),
+                        closing_speed: 0.0,
+                    });
+                }
+            }
+        });
+        state.sensing = sensing;
+    }
+
+    if need_joints {
+        state.joint_loads.clear();
+        for (&k, mirror) in &state.joints {
+            if let Ok((force, torque)) = state.world.joint_reaction(mirror.id, dt) {
+                state.joint_loads.insert(k, (force, torque));
+            }
         }
     }
 }
 
-/// Restores a saved phys_v2 state and writes it back into the rapier bodies.
+/// Restores a saved phys_v2 state and invalidates lazy compatibility views.
 pub(crate) fn restore(physics: &mut PhysicsWorld, snapshot: &V2Snapshot) -> Result<(), String> {
-    let mut state = std::mem::take(&mut physics.backend.v2);
-    let result = state
-        .world
-        .restore_snapshot(&snapshot.core)
-        .map_err(|e| format!("{e:?}"));
+    let result = {
+        let mut state = physics.backend.v2.write();
+        let res = state
+            .world
+            .restore_snapshot(&snapshot.core)
+            .map_err(|e| format!("{e:?}"));
+        if res.is_ok() {
+            state.orphans = snapshot.orphans.clone();
+            state.resync_orphans = snapshot.resync_orphans.clone();
+            state.touching = snapshot.touching.clone();
+            state.sensing = snapshot.sensing.clone();
+            state.mutations.clear();
+            state.pending_overlays.clear();
+            state.pending_wake_all_dynamic = false;
+            state.has_nonzero_local_center = true;
+            state.lock_query_index().clear();
+            state.mark_query_index_dirty();
+        }
+        res
+    };
     if result.is_ok() {
-        state.touching = snapshot.touching.clone();
-        state.sensing = snapshot.sensing.clone();
-        write_back(physics, &mut state);
-        refresh_colliders(physics);
+        // Discarding pre-restore pending raw body edits ensures the next materialization writes
+        // every restored snapshot pose back into the compatibility store.
+        physics.bodies.changes_mut().clear();
+        physics.colliders.changes_mut().clear();
+        // A parentless collider edited, added or removed since the save no longer matches the
+        // restored mirror table: re-check every one on the next step (unchanged ones are skipped by
+        // signature).
+        physics.colliders.orphan_changes_mut().mark_all();
+        invalidate_compat_views(physics);
     }
-    physics.backend.v2 = state;
     result.map(|_| ())
 }
 
 /// The joint-load key of a rapier joint handle.
 pub(crate) fn joint_key(handle: ImpulseJointHandle) -> (u32, u32) {
     handle.into_raw_parts()
+}
+
+/// The world-space linear and angular impulses (N·s, N·m·s) the core joint mirrored from
+/// `handle` applied on the last substep, or `None` without a mirrored joint.
+pub(crate) fn joint_impulses(state: &V2State, handle: ImpulseJointHandle) -> Option<(Vec3, Vec3)> {
+    let mirror = state.joints.get(&joint_key(handle))?;
+    let (linear, angular) = state.world.joint_reaction_impulses(mirror.id).ok()?;
+    Some((to_glam(linear), to_glam(angular)))
 }
 
 /// A body locked on every axis, snapshotted after the facade's writes and before the step.
@@ -1515,31 +3992,50 @@ struct FullLock {
     rotation: Quaternion,
     linear: regia_phys_core::Vec3,
     angular: regia_phys_core::Vec3,
+    /// True when core `MotionLocks::ALL` was applied for this step and must be cleared on restore.
+    motion_locked: bool,
 }
 
 /// Bodies whose rapier lock covers every axis, with the pose and velocity the step must keep.
 ///
-/// The core has no lock that preserves velocity, so these bodies are integrated here from the
-/// velocity the facade wrote. An empty list allocates nothing.
-fn capture_full_locks(physics: &PhysicsWorld, state: &V2State) -> Vec<FullLock> {
-    let mut locks = Vec::new();
-    for (handle, rb) in physics.bodies.iter() {
-        if rb.locked_axes() != LockedAxes::all() {
-            continue;
-        }
-        let Some(mirror) = state.bodies.get(&key(handle)) else {
+/// Iterates only `state.full_lock_bodies` (O(1) and zero allocation when empty).
+fn capture_full_locks(state: &V2State) -> Vec<FullLock> {
+    if state.full_lock_bodies.is_empty() {
+        return Vec::new();
+    }
+    let mut locks = Vec::with_capacity(state.full_lock_bodies.len());
+    for &k in &state.full_lock_bodies {
+        let Some(mirror) = body_get(&state.bodies, k) else {
             continue;
         };
         let id = mirror.id;
+        if !state.world.is_alive(id) {
+            continue;
+        }
         locks.push(FullLock {
             id,
             position: state.world.position(id),
             rotation: state.world.rotation(id),
             linear: state.world.linear_velocity(id),
             angular: state.world.angular_velocity(id),
+            motion_locked: false,
         });
     }
     locks
+}
+
+/// Applies core `MotionLocks::ALL` to awake stationary full-lock bodies before solving so contacts,
+/// joints and post-step projections treat them as infinite mass/inertia instead of deflecting them.
+fn apply_full_locks(world: &mut World, locks: &mut [FullLock]) {
+    for lock in locks {
+        if lock.linear == regia_phys_core::Vec3::ZERO
+            && lock.angular == regia_phys_core::Vec3::ZERO
+            && world.is_awake(lock.id)
+        {
+            world.set_motion_locks(lock.id, regia_phys_core::MotionLocks::ALL);
+            lock.motion_locked = true;
+        }
+    }
 }
 
 /// Puts each fully locked body back on `position + velocity * dt`, rotation integrated per
@@ -1552,6 +4048,9 @@ fn restore_full_locks(world: &mut World, locks: &[FullLock], dt: f32, substeps: 
     let step = dt.is_finite() && dt > 0.0;
     let h = if step { dt / n as f32 } else { 0.0 };
     for lock in locks {
+        if lock.motion_locked {
+            world.set_motion_locks(lock.id, regia_phys_core::MotionLocks::NONE);
+        }
         let mut position = lock.position;
         let mut rotation = lock.rotation;
         if step {
@@ -1566,10 +4065,8 @@ fn restore_full_locks(world: &mut World, locks: &[FullLock], dt: f32, substeps: 
     }
 }
 
-/// The core world's touching contacts after the last step, borrowed, in contact-array order.
-///
-/// With `only`, the pairs that involve that collider. Each pair borrows the contact's manifolds,
-/// so a per-step reader does not allocate a pair list. [`contact_pairs`] is the owned, sorted list.
+/// The core world's touching contacts after the last step, in contact-array order, without
+/// materializing rapier's compatibility sets.
 pub(crate) fn borrowed_contacts(
     physics: &PhysicsWorld,
     only: Option<ColliderHandle>,
@@ -1581,7 +4078,7 @@ pub(crate) fn borrowed_contacts(
     }
 }
 
-/// A zero-allocation walk of [`borrowed_contacts`].
+/// A walk of [`borrowed_contacts`] reading directly from authoritative core state.
 pub(crate) struct BorrowedContacts<'a> {
     physics: &'a PhysicsWorld,
     index: usize,
@@ -1592,41 +4089,29 @@ impl<'a> Iterator for BorrowedContacts<'a> {
     type Item = PairRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let physics = self.physics;
-        let only = self.only;
-        let (index, pair) = next_borrowed(physics, self.index, only)?;
-        self.index = index;
-        Some(pair)
-    }
-}
-
-/// The next touching pair at or after `index`, and the index the following call passes.
-fn next_borrowed<'a>(
-    physics: &'a PhysicsWorld,
-    mut index: usize,
-    only: Option<ColliderHandle>,
-) -> Option<(usize, PairRef<'a>)> {
-    loop {
-        let (resume, slot) = physics.backend.v2.world.touching_slot(index)?;
-        index = resume;
-        let Some(pair) = pair_from_slot(physics, slot) else {
-            continue;
-        };
-        if only.is_some_and(|collider| collider != pair.collider1 && collider != pair.collider2) {
-            continue;
+        let state = self.physics.backend.v2.read();
+        loop {
+            let (resume, slot) = state.world.touching_slot(self.index)?;
+            self.index = resume;
+            let Some(pair) = pair_from_slot(self.physics, &state, slot) else {
+                continue;
+            };
+            if self
+                .only
+                .is_some_and(|collider| collider != pair.collider1 && collider != pair.collider2)
+            {
+                continue;
+            }
+            return Some(pair);
         }
-        return Some((index, pair));
     }
 }
 
 /// One contact slot as a collider pair, or `None` when it is not touching or a side has no collider.
-fn pair_from_slot<'a>(physics: &'a PhysicsWorld, slot: usize) -> Option<PairRef<'a>> {
-    let bodies = &physics.backend.v2.bodies;
-    let colliders = &physics.colliders;
-    let world: &'a World = &physics.backend.v2.world;
-    let contact = world.touching_contact(slot)?;
-    let a = child_collider(bodies, contact.body_a, contact.child_a)?;
-    let b = child_collider(bodies, contact.body_b, contact.child_b)?;
+fn pair_from_slot<'a>(physics: &'a PhysicsWorld, state: &V2State, slot: usize) -> Option<PairRef<'a>> {
+    let contact = state.world.touching_contact(slot)?;
+    let a = child_collider(state, contact.body_a, contact.child_a)?;
+    let b = child_collider(state, contact.body_b, contact.child_b)?;
     if a == b {
         return None;
     }
@@ -1635,11 +4120,14 @@ fn pair_from_slot<'a>(physics: &'a PhysicsWorld, slot: usize) -> Option<PairRef<
     } else {
         (contact.body_a, 1.0)
     };
-    let center_a = world.center_of_mass(shape_a_body);
-    let pose1 = from_rapier_pose(colliders.get(a)?.position());
-    let pose2 = from_rapier_pose(colliders.get(b)?.position());
+    let center_a = state.world.center_of_mass(shape_a_body);
+    let (pose1, pose2) = physics.colliders.with_untracked(|colliders| {
+        let p1 = from_rapier_pose(&collider_world_pose(physics, state, colliders.get(a)?));
+        let p2 = from_rapier_pose(&collider_world_pose(physics, state, colliders.get(b)?));
+        Some((p1, p2))
+    })?;
     let core = CorePair {
-        manifolds: contact.manifolds,
+        manifolds: CoreManifolds::from_slice(contact.manifolds),
         sign,
         center_a,
         pose1,
@@ -1656,95 +4144,1462 @@ fn pair_from_slot<'a>(physics: &'a PhysicsWorld, slot: usize) -> Option<PairRef<
 }
 
 /// The collider of one core child. Child `-1` (not a compound) is the first child.
-fn child_collider(
-    bodies: &BTreeMap<(u32, u32), BodyMirror>,
-    body: CoreBodyId,
-    index: i32,
-) -> Option<ColliderHandle> {
-    let mirror = bodies.values().find(|mirror| mirror.id == body)?;
-    mirror.children.get(index.max(0) as usize).copied()
+fn child_collider(state: &V2State, body: CoreBodyId, index: i32) -> Option<ColliderHandle> {
+    if let Some(mirror) = state.bodies.iter().flatten().find(|mirror| mirror.id == body) {
+        return mirror.children.get(index.max(0) as usize).copied();
+    }
+    orphan_entries(&state.orphans)
+        .find(|(_, mirror)| mirror.id == body)
+        .map(|(k, _)| collider_from_key(k))
 }
 
 /// The core world's touching contacts after the last step as collider pairs, in the core's
 /// `(body, child)` order; with `only`, the pairs that involve that collider.
-///
-/// A core point stores its offsets from both bodies' centers of mass (world orientation) to the
-/// mid-point between the surfaces. The point on each surface lies half the separation from that
-/// mid-point along the normal (`p1 = m - n s / 2`, `p2 = m + n s / 2`), and is stored in its
-/// collider's frame like rapier's `local_p1` / `local_p2`. The core welds a body's colliders into
-/// one compound and reports the child collider directly, so there is no sub-shape pose.
 pub(crate) fn contact_pairs(physics: &PhysicsWorld, only: Option<ColliderHandle>) -> Vec<PairView> {
     let _span = tracing::trace_span!("phys_v2.contact_pairs").entered();
-    let state = &physics.backend.v2;
-    let by_core = mirrors_by_id(state);
+    let state = physics.backend.v2.read();
+    let by_core = mirrors_by_id(&state);
     let child = |body: CoreBodyId, index: i32| -> Option<ColliderHandle> {
-        by_core
-            .get(body.index())
-            .copied()
-            .flatten()?
-            .children
-            .get(index.max(0) as usize)
-            .copied()
-    };
-    let local = |collider: ColliderHandle, p: regia_phys_core::Vec3| -> Option<Vec3> {
-        let (t, r) = from_rapier_pose(physics.colliders.get(collider)?.position());
-        Some(r.inverse() * (from_rapier_vec3(rv(p)) - t))
+        by_core.get(body.index()).copied().flatten()?.collider(index)
     };
     let mut out = Vec::new();
-    for contact in state.world.touching_pairs() {
-        let (Some(a), Some(b)) = (
-            child(contact.body_a, contact.child_a),
-            child(contact.body_b, contact.child_b),
-        ) else {
-            continue;
+    physics.colliders.with_untracked(|colliders| {
+        let local = |collider: ColliderHandle, p: regia_phys_core::Vec3| -> Option<Vec3> {
+            let co = colliders.get(collider)?;
+            let (t, r) = from_rapier_pose(&collider_world_pose(physics, &state, co));
+            Some(r.inverse() * (from_rapier_vec3(rv(p)) - t))
         };
-        if a == b || only.is_some_and(|c| c != a && c != b) {
-            continue;
-        }
-        // The core keeps each contact in its own shape order (higher-ranked shape kind first), and
-        // `touching_pairs` sorts the bodies by id. Anchors are relative to shape A's body, and the
-        // normal must turn around when shape A is `body_b`, so it points from `a` to `b`.
-        let (shape_a_body, sign) = if contact.flipped {
-            (contact.body_b, -1.0)
-        } else {
-            (contact.body_a, 1.0)
-        };
-        let center_a = state.world.center_of_mass(shape_a_body);
-        let mut manifolds = Vec::new();
-        for (child_a, child_b, list) in state.world.contacts_between(contact.body_a, contact.body_b) {
-            if child_a != contact.child_a || child_b != contact.child_b {
+        for contact in state.world.touching_pairs() {
+            let (Some(a), Some(b)) = (
+                child(contact.body_a, contact.child_a),
+                child(contact.body_b, contact.child_b),
+            ) else {
+                continue;
+            };
+            if a == b || only.is_some_and(|c| c != a && c != b) {
                 continue;
             }
-            for manifold in list {
-                let n = manifold.normal.scale(sign);
-                let mut points = Vec::with_capacity(manifold.point_count);
-                for point in manifold.points() {
-                    let mid = center_a + point.anchor_a;
-                    let half = n.scale(0.5 * point.separation);
-                    let (Some(local_p1), Some(local_p2)) = (local(a, mid - half), local(b, mid + half))
-                    else {
-                        continue;
-                    };
-                    points.push(PointView {
-                        local_p1,
-                        local_p2,
-                        dist: point.separation,
-                        impulse: point.total_normal_impulse,
+            let (shape_a_body, sign) = if contact.flipped {
+                (contact.body_b, -1.0)
+            } else {
+                (contact.body_a, 1.0)
+            };
+            let center_a = state.world.center_of_mass(shape_a_body);
+            let mut manifolds = Vec::new();
+            for (child_a, child_b, list) in state.world.contacts_between(contact.body_a, contact.body_b) {
+                if child_a != contact.child_a || child_b != contact.child_b {
+                    continue;
+                }
+                for manifold in list {
+                    let n = manifold.normal.scale(sign);
+                    let mut points = Vec::with_capacity(manifold.point_count);
+                    for point in manifold.points() {
+                        let mid = center_a + point.anchor_a;
+                        let half = n.scale(0.5 * point.separation);
+                        let (Some(local_p1), Some(local_p2)) = (local(a, mid - half), local(b, mid + half))
+                        else {
+                            continue;
+                        };
+                        points.push(PointView {
+                            local_p1,
+                            local_p2,
+                            dist: point.separation,
+                            impulse: point.total_normal_impulse,
+                        });
+                    }
+                    manifolds.push(ManifoldView {
+                        normal: from_rapier_vec3(rv(n)),
+                        #[cfg(feature = "capture")]
+                        subshape1: None,
+                        points,
                     });
                 }
-                manifolds.push(ManifoldView {
-                    normal: from_rapier_vec3(rv(n)),
-                    subshape1: None,
-                    points,
-                });
+            }
+            out.push(PairView {
+                collider1: a,
+                #[cfg(feature = "capture")]
+                collider2: b,
+                #[cfg(feature = "capture")]
+                active: true,
+                manifolds,
+            });
+        }
+    });
+    out
+}
+
+#[cfg(test)]
+mod dirty_tracking_tests {
+    //! Regression tests for the mirror/write-back change tracking (ADR-15092): each change a
+    //! tracker could miss must still reach the core. Each test settles a scene, applies one change
+    //! on a path the tracking skips when nothing changed, and asserts the core state hash moved
+    //! (or, for the joint wake, that the rapier body woke). A tracker that dropped the change
+    //! would leave the hash (or the sleep state) unchanged and fail the test.
+
+    use std::time::Duration;
+
+    use regia_app::{App, FixedTime, TimeUpdateStrategy};
+    use regia_core::math::Vec3;
+    use regia_ecs::prelude::Entity;
+    use regia_scene::Transform;
+
+    use crate::components::{ColliderHandle, RigidBodyHandle};
+    use crate::{
+        Collider, ColliderShape, Joint, JointKind, JointNoContacts, PhysicsPlugin, PhysicsWorld, RigidBody,
+        Velocity,
+    };
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1.0 / 60.0,
+        )));
+        let mut fixed = FixedTime::default();
+        fixed.hz = 60.0;
+        app.insert_resource(fixed);
+        app.add_plugins(PhysicsPlugin);
+        app
+    }
+
+    fn run(app: &mut App, steps: u32) {
+        for _ in 0..steps {
+            app.update();
+        }
+    }
+
+    fn core_hash(app: &App) -> u64 {
+        app.world()
+            .resource::<PhysicsWorld>()
+            .backend_state_hash()
+            .expect("phys_v2 reports a core hash")
+    }
+
+    fn at(x: f32, y: f32, z: f32) -> Transform {
+        Transform::from_translation(Vec3::new(x, y, z))
+    }
+
+    fn boxed(half: f32) -> ColliderShape {
+        ColliderShape::Box {
+            half_extents: Vec3::splat(half),
+        }
+    }
+
+    /// A floor slab 40 m wide and 1 m thick: placed at y = -0.5, its top face is y = 0.
+    fn slab() -> ColliderShape {
+        ColliderShape::Box {
+            half_extents: Vec3::new(20.0, 0.5, 20.0),
+        }
+    }
+
+    fn solid(shape: ColliderShape) -> Collider {
+        Collider {
+            shape,
+            ..Collider::default()
+        }
+    }
+
+    /// Spawns a floor and one dynamic box resting on it.
+    fn floor_and_box(app: &mut App, x: f32) -> regia_ecs::prelude::Entity {
+        app.world_mut()
+            .spawn((at(0.0, -0.5, 0.0), RigidBody::static_body(), solid(slab())));
+        app.world_mut()
+            .spawn((at(x, 0.6, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id()
+    }
+
+    /// A direct edit on the rapier body (bypassing the ECS components) must reach the core: the
+    /// written-state fingerprint catches the velocity change the ECS sync systems never saw.
+    #[test]
+    fn a_direct_body_set_edit_reaches_the_core() {
+        let mut app = app();
+        let body = floor_and_box(&mut app, 0.0);
+        run(&mut app, 120);
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(body)
+            .expect("body handle")
+            .to_handle();
+        let baseline = core_hash(&app);
+        // Wake the sleeping box with a velocity, directly on the rapier body.
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .bodies
+            .get_mut(handle)
+            .expect("rapier body")
+            .set_linvel(rapier3d::math::Vector::new(6.0, 0.0, 0.0), true);
+        run(&mut app, 120);
+        assert_ne!(
+            core_hash(&app),
+            baseline,
+            "a direct RigidBodySet edit did not reach the core"
+        );
+    }
+
+    /// The rapier x position of `entity`'s body.
+    fn rapier_x(app: &App, entity: Entity) -> f32 {
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(entity)
+            .expect("body handle")
+            .to_handle();
+        app.world()
+            .resource::<PhysicsWorld>()
+            .bodies
+            .get(handle)
+            .expect("rapier body")
+            .translation()
+            .x
+    }
+
+    /// Spawns a thin floor whose top face is at y = 0 and one dynamic box resting on it.
+    fn thin_floor_and_box(app: &mut App) -> Entity {
+        app.world_mut().spawn((
+            at(0.0, -0.5, 0.0),
+            RigidBody::static_body(),
+            solid(ColliderShape::Box {
+                half_extents: Vec3::new(50.0, 0.5, 50.0),
+            }),
+        ));
+        app.world_mut()
+            .spawn((at(0.0, 0.5, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id()
+    }
+
+    /// A user force added directly on the rapier body must keep pushing every step (the core
+    /// clears its force after each step, so the sync re-applies it), not only on the step after
+    /// the edit.
+    #[test]
+    fn a_direct_force_edit_keeps_pushing() {
+        let mut app = app();
+        let body = thin_floor_and_box(&mut app);
+        run(&mut app, 120);
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(body)
+            .expect("body handle")
+            .to_handle();
+        let start = rapier_x(&app, body);
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .bodies
+            .get_mut(handle)
+            .expect("rapier body")
+            .add_force(rapier3d::math::Vector::new(40.0, 0.0, 0.0), true);
+        run(&mut app, 30);
+        let mid = rapier_x(&app, body);
+        run(&mut app, 30);
+        let end = rapier_x(&app, body);
+        assert!(
+            mid > start + 0.05,
+            "the force did not move the box: {start} -> {mid}"
+        );
+        assert!(
+            end - mid > mid - start,
+            "the force stopped pushing: {start} -> {mid} -> {end}"
+        );
+    }
+
+    /// Spawns one dynamic box falling freely from y = 10 and steps until it is moving.
+    fn falling_box(app: &mut App) -> Entity {
+        let body = app
+            .world_mut()
+            .spawn((at(0.0, 10.0, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        run(app, 3);
+        body
+    }
+
+    /// A committed read uses the core even when the compatibility copy has not been projected.
+    #[test]
+    fn core_body_view_reads_committed_state_without_compatibility_projection() {
+        use crate::backend::BodyOps;
+
+        let mut app = app();
+        let entity = falling_box(&mut app);
+        let handle = handle_of(&app, entity);
+        let physics = app.world_mut().resource_mut::<PhysicsWorld>();
+        let translation = Vec3::new(6.0, 11.0, -7.0);
+        let linear = Vec3::new(2.0, -3.0, 4.0);
+        let angular = Vec3::new(0.25, -0.5, 1.0);
+        {
+            let mut v2 = physics.backend.v2.write();
+            let id = super::body_get(&v2.bodies, handle.into_raw_parts())
+                .expect("core binding")
+                .id;
+            v2.world.set_body_transform(
+                id,
+                regia_phys_core::linalg::Transform::new(
+                    regia_phys_core::Vec3::new(translation.x, translation.y, translation.z),
+                    regia_phys_core::Quaternion::IDENTITY,
+                ),
+                true,
+            );
+            v2.world
+                .set_linear_velocity(id, regia_phys_core::Vec3::new(linear.x, linear.y, linear.z));
+            v2.world
+                .set_angular_velocity(id, regia_phys_core::Vec3::new(angular.x, angular.y, angular.z));
+        }
+        let hash = physics.backend_state_hash();
+        let mat_before = physics.bodies.compat_materializations();
+        let raw_translation = physics
+            .bodies
+            .with_untracked(|store| crate::convert::from_rapier_vec3(store.set[handle].translation()));
+        assert_ne!(
+            raw_translation, translation,
+            "the compatibility copy must remain stale for this control"
+        );
+
+        let view = physics
+            .body_state(RigidBodyHandle::from_rapier(handle))
+            .expect("live body view");
+        assert_eq!(
+            physics.bodies.compat_materializations(),
+            mat_before,
+            "body_state must not materialize compatibility bodies"
+        );
+        assert!(view.is_dynamic);
+        assert!(!view.is_kinematic);
+        assert_eq!(view.translation, translation);
+        assert_eq!(view.rotation, regia_core::math::Quat::IDENTITY);
+        assert_eq!(view.linear, linear);
+        assert_eq!(view.angular, angular);
+        assert_eq!(
+            physics.backend_state_hash(),
+            hash,
+            "a read must not commit writes"
+        );
+    }
+
+    /// Pending edits remain immediately visible without advancing or mutating the core.
+    #[test]
+    fn core_body_view_observes_pending_pose_velocity_and_type_edits() {
+        use crate::backend::BodyOps;
+
+        let mut app = app();
+        let entity = falling_box(&mut app);
+        let handle = handle_of(&app, entity);
+        let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+        let hash = physics.backend_state_hash();
+        let translation = Vec3::new(-4.0, 8.0, 12.0);
+        let linear = Vec3::new(1.0, 2.0, 3.0);
+        let rb = physics.bodies.get_mut(handle).expect("live body");
+        rb.set_translation(crate::convert::to_rapier_vec3(translation), true);
+        rb.set_linvel(crate::convert::to_rapier_vec3(linear), true);
+        rb.set_body_type(rapier3d::dynamics::RigidBodyType::KinematicVelocityBased, false);
+
+        let view = physics
+            .body_state(RigidBodyHandle::from_rapier(handle))
+            .expect("pending body view");
+        assert!(!view.is_dynamic);
+        assert!(view.is_kinematic);
+        assert_eq!(view.translation, translation);
+        assert_eq!(view.linear, linear);
+        assert_eq!(
+            physics.backend_state_hash(),
+            hash,
+            "a read must not drain pending edits"
+        );
+    }
+
+    /// An edit to one body does not replace another body's committed core view with an old copy.
+    #[test]
+    fn core_body_view_keeps_other_bodies_committed_while_an_edit_is_pending() {
+        use crate::backend::BodyOps;
+
+        let mut app = app();
+        let first = falling_box(&mut app);
+        let second = falling_box(&mut app);
+        let first_handle = handle_of(&app, first);
+        let second_handle = handle_of(&app, second);
+        let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+        {
+            let mut v2 = physics.backend.v2.write();
+            let id = super::body_get(&v2.bodies, first_handle.into_raw_parts())
+                .expect("core binding")
+                .id;
+            v2.world.set_body_transform(
+                id,
+                regia_phys_core::linalg::Transform::new(
+                    regia_phys_core::Vec3::new(9.0, 12.0, 15.0),
+                    regia_phys_core::Quaternion::IDENTITY,
+                ),
+                true,
+            );
+        }
+        let hash = physics.backend_state_hash();
+        physics
+            .bodies
+            .get_mut(second_handle)
+            .expect("second body")
+            .set_linvel(rapier3d::math::Vector::new(1.0, 2.0, 3.0), true);
+        let view = physics
+            .body_state(RigidBodyHandle::from_rapier(first_handle))
+            .expect("first body view");
+        assert_eq!(view.translation, Vec3::new(9.0, 12.0, 15.0));
+        assert_eq!(physics.backend_state_hash(), hash);
+    }
+
+    /// A staged body can be read before the first step; a different generation cannot alias it.
+    #[test]
+    fn core_body_view_reads_staged_bodies_and_rejects_stale_generations() {
+        use crate::backend::BodyOps;
+
+        let mut physics = PhysicsWorld::default();
+        let handle = physics.bodies.insert(
+            rapier3d::dynamics::RigidBodyBuilder::dynamic()
+                .translation(rapier3d::math::Vector::new(3.0, 5.0, 7.0)),
+        );
+        let view = physics
+            .body_state(RigidBodyHandle::from_rapier(handle))
+            .expect("staged body view");
+        assert_eq!(view.translation, Vec3::new(3.0, 5.0, 7.0));
+        let (index, generation) = handle.into_raw_parts();
+        let stale = rapier3d::dynamics::RigidBodyHandle::from_raw_parts(index, generation.wrapping_add(1));
+        assert!(physics.body_state(RigidBodyHandle::from_rapier(stale)).is_none());
+        physics.remove_body(handle);
+        assert!(physics.body_state(RigidBodyHandle::from_rapier(handle)).is_none());
+    }
+
+    /// A direct velocity edit on an awake, moving body must reach the core: the step's write-back
+    /// copies the core's state over rapier's, so an edit the core never saw is overwritten.
+    #[test]
+    fn a_direct_edit_on_an_awake_body_reaches_the_core() {
+        let mut app = app();
+        let body = falling_box(&mut app);
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(body)
+            .expect("body handle")
+            .to_handle();
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .bodies
+            .get_mut(handle)
+            .expect("rapier body")
+            .set_linvel(rapier3d::math::Vector::new(6.0, 0.0, 0.0), true);
+        run(&mut app, 10);
+        let x = rapier_x(&app, body);
+        assert!(x > 0.5, "the velocity edit was overwritten: x = {x}");
+    }
+
+    /// An edit through `bodies.iter_mut()` on an awake, moving body must reach the core.
+    #[test]
+    fn an_iter_mut_edit_reaches_the_core() {
+        let mut app = app();
+        let body = falling_box(&mut app);
+        for (_, rb) in app.world_mut().resource_mut::<PhysicsWorld>().bodies.iter_mut() {
+            if rb.is_dynamic() {
+                rb.set_linvel(rapier3d::math::Vector::new(6.0, 0.0, 0.0), true);
             }
         }
-        out.push(PairView {
-            collider1: a,
-            collider2: b,
-            active: true,
-            manifolds,
-        });
+        run(&mut app, 10);
+        let x = rapier_x(&app, body);
+        assert!(x > 0.5, "the iter_mut edit was overwritten: x = {x}");
     }
-    out
+
+    /// A body spawned into a re-used rapier index (new generation) gets its own mirror.
+    #[test]
+    fn a_body_at_a_reused_index_is_mirrored() {
+        use rapier3d::dynamics::RigidBodyHandle as RapierHandle;
+
+        let mut app = app();
+        let first = floor_and_box(&mut app, 0.0);
+        run(&mut app, 30);
+        let old = app
+            .world()
+            .get::<RigidBodyHandle>(first)
+            .expect("body handle")
+            .to_handle()
+            .into_raw_parts();
+        app.world_mut().despawn(first);
+        run(&mut app, 1);
+        let second = app
+            .world_mut()
+            .spawn((at(3.0, 2.0, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        run(&mut app, 30);
+        let new = app
+            .world()
+            .get::<RigidBodyHandle>(second)
+            .expect("body handle")
+            .to_handle()
+            .into_raw_parts();
+        assert_eq!(new.0, old.0, "rapier did not re-use the index");
+        assert_ne!(new.1, old.1, "a re-used index carries a new generation");
+        let physics = app.world().resource::<PhysicsWorld>();
+        let core = {
+            let v2 = physics.backend.v2.read();
+            let mirror = super::body_get(&v2.bodies, new).expect("mirror at the new generation");
+            v2.world.position(mirror.id)
+        };
+        let rapier = physics
+            .bodies
+            .get(RapierHandle::from_raw_parts(new.0, new.1))
+            .expect("rapier body")
+            .translation();
+        assert_eq!(
+            [core.x, core.y, core.z].map(f32::to_bits),
+            [rapier.x, rapier.y, rapier.z].map(f32::to_bits),
+            "the re-used index mirror is not the live body"
+        );
+    }
+
+    /// Moving a kinematic body's parent changes its world pose, which `sync_kinematic_poses` pushes
+    /// as the next pose; the written-state fingerprint (the kinematic target) must catch it.
+    #[test]
+    fn a_parent_transform_change_reaches_the_core() {
+        let mut app = app();
+        app.world_mut()
+            .spawn((at(0.0, -0.5, 0.0), RigidBody::static_body(), solid(slab())));
+        let parent = app.world_mut().spawn(at(0.0, 0.0, 0.0)).id();
+        let mover = app
+            .world_mut()
+            .spawn((at(0.0, 1.0, 0.0), RigidBody::kinematic(), solid(boxed(0.5))))
+            .id();
+        app.world_mut().entity_mut(parent).add_child(mover);
+        run(&mut app, 60);
+        let baseline = core_hash(&app);
+        app.world_mut()
+            .get_mut::<Transform>(parent)
+            .expect("parent transform")
+            .translation
+            .x += 4.0;
+        run(&mut app, 60);
+        assert_ne!(
+            core_hash(&app),
+            baseline,
+            "a parent transform change did not reach the core"
+        );
+    }
+
+    /// Adding a body mid-run (a fresh mirror) and removing one must both reach the core: a tracker
+    /// that only re-mirrors previously-known bodies would drop the new one, and one that never
+    /// notices a removal would leave a ghost.
+    #[test]
+    fn a_component_insert_and_remove_reaches_the_core() {
+        let mut app = app();
+        let b0 = floor_and_box(&mut app, -2.0);
+        let b1 = floor_and_box(&mut app, 0.0);
+        run(&mut app, 60);
+        let baseline = core_hash(&app);
+        app.world_mut()
+            .spawn((at(2.0, 0.6, 0.0), RigidBody::dynamic(), solid(boxed(0.5))));
+        app.world_mut().despawn(b1);
+        run(&mut app, 60);
+        let after = core_hash(&app);
+        assert_ne!(
+            after, baseline,
+            "a component insert and remove did not reach the core"
+        );
+        // The removed body's entity is gone; the remaining bodies still settle deterministically.
+        let _ = b0;
+    }
+
+    /// A body the core woke through a joint must be written back awake: the write-back skip must
+    /// not treat it as still-asleep-and-unchanged.
+    #[test]
+    fn a_body_woken_by_a_joint_reaches_the_core() {
+        let mut app = app();
+        app.world_mut()
+            .spawn((at(0.0, -0.5, 0.0), RigidBody::static_body(), solid(slab())));
+        let a = app
+            .world_mut()
+            .spawn((at(0.0, 0.6, 0.0), RigidBody::dynamic(), solid(boxed(0.4))))
+            .id();
+        let b = app
+            .world_mut()
+            .spawn((
+                at(2.0, 0.6, 0.0),
+                RigidBody::dynamic(),
+                solid(boxed(0.4)),
+                Joint {
+                    kind: JointKind::Revolute {
+                        axis: Vec3::Z,
+                        limits: None,
+                        motor: None,
+                    },
+                    connected: a,
+                    anchor: Vec3::new(-1.0, 0.0, 0.0),
+                    connected_anchor: Vec3::ZERO,
+                    break_force: 0.0,
+                },
+                JointNoContacts,
+            ))
+            .id();
+        settle(&mut app, b);
+        let handle = app.world().get::<RigidBodyHandle>(b).expect("handle").to_handle();
+        let sleeping_before = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .bodies
+            .get(handle)
+            .expect("rapier body")
+            .is_sleeping();
+        // Wake `a` (connected through the joint to `b`); the core wakes `b` and the write-back
+        // must propagate that wake into rapier.
+        app.world_mut().entity_mut(a).insert(Velocity {
+            linear: Vec3::new(0.0, 4.0, 0.0),
+            angular: Vec3::ZERO,
+        });
+        run(&mut app, 30);
+        let sleeping_after = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .bodies
+            .get(handle)
+            .expect("rapier body")
+            .is_sleeping();
+        assert!(
+            sleeping_before,
+            "precondition: the jointed body must be asleep before the wake, or the test proves nothing"
+        );
+        assert!(!sleeping_after, "a joint-woken body was not written back awake");
+    }
+
+    /// The rapier handle of `entity`'s body.
+    fn handle_of(app: &App, entity: regia_ecs::prelude::Entity) -> rapier3d::dynamics::RigidBodyHandle {
+        app.world()
+            .get::<RigidBodyHandle>(entity)
+            .expect("body handle")
+            .to_handle()
+    }
+
+    /// The first collider of `entity`'s body.
+    fn collider_of(app: &App, entity: regia_ecs::prelude::Entity) -> rapier3d::geometry::ColliderHandle {
+        let handle = handle_of(app, entity);
+        app.world().resource::<PhysicsWorld>().bodies[handle].colliders()[0]
+    }
+
+    /// The rapier translation of `entity`'s body.
+    fn rapier_translation(app: &App, entity: regia_ecs::prelude::Entity) -> rapier3d::math::Vector {
+        let handle = handle_of(app, entity);
+        app.world().resource::<PhysicsWorld>().bodies[handle].translation()
+    }
+
+    fn rapier_sleeping(app: &App, entity: regia_ecs::prelude::Entity) -> bool {
+        let handle = handle_of(app, entity);
+        app.world().resource::<PhysicsWorld>().bodies[handle].is_sleeping()
+    }
+
+    /// Steps until `entity`'s rapier body sleeps, at most 20 simulated seconds.
+    fn settle(app: &mut App, entity: regia_ecs::prelude::Entity) {
+        for _ in 0..1200 {
+            run(app, 1);
+            if rapier_sleeping(app, entity) {
+                return;
+            }
+        }
+    }
+
+    /// Spawns a static floor and a dynamic box resting on it at `x`; returns `(floor, box)`.
+    fn floor_and_box_pair(app: &mut App, x: f32) -> (regia_ecs::prelude::Entity, regia_ecs::prelude::Entity) {
+        let floor = app
+            .world_mut()
+            .spawn((at(0.0, -0.5, 0.0), RigidBody::static_body(), solid(slab())))
+            .id();
+        let body = app
+            .world_mut()
+            .spawn((at(x, 0.6, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        (floor, body)
+    }
+
+    /// A rollback restores a body that is asleep both in the snapshot and before the restore, but
+    /// at another pose: the restore's write-back must still move the rapier body to the restored
+    /// pose. A write-back that skips every body asleep in both worlds leaves it at the pre-restore
+    /// pose (a hidden teleport the facade never sees).
+    #[test]
+    fn a_restore_moves_a_body_asleep_in_both_worlds() {
+        let mut app = app();
+        let (_, body) = floor_and_box_pair(&mut app, 0.0);
+        settle(&mut app, body);
+        assert!(
+            rapier_sleeping(&app, body),
+            "precondition: the box sleeps before the snapshot"
+        );
+        let saved_at = rapier_translation(&app, body);
+        let snapshot = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .save_backend_state()
+            .expect("phys_v2 saves its state");
+        let handle = handle_of(&app, body);
+        app.world_mut().resource_mut::<PhysicsWorld>().bodies[handle]
+            .set_linvel(rapier3d::math::Vector::new(6.0, 0.0, 0.0), true);
+        // Two steps first, so the body is awake in both worlds before settling again.
+        run(&mut app, 2);
+        settle(&mut app, body);
+        let moved_to = rapier_translation(&app, body);
+        assert!(
+            rapier_sleeping(&app, body) && (moved_to.x - saved_at.x).abs() > 1.0,
+            "precondition: the box slides away and sleeps again (at {moved_to:?})"
+        );
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .restore_backend_state(&snapshot)
+            .expect("phys_v2 restores its state");
+        let restored = rapier_translation(&app, body);
+        assert!(
+            (restored - saved_at).length() < 1e-4,
+            "the restore left the rapier body at {restored:?}, not the restored pose {saved_at:?}"
+        );
+    }
+
+    /// A position-based kinematic body moved once and then left alone must stay where it was put.
+    /// The core keeps a kinematic body's last velocity until told otherwise, so the per-step "no
+    /// new target: stand still" write must reach the core even when the facade wrote nothing new.
+    #[test]
+    fn a_kinematic_body_stops_when_its_target_stops() {
+        let mut app = app();
+        let mover = app
+            .world_mut()
+            .spawn((at(0.0, 1.0, 0.0), RigidBody::kinematic(), solid(boxed(0.5))))
+            .id();
+        run(&mut app, 10);
+        app.world_mut()
+            .get_mut::<Transform>(mover)
+            .expect("transform")
+            .translation
+            .x = 1.0;
+        run(&mut app, 60);
+        let at_rest = rapier_translation(&app, mover);
+        assert!(
+            (at_rest.x - 1.0).abs() < 1e-3 && (at_rest.y - 1.0).abs() < 1e-3,
+            "a kinematic body kept moving after its target stopped: {at_rest:?}"
+        );
+    }
+
+    /// A collider disabled in place (`Collider::set_enabled`, as a trailer stand does) keeps its
+    /// handle: the core body must still drop it. The box resting on a disabled floor falls.
+    #[test]
+    fn an_in_place_collider_disable_reaches_the_core() {
+        let mut app = app();
+        let (floor, body) = floor_and_box_pair(&mut app, 0.0);
+        run(&mut app, 120);
+        let floor_collider = collider_of(&app, floor);
+        let handle = handle_of(&app, body);
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            physics.colliders[floor_collider].set_enabled(false);
+            physics.bodies[handle].wake_up(true);
+        }
+        run(&mut app, 60);
+        let y = rapier_translation(&app, body).y;
+        assert!(
+            y < -1.0,
+            "the box still rests on a floor collider disabled in place (y = {y})"
+        );
+    }
+
+    /// A collider reshaped in place (`Collider::set_shape`, as a vehicle or aircraft config
+    /// change does) keeps its handle: the core body must take the new geometry. The box resting
+    /// near the floor's edge falls once the floor shrinks under it.
+    #[test]
+    fn an_in_place_shape_edit_reaches_the_core() {
+        let mut app = app();
+        let (floor, body) = floor_and_box_pair(&mut app, 5.0);
+        run(&mut app, 120);
+        let floor_collider = collider_of(&app, floor);
+        let handle = handle_of(&app, body);
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            physics.colliders[floor_collider]
+                .set_shape(rapier3d::geometry::SharedShape::cuboid(1.0, 0.5, 1.0));
+            physics.bodies[handle].wake_up(true);
+        }
+        run(&mut app, 60);
+        let y = rapier_translation(&app, body).y;
+        assert!(
+            y < -1.0,
+            "the box still rests on the floor's old shape after an in-place reshape (y = {y})"
+        );
+    }
+
+    /// The core friction of `entity`'s mirrored body, read straight out of the core world so a
+    /// test can see whether an in-place collider edit reached it.
+    fn core_friction(app: &App, entity: Entity) -> f32 {
+        let physics = app.world().resource::<PhysicsWorld>();
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(entity)
+            .expect("body handle")
+            .to_handle();
+        let key = handle.into_raw_parts();
+        let v2 = physics.backend.v2.read();
+        let mirror = super::body_get(&v2.bodies, key).expect("mirror");
+        v2.world.body_material(mirror.id).friction
+    }
+
+    /// A collider edited in place (its material, without a rebuild) must re-mirror its body: the
+    /// edit records the parent body, and the signature folds in the collider material, so the
+    /// core body is rebuilt with the new friction.
+    #[test]
+    fn a_collider_edited_in_place_reaches_the_core() {
+        let mut app = app();
+        let body = floor_and_box(&mut app, 0.0);
+        run(&mut app, 120);
+        let collider = app
+            .world()
+            .get::<ColliderHandle>(body)
+            .expect("collider handle")
+            .to_handle();
+        let before = core_friction(&app, body);
+        // An in-place collider edit (no rebuild), straight on the rapier collider.
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .colliders
+            .get_mut(collider)
+            .expect("collider")
+            .set_friction(2.0);
+        run(&mut app, 1);
+        let after = core_friction(&app, body);
+        assert_ne!(
+            after, before,
+            "an in-place collider friction edit did not reach the core"
+        );
+    }
+
+    /// Whether `entity`'s mirrored core body is awake (read straight out of the core world, so a
+    /// test can compare the core and rapier sleep states).
+    fn core_is_awake(app: &App, entity: Entity) -> bool {
+        let physics = app.world().resource::<PhysicsWorld>();
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(entity)
+            .expect("body handle")
+            .to_handle();
+        let key = handle.into_raw_parts();
+        let v2 = physics.backend.v2.read();
+        let mirror = super::body_get(&v2.bodies, key).expect("mirror");
+        v2.world.is_awake(mirror.id)
+    }
+
+    /// A body woken inside a sleeping island (two stacked boxes, settled asleep together) must be
+    /// written back awake once the core wakes it: the write-back skip treats a body asleep in both
+    /// worlds as unchanged, so when only the core side wakes (the top box losing its support), the
+    /// write-back must not leave the core and rapier sleep states divergent.
+    #[test]
+    fn a_woken_body_in_a_sleeping_island_is_written_back() {
+        let mut app = app();
+        app.world_mut()
+            .spawn((at(0.0, -0.5, 0.0), RigidBody::static_body(), solid(boxed(20.0))));
+        let bottom = app
+            .world_mut()
+            .spawn((at(0.0, 0.6, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        let top = app
+            .world_mut()
+            .spawn((at(0.0, 1.7, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        run(&mut app, 600);
+        let rapier_sleeping = |app: &App, entity: Entity| {
+            let handle = app
+                .world()
+                .get::<RigidBodyHandle>(entity)
+                .expect("body handle")
+                .to_handle();
+            app.world()
+                .resource::<PhysicsWorld>()
+                .bodies
+                .get(handle)
+                .expect("rapier body")
+                .is_sleeping()
+        };
+        assert!(
+            rapier_sleeping(&app, bottom) && rapier_sleeping(&app, top),
+            "the stacked boxes did not settle asleep"
+        );
+        // Wake the bottom box; it slides out from under the top, whose core body then falls.
+        let bottom_handle = app
+            .world()
+            .get::<RigidBodyHandle>(bottom)
+            .expect("body handle")
+            .to_handle();
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .bodies
+            .get_mut(bottom_handle)
+            .expect("rapier body")
+            .set_linvel(rapier3d::math::Vector::new(4.0, 0.0, 0.0), true);
+        run(&mut app, 5);
+        // The write-back skip must never leave the top box's core and rapier sleep states
+        // divergent: once the core wakes it, rapier must be written awake too.
+        assert_eq!(
+            core_is_awake(&app, top),
+            !rapier_sleeping(&app, top),
+            "a body woken in a sleeping island was not written back awake"
+        );
+        assert_eq!(
+            core_is_awake(&app, bottom),
+            !rapier_sleeping(&app, bottom),
+            "the woken box's core and rapier sleep states diverged"
+        );
+    }
+
+    /// The debug full-scan exactness backstop must fire when a body changes through a path the
+    /// change logs do not record (here the step's own untracked access), proving it would catch
+    /// a mutable path that stopped recording.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_debug_full_scan_assert_fires_when_a_path_is_removed() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut app = app();
+        let body = floor_and_box(&mut app, 0.0);
+        run(&mut app, 120);
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .backend
+            .v2
+            .write()
+            .verify_dirty_set = true;
+        let handle = app
+            .world()
+            .get::<RigidBodyHandle>(body)
+            .expect("body handle")
+            .to_handle();
+        // An edit outside the change logs: the next step's full-scan verify must panic.
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .bodies
+            .untracked_mut()
+            .get_mut(handle)
+            .expect("rapier body")
+            .set_linvel(rapier3d::math::Vector::new(6.0, 0.0, 0.0), true);
+        let result = catch_unwind(AssertUnwindSafe(|| run(&mut app, 1)));
+        assert!(
+            result.is_err(),
+            "the full-scan verify did not fire for a body edited outside the dirty set"
+        );
+    }
+
+    /// The core dominance group of `entity`'s mirrored body.
+    fn core_dominance(app: &App, entity: Entity) -> i8 {
+        let physics = app.world().resource::<PhysicsWorld>();
+        let key = handle_of(app, entity).into_raw_parts();
+        let v2 = physics.backend.v2.read();
+        let mirror = super::body_get(&v2.bodies, key).expect("mirror");
+        v2.world.dominance(mirror.id)
+    }
+
+    /// A dominance group set straight on a settled rapier body (no other change) must reach the
+    /// core: dominance is written per body but is part of no signature or mass input, so only the
+    /// written-state fingerprint can see it.
+    #[test]
+    fn a_dominance_edit_on_an_untouched_body_reaches_the_core() {
+        let mut app = app();
+        let body = floor_and_box(&mut app, 0.0);
+        run(&mut app, 120);
+        assert_eq!(core_dominance(&app, body), 0, "precondition: default dominance");
+        let handle = handle_of(&app, body);
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .bodies
+            .get_mut(handle)
+            .expect("rapier body")
+            .set_dominance_group(5);
+        run(&mut app, 1);
+        assert_eq!(
+            core_dominance(&app, body),
+            5,
+            "a dominance edit on an otherwise untouched body did not reach the core"
+        );
+    }
+
+    /// Ordered facade mutations (`set_body_velocity` vs `apply_body_impulse`) apply in exact
+    /// submission order both for immediate reads and after stepping.
+    #[test]
+    fn ordered_facade_mutations_velocity_and_impulse_depend_on_submission_order() {
+        use crate::backend::BodyOps;
+        use crate::components::Mass;
+
+        let mut app = app();
+        app.insert_resource(crate::PhysicsSettings {
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        });
+        let a = app
+            .world_mut()
+            .spawn((
+                at(0.0, 4.0, 0.0),
+                RigidBody::dynamic(),
+                Mass::Explicit {
+                    mass: 2.0,
+                    center_of_mass: Vec3::ZERO,
+                    principal_inertia: Vec3::ONE,
+                },
+                solid(boxed(0.5)),
+            ))
+            .id();
+        let b = app
+            .world_mut()
+            .spawn((
+                at(4.0, 4.0, 0.0),
+                RigidBody::dynamic(),
+                Mass::Explicit {
+                    mass: 2.0,
+                    center_of_mass: Vec3::ZERO,
+                    principal_inertia: Vec3::ONE,
+                },
+                solid(boxed(0.5)),
+            ))
+            .id();
+        run(&mut app, 1);
+        let ha = RigidBodyHandle::from_rapier(handle_of(&app, a));
+        let hb = RigidBodyHandle::from_rapier(handle_of(&app, b));
+        let mass_a = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .body_mass_info(a)
+            .expect("mass a")
+            .mass;
+        let mass_b = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .body_mass_info(b)
+            .expect("mass b")
+            .mass;
+        assert!((mass_a - mass_b).abs() < 1e-5 && mass_a > 0.0);
+
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            // A: velocity(4) then impulse(2) -> 4 + 2/m
+            physics.set_body_velocity(ha, Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO);
+            assert_eq!(
+                physics.apply_body_impulse(ha, Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO),
+                crate::backend::ImpulseOutcome::Applied
+            );
+            // B: impulse(2) then velocity(4) -> 4
+            assert_eq!(
+                physics.apply_body_impulse(hb, Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO),
+                crate::backend::ImpulseOutcome::Applied
+            );
+            physics.set_body_velocity(hb, Vec3::new(4.0, 0.0, 0.0), Vec3::ZERO);
+
+            let immediate_a = physics.body_state(ha).expect("state a").linear.x;
+            let immediate_b = physics.body_state(hb).expect("state b").linear.x;
+            assert!(
+                (immediate_a - (4.0 + 2.0 / mass_a)).abs() < 1e-4,
+                "immediate A velocity expected {}, got {immediate_a}",
+                4.0 + 2.0 / mass_a
+            );
+            assert!(
+                (immediate_b - 4.0).abs() < 1e-4,
+                "immediate B velocity expected 4.0, got {immediate_b}"
+            );
+        }
+
+        run(&mut app, 1);
+        let physics = app.world().resource::<PhysicsWorld>();
+        let post_a = physics.body_state(ha).expect("post a").linear.x;
+        let post_b = physics.body_state(hb).expect("post b").linear.x;
+        assert!(
+            (post_a - (4.0 + 2.0 / mass_a)).abs() < 1e-3,
+            "post-step A velocity expected {}, got {post_a}",
+            4.0 + 2.0 / mass_a
+        );
+        assert!(
+            (post_b - 4.0).abs() < 1e-3,
+            "post-step B velocity expected 4.0, got {post_b}"
+        );
+        assert!(
+            post_a > post_b + 0.1,
+            "submission order must produce distinct outcomes"
+        );
+    }
+
+    /// Same-step remove and reuse of a handle slot (same index, new generation) does not leak
+    /// queued velocity or stale core bindings onto the newly created body.
+    #[test]
+    fn ordered_facade_mutations_same_step_remove_and_reuse_preserves_generation_order() {
+        use crate::backend::{BodyDesc, BodyOps, ShapeOps};
+
+        let mut app = app();
+        app.insert_resource(crate::PhysicsSettings {
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        });
+        let first = app
+            .world_mut()
+            .spawn((at(0.0, 2.0, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        run(&mut app, 2);
+        let old_handle = handle_of(&app, first);
+        let old_id = RigidBodyHandle::from_rapier(old_handle);
+
+        let placeholder = app.world_mut().spawn_empty().id();
+        let new_id = {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            physics.set_body_velocity(old_id, Vec3::new(25.0, 0.0, 0.0), Vec3::ZERO);
+            physics.remove_body_id(old_id);
+            let (new_id, _) = physics.insert_body(
+                placeholder,
+                BodyDesc::Full {
+                    body: &RigidBody::dynamic(),
+                    mass: None,
+                },
+                (Vec3::new(5.0, 2.0, 0.0), regia_core::math::Quat::IDENTITY),
+            );
+            physics
+                .insert_shape_collider(placeholder, new_id, &boxed(0.5))
+                .expect("collider");
+            new_id
+        };
+        assert_eq!(
+            new_id.to_handle().into_raw_parts().0,
+            old_handle.into_raw_parts().0,
+            "rapier reuses freed slot index"
+        );
+        assert_ne!(
+            new_id.to_handle().into_raw_parts().1,
+            old_handle.into_raw_parts().1,
+            "reused slot carries a new generation"
+        );
+
+        run(&mut app, 2);
+        let physics = app.world().resource::<PhysicsWorld>();
+        assert!(physics.body_state(old_id).is_none(), "removed generation is dead");
+        let new_state = physics.body_state(new_id).expect("new generation is live");
+        assert!(
+            new_state.linear.length() < 1e-4,
+            "removed body's queued velocity leaked into reused generation: {:?}",
+            new_state.linear
+        );
+        assert!(
+            (new_state.translation - Vec3::new(5.0, 2.0, 0.0)).length() < 1e-3,
+            "reused generation should stay at its spawn pose: {:?}",
+            new_state.translation
+        );
+    }
+
+    /// Interleaving raw compatibility writes (`bodies.get_mut`) and facade mutations (`BodyOps`)
+    /// in both orders produces exact submission-order results.
+    #[test]
+    fn ordered_facade_mutations_interleave_raw_and_facade_edits_in_both_orders() {
+        use crate::backend::BodyOps;
+
+        let mut app = app();
+        app.insert_resource(crate::PhysicsSettings {
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        });
+        let raw_then_facade = app
+            .world_mut()
+            .spawn((at(0.0, 4.0, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        let facade_then_raw = app
+            .world_mut()
+            .spawn((at(4.0, 4.0, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        let facade_then_raw_grav = app
+            .world_mut()
+            .spawn((at(8.0, 4.0, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        run(&mut app, 1);
+
+        let h1 = handle_of(&app, raw_then_facade);
+        let h2 = handle_of(&app, facade_then_raw);
+        let h3 = handle_of(&app, facade_then_raw_grav);
+        let m1 = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .body_mass_info(raw_then_facade)
+            .expect("m1")
+            .mass;
+
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            // 1. Raw set_linvel(5) then facade apply_body_impulse(3) -> 5 + 3/m1
+            physics
+                .bodies
+                .get_mut(h1)
+                .expect("b1")
+                .set_linvel(rapier3d::math::Vector::new(5.0, 0.0, 0.0), true);
+            assert_eq!(
+                physics.apply_body_impulse(
+                    RigidBodyHandle::from_rapier(h1),
+                    Vec3::new(3.0, 0.0, 0.0),
+                    Vec3::ZERO
+                ),
+                crate::backend::ImpulseOutcome::Applied
+            );
+
+            // 2. Facade apply_body_impulse(3) then raw set_linvel(5) -> 5
+            assert_eq!(
+                physics.apply_body_impulse(
+                    RigidBodyHandle::from_rapier(h2),
+                    Vec3::new(3.0, 0.0, 0.0),
+                    Vec3::ZERO
+                ),
+                crate::backend::ImpulseOutcome::Applied
+            );
+            physics
+                .bodies
+                .get_mut(h2)
+                .expect("b2")
+                .set_linvel(rapier3d::math::Vector::new(5.0, 0.0, 0.0), true);
+
+            // 3. Facade set_body_velocity(2) then raw set_gravity_scale(0.5) -> vel stays 2, grav = 0.5
+            physics.set_body_velocity(
+                RigidBodyHandle::from_rapier(h3),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::ZERO,
+            );
+            physics
+                .bodies
+                .get_mut(h3)
+                .expect("b3")
+                .set_gravity_scale(0.5, true);
+        }
+
+        run(&mut app, 1);
+        let physics = app.world().resource::<PhysicsWorld>();
+        let v1 = physics
+            .body_state(RigidBodyHandle::from_rapier(h1))
+            .expect("s1")
+            .linear
+            .x;
+        let v2 = physics
+            .body_state(RigidBodyHandle::from_rapier(h2))
+            .expect("s2")
+            .linear
+            .x;
+        let v3 = physics
+            .body_state(RigidBodyHandle::from_rapier(h3))
+            .expect("s3")
+            .linear
+            .x;
+        assert!(
+            (v1 - (5.0 + 3.0 / m1)).abs() < 1e-3,
+            "raw->facade expected {}, got {v1}",
+            5.0 + 3.0 / m1
+        );
+        assert!((v2 - 5.0).abs() < 1e-3, "facade->raw expected 5.0, got {v2}");
+        assert!(
+            (v3 - 2.0).abs() < 1e-3,
+            "facade vel preserved across raw gravity edit: {v3}"
+        );
+    }
+
+    /// Ordinary ECS stepping, `WorldQueries`, `stats()`, `state_digest()`, `body_mass_info()`,
+    /// and `contact_pairs_with()` never materialize rapier compatibility views (`bodies`,
+    /// `colliders`, `islands`, `broad_phase`); explicit raw access materializes on demand and
+    /// matches ECS `Transform` bit-for-bit.
+    #[test]
+    fn ordinary_ecs_step_queries_stats_and_digest_never_materialize_compat_views() {
+        use crate::backend::QueryOps;
+
+        let mut app = app();
+        let body = floor_and_box(&mut app, 0.0);
+        // Also add a sensor so the core query index is exercised by sensor overlaps too.
+        app.world_mut().spawn((
+            at(0.0, 0.5, 0.0),
+            RigidBody::static_body(),
+            Collider {
+                shape: boxed(1.0),
+                sensor: true,
+                active_events: crate::ActiveEvents {
+                    collision: true,
+                    contact_force: false,
+                },
+                ..Default::default()
+            },
+        ));
+        run(&mut app, 60);
+
+        let handle = handle_of(&app, body);
+        let collider = app
+            .world()
+            .get::<ColliderHandle>(body)
+            .expect("collider handle")
+            .to_handle();
+        let ecs_pos = app.world().get::<Transform>(body).expect("transform").translation;
+
+        let physics = app.world().resource::<PhysicsWorld>();
+        let stats = physics.stats();
+        assert_eq!(stats.bodies, 3);
+        let digest_before = physics.state_digest();
+        assert_ne!(digest_before, 0);
+        assert!(physics.body_mass_info(body).is_some());
+
+        let scope = crate::backend::QueryScope {
+            layers: None,
+            from_layer: None,
+            layer_mask: Some(u32::MAX),
+            exclude_sensors: true,
+            complex: false,
+            allow: &|_| true,
+        };
+        let ray = physics.ray_closest(&scope, Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0);
+        assert_eq!(ray.map(|h| h.entity), Some(body));
+        let overlaps = physics.overlap_box(&scope, Vec3::splat(-2.0), Vec3::splat(4.0));
+        assert!(overlaps.iter().any(|&(_, e)| e == body));
+        assert!(
+            physics
+                .closest_point(&scope, Vec3::new(0.0, 10.0, 0.0), 20.0)
+                .is_some()
+        );
+        let _contacts: usize = physics.contact_pairs_with(collider).count();
+
+        assert_eq!(
+            physics.bodies.compat_materializations(),
+            0,
+            "bodies compat materialized"
+        );
+        assert_eq!(
+            physics.colliders.compat_materializations(),
+            0,
+            "colliders compat materialized"
+        );
+        assert_eq!(
+            physics.islands.compat_materializations(),
+            0,
+            "islands compat materialized"
+        );
+        assert_eq!(
+            physics.broad_phase.compat_materializations(),
+            0,
+            "broad_phase compat materialized"
+        );
+
+        // Explicit raw read materializes bodies on demand and agrees with ECS Transform bit-for-bit.
+        let raw_pos = crate::convert::from_rapier_vec3(physics.bodies.get(handle).expect("rb").translation());
+        assert_eq!(physics.bodies.compat_materializations(), 1);
+        assert_eq!(
+            raw_pos.to_array().map(f32::to_bits),
+            ecs_pos.to_array().map(f32::to_bits)
+        );
+        assert_eq!(physics.state_digest(), digest_before);
+    }
+
+    /// `PhysicsWorld::islands` reports core sleep and wake state deterministically in handle order
+    /// without running rapier's solver.
+    #[test]
+    fn raw_islands_active_bodies_tracks_core_sleep_and_wake_deterministically() {
+        use crate::backend::BodyOps;
+
+        let mut app = app();
+        app.world_mut()
+            .spawn((at(0.0, -0.5, 0.0), RigidBody::static_body(), solid(slab())));
+        let mut boxes = Vec::new();
+        for i in 0..4 {
+            let e = app
+                .world_mut()
+                .spawn((
+                    at(i as f32 * 2.0, 0.6, 0.0),
+                    RigidBody::dynamic(),
+                    solid(boxed(0.5)),
+                ))
+                .id();
+            boxes.push(e);
+        }
+        run(&mut app, 600);
+        {
+            let physics = app.world().resource::<PhysicsWorld>();
+            assert_eq!(physics.islands.num_active_bodies(), 0, "settled boxes must sleep");
+            assert_eq!(physics.islands.active_bodies().count(), 0);
+        }
+
+        // Wake boxes in reverse order; islands.active_bodies() must report all 4 in ascending
+        // handle order.
+        let handles: Vec<_> = boxes.iter().map(|&e| handle_of(&app, e)).collect();
+        let mut expected: Vec<(u32, u32)> = handles.iter().map(|h| h.into_raw_parts()).collect();
+        expected.sort_unstable();
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            for &raw in handles.iter().rev() {
+                let h = RigidBodyHandle::from_rapier(raw);
+                assert_eq!(
+                    physics.apply_body_impulse(h, Vec3::new(3.0, 0.0, 0.0), Vec3::ZERO),
+                    crate::backend::ImpulseOutcome::Applied
+                );
+            }
+        }
+        run(&mut app, 1);
+        let physics = app.world().resource::<PhysicsWorld>();
+        let active: Vec<(u32, u32)> = physics
+            .islands
+            .active_bodies()
+            .map(|h| h.into_raw_parts())
+            .collect();
+        assert_eq!(physics.islands.num_active_bodies(), boxes.len());
+        assert_eq!(active, expected);
+    }
+
+    /// A parentless static collider inserted straight into `PhysicsWorld::colliders` (as
+    /// `add_static_box` and `VehicleSimWorld` do) must mirror into the core, support a falling
+    /// dynamic body, report active contact pairs, and update when disabled (ADR-15671).
+    #[test]
+    fn a_parentless_collider_supports_bodies_reports_contact_and_tracks_edits() {
+        let mut app = app();
+        let floor = app.world_mut().resource_mut::<PhysicsWorld>().colliders.insert(
+            rapier3d::geometry::ColliderBuilder::cuboid(10.0, 0.5, 10.0)
+                .translation(rapier3d::math::Vector::new(0.0, -0.5, 0.0)),
+        );
+        let box_entity = app
+            .world_mut()
+            .spawn((at(0.0, 0.6, 0.0), RigidBody::dynamic(), solid(boxed(0.5))))
+            .id();
+        run(&mut app, 120);
+        let y_resting = rapier_translation(&app, box_entity).y;
+        assert!(
+            (y_resting - 0.5).abs() < 0.05,
+            "box did not rest on the parentless floor (y = {y_resting})"
+        );
+        let box_collider = collider_of(&app, box_entity);
+        let touching = app
+            .world()
+            .resource::<PhysicsWorld>()
+            .contact_pairs_with(box_collider)
+            .any(|pair| pair.active && pair.other(box_collider) == floor);
+        assert!(
+            touching,
+            "active contact with the parentless floor was not reported"
+        );
+        // Disable the parentless floor in place and wake the box: it must fall.
+        let box_body = handle_of(&app, box_entity);
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            physics.colliders[floor].set_enabled(false);
+            physics.bodies[box_body].wake_up(true);
+        }
+        run(&mut app, 60);
+        let y_fallen = rapier_translation(&app, box_entity).y;
+        assert!(
+            y_fallen < -1.0,
+            "box still rested on a disabled parentless collider (y = {y_fallen})"
+        );
+    }
+
+    #[test]
+    fn raw_impulse_survives_facade_collider_removal_and_compat_read() {
+        let mut app = app();
+        let (floor_entity, box_entity) = floor_and_box_pair(&mut app, 0.0);
+        // Settle once so both bodies are committed in the core world.
+        run(&mut app, 2);
+        let box_body = handle_of(&app, box_entity);
+        let floor_collider = collider_of(&app, floor_entity);
+        let x_before = rapier_translation(&app, box_entity).x;
+        {
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            let mass = physics.bodies.get(box_body).expect("box body").mass();
+            if let Some(rb) = physics.bodies.get_mut(box_body) {
+                rb.apply_impulse(rapier3d::math::Vector::new(mass * 12.0, 0.0, 0.0), true);
+            }
+            // Mirrors `DestructionPhysics::sync` removing an intact collider after
+            // `apply_explosions` queued raw impulses on debris bodies.
+            physics.remove_collider(floor_collider);
+            let vx_after_read = physics.bodies.get(box_body).expect("box body").linvel().x;
+            assert!(
+                vx_after_read > 10.0,
+                "compat materialization clobbered pending raw impulse: vx={vx_after_read}"
+            );
+        }
+        run(&mut app, 5);
+        let x_after = rapier_translation(&app, box_entity).x;
+        assert!(
+            x_after > x_before + 0.5,
+            "raw impulse did not reach core step: x_before={x_before}, x_after={x_after}"
+        );
+    }
 }

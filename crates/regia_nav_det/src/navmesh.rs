@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/navmesh.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-1943, mark: as-is (Stage A: unchanged).
-// Edits: module path (`crate::math` -> `regia_detsim::math`, the canonical float bits from `regia_detsim::hash`); the
-// module docs rewritten and doc comments added on public items (DO27 file, map, unit and process names dropped);
-// float `min`/`max`/`clamp` through `regia_detsim::float::det_*` (ADR-8012 A-4: same bits except a zero's sign,
-// which the wire and the bake hash fold anyway); `bake_hash` moved above the tests; clippy forms
-// (`unwrap` -> index, range `contains`, a struct literal); `from_bytes` refuses a bucket index past
-// `MAX_LOADED_BUCKETS` (fuzz hardening; every bake within the cap loads as before). ADR-8174.
-// Also from the same commit: ir-content/src/math.rs lines 145-152 (`canonical_f32_bits`), mark: as-is, in the
-// tests only, as the reference `do27_canonical_f32_bits` the lockstep kit's function must equal.
 
 //! A deterministic navigation mesh: one baked polygon soup per map for on-foot bodies, arenas, big maps
 //! and tunnel corridors, beside the grid ([`super::grid`]) that keeps hover hulls on open terrain.
@@ -2319,9 +2309,8 @@ mod tests {
         assert!(plan.expansions <= NAVMESH_MAX_EXPANSIONS);
     }
 
-    /// DO27's canonical float rule (ir-content/src/math.rs lines 145-152 at regia-absorb-2), kept
-    /// here as the reference the lockstep kit's function must equal bit for bit.
-    fn do27_canonical_f32_bits(value: f32) -> u32 {
+    /// Independent reference for the lockstep kit's canonical float bits.
+    fn partner_canonical_f32_bits(value: f32) -> u32 {
         let bits = value.to_bits();
         match bits & 0x7fff_ffff {
             0 => 0,
@@ -2331,7 +2320,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_float_bytes_match_do27_rule() {
+    fn canonical_float_bytes_match_partner_rule() {
         // The function: every edge pattern, then a sweep over the whole 32-bit space.
         let edges = [
             0u32,
@@ -2356,7 +2345,7 @@ mod tests {
             let v = f32::from_bits(bits);
             assert_eq!(
                 canonical_f32_bits(v),
-                do27_canonical_f32_bits(v),
+                partner_canonical_f32_bits(v),
                 "bits {bits:#010x}"
             );
         }

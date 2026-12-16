@@ -190,7 +190,7 @@ budget (`renderer.budget` for your layout) says which applies.
   they stay 0.
 - `renderer.pyramid` counts the rebuilds of the terrain heightfield's max pyramid the probe rays
   march (ADR-7659). `full_texels` is the whole pyramid (every level) for the current map. A runtime
-  height edit (`terrain.patch_heights`, DO27 contract § 7.4) re-reduces only the texels its changed
+  height edit (`terrain.patch_heights`, partner contract § 7.4) re-reduces only the texels its changed
   samples reach (`regional_rebuilds`); the first build, a new map, holes, a host's
   `update_heights` or a frame the probes skipped rebuild everything (`full_rebuilds`).
   `texels_reduced` sums both kinds, `last_texels` is the last rebuild's. A crater costs well under

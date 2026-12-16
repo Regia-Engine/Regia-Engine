@@ -92,8 +92,9 @@ signing or notarization yet (see `docs/releases/v0.8.0.md` lines 466-467 for the
 Locked cursor grab falls back to confined on Windows and X11. Confined falls back to locked on
 macOS. [Input](../user-guide/input.md).
 
-Spec 11: only the primary window becomes an OS window today. Additional views are not extra
-operating-system windows. [The editor](../user-guide/editor.md).
+Spec 11: a second `Window` entity becomes its own OS window on desktop (ADR-14074), but input,
+focus loss and `pause_on_focus_loss` treat the game as one window, and input in the second window
+drives the primary window's UI. [Window and virtual file system](../agents/window-and-vfs.md#extra-windows).
 
 ## Networking that is only partly proven
 
@@ -138,12 +139,13 @@ has no lobby backend.
 ## Other partial features
 
 Voxel terrain is partial. Dual contouring and volume-mesh layers work when the host supplies a
-field. `regia_voxel_core`, the operation log, and `.voxfield` are not in this version (spec 122).
-A canonical Volume layer does not load a `.voxfield` file; that reader is parked until the
-voxel-core sign-off (ADR-13978). A render-only Volume layer already passes `sdf` to `read_file`;
+field. `regia_voxel_core` holds the integer field, its fixed-point ops, the operation log and its
+replay (spec 122 V-01); the integer queries, `.voxfield` and runtime edits on a map are not in this
+version. A canonical Volume layer does not load a `.voxfield` file; that reader is parked until
+`voxel-field` v1 is registered (ADR-13978). A render-only Volume layer already passes `sdf` to `read_file`;
 a missing path is `input_missing`. The shipping contract for a canonical layer is the
-host-supplied field. This park is the reader only. It is not the O-VOXEL park. V-01 through V-08
-still wait on spec 122 § 18.
+host-supplied field. This park is the reader only. It is not the O-VOXEL park, which a partner game's
+signature of spec 122 § 18 resolved: V-01 is built, V-02 through V-08 are not.
 [Volume meshes](../user-guide/volume-mesh.md).
 
 Outline-shaped lakes are not built. Swell does not refract over the bed and does not run up the

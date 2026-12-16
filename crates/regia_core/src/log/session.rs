@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-log/src/lib.rs and ir-log/src/session.rs, commit d6ed37677), ADR-8012.
-// Adapted from DO27 ir-log/src/lib.rs:1252-1277,1532-1558 and session.rs:1-247,
-// d6ed37677 (regia-absorb-1). Class P3 (see docs/provenance.md). Regia adaptations: per-peer ownership,
-// fallible IO, OS locks, configurable
-// bounds and atomic recovery publication; no uploader or game-specific heuristics.
-// Async writer (ADR-8493): original bounded queue. The synchronous path is unchanged.
 //! Opt-in peer logs, diffable checkpoints, and evidence of an unfinished previous session.
 //!
 //! The caller supplies a sortable, unique session name and a peer id. Hold the [`PeerLog`]

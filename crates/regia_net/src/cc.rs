@@ -50,7 +50,7 @@ pub const LOSS_CUT: f64 = 0.10;
 /// (item 4).
 pub const BREAKER_LOSS: f64 = 0.5;
 /// After a loss-driven cut the rate climbs back to its pre-cut value within this long once the loss
-/// clears (item 5, DO27 rule A4: never slower than the cut).
+/// clears (item 5, partner rule A4: never slower than the cut).
 pub const LOSS_RECOVERY_MS: u64 = 2_000;
 /// The smallest target the controller ever sets, bytes per second (two 1200-byte packets per
 /// 600 ms): the essential class keeps its own floor on top.
@@ -1796,7 +1796,7 @@ impl RateController {
             // recovery owes it back only as far as BOTTLENECK_HEADROOM of the rate the path
             // delivered at the episode's first congestion cut. There, RECOVERY_CLEAN_ROUNDS rounds
             // sent at that rate with no queue show the path has room again (the loss was
-            // transient, DO27 A4): the rest is owed at once. A queue there ends the recovery at
+            // transient, a partner game A4): the rest is owed at once. A queue there ends the recovery at
             // the headroom. Loss without a queue recovers in full, as before (ADR-8534).
             let owed = cut.path_rate.map_or(cut.pre_cut, |r| {
                 cut.pre_cut.min((BOTTLENECK_HEADROOM * r).max(from))
@@ -3337,7 +3337,7 @@ mod tests {
         }
     }
 
-    /// Spec 120 § 4.2 item 5 (DO27 test A4): 10 % congestive loss for 10 s takes a saturating
+    /// Spec 120 § 4.2 item 5 (partner test A4): 10 % congestive loss for 10 s takes a saturating
     /// sender to the floor within 3 s; once it clears, the rate is back within 5 s. Congestive
     /// loss comes with its evidence (item 3): here the full drop-tail buffer behind it, a queue
     /// standing 30 ms over the minimum round trip. The same loss without a queue that does not
@@ -5178,7 +5178,7 @@ mod tests {
         assert!(highest >= 0.9 * 32_000.0, "recovered to {highest:.0}");
     }
 
-    /// The same episode on a path that shows no queue once the loss clears (DO27 A4's transient
+    /// The same episode on a path that shows no queue once the loss clears (a partner game A4's transient
     /// loss): RECOVERY_CLEAN_ROUNDS rounds at the headroom with no queue owe the rest at once, and
     /// the sender is back at its 40 kB/s within the item's 5 s.
     #[test]

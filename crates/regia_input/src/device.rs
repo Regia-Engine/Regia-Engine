@@ -67,13 +67,19 @@ impl Borrow<str> for KeyCode {
 /// Keyboard state: which physical keys are held, and which went down or up this frame.
 ///
 /// Updated every frame in `PreUpdate` from `regia_platform::KeyboardInput` messages
-/// (see [`update_keyboard`]), using `physical_key` only. `logical_key` stays on the message
-/// and is not stored here. Auto-repeat events never re-trigger [`Keyboard::just_pressed`].
+/// (see [`update_keyboard`]). Key state uses `physical_key` only; `logical_key` is not stored
+/// per press, it only corrects the layout lookups. Auto-repeat events never re-trigger
+/// [`Keyboard::just_pressed`].
+///
+/// The keyboard also answers layout questions for prompts and the rebinding UI
+/// ([`Keyboard::physical_keys`], [`Keyboard::label_of`], [`Keyboard::layout_generation`];
+/// ADR-14602) from the active OS keymap, keys learned from presses, or a preset.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct Keyboard {
     pub(crate) held: HashSet<KeyCode>,
     pub(crate) just_pressed: HashSet<KeyCode>,
     pub(crate) just_released: HashSet<KeyCode>,
+    pub(crate) layout: crate::os_keymap::LayoutState,
 }
 
 impl Keyboard {
@@ -135,6 +141,9 @@ pub(crate) fn focus_change(focus: &mut MessageReader<regia_platform::WindowFocus
 /// A press marks the key held and just-pressed; auto-repeat presses keep it held without
 /// re-triggering just-pressed; a release unmarks it and marks it just-released. Per-frame sets are
 /// cleared at the start of the system, so after it runs they hold exactly this frame's events.
+///
+/// An unmodified, non-repeat press whose text disagrees with [`Keyboard::label_of`] for its key
+/// corrects the layout lookups and moves [`Keyboard::layout_generation`] (ADR-14602).
 #[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
 pub fn update_keyboard(
     mut keyboard: ResMut<Keyboard>,
@@ -152,6 +161,7 @@ pub fn update_keyboard(
     }
     for input in inputs.read() {
         last_used.keyboard();
+        crate::os_keymap::learn_from(&mut keyboard, input);
         let key = KeyCode::new(input.physical_key.as_str());
         match input.state {
             ButtonState::Pressed if input.repeat => {
@@ -336,22 +346,32 @@ impl Devices<'_> {
     }
 
     /// The largest analog value of `button` across the allowed pads (0 if none pressed). Trigger
-    /// buttons are analog, so a half-pull reports its magnitude. A press and release inside one
-    /// batch stores 0 as the value but keeps the press edge for the rest of the frame, which
-    /// counts as full actuation for every evaluation of the frame (see `InputSource::raw`).
+    /// buttons are analog, so a half-pull reports its magnitude. A batch that crossed the press
+    /// threshold and settled at or under it again (a press and release, or an analog trigger
+    /// pulled to 1.0 and eased back to 0.25) keeps the press edge for the rest of the frame,
+    /// which counts as full actuation for every evaluation of the frame (see
+    /// `InputSource::raw`); the settled value applies from the next frame.
     pub fn max_button_value(&self, button: regia_platform::GamepadButton) -> f32 {
         self.gamepads
             .pads()
             .filter(|(id, _)| self.pad.is_none_or(|pad| *id == pad))
             .map(|(_, pad)| {
                 let value = pad.button_value(button);
-                if value > 0.0 || !pad.just_pressed(button) {
-                    value
-                } else {
+                if pad.just_pressed(button) && value <= crate::gamepad::BUTTON_THRESHOLD {
                     1.0
+                } else {
+                    value
                 }
             })
             .fold(0.0, f32::max)
+    }
+
+    /// Whether `button` crossed the press threshold upwards this frame on any allowed pad.
+    pub(crate) fn button_just_pressed(&self, button: regia_platform::GamepadButton) -> bool {
+        self.gamepads
+            .pads()
+            .filter(|(id, _)| self.pad.is_none_or(|pad| *id == pad))
+            .any(|(_, pad)| pad.just_pressed(button))
     }
 
     /// The value of `axis` with the largest magnitude across the allowed pads that report it (0 if
@@ -368,6 +388,28 @@ impl Devices<'_> {
                     if value.abs() > best.abs() { value } else { best }
                 },
             )
+    }
+
+    /// The gyro rates `(yaw, pitch)` in rad/s in `space`, from the allowed pad turning fastest (zero
+    /// when no allowed pad has reported a gyro sample). `World` reads the yaw about gravity
+    /// ([`crate::PadGyro::world_yaw`]) and keeps the local pitch.
+    pub fn gyro(&self, space: crate::GyroSpace) -> regia_core::math::Vec2 {
+        use regia_core::math::Vec2;
+        self.gamepads
+            .pads()
+            .filter(|(id, _)| self.pad.is_none_or(|pad| *id == pad))
+            .filter_map(|(_, pad)| pad.gyro)
+            .map(|gyro| match space {
+                crate::GyroSpace::Local => Vec2::new(gyro.yaw, gyro.pitch),
+                crate::GyroSpace::World => Vec2::new(gyro.world_yaw(), gyro.pitch),
+            })
+            .fold(Vec2::ZERO, |best, value| {
+                if value.length_squared() > best.length_squared() {
+                    value
+                } else {
+                    best
+                }
+            })
     }
 }
 

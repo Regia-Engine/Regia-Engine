@@ -34,6 +34,12 @@
 //! warm-up step on the timeline's clock, and throw it away, so the mixer's clock is the job's at
 //! frame 0.
 //!
+//! Ambience is not carried in from before the job (ADR-14742): the ambience bed and the
+//! `.ambience.ron` files hold through the arming and warm-up blocks and restart at frame 0's first
+//! sample, every bed loop from its first sample at its settled level and every file from its seed
+//! at clock 0. The WAV therefore does not depend on `warmup_frames` or on how long the ambience
+//! played before the job, and two jobs with one request write the same samples.
+//!
 //! Samples are written as they are made, to `<file>.part`; the header is written and the file
 //! renamed when the job ends (done, cancelled or failed). The WAV then covers exactly the frames
 //! kept on disk. The hash of each file is FNV-1a over its data chunk (the sample bytes).
@@ -744,6 +750,15 @@ impl AudioOut {
         Self::render(world, frames)?;
         self.pre_blocks += 1;
         Ok(())
+    }
+
+    /// Frame 0 is next: ends the mixdown's ambience hold, so the ambience bed and files restart on
+    /// the job's clock at frame 0's first sample (ADR-14742). The arming and warm-up blocks hold
+    /// none of them.
+    pub fn release_ambience(&self, world: &mut World) {
+        if let Some(mut mixer) = world.get_resource_mut::<Audio>() {
+            mixer.release_mixdown_ambience();
+        }
     }
 
     /// Renders and writes delivered frame `index`'s block.

@@ -35,8 +35,9 @@ impl Default for WaterSound {
     }
 }
 
-/// The line source a water body sounds as: its ribbon centreline (a stream) or the closed edge of
-/// its plane (a lake or the sea). `None` for a ribbon with fewer than two points.
+/// The line source a water body sounds as: its ribbon centreline (a stream), the closed edge of
+/// its plane (a lake or the sea) or outline, or the edge of a mesh body's plan box. `None` for a
+/// ribbon with fewer than two points or an empty mesh.
 pub fn water_source(body: &WaterBody, sound: &WaterSound, seed: u64) -> Option<ExtendedSource> {
     let shape = match &body.shape {
         WaterShape::Ribbon { points } => {
@@ -69,6 +70,21 @@ pub fn water_source(body: &WaterBody, sound: &WaterSound, seed: u64) -> Option<E
             }
             ExtendedShape::Line {
                 points: outline.iter().map(|&[x, z]| [x, *level, z]).collect(),
+                closed: true,
+            }
+        }
+        // A mesh body (ADR-14610) sounds as the edge of its plan box at its mid height: a closed
+        // line like a plane's, without walking the mesh for its boundary loops.
+        WaterShape::Mesh { vertices, indices } => {
+            let (lo, hi) = regia_terrain::water_body::mesh_shape::mesh_bounds(vertices, indices)?;
+            let y = 0.5 * (lo[1] + hi[1]);
+            ExtendedShape::Line {
+                points: vec![
+                    [lo[0], y, lo[2]],
+                    [hi[0], y, lo[2]],
+                    [hi[0], y, hi[2]],
+                    [lo[0], y, hi[2]],
+                ],
                 closed: true,
             }
         }
@@ -165,6 +181,34 @@ mod tests {
         );
         let short = WaterBody::ribbon(Vec::new(), WaterLook::default());
         assert!(water_source(&short, &WaterSound::default(), 1).is_none());
+    }
+
+    #[test]
+    fn a_mesh_body_is_a_closed_loop_round_its_plan_box_at_mid_height() {
+        use regia_terrain::water_body::WaterMeshVertex;
+        let vertices = [[0.0, 1.0, 0.0], [8.0, 3.0, 0.0], [0.0, 1.0, 4.0]]
+            .map(WaterMeshVertex::at)
+            .to_vec();
+        let body = match WaterBody::mesh(
+            vertices,
+            vec![0, 1, 2],
+            regia_core::glam::Mat4::IDENTITY,
+            WaterLook::default(),
+        ) {
+            Ok(body) => body,
+            Err(err) => panic!("one triangle is a mesh: {err}"),
+        };
+        let source = water_source(&body, &WaterSound::default(), 3).expect("loop");
+        match &source.shape {
+            ExtendedShape::Line { points, closed } => {
+                assert!(closed);
+                assert_eq!(
+                    points,
+                    &vec![[0.0, 2.0, 0.0], [8.0, 2.0, 0.0], [8.0, 2.0, 4.0], [0.0, 2.0, 4.0]]
+                );
+            }
+            ExtendedShape::Area { .. } => panic!("a mesh body is a line"),
+        }
     }
 
     #[test]

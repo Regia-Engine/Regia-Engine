@@ -32,6 +32,7 @@ pub fn reset_edit_state(world: &mut World) {
     world.insert_resource(crate::command::UndoStack::new());
     // `Err` only for a game's mesh, which is not the editor's to drop.
     crate::nav_preview::clear(world).ok();
+    crate::uv_editor::clear_all_level_previews(world);
     if let Some(mut selection) = world.get_resource_mut::<crate::selection::Selection>() {
         selection.clear();
     }
@@ -41,6 +42,9 @@ pub fn reset_edit_state(world: &mut World) {
 /// The editor-only sequence previews of the previous level close with it
 /// (`crate::seq_curve_panel::clear_preview_players`).
 pub fn new_level(world: &mut World) -> OpenLevel {
+    // Session folders belong to the level being replaced. Prefab mode swaps levels through
+    // `new_level_keeping_documents` and restores the stashed level, so only this switch clears them.
+    crate::outliner_folders::clear_session_folders(world);
     let open = new_level_keeping_documents(world);
     crate::seq_curve_panel::clear_preview_players(world);
     open
@@ -85,7 +89,9 @@ pub fn open_level_file(world: &mut World, path: &Path) -> Result<OpenLevel, Stri
         .level
         .unwrap_or_else(|| regia_framework::level_assets::level_id_of(path));
     preload_level_prefabs(world, &report.levels);
+    crate::outliner_folders::clear_session_folders(world);
     open_level(world, id, LoadMode::Replace).map_err(|e| format!("{}", e))?;
+    crate::outliner_folders::absorb_saved_folders(world);
     // The replace unloaded every other level. Session frames are not level members (ADR-10467).
     reap_unloaded_beside_sessions(world);
     crate::seq_curve_panel::clear_preview_players(world);
@@ -93,6 +99,8 @@ pub fn open_level_file(world: &mut World, path: &Path) -> Result<OpenLevel, Stri
     crate::level_dirty::begin_tracking(world, id, path);
     // The per-document feed starts from what is open now (ADR-7792).
     crate::level_dirty::resync_documents(world);
+    // Extensions take back the state they kept for this level (ADR-14939).
+    crate::extension::document_hooks::restore_states(world, path);
     Ok(OpenLevel {
         id,
         path: Some(path.to_path_buf()),
@@ -192,6 +200,12 @@ pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Resu
         // directory; otherwise every entity file whose bytes changed (spec 37 § 3.4, ADR-7203).
         // Empty outliner folders live in session state rather than an undo-tracked resource, so
         // include the header whenever its saved `LevelFolders` differs from disk (ADR-12507).
+        // Existing directories preserve their recorded `entity_naming`; newly created directories
+        // follow `vcs.level_entity_files` (ADR-14901).
+        let naming =
+            crate::level_storage::naming_for_level_dir_save(world, path).map_err(|e| e.to_string())?;
+        // Placed effect-input overrides are a header resource (ADR-15125). The feed marks that
+        // header; the compare still writes it when the change tick was already consumed.
         match dir_dirty {
             Some(mut dirty) => {
                 // Only guids the snapshot still contains. A dirty guid absent from the
@@ -200,12 +214,15 @@ pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Resu
                 let saved: std::collections::BTreeSet<Guid> =
                     level.scene.entities.iter().map(|entity| entity.guid).collect();
                 dirty.entities.extend(stamped.intersection(&saved).copied());
-                if !dirty.header && header_folders_changed(path, &level.scene) {
+                if !dirty.header
+                    && (header_folders_changed(path, &level.scene)
+                        || header_effect_inputs_changed(path, &level.scene))
+                {
                     dirty.header = true;
                 }
-                regia_scene::level_dir::write_level_dir_dirty(path, &level.scene, &dirty)
+                regia_scene::level_dir::write_level_dir_dirty_with_naming(path, &level.scene, &dirty, naming)
             }
-            None => regia_scene::level_dir::write_level_dir(path, &level.scene),
+            None => regia_scene::level_dir::write_level_dir_with_naming(path, &level.scene, naming),
         }
         .map_err(|e| format!("{e}"))?;
         restart_tracking_after_save(world, open, path);
@@ -254,6 +271,36 @@ fn header_folders_changed(path: &Path, scene: &regia_scene::prelude::SceneFile) 
         None => None,
         Some(raw) => match ron::from_str::<regia_scene::level_folders::LevelFolders>(raw.get_ron()) {
             Ok(folders) => Some(folders),
+            Err(_) => return true,
+        },
+    };
+    want != on_disk
+}
+
+/// Whether `scene`'s saved [`regia_scene::effect_inputs::LevelEffectInputs`] differs from the
+/// `level.ron` header on disk under `path` (or the header cannot be read or parsed).
+///
+/// The dirty feed marks the header from the resource's change tick. This compare still writes
+/// the header when that tick was already consumed, so a directory save does not leave the
+/// overrides only in the session.
+fn header_effect_inputs_changed(path: &Path, scene: &regia_scene::prelude::SceneFile) -> bool {
+    use regia_scene::effect_inputs::{LEVEL_EFFECT_INPUTS_PATH, LevelEffectInputs};
+    let want = match LevelEffectInputs::from_scene(scene) {
+        None => None,
+        Some(Ok(level)) => Some(level),
+        Some(Err(_)) => return true,
+    };
+    let header_path = path.join(regia_scene::level_dir::HEADER_FILE);
+    let Ok(text) = std::fs::read_to_string(&header_path) else {
+        return true;
+    };
+    let Ok(header) = regia_scene::level_dir::parse_header(&header_path, &text) else {
+        return true;
+    };
+    let on_disk = match header.resources.get(LEVEL_EFFECT_INPUTS_PATH) {
+        None => None,
+        Some(raw) => match ron::from_str::<LevelEffectInputs>(raw.get_ron()) {
+            Ok(level) => Some(level),
             Err(_) => return true,
         },
     };
@@ -345,7 +392,8 @@ fn restart_tracking_after_save(world: &mut World, open: &OpenLevel, path: &Path)
 
 /// The level as it is saved: [`snapshot_level`] without the `EditorOnly` and `GltfEditorOnly`
 /// entities and their descendants (`specs/19` § 1, [`crate::editor_only`]), with the Outliner's
-/// empty folders ([`crate::outliner_folders::keep_saved_folders`], scene format v16).
+/// empty folders ([`crate::outliner_folders::keep_saved_folders`], scene format v16) and the
+/// placed effect-input overrides (`keep_saved_effect_inputs`).
 ///
 /// Roots of a level opened beside the host that hang under that open's session frame are detached
 /// for the snapshot and reattached after it, including when the snapshot fails, so the file keeps
@@ -363,6 +411,7 @@ pub fn snapshot_saved_level(
     let mut level = result?;
     crate::editor_only::strip_scene(world, &mut level.scene);
     crate::outliner_folders::keep_saved_folders(world, &mut level.scene);
+    crate::vfx_editor::input_agent::keep_saved_effect_inputs(world, &mut level.scene);
     Ok(level)
 }
 
@@ -386,7 +435,11 @@ pub fn save_level_and_terrain(
     }
     // A level file someone else locks (git LFS) is never overwritten (ADR-7864).
     crate::vcs::locks::guard_level_save(world, path)?;
+    // Extensions write the edits they hold outside the world first, so the file holds them
+    // (ADR-14939); a failing flush is logged and does not stop the save.
+    let _ = crate::extension::document_hooks::flush_all(world);
     save_level_file(world, open, path)?;
+    crate::extension::document_hooks::save_states(world, path);
     // The save keeps a version in the project's history (ADR-7928).
     crate::version_history::note_level_saved(world, open, path);
     let saved = crate::terrain_tool::save_terrain_files(world, path)?;
@@ -1457,7 +1510,9 @@ pub fn save_level_document(world: &mut World, document: u128) -> Result<Vec<Path
         let scene = regia_scene::prelude::SceneFile::from_ron_str(&text)
             .map_err(|e| LevelsError::new("level_invalid", e.to_string()))?;
         let (rest, _) = regia_scene::layer_file::split_layers(&scene, &separated);
-        regia_scene::level_dir::write_level_dir(&path, &rest)
+        let naming = crate::level_storage::naming_for_level_dir_save(world, &path)
+            .map_err(|e| LevelsError::new(e.code, e.message))?;
+        regia_scene::level_dir::write_level_dir_with_naming(&path, &rest, naming)
             .map_err(|e| LevelsError::new(e.reason(), e.to_string()))?
             .written
     } else {

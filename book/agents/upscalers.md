@@ -296,7 +296,7 @@ All codes are lowercase ASCII letters, digits and `_`, and they are stable.
 Use the same view and the same mode for each upscaler you compare. Take a `seeing.screenshot` with each one.
 For cost, read the GPU `taau` interval in `play.hitch_report`: it times the velocity pass and the upscale,
 whichever upscaler runs. For motion, use the spec 27 § 2.3 chart (`regia_render/tests/taa_motion.rs`,
-`do27_chase --motion`). Judge the result by eye against the reference plates, not by test counts.
+`partner_chase --motion`). Judge the result by eye against the reference plates, not by test counts.
 
 ## DLSS
 

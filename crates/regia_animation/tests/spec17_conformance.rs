@@ -60,6 +60,7 @@ fn library() -> ClipLibrary {
             time,
             name: name.into(),
             payload: None,
+            duration: None,
         });
     }
     clips.insert(tagged);

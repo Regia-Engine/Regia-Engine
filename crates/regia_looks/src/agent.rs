@@ -64,7 +64,7 @@ fn list(library: &Library) -> Value {
             }))
         })
         .collect();
-    let cuts: Vec<&str> = CutType::ALL.iter().map(|c| c.as_str()).collect();
+    let cuts: Vec<&str> = CutType::STAND_INS.iter().map(|c| c.as_str()).collect();
     json!({ "materials": materials, "cuts": cuts, "kinds": ["metal", "gem", "cabochon", "opal", "frosted"] })
 }
 
@@ -111,21 +111,59 @@ fn material(library: &Library, params: &Value) -> Result<Value, AgentError> {
 }
 
 fn cut(params: &Value) -> Result<Value, AgentError> {
-    let name = params
-        .get("cut_type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| err("missing_param", "cut_type"))?;
-    let cut_type = CutType::parse(name).ok_or_else(|| err("unknown_cut", name))?;
-    let width = match params.get("width_mm") {
-        None | Some(Value::Null) => 3.0,
-        Some(v) => v
-            .as_f64()
-            .ok_or_else(|| err("bad_size", "`width_mm` must be a number"))? as f32,
+    let kit_entry_in = match params.get("kit_entry") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.is_object() => Some(v),
+        Some(_) => return Err(err("bad_value", "`kit_entry` must be an object")),
     };
-    if !(0.5..=40.0).contains(&width) {
-        return Err(err("bad_size", format!("width_mm {width} outside 0.5..40")));
-    }
-    let cut = GemCut::new(cut_type, [width * cut_type.length_to_width(), width]);
+    let (cut, kit_entry) = if let Some(raw) = kit_entry_in {
+        // The entry carries its own cut type and size; a second one beside it would be ignored, so
+        // the pair is refused rather than one silently winning.
+        if let Some(field) = ["cut_type", "width_mm"]
+            .into_iter()
+            .find(|f| params.get(*f).is_some_and(|v| !v.is_null()))
+        {
+            return Err(err(
+                "bad_value",
+                format!(
+                    "`{field}` and `kit_entry` are exclusive: the entry carries its own cut type and size"
+                ),
+            ));
+        }
+        let cut = GemCut::from_kit_entry(raw).map_err(|e| err(e.code(), e.to_string()))?;
+        let kit = flag(params, "kit", false)?;
+        let out = if kit {
+            let id = raw.get("cut_id").and_then(Value::as_str).unwrap_or("kit-cut");
+            cut.to_kit_entry(id)
+        } else {
+            None
+        };
+        (cut, out)
+    } else {
+        let name = params
+            .get("cut_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err("missing_param", "cut_type"))?;
+        let cut_type = CutType::parse(name).ok_or_else(|| err("unknown_cut", name))?;
+        let width = match params.get("width_mm") {
+            None | Some(Value::Null) => 3.0,
+            Some(v) => v
+                .as_f64()
+                .ok_or_else(|| err("bad_size", "`width_mm` must be a number"))? as f32,
+        };
+        if !(0.5..=40.0).contains(&width) {
+            return Err(err("bad_size", format!("width_mm {width} outside 0.5..40")));
+        }
+        let ratio = cut_type.length_to_width().unwrap_or(1.0);
+        let cut = GemCut::new(cut_type, [width * ratio, width]).map_err(|e| err(e.code(), e.to_string()))?;
+        let kit = flag(params, "kit", false)?;
+        let out = if kit {
+            cut.to_kit_entry(&format!("standin-{}-{width}", cut_type.as_str()))
+        } else {
+            None
+        };
+        (cut, out)
+    };
     let mut counts = serde_json::Map::new();
     for piece in &cut.pieces {
         for face in polytope_faces(piece) {
@@ -142,14 +180,8 @@ fn cut(params: &Value) -> Result<Value, AgentError> {
     }
     let mesh = cut.mesh();
     let (lo, hi) = mesh.bounds();
-    let kit = flag(params, "kit", false)?;
-    let kit_entry = if kit {
-        cut.to_kit_entry(&format!("standin-{}-{width}", cut_type.as_str()))
-    } else {
-        None
-    };
     Ok(json!({
-        "cut_type": cut_type.as_str(),
+        "cut_type": cut.cut_type.as_str(),
         "size_mm": cut.size_mm,
         "depth_mm": cut.depth_mm,
         "facet_family": cut.facet_family().as_str(),
@@ -173,7 +205,7 @@ mod tests {
     fn list_names_every_material_and_cut() {
         let v = handle(&lib(), "looks.list", &json!({})).expect("list");
         assert!(v["materials"].as_array().is_some_and(|m| m.len() > 20));
-        assert_eq!(v["cuts"].as_array().map(Vec::len), Some(5));
+        assert_eq!(v["cuts"].as_array().map(Vec::len), Some(CutType::STAND_INS.len()));
     }
 
     #[test]
@@ -239,15 +271,51 @@ mod tests {
             code("looks.material", json!({"material_id": "x"})),
             "material_unknown"
         );
-        assert_eq!(code("looks.cut", json!({"cut_type": "rose"})), "unknown_cut");
+        assert_eq!(code("looks.cut", json!({"cut_type": "ovl"})), "unknown_cut");
+        assert_eq!(code("looks.cut", json!({"cut_type": "square"})), "unknown_cut");
+        assert_eq!(
+            code("looks.cut", json!({"cut_type": "cabochon"})),
+            "material_not_drawable"
+        );
         assert_eq!(
             code("looks.cut", json!({"cut_type": "pear", "width_mm": 100.0})),
             "bad_size"
+        );
+        // Kit entries surface missing and unknown `cut_type` as typed errors.
+        let mut entry = GemCut::new(CutType::Oval, [4.2, 3.0])
+            .expect("oval")
+            .to_kit_entry("oval-3")
+            .expect("convex");
+        assert_eq!(
+            handle(&l, "looks.cut", &json!({"kit_entry": entry.clone()})).expect("oval kit")["cut_type"],
+            "oval"
+        );
+        // A kit entry carries its own cut type and size: a second one beside it is refused, not
+        // silently ignored.
+        for extra in [json!({"cut_type": "pear"}), json!({"width_mm": 9.0})] {
+            let mut p = json!({"kit_entry": entry.clone()});
+            for (k, v) in extra.as_object().expect("obj") {
+                p[k] = v.clone();
+            }
+            assert_eq!(code("looks.cut", p), "bad_value", "{extra}");
+        }
+        entry["cut_type"] = json!("ovl");
+        assert_eq!(
+            code("looks.cut", json!({"kit_entry": entry.clone()})),
+            "material_unknown_cut"
+        );
+        entry.as_object_mut().expect("obj").remove("cut_type");
+        assert_eq!(
+            code("looks.cut", json!({"kit_entry": entry})),
+            "material_missing_field"
         );
         for c in [
             "unknown_method",
             "missing_param",
             "unknown_cut",
+            "material_unknown_cut",
+            "material_missing_field",
+            "material_not_drawable",
             "bad_size",
             "bad_value",
         ] {

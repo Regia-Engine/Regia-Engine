@@ -59,6 +59,9 @@ fn track_of(property: &str, points: &[(f32, f32)]) -> Track {
         keys: keys(points),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 

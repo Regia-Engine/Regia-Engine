@@ -281,7 +281,7 @@ pub trait GameRules: Send + Sync + 'static {
     }
 
     /// The match's standings, for a scoreboard. The default has none. With the `client` feature,
-    /// [`crate::game_ui::GameUiBridgePlugin`] calls this each frame while a `regia_ui` scoreboard
+    /// `crate::game_ui::GameUiBridgePlugin` (with `client`) calls this each frame while a `regia_ui` scoreboard
     /// showing the rules is on screen, and a dedicated server may call it for a query answer. The
     /// rules read whatever components hold the scores: on a client, the replicated ones.
     fn scoreboard(&mut self, _ctx: &mut RulesCtx) -> Option<ScoreSheet> {

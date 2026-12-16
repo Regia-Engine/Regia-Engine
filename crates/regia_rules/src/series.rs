@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/series.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. Named issues: the scrap bank is an opaque carry value the game sets (the
-// economy is not copied); GameplayRuntimeState::apply_series and round_result are not copied;
-// the fighting-team cap is a setting whose default is 4, stored in a 5-slot table (index 0 unused).
 
 //! Best-of-N series between matches.
 //!

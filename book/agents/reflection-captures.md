@@ -110,9 +110,11 @@ browser into the viewport) keeps the id when no other capture uses it and otherw
 capture the next free id. The new id is stored as an `.id` override on the instance, so it saves with the level, a reload
 gives the same id, and undo and redo bring the instance back with it. Duplicate, Copy/Paste and the Outliner's Duplicate
 of an instance renumber the copy's captures the same way, also for an instance of a prefab variant, whose captures
-start with the base template's id or the id a variant step's `.id` override sets (KI-ED-035). A prefab that nests the same prefab twice has two captures with
-one local id that one override cannot tell apart; both keep the shared id and the bake still names it with
-`capture_duplicate_id`.
+start with the base template's id or the id a variant step's `.id` override sets, and for prefabs that nest the same
+capture prefab twice (two or more levels deep): each colliding copy receives a distinct capture id stored as a
+`via`-addressed `.id` override on the outermost instance, so the level bakes cleanly and keeps every distinct id across
+save and reload (ADR-14155). A copy's captures are found as deep as the loader instantiates (64 nesting levels,
+`MAX_NESTING_DEPTH`; ADR-14386).
 
 **Box and margin handles** (ADR-7663): with the viewport's handle tool on (Tools ▸ Collider handles (C), the
 `collider.toggle_handles` command, or `editor.capture_handles { enabled: true }`), the primary selection's capture

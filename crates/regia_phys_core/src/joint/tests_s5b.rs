@@ -1273,7 +1273,7 @@ fn s5b_all_new_joints_scene(mode: Mode) -> Result<JointHarness, JointError> {
 }
 
 /// Pinned Strict golden hash of [`s5b_all_new_joints_scene`] after 600 steps.
-const S5B_ALL_NEW_JOINTS_600: u64 = 0x0090_5669_06b7_29df;
+const S5B_ALL_NEW_JOINTS_600: u64 = 0xa33b_807d_9fcd_3c39;
 
 #[test]
 fn s5b_all_new_joints_strict_golden_600() -> R {
@@ -1791,4 +1791,104 @@ fn ff_motor_empty_mask_has_no_rotation_error() {
             part::relative_rotation_error(current, target, mask, MATH)
         );
     }
+}
+
+/// Coupled `SixDofJoint` rotational position motors with locked anchors settle cleanly without
+/// ringing, preserve `Mode::Fast == Mode::Strict` parity every step, and round-trip bit-for-bit
+/// across a mid-run `DetState` snapshot despite caching substep motor errors for the relax pass.
+#[test]
+fn coupled_six_dof_position_motor_chain_settles_and_round_trips() -> R {
+    let build = |mode: Mode| -> Result<(JointHarness, [HarnessBodyId; 2], [JointId; 2]), JointError> {
+        let mut h = JointHarness::new(Vec3::new(0.0, -9.81, 0.0), 4, mode);
+        let anchor = h.create_body(&HarnessBodyDef::fixed(Vec3::ZERO))?;
+        let link1 = h.create_body(&HarnessBodyDef {
+            angular_velocity: Vec3::new(0.3, 0.5, -0.2),
+            ..HarnessBodyDef::solid_box(Vec3::new(0.0, 0.25, 0.0), Vec3::new(0.06, 0.25, 0.06), 4.0)
+        })?;
+        let link2 = h.create_body(&HarnessBodyDef {
+            angular_velocity: Vec3::new(-0.2, -0.4, 0.3),
+            ..HarnessBodyDef::solid_box(Vec3::new(0.0, 0.75, 0.0), Vec3::new(0.06, 0.25, 0.06), 3.0)
+        })?;
+
+        let drive = |a_off: Vec3, b_off: Vec3| {
+            let mut def = SixDofJointDef {
+                base: base(a_off, b_off),
+                swing_type: SwingType::Pyramid,
+                ..SixDofJointDef::default()
+            };
+            for axis in [
+                SixDofAxis::TranslationX,
+                SixDofAxis::TranslationY,
+                SixDofAxis::TranslationZ,
+            ] {
+                def.make_fixed_axis(axis);
+            }
+            let settings =
+                MotorSettings::with_limits(SpringSettings::stiffness_and_damping(800.0, 40.0), 0.0, 600.0);
+            for axis in [
+                SixDofAxis::RotationX,
+                SixDofAxis::RotationY,
+                SixDofAxis::RotationZ,
+            ] {
+                def.make_free_axis(axis);
+                let i = axis.index();
+                def.motor_state[i] = MotorState::Position;
+                def.motor_settings[i] = settings;
+            }
+            def
+        };
+
+        let j1 = h.create_six_dof_joint(anchor, link1, &drive(Vec3::ZERO, Vec3::new(0.0, -0.25, 0.0)))?;
+        let j2 = h.create_six_dof_joint(
+            link1,
+            link2,
+            &drive(Vec3::new(0.0, 0.25, 0.0), Vec3::new(0.0, -0.25, 0.0)),
+        )?;
+        Ok((h, [link1, link2], [j1, j2]))
+    };
+
+    let (mut strict, [link1, link2], [j1, j2]) = build(Mode::Strict)?;
+    let (mut fast, _, _) = build(Mode::Fast)?;
+    let mut saved: Option<(Vec<u8>, u64)> = None;
+
+    for step in 0..300 {
+        strict.step(DT, MATH);
+        fast.step(DT, MATH);
+        let s = strict.state_hash();
+        assert_eq!(s, fast.state_hash(), "Fast diverged from Strict at step {step}");
+        if step == 119 {
+            saved = Some((to_bytes(&strict).expect("save snapshot"), s));
+        }
+    }
+
+    let final_hash = strict.state_hash();
+    let (bytes, mid_hash) = saved.expect("saved at step 119");
+    let mut restored: JointHarness = from_bytes(&bytes, DetReadLimits::DEFAULT).expect("load snapshot");
+    assert_eq!(restored.state_hash(), mid_hash, "restored mid-run hash mismatch");
+    step_n(&mut restored, 180);
+    assert_eq!(restored.state_hash(), final_hash, "restored end hash mismatch");
+
+    let w1 = strict.angular_velocity(link1)?;
+    let w2 = strict.angular_velocity(link2)?;
+    assert!(
+        w1.length() < 0.02 && w2.length() < 0.02,
+        "coupled position motors did not settle: w1={w1:?}, w2={w2:?}"
+    );
+    let err1 = part::relative_rotation_error(
+        strict.joint_relative_rotation(j1)?,
+        Quaternion::IDENTITY,
+        0b111,
+        MATH,
+    );
+    let err2 = part::relative_rotation_error(
+        strict.joint_relative_rotation(j2)?,
+        Quaternion::IDENTITY,
+        0b111,
+        MATH,
+    );
+    assert!(
+        err1.length() < 0.03 && err2.length() < 0.03,
+        "coupled position motors drifted: err1={err1:?}, err2={err2:?}"
+    );
+    Ok(())
 }

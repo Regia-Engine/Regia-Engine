@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/modes/mod.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 17-66 and the `mode_tests` module, 209-244). Named issues: the game's own
-// citadel mode left the enum (a game keeps its own modes and parses its strings first; anything the
-// skeletons do not score is `Custom`), and the variants carry engine names.
 
 //! The match modes the rules skeletons know, parsed from lobby, config and playlist strings.
 

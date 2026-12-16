@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/steering_golden.rs, commit c06c17084), ADR-8012.
 //! Per-system state vectors through the lockstep driver (ADR-8307).
 //!
 //! A game that hashes its simulation per system, one `u64` word per system and tick (the form
-//! Direct Order 27's steering golden pins: 13 words a tick, `units physics weapons ...`), steps here
+//! A partner game's steering golden pins: 13 words a tick, `units physics weapons ...`), steps here
 //! from [`LockstepFrame`]s that a real [`LockstepHost`] built from what real [`LockstepSeat`]s
 //! sent, in memory, with no network between them. Every seat steps its own copy of the world
 //! ([`VectorWorld`]), reports a chained hash of its rows to the quorum on every frame, and answers

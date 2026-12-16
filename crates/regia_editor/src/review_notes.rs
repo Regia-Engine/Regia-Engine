@@ -461,8 +461,14 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     ui.label(tr!("ed-review-notes-author", "Author: { $mine }", mine = mine));
     ui.horizontal(|ui| {
         ui.label(tr!("ed-review-notes-show", "Show"));
-        for filter in ["all", "open", "resolved", "mine"] {
-            ui.selectable_value(&mut panel.filter, filter.to_owned(), filter);
+        let filters = [
+            ("all", tr!("ed-review-notes-filter-all", "all")),
+            ("open", tr!("ed-review-notes-filter-open", "open")),
+            ("resolved", tr!("ed-review-notes-filter-resolved", "resolved")),
+            ("mine", tr!("ed-review-notes-filter-mine", "mine")),
+        ];
+        for (filter, text) in filters {
+            ui.selectable_value(&mut panel.filter, filter.to_owned(), text);
         }
     });
     let notes = note_list(world, &json!({"filter": panel.filter})).unwrap_or_else(|_| json!({"notes": []}));

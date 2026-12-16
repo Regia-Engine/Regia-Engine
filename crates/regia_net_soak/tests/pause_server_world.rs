@@ -214,7 +214,7 @@ fn setup_open(world: &mut World) {
 }
 
 /// Spec 124 § 5.4: the commander pauses; anyone else asks the commander, who is charged.
-fn do27_policy() -> PausePolicy {
+fn partner_policy() -> PausePolicy {
     let ask = WithoutRight::Request(RequestRouting {
         to: RequestTo::Holders,
         expires_after_s: 15.0,
@@ -249,9 +249,9 @@ fn do27_policy() -> PausePolicy {
     }
 }
 
-fn setup_do27(world: &mut World) {
+fn setup_partner(world: &mut World) {
     game(world);
-    insert_pause(world, &do27_policy(), "strategy");
+    insert_pause(world, &partner_policy(), "strategy");
 }
 
 // ---- the hub -----------------------------------------------------------------------------------
@@ -993,14 +993,14 @@ fn server_silent_ms(s: &Session, peer: PeerId) -> Option<u64> {
         .map(|p| p.silent_ms)
 }
 
-// ---- do27_policy_end_to_end --------------------------------------------------------------------
+// ---- partner_policy_end_to_end --------------------------------------------------------------------
 
 /// Spec 124 § 5.4 over the real transport: seat 1 is the commander; seat 0's press is a request to
 /// it, which it accepts and is charged for; its 600 s budget runs out into the 10 s timeout
 /// countdown, and every step reads through `NetPause::view()` on a client.
 #[test]
-fn do27_policy_end_to_end() {
-    let mut s = session(61, "good-wifi", 3, setup_do27);
+fn partner_policy_end_to_end() {
+    let mut s = session(61, "good-wifi", 3, setup_partner);
     let seat = |s: &Session, c: usize| {
         let peer = s.hub.client_peer(c).expect("peer");
         s.hub
@@ -1092,7 +1092,7 @@ fn do27_policy_end_to_end() {
         .find(|r| r.seat == commander)
         .map(|r| r.paused_ticks);
     println!(
-        "pause-server-world do27: budget timeout seen with {left} ticks left, charged ticks {row_ticks:?}"
+        "pause-server-world partner: budget timeout seen with {left} ticks left, charged ticks {row_ticks:?}"
     );
     assert!(
         s.run_until(15_000, |s| !s.server_frozen()),

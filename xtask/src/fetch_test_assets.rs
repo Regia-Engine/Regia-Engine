@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-/// Khronos sample models required by specs/12 § 9 M4, with the licence each model's own README
+/// Khronos sample models for specs/12 § 9 M4 and glTF extension tests, with the licence each model's own README
 /// states (the models are fetched for local tests and never redistributed).
 /// DamagedHelmet is non-commercial and Sponza is under the Crytek agreement, so neither may be
 /// in a published benchmark (`docs/benchmark-scenes.md`).
@@ -37,6 +37,31 @@ const MODELS: &[(&str, &str, &str)] = &[
         "CesiumMan",
         "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Models/master/2.0/CesiumMan/glTF-Binary/CesiumMan.glb",
         "CC-BY-4.0",
+    ),
+    (
+        "ClearCoatTest",
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/ClearCoatTest/glTF-Binary/ClearCoatTest.glb",
+        "CC-BY-4.0 (Analytical Graphics, Ed Mackey)",
+    ),
+    (
+        "SheenChair",
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/SheenChair/glTF-Binary/SheenChair.glb",
+        "CC0-1.0 (Wayfair, Eric Chadwick)",
+    ),
+    (
+        "SpecularTest",
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/SpecularTest/glTF-Binary/SpecularTest.glb",
+        "CC-BY-4.0 (Analytical Graphics, Ed Mackey)",
+    ),
+    (
+        "AnisotropyBarnLamp",
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/AnisotropyBarnLamp/glTF-Binary/AnisotropyBarnLamp.glb",
+        "CC-BY-4.0 (Wayfair, Eric Chadwick)",
+    ),
+    (
+        "TextureTransformTest",
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/TextureTransformTest/glTF/TextureTransformTest.gltf",
+        "CC0-1.0 (Microsoft)",
     ),
 ];
 

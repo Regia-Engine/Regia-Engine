@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Dynamic OpenXR loader binding (feature `openxr-loader`, desktop only, ADR-10428).
 //!
-//! Graphics session, swapchains and the Vulkan device hand-off are not created here.
-//! Calls that need them return `xr_gpu_interop_unavailable`.
+//! This build creates no graphics session or swapchain. `begin_session` returns
+//! `xr_unsupported`. Calls that need that session return `xr_not_running`.
+//! `xr_gpu_interop_unavailable` is a failed GPU device share (spec 58 § 2.11), not
+//! the code for this gap (ADR-14234). `open` still asks the runtime for a
+//! head-mounted system; none present is `xr_system_unavailable`. Tests of the
+//! dormant backend need no headset and no loader.
 #![allow(unsafe_code)]
 
 use regia_platform::xr::{
@@ -15,8 +19,6 @@ use crate::openxr_loader::{
     OpenXrBinding, OpenXrSessionState, REQUIRED_VULKAN_ENABLE2, openxr_action_bindings,
     select_instance_extensions, session_state_from_openxr, supported_tracking_spaces,
 };
-
-const GPU_REASON: &str = "the Vulkan graphics binding is not in this build";
 
 /// Engine version packed the way OpenXR packs `major.minor.patch` (0.7.0).
 const ENGINE_VERSION: u32 = 0x0007_0000;
@@ -64,10 +66,8 @@ fn loader_library_missing(err: impl ToString) -> XrError {
     XrError::NoLoader { reason }
 }
 
-fn gpu_unavailable() -> XrError {
-    XrError::GpuInteropUnavailable {
-        reason: GPU_REASON.to_string(),
-    }
+fn session_required(state: SessionState, call: &'static str) -> XrError {
+    XrError::NotRunning { call, state }
 }
 
 fn map_sys(err: openxr::sys::Result) -> XrError {
@@ -478,27 +478,28 @@ impl XrBackend for OpenXrBackend {
     }
 
     fn begin_session(&mut self) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        // This build creates no graphics session or swapchain.
+        Err(XrError::Unsupported("graphics_session"))
     }
 
     fn request_exit(&mut self) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "request_exit"))
     }
 
     fn end_session(&mut self) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "end_session"))
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "wait_frame"))
     }
 
     fn begin_frame(&mut self) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "begin_frame"))
     }
 
     fn locate_views(&mut self, _display_time_ns: i64) -> Result<[View; 2], XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "locate_views"))
     }
 
     fn head_sample(&self) -> PoseSample {
@@ -506,7 +507,7 @@ impl XrBackend for OpenXrBackend {
     }
 
     fn sync_actions(&mut self) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "sync_actions"))
     }
 
     fn controller(&self, hand: Hand) -> ControllerState {
@@ -514,11 +515,11 @@ impl XrBackend for OpenXrBackend {
     }
 
     fn apply_haptic(&mut self, _hand: Hand, _amplitude: f32, _duration_ns: i64) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "apply_haptic"))
     }
 
     fn end_frame(&mut self, _submit: &FrameSubmit) -> Result<(), XrError> {
-        Err(gpu_unavailable())
+        Err(session_required(self.session, "end_frame"))
     }
 
     fn simulate(&mut self, _event: SimEvent) -> Result<(), XrError> {
@@ -541,7 +542,7 @@ mod tests {
         assert!(backend.enabled_extensions().is_empty());
         assert_eq!(
             backend.begin_session().expect_err("no session").code(),
-            "xr_gpu_interop_unavailable"
+            "xr_unsupported"
         );
         let message = backend.begin_session().expect_err("no session").to_string();
         assert!(!message.contains("v08-"));
@@ -578,5 +579,265 @@ mod tests {
             "spec 58 § 5.3, got {} ({err})",
             err.code()
         );
+    }
+
+    /// Dormant backend: no loader call. Creating a session builds a swapchain
+    /// or returns a documented code other than `xr_gpu_interop_unavailable`.
+    /// That code is the stand-in for a graphics session this build does not create.
+    #[test]
+    fn session_create_builds_a_swapchain_or_returns_a_documented_code() {
+        let mut backend = OpenXrBackend::dormant();
+        assert!(
+            !backend.reports_session(),
+            "a dormant backend has no graphics session"
+        );
+        match backend.begin_session() {
+            Ok(()) => {
+                assert!(
+                    backend.reports_session(),
+                    "a created session reports itself and owns a swapchain"
+                );
+            }
+            Err(err) => {
+                let code = err.code();
+                assert_ne!(
+                    code, "xr_gpu_interop_unavailable",
+                    "session create must not use xr_gpu_interop_unavailable for the missing graphics session ({err})"
+                );
+                assert!(
+                    documented_session_code(code),
+                    "session create returned undocumented code {code} ({err})"
+                );
+                assert!(
+                    !backend.reports_session(),
+                    "a refused session create does not report a session"
+                );
+                // These eight need the graphics session this build does not create.
+                // `apply_haptic` must stay `xr_not_running`: `xr_unsupported` is a
+                // device with no haptics, which the input layer reports as success.
+                let submit = dormant_submit();
+                expect_not_running(backend.request_exit(), "request_exit");
+                expect_not_running(backend.end_session(), "end_session");
+                expect_not_running(backend.wait_frame(), "wait_frame");
+                expect_not_running(backend.begin_frame(), "begin_frame");
+                expect_not_running(backend.locate_views(0), "locate_views");
+                expect_not_running(backend.sync_actions(), "sync_actions");
+                expect_not_running(backend.apply_haptic(Hand::Left, 1.0, 1_000_000), "apply_haptic");
+                expect_not_running(backend.end_frame(&submit), "end_frame");
+            }
+        }
+    }
+
+    /// `open` asks the runtime for a head-mounted system. A missing one is
+    /// `xr_system_unavailable`. These texts must not say that call skips the headset.
+    #[test]
+    fn loader_docs_do_not_say_open_skips_the_headset_system() {
+        let source = include_str!("openxr_backend.rs");
+        let module_docs = source
+            .split("#![allow(unsafe_code)]")
+            .next()
+            .expect("module header");
+        let begin = source.split("fn begin_session").nth(1).expect("begin_session");
+        let begin = begin.split("fn request_exit").next().expect("begin_session body");
+        let module_flat = flatten_ws(module_docs);
+        let begin_flat = flatten_ws(begin);
+        let banned = format!("{} {}", "headset is not", "required");
+        assert!(
+            !module_flat.to_ascii_lowercase().contains(&banned),
+            "module docs must not waive the head-mounted system; none present is xr_system_unavailable"
+        );
+        assert!(
+            module_flat.contains("xr_system_unavailable"),
+            "module docs name xr_system_unavailable when no head-mounted system is present"
+        );
+        assert!(
+            begin_flat
+                .to_ascii_lowercase()
+                .contains("this build creates no graphics session or swapchain"),
+            "begin_session says this build creates no graphics session or swapchain"
+        );
+        assert!(
+            !begin_flat.to_ascii_lowercase().contains(&banned),
+            "begin_session must not waive the head-mounted system"
+        );
+
+        let spec = include_str!("../../../docs/specs/58-openxr.md");
+        let spec_para = spec
+            .split("**As built (loader feature")
+            .nth(1)
+            .expect("loader as-built paragraph");
+        let spec_para = spec_para.split("\n\n").next().expect("paragraph end");
+        let spec_flat = flatten_ws(spec_para);
+        let banned_spec = format!("{} {}", "does not require", "a headset");
+        assert!(
+            !spec_flat
+                .to_ascii_lowercase()
+                .contains(&banned_spec.to_ascii_lowercase()),
+            "spec 58's loader paragraph must not waive the head-mounted system"
+        );
+        assert!(
+            spec_flat.contains("xr_system_unavailable"),
+            "spec 58's loader paragraph names xr_system_unavailable"
+        );
+        assert!(
+            spec_flat.to_ascii_lowercase().contains("head-mounted"),
+            "spec 58's loader paragraph names the head-mounted system"
+        );
+
+        let notes_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/releases/v0.1.28-v09-bd-xr-01.md");
+        let notes = std::fs::read_to_string(&notes_path).unwrap_or_else(|err| {
+            panic!("the v0.1.28-v09-bd-xr-01 release fragment must be present at {notes_path:?}: {err}")
+        });
+        let intro = notes.split("## New").next().expect("release intro");
+        let intro_flat = flatten_ws(intro);
+        let banned_notes = format!("{} {}", "No headset is", "required");
+        assert!(
+            !intro_flat.contains(&banned_notes),
+            "the v09-bd-xr-01 release note must not waive the head-mounted system"
+        );
+        assert!(
+            intro_flat.contains("xr_system_unavailable"),
+            "the v09-bd-xr-01 release note names xr_system_unavailable"
+        );
+    }
+
+    /// Through `input::haptic`, a dormant loader backend's haptic is `xr_not_running`, not
+    /// the "device has no haptics" success: `input` maps only `XrError::Unsupported` to that.
+    #[test]
+    fn a_dormant_loader_haptic_is_an_error_through_the_input_layer() {
+        let mut backend = OpenXrBackend::dormant();
+        let manifest = XrActionManifest::default();
+        expect_not_running(
+            crate::input::haptic(&mut backend, &manifest, "haptic", "left", 0.5, 1_000_000, None),
+            "apply_haptic",
+        );
+    }
+
+    /// The agent page's loader bullets, the `config/xr.ron` `backend` row and spec 58's
+    /// v0.5 paragraph agree with `open`: the instance needs a head-mounted system, and
+    /// the binding is built behind `openxr-loader`.
+    #[test]
+    fn loader_docs_name_the_head_mounted_system_and_no_longer_say_not_built() {
+        let page = include_str!("../../../book/agents/xr.md");
+        let section = page
+            .split("## Loader binding (ADR-10428)")
+            .nth(1)
+            .expect("the loader binding section");
+        let section = section.split("\n## ").next().expect("the next heading");
+        let bullet = |needle: &str| {
+            section
+                .lines()
+                .find(|line| line.starts_with("- ") && line.contains(needle))
+                .unwrap_or_else(|| panic!("no loader bullet mentions {needle}"))
+        };
+        let instance = bullet("an instance is opened");
+        assert!(
+            instance.contains("a head-mounted system is present"),
+            "the bullet that opens an instance must name the head-mounted system: {instance}"
+        );
+        let missing = bullet("`xr_system_unavailable`");
+        assert!(
+            missing.contains("head-mounted system") && missing.contains("retried"),
+            "the missing-system bullet must name the head-mounted system and the retry: {missing}"
+        );
+
+        let config_doc = include_str!("../../../docs/formats/xr-config-ron.md");
+        let backend_row = config_doc
+            .lines()
+            .find(|line| line.starts_with("| `backend`"))
+            .expect("the backend row of config/xr.ron");
+        let row = flatten_ws(backend_row).to_ascii_lowercase();
+        assert!(
+            !row.contains("binding is not built"),
+            "the backend row must not say the binding is not built: {backend_row}"
+        );
+        assert!(
+            row.contains("openxr-loader") && row.contains("head-mounted system"),
+            "the backend row names the loader feature and the head-mounted system: {backend_row}"
+        );
+
+        let spec = include_str!("../../../docs/specs/58-openxr.md");
+        let v05 = spec
+            .split("**As built for v0.5")
+            .nth(1)
+            .expect("the v0.5 as-built paragraph");
+        let v05 = v05.split("\n\n").next().expect("the paragraph end");
+        assert!(
+            v05.contains("openxr-loader"),
+            "the v0.5 as-built paragraph points at the loader binding built later"
+        );
+    }
+
+    /// Codes spec 58 § 5.3 and the built `XrError::code` list already name.
+    /// `xr_gpu_interop_unavailable` is omitted: it is a failed device share, not this gap.
+    fn documented_session_code(code: &str) -> bool {
+        matches!(
+            code,
+            "xr_no_loader"
+                | "xr_no_runtime"
+                | "xr_extension_missing"
+                | "xr_instance_failed"
+                | "xr_system_unavailable"
+                | "xr_view_config_unsupported"
+                | "xr_session_exists"
+                | "xr_no_swapchain_format"
+                | "xr_not_running"
+                | "xr_unsupported"
+                | "xr_runtime_lost"
+                | "xr_runtime_missing"
+                | "xr_simulator_only"
+        )
+    }
+
+    fn flatten_ws(text: &str) -> String {
+        // Drop `//!` / `//` so a sentence wrapped across comment lines stays one phrase.
+        text.lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                trimmed
+                    .strip_prefix("//!")
+                    .or_else(|| trimmed.strip_prefix("///"))
+                    .or_else(|| trimmed.strip_prefix("//"))
+                    .unwrap_or(trimmed)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn expect_not_running(result: Result<impl std::fmt::Debug, XrError>, call: &'static str) {
+        let err = match result {
+            Ok(value) => panic!("{call} succeeded ({value:?}); expected xr_not_running"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), "xr_not_running", "{call}: {err}");
+        assert!(
+            matches!(
+                err,
+                XrError::NotRunning {
+                    call: got,
+                    state: SessionState::Idle
+                } if got == call
+            ),
+            "{call} returned {err:?}"
+        );
+    }
+
+    fn dormant_submit() -> FrameSubmit {
+        let views = regia_platform::xr::stereo_views(
+            &Pose::IDENTITY,
+            regia_platform::xr::DEFAULT_IPD_M,
+            regia_platform::xr::Fov::symmetric(0.9, 0.9),
+        )
+        .expect("a symmetric fov and the default ipd are valid views");
+        FrameSubmit {
+            display_time_ns: 0,
+            views,
+            rendered: false,
+            layers: regia_platform::xr::LayerList::default(),
+        }
     }
 }

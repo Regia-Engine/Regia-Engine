@@ -1124,13 +1124,8 @@ fn golden_events_hash(mode: Mode, steps: usize) -> u64 {
     mix.finish()
 }
 
-/// Locked Strict golden hash of the 600-step sensor/contact/hit/move event stream and final world
-/// state, verified on x86-64 Linux and aarch64 (qemu-user). The final fold uses the sectioned
-/// `World::hash_into` layout (world settings, sorted pair keys, `EVTS`/`SNSR`/`WCMP` sections).
-/// Pinned under the `(R * I) * Rᵀ` inertia rotation order (ADR-14732) with the world-complete
-/// `WCMP` section folded for this scene (re-pinned in ADR-14849); the earlier `R * (I * Rᵀ)` order
-/// without `WCMP` gives `0x566f_3a6d_9c3c_3763`.
-const GOLDEN_EVENTS_600: u64 = 0xb3c8_04eb_2820_31de;
+/// Digest of the 600-step sensor, contact, hit and move streams plus the final world state.
+const GOLDEN_EVENTS_600: u64 = 0x24c8_9f6e_93be_818e;
 
 #[test]
 fn strict_golden_sensors_and_events_600_steps() {

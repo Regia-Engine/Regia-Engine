@@ -6,8 +6,8 @@ reviewed against `01-cleanroom.md`. Below: scope, key decisions already made, an
 Recommended order is the numbering.
 
 > **Revised 2026-10-03.** T2.1 (VFX), T2.5 (terrain), T2.7–T2.9 (GI and high-detail geometry) and the
-> GPU-driven parts of T2.12 moved into the v1.0 core for Direct Order 27 — see `specs/26` and milestones M13–M15.
-> Their sections below remain as background. Multiplayer (T2.3) is lower priority because DO27 has its
+> GPU-driven parts of T2.12 moved into the v1.0 core for a partner game — see `specs/26` and milestones M13–M15.
+> Their sections below remain as background. Multiplayer (T2.3) is lower priority because a partner game has its
 > own netcode. Steam moved from parked into the v1.0 core (`specs/24`).
 
 ## T2.1 GPU particles / VFX (`regia_vfx`)

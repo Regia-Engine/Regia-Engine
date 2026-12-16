@@ -945,7 +945,7 @@ auto_quality::DisplayOverride impl Clone	#[cfg(feature = "client")] derive(Clone
 auto_quality::DisplayOverride impl Copy	#[cfg(feature = "client")] derive(Copy)
 auto_quality::DisplayOverride impl Debug	#[cfg(feature = "client")] derive(Debug)
 auto_quality::DisplayOverride impl Resource	#[cfg(feature = "client")] derive(Resource)
-auto_quality::ProbeDisplay	#[cfg(feature = "client")] pub struct ProbeDisplay { pub fullscreen: bool, pub window_size: Option<[u32; 2]>, pub monitor_size: Option<[u32; 2]> }
+auto_quality::ProbeDisplay	#[cfg(feature = "client")] pub struct ProbeDisplay { pub fullscreen: bool, pub exclusive: bool, pub window_size: Option<[u32; 2]>, pub monitor_size: Option<[u32; 2]> }
 auto_quality::ProbeDisplay impl Clone	#[cfg(feature = "client")] derive(Clone)
 auto_quality::ProbeDisplay impl Copy	#[cfg(feature = "client")] derive(Copy)
 auto_quality::ProbeDisplay impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -2507,7 +2507,9 @@ character::lockstep::LockstepWalker	pub struct LockstepWalker { pub state: Walke
 character::lockstep::LockstepWalker impl Clone	derive(Clone)
 character::lockstep::LockstepWalker impl Component	derive(Component)
 character::lockstep::LockstepWalker impl Debug	derive(Debug)
+character::lockstep::LockstepWalker impl DetState	impl DetState for LockstepWalker
 character::lockstep::LockstepWalker impl PartialEq	derive(PartialEq)
+character::lockstep::LockstepWalker impl StateHash	impl StateHash for LockstepWalker
 character::lockstep::LockstepWalker::new	pub fn new(_: &CharacterMovement, _: &Transform, _: WorldPhysics, _: bool) -> Self
 character::lockstep::movement_mode	pub fn movement_mode(_: WalkerMode) -> MovementMode
 character::lockstep::step_character_lockstep	pub fn step_character_lockstep(_: &mut World, _: &dyn DetMover, _: Entity, _: &WalkerInput, _: f32) -> Option<WalkerReport>
@@ -3449,6 +3451,325 @@ conversation::gather::GatheredKey impl Eq	#[cfg(feature = "client")] derive(Eq)
 conversation::gather::GatheredKey impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 conversation::gather::gather_keys	#[cfg(feature = "client")] pub fn gather_keys(_: &ConversationAsset, _: &str, _: &ConversationLibrary, _: &str) -> Vec<GatheredKey>
 conversation::load_dev_library	#[cfg(feature = "client")] pub fn load_dev_library(_: ResMut<ConversationLibrary>, _: Option<ResMut<CueEventMap>>, _: Option<Res<Vfs>>)
+conversation::net	#[cfg(feature = "client")] #[cfg(feature = "net")] pub mod net
+conversation::net::Audience	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum Audience { .. }
+conversation::net::Audience impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::Audience impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::Audience impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::Audience::All	#[cfg(feature = "client")] #[cfg(feature = "net")] All
+conversation::net::Audience::Peers	#[cfg(feature = "client")] #[cfg(feature = "net")] Peers(Vec<PeerId>)
+conversation::net::Audience::Radius	#[cfg(feature = "client")] #[cfg(feature = "net")] Radius { center: Vec3, radius: f32 }
+conversation::net::Audience::Relevant	#[cfg(feature = "client")] #[cfg(feature = "net")] Relevant { anchor: Entity }
+conversation::net::Audience::as_str	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn as_str(&self) -> &'static str
+conversation::net::ChoicePolicy	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum ChoicePolicy { .. }
+conversation::net::ChoicePolicy impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::ChoicePolicy impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::ChoicePolicy impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::ChoicePolicy impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::ChoicePolicy impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::ChoicePolicy impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::ChoicePolicy impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::ChoicePolicy::FirstPick	#[cfg(feature = "client")] #[cfg(feature = "net")] FirstPick
+conversation::net::ChoicePolicy::Initiator	#[cfg(feature = "client")] #[cfg(feature = "net")] Initiator
+conversation::net::ChoicePolicy::Vote	#[cfg(feature = "client")] #[cfg(feature = "net")] Vote
+conversation::net::ChoicePolicy::as_str	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn as_str(self) -> &'static str
+conversation::net::ChoiceRules	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct ChoiceRules { pub policy: ChoicePolicy, pub timeout_ticks: Option<u32>, pub tie: TieRule, pub seed: u64, pub show_disabled: bool }
+conversation::net::ChoiceRules impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::ChoiceRules impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::ChoiceRules impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::ChoiceRules impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] impl Default for ChoiceRules
+conversation::net::ChoiceRules impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::ChoiceRules impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::ChoiceRules impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::ChoiceRules::new	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn new(_: ChoicePolicy) -> Self
+conversation::net::ChoiceRules::vote	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn vote(_: u32, _: TieRule) -> Self
+conversation::net::ClientChoice	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct ClientChoice { pub choice: u32, pub prompt: Option<String>, pub options: Vec<(String, bool)>, pub start_tick: u64, pub deadline_tick: Option<u64>, pub can_choose: bool, pub votes: Vec<u32>, pub voters: u32, pub eligible: u32, pub my_pick: Option<u32>, pub offered: bool }
+conversation::net::ClientChoice impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::ClientChoice impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::ClientChoice impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::ClientChoice impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::ClientChoice impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::ClientLine	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct ClientLine { pub seq: u32, pub line: String, pub speaker: String, pub start_tick: u64, pub planned_us: u64, pub presented: bool, pub offset_us: u64 }
+conversation::net::ClientLine impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::ClientLine impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::ClientLine impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::ClientLine impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::ClientLine impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::ClientRun	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct ClientRun { pub run: u32, pub conversation: String, pub policy: ChoicePolicy, pub tie: TieRule, pub initiator: Option<u32>, pub line: Option<ClientLine>, pub pending: Vec<ClientLine>, pub ending: bool, pub choice: Option<ClientChoice>, pub last_resolved: Option<(u32, u32, &'static str)> }
+conversation::net::ClientRun impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::ClientRun impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::ClientRun impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::ClientRun impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::ClientRun impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::ConversationPick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct ConversationPick { pub run: u32, pub choice: u32, pub option: u32 }
+conversation::net::ConversationPick impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::ConversationPick impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::ConversationPick impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::ConversationPick impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::ConversationPick impl NetMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] impl NetMessage for ConversationPick
+conversation::net::ConversationPick impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::ConversationPick impl ReplicateCodec	#[cfg(feature = "client")] #[cfg(feature = "net")] impl ReplicateCodec for ConversationPick
+conversation::net::ConversationPick impl ToServerMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] impl ToServerMessage for ConversationPick
+conversation::net::DEFAULT_LEAD_TICKS	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const DEFAULT_LEAD_TICKS: u32
+conversation::net::DEFAULT_VOTE_TIMEOUT_TICKS	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const DEFAULT_VOTE_TIMEOUT_TICKS: u32
+conversation::net::EndReason	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum EndReason { .. }
+conversation::net::EndReason impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::EndReason impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::EndReason impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::EndReason impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::EndReason impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::EndReason impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::EndReason::Error	#[cfg(feature = "client")] #[cfg(feature = "net")] Error
+conversation::net::EndReason::Finished	#[cfg(feature = "client")] #[cfg(feature = "net")] Finished
+conversation::net::EndReason::LeftAudience	#[cfg(feature = "client")] #[cfg(feature = "net")] LeftAudience
+conversation::net::EndReason::Stopped	#[cfg(feature = "client")] #[cfg(feature = "net")] Stopped
+conversation::net::EndReason::as_str	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn as_str(self) -> &'static str
+conversation::net::LocalPickError	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum LocalPickError { .. }
+conversation::net::LocalPickError impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::LocalPickError impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::LocalPickError impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::LocalPickError impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::LocalPickError impl Error	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Error)
+conversation::net::LocalPickError impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::LocalPickError::Disabled	#[cfg(feature = "client")] #[cfg(feature = "net")] Disabled
+conversation::net::LocalPickError::NoChoice	#[cfg(feature = "client")] #[cfg(feature = "net")] NoChoice
+conversation::net::LocalPickError::NotAllowed	#[cfg(feature = "client")] #[cfg(feature = "net")] NotAllowed
+conversation::net::LocalPickError::OutOfRange	#[cfg(feature = "client")] #[cfg(feature = "net")] OutOfRange
+conversation::net::LocalPickError::TooEarly	#[cfg(feature = "client")] #[cfg(feature = "net")] TooEarly
+conversation::net::LocalPickError::UnknownRun	#[cfg(feature = "client")] #[cfg(feature = "net")] UnknownRun(u32)
+conversation::net::LocalPickError::code	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn code(self) -> &'static str
+conversation::net::MAX_AUDIENCE_PEERS	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_AUDIENCE_PEERS: usize
+conversation::net::MAX_CHOICE_OPTIONS	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_CHOICE_OPTIONS: usize
+conversation::net::MAX_HISTORY	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_HISTORY: usize
+conversation::net::MAX_ID_BYTES	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_ID_BYTES: usize
+conversation::net::MAX_KEY_BYTES	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_KEY_BYTES: usize
+conversation::net::NET_RUN_CAPTION_BIT	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const NET_RUN_CAPTION_BIT: u64
+conversation::net::NetChoiceOption	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetChoiceOption { pub index: u32, pub key: String, pub text: String, pub enabled: bool }
+conversation::net::NetChoiceOption impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetChoiceOption impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetChoiceOption impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetChoiceOption impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetChoiceOption impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetConversationChoiceOffered	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationChoiceOffered { pub run: NetRunId, pub choice: u32, pub prompt: Option<String>, pub options: Vec<NetChoiceOption>, pub deadline_tick: Option<u64>, pub can_choose: bool }
+conversation::net::NetConversationChoiceOffered impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationChoiceOffered impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationChoiceOffered impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationChoiceOffered impl Message	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Message)
+conversation::net::NetConversationChoiceOffered impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationChoiceResolved	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationChoiceResolved { pub run: NetRunId, pub choice: u32, pub option: u32, pub how: Resolution }
+conversation::net::NetConversationChoiceResolved impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationChoiceResolved impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationChoiceResolved impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationChoiceResolved impl Message	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Message)
+conversation::net::NetConversationChoiceResolved impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationClient	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationClient { .. }
+conversation::net::NetConversationClient impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] impl Debug for NetConversationClient
+conversation::net::NetConversationClient impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::NetConversationClient impl Resource	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Resource)
+conversation::net::NetConversationClient::est_tick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn est_tick(&self) -> u64
+conversation::net::NetConversationClient::history	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn history(&self) -> impl Iterator<Item = &PresentedLine>
+conversation::net::NetConversationClient::last_refusal	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn last_refusal(&self) -> Option<&WireRefused>
+conversation::net::NetConversationClient::pick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn pick(&mut self, _: NetRunId, _: u32) -> Result<(), LocalPickError>
+conversation::net::NetConversationClient::run	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn run(&self, _: NetRunId) -> Option<&ClientRun>
+conversation::net::NetConversationClient::runs	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn runs(&self) -> Vec<ClientRun>
+conversation::net::NetConversationClient::send_raw_pick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn send_raw_pick(&mut self, _: ConversationPick)
+conversation::net::NetConversationClient::stats	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn stats(&self) -> &NetConversationClientStats
+conversation::net::NetConversationClientStats	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationClientStats { pub runs: u64, pub lines_presented: u64, pub lines_late: u64, pub lines_missed: u64, pub lines_unknown: u64, pub choices: u64, pub picks_sent: u64, pub refusals: u64, pub stray_messages: u64 }
+conversation::net::NetConversationClientStats impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationClientStats impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationClientStats impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::NetConversationClientStats impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationClientStats impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationClientStats impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetConversationConfig	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationConfig { pub lead_ticks: u32 }
+conversation::net::NetConversationConfig impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationConfig impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::NetConversationConfig impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationConfig impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] impl Default for NetConversationConfig
+conversation::net::NetConversationConfig impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationConfig impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationConfig impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetConversationEnded	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationEnded { pub run: NetRunId, pub reason: EndReason }
+conversation::net::NetConversationEnded impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationEnded impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationEnded impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationEnded impl Message	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Message)
+conversation::net::NetConversationEnded impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationEvent	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationEvent { pub run: NetRunId, pub name: String }
+conversation::net::NetConversationEvent impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationEvent impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationEvent impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationEvent impl Message	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Message)
+conversation::net::NetConversationEvent impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationFinished	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationFinished { pub run: NetRunId, pub reason: EndReason, pub detail: Option<String> }
+conversation::net::NetConversationFinished impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationFinished impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationFinished impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationFinished impl Message	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Message)
+conversation::net::NetConversationFinished impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationLineStarted	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationLineStarted { pub run: NetRunId, pub line: String, pub speaker: String, pub start_tick: u64, pub offset_us: u64 }
+conversation::net::NetConversationLineStarted impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationLineStarted impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationLineStarted impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationLineStarted impl Message	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Message)
+conversation::net::NetConversationLineStarted impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum NetConversationMessage { .. }
+conversation::net::NetConversationMessage impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationMessage impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationMessage impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationMessage impl NetMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] impl NetMessage for NetConversationMessage
+conversation::net::NetConversationMessage impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationMessage impl ReplicateCodec	#[cfg(feature = "client")] #[cfg(feature = "net")] impl ReplicateCodec for NetConversationMessage
+conversation::net::NetConversationMessage impl ToOwnerMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] impl ToOwnerMessage for NetConversationMessage
+conversation::net::NetConversationMessage::Begin	#[cfg(feature = "client")] #[cfg(feature = "net")] Begin(WireBegin)
+conversation::net::NetConversationMessage::Choice	#[cfg(feature = "client")] #[cfg(feature = "net")] Choice(WireChoice)
+conversation::net::NetConversationMessage::End	#[cfg(feature = "client")] #[cfg(feature = "net")] End(WireEnd)
+conversation::net::NetConversationMessage::Line	#[cfg(feature = "client")] #[cfg(feature = "net")] Line(WireLine)
+conversation::net::NetConversationMessage::Refused	#[cfg(feature = "client")] #[cfg(feature = "net")] Refused(WireRefused)
+conversation::net::NetConversationMessage::Resolved	#[cfg(feature = "client")] #[cfg(feature = "net")] Resolved(WireResolved)
+conversation::net::NetConversationMessage::Tally	#[cfg(feature = "client")] #[cfg(feature = "net")] Tally(WireTally)
+conversation::net::NetConversationMessage::run	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn run(&self) -> u32
+conversation::net::NetConversationPlugin	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationPlugin;
+conversation::net::NetConversationPlugin impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationPlugin impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::NetConversationPlugin impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationPlugin impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::NetConversationPlugin impl Plugin	#[cfg(feature = "client")] #[cfg(feature = "net")] impl Plugin for NetConversationPlugin
+conversation::net::NetConversationStart	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationStart { pub conversation: String, pub from: Option<String>, pub initiator: Option<PeerId>, pub rules: ChoiceRules, pub audience: Audience }
+conversation::net::NetConversationStart impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationStart impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationStart impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationStart::new	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn new(_: impl Into<String>) -> Self
+conversation::net::NetConversationStats	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationStats { pub runs_started: u64, pub runs_ended: u64, pub lines: u64, pub choices: u64, pub resolved: u64, pub timeouts: u64, pub ties_broken: u64, pub picks_accepted: u64, pub votes_changed: u64, pub refused: BTreeMap<String, u64>, pub catch_ups: u64, pub left_audience: u64, pub initiator_fallbacks: u64, pub messages_sent: u64, pub send_errors: u64 }
+conversation::net::NetConversationStats impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetConversationStats impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetConversationStats impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::NetConversationStats impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetConversationStats impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetConversationStats impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetConversations	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversations { .. }
+conversation::net::NetConversations impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] impl Debug for NetConversations
+conversation::net::NetConversations impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::NetConversations impl Resource	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Resource)
+conversation::net::NetConversations.config	#[cfg(feature = "client")] #[cfg(feature = "net")] pub config: NetConversationConfig
+conversation::net::NetConversations.flags	#[cfg(feature = "client")] #[cfg(feature = "net")] pub flags: FlagSet
+conversation::net::NetConversations::add_source	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn add_source(&mut self, _: Box<dyn ConditionSource>)
+conversation::net::NetConversations::clear_peer_position	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn clear_peer_position(&mut self, _: PeerId)
+conversation::net::NetConversations::members	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn members(&self, _: NetRunId) -> Option<Vec<PeerId>>
+conversation::net::NetConversations::runs	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn runs(&self) -> Vec<NetRunInfo>
+conversation::net::NetConversations::set_peer_position	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn set_peer_position(&mut self, _: PeerId, _: Vec3)
+conversation::net::NetConversations::start	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn start(&mut self, _: &ConversationLibrary, _: NetConversationStart) -> Result<NetRunId, ConversationError>
+conversation::net::NetConversations::stats	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn stats(&self) -> &NetConversationStats
+conversation::net::NetConversations::stop	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn stop(&mut self, _: NetRunId)
+conversation::net::NetRunId	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetRunId(pub u32);
+conversation::net::NetRunId impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetRunId impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::NetRunId impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetRunId impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetRunId impl Hash	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Hash)
+conversation::net::NetRunId impl Ord	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Ord)
+conversation::net::NetRunId impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetRunId impl PartialOrd	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialOrd)
+conversation::net::NetRunId impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetRunInfo	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetRunInfo { pub run: u32, pub conversation: String, pub state: &'static str, pub policy: ChoicePolicy, pub tie: TieRule, pub initiator: Option<u32>, pub audience: &'static str, pub members: Vec<u32>, pub line: Option<serde_json::Value>, pub choice: Option<serde_json::Value> }
+conversation::net::NetRunInfo impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetRunInfo impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetRunInfo impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetRunInfo impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::PickRefusal	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum PickRefusal { .. }
+conversation::net::PickRefusal impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::PickRefusal impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::PickRefusal impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::PickRefusal impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::PickRefusal impl Ord	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Ord)
+conversation::net::PickRefusal impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::PickRefusal impl PartialOrd	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialOrd)
+conversation::net::PickRefusal impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::PickRefusal::ALL	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const ALL: [Self; 8]
+conversation::net::PickRefusal::NoChoice	#[cfg(feature = "client")] #[cfg(feature = "net")] NoChoice
+conversation::net::PickRefusal::NotAllowed	#[cfg(feature = "client")] #[cfg(feature = "net")] NotAllowed
+conversation::net::PickRefusal::NotParticipant	#[cfg(feature = "client")] #[cfg(feature = "net")] NotParticipant
+conversation::net::PickRefusal::OptionDisabled	#[cfg(feature = "client")] #[cfg(feature = "net")] OptionDisabled
+conversation::net::PickRefusal::OptionOutOfRange	#[cfg(feature = "client")] #[cfg(feature = "net")] OptionOutOfRange
+conversation::net::PickRefusal::StaleChoice	#[cfg(feature = "client")] #[cfg(feature = "net")] StaleChoice
+conversation::net::PickRefusal::TooEarly	#[cfg(feature = "client")] #[cfg(feature = "net")] TooEarly
+conversation::net::PickRefusal::UnknownRun	#[cfg(feature = "client")] #[cfg(feature = "net")] UnknownRun
+conversation::net::PickRefusal::code	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn code(self) -> &'static str
+conversation::net::PresentedLine	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct PresentedLine { pub run: u32, pub seq: u32, pub line: String, pub speaker: String, pub start_tick: u64, pub presented_tick: u64, pub offset_us: u64 }
+conversation::net::PresentedLine impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::PresentedLine impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::PresentedLine impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::PresentedLine impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::PresentedLine impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::Resolution	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum Resolution { .. }
+conversation::net::Resolution impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::Resolution impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::Resolution impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::Resolution impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::Resolution impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::Resolution impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::Resolution::AllVoted	#[cfg(feature = "client")] #[cfg(feature = "net")] AllVoted
+conversation::net::Resolution::Majority	#[cfg(feature = "client")] #[cfg(feature = "net")] Majority
+conversation::net::Resolution::NoChoosers	#[cfg(feature = "client")] #[cfg(feature = "net")] NoChoosers
+conversation::net::Resolution::Picked	#[cfg(feature = "client")] #[cfg(feature = "net")] Picked { by: PeerId }
+conversation::net::Resolution::Timeout	#[cfg(feature = "client")] #[cfg(feature = "net")] Timeout
+conversation::net::Resolution::as_str	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn as_str(self) -> &'static str
+conversation::net::TieRule	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum TieRule { .. }
+conversation::net::TieRule impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::TieRule impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::TieRule impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::TieRule impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+conversation::net::TieRule impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::TieRule impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::TieRule impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::TieRule::Initiator	#[cfg(feature = "client")] #[cfg(feature = "net")] Initiator
+conversation::net::TieRule::LowestIndex	#[cfg(feature = "client")] #[cfg(feature = "net")] LowestIndex
+conversation::net::TieRule::Seeded	#[cfg(feature = "client")] #[cfg(feature = "net")] Seeded
+conversation::net::TieRule::as_str	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn as_str(self) -> &'static str
+conversation::net::WireBegin	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireBegin { pub run: u32, pub conversation: String, pub policy: ChoicePolicy, pub tie: TieRule, pub initiator: Option<PeerId> }
+conversation::net::WireBegin impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireBegin impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireBegin impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireBegin impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireChoice	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireChoice { pub run: u32, pub choice: u32, pub prompt: Option<String>, pub options: Vec<WireOption>, pub start_tick: u64, pub deadline_tick: Option<u64>, pub can_choose: bool }
+conversation::net::WireChoice impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireChoice impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireChoice impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireChoice impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireEnd	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireEnd { pub run: u32, pub reason: EndReason }
+conversation::net::WireEnd impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireEnd impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireEnd impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireEnd impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireLine	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireLine { pub run: u32, pub seq: u32, pub line: String, pub speaker: String, pub start_tick: u64, pub planned_us: u64 }
+conversation::net::WireLine impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireLine impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireLine impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireLine impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireOption	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireOption { pub text: String, pub enabled: bool }
+conversation::net::WireOption impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireOption impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireOption impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireOption impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireRefused	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireRefused { pub run: u32, pub choice: u32, pub reason: PickRefusal }
+conversation::net::WireRefused impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireRefused impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireRefused impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireRefused impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireResolved	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireResolved { pub run: u32, pub choice: u32, pub option: u32, pub how: Resolution, pub tie_broken: bool }
+conversation::net::WireResolved impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireResolved impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireResolved impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireResolved impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::WireTally	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct WireTally { pub run: u32, pub choice: u32, pub votes: Vec<u32>, pub voters: u32, pub eligible: u32 }
+conversation::net::WireTally impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::WireTally impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::WireTally impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::WireTally impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::install_net_conversations	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn install_net_conversations(_: &mut World)
+conversation::net::net_conversation_client	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn net_conversation_client(_: ResMut<NetConversationClient>, _: Option<Res<NetMessages<NetConversationMessage>>>, _: Option<Res<NetMode>>, _: Option<Res<FixedTime>>, _: Option<Res<Localization>>, _: NetSender, _: MessageWriter<NetConversationLineStarted>, _: MessageWriter<NetConversationChoiceOffered>, _: MessageWriter<NetConversationChoiceResolved>, _: MessageWriter<NetConversationEnded>)
+conversation::net::net_conversation_present	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn net_conversation_present(_: &mut World)
+conversation::net::net_conversation_server	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn net_conversation_server(_: ResMut<NetConversations>, _: ResMut<NetConversationClient>, _: Option<Res<NetMessages<ConversationPick>>>, _: Option<Res<ConversationLibrary>>, _: Option<Res<Localization>>, _: Option<Res<NetInterest>>, _: Option<Res<NetEntities>>, _: Option<Res<NetMode>>, _: Option<Res<FixedTime>>, _: NetSender, _: MessageWriter<NetConversationEvent>, _: MessageWriter<NetConversationFinished>)
 conversation::parse_conversation	#[cfg(feature = "client")] pub fn parse_conversation(_: &str, _: &str) -> Result<ConversationAsset, ConversationError>
 conversation::parse_cue_events	#[cfg(feature = "client")] pub fn parse_cue_events(_: &str, _: &str) -> Result<CueEventFile, ConversationError>
 conversation::parse_settings	#[cfg(feature = "client")] pub fn parse_settings(_: &str, _: &str) -> Result<ConversationSettings, ConversationError>
@@ -3834,6 +4155,7 @@ curve_table::Extrap impl Serialize	derive(Serialize)
 curve_table::Extrap::from_name	pub fn from_name(_: &str) -> Option<Self>
 curve_table::Extrap::name	pub fn name(self) -> &'static str
 curve_table::Extrap::ron_name	pub fn ron_name(self) -> &'static str
+curve_table::Extrap::to_curve_extrapolation	pub fn to_curve_extrapolation(self) -> regia_animation::curve::CurveExtrapolation
 curve_table::MAX_CURVES	pub const MAX_CURVES: usize
 curve_table::MAX_CURVE_NAME_LEN	pub const MAX_CURVE_NAME_LEN: usize
 curve_table::MAX_KEYS	pub const MAX_KEYS: usize
@@ -4194,6 +4516,65 @@ destruction_debris::DebrisBudgetError impl Error	impl Error for DebrisBudgetErro
 destruction_debris::DebrisBudgetError impl PartialEq	derive(PartialEq)
 destruction_debris::positive_cap	pub fn positive_cap(_: f64) -> Result<u32, DebrisBudgetError>
 destruction_draw	#[cfg(feature = "client")] pub mod destruction_draw
+destruction_draw::BoxCutCache	#[cfg(feature = "client")] pub struct BoxCutCache { .. }
+destruction_draw::BoxCutCache impl Debug	#[cfg(feature = "client")] impl Debug for BoxCutCache
+destruction_draw::BoxCutCache impl Default	#[cfg(feature = "client")] impl Default for BoxCutCache
+destruction_draw::BoxCutCache impl Resource	#[cfg(feature = "client")] derive(Resource)
+destruction_draw::BoxCutCache.idle_seconds	#[cfg(feature = "client")] pub idle_seconds: f32
+destruction_draw::BoxCutCache.upload_budget_tris	#[cfg(feature = "client")] pub upload_budget_tris: u64
+destruction_draw::BoxCutCache::advance_clock	#[cfg(feature = "client")] pub fn advance_clock(&mut self, _: f64)
+destruction_draw::BoxCutCache::clock	#[cfg(feature = "client")] pub fn clock(&self) -> f64
+destruction_draw::BoxCutCache::drain	#[cfg(feature = "client")] pub fn drain(&mut self) -> Vec<(BoxCutKey, Arc<BoxCutSet>)>
+destruction_draw::BoxCutCache::evict_idle	#[cfg(feature = "client")] pub fn evict_idle(&mut self) -> usize
+destruction_draw::BoxCutCache::get	#[cfg(feature = "client")] pub fn get(&mut self, _: &BoxCutKey) -> Option<Arc<BoxCutSet>>
+destruction_draw::BoxCutCache::insert_ready	#[cfg(feature = "client")] pub fn insert_ready(&mut self, _: BoxCutKey, _: BoxCutSet) -> Arc<BoxCutSet>
+destruction_draw::BoxCutCache::new	#[cfg(feature = "client")] pub fn new() -> Self
+destruction_draw::BoxCutCache::peek	#[cfg(feature = "client")] pub fn peek(&self, _: &BoxCutKey) -> Option<&Arc<BoxCutSet>>
+destruction_draw::BoxCutCache::pending_upload_parts	#[cfg(feature = "client")] pub fn pending_upload_parts(&self) -> usize
+destruction_draw::BoxCutCache::pinned_keys	#[cfg(feature = "client")] pub fn pinned_keys(&self) -> BTreeSet<u64>
+destruction_draw::BoxCutCache::request	#[cfg(feature = "client")] pub fn request(&mut self, _: impl Into<String>, _: u8, _: Vec<BoxCutPart>, _: Vec<PieceBox>) -> BoxCutKey
+destruction_draw::BoxCutCache::request_for_asset	#[cfg(feature = "client")] pub fn request_for_asset(&mut self, _: impl Into<String>, _: impl Into<String>, _: u8, _: Vec<BoxCutPart>, _: Vec<PieceBox>) -> BoxCutKey
+destruction_draw::BoxCutCache::request_with_options	#[cfg(feature = "client")] pub fn request_with_options(&mut self, _: impl Into<String>, _: u8, _: Vec<BoxCutPart>, _: Vec<PieceBox>, _: BoxCutOptions) -> BoxCutKey
+destruction_draw::BoxCutCache::set_clock	#[cfg(feature = "client")] pub fn set_clock(&mut self, _: f64)
+destruction_draw::BoxCutCache::stats	#[cfg(feature = "client")] pub fn stats(&self) -> BoxCutStats
+destruction_draw::BoxCutCache::upload_ahead	#[cfg(feature = "client")] pub fn upload_ahead(&mut self, _: &mut FrameRenderer, _: u64) -> Vec<u64>
+destruction_draw::BoxCutKey	#[cfg(feature = "client")] pub struct BoxCutKey { pub source: String, pub lod: u8, pub layout_hash: u64 }
+destruction_draw::BoxCutKey impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutKey impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::BoxCutKey impl Eq	#[cfg(feature = "client")] derive(Eq)
+destruction_draw::BoxCutKey impl Hash	#[cfg(feature = "client")] derive(Hash)
+destruction_draw::BoxCutKey impl Ord	#[cfg(feature = "client")] derive(Ord)
+destruction_draw::BoxCutKey impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+destruction_draw::BoxCutKey impl PartialOrd	#[cfg(feature = "client")] derive(PartialOrd)
+destruction_draw::BoxCutKey::new	#[cfg(feature = "client")] pub fn new(_: impl Into<String>, _: u8, _: &[PieceBox]) -> Self
+destruction_draw::BoxCutOptions	#[cfg(feature = "client")] pub struct BoxCutOptions { pub inner_shell_offset: f32, pub nearest_fallback_tris: usize, pub cut_material: Arc<CpuMaterial>, pub recenter_to_box: bool }
+destruction_draw::BoxCutOptions impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutOptions impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::BoxCutOptions impl Default	#[cfg(feature = "client")] impl Default for BoxCutOptions
+destruction_draw::BoxCutPart	#[cfg(feature = "client")] pub struct BoxCutPart { pub mesh: Arc<CpuMesh>, pub material: Arc<CpuMaterial>, pub uv1: Option<Arc<Vec<[f32; 2]>>>, pub pre_rotation: Quat, pub pre_translation: Vec3 }
+destruction_draw::BoxCutPart impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutPart impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::BoxCutPart::new	#[cfg(feature = "client")] pub fn new(_: Arc<CpuMesh>, _: Arc<CpuMaterial>) -> Self
+destruction_draw::BoxCutPart::with_transform	#[cfg(feature = "client")] pub fn with_transform(mut self, _: Quat, _: Vec3) -> Self
+destruction_draw::BoxCutPart::with_uv1	#[cfg(feature = "client")] pub fn with_uv1(mut self, _: Arc<Vec<[f32; 2]>>) -> Self
+destruction_draw::BoxCutPiece	#[cfg(feature = "client")] pub struct BoxCutPiece { pub surface_parts: Vec<BoxCutSurfacePart>, pub inner_shell: Option<Arc<CpuMesh>>, pub bounds_min: Vec3, pub bounds_max: Vec3, pub triangles: u64 }
+destruction_draw::BoxCutPiece impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutPiece impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::BoxCutPiece::bounds_center	#[cfg(feature = "client")] pub fn bounds_center(&self) -> Vec3
+destruction_draw::BoxCutSet	#[cfg(feature = "client")] pub struct BoxCutSet { pub pieces: Vec<BoxCutPiece>, pub lod: u8, pub cut_material: Arc<CpuMaterial>, pub cut_ms: f32 }
+destruction_draw::BoxCutSet impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutSet impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::BoxCutSet::to_destruction_mesh_set	#[cfg(feature = "client")] pub fn to_destruction_mesh_set(&self) -> DestructionMeshSet
+destruction_draw::BoxCutSet::total_triangles	#[cfg(feature = "client")] pub fn total_triangles(&self) -> u64
+destruction_draw::BoxCutStats	#[cfg(feature = "client")] pub struct BoxCutStats { pub sets_cached: usize, pub pending: usize, pub triangles: u64, pub last_cut_ms: f32, pub pinned_keys: usize, pub pending_upload_parts: usize }
+destruction_draw::BoxCutStats impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutStats impl Copy	#[cfg(feature = "client")] derive(Copy)
+destruction_draw::BoxCutStats impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::BoxCutStats impl Default	#[cfg(feature = "client")] derive(Default)
+destruction_draw::BoxCutStats impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+destruction_draw::BoxCutSurfacePart	#[cfg(feature = "client")] pub struct BoxCutSurfacePart { pub mesh: Arc<CpuMesh>, pub material: Arc<CpuMaterial>, pub uv1: Option<Arc<Vec<[f32; 2]>>> }
+destruction_draw::BoxCutSurfacePart impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::BoxCutSurfacePart impl Debug	#[cfg(feature = "client")] derive(Debug)
 destruction_draw::BreakHeat	#[cfg(feature = "client")] pub struct BreakHeat { pub heat_emissive: [f32; 3], pub heat_seconds: f32 }
 destruction_draw::BreakHeat impl Clone	#[cfg(feature = "client")] derive(Clone)
 destruction_draw::BreakHeat impl Copy	#[cfg(feature = "client")] derive(Copy)
@@ -4272,11 +4653,27 @@ destruction_draw::DestructionMeshes impl Debug	#[cfg(feature = "client")] derive
 destruction_draw::DestructionMeshes impl Default	#[cfg(feature = "client")] derive(Default)
 destruction_draw::DestructionMeshes impl Resource	#[cfg(feature = "client")] derive(Resource)
 destruction_draw::DestructionMeshes::get	#[cfg(feature = "client")] pub fn get(&self, _: &str) -> Option<&Arc<DestructionMeshSet>>
+destruction_draw::DestructionMeshes::get_box_cut	#[cfg(feature = "client")] pub fn get_box_cut(&self, _: &str) -> Option<&Arc<BoxCutSet>>
 destruction_draw::DestructionMeshes::is_empty	#[cfg(feature = "client")] pub fn is_empty(&self) -> bool
 destruction_draw::DestructionMeshes::len	#[cfg(feature = "client")] pub fn len(&self) -> usize
 destruction_draw::DestructionMeshes::names	#[cfg(feature = "client")] pub fn names(&self) -> impl Iterator<Item = &str>
 destruction_draw::DestructionMeshes::register	#[cfg(feature = "client")] pub fn register(&mut self, _: impl Into<String>, _: DestructionMeshSet) -> Option<Arc<DestructionMeshSet>>
+destruction_draw::DestructionMeshes::register_box_cut	#[cfg(feature = "client")] pub fn register_box_cut(&mut self, _: impl Into<String>, _: BoxCutSet) -> Option<Arc<DestructionMeshSet>>
 destruction_draw::DestructionMeshes::remove	#[cfg(feature = "client")] pub fn remove(&mut self, _: &str) -> Option<Arc<DestructionMeshSet>>
+destruction_draw::HeatSteps	#[cfg(feature = "client")] pub struct HeatSteps { pub levels: u8 }
+destruction_draw::HeatSteps impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::HeatSteps impl Copy	#[cfg(feature = "client")] derive(Copy)
+destruction_draw::HeatSteps impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::HeatSteps impl Default	#[cfg(feature = "client")] impl Default for HeatSteps
+destruction_draw::HeatSteps impl Deserialize	#[cfg(feature = "client")] derive(Deserialize)
+destruction_draw::HeatSteps impl Eq	#[cfg(feature = "client")] derive(Eq)
+destruction_draw::HeatSteps impl Hash	#[cfg(feature = "client")] derive(Hash)
+destruction_draw::HeatSteps impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+destruction_draw::HeatSteps impl Resource	#[cfg(feature = "client")] derive(Resource)
+destruction_draw::HeatSteps impl Serialize	#[cfg(feature = "client")] derive(Serialize)
+destruction_draw::HeatSteps::DEFAULT_LEVELS	#[cfg(feature = "client")] pub const DEFAULT_LEVELS: u8
+destruction_draw::HeatSteps::level	#[cfg(feature = "client")] pub fn level(self, _: f32) -> u8
+destruction_draw::HeatSteps::material	#[cfg(feature = "client")] pub fn material(self, _: &Arc<CpuMaterial>, _: &BreakHeat, _: f32) -> Arc<CpuMaterial>
 destruction_draw::HostChunk	#[cfg(feature = "client")] pub struct HostChunk { pub asset: String, pub chunk: u32, pub lod: u8, pub broken_at: Duration }
 destruction_draw::HostChunk impl Clone	#[cfg(feature = "client")] derive(Clone)
 destruction_draw::HostChunk impl Component	#[cfg(feature = "client")] derive(Component)
@@ -4296,6 +4693,32 @@ destruction_draw::HostChunkHeat	#[cfg(feature = "client")] pub struct HostChunkH
 destruction_draw::HostChunkHeat impl Debug	#[cfg(feature = "client")] derive(Debug)
 destruction_draw::HostChunkHeat impl Default	#[cfg(feature = "client")] derive(Default)
 destruction_draw::HostChunkHeat impl Resource	#[cfg(feature = "client")] derive(Resource)
+destruction_draw::PieceBox	#[cfg(feature = "client")] pub struct PieceBox { pub center: Vec3, pub half_extents: Vec3, pub rotation: Quat }
+destruction_draw::PieceBox impl Clone	#[cfg(feature = "client")] derive(Clone)
+destruction_draw::PieceBox impl Copy	#[cfg(feature = "client")] derive(Copy)
+destruction_draw::PieceBox impl Debug	#[cfg(feature = "client")] derive(Debug)
+destruction_draw::PieceBox impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+destruction_draw::PieceBox::axis_aligned	#[cfg(feature = "client")] pub fn axis_aligned(_: Vec3, _: Vec3) -> Self
+destruction_draw::PieceBox::from_bounds	#[cfg(feature = "client")] pub fn from_bounds(_: Vec3, _: Vec3) -> Self
+destruction_draw::box_cut	#[cfg(feature = "client")] pub mod box_cut
+destruction_draw::box_cut::BoxCutCache	#[cfg(feature = "client")] pub use destruction_draw::BoxCutCache
+destruction_draw::box_cut::BoxCutKey	#[cfg(feature = "client")] pub use destruction_draw::BoxCutKey
+destruction_draw::box_cut::BoxCutOptions	#[cfg(feature = "client")] pub use destruction_draw::BoxCutOptions
+destruction_draw::box_cut::BoxCutPart	#[cfg(feature = "client")] pub use destruction_draw::BoxCutPart
+destruction_draw::box_cut::BoxCutPiece	#[cfg(feature = "client")] pub use destruction_draw::BoxCutPiece
+destruction_draw::box_cut::BoxCutSet	#[cfg(feature = "client")] pub use destruction_draw::BoxCutSet
+destruction_draw::box_cut::BoxCutStats	#[cfg(feature = "client")] pub use destruction_draw::BoxCutStats
+destruction_draw::box_cut::BoxCutSurfacePart	#[cfg(feature = "client")] pub use destruction_draw::BoxCutSurfacePart
+destruction_draw::box_cut::DEFAULT_IDLE_SECONDS	#[cfg(feature = "client")] pub const DEFAULT_IDLE_SECONDS: f32
+destruction_draw::box_cut::DEFAULT_INNER_SHELL_OFFSET	#[cfg(feature = "client")] pub const DEFAULT_INNER_SHELL_OFFSET: f32
+destruction_draw::box_cut::DEFAULT_NEAREST_TRIS	#[cfg(feature = "client")] pub const DEFAULT_NEAREST_TRIS: usize
+destruction_draw::box_cut::DEFAULT_UPLOAD_BUDGET_TRIS	#[cfg(feature = "client")] pub const DEFAULT_UPLOAD_BUDGET_TRIS: u64
+destruction_draw::box_cut::HeatSteps	#[cfg(feature = "client")] pub use destruction_draw::HeatSteps
+destruction_draw::box_cut::PieceBox	#[cfg(feature = "client")] pub use destruction_draw::PieceBox
+destruction_draw::box_cut::cut_mesh	#[cfg(feature = "client")] pub fn cut_mesh(_: &[BoxCutPart], _: &[PieceBox], _: u8) -> Option<BoxCutSet>
+destruction_draw::box_cut::cut_mesh_with_options	#[cfg(feature = "client")] pub fn cut_mesh_with_options(_: &[BoxCutPart], _: &[PieceBox], _: u8, _: &BoxCutOptions) -> Option<BoxCutSet>
+destruction_draw::box_cut::default_cut_material	#[cfg(feature = "client")] pub fn default_cut_material() -> Arc<CpuMaterial>
+destruction_draw::box_cut::hash_piece_boxes	#[cfg(feature = "client")] pub fn hash_piece_boxes(_: &[PieceBox]) -> u64
 destruction_draw::load_destruction_meshes	#[cfg(feature = "client")] pub fn load_destruction_meshes(_: &mut AssetServer, _: &DestructibleAsset, _: Arc<CpuMaterial>, _: Arc<CpuMaterial>) -> Result<DestructionMeshSet, DestructionDrawError>
 destruction_draw::mesh_set_from_cooked	#[cfg(feature = "client")] pub fn mesh_set_from_cooked(_: &DestructibleAsset, _: &[Vec<CookedMesh>], _: Arc<CpuMaterial>, _: Arc<CpuMaterial>) -> Result<DestructionMeshSet, DestructionDrawError>
 destruction_draw::split_cooked_chunk	#[cfg(feature = "client")] pub fn split_cooked_chunk(_: &CookedMesh) -> Result<DestructionLodMeshes, CookedMeshValidationError>
@@ -4648,6 +5071,18 @@ det_debug::GizmoDebugSink impl DebugSink	#[cfg(feature = "client")] impl<G: Gizm
 det_debug::draw_det_debug	#[cfg(feature = "client")] pub fn draw_det_debug(_: Res<DetDebugDraw>, _: Option<Res<DetDebugColors>>, _: Gizmos<DetGizmos>)
 det_debug::sync_det_debug_from_host	pub fn sync_det_debug_from_host(_: Option<Res<SimHostHandle>>, _: Option<ResMut<DetDebugDraw>>)
 det_hover	pub mod det_hover
+det_hover::ContactParticipant	pub struct ContactParticipant { pub id: u64, pub tie: u64, pub hull: DetHoverHull, pub shape: HoverHullShape, pub body: HoverBody, pub input: DetHoverInput }
+det_hover::ContactParticipant impl Clone	derive(Clone)
+det_hover::ContactParticipant impl Debug	derive(Debug)
+det_hover::ContactParticipant impl PartialEq	derive(PartialEq)
+det_hover::ContactSim	pub struct ContactSim { pub contacts_applied: u32, pub events: Vec<HoverContactEvent>, pub state_hash: u64, pub hops: u32, pub jumps: u32, pub recovered: u32, pub skipped_obstacles: u32, pub bodies: Vec<HoverBody> }
+det_hover::ContactSim impl Clone	derive(Clone)
+det_hover::ContactSim impl Debug	derive(Debug)
+det_hover::ContactSim impl PartialEq	derive(PartialEq)
+det_hover::ContactSimRequest	pub struct ContactSimRequest<'a> { pub obstacles: &'a[DetHoverObstacle], pub world: &'a WorldPhysics, pub dt: f32, pub steps: u32, pub fast: bool }
+det_hover::ContactSimRequest impl Clone	derive(Clone)
+det_hover::ContactSimRequest impl Copy	derive(Copy)
+det_hover::ContactSimRequest impl Debug	derive(Debug)
 det_hover::DetHoverConfig	pub struct DetHoverConfig { pub world: WorldPhysics, pub dt: f32, pub follow_terrain: bool }
 det_hover::DetHoverConfig impl Clone	derive(Clone)
 det_hover::DetHoverConfig impl Copy	derive(Copy)
@@ -4655,6 +5090,23 @@ det_hover::DetHoverConfig impl Debug	derive(Debug)
 det_hover::DetHoverConfig impl Default	impl Default for DetHoverConfig
 det_hover::DetHoverConfig impl PartialEq	derive(PartialEq)
 det_hover::DetHoverConfig impl Resource	derive(Resource)
+det_hover::DetHoverContact	pub struct DetHoverContact { .. }
+det_hover::DetHoverContact impl Clone	derive(Clone)
+det_hover::DetHoverContact impl Component	derive(Component)
+det_hover::DetHoverContact impl Debug	derive(Debug)
+det_hover::DetHoverContact impl PartialEq	derive(PartialEq)
+det_hover::DetHoverContact::footprint	pub fn footprint(_: &DetHoverHull, _: f32, _: f32) -> Self
+det_hover::DetHoverContact::from_shape	pub fn from_shape(_: HoverHullShape) -> Self
+det_hover::DetHoverContact::shape	pub fn shape(&self) -> &HoverHullShape
+det_hover::DetHoverContacts	pub struct DetHoverContacts { .. }
+det_hover::DetHoverContacts impl Default	derive(Default)
+det_hover::DetHoverContacts impl Resource	derive(Resource)
+det_hover::DetHoverContacts::contact_hulls	pub fn contact_hulls(&self) -> u32
+det_hover::DetHoverContacts::contacts_applied	pub fn contacts_applied(&self) -> u32
+det_hover::DetHoverContacts::error	pub fn error(&self) -> Option<&'static str>
+det_hover::DetHoverContacts::events	pub fn events(&self) -> &[HoverContactEvent]
+det_hover::DetHoverContacts::skipped_obstacles	pub fn skipped_obstacles(&self) -> u32
+det_hover::DetHoverContacts::state_hash	pub fn state_hash(&self) -> u64
 det_hover::DetHoverFloor	pub struct DetHoverFloor(pub Arc<dyn FloorSampler + Send + Sync>);
 det_hover::DetHoverFloor impl Clone	derive(Clone)
 det_hover::DetHoverFloor impl Debug	impl Debug for DetHoverFloor
@@ -4709,6 +5161,12 @@ det_hover::DetHoverLean impl Copy	derive(Copy)
 det_hover::DetHoverLean impl Debug	derive(Debug)
 det_hover::DetHoverLean impl Default	derive(Default)
 det_hover::DetHoverLean impl PartialEq	derive(PartialEq)
+det_hover::DetHoverObstacle	pub struct DetHoverObstacle { pub id: u32, pub centre: [f32; 3], pub half: [f32; 3] }
+det_hover::DetHoverObstacle impl Clone	derive(Clone)
+det_hover::DetHoverObstacle impl Component	derive(Component)
+det_hover::DetHoverObstacle impl Copy	derive(Copy)
+det_hover::DetHoverObstacle impl Debug	derive(Debug)
+det_hover::DetHoverObstacle impl PartialEq	derive(PartialEq)
 det_hover::DetHoverPlugin	pub struct DetHoverPlugin;
 det_hover::DetHoverPlugin impl Default	derive(Default)
 det_hover::DetHoverPlugin impl Plugin	impl Plugin for DetHoverPlugin
@@ -4729,7 +5187,7 @@ det_hover::DetHoverState impl Default	impl Default for DetHoverState
 det_hover::DetHoverState impl PartialEq	derive(PartialEq)
 det_hover::DetHoverState impl ReplicateCodec	impl ReplicateCodec for DetHoverState
 det_hover::DetHoverState::at_rest	pub fn at_rest(_: [f32; 3], _: f32, _: &HoverParams) -> Self
-det_hover::DetHoverStats	pub struct DetHoverStats { pub ticks: u64, pub hulls: u32, pub recovered: u64, pub hops: u64, pub jumps: u64, pub duplicate_ids: u32, pub unordered: u32, pub skipped: u64 }
+det_hover::DetHoverStats	pub struct DetHoverStats { pub ticks: u64, pub hulls: u32, pub recovered: u64, pub hops: u64, pub jumps: u64, pub duplicate_ids: u32, pub unordered: u32, pub skipped: u64, pub contact_hulls: u32, pub contact_events: u32 }
 det_hover::DetHoverStats impl Clone	derive(Clone)
 det_hover::DetHoverStats impl Copy	derive(Copy)
 det_hover::DetHoverStats impl Debug	derive(Debug)
@@ -4794,6 +5252,15 @@ det_hover::colors::IN_AIR	#[cfg(feature = "client")] pub const IN_AIR: Color
 det_hover::colors::ON_CUSHION	#[cfg(feature = "client")] pub const ON_CUSHION: Color
 det_hover::colors::SAMPLE	#[cfg(feature = "client")] pub const SAMPLE: Color
 det_hover::compute_lean_of	pub fn compute_lean_of(_: &DetHoverHull, _: &HoverState, _: &DetHoverInput) -> DetHoverLean
+det_hover::contacts	pub mod contacts
+det_hover::contacts::ContactParticipant	pub use det_hover::ContactParticipant
+det_hover::contacts::ContactSim	pub use det_hover::ContactSim
+det_hover::contacts::ContactSimRequest	pub use det_hover::ContactSimRequest
+det_hover::contacts::DetHoverContact	pub use det_hover::DetHoverContact
+det_hover::contacts::DetHoverContacts	pub use det_hover::DetHoverContacts
+det_hover::contacts::DetHoverObstacle	pub use det_hover::DetHoverObstacle
+det_hover::contacts::simulate_hover_contacts	pub use det_hover::simulate_hover_contacts
+det_hover::contacts::step_det_hover_contacts	pub use det_hover::step_det_hover_contacts
 det_hover::hop_speed	pub fn hop_speed(_: &DetHoverHull, _: &WorldPhysics, _: f32) -> f32
 det_hover::hoverhull_migration_sources	pub fn hoverhull_migration_sources() -> Vec<u32>
 det_hover::hoverhull_schema_fingerprint	pub fn hoverhull_schema_fingerprint() -> String
@@ -4830,7 +5297,9 @@ det_hover::probe::ProbeScript::name	pub const fn name(self) -> &'static str
 det_hover::probe::forward_speed	pub fn forward_speed(_: &HoverState) -> f32
 det_hover::probe::probe	pub fn probe(_: &DetHoverHull, _: &WorldPhysics, _: f32, _: ProbeScript) -> ProbeNumbers
 det_hover::probe::probe_traced	pub fn probe_traced(_: &DetHoverHull, _: &WorldPhysics, _: f32, _: ProbeScript, _: &mut dyn FnMut(u32, &HoverBody)) -> ProbeNumbers
-det_hover::step_det_hover_hulls	pub fn step_det_hover_hulls(_: Res<DetHoverConfig>, _: Res<DetHoverFloor>, _: ResMut<DetHoverStats>, _: Local<HopSpeedCache>, _: Local<Vec<(u64, u64, Entity)>>, _: Query<(Entity, &DetHoverId), OwnHull>, _: Query<(), (OwnHull, Without<DetHoverId>)>, _: Query<(&DetHoverHull, &mut DetHoverState, &DetHoverInput)>)
+det_hover::simulate_hover_contacts	pub fn simulate_hover_contacts<S: FloorSampler + ?Sized>(_: &mut[ContactParticipant], _: &S, _: &ContactSimRequest<'_>) -> Result<ContactSim, HoverSeamError>
+det_hover::step_det_hover_contacts	pub fn step_det_hover_contacts(_: Res<DetHoverConfig>, _: Res<DetHoverFloor>, _: ResMut<DetHoverStats>, _: ResMut<DetHoverContacts>, _: Query<ContactRow<'_>, ContactHullFilter>, _: Query<&DetHoverObstacle>)
+det_hover::step_det_hover_hulls	pub fn step_det_hover_hulls(_: Res<DetHoverConfig>, _: Res<DetHoverFloor>, _: ResMut<DetHoverStats>, _: Local<HopSpeedCache>, _: Local<Vec<(u64, u64, Entity)>>, _: Query<(Entity, &DetHoverId), OwnHull>, _: Query<(), (OwnHull, Without<DetHoverId>)>, _: Query<(&DetHoverHull, &mut DetHoverState, &DetHoverInput), Without<DetHoverContact>>)
 det_hover::tick_hull	pub fn tick_hull<S: FloorSampler + ?Sized>(_: &DetHoverHull, _: &mut HoverBody, _: &DetHoverInput, _: &S, _: &WorldPhysics, _: f32, _: f32) -> DetHoverTick
 dev_launch	pub mod dev_launch
 dev_launch::ARG	pub const ARG: &str
@@ -4951,6 +5420,23 @@ dialogue::play_line	#[cfg(feature = "client")] pub fn play_line(_: &mut World, _
 dialogue::resolve_line	#[cfg(feature = "client")] pub fn resolve_line(_: &DialogueLibrary, _: Option<&Localization>, _: &DialogueRequest) -> Result<ResolvedLine, DialogueError>
 dialogue::stop_line	#[cfg(feature = "client")] pub fn stop_line(_: &mut World, _: Option<DialogueHandle>, _: u32) -> Result<usize, DialogueError>
 dialogue::validate_dialogues	#[cfg(feature = "client")] pub fn validate_dialogues(_: &DialogueLibrary, _: &DialogueValidateEnv<'_>) -> Vec<DialogueIssue>
+effect_input_drive	pub mod effect_input_drive
+effect_input_drive::EffectInputDrive	#[cfg(feature = "client")] pub struct EffectInputDrive { pub state: regia_vfx::inputs::EffectInputState }
+effect_input_drive::EffectInputDrive impl Clone	#[cfg(feature = "client")] derive(Clone)
+effect_input_drive::EffectInputDrive impl Component	#[cfg(feature = "client")] derive(Component)
+effect_input_drive::EffectInputDrive impl Debug	#[cfg(feature = "client")] derive(Debug)
+effect_input_drive::EffectInputDrive impl Default	#[cfg(feature = "client")] derive(Default)
+effect_input_drive::EffectInputOrder	pub struct EffectInputOrder { pub input: String, pub clear: bool, pub number: Option<f32>, pub color: Option<[f32; 4]>, pub blend_seconds: f32 }
+effect_input_drive::EffectInputOrder impl Clone	derive(Clone)
+effect_input_drive::EffectInputOrder impl Debug	derive(Debug)
+effect_input_drive::EffectInputOrder impl PartialEq	derive(PartialEq)
+effect_input_drive::EffectInputOrders	pub struct EffectInputOrders { pub pending: Vec<EffectInputOrder> }
+effect_input_drive::EffectInputOrders impl Clone	derive(Clone)
+effect_input_drive::EffectInputOrders impl Component	derive(Component)
+effect_input_drive::EffectInputOrders impl Debug	derive(Debug)
+effect_input_drive::EffectInputOrders impl Default	derive(Default)
+effect_input_drive::EffectInputOrders impl PartialEq	derive(PartialEq)
+effect_input_drive::drain_effect_input_orders	#[cfg(feature = "client")] pub fn drain_effect_input_orders(_: Res<regia_app::Time>, _: Query<(&mut EffectInputOrders, &mut EffectInputDrive)>)
 explosion	pub mod explosion
 explosion::Explosion	pub struct Explosion { pub center: Vec3, pub tnt_kg: f32, pub radius: f32, pub impulse: f32, pub falloff: Falloff, pub upward_bias: f32, pub occlusion: Occlusion, pub torque: f32, pub seed: u64, pub ignore: Option<Entity>, pub destruction: bool, pub gust: bool, pub fx: bool }
 explosion::Explosion impl Clone	derive(Clone)
@@ -5280,7 +5766,7 @@ extension::Registration impl Eq	#[cfg(feature = "client")] derive(Eq)
 extension::Registration impl Ord	#[cfg(feature = "client")] derive(Ord)
 extension::Registration impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 extension::Registration impl PartialOrd	#[cfg(feature = "client")] derive(PartialOrd)
-extension::RegistrationKind	#[cfg(feature = "client")] pub enum RegistrationKind { Plugin, AssetLoader, AgentMethod, Settings, ContentMount, FeaturePack, Importer, EditorPanel, Inspector, RenderPass, SystemSet, EditorAction, AssetTool, ViewportTool, Overlay, EditorSetting, BuildHook, EditorWorkspace, EditorEventHandler, EditorStartup, LocGatherSource, AssetValidator }
+extension::RegistrationKind	#[cfg(feature = "client")] pub enum RegistrationKind { Plugin, AssetLoader, AgentMethod, Settings, ContentMount, FeaturePack, Importer, EditorPanel, Inspector, RenderPass, SystemSet, EditorAction, AssetTool, ViewportTool, Overlay, EditorSetting, BuildHook, EditorWorkspace, EditorEventHandler, EditorStartup, LocGatherSource, AssetValidator, BrowserColumn, BrowserBadge, BrowserDropHandler, BrowserSourceRoot, DocumentHook }
 extension::RegistrationKind impl Clone	#[cfg(feature = "client")] derive(Clone)
 extension::RegistrationKind impl Copy	#[cfg(feature = "client")] derive(Copy)
 extension::RegistrationKind impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5685,23 +6171,45 @@ feedback::BundleFile impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::BundleFile impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::BundleFile impl Eq	#[cfg(feature = "client")] derive(Eq)
 feedback::BundleFile impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-feedback::BundleInfo	#[cfg(feature = "client")] pub struct BundleInfo { pub name: String, pub path: PathBuf, pub bytes: u64, pub category: FeedbackCategory, pub entries: Vec<String> }
+feedback::BundleFiles	#[cfg(feature = "client")] pub struct BundleFiles { pub log_dirs: Vec<(PathBuf, LogPattern)>, pub keep_logs: usize, pub extra_logs: Vec<PathBuf>, pub crash_dirs: Vec<PathBuf>, pub keep_crashes: usize, pub crash_names: Vec<LogPattern>, pub replay_dirs: Vec<PathBuf>, pub replay_ext: Vec<String>, pub content: Vec<ContentFolder> }
+feedback::BundleFiles impl Clone	#[cfg(feature = "client")] derive(Clone)
+feedback::BundleFiles impl Debug	#[cfg(feature = "client")] derive(Debug)
+feedback::BundleFiles impl Default	#[cfg(feature = "client")] impl Default for BundleFiles
+feedback::BundleFiles impl Eq	#[cfg(feature = "client")] derive(Eq)
+feedback::BundleFiles impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+feedback::BundleFiles::configured	#[cfg(feature = "client")] pub fn configured(&self) -> Vec<FilePart>
+feedback::BundleFiles::is_empty	#[cfg(feature = "client")] pub fn is_empty(&self) -> bool
+feedback::BundleFiles::only	#[cfg(feature = "client")] pub fn only(&self, _: &[FilePart]) -> Self
+feedback::BundleInfo	#[cfg(feature = "client")] pub struct BundleInfo { pub name: String, pub path: PathBuf, pub bytes: u64, pub category: FeedbackCategory, pub entries: Vec<String>, pub parts: BundleParts }
 feedback::BundleInfo impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::BundleInfo impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::BundleInfo impl Eq	#[cfg(feature = "client")] derive(Eq)
 feedback::BundleInfo impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-feedback::BundleInput	#[cfg(feature = "client")] pub struct BundleInput { pub category: FeedbackCategory, pub note: String, pub unix_ms: u64, pub screenshot: Option<CapturedImage>, pub screenshot_missing: Option<String>, pub frames: Vec<FrameSample>, pub window_s: f64, pub system: SystemInfo, pub settings_ron: Option<String>, pub render_problems: Option<Vec<(String, String)>>, pub log_tail: Vec<LogRecord>, pub build: BuildInfo, pub package_build_info: Option<String>, pub host: Vec<(String, String)>, pub crash: Option<CrashDetails>, pub native_crash: Option<NativeCrash>, pub gpu_errors: Option<u64>, pub gpu_breadcrumbs: Option<GpuBreadcrumbs>, pub pipeline_cache: Option<super::PipelineCacheAttachment>, pub pipeline_cache_max_bytes: u64, pub pipeline_cache_disk_only: bool }
+feedback::BundleInput	#[cfg(feature = "client")] pub struct BundleInput { pub category: FeedbackCategory, pub note: String, pub unix_ms: u64, pub screenshot: Option<CapturedImage>, pub screenshot_missing: Option<String>, pub frames: Vec<FrameSample>, pub window_s: f64, pub system: SystemInfo, pub settings_ron: Option<String>, pub render_problems: Option<Vec<(String, String)>>, pub log_tail: Vec<LogRecord>, pub build: BuildInfo, pub package_build_info: Option<String>, pub host: Vec<(String, String)>, pub crash: Option<CrashDetails>, pub native_crash: Option<NativeCrash>, pub gpu_errors: Option<u64>, pub gpu_breadcrumbs: Option<GpuBreadcrumbs>, pub pipeline_cache: Option<super::PipelineCacheAttachment>, pub pipeline_cache_max_bytes: u64, pub pipeline_cache_disk_only: bool, pub files: BundleFiles }
 feedback::BundleInput impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::BundleInput impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::BundleInput::host_field	#[cfg(feature = "client")] pub fn host_field(&self, _: &str) -> Option<&str>
 feedback::BundleInput::new	#[cfg(feature = "client")] pub fn new(_: FeedbackCategory, _: impl Into<String>) -> Self
+feedback::BundleParts	#[cfg(feature = "client")] pub struct BundleParts { pub logs: Vec<String>, pub crashes: Vec<String>, pub replay: Option<String>, pub content_files: usize, pub skipped: Vec<SkippedPart> }
+feedback::BundleParts impl Clone	#[cfg(feature = "client")] derive(Clone)
+feedback::BundleParts impl Debug	#[cfg(feature = "client")] derive(Debug)
+feedback::BundleParts impl Default	#[cfg(feature = "client")] derive(Default)
+feedback::BundleParts impl Eq	#[cfg(feature = "client")] derive(Eq)
+feedback::BundleParts impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+feedback::BundleParts::to_json	#[cfg(feature = "client")] pub fn to_json(&self) -> Value
 feedback::CRASH_NOTICE_SECONDS	#[cfg(feature = "client")] pub const CRASH_NOTICE_SECONDS: f64
-feedback::CaptureOptions	#[cfg(feature = "client")] pub struct CaptureOptions { pub category: FeedbackCategory, pub note: String, pub screenshot: bool }
+feedback::CaptureOptions	#[cfg(feature = "client")] pub struct CaptureOptions { pub category: FeedbackCategory, pub note: String, pub screenshot: bool, pub include: Option<Vec<FilePart>> }
 feedback::CaptureOptions impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::CaptureOptions impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::CaptureOptions impl Default	#[cfg(feature = "client")] impl Default for CaptureOptions
 feedback::CaptureOptions impl Eq	#[cfg(feature = "client")] derive(Eq)
 feedback::CaptureOptions impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+feedback::ContentFolder	#[cfg(feature = "client")] pub struct ContentFolder { pub label: String, pub root: PathBuf }
+feedback::ContentFolder impl Clone	#[cfg(feature = "client")] derive(Clone)
+feedback::ContentFolder impl Debug	#[cfg(feature = "client")] derive(Debug)
+feedback::ContentFolder impl Eq	#[cfg(feature = "client")] derive(Eq)
+feedback::ContentFolder impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+feedback::ContentFolder::new	#[cfg(feature = "client")] pub fn new(_: impl Into<String>, _: impl Into<PathBuf>) -> Self
 feedback::CrashDetails	#[cfg(feature = "client")] pub struct CrashDetails { pub message: String, pub location: String, pub backtrace: String, pub thread: String, pub label: String }
 feedback::CrashDetails impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::CrashDetails impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5735,6 +6243,18 @@ feedback::FeedbackRecorder	#[cfg(feature = "client")] pub struct FeedbackRecorde
 feedback::FeedbackRecorder impl Default	#[cfg(feature = "client")] derive(Default)
 feedback::FeedbackRecorder impl Resource	#[cfg(feature = "client")] derive(Resource)
 feedback::FeedbackWritten	#[cfg(feature = "client")] pub use prelude::FeedbackWritten
+feedback::FilePart	#[cfg(feature = "client")] pub enum FilePart { Logs, Crashes, Replay, Content }
+feedback::FilePart impl Clone	#[cfg(feature = "client")] derive(Clone)
+feedback::FilePart impl Copy	#[cfg(feature = "client")] derive(Copy)
+feedback::FilePart impl Debug	#[cfg(feature = "client")] derive(Debug)
+feedback::FilePart impl Eq	#[cfg(feature = "client")] derive(Eq)
+feedback::FilePart impl Hash	#[cfg(feature = "client")] derive(Hash)
+feedback::FilePart impl Ord	#[cfg(feature = "client")] derive(Ord)
+feedback::FilePart impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+feedback::FilePart impl PartialOrd	#[cfg(feature = "client")] derive(PartialOrd)
+feedback::FilePart::ALL	#[cfg(feature = "client")] pub const ALL: [Self; 4]
+feedback::FilePart::as_str	#[cfg(feature = "client")] pub fn as_str(self) -> &'static str
+feedback::FilePart::parse	#[cfg(feature = "client")] pub fn parse(_: &str) -> Option<Self>
 feedback::FrameRing	#[cfg(feature = "client")] pub struct FrameRing { .. }
 feedback::FrameRing impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::FrameRing::for_each	#[cfg(feature = "client")] pub fn for_each(&self, _: impl FnMut(&FrameSample))
@@ -5758,6 +6278,16 @@ feedback::FrameSampler impl Default	#[cfg(feature = "client")] derive(Default)
 feedback::FrameSampler::sample	#[cfg(feature = "client")] pub fn sample(&mut self, _: Option<&RealTime>, _: Option<&RuntimeRenderer>) -> Option<FrameSample>
 feedback::FrameSampler::sample_at	#[cfg(feature = "client")] pub fn sample_at(&mut self, _: f64, _: f32, _: Option<&regia_render::FrameRenderer>) -> FrameSample
 feedback::HostProvider	#[cfg(feature = "client")] pub type HostProvider = Arc<dyn Fn(&World) -> Vec<(String, String)> + Send + Sync>
+feedback::LogPattern	#[cfg(feature = "client")] pub struct LogPattern { pub prefix: String, pub suffix: String }
+feedback::LogPattern impl Clone	#[cfg(feature = "client")] derive(Clone)
+feedback::LogPattern impl Debug	#[cfg(feature = "client")] derive(Debug)
+feedback::LogPattern impl Default	#[cfg(feature = "client")] derive(Default)
+feedback::LogPattern impl Eq	#[cfg(feature = "client")] derive(Eq)
+feedback::LogPattern impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+feedback::LogPattern::any	#[cfg(feature = "client")] pub fn any() -> Self
+feedback::LogPattern::ending	#[cfg(feature = "client")] pub fn ending(_: impl Into<String>) -> Self
+feedback::LogPattern::matches	#[cfg(feature = "client")] pub fn matches(&self, _: &str) -> bool
+feedback::LogPattern::new	#[cfg(feature = "client")] pub fn new(_: impl Into<String>, _: impl Into<String>) -> Self
 feedback::NativeCrash	#[cfg(feature = "client")] pub struct NativeCrash { pub signal: u32, pub code: i32, pub address: u64, pub pid: u32, pub tid: u32, pub thread: String, pub minidump: Option<Vec<u8>>, pub minidump_error: Option<String>, pub platform: String, pub stack: Vec<String> }
 feedback::NativeCrash impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::NativeCrash impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5813,6 +6343,11 @@ feedback::RenderTimingSample impl PartialEq	#[cfg(feature = "client")] derive(Pa
 feedback::RenderTimingSample impl Serialize	#[cfg(feature = "client")] derive(Serialize)
 feedback::RenderTimingSample::inactive	#[cfg(feature = "client")] pub fn inactive(&mut self, _: bool, _: bool)
 feedback::SCREENSHOT_TIMEOUT_FRAMES	#[cfg(feature = "client")] pub const SCREENSHOT_TIMEOUT_FRAMES: u32
+feedback::SkippedPart	#[cfg(feature = "client")] pub struct SkippedPart { pub part: FilePart, pub why: String }
+feedback::SkippedPart impl Clone	#[cfg(feature = "client")] derive(Clone)
+feedback::SkippedPart impl Debug	#[cfg(feature = "client")] derive(Debug)
+feedback::SkippedPart impl Eq	#[cfg(feature = "client")] derive(Eq)
+feedback::SkippedPart impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 feedback::SystemInfo	#[cfg(feature = "client")] pub struct SystemInfo { pub os: OsInfo, pub cpu_model: String, pub gpu: String }
 feedback::SystemInfo impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::SystemInfo impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5868,6 +6403,20 @@ feedback::crash::write_validation_breadcrumb_bundle	#[cfg(feature = "client")] p
 feedback::feedback_folder	#[cfg(feature = "client")] pub fn feedback_folder(_: &World) -> Option<PathBuf>
 feedback::feedback_should_run	#[cfg(feature = "client")] pub fn feedback_should_run(_: Res<Feedback>, _: Res<FeedbackConfig>, _: Option<Res<Keyboard>>, _: Option<Res<Actions>>, _: Option<Res<Messages<UiEvent>>>) -> bool
 feedback::feedback_update	#[cfg(feature = "client")] pub fn feedback_update(_: &mut World)
+feedback::files	#[cfg(feature = "client")] pub mod files
+feedback::files::BundleFiles	#[cfg(feature = "client")] pub use feedback::BundleFiles
+feedback::files::BundleParts	#[cfg(feature = "client")] pub use feedback::BundleParts
+feedback::files::ContentFolder	#[cfg(feature = "client")] pub use feedback::ContentFolder
+feedback::files::FilePart	#[cfg(feature = "client")] pub use feedback::FilePart
+feedback::files::KEEP_CRASHES	#[cfg(feature = "client")] pub const KEEP_CRASHES: usize
+feedback::files::KEEP_LOGS	#[cfg(feature = "client")] pub const KEEP_LOGS: usize
+feedback::files::LogPattern	#[cfg(feature = "client")] pub use feedback::LogPattern
+feedback::files::MAX_BINARY_BYTES	#[cfg(feature = "client")] pub const MAX_BINARY_BYTES: u64
+feedback::files::MAX_CONTENT_DEPTH	#[cfg(feature = "client")] pub const MAX_CONTENT_DEPTH: usize
+feedback::files::MAX_CONTENT_FILES	#[cfg(feature = "client")] pub const MAX_CONTENT_FILES: usize
+feedback::files::MAX_HASH_BYTES	#[cfg(feature = "client")] pub const MAX_HASH_BYTES: u64
+feedback::files::MAX_TEXT_BYTES	#[cfg(feature = "client")] pub const MAX_TEXT_BYTES: u64
+feedback::files::SkippedPart	#[cfg(feature = "client")] pub use feedback::SkippedPart
 feedback::hitch_report	#[cfg(feature = "client")] pub fn hitch_report(_: &[FrameSample]) -> HitchReport
 feedback::install_crash_hook	#[cfg(feature = "client")] pub fn install_crash_hook()
 feedback::list_bundles	#[cfg(feature = "client")] pub fn list_bundles(_: &Path) -> Vec<BundleFile>
@@ -6357,7 +6906,7 @@ functional::Relation impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
 functional::Relation impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
 functional::Relation::holds	#[cfg(feature = "functional-tests")] pub fn holds<T: PartialOrd>(self, _: &T, _: &T) -> bool
 functional::Relation::symbol	#[cfg(feature = "functional-tests")] pub fn symbol(self) -> &'static str
-functional::RunOptions	#[cfg(feature = "functional-tests")] pub struct RunOptions { pub seed: u64, pub update_expected: bool, pub looped: bool, pub params: BTreeMap<String, String>, pub level: String, pub project_root: Option<std::path::PathBuf> }
+functional::RunOptions	#[cfg(feature = "functional-tests")] pub struct RunOptions { pub seed: u64, pub update_expected: bool, pub looped: bool, pub params: BTreeMap<String, String>, pub level: String, pub project_root: Option<std::path::PathBuf>, pub reload_each_test: bool }
 functional::RunOptions impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
 functional::RunOptions impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
 functional::RunOptions impl Default	#[cfg(feature = "functional-tests")] derive(Default)
@@ -6369,7 +6918,12 @@ functional::Runner impl Resource	#[cfg(feature = "functional-tests")] derive(Res
 functional::Runner::abort	#[cfg(feature = "functional-tests")] pub fn abort(&mut self, _: &str)
 functional::Runner::advance	#[cfg(feature = "functional-tests")] pub fn advance(&mut self, _: &mut World)
 functional::Runner::bless	#[cfg(feature = "functional-tests")] pub fn bless(&mut self, _: &str, _: Option<&str>) -> Result<usize, String>
+functional::Runner::current_step	#[cfg(feature = "functional-tests")] pub fn current_step(&self) -> Option<&str>
+functional::Runner::current_test_name	#[cfg(feature = "functional-tests")] pub fn current_test_name(&self) -> Option<&str>
+functional::Runner::finish_after_current	#[cfg(feature = "functional-tests")] pub fn finish_after_current(&mut self)
+functional::Runner::has_opened_set	#[cfg(feature = "functional-tests")] pub fn has_opened_set(&self) -> bool
 functional::Runner::is_active	#[cfg(feature = "functional-tests")] pub fn is_active(&self) -> bool
+functional::Runner::is_done	#[cfg(feature = "functional-tests")] pub fn is_done(&self) -> bool
 functional::Runner::iterations	#[cfg(feature = "functional-tests")] pub fn iterations(&self) -> u64
 functional::Runner::progress	#[cfg(feature = "functional-tests")] pub fn progress(&self) -> (usize, usize)
 functional::Runner::report	#[cfg(feature = "functional-tests")] pub fn report(&self) -> &TestReport
@@ -6568,13 +7122,108 @@ functional::formats	#[cfg(feature = "functional-tests")] pub mod formats
 functional::formats::EXPECTED_VALUES_VERSION	#[cfg(feature = "functional-tests")] pub const EXPECTED_VALUES_VERSION: u32
 functional::formats::FUNCTEST_SCRIPT_VERSION	#[cfg(feature = "functional-tests")] pub const FUNCTEST_SCRIPT_VERSION: u32
 functional::formats::FUNCTIONAL_TEST_VERSION	#[cfg(feature = "functional-tests")] pub const FUNCTIONAL_TEST_VERSION: u32
+functional::formats::TEST_PRESETS_VERSION	#[cfg(feature = "functional-tests")] pub const TEST_PRESETS_VERSION: u32
 functional::formats::TEST_REPORT_VERSION	#[cfg(feature = "functional-tests")] pub const TEST_REPORT_VERSION: u32
 functional::formats::expected_values_fingerprint	#[cfg(feature = "functional-tests")] pub fn expected_values_fingerprint() -> String
 functional::formats::functest_script_fingerprint	#[cfg(feature = "functional-tests")] pub fn functest_script_fingerprint() -> String
 functional::formats::functional_test_fingerprint	#[cfg(feature = "functional-tests")] pub fn functional_test_fingerprint() -> String
+functional::formats::test_presets_migration_sources	#[cfg(feature = "functional-tests")] pub fn test_presets_migration_sources() -> Vec<u32>
+functional::formats::test_presets_schema_fingerprint	#[cfg(feature = "functional-tests")] pub fn test_presets_schema_fingerprint() -> String
 functional::formats::test_report_fingerprint	#[cfg(feature = "functional-tests")] pub fn test_report_fingerprint() -> String
 functional::formats::test_report_migration_sources	#[cfg(feature = "functional-tests")] pub use functional::report::test_report_migration_sources
 functional::functional_tick	#[cfg(feature = "functional-tests")] pub fn functional_tick(_: &mut World)
+functional::presets	#[cfg(feature = "functional-tests")] pub mod presets
+functional::presets::BUILTIN_PRESETS	#[cfg(feature = "functional-tests")] pub const BUILTIN_PRESETS: [&str; 3]
+functional::presets::GroupBy	#[cfg(feature = "functional-tests")] pub enum GroupBy { Path, Tag, Level, Result }
+functional::presets::GroupBy impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::GroupBy impl Copy	#[cfg(feature = "functional-tests")] derive(Copy)
+functional::presets::GroupBy impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::GroupBy impl Default	#[cfg(feature = "functional-tests")] derive(Default)
+functional::presets::GroupBy impl Deserialize	#[cfg(feature = "functional-tests")] derive(Deserialize)
+functional::presets::GroupBy impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::GroupBy impl Hash	#[cfg(feature = "functional-tests")] derive(Hash)
+functional::presets::GroupBy impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::GroupBy impl Serialize	#[cfg(feature = "functional-tests")] derive(Serialize)
+functional::presets::GroupBy::ALL	#[cfg(feature = "functional-tests")] pub const ALL: [Self; 4]
+functional::presets::GroupBy::name	#[cfg(feature = "functional-tests")] pub fn name(self) -> &'static str
+functional::presets::GroupBy::parse	#[cfg(feature = "functional-tests")] pub fn parse(_: &str) -> Option<Self>
+functional::presets::MAX_PRESET_NAME	#[cfg(feature = "functional-tests")] pub const MAX_PRESET_NAME: usize
+functional::presets::MAX_REPEAT	#[cfg(feature = "functional-tests")] pub const MAX_REPEAT: u32
+functional::presets::MAX_TEST_PRESETS_BYTES	#[cfg(feature = "functional-tests")] pub const MAX_TEST_PRESETS_BYTES: usize
+functional::presets::PresetsError	#[cfg(feature = "functional-tests")] pub struct PresetsError(pub String);
+functional::presets::PresetsError impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::PresetsError impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::PresetsError impl Display	#[cfg(feature = "functional-tests")] impl Display for PresetsError
+functional::presets::PresetsError impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::PresetsError impl Error	#[cfg(feature = "functional-tests")] impl Error for PresetsError
+functional::presets::PresetsError impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::RowStatus	#[cfg(feature = "functional-tests")] pub enum RowStatus { Passed, Failed, Errored, Skipped, NotRun }
+functional::presets::RowStatus impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::RowStatus impl Copy	#[cfg(feature = "functional-tests")] derive(Copy)
+functional::presets::RowStatus impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::RowStatus impl Deserialize	#[cfg(feature = "functional-tests")] derive(Deserialize)
+functional::presets::RowStatus impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::RowStatus impl Hash	#[cfg(feature = "functional-tests")] derive(Hash)
+functional::presets::RowStatus impl Ord	#[cfg(feature = "functional-tests")] derive(Ord)
+functional::presets::RowStatus impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::RowStatus impl PartialOrd	#[cfg(feature = "functional-tests")] derive(PartialOrd)
+functional::presets::RowStatus impl Serialize	#[cfg(feature = "functional-tests")] derive(Serialize)
+functional::presets::RowStatus::ALL	#[cfg(feature = "functional-tests")] pub const ALL: [Self; 5]
+functional::presets::RowStatus::name	#[cfg(feature = "functional-tests")] pub fn name(self) -> &'static str
+functional::presets::RowStatus::of	#[cfg(feature = "functional-tests")] pub fn of(_: bool, _: Option<&TestRecord>) -> Self
+functional::presets::RowStatus::parse	#[cfg(feature = "functional-tests")] pub fn parse(_: &str) -> Option<Self>
+functional::presets::RunSettings	#[cfg(feature = "functional-tests")] pub struct RunSettings { pub repeat: u32, pub stop_on_failure: bool, pub isolated_reload: bool }
+functional::presets::RunSettings impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::RunSettings impl Copy	#[cfg(feature = "functional-tests")] derive(Copy)
+functional::presets::RunSettings impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::RunSettings impl Default	#[cfg(feature = "functional-tests")] impl Default for RunSettings
+functional::presets::RunSettings impl Deserialize	#[cfg(feature = "functional-tests")] derive(Deserialize)
+functional::presets::RunSettings impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::RunSettings impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::RunSettings impl Serialize	#[cfg(feature = "functional-tests")] derive(Serialize)
+functional::presets::StatusToggles	#[cfg(feature = "functional-tests")] pub struct StatusToggles { pub passed: bool, pub failed: bool, pub errored: bool, pub skipped: bool, pub not_run: bool, pub has_warnings: bool }
+functional::presets::StatusToggles impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::StatusToggles impl Copy	#[cfg(feature = "functional-tests")] derive(Copy)
+functional::presets::StatusToggles impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::StatusToggles impl Default	#[cfg(feature = "functional-tests")] impl Default for StatusToggles
+functional::presets::StatusToggles impl Deserialize	#[cfg(feature = "functional-tests")] derive(Deserialize)
+functional::presets::StatusToggles impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::StatusToggles impl Hash	#[cfg(feature = "functional-tests")] derive(Hash)
+functional::presets::StatusToggles impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::StatusToggles impl Serialize	#[cfg(feature = "functional-tests")] derive(Serialize)
+functional::presets::StatusToggles::flag_mut	#[cfg(feature = "functional-tests")] pub fn flag_mut(&mut self, _: RowStatus) -> &mut bool
+functional::presets::StatusToggles::shows	#[cfg(feature = "functional-tests")] pub fn shows(&self, _: RowStatus) -> bool
+functional::presets::StatusToggles::to_json	#[cfg(feature = "functional-tests")] pub fn to_json(&self) -> serde_json::Value
+functional::presets::TEST_PRESETS_FORMAT_VERSION	#[cfg(feature = "functional-tests")] pub const TEST_PRESETS_FORMAT_VERSION: u32
+functional::presets::TEST_PRESETS_PATH	#[cfg(feature = "functional-tests")] pub const TEST_PRESETS_PATH: &str
+functional::presets::TestPreset	#[cfg(feature = "functional-tests")] pub struct TestPreset { pub name: String, pub selection: Vec<String>, pub filter: String, pub statuses: StatusToggles, pub group: GroupBy, pub run: RunSettings }
+functional::presets::TestPreset impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::TestPreset impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::TestPreset impl Deserialize	#[cfg(feature = "functional-tests")] derive(Deserialize)
+functional::presets::TestPreset impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::TestPreset impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::TestPreset impl Serialize	#[cfg(feature = "functional-tests")] derive(Serialize)
+functional::presets::TestPreset::named	#[cfg(feature = "functional-tests")] pub fn named(_: impl Into<String>) -> Self
+functional::presets::TestPresetsFile	#[cfg(feature = "functional-tests")] pub struct TestPresetsFile { pub format_version: u32, pub presets: Vec<TestPreset> }
+functional::presets::TestPresetsFile impl Clone	#[cfg(feature = "functional-tests")] derive(Clone)
+functional::presets::TestPresetsFile impl Debug	#[cfg(feature = "functional-tests")] derive(Debug)
+functional::presets::TestPresetsFile impl Default	#[cfg(feature = "functional-tests")] impl Default for TestPresetsFile
+functional::presets::TestPresetsFile impl Deserialize	#[cfg(feature = "functional-tests")] derive(Deserialize)
+functional::presets::TestPresetsFile impl Eq	#[cfg(feature = "functional-tests")] derive(Eq)
+functional::presets::TestPresetsFile impl PartialEq	#[cfg(feature = "functional-tests")] derive(PartialEq)
+functional::presets::TestPresetsFile impl Serialize	#[cfg(feature = "functional-tests")] derive(Serialize)
+functional::presets::TestPresetsFile::find	#[cfg(feature = "functional-tests")] pub fn find(&self, _: &str) -> Option<&TestPreset>
+functional::presets::TestPresetsFile::from_ron	#[cfg(feature = "functional-tests")] pub fn from_ron(_: &str) -> Result<Self, PresetsError>
+functional::presets::TestPresetsFile::remove	#[cfg(feature = "functional-tests")] pub fn remove(&mut self, _: &str) -> bool
+functional::presets::TestPresetsFile::to_ron_string	#[cfg(feature = "functional-tests")] pub fn to_ron_string(&self) -> Result<String, PresetsError>
+functional::presets::TestPresetsFile::upsert	#[cfg(feature = "functional-tests")] pub fn upsert(&mut self, _: TestPreset) -> Result<bool, PresetsError>
+functional::presets::TestPresetsFile::validate	#[cfg(feature = "functional-tests")] pub fn validate(&self) -> Result<(), PresetsError>
+functional::presets::load	#[cfg(feature = "functional-tests")] pub fn load(_: &Path) -> Result<TestPresetsFile, PresetsError>
+functional::presets::preset_name_problem	#[cfg(feature = "functional-tests")] pub fn preset_name_problem(_: &str) -> Option<&'static str>
+functional::presets::presets_path	#[cfg(feature = "functional-tests")] pub fn presets_path(_: &Path) -> PathBuf
+functional::presets::save	#[cfg(feature = "functional-tests")] pub fn save(_: &Path, _: &TestPresetsFile) -> Result<(), PresetsError>
+functional::presets::test_presets_migration_sources	#[cfg(feature = "functional-tests")] pub use functional::formats::test_presets_migration_sources
+functional::presets::test_presets_schema_fingerprint	#[cfg(feature = "functional-tests")] pub use functional::formats::test_presets_schema_fingerprint
 functional::report	#[cfg(feature = "functional-tests")] pub mod report
 functional::report::EXIT_ABORTED	#[cfg(feature = "functional-tests")] pub const EXIT_ABORTED: i32
 functional::report::EXIT_FAILED	#[cfg(feature = "functional-tests")] pub const EXIT_FAILED: i32
@@ -9291,6 +9940,7 @@ prelude::CharacterInput impl Debug	derive(Debug)
 prelude::CharacterInput impl Default	derive(Default)
 prelude::CharacterInput impl Reflect	derive(Reflect)
 prelude::CharacterMovement	pub struct CharacterMovement { pub radius: f32, pub half_height: f32, pub max_walk_speed: f32, pub sprint_speed_multiplier: f32, pub acceleration: f32, pub braking_deceleration: f32, pub ground_friction: f32, pub air_control: f32, pub jump_velocity: f32, pub max_jumps: u8, pub coyote_time: f32, pub jump_buffer_time: f32, pub gravity_scale: f32, pub max_slope_angle: f32, pub step_height: f32, pub snap_to_ground_distance: f32, pub crouch_half_height: f32, pub crouch_speed_multiplier: f32, pub mass: f32, pub rotation_mode: RotationMode, pub turn_rate: f32, pub mode: MovementMode }
+prelude::CharacterMovement impl CharacterStep	impl<M: DetMover + ?Sized> CharacterStep<M> for CharacterMovement
 prelude::CharacterMovement impl Clone	derive(Clone)
 prelude::CharacterMovement impl Component	derive(Component)
 prelude::CharacterMovement impl Debug	derive(Debug)
@@ -9426,8 +10076,10 @@ prelude::FeedbackHost impl Default	#[cfg(feature = "client")] derive(Default)
 prelude::FeedbackHost impl Resource	#[cfg(feature = "client")] derive(Resource)
 prelude::FeedbackHost::clear	#[cfg(feature = "client")] pub fn clear(&mut self)
 prelude::FeedbackHost::fields	#[cfg(feature = "client")] pub fn fields(&self) -> &BTreeMap<String, String>
+prelude::FeedbackHost::files	#[cfg(feature = "client")] pub fn files(&self) -> &BundleFiles
 prelude::FeedbackHost::remove	#[cfg(feature = "client")] pub fn remove(&mut self, _: &str)
 prelude::FeedbackHost::set	#[cfg(feature = "client")] pub fn set(&mut self, _: impl Into<String>, _: impl Into<String>)
+prelude::FeedbackHost::set_files	#[cfg(feature = "client")] pub fn set_files(&mut self, _: BundleFiles)
 prelude::FeedbackHost::set_provider	#[cfg(feature = "client")] pub fn set_provider(&mut self, _: impl Fn(&World) -> Vec<(String, String)> + Send + Sync + 'static)
 prelude::FeedbackPlugin	#[cfg(feature = "client")] pub struct FeedbackPlugin { pub config: FeedbackConfig }
 prelude::FeedbackPlugin impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -11273,7 +11925,7 @@ sequencer::CameraTakeover::cuts	#[cfg(feature = "client")] pub fn cuts(&self) ->
 sequencer::CameraTakeover::gameplay_pose	#[cfg(feature = "client")] pub fn gameplay_pose(&self) -> Option<TakeoverPose>
 sequencer::CameraTakeover::owner	#[cfg(feature = "client")] pub fn owner(&self) -> Option<Entity>
 sequencer::CameraTakeover::weight	#[cfg(feature = "client")] pub fn weight(&self) -> f32
-sequencer::Channel	pub enum Channel { Float(Vec<ScalarKey>), Vec3(Vec<Vec3Key>), Bool(Vec<BoolKey>), Clip(Vec<ClipSection>), Audio(Vec<AudioSection>), Sub(Vec<SubSection>), Video(Vec<VideoSection>), Event(Vec<EventKey>) }
+sequencer::Channel	pub enum Channel { Float(Vec<ScalarKey>), Vec3(Vec<Vec3Key>), Bool(Vec<BoolKey>), Clip(Vec<ClipSection>), Audio(Vec<AudioSection>), Sub(Vec<SubSection>), Video(Vec<VideoSection>), Event(Vec<EventKey>), Effect(Vec<EffectSection>) }
 sequencer::Channel impl Clone	derive(Clone)
 sequencer::Channel impl Debug	derive(Debug)
 sequencer::Channel impl Deserialize	derive(Deserialize)
@@ -11326,6 +11978,20 @@ sequencer::ClockSource impl Eq	#[cfg(feature = "client")] derive(Eq)
 sequencer::ClockSource impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 sequencer::ClockSource::from_name	#[cfg(feature = "client")] pub fn from_name(_: &str) -> Option<Self>
 sequencer::ClockSource::name	#[cfg(feature = "client")] pub fn name(self) -> &'static str
+sequencer::CurveExtrap	pub enum CurveExtrap { Hold, Linear, Loop, LoopWithOffset, PingPong }
+sequencer::CurveExtrap impl Clone	derive(Clone)
+sequencer::CurveExtrap impl Copy	derive(Copy)
+sequencer::CurveExtrap impl Debug	derive(Debug)
+sequencer::CurveExtrap impl Default	derive(Default)
+sequencer::CurveExtrap impl Deserialize	derive(Deserialize)
+sequencer::CurveExtrap impl Eq	derive(Eq)
+sequencer::CurveExtrap impl PartialEq	derive(PartialEq)
+sequencer::CurveExtrap impl Serialize	derive(Serialize)
+sequencer::CurveExtrap::from_curve_extrapolation	pub fn from_curve_extrapolation(_: regia_animation::curve::CurveExtrapolation) -> Self
+sequencer::CurveExtrap::is_hold	pub fn is_hold(&self) -> bool
+sequencer::CurveExtrap::name	pub fn name(self) -> &'static str
+sequencer::CurveExtrap::parse	pub fn parse(_: &str) -> Option<Self>
+sequencer::CurveExtrap::to_curve_extrapolation	pub fn to_curve_extrapolation(self) -> regia_animation::curve::CurveExtrapolation
 sequencer::CutsceneCommand	#[cfg(feature = "client")] pub enum CutsceneCommand { Start { player: Entity, settings: CutsceneSettings }, Skip { player: Entity }, Stop { player: Entity } }
 sequencer::CutsceneCommand impl Clone	#[cfg(feature = "client")] derive(Clone)
 sequencer::CutsceneCommand impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -11381,6 +12047,32 @@ sequencer::Ease impl Deserialize	derive(Deserialize)
 sequencer::Ease impl Eq	derive(Eq)
 sequencer::Ease impl PartialEq	derive(PartialEq)
 sequencer::Ease impl Serialize	derive(Serialize)
+sequencer::EffectEvalParams	#[cfg(feature = "client")] pub struct EffectEvalParams<'a> { pub player: Entity, pub sequence: &'a Sequence, pub library: Option<&'a SequenceLibrary>, pub time: f64, pub rate: f32, pub uncapped: bool, pub stop_mode: EffectStopMode }
+sequencer::EffectSample	pub struct EffectSample<'a> { pub path: Vec<usize>, pub track: &'a str, pub target: Option<&'a str>, pub effect: &'a str, pub sim_time: f64, pub seed: u64, pub float_params: &'a BTreeMap<String, f32>, pub color_params: &'a BTreeMap<String, [f32; 4]> }
+sequencer::EffectSample impl Clone	derive(Clone)
+sequencer::EffectSample impl Debug	derive(Debug)
+sequencer::EffectSample impl PartialEq	derive(PartialEq)
+sequencer::EffectSection	pub struct EffectSection { pub effect: String, pub start: f32, pub end: f32, pub offset: f32, pub seed: u64, pub float_params: std::collections::BTreeMap<String, f32>, pub color_params: std::collections::BTreeMap<String, [f32; 4]> }
+sequencer::EffectSection impl Clone	derive(Clone)
+sequencer::EffectSection impl Debug	derive(Debug)
+sequencer::EffectSection impl Deserialize	derive(Deserialize)
+sequencer::EffectSection impl PartialEq	derive(PartialEq)
+sequencer::EffectSection impl Serialize	derive(Serialize)
+sequencer::EffectSection::new	pub fn new(_: impl Into<String>, _: f32, _: f32) -> Self
+sequencer::EffectSection::sim_time	pub fn sim_time(&self, _: f64) -> f64
+sequencer::EffectSectionStatus	#[cfg(feature = "client")] pub struct EffectSectionStatus { pub path: Vec<usize>, pub track: String, pub target: Option<String>, pub effect: String, pub active: bool, pub sim_time: f64, pub age: f32, pub step: u64, pub seed: u64, pub live_particles: u32, pub capped: bool, pub state_hash: u64, pub resims: u64, pub stop_mode: EffectStopMode, pub error: Option<String> }
+sequencer::EffectSectionStatus impl Clone	#[cfg(feature = "client")] derive(Clone)
+sequencer::EffectSectionStatus impl Debug	#[cfg(feature = "client")] derive(Debug)
+sequencer::EffectSectionStatus impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sequencer::EffectStopMode	#[cfg(feature = "client")] pub enum EffectStopMode { ClearImmediately, StopSpawning }
+sequencer::EffectStopMode impl Clone	#[cfg(feature = "client")] derive(Clone)
+sequencer::EffectStopMode impl Copy	#[cfg(feature = "client")] derive(Copy)
+sequencer::EffectStopMode impl Debug	#[cfg(feature = "client")] derive(Debug)
+sequencer::EffectStopMode impl Default	#[cfg(feature = "client")] derive(Default)
+sequencer::EffectStopMode impl Eq	#[cfg(feature = "client")] derive(Eq)
+sequencer::EffectStopMode impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sequencer::EffectStopMode::name	#[cfg(feature = "client")] pub fn name(self) -> &'static str
+sequencer::EffectStopMode::parse	#[cfg(feature = "client")] pub fn parse(_: &str) -> Option<Self>
 sequencer::EndPolicy	#[cfg(feature = "client")] pub enum EndPolicy { Hold, Loop, Once }
 sequencer::EndPolicy impl Clone	#[cfg(feature = "client")] derive(Clone)
 sequencer::EndPolicy impl Copy	#[cfg(feature = "client")] derive(Copy)
@@ -11438,6 +12130,7 @@ sequencer::MAX_FLAT_MARKERS	pub const MAX_FLAT_MARKERS: usize
 sequencer::MAX_LOOP_COUNT	pub const MAX_LOOP_COUNT: u32
 sequencer::MAX_LOOP_DEPTH	pub const MAX_LOOP_DEPTH: usize
 sequencer::MAX_REPLAYED_CYCLES	#[cfg(feature = "client")] pub const MAX_REPLAYED_CYCLES: u64
+sequencer::MAX_RESIM_STEPS	#[cfg(feature = "client")] pub const MAX_RESIM_STEPS: u64
 sequencer::MAX_SECTIONS	pub const MAX_SECTIONS: usize
 sequencer::MAX_SPAWNABLES	pub const MAX_SPAWNABLES: usize
 sequencer::MAX_SUB_DEPTH	pub const MAX_SUB_DEPTH: usize
@@ -11517,7 +12210,7 @@ sequencer::ScalarKey impl PartialEq	derive(PartialEq)
 sequencer::ScalarKey impl Serialize	derive(Serialize)
 sequencer::ScalarKey impl TimedKey	impl TimedKey for ScalarKey
 sequencer::ScalarKey::new	pub fn new(_: f32, _: f32, _: Ease) -> Self
-sequencer::Sequence	pub struct Sequence { pub version: u32, pub name: String, pub fps: f32, pub tracks: Vec<Track>, pub markers: Vec<Marker>, pub duration_cache: DurationCache, pub spawnables: Vec<Spawnable>, pub restore_on_stop: bool, pub length: Option<f32> }
+sequencer::Sequence	pub struct Sequence { pub version: u32, pub name: String, pub fps: f32, pub tracks: Vec<Track>, pub markers: Vec<Marker>, pub duration_cache: DurationCache, pub spawnables: Vec<Spawnable>, pub restore_on_stop: bool, pub length: Option<f32>, pub folders: Vec<TrackFolder> }
 sequencer::Sequence impl Clone	derive(Clone)
 sequencer::Sequence impl Debug	derive(Debug)
 sequencer::Sequence impl Default	impl Default for Sequence
@@ -11528,6 +12221,7 @@ sequencer::Sequence::duration	pub fn duration(&self) -> f64
 sequencer::Sequence::flat_events	pub fn flat_events(&self, _: Option<&SequenceLibrary>) -> Vec<FlatEvent>
 sequencer::Sequence::flat_markers	pub fn flat_markers(&self, _: Option<&SequenceLibrary>) -> Vec<FlatMarker>
 sequencer::Sequence::from_ron	pub fn from_ron(_: &str) -> Result<Self, SequenceError>
+sequencer::Sequence::has_effect_sections	pub fn has_effect_sections(&self, _: Option<&SequenceLibrary>) -> bool
 sequencer::Sequence::has_video_sections	pub fn has_video_sections(&self, _: Option<&SequenceLibrary>) -> bool
 sequencer::Sequence::marker	pub fn marker(&self, _: &str) -> Option<&Marker>
 sequencer::Sequence::markers_between	pub fn markers_between(&self, _: f64, _: f64) -> Vec<&Marker>
@@ -11538,6 +12232,7 @@ sequencer::Sequence::sub_passes	pub fn sub_passes<'a>(&'a self, _: f64, _: &'a S
 sequencer::Sequence::sub_sequence_names	pub fn sub_sequence_names(&self) -> Vec<&str>
 sequencer::Sequence::target_names	pub fn target_names(&self, _: Option<&SequenceLibrary>) -> Vec<String>
 sequencer::Sequence::to_ron	pub fn to_ron(&self) -> Result<String, SequenceError>
+sequencer::Sequence::track_is_active	pub fn track_is_active(&self, _: &Track) -> bool
 sequencer::Sequence::validate	pub fn validate(&self) -> Result<(), SequenceError>
 sequencer::SequenceBindings	#[cfg(feature = "client")] pub struct SequenceBindings { .. }
 sequencer::SequenceBindings impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -11561,6 +12256,16 @@ sequencer::SequenceClips::is_empty	#[cfg(feature = "client")] pub fn is_empty(&s
 sequencer::SequenceClips::len	#[cfg(feature = "client")] pub fn len(&self) -> usize
 sequencer::SequenceClips::names	#[cfg(feature = "client")] pub fn names(&self) -> impl Iterator<Item = &str>
 sequencer::SequenceClips::remove	#[cfg(feature = "client")] pub fn remove(&mut self, _: &str) -> bool
+sequencer::SequenceEffects	#[cfg(feature = "client")] pub struct SequenceEffects { .. }
+sequencer::SequenceEffects impl Default	#[cfg(feature = "client")] derive(Default)
+sequencer::SequenceEffects impl Resource	#[cfg(feature = "client")] derive(Resource)
+sequencer::SequenceEffects.force_uncapped	#[cfg(feature = "client")] pub force_uncapped: bool
+sequencer::SequenceEffects.stop_mode	#[cfg(feature = "client")] pub stop_mode: EffectStopMode
+sequencer::SequenceEffects::clear_player	#[cfg(feature = "client")] pub fn clear_player(&mut self, _: Entity, _: Option<&mut VfxScene>)
+sequencer::SequenceEffects::evaluate	#[cfg(feature = "client")] pub fn evaluate(&mut self, _: &EffectEvalParams<'_>, _: impl Fn(&str) -> Option<VfxSystemDef>, _: impl Fn(Option<&str>) -> (Vec3, Vec3), _: Option<&mut VfxScene>) -> Vec<EffectSectionStatus>
+sequencer::SequenceEffects::is_empty	#[cfg(feature = "client")] pub fn is_empty(&self) -> bool
+sequencer::SequenceEffects::render_section_rgba	#[cfg(feature = "client")] pub fn render_section_rgba(&self, _: Entity, _: &[usize], _: (u32, u32), _: Vec3, _: Vec3, _: f32) -> Option<Vec<u8>>
+sequencer::SequenceEffects::sections	#[cfg(feature = "client")] pub fn sections(&self, _: Entity) -> Vec<EffectSectionStatus>
 sequencer::SequenceError	pub enum SequenceError { LoopTooDeep { track: String, depth: usize }, Version { found: u32, expected: u32 }, Parse(String), Invalid(String), Migration(String) }
 sequencer::SequenceError impl Debug	derive(Debug)
 sequencer::SequenceError impl Error	derive(Error)
@@ -11577,11 +12282,11 @@ sequencer::SequenceFinished impl Debug	#[cfg(feature = "client")] derive(Debug)
 sequencer::SequenceFinished impl Eq	#[cfg(feature = "client")] derive(Eq)
 sequencer::SequenceFinished impl Message	#[cfg(feature = "client")] derive(Message)
 sequencer::SequenceFinished impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-sequencer::SequenceFrame	pub struct SequenceFrame<'a> { pub time: f64, pub finished: bool, pub values: Vec<TrackSample<'a>>, pub clips: Vec<ClipSample<'a>>, pub sounds: Vec<SoundSample<'a>>, pub videos: Vec<VideoSample<'a>> }
+sequencer::SequenceFrame	pub struct SequenceFrame<'a> { pub time: f64, pub finished: bool, pub values: Vec<TrackSample<'a>>, pub clips: Vec<ClipSample<'a>>, pub sounds: Vec<SoundSample<'a>>, pub videos: Vec<VideoSample<'a>>, pub effects: Vec<EffectSample<'a>> }
 sequencer::SequenceFrame impl Clone	derive(Clone)
 sequencer::SequenceFrame impl Debug	derive(Debug)
 sequencer::SequenceFrame impl PartialEq	derive(PartialEq)
-sequencer::SequenceIssue	#[cfg(feature = "client")] pub enum SequenceIssue { UnboundTarget { target: String }, UnknownProperty { track: String, property: String }, ApplyFailed { track: String, reason: String }, UnknownClip { track: String, clip: String }, UnknownSound { track: String, sound: String }, SubSequence { reason: String }, VideoMissing { track: String, video: String }, VideoFailed { track: String, video: String, code: String }, VideoUnavailable { track: String, reason: String }, SpawnFailed { binding: String, prefab: String, code: String } }
+sequencer::SequenceIssue	#[cfg(feature = "client")] pub enum SequenceIssue { UnboundTarget { target: String }, UnknownProperty { track: String, property: String }, ApplyFailed { track: String, reason: String }, UnknownClip { track: String, clip: String }, UnknownSound { track: String, sound: String }, SubSequence { reason: String }, VideoMissing { track: String, video: String }, VideoFailed { track: String, video: String, code: String }, VideoUnavailable { track: String, reason: String }, SpawnFailed { binding: String, prefab: String, code: String }, UnknownEffect { track: String, effect: String } }
 sequencer::SequenceIssue impl Clone	#[cfg(feature = "client")] derive(Clone)
 sequencer::SequenceIssue impl Debug	#[cfg(feature = "client")] derive(Debug)
 sequencer::SequenceIssue impl Display	#[cfg(feature = "client")] impl Display for SequenceIssue
@@ -11622,6 +12327,7 @@ sequencer::SequencePlayer::duration	#[cfg(feature = "client")] pub fn duration(&
 sequencer::SequencePlayer::events_fired	#[cfg(feature = "client")] pub fn events_fired(&self) -> u64
 sequencer::SequencePlayer::flat_markers	#[cfg(feature = "client")] pub fn flat_markers(&self) -> &[FlatMarker]
 sequencer::SequencePlayer::frame	#[cfg(feature = "client")] pub fn frame(&self) -> super::sample::SequenceFrame<'_>
+sequencer::SequencePlayer::has_effect_sections	#[cfg(feature = "client")] pub fn has_effect_sections(&self) -> bool
 sequencer::SequencePlayer::has_sub_sequences	#[cfg(feature = "client")] pub fn has_sub_sequences(&self) -> bool
 sequencer::SequencePlayer::has_video_sections	#[cfg(feature = "client")] pub fn has_video_sections(&self) -> bool
 sequencer::SequencePlayer::held_camera	#[cfg(feature = "client")] pub fn held_camera(&self) -> Option<(Entity, f32)>
@@ -11962,13 +12668,23 @@ sequencer::TimeScaleMode impl Serialize	derive(Serialize)
 sequencer::TimeScaleMode::is_varispeed	pub fn is_varispeed(&self) -> bool
 sequencer::TimeScaleMode::name	pub fn name(self) -> &'static str
 sequencer::TimeScaleMode::parse	pub fn parse(_: &str) -> Option<Self>
-sequencer::Track	pub struct Track { pub name: String, pub target: String, pub property: String, pub keys: Channel, pub enabled: bool, pub locked: bool }
+sequencer::Track	pub struct Track { pub name: String, pub target: String, pub property: String, pub keys: Channel, pub enabled: bool, pub locked: bool, pub folder: Option<String>, pub pre_extrap: CurveExtrap, pub post_extrap: CurveExtrap }
 sequencer::Track impl Clone	derive(Clone)
 sequencer::Track impl Debug	derive(Debug)
 sequencer::Track impl Deserialize	derive(Deserialize)
 sequencer::Track impl PartialEq	derive(PartialEq)
 sequencer::Track impl Serialize	derive(Serialize)
+sequencer::Track::sample	pub fn sample(&self, _: f32) -> ChannelValue
+sequencer::Track::sample_component	pub fn sample_component(&self, _: f32, _: usize) -> Option<f32>
 sequencer::Track::validate	pub fn validate(&self) -> Result<(), SequenceError>
+sequencer::TrackFolder	pub struct TrackFolder { pub name: String, pub parent: Option<String>, pub collapsed: bool, pub muted: bool, pub solo: bool }
+sequencer::TrackFolder impl Clone	derive(Clone)
+sequencer::TrackFolder impl Debug	derive(Debug)
+sequencer::TrackFolder impl Deserialize	derive(Deserialize)
+sequencer::TrackFolder impl Eq	derive(Eq)
+sequencer::TrackFolder impl PartialEq	derive(PartialEq)
+sequencer::TrackFolder impl Serialize	derive(Serialize)
+sequencer::TrackFolder::new	pub fn new(_: impl Into<String>) -> Self
 sequencer::TrackSample	pub struct TrackSample<'a> { pub track: usize, pub name: &'a str, pub target: &'a str, pub property: &'a str, pub value: ChannelValue, pub depth: usize }
 sequencer::TrackSample impl Clone	derive(Clone)
 sequencer::TrackSample impl Copy	derive(Copy)
@@ -12033,6 +12749,7 @@ sequencer::asset::AudioSpatial	pub use sequencer::AudioSpatial
 sequencer::asset::BoolKey	pub use sequencer::BoolKey
 sequencer::asset::Channel	pub use sequencer::Channel
 sequencer::asset::ClipSection	pub use sequencer::ClipSection
+sequencer::asset::CurveExtrap	pub use sequencer::CurveExtrap
 sequencer::asset::DEFAULT_WEIGHT	pub use sequencer::DEFAULT_WEIGHT
 sequencer::asset::DOPPLER_RATIO_RANGE	pub use sequencer::DOPPLER_RATIO_RANGE
 sequencer::asset::DurationCache	pub struct DurationCache { .. }
@@ -12041,6 +12758,7 @@ sequencer::asset::DurationCache impl Debug	derive(Debug)
 sequencer::asset::DurationCache impl Default	impl Default for DurationCache
 sequencer::asset::DurationCache impl PartialEq	impl PartialEq for DurationCache
 sequencer::asset::Ease	pub use sequencer::Ease
+sequencer::asset::EffectSection	pub use sequencer::EffectSection
 sequencer::asset::EventKey	pub use sequencer::EventKey
 sequencer::asset::MAX_DOPPLER_FACTOR	pub use sequencer::MAX_DOPPLER_FACTOR
 sequencer::asset::MAX_LOOP_COUNT	pub use sequencer::MAX_LOOP_COUNT
@@ -12065,6 +12783,7 @@ sequencer::asset::SubSection	pub use sequencer::SubSection
 sequencer::asset::Tangent	pub use sequencer::Tangent
 sequencer::asset::TimeScaleMode	pub use sequencer::TimeScaleMode
 sequencer::asset::Track	pub use sequencer::Track
+sequencer::asset::TrackFolder	pub use sequencer::TrackFolder
 sequencer::asset::Vec3Key	pub use sequencer::Vec3Key
 sequencer::asset::VideoFit	pub use sequencer::VideoFit
 sequencer::asset::VideoScreenSlot	pub use sequencer::VideoScreenSlot
@@ -12235,13 +12954,13 @@ sequencer::edit::tracks::TrackEdit	pub enum TrackEdit { Add { at: Option<usize>,
 sequencer::edit::tracks::TrackEdit impl Clone	derive(Clone)
 sequencer::edit::tracks::TrackEdit impl Debug	derive(Debug)
 sequencer::edit::tracks::TrackEdit impl PartialEq	derive(PartialEq)
-sequencer::edit::tracks::TrackKind	pub enum TrackKind { Transform, Float, Vec3, Bool, Clip, Audio, SpatialAudio, Sub, Video, Fade, Event }
+sequencer::edit::tracks::TrackKind	pub enum TrackKind { Transform, Float, Vec3, Bool, Clip, Audio, SpatialAudio, Sub, Video, Fade, Event, Effect }
 sequencer::edit::tracks::TrackKind impl Clone	derive(Clone)
 sequencer::edit::tracks::TrackKind impl Copy	derive(Copy)
 sequencer::edit::tracks::TrackKind impl Debug	derive(Debug)
 sequencer::edit::tracks::TrackKind impl Eq	derive(Eq)
 sequencer::edit::tracks::TrackKind impl PartialEq	derive(PartialEq)
-sequencer::edit::tracks::TrackKind::ALL	pub const ALL: [TrackKind; 11]
+sequencer::edit::tracks::TrackKind::ALL	pub const ALL: [TrackKind; 12]
 sequencer::edit::tracks::TrackKind::name	pub fn name(self) -> &'static str
 sequencer::edit::tracks::TrackKind::needs_asset	pub fn needs_asset(self) -> bool
 sequencer::edit::tracks::TrackKind::needs_binding	pub fn needs_binding(self) -> bool
@@ -12264,6 +12983,16 @@ sequencer::edit::tracks::new_sequence	pub fn new_sequence(_: &str, _: f32, _: f3
 sequencer::edit::tracks::remove_binding	pub fn remove_binding(_: &mut Sequence, _: &str, _: bool) -> Result<BindingUses, EditError>
 sequencer::edit::tracks::set_key	pub fn set_key(_: &mut Channel, _: f32, _: ChannelValue) -> Result<usize, EditError>
 sequencer::edit::tracks::starter_track	pub fn starter_track(_: &TrackSpec) -> Result<Track, EditError>
+sequencer::effect	#[cfg(feature = "client")] pub mod effect
+sequencer::effect::EffectEvalParams	#[cfg(feature = "client")] pub use sequencer::EffectEvalParams
+sequencer::effect::EffectSectionStatus	#[cfg(feature = "client")] pub use sequencer::EffectSectionStatus
+sequencer::effect::EffectStopMode	#[cfg(feature = "client")] pub use sequencer::EffectStopMode
+sequencer::effect::MAX_RESIM_STEPS	#[cfg(feature = "client")] pub use sequencer::MAX_RESIM_STEPS
+sequencer::effect::SequenceEffects	#[cfg(feature = "client")] pub use sequencer::SequenceEffects
+sequencer::effect::effective_seed	#[cfg(feature = "client")] pub use sequencer::effective_seed
+sequencer::effect::resolve_vfx_def	#[cfg(feature = "client")] pub use sequencer::resolve_vfx_def
+sequencer::effect::step_index	#[cfg(feature = "client")] pub use sequencer::step_index
+sequencer::effective_seed	#[cfg(feature = "client")] pub fn effective_seed(_: &[usize], _: &str, _: u64) -> u64
 sequencer::fade_db	#[cfg(feature = "client")] pub fn fade_db(_: f32) -> f32
 sequencer::line_for_sound	#[cfg(feature = "client")] pub fn line_for_sound(_: &DialogueLibrary, _: Option<&Localization>, _: &str) -> Option<DialogueRequest>
 sequencer::link_take	#[cfg(feature = "client")] pub fn link_take(_: &mut Sequence, _: &str, _: u32, _: f32, _: f32) -> String
@@ -12349,10 +13078,12 @@ sequencer::rename::BindingRename	pub use sequencer::BindingRename
 sequencer::rename::binding_names	pub fn binding_names(_: &Sequence, _: Option<&SequenceLibrary>) -> Vec<String>
 sequencer::rename::rename_binding	pub use sequencer::rename_binding
 sequencer::rename_binding	pub fn rename_binding(_: &mut Sequence, _: Option<&SequenceLibrary>, _: &str, _: &str) -> Result<BindingRename, EditError>
+sequencer::resolve_vfx_def	#[cfg(feature = "client")] pub fn resolve_vfx_def<'a>(_: &'a VfxLibrary, _: &str) -> Option<&'a VfxSystemDef>
 sequencer::sample	pub mod sample
 sequencer::sample::ChannelValue	pub use sequencer::ChannelValue
 sequencer::sample::ClipSample	pub use sequencer::ClipSample
 sequencer::sample::ClipWeight	pub use sequencer::ClipWeight
+sequencer::sample::EffectSample	pub use sequencer::EffectSample
 sequencer::sample::FlatEvent	pub use sequencer::FlatEvent
 sequencer::sample::FlatMarker	pub use sequencer::FlatMarker
 sequencer::sample::MAX_FLAT_MARKERS	pub use sequencer::MAX_FLAT_MARKERS
@@ -12365,12 +13096,12 @@ sequencer::sample::VideoSample	pub use sequencer::VideoSample
 sequencer::save_take	#[cfg(feature = "client")] pub fn save_take(_: &Path, _: &str, _: &Sequence, _: f32) -> Result<TakeFiles, TakeError>
 sequencer::seconds_to_nanos	#[cfg(feature = "client")] pub fn seconds_to_nanos(_: f64) -> u64
 sequencer::sections	pub mod sections
-sequencer::sections::Section	pub enum Section { Clip(ClipSection), Audio(AudioSection), Sub(SubSection), Video(VideoSection) }
+sequencer::sections::Section	pub enum Section { Clip(ClipSection), Audio(AudioSection), Sub(SubSection), Video(VideoSection), Effect(EffectSection) }
 sequencer::sections::Section impl Clone	derive(Clone)
 sequencer::sections::Section impl Debug	derive(Debug)
 sequencer::sections::Section impl PartialEq	derive(PartialEq)
 sequencer::sections::Section::kind	pub fn kind(&self) -> &'static str
-sequencer::sections::SectionEdit	pub enum SectionEdit { Add(Section), Duplicate { index: usize, start: f32 }, Remove { index: usize }, Move { index: usize, start: f32 }, TrimStart { index: usize, start: f32 }, TrimEnd { index: usize, end: f32 }, Speed { index: usize, speed: f32 }, Offset { index: usize, offset: f32 }, Ramps { index: usize, rise: f32, fall: f32 }, Gain { index: usize, value: f32 }, Rename { index: usize, name: String }, TimeScale { index: usize, scale: f32 }, TimeScaleMode { index: usize, mode: TimeScaleMode }, Spatial { index: usize, spatial: Option<AudioSpatial> }, Repeat { index: usize, repeat: SubRepeat, loop_length: Option<f32> }, SubBinding { index: usize, from: String, to: Option<String> }, VideoTarget { index: usize, target: VideoTarget }, VideoLoop { index: usize, looping: bool } }
+sequencer::sections::SectionEdit	pub enum SectionEdit { Add(Section), Duplicate { index: usize, start: f32 }, Remove { index: usize }, Move { index: usize, start: f32 }, TrimStart { index: usize, start: f32 }, TrimEnd { index: usize, end: f32 }, Speed { index: usize, speed: f32 }, Offset { index: usize, offset: f32 }, Ramps { index: usize, rise: f32, fall: f32 }, Gain { index: usize, value: f32 }, Rename { index: usize, name: String }, TimeScale { index: usize, scale: f32 }, TimeScaleMode { index: usize, mode: TimeScaleMode }, Spatial { index: usize, spatial: Option<AudioSpatial> }, Repeat { index: usize, repeat: SubRepeat, loop_length: Option<f32> }, SubBinding { index: usize, from: String, to: Option<String> }, VideoTarget { index: usize, target: VideoTarget }, VideoLoop { index: usize, looping: bool }, EffectSeed { index: usize, seed: u64 }, EffectFloatParam { index: usize, name: String, value: Option<f32> }, EffectColorParam { index: usize, name: String, value: Option<[f32; 4]> } }
 sequencer::sections::SectionEdit impl Clone	derive(Clone)
 sequencer::sections::SectionEdit impl Debug	derive(Debug)
 sequencer::sections::SectionEdit impl PartialEq	derive(PartialEq)
@@ -12400,6 +13131,7 @@ sequencer::spawnables::codes::PREFAB_READ	#[cfg(feature = "client")] pub const P
 sequencer::spawnables::codes::PREFAB_SPAWN	#[cfg(feature = "client")] pub const PREFAB_SPAWN: &str
 sequencer::spawnables::path_prefab_guid	#[cfg(feature = "client")] pub fn path_prefab_guid(_: &str) -> Guid
 sequencer::start_cutscene	#[cfg(feature = "client")] pub fn start_cutscene(_: &mut World, _: Entity, _: CutsceneSettings) -> Result<(), CutsceneError>
+sequencer::step_index	#[cfg(feature = "client")] pub fn step_index(_: f64, _: f32) -> u64
 sequencer::stop_cutscene	#[cfg(feature = "client")] pub fn stop_cutscene(_: &mut World, _: Entity) -> Result<(), CutsceneError>
 sequencer::stream_prefetch	#[cfg(feature = "client")] pub mod stream_prefetch
 sequencer::stream_prefetch::SequencePrefetchSource	#[cfg(feature = "client")] pub use sequencer::SequencePrefetchSource
@@ -12584,7 +13316,7 @@ settings::AccessibilitySettings impl Serialize	#[cfg(feature = "client")] derive
 settings::AccessibilitySettings::effective_subtitle_mode	#[cfg(feature = "client")] pub fn effective_subtitle_mode(&self) -> SubtitleMode
 settings::AccessibilitySettings::follow_system_captions	#[cfg(feature = "client")] pub fn follow_system_captions(&mut self, _: Option<bool>)
 settings::AccessibilitySettings::set_subtitle_mode	#[cfg(feature = "client")] pub fn set_subtitle_mode(&mut self, _: SubtitleMode)
-settings::AudioBusSettings	#[cfg(feature = "client")] pub struct AudioBusSettings { pub master: f32, pub music: f32, pub sfx: f32, pub voice: f32, pub ambience: f32, pub mute_master: bool, pub mute_music: bool, pub mute_sfx: bool, pub mute_voice: bool, pub mute_ambience: bool }
+settings::AudioBusSettings	#[cfg(feature = "client")] pub struct AudioBusSettings { pub master: f32, pub music: f32, pub sfx: f32, pub voice: f32, pub ambience: f32, pub mute_master: bool, pub mute_music: bool, pub mute_sfx: bool, pub mute_voice: bool, pub mute_ambience: bool, pub focus_policy: regia_audio::AudioFocusPolicy }
 settings::AudioBusSettings impl Clone	#[cfg(feature = "client")] derive(Clone)
 settings::AudioBusSettings impl Debug	#[cfg(feature = "client")] derive(Debug)
 settings::AudioBusSettings impl Default	#[cfg(feature = "client")] impl Default for AudioBusSettings
@@ -12764,6 +13496,7 @@ settings::SubtitleMode impl Serialize	#[cfg(feature = "client")] derive(Serializ
 settings::SubtitleMode::as_str	#[cfg(feature = "client")] pub fn as_str(self) -> &'static str
 settings::SubtitleMode::parse	#[cfg(feature = "client")] pub fn parse(_: &str) -> Option<Self>
 settings::VSYNC_ANDROID_DISPLAY_PACED	#[cfg(feature = "client")] pub const VSYNC_ANDROID_DISPLAY_PACED: &str
+settings::VSYNC_HOST_FIFO	#[cfg(feature = "client")] pub const VSYNC_HOST_FIFO: &str
 settings::VSYNC_HOST_VRR	#[cfg(feature = "client")] pub const VSYNC_HOST_VRR: &str
 settings::VSYNC_NO_TEARING_MODE	#[cfg(feature = "client")] pub const VSYNC_NO_TEARING_MODE: &str
 settings::display_window_mode	#[cfg(feature = "client")] pub fn display_window_mode(_: Option<bool>, _: Option<&ExclusiveVideoMode>, _: Option<&regia_platform::Monitors>) -> Option<regia_platform::WindowMode>
@@ -12884,12 +13617,14 @@ shots::ScalarKey impl Debug	derive(Debug)
 shots::ScalarKey impl Deserialize	derive(Deserialize)
 shots::ScalarKey impl PartialEq	derive(PartialEq)
 shots::ScalarKey impl Serialize	derive(Serialize)
-shots::Shot	pub struct Shot { pub name: String, pub duration: f32, pub camera: ShotCamera, pub fade_in: f32, pub fade_out: f32, pub fade_color: [f32; 3] }
+shots::Shot	pub struct Shot { pub name: String, pub duration: f32, pub camera: ShotCamera, pub fade_in: f32, pub fade_out: f32, pub fade_color: [f32; 3], pub takes: Vec<ShotTake>, pub active_take: Option<String> }
 shots::Shot impl Clone	derive(Clone)
 shots::Shot impl Debug	derive(Debug)
 shots::Shot impl Deserialize	derive(Deserialize)
 shots::Shot impl PartialEq	derive(PartialEq)
 shots::Shot impl Serialize	derive(Serialize)
+shots::Shot::effective_camera	pub fn effective_camera(&self) -> &ShotCamera
+shots::Shot::effective_duration	pub fn effective_duration(&self) -> f32
 shots::Shot::validate	pub fn validate(&self) -> Result<(), ShotSequenceError>
 shots::ShotCamera	pub struct ShotCamera { pub path: CameraPath, pub fov: Track, pub roll: Track, pub dof: Option<DepthOfFieldTracks>, pub rotation: Vec<RotationKey> }
 shots::ShotCamera impl Clone	derive(Clone)
@@ -12963,6 +13698,12 @@ shots::ShotSequence::validate	pub fn validate(&self) -> Result<(), ShotSequenceE
 shots::ShotSequenceError	pub enum ShotSequenceError { Version { found: u32, expected: u32 }, Parse(String), Invalid(String), Migration(String) }
 shots::ShotSequenceError impl Debug	derive(Debug)
 shots::ShotSequenceError impl Error	derive(Error)
+shots::ShotTake	pub struct ShotTake { pub name: String, pub duration: Option<f32>, pub camera: ShotCamera }
+shots::ShotTake impl Clone	derive(Clone)
+shots::ShotTake impl Debug	derive(Debug)
+shots::ShotTake impl Deserialize	derive(Deserialize)
+shots::ShotTake impl PartialEq	derive(PartialEq)
+shots::ShotTake impl Serialize	derive(Serialize)
 shots::Track	pub struct Track(pub Vec<ScalarKey>);
 shots::Track impl Clone	derive(Clone)
 shots::Track impl Debug	derive(Debug)
@@ -12990,6 +13731,7 @@ shots::asset::Shot	pub use shots::Shot
 shots::asset::ShotCamera	pub use shots::ShotCamera
 shots::asset::ShotSequence	pub use shots::ShotSequence
 shots::asset::ShotSequenceError	pub use shots::ShotSequenceError
+shots::asset::ShotTake	pub use shots::ShotTake
 shots::asset::Track	pub use shots::Track
 shots::asset::shot_sequence_migration_sources	pub use shots::shot_sequence_migration_sources
 shots::asset::shot_sequence_schema_fingerprint	pub use shots::shot_sequence_schema_fingerprint
@@ -13654,6 +14396,7 @@ tags::MAX_QUERY_NODES	pub const MAX_QUERY_NODES: usize
 tags::MAX_SEGMENT_LEN	pub const MAX_SEGMENT_LEN: usize
 tags::MAX_TAG_DEPTH	pub const MAX_TAG_DEPTH: usize
 tags::MAX_TAG_NAME_LEN	pub const MAX_TAG_NAME_LEN: usize
+tags::TAG_REDIRECT_PREFIX	pub const TAG_REDIRECT_PREFIX: &str
 tags::TAG_TABLE_FORMAT_VERSION	pub const TAG_TABLE_FORMAT_VERSION: u32
 tags::Tag	pub struct Tag { .. }
 tags::Tag impl Clone	derive(Clone)
@@ -13721,6 +14464,8 @@ tags::TagDecl impl Deserialize	derive(Deserialize)
 tags::TagDecl impl Eq	derive(Eq)
 tags::TagDecl impl PartialEq	derive(PartialEq)
 tags::TagDecl impl Serialize	derive(Serialize)
+tags::TagDecl::redirect	pub fn redirect(_: &str, _: &str) -> Self
+tags::TagDecl::redirect_target	pub fn redirect_target(&self) -> Option<&str>
 tags::TagDiagnostic	pub struct TagDiagnostic { pub source: String, pub name: String, pub error: TagError }
 tags::TagDiagnostic impl Clone	derive(Clone)
 tags::TagDiagnostic impl Debug	derive(Debug)
@@ -13760,12 +14505,14 @@ tags::TagRegistry impl Default	derive(Default)
 tags::TagRegistry impl Eq	derive(Eq)
 tags::TagRegistry impl PartialEq	derive(PartialEq)
 tags::TagRegistry impl Resource	derive(Resource)
+tags::TagRegistry::apply_redirects	pub fn apply_redirects(&self, _: &mut TagContainer) -> bool
 tags::TagRegistry::check_container	pub fn check_container(&self, _: &str, _: &TagContainer) -> Vec<TagDiagnostic>
 tags::TagRegistry::check_names	pub fn check_names<'a>(&self, _: &str, _: impl IntoIterator<Item = &'a str>) -> Vec<TagDiagnostic>
 tags::TagRegistry::check_query	pub fn check_query(&self, _: &str, _: &super::TagQuery) -> Vec<TagDiagnostic>
 tags::TagRegistry::children	pub fn children(&self, _: Tag) -> Vec<Tag>
 tags::TagRegistry::contains	pub fn contains(&self, _: Tag) -> bool
 tags::TagRegistry::declare	pub fn declare(&mut self, _: &str, _: &str) -> Result<Tag, TagError>
+tags::TagRegistry::declare_redirect	pub fn declare_redirect(&mut self, _: &str, _: &str) -> Result<Tag, TagError>
 tags::TagRegistry::entry	pub fn entry(&self, _: Tag) -> Option<&TagEntry>
 tags::TagRegistry::from_table	pub fn from_table(_: &TagTable) -> Result<Self, TagError>
 tags::TagRegistry::get	pub fn get(&self, _: &str) -> Option<Tag>
@@ -13774,6 +14521,8 @@ tags::TagRegistry::iter	pub fn iter(&self) -> impl Iterator<Item = &TagEntry>
 tags::TagRegistry::len	pub fn len(&self) -> usize
 tags::TagRegistry::load	pub fn load(_: &Path) -> Result<Self, TagError>
 tags::TagRegistry::new	pub fn new() -> Self
+tags::TagRegistry::redirect	pub fn redirect(&self, _: Tag) -> Option<Tag>
+tags::TagRegistry::redirects	pub fn redirects(&self) -> impl Iterator<Item = (Tag, Tag)> + '_
 tags::TagRegistry::resolve	pub fn resolve(&self, _: &str) -> Result<Tag, TagError>
 tags::TagRegistry::to_table	pub fn to_table(&self) -> TagTable
 tags::TagSnapshot	pub struct TagSnapshot(_);

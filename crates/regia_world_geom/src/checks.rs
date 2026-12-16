@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (tools/tunnels_v2/tunnel_bake.py, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 62-64 and 827-946, mark: adapt (Stage A: unchanged).
-// Edits: Rust module `checks`; tolerances stay 0.05 / 0.5 / 0.05; distance helpers stay in `tunnel_bake`; doc comments drop the source file's product names. Spec 121 § 10 and plan § 4.6 checks are applied here (ADR-8359).
 
 //! Cook consistency checks (spec 121 § 10, plan row W-09, ADR-8359).
 //!

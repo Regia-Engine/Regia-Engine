@@ -48,6 +48,7 @@ the last extracted frame:
 { "enabled": true, "slots": 4, "volumes": 3, "dropped": 0,
   "bound": [{ "slot": 0, "index": 0, "center": [0, 5.5, 0], "half_extent": [9, 5.5, 16], "used": true }],
   "eye": [-5, 1.7, -13.5], "eye_inside": true, "eye_slots": [0],
+  "shade": { "max": 32, "rows": [0], "dropped": 0, "margin_m": 0.02 },
   "ray": { "direction": [0, 0, 1], "distance_m": 100, "spans": [[0, 29.5]],
            "inside_m": 29.5, "outside_m": 70.5, "inscatter_share_near": 0.705 } }
 ```
@@ -62,8 +63,15 @@ the last extracted frame:
   the eye), `inside_m`, `outside_m` and `inscatter_share_near`, the share of the in-scatter kept
   (`outside / distance`: exact for a surface within the table's first 2 km, where the in-scatter
   grows linearly with distance).
-- `eye` is null and no ray is clipped when the frame has no view; `enabled` is the switch below
-  (null without a `RuntimeRenderer`).
+- `shade` is the forward passes' interior membership list for the same eye (ADR-14801,
+  `interior_shade_rows`), which decides the interior shade rather than the air: `rows` are volume
+  indices, the eye's box first and then the boxes nearest it, at most `max` (32). A surface inside any
+  listed box, each grown by `margin_m` on every axis, takes the interior shade; one outside them all
+  keeps the sky. `rows` is empty when the eye is in no volume (with the profile's interior ambient
+  off the forward passes read no list at all). `dropped` counts the usable volumes a non-empty list
+  leaves out: a sliced passage whose far slices look sunlit has more slices than rows.
+- `eye` is null, and neither `shade` nor a ray is reported, when the frame has no view; `enabled` is
+  the switch below (null without a `RuntimeRenderer`).
 
 `render.set_aerial_interiors {enabled}` turns the rule on or off on the runtime renderer and answers
 `{ before: { enabled }, after: { enabled } }`. It applies from the next frame and is not persisted. Changing it discards the held temporal frame
@@ -83,7 +91,10 @@ The shared protocol envelope, permission and parameter gates retain their existi
   (`the_eye_in_a_fifth_passage_takes_its_air_out`,
   `the_aerial_pick_is_the_list_up_to_four_and_the_nearest_past_it`); `outdoor::tests::
   interior_slots_hold_the_list_up_to_four_and_the_nearest_past_it` holds the packed slots byte-identical
-  to the list's with four or fewer volumes.
+  to the list's with four or fewer volumes. `shade_rows_put_the_eye_box_first_and_are_empty_outside` holds
+  the shade list's order and cap, and `the_face_margin_matches_the_forward_shader` its margin.
+- `regia_agent` unit test `aerial_interiors::tests::shade_lists_the_eye_slice_first_and_reports_what_it_leaves_out`
+  holds the `shade` key.
 - `cargo test -p regia_render --test aerial_interior` (GPU; lavapipe in CI): a box no ray crosses
   leaves every pixel bit-identical; a sealed room's air takes no in-scatter; walking out of a door
   the in-scatter taken out follows the eye's stretch under the roof to zero, with no jump, and

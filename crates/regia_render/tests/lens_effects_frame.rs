@@ -1073,6 +1073,124 @@ fn after_dof_moves_the_pass_behind_the_depth_of_field() {
     assert!(differing > 20, "only {differing} texels differ");
 }
 
+/// `after_dof` (ADR-3196) also moves the pass behind the camera's motion blur, not only its
+/// depth of field: with a moving camera and a 180° shutter the flare is made from the
+/// motion-blurred light in one order and the sharp light in the other. Without motion the slot
+/// move is a no-op (the same frame either way).
+#[test]
+fn after_dof_moves_the_pass_behind_motion_blur() {
+    use regia_render::{FrameQuality, MotionBlur, RenderProfile, RenderProfilePreset};
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mut quality =
+        FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::DesktopHigh));
+    // Motion blur reads the velocity target the temporal resolve writes, so TAA must run.
+    quality.taau = true;
+    quality.render_scale_permille = 1000;
+    let lens = LensEffects {
+        flare_threshold: 1.0,
+        ..FLARE
+    };
+    let capture = |lens: LensEffects, moving: bool| {
+        let mut lab = scene(vec![light_at([0.5, -0.4])], 2000.0, lens);
+        let mut post = lab.post.clone().unwrap_or_default();
+        post.motion_blur = Some(MotionBlur::default());
+        lab.post = Some(post.clone());
+        let mut renderer = FrameRenderer::new();
+        renderer.enable_lens_effects();
+        for frame in 0..6 {
+            {
+                let mut scene = lab.as_frame_scene_with_quality(quality);
+                scene.post = Some(&post);
+                if frame == 5 {
+                    renderer.request_hdr_capture();
+                }
+                renderer.render_offscreen(&device, &scene).expect("frame");
+            }
+            if moving {
+                // A few pixels of screen space per frame, so the shutter blurs the light (and
+                // its ghost) along the motion.
+                lab.eye[0] += 0.4;
+            }
+        }
+        match renderer.take_hdr_capture(&device) {
+            Ok(Some(capture)) => capture.rgb,
+            other => panic!("no HDR capture: {:?}", other.map(|c| c.is_some())),
+        }
+    };
+    let before = lens;
+    let after = LensEffects {
+        after_dof: true,
+        ..lens
+    };
+    // A moving camera: the two orders differ, as the flare reads the sharp light in one and the
+    // motion-blurred light in the other (the same slot move the depth-of-field test proves).
+    let sharp = capture(before, true);
+    let late = capture(after, true);
+    assert!(sharp != late, "motion blur changed nothing between the orders");
+    // Both draw, and stay finite: a moving, blurred light feeds the bright pass in either order.
+    for (name, frame) in [("before", &sharp), ("after", &late)] {
+        assert!(
+            frame.iter().all(|c| c.iter().all(|v| v.is_finite())),
+            "{name}: a non-finite texel under motion blur"
+        );
+        assert!(
+            frame.iter().any(|c| lum(*c) > 0.01),
+            "{name}: no light drew under motion blur"
+        );
+    }
+}
+
+/// Active effects stay finite over a resize and a second view: the pass builds one set of targets
+/// per size and one uniform per view, so a frame that shrinks, grows, or shares the frame with
+/// another view must not let a non-finite texel through (the post stack turns one black).
+#[test]
+fn active_output_stays_finite_across_a_resize_and_a_second_view() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mut renderer = FrameRenderer::new();
+    renderer.enable_lens_effects();
+    let everything = LensEffects {
+        starburst: 3.0,
+        chromatic_aberration: 0.01,
+        ..LensEffects::CINEMATIC
+    };
+    let capture = |renderer: &mut FrameRenderer, size: (u32, u32), lens: LensEffects| {
+        let mut lab = scene(vec![light_at([0.5, -0.4])], 2000.0, lens);
+        (lab.width, lab.height) = size;
+        renderer.request_hdr_capture();
+        let _ = display(renderer, &device, &lab);
+        renderer
+            .take_hdr_capture(&device)
+            .expect("capture")
+            .expect("an HDR capture")
+            .rgb
+    };
+    // Resize: the same view at three sizes in turn, all finite.
+    for size in [(128u32, 72u32), (256, 144), (64, 36), (128, 72)] {
+        let on = capture(&mut renderer, size, everything);
+        assert!(
+            on.iter().all(|c| c.iter().all(|v| v.is_finite())),
+            "a {size:?} frame has a non-finite texel"
+        );
+    }
+    // A second view in the same renderer: a different effect set (dirt alone) on another size,
+    // still finite, and the pass keeps both views' targets.
+    let second = LensEffects {
+        dirt_intensity: 2.0,
+        ..LensEffects::OFF
+    };
+    let on = capture(&mut renderer, (160, 90), second);
+    assert!(
+        on.iter().all(|c| c.iter().all(|v| v.is_finite())),
+        "the second view has a non-finite texel"
+    );
+}
+
 /// What the pass costs on this adapter (a report, not a check): prints the mean milliseconds of a
 /// 1280 × 720 frame with each effect, and of one ghost table trace, for the
 /// hardware runs: `cargo test -p regia_render --release --test lens_effects_frame -- --ignored
@@ -1302,4 +1420,67 @@ fn lens_effects_shots() {
         std::fs::write(&path, ppm).expect("write shot");
         println!("wrote {}", path.display());
     }
+}
+
+/// A short moving-camera sequence (not a check): run with
+/// `REGIA_LENS_SEQ_DIR=<dir> cargo test -p regia_render --test lens_effects_frame -- --ignored
+/// lens_effects_sequence`. Pans the eye across the same dim sky, sun and two lamps as
+/// [`lens_effects_shots`], writing one numbered PPM per frame (`frame_00.ppm` …), so the flare,
+/// dirt and chromatic aberration can be reviewed in motion.
+#[test]
+#[ignore = "writes frames; needs REGIA_LENS_SEQ_DIR"]
+fn lens_effects_sequence() {
+    let Ok(dir) = std::env::var("REGIA_LENS_SEQ_DIR") else {
+        return;
+    };
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let (w, h) = (640u32, 360u32);
+    let emissive = |radiance: f32, tint: [f32; 3]| LabMaterial {
+        base_color: [0.0, 0.0, 0.0, 1.0],
+        emissive: tint,
+        emissive_intensity: radiance,
+        ..LabMaterial::default()
+    };
+    let with = |mut mesh: LabMesh, material: usize| {
+        mesh.material = material;
+        mesh
+    };
+    let lens = LensEffects::CINEMATIC;
+    let mut renderer = FrameRenderer::new();
+    renderer.enable_lens_effects();
+    const FRAMES: u32 = 24;
+    for frame in 0..FRAMES {
+        // A slow pan: the eye and its target move together, sweeping the sun across the frame.
+        let pan = (frame as f32 / (FRAMES - 1) as f32 - 0.5) * 0.9;
+        let mut lab = scene(Vec::new(), 1.0, lens);
+        lab.width = w;
+        lab.height = h;
+        lab.eye = [pan, 0.0, 0.0];
+        lab.target = [pan, 0.0, -1.0];
+        lab.materials = vec![
+            emissive(0.25, [0.55, 0.65, 0.9]),
+            emissive(0.08, [0.5, 0.45, 0.4]),
+            emissive(20_000.0, [1.0, 0.95, 0.85]),
+            emissive(400.0, [1.0, 0.8, 0.55]),
+        ];
+        lab.meshes = vec![
+            with(rect_at([-1.2, -1.2], [1.2, 0.35], 7.0), 0),
+            with(rect_at([-1.2, 0.35], [1.2, 1.2], 6.0), 1),
+            with(rect([-0.58, -0.6], [-0.54, -0.53]), 2),
+            with(rect([0.33, 0.18], [0.35, 0.22]), 3),
+            with(rect([0.6, 0.3], [0.62, 0.34]), 3),
+        ];
+        let _ = display(&mut renderer, &device, &lab);
+        let pixels = display(&mut renderer, &device, &lab);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in pixels.as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        let path = std::path::Path::new(&dir).join(format!("frame_{frame:02}.ppm"));
+        std::fs::write(&path, ppm).expect("write frame");
+    }
+    println!("wrote {FRAMES} frames to {}", dir);
 }

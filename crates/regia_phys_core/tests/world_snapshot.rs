@@ -686,9 +686,9 @@ fn cross_platform_scene(mode: Mode) -> World {
     world
 }
 
-/// Checked-in snapshot written on x86_64 at step 30 of `cross_platform_scene`, format version 4.
+/// Checked-in snapshot written on x86_64 at step 30 of `cross_platform_scene`, format version 5.
 /// `REGIA_BLESS_WORLD_SNAPSHOT=1` rewrites it; only an intended format or solver-order change may do so.
-const X86_SNAPSHOT_FIXTURE: &[u8] = include_bytes!("data/world_snapshot_v4.bin");
+const X86_SNAPSHOT_FIXTURE: &[u8] = include_bytes!("data/world_snapshot_v5.bin");
 
 /// The same scene at step 30 in format version 3 (no mesh-cache source pose), kept to prove the
 /// previous layout is refused rather than misread.
@@ -699,15 +699,13 @@ const XPLAT_SNAPSHOT_V3_FNV1A: u64 = 0x7a1b_fc33_d90e_3820;
 const X86_SNAPSHOT_FIXTURE_V2: &[u8] = include_bytes!("data/world_snapshot_v1.bin");
 const XPLAT_SNAPSHOT_V2_FNV1A: u64 = 0xcdbf_5e54_b9d1_e086;
 
-// Locked cross-platform goldens for `cross_platform_scene` (written on x86_64, verified on aarch64).
-// ADR-15062: the fixture is the `(R * I) * Rᵀ` world inertia order (ADR-14732). The previous
-// byte pin matched the other association. The previous state-hash constants did not match
-// that fixture.
-const XPLAT_SNAPSHOT_FNV1A: u64 = 0x0be7_a651_9101_42ae;
-const XPLAT_HASH_30: u64 = 0x92ff_8bd8_aaa4_e8f8;
-const XPLAT_HASH_31: u64 = 0xc463_1475_298c_1f49;
-const XPLAT_HASH_60: u64 = 0x389c_0d57_9c49_b72f;
-const XPLAT_HASH_90: u64 = 0xbf16_5b77_101a_3597;
+// The frame checksum covers the version and per-feature support impulses. The four
+// state hashes check restoration and subsequent contact arithmetic (ADR-15554).
+const XPLAT_SNAPSHOT_FNV1A: u64 = 0xf4b4_ab33_3e84_c9af;
+const XPLAT_HASH_30: u64 = 0x8538_034a_4c4d_1f14;
+const XPLAT_HASH_31: u64 = 0x5018_2511_8e39_1fb7;
+const XPLAT_HASH_60: u64 = 0xec02_c51a_e8fe_be51;
+const XPLAT_HASH_90: u64 = 0xdb3c_7ef5_dcca_3687;
 
 #[test]
 fn acceptance_4_cross_platform_snapshot_restore_and_byte_identity() {
@@ -723,7 +721,7 @@ fn acceptance_4_cross_platform_snapshot_restore_and_byte_identity() {
     #[allow(clippy::disallowed_methods)]
     let bless = std::env::var_os("REGIA_BLESS_WORLD_SNAPSHOT").as_deref() == Some(std::ffi::OsStr::new("1"));
     if bless {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/world_snapshot_v4.bin");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/world_snapshot_v5.bin");
         std::fs::write(path, &local_bytes).expect("write blessed fixture");
         println!("BLESSED {path} fnv={local_fnv:#018x} len={}", local_bytes.len());
         return;

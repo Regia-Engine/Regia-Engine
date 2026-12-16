@@ -84,7 +84,7 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
         files: &["/editor_view.ron"],
         version: 2,
         migration_sources: &[1],
-        fingerprint: "format_version,recent_levels,levels,ui_designer;camera,bookmarks,locked,hidden,isolated,locked_layers,guides_2d,panes;target,distance,yaw,pitch,speed,fov_deg;kind,camera;size,safe_area,theme",
+        fingerprint: "format_version,recent_levels,levels,ui_designer;camera,bookmarks,locked,hidden,isolated,locked_layers,guides_2d,layout,active_pane,panes;target,distance,yaw,pitch,speed,fov_deg;kind,camera,view_mode,quality,show;size,safe_area,theme",
     },
     EditorFormat {
         name: "editor-window-state",

@@ -523,6 +523,34 @@ fn two_mesh_glb() -> Vec<u8> {
             {"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],
         "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],
         "buffers":[{"byteLength":48}]}"#;
+    pack_glb(json, &bin)
+}
+
+/// [`two_mesh_glb`] after an edit in the source tool: material `trim` is deleted and `hat` uses
+/// `paint`.
+fn two_mesh_one_material_glb() -> Vec<u8> {
+    let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    for i in [0u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+        "nodes":[{"name":"body","mesh":0},{"name":"hat","mesh":1,"translation":[0.0,2.0,0.0]}],
+        "meshes":[{"name":"m0","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]},
+            {"name":"m1","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],
+        "materials":[{"name":"paint","pbrMetallicRoughness":{"baseColorFactor":[1.0,0.0,0.0,1.0]}}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0.0,0.0,0.0],"max":[1.0,1.0,0.0]},
+            {"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],
+        "buffers":[{"byteLength":48}]}"#;
+    pack_glb(json, &bin)
+}
+
+/// A GLB container of a JSON chunk (padded to four bytes) and a binary chunk.
+fn pack_glb(json: &str, bin: &[u8]) -> Vec<u8> {
     let mut json = json.as_bytes().to_vec();
     while !json.len().is_multiple_of(4) {
         json.push(b' ');
@@ -536,7 +564,7 @@ fn two_mesh_glb() -> Vec<u8> {
     glb.extend_from_slice(&json);
     glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     glb.extend_from_slice(b"BIN\0");
-    glb.extend_from_slice(&bin);
+    glb.extend_from_slice(bin);
     glb
 }
 
@@ -1082,6 +1110,446 @@ fn the_preview_of_an_obj_embeds_its_relative_textures() {
     assert_eq!(buffers.len(), 1);
     assert_eq!((images[0].width, images[0].height), (1, 1));
     let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// `robot.glb` imported into the project, then its source edited so material `trim` is gone.
+fn reimport_project(label: &str) -> (World, PathBuf, PathBuf) {
+    let (mut world, root, incoming) = parts_project(label);
+    call(
+        &mut world,
+        "editor.import_with",
+        json!({ "paths": [incoming.join("robot.glb").to_string_lossy()] }),
+    )
+    .expect("import");
+    let subs = sub_paths(&meta(&root, "assets/robot.glb"));
+    assert!(subs.iter().any(|p| p == "material/trim"), "{subs:?}");
+    std::fs::write(root.join("assets/robot.glb"), two_mesh_one_material_glb()).expect("edit source");
+    (world, root, incoming)
+}
+
+/// AST-17 acceptance: a source with one material removed shows the change before the re-import
+/// writes anything. An agent call without `confirm` is refused with the list and leaves the
+/// `.meta` as it was; `confirm: true` applies the re-import, which drops the material.
+#[test]
+fn reimport_review_lists_a_removed_material_and_can_be_cancelled() {
+    let (mut world, root, incoming) = reimport_project("import-dialog-structure");
+    let before = meta(&root, "assets/robot.glb");
+    let state = call(
+        &mut world,
+        "editor.import_dialog_open",
+        json!({ "reimport": "assets/robot.glb" }),
+    )
+    .expect("open");
+    let structure = &state["files"][0]["structure"];
+    assert_eq!(structure["materials"]["removed"], json!(["trim"]), "{state}");
+    assert_eq!(structure["materials"]["added"], json!([]), "{state}");
+    assert_eq!(
+        structure["meshes"],
+        json!({ "added": [], "removed": [] }),
+        "{state}"
+    );
+    assert_eq!(state["confirming"], false, "{state}");
+
+    let refused = call(&mut world, "editor.import_with", json!({}));
+    let error = refused.expect_err("a structure change needs confirm");
+    assert_eq!(code_of(&error), "reimport_structure_changed");
+    let data = error.data.clone().unwrap_or_default();
+    assert_eq!(data["structure"][0]["reimport"], "assets/robot.glb", "{data}");
+    assert_eq!(
+        data["structure"][0]["changes"]["materials"]["removed"],
+        json!(["trim"]),
+        "{data}"
+    );
+    assert_eq!(
+        meta(&root, "assets/robot.glb"),
+        before,
+        "a refused re-import writes nothing"
+    );
+    let state = call(&mut world, "editor.import_dialog_state", json!({})).expect("state");
+    assert_eq!(state["open"], true, "{state}");
+    assert_eq!(
+        state["confirming"], true,
+        "the window shows the same list: {state}"
+    );
+
+    // The window's Cancel re-import: nothing written, the dialog stays as it was.
+    world.resource_mut::<ImportDialog>().confirm_structure(false);
+    let dialog = world.resource::<ImportDialog>();
+    assert_eq!(dialog.confirming, None);
+    assert_eq!(dialog.requested, None);
+    assert!(dialog.open);
+    assert_eq!(meta(&root, "assets/robot.glb"), before);
+
+    let out = call(&mut world, "editor.import_with", json!({ "confirm": true })).expect("confirmed");
+    assert!(out["cooked"].as_u64().is_some_and(|c| c >= 1), "{out}");
+    let subs = sub_paths(&meta(&root, "assets/robot.glb"));
+    assert!(!subs.iter().any(|p| p == "material/trim"), "{subs:?}");
+    assert!(subs.iter().any(|p| p == "material/paint"), "{subs:?}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// AST-17: Import in the window on a structure change asks first (`confirming`); Cancel re-import
+/// returns to the dialog without importing and Apply changes imports. A re-import that keeps the
+/// structure imports at once.
+#[test]
+fn reimport_review_asks_in_the_window_before_importing() {
+    let (mut world, root, incoming) = reimport_project("import-dialog-structure-window");
+    open_for_reimport(&mut world, &root, "assets/robot.glb").expect("open");
+    let mut dialog = world.resource_mut::<ImportDialog>();
+    assert_eq!(dialog.structure_to_confirm().len(), 1);
+    dialog.request_import(false);
+    assert_eq!(dialog.confirming, Some(false));
+    assert_eq!(dialog.requested, None, "nothing imports while the list asks");
+    dialog.confirm_structure(false);
+    assert_eq!((dialog.confirming, dialog.requested), (None, None));
+    dialog.request_import(true);
+    dialog.confirm_structure(true);
+    assert_eq!((dialog.confirming, dialog.requested), (None, Some(true)));
+
+    // The unchanged model: no list, Import goes straight through.
+    std::fs::write(root.join("assets/robot.glb"), two_mesh_glb()).expect("restore source");
+    open_for_reimport(&mut world, &root, "assets/robot.glb").expect("open again");
+    let mut dialog = world.resource_mut::<ImportDialog>();
+    assert!(
+        dialog.files[0]
+            .structure
+            .as_ref()
+            .is_some_and(StructureChanges::is_empty)
+    );
+    dialog.request_import(false);
+    assert_eq!((dialog.confirming, dialog.requested), (None, Some(false)));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// AST-17: a model never cooked has no `.meta` sub-assets, so there is nothing to compare; split
+/// clips and their renames follow the importer's plan, and a later skin's `~<n>` copy is the same
+/// clip.
+#[test]
+fn structure_changes_compare_the_last_cook_with_the_source() {
+    let bytes = two_take_glb();
+    let scene = read_scene(&bytes).expect("scene");
+    assert_eq!(structure_changes(&[], &scene, &bytes), None);
+    let entry = |path: &str| regia_asset::SubAssetEntry {
+        path: path.into(),
+        id: regia_asset::AssetId::new_random(),
+        type_path: String::new(),
+    };
+    let last = [
+        entry("mesh/body/primitive_0"),
+        entry("material/paint"),
+        entry("clip/a"),
+        entry("clip/a~1"),
+        entry("clip/old"),
+    ];
+    let changes = structure_changes(&last, &scene, &bytes).expect("compared");
+    assert!(
+        changes.meshes.is_empty() && changes.materials.is_empty(),
+        "{changes:?}"
+    );
+    assert_eq!(changes.clips.added, ["b"]);
+    assert_eq!(changes.clips.removed, ["old"]);
+}
+
+/// AST-17: settings edited in the Import settings panel and not applied mark the source's
+/// re-import pending; Re-import with options starts from them, writes them, and the marker
+/// clears.
+#[test]
+fn pending_settings_mark_the_reimport_until_it_lands() {
+    let (mut world, root, incoming) = parts_project("import-dialog-pending");
+    call(
+        &mut world,
+        "editor.import_with",
+        json!({ "paths": [incoming.join("robot.glb").to_string_lossy()] }),
+    )
+    .expect("import");
+    let mut panel = ImportSettingsPanel::default();
+    panel.open_path(&root, "assets/robot.glb").expect("panel");
+    world.insert_resource(panel);
+    assert!(!reimport_pending(&world, "assets/robot.glb"));
+    world
+        .resource_mut::<ImportSettingsPanel>()
+        .edit("scale", &json!(2.0))
+        .expect("edit");
+    assert!(reimport_pending(&world, "assets/robot.glb"));
+    assert!(
+        reimport_pending(&world, "robot.glb"),
+        "the assets/ prefix is optional"
+    );
+    let state = call(&mut world, "editor.import_settings_state", json!({})).expect("panel state");
+    assert_eq!(state["pending_reimport"], json!(["assets/robot.glb"]), "{state}");
+
+    let out = call(
+        &mut world,
+        "editor.import_with",
+        json!({ "reimport": "assets/robot.glb" }),
+    )
+    .expect("reimport");
+    assert!(out["cooked"].as_u64().is_some_and(|c| c >= 1), "{out}");
+    let settings = meta(&root, "assets/robot.glb").settings.unwrap_or_default();
+    assert!(settings.contains("scale: 2.0"), "{settings}");
+    assert!(!reimport_pending(&world, "assets/robot.glb"), "the marker clears");
+    let state = call(&mut world, "editor.import_settings_state", json!({})).expect("panel state");
+    assert_eq!(state["pending_reimport"], json!([]), "{state}");
+    assert_eq!(state["dirty"], false, "{state}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// The window's worker path clears pending settings only after its write and cook complete.
+#[test]
+fn pending_settings_clear_after_the_window_reimport_job() {
+    let (mut world, root, incoming) = parts_project("import-dialog-pending-window");
+    call(
+        &mut world,
+        "editor.import_with",
+        json!({ "paths": [incoming.join("robot.glb")] }),
+    )
+    .expect("initial import");
+    let mut panel = ImportSettingsPanel::default();
+    panel.open_path(&root, "assets/robot.glb").expect("panel");
+    panel.edit("scale", &json!(3.0)).expect("pending scale");
+    world.insert_resource(panel);
+    open_for_reimport(&mut world, &root, "assets/robot.glb").expect("dialog");
+    let mut dialog = world.remove_resource::<ImportDialog>().expect("dialog resource");
+    import_from_window(&mut world, &mut dialog).expect("start reimport");
+    assert!(reimport_pending(&world, "assets/robot.glb"));
+    {
+        let mut job = world.resource_mut::<crate::import_settings_panel::ImportSettingsApplyJob>();
+        assert_eq!(job.origin, crate::import_settings_panel::ApplyOrigin::Reimport);
+        job.job.wait();
+    }
+    crate::import_settings_panel::tick_apply_job(&mut world);
+    assert!(!world.contains_resource::<crate::import_settings_panel::ImportSettingsApplyJob>());
+    assert!(!reimport_pending(&world, "assets/robot.glb"));
+    let state = world.resource::<ImportSettingsPanel>().state_json();
+    assert_eq!(state["dirty"], false, "{state}");
+    assert!(
+        meta(&root, "assets/robot.glb")
+            .settings
+            .unwrap_or_default()
+            .contains("scale: 3.0")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// A large structural review fits its viewport while retaining the complete diff in its state.
+#[test]
+fn a_large_reimport_review_keeps_its_controls_in_the_viewport() {
+    let changes = StructureChanges {
+        materials: PartChanges {
+            removed: (0..10_000).map(|i| format!("material_{i}")).collect(),
+            ..PartChanges::default()
+        },
+        ..StructureChanges::default()
+    };
+    let mut dialog = ImportDialog {
+        confirming: Some(false),
+        files: vec![DialogFile {
+            reimport: Some("assets/model.glb".into()),
+            structure: Some(changes),
+            ..DialogFile::default()
+        }],
+        ..ImportDialog::default()
+    };
+    let ctx = egui::Context::default();
+    let mut height = 0.0;
+    crate::canvas_keys::test_input::frame(&ctx, [800.0, 600.0], vec![], |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.set_max_height(f32::INFINITY);
+            structure_confirm_ui(ui, &mut dialog);
+            height = ui.min_rect().height();
+        });
+    });
+    assert!(height <= 600.0, "review controls exceed the viewport: {height}");
+    assert_eq!(
+        dialog.files[0]
+            .structure
+            .as_ref()
+            .expect("diff")
+            .materials
+            .removed
+            .len(),
+        10_000
+    );
+}
+
+#[test]
+fn review_rows_address_each_kind_and_change_without_flattening() {
+    let part = |name: &str| PartChanges {
+        removed: vec![format!("old_{name}")],
+        added: vec![format!("new_{name}")],
+    };
+    let changes = StructureChanges {
+        meshes: part("mesh"),
+        materials: part("material"),
+        clips: part("clip"),
+    };
+    let expected = [
+        (0, true, "old_mesh"),
+        (0, false, "new_mesh"),
+        (1, true, "old_material"),
+        (1, false, "new_material"),
+        (2, true, "old_clip"),
+        (2, false, "new_clip"),
+    ];
+    for (index, row) in expected.into_iter().enumerate() {
+        assert_eq!(structure_change_row(&changes, index), Some(row));
+    }
+    assert_eq!(structure_change_row(&changes, expected.len()), None);
+    assert_eq!(structure_change_row(&StructureChanges::default(), 0), None);
+}
+
+/// A closed window cannot launch a queued import or retain a live confirmation prompt.
+#[test]
+fn a_closed_dialog_discards_confirmation_and_import_requests() {
+    let mut world = World::new();
+    world.insert_resource(ImportDialog {
+        open: false,
+        confirming: Some(false),
+        requested: Some(false),
+        ..ImportDialog::default()
+    });
+    import_dialog_window(&egui::Context::default(), &mut world);
+    let dialog = world.resource::<ImportDialog>();
+    assert!(!dialog.open);
+    assert_eq!(dialog.confirming, None);
+    assert_eq!(dialog.requested, None);
+    assert_eq!(dialog.error, None, "closing must not attempt an import");
+    assert!(dialog.last_result.is_none());
+}
+
+/// Concurrent edits made in the Import settings panel while a window re-import job runs must not
+/// be overwritten when that job finishes.
+#[test]
+fn reimport_does_not_overwrite_edits_made_while_the_job_runs() {
+    let (mut world, root, incoming) = parts_project("import-dialog-concurrent-panel-edit");
+    call(
+        &mut world,
+        "editor.import_with",
+        json!({ "paths": [incoming.join("robot.glb")] }),
+    )
+    .expect("initial import");
+    let mut panel = ImportSettingsPanel::default();
+    panel.open_path(&root, "assets/robot.glb").expect("panel");
+    panel.edit("scale", &json!(2.0)).expect("initial pending scale");
+    world.insert_resource(panel);
+    open_for_reimport(&mut world, &root, "assets/robot.glb").expect("dialog");
+    let mut dialog = world.remove_resource::<ImportDialog>().expect("dialog resource");
+    import_from_window(&mut world, &mut dialog).expect("start reimport");
+
+    // Edit the panel to a new value while the re-import job is in flight.
+    world
+        .resource_mut::<ImportSettingsPanel>()
+        .edit("scale", &json!(5.0))
+        .expect("concurrent edit");
+    {
+        let mut job = world.resource_mut::<crate::import_settings_panel::ImportSettingsApplyJob>();
+        job.job.wait();
+    }
+    crate::import_settings_panel::tick_apply_job(&mut world);
+
+    assert!(
+        meta(&root, "assets/robot.glb")
+            .settings
+            .unwrap_or_default()
+            .contains("scale: 2.0"),
+        "the re-import wrote the value it started with"
+    );
+    let state = world.resource::<ImportSettingsPanel>().state_json();
+    assert_eq!(state["dirty"], true, "later panel edits stay dirty: {state}");
+    assert_eq!(
+        state["pending_reimport"],
+        json!(["assets/robot.glb"]),
+        "later panel edits stay marked pending: {state}"
+    );
+    assert!(
+        state["settings"]
+            .as_str()
+            .is_some_and(|s| s.contains("scale: 5.0")),
+        "later panel edits survive completion: {state}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// Edits made in the Import settings panel after the import dialog opened must not be wiped when
+/// the dialog completes its re-import.
+#[test]
+fn reimport_does_not_overwrite_panel_edits_made_after_dialog_opened() {
+    let (mut world, root, incoming) = parts_project("import-dialog-later-panel-edit");
+    call(
+        &mut world,
+        "editor.import_with",
+        json!({ "paths": [incoming.join("robot.glb")] }),
+    )
+    .expect("initial import");
+    call(
+        &mut world,
+        "editor.import_dialog_open",
+        json!({ "reimport": "assets/robot.glb" }),
+    )
+    .expect("open dialog");
+
+    // Open and edit the settings panel after the dialog is already open.
+    let mut panel = ImportSettingsPanel::default();
+    panel.open_path(&root, "assets/robot.glb").expect("panel");
+    panel.edit("scale", &json!(4.0)).expect("later edit");
+    world.insert_resource(panel);
+
+    call(
+        &mut world,
+        "editor.import_with",
+        json!({ "settings": "(scale: 1.5)" }),
+    )
+    .expect("reimport open dialog");
+
+    let state = world.resource::<ImportSettingsPanel>().state_json();
+    assert_eq!(state["dirty"], true, "uncaptured panel edits stay dirty: {state}");
+    assert_eq!(state["pending_reimport"], json!(["assets/robot.glb"]));
+    assert!(
+        state["settings"]
+            .as_str()
+            .is_some_and(|s| s.contains("scale: 4.0")),
+        "uncaptured panel edits are preserved: {state}"
+    );
+    assert!(
+        state["saved"].as_str().is_some_and(|s| s.contains("scale: 1.5")),
+        "panel saved state refreshes from disk: {state}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// Skipping every file with structural changes clears a live confirmation prompt.
+#[test]
+fn skipping_all_files_clears_a_stale_structure_confirmation() {
+    let mut dialog = ImportDialog {
+        open: true,
+        confirming: Some(false),
+        files: vec![DialogFile {
+            reimport: Some("assets/model.glb".into()),
+            skipped: true,
+            structure: Some(StructureChanges {
+                materials: PartChanges {
+                    removed: vec!["trim".into()],
+                    ..PartChanges::default()
+                },
+                ..StructureChanges::default()
+            }),
+            ..DialogFile::default()
+        }],
+        ..ImportDialog::default()
+    };
+    let ctx = egui::Context::default();
+    crate::canvas_keys::test_input::frame(&ctx, [800.0, 600.0], vec![], |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            structure_confirm_ui(ui, &mut dialog);
+        });
+    });
+    assert_eq!(dialog.confirming, None);
 }
 
 /// Minimal two-mesh GLB with configurable node/mesh names so a rename keeps identical vertex data.

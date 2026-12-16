@@ -478,6 +478,8 @@ pub struct NavPreviewJob {
     pub level: Option<LevelId>,
     /// Turn Show ▸ Navigation on when it ends (the menu item and the method).
     pub show: bool,
+    /// The pane that was active when the bake started (receives `show.navigation = true` on end).
+    show_pane: usize,
     /// The settings and where they came from (the worker gathers the triangles and reports their
     /// count with the mesh).
     record: (NavMeshBuildParams, &'static str),
@@ -546,10 +548,14 @@ pub fn start_build(world: &mut World, show: bool) -> Result<String, NavPreviewEr
     .map_err(NavPreviewError::StartFailed)?;
     let id = job.id.clone();
     let level = current_level(world);
+    let show_pane = world
+        .get_resource::<ViewportLayout>()
+        .map_or(0, ViewportLayout::active_pane);
     world.insert_resource(NavPreviewJob {
         job,
         level,
         show,
+        show_pane,
         record,
     });
     Ok(id)
@@ -582,6 +588,7 @@ fn finish(world: &mut World, job: &NavPreviewJob, outcome: Option<Result<BakeOut
             if job.show {
                 world
                     .get_resource_or_insert_with(ViewportLayout::default)
+                    .display_mut(job.show_pane)
                     .show
                     .navigation = true;
             }
@@ -662,6 +669,7 @@ pub fn build_and_show(world: &mut World) -> Result<NavPreview, NavPreviewError> 
     let preview = build(world)?;
     world
         .get_resource_or_insert_with(ViewportLayout::default)
+        .active_display_mut()
         .show
         .navigation = true;
     Ok(preview)
@@ -689,7 +697,7 @@ fn state_json(world: &World) -> Value {
     let game_mesh = preview.is_none() && world.contains_resource::<NavMesh>();
     let navigation = world
         .get_resource::<ViewportLayout>()
-        .is_some_and(|layout| layout.show.navigation);
+        .is_some_and(|layout| layout.any_pane_show(|show| show.navigation));
     let building = world
         .get_resource::<NavPreviewJob>()
         .map(|job| job.job.id.clone());
@@ -830,7 +838,11 @@ mod tests {
         assert_eq!(preview.settings, "default");
         assert_eq!(world.resource::<NavMesh>().polys.len(), preview.polys);
         assert!(
-            world.resource::<ViewportLayout>().show.navigation,
+            world
+                .resource::<ViewportLayout>()
+                .active_display()
+                .show
+                .navigation,
             "the flag turns on"
         );
         assert_eq!(clear(&mut world), Ok(true));
@@ -1203,7 +1215,11 @@ mod tests {
         assert_eq!(nav_job_state(&world, &id), regia_agent::jobs::JobState::Done);
         assert!(world.resource::<NavPreview>().polys > 0);
         assert!(
-            world.resource::<ViewportLayout>().show.navigation,
+            world
+                .resource::<ViewportLayout>()
+                .active_display()
+                .show
+                .navigation,
             "the flag turns on"
         );
         assert!(
@@ -1373,5 +1389,38 @@ mod tests {
         assert_eq!(nav_job_state(world, &id), regia_agent::jobs::JobState::Cancelled);
         assert!(!world.contains_resource::<NavPreviewJob>());
         bake.release.send(()).expect("release");
+    }
+
+    /// A finished navigation bake enables Show ▸ Navigation on the pane that was active when the
+    /// bake started, even if another pane became active before the bake finished.
+    #[test]
+    fn nav_preview_bake_shows_navigation_on_starting_pane() {
+        let mut world = World::new();
+        let layout = ViewportLayout {
+            quad: true,
+            split: crate::views::PaneSplit::SideBySide,
+            active: 0,
+            ..ViewportLayout::default()
+        };
+        world.insert_resource(layout);
+        static_box(&mut world, Vec3::new(0.0, -0.1, 0.0), Vec3::new(4.0, 0.1, 4.0));
+        let bake = gated_bake(&mut world);
+        let _id = start_build(&mut world, true).expect("starts");
+        bake.entered.recv().expect("started");
+        // Focus switches to pane 1 while the bake runs.
+        world.resource_mut::<ViewportLayout>().active = 1;
+        bake.release.send(()).expect("release");
+        world.resource_mut::<NavPreviewJob>().job.wait();
+        crate::editor_jobs::tick(&mut world);
+
+        let layout = world.resource::<ViewportLayout>();
+        assert!(
+            layout.display(0).show.navigation,
+            "the pane active at bake start must get navigation enabled"
+        );
+        assert!(
+            !layout.display(1).show.navigation,
+            "the pane focused later must stay untouched"
+        );
     }
 }

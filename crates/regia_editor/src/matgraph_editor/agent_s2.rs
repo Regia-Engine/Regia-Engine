@@ -65,7 +65,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.matgraph_node_fields",
                 "matgraph_node_fields",
-                "The selected-node inspector's typed rows of a node: each editable value with its kind (float, vec2..4, int, param, texture, switch, input, function, call_output, channel, normal_blend, channels) and, for pickers, the names it offers. Wires are not rows.",
+                "The selected-node inspector's typed rows of a node: each editable value with its kind (float, vec2..4, int, param, texture, switch, input, function, call_output, channel, normal_blend, channels, name) and, for pickers, the names it offers. Wires are not rows.",
                 &const { [p("name", "string", true, "Node name.")] },
                 "{ name, kind, fields: [{ name, kind, value, options? }] }",
                 false,
@@ -190,14 +190,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.matgraph_annotate",
                 "matgraph_annotate",
-                "Comment frames and edge reroute points (saved to the layout sidecar v2 only; one undo step each). op: comment_add {text, min, max}, comment_set {index, text?, min?, max? or rect?, move_nodes?} (move_nodes: the nodes inside the old frame move with its top-left corner, as a canvas header drag), comment_remove {index}, reroute_set {to, slot, points} (empty points clear; the canvas draws the wire through the points).",
+                "Comment frames and edge reroute points (saved to the layout sidecar v2 only; one undo step each). op: comment_add {text, min, max}, comment_set {index, text?, color?, min?, max? or rect?, move_nodes?} (move_nodes carries nested frames and nodes with the header), comment_pin {index, pinned} (session view state), comment_remove {index}, reroute_set {to, slot, points} (empty points clear; the canvas draws the wire through the points).",
                 &const {
                     [
                         p(
                             "op",
                             "string",
                             true,
-                            "comment_add | comment_set | comment_remove | reroute_set.",
+                            "comment_add | comment_set | comment_pin | comment_remove | reroute_set.",
                         ),
                         p(
                             "index",
@@ -206,6 +206,18 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             "comment_set/comment_remove: the comment's index.",
                         ),
                         p("text", "string", false, "The comment's text."),
+                        p(
+                            "color",
+                            "array",
+                            false,
+                            "comment_set: sRGB tint [red, green, blue], integer channels 0..255.",
+                        ),
+                        p(
+                            "pinned",
+                            "boolean",
+                            false,
+                            "comment_pin: protect this frame during arrangement (session state).",
+                        ),
                         p("min", "array", false, "[x, y] corner."),
                         p("max", "array", false, "[x, y] opposite corner."),
                         p(
@@ -390,6 +402,19 @@ pub(super) fn options(editor: &MatGraphEditor, node: &Node, kind: FieldKind) -> 
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        FieldKind::ValueType => inspector::VALUE_TYPES.iter().map(|s| (*s).to_string()).collect(),
+        FieldKind::SharedSet => graph.shared_param_sets.keys().cloned().collect(),
+        FieldKind::Reroute => {
+            let names: BTreeSet<&str> = graph
+                .nodes
+                .values()
+                .filter_map(|n| match n {
+                    Node::NamedRerouteDecl { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            names.into_iter().map(str::to_string).collect()
+        }
         _ => return None,
     })
 }
@@ -681,6 +706,13 @@ fn annotate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let text = str_param(params, "text").map(str::to_string);
     let min = point(params.get("min"), "min")?;
     let max = point(params.get("max"), "max")?;
+    let color: Option<[u8; 3]> = params
+        .get("color")
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| RpcError::invalid_params("color must be three integer channels in 0..255"))
+        })
+        .transpose()?;
     let mut new_index = None;
     let mut moved: Option<Vec<String>> = None;
     match op.as_str() {
@@ -695,6 +727,22 @@ fn annotate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 })
                 .map_err(refused)?,
             );
+        }
+        "comment_pin" => {
+            let index = index.ok_or_else(|| RpcError::invalid_params("comment_pin needs index"))?;
+            let pinned = params
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| RpcError::invalid_params("comment_pin needs pinned (boolean)"))?;
+            let mut editor = world.resource_mut::<MatGraphEditor>();
+            if editor.doc.notes.comments.get(index).is_none() {
+                return Err(RpcError::invalid_params("no such comment"));
+            }
+            if pinned {
+                editor.ui.pinned_comments.insert(index);
+            } else {
+                editor.ui.pinned_comments.remove(&index);
+            }
         }
         "comment_set" => {
             let index = index.ok_or_else(|| RpcError::invalid_params("comment_set needs `index`"))?;
@@ -712,6 +760,9 @@ fn annotate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             match (move_nodes, rect) {
                 (true, Some(rect)) => {
                     let names = edit(world, "move comment", None, move |d| {
+                        if let Some(color) = color {
+                            d.set_comment_color(index, color)?;
+                        }
                         d.set_comment_moving_nodes(index, text.as_deref(), rect)
                     })
                     .map_err(refused)?;
@@ -727,7 +778,12 @@ fn annotate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                         world,
                         "edit comment",
                         Some(format!("comment:{index}")),
-                        move |d| d.set_comment(index, text.as_deref(), rect),
+                        move |d| {
+                            if let Some(color) = color {
+                                d.set_comment_color(index, color)?;
+                            }
+                            d.set_comment(index, text.as_deref(), rect)
+                        },
                     )
                     .map_err(refused)?;
                 }
@@ -752,7 +808,7 @@ fn annotate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         other => {
             return Err(RpcError::invalid_params(format!(
-                "unknown annotate op `{other}` (comment_add, comment_set, comment_remove, reroute_set)"
+                "unknown annotate op `{other}` (comment_add, comment_set, comment_pin, comment_remove, reroute_set)"
             )));
         }
     }
@@ -762,6 +818,7 @@ fn annotate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "comments": editor.doc.notes.comments.len(),
         "reroutes": editor.doc.notes.reroutes.len(),
         "revision": editor.revision,
+        "pinned": editor.ui.pinned_comments,
     });
     if let Some(index) = new_index {
         out["index"] = json!(index);
@@ -889,6 +946,18 @@ fn material_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
         "center_rgb": stats.center_rgb,
         "coverage": stats.coverage,
     }))
+}
+
+/// Publishes the tint's channel bounds in agent discovery.
+pub(crate) fn register_frame_shapes(extension: &mut regia_agent::extension::AgentExtension) {
+    extension.register_param_shape(
+        "editor.matgraph_annotate",
+        "color",
+        json!({
+            "type": "array", "minItems": 3, "maxItems": 3,
+            "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+        }),
+    );
 }
 
 #[cfg(test)]

@@ -1122,7 +1122,7 @@ mod tests {
             "crates/ferrite_core/src/brand.rs",
             "crates/regia_core/src/brand.rs"
         ));
-        assert!(keep.keeps_file("docs/evidence/parity/2026-10-07/ferrite-do27-sheet.png", "x"));
+        assert!(keep.keeps_file("docs/evidence/parity/2026-10-07/ferrite-partner-sheet.png", "x"));
         // A converted tree: both paths carry the new name.
         assert!(keep.keeps_content("crates/regia_core/src/brand.rs", "crates/regia_core/src/brand.rs"));
     }

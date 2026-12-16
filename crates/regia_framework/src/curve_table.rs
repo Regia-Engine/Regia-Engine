@@ -180,6 +180,19 @@ impl Extrap {
             _ => None,
         }
     }
+
+    /// The same mode in the animation crate's spelling, which the shared extrapolation takes.
+    #[must_use]
+    pub fn to_curve_extrapolation(self) -> regia_animation::curve::CurveExtrapolation {
+        use regia_animation::curve::CurveExtrapolation as Mode;
+        match self {
+            Self::Hold => Mode::Hold,
+            Self::Linear => Mode::Linear,
+            Self::Cycle => Mode::Loop,
+            Self::CycleOffset => Mode::LoopWithOffset,
+            Self::PingPong => Mode::PingPong,
+        }
+    }
 }
 
 /// One key of a [`NamedCurve`]. `interp` (when set) controls the segment that starts at this key.
@@ -524,58 +537,26 @@ impl BakedCurve {
             return self.y_first;
         }
         if x < self.x_first {
-            self.outside(x, self.pre, true)
+            self.outside(x, self.pre)
         } else if x > self.x_last {
-            self.outside(x, self.post, false)
+            self.outside(x, self.post)
         } else {
             self.inside(x)
         }
     }
 
-    fn outside(&self, x: f32, mode: Extrap, before: bool) -> f32 {
-        let span = self.x_last - self.x_first;
-        if span <= 0.0 {
-            return self.y_first;
-        }
-        match mode {
-            Extrap::Hold => {
-                if before {
-                    self.y_first
-                } else {
-                    self.y_last
-                }
-            }
-            Extrap::Linear => {
-                if before {
-                    self.y_first + self.pre_slope * (x - self.x_first)
-                } else {
-                    self.y_last + self.post_slope * (x - self.x_last)
-                }
-            }
-            Extrap::Cycle | Extrap::CycleOffset | Extrap::PingPong => {
-                // The fold runs in f64: an f32 quotient far from the keys rounds to the wrong loop
-                // (and every f32 at or above 2^24 is even, which froze ping-pong; ADR-1809).
-                let offset = f64::from(x) - f64::from(self.x_first);
-                let span64 = f64::from(span);
-                let loops = (offset / span64).floor();
-                let local = (offset - loops * span64).clamp(0.0, span64) as f32;
-                match mode {
-                    Extrap::Cycle => self.inside(self.x_first + local),
-                    Extrap::CycleOffset => {
-                        (f64::from(self.inside(self.x_first + local))
-                            + loops * (f64::from(self.y_last) - f64::from(self.y_first)))
-                            as f32
-                    }
-                    _ => {
-                        if loops.rem_euclid(2.0) == 1.0 {
-                            self.inside(self.x_last - local)
-                        } else {
-                            self.inside(self.x_first + local)
-                        }
-                    }
-                }
-            }
-        }
+    /// Outside the keys: the animation crate's shared extrapolation, so a curve table and a clip
+    /// curve with the same keys and modes sample the same values everywhere (ADR-14932).
+    fn outside(&self, x: f32, mode: Extrap) -> f32 {
+        let ends = regia_animation::curve::CurveEnds {
+            first_time: self.x_first,
+            last_time: self.x_last,
+            first_value: self.y_first,
+            last_value: self.y_last,
+            first_slope: self.pre_slope,
+            last_slope: self.post_slope,
+        };
+        regia_animation::curve::extrapolate(x, ends, mode.to_curve_extrapolation(), |t| self.inside(t))
     }
 }
 

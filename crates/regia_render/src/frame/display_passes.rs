@@ -318,6 +318,7 @@ impl FrameRenderer {
             .map_or((target.width.max(1), target.height.max(1)), |view| {
                 (view.texture().width(), view.texture().height())
             });
+        self.decal_receiver.share_pipelines(device.shared_pipelines());
         self.decal_receiver.ensure(d, rw, rh);
         // The scene-colour copy decals composite over: the HDR buffer on an HDR
         // frame, the display target otherwise.
@@ -367,6 +368,19 @@ impl FrameRenderer {
         };
         for layer in &self.translucent {
             layer.bind_decal_targets(receiver_view.as_ref(), scene_view.as_ref());
+        }
+        // ADR-14835: the planar reflection mirrored from this view's camera, if one was drawn.
+        let planar = self.planar_reflection_for(scene.eye, scene.target);
+        let planar_binding = planar
+            .as_ref()
+            .map(|(view, drawn)| crate::translucent::LayerPlanarReflection {
+                view,
+                clip_from_world: drawn.clip_from_world,
+                plane: drawn.plane,
+                size: drawn.size,
+            });
+        for layer in &self.translucent {
+            layer.bind_planar_reflection(planar_binding.as_ref());
         }
         if let Some((size, atlas)) = self.atlas.clone() {
             self.bind_precip_occlusion(&atlas, size);

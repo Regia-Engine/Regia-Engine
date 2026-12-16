@@ -3,9 +3,11 @@
 //!
 //! Applied line by line, it never adds a line break, and running it twice gives the same text.
 //! The rules cover secrets, webhooks, tokens, IP addresses, home paths and the login name
-//! (ADR-10631 item 4), written on top of
-//! `regia_core::privacy::scrub_report` (the home folder to `~`, secrets to `[redacted]`, email
-//! addresses to `[email]`), which crash reports already use.
+//! (ADR-10631 item 4), layered with `regia_core::privacy` (this user's home folder to `~`,
+//! secrets to `[redacted]`, email addresses to `[email]`, and local-domain/host-field network
+//! identifiers to `[network]` under ADR-11296). IPv4 and IPv6 literals are replaced with `<ip>`
+//! before `regia_core::privacy::redact_network` so private addresses keep the relay `<ip>` marker
+//! required by spec 28 § 10.3.
 
 use std::net::Ipv6Addr;
 use std::sync::LazyLock;
@@ -26,8 +28,9 @@ pub const CREDENTIALS_MARK: &str = "<credentials>";
 /// Logins and host names shorter than this are not replaced as words (they read as words).
 const MIN_NAME: usize = 2;
 
-/// The machine facts the scrubber hides, and literal secrets to hide wherever they appear.
-#[derive(Debug, Clone, Default)]
+/// The machine facts the scrubber hides, and literal secrets to hide wherever they appear. Its
+/// `Debug` output counts the secrets and never prints them.
+#[derive(Clone, Default)]
 pub struct Scrubber {
     /// Spellings of this user's home folder (`regia_core::privacy::home_spellings`).
     pub homes: Vec<String>,
@@ -35,13 +38,26 @@ pub struct Scrubber {
     pub login: Option<String>,
     /// The machine's host name.
     pub host: Option<String>,
-    /// Literal secret values (the agent endpoint token, `REGIA_AGENT_TOKEN`), longest first.
+    /// Literal secret values (the agent endpoint token, `REGIA_AGENT_TOKEN`, the game's registered
+    /// secrets), longest first.
     pub secrets: Vec<String>,
+}
+
+impl std::fmt::Debug for Scrubber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scrubber")
+            .field("homes", &self.homes.len())
+            .field("login", &self.login.is_some())
+            .field("host", &self.host.is_some())
+            .field("secrets", &self.secrets.len())
+            .finish()
+    }
 }
 
 impl Scrubber {
     /// The facts of this machine and user: the home folder, `USER`/`USERNAME`, the host name from
-    /// `HOSTNAME`, `COMPUTERNAME` or `/etc/hostname`, and `REGIA_AGENT_TOKEN` when set.
+    /// `HOSTNAME`, `COMPUTERNAME` or `/etc/hostname`, `REGIA_AGENT_TOKEN` when set, and every secret
+    /// the game registered with `regia_core::privacy::add_secret`.
     #[must_use]
     pub fn detect() -> Self {
         let home = std::env::var("HOME")
@@ -75,6 +91,9 @@ impl Scrubber {
         if let Ok(token) = std::env::var("REGIA_AGENT_TOKEN") {
             scrubber.add_secret(&token);
         }
+        for secret in regia_core::privacy::registered_secrets() {
+            scrubber.add_secret(&secret);
+        }
         scrubber
     }
 
@@ -87,9 +106,11 @@ impl Scrubber {
         }
     }
 
-    /// `text` scrubbed line by line.
+    /// `text` scrubbed line by line, after the literal secrets are hidden in the whole text (a
+    /// secret that spans a line break is hidden whole).
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
+        let text = regia_core::privacy::hide_values(text, &self.secrets, TOKEN_MARK);
         let mut out = String::with_capacity(text.len());
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
@@ -103,22 +124,27 @@ impl Scrubber {
     /// One line (no `\n` inside) scrubbed.
     #[must_use]
     pub fn scrub_line(&self, line: &str) -> String {
-        let mut text = line.to_owned();
-        for secret in &self.secrets {
-            if text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), TOKEN_MARK);
-            }
-        }
+        // Every match is found before any is replaced, so two secrets that overlap are both hidden.
+        let mut text = regia_core::privacy::hide_values(line, &self.secrets, TOKEN_MARK);
         text = scrub_webhooks(&text);
         text = scrub_url_credentials(&text);
         text = scrub_auth_schemes(&text);
         text = scrub_token_shapes(&text);
-        // IP literals become `<ip>` (spec 28 § 10.3) before the shared report scrubber runs: that
-        // one rewrites private and link-local addresses to its own `[network]` marker.
-        text = scrub_ipv4(&text);
-        text = scrub_ipv6(&text);
-        text = regia_core::privacy::scrub_report_with(&text, &self.homes);
+        text = regia_core::privacy::scrub_with(&text, &self.homes).into_owned();
+        text = regia_core::privacy::redact_secrets(&text).into_owned();
+        text = regia_core::privacy::redact_emails(&text).into_owned();
         text = scrub_other_homes(&text);
+        // Run IPv6 before IPv4 so IPv4-mapped IPv6 literals (`::ffff:<lan-host>`) become one
+        // `<ip>` instead of `::ffff:<ip>`, and run both before `redact_network` so private IP
+        // literals keep the relay `<ip>` marker (spec 28 § 10.3) instead of `[network]`.
+        text = scrub_ipv6(&text);
+        text = scrub_ipv4(&text);
+        // Redact local-domain suffixes (`.local`, `.lan`, `.home`, `.internal`), `localhost`,
+        // percent-encoded private IPs and structured host fields (ADR-11296) without hostname
+        // hints so `self.host` as a bare word still maps to `<host>` (spec 28 § 10.3). This runs
+        // before the login and host words so a local name built from them (`alice.local`) becomes
+        // one `[network]` rather than `<user>[network]`.
+        text = regia_core::privacy::redact_network(&text, &[]);
         if let Some(login) = &self.login {
             text = replace_word(&text, login, USER_MARK);
         }
@@ -392,9 +418,10 @@ fn scrub_other_homes(text: &str) -> String {
     let mut copied = 0;
     let mut at = 0;
     while at < bytes.len() {
-        let Some(prefix) = HOME_PREFIXES
+        let Some((prefix_idx, prefix)) = HOME_PREFIXES
             .iter()
-            .find(|p| ascii_at(&lower, at, &p.to_ascii_lowercase()))
+            .enumerate()
+            .find(|(_, p)| ascii_at(&lower, at, &p.to_ascii_lowercase()))
         else {
             at += 1;
             continue;
@@ -406,12 +433,13 @@ fn scrub_other_homes(text: &str) -> String {
         } else {
             "\\"
         };
-        // A drive letter (`C:`) before `\Users\` is part of the home prefix.
+        // A drive letter (`C:`) before `\Users\` or `/Users/` is part of the home prefix.
         let mut start = at;
-        if !prefix.starts_with('/')
+        if prefix_idx > 0
             && start >= 2
             && bytes[start - 1] == b':'
             && bytes[start - 2].is_ascii_alphabetic()
+            && (start == 2 || !bytes[start - 3].is_ascii_alphanumeric())
         {
             start -= 2;
         }
@@ -440,12 +468,19 @@ fn scrub_other_homes(text: &str) -> String {
 /// colon. A space is crossed when at most three more words follow and then a separator.
 fn home_name_end(bytes: &[u8], start: usize) -> usize {
     let stop = |b: u8| {
-        matches!(b, b'/' | b'\\' | b'"' | b'\'' | b':' | b'<' | b'>' | b'|' | b'`') || b.is_ascii_whitespace()
+        matches!(
+            b,
+            b'/' | b'\\' | b'"' | b'\'' | b':' | b'<' | b'>' | b'|' | b'`' | b',' | b')' | b']' | b'}' | b';'
+        ) || b.is_ascii_whitespace()
     };
     let mut end = bytes[start..]
         .iter()
         .position(|&b| stop(b))
         .map_or(bytes.len(), |i| start + i);
+    // A bare prefix (`/home/ `) has no leading name token and must not consume following prose.
+    if end == start {
+        return start;
+    }
     // `Jane Doe/x`: up to three more words, then a separator.
     let mut probe = end;
     for _ in 0..3 {
@@ -539,8 +574,23 @@ fn scrub_ipv6(text: &str) -> String {
     out
 }
 
-/// `word` (ASCII case-insensitive) where it stands alone becomes `mark`, except inside a marker
-/// (`<user>` stays `<user>` when the login is `user`).
+/// The markers this scrubber and `regia_core::privacy` write. A word that is the whole inside of
+/// one of them is left alone, so a login or host named `user` or `network` keeps `<user>` and
+/// `[network]` intact; any other bracketed word (`[alice]`, `<workbox>`) is still replaced.
+const KEPT_MARKERS: [&str; 9] = [
+    TOKEN_MARK,
+    IP_MARK,
+    USER_MARK,
+    HOST_MARK,
+    HOME_MARK,
+    CREDENTIALS_MARK,
+    "[redacted]",
+    "[email]",
+    "[network]",
+];
+
+/// `word` (ASCII case-insensitive) where it stands alone becomes `mark`, except as the inside of
+/// one of [`KEPT_MARKERS`] (`<user>` stays `<user>` when the login is `user`).
 fn replace_word(text: &str, word: &str, mark: &str) -> String {
     if word.is_empty() {
         return text.to_owned();
@@ -555,7 +605,11 @@ fn replace_word(text: &str, word: &str, mark: &str) -> String {
         let end = found + needle.len();
         let before_ok = found == 0 || !is_word_byte(bytes[found - 1]);
         let after_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
-        let in_marker = found > 0 && bytes[found - 1] == b'<' && bytes.get(end) == Some(&b'>');
+        let in_marker = found > 0
+            && end < bytes.len()
+            && KEPT_MARKERS
+                .iter()
+                .any(|m| m.as_bytes() == &bytes[found - 1..=end]);
         if before_ok && after_ok && !in_marker && text.is_char_boundary(found) && text.is_char_boundary(end) {
             out.push_str(&text[copied..found]);
             out.push_str(mark);
@@ -717,5 +771,108 @@ mod unit {
             replace_word("user <user> users", "user", USER_MARK),
             "<user> <user> users"
         );
+        assert_eq!(
+            replace_word("network [network] redacted [redacted]", "network", HOST_MARK),
+            "<host> [network] redacted [redacted]"
+        );
+    }
+
+    #[test]
+    fn private_and_public_ips_both_use_the_relay_ip_marker() {
+        let scrubber = Scrubber {
+            homes: regia_core::privacy::home_spellings("/home/alice"),
+            login: Some("alice".into()),
+            host: Some("workbox".into()),
+            secrets: Vec::new(),
+        };
+        assert_eq!(
+            scrubber.scrub_line("editor froze when saving at 10.0.0.5"),
+            "editor froze when saving at <ip>"
+        );
+        assert_eq!(
+            scrubber.scrub_line("peer 192.0.2.75:7777 and 203.0.113.5:443"),
+            "peer <ip>:7777 and <ip>:443"
+        );
+        assert_eq!(
+            scrubber.scrub_line("v6 fe80::1ff:fe23:4567:890a%eth0 and [::ffff:192.168.1.2]:443"),
+            "v6 <ip> and [<ip>]:443"
+        );
+        assert_eq!(
+            scrubber.scrub_line("user alice on workbox (workbox.local) via router.lan"),
+            "user <user> on <host> ([network]) via [network]"
+        );
+        let once = scrubber.scrub_line("at 10.0.0.5 on workbox (workbox.local)");
+        assert_eq!(scrubber.scrub_line(&once), once);
+    }
+
+    /// A local name built from the login (`alice.local`, `alice-laptop.lan`) is one `[network]`,
+    /// not `<user>` glued to a `[network]` suffix.
+    #[test]
+    fn local_names_from_the_login_are_one_network_marker() {
+        let scrubber = Scrubber {
+            homes: Vec::new(),
+            login: Some("alice".into()),
+            host: Some("workbox".into()),
+            secrets: Vec::new(),
+        };
+        let once = scrubber.scrub_line("alice at alice.local and alice-laptop.lan");
+        assert_eq!(once, "<user> at [network] and [network]");
+        assert_eq!(scrubber.scrub_line(&once), once, "idempotent");
+    }
+
+    /// A login or host name inside brackets or angle brackets (`[alice]`, `<workbox>`) is still
+    /// that name: only the exact markers the scrubber writes are left alone.
+    #[test]
+    fn bracketed_names_are_replaced_and_only_real_markers_are_kept() {
+        let scrubber = Scrubber {
+            homes: Vec::new(),
+            login: Some("alice".into()),
+            host: Some("workbox".into()),
+            secrets: Vec::new(),
+        };
+        let line = "INFO [workbox] [alice] joined from <alice> on <workbox>";
+        let once = scrubber.scrub_line(line);
+        assert_eq!(once, "INFO [<host>] [<user>] joined from <<user>> on <<host>>");
+        assert_eq!(scrubber.scrub_line(&once), once, "idempotent");
+
+        // Names that equal a marker's word keep the marker on every pass.
+        for name in [
+            "network", "redacted", "email", "user", "host", "ip", "token", "home",
+        ] {
+            let line = "network [network] redacted [redacted] email [email] <user> <host> <ip> \
+                        <token> <home> <credentials>";
+            let as_login = Scrubber {
+                login: Some(name.into()),
+                ..Scrubber::default()
+            };
+            let as_host = Scrubber {
+                host: Some(name.into()),
+                ..Scrubber::default()
+            };
+            for (s, mark) in [(&as_login, USER_MARK), (&as_host, HOST_MARK)] {
+                let once = s.scrub_line(line);
+                for marker in KEPT_MARKERS {
+                    assert!(once.contains(marker), "{name}: {marker} lost in {once}");
+                }
+                if name == "network" {
+                    assert!(once.starts_with(&format!("{mark} [network]")), "{name}: {once}");
+                }
+                assert_eq!(s.scrub_line(&once), once, "{name}: idempotent");
+            }
+        }
+    }
+
+    /// The `regia_core::privacy` markers in [`KEPT_MARKERS`] are the ones it writes.
+    #[test]
+    fn kept_markers_match_what_regia_core_writes() {
+        let core = regia_core::privacy::redact_secrets("password=hunter22");
+        assert!(core.contains("[redacted]"), "{core}");
+        let core = regia_core::privacy::redact_emails("ann@example.com");
+        assert_eq!(core, "[email]");
+        let core = regia_core::privacy::redact_network("router.lan", &[]);
+        assert_eq!(core, "[network]");
+        for marker in ["[redacted]", "[email]", "[network]"] {
+            assert!(KEPT_MARKERS.contains(&marker), "{marker}");
+        }
     }
 }

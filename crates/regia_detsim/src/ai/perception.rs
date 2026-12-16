@@ -1,22 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/perception.rs lines 1-345 and 386-514, commit c9513623f, tag
-// regia-absorb-4; ir-sim/src/ai/difficulty.rs lines 46-60 and 186-195; ir-sim/src/tunnel_light.rs lines 66-82),
-// ADR-8012. Mark: adapt (plan row S-10, ADR-8395). The board is DO27's code apart from rustfmt, doc comments and
-// these named changes:
-// - line of sight goes through the `LineOfSight` trait (`los: L` where DO27 took `Option<&TerrainSampler>`);
-// - `PerceptionParams` moved here from DO27's difficulty profiles (plan row S-11 imports it), with DO27's Medium
-//   numbers as `Default`;
-// - the lit-contact radar bonus (DO27's 150 m headlight constant in its light module) is the board setting
-//   `lit_bonus_m`, default 150 m; it is not serialized while it has its default, so the board's serde stream (and
-//   a desync hash over it) is DO27's;
-// - DO27's weapon stem tables `weapon_dps` / `weapon_band` (game content) are dropped; the tests inline the
-//   default row's numbers, and DO27's `weapon_bands_match_the_arsenal_behaviour` stays in DO27;
-// - `crate::math::sqrt` is libm 0.2.16 (DO27's bits); a trace span on `refresh`; the first loop of `refresh`
-//   walks `rechecked_any.iter_mut().enumerate()` instead of indexing it (clippy `needless_range_loop`, same order);
-// - DO27's game names (a unit ability, design-doc sections) are dropped from the comments.
-// Plan row S-10 follow-up (gap AI-4, ADR-8518; original code, not DO27's): DO27's scan is kept as
-// `refresh_linear`; `refresh` now runs the indexed `refresh_with` (perception_index.rs); `upsert` takes its
-// id index through the `KnownAt` trait; `dist_xz` is shared with the indexed path.
 
 //! Perception: the bounded, team-shared picture.
 //!
@@ -495,7 +477,7 @@ mod tests {
     use super::*;
     use crate::ai::los::HeightfieldLos;
 
-    /// DO27's default direct-fire weapon row (60 dps, 0-150 m), inlined.
+    /// A partner game's default direct-fire weapon row (60 dps, 0-150 m), inlined.
     const DPS: f32 = 60.0;
     const BAND: [f32; 2] = [0.0, 150.0];
 

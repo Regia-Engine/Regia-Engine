@@ -1,0 +1,14 @@
+// hover-accel: full thrust from rest. Drivers notice how fast the hull reaches cruise and its top
+// speed. Limits: ADR-14792 (cross-host spread plus a floor well under a 10 % change).
+(
+    format_version: 1,
+    alignment: SameTicks,
+    channels: {
+        "speed": (abs: 0.05, rel: 0.01),
+    },
+    metrics: [
+        (name: "time_to_cruise", kind: TimeToThreshold(threshold: 27.0, rising: true), channel: "fwd", abs: 0.0, rel: 0.02),
+        (name: "top_speed", kind: Peak, channel: "speed", abs: 0.0, rel: 0.01),
+        (name: "distance_covered", kind: Final, channel: "dist", abs: 0.0, rel: 0.02),
+    ],
+)

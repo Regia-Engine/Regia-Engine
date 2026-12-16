@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::addr_block::same_block;
+use crate::addr_block::{AddrBlock, same_block};
 use crate::conditioner::{ConditionerConfig, NetConditioner};
 use crate::connection::{Channel, Connection, LinkConfig, LinkFailure, ReassemblyBudget, SendError};
 use crate::crypto::{
@@ -31,6 +31,7 @@ use crate::handshake::{
 };
 use crate::inbound::{InboundRateConfig, InboundRates, PacketVerdict, PeerInbound, PeerInboundStatus};
 use crate::password::PasswordGate;
+use crate::password_backoff::{PasswordBackoff, PasswordBackoffStatus, PasswordBackoffTable};
 use crate::path::{CandidateLimiter, PathState};
 use crate::payload::{NetCodec, NetGame, protocol_id};
 use crate::quality::{GradeChange, InputTotals, LinkGrade, PeerQuality, QualityTracker};
@@ -46,6 +47,10 @@ use crate::tick::{InputBundle, TickDriver, TickInputs, decode_reliable_input};
 use crate::ticket::{JoinTicketCheck, TicketRefused, TicketVerdict};
 use crate::version_probe::{ProbeResponder, VersionMismatchReport, VersionStamp, is_probe_request};
 use crate::wire::{WireError, WireReader, WireWriter, constant_time_eq};
+
+/// A display-name hook ([`NetServer::set_display_name_check`]): gets the joining player's name and
+/// returns `Err` with the deny detail to refuse it.
+pub type DisplayNameCheck = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 /// Lane byte in front of every message inside a connection.
 pub(crate) const LANE_GAME: u8 = 0;
@@ -226,6 +231,14 @@ pub struct ServerConfig {
     /// default) holds nothing. The ECS bridge's frames, plain sends, broadcasts and the lockstep
     /// spectator feed are all held; handshake, keepalive and disconnect packets are not.
     pub spectator_delay_ticks: u16,
+    /// Per-source backoff after wrong host passwords (ADR-14597): after
+    /// [`PasswordBackoff::failures_before_delay`] wrong proofs from one address block (an IPv4
+    /// address or an IPv6 /64) its next join waits, doubling per further wrong proof up to a cap.
+    /// Checked after the handshake cookie proves the address and before any key work; a waiting
+    /// block's handshake is dropped unanswered, so the client's own resends carry it past the
+    /// wait. Relay addresses are exempt, as from the other per-address limits. Every wrong proof
+    /// is reported as [`ServerEvent::PasswordRefused`]. Only consulted while a password is set.
+    pub password_backoff: PasswordBackoff,
 }
 
 /// Most of [`ServerConfig::reassembly_budget_bytes`] when it is derived: 64 MiB.
@@ -281,6 +294,7 @@ impl Default for ServerConfig {
             inbound: InboundRateConfig::default(),
             max_spectators: crate::spectator::DEFAULT_MAX_SPECTATORS,
             spectator_delay_ticks: 0,
+            password_backoff: PasswordBackoff::default(),
         }
     }
 }
@@ -414,6 +428,20 @@ pub enum ServerEvent<G: NetGame> {
         from: LinkGrade,
         /// The grade shown now.
         to: LinkGrade,
+    },
+    /// A join brought a verified wrong password (ADR-14597): its handshake cookie proved the
+    /// address, and its proof did not match. Carries no password or proof bytes.
+    PasswordRefused {
+        /// The address the join came from.
+        addr: SocketAddr,
+        /// Its address block, which the backoff counts by (an IPv4 address or an IPv6 /64).
+        block: AddrBlock,
+        /// Wrong passwords this block has sent while remembered, this one included; `0` for a
+        /// relay address, which the backoff does not count.
+        attempts: u32,
+        /// How long the block now waits before its next join is checked, milliseconds (`0`:
+        /// none).
+        retry_after_ms: u64,
     },
 }
 
@@ -843,6 +871,12 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     version_mismatch: Option<VersionMismatchReport>,
     minter: CookieMinter,
     gate: PasswordGate,
+    /// Wrong-password counts and waits per address block (ADR-14597).
+    password_failures: PasswordBackoffTable,
+    /// The tick timeline's number (ADR-14597): `None` until the first [`NetServer::skip_ticks`],
+    /// then bumped by each. Tick syncs carry it after their clock stamp once it is `Some`, and a
+    /// client re-anchors its tick estimate when it sees a newer one.
+    timeline: Option<u8>,
     identity: Option<ServerIdentity>,
     pending: PendingTable,
     key_governor: HandshakeGovernor,
@@ -934,6 +968,8 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     unix_injected: bool,
     /// Store-ticket hook. `None` leaves admission unchanged.
     ticket_check: Option<Box<dyn JoinTicketCheck>>,
+    /// Display-name hook. `None` admits every name `NetGame::validate_join` admits.
+    display_name_check: Option<Box<DisplayNameCheck>>,
     closed: bool,
     _game: PhantomData<fn() -> G>,
 }
@@ -1050,12 +1086,15 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             resumes: ResumeRegister::new(config.max_peers.saturating_add(config.max_spectators)),
             spectators: SpectatorTotals::default(),
             spectator_tick: None,
+            password_failures: PasswordBackoffTable::new(),
+            timeline: None,
             resume_refusals: [0; ResumeRefusal::ALL.len()],
             now_ms: 0,
             unix_base_s,
             now_unix_s: unix_base_s,
             unix_injected: false,
             ticket_check: None,
+            display_name_check: None,
             closed: false,
             config,
             _game: PhantomData,
@@ -1088,6 +1127,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             None => PasswordGate::open(),
         };
         self.config.password = password;
+        // Counts against the old password say nothing about guesses at the new one.
+        self.password_failures.clear();
     }
 
     /// Installs the store-ticket hook. It runs after the password gate, after
@@ -1098,6 +1139,31 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// password stays the access control: a wrong password never reaches the hook.
     pub fn set_ticket_check(&mut self, check: impl JoinTicketCheck + 'static) {
         self.ticket_check = Some(Box::new(check));
+    }
+
+    /// Installs the display-name hook: it gets the joining player's name (the `name` of the join
+    /// token, the same bytes a resume presents) right after `NetGame::validate_join` passes. `Err`
+    /// denies the join with [`DenyReason::InvalidJoin`] and the hook's text as the detail, as a
+    /// `validate_join` refusal does; a resume whose name it refuses is answered `Malformed`, so
+    /// the client falls back to a full handshake and gets that deny. Replaces an earlier hook.
+    /// Without a hook every name is admitted.
+    pub fn set_display_name_check(
+        &mut self,
+        check: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.display_name_check = Some(Box::new(check));
+    }
+
+    /// Removes the display-name hook ([`Self::set_display_name_check`]).
+    pub fn clear_display_name_check(&mut self) {
+        self.display_name_check = None;
+    }
+
+    /// The display-name hook's verdict on `name` (`Ok` without a hook).
+    fn check_display_name(&self, name: &str) -> Result<(), String> {
+        self.display_name_check
+            .as_ref()
+            .map_or(Ok(()), |check| check(name))
     }
 
     /// Applies a late store verdict for a peer the hook admitted as [`TicketVerdict::Pending`].
@@ -1946,6 +2012,37 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         true
     }
 
+    /// Moves the authoritative tick `n` ticks on without simulating them, and tells every client
+    /// to re-anchor its tick estimate on its next tick sync instead of filtering toward the new
+    /// tick (ADR-14597). For a host whose simulation stalled (a hitch, a debugger, a long load)
+    /// and that would rather drop the lost ticks than run them all: the next
+    /// [`Self::advance_tick`] simulates the old tick plus `n`, inputs buffered for the skipped
+    /// ticks are dropped, and the skipped ticks do not count as missed inputs. `0` moves nothing
+    /// and still re-anchors the clients, for a host whose tick stood still while wall time ran.
+    ///
+    /// Tick syncs carry the timeline number this bumps after their clock stamp, from the first
+    /// skip on. A client that reads it re-anchors when it changes; a wire-7 client that predates
+    /// it ignores the byte, stays connected and filters toward the new tick as before (forward
+    /// at once past 8 ticks, backward at 5 % of its clock). Returns the tick the next
+    /// [`Self::advance_tick`] simulates.
+    pub fn skip_ticks(&mut self, n: u64) -> u64 {
+        let tick = self.driver.tick().saturating_add(n);
+        self.driver.resume_at(tick);
+        self.timeline = Some(self.timeline.map_or(1, |t| t.wrapping_add(1)));
+        // Every peer gets the new timeline on the next flush, not one sync interval later.
+        for pc in self.conns.values_mut() {
+            pc.last_sync_ms = None;
+        }
+        tracing::info!(target: "regia_net", skipped = n, tick, "server skipped ticks");
+        tick
+    }
+
+    /// The tick timeline's number: `None` before the first [`Self::skip_ticks`], then bumped
+    /// (wrapping) by each one.
+    pub fn tick_timeline(&self) -> Option<u8> {
+        self.timeline
+    }
+
     /// The peer a resume ticket belongs to: a dormant one, or a connected one (a takeover), and
     /// whether it matched an unconfirmed resume's older ticket (a retry after a lost accept,
     /// ADR-8535) rather than the newest one.
@@ -2484,7 +2581,9 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         }
         // The full handshake's `invalid_join` deny carries the reason.
         let join = G::JoinData::from_bytes(&hello.join_data).map_err(|_| ResumeRefusal::Malformed)?;
-        G::validate_join(&join).map_err(|_| ResumeRefusal::Malformed)
+        G::validate_join(&join).map_err(|_| ResumeRefusal::Malformed)?;
+        self.check_display_name(&hello.name)
+            .map_err(|_| ResumeRefusal::Malformed)
     }
 
     /// A validated live/dormant peer retains admission across password changes (ADR-10915).
@@ -2807,6 +2906,12 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             && self.conns.get(&peer).is_some_and(|pc| pc.client_nonce == nonce)
         {
             return; // A late copy from an attempt that already joined.
+        }
+        // A block waiting out its password backoff gets no curve work and no answer; the
+        // client's resends of this `KeyInit` get through once the wait ends (ADR-14597).
+        if self.password_waiting(from.ip()) {
+            self.totals.handshakes_refused += 1;
+            return;
         }
         if !self.is_relay_ip(from.ip()) && !self.key_exchanges.admit(from.ip(), self.now_ms) {
             self.totals.handshakes_refused += 1;
@@ -3370,6 +3475,54 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 .is_some_and(|p| self.now_ms.saturating_sub(p.last_seen_ms) < SEALED_PEER_QUIET_MS)
     }
 
+    /// True when `ip`'s address block is waiting out its wrong-password backoff (ADR-14597). Open
+    /// servers and relay addresses never wait.
+    fn password_waiting(&mut self, ip: IpAddr) -> bool {
+        if self.gate.is_open() || self.is_relay_ip(ip) {
+            return false;
+        }
+        self.password_failures
+            .retry_after_ms(&self.config.password_backoff, ip, self.now_ms)
+            .is_some()
+    }
+
+    /// Counts one verified wrong password from `from` and reports it (ADR-14597).
+    fn note_password_failure(&mut self, from: SocketAddr) {
+        let failure = if self.is_relay_ip(from.ip()) {
+            crate::password_backoff::PasswordFailure {
+                attempts: 0,
+                retry_after_ms: 0,
+            }
+        } else {
+            self.password_failures
+                .note_failure(&self.config.password_backoff, from.ip(), self.now_ms)
+        };
+        tracing::info!(
+            target: "regia_net",
+            %from,
+            attempts = failure.attempts,
+            retry_after_ms = failure.retry_after_ms,
+            "wrong password"
+        );
+        self.events.push_back(ServerEvent::PasswordRefused {
+            addr: from,
+            block: AddrBlock::of(from.ip()),
+            attempts: failure.attempts,
+            retry_after_ms: failure.retry_after_ms,
+        });
+    }
+
+    /// The wrong-password backoff as `net.status` reports it (ADR-14597).
+    pub fn password_backoff_status(&self) -> PasswordBackoffStatus {
+        PasswordBackoffStatus {
+            policy: self.config.password_backoff,
+            sources: self.password_failures.len(),
+            waiting: self.password_failures.waiting(self.now_ms),
+            failures_total: self.password_failures.failures_total(),
+            refused_total: self.password_failures.refused_total(),
+        }
+    }
+
     /// Refuses a join on the path it arrived by: sealed once there are keys. A pending resume's
     /// client already holds its accept, so its refusal is a sealed `Disconnect` on that link
     /// (ADR-8858 A1), repeated like any goodbye.
@@ -3516,6 +3669,13 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             JoinPath::Resume(pending) => self.resume_admitted_by_password(pending.target, &pending.claims),
             JoinPath::Plain | JoinPath::Sealed => false,
         };
+        // A waiting block's proof is not looked at, and the wait is left as it is: the client
+        // resends its join, and the resend is checked once the wait ends (ADR-14597). On the
+        // sealed path its `KeyInit` was admitted before the wait began.
+        if !admitted_resume && self.password_waiting(from.ip()) {
+            self.totals.handshakes_refused += 1;
+            return;
+        }
         if !admitted_resume && !self.gate.accepts(&pw_nonce, &join_token.password_proof) {
             let detail = "wrong or missing password";
             self.deny_join(from, nonce, DenyReason::BadPassword, detail, sealed);
@@ -3523,7 +3683,12 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             if matches!(sealed, JoinPath::Sealed) {
                 self.pending.remove(from);
             }
+            self.note_password_failure(from);
             return;
+        }
+        if !admitted_resume && !self.gate.is_open() {
+            // The block proved the password: its count starts over. Other blocks keep theirs.
+            self.password_failures.forget(from.ip());
         }
         if !self.config.build.is_empty() && self.config.build != join_token.build {
             let detail = format!(
@@ -3542,6 +3707,10 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             }
         };
         if let Err(reason) = G::validate_join(&join) {
+            self.deny_join(from, nonce, DenyReason::InvalidJoin, &reason, sealed);
+            return;
+        }
+        if let Err(reason) = self.check_display_name(&join_token.name) {
             self.deny_join(from, nonce, DenyReason::InvalidJoin, &reason, sealed);
             return;
         }
@@ -4340,12 +4509,18 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 .last_sync_ms
                 .is_none_or(|t| now.saturating_sub(t) >= self.config.tick_sync_interval_ms)
             {
-                let mut w = WireWriter::with_capacity(13);
+                let mut w = WireWriter::with_capacity(14);
                 w.u8(LANE_TICK_SYNC);
                 w.u64(sync_tick);
                 // The server's clock stamp for the client's downstream jitter (ADR-8182).
                 w.u32(now as u32);
-                // Cannot exceed the unreliable limit: thirteen bytes.
+                // The tick timeline after a skip (ADR-14597). Absent until the first one, so a
+                // server that never skips sends the same thirteen bytes as before; clients that
+                // predate it read no further than the stamp.
+                if let Some(timeline) = self.timeline {
+                    w.u8(timeline);
+                }
+                // Cannot exceed the unreliable limit: fourteen bytes.
                 let header_bytes = pc.header_bytes();
                 if let Some(id) = pc.pending_sync.take() {
                     pc.conn.cancel_essential(id);
@@ -4709,6 +4884,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 .collect(),
             quality: None,
             spectators: Some(self.spectator_status()),
+            password_backoff: (!self.gate.is_open()).then(|| self.password_backoff_status()),
+            tick_timeline: self.timeline,
         }
     }
 
@@ -4888,6 +5065,10 @@ fn queue_feedback(pc: &mut PeerConn, tick: u64, now: u64, input_buffer_ticks: us
     pc.pending_feedback = pc.conn.queue_unreliable(w.finish(), header_bytes, true).ok();
     pc.last_feedback = Some(fb);
 }
+
+#[cfg(test)]
+#[path = "server_backoff_tests.rs"]
+mod backoff_tests;
 
 #[cfg(test)]
 mod tests {

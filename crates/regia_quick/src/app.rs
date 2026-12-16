@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use regia_app::prelude::*;
 use regia_ecs::ecs::system::SystemState;
 use regia_platform::{
-    CursorMoved, KeyboardInput, MouseButtonInput, MouseWheel, TouchInput, WindowResized,
+    CursorMoved, ExitMode, KeyboardInput, MouseButtonInput, MouseWheel, TouchInput, WindowResized,
     WindowScaleFactorChanged, WindowSettings,
 };
 
@@ -96,6 +96,7 @@ struct Config {
     title: Option<String>,
     size: Option<(u32, u32)>,
     run_mode: RunMode,
+    exit_mode: Option<ExitMode>,
 }
 
 /// A quick app builder: a [`Plugin`] made of a `model`, an optional `update` and an optional `view`.
@@ -211,6 +212,14 @@ impl<M: QuickModel> Builder<M> {
         self.run_mode(RunMode::loop_ntimes(n))
     }
 
+    /// How the app leaves when it quits ([`ExitMode`]; without this call the app keeps whatever
+    /// the host chose, [`ExitMode::Clean`] by default). [`ExitMode::Fast`] hides the window, runs
+    /// the bounded flush (saves, the pipeline cache) and ends the process without teardown.
+    pub fn exit_mode(mut self, mode: ExitMode) -> Self {
+        self.config.exit_mode = Some(mode);
+        self
+    }
+
     /// Run `update`/`view` on the first frame, then only when input arrives or the window is
     /// resized or rescaled ([`RunMode::Wait`]).
     pub fn wait(self) -> Self {
@@ -256,6 +265,9 @@ impl<M: QuickModel> Plugin for Builder<M> {
             return;
         };
         self.configure_window(app);
+        if let Some(mode) = self.config.exit_mode {
+            app.insert_resource(mode);
+        }
         // The messages that wake `RunMode::Wait` (idempotent; the platform layer registers them too).
         app.add_message::<KeyboardInput>()
             .add_message::<MouseButtonInput>()
@@ -364,6 +376,21 @@ mod tests {
             .write_message(regia_platform::WindowCloseRequested { window });
         game.update();
         assert_eq!(game.should_exit(), Some(AppExit::Success));
+    }
+
+    #[test]
+    fn exit_mode_is_inserted_only_when_asked() {
+        let mut fast = App::new();
+        fast.add_plugins(app(|_: &Quick| ()).exit_mode(ExitMode::Fast));
+        assert_eq!(fast.world().get_resource::<ExitMode>(), Some(&ExitMode::Fast));
+        let mut kept = App::new();
+        kept.insert_resource(ExitMode::Fast);
+        kept.add_plugins(app(|_: &Quick| ()));
+        assert_eq!(
+            kept.world().get_resource::<ExitMode>(),
+            Some(&ExitMode::Fast),
+            "a builder without exit_mode keeps the host's choice"
+        );
     }
 
     #[test]

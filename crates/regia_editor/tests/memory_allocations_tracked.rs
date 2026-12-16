@@ -61,6 +61,9 @@ fn a_block_leaked_between_two_snapshots_is_listed_under_its_callstack() {
     let on = allocations(&mut world, &json!({ "action": "trace", "on": true })).expect("trace on");
     assert_eq!(on["trace"]["armed"], true, "{on}");
     assert_eq!(on["trace"]["tracking"], true, "{on}");
+    // Register the frame before measuring. Some platforms allocate the registry mutex's
+    // backing storage on first use, which would otherwise count against the loader.
+    memory::scoped_owner(&LOADER, || memory::scoped_frame(&DECODE, || ()));
     let before = snapshot(&mut world, &json!({ "action": "take", "name": "before" })).expect("take");
     assert!(
         before["snapshot"].get("allocations").is_none(),

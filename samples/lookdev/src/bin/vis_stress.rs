@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo build --release -p regia_cli -p lookdev --bin regia --bin vis_stress
-//! [REGIA_DO27_CONTENT=<do27-content>] target/release/vis_stress
+//! [REGIA_PARTNER_CONTENT=<partner-content>] target/release/vis_stress
 //!     [--project DIR] [--instances 150000] [--radius 450] [--size 2560x1440] [--warmup 60]
 //!     [--frames 120] [--dolly-frames 120] [--dolly-size 1280x720] [--png-dir DIR] [--no-heroes]
 //!     [--threshold-px 1] [--shadow-threshold-px 1] [--forward-shadows] [--held-only]
@@ -148,7 +148,7 @@ fn main_inner(args: &[String]) -> Result<(), LookdevError> {
     let content = if args.iter().any(|a| a == "--no-heroes") {
         None
     } else {
-        lookdev::do27::content_dir()
+        lookdev::partner::content_dir()
     };
     if let Some(dir) = &png_dir {
         std::fs::create_dir_all(dir).map_err(|source| LookdevError::Io {

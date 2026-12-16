@@ -27,7 +27,7 @@ pub struct DuckRule {
     pub release: Duration,
 }
 
-/// The spec's example rule plus the DO27 announcer rules (game −6 dB under announcer, 300 ms
+/// The spec's example rule plus the partner game announcer rules (game −6 dB under announcer, 300 ms
 /// release; voice chat exempt from the announcer duck).
 pub fn default_duck_rules() -> Vec<DuckRule> {
     vec![
@@ -39,7 +39,7 @@ pub fn default_duck_rules() -> Vec<DuckRule> {
             attack: Duration::from_secs_f64(0.2),
             release: Duration::from_secs_f64(1.0),
         },
-        // DO27: announcer ducks the game buses, short attack, 300 ms release.
+        // A partner game: announcer ducks the game buses, short attack, 300 ms release.
         DuckRule {
             when: "Announcer".into(),
             target: "Music".into(),

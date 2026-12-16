@@ -127,6 +127,7 @@ Letterbox impl Copy	derive(Copy)
 Letterbox impl Debug	derive(Debug)
 Letterbox impl Eq	derive(Eq)
 Letterbox impl PartialEq	derive(PartialEq)
+MAX_SCENE_TILE_INSTANCES	pub const MAX_SCENE_TILE_INSTANCES: usize
 NineSlice	pub struct NineSlice { pub left: u32, pub top: u32, pub right: u32, pub bottom: u32 }
 NineSlice impl Clone	derive(Clone)
 NineSlice impl Copy	derive(Copy)
@@ -173,6 +174,19 @@ RgbaImage impl PartialEq	derive(PartialEq)
 RgbaImage impl Serialize	derive(Serialize)
 RgbaImage::validate	pub fn validate(&self) -> Result<(), String>
 SPRITE_OVERLAY_ORDER	pub const SPRITE_OVERLAY_ORDER: i32
+SceneTileInstance	pub struct SceneTileInstance { pub tilemap: Entity, pub layer: usize, pub x: u32, pub y: u32, pub raw_gid: u32, pub scene: String, pub orientation: TileOrientation }
+SceneTileInstance impl Clone	derive(Clone)
+SceneTileInstance impl Component	derive(Component)
+SceneTileInstance impl Debug	derive(Debug)
+SceneTileInstance impl Eq	derive(Eq)
+SceneTileInstance impl PartialEq	derive(PartialEq)
+SceneTilePrefabs	pub struct SceneTilePrefabs { .. }
+SceneTilePrefabs impl Debug	derive(Debug)
+SceneTilePrefabs impl Default	derive(Default)
+SceneTilePrefabs impl Resource	derive(Resource)
+SceneTilePrefabs::get	pub fn get(&self, _: &str) -> Option<Guid>
+SceneTilePrefabs::insert	pub fn insert(&mut self, _: impl Into<String>, _: Guid)
+SceneTilePrefabs::remove	pub fn remove(&mut self, _: &str) -> bool
 Sprite	pub struct Sprite { pub atlas: String, pub source: SpriteSource, pub color: [f32; 4], pub flip_x: bool, pub flip_y: bool, pub size: Option<[f32; 2]>, pub anchor: Option<[f32; 2]>, pub visible: bool }
 Sprite impl Clone	derive(Clone)
 Sprite impl Component	derive(Component)
@@ -532,7 +546,16 @@ render::SpriteRenderer::new	pub fn new(_: &RenderDevice) -> Self
 render::SpriteRenderer::resident_textures	pub fn resident_textures(&self) -> usize
 render::SpriteRenderer::view_bind_creates	pub fn view_bind_creates(&self) -> u64
 render::render_offscreen	pub fn render_offscreen(_: &RenderDevice, _: PreparedFrame, _: DrawSettings, _: u32, _: u32, _: wgpu::TextureFormat, _: [f64; 4]) -> Result<Vec<u8>, regia_render::RenderError>
+resolve_scene_tile_path	pub fn resolve_scene_tile_path(_: &str, _: &str) -> Option<String>
 resolve_sprite_clips	pub fn resolve_sprite_clips(_: Option<ResMut<AssetServer>>, _: Option<Res<AppTypeRegistry>>, _: Option<ResMut<DataAssets>>, _: Query<&mut SpriteClipPlayer>)
+scene_tile_transform	pub fn scene_tile_transform(_: &SceneTilePlacement, _: f32) -> Transform
+scene_tiles	pub mod scene_tiles
+scene_tiles::MAX_SCENE_TILE_INSTANCES	pub use MAX_SCENE_TILE_INSTANCES
+scene_tiles::SceneTileInstance	pub use SceneTileInstance
+scene_tiles::SceneTilePrefabs	pub use SceneTilePrefabs
+scene_tiles::resolve_scene_tile_path	pub use resolve_scene_tile_path
+scene_tiles::scene_tile_transform	pub use scene_tile_transform
+scene_tiles::sync_scene_tiles	pub use sync_scene_tiles
 sprite	pub mod sprite
 sprite::AssetOrigin	pub struct AssetOrigin { pub id: Option<regia_asset::AssetId>, pub generation: u64 }
 sprite::AssetOrigin impl Clone	derive(Clone)
@@ -591,6 +614,7 @@ stamp::StampOp impl Serialize	derive(Serialize)
 stamp::StampOp::apply_to_gid	pub fn apply_to_gid(self, _: u32) -> u32
 stamp::StampOp::name	pub fn name(self) -> &'static str
 stamp::StampOp::parse	pub fn parse(_: &str) -> Option<Self>
+sync_scene_tiles	pub fn sync_scene_tiles(_: &mut World)
 tile_data	pub mod tile_data
 tile_data::ALTERNATIVES_KEY	pub const ALTERNATIVES_KEY: &str
 tile_data::COLLISION_POLYGONS_KEY	pub const COLLISION_POLYGONS_KEY: &str

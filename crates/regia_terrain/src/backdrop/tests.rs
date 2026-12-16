@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/backdrop.rs, commit c9513623f), ADR-8012.
-//! The backdrop tests ported from DO27 (`backdrop.rs` tests). Map names became profile fixtures:
-//! DO27's per-map rows are DO27 data and ship with DO27, not here.
+//! Backdrop extension checks use synthetic profile fixtures.
 
 use super::*;
 
-/// DO27's alpha map: 4096 samples over 1280 m.
+/// Inner test grid: 4096 samples over 1280 m.
 const INNER_SIDE: u32 = 4096;
 /// Its extended side: 2× the inner grid at the same texel.
 const EXTENDED_SIDE: u32 = 8192;
@@ -14,9 +12,9 @@ const RING_TEXELS: u32 = (EXTENDED_SIDE - INNER_SIDE) / 2;
 /// The extended world width, chosen so the central 4096 samples align with the inner grid.
 const EXTENDED_WORLD_M: f32 = 1280.0 * (EXTENDED_SIDE as f32 - 1.0) / (INNER_SIDE as f32 - 1.0);
 
-/// DO27's ice map row (fixture data, as its JSON file held it).
+/// A partner game's ice map row (fixture data, as its JSON file held it).
 const ICE_ROW: &str = r#"{ "ridge_wavelength_m": 260.0, "ridge_amplitude_m": 14.0, "plateau_drop_m": -30.0, "landform": "chaos_blocks" }"#;
-/// DO27's canyon map row.
+/// a partner game's canyon map row.
 const CANYON_ROW: &str = r#"{ "ridge_wavelength_m": 420.0, "ridge_amplitude_m": 5.0, "plateau_drop_m": -20.0, "landform": "terraces" }"#;
 
 fn ring_with(row: &str) -> BackdropRing {
@@ -35,7 +33,7 @@ fn extend(inner: &TerrainMap, ring: &BackdropRing) -> TerrainMap {
     }
 }
 
-/// The lowest tier (DO27's ULTRA LOW ship profile) never loads the ring; every other tier keeps it.
+/// The lowest tier (a partner game's ULTRA LOW ship profile) never loads the ring; every other tier keeps it.
 #[test]
 fn ultra_low_preset_never_loads_the_ring() {
     let ring = BackdropRing::default();
@@ -248,7 +246,7 @@ fn a_non_alpha_map_extends_with_its_centre_copied() {
     }
 }
 
-/// The default profile is the values DO27's code held for every map without a row, and DO27's two
+/// The default profile is the values a partner game's code held for every map without a row, and a partner game's two
 /// rows read back through the overlay.
 #[test]
 fn the_shipped_profiles_are_the_values_the_code_used_to_hold() {

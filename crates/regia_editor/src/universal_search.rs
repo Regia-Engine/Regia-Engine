@@ -14,12 +14,17 @@
 //! entities (the Outliner's query). Commands, settings and methods match plain words only, so a
 //! query with filter tokens lists none of them.
 //!
-//! Moving through the results previews the item: an entity is selected and framed in the
-//! viewport (no undo entry, and the selection history is paused), an asset shows its path, type
-//! and size, a setting its description and current value. Enter commits (opens the asset, keeps
-//! the entity selected, runs the command, opens the setting's window); Escape restores the
-//! selection and camera from before the preview and closes the window. Tab completes the token
-//! under the cursor (`crate::asset_search::complete_token`).
+//! Moving through the results previews the item. With **Apply while browsing** on (the default,
+//! Alt+A) an entity is selected and framed in the viewport and an asset is shown in the Inspector
+//! (no undo entry, and the selection history is paused); off, only the preview pane changes. The
+//! pane shows an asset's thumbnail, path, type and size, a setting its description and current
+//! value. Enter commits (opens any asset kind the editor opens and shows it in the Inspector and
+//! the Content Browser, keeps the entity selected, runs the command, opens the setting's window);
+//! Escape restores the selection, the inspected asset and the camera from before the preview and
+//! closes the window. Tab completes the token under the cursor
+//! (`crate::asset_search::complete_token`). **Grid** (Alt+G) draws asset hits as thumbnail cells.
+//! Committed assets are kept per asset type in [`RecentPicks`] and listed as **Recent** while the
+//! query has no words.
 //!
 //! Work is bounded per frame: a [`SearchRun`] examines at most [`PROVIDER_BUDGET`] candidates per
 //! editor frame across its providers and keeps the best [`GROUP_KEEP`] hits per provider; each
@@ -32,6 +37,7 @@
 //! per frame. The agent surface is `editor.search` (`book/agents/universal-search.md`); saved
 //! searches are `crate::saved_searches`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -46,7 +52,7 @@ use crate::content_index::{ContentIndex, IndexedAsset};
 use crate::editor_layout::{LayoutRequest, LayoutRequests};
 use crate::kind_icons::SearchQuery;
 use crate::meaning_search::{Lookup, MeaningCache, MeaningJobs, MeaningSource};
-use crate::selection::{Selection, SelectionHistory, SelectionSnapshot};
+use crate::selection::{InspectedAsset, Selection, SelectionHistory, SelectionSnapshot};
 use crate::viewport::EditorCamera;
 use crate::viewport_agent::Handler;
 
@@ -58,6 +64,12 @@ pub const GROUP_KEEP: usize = 50;
 pub const PROVIDER_COUNT: usize = 6;
 /// Rows the window shows per provider.
 pub const WINDOW_GROUP_ROWS: usize = 8;
+/// Asset cells the window shows in the grid view.
+pub const GRID_GROUP_ROWS: usize = 24;
+/// Recent picks kept per asset type.
+pub const RECENT_PER_KIND: usize = 8;
+/// Recent picks the window lists at most.
+pub const RECENT_SHOWN: usize = 16;
 /// Project settings keys read from `Regia.toml`, at most.
 const MAX_PROJECT_KEYS: usize = 512;
 
@@ -835,7 +847,7 @@ pub fn preview_text(world: &World, item: &SearchItem) -> String {
                 .and_then(|root| std::fs::metadata(root.join(path)).ok())
                 .map_or_else(String::new, |m| format!(", {} bytes", m.len()));
             format!(
-                "{path}\ntype {}{size}\nEnter: show it in the Content Browser and open it",
+                "{path}\ntype {}{size}\nEnter: open it and show it in the Inspector and the Content Browser",
                 crate::asset_search::asset_type(path)
             )
         }
@@ -886,77 +898,157 @@ pub fn preview_text(world: &World, item: &SearchItem) -> String {
     }
 }
 
-/// The selection and camera from before an entity preview (Escape restores them).
+/// The selection, inspected asset and camera from before a preview (Escape restores them).
 #[derive(Resource, Debug, Clone)]
 pub struct PreviewRestore {
-    /// The selection before the first preview.
+    /// The selection before the first preview; its `asset` is the asset the Inspector showed.
     pub selection: SelectionSnapshot,
     /// The editor camera before the first preview.
     pub camera: Option<EditorCamera>,
 }
 
-/// Previews `item`: an entity is selected and framed with no undo entry, and the selection
-/// history is paused until [`commit`] or [`cancel_preview`]. Other items change nothing.
-pub fn preview(world: &mut World, item: &SearchItem) {
-    let SearchItem::Entity(entity) = item else {
-        // Leaving an entity row for another kind of row puts the selection back.
-        if let Some(restore) = world.get_resource::<PreviewRestore>().cloned() {
-            world
-                .get_resource_or_insert_with(Selection::default)
-                .restore(&restore.selection);
-            if let Some(camera) = restore.camera {
-                world.insert_resource(camera);
-            }
-        }
-        return;
-    };
-    if world.get_entity(*entity).is_err() {
-        return;
+/// Puts back the selection and inspected asset of `restore` (and its camera when it has one).
+fn restore_view(world: &mut World, restore: &PreviewRestore) {
+    world
+        .get_resource_or_insert_with(Selection::default)
+        .restore(&restore.selection);
+    world.insert_resource(InspectedAsset(restore.selection.asset.clone()));
+    if let Some(camera) = restore.camera.clone() {
+        world.insert_resource(camera);
     }
+}
+
+/// Keeps what the Inspector shows now (for Escape) and pauses the selection history, once per
+/// run of previews.
+fn begin_preview(world: &mut World) {
     if world.get_resource::<PreviewRestore>().is_none() {
         crate::selection::track(world);
-        let selection = world
+        let mut selection = world
             .get_resource::<Selection>()
             .map(Selection::snapshot)
             .unwrap_or(SelectionSnapshot {
                 entities: Vec::new(),
                 primary: None,
+                asset: None,
             });
+        selection.asset = world.get_resource::<InspectedAsset>().and_then(|a| a.0.clone());
         let camera = world.get_resource::<EditorCamera>().cloned();
         world.insert_resource(PreviewRestore { selection, camera });
     }
     world
         .get_resource_or_insert_with(SelectionHistory::default)
         .set_paused(true);
-    world
-        .get_resource_or_insert_with(Selection::default)
-        .select(*entity, crate::selection::SelectMode::Replace);
-    crate::command_palette::frame_selection(world);
 }
 
-/// Escape: puts back the selection and camera from before the preview and resumes the history.
-/// Whether there was a preview to undo.
+/// Shows the asset `path` in the Inspector: the entity selection is cleared (view state, no undo
+/// entry) and [`InspectedAsset`] names the asset.
+pub fn inspect_asset(world: &mut World, path: &str) {
+    world.get_resource_or_insert_with(Selection::default).clear();
+    world.insert_resource(InspectedAsset(Some(path.to_owned())));
+}
+
+/// Previews `item` (Apply while browsing): an entity is selected and framed, an asset is shown in
+/// the Inspector, both with no undo entry, and the selection history is paused until [`commit`] or
+/// [`cancel_preview`]. Other items put back what the Inspector showed before.
+pub fn preview(world: &mut World, item: &SearchItem) {
+    match item {
+        SearchItem::Entity(entity) => {
+            if world.get_entity(*entity).is_err() {
+                return;
+            }
+            begin_preview(world);
+            world
+                .get_resource_or_insert_with(Selection::default)
+                .select(*entity, crate::selection::SelectMode::Replace);
+            crate::command_palette::frame_selection(world);
+        }
+        SearchItem::Asset(path) => {
+            begin_preview(world);
+            inspect_asset(world, path);
+        }
+        _ => {
+            // Leaving an entity or asset row for another kind of row puts the view back.
+            if let Some(restore) = world.get_resource::<PreviewRestore>().cloned() {
+                restore_view(world, &restore);
+            }
+        }
+    }
+}
+
+/// Escape: puts back the selection, inspected asset and camera from before the preview and resumes
+/// the history. Whether there was a preview to undo.
 pub fn cancel_preview(world: &mut World) -> bool {
     let Some(restore) = world.remove_resource::<PreviewRestore>() else {
         return false;
     };
-    world
-        .get_resource_or_insert_with(Selection::default)
-        .restore(&restore.selection);
-    if let Some(camera) = restore.camera {
-        world.insert_resource(camera);
-    }
+    restore_view(world, &restore);
     world
         .get_resource_or_insert_with(SelectionHistory::default)
         .set_paused(false);
     true
 }
 
+/// The assets committed from universal search, newest first, per asset type
+/// (`crate::asset_search::asset_type`), at most [`RECENT_PER_KIND`] each. Session state: not saved.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecentPicks {
+    kinds: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl RecentPicks {
+    /// Records `path` as the newest pick of its asset type (an older pick of it moves up).
+    pub fn record(&mut self, path: &str) {
+        let list = self
+            .kinds
+            .entry(crate::asset_search::asset_type(path))
+            .or_default();
+        list.retain(|p| p != path);
+        list.insert(0, path.to_owned());
+        list.truncate(RECENT_PER_KIND);
+    }
+
+    /// The picks of asset type `kind`, newest first.
+    #[must_use]
+    pub fn of_kind(&self, kind: &str) -> &[String] {
+        self.kinds.get(kind).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every asset type with picks, in `crate::asset_search::ASSET_TYPES` order, newest first.
+    pub fn kinds(&self) -> impl Iterator<Item = (&'static str, &[String])> {
+        crate::asset_search::ASSET_TYPES
+            .iter()
+            .filter_map(|kind| self.kinds.get(kind).map(|list| (*kind, list.as_slice())))
+    }
+
+    /// The picks `query` lists as Recent: none when the query has words, reaches no assets or does
+    /// not parse; else the picks its asset filters keep (`t:material`), by type then newest
+    /// first, at most [`RECENT_SHOWN`].
+    #[must_use]
+    pub fn matching(&self, query: &str, enabled: [bool; PROVIDER_COUNT]) -> Vec<String> {
+        let parsed = ParsedQuery::parse(query);
+        let assets = enabled[Provider::Assets.index()]
+            && (parsed.only.is_empty() || parsed.only.contains(&Provider::Assets))
+            && !parsed.entity_filters;
+        if !parsed.words.is_empty() || !assets {
+            return Vec::new();
+        }
+        let Ok(filter) = AssetQuery::parse(&parsed.asset_text) else {
+            return Vec::new();
+        };
+        self.kinds()
+            .flat_map(|(_, list)| list.iter())
+            .filter(|path| filter.rank_path(path).is_some())
+            .take(RECENT_SHOWN)
+            .cloned()
+            .collect()
+    }
+}
+
 /// Enter: does what the result is for and returns a status line. An entity stays selected (and
-/// is recorded in the selection history); an asset is shown selected in the Content Browser and
-/// opened when the editor can open it from here (a level with no unsaved changes, a prefab, a
-/// data asset); a command runs; a setting opens its window; a method name is reported (the window
-/// copies it).
+/// is recorded in the selection history); an asset is shown in the Inspector (recorded in the
+/// selection history), selected in the Content Browser, kept in [`RecentPicks`] and opened in its
+/// editor (`crate::asset_open`; a level only with no unsaved changes); a command runs; a setting
+/// opens its window; a method name is reported (the window copies it).
 pub fn commit(world: &mut World, item: &SearchItem) -> String {
     // An entity preview is kept only when the committed item is that entity.
     let had_preview = if matches!(item, SearchItem::Entity(_)) {
@@ -982,10 +1074,12 @@ pub fn commit(world: &mut World, item: &SearchItem) -> String {
             format!("Selected {}", crate::outliner::display_name(world, *entity))
         }
         SearchItem::Asset(path) => {
+            show_in_content_browser(world, path);
             world
-                .get_resource_or_insert_with(crate::asset_panels::AssetPanels::default)
-                .select(path.clone());
-            LayoutRequests::push(world, LayoutRequest::Open(crate::shell::Panel::Content));
+                .get_resource_or_insert_with(RecentPicks::default)
+                .record(path);
+            inspect_asset(world, path);
+            crate::selection::track(world);
             open_asset(world, path)
         }
         SearchItem::Command(id) => {
@@ -1002,6 +1096,17 @@ pub fn commit(world: &mut World, item: &SearchItem) -> String {
         }
         SearchItem::Method(name) => format!("Agent method {name} (see book/agents)"),
     }
+}
+
+/// Selects the project-relative asset `path` in the Content Browser and brings the browser up.
+pub fn show_in_content_browser(world: &mut World, path: &str) {
+    world
+        .get_resource_or_insert_with(crate::asset_panels::AssetPanels::default)
+        .select(path.to_owned());
+    crate::editor_layout::LayoutRequests::push(
+        world,
+        crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::Content),
+    );
 }
 
 /// Opens the Preferences window's page with `query` in its search field (a view change: no undo
@@ -1026,8 +1131,10 @@ pub fn open_meaning_preferences(world: &mut World) -> String {
     )
 }
 
-/// Opens an asset the editor can open without a panel's own state; else says where it is shown.
-fn open_asset(world: &mut World, path: &str) -> String {
+/// Opens an asset in its editor and returns a status line: a level (with no unsaved edits), a
+/// prefab and a data asset here, every other kind through `crate::asset_open::open`. A kind no
+/// editor opens stays shown in the Inspector and the Content Browser.
+pub fn open_asset(world: &mut World, path: &str) -> String {
     let Some(root) = crate::mesh_source::project_root(world) else {
         return format!("{path}: no project open");
     };
@@ -1062,12 +1169,33 @@ fn open_asset(world: &mut World, path: &str) -> String {
                 Err(err) => format!("{path}: {}", err.message),
             }
         }
-        _ => format!("{path}: shown in the Content Browser (Enter there opens it)"),
+        _ => match crate::asset_open::open(world, path) {
+            Ok(opened) if opened.queued() => format!("Opening {path} ({})", opened.kind.name),
+            Ok(opened) => format!("Opened {path} ({})", opened.kind.name),
+            Err(_) if crate::asset_open::kind_of(path).is_none() => {
+                format!("{path}: shown in the Inspector and the Content Browser (no editor opens this kind)")
+            }
+            Err(err) => format!("{path}: {}", err.message),
+        },
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // The window.
+
+/// One row of the window, in the order [`UniversalSearch::rows`] lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchRow {
+    /// Entry `n` of [`UniversalSearch::recent`].
+    Recent(usize),
+    /// A hit of the run.
+    Hit {
+        /// The index into [`SearchRun::groups`].
+        group: usize,
+        /// The index into that group's hits.
+        hit: usize,
+    },
+}
 
 /// The universal search window's state (a world resource).
 #[derive(Resource, Debug, Clone)]
@@ -1094,6 +1222,13 @@ pub struct UniversalSearch {
     pub status: String,
     /// The preview of the highlighted row.
     pub preview: String,
+    /// Apply while browsing (Alt+A): the highlighted entity is selected and framed, the
+    /// highlighted asset shown in the Inspector. Off: only the preview pane changes.
+    pub apply: bool,
+    /// Grid view (Alt+G): asset hits draw as thumbnail cells, [`GRID_GROUP_ROWS`] of them.
+    pub grid: bool,
+    /// The [`RecentPicks`] the current query lists as Recent (refreshed when the search restarts).
+    pub recent: Vec<String>,
     previewed: Option<SearchItem>,
     focus_query: bool,
     last_frame: Option<u64>,
@@ -1115,6 +1250,9 @@ impl Default for UniversalSearch {
             save_project: false,
             status: String::new(),
             preview: String::new(),
+            apply: true,
+            grid: false,
+            recent: Vec::new(),
             previewed: None,
             focus_query: false,
             last_frame: None,
@@ -1138,24 +1276,46 @@ impl UniversalSearch {
         self.vocab = None;
     }
 
-    /// The rows the window shows: `(group, hit)` indices, [`WINDOW_GROUP_ROWS`] per group.
+    /// How many hits of `provider` the window shows: [`GRID_GROUP_ROWS`] assets in the grid view,
+    /// else [`WINDOW_GROUP_ROWS`].
     #[must_use]
-    pub fn rows(&self) -> Vec<(usize, usize)> {
-        let Some(run) = &self.run else {
-            return Vec::new();
-        };
-        run.groups
-            .iter()
-            .enumerate()
-            .flat_map(|(g, group)| (0..group.hits.len().min(WINDOW_GROUP_ROWS)).map(move |h| (g, h)))
-            .collect()
+    pub fn shown_hits(&self, provider: Provider) -> usize {
+        if self.grid && provider == Provider::Assets {
+            GRID_GROUP_ROWS
+        } else {
+            WINDOW_GROUP_ROWS
+        }
+    }
+
+    /// The rows the window shows: the Recent picks, then each group's shown hits
+    /// ([`Self::shown_hits`]).
+    #[must_use]
+    pub fn rows(&self) -> Vec<SearchRow> {
+        let mut rows: Vec<SearchRow> = (0..self.recent.len()).map(SearchRow::Recent).collect();
+        if let Some(run) = &self.run {
+            for (group, g) in run.groups.iter().enumerate() {
+                let shown = g.hits.len().min(self.shown_hits(g.provider));
+                rows.extend((0..shown).map(|hit| SearchRow::Hit { group, hit }));
+            }
+        }
+        rows
+    }
+
+    /// The item of `row`.
+    #[must_use]
+    pub fn row_item(&self, row: SearchRow) -> Option<SearchItem> {
+        match row {
+            SearchRow::Recent(n) => self.recent.get(n).cloned().map(SearchItem::Asset),
+            SearchRow::Hit { group, hit } => {
+                Some(self.run.as_ref()?.groups.get(group)?.hits.get(hit)?.item.clone())
+            }
+        }
     }
 
     /// The highlighted result.
     #[must_use]
     pub fn selected_item(&self) -> Option<SearchItem> {
-        let (g, h) = *self.rows().get(self.selected)?;
-        Some(self.run.as_ref()?.groups.get(g)?.hits.get(h)?.item.clone())
+        self.row_item(*self.rows().get(self.selected)?)
     }
 
     /// Restarts when the query, toggles or meaning preferences change, then examines candidates
@@ -1179,6 +1339,10 @@ impl UniversalSearch {
                 .map(|(_, k)| Arc::clone(k))
                 .unwrap_or_default();
             self.run = Some(SearchRun::start(world, &self.query, self.enabled, keys));
+            self.recent = world
+                .get_resource::<RecentPicks>()
+                .map(|r| r.matching(&self.query, self.enabled))
+                .unwrap_or_default();
             self.selected = 0;
         }
         let Some(run) = self.run.as_mut() else {
@@ -1232,6 +1396,80 @@ pub fn asset_preview_texture(world: &mut World, ctx: &egui::Context, rel: &str) 
     texture
 }
 
+/// The thumbnails of the project-relative assets `paths` (the grid view's cells): one batch of
+/// requests to the shared thumbnail cache and one pump per call; `None` for a picture still on its
+/// way or a kind with no thumbnail.
+pub fn asset_grid_textures(
+    world: &mut World,
+    ctx: &egui::Context,
+    paths: &[String],
+) -> Vec<Option<egui::TextureId>> {
+    let _span = tracing::trace_span!("universal_search_grid_thumbs", cells = paths.len()).entered();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut thumbs = world
+        .remove_resource::<crate::thumb_cache::ThumbCache>()
+        .unwrap_or_default();
+    let root = crate::mesh_source::project_root(world);
+    thumbs.set_root(root.as_deref());
+    let states: Vec<_> = paths.iter().map(|rel| thumbs.request(rel)).collect();
+    thumbs.pump();
+    let textures = paths
+        .iter()
+        .zip(states)
+        .map(|(rel, state)| {
+            (state == crate::thumb_cache::ThumbState::Ready)
+                .then(|| thumbs.texture(ctx, rel))
+                .flatten()
+        })
+        .collect();
+    world.insert_resource(thumbs);
+    textures
+}
+
+/// The side of a grid cell's thumbnail, in points.
+pub const GRID_THUMB: f32 = 64.0;
+
+/// One grid cell: the thumbnail (or an empty square while it loads) over the hit's label, the
+/// highlighted cell drawn selected. Whether it was clicked (or Enter pressed on it).
+fn grid_cell(ui: &mut egui::Ui, hit: &Hit, texture: Option<egui::TextureId>, selected: bool) -> bool {
+    let size = egui::vec2(GRID_THUMB, GRID_THUMB);
+    ui.vertical(|ui| {
+        ui.set_width(GRID_THUMB + 8.0);
+        match texture {
+            Some(texture) => {
+                ui.image((texture, size));
+            }
+            None => {
+                ui.allocate_space(size);
+            }
+        }
+        crate::agent_parity::action_selectable(
+            ui,
+            &crate::agent_parity::SEARCH_GRID_CELL,
+            &hit.label,
+            selected,
+        )
+        .on_hover_text(hit.detail.as_str())
+        .clicked()
+    })
+    .inner
+}
+
+/// The keys that turn Apply while browsing (Alt+A) and the grid view (Alt+G) on and off while the
+/// window shows. The text a chord typed into the query this frame is dropped with it.
+fn toggle_keys(ctx: &egui::Context) -> (bool, bool) {
+    ctx.input_mut(|i| {
+        let apply = i.consume_key(egui::Modifiers::ALT, egui::Key::A);
+        let grid = i.consume_key(egui::Modifiers::ALT, egui::Key::G);
+        if apply || grid {
+            i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+        }
+        (apply, grid)
+    })
+}
+
 /// Draws the window when open (Ctrl+T or `search.everything`) and returns a status line when an
 /// item was committed. Not shown during play.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "universal_search")]
@@ -1271,6 +1509,13 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
     } else {
         (false, false, false, false)
     };
+    let was_apply = search.apply;
+    let was_grid = search.grid;
+    if first_pass {
+        let (apply_key, grid_key) = toggle_keys(ctx);
+        search.apply ^= apply_key;
+        search.grid ^= grid_key;
+    }
     // Tab completes the last token while the query field has the focus and the token can be
     // completed; otherwise Tab moves the focus as usual (the field's focus lock below follows it).
     // The vocabulary is read once per opening.
@@ -1337,6 +1582,21 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         Some(SearchItem::Asset(path)) => asset_preview_texture(world, ctx, &path),
         _ => None,
     };
+    // The grid view's cells: the shown asset hits, one batch of thumbnail requests per frame.
+    let grid_paths: Vec<String> = match (&search.run, search.grid) {
+        (Some(run), true) => run
+            .groups
+            .iter()
+            .filter(|g| g.provider == Provider::Assets)
+            .flat_map(|g| g.hits.iter().take(GRID_GROUP_ROWS))
+            .filter_map(|h| match &h.item {
+                SearchItem::Asset(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let grid_textures = asset_grid_textures(world, ctx, &grid_paths);
     egui::Window::new(tr!("ed-universal-search-search-everything", "Search everything"))
         .collapsible(false)
         .resizable(true)
@@ -1439,22 +1699,72 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                             }
                         }
                     });
+                    ui.horizontal(|ui| {
+                        use crate::agent_parity::{SEARCH_APPLY_WHILE_BROWSING, SEARCH_GRID_VIEW, action_toggle};
+                        let apply = action_toggle(ui, &SEARCH_APPLY_WHILE_BROWSING, &mut search.apply);
+                        crate::a11y_audit::name(
+                            apply,
+                            egui::WidgetType::Button,
+                            &tr!(
+                                "ed-universal-search-apply-while-browsing-alt-a",
+                                "Apply while browsing (Alt+A): select entities and show assets in the Inspector as the highlight moves"
+                            ),
+                        );
+                        let grid = action_toggle(ui, &SEARCH_GRID_VIEW, &mut search.grid);
+                        crate::a11y_audit::name(
+                            grid,
+                            egui::WidgetType::Button,
+                            &tr!(
+                                "ed-universal-search-grid-view-alt-g",
+                                "Grid view (Alt+G): asset results as thumbnails"
+                            ),
+                        );
+                    });
                     ui.separator();
+                    let mut flat = 0;
+                    if !search.recent.is_empty() {
+                        ui.strong(tr!("ed-universal-search-recent", "Recent"));
+                        for path in &search.recent {
+                            let label = format!("{path}    {}", crate::asset_search::asset_type(path));
+                            let row = crate::agent_parity::action_selectable(
+                                ui,
+                                &crate::agent_parity::SEARCH_RECENT_PICK,
+                                &label,
+                                flat == search.selected,
+                            );
+                            if row.clicked() {
+                                clicked_row = Some(flat);
+                            }
+                            flat += 1;
+                        }
+                    }
                     let Some(run) = &search.run else {
                         return;
                     };
-                    if run.groups.is_empty() {
+                    if run.groups.is_empty() && search.recent.is_empty() {
                         ui.weak(tr!(
                             "ed-universal-search-type-to-search-or-start",
                             "Type to search, or start with a: e: c: s: m: d: to list one provider"
                         ));
                     }
-                    let mut flat = 0;
                     for group in &run.groups {
                         let more = if group.done { "" } else { "+" };
                         ui.strong(format!("{} ({}{more})", group.provider.display_title(), group.total));
                         if let Some(note) = &group.note {
                             ui.weak(note);
+                        }
+                        if search.grid && group.provider == Provider::Assets {
+                            let start = flat;
+                            ui.horizontal_wrapped(|ui| {
+                                for (cell, hit) in group.hits.iter().take(GRID_GROUP_ROWS).enumerate() {
+                                    let texture = grid_textures.get(cell).copied().flatten();
+                                    if grid_cell(ui, hit, texture, start + cell == search.selected) {
+                                        clicked_row = Some(start + cell);
+                                    }
+                                }
+                            });
+                            flat += group.hits.len().min(GRID_GROUP_ROWS);
+                            continue;
                         }
                         // While meaning search is off, its group offers the way to turn it on
                         // (a focusable button: Tab reaches it, Enter or Space presses it).
@@ -1494,8 +1804,8 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                         ui.label(search.preview.as_str());
                     }
                     ui.weak(tr!(
-                        "ed-universal-search-up-down-preview-enter-open",
-                        "Up/Down: preview   Enter: open   Esc: close and restore   Tab: complete"
+                        "ed-universal-search-up-down-preview-enter-open-alt",
+                        "Up/Down: preview   Enter: open   Esc: close and restore   Tab: complete   Alt+A: apply while browsing   Alt+G: grid"
                     ));
                     if !search.status.is_empty() {
                         ui.weak(search.status.as_str());
@@ -1562,11 +1872,21 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
             Err(err) => err.to_string(),
         };
     }
+    // Turning Apply while browsing off puts back what the Inspector showed; turning it on (or
+    // switching the view) previews the highlighted row again.
+    if search.apply != was_apply || search.grid != was_grid {
+        if !search.apply {
+            cancel_preview(world);
+        }
+        search.previewed = None;
+    }
     // Moving the highlight previews the row once per change.
     let current = search.selected_item();
     if first_pass && (search.selected != before || current != search.previewed) && commit_item.is_none() {
         if let Some(item) = &current {
-            preview(world, item);
+            if search.apply {
+                preview(world, item);
+            }
             search.preview = preview_text(world, item);
         } else {
             search.preview.clear();
@@ -1636,7 +1956,32 @@ fn hit_param(params: &Value, name: &str) -> Result<Option<(Provider, usize)>, Rp
     Ok(Some((provider, index)))
 }
 
-/// `editor.search { query?, providers?, limit?, saved?, scope?, preview?, commit?, cancel? }`.
+/// An optional boolean parameter: `None` when absent or null, `code` when it is not a boolean.
+fn bool_param(params: &Value, name: &str, code: &str) -> Result<Option<bool>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(RpcError::new(
+            INVALID_PARAMS,
+            code,
+            format!("`{name}` must be true or false"),
+            "omit it to keep the current value",
+        )),
+    }
+}
+
+/// Builds the content index the asset provider reads from the project, once.
+fn ensure_content_index(world: &mut World) {
+    if world.get_resource::<ContentIndex>().is_none()
+        && let Some(root) = crate::mesh_source::project_root(world)
+    {
+        let mut index = ContentIndex::default();
+        index.ensure(Some(root.as_path()));
+        world.insert_resource(index);
+    }
+}
+
+/// `editor.search { query?, providers?, limit?, saved?, scope?, preview?, apply?, commit?, cancel? }`.
 fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let bad = |code: &str, message: &str, hint: &str| RpcError::new(INVALID_PARAMS, code, message, hint);
     let mut query = match params.get("query") {
@@ -1707,18 +2052,12 @@ fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     };
     let preview_at = hit_param(params, "preview")?;
     let commit_at = hit_param(params, "commit")?;
+    let apply = bool_param(params, "apply", "bad_apply")?.unwrap_or(true);
     if params.get("cancel").and_then(Value::as_bool) == Some(true) {
         let restored = cancel_preview(world);
         return Ok(json!({ "cancelled": restored }));
     }
-    // The content index the asset provider reads (built from the project the first time).
-    if world.get_resource::<ContentIndex>().is_none()
-        && let Some(root) = crate::mesh_source::project_root(world)
-    {
-        let mut index = ContentIndex::default();
-        index.ensure(Some(root.as_path()));
-        world.insert_resource(index);
-    }
+    ensure_content_index(world);
     if world.get_resource::<MeaningCache>().is_none() {
         world.insert_resource(MeaningCache::default());
     }
@@ -1755,8 +2094,10 @@ fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let commit_item = pick(commit_at)?;
     let mut previewed = Value::Null;
     if let Some(item) = &preview_item {
-        preview(world, item);
-        previewed = json!({ "item": item.to_json(), "text": preview_text(world, item) });
+        if apply {
+            preview(world, item);
+        }
+        previewed = json!({ "item": item.to_json(), "text": preview_text(world, item), "applied": apply });
     }
     let mut committed = Value::Null;
     if let Some(item) = &commit_item {
@@ -1805,75 +2146,214 @@ fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-/// The universal search's agent method, installed by `agent_ext::all_methods`.
+/// The universal search's agent methods (`editor.search`, `editor.search_view`), installed by
+/// `agent_ext::all_methods`.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
-    vec![(
-        MethodSchema {
-            name: "editor.search",
-            tool: "search",
-            description: "Universal search (the Ctrl+T window): one query over assets, level entities, palette commands \
+    vec![
+        (
+            MethodSchema {
+                name: "editor.search",
+                tool: "search",
+                description: "Universal search (the Ctrl+T window): one query over assets, level entities, palette commands \
                 (menu items included), settings (preferences and Regia.toml keys) and agent methods, results grouped \
                 by provider with counts, and assets by meaning while search.meaning.enabled is on (provider meaning, \
                 editor.meaning_search). Prefix tokens a: e: c: s: m: d: limit the providers; type:/t:, ext: and -word \
                 filter assets, kind:, tag: and type:<Component> filter entities. preview selects and frames an entity \
-                without an undo entry (cancel restores); commit does what Enter does in the window.",
-            params: &[
-                ParamSchema {
-                    name: "query",
-                    kind: "string",
-                    required: false,
-                    description: "The query text (\"e: lamp\", \"a: type:mesh rock\", \"grid\").",
-                },
-                ParamSchema {
-                    name: "providers",
-                    kind: "array",
-                    required: false,
-                    description: "Provider ids to search (assets, entities, commands, settings, methods, meaning); default all.",
-                },
-                ParamSchema {
-                    name: "limit",
-                    kind: "integer",
-                    required: false,
-                    description: "Hits returned per provider, 1 to 50 (default 20); count covers every match.",
-                },
-                ParamSchema {
-                    name: "saved",
-                    kind: "string",
-                    required: false,
-                    description: "Run this saved search instead of query (editor.saved_search_list).",
-                },
-                ParamSchema {
-                    name: "scope",
-                    kind: "string",
-                    required: false,
-                    description: "The saved search's scope: personal (default) or project.",
-                },
-                ParamSchema {
-                    name: "preview",
-                    kind: "object",
-                    required: false,
-                    description: "{ provider, index }: preview that hit (an entity is selected and framed, no undo entry).",
-                },
-                ParamSchema {
-                    name: "commit",
-                    kind: "object",
-                    required: false,
-                    description: "{ provider, index }: commit that hit as Enter does (open, select, run, open the setting).",
-                },
-                ParamSchema {
-                    name: "cancel",
-                    kind: "boolean",
-                    required: false,
-                    description: "true: restore the selection and camera from before the previews (Escape).",
-                },
-            ],
-            result: "{ query, only, providers: [{ provider, title, count, note, hits: [{ index, label, detail, score, item }] }], steps, frames, budget, previewed, committed } | { cancelled }",
-            mutating: true,
-            permission: Permission::EditScene,
-        },
-        editor_search as Handler,
-    )]
+                or shows an asset in the Inspector without an undo entry (cancel restores; apply false only reports \
+                the preview text); commit does what Enter does in the window.",
+                params: &[
+                    ParamSchema {
+                        name: "query",
+                        kind: "string",
+                        required: false,
+                        description: "The query text (\"e: lamp\", \"a: type:mesh rock\", \"grid\").",
+                    },
+                    ParamSchema {
+                        name: "providers",
+                        kind: "array",
+                        required: false,
+                        description: "Provider ids to search (assets, entities, commands, settings, methods, meaning); default all.",
+                    },
+                    ParamSchema {
+                        name: "limit",
+                        kind: "integer",
+                        required: false,
+                        description: "Hits returned per provider, 1 to 50 (default 20); count covers every match.",
+                    },
+                    ParamSchema {
+                        name: "saved",
+                        kind: "string",
+                        required: false,
+                        description: "Run this saved search instead of query (editor.saved_search_list).",
+                    },
+                    ParamSchema {
+                        name: "scope",
+                        kind: "string",
+                        required: false,
+                        description: "The saved search's scope: personal (default) or project.",
+                    },
+                    ParamSchema {
+                        name: "preview",
+                        kind: "object",
+                        required: false,
+                        description: "{ provider, index }: preview that hit (an entity is selected and framed, no undo entry).",
+                    },
+                    ParamSchema {
+                        name: "apply",
+                        kind: "boolean",
+                        required: false,
+                        description: "false: preview returns the preview text only and changes neither the selection nor \
+                        the Inspector (Apply while browsing off); default true.",
+                    },
+                    ParamSchema {
+                        name: "commit",
+                        kind: "object",
+                        required: false,
+                        description: "{ provider, index }: commit that hit as Enter does (an asset of any kind is shown in \
+                        the Inspector, kept in the recent picks and opened in its editor).",
+                    },
+                    ParamSchema {
+                        name: "cancel",
+                        kind: "boolean",
+                        required: false,
+                        description: "true: restore the selection and camera from before the previews (Escape).",
+                    },
+                ],
+                result: "{ query, only, providers: [{ provider, title, count, note, hits: [{ index, label, detail, score, item }] }], steps, frames, budget, previewed: { item, text, applied } | null, committed } | { cancelled }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            editor_search as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.search_view",
+                tool: "search_view",
+                description: "The universal search window's state: open or close it, set its query, and turn the grid \
+                view (Alt+G) and Apply while browsing (Alt+A) on or off. Returns the window state, the rows it shows \
+                (recent picks first) and the recent picks of each asset type.",
+                params: &[
+                    ParamSchema {
+                        name: "open",
+                        kind: "boolean",
+                        required: false,
+                        description: "true opens the window with an empty query (Ctrl+T); false closes it and restores \
+                        what the previews changed (Escape).",
+                    },
+                    ParamSchema {
+                        name: "query",
+                        kind: "string",
+                        required: false,
+                        description: "The query to show (\"t:material\" lists the recent materials).",
+                    },
+                    ParamSchema {
+                        name: "grid",
+                        kind: "boolean",
+                        required: false,
+                        description: "Asset hits as thumbnail cells (up to 24) instead of rows (up to 8).",
+                    },
+                    ParamSchema {
+                        name: "apply",
+                        kind: "boolean",
+                        required: false,
+                        description: "Apply while browsing: the highlighted row is selected or shown in the Inspector.",
+                    },
+                ],
+                result: "{ open, query, grid, apply, rows: [{ kind: \"recent\" | provider id, label, item }], recent: [{ kind, paths }] }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            editor_search_view as Handler,
+        ),
+    ]
+}
+
+/// Most search steps `editor.search_view` runs to finish the window's search in one call.
+const VIEW_STEP_FRAMES: usize = 4096;
+
+/// `editor.search_view { open?, query?, grid?, apply? }`.
+fn editor_search_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let open = bool_param(params, "open", "bad_open")?;
+    let grid = bool_param(params, "grid", "bad_grid")?;
+    let apply = bool_param(params, "apply", "bad_apply")?;
+    let query = match params.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "bad_query",
+                "`query` must be a string",
+                "\"t:material\", \"a: rock\"",
+            ));
+        }
+    };
+    ensure_content_index(world);
+    let mut search = world.remove_resource::<UniversalSearch>().unwrap_or_default();
+    match open {
+        Some(true) if !search.open => search.open_fresh(),
+        Some(false) if search.open => {
+            cancel_preview(world);
+            search.open = false;
+        }
+        _ => {}
+    }
+    if let Some(grid) = grid {
+        search.grid = grid;
+    }
+    if let Some(apply) = apply {
+        if search.apply && !apply {
+            cancel_preview(world);
+        }
+        search.apply = apply;
+        search.previewed = None;
+    }
+    if let Some(query) = query {
+        search.query = query;
+    }
+    let mut rows = Vec::new();
+    if search.open {
+        for _ in 0..VIEW_STEP_FRAMES {
+            if search.work(world, PROVIDER_BUDGET) == 0 {
+                break;
+            }
+        }
+        rows = search
+            .rows()
+            .into_iter()
+            .filter_map(|row| {
+                let item = search.row_item(row)?;
+                let (kind, label) = match row {
+                    SearchRow::Recent(n) => ("recent", search.recent.get(n)?.clone()),
+                    SearchRow::Hit { group, hit } => {
+                        let g = search.run.as_ref()?.groups.get(group)?;
+                        (g.provider.id(), g.hits.get(hit)?.label.clone())
+                    }
+                };
+                Some(json!({ "kind": kind, "label": label, "item": item.to_json() }))
+            })
+            .collect();
+    }
+    let recent: Vec<Value> = world
+        .get_resource::<RecentPicks>()
+        .map(|picks| {
+            picks
+                .kinds()
+                .map(|(kind, paths)| json!({ "kind": kind, "paths": paths }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let result = json!({
+        "open": search.open,
+        "query": search.query,
+        "grid": search.grid,
+        "apply": search.apply,
+        "rows": rows,
+        "recent": recent,
+    });
+    world.insert_resource(search);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2679,5 +3159,296 @@ mod tests {
         frame(&mut world, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
         frame(&mut world, vec![]);
         assert_eq!(world.resource::<UniversalSearch>().query, "a: type:texture");
+    }
+
+    /// A project with one file per path under a fresh temp root, and its content index.
+    fn project(name: &str, files: &[&str]) -> (World, PathBuf) {
+        let root = regia_test_utils::unique_temp_dir(name);
+        for rel in files {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "()").unwrap();
+        }
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            files.iter().map(|f| (*f).to_owned()),
+        ));
+        (world, root)
+    }
+
+    /// CMD-05: committing an asset of a kind other than level, prefab and data asset opens it in
+    /// its editor (a material is queued for the shell's material editor).
+    #[test]
+    fn committing_a_material_opens_it_in_its_editor() {
+        let (mut world, root) = project(
+            "universal-search-commit-material",
+            &["assets/m/rock.material.ron"],
+        );
+        let out = call(
+            &mut world,
+            json!({ "query": "a: rock", "commit": { "provider": "assets", "index": 0 } }),
+        )
+        .unwrap();
+        assert_eq!(
+            out["committed"]["message"],
+            "Opening assets/m/rock.material.ron (material)"
+        );
+        assert_eq!(
+            world.resource::<crate::log_links::AssetOpenRequests>().paths,
+            ["assets/m/rock.material.ron"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-05: a committed asset is shown in the Inspector, kept in the recent picks of its kind
+    /// and recorded in the history; Escape after an asset preview puts back what the Inspector
+    /// showed before.
+    #[test]
+    fn a_committed_asset_is_inspected_and_kept_as_a_recent_pick() {
+        let (mut world, root) = project(
+            "universal-search-commit-recent",
+            &["assets/m/rock.material.ron", "assets/m/moss.material.ron"],
+        );
+        world.insert_resource(crate::command::UndoStack::new());
+        call(
+            &mut world,
+            json!({ "query": "a: rock", "commit": { "provider": "assets", "index": 0 } }),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::selection::inspected_asset(&world),
+            Some("assets/m/rock.material.ron")
+        );
+        assert_eq!(
+            world.resource::<RecentPicks>().of_kind("material"),
+            ["assets/m/rock.material.ron"]
+        );
+        let history = world.resource::<SelectionHistory>();
+        assert_eq!(
+            history.entries().last().unwrap().asset.as_deref(),
+            Some("assets/m/rock.material.ron")
+        );
+        // A preview of another asset shows it; cancel restores the committed one.
+        call(
+            &mut world,
+            json!({ "query": "a: moss", "preview": { "provider": "assets", "index": 0 } }),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::selection::inspected_asset(&world),
+            Some("assets/m/moss.material.ron")
+        );
+        assert_eq!(
+            call(&mut world, json!({ "cancel": true })).unwrap()["cancelled"],
+            true
+        );
+        assert_eq!(
+            crate::selection::inspected_asset(&world),
+            Some("assets/m/rock.material.ron")
+        );
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CMD-05: with Apply while browsing off, a preview reports its text and leaves the selection
+    /// and the Inspector alone.
+    #[test]
+    fn apply_off_previews_without_selecting() {
+        let mut world = World::new();
+        let before = named(&mut world, "Before");
+        named(&mut world, "Target Lamp");
+        world
+            .get_resource_or_insert_with(Selection::default)
+            .select(before, crate::selection::SelectMode::Replace);
+        let out = call(
+            &mut world,
+            json!({ "query": "e: target", "preview": { "provider": "entities", "index": 0 }, "apply": false }),
+        )
+        .unwrap();
+        assert!(out["previewed"]["text"].as_str().unwrap().contains("Target Lamp"));
+        assert_eq!(out["previewed"]["applied"], false);
+        assert_eq!(world.resource::<Selection>().entities(), [before]);
+        assert!(world.get_resource::<PreviewRestore>().is_none());
+        let code = |e: RpcError| e.data.unwrap()["code"].as_str().unwrap().to_owned();
+        assert_eq!(
+            code(call(&mut world, json!({ "apply": 1 })).unwrap_err()),
+            "bad_apply"
+        );
+    }
+
+    /// CMD-05: recent picks are kept per asset type, newest first, without repeats, at most
+    /// `RECENT_PER_KIND` each; an empty or filter-only query lists them, words hide them.
+    #[test]
+    fn recent_picks_are_kept_per_kind_and_listed_by_filter() {
+        let mut picks = RecentPicks::default();
+        for i in 0..10 {
+            picks.record(&format!("assets/m/m{i}.material.ron"));
+        }
+        picks.record("assets/m/m5.material.ron");
+        picks.record("assets/tex/a.png");
+        let materials = picks.of_kind("material");
+        assert_eq!(materials.len(), RECENT_PER_KIND);
+        assert_eq!(materials[0], "assets/m/m5.material.ron", "a repeat moves up");
+        assert_eq!(
+            materials
+                .iter()
+                .filter(|p| p.ends_with("m5.material.ron"))
+                .count(),
+            1
+        );
+        assert_eq!(picks.of_kind("texture"), ["assets/tex/a.png"]);
+        let kinds: Vec<_> = picks.kinds().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, ["texture", "material"], "in asset type order");
+        assert_eq!(
+            picks.matching("t:texture", [true; PROVIDER_COUNT]),
+            ["assets/tex/a.png"]
+        );
+        assert_eq!(
+            picks.matching("", [true; PROVIDER_COUNT]).len(),
+            RECENT_PER_KIND + 1
+        );
+        assert!(
+            picks.matching("rock", [true; PROVIDER_COUNT]).is_empty(),
+            "words search instead"
+        );
+        assert!(
+            picks.matching("e:", [true; PROVIDER_COUNT]).is_empty(),
+            "no assets reached"
+        );
+        let mut no_assets = [true; PROVIDER_COUNT];
+        no_assets[Provider::Assets.index()] = false;
+        assert!(picks.matching("", no_assets).is_empty());
+    }
+
+    /// CMD-05: the grid view shows up to `GRID_GROUP_ROWS` asset cells where the list shows
+    /// `WINDOW_GROUP_ROWS`; recent picks come first.
+    #[test]
+    fn grid_view_shows_more_asset_cells() {
+        let mut world = World::new();
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            (0..40).map(|i| format!("assets/tex/t{i}.png")),
+        ));
+        let mut search = UniversalSearch {
+            open: true,
+            query: "a: tex".to_owned(),
+            ..Default::default()
+        };
+        while search.work(&world, PROVIDER_BUDGET) > 0 {}
+        assert_eq!(search.rows().len(), WINDOW_GROUP_ROWS);
+        search.grid = true;
+        assert_eq!(search.rows().len(), GRID_GROUP_ROWS);
+        let mut picks = RecentPicks::default();
+        picks.record("assets/tex/t3.png");
+        world.insert_resource(picks);
+        search.query = "a: t:texture".to_owned();
+        while search.work(&world, PROVIDER_BUDGET) > 0 {}
+        assert_eq!(search.rows()[0], SearchRow::Recent(0));
+        assert_eq!(
+            search.selected_item(),
+            Some(SearchItem::Asset("assets/tex/t3.png".to_owned()))
+        );
+    }
+
+    /// CMD-05: `editor.search_view` opens the window, sets its query and turns the grid and Apply
+    /// while browsing on and off; recent picks list first.
+    #[test]
+    fn search_view_sets_the_window_state() {
+        let mut world = World::new();
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            ["assets/m/rock.material.ron", "assets/m/moss.material.ron"].map(String::from),
+        ));
+        world
+            .get_resource_or_insert_with(RecentPicks::default)
+            .record("assets/m/moss.material.ron");
+        let out = editor_search_view(
+            &mut world,
+            &json!({ "open": true, "query": "a: t:material", "grid": true, "apply": false }),
+        )
+        .unwrap();
+        assert_eq!(out["open"], true);
+        assert_eq!(out["grid"], true);
+        assert_eq!(out["apply"], false);
+        assert_eq!(out["rows"][0]["kind"], "recent");
+        assert_eq!(out["rows"][0]["label"], "assets/m/moss.material.ron");
+        assert_eq!(
+            out["rows"].as_array().unwrap().len(),
+            3,
+            "one recent pick, two hits"
+        );
+        assert_eq!(
+            out["recent"],
+            json!([{ "kind": "material", "paths": ["assets/m/moss.material.ron"] }])
+        );
+        let search = world.resource::<UniversalSearch>();
+        assert!(search.open && search.grid && !search.apply);
+        let out = editor_search_view(&mut world, &json!({ "open": false })).unwrap();
+        assert_eq!(out["open"], false);
+        let code = |e: RpcError| e.data.unwrap()["code"].as_str().unwrap().to_owned();
+        for (params, expected) in [
+            (json!({ "open": "yes" }), "bad_open"),
+            (json!({ "grid": 1 }), "bad_grid"),
+            (json!({ "apply": [] }), "bad_apply"),
+            (json!({ "query": 3 }), "bad_query"),
+        ] {
+            assert_eq!(
+                code(editor_search_view(&mut world, &params).unwrap_err()),
+                expected
+            );
+        }
+        assert_eq!(methods()[1].0.name, "editor.search_view");
+    }
+
+    /// CMD-05: Alt+A and Alt+G turn Apply while browsing and the grid view on and off from the
+    /// keyboard while the query has the focus, and the letter does not reach the query.
+    #[test]
+    fn alt_keys_toggle_apply_and_grid() {
+        use crate::canvas_keys::test_input::{key, raw, text};
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        let other = named(&mut world, "Chair");
+        named(&mut world, "Lamp A");
+        world
+            .get_resource_or_insert_with(Selection::default)
+            .select(other, crate::selection::SelectMode::Replace);
+        let frame = |world: &mut World, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(raw([1200.0, 800.0], events), |ui| {
+                let _ = crate::command_palette::show(ui.ctx(), world, false);
+            });
+            out.textures_delta.clear();
+        };
+        world
+            .get_resource_or_insert_with(UniversalSearch::default)
+            .open_fresh();
+        frame(&mut world, vec![]);
+        frame(
+            &mut world,
+            vec![key(egui::Key::A, egui::Modifiers::ALT), text("a")],
+        );
+        frame(
+            &mut world,
+            vec![key(egui::Key::G, egui::Modifiers::ALT), text("g")],
+        );
+        let search = world.resource::<UniversalSearch>();
+        assert!(!search.apply, "Alt+A turns Apply while browsing off");
+        assert!(search.grid, "Alt+G turns the grid on");
+        assert_eq!(search.query, "", "the chord's letter is not typed");
+        frame(&mut world, vec![text("e: lamp")]);
+        frame(&mut world, vec![]);
+        frame(&mut world, vec![]);
+        assert_eq!(
+            world.resource::<Selection>().entities(),
+            [other],
+            "with Apply off the highlighted row is not selected"
+        );
+        assert!(
+            world.resource::<UniversalSearch>().preview.contains("Lamp A"),
+            "the preview pane still follows the highlight"
+        );
     }
 }

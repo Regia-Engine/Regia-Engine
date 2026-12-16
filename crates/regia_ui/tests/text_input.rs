@@ -1732,3 +1732,215 @@ fn a11_backspace_and_delete_while_composing_leave_the_committed_text() {
     settle(&mut app);
     assert_eq!(field(&app, mid).text, "acd");
 }
+
+/// UID-10 (ADR-9340 follow-up): an ellipsized single-line RTL label with a line break keeps its
+/// leading number on the first line instead of dropping it through cosmic-text's no-wrap ellipsis.
+#[test]
+fn rtl_ellipsis_preserves_leading_number_with_line_break() {
+    use regia_ui::text::{TextOverflow, WrapMode};
+    let mut fonts = TextSystem::embedded_only();
+    let loc = Localization::default();
+
+    // Case 1: first paragraph overflows box_w and has a second paragraph.
+    let sample = "123 مرحبا بالعالم الكبير جدا\n456 سطر ثاني";
+    let first_only = fonts.shape(&Text::new("123 مرحبا بالعالم الكبير جدا"), 1.0, None, &loc);
+    let label = Text::new(sample)
+        .with_wrap(WrapMode::None)
+        .with_overflow(TextOverflow::Ellipsis);
+    let box_w = first_only.size[0] * 0.6;
+    let cut = fonts.shape(&label, 1.0, Some(box_w), &loc);
+    assert_eq!(cut.lines.len(), 1, "one ellipsized line: {:?}", cut.lines);
+    assert!(cut.truncated && cut.lines[0].ellipsized, "{:?}", cut.lines);
+    assert!(cut.lines[0].rtl, "first paragraph is RTL: {:?}", cut.lines);
+    assert_eq!(
+        cut.lines[0].range[0], 0,
+        "leading number is preserved when a line break follows: {:?}",
+        cut.lines
+    );
+    assert!(cut.size[0] <= box_w + 0.5, "{} vs {box_w}", cut.size[0]);
+
+    // Case 2: first paragraph fits box_w, but a second paragraph exists -> ellipsizes to 1 line
+    // and keeps the leading number.
+    let short_multi = "123 مرحبا\n456 سطر ثاني";
+    let short_first = fonts.shape(&Text::new("123 مرحبا"), 1.0, None, &loc);
+    let wide_w = short_first.size[0] + 60.0;
+    let short_cut = fonts.shape(
+        &Text::new(short_multi)
+            .with_wrap(WrapMode::None)
+            .with_overflow(TextOverflow::Ellipsis),
+        1.0,
+        Some(wide_w),
+        &loc,
+    );
+    assert_eq!(short_cut.lines.len(), 1, "{:?}", short_cut.lines);
+    assert!(
+        short_cut.truncated && short_cut.lines[0].ellipsized,
+        "multi-paragraph no-wrap ellipsis truncates after line 0: {:?}",
+        short_cut.lines
+    );
+    assert!(short_cut.lines[0].rtl, "{:?}", short_cut.lines);
+    assert_eq!(short_cut.lines[0].range[0], 0, "{:?}", short_cut.lines);
+}
+
+/// UID-10 (ADR-9340 follow-up): when a narrow box truncates an RTL paragraph that opens with a
+/// number so tightly that no strong RTL letter remains in the kept prefix, the line stays RTL,
+/// right-aligns inside the box, and places the ellipsis on the visual left.
+#[test]
+fn rtl_ellipsis_preserves_rtl_direction_when_prefix_has_no_strong_rtl() {
+    use regia_ui::text::{TextOverflow, WrapMode};
+    let mut fonts = TextSystem::embedded_only();
+    let loc = Localization::default();
+    let sample = "123456 مرحبا بالعالم";
+    // Wide enough for "123…" (digits + ellipsis only), narrower than "123456 مرحبا".
+    let digits_only = fonts.shape(&Text::new("1234\u{2026}"), 1.0, None, &loc);
+    let box_w = digits_only.size[0] + 2.0;
+    let label = Text::new(sample)
+        .with_wrap(WrapMode::None)
+        .with_overflow(TextOverflow::Ellipsis);
+    let cut = fonts.shape(&label, 1.0, Some(box_w), &loc);
+    assert_eq!(cut.lines.len(), 1);
+    assert!(cut.truncated && cut.lines[0].ellipsized);
+    assert!(
+        cut.lines[0].rtl,
+        "kept digits-only prefix of an RTL paragraph must remain RTL: {:?}",
+        cut.lines
+    );
+    assert_eq!(cut.lines[0].range[0], 0, "{:?}", cut.lines);
+    let dots_id = fonts.shape(&Text::new("\u{2026}"), 1.0, None, &loc).glyphs[0]
+        .cache_key
+        .glyph_id;
+    let leftmost = cut.glyphs.iter().min_by_key(|g| g.pen[0]).expect("glyphs");
+    assert_eq!(
+        leftmost.cache_key.glyph_id, dots_id,
+        "ellipsis sits on the visual left of an RTL line even when only digits survive"
+    );
+    let rightmost = cut.glyphs.iter().max_by_key(|g| g.pen[0]).expect("glyphs");
+    assert!(
+        (rightmost.pen[0] as f32) <= box_w + 1.0,
+        "right-aligned RTL ink stays within box_w={box_w}, got {}",
+        rightmost.pen[0]
+    );
+    assert_eq!(cut.missing_glyphs, 0, "no tofu for directional marks");
+}
+
+/// UID-10 (ADR-9340 follow-up): an unwrapped RTL paragraph that opens with a number and overflows
+/// its box without an ellipsis aligns its start edge to `box_w` and overflows to the left (just
+/// like a plain RTL paragraph), and its caret map uses the same shifted coordinates.
+#[test]
+fn rtl_leading_number_overflow_without_ellipsis_overflows_left() {
+    use regia_ui::text::{TextAlign, WrapMode};
+    let mut fonts = TextSystem::embedded_only();
+    let loc = Localization::default();
+    let sample = "123 مرحبا بالعالم الكبير جدا";
+    let plain_rtl = "مرحبا بالعالم الكبير جدا";
+    let full = fonts.shape(&Text::new(sample).with_wrap(WrapMode::None), 1.0, None, &loc);
+    let box_w = full.size[0] * 0.5;
+
+    let mut text = Text::new(sample).with_wrap(WrapMode::None);
+    text.align = TextAlign::Start;
+    let shaped = fonts.shape(&text, 1.0, Some(box_w), &loc);
+    let mut ref_text = Text::new(plain_rtl).with_wrap(WrapMode::None);
+    ref_text.align = TextAlign::Start;
+    let reference = fonts.shape(&ref_text, 1.0, Some(box_w), &loc);
+    let min_x = shaped.glyphs.iter().map(|g| g.pen[0]).min().expect("glyphs");
+    let max_x = shaped.glyphs.iter().map(|g| g.pen[0]).max().expect("glyphs");
+    let ref_min = reference.glyphs.iter().map(|g| g.pen[0]).min().expect("glyphs");
+    let ref_max = reference.glyphs.iter().map(|g| g.pen[0]).max().expect("glyphs");
+    assert!(
+        ref_min < 0 && (ref_max as f32) <= box_w + 1.0,
+        "reference RTL overflows left: [{ref_min}, {ref_max}] in box_w={box_w}"
+    );
+    assert!(
+        min_x < 0,
+        "overflowing RTL paragraph with leading number must overflow left, got min_x={min_x}, max_x={max_x}, box_w={box_w}"
+    );
+    assert!(
+        (max_x as f32) <= box_w + 1.0,
+        "start edge must stay at box_w={box_w}, got max_x={max_x}"
+    );
+
+    // Caret map matches the shifted glyph bounds.
+    let map = fonts.caret_map(&text, 1.0, Some(box_w), &loc);
+    let line = &map.lines[0];
+    let c_min = line.clusters.iter().map(|c| c.x0).fold(f32::INFINITY, f32::min);
+    let c_max = line
+        .clusters
+        .iter()
+        .map(|c| c.x1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        c_min < 0.0 && c_max <= box_w + 1.0,
+        "caret map must align with left-overflowing RTL text: [{c_min}, {c_max}] in box_w={box_w}"
+    );
+}
+
+/// UID-04 (ADR-10239 § 7b): `ui.state` reports the registered named input filters.
+#[test]
+fn ui_state_reports_input_filters_field() {
+    let clipboard = MemoryClipboard::default();
+    let mut app = app(&clipboard);
+    settle(&mut app);
+    let state =
+        regia_ui::agent_bridge::call(app.world_mut(), "ui.state", &serde_json::json!({})).expect("ui.state");
+    assert!(
+        state["input_filters"].is_array(),
+        "ui.state must expose registered input_filters list: {state}"
+    );
+}
+
+/// UID-04 (ADR-10239 § 7b, ADR-14479): `UiInputFilters` registers named `fn(&str) -> bool` rules,
+/// resolves them to `InputFilter::Custom`, enforces them on `TextInput`, and exposes registered
+/// names in `ui.state`.
+#[test]
+fn ui_input_filters_registry_resolves_and_filters_named_rules() {
+    fn hex_only(s: &str) -> bool {
+        s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+    fn no_lowercase(s: &str) -> bool {
+        s.chars().all(|c| !c.is_ascii_lowercase())
+    }
+    let clipboard = MemoryClipboard::default();
+    let mut app = app(&clipboard);
+    {
+        let mut reg = app.world_mut().resource_mut::<regia_ui::UiInputFilters>();
+        assert!(reg.is_empty());
+        assert!(reg.register("no_lower", no_lowercase).is_none());
+        assert!(reg.register("hex", hex_only).is_none());
+        assert_eq!(reg.names(), vec!["hex", "no_lower"]);
+        assert!(reg.contains("hex"));
+        assert_eq!(reg.len(), 2);
+    }
+    let parent = row(&mut app);
+    let e = input(&mut app, parent, 200.0, "", false);
+    let hex_filter = app
+        .world()
+        .resource::<regia_ui::UiInputFilters>()
+        .filter("hex")
+        .expect("hex filter resolves");
+    app.world_mut().get_mut::<TextInput>(e).expect("input").filter = hex_filter;
+    settle(&mut app);
+    app.world_mut().resource_mut::<FocusState>().focused = Some(e);
+    for ch in ["1", "A", "z", "f"] {
+        app.world_mut()
+            .write_message(ImeEvent::Commit(Entity::PLACEHOLDER, ch.to_owned()));
+        settle(&mut app);
+    }
+    assert_eq!(
+        field(&app, e).text,
+        "1Af",
+        "registered hex filter rejects 'z' and accepts hex digits"
+    );
+
+    let state =
+        regia_ui::agent_bridge::call(app.world_mut(), "ui.state", &serde_json::json!({})).expect("ui.state");
+    assert_eq!(state["input_filters"], serde_json::json!(["hex", "no_lower"]));
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<regia_ui::UiInputFilters>()
+            .unregister("no_lower")
+    );
+    let state2 =
+        regia_ui::agent_bridge::call(app.world_mut(), "ui.state", &serde_json::json!({})).expect("ui.state");
+    assert_eq!(state2["input_filters"], serde_json::json!(["hex"]));
+}

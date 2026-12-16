@@ -15,12 +15,13 @@ use regia_core::engine_version::EngineVersion;
 pub mod lock;
 pub mod pin;
 pub mod release;
+pub mod root_config;
 
 pub use lock::{lock_drift, seed_lockfile};
 
 pub use pin::{
-    DepSite, DepSource, ENGINE_PATCHES, EnginePin, PinEdit, read_pin, read_requirement, rewrite_pin,
-    stamp_engine_line,
+    DepSite, DepSource, ENGINE_PATCH_COMMENT, ENGINE_PATCHES, EnginePin, PatchAddition, PinEdit,
+    engine_patch_addition, read_pin, read_requirement, rewrite_pin, stamp_engine_line,
 };
 pub use release::{
     CHECKSUMS_FILE, EngineRelease, PackagedRelease, RELEASE_FORMAT_VERSION, RELEASE_MANIFEST, ReleaseFile,

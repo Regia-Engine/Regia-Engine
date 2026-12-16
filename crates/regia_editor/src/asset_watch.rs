@@ -105,6 +105,8 @@ pub fn start_asset_watch(world: &mut World, project_root: &Path) -> Result<(), S
 pub fn pump_asset_watch(edit: &mut World, play: Option<&mut World>) -> usize {
     // Fast iterate (ADR-10223): a newly running launch's baseline, a finished push's report.
     crate::fast_iterate::observe(edit);
+    // Launched-game IDE code watch (spec 20 § 7.1, ADR-14453): debounced source saves and trigger file.
+    crate::launch_code_watch::pump_launch_code_watch(edit);
     let messages: Vec<ReloadMessage> = match edit.get_resource::<EditorAssetWatch>() {
         Some(watch) => match watch.rx.lock() {
             Ok(rx) => rx.try_iter().collect(),

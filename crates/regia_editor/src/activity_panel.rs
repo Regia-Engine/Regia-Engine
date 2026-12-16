@@ -411,8 +411,13 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     }
     ui.horizontal(|ui| {
         ui.label(tr!("ed-activity-panel-source", "Source"));
-        for source in ["all", "agent", "user"] {
-            ui.selectable_value(&mut panel.source, source.to_owned(), source);
+        let sources = [
+            ("all", tr!("ed-activity-panel-source-all", "all")),
+            ("agent", tr!("ed-activity-panel-source-agent", "agent")),
+            ("user", tr!("ed-activity-panel-source-user", "user")),
+        ];
+        for (source, text) in sources {
+            ui.selectable_value(&mut panel.source, source.to_owned(), text);
         }
     });
     let label = ui.label(tr!("ed-activity-panel-method-filter", "Method filter"));

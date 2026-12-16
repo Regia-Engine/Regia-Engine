@@ -25,6 +25,7 @@ pub(super) struct ViewBindFields<'a> {
     pub(super) gi_grid_buf: &'a Option<wgpu::Buffer>,
     pub(super) ground_bounce_buf: &'a Option<wgpu::Buffer>,
     pub(super) mesh_occluder_buf: &'a Option<wgpu::Buffer>,
+    pub(super) mesh_occluder_far_buf: &'a Option<wgpu::Buffer>,
     pub(super) ltc_view: &'a Option<wgpu::TextureView>,
     pub(super) probe_atlas: &'a Option<(wgpu::Texture, wgpu::TextureView)>,
     pub(super) studio: &'a super::studio_state::StudioState,
@@ -85,6 +86,7 @@ pub(super) fn frame_view_bind_group(
         gi_grid_buf,
         ground_bounce_buf,
         mesh_occluder_buf,
+        mesh_occluder_far_buf,
         ltc_view,
         probe_atlas,
         studio,
@@ -210,6 +212,15 @@ pub(super) fn frame_view_bind_group(
         }
         if let Some(forward_decals) = pipes.forward_decals.as_ref() {
             entries.push(forward_decals.bind_entry());
+        }
+        if pipes.far_occluder_storage {
+            entries.push(binding(
+                crate::mesh_occluders::FAR_OCCLUDER_STORAGE_BINDING,
+                mesh_occluder_far_buf
+                    .as_ref()
+                    .expect("mesh occluders far")
+                    .as_entire_binding(),
+            ));
         }
         let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame view"),

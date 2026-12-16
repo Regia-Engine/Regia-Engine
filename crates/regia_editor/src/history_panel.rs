@@ -37,7 +37,10 @@ impl HistoryRows {
         let entries = stack.history();
         let current = stack.undo_depth();
         let mut labels = Vec::with_capacity(entries.len() + 1);
-        labels.push("0 · Before retained history".to_owned());
+        labels.push(tr!(
+            "ed-history-panel-before-retained-history",
+            "0 · Before retained history"
+        ));
         for (offset, entry) in entries.iter().enumerate() {
             let index = offset + 1;
             labels.push(format!(
@@ -111,7 +114,10 @@ pub fn history_panel(ui: &mut egui::Ui, world: &mut World) {
         Some(rows) => (rows.entries.as_slice(), rows.labels.as_slice()),
         None => (&[], &[]),
     };
-    let before = ["0 · Before retained history".to_owned()];
+    let before = [tr!(
+        "ed-history-panel-before-retained-history",
+        "0 · Before retained history"
+    )];
     let labels = if labels.is_empty() { &before[..] } else { labels };
     panel.selected = panel.selected.min(entries.len());
     ui.label(tr!(

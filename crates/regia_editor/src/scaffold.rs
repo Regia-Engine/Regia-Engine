@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
+use regia_project_upgrade::distribution::EngineSource;
+
 /// What the project browser or `editor.new_project` asked to create.
 #[derive(Debug, Clone)]
 pub(crate) struct NewProjectRequest {
@@ -46,7 +48,7 @@ pub(crate) enum NewProjectError {
     /// The destination exists and is not an empty directory.
     #[error("project directory already exists: {0}")]
     Exists(String),
-    /// A write failed, or the engine checkout could not be resolved.
+    /// A write failed, or the engine dependencies could not be written.
     #[error("{0}")]
     Io(String),
 }
@@ -60,23 +62,30 @@ fn template_files(template: &str) -> Option<&'static [(&'static str, &'static st
     regia_templates::template_files(template)
 }
 
-/// The engine checkout this editor runs from (ADR-10544, the rule of `regia_cli::new_project::engine_checkout`):
-/// `REGIA_ENGINE_DIR` when it names a checkout; else the nearest ancestor of the running executable
-/// that holds `crates/regia/Cargo.toml`; else, in debug builds only, the checkout this binary was
-/// compiled in. A release build carries no build directory (ADR-10354). The samples browser lists
-/// the same checkout.
-pub(crate) fn engine_root() -> Result<PathBuf, NewProjectError> {
-    engine_checkout().ok_or_else(|| {
-        NewProjectError::Io(
-            "no engine checkout found: this editor is not inside one and REGIA_ENGINE_DIR is not set. \
-             Create the project with `regia new <name>` (it pins the engine release) and open it here, \
-             or set REGIA_ENGINE_DIR to an engine checkout"
-                .to_string(),
-        )
-    })
+/// The public engine repository a project pins when the editor runs from no checkout: the
+/// place `regia_cli`'s `package_legal::ENGINE_SOURCE_URL` names (the two Tools crates cannot share
+/// the constant, see the module header).
+const ENGINE_REPOSITORY: &str = "https://github.com/Regia-Engine/Regia-Engine";
+
+/// The engine a new project's manifests point at: the checkout this editor runs from, else the
+/// public repository at this build's version tag, the source `regia new` pins outside a checkout
+/// (ADR-10544), so an installed editor writes a project that builds.
+pub(crate) fn new_project_engine(checkout: Option<PathBuf>) -> EngineSource {
+    match checkout {
+        Some(dir) => EngineSource::Path(dir),
+        None => EngineSource::Git {
+            url: ENGINE_REPOSITORY.to_owned(),
+            tag: format!("v{}", regia_core::engine_version::CURRENT),
+        },
+    }
 }
 
-/// [`engine_root`] as an option (also the engine directory the extension host defaults to).
+/// The engine checkout this editor runs from (ADR-10544, the rule of
+/// `regia_cli::new_project::engine_checkout`): `REGIA_ENGINE_DIR` when it names a checkout; else
+/// the nearest ancestor of the running executable that holds `crates/regia/Cargo.toml`; else, in
+/// debug builds only, the checkout this binary was compiled in. A release build carries no build
+/// directory (ADR-10354). The samples browser lists the same checkout, and the extension host
+/// defaults to it.
 pub(crate) fn engine_checkout() -> Option<PathBuf> {
     let override_dir = regia_core::brand::env_var("REGIA_ENGINE_DIR")
         .ok()
@@ -149,24 +158,42 @@ fn substitute(text: &str, name: &str, id: &str, crate_name: &str, engine: &str) 
         .replace("{{id}}", id)
 }
 
-/// Creates the project directory and returns it.
+/// Creates the project directory and returns it, against [`engine_checkout`] (see
+/// [`create_against`]).
 ///
 /// # Errors
 ///
-/// Unknown template, a name that is not a crate name, a destination that already exists,
-/// or an IO failure.
+/// As [`create_against`].
 pub(crate) fn create(request: &NewProjectRequest) -> Result<CreatedProject, NewProjectError> {
+    create_against(request, engine_checkout())
+}
+
+/// Creates the project directory against `checkout`, the engine folder its manifests point at.
+/// With none, the templates are written with the public repository's source text and every
+/// engine dependency is then re-pinned to it (`regia new`'s order, ADR-10544); no `Cargo.lock`
+/// is seeded, because there is no local engine to take it from.
+///
+/// # Errors
+///
+/// Unknown template, a name that is not a crate name, a destination that already exists, an
+/// engine path with a quote, a re-pin that fails (the new folder is removed), or an IO failure.
+pub(crate) fn create_against(
+    request: &NewProjectRequest,
+    checkout: Option<PathBuf>,
+) -> Result<CreatedProject, NewProjectError> {
     let files = template_files(&request.template)
         .ok_or_else(|| NewProjectError::UnknownTemplate(request.template.clone()))?;
     let crate_name = crate_name_for(&request.name)?;
-    let engine = engine_root()?;
-    let engine_text = regia_core::project_path::strip_verbatim(&engine)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let source = new_project_engine(checkout);
+    let engine_text = match &source {
+        EngineSource::Path(engine) => regia_core::project_path::strip_verbatim(engine)
+            .to_string_lossy()
+            .replace('\\', "/"),
+        other => other.to_string(),
+    };
     if engine_text.contains('"') {
         return Err(NewProjectError::Io(format!(
-            "engine path {} cannot be written into Cargo.toml",
-            engine.display()
+            "engine path {engine_text} cannot be written into Cargo.toml"
         )));
     }
     let id = format!("com.regiaengine.{crate_name}");
@@ -193,17 +220,41 @@ pub(crate) fn create(request: &NewProjectRequest) -> Result<CreatedProject, NewP
         regia_templates::ProjectDirError::Exists(path) => NewProjectError::Exists(path.display().to_string()),
         regia_templates::ProjectDirError::Io(text) => NewProjectError::Io(text),
     })?;
-    // The engine's tested dependency versions (spec 94 § 3.2): a first build resolves what the
-    // engine was tested with. `regia_cli::distribution::seed_lockfile` is the CLI's copy.
-    let lock = engine.join("Cargo.lock");
-    if lock.is_file() {
-        let staged = root.join("Cargo.lock.tmp");
-        std::fs::copy(&lock, &staged)
-            .and_then(|_| std::fs::rename(&staged, root.join("Cargo.lock")))
-            .map_err(|err| NewProjectError::Io(format!("cannot seed {}: {err}", staged.display())))?;
+    match &source {
+        // The engine's tested dependency versions (spec 94 § 3.2): a first build resolves what the
+        // engine was tested with. `regia_cli::distribution::seed_lockfile` is the CLI's copy.
+        EngineSource::Path(engine) => {
+            let lock = engine.join("Cargo.lock");
+            if lock.is_file() {
+                let staged = root.join("Cargo.lock.tmp");
+                std::fs::copy(&lock, &staged)
+                    .and_then(|_| std::fs::rename(&staged, root.join("Cargo.lock")))
+                    .map_err(|err| NewProjectError::Io(format!("cannot seed {}: {err}", staged.display())))?;
+            }
+        }
+        // The templates name the engine by path; the source text written into those slots is
+        // replaced here by a dependency on the repository at the tag, in every manifest.
+        pinned => {
+            if let Err(err) = pin_engine(&root, pinned) {
+                let _ = std::fs::remove_dir_all(&root);
+                return Err(err);
+            }
+        }
     }
-    tracing::info!(target: "regia_editor", "created project {} ({crate_name})", root.display());
+    tracing::info!(target: "regia_editor", "created project {} ({crate_name}) against {source}", root.display());
     Ok(CreatedProject { root, crate_name, id })
+}
+
+/// Rewrites every engine dependency of the project at `root` to `source`.
+fn pin_engine(root: &Path, source: &EngineSource) -> Result<(), NewProjectError> {
+    let edits = regia_project_upgrade::distribution::rewrite_pin(root, source)
+        .map_err(|err| NewProjectError::Io(format!("cannot pin the new project to {source}: {err}")))?;
+    for edit in &edits {
+        let path = root.join(&edit.file);
+        std::fs::write(&path, &edit.text)
+            .map_err(|err| NewProjectError::Io(format!("cannot write {}: {err}", path.display())))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -236,6 +287,46 @@ mod tests {
         assert_eq!(find_engine_checkout(None, Some(&lone_exe), Some(engine)), found);
         assert!(engine_checkout().is_some_and(|dir| dir.join("crates/regia_editor/Cargo.toml").is_file()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// KI-ED-012: an editor with no engine checkout (an installed release) creates a project whose
+    /// every engine dependency is the public repository at this build's tag, as `regia new` does
+    /// there (ADR-10544), instead of refusing; no lockfile is seeded and no slot text is left.
+    #[test]
+    fn a_new_project_without_a_checkout_pins_the_public_tag() {
+        let parent = regia_test_utils::unique_temp_dir("scaffold-no-checkout");
+        let created = create_against(
+            &NewProjectRequest {
+                name: "Shelf Game".into(),
+                template: "third_person".into(),
+                parent: parent.clone(),
+            },
+            None,
+        )
+        .expect("an editor with no checkout still creates a project");
+        let tag = format!("v{}", regia_core::engine_version::CURRENT);
+        for manifest in ["game/Cargo.toml", "launcher/Cargo.toml", "android/Cargo.toml"] {
+            let text = std::fs::read_to_string(created.root.join(manifest)).expect("manifest");
+            assert!(
+                text.contains(ENGINE_REPOSITORY),
+                "{manifest} names the repository: {text}"
+            );
+            assert!(
+                !text.contains("path = \"git:"),
+                "{manifest} keeps no slot text: {text}"
+            );
+        }
+        assert!(
+            !created.root.join("Cargo.lock").exists(),
+            "no local engine, no seeded lock"
+        );
+        let pin = regia_project_upgrade::distribution::read_pin(&created.root).expect("pin reads back");
+        assert_eq!(
+            pin.sources(&created.root),
+            vec![format!("git:{ENGINE_REPOSITORY}#{tag}")],
+            "one engine source, the public tag"
+        );
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     fn temp_parent(label: &str) -> PathBuf {
@@ -320,7 +411,7 @@ mod tests {
         assert!(manifest.contains(&format!("engine = \"{line}\"")), "{manifest}");
         assert_eq!(
             std::fs::read(created.root.join("Cargo.lock")).expect("seeded lock"),
-            std::fs::read(engine_root().expect("engine").join("Cargo.lock")).expect("engine lock"),
+            std::fs::read(engine_checkout().expect("engine").join("Cargo.lock")).expect("engine lock"),
             "the project starts from the engine's tested versions (spec 94 § 3.2)"
         );
         assert!(!created.root.join("Cargo.lock.tmp").exists());

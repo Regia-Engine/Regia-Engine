@@ -6,7 +6,14 @@
 - `Transform { translation: Vec3, rotation: Quat, scale: Vec3 }` (local, relative to parent).
 - `GlobalTransform(Affine3A)` computed in `PostUpdate/TransformPropagate` by one exclusive system that walks
   only the dirty subtrees from each root in turn (change detection is a per-entity snapshot diff, so a direct
-  call works too; ADR-5613). `PreviousGlobalTransform` kept for motion vectors/interpolation.
+  call works too; ADR-5613). As built (ADR-14593): the opt-in `PropagationMode` resource picks how dirty
+  entities are found. `Snapshot` (the default) diffs every non-`Static` entity; `ChangeTicks` reads only the
+  entities whose `Transform`, `Visibility`, `ChildOf` or `Static` change tick moved since the previous run,
+  plus removals, so a frame costs the moved subtrees, not the world. Both modes leave `Static` entities out of
+  the per-run scan (a static is read when its tick moves or a component is removed), and both produce the same
+  `GlobalTransform`, `PreviousGlobalTransform` and `InheritedVisibility`. In `ChangeTicks` mode a write through
+  `bypass_change_detection` is not seen; physics writes body poses through change detection, and only when the
+  pose moved. `PreviousGlobalTransform` kept for motion vectors/interpolation.
 - Hierarchy via bevy_ecs relationships (`ChildOf(parent)` component; `Children` maintained
   automatically). API helpers: `commands.entity(e).set_parent(p)`, `remove_parent`, `despawn_recursive`
   semantics, and `set_parent_keep_world_transform` / `remove_parent_keep_world_transform` to keep the world
@@ -35,13 +42,14 @@
   pass whole), and with one view the two-phase occlusion result folds in: the depth prepass cull's commands are
   read back without a stall (`regia_render::OcclusionFeedback`), so `ViewVisibility` reads last frame's
   occlusion, a one-frame lag when the GPU keeps up (longer under a deeper queue, never newer): a mesh uncovered
-  on frame N reads true from frame N + 1. Draws the cull does not test (blended, visibility-buffer clusters,
-  frames without the cull or with several views) stay frustum-only. As built (ADR-7286): each window view has its
+  on frame N reads true from frame N + 1. Blended draws (OIT-pass draws included) are tested as never-drawn entries
+  after the depth instances (ADR-10182 (5), ADR-14185 (1)). Draws the cull does not test (x-ray, sky-layer and
+  unbounded blended draws, frames without the cull or with several views) stay frustum-only. As built (ADR-7286): each window view has its
   own readback (split screen, `FrameRenderer::set_occlusion_view`), and an entity is visible when any view sees
   it: a view without the cull (a texture camera) is frustum-only for that view only. Visibility-buffer clusters
   fold in per instance from the cluster cull's visibility bits, read back the same way (an instance none of
-  whose bits is set drew nothing); only blended draws, persistent instance sets and frames without a cull stay
-  frustum-only. `regia_render::ViewVisibilityPerView` and `render.visible_entities` `views` report each view.
+  whose bits is set drew nothing); only x-ray, sky-layer and unbounded blended draws, persistent instance sets and
+  frames without a cull stay frustum-only. `regia_render::ViewVisibilityPerView` and `render.visible_entities` `views` report each view.
   Each window view culls against its own history (ADR-7329: a Hi-Z pyramid and cluster bits per view), so an
   occluder only one split-screen view sees hides what is behind it in that view. A view's cluster LOD history is
   its own too, and a view undrawn for 16 rounds gives its history back on its own (ADR-8620). A hidden terrain leaves the editor viewport
@@ -294,18 +302,22 @@ impl Script for Door {
 - `#[derive(Script)]` (registers `ReflectScript`, implements boilerplate), `#[script(order = N)]`.
 - `#[derive(Asset)]` for custom data assets (`.data.ron`): implements `regia_asset::data_asset::Asset`; the type
   derives `Reflect` and `Default` and is registered with `register_data_asset` or `#[reflect(Asset)]`. The cook keeps
-  the text; `DataAssets::load_path` loads it through the asset server (ADR-7232). As built (ADR-7257): the editor's
+  the text; `DataAssets::load_path` loads it through the asset server (`DataAssetLoader::load` decodes a `.data.ron`
+  document directly against a `TypeRegistry`; ADR-7232, ADR-14068). As built (ADR-7257): the editor's
   Data Asset panel and New ▸ Data asset (spec 19) read and write the same envelope and list the `ReflectAsset` types;
   a loaded data asset hot reloads under the same id (`DataAssetReloaded`), and a file that no longer decodes keeps the
   previous value (`DataAssets::last_error`, `assets.watch_status`).
-- `#[derive(InputAction)]` typed action enums (planned, not implemented).
+- `#[derive(InputAction)]` typed action enums (`regia_input::InputAction`, ADR-7070): derives `ALL`, `name`, `kind`
+  and `from_name` for a fieldless enum (`#[action(name = "...", kind = ...)]`), paired with `InputConfig::declare` and
+  `Actions::{pressed_action, just_pressed_action, just_pressed_this_frame_action, axis1d_action, axis2d_action, phase_action}`
+  (ADR-14068).
 - `export_game!` / `android_main!` macros (declarative macros in `regia`, not proc macros, where
   possible).
 
 ## Acceptance
 - M6 (scene): round-trip tests for levels with prefabs/overrides/nested prefabs; 10k-entity level load
   budget; reparenting preserves world transform when requested.
-- **M9 (framework core — what DO27 needs):** B1 game plugin entry, B2 scripts, B5 cameras, B6 utilities,
+- **M9 (framework core — what a partner game needs):** B1 game plugin entry, B2 scripts, B5 cameras, B6 utilities,
   B7 settings (not save games), plus the sim bridge (`specs/25` § 3). Acceptance: `samples/sim_bridge`
   uses scripts + `CameraRig` (chase with lag/lean, overhead, free) + timers/tweens + live settings changes;
   script execution order and take-run-reinsert semantics covered by tests; all reachable through the agent

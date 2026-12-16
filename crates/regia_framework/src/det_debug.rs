@@ -13,8 +13,8 @@
 //!   [`FixedStepSim::det_debug`](crate::sim_host::FixedStepSim::det_debug); the host records a frame
 //!   after each step while drawing is on, and [`sync_det_debug_from_host`] copies it into
 //!   [`DetDebugDraw`] each frame and passes the switch back to the host.
-//! - With the `client` feature, [`DetGizmos`] (gizmo group `lockstep`) replays the frame into the
-//!   gizmo buffer through [`GizmoDebugSink`].
+//! - With the `client` feature, `DetGizmos` (gizmo group `lockstep`) replays the frame into the
+//!   gizmo buffer through `GizmoDebugSink`.
 //!
 //! Capture and drawing read state only; nothing here is simulation state or part of a desync hash.
 //! The agent method is `sim.det_debug_draw`; the editor draws the same frame (Show ▸ Lockstep).
@@ -105,7 +105,7 @@ pub fn sync_det_debug_from_host(handle: Option<Res<SimHostHandle>>, draw: Option
 }
 
 /// Registers [`sync_det_debug_from_host`] and, with the `client` feature, the `lockstep` gizmo
-/// group and its draw system. [`crate::debug_gizmos::DebugGizmosPlugin`] adds it.
+/// group and its draw system. `crate::debug_gizmos::DebugGizmosPlugin` adds it.
 #[derive(Default)]
 pub struct DetDebugDrawPlugin;
 

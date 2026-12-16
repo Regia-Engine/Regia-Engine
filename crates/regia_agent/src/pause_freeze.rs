@@ -17,6 +17,7 @@ pub(crate) fn freeze_state(world: &World) -> Result<Value, RpcError> {
     let audio = world.get_resource::<regia_audio::Audio>().map(|audio| {
         json!({
             "game_paused": audio.game_paused(),
+            "pause_source": audio.game_pause_source().name(),
             "exempt_buses": audio.pause_exempt_buses(),
             "held_voices": audio.held_voice_count(),
             "held_total": audio.held_voice_total(),
@@ -78,6 +79,24 @@ mod tests {
         assert_eq!(state["scene_hold"]["follow_pause"], true);
         assert_eq!(state["scene_hold"]["on"], true);
         assert_eq!(state["video"]["players"], 0);
+    }
+
+    #[test]
+    fn the_audio_row_names_who_drives_the_pause() {
+        let mut world = World::new();
+        world.insert_resource(Time::default());
+        world.insert_resource(regia_audio::Audio::new(&regia_audio::AudioSettings {
+            headless: true,
+            ..Default::default()
+        }));
+        assert_eq!(freeze_state(&world).unwrap()["audio"]["pause_source"], "time");
+        let mut audio = world.resource_mut::<regia_audio::Audio>();
+        audio.set_game_pause_source(regia_audio::GamePauseSource::Host);
+        audio.set_game_paused(true);
+        let state = freeze_state(&world).unwrap();
+        assert_eq!(state["audio"]["pause_source"], "host");
+        assert_eq!(state["audio"]["game_paused"], true);
+        assert_eq!(state["paused"], false, "the host pause is not Time::paused");
     }
 
     #[test]

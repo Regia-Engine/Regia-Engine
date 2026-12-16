@@ -175,7 +175,18 @@ fn observations(stdout: &str) -> BTreeMap<String, String> {
 #[test]
 fn stamp_refusal_load_and_reload() {
     let workspace = workspace_root();
-    let target = workspace.join("target/hot-reload-m3");
+    let target = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let path = PathBuf::from(dir);
+            let base = if path.is_absolute() {
+                path
+            } else {
+                workspace.join(path)
+            };
+            base.join("hot-reload-m3")
+        }
+        _ => workspace.join("target/hot-reload-m3"),
+    };
     build_host(&workspace, &target);
 
     let (abi_hash, fingerprint) = host_env(&target);

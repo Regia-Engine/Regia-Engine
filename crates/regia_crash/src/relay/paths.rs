@@ -41,21 +41,29 @@ pub fn config_dir_from(env: impl Fn(&str) -> Option<OsString>, windows: bool) ->
 }
 
 /// The folder that holds the outbox and `sent.txt`: `REGIA_LOG_RELAY_DIR`, else
-/// `<user data>/RegiaEngine/log-relay`. `None` on platforms without one.
+/// `<root>/log-relay` under a `REGIA_DATA_DIR` root, else `<user data>/RegiaEngine/log-relay`.
+/// `None` on platforms without one.
 #[must_use]
 pub fn relay_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os(RELAY_DIR_ENV).filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
+    if let Some(root) = regia_platform::paths::data_dir() {
+        return Some(root.join("log-relay"));
+    }
     engine_data_dir().map(|dir| dir.join("log-relay"))
 }
 
-/// The log folders a report may read: `REGIA_LOG_SHARING_DIRS` when set, else the `regia` CLI's
-/// and the editor's `logs` folders under `<user data>/RegiaEngine`.
+/// The log folders a report may read: `REGIA_LOG_SHARING_DIRS` when set, else `<root>/logs` under
+/// a `REGIA_DATA_DIR` root (one app per root), else the `regia` CLI's and the editor's `logs`
+/// folders under `<user data>/RegiaEngine`.
 #[must_use]
 pub fn log_dirs() -> Vec<PathBuf> {
     if let Some(list) = std::env::var_os(LOG_DIRS_ENV).filter(|v| !v.is_empty()) {
         return std::env::split_paths(&list).collect();
+    }
+    if let Some(root) = regia_platform::paths::data_dir() {
+        return vec![root.join("logs")];
     }
     engine_data_dir()
         .map(|dir| {

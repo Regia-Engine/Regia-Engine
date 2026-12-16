@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/win_condition.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. Named issues: StrategyWin becomes the WinCondition trait; the two stock rules are
-// lives-out and named-structures-destroyed, and the structure stems are data on the rule; the
-// solo choice is WinRuleState instead of a process-global AtomicU8; the AI forfeit name and the
-// timed AI concede path are not copied; starting lives are a setting (default 3, range 1..=10).
 
 //! Win conditions a match evaluates against a [`MatchView`].
 //!

@@ -401,7 +401,7 @@ Voice chat is built since (spec 59, ADR-1911); the rest are parked (O-SPECOUT, A
   A client's cursor gets a delta when the change logs (`changelog`, 128) cover it, a snapshot (`reset`) otherwise, nothing
   when current; pages stay near 32 KiB. `request_list` evaluates the `LobbyQuery` on the client's mirror after the hub's
   `ListDone`.
-- **Caps** (`HubSettings`, defaults = DO27's): handle 24 bytes, chat 160 characters and 4 lines/s per scope, history 100,
+- **Caps** (`HubSettings`, defaults = a partner game's): handle 24 bytes, chat 160 characters and 4 lines/s per scope, history 100,
   256 lobbies, 1024 sessions, 64 friends, invite TTL 2 h; Regia's own: 64 members, lobby data 8 KiB, member data 256 B,
   4096 invites, 1024 queued events per session (a slower reader is dropped).
 - **Wire.** The `regia.lobby_hub` game (`HUB_WIRE_VERSION` 1) on the reliable channel, a bounded hand-written codec. The
@@ -956,7 +956,7 @@ to the hub static key, which is the primitive `crypto` already uses. ADR-10382 i
 v0.7.0 client stays on wire version 1, and a relay-only allocation does not echo either side's observed
 address in `HostInfo`, `Allocate`, `Allocated`, or `ClientJoined`.
 
-## a partner game v0.8.1 admission follow-up (ADR-11098)
+## A partner game v0.8.1 admission follow-up (ADR-11098)
 
 R85 uses the request's client-side alternative: before socket receive, a connected client
 whose local poll gap has expired its silence policy (the configured timeout, with the

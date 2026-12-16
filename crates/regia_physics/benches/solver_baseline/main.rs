@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Physics v2 baseline bench (ADR-14148): steps fixed scenes on the current rapier backend and
+//! Physics baseline bench (ADR-14148): steps fixed scenes on the compiled backend and
 //! prints step-time percentiles, stability metrics and host load.
 //!
 //! ```text
@@ -16,10 +16,10 @@
 //! tracked body that blew up or a joint angle that is not finite (`nonfinite`), or an update
 //! that ran more than one fixed step (`multi_step_updates`): its numbers do not describe the
 //! scene.
-//! The rapier `simd8` and `parallel` column is the same bench built with
-//! `--features rapier3d/simd8,rapier3d/parallel`, labeled with `--label`. The `phys_v2` column is
-//! the same bench built with `--features phys_v2`: it steps the Regia solver behind the same
-//! scenes, and its `rapier_ms` column is the core step time.
+//! The default build steps the Regia solver (`phys_v2`). The rapier column is the same bench
+//! built with `--no-default-features --features rapier`. The rapier `simd8` and `parallel`
+//! column adds `--features rapier3d/simd8,rapier3d/parallel` on that rapier build, labeled with
+//! `--label`. On `phys_v2` the `rapier_ms` column is the core step time.
 
 mod metrics;
 mod scenes;
@@ -86,12 +86,12 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
 /// (`simd8`, `parallel`) are not visible to this crate's `cfg`, so the run's `--label` names
 /// them.
 fn rapier_features() -> &'static str {
-    if cfg!(feature = "phys_v2") {
+    if cfg!(all(feature = "phys_v2", not(feature = "rapier"))) {
         "phys_v2 (Regia solver)"
     } else if cfg!(feature = "physics-cross-platform-determinism") {
-        "enhanced-determinism"
+        "rapier (enhanced-determinism)"
     } else {
-        "regia default"
+        "rapier"
     }
 }
 

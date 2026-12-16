@@ -811,4 +811,35 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&parent);
     }
+
+    /// ADR-14451: a `blank` project carries the engine's root `[env]` CXXFLAGS and optimizes its
+    /// third-party crates in dev builds, settings Cargo reads only from the build root.
+    #[test]
+    fn new_blank_project_carries_the_engine_root_settings() {
+        let parent = temp_parent("root-settings");
+        let created = create(&NewProjectRequest {
+            name: "Root Settings".into(),
+            template: "blank".into(),
+            parent: parent.clone(),
+        })
+        .expect("create");
+        let config = std::fs::read_to_string(created.root.join(".cargo/config.toml")).expect("config");
+        let parsed: toml::Table = config.parse().expect("config is TOML");
+        let env = parsed.get("env").and_then(toml::Value::as_table).expect("[env]");
+        for (triple, value) in regia_templates::ENGINE_CXXFLAGS {
+            let key = regia_templates::engine_cxxflags_key(triple);
+            assert_eq!(env.get(&key).and_then(toml::Value::as_str), Some(*value), "{key}");
+        }
+        let manifest = std::fs::read_to_string(created.root.join("Cargo.toml")).expect("manifest");
+        let manifest: toml::Table = manifest.parse().expect("manifest is TOML");
+        let opt = manifest
+            .get("profile")
+            .and_then(|p| p.get("dev"))
+            .and_then(|d| d.get("package"))
+            .and_then(|p| p.get("*"))
+            .and_then(|s| s.get("opt-level"))
+            .and_then(toml::Value::as_integer);
+        assert_eq!(opt, Some(2), "[profile.dev.package.\"*\"] opt-level");
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 }

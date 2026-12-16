@@ -1,4 +1,4 @@
-//! A deterministic mock simulation running on its own OS thread at its own fixed rate, like DO27's
+//! A deterministic mock simulation running on its own OS thread at its own fixed rate, like a partner game's
 //! sim (specs/25 § 3). The presentation side only reads published values; nothing feeds back.
 
 use std::sync::Arc;

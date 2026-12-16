@@ -5,8 +5,8 @@ host of phase P0 (ADR-11334, plan row W01). The product viewer's player is a dif
 [Web player](web-player.md).
 
 **Status: W01 core proof.** The browser host runs a real ECS game plugin on the core ECS/app/platform graph.
-Rendering, audio, assets, saves, the browser agent bridge and `regia package --target web` are later phases; nothing
-here reports them as available. Sections for those phases are added by their lanes.
+The sections below cover the renderer and the development browser agent bridge as well. Each host reports
+only the capabilities it implements; the bridge does not make an unavailable runtime feature available.
 
 ## The host
 
@@ -99,9 +99,10 @@ Regia games in a web browser (spec 141, ADR-11301). This page grows with each br
 the **renderer selection** (ADR-11410): which graphics API and quality tier a browser game runs, which render passes
 are off and what replaces them, the WebGL2 shader gate, the web material cook decision, and GPU loss recovery.
 
-The browser host (`regia_web_game`), the `regia package --target web` command and the browser devtools bridge are
-later phases. Until the bridge lands, the payloads below are produced by `regia_render::web_game` and checked by
-its unit tests; the agent method that returns them (`web.render_status`) is wired by the web-agent phase.
+The browser host (`regia_web_game`) is described above, and the [browser agent bridge](#browser-agent-bridge)
+below. The renderer produces these payloads through `regia_render::web_game`; a host implementing
+`regia_web_bridge::facade::WebGameHost` can expose its backend, tier and disabled passes through
+`web.capabilities`. The runtime host does not yet install this bridge; the browser checks use the probe host.
 
 ## Renderer selection
 
@@ -612,3 +613,222 @@ must handle (0, 0) on the web.
 The asset closure and packs (W04), the threaded variant (W07) and the browser agent methods
 (`web.package_status`, W09) are later phases; the manifest already has their fields (`packs`,
 `eager_pack`/`lazy_pack` roles, the `threaded` variant).
+
+## Browser agent bridge
+
+Drive a Regia game running in a web browser with the agent protocol you already use
+(`docs/specs/141-web-games.md` § 10, ADR-11328). The game page never opens a socket and there is
+no MCP server in the browser: a native adapter attaches to the browser's devtools endpoint and
+forwards each request to a development-only facade, `window.regiaAgent`, inside the page.
+
+```text
+agent ── JSON-RPC ──► WebBridge (native, regia_web_bridge::devtools)
+                         │  Chromium: CDP Runtime.evaluate (awaitPromise)
+                         │  Firefox / Safari: WebDriver Execute Async Script
+                         ▼
+             window.regiaAgent.call(frame)   (Rust wasm facade, development packages only)
+```
+
+Status: the adapter, the facade core, the transports and the shipping audit are in
+`regia_web_bridge`; `regia_agent::web_bridge` serves them behind the usual agent endpoint and
+`regia agent web-bridge` runs that from the command line. The browser game host that implements
+`WebGameHost` and installs the facade in a development package comes with the browser runtime lanes
+(spec 141 plan W09).
+
+### From the command line
+
+```sh
+regia agent web-bridge --cdp http://127.0.0.1:9222 \
+    --page-url http://127.0.0.1:8080/index.html --origin http://127.0.0.1:8080 [--frame game] \
+    [--permissions read,play] [--project DIR]
+regia agent web-bridge --webdriver http://127.0.0.1:4444 --browser firefox \
+    --page-url http://127.0.0.1:8080/index.html --origin http://127.0.0.1:8080
+```
+
+It attaches to the page, then advertises an agent endpoint in the project's `.regia/agent/` exactly
+as a running game does, so `regia agent call web.capabilities` and `regia mcp --attach` reach the
+browser page. Ctrl-C or SIGTERM (Windows: Ctrl+C, Ctrl+Break, closing the console) stops it
+cleanly: it withdraws the advertised endpoint and ends the WebDriver session it opened (on Unix a second
+signal ends it at once, without that clean-up). A call already in flight is answered or reaches its
+deadline first (see [Request ids, deadlines and cancellation](#request-ids-deadlines-and-cancellation)). Both transports wait up to `--wait-secs` (default 60) for the page
+to install its facade; a page without one (a shipping package) is refused.
+
+### Attaching
+
+1. Serve a **development** host that implements `regia_web_bridge::facade::WebGameHost` and installs the
+   facade. The probe host does this; `regia_web_game` and its development packager are not yet wired to it.
+   A shipping package must have no facade; see [Shipping packages](#shipping-packages).
+2. Start the browser with its devtools endpoint on a loopback port: Chromium
+   `--remote-debugging-port=9222`, or a WebDriver server (`geckodriver --port 4444`,
+   `safaridriver --port 4444`).
+3. Build a policy and attach:
+
+<!-- ignore-reason: regia_web_bridge is not a book-snippet crate and attaching connects to a live browser devtools port; the API is compiled by crates/regia_web_bridge/tests/web_agent_browser.rs -->
+```rust,ignore
+use regia_web_bridge::devtools::{WebBridge, cdp::{CdpTransport, PageSelector}};
+use regia_web_bridge::{BridgePermission, BridgePolicy, BridgeToken, FrameSelector, OriginAllowlist};
+
+let policy = BridgePolicy {
+    token: BridgeToken::generate(),                 // fresh per run, never written anywhere
+    origins: OriginAllowlist::new(["http://127.0.0.1:8080"])?,
+    frame: FrameSelector::Top,
+    permissions: [BridgePermission::Read, BridgePermission::Play].into(),
+};
+let transport = CdpTransport::connect(
+    "http://127.0.0.1:9222",
+    &PageSelector::Url("http://127.0.0.1:8080/index.html".into()),
+    &FrameSelector::Top,
+)?;
+let mut bridge = WebBridge::attach(policy, transport)?;
+let hello = bridge.route(&serde_json::json!({
+    "jsonrpc": "2.0", "id": 1, "method": "agent.hello", "params": {}
+}));
+```
+
+`PageSelector` picks **exactly one** page target (by devtools target id, or by exact URL); two tabs
+on the same URL are refused (`target_not_found`). `FrameSelector` is `Top`, `Id { id }` (a CDP frame
+id) or `Name { name }` (the `name` attribute of the frame's `<iframe>`, as CDP reports it; WebDriver
+selects frames this way, and reads the names from the parent's frame elements, so a cross-origin
+frame is found and then refused by the allowlist rather than hidden). For WebDriver use
+`WebDriverTransport::new_session(base, "firefox", url, &frame)`,
+`WebDriverTransport::new_session_with_capabilities(base, &always_match, url, &frame)` for vendor
+options (`goog:chromeOptions`, `moz:firefoxOptions`), or `WebDriverTransport::attach(base, session,
+&frame)`; then `wait_for_facade(timeout)` as with CDP.
+
+Attach checks the selected frame's origin against the allowlist, then sends the run's token to the
+facade in one devtools evaluation, stamped with the verified origin and frame label. The facade
+compares both with its own before it binds, so an attach aimed at the wrong frame or origin is
+refused and leaves the page free. The facade accepts the first token only; reload the page to bind it
+to another run.
+
+### Methods
+
+The bridge reaches these methods, with the native names, parameters and result shapes:
+
+| Method | Permission | Notes in a browser |
+|---|---|---|
+| `agent.hello` | read | `platform: "web"`, `bridge: "regia-web-bridge/1"`, `origin`, `frame`, `methods` (only those this page answers) |
+| `agent.schema` | read | Schemas of the methods this page answers |
+| `play.pause`, `play.resume` | play | |
+| `play.step` | play | While paused, exactly `frames` game frames (1..=10000); answers on the frame it finishes. A step sent while another is pending runs after it. A cancelled step stops the game at once (the host's step budget drops to what the steps still pending need) |
+| `play.inject_input` | play | Synthetic: the result has `trusted: false, user_activation: false` |
+| `play.wait_until` | read | Checked every page frame. `timeout_frames` (page frames, 1..=10000) alone is a deterministic budget with no page-clock limit; `timeout_ms` (page clock, at most 120000) adds one; with neither the budget is 10000 ms. Out of budget it answers the native result `{ satisfied: false, frame, waited_frames, waited_ms, last_error, detail }`, not an error |
+| `play.expect` | read | |
+| `seeing.screenshot` | read | Targets `window` (the game view at canvas size), `offscreen`, `camera`; rendered into an explicit capture render target and read back (`capture: "render_target"`), never the presented canvas |
+| `web.capabilities` | read | Backend (`webgpu`/`webgl2`), tier, disabled passes and why, `cross_origin_isolated`, shared memory, worker mode, audio state, input locks, storage backend, transports, unavailable features with their codes, `dev_bridge: true` |
+| `web.package_status` | read | Package id, version, manifest content hash, verified files/bytes, cache state (`cold`, `warm`, `refetched`, `disabled`), integrity failures |
+| `web.storage_status` | read | Save backend (`opfs`, `indexed_db`, `memory_only`), committed slots (name, generation, size; never contents), pending writes, quota and usage estimate (`null` when the browser does not say), persistence, last storage error |
+| `web.lifecycle_status` | read | Visibility, suspend reason (`hidden`, `frozen`, `context_lost`, `game`), frames, fixed steps, context losses, audio state, `user_activation` (the browser's `hasBeenActive`; bridge input never sets it. Safari under safaridriver sets it by itself once an agent call has waited several frames, so there `true` does not prove a user gesture) |
+| `web.network_status` | read | Transport (`web_transport`, `web_socket`), state, endpoint origin only, round trip, queue depth, byte counters, last transport error |
+
+A `web.*` method exists only when the page's host reports that status: if the game has no network
+subsystem, `web.network_status` is not in `agent.hello`'s `methods` and answers `method_not_found`.
+No answer carries the bridge token, a URL query or a credential: the adapter replaces the token with
+`<redacted>` anywhere in an answer or error, and when the page's `window.regiaAgent.call` throws (a
+page script may have replaced it) the error is `web_devtools_failed` with a fixed message, never the
+exception's text. A WebDriver error on a call (`javascript error`, `unexpected alert open`, ...) keeps
+only its W3C name in `data.webdriver_error`; the driver's message, which repeats page text, is
+withheld.
+
+Every other method (`scene.*`, `editor.*`, `plugin.*`, `review.*`, ...) is refused before it leaves
+the native side (`web_bridge_denied`, reason `method_not_bridged`).
+
+### Request ids, deadlines and cancellation
+
+The response `id` is always your request's `id`: the bridge wraps the request unchanged and numbers
+its own calls separately. The adapter's deadline for a call is `params.timeout_ms` plus 5 s when you
+send it (for `play.wait_until`, `timeout_ms` counts up to 120000, where its page-clock budget ends;
+for `play.step` it is only your deadline, up to 24 h). Without it, a frame budget (`play.step`
+`frames`, `play.wait_until` `timeout_frames`) gets as long as that many frames take at 30 Hz plus 5 s
+(at least 30 s; 10000 frames get 338 s), and anything else 30 s.
+
+Through the agent endpoint (`regia agent web-bridge`, `regia agent call`, `regia mcp --attach`) the
+connection answers `F0006` once your request's own deadline passes: `params.timeout_ms` plus 5 s, or
+30 s without it, counted from when the request arrived (time spent queued behind another call
+counts). The adapter therefore stops waiting 2 s before that, so the cancel reaches the page while
+you still wait. A step or wait longer than 28 s needs a `timeout_ms` that covers it: `play.step`
+`frames: 10000` on a 60 Hz page takes about 167 s, so send `timeout_ms: 180000` or more. A request
+with less than 2 s left is answered `web_request_cancelled` without being sent to the page.
+
+Past the deadline the adapter sends a cancel frame: the page drops the call (a step stops counting,
+and steps queued behind it no longer wait for its frames; a wait stops checking) and you get
+`web_request_cancelled` with `data.seq`. A devtools failure after the page took a call (a dropped
+socket, a driver error) also sends the cancel frame before it answers `web_devtools_failed`. A page
+whose tab is hidden runs few or no frames, so steps and waits answer late; check
+`web.lifecycle_status`.
+
+Your deadline covers the whole call: the page-URL check made before every call, the wait for the
+page, and the cancel frame. The adapter keeps a quarter of the time left (at most 5 s) for the
+cancel, and the call frame carries a lease of the same total, counted from the page's first frame
+after the call arrives: if the cancel cannot reach the page (the devtools link died), the page drops
+the call itself once the lease runs out on its own clock, with the same effect as the cancel. A
+`play.wait_until` whose budget (`timeout_ms`, or `timeout_frames` at 60 Hz) ends before your
+deadline is not cut short for the cancel: the reserve comes out of the time past its budget, so
+`play.wait_until` with `timeout_ms: 20000` through the agent endpoint answers `satisfied: false`
+after 20 s. The cancel is tried twice. If both attempts fail while time is left, the error carries
+`data.bridge_lost: true`, the bridge is lost, and `regia agent web-bridge` stops its endpoint and
+exits with an error; attach again to go on. Running out of time for the cancel does not lose the
+bridge: the call's lease ends it in the page.
+
+### Trusted input
+
+Bridge input is synthetic. It can move the game, but browsers do not count it as a user activation,
+so it cannot unlock audio (`web_audio_locked`), pointer lock or permission prompts, and
+`play.inject_input` says so (`trusted: false`). A browser test that needs a real activation calls the
+transport's `trusted_click(x, y)` (CDP `Input.dispatchMouseEvent`, WebDriver pointer actions)
+directly and records it as a trusted devtools action. No agent method reaches it.
+
+### Shipping packages
+
+A shipping package contains no facade, token or bridge loader. The facade's JavaScript export is the
+crate feature `facade-js`, which no default enables. A packager can call
+`regia_web_bridge::audit::audit_package(PackageProfile::Shipping, files)` to enforce this contract:
+any wasm export starting `regia_web_bridge_`, or the strings `regia-web-bridge/1`, `regiaAgent` or
+`regia_bridge_token` in a module's data or in the loader, page or manifest, fails the package.
+A development package is declared explicitly (`PackageProfile::Development`). The current web packager
+does not yet call this bridge audit; the bridge tests exercise it directly.
+
+### Errors
+
+Errors use the agent protocol's shape: `{ code, message, data: { code, hint, ... } }`.
+
+| `data.code` | When |
+|---|---|
+| `web_bridge_denied` | The bridge refused the call; `data.reason` says why (below) |
+| `web_unsupported` | The feature or screenshot target is not available in this browser or build; a bridge envelope of another version |
+| `web_headers_missing` | The page lacks the cross-origin isolation headers a feature needs |
+| `web_worker_failed` | A worker failed to start or died |
+| `web_asset_integrity` | A fetched asset failed its integrity check |
+| `web_audio_locked` | Audio still waits for a real user activation |
+| `web_storage_quota` | Browser storage refused a write for quota |
+| `web_transport_unavailable` | No WebTransport or WebSocket is available |
+| `web_lockstep_unverified` | Lockstep was asked for but the browser/native arithmetic profile is unproven |
+| `web_request_cancelled` | The call outlived its deadline (or the bridge closed) and the page dropped it |
+| `web_devtools_failed` | The devtools transport failed, the page threw, or the page has no facade (a shipping package) |
+| `web_capture_failed` | The screenshot readback failed (lost context, security error) |
+| `rate_limited` | 64 calls are already pending in the page; wait for some to answer |
+| `method_not_found` | The page does not answer that method (a `web.*` status it does not report) |
+| `F0002` | Bad parameters, or `play.step` on a running game |
+
+`web_bridge_denied` reasons:
+
+| `data.reason` | When |
+|---|---|
+| `token_missing` | The call carried no token |
+| `token_mismatch` | The token is not this run's |
+| `not_authorized` | The facade was never authorized |
+| `token_already_set` | The page is bound to another run (reload it) |
+| `origin_not_allowed` | The page's origin is not on the allowlist, it navigated away, or the call was stamped for another origin |
+| `frame_mismatch` | The facade is in another frame than the one selected. A refused attach binds nothing: attach again with the right frame, no reload needed |
+| `target_not_found` | No or several pages/frames match the selector |
+| `not_loopback` | A devtools/WebDriver endpoint or listener is not on a loopback address |
+| `permission` | The bridge lacks the method's permission (`data.permission`) |
+| `method_not_bridged` | The method is not reachable through the bridge |
+
+### Testing a browser game host
+
+`regia_web_bridge::devtools::in_process::InProcessTransport` runs the facade in the test process
+with a fixed 60 Hz page clock: implement `SteppedHost::run_frame` on your host and drive it through
+`WebBridge` exactly as a browser run would, with no sleeps. It proves the logic, not a browser:
+real-browser checks build with the `browser-tests` feature and fail (never skip) when their browser
+or devtools endpoint is missing.

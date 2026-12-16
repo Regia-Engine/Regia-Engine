@@ -27,13 +27,34 @@ use crate::project_settings::ProjectSettingsState;
 
 /// The platform targets a project can ship to (`[platforms.<os>]`). macOS is testing-only
 /// (ADR-009, ADR-264).
-pub const PLATFORM_TARGETS: &[&str] = &["linux", "windows", "android", "macos"];
+pub const PLATFORM_TARGETS: &[&str] = &["linux", "windows", "android", "macos"]; // l10n: verbatim
 
 /// The quality presets a target can use, by `Regia.toml` name: the preset rows, then the
 /// quality-ladder tiers with no row of their own (`VeryLow`, `Medium`; ADR-8844).
 #[must_use]
 pub fn render_profile_names() -> Vec<&'static str> {
     ProfileName::names()
+}
+
+/// The platform targets the manifest `table` has a `[platforms.<os>]` table for, in
+/// [`PLATFORM_TARGETS`] order, then any others.
+#[must_use]
+pub fn platform_targets_in(table: &toml::Table) -> Vec<String> {
+    let Some(platforms) = table.get("platforms").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = PLATFORM_TARGETS
+        .iter()
+        .filter(|os| platforms.contains_key(**os))
+        .map(|os| (*os).to_owned())
+        .collect();
+    out.extend(
+        platforms
+            .keys()
+            .filter(|k| !PLATFORM_TARGETS.contains(&k.as_str()))
+            .cloned(),
+    );
+    out
 }
 
 /// The most level files the default-level picker lists.
@@ -55,25 +76,7 @@ impl ProjectSettingsState {
     /// [`PLATFORM_TARGETS`] order, then any others.
     #[must_use]
     pub fn platform_targets(&self) -> Vec<String> {
-        let Some(platforms) = self
-            .manifest()
-            .and_then(|t| t.get("platforms"))
-            .and_then(toml::Value::as_table)
-        else {
-            return Vec::new();
-        };
-        let mut out: Vec<String> = PLATFORM_TARGETS
-            .iter()
-            .filter(|os| platforms.contains_key(**os))
-            .map(|os| (*os).to_owned())
-            .collect();
-        out.extend(
-            platforms
-                .keys()
-                .filter(|k| !PLATFORM_TARGETS.contains(&k.as_str()))
-                .cloned(),
-        );
-        out
+        self.manifest().map(platform_targets_in).unwrap_or_default()
     }
 
     /// Adds (an empty `[platforms.<os>]` table) or removes a platform target. Removing drops the

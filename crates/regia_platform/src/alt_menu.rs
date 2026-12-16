@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/window_backend.rs,
-// commit d6ed37677, regia-absorb-1), ADR-8012; adapted under ADR-8156.
 //! Bare-Alt menu activation suppression for menu-free Windows hosts (ADR-8156).
-//! Adapted from DO27 winplat.rs:340-367 and window_backend.rs:22-32,188-203,
-//! d6ed37677 (regia-absorb-1), owner-authorized P-08 copy-and-adapt, class P3.
 
 /// Whether a native Windows message would activate the menu on a bare Alt tap.
 /// Keyboard events, Alt+Space, Alt+F4, minimize/maximize and all other messages pass.

@@ -162,7 +162,7 @@ pub const RELAY_ALLOCATE_REQUEST_BYTES: usize = 128;
 pub const RELAY_REFRESH_REQUEST_BYTES: usize = 64;
 /// Allocations the relay holds at most (its port pool), by default.
 pub const RELAY_MAX_ALLOCATIONS: usize = 4096;
-/// Relayed clients one host may have at once, by default (DO27: 16 per player host, 32 and
+/// Relayed clients one host may have at once, by default (a partner game: 16 per player host, 32 and
 /// later 40 per community dedicated server).
 pub const RELAY_MAX_CLIENTS_PER_HOST: u32 = 40;
 /// Allocations one source IP (or IPv6 /64) may hold, by default.

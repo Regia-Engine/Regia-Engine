@@ -11,7 +11,8 @@ Enter/Space selects a pass. The panel uses the editor's appearance scale and the
 
 A pass that records its draws (`shadows`, `depth_prepass`, `visbuffer_resolve`,
 `subsurface_draws`, `forward` and `oit_accum`) lists them below its counters. Tab reaches
-**Previous draw**, **Next draw** and the draw list; Up/Down moves through draws and
+**Previous draw**, **Next draw**, the draw list and, when the selected draw's pass can replay
+it, the partial image and **Replay this draw**. Up/Down moves through draws and
 Enter/Space selects one. Selecting a draw, from the list or with the step buttons, shows its
 record (including its stable identity and intermediate target attachments) and selects its
 entity in the Outliner.
@@ -51,6 +52,10 @@ entity in the Outliner.
 
 ```json
 {"method":"editor.frame_capture","params":{"action":"start","passes":["depth_prepass","forward"],"budget_bytes":8388608}}
+```
+
+```json
+{"method":"editor.frame_capture","params":{"action":"start","replay":"0000000000000001"}}
 ```
 
 ```json
@@ -198,11 +203,18 @@ cubes) are draws whose objects name no entity.
 ## Single-draw replay
 
 A pass that implements replay can produce the partial image of one draw: its target as it was
-right after that draw, with only the pass's draws up to and including that one (ADR-12474).
-Replay is per pass; today `depth_prepass` implements it, for its phase-1 draws on a
-single-sample, single-layer frame (direct and instanced draws, after the XR eye mask). The image is the
-prepass depth target, `resource: "depth"`, `encoding: "depth_ramp"` (near is dark, the cleared
-far plane is white), at the target's size.
+right after that draw, with only the pass's draws up to and including that one (ADR-12474,
+ADR-14117). Replay is per pass. `depth_prepass` implements it for its phase-1 draws on a
+single-sample, single-layer frame (direct and instanced draws, after the XR eye mask). That
+image is the prepass depth target, `resource: "depth"`, `encoding: "depth_ramp"` (near is dark,
+the cleared far plane is white), at the target's size. `forward` implements it for its opaque
+draws on the same kind of frame (direct and instanced). That image is the color target the
+draw names: `resource: "hdr_color"`, `encoding: "linear_clamp"` on a linear HDR frame, otherwise
+`resource: "output"`, `encoding: "display"`. The replay clears that color to the frame's configured forward clear
+and depth to 1, then draws the opaque draws up to and including the requested one. Glass,
+translucent, and every other forward bucket stay unsupported. HDR partial previews use the
+same exposure/pre-exposure conversion as pass-boundary previews. Resume releases the cached
+partial preview texture (ADR-15395).
 
 1. Capture once and pick a draw's `identity` from `state.draws`.
 2. Capture again with `editor.frame_capture { action: "start", replay: "<identity>" }` and
@@ -210,7 +222,9 @@ far plane is white), at the target's size.
    extra render pass into a capture-owned scratch target: it clears it, replays the pass's
    logged encoder calls up to and including that draw, and copies the scratch to staging. The
    live targets, the other passes and the pass copies are unchanged. The copy counts against
-   `budget_bytes`.
+   `budget_bytes`. For a play-window capture, include `source: "play_window"` again; the panel
+   button preserves the captured source. If that window has closed, the kept capture remains
+   available and no viewport capture is requested.
 3. `state.replay` holds `identity`, `draw` (the draw's index in this capture, or null),
    `unavailable` (null or a code) and `width`/`height`. `editor.frame_draw` on that draw returns
    `partial_image` (`pass`, `resource`, `frame`, `width`, `height`, `format`, `encoding`,
@@ -224,13 +238,17 @@ when the scene is unchanged. Every other draw's `partial_image` is null and
 |---|---|
 | `draw_replay_not_requested` | The draw's pass replays, but this capture replayed another draw or none. Capture again with `replay` set to its identity. |
 | `draw_replay_not_found` | (`state.replay.unavailable`) No draw of this capture has the requested identity. |
-| `draw_replay_unsupported` | The draw's pass has no replay on this frame. This is pass-specific: `shadows`, `visbuffer_resolve`, `subsurface_draws`, `forward` and `oit_accum` do not replay, nor do `depth_prepass` phase-2 draws or any `depth_prepass` draw on a multisampled frame. |
+| `draw_replay_unsupported` | The draw's pass has no replay on this frame. This is pass-specific: `shadows`, `visbuffer_resolve`, `subsurface_draws`, forward glass and translucent draws, and `oit_accum` do not replay, nor do `depth_prepass` phase-2 draws, multisampled frames or layered targets. Forward opaque draws on a single-sample single-layer frame do replay. |
 | `capture_budget` | (`state.replay.unavailable`) The replay copy did not fit in `budget_bytes`. |
 
 `limitations` lists `draw_replay_pass_specific` for a capture with draw records. Without a
 `replay` request no replay pass, scratch target or copy is made; the passes that replay keep
-their logged calls only on the frame a capture records. The panel shows draw records; the
-partial image is read through `editor.frame_draw`.
+their logged calls only on the frame a capture records. When the selected draw can be replayed
+and this capture did not replay it, the panel explains that and shows **Replay this draw**.
+That button calls `editor.frame_capture` `start` with `replay` set to the draw's identity. It
+is view state: it does not push an undo command. When the capture already holds the partial
+image, the panel shows it (accessible name "Partial image of this draw") above the same button.
+`editor.frame_draw` still returns `partial_image` with `png_base64`.
 
 Records are made only on the main-view frame a capture copies. Every other frame opens the
 renderer's draw log off: one flag test per draw loop, no record and no allocation
@@ -283,7 +301,8 @@ are still removed. No stale frame is reported as a successful capture.
 ## Verification
 
 `regia_editor --lib frame_debugger` covers keyboard activation at three UI scales (the
-pass list, and the draw list with Next draw), closed-panel work counts, pending/resume
+pass list, and the draw list with Next draw), Replay this draw and the partial image at
+1.5 scale, closed-panel work counts, pending/resume
 state, draws listed under their pass with their entities, draw selection and stepping
 selecting the entity, and error contracts. `regia_render --lib frame_stats` captures three
 meshes and checks three opaque draw records with their object, mesh and material keys, and

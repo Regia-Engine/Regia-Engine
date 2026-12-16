@@ -23,8 +23,6 @@ use core::arch::aarch64::{
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vceqq_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
-    vceqq_s32,
-    // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vcgtq_f32,
     // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
     vcltq_f32,
@@ -86,7 +84,11 @@ use core::arch::aarch64::{
     vzip2q_f32,
 };
 
-use super::{BodyStateW, QuatW, SimdWide, Vec3W};
+#[cfg(test)]
+// det-scan: allow(simd_type): test-only lane-mask primitive
+use core::arch::aarch64::vceqq_s32;
+
+use super::{BodyStateW, BodyVelW, QuatW, SimdWide, Vec3W};
 use crate::solver::sync_buf::SyncSlice;
 use crate::solver::{BODY_STATE_DYNAMIC, BodyState};
 
@@ -146,6 +148,18 @@ fn load_body_f32_ptr(states: SyncSlice<'_, BodyState>, index: i32) -> *const f32
 impl SimdWide for NeonW4 {
     const LANES: usize = 4;
     type Float = NeonFloat;
+    type Indices = [i32; 4];
+    type Lanes = [f32; 4];
+
+    #[inline(always)]
+    fn zero_indices() -> Self::Indices {
+        [0; 4]
+    }
+
+    #[inline(always)]
+    fn splat_lanes(value: f32) -> Self::Lanes {
+        [value; 4]
+    }
 
     #[inline(always)]
     fn zero() -> Self::Float {
@@ -254,11 +268,12 @@ impl SimdWide for NeonW4 {
     fn and(a: Self::Float, b: Self::Float) -> Self::Float {
         // SAFETY: NEON is guaranteed on aarch64.
         unsafe {
-            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
-            NeonFloat(vreinterpretq_f32_u32(vandq_u32(
-                vreinterpretq_u32_f32(a.0),
-                vreinterpretq_u32_f32(b.0),
-            )))
+            // det-scan: allow(simd_type): reinterpret the four mask lanes without changing any bits
+            let lhs = vreinterpretq_u32_f32(a.0);
+            // det-scan: allow(simd_type): reinterpret the four mask lanes without changing any bits
+            let rhs = vreinterpretq_u32_f32(b.0);
+            // det-scan: allow(simd_type): intersect all-ones/zero comparison masks with integer AND
+            NeonFloat(vreinterpretq_f32_u32(vandq_u32(lhs, rhs)))
         }
     }
 
@@ -266,14 +281,16 @@ impl SimdWide for NeonW4 {
     fn or(a: Self::Float, b: Self::Float) -> Self::Float {
         // SAFETY: NEON is guaranteed on aarch64.
         unsafe {
-            // det-scan: allow(simd_type): Fast-mode NEON wide backend, bit-identical to ScalarW4
-            NeonFloat(vreinterpretq_f32_u32(vorrq_u32(
-                vreinterpretq_u32_f32(a.0),
-                vreinterpretq_u32_f32(b.0),
-            )))
+            // det-scan: allow(simd_type): reinterpret the four mask lanes without changing any bits
+            let lhs = vreinterpretq_u32_f32(a.0);
+            // det-scan: allow(simd_type): reinterpret the four mask lanes without changing any bits
+            let rhs = vreinterpretq_u32_f32(b.0);
+            // det-scan: allow(simd_type): combine all-ones/zero comparison masks with integer OR
+            NeonFloat(vreinterpretq_f32_u32(vorrq_u32(lhs, rhs)))
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float {
         debug_assert!(index_a.len() >= 4 && index_b.len() >= 4);
@@ -368,7 +385,7 @@ impl SimdWide for NeonW4 {
     }
 
     #[inline(always)]
-    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32]) -> BodyStateW<Self> {
+    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyStateW<Self> {
         let p0 = load_body_f32_ptr(states, indices[0]);
         let p1 = load_body_f32_ptr(states, indices[1]);
         let p2 = load_body_f32_ptr(states, indices[2]);
@@ -416,8 +433,10 @@ impl SimdWide for NeonW4 {
                 NeonFloat(vld1q_f32(p3.add(12))),
             );
             BodyStateW {
-                v: Vec3W { x: vx, y: vy, z: vz },
-                w: Vec3W { x: wx, y: wy, z: wz },
+                vel: BodyVelW {
+                    v: Vec3W { x: vx, y: vy, z: vz },
+                    w: Vec3W { x: wx, y: wy, z: wz },
+                },
                 dp: Vec3W {
                     x: dpx,
                     y: dpy,
@@ -436,10 +455,45 @@ impl SimdWide for NeonW4 {
     }
 
     #[inline(always)]
-    fn scatter_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32], body: &BodyStateW<Self>) {
+    fn gather_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyVelW<Self> {
+        let p0 = load_body_f32_ptr(states, indices[0]);
+        let p1 = load_body_f32_ptr(states, indices[1]);
+        let p2 = load_body_f32_ptr(states, indices[2]);
+        let p3 = load_body_f32_ptr(states, indices[3]);
+        // SAFETY: `BodyState` is `#[repr(C, align(64))]` with `v` at offset 0 and `w` at offset 4.
+        unsafe {
+            let (vx, vy, vz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p0)),
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p1)),
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p2)),
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p3)),
+            );
+            let (wx, wy, wz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p0.add(4))),
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p1.add(4))),
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p2.add(4))),
+                // det-scan: allow(simd_type): Fast-mode NEON velocity gather, bit-identical to ScalarW4
+                NeonFloat(vld1q_f32(p3.add(4))),
+            );
+            BodyVelW {
+                v: Vec3W { x: vx, y: vy, z: vz },
+                w: Vec3W { x: wx, y: wy, z: wz },
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn scatter_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices, vel: &BodyVelW<Self>) {
         let zero = Self::zero();
-        let (v0, v1, v2, v3) = transpose4(body.v.x, body.v.y, body.v.z, zero);
-        let (w0, w1, w2, w3) = transpose4(body.w.x, body.w.y, body.w.z, zero);
+        let (v0, v1, v2, v3) = transpose4(vel.v.x, vel.v.y, vel.v.z, zero);
+        let (w0, w1, w2, w3) = transpose4(vel.w.x, vel.w.y, vel.w.z, zero);
         let vs = [v0, v1, v2, v3];
         let ws = [w0, w1, w2, w3];
         for lane in 0..4 {

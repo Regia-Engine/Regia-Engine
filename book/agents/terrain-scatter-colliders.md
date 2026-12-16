@@ -141,8 +141,9 @@ plain `f32` arithmetic and `sqrt` only.
 ## `terrain.scatter_colliders`
 
 Read-only, heavy. Reads a `.scatter.ron` under the project root and places it over the world's
-`Terrain` map. It uses the terrain's holes and layer stack, and no density maps. Then it bakes
-the colliders.
+`Terrain` map. It uses the terrain's holes and layer stack, and no density maps. It adds the
+instances painted by hand on that terrain (`terrain.scatter_stroke`, the terrain's
+`TerrainScatterPaint`) as `bake_scenery_colliders_with_painted` does. Then it bakes the colliders.
 
 ```json
 { "path": "maps/arena.scatter.ron", "anchor": [0.0, 0.0],
@@ -162,6 +163,7 @@ the colliders.
 | `radius_per_scale` | number | 0 to 100, default 0.4 |
 | `clip_half_extent` | `[hx, hz]` | Not negative |
 | `mirror_x` | boolean | Default false |
+| `painted` | boolean | Default true: bake the terrain's painted instances with the seeded ones. `false` bakes the seeded set alone |
 | `limit` | integer | Colliders listed, 0 to 4096 (default 64) |
 
 The result:
@@ -169,7 +171,7 @@ The result:
 ```json
 → { "path": "maps/arena.scatter.ron", "entity": 4294967296, "origin": "world",
   "origin_source": "params", "anchor": [0.0, 0.0], "aligned": [32, 32], "altitude_range": null, "threshold_m": 0.7,
-  "count": 41, "digest": "0x3f0c9d1e8a2b4c55",
+  "painted": 0, "count": 41, "digest": "0x3f0c9d1e8a2b4c55",
   "colliders": [[-30512, 4120, 512, 401]], "truncated": true }
 ```
 
@@ -178,6 +180,8 @@ The result:
 - `anchor` is the world anchor used (from the param or the set), or null for `map_edge`.
 - `aligned` is the anchor's sample `[col, row]` in this terrain, or null. Null means rocks
   are not bit-stable across map sizes.
+- `painted` is the number of painted instances of the set's classes the bake took (0 with
+  `painted: false` or nothing painted). Only those that rise above `threshold_m` become colliders.
 - `colliders` are `[x_mm, z_mm, y_mm, r_mm]`, sorted. `limit` shortens only this list.
 - `count` and `digest` cover all colliders. The digest is FNV-1a 64 over the four `i64` values
   of each collider, little-endian.

@@ -27,7 +27,7 @@ use crate::viewport_agent::Handler;
 
 const HINT: &str = "see book/agents/audio-mixer.md";
 
-mod chain;
+pub(crate) mod chain;
 pub use chain::{
     ChainOp, LayoutEdit, LayoutState, MAX_BLEND_SECS, MAX_CHAIN, MAX_SNAPSHOTS, SEND_MIN_DB, SnapshotOp,
     edit_chain, edit_send, edit_send_tap, edit_snapshot, effect_param_range, effect_params, save_layout,
@@ -282,6 +282,60 @@ impl AudioMixerPanel {
         layout.version = regia_audio::AUDIO_BUSES_FORMAT_VERSION;
         layout
     }
+
+    /// Fingerprint of the routing the DSP canvas projects.
+    ///
+    /// Meter readings are left out. They change every frame and are written onto a cached graph.
+    #[must_use]
+    pub(crate) fn canvas_routing_hash(&self) -> u64 {
+        let mut hash = 0xcbf29ce484222325u64;
+        for bus in &self.buses {
+            fnv_feed(&mut hash, bus.name.as_bytes());
+            fnv_feed(&mut hash, bus.parent.as_deref().unwrap_or("").as_bytes());
+            fnv_feed(&mut hash, &bus.volume_db.to_le_bytes());
+            fnv_feed(&mut hash, &[u8::from(bus.muted)]);
+            for (slot, effect) in bus.effects.iter().enumerate() {
+                fnv_feed_effect(&mut hash, slot, effect);
+            }
+            for send in &bus.sends {
+                fnv_feed(&mut hash, send.bus.as_bytes());
+                fnv_feed(&mut hash, &send.volume_db.to_le_bytes());
+                let tap = match send.tap {
+                    regia_audio::SendTap::PostFader => 0u8,
+                    regia_audio::SendTap::PreFader => 1,
+                };
+                fnv_feed(&mut hash, &[tap]);
+            }
+        }
+        for bus in &self.layout.send_buses {
+            fnv_feed(&mut hash, bus.name.as_bytes());
+            for (slot, effect) in bus.effects.iter().enumerate() {
+                fnv_feed_effect(&mut hash, slot, effect);
+            }
+        }
+        hash
+    }
+
+    /// Whether the loaded routing should replace the default bus tree on the canvas.
+    #[must_use]
+    pub(crate) fn has_canvas_routing(&self) -> bool {
+        !self.buses.is_empty() || !self.layout.send_buses.is_empty()
+    }
+}
+
+fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
+fn fnv_feed_effect(hash: &mut u64, slot: usize, effect: &BusEffect) {
+    fnv_feed(hash, &slot.to_le_bytes());
+    fnv_feed(hash, effect.kind().as_bytes());
+    fnv_feed(hash, &[u8::from(effect.is_bypassed())]);
 }
 
 /// Builds the model from a layout.
@@ -303,7 +357,7 @@ fn model_of(layout: &BusLayout) -> Vec<MixerBus> {
 
 /// The layout the project authored (`config/audio.ron`, migrated to the current `audio-buses`
 /// version), else the default tree; the error says why a file present was not used.
-fn project_layout(world: &World) -> (BusLayout, Option<String>) {
+pub(crate) fn project_layout(world: &World) -> (BusLayout, Option<String>) {
     let Some(text) = crate::mesh_source::project_root(world)
         .and_then(|root| std::fs::read_to_string(root.join(crate::creators::AUDIO_CONFIG_PATH)).ok())
     else {
@@ -558,7 +612,7 @@ fn level_slider(
         egui::DragValue::new(db)
             .range(range)
             .speed(0.1)
-            .suffix(" dB")
+            .suffix(" dB") // l10n: verbatim
             .fixed_decimals(1),
     );
     let typed = crate::a11y_audit::named_drag_value(
@@ -575,7 +629,7 @@ fn level_slider(
 /// A meter or fader level as people read it: `−∞ dB` at the floor (ADR-8586).
 fn db_text(db: f32) -> String {
     if db <= METER_FLOOR_DB {
-        "−∞ dB".to_owned()
+        "−∞ dB".to_owned() // l10n: verbatim
     } else {
         format!("{db:.1} dB")
     }
@@ -627,10 +681,11 @@ fn program_rows(ui: &mut egui::Ui, program: &regia_audio::ProgramLoudness) -> bo
     });
     let floor = |x: f32| if x.is_finite() { x } else { METER_FLOOR_DB };
     ui.indent("audio-mixer-program", |ui| {
-        meter_bar(ui, "M", floor(program.momentary_lufs));
-        meter_bar(ui, "S", floor(program.short_term_lufs));
-        meter_bar(ui, "I", floor(program.integrated_lufs));
-        meter_bar(ui, "TP", floor(program.true_peak_db));
+        // The EBU R 128 meter symbols: momentary, short-term, integrated loudness and true peak.
+        meter_bar(ui, "M", floor(program.momentary_lufs)); // l10n: verbatim
+        meter_bar(ui, "S", floor(program.short_term_lufs)); // l10n: verbatim
+        meter_bar(ui, "I", floor(program.integrated_lufs)); // l10n: verbatim
+        meter_bar(ui, "TP", floor(program.true_peak_db)); // l10n: verbatim
         ui.label(
             egui::RichText::new(tr!(
                 "ed-audio-mixer-panel-lra-lu",

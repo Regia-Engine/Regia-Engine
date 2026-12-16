@@ -602,6 +602,7 @@ impl Words<'_> {
             time,
             finished: flags & 1 != 0,
             started: flags & 2 != 0,
+            window_slot: 0,
         })
     }
 
@@ -1144,6 +1145,7 @@ mod tests {
             time: 0.3,
             finished: false,
             started: true,
+            window_slot: 0,
         };
         let source = AnimatorSource::Graph {
             graph: Arc::new(graph),

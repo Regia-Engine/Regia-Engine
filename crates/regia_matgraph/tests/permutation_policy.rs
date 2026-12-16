@@ -422,10 +422,10 @@ fn nested_function(level: usize, depth: usize, fan: usize, distinct: bool) -> Ma
     MaterialFunction {
         format_version: MATFUNC_FORMAT_VERSION,
         name: format!("f{level}"),
-        inputs: vec![FunctionInput {
-            name: "x".into(),
-            ty: ValueType::Vec3,
-        }],
+        category: String::new(),
+        description: String::new(),
+        expose_to_library: false,
+        inputs: vec![FunctionInput::new("x", ValueType::Vec3)],
         nodes,
         outputs: BTreeMap::from([("out".to_string(), out)]),
     }

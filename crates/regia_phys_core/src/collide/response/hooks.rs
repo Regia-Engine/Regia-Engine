@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::collide::CollideBody;
 use crate::collide::pair::PairContact;
 use crate::collide::pool::Geom;
@@ -18,7 +20,7 @@ use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 use super::solver::{ContactQuery, DirectionFlags, PairResponse, StepParams, planar_direction};
 
 /// A body's collision layers: the layers it is in and the layers it meets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BodyLayers {
     /// Layers the body belongs to (one bit each).
     pub member: u32,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `world.pick` (DO27 ask 12): the render-side ray over terrain and mesh layers
+//! `world.pick` (partner ask 12): the render-side ray over terrain and mesh layers
 //! ([`regia_pick::world_pick`]), reporting the hit entity, its `MapLayer`, the point, the
 //! normal and the distance. `book/agents/world-pick.md` is the guide.
 

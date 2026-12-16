@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT-0
-//! DO27's hero assets through the shipped-game path: `regia cook` a temporary project holding a
-//! copy of one hero asset directory from `REGIA_DO27_CONTENT` (never the repo), mount its pak
+//! A partner game's hero assets through the shipped-game path: `regia cook` a temporary project holding a
+//! copy of one hero asset directory from `REGIA_PARTNER_CONTENT` (never the repo), mount its pak
 //! with no source present, and render the cooked model beside the direct glTF path.
 //!
 //! `cooked_runtime --asset hero/buildings/silo [--asset ...] [--out DIR] [--size WxH]`
@@ -78,7 +78,7 @@ fn run_asset(content: &Path, rel: &str, out: &Path, size: (u32, u32)) -> Result<
     })?;
     std::fs::write(
         project.join("Regia.toml"),
-        "[project]\nname = \"do27-hero\"\nid = \"do27-hero\"\nversion = \"0.1.0\"\nengine = \"0.1\"\n",
+        "[project]\nname = \"partner-hero\"\nid = \"partner-hero\"\nversion = \"0.1.0\"\nengine = \"0.1\"\n",
     )
     .map_err(|source| LookdevError::Io {
         path: project.display().to_string(),
@@ -177,8 +177,8 @@ fn main() -> std::process::ExitCode {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let Some(content) = lookdev::do27::content_dir() else {
-        eprintln!("REGIA_DO27_CONTENT is not set");
+    let Some(content) = lookdev::partner::content_dir() else {
+        eprintln!("REGIA_PARTNER_CONTENT is not set");
         return std::process::ExitCode::FAILURE;
     };
     let out = PathBuf::from(value("--out").unwrap_or_else(|| "cooked-runtime-out".into()));

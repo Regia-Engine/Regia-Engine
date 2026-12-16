@@ -75,13 +75,16 @@ outliner shows the kind on the instance and on its root.
 
 ## In the outliner
 
-Each row shows an icon before the name:
+Each row shows a vector icon from the [editor icon set](../agents/editor-icon-set.md) before the name, scaled with
+the UI scale and adjusted for light themes and `appearance.icon_saturation` so icons and kind colors stay readable:
 
-- a kinded entity: its kind's icon in its color; hover for the kind's name and description;
+- a kinded entity: its kind's icon in its color (darkened on light themes when needed for 3:1 contrast); hover for
+  the kind's name and description;
 - an entity without a kind: an icon for what its components make it (sun, point light, camera, decal, sound,
-  character, vehicle, trigger, body, mesh, collider, terrain, probe, spline, volume, UI); a group node has none;
-- an entity without a kind that does two jobs (a light that is also a trigger): an orange `?`. Split it: put the
-  second job on a child entity, or give it a kind.
+  character, vehicle, trigger, body, mesh, collider, terrain, probe, spline, volume, UI) in its domain color
+  family; a group node has none;
+- an entity without a kind that does two jobs (a light that is also a trigger): a warning `?` marker in the
+  theme's warning color. Split it: put the second job on a child entity, or give it a kind.
 
 Search with `kind:Crate`, `kind:none` or `kind:?` (alone or before a name). **Group by category** lists the rows
 under one section per kind category, then `Uncategorized`, then `No kind`.

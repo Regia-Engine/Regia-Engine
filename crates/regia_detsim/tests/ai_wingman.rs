@@ -1,20 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/wingman.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-674, plan row S-13, ADR-8554). Every DO27 test keeps its scenario, numbers and assertions;
-// named changes:
-// - the unit view is S-12's `AiUnitView` (`AiUnitView::new` plus the fields DO27's helper set): the hull and weapon
-//   stems are dropped, a structure is `is_unit: false` with its Re-up role (DO27's repair building is
-//   `ReupRole::Repair`), and DO27's cannon table entry is inlined (direct, 120 m/s, 0-150 m);
-// - the hover view and the hover step use the neutral names of ADR-8012 A-8, and DO27's default hover parameters (a
-//   baseline-game hull, P4) are the engine-authored default hull (`HoverParams::default()`, ADR-8164);
-// - line of sight is an S-10 `LineOfSight` (`OpenField` in place of DO27's `None` terrain);
-// - std float methods (`sqrt`, `sin`, `cos`, `max`, `min`) go through `regia_detsim::math` and `regia_detsim::float`
-//   (the lockstep clippy config lints tests);
-// - `step_real_motor` takes the hover parameters, board and team cache as one `Rig` (clippy's argument limit), the
-//   two inline board entries are one `known` helper, and the debug print behind DO27's environment switch is dropped;
-// - DO27's game identifiers (hull and building names) are dropped, and `unwrap()` is `expect()` (the crate's clippy
-//   config denies `unwrap` in tests too).
-// Not in DO27: `wingman_bits_match_the_pinned_hashes` (the cross-arch pins).
 
 //! Wingman acceptance (plan row S-13): a headless, deterministic scenario suite for the public wingman API, the three
 //! acceptance gates as plain Rust tests (no game, no GPU, no netcode):
@@ -50,7 +34,7 @@ fn view(id: u32, team: u8, pos: [f32; 3], yaw: f32) -> AiUnitView {
     u
 }
 
-/// DO27's cannon table entry: direct fire, 120 m/s, 0-150 m.
+/// A partner game's cannon table entry: direct fire, 120 m/s, 0-150 m.
 fn cannon(ammo: Option<(u32, u32)>) -> AmmoSlotView {
     AmmoSlotView {
         role: WeaponRole::Direct,
@@ -817,7 +801,7 @@ fn damaged_unit_under_orders_walks_to_reup_but_keeps_firing() {
 }
 
 // ---------------------------------------------------------------------------
-// Not in DO27: the cross-arch pins
+// Not in a partner game: the cross-arch pins
 // ---------------------------------------------------------------------------
 
 /// FNV-1a over the bits of a stream of floats.

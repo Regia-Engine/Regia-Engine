@@ -60,13 +60,18 @@ pub(crate) fn offscreen_pixels_deep(
             .first()
             .map(|(index, _)| *index)
             .unwrap_or(0);
-        runtime.0.set_glass(extracted.glass.clone());
-        runtime.0.set_valley_mist(extracted.valley_mist.clone());
-        runtime
-            .0
-            .set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
-        runtime.0.set_mask_decals(&extracted.mask_decals);
-        runtime.0.set_morph_instances(&extracted.morphs);
+        // Every side table the window frame hands over (ADR-14799), the outdoor portals among them:
+        // a 16-bit render from inside a sealed tube culls the outdoor draw as the window frame does.
+        regia_render::runtime::sync_view_tables(
+            &mut runtime.0,
+            extracted,
+            regia_render::runtime::ViewTables {
+                overrides: world.get_resource::<regia_render::ExtractedRenderOverrides>(),
+                scalar_overlays: world.get_resource::<regia_render::ExtractedScalarOverlays>(),
+                shading: world.get_resource::<regia_render::ExtractedMaterialShading>(),
+                skinning: world.get_resource::<regia_render::ExtractedSkinning>(),
+            },
+        );
         let scene = extracted.frame_scene(view_index, width, height);
         let deep = match target.take() {
             Some(existing) if existing.fits(scene.width, scene.height) => existing,
@@ -78,4 +83,20 @@ pub(crate) fn offscreen_pixels_deep(
             .map(|frame| frame.rgba16)
             .map_err(|e| RpcError::internal(format!("offscreen render failed: {e}")))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_deep_render_out_hands_the_shared_draw_the_outdoor_portals() {
+        let Some((mut app, seen)) = crate::portal_probe::sealed_tube_app() else {
+            return;
+        };
+        let mut target = None;
+        let codes = offscreen_pixels_deep(app.world_mut(), 64, 48, &mut target).expect("deep render");
+        assert_eq!(codes.len(), 64 * 48 * 4, "one RGBA16 code set per pixel");
+        crate::portal_probe::assert_sealed_list_held(&seen);
+    }
 }

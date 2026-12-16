@@ -340,6 +340,16 @@ pub struct CloudSettings {
     /// (ADR-1408). [`CloudLook::LEGACY`](crate::CloudLook::LEGACY), the default, draws the layer
     /// as before; the [`CloudGenus`](crate::CloudGenus) presets set it.
     pub look: crate::cloud_types::CloudLook,
+    /// Delta-scaled Beer–Lambert for the cloud's sun shadow (ADR-3252; off by default): the cloud
+    /// transmittance map and the screen-space shadow keep [`CLOUD_DELTA_SHADOW_SCALE`] = `1 − g²`
+    /// of the column's optical depth (delta-Eddington scaling), because a droplet sends most of
+    /// what it scatters on along the sun's beam. Off keeps every frame bit for bit.
+    pub delta_scaled_shadow: bool,
+    /// Two-stream sky dim under the layer (ADR-3252; off by default): the overcast factor of the
+    /// sky light (ADR-321) comes from the diffuse transmittance of each weather column
+    /// ([`cloud_two_stream_sky_keep`]) instead of `1 − 0.6 · opacity`. Off keeps every frame
+    /// bit for bit.
+    pub two_stream_sky: bool,
 }
 
 impl Default for CloudSettings {
@@ -368,6 +378,8 @@ impl Default for CloudSettings {
             shadow_map_extent_m: CLOUD_SHADOW_MAP_EXTENT_M,
             shadow_map_debug: false,
             look: crate::cloud_types::CloudLook::LEGACY,
+            delta_scaled_shadow: false,
+            two_stream_sky: false,
         }
     }
 }
@@ -869,7 +881,11 @@ pub fn cloud_shadow_transmittance(
             ground_xz[1] + (-sun_travel[2]) * scale,
         ]
     };
-    (-column_optical_depth(xz, settings, weather) * COLUMN_FILL).exp()
+    let depth = column_optical_depth(xz, settings, weather) * COLUMN_FILL;
+    if settings.delta_scaled_shadow {
+        return (-depth * CLOUD_DELTA_SHADOW_SCALE).exp();
+    }
+    (-depth).exp()
 }
 
 /// Fraction of weather texels that are at least half covered. For [`CloudPattern::Coverage`]
@@ -1274,6 +1290,9 @@ pub fn cloud_shadow_march(
         let p = [o[0] + to_sun[0] * t, o[1] + to_sun[1] * t, o[2] + to_sun[2] * t];
         od += density(p) * dt;
     }
+    if settings.delta_scaled_shadow {
+        return (-od * settings.density.max(0.0) * CLOUD_DELTA_SHADOW_SCALE).exp();
+    }
     (-od * settings.density.max(0.0)).exp()
 }
 
@@ -1568,6 +1587,15 @@ pub fn cloud_overcast_factor(settings: &CloudSettings, weather: &WeatherMap) -> 
     overcast_factor_from_terms(settings, overcast_map_terms(settings, weather))
 }
 
+/// Estimated mean direct-sun transmittance below a cloud layer, separate from sky/IBL dimming.
+/// Uses the same mean coverage and column-opacity approximation as the ground bounce and
+/// GI probe lighting. This is a diagnostic estimate, not a readback of the spatial GPU map:
+/// gaps in a broken layer retain their local direct beam. Zero coverage or density returns 1.
+#[must_use]
+pub fn cloud_mean_sun_transmittance(settings: &CloudSettings, weather: &WeatherMap) -> f32 {
+    1.0 - sun_cover_from_terms(settings, overcast_map_terms(settings, weather))
+}
+
 /// Sky radiance under an overcast factor (ADR-321): greyed toward its luminance and dimmed by
 /// up to [`CLOUD_OVERCAST_DIM`]. Factor 0 returns `rgb` unchanged, bit for bit.
 #[must_use]
@@ -1579,6 +1607,80 @@ pub fn overcast_sky(rgb: [f32; 3], overcast: f32) -> [f32; 3] {
     let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
     let keep = 1.0 - CLOUD_OVERCAST_DIM * o;
     rgb.map(|c| (c + (luma - c) * o) * keep)
+}
+
+/// Share of a cloud column's optical depth the delta-scaled sun shadow keeps (ADR-3252):
+/// `1 − g²` for the droplet phase (`g` = [`crate::CLOUD_DROPLET_ASYMMETRY`]). The delta-Eddington
+/// scaling (Joseph, Wiscombe & Weinman 1976) moves the share `g²` of the phase function's
+/// forward peak back into the unscattered beam, so Beer–Lambert on the scaled depth counts the
+/// light a droplet scatters forward along the sun as still in the beam.
+pub const CLOUD_DELTA_SHADOW_SCALE: f32 =
+    1.0 - crate::cloud_types::CLOUD_DROPLET_ASYMMETRY * crate::cloud_types::CLOUD_DROPLET_ASYMMETRY;
+
+/// The cloud uniform's `fix` row (ADR-3252, `clouds.wgsl`): x = the shadow's optical-depth scale
+/// when [`CloudSettings::delta_scaled_shadow`] is on, 0 (the plain Beer–Lambert, bit for bit)
+/// when off; y, z, w are 0.
+#[must_use]
+pub fn cloud_fix_row(settings: &CloudSettings) -> [f32; 4] {
+    let scale = if settings.delta_scaled_shadow {
+        CLOUD_DELTA_SHADOW_SCALE
+    } else {
+        0.0
+    };
+    [scale, 0.0, 0.0, 0.0]
+}
+
+/// Sky light kept under the layer by the two-stream model (ADR-3252), `0..=1`: the mean over the
+/// weather map's columns (the independent column approximation) of the diffuse transmittance
+/// `T = 1 / (1 + ¾ (1 − g) τ)` ([`crate::diffuse_transmission`]) of each column's optical depth
+/// `τ = COLUMN_FILL · column_optical_depth` (the depth the screen-space shadow uses), with the
+/// ground's light that the column's base sends back down: `T / (1 − a · (1 − T))` for a lossless
+/// cloud over ground of albedo `a` (`ground_albedo`, clamped to `0..1`). 1 without clouds.
+#[must_use]
+pub fn cloud_two_stream_sky_keep(settings: &CloudSettings, weather: &WeatherMap, ground_albedo: f32) -> f32 {
+    let coverage = settings.coverage.clamp(0.0, 1.0);
+    if coverage <= 0.0 || weather.rgba.is_empty() {
+        return 1.0;
+    }
+    let boost = 0.75 + 0.4 * coverage;
+    let thickness = (settings.altitude_top - settings.altitude_bottom).max(0.0);
+    let steps = 8;
+    let profile: f32 = (0..steps)
+        .map(|i| type_gradient((i as f32 + 0.5) / steps as f32, settings.cloud_type))
+        .sum::<f32>()
+        / steps as f32;
+    let full = settings.density.max(0.0) * thickness * profile * COLUMN_FILL;
+    let a = if ground_albedo.is_finite() {
+        ground_albedo.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let g = crate::cloud_types::CLOUD_DROPLET_ASYMMETRY;
+    let texels = weather.rgba.as_chunks::<4>().0;
+    let sum: f64 = texels
+        .iter()
+        .map(|px| {
+            let raw = f32::from(px[0]) / 255.0;
+            // `column_optical_depth`: cover × raw × the full column (ADR-1443).
+            let tau = (raw * boost).min(1.0) * raw * full;
+            let t = crate::cloud_types::diffuse_transmission(tau, g);
+            f64::from(t / (1.0 - a * (1.0 - t)).max(1.0e-6))
+        })
+        .sum();
+    ((sum / texels.len().max(1) as f64) as f32).clamp(0.0, 1.0)
+}
+
+/// The overcast factor the frame's sky light uses (ADR-321, ADR-3252): [`cloud_overcast_factor`],
+/// or with [`CloudSettings::two_stream_sky`] the factor whose dim `1 − CLOUD_OVERCAST_DIM · o`
+/// equals [`cloud_two_stream_sky_keep`] (clamped to `0..=1`, so the dim stops at
+/// `CLOUD_OVERCAST_DIM`). The switch off returns [`cloud_overcast_factor`] bit for bit.
+#[must_use]
+pub fn cloud_sky_overcast(settings: &CloudSettings, weather: &WeatherMap, ground_albedo: f32) -> f32 {
+    if !settings.two_stream_sky {
+        return cloud_overcast_factor(settings, weather);
+    }
+    let keep = cloud_two_stream_sky_keep(settings, weather, ground_albedo);
+    ((1.0 - keep) / CLOUD_OVERCAST_DIM).clamp(0.0, 1.0)
 }
 
 fn remap(v: f32, lo: f32, hi: f32, new_lo: f32, new_hi: f32) -> f32 {
@@ -2710,6 +2812,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn direct_sun_estimate_preserves_clear_and_partial_cover() {
+        let mut previous = 1.0;
+        for coverage in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let settings = CloudSettings::coverage_layer(coverage);
+            let weather = build_weather_map(&settings);
+            let beam = cloud_mean_sun_transmittance(&settings, &weather);
+            assert!(beam <= previous, "more cover must not increase the mean beam");
+            if coverage == 0.0 {
+                assert_eq!(beam, 1.0);
+            } else if coverage == 1.0 {
+                assert!(beam <= 0.03, "opaque deck retained {beam}");
+            } else {
+                assert!(beam > 0.0 && beam < 1.0, "partial coverage retained {beam}");
+            }
+            let empty = CloudSettings {
+                density: 0.0,
+                ..settings
+            };
+            assert_eq!(cloud_mean_sun_transmittance(&empty, &weather), 1.0);
+            previous = beam;
+        }
+    }
+
+    #[test]
+    fn direct_sun_lookup_has_no_ambient_floor() {
+        let settings = CloudSettings::coverage_layer(1.0);
+        let params = cloud_shadow_params(&settings, true);
+        let sun = [0.0, 1.0, 0.0];
+        let eye = [0.0, 2.0, 0.0];
+        for transmission in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let texels = vec![transmission; 64];
+            let got = cloud_shadow_lookup(&texels, 8, params, [0.0; 3], sun, eye);
+            assert_eq!(got, transmission, "direct light never takes the ambient floor");
+            assert_eq!(
+                cloud_shadow_lookup(&texels, 8, [0.0; 4], [0.0; 3], sun, eye),
+                1.0,
+                "off remains the clear beam"
+            );
+        }
+    }
+
     /// No clouds, no overcast; a fuller layer is more overcast; factor 0 leaves the sky's bits.
     #[test]
     fn overcast_factor_grows_with_coverage() {
@@ -2947,5 +3091,161 @@ mod weather_tests {
             cloud_steady_work(&settings, 64, 64, 1000, true).view_samples,
             8 * 8 * 96
         );
+    }
+}
+
+/// The default-off cloud light switches (ADR-3252): off is the old arithmetic bit for bit, on
+/// moves only what a cloud touches.
+#[cfg(test)]
+mod light_switch_tests {
+    use super::*;
+
+    fn layers() -> Vec<CloudSettings> {
+        let mut out = vec![
+            CloudSettings::coverage_layer(0.25),
+            CloudSettings::coverage_layer(0.5),
+            CloudSettings::coverage_layer(0.8),
+            CloudSettings::split_shadow(),
+        ];
+        for genus in [crate::CloudGenus::Cumulus, crate::CloudGenus::Stratocumulus] {
+            out.push(CloudSettings::default().with_genus(genus));
+        }
+        out
+    }
+
+    #[test]
+    fn the_switches_are_off_by_default_and_the_fix_row_is_zero() {
+        let d = CloudSettings::default();
+        assert!(!d.delta_scaled_shadow && !d.two_stream_sky);
+        assert_eq!(cloud_fix_row(&d), [0.0; 4]);
+        let on = CloudSettings {
+            delta_scaled_shadow: true,
+            ..d
+        };
+        assert_eq!(cloud_fix_row(&on), [CLOUD_DELTA_SHADOW_SCALE, 0.0, 0.0, 0.0]);
+        // 1 − g² of the droplet phase.
+        assert!((CLOUD_DELTA_SHADOW_SCALE - 0.2775).abs() < 1.0e-6);
+    }
+
+    /// Off: the shadow march and the column shadow are the expressions they were. On: an analytic
+    /// density's march is `exp(−scale · τ)` and a clear column stays exactly 1.
+    #[test]
+    fn delta_scaled_shadow_scales_only_the_cloud_depth() {
+        // Extinction 0.001/m: a column of normalised density 0.4 over 2500 m has τ = 1.
+        let settings = CloudSettings {
+            density: 0.001,
+            ..CloudSettings::coverage_layer(0.5)
+        };
+        let on = CloudSettings {
+            delta_scaled_shadow: true,
+            ..settings
+        };
+        let to_sun = [0.0, 1.0, 0.0];
+        let r = crate::AtmosphereParameters::earth().bottom_radius_km * 1000.0;
+        let off_t = cloud_shadow_march([0.0, 0.0], to_sun, &settings, r, |_| 0.4);
+        let thickness = settings.altitude_top - settings.altitude_bottom;
+        let tau = 0.4 * thickness * settings.density;
+        assert!((tau - 1.0).abs() < 1.0e-6, "{tau}");
+        assert!((off_t - (-tau).exp()).abs() < 2.0e-3, "{off_t}");
+        let on_t = cloud_shadow_march([0.0, 0.0], to_sun, &on, r, |_| 0.4);
+        assert!(
+            (on_t - (-tau * CLOUD_DELTA_SHADOW_SCALE).exp()).abs() < 2.0e-3,
+            "{on_t}"
+        );
+        assert_eq!(cloud_shadow_march([0.0, 0.0], to_sun, &on, r, |_| 0.0), 1.0);
+        // The column shadow over the split layer: the clear half is 1 both ways, the cloudy half
+        // lighter with the switch.
+        let split = CloudSettings::split_shadow();
+        let split_on = CloudSettings {
+            delta_scaled_shadow: true,
+            ..split
+        };
+        let weather = build_weather_map(&split);
+        let travel = [0.0, -1.0, 0.0];
+        let mut lighter = 0;
+        for i in 0..64 {
+            let x = -11_000.0 + 22_000.0 * (i as f32 + 0.5) / 64.0;
+            let off = cloud_shadow_transmittance([x, 300.0], 0.0, travel, &split, &weather);
+            let on = cloud_shadow_transmittance([x, 300.0], 0.0, travel, &split_on, &weather);
+            let depth = column_optical_depth([x, 300.0], &split, &weather);
+            assert_eq!(
+                off.to_bits(),
+                (-column_optical_depth([x, 300.0], &split, &weather) * COLUMN_FILL)
+                    .exp()
+                    .to_bits(),
+                "off is the old expression at x = {x}"
+            );
+            if depth == 0.0 || off >= 1.0 {
+                assert_eq!(on.to_bits(), off.to_bits(), "a clear column moved at x = {x}");
+            } else {
+                assert!(on > off, "x = {x}: {on} <= {off}");
+                lighter += 1;
+            }
+        }
+        assert!(lighter > 16, "{lighter} cloudy columns");
+    }
+
+    /// Off: `cloud_sky_overcast` is ADR-321's factor bit for bit. On: no clouds, no change; every
+    /// cloudy layer keeps at least as much sky light as before (the 0.6 dim of an opaque column
+    /// removes far more than a forward-scattering cloud does).
+    #[test]
+    fn two_stream_sky_changes_only_cloudy_skies() {
+        for settings in layers() {
+            let weather = build_weather_map(&settings);
+            let old = cloud_overcast_factor(&settings, &weather);
+            assert_eq!(
+                cloud_sky_overcast(&settings, &weather, 0.3).to_bits(),
+                old.to_bits()
+            );
+            let on = CloudSettings {
+                two_stream_sky: true,
+                ..settings
+            };
+            let new = cloud_sky_overcast(&on, &weather, 0.3);
+            assert!(new.is_finite() && (0.0..=1.0).contains(&new));
+            assert_ne!(
+                new.to_bits(),
+                old.to_bits(),
+                "{settings:?}: a cloudy sky must move"
+            );
+            if settings.density == CloudSettings::default().density {
+                assert!(new < old, "{settings:?}: two-stream {new} vs {old}");
+            }
+            let keep = cloud_two_stream_sky_keep(&on, &weather, 0.3);
+            assert!(keep > 0.0 && keep < 1.0, "{keep}");
+            // The ground's light the deck sends back down only adds.
+            assert!(keep >= cloud_two_stream_sky_keep(&on, &weather, 0.0));
+        }
+        let clear = CloudSettings {
+            two_stream_sky: true,
+            ..CloudSettings::coverage_layer(0.0)
+        };
+        let weather = build_weather_map(&clear);
+        assert_eq!(cloud_sky_overcast(&clear, &weather, 0.3), 0.0);
+        assert_eq!(cloud_two_stream_sky_keep(&clear, &weather, 0.3), 1.0);
+        // A full deck: the closed form of one column.
+        let full = CloudSettings {
+            pattern: CloudPattern::Constant,
+            two_stream_sky: true,
+            ..CloudSettings::coverage_layer(1.0)
+        };
+        let map = WeatherMap {
+            resolution: 2,
+            rgba: vec![255; 16],
+            filled: 1.0,
+        };
+        let thickness = full.altitude_top - full.altitude_bottom;
+        let profile: f32 = (0..8)
+            .map(|i| type_gradient((i as f32 + 0.5) / 8.0, full.cloud_type))
+            .sum::<f32>()
+            / 8.0;
+        let tau = full.density * thickness * profile * COLUMN_FILL;
+        let t = crate::diffuse_transmission(tau, crate::CLOUD_DROPLET_ASYMMETRY);
+        let keep = cloud_two_stream_sky_keep(&full, &map, 0.0);
+        assert!((keep - t).abs() < 1.0e-5, "{keep} vs {t}");
+        let bounced = cloud_two_stream_sky_keep(&full, &map, 0.5);
+        assert!((bounced - t / (1.0 - 0.5 * (1.0 - t))).abs() < 1.0e-5);
+        // NaN albedo is no ground bounce.
+        assert_eq!(cloud_two_stream_sky_keep(&full, &map, f32::NAN), keep);
     }
 }

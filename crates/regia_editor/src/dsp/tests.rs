@@ -928,3 +928,687 @@ fn the_panel_draws_headless_without_a_document() {
     assert!(!shapes.is_empty());
     assert!(world.resource::<DspGraphPanel>().doc().is_none());
 }
+
+fn canvas_call(world: &mut World, method: &str, params: Value) -> Result<Value, RpcError> {
+    match regia_agent::call_local(world, method, params, Some("dsp-canvas-test")) {
+        regia_agent::LocalReply::Done(result) => result,
+        regia_agent::LocalReply::Pending(_) => panic!("{method} must answer synchronously"),
+    }
+}
+
+fn canvas_project() -> (World, PathBuf) {
+    let (mut world, root) = project();
+    world.init_resource::<regia_app::Time>();
+    crate::agent_ext::install(&mut world);
+    (world, root)
+}
+
+/// The Content Browser double-click path. The audio route does not read the open level.
+fn open_patch_from_browser(world: &mut World, root: &std::path::Path, rel: &str) -> Option<String> {
+    let mut state = crate::content::ContentBrowserState {
+        project_root: Some(root.to_path_buf()),
+        ..crate::content::ContentBrowserState::default()
+    };
+    let mut level = crate::level_io::OpenLevel {
+        id: regia_scene::prelude::LevelId(regia_core::id::Guid::new_random()),
+        path: None,
+    };
+    crate::asset_open::open_from_browser(world, &mut state, &mut level, rel)
+}
+
+fn patch_version_on_disk(path: &std::path::Path) -> u32 {
+    let text = std::fs::read_to_string(path).expect("read patch");
+    regia_core::version::peek_ron_version(&text).expect("patch version")
+}
+
+fn has_control(world: &World, name: &str) -> bool {
+    controls(world).iter().any(|(control, _)| control == name)
+}
+
+#[test]
+fn dsp_canvas_mixer_tracks_the_document_and_shared_mixer_undo() {
+    let (mut world, root) = canvas_project();
+    ok(&mut world, "editor.dsp_new", json!({}));
+    ok(&mut world, "editor.dsp_edit", wind_ops());
+
+    let read = |world: &mut World| canvas_call(world, "editor.dsp_canvas", json!({})).expect("mixer canvas");
+    let chain = read(&mut world);
+    let extension = world.resource::<regia_agent::extension::AgentExtension>();
+    assert_eq!(
+        extension.param_shape("editor.dsp_canvas", "view"),
+        Some(&json!({ "type": "string", "enum": ["mixer", "patch"] })),
+    );
+    assert!(regia_agent::guide_mentions("editor.dsp_canvas"));
+    assert!(
+        regia_agent::toolsets::memberships("editor.dsp_canvas")
+            .iter()
+            .any(|group| group == "audio")
+    );
+    assert_eq!(chain["view"], "chain");
+    let nodes = chain["nodes"].as_array().expect("nodes");
+    let ambience = nodes.iter().find(|n| n["key"] == "bus:Ambience").expect("bus");
+    assert_eq!(ambience["effects"].as_array().map(Vec::len), Some(1));
+    assert!(ambience["meter"]["peak_db"].is_number());
+    let wind = nodes.iter().find(|n| n["key"] == "mod:wind").expect("modulator");
+    assert_eq!(wind["at"], json!({ "x": -260.0, "y": 90.0 }));
+    let wires = chain["wires"].as_array().expect("wires");
+    assert!(
+        wires
+            .iter()
+            .any(|w| w["kind"] == "send" && w["to"] == "send:Reverb")
+    );
+    assert!(wires.iter().any(|w| w["kind"] == "modulation"
+        && w["index"] == 0
+        && w["from"] == "mod:wind"
+        && w["to"] == "bus:Ambience"
+        && w["curve"][1][0] == 1.0));
+
+    ok(
+        &mut world,
+        "editor.dsp_edit",
+        json!({ "ops": [{ "op": "set_view", "view": "free" }] }),
+    );
+    let free = read(&mut world);
+    assert_eq!(free["view"], "free");
+    let nodes = free["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["kind"] == "effect" && n["bus"] == "Ambience" && n["slot"] == 0)
+    );
+    assert!(free["wires"].as_array().expect("wires").iter().any(|w| {
+        w["kind"] == "send"
+            && w["from"] == "effect:bus:Ambience:0"
+            && w["to"] == "send:Reverb"
+            && w["bus"] == "Ambience"
+            && w["tap"] == "post_fader"
+    }));
+    let before = world.resource::<UndoStack>().undo_depth();
+    canvas_call(
+        &mut world,
+        "editor.audio_mixer_set",
+        json!({ "bus": "Ambience", "volume_db": -9.0 }),
+    )
+    .expect("set fader");
+    let updated = read(&mut world);
+    assert!(
+        updated["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["key"] == "bus:Ambience" && n["volume_db"] == -9.0)
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), before + 1);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo fader");
+    assert_eq!(read(&mut world), free);
+    assert!(!root.join(DSP_GRAPH_PATH).exists());
+
+    let mut audio = Audio::new(&AudioSettings {
+        headless: true,
+        buses: BusLayout::parse(LAYOUT).expect("layout"),
+        ..AudioSettings::default()
+    });
+    let clip = regia_audio::SoundClip::new(
+        (0_u32..9_600)
+            .map(|frame| if frame.is_multiple_of(2) { 0.5 } else { -0.5 })
+            .collect::<Vec<_>>(),
+        48_000,
+    )
+    .expect("clip");
+    audio.play(&clip).expect("play");
+    audio.drain();
+    audio.render_offline(9_600).expect("render meter hops");
+    world.insert_resource(audio);
+    let mixer = canvas_call(&mut world, "editor.audio_mixer_get", json!({})).expect("mixer taps");
+    let meter = &mixer["buses"][0]["meter"];
+    assert!(meter["peak_db"].as_f64().expect("peak") > -100.0);
+    let graph = read(&mut world);
+    let master = graph["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["key"] == "bus:Master")
+        .expect("master");
+    assert_eq!(master["meter"], *meter);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn dsp_canvas_open_asset_projects_patch_curve_and_preserves_bytes() {
+    let (mut world, root) = canvas_project();
+    let path = "assets/audio/rover.audiopatch.ron";
+    let curve_patch = PATCH.replace(
+        "sound: Some(\"audio/motor.ogg\")",
+        "sound: Some(\"audio/motor.ogg\"), volume_curves: [(parameter: \"rpm\", points: [(0.0, -12.0), (1.0, 0.0)])]",
+    );
+    crate::atomic_write::write_atomic(&root.join(path), curve_patch.as_bytes()).expect("write fixture");
+    canvas_call(&mut world, "editor.open_asset", json!({ "path": path })).expect("open asset");
+    let state =
+        canvas_call(&mut world, "editor.dsp_canvas", json!({ "view": "patch" })).expect("patch canvas");
+    assert_eq!(state["path"], path);
+    assert_eq!(state["version"], 2);
+    let nodes = state["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["kind"] == "patch_parameter" && n["name"] == "rpm")
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["kind"] == "patch_output" && n["bus"] == "World")
+    );
+    let wires = state["wires"].as_array().expect("wires");
+    assert!(wires.iter().any(|w| w["kind"] == "patch_curve"
+        && w["curve_kind"] == "volume"
+        && w["points"] == json!([[0.0, -12.0], [1.0, 0.0]])));
+    assert!(wires.iter().any(|w| w["kind"] == "patch_output"));
+    assert_eq!(
+        std::fs::read_to_string(root.join(path)).expect("read patch"),
+        curve_patch
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+
+    let future = curve_patch.replace("version: 2", "version: 900");
+    crate::atomic_write::write_atomic(&root.join(path), future.as_bytes()).expect("write future fixture");
+    assert_eq!(
+        canvas_call(&mut world, "editor.dsp_canvas", json!({ "view": "patch" })).expect("cached"),
+        state,
+    );
+    canvas_call(&mut world, "editor.open_asset", json!({ "path": path })).expect("open future");
+    let newer = canvas_call(&mut world, "editor.dsp_canvas", json!({ "view": "patch" })).expect("future");
+    assert_eq!(newer["version"], 900);
+    assert_eq!(newer["available"], false);
+    assert_eq!(newer["nodes"], json!([]));
+    assert_eq!(newer["wires"], json!([]));
+    assert_eq!(
+        std::fs::read_to_string(root.join(path)).expect("read future"),
+        future
+    );
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn dsp_canvas_move_effect_between_buses_is_one_mixer_undo_step() {
+    let (mut world, root) = canvas_project();
+    let edit = |world: &mut World, params| canvas_call(world, "editor.audio_mixer_chain", params);
+    let bypassed = edit(
+        &mut world,
+        json!({ "op": "bypass", "bus": "Ambience", "index": 0 }),
+    )
+    .expect("bypass source effect");
+    let effect = bypassed["buses"][2]["effects"][0].clone();
+    assert_eq!(effect["bypassed"], true);
+    assert_eq!(effect["params"]["cutoff_hz"], 4000.0);
+    let refuse = edit(
+        &mut world,
+        json!({ "op": "move", "bus": "Ambience", "index": 0, "to_bus": "World", "to": 1 }),
+    );
+    assert_eq!(
+        reason(&refuse.expect_err("invalid destination slot")),
+        "audio_mixer_bad_index"
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    let unchanged = canvas_call(&mut world, "editor.audio_mixer_get", json!({})).expect("mixer state");
+    assert_eq!(unchanged["buses"], bypassed["buses"]);
+
+    let moved = edit(
+        &mut world,
+        json!({ "op": "move", "bus": "Ambience", "index": 0, "to_bus": "World", "to": 0 }),
+    )
+    .expect("move into the destination chain");
+    assert_eq!(moved["undo_depth"], 2);
+    assert_eq!(moved["buses"][1]["effects"], json!([effect]));
+    assert_eq!(moved["buses"][2]["effects"], json!([]));
+    assert_eq!(
+        canvas_call(&mut world, "editor.undo", json!({})).expect("undo")["undone"],
+        true
+    );
+    let undone = canvas_call(&mut world, "editor.audio_mixer_get", json!({})).expect("mixer state");
+    assert_eq!(undone["buses"], bypassed["buses"]);
+    assert_eq!(
+        canvas_call(&mut world, "editor.redo", json!({})).expect("redo")["redone"],
+        true
+    );
+    let redone = canvas_call(&mut world, "editor.audio_mixer_get", json!({})).expect("mixer state");
+    assert_eq!(redone["buses"], moved["buses"]);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn dsp_canvas_curve_edits_coalesce_and_undo_to_the_original_points() {
+    let (mut world, root) = canvas_project();
+    ok(&mut world, "editor.dsp_new", json!({}));
+    let original = ok(&mut world, "editor.dsp_edit", wind_ops());
+    let last = json!([[-1.0, 0.0], [1.0, 2.0]]);
+    for points in [json!([[-1.0, 0.0], [1.0, 1.5]]), last.clone()] {
+        ok(
+            &mut world,
+            "editor.dsp_edit",
+            json!({ "ops": [{ "op": "set_curve", "index": 0, "points": points }] }),
+        );
+    }
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 2);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo");
+    let undone = ok(&mut world, "editor.dsp_get", json!({}));
+    assert_eq!(
+        undone["modulations"][0]["curve"],
+        original["modulations"][0]["curve"]
+    );
+    canvas_call(&mut world, "editor.redo", json!({})).expect("redo");
+    let redone = ok(&mut world, "editor.dsp_get", json!({}));
+    assert_eq!(redone["modulations"][0]["curve"], last);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn opening_an_audio_patch_focuses_the_dsp_graph_and_names_its_canvas() {
+    let (mut world, root) = canvas_project();
+    let rel = "assets/audio/rover.audiopatch.ron";
+    let full = root.join(rel);
+    let before = std::fs::read(&full).expect("read");
+    let opened = canvas_call(&mut world, "editor.open_asset", json!({ "path": rel })).expect("open");
+    assert_eq!(opened["panel"], json!("DSP Graph"));
+    let requests = world.resource::<crate::editor_layout::LayoutRequests>();
+    assert!(
+        requests.pending.iter().any(|request| {
+            matches!(
+                request,
+                crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::DspGraph)
+            )
+        }),
+        "opening a patch queues the DSP Graph dock"
+    );
+    let ctx = egui::Context::default();
+    let update = crate::canvas_keys::test_input::frame(&ctx, [1400.0, 900.0], Vec::new(), |ui| {
+        super::dsp_graph_panel(ui, &mut world);
+    });
+    let labels = crate::canvas_keys::test_input::labels_of(&update, egui::accesskit::Role::Canvas);
+    assert!(
+        labels.iter().any(|label| label.contains("Audio patch canvas")),
+        "canvas name missing: {labels:?}"
+    );
+    let state = canvas_call(&mut world, "editor.audio_patch_state", json!({})).expect("state");
+    assert_eq!(state["version"], json!(2));
+    assert_eq!(state["migrated"], json!(false));
+    assert_eq!(state["wrote"], json!(false));
+    assert_eq!(std::fs::read(&full).expect("after"), before);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+/// A Content Browser double-click opens the DSP Graph. An older patch shows Upgrade patch;
+/// activating it writes the current serializer as one global undo entry, and a parameter edit
+/// then saves. A current file has no upgrade control and still saves. A newer body is left alone.
+#[test]
+fn content_browser_double_click_upgrades_and_saves_an_audio_patch() {
+    let (mut world, root) = canvas_project();
+    let rel = "assets/audio/rover.audiopatch.ron";
+    let full = root.join(rel);
+    let before = std::fs::read(&full).expect("read");
+    let toast = open_patch_from_browser(&mut world, &root, rel);
+    assert_eq!(toast, None, "double-click opens the patch");
+    let requests = world.resource::<crate::editor_layout::LayoutRequests>();
+    assert!(
+        requests.pending.iter().any(|request| {
+            matches!(
+                request,
+                crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::DspGraph)
+            )
+        }),
+        "double-click queues the DSP Graph dock"
+    );
+    let state = canvas_call(&mut world, "editor.audio_patch_state", json!({})).expect("state");
+    assert_eq!(state["path"], json!(rel));
+    assert_eq!(state["version"], json!(2));
+    assert_eq!(state["wrote"], json!(false));
+    assert_eq!(std::fs::read(&full).expect("open does not write"), before);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, Vec::new());
+    frame(&ctx, &mut world, Vec::new());
+    let names = controls(&world);
+    assert!(
+        has_control(&world, "canvas.node.param:0"),
+        "the opened patch draws its parameter: {names:?}"
+    );
+    assert!(
+        has_control(&world, "canvas.patch.upgrade"),
+        "an older patch needs Upgrade patch before the panel can save: {names:?}"
+    );
+    let update = crate::canvas_keys::test_input::frame(&ctx, [1400.0, 900.0], Vec::new(), |ui| {
+        super::dsp_graph_panel(ui, &mut world);
+    });
+    let labels = crate::canvas_keys::test_input::labels_of(&update, egui::accesskit::Role::Button);
+    assert!(
+        labels.iter().any(|label| label == "Upgrade patch"),
+        "Upgrade patch is the button name: {labels:?}"
+    );
+
+    let limit = controls(&world).len() * 2;
+    tab_to(&ctx, &mut world, "canvas.patch.upgrade", limit);
+    frame(&ctx, &mut world, vec![key(egui::Key::Enter)]);
+    frame(&ctx, &mut world, Vec::new());
+    assert_eq!(patch_version_on_disk(&full), regia_audio::PATCH_VERSION);
+    assert_ne!(std::fs::read(&full).expect("upgraded"), before);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(
+        !has_control(&world, "canvas.patch.upgrade"),
+        "a current serializer no longer offers upgrade"
+    );
+    let upgraded = std::fs::read(&full).expect("upgraded bytes");
+
+    let limit = controls(&world).len() * 2;
+    tab_to(&ctx, &mut world, "canvas.node.param:0", limit);
+    frame(&ctx, &mut world, vec![key(egui::Key::Enter)]);
+    frame(&ctx, &mut world, Vec::new());
+    assert!(
+        has_control(&world, "canvas.param.0.max"),
+        "selecting the parameter shows its max control: {:?}",
+        controls(&world)
+    );
+    let edited = canvas_call(
+        &mut world,
+        "editor.audio_patch_edit",
+        json!({ "ops": [{ "op": "set_parameter", "index": 0, "max": 2.0 }] }),
+    )
+    .expect("parameter edit saves after upgrade");
+    assert_eq!(edited["wrote"], json!(true));
+    assert_eq!(edited["version"], json!(regia_audio::PATCH_VERSION));
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 2);
+    let saved = regia_audio::AudioPatchDef::from_ron(&std::fs::read_to_string(&full).expect("saved text"))
+        .expect("saved patch");
+    assert_eq!(saved.parameters[0].max, 2.0);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo parameter");
+    assert_eq!(std::fs::read(&full).expect("parameter undone"), upgraded);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo upgrade");
+    assert_eq!(std::fs::read(&full).expect("upgrade undone"), before);
+    assert_eq!(patch_version_on_disk(&full), 2);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+
+    let current = regia_audio::AudioPatchDef::from_ron(PATCH)
+        .expect("v2 loads")
+        .to_ron()
+        .expect("current serializer");
+    assert!(
+        current.contains(&format!("version: {}", regia_audio::PATCH_VERSION)),
+        "the current serializer stamps its version: {current}"
+    );
+    let rel_now = "assets/audio/current.audiopatch.ron";
+    let full_now = root.join(rel_now);
+    std::fs::write(&full_now, &current).expect("write current");
+    let now_bytes = std::fs::read(&full_now).expect("current bytes");
+    assert_eq!(open_patch_from_browser(&mut world, &root, rel_now), None);
+    frame(&ctx, &mut world, Vec::new());
+    frame(&ctx, &mut world, Vec::new());
+    assert!(
+        !has_control(&world, "canvas.patch.upgrade"),
+        "a current patch does not offer upgrade: {:?}",
+        controls(&world)
+    );
+    let limit = controls(&world).len() * 2;
+    tab_to(&ctx, &mut world, "canvas.node.param:0", limit);
+    frame(&ctx, &mut world, vec![key(egui::Key::Enter)]);
+    frame(&ctx, &mut world, Vec::new());
+    assert!(has_control(&world, "canvas.param.0.max"));
+    canvas_call(
+        &mut world,
+        "editor.audio_patch_edit",
+        json!({ "ops": [{ "op": "set_parameter", "index": 0, "max": 4.0 }] }),
+    )
+    .expect("current patch saves without upgrade");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    let raised =
+        regia_audio::AudioPatchDef::from_ron(&std::fs::read_to_string(&full_now).expect("raised text"))
+            .expect("raised patch");
+    assert_eq!(raised.parameters[0].max, 4.0);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo current edit");
+    assert_eq!(std::fs::read(&full_now).expect("current restored"), now_bytes);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+
+    let future = current.replacen(
+        &format!("version: {}", regia_audio::PATCH_VERSION),
+        "version: 900",
+        1,
+    );
+    assert_ne!(future, current);
+    let rel_future = "assets/audio/future.audiopatch.ron";
+    let full_future = root.join(rel_future);
+    std::fs::write(&full_future, &future).expect("write future");
+    let future_bytes = std::fs::read(&full_future).expect("future bytes");
+    assert_eq!(open_patch_from_browser(&mut world, &root, rel_future), None);
+    frame(&ctx, &mut world, Vec::new());
+    frame(&ctx, &mut world, Vec::new());
+    assert!(
+        !has_control(&world, "canvas.patch.upgrade"),
+        "a newer body is not upgraded from the dock"
+    );
+    assert_eq!(
+        std::fs::read(&full_future).expect("future untouched"),
+        future_bytes
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn dsp_canvas_keyboard_frames_a_node_and_keeps_view_state_off_the_document() {
+    let (mut world, root) = canvas_project();
+    ok(&mut world, "editor.dsp_new", json!({}));
+    ok(&mut world, "editor.dsp_edit", wind_ops());
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, Vec::new());
+    frame(&ctx, &mut world, Vec::new());
+    let names = controls(&world);
+    assert!(
+        names.iter().any(|(name, _)| name == "canvas.node.bus:Master"),
+        "the mixer canvas draws a Master button: {names:?}"
+    );
+    assert!(names.iter().any(|(name, _)| name == "canvas.mixer.zoom_in"));
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let before = world.resource::<DspGraphPanel>().doc().expect("doc").def.clone();
+    let origin = world
+        .resource::<super::view::DspCanvasView>()
+        .node_pos("bus:Master");
+    tab_to(&ctx, &mut world, "canvas.node.bus:Master", names.len() * 3);
+    frame(&ctx, &mut world, vec![key(egui::Key::Enter)]);
+    frame(&ctx, &mut world, Vec::new());
+    assert_eq!(
+        world.resource::<super::view::DspCanvasView>().last_framed(),
+        Some("bus:Master")
+    );
+    world.insert_resource(crate::editor_prefs::EditorPreferences::default());
+    world
+        .resource_mut::<crate::editor_prefs::EditorPreferences>()
+        .set("appearance.ui_scale", &crate::editor_prefs::PrefValue::Float(2.0))
+        .expect("ui scale");
+    frame(&ctx, &mut world, Vec::new());
+    assert_eq!(world.resource::<super::view::DspCanvasView>().meter_px(), 16.0);
+    {
+        let mut view = world.resource_mut::<super::view::DspCanvasView>();
+        view.nudge_pan(24.0, -8.0);
+        view.push_reroute("bus:Master", "bus:World");
+    }
+    frame(&ctx, &mut world, Vec::new());
+    let moved = world
+        .resource::<super::view::DspCanvasView>()
+        .node_pos("bus:Master");
+    assert_ne!(moved, origin);
+    assert_eq!(world.resource::<super::view::DspCanvasView>().reroute_count(), 1);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    assert_eq!(world.resource::<DspGraphPanel>().doc().expect("doc").def, before);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+/// A position or parameter drag keeps the document, the undo stack and the patch file still
+/// until the field loses focus. The commit is one edit.
+#[test]
+fn dsp_canvas_drag_commits_when_the_gesture_ends() {
+    let (mut world, root) = canvas_project();
+    ok(&mut world, "editor.dsp_new", json!({}));
+    ok(&mut world, "editor.dsp_edit", wind_ops());
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, Vec::new());
+    frame(&ctx, &mut world, Vec::new());
+    let names = controls(&world);
+    tab_to(&ctx, &mut world, "canvas.node.bus:Master", names.len() * 3);
+    frame(&ctx, &mut world, vec![key(egui::Key::Enter)]);
+    frame(&ctx, &mut world, Vec::new());
+    let names = controls(&world);
+    assert!(
+        names.iter().any(|(name, _)| name == "canvas.move.bus:Master.x"),
+        "selecting Master draws its position fields: {names:?}"
+    );
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let compiles = world.resource::<DspGraphPanel>().compiles();
+    let before = world
+        .resource::<DspGraphPanel>()
+        .doc()
+        .expect("doc")
+        .def
+        .layout
+        .nodes
+        .get("bus:Master")
+        .copied();
+    tab_to(&ctx, &mut world, "canvas.move.bus:Master.x", names.len() * 3);
+    frame(&ctx, &mut world, vec![key(egui::Key::ArrowUp)]);
+    let mid = world
+        .resource::<DspGraphPanel>()
+        .doc()
+        .expect("doc")
+        .def
+        .layout
+        .nodes
+        .get("bus:Master")
+        .copied();
+    assert_eq!(mid, before, "the document stays put while the drag is active");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    assert_eq!(world.resource::<DspGraphPanel>().compiles(), compiles);
+    frame(&ctx, &mut world, vec![key(egui::Key::Tab)]);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    let after = world
+        .resource::<DspGraphPanel>()
+        .doc()
+        .expect("doc")
+        .def
+        .layout
+        .nodes
+        .get("bus:Master")
+        .copied();
+    assert_ne!(after, before, "losing focus commits one node move");
+    assert!(world.resource::<DspGraphPanel>().compiles() > compiles);
+
+    let rel = "assets/audio/rover.audiopatch.ron";
+    let patch = root.join(rel);
+    let bytes = std::fs::read(&patch).expect("patch");
+    canvas_call(&mut world, "editor.open_asset", json!({ "path": rel })).expect("open patch");
+    frame(&ctx, &mut world, Vec::new());
+    frame(&ctx, &mut world, Vec::new());
+    let names = controls(&world);
+    tab_to(&ctx, &mut world, "canvas.node.param:0", names.len() * 3);
+    frame(&ctx, &mut world, vec![key(egui::Key::Enter)]);
+    frame(&ctx, &mut world, Vec::new());
+    let names = controls(&world);
+    assert!(
+        names.iter().any(|(name, _)| name == "canvas.param.0.max"),
+        "selecting the parameter draws its max field: {names:?}"
+    );
+    let depth = world.resource::<UndoStack>().undo_depth();
+    tab_to(&ctx, &mut world, "canvas.param.0.max", names.len() * 3);
+    frame(&ctx, &mut world, vec![key(egui::Key::ArrowUp)]);
+    assert_eq!(std::fs::read(&patch).expect("mid"), bytes);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    frame(&ctx, &mut world, vec![key(egui::Key::Tab)]);
+    assert_ne!(std::fs::read(&patch).expect("committed"), bytes);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn dsp_canvas_hot_reload_keeps_or_takes_without_a_timer() {
+    let (mut world, root) = canvas_project();
+    let text = AudioGraphDef::default().to_ron().expect("default graph");
+    let path = root.join(DSP_GRAPH_PATH);
+    std::fs::write(&path, &text).expect("write graph");
+    ok(&mut world, "editor.dsp_open", json!({}));
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    let slower = AudioGraphDef {
+        tick_hz: 30,
+        ..AudioGraphDef::default()
+    };
+    let disk30 = slower.to_ron().expect("tick 30");
+    super::view::note_dsp_disk(&mut world, disk30.as_bytes());
+    assert_eq!(
+        world.resource::<DspGraphPanel>().doc().expect("doc").def.tick_hz,
+        30
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+    ok(
+        &mut world,
+        "editor.dsp_edit",
+        json!({ "ops": [{ "op": "set_tick_hz", "tick_hz": 40 }] }),
+    );
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let newest = AudioGraphDef {
+        tick_hz: 50,
+        ..AudioGraphDef::default()
+    };
+    let disk50 = newest.to_ron().expect("tick 50");
+    super::view::note_dsp_disk(&mut world, disk50.as_bytes());
+    assert!(world.resource::<super::view::DspCanvasView>().dsp_conflict());
+    world.resource_mut::<super::view::DspCanvasView>().keep_dsp_mine();
+    assert!(!world.resource::<super::view::DspCanvasView>().dsp_conflict());
+    assert_eq!(
+        world.resource::<DspGraphPanel>().doc().expect("doc").def.tick_hz,
+        40
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+    super::view::note_dsp_disk(&mut world, disk50.as_bytes());
+    super::view::take_dsp_theirs(&mut world);
+    assert_eq!(
+        world.resource::<DspGraphPanel>().doc().expect("doc").def.tick_hz,
+        50
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo graph");
+    assert_eq!(
+        world.resource::<DspGraphPanel>().doc().expect("doc").def.tick_hz,
+        40
+    );
+
+    let rel = "assets/audio/rover.audiopatch.ron";
+    let patch = root.join(rel);
+    let before = std::fs::read(&patch).expect("patch");
+    canvas_call(&mut world, "editor.audio_patch_open", json!({ "path": rel })).expect("open patch");
+    crate::audio_patch_panel::set_layer_name_unwritten(&mut world, 0, "staged");
+    let disk = std::str::from_utf8(&before)
+        .expect("utf8")
+        .replacen("name: \"motor\"", "name: \"disk\"", 1);
+    crate::audio_patch_panel::note_patch_disk(&mut world, disk.as_bytes());
+    assert!(crate::audio_patch_panel::patch_conflict(&world));
+    crate::audio_patch_panel::keep_patch_mine(&mut world);
+    assert!(!crate::audio_patch_panel::patch_conflict(&world));
+    assert_eq!(std::fs::read(&patch).expect("kept"), before);
+    crate::audio_patch_panel::note_patch_disk(&mut world, disk.as_bytes());
+    let depth = world.resource::<UndoStack>().undo_depth();
+    crate::audio_patch_panel::take_patch_theirs(&mut world);
+    assert_eq!(std::fs::read(&patch).expect("taken"), disk.as_bytes());
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    canvas_call(&mut world, "editor.undo", json!({})).expect("undo patch");
+    let state = canvas_call(&mut world, "editor.audio_patch_state", json!({})).expect("state");
+    assert_eq!(state["layers"][0]["name"], json!("staged"));
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn capture_panel_names_the_dsp_graph_before_a_device_is_required() {
+    let (mut world, root) = canvas_project();
+    let err =
+        canvas_call(&mut world, "editor.capture_panel", json!({ "panel": "nope" })).expect_err("unknown");
+    assert!(err.message.contains("dsp_graph"), "{}", err.message);
+    assert!(err.message.contains("rig_graph"), "{}", err.message);
+    std::fs::remove_dir_all(root).expect("remove fixture");
+}

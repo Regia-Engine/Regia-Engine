@@ -1,17 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mode_bots.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 47-61 `mode_kind`, 147-215 `Objectives::from_state`, `is_objective_kind` and `bots_from_state`,
-// and the mode-mapping test 1086-1096; plan row S-13, ADR-8554). DO27's hooks read the game's runtime state and its
-// mode enum; here they read the S-14 objective board, its contestant list and `MatchMode`:
-// - `mode_kind(mode, free_for_all)` is `bot_mode`: DO27's team deathmatch is `TeamDeathmatch` (arena unless the
-//   free-for-all flag is set), and DO27's commander mode, which kept its own bots, is a game's `Custom` mode;
-// - `Objectives::from_state` is `BotHooks::objectives`: a flag's live position is the board's own `position` (DO27
-//   looked up the flag entity's transform), the hill center is its `base_position`, flags sort by team;
-// - `bots_from_state` is `BotHooks::bodies`: living contestants on a fighting team (team 1 and up), sorted by id;
-//   DO27 read the hull fraction from the entity's health, here the host passes it (`hull_pct`), clamped with
-//   `det_clamp` (ADR-8085);
-// - new: `BotHooks::orders` (every bot's order for a snapshot, through `regia_detsim::ai::mode_orders`) and
-//   `contacts_of`.
 
 //! Mode-bot hooks: the match core's objective board and contestants as the bot layer's view, and every bot's goal
 //! order for a capture-the-flag, king-of-the-hill or deathmatch match (plan row S-13, ADR-8554).

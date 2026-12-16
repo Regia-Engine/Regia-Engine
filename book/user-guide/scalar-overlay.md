@@ -40,4 +40,4 @@ world.entity_mut(mesh_entity).insert(
   vertices within `radius` along the surface, nearest first) and `apply_brush(..)` for a new values
   `Arc`. The seed fields are the editor `PickHit`'s `indices` and `barycentric`.
 
-Hosts that render an `ExtractedFrame` themselves: see the DO27 host checklist, "Scalar overlay".
+Hosts that render an `ExtractedFrame` themselves: see the partner host checklist, "Scalar overlay".

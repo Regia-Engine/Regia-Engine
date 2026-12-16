@@ -1,26 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/combat.rs, commit c9513623f, tag regia-absorb-4;
-// ir-sim/src/ai/wingman.rs lines 484-505; ir-sim/src/pilots.rs lines 1648-1654), ADR-8012.
-// Mark: adapt (combat.rs lines 1-909, plan row S-12, ADR-8516). Target priority, the Re-up rule, the fire seam, the
-// escort V with the allied keep-out and the option-to-motor composition are DO27's code apart from rustfmt, doc
-// comments and these named changes:
-// - DO27's hull and weapon stem tables (game content) are not copied: `max_hull(stem)`, `target_value(stem)`, the
-//   summed `weapon_dps(stem)`, the repair and supply stem lists and the per-stem projectile speed become per-unit
-//   data of the read view (`AiUnitView::max_hull`, `target_value`, `weapon_dps`, `reup`; a slot's
-//   `projectile_speed`). A contact that left the world view keeps DO27's default table row (500 hull points,
-//   value 100: `DEFAULT_MAX_HULL`, `DEFAULT_TARGET_VALUE`); the lead fallback with no slot is DO27's default cannon
-//   speed (`FALLBACK_PROJECTILE_SPEED`). `Target` carries the two table values instead of the stem, so it is `Copy`
-//   and `TeamTargets` keeps no separate stats rows;
-// - the entity class test becomes `is_unit`, the on-foot crew flag `on_foot`;
-// - line of sight is any S-10 `LineOfSight` (DO27's `Option<&TerrainSampler>`; `None` is still open field), and the
-//   fire gate reads S-11's `ShooterView` and `FireTarget` (`AiUnitView::shooter`); the slot choice uses the unit's
-//   `mortar_min_range_m` setting (DO27's 90 m by default);
-// - `LOW_HULL_PCT`, `LOW_AMMO_PCT` and `ammo_pct` (wingman.rs, which plan row S-13 ports) and `acquire_range`
-//   (pilots.rs) move here, where the Re-up rule and target priority read them;
-// - the std float `min`, `max` and `clamp` calls go through `regia_detsim::float::det_*` (ADR-8085);
-//   `x % 2 == 0` is written `is_multiple_of(2)`; DO27's `#[allow(clippy::too_many_arguments)]` and
-//   `#[allow(dead_code)]` are dropped (the functions take seven arguments and `nearest_enemy` is exported);
-// - `run_from` carries a trace span (per-tick work over every unit).
 
 //! Combat behaviours: the composition layer.
 //!
@@ -63,7 +41,7 @@ pub const LOW_HULL_PCT: f32 = 0.30;
 /// At or below this ammo fraction (on any finite slot) a unit breaks off to re-arm.
 pub const LOW_AMMO_PCT: f32 = 0.20;
 
-/// Projectile speed (m/s) of the aim lead and stand-off when no slot fits the target: DO27's default cannon.
+/// Projectile speed (m/s) of the aim lead and stand-off when no slot fits the target: a partner game's default cannon.
 pub const FALLBACK_PROJECTILE_SPEED: f32 = 120.0;
 /// Stand-off band edge (metres) when no slot fits the target.
 pub const FALLBACK_BAND_EDGE_M: f32 = 60.0;
@@ -921,7 +899,7 @@ mod tests {
         }
     }
 
-    /// Not in DO27: the worst finite fraction wins, energy slots and zero-capacity slots never count.
+    /// Not in a partner game: the worst finite fraction wins, energy slots and zero-capacity slots never count.
     #[test]
     fn ammo_pct_reads_the_worst_finite_slot() {
         let mut u = AiUnitView::new(1, 1, [0.0; 3]);
@@ -933,7 +911,7 @@ mod tests {
         assert_eq!(ammo_pct(&u), 0.3);
     }
 
-    /// Not in DO27: `run` gives one output per unit in world order, each from the unit's own tick stream, so it
+    /// Not in a partner game: `run` gives one output per unit in world order, each from the unit's own tick stream, so it
     /// matches `unit_output` called with `AiRng::tick_stream`.
     #[test]
     fn run_matches_unit_output_on_the_tick_stream() {
@@ -1023,7 +1001,7 @@ mod tests {
         assert!(outs.iter().all(|o| *o == AiUnitOutput::default()));
     }
 
-    /// Not in DO27: a team past the coordinator's slots has no focus and setting one is ignored; more slots are a
+    /// Not in a partner game: a team past the coordinator's slots has no focus and setting one is ignored; more slots are a
     /// setting.
     #[test]
     fn the_team_count_is_a_setting() {

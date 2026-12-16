@@ -314,9 +314,16 @@ fn ani_16_bvh_write_preserves_settings_and_refuses_missing_joints_or_unimported(
         std::fs::write(path, bytes).expect("fixture");
     }
     crate::asset_ops_agent::cook_for_job(&root).expect("initial cook");
-    // Pre-seed a non-default BVH setting (unit_scale) that must survive the retarget merge.
-    crate::asset_ops_agent::set_import_settings_at(&root, "assets/anim/legs.bvh", Some("(unit_scale: 0.01)"))
-        .expect("seed unit_scale setting");
+    // Pre-seed a non-default BVH setting (unit_scale) and an existing setup path that must survive the retarget merge.
+    let setup_path = "assets/retarget/legs.retarget.ron";
+    crate::asset_ops_agent::set_import_settings_at(
+        &root,
+        "assets/anim/legs.bvh",
+        Some(&format!(
+            "(unit_scale: 0.01, retarget: Some((target: \"rigs/target.glb\", skin: 0, bone_map: {{}}, setup: Some(\"{setup_path}\"))))"
+        )),
+    )
+    .expect("seed unit_scale and setup setting");
     // Write unimported.bvh after all cooks so it has no .meta.
     std::fs::write(&unimported, LEGS_BVH.as_bytes()).expect("unimported");
 
@@ -383,6 +390,31 @@ fn ani_16_bvh_write_preserves_settings_and_refuses_missing_joints_or_unimported(
     );
     let retarget = parsed.retarget.expect("retarget present");
     assert_eq!(retarget.bone_map.get("LegA").map(String::as_str), Some("Right"));
+    assert_eq!(
+        retarget.setup.as_deref(),
+        Some(setup_path),
+        "existing setup path must survive editor.retarget_write_bvh"
+    );
+    assert!(crate::command::undo_world(&mut world));
+    let undone_meta =
+        regia_asset::MetaSidecar::from_ron(&std::fs::read(regia_asset::meta_path_for(&bvh)).expect("meta"))
+            .expect("parse undone meta");
+    let undone = BvhImportSettings::try_from_meta_string(undone_meta.settings.as_deref()).expect("undone");
+    assert_eq!(
+        undone.retarget.expect("retarget").setup.as_deref(),
+        Some(setup_path),
+        "undo keeps existing setup path"
+    );
+    assert!(crate::command::redo_world(&mut world));
+    let redone_meta =
+        regia_asset::MetaSidecar::from_ron(&std::fs::read(regia_asset::meta_path_for(&bvh)).expect("meta"))
+            .expect("parse redone meta");
+    let redone = BvhImportSettings::try_from_meta_string(redone_meta.settings.as_deref()).expect("redone");
+    assert_eq!(
+        redone.retarget.expect("retarget").setup.as_deref(),
+        Some(setup_path),
+        "redo keeps existing setup path"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

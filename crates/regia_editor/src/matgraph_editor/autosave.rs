@@ -183,13 +183,17 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
                 .parent
                 .clone()
                 .ok_or_else(|| "the instance autosave names no parent graph".to_string())?;
-            let parent_text = std::fs::read_to_string(&parent)
-                .map_err(|e| format!("cannot read the parent {}: {e}", parent.display()))?;
-            let graph = MaterialGraph::from_ron(&parent_text).map_err(|e| e.to_string())?;
+            // The parent may be another instance: the graph is the end of its chain, with the
+            // chain's inherited values as defaults, as an open does (ADR-13194).
+            let root = world
+                .get_resource::<MatGraphEditor>()
+                .and_then(|e| e.root.clone())
+                .or_else(|| super::project_root(world));
+            let (chain, graph) = super::hierarchy::chain_parent_graph(&parent, root.as_deref())?;
             let instance = MaterialInstance::from_ron(&env.text).map_err(|e| e.to_string())?;
             super::with_layout(
                 MatGraphDoc::instance(graph, BTreeMap::new(), instance),
-                super::read_layout_file(&parent),
+                super::read_layout_file(&chain.graph),
             )
         }
         other => return Err(format!("unknown material document mode `{other}`")),

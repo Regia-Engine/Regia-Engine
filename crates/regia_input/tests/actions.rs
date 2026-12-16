@@ -681,7 +681,7 @@ fn pulse_trigger_fires_immediately_and_every_interval() {
 
 #[test]
 fn chord_trigger_needs_both_actions_and_powers_ctrl_digit_chords() {
-    // The DO27 pattern: a "Ctrl" button action + digit actions chorded onto it.
+    // The partner game pattern: a "Ctrl" button action + digit actions chorded onto it.
     let config = InputConfig::new()
         .action("Ctrl", ActionKind::Button)
         .action("SelectCategory1", ActionKind::Button)

@@ -506,10 +506,10 @@ fn probe_irradiance(
     let ev = regia_render::ev100_from_luminance(all_mean);
     let mut left = regia_pt::output::preview_rgba8(&probe_plane, ev);
     let mut right = regia_pt::output::preview_rgba8(&pt_plane, ev);
-    // Mirror each half on its own (DO27 content) so the probes stay on the left.
+    // Mirror each half on its own (partner content) so the probes stay on the left.
     if mirror {
-        crate::do27::mirror_columns(&mut left, w);
-        crate::do27::mirror_columns(&mut right, w);
+        crate::partner::mirror_columns(&mut left, w);
+        crate::partner::mirror_columns(&mut right, w);
     }
     let gap = 8u32;
     let ow = w * 2 + gap;
@@ -656,7 +656,7 @@ fn contact_sheet(tiles: &[Vec<u8>], w: u32, h: u32, cols: u32) -> Vec<u8> {
 fn write_rgba(path: &Path, w: u32, h: u32, rgba: &[u8], mirror: bool) -> Result<(), LookdevError> {
     let mut px = rgba.to_vec();
     if mirror {
-        crate::do27::mirror_columns(&mut px, w);
+        crate::partner::mirror_columns(&mut px, w);
     }
     regia_pt::output::write_png(path, w, h, &px).map_err(|e| LookdevError::Config(e.to_string()))
 }
@@ -897,11 +897,11 @@ pub fn trace_and_score(
         compare::flip_heatmap_rgba8(&beauty_flip),
         albedo_rgba,
     ];
-    // Each tile is mirrored like the previews (DO27's handedness), the layout is not: the
+    // Each tile is mirrored like the previews (a partner game's handedness), the layout is not: the
     // real-time frame stays on the left.
     let tiles = tiles.map(|mut t| {
         if mirror {
-            crate::do27::mirror_columns(&mut t, w);
+            crate::partner::mirror_columns(&mut t, w);
         }
         t
     });

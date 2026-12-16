@@ -1,7 +1,7 @@
 # Narrower warms: active-frame prepare, runtime terrain, graph passes, cull-none (agents)
 
 Four host calls let a game warm what its opening frame draws and leave the rest for later
-(partner request R66, R67, R74 and R83, ADR-11035). Each keeps the image the same: a pipeline left out is
+(partner requests R66, R67, R74 and R83, ADR-11035). Each keeps the image the same: a pipeline left out is
 built later, by a warm worker or on first use, never with a different look.
 
 | Host call | What it builds now | What it leaves for later |

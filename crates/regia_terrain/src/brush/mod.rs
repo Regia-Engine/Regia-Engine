@@ -53,6 +53,8 @@
 //! authored ellipses, [`crate::holes`]).
 
 pub mod chunks;
+pub mod erosion;
+pub mod mask;
 pub mod raster;
 pub mod source;
 
@@ -65,6 +67,7 @@ use regia_core::math::det_cos;
 use serde::{Deserialize, Serialize};
 
 pub use chunks::{StrokeChunks, TileCoord, union_rect};
+pub use mask::{RegionMask, RegionMaskUndo, TerrainRegionMask};
 pub use raster::{
     BrushPixel, BrushRaster, CircleRaster, IRect, RectIter, RectRaster, SmearPixels, StampPixels,
 };
@@ -92,6 +95,14 @@ pub trait BrushValue: Copy + Default + PartialEq + std::fmt::Debug + Send + Sync
     fn to_mean(self) -> f32;
     /// `self` blended toward the neighbourhood `mean` (raw units) by `t`.
     fn smooth_to(self, mean: f32, t: f32) -> Self;
+    /// Scalar height in metres when this value type is a height sample, `None` for weights.
+    fn to_height_f64(self) -> Option<f64> {
+        None
+    }
+    /// Converts a solved height in metres back to this value type, `None` for weights.
+    fn from_height_f32(_height: f32) -> Option<Self> {
+        None
+    }
 }
 
 impl BrushValue for f32 {
@@ -109,6 +120,14 @@ impl BrushValue for f32 {
 
     fn smooth_to(self, mean: f32, t: f32) -> Self {
         self * (1.0 - t) + mean * t
+    }
+
+    fn to_height_f64(self) -> Option<f64> {
+        Some(f64::from(self))
+    }
+
+    fn from_height_f32(height: f32) -> Option<Self> {
+        Some(height)
     }
 }
 
@@ -326,6 +345,26 @@ pub enum BrushMode {
         /// Target value at `end`.
         end_value: f32,
     },
+    /// Thermal (slope talus) erosion: slides material from cells steeper than `talus` toward
+    /// lower neighbors, blended by brush coverage and strength (`Brush::alpha`).
+    ThermalErosion {
+        /// Talus slope threshold (height difference per cell, metres; `>= 0.0`).
+        talus: f32,
+        /// Number of erosion sweeps (`1..=MAX_EROSION_ITERATIONS`).
+        iterations: u32,
+    },
+    /// Hydraulic (rain/sediment) erosion: simulates water droplets over the stroked footprint,
+    /// eroding slopes and depositing sediment downhill, blended by coverage and `Brush::alpha`.
+    HydraulicErosion {
+        /// Number of erosion passes (`1..=MAX_EROSION_ITERATIONS`).
+        iterations: u32,
+        /// Rain intensity multiplier (`0.01..=10.0`).
+        rain: f32,
+        /// Sediment carrying capacity multiplier (`0.01..=10.0`).
+        sediment: f32,
+        /// Deterministic seed for droplet starting positions.
+        seed: u32,
+    },
 }
 
 impl Default for BrushMode {
@@ -367,7 +406,7 @@ impl BrushMode {
     }
 
     /// Short lower-case name (`"raise"`, `"lower"`, `"flatten"`, `"assign"`, `"smooth"`,
-    /// `"noise"`, `"ramp"`).
+    /// `"noise"`, `"ramp"`, `"thermal_erosion"`, `"hydraulic_erosion"`).
     pub fn name(&self) -> &'static str {
         match self {
             BrushMode::Raise { .. } => "raise",
@@ -377,7 +416,18 @@ impl BrushMode {
             BrushMode::Smooth { .. } => "smooth",
             BrushMode::Noise { .. } => "noise",
             BrushMode::Ramp { .. } => "ramp",
+            BrushMode::ThermalErosion { .. } => "thermal_erosion",
+            BrushMode::HydraulicErosion { .. } => "hydraulic_erosion",
         }
+    }
+
+    /// `true` for the multi-sample erosion sculpt modes (`ThermalErosion`, `HydraulicErosion`).
+    #[must_use]
+    pub fn is_erosion(&self) -> bool {
+        matches!(
+            self,
+            BrushMode::ThermalErosion { .. } | BrushMode::HydraulicErosion { .. }
+        )
     }
 
     /// The Noise offset factor at `position` (sample coordinates): `2 · value_noise2 − 1`, in
@@ -679,6 +729,12 @@ impl<V: Copy> StrokeData<V> {
         self.0.get(&position).map(|x| &x.latest_value)
     }
 
+    /// Strongest recorded brush coverage at `position` (`0.0` if untouched).
+    #[must_use]
+    pub fn strength(&self, position: IVec2) -> f32 {
+        self.0.get(&position).map_or(0.0, |x| x.strength)
+    }
+
     /// Sets the latest value of a sample recorded by [`StrokeData::update_strength`] (ignored
     /// for an unrecorded sample).
     pub fn set_latest(&mut self, position: IVec2, value: V) {
@@ -852,17 +908,37 @@ pub struct BrushStroke<V> {
     chunks: StrokeChunks,
     /// Every tile written so far (survives [`StrokeChunks::clear`]).
     tiles: BTreeSet<TileCoord>,
+    /// Optional per-sample region mask limiting the stroke.
+    mask: Option<Arc<RegionMask>>,
+    /// Erosion modes defer their multi-sample solve until a batch flush or stroke end.
+    erosion_dirty: bool,
+    /// Bounding box of samples touched by an erosion stroke.
+    erosion_bounds: Option<IRect>,
 }
 
 impl<V: BrushValue> BrushStroke<V> {
     /// A new stroke with `brush`, batching write-back per cook tile of `tile_size` samples.
     pub fn new(brush: Brush, tile_size: u32) -> Self {
+        Self::with_mask(brush, tile_size, None)
+    }
+
+    /// A new stroke with `brush` and an optional [`RegionMask`] restricting which samples change.
+    pub fn with_mask(brush: Brush, tile_size: u32, mask: Option<Arc<RegionMask>>) -> Self {
         Self {
             brush,
             pixels: StrokeData::default(),
             chunks: StrokeChunks::new(tile_size),
             tiles: BTreeSet::new(),
+            mask,
+            erosion_dirty: false,
+            erosion_bounds: None,
         }
+    }
+
+    /// `true` when an erosion stroke has new coverage waiting for [`Self::resolve_erosion`].
+    #[must_use]
+    pub fn needs_resolve(&self) -> bool {
+        self.erosion_dirty
     }
 
     /// The stroke's brush.
@@ -922,13 +998,53 @@ impl<V: BrushValue> BrushStroke<V> {
         // libms and debug/release folding, and a sample within an ulp of a heightfield
         // rounding boundary would cook to a different `u16`.
         let alpha = self.brush.falloff.evaluate(pixel.alpha);
+        let alpha = match &self.mask {
+            Some(mask) => alpha * mask.weight(pixel.position),
+            None => alpha,
+        };
+        if alpha <= 0.0 {
+            return;
+        }
         let position = pixel.position;
+        // Erosion solves over the stroke's bounding box: coverage that would grow the box past
+        // `MAX_EROSION_SOLVE_SAMPLES` is dropped before it is recorded, so the solve stays bounded
+        // and synchronous and threaded strokes still see the same samples in the same order.
+        let erosion_bounds = if self.brush.mode.is_erosion() {
+            let grown = match self.erosion_bounds {
+                None => IRect {
+                    position,
+                    size: IVec2::ONE,
+                },
+                Some(rect) => {
+                    let min_x = rect.position.x.min(position.x);
+                    let min_y = rect.position.y.min(position.y);
+                    let max_x = (rect.position.x + rect.size.x).max(position.x + 1);
+                    let max_y = (rect.position.y + rect.size.y).max(position.y + 1);
+                    IRect {
+                        position: IVec2::new(min_x, min_y),
+                        size: IVec2::new(max_x - min_x, max_y - min_y),
+                    }
+                }
+            };
+            let area = u64::from(grown.size.x.unsigned_abs()) * u64::from(grown.size.y.unsigned_abs());
+            if area > erosion::MAX_EROSION_SOLVE_SAMPLES {
+                return;
+            }
+            Some(grown)
+        } else {
+            None
+        };
         let Some(original) = self
             .pixels
             .update_strength(position, alpha, || source.read(position))
         else {
             return;
         };
+        if erosion_bounds.is_some() {
+            self.erosion_dirty = true;
+            self.erosion_bounds = erosion_bounds;
+            return;
+        }
         let alpha = self.brush.alpha * alpha;
         let result = match self.brush.mode {
             BrushMode::Raise { amount } => original.raise(amount * alpha),
@@ -953,9 +1069,74 @@ impl<V: BrushValue> BrushStroke<V> {
                 BrushMode::ramp_at(position, start, end, start_value, end_value),
                 alpha,
             ),
+            BrushMode::ThermalErosion { .. } | BrushMode::HydraulicErosion { .. } => original,
         };
         self.pixels.set_latest(position, result);
         self.chunks.write(position);
+    }
+
+    /// Runs the multi-sample erosion solver over the stroked region when new coverage arrived.
+    ///
+    /// Reads pre-stroke heights from recorded originals first, falling back to `source` for
+    /// untouched neighbors, so synchronous and threaded strokes produce identical heights bit
+    /// for bit.
+    pub fn resolve_erosion(&mut self, source: &impl StrokeSource<V>) {
+        if !self.erosion_dirty {
+            return;
+        }
+        self.erosion_dirty = false;
+        if !self.brush.mode.is_erosion() || self.brush.alpha <= 0.0 {
+            return;
+        }
+        if V::default().to_height_f64().is_none() {
+            return;
+        }
+        let Some(bounds) = self.erosion_bounds else {
+            return;
+        };
+        let grid_size = source.size();
+        let brush_alpha = f64::from(self.brush.alpha.clamp(0.0, 1.0));
+        let pixels = &self.pixels;
+        let read_height = |p: IVec2| {
+            pixels
+                .original_pixel_value(p)
+                .copied()
+                .or_else(|| source.read(p))
+                .and_then(BrushValue::to_height_f64)
+        };
+        let read_weight = |p: IVec2| f64::from(pixels.strength(p)) * brush_alpha;
+        let updated = match self.brush.mode {
+            BrushMode::ThermalErosion { talus, iterations } => {
+                erosion::solve_thermal(grid_size, bounds, talus, iterations, read_height, read_weight)
+            }
+            BrushMode::HydraulicErosion {
+                iterations,
+                rain,
+                sediment,
+                seed,
+            } => erosion::solve_hydraulic(
+                grid_size,
+                bounds,
+                erosion::HydraulicConfig {
+                    iterations,
+                    rain,
+                    sediment,
+                    seed,
+                },
+                read_height,
+                read_weight,
+            ),
+            _ => return,
+        };
+        for (pos, height) in updated {
+            let Some(val) = V::from_height_f32(height) else {
+                continue;
+            };
+            if self.pixels.latest_pixel_value(pos) != Some(&val) {
+                self.pixels.set_latest(pos, val);
+                self.chunks.write(pos);
+            }
+        }
     }
 
     /// Mean of the `(2r+1)²` neighbourhood around `position`, from the values before the
@@ -1002,6 +1183,7 @@ impl<V: BrushValue> BrushStroke<V> {
 
     /// Writes the pending samples into `target` (the terrain's live grid).
     pub fn flush(&mut self, target: &mut impl StrokeTarget<V>) -> StrokeFlush {
+        self.resolve_erosion(target);
         let size = target.size();
         let dirty = self.chunks.dirty_rect(size.x, size.y);
         let tiles = self.chunks.tiles();
@@ -1084,6 +1266,17 @@ pub enum BrushThreadMessage<V> {
         /// Cook tile size for write-back batching.
         tile_size: u32,
     },
+    /// Begin a stroke limited by an optional [`RegionMask`].
+    StartStrokeMasked {
+        /// The brush.
+        brush: Brush,
+        /// The grid before the stroke.
+        source: Arc<GridSnapshot<V>>,
+        /// Cook tile size for write-back batching.
+        tile_size: u32,
+        /// Optional per-sample region mask limiting the stroke.
+        mask: Option<Arc<RegionMask>>,
+    },
     /// No more pixels for the current stroke.
     EndStroke,
     /// Paint one sample.
@@ -1111,6 +1304,24 @@ impl<V> BrushSender<V> {
                 brush,
                 source,
                 tile_size,
+            })
+            .is_ok()
+    }
+
+    /// Begins a stroke limited by an optional [`RegionMask`]. Returns `false` when the worker is gone.
+    pub fn start_stroke_masked(
+        &self,
+        brush: Brush,
+        source: Arc<GridSnapshot<V>>,
+        tile_size: u32,
+        mask: Option<Arc<RegionMask>>,
+    ) -> bool {
+        self.0
+            .send(BrushThreadMessage::StartStrokeMasked {
+                brush,
+                source,
+                tile_size,
+                mask,
             })
             .is_ok()
     }
@@ -1231,10 +1442,16 @@ pub fn accept_messages<V: BrushValue>(
                     let _ = events.send(BrushThreadEvent::Batch(batch));
                 }
             }
-        } else if let Some((stroke, source)) = worker.as_mut().filter(|(s, _)| s.pending() > 0) {
-            // Out of pixels: hand the computed samples over before blocking.
-            let batch = stroke.take_batch(source.size());
-            let _ = events.send(BrushThreadEvent::Batch(batch));
+        } else if let Some((stroke, source)) = worker
+            .as_mut()
+            .filter(|(s, _)| s.pending() > 0 || s.needs_resolve())
+        {
+            // Out of pixels: resolve any pending erosion and hand computed samples over before blocking.
+            stroke.resolve_erosion(source.as_ref());
+            if stroke.pending() > 0 {
+                let batch = stroke.take_batch(source.size());
+                let _ = events.send(BrushThreadEvent::Batch(batch));
+            }
         } else {
             match receiver.recv() {
                 Ok(message) => handle_message(message, &mut worker, &mut buffer, events),
@@ -1263,6 +1480,15 @@ fn handle_message<V: BrushValue>(
             end_stroke(worker, buffer, events);
             *worker = Some((BrushStroke::new(brush, tile_size), source));
         }
+        BrushThreadMessage::StartStrokeMasked {
+            brush,
+            source,
+            tile_size,
+            mask,
+        } => {
+            end_stroke(worker, buffer, events);
+            *worker = Some((BrushStroke::with_mask(brush, tile_size, mask), source));
+        }
         BrushThreadMessage::EndStroke => end_stroke(worker, buffer, events),
         BrushThreadMessage::Pixel(pixel) => {
             if !buffer.push(pixel) {
@@ -1289,6 +1515,7 @@ fn end_stroke<V: BrushValue>(
     while let Some(pixel) = buffer.pop() {
         stroke.draw_pixel(source.as_ref(), pixel);
     }
+    stroke.resolve_erosion(source.as_ref());
     let size = source.size();
     if stroke.pending() > 0 {
         let batch = stroke.take_batch(size);
@@ -1319,8 +1546,19 @@ pub fn stroke_heights(
     path: &[Vec2],
     tile_size: u32,
 ) -> StrokeRecord<f32> {
+    stroke_heights_masked(map, brush, path, tile_size, None)
+}
+
+/// [`stroke_heights`] limited by an optional [`RegionMask`].
+pub fn stroke_heights_masked(
+    map: &mut crate::TerrainMap,
+    brush: &Brush,
+    path: &[Vec2],
+    tile_size: u32,
+    mask: Option<Arc<RegionMask>>,
+) -> StrokeRecord<f32> {
     let _span = tracing::info_span!(target: "regia_terrain", "brush.stroke_heights").entered();
-    let mut stroke = BrushStroke::new(*brush, tile_size);
+    let mut stroke = BrushStroke::with_mask(*brush, tile_size, mask);
     let scale = map_scale(map);
     let value = path.first().map_or(0.0, |p| map.sample_bilinear(p.x, p.y));
     let mut prev: Option<Vec2> = None;
@@ -1786,5 +2024,155 @@ mod tests {
         assert_eq!(shape, BrushShape::Circle { radius: 6.0 });
         assert!(shape.contains(Vec2::ZERO, Vec2::new(5.9, 0.0)));
         assert!(!shape.contains(Vec2::ZERO, Vec2::new(6.1, 0.0)));
+    }
+
+    #[test]
+    fn threaded_erosion_matches_synchronous_bit_for_bit_and_honors_mask() {
+        let n = 33u32;
+        let heights: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let c = (i % n) as f32;
+                let r = (i / n) as f32;
+                let ridge = (10.0 - (c - 16.0).abs() * 1.5).max(0.0);
+                8.0 + ridge + (r * 0.25).sin() * 1.5
+            })
+            .collect();
+        let map = TerrainMap::from_heights(n, n, heights, 32.0, 100.0, 0.0).expect("map");
+        let mut mask = RegionMask::new(n, n).expect("mask");
+        // Mask only the left half (col < 17): cols >= 17 must stay untouched bit for bit.
+        mask.set_rect(0, 0, 17, n, 255);
+        let mask = Arc::new(mask);
+        let path = [Vec2::new(0.0, -4.0), Vec2::new(0.0, 4.0)];
+
+        for mode in [
+            BrushMode::ThermalErosion {
+                talus: 0.1,
+                iterations: 10,
+            },
+            BrushMode::HydraulicErosion {
+                iterations: 8,
+                rain: 1.2,
+                sediment: 1.2,
+                seed: 19,
+            },
+        ] {
+            let brush = Brush {
+                hardness: 0.4,
+                alpha: 0.85,
+                ..circle(7.0, mode)
+            };
+            let mut sync_map = map.clone();
+            let sync_record =
+                stroke_heights_masked(&mut sync_map, &brush, &path, 16, Some(Arc::clone(&mask)));
+            assert!(!sync_record.is_empty(), "{mode:?} must change masked heights");
+
+            // Every sample outside the mask (col >= 17) must be bit-for-bit untouched.
+            for r in 0..n {
+                for c in 17..n {
+                    let i = (r * n + c) as usize;
+                    assert_eq!(
+                        sync_map.heights()[i].to_bits(),
+                        map.heights()[i].to_bits(),
+                        "{mode:?} touched unmasked sample ({c}, {r})"
+                    );
+                }
+            }
+
+            let thread = BrushThread::<f32>::spawn().expect("spawn");
+            let mut live = map.clone();
+            let snapshot = Arc::new(GridSnapshot::capture(&live));
+            assert!(
+                thread
+                    .sender()
+                    .start_stroke_masked(brush, snapshot, 16, Some(Arc::clone(&mask)))
+            );
+            let scale = map_scale(&live);
+            let mut prev: Option<Vec2> = None;
+            for p in &path {
+                let s = world_to_sample(&live, p.x, p.y);
+                let sender = thread.sender();
+                match prev {
+                    None => brush.stamp(s, scale, |q, a| {
+                        sender.draw_pixel(q, a, 0.0);
+                    }),
+                    Some(start) => brush.smear(start, s, scale, |q, a| {
+                        sender.draw_pixel(q, a, 0.0);
+                    }),
+                }
+                prev = Some(s);
+            }
+            assert!(thread.sender().end_stroke());
+            let record = loop {
+                match thread.wait().expect("worker alive") {
+                    BrushThreadEvent::Batch(batch) => {
+                        batch.apply(&mut live);
+                    }
+                    BrushThreadEvent::Finished(record) => break record,
+                }
+            };
+            assert_eq!(record, sync_record, "{mode:?} threaded record == sync record");
+            assert!(
+                live.heights()
+                    .iter()
+                    .zip(sync_map.heights())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{mode:?} threaded heights == sync heights bit for bit"
+            );
+        }
+    }
+
+    #[test]
+    fn erosion_stroke_coverage_is_capped_to_the_solve_limit() {
+        // 801 × 801 samples at 1 m. Each stamp is small (well inside `BRUSH_PIXEL_SANITY_LIMIT`),
+        // but a diagonal run of stamps grows the stroke's bounding box to about 760 × 760
+        // samples, more than `MAX_EROSION_SOLVE_SAMPLES`.
+        let n = 801u32;
+        let heights: Vec<f32> = (0..n * n).map(|i| ((i % n) as f32 * 0.37).sin() * 4.0).collect();
+        let map = TerrainMap::from_heights(n, n, heights, 800.0, 100.0, 0.0).expect("map");
+        let brush = Brush {
+            hardness: 1.0,
+            ..circle(
+                20.0,
+                BrushMode::ThermalErosion {
+                    talus: 0.1,
+                    iterations: 1,
+                },
+            )
+        };
+        let mut stroke = BrushStroke::<f32>::new(brush, 16);
+        for k in 0..=37u8 {
+            let at = 30.0 + f32::from(k) * 20.0;
+            stroke.stamp(&map, Vec2::new(at, at), map_scale(&map), 0.0);
+        }
+        let bounds = stroke.erosion_bounds.expect("erosion coverage");
+        let area = u64::from(bounds.size.x.unsigned_abs()) * u64::from(bounds.size.y.unsigned_abs());
+        assert!(
+            area <= erosion::MAX_EROSION_SOLVE_SAMPLES,
+            "erosion solve box {}×{} exceeds the cap",
+            bounds.size.x,
+            bounds.size.y
+        );
+        assert!(stroke.touched() as u64 <= erosion::MAX_EROSION_SOLVE_SAMPLES);
+        assert!(stroke.touched() > 0);
+
+        // Samples outside the capped box stay untouched bit for bit.
+        let mut eroded = map.clone();
+        let record = stroke.finish_into(&mut eroded);
+        assert!(!record.is_empty(), "the capped region still erodes");
+        let inside = |c: u32, r: u32| {
+            let (c, r) = (c as i32, r as i32);
+            c >= bounds.position.x
+                && r >= bounds.position.y
+                && c < bounds.position.x + bounds.size.x
+                && r < bounds.position.y + bounds.size.y
+        };
+        for r in 0..n {
+            for c in 0..n {
+                if !inside(c, r) {
+                    let i = (r * n + c) as usize;
+                    assert_eq!(eroded.heights()[i].to_bits(), map.heights()[i].to_bits());
+                }
+            }
+        }
     }
 }

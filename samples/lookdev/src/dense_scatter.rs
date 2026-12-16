@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT-0
-//! Denser rock scatter on DO27's maps for the density bench.
+//! Denser rock scatter on a partner game's maps for the density bench.
 //!
-//! DO27's environment art is adding much denser ground scatter on Mars after the NASA photo
+//! A partner game's environment art is adding much denser ground scatter on Mars after the NASA photo
 //! comparison (densely strewn stones, cracked bedrock, basalt). This module builds the
-//! variants the bench measures without touching DO27's content:
+//! variants the bench measures without touching a partner game's content:
 //!
-//! - [`BenchScatter::Scan`]: the scatter the DO27 shell ships, `scatter/<planet>.scatter.ron`
+//! - [`BenchScatter::Scan`]: the scatter the partner shell ships, `scatter/<planet>.scatter.ron`
 //!   with its CC0 scan-kit meshes (`scatter/<planet>/<class>/*.gltf`, three authored LODs and
 //!   their own albedo / normal / AO maps), loaded read-only from the content drop.
 //! - [`BenchScatter::Map`]: the map's derived `maps/<map>/scatter.ron` class summary with the
@@ -32,7 +32,7 @@ use crate::{LookdevError, Planet};
 pub enum BenchScatter {
     /// `maps/<map>/scatter.ron` with procedural stand-ins (the bench's default).
     Map,
-    /// `scatter/<planet>.scatter.ron` with DO27's scan-kit meshes (what the shell ships).
+    /// `scatter/<planet>.scatter.ron` with a partner game's scan-kit meshes (what the shell ships).
     Scan,
 }
 
@@ -68,7 +68,7 @@ pub fn scan_texture_max(max_scale_m: f32) -> u32 {
     want.next_power_of_two().clamp(256, 1024)
 }
 
-/// DO27's shipped scatter set for `planet` (`scatter/<planet>.scatter.ron`).
+/// A partner game's shipped scatter set for `planet` (`scatter/<planet>.scatter.ron`).
 ///
 /// # Errors
 ///
@@ -107,7 +107,7 @@ pub fn scan_library(content: &Path, set: &ScatterSet) -> Result<ScatterLibrary, 
     for (mesh, max_scale) in largest {
         let path = content.join(mesh);
         let (mut meshes, mut materials) = (Vec::new(), Vec::new());
-        crate::do27::load_gltf_capped(
+        crate::partner::load_gltf_capped(
             &path,
             false,
             0,
@@ -298,11 +298,11 @@ pub fn install(
     factor: f32,
     levers: DensityLevers,
 ) -> Result<ScatterSet, LookdevError> {
-    let map_dir = content.join("maps").join(crate::do27::map_name(planet));
+    let map_dir = content.join("maps").join(crate::partner::map_name(planet));
     let (base, library) = match source {
         BenchScatter::Map => {
-            let set = crate::do27::load_scatter_set(&map_dir, &terrain.layers)?;
-            let library = crate::do27::rock_library(planet, &set);
+            let set = crate::partner::load_scatter_set(&map_dir, &terrain.layers)?;
+            let library = crate::partner::rock_library(planet, &set);
             (set, library)
         }
         BenchScatter::Scan => {
@@ -312,7 +312,7 @@ pub fn install(
         }
     };
     let (set, library) = apply_levers(&densify(&base, factor), &library, levers);
-    let holes = terrain.do27.as_ref().map(|d| d.map.holes.clone());
+    let holes = terrain.partner.as_ref().map(|d| d.map.holes.clone());
     let field_source = regia_terrain::ScatterSource {
         map: Arc::new(terrain.map.clone()),
         holes: holes.filter(|h| !h.is_empty()),

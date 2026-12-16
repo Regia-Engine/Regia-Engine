@@ -12,7 +12,9 @@
 
 pub mod agent;
 pub(crate) mod autosave;
+mod canvas;
 mod clipboard;
+mod keys;
 pub mod panel;
 
 use std::path::{Path, PathBuf};
@@ -64,8 +66,14 @@ pub struct BtEditor {
     pub watch: Option<u64>,
     /// The watched tree's live state while the game plays.
     pub live: Option<LiveView>,
+    /// The watched tree's recent ticks (node statuses per tick) for stepping back through them,
+    /// jumping to a node's changes and breaking on a node starting or finishing (view state, off
+    /// the undo stack).
+    pub history: crate::ai_history::TickHistory<BtStatus>,
     /// Panel state (text fields, discard warning).
     pub ui: panel::PanelState,
+    canvas: canvas::Cache,
+    key_catalog: keys::KeyCatalog,
 }
 
 impl BtEditor {
@@ -93,9 +101,8 @@ impl BtEditor {
         self.path = path;
         self.saved = None;
         self.session = crate::graph_kit::tabs::new_session();
-        self.ui.clipboard_selection.clear();
-        self.ui.clipboard_layout.clear();
-        self.ui.clipboard_at = [0.0, 0.0];
+        self.key_catalog = keys::KeyCatalog::default();
+        self.ui.reset_document_state();
         self.revision += 1;
         self.selected = None;
         self.toast = "new tree".into();
@@ -114,9 +121,8 @@ impl BtEditor {
         self.saved = Some(self.doc.clone());
         self.path = Some(path.to_path_buf());
         self.session = crate::graph_kit::tabs::new_session();
-        self.ui.clipboard_selection.clear();
-        self.ui.clipboard_layout.clear();
-        self.ui.clipboard_at = [0.0, 0.0];
+        self.key_catalog = keys::KeyCatalog::default();
+        self.ui.reset_document_state();
         self.revision += 1;
         self.selected = None;
         self.toast = format!("opened {}", path.display());
@@ -329,16 +335,21 @@ fn commit_clipboard(world: &mut World, label: &str, after: BehaviorTreeDef, layo
 /// into [`BtEditor::live`]; with no play session it clears them. Does nothing until the editor
 /// resource exists (the panel was opened).
 pub fn pump(edit: &mut World, session: Option<&mut PieSession>) {
+    pump_world(edit, session.map(|s| s.app.world_mut()));
+}
+
+/// [`pump`] against any play world (the headless tests drive one directly).
+pub fn pump_world(edit: &mut World, play: Option<&mut World>) {
     let Some(mut editor) = edit.get_resource_mut::<BtEditor>() else {
         return;
     };
-    let Some(session) = session else {
+    let Some(play) = play else {
         editor.agents.clear();
         editor.live = None;
+        editor.history.go_live();
         return;
     };
     let _span = tracing::debug_span!(target: "regia_editor", "bt_editor_pump").entered();
-    let play = session.app.world_mut();
     let mut agents: Vec<u64> = {
         let mut query = play.query::<(Entity, &BehaviorTree)>();
         query.iter(play).map(|(e, _)| e.to_bits()).collect()
@@ -371,6 +382,51 @@ pub fn pump(edit: &mut World, session: Option<&mut PieSession>) {
         }),
         _ => None,
     };
+    let hit = record_history(&mut editor);
+    if hit.is_some() {
+        edit.get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
+            .push(crate::pie::PieRequest::Pause);
+    }
+}
+
+/// Records the live view's tick into [`BtEditor::history`]; a node counts as active while it is
+/// running. Returns the breakpoint that fired, if any.
+fn record_history(editor: &mut BtEditor) -> Option<crate::ai_history::BreakHit> {
+    let live = editor.live.take()?;
+    if live.ticks == 0 {
+        editor.live = Some(live);
+        return None;
+    }
+    // The node count is the layout key: a resized tree starts a new ring, and breakpoints past
+    // the new length are dropped. The status slice already lives on the live view, so a repeated
+    // editor frame of the same tick does not allocate.
+    let nodes = live.node_status.len();
+    editor.history.retain_breaks_below(nodes);
+    let hit = editor
+        .history
+        .record(live.entity, nodes as u64, live.ticks, &live.node_status, |s| {
+            *s == BtStatus::Running
+        });
+    editor.live = Some(live);
+    hit
+}
+
+/// The node statuses the outline shows: the pinned history frame while stepping through history,
+/// else the live statuses when the running tree is the open document.
+#[must_use]
+pub fn shown_statuses(editor: &BtEditor) -> Option<&[BtStatus]> {
+    statuses_shown(editor.live.as_ref(), &editor.history)
+}
+
+/// [`shown_statuses`] from the two fields it reads, so a caller holding a borrow of another
+/// field (the canvas projection) can still ask.
+#[must_use]
+pub(crate) fn statuses_shown<'a>(
+    live: Option<&'a LiveView>,
+    history: &'a crate::ai_history::TickHistory<BtStatus>,
+) -> Option<&'a [BtStatus]> {
+    let live = live.filter(|l| l.matches_document)?;
+    Some(crate::ai_history::pinned_nodes(history).unwrap_or(&live.node_status))
 }
 
 #[cfg(test)]
@@ -396,6 +452,154 @@ mod tests {
             literal_hi: None,
             rhs_key: None,
         }
+    }
+
+    /// Runs two ticks, succeeds on the third, and repeats.
+    #[derive(Default)]
+    struct Pulse(u32);
+
+    impl regia_ai::BtTask for Pulse {
+        fn tick(&mut self, _ctx: &mut regia_ai::BtContext<'_>) -> BtStatus {
+            self.0 += 1;
+            if self.0.is_multiple_of(3) {
+                BtStatus::Success
+            } else {
+                BtStatus::Running
+            }
+        }
+    }
+
+    impl regia_ai::BtTaskRegistration for Pulse {
+        fn construct() -> Box<dyn regia_ai::BtTask> {
+            Box::new(Pulse::default())
+        }
+        fn task_type_path() -> &'static str {
+            "editor_test::Pulse"
+        }
+    }
+
+    fn call(world: &mut World, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let (_, handler) = agent::methods()
+            .into_iter()
+            .find(|(s, _)| s.name == method)
+            .unwrap_or_else(|| panic!("no method {method}"));
+        handler(world, &params).unwrap_or_else(|e| panic!("{method}: {e:?}"))
+    }
+
+    fn pause_requested(edit: &World) -> bool {
+        edit.get_resource::<crate::pie::PieRequests>()
+            .is_some_and(|r| r.queue.contains(&crate::pie::PieRequest::Pause))
+    }
+
+    #[test]
+    fn prf_17_bt_history_steps_back_jumps_to_changes_and_breaks_on_exit() {
+        let mut registry = BtTaskRegistry::default();
+        registry.register::<Pulse>();
+        let mut builder = regia_ai::BehaviorTreeBuilder::new();
+        let leaf = builder.leaf("pulse", "editor_test::Pulse");
+        let root = builder.sequence("seq", vec![leaf]);
+        let def = builder.build(root);
+        let tree = BehaviorTree::compile(&def, &registry).expect("compiles");
+        let mut play = regia_app::prelude::App::new();
+        play.add_plugins((regia_app::prelude::MinimalPlugins, regia_ai::AiPlugin));
+        regia_app::enable_fixed_step(&mut play, 60.0);
+        play.world_mut().spawn(tree);
+        let mut edit_w = World::new();
+        edit_w.insert_resource(UndoStack::new());
+        edit_w.get_resource_or_insert_with(BtEditor::default).doc = def;
+        for _ in 0..12 {
+            play.update();
+            pump_world(&mut edit_w, Some(play.world_mut()));
+        }
+        let state = call(
+            &mut edit_w,
+            "editor.bt_history",
+            serde_json::json!({ "node": leaf }),
+        );
+        assert!(
+            state["frames"].as_u64().unwrap_or(0) >= 6,
+            "ticks recorded: {state}"
+        );
+        assert_eq!(state["live"], true);
+        let changes: Vec<u64> = serde_json::from_value(state["node_changes"].clone()).expect("ticks");
+        assert!(changes.len() >= 2, "the leaf finished and restarted: {state}");
+        // Step back one tick: the outline shows that tick's statuses, not the live ones.
+        let newest = state["newest_tick"].as_u64().expect("newest");
+        let back = call(
+            &mut edit_w,
+            "editor.bt_history_control",
+            serde_json::json!({ "step": -1 }),
+        );
+        assert_eq!(back["live"], false);
+        let shown_tick = back["moved_to"].as_u64().expect("moved");
+        assert!(shown_tick < newest);
+        {
+            let editor = edit_w.resource::<BtEditor>();
+            let frame = editor.history.view().expect("a frame").clone();
+            assert_eq!(frame.tick, shown_tick);
+            assert_eq!(shown_statuses(editor), Some(frame.nodes.as_slice()));
+        }
+        // Jump to the leaf's previous change: the frame where its status flipped.
+        let jumped = call(
+            &mut edit_w,
+            "editor.bt_history_control",
+            serde_json::json!({ "change": "previous", "node": leaf }),
+        );
+        let at = jumped["moved_to"].as_u64().expect("a change");
+        assert!(changes.contains(&at) && at < shown_tick, "{jumped}");
+        // Break when the leaf finishes: play is asked to pause on that tick and the cursor pins it.
+        call(
+            &mut edit_w,
+            "editor.bt_history_control",
+            serde_json::json!({ "break": "exit", "node": leaf }),
+        );
+        call(
+            &mut edit_w,
+            "editor.bt_history_control",
+            serde_json::json!({ "live": true }),
+        );
+        assert!(!pause_requested(&edit_w));
+        for _ in 0..6 {
+            play.update();
+            pump_world(&mut edit_w, Some(play.world_mut()));
+            if pause_requested(&edit_w) {
+                break;
+            }
+        }
+        assert!(
+            pause_requested(&edit_w),
+            "the exit breakpoint asked play to pause"
+        );
+        let state = call(&mut edit_w, "editor.bt_history", serde_json::json!({}));
+        assert_eq!(state["last_hit"]["edge"], "exit");
+        assert_eq!(state["last_hit"]["node"], leaf);
+        assert_eq!(state["cursor"], state["last_hit"]["tick"]);
+        assert_eq!(state["shown"]["statuses"][leaf], "success");
+        // Bad controls name their reason.
+        let (_, handler) = agent::methods()
+            .into_iter()
+            .find(|(s, _)| s.name == "editor.bt_history_control")
+            .expect("method");
+        let reason = |params: serde_json::Value, world: &mut World| {
+            handler(world, &params)
+                .expect_err("refused")
+                .data
+                .and_then(|d| d["reason"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        assert_eq!(reason(serde_json::json!({}), &mut edit_w), "bad_params");
+        assert_eq!(
+            reason(serde_json::json!({ "step": 1, "live": true }), &mut edit_w),
+            "bad_params"
+        );
+        assert_eq!(
+            reason(serde_json::json!({ "break": "enter", "node": 99 }), &mut edit_w),
+            "bad_node"
+        );
+        assert_eq!(
+            reason(serde_json::json!({ "break": "sideways", "node": 0 }), &mut edit_w),
+            "bad_edge"
+        );
     }
 
     #[test]
@@ -427,6 +631,44 @@ mod tests {
         let err = edit(&mut world, "bad", None, &[add(DefKind::Leaf, Some(3))]).expect_err("refused");
         assert_eq!(err.error.code, "bad_node");
         assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    }
+
+    #[test]
+    fn behavior_tree_canvas_keeps_declarations_with_their_tab_during_global_undo() {
+        use crate::graph_kit::tabs::{self, Action};
+
+        let mut world = World::new();
+        let mut first = BtEditor::default();
+        first.new_tree(None);
+        let first_id = first.session;
+        first
+            .key_catalog
+            .replace(vec!["alert".into()])
+            .expect("declare key");
+        world.insert_resource(first);
+        edit(
+            &mut world,
+            "add condition",
+            None,
+            &[add(DefKind::Condition, None)],
+        )
+        .expect("add condition");
+        keys::set_key(&mut world, 0, keys::KeyField::Key, "alert").expect("choose key");
+
+        tabs::run::<BtEditor>(&mut world, Action::New).expect("open second tab");
+        assert!(world.resource::<BtEditor>().key_catalog.names().is_empty());
+        world
+            .resource_mut::<BtEditor>()
+            .key_catalog
+            .replace(vec!["ready".into()])
+            .expect("declare second key");
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(world.resource::<BtEditor>().key_catalog.names(), ["ready"]);
+
+        tabs::run::<BtEditor>(&mut world, Action::Switch(first_id)).expect("switch to first tab");
+        let editor = world.resource::<BtEditor>();
+        assert_eq!(editor.key_catalog.names(), ["alert"]);
+        assert!(editor.doc.nodes[0].key.is_empty());
     }
 
     #[test]

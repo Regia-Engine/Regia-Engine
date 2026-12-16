@@ -7,7 +7,9 @@
 //! rigid-body lateral load transfer `m·a·h/t`, the load-sensitivity factor, the friction ellipse,
 //! a held car that does not creep, and momentum shared with a free platform.
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder, RigidBodyHandle};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::{RigidBodyBuilder, RigidBodyHandle};
 use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::PhysicsWorld;
@@ -19,39 +21,47 @@ use regia_physics::vehicle_tire::{LateralCurve, SlipTire, TireModel};
 const DT: f32 = 1.0 / 60.0;
 const G: f32 = 9.81;
 
+/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -G, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(Vec3::new(0.0, -G, 0.0), DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(Vec3::new(0.0, -G, 0.0)),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// A world with a flat plane at y = 0, 4 km across.
@@ -686,14 +696,16 @@ fn two_slip_runs_give_the_same_trajectory() {
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 const PIN_SLIP: u64 = 0xb1c5_7498_5338_8708;
 
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 #[test]
 fn the_slip_trajectory_keeps_its_pinned_bits() {
@@ -703,10 +715,16 @@ fn the_slip_trajectory_keeps_its_pinned_bits() {
 
 /// `PIN_SLIP` with `physics-cross-platform-determinism` on (rapier's `enhanced-determinism`
 /// float path): one value for every target (ADR-10139).
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 const PIN_SLIP_ENHANCED: u64 = 0x502b_9a88_70de_3bf0;
 
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 #[test]
 fn the_slip_trajectory_keeps_its_enhanced_determinism_bits() {
     let trace = slip_trace();

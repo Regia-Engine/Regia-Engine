@@ -294,6 +294,11 @@ pub struct AssetServer {
     /// `assets/` plus the project's overlay roots, for sources read directly
     /// ([`Self::source_path`], ADR-8845).
     source_roots: crate::overlay_roots::SourceRoots,
+    /// Old asset paths and where they moved (ADR-14445): every mounted pak's redirect entry in
+    /// mount order, then the project's `assets/.redirects.ron` ([`Self::redirects`]).
+    redirects: crate::redirects::Redirects,
+    /// Old paths already reported by [`Self::id_for_path`], so each is logged once.
+    redirect_logged: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 impl AssetServer {
@@ -354,6 +359,8 @@ impl AssetServer {
             pushed: crate::push::PushedIds::shared(),
             load_times: crate::load_times::LoadTimes::default(),
             source_roots,
+            redirects: crate::redirects::Redirects::new(),
+            redirect_logged: parking_lot::Mutex::default(),
         };
 
         // Counted loads of the built-in kinds (`load::<CpuMesh>`, ...), ADR-7256.
@@ -364,6 +371,7 @@ impl AssetServer {
         // partial mount set would hide a damaged install behind exit code 0.
         server.mount_content_paks()?;
         server.reindex_manifest();
+        server.reload_redirects();
 
         Ok(server)
     }
@@ -668,17 +676,97 @@ impl AssetServer {
     /// The first entry of a duplicated path wins, the same rule as
     /// [`AssetManifest::id_for_path`]. A path that already uses `/` is borrowed. A path with `\`
     /// is copied with those separators rewritten to `/` ([`asset_path_slash_copies`]).
+    ///
+    /// A path the manifest does not list is looked up in the redirect table ([`Self::redirects`],
+    /// ADR-14445): an asset moved away from it still resolves, and the first such lookup of each
+    /// old path logs one `info` line (target `regia::asset`) naming the old and the new path. A
+    /// redirect never shadows a real asset, because the manifest is asked first.
     pub fn id_for_path(&self, path: &str) -> Option<AssetId> {
         self.path_lookups.fetch_add(1, Ordering::Relaxed);
-        let result = if path.contains('\\') {
+        let norm = if path.contains('\\') {
             note_asset_path_slash_copy();
-            let norm = path.replace('\\', "/");
-            self.manifest.id_for_path(&norm)
+            std::borrow::Cow::Owned(path.replace('\\', "/"))
         } else {
-            self.manifest.id_for_path(path)
+            std::borrow::Cow::Borrowed(path)
         };
+        let mut result = self.manifest.id_for_path(&norm);
+        if result.is_none() && !self.redirects.is_empty() {
+            result = self.follow_redirect(&norm);
+        }
         crate::access_trace::note_resolve(path, result.is_some());
         result
+    }
+
+    /// The asset an old path (`assets/<p>`, optionally `#<sub-asset>`) moved to: the redirect's
+    /// new path looked up in the manifest, else the redirect's stored id (whole assets only).
+    fn follow_redirect(&self, path: &str) -> Option<AssetId> {
+        let (base, sub) = match path.split_once('#') {
+            Some((base, sub)) => (base, Some(sub)),
+            None => (path, None),
+        };
+        if !base.starts_with("assets/") {
+            return None;
+        }
+        let redirect = self.redirects.get(base)?;
+        let target = match sub {
+            Some(sub) => format!("{}#{sub}", redirect.to),
+            None => redirect.to.clone(),
+        };
+        let id = self
+            .manifest
+            .id_for_path(&target)
+            .or_else(|| (sub.is_none() && !redirect.id.is_nil()).then_some(redirect.id))?;
+        if self.redirect_logged.lock().insert(base.to_owned()) {
+            info!(
+                target: "regia::asset",
+                "asset path {base} moved to {}; resolved through the redirect table (update the reference to the new path)",
+                redirect.to
+            );
+        }
+        Some(id)
+    }
+
+    /// The redirect table path lookups fall back to (ADR-14445): each mounted pak's redirects in
+    /// mount order, then the project's `assets/.redirects.ron` (later sources win per old path).
+    #[must_use]
+    pub fn redirects(&self) -> &crate::redirects::Redirects {
+        &self.redirects
+    }
+
+    /// Re-reads the redirect table from the mounted paks and the project file, for example after
+    /// the editor moved an asset. A project file that does not parse logs a warning and is skipped.
+    pub fn reload_redirects(&mut self) {
+        let mut table = crate::redirects::Redirects::new();
+        for pak in &self.mounted_paks {
+            if !pak.reader.contains(crate::redirects::REDIRECTS_ENTRY_ID) {
+                continue;
+            }
+            match pak
+                .reader
+                .read_decompressed(crate::redirects::REDIRECTS_ENTRY_ID)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    crate::redirects::Redirects::from_ron_bytes(&bytes).map_err(|e| e.to_string())
+                }) {
+                Ok(from_pak) => {
+                    let cycles = table.merge(&from_pak);
+                    if !cycles.is_empty() {
+                        warn!(target: "regia::asset", pak = %pak.name, "pak redirects form a cycle with earlier paks; dropped: {}", cycles.join(", "));
+                    }
+                }
+                Err(e) => warn!(target: "regia::asset", pak = %pak.name, "pak redirect table skipped: {e}"),
+            }
+        }
+        match crate::redirects::Redirects::load(&self.settings.project_root) {
+            Ok(project) => {
+                let cycles = table.merge(&project);
+                if !cycles.is_empty() {
+                    warn!(target: "regia::asset", "project redirects form a cycle with pak redirects; dropped: {}", cycles.join(", "));
+                }
+            }
+            Err(e) => warn!(target: "regia::asset", "project redirect table skipped: {e}"),
+        }
+        self.redirects = table;
     }
 
     /// How many times [`Self::id_for_path`] has run on this server.
@@ -1682,6 +1770,7 @@ impl AssetServer {
         self.manifest.note_entries_changed();
         self.manifest.entries = entries;
         self.reindex_manifest();
+        self.reload_redirects();
     }
 
     /// Re-reads the dev cache's path manifest (a live cook may have added assets). Pak entries
@@ -1701,6 +1790,7 @@ impl AssetServer {
             .entries
             .extend(cache.entries.into_iter().filter(|e| !pak_paths.contains(&e.path)));
         self.reindex_manifest();
+        self.reload_redirects();
     }
 
     /// Project root.

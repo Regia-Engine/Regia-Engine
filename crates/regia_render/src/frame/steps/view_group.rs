@@ -149,6 +149,9 @@ impl FrameRenderer {
         // Whatever fills the visibility texture this frame.
         let visibility_active = contact_active || sun_traced;
         let forward_tier = self.frame_forward_tier(scene.quality.forward_lite);
+        // The probes' flat sky is one color: the tint times the ambient color.
+        let [tint_r, tint_g, tint_b, _] = self.flat_ambient_row();
+        let ambient_tint = [tint_r, tint_g, tint_b];
         let pipes = self.pipes.as_mut().expect("pipelines");
         if self.ao_sampler.is_none() {
             self.ao_sampler = Some(d.create_sampler(&wgpu::SamplerDescriptor {
@@ -204,6 +207,7 @@ impl FrameRenderer {
                 view_pass,
                 linear_hdr,
                 origin_offset: self.origin_offset,
+                ambient_tint,
             },
         );
         let baked_buffers = if baked_lit {
@@ -248,6 +252,11 @@ impl FrameRenderer {
             self.view_bgs.clear();
             self.many_light_view_gen = self.many_light.generation();
         }
+        // A resized far-band occluder storage buffer drops the view groups that bind the old one.
+        if self.mesh_occluder_far_gen != self.mesh_occluder_far_view_gen {
+            self.view_bgs.clear();
+            self.mesh_occluder_far_view_gen = self.mesh_occluder_far_gen;
+        }
         // The forward pass's blue-noise table (ADR-2652): this frame's, when it uses one.
         let blue_noise_view = self.blue_noise.active().map(|noise| noise.view.clone());
         let Some(tviews) = self.translucent_maps.receiver_views() else {
@@ -287,6 +296,7 @@ impl FrameRenderer {
                 gi_grid_buf: &self.gi_grid_buf,
                 ground_bounce_buf: &self.ground_bounce_buf,
                 mesh_occluder_buf: &self.mesh_occluder_buf,
+                mesh_occluder_far_buf: &self.mesh_occluder_far_buf,
                 ltc_view: &self.ltc_view,
                 probe_atlas: &self.probe_atlas,
                 studio: &self.studio,

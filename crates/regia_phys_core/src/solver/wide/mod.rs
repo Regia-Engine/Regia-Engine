@@ -4,12 +4,10 @@
 // src/wide4.c, src/wide8.c and src/contact_solver_wide.inl, MIT licence.
 //! Wide SIMD solver primitives and contact solver.
 //!
-//! [`crate::Mode::Fast`] with `ExecConfig::wide_solver` on runs colored contacts through one
-//! canonical wide arithmetic on every backend: platform SIMD lanes (`Sse2W4` / `Avx2W8` on
-//! `x86_64`, `NeonW4` on `aarch64`) or the scalar-lane backends (`ScalarW4` / `ScalarW8`, no
-//! intrinsics), single-threaded or across worker threads, with bit-identical results for every
-//! width and worker count. [`crate::Mode::Strict`] and default Fast steps do not use this module;
-//! they run the scalar reference solver.
+//! Scalar row expression order is shared by isolated rows and every lane backend. Strict uses
+//! `ScalarW4` on one thread without invoking the task executor. Fast selects scalar or hardware
+//! lanes and worker count through execution settings. Contacts with several manifolds or hit events
+//! retain scalar stages within their graph color; overflow remains serial and first.
 
 pub(crate) mod contact;
 pub(crate) mod dispatch;

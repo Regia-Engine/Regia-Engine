@@ -44,18 +44,19 @@
 
 pub(crate) mod contact;
 pub mod schedule;
+mod support;
 pub(crate) mod sync_buf;
 pub mod tasks;
 pub mod wide;
 
-use crate::body::{Body, NULL};
+use crate::body::{Body, MotionLocks, NULL};
 use crate::constants::{
     GYROSCOPIC_ITERATIONS, MAX_ROTATION, OVERFLOW_INDEX, PI, RELAX_ITERATIONS, SOLVER_ITERATIONS,
 };
 use crate::det_math::{DetMath, Mode};
 use crate::float::{det_max, det_min};
 use crate::island::AWAKE_SET;
-use crate::joint::{JointBody, JointContext, JointSet};
+use crate::joint::{JointBody, JointContext};
 use crate::linalg::sqrt;
 use crate::linalg::{Mat3, Quaternion, Vec3, mul_add};
 use crate::world::World;
@@ -138,6 +139,13 @@ impl BodyState {
     };
 }
 
+/// Linear speed policy for continuous-collision bullets during one step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BulletSpeed {
+    WorldLimit,
+    Uncapped,
+}
+
 /// The step's constants (Box3D's `b3StepContext`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StepContext {
@@ -153,15 +161,16 @@ pub(crate) struct StepContext {
     pub restitution_iterations: usize,
     pub contact_speed: f32,
     pub max_linear_speed: f32,
+    pub bullet_speed: BulletSpeed,
     pub enable_warm_starting: bool,
 }
 
 impl StepContext {
-    pub fn new(world: &World, dt: f32) -> Self {
-        Self::with_substeps(world, dt, world.def.substeps.max(1))
+    pub fn new(world: &World, dt: f32, bullet_speed: BulletSpeed) -> Self {
+        Self::with_substeps(world, dt, world.def.substeps.max(1), bullet_speed)
     }
 
-    fn with_substeps(world: &World, dt: f32, substeps: usize) -> Self {
+    fn with_substeps(world: &World, dt: f32, substeps: usize, bullet_speed: BulletSpeed) -> Self {
         let def = &world.def;
         let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
         let h = dt / substeps as f32;
@@ -192,83 +201,111 @@ impl StepContext {
             restitution_iterations: def.restitution_iterations,
             contact_speed: det_max(def.contact_speed, 0.0),
             max_linear_speed: def.max_linear_speed,
+            bullet_speed,
             enable_warm_starting: def.enable_warm_starting,
         }
     }
 }
 
-/// Box3D's `b3IntegrateVelocitiesTask`: gravity, forces and damping, then the implicit gyroscopic
-/// torque in body axes, for the awake-body slice starting at `start`.
-pub(crate) fn integrate_velocities_range(
-    bodies: &[Body],
-    awake_bodies: &[i32],
-    states: &mut [BodyState],
-    start: usize,
-    ctx: &StepContext,
-) {
-    let h = ctx.h;
-    let len = states.len();
-    for (state, &body_id) in states.iter_mut().zip(awake_bodies[start..start + len].iter()) {
-        let b = &bodies[body_id as usize];
-        // Temporary kinematic ragdoll parts retain mass for restoration, but their velocity targets
-        // must bypass damping and gyroscopic torque just as they bypass forces and gravity.
+/// Body inputs shared by all velocity integrations at the same substep size. Only gyroscopic
+/// torque needs the body's inertia tensor and the current angular velocity on every substep.
+struct VelocityStep {
+    dv: Vec3,
+    linear_damping: f32,
+    dw: Vec3,
+    angular_damping: f32,
+    locks: MotionLocks,
+    gyro_body: i32,
+}
+
+impl VelocityStep {
+    fn prepare(b: &Body, id: i32, h: f32, gravity: Vec3, external: &[Option<(Vec3, Vec3)>]) -> Option<Self> {
+        // Kinematic targets can retain ragdoll mass for restoration.
         if !b.is_dynamic() && b.mass > 0.0 {
-            continue;
+            return None;
         }
-        let linear_damping = 1.0 / (1.0 + h * b.linear_damping);
-        let angular_damping = 1.0 / (1.0 + h * b.angular_damping);
+        let linear_damping = if b.linear_damping == 0.0 {
+            1.0
+        } else {
+            1.0 / (1.0 + h * b.linear_damping)
+        };
+        let angular_damping = if b.angular_damping == 0.0 {
+            1.0
+        } else {
+            1.0 / (1.0 + h * b.angular_damping)
+        };
         let gravity_scale = if b.inv_mass > 0.0 { b.gravity_scale } else { 0.0 };
-        let mut dv = Vec3::blend2(h * b.inv_mass, b.force, h * gravity_scale, ctx.gravity);
+        let mut dv = Vec3::blend2(h * b.inv_mass, b.force, h * gravity_scale, gravity);
         let dw = b.inv_inertia_world.mul_v(b.torque).scale(h);
         if b.motion_locks.any_linear() {
             dv = b.motion_locks.mask_linear(dv);
         }
-        state.v = mul_add(dv, linear_damping, state.v);
-        state.w = mul_add(dw, angular_damping, state.w);
-        if !b.motion_locks.is_empty() {
-            state.v = b.motion_locks.mask_linear(state.v);
-            state.w = b.motion_locks.mask_angular(state.w);
+        let (dv, dw) = external
+            .get(b.local_index as usize)
+            .copied()
+            .flatten()
+            .unwrap_or((dv, dw));
+        Some(Self {
+            dv,
+            linear_damping,
+            dw,
+            angular_damping,
+            locks: b.motion_locks,
+            gyro_body: if b.gyroscopic { id } else { NULL },
+        })
+    }
+
+    fn apply(&self, state: &mut BodyState, bodies: &[Body], h: f32) {
+        state.v = mul_add(self.dv, self.linear_damping, state.v);
+        state.w = mul_add(self.dw, self.angular_damping, state.w);
+        if !self.locks.is_empty() {
+            state.v = self.locks.mask_linear(state.v);
+            state.w = self.locks.mask_angular(state.w);
         }
 
-        if b.gyroscopic {
-            let q = state.dq.mul_quat(b.transform.q);
-            let omega1 = q.inv_rotate(state.w);
-            let mut omega2 = omega1;
-            let i = b.inertia;
-            let (i00, i01, i02, i11, i12, i22) = (i.cx.x, i.cy.x, i.cz.x, i.cy.y, i.cz.y, i.cz.z);
-            for _ in 0..GYROSCOPIC_ITERATIONS {
-                let (w1, w2, w3) = (omega2.x, omega2.y, omega2.z);
-                let iw1 = i00 * w1 + i01 * w2 + i02 * w3;
-                let iw2 = i01 * w1 + i11 * w2 + i12 * w3;
-                let iw3 = i02 * w1 + i12 * w2 + i22 * w3;
-                let d = omega2 - omega1;
-                let rhs = Vec3::new(
-                    i00 * d.x + i01 * d.y + i02 * d.z + h * (w2 * iw3 - w3 * iw2),
-                    i01 * d.x + i11 * d.y + i12 * d.z + h * (w3 * iw1 - w1 * iw3),
-                    i02 * d.x + i12 * d.y + i22 * d.z + h * (w1 * iw2 - w2 * iw1),
-                );
-                let jacobian = Mat3 {
-                    cx: Vec3::new(
-                        i00 + h * (w2 * i02 - w3 * i01),
-                        i01 + h * (w3 * i00 - w1 * i02 - iw3),
-                        i02 + h * (w1 * i01 - w2 * i00 + iw2),
-                    ),
-                    cy: Vec3::new(
-                        i01 + h * (w2 * i12 - w3 * i11 + iw3),
-                        i11 + h * (w3 * i01 - w1 * i12),
-                        i12 + h * (w1 * i11 - w2 * i01 - iw1),
-                    ),
-                    cz: Vec3::new(
-                        i02 + h * (w2 * i22 - w3 * i12 - iw2),
-                        i12 + h * (w3 * i02 - w1 * i22 + iw1),
-                        i22 + h * (w1 * i12 - w2 * i02),
-                    ),
-                };
-                omega2 -= jacobian.solve(rhs);
-            }
-            state.w = q.rotate(omega2);
+        if self.gyro_body != NULL {
+            integrate_gyroscopic(state, &bodies[self.gyro_body as usize], h);
         }
     }
+}
+
+fn integrate_gyroscopic(state: &mut BodyState, b: &Body, h: f32) {
+    let q = state.dq.mul_quat(b.transform.q);
+    let omega1 = q.inv_rotate(state.w);
+    let mut omega2 = omega1;
+    let i = b.inertia;
+    let (i00, i01, i02, i11, i12, i22) = (i.cx.x, i.cy.x, i.cz.x, i.cy.y, i.cz.y, i.cz.z);
+    for _ in 0..GYROSCOPIC_ITERATIONS {
+        let (w1, w2, w3) = (omega2.x, omega2.y, omega2.z);
+        let iw1 = i00 * w1 + i01 * w2 + i02 * w3;
+        let iw2 = i01 * w1 + i11 * w2 + i12 * w3;
+        let iw3 = i02 * w1 + i12 * w2 + i22 * w3;
+        let d = omega2 - omega1;
+        let rhs = Vec3::new(
+            i00 * d.x + i01 * d.y + i02 * d.z + h * (w2 * iw3 - w3 * iw2),
+            i01 * d.x + i11 * d.y + i12 * d.z + h * (w3 * iw1 - w1 * iw3),
+            i02 * d.x + i12 * d.y + i22 * d.z + h * (w1 * iw2 - w2 * iw1),
+        );
+        let jacobian = Mat3 {
+            cx: Vec3::new(
+                i00 + h * (w2 * i02 - w3 * i01),
+                i01 + h * (w3 * i00 - w1 * i02 - iw3),
+                i02 + h * (w1 * i01 - w2 * i00 + iw2),
+            ),
+            cy: Vec3::new(
+                i01 + h * (w2 * i12 - w3 * i11 + iw3),
+                i11 + h * (w3 * i01 - w1 * i12),
+                i12 + h * (w1 * i11 - w2 * i01 - iw1),
+            ),
+            cz: Vec3::new(
+                i02 + h * (w2 * i22 - w3 * i12 - iw2),
+                i12 + h * (w3 * i02 - w1 * i22 + iw1),
+                i22 + h * (w1 * i12 - w2 * i02),
+            ),
+        };
+        omega2 -= jacobian.solve(rhs);
+    }
+    state.w = q.rotate(omega2);
 }
 
 /// Box3D's `b3IntegratePositionsTask`: clamp speeds, then advance the position and rotation deltas,
@@ -282,20 +319,29 @@ pub(crate) fn integrate_positions_range(
 ) {
     let h = ctx.h;
     let max_linear_speed = ctx.max_linear_speed;
+    let max_linear_speed_sq = max_linear_speed * max_linear_speed;
     let max_angular_speed = MAX_ROTATION * ctx.inv_dt;
+    let max_angular_speed_sq = max_angular_speed * max_angular_speed;
     let len = states.len();
     for (state, &body_id) in states.iter_mut().zip(awake_bodies[start..start + len].iter()) {
-        let b = &bodies[body_id as usize];
         let v2 = state.v.length_squared();
-        if v2 > max_linear_speed * max_linear_speed {
+        if v2 > max_linear_speed_sq
+            && (ctx.bullet_speed == BulletSpeed::WorldLimit || !bodies[body_id as usize].is_bullet)
+        {
             state.v = state.v.scale(max_linear_speed / sqrt(v2));
         }
         let w2 = state.w.length_squared();
-        if w2 > max_angular_speed * max_angular_speed && !b.allow_fast_rotation {
+        if w2 > max_angular_speed_sq && !bodies[body_id as usize].allow_fast_rotation {
             state.w = state.w.scale(max_angular_speed / sqrt(w2));
         }
         state.dp = mul_add(state.dp, h, state.v);
-        state.dq = state.dq.integrate(state.w.scale(h));
+        if state.w.x.to_bits() != 0
+            || state.w.y.to_bits() != 0
+            || state.w.z.to_bits() != 0
+            || state.dq != Quaternion::IDENTITY
+        {
+            state.dq = state.dq.integrate(state.w.scale(h));
+        }
     }
 }
 
@@ -304,7 +350,16 @@ pub(crate) fn integrate_positions_range(
 fn integrate_velocities(world: &World, states: &mut [BodyState], indices: &[usize], ctx: &StepContext) {
     let awake = &world.sets[AWAKE_SET as usize].bodies;
     for &index in indices {
-        integrate_velocities_range(&world.bodies, awake, &mut states[index..=index], index, ctx);
+        let id = awake[index];
+        if let Some(step) = VelocityStep::prepare(
+            &world.bodies[id as usize],
+            id,
+            ctx.h,
+            ctx.gravity,
+            &world.solver_scratch.support.external,
+        ) {
+            step.apply(&mut states[index], &world.bodies, ctx.h);
+        }
     }
 }
 
@@ -320,12 +375,18 @@ fn integrate_positions(world: &World, states: &mut [BodyState], indices: &[usize
 /// Counters from the last solve, for tests and benches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SolveStats {
-    /// Touching contacts solved.
+    /// Prepared contact manifold rows and joints solved.
     pub constraints: usize,
     /// Of those, contacts in the overflow color.
     pub overflow_constraints: usize,
     /// Awake bodies integrated.
     pub awake_bodies: usize,
+    /// Contact manifold rows prepared in SIMD lane groups, excluding padding and repeated solves.
+    pub wide_rows: usize,
+    /// Contact manifold rows prepared individually, excluding joints and repeated solves.
+    pub scalar_rows: usize,
+    /// Stack islands whose previous support reactions passed the hold check without re-solving.
+    pub held_islands: usize,
 }
 
 /// Optional constraint hook solved inside the Soft Step substeps alongside contacts.
@@ -342,31 +403,53 @@ pub(crate) trait SubstepConstraintHook {
     fn post_solve_substep(&mut self, _world: &World, _states: &mut [BodyState], _ctx: &StepContext) {}
 }
 
+/// Crate-internal handle to a [`DetMath`] provider that preserves `Sync` when statically known.
+#[derive(Clone, Copy)]
+pub(crate) enum SolverMath<'a> {
+    /// Statically `Sync` math provider (all built-in providers used by [`World::step`] and
+    /// [`World::step_with`]), safe to carry into a persistent multi-worker solver session.
+    Sync(&'a (dyn DetMath + Sync)),
+    /// Caller-supplied `&dyn DetMath` from [`World::step_with_math`], kept on the calling thread.
+    Local(&'a dyn DetMath),
+}
+
+impl<'a> SolverMath<'a> {
+    #[inline(always)]
+    pub fn as_dyn(self) -> &'a dyn DetMath {
+        match self {
+            Self::Sync(m) => m,
+            Self::Local(m) => m,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_sync(self) -> Option<&'a (dyn DetMath + Sync)> {
+        match self {
+            Self::Sync(m) => Some(m),
+            Self::Local(_) => None,
+        }
+    }
+}
+
 /// The constraint and velocity part of a step: writes the awake bodies' states into
 /// `world.solver_scratch.states` for finalize.
 ///
-/// [`Mode::Strict`] always runs the scalar reference solver (one thread, one order on every target).
-/// [`Mode::Fast`] runs the wide solver ([`wide`]) on `executor` when [`crate::ExecConfig`] turns
-/// `wide_solver` on and the world fits it (see `wide::dispatch::wide_eligible`), and the scalar
-/// reference solver otherwise, so a default Fast step hashes like Strict. Every wide backend and
-/// worker count produces the same bits, so the worker count and SIMD width never move a result.
+/// Strict uses scalar lane groups on one thread without invoking the executor. Fast selects
+/// its lane backend and workers through execution settings. Both retain the same row expressions
+/// and overflow/color order. A non-default schedule or disabled Fast grouping uses scalar rows.
 pub(crate) fn solve_contacts(
     world: &mut World,
     ctx: &StepContext,
-    math: &dyn DetMath,
+    math: SolverMath<'_>,
     hook: Option<&mut dyn SubstepConstraintHook>,
     executor: &dyn TaskExecutor,
 ) -> SolveStats {
-    // Hit candidates are per step; the wide path records none, so clear them for both paths.
     world.hit_candidates.clear();
-    if matches!(world.def.mode, Mode::Fast)
-        && world.exec.wide_solver
-        && hook.is_none()
-        && wide::dispatch::wide_eligible(world)
-    {
-        return wide::dispatch::solve_fast(world, ctx, executor);
+    support::prepare(world, ctx, math.as_dyn(), hook.is_some());
+    if world.schedule.is_default() && (world.def.mode == Mode::Strict || world.exec.wide_solver) {
+        return wide::dispatch::solve_staged(world, ctx, math, hook, executor);
     }
-    solve_reference(world, ctx, math, hook)
+    solve_reference(world, ctx, math.as_dyn(), hook)
 }
 
 /// The scalar reference solver (Box3D's `b3SolverStep`, single-threaded), optionally running a
@@ -382,50 +465,45 @@ fn solve_reference(
     let mut states = core::mem::take(&mut world.solver_scratch.states);
     states.clear();
     states.extend(world.sets[AWAKE_SET as usize].bodies.iter().map(|&id| {
-        let b = &world.bodies[id as usize];
-        BodyState {
-            v: b.linear_velocity,
-            pad0: 0.0,
-            w: b.angular_velocity,
-            pad1: 0.0,
-            dp: Vec3::ZERO,
-            flags: if b.is_dynamic() { BODY_STATE_DYNAMIC } else { 0 },
-            dq: Quaternion::IDENTITY,
-        }
+        world
+            .solver_scratch
+            .support
+            .body_state(&world.bodies[id as usize])
     }));
 
-    // Overflow first, then the colors in index order.
-    let mut order: Vec<i32> = world.graph.colors[OVERFLOW_INDEX].contacts.clone();
+    // Overflow first, then the colors in index order, reusing solver scratch buffers.
+    let mut order = core::mem::take(&mut world.solver_scratch.contact_order);
+    order.clear();
+    order.extend_from_slice(&world.graph.colors[OVERFLOW_INDEX].contacts);
     let overflow_constraints = order.len();
     for color in world.graph.colors.iter().take(OVERFLOW_INDEX) {
         order.extend_from_slice(&color.contacts);
     }
-    let joint_order: Vec<i32> = if world.joints.joints.is_empty() {
-        Vec::new()
-    } else {
-        let lists = world.joints.color_lists();
-        JointSet::stage_order(&lists)
-    };
-    let joint_bodies: Vec<JointBody> = if joint_order.is_empty() {
-        Vec::new()
-    } else {
-        world
-            .bodies
-            .iter()
-            .map(|b| JointBody {
-                transform: b.transform,
-                center: b.center,
-                local_center: b.local_center,
-                inv_mass: b.inv_mass,
-                inv_inertia_world: b.inv_inertia_world,
-                state_index: if b.set_index == AWAKE_SET {
-                    b.local_index
-                } else {
-                    NULL
-                },
-            })
-            .collect()
-    };
+    let mut joint_color_lists = core::mem::take(&mut world.solver_scratch.joint_color_lists);
+    let mut joint_order = core::mem::take(&mut world.solver_scratch.joint_order);
+    world
+        .joints
+        .fill_stage_order(&mut joint_color_lists, &mut joint_order);
+    let mut joint_bodies = core::mem::take(&mut world.solver_scratch.joint_bodies);
+    joint_bodies.clear();
+    if !joint_order.is_empty() {
+        joint_bodies.extend(world.bodies.iter().map(|b| JointBody {
+            transform: b.transform,
+            center: b.center,
+            local_center: b.local_center,
+            inv_mass: if b.motion_locks.all_linear() {
+                0.0
+            } else {
+                b.inv_mass
+            },
+            inv_inertia_world: b.inv_inertia_world,
+            state_index: if b.set_index == AWAKE_SET {
+                b.local_index
+            } else {
+                NULL
+            },
+        }));
+    }
     // Always reset the per-step joint readback so a world whose last joint was destroyed reports
     // no stale threshold events.
     world.joints.begin_step();
@@ -458,6 +536,7 @@ fn solve_reference(
     };
     let neg_hit_threshold = -world.def.hit_event_threshold;
     let mut constraint_count = 0;
+    let mut scalar_rows = 0;
     let capture_substeps = world.capture_wants_substeps();
     for multiplier in [
         schedule::SubstepMultiplier::One,
@@ -482,7 +561,12 @@ fn solve_reference(
         let batch_ctx = if multiplier == schedule::SubstepMultiplier::One {
             *ctx
         } else {
-            StepContext::with_substeps(world, ctx.dt, ctx.substeps.saturating_mul(multiplier.factor()))
+            StepContext::with_substeps(
+                world,
+                ctx.dt,
+                ctx.substeps.saturating_mul(multiplier.factor()),
+                ctx.bullet_speed,
+            )
         };
         let ctx = &batch_ctx;
         let jctx = JointContext {
@@ -545,6 +629,7 @@ fn solve_reference(
                         ctx,
                     ));
                     constraint_count += 1;
+                    scalar_rows += 1;
                 }
             }
             for &id in &joint_order {
@@ -636,7 +721,7 @@ fn solve_reference(
                 world.capture_substep(&states, u32::try_from(substep).unwrap_or(u32::MAX), ctx.dt);
             }
         }
-        let any_restitution = contacts_by_band.iter().flatten().any(|c| c.restitution > 0.0);
+        let any_restitution = contacts_by_band.iter().flatten().any(|c| c.has_restitution());
         if ctx.restitution_iterations > 0 && any_restitution {
             for _ in 0..ctx.restitution_iterations {
                 for c in contacts_by_band.iter_mut().flatten() {
@@ -662,7 +747,14 @@ fn solve_reference(
         constraints: constraint_count,
         overflow_constraints,
         awake_bodies: awake_count,
+        wide_rows: 0,
+        scalar_rows,
+        held_islands: world.solver_scratch.support.held_islands,
     };
+    world.solver_scratch.contact_order = order;
+    world.solver_scratch.joint_color_lists = joint_color_lists;
+    world.solver_scratch.joint_order = joint_order;
+    world.solver_scratch.joint_bodies = joint_bodies;
     world.solver_scratch.states = states;
     stats
 }
@@ -697,7 +789,7 @@ mod tests {
     }
 
     /// Counts hook calls and records the substep counts it sees; adds no constraint rows.
-    #[derive(Default)]
+    #[derive(Debug, Default, PartialEq, Eq)]
     struct CountingHook {
         prepares: usize,
         base_substeps: usize,
@@ -827,5 +919,313 @@ mod tests {
         assert_eq!(hook.pre_solves, substeps);
         assert_eq!(hook.post_solves, substeps);
         assert_eq!(hook.solves, substeps * (SOLVER_ITERATIONS + RELAX_ITERATIONS));
+    }
+    fn mixed_feature_world(mode: Mode) -> World {
+        use crate::geom::mesh::{Mesh, MeshData, MeshDef};
+        use crate::joint::JointProfile;
+        use crate::ragdoll::RagdollSettings;
+        use crate::{BodyDef, BodyType, MotionLocks, Shape, ShapeDef, WorldDef};
+        use std::sync::Arc;
+
+        let mut world = World::new(WorldDef {
+            mode,
+            enable_sleep: false,
+            ..WorldDef::default()
+        });
+        let flat = MeshData::create_grid(32, 16, 1.0, 1, true).expect("mesh floor");
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::ZERO,
+                ShapeDef::new(Shape::mesh(Mesh::from_data(Arc::new(flat)))),
+            ))
+            .expect("floor body");
+        // Two sloped faces give a box two different contact normals on one mesh body.
+        let vertices = [
+            Vec3::new(-1.0, 0.2, -1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.2, -1.0),
+            Vec3::new(-1.0, 0.2, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.2, 1.0),
+        ];
+        let indices = [0, 3, 4, 0, 4, 1, 1, 4, 5, 1, 5, 2];
+        let valley = MeshData::build(&MeshDef::new(&vertices, &indices)).expect("valley mesh");
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::new(0.0, 1.0, 0.0),
+                ShapeDef::new(Shape::mesh(Mesh::from_data(Arc::new(valley)))),
+            ))
+            .expect("valley body");
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(0.0, 1.55, 0.0),
+                ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+            ))
+            .expect("box spanning valley");
+        RagdollSettings::humanoid(Vec3::new(-4.0, 0.5, 0.0), JointProfile::JOINT_HEAVY)
+            .create_ragdoll(&mut world, 0)
+            .expect("ragdoll");
+        for x in 0..4 {
+            for layer in 0..3 {
+                world
+                    .create_body(&BodyDef::new(
+                        BodyType::Dynamic,
+                        Vec3::new(3.0 + x as f32 * 1.5, 0.49 + layer as f32, -3.0),
+                        ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+                    ))
+                    .expect("regular box");
+            }
+        }
+        let locked = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(3.0, 0.49, 1.0),
+            ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+        );
+        let locked = world.create_body(&locked).expect("locked box");
+        world.set_motion_locks(
+            locked,
+            MotionLocks {
+                linear_x: true,
+                angular_z: true,
+                ..MotionLocks::NONE
+            },
+        );
+        let mut hit = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(5.0, 0.49, 1.0),
+            ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+        );
+        hit.shape.enable_hit_events = true;
+        hit.linear_velocity.y = -2.0;
+        world.create_body(&hit).expect("hit-event box");
+        world
+    }
+
+    #[test]
+    fn mixed_feature_world_strict_equals_fast_every_step() {
+        use crate::contact::sim::SIM_ENABLE_HIT_EVENT;
+        use crate::{ExecConfig, SimdWidth, StateHash};
+        const STEPS: usize = 30;
+        const DT: f32 = 1.0 / 60.0;
+        let mut strict = mixed_feature_world(Mode::Strict);
+        let mut hook = CountingHook::default();
+        let mut reference = Vec::with_capacity(STEPS);
+        let mut saw_multiple_manifolds = false;
+        let mut saw_hit_contact = false;
+        for _ in 0..STEPS {
+            strict.step_with_hook(DT, &mut hook);
+            reference.push(strict.state_hash());
+            for c in strict.contacts.iter().filter(|c| c.alive) {
+                saw_multiple_manifolds |= c.sim.manifold_count > 1;
+                saw_hit_contact |= c.sim.flags & SIM_ENABLE_HIT_EVENT != 0;
+            }
+        }
+        assert!(
+            saw_multiple_manifolds,
+            "fixture must exercise several manifolds on one contact"
+        );
+        assert!(saw_hit_contact, "fixture must exercise hit-event contact rows");
+        assert!(strict.joint_count() > 0);
+        assert!(strict.bodies.iter().any(|b| b.motion_locks.any_linear()));
+        let mut missing_wide = Vec::new();
+        for width in [
+            SimdWidth::Scalar4,
+            SimdWidth::Scalar8,
+            SimdWidth::W4,
+            SimdWidth::W8,
+            SimdWidth::Auto,
+        ] {
+            for workers in [1, 2, 4, 8, 16] {
+                let mut fast = mixed_feature_world(Mode::Fast);
+                fast.set_exec_config(ExecConfig {
+                    wide_solver: true,
+                    worker_count: workers,
+                    simd_width: width,
+                    ..ExecConfig::default()
+                });
+                let mut fast_hook = CountingHook::default();
+                let mut wide_rows = 0;
+                for (step, &expected) in reference.iter().enumerate() {
+                    fast.step_with_hook(DT, &mut fast_hook);
+                    assert_eq!(
+                        fast.state_hash(),
+                        expected,
+                        "step {step}, {width:?}, {workers} workers"
+                    );
+                    wide_rows += fast.last_solve_stats().wide_rows;
+                }
+                assert_eq!(fast_hook, hook, "hook stages: {width:?}, {workers} workers");
+                fast.validate().expect("valid mixed world");
+                if wide_rows == 0 {
+                    missing_wide.push((width, workers));
+                }
+            }
+        }
+        assert!(
+            missing_wide.is_empty(),
+            "mixed worlds used no wide rows: {missing_wide:?}"
+        );
+    }
+
+    #[test]
+    fn one_special_contact_does_not_demote_the_world() {
+        use crate::joint::DistanceJointDef;
+        use crate::{BodyDef, BodyType, ExecConfig, Shape, ShapeDef, WorldDef};
+        let mut world = World::new(WorldDef {
+            mode: Mode::Fast,
+            enable_sleep: false,
+            ..WorldDef::default()
+        });
+        world.set_exec_config(ExecConfig {
+            wide_solver: true,
+            ..ExecConfig::default()
+        });
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::ZERO,
+                ShapeDef::new(Shape::half_space(Vec3::Y, 0.0)),
+            ))
+            .expect("floor");
+        let mut boxes = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            let mut def = BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new((i % 50) as f32 * 2.0, 0.49, (i / 50) as f32 * 2.0),
+                ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+            );
+            def.shape.enable_hit_events = i == 1999;
+            boxes.push(world.create_body(&def).expect("box"));
+        }
+        world
+            .create_distance_joint(
+                boxes[0],
+                boxes[1],
+                &DistanceJointDef {
+                    length: 2.0,
+                    ..DistanceJointDef::default()
+                },
+            )
+            .expect("one joint");
+        world.step(1.0 / 60.0);
+        let stats = world.last_solve_stats();
+        let total = stats.wide_rows + stats.scalar_rows;
+        assert_eq!(total, 2000, "all boxes must contact the ground");
+        assert!(
+            stats.wide_rows * 100 >= total * 95,
+            "wide coverage below 95 percent: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn scalar_packaging_and_schedule_fallback_keep_canonical_results() {
+        use crate::{BodyId, ExecConfig, SimdWidth, StateHash};
+        for scheduled in [false, true] {
+            let mut strict = mixed_feature_world(Mode::Strict);
+            let mut scalar = mixed_feature_world(Mode::Fast);
+            let mut wide = mixed_feature_world(Mode::Fast);
+            scalar.set_exec_config(ExecConfig {
+                wide_solver: false,
+                force_scalar_sat: true,
+                ..ExecConfig::default()
+            });
+            wide.set_exec_config(ExecConfig {
+                worker_count: 4,
+                simd_width: SimdWidth::Auto,
+                force_scalar_sat: true,
+                ..ExecConfig::default()
+            });
+            if scheduled {
+                for world in [&mut strict, &mut scalar, &mut wide] {
+                    let dynamic = world
+                        .bodies
+                        .iter()
+                        .position(Body::is_dynamic)
+                        .expect("dynamic body");
+                    let id = BodyId::from_raw(dynamic as i32);
+                    world
+                        .set_body_substep_multiplier(id, schedule::SubstepMultiplier::Two)
+                        .expect("substep request");
+                    world
+                        .set_contact_priority(BodyId::from_raw(0), id, 2)
+                        .expect("priority request");
+                }
+            }
+            for tick in 0..30 {
+                strict.step(1.0 / 60.0);
+                scalar.step(1.0 / 60.0);
+                wide.step(1.0 / 60.0);
+                assert_eq!(
+                    strict.state_hash(),
+                    scalar.state_hash(),
+                    "scalar tick {tick}, scheduled={scheduled}"
+                );
+                assert_eq!(
+                    strict.state_hash(),
+                    wide.state_hash(),
+                    "wide tick {tick}, scheduled={scheduled}"
+                );
+                if scheduled {
+                    assert_eq!(wide.last_solve_stats().wide_rows, 0);
+                }
+            }
+            if !scheduled {
+                assert!(wide.last_solve_stats().wide_rows > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn planar_motion_locks_keep_contact_rows_wide() {
+        use crate::{BodyDef, BodyType, ExecConfig, MotionLocks, Shape, ShapeDef, StateHash, WorldDef};
+        let build = |mode| {
+            let mut world = World::new(WorldDef {
+                mode,
+                enable_sleep: false,
+                ..WorldDef::default()
+            });
+            world
+                .create_body(&BodyDef::new(
+                    BodyType::Static,
+                    Vec3::new(0.0, -0.5, 0.0),
+                    ShapeDef::new(Shape::cuboid(10.0, 0.5, 10.0)),
+                ))
+                .expect("floor");
+            for x in 0..8 {
+                let id = world
+                    .create_body(&BodyDef::new(
+                        BodyType::Dynamic,
+                        Vec3::new(x as f32 - 4.0, 0.49, 0.0),
+                        ShapeDef::new(Shape::cuboid(0.4, 0.5, 0.4)),
+                    ))
+                    .expect("box");
+                world.set_motion_locks(
+                    id,
+                    MotionLocks {
+                        linear_z: true,
+                        angular_x: true,
+                        angular_y: true,
+                        ..MotionLocks::NONE
+                    },
+                );
+            }
+            world
+        };
+        let mut strict = build(Mode::Strict);
+        let mut fast = build(Mode::Fast);
+        fast.set_exec_config(ExecConfig {
+            worker_count: 4,
+            ..ExecConfig::default()
+        });
+        for _ in 0..60 {
+            strict.step(1.0 / 60.0);
+            fast.step(1.0 / 60.0);
+            assert_eq!(strict.state_hash(), fast.state_hash());
+            assert_eq!(fast.last_solve_stats().wide_rows, 8);
+            assert_eq!(fast.last_solve_stats().scalar_rows, 0);
+        }
     }
 }

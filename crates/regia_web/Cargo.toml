@@ -11,8 +11,11 @@ publish.workspace = true
 workspace = true
 
 [lib]
-# `cdylib` is the wasm module; `rlib` lets the tests and the native core link it.
-crate-type = ["cdylib", "rlib"]
+# Keep plain `rlib` in the manifest so Cargo retains per-dependency metadata hashing when native
+# workspace crates (`regia_agent`, `regia`, `regia_test_utils`) link `regia_web`; declaring
+# `cdylib` here disables extra-filename hashing and causes cross-command fingerprint clobbering.
+# Wasm builds request the `cdylib` output via `cargo rustc --lib --crate-type cdylib` (ADR-15561).
+crate-type = ["rlib"]
 
 [features]
 # Deterministic allocation refusal for acceptance harnesses; never enable in shipping output.

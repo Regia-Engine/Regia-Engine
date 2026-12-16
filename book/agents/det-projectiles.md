@@ -184,3 +184,6 @@ The `projectile_mix` golden scenario (seeded shots of four kinds against ground,
 a crate and four bodies, under changing wind, on four worlds) pins the bits per target: see
 "Determinism goldens". `cargo xtask det-golden run --legs host,qemu` runs it with the other engine
 scenarios.
+
+Hull parts that are convex planes, including a rewound pose, are `detsim.projectile_hull_cast`
+([Projectile hulls](projectile-hulls.md)).

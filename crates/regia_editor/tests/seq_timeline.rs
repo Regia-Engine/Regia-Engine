@@ -106,6 +106,9 @@ fn float_track(name: &str, keys: &[(f32, f32)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 

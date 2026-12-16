@@ -1510,6 +1510,7 @@ mod tests {
             time: 0.5,
             name: "step".into(),
             payload: None,
+            duration: None,
         });
         let compressed = compress_clip(&clip, None, &CompressionSettings::default());
         assert_eq!(compressed.notifies.len(), 1);

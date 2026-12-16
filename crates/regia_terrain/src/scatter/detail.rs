@@ -2,7 +2,7 @@
 //! Opt-in detail limits that make dense rock scatter cheap ([`ScatterDetail`], work item
 //! scatter-density).
 //!
-//! A ground densely strewn with small stones (DO27's Mars after the NASA photo comparison) is
+//! A ground densely strewn with small stones (a partner game's Mars after the NASA photo comparison) is
 //! mostly pebbles a few centimetres across. Past a few tens of metres each covers less than a
 //! pixel: drawing it costs a triangle setup per sub-pixel triangle, an instance in every cull,
 //! and a shadow caster in every cascade page, and adds nothing to the image the terrain's own
@@ -43,7 +43,7 @@ pub struct ScatterDetail {
 }
 
 impl Default for ScatterDetail {
-    /// The work item's recommendation for a dense ground (measured on DO27's Switchbacks at 10×):
+    /// The work item's recommendation for a dense ground (measured on a partner game's Switchbacks at 10×):
     /// shrink out below 1 px radius (2 px wide) at 1440p, no shadow-map shadows from stones
     /// under 12 cm radius.
     fn default() -> Self {

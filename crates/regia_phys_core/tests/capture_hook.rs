@@ -44,6 +44,13 @@ struct Counting;
 
 thread_local! {
     // `const`-initialized with no destructor, so the allocator can read it at any time on any thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "the pthread-backed TLS macro places this const initializer in a non-const helper"
+        )
+    )]
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -649,4 +656,19 @@ fn user_draws_reach_the_next_step() {
     assert_eq!(users, vec![0, 1, 0]);
     assert_eq!(log.calls[1].user.as_ref().unwrap()[0], draw);
     assert_eq!(log_off.lock().unwrap().calls[0].user, None);
+}
+
+#[test]
+fn an_empty_solver_batch_has_no_substep_capture() {
+    for mode in [Mode::Strict, Mode::Fast] {
+        let mut w = world(mode, 4);
+        ground(&mut w);
+        let (recorder, log) = Recorder::new(CaptureChannels::BODIES, true);
+        w.set_observer(Some(recorder));
+        w.step(DT);
+        w.step(DT);
+        let log = log.lock().unwrap();
+        assert_eq!(log.calls.len(), 2, "{mode:?}");
+        assert!(log.calls.iter().all(|call| call.substep.is_none()), "{mode:?}");
+    }
 }

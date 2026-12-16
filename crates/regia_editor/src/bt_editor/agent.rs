@@ -13,6 +13,7 @@ use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ai::bt_edit::{self, BtOp, BtSeverity};
 use regia_ecs::prelude::*;
 
+use super::keys::{self, KeyField};
 use super::panel::{self, kind_name};
 use super::{BtEditor, diagnose, edit, palette_tasks, resolve_path};
 
@@ -105,6 +106,55 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         ),
         (
             m(
+                "editor.bt_canvas",
+                "bt_canvas",
+                "Read the open tree's card layout, traversal badges, stacked rows and declared blackboard keys.",
+                &[],
+                "{ revision, root, cards: [{ node, order, parent, row, column, modifiers: [{ node, order }] }], keys }",
+                false,
+            ),
+            bt_canvas as Handler,
+        ),
+        (
+            m(
+                "editor.bt_key_catalog",
+                "bt_key_catalog",
+                "Replace the open tab's blackboard key catalog for the pickers.",
+                &const { [p("keys", "array", true, "Up to 4096 nonblank key names.")] },
+                "{ keys, applied: false }",
+                true,
+            ),
+            bt_key_catalog as Handler,
+        ),
+        (
+            m(
+                "editor.bt_set_key",
+                "bt_set_key",
+                "Assign a declared blackboard key as one undoable edit.",
+                &const {
+                    [
+                        p(
+                            "node",
+                            "integer",
+                            true,
+                            "The original node index, including a stacked row.",
+                        ),
+                        p("field", "string", true, "Choose key or rhs_key."),
+                        p(
+                            "key",
+                            "string",
+                            true,
+                            "Exact declared key name, or empty for an optional reference.",
+                        ),
+                    ]
+                },
+                "{ revision, applied }",
+                true,
+            ),
+            bt_set_key as Handler,
+        ),
+        (
+            m(
                 "editor.bt_edit",
                 "bt_edit",
                 "One undoable edit of the open tree: `ops` as for ai.bt_edit (add_node, remove_node, connect, \
@@ -143,7 +193,170 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             ),
             bt_save as Handler,
         ),
+        (
+            m(
+                "editor.bt_history",
+                "bt_history",
+                "The watched tree's recent ticks: how many are kept, the cursor (live or a pinned tick), the \
+                 node statuses of the tick shown, the newest node changes, the breakpoints and the last one \
+                 that paused play. View state: nothing here is a document edit.",
+                &const {
+                    [p(
+                        "node",
+                        "integer",
+                        false,
+                        "Also list the ticks on which this node's status changed.",
+                    )]
+                },
+                "{ frames, capacity, recorded, oldest_tick, newest_tick, cursor, live, shown_tick, changes, \
+                 breakpoints, last_hit, shown, node_changes? }",
+                false,
+            ),
+            bt_history as Handler,
+        ),
+        (
+            m(
+                "editor.bt_history_control",
+                "bt_history_control",
+                "Move through the watched tree's recent ticks or set a breakpoint, one control per call: \
+                 step (frames, negative is older), tick (show that tick), live: true, change: previous | \
+                 next (the tick `node` last or next changed status), or break: enter | exit with `node` and \
+                 `on` (a node entering is it starting to run; exiting is it finishing; a breakpoint pauses \
+                 play on that tick). Off the undo stack.",
+                &const {
+                    [
+                        p(
+                            "step",
+                            "integer",
+                            false,
+                            "Move this many recorded ticks (negative: older).",
+                        ),
+                        p(
+                            "tick",
+                            "integer",
+                            false,
+                            "Show the newest recorded tick at or before this one.",
+                        ),
+                        p("live", "boolean", false, "true: follow the newest tick again."),
+                        p(
+                            "change",
+                            "string",
+                            false,
+                            "previous | next: jump to a change of `node`.",
+                        ),
+                        p(
+                            "break",
+                            "string",
+                            false,
+                            "enter | exit: set or clear a breakpoint on `node`.",
+                        ),
+                        p("node", "integer", false, "Node index for change and break."),
+                        p(
+                            "on",
+                            "boolean",
+                            false,
+                            "Set (default true) or clear the breakpoint.",
+                        ),
+                    ]
+                },
+                "{ moved_to, frames, capacity, recorded, oldest_tick, newest_tick, cursor, live, shown_tick, \
+                 changes, breakpoints, last_hit, shown }",
+                false,
+            ),
+            bt_history_control as Handler,
+        ),
     ]
+}
+
+/// Publishes the key catalog and selector parameter shapes.
+pub(crate) fn register_key_shapes(extension: &mut regia_agent::extension::AgentExtension) {
+    extension.register_param_shape(
+        "editor.bt_key_catalog",
+        "keys",
+        json!({
+            "type": "array", "items": { "type": "string", "minLength": 1 },
+            "maxItems": keys::MAX_BLACKBOARD_KEYS,
+        }),
+    );
+    extension.register_param_shape(
+        "editor.bt_set_key",
+        "node",
+        json!({ "type": "integer", "minimum": 0 }),
+    );
+    extension.register_param_shape(
+        "editor.bt_set_key",
+        "field",
+        json!({ "type": "string", "enum": ["key", "rhs_key"] }),
+    );
+}
+
+/// The node index a history method names (`node`, an index into the open tree or the recorded
+/// frames).
+fn history_node(editor: &BtEditor, value: &Value) -> Result<usize, RpcError> {
+    let width = editor
+        .history
+        .frames()
+        .last()
+        .map_or(0, |f| f.nodes.len())
+        .max(editor.doc.nodes.len());
+    let index = value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| {
+            refused(
+                "bad_params",
+                "`node` must be a node index",
+                "see editor.bt_state nodes",
+            )
+        })?;
+    if index >= width {
+        return Err(refused(
+            "bad_node",
+            format!("no node {index} (the tree has {width})"),
+            "see editor.bt_state nodes",
+        ));
+    }
+    Ok(index)
+}
+
+fn history_json(editor: &BtEditor) -> Value {
+    let mut out = editor
+        .history
+        .to_json(crate::ai_history::AGENT_CHANGES, |n| json!(n));
+    let shown = editor.history.view().map(|f| {
+        json!({
+            "tick": f.tick,
+            "statuses": f.nodes.iter().map(|s| panel::status_text(*s)).collect::<Vec<_>>(),
+            "running": f.nodes.iter().enumerate()
+                .filter(|(_, s)| **s == regia_ai::BtStatus::Running)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+        })
+    });
+    out["shown"] = json!(shown);
+    out
+}
+
+fn bt_history(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let editor = world.get_resource_or_insert_with(BtEditor::default);
+    let node = match params.get("node") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(history_node(&editor, v)?),
+    };
+    let mut out = history_json(&editor);
+    if let Some(node) = node {
+        out["node_changes"] = json!(editor.history.change_ticks(node));
+    }
+    Ok(out)
+}
+
+fn bt_history_control(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let mut editor = world.get_resource_or_insert_with(BtEditor::default);
+    let action = crate::ai_history::control_from_params(params, |v| history_node(&editor, v))?;
+    let moved_to = editor.history.apply(action);
+    let mut out = history_json(&editor);
+    out["moved_to"] = json!(moved_to);
+    Ok(out)
 }
 
 /// `F0002` with `data.reason`.
@@ -300,6 +513,75 @@ fn bt_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         out["ron"] = json!(bt_edit::to_canonical_ron(&world.resource::<BtEditor>().doc).unwrap_or_default());
     }
     Ok(out)
+}
+
+fn bt_canvas(world: &mut World, _: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let mut editor = world.resource_mut::<BtEditor>();
+    let mut result = json!({
+        "revision": editor.revision,
+        "keys": editor.key_catalog.names(),
+    });
+    let editor = editor.bypass_change_detection();
+    let projection = editor.canvas.get(&editor.doc, editor.revision);
+    result["root"] = json!(projection.root);
+    result["cards"] = json!(projection.cards);
+    Ok(result)
+}
+
+fn bt_key_catalog(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let names = params["keys"]
+        .as_array()
+        .filter(|keys| keys.len() <= keys::MAX_BLACKBOARD_KEYS)
+        .and_then(|keys| keys.iter().map(|key| key.as_str().map(str::to_owned)).collect())
+        .ok_or_else(|| {
+            refused(
+                "bad_blackboard_keys",
+                "Supply an array of at most 4096 blackboard key names.",
+                "Pass an array of strings in keys.",
+            )
+        })?;
+    let mut editor = world.resource_mut::<BtEditor>();
+    editor
+        .key_catalog
+        .replace(names)
+        .map_err(|err| refused(err.code, err.message, "Pass nonblank key names, or [] to clear."))?;
+    Ok(json!({ "keys": editor.key_catalog.names(), "applied": false }))
+}
+
+fn bt_set_key(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let node = params["node"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(|| {
+            refused(
+                "bad_node",
+                "Expected a nonnegative node index.",
+                "Read editor.bt_state.",
+            )
+        })?;
+    let field = serde_json::from_value::<KeyField>(params["field"].clone()).map_err(|_| {
+        refused(
+            "bad_blackboard_field",
+            "Unknown blackboard field.",
+            "Use key or rhs_key.",
+        )
+    })?;
+    let key = params["key"]
+        .as_str()
+        .ok_or_else(|| refused("missing_param", "Expected a key name.", "Pass a string in key."))?;
+    let before = world.resource::<BtEditor>().revision;
+    keys::set_key(world, node, field, key).map_err(|err| {
+        refused(
+            err.code,
+            err.message,
+            "Read editor.bt_canvas for the declared keys.",
+        )
+    })?;
+    let revision = world.resource::<BtEditor>().revision;
+    Ok(json!({ "revision": revision, "applied": revision != before }))
 }
 
 fn bt_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {

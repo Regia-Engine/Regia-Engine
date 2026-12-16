@@ -16,7 +16,9 @@ mod one_input;
 
 /// Prefixes of the targets `xtask/src/fuzz/extra_targets.rs` adds from crates this one does not link. `xtask`'s tests check that
 /// every extra target has one, and replays them.
-const EXTRA_PREFIXES: &[&str] = &["lua.", "import.", "pak.", "cooked.", "save.", "content."];
+const EXTRA_PREFIXES: &[&str] = &[
+    "lua.", "import.", "pak.", "cooked.", "save.", "content.", "update.",
+];
 /// A guard against a hang only: the verdict decides the result, never the clock.
 const HANG_GUARD: Duration = Duration::from_secs(300);
 

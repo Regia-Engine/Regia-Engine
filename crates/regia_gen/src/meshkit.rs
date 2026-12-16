@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/meshkit.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (D-02 class P3). Regia reimplemented the behavior; see the docs/provenance.md row (ADR-8044).
 //! Rounded boxes, chamfered and knurled cylinders, annuli, tubes and sweeps (ADR-8044).
 //!
 //! Frames are right-handed and orthonormal. [`Frame::identity`] is the engine frame (+X right,

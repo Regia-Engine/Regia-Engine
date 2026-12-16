@@ -1,28 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/grid.rs, commit d6ed37677), ADR-8012.
-// Also from the same commit: ir-sim/src/pathing/mod.rs lines 587-604 (the obstacle disc in
-// centimeters, now `Stamp::from_world`), 885-940 (the id-sorted stamp merge, now
-// `NavGrid::sync_stamps`) and 3128-3136 (the disc that covers a square footprint, now
-// `Stamp::covering_square`). The `HeightCells` and `GroundPatch` samplers follow
-// ir-content/src/heightmap.rs lines 217-236 and 258-269 and ir-content/src/terrain_patch.rs (commit
-// d6ed37677) lines 66-89: bilinear sampling, a patch only lowers the ground; the patch's
-// ragged-edge rule and unset cells are not carried over.
-// Mark: adapt (plan row S-01, ADR-8049). Every computation that decides a cell is unchanged; the
-// named changes are:
-// - the movement classes, size classes and profiles were enums with fixed numbers; they are now
-//   `GridSettings` data (the preset `GridSettings::hover_ground_jet` has the same numbers);
-// - the flat canvas (256 cells of 5 m) is `GridSettings::{cell_m, canvas_cells}`;
-// - the game's obstacle kinds no longer reach the grid: a host turns whatever blocks (buildings,
-//   wrecks, parked vehicles, debris) into `Stamp`s and hands them to `sync_stamps`;
-// - the heightfield type is the `GridGround` trait; the tunnel layer, the crawlway graph and the
-//   single kill volume became a host-supplied closed-cell mask and `ExclusionDisc`s;
-// - errors replace the panics on an empty ground or bad settings.
-// Review R1 / ADR-8193: patch minima and sampler clamps use deterministic float ordering;
-// every float bit encoder folds signed zeros and NaNs through the canonical float policy.
-// New code, not from the source (ADR-8379, ai-nav-13): areas (`AreaDef`, `paint_area`), the cost
-// overlay, `StampShape` and its integer rasterizer, `sync_stamps_from`/`sync_shapes_from` with their
-// reused buffers, `generation`, the neutral class/profile names and the test-only
-// `clamp_by_compare`. At default settings every computation above is unchanged.
 
 //! The deterministic navigation grid: terrain cost per movement class, dynamic obstacle stamps per
 //! size class, and per-cluster regions for a coarse search.
@@ -408,7 +384,7 @@ pub struct GridSettings {
     pub size_classes: Vec<SizeClass>,
     /// Profiles, indexed by [`Profile`].
     pub profiles: Vec<ProfileDef>,
-    /// Cells per cluster side for the coarse search (default 8, DO27's 40 m on 5 m cells). A power
+    /// Cells per cluster side for the coarse search (default 8, a partner game's 40 m on 5 m cells). A power
     /// of two from 2 to [`MAX_CLUSTER_CELLS`]. Up to 8 the labels are one byte (at most 64 regions
     /// per cluster); 16 and above store two-byte labels ([`LabelWidth::U16`]). Larger clusters mean
     /// fewer coarse nodes on a big map and a wider corridor for the cell search.

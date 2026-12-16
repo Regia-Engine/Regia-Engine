@@ -222,11 +222,7 @@ fn headless_scene_app() -> App {
     app.add_plugins((MinimalPlugins, RenderPlugin { headless: true }))
         .insert_resource(device)
         .insert_resource(deterministic_settings())
-        .insert_resource(Environment {
-            ibl: false,
-            ambient_lux: 18_000.0,
-            double_sided: true,
-        });
+        .insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     let cam = Transform::from_translation(Vec3::new(0.0, 0.0, 3.0));
     app.world_mut().spawn((
         cam,

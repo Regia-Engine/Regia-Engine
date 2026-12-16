@@ -171,6 +171,10 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
         what: "no large-mesh occluders: a frame without one, in per-frame forward variants (ADR-10767)",
     },
     ForwardAxis {
+        name: "MESH_OCCLUDER_FAR_STORAGE",
+        what: "far-band occluder contact blobs read from the storage binding instead of the uniform fallback, on devices whose view layout carries it (ADR-14739)",
+    },
+    ForwardAxis {
         name: "FORWARD_NO_PANE_TRACE",
         what: "no pane reflection trace or test in the transmit-add entry: a frame with reflection occlusion off, in per-frame forward variants (ADR-10861)",
     },

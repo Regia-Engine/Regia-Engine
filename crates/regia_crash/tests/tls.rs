@@ -2,7 +2,7 @@
 //! End-to-end `https://` upload through the `tls` feature against a local TLS server with a
 //! self-signed certificate (trusted only in this test). Builds only with the `tls` feature.
 
-#![cfg(feature = "tls")]
+#![cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;

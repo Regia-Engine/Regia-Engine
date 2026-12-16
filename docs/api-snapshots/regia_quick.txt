@@ -3,6 +3,7 @@ BlendMode	pub use regia_render::ImmediateBlend
 Builder	pub struct Builder<M: QuickModel> { .. }
 Builder	pub use app::Builder
 Builder impl Plugin	impl<M: QuickModel> Plugin for Builder<M>
+Builder::exit_mode	impl<M: QuickModel> Builder<M>: pub fn exit_mode(mut self, _: ExitMode) -> Self
 Builder::loop_ntimes	impl<M: QuickModel> Builder<M>: pub fn loop_ntimes(self, _: u64) -> Self
 Builder::loop_once	impl<M: QuickModel> Builder<M>: pub fn loop_once(self) -> Self
 Builder::run_mode	impl<M: QuickModel> Builder<M>: pub fn run_mode(mut self, _: RunMode) -> Self

@@ -6,8 +6,7 @@
 //! calls for tests. [`crate::CliBackend`] runs a hosting CLI (ADR-8846). This module itself
 //! opens no network connection.
 //!
-//! Requirements at pin `c9513623f` (`regia-absorb-4`) describe a hosted upload. This module
-//! follows the ordered plan only. Python was not copied.
+//! Uploads follow the ordered plan.
 
 use std::collections::BTreeMap;
 use std::fs;

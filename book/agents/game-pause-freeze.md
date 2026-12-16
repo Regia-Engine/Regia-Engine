@@ -49,7 +49,7 @@ regia agent call play.freeze_state --project <project>
 ```json
 {
   "paused": true, "frame": 812,
-  "audio": { "game_paused": true, "exempt_buses": ["Ui", "Music"], "held_voices": 6, "held_total": 6 },
+  "audio": { "game_paused": true, "pause_source": "time", "exempt_buses": ["Ui", "Music"], "held_voices": 6, "held_total": 6 },
   "scene_hold": { "on": true, "follow_pause": true },
   "sim_host": null,
   "video": { "players": 1, "held": 1 }
@@ -58,6 +58,13 @@ regia agent call play.freeze_state --project <project>
 
 A subsystem the app does not have is `null`. `audio.game_paused` changes on the frame after
 `play.pause`, because the audio system copies `Time::paused` in `PostUpdate`.
+
+`audio.pause_source` says who drives the audio pause (ADR-14509). With `"time"` (the default) the
+audio system copies `Time::paused` every frame. With `"host"` the game calls
+`Audio::set_game_paused` itself (`Audio::set_game_pause_source(GamePauseSource::Host)`), so
+`play.pause` and `play.resume` neither hold nor release the game-bus voices. Use it when the
+simulation pause and the audio pause differ, for example a pause menu over a networked match
+that keeps simulating.
 
 To prove the world is still, take a screenshot after the pause and another 300 frames (or 5 s)
 later, then compare them outside the pause screen's region. With the scene hold following the

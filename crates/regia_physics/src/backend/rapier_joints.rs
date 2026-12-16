@@ -320,16 +320,42 @@ impl JointOps for PhysicsWorld {
         no_contacts: bool,
     ) -> Option<(JointId, u64)> {
         let (handle_a, handle_b) = (a.to_handle(), b.to_handle());
-        if !self.bodies.contains(handle_a) || !self.bodies.contains(handle_b) {
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let (exists, relative) = {
+            let v2 = self.backend.v2.read();
+            let exists = self
+                .bodies
+                .with_untracked(|store| store.set.contains(handle_a) && store.set.contains(handle_b));
+            let rot_of = |h: rapier3d::dynamics::RigidBodyHandle| -> Option<Quat> {
+                if !self.bodies.has_pending_change_for(h)
+                    && let Some(pose) = v2.authoritative_body_pose(h)
+                {
+                    return Some(from_rapier_rotation(pose.rotation));
+                }
+                self.bodies
+                    .with_untracked(|store| store.set.get(h).map(|b| from_rapier_rotation(*b.rotation())))
+            };
+            let rel = match (rot_of(handle_a), rot_of(handle_b)) {
+                (Some(ra), Some(rb)) => Some((rb.inverse() * ra).normalize()),
+                _ => None,
+            };
+            (exists, rel)
+        };
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let (exists, relative) = {
+            let exists = self.bodies.contains(handle_a) && self.bodies.contains(handle_b);
+            let rotation_of = |h: rapier3d::dynamics::RigidBodyHandle| {
+                self.bodies.get(h).map(|b| from_rapier_rotation(*b.rotation()))
+            };
+            let rel = match (rotation_of(handle_a), rotation_of(handle_b)) {
+                (Some(ra), Some(rb)) => Some((rb.inverse() * ra).normalize()),
+                _ => None,
+            };
+            (exists, rel)
+        };
+        if !exists {
             return None;
         }
-        let rotation_of = |h: rapier3d::dynamics::RigidBodyHandle| {
-            self.bodies.get(h).map(|b| from_rapier_rotation(*b.rotation()))
-        };
-        let relative = match (rotation_of(handle_a), rotation_of(handle_b)) {
-            (Some(a), Some(b)) => Some((b.inverse() * a).normalize()),
-            _ => None,
-        };
         let (mut data, non_finite) = build_joint_data(joint, relative);
         if matches!(joint.kind, JointKind::Fixed)
             && let Some(relative) = relative
@@ -343,6 +369,8 @@ impl JointOps for PhysicsWorld {
         }
         let jh = self.impulse_joints.insert(handle_a, handle_b, data, true);
         self.joint_handles.insert(entity, jh);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        super::phys_v2::enqueue_insert_joint(self, jh);
         Some((JointId::from_rapier(jh), non_finite))
     }
 
@@ -357,9 +385,11 @@ impl JointOps for PhysicsWorld {
     }
 
     fn set_joint_contacts_enabled(&mut self, joint: JointId, enabled: bool) {
-        if let Some(joint) = self.impulse_joints.get_mut(joint.to_handle(), true) {
-            joint.data.set_contacts_enabled(enabled);
+        if let Some(j) = self.impulse_joints.get_mut(joint.to_handle(), true) {
+            j.data.set_contacts_enabled(enabled);
         }
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        super::phys_v2::enqueue_set_joint_contacts(self, joint.to_handle(), enabled);
     }
 
     fn joint_linear_force(&self, entity: Entity, substep_dt: f32) -> Option<f32> {

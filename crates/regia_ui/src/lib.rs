@@ -265,7 +265,7 @@ pub use rebind_panel::{
 pub use render::{
     OutputEncoding, SharedUiRenderer, UiGpuReset, UiRenderSettings, UiRenderer, UiRendererHandle,
 };
-pub use repeat::{RepeatBound, RepeatHost, RepeatStats};
+pub use repeat::{MeasuredRowHeights, RepeatBound, RepeatHost, RepeatStats};
 pub use scale::{
     HANDHELD_MIN_TEXT_PX, ScaleMode, UiAccessibility, UiDevicePolicy, UiScales, resolve_window_size,
 };
@@ -279,8 +279,8 @@ pub use text::{
     FontSource, ShapedLine, ShapedText, Text, TextOverflow, TextSpan, TextStyle, TextSystem, WrapMode,
     parse_markup,
 };
-pub use text_edit::InputFilter;
-pub use text_input::{TextInputKeys, TextInputPart, focus_node};
+pub use text_edit::{InputFilter, UiInputFilters};
+pub use text_input::{NamedInputFilter, TextInputKeys, TextInputPart, apply_named_input_filters, focus_node};
 pub use theme::{ThemeClasses, ThemeColors, Themed, UiTheme, UiThemes};
 pub use theme_file::{
     THEME_FORMAT_VERSION, ThemeError, ThemeFile, ThemeSet, parse_theme_ron, theme_migration_sources,
@@ -478,6 +478,7 @@ impl Plugin for UiPlugin {
             .init_resource::<input_glyphs::InputGlyphs>()
             .init_resource::<soft_cursor::SoftCursor>()
             .init_resource::<keyboard::KeyboardPolicy>()
+            .init_resource::<text_edit::UiInputFilters>()
             .add_systems(PostUpdate, keyboard::sync_on_screen_keyboard)
             .init_resource::<ui_sounds::UiSounds>()
             .init_resource::<ui_sounds::UiSoundLog>()
@@ -567,6 +568,7 @@ impl Plugin for UiPlugin {
                 PostUpdate,
                 (
                     layout::run_ui_layout.pipe(layout::log_layout_error),
+                    repeat::measure_repeat_row_heights,
                     // Visual transforms map the finished layout rects before shaping and damage see them.
                     tween::apply_ui_transforms,
                     text::shape_text,

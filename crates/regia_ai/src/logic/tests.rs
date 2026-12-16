@@ -325,9 +325,13 @@ fn p1_1_each_limit_and_problem_fails_with_its_code() {
         assert_eq!(reason(&text), "ok", "{arm}");
     }
     assert_eq!(reason("(format_version: 1, world: [\"gatehouse\"])"), "ok");
-    // One past the current version is refused (v2 since ADR-8900; a v1 file migrates).
-    assert_eq!(reason("(format_version: 3)"), "unsupported_version");
+    // One past the current version is refused (v3 since ADR-14432; v1 and v2 files migrate).
+    assert_eq!(
+        reason(&format!("(format_version: {})", LOGIC_FORMAT_VERSION + 1)),
+        "unsupported_version"
+    );
     assert_eq!(reason("(format_version: 2)"), "ok");
+    assert_eq!(reason("(format_version: 3)"), "ok");
     assert_eq!(reason("(format_version: 1, rules: [("), "parse");
 }
 
@@ -1167,5 +1171,5 @@ fn the_schema_fingerprint_lists_every_arm() {
     for field in ["entity_vars", "world_vars", "board"] {
         assert!(f.contains(field), "{field}");
     }
-    assert_eq!(logic_migration_sources(), vec![1]);
+    assert_eq!(logic_migration_sources(), vec![1, 2]);
 }

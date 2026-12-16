@@ -1137,7 +1137,7 @@ mod tests {
     /// that restores the document text byte for byte.
     #[test]
     fn make_component_is_one_undo_step_and_names_unnamed_targets() {
-        let hud = "(\n    version: 12,\n    // kept\n    root: (name: \"Hud\", children: [\n        (name: \"Box\", children: [(text: (spans: [\"Ammo\"]))]),\n    ]),\n)\n";
+        let hud = "(\n    version: 13,\n    // kept\n    root: (name: \"Hud\", children: [\n        (name: \"Box\", children: [(text: (spans: [\"Ammo\"]))]),\n    ]),\n)\n";
         let (dir, path) = project(hud);
         let mut designer = UiDesigner::default();
         designer.open(&path).expect("open");
@@ -1185,7 +1185,7 @@ mod tests {
         std::fs::write(
             ui.join("pair.ui.ron"),
             r##"(
-    version: 12,
+    version: 13,
     component: (),
     root: (
         name: "Pair",
@@ -1198,7 +1198,7 @@ mod tests {
 "##,
         )
         .expect("write component");
-        let hud_text = "(\n    version: 12,\n    // keep comment\n    root: (name: \"Hud\", children: [\n        (use: \"ui/pair.ui.ron\", name: \"First\"),\n        (use: \"ui/pair.ui.ron\", name: \"Second\"),\n    ]),\n)\n";
+        let hud_text = "(\n    version: 13,\n    // keep comment\n    root: (name: \"Hud\", children: [\n        (use: \"ui/pair.ui.ron\", name: \"First\"),\n        (use: \"ui/pair.ui.ron\", name: \"Second\"),\n    ]),\n)\n";
         let hud = ui.join("hud.ui.ron");
         std::fs::write(&hud, hud_text).expect("write hud");
 
@@ -1265,7 +1265,7 @@ mod tests {
         std::fs::write(
             &hud,
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -1387,7 +1387,7 @@ mod tests {
         std::fs::write(
             ui.join("pair.ui.ron"),
             r##"(
-    version: 12,
+    version: 13,
     component: (),
     root: (
         name: "Pair",
@@ -1414,7 +1414,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-nested",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -1514,7 +1514,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-items",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -1575,7 +1575,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-bad",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -1724,7 +1724,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-dest",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -1809,7 +1809,7 @@ mod tests {
             }
             row.push_str("])");
             format!(
-                r##"(version: 12, root: (name: "Hud", children: [(name: "Feed", repeat: (source: "Vm.items"), children: [{row}])]))"##
+                r##"(version: 13, root: (name: "Hud", children: [(name: "Feed", repeat: (source: "Vm.items"), children: [{row}])]))"##
             )
         };
         let request = || CopyGeneratedRequest {
@@ -1857,7 +1857,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-component-in-repeat",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -1882,7 +1882,7 @@ mod tests {
         std::fs::write(
             dir.join("assets/ui/tag.ui.ron"),
             r##"(
-    version: 12,
+    version: 13,
     component: (
         params: [(name: "label", type: string, default: "none", targets: [(node: "Label", property: text)])],
     ),
@@ -2000,7 +2000,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-nested-nav",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -2059,7 +2059,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-into-generator",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -2111,7 +2111,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-root-generator",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Feed",
         repeat: (source: "Vm.items"),
@@ -2144,7 +2144,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-two-roots",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -2215,7 +2215,7 @@ mod tests {
         let (dir, mut designer) = open_text(
             "ui-designer-copy-nested-list",
             r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [
@@ -2254,13 +2254,21 @@ mod tests {
         )
         .expect("materialize the list repeats");
         let feed = &doc.file().root.children[0];
-        assert_eq!(feed.widget, Some(WidgetDef::List(0, 60.0)), "outer row height");
+        assert_eq!(
+            feed.widget,
+            Some(WidgetDef::List(0, 60.0, Default::default())),
+            "outer row height"
+        );
         assert_eq!(feed.children.len(), 2);
         for (index, row) in feed.children.iter().enumerate() {
             assert_eq!(row.style.position, PositionType::Absolute);
             assert_eq!(row.style.inset.top, Dimension::Points(index as f32 * 60.0));
             let tags = &row.children[0];
-            assert_eq!(tags.widget, Some(WidgetDef::List(0, 24.0)), "nested row height");
+            assert_eq!(
+                tags.widget,
+                Some(WidgetDef::List(0, 24.0, Default::default())),
+                "nested row height"
+            );
             assert_eq!(tags.children.len(), 2);
             for (tag_index, tag) in tags.children.iter().enumerate() {
                 assert_eq!(

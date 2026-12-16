@@ -424,7 +424,7 @@ fn branches_list_create_and_switch_with_a_dirty_guard() {
     )
     .expect_err("unknown");
     assert_eq!(code(&unknown), "unknown_branch");
-    let action = call(&mut world, "editor.vcs_branch", json!({ "action": "merge" })).expect_err("action");
+    let action = call(&mut world, "editor.vcs_branch", json!({ "action": "rebase" })).expect_err("action");
     assert_eq!(code(&action), "invalid_action");
 }
 
@@ -500,6 +500,7 @@ fn the_level_row_shows_modified_after_a_saved_edit() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "level"]);
     let mut world = world_at(&repo);
+    world.init_resource::<regia_ecs::reflect::AppTypeRegistry>();
     world.insert_resource(crate::level_io::OpenLevel {
         id: regia_scene::prelude::LevelId::default(),
         path: Some(repo.join("assets/main.level.ron")),
@@ -996,6 +997,34 @@ fn the_methods_answer_through_the_agent_dispatcher() {
     assert!(done["commit"].as_str().is_some_and(|c| c.len() >= 40), "{done}");
     let log = call("editor.vcs_log", json!({ "path": "assets/a.txt" }));
     assert_eq!(log["entries"][0]["summary"], "over the dispatcher");
+    let amended = call(
+        "editor.vcs_amend",
+        json!({ "message": "amended over the dispatcher", "confirm": true }),
+    );
+    assert!(amended["commit"].as_str().is_some_and(|c| c.len() >= 40));
+    call(
+        "editor.vcs_branch",
+        json!({ "action": "create", "name": "dispatcher-side", "switch": false }),
+    );
+    let merged = call(
+        "editor.vcs_branch",
+        json!({ "action": "merge", "name": "dispatcher-side", "confirm": true }),
+    );
+    assert_eq!(merged["merge"]["up_to_date"], true);
+    call(
+        "editor.vcs_branch",
+        json!({ "action": "delete", "name": "dispatcher-side", "confirm": true }),
+    );
+    write(&repo, "assets/a.txt", b"stashed over the dispatcher\n");
+    let pushed = call("editor.vcs_stash", json!({ "action": "push" }));
+    assert_eq!(pushed["entry"]["index"], 0);
+    call("editor.vcs_stash", json!({ "action": "apply", "index": 0 }));
+    assert_eq!(read_text(&repo, "assets/a.txt"), "stashed over the dispatcher\n");
+    let dropped = call(
+        "editor.vcs_stash",
+        json!({ "action": "drop", "index": 0, "confirm": true }),
+    );
+    assert_eq!(dropped["stashes"], json!([]));
 }
 
 #[test]
@@ -1019,6 +1048,932 @@ fn every_error_code_is_protocol_shaped() {
             "editor.vcs_diff",
             "editor.vcs_log",
             "editor.vcs_branch",
+            "editor.vcs_setup",
+            "editor.vcs_amend",
+            "editor.vcs_stash",
         ]
     );
+}
+
+fn read_text(dir: &Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).unwrap_or_default()
+}
+
+/// VCS-03: one call sets up a project that has no revision control. The status is clean, the
+/// per-user state and build output are ignored, the binary assets are lockable LFS files, an
+/// existing `.gitignore` keeps its lines, and a second call is refused.
+#[test]
+fn vcs03_setup_gives_a_clean_status_and_lockable_binaries() {
+    let dir = TempDir::new("vcs03-setup");
+    write(&dir, "assets/tex.png", &[137, 80, 78, 71, 0, 1]);
+    write(&dir, "assets/main.level.ron", b"(entities: [])\n");
+    write(&dir, ".regia/state.ron", b"()\n");
+    write(&dir, "build/out.bin", &[1, 2]);
+    write(&dir, ".gitignore", b"notes.txt\n");
+    write(&dir, "notes.txt", b"mine\n");
+    let mut world = world_at(&dir);
+    let half = call(
+        &mut world,
+        "editor.vcs_setup",
+        json!({ "author_name": "Setup Author" }),
+    )
+    .expect_err("half an identity");
+    assert_eq!(code(&half), "invalid_identity");
+    assert!(!dir.join(".git").exists(), "nothing was set up");
+    let report = call(
+        &mut world,
+        "editor.vcs_setup",
+        json!({ "author_name": "Setup Author", "author_email": "setup@example.invalid" }),
+    )
+    .expect("setup");
+    assert_eq!(report["committed"], 4, "{report}");
+    let ignore_added = report["ignore_added"].to_string();
+    assert!(
+        ignore_added.contains("/.regia") && ignore_added.contains("/build"),
+        "{report}"
+    );
+    assert!(
+        report["attributes_added"]
+            .as_array()
+            .is_some_and(|lines| lines.contains(&json!(setup::attribute_line("png")))),
+        "{report}"
+    );
+    assert!(read_text(&dir, ".gitignore").starts_with("notes.txt\n"));
+    let status = call(&mut world, "editor.vcs_status", json!({})).expect("status");
+    assert_eq!(status["state"], "ready", "{status}");
+    assert_eq!(status["changed"], 0, "{status}");
+    assert_eq!(status["head"], report["commit"], "{status}");
+    git(&dir, &["check-ignore", "-q", ".regia/state.ron"]);
+    git(&dir, &["check-ignore", "-q", "build/out.bin"]);
+    let tracked = git(&dir, &["ls-files"]);
+    assert_eq!(
+        tracked.lines().collect::<Vec<_>>(),
+        vec![
+            ".gitattributes",
+            ".gitignore",
+            "assets/main.level.ron",
+            "assets/tex.png"
+        ]
+    );
+    assert_eq!(
+        git(&dir, &["check-attr", "lockable", "--", "assets/tex.png"]).trim(),
+        "assets/tex.png: lockable: set"
+    );
+    let driver = GitDriver::open(&dir, GitProgram::default()).expect("driver");
+    let rules = locks::LockRules::read(driver.top(), driver.prefix());
+    assert!(rules.is_lockable("assets/tex.png"));
+    assert!(!rules.is_lockable("assets/main.level.ron"));
+    let again = call(&mut world, "editor.vcs_setup", json!({})).expect_err("again");
+    assert_eq!(code(&again), "already_set_up");
+    let mut no_project = World::new();
+    let refused = call(&mut no_project, "editor.vcs_setup", json!({})).expect_err("no project");
+    assert_eq!(code(&refused), "no_project");
+}
+
+/// VCS-03: when git has no usable author the first commit fails with `no_identity`, the new
+/// repository is removed again, and setup with an author then succeeds.
+#[cfg(unix)]
+#[test]
+fn vcs03_a_failed_first_commit_leaves_no_repository() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("vcs03-no-identity");
+    write(&dir, "project/assets/a.txt", b"a\n");
+    let project = dir.join("project");
+    // An empty user.name on the command line overrides every configured author.
+    let wrapper = dir.join("git-no-author");
+    std::fs::write(&wrapper, "#!/bin/sh\nexec git -c user.name= \"$@\"\n").expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let error = setup::set_up(&project, &GitProgram(wrapper), None).expect_err("no author");
+    assert_eq!(error.code, "no_identity", "{}", error.message);
+    assert!(!project.join(".git").exists(), "the new repository is removed");
+    assert!(read_text(&project, ".gitignore").contains("/build"));
+    let identity = setup::Identity {
+        name: "Retry Author".into(),
+        email: "retry@example.invalid".into(),
+    };
+    let report = setup::set_up(&project, &GitProgram::default(), Some(&identity)).expect("retry");
+    assert!(report.ignore_added.is_empty(), "{report:?}");
+    assert_eq!(report.committed, 3, "{report:?}");
+    assert_eq!(
+        git(&project, &["log", "-1", "--format=%an"]).trim(),
+        "Retry Author"
+    );
+}
+
+/// VCS-04: deleting a branch needs confirmation, refuses the current branch and one whose commits
+/// are not merged (unless forced), and deletes a merged one.
+#[test]
+fn vcs04_delete_branch_needs_confirmation_and_refuses_unmerged() {
+    let repo = fixture("vcs04-delete");
+    let mut world = world_at(&repo);
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    write(&repo, "assets/side.txt", b"side\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "side work"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "done"]);
+    let unconfirmed = call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "delete", "name": "done" }),
+    )
+    .expect_err("confirm");
+    assert_eq!(code(&unconfirmed), "confirm_required");
+    let refuse = |world: &mut World, name: &str| {
+        code(
+            &call(
+                world,
+                "editor.vcs_branch",
+                json!({ "action": "delete", "name": name, "confirm": true }),
+            )
+            .expect_err("refused"),
+        )
+    };
+    assert_eq!(refuse(&mut world, "side"), "not_merged");
+    assert_eq!(refuse(&mut world, "main"), "branch_current");
+    assert_eq!(refuse(&mut world, "nope"), "unknown_branch");
+    assert_eq!(refuse(&mut world, "-x"), "invalid_branch");
+    let merged = call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "delete", "name": "done", "confirm": true }),
+    )
+    .expect("delete merged");
+    assert_eq!(merged["branches"], json!(["main", "side"]));
+    let forced = call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "delete", "name": "side", "confirm": true, "force": true }),
+    )
+    .expect("force delete");
+    assert_eq!(forced["branches"], json!(["main"]));
+    assert_eq!(forced["current"], "main");
+}
+
+/// VCS-04: merging a branch into the current one: a merge commit, already up to date, a fast
+/// forward, the dirty-tree guard, and a conflicting merge that is undone.
+#[test]
+fn vcs04_merge_branch_into_current() {
+    let repo = fixture("vcs04-merge");
+    let mut world = world_at(&repo);
+    let commit_file = |rel: &str, text: &[u8], message: &str| {
+        write(&repo, rel, text);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", message]);
+    };
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    commit_file("assets/b.txt", b"bee\nfeature\n", "feature");
+    git(&repo, &["checkout", "-q", "main"]);
+    commit_file("assets/d.txt", b"main side\n", "main");
+    let merge = |world: &mut World, name: &str| {
+        call(
+            world,
+            "editor.vcs_branch",
+            json!({ "action": "merge", "name": name, "confirm": true }),
+        )
+    };
+    let unconfirmed = call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "merge", "name": "feature" }),
+    )
+    .expect_err("confirm");
+    assert_eq!(code(&unconfirmed), "confirm_required");
+    let merged = merge(&mut world, "feature").expect("merge");
+    assert_eq!(merged["current"], "main");
+    assert_eq!(merged["merge"]["up_to_date"], false, "{merged}");
+    assert_eq!(merged["merge"]["fast_forward"], false, "{merged}");
+    assert_eq!(read_text(&repo, "assets/b.txt"), "bee\nfeature\n");
+    let parents = git(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "a merge commit: {parents}");
+    assert_eq!(
+        merged["merge"]["head"].as_str().unwrap_or_default(),
+        git(&repo, &["rev-parse", "HEAD"]).trim()
+    );
+    let again = merge(&mut world, "feature").expect("again");
+    assert_eq!(again["merge"]["up_to_date"], true, "{again}");
+    assert_eq!(
+        code(&merge(&mut world, "main").expect_err("current")),
+        "branch_current"
+    );
+    // Fast forward.
+    git(&repo, &["checkout", "-q", "-b", "ahead"]);
+    commit_file("assets/e.txt", b"ahead\n", "ahead");
+    git(&repo, &["checkout", "-q", "main"]);
+    let forward = merge(&mut world, "ahead").expect("fast forward");
+    assert_eq!(forward["merge"]["fast_forward"], true, "{forward}");
+    assert_eq!(read_text(&repo, "assets/e.txt"), "ahead\n");
+    // A tracked change blocks the merge.
+    git(&repo, &["checkout", "-q", "-b", "clash"]);
+    commit_file("assets/a.txt", b"clash\n", "clash");
+    git(&repo, &["checkout", "-q", "main"]);
+    commit_file("assets/a.txt", b"main\n", "main edit");
+    write(&repo, "assets/b.txt", b"dirty\n");
+    assert_eq!(
+        code(&merge(&mut world, "clash").expect_err("dirty")),
+        "dirty_tree"
+    );
+    git(&repo, &["checkout", "-q", "--", "assets/b.txt"]);
+    // A conflicting merge is undone: the tree is as it was.
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let conflict = merge(&mut world, "clash").expect_err("conflict");
+    assert_eq!(code(&conflict), "merge_conflicts");
+    assert!(conflict.message.contains("assets/a.txt"), "{}", conflict.message);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read_text(&repo, "assets/a.txt"), "main\n");
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+    let status = call(&mut world, "editor.vcs_status", json!({})).expect("status");
+    assert_eq!(status["changed"], 0, "{status}");
+}
+
+/// VCS-04: amending replaces the last commit with its changes plus the staged ones; a new message
+/// replaces the old one, an absent one keeps it.
+#[test]
+fn vcs04_amend_replaces_the_last_commit() {
+    let repo = fixture("vcs04-amend");
+    let mut world = world_at(&repo);
+    let first = git(&repo, &["rev-parse", "HEAD"]);
+    write(&repo, "assets/a.txt", b"amended\n");
+    let unconfirmed = call(
+        &mut world,
+        "editor.vcs_amend",
+        json!({ "paths": ["assets/a.txt"] }),
+    )
+    .expect_err("confirm");
+    assert_eq!(code(&unconfirmed), "confirm_required");
+    let wrong = call(
+        &mut world,
+        "editor.vcs_amend",
+        json!({ "message": 5, "confirm": true }),
+    )
+    .expect_err("wrong type");
+    assert_eq!(
+        wrong.data.as_ref().and_then(|d| d.get("param")),
+        Some(&json!("message"))
+    );
+    let empty = call(
+        &mut world,
+        "editor.vcs_amend",
+        json!({ "message": "  ", "confirm": true }),
+    )
+    .expect_err("empty");
+    assert_eq!(code(&empty), "empty_message");
+    let amended = call(
+        &mut world,
+        "editor.vcs_amend",
+        json!({ "message": "first, amended", "paths": ["assets/a.txt"], "confirm": true }),
+    )
+    .expect("amend");
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(amended["commit"].as_str().unwrap_or_default(), head.trim());
+    assert_ne!(head, first);
+    assert_eq!(git(&repo, &["log", "--format=%s"]), "first, amended\n");
+    assert_eq!(git(&repo, &["show", "HEAD:assets/a.txt"]), "amended\n");
+    write(&repo, "assets/b.txt", b"bee, amended\n");
+    git(&repo, &["add", "assets/b.txt"]);
+    let kept = call(&mut world, "editor.vcs_amend", json!({ "confirm": true })).expect("keep message");
+    assert_eq!(git(&repo, &["log", "--format=%s"]), "first, amended\n");
+    assert_eq!(git(&repo, &["show", "HEAD:assets/b.txt"]), "bee, amended\n");
+    assert_ne!(kept["commit"], amended["commit"]);
+    let status = call(&mut world, "editor.vcs_status", json!({})).expect("status");
+    assert_eq!(status["changed"], 0, "{status}");
+    // A repository without commits has nothing to amend.
+    let fresh = TempDir::new("vcs04-amend-fresh");
+    git(&fresh, &["init", "-q"]);
+    let mut empty_world = world_at(&fresh);
+    let none =
+        call(&mut empty_world, "editor.vcs_amend", json!({ "confirm": true })).expect_err("no commits");
+    assert_eq!(code(&none), "no_commits");
+}
+
+/// VCS-08: stash the project's changes (untracked files too), list, apply and drop.
+#[test]
+fn vcs08_stash_push_list_apply_drop() {
+    let repo = fixture("vcs08-stash");
+    let mut world = world_at(&repo);
+    let stash = |world: &mut World, params: Value| call(world, "editor.vcs_stash", params);
+    let nothing = stash(&mut world, json!({ "action": "push" })).expect_err("clean");
+    assert_eq!(code(&nothing), "nothing_to_stash");
+    write(&repo, "assets/a.txt", b"stashed\n");
+    write(&repo, "assets/new.txt", b"new\n");
+    let pushed = stash(&mut world, json!({ "action": "push", "message": "wip look" })).expect("push");
+    assert_eq!(pushed["entry"]["index"], 0, "{pushed}");
+    assert!(
+        pushed["entry"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("wip look")),
+        "{pushed}"
+    );
+    assert_eq!(pushed["stashes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(read_text(&repo, "assets/a.txt"), "one\ntwo\n");
+    assert!(!repo.join("assets/new.txt").exists());
+    let status = call(&mut world, "editor.vcs_status", json!({})).expect("status");
+    assert_eq!(status["changed"], 0, "{status}");
+    let listed = stash(&mut world, json!({ "action": "list" })).expect("list");
+    assert_eq!(listed["stashes"][0]["id"], pushed["entry"]["id"]);
+    assert!(listed.get("entry").is_none());
+    let missing = stash(&mut world, json!({ "action": "apply", "index": 3 })).expect_err("missing");
+    assert_eq!(code(&missing), "stash_not_found");
+    let no_index = stash(&mut world, json!({ "action": "apply" })).expect_err("no index");
+    assert_eq!(code(&no_index), "stash_not_found");
+    let applied = stash(&mut world, json!({ "action": "apply", "index": 0 })).expect("apply");
+    assert_eq!(read_text(&repo, "assets/a.txt"), "stashed\n");
+    assert_eq!(read_text(&repo, "assets/new.txt"), "new\n");
+    assert_eq!(
+        applied["stashes"].as_array().map(Vec::len),
+        Some(1),
+        "apply keeps the entry"
+    );
+    let dirty = stash(&mut world, json!({ "action": "apply", "index": 0 })).expect_err("dirty");
+    assert_eq!(code(&dirty), "dirty_tree");
+    let unconfirmed = stash(&mut world, json!({ "action": "drop", "index": 0 })).expect_err("confirm");
+    assert_eq!(code(&unconfirmed), "confirm_required");
+    let dropped = stash(
+        &mut world,
+        json!({ "action": "drop", "index": 0, "confirm": true }),
+    )
+    .expect("drop");
+    assert_eq!(dropped["stashes"], json!([]));
+    let gone = stash(
+        &mut world,
+        json!({ "action": "drop", "index": 0, "confirm": true }),
+    )
+    .expect_err("gone");
+    assert_eq!(code(&gone), "stash_not_found");
+    let bad = stash(&mut world, json!({ "action": "pop" })).expect_err("action");
+    assert_eq!(code(&bad), "invalid_action");
+}
+
+/// A stash scopes literal project paths without collecting changes from sibling directories.
+#[test]
+fn vcs08_stash_in_a_project_with_pathspec_characters() {
+    let repo = fixture("vcs08-stash-subdir");
+    let project = "game[1]";
+    write(&repo, "game[1]/assets/a.txt", b"committed\n");
+    write(&repo, "game1/assets/a.txt", b"sibling\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "projects"]);
+    write(&repo, "game[1]/assets/a.txt", b"edited\n");
+    write(&repo, "game[1]/assets/new.txt", b"untracked\n");
+    write(&repo, "game1/assets/a.txt", b"outside\n");
+    let mut world = world_at(&repo.join(project));
+    agent::stash_push(&mut world, "project only").expect("push");
+    assert_eq!(read_text(&repo, "game[1]/assets/a.txt"), "committed\n");
+    assert!(!repo.join("game[1]/assets/new.txt").exists());
+    assert_eq!(read_text(&repo, "game1/assets/a.txt"), "outside\n");
+    agent::stash_apply(&mut world, 0).expect("apply");
+    assert_eq!(read_text(&repo, "game[1]/assets/a.txt"), "edited\n");
+    assert_eq!(read_text(&repo, "game[1]/assets/new.txt"), "untracked\n");
+    assert_eq!(read_text(&repo, "game1/assets/a.txt"), "outside\n");
+}
+
+/// Git can restore tracked files before failing to restore a colliding untracked file.
+#[test]
+fn vcs08_partial_stash_apply_refreshes_the_open_level() {
+    let repo = fixture("vcs08-partial-apply");
+    let level = repo.join("assets/main.level.ron");
+    write(&repo, "assets/main.level.ron", b"committed level text\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "level"]);
+    let mut world = world_at(&repo);
+    world.init_resource::<regia_ecs::reflect::AppTypeRegistry>();
+    world.insert_resource(crate::level_io::OpenLevel {
+        id: regia_scene::prelude::LevelId::default(),
+        path: Some(level.clone()),
+    });
+    world.insert_resource(crate::command::UndoStack::new());
+    world.resource_mut::<crate::command::UndoStack>().mark_dirty();
+    write(&repo, "assets/main.level.ron", b"stashed level text\n");
+    write(&repo, "assets/new.txt", b"stashed untracked text\n");
+    agent::stash_push(&mut world, "partial apply").expect("push");
+    world.remove_resource::<crate::asset_watch::PendingLevelReload>();
+    write(&repo, "assets/new.txt", b"keep this collision\n");
+    let error = agent::stash_apply(&mut world, 0).expect_err("untracked collision");
+    assert_eq!(error.code, "git_failed");
+    assert_eq!(read_text(&repo, "assets/main.level.ron"), "stashed level text\n");
+    assert_eq!(read_text(&repo, "assets/new.txt"), "keep this collision\n");
+    let pending = world
+        .get_resource::<crate::asset_watch::PendingLevelReload>()
+        .expect("partial apply asks before reloading over unsaved edits");
+    assert_eq!(pending.path, level);
+    assert_eq!(agent::stash_list(&world).expect("list").len(), 1);
+}
+
+/// VCS-08: stashing and applying rewrite the open level's file, so the open level follows: with
+/// unsaved edits the editor asks before reloading.
+#[test]
+fn vcs08_stash_reloads_the_open_level() {
+    let repo = fixture("vcs08-stash-level");
+    let level = repo.join("assets/main.level.ron");
+    write(&repo, "assets/main.level.ron", b"committed level text\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "level"]);
+    let mut world = world_at(&repo);
+    world.init_resource::<regia_ecs::reflect::AppTypeRegistry>();
+    world.insert_resource(crate::level_io::OpenLevel {
+        id: regia_scene::prelude::LevelId::default(),
+        path: Some(level.clone()),
+    });
+    world.insert_resource(crate::command::UndoStack::new());
+    world.resource_mut::<crate::command::UndoStack>().mark_dirty();
+    write(&repo, "assets/main.level.ron", b"edited level text\n");
+    agent::stash_push(&mut world, "level edit").expect("push");
+    assert_eq!(
+        read_text(&repo, "assets/main.level.ron"),
+        "committed level text\n"
+    );
+    let pending = world
+        .remove_resource::<crate::asset_watch::PendingLevelReload>()
+        .expect("asks before reloading over unsaved edits");
+    assert_eq!(pending.path, level);
+    agent::stash_apply(&mut world, 0).expect("apply");
+    assert_eq!(read_text(&repo, "assets/main.level.ron"), "edited level text\n");
+    assert!(
+        world
+            .get_resource::<crate::asset_watch::PendingLevelReload>()
+            .is_some(),
+        "apply asks too"
+    );
+}
+
+/// Opens the panel on `tab` in `world`, with `edit` applied to it first.
+fn open_panel(world: &mut World, tab: panel::VcsTab, edit: impl FnOnce(&mut panel::VcsPanel)) {
+    let mut opened = panel::VcsPanel::default();
+    opened.open = true;
+    opened.tab = tab;
+    edit(&mut opened);
+    world.insert_resource(opened);
+}
+
+/// Presses Enter on the control named `name`, reached with Tab.
+fn press(ctx: &egui::Context, size: [f32; 2], name: &str, draw: &mut impl FnMut(&mut egui::Ui)) {
+    use crate::canvas_keys::test_input::{frame, key, tab_to};
+    tab_to(ctx, size, name, false, 60, &mut *draw);
+    frame(
+        ctx,
+        size,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        &mut *draw,
+    );
+    frame(ctx, size, vec![], &mut *draw);
+}
+
+fn notice(world: &World) -> Option<(bool, String)> {
+    world.resource::<panel::VcsPanel>().notice.clone()
+}
+
+/// VCS-03: the no-repository state offers Set up revision control; one press from the keyboard
+/// leaves a clean status. Every control of that state is named.
+#[test]
+fn vcs03_the_panel_sets_up_revision_control_from_the_keyboard() {
+    use crate::canvas_keys::test_input::frame;
+    let dir = TempDir::new("vcs03-panel-setup");
+    write(&dir, "assets/tex.png", &[137, 80, 78, 71, 9]);
+    let mut world = world_at(&dir);
+    refresh_now(&mut world);
+    assert!(matches!(
+        world.get_resource::<VcsStatus>().map(|s| &s.state),
+        Some(VcsState::NoRevisionControl)
+    ));
+    open_panel(&mut world, panel::VcsTab::Changes, |panel| {
+        panel.author_name = "Panel Author".into();
+        panel.author_email = "panel@example.invalid".into();
+    });
+    let ctx = egui::Context::default();
+    let size = [700.0, 1000.0];
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    press(&ctx, size, "Set up revision control", &mut draw);
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    drop(draw);
+    let Some(status) = cached(&world) else {
+        panic!(
+            "not ready: {:?}",
+            world.get_resource::<VcsStatus>().map(|s| &s.state)
+        );
+    };
+    assert_eq!(status.changed_count(), 0, "{status:?}");
+    assert!(status.head.is_some());
+    assert_eq!(
+        git(&dir, &["log", "-1", "--format=%an %s"]).trim(),
+        format!("Panel Author {}", setup::FIRST_COMMIT_MESSAGE)
+    );
+    let (error, text) = notice(&world).expect("notice");
+    assert!(!error && text.starts_with("Revision control is set up"), "{text}");
+}
+
+/// VCS-04: Merge into current and Delete branch each ask first, then act; amend asks first and
+/// replaces the last commit's message.
+#[test]
+fn vcs04_the_panel_merges_deletes_and_amends_with_confirmation() {
+    use crate::canvas_keys::test_input::frame;
+    let repo = fixture("vcs04-panel");
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    write(&repo, "assets/side.txt", b"side\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "on side"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let mut world = world_at(&repo);
+    refresh_now(&mut world);
+    let branches = GitDriver::open(&repo, GitProgram::default())
+        .expect("driver")
+        .branches()
+        .expect("branches");
+    open_panel(&mut world, panel::VcsTab::Changes, |panel| {
+        panel.branches = branches;
+        panel.branch_target = "side".into();
+    });
+    let ctx = egui::Context::default();
+    let size = [700.0, 1000.0];
+    let before = git(&repo, &["rev-parse", "main"]);
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    press(&ctx, size, "Merge into current…", &mut draw);
+    // Nothing happens before the confirmation.
+    assert_eq!(git(&repo, &["rev-parse", "main"]), before);
+    assert!(!repo.join("assets/side.txt").exists());
+    press(&ctx, size, "Merge", &mut draw);
+    drop(draw);
+    assert!(repo.join("assets/side.txt").exists(), "merged");
+    assert_eq!(
+        notice(&world),
+        Some((false, "Fast-forwarded to side".to_string()))
+    );
+    world.resource_mut::<panel::VcsPanel>().branch_target = "side".into();
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    press(&ctx, size, "Delete branch…", &mut draw);
+    assert!(git(&repo, &["branch", "--list", "side"]).contains("side"));
+    press(&ctx, size, "Delete", &mut draw);
+    drop(draw);
+    assert_eq!(git(&repo, &["branch", "--list", "side"]).trim(), "");
+    assert_eq!(notice(&world), Some((false, "Deleted branch side".to_string())));
+    world.resource_mut::<panel::VcsPanel>().message = "on side, amended".into();
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    press(&ctx, size, "Amend last commit…", &mut draw);
+    assert_eq!(git(&repo, &["log", "-1", "--format=%s"]).trim(), "on side");
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    press(&ctx, size, "Amend", &mut draw);
+    drop(draw);
+    assert_eq!(
+        git(&repo, &["log", "--format=%s"]).trim(),
+        "on side, amended\nfirst"
+    );
+    let (error, text) = notice(&world).expect("notice");
+    assert!(!error && text.starts_with("Amended the last commit"), "{text}");
+}
+
+/// VCS-08: the Stashes tab stashes the changes, lists the entry, applies it and drops it after the
+/// confirmation, all from the keyboard.
+#[test]
+fn vcs08_the_panel_stashes_applies_and_drops_from_the_keyboard() {
+    use crate::canvas_keys::test_input::frame;
+    let repo = fixture("vcs08-panel");
+    write(&repo, "assets/a.txt", b"stashed edit\n");
+    let mut world = world_at(&repo);
+    refresh_now(&mut world);
+    open_panel(&mut world, panel::VcsTab::Stashes, |panel| {
+        panel.stash_message = "panel wip".into();
+    });
+    let ctx = egui::Context::default();
+    let size = [700.0, 1000.0];
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    press(&ctx, size, "Stash changes", &mut draw);
+    assert_eq!(read_text(&repo, "assets/a.txt"), "one\ntwo\n");
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    press(&ctx, size, "Apply", &mut draw);
+    assert_eq!(read_text(&repo, "assets/a.txt"), "stashed edit\n");
+    press(&ctx, size, "Drop…", &mut draw);
+    drop(draw);
+    assert_eq!(world.resource::<panel::VcsPanel>().stashes.len(), 1, "asks first");
+    let mut draw = panel_draw(&mut world);
+    press(&ctx, size, "Drop", &mut draw);
+    drop(draw);
+    let panel = world.resource::<panel::VcsPanel>();
+    assert!(panel.stashes.is_empty(), "{:?}", panel.stashes);
+    assert_eq!(panel.notice, Some((false, "Dropped stash entry 0".to_string())));
+    assert_eq!(git(&repo, &["stash", "list"]).trim(), "");
+}
+
+/// If a step after `git init` fails (such as `git add` when an LFS clean filter fails), setup
+/// removes the new `.git` directory and leaves every user file untouched.
+#[cfg(unix)]
+#[test]
+fn rv2_vcs03_setup_rolls_back_git_on_add_failure_and_keeps_user_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new("rv2-vcs03-add-fail");
+    let project = dir.join("project");
+    write(&project, "assets/a.txt", b"user text\n");
+    write(&project, "assets/tex.png", &[137, 80, 78, 71, 42]);
+    let wrapper = dir.join("git-fail-add");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"add\" ]; then\n    echo \"simulated lfs clean filter failure\" >&2\n    exit 1\n  fi\ndone\nexec git \"$@\"\n",
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let identity = setup::Identity {
+        name: "Setup Author".into(),
+        email: "setup@example.invalid".into(),
+    };
+    let error = setup::set_up(&project, &GitProgram(wrapper), Some(&identity)).expect_err("add fails");
+    assert_eq!(error.code, "git_failed", "{}", error.message);
+    assert!(
+        !project.join(".git").exists(),
+        "a failed add must roll back the new .git directory"
+    );
+    assert_eq!(read_text(&project, "assets/a.txt"), "user text\n");
+    assert_eq!(
+        std::fs::read(project.join("assets/tex.png")).expect("png"),
+        vec![137, 80, 78, 71, 42]
+    );
+}
+
+/// A pre-existing non-worktree `.git` entry in the project directory is refused and never deleted.
+#[test]
+fn rv2_vcs03_setup_refuses_preexisting_git_entry_without_deleting_it() {
+    let dir = TempDir::new("rv2-vcs03-preexisting-git");
+    write(&dir, ".git/sentinel.txt", b"keep me\n");
+    write(&dir, "assets/a.txt", b"user file\n");
+    let identity = setup::Identity {
+        name: "Setup Author".into(),
+        email: "setup@example.invalid".into(),
+    };
+    let error = setup::set_up(&dir, &GitProgram::default(), Some(&identity)).expect_err("preexisting .git");
+    assert_eq!(error.code, "already_set_up", "{}", error.message);
+    assert_eq!(read_text(&dir, ".git/sentinel.txt"), "keep me\n");
+    assert_eq!(read_text(&dir, "assets/a.txt"), "user file\n");
+}
+
+/// `merge_branch` must not run `git merge --abort` on a pre-existing merge already in progress.
+#[test]
+fn rv2_vcs04_merge_does_not_abort_preexisting_merge_head() {
+    let repo = fixture("rv2-vcs04-preexisting-merge");
+    write(&repo, "game/assets/g.txt", b"game\n");
+    write(&repo, "other/shared.txt", b"base\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "layout"]);
+    git(&repo, &["checkout", "-q", "-b", "other-clash"]);
+    write(&repo, "other/shared.txt", b"theirs\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "other clash"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["checkout", "-q", "-b", "extra"]);
+    write(&repo, "game/assets/extra.txt", b"extra\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "extra commit"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    write(&repo, "other/shared.txt", b"ours\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "main edit"]);
+    // Leave an external merge conflict outside the project subdirectory so project status is clean
+    // while MERGE_HEAD exists at the repository root.
+    let status = std::process::Command::new("git")
+        .args(["merge", "--no-edit", "other-clash"])
+        .current_dir(&*repo)
+        .status()
+        .expect("git merge");
+    assert!(!status.success(), "external merge stops on conflict");
+    assert!(repo.join(".git/MERGE_HEAD").is_file());
+    let mut world = world_at(&repo.join("game"));
+    let err = call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "merge", "name": "extra", "confirm": true }),
+    )
+    .expect_err("merge refused while another merge is open");
+    assert_eq!(code(&err), "conflicts", "{}", err.message);
+    assert!(
+        repo.join(".git/MERGE_HEAD").is_file(),
+        "the pre-existing MERGE_HEAD must remain untouched"
+    );
+}
+
+/// Merging a local branch resolves `refs/heads/<name>` even when a tag shares the same name.
+#[test]
+fn rv2_vcs04_merge_branch_ignores_same_named_tag() {
+    let repo = fixture("rv2-vcs04-tag-collision");
+    git(&repo, &["checkout", "-q", "-b", "release"]);
+    write(&repo, "assets/from_branch.txt", b"branch content\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "release branch"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["tag", "release", "HEAD"]);
+    write(&repo, "assets/main_only.txt", b"main content\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "main progress"]);
+    let mut world = world_at(&repo);
+    let merged = call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "merge", "name": "release", "confirm": true }),
+    )
+    .expect("merge branch despite colliding tag");
+    assert_eq!(merged["merge"]["up_to_date"], false, "{merged}");
+    assert_eq!(read_text(&repo, "assets/from_branch.txt"), "branch content\n");
+}
+
+/// Deleting an unmerged branch in the panel requires two confirmations ("Delete", then "Delete
+/// anyway"), and detached HEAD shows a readable label in branch confirmations.
+#[test]
+fn rv2_vcs04_panel_unmerged_delete_double_confirm_and_detached_head() {
+    use crate::canvas_keys::test_input::{frame, labels_of};
+    let repo = fixture("rv2-vcs04-double-confirm");
+    git(&repo, &["checkout", "-q", "-b", "unmerged"]);
+    write(&repo, "assets/unmerged.txt", b"keep\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "unmerged work"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let mut world = world_at(&repo);
+    refresh_now(&mut world);
+    let branches = GitDriver::open(&repo, GitProgram::default())
+        .expect("driver")
+        .branches()
+        .expect("branches");
+    open_panel(&mut world, panel::VcsTab::Changes, |panel| {
+        panel.branches = branches;
+        panel.branch_target = "unmerged".into();
+    });
+    let ctx = egui::Context::default();
+    let size = [700.0, 1000.0];
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    press(&ctx, size, "Delete branch…", &mut draw);
+    press(&ctx, size, "Delete", &mut draw);
+    let update = frame(&ctx, size, vec![], &mut draw);
+    drop(draw);
+    // First confirmation refuses an unmerged branch and opens the second confirmation.
+    assert!(
+        git(&repo, &["branch", "--list", "unmerged"]).contains("unmerged"),
+        "first confirm must not delete an unmerged branch"
+    );
+    let buttons = labels_of(&update, egui::accesskit::Role::Button);
+    assert!(
+        buttons.iter().any(|b| b == "Delete anyway"),
+        "second confirmation offers Delete anyway: {buttons:?}"
+    );
+    let mut draw = panel_draw(&mut world);
+    press(&ctx, size, "Delete anyway", &mut draw);
+    drop(draw);
+    assert_eq!(git(&repo, &["branch", "--list", "unmerged"]).trim(), "");
+    // Detached HEAD must not produce an empty target branch name in the merge prompt.
+    git(&repo, &["branch", "side"]);
+    git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+    refresh_now(&mut world);
+    let branches = GitDriver::open(&repo, GitProgram::default())
+        .expect("driver")
+        .branches()
+        .expect("branches");
+    {
+        let mut p = world.resource_mut::<panel::VcsPanel>();
+        p.branches = branches;
+        p.branch_target = "side".into();
+    }
+    let mut draw = panel_draw(&mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    press(&ctx, size, "Merge into current…", &mut draw);
+    let mut output = ctx.run_ui(crate::canvas_keys::test_input::raw(size, Vec::new()), &mut draw);
+    output.textures_delta.clear();
+    drop(draw);
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text(s, out)),
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    let mut labels = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut labels);
+    }
+    assert!(
+        labels.iter().any(|l| l.contains("Merge side into (detached)")),
+        "detached merge confirmation should name (detached): {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("into ?")),
+        "detached merge confirmation must not have an empty branch name: {labels:?}"
+    );
+}
+
+/// `editor.vcs_stash` returns `entry` on `apply` and `drop`, and a conflicting `apply` lists the
+/// conflicted path in the `merge_conflicts` message.
+#[test]
+fn rv2_vcs08_stash_apply_and_drop_return_entry_and_conflict_paths() {
+    let repo = fixture("rv2-vcs08-entry-conflicts");
+    let mut world = world_at(&repo);
+    write(&repo, "assets/a.txt", b"stashed line\n");
+    let pushed = call(
+        &mut world,
+        "editor.vcs_stash",
+        json!({ "action": "push", "message": "stash-one" }),
+    )
+    .expect("push");
+    let pushed_id = pushed["entry"]["id"].as_str().expect("id").to_string();
+    let applied = call(
+        &mut world,
+        "editor.vcs_stash",
+        json!({ "action": "apply", "index": 0 }),
+    )
+    .expect("apply");
+    assert_eq!(applied["entry"]["id"], pushed_id, "{applied}");
+    // Reset and commit a conflicting edit to assets/a.txt, then apply the same stash.
+    git(&repo, &["checkout", "-q", "--", "assets/a.txt"]);
+    write(&repo, "assets/a.txt", b"conflicting main line\n");
+    git(&repo, &["add", "assets/a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "conflict base"]);
+    let conflict = call(
+        &mut world,
+        "editor.vcs_stash",
+        json!({ "action": "apply", "index": 0 }),
+    )
+    .expect_err("stash conflict");
+    assert_eq!(code(&conflict), "merge_conflicts", "{}", conflict.message);
+    assert!(
+        conflict.message.contains("assets/a.txt"),
+        "conflict message should name the conflicted path: {}",
+        conflict.message
+    );
+    git(&repo, &["reset", "-q", "--hard", "HEAD"]);
+    let dropped = call(
+        &mut world,
+        "editor.vcs_stash",
+        json!({ "action": "drop", "index": 0, "confirm": true }),
+    )
+    .expect("drop");
+    assert_eq!(dropped["entry"]["id"], pushed_id, "{dropped}");
+}
+
+/// `editor.vcs_amend` rejects a blank message before staging `paths` and accepts `paths: null`.
+#[test]
+fn rv2_vcs04_amend_blank_message_does_not_stage_paths() {
+    let repo = fixture("rv2-vcs04-amend-order");
+    let mut world = world_at(&repo);
+    write(&repo, "assets/a.txt", b"unstaged edit\n");
+    let blank = call(
+        &mut world,
+        "editor.vcs_amend",
+        json!({ "message": "   ", "paths": ["assets/a.txt"], "confirm": true }),
+    )
+    .expect_err("blank message");
+    assert_eq!(code(&blank), "empty_message");
+    let status = call(&mut world, "editor.vcs_status", json!({})).expect("status");
+    assert_eq!(
+        status["staged"],
+        json!([]),
+        "rejecting a blank message must not stage paths as a side effect: {status}"
+    );
+    let kept = call(
+        &mut world,
+        "editor.vcs_amend",
+        json!({ "paths": null, "confirm": true }),
+    )
+    .expect("paths null treated as absent");
+    assert!(kept["commit"].as_str().is_some_and(|c| c.len() >= 40));
+}
+
+/// Merging a branch that changes the open level notifies the level reload path (asking first when
+/// the open level has unsaved edits).
+#[test]
+fn rv2_vcs04_merge_reloads_open_level() {
+    let repo = fixture("rv2-vcs04-merge-level");
+    let level = repo.join("assets/main.level.ron");
+    write(&repo, "assets/main.level.ron", b"base level\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "level base"]);
+    git(&repo, &["checkout", "-q", "-b", "level-edit"]);
+    write(&repo, "assets/main.level.ron", b"merged level\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "level branch"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let mut world = world_at(&repo);
+    world.init_resource::<regia_ecs::reflect::AppTypeRegistry>();
+    world.insert_resource(crate::level_io::OpenLevel {
+        id: regia_scene::prelude::LevelId::default(),
+        path: Some(level.clone()),
+    });
+    world.insert_resource(crate::command::UndoStack::new());
+    world.resource_mut::<crate::command::UndoStack>().mark_dirty();
+    call(
+        &mut world,
+        "editor.vcs_branch",
+        json!({ "action": "merge", "name": "level-edit", "confirm": true }),
+    )
+    .expect("merge level branch");
+    assert_eq!(read_text(&repo, "assets/main.level.ron"), "merged level\n");
+    let pending = world
+        .get_resource::<crate::asset_watch::PendingLevelReload>()
+        .expect("merge over unsaved open level asks before reloading");
+    assert_eq!(pending.path, level);
 }

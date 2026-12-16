@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `FrameRenderer::host_checklist_report` flags exactly what a host changed from the
-//! look-dev harness's frame (the DO27 shell diffs its frame against it).
+//! look-dev harness's frame (the partner shell diffs its frame against it).
 
 use regia_render::{
     DirectionalLightUniform, FrameRenderer, LabScene, OutdoorParams, RenderSettings, SharedFrameInfo,

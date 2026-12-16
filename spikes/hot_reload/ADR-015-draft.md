@@ -74,7 +74,7 @@ Decision:
 4. **External simulations (specs/25 § 3): option (b).** `SimBridgePlugin<S>` hosts the `ExternalSim` in a
    library that is not reloaded: the sim crate is built as its own dylib linking `regia_dylib`, its handle
    lives in an engine-owned resource that hot-reload teardown never touches, and the game library holds only
-   presentation. Editing the sim needs an editor restart (like engine code). Reasons: DO27's sim and netcode
+   presentation. Editing the sim needs an editor restart (like engine code). Reasons: a partner game's sim and netcode
    must not be modified (AGENTS.md § 1.9) and cannot be required to serialise and restart their whole state
    (sockets, sessions, its own clock); (b) has no stall and keeps the sim's clock independent of the editor.
    Option (a) — stop/join in `on_unload`, restart from a reflected snapshot in `on_load` — remains the rule for
@@ -82,10 +82,10 @@ Decision:
 
 Consequences:
 - Easier: one mechanism for every edit kind on both desktop OSes, measured well inside budget; game state
-  survives type changes; DO27's sim keeps running through presentation reloads.
+  survives type changes; a partner game's sim keeps running through presentation reloads.
 - Harder: every reload leaks its old library, `ComponentId`s and archetypes (≈ 2.2 MB per reload in the spike;
   the "restart after ~50 reloads" hint stays); the game crate is recompiled without incremental reuse on each
-  reload (≈ +0.03 s for the spike's game, more for large game crates — measure on DO27's shell at M3); dev
+  reload (≈ +0.03 s for the spike's game, more for large game crates — measure on a partner game's shell at M3); dev
   builds of the editor ship the toolchain's `std` dylib on the library path; the engine dylib's export count
   needs a CI guard; projects must keep the feature-anchor dependencies in the template.
 - Specs to update when accepted: specs/20 § 1 (topology table without `game_dylib`; feature anchor; facade

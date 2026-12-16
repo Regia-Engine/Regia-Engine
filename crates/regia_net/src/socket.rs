@@ -4,9 +4,6 @@
 //! Endpoints talk to a [`DatagramSocket`]; nothing above this module knows whether the bytes go
 //! through the operating system or through a [`LoopbackNet`]. Both are non-blocking: `recv_from`
 //! returns `Ok(None)` when nothing is waiting.
-//!
-//! Portions copied from Direct Order 27 (ir-net/src/socket.rs, commit f7e8f4740), ADR-8012: the
-//! socket-buffer and DSCP setup of `UdpTransport` (ADR-7998).
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -174,7 +171,7 @@ pub trait DatagramSocket {
     }
 }
 
-/// Receive buffer a [`UdpTransport`] asks for: 2 MiB (spec 120 § 4.4, DO27 rule A8), room for a
+/// Receive buffer a [`UdpTransport`] asks for: 2 MiB (spec 120 § 4.4, partner rule A8), room for a
 /// burst of about 1,800 full datagrams while a frame is busy.
 pub const UDP_RECV_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// Send buffer a [`UdpTransport`] asks for: 512 KiB.
@@ -805,7 +802,7 @@ mod tests {
         );
     }
 
-    /// Spec 120 § 4.4 (DO27 rule A8): the transport asks for 2 MiB / 512 KiB, reads both back
+    /// Spec 120 § 4.4 (partner rule A8): the transport asks for 2 MiB / 512 KiB, reads both back
     /// and reports them; the DSCP mark is taken where the platform allows it.
     #[test]
     fn udp_transport_sets_and_reads_back_its_buffers() {

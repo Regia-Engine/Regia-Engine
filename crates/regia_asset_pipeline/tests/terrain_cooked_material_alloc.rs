@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 CP_TERRAIN (ADR-8024): reading a cooked photoreal material from an uncompressed pak does
+//! A partner game CP_TERRAIN (ADR-8024): reading a cooked photoreal material from an uncompressed pak does
 //! not copy its KTX2 chains. Its own binary: a counting global allocator; one test, so no other
 //! test allocates while it counts.
 

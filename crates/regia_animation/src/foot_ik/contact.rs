@@ -314,7 +314,12 @@ pub fn add_contact_curves(
         let curve = contact_curve(&times, &foot.labels);
         match clip.curves.iter_mut().find(|c| c.name == name) {
             Some(existing) => existing.curve = curve,
-            None => clip.curves.push(NamedCurve { name, curve }),
+            None => clip.curves.push(NamedCurve {
+                name,
+                curve,
+                pre: Default::default(),
+                post: Default::default(),
+            }),
         }
     }
     Ok(feet.len())

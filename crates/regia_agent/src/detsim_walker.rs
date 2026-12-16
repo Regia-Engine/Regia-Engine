@@ -305,6 +305,9 @@ fn state_json(s: &WalkerState) -> Value {
 
 /// The `detsim.walker_simulate` handler.
 pub(crate) fn walker_simulate(params: &Value) -> Result<Value, RpcError> {
+    if params.get("family").is_some() {
+        return crate::detsim_character_family::simulate(params);
+    }
     // A wrong type keeps the method's own `walker_bad_steps` code (book/agents/det-walker.md).
     let steps = crate::params::opt_u64(params, "steps")
         .ok()

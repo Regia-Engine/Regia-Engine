@@ -1,8 +1,8 @@
 # Look CI: the look check at every green tag
 
 The merge gate proves a tag builds and its goldens hold. Goldens are small lavapipe frames of
-small scenes, so a merge can still change how DO27's maps look and pass the gate. Look CI renders
-the twelve UE parity plates on DO27's content at every green tag. It compares them with the
+small scenes, so a merge can still change how a partner game's maps look and pass the gate. Look CI renders
+the twelve UE parity plates on a partner game's content at every green tag. It compares them with the
 previous green tag and flags what changed.
 
 ## What one run does
@@ -13,7 +13,7 @@ For a tag `T` and the previous green tag `P`:
    Desktop High and at the Deck tier on a shared RTX 5090 (`LOOK_R2_TIER=desktop-high|deck`).
    The plates are `bore_twelve_{wide,mid,close}`, `switchbacks_{wide,mid,close}`,
    `tunnel_interior`, `cockpit`, `dusk_vista`, `set_piece_borehole`, `fireball_20m` and `smoke_80m`.
-2. Runs `do27_chase --plates` (the six landscape plate cameras, 2560×1440, 180 frames) on the
+2. Runs `partner_chase --plates` (the six landscape plate cameras, 2560×1440, 180 frames) on the
    exclusive bench 5090 and keeps the per-frame CSV.
 3. Compares `T` with `P` and with the UE plates. It writes sheets, heat maps, `compare.json` and a
    markdown summary.
@@ -23,9 +23,9 @@ so a second run only redoes the comparison (seconds).
 
 ## Pinned content
 
-DO27's content changes between tags as well as the engine. If `T` and `P` were rendered on
+A partner game's content changes between tags as well as the engine. If `T` and `P` were rendered on
 different content, the content changes would be flagged as engine changes. This happened once:
-one commit rendered at two times gave FLIP 0.64 on `tunnel_interior`, because DO27 had re-exported
+one commit rendered at two times gave FLIP 0.64 on `tunnel_interior`, because a partner game had re-exported
 the switchbacks map in between. So every run pins the content:
 
 1. The script hashes the content drop: sha256 of every file, then one hash over the sorted list
@@ -98,5 +98,5 @@ lookci.sh --calibrate <tag>     # renders <tag> twice -> noise.json (the FLIP no
 ```
 
 The output goes to `the build server:<build-dir>>/` (`<tag>/c-<fingerprint>/`
-when the tag is rendered again on newer content). DO27's content snapshots and the UE plates are
+when the tag is rendered again on newer content). A partner game's content snapshots and the UE plates are
 copied to the build machines read-only. Never commit them or renders of them to this repository.

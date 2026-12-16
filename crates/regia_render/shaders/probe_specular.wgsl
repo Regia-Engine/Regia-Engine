@@ -192,56 +192,43 @@ struct DdgiScreenGi {
 }
 
 fn ddgi_screen_gi(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, m: vec3<f32>, eye: vec3<f32>) -> DdgiScreenGi {
-    if (ddgi.screen.w == 0u) {
+    // The taps of `ddgi_screen_irradiance` (at the lookup's resolution step `ddgi.screen.w`,
+    // ADR-1377: a fixed half scale read the wrong texels under the Full and Quarter lookups).
+    let taps = ddgi_screen_taps(frag, p, eye);
+    if (taps.wsum <= 0.0) {
         return DdgiScreenGi(vec4<f32>(0.0), vec3<f32>(0.0));
     }
-    let dist = length(p - eye);
-    // The texel scale of `ddgi_screen_irradiance`: the lookup's resolution step `ddgi.screen.w`
-    // (1 full, 2 half, 4 quarter; ADR-1377: a fixed half scale read the wrong texels under the
-    // Full and Quarter lookups).
-    let scale = select(select(0.25, 0.5, ddgi.screen.w == 2u), 1.0, ddgi.screen.w == 1u);
-    let hc = (frag - vec2<f32>(0.5)) * scale;
-    let fl = floor(hc);
-    let f = hc - fl;
-    let size = vec2<i32>(ddgi.screen.yz);
     let n2 = n * n;
+    let inv_n2 = 1.0 / max(n2.x + n2.y + n2.z, 1e-6);
+    let nw = n2 * inv_n2;
     var sum = vec4<f32>(0.0);
     var spec_sum = vec3<f32>(0.0);
-    var wsum = 0.0;
-    var best = vec4<f32>(0.0);
-    var best_spec = vec3<f32>(0.0);
-    var best_err = 1.0e30;
     for (var k = 0u; k < 4u; k = k + 1u) {
-        let o = vec2<i32>(i32(k & 1u), i32(k >> 1u));
-        let t = clamp(vec2<i32>(fl) + o, vec2<i32>(0), size - vec2<i32>(1));
-        let w_bi = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
-        let word = ddgi.screen.x + (u32(t.y) * ddgi.screen.y + u32(t.x)) * DDGI_SCREEN_WORDS;
-        let d = bitcast<f32>(ddgi_data[word + 6u]);
-        let err = abs(d - dist) / (0.02 * dist + 0.05);
-        let w = (w_bi + 1e-3) * max(1.0 - err, 0.0);
-        if (w <= 0.0 && !(err < best_err && d < 1.0e29)) {
+        let w = taps.w[k];
+        if (w <= 0.0) {
             continue;
         }
-        let px = ddgi_unpack_rgb9e5(ddgi_data[word]);
-        let nx = ddgi_unpack_rgb9e5(ddgi_data[word + 1u]);
-        let py = ddgi_unpack_rgb9e5(ddgi_data[word + 2u]);
-        let ny = ddgi_unpack_rgb9e5(ddgi_data[word + 3u]);
-        let pz = ddgi_unpack_rgb9e5(ddgi_data[word + 4u]);
-        let nz = ddgi_unpack_rgb9e5(ddgi_data[word + 5u]);
-        let e = select(px, nx, n.x < 0.0) * n2.x + select(py, ny, n.y < 0.0) * n2.y + select(pz, nz, n.z < 0.0) * n2.z;
-        let texel = vec4<f32>(e / max(n2.x + n2.y + n2.z, 1e-6), bitcast<f32>(ddgi_data[word + 7u]));
-        let s = probe_spec_cube_lobe(px, nx, py, ny, pz, nz, m);
-        if (err < best_err && d < 1.0e29) {
-            best = texel;
-            best_spec = s;
-            best_err = err;
-        }
-        sum = sum + texel * w;
-        spec_sum = spec_sum + s * w;
-        wsum = wsum + w;
+        let texel = ddgi_screen_gi_texel(taps.word[k], n, nw, m);
+        sum = sum + texel.diffuse * w;
+        spec_sum = spec_sum + texel.spec * w;
     }
-    if (wsum <= 1e-4) {
-        return DdgiScreenGi(best, best_spec);
-    }
-    return DdgiScreenGi(sum / wsum, spec_sum / wsum);
+    return DdgiScreenGi(sum / taps.wsum, spec_sum / taps.wsum);
+}
+
+// One screen-lookup texel at `word`: the ambient cube's faces facing `n` blended by the normalized
+// squared normal `nw` (coverage in `a`), and the radiance in the lobe of mean vector `m`. One
+// function for the 2×2 loop and the nearest-texel fallback keeps the decode in the module once
+// (the Adreno variant size counts each reachable function once).
+fn ddgi_screen_gi_texel(word: u32, n: vec3<f32>, nw: vec3<f32>, m: vec3<f32>) -> DdgiScreenGi {
+    let px = ddgi_unpack_rgb9e5(ddgi_data[word]);
+    let nx = ddgi_unpack_rgb9e5(ddgi_data[word + 1u]);
+    let py = ddgi_unpack_rgb9e5(ddgi_data[word + 2u]);
+    let ny = ddgi_unpack_rgb9e5(ddgi_data[word + 3u]);
+    let pz = ddgi_unpack_rgb9e5(ddgi_data[word + 4u]);
+    let nz = ddgi_unpack_rgb9e5(ddgi_data[word + 5u]);
+    let e = select(px, nx, n.x < 0.0) * nw.x + select(py, ny, n.y < 0.0) * nw.y + select(pz, nz, n.z < 0.0) * nw.z;
+    return DdgiScreenGi(
+        vec4<f32>(e, bitcast<f32>(ddgi_data[word + 7u])),
+        probe_spec_cube_lobe(px, nx, py, ny, pz, nz, m),
+    );
 }

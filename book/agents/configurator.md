@@ -3,7 +3,7 @@
 The configurator runtime (ADR-2534, crate `regia_configurator`) holds one product and its current picks. It
 reads the documents other tools publish (an option graph product record, a piece recipe, part kits, a
 material library), refuses every combination the catalogue snapshot does not sell, tells a viewer what to
-draw, and writes the `jewelry.build/1` JSON. It renders nothing and prices nothing. The file formats and the
+draw, and writes the `jewelry.build/2` JSON. It renders nothing and prices nothing. The file formats and the
 contract checks are on [Product configurator contracts](configurator-contracts.md).
 
 The capability marker `configurator_runtime_v1` in `agent.hello` says this build has the five methods below.
@@ -49,7 +49,7 @@ combination the snapshot sells**, so a viewer has something to show at once, and
 ```json
 {"product_key": "house-a/p0001", "listing": "complete", "flags": [],
  "picks": {"Gauge": "16g", "Gem": "Clear A", "Gem Size": "3x1.5mm", "Material": "Metal A", "Threading": "Threadless"},
- "resolution": {"orderable": true, "variant_key": "1001", "sku": "HA-0001-TL-A-16-3", "cart_mode": "shopify_lines",
+ "resolution": {"orderable": true, "variant_key": "1001", "sku": "HA-0001-TL-A-16-3", "cart_mode": "storefront_lines",
                 "cart_lines": [{"id": "1001", "quantity": 1}, {"id": "51", "quantity": 1}], "...": "..."},
  "geometry_key": "sha256:...", "camera": {"rig_preset": "front", "tilt_deg": 0, "...": "..."},
  "look": {"zones": {"body": {"kind": "metal", "material_id": "grey-metal-a", "finishes": []}, "...": "..."},
@@ -62,7 +62,7 @@ combination the snapshot sells**, so a viewer has something to show at once, and
 `TRUNCATED_VARIATIONS` flag, every answer says `"listing": "incomplete"` and `flags` lists the codes. Its
 listed variants still resolve (they are sold), but a viewer must never present the list as complete.
 
-`build: {...}` reopens a saved `jewelry.build/1`: its picks, wear and camera are taken as they are (the camera
+`build: {...}` reopens a saved `jewelry.build/1` or `jewelry.build/2`: its picks, wear and camera are taken as they are (the camera
 clamped and wear turns wrapped into the build bounds; a wear `preset_id` the build schema refuses is
 `configurator_bad_document`) and re-resolved against the current snapshot. `reopened` says `{was_orderable, orderable_now, snapshot_changed,
 recipe_changed, resolution}`; a build that no longer resolves is reported "no longer orderable", never
@@ -158,7 +158,7 @@ sells a required multi group).
    needs one value, an optional group none or one, a multi group any subset as a list; an unavailable value is
    never accepted;
 5. pricing is not ported: Regia never prices, and the answer has no `cost` or `retail`;
-6. a Shopify cart takes the variant and every chosen add-on value by its numeric code (a chosen value without
+6. an online store cart takes the variant and every chosen add-on value by its numeric code (a chosen value without
    one refuses the build); a manual supplier gets one made-to-order line (style SKU, variation id, metal code,
    each add-on's code in `attrs`, a list for a multi group);
 7. the statement line: the title, then `<group>: <label>` for every axis of the variant, then every chosen
@@ -182,7 +182,7 @@ End piece | Threading: Threadless | Material: Metal A | Gem: Clear A
 ```json
 {"method":"configurator.resolve","params":{"picks":{}}}
 -> {"product_key": "house-a/p0001", "orderable": false, "variant_key": null, "sku": null, "picks": {},
- "cart_mode": "shopify_lines", "cart_lines": [], "made_to_order_line": null, "statement": null,
+ "cart_mode": "storefront_lines", "cart_lines": [], "made_to_order_line": null, "statement": null,
  "geometry_key": null, "open": ["Threading", "Gem Size"],
  "reasons": [{"code": "axis_open", "group": "Threading"}, {"code": "axis_open", "group": "Gem Size"}],
  "details": [{"code": "axis_open", "group": "Threading", "message": "3 variants match; pick `Threading`"},
@@ -197,7 +197,7 @@ End piece | Threading: Threadless | Material: Metal A | Gem: Clear A
 `addon_not_applicable`, `no_cart_code`. `incomplete` is a caveat, not a refusal: the shared option-graph
 schema's `reason.code` enum stays unchanged (`Resolution::to_json()` never emits `incomplete`), while
 `Resolution::caveats` carries `"incomplete"` on the side channel (exposed as `"caveats": ["incomplete"]` in
-`configurator.resolve` and carried into `configurator.build`'s `resolution.reasons`, where `jewelry.build/1`
+`configurator.resolve` and carried into `configurator.build`'s `resolution.reasons`, where `jewelry.build/2`
 already accepts lowercase reason codes; callers can also record it via `Resolution::record_incomplete`,
 ADR-11555). The shared format also lists `no_price`; Regia never answers it, because
 an unpriced variant is simply not offered.
@@ -225,7 +225,7 @@ set `transport_tables` and `probes` either way or leave the block out. It still 
 
 `configurator.build` answers `{build}` (the camera has no depth of field unless given one; once the
 compiled build schema declares the optional top-level `sku` and `house_variant_id`, they repeat the
-resolution's): the `jewelry.build/1` of the current picks with the resolution, the
+resolution's): the `jewelry.build/2` of the current picks with the resolution, the
 geometry key, the recipe's design, version and hash, the wear, and the camera clamped to the recipe's
 `view_range` (tilt within `tilt_max_deg`; no spin unless the recipe allows it; pan within its bounds and within
 ±1000 mm; a focal length, sensor width, focus distance or f-stop that is not above zero resets to 100 mm, 36 mm,
@@ -246,7 +246,7 @@ build always gets the same id. `studio_id` picks the lighting set (default `stud
 | `configurator_bad_path` | A path is absolute, has `..`, `.`, an empty or dots-only segment, a backslash, `:`, a control character or a device name, or is over-long; or `root` is empty, has a control character, is over-long, or is a network or device form (`\\host\share`, `//host/share`, `\\?\`; stating one makes Windows connect to that host, ADR-5869). Nothing reaches the file system. |
 | `configurator_io` | A document exists but could not be read, is not a regular file (a folder, a device, a FIFO), goes through a symbolic link below `root` (to a file or a folder; `root` itself may be a link), or changed between the check and the read. |
 | `configurator_contract` | A document breaks its owner's published schema or Regia's contract checks. |
-| `configurator_bad_options` | A build option or tenant field the caller passed (`studio_id`, `output_gamut`, `content_build_id`, `build_id`, `tenant_id`) breaks the `jewelry.build/1` contract; fix the caller's value. It is refused before the build is composed. |
+| `configurator_bad_options` | A build option or tenant field the caller passed (`studio_id`, `output_gamut`, `content_build_id`, `build_id`, `tenant_id`) breaks the `jewelry.build/2` contract; fix the caller's value. It is refused before the build is composed. |
 | `configurator_house_not_allowed` | The tenant may not load that house. |
 | `recipe_drive_unknown` | The piece recipe drives an option group the product's record does not have (the group and recipe are named); nothing is built from a recipe that aims at a missing group. |
 | `configurator_not_modelled` | Basic hardware is never modelled as a product. |
@@ -271,3 +271,14 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 configurator.options
 ```
+
+
+Saved builds at major 1 remain readable. The historical option-graph cart mode is accepted on
+input and resolved as `storefront_lines`; `configurator.build` always returns `jewelry.build/2`
+and the neutral mode. Part kits, material libraries and product packages remain at major 1.
+`regia upgrade-project --write` upgrades a v1 build once; current files keep their bytes.
+
+`configurator.resolve` and other resolution responses also use `cart_mode: storefront_lines`.
+A strict consumer or reference vector that pins the former output value must update that
+expectation when adopting this output contract. Vector comparison still checks every
+non-pricing field exactly; historical cart input remains accepted.

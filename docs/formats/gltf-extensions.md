@@ -13,7 +13,7 @@ unchanged. The cooked material format gained the thin film at v5 (`.material.ron
 | `KHR_mesh_quantization`, `EXT_meshopt_compression`, `EXT_mesh_gpu_instancing`, `EXT_texture_webp` | Applied when the file opens, in `regia_asset_pipeline::gltf_normalize` (below) |
 | `KHR_materials_variants` | One `MaterialVariantSet` per mapped primitive (below) |
 | `KHR_materials_clearcoat`, `_anisotropy`, `_emissive_strength`, `_iridescence`, `_ior`, `_transmission`, `_volume`, `REGIA_materials_detail` | Cooked into the material |
-| `KHR_materials_sheen`, `_specular` | Read into the side table; the renderer has no parameter yet |
+| `KHR_materials_sheen`, `_specular` | Cooked into the material (`MaterialAssetRon::sheen`, `::specular`, material v8) and drawn from their factors; their maps are carried but not sampled (below) |
 | `KHR_texture_transform` | Compatible mappings bake into the mesh UV0 stream (ADR-8056); original blocks remain in the side table |
 | `KHR_lights_punctual` | Read into `GltfExtensionTable::lights` and `node_lights`; the editor's named hierarchy spawns them, the cook does not (below) |
 | Anything else, `KHR_draco_mesh_compression` and `KHR_texture_basisu` included | **Required**: the import stops with `gltf_ext_unsupported`, naming the extension. **Optional**: the import falls back and warns; the name is in `GltfExtensionTable::fallbacks()` and its blocks in `unknown` |
@@ -184,10 +184,10 @@ format 2. The glTF importer moved to 1.10.0, so glTF files recook once.
 
 | Extension | Side-table field | Why not rendered |
 |---|---|---|
-| `KHR_materials_sheen` | `materials[i].sheen` `{ color, roughness }`; `fabric_sheen()` gives the renderer's `FabricSheen` | Sheen is a per-entity `MaterialShading::sheen`, not a material field; a host attaches it |
-| `KHR_materials_specular` | `materials[i].specular` `{ factor, color }` | the BRDF has no specular colour or factor; `KHR_materials_ior` already sets F0 |
+| `KHR_materials_sheen` | `materials[i].sheen` `{ color, roughness }`; `fabric_sheen()` gives the renderer's `FabricSheen` | Also cooked into `MaterialAssetRon::sheen` (a non-black colour) and drawn as the material's fabric lobe; a `MaterialShading::sheen` a host attaches to an entity wins over it |
+| `KHR_materials_specular` | `materials[i].specular` `{ factor, color }` | Also cooked into `MaterialAssetRon::specular` (a block that differs from the defaults) and drawn as the dielectric F0/F90 of the Khronos formula on top of `KHR_materials_ior` ([the agent page](../../book/agents/gltf-material-response.md)) |
 | `KHR_texture_transform` | `materials[i].textures[slot].transform` `{ offset, rotation, scale, tex_coord }`; `TextureTransform::apply(uv)` | baked into UV0 on open; the original block remains inspectable (above) |
-| textures of the extensions above | `materials[i].textures["clearcoat" \| "clearcoat_roughness" \| "clearcoat_normal" \| "sheen_color" \| "sheen_roughness" \| "specular" \| "specular_color" \| "anisotropy"]` as glTF image indices (the cook writes `texture/<image>`) | not sampled by the shader |
+| textures of the extensions above | `materials[i].textures["clearcoat" \| "clearcoat_roughness" \| "clearcoat_normal" \| "sheen_color" \| "sheen_roughness" \| "specular" \| "specular_color" \| "anisotropy"]` as glTF image indices (the cook writes `texture/<image>`) | cooked as texture dependencies (`specular` and `sheen_roughness` read alpha; colours are sRGB) but not sampled by the shader |
 
 The five core slots (`base_color`, `metallic_roughness`, `normal`, `occlusion`, `emissive`) appear in
 `textures` only when they carry a `KHR_texture_transform`. A `texCoord` in the transform block overrides

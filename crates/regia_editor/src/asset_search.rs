@@ -32,31 +32,47 @@ pub const ASSET_TYPES: [&str; 7] = ["level", "prefab", "mesh", "texture", "mater
 /// The search type of a project-relative path (by its file name's suffix, any case).
 #[must_use]
 pub fn asset_type(path: &str) -> &'static str {
-    asset_type_lower(&path.to_ascii_lowercase())
-}
-
-/// [`asset_type`] of a path that is already lowercase.
-fn asset_type_lower(lower: &str) -> &'static str {
     const TEXTURE: [&str; 9] = [
         ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr", ".exr", ".ktx2", ".dds",
     ];
     const AUDIO: [&str; 4] = [".wav", ".ogg", ".flac", ".mp3"];
-    const MATERIAL: [&str; 3] = [".material.ron", ".matgraph.ron", ".matinst.ron"];
-    if lower.ends_with(".level.ron") {
+    // Shared value sets and layer assets share the material chip; `ext:matlayer.ron` still selects only layers.
+    const MATERIAL: [&str; 5] = [
+        ".material.ron",
+        ".matgraph.ron",
+        ".matinst.ron",
+        ".matparams.ron",
+        ".matlayer.ron",
+    ];
+    if ends_with_ignore_case(path, ".level.ron") {
         "level"
-    } else if lower.ends_with(".prefab.ron") || lower.ends_with(".variant.ron") {
+    } else if ends_with_ignore_case(path, ".prefab.ron") || ends_with_ignore_case(path, ".variant.ron") {
         "prefab"
-    } else if lower.ends_with(".gltf") || lower.ends_with(".glb") {
+    } else if ends_with_ignore_case(path, ".gltf") || ends_with_ignore_case(path, ".glb") {
         "mesh"
-    } else if TEXTURE.iter().any(|ext| lower.ends_with(ext)) {
+    } else if TEXTURE.iter().any(|ext| ends_with_ignore_case(path, ext)) {
         "texture"
-    } else if MATERIAL.iter().any(|ext| lower.ends_with(ext)) {
+    } else if MATERIAL.iter().any(|ext| ends_with_ignore_case(path, ext)) {
         "material"
-    } else if AUDIO.iter().any(|ext| lower.ends_with(ext)) {
+    } else if AUDIO.iter().any(|ext| ends_with_ignore_case(path, ext)) {
         "audio"
     } else {
         "other"
     }
+}
+
+/// `true` when `path` ends with `suffix`, ignoring ASCII case: the classifiers' suffix test,
+/// without the lowercase copy of the path that `to_ascii_lowercase` would allocate.
+#[must_use]
+pub(crate) fn ends_with_ignore_case(path: &str, suffix: &str) -> bool {
+    path.len() >= suffix.len()
+        && path.as_bytes()[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// `true` when `path` starts with `prefix`, ignoring ASCII case (see [`ends_with_ignore_case`]).
+#[must_use]
+pub(crate) fn starts_with_ignore_case(path: &str, prefix: &str) -> bool {
+    path.len() >= prefix.len() && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 /// An asset state a filter chip or an `is:` word names (`docs/specs/19-editor.md` § 2 content
@@ -408,7 +424,7 @@ impl AssetQuery {
         if self.excluded.iter().any(|word| lower.contains(word.as_str())) {
             return None;
         }
-        if !self.types.is_empty() && !self.types.contains(&asset_type_lower(lower)) {
+        if !self.types.is_empty() && !self.types.contains(&asset_type(lower)) {
             return None;
         }
         let name = lower.get(name_at..).unwrap_or(lower);
@@ -842,6 +858,8 @@ mod tests {
         );
         assert_eq!(asset_type("assets/T.PNG"), "texture");
         assert_eq!(asset_type("assets/a.matgraph.ron"), "material");
+        assert_eq!(asset_type("assets/a.matparams.ron"), "material");
+        assert_eq!(asset_type("assets/coat.matlayer.ron"), "material");
         assert_eq!(asset_type("assets/readme.txt"), "other");
     }
 

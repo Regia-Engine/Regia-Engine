@@ -865,11 +865,8 @@ pub fn sync_removed(
     }
     // A removed `ExternalForce` stops pushing (rapier keeps a user force until it is reset).
     for entity in pending.forces {
-        if let Ok(handle) = live_handles.get(entity)
-            && let Some(rb) = physics.bodies.get_mut(handle.to_handle())
-        {
-            rb.reset_forces(true);
-            rb.reset_torques(true);
+        if let Ok(handle) = live_handles.get(entity) {
+            physics.set_body_force(*handle, Vec3::ZERO, Vec3::ZERO);
         }
     }
 }
@@ -998,16 +995,55 @@ pub fn sync_body_properties(
     let mut non_finite = 0u64;
 
     for (entity, handle, body, mass) in &changed {
-        let Some(rb) = physics.bodies.get_mut(handle.to_handle()) else {
-            continue;
-        };
-        // A kind change at runtime (a ragdoll going limp, a prop picked up) switches the
-        // rapier body type in place; the body keeps its colliders, joints and pose.
         let kind = match body.kind {
             BodyKind::Dynamic => RigidBodyType::Dynamic,
             BodyKind::Kinematic => RigidBodyType::KinematicPositionBased,
             BodyKind::Static => RigidBodyType::Fixed,
         };
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        if mass.is_none() {
+            let already_matches = physics.bodies.with_untracked(|store| {
+                let Some(rb) = store.set.get(handle.to_handle()) else {
+                    return true;
+                };
+                if rb.body_type() != kind {
+                    return false;
+                }
+                if kind != RigidBodyType::Dynamic {
+                    return true;
+                }
+                let can_sleep_matches = if !body.can_sleep {
+                    rb.activation().normalized_linear_threshold < 0.0
+                } else {
+                    rb.activation().normalized_linear_threshold >= 0.0
+                };
+                let lin_ok = !body.linear_damping.is_finite()
+                    || rb.linear_damping().to_bits() == body.linear_damping.to_bits();
+                let ang_ok = !body.angular_damping.is_finite()
+                    || rb.angular_damping().to_bits() == body.angular_damping.to_bits();
+                let grav_ok = !body.gravity_scale.is_finite()
+                    || rb.gravity_scale().to_bits() == body.gravity_scale.to_bits();
+                let no_non_finite = body.linear_damping.is_finite()
+                    && body.angular_damping.is_finite()
+                    && body.gravity_scale.is_finite();
+                no_non_finite
+                    && lin_ok
+                    && ang_ok
+                    && grav_ok
+                    && rb.is_ccd_enabled() == body.ccd
+                    && rb.locked_axes() == body.locked_axes.to_rapier()
+                    && rb.dominance_group() == body.dominance_group
+                    && can_sleep_matches
+            });
+            if already_matches {
+                continue;
+            }
+        }
+        let Some(rb) = physics.bodies.get_mut(handle.to_handle()) else {
+            continue;
+        };
+        // A kind change at runtime (a ragdoll going limp, a prop picked up) switches the
+        // rapier body type in place; the body keeps its colliders, joints and pose.
         if rb.body_type() != kind {
             rb.set_body_type(kind, true);
             if kind != RigidBodyType::Dynamic {
@@ -1322,12 +1358,51 @@ pub fn step_physics(
     // solver on must not depend on the frame rate (record vs replay, two peers; ADR-1660).
     let current_time = physics.fixed_elapsed_secs();
     let mut to_despawn = Vec::new();
+    let mut extra_non_finite = 0u64;
+
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    let v2_has_raw = physics.bodies.has_pending_changes();
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    let v2_guard = (!v2_has_raw).then(|| physics.backend.v2.clone());
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    let v2_reader = v2_guard.as_ref().map(|g| g.read());
 
     for (entity, handle, mut transform, mut velocity, mut pose, mut previous_pose, parent, debris_tag) in
         &mut bodies
     {
         // Snapshot everything needed in one lookup, before any mutable access.
-        let Some(state) = physics.body_state(*handle) else {
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let state_opt = if let Some(ref v2) = v2_reader {
+            let rapier_handle = handle.to_handle();
+            v2.body_state_with_raw(*handle, None).or_else(|| {
+                physics.bodies.with_untracked(|store| {
+                    let rb = store.set.get(rapier_handle)?;
+                    let ov = v2.pending_overlay(rapier_handle);
+                    let (translation, rotation) = ov
+                        .and_then(|o| o.pose)
+                        .unwrap_or_else(|| crate::convert::from_rapier_pose(rb.position()));
+                    let linear = ov
+                        .and_then(|o| o.linear)
+                        .unwrap_or_else(|| from_rapier_vec3(rb.linvel()));
+                    let angular = ov
+                        .and_then(|o| o.angular)
+                        .unwrap_or_else(|| from_rapier_vec3(rb.angvel()));
+                    Some(crate::backend::BodyState {
+                        is_dynamic: rb.is_dynamic(),
+                        is_kinematic: rb.is_kinematic(),
+                        translation,
+                        rotation,
+                        linear,
+                        angular,
+                    })
+                })
+            })
+        } else {
+            physics.body_state(*handle)
+        };
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let state_opt = physics.body_state(*handle);
+        let Some(state) = state_opt else {
             continue;
         };
         let (is_dynamic, is_kinematic) = (state.is_dynamic, state.is_kinematic);
@@ -1340,21 +1415,25 @@ pub fn step_physics(
             // input guards, or one born inside a joint target) stays inside the
             // simulation: it is never written back into the rendered `Transform` or
             // `Velocity`, where it would own gameplay forever after (ADR-1507).
-            physics.non_finite_inputs += 1;
+            extra_non_finite += 1;
         }
 
         if is_dynamic && pose_finite {
             let parent_global = parent.and_then(|p| parents.get(p.parent()).ok());
             match local_pose((world_t, world_r), parent_global) {
                 Some((local_t, local_r)) => {
-                    if let Some(ref mut t) = transform {
-                        let t = t.bypass_change_detection();
+                    // Write through change detection, and only when the pose moved: tick-based
+                    // transform propagation (`PropagationMode::ChangeTicks`) sees the moved
+                    // bodies, and a sleeping body leaves its tick untouched.
+                    if let Some(ref mut t) = transform
+                        && (t.translation != local_t || t.rotation != local_r)
+                    {
                         t.translation = local_t;
                         t.rotation = local_r;
                     }
                 }
                 // A singular parent (zero scale): keep the local `Transform` as it was.
-                None => physics.non_finite_inputs += 1,
+                None => extra_non_finite += 1,
             }
             // Interpolation bookkeeping (spec 15 § 1): previous ← the last current, then
             // current ← the stepped pose. First step: both pin to the stepped pose.
@@ -1416,6 +1495,10 @@ pub fn step_physics(
             }
         }
     }
+
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    drop(v2_reader);
+    physics.non_finite_inputs += extra_non_finite;
 
     // Rapier reuses freed handles in removal order, so this order must not follow the query's,
     // nor entity ids (thread timing under parallel `Commands::spawn`): handle order is the order

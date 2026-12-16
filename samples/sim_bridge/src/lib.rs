@@ -10,13 +10,13 @@
 //! [`HoverSnapshot`] of three `"disc"` entities each frame through the `ExternalSim` trait.
 //! [`SimBridgeSample`] wires it into a `SimBridgePlugin`, then attaches presentation (a chase
 //! [`CameraRig`], [`DiscPresenter`] scripts reading sim extras) and the render side (heightfield +
-//! disc meshes, a sun). This sample is the reference for how DO27's shell drives a real sim.
+//! disc meshes, a sun). This sample is the reference for how a partner game's shell drives a real sim.
 //!
 //! Presentation physics next to the sim (kinematic hulls, terrain collider, debris) calls
 //! `regia_framework::sim_bridge::presentation` from [`presentation_physics`]
 //! (`--presentation-physics` in the window).
 //!
-//! See `book/agents/gameplay.md` and `docs/specs/25-sim-bridge-and-do27.md`.
+//! See `book/agents/gameplay.md` and `docs/specs/25-sim-bridge.md`.
 
 use std::time::Duration;
 

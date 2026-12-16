@@ -121,7 +121,8 @@ fn two_instances_render_their_own_cameras_and_presets_in_one_frame() {
         camera: camera(2.4),
         ..ViewportInstance::new(2)
     };
-    b.layout.quality = ViewportQuality::Profile(RenderProfilePreset::DesktopLow);
+    b.layout
+        .set_pane_quality(0, ViewportQuality::Profile(RenderProfilePreset::DesktopLow));
     b.layout.game_view = true;
 
     let mut host = SideBySide::new();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bakes the hash of every engine shader source (`src/shader_sources.rs`) into
-//! `REGIA_ENGINE_SHADER_SOURCES`, the shader part of the pipeline-cache key (ADR-161 addendum).
+//! `REGIA_ENGINE_SHADER_SOURCES`, the shader part of the pipeline-cache key (ADR-161 addendum),
+//! and checks that the build has the engine's vendored wgpu-hal and naga (`build_vendored.rs`).
 
 #[allow(dead_code)]
 #[path = "src/shader_sources.rs"]
@@ -9,6 +10,10 @@ mod shader_sources;
 #[allow(dead_code)]
 #[path = "src/blue_noise/generate.rs"]
 mod blue_noise_generate;
+
+#[allow(dead_code)]
+#[path = "build_vendored.rs"]
+mod vendored;
 
 use std::path::PathBuf;
 
@@ -32,30 +37,59 @@ fn blue_noise_table() {
     println!("cargo:rustc-env=REGIA_STBN_TABLE={}", path.display());
 }
 
-/// Sets `cfg(regia_vendored_wgpu_hal)` when the wgpu-hal in this build is the engine's vendored
-/// copy (ADR-12561). Its build script exports `DEP_REGIA_WGPU_HAL_API` to direct dependents through
-/// its `links` key; upstream wgpu-hal has no `links` key, so a game whose root `Cargo.toml` lacks
-/// the engine's `[patch.crates-io]` still builds, without the calls into the vendored API.
-fn vendored_wgpu_hal() {
-    println!("cargo::rustc-check-cfg=cfg(regia_vendored_wgpu_hal)");
-    println!("cargo::rustc-check-cfg=cfg(regia_prepare_capture)");
-    let api = std::env::var("DEP_REGIA_WGPU_HAL_API")
+/// Reads `DEP_<LINKS>_API` of a vendored dependency (0 when missing: the upstream crate).
+fn dep_api(var: &str) -> u32 {
+    std::env::var(var)
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    // API level 1: the DX12 shader-compiler disk cache (`wgpu::hal::dx12::*dxil_disk_cache*`).
-    if api >= 1 {
-        println!("cargo::rustc-cfg=regia_vendored_wgpu_hal");
+        .unwrap_or(0)
+}
+
+/// Sets `cfg(regia_vendored_wgpu_hal)` and `cfg(regia_vendored_naga)` when this build has the
+/// engine's vendored copies (ADR-12561, ADR-14772), and stops the build when it does not
+/// (`build_vendored.rs`). Each vendored build script exports its API level to direct dependents
+/// through its `links` key; the upstream crates have no `links` key.
+fn vendored_graphics_crates() {
+    println!("cargo:rerun-if-changed=build_vendored.rs");
+    println!("cargo::rustc-check-cfg=cfg(regia_vendored_wgpu_hal)");
+    println!("cargo::rustc-check-cfg=cfg(regia_vendored_naga)");
+    println!("cargo::rustc-check-cfg=cfg(regia_prepare_capture)");
+    println!("cargo::rustc-check-cfg=cfg(regia_present_wait)");
+    let hal_api = dep_api("DEP_REGIA_WGPU_HAL_API");
+    let naga_api = dep_api("DEP_REGIA_NAGA_API");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let opt_out = std::env::var_os("CARGO_FEATURE_UPSTREAM_WGPU_HAL").is_some();
+    match vendored::decide(&arch, hal_api, naga_api, opt_out) {
+        vendored::Decision::Fail { wgpu_hal, naga } => {
+            let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+            // A panic is the one build-script output Cargo shows for git and registry dependencies.
+            panic!("{}", vendored::failure_message(&version, wgpu_hal, naga));
+        }
+        vendored::Decision::Build { wgpu_hal, naga } => {
+            // API level 1: the DX12 shader-compiler disk cache (`wgpu::hal::dx12::*dxil_disk_cache*`).
+            if wgpu_hal {
+                println!("cargo::rustc-cfg=regia_vendored_wgpu_hal");
+            }
+            if naga {
+                println!("cargo::rustc-cfg=regia_vendored_naga");
+            }
+        }
     }
     // Only native builds depend directly on the HAL and receive its observer capability.
-    if api >= 2 && std::env::var_os("CARGO_FEATURE_PREPARE_RECORD").is_some() {
+    if hal_api >= 2 && std::env::var_os("CARGO_FEATURE_PREPARE_RECORD").is_some() {
         println!("cargo::rustc-cfg=regia_prepare_capture");
+    }
+    // API level 3: Vulkan present id and present wait (`wgpu::hal::vulkan::set_present_wait_wanted`
+    // and the `regia_*present*` surface methods), the present timing source on drivers without
+    // `VK_GOOGLE_display_timing` (ADR-14604).
+    if hal_api >= 3 {
+        println!("cargo::rustc-cfg=regia_present_wait");
     }
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    vendored_wgpu_hal();
+    vendored_graphics_crates();
     blue_noise_table();
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates_dir = manifest.parent().map(PathBuf::from).unwrap_or_default();

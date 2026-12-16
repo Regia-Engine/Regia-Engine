@@ -192,9 +192,9 @@ cargo xtask det-scan --json        # "crates" lists crates/regia_nav_det
 `grid_bits_match_the_pinned_hashes` pins both hashes over a fixed scenario. The same values must come out on every
 architecture; a change there is a sim-version change.
 
-## Coming from Direct Order 27's grid
+## Coming from a partner game's grid
 
-The initial grid port retained Direct Order 27's computations (ADR-8012). This revision applies the canonical float
+The initial grid port retained a partner game's computations (ADR-8012). This revision applies the canonical float
 rules below, so hosts must account for the zero/NaN hash changes when switching. The map: the movement, size and profile enums became `GridSettings` (use `hover_ground_jet()`); `TerrainKey` is
 `GroundKey`; the heightfield type implements `GridGround` (its patch hash through `patch_signature`); `funnel` is
 `lowered`; the kill volume is an `ExclusionDisc` with `below_y = kill_y + margin`; the tunnel cut is the closed mask;
@@ -254,7 +254,7 @@ fn route(map: &MapTunnels, stat: Arc<NavStatic>) -> Option<bool> {
 - `locate(pos, surface_y)` finds the node a body underground (or on a ramp floor) stands on; `set_levels` tags nodes
   with mesh-layer levels for multi-level bakes.
 
-The search and the layer are copied from Direct Order 27 with their arithmetic unchanged (ADR-8012, ADR-8195). Checks:
+The search and the layer are copied from a partner game with their arithmetic unchanged (ADR-8012, ADR-8195). Checks:
 
 ```text
 cargo test -p regia_nav_det --lib search
@@ -358,7 +358,7 @@ cargo test -p regia_agent --lib nav_det_agents
 
 The five source proofs (slots face the march, lanes file a choke, idle flows evaporate, bent slots stay west of a cliff, a group reaches its point without wedging) run with their assertions unchanged. `crowd_hash_is_stable_over_two_runs` steps 16 members and one choke for 600 ticks twice and requires the same position hash.
 
-### Coming from Direct Order 27's agents
+### Coming from a partner game's agents
 
 Implement `DetAgentWorld`/`DetAgentWorldMut` on the game state (an entity's class and health decide `profile` and
 liveness; `obstacle()` returns the building, wreck, parked-hull and scrap-mound stamps), keep `Pathing` as a
@@ -370,7 +370,7 @@ Not here: the tunnel and crawlway arms, the navmesh arm, hover drive requests an
 
 The coarse search plans over regions of square clusters. `GridSettings::cluster_cells` sets the cluster side in cells
 (ADR-8295). The default is 8: 40 m clusters on 5 m cells, at most 64 regions per cluster, one-byte labels, and
-DO27's bits. A 256 x 256 map keeps the default.
+a partner game's bits. A 256 x 256 map keeps the default.
 
 | `cluster_cells` | Labels | Regions per cluster | Use |
 |---|---|---|---|

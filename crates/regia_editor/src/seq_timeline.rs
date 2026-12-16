@@ -64,6 +64,10 @@ use crate::viewport_agent::Handler;
 pub mod filter;
 // Audio section waveforms: decoded peaks cached per sound, drawn at any zoom (ADR-13620).
 pub mod waveform;
+// Deterministic particle-effect track evaluation and `editor.seq_effect_state` (ADR-14895).
+pub mod effects;
+// Shot section thumbnails, preferences and derived-data cache (`editor.seq_shot_thumbs`, ADR-14895).
+pub mod shot_thumbs;
 
 pub use filter::{TrackFilter, track_kind, visible_tracks};
 
@@ -73,7 +77,8 @@ pub const ROW_HEIGHT: f32 = 18.0;
 pub const NAME_WIDTH: f32 = 160.0;
 const RULER_HEIGHT: f32 = 20.0;
 const MARKER_ROW: f32 = 22.0;
-const CUT_ROW: f32 = 26.0;
+/// Compact height of the Cut row when thumbnails are off or no shot list is loaded.
+pub const CUT_ROW: f32 = 26.0;
 const KEY_RADIUS: f32 = 5.0;
 const COMPONENTS: [&str; 3] = ["x", "y", "z"];
 
@@ -192,6 +197,19 @@ enum Drag {
     Pan,
 }
 
+/// Screen-space geometry of the timeline header rows drawn on the last frame (points).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimelineScreenRects {
+    /// Time ruler rect.
+    pub ruler: egui::Rect,
+    /// Marker row rect.
+    pub markers: egui::Rect,
+    /// Camera cut / shot bar row rect.
+    pub cuts: egui::Rect,
+    /// Left x coordinate of the time axis in screen points.
+    pub left: f32,
+}
+
 /// The timeline's state; one resource shared by the egui panel and the agent methods.
 #[derive(Resource, Debug)]
 pub struct SeqTimeline {
@@ -236,6 +254,8 @@ pub struct SeqTimeline {
     /// Where last frame drew the cut row and the left edge of its time axis, screen points
     /// (pointer tests aim cut and trim drags at these).
     pub(crate) cut_row: Option<(egui::Rect, f32)>,
+    /// Full header geometry drawn last frame, for interactive UI tests.
+    screen_rects: Option<TimelineScreenRects>,
     /// The focus and view of the keyboard list of marks under the dope sheet (ADR-10283).
     pub marks_list: crate::canvas_keys::ListKeys,
     /// The mark the keyboard list had focused last frame (the dope sheet rings it).
@@ -245,6 +265,8 @@ pub struct SeqTimeline {
     pub filter: TrackFilter,
     /// Audio waveforms already decoded for drawing, by sound name.
     pub waveforms: waveform::WaveCache,
+    /// On-demand rendered shot thumbnails and per-shot stale tracking (view/cache state, never saved).
+    pub shot_thumbs: shot_thumbs::ShotThumbCache,
     /// Where an item dragged over the timeline would drop, seconds, and the refusal (if any)
     /// shown with it; drawn as a line and cleared when the drag ends.
     pub(crate) drop_hover: Option<(f32, Option<String>)>,
@@ -271,11 +293,13 @@ impl Default for SeqTimeline {
             rows_drawn: 0,
             key_points: Vec::new(),
             cut_row: None,
+            screen_rects: None,
             marks_list: crate::canvas_keys::ListKeys::default(),
             marks_focus: None,
             drag: None,
             filter: TrackFilter::default(),
             waveforms: waveform::WaveCache::default(),
+            shot_thumbs: shot_thumbs::ShotThumbCache::default(),
             drop_hover: None,
         }
     }
@@ -285,6 +309,18 @@ impl SeqTimeline {
     fn begin_gesture(&mut self) {
         self.gestures += 1;
         self.gesture = Some(self.gestures);
+    }
+
+    /// Screen-space rects of the timeline header (ruler, markers, cuts) from the last drawn frame.
+    #[must_use]
+    pub fn drawn_rects(&self) -> Option<TimelineScreenRects> {
+        self.screen_rects
+    }
+
+    /// Screen-space centers of visible dope-sheet keys and section ends from the last drawn frame.
+    #[must_use]
+    pub fn drawn_key_points(&self) -> &[(MarkRef, egui::Pos2)] {
+        &self.key_points
     }
 }
 
@@ -1526,6 +1562,7 @@ pub fn rows(sequence: &Sequence, expanded: &BTreeSet<String>) -> Vec<Row> {
                     | Channel::Sub(_)
                     | Channel::Video(_)
                     | Channel::Event(_)
+                    | Channel::Effect(_)
             ) {
                 continue;
             }
@@ -1751,7 +1788,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     let solo = crate::seq_tracks::soloed(world, player);
     let mut track_actions = Vec::new();
     let width = ui.available_width().max(NAME_WIDTH + 50.0);
-    let header_height = RULER_HEIGHT + MARKER_ROW + CUT_ROW;
+    let thumbs_on = shot_thumbs::thumbs_enabled(world);
+    let thumb_size = shot_thumbs::thumb_size(world);
+    let cut_height = shot_thumbs::cut_row_height(thumbs_on, thumb_size, shots.is_some());
+    let header_height = RULER_HEIGHT + MARKER_ROW + cut_height;
     let (header, header_response) =
         ui.allocate_exact_size(egui::vec2(width, header_height), egui::Sense::click_and_drag());
     crate::canvas_keys::name_canvas(
@@ -1777,7 +1817,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     );
     let cut_rect = egui::Rect::from_min_size(
         egui::pos2(header.left(), marker_rect.bottom()),
-        egui::vec2(width, CUT_ROW),
+        egui::vec2(width, cut_height),
     );
     draw_ruler(
         &painter,
@@ -1812,9 +1852,27 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     );
     draw_markers(&painter, marker_rect, left, timeline, &sequence);
     if let Some(shots) = &shots {
-        draw_cuts(&painter, cut_rect, left, timeline, shots);
+        draw_cuts(
+            &CutDrawArgs {
+                ctx: ui.ctx(),
+                painter: &painter,
+                rect: cut_rect,
+                left,
+                shots,
+                sequence: &sequence,
+                thumbs_on,
+                thumb_size,
+            },
+            timeline,
+        );
     }
     timeline.cut_row = Some((cut_rect, left));
+    timeline.screen_rects = Some(TimelineScreenRects {
+        ruler,
+        markers: marker_rect,
+        cuts: cut_rect,
+        left,
+    });
     let layout = Header {
         ruler,
         markers: marker_rect,
@@ -1824,6 +1882,20 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
         shots: shots.as_ref(),
     };
     header_gesture(ui, &header_response, panel, timeline, world, &layout);
+    if let Some(shots_ref) = &shots {
+        shot_thumb_context_menu(
+            &CutMenuArgs {
+                response: &header_response,
+                cut_rect,
+                left,
+                playhead,
+                shots: shots_ref,
+                sequence: &sequence,
+            },
+            timeline,
+            world,
+        );
+    }
     // The filter sits in the ruler's corner above the track names (no extra row), drawn after
     // the ruler so it paints over the ruler's fill and takes the pointer before the header.
     let corner = egui::Rect::from_min_max(header.min, egui::pos2(left - name_gap, ruler.bottom()));
@@ -1994,7 +2066,48 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
                 if let Some(spans) =
                     regia_framework::sequencer::sections::section_spans(&sequence.tracks[row.track].keys)
                 {
+                    let is_effect = matches!(sequence.tracks[row.track].keys, Channel::Effect(_));
+                    let capped_map = if is_effect {
+                        effects::capped_sections(world, player)
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
                     for span in &spans {
+                        if is_effect {
+                            let a = timeline.view.x(left, span.start).max(left);
+                            let b = timeline.view.x(left, span.end).min(rect.right());
+                            if b > a {
+                                let tokens = crate::theme::ui_tokens(ui.ctx());
+                                let bar = egui::Rect::from_x_y_ranges(
+                                    a..=b,
+                                    rect.shrink2(egui::vec2(0.0, 2.0)).y_range(),
+                                );
+                                let capped =
+                                    capped_map.get(&(row.track, span.index)).copied().unwrap_or(false);
+                                let fill = if capped {
+                                    tokens.warn.gamma_multiply(0.35)
+                                } else {
+                                    tokens.accents.active.gamma_multiply(0.28)
+                                };
+                                painter.rect_filled(bar, 2.0, fill);
+                                if capped {
+                                    painter.rect_stroke(
+                                        bar,
+                                        2.0,
+                                        egui::Stroke::new(1.0, tokens.warn),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let badge = tr!("ed-seq-timeline-effect-capped", "Cap");
+                                    painter.text(
+                                        bar.right_center() - egui::vec2(4.0, 0.0),
+                                        egui::Align2::RIGHT_CENTER,
+                                        badge,
+                                        egui::FontId::proportional(crate::brand_motion::MIN_TEXT_POINTS),
+                                        tokens.warn,
+                                    );
+                                }
+                            }
+                        }
                         for (time, end) in [(span.start, false), (span.end, true)] {
                             if time < timeline.view.start - 1.0 || time > visible_end + 1.0 {
                                 continue;
@@ -2405,36 +2518,117 @@ fn draw_markers(
     }
 }
 
-fn draw_cuts(
-    painter: &egui::Painter,
+struct CutDrawArgs<'a> {
+    ctx: &'a egui::Context,
+    painter: &'a egui::Painter,
     rect: egui::Rect,
     left: f32,
-    timeline: &SeqTimeline,
-    shots: &ShotSequence,
-) {
+    shots: &'a ShotSequence,
+    sequence: &'a Sequence,
+    thumbs_on: bool,
+    thumb_size: shot_thumbs::ShotThumbSize,
+}
+
+fn draw_cuts(args: &CutDrawArgs<'_>, timeline: &mut SeqTimeline) {
+    let CutDrawArgs {
+        ctx,
+        painter,
+        rect,
+        left,
+        shots,
+        sequence,
+        thumbs_on,
+        thumb_size,
+    } = *args;
+    let tokens = crate::theme::ui_tokens(ctx);
     let inner = rect.shrink2(egui::vec2(0.0, 3.0));
+    let fps = if shots.fps.is_finite() && shots.fps > 0.0 {
+        shots.fps
+    } else {
+        30.0
+    };
     for (i, shot) in shots.shots.iter().enumerate() {
         let start = shots.shot_start(i) as f32;
+        let dur = shot.effective_duration();
         let a = timeline.view.x(left, start).max(left);
-        let b = timeline.view.x(left, start + shot.duration).min(rect.right());
+        let b = timeline.view.x(left, start + dur).min(rect.right());
         if b <= a {
             continue;
         }
         let bar = egui::Rect::from_x_y_ranges(a..=b, inner.y_range());
         let fill = if timeline.shot == Some(i) {
-            egui::Color32::from_rgb(110, 90, 40)
+            tokens.accents.select.gamma_multiply(0.55)
         } else if i.is_multiple_of(2) {
-            egui::Color32::from_rgb(60, 70, 95)
+            tokens.well
         } else {
-            egui::Color32::from_rgb(75, 60, 95)
+            tokens.panel
         };
         painter.rect_filled(bar, 2.0, fill);
+        let status = timeline.shot_thumbs.status_of(
+            shot,
+            f64::from(start),
+            f64::from(start + dur),
+            Some(sequence),
+            fps,
+            thumb_size,
+        );
+        if thumbs_on && let Some(tex_id) = timeline.shot_thumbs.texture_id(ctx, &shot.name) {
+            let thumb_h = bar.height().max(1.0);
+            let thumb_w = (thumb_h * 16.0 / 9.0).min(bar.width()).max(1.0);
+            let tint = if status == shot_thumbs::ShotThumbStatus::Stale {
+                tokens.warn.gamma_multiply(0.55)
+            } else {
+                egui::Color32::WHITE
+            };
+            let mut x = bar.left();
+            while x < bar.right() {
+                let tile_right = (x + thumb_w).min(bar.right());
+                let uv_right = ((tile_right - x) / thumb_w).clamp(0.0, 1.0);
+                let tile = egui::Rect::from_x_y_ranges(x..=tile_right, bar.y_range());
+                painter.image(
+                    tex_id,
+                    tile,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(uv_right, 1.0)),
+                    tint,
+                );
+                x += thumb_w;
+            }
+            // Subtle readable scrim for shot title text over thumbnails.
+            let scrim = egui::Rect::from_min_max(
+                bar.left_top(),
+                egui::pos2(bar.right(), (bar.top() + 15.0).min(bar.bottom())),
+            );
+            painter.rect_filled(scrim, 0.0, tokens.ground.gamma_multiply(0.65));
+        }
+        if thumbs_on && status == shot_thumbs::ShotThumbStatus::Stale {
+            painter.rect_stroke(
+                bar,
+                2.0,
+                egui::Stroke::new(1.5, tokens.warn),
+                egui::StrokeKind::Inside,
+            );
+            let stale_label = tr!("ed-seq-timeline-shot-thumb-stale", "Stale");
+            painter.text(
+                bar.right_top() + egui::vec2(-4.0, 2.0),
+                egui::Align2::RIGHT_TOP,
+                stale_label,
+                egui::FontId::proportional(crate::brand_motion::MIN_TEXT_POINTS),
+                tokens.warn,
+            );
+        } else {
+            painter.rect_stroke(
+                bar,
+                2.0,
+                egui::Stroke::new(1.0, tokens.line),
+                egui::StrokeKind::Inside,
+            );
+        }
         painter.text(
-            bar.left_center() + egui::vec2(4.0, 0.0),
-            egui::Align2::LEFT_CENTER,
+            bar.left_top() + egui::vec2(4.0, 2.0),
+            egui::Align2::LEFT_TOP,
             &shot.name,
             egui::FontId::proportional(crate::brand_motion::MIN_TEXT_POINTS),
-            egui::Color32::WHITE,
+            tokens.strong,
         );
     }
     // The fade curve: opacity of the fade color, bottom (picture) to top (color).
@@ -2445,11 +2639,116 @@ fn draw_cuts(
         .filter(|p| p.x >= left && p.x <= rect.right())
         .collect();
     if points.len() >= 2 {
-        painter.add(egui::Shape::line(
-            points,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(240, 240, 240)),
-        ));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, tokens.strong)));
     }
+}
+
+struct CutMenuArgs<'a> {
+    response: &'a egui::Response,
+    cut_rect: egui::Rect,
+    left: f32,
+    playhead: f32,
+    shots: &'a ShotSequence,
+    sequence: &'a Sequence,
+}
+
+fn shot_thumb_context_menu(args: &CutMenuArgs<'_>, timeline: &mut SeqTimeline, world: &mut World) {
+    let CutMenuArgs {
+        response,
+        cut_rect,
+        left,
+        playhead,
+        shots,
+        sequence,
+    } = *args;
+    let hovered_shot = response
+        .ctx
+        .pointer_latest_pos()
+        .filter(|p| cut_rect.contains(*p) && p.x >= left)
+        .and_then(|p| {
+            let t = timeline.view.time(left, p.x);
+            shots.shots.iter().enumerate().find_map(|(i, s)| {
+                let a = shots.shot_start(i) as f32;
+                let b = a + s.effective_duration();
+                (t >= a && t <= b).then_some(i)
+            })
+        });
+    let Some(shot_idx) = hovered_shot.or(timeline.shot).filter(|&i| i < shots.shots.len()) else {
+        return;
+    };
+    response.context_menu(|ui| {
+        if crate::agent_parity::action_button(ui, &crate::agent_parity::SEQ_SHOT_THUMBS_REFRESH_ONE).clicked()
+        {
+            shot_thumbs::refresh_shot(
+                world,
+                &mut timeline.shot_thumbs,
+                shots,
+                shot_idx,
+                Some(sequence),
+                None,
+            );
+            ui.close();
+        }
+        let start = shots.shot_start(shot_idx) as f32;
+        let end = start + shots.shots[shot_idx].effective_duration();
+        let inside = playhead >= start - 1.0e-5 && playhead <= end + 1.0e-5;
+        let fps = if shots.fps.is_finite() && shots.fps > 0.0 {
+            shots.fps
+        } else {
+            30.0
+        };
+        let local_frame = ((playhead - start).max(0.0) * fps).round() as u64;
+        if crate::agent_parity::action_enabled(
+            ui,
+            inside,
+            &crate::agent_parity::SEQ_SHOT_THUMBS_REFRESH_PLAYHEAD,
+            None,
+        )
+        .clicked()
+        {
+            shot_thumbs::refresh_shot(
+                world,
+                &mut timeline.shot_thumbs,
+                shots,
+                shot_idx,
+                Some(sequence),
+                Some(local_frame),
+            );
+            ui.close();
+        }
+        if crate::agent_parity::action_enabled(
+            ui,
+            inside,
+            &crate::agent_parity::SEQ_SHOT_THUMBS_PIN_FRAME,
+            None,
+        )
+        .clicked()
+        {
+            let entry = timeline
+                .shot_thumbs
+                .entries
+                .entry(shots.shots[shot_idx].name.clone())
+                .or_default();
+            entry.pinned_frame = Some(local_frame);
+            ui.close();
+        }
+        if crate::agent_parity::action_button(ui, &crate::agent_parity::SEQ_SHOT_THUMBS_RESET_FRAME).clicked()
+        {
+            let entry = timeline
+                .shot_thumbs
+                .entries
+                .entry(shots.shots[shot_idx].name.clone())
+                .or_default();
+            entry.pinned_frame = None;
+            ui.close();
+        }
+        ui.separator();
+        if crate::agent_parity::action_button(ui, &crate::agent_parity::SEQ_SHOT_THUMBS_REFRESH_ALL).clicked()
+        {
+            shot_thumbs::refresh_all(world, &mut timeline.shot_thumbs, shots, Some(sequence));
+            ui.close();
+        }
+    });
 }
 
 fn zoom_and_pan(ui: &egui::Ui, timeline: &mut SeqTimeline, area: egui::Rect, left: f32) {
@@ -2559,10 +2858,11 @@ fn header_gesture(
                 .iter()
                 .position(|t| (timeline.view.x(left, *t) - pos.x).abs() <= 5.0);
             let end = shots.duration() as f32;
-            // With ripple on, every frame of the drag applies to the state at the press, so each
-            // frame is one whole ripple from the press point (a refused frame keeps the last
-            // good one).
-            let origin = timeline.ripple.then(|| capture_cut_base(world, panel));
+            // Capture the press-time shot list and sequence for every cut or trim drag so each
+            // drag frame re-applies cleanly from the press point (independent of pointer speed,
+            // lossless if dragged inward and back out in one gesture; non-ripple edits still push
+            // a plain cut undo entry because `ripple_span` checks `edit.ripple`).
+            let origin = Some(capture_cut_base(world, panel));
             if let Some(cut) = boundary {
                 timeline.begin_gesture();
                 timeline.drag = Some(Drag::Cut { cut, origin });
@@ -3151,6 +3451,64 @@ fn toolbar(
             let r = open_in_curve_editor(panel, timeline);
             keep(timeline, r);
         }
+        ui.separator();
+        let mut thumbs_on = shot_thumbs::thumbs_enabled(world);
+        if crate::agent_parity::action_toggle(
+            ui,
+            &crate::agent_parity::SEQ_SHOT_THUMBS_TOGGLE,
+            &mut thumbs_on,
+        )
+        .changed()
+        {
+            let mut prefs =
+                world.get_resource_or_insert_with(crate::editor_prefs::EditorPreferences::default);
+            let _ = prefs.set(
+                shot_thumbs::SHOT_THUMBS_PREF,
+                &crate::editor_prefs::PrefValue::Bool(thumbs_on),
+            );
+        }
+        if thumbs_on {
+            let current_size = shot_thumbs::thumb_size(world);
+            for (size, action) in [
+                (
+                    shot_thumbs::ShotThumbSize::Small,
+                    &crate::agent_parity::SEQ_SHOT_THUMBS_SIZE_SMALL,
+                ),
+                (
+                    shot_thumbs::ShotThumbSize::Medium,
+                    &crate::agent_parity::SEQ_SHOT_THUMBS_SIZE_MEDIUM,
+                ),
+                (
+                    shot_thumbs::ShotThumbSize::Large,
+                    &crate::agent_parity::SEQ_SHOT_THUMBS_SIZE_LARGE,
+                ),
+            ] {
+                let label = action.label_text();
+                if crate::agent_parity::action_selectable(ui, action, &label, current_size == size).clicked()
+                {
+                    let mut prefs =
+                        world.get_resource_or_insert_with(crate::editor_prefs::EditorPreferences::default);
+                    let _ = prefs.set(
+                        shot_thumbs::SHOT_THUMB_SIZE_PREF,
+                        &crate::editor_prefs::PrefValue::Text(size.name().to_string()),
+                    );
+                }
+            }
+        }
+        let host = cut_host(world, panel);
+        let shots = host.and_then(|h| shots_of(world, h));
+        if crate::agent_parity::action_enabled(
+            ui,
+            shots.is_some(),
+            &crate::agent_parity::SEQ_SHOT_THUMBS_REFRESH_ALL,
+            None,
+        )
+        .clicked()
+            && let Some(shots) = &shots
+        {
+            let seq = player_state(world, panel).map(|(_, _, s, _)| s);
+            shot_thumbs::refresh_all(world, &mut timeline.shot_thumbs, shots, seq.as_ref());
+        }
     });
 }
 
@@ -3514,6 +3872,8 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
     let fps = fps_of(&sequence);
     let host = cut_host(world, panel);
     let shots = host.and_then(|h| shots_of(world, h));
+    let thumbs_on = shot_thumbs::thumbs_enabled(world);
+    let thumb_size = shot_thumbs::thumb_size(world);
     let cuts = shots.as_ref().map(|list| {
         json!({
             "host": host.map(CutHost::name),
@@ -3524,6 +3884,7 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
                 "duration": s.duration,
                 "fade_in": s.fade_in,
                 "fade_out": s.fade_out,
+                "thumbnail": shot_thumbs::shot_thumb_json(world, &timeline.shot_thumbs, list, i, Some(&sequence)),
             })).collect::<Vec<_>>(),
         })
     });
@@ -3569,6 +3930,11 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
         "clipboard": timeline.clipboard.as_ref().map_or(0, KeyClip::len),
         "markers": sequence.markers.iter().map(|m| json!({ "name": m.name, "time": m.time, "payload": m.payload })).collect::<Vec<_>>(),
         "cuts": cuts,
+        "shot_thumbnails": {
+            "enabled": thumbs_on,
+            "size": thumb_size.name(),
+            "row_height": shot_thumbs::cut_row_height(thumbs_on, thumb_size, shots.is_some()),
+        },
     })
 }
 
@@ -4390,6 +4756,38 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             waveform::seq_waveform as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.seq_effect_state",
+                tool: "seq_effect_state",
+                description: "Deterministically evaluate the active particle-effect sections of a sequence \
+                    at `time` (default: current playhead) through SequenceEffects and return live particle \
+                    count, age, step, effective seed, cap status and state hash.",
+                params: EFFECT_STATE_PARAMS,
+                result: "{ player, time, fps, uncapped, stop_mode, effects: [{ path, track, section, target, \
+                    effect, active, sim_time, age, step, seed, live_particles, capped, cap_steps, state_hash, \
+                    resims, stop_mode, error }] }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            effects::seq_effect_state as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.seq_shot_thumbs",
+                tool: "seq_shot_thumbs",
+                description: "Inspect or refresh shot section thumbnails on demand, pin a thumbnail frame, or \
+                    update the shot thumbnail display preferences (`seq.shot_thumbs`, `seq.shot_thumb_size`). \
+                    Thumbnails are cached in the project derived-data folder and never modify sequence or shot files.",
+                params: SHOT_THUMB_PARAMS,
+                result: "{ op, enabled, size, row_height, renders, disk_hits, cache_dir, shots: [{ index, name, \
+                    thumbnail: { status, frame, pinned_frame, hash, image_hash, cached_on_disk, camera_missing, \
+                    source } }] }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            shot_thumbs::seq_shot_thumbs as Handler,
+        ),
     ]
 }
 
@@ -4406,7 +4804,7 @@ const FILTER_PARAMS: &[ParamSchema] = &[
         "array",
         false,
         "Kind names to show (empty: all): transform, float, vec3, bool, clip, audio, spatial_audio, sub, \
-         video, event.",
+         video, event, effect.",
     ),
     param(
         "selected_only",
@@ -4447,6 +4845,86 @@ const WAVEFORM_PARAMS: &[ParamSchema] = &[
         "integer",
         false,
         "Most [min, max] pairs to return, 1 to 4096 (default 256).",
+    ),
+];
+
+const EFFECT_STATE_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "track",
+        "string",
+        false,
+        "Effect track name or index to filter (omit for every active effect track).",
+    ),
+    param(
+        "section",
+        "integer",
+        false,
+        "Section index on the track to filter.",
+    ),
+    param(
+        "time",
+        "number",
+        false,
+        "Sequence time in seconds to evaluate (default: the player's current playhead).",
+    ),
+    param(
+        "uncapped",
+        "boolean",
+        false,
+        "Disable the 600-step interactive re-simulation cap (default: false).",
+    ),
+    param(
+        "stop_mode",
+        "string",
+        false,
+        "Deactivation behavior outside sections: `clear` (default) or `stop_spawning`.",
+    ),
+];
+
+const SHOT_THUMB_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "op",
+        "string",
+        false,
+        "Operation: `state` (default), `refresh`, `pin_frame` or `prefs`.",
+    ),
+    param(
+        "shot",
+        "string",
+        false,
+        "Shot index or name for `refresh` or `pin_frame`.",
+    ),
+    param(
+        "all",
+        "boolean",
+        false,
+        "Refresh every shot when `op` is `refresh`.",
+    ),
+    param(
+        "use_playhead",
+        "boolean",
+        false,
+        "For `refresh` on one shot, sample at the current playhead frame (must be inside the shot).",
+    ),
+    param(
+        "frame",
+        "integer",
+        false,
+        "For `pin_frame`, local frame index to pin (null resets to frame 0).",
+    ),
+    param(
+        "enabled",
+        "boolean",
+        false,
+        "For `prefs`, toggle shot thumbnail drawing (`seq.shot_thumbs`).",
+    ),
+    param(
+        "size",
+        "string",
+        false,
+        "For `prefs`, thumbnail size (`small`, `medium` or `large`; `seq.shot_thumb_size`).",
     ),
 ];
 

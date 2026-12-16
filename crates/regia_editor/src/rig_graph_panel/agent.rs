@@ -488,6 +488,83 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             ),
             riggraph_key as Handler,
         ),
+        (
+            m(
+                "riggraph.gesture",
+                "riggraph_gesture",
+                "Drive the level-viewport posing gestures with level-space rays, as the pointer does \
+                 (spec 104 § 7). press picks like riggraph.pick and starts a drag on the picked control: \
+                 a translating control or a skeleton root moves on the plane through it facing view_normal, \
+                 an FK control turns about view_normal (turn: a root turns instead); through picks behind \
+                 the selection without a drag; double selects the effector of the IK chain whose bone the \
+                 ray passes within bone_radius. move follows the ray with the drag. release ends it, one \
+                 undo entry; cancel restores the pose and pushes nothing (Esc). toggle_mode switches the \
+                 selected IK effector between FK and IK, one undo entry (Tab).",
+                &const {
+                    [
+                        p(
+                            "op",
+                            "string",
+                            true,
+                            "press | move | release | cancel | toggle_mode.",
+                        ),
+                        p(
+                            "origin",
+                            "array",
+                            false,
+                            "Ray origin [x, y, z], level space (press, move).",
+                        ),
+                        p(
+                            "direction",
+                            "array",
+                            false,
+                            "Ray direction [x, y, z], level space, non-zero (press, move).",
+                        ),
+                        p(
+                            "view_normal",
+                            "array",
+                            false,
+                            "The camera's forward axis (press; default the ray direction).",
+                        ),
+                        p(
+                            "through",
+                            "boolean",
+                            false,
+                            "press: pick behind the selected control, no drag (Alt-click).",
+                        ),
+                        p(
+                            "turn",
+                            "boolean",
+                            false,
+                            "press: turn a root instead of moving it (Shift-drag).",
+                        ),
+                        p(
+                            "double",
+                            "boolean",
+                            false,
+                            "press: a double click, which takes an IK chain from its bone.",
+                        ),
+                        p(
+                            "pick_size",
+                            "number",
+                            false,
+                            "press: the smallest pick half size, level units (default 0).",
+                        ),
+                        p(
+                            "bone_radius",
+                            "number",
+                            false,
+                            "press with double: how near a bone the ray must pass, level units \
+                             (default 0.05).",
+                        ),
+                    ]
+                },
+                "{ op, hits: [{ control, distance }], picked, chain, selected, gesture: { kind, control } \
+                 | null, solved, pushed, cancelled, mode, pose_hash }",
+                true,
+            ),
+            riggraph_gesture as Handler,
+        ),
     ]
 }
 
@@ -1842,5 +1919,134 @@ fn riggraph_key(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "time": report.time,
         "keys": keys,
         "pushed": report.pushed,
+    }))
+}
+
+fn view_ray(params: &Value) -> Result<super::gesture::ViewRay, RpcError> {
+    let origin = vec3(params, "origin")?;
+    let direction = vec3(params, "direction")?;
+    let (Some(origin), Some(direction)) = (origin, direction) else {
+        return Err(refused(
+            "bad_setting",
+            "`origin` and `direction` [x, y, z] are required",
+        ));
+    };
+    if !origin.is_finite() || !direction.is_finite() || direction.normalize_or_zero() == Vec3::ZERO {
+        return Err(refused(
+            "bad_setting",
+            "`origin` must be finite and `direction` finite and non-zero",
+        ));
+    }
+    let view_normal = match vec3(params, "view_normal")? {
+        None => direction,
+        Some(n) if n.is_finite() && n.normalize_or_zero() != Vec3::ZERO => n,
+        Some(_) => {
+            return Err(refused(
+                "bad_setting",
+                "`view_normal` must be finite and non-zero",
+            ));
+        }
+    };
+    Ok(super::gesture::ViewRay {
+        origin,
+        direction,
+        view_normal,
+    })
+}
+
+fn number_param(params: &Value, key: &str, default: f32) -> Result<f32, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .map(|x| x as f32)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| refused("bad_setting", format!("`{key}` must be a number >= 0"))),
+    }
+}
+
+fn riggraph_gesture(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use super::gesture::{self, PressOptions};
+    require_open(world)?;
+    let op = required_str(params, "op")?;
+    let mut outcome = gesture::PressOutcome::default();
+    let mut solved = false;
+    let mut pushed = false;
+    let mut cancelled = false;
+    let mut mode = Value::Null;
+    match op {
+        "press" => {
+            let ray = view_ray(params)?;
+            let options = PressOptions {
+                through: bool_param(params, "through")?.unwrap_or(false),
+                turn: bool_param(params, "turn")?.unwrap_or(false),
+                double: bool_param(params, "double")?.unwrap_or(false),
+                min_half: number_param(params, "pick_size", 0.0)?,
+                bone_radius: number_param(params, "bone_radius", 0.05)?,
+            };
+            outcome = gesture::press(world, ray, options).map_err(panel_error)?;
+        }
+        "move" => {
+            let ray = view_ray(params)?;
+            if world
+                .get_resource::<RigGraphEditor>()
+                .is_none_or(|e| e.viewport.gesture.is_none())
+            {
+                return Err(refused(
+                    "bad_setting",
+                    "no gesture is in progress: press on a control first",
+                ));
+            }
+            solved = gesture::move_to(world, ray);
+        }
+        "release" => {
+            pushed = gesture::release(world);
+        }
+        "cancel" => {
+            cancelled = gesture::cancel(world);
+        }
+        "toggle_mode" => {
+            let m = gesture::toggle_mode(world).map_err(panel_error)?;
+            mode = json!(match m {
+                regia_animation::rig_graph::ControlMode::Fk => "fk",
+                regia_animation::rig_graph::ControlMode::Ik => "ik",
+            });
+            pushed = true;
+        }
+        other => {
+            return Err(refused(
+                "bad_setting",
+                format!("`op` {other:?} is not press, move, release, cancel or toggle_mode"),
+            ));
+        }
+    }
+    let editor = editor_mut(world);
+    let chain = outcome.chain.and_then(|c| {
+        editor
+            .compiled()
+            .and_then(|compiled| compiled.chains().get(c))
+            .map(|chain| json!(chain.name))
+    });
+    let gesture_json = editor.viewport.gesture.map_or(
+        Value::Null,
+        |g| json!({ "kind": g.kind.as_str(), "control": control_name_of(&editor, g.control) }),
+    );
+    let hits: Vec<Value> = outcome
+        .hits
+        .iter()
+        .map(|h| json!({ "control": control_name_of(&editor, h.control), "distance": h.distance }))
+        .collect();
+    Ok(json!({
+        "op": op,
+        "hits": hits,
+        "picked": outcome.picked.map_or(Value::Null, |c| control_name_of(&editor, c)),
+        "chain": chain.unwrap_or(Value::Null),
+        "selected": editor.selected.map_or(Value::Null, |c| control_name_of(&editor, c)),
+        "gesture": gesture_json,
+        "solved": solved,
+        "pushed": pushed,
+        "cancelled": cancelled,
+        "mode": mode,
+        "pose_hash": hash_text(editor.pose_hash()),
     }))
 }

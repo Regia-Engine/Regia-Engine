@@ -1,6 +1,6 @@
 # 42 — Product viewer (web player and Android viewer)
 
-Status: proposed (ADR-2536); built by the JW lanes (as-built notes in § 13, ADR-5637). Plan items: JW-L1 to JW-L6 (`docs/master-plan.md` § 13). Crates: `regia_configurator`
+Status: proposed (ADR-2536); built by the JW lanes (as-built notes in § 13, ADR-5637). Engine handover note: [`docs/jw/handover-m4.md`](../jw/handover-m4.md). Plan items: JW-L1 to JW-L6 (`docs/master-plan.md` § 13). Crates: `regia_configurator`
 (new, no rendering), `regia_viewer` (new, the lean renderer and the view controller), `regia_web` (new, wasm32 only),
 `samples/product_viewer` (new: desktop window and the Android app), `regia_cli` (`regia viewer pack`), `regia_agent`
 (`configurator.*`, `viewer.*`).
@@ -83,7 +83,7 @@ viewer.on("error",   e => …);                    // e.code, e.message
 await viewer.open("products/a1/");               // package folder URL; resolves after the first frame
 const groups = viewer.options();                 // § 3.2
 const result = viewer.setPick("Material", "Titanium");      // § 3.3; multi groups take an array
-const build  = viewer.build();                   // jewelry.build/1 (§ 5.4)
+const build  = viewer.build();                   // jewelry.build/2 (§ 5.4)
 viewer.setView({ tilt: [10, -5], zoom: 1.5, animate: true });
 viewer.resetView();
 viewer.destroy();
@@ -178,7 +178,7 @@ no post-processing chain. Optional FXAA when MSAA is 1.
 
 ### 4.3 Materials
 
-`ViewerMaterial` is a closed enum; every value is **data** from the material library (Tincal's
+`ViewerMaterial` is a closed enum; every value is **data** from the material library (the kit builder's
 `jewelry.material_library/1`), never code. Each kind has one pipeline per pass and MSAA setting; a swap changes only a
 uniform slot or a bind group, **never creates a pipeline** (a test counts creations).
 
@@ -264,7 +264,7 @@ owner's published `schema.json` under `$JEWELRY_OUT/exchange/` (work item `jw-co
 
 ### 5.4 The build
 
-`jewelry.build/1` as `interfaces.md` § 7 fixes it, with these v2 rules:
+`jewelry.build/2` (a saved `jewelry.build/1` still loads, ADR-10521) as `interfaces.md` § 7 fixes it, with these rules:
 
 - `camera` holds the view state (§ 6.1): `rig_preset` is `front`, `tilt_deg` is the tilt magnitude, plus `tilt_xy_deg`,
   `spin_deg`, `zoom`, `pan_mm`; optional fields within the major version (`interfaces.md` § 0.1). `focal_length_mm`,
@@ -336,7 +336,7 @@ A static folder; every file is fetched by relative URL. No server logic, no quer
 ```
 <product_slug>/
   manifest.json        jewelry.product_package/1 (§ 8.2)
-  recipe.json          jewelry.piece_recipe/1, verbatim from Tincal
+  recipe.json          jewelry.piece_recipe/1, verbatim from the kit builder
   options.json         the product's jewelry.option_graph/1 record, every cost and markup field stripped
   materials.json       the jewelry.material_library/1 entries this product's options can select
   kit.json             the jewelry.part_kit/1 entries this product uses (parts, gem cuts with facet planes)
@@ -494,6 +494,8 @@ the text above is the original plan.
 | § 11 | Methods: `viewer.capabilities`, `viewer.render_still` (stand-in or cooked `package` with `picks`, `pan_mm`, `zoom`), `viewer.env_info` (ADR-2539, ADR-11567), `viewer.view_simulate`, `viewer.pack_verify` (ADR-2540), the apps' `viewer_app.*` (ADR-2533, `book/agents/product-viewer.md`). |
 
 All § 13 deferred items from v0.5.x have been built (ADR-11567): morph targets and `bone_scale` (§ 5.3, § 8.4), pan only past zoom 1.0 and `rock` spring-back (§ 6.2), mesh/JSON/studio sub-caps and `.br` Brotli siblings (§ 8.5), and the 16 KB cap on the material uniform buffer (§ 4.1), alongside `incomplete` in `build().resolution.reasons` (§ 3.2) and `recipe_drive_unknown` (§ 5.1).
+
+Engine-side integration handover (part kit contract requirements, `regia_agent` loading/checking/switching workflow, package/web/Android build commands, known issues, data-blocked work, and dated device measurements): [`docs/jw/handover-m4.md`](../jw/handover-m4.md).
 
 
 ### Viewer startup and offline application (ADR-11224, v0.9)

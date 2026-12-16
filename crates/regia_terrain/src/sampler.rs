@@ -15,7 +15,7 @@
 //! `world_width` unless set, so a map built without it is the square every earlier release
 //! drew. A simulation whose
 //! grid is **cell-spaced** (sample spacing `world_width / n`, sample `n / 2` at the origin, as
-//! DO27's simulation grid is) does *not* agree with that by construction: with the same
+//! A partner game's simulation grid is) does *not* agree with that by construction: with the same
 //! `world_width` the spacing differs, and with the spacing matched the grid is half a sample
 //! off. Match such a grid with `world_width' = world_width · (n − 1) / n` and a grid origin of
 //! `−0.5 · world_width / n` on X and Z ([`TerrainMap::with_grid_origin`] has the worked
@@ -410,13 +410,13 @@ impl TerrainMap {
     /// # Matching a cell-spaced simulation grid
     ///
     /// A simulation that places sample `i` of `n` at `(i − n / 2) · world_width / n` (spacing
-    /// `world_width / n`, sample `n / 2` at the origin; DO27's simulation grid) is matched by
+    /// `world_width / n`, sample `n / 2` at the origin; a partner game's simulation grid) is matched by
     /// a map of the same `n` samples with
     ///
     /// - `world_width' = world_width · (n − 1) / n` (the spacing becomes `world_width / n`), and
     /// - a grid origin of `−0.5 · world_width / n` on X and Z (sample `n / 2` lands on 0).
     ///
-    /// DO27's 1280 m map at 4096 samples: `world_width' = 1280 · 4095 / 4096 = 1279.6875` m,
+    /// A partner game's 1280 m map at 4096 samples: `world_width' = 1280 · 4095 / 4096 = 1279.6875` m,
     /// spacing 0.3125 m, grid origin `[−0.15625, −0.15625]` m. Without the origin every drawn
     /// and collided sample sits 0.156 m toward +X and +Z of the simulation's.
     ///
@@ -511,7 +511,7 @@ impl TerrainMap {
     /// assert_eq!(map.cell_extent(), [16.0, 16.0]);
     /// ```
     ///
-    /// A simulation grid with sample `n / 2` at the origin (`(i − n / 2) · W / n`, DO27's) is a
+    /// A simulation grid with sample `n / 2` at the origin (`(i − n / 2) · W / n`, a partner game's) is a
     /// cell-centered map moved by a grid origin of `−0.5 · W / n` on X and Z
     /// ([`Self::with_grid_origin`]); that stores the same numbers as the ADR-8179 recipe.
     #[must_use]

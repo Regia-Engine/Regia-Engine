@@ -243,7 +243,11 @@ pub fn with_compile_slot<R>(f: impl FnOnce() -> R) -> R {
 /// Raw device constructors used by render passes that borrow the backend directly.
 pub(crate) trait CompileDevice {
     fn compile_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>) -> wgpu::ShaderModule;
+    /// Caller-tracked so the pipeline manifest names the engine site that creates the pipeline.
+    #[track_caller]
     fn compile_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline;
+    /// Caller-tracked so the pipeline manifest names the engine site that creates the pipeline.
+    #[track_caller]
     fn compile_compute_pipeline(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline;
 }
 
@@ -252,11 +256,15 @@ impl CompileDevice for wgpu::Device {
         with_compile_slot(|| self.create_shader_module(desc))
     }
 
+    #[track_caller]
     fn compile_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        crate::pipeline_manifest::note_render(desc, std::panic::Location::caller());
         with_compile_slot(|| self.create_render_pipeline(desc))
     }
 
+    #[track_caller]
     fn compile_compute_pipeline(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
+        crate::pipeline_manifest::note_compute(desc, std::panic::Location::caller());
         with_compile_slot(|| self.create_compute_pipeline(desc))
     }
 }

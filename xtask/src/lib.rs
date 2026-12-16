@@ -11,7 +11,7 @@
 //! - [`golden_sheets`]: `cargo xtask golden-sheets` — contact sheets of golden PNGs that changed
 //!   between two revisions.
 //! - [`minidump`]: `cargo xtask minidump` — the crashing thread's stack from a native crash bundle.
-//! - [`smoke`]: `cargo xtask smoke` — engine side of the DO27 alpha smoke list.
+//! - [`smoke`]: `cargo xtask smoke` — engine side of the partner game alpha smoke list.
 //! - [`preflight`]: `cargo xtask preflight` — the merge gate's cheap checks in gate order.
 //! - [`player_sweep`]: `cargo xtask player-sweep` — cold launch, replay, quits and a crash test.
 //! - [`bake_check`]: `cargo xtask bake-check` — baked light end to end on the fixture project.
@@ -59,6 +59,7 @@ pub mod dist;
 pub mod dist_archive;
 pub mod dist_binary;
 pub mod downstream_check;
+pub mod downstream_project;
 pub mod duplicate_deps;
 pub mod dx12_shaders;
 pub mod editor_agent_coverage;
@@ -126,8 +127,7 @@ pub mod doc_examples;
 pub mod editor_monkey;
 // `cargo xtask editor-smoke`: drive every editor panel, menu item, command and action headless (ADR-7865).
 pub mod editor_smoke;
-// `[[do27]]` rows of `docs/ported-sources.toml`, checked by `notices --check` (ADR-8012).
-pub mod do27_ports;
+// `[[partner]]` rows of `docs/ported-sources.toml`, checked by `notices --check` (ADR-8012).
 // `cargo xtask det-scan`: the lockstep determinism scan over `docs/ci/lockstep-closure.toml` (ADR-8013).
 pub mod det_scan;
 // `cargo xtask check-formats` also checks designed, unbuilt formats against spec 12 § 4a (ADR-8019).
@@ -173,6 +173,8 @@ pub mod test_shard;
 pub mod editor_soak;
 // `cargo xtask comment-lint`: comments say what the code does and why, no process narrative (ADR-12214).
 pub mod comment_lint;
+// `cargo xtask check-partner-names`: no partner-game name in the tree, file names or a branch name (ADR-14223).
+pub mod partner_names;
 // `cargo xtask public-export --commit`: the export as a one-commit, parentless git repository (ADR-12412).
 pub mod public_snapshot;
 // `cargo xtask tree-guard`: the source-tree file-list check around a test pass (ADR-12442).

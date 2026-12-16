@@ -39,7 +39,7 @@
 //! use regia_framework::perf_overlay::{PerformanceOverlay, PerformanceOverlayMode};
 //!
 //! let mut app = App::new();
-//! // DO27's alpha: on (Compact) unless the player turned it off in the settings menu.
+//! // a partner game's alpha: on (Compact) unless the player turned it off in the settings menu.
 //! app.insert_resource(PerformanceOverlay::default_mode(PerformanceOverlayMode::Compact));
 //! ```
 
@@ -183,7 +183,7 @@ pub struct PerformanceOverlay {
 }
 
 impl PerformanceOverlay {
-    /// A configuration whose host default is `mode` (DO27's alpha ships `Compact`).
+    /// A configuration whose host default is `mode` (a partner game's alpha ships `Compact`).
     #[must_use]
     pub fn default_mode(mode: PerformanceOverlayMode) -> Self {
         Self {

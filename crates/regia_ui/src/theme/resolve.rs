@@ -46,7 +46,7 @@ use crate::focus::{FocusRingPolicy, UiInputMode};
 use crate::interaction::UiPointer;
 use crate::node::{
     Background, BackgroundKind, Classes, Disabled, Focused, Hovered, Invalid, PointerFocus, Pressed,
-    Selected, UiNode,
+    Selected, Shadow, UiNode,
 };
 use crate::scale::UiAccessibility;
 use crate::theme::{StyleClass, ThemeClasses, Themed, UiThemes, VisualOverrides};
@@ -180,6 +180,46 @@ struct ThemeSlot {
     inside: Vec<String>,
     /// Whether any type, variation or rule of the theme has a `focus_visible` layer.
     focus_visible: bool,
+    /// The drop shadow each elevation step casts, indexed by step (see [`elevation_shadows`]).
+    elevation_shadows: Vec<Option<Shadow>>,
+}
+
+/// The drop shadow of every elevation step the theme defines, indexed by step: offset
+/// `(0, elevation.<n>.y)`, blur `elevation.<n>.blur` and colour `elevation.color` (else
+/// `color.shadow`, else black) with its alpha scaled by `elevation.<n>.alpha`. Steps run from 0
+/// to the highest `elevation.<n>.*` token the theme has; a step with no visible shadow (alpha
+/// at or below zero, or a non-finite value) is `None`. Built once per theme slot so the
+/// per-node resolve is an index, not a token lookup.
+fn elevation_shadows(theme: &ResolvedTheme) -> Vec<Option<Shadow>> {
+    let steps = theme
+        .values
+        .keys()
+        .filter_map(|k| {
+            k.strip_prefix("elevation.")?
+                .split_once('.')?
+                .0
+                .parse::<u8>()
+                .ok()
+        })
+        .max()
+        .map_or(0, |top| usize::from(top) + 1);
+    let color = theme
+        .color("elevation.color")
+        .or_else(|| theme.color("color.shadow"))
+        .unwrap_or(UiColor([0.0, 0.0, 0.0, 1.0]));
+    (0..steps)
+        .map(|step| {
+            let token = |name: &str| theme.number(&format!("elevation.{step}.{name}"));
+            let y = token("y").unwrap_or(0.0);
+            let blur = token("blur").unwrap_or(0.0).max(0.0);
+            let a = color.0[3] * token("alpha").unwrap_or(0.0);
+            (a > 0.0 && a.is_finite() && y.is_finite() && blur.is_finite()).then(|| Shadow {
+                color: UiColor([color.0[0], color.0[1], color.0[2], a.min(1.0)]),
+                blur,
+                offset: [0.0, y],
+            })
+        })
+        .collect()
 }
 
 impl ThemeSlot {
@@ -204,6 +244,7 @@ impl ThemeSlot {
                 .rules
                 .iter()
                 .any(|r| r.state == Some(RuleState::FocusVisible) && !r.props.is_empty());
+        let elevation_shadows = elevation_shadows(&theme);
         Ok(Self {
             name: name.to_owned(),
             theme,
@@ -211,6 +252,7 @@ impl ThemeSlot {
             accent,
             inside,
             focus_visible,
+            elevation_shadows,
         })
     }
 }
@@ -581,6 +623,13 @@ impl ThemeResolver {
             text_px: v.text_px,
             icon_color: v.icon_color,
             elevation: v.elevation,
+            elevation_shadow: v.elevation.and_then(|step| {
+                self.slots[slot]
+                    .elevation_shadows
+                    .get(usize::from(step))
+                    .copied()
+                    .flatten()
+            }),
             focused: input.state.focused,
             focus_visible: input.ring && input.state.focused,
             accent,

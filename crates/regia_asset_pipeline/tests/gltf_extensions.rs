@@ -168,9 +168,101 @@ fn clearcoat_and_anisotropy_reach_the_cooked_material_and_the_rest_the_side_tabl
     let (s, c) = 1.0f32.sin_cos();
     assert!((an.direction[0] - c).abs() < 1e-6 && (an.direction[1] - s).abs() < 1e-6);
     assert!((cooked.authored.base.emissive_strength - 4.0).abs() < 1e-6);
-    // Sheen, specular and the transform are not in the cooked material.
+    // Sheen and specular reach the cooked material too; the side table keeps its own copy.
     let ext = result.extensions.material(0).expect("side table");
     assert!(ext.sheen.is_some() && ext.specular.is_some());
+    let specular = cooked.authored.specular.as_ref().expect("specular");
+    assert!((specular.factor - 0.5).abs() < 1e-6);
+    assert_eq!(specular.color, [1.0, 0.9, 0.8]);
+    let sheen = cooked.authored.sheen.as_ref().expect("sheen");
+    assert_eq!(sheen.color, [0.9, 0.2, 0.3]);
+    assert!((sheen.roughness - 0.4).abs() < 1e-6);
+}
+
+fn cooked_first_material(json: &str) -> (regia_asset_pipeline::GltfImportResult, CookedStandardMaterial) {
+    let result = import_gltf_glb_bytes(
+        &glb_with(json),
+        AssetId::new_random(),
+        Forward::Keep,
+        "desktop",
+        TextureCookQuality::High,
+    )
+    .expect("import");
+    let payload = result
+        .sub_assets
+        .iter()
+        .find(|s| s.type_path == "regia_asset::CookedStandardMaterial")
+        .expect("material sub-asset");
+    let cooked = CookedStandardMaterial::from_postcard(&payload.payload).expect("cooked material");
+    (result, cooked)
+}
+
+const ONE_PIXEL_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP43+DwHwAHAAK/K9fH4gAAAABJRU5ErkJggg==";
+
+#[test]
+fn specular_and_sheen_textures_reach_the_cooked_material_as_dependencies() {
+    let json = format!(
+        r#""materials":[{{"extensions":{{
+          "KHR_materials_specular":{{"specularFactor":0.4,"specularTexture":{{"index":0}},
+            "specularColorFactor":[0.5,1.0,1.5],"specularColorTexture":{{"index":1}}}},
+          "KHR_materials_sheen":{{"sheenColorFactor":[0.2,0.4,0.6],"sheenColorTexture":{{"index":2}},
+            "sheenRoughnessFactor":0.7,"sheenRoughnessTexture":{{"index":3}}}}}}}}],
+        "textures":[{{"source":0}},{{"source":1}},{{"source":2}},{{"source":3}}],
+        "images":[{{"uri":"{png}"}},{{"uri":"{png}"}},{{"uri":"{png}"}},{{"uri":"{png}"}}]"#,
+        png = ONE_PIXEL_PNG
+    );
+    let (result, cooked) = cooked_first_material(&json);
+    let specular = cooked.authored.specular.as_ref().expect("specular");
+    assert!(specular.factor_map.is_some() && specular.color_map.is_some());
+    assert_eq!(specular.color, [0.5, 1.0, 1.5], "the colour factor may exceed 1");
+    let sheen = cooked.authored.sheen.as_ref().expect("sheen");
+    assert!(sheen.color_map.is_some() && sheen.roughness_map.is_some());
+    assert!((sheen.roughness - 0.7).abs() < 1e-6);
+    let payload = result
+        .sub_assets
+        .iter()
+        .find(|s| s.type_path == "regia_asset::CookedStandardMaterial")
+        .expect("material");
+    assert!(
+        payload.dependencies.len() >= 4,
+        "every extension texture is a dependency of the material: {:?}",
+        payload.dependencies
+    );
+    // The specular strength is read from alpha and the sheen roughness from alpha, so those two
+    // cook with every channel; the colour maps are sRGB.
+    use regia_asset::TextureCookUsage::{ColorLinear, ColorSrgb};
+    let usages: std::collections::BTreeMap<usize, _> =
+        result.extensions.extension_texture_usages().into_iter().collect();
+    assert_eq!(usages.get(&0), Some(&ColorLinear), "specularTexture (A)");
+    assert_eq!(usages.get(&1), Some(&ColorSrgb), "specularColorTexture");
+    assert_eq!(usages.get(&2), Some(&ColorSrgb), "sheenColorTexture");
+    assert_eq!(usages.get(&3), Some(&ColorLinear), "sheenRoughnessTexture (A)");
+}
+
+#[test]
+fn default_specular_and_black_sheen_leave_the_material_plain() {
+    let json = r#""materials":[{"extensions":{
+        "KHR_materials_specular":{"specularFactor":1.0,"specularColorFactor":[1,1,1]},
+        "KHR_materials_sheen":{"sheenColorFactor":[0,0,0],"sheenRoughnessFactor":0.5}}}]"#;
+    let (_, cooked) = cooked_first_material(json);
+    assert!(
+        cooked.authored.specular.is_none(),
+        "{:?}",
+        cooked.authored.specular
+    );
+    assert!(cooked.authored.sheen.is_none(), "{:?}", cooked.authored.sheen);
+}
+
+#[test]
+fn a_specular_factor_of_zero_and_one_above_one_both_survive_the_import() {
+    for (factor, expected) in [(0.0f32, 0.0f32), (2.5, 2.5)] {
+        let json = format!(
+            r#""materials":[{{"extensions":{{"KHR_materials_specular":{{"specularFactor":{factor}}}}}}}]"#
+        );
+        let (_, cooked) = cooked_first_material(&json);
+        let specular = cooked.authored.specular.as_ref().expect("specular");
+        assert_eq!(specular.factor, expected);
+    }
 }
 
 #[test]
@@ -464,7 +556,13 @@ fn extension_import_never_panics_on_mutated_glbs() {
 
 fn khronos(name: &str) -> Option<Vec<u8>> {
     let root = PathBuf::from(regia_core::brand::env_var("REGIA_KHRONOS_ASSETS").ok()?);
-    std::fs::read(root.join(name)).ok()
+    match std::fs::read(root.join(name)) {
+        // Khronos ships TextureTransformTest as JSON. Older caches may have its packed GLB.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "TextureTransformTest.gltf" => {
+            std::fs::read(root.join("TextureTransformTest.glb")).ok()
+        }
+        result => result.ok(),
+    }
 }
 
 /// The Khronos extension samples, when the asset cache has them: each must read its extension.
@@ -477,7 +575,7 @@ fn khronos_extension_samples_read_their_extension() {
         ("SpecularTest.glb", (|m| m.specular.is_some()) as Check),
         ("AnisotropyBarnLamp.glb", (|m| m.anisotropy.is_some()) as Check),
         (
-            "TextureTransformTest.glb",
+            "TextureTransformTest.gltf",
             (|m| m.textures.values().any(|t| t.transform.is_some())) as Check,
         ),
     ];

@@ -287,9 +287,9 @@ pub fn fragment_storage(limits: &wgpu::Limits) -> bool {
 }
 
 /// The render pipelines' group 2 (ADR-10495): the tile list at 16 (when the device has fragment
-/// storage) and the atlas at 17.
+/// storage), the atlas at 17 and the planar reflection at 18 (ADR-14835).
 pub(crate) fn layout_entries(fragment_storage: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = Vec::with_capacity(2);
+    let mut entries = Vec::with_capacity(3);
     if fragment_storage {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 16,
@@ -312,8 +312,21 @@ pub(crate) fn layout_entries(fragment_storage: bool) -> Vec<wgpu::BindGroupLayou
         },
         count: None,
     });
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: PLANAR_BINDING,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    });
     entries
 }
+
+/// Group 2 binding of the planar reflection's color (ADR-14835), sampled filtered.
+pub(crate) const PLANAR_BINDING: u32 = 18;
 
 /// What the layer holds between frames: the bound tile list and atlas (by handle) and the rows.
 #[derive(Debug, Default)]
@@ -618,8 +631,8 @@ mod tests {
         let plain = shader_source(src, false);
         assert!(!plain.contains("water_recv_tiles"));
         assert!(plain.contains(NO_LIST_DECL));
-        assert_eq!(layout_entries(true).len(), 2);
-        assert_eq!(layout_entries(false).len(), 1);
+        assert_eq!(layout_entries(true).len(), 3);
+        assert_eq!(layout_entries(false).len(), 2);
         let found = regia_render::wgsl_function_layout_errors("water_body.wgsl (no storage)", &plain)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(found.is_empty(), "{found:?}");

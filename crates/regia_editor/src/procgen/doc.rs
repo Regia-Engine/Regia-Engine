@@ -1249,6 +1249,42 @@ impl kit::Editor for ProcGraphDoc {
             .collect()
     }
 
+    fn connections(&self) -> Vec<(u32, u32)> {
+        self.graph
+            .edges
+            .iter()
+            .map(|edge| (edge.from.0, edge.to.0))
+            .collect()
+    }
+
+    fn arrange_nodes(&self) -> BTreeMap<u32, crate::graph_kit::arrange::ArrangeNode> {
+        self.positions()
+            .into_iter()
+            .map(|(id, position)| {
+                (
+                    id,
+                    crate::graph_kit::arrange::ArrangeNode {
+                        position,
+                        size: [240.0, 240.0],
+                        pinned: self.graph.nodes[&id].ty == "note",
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn move_nodes(world: &mut World, positions: BTreeMap<u32, kit::Point>) -> Result<(), String> {
+        edit(world, &kit::arrange_label(), None, |ctx| {
+            for (id, at) in positions {
+                if let Some(node) = ctx.graph.nodes.get_mut(&id) {
+                    node.at = (f64::from(at[0]), f64::from(at[1]));
+                }
+            }
+            Ok(())
+        })
+        .map_err(|err| err.message)
+    }
+
     fn selected(&self) -> BTreeSet<u32> {
         self.selection.clone()
     }

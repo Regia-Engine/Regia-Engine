@@ -349,11 +349,13 @@ fn play_fox(app: &mut App, (skeleton, clips): CookedSkin) -> Result<String, Stri
         time: 0.05,
         name: "Footstep_L".into(),
         payload: None,
+        duration: None,
     });
     walk.notifies.push(Notify {
         time: (walk.duration * 0.5).max(0.05),
         name: "Footstep_R".into(),
         payload: None,
+        duration: None,
     });
     let ratio = compression_ratio(&walk, &skeleton);
     assert_compression_round_trip(&walk, &skeleton)?;

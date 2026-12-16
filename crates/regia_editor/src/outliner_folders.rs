@@ -159,6 +159,27 @@ pub fn all_folders(world: &World) -> BTreeSet<String> {
     out
 }
 
+/// Empty folder paths kept for the open level: the session's [`OutlinerFolders`] plus any
+/// [`LevelFolders`] a level load brought in that have not yet been absorbed.
+#[must_use]
+pub fn empty_folders(world: &World) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(session) = world.get_resource::<OutlinerFolders>() {
+        out.extend(session.empty.iter().cloned());
+    }
+    if let Some(saved) = world.get_resource::<LevelFolders>() {
+        out.extend(saved.paths.iter().filter_map(|p| normalize_path(p).ok()));
+    }
+    out
+}
+
+/// Drops the session's [`OutlinerFolders`] and any loaded [`LevelFolders`] when a level replace
+/// switches to another level or a fresh untitled level, so empty folders never leak across levels.
+pub fn clear_session_folders(world: &mut World) {
+    world.remove_resource::<OutlinerFolders>();
+    world.remove_resource::<LevelFolders>();
+}
+
 /// Moves the folders a level load brought in ([`LevelFolders`], inserted by the scene's resource
 /// hook) into the session's [`OutlinerFolders`], so every folder edit works on one list.
 /// Malformed paths are dropped.

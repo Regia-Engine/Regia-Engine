@@ -117,6 +117,124 @@ pub fn quantize_cascade_radius(radius: f32) -> f32 {
     if q.is_finite() { q.max(radius) } else { radius }
 }
 
+/// Why [`crate::FrameRenderer::set_csm_splits`] refused a set of cascade far planes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum CsmSplitsError {
+    /// Entry `index` is NaN or infinite.
+    NotFinite {
+        /// Which entry, 0-based.
+        index: usize,
+    },
+    /// Entry `index` is zero or negative.
+    NotPositive {
+        /// Which entry, 0-based.
+        index: usize,
+        /// Its value, meters.
+        value: f32,
+    },
+    /// Entry `index` is not farther than the entry before it.
+    NotIncreasing {
+        /// Which entry, 0-based.
+        index: usize,
+        /// Its value, meters.
+        value: f32,
+        /// The entry before it, meters.
+        previous: f32,
+    },
+    /// Entry `index` lies past the longest shadow range, `max` meters.
+    TooFar {
+        /// Which entry, 0-based.
+        index: usize,
+        /// Its value, meters.
+        value: f32,
+        /// The longest range accepted, meters.
+        max: f32,
+    },
+}
+
+impl std::fmt::Display for CsmSplitsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::NotFinite { index } => write!(f, "cascade far plane {index} is not a finite number"),
+            Self::NotPositive { index, value } => {
+                write!(f, "cascade far plane {index} is {value} m; it must be above 0")
+            }
+            Self::NotIncreasing {
+                index,
+                value,
+                previous,
+            } => write!(
+                f,
+                "cascade far plane {index} is {value} m, not farther than plane {} ({previous} m)",
+                // The fields are public, so a caller can build entry 0; it must not underflow.
+                index.saturating_sub(1)
+            ),
+            Self::TooFar { index, value, max } => {
+                write!(
+                    f,
+                    "cascade far plane {index} is {value} m, past the {max} m limit"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CsmSplitsError {}
+
+/// Checks a set of cascade far planes: finite, above zero, strictly increasing, none past `max`.
+pub(crate) fn validate_csm_splits(splits: [f32; 4], max: f32) -> Result<(), CsmSplitsError> {
+    for (index, &value) in splits.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(CsmSplitsError::NotFinite { index });
+        }
+        if value <= 0.0 {
+            return Err(CsmSplitsError::NotPositive { index, value });
+        }
+        if index > 0 && value <= splits[index - 1] {
+            return Err(CsmSplitsError::NotIncreasing {
+                index,
+                value,
+                previous: splits[index - 1],
+            });
+        }
+        if value > max {
+            return Err(CsmSplitsError::TooFar { index, value, max });
+        }
+    }
+    Ok(())
+}
+
+/// Cascade boundaries from explicit far planes: `count + 1` view distances, `near` first. The last
+/// entry of `splits` ends the last cascade; with fewer than four cascades the first `count - 1`
+/// entries are the inner splits. Every boundary is clamped into `(previous, far]`, so a frame whose
+/// shadow range is shorter than the planes collapses its outer cascades onto `far`.
+pub(crate) fn explicit_csm_boundaries(near: f32, far: f32, count: usize, splits: [f32; 4]) -> Vec<f32> {
+    let count = count.clamp(1, splits.len());
+    let near = if near.is_finite() {
+        near.max(1.0e-3)
+    } else {
+        1.0e-3
+    };
+    let far = if far.is_finite() {
+        far.max(near + 0.1)
+    } else {
+        near + 0.1
+    };
+    let mut out = Vec::with_capacity(count + 1);
+    out.push(near);
+    for i in 0..count {
+        let plane = if i + 1 == count {
+            splits[splits.len() - 1]
+        } else {
+            splits[i]
+        };
+        let prev = out.last().copied().unwrap_or(near);
+        out.push(plane.max(prev + 1e-3).min(far));
+    }
+    out
+}
+
 /// The renderer's per-cascade placement memory (`cascade_anchor`), lent to
 /// [`place_sun_cascades`] for one frame.
 pub(crate) struct CascadeAnchors<'s> {
@@ -139,13 +257,18 @@ pub(crate) fn place_sun_cascades(
     sun_travel: [f32; 3],
     quality: &FrameQuality,
     mut anchors: Option<CascadeAnchors<'_>>,
+    splits: Option<[f32; 4]>,
 ) -> ShadowUniforms {
     let near = view.near.max(0.05);
     let shadow_far = crate::frame::csm_far(view.far);
     let count = quality.csm_cascade_count.clamp(1, CASCADE_COUNT) as usize;
     // The cascades span at most 4 km, and their splits are capped on a 16 m .. 300 m ladder
     // so a long view range does not stretch the near cascades (`csm_boundaries`; ADR-061).
-    let boundaries = crate::csm_boundaries(near, shadow_far, count as u32);
+    // Explicit far planes (`FrameRenderer::set_csm_splits`) replace the layout.
+    let boundaries = match splits {
+        Some(splits) => explicit_csm_boundaries(near, shadow_far, count, splits),
+        None => crate::csm_boundaries(near, shadow_far, count as u32),
+    };
     let eye = Vec3::from_array(view.eye);
     let forward = Vec3::from_array(view.forward);
     let aspect = view.aspect;
@@ -231,7 +354,7 @@ pub(crate) fn place_sun_cascades(
 /// cascade count; the other `count` slots are the renderer's and stay `0` here.
 #[must_use]
 pub fn sun_cascades(view: &SunCascadeView, sun_travel: [f32; 3], quality: &FrameQuality) -> ShadowUniforms {
-    place_sun_cascades(view, sun_travel, quality, None)
+    place_sun_cascades(view, sun_travel, quality, None, None)
 }
 
 /// Where `world` falls inside its texel of `cascade` drawn at `resolution`²: the fractional
@@ -631,6 +754,7 @@ mod tests {
                 mask: 0,
                 inv_view_proj: Mat4::IDENTITY,
             }),
+            None,
         );
         let public = sun_cascades(&view(), SUN, &quality);
         for (x, y) in framed.cascades.iter().zip(&public.cascades) {
@@ -726,5 +850,85 @@ mod tests {
         assert!(phase.iter().all(|p| (0.0..1.0).contains(p)), "{phase:?}");
         // An identity (unset) cascade is degenerate.
         assert!(cascade_drift(&ShadowUniform::IDENTITY, &c.cascades[0], 1024).is_none());
+    }
+
+    #[test]
+    fn explicit_splits_are_the_cascade_far_planes() {
+        let mut quality =
+            FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::DesktopHigh));
+        quality.csm_cascade_count = 4;
+        let splits = Some([5.0, 15.0, 40.0, 100.0]);
+        let placed = place_sun_cascades(&view(), SUN, &quality, None, splits);
+        let far: Vec<f32> = placed.cascades.iter().map(|c| c.split_distance).collect();
+        assert_eq!(far, [5.0, 15.0, 40.0, 100.0]);
+        // A view shorter than the planes collapses the outer cascades onto its far plane.
+        let mut short = view();
+        short.far = 30.0;
+        let placed = place_sun_cascades(&short, SUN, &quality, None, splits);
+        let far: Vec<f32> = placed.cascades.iter().map(|c| c.split_distance).collect();
+        assert_eq!(far, [5.0, 15.0, 30.0, 30.0]);
+        // Fewer cascades: the last plane stays the reach, the first ones are the inner splits.
+        assert_eq!(
+            explicit_csm_boundaries(0.1, 500.0, 1, [5.0, 15.0, 40.0, 100.0]),
+            [0.1, 100.0]
+        );
+        assert_eq!(
+            explicit_csm_boundaries(0.1, 500.0, 2, [5.0, 15.0, 40.0, 100.0]),
+            [0.1, 5.0, 100.0]
+        );
+        assert_eq!(
+            explicit_csm_boundaries(0.1, 500.0, 3, [5.0, 15.0, 40.0, 100.0]),
+            [0.1, 5.0, 15.0, 100.0]
+        );
+        // `None` is the automatic layout.
+        let auto = place_sun_cascades(&view(), SUN, &quality, None, None);
+        let public = sun_cascades(&view(), SUN, &quality);
+        for (x, y) in auto.cascades.iter().zip(&public.cascades) {
+            assert_eq!(x.split_distance, y.split_distance);
+        }
+    }
+
+    #[test]
+    fn invalid_splits_name_the_bad_entry() {
+        assert_eq!(validate_csm_splits([5.0, 15.0, 40.0, 100.0], 4000.0), Ok(()));
+        assert_eq!(
+            validate_csm_splits([5.0, f32::NAN, 40.0, 100.0], 4000.0),
+            Err(CsmSplitsError::NotFinite { index: 1 })
+        );
+        assert_eq!(
+            validate_csm_splits([0.0, 15.0, 40.0, 100.0], 4000.0),
+            Err(CsmSplitsError::NotPositive { index: 0, value: 0.0 })
+        );
+        assert_eq!(
+            validate_csm_splits([5.0, 15.0, 15.0, 100.0], 4000.0),
+            Err(CsmSplitsError::NotIncreasing {
+                index: 2,
+                value: 15.0,
+                previous: 15.0
+            })
+        );
+        assert_eq!(
+            validate_csm_splits([5.0, 15.0, 40.0, 5000.0], 4000.0),
+            Err(CsmSplitsError::TooFar {
+                index: 3,
+                value: 5000.0,
+                max: 4000.0
+            })
+        );
+        let text = CsmSplitsError::NotIncreasing {
+            index: 2,
+            value: 15.0,
+            previous: 15.0,
+        }
+        .to_string();
+        assert!(text.contains("plane 2") && text.contains("plane 1"), "{text}");
+        // A caller-built entry 0 formats without underflowing the previous plane's index.
+        let text = CsmSplitsError::NotIncreasing {
+            index: 0,
+            value: 1.0,
+            previous: 2.0,
+        }
+        .to_string();
+        assert!(text.contains("plane 0"), "{text}");
     }
 }

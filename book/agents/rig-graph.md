@@ -132,6 +132,11 @@ two-bone arm chains, IK hand effectors (`hand_l_ik`, `hand_r_ik`), an FK chest c
   and drag: each pointer move runs one solve pass from the pose the drag started at, and the release
   pushes one undo entry. With keyboard focus (Tab), the arrow keys move the selected control in the
   view plane (Shift+Up/Down along the depth axis), and Enter or Space selects the next control.
+- **Posing in the level viewport** (ADR-13591). The pose row's **Pose in level viewport** box turns
+  the level viewport's posing tool on (the same switch as `riggraph.viewport { active }`), and
+  **Key pose** keys the working pose into the seeded clip (as `riggraph.key {}` with no params). With
+  the canvas focused, K keys the pose (Tab stays free for panel focus navigation; use the FK/IK
+  buttons in the panel, or Tab in the level viewport).
 - **Undo.** Each gesture (drag, nudge, mode switch, mirror, reset, clip seed, preset save, apply or
   delete) is one entry on the shared undo
   stack holding the document, the pose and the targets, so `editor.undo` returns the previous pose
@@ -359,6 +364,64 @@ riggraph.key {}
 editor.undo {}        (puts Walk back as it was)
 ```
 
+#### Pointer gestures in the level viewport
+
+With the posing tool on, every visible control draws over the level viewport as an outline of its
+shape at its pick size (a box, a sphere's three circles, a circle about the control's axis, an arrow);
+a control smaller than 6 points on screen draws and picks at 6 points. The selected control draws in
+the selection color with its handle (a ring for a turn, a center square for a move, both for a
+skeleton root) and its name; its mirror partner draws in the gizmo color. The tool takes the pointer
+only over a control or during a gesture, and yields to the level's transform gizmo.
+
+| Input | What it does |
+|---|---|
+| Press on a control, drag | A translating control (an IK effector in IK mode, a pole) or a skeleton root's FK control moves on the plane through it facing the camera; an FK control turns about the camera's axis through it, following the pointer's sweep. Each pointer move solves once from the pose the press began at; the release is one undo entry. |
+| Shift + press on a root | Turn the root instead of moving it. |
+| Alt + click | Pick the control behind the selected one (pick-through), no drag. |
+| Double click on a bone | Select the effector of the IK chain that bone belongs to. |
+| Esc during a drag | Cancel: the pose and targets go back to where the press began; nothing is pushed. |
+| Tab (pointer over the pane, the pane holding the keyboard focus) | Switch the selected IK effector between FK and IK (one undo entry); any other control is refused with `bad_setting` on the panel's message line. |
+| K (pointer over the pane) | Key the working pose (`riggraph.key {}`); the message line and a notification say what was keyed, or that nothing differed. |
+
+Keys act only while the pointer is over the pane and no gesture is in progress (Esc excepted), and they
+leave any other widget that holds the keyboard alone. `K` keys the pose when the pane itself holds the
+keyboard focus or no widget does. `Tab` switches the mode only when the pane came into the frame with the
+keyboard focus (egui then moves the focus on to the next widget). With no widget holding the keyboard,
+`Tab` gives the focus to the first focusable widget of the frame and switches nothing; the `Tab` that
+moves the focus onto the pane, or off a badge inside it, only moves the focus. Each pane keeps its own
+gesture: a drag that began in one pane ends there.
+
+#### `riggraph.gesture`
+
+The same gestures headless, with level-space rays in place of the pointer. Params: `op` (`press`,
+`move`, `release`, `cancel`, `toggle_mode`), `origin` and `direction` (the ray; required for `press`
+and `move`), `view_normal` (the camera's forward axis; default the ray direction), `through` (Alt),
+`turn` (Shift), `double` (a double click), `pick_size` (the smallest pick half size in level meters,
+the viewport's 6-point floor; default 0), `bone_radius` (how near a bone a double press must pass,
+level meters; default 0.05).
+
+- `press` picks like `riggraph.pick` and selects the hit; unless `through`, it starts the gesture the
+  pointer would. With `double`, a ray that passes within `bone_radius` of a bone of an IK chain (whose
+  effector is shown) selects that effector and starts nothing; otherwise it picks as a plain press.
+- `move` follows the ray (refused with `bad_setting` when no gesture is in progress).
+- `release` ends the gesture: one undo entry when the pose changed.
+- `cancel` restores the pose and targets and pushes nothing.
+- `toggle_mode` switches the selected IK effector between FK and IK, one undo entry.
+
+Returns `{ op, hits, picked, chain, selected, gesture, solved, pushed, cancelled, mode, pose_hash }`:
+`hits` as `riggraph.pick`'s, `chain` the chain a double press took, `gesture` `{ kind: move | turn,
+control }` or `null`, `solved` whether a move met the drag plane, `pushed` whether an undo entry was
+made, `cancelled` whether a gesture was cancelled, `mode` `fk`/`ik` after `toggle_mode`.
+
+```
+riggraph.viewport { "active": true }
+riggraph.gesture { "op": "press", "origin": [0.2, 1.0, 2.0], "direction": [0, 0, -1] }
+  -> picked "hand_l_ik", gesture { kind "move", control "hand_l_ik" }
+riggraph.gesture { "op": "move", "origin": [0.25, 1.1, 2.0], "direction": [0, 0, -1] }
+riggraph.gesture { "op": "release" }      -> pushed true (one undo entry)
+riggraph.key {}
+```
+
 ### Agent error codes
 
 Every refusal is `F0002` with `data.reason` set to one of these (lowercase ascii, `_`). The format's
@@ -427,7 +490,23 @@ and a miss with no undo entry, a solve, then a key into `Walk` as one entry that
 reverts). The library-level posing tests are `cargo test -p regia_editor --lib rig_graph_panel::viewport`:
 `riggraph_gizmos_follow_the_controls_and_the_placement`, `riggraph_pick_selects_the_nearest_control`,
 `riggraph_viewport_drag_and_turn_are_one_undo_entry_each`, `riggraph_key_lands_in_the_clip` and
-`riggraph_key_refusals_change_nothing`; the key writer's is `regia_animation --lib
+`riggraph_key_refusals_change_nothing`; the gestures' are `cargo test -p regia_editor --lib
+rig_graph_panel::gesture_tests` (`riggraph_gesture_press_move_release_is_one_undo_entry`,
+`riggraph_gesture_cancel_restores_and_pushes_nothing`, `riggraph_gesture_root_moves_and_shift_turns`,
+`riggraph_gesture_turn_follows_the_pointer`, `riggraph_gesture_alt_click_picks_through_without_a_drag`,
+`riggraph_gesture_double_click_on_a_bone_selects_the_chain_effector`, `riggraph_ray_segment_closest_points`,
+`riggraph_gesture_tab_switches_fk_and_ik`, `riggraph_key_now_keys_and_tells_the_user`,
+`riggraph_pick_floor_matches_the_drawn_size`, `riggraph_viewport_pane_drags_and_cancels`,
+`riggraph_viewport_pane_keys_tab_and_k`, `riggraph_viewport_focused_pane_accepts_tab_and_k`,
+`riggraph_viewport_tab_with_the_focused_pane_toggles_past_a_badge`,
+`riggraph_viewport_tab_onto_the_pane_does_not_switch_mode`,
+`riggraph_viewport_tab_from_a_pane_badge_does_not_switch_mode`,
+`riggraph_viewport_tab_acts_once_in_a_frame_egui_runs_twice`,
+`riggraph_gesture_clears_on_undo_open_new_and_drag_end`,
+`riggraph_viewport_input_alt_click_keeps_per_point_depth_floor`,
+`riggraph_viewport_input_rim_click_matches_hover_floor`,
+`riggraph_gesture_center_press_on_turn_control_recovers_on_move`) and
+`riggraph_gesture_through_the_dispatcher`; the key writer's is `regia_animation --lib
 key_joint_keys_changed_channels_and_keeps_the_rest_of_the_clip`.
 Review regressions pin refused-solve state preservation, clearing an unsaved document's Save path,
 and unchanged-write revision/undo behavior. Additional checks cover repeated values across document
@@ -443,8 +522,9 @@ edits, the panel New helper, and an active drag plus the next solve after a refu
   (`editor.anim_rig`) and open with `"selected"`.
 - Keys from `riggraph.key` (and the viewport's key) live in the editor session's preview rig: the
   clip's source file is not rewritten, as for the Animation editor's tween.
-- The level viewport does not draw the gizmos or take a click on them yet: `riggraph.viewport` and
-  `riggraph.pick` serve the same gizmo list and pick the viewport will use.
+- The level viewport draws the gizmos at the rig's placement (`rig_to_world`), not over a level
+  entity: the posed rig is not drawn as a mesh there. Set the placement with `riggraph.viewport` to
+  line the gizmos up with an entity using the rig.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

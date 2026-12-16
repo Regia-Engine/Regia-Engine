@@ -42,7 +42,7 @@ fn record() -> Value {
         "design_key": "house-c/D1",
         "title": "Piece",
         "status": "orderable",
-        "cart": {"platform": "test", "mode": "shopify_lines"},
+        "cart": {"platform": "test", "mode": "storefront_lines"},
         "axes": [
             {"group": "Material", "kind": "metal", "geometry_role": "excluded",
              "values": [value("Material", "Gold", json!(null)), value("Material", "Titanium", json!(null))]},

@@ -676,8 +676,44 @@ fn ddgi_irradiance_basis_vis(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> DdgiBa
 // terrain fragment shaders' registers down. a = coverage; 0 when the lookup is off or every
 // texel is sky.
 fn ddgi_screen_irradiance(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>) -> vec4<f32> {
-    if (ddgi.screen.w == 0u) {
+    let taps = ddgi_screen_taps(frag, p, eye);
+    if (taps.wsum <= 0.0) {
         return vec4<f32>(0.0);
+    }
+    // Cube slots and weights for this normal (weights sum to 1).
+    let n2 = n * n;
+    let inv_n2 = 1.0 / max(n2.x + n2.y + n2.z, 1e-6);
+    let nw = n2 * inv_n2;
+    let sx = select(0u, 1u, n.x < 0.0);
+    let sy = select(2u, 3u, n.y < 0.0);
+    let sz = select(4u, 5u, n.z < 0.0);
+    var sum = vec4<f32>(0.0);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let w = taps.w[k];
+        if (w <= 0.0) {
+            continue;
+        }
+        sum = sum + ddgi_screen_texel(taps.word[k], sx, sy, sz, nw) * w;
+    }
+    return sum / taps.wsum;
+}
+
+// The screen lookup's taps for a fragment: the first word of each of the 2×2 nearest texels and
+// its weight (bilinear, times how close the texel's surface distance is to this fragment's), and
+// the weights' sum. When the weights sum to 1e-4 or less, the one tap is the texel whose surface
+// distance is nearest this fragment's, at weight 1; with no such texel (all sky) or the lookup off,
+// every weight and the sum are 0. `ddgi_screen_irradiance` and `ddgi_screen_gi` both weight their
+// texels by it, so the tap search is in the module once (the Adreno variant size counts each
+// reachable function once).
+struct DdgiScreenTaps {
+    word: vec4<u32>,
+    w: vec4<f32>,
+    wsum: f32,
+}
+
+fn ddgi_screen_taps(frag: vec2<f32>, p: vec3<f32>, eye: vec3<f32>) -> DdgiScreenTaps {
+    if (ddgi.screen.w == 0u) {
+        return DdgiScreenTaps(vec4<u32>(0u), vec4<f32>(0.0), 0.0);
     }
     let dist = length(p - eye);
     // Texel t holds pixel step · t. The scale is an exact constant per step, so the default half
@@ -687,15 +723,13 @@ fn ddgi_screen_irradiance(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, eye: vec3
     let fl = floor(hc);
     let f = hc - fl;
     let size = vec2<i32>(ddgi.screen.yz);
-    // Cube slots and weights for this normal (weights sum to 1).
-    let n2 = n * n;
-    let sx = select(0u, 1u, n.x < 0.0);
-    let sy = select(2u, 3u, n.y < 0.0);
-    let sz = select(4u, 5u, n.z < 0.0);
-    var sum = vec4<f32>(0.0);
+    let inv_denom = 1.0 / (0.02 * dist + 0.05);
+    var words = vec4<u32>(0u);
+    var ws = vec4<f32>(0.0);
     var wsum = 0.0;
     // The texel whose surface distance is nearest this fragment's.
-    var best = vec4<f32>(0.0);
+    var best_word = 0u;
+    var has_best = false;
     var best_err = 1.0e30;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let o = vec2<i32>(i32(k & 1u), i32(k >> 1u));
@@ -703,26 +737,34 @@ fn ddgi_screen_irradiance(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, eye: vec3
         let w_bi = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
         let word = ddgi.screen.x + (u32(t.y) * ddgi.screen.y + u32(t.x)) * DDGI_SCREEN_WORDS;
         let d = bitcast<f32>(ddgi_data[word + 6u]);
-        let err = abs(d - dist) / (0.02 * dist + 0.05);
-        let w = (w_bi + 1e-3) * max(1.0 - err, 0.0);
-        if (w <= 0.0 && !(err < best_err && d < 1.0e29)) {
-            continue;
-        }
-        let e = ddgi_unpack_rgb9e5(ddgi_data[word + sx]) * n2.x
-            + ddgi_unpack_rgb9e5(ddgi_data[word + sy]) * n2.y
-            + ddgi_unpack_rgb9e5(ddgi_data[word + sz]) * n2.z;
-        let texel = vec4<f32>(e / max(n2.x + n2.y + n2.z, 1e-6), bitcast<f32>(ddgi_data[word + 7u]));
+        let err = abs(d - dist) * inv_denom;
         if (err < best_err && d < 1.0e29) {
-            best = texel;
+            best_word = word;
             best_err = err;
+            has_best = true;
         }
-        sum = sum + texel * w;
+        // Never negative: a texel at weight 0 adds nothing to the sum.
+        let w = (w_bi + 1e-3) * max(1.0 - err, 0.0);
+        words[k] = word;
+        ws[k] = w;
         wsum = wsum + w;
     }
     if (wsum <= 1e-4) {
-        return best;
+        let one = select(0.0, 1.0, has_best);
+        return DdgiScreenTaps(vec4<u32>(best_word, 0u, 0u, 0u), vec4<f32>(one, 0.0, 0.0, 0.0), one);
     }
-    return sum / wsum;
+    return DdgiScreenTaps(words, ws, wsum);
+}
+
+// One screen-lookup texel at `word`: the ambient cube's faces `sx`, `sy`, `sz` blended by the
+// normalized squared normal `nw`, and the texel's coverage in `a`. One function for the 2×2 loop
+// and the nearest-texel fallback keeps the decode in the module once (the Adreno variant size
+// counts each reachable function once).
+fn ddgi_screen_texel(word: u32, sx: u32, sy: u32, sz: u32, nw: vec3<f32>) -> vec4<f32> {
+    let e = ddgi_unpack_rgb9e5(ddgi_data[word + sx]) * nw.x
+        + ddgi_unpack_rgb9e5(ddgi_data[word + sy]) * nw.y
+        + ddgi_unpack_rgb9e5(ddgi_data[word + sz]) * nw.z;
+    return vec4<f32>(e, bitcast<f32>(ddgi_data[word + 7u]));
 }
 
 // The capsule occluders' visibility of the cosine-weighted hemisphere at this fragment (1 = open):

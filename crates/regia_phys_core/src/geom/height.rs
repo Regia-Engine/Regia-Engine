@@ -30,12 +30,42 @@
 //! let a ray march skip steps that are above all of them. The tile size, a widening of the covered cells
 //! and the margin are a [`PeakBound`].
 
+use std::collections::BTreeMap;
+
 use crate::det_math::{DetMath, PortableTrig};
 use crate::field::DisplacementField;
 use crate::float::{det_clamp, det_max, det_min};
 use crate::geom::TerrainHeight;
 use crate::hash::{Mix, StateHash};
-use crate::state::{DetReader, DetState, DetStateError, DetWriter};
+use crate::state::{self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter, SnapshotKind};
+
+/// Current [`DetState`] snapshot layout version for [`HeightGrid`] (ADR-15910).
+///
+/// Version 3 adds stable `u64` hook keys (and `within_cell` for [`CustomInterp`]) after custom
+/// interpolation, edge-rule and patch-rule tags so custom hooks round-trip through a
+/// [`HeightHookResolver`] and enter [`StateHash`].
+pub const HEIGHT_GRID_SNAPSHOT_VERSION: u32 = 3;
+
+/// Oldest [`HeightGrid`] snapshot version accepted by [`HeightGrid::restore_with_hooks`] and
+/// [`upgrade_height_grid_snapshot`]. Version 2 built-in grids migrate cleanly; version 2 frames
+/// carrying unkeyed custom tags are refused with a clear `bad_value` error.
+pub const MIN_HEIGHT_GRID_SNAPSHOT_VERSION: u32 = 2;
+
+/// Derive a stable 64-bit FNV-1a key from a caller-chosen custom hook name (ADR-15910).
+///
+/// Matches [`crate::geom::model::fnv1a`] on `name.as_bytes()` and is usable in `const` items.
+#[must_use]
+pub const fn custom_hook_key(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
 
 /// The parameters of the peak bound (module docs).
 ///
@@ -293,8 +323,13 @@ pub enum TriangleForm {
 /// A game's own interpolation ([`HeightInterp::Custom`]): plain functions of the grid and world `(x, z)`,
 /// which read it through [`HeightGrid::sample`], [`HeightGrid::lattice`] and the frame. They must follow
 /// the Strict rules (`+ - * /`, comparisons, the `det_math` provider) to stay deterministic.
+///
+/// Carries a stable caller-chosen `key` folded into [`StateHash`] and written into snapshots so
+/// [`HeightGrid::load_with_hooks`] and [`HeightGrid::restore_with_hooks`] can resolve it (ADR-15910).
 #[derive(Clone, Copy)]
 pub struct CustomInterp {
+    /// Stable caller-chosen key identifying this custom interpolation in snapshots and state hashes.
+    pub key: u64,
     /// The height at world `(x, z)`, metres.
     pub height: fn(&HeightGrid, f32, f32) -> f32,
     /// The slope `(d/dx, d/dz)` at world `(x, z)`.
@@ -305,9 +340,39 @@ pub struct CustomInterp {
     pub within_cell: bool,
 }
 
+impl CustomInterp {
+    /// Construct a custom interpolation hook with an explicit `u64` key.
+    #[must_use]
+    pub const fn new(
+        key: u64,
+        height: fn(&HeightGrid, f32, f32) -> f32,
+        gradient: fn(&HeightGrid, f32, f32) -> [f32; 2],
+        within_cell: bool,
+    ) -> Self {
+        Self {
+            key,
+            height,
+            gradient,
+            within_cell,
+        }
+    }
+
+    /// Construct a custom interpolation hook keyed by [`custom_hook_key`]`(name)`.
+    #[must_use]
+    pub const fn named(
+        name: &str,
+        height: fn(&HeightGrid, f32, f32) -> f32,
+        gradient: fn(&HeightGrid, f32, f32) -> [f32; 2],
+        within_cell: bool,
+    ) -> Self {
+        Self::new(custom_hook_key(name), height, gradient, within_cell)
+    }
+}
+
 impl PartialEq for CustomInterp {
     fn eq(&self, other: &Self) -> bool {
-        core::ptr::fn_addr_eq(self.height, other.height)
+        self.key == other.key
+            && core::ptr::fn_addr_eq(self.height, other.height)
             && core::ptr::fn_addr_eq(self.gradient, other.gradient)
             && self.within_cell == other.within_cell
     }
@@ -317,6 +382,7 @@ impl Eq for CustomInterp {}
 
 impl core::hash::Hash for CustomInterp {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
         (self.height as *const ()).hash(state);
         (self.gradient as *const ()).hash(state);
         self.within_cell.hash(state);
@@ -326,6 +392,7 @@ impl core::hash::Hash for CustomInterp {
 impl core::fmt::Debug for CustomInterp {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CustomInterp")
+            .field("key", &self.key)
             .field("height", &(self.height as *const ()))
             .field("gradient", &(self.gradient as *const ()))
             .field("within_cell", &self.within_cell)
@@ -350,12 +417,33 @@ pub const DEFAULT_PATCH_EDGE_RADIUS_SQ: f32 = 0.25;
 ///
 /// Receives `(unclamped_lattice_coord, max_sample_index)` and returns `Some(mapped)` in
 /// `[0.0, max_sample_index]` or `None` when out of bounds. Must follow Strict arithmetic rules.
+/// Carries a stable caller-chosen `key` folded into [`StateHash`] and written into snapshots so
+/// [`HeightGrid::load_with_hooks`] and [`HeightGrid::restore_with_hooks`] can resolve it (ADR-15910).
 #[derive(Clone, Copy)]
-pub struct EdgeRuleFn(pub fn(f32, usize) -> Option<f32>);
+pub struct EdgeRuleFn {
+    /// Stable caller-chosen key identifying this boundary mapping rule in snapshots and state hashes.
+    pub key: u64,
+    /// Coordinate mapping function `(unclamped_lattice_coord, max_sample_index) -> Option<mapped>`.
+    pub map: fn(f32, usize) -> Option<f32>,
+}
+
+impl EdgeRuleFn {
+    /// Construct a custom edge-rule hook with an explicit `u64` key.
+    #[must_use]
+    pub const fn new(key: u64, map: fn(f32, usize) -> Option<f32>) -> Self {
+        Self { key, map }
+    }
+
+    /// Construct a custom edge-rule hook keyed by [`custom_hook_key`]`(name)`.
+    #[must_use]
+    pub const fn named(name: &str, map: fn(f32, usize) -> Option<f32>) -> Self {
+        Self::new(custom_hook_key(name), map)
+    }
+}
 
 impl PartialEq for EdgeRuleFn {
     fn eq(&self, other: &Self) -> bool {
-        core::ptr::fn_addr_eq(self.0, other.0)
+        self.key == other.key && core::ptr::fn_addr_eq(self.map, other.map)
     }
 }
 
@@ -363,13 +451,17 @@ impl Eq for EdgeRuleFn {}
 
 impl core::hash::Hash for EdgeRuleFn {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        (self.0 as *const ()).hash(state);
+        self.key.hash(state);
+        (self.map as *const ()).hash(state);
     }
 }
 
 impl core::fmt::Debug for EdgeRuleFn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("EdgeRuleFn").field(&(self.0 as *const ())).finish()
+        f.debug_struct("EdgeRuleFn")
+            .field("key", &self.key)
+            .field("map", &(self.map as *const ()))
+            .finish()
     }
 }
 
@@ -409,7 +501,7 @@ impl EdgeRule {
                 let wrapped = k.rem_euclid(max_f);
                 Some(clamp_keep_sign(wrapped, 0.0, max_f))
             }
-            EdgeRule::Custom(f) => (f.0)(k, max).map(|v| clamp_keep_sign(v, 0.0, max_f)),
+            EdgeRule::Custom(f) => (f.map)(k, max).map(|v| clamp_keep_sign(v, 0.0, max_f)),
         }
     }
 
@@ -422,13 +514,34 @@ impl EdgeRule {
 /// Caller-supplied patch combination hook for [`PatchRule::Custom`].
 ///
 /// Receives `(grid_height, patch_height)` and returns the combined height in metres. Must follow
-/// Strict arithmetic rules.
+/// Strict arithmetic rules. Carries a stable caller-chosen `key` folded into [`StateHash`] and
+/// written into snapshots so [`HeightGrid::load_with_hooks`] and [`HeightGrid::restore_with_hooks`]
+/// can resolve it (ADR-15910).
 #[derive(Clone, Copy)]
-pub struct PatchCombineFn(pub fn(f32, f32) -> f32);
+pub struct PatchCombineFn {
+    /// Stable caller-chosen key identifying this patch combination rule in snapshots and state hashes.
+    pub key: u64,
+    /// Patch combination function `(grid_height, patch_height) -> combined_height`.
+    pub combine: fn(f32, f32) -> f32,
+}
+
+impl PatchCombineFn {
+    /// Construct a custom patch-combination hook with an explicit `u64` key.
+    #[must_use]
+    pub const fn new(key: u64, combine: fn(f32, f32) -> f32) -> Self {
+        Self { key, combine }
+    }
+
+    /// Construct a custom patch-combination hook keyed by [`custom_hook_key`]`(name)`.
+    #[must_use]
+    pub const fn named(name: &str, combine: fn(f32, f32) -> f32) -> Self {
+        Self::new(custom_hook_key(name), combine)
+    }
+}
 
 impl PartialEq for PatchCombineFn {
     fn eq(&self, other: &Self) -> bool {
-        core::ptr::fn_addr_eq(self.0, other.0)
+        self.key == other.key && core::ptr::fn_addr_eq(self.combine, other.combine)
     }
 }
 
@@ -436,17 +549,157 @@ impl Eq for PatchCombineFn {}
 
 impl core::hash::Hash for PatchCombineFn {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        (self.0 as *const ()).hash(state);
+        self.key.hash(state);
+        (self.combine as *const ()).hash(state);
     }
 }
 
 impl core::fmt::Debug for PatchCombineFn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("PatchCombineFn")
-            .field(&(self.0 as *const ()))
+        f.debug_struct("PatchCombineFn")
+            .field("key", &self.key)
+            .field("combine", &(self.combine as *const ()))
             .finish()
     }
 }
+
+/// Resolves caller-defined [`HeightGrid`] custom hooks by stable `u64` key during snapshot load
+/// (ADR-15910).
+///
+/// Use [`HeightGridHooks`] for an in-memory registry, or implement this trait directly on a
+/// static match table when zero allocation is preferred.
+pub trait HeightHookResolver {
+    /// Look up a [`CustomInterp`] by its stable `key`.
+    fn interp(&self, key: u64) -> Option<CustomInterp> {
+        let _ = key;
+        None
+    }
+
+    /// Look up an [`EdgeRuleFn`] by its stable `key`.
+    fn edge_rule(&self, key: u64) -> Option<EdgeRuleFn> {
+        let _ = key;
+        None
+    }
+
+    /// Look up a [`PatchCombineFn`] by its stable `key`.
+    fn patch_rule(&self, key: u64) -> Option<PatchCombineFn> {
+        let _ = key;
+        None
+    }
+}
+
+impl<R: HeightHookResolver + ?Sized> HeightHookResolver for &R {
+    fn interp(&self, key: u64) -> Option<CustomInterp> {
+        (**self).interp(key)
+    }
+
+    fn edge_rule(&self, key: u64) -> Option<EdgeRuleFn> {
+        (**self).edge_rule(key)
+    }
+
+    fn patch_rule(&self, key: u64) -> Option<PatchCombineFn> {
+        (**self).patch_rule(key)
+    }
+}
+
+/// Deterministic registry of caller-defined [`HeightGrid`] custom hooks, keyed by `u64` (ADR-15910).
+///
+/// Register each [`CustomInterp`], [`EdgeRuleFn`] and [`PatchCombineFn`] that snapshots may
+/// reference, then pass the registry to [`HeightGrid::load_with_hooks`] or
+/// [`HeightGrid::restore_with_hooks`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeightGridHooks {
+    interps: BTreeMap<u64, CustomInterp>,
+    edge_rules: BTreeMap<u64, EdgeRuleFn>,
+    patch_rules: BTreeMap<u64, PatchCombineFn>,
+}
+
+impl HeightGridHooks {
+    /// Create an empty custom-hook registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register `hook` under `hook.key`, returning any previous entry for that key.
+    pub fn register_interp(&mut self, hook: CustomInterp) -> Option<CustomInterp> {
+        self.interps.insert(hook.key, hook)
+    }
+
+    /// Register `hook` under `hook.key`, returning any previous entry for that key.
+    pub fn register_edge_rule(&mut self, hook: EdgeRuleFn) -> Option<EdgeRuleFn> {
+        self.edge_rules.insert(hook.key, hook)
+    }
+
+    /// Register `hook` under `hook.key`, returning any previous entry for that key.
+    pub fn register_patch_rule(&mut self, hook: PatchCombineFn) -> Option<PatchCombineFn> {
+        self.patch_rules.insert(hook.key, hook)
+    }
+
+    /// Builder-style registration for a [`CustomInterp`].
+    #[must_use]
+    pub fn with_interp(mut self, hook: CustomInterp) -> Self {
+        self.register_interp(hook);
+        self
+    }
+
+    /// Builder-style registration for an [`EdgeRuleFn`].
+    #[must_use]
+    pub fn with_edge_rule(mut self, hook: EdgeRuleFn) -> Self {
+        self.register_edge_rule(hook);
+        self
+    }
+
+    /// Builder-style registration for a [`PatchCombineFn`].
+    #[must_use]
+    pub fn with_patch_rule(mut self, hook: PatchCombineFn) -> Self {
+        self.register_patch_rule(hook);
+        self
+    }
+
+    /// Look up a registered [`CustomInterp`] by `key`.
+    #[must_use]
+    pub fn interp(&self, key: u64) -> Option<CustomInterp> {
+        self.interps.get(&key).copied()
+    }
+
+    /// Look up a registered [`EdgeRuleFn`] by `key`.
+    #[must_use]
+    pub fn edge_rule(&self, key: u64) -> Option<EdgeRuleFn> {
+        self.edge_rules.get(&key).copied()
+    }
+
+    /// Look up a registered [`PatchCombineFn`] by `key`.
+    #[must_use]
+    pub fn patch_rule(&self, key: u64) -> Option<PatchCombineFn> {
+        self.patch_rules.get(&key).copied()
+    }
+
+    /// True when no custom hook is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.interps.is_empty() && self.edge_rules.is_empty() && self.patch_rules.is_empty()
+    }
+}
+
+impl HeightHookResolver for HeightGridHooks {
+    fn interp(&self, key: u64) -> Option<CustomInterp> {
+        HeightGridHooks::interp(self, key)
+    }
+
+    fn edge_rule(&self, key: u64) -> Option<EdgeRuleFn> {
+        HeightGridHooks::edge_rule(self, key)
+    }
+
+    fn patch_rule(&self, key: u64) -> Option<PatchCombineFn> {
+        HeightGridHooks::patch_rule(self, key)
+    }
+}
+
+/// Empty resolver used by keyless `DetState::load` paths.
+pub(crate) struct NoHeightHooks;
+
+impl HeightHookResolver for NoHeightHooks {}
 
 /// How a [`HeightPatch`] combines with the underlying [`HeightGrid`] height.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -475,7 +728,7 @@ impl PatchRule {
             PatchRule::MaxWithGrid => det_max(patch_height, grid_height),
             PatchRule::Replace => patch_height,
             PatchRule::Add => grid_height + patch_height,
-            PatchRule::Custom(f) => (f.0)(grid_height, patch_height),
+            PatchRule::Custom(f) => (f.combine)(grid_height, patch_height),
         }
     }
 }
@@ -550,7 +803,9 @@ pub fn sample_patch_slice(view: &HeightPatchView<'_>, x: f32, z: f32) -> Option<
     }
     let fx = (x - view.origin[0]) / view.spacing;
     let fz = (z - view.origin[1]) / view.spacing;
-    if fx < 0.0 || fz < 0.0 || fx > (view.cols - 1) as f32 || fz > (view.rows - 1) as f32 {
+    let max_x = (view.cols - 1) as f32;
+    let max_z = (view.rows - 1) as f32;
+    if !(0.0..=max_x).contains(&fx) || !(0.0..=max_z).contains(&fz) {
         return None;
     }
     let c0 = (fx.floor() as usize).min(view.cols - 2);
@@ -1572,8 +1827,203 @@ impl TerrainHeight for HeightGrid {
     }
 }
 
+/// Encode a [`HeightInterp`] into `w` (v3 layout: tag 2 writes key + `within_cell`).
+pub(crate) fn save_interp(interp: HeightInterp, w: &mut DetWriter) {
+    match interp {
+        HeightInterp::Bilinear => w.u8(0),
+        HeightInterp::TwoTriangle { diagonal, tie, form } => {
+            w.u8(1);
+            w.u8(diagonal as u8);
+            w.u8(tie as u8);
+            w.u8(form as u8);
+        }
+        HeightInterp::Custom(c) => {
+            w.u8(2);
+            w.u64(c.key);
+            w.bool(c.within_cell);
+        }
+        HeightInterp::BilinearDiff => w.u8(3),
+    }
+}
+
+/// Decode a built-in two-triangle [`HeightInterp`] payload after tag 1.
+fn load_two_triangle(r: &mut DetReader<'_>) -> Result<HeightInterp, DetStateError> {
+    let diagonal = match r.u8()? {
+        0 => Diagonal::Rising,
+        1 => Diagonal::Falling,
+        2 => Diagonal::CheckerRising,
+        3 => Diagonal::CheckerFalling,
+        v => return Err(DetStateError::bad_value(format_args!("grid diagonal {v}"))),
+    };
+    let tie = match r.u8()? {
+        0 => DiagonalTie::First,
+        1 => DiagonalTie::Second,
+        v => return Err(DetStateError::bad_value(format_args!("grid tie {v}"))),
+    };
+    let form = match r.u8()? {
+        0 => TriangleForm::Barycentric,
+        1 => TriangleForm::Corner,
+        v => return Err(DetStateError::bad_value(format_args!("grid form {v}"))),
+    };
+    Ok(HeightInterp::TwoTriangle { diagonal, tie, form })
+}
+
+/// Decode a v3 [`HeightInterp`], resolving tag 2 through `resolver`.
+pub(crate) fn load_interp_with_hooks<R: HeightHookResolver + ?Sized>(
+    r: &mut DetReader<'_>,
+    resolver: &R,
+) -> Result<HeightInterp, DetStateError> {
+    match r.u8()? {
+        0 => Ok(HeightInterp::Bilinear),
+        1 => load_two_triangle(r),
+        2 => {
+            let key = r.u64()?;
+            let within_cell = r.bool()?;
+            let hook = resolver.interp(key).ok_or_else(|| {
+                DetStateError::bad_value(format_args!("unknown custom height interp key {key:#018x}"))
+            })?;
+            if hook.key != key {
+                return Err(DetStateError::bad_value(format_args!(
+                    "custom height interp resolver key mismatch: requested {key:#018x}, got {:#018x}",
+                    hook.key
+                )));
+            }
+            if hook.within_cell != within_cell {
+                return Err(DetStateError::bad_value(format_args!(
+                    "custom height interp key {key:#018x} within_cell mismatch (snapshot {within_cell}, registered {})",
+                    hook.within_cell
+                )));
+            }
+            Ok(HeightInterp::Custom(hook))
+        }
+        3 => Ok(HeightInterp::BilinearDiff),
+        v => Err(DetStateError::bad_value(format_args!("grid interp {v}"))),
+    }
+}
+
+/// Decode a v2 [`HeightInterp`], rejecting unkeyed custom tag 2 with a clear error.
+pub(crate) fn load_interp_v2(r: &mut DetReader<'_>) -> Result<HeightInterp, DetStateError> {
+    match r.u8()? {
+        0 => Ok(HeightInterp::Bilinear),
+        1 => load_two_triangle(r),
+        2 => Err(DetStateError::bad_value(
+            "v2 height grid snapshot has unkeyed custom height interp (tag 2); re-save with v3 keyed hooks",
+        )),
+        3 => Ok(HeightInterp::BilinearDiff),
+        v => Err(DetStateError::bad_value(format_args!("grid interp {v}"))),
+    }
+}
+
+/// Encode an [`EdgeRule`] into `w` (v3 layout: tag 3 writes key).
+pub(crate) fn save_edge_rule(rule: EdgeRule, w: &mut DetWriter) {
+    match rule {
+        EdgeRule::Clamp => w.u8(0),
+        EdgeRule::NoneOutside => w.u8(1),
+        EdgeRule::Wrap => w.u8(2),
+        EdgeRule::Custom(f) => {
+            w.u8(3);
+            w.u64(f.key);
+        }
+    }
+}
+
+/// Decode a v3 [`EdgeRule`], resolving tag 3 through `resolver`.
+pub(crate) fn load_edge_rule_with_hooks<R: HeightHookResolver + ?Sized>(
+    r: &mut DetReader<'_>,
+    resolver: &R,
+) -> Result<EdgeRule, DetStateError> {
+    match r.u8()? {
+        0 => Ok(EdgeRule::Clamp),
+        1 => Ok(EdgeRule::NoneOutside),
+        2 => Ok(EdgeRule::Wrap),
+        3 => {
+            let key = r.u64()?;
+            let hook = resolver.edge_rule(key).ok_or_else(|| {
+                DetStateError::bad_value(format_args!("unknown custom edge rule key {key:#018x}"))
+            })?;
+            if hook.key != key {
+                return Err(DetStateError::bad_value(format_args!(
+                    "custom edge rule resolver key mismatch: requested {key:#018x}, got {:#018x}",
+                    hook.key
+                )));
+            }
+            Ok(EdgeRule::Custom(hook))
+        }
+        v => Err(DetStateError::bad_value(format_args!("grid edge rule {v}"))),
+    }
+}
+
+/// Decode a v2 [`EdgeRule`], rejecting unkeyed custom tag 3 with a clear error.
+pub(crate) fn load_edge_rule_v2(r: &mut DetReader<'_>) -> Result<EdgeRule, DetStateError> {
+    match r.u8()? {
+        0 => Ok(EdgeRule::Clamp),
+        1 => Ok(EdgeRule::NoneOutside),
+        2 => Ok(EdgeRule::Wrap),
+        3 => Err(DetStateError::bad_value(
+            "v2 height grid snapshot has unkeyed custom edge rule (tag 3); re-save with v3 keyed hooks",
+        )),
+        v => Err(DetStateError::bad_value(format_args!("grid edge rule {v}"))),
+    }
+}
+
+/// Encode a [`PatchRule`] into `w` (v3 layout: tag 4 writes key).
+pub(crate) fn save_patch_rule(rule: PatchRule, w: &mut DetWriter) {
+    match rule {
+        PatchRule::MinWithGrid => w.u8(0),
+        PatchRule::MaxWithGrid => w.u8(1),
+        PatchRule::Replace => w.u8(2),
+        PatchRule::Add => w.u8(3),
+        PatchRule::Custom(f) => {
+            w.u8(4);
+            w.u64(f.key);
+        }
+    }
+}
+
+/// Decode a v3 [`PatchRule`], resolving tag 4 through `resolver`.
+pub(crate) fn load_patch_rule_with_hooks<R: HeightHookResolver + ?Sized>(
+    r: &mut DetReader<'_>,
+    resolver: &R,
+) -> Result<PatchRule, DetStateError> {
+    match r.u8()? {
+        0 => Ok(PatchRule::MinWithGrid),
+        1 => Ok(PatchRule::MaxWithGrid),
+        2 => Ok(PatchRule::Replace),
+        3 => Ok(PatchRule::Add),
+        4 => {
+            let key = r.u64()?;
+            let hook = resolver.patch_rule(key).ok_or_else(|| {
+                DetStateError::bad_value(format_args!("unknown custom patch rule key {key:#018x}"))
+            })?;
+            if hook.key != key {
+                return Err(DetStateError::bad_value(format_args!(
+                    "custom patch rule resolver key mismatch: requested {key:#018x}, got {:#018x}",
+                    hook.key
+                )));
+            }
+            Ok(PatchRule::Custom(hook))
+        }
+        v => Err(DetStateError::bad_value(format_args!("grid patch rule {v}"))),
+    }
+}
+
+/// Decode a v2 [`PatchRule`], rejecting unkeyed custom tag 4 with a clear error.
+pub(crate) fn load_patch_rule_v2(r: &mut DetReader<'_>) -> Result<PatchRule, DetStateError> {
+    match r.u8()? {
+        0 => Ok(PatchRule::MinWithGrid),
+        1 => Ok(PatchRule::MaxWithGrid),
+        2 => Ok(PatchRule::Replace),
+        3 => Ok(PatchRule::Add),
+        4 => Err(DetStateError::bad_value(
+            "v2 height grid snapshot has unkeyed custom patch rule (tag 4); re-save with v3 keyed hooks",
+        )),
+        v => Err(DetStateError::bad_value(format_args!("grid patch rule {v}"))),
+    }
+}
+
 /// Persistent grid hash: folds frame, interpolation, edge rule, samples, hole mask and patches;
-/// derived [`Peaks`] are never hashed.
+/// custom hooks fold their stable `u64` key (and `within_cell` for [`CustomInterp`]); derived
+/// [`Peaks`] are never hashed.
 impl StateHash for HeightGrid {
     fn hash_into(&self, mix: &mut Mix) {
         let f = &self.frame;
@@ -1594,15 +2044,22 @@ impl StateHash for HeightGrid {
                 mix.u64(tie as u64);
                 mix.u64(form as u64);
             }
-            HeightInterp::Custom(_) => mix.u64(2),
+            HeightInterp::Custom(c) => {
+                mix.u64(2);
+                mix.u64(c.key);
+                mix.u64(u64::from(c.within_cell));
+            }
             HeightInterp::BilinearDiff => mix.u64(3),
         }
-        mix.u64(match self.edge_rule {
-            EdgeRule::Clamp => 0,
-            EdgeRule::NoneOutside => 1,
-            EdgeRule::Wrap => 2,
-            EdgeRule::Custom(_) => 3,
-        });
+        match self.edge_rule {
+            EdgeRule::Clamp => mix.u64(0),
+            EdgeRule::NoneOutside => mix.u64(1),
+            EdgeRule::Wrap => mix.u64(2),
+            EdgeRule::Custom(f) => {
+                mix.u64(3);
+                mix.u64(f.key);
+            }
+        }
         mix.u64(self.cols as u64);
         mix.u64(self.rows as u64);
         self.samples.hash_into(mix);
@@ -1611,13 +2068,16 @@ impl StateHash for HeightGrid {
         for p in &self.patches {
             p.hash_into(mix);
         }
-        mix.u64(match self.patch_rule {
-            PatchRule::MinWithGrid => 0,
-            PatchRule::MaxWithGrid => 1,
-            PatchRule::Replace => 2,
-            PatchRule::Add => 3,
-            PatchRule::Custom(_) => 4,
-        });
+        match self.patch_rule {
+            PatchRule::MinWithGrid => mix.u64(0),
+            PatchRule::MaxWithGrid => mix.u64(1),
+            PatchRule::Replace => mix.u64(2),
+            PatchRule::Add => mix.u64(3),
+            PatchRule::Custom(f) => {
+                mix.u64(4);
+                mix.u64(f.key);
+            }
+        }
         mix.u64(self.bound.tile_cells as u64);
         mix.u64(self.bound.pad_cells as u64);
         mix.f32(self.bound.relative);
@@ -1625,63 +2085,38 @@ impl StateHash for HeightGrid {
     }
 }
 
-impl DetState for HeightGrid {
-    const STATE_TAG: [u8; 8] = *b"hgrid001";
-    const STATE_VERSION: u32 = 2;
-
-    fn save(&self, w: &mut DetWriter) {
-        let f = &self.frame;
-        w.f32(f.origin[0]);
-        w.f32(f.origin[1]);
-        w.f32(f.spacing);
-        w.bool(f.mirror_x);
-        w.f32(f.height_scale);
-        w.u8(match f.convention {
-            GridConvention::SpanNMinus1 => 0,
-            GridConvention::SpanN => 1,
-        });
-        match self.interp {
-            HeightInterp::Bilinear => w.u8(0),
-            HeightInterp::TwoTriangle { diagonal, tie, form } => {
-                w.u8(1);
-                w.u8(diagonal as u8);
-                w.u8(tie as u8);
-                w.u8(form as u8);
-            }
-            HeightInterp::Custom(_) => w.u8(2),
-            HeightInterp::BilinearDiff => w.u8(3),
-        }
-        w.u8(match self.edge_rule {
-            EdgeRule::Clamp => 0,
-            EdgeRule::NoneOutside => 1,
-            EdgeRule::Wrap => 2,
-            EdgeRule::Custom(_) => 3,
-        });
-        w.u32(self.bound.tile_cells as u32);
-        w.u32(self.bound.pad_cells as u32);
-        w.f32(self.bound.relative);
-        w.f32(self.bound.absolute);
-        w.u32(self.cols as u32);
-        w.u32(self.rows as u32);
-        for &s in &self.samples {
-            w.f32(s);
-        }
-        w.length(self.cell_holes.len());
-        w.raw(&self.cell_holes);
-        w.u8(match self.patch_rule {
-            PatchRule::MinWithGrid => 0,
-            PatchRule::MaxWithGrid => 1,
-            PatchRule::Replace => 2,
-            PatchRule::Add => 3,
-            PatchRule::Custom(_) => 4,
-        });
-        w.length(self.patches.len());
-        for p in &self.patches {
-            p.save(w);
-        }
+impl HeightGrid {
+    /// Decode a v3 [`HeightGrid`] body, resolving any custom interpolation, edge-rule or
+    /// patch-rule hook through `resolver` (ADR-15910).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DetStateError::BadValue`] when a custom hook key is missing from `resolver`,
+    /// disagrees with the returned hook's key or `within_cell` flag, or any grid invariant fails.
+    pub fn load_with_hooks<R: HeightHookResolver + ?Sized>(
+        r: &mut DetReader<'_>,
+        resolver: &R,
+    ) -> Result<Self, DetStateError> {
+        Self::load_body(
+            r,
+            |r| load_interp_with_hooks(r, resolver),
+            |r| load_edge_rule_with_hooks(r, resolver),
+            |r| load_patch_rule_with_hooks(r, resolver),
+        )
     }
 
-    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+    /// Decode a v2 [`HeightGrid`] body (built-in hooks only; v2 unkeyed custom tags fail with a
+    /// clear `bad_value` error).
+    pub(crate) fn load_v2(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Self::load_body(r, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
+    }
+
+    fn load_body(
+        r: &mut DetReader<'_>,
+        read_interp: impl FnOnce(&mut DetReader<'_>) -> Result<HeightInterp, DetStateError>,
+        read_edge: impl FnOnce(&mut DetReader<'_>) -> Result<EdgeRule, DetStateError>,
+        read_patch: impl FnOnce(&mut DetReader<'_>) -> Result<PatchRule, DetStateError>,
+    ) -> Result<Self, DetStateError> {
         let ox = r.f32()?;
         let oz = r.f32()?;
         let spacing = r.f32()?;
@@ -1692,37 +2127,8 @@ impl DetState for HeightGrid {
             1 => GridConvention::SpanN,
             v => return Err(DetStateError::bad_value(format_args!("grid convention {v}"))),
         };
-        let interp = match r.u8()? {
-            0 => HeightInterp::Bilinear,
-            1 => {
-                let diagonal = match r.u8()? {
-                    0 => Diagonal::Rising,
-                    1 => Diagonal::Falling,
-                    2 => Diagonal::CheckerRising,
-                    3 => Diagonal::CheckerFalling,
-                    v => return Err(DetStateError::bad_value(format_args!("grid diagonal {v}"))),
-                };
-                let tie = match r.u8()? {
-                    0 => DiagonalTie::First,
-                    1 => DiagonalTie::Second,
-                    v => return Err(DetStateError::bad_value(format_args!("grid tie {v}"))),
-                };
-                let form = match r.u8()? {
-                    0 => TriangleForm::Barycentric,
-                    1 => TriangleForm::Corner,
-                    v => return Err(DetStateError::bad_value(format_args!("grid form {v}"))),
-                };
-                HeightInterp::TwoTriangle { diagonal, tie, form }
-            }
-            3 => HeightInterp::BilinearDiff,
-            v => return Err(DetStateError::bad_value(format_args!("grid interp {v}"))),
-        };
-        let edge_rule = match r.u8()? {
-            0 => EdgeRule::Clamp,
-            1 => EdgeRule::NoneOutside,
-            2 => EdgeRule::Wrap,
-            v => return Err(DetStateError::bad_value(format_args!("grid edge rule {v}"))),
-        };
+        let interp = read_interp(r)?;
+        let edge_rule = read_edge(r)?;
         let pb = PeakBound {
             tile_cells: r.u32()? as usize,
             pad_cells: r.u32()? as usize,
@@ -1743,13 +2149,7 @@ impl DetState for HeightGrid {
         for _ in 0..hole_len {
             cell_holes.push(r.u8()?);
         }
-        let patch_rule = match r.u8()? {
-            0 => PatchRule::MinWithGrid,
-            1 => PatchRule::MaxWithGrid,
-            2 => PatchRule::Replace,
-            3 => PatchRule::Add,
-            v => return Err(DetStateError::bad_value(format_args!("grid patch rule {v}"))),
-        };
+        let patch_rule = read_patch(r)?;
         let patch_count = r.length()?;
         let mut patches = Vec::with_capacity(patch_count.min(64));
         for _ in 0..patch_count {
@@ -1770,6 +2170,126 @@ impl DetState for HeightGrid {
             .map_err(|e| DetStateError::bad_value(format_args!("height grid holes: {e}")))?
             .with_patches(patches, patch_rule);
         Ok(grid)
+    }
+
+    /// Restore a framed [`HeightGrid`] snapshot under [`DetReadLimits::DEFAULT`], resolving any
+    /// v3 custom hooks through `resolver` (ADR-15910).
+    ///
+    /// Also accepts v2 snapshots whose rules are built-in, while rejecting v2 unkeyed custom tags
+    /// with a clear [`DetStateError::BadValue`] error and versions below
+    /// [`MIN_HEIGHT_GRID_SNAPSHOT_VERSION`] with [`DetStateError::BadVersion`].
+    pub fn restore_with_hooks<R: HeightHookResolver + ?Sized>(
+        bytes: &[u8],
+        resolver: &R,
+    ) -> Result<(u64, Self), DetStateError> {
+        Self::restore_with_hooks_with_limits(bytes, DetReadLimits::DEFAULT, resolver)
+    }
+
+    /// [`HeightGrid::restore_with_hooks`] with explicit [`DetReadLimits`].
+    pub fn restore_with_hooks_with_limits<R: HeightHookResolver + ?Sized>(
+        bytes: &[u8],
+        limits: DetReadLimits,
+        resolver: &R,
+    ) -> Result<(u64, Self), DetStateError> {
+        let _span = tracing::trace_span!("height_grid.restore_with_hooks", len = bytes.len()).entered();
+        let (tick, version, mut body) = state::open_frame_upto(
+            bytes,
+            limits,
+            SnapshotKind::State,
+            <Self as DetState>::STATE_TAG,
+            HEIGHT_GRID_SNAPSHOT_VERSION,
+        )?;
+        let grid = if version == HEIGHT_GRID_SNAPSHOT_VERSION {
+            Self::load_with_hooks(&mut body, resolver)?
+        } else if version >= MIN_HEIGHT_GRID_SNAPSHOT_VERSION {
+            Self::load_v2(&mut body)?
+        } else {
+            return Err(DetStateError::BadVersion {
+                found: version,
+                expected: HEIGHT_GRID_SNAPSHOT_VERSION,
+            });
+        };
+        body.finish()?;
+        Ok((tick, grid))
+    }
+}
+
+/// Migrate a framed [`HeightGrid`] snapshot to [`HEIGHT_GRID_SNAPSHOT_VERSION`] at the same tick
+/// (ADR-15910).
+///
+/// Current-version frames pass through unchanged after frame header and checksum validation
+/// (including frames with custom hooks, without requiring a resolver). Version 2 frames using
+/// built-in rules are re-framed as version 3; version 2 frames carrying old unkeyed custom tags
+/// (2/3/4) are rejected with [`DetStateError::BadValue`]. Older versions return
+/// [`DetStateError::BadVersion`].
+pub fn upgrade_height_grid_snapshot(bytes: &[u8]) -> Result<Vec<u8>, DetStateError> {
+    upgrade_height_grid_snapshot_with_limits(bytes, DetReadLimits::DEFAULT)
+}
+
+/// [`upgrade_height_grid_snapshot`] with explicit [`DetReadLimits`].
+pub fn upgrade_height_grid_snapshot_with_limits(
+    bytes: &[u8],
+    limits: DetReadLimits,
+) -> Result<Vec<u8>, DetStateError> {
+    let _span = tracing::trace_span!("height_grid.upgrade_snapshot", len = bytes.len()).entered();
+    let (tick, version, mut body) = state::open_frame_upto(
+        bytes,
+        limits,
+        SnapshotKind::State,
+        <HeightGrid as DetState>::STATE_TAG,
+        HEIGHT_GRID_SNAPSHOT_VERSION,
+    )?;
+    if version == HEIGHT_GRID_SNAPSHOT_VERSION {
+        return Ok(bytes.to_vec());
+    }
+    if version < MIN_HEIGHT_GRID_SNAPSHOT_VERSION {
+        return Err(DetStateError::BadVersion {
+            found: version,
+            expected: HEIGHT_GRID_SNAPSHOT_VERSION,
+        });
+    }
+    let grid = HeightGrid::load_v2(&mut body)?;
+    body.finish()?;
+    state::snapshot(&grid, tick)
+}
+
+impl DetState for HeightGrid {
+    const STATE_TAG: [u8; 8] = *b"hgrid001";
+    const STATE_VERSION: u32 = HEIGHT_GRID_SNAPSHOT_VERSION;
+
+    fn save(&self, w: &mut DetWriter) {
+        let f = &self.frame;
+        w.f32(f.origin[0]);
+        w.f32(f.origin[1]);
+        w.f32(f.spacing);
+        w.bool(f.mirror_x);
+        w.f32(f.height_scale);
+        w.u8(match f.convention {
+            GridConvention::SpanNMinus1 => 0,
+            GridConvention::SpanN => 1,
+        });
+        save_interp(self.interp, w);
+        save_edge_rule(self.edge_rule, w);
+        w.u32(self.bound.tile_cells as u32);
+        w.u32(self.bound.pad_cells as u32);
+        w.f32(self.bound.relative);
+        w.f32(self.bound.absolute);
+        w.u32(self.cols as u32);
+        w.u32(self.rows as u32);
+        for &s in &self.samples {
+            w.f32(s);
+        }
+        w.length(self.cell_holes.len());
+        w.raw(&self.cell_holes);
+        save_patch_rule(self.patch_rule, w);
+        w.length(self.patches.len());
+        for p in &self.patches {
+            p.save(w);
+        }
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Self::load_with_hooks(r, &NoHeightHooks)
     }
 }
 

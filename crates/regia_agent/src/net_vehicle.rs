@@ -50,7 +50,9 @@ pub(crate) fn vehicles(world: &mut World, _params: &Value) -> Result<Value, RpcE
         .get_resource::<VehicleSeatLog>()
         .cloned()
         .unwrap_or_default();
+    let backend = crate::vehicles::physics_backend_name(world);
     Ok(json!({
+        "backend": backend,
         "vehicles": rows,
         "seat_requests": {
             "accepted": log.accepted,
@@ -121,6 +123,8 @@ mod tests {
         .expect("car");
         hub.run(60);
         let r = vehicles(&mut hub.server.world, &json!({})).expect("server");
+        let backend = r["backend"].as_str();
+        assert!(backend == Some("rapier") || backend == Some("phys_v2"), "{r}");
         let rows = r["vehicles"].as_array().expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["entity"], json!(car.to_bits()));

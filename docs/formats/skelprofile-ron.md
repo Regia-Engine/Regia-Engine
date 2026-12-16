@@ -28,4 +28,4 @@ Loader: `regia_animation::SkeletonProfile::from_ron_str`. A profile describes th
 - Rest pose: the arm elevation is the angle below horizontal of the upper-arm to lower-arm direction in the bind
   pose (0 = T-pose, 45 = typical A-pose).
 - Built-ins: `generic-humanoid` (the 22 retarget roles, Mixamo aliases) and `vrm` (adds eyes, jaw, 30 finger bones,
-  T-pose within 10 degrees). A project's own profile (for example DO27's 67-joint rig) is a file the project owns.
+  T-pose within 10 degrees). A project's own profile (for example a partner game's 67-joint rig) is a file the project owns.

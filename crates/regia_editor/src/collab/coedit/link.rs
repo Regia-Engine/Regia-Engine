@@ -109,6 +109,15 @@ impl HostLink {
     /// When the address cannot be bound.
     pub fn bind(address: SocketAddr) -> io::Result<Self> {
         let listener = TcpListener::bind(address)?;
+        Self::from_listener(listener)
+    }
+
+    /// Adopts a listener already bound to the presence port (port 0 hosts reserve both together).
+    ///
+    /// # Errors
+    ///
+    /// The listener cannot be set nonblocking.
+    pub fn from_listener(listener: TcpListener) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
@@ -202,7 +211,7 @@ pub struct ClientLink {
 }
 
 impl ClientLink {
-    /// Connects to the host's edit channel (waits at most [`CONNECT_TIMEOUT`]; LAN only).
+    /// Connects to the host's edit channel, waiting at most [`CONNECT_TIMEOUT`] on any address.
     ///
     /// # Errors
     /// `collab_no_edit_channel` when the channel cannot be reached: the joiner refuses a session

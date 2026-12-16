@@ -18,6 +18,7 @@ use crate::ik::{IkChain, LookAtSettings, solve_look_at_with_globals, solve_two_b
 use crate::inertialize::{Inertializer, Switch, WeightInertia};
 use crate::montage_player::SlotLayers;
 use crate::node_tracks::{BlendedNodeLocal, NodeSample};
+use crate::notify_window::{FiredWindow, NotifyWindowTracker};
 use crate::num::unit_weight;
 use crate::params::ParameterSet;
 use crate::pose::Pose;
@@ -46,6 +47,10 @@ pub struct ClipState {
     /// Whether the clip has been evaluated since it (re)started; the first evaluation also
     /// fires notifies sitting exactly at the start time.
     pub started: bool,
+    /// Identity of this clip instance for ranged-notify windows (0 until the first evaluation
+    /// assigns one). A fresh instance gets a fresh slot, so a state re-entered after it was left
+    /// opens new windows rather than continuing the old ones.
+    pub window_slot: u32,
 }
 
 /// Root motion of one evaluated sub-graph (already filtered by its extraction mode). Graph
@@ -1007,6 +1012,14 @@ pub struct EvalContext<'a> {
 
     /// Notifies fired this evaluation.
     pub notifies: Vec<Notify>,
+    /// Ranged-notify window events of this evaluation, in evaluation order (ADR-14932). The
+    /// interrupted ends of windows whose clips were not evaluated are added by
+    /// [`EvalContext::take_notify_windows`].
+    pub window_events: Vec<FiredWindow>,
+    /// Active ranged-notify windows, carried between evaluations by the animator.
+    notify_windows: NotifyWindowTracker,
+    /// Nonzero while a side-effect-free probe evaluation runs: windows are left untouched.
+    probing: u32,
     /// State enter/exit events, in order.
     pub state_events: Vec<StateEvent>,
     /// Curve values this evaluation (name → value). A curve sampled by several clips holds
@@ -1180,6 +1193,9 @@ impl<'a> EvalContext<'a> {
             rig,
             socket_targets,
             notifies: Vec::new(),
+            window_events: Vec::new(),
+            notify_windows: NotifyWindowTracker::default(),
+            probing: 0,
             state_events: Vec::new(),
             curves: Vec::new(),
             curve_weights: Vec::new(),
@@ -1273,6 +1289,23 @@ impl<'a> EvalContext<'a> {
         self.sync_setup = setup;
         self.sync = state;
         self
+    }
+
+    /// Carry the animator's active ranged-notify windows into this evaluation (get them back
+    /// with [`EvalContext::take_notify_windows`]). Without it, windows are tracked within this
+    /// one evaluation only.
+    #[must_use]
+    pub fn with_notify_windows(mut self, windows: NotifyWindowTracker) -> Self {
+        self.notify_windows = windows;
+        self
+    }
+
+    /// Close the evaluation's ranged-notify windows and hand the tracker back for the next one.
+    /// Windows of clip instances this evaluation did not reach end interrupted, appended to
+    /// [`EvalContext::window_events`].
+    pub fn take_notify_windows(&mut self) -> NotifyWindowTracker {
+        self.notify_windows.finish(&mut self.window_events);
+        std::mem::take(&mut self.notify_windows)
     }
 
     /// The sync-group state after this evaluation (leaders elected for the next frame).
@@ -2079,6 +2112,17 @@ fn eval_clip(
     // Notifies crossed by this step, in playback order. A clip that adds nothing to the pose
     // (the far side of a blend at 0, a cross-fade source at its end) stays quiet, so a blend
     // pinned to one input does not fire the other input's footsteps too.
+    if ctx.probing == 0 {
+        let audible = play.notifies && weight.audible >= NOTIFY_MIN_WEIGHT;
+        ctx.notify_windows.step_clip(
+            clip,
+            &mut st.window_slot,
+            &step,
+            include_start,
+            audible,
+            &mut ctx.window_events,
+        );
+    }
     if play.notifies {
         let first = ctx.notifies.len();
         clip.notifies_in_step(&step, include_start, &mut ctx.notifies);
@@ -2625,7 +2669,9 @@ fn probe_pose(
     let curve_weight_values = ctx.curve_weights.clone();
     let delta = ctx.delta;
     ctx.delta = 0.0;
+    ctx.probing += 1;
     let result = eval_into(node, &mut copy, ctx, out, Weight::ZERO);
+    ctx.probing -= 1;
     ctx.delta = delta;
     ctx.sync.rewind(&sync_mark);
     ctx.notifies.truncate(marks.0);
@@ -3035,6 +3081,7 @@ mod tests {
             time: 0.5,
             name: "Footstep".into(),
             payload: None,
+            duration: None,
         });
         let (lib, params, scratch, sockets) = setup(&sk, vec![clip]);
         let graph = AnimGraph {
@@ -3946,12 +3993,14 @@ mod tests {
             time: 0.5,
             name: "Step".into(),
             payload: None,
+            duration: None,
         });
         let mut run = walker("Run", 3.0, 0.5);
         run.notifies.push(Notify {
             time: 0.25,
             name: "Step".into(),
             payload: None,
+            duration: None,
         });
         library(vec![walk, run])
     }
@@ -4019,11 +4068,15 @@ mod tests {
         a.curves.push(crate::clip::NamedCurve {
             name: "FootPlant".into(),
             curve: TrackCurve::Static(0.0),
+            pre: Default::default(),
+            post: Default::default(),
         });
         let mut b = slide_clip("B", 0.0, 1.0);
         b.curves.push(crate::clip::NamedCurve {
             name: "FootPlant".into(),
             curve: TrackCurve::Static(1.0),
+            pre: Default::default(),
+            post: Default::default(),
         });
         let lib = library(vec![a, b]);
         let graph = AnimGraph {
@@ -4050,6 +4103,7 @@ mod tests {
             time: at,
             name: notify.into(),
             payload: None,
+            duration: None,
         });
         clip
     }
@@ -4604,6 +4658,7 @@ mod tests {
             time: 1.0,
             finished: true,
             started: true,
+            window_slot: 0,
         });
         let looping = GraphInstance::Clip(ClipState::default());
         let blend = GraphInstance::Blend {
@@ -4629,6 +4684,7 @@ mod tests {
             time: 0.5,
             name: notify.into(),
             payload: None,
+            duration: None,
         }];
         clip
     }
@@ -4976,6 +5032,8 @@ mod tests {
         clip.curves.push(crate::clip::NamedCurve {
             name: "Blink".into(),
             curve: TrackCurve::Static(0.4),
+            pre: Default::default(),
+            post: Default::default(),
         });
         clip.morph_tracks
             .push(crate::clip::MorphTrack::new(3, TrackCurve::Static(0.2)));

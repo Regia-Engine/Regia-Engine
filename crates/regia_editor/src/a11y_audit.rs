@@ -43,6 +43,20 @@ pub fn name(response: egui::Response, kind: egui::WidgetType, name: &str) -> egu
     response.on_hover_text(name)
 }
 
+/// Like [`name`], evaluating `name` only when AccessKit requests widget info or the widget is
+/// hovered.
+pub(crate) fn name_lazy(
+    response: egui::Response,
+    kind: egui::WidgetType,
+    name: impl Fn() -> String,
+) -> egui::Response {
+    let enabled = response.enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(kind, enabled, name()));
+    response.on_hover_ui(|ui| {
+        ui.label(name());
+    })
+}
+
 /// A small glyph button (`glyph` drawn, `spoken` its accessible name and hover text).
 pub fn glyph_button(ui: &mut egui::Ui, glyph: &str, spoken: &str) -> egui::Response {
     let response = ui.small_button(glyph);

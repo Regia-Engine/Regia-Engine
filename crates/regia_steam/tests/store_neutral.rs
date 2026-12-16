@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/platform.rs, commit d6ed37677), ADR-8012.
-// Adapted (see docs/provenance.md); synthetic ids and Regia lifecycle.
 //! P-21: a standalone store never starts Steam or changes user files.
 
 use regia_app::prelude::*;

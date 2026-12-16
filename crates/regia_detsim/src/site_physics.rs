@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/site_physics.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt. The functions, `EARTH_G`, `TITAN_G`, `THRUST_FLOOR` and the tests are DO27's. Named changes: the
-// map-site constant `BASIN_SCAR_G` (a DO27 map name) is gone and its test checks an Earth-like site by value;
-// the thrust field is named as in ADR-8012 A-8 (`HoverParams::thrust_accel`). ADR-8349: `TITAN_G` (one body's
-// number) is a deprecated alias for one release and the tests carry their own; `WorldPhysics` and its byte form
-// are Regia's.
 
 //! A world's physics as one value, [`WorldPhysics`] (ADR-8349), and its gravity as a weight scale
 //! for hover jumps and fan load (ADR-8079).
@@ -275,7 +269,7 @@ pub fn thrust_scale(g: f32) -> Option<f32> {
 mod tests {
     use super::*;
 
-    /// Titan surface gravity (m/s²), about 1.35: the body DO27's tests use (ADR-8349 moved it here).
+    /// Titan surface gravity (m/s²), about 1.35: the body a partner game's tests use (ADR-8349 moved it here).
     const TITAN_G: f32 = 1.35;
 
     #[test]

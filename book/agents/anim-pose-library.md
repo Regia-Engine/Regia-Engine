@@ -1,10 +1,24 @@
 # Pose library (agents)
 
-ADR-13590. The pose library works on the Animation editor's preview rig and its clips. You can copy the
+ADR-13590 and ADR-14369. The pose library works on the Animation editor's preview rig and its clips. You can copy the
 pose a clip plays at a time, paste it at another time or onto another character, save it as a named pose,
 apply a saved pose fully or partly, and mirror left and right. The editor state is
 `regia_editor::anim::pose_library`. The keys are written by the animation tools' own key writer
 (`regia_animation::anim_tools::key_joint`), the same writer the tween and the Rig Graph's key-pose use.
+
+## Clip panel
+
+Open **Clip** and use **Pose library** below the timeline. **Copy pose** samples the current
+frame. Scrub to another frame or switch preview rigs, then choose **Paste pose**. Set **Blend
+amount** before pasting, applying or mirroring. **Mirror pasted pose** changes the paste
+operation. **Mirror pose** mirrors the current frame. Both use the open Rig Graph's mirror setup.
+
+With a Rig Graph document open, enter a **Pose name** and choose **Save pose**. Select a row
+under **Saved poses**, then choose **Apply pose**. The list and clipboard also respond to
+`editor.anim_pose`. Use `editor.capture_panel` with `panel: "anim_clip"` to inspect the panel.
+
+Tab and Shift+Tab move between controls. Use Left and Right on the blend slider, Up and Down
+in the saved-pose list and Enter or Space to activate a focused item.
 
 ## Poses as assets
 
@@ -29,8 +43,9 @@ playhead):
 
 - **Which joints.** The joints of `controls` (a Rig Graph control keys its joint, or its chain from root
   to tip; any other name is a joint of the preview rig). Without `controls`, the tool selection of
-  `editor.anim_selection_set`. With an empty tool selection, every joint. An explicit `controls: []`
-  refuses with `bad_setting`.
+  `editor.anim_selection_set` takes precedence, followed by the highlighted Clip preview joint.
+  With no selection, the operation targets every joint. An explicit `controls: []` refuses with
+  `bad_setting`.
 - **How much.** `blend` in 0..=1 (default 1) mixes the pose with what the clip already plays at that
   time: translation and scale linearly (`a + (b − a) w`), rotation by slerp. 0 leaves the clip as it
   is, 1 writes the full pose.
@@ -67,7 +82,7 @@ Params:
 | `action` | string | `"copy"`, `"paste"`, `"save"`, `"apply"`, `"mirror"` or `"list"`. |
 | `name` | string | The saved pose (`save`, `apply`). |
 | `blend` | number | 0..=1, default 1 (`paste`, `apply`, `mirror`). |
-| `controls` | array | Control or joint names to write; default the tool selection, else every joint. |
+| `controls` | array | Control or joint names to write. Defaults to the tool selection, then the highlighted Clip preview joint, then all joints. |
 | `mirror` | boolean | Write the pose mirrored (`paste`, `apply`; `mirror` always mirrors). |
 | `axis` | string | Mirror plane normal `"x"`, `"y"` or `"z"`. |
 | `pairs` | array | Mirror name token pairs, e.g. `[["_l", "_r"]]`. |
@@ -112,6 +127,4 @@ Refusals are `F0002` with `data.reason`. Nothing changes on a refusal.
 
 ## Known issues
 
-- There is no pose library panel yet: the library is driven through `editor.anim_pose`. The Clip panel's
-  pose rows (copy, paste, blend slider, mirror, saved poses) are the next part.
 - Saved poses need an open Rig Graph document. A standalone pose asset file is not part of this format.

@@ -46,19 +46,17 @@ struct Part {
     sockets: Value,
 }
 
-fn parts() -> Vec<Part> {
+fn parts() -> Result<Vec<Part>, PackError> {
     // A cut's length runs along +y (the kit's gem-local frame), so the bezel's outline does too.
-    let mq = |l: f32, w: f32| -> Vec<glam::Vec2> {
-        geom::outline("marquise", l, w)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| glam::Vec2::new(-p.y, p.x))
-            .collect()
+    let mq = |l: f32, w: f32| -> Result<Vec<glam::Vec2>, PackError> {
+        let pts = geom::outline("marquise", l, w)
+            .ok_or_else(|| PackError::new("pack_bad_kit", "standin marquise outline is missing"))?;
+        Ok(pts.into_iter().map(|p| glam::Vec2::new(-p.y, p.x)).collect())
     };
     let seat =
         |d: f32| json!([{"socket_id": "gem_seat", "kind": "gem_seat", "origin_mm": [0, 0, 0], "size_mm": d}]);
     let pin = json!([{"socket_id": "thread", "kind": "pin", "origin_mm": [0, 0, 0], "size_mm": 0.8}]);
-    vec![
+    Ok(vec![
         Part {
             id: "post_1.2x8",
             kind: "post",
@@ -100,7 +98,7 @@ fn parts() -> Vec<Part> {
             kind: "bezel",
             mesh: geom::bezel_cup(
                 "bezel_marquise_3x1.5",
-                &mq(3.0, 1.5),
+                &mq(3.0, 1.5)?,
                 0.25,
                 0.9,
                 0.25,
@@ -111,7 +109,7 @@ fn parts() -> Vec<Part> {
         Part {
             id: "bezel_marquise_4x2",
             kind: "bezel",
-            mesh: geom::bezel_cup("bezel_marquise_4x2", &mq(4.0, 2.0), 0.3, 1.1, 0.3, Detail::Fine),
+            mesh: geom::bezel_cup("bezel_marquise_4x2", &mq(4.0, 2.0)?, 0.3, 1.1, 0.3, Detail::Fine),
             sockets: seat(4.0),
         },
         Part {
@@ -126,7 +124,7 @@ fn parts() -> Vec<Part> {
             mesh: geom::chain_link("chain_link_3x2", 3.0, 2.0, 0.4, Detail::Fine),
             sockets: json!([]),
         },
-    ]
+    ])
 }
 
 /// The gem cuts the stand-in kit offers: (cut type, length, width).
@@ -147,7 +145,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), PackError> {
     std::fs::rename(&tmp, path).map_err(io)
 }
 
-fn kit_json(parts: &[Part]) -> Value {
+fn kit_json(parts: &[Part]) -> Result<Value, PackError> {
     let part_rows: Vec<Value> = parts
         .iter()
         .map(|p| {
@@ -162,20 +160,31 @@ fn kit_json(parts: &[Part]) -> Value {
             })
         })
         .collect();
-    // The full facet sets of `regia_looks`, the same cuts its look board draws, so a stand-in piece shows the look
-    // the owner approves. A kit entry is `None` only for a concave cut, and CUTS has none.
-    let cuts: Vec<Value> = CUTS
-        .iter()
-        .filter_map(|&(t, l, w)| {
-            let cut = regia_looks::CutType::parse(t)?;
-            regia_looks::GemCut::new(cut, [l, w]).to_kit_entry(&format!("{t}-{l}x{w}"))
-        })
-        .collect();
-    json!({
+    // The full facet sets of `regia_looks`, the same cuts its look board draws, so a stand-in piece
+    // matches the approved look. An unknown or non-convex entry is reported rather than skipped.
+    let mut cuts = Vec::with_capacity(CUTS.len());
+    for (t, l, w) in CUTS {
+        let cut = regia_looks::CutType::parse(t).ok_or_else(|| {
+            PackError::new(
+                "pack_bad_kit",
+                format!("standin cut `{t}` is not a known cut_type"),
+            )
+        })?;
+        let gem = regia_looks::GemCut::new(cut, [l, w])
+            .map_err(|e| PackError::new("pack_bad_kit", format!("standin cut `{t}`: {e}")))?;
+        let entry = gem.to_kit_entry(&format!("{t}-{l}x{w}")).ok_or_else(|| {
+            PackError::new(
+                "pack_bad_kit",
+                format!("standin cut `{t}` has no convex kit entry"),
+            )
+        })?;
+        cuts.push(entry);
+    }
+    Ok(json!({
         "schema": "jewelry.part_kit/1", "kit_id": KIT_ID, "kit_version": 1,
         "regia_min_version": env!("CARGO_PKG_VERSION"), "house": "shared",
         "parts": part_rows, "gem_cuts": cuts,
-    })
+    }))
 }
 
 fn view_range(spin: &str) -> Value {
@@ -403,14 +412,14 @@ pub fn write_demo(dir: &Path) -> Result<PathBuf, PackError> {
 /// Write the stand-in set under `dir` (created if needed; existing stand-in files are replaced).
 pub fn write(dir: &Path) -> Result<StandinSet, PackError> {
     let _span = tracing::info_span!("viewer_standin").entered();
-    let parts = parts();
+    let parts = parts()?;
     let kit_dir = dir.join("kits/shared").join(KIT_ID);
     let meshes: Vec<MeshData> = parts.iter().map(|p| p.mesh.clone()).collect();
     let glb = crate::glb::write(&meshes, "regia viewer standin")?;
     write_file(&kit_dir.join("standin-parts.glb"), &glb)?;
     write_file(
         &kit_dir.join("kit.json"),
-        canonical_json(&kit_json(&parts)).as_bytes(),
+        canonical_json(&kit_json(&parts)?).as_bytes(),
     )?;
     let library = dir.join("materials/standin/library.json");
     write_file(&library, canonical_json(&self::library()).as_bytes())?;

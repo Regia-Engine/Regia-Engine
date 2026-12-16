@@ -33,7 +33,7 @@ fn renderer() -> Option<LookRenderer> {
 
 fn gem_scene(tilt_deg: f32, stone: &str) -> LookScene {
     let lib = Library::builtin().expect("library");
-    let cut = GemCut::new(CutType::RoundBrilliant, [6.0, 6.0]);
+    let cut = GemCut::new(CutType::RoundBrilliant, [6.0, 6.0]).expect("round");
     LookScene {
         camera: LookCamera {
             eye: Vec3::new(0.0, 0.0, 40.0),

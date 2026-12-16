@@ -258,6 +258,7 @@ pub fn ui_widgets(world: &mut World) {
     widget_buttons_toggles(world);
     sync_checkbox_selected(world);
     widget_sliders(world);
+    crate::text_input::apply_named_input_filters(world);
     crate::text_input::ui_text_inputs(world);
     widget_dropdowns(world, &input);
     crate::menu::ui_menus(world, &input);

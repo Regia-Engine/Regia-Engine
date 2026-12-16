@@ -460,6 +460,23 @@ impl AmbienceBed {
         }
     }
 
+    /// Sets every layer straight to its level for `inputs`, without the attack or release slew:
+    /// the state a long run in that weather settles to. A render-out job's frame 0 starts the bed
+    /// here (ADR-14742), so the take does not depend on how long the bed played before it.
+    pub fn settle(&mut self, inputs: &AmbienceInputs) {
+        self.inputs = *inputs;
+        self.state.resize(self.layers.len(), BedLayerState::default());
+        for (layer, state) in self.layers.iter().zip(self.state.iter_mut()) {
+            state.drive_value = layer.drive.value(inputs, self.calm_m_per_s);
+            state.target_db = layer.target_db(inputs, self.calm_m_per_s);
+            state.gain = if state.target_db <= MUTE_DB {
+                0.0
+            } else {
+                db_to_gain(state.target_db)
+            };
+        }
+    }
+
     /// The dB a layer's voice is set to: its slewed level plus the bed's offset.
     #[must_use]
     pub fn voice_db(&self, index: usize) -> f32 {

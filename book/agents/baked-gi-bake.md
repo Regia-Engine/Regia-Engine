@@ -55,7 +55,7 @@ A v1 description adds static meshes to the terrain, sun and sky of v0:
   winding, so the faces stay front-facing. `instances` places one source many times (rock hints). The bake
   does not sample textures: a textured part without a `material: Some((albedo: ...))` override bakes with
   `default_albedo` (0.5) times its base color factor. The summary counts these parts as `default_albedo_parts`.
-- **`static_meshes`** reads DO27's `static_meshes.json` as it is. It loads `source`, never `mesh`. It skips
+- **`static_meshes`** reads a partner game's `static_meshes.json` as it is. It loads `source`, never `mesh`. It skips
   non-static entries, `structure`/`dynamic` layers, and scatter classes whose instances Regia Engine generates
   (`instances: null` with a `placement`). The summary lists them under `plan.skipped`.
 - **`terrain_mesh`** turns the terrain grid mesh into the traced heightfield. The terrain layer follows it, and
@@ -147,7 +147,7 @@ the key in the description, or in the file it names (`static_meshes.json: meshes
 | `bake_scene_unknown` | Neither a built-in nor a `.ron` file. |
 | `bake_desc_parse` | RON (or JSON) syntax error, wrong shape, or unknown field. |
 | `bake_desc_newer` | `format_version` above this engine's. Upgrade the engine. |
-| `bake_desc_invalid` | A value serde cannot check: non-positive spacing, inverted box, albedo outside 0..1, `terrain` together with `terrain_mesh`, a bad DO27 header or entry, a degenerate transform, a bake control out of range (`bake.*`, also from a flag: [Bake quality controls](baked-gi-bake-quality.md)). |
+| `bake_desc_invalid` | A value serde cannot check: non-positive spacing, inverted box, albedo outside 0..1, `terrain` together with `terrain_mesh`, a bad a partner game header or entry, a degenerate transform, a bake control out of range (`bake.*`, also from a flag: [Bake quality controls](baked-gi-bake-quality.md)). |
 | `bake_source_missing` | A file the description names cannot be read. |
 | `bake_mesh_load` | A mesh source does not load (missing, not glTF or `.fckd`, import error). |
 | `bake_manifest_missing_entry` | A file read under `root` is not in the manifest, or a mesh `source` lies outside `root` while a manifest is given. |

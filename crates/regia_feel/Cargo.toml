@@ -1,0 +1,18 @@
+[package]
+name = "regia_feel"
+description = "Feel recordings (per-tick telemetry channels with units), tolerance specs and a deterministic tolerance comparison of two runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Foundation crate (layer 0a, ADR-14443): no Regia crate, no ECS, GPU or platform code. The recording is a
+# hand-written text format and the report JSON is written by hand, so `serde` and `ron` (the tolerance spec)
+# are the only dependencies.
+[dependencies]
+serde = { workspace = true }
+ron = { workspace = true }

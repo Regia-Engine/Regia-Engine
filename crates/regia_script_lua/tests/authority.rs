@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host and presentation runtimes, the bounded host command queue and the snapshot hook
-//! (spec 84 § 15, ADR-8466). Requirements from DO27's script bridge (`ir-script/src/lib.rs` at
-//! d6ed37677, requirements only): a presentation runtime has no way to queue a command for the
+//! (spec 84 § 15, ADR-8466). A presentation runtime has no way to queue a command for the
 //! authority, the host queue is bounded and refuses instead of growing, refusals do not stop the
 //! script, and publishing an unchanged snapshot costs no table rebuild.
 

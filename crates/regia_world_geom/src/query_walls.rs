@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/tunnels.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 616-749, mark: adapt (Stage B).
-// Edits: canonical candidates, settings, contact result, det_* extrema; arithmetic and single-pass order retained.
 //! One-pass disc confinement over canonical wall triangles.
 //!
 //! Speed (plan row W-11, ADR-8815): the walls of the fixed neighborhood are gathered from the

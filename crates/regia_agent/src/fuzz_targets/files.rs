@@ -580,20 +580,38 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                     .map_err(e)
             },
         ),
-        // `config/asset_collections.ron` (ADR-7759).
+        // `assets/.redirects.ron`, old asset paths kept after a move (ADR-14445).
+        text(
+            "asset.redirects",
+            Some("asset-redirects"),
+            regia_asset::redirects::REDIRECTS_FORMAT_VERSION,
+            false,
+            || {
+                "(format_version: 1, redirects: [(from: \"assets/props/crate_old.png\", \
+                 id: \"5d0c8a3e-4b1f-4c62-9e07-3a41c2d87f10\", to: \"assets/props/crate.png\")])"
+                    .into()
+            },
+            |s| {
+                regia_asset::redirects::Redirects::from_ron_bytes(s.as_bytes())
+                    .map(|_| String::new())
+                    .map_err(e)
+            },
+        ),
+        // `config/asset_collections.ron` (ADR-7759; v2 nesting and colors, ADR-14936).
         text(
             "asset.collections",
             Some("asset-collections"),
             regia_asset::asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION,
             false,
             || {
-                "(format_version: 1, collections: [(name: \"Props\", assets: [\"assets/props/crate.glb\"]), \
+                "(format_version: 2, collections: [(name: \"Props\", assets: [\"assets/props/crate.glb\"], \
+                 color: Some(\"signal\")), (name: \"Crates\", parent: Some(\"Props\"), include_children: false), \
                  (name: \"Review\", query: Some(\"is:review\"))], favorites: [\"assets/props\"], \
                  folder_colors: {\"assets/props\": \"signal\"})"
                     .into()
             },
             |s| {
-                regia_asset::asset_collections::AssetCollectionsFile::from_ron(s)
+                regia_asset::asset_collections::AssetCollectionsFile::load(s)
                     .map(|_| String::new())
                     .map_err(e)
             },

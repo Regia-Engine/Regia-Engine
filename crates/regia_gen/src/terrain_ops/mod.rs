@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Terrain shaping and analysis operators (DO27 absorb row C-19, ADR-8515,
+//! Terrain shaping and analysis operators (partner absorb row C-19, ADR-8515,
 //! `book/agents/terrain-ops.md`): channel and fjord carving along a polyline, groove fields, an
 //! open-pit mine with benches and haul ramps, slope and curvature maps, passable components, a
 //! shortest passable path, and a clamp that keeps a fine visual heightfield within a limit of a
@@ -18,10 +18,7 @@
 //!   same bits on every platform. Arithmetic is `f64` `+ − × ÷ sqrt floor`; the few angles go
 //!   through `regia_core::math::detmath`.
 //!
-//! Re-implemented in Rust from the behavior of DO27's terrain tools (requirements only, tag
-//! `regia-absorb-4` = c9513623f): `tools/terrain/terrain_features.py`, `tools/terrain/open_pit.py`,
-//! `tools/terrain/terrain_erosion.py` (`max_slope_degrees`) and `tools/terrain_visual_fix.py`; see
-//! `docs/provenance.md`.
+//! Parameters define terrain scales and feature profiles; see `docs/provenance.md`.
 
 use serde::{Deserialize, Serialize};
 
@@ -142,7 +139,7 @@ impl OpGrid {
         Ok(g)
     }
 
-    /// Square `cell_m` cells with sample (0, 0) at the world origin (DO27's field coordinates).
+    /// Square `cell_m` cells with sample (0, 0) at the world origin (a partner game's field coordinates).
     ///
     /// # Errors
     ///
@@ -398,7 +395,7 @@ pub(crate) fn widen(h: &[f32]) -> Vec<f64> {
 }
 
 /// A deterministic stream of uniform numbers from an integer seed (SplitMix64, Steele, Lea and
-/// Flood, "Fast splittable pseudorandom number generators", OOPSLA 2014). Not DO27's numpy
+/// Flood, "Fast splittable pseudorandom number generators", OOPSLA 2014). Not a partner game's numpy
 /// stream: a Regia seed gives a Regia layout.
 #[derive(Clone, Debug)]
 pub struct SeedStream(u64);

@@ -14,10 +14,8 @@ use regia_phys_core::det_math::Mode;
 use regia_phys_core::hash::{Mix, STATE_HASH_TAG, StateHash};
 use seam_scene::{DT, crowd, event_digest};
 
-/// The folded hash of the crowd scene at step 600. Recorded under the `(R * I) * Rᵀ` inertia rotation order
-/// and the tight no-hit CCD end box (ADR-14732, ADR-14881); with both reverted, the earlier `R * (I * Rᵀ)` order
-/// and a speculative-inflated end box, the scene gives `0xedf8_8c80_b65c_91b0`.
-const LOCKED_SEAM_CROWD_600: u64 = 0x8ac7_1250_1faf_3ea9;
+/// The folded state of the crowd at step 600, including sustained contact at the seam.
+const LOCKED_SEAM_CROWD_600: u64 = 0x184f_d2b2_4e5a_76af;
 
 fn run_crowd(mode: Mode) -> u64 {
     let mut seam = crowd(mode);

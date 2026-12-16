@@ -71,6 +71,13 @@ pub fn lab_material(
             slot.color_space == ColorSpace::Srgb,
         ));
     }
+    let mut shared_sets: [Option<Arc<str>>; regia_render::surface_graph::MAX_SHARED_PARAM_SETS] =
+        Default::default();
+    for used in &compiled.shared_param_sets {
+        if let Some(cell) = shared_sets.get_mut(used.slot) {
+            *cell = Some(Arc::from(used.path.as_str()));
+        }
+    }
     let mut material = LabMaterial::EMPTY;
     apply_shading(&mut material, &graph.shading);
     material.surface_graph = Some(Arc::new(SurfaceGraph {
@@ -86,6 +93,7 @@ pub fn lab_material(
         },
         params,
         textures,
+        shared_sets,
     }));
     Ok(material)
 }

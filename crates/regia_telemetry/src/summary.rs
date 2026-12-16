@@ -891,7 +891,7 @@ mod tests {
                 git: Some("abc".into()),
                 profile: Some("release".into()),
             }),
-            host: Some(json!({ "app": "do27", "network": { "role": "host", "peers": 2 } })),
+            host: Some(json!({ "app": "partner", "network": { "role": "host", "peers": 2 } })),
             system: Some(SystemInfo {
                 os: Some("Windows 11".into()),
                 cpu: Some("AMD Ryzen 7 7800X3D".into()),

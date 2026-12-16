@@ -13,9 +13,10 @@ use crate::cursor_grab::{
     CursorGrabState,
 };
 use crate::display_modes::{
-    EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW, EXCLUSIVE_UNAVAILABLE_WAYLAND, FullscreenPlan, MonitorInfo, Monitors,
-    VideoModeInfo, exclusive_yields_on_focus_loss, plan_fullscreen,
+    EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW, EXCLUSIVE_UNAVAILABLE_WAYLAND, FULLSCREEN_NO_MONITOR, FullscreenPlan,
+    MonitorInfo, MonitorSelector, Monitors, VideoModeInfo, exclusive_yields_on_focus_loss, plan_fullscreen,
 };
+use crate::window::{CreationSize, plan_creation_size};
 use crate::window::{
     CursorCalls, CursorGrab, CursorRelease, ImeCursorArea, MonitorExtent, PrimaryWindow, Window, WindowMode,
     WindowRefusal, WindowStatus, default_app_id, plan_window_size,
@@ -92,15 +93,70 @@ pub(crate) fn with_mobile_screen(
     }
 }
 
-pub(crate) fn window_attributes(window: &Window) -> winit::window::WindowAttributes {
-    window_attributes_for(window, crate::platform::FIXED_WINDOW)
+/// The attributes the OS window is created with, and the index into `monitors` of the monitor a
+/// fullscreen window opens on (`None`: it opens windowed). A fullscreen window opens borderless on
+/// the monitor [`creation_monitor`] resolves; with no monitor listed it opens windowed and the
+/// first `apply_window_changes` asks again, so no fullscreen request goes out without an output.
+pub(crate) fn window_attributes(
+    window: &Window,
+    monitors: &ListedMonitors,
+) -> (winit::window::WindowAttributes, Option<usize>) {
+    let monitor = creation_monitor(window, monitors);
+    let handle = monitor.and_then(|index| monitors.handles.get(index)).cloned();
+    let monitor = monitor.filter(|_| handle.is_some());
+    (
+        window_attributes_for(window, crate::platform::FIXED_WINDOW, handle),
+        monitor,
+    )
+}
+
+/// The monitor a fullscreen window opens on: the exclusive request's monitor, else
+/// [`Window::monitor`], resolved by [`plan_fullscreen`] against the list (before the window exists
+/// no monitor is current, so `Current` is the primary, else the first listed). `None` for a
+/// windowed window and when no monitor is listed.
+fn creation_monitor(window: &Window, monitors: &ListedMonitors) -> Option<usize> {
+    let by_index = match window.mode {
+        WindowMode::Windowed => return None,
+        WindowMode::BorderlessFullscreen => None,
+        WindowMode::ExclusiveFullscreen(request) => request.monitor.map(MonitorSelector::ByIndex),
+    };
+    let selector = by_index.as_ref().or(window.monitor.as_ref());
+    match plan_fullscreen(
+        WindowMode::BorderlessFullscreen,
+        selector,
+        crate::platform::FIXED_WINDOW,
+        None,
+        &monitors.infos,
+        monitors.current,
+    ) {
+        Ok(FullscreenPlan::Borderless { monitor, .. } | FullscreenPlan::Exclusive { monitor, .. }) => {
+            Some(monitor)
+        }
+        Ok(FullscreenPlan::Windowed) | Err(_) => None,
+    }
+}
+
+/// The mode an OS window is in once created: a fullscreen window opened on a monitor is borderless
+/// (an exclusive one switches on the first frame, ADR-10274); one with no monitor to open on is
+/// windowed until the first frame asks again.
+pub(crate) fn created_mode(mode: WindowMode, on_monitor: bool) -> WindowMode {
+    match mode {
+        WindowMode::Windowed => WindowMode::Windowed,
+        _ if on_monitor => WindowMode::BorderlessFullscreen,
+        _ => WindowMode::Windowed,
+    }
 }
 
 /// [`window_attributes`] for a platform whose window is (`fixed`) or is not the screen. A fixed
 /// window gets no inner size: winit's UIKit backend makes the `UIWindow` exactly the requested
 /// size, so the desktop default (1280x720 logical, 3840x2160 at 3x) was larger than an iPhone's
 /// screen and every frame rendered ~2.6x its pixels (ADR-10753). Android ignores the size anyway.
-fn window_attributes_for(window: &Window, fixed: bool) -> winit::window::WindowAttributes {
+/// `monitor` is the output a fullscreen window opens on; without one the window opens windowed.
+fn window_attributes_for(
+    window: &Window,
+    fixed: bool,
+    monitor: Option<winit::monitor::MonitorHandle>,
+) -> winit::window::WindowAttributes {
     let attrs = winit::window::Window::default_attributes().with_title(window.title.clone());
     let attrs = if fixed {
         attrs
@@ -115,13 +171,13 @@ fn window_attributes_for(window: &Window, fixed: bool) -> winit::window::WindowA
         .with_decorations(window.decorations);
     let app_id = window.app_id.clone().unwrap_or_else(default_app_id);
     let attrs = crate::platform::with_app_id(attrs, &app_id);
-    match window.mode {
-        WindowMode::Windowed => attrs,
+    match (window.mode, monitor) {
+        (WindowMode::Windowed, _) | (_, None) => attrs,
         // Exclusive needs the monitor's video modes, which the window layer reads from the live
         // window: the window opens borderless and the first `apply_window_changes` switches it
         // (`creation_baseline` records it as borderless so that change is seen; ADR-10274).
-        WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen(_) => {
-            attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
+        (WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen(_), Some(monitor)) => {
+            attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(monitor))))
         }
     }
 }
@@ -153,17 +209,15 @@ pub(crate) fn apply_ime_cursor_area(
 
 /// The state a freshly created OS window is in: `window_attributes` carries title, size,
 /// resizable, decorations, app id and mode; the cursor is visible and free and the IME is off.
-/// An exclusive window is created borderless (`window_attributes`), so its baseline mode is
-/// borderless and the first frame applies the exclusive switch.
-pub(crate) fn creation_baseline(window: &Window) -> Window {
+/// `created` is the mode it was created in ([`created_mode`]): an exclusive window is created
+/// borderless, and a fullscreen window with no monitor windowed, so the first frame applies the
+/// requested mode.
+pub(crate) fn creation_baseline(window: &Window, created: WindowMode) -> Window {
     Window {
         cursor_visible: true,
         cursor_grab: CursorGrab::None,
         ime_enabled: false,
-        mode: match window.mode {
-            WindowMode::ExclusiveFullscreen(_) => WindowMode::BorderlessFullscreen,
-            mode => mode,
-        },
+        mode: created,
         ..window.clone()
     }
 }
@@ -238,7 +292,7 @@ fn first_window_state(window: &Window, kept: bool, state: Option<&KeptWindowStat
     match state {
         Some(state) => state.0.clone(),
         None if kept => window.clone(),
-        None => creation_baseline(window),
+        None => creation_baseline(window, created_mode(window.mode, true)),
     }
 }
 
@@ -361,12 +415,23 @@ pub(crate) fn apply_window_changes(
             }
             true
         };
-        let mode_changed = window.mode != old.mode;
+        // A fullscreen window moves when its monitor selector changes.
+        let mode_changed =
+            window.mode != old.mode || (window.mode.is_fullscreen() && window.monitor != old.monitor);
         let size_changed = window.logical_size != old.logical_size;
         // A size applied before the OS reported the window's size went out unclamped (the
         // monitor's orientation was unknown); apply it again once the size is known (ADR-7979).
         let reorient =
             unoriented.contains(&entity) && window.physical_size.0 > 0 && window.physical_size.1 > 0;
+        // A new windowed window's creation size went out before it had a monitor: plan it now
+        // (ADR-14499). A kept window was planned by the stage that made it; a fixed window is the
+        // screen and a fullscreen one covers its monitor.
+        let creation = first_sight
+            && !kept
+            && !size_changed
+            && !crate::platform::FIXED_WINDOW
+            && window.mode == WindowMode::Windowed
+            && old.mode == WindowMode::Windowed;
         if mode_changed || size_changed || first_sight || reorient {
             // The monitor the window is on now: what a size request is clamped to (ADR-7880).
             let monitor = os.current_monitor().map(|m| MonitorExtent {
@@ -389,6 +454,8 @@ pub(crate) fn apply_window_changes(
                 } else {
                     unoriented.insert(entity);
                 }
+            } else if creation && !apply_creation_size(os, &window, &mut next) {
+                unoriented.insert(entity);
             }
             if let Some(status) = status.as_deref_mut()
                 && *status != next
@@ -407,32 +474,50 @@ pub(crate) fn apply_window_changes(
     unoriented.retain(|entity| previous.contains_key(entity));
 }
 
-/// Passes `window.mode` to the OS, or records why the platform refuses it (ADR-7880). An
-/// exclusive request is planned against the monitor list ([`plan_fullscreen`], ADR-10274): the
-/// closest video mode on the requested or current monitor, or borderless with the reason where
-/// the platform has no exclusive mode.
+/// Passes `window.mode` to the OS, or records why the platform refuses it (ADR-7880). A
+/// fullscreen request is planned against the monitor list ([`plan_fullscreen`], ADR-10274): the
+/// monitor [`Window::monitor`] (or the exclusive request) selects, else the current one; for
+/// exclusive, the closest video mode there, or borderless with the reason where the platform has no
+/// exclusive mode. Borderless always names its monitor's handle; with no monitor listed the request
+/// is refused (`fullscreen_no_monitor`) rather than leaving the output to the compositor.
 fn apply_mode(os: &winit::window::Window, window: &Window, status: &mut WindowStatus) {
     let unavailable = exclusive_unavailable(os);
-    let listed = matches!(window.mode, WindowMode::ExclusiveFullscreen(_)).then(|| enumerate_monitors(os));
+    let listed = window.mode.is_fullscreen().then(|| enumerate_monitors(os));
     let (infos, current) = listed
         .as_ref()
         .map_or((&[][..], None), |l| (&l.infos[..], l.current));
+    // The plan indexes the list it was given, so a missing handle cannot happen; refuse rather
+    // than send a fullscreen request with no output if it ever does.
+    let borderless_on = |monitor: usize| {
+        listed
+            .as_ref()
+            .and_then(|l| l.handles.get(monitor))
+            .map(|handle| winit::window::Fullscreen::Borderless(Some(handle.clone())))
+    };
     match plan_fullscreen(
         window.mode,
+        window.monitor.as_ref(),
         crate::platform::FIXED_WINDOW,
         unavailable,
         infos,
         current,
     ) {
         Ok(plan) => {
-            let (fullscreen, applied, video_mode, fallback) = match plan {
-                FullscreenPlan::Windowed => (None, WindowMode::Windowed, None, None),
-                FullscreenPlan::Borderless { fallback } => (
-                    Some(winit::window::Fullscreen::Borderless(None)),
-                    WindowMode::BorderlessFullscreen,
-                    None,
-                    fallback,
-                ),
+            let (fullscreen, applied, video_mode, fallback, on) = match plan {
+                FullscreenPlan::Windowed => (None, WindowMode::Windowed, None, None, None),
+                FullscreenPlan::Borderless { monitor, fallback } => {
+                    let Some(borderless) = borderless_on(monitor) else {
+                        refuse(window, status, FULLSCREEN_NO_MONITOR);
+                        return;
+                    };
+                    (
+                        Some(borderless),
+                        WindowMode::BorderlessFullscreen,
+                        None,
+                        fallback,
+                        Some(monitor),
+                    )
+                }
                 FullscreenPlan::Exclusive {
                     monitor,
                     mode,
@@ -457,6 +542,7 @@ fn apply_mode(os: &winit::window::Window, window: &Window, status: &mut WindowSt
                             window.mode,
                             Some(chosen),
                             note,
+                            Some(monitor),
                         ),
                         tested => {
                             let result = tested.map(|(_, test)| test);
@@ -470,8 +556,12 @@ fn apply_mode(os: &winit::window::Window, window: &Window, status: &mut WindowSt
                                     chosen.refresh_millihertz
                                 );
                             }
+                            let Some(borderless) = borderless_on(monitor) else {
+                                refuse(window, status, FULLSCREEN_NO_MONITOR);
+                                return;
+                            };
                             (
-                                Some(winit::window::Fullscreen::Borderless(None)),
+                                Some(borderless),
                                 WindowMode::BorderlessFullscreen,
                                 None,
                                 // `Ok` was taken by the arm above.
@@ -480,6 +570,7 @@ fn apply_mode(os: &winit::window::Window, window: &Window, status: &mut WindowSt
                                         .err()
                                         .unwrap_or(crate::EXCLUSIVE_MODE_REFUSED),
                                 ),
+                                Some(monitor),
                             )
                         }
                     }
@@ -488,7 +579,7 @@ fn apply_mode(os: &winit::window::Window, window: &Window, status: &mut WindowSt
             if let Some(code) = fallback {
                 tracing::info!(
                     target: "regia_platform",
-                    "exclusive fullscreen {:?}: {} ({code})",
+                    "fullscreen {:?}: {} ({code})",
                     window.mode,
                     fallback_reason(code)
                 );
@@ -509,6 +600,9 @@ fn apply_mode(os: &winit::window::Window, window: &Window, status: &mut WindowSt
             status.applied_video_mode = video_mode;
             status.fullscreen_fallback = fallback;
             status.exclusive_yielded = false;
+            status.fullscreen_monitor = on;
+            status.fullscreen_monitor_name =
+                on.and_then(|index| infos.get(index)).and_then(|m| m.name.clone());
             status.mode_requests += 1;
         }
         Err(code) => refuse(window, status, code),
@@ -536,7 +630,10 @@ fn fallback_reason(code: &str) -> &'static str {
         crate::EXCLUSIVE_NO_MONITOR => "the OS reports no monitor, using borderless fullscreen",
         crate::EXCLUSIVE_NO_VIDEO_MODES => "the monitor reports no video modes, using borderless fullscreen",
         crate::EXCLUSIVE_MODE_REFUSED => "the OS would refuse the video mode, using borderless fullscreen",
-        crate::MONITOR_NOT_FOUND => "the requested monitor is not connected, using the current one",
+        crate::MONITOR_NOT_FOUND => {
+            "the requested monitor is not connected, using the current one (else the primary, else the first)"
+        }
+        FULLSCREEN_NO_MONITOR => "the OS reports no monitor, the window keeps its mode",
         _ => "using borderless fullscreen",
     }
 }
@@ -566,23 +663,49 @@ fn classify_exclusive(fixed: bool, wayland: bool) -> Option<&'static str> {
     }
 }
 
-/// The monitor list as winit reports it, with the handles an exclusive request needs.
-struct ListedMonitors {
-    infos: Vec<MonitorInfo>,
+/// The monitor list as winit reports it, with the handles a fullscreen request needs.
+pub(crate) struct ListedMonitors {
+    /// Each monitor, in the OS's order.
+    pub(crate) infos: Vec<MonitorInfo>,
+    /// The handle of each monitor in `infos`.
+    handles: Vec<winit::monitor::MonitorHandle>,
+    /// The video mode handles of each monitor in `infos`.
     modes: Vec<Vec<winit::monitor::VideoModeHandle>>,
+    /// The index of the monitor the window is on, when there is a window and the OS says.
     current: Option<usize>,
 }
 
 /// Enumerates the monitors and their video modes through `window` (ADR-10274).
 fn enumerate_monitors(window: &winit::window::Window) -> ListedMonitors {
-    let current = window.current_monitor();
-    let primary = window.primary_monitor();
+    list_monitors(
+        window.available_monitors(),
+        window.primary_monitor(),
+        window.current_monitor(),
+    )
+}
+
+/// Enumerates the monitors through the event loop, before a window exists: none is current.
+pub(crate) fn event_loop_monitors(event_loop: &winit::event_loop::ActiveEventLoop) -> ListedMonitors {
+    list_monitors(
+        event_loop.available_monitors(),
+        event_loop.primary_monitor(),
+        None,
+    )
+}
+
+/// The list behind [`enumerate_monitors`] and [`event_loop_monitors`].
+pub(crate) fn list_monitors(
+    available: impl Iterator<Item = winit::monitor::MonitorHandle>,
+    primary: Option<winit::monitor::MonitorHandle>,
+    current: Option<winit::monitor::MonitorHandle>,
+) -> ListedMonitors {
     let mut listed = ListedMonitors {
         infos: Vec::new(),
+        handles: Vec::new(),
         modes: Vec::new(),
         current: None,
     };
-    for monitor in window.available_monitors() {
+    for monitor in available {
         let modes: Vec<_> = monitor.video_modes().collect();
         let is_current = current.as_ref() == Some(&monitor);
         if is_current && listed.current.is_none() {
@@ -606,6 +729,7 @@ fn enumerate_monitors(window: &winit::window::Window) -> ListedMonitors {
                 .collect(),
         });
         listed.modes.push(modes);
+        listed.handles.push(monitor);
     }
     listed
 }
@@ -707,19 +831,55 @@ pub(crate) fn exclusive_focus(
     }
 }
 
-/// Passes `window.logical_size`, clamped to the monitor, to the OS, or records why it is refused
-/// (ADR-7880). Returns `false` when a monitor was reported but the window's own size was not yet,
-/// so the clamp could not be oriented and the request went out unclamped (ADR-7979).
-fn apply_size(os: &winit::window::Window, window: &Window, status: &mut WindowStatus) -> bool {
-    // The window's own size orients a panel the OS reports unrotated (the Steam Deck).
-    let current = if window.scale_factor.is_finite() && window.scale_factor > 0.0 {
+/// The window's own logical size, `(0, 0)` until the OS reports one. It orients a panel the OS
+/// reports unrotated (the Steam Deck).
+fn current_logical_size(window: &Window) -> (f64, f64) {
+    if window.scale_factor.is_finite() && window.scale_factor > 0.0 {
         (
             f64::from(window.physical_size.0) / window.scale_factor,
             f64::from(window.physical_size.1) / window.scale_factor,
         )
     } else {
         (0.0, 0.0)
-    };
+    }
+}
+
+/// Plans a new window's creation size on its first frame ([`plan_creation_size`], ADR-14499):
+/// records it as applied, and when it is larger than the monitor requests the clamped size and
+/// logs the requested and applied size once. A size that would be refused stays quiet: the window
+/// keeps what the OS made of the creation request. Returns `false` when the window's own size is
+/// not reported yet, so the plan waits for it (ADR-7979).
+fn apply_creation_size(os: &winit::window::Window, window: &Window, status: &mut WindowStatus) -> bool {
+    let monitor = status.monitor.map(|m| m.logical_size());
+    match plan_creation_size(window.logical_size, monitor, current_logical_size(window)) {
+        None => true,
+        Some(CreationSize::Keep(size)) => {
+            status.applied_logical_size = Some(size);
+            true
+        }
+        Some(CreationSize::Clamp(size)) => {
+            tracing::info!(
+                target: "regia_platform",
+                "window creation size {:?} clamped to {size:?} (monitor {monitor:?})",
+                window.logical_size
+            );
+            let _ = os.request_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
+            status.applied_logical_size = Some(size);
+            status.size_requests += 1;
+            true
+        }
+        Some(CreationSize::Unoriented(size)) => {
+            status.applied_logical_size = Some(size);
+            false
+        }
+    }
+}
+
+/// Passes `window.logical_size`, clamped to the monitor, to the OS, or records why it is refused
+/// (ADR-7880). Returns `false` when a monitor was reported but the window's own size was not yet,
+/// so the clamp could not be oriented and the request went out unclamped (ADR-7979).
+fn apply_size(os: &winit::window::Window, window: &Window, status: &mut WindowStatus) -> bool {
+    let current = current_logical_size(window);
     let oriented = status.monitor.is_none() || (current.0 > 0.0 && current.1 > 0.0);
     let monitor = status
         .monitor
@@ -839,13 +999,13 @@ mod tests {
     #[test]
     fn fixed_window_requests_no_inner_size() {
         let window = Window::default();
-        assert!(window_attributes_for(&window, true).inner_size.is_none());
+        assert!(window_attributes_for(&window, true, None).inner_size.is_none());
         assert_eq!(
-            window_attributes_for(&window, false).inner_size,
+            window_attributes_for(&window, false, None).inner_size,
             Some(winit::dpi::LogicalSize::new(window.logical_size.0, window.logical_size.1).into())
         );
         assert_eq!(
-            window_attributes(&window).inner_size.is_none(),
+            window_attributes(&window, &no_monitors()).0.inner_size.is_none(),
             cfg!(any(target_os = "ios", target_os = "android"))
         );
     }
@@ -875,23 +1035,94 @@ mod tests {
             }),
             ..Window::default()
         };
-        let base = creation_baseline(&wanted);
+        let base = creation_baseline(&wanted, created_mode(wanted.mode, true));
         assert_eq!(base.mode, WindowMode::BorderlessFullscreen);
         assert_ne!(base.mode, wanted.mode, "the first frame sees a mode change");
-        let attrs = window_attributes(&wanted);
-        assert!(matches!(
-            attrs.fullscreen,
-            Some(winit::window::Fullscreen::Borderless(None))
-        ));
         // Windowed and borderless windows keep their mode in the baseline.
         let borderless = Window {
             mode: WindowMode::BorderlessFullscreen,
             ..Window::default()
         };
         assert_eq!(
-            creation_baseline(&borderless).mode,
+            creation_baseline(&borderless, created_mode(borderless.mode, true)).mode,
             WindowMode::BorderlessFullscreen
         );
+        assert_eq!(created_mode(WindowMode::Windowed, true), WindowMode::Windowed);
+    }
+
+    fn no_monitors() -> ListedMonitors {
+        list_monitors(std::iter::empty(), None, None)
+    }
+
+    /// With no monitor listed a fullscreen window opens windowed, never `Borderless(None)` (which
+    /// leaves the output to the compositor), and its baseline is windowed so the first frame asks
+    /// for fullscreen again once a monitor shows up.
+    #[test]
+    fn a_fullscreen_window_with_no_monitor_opens_windowed() {
+        for mode in [
+            WindowMode::BorderlessFullscreen,
+            WindowMode::ExclusiveFullscreen(crate::VideoModeRequest::default()),
+        ] {
+            for monitor in [None, Some(MonitorSelector::ByName("B".into()))] {
+                let wanted = Window {
+                    mode,
+                    monitor: monitor.clone(),
+                    ..Window::default()
+                };
+                let (attrs, on) = window_attributes(&wanted, &no_monitors());
+                assert!(attrs.fullscreen.is_none(), "{mode:?} {monitor:?}");
+                assert_eq!(on, None);
+                assert_eq!(
+                    creation_baseline(&wanted, created_mode(wanted.mode, on.is_some())).mode,
+                    WindowMode::Windowed
+                );
+            }
+        }
+    }
+
+    /// The creation monitor follows the exclusive request's index, else the selector, else the
+    /// primary (nothing is current before the window exists).
+    #[test]
+    fn the_creation_monitor_follows_the_selector() {
+        let info = |name: &str, primary: bool| MonitorInfo {
+            name: Some(name.into()),
+            physical_size: (1920, 1080),
+            primary,
+            ..MonitorInfo::default()
+        };
+        let monitors = ListedMonitors {
+            infos: vec![info("A", false), info("B", true), info("C", false)],
+            handles: Vec::new(),
+            modes: Vec::new(),
+            current: None,
+        };
+        let at = |mode, monitor| {
+            creation_monitor(
+                &Window {
+                    mode,
+                    monitor,
+                    ..Window::default()
+                },
+                &monitors,
+            )
+        };
+        let borderless = WindowMode::BorderlessFullscreen;
+        assert_eq!(at(WindowMode::Windowed, Some(MonitorSelector::Primary)), None);
+        assert_eq!(at(borderless, None), Some(1));
+        assert_eq!(at(borderless, Some(MonitorSelector::ByName("C".into()))), Some(2));
+        assert_eq!(at(borderless, Some(MonitorSelector::ByIndex(0))), Some(0));
+        assert_eq!(at(borderless, Some(MonitorSelector::ByName("Z".into()))), Some(1));
+        let exclusive = WindowMode::ExclusiveFullscreen(crate::VideoModeRequest {
+            monitor: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(at(exclusive, Some(MonitorSelector::ByIndex(0))), Some(2));
+        // Without handles (this list has none) the window opens windowed.
+        let wanted = Window {
+            mode: borderless,
+            ..Window::default()
+        };
+        assert_eq!(window_attributes(&wanted, &monitors).1, None);
     }
 
     #[test]
@@ -916,6 +1147,7 @@ mod tests {
             crate::EXCLUSIVE_NO_VIDEO_MODES,
             crate::EXCLUSIVE_MODE_REFUSED,
             crate::MONITOR_NOT_FOUND,
+            FULLSCREEN_NO_MONITOR,
         ] {
             assert_ne!(fallback_reason(code), "using borderless fullscreen", "{code}");
         }
@@ -973,7 +1205,7 @@ mod tests {
             ime_enabled: true,
             ..Window::default()
         };
-        let base = creation_baseline(&wanted);
+        let base = creation_baseline(&wanted, created_mode(wanted.mode, true));
         assert!(base.cursor_visible);
         assert_eq!(base.cursor_grab, CursorGrab::None);
         assert!(!base.ime_enabled);
@@ -1014,7 +1246,7 @@ mod tests {
             cursor_grab: CursorGrab::Locked,
             ..Window::default()
         };
-        let previous = creation_baseline(&requested);
+        let previous = creation_baseline(&requested, created_mode(requested.mode, true));
         assert_eq!(previous.cursor_grab, CursorGrab::None);
         assert!(should_apply_window(true, true, true));
 

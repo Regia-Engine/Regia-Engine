@@ -27,7 +27,9 @@ palette command for this tab.
    orbit. The **Overlays:** toggles **UV0**, **UV1**, **Normals** and **Collision** draw over the render; one that
    cannot be drawn says why in a warning line.
 3. **Texture.** The size and mip count show above a **mip** drop-down and a channel selector; pick a mip
-   and a channel to isolate it.
+   and a channel to isolate it. **Size per platform target** lists each packaging target the project
+   enables (Project Settings ▸ Platforms) with the format the cook picks there, the size after **Max size**,
+   and the size in GPU memory and on disk; it follows the texture's import settings.
 4. **Sound.** The sample rate, channels and length show next to **▶ Play**, with the waveform below.
 
 ## Actions and agent methods
@@ -36,6 +38,7 @@ palette command for this tab.
 |---|---|---|
 | Open and render an asset as an image with its info | Double-click in Content | `editor.view_asset` (`path`, `lod`, `yaw`, `pitch`, `mip`, `channel`, `overlay`) |
 | Mesh overlays | **UV0**, **UV1**, **Normals**, **Collision** | `editor.view_asset` with `overlay` |
+| Texture size per platform target | **Size per platform target** grid | `editor.view_asset` (`info.targets`) |
 | Play a sound | **▶ Play** | `editor.play_sound` |
 
 ## Keyboard

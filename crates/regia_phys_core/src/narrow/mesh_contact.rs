@@ -1814,6 +1814,7 @@ pub fn compute_mesh_manifolds(
                         && target.triangle_index == old_pt.triangle_index
                     {
                         target.normal_impulse = old_pt.normal_impulse;
+                        target.support_impulse = old_pt.support_impulse;
                         target.persisted = true;
                         old_pt.triangle_index = NULL_INDEX;
                         break;

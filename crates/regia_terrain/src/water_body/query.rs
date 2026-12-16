@@ -154,7 +154,7 @@ pub fn cache_drawn_water(
         return;
     };
     for (entity, body, cache) in &mut bodies {
-        let ocean = WaterDrawnOceans::ocean_drawn(drawn.as_deref(), entity, tier, draw);
+        let ocean = WaterDrawnOceans::ocean_drawn(drawn.as_deref(), entity, body.drawn_tier(tier), draw);
         let key = (tier, ocean, body.last_changed());
         if cache.as_ref().is_some_and(|c| c.key == key) {
             continue;
@@ -246,7 +246,8 @@ impl WaterQuery<'_, '_> {
     /// Whether every body's [`DrawnWaterCache`] matches `tier` and `draw` (ADR-3251).
     fn caches_current(&self, tier: WaterTier, draw: bool) -> bool {
         self.bodies.iter().all(|(entity, body, _, cache)| {
-            let ocean = WaterDrawnOceans::ocean_drawn(self.drawn.as_deref(), entity, tier, draw);
+            let ocean =
+                WaterDrawnOceans::ocean_drawn(self.drawn.as_deref(), entity, body.drawn_tier(tier), draw);
             cache.is_some_and(|c| c.key == (tier, ocean, body.last_changed()))
         })
     }
@@ -272,7 +273,8 @@ impl WaterQuery<'_, '_> {
         self.bodies
             .iter()
             .map(|(entity, body, shore, _)| {
-                let ocean = WaterDrawnOceans::ocean_drawn(self.drawn.as_deref(), entity, tier, draw);
+                let ocean =
+                    WaterDrawnOceans::ocean_drawn(self.drawn.as_deref(), entity, body.drawn_tier(tier), draw);
                 (
                     entity,
                     body.into_inner().drawn_with(tier, ocean),

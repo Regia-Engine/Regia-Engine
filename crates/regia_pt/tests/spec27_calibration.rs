@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The `specs/27` § 2.2 calibration suite (ADR-2660): every per-technique target scored with an
 //! automatic metric against the reference path tracer, on scenes built in code (no fetched or
-//! DO27 content). Hand-run: every test here is `#[ignore]`d; `docs/06` § 2 and
+//! partner content). Hand-run: every test here is `#[ignore]`d; `docs/06` § 2 and
 //! `book/agents/spec27-calibration.md` give the commands.
 //!
 //! Each `spec27_*` test measures one or more § 2.2 rows and records them

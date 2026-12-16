@@ -254,13 +254,25 @@ pub(crate) fn try_spawn_and_exhume(
 
 /// The second half of [`spawn_and_exhume`], after the spawn.
 fn exhume(world: &mut World, file: &SceneFile) {
+    let roots: HashSet<Guid> = file.entities.iter().map(|record| record.guid).collect();
+    exhume_roots(world, &roots);
+}
+
+/// [`exhume`] for entities a caller spawned itself with buried guids (a prefab instance
+/// spawned with the root guid of the entity it replaces): maps the buried ids to the live
+/// entities and restores level membership, `Persistent`, parent and sibling place.
+pub(crate) fn exhume_guids(world: &mut World, guids: &[Guid]) {
+    let roots: HashSet<Guid> = guids.iter().copied().collect();
+    exhume_roots(world, &roots);
+}
+
+fn exhume_roots(world: &mut World, roots: &HashSet<Guid>) {
     let Some(mut remap) = world.remove_resource::<EntityRemap>() else {
         return;
     };
-    // The file's records, and everything the spawn put under them: the entities nested in an
+    // The roots, and everything the spawn put under them: the entities nested in an
     // instance's `added_children` and the instance's prefab-internal entities are buried too,
     // and need their level membership back (a level save keeps only level members).
-    let roots: HashSet<Guid> = file.entities.iter().map(|record| record.guid).collect();
     let mut live: Vec<(Entity, Buried)> = Vec::new();
     if !roots.is_empty() && !remap.buried.is_empty() {
         let mut stack: Vec<Entity> = Vec::new();
@@ -336,12 +348,39 @@ fn exhume(world: &mut World, file: &SceneFile) {
 pub const UNDO_CAP: usize = 500;
 
 /// One reversible edit. Object-safe; stored boxed on the [`UndoStack`].
+///
+/// A history step runs in two phases when part of it can fail (an edit that also replaces files
+/// on disk). [`prepare_apply`](Self::prepare_apply) or [`prepare_revert`](Self::prepare_revert)
+/// runs first for every command of the step and may fail; the stack then runs
+/// [`apply`](Self::apply) or [`revert`](Self::revert), which must not fail. A command whose step
+/// cannot fail keeps the defaults.
 pub trait EditorCommand: Any + Send + Sync {
     /// Applies the edit. Implementations may record what they did (spawned entity guids) so
     /// [`revert`](EditorCommand::revert) can undo it.
+    ///
+    /// Called after a successful [`prepare_apply`](Self::prepare_apply) by the stack. A caller
+    /// that applies a command without preparing it (the first application of an edit, a
+    /// [`CommandGroup`] abort) gets the command's own best effort.
     fn apply(&mut self, world: &mut World);
     /// Reverts the last [`apply`](EditorCommand::apply).
+    ///
+    /// Called after a successful [`prepare_revert`](Self::prepare_revert) by the stack. A caller
+    /// that reverts a command without preparing it gets the command's own best effort.
     fn revert(&mut self, world: &mut World);
+    /// Phase one of a redo: everything that can fail and must happen before any command of the
+    /// step changes the world. `Err` refuses the step: nothing changed, the stack does not move
+    /// and [`unprepare`](Self::unprepare) runs for the commands of the step already prepared.
+    fn prepare_apply(&mut self, _world: &mut World) -> Result<(), StepFailure> {
+        Ok(())
+    }
+    /// Phase one of an undo: see [`prepare_apply`](Self::prepare_apply).
+    fn prepare_revert(&mut self, _world: &mut World) -> Result<(), StepFailure> {
+        Ok(())
+    }
+    /// Cancels a preparation whose step does not run (another command of the step failed to
+    /// prepare): what [`prepare_apply`](Self::prepare_apply) or
+    /// [`prepare_revert`](Self::prepare_revert) changed is put back.
+    fn unprepare(&mut self) {}
     /// Coalesces `next` into this entry: returns `true` when `next` was absorbed (continuous
     /// edits like slider scrubs and gizmo drags), `false` when it must become its own entry.
     fn merge(&mut self, next: &dyn EditorCommand) -> bool;
@@ -440,6 +479,29 @@ pub enum HistoryError {
     /// The requested boundary is outside retained history.
     #[error("history_index")]
     Index,
+    /// A history jump stopped at an entry whose step could not run; nothing changed at that step
+    /// and the history stays on its boundary. The reason is in the log.
+    #[error("history_step_failed")]
+    StepFailed,
+}
+
+/// Why a history step could not run ([`EditorCommand::prepare_apply`],
+/// [`EditorCommand::prepare_revert`]): the step changed nothing and its entry stays where it was.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct StepFailure {
+    /// What stopped the step, for the log, the notice and the agent result.
+    pub reason: String,
+}
+
+impl StepFailure {
+    /// A failure that reports `reason`.
+    #[must_use]
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
 }
 
 struct Transaction {
@@ -1460,6 +1522,38 @@ impl EditorCommand for CommandGroup {
         touched
     }
 
+    fn prepare_apply(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        for (index, command) in self.commands.iter_mut().enumerate() {
+            if let Err(failure) = command.prepare_apply(world) {
+                // The commands prepared before this one are put back, newest first, so that the
+                // step changes nothing.
+                for prepared in self.commands[..index].iter_mut().rev() {
+                    prepared.unprepare();
+                }
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_revert(&mut self, world: &mut World) -> Result<(), StepFailure> {
+        for index in (0..self.commands.len()).rev() {
+            if let Err(failure) = self.commands[index].prepare_revert(world) {
+                for prepared in self.commands[index + 1..].iter_mut() {
+                    prepared.unprepare();
+                }
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    fn unprepare(&mut self) {
+        for prepared in self.commands.iter_mut().rev() {
+            prepared.unprepare();
+        }
+    }
+
     fn apply(&mut self, world: &mut World) {
         for command in &mut self.commands {
             command.apply(world);
@@ -1905,8 +1999,13 @@ impl UndoStack {
 
     /// Moves to a retained history boundary, invoking every intervening apply/revert once.
     ///
+    /// A step that cannot run stops the jump at the boundary before its entry
+    /// ([`HistoryError::StepFailed`]); the steps before it stay done.
+    ///
     /// # Errors
-    /// [`HistoryError::Active`] during a transaction; [`HistoryError::Index`] out of range.
+    ///
+    /// [`HistoryError::Active`] during a transaction; [`HistoryError::Index`] out of range;
+    /// [`HistoryError::StepFailed`] when an entry's step could not run.
     pub fn jump(&mut self, world: &mut World, index: usize) -> Result<(), HistoryError> {
         if self.transaction.is_some() {
             return Err(HistoryError::Active);
@@ -1915,10 +2014,10 @@ impl UndoStack {
             return Err(HistoryError::Index);
         }
         while self.undo.len() > index {
-            self.undo(world);
+            self.try_undo(world).map_err(|_| HistoryError::StepFailed)?;
         }
         while self.undo.len() < index {
-            self.redo(world);
+            self.try_redo(world).map_err(|_| HistoryError::StepFailed)?;
         }
         Ok(())
     }
@@ -1993,38 +2092,67 @@ impl UndoStack {
         self.sealed = true;
     }
 
-    /// Undoes the top entry; `false` when there is nothing to undo.
+    /// Undoes the top entry; `false` when there is nothing to undo or the entry's step could not
+    /// run (the reason is logged; see [`try_undo`](Self::try_undo)).
     pub fn undo(&mut self, world: &mut World) -> bool {
-        if self.transaction.is_some() {
-            return false;
-        }
-        if let Some(mut entry) = self.undo.pop() {
-            self.activity.record(entry.command.as_ref(), "undo");
-            self.touch_history();
-            entry.command.revert(world);
-            self.redo.push(entry);
-            self.sealed = true;
-            true
-        } else {
-            false
-        }
+        self.try_undo(world).unwrap_or(false)
     }
 
-    /// Redoes the last undone entry; `false` when there is nothing to redo.
+    /// Redoes the last undone entry; `false` when there is nothing to redo or the entry's step
+    /// could not run (see [`try_redo`](Self::try_redo)).
     pub fn redo(&mut self, world: &mut World) -> bool {
+        self.try_redo(world).unwrap_or(false)
+    }
+
+    /// Undoes the top entry in two phases: every command of the entry runs its preparation
+    /// ([`EditorCommand::prepare_revert`]) before the first one is reverted. `Ok(false)` when
+    /// there is nothing to undo or a transaction is open. `Err` when the step could not run:
+    /// nothing changed and the entry stays on the undo side.
+    ///
+    /// # Errors
+    ///
+    /// [`StepFailure`] from the entry's preparation.
+    pub fn try_undo(&mut self, world: &mut World) -> Result<bool, StepFailure> {
         if self.transaction.is_some() {
-            return false;
+            return Ok(false);
         }
-        if let Some(mut entry) = self.redo.pop() {
-            self.activity.record(entry.command.as_ref(), "redo");
-            self.touch_history();
-            entry.command.apply(world);
+        let Some(mut entry) = self.undo.pop() else {
+            return Ok(false);
+        };
+        if let Err(failure) = entry.command.prepare_revert(world) {
             self.undo.push(entry);
-            self.sealed = true;
-            true
-        } else {
-            false
+            return Err(failure);
         }
+        self.activity.record(entry.command.as_ref(), "undo");
+        self.touch_history();
+        entry.command.revert(world);
+        self.redo.push(entry);
+        self.sealed = true;
+        Ok(true)
+    }
+
+    /// Redoes the last undone entry in two phases; see [`try_undo`](Self::try_undo).
+    ///
+    /// # Errors
+    ///
+    /// [`StepFailure`] from the entry's preparation.
+    pub fn try_redo(&mut self, world: &mut World) -> Result<bool, StepFailure> {
+        if self.transaction.is_some() {
+            return Ok(false);
+        }
+        let Some(mut entry) = self.redo.pop() else {
+            return Ok(false);
+        };
+        if let Err(failure) = entry.command.prepare_apply(world) {
+            self.redo.push(entry);
+            return Err(failure);
+        }
+        self.activity.record(entry.command.as_ref(), "redo");
+        self.touch_history();
+        entry.command.apply(world);
+        self.undo.push(entry);
+        self.sealed = true;
+        Ok(true)
     }
 
     /// Number of entries that can be undone.
@@ -2115,6 +2243,70 @@ impl UndoStack {
             .last()
             .map(|entry| entry.documents.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Drops every undo and redo entry whose command `stale` matches and that leaves the level
+    /// state untouched (a closed or discarded asset document's edits): undoing one would only
+    /// restore a document that is gone, or bring back edits the user chose to drop. Such an entry
+    /// carries the state id of the entry before it, so removing it keeps every remaining state id,
+    /// the saved state and `is_dirty` as they were. An entry whose state id differs from its
+    /// predecessor's stays. Nothing is dropped while a transaction is open. `stale` may be asked
+    /// about the same entry more than once, so it must not depend on how often it is called.
+    /// Returns how many entries went.
+    pub fn prune(&mut self, mut stale: impl FnMut(&dyn EditorCommand) -> bool) -> usize {
+        if self.transaction.is_some() {
+            return 0;
+        }
+        // The shared panel history calls this at every request boundary (several times a frame):
+        // when no entry can go, leave both lists as they are instead of rebuilding (allocating and
+        // moving) them.
+        if !self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .any(|entry| !entry.command.changes_level_state() && stale(entry.command.as_ref()))
+        {
+            return 0;
+        }
+        let mut removed_ids = Vec::new();
+        // The undo list runs oldest first: entry i follows the state of entry i - 1 (the base
+        // state for the first).
+        let mut kept: Vec<Entry> = Vec::with_capacity(self.undo.len());
+        for entry in std::mem::take(&mut self.undo) {
+            let before = kept.last().map_or(self.base_state, |e| e.state);
+            if entry.state == before && !entry.command.changes_level_state() && stale(entry.command.as_ref())
+            {
+                removed_ids.push(entry.id);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.undo = kept;
+        // The redo list runs newest-undone last: its last entry follows the current state, and
+        // entry j follows entry j + 1.
+        let current = self.current_state();
+        let mut kept: Vec<Entry> = Vec::with_capacity(self.redo.len());
+        for entry in std::mem::take(&mut self.redo).into_iter().rev() {
+            let before = kept.last().map_or(current, |e| e.state);
+            if entry.state == before && !entry.command.changes_level_state() && stale(entry.command.as_ref())
+            {
+                removed_ids.push(entry.id);
+            } else {
+                kept.push(entry);
+            }
+        }
+        kept.reverse();
+        self.redo = kept;
+        if !removed_ids.is_empty() {
+            if self.audit_entry.is_some_and(|id| removed_ids.contains(&id)) {
+                self.audit_entry = None;
+            }
+            // The entry below a removed top is a different edit: the next push must not merge
+            // into it.
+            self.sealed = true;
+            self.touch_history();
+        }
+        removed_ids.len()
     }
 
     /// The state of one open document: the state after the newest undoable entry that changed it.
@@ -2227,6 +2419,15 @@ impl HistoryDirection {
             Self::Redo => "redo",
         }
     }
+
+    /// `"Undo"` or `"Redo"`: the step's name at the start of an English status line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+        }
+    }
 }
 
 /// What one [`step_world`] did.
@@ -2238,15 +2439,29 @@ pub enum HistoryOutcome {
     Nothing,
     /// Nothing changed: a pointer button is held ([`PointerGesture`]).
     PointerHeld,
+    /// Nothing changed: the entry's step could not run (its command refused it, with this
+    /// reason), and the entry stays where it was.
+    Failed(String),
 }
 
 impl HistoryOutcome {
-    /// The agent-protocol reason for a refused step: `"pointer_held"`, else `None`.
+    /// The agent-protocol reason for a refused step: `"pointer_held"`, `"step_failed"`, else
+    /// `None`.
     #[must_use]
     pub fn refusal(&self) -> Option<&'static str> {
         match self {
             Self::PointerHeld => Some("pointer_held"),
+            Self::Failed(_) => Some("step_failed"),
             Self::Stepped(_) | Self::Nothing => None,
+        }
+    }
+
+    /// Why a step was [`Failed`](Self::Failed), else `None`.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason),
+            Self::Stepped(_) | Self::Nothing | Self::PointerHeld => None,
         }
     }
 }
@@ -2257,8 +2472,10 @@ pub const HISTORY_NOTICE_SOURCE: &str = "history";
 /// Steps the world's [`UndoStack`] one entry in `direction`.
 ///
 /// While a pointer button is held the step is refused, the stack is left as it is, and a short
-/// notice asks for the release. A step that runs is logged with the entry's description; the
-/// caller decides whether a person also sees a toast ([`step_world_with_feedback`]).
+/// notice asks for the release. A step that cannot run ([`HistoryOutcome::Failed`]) changes
+/// nothing and leaves the stack as it is. A step that runs is logged with the entry's
+/// description; the caller decides whether a person also sees a toast
+/// ([`step_world_with_feedback`]).
 pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
     if pointer_held(world) {
         tracing::info!(
@@ -2292,24 +2509,34 @@ pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutc
         HistoryDirection::Undo => stack.next_undo(),
         HistoryDirection::Redo => stack.next_redo(),
     };
-    let done = match direction {
-        HistoryDirection::Undo => stack.undo(world),
-        HistoryDirection::Redo => stack.redo(world),
+    let step = match direction {
+        HistoryDirection::Undo => stack.try_undo(world),
+        HistoryDirection::Redo => stack.try_redo(world),
     };
     world.insert_resource(stack);
     retain_selection(world);
-    match description {
-        Some(description) if done => {
+    match (step, description) {
+        (Ok(true), Some(description)) => {
             tracing::info!(target: "regia_editor", "{}: {description}", direction.name());
             HistoryOutcome::Stepped(description)
         }
-        _ => HistoryOutcome::Nothing,
+        (Err(failure), _) => {
+            tracing::warn!(
+                target: "regia_editor",
+                "{} refused: {}",
+                direction.name(),
+                failure.reason
+            );
+            HistoryOutcome::Failed(failure.reason)
+        }
+        (Ok(_), _) => HistoryOutcome::Nothing,
     }
 }
 
 /// The status line for a history step a person asked for: the step and the entry it changed
-/// ("Undid Set Transform.translation"), nothing to step, or the held-pointer notice. `localized`
-/// false gives the source-language text agent replies carry.
+/// ("Undid Set Transform.translation"), nothing to step, the held-pointer notice, or why the
+/// step could not run. `localized` false gives the source-language text agent replies carry; a
+/// failed step reads the same in every language, since its reason is an editor error text.
 #[must_use]
 pub fn history_status(direction: HistoryDirection, outcome: &HistoryOutcome, localized: bool) -> String {
     match (direction, outcome) {
@@ -2349,6 +2576,9 @@ pub fn history_status(direction: HistoryDirection, outcome: &HistoryOutcome, loc
             &[],
             localized,
         ),
+        (direction, HistoryOutcome::Failed(reason)) => {
+            format!("{} failed: {reason}", direction.label())
+        }
     }
 }
 
@@ -2368,18 +2598,30 @@ fn history_text(
 }
 
 /// [`step_world`] for a person (the Edit menu, the shortcuts, a panel's undo key): a step that
-/// ran also shows a toast naming the entry, from [`history_status`]. An empty stack stays quiet;
-/// a refused step already posted its notice.
+/// ran also shows a toast naming the entry, from [`history_status`], and a step that could not
+/// run shows why. An empty stack stays quiet; a refused step already posted its notice.
 pub fn step_world_with_feedback(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
     let outcome = step_world(world, direction);
-    if matches!(outcome, HistoryOutcome::Stepped(_)) {
-        let text = history_status(direction, &outcome, true);
-        crate::notifications::post(
-            world,
-            crate::notifications::NotificationLevel::Info,
-            HISTORY_NOTICE_SOURCE,
-            &text,
-        );
+    match &outcome {
+        HistoryOutcome::Stepped(_) => {
+            let text = history_status(direction, &outcome, true);
+            crate::notifications::post(
+                world,
+                crate::notifications::NotificationLevel::Info,
+                HISTORY_NOTICE_SOURCE,
+                &text,
+            );
+        }
+        HistoryOutcome::Failed(_) => {
+            let text = history_status(direction, &outcome, true);
+            crate::notifications::post(
+                world,
+                crate::notifications::NotificationLevel::Error,
+                HISTORY_NOTICE_SOURCE,
+                &text,
+            );
+        }
+        HistoryOutcome::Nothing | HistoryOutcome::PointerHeld => {}
     }
     outcome
 }
@@ -3458,10 +3700,105 @@ mod history_tests {
         redo_world(&mut world);
         assert!(!world.resource::<UndoStack>().is_dirty());
     }
+
+    /// Pruning a closed document's file-only entries drops them from both lists and keeps the
+    /// level's dirty state and every other entry's undo.
+    #[test]
+    fn prune_drops_stale_file_entries_and_keeps_dirty_state() {
+        let mut world = world();
+        step(&mut world, 1, true);
+        step(&mut world, 2, false);
+        step(&mut world, 4, true);
+        world.resource_mut::<UndoStack>().mark_saved();
+        step(&mut world, 2, false);
+        step(&mut world, 8, false);
+        crate::command::undo_world(&mut world);
+        let stale = |command: &dyn EditorCommand| {
+            (command as &dyn std::any::Any)
+                .downcast_ref::<Step>()
+                .is_some_and(|step| step.0 == 2)
+        };
+        {
+            let mut stack = world.resource_mut::<UndoStack>();
+            let revision = stack.revision();
+            assert!(!stack.is_dirty(), "file-only entries never dirty the level");
+            assert_eq!((stack.undo_depth(), stack.redo_depth()), (4, 1));
+            assert_eq!(stack.prune(stale), 2, "both file entries of the closed document");
+            assert_eq!((stack.undo_depth(), stack.redo_depth()), (2, 1));
+            assert_ne!(stack.revision(), revision, "the history panel rebuilds");
+            assert!(!stack.is_dirty(), "the saved state is still current");
+            assert_eq!(stack.prune(stale), 0, "nothing left to drop");
+        }
+        assert!(crate::command::undo_world(&mut world));
+        assert!(
+            world.resource::<UndoStack>().is_dirty(),
+            "undid a level step below the save"
+        );
+        assert!(crate::command::undo_world(&mut world));
+        assert!(!crate::command::undo_world(&mut world), "the history is empty");
+        assert_eq!(
+            world.resource::<Counter>().value,
+            4,
+            "the dropped steps were not reverted"
+        );
+        assert!(crate::command::redo_world(&mut world));
+        assert!(crate::command::redo_world(&mut world));
+        assert!(
+            !world.resource::<UndoStack>().is_dirty(),
+            "back on the saved state"
+        );
+        assert!(
+            crate::command::redo_world(&mut world),
+            "the other document's step"
+        );
+        assert_eq!(world.resource::<Counter>().value, 17);
+    }
+
+    /// A level-state entry is never pruned, even when the predicate matches it.
+    #[test]
+    fn prune_keeps_level_entries() {
+        let mut world = world();
+        step(&mut world, 2, true);
+        let mut stack = world.resource_mut::<UndoStack>();
+        assert_eq!(stack.prune(|_| true), 0);
+        assert_eq!(stack.undo_depth(), 1);
+    }
+
+    /// A prune with nothing to drop (the per-frame case) keeps both lists' buffers: no
+    /// allocation, no entry moved.
+    #[test]
+    fn prune_with_nothing_stale_keeps_the_lists_in_place() {
+        let mut world = world();
+        for amount in [1, 2, 4, 8, 16] {
+            step(&mut world, amount, false);
+        }
+        crate::command::undo_world(&mut world);
+        crate::command::undo_world(&mut world);
+        let mut stack = world.resource_mut::<UndoStack>();
+        let buffers = (stack.undo.as_ptr(), stack.redo.as_ptr());
+        let mut asked = 0;
+        assert_eq!(
+            stack.prune(|_| {
+                asked += 1;
+                false
+            }),
+            0
+        );
+        assert_eq!(asked, 5, "every file-only entry is asked once");
+        assert_eq!((stack.undo_depth(), stack.redo_depth()), (3, 2));
+        assert_eq!(
+            (stack.undo.as_ptr(), stack.redo.as_ptr()),
+            buffers,
+            "neither list was rebuilt"
+        );
+    }
 }
 
 #[cfg(test)]
 mod step_world_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use regia_core::math::Vec3;
     use regia_scene::prelude::Transform;
@@ -3567,6 +3904,262 @@ mod step_world_tests {
         assert!(
             toast.contains("Redid") && toast.contains(&entry),
             "toast `{toast}` names `{entry}`"
+        );
+    }
+
+    /// The shared state of a [`FallibleEdit`]: what ran, whether its step is applied, and
+    /// whether its preparations fail.
+    #[derive(Debug, Default)]
+    struct EditState {
+        label: String,
+        fails_revert: AtomicBool,
+        fails_apply: AtomicBool,
+        log: Mutex<Vec<&'static str>>,
+        applied: AtomicBool,
+    }
+
+    impl EditState {
+        fn new(label: &str) -> Arc<Self> {
+            Arc::new(Self {
+                label: label.to_owned(),
+                ..Self::default()
+            })
+        }
+
+        fn record(&self, what: &'static str) {
+            self.lines().push(what);
+        }
+
+        fn lines(&self) -> std::sync::MutexGuard<'_, Vec<&'static str>> {
+            self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn ran(&self) -> Vec<&'static str> {
+            self.lines().clone()
+        }
+    }
+
+    /// A command whose step can fail, like an edit that also replaces files: the preparation
+    /// fails while the shared state says so, and each phase records that it ran.
+    struct FallibleEdit(Arc<EditState>);
+
+    impl EditorCommand for FallibleEdit {
+        fn prepare_apply(&mut self, _: &mut World) -> Result<(), StepFailure> {
+            self.0.record("prepare_apply");
+            if self.0.fails_apply.load(Ordering::SeqCst) {
+                return Err(StepFailure::new(format!("{}: files missing", self.0.label)));
+            }
+            Ok(())
+        }
+
+        fn prepare_revert(&mut self, _: &mut World) -> Result<(), StepFailure> {
+            self.0.record("prepare_revert");
+            if self.0.fails_revert.load(Ordering::SeqCst) {
+                return Err(StepFailure::new(format!("{}: files missing", self.0.label)));
+            }
+            Ok(())
+        }
+
+        fn unprepare(&mut self) {
+            self.0.record("unprepare");
+        }
+
+        fn apply(&mut self, _: &mut World) {
+            self.0.record("apply");
+            self.0.applied.store(true, Ordering::SeqCst);
+        }
+
+        fn revert(&mut self, _: &mut World) {
+            self.0.record("revert");
+            self.0.applied.store(false, Ordering::SeqCst);
+        }
+
+        fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+            false
+        }
+
+        fn description(&self) -> String {
+            self.0.label.clone()
+        }
+    }
+
+    fn applied(state: &EditState) -> bool {
+        state.applied.load(Ordering::SeqCst)
+    }
+
+    /// A world whose stack holds the two commands, applied, as two sealed entries.
+    fn two_edits(first_fails_revert: bool) -> (World, Arc<EditState>, Arc<EditState>) {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let first = EditState::new("first");
+        let second = EditState::new("second");
+        first.fails_revert.store(first_fails_revert, Ordering::SeqCst);
+        for state in [&first, &second] {
+            let mut command = FallibleEdit(state.clone());
+            command.apply(&mut world);
+            let mut stack = world.resource_mut::<UndoStack>();
+            stack.push(Box::new(command));
+            stack.seal();
+        }
+        (world, first, second)
+    }
+
+    /// A step whose preparation fails changes nothing and keeps its entry; the same step runs
+    /// once the preparation can pass.
+    #[test]
+    fn a_step_whose_preparation_fails_changes_nothing_and_keeps_the_entry() {
+        let (mut world, _first, second) = two_edits(false);
+        second.fails_revert.store(true, Ordering::SeqCst);
+
+        let failed = step_world(&mut world, HistoryDirection::Undo);
+        assert_eq!(failed, HistoryOutcome::Failed("second: files missing".into()));
+        assert_eq!(failed.refusal(), Some("step_failed"));
+        assert_eq!(failed.failure(), Some("second: files missing"));
+        assert_eq!(
+            history_status(HistoryDirection::Undo, &failed, true),
+            "Undo failed: second: files missing"
+        );
+        assert_eq!(second.ran(), vec!["apply", "prepare_revert"], "nothing else ran");
+        assert!(applied(&second), "the entry stays applied");
+        let stack = world.resource::<UndoStack>();
+        assert_eq!((stack.undo_depth(), stack.redo_depth()), (2, 0));
+        assert_eq!(stack.next_undo().as_deref(), Some("second"));
+
+        second.fails_revert.store(false, Ordering::SeqCst);
+        let undone = step_world(&mut world, HistoryDirection::Undo);
+        assert_eq!(undone, HistoryOutcome::Stepped("second".into()));
+        assert_eq!(
+            second.ran(),
+            vec!["apply", "prepare_revert", "prepare_revert", "revert"]
+        );
+        assert!(!applied(&second));
+
+        second.fails_apply.store(true, Ordering::SeqCst);
+        let failed = step_world(&mut world, HistoryDirection::Redo);
+        assert_eq!(failed, HistoryOutcome::Failed("second: files missing".into()));
+        assert_eq!(
+            second.ran(),
+            vec![
+                "apply",
+                "prepare_revert",
+                "prepare_revert",
+                "revert",
+                "prepare_apply"
+            ]
+        );
+        let stack = world.resource::<UndoStack>();
+        assert_eq!((stack.undo_depth(), stack.redo_depth()), (1, 1));
+
+        second.fails_apply.store(false, Ordering::SeqCst);
+        assert_eq!(
+            step_world(&mut world, HistoryDirection::Redo),
+            HistoryOutcome::Stepped("second".into())
+        );
+        assert!(applied(&second));
+    }
+
+    /// The feedback step posts why a step could not run.
+    #[test]
+    fn the_feedback_step_posts_why_a_step_failed() {
+        let (mut world, _first, second) = two_edits(false);
+        second.fails_revert.store(true, Ordering::SeqCst);
+        let outcome = step_world_with_feedback(&mut world, HistoryDirection::Undo);
+        assert!(matches!(outcome, HistoryOutcome::Failed(_)));
+        let toast = world
+            .resource::<crate::notifications::Notifications>()
+            .latest(HISTORY_NOTICE_SOURCE)
+            .map(|n| n.text.clone())
+            .unwrap_or_default();
+        assert_eq!(toast, "Undo failed: second: files missing");
+    }
+
+    /// A group prepares every command before the first revert (or re-apply) and cancels what it
+    /// prepared when a later command cannot prepare: nothing is committed and the entry stays.
+    #[test]
+    fn a_group_prepares_every_command_before_the_first_commit_and_cancels_on_failure() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let first = EditState::new("first");
+        let second = EditState::new("second");
+        first.fails_revert.store(true, Ordering::SeqCst);
+        world
+            .resource_mut::<UndoStack>()
+            .transaction_begin("pair")
+            .expect("begin");
+        for state in [&first, &second] {
+            let mut command = FallibleEdit(state.clone());
+            command.apply(&mut world);
+            world.resource_mut::<UndoStack>().push(Box::new(command));
+        }
+        let mut stack = world.resource_mut::<UndoStack>();
+        assert!(stack.transaction_commit().expect("commit"));
+        let stack = world.resource::<UndoStack>();
+        assert_eq!(stack.undo_depth(), 1, "one entry");
+
+        // Undo: the second command prepares, the first cannot; the second is cancelled.
+        let failed = step_world(&mut world, HistoryDirection::Undo);
+        assert_eq!(failed, HistoryOutcome::Failed("first: files missing".into()));
+        assert_eq!(second.ran(), vec!["apply", "prepare_revert", "unprepare"]);
+        assert_eq!(first.ran(), vec!["apply", "prepare_revert"]);
+        assert!(applied(&first) && applied(&second), "nothing was reverted");
+        let stack = world.resource::<UndoStack>();
+        assert_eq!((stack.undo_depth(), stack.redo_depth()), (1, 0));
+
+        first.fails_revert.store(false, Ordering::SeqCst);
+        assert_eq!(
+            step_world(&mut world, HistoryDirection::Undo),
+            HistoryOutcome::Stepped("pair".into())
+        );
+        assert_eq!(
+            second.ran(),
+            vec!["apply", "prepare_revert", "unprepare", "prepare_revert", "revert"]
+        );
+        assert_eq!(
+            first.ran(),
+            vec!["apply", "prepare_revert", "prepare_revert", "revert"]
+        );
+        assert!(!applied(&first) && !applied(&second));
+
+        // Redo prepares in apply order: the first prepares, the second cannot, the first is
+        // cancelled.
+        second.fails_apply.store(true, Ordering::SeqCst);
+        assert_eq!(
+            step_world(&mut world, HistoryDirection::Redo),
+            HistoryOutcome::Failed("second: files missing".into())
+        );
+        assert_eq!(
+            first.ran(),
+            vec![
+                "apply",
+                "prepare_revert",
+                "prepare_revert",
+                "revert",
+                "prepare_apply",
+                "unprepare"
+            ]
+        );
+        assert!(!applied(&first));
+    }
+
+    /// A history jump stops at the entry whose step cannot run and stays on that boundary.
+    #[test]
+    fn a_jump_stops_at_an_entry_whose_step_cannot_run() {
+        let (mut world, first, second) = two_edits(true);
+        assert_eq!(jump_world(&mut world, 0), Err(HistoryError::StepFailed));
+        let stack = world.resource::<UndoStack>();
+        assert_eq!(
+            (stack.undo_depth(), stack.redo_depth()),
+            (1, 1),
+            "the step before the failing entry stays done"
+        );
+        assert_eq!(second.ran(), vec!["apply", "prepare_revert", "revert"]);
+        assert_eq!(first.ran(), vec!["apply", "prepare_revert"]);
+        assert_eq!(
+            crate::undo_agent::history_error(HistoryError::StepFailed)
+                .data
+                .as_ref()
+                .and_then(|data| data["reason"].as_str()),
+            Some("history_step_failed")
         );
     }
 }

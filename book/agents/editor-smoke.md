@@ -3,8 +3,11 @@
 ADR-7865, amended by ADR-7955. Code: `xtask/src/editor_smoke/`.
 
 One command launches the real editor on a throwaway copy of a sample project and drives every panel, menu item,
-palette command and registered UI action it has through the agent protocol, then reports what broke. It is a test
-tool: it changes no editor behavior, and it writes nothing outside its run folder.
+palette command and registered UI action it has through the agent protocol, then reports what broke. Before launching
+the editor, it upgrades the throwaway copy in place through `regia upgrade-project` when the sample's engine pin or
+content formats lag the running engine (leaving the committed sample untouched) and verifies that `inspect_project`
+reports it ready to open (ADR-11497, ADR-15920). It is a test tool: it changes no editor behavior, and it writes
+nothing outside its run folder.
 
 ```text
 cargo build -p regia_editor --bin regia-editor

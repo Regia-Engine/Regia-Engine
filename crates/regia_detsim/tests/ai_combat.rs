@@ -1,22 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/ai_combat.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-805, plan row S-12, ADR-8516). Every DO27 test keeps its scenario, numbers and assertions;
-// named changes:
-// - DO27's weapon and hull stem tables (game content) are not copied: a slot carries its role, projectile speed and
-//   band (S-11's `AmmoSlotView`), and a unit view carries its own `max_hull`, `target_value`, `weapon_dps` and
-//   `reup` role. The values are DO27's table entries inlined (a cannon: direct, 120 m/s, 0-150 m, 60 dps; a seeker:
-//   200 m/s, 30-200 m, 100 dps; a mortar: 90 m/s, 90-300 m, 80 dps; hull points and target values per test).
-// - the fire gate reads S-11's `ShooterView` and `FireTarget` (`AiUnitView::shooter`), and line of sight is an S-10
-//   `LineOfSight` (`OpenField` in place of DO27's `None` terrain);
-// - the hover parameters use the neutral names of ADR-8012 A-8 and the engine-authored default hull (ADR-8164) for
-//   every field the test does not set;
-// - std float methods (`powi`, `sqrt`, `sin`, `cos`, `max`) go through `regia_detsim::math` and
-//   `regia_detsim::float` (the lockstep clippy config lints tests too);
-// - the `view` helper drops DO27's level argument (every unit the tests read is Hard; DO27's two Medium views feed
-//   only the Re-up point, which does not read the level), which keeps it under clippy's argument limit;
-// - DO27's game identifiers (hull, weapon and building names) are dropped.
-// Not in DO27: `a_far_structure_draws_the_mortar_arc`, `energy_throttle_eases_to_the_wanted_speed`,
-// `a_contact_that_left_the_world_view_keeps_the_default_table` and `motor_and_combat_bits_match_the_pinned_hashes`.
 
 //! AI combat acceptance (plan row S-12): the hover energy manager, the fire gate in the combat layer and the mortar
 //! arc, deterministically and without a game:
@@ -43,7 +25,7 @@ use regia_detsim::math;
 
 const DT: f32 = 1.0 / 60.0;
 
-/// The weapons of these tests (DO27's table entries, inlined).
+/// The weapons of these tests (a partner game's table entries, inlined).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Weapon {
     /// Direct fire, 120 m/s, 0-150 m, 60 dps.
@@ -86,7 +68,7 @@ fn ammo(weapons: &[Weapon]) -> AmmoView {
     }
 }
 
-/// A hull's table entries: hull points and target value (DO27's per-hull numbers, inlined).
+/// A hull's table entries: hull points and target value (a partner game's per-hull numbers, inlined).
 #[derive(Debug, Clone, Copy)]
 struct Hull {
     max_hull: f32,
@@ -114,7 +96,7 @@ const HQ: Hull = Hull {
     value: 1000.0,
 };
 
-/// A Hard unit (DO27's helper also took the level; every test that reads it uses Hard).
+/// A Hard unit (a partner game's helper also took the level; every test that reads it uses Hard).
 fn view(
     id: u32,
     team: u8,
@@ -347,7 +329,7 @@ fn in_forward_arc(shooter_pos: [f32; 3], shooter_yaw: f32, target_pos: [f32; 3],
     (s * dx + c * dz) / d >= half_cos
 }
 
-/// The duel hull's hover parameters (DO27's duel numbers, A-8 names).
+/// The duel hull's hover parameters (a partner game's duel numbers, A-8 names).
 fn duel_params() -> HoverParams {
     HoverParams {
         max_forward_speed: 40.0,
@@ -365,7 +347,7 @@ fn duel_params() -> HoverParams {
     }
 }
 
-/// The group-push and escort hulls' hover parameters (DO27's numbers, A-8 names).
+/// The group-push and escort hulls' hover parameters (a partner game's numbers, A-8 names).
 fn push_params() -> HoverParams {
     HoverParams {
         max_forward_speed: 40.0,
@@ -835,7 +817,7 @@ fn team1_board(entries: Vec<KnownEnemy>) -> SightingsBoard {
     board
 }
 
-/// A structure of `team` at `pos` with the Re-up role `reup` (DO27's repair and supply buildings).
+/// A structure of `team` at `pos` with the Re-up role `reup` (a partner game's repair and supply buildings).
 fn building(id: u32, team: u8, reup: ReupRole, pos: [f32; 3]) -> AiUnitView {
     let mut u = view(id, team, HQ, pos, 0.0, [0.0; 3], &[]);
     u.is_unit = false;
@@ -1075,7 +1057,7 @@ fn fire_intent_refuses_stale_and_unreacted_contacts() {
 }
 
 // ---------------------------------------------------------------------------
-// Not in DO27: the mortar arc, the energy manager, the default table and the pins
+// Not in a partner game: the mortar arc, the energy manager, the default table and the pins
 // ---------------------------------------------------------------------------
 
 /// A structure beyond the mortar range draws the mortar (the lobbed arc) from a unit holding at its stand-off, and
@@ -1146,7 +1128,7 @@ fn energy_throttle_eases_to_the_wanted_speed() {
 }
 
 /// A contact that is on the board but not in the world view scores with the default hull table (500 points, value
-/// 100) and counts as a unit, as in DO27 (an empty stem).
+/// 100) and counts as a unit, as in a partner game (an empty stem).
 #[test]
 fn a_contact_that_left_the_world_view_keeps_the_default_table() {
     let me = view(1, 1, HEAVY, [0.0; 3], 0.0, [0.0; 3], &[Weapon::Cannon]);

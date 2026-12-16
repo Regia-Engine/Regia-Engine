@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Configurable shipping-package hygiene (ADR-8062).
 //!
-//! Original Rust from the C-09 requirements review of the three approved DO27 packaging
-//! tools at d6ed37677 (regia-absorb-1); no upstream implementation or game terms copied.
 //! Files are scanned as bytes before packaging, with decoded `.fpak` entries also checked.
 //! Findings never contain matched text or the configured patterns. Run against an immutable
 //! staging tree: this is a packaging gate, not a sandbox for concurrently hostile writers.

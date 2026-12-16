@@ -438,7 +438,7 @@ fn boot_warm_job_builds_the_ui_pipeline_off_the_main_thread() {
 }
 
 /// The first-launch quality probe restores GPU timing to "off" when it ends, which can be while
-/// the overlay is visible (DO27 ships Compact): the overlay takes the timestamps back on its next
+/// the overlay is visible (a partner game ships Compact): the overlay takes the timestamps back on its next
 /// update instead of showing a blank GPU column until it is toggled.
 #[test]
 fn visible_overlay_takes_gpu_timing_back_when_someone_turns_it_off() {

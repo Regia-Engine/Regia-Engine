@@ -195,6 +195,7 @@ fn a_negative_lod_rate_does_not_freeze_the_animator_after_it_is_fixed() {
             time: 0.05 + 0.1 * i as f32,
             name: "tick".into(),
             payload: None,
+            duration: None,
         })
         .collect();
     let mut animator = Animator::single(clip, true);
@@ -248,6 +249,7 @@ fn a_synced_blend_space_without_a_shared_clock_fires_only_the_dominant_samples_n
         time: 0.02,
         name: "walk_step".into(),
         payload: None,
+        duration: None,
     });
     clips.insert(walk);
     let graph = AnimGraph {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 ask 4: the GPU irradiance probes see terrain holes (ADR-247).
+//! partner ask 4: the GPU irradiance probes see terrain holes (ADR-247).
 //!
 //! A 30 m mouth is cut through flat ground and the camera stands 1.5 m below the surface inside
 //! it. Without the cut every probe under the surface is buried: its rays start under the

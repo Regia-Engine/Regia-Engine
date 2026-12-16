@@ -84,12 +84,13 @@ pub fn create_shape_at(world: &mut World, kind: &str, at: Option<Vec3>) -> Resul
     world
         .get_resource_or_insert_with::<Selection>(Selection::default)
         .select(entity, SelectMode::Replace);
+    crate::create_picks::record_placed(world, crate::create_picks::Placed::Kind(kind.to_string()));
     Ok(entity)
 }
 
 /// The Create menu's actor entries, in menu order. Each action's id is `create.<kind>`, the
 /// `kind` of `editor.create_entity` ([`actor_kind`]).
-pub const ACTOR_ENTRIES: [&EditorAction; 17] = [
+pub const ACTOR_ENTRIES: [&EditorAction; 20] = [
     &crate::agent_parity::CREATE_PLAYER_START,
     &crate::agent_parity::CREATE_TRIGGER_VOLUME,
     &crate::agent_parity::CREATE_POINT_LIGHT,
@@ -107,6 +108,9 @@ pub const ACTOR_ENTRIES: [&EditorAction; 17] = [
     &crate::agent_parity::CREATE_SMART_OBJECT,
     &crate::agent_parity::CREATE_WATER_PLANE,
     &crate::agent_parity::CREATE_FOG_VOLUME,
+    &crate::agent_parity::CREATE_RIVER,
+    &crate::agent_parity::CREATE_LAKE,
+    &crate::agent_parity::CREATE_OCEAN_EDGE,
 ];
 
 /// The `editor.create_entity` kind of an actor entry (`create.player_start` → `player_start`).
@@ -233,16 +237,14 @@ fn outermost_instance(world: &World, entity: Entity) -> Option<Entity> {
 }
 
 /// Gives the reflection captures a freshly instanced prefab brought (`root`'s subtree) ids no
-/// other capture uses (ADR-7716, closing the known issue of ADR-7699). Every instance of a prefab
-/// whose template holds a capture starts with the template's id, so two instances would share
-/// one and the bake would refuse with `capture_duplicate_id`. A capture keeps its id when no
-/// capture outside the instance (and no earlier one in it) uses it; any other takes the next free
-/// id, one past the largest in use. The new id is set on the live capture and recorded as an
-/// override (`.id` on the template's entity) on the instance, so it saves with the level and a
-/// reload, an undo and a redo give the same id. Returns the `(old, new)` ids changed.
-///
-/// A capture inside a prefab nested twice in one template shares its local id with its twin:
-/// their overrides cannot be told apart, so both keep the shared id (the bake still names it).
+/// other capture uses (ADR-7716). Every instance of a prefab whose template (or nested templates)
+/// holds a capture starts with the template's id, so two instances or two nested copies would
+/// share one and the bake would refuse with `capture_duplicate_id`. A capture keeps its id when
+/// no capture outside the instance (and no earlier one in it) uses it; any other takes the next
+/// free id, one past the largest in use. The new id is set on the live capture and recorded as an
+/// `.id` override on the outermost instance (with a `via` path when the same prefab is nested
+/// more than once), so it saves with the level and a reload, an undo and a redo give the same id.
+/// Returns the `(old, new)` ids changed.
 pub fn renumber_instance_captures(world: &mut World, root: Entity) -> Vec<(u64, u64)> {
     use regia_ecs::reflect::TypePath as _;
     let members = subtree_of(world, root);
@@ -264,19 +266,10 @@ pub fn renumber_instance_captures(world: &mut World, root: Entity) -> Vec<(u64, 
         if used.insert(id) {
             continue;
         }
-        // A twin (the same local id twice: a prefab nested twice) shares its override.
-        let twins = members
-            .iter()
-            .filter(|other| {
-                world.get::<regia_render::LocalCapture>(**other).is_some()
-                    && world
-                        .get::<regia_scene::prefab::PrefabLink>(**other)
-                        .is_some_and(|l| l.local_id == link.local_id)
-            })
-            .count();
-        let Some(instance_root) = outermost_instance(world, member).filter(|_| twins == 1) else {
+        let Some(instance_root) = outermost_instance(world, member) else {
             continue;
         };
+        let via = crate::inspector::multi::via_if_ambiguous(world, instance_root, member, link.local_id);
         while used.contains(&next) {
             next = next.saturating_add(1);
         }
@@ -288,7 +281,10 @@ pub fn renumber_instance_captures(world: &mut World, root: Entity) -> Vec<(u64, 
         if let Some(mut instance) = world.get_mut::<regia_scene::prefab::PrefabInstance>(instance_root) {
             let key = regia_render::LocalCapture::type_path();
             if let Some(existing) = instance.overrides.iter_mut().find(|entry| {
-                entry.target == link.local_id && capture_key(&entry.component, key) && is_id_path(&entry.path)
+                entry.target == link.local_id
+                    && capture_key(&entry.component, key)
+                    && is_id_path(&entry.path)
+                    && entry.via == via
             }) {
                 existing.value = new.to_string();
             } else {
@@ -297,7 +293,7 @@ pub fn renumber_instance_captures(world: &mut World, root: Entity) -> Vec<(u64, 
                     component: key.to_string(),
                     path: CAPTURE_ID_PATH.to_string(),
                     value: new.to_string(),
-                    via: Vec::new(),
+                    via,
                 });
             }
         }
@@ -311,6 +307,12 @@ pub fn renumber_instance_captures(world: &mut World, root: Entity) -> Vec<(u64, 
 fn capture_key(record_key: &str, key: &str) -> bool {
     record_key == key || regia_core::brand::current_type_path(record_key) == key
 }
+
+/// Template records one collection of a copied instance's captures reads (`Renumber::instance`).
+/// Nested templates can fan out (one that nests the next twice doubles per level), so a chain
+/// of them can hold more records than any authored prefab; a copy of such a prefab may keep a
+/// duplicate capture id, which the bake refuses by name.
+const MAX_TEMPLATE_RECORDS: usize = 65_536;
 
 /// The state of one [`fresh_capture_ids`] pass.
 struct Renumber<'r> {
@@ -347,62 +349,172 @@ impl Renumber<'_> {
         }
     }
 
-    /// The captures a copied instance's template holds (and the ones its overrides set): the id
-    /// each ends up with is the override's, else the template's. One that collides takes a new
-    /// id, written as an `.id` override on the instance record (ADR-7716).
-    fn instance(&mut self, instance: &mut regia_scene::prelude::PrefabInstanceData) {
-        use regia_ecs::reflect::FromReflect as _;
-        use regia_scene::prefab::BakedValue;
-        // (local id, the id the template gives it) of every capture the template holds. A variant
-        // resolves to its base template, and its steps' `.id` overrides (base-most first) set the
-        // id its instances start with (KI-ED-035: before, a copied variant instance looked up the
-        // variant as a template, found none, and renumbered only the ids its own overrides set).
-        let mut targets: Vec<(Guid, Option<u64>)> = Vec::new();
-        if let Some(resolved) = self
-            .library
-            .and_then(|library| library.resolve(instance.prefab.0).ok())
-        {
-            let template = &resolved.template;
-            for entity in &template.entities {
-                for (component, baked) in &entity.components {
-                    if !capture_key(component, self.key) {
-                        continue;
-                    }
-                    let id = match baked {
-                        BakedValue::Reflected(value) => {
-                            regia_render::LocalCapture::from_reflect(value.as_partial_reflect()).map(|c| c.id)
-                        }
-                        BakedValue::Raw(..) => None,
-                    };
-                    targets.push((entity.local_id, id));
+    /// Whether `wanted` appears as an ordered subsequence of `path` (outermost first; empty
+    /// `wanted` matches every path, matching `regia_scene::prefab::reached_via`).
+    fn via_subsequence(path: &[regia_core::id::Guid], wanted: &[regia_core::id::Guid]) -> bool {
+        if wanted.is_empty() {
+            return true;
+        }
+        let mut cursor = wanted.iter().peekable();
+        for id in path {
+            if cursor.peek() == Some(&id) {
+                cursor.next();
+                if cursor.peek().is_none() {
+                    return true;
                 }
             }
-            for step in &resolved.chain {
-                for entry in &step.edits.overrides {
+        }
+        false
+    }
+
+    /// Recursively collects every `(local_id, full_via, template_id)` capture in `asset`'s
+    /// template, its nested prefabs and its variant chain steps. The walk follows the loader: it
+    /// descends to the scene nesting limit, as deep as an instance can be instantiated, and
+    /// reads at most [`MAX_TEMPLATE_RECORDS`] template records, since nested templates can fan
+    /// out (one that nests the next twice doubles per level). Past either bound it stops and
+    /// logs: a capture it did not reach keeps its id, and the bake's `capture_duplicate_id`
+    /// names it.
+    fn collect_template_captures(
+        &self,
+        library: &regia_scene::prefab::PrefabLibrary,
+        asset: regia_core::id::Guid,
+        prefix_via: &[regia_core::id::Guid],
+        depth: usize,
+        budget: &mut usize,
+        out: &mut Vec<(regia_core::id::Guid, Vec<regia_core::id::Guid>, Option<u64>)>,
+    ) {
+        use regia_ecs::reflect::FromReflect as _;
+        use regia_scene::prefab::BakedValue;
+        if depth > regia_scene::prefab::MAX_NESTING_DEPTH as usize {
+            return;
+        }
+        let Ok(resolved) = library.resolve(asset) else {
+            return;
+        };
+        let Some(left) = budget.checked_sub(resolved.template.entities.len()) else {
+            if *budget > 0 {
+                tracing::warn!(
+                    target: "regia_editor",
+                    "prefab {asset}: its nested templates hold more than {MAX_TEMPLATE_RECORDS} records; \
+                     captures past that keep their id on a copy"
+                );
+            }
+            *budget = 0;
+            return;
+        };
+        *budget = left;
+        let start = out.len();
+        for entity in &resolved.template.entities {
+            for (component, baked) in &entity.components {
+                if !capture_key(component, self.key) {
+                    continue;
+                }
+                let id = match baked {
+                    BakedValue::Reflected(value) => {
+                        regia_render::LocalCapture::from_reflect(value.as_partial_reflect()).map(|c| c.id)
+                    }
+                    BakedValue::Raw(..) => None,
+                };
+                out.push((entity.local_id, prefix_via.to_vec(), id));
+            }
+            if let Some(nested) = &entity.nested {
+                let nested_start = out.len();
+                let mut child_via = prefix_via.to_vec();
+                child_via.push(entity.local_id);
+                self.collect_template_captures(
+                    library,
+                    nested.instance.prefab.0,
+                    &child_via,
+                    depth + 1,
+                    budget,
+                    out,
+                );
+                for entry in &nested.instance.overrides {
                     if !(capture_key(&entry.component, self.key) && is_id_path(&entry.path)) {
                         continue;
                     }
                     let id = entry.value.get_ron().trim().parse::<u64>().ok();
-                    match targets.iter_mut().find(|(local, _)| *local == entry.target) {
-                        Some(target) => target.1 = id.or(target.1),
-                        None => targets.push((entry.target, id)),
+                    for (local, full_via, slot) in &mut out[nested_start..] {
+                        if *local == entry.target
+                            && Self::via_subsequence(&full_via[child_via.len()..], &entry.via)
+                        {
+                            *slot = id.or(*slot);
+                        }
                     }
                 }
             }
         }
+        for step in &resolved.chain {
+            for entry in &step.edits.overrides {
+                if !(capture_key(&entry.component, self.key) && is_id_path(&entry.path)) {
+                    continue;
+                }
+                let id = entry.value.get_ron().trim().parse::<u64>().ok();
+                let mut matched = false;
+                for (local, full_via, slot) in &mut out[start..] {
+                    if *local == entry.target
+                        && Self::via_subsequence(&full_via[prefix_via.len()..], &entry.via)
+                    {
+                        *slot = id.or(*slot);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    let mut via = prefix_via.to_vec();
+                    via.extend(entry.via.iter().copied());
+                    out.push((entry.target, via, id));
+                }
+            }
+        }
+    }
+
+    /// The captures a copied instance's template (and nested templates) holds, plus the ones its
+    /// overrides set: the id each ends up with is the override's, else the template's. One that
+    /// collides takes a new id, written as an `.id` override on the instance record (with `via`
+    /// when a prefab is nested more than once; ADR-7716).
+    fn instance(&mut self, instance: &mut regia_scene::prelude::PrefabInstanceData) {
+        let mut targets: Vec<(regia_core::id::Guid, Vec<regia_core::id::Guid>, Option<u64>)> = Vec::new();
+        if let Some(library) = self.library {
+            let mut budget = MAX_TEMPLATE_RECORDS;
+            self.collect_template_captures(library, instance.prefab.0, &[], 0, &mut budget, &mut targets);
+        }
         for entry in &instance.overrides {
             if capture_key(&entry.component, self.key)
                 && is_id_path(&entry.path)
-                && !targets.iter().any(|(local, _)| *local == entry.target)
+                && !targets.iter().any(|(local, full_via, _)| {
+                    *local == entry.target && Self::via_subsequence(full_via, &entry.via)
+                })
             {
-                targets.push((entry.target, None));
+                targets.push((entry.target, entry.via.clone(), None));
             }
         }
-        for (local, template_id) in targets {
-            let at = instance.overrides.iter().position(|entry| {
-                entry.target == local && capture_key(&entry.component, self.key) && is_id_path(&entry.path)
+        let mut counts: std::collections::BTreeMap<regia_core::id::Guid, usize> =
+            std::collections::BTreeMap::new();
+        for (local, _, _) in &targets {
+            *counts.entry(*local).or_insert(0) += 1;
+        }
+        for (local, full_via, template_id) in targets {
+            let emit_via = if counts.get(&local).copied().unwrap_or(0) > 1 {
+                full_via.clone()
+            } else {
+                Vec::new()
+            };
+            let exact = instance.overrides.iter().position(|entry| {
+                entry.target == local
+                    && capture_key(&entry.component, self.key)
+                    && is_id_path(&entry.path)
+                    && entry.via == emit_via
             });
-            let set = at.and_then(|at| instance.overrides[at].value.get_ron().trim().parse::<u64>().ok());
+            let set = exact
+                .or_else(|| {
+                    instance.overrides.iter().position(|entry| {
+                        entry.target == local
+                            && capture_key(&entry.component, self.key)
+                            && is_id_path(&entry.path)
+                            && Self::via_subsequence(&full_via, &entry.via)
+                    })
+                })
+                .and_then(|at| instance.overrides[at].value.get_ron().trim().parse::<u64>().ok());
             let Some(id) = set.or(template_id) else {
                 continue;
             };
@@ -419,14 +531,14 @@ impl Renumber<'_> {
             else {
                 continue;
             };
-            match at {
+            match exact {
                 Some(at) => instance.overrides[at].value = value,
                 None => instance.overrides.push(regia_scene::prelude::PrefabOverride {
                     target: local,
                     component: self.key.to_string(),
                     path: CAPTURE_ID_PATH.to_string(),
                     value,
-                    via: Vec::new(),
+                    via: emit_via,
                 }),
             }
             self.used.insert(new);
@@ -581,6 +693,14 @@ fn actor_component(
             registry.register::<regia_render::FogVolumeComponent>();
             Box::new(regia_render::FogVolumeComponent::default())
         }
+        "river" | "lake" | "ocean_edge" => {
+            registry.register::<regia_scene::spline::Spline>();
+            registry.register::<regia_scene::spline::SplinePoint>();
+            let water = crate::water_spline::WaterKind::parse(kind)
+                .ok_or_else(|| format!("unknown actor kind `{kind}`"))?;
+            // The water body follows from the spline (`water_spline::refresh` after the spawn).
+            Box::new(crate::water_spline::new_water_spline(water))
+        }
         other => return Err(format!("unknown actor kind `{other}`")),
     };
     // A spot light points down its local -Z: aim a new one (and a rect light, which emits toward
@@ -596,8 +716,12 @@ fn actor_component(
 /// Spawns a default `kind` actor (one of [`ACTOR_ENTRIES`]: `player_start`, `trigger_volume`,
 /// `point_light`, `spot_light`, `directional_light`, `camera`, `reflection_capture`,
 /// `audio_emitter`, `rect_light`, `tube_light`, `decal`, `post_process_volume`, `spline`,
-/// `nav_link`, `smart_object`, `water_plane` or `fog_volume`) at `at` (default: the editor camera's target), pushes the undo
+/// `nav_link`, `smart_object`, `water_plane`, `fog_volume`, `river`, `lake` or `ocean_edge`) at `at` (default: the editor camera's target), pushes the undo
 /// entry and selects the new entity. The point is stored the same way as [`create_shape_at`].
+///
+/// A point light and a spot light also carry `regia_render::LightLayers` at every layer, on that
+/// same undo step, so the Inspector can draw the render-layer grid. A directional light does not:
+/// extraction records a layer mask for point and spot lights only.
 ///
 /// # Errors
 /// An unknown kind, or a reflection failure building the spawn command.
@@ -609,7 +733,7 @@ pub fn create_actor(world: &mut World, kind: &str, at: Option<Vec3>) -> Result<E
     let translation = viewport_file_translation(world, at);
     let (component, rotation) = actor_component(world, kind, translation)?;
     let guid = Guid::new_random();
-    let command = SpawnEntities::new_entity(
+    let mut command = SpawnEntities::new_entity(
         world,
         guid,
         action.label,
@@ -621,11 +745,28 @@ pub fn create_actor(world: &mut World, kind: &str, at: Option<Vec3>) -> Result<E
     )
     .and_then(|command| command.with_component(world, component.as_ref()))
     .map_err(|e| e.to_string())?;
-    spawn_and_select(world, command, guid, kind)
+    // The default mask is every layer, matching a light that has no component. Putting it on the
+    // spawn command keeps the light and its mask one undo step.
+    if matches!(kind, "point_light" | "spot_light") {
+        world
+            .resource::<AppTypeRegistry>()
+            .write()
+            .register::<regia_render::LightLayers>();
+        command = command
+            .with_component(world, &regia_render::LightLayers::default())
+            .map_err(|e| e.to_string())?;
+    }
+    let entity = spawn_and_select(world, command, guid, kind)?;
+    crate::create_picks::record_placed(world, crate::create_picks::Placed::Kind(kind.to_string()));
+    if crate::water_spline::WaterKind::parse(kind).is_some() {
+        // Derive the water body now so the new river, lake or ocean edge shows at once.
+        crate::water_spline::refresh(world);
+    }
+    Ok(entity)
 }
 
 /// A viewport point as the translation [`create_shape_at`] and [`create_actor`] store.
-fn viewport_file_translation(world: &World, at: Option<Vec3>) -> Vec3 {
+pub(crate) fn viewport_file_translation(world: &World, at: Option<Vec3>) -> Vec3 {
     let point = at.unwrap_or_else(|| {
         world
             .get_resource::<EditorCamera>()
@@ -680,7 +821,8 @@ pub fn create_kind(world: &mut World, kind: &str, at: Option<Vec3>) -> Result<En
 /// The Create ▸ Shape submenu (one button per kind) and the actor entries. Returns a toast
 /// message when one was used.
 pub fn shape_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
-    let mut toast = None;
+    // Recently placed and Favorites first (ADR-13268).
+    let mut toast = crate::create_picks::create_menu_sections(ui, world);
     crate::agent_parity::menu(ui, crate::agent_parity::CREATE_SHAPE.label, |ui| {
         for kind in PrimitiveShape::KINDS {
             // The feature profile may hide a kind (ADR-7753).
@@ -773,13 +915,13 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
         MethodSchema {
             name: "editor.create_entity",
             tool: "create_entity",
-            description: "Create one entry of the Create menu, as the menu does: an actor (player_start, trigger_volume = a 2 m sensor box collider, point_light, spot_light aimed down, directional_light, camera, reflection_capture = a LocalCapture with an unused id and a 4 m box, audio_emitter, rect_light aimed down, tube_light, decal = a StaticDecal of the built-in scorch prefab, post_process_volume = a default PostVolume, spline = two points 4 m apart, nav_link = a default NavLinkAnchor, smart_object = a SmartObject with no definition, water_plane = a still 10 x 10 m WaterBody plane centered on the point, fog_volume = a 4 m FogVolumeComponent box of density 0.05; each carries its runtime component's default) or a primitive shape (cuboid, sphere, ...), named after the entry, at the viewport's focus point (or `translation`), selected, one undo step. An unknown kind is refused with data.reason create_unknown_kind.",
+            description: "Create one entry of the Create menu, as the menu does: an actor (player_start, trigger_volume = a 2 m sensor box collider, point_light and spot_light (LightLayers at every layer, a spot light aimed down), directional_light, camera, reflection_capture = a LocalCapture with an unused id and a 4 m box, audio_emitter, rect_light aimed down, tube_light, decal = a StaticDecal of the built-in scorch prefab, post_process_volume = a default PostVolume, spline = two points 4 m apart, nav_link = a default NavLinkAnchor, smart_object = a SmartObject with no definition, water_plane = a still 10 x 10 m WaterBody plane centered on the point, fog_volume = a 4 m FogVolumeComponent box of density 0.05, river = a three-point water spline 20 m long, 4 m wide and 1.5 m deep flowing at 1 m/s, lake = a closed four-point water spline of 10 m radius and 2 m deep, ocean_edge = a two-point shore line with the sea on its right (water splines: see editor.water_spline); each carries its runtime component's default) or a primitive shape (cuboid, sphere, ...), named after the entry, at the viewport's focus point (or `translation`), selected, one undo step. An unknown kind is refused with data.reason create_unknown_kind.",
             params: &[
                 ParamSchema {
                     name: "kind",
                     kind: "string",
                     required: true,
-                    description: "player_start, trigger_volume, point_light, spot_light, directional_light, camera, reflection_capture, audio_emitter, rect_light, tube_light, decal, post_process_volume, spline, nav_link, smart_object, water_plane, fog_volume, or a shape kind (cuboid, sphere, capsule, cylinder, cone, conical_frustum, plane, torus, tetrahedron, ramp, prism).",
+                    description: "player_start, trigger_volume, point_light, spot_light, directional_light, camera, reflection_capture, audio_emitter, rect_light, tube_light, decal, post_process_volume, spline, nav_link, smart_object, water_plane, fog_volume, river, lake, ocean_edge, or a shape kind (cuboid, sphere, capsule, cylinder, cone, conical_frustum, plane, torus, tetrahedron, ramp, prism).",
                 },
                 ParamSchema {
                     name: "translation",
@@ -1160,12 +1302,12 @@ mod tests {
         );
     }
 
-    /// The seven entries that exist since ADR-7468/7592, the eight of ADR-7741 and the two of
-    /// ADR-12507 each have one registry action `create.<kind>` that routes to
-    /// `editor.create_entity`.
+    /// The seven entries that exist since ADR-7468/7592, the eight of ADR-7741, the two of
+    /// ADR-12507 and the three water splines of ADR-14915 each have one registry action
+    /// `create.<kind>` that routes to `editor.create_entity`.
     #[test]
     fn every_actor_entry_is_a_registered_create_action() {
-        assert_eq!(ACTOR_ENTRIES.len(), 17);
+        assert_eq!(ACTOR_ENTRIES.len(), 20);
         for action in ACTOR_ENTRIES {
             assert_eq!(action.panel, "shell.create", "{}", action.id);
             assert!(create_kinds().contains(&actor_kind(action)));

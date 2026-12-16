@@ -125,8 +125,8 @@ fn spawn_doc(app: &mut App) {
 fn the_document_parses_and_writes_back_with_its_variants() {
     let file = parse_ui_ron(DOC, "menu.ui.ron", &UiMigrators::default()).unwrap();
     assert_eq!(
-        file.version, 12,
-        "variants fold into v11 (ADR-7827, ADR-7858); a v11 file loads as v12 (ADR-10499)"
+        file.version, 13,
+        "variants fold into v11 (ADR-7827, ADR-7858); a v11 file loads as v13 (ADR-10499, ADR-14598)"
     );
     assert_eq!(file.variants.len(), 2);
     let phone = &file.variants[0];

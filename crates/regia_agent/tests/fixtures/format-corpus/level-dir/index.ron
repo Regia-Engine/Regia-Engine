@@ -5,7 +5,13 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v1 baseline: guid-only entity file naming (entity_naming defaults to Guid)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v2: readable per-entity naming policy (entity_naming: Readable)",
         ),
     ],
 )

@@ -4,7 +4,8 @@
 //! migrates with it off. v3 (ADR-10569) adds `support_box` and `sites` to the glTF importer's
 //! glTF importer's `fracture` block; a v2 file migrates without them (a v2 importer ignored both).
 //! v4 (ADR-13933, ADR-13956) adds `lossless_clip_names`; a v3 file migrates without that key (a
-//! v3 importer ignored it).
+//! v3 importer ignored it). The same unreleased v4 adds `BvhRetarget.setup`, a project path
+//! to a `.retarget.ron` file (ADR-14068); it needs no additional settings transformation.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use crate::id::AssetId;
 /// Current `.meta` format version (v1 frozen at M4; v2 adds the `lossless_clips` importer
 /// setting, ADR-7819; v3 stores fracture bias, clustering, `support_box` and `sites` inside
 /// `settings`, ADR-10405, ADR-10569; v4 adds the per-clip `lossless_clip_names` list,
-/// ADR-13933, ADR-13956).
+/// ADR-13933, ADR-13956, and the BVH retarget setup path, ADR-14068).
 pub const META_FORMAT_VERSION: u32 = 4;
 
 /// The importer settings key (`.meta` v2, ADR-7819) that keeps every animation clip a source
@@ -51,6 +52,12 @@ pub const FRACTURE_SETTINGS_KEY: &str = "fracture";
 /// `support_box` and `sites`, so the step keeps the cook the file had. The ADR-10405 keys stay
 /// (that step left `settings` as they were).
 pub const META_V3_DROPPED_FRACTURE_KEYS: &[&str] = &["support_box", "sites"];
+
+/// The importer settings key `.meta` v4 adds inside a BVH `retarget` value: the project path of a
+/// `.retarget.ron` setup file (`BvhRetarget.setup`, ADR-14068). Hashed into
+/// [`meta_schema_fingerprint`]. The sidecar struct is unchanged; the key lives in the opaque
+/// settings RON.
+pub const META_V4_RETARGET_KEYS: &[&str] = &["setup"];
 
 /// Whether `settings` (a `.meta` `settings` string, or the effective settings with the project's
 /// import rules merged in) keeps the source's animation clips lossless at cook (ADR-7819): the
@@ -456,11 +463,16 @@ pub fn meta_schema_fingerprint() -> String {
             .iter()
             .chain(META_V3_FRACTURE_KEYS)
             .chain(std::iter::once(&LOSSLESS_CLIP_NAMES_KEY))
+            .chain(META_V4_RETARGET_KEYS)
             .map(|key| (*key).to_string())
             .collect(),
         META_V3_FRACTURE_KEYS
             .iter()
             .map(|key| format!("{FRACTURE_SETTINGS_KEY}.{key}"))
+            .collect(),
+        META_V4_RETARGET_KEYS
+            .iter()
+            .map(|key| format!("retarget.{key}"))
             .collect(),
     ])
 }

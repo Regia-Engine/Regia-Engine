@@ -90,11 +90,16 @@
 //!
 //! # Shapes
 //!
-//! [`collider_to_shape`] is the only map from the pipeline's [`ColliderShape`] to the solver's
-//! [`Shape`]. [`ColliderShape::Hull`] maps to its bounding sphere: the hull parts are kept by the
-//! game outside the body and are not mapped.
+//! [`collider_to_shape_with_model`] maps the pipeline's [`ColliderShape`] and optional per-part
+//! [`CollisionModel`] to the solver's [`Shape`]: spheres stay spheres, boxes become box hulls, and
+//! [`ColliderShape::Hull`] with a [`CollisionModel`] becomes a [`Shape::Hull`] (one part) or a
+//! [`Shape::Compound`] of per-part convex [`Shape::Hull`] children (multi-part, ADR-15574). The
+//! same [`CollisionModel`] is supplied to the controller pipeline's [`ContactHooks::hull`] so both
+//! pipelines collide against the real per-part convex hulls. Without a model, [`collider_to_shape`]
+//! falls back to the bounding sphere.
 
 mod state;
+mod wreck;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -105,15 +110,16 @@ use crate::body::{BodyDef, BodyType, Filter, Material, ShapeDef};
 use crate::collide::response::{ContactHooks, ContactPolicy, PairResponse};
 use crate::collide::shape::basis_from_mat3;
 use crate::collide::step::{ContactScratch, ContactStatics, step_contacts};
-use crate::collide::{CollideBody, CollisionStats, PairContact, StepParams};
+use crate::collide::{CollideBody, CollisionStats, ContactRecord, PairContact, StepParams};
 use crate::contact::sim::Manifold;
 use crate::float::{det_max, det_min};
-use crate::geom::shape::{MassData, Shape};
+use crate::geom::shape::{CollisionModelShapeError, MassData, Shape};
+use crate::geom::{CollisionModel, EncodeError};
 use crate::joint::{JointId, MotorJointDef};
 use crate::linalg::{Quaternion, Transform, Vec3, sqrt};
 use crate::narrow::hull::Hull;
 use crate::types::ColliderShape;
-use crate::world::{BodyId, World, WorldDef};
+use crate::world::{BodyId, ScaleError, World, WorldDef};
 
 /// How a pair of a controller and a solver body is resolved this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -354,13 +360,21 @@ pub struct BodyInfo {
     pub mass: f32,
 }
 
-/// Errors of the seam's registration calls.
+/// Errors of the seam's registration and shape-update calls.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeamError {
     /// The entity id is already a controller or body of the seam.
     DuplicateEntity(EntityId),
     /// [`ColliderShape::None`], or a non-finite or non-positive size, has no solver shape.
     NoShape,
+    /// A [`CollisionModel`] was supplied for a non-[`ColliderShape::Hull`] collider shape.
+    HullShapeMismatch,
+    /// A supplied [`CollisionModel`] has no parts or failed half-edge/compound construction.
+    BadHullModel(CollisionModelShapeError),
+    /// A supplied [`CollisionModel`] cannot be canonically encoded for snapshots.
+    UnencodableHullModel(EncodeError),
+    /// Updating an existing solver body's geometry failed.
+    Geometry(ScaleError),
     /// The controller mass is not finite and positive.
     BadMass(f32),
     /// The solver refused the body.
@@ -376,6 +390,10 @@ impl fmt::Display for SeamError {
                 write!(f, "entity {}:{} is already in the seam", e.index, e.generation)
             }
             Self::NoShape => f.write_str("the collider shape has no solver shape"),
+            Self::HullShapeMismatch => f.write_str("a collision model requires ColliderShape::Hull"),
+            Self::BadHullModel(e) => write!(f, "collision model refused: {e}"),
+            Self::UnencodableHullModel(e) => write!(f, "collision model cannot be encoded: {e}"),
+            Self::Geometry(e) => write!(f, "solver geometry update refused: {e:?}"),
             Self::BadMass(m) => write!(f, "controller mass {m} is not finite and positive"),
             Self::Body(e) => write!(f, "solver body refused: {e:?}"),
             Self::Joint(e) => write!(f, "stand-in joint refused: {e:?}"),
@@ -384,6 +402,80 @@ impl fmt::Display for SeamError {
 }
 
 impl std::error::Error for SeamError {}
+
+/// Read-only collision geometry view of one controller stand-in or solver body in a [`Seam`],
+/// for ray/segment queries and inspection (ADR-15574).
+#[derive(Clone, Copy, Debug)]
+pub struct SeamGeometry<'a> {
+    /// Entity id in the seam.
+    pub entity: EntityId,
+    /// `true` for a controller stand-in, `false` for a seam solver body.
+    pub is_controller: bool,
+    /// Solver body id (the stand-in body when `is_controller` is `true`).
+    pub body: BodyId,
+    /// Current world transform of the shape.
+    pub transform: Transform,
+    /// Pipeline collider descriptor.
+    pub collider: ColliderShape,
+    /// Solver collision shape (`Shape::Hull`, `Shape::Compound`, `Shape::Sphere`, ...).
+    pub shape: &'a Shape,
+    /// Per-part convex collision model attached to this entity, if any.
+    pub hull: Option<&'a Arc<CollisionModel>>,
+}
+
+/// One controller's proposed world pose and velocity for the current tick inside
+/// [`Seam::step_with_driver`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControllerProposal {
+    /// Proposed world position after this tick's movement law.
+    pub position: Vec3,
+    /// Proposed world orientation after this tick's movement law.
+    pub rotation: Quaternion,
+    /// Proposed linear velocity (m/s) entering the controller contact pipeline.
+    pub velocity: Vec3,
+}
+
+/// Drives custom controller movement laws (such as hover controllers) inside
+/// [`Seam::step_with_driver`].
+pub trait ControllerDriver {
+    /// Step `controller` by `dt` after step 2 has applied `reaction_dv` (the previous tick's Push
+    /// reaction divided by mass) to `controller.velocity()`.
+    ///
+    /// Returning `Some(proposal)` sets the controller's swept target pose and velocity for step 3
+    /// while keeping `controller.position()` as the swept `start`. Returning `None` uses the
+    /// seam's default linear advance `position + velocity * dt`.
+    fn drive_controller(
+        &mut self,
+        controller: &Controller,
+        reaction_dv: Vec3,
+        dt: f32,
+    ) -> Option<ControllerProposal>;
+
+    /// Called once per controller in ascending entity id order right after step 3 resolves
+    /// controller-pipeline contacts, with the contact-resolved pose and velocity.
+    fn after_controller_contacts(
+        &mut self,
+        controller: &Controller,
+        resolved_position: Vec3,
+        resolved_velocity: Vec3,
+    ) {
+        let _ = (controller, resolved_position, resolved_velocity);
+    }
+}
+
+/// Default driver for [`Seam::step_with_hooks`]: every controller advances linearly (`p + v * dt`).
+struct LinearDriver;
+
+impl ControllerDriver for LinearDriver {
+    fn drive_controller(
+        &mut self,
+        _controller: &Controller,
+        _reaction_dv: Vec3,
+        _dt: f32,
+    ) -> Option<ControllerProposal> {
+        None
+    }
+}
 
 /// The default [`SeamHooks::pair_kind`]: an Obstacle when the body is not dynamic or
 /// `body_mass >= ratio · controller_mass`, else Push.
@@ -466,26 +558,67 @@ pub struct SeamStepStats {
     pub max_stand_in_drift: f32,
 }
 
-/// Map a pipeline [`ColliderShape`] to the solver [`Shape`] in the body's frame:
+/// Build a [`ColliderShape::Hull`] from `model`'s bounding sphere and an explicit sphere-wall
+/// radius `wall`.
+#[must_use]
+pub const fn hull_collider_shape(model: &CollisionModel, wall: f32) -> ColliderShape {
+    ColliderShape::Hull {
+        centre: model.centre,
+        radius: model.radius,
+        wall,
+    }
+}
+
+/// Build a [`ColliderShape::Hull`] from `model`, using `model.radius` as the sphere-wall radius.
+#[must_use]
+pub const fn hull_shape_from_model(model: &CollisionModel) -> ColliderShape {
+    hull_collider_shape(model, model.radius)
+}
+
+/// Map a pipeline [`ColliderShape`] to the solver [`Shape`] in the body's frame without a
+/// [`CollisionModel`]:
 ///
 /// - `Sphere { radius }` → a sphere of `radius` at the origin;
 /// - `Box { centre, half }` → a box hull of half sizes `half` centered at `centre`;
-/// - `Hull { centre, radius, .. }` → the bounding sphere (`radius` at `centre`): the hull parts
-///   are not mapped;
+/// - `Hull { centre, radius, .. }` → the bounding sphere (`radius` at `centre`); pass a
+///   [`CollisionModel`] to [`collider_to_shape_with_model`] to build real per-part convex hulls;
 /// - `None`, or a non-finite or non-positive size → [`SeamError::NoShape`].
 pub fn collider_to_shape(shape: ColliderShape) -> Result<Shape, SeamError> {
+    collider_to_shape_with_model(shape, None)
+}
+
+/// Map a pipeline [`ColliderShape`] and optional per-part [`CollisionModel`] to the solver
+/// [`Shape`] in the body's frame (ADR-15574):
+///
+/// - `Hull { .. }` with `Some(model)` → [`Shape::from_collision_model`] (`Shape::Hull` for a
+///   single-part model, `Shape::Compound` of per-part convex `Shape::Hull` children for a
+///   multi-part model); also validates canonical encoding for snapshots;
+/// - `Hull { centre, radius, .. }` with `None` → bounding sphere fallback (`radius` at `centre`);
+/// - `Sphere` or `Box` with `None` → sphere or transformed box hull;
+/// - `Some(model)` paired with a non-`Hull` shape → [`SeamError::HullShapeMismatch`].
+pub fn collider_to_shape_with_model(
+    shape: ColliderShape,
+    model: Option<&CollisionModel>,
+) -> Result<Shape, SeamError> {
     let ok = |v: f32| v.is_finite() && v > 0.0;
     let at = |c: [f32; 3]| Vec3::new(c[0], c[1], c[2]);
-    match shape {
-        ColliderShape::None => Err(SeamError::NoShape),
-        ColliderShape::Sphere { radius } if ok(radius) => Ok(Shape::sphere(Vec3::ZERO, radius)),
-        ColliderShape::Box { centre, half } if half.iter().all(|&h| ok(h)) && at(centre).is_finite() => {
+    match (shape, model) {
+        (ColliderShape::None, _) => Err(SeamError::NoShape),
+        (ColliderShape::Hull { .. }, Some(model)) => {
+            model.encode().map_err(SeamError::UnencodableHullModel)?;
+            Shape::from_collision_model(model).map_err(SeamError::BadHullModel)
+        }
+        (_, Some(_)) => Err(SeamError::HullShapeMismatch),
+        (ColliderShape::Sphere { radius }, None) if ok(radius) => Ok(Shape::sphere(Vec3::ZERO, radius)),
+        (ColliderShape::Box { centre, half }, None)
+            if half.iter().all(|&h| ok(h)) && at(centre).is_finite() =>
+        {
             let xf = Transform::new(at(centre), Quaternion::IDENTITY);
             Ok(Shape::Hull(Hull::make_transformed_box(
                 half[0], half[1], half[2], xf,
             )))
         }
-        ColliderShape::Hull { centre, radius, .. } if ok(radius) && at(centre).is_finite() => {
+        (ColliderShape::Hull { centre, radius, .. }, None) if ok(radius) && at(centre).is_finite() => {
             Ok(Shape::sphere(at(centre), radius))
         }
         _ => Err(SeamError::NoShape),
@@ -503,8 +636,12 @@ fn scaled_mass_data(geometry: &Shape, mass: f32) -> Option<MassData> {
     })
 }
 
-/// The radius of a sphere around the body origin that holds `shape`.
-fn bounding_radius(shape: ColliderShape) -> f32 {
+/// The radius of a sphere around the body origin that holds `shape` (using `model` bounds when
+/// attached).
+fn bounding_radius(shape: ColliderShape, model: Option<&CollisionModel>) -> f32 {
+    if let Some(model) = model {
+        return Vec3::new(model.centre[0], model.centre[1], model.centre[2]).length() + model.radius;
+    }
     match shape {
         ColliderShape::None => 0.0,
         ColliderShape::Sphere { radius } => radius,
@@ -570,6 +707,8 @@ struct PipelineHooks<'a> {
     kinds: &'a [PairKind],
     bodies: usize,
     params: &'a SeamParams,
+    controller_hulls: &'a [Option<Arc<CollisionModel>>],
+    body_hulls: &'a [Option<Arc<CollisionModel>>],
     /// Impulse given to the controller per (controller slot, body slot), summed over passes.
     wall: BTreeMap<(usize, usize), Vec3>,
 }
@@ -595,6 +734,13 @@ impl PipelineHooks<'_> {
 impl ContactPolicy<Tag> for PipelineHooks<'_> {}
 
 impl ContactHooks<Tag> for PipelineHooks<'_> {
+    fn hull(&self, body: &CollideBody<Tag>) -> Option<Arc<CollisionModel>> {
+        match body.user {
+            Tag::Controller(c) => self.controller_hulls.get(c).and_then(Option::clone),
+            Tag::Body(j) => self.body_hulls.get(j).and_then(Option::clone),
+        }
+    }
+
     fn allow_pair(&mut self, a: &CollideBody<Tag>, b: &CollideBody<Tag>) -> bool {
         match (a.user, b.user) {
             (Tag::Body(_), Tag::Body(_)) => false,
@@ -706,8 +852,12 @@ pub struct Seam {
     params: SeamParams,
     /// Sorted by entity id.
     controllers: Vec<Controller>,
+    /// Optional per-part convex hull model aligned 1-to-1 with `controllers`.
+    controller_hulls: Vec<Option<Arc<CollisionModel>>>,
     /// Sorted by entity id.
     bodies: Vec<SeamBody>,
+    /// Optional per-part convex hull model aligned 1-to-1 with `bodies`.
+    body_hulls: Vec<Option<Arc<CollisionModel>>>,
     /// Closing speed at first touch per touching (controller, other entity) pair.
     touches: BTreeMap<(EntityId, EntityId), f32>,
     /// Derived each tick from saved state; never saved.
@@ -738,7 +888,9 @@ impl Seam {
             world,
             params,
             controllers: Vec::new(),
+            controller_hulls: Vec::new(),
             bodies: Vec::new(),
+            body_hulls: Vec::new(),
             touches: BTreeMap::new(),
             kinds: Vec::new(),
             events: Vec::new(),
@@ -800,10 +952,125 @@ impl Seam {
         self.body_slot(entity).map(|j| self.bodies[j].body)
     }
 
+    /// The per-part [`CollisionModel`] attached to controller `entity`, if any.
+    #[must_use]
+    pub fn controller_hull(&self, entity: EntityId) -> Option<&Arc<CollisionModel>> {
+        let i = self.controller_slot(entity)?;
+        self.controller_hulls.get(i).and_then(Option::as_ref)
+    }
+
+    /// The per-part [`CollisionModel`] attached to seam body `entity`, if any.
+    #[must_use]
+    pub fn body_hull(&self, entity: EntityId) -> Option<&Arc<CollisionModel>> {
+        let j = self.body_slot(entity)?;
+        self.body_hulls.get(j).and_then(Option::as_ref)
+    }
+
+    /// The solver [`Shape`] currently mounted on controller `entity`'s stand-in body.
+    #[must_use]
+    pub fn controller_shape(&self, entity: EntityId) -> Option<&Shape> {
+        let c = self.controller(entity)?;
+        self.world
+            .is_alive(c.stand_in_body)
+            .then(|| self.world.shape(c.stand_in_body))
+    }
+
+    /// The solver [`Shape`] currently mounted on seam body `entity`.
+    #[must_use]
+    pub fn body_shape(&self, entity: EntityId) -> Option<&Shape> {
+        let b = self.body_of(entity)?;
+        self.world.is_alive(b).then(|| self.world.shape(b))
+    }
+
+    /// Read-only geometry view of controller `entity`, for segment queries and inspection.
+    #[must_use]
+    pub fn controller_geometry(&self, entity: EntityId) -> Option<SeamGeometry<'_>> {
+        let i = self.controller_slot(entity)?;
+        let c = &self.controllers[i];
+        if !self.world.is_alive(c.stand_in_body) {
+            return None;
+        }
+        Some(SeamGeometry {
+            entity: c.entity,
+            is_controller: true,
+            body: c.stand_in_body,
+            transform: Transform::new(c.position, c.rotation),
+            collider: c.shape,
+            shape: self.world.shape(c.stand_in_body),
+            hull: self.controller_hulls[i].as_ref(),
+        })
+    }
+
+    /// Read-only geometry view of seam body `entity`, for segment queries and inspection.
+    #[must_use]
+    pub fn body_geometry(&self, entity: EntityId) -> Option<SeamGeometry<'_>> {
+        let j = self.body_slot(entity)?;
+        let b = &self.bodies[j];
+        if !self.world.is_alive(b.body) {
+            return None;
+        }
+        Some(SeamGeometry {
+            entity: b.entity,
+            is_controller: false,
+            body: b.body,
+            transform: self.world.transform(b.body),
+            collider: b.shape,
+            shape: self.world.shape(b.body),
+            hull: self.body_hulls[j].as_ref(),
+        })
+    }
+
+    /// Iterate over every live controller stand-in (ascending entity id) followed by every live
+    /// seam body (ascending entity id), for deterministic segment and overlap queries.
+    pub fn geometries(&self) -> impl Iterator<Item = SeamGeometry<'_>> {
+        let controllers = self
+            .controllers
+            .iter()
+            .enumerate()
+            .filter(|&(_, c)| self.world.is_alive(c.stand_in_body))
+            .map(|(i, c)| SeamGeometry {
+                entity: c.entity,
+                is_controller: true,
+                body: c.stand_in_body,
+                transform: Transform::new(c.position, c.rotation),
+                collider: c.shape,
+                shape: self.world.shape(c.stand_in_body),
+                hull: self.controller_hulls[i].as_ref(),
+            });
+        let bodies = self
+            .bodies
+            .iter()
+            .enumerate()
+            .filter(|&(_, b)| self.world.is_alive(b.body))
+            .map(|(j, b)| SeamGeometry {
+                entity: b.entity,
+                is_controller: false,
+                body: b.body,
+                transform: self.world.transform(b.body),
+                collider: b.shape,
+                shape: self.world.shape(b.body),
+                hull: self.body_hulls[j].as_ref(),
+            });
+        controllers.chain(bodies)
+    }
+
     /// This tick's events, ordered by `(kind, a, b)`.
+    ///
+    /// A controller pair is listed only when its normal impulse length is above
+    /// [`SeamParams::event_threshold`]. A positional separation with a zero impulse stays out of
+    /// this slice; [`Self::pipeline_records`] still has that touch.
     #[must_use]
     pub fn events(&self) -> &[SeamEvent] {
         &self.events
+    }
+
+    /// Controller-pipeline records from the last step, including touches that exchanged no impulse.
+    ///
+    /// Order is `(a, b)` entity id. [`Self::events`] is unchanged: the golden contact list still
+    /// drops a record whose impulse length is not above [`SeamParams::event_threshold`].
+    #[must_use]
+    pub fn pipeline_records(&self) -> &[ContactRecord] {
+        self.scratch.records()
     }
 
     /// The kind of the pair `(controller, body)` from the last re-filter, if both are known.
@@ -846,23 +1113,53 @@ impl Seam {
         def: &BodyDef,
         shape: ColliderShape,
     ) -> Result<BodyId, SeamError> {
+        self.create_body_with_hull(entity, def, shape, None)
+    }
+
+    /// Create a solver body with an optional per-part [`CollisionModel`] (ADR-15574).
+    ///
+    /// When `shape` is [`ColliderShape::Hull`] and `hull` is `Some(model)`, both the solver body
+    /// (`Shape::Hull` or `Shape::Compound`) and the controller pipeline (`ContactHooks::hull`) use
+    /// the real per-part convex hulls instead of the bounding sphere.
+    pub fn create_body_with_hull(
+        &mut self,
+        entity: EntityId,
+        def: &BodyDef,
+        shape: ColliderShape,
+        hull: Option<Arc<CollisionModel>>,
+    ) -> Result<BodyId, SeamError> {
         self.check_new(entity)?;
         let mut def = def.clone();
-        def.shape.geometry = collider_to_shape(shape)?;
+        def.shape.geometry = collider_to_shape_with_model(shape, hull.as_deref())?;
         let body = self.world.create_body(&def).map_err(SeamError::Body)?;
         let at = self.bodies.partition_point(|b| b.entity < entity);
         self.bodies.insert(at, SeamBody { entity, body, shape });
+        self.body_hulls.insert(at, hull);
         self.kinds.clear();
         Ok(body)
     }
 
     /// Add a controller and create its stand-in. Returns the stand-in body.
     pub fn add_controller(&mut self, def: &ControllerDef) -> Result<BodyId, SeamError> {
+        self.add_controller_with_hull(def, None)
+    }
+
+    /// Add a controller with an optional per-part [`CollisionModel`] and create its stand-in
+    /// (ADR-15574).
+    ///
+    /// When `def.shape` is [`ColliderShape::Hull`] and `hull` is `Some(model)`, the stand-in
+    /// carries the real per-part convex hull (`Shape::Hull` for one part, `Shape::Compound` for
+    /// multi-part) and the controller pipeline resolves contacts against the same parts.
+    pub fn add_controller_with_hull(
+        &mut self,
+        def: &ControllerDef,
+        hull: Option<Arc<CollisionModel>>,
+    ) -> Result<BodyId, SeamError> {
         self.check_new(def.entity)?;
         if !(def.mass.is_finite() && def.mass > 0.0) {
             return Err(SeamError::BadMass(def.mass));
         }
-        let geometry = collider_to_shape(def.shape)?;
+        let geometry = collider_to_shape_with_model(def.shape, hull.as_deref())?;
         let rotation = def.rotation.normalize();
         let mut sdef = ShapeDef::new(geometry.clone());
         sdef.material = self.stand_in_material();
@@ -907,7 +1204,7 @@ impl Seam {
                 jdef.max_spring_force = max_force;
                 jdef.angular_hertz = hertz;
                 jdef.angular_damping_ratio = damping_ratio;
-                jdef.max_spring_torque = max_force * bounding_radius(def.shape);
+                jdef.max_spring_torque = max_force * bounding_radius(def.shape, hull.as_deref());
                 let joint = self
                     .world
                     .create_motor_joint(anchor, body, &jdef)
@@ -931,8 +1228,83 @@ impl Seam {
                 pending: Vec3::ZERO,
             },
         );
+        self.controller_hulls.insert(at, hull);
         self.kinds.clear();
         Ok(stand_in_body)
+    }
+
+    /// Replace controller `entity`'s attached [`CollisionModel`] and rebuild its stand-in solver
+    /// geometry. Passing `Some(model)` sets `shape` to [`ColliderShape::Hull`] with `model`'s
+    /// bounds (keeping any previous `wall` radius, else `model.radius`). Passing `None` clears the
+    /// model and rebuilds the stand-in from the controller's [`ColliderShape`].
+    ///
+    /// Returns `Ok(())` without side effects if `entity` is not a controller.
+    pub fn set_controller_hull(
+        &mut self,
+        entity: EntityId,
+        hull: Option<Arc<CollisionModel>>,
+    ) -> Result<(), SeamError> {
+        let Some(i) = self.controller_slot(entity) else {
+            return Ok(());
+        };
+        let next_shape = match hull.as_deref() {
+            Some(model) => {
+                let wall = match self.controllers[i].shape {
+                    ColliderShape::Hull { wall, .. } => wall,
+                    _ => model.radius,
+                };
+                hull_collider_shape(model, wall)
+            }
+            None => self.controllers[i].shape,
+        };
+        let geometry = collider_to_shape_with_model(next_shape, hull.as_deref())?;
+        let stand_in_body = self.controllers[i].stand_in_body;
+        let mass = self.controllers[i].mass;
+        let is_driven = matches!(self.controllers[i].stand_in, StandIn::Driven { .. });
+        self.world
+            .set_body_geometry(stand_in_body, geometry.clone())
+            .map_err(SeamError::Geometry)?;
+        if is_driven && let Some(data) = scaled_mass_data(&geometry, mass) {
+            self.world.set_mass_data(stand_in_body, data);
+        }
+        self.controllers[i].shape = next_shape;
+        self.controller_hulls[i] = hull;
+        Ok(())
+    }
+
+    /// Remove controller `entity`, destroying its stand-in (and Driven anchor/joint) in the solver
+    /// world. Returns `false` if `entity` is not a controller.
+    pub fn remove_controller(&mut self, entity: EntityId) -> bool {
+        let Some(i) = self.controller_slot(entity) else {
+            return false;
+        };
+        let c = self.controllers.remove(i);
+        self.controller_hulls.remove(i);
+        if let Some((anchor, joint)) = c.anchor {
+            let _ = self.world.destroy_joint(joint);
+            self.world.destroy_body(anchor);
+        }
+        self.world.destroy_body(c.stand_in_body);
+        self.touches.retain(|&(a, b), _| a != entity && b != entity);
+        self.kinds.clear();
+        self.install_veto();
+        true
+    }
+
+    /// Remove seam body `entity` and destroy it in the solver world. Returns `false` if `entity`
+    /// is not a registered seam body.
+    pub fn remove_body(&mut self, entity: EntityId) -> bool {
+        let Some(j) = self.body_slot(entity) else {
+            return false;
+        };
+        let b = self.bodies.remove(j);
+        self.body_hulls.remove(j);
+        self.world.destroy_body(b.body);
+        self.touches
+            .retain(|&(a, other), _| a != entity && other != entity);
+        self.kinds.clear();
+        self.install_veto();
+        true
     }
 
     /// Set a controller's velocity (m/s). Returns `false` for an unknown entity.
@@ -952,8 +1324,9 @@ impl Seam {
         if let Some(i) = self.controller_slot(entity) {
             let c = &mut self.controllers[i];
             c.mass = mass;
+            let hull = self.controller_hulls[i].as_deref();
             if matches!(c.stand_in, StandIn::Driven { .. })
-                && let Ok(geometry) = collider_to_shape(c.shape)
+                && let Ok(geometry) = collider_to_shape_with_model(c.shape, hull)
                 && let Some(data) = scaled_mass_data(&geometry, mass)
             {
                 self.world.set_mass_data(c.stand_in_body, data);
@@ -1052,6 +1425,24 @@ impl Seam {
         S: ContactStatics + ?Sized,
         H: SeamHooks + ?Sized,
     {
+        self.step_with_driver(dt, statics, hooks, &mut LinearDriver)
+    }
+
+    /// Advance controllers and solver by `dt` seconds, delegating each controller's movement step
+    /// between step 2 (pending push reaction) and step 3 (controller contact pipeline) to `driver`
+    /// (ADR-15574).
+    pub fn step_with_driver<S, H, D>(
+        &mut self,
+        dt: f32,
+        statics: &S,
+        hooks: &mut H,
+        driver: &mut D,
+    ) -> SeamStepStats
+    where
+        S: ContactStatics + ?Sized,
+        H: SeamHooks + ?Sized,
+        D: ControllerDriver + ?Sized,
+    {
         let _span = tracing::trace_span!("phys_seam.step", controllers = self.controllers.len()).entered();
         let mut stats = SeamStepStats::default();
         self.events.clear();
@@ -1065,22 +1456,33 @@ impl Seam {
         stats.obstacle_pairs = self.kinds.len() - stats.push_pairs;
 
         // 2. Reactions due.
+        let mut reactions = Vec::with_capacity(self.controllers.len());
         for c in &mut self.controllers {
+            let dv = if c.mass > 0.0 && c.pending != Vec3::ZERO {
+                c.pending.scale(1.0 / c.mass)
+            } else {
+                Vec3::ZERO
+            };
             c.velocity = c.velocity_after_reaction();
             c.pending = Vec3::ZERO;
+            reactions.push(dv);
         }
 
-        // 3. Controller pipeline.
+        // 3. Controller motion driver + controller pipeline.
         let mut touched: BTreeMap<(EntityId, EntityId), f32> = BTreeMap::new();
-        stats.pipeline = self.run_pipeline(dt, statics, hooks, &mut touched);
+        stats.pipeline = self.run_pipeline_with_driver(dt, statics, hooks, driver, &reactions, &mut touched);
 
         // 4. Stand-ins.
-        let mut set_velocity = Vec::with_capacity(self.controllers.len());
+        let mut stand_in_motion = Vec::with_capacity(self.controllers.len());
         for c in &self.controllers {
             let target = Transform::new(c.position, c.rotation);
             let driven = c.anchor.map_or(c.stand_in_body, |(a, _)| a);
             self.world.set_target_transform(driven, target, dt, true);
-            set_velocity.push(self.world.linear_velocity(c.stand_in_body));
+            stand_in_motion.push(PreMotion {
+                linear: self.world.linear_velocity(c.stand_in_body),
+                angular: self.world.angular_velocity(c.stand_in_body),
+                center: self.world.center_of_mass(c.stand_in_body),
+            });
         }
         // Pre-solve body motion for Push closing speeds: the solver keeps the pre-solve normal
         // velocity only for contacts with restitution, so the seam measures it itself.
@@ -1100,7 +1502,8 @@ impl Seam {
         // 6. Push events.
         for (i, c) in self.controllers.iter().enumerate() {
             if c.stand_in == StandIn::Kinematic {
-                let drift = (self.world.linear_velocity(c.stand_in_body) - set_velocity[i]).length();
+                let drift =
+                    (self.world.linear_velocity(c.stand_in_body) - stand_in_motion[i].linear).length();
                 stats.max_stand_in_drift = det_max(stats.max_stand_in_drift, drift);
                 let xf = Transform::new(c.position, c.rotation);
                 if self.world.transform(c.stand_in_body) != xf {
@@ -1108,7 +1511,7 @@ impl Seam {
                 }
             }
         }
-        self.read_push_contacts(hooks, &set_velocity, &pre_motion, &mut stats, &mut touched);
+        self.read_push_contacts(hooks, &stand_in_motion, &pre_motion, &mut stats, &mut touched);
 
         // Touch streaks end for pairs that did not touch this tick.
         self.touches.retain(|k, _| touched.contains_key(k));
@@ -1136,21 +1539,31 @@ impl Seam {
         }
     }
 
-    fn run_pipeline<S, H>(
+    fn run_pipeline_with_driver<S, H, D>(
         &mut self,
         dt: f32,
         statics: &S,
         hooks: &mut H,
+        driver: &mut D,
+        reactions: &[Vec3],
         touched: &mut BTreeMap<(EntityId, EntityId), f32>,
     ) -> CollisionStats
     where
         S: ContactStatics + ?Sized,
         H: SeamHooks + ?Sized,
+        D: ControllerDriver + ?Sized,
     {
         let nb = self.bodies.len();
         let mut list: Vec<CollideBody<Tag>> = Vec::with_capacity(self.controllers.len() + nb);
+        let mut target_rotations = Vec::with_capacity(self.controllers.len());
         for (i, c) in self.controllers.iter().enumerate() {
-            let basis = basis_from_mat3(c.rotation.to_matrix());
+            let proposal = driver.drive_controller(c, reactions[i], dt);
+            let (target_pos, target_rot, velocity) = match proposal {
+                Some(p) => (p.position, p.rotation.normalize(), p.velocity),
+                None => (c.position + c.velocity.scale(dt), c.rotation, c.velocity),
+            };
+            target_rotations.push(target_rot);
+            let basis = basis_from_mat3(target_rot.to_matrix());
             let mut body = CollideBody::new(
                 c.entity,
                 c.position,
@@ -1160,8 +1573,8 @@ impl Seam {
                 true,
                 Tag::Controller(i),
             );
-            body.velocity = c.velocity;
-            body.position = c.position + c.velocity.scale(dt);
+            body.velocity = velocity;
+            body.position = target_pos;
             body.update_bounds();
             list.push(body);
         }
@@ -1189,6 +1602,8 @@ impl Seam {
             kinds: &self.kinds,
             bodies: nb,
             params: &self.params,
+            controller_hulls: &self.controller_hulls,
+            body_hulls: &self.body_hulls,
             wall: BTreeMap::new(),
         };
         let stats = step_contacts(
@@ -1203,7 +1618,9 @@ impl Seam {
             if let Tag::Controller(i) = body.user {
                 let c = &mut self.controllers[i];
                 c.position = body.position;
+                c.rotation = target_rotations[i];
                 c.velocity = body.velocity;
+                driver.after_controller_contacts(c, c.position, c.velocity);
             }
         }
 
@@ -1281,7 +1698,7 @@ impl Seam {
     fn read_push_contacts<H: SeamHooks + ?Sized>(
         &mut self,
         hooks: &mut H,
-        stand_in_velocity: &[Vec3],
+        stand_in_motion: &[PreMotion],
         pre_motion: &[PreMotion],
         stats: &mut SeamStepStats,
         touched: &mut BTreeMap<(EntityId, EntityId), f32>,
@@ -1304,7 +1721,7 @@ impl Seam {
                 let mut first_point = None;
                 let mut closing = 0.0f32;
                 let mut depth = 0.0f32;
-                let v_stand_in = stand_in_velocity.get(i).copied().unwrap_or(Vec3::ZERO);
+                let pre_s = stand_in_motion.get(i).copied();
                 let pre = pre_motion.get(j).copied();
                 for (n, m, stand_in_first) in oriented_manifolds(&self.world, c.stand_in_body, b.body) {
                     let owner = if stand_in_first { c.stand_in_body } else { b.body };
@@ -1317,6 +1734,13 @@ impl Seam {
                             // `n` points from the stand-in toward the body: closing is the body's
                             // pre-solve point velocity relative to the stand-in, into the stand-in.
                             let v_body = pre.linear + pre.angular.cross(at - pre.center);
+                            let v_stand_in = match pre_s {
+                                Some(ps) if ps.angular != Vec3::ZERO => {
+                                    ps.linear + ps.angular.cross(at - ps.center)
+                                }
+                                Some(ps) => ps.linear,
+                                None => Vec3::ZERO,
+                            };
                             closing = det_max(closing, -n.dot(v_body - v_stand_in));
                         }
                         first_point.get_or_insert(at);

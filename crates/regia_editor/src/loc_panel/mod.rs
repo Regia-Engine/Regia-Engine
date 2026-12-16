@@ -571,17 +571,18 @@ pub fn loc_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>)
 fn draw(ui: &mut egui::Ui, panel: &mut LocPanel) -> Option<Action> {
     let mut action = None;
     let detail = panel.table.as_ref().map_or_else(
-        || "no localization read".to_owned(),
+        || tr!("ed-loc-panel-no-localization-read", "no localization read"),
         |t| {
-            format!(
-                "source {} · {} locale(s) · {} key(s)",
-                t.source,
-                t.locales.len(),
-                t.rows.len()
+            tr!(
+                "ed-loc-panel-header-detail",
+                "source { $source } · { $locales ->\n    [one] { $locales } locale\n   *[other] { $locales } locales\n} · { $keys ->\n    [one] { $keys } key\n   *[other] { $keys } keys\n}",
+                source = t.source,
+                locales = t.locales.len(),
+                keys = t.rows.len()
             )
         },
     );
-    crate::data_panels::header(ui, "Localization", &detail);
+    crate::data_panels::header(ui, &tr!("ed-loc-panel-localization", "Localization"), &detail);
     ui.horizontal_wrapped(|ui| {
         if ui.button(tr!("ed-loc-panel-reload", "Reload")).clicked() {
             panel.reload = true;
@@ -610,26 +611,32 @@ fn draw(ui: &mut egui::Ui, panel: &mut LocPanel) -> Option<Action> {
             .on_hover_text(tr!("ed-loc-panel-warnings-fail-the-compile-too", "Warnings fail the compile too"));
         let mut pseudo = panel.pseudo;
         let label = if panel.viewport_localization {
-            "Pseudo (viewport)"
+            tr!("ed-loc-panel-pseudo-viewport", "Pseudo (viewport)")
         } else {
-            "Pseudo (viewport: no runtime localization)"
+            tr!(
+                "ed-loc-panel-pseudo-viewport-no-runtime",
+                "Pseudo (viewport: no runtime localization)"
+            )
         };
         if ui.checkbox(&mut pseudo, label).changed() {
             action = Some(Action::Pseudo(pseudo));
         }
         ui.separator();
         egui::ComboBox::from_id_salt("loc_panel_filter")
-            .selected_text(panel.query.filter.as_str())
+            // Elided to the row's width: a combo placed near the panel edge cannot wrap to the next row.
+            .truncate()
+            .selected_text(filter_text(panel.query.filter))
             .show_ui(ui, |ui| {
                 for f in Filter::ALL {
-                    if ui.selectable_value(&mut panel.query.filter, f, f.as_str()).changed() {
+                    if ui.selectable_value(&mut panel.query.filter, f, filter_text(f)).changed() {
                         panel.page = 0;
                     }
                 }
             });
         let locales = panel.table.as_ref().map(|t| t.locales.clone()).unwrap_or_default();
         egui::ComboBox::from_id_salt("loc_panel_locale")
-            .selected_text(panel.query.locale.clone().unwrap_or_else(|| "every locale".to_owned()))
+            .truncate()
+            .selected_text(panel.query.locale.clone().unwrap_or_else(|| tr!("ed-loc-panel-every-locale", "every locale")))
             .show_ui(ui, |ui| {
                 if ui.selectable_value(&mut panel.query.locale, None, tr!("ed-loc-panel-every-locale", "every locale")).changed() {
                     panel.page = 0;
@@ -665,6 +672,17 @@ fn draw(ui: &mut egui::Ui, panel: &mut LocPanel) -> Option<Action> {
     draw_table(ui, panel, &table, &mut action);
     panel.table = Some(table);
     action
+}
+
+/// A table filter's name in the editor's language (the panel's filter picker).
+fn filter_text(filter: Filter) -> String {
+    match filter {
+        Filter::All => tr!("ed-loc-panel-filter-all", "all"),
+        Filter::Missing => tr!("ed-loc-panel-filter-missing", "missing"),
+        Filter::Untranslated => tr!("ed-loc-panel-filter-untranslated", "untranslated"),
+        Filter::Stale => tr!("ed-loc-panel-filter-stale", "stale"),
+        Filter::Long => tr!("ed-loc-panel-filter-long", "long"),
+    }
 }
 
 fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action: &mut Option<Action>) {
@@ -864,7 +882,11 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
                     crate::theme::Tone::Warn,
                     egui::Color32::from_rgb(230, 190, 90),
                 ),
-                crate::data_panels::sentence(message),
+                if code.ends_with("no_project") {
+                    tr!("ed-loc-panel-no-project", "No project is open; open one first.")
+                } else {
+                    crate::data_panels::sentence(message)
+                },
             )
             .on_hover_text(tr!(
                 "ed-loc-panel-agent-error-code",
@@ -1032,7 +1054,7 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-loc-panel-exchange", "Exchange"));
         let combo = egui::ComboBox::from_id_salt("loc_panel_exchange_locale")
-            .selected_text(locale.clone().unwrap_or_else(|| "no target locale".to_owned()))
+            .selected_text(locale.clone().unwrap_or_else(|| tr!("ed-loc-panel-no-target-locale", "no target locale")))
             .show_ui(ui, |ui| {
                 for l in &targets {
                     let r = ui.selectable_label(locale.as_ref() == Some(l), l);
@@ -1060,10 +1082,10 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
         tests::record(ui, "exchange-format", combo.response.rect);
         let _ = combo;
         egui::ComboBox::from_id_salt("loc_panel_exchange_only")
-            .selected_text(exchange::filter_name(panel.exchange_only))
+            .selected_text(exchange::filter_label(panel.exchange_only))
             .show_ui(ui, |ui| {
                 for f in [ExportFilter::All, ExportFilter::Untranslated, ExportFilter::Stale] {
-                    ui.selectable_value(&mut panel.exchange_only, f, exchange::filter_name(f));
+                    ui.selectable_value(&mut panel.exchange_only, f, exchange::filter_label(f));
                 }
             });
         let r = ui.add(

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/stack_dump.rs,
-// commit d6ed37677, regia-absorb-1), ADR-8012; adapted under ADR-8156.
-//! Linux GNU and Android (bionic, ADR-10244) stack sampling; adapted from DO27 stack_dump.rs:44-196, 320-364,
-//! d6ed37677 (regia-absorb-1), owner-authorized P-08 copy-and-adapt, class P3.
-//! Named adaptations: configurable budgets, preserved caller/all identities,
+//! Linux GNU and Android (bionic, ADR-10244) stack sampling with configurable budgets, preserved caller/all identities,
 //! conflict-aware installation and buffer ownership across timed-out captures.
 
 use super::{FRAME_CAPACITY, SampleOutcome, Settings, StackDump, ThreadSample};

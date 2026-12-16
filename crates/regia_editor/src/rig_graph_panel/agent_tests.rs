@@ -212,6 +212,7 @@ fn riggraph_unknown_method_is_rejected() {
         "riggraph.viewport",
         "riggraph.pick",
         "riggraph.key",
+        "riggraph.gesture",
     ] {
         assert!(names.contains(&method), "{method} is registered");
     }
@@ -1227,5 +1228,215 @@ fn riggraph_viewport_pick_and_key_through_the_dispatcher() {
         ),
         "bad_setting"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `riggraph.gesture`: press on the hand's gizmo, move, release (one undo entry); press and
+/// cancel (nothing pushed, pose back); a double press on a bone selects the chain's effector;
+/// Tab's mode switch; and the refusals (no ray, no gesture to move, an unknown op, no selection).
+#[test]
+fn riggraph_gesture_through_the_dispatcher() {
+    let dir = regia_test_utils::unique_temp_dir("riggraph-gesture-agent");
+    let mut world = agent_world(&dir);
+    let mut anim = crate::anim::AnimEditor::default();
+    anim.set_rig(crate::anim::PreviewRig::demo(), None)
+        .expect("the preview rig loads");
+    world.insert_resource(anim);
+    let file = write_rig(&dir, "arms.riggraph.ron", ARM_RIG);
+    ok(&mut world, "riggraph.open", json!({ "path": path_text(&file) }));
+    let depth = |world: &World| world.resource::<UndoStack>().undo_depth();
+    let d0 = depth(&world);
+    let h0 = pose_hash(&mut world);
+
+    let view = ok(&mut world, "riggraph.viewport", json!({ "active": true }));
+    let at: Vec<f64> = view["gizmos"]
+        .as_array()
+        .and_then(|g| g.iter().find(|g| g["control"] == "hand_l_ik"))
+        .and_then(|g| g["position"].as_array())
+        .map(|p| p.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    assert_eq!(at.len(), 3, "{view}");
+    let ray = |dx: f64, dy: f64| {
+        json!({
+            "origin": [at[0] + dx, at[1] + dy, at[2] + 2.0],
+            "direction": [0.0, 0.0, -1.0],
+            "view_normal": [0.0, 0.0, -1.0],
+        })
+    };
+    let with = |mut base: Value, extra: Value| {
+        if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    };
+
+    let pressed = ok(
+        &mut world,
+        "riggraph.gesture",
+        with(ray(0.0, 0.0), json!({ "op": "press" })),
+    );
+    assert_eq!(pressed["picked"], "hand_l_ik", "{pressed}");
+    assert_eq!(pressed["selected"], "hand_l_ik", "{pressed}");
+    assert_eq!(pressed["gesture"]["kind"], "move", "{pressed}");
+    assert_eq!(pressed["gesture"]["control"], "hand_l_ik", "{pressed}");
+    let moved = ok(
+        &mut world,
+        "riggraph.gesture",
+        with(ray(0.03, 0.08), json!({ "op": "move" })),
+    );
+    assert_eq!(moved["solved"], true, "{moved}");
+    assert_ne!(moved["pose_hash"], json!(h0));
+    assert_eq!(depth(&world), d0, "nothing pushed mid-gesture");
+    let released = ok(&mut world, "riggraph.gesture", json!({ "op": "release" }));
+    assert_eq!(released["pushed"], true, "{released}");
+    assert_eq!(released["gesture"], Value::Null);
+    assert_eq!(depth(&world), d0 + 1);
+    let h1 = pose_hash(&mut world);
+
+    let at_now = ok(&mut world, "riggraph.viewport", json!({}));
+    let now: Vec<f64> = at_now["gizmos"]
+        .as_array()
+        .and_then(|g| g.iter().find(|g| g["control"] == "hand_l_ik"))
+        .and_then(|g| g["position"].as_array())
+        .map(|p| p.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    assert_eq!(now.len(), 3, "{at_now}");
+    let pressed = ok(
+        &mut world,
+        "riggraph.gesture",
+        json!({ "op": "press", "origin": [now[0], now[1], now[2] + 2.0], "direction": [0.0, 0.0, -1.0] }),
+    );
+    assert_eq!(pressed["gesture"]["kind"], "move", "{pressed}");
+    ok(
+        &mut world,
+        "riggraph.gesture",
+        json!({ "op": "move", "origin": [now[0], now[1] - 0.1, now[2] + 2.0], "direction": [0.0, 0.0, -1.0] }),
+    );
+    let cancelled = ok(&mut world, "riggraph.gesture", json!({ "op": "cancel" }));
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    assert_eq!(pose_hash(&mut world), h1, "cancel restores the pose");
+    assert_eq!(depth(&world), d0 + 1, "cancel pushes nothing");
+
+    // Alt: pick through without starting a gesture.
+    let through = ok(
+        &mut world,
+        "riggraph.gesture",
+        json!({ "op": "press", "origin": [now[0], now[1], now[2] + 2.0], "direction": [0.0, 0.0, -1.0], "through": true }),
+    );
+    assert_eq!(through["gesture"], Value::Null, "{through}");
+
+    // Tab: the selected IK hand switches to FK and back, one entry each.
+    let fk = ok(&mut world, "riggraph.gesture", json!({ "op": "toggle_mode" }));
+    assert_eq!(fk["mode"], "fk", "{fk}");
+    let ik = ok(&mut world, "riggraph.gesture", json!({ "op": "toggle_mode" }));
+    assert_eq!(ik["mode"], "ik", "{ik}");
+    assert_eq!(depth(&world), d0 + 3);
+
+    assert_eq!(
+        reason(&mut world, "riggraph.gesture", json!({ "op": "press" })),
+        "bad_setting"
+    );
+    assert_eq!(
+        reason(
+            &mut world,
+            "riggraph.gesture",
+            with(ray(0.0, 0.0), json!({ "op": "move" }))
+        ),
+        "bad_setting"
+    );
+    assert_eq!(
+        reason(&mut world, "riggraph.gesture", json!({ "op": "spin" })),
+        "bad_setting"
+    );
+    assert_eq!(
+        reason(
+            &mut world,
+            "riggraph.gesture",
+            with(ray(0.0, 0.0), json!({ "op": "press", "pick_size": -1.0 }))
+        ),
+        "bad_setting"
+    );
+    world.resource_mut::<super::RigGraphEditor>().selected = None;
+    assert_eq!(
+        reason(&mut world, "riggraph.gesture", json!({ "op": "toggle_mode" })),
+        "bad_setting"
+    );
+    assert_eq!(depth(&world), d0 + 3, "no refusal pushes an entry");
+}
+
+/// `riggraph.gesture` refuses explicit zero or non-finite `view_normal` values with `bad_setting`
+/// instead of silently falling back to `direction`, while omitted `view_normal` still defaults.
+#[test]
+fn riggraph_gesture_refuses_invalid_view_normal() {
+    let dir = regia_test_utils::unique_temp_dir("riggraph-gesture-view-normal");
+    let mut world = agent_world(&dir);
+    let mut anim = crate::anim::AnimEditor::default();
+    anim.set_rig(crate::anim::PreviewRig::demo(), None)
+        .expect("the preview rig loads");
+    world.insert_resource(anim);
+    let file = write_rig(&dir, "arms.riggraph.ron", ARM_RIG);
+    ok(&mut world, "riggraph.open", json!({ "path": path_text(&file) }));
+
+    let view = ok(&mut world, "riggraph.viewport", json!({ "active": true }));
+    let at: Vec<f64> = view["gizmos"]
+        .as_array()
+        .and_then(|g| g.iter().find(|g| g["control"] == "hand_l_ik"))
+        .and_then(|g| g["position"].as_array())
+        .map(|p| p.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    assert_eq!(at.len(), 3, "{view}");
+
+    for bad in [
+        json!([0.0, 0.0, 0.0]),
+        json!([1e300, 0.0, 0.0]),
+        json!([1e30, 0.0, 0.0]),
+    ] {
+        assert_eq!(
+            reason(
+                &mut world,
+                "riggraph.gesture",
+                json!({
+                    "op": "press",
+                    "origin": [at[0], at[1], at[2] + 2.0],
+                    "direction": [0.0, 0.0, -1.0],
+                    "view_normal": bad,
+                }),
+            ),
+            "bad_setting",
+            "invalid view_normal must be refused on press: {bad}"
+        );
+    }
+
+    // Omitting view_normal still defaults to direction and starts the gesture.
+    let pressed = ok(
+        &mut world,
+        "riggraph.gesture",
+        json!({
+            "op": "press",
+            "origin": [at[0], at[1], at[2] + 2.0],
+            "direction": [0.0, 0.0, -1.0],
+        }),
+    );
+    assert_eq!(pressed["gesture"]["kind"], "move", "{pressed}");
+
+    for bad in [json!([0.0, 0.0, 0.0]), json!([1e300, 0.0, 0.0])] {
+        assert_eq!(
+            reason(
+                &mut world,
+                "riggraph.gesture",
+                json!({
+                    "op": "move",
+                    "origin": [at[0] + 0.03, at[1] + 0.05, at[2] + 2.0],
+                    "direction": [0.0, 0.0, -1.0],
+                    "view_normal": bad,
+                }),
+            ),
+            "bad_setting",
+            "invalid view_normal must be refused on move: {bad}"
+        );
+    }
+    ok(&mut world, "riggraph.gesture", json!({ "op": "cancel" }));
     let _ = std::fs::remove_dir_all(&dir);
 }

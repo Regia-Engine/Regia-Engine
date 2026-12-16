@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Comment frames (ADR-9970; P-186): the grips of a frame (header, edges, corners), what a
 //! drag of each does to the frame, and the nodes a frame carries when its header moves it.
-//! Pure functions; a panel draws and drags with them.
+//! Geometry functions are pure; tint controls draw from the host's current theme.
 
 use egui::{Rect, Vec2, pos2, vec2};
 
@@ -158,4 +158,48 @@ pub fn carry<K: Clone>(nodes: &[(K, [f32; 2])], travel: Vec2) -> Vec<(K, [f32; 2
         .iter()
         .map(|(node, at)| (node.clone(), [at[0] + travel.x, at[1] + travel.y]))
         .collect()
+}
+
+/// Whether `child` is fully contained in `parent`, excluding identical rectangles.
+/// Inferring membership from bounds avoids saved parent links and containment cycles.
+#[must_use]
+pub fn contains_frame(parent: ([f32; 2], [f32; 2]), child: ([f32; 2], [f32; 2])) -> bool {
+    parent != child && holds(parent.0, parent.1, child.0) && holds(parent.0, parent.1, child.1)
+}
+
+/// Theme palette and keyboard-editable sRGB channels for a user-selected frame tint.
+/// Returns whether a control changed the tint. Geometry follows the current UI style.
+pub fn tint_picker(ui: &mut egui::Ui, color: &mut [u8; 3]) -> bool {
+    let before = *color;
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        for (name, tint) in [
+            (tr!("ed-graph-kit-frame-tint-signal", "Accent"), tokens.signal),
+            (tr!("ed-graph-kit-frame-tint-ok", "Success"), tokens.accents.ok),
+            (tr!("ed-graph-kit-frame-tint-warn", "Warning"), tokens.warn),
+            (tr!("ed-graph-kit-frame-tint-error", "Error"), tokens.error),
+            (tr!("ed-graph-kit-frame-tint-neutral", "Neutral"), tokens.line),
+        ] {
+            let stroke = egui::Stroke {
+                color: tint,
+                ..ui.visuals().widgets.noninteractive.bg_stroke
+            };
+            if ui.add(egui::Button::new(name).stroke(stroke)).clicked() {
+                let [r, g, b, _] = tint.to_srgba_unmultiplied();
+                *color = [r, g, b];
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        for (channel, name) in color.iter_mut().zip([
+            tr!("ed-graph-kit-frame-tint-red", "Red"),
+            tr!("ed-graph-kit-frame-tint-green", "Green"),
+            tr!("ed-graph-kit-frame-tint-blue", "Blue"),
+        ]) {
+            ui.label(&name);
+            let response = ui.add(egui::DragValue::new(channel).range(0..=255));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, &name));
+        }
+    });
+    *color != before
 }

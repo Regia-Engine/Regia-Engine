@@ -61,6 +61,10 @@ pub mod lua_mods;
 pub mod material_editor;
 pub mod mesh_source;
 pub mod model_report;
+// The per-node glTF view over the agent protocol (`editor.model_nodes`).
+pub mod model_nodes;
+// The per-part placement and tint preview over the agent protocol (`editor.model_preview`).
+pub mod model_preview;
 pub mod outliner;
 pub mod outliner_folders;
 pub mod outliner_query;
@@ -92,6 +96,7 @@ pub mod static_moves;
 pub mod system_info;
 pub mod terrain_tool;
 pub mod tests_panel;
+pub mod texture_targets;
 pub mod theme;
 pub mod theme_panel;
 pub mod theme_panel_agent;
@@ -588,6 +593,9 @@ pub mod render_debug_panel;
 // The shared preview scene of the asset editors: lighting presets, environment intensity, floor and
 // auto-rotate, `editor.preview_scene` (ADR-7771).
 pub mod preview_scene;
+// The viewport's preview sun and sky: its direction, the popup that aims it and the one-step add to
+// the level (ADR-13270).
+pub mod preview_sun;
 // Outliner rows (ADR-7772): configuration warnings, change kind in place, columns, tags, row
 // colors, badges and the unique-name marker.
 pub mod change_kind;
@@ -834,6 +842,8 @@ pub mod audio_acoustics_panel;
 pub mod large_project_soak;
 // Navigation placement tools: links, anchors and per-triangle area paint (`editor.nav_place_link`, ADR-11424).
 pub mod nav_link_tools;
+// Entity references as text: copy a guid or hierarchy path, resolve it, paste it into a field (ADR-13232).
+pub mod entity_reference;
 // The viewport pane context menu: Play from here (ADR-13225).
 pub mod viewport_context_menu;
 // The launch bar's debug overlays: what a launched or separate-process game draws (ADR-13225).
@@ -858,6 +868,8 @@ pub mod prefab_menu;
 pub mod window_session;
 // The Play button repeats the last play mode; Quick settings chooses the default (ADR-13366).
 pub mod play_memory;
+// Every pane's editor camera across a play session: the restore-after-play preference (ADR-14929).
+pub mod play_cameras;
 // The Console Variables panel: the console variable registry in list order, park and value source (ADR-13366).
 pub mod console_vars_panel;
 // The 2D pane zoom readout, steps, presets and selection framing (ADR-12771).
@@ -970,3 +982,87 @@ pub mod radial_menu;
 pub mod model_prefab;
 // The input-method candidate window sits on the text caret (ADR-13934).
 pub mod ime_place;
+
+// Shared box handles for every volume-like component (`editor.volume_handles`, ADR-14141).
+pub mod volume_handles;
+// Per-pane camera modes: follow selection, rotation lock, field-of-view keys (`editor.pane_camera_mode`, ADR-14911).
+pub mod pane_nav_modes;
+// Launched-game IDE code watch, coalesced reload, structured diagnostics (`editor.launch_code_watch`, ADR-14453).
+pub mod launch_code_watch;
+// Terrain region mask: paint, subtract, show/hide, invert and clear (`editor.terrain_mask`, ADR-14465).
+pub mod terrain_mask;
+// Content Browser list columns, sorting, CSV export, flat recursive view and folder lock (`editor.content_columns`, ADR-13687).
+pub mod content_columns;
+// Place and replace with the Content Browser's asset, and the drop modifiers (ADR-14938).
+pub mod content_place;
+
+// A viewport pane's forced level of detail (`editor.set_viewport { lod }`, ADR-14956).
+pub mod pane_lod;
+
+// Mesh-data show flags: normals, tangents, vertices and pivots of the selection (ADR-14956).
+pub mod mesh_data_overlay;
+
+// The per-pane information overlay and `editor.viewport_info` (VPD-08, ADR-14912).
+pub mod pane_info;
+// Orthographic panes: the clip range fitted to the level or selection and linked pans and zooms (`editor.ortho_panes`, ADR-14910).
+pub mod ortho_panes;
+
+// Spline water bodies: rivers, lakes and ocean edges that carve the terrain (`editor.water_spline`, ADR-14915).
+pub mod water_spline;
+// Content Browser Copy submenu forms and pasted-reference resolution (`editor.asset_copy`, ADR-14936).
+pub mod content_copy_forms;
+// Content Browser Open in terminal / external program / file manager (`editor.open_external`, ADR-14936).
+pub mod content_external;
+// Entity-per-file level storage options, conversion, and git entity status (VCS-12, ADR-14901).
+pub mod level_storage;
+// Picking a loaded model on the off-screen orbit stage (`editor.model_pick`).
+pub mod model_pick;
+// Multi-frame profiler timeline range analysis, worker, and editor methods (`editor.profiler_*`, ADR-14888).
+pub mod profiler_range;
+// Timeline tab range strip, virtualized timer table, and span search (ADR-15101).
+pub mod profiler_timeline_ui;
+// Task links, critical path and per-core context switches for one frame (ADR-15118).
+pub mod profiler_task_graph;
+pub mod task_graph;
+pub mod task_graph_layout;
+// Timeline tab drawing of one frame's task links, critical path and context switches (ADR-15124).
+pub mod profiler_task_graph_ui;
+// Profiler capture menu: snapshot, markers, recent captures, rename and delete (ADR-15117).
+pub mod profiler_captures;
+// CSV export of profiler tables (`editor.profiler_export`, ADR-15116).
+pub mod profiler_csv;
+// Interactive UV editor data model, deterministic UV ops, checker preview and agent surface (`editor.uv_*`, ADR-14250).
+pub mod uv_editor;
+// Face-by-face grid cubes on a movable plane, baked as ordinary blockout brushes (ADR-15105).
+pub mod grid_block;
+// Recent AI ticks for the behavior tree and state tree editors: scrub, change jumps, enter/exit breaks (ADR-15129).
+pub mod ai_history;
+// Screenshot references and tolerance comparison for functional tests (ADR-15129).
+pub mod screenshot_compare;
+// Tests panel view model: paths, filter, grouping, presets, CSV (ADR-15129).
+pub mod tests_view;
+// A pane's view changes and camera steps (`editor.pane_view`, `editor.camera_step`, ADR-12769).
+pub mod pane_view;
+// The viewport panes' axis orientation widget (ADR-12769).
+pub mod axis_widget;
+// Remote and separate-process profiling sessions, LAN discovery, device claims, and Tracy hand-off (ADR-14889).
+pub mod remote_sessions;
+// Sessions panel: instance groups, the discovery pump, and per-tool pins (ADR-15242).
+pub mod physics_recorder_panel;
+pub mod sessions_panel;
+// Convert to graph: a preset material becomes an editable material graph (`editor.material_convert_to_graph`, ADR-13386).
+pub mod material_convert;
+// Material analyzer: groups preset materials by base and parameter set (`editor.material_analyze`, ADR-13386).
+pub mod material_analyzer;
+// Sequence ▸ Render Queue: batch sequence render queue panel and agent methods (ADR-14896).
+pub mod render_queue_panel;
+// Tag manager: the declared gameplay tag tree, tag edits as undo steps, redirects and the inspector tag picker (`editor.tag_*`, ADR-13416).
+pub mod tag_manager;
+// The entity-kind picker's list rules: recent picks, favorite toggle and reorder (ADR-13268).
+pub mod kind_picks;
+// Recently placed, favorites, kind descriptions and quick create, kept per project (`editor.create_picks`, ADR-13268).
+pub mod create_picks;
+// Dock drop targets and the Move to dock map (`editor.panel_move`, ADR-13290).
+pub mod dock_targets;
+// One-click conversion of mesh sources to virtual geometry (meshlets, ADR-15261).
+pub mod virtual_geometry;

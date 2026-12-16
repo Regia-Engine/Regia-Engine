@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/motor.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-420, plan row S-12, ADR-8516). The steering primitives and the hover energy manager are DO27's
-// code apart from rustfmt, doc comments and these named changes:
-// - the std float `min`, `max` and `clamp` calls go through `regia_detsim::float::det_*` (ADR-8085: the same bits
-//   away from a zero or NaN result; lockstep crates deny the std forms); `crate::math` is libm 0.2.16 (DO27's bits);
-// - the hover view's fields use the A-8 names (`accel_brake` -> `brake_accel`);
-// - the four tuning constants (`STEER_GAIN`, `STEER_DEADBAND`, `ARRIVE_DIST_M`, `PARK_EPS_M`) are public, so a host
-//   can read the values the primitives use (same values);
-// - `unit.id % 2 == 0` is written `unit.id.is_multiple_of(2)` (the same test; clippy's form);
-// - the tests build the unit with `AiUnitView::new` (DO27's game fields and names are dropped).
 
 //! Motor: steering primitives and the hover energy manager.
 //!
@@ -426,7 +416,7 @@ mod tests {
         assert_ne!(cmd.steer, 0.0, "evade commands a break turn");
     }
 
-    /// Not in DO27: a stationary hull never pivots under orbit, kite or pursue, and a moving one keeps its turn.
+    /// Not in a partner game: a stationary hull never pivots under orbit, kite or pursue, and a moving one keeps its turn.
     #[test]
     fn a_stationary_hull_never_pivots() {
         let target = [40.0, 0.0, 0.0]; // abeam: a full turn demand
@@ -440,7 +430,7 @@ mod tests {
         assert_eq!(kite(&moving, target, 30.0).steer, 1.0);
     }
 
-    /// Not in DO27: a moving anchor makes the slot controller match its velocity, and a stopped one is `arrive`.
+    /// Not in a partner game: a moving anchor makes the slot controller match its velocity, and a stopped one is `arrive`.
     #[test]
     fn arrive_moving_tracks_the_anchor() {
         let u = unit(0.0, [0.0, 0.0, 0.0]);

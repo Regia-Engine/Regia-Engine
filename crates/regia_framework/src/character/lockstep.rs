@@ -32,7 +32,8 @@ use super::{
 
 /// Puts a character on the lockstep walker: the walker state, the match's world and the settings
 /// [`CharacterMovement`] has no field for. The sim state is [`LockstepWalker::state`]; snapshot it
-/// with the rest of the lockstep state.
+/// with the rest of the lockstep state. The component also has a snapshot/hash codec that retains
+/// its world, jump and suit settings alongside that state.
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct LockstepWalker {
     /// The walker's sim state (position, velocity, timers, fuel, landing speed).
@@ -182,6 +183,68 @@ pub fn step_character_lockstep(
     Some(report)
 }
 
+impl<M: DetMover + ?Sized> regia_detsim::walker::CharacterStep<M> for CharacterMovement {
+    type State = LockstepWalker;
+    type Input = WalkerInput;
+    type Output = WalkerReport;
+
+    /// Advance the supplied lockstep state with the existing parameter mapping and step.
+    /// Presentation write-back remains the responsibility of `step_character_lockstep`.
+    fn step(
+        &self,
+        mover: &M,
+        walker: &mut LockstepWalker,
+        input: &WalkerInput,
+        tick: regia_detsim::walker::StepTick<'_>,
+    ) -> WalkerReport {
+        let _fp = tick.mode.enter_step();
+        let params = walker_params(self, walker);
+        let context = regia_detsim::walker::WalkerContext {
+            world: &walker.world,
+            mover,
+        };
+        regia_detsim::walker::CharacterStep::step(&params, &context, &mut walker.state, input, tick)
+    }
+}
+
+impl regia_detsim::state::DetState for LockstepWalker {
+    const STATE_TAG: [u8; 8] = *b"fwwalker";
+    const STATE_VERSION: u32 = 1;
+
+    fn save(&self, w: &mut regia_detsim::state::DetWriter) {
+        regia_detsim::state::DetState::save(&self.state, w);
+        w.raw(&self.world.to_le_bytes());
+        w.put(&self.jump);
+        w.put(&self.suit);
+    }
+
+    fn load(r: &mut regia_detsim::state::DetReader<'_>) -> Result<Self, regia_detsim::state::DetStateError> {
+        let state = <WalkerState as regia_detsim::state::DetState>::load(r)?;
+        let mut bytes = [0u8; WorldPhysics::BYTES];
+        bytes.copy_from_slice(r.raw(WorldPhysics::BYTES)?);
+        let world =
+            WorldPhysics::from_le_bytes(bytes).map_err(regia_detsim::state::DetStateError::bad_value)?;
+        Ok(Self {
+            state,
+            world,
+            jump: r.take()?,
+            suit: r.take()?,
+        })
+    }
+}
+
+impl regia_detsim::walker::StateHash for LockstepWalker {
+    fn hash_into(&self, m: &mut regia_detsim::hash::Mix) {
+        regia_detsim::walker::StateHash::hash_into(&self.state, m);
+        m.f32(self.world.gravity_m_s2);
+        m.f32(self.world.air_density_kg_m3);
+        m.u64(u64::from(self.world.vacuum));
+        m.u64(u64::from(self.world.to_le_bytes()[WorldPhysics::BYTES - 1]));
+        m.fold(&self.jump);
+        m.fold(&self.suit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use regia_detsim::walker::FlatMover;
@@ -319,5 +382,76 @@ mod tests {
             );
         }
         assert!(worst < 1.0e-3, "positions differ by up to {worst} m");
+    }
+}
+
+#[cfg(test)]
+mod shared_step_tests {
+    use super::*;
+    use regia_detsim::walker::{CharacterStep, FlatMover, StepTick};
+
+    #[test]
+    fn shared_character_trait_keeps_lockstep_component_bits() {
+        let movement = CharacterMovement::default();
+        let mut component = LockstepWalker::new(&movement, &Transform::default(), WorldPhysics::EARTH, true);
+        let params = walker_params(&movement, &component);
+        let mut direct = component.state;
+        let mover = FlatMover::new(0.0);
+        for i in 0u64..180 {
+            let input = WalkerInput {
+                move_z: -0.75,
+                jump_pressed: i.is_multiple_of(60),
+                crouch: i % 80 < 20,
+                ..WalkerInput::default()
+            };
+            let expected = walker::step(&params, &component.world, &mover, &mut direct, &input, 1.0 / 60.0);
+            let got = CharacterStep::step(
+                &movement,
+                &mover,
+                &mut component,
+                &input,
+                StepTick {
+                    dt: 1.0 / 60.0,
+                    mode: regia_detsim::walker::Mode::Strict,
+                    math: &regia_detsim::walker::PinnedLibm,
+                },
+            );
+            assert_eq!(expected, got);
+            assert_eq!(
+                regia_detsim::state::snapshot(&direct, i).expect("valid test fixture"),
+                regia_detsim::state::snapshot(&component.state, i).expect("valid test fixture")
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod saved_component_tests {
+    use super::*;
+    use regia_detsim::state::{restore, snapshot};
+    use regia_detsim::walker::StateHash;
+
+    #[test]
+    fn component_snapshot_and_hash_include_world_and_suit_settings() {
+        let component = LockstepWalker::new(
+            &CharacterMovement::default(),
+            &Transform::default(),
+            WorldPhysics::EARTH,
+            true,
+        );
+        let bytes = snapshot(&component, 17).expect("valid test fixture");
+        let (tick, back): (u64, LockstepWalker) = restore(&bytes).expect("valid test fixture");
+        assert_eq!(tick, 17);
+        assert_eq!(bytes, snapshot(&back, 17).expect("valid test fixture"));
+        assert_eq!(component.state_hash(), back.state_hash());
+        let mut world = component.clone();
+        world.world.gravity_m_s2 += 1.0;
+        let mut jump = component.clone();
+        jump.jump = Some(JumpRule::Velocity(3.0));
+        let mut suit = component.clone();
+        suit.suit = Some(SuitFlight::ROCKET);
+        for changed in [world, jump, suit] {
+            assert_ne!(changed.state_hash(), component.state_hash());
+        }
     }
 }

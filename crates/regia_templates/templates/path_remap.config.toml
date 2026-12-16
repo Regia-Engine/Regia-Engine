@@ -107,3 +107,19 @@ rustflags = [
     "--remap-path-prefix=/mnt=/builder",
     "--remap-path-prefix=/Users=/builder",
 ]
+
+# Cook determinism (ADR-7878): `cc` appends these after each C++ crate's own flags. No FMA
+# contraction, and astcenc's ISA-specific invariance define undone, so every host cooks the same
+# bytes as the engine. Cargo reads `[env]` only from the build root, so the game carries them.
+[env]
+CXXFLAGS_x86_64_unknown_linux_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_aarch64_apple_darwin = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_x86_64_apple_darwin = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_aarch64_apple_ios = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_aarch64_apple_ios_sim = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_aarch64_linux_android = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_x86_64_linux_android = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_x86_64_pc_windows_gnu = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_wasm32_unknown_unknown = "-ffp-contract=off -UASTCENC_NO_INVARIANCE"
+CXXFLAGS_x86_64_pc_windows_msvc = "/UASTCENC_NO_INVARIANCE"

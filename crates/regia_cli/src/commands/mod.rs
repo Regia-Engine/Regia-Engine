@@ -9,6 +9,7 @@ pub mod assets_font_subset;
 pub mod assets_ids;
 pub mod assets_import_rules;
 pub mod assets_query;
+pub mod assets_redirects;
 pub mod assets_texture_sets;
 pub mod assets_trust;
 pub mod assets_validate;
@@ -94,7 +95,7 @@ pub mod assets_contract;
 
 // glTF source material lint and opt-in metadata fixes (ADR-8061).
 pub mod assets_lint_materials;
-// `regia terrain passages import|export`: DO27's `do27-tunnels/1` and `<map>.passages.ron` (ADR-8112).
+// `regia terrain passages import|export`: a partner game's `partner-tunnels/1` and `<map>.passages.ron` (ADR-8112).
 pub mod terrain;
 // `regia play-gate replay|check`: a key track against a log (ADR-8403).
 pub mod play_gate;
@@ -138,3 +139,16 @@ mod package_parity_proof;
 mod package_parity_trace;
 // `regia foliage adopt|auto-rig`: the foliage auto-rig and the adopt migrator (spec 141 § 9.1, § 11.2, ADR-10995).
 pub mod foliage;
+// `regia loc lint-text`: spelling, emoji and sentence-case checks of player text (ADR-14449).
+pub mod loc_lint_text;
+pub mod text_lint;
+// `regia input lint|diff`: shared keys, unbound actions and layout labels of input files (ADR-14449).
+pub mod input_lint;
+// `regia audio levels`: peak, RMS, clipping and edge silence of audio files (ADR-14449).
+pub mod audio_levels;
+// `regia update keygen|manifest|verify`: signed self-update manifests (regia_update, ADR-14850).
+pub mod update_sign;
+// `regia feel compare | record`: feel recordings against blessed baselines (ADR-14792).
+pub mod feel;
+// Headless sequence and render-queue execution for `regia render --sequence | --queue` (ADR-14896).
+pub mod render_queue;

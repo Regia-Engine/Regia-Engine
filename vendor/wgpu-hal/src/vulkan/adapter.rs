@@ -3043,7 +3043,20 @@ impl super::Adapter {
             .queue_priorities(&[1.0]);
         let mut family_infos = Vec::from([family_info]);
 
+        // Regia patch (ADR-14604): present id and present wait for the host's present timing,
+        // when the host asked for them and the adapter supports both (`regia_present_wait.rs`).
+        let mut regia_present_id =
+            vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut regia_present_wait =
+            vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
         let mut pre_info = vk::DeviceCreateInfo::default();
+        if self.regia_present_wait_supported(&enabled_extensions) {
+            enabled_extensions.push(khr::present_id::NAME);
+            enabled_extensions.push(khr::present_wait::NAME);
+            pre_info = pre_info
+                .push_next(&mut regia_present_id)
+                .push_next(&mut regia_present_wait);
+        }
 
         if let Some(callback) = callback {
             callback(super::CreateDeviceCallbackArgs {
@@ -3099,6 +3112,33 @@ impl super::Adapter {
                 0,
             )
         }
+    }
+
+    /// Regia patch (ADR-14604): whether `open_with_callback` enables `VK_KHR_present_id` and
+    /// `VK_KHR_present_wait` for a device enabling `enabled_extensions`.
+    fn regia_present_wait_supported(&self, enabled_extensions: &[&'static CStr]) -> bool {
+        use super::regia_present_wait::{enable_present_wait, present_wait_wanted};
+        let wanted = present_wait_wanted();
+        let swapchain_enabled = enabled_extensions.contains(&khr::swapchain::NAME);
+        let extensions_listed = self.phd_capabilities.supports_extension(khr::present_id::NAME)
+            && self.phd_capabilities.supports_extension(khr::present_wait::NAME);
+        if !enable_present_wait(wanted, swapchain_enabled, extensions_listed, true) {
+            return false;
+        }
+        let Some(ref get_device_properties) = self.instance.get_physical_device_properties else {
+            return false;
+        };
+        let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        let mut features2 = vk::PhysicalDeviceFeatures2KHR::default()
+            .push_next(&mut present_id)
+            .push_next(&mut present_wait);
+        // SAFETY: `self.raw` is a physical device of this instance, and the chained structures
+        // belong to the two extensions the device lists.
+        unsafe { get_device_properties.get_physical_device_features2(self.raw, &mut features2) };
+        let features_supported =
+            present_id.present_id == vk::TRUE && present_wait.present_wait == vk::TRUE;
+        enable_present_wait(wanted, swapchain_enabled, extensions_listed, features_supported)
     }
 }
 

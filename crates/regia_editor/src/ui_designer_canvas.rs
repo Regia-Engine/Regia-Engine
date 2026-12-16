@@ -1330,7 +1330,7 @@ mod tests {
 
     /// Two absolutely placed panels side by side and one column of three flow panels.
     const DOC: &str = r#"(
-    version: 12,
+    version: 13,
     root: (
         style: (size: (Percent(100), Percent(100))),
         children: [

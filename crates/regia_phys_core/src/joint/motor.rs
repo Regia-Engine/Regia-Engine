@@ -246,7 +246,12 @@ impl MotorJoint {
 
     /// The linear impulse magnitude (Box3D's `b3GetMotorJointForce` before the `inv_h` scale).
     pub(crate) fn linear_impulse(&self) -> f32 {
-        (self.linear_velocity_impulse + self.linear_spring_impulse).length()
+        self.linear_impulse_vec().length()
+    }
+
+    /// World-space linear impulse (`N*s`) of the velocity and spring rows.
+    pub(crate) fn linear_impulse_vec(&self) -> Vec3 {
+        self.linear_velocity_impulse + self.linear_spring_impulse
     }
 
     /// The constraint torque (Box3D's `b3GetMotorJointTorque`).

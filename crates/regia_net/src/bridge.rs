@@ -477,7 +477,9 @@ impl ServerBridge {
                     crate::model::mark_peer_interrupted(world, peer, false);
                     out.push(event);
                 }
-                ServerEvent::Rejected { .. } | ServerEvent::QualityChanged { .. } => out.push(event),
+                ServerEvent::Rejected { .. }
+                | ServerEvent::QualityChanged { .. }
+                | ServerEvent::PasswordRefused { .. } => out.push(event),
             }
         }
         for peer in bad {

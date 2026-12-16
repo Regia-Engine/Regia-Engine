@@ -33,7 +33,7 @@ pub use container::TagContainer;
 pub use name::{MAX_SEGMENT_LEN, MAX_TAG_DEPTH, MAX_TAG_NAME_LEN, Tag, TagError, fnv1a64, validate_tag_name};
 pub use query::{MAX_QUERY_DEPTH, MAX_QUERY_NODES, TagLookup, TagQuery};
 pub use registry::{
-    TAG_TABLE_FORMAT_VERSION, TagDecl, TagDiagnostic, TagEntry, TagRegistry, TagTable,
+    TAG_REDIRECT_PREFIX, TAG_TABLE_FORMAT_VERSION, TagDecl, TagDiagnostic, TagEntry, TagRegistry, TagTable,
     tag_table_migration_sources, tag_table_schema_fingerprint,
 };
 
@@ -76,20 +76,30 @@ impl Plugin for TagPlugin {
     }
 }
 
-/// `PostUpdate`: repairs an unsorted container loaded from a scene file and raises
-/// [`TagsChanged`] for every container that changed.
+/// `PostUpdate`: repairs an unsorted container loaded from a scene file, replaces redirected
+/// (renamed) tags with their targets, and raises [`TagsChanged`] for every container that
+/// changed.
+///
+/// Redirects are applied when the container changed or when the [`TagRegistry`] changed (it was
+/// installed or replaced). A table that arrives after the container was first reported still
+/// rewrites settled containers on that update.
 #[tracing::instrument(skip_all, target = "regia_framework", name = "tags_report_changes")]
 fn report_tag_changes(
+    registry: Res<TagRegistry>,
     mut changed: MessageWriter<TagsChanged>,
     mut query: Query<(Entity, &mut TagContainer, &mut TagSnapshot)>,
 ) {
+    // One check for the whole pass. An unchanged registry keeps the per-container skip, so a
+    // frame with no tag edits does not walk container contents.
+    let registry_changed = registry.is_changed();
     for (entity, mut container, mut snapshot) in &mut query {
-        if !container.is_changed() {
+        if !container.is_changed() && !registry_changed {
             continue;
         }
         if !container.is_normalized() {
             container.normalize();
         }
+        registry.apply_redirects(container.bypass_change_detection());
         let added: Vec<Tag> = container.iter().filter(|tag| !snapshot.0.contains(tag)).collect();
         let removed: Vec<Tag> = snapshot
             .0
@@ -191,6 +201,85 @@ mod tests {
         }
         app.update();
         assert!(drain(&app, &mut cursor).is_empty());
+    }
+
+    #[test]
+    fn a_container_holding_a_renamed_tag_holds_the_new_tag_after_load() {
+        let mut app = app();
+        let table = TagTable::from_ron(
+            r#"(version: 1, tags: [
+                (name: "Load.Status.Burning"),
+                (name: "Load.Combat.Burn", description: "redirect:Load.Status.Burning"),
+            ])"#,
+        )
+        .expect("table");
+        app.insert_resource(TagRegistry::from_table(&table).expect("registry"));
+        let mut cursor = MessageCursor::default();
+        // A saved container that still names the old tag (as a scene load inserts it).
+        let entity = app
+            .world_mut()
+            .spawn(TagContainer::from_names(["Load.Combat.Burn"]).expect("names"))
+            .id();
+        app.update();
+        let held = app.world().get::<TagContainer>(entity).expect("container");
+        assert_eq!(held.names(), vec!["Load.Status.Burning"]);
+        let registry = app.world().resource::<TagRegistry>();
+        assert!(registry.check_container("level", held).is_empty());
+        assert!(held.iter().all(|tag| registry.contains(tag)));
+        assert_eq!(
+            drain(&app, &mut cursor),
+            vec![TagsChanged {
+                entity,
+                added: vec![t("Load.Status.Burning")],
+                removed: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn a_registry_installed_after_the_first_update_rewrites_settled_containers() {
+        let mut app = app();
+        let mut cursor = MessageCursor::default();
+        let entity = app
+            .world_mut()
+            .spawn(TagContainer::from_names(["Late.Combat.Burn"]).expect("names"))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<TagContainer>(entity)
+                .expect("container")
+                .names(),
+            vec!["Late.Combat.Burn"],
+            "the empty startup registry has nothing to rewrite"
+        );
+        drain(&app, &mut cursor);
+
+        let table = TagTable::from_ron(
+            r#"(version: 1, tags: [
+                (name: "Late.Status.Burning"),
+                (name: "Late.Combat.Burn", description: "redirect:Late.Status.Burning"),
+            ])"#,
+        )
+        .expect("table");
+        app.insert_resource(TagRegistry::from_table(&table).expect("registry"));
+        app.update();
+        let held = app.world().get::<TagContainer>(entity).expect("container");
+        assert_eq!(held.names(), vec!["Late.Status.Burning"]);
+        assert!(
+            app.world()
+                .resource::<TagRegistry>()
+                .check_container("level", held)
+                .is_empty()
+        );
+        assert_eq!(
+            drain(&app, &mut cursor),
+            vec![TagsChanged {
+                entity,
+                added: vec![t("Late.Status.Burning")],
+                removed: vec![t("Late.Combat.Burn")]
+            }]
+        );
     }
 
     #[test]

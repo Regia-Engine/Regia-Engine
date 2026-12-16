@@ -76,7 +76,7 @@ fn migrating_twice_changes_nothing() {
 
 #[test]
 fn a_newer_meta_is_refused() {
-    // v3 is current since ADR-10569: the first version past it is the newer one.
+    // The first version past the current one is refused.
     let newer = meta_text(META_FORMAT_VERSION + 1, Some("(lossless_clips: true)"));
     match MetaSidecar::from_ron(newer.as_bytes()) {
         Err(MetaError::UnsupportedVersion { found, supported })

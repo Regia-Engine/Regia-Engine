@@ -100,7 +100,7 @@ target as unavailable (§ 2.5). A requirement cycle is `chunk_cycle`.
 authored registry tag `optional_references` lists path globs of targets (chunk-rule spelling); such a `base` reference is a
 warning with code `chunk_base_reference` (`check_references_with`). A per-field schema waits for a cooked-header bump.
 
-**Closure content** *(as built, ADR-8092, DO27-absorb row C-03)*: `[cook.chunk_options] content = "closure"` (default `"all"`,
+**Closure content** *(as built, ADR-8092, partner-absorb row C-03)*: `[cook.chunk_options] content = "closure"` (default `"all"`,
 the algorithm above) makes the shipped set the dependency closure of the **entry points**: every asset a rule's `entry` globs
 match, plus the startup ids. Step 0 computes that set; steps 1-4 then run over shipped assets only, so `include` and `tags`
 place shipped assets but never ship one, and step 2's base default applies to shipped assets only. An asset outside the set
@@ -116,10 +116,11 @@ placement only: a dependency of an entry still ships (in `base`, as an unclaimed
 
 ```ron
 ContentManifest(
-    format_version: 1,
+    format_version: 2,                   // v1 still parses; sequence defaults to 0 (ADR-14077)
     build_id: "2026.10.28-1",            // from Regia.toml version + build_number + cook hash
     platform: "linux",
     compatible_with: [],                 // other build ids this build accepts as a base (DLC)
+    sequence: 0,                         // a verified manifest below the running sequence is refused
     chunks: [
         (name: "base",  file: "base.fpak",  size: 412345678, hash: "<blake3 hex>", delivery: Install,
          requires: [], overrides: false, mount_order: 0, assets: 9120),
@@ -450,8 +451,23 @@ checked before the manifest is read against the keys of `content-trust.ron`, coo
 `regia assets keygen` / `regia assets sign`; `content.update` adopts a verified manifest; codes
 `content_signature_invalid`, `content_signature_missing`, `content_key_in_project`) and **size-budget gating in CI**
 (`regia assets chunks --max-size SIZE [--max-total SIZE] [--measure disk|memory] [--json]`, exit 1 with
-`content_size_budget`). Still open: rollback protection, signed DLC entries fetched from a host, persisting an adopted
-manifest. See `book/agents/content-trust.md`.
+`content_size_budget`). Built since (ADR-14077): rollback protection (`content_manifest_rollback` when a verified
+manifest's `sequence` is below the running one), a signed DLC entry fetched from the host (`<chunk>.chunk.ron` and
+`<chunk>.chunk.ron.sig`), and an install-directory cache of the signed bytes
+(`content-manifest.adopted.ron`, `content-manifest.adopted.ron.sig`, and
+`content-manifest.adopted.packaged-hash`). The next open uses that cache only when the signature verifies, the
+platform matches, the packaged manifest accepts the build, and the sequence is strictly greater or the packaged
+bytes are unchanged. Every read of an adopted or install-directory file is capped at
+`MAX_MANIFEST_FILE_BYTES` (16 MiB, the same cap as the host fetch); a larger file is skipped unread. An update
+that does not verify (unsigned under `Optional`, or no signature at all) removes the three adopted files, so a
+later open falls back to the packaged manifest instead of an older signed build. A read error on the packaged
+manifest other than "not found" fails the update with `io` and keeps the running manifest.
+
+Known limit (base anchoring, ADR-14194): the open checks an adopted manifest against the *packaged* manifest's
+`compatible_with`, while a fetch checks against the *running* manifest. A chain A (packaged) → B → C, where C
+names B but not A as a base, is accepted live but refused after a restart, and the game runs B's predecessor
+(the packaged A) until the host serves a manifest A accepts. Publishers who chain updates keep every shipped
+packaged build in `compatible_with`. See `book/agents/content-trust.md`.
 
 Built since (CT-27, ADR-8699): **per-project chunk budgets**. `Regia.toml` `[content.budgets]` holds optional
 `measure`, `max_size`, `max_total` and `chunks = { <chunk> = SIZE }`, also per target under
@@ -610,6 +626,14 @@ including when advisory cook validation is `Off` or `Warn`. `content_dependency_
 from the shipped root to the failing edge. Cycles of asset references are legal and visited once.
 A malformed registry fails with `content_registry_invalid`; only an absent registry can use the
 legacy manifest fallback. The existing per-referrer `optional_references` tag may intentionally
-exclude a known target matched by its path glob. Unknown IDs do not have paths and cannot be
-made optional by that tag. Field-level optional-reference syntax remains deferred (parked, O-SPECOUT, ADR-10625). Existing
+exclude a known target matched by its path glob. A `field:<ident>(.<ident>)*` token in the same
+tag marks a dependency that has no registry path as optional only when the referrer's
+`reference_fields` tag (comma-separated `<field.path>=<asset id>` entries) names that dependency
+under the same field path or a path below it (`field:material` matches `material.albedo`, not
+`materials.0`), because cooked dependency lists still have no field names (ADR-7236, ADR-14077,
+ADR-14194). A malformed token in either tag is an `optional_reference_syntax` error reported by
+`check_references_with` against the referrer (its chunk, else `base`); the valid tokens beside it
+still apply. The publication integrity check still reports a dependency that is not in the
+registry as `unknown_registry_id`; the field token only feeds the optional set the reference
+checks read. Existing
 unwritten-asset and pak hash/length checks remain in place. No serialized format changes.

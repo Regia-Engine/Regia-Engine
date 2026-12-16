@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The desync bundle, `*.desync.ron` version 1 (spec 120 § 7.6 and § 12.4, a DO27 design; ADR-8455).
+//! The desync bundle, `*.desync.ron` version 1 (spec 120 § 7.6 and § 12.4, a partner game design; ADR-8455).
 //!
 //! A bundle holds what an offline replay needs to step a diverged lockstep match again: the
 //! last agreed snapshot (opaque game bytes), every frame after it (each seat's input bytes, in
@@ -536,7 +536,7 @@ impl DesyncBundle {
             if frame.inputs.len() > MAX_BUNDLE_SEATS || frame.membership.len() > MAX_BUNDLE_SEATS {
                 return bad(format!("tick {}: more than {MAX_BUNDLE_SEATS} seats", frame.tick));
             }
-            // Seat order is the step order on every path (DO27's offline replay walked a map).
+            // Seat order is the step order on every path (a partner game's offline replay walked a map).
             frame.inputs.sort_by_key(|i| i.seat);
             if frame.inputs.windows(2).any(|w| w[0].seat == w[1].seat) {
                 return bad(format!("tick {}: a seat is listed twice", frame.tick));

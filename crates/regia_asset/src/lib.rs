@@ -121,6 +121,8 @@ pub mod import_presets;
 
 #[cfg(all(feature = "dev-assets", not(target_os = "android")))]
 pub mod hot_reload;
+// Old-path redirects recorded by asset moves (ADR-14445).
+pub mod redirects;
 
 pub use collision_set::{
     COLLISION_SET_FORMAT_VERSION, COLLISION_SET_SUB_PATH, COLLISION_SET_TYPE_PATH, CollisionProxyKind,

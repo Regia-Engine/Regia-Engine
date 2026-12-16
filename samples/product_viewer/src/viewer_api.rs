@@ -69,7 +69,7 @@ pub fn set_pick(state: &mut ViewerState, core: &mut ViewerCore, params: &Value) 
     Ok(json!({ "ok": true, "build": result.build }))
 }
 
-/// `viewer_app.build`: the current `jewelry.build/1`, with no client data.
+/// `viewer_app.build`: the current `jewelry.build/2`, with no client data.
 pub fn build(core: &mut ViewerCore) -> Result<Value, ApiError> {
     Ok(core.player.build()?)
 }

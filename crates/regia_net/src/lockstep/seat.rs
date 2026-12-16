@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use super::host::HOLD_RELEASE_SAMPLES;
 use super::host::{HASH_RING_TICKS, held_input, put_ring_hash};
 use super::loss::{LossRuns, SeqClass};
 use super::migration::{self, MigrationRoster, RttMatrix};
 use super::pause::{self as lpause, LockstepPause, PauseRecord};
 use super::quorum::Voter;
+use super::rollback::SYNC_MEDIAN_HIGH_TICKS;
 use super::save::{START_RECORD_ROUND, StartTaken};
 use super::stamp::{Stamp, Stamper};
 use super::wire::{
@@ -19,7 +21,7 @@ use super::{
     MembershipKind, Outgoing, SeatId, SeatInput,
 };
 use crate::desync::{DesyncHash, ProbeRows, SubsystemRing};
-use crate::feedback::{LEAD_CALM_MS, LinkFeedback, TARGET_MARGIN_TICKS};
+use crate::feedback::{FEEDBACK_WINDOW_MS, LEAD_CALM_MS, LinkFeedback, TARGET_MARGIN_TICKS};
 use crate::payload::{NetCodec, NetGame};
 use regia_rules::pause::{IssuedCtl, PauseCtl, PauseEvent, PauseLedger, PausePolicy, PauseRoles};
 
@@ -144,6 +146,8 @@ pub struct LockstepSeat<G: NetGame> {
     out_seq: u64,
     votes: VecDeque<(u64, u64)>,
     hash_ring: VecDeque<(u64, u64)>,
+    /// Writes a [`super::TICK_HASH_LOG_TARGET`] line per live hashed tick; log only.
+    tick_hash_log: bool,
     /// Subsystem rows of the last ticks stepped (spec 120 § 7.6).
     rows: SubsystemRing,
     /// The rows of the window the host's last probe asked about, kept as they were then: a state
@@ -155,6 +159,13 @@ pub struct LockstepSeat<G: NetGame> {
     /// `(first stamped tick, extra lead)` runs, for the margin correction.
     lead_runs: VecDeque<(u64, u16)>,
     calm_since_ms: Option<u64>,
+    /// Under a rollback seat lead: whether the host's hold release judgement, mirrored from the
+    /// feedback, has released this seat.
+    lead_released: bool,
+    /// Under a rollback seat lead: when the lead or the runner's clock last changed, and the
+    /// clock lead seen then. The next feedback window still measures the old timing.
+    lead_changed_ms: Option<u64>,
+    lead_seen_clock: i64,
     events: VecDeque<SeatEvent>,
     frames_repaired: u64,
     repair_ticks_max: u64,
@@ -275,6 +286,7 @@ impl<G: NetGame> LockstepSeat<G> {
             out_seq: 0,
             votes: VecDeque::new(),
             hash_ring: VecDeque::with_capacity(HASH_RING_TICKS),
+            tick_hash_log: false,
             rows: SubsystemRing::new(),
             probe_hold: None,
             stream_out: Vec::new(),
@@ -282,6 +294,9 @@ impl<G: NetGame> LockstepSeat<G> {
             extra_lead: 0,
             lead_runs: VecDeque::new(),
             calm_since_ms: None,
+            lead_released: false,
+            lead_changed_ms: None,
+            lead_seen_clock: 0,
             events: VecDeque::new(),
             frames_repaired: 0,
             repair_ticks_max: 0,
@@ -673,6 +688,8 @@ impl<G: NetGame> LockstepSeat<G> {
         self.sent_through = None;
         self.votes.clear();
         self.lead_runs.clear();
+        self.lead_released = false;
+        self.lead_changed_ms = None;
         self.hole = false;
         self.single_loss_from = None;
         // A new session of the seat: an earlier leave request, the per-tick hashes of the old
@@ -768,7 +785,8 @@ impl<G: NetGame> LockstepSeat<G> {
         self.stamper.delay_at(self.next_step)
     }
 
-    /// Ticks this seat stamps ahead of the frame delay ([`DelayPolicy::PerSeat`]).
+    /// Ticks this seat stamps ahead of the frame delay ([`DelayPolicy::PerSeat`], or a rollback
+    /// seat lead: [`LockstepConfig::rollback_seat_lead`]).
     pub fn extra_lead_ticks(&self) -> u16 {
         self.extra_lead
     }
@@ -1051,7 +1069,14 @@ impl<G: NetGame> LockstepSeat<G> {
     /// set the p5, so one late spell does not raise the lead once per record.
     fn on_feedback(&mut self, fb: LinkFeedback, now_ms: u64) {
         self.feedback = Some(fb);
-        if self.config.delay_policy != DelayPolicy::PerSeat || fb.margin_samples == 0 {
+        if fb.margin_samples == 0 {
+            return;
+        }
+        if self.config.rollback_seat_lead_on() {
+            self.steer_rollback_lead(fb, now_ms);
+            return;
+        }
+        if self.config.delay_policy != DelayPolicy::PerSeat {
             return;
         }
         let lead_then = fb
@@ -1081,6 +1106,61 @@ impl<G: NetGame> LockstepSeat<G> {
             }
         } else {
             self.calm_since_ms = None;
+        }
+    }
+
+    /// The seat's own lead under rollback with [`LockstepConfig::rollback_seat_lead`]
+    /// (ADR-14246). The seat mirrors the host's hold release judgement from the same feedback
+    /// window the host judges (a median margin more than the window late over
+    /// `HOLD_RELEASE_SAMPLES` arrivals releases, two ticks inside the window holds again). While
+    /// released, and while the runner's clock sync has no room left (its lead at the window), a
+    /// median margin below zero raises the lead at once by the deficit. Only a released seat
+    /// raises: a raise leaves the ticks it skips without an input of the seat, and the host waits
+    /// for a held seat's input. A median above the clock sync's high mark for five calm seconds
+    /// lowers the lead by one, before the clock moves back. After a change of the lead or of the
+    /// clock, one feedback window of records measured under the old timing is not acted on.
+    fn steer_rollback_lead(&mut self, fb: LinkFeedback, now_ms: u64) {
+        let window = i32::from(self.config.mode.window_ticks());
+        let enough = usize::try_from(fb.margin_samples).unwrap_or(usize::MAX) >= HOLD_RELEASE_SAMPLES;
+        let p50 = fb.margin_p50;
+        if !self.lead_released && enough && p50 < -window {
+            self.lead_released = true;
+        } else if self.lead_released && enough && p50 >= 2 - window {
+            self.lead_released = false;
+        }
+        let clock = self.rollback.clock_lead_ticks;
+        if clock != self.lead_seen_clock {
+            self.lead_seen_clock = clock;
+            self.lead_changed_ms = Some(now_ms);
+            self.calm_since_ms = None;
+            return;
+        }
+        if self
+            .lead_changed_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < FEEDBACK_WINDOW_MS)
+        {
+            return;
+        }
+        let before = self.extra_lead;
+        let clock_spent = clock >= i64::from(window);
+        if p50 < 0 && clock_spent && self.lead_released {
+            let raise = u16::try_from(p50.unsigned_abs()).unwrap_or(u16::MAX);
+            self.extra_lead = self
+                .extra_lead
+                .saturating_add(raise)
+                .min(self.config.max_extra_lead_ticks);
+            self.calm_since_ms = None;
+        } else if i64::from(p50) > SYNC_MEDIAN_HIGH_TICKS && self.extra_lead > 0 {
+            let since = *self.calm_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= LEAD_CALM_MS {
+                self.extra_lead -= 1;
+                self.calm_since_ms = None;
+            }
+        } else {
+            self.calm_since_ms = None;
+        }
+        if self.extra_lead != before {
+            self.lead_changed_ms = Some(now_ms);
         }
     }
 
@@ -1232,8 +1312,32 @@ impl<G: NetGame> LockstepSeat<G> {
         self.cast_hash(tick, hash);
     }
 
+    /// Desync diagnostics: when `on`, every live hashed tick ([`Self::report_hash`],
+    /// [`Self::record_state`]) writes one [`super::TICK_HASH_LOG_TARGET`] INFO line with the seat,
+    /// the tick and the vote hash, so a desync that left no bundle can be found from the seats' logs
+    /// (`regia net desync-bisect`). Off by default. Log only: hashes, votes, the ring and the wire
+    /// bytes are the same either way; replayed ticks are not logged. Not part of
+    /// [`LockstepConfig`], so it is never serialized or sent.
+    pub fn set_tick_hash_log(&mut self, on: bool) {
+        self.tick_hash_log = on;
+    }
+
+    /// Whether [`Self::set_tick_hash_log`] is on.
+    pub fn tick_hash_log(&self) -> bool {
+        self.tick_hash_log
+    }
+
     /// Puts a vote hash (already mixed) in the ring and votes it at a checkpoint.
     fn cast_hash(&mut self, tick: u64, hash: u64) {
+        if self.tick_hash_log {
+            tracing::info!(
+                target: super::TICK_HASH_LOG_TARGET,
+                seat = self.seat.0,
+                tick,
+                hash = %format!("{hash:016x}"),
+                "tick hash"
+            );
+        }
         put_ring_hash(&mut self.hash_ring, tick, hash);
         if self.config.hash_every > 0 && tick.is_multiple_of(u64::from(self.config.hash_every)) {
             if self.votes.len() >= MAX_PENDING_VOTES {

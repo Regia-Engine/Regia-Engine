@@ -30,7 +30,7 @@ use minidump_unwind::{Symbolizer, simple_symbol_supplier};
 pub struct Frame {
     /// The instruction address in the crashed process.
     pub address: u64,
-    /// The module's file name (`do27`, `libvulkan_radeon.so`…), empty when outside any module.
+    /// The module's file name (`partner`, `libvulkan_radeon.so`…), empty when outside any module.
     pub module: String,
     /// The address relative to the module's load address.
     pub offset: u64,

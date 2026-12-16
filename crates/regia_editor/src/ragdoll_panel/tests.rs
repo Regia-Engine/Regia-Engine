@@ -770,3 +770,90 @@ fn an_edit_in_ragdoll_panel_appears_in_undo_history() {
     assert_eq!(v["dirty"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_body_drag_is_one_undo_entry() {
+    let dir = project("ragdoll-body-drag");
+    let mut world = hosted_world(&dir);
+    call(&mut world, "editor.ragdoll_panel_open", json!({ "path": HERO })).expect("open");
+
+    let ctx = egui::Context::default();
+    let run_frame = |ctx: &egui::Context, world: &mut World, events: Vec<egui::Event>| -> egui::Rect {
+        let mut mass_rect = egui::Rect::NOTHING;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            ragdoll_panel(ui, world);
+        });
+        output.textures_delta.clear();
+        for clipped in &output.shapes {
+            fn find_mass(shape: &egui::Shape, out: &mut egui::Rect) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find_mass(s, out)),
+                    egui::Shape::Text(t) if t.galley.text() == "12.0" => {
+                        *out = t.visual_bounding_rect();
+                    }
+                    _ => {}
+                }
+            }
+            find_mass(&clipped.shape, &mut mass_rect);
+        }
+        mass_rect
+    };
+
+    let mut mass_rect = egui::Rect::NOTHING;
+    for _ in 0..3 {
+        mass_rect = run_frame(&ctx, &mut world, Vec::new());
+    }
+    assert!(
+        mass_rect.width() > 5.0,
+        "hips mass DragValue laid out: {mass_rect:?}"
+    );
+
+    let before = hips_mass(&world);
+    let drag_once = |ctx: &egui::Context, world: &mut World| {
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = mass_rect.center();
+        run_frame(ctx, world, vec![egui::Event::PointerMoved(start)]);
+        run_frame(ctx, world, vec![btn(start, true)]);
+        let mut at = start;
+        for _ in 0..5 {
+            at.x += 10.0;
+            run_frame(ctx, world, vec![egui::Event::PointerMoved(at)]);
+        }
+        run_frame(ctx, world, vec![btn(at, false)]);
+        run_frame(ctx, world, Vec::new());
+    };
+
+    drag_once(&ctx, &mut world);
+    let after_first = hips_mass(&world);
+    assert_ne!(after_first, before, "the drag changed hips mass");
+    assert_eq!(
+        world.resource::<crate::command::UndoStack>().undo_depth(),
+        1,
+        "one ragdoll DragValue drag must be one undo entry"
+    );
+
+    drag_once(&ctx, &mut world);
+    assert_eq!(
+        world.resource::<crate::command::UndoStack>().undo_depth(),
+        2,
+        "a second drag after release must be a second undo entry"
+    );
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(hips_mass(&world), after_first);
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(hips_mass(&world), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

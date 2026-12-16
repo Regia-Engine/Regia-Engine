@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/map_shells.rs, commit c9513623f, tag regia-absorb-4; byte-identical at regia-absorb-2 e6c84ba6d), ADR-8012.
-// Lines 1-62, 63-129, 227-342, 343-420, mark: adapt (Stage A: unchanged).
-// Edits: module path and docs rewritten (DO27 map, file and tool names dropped); env toggles became `ShellSettings`; the per-map
-// `Profile` became `ShellLook` with no built-in values (the values stay test fixtures); the cover raster holds bytes and a
-// placement; coverage-raster hole shapes became lattice cover cells outside the hole budget; missing docs added.
 
 //! Cliff shells as mesh layers (ADR-8597, spec 26 § 2a.14).
 //!

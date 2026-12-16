@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! A terrain map matched to a cell-spaced simulation grid (ADR-8179, DO27's
+//! A terrain map matched to a cell-spaced simulation grid (ADR-8179, a partner game's
 //! REGIA_ADOPTION terrain-sim-grid request): spacing `world_width / n`, sample `n / 2` at the
 //! world origin. The drawn surface, the collider, the holes and the runtime patches must all
 //! sit on the simulation's samples, and the default origin must keep every map as it was.
@@ -35,7 +35,7 @@ fn matched_map(n: u32, sim_width: f32) -> TerrainMap {
         .expect("a matched map")
 }
 
-/// DO27's numbers: 1280 m, 4096 samples. The sampler reads the stored sample, bit for bit, at
+/// A partner game's numbers: 1280 m, 4096 samples. The sampler reads the stored sample, bit for bit, at
 /// every simulation sample position it is asked about, and the grid maps those positions to
 /// whole sample indices.
 #[test]
@@ -68,7 +68,7 @@ fn a_cell_spaced_sim_grid_reads_the_stored_samples_bit_exact() {
     assert_eq!(map.sample_to_world(n / 2, n / 2), [0.0, 0.0]);
 }
 
-/// Without the origin the matched-spacing grid is half a sample toward +X and +Z: the shift DO27
+/// Without the origin the matched-spacing grid is half a sample toward +X and +Z: the shift a partner game
 /// measured (0.156 m on a 1280 m map at 4096 samples). With it the shift is gone.
 #[test]
 fn the_origin_removes_the_half_sample_shift() {
@@ -349,7 +349,7 @@ fn a_world_space_patch_lands_on_the_sim_samples() {
     );
 }
 
-/// The integer resample rule: DO27's 256-sample, 5 m simulation grid on its 4096-sample render
+/// The integer resample rule: a partner game's 256-sample, 5 m simulation grid on its 4096-sample render
 /// map. Render samples on coarse samples copy them; the rest are the integer bilinear.
 #[test]
 fn a_coarse_crater_resamples_bit_exact_at_the_coarse_samples() {

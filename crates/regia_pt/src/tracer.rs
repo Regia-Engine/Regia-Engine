@@ -579,10 +579,17 @@ pub struct PtSession<'a> {
     stopping_readbacks: AtomicU64,
 }
 
+/// Byte length of the zeroed placeholder bound for an empty `array<T>` storage slice: at least
+/// one element of `T` (so `array<T>` bindings satisfy wgpu's minimum binding size when a struct
+/// exceeds 256 bytes, as `GpuMaterial` does) and rounded up to `wgpu::COPY_BUFFER_ALIGNMENT`.
+fn dummy_buffer_size<T>() -> usize {
+    std::mem::size_of::<T>().max(256).next_multiple_of(4)
+}
+
 fn buffer_or_dummy<T: bytemuck::Pod>(d: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
     let bytes: &[u8] = bytemuck::cast_slice(data);
     let contents: Cow<'_, [u8]> = if bytes.is_empty() {
-        Cow::Owned(vec![0u8; 256])
+        Cow::Owned(vec![0u8; dummy_buffer_size::<T>()])
     } else {
         Cow::Borrowed(bytes)
     };
@@ -677,7 +684,7 @@ pub(crate) fn upload(
     let env = {
         let bytes: &[u8] = bytemuck::cast_slice(&packed.env);
         let contents: Cow<'_, [u8]> = if bytes.is_empty() {
-            Cow::Owned(vec![0u8; 256])
+            Cow::Owned(vec![0u8; dummy_buffer_size::<f32>()])
         } else {
             Cow::Borrowed(bytes)
         };
@@ -690,7 +697,7 @@ pub(crate) fn upload(
     let terrain = buffer_or_dummy(d, "pt terrain", &packed.terrain);
     let path_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pt paths"),
-        size: path_bytes.max(16),
+        size: path_bytes.max(PATH_VEC4S * 16),
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
@@ -1933,6 +1940,59 @@ mod tests {
         assert!((var[0] - 1.0).abs() < 1e-5, "{var:?}");
         let (_, one, _) = beauty_and_variance([3.0, 0.0, 0.0, 1.0], [9.0, 0.0, 0.0, 0.0]);
         assert_eq!(one, [0.0; 3]);
+    }
+
+    /// Every `@group(0)` buffer binding's empty-scene placeholder satisfies the minimum binding
+    /// size naga computes for `pt.wgsl` (one element for `array<T>`, the struct size for
+    /// uniforms). Catches struct growth past the placeholder size before any GPU dispatch runs.
+    #[test]
+    fn empty_scene_placeholder_buffers_cover_shader_binding_sizes() {
+        let module = regia_render::compose_source(SOURCE, "pt.wgsl", HashMap::new()).expect("composes");
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).expect("layout");
+        let placeholder_sizes: [(u32, usize); 16] = [
+            (0, std::mem::size_of::<Globals>()),
+            (1, 16),
+            (2, dummy_buffer_size::<crate::bvh::BvhNode>()),
+            (3, dummy_buffer_size::<[f32; 4]>()),
+            (4, dummy_buffer_size::<[f32; 4]>()),
+            (5, dummy_buffer_size::<crate::pack::GpuInstance>()),
+            (6, dummy_buffer_size::<crate::pack::GpuMaterial>()),
+            (7, dummy_buffer_size::<u32>()),
+            (8, dummy_buffer_size::<crate::pack::GpuLight>()),
+            (9, dummy_buffer_size::<f32>()),
+            (10, dummy_buffer_size::<f32>()),
+            (11, (PATH_VEC4S * 16) as usize),
+            (12, 16),
+            (13, 16),
+            (14, 16),
+            (15, 32),
+        ];
+        let mut checked = 0usize;
+        for (_, g) in module.global_variables.iter() {
+            let Some(rb) = &g.binding else { continue };
+            if rb.group != 0 {
+                continue;
+            }
+            let min_size = layouter[g.ty].size as usize;
+            let &(_, bound) = placeholder_sizes
+                .iter()
+                .find(|&&(b, _)| b == rb.binding)
+                .unwrap_or_else(|| panic!("unexpected pt.wgsl binding {}", rb.binding));
+            assert!(
+                bound >= min_size,
+                "pt.wgsl @group(0) @binding({}) ({:?}): placeholder is {bound} bytes, shader requires at least {min_size}",
+                rb.binding,
+                g.name
+            );
+            assert!(
+                bound.is_multiple_of(4),
+                "pt.wgsl @group(0) @binding({}): placeholder {bound} is not 4-byte aligned",
+                rb.binding
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, placeholder_sizes.len());
     }
 }
 

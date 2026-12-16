@@ -371,7 +371,7 @@ fn cooked_block_compressed_maps_stream_by_block_rows() {
 /// several one-level steps after the first frame dropped the CPU chain. Every step must upload
 /// every level of its set: the settled frame is the unstreamed frame exactly. (hero-regress:
 /// the second step read a level the first had freed, uploaded nothing for it, and swapped in
-/// uninitialised — black — mips; a DO27 hero's dome rendered black after a camera change.)
+/// uninitialised — black — mips; a partner game hero's dome rendered black after a camera change.)
 #[test]
 fn need_driven_growth_over_several_levels_uploads_every_level() {
     let _gpu = SERIAL_GPU

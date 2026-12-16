@@ -285,6 +285,72 @@ fn save_load(payload: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The fixed release key of the update-manifest target (a run must repeat).
+fn update_key() -> Option<regia_update::sign::SigningKey> {
+    regia_update::sign::SigningKey::from_seed(&[0x5a; 32]).ok()
+}
+
+/// A signed update manifest with two platforms (ADR-14442).
+fn update_manifest_fixture() -> Vec<u8> {
+    use regia_update::sign::{PlatformFile, manifest_text, sign_manifest};
+    let Some(key) = update_key() else {
+        return Vec::new();
+    };
+    let files = [
+        PlatformFile {
+            platform: "linux-x86_64",
+            url: "https://example.invalid/partner-game-1.4.0-linux.tar.gz",
+            size: 1_048_576,
+            sha256: [3; 32],
+        },
+        PlatformFile {
+            platform: "windows-x86_64",
+            url: "https://example.invalid/partner-game-1.4.0-windows.zip",
+            size: 2048,
+            sha256: [4; 32],
+        },
+    ];
+    let text = manifest_text("1.4.0", 3, "1.0.0", false, "", &files);
+    sign_manifest(&key, regia_update::DEFAULT_CONTEXT, &text).into_bytes()
+}
+
+/// Verifies under the fixture's key, then runs the release decision on what verified.
+fn update_manifest_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let key = update_key().ok_or("the fixture key was refused")?;
+    let trust = regia_update::Trust::new(vec![key.public_key()], regia_update::DEFAULT_CONTEXT)
+        .map_err(|e| format!("{e:?}"))?;
+    let manifest = regia_update::verify(bytes, &trust).map_err(|e| format!("{e:?}"))?;
+    let version = &manifest.version;
+    let _ = regia_update::decide(&manifest, version, version, "linux-x86_64", Some(version));
+    Ok(Vec::new())
+}
+
+/// Archive entry names, one per line.
+fn archive_names_fixture() -> String {
+    "partner-game-v1/\npartner-game-v1/bin/partner-game\npartner-game-v1/data/readme.txt\nCON.txt\na/b./c\nx:stream\n../e\n"
+        .to_owned()
+}
+
+/// Checks each line as an archive entry name. A name that passes must split into parts that each pass alone and
+/// hold none of the separators the check refuses; anything else is a finding.
+fn archive_names_load(text: &str) -> Result<String, String> {
+    for name in text.lines() {
+        let Ok(parts) = regia_update::archive::check_name(name) else {
+            continue;
+        };
+        for part in &parts {
+            let alone = regia_update::archive::check_name(part);
+            assert!(
+                part != ".."
+                    && !part.contains(['/', '\\', ':'])
+                    && alone.as_deref() == Ok(std::slice::from_ref(part)),
+                "{name:?} passed with the part {part:?}"
+            );
+        }
+    }
+    Ok(String::new())
+}
+
 /// A byte target whose loader has no writer.
 fn bytes_target(
     name: &'static str,
@@ -337,6 +403,23 @@ pub fn targets() -> Vec<FuzzTarget> {
         bytes_target("cooked.mesh", Some("cooked-mesh"), mesh_fixture, mesh_load),
         bytes_target("cooked.clip", Some("cooked-clip"), clip_fixture, clip_load),
         bytes_target("save.payload", Some("save"), save_fixture, save_load),
+        // The signed update manifest and archive entry names (`regia_update`, ADR-14442).
+        bytes_target(
+            "update.manifest_verify",
+            Some("update-manifest"),
+            update_manifest_fixture,
+            update_manifest_load,
+        ),
+        FuzzTarget {
+            name: "update.archive_names",
+            format: None,
+            format_version: 0,
+            round_trip: false,
+            input: FuzzInput::Text {
+                fixture: archive_names_fixture,
+                load: archive_names_load,
+            },
+        },
     ]);
     // ADR-3262: Radiance HDR, EXR, Tiled, IES, audio, WebM, heightmaps, atlas, FBX.
     all.extend(fuzz_entry::more_entries().into_iter().map(|entry| FuzzTarget {

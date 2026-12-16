@@ -835,13 +835,20 @@ impl TireState {
             };
             if tire.relaxation_length > 0.0 {
                 // The deflection the held force stands for, so the lag starts from it.
+                // A stuck hold that rounded to zero leaves the deflection already stored:
+                // replacing it with zero would drop a lag the next rolling step still decays.
                 let stiffness = tire.cornering_stiffness_at(load) * weight;
                 let limit = SlipTire::peak_slip_tan_from(self.cached_peak_angle(tire, load));
-                self.lag = if stiffness > 0.0 {
-                    finite_or_zero(-side / (dt * stiffness)).clamp(-limit, limit)
+                let held_zero = side_stuck && side == 0.0 && stiffness > 0.0;
+                if !held_zero {
+                    self.lag = if stiffness > 0.0 {
+                        finite_or_zero(-side / (dt * stiffness)).clamp(-limit, limit)
+                    } else {
+                        0.0
+                    };
                 } else {
-                    0.0
-                };
+                    self.lag = self.lag.clamp(-limit, limit);
+                }
             }
             side
         } else {

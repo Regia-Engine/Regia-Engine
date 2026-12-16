@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Pure text-editing helpers behind [`crate::text_input::TextInput`] (ADR-336): grapheme and word
-//! boundaries (Unicode UAX #29 through `unicode-segmentation`), logical lines, input filters and
-//! the undo history with typing coalescing. No ECS here, so every rule is tested on plain strings.
+//! boundaries (Unicode UAX #29 through `unicode-segmentation`), logical lines, input filters
+//! ([`UiInputFilters`] resource) and the undo history with typing coalescing.
 
+use std::collections::BTreeMap;
+
+use regia_ecs::prelude::{Resource, bevy_ecs};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::line_break_sa::{has_sa, is_sa_char, with_sa_breaks};
@@ -179,6 +182,77 @@ impl InputFilter {
             Self::Numeric => "numeric",
             Self::Custom(_) => "custom",
         }
+    }
+}
+
+/// Registry of named text-input filter rules (ADR-10239 § 7b, ADR-14479).
+///
+/// Game code registers pure `fn(&str) -> bool` rules by name so runtime widgets and tools can
+/// resolve named filters into [`InputFilter::Custom`] without storing closures in data files.
+#[derive(Resource, Default, Clone)]
+pub struct UiInputFilters {
+    rules: BTreeMap<String, fn(&str) -> bool>,
+}
+
+impl std::fmt::Debug for UiInputFilters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiInputFilters")
+            .field("names", &self.names())
+            .finish()
+    }
+}
+
+impl UiInputFilters {
+    /// Creates an empty filter registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a named filter rule, returning any previous function stored under `name`.
+    pub fn register(&mut self, name: impl Into<String>, rule: fn(&str) -> bool) -> Option<fn(&str) -> bool> {
+        self.rules.insert(name.into(), rule)
+    }
+
+    /// Removes the filter registered under `name`; returns `true` when it was present.
+    pub fn unregister(&mut self, name: &str) -> bool {
+        self.rules.remove(name).is_some()
+    }
+
+    /// Looks up the function registered under `name`.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<fn(&str) -> bool> {
+        self.rules.get(name).copied()
+    }
+
+    /// Resolves `name` to an [`InputFilter::Custom`], or `None` when unregistered.
+    #[must_use]
+    pub fn filter(&self, name: &str) -> Option<InputFilter> {
+        self.get(name).map(InputFilter::Custom)
+    }
+
+    /// Whether a filter named `name` is registered.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.rules.contains_key(name)
+    }
+
+    /// Registered filter names in sorted order.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.rules.keys().map(String::as_str).collect()
+    }
+
+    /// Number of registered filters.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Whether no filters are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
     }
 }
 

@@ -6,7 +6,7 @@ shoots. `regia_detsim::ai` (re-exported as `regia_ai::det`) has the hysteresis d
 Easy/Medium/Hard difficulty profiles and the aim and fire module (ADR-8462). All of it is lockstep
 code: the same inputs give the same bits on every peer, and `cargo xtask det-scan` checks it.
 
-The loop, the profiles and the aim math have the same bits as Direct Order 27's sim (copied under
+The loop, the profiles and the aim math have the same bits as a partner game's sim (copied under
 ADR-8012), so a game moving its AI onto Regia keeps its checksums.
 
 ## Committing to a tactic
@@ -127,6 +127,6 @@ method or debug overlay.
 
 `cargo test -p regia_detsim --test ai_tactics` runs the hysteresis-in-the-core, profile filter and
 aim-ordering tests and `tactics_and_aim_bits_match_the_pinned_hashes` (the cross-arch pins);
-`cargo test -p regia_detsim --test bot_ai` runs Direct Order 27's bot tests (fire only in range, firing
+`cargo test -p regia_detsim --test bot_ai` runs a partner game's bot tests (fire only in range, firing
 keeps the hull's yaw, a straight 300 m approach); `cargo test -p regia_detsim --lib ai::` runs the
 ported tactics, difficulty and aim unit tests.

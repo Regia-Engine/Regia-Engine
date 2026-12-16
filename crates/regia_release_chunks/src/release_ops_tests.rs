@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Acceptance tests for release verify, diff, and the ordered upload plan.
 //!
-//! The assertions follow the release-verify, release-diff, and release-upload cases at pin
-//! `c9513623f`. Temps use the process id and an atomic counter. No test sleeps or reads a clock.
+//! Temp paths use process ids and atomic counters; tests do not sleep or read a clock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

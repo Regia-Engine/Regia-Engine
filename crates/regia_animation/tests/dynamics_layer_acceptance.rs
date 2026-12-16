@@ -832,11 +832,9 @@ fn deterministic_bake_canonical_bytes_cross_arch() {
     assert!(gizmos.iter().any(|g| matches!(g, DynamicsGizmo::Wind { .. })));
     assert!(gizmos.iter().any(|g| matches!(g, DynamicsGizmo::Joint { .. })));
 
-    // The inertia rotation order `(R * I) * Rᵀ` (ADR-14732) moves the simulated chain and so the
-    // hash; the byte length is unchanged. A tree with only `Mat3::rotate_tensor` put back to the
-    // earlier `R * (I * Rᵀ)` reproduces the earlier pin `0x3e29_ce10_22c7_ba47` exactly.
+    // The simulated joint keys include the contact response to sustained loads (ADR-15554).
     const EXPECTED_CANONICAL_BYTES: usize = 17_543;
-    const EXPECTED_CANONICAL_HASH: u64 = 0x29f9_cc0a_9129_108a;
+    const EXPECTED_CANONICAL_HASH: u64 = 0xb7b2_5a53_dcd3_e223;
 
     assert_eq!(
         bytes_a.len(),

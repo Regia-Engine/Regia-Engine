@@ -155,11 +155,7 @@ fn content_recipe_steps_3_and_4_wait_until_level_open_and_screenshot() {
     settings.profile.bloom = false;
     settings.profile.depth_prepass = false;
     app.insert_resource(settings);
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     // The arena level: one named entity, registered before play like a startup level.
     let arena_id = LevelId(Guid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_a4e1));
     {

@@ -1,0 +1,21 @@
+// A v6 material function (ADR-14432): library metadata (category, description,
+// expose_to_library) and an optional input with a default value.
+(
+    format_version: 6,
+    name: "scale_bias",
+    category: "Math",
+    description: "Scales an input value with an optional default scale factor.",
+    expose_to_library: true,
+    inputs: [
+        (name: "x", ty: Float),
+        (name: "gain", ty: Float, optional: true, default: Some(Float(2.0))),
+    ],
+    nodes: {
+        "x": Input("x"),
+        "g": Input("gain"),
+        "out": Mul("x", "g"),
+    },
+    outputs: {
+        "result": "out",
+    },
+)

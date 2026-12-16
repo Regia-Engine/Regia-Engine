@@ -40,7 +40,7 @@ RenderJob {
 }
 ProductCapture {
     package: String,                      // a `regia.viewer_package/1` folder, confined like `out`
-    build: Option<String> = None,         // a `jewelry.build/1` file, confined like `out`: frame 0's picks and view
+    build: Option<String> = None,         // a `jewelry.build/2` file, confined like `out`: frame 0's picks and view
     options: [OptionChange] = [],         // 0..=4096, the option-change track
     view: [ProductViewKey] = [],          // 0..=4096, a camera path in `setView` terms (or give `shots`, in mm)
 }

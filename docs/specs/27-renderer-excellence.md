@@ -8,7 +8,7 @@ and the initial visual-comparison sheet
 ## 0. Goal
 
 1. **Visual:** Regia frames must meet the owner's visual-quality target, judged against the retained
-   DO27 reference plates using the same cameras, exposure and time of day. The final judge is the owner's eye. The working judge is an
+   a partner game reference plates using the same cameras, exposure and time of day. The final judge is the owner's eye. The working judge is an
    Opus look director reading plates side by side (§ 3). Quality is never reported as test counts.
 2. **Performance:** the frame-cost target stays below the recorded reference on the RTX 5080, the RX 7900 XTX and the Steam Deck
    (§ 2.5). Performance work never trades look by default: goldens stay unchanged, or the saving is opt-in
@@ -47,7 +47,7 @@ and the initial visual-comparison sheet
   persistent path-state buffer in storage memory; a two-level BVH (per-mesh BLAS, scene TLAS; binned SAH
   build on the CPU, PBRT 4th ed. ch. 7) uploaded as flat nodes. Terrain is the cooked heightfield at its finest
   LOD traced as an implicit primitive: a min/max mip pyramid over the cells (Tevs et al. 2008) with the CDLOD
-  grid's diagonal split, so the 4096² DO27 maps need ~110 MB instead of a 33 M-triangle BLAS (refined in
+  grid's diagonal split, so the 4096² partner maps need ~110 MB instead of a 33 M-triangle BLAS (refined in
   ADR-070); displacement at the photoreal detail scale is not in v1. Hardware ray queries are an optional
   acceleration later; v1 is software traversal so lavapipe, RADV and NVIDIA produce the same image.
   **There is no separate CPU implementation:** CI and lavapipe run the same kernels at tiny sizes
@@ -160,7 +160,7 @@ target is pre-exposed, so item 4's highlights no longer clip (ADR-079). Measured
 | Terrain bake | the bake reproduces the shader's layer albedos in the heightfield's UV layout (row 0 at −Z) |
 
 ### 1.8 Airless maps and the frame's meshes (2026-10-08, ADR-095)
-DO27 reported `seeing.reference_trace` black on Bore Twelve (Europa) with terrain only. The tracer now reads
+A partner game reported `seeing.reference_trace` black on Bore Twelve (Europa) with terrain only. The tracer now reads
 what the renderer drew (`FrameRenderer::set_scene_export` → `FrameExport`: every drawn instance, skinned at
 the frame's pose, its cooked material incl. packed ORM, IOR and thin transmission, the frame's sun after the
 sun clock) plus the shared draw's terrain (`SharedPassDraw::reference_heightfield`); bottom-level BVHs persist
@@ -183,7 +183,7 @@ calibrated in the first week the PT exists (§ 4.2 stage 1) by measuring the cur
 own plates against the PT; the calibrated values are written into this section with the measurement.
 
 ### 2.0 Measured (2026-10-08, PT v2, `docs/evidence/pt/2026-10-08/`)
-Twelve DO27 parity plates, 1280×720, 2048 spp, 12 bounces, real-time fog and aerial perspective on (the PT
+Twelve partner parity plates, 1280×720, 2048 spp, 12 bounces, real-time fog and aerial perspective on (the PT
 traces both). Beauty FLIP mean / p95: bore_twelve_wide 0.203 / 0.683, bore_twelve_mid 0.234 / 0.581,
 bore_twelve_close 0.365 / 0.679, switchbacks_wide 0.251 / 0.556, switchbacks_mid 0.245 / 0.460,
 switchbacks_close 0.281 / 0.431, tunnel_interior 0.307 / 0.778, cockpit 0.021 / 0.117, dusk_vista
@@ -201,7 +201,7 @@ uncalibrated until the bake also carries the shader's shading normal.
 | SSIM | Existing golden metric | Structure; keeps the golden rule set unchanged |
 | AOV error | Same three metrics on each AOV pair | Attributes the error to a technique |
 
-First measurement (2026-10-07, `pt_plates`, DO27 content, 1280×720, PT 1024 spp, fog and aerial off; details in
+First measurement (2026-10-07, `pt_plates`, partner content, 1280×720, PT 1024 spp, fog and aerial off; details in
 `docs/evidence/pt/2026-10-07/`): beauty FLIP mean 0.26–0.46 (p95 0.59–0.79), rel. RMSE 0.39–0.54. GI in full
 sun shadow: the real-time frame is 2.3× the reference on switchbacks_wide (FLIP 0.47) and 1.3× on
 switchbacks_close, where it also misses a ridge shadow the reference casts (sun blocked 217 m out). These are
@@ -314,22 +314,22 @@ a moving high-contrast object over a textured ground), 120 frames.
 An upscaled frame is accepted only when it meets these at its scale **and** the still meets § 2.2.
 
 **Measured 2026-10-07 (motion-look change, native TAA, Desktop High; `regia_render/tests/taa_motion.rs`
-on the chart, `do27_chase --motion` on DO27's maps, `docs/evidence/motion-look/`):** motion clarity
+on the chart, `partner_chase --motion` on a partner game's maps, `docs/evidence/motion-look/`):** motion clarity
 (MTF50 panning 2.5 px/frame over native) 0.39 → **0.74** (★ 0.85 not met: the history weight that would
 reach it, ~0.36 mid-texel, gives up most anti-aliasing in motion; the test floor is 0.70); thin geometry
 (1 px bars while panning) 0.31 → **0.98**; ghosting after 8 frames 18.5 % → **0.3 %**; stability (held,
 frame-to-frame mean |ΔL| in 8-bit levels, the FLIP stand-in until `seeing.compare` lands) chart 2.5 →
-**0.05**, DO27 0.50–0.60 → **0.002**. On DO27 at 1440p the moving frame keeps 0.61–0.90 of the native
+**0.05**, a partner game 0.50–0.60 → **0.002**. On a partner game at 1440p the moving frame keeps 0.61–0.90 of the native
 frame's gradient energy (was 0.18–0.37) and a held still 0.97–0.98 (was 0.19–0.30).
 
 **Round 2 (motion-look2, 2026-10-07):** motion clarity **0.90** of native, ★ met (history fetch with a
 Keys a = −1 cubic: 0.77; plus a display-only, per-axis, motion-scaled unsharp mask in log luminance after
 the resolve, `taau_sharpen.wgsl`; no band above native, edge energy ≤ 1.05× native; test floor 0.87).
-On DO27 Switchbacks at 1440p the moving frame keeps 0.97 (chase) / 1.02 (pan) / 1.13 (turn) of native
+On a partner game Switchbacks at 1440p the moving frame keeps 0.97 (chase) / 1.02 (pan) / 1.13 (turn) of native
 (round 1: 0.66 / 0.76 / 0.68); shimmer after rotation compensation rises 0.78 → 0.93 on the pan (no TAA:
 0.96). Held views now converge 32 jitters before the static-screen cache serves them and are
 antialiased (share of a 4×4 SS reference's partly covered edge pixels kept 0.00 → 0.88) and bit-stable;
-an antialiased still keeps ~0.6 of the aliased native frame's gradient energy on DO27's ground (round 1's
+an antialiased still keeps ~0.6 of the aliased native frame's gradient energy on a partner game's ground (round 1's
 0.97 was one jittered, aliased frame). Cost: TAAU 0.160 → 0.184 ms at 1440p (RTX 5090).
 
 **Measured 2026-11-04 (tsr-quality change, ADR-2638; the chart through the upscalers at a render scale,
@@ -451,7 +451,7 @@ scale is worse (the residual, not a row, rises at 0.77 0.0398 → 0.0400 and at 
 does not move. FSR 3.1 stays opt-in; no preset changes.
 
 ### 2.4 Hitch metrics (hard gate, every merge from the alpha on)
-Measured on the DO27 60 s chase drive and the Sponza/Bistro flythrough, release build, after a 2 s warm-up:
+Measured on the partner game 60 s chase drive and the Sponza/Bistro flythrough, release build, after a 2 s warm-up:
 | Metric | Target |
 |---|---|
 | Pipeline creations, bind-group creations on the frame path, blocking polls | **0** (`TrackedDevice`, ADR-035) |
@@ -484,19 +484,19 @@ ratios. The runtime 1 ms emissive admission cutoff and every target above remain
 | Platform | 1440p | 1080p | Notes |
 |---|---|---|---|
 | RTX 5080 | ≤ 5.5 ms ★ (180 fps) | ≤ 3.5 ms ★ | Measure when the box GPU is back |
-| RX 7900 XTX (RADV) | ≤ 7.0 ms (DO27's bar) | ≤ 4.5 ms ★ | Sponza 1080p p50 1.31 ms at `0404`; DO27 Bore Twelve p50 14.15 / p99 15.45 ms at `0404` is the number to beat |
+| RX 7900 XTX (RADV) | ≤ 7.0 ms (a partner game's bar) | ≤ 4.5 ms ★ | Sponza 1080p p50 1.31 ms at `0404`; a partner game Bore Twelve p50 14.15 / p99 15.45 ms at `0404` is the number to beat |
 | Steam Deck, Deck profile (800p, upscaled from ~70 %) | ≤ 25 ms ★ (40 fps cap) | — | Medium look; still no leak, no hitch |
-UE comparison: DO27 records the UE v13 frame time on the same drive and the same card; "surpass" means
+UE comparison: a partner game records the UE v13 frame time on the same drive and the same card; "surpass" means
 Regia Engine's p50 and p99 are both lower at equal or better plates.
 
 ## 3. The visual gate: UE plates
 
 ### 3.1 Protocol
-- Cameras from DO27's `ue_camera_spec.json` (12 shots: bore_twelve wide/mid/close, switchbacks wide/mid/close,
+- Cameras from a partner game's `ue_camera_spec.json` (12 shots: bore_twelve wide/mid/close, switchbacks wide/mid/close,
   tunnel_interior, cockpit, dusk_vista, set_piece_borehole, fireball_20m, smoke_80m), same EV, same time of
-  day, same assets at the same pin. DO27 renders `<shot>_{ue,regia}.png`; Regia Engine builds the sheet and the
+  day, same assets at the same pin. A partner game renders `<shot>_{ue,regia}.png`; Regia Engine builds the sheet and the
   verdict table under `docs/evidence/parity/<date>/` daily (`README.md` + `sheet.png`).
-- Added engine scenes (so the gate does not depend on DO27 content): Sponza (Khronos), Bistro if a licence-
+- Added engine scenes (so the gate does not depend on partner content): Sponza (Khronos), Bistro if a licence-
   clean copy is available (else Sponza + the material grid), the M15c planet shots, the lookdev shot list.
 - **Judge:** an Opus look director reads each pair and writes 2–4 concrete observations per shot in the
   categories of the 2026-10-07 README; the owner's eye is final. Cheap models and metric tests never judge
@@ -509,7 +509,7 @@ Regia Engine's p50 and p99 are both lower at equal or better plates.
 
 ### 3.2 Acceptance scene list (for § 2 numbers)
 `material_grid`, `light_shadows`, `ibl_spheres`, `sponza`, `outdoor` (terrain + sky), `planets`, a closed
-box (leak), the temporal chart (§ 2.3), the 12 DO27 shots re-captured through `seeing.capture_plate`.
+box (leak), the temporal chart (§ 2.3), the 12 a partner game shots re-captured through `seeing.capture_plate`.
 
 ## 4. Programme and order
 
@@ -520,16 +520,16 @@ look director against the plates, re-captured at `≥ green-20261007-0732`:
 |---|---|---|---|
 | 1 | Terrain relief, strata, terrace stepping, slope tint | `terrain-strata` | strata and crust at 1/10/100 m; no stair-steps on any slope in the 6 terrain shots |
 | 2 | No scatter | `scatter-instancing` | rock density and size distribution read like the UE plates in wide/mid/cockpit |
-| 3 | Placeholder set-piece materials, pads | `hard-surface`, DO27 asset pin | no flat blue material in any shot |
+| 3 | Placeholder set-piece materials, pads | `hard-surface`, partner asset pin | no flat blue material in any shot |
 | 4 | Mars dusk fog wall, haze contrast | M15c leftovers (`followups`) + look director | dusk_vista keeps mesa contrast at 500 m; sky gradient visible |
 | 5 | Decals (road/pad ribbons) | `decals` r4 | normal + roughness on decals; crisp pad paint on dust |
 | 6 | Interior black shadows, binary AO | `lights-polish` r2 (ADR-034) | tunnel floor shows bounce, soft penumbra, no pure black |
 | 7 | Per-map exposure and grade | look director round 2 (grading LUT, TAA sharpness) | switchbacks_close within 0.3 EV of UE; cockpit/tunnel metering |
 | 8 | VFX lighting, smoke range | `vfx-quality` r3 | lit fireball with ground light; smoke visible at 80 m |
 | 9 | Sky body size/phase/texture | M15c leftovers | Jupiter matches the UE disc size and phase |
-Daily: sheet + verdict to the owner. 10-15: all rows severity ≤ 2, DO27 re-measures the chase bench.
+Daily: sheet + verdict to the owner. 10-15: all rows severity ≤ 2, a partner game re-measures the chase bench.
 Calendar drivers: review/review rounds (1–3 h each), one Opus look-director round per day, the RX 7900 window
-(< 10 min, flock), DO27's re-capture turnaround. Confidence: medium; rows 1 and 4 are the risk.
+(< 10 min, flock), a partner game's re-capture turnaround. Confidence: medium; rows 1 and 4 are the risk.
 
 ### 4.2 After the alpha (from 2026-10-18): the excellence programme
 One architecture change at a time, with review for plumbing. Each stage ships with its
@@ -587,5 +587,5 @@ to capture and judge a plate). Writing the page is a work task in stage 1. `bles
   reported beside it. A technique must not be tuned to FLIP alone.
 - **The PT can be wrong.** § 1.5 (furnace, analytic, Cornell) is the defence; a PT change re-runs all of it.
 - **Content vs engine:** missing props, placeholder materials and camera-axis mismatches on the plates are
-  DO27's; the verdict table names them so engine lanes are not blamed for them, and vice versa.
+  a partner game's; the verdict table names them so engine lanes are not blamed for them, and vice versa.
 - **Budgets ★ are guesses** until measured on the 5080 (box GPU currently off the bus) and the 7900.

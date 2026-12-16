@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Visible-light budget, a shadowed spot, and an enclosed room.
 //!
-//! The 200-light case is the DO27 tunnel. Desktop High uploads all of them.
+//! The 200-light case is the partner tunnel. Desktop High uploads all of them.
 //! The camera sits on a light past the old 48-prefix, so that prefix cannot
 //! reach the floor and the full list must. Every light landing in a froxel is
 //! the `light_budget` unit test (a side view leaves the ends outside the frustum).

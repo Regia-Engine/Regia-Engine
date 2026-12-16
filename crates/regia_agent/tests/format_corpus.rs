@@ -92,7 +92,8 @@ fn patch(format: &str, bytes: &[u8], version: u32) -> Option<Vec<u8>> {
         }
         // The jewelry contracts carry their version in the `schema` envelope (`jewelry.<name>/<major>`);
         // the loader refuses any other major (contract_unsupported_major).
-        "jewelry-build" | "jewelry-material-library" | "jewelry-part-kit" | "jewelry-product-package" => {
+        "jewelry-build" => format_corpus_support::with_version(format, bytes, version),
+        "jewelry-material-library" | "jewelry-part-kit" | "jewelry-product-package" => {
             let text = std::str::from_utf8(bytes).ok()?;
             let key = text.find("\"schema\"")?;
             let slash = text[key..].find('/')? + key;
@@ -218,7 +219,7 @@ fn the_registry_formats_each_have_a_current_fixture_or_a_reason() {
 
 /// Current-version files checked in elsewhere, for formats whose registry fixture is older and whose loader does
 /// not re-encode (so the loader cannot migrate it for us).
-const CURRENT_SOURCES: &[(&str, &str)] = &[("ui", "crates/regia_ui/tests/fixtures/ui.v11.example.ui.ron")];
+const CURRENT_SOURCES: &[(&str, &str)] = &[("ui", "crates/regia_ui/tests/fixtures/ui.v13.example.ui.ron")];
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -386,4 +387,14 @@ fn bless_the_frozen_table() {
         text.push_str(&format!("{path} {len} {hash:016x}\n"));
     }
     std::fs::write(corpus_dir().join("FROZEN.txt"), text).expect("write FROZEN.txt");
+}
+
+#[test]
+fn jewelry_future_patch_changes_the_outer_schema_only() {
+    let bytes = br#"{"attrs":{"schema":"shipping/path"},"recipe":{"version":1},"schema":"jewelry.build/2"}"#;
+    let future = patch("jewelry-build", bytes, 3).expect("patch root schema");
+    let doc: serde_json::Value = serde_json::from_slice(&future).expect("JSON");
+    assert_eq!(doc["schema"], "jewelry.build/3");
+    assert_eq!(doc["attrs"]["schema"], "shipping/path");
+    assert_eq!(doc["recipe"]["version"], 1);
 }

@@ -7,7 +7,7 @@
 //! camera's desired pose from the mode and the target's [`Transform`], then easing towards it with
 //! exponential lag, `current = lerp(current, desired, 1 − exp(−speed · Δt))`.
 //!
-//! # Modes (M9: what Direct Order 27 needs, `specs/25` § 4)
+//! # Modes (M9: what a partner game needs, `specs/25` § 4)
 //!
 //! - [`CameraMode::ThirdPerson`] — the chase/boom camera with position and rotation lag **and
 //!   lean**: the camera rolls into turns in proportion to the rig's yaw velocity
@@ -37,7 +37,7 @@
 //!
 //! [`CameraDirector`] adds transient effects on top of any rig: camera shakes (smooth value noise,
 //! decaying) and an FOV kick (stored and decayed; `fov_kick_value` is what a game reads). The
-//! camera driver writes the rig's `fov_y` and does not add the kick. DO27's event router maps
+//! camera driver writes the rig's `fov_y` and does not add the kick. A partner game's event router maps
 //! sim events to shakes (`specs/25` § 3).
 //!
 //! Which cameras feel a shake is up to their [`sensor::ShakeSensor`] (ADR-1619): a channel mask,
@@ -168,7 +168,7 @@ impl Default for ThirdPerson {
     }
 }
 
-/// Parameters of the satellite/overhead mode (§ B5 `TopDown`, DO27 "satellite overhead").
+/// Parameters of the satellite/overhead mode (§ B5 `TopDown`, a partner game "satellite overhead").
 ///
 /// The camera hangs `height` metres above the target along the view direction given by the rig's
 /// yaw and `pitch` (default straight down), aiming at the target. The rig's yaw spins the
@@ -218,7 +218,7 @@ impl Default for FirstPerson {
     }
 }
 
-/// Parameters of the free/spectator mode (§ B5, DO27 "spectator free camera").
+/// Parameters of the free/spectator mode (§ B5, a partner game "spectator free camera").
 ///
 /// The rig has no target: it flies itself. Every frame it consumes [`FreeLookInput`] (the game's
 /// input layer or the agent protocol write that resource): `look` turns yaw/pitch, `move` flies
@@ -1411,7 +1411,7 @@ mod tests {
             assert_eq!(mode.name(), name);
         }
         assert!(CameraMode::from_name("nope").is_none());
-        // DO27/spec aliases resolve to the same modes.
+        // a partner game/spec aliases resolve to the same modes.
         assert_eq!(
             CameraMode::from_name("satellite"),
             CameraMode::from_name("overhead")

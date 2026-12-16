@@ -63,7 +63,7 @@ CC0-1.0 assets, ADR-10225), and packaging still waits for the owner's go.
 
 ## Explicit exclusions and coordination
 
-- No DO27 repository, private game content, supplier data, costs, catalogue data,
+- No partner repository, private game content, supplier data, costs, catalogue data,
   external asset directories, local caches, binary downloads or source symlinks.
   Only exact tracked Regia source paths named in the inventory are eligible.
 - No Fox model or fetch-at-first-run behavior from `samples/third_person`.
@@ -129,7 +129,7 @@ The selected text was screened for private/game/supplier/path/download markers;
 that screen supplements the explicit allowlist and manual source inspection.
 
 Twenty in-memory negative cases cover a missing template row, unknown source,
-parent escape, absolute Unix/Windows paths, DO27/supplier/private-path
+parent escape, absolute Unix/Windows paths, a partner game/supplier/private-path
 substitution, source case drift, duplicate ID or template destination, altered
 hash/bytes, missing license reference, invented permissive license, malformed
 TOML, invented platform passes and accidental packaging authorization. No

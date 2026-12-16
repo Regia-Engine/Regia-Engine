@@ -17,7 +17,7 @@
 //! The previous port fed *linear* values straight into the log-domain polynomial. That
 //! curve mapped middle grey (0.18) to display 0.17, crushed everything below 0.03 linear
 //! to black and clipped everything above 1.0 to white — the "washed-out highlights,
-//! black interiors" look of the DO27 beauty frames. The correct transform maps 0.18 to
+//! black interiors" look of the partner game beauty frames. The correct transform maps 0.18 to
 //! ≈ 0.50 and rolls highlights off up to +4 EV over middle grey.
 
 /// AgX inset matrix (rows), applied to linear Rec.709 before the log encode.

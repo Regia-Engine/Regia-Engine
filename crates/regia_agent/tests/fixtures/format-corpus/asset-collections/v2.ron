@@ -1,0 +1,11 @@
+(
+    format_version: 2,
+    collections: [
+        (name: "Hero props", assets: ["7c9e6679-7425-40de-944b-e07fc1f90ae7", "assets/props/crate.glb"], color: Some("signal")),
+        (name: "Crates", assets: ["assets/props/crate_b.glb"], parent: Some("Hero props"), include_children: false),
+        (name: "Needs review", query: Some("is:review type:mesh"), color: Some("warn")),
+    ],
+    favorites: ["assets/props"],
+    folder_colors: {"assets/props": "signal"},
+    hide_empty_folders: true,
+)

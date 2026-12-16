@@ -37,6 +37,9 @@ pub struct Steam {
     /// What the engine last sent to Steam's timeline (`Steam::timeline_log`). Shared between
     /// clones.
     pub(crate) timeline: Arc<Mutex<crate::services::TimelineLog>>,
+    /// Why Steam is unavailable after the plugin's `finish` (`steam.status` `reason`); `None`
+    /// while it is ready or before `finish` ran.
+    pub(crate) unavailable_reason: Option<&'static str>,
 }
 
 /// Rejects ids and names the native Steamworks bindings would abort on (they `unwrap` a C-string
@@ -87,6 +90,13 @@ impl Steam {
         self.state == SteamState::Ready
     }
 
+    /// Why Steam is unavailable, as a stable lowercase code: [`crate::backend::BUILT_WITHOUT_STEAMWORKS`]
+    /// when the build has no Steamworks client, [`crate::backend::INIT_FAILED`] when the client
+    /// could not initialize. `None` while Steam is ready, or before the plugin finished.
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        self.unavailable_reason
+    }
+
     /// The one shared native Steamworks client, for hosts that need raw Steamworks calls
     /// (networking sockets, matchmaking, ...). **Never call `Client::init` yourself**: Steam
     /// allows one API instance per process and the engine already owns it. The handle is a cheap
@@ -94,14 +104,17 @@ impl Steam {
     /// build against the same `steamworks` version as `regia_steam` (see `docs/03`), or the
     /// type does not unify.
     ///
-    /// **Do not `register_callback` a type the engine already handles** on this client:
-    /// `steamworks` keeps one handler per callback type, so yours replaces the engine's, and
-    /// dropping either handle removes whichever is current (ADR-10123). The engine handles
-    /// `LobbyEnter`, `LobbyDataUpdate`, `LobbyChatMsg`, `GameLobbyJoinRequested`,
+    /// `steamworks` keeps one handler per callback type, so a `register_callback` of yours for a
+    /// type the engine also handles replaces the engine's registration (ADR-10123). The engine
+    /// still hears `LobbyEnter`, `LobbyDataUpdate`, `LobbyChatMsg`, `GameLobbyJoinRequested`,
     /// `PersonaStateChange`, `GameOverlayActivated`, `GameRichPresenceJoinRequested`,
-    /// `UserAchievementStored`, `UserStatsStored` and, while a `LiveSteamTickets` lives,
-    /// `ValidateAuthTicketResponse`. Read those through the engine instead (lobby events,
-    /// `OverlayOpened` / `OverlayClosed`, `JoinRequested`, `AchievementUnlocked`, the ticket hook).
+    /// `UserAchievementStored` and `UserStatsStored` through its own callback pump, which
+    /// dispatches every callback whatever is registered (ADR-14183); a host that runs
+    /// `run_callbacks` itself in place of the engine pump must not replace them, because there only
+    /// the registration reaches the engine. **Do not register `ValidateAuthTicketResponse`** while a
+    /// `LiveSteamTickets` lives: that one has no dispatch path. Prefer reading these through the
+    /// engine (lobby events, `OverlayOpened` / `OverlayClosed`, `JoinRequested`,
+    /// `AchievementUnlocked`, the ticket hook).
     #[cfg(all(feature = "steamworks", not(target_os = "android")))]
     pub fn client(&self) -> Option<steamworks::Client> {
         if self.state != SteamState::Ready {

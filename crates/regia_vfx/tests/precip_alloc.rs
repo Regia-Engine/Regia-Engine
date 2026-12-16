@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Heap allocations of a rainy frame (spec 99 § 12: "no per-frame allocation"; ADR-3249). The DO27
+//! Heap allocations of a rainy frame (spec 99 § 12: "no per-frame allocation"; ADR-3249). The partner game
 //! chase measured +194 allocations per frame with `storm` rain, +181 of them the empty VFX layer
 //! (fixed by ADR-2585) and +13 the precipitation itself.
 //!

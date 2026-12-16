@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use regia_app::prelude::*;
 use regia_app::{LoopControl, LoopMode};
+use regia_ecs::ecs::query::QueryState;
+use regia_ecs::ecs::world::WorldId;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -16,7 +18,10 @@ use winit::window::WindowId;
 
 use crate::events::*;
 use crate::lifecycle::{AppLifecycle, LifecycleTracker, apply_transition};
-use crate::window::{DisplayHandle, PrimaryWindow, Window, WindowHandles, WindowSettings, window_attributes};
+use crate::window::{
+    DisplayHandle, ExtraWindowRefusal, ExtraWindowRefused, PrimaryWindow, Window, WindowHandles,
+    WindowSettings, window_attributes,
+};
 
 /// Runner options, mainly for automated tests.
 #[derive(Resource, Debug, Clone, Default)]
@@ -32,7 +37,7 @@ const STALL_AFTER: Duration = Duration::from_millis(250);
 
 /// How long a requested redraw may stay undelivered before a FOCUSED window counts as stalled. A focused window
 /// is almost always visible, so a missing callback for a quarter second is far more likely a slow frame or a
-/// busy compositor than a hidden window (DO27 10-16: a normal focused Hyprland window flapped into the hidden
+/// busy compositor than a hidden window (a partner game 10-16: a normal focused Hyprland window flapped into the hidden
 /// throttle, 54 -> 25 -> 10 fps). Unfocused windows keep [`STALL_AFTER`] (the hidden-workspace case).
 const FOCUSED_STALL_AFTER: Duration = Duration::from_secs(2);
 
@@ -98,7 +103,7 @@ fn hidden_poll_deadline(frame_start: Instant, now: Instant, throttle: Duration) 
 /// A focused or fullscreen window that has been "hidden" (occluded, or stalled redraws) for this long is
 /// presented anyway. The hidden heuristics can be wrong (missing frame callbacks on a fullscreen Xwayland or HDR
 /// surface; a stale occlusion event) and a wrong "hidden" on the focused, topmost window freezes the
-/// screen while the game keeps running (DO27 10-15: an unfocused fullscreen Wayland window, hidden for 10
+/// screen while the game keeps running (a partner game 10-15: an unfocused fullscreen Wayland window, hidden for 10
 /// minutes). A fullscreen window on a workspace that is really not shown may block in present for a while;
 /// that is the price, and `Surface` acquire timeouts are already handled by the renderer.
 const FOCUSED_HIDDEN_GRACE: Duration = Duration::from_secs(2);
@@ -387,6 +392,12 @@ struct WinitRunner {
     windows_created: u32,
     /// The primary window was created hidden ([`crate::WindowReveal`]) and is not shown yet.
     reveal_pending: bool,
+    /// The cached `Window` query of the extra-window opener and the world it was built for (a stage
+    /// change swaps the world, and a query state only runs on its own world).
+    window_query: Option<(WorldId, QueryState<Entity, With<Window>>)>,
+    /// `Window` entities without an OS id, reused every frame so a frame with nothing to open
+    /// allocates nothing.
+    awaiting_windows: Vec<Entity>,
 }
 
 /// The scale factor of an Android density in dpi (`densityDpi / 160`, winit's formula); `None`
@@ -406,6 +417,36 @@ fn os_display_scale() -> Option<f64> {
     {
         None
     }
+}
+
+/// One OS window opened for a [`Window`] that is not the primary.
+struct OpenedOsWindow {
+    id: WindowId,
+    handle: Option<Arc<winit::window::Window>>,
+    physical_size: (u32, u32),
+    scale_factor: f64,
+    focused: bool,
+    theme_dark: Option<bool>,
+    monitor: Option<crate::window::MonitorExtent>,
+    /// The index into the creation-time monitor list of the monitor a fullscreen window opened
+    /// on; `None` when it opened windowed.
+    fullscreen_monitor: Option<usize>,
+    /// That monitor's name, when the OS reports one.
+    fullscreen_monitor_name: Option<String>,
+}
+
+/// The attributes a non-primary OS window is created with (visible), and the index into
+/// `monitors` of the monitor a fullscreen one opens on, as for the primary window.
+/// [`crate::WindowReveal`] defers only the primary window (nothing reveals another one later),
+/// and the screen-reader adapter, which wants a hidden window at creation, attaches to the
+/// primary only.
+fn extra_window_attributes(
+    window: &Window,
+    screen: &crate::MobileScreen,
+    monitors: &crate::window_os::ListedMonitors,
+) -> (winit::window::WindowAttributes, Option<usize>) {
+    let (attributes, monitor) = window_attributes(window, monitors);
+    (crate::window_os::with_mobile_screen(attributes, screen), monitor)
 }
 
 impl WinitRunner {
@@ -600,7 +641,10 @@ impl WinitRunner {
             .get_resource::<crate::MobileScreen>()
             .copied()
             .unwrap_or_default();
-        let attributes = crate::window_os::with_mobile_screen(window_attributes(&settings.window), &screen);
+        // A fullscreen window opens on the monitor its selector resolves to in this list.
+        let monitors = crate::window_os::event_loop_monitors(event_loop);
+        let (attributes, fullscreen_monitor) = window_attributes(&settings.window, &monitors);
+        let attributes = crate::window_os::with_mobile_screen(attributes, &screen);
         // A host that wants no empty window on screen creates it hidden (ADR-11184).
         let reveal = self
             .app
@@ -636,7 +680,10 @@ impl WinitRunner {
         world.insert_resource(DisplayHandle(event_loop.owned_display_handle()));
         let entity = world
             .spawn((
-                crate::window_os::KeptWindowState(crate::window_os::creation_baseline(&window)),
+                crate::window_os::KeptWindowState(crate::window_os::creation_baseline(
+                    &window,
+                    crate::window_os::created_mode(window.mode, fullscreen_monitor.is_some()),
+                )),
                 window,
                 PrimaryWindow,
                 Name::new("Primary Window"),
@@ -645,6 +692,10 @@ impl WinitRunner {
                         physical_size: (m.size().width, m.size().height),
                         scale_factor: m.scale_factor(),
                     }),
+                    fullscreen_monitor,
+                    fullscreen_monitor_name: fullscreen_monitor
+                        .and_then(|index| monitors.infos.get(index))
+                        .and_then(|m| m.name.clone()),
                     ..Default::default()
                 },
                 crate::cursor_grab::CursorGrabState::for_backend(crate::platform::cursor_grab_backend(
@@ -696,6 +747,272 @@ impl WinitRunner {
         true
     }
 
+    /// `Window` entities that are not in the OS id map, in entity order. The returned buffer is
+    /// [`Self::awaiting_windows`]; hand it back with [`Self::return_awaiting_windows`].
+    ///
+    /// Runs every frame: the query state is kept across frames (rebuilt only for a new world) and the
+    /// known windows are few, so a linear scan of the id map beats building a set.
+    fn window_entities_without_os_id(&mut self) -> Vec<Entity> {
+        let world_id = self.app.world().id();
+        let query = match &mut self.window_query {
+            Some((id, query)) if *id == world_id => query,
+            slot => {
+                let query = self.app.world_mut().query_filtered::<Entity, With<Window>>();
+                &mut slot.insert((world_id, query)).1
+            }
+        };
+        let mut found = std::mem::take(&mut self.awaiting_windows);
+        found.clear();
+        for entity in query.iter(self.app.world()) {
+            if !self.windows.values().any(|known| *known == entity) {
+                found.push(entity);
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// Keeps the buffer of [`Self::window_entities_without_os_id`] for the next frame.
+    fn return_awaiting_windows(&mut self, mut buffer: Vec<Entity>) {
+        buffer.clear();
+        self.awaiting_windows = buffer;
+    }
+
+    /// The OS window id recorded for `entity`, when this runner has opened one.
+    ///
+    /// Production maps an OS id to an entity. The reverse lookup exists for tests.
+    #[cfg(test)]
+    fn os_window_id(&self, entity: Entity) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .find(|(_, mapped)| **mapped == entity)
+            .map(|(id, _)| *id)
+    }
+
+    /// Opens an OS window for every [`Window`] that does not have one yet.
+    ///
+    /// The primary window is created by [`Self::create_primary_window`]. Every other `Window`
+    /// gets its own OS window and id on desktop (ADR-14074). Android and iOS have one fixed OS
+    /// window, so a further `Window` is marked [`ExtraWindowRefused`] and is not retried.
+    fn open_extra_windows(&mut self, event_loop: &ActiveEventLoop) {
+        let screen = self
+            .app
+            .world()
+            .get_resource::<crate::MobileScreen>()
+            .copied()
+            .unwrap_or_default();
+        self.open_extra_windows_with(crate::platform::FIXED_WINDOW, |window| {
+            // Listed per opened window, so a frame with no window to open enumerates nothing.
+            let monitors = crate::window_os::event_loop_monitors(event_loop);
+            let (attributes, fullscreen_monitor) = extra_window_attributes(window, &screen, &monitors);
+            let fullscreen_monitor_name = fullscreen_monitor
+                .and_then(|index| monitors.infos.get(index))
+                .and_then(|m| m.name.clone());
+            let os_window = match event_loop.create_window(attributes) {
+                Ok(created) => Arc::new(created),
+                Err(err) => {
+                    tracing::error!(target: "regia_platform", "cannot create extra window: {err}");
+                    return None;
+                }
+            };
+            let size = os_window.inner_size();
+            let scale = os_window.scale_factor();
+            let id = os_window.id();
+            let focused = os_window.has_focus();
+            let monitor = os_window
+                .current_monitor()
+                .map(|monitor| crate::window::MonitorExtent {
+                    physical_size: (monitor.size().width, monitor.size().height),
+                    scale_factor: monitor.scale_factor(),
+                });
+            let theme_dark = os_window
+                .theme()
+                .map(|theme| theme == winit::window::Theme::Dark)
+                .or_else(crate::platform::system_dark_appearance);
+            tracing::info!(
+                target: "regia_platform",
+                "extra window created: {}x{} physical, scale {:.2}, id {}",
+                size.width,
+                size.height,
+                scale,
+                u64::from(id)
+            );
+            Some(OpenedOsWindow {
+                id,
+                handle: Some(os_window),
+                physical_size: (size.width, size.height),
+                scale_factor: scale,
+                focused,
+                theme_dark,
+                monitor,
+                fullscreen_monitor,
+                fullscreen_monitor_name,
+            })
+        });
+    }
+
+    /// Records an OS id for each waiting [`Window`] `create` accepts, and drops ids whose
+    /// entity no longer has a [`Window`].
+    fn open_extra_windows_with(
+        &mut self,
+        fixed: bool,
+        mut create: impl FnMut(&Window) -> Option<OpenedOsWindow>,
+    ) {
+        if fixed {
+            self.close_os_windows_without_a_component();
+            self.refuse_extra_windows();
+            return;
+        }
+        self.close_os_windows_without_a_component();
+        let awaiting = self.window_entities_without_os_id();
+        for &entity in &awaiting {
+            if self.app.world().get::<ExtraWindowRefused>(entity).is_some() {
+                continue;
+            }
+            let Some(window) = self.app.world().get::<Window>(entity).cloned() else {
+                continue;
+            };
+            let _span = tracing::info_span!("open_extra_window").entered();
+            match create(&window) {
+                Some(opened) => self.bind_opened_window(entity, &window, opened),
+                None => {
+                    if self.mark_extra_window_refused(entity, ExtraWindowRefusal::CreateFailed) {
+                        tracing::warn!(
+                            target: "regia_platform",
+                            "window {entity}: the OS refused to open it ({}); remove ExtraWindowRefused to try again",
+                            ExtraWindowRefusal::CreateFailed.code()
+                        );
+                    }
+                }
+            }
+        }
+        self.return_awaiting_windows(awaiting);
+    }
+
+    /// Marks every `Window` without an OS id as refused. A second call does not log again.
+    fn refuse_extra_windows(&mut self) {
+        let awaiting = self.window_entities_without_os_id();
+        for &entity in &awaiting {
+            if self.mark_extra_window_refused(entity, ExtraWindowRefusal::FixedWindowPlatform) {
+                tracing::warn!(
+                    target: "regia_platform",
+                    "window {entity}: not opened, this platform has one OS window ({})",
+                    ExtraWindowRefusal::FixedWindowPlatform.code()
+                );
+            }
+        }
+        self.return_awaiting_windows(awaiting);
+    }
+
+    /// Inserts [`ExtraWindowRefused`] once. Returns whether this call inserted it.
+    fn mark_extra_window_refused(&mut self, entity: Entity, reason: ExtraWindowRefusal) -> bool {
+        if self.app.world().get::<ExtraWindowRefused>(entity).is_some() {
+            return false;
+        }
+        let Ok(mut row) = self.app.world_mut().get_entity_mut(entity) else {
+            return false;
+        };
+        row.insert(ExtraWindowRefused { reason });
+        true
+    }
+
+    /// Drops OS windows whose entity no longer has a [`Window`] (despawn or component removal).
+    fn close_os_windows_without_a_component(&mut self) {
+        // Every frame: nothing to drop is the common case, checked without allocating.
+        if self
+            .windows
+            .values()
+            .all(|entity| self.app.world().get::<Window>(*entity).is_some())
+        {
+            return;
+        }
+        let known: Vec<(WindowId, Entity)> = self.windows.iter().map(|(id, entity)| (*id, *entity)).collect();
+        let stale: Vec<(WindowId, Entity)> = known
+            .into_iter()
+            .filter(|(_, entity)| self.app.world().get::<Window>(*entity).is_none())
+            .collect();
+        for (id, entity) in stale {
+            self.windows.remove(&id);
+            self.hidden.remove(&id);
+            self.zero_sized.remove(&id);
+            if let Some(mut handles) = self.app.world_mut().get_resource_mut::<WindowHandles>() {
+                handles.remove(entity);
+            }
+            // The same focus bookkeeping as `WindowEvent::Destroyed`: a closed window cannot hold focus.
+            if self.primary == Some(entity) {
+                self.primary = None;
+                self.focused = false;
+            }
+            if let Some(mut focus) = self.app.world_mut().get_resource_mut::<FocusedWindow>() {
+                focus.window_destroyed(entity);
+            }
+        }
+    }
+
+    /// Stores `opened` on `entity`: the id map, the handle when there is one, and the size the
+    /// OS reported so the next `PostUpdate` does not treat creation as a resize.
+    fn bind_opened_window(&mut self, entity: Entity, window: &Window, opened: OpenedOsWindow) {
+        let mut recorded = window.clone();
+        recorded.physical_size = opened.physical_size;
+        recorded.scale_factor = opened.scale_factor;
+        if let Some(mut stored) = self.app.world_mut().get_mut::<Window>(entity) {
+            stored.physical_size = recorded.physical_size;
+            stored.scale_factor = recorded.scale_factor;
+        }
+        let baseline = crate::window_os::creation_baseline(
+            &recorded,
+            crate::window_os::created_mode(recorded.mode, opened.fullscreen_monitor.is_some()),
+        );
+        let monitor = opened.monitor;
+        let title = std::mem::take(&mut recorded.title);
+        let title = if title.is_empty() {
+            "Window".to_owned()
+        } else {
+            title
+        };
+        if let Ok(mut row) = self.app.world_mut().get_entity_mut(entity) {
+            if row.get::<crate::window_os::KeptWindowState>().is_none() {
+                row.insert(crate::window_os::KeptWindowState(baseline));
+            }
+            if row.get::<crate::window::WindowStatus>().is_none() {
+                row.insert(crate::window::WindowStatus {
+                    monitor,
+                    fullscreen_monitor: opened.fullscreen_monitor,
+                    fullscreen_monitor_name: opened.fullscreen_monitor_name.clone(),
+                    ..Default::default()
+                });
+            }
+            if row.get::<Name>().is_none() {
+                row.insert(Name::new(title));
+            }
+        }
+        if let Some(os) = opened.handle {
+            if let Ok(mut row) = self.app.world_mut().get_entity_mut(entity)
+                && row.get::<crate::cursor_grab::CursorGrabState>().is_none()
+            {
+                row.insert(crate::cursor_grab::CursorGrabState::for_backend(
+                    crate::platform::cursor_grab_backend(&os),
+                ));
+            }
+            self.app
+                .world_mut()
+                .resource_mut::<WindowHandles>()
+                .insert(entity, os.clone());
+            if let Err(error) = crate::alt_menu::install(&os) {
+                tracing::warn!(
+                    target: "regia_platform",
+                    %error,
+                    "bare-Alt menu suppression unavailable"
+                );
+            }
+        }
+        self.windows.insert(opened.id, entity);
+        self.windows_created = self.windows_created.saturating_add(1);
+        self.publish_stage_stats(None);
+        self.adopt_initial_focus(entity, opened.focused);
+        self.report_appearance(entity, opened.theme_dark);
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_arch = "wasm32")]
         self.drain_web_page_events();
@@ -737,6 +1054,9 @@ impl WinitRunner {
             self.loop_control().throttle_period().as_secs_f32() * 1000.0,
         );
         self.app.world_mut().insert_resource(runner);
+        // A `Window` spawned on an earlier frame gets its OS window before this frame's
+        // `PostUpdate`, which is what applies the component to that window.
+        self.open_extra_windows(event_loop);
         self.app.update();
         // Browser callbacks own cadence; never sleep or spin on the browser main thread.
         // A frozen native loop is paced by the event loop's wake-up time (`about_to_wait`).
@@ -1360,6 +1680,9 @@ impl ApplicationHandler for WinitRunner {
             event_loop.exit();
             return;
         }
+        // Windows spawned before the loop (and any that appeared while suspended) need an OS id
+        // before the first frame's `PostUpdate`.
+        self.open_extra_windows(event_loop);
         self.start_display_clock();
         let events = self.tracker.resumed();
         self.transition(events);
@@ -1796,6 +2119,8 @@ pub(crate) fn run(mut app: App) -> AppExit {
         stages,
         windows_created: 0,
         reveal_pending: false,
+        window_query: None,
+        awaiting_windows: Vec::new(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1961,6 +2286,8 @@ mod tests {
             stages: None,
             windows_created: 0,
             reveal_pending: false,
+            window_query: None,
+            awaiting_windows: Vec::new(),
         }
     }
 
@@ -2083,6 +2410,315 @@ mod tests {
         runner.app.insert_resource(crate::WindowReveal::AfterFirstFrame);
         runner.reveal_after_frame();
         assert!(!runner.reveal_pending, "a successful present allows the reveal");
+    }
+
+    /// A second [`Window`] is given its own OS window id, distinct from the primary, and loses
+    /// that id when the entity is despawned.
+    #[test]
+    fn a_second_window_has_an_os_window_id() {
+        let mut runner = runner();
+        let primary = runner
+            .app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        runner.windows.insert(WindowId::from(1), primary);
+        runner.primary = Some(primary);
+        let second = runner
+            .app
+            .world_mut()
+            .spawn(Window {
+                title: "Panel".into(),
+                ..Window::default()
+            })
+            .id();
+        let mut next = 2u64;
+        runner.open_extra_windows_with(false, |_window| {
+            let id = WindowId::from(next);
+            next += 1;
+            Some(OpenedOsWindow {
+                id,
+                handle: None,
+                physical_size: (640, 360),
+                scale_factor: 1.0,
+                focused: false,
+                theme_dark: None,
+                monitor: None,
+                fullscreen_monitor: None,
+                fullscreen_monitor_name: None,
+            })
+        });
+        let second_id = runner.os_window_id(second);
+        assert!(second_id.is_some(), "a second Window has an OS window id");
+        assert_ne!(second_id, Some(WindowId::from(1)));
+        assert_eq!(runner.os_window_id(primary), Some(WindowId::from(1)));
+        assert_eq!(
+            runner
+                .app
+                .world()
+                .get::<Window>(second)
+                .map(|window| window.physical_size),
+            Some((640, 360)),
+            "the OS size is written onto the second Window"
+        );
+
+        assert!(runner.app.world_mut().despawn(second));
+        runner.open_extra_windows_with(false, |_| None);
+        assert_eq!(
+            runner.os_window_id(second),
+            None,
+            "despawning the Window drops its OS window id"
+        );
+        assert_eq!(runner.os_window_id(primary), Some(WindowId::from(1)));
+
+        let src = include_str!("runner.rs");
+        let start = src
+            .find("fn frame(&mut self, event_loop: &ActiveEventLoop) {")
+            .expect("frame");
+        let rest = &src[start..];
+        let frame = &rest[..rest.find("\n    }\n").unwrap_or(rest.len())];
+        let open = frame
+            .find("self.open_extra_windows(event_loop)")
+            .expect("open extra windows");
+        let update = frame.find("self.app.update()").expect("update");
+        assert!(
+            open < update,
+            "extra windows are opened before this frame's update"
+        );
+        let opener = src
+            .find("fn open_extra_windows(&mut self, event_loop: &ActiveEventLoop) {")
+            .expect("opener");
+        let opener = &src[opener..];
+        let opener = &opener[..opener.find("\n    }\n").unwrap_or(opener.len())];
+        assert!(
+            opener.contains("event_loop.create_window"),
+            "a second Window is created with the event loop"
+        );
+        assert!(
+            opener.contains("FIXED_WINDOW"),
+            "a platform with one OS window does not create another"
+        );
+    }
+
+    /// An [`OpenedOsWindow`] with no OS handle, for the opener tests.
+    fn opened(id: u64) -> OpenedOsWindow {
+        OpenedOsWindow {
+            id: WindowId::from(id),
+            handle: None,
+            physical_size: (640, 360),
+            scale_factor: 1.0,
+            focused: false,
+            theme_dark: None,
+            monitor: None,
+            fullscreen_monitor: None,
+            fullscreen_monitor_name: None,
+        }
+    }
+
+    /// A runner with a primary window mapped to OS id 1.
+    fn runner_with_primary() -> (WinitRunner, Entity) {
+        let mut runner = runner();
+        let primary = runner
+            .app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        runner.windows.insert(WindowId::from(1), primary);
+        runner.primary = Some(primary);
+        (runner, primary)
+    }
+
+    /// Android and iOS keep a single OS window: the opener never asks to create a second one,
+    /// marks the `Window` refused once, leaves the primary unmarked, and does not ask again.
+    #[test]
+    fn a_fixed_window_platform_refuses_a_second_os_window() {
+        let (mut runner, primary) = runner_with_primary();
+        let second = runner.app.world_mut().spawn(Window::default()).id();
+        let mut asked = 0;
+        for _ in 0..2 {
+            runner.open_extra_windows_with(true, |_| {
+                asked += 1;
+                Some(opened(2))
+            });
+        }
+        assert_eq!(
+            asked, 0,
+            "a fixed-window platform never creates a second OS window"
+        );
+        assert_eq!(runner.os_window_id(second), None);
+        assert_eq!(
+            runner
+                .app
+                .world()
+                .get::<ExtraWindowRefused>(second)
+                .map(|r| r.reason),
+            Some(ExtraWindowRefusal::FixedWindowPlatform)
+        );
+        assert!(runner.app.world().get::<ExtraWindowRefused>(primary).is_none());
+        assert_eq!(runner.os_window_id(primary), Some(WindowId::from(1)));
+    }
+
+    /// A create the OS refuses is asked for once: the `Window` is marked refused with the
+    /// create-failed reason and the next frames do not try again.
+    #[test]
+    fn a_failed_extra_window_create_is_refused_and_not_retried() {
+        let (mut runner, primary) = runner_with_primary();
+        let second = runner.app.world_mut().spawn(Window::default()).id();
+        let mut asked = 0;
+        for _ in 0..3 {
+            runner.open_extra_windows_with(false, |_| {
+                asked += 1;
+                None
+            });
+        }
+        assert_eq!(asked, 1, "a refused create is not retried every frame");
+        assert_eq!(runner.os_window_id(second), None);
+        assert_eq!(
+            runner
+                .app
+                .world()
+                .get::<ExtraWindowRefused>(second)
+                .map(|r| r.reason),
+            Some(ExtraWindowRefusal::CreateFailed)
+        );
+        assert!(runner.app.world().get::<ExtraWindowRefused>(primary).is_none());
+    }
+
+    /// Each waiting `Window` is created once; a later frame asks for nothing new.
+    #[test]
+    fn an_extra_window_is_created_once() {
+        let (mut runner, _primary) = runner_with_primary();
+        let second = runner.app.world_mut().spawn(Window::default()).id();
+        let mut asked = 0;
+        for _ in 0..3 {
+            runner.open_extra_windows_with(false, |_| {
+                asked += 1;
+                Some(opened(2))
+            });
+        }
+        assert_eq!(asked, 1);
+        assert_eq!(runner.os_window_id(second), Some(WindowId::from(2)));
+        assert!(runner.app.world().get::<ExtraWindowRefused>(second).is_none());
+    }
+
+    /// Removing the `Window` component (the entity lives on) drops the OS id, and the primary
+    /// keeps its own.
+    #[test]
+    fn removing_the_window_component_drops_its_os_id() {
+        let (mut runner, primary) = runner_with_primary();
+        let second = runner.app.world_mut().spawn(Window::default()).id();
+        runner.open_extra_windows_with(false, |_| Some(opened(2)));
+        assert_eq!(runner.os_window_id(second), Some(WindowId::from(2)));
+        runner.app.world_mut().entity_mut(second).remove::<Window>();
+        runner.open_extra_windows_with(false, |_| Some(opened(3)));
+        assert_eq!(runner.os_window_id(second), None);
+        assert!(
+            runner.app.world().get_entity(second).is_ok(),
+            "the entity itself stays"
+        );
+        assert_eq!(runner.os_window_id(primary), Some(WindowId::from(1)));
+    }
+
+    /// The opener keeps its `Window` query across frames; a stage change that swaps the world gets
+    /// a query built for the new world instead of running the old one on it.
+    #[test]
+    fn the_cached_window_query_follows_a_world_swap() {
+        let (mut runner, _) = runner_with_primary();
+        runner.open_extra_windows_with(true, |_| None);
+        let mut next = World::new();
+        let waiting = next.spawn(Window::default()).id();
+        std::mem::swap(runner.app.world_mut(), &mut next);
+        runner.windows.clear();
+        runner.primary = None;
+        runner.open_extra_windows_with(true, |_| None);
+        assert_eq!(
+            runner
+                .app
+                .world()
+                .get::<ExtraWindowRefused>(waiting)
+                .map(|refused| refused.reason),
+            Some(ExtraWindowRefusal::FixedWindowPlatform)
+        );
+    }
+
+    /// Removing the `Window` of a window that holds the keyboard focus forgets that focus, as the
+    /// OS `Destroyed` event does.
+    #[test]
+    fn closing_a_focused_extra_window_forgets_its_focus() {
+        let (mut runner, primary) = runner_with_primary();
+        let second = runner.app.world_mut().spawn(Window::default()).id();
+        runner.open_extra_windows_with(false, |_| Some(opened(2)));
+        runner
+            .app
+            .world_mut()
+            .resource_mut::<FocusedWindow>()
+            .update(second, true);
+        runner.app.world_mut().entity_mut(second).remove::<Window>();
+        runner.open_extra_windows_with(false, |_| Some(opened(3)));
+        assert_eq!(runner.app.world().resource::<FocusedWindow>().0, None);
+        runner
+            .app
+            .world_mut()
+            .resource_mut::<FocusedWindow>()
+            .update(primary, true);
+        runner.focused = true;
+        runner.app.world_mut().entity_mut(primary).remove::<Window>();
+        runner.open_extra_windows_with(false, |_| Some(opened(4)));
+        assert_eq!(runner.app.world().resource::<FocusedWindow>().0, None);
+        assert!(!runner.focused, "a closed primary window is not focused");
+    }
+
+    /// Opening an extra window republishes the stage stats, so `windows_created` counts it at once.
+    #[test]
+    fn opening_an_extra_window_publishes_the_stage_stats() {
+        let src = include_str!("runner.rs");
+        let bind = src
+            .find("fn bind_opened_window(&mut self")
+            .expect("bind_opened_window");
+        let bind = &src[bind..];
+        let bind = &bind[..bind.find("\n    }\n").unwrap_or(bind.len())];
+        let bump = bind
+            .find("windows_created.saturating_add(1)")
+            .expect("windows_created bump");
+        assert!(
+            bind[bump..].contains("self.publish_stage_stats(None);"),
+            "the windows_created bump is published"
+        );
+    }
+
+    /// `WindowReveal` defers only the primary window: an extra window is created visible under a
+    /// deferred reveal (nothing reveals it later) and under the screen-reader hidden creation
+    /// (the adapter attaches to the primary only).
+    #[test]
+    fn an_extra_window_is_created_visible_under_a_deferred_reveal() {
+        let screen = crate::MobileScreen::default();
+        let monitors = crate::window_os::list_monitors(std::iter::empty(), None, None);
+        assert!(
+            extra_window_attributes(&Window::default(), &screen, &monitors)
+                .0
+                .visible
+        );
+        let src = include_str!("runner.rs");
+        let opener = src
+            .find("fn open_extra_windows(&mut self, event_loop: &ActiveEventLoop) {")
+            .expect("opener");
+        let opener = &src[opener..];
+        let opener = &opener[..opener.find("\n    }\n").unwrap_or(opener.len())];
+        for hidden_creation in ["WindowReveal", "wants_hidden_window", "set_visible"] {
+            assert!(
+                !opener.contains(hidden_creation),
+                "an extra window does not follow the primary's hidden creation ({hidden_creation})"
+            );
+        }
+        let bind = src
+            .find("fn bind_opened_window(&mut self")
+            .expect("bind_opened_window");
+        let bind = &src[bind..];
+        let bind = &bind[..bind.find("\n    }\n").unwrap_or(bind.len())];
+        assert!(
+            !bind.contains("attach_to_window"),
+            "the screen-reader adapter stays on the primary window"
+        );
     }
 
     #[test]

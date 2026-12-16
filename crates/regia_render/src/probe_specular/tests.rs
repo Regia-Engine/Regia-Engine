@@ -557,12 +557,8 @@ fn the_shader_matches_its_cpu_mirror_with_the_hue_bit() {
 /// [`the_shader_matches_its_cpu_mirror`] for the lookup step `step`: case `i` sits on pixel
 /// `step·i + ½`, the centre of texel `i`'s first pixel.
 fn shader_matches_its_cpu_mirror_at(step: u32, mode: ProbeSpecular) {
-    use wgpu::util::DeviceExt;
-
     const ALPHAS: [f32; 8] = [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 1.0];
     const CASES: usize = ALPHAS.len();
-    let device = crate::test_device();
-    let d = &device.device;
     let mut rng = Lcg(97);
     let mut words = vec![0u32; CASES * 8];
     let mut cases = Vec::with_capacity(CASES * 12);
@@ -593,23 +589,85 @@ fn shader_matches_its_cpu_mirror_at(step: u32, mode: ProbeSpecular) {
     // `screen.w` is the lookup's resolution step (`step`: 1 full, 2 half, 4 quarter); half maps
     // the fragment at x = 2i + 0.5 to texel i.
     let uniform = crate::ddgi::DdgiUniformGpu::screen_only([0, CASES as u32, 1, step], 1 | mode.ctrl_bits());
+    let out = run_probe_spec_cases(&uniform, &words, &cases);
+
+    let close = |a: f32, b: f32, what: &str, i: usize| {
+        assert!(
+            (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+            "step {step} case {i} {what}: shader {a} vs mirror {b}"
+        );
+    };
+    for (i, (n, r, n_dot_v, alpha, decoded, coverage, pref_lum)) in expect.into_iter().enumerate() {
+        let row = &out[i * 32..i * 32 + 32];
+        let m = specular_lobe_vector(n.to_array(), r.to_array(), n_dot_v, alpha);
+        for (have, want) in row[..3].iter().zip(m) {
+            close(*have, want, "lobe vector", i);
+        }
+        let texel = crate::DdgiScreenTexel { e: decoded, coverage };
+        let diffuse = texel.at(n.to_array());
+        for (have, want) in row[4..7].iter().zip(diffuse) {
+            close(*have, want, "diffuse", i);
+        }
+        // The weighted average of one texel picked twice (the row is one texel high): to rounding.
+        close(row[7], coverage, "coverage", i);
+        let spec = match mode {
+            ProbeSpecular::LobeHue => cube_lobe_radiance_hue(&decoded, [row[0], row[1], row[2]]),
+            _ => cube_lobe_radiance(&decoded, [row[0], row[1], row[2]]),
+        };
+        for (have, want) in row[8..11].iter().zip(spec) {
+            close(*have, want, "lobe light", i);
+        }
+        close(row[11], specular_detail(pref_lum, 1.0), "detail", i);
+        // The same texels, weights and rebuild as the diffuse lookup (to float rounding: the two
+        // functions may compile to different instruction orders).
+        for (c, (gi, irr)) in row[4..8].iter().zip(&row[12..16]).enumerate() {
+            assert!(
+                (gi - irr).abs() <= 1e-6 * irr.abs().max(1.0),
+                "step {step} case {i}: ddgi_screen_gi's diffuse {gi} differs from ddgi_screen_irradiance's {irr} in channel {c}"
+            );
+        }
+        let (a, b) = (n.to_array(), r.to_array());
+        let sky_pos: [f32; 3] = std::array::from_fn(|c| (a[c] * 3.0 + pref_lum).abs());
+        let sky_neg: [f32; 3] = std::array::from_fn(|c| (b[c] * 2.0 + 0.25).abs());
+        let hue_sky = axis_lobe_radiance_hue(sky_pos, sky_neg, n_dot_v);
+        let detail = specular_detail_rgb(sky_pos, hue_sky, spec, specular_detail(pref_lum, 1.0));
+        let swap = ground_swap(sky_pos, sky_neg, hue_sky);
+        let plain_sky = axis_lobe_radiance(sky_pos, sky_neg, n_dot_v);
+        for c in 0..3 {
+            close(row[16 + c], hue_sky[c], "hue sky lobe", i);
+            close(row[20 + c], detail[c], "rgb detail", i);
+            close(row[24 + c], swap[c], "ground swap", i);
+            close(row[28 + c], plain_sky[c], "plain sky lobe", i);
+        }
+        close(row[23], hue_agreement(spec, hue_sky), "hue agreement", i);
+    }
+}
+
+/// Runs `GPU_ENTRY` once per case (three `vec4`s each in `cases`) over the screen-lookup texels
+/// `words` under `uniform`, and returns the 32 floats each case writes.
+fn run_probe_spec_cases(uniform: &crate::ddgi::DdgiUniformGpu, words: &[u32], cases: &[f32]) -> Vec<f32> {
+    use wgpu::util::DeviceExt;
+
+    let n_cases = cases.len() / 12;
+    let device = crate::test_device();
+    let d = &device.device;
     let usage = wgpu::BufferUsages::STORAGE;
     let uniform_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("probe spec test uniform"),
-        contents: bytemuck::bytes_of(&uniform),
+        contents: bytemuck::bytes_of(uniform),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let data_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("probe spec test texels"),
-        contents: bytemuck::cast_slice(&words),
+        contents: bytemuck::cast_slice(words),
         usage,
     });
     let case_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("probe spec test cases"),
-        contents: bytemuck::cast_slice(&cases),
+        contents: bytemuck::cast_slice(cases),
         usage,
     });
-    let out_size = (CASES * 32 * 4) as u64;
+    let out_size = (n_cases * 32 * 4) as u64;
     let out_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("probe spec test results"),
         size: out_size,
@@ -667,7 +725,7 @@ fn shader_matches_its_cpu_mirror_at(step: u32, mode: ProbeSpecular) {
         });
         pass.counted_set_pipeline(&pipeline);
         pass.counted_set_bind_group(0, &bind, &[]);
-        pass.counted_dispatch(CASES as u32, 1, 1);
+        pass.counted_dispatch(n_cases as u32, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_size);
     device.queue.submit([encoder.finish()]);
@@ -684,55 +742,105 @@ fn shader_matches_its_cpu_mirror_at(step: u32, mode: ProbeSpecular) {
         bytemuck::pod_collect_to_vec(&staging.slice(..).get_mapped_range().expect("mapped range"));
     staging.unmap();
 
+    out
+}
+
+/// Both screen lookups (`ddgi_screen_gi` and `ddgi_screen_irradiance`, which share their tap
+/// search) off the weighted path, on a one-row lookup of four texels (surface distances 50, 12,
+/// sky, sky):
+/// - every tap too far from the fragment's distance: both read the texel of nearest distance alone;
+/// - only sky taps: both return zero;
+/// - a weighted 2×2 whose other taps are sky: the sky taps add nothing;
+/// - the lookup off (`ddgi.screen.w` = 0): both return zero.
+#[test]
+fn the_screen_lookups_fall_back_alike() {
+    let mut rng = Lcg(31);
+    let distances = [50.0f32, 12.0, 1.0e30, 1.0e30];
+    let mut words = vec![0u32; distances.len() * 8];
+    let mut decoded = Vec::new();
+    for (i, distance) in distances.into_iter().enumerate() {
+        let cube: [[f32; 3]; 6] = std::array::from_fn(|_| {
+            [
+                rng.next() * 4.0 + 0.1,
+                rng.next() * 2.0 + 0.1,
+                rng.next() * 0.5 + 0.1,
+            ]
+        });
+        for (j, e) in cube.iter().enumerate() {
+            words[i * 8 + j] = pack_rgb9e5(*e);
+        }
+        words[i * 8 + 6] = distance.to_bits();
+        words[i * 8 + 7] = (0.3 + 0.2 * i as f32).to_bits();
+        let faces: [[f32; 3]; 6] = std::array::from_fn(|j| crate::ddgi::unpack_rgb9e5(words[i * 8 + j]));
+        decoded.push((faces, 0.3 + 0.2 * i as f32));
+    }
+    // (pixel x, fragment distance, texel read alone or None for zero). At distance 10 the error
+    // bound is 0.25, so texels at 50 and 12 both weigh 0 and the fallback picks 12 (texel 1).
+    let picks = [
+        (0.5f32, 10.0f32, Some(1usize)),
+        (2.5, 10.0, None),
+        (1.5, 12.0, Some(1)),
+    ];
+    let n = Vec3::new(0.3, 0.8, -0.5).normalize();
+    let v = Vec3::new(0.1, 0.6, 0.8).normalize();
+    let n_dot_v = n.dot(v).clamp(1e-5, 1.0);
+    let r = n * (2.0 * n.dot(v)) - v;
+    let alpha = 0.4;
+    let mut cases = Vec::new();
+    for (x, distance, _) in picks {
+        cases.extend_from_slice(&[n.x, n.y, n.z, alpha, r.x, r.y, r.z, n_dot_v]);
+        cases.extend_from_slice(&[x, 0.5, distance, 1.0]);
+    }
+    let flags = 1 | ProbeSpecular::Lobe.ctrl_bits();
+    let on = crate::ddgi::DdgiUniformGpu::screen_only([0, distances.len() as u32, 1, 1], flags);
+    let out = run_probe_spec_cases(&on, &words, &cases);
     let close = |a: f32, b: f32, what: &str, i: usize| {
         assert!(
             (a - b).abs() <= 1e-4 * b.abs().max(1.0),
-            "step {step} case {i} {what}: shader {a} vs mirror {b}"
+            "case {i} {what}: shader {a} vs mirror {b}"
         );
     };
-    for (i, (n, r, n_dot_v, alpha, decoded, coverage, pref_lum)) in expect.into_iter().enumerate() {
+    for (i, (_, _, pick)) in picks.into_iter().enumerate() {
         let row = &out[i * 32..i * 32 + 32];
-        let m = specular_lobe_vector(n.to_array(), r.to_array(), n_dot_v, alpha);
-        for (have, want) in row[..3].iter().zip(m) {
-            close(*have, want, "lobe vector", i);
+        match pick {
+            Some(t) => {
+                let (faces, coverage) = decoded[t];
+                let diffuse = crate::DdgiScreenTexel { e: faces, coverage }.at(n.to_array());
+                for (have, want) in row[4..7].iter().zip(diffuse) {
+                    close(*have, want, "diffuse", i);
+                }
+                close(row[7], coverage, "coverage", i);
+                let spec = cube_lobe_radiance(&faces, [row[0], row[1], row[2]]);
+                for (have, want) in row[8..11].iter().zip(spec) {
+                    close(*have, want, "lobe light", i);
+                }
+            }
+            None => {
+                assert_eq!(&row[4..8], &[0.0; 4], "case {i}: sky-only diffuse");
+                assert_eq!(&row[8..11], &[0.0; 3], "case {i}: sky-only lobe light");
+            }
         }
-        let texel = crate::DdgiScreenTexel { e: decoded, coverage };
-        let diffuse = texel.at(n.to_array());
-        for (have, want) in row[4..7].iter().zip(diffuse) {
-            close(*have, want, "diffuse", i);
-        }
-        // The weighted average of one texel picked twice (the row is one texel high): to rounding.
-        close(row[7], coverage, "coverage", i);
-        let spec = match mode {
-            ProbeSpecular::LobeHue => cube_lobe_radiance_hue(&decoded, [row[0], row[1], row[2]]),
-            _ => cube_lobe_radiance(&decoded, [row[0], row[1], row[2]]),
-        };
-        for (have, want) in row[8..11].iter().zip(spec) {
-            close(*have, want, "lobe light", i);
-        }
-        close(row[11], specular_detail(pref_lum, 1.0), "detail", i);
-        // The same texels, weights and rebuild as the diffuse lookup (to float rounding: the two
-        // functions may compile to different instruction orders).
         for (c, (gi, irr)) in row[4..8].iter().zip(&row[12..16]).enumerate() {
             assert!(
                 (gi - irr).abs() <= 1e-6 * irr.abs().max(1.0),
-                "step {step} case {i}: ddgi_screen_gi's diffuse {gi} differs from ddgi_screen_irradiance's {irr} in channel {c}"
+                "case {i}: ddgi_screen_gi's diffuse {gi} differs from ddgi_screen_irradiance's {irr} in channel {c}"
             );
         }
-        let (a, b) = (n.to_array(), r.to_array());
-        let sky_pos: [f32; 3] = std::array::from_fn(|c| (a[c] * 3.0 + pref_lum).abs());
-        let sky_neg: [f32; 3] = std::array::from_fn(|c| (b[c] * 2.0 + 0.25).abs());
-        let hue_sky = axis_lobe_radiance_hue(sky_pos, sky_neg, n_dot_v);
-        let detail = specular_detail_rgb(sky_pos, hue_sky, spec, specular_detail(pref_lum, 1.0));
-        let swap = ground_swap(sky_pos, sky_neg, hue_sky);
-        let plain_sky = axis_lobe_radiance(sky_pos, sky_neg, n_dot_v);
-        for c in 0..3 {
-            close(row[16 + c], hue_sky[c], "hue sky lobe", i);
-            close(row[20 + c], detail[c], "rgb detail", i);
-            close(row[24 + c], swap[c], "ground swap", i);
-            close(row[28 + c], plain_sky[c], "plain sky lobe", i);
-        }
-        close(row[23], hue_agreement(spec, hue_sky), "hue agreement", i);
+    }
+    let off = crate::ddgi::DdgiUniformGpu::screen_only([0, distances.len() as u32, 1, 0], flags);
+    let out = run_probe_spec_cases(&off, &words, &cases);
+    for i in 0..picks.len() {
+        let row = &out[i * 32..i * 32 + 32];
+        assert_eq!(
+            &row[4..11],
+            &[0.0; 7],
+            "case {i}: diffuse and lobe light with the lookup off"
+        );
+        assert_eq!(
+            &row[12..16],
+            &[0.0; 4],
+            "case {i}: irradiance with the lookup off"
+        );
     }
 }
 

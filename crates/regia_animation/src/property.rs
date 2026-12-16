@@ -454,6 +454,8 @@ mod tests {
         clip.property_tracks.push(PropertyTrack {
             path: path.into(),
             curve: crate::clip::TrackCurve::Static(1.0),
+            pre: Default::default(),
+            post: Default::default(),
         });
         app.world_mut()
             .spawn(Transform::default())
@@ -547,6 +549,8 @@ mod tests {
                 values: vec![0.0, 3.0],
                 exact_rotation: false,
             },
+            pre: Default::default(),
+            post: Default::default(),
         });
         let animator = PropertyAnimator {
             clip: std::sync::Arc::new(clip),
@@ -635,6 +639,8 @@ mod tests {
         clip.property_tracks.push(PropertyTrack {
             path: "LateBind.level".into(),
             curve: crate::clip::TrackCurve::Static(1.0),
+            pre: Default::default(),
+            post: Default::default(),
         });
         let entity = app
             .world_mut()
@@ -686,6 +692,8 @@ mod tests {
                 values: vec![0.0, 3.0],
                 exact_rotation: false,
             },
+            pre: Default::default(),
+            post: Default::default(),
         });
         let entity = app
             .world_mut()
@@ -730,6 +738,8 @@ mod tests {
                 values: vec![0.0, 3.0],
                 exact_rotation: false,
             },
+            pre: Default::default(),
+            post: Default::default(),
         });
         let entity = app
             .world_mut()
@@ -794,10 +804,14 @@ mod tests {
             clip.property_tracks.push(PropertyTrack {
                 path: missing.to_string(),
                 curve: curve.clone(),
+                pre: Default::default(),
+                post: Default::default(),
             });
             clip.property_tracks.push(PropertyTrack {
                 path: nodot.to_string(),
                 curve,
+                pre: Default::default(),
+                post: Default::default(),
             });
             app.world_mut()
                 .spawn(Transform::default())

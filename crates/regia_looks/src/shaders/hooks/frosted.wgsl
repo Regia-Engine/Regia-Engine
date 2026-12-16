@@ -171,7 +171,10 @@ fn looks_gem_shade(s: Surface, interior_mip: f32, reflect_mip: f32, glints: f32)
         // A step cut's facets are larger: a wider lobe lights a whole facet as it turns past a light.
         let lobe = select(220.0, 70.0, step_cut);
         let fire = vec3<f32>(pow(max(dot(w_r, l), 0.0), lobe), pow(max(dot(w_g, l), 0.0), lobe), pow(max(dot(w_b, l), 0.0), lobe));
-        c = c + lc * (surf + fire * tint * 4.0) * glints;
+        // Step cuts cap the surface reflection above so large flat facets do not white out the
+        // pavilion; apply the same cap to the key-light surface glint while keeping colored fire.
+        let surf_term = select(lc * surf, min(lc * surf, vec3<f32>(2.5) * f), step_cut);
+        c = c + (surf_term + lc * fire * tint * 4.0) * glints;
     }
     // Built with the constructor, not a `var` (naga gives every struct an explicit layout, which
     // VUID-StandaloneSpirv-None-10684 forbids in Function storage; ADR-7587).

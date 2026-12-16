@@ -52,6 +52,13 @@ struct MeshOccluders {
     far_top: array<vec4<f32>, 32>,
 }
 
+struct FarOccluderBlob {
+    // xy = footprint centre (x, z), z = footprint radius, w = ground height.
+    geom: vec4<f32>,
+    // x = top above ground; yzw unused.
+    top: vec4<f32>,
+}
+
 struct OccLight {
     // Irradiance / π to add (negative where the ground or sky is hidden by something darker).
     delta: vec3<f32>,

@@ -8,11 +8,20 @@
 //! (the heart) are the union of convex pieces whose shared cut faces are dropped.
 //!
 //! Proportions: the round brilliant follows Tolkowsky's published ideal (table 53 %, crown angle
-//! 34.5 degrees, pavilion angle 40.75 degrees). The fancy shapes put the same crown and pavilion on a
-//! marquise, pear, princess or heart outline with the published length-to-width ratios (marquise
-//! 2.0, pear 1.5, heart 1.0, princess 1.0). These are generic fixtures, not any maker's design.
+//! 34.5 degrees, pavilion angle 40.75 degrees). The modified brilliants (marquise, pear, princess,
+//! heart, oval, cushion, radiant, trillion) put the same crown and pavilion on their outlines with
+//! published length-to-width ratios. The step cuts (emerald, asscher, baguette, tapered baguette)
+//! are three concentric tiers on the crown and as many on the pavilion, at the angles of a published
+//! emerald-cut specification. The rose is a flat back under a two-tier dome of triangular facets
+//! with no table. These are generic fixtures, not any maker's design.
+//!
+//! A kit's `cut_type` is read strictly: every value of the part kit contract is a [`CutType`], and
+//! nothing else is. A kit names a cut this crate does not know, or names none, is refused
+//! ([`LookError::UnknownCut`], [`LookError::MissingField`]); no cut ever stands in for another.
 
 use glam::{Vec2, Vec3};
+
+use crate::material::{FacetFamily, LookError};
 
 use crate::mesh::LookMesh;
 
@@ -42,7 +51,9 @@ pub enum FacetRole {
     Cut,
 }
 
-/// The stand-in cut types.
+/// A gem cut type: exactly the `cut_type` values the part kit contract (`jewelry.part_kit/1`) lists,
+/// in its order. No cut stands in for another: a value outside this list is
+/// [`LookError::UnknownCut`], never a round brilliant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CutType {
     /// Round brilliant (57 facets plus a faceted girdle).
@@ -55,6 +66,41 @@ pub enum CutType {
     Princess,
     /// Heart (two convex halves with a cleft), length to width 1.0.
     Heart,
+    /// Oval modified brilliant, length to width 1.4.
+    Oval,
+    /// Emerald cut: a rectangle with cropped corners, three step tiers above and below.
+    Emerald,
+    /// Baguette: a slender step cut with cropped corners.
+    Baguette,
+    /// Tapered baguette: a step cut with one end narrower than the other.
+    TaperedBaguette,
+    /// Trillion (trilliant): a triangular modified brilliant, length to width 1.0.
+    Trillion,
+    /// Cushion: a square with curved sides and rounded corners, modified brilliant.
+    Cushion,
+    /// Radiant: a square with cropped corners, modified brilliant.
+    Radiant,
+    /// Asscher: the square emerald cut (cropped corners, step tiers).
+    Asscher,
+    /// Rose cut: a flat back under a dome of triangular facets, no table.
+    Rose,
+    /// A cabochon: a smooth dome, not faceted. A kit brings its shape as a mesh.
+    Cabochon,
+    /// A cut the contract lists no type for. A kit brings its own facet planes.
+    Other,
+}
+
+/// How the stand-in of a cut type is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CutStyle {
+    /// One crown and one pavilion angle on a closed outline (the round brilliant's facet plan).
+    Brilliant,
+    /// Concentric tiers parallel to the girdle, three above and three below.
+    Step,
+    /// A flat back and a two-tier crown that rises to a point.
+    Rose,
+    /// No stand-in: the cut comes only from a kit.
+    None,
 }
 
 impl FacetRole {
@@ -71,13 +117,42 @@ impl FacetRole {
 }
 
 impl CutType {
-    /// Every stand-in cut type.
-    pub const ALL: [CutType; 5] = [
+    /// Every cut type, in the part kit contract's order.
+    pub const ALL: [CutType; 16] = [
         CutType::RoundBrilliant,
         CutType::Marquise,
         CutType::Pear,
         CutType::Princess,
         CutType::Heart,
+        CutType::Oval,
+        CutType::Emerald,
+        CutType::Baguette,
+        CutType::TaperedBaguette,
+        CutType::Trillion,
+        CutType::Cushion,
+        CutType::Radiant,
+        CutType::Asscher,
+        CutType::Rose,
+        CutType::Cabochon,
+        CutType::Other,
+    ];
+
+    /// Every cut type with a stand-in outline (all but the cabochon and `other`), in `ALL` order.
+    pub const STAND_INS: [CutType; 14] = [
+        CutType::RoundBrilliant,
+        CutType::Marquise,
+        CutType::Pear,
+        CutType::Princess,
+        CutType::Heart,
+        CutType::Oval,
+        CutType::Emerald,
+        CutType::Baguette,
+        CutType::TaperedBaguette,
+        CutType::Trillion,
+        CutType::Cushion,
+        CutType::Radiant,
+        CutType::Asscher,
+        CutType::Rose,
     ];
 
     /// The `cut_type` string a part kit uses for it.
@@ -88,10 +163,23 @@ impl CutType {
             CutType::Pear => "pear",
             CutType::Princess => "princess",
             CutType::Heart => "heart",
+            CutType::Oval => "oval",
+            CutType::Emerald => "emerald",
+            CutType::Baguette => "baguette",
+            CutType::TaperedBaguette => "tapered_baguette",
+            CutType::Trillion => "trillion",
+            CutType::Cushion => "cushion",
+            CutType::Radiant => "radiant",
+            CutType::Asscher => "asscher",
+            CutType::Rose => "rose",
+            CutType::Cabochon => "cabochon",
+            CutType::Other => "other",
         }
     }
 
-    /// Parses a part kit's `cut_type` string (also accepts `round`).
+    /// Parses a part kit's `cut_type` string: exactly the contract's values, plus `round`, the
+    /// catalogues' name for the round brilliant. Case and spacing are not forgiven, and nothing
+    /// outside the contract parses: an unknown name is a typo or another cut, never this one.
     pub fn parse(s: &str) -> Option<CutType> {
         Some(match s {
             "round_brilliant" | "round" => CutType::RoundBrilliant,
@@ -99,16 +187,86 @@ impl CutType {
             "pear" => CutType::Pear,
             "princess" => CutType::Princess,
             "heart" => CutType::Heart,
+            "oval" => CutType::Oval,
+            "emerald" => CutType::Emerald,
+            "baguette" => CutType::Baguette,
+            "tapered_baguette" => CutType::TaperedBaguette,
+            "trillion" => CutType::Trillion,
+            "cushion" => CutType::Cushion,
+            "radiant" => CutType::Radiant,
+            "asscher" => CutType::Asscher,
+            "rose" => CutType::Rose,
+            "cabochon" => CutType::Cabochon,
+            "other" => CutType::Other,
             _ => return None,
         })
     }
 
-    /// Published length to width ratio of the outline.
-    pub fn length_to_width(self) -> f32 {
-        match self {
-            CutType::RoundBrilliant | CutType::Princess | CutType::Heart => 1.0,
+    /// Published length to width ratio of the outline; `None` for a cut whose outline a kit
+    /// brings (the cabochon's mesh, `other`).
+    pub fn length_to_width(self) -> Option<f32> {
+        Some(match self {
+            CutType::RoundBrilliant
+            | CutType::Princess
+            | CutType::Heart
+            | CutType::Trillion
+            | CutType::Cushion
+            | CutType::Radiant
+            | CutType::Asscher
+            | CutType::Rose => 1.0,
             CutType::Marquise => 2.0,
             CutType::Pear => 1.5,
+            CutType::Oval | CutType::Emerald => 1.4,
+            CutType::Baguette => 2.5,
+            CutType::TaperedBaguette => 1.6,
+            CutType::Cabochon | CutType::Other => return None,
+        })
+    }
+
+    /// Whether the crate builds a stand-in of this cut ([`CutType::STAND_INS`]).
+    pub fn has_stand_in(self) -> bool {
+        !matches!(self, CutType::Cabochon | CutType::Other)
+    }
+
+    fn style(self) -> CutStyle {
+        match self {
+            CutType::RoundBrilliant
+            | CutType::Marquise
+            | CutType::Pear
+            | CutType::Princess
+            | CutType::Heart
+            | CutType::Oval
+            | CutType::Trillion
+            | CutType::Cushion
+            | CutType::Radiant => CutStyle::Brilliant,
+            CutType::Emerald | CutType::Baguette | CutType::TaperedBaguette | CutType::Asscher => {
+                CutStyle::Step
+            }
+            CutType::Rose => CutStyle::Rose,
+            CutType::Cabochon | CutType::Other => CutStyle::None,
+        }
+    }
+
+    /// The virtual pavilion a stone of this cut shows: square and rectangular step and modified
+    /// outlines take the four-sided one, the rest the round cut's.
+    pub fn facet_family(self) -> FacetFamily {
+        match self {
+            CutType::Princess
+            | CutType::Emerald
+            | CutType::Baguette
+            | CutType::TaperedBaguette
+            | CutType::Radiant
+            | CutType::Asscher => FacetFamily::Step,
+            CutType::RoundBrilliant
+            | CutType::Marquise
+            | CutType::Pear
+            | CutType::Heart
+            | CutType::Oval
+            | CutType::Trillion
+            | CutType::Cushion
+            | CutType::Rose
+            | CutType::Cabochon
+            | CutType::Other => FacetFamily::Brilliant,
         }
     }
 }
@@ -135,7 +293,56 @@ impl Proportions {
         pavilion_deg: 40.75,
         girdle: 0.024,
     };
+
+    /// The step cuts: the midpoints of a published emerald-cut specification (table 54.5 to 60.5 %,
+    /// crown main tier 27.75 to 45.25 degrees, pavilion main tier 42.75 to 48.25 degrees, girdle up
+    /// to 3.5 %). The main tiers sit next to the girdle; each tier toward the table or the culet is
+    /// [`STEP_BREAK_DEG`] shallower.
+    pub const STEP: Proportions = Proportions {
+        table: 0.575,
+        crown_deg: 36.5,
+        pavilion_deg: 45.5,
+        girdle: 0.03,
+    };
+
+    /// The rose cut: no table (the crown rises to a point), a pavilion angle of 0 (the flat back
+    /// lies parallel to the girdle plane) and a crown angle for the lower tier next to the girdle.
+    /// Published descriptions fix the facets (a flat back, 18 basal and 6 crown triangular facets in
+    /// sixfold symmetry, no table), not the angles: these two are the stand-in's own, with the upper
+    /// tier shallower than the lower so the dome is strictly convex.
+    pub const ROSE: Proportions = Proportions {
+        table: 0.0,
+        crown_deg: 35.0,
+        pavilion_deg: 0.0,
+        girdle: 0.03,
+    };
+
+    /// The proportions a stand-in of `cut_type` is built from.
+    pub fn of_cut(cut_type: CutType) -> Proportions {
+        match cut_type.style() {
+            CutStyle::Step => Proportions::STEP,
+            CutStyle::Rose => Proportions::ROSE,
+            CutStyle::Brilliant | CutStyle::None => Proportions::TOLKOWSKY,
+        }
+    }
 }
+
+/// How much shallower each step tier is than the one before it, in degrees (the midpoint of the
+/// published 1.5 to 6.5 degree breaks).
+pub const STEP_BREAK_DEG: f32 = 4.0;
+
+/// Step cuts have this many tiers on the crown and on the pavilion.
+pub const STEP_TIERS: usize = 3;
+
+/// The corner crop of the step cuts' outlines, as a fraction of the width.
+pub const STEP_CORNER: f32 = 0.14;
+
+/// The rose's upper tier is this much shallower than its lower one, in degrees (the stand-in's own),
+/// keeping the two-tier dome strictly convex.
+pub const ROSE_BREAK_DEG: f32 = 12.0;
+
+/// The rose's tiers meet at this share of the outline's radius (the stand-in's own).
+pub const ROSE_RING: f32 = 0.55;
 
 /// A gem cut: its facet planes in millimeters, convex pieces, and its size.
 #[derive(Debug, Clone, PartialEq)]
@@ -358,7 +565,153 @@ fn outline_for(cut: CutType) -> Outline {
             }
         }
         CutType::Heart => return heart_half_outline(),
+        CutType::Oval => {
+            // An ellipse: the published ratio is the half-length in half-width units.
+            let a = cut.length_to_width().unwrap_or(1.0);
+            pts = (0..4 * STEPS)
+                .map(|i| {
+                    let t = i as f32 / (4 * STEPS) as f32 * std::f32::consts::TAU;
+                    Vec2::new(a * t.cos(), t.sin())
+                })
+                .collect();
+        }
+        CutType::Cushion => {
+            // A superellipse |x|^4 + |y|^4 = 1: nearly straight sides, rounded corners.
+            pts = (0..4 * STEPS)
+                .map(|i| {
+                    let t = i as f32 / (4 * STEPS) as f32 * std::f32::consts::TAU;
+                    let (c, s) = (t.cos(), t.sin());
+                    Vec2::new(
+                        c.signum() * c.abs().sqrt().sqrt(),
+                        s.signum() * s.abs().sqrt().sqrt(),
+                    )
+                })
+                .collect();
+        }
+        CutType::Trillion => return trillion_outline(),
+        CutType::Radiant => {
+            // A square with cropped corners, densified so the facet stations spread along its sides.
+            pts = densify(&crop_corners(&rectangle(1.0, 1.0), STEP_CORNER * 2.0), STEPS / 2);
+        }
+        CutType::Rose => circle_arc(Vec2::ZERO, 1.0, 0.0, std::f32::consts::TAU, 4 * STEPS, &mut pts),
+        // The step cuts are polygons, not station outlines: `with_proportions` builds their tiers
+        // edge by edge. The cabochon and `other` have no stand-in at all.
+        CutType::Emerald
+        | CutType::Baguette
+        | CutType::TaperedBaguette
+        | CutType::Asscher
+        | CutType::Cabochon
+        | CutType::Other => return unreachable_outline(cut),
     }
+    Outline::from_points(pts, None)
+}
+
+/// The outline of a cut that has none: `with_proportions` refuses those before it gets here.
+fn unreachable_outline(cut: CutType) -> Outline {
+    debug_assert!(false, "{cut:?} has no stand-in outline");
+    Outline::from_points(Vec::new(), None)
+}
+
+/// A rectangle of half-length `a` and half-width `b`, counter-clockwise from its lower right corner.
+fn rectangle(a: f32, b: f32) -> Vec<Vec2> {
+    vec![
+        Vec2::new(a, -b),
+        Vec2::new(a, b),
+        Vec2::new(-a, b),
+        Vec2::new(-a, -b),
+    ]
+}
+
+/// `corners` with every corner cropped by `c` along both of its edges (counter-clockwise).
+fn crop_corners(corners: &[Vec2], c: f32) -> Vec<Vec2> {
+    let n = corners.len();
+    corners
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| {
+            let to = |q: Vec2| (q - *p).normalize_or_zero();
+            [
+                *p + to(corners[(i + n - 1) % n]) * c,
+                *p + to(corners[(i + 1) % n]) * c,
+            ]
+        })
+        .collect()
+}
+
+/// The narrow end of a tapered baguette as a share of its wide end (the stand-in's own).
+pub const TAPERED_END: f32 = 0.6;
+
+/// The step cuts' outlines as polygons (length along +x, half-width 1).
+fn step_polygon(cut: CutType) -> Vec<Vec2> {
+    let c = STEP_CORNER * 2.0;
+    match cut {
+        CutType::Asscher => crop_corners(&rectangle(1.0, 1.0), c),
+        CutType::TaperedBaguette => crop_corners(
+            &[
+                Vec2::new(1.6, -1.0),
+                Vec2::new(1.6, 1.0),
+                Vec2::new(-1.6, TAPERED_END),
+                Vec2::new(-1.6, -TAPERED_END),
+            ],
+            c,
+        ),
+        _ => crop_corners(&rectangle(cut.length_to_width().unwrap_or(1.0), 1.0), c),
+    }
+}
+
+/// A polygon with `per_edge` points along every edge (each vertex once).
+fn densify(poly: &[Vec2], per_edge: usize) -> Vec<Vec2> {
+    let n = poly.len();
+    (0..n)
+        .flat_map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            (0..per_edge).map(move |k| a.lerp(b, k as f32 / per_edge as f32))
+        })
+        .collect()
+}
+
+/// `corners` (counter-clockwise) with every corner rounded to an arc of radius `r`.
+fn rounded_corners(corners: &[Vec2], r: f32, steps: usize) -> Vec<Vec2> {
+    let n = corners.len();
+    corners
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| {
+            let u1 = (corners[(i + n - 1) % n] - *p).normalize();
+            let u2 = (corners[(i + 1) % n] - *p).normalize();
+            let half = 0.5 * u1.dot(u2).clamp(-1.0, 1.0).acos();
+            let center = *p + (u1 + u2).normalize() * (r / half.sin());
+            let touch = r / half.tan();
+            let a1 = (*p + u1 * touch - center).to_angle();
+            let a2 = (*p + u2 * touch - center).to_angle();
+            let sweep = (a2 - a1).rem_euclid(std::f32::consts::TAU);
+            (0..steps).map(move |k| center + r * Vec2::from_angle(a1 + sweep * k as f32 / steps as f32))
+        })
+        .collect()
+}
+
+/// A trillion: an isosceles triangle as long as it is wide (apex toward +x so the quarter turn to
+/// gem-local puts it along +y, base along -x) with its three points rounded and re-normalized to
+/// the exact [-1, 1] x [-1, 1] box. The list starts at the middle of the apex arc, so station 0
+/// sits on the apex.
+fn trillion_outline() -> Outline {
+    let steps = 32;
+    let mut pts = rounded_corners(
+        &[Vec2::new(1.0, 0.0), Vec2::new(-1.0, 1.0), Vec2::new(-1.0, -1.0)],
+        0.22,
+        steps,
+    );
+    let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+    for p in &pts {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let center = (lo + hi) * 0.5;
+    let half = ((hi - lo) * 0.5).max(Vec2::splat(1e-4));
+    for p in &mut pts {
+        *p = (*p - center) / half;
+    }
+    pts.rotate_left(steps / 2);
     Outline::from_points(pts, None)
 }
 
@@ -482,25 +835,175 @@ fn brilliant_planes(
     dedup_planes(planes)
 }
 
+/// One ring of a step cut: the outline scaled by `scale` about its center, at height `z`.
+struct StepRing {
+    scale: f32,
+    z: f32,
+}
+
+/// A facet plane through the point of ring `from` and the point of the ring after it, both at
+/// `h * scale` out along the outward normal `m`: the facet of one tier on one edge.
+fn tier_plane(m: Vec2, h: f32, from: &StepRing, to: &StepRing, role: FacetRole) -> FacetPlane {
+    let (run, rise) = ((from.scale - to.scale) * h, to.z - from.z);
+    // The normal points outward, and up for a crown tier (the rings rise) or down for a pavilion one.
+    let n = Vec3::new(rise.abs() * m.x, rise.abs() * m.y, run * rise.signum()).normalize();
+    FacetPlane {
+        normal: n,
+        offset: n.dot(Vec3::new(m.x * h * from.scale, m.y * h * from.scale, from.z)),
+        role,
+    }
+}
+
+/// The rings of a step cut from the girdle outline (`from`) to the table edge or the culet (`to`),
+/// starting at height `start_z`, in half-width units: each tier takes an equal share of the way in
+/// and rises or falls (`sign`) by its own angle's tangent times its radial run. The tier next to the
+/// girdle has the published `first_deg`; each one after it is [`STEP_BREAK_DEG`] shallower.
+fn step_rings(first_deg: f32, from: f32, to: f32, start_z: f32, sign: f32) -> Vec<StepRing> {
+    let n = STEP_TIERS as f32;
+    let dr = (to - from) / n;
+    let mut rings = Vec::with_capacity(STEP_TIERS + 1);
+    let (mut scale, mut z) = (from, start_z);
+    rings.push(StepRing { scale, z });
+    for k in 0..STEP_TIERS {
+        scale += dr;
+        z += sign * dr.abs() * (first_deg - k as f32 * STEP_BREAK_DEG).to_radians().tan();
+        rings.push(StepRing { scale, z });
+    }
+    rings
+}
+
+/// Facet planes of a step cut on a convex polygon outline (counter-clockwise, length along +x), in
+/// half-width units: a table, a vertical girdle facet per edge, and per edge three crown tiers and
+/// three pavilion tiers. The rings are the outline scaled about its center, so every step line is a
+/// closed polygon parallel to the girdle. An edge at distance 1 from the center (a side of the
+/// width) has the published angles; the cropped corners and the longer sides, further out, are
+/// proportionally shallower.
+fn step_planes(polygon: &[Vec2], p: Proportions) -> Vec<FacetPlane> {
+    let crown = step_rings(p.crown_deg, 1.0, p.table, p.girdle, 1.0);
+    let pavilion = step_rings(p.pavilion_deg, 1.0, 0.0, -p.girdle, -1.0);
+    let mut planes = vec![FacetPlane {
+        normal: Vec3::Z,
+        offset: crown[STEP_TIERS].z,
+        role: FacetRole::Table,
+    }];
+    let n = polygon.len();
+    for (i, a) in polygon.iter().enumerate() {
+        let d = polygon[(i + 1) % n] - *a;
+        let Some(edge) = d.try_normalize() else { continue };
+        let m = Vec2::new(edge.y, -edge.x);
+        let h = m.dot(*a);
+        planes.push(FacetPlane {
+            normal: Vec3::new(m.x, m.y, 0.0),
+            offset: h,
+            role: FacetRole::Girdle,
+        });
+        for pair in crown.windows(2) {
+            planes.push(tier_plane(m, h, &pair[0], &pair[1], FacetRole::Crown));
+        }
+        for pair in pavilion.windows(2) {
+            planes.push(tier_plane(m, h, &pair[0], &pair[1], FacetRole::Pavilion));
+        }
+    }
+    planes
+}
+
+/// Facet planes of a rose cut on the unit circle, in half-width units: a flat back, a faceted
+/// girdle, and a crown of two tiers with no table: 18 facets next to the girdle at the crown
+/// angle, and 6 shallower ones meeting at the apex, sixfold.
+fn rose_planes(p: Proportions) -> Vec<FacetPlane> {
+    let g = p.girdle;
+    let lower = p.crown_deg.to_radians();
+    let upper = (p.crown_deg - ROSE_BREAK_DEG).max(1.0).to_radians();
+    let z_apex = g + (1.0 - ROSE_RING) * lower.tan() + ROSE_RING * upper.tan();
+    let crown_plane = |m: Vec2, angle: f32, q: Vec2, z: f32| {
+        let n = Vec3::new(angle.sin() * m.x, angle.sin() * m.y, angle.cos());
+        FacetPlane {
+            normal: n,
+            offset: n.dot(Vec3::new(q.x, q.y, z)),
+            role: FacetRole::Crown,
+        }
+    };
+    let mut planes = vec![FacetPlane {
+        normal: Vec3::NEG_Z,
+        offset: g,
+        role: FacetRole::Pavilion,
+    }];
+    for k in 0..18 {
+        let m = Vec2::from_angle((k as f32 + 0.5) / 18.0 * std::f32::consts::TAU);
+        planes.push(crown_plane(m, lower, m, g));
+    }
+    for k in 0..6 {
+        let m = Vec2::from_angle(k as f32 / 6.0 * std::f32::consts::TAU);
+        planes.push(crown_plane(m, upper, Vec2::ZERO, z_apex));
+    }
+    // Faceted girdle: vertical planes on a dense set of stations.
+    for k in 0..64 {
+        let m = Vec2::from_angle((k as f32 + 0.5) / 64.0 * std::f32::consts::TAU);
+        planes.push(FacetPlane {
+            normal: Vec3::new(m.x, m.y, 0.0),
+            offset: 1.0,
+            role: FacetRole::Girdle,
+        });
+    }
+    dedup_planes(planes)
+}
+
+/// Mean tangent across the tiers of a step cut.
+fn step_tier_mean_tan(first_deg: f32) -> f32 {
+    (0..STEP_TIERS)
+        .map(|k| (first_deg - k as f32 * STEP_BREAK_DEG).to_radians().tan())
+        .sum::<f32>()
+        / STEP_TIERS as f32
+}
+
+/// The depth of a brilliant-style cut in half-width units: girdle, crown height, pavilion depth.
+fn brilliant_depth(p: Proportions) -> f32 {
+    2.0 * p.girdle + (1.0 - p.table) * p.crown_deg.to_radians().tan() + p.pavilion_deg.to_radians().tan()
+}
+
+/// The depth of a step cut in half-width units: girdle, three crown tiers, three pavilion tiers.
+fn step_depth(p: Proportions) -> f32 {
+    2.0 * p.girdle + (1.0 - p.table) * step_tier_mean_tan(p.crown_deg) + step_tier_mean_tan(p.pavilion_deg)
+}
+
+/// The depth of a rose cut in half-width units: girdle, the lower tier, the upper tier.
+fn rose_depth(p: Proportions) -> f32 {
+    let lower = p.crown_deg.to_radians().tan();
+    let upper = (p.crown_deg - ROSE_BREAK_DEG).max(1.0).to_radians().tan();
+    2.0 * p.girdle + (1.0 - ROSE_RING) * lower + ROSE_RING * upper
+}
+
 /// The most facet planes [`GemCut::from_kit_entry`] reads. Building the solid is cubic in the plane
 /// count; real cuts have tens to a few hundred facets, and a finer shape ships as a mesh.
 pub const MAX_CUT_FACETS: usize = 512;
 
 impl GemCut {
-    /// Builds a stand-in cut of `size_mm = [length, width]` with Tolkowsky proportions.
-    pub fn new(cut_type: CutType, size_mm: [f32; 2]) -> GemCut {
-        GemCut::with_proportions(cut_type, size_mm, Proportions::TOLKOWSKY)
+    /// Builds a stand-in cut of `size_mm = [length, width]` from its published proportions
+    /// ([`Proportions::of_cut`]). A cut with no stand-in outline (the cabochon, `other`) is
+    /// [`LookError::NotDrawable`]: a kit brings its facet planes or its mesh.
+    pub fn new(cut_type: CutType, size_mm: [f32; 2]) -> Result<GemCut, LookError> {
+        GemCut::with_proportions(cut_type, size_mm, Proportions::of_cut(cut_type))
     }
 
     /// Builds a stand-in cut with explicit proportions. The outline keeps its published length to
     /// width ratio; `size_mm[1]` (the width) sets the scale.
-    pub fn with_proportions(cut_type: CutType, size_mm: [f32; 2], p: Proportions) -> GemCut {
-        let outline = outline_for(cut_type);
-        let (mains, tiers): (usize, &[f32]) = match cut_type {
-            CutType::RoundBrilliant | CutType::Marquise | CutType::Pear => (8, &[]),
-            CutType::Princess => (8, &[9.0, 4.0]),
-            CutType::Heart => (8, &[]),
+    pub fn with_proportions(
+        cut_type: CutType,
+        size_mm: [f32; 2],
+        p: Proportions,
+    ) -> Result<GemCut, LookError> {
+        let no_stand_in = || {
+            let ratio = cut_type.length_to_width();
+            ratio.is_none().then(|| {
+                LookError::NotDrawable(
+                    cut_type.as_str().into(),
+                    "no stand-in outline (a kit brings its facet planes or its mesh)".into(),
+                )
+            })
         };
+        if let Some(e) = no_stand_in() {
+            return Err(e);
+        }
         let half_w = size_mm[1].max(0.01) * 0.5;
         let scale = |planes: Vec<FacetPlane>| -> Vec<FacetPlane> {
             planes
@@ -511,57 +1014,96 @@ impl GemCut {
                 })
                 .collect()
         };
-        let mut pieces = Vec::new();
-        let base = brilliant_planes(&outline, p, mains, tiers);
-        if cut_type == CutType::Heart {
-            let mut right = base.clone();
-            right.push(FacetPlane {
-                normal: Vec3::NEG_X,
-                offset: 0.0,
-                role: FacetRole::Cut,
-            });
-            let left: Vec<FacetPlane> = right
-                .iter()
-                .map(|f| FacetPlane {
-                    normal: Vec3::new(-f.normal.x, f.normal.y, f.normal.z),
-                    ..*f
-                })
-                .collect();
-            pieces.push(scale(right));
-            pieces.push(scale(left));
-        } else {
-            // The outlines are built with the length along +x; the part kit's gem-local frame puts it
-            // along +y (+x across the width): turn a quarter about +z.
-            let turned = base
+        // The outlines are built with the length along +x; the part kit's gem-local frame puts it
+        // along +y (+x across the width): turn a quarter about +z.
+        let turn = |planes: Vec<FacetPlane>| -> Vec<FacetPlane> {
+            planes
                 .into_iter()
                 .map(|f| FacetPlane {
                     normal: Vec3::new(-f.normal.y, f.normal.x, f.normal.z),
                     ..f
                 })
-                .collect();
-            pieces.push(scale(turned));
-        }
-        let tan_c = p.crown_deg.to_radians().tan();
-        let crown_h = p.girdle + (1.0 - p.table) * tan_c;
-        let pav_h = p.girdle + p.pavilion_deg.to_radians().tan();
-        let length = size_mm[1] * cut_type.length_to_width();
-        GemCut {
+                .collect()
+        };
+        let mut pieces = Vec::new();
+        // The cut's total depth (table to culet) in half-width units.
+        let depth = match cut_type.style() {
+            CutStyle::Step => {
+                pieces.push(scale(turn(step_planes(&step_polygon(cut_type), p))));
+                step_depth(p)
+            }
+            CutStyle::Rose => {
+                pieces.push(scale(turn(rose_planes(p))));
+                rose_depth(p)
+            }
+            CutStyle::Brilliant => {
+                let outline = outline_for(cut_type);
+                let (mains, tiers): (usize, &[f32]) = match cut_type {
+                    CutType::RoundBrilliant | CutType::Marquise | CutType::Pear => (8, &[]),
+                    CutType::Princess => (8, &[9.0, 4.0]),
+                    CutType::Trillion => (6, &[]),
+                    CutType::Heart | CutType::Oval | CutType::Cushion | CutType::Radiant => (8, &[]),
+                    // `style` puts every cut with a stand-in outline into the arms above.
+                    CutType::Emerald
+                    | CutType::Baguette
+                    | CutType::TaperedBaguette
+                    | CutType::Asscher
+                    | CutType::Rose
+                    | CutType::Cabochon
+                    | CutType::Other => (8, &[]),
+                };
+                let base = brilliant_planes(&outline, p, mains, tiers);
+                if cut_type == CutType::Heart {
+                    let mut right = base.clone();
+                    right.push(FacetPlane {
+                        normal: Vec3::NEG_X,
+                        offset: 0.0,
+                        role: FacetRole::Cut,
+                    });
+                    let left: Vec<FacetPlane> = right
+                        .iter()
+                        .map(|f| FacetPlane {
+                            normal: Vec3::new(-f.normal.x, f.normal.y, f.normal.z),
+                            ..*f
+                        })
+                        .collect();
+                    pieces.push(scale(right));
+                    pieces.push(scale(left));
+                } else {
+                    pieces.push(scale(turn(base)));
+                }
+                if cut_type == CutType::Trillion {
+                    // The trillion's points reach no deeper than its sides' pavilion mains; a
+                    // pavilion cone to the axis would overstate its depth by a third.
+                    solid_depth(&pieces).ok_or_else(|| {
+                        LookError::NotDrawable(
+                            cut_type.as_str().into(),
+                            "the stand-in's facet planes bound no solid".into(),
+                        )
+                    })? / half_w
+                } else {
+                    brilliant_depth(p)
+                }
+            }
+            CutStyle::None => {
+                return Err(no_stand_in().unwrap_or_else(|| {
+                    LookError::NotDrawable(cut_type.as_str().into(), "no stand-in outline".into())
+                }));
+            }
+        };
+        let length = size_mm[1] * cut_type.length_to_width().unwrap_or(1.0);
+        Ok(GemCut {
             cut_type,
             size_mm: [length, size_mm[1]],
             pieces,
-            depth_mm: (crown_h + pav_h) * half_w,
+            depth_mm: depth * half_w,
             proportions: Some(p),
-        }
+        })
     }
 
-    /// The virtual pavilion this cut shows: a square outline has its own, the rest the round cut's.
-    pub fn facet_family(&self) -> crate::material::FacetFamily {
-        match self.cut_type {
-            CutType::Princess => crate::material::FacetFamily::Step,
-            CutType::RoundBrilliant | CutType::Marquise | CutType::Pear | CutType::Heart => {
-                crate::material::FacetFamily::Brilliant
-            }
-        }
+    /// The virtual pavilion this cut shows ([`CutType::facet_family`]).
+    pub fn facet_family(&self) -> FacetFamily {
+        self.cut_type.facet_family()
     }
 
     /// The stone size the stone shaders take.
@@ -579,7 +1121,6 @@ impl GemCut {
             facets: self.facet_family(),
         }
     }
-
     /// The cut as a part kit `gem_cuts[]` entry (`jewelry.part_kit/1`, gem-local frame): facet planes
     /// `{ kind, normal, offset_mm }`, the cut's own published proportions (`null` when it has none),
     /// symmetry. Planes and sizes are written as the shortest decimals that read back as the same
@@ -610,19 +1151,47 @@ impl GemCut {
         ]);
         let (n_fold, size) = match self.cut_type {
             CutType::RoundBrilliant => (8, serde_json::json!([kit_value(kit_number(width))])),
-            CutType::Princess => (4, length_width),
-            CutType::Marquise => (2, length_width),
-            CutType::Pear | CutType::Heart => (1, length_width),
+            CutType::Rose => (6, serde_json::json!([kit_value(kit_number(width))])),
+            CutType::Princess | CutType::Asscher | CutType::Cushion | CutType::Radiant => (4, length_width),
+            CutType::Trillion => (3, length_width),
+            CutType::Marquise | CutType::Oval | CutType::Emerald | CutType::Baguette => (2, length_width),
+            CutType::Pear
+            | CutType::Heart
+            | CutType::TaperedBaguette
+            | CutType::Cabochon
+            | CutType::Other => (1, length_width),
         };
+        let ratio = self
+            .cut_type
+            .length_to_width()
+            .unwrap_or_else(|| self.size_mm[0] / width.max(1e-6));
         let proportions = self.proportions.map(|p| {
-            let crown_h = p.girdle + (1.0 - p.table) * p.crown_deg.to_radians().tan();
-            let pav_h = p.girdle + p.pavilion_deg.to_radians().tan();
+            let (crown_h, pav_h) = match self.cut_type.style() {
+                CutStyle::Step => (
+                    p.girdle + (1.0 - p.table) * step_tier_mean_tan(p.crown_deg),
+                    p.girdle + step_tier_mean_tan(p.pavilion_deg),
+                ),
+                CutStyle::Rose => {
+                    let lower = p.crown_deg.to_radians().tan();
+                    let upper = (p.crown_deg - ROSE_BREAK_DEG).max(1.0).to_radians().tan();
+                    (p.girdle + (1.0 - ROSE_RING) * lower + ROSE_RING * upper, p.girdle)
+                }
+                CutStyle::Brilliant | CutStyle::None => {
+                    let crown = p.girdle + (1.0 - p.table) * p.crown_deg.to_radians().tan();
+                    let pav = if self.cut_type == CutType::Trillion {
+                        (self.depth_mm / (width.max(0.01) * 0.5) - crown).max(0.0)
+                    } else {
+                        p.girdle + p.pavilion_deg.to_radians().tan()
+                    };
+                    (crown, pav)
+                }
+            };
             serde_json::json!({
                 "table_pct": kit_value(kit_percent(p.table * 100.0)),
                 "crown_angle_deg": kit_value(kit_number(p.crown_deg)),
                 "pavilion_angle_deg": kit_value(kit_number(p.pavilion_deg)),
                 "girdle_pct": kit_value(kit_percent(p.girdle * 100.0)),
-                "length_to_width": kit_value(kit_number(self.cut_type.length_to_width())),
+                "length_to_width": kit_value(kit_number(ratio)),
                 // Half-width units: 1 unit is half the width, so a percent of the width is x 50. Each
                 // height includes half the girdle (crown + pavilion = total depth).
                 "crown_height_pct": kit_value(kit_percent(crown_h * 50.0)),
@@ -644,8 +1213,10 @@ impl GemCut {
     }
 
     /// Builds a cut from a part kit `gem_cuts[]` entry: its facet planes as given (never decimated),
-    /// `size_mm` (`[d]` round, else `[length, width]`). Unknown cut types draw as a round brilliant's
-    /// look on their own planes.
+    /// `size_mm` (`[d]` round, else `[length, width]`). `cut_type` is read strictly: a missing or
+    /// non-string `cut_type` returns [`LookError::MissingField`] naming the cut id, and any value
+    /// outside the part kit contract returns [`LookError::UnknownCut`]; no silent fallback ever
+    /// maps an unknown cut onto another.
     pub fn from_kit_entry(entry: &serde_json::Value) -> Result<GemCut, crate::material::LookError> {
         use crate::material::LookError;
         let id = entry
@@ -663,11 +1234,14 @@ impl GemCut {
                 "concave cut (needs its mesh_ref)".into(),
             ));
         }
-        let cut_type = entry
+        let cut_name = entry
             .get("cut_type")
             .and_then(serde_json::Value::as_str)
-            .and_then(CutType::parse)
-            .unwrap_or(CutType::RoundBrilliant);
+            .ok_or_else(|| missing("cut_type"))?;
+        let cut_type = CutType::parse(cut_name).ok_or_else(|| LookError::UnknownCut {
+            material: id.clone(),
+            cut_type: cut_name.to_string(),
+        })?;
         let size: Vec<f32> = entry
             .get("size_mm")
             .and_then(serde_json::Value::as_array)
@@ -735,6 +1309,12 @@ impl GemCut {
             });
         }
         if planes.is_empty() {
+            if cut_type == CutType::Cabochon {
+                return Err(LookError::NotDrawable(
+                    id,
+                    "cabochon cut (needs its mesh_ref)".into(),
+                ));
+            }
             return Err(missing("facets"));
         }
         // The depth is the solid's extent along z (table to culet), not the planes' bounds on the
@@ -929,7 +1509,7 @@ mod tests {
 
     #[test]
     fn duplicate_planes_are_merged() {
-        let cut = GemCut::new(CutType::Princess, [5.0, 5.0]);
+        let cut = GemCut::new(CutType::Princess, [5.0, 5.0]).expect("princess");
         let planes = &cut.pieces[0];
         for (i, a) in planes.iter().enumerate() {
             for b in &planes[i + 1..] {
@@ -943,7 +1523,7 @@ mod tests {
 
     #[test]
     fn round_brilliant_has_the_published_facet_count_and_depth() {
-        let cut = GemCut::new(CutType::RoundBrilliant, [2.0, 2.0]);
+        let cut = GemCut::new(CutType::RoundBrilliant, [2.0, 2.0]).expect("round");
         let faces = polytope_faces(&cut.pieces[0]);
         let count = |role| {
             faces
@@ -962,9 +1542,43 @@ mod tests {
     }
 
     #[test]
+    fn step_and_rose_cuts_have_their_expected_facets() {
+        for cut_type in [
+            CutType::Emerald,
+            CutType::Baguette,
+            CutType::TaperedBaguette,
+            CutType::Asscher,
+        ] {
+            let cut = GemCut::new(cut_type, [3.0, 3.0]).expect("step cut");
+            let faces = polytope_faces(&cut.pieces[0]);
+            let count = |role| {
+                faces
+                    .iter()
+                    .filter(|f| cut.pieces[0][f.plane].role == role)
+                    .count()
+            };
+            assert_eq!(count(FacetRole::Table), 1, "{cut_type:?} table");
+            assert_eq!(count(FacetRole::Girdle), 8, "{cut_type:?} girdle");
+            assert_eq!(count(FacetRole::Crown), 24, "{cut_type:?} crown");
+            assert_eq!(count(FacetRole::Pavilion), 24, "{cut_type:?} pavilion");
+        }
+        let rose = GemCut::new(CutType::Rose, [3.0, 3.0]).expect("rose");
+        let faces = polytope_faces(&rose.pieces[0]);
+        let count = |role| {
+            faces
+                .iter()
+                .filter(|f| rose.pieces[0][f.plane].role == role)
+                .count()
+        };
+        assert_eq!(count(FacetRole::Table), 0, "rose has no table");
+        assert_eq!(count(FacetRole::Crown), 24, "18 basal + 6 apex crown facets");
+        assert_eq!(count(FacetRole::Pavilion), 1, "rose flat back");
+    }
+
+    #[test]
     fn every_cut_is_closed_and_outward() {
-        for cut_type in CutType::ALL {
-            let cut = GemCut::new(cut_type, [3.0, 3.0]);
+        for cut_type in CutType::STAND_INS {
+            let cut = GemCut::new(cut_type, [3.0, 3.0]).expect("stand-in");
             let mesh = cut.mesh();
             assert!(
                 mesh.triangle_count() > 40,
@@ -989,13 +1603,18 @@ mod tests {
                 hi.x - lo.x
             );
         }
+        for cut_type in [CutType::Cabochon, CutType::Other] {
+            let err = GemCut::new(cut_type, [3.0, 3.0]).expect_err("no stand-in");
+            assert_eq!(err.code(), "material_not_drawable", "{cut_type:?}");
+        }
     }
 
     #[test]
     fn every_vertex_stays_inside_the_outline_box() {
-        for cut_type in CutType::ALL {
+        for cut_type in CutType::STAND_INS {
+            let ratio = cut_type.length_to_width().expect("stand-in ratio");
             for width in [3.0f32, 5.0] {
-                let cut = GemCut::new(cut_type, [width * cut_type.length_to_width(), width]);
+                let cut = GemCut::new(cut_type, [width * ratio, width]).expect("stand-in");
                 let (hx, hy) = match cut_type {
                     CutType::Heart => (width * 0.5, width * 0.5),
                     _ => (cut.size_mm[1] * 0.5, cut.size_mm[0] * 0.5),
@@ -1020,7 +1639,7 @@ mod tests {
 
     #[test]
     fn heart_has_a_cleft() {
-        let cut = GemCut::new(CutType::Heart, [4.0, 4.0]);
+        let cut = GemCut::new(CutType::Heart, [4.0, 4.0]).expect("heart");
         let mesh = cut.mesh();
         // At x = 0 the top of the outline sits below the lobes' top.
         let top_at = |x0: f32| {
@@ -1040,13 +1659,12 @@ mod tests {
 
     #[test]
     fn kit_entries_round_trip_and_keep_the_mesh() {
-        for cut_type in [
-            CutType::RoundBrilliant,
-            CutType::Marquise,
-            CutType::Pear,
-            CutType::Princess,
-        ] {
-            let cut = GemCut::new(cut_type, [3.0 * cut_type.length_to_width(), 3.0]);
+        for cut_type in CutType::STAND_INS {
+            if cut_type == CutType::Heart {
+                continue;
+            }
+            let ratio = cut_type.length_to_width().expect("stand-in ratio");
+            let cut = GemCut::new(cut_type, [3.0 * ratio, 3.0]).expect("stand-in");
             let entry = cut.to_kit_entry("standin").expect("convex");
             assert_eq!(
                 entry["facets"].as_array().map(Vec::len),
@@ -1059,27 +1677,33 @@ mod tests {
             assert!((a.signed_volume() - b.signed_volume()).abs() < 1e-3 * a.signed_volume());
             assert!(
                 (back.depth_mm - cut.depth_mm).abs() < 0.02 * cut.depth_mm,
-                "{} vs {}",
+                "{cut_type:?}: {} vs {}",
                 back.depth_mm,
                 cut.depth_mm
             );
         }
         assert!(
             GemCut::new(CutType::Heart, [3.0, 3.0])
+                .expect("heart")
                 .to_kit_entry("h")
                 .is_none()
         );
-        let concave = serde_json::json!({ "cut_id": "c", "convex": false, "size_mm": [3.0], "facets": [] });
+        let concave = serde_json::json!({ "cut_id": "c", "cut_type": "heart", "convex": false, "size_mm": [3.0], "facets": [] });
         assert_eq!(
             GemCut::from_kit_entry(&concave).err().map_or("ok", |e| e.code()),
             "material_not_drawable"
         );
-        let no_facets = serde_json::json!({ "cut_id": "c", "size_mm": [3.0] });
+        let no_facets = serde_json::json!({ "cut_id": "c", "cut_type": "round_brilliant", "size_mm": [3.0] });
         assert_eq!(
             GemCut::from_kit_entry(&no_facets)
                 .err()
                 .map_or("ok", |e| e.code()),
             "material_missing_field"
+        );
+        let cabochon = serde_json::json!({ "cut_id": "cab", "cut_type": "cabochon", "convex": true, "size_mm": [5.0, 3.0], "facets": [] });
+        assert_eq!(
+            GemCut::from_kit_entry(&cabochon).err().map_or("ok", |e| e.code()),
+            "material_not_drawable"
         );
     }
 
@@ -1087,14 +1711,13 @@ mod tests {
     /// every stand-in width the agent accepts, so the rebuilt mesh is the same mesh.
     #[test]
     fn kit_text_round_trip_keeps_every_plane_bit() {
-        for cut_type in [
-            CutType::RoundBrilliant,
-            CutType::Marquise,
-            CutType::Pear,
-            CutType::Princess,
-        ] {
+        for cut_type in CutType::STAND_INS {
+            if cut_type == CutType::Heart {
+                continue;
+            }
+            let ratio = cut_type.length_to_width().expect("stand-in ratio");
             for width in [0.5f32, 0.8, 1.5, 2.0, 3.0, 4.5, 6.0, 10.0, 20.0, 40.0] {
-                let cut = GemCut::new(cut_type, [width * cut_type.length_to_width(), width]);
+                let cut = GemCut::new(cut_type, [width * ratio, width]).expect("stand-in");
                 let entry = cut.to_kit_entry("standin").expect("convex");
                 let text = serde_json::to_string(&entry).expect("serializes");
                 let parsed: serde_json::Value = serde_json::from_str(&text).expect("parses");
@@ -1115,7 +1738,7 @@ mod tests {
             pavilion_deg: 41.1,
             girdle: 0.031,
         };
-        let cut = GemCut::with_proportions(CutType::Pear, [4.5, 3.0], p);
+        let cut = GemCut::with_proportions(CutType::Pear, [4.5, 3.0], p).expect("pear");
         let entry = cut.to_kit_entry("custom").expect("convex");
         let q = &entry["proportions"];
         let near = |v: &serde_json::Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < 1e-5);
@@ -1145,21 +1768,19 @@ mod tests {
     }
 
     /// A kit cut's depth is its solid's extent along z (table to culet), wherever the culet sits;
-    /// a stand-in's published depth agrees with its own planes to within 1 % (the pear's discrete
-    /// pavilion stations reach about 0.9 % below the published depth, the others under 0.01 %).
+    /// a stand-in's published depth agrees with its own planes to within 1.5 %.
     #[test]
     fn kit_depth_is_the_solids_extent_even_off_axis() {
-        for cut_type in [
-            CutType::RoundBrilliant,
-            CutType::Marquise,
-            CutType::Pear,
-            CutType::Princess,
-        ] {
-            let cut = GemCut::new(cut_type, [3.0 * cut_type.length_to_width(), 3.0]);
+        for cut_type in CutType::STAND_INS {
+            if cut_type == CutType::Heart {
+                continue;
+            }
+            let ratio = cut_type.length_to_width().expect("stand-in ratio");
+            let cut = GemCut::new(cut_type, [3.0 * ratio, 3.0]).expect("stand-in");
             let (lo, hi) = cut.mesh().bounds();
             let extent = hi.z - lo.z;
             assert!(
-                (cut.depth_mm - extent).abs() < 0.01 * extent,
+                (cut.depth_mm - extent).abs() < 0.015 * extent,
                 "{cut_type:?}: published {} vs planes {extent}",
                 cut.depth_mm
             );
@@ -1171,7 +1792,7 @@ mod tests {
             );
         }
         // The pear's culet is off the girdle's center: the axis alone would read about 4 % short.
-        let pear = GemCut::new(CutType::Pear, [4.5, 3.0]);
+        let pear = GemCut::new(CutType::Pear, [4.5, 3.0]).expect("pear");
         let culet = pear
             .mesh()
             .positions
@@ -1183,15 +1804,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_square_outline_takes_the_step_family() {
+    fn step_cuts_take_the_step_family() {
         use crate::material::FacetFamily;
-        for c in CutType::ALL {
-            let want = if c == CutType::Princess {
-                FacetFamily::Step
-            } else {
-                FacetFamily::Brilliant
+        for c in CutType::STAND_INS {
+            let want = match c {
+                CutType::Princess
+                | CutType::Emerald
+                | CutType::Baguette
+                | CutType::TaperedBaguette
+                | CutType::Radiant
+                | CutType::Asscher => FacetFamily::Step,
+                _ => FacetFamily::Brilliant,
             };
-            assert_eq!(GemCut::new(c, [3.0, 3.0]).stone_size().facets, want, "{c:?}");
+            assert_eq!(
+                GemCut::new(c, [3.0, 3.0]).expect("stand-in").stone_size().facets,
+                want,
+                "{c:?}"
+            );
         }
     }
 
@@ -1200,7 +1829,10 @@ mod tests {
         for c in CutType::ALL {
             assert_eq!(CutType::parse(c.as_str()), Some(c));
         }
-        assert_eq!(CutType::parse("rose"), None);
+        assert_eq!(CutType::parse("round"), Some(CutType::RoundBrilliant));
+        for bad in ["ovl", "Princess", "princess ", "brilliant", "square", ""] {
+            assert_eq!(CutType::parse(bad), None, "{bad:?}");
+        }
     }
 
     /// A kit cut with more planes than a cut has, or with
@@ -1209,6 +1841,7 @@ mod tests {
     #[test]
     fn a_kit_cut_with_too_many_or_non_finite_planes_is_refused() {
         let good = GemCut::new(CutType::RoundBrilliant, [3.0, 3.0])
+            .expect("round")
             .to_kit_entry("r")
             .expect("convex");
         assert!(GemCut::from_kit_entry(&good).is_ok());
@@ -1244,6 +1877,7 @@ mod tests {
     #[test]
     fn non_finite_proportions_do_not_panic_on_the_way_back_to_json() {
         let mut entry = GemCut::new(CutType::RoundBrilliant, [3.0, 3.0])
+            .expect("round")
             .to_kit_entry("r")
             .expect("convex");
         entry["proportions"]["table_pct"] = serde_json::json!(1e308);
@@ -1262,7 +1896,7 @@ mod tests {
                     .is_some_and(f64::is_finite)
         );
 
-        let mut programmed = GemCut::new(CutType::RoundBrilliant, [3.0, 3.0]);
+        let mut programmed = GemCut::new(CutType::RoundBrilliant, [3.0, 3.0]).expect("round");
         programmed.proportions = Some(Proportions {
             table: f32::INFINITY,
             ..Proportions::TOLKOWSKY

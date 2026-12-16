@@ -11,7 +11,13 @@
             version: 2,
             file: "v2.ron",
             origin: "registry fixture (version 1) loaded and re-encoded by the loader at version 2",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v2: hold, ambient, enter_set, includes, fallback",
+        ),
+        (
+            version: 3,
+            file: "v3.statetree.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v3: context parameter bindings (enter_bind with Blackboard and OwnerField)",
         ),
     ],
 )

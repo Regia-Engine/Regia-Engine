@@ -368,4 +368,16 @@ mod tests {
         let photo = schema::method("photo.capture").expect("photo.capture");
         assert!(!handler_runs(photo));
     }
+
+    #[test]
+    fn detsim_params_fuzz_seed_never_panics_with_nan_body() {
+        let target = crate::fuzz_targets::target("agent.params.detsim")
+            .expect("agent.params.detsim target is registered");
+        let report = crate::fuzz_targets::run(target, None, 0x00F0_2333, 1_000).expect("detsim fixture");
+        assert!(
+            report.is_clean(),
+            "agent.params.detsim had findings: {:?}",
+            report.first_failure
+        );
+    }
 }

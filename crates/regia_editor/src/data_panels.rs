@@ -53,6 +53,17 @@ impl PanelError {
         json!({ "code": self.code, "message": self.message })
     }
 
+    /// The line shown to a person. A missing project reads the same in every panel and is drawn
+    /// in the editor's language; any other error shows its agent message as a sentence.
+    #[must_use]
+    pub fn text(&self) -> String {
+        if self.code.ends_with("no_project") {
+            tr!("ed-data-panels-no-project", "No project is open; open one first.")
+        } else {
+            sentence(&self.message)
+        }
+    }
+
     /// Draws the error line: the sentence, with the stable code in its tooltip (ADR-8586).
     pub fn draw(&self, ui: &mut egui::Ui) {
         ui.colored_label(
@@ -61,7 +72,7 @@ impl PanelError {
                 crate::theme::Tone::Error,
                 egui::Color32::from_rgb(230, 90, 90),
             ),
-            sentence(&self.message),
+            self.text(),
         )
         .on_hover_text(tr!(
             "ed-data-panels-agent-error-code",

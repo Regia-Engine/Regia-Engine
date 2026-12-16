@@ -197,10 +197,11 @@ impl io::Write for LocalStream {
 /// anything else — a user's file, a symlink — is refused, never unlinked. The agent directory
 /// is created or kept owner-only by [`crate::endpoint::prepare_dir`], so only the owner can
 /// reach the socket in the first place.
-pub(crate) fn start(
+pub(crate) fn start_with_policy(
     token: String,
     dir: &Path,
     board: Option<RenderOutBoard>,
+    allow_fast_quit: bool,
 ) -> io::Result<Option<LocalServer>> {
     crate::endpoint::prepare_dir(dir)?;
     let dir = std::path::absolute(dir)?;
@@ -231,7 +232,7 @@ pub(crate) fn start(
         .name("regia-agent-local-accept".into())
         .spawn({
             let address = address.clone();
-            move || accept_loop(listener, token, address, tx, live, board)
+            move || accept_loop(listener, token, address, tx, live, board, allow_fast_quit)
         });
     spawned?;
     Ok(Some(LocalServer {
@@ -279,6 +280,7 @@ fn accept_loop(
     tx: crossbeam_channel::Sender<Inbound>,
     live: Arc<AtomicUsize>,
     board: Option<RenderOutBoard>,
+    allow_fast_quit: bool,
 ) {
     for stream in listener.incoming() {
         match stream {
@@ -292,7 +294,13 @@ fn accept_loop(
                     .name("regia-agent-local-conn".into())
                     .spawn(move || {
                         let _slot = slot;
-                        local::serve_connection(LocalStream(stream), &token, &tx, board.as_ref());
+                        local::serve_connection_with_policy(
+                            LocalStream(stream),
+                            &token,
+                            &tx,
+                            board.as_ref(),
+                            allow_fast_quit,
+                        );
                     });
                 if let Err(err) = spawned {
                     tracing::warn!(target: "regia_agent", "cannot start local connection thread: {err}");

@@ -5,7 +5,7 @@ The [deterministic AI core](det-ai-core.md) decides; this page is what it knows.
 and the line-of-sight seam both of them ask (ADR-8395). Everything is lockstep code: the same inputs
 give the same bits on every peer, and `cargo xtask det-scan` checks it.
 
-The board and the grid have the same bits as Direct Order 27's sim (copied under ADR-8012), so a
+The board and the grid have the same bits as a partner game's sim (copied under ADR-8012), so a
 game moving its AI onto Regia keeps its checksums.
 
 ## Line of sight
@@ -114,7 +114,7 @@ debug overlay.
 ## Tests
 
 `cargo test -p regia_detsim --test ai_perception` runs the row's acceptance test
-`los_trait_sees_through_an_open_mouth`, Direct Order 27's board tests and
+`los_trait_sees_through_an_open_mouth`, a partner game's board tests and
 `influence_and_perception_bits_match_the_pinned_hashes` (the cross-arch pins);
 `cargo test -p regia_detsim --lib ai::` runs the ported grid and board unit tests;
 `cargo test -p regia_world_geom --test los_adapters` runs the same rules against the real terrain
@@ -141,7 +141,7 @@ Per enemy (ascending id) and observing team (ascending), the indexed refresh:
 3. **Memory.** Upserts, decays and forgets exactly as the scan does.
 
 The index only prunes allies the exact test would reject, so the board and the line-of-sight calls
-(same pairs, same order) equal the scan's bit for bit; Direct Order 27's board tests and the S-10 pins
+(same pairs, same order) equal the scan's bit for bit; a partner game's board tests and the S-10 pins
 run through it unchanged. Boards with more than `PERCEPTION_INDEX_MAX_TEAMS` (256) teams run the scan.
 A warm `PerceptionIndex` allocates nothing.
 

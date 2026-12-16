@@ -96,7 +96,7 @@ fn record_json(record: &MontageRecord) -> Value {
         MontageEventKind::Notify { name, payload } | MontageEventKind::WindowBegin { name, payload } => {
             json!({ "name": name, "payload": payload })
         }
-        MontageEventKind::WindowEnd { name } | MontageEventKind::BranchPoint { name } => {
+        MontageEventKind::WindowEnd { name, .. } | MontageEventKind::BranchPoint { name } => {
             json!({ "name": name })
         }
         MontageEventKind::BlendingOut { interrupted } | MontageEventKind::Ended { interrupted } => {

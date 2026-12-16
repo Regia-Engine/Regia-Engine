@@ -338,6 +338,9 @@ const RECLASSIFIED: &[(&str, Permission)] = &[
     ("viewer.render_still", Permission::Play),
     ("looks.render_board", Permission::Play),
     ("play.physical_plan", Permission::Play),
+    ("profiler.export", Permission::EditScene),
+    ("detsim.hover_tow_attach", Permission::Play),
+    ("detsim.hover_tow_detach", Permission::Play),
 ];
 
 #[test]
@@ -390,4 +393,28 @@ fn the_terrain_file_writers_are_mutating() {
         assert!(schema.mutating, "{name} writes a project file");
         assert_eq!(schema.permission, Permission::Assets, "{name}");
     }
+}
+
+/// ADR-15790: pure profiler queries stay `read` without file-writing parameters (`path`/`confirm`),
+/// while `profiler.export` handles CSV file writes under `edit_scene` (`mutating: true`).
+#[test]
+fn profiler_reads_stay_pure_and_do_not_expose_file_write_params() {
+    for name in [
+        "profiler.frame",
+        "profiler.timeline",
+        "profiler.counters",
+        "profiler.range_table",
+    ] {
+        let schema = method(name).expect("the method exists");
+        assert_eq!(schema.permission, Permission::Read, "{name}");
+        assert!(!schema.mutating, "{name}");
+        assert!(
+            !schema.params.iter().any(|p| matches!(p.name, "path" | "confirm")),
+            "{name} must not expose file-writing parameters"
+        );
+    }
+    let export = method("profiler.export").expect("profiler.export exists");
+    assert_eq!(export.permission, Permission::EditScene);
+    assert!(export.mutating);
+    assert!(export.params.iter().any(|p| p.name == "path"));
 }

@@ -125,6 +125,54 @@ pub fn tick_tools(world: &mut World) {
             tracing::warn!(target: "regia_editor", "tool {id} did not autostart: {}", error.message);
         }
     }
+    // Refresh the provided-method rows `agent.schema` and the tool search list (ADR-15305): only
+    // tools whose process is live contribute, so a stopped tool's methods drop at once.
+    let provided = world
+        .get_resource::<ToolHost>()
+        .map(|host| {
+            host.running_manifests()
+                .into_iter()
+                .flat_map(|manifest| {
+                    manifest
+                        .provides
+                        .iter()
+                        .map(|method| provided_row(manifest, method))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    world.insert_resource(regia_agent::ProvidedMethods(provided));
+}
+
+/// The `agent.schema` row of one provided method, under its qualified `tool.<id>.<name>`
+/// (ADR-1554): description, declared permission and an object parameter schema, so `find_tool` and
+/// `describe_tool` surface it like any built-in method.
+fn provided_row(manifest: &super::manifest::ToolManifest, method: &super::manifest::ProvidedMethod) -> Value {
+    let properties: serde_json::Map<String, Value> = method
+        .params
+        .iter()
+        .map(|param| {
+            (
+                param.name.clone(),
+                json!({ "type": param.kind, "description": param.description }),
+            )
+        })
+        .collect();
+    let required: Vec<Value> = method
+        .params
+        .iter()
+        .filter(|param| param.required)
+        .map(|param| json!(param.name))
+        .collect();
+    json!({
+        "name": super::manifest::qualified_name(&manifest.id, &method.name),
+        "tool": "",
+        "description": method.description,
+        "permission": method.permission,
+        "mutating": method.permission != "read",
+        "params": { "type": "object", "properties": properties, "required": required },
+        "result": "the tool's answer (tool_error with the tool's code on failure)",
+    })
 }
 
 fn tool_json(host: &ToolHost, tool: &super::manifest::DiscoveredTool) -> Value {

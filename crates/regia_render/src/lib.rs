@@ -46,6 +46,7 @@ mod decal_receiver;
 mod depth_pyramid;
 mod device;
 pub mod device_pipelines;
+pub mod dielectric_response;
 mod display_stage;
 mod dof;
 mod dynamic_res;
@@ -69,6 +70,12 @@ mod frame_stats;
 pub mod gizmos;
 pub mod gpu_health;
 pub mod gpu_select;
+// Present timestamps, refresh period and next-present estimate for frame pacing (ADR-14604).
+pub mod present_timing;
+pub use present_timing::{
+    PresentStamp, PresentTimeSource, PresentTimes, RefreshPeriodSource, estimate_next_present,
+    present_with_timing,
+};
 mod texture_residency;
 pub use frame_stats::KeyAxes;
 pub use frame_stats::{BLOCKING_POLL_SITES, BlockingPollSite, BlockingPollSites, blocking_poll_sites};
@@ -119,6 +126,7 @@ pub mod lut;
 pub mod mask_decals;
 pub mod masked_occlusion;
 pub mod material;
+pub mod material_quality;
 pub mod memory;
 pub mod memory_budget;
 mod mesh_clean;
@@ -141,6 +149,7 @@ pub mod render_override;
 pub mod shading_model;
 pub mod subsurface;
 pub mod thin_film;
+pub use dielectric_response::{SheenFactors, SpecularFactors};
 pub use exit::{GpuExitReport, LiveGpuObjects, last_gpu_exit_report};
 pub mod pipeline_warm;
 mod post;
@@ -195,6 +204,10 @@ pub mod texture_stream;
 mod texture_view;
 pub use texture_view::TextureViewSettings;
 pub mod backend_policy;
+pub use backend_policy::{
+    DX12_COLD_CACHE_DXC_ESTIMATE_SECS, DX12_COLD_CACHE_FXC_ESTIMATE_SECS, RenderNotice, RenderNoticeKind,
+    RenderNotices, select_render_notices,
+};
 pub mod bindless;
 pub mod gi_denoise;
 pub mod hwrt;
@@ -206,6 +219,7 @@ pub use stream_hooks::StreamRenderResidency;
 pub use stream_hooks::{HlodProxyShadows, hlod_proxy_shadow_cast, hlod_voxel_mesh};
 mod submission;
 pub mod sun_cascades;
+pub use sun_cascades::CsmSplitsError;
 pub mod taau_quality;
 pub mod tonemap;
 pub mod translucent;
@@ -228,6 +242,8 @@ mod exr_out;
 pub mod resource_inspector;
 mod texture_sets;
 pub use texture_sets::TextureSetStats;
+// Material anisotropic filtering as a menu setting (ADR-14590).
+pub use texture_table::MaterialAnisotropy;
 mod material_clock;
 pub mod temporal_stability;
 // Bindless step 5 (ADR-1110): the texture table's growth policy and GPU residency feedback.
@@ -324,6 +340,12 @@ pub use prepass_occlusion::{
     OCCLUSION_VIEW_RETIRE_ROUNDS, OcclusionViewPyramid, PrepassOcclusionCounters, PrepassOcclusionSkip,
     PrepassOcclusionStats,
 };
+// Automatic mid-play frame-key deferral at the RuntimeRenderer / ExtractedFrame boundary (ADR-14739).
+pub mod frame_key_deferral;
+pub use frame_key_deferral::{
+    DeferredFrameSettings, DeferredViewId, DeferredViewStatus, DeferredWarmHook, DeferredWarmPhase,
+    FrameKeyDeferral,
+};
 
 use regia_app::prelude::*;
 
@@ -374,11 +396,15 @@ pub use clouds::{
 pub use clouds::{CloudAirSpan, HAZE_CLOUD_STEPS, HAZE_SKY_FLOOR, cloud_air_span, cloud_shadow_on_ray};
 // The column fill and the height profile, for the path tracer's cloud layer (ADR-1834).
 pub use clouds::{COLUMN_FILL, type_gradient};
+// The mean direct beam below the cloud layer, separate from sky-light dimming.
+pub use clouds::cloud_mean_sun_transmittance;
 // The density's inputs and its bound, for the path tracer's cloud field (ADR-2127).
 pub use clouds::{
     CLOUD_CURL_STRENGTH, CLOUD_CURL_TILE, CLOUD_MARCH_ALBEDO, CURL_SIZE, CloudNoise, SHAPE_NOISE_SIZE,
     cloud_curl, cloud_density_bound, cloud_noise,
 };
+// The default-off cloud light switches the path tracer measures (ADR-3252).
+pub use clouds::{CLOUD_DELTA_SHADOW_SCALE, cloud_fix_row, cloud_sky_overcast, cloud_two_stream_sky_keep};
 pub use compressed_texture::{CompressedMaps, CompressedTexture, CompressedTextureError, NormalLayout};
 pub use ddgi::GiLookupResolution;
 pub use ddgi::{
@@ -429,7 +455,8 @@ pub use frame::{
     FrameScene, FrameScratchStats, FrameTarget, Frustum, GlassPipelineTarget, GpuNodePass, GpuStamp,
     GpuStampNodes, GpuTimings, HdrCapture, LOD_DITHER_NONE, MeshBounds, MotionField, OffscreenTarget,
     RendererDropReport, SHADOW_LOD_MESH_TAG, ScreenPassReport, ShadowCacheReport, ShadowCast,
-    ShadowCpuTimings, TextureViewFrame, ZERO_KEY_WARN_MIN, render_frame_into, signal_memory_pressure,
+    ShadowCpuTimings, TextureViewFrame, UNUSED_PIN_WARN_FRAMES, ZERO_KEY_WARN_MIN, render_frame_into,
+    signal_memory_pressure,
 };
 pub use lab_frame::{DETAIL_WORLD_XZ_FLAG, DetailUv};
 // CPU masked occlusion of the main view's draw list (ADR-10072).
@@ -476,8 +503,8 @@ pub use immediate::{
 };
 pub use interior::aerial_interior_pick;
 pub use interior::{
-    AERIAL_INTERIOR_MIN_SPAN_M, AERIAL_INTERIOR_SLOTS, InteriorRaySpans, aerial_interior_slots,
-    interior_span, interior_spans_on_ray,
+    AERIAL_INTERIOR_MIN_SPAN_M, AERIAL_INTERIOR_SLOTS, InteriorRaySpans, MAX_INTERIOR_SHADE_VOLUMES,
+    aerial_interior_slots, interior_shade_slots, interior_span, interior_spans_on_ray,
 };
 pub use interior::{
     DAYLIT_INTERIOR_BOUNCES, ENCLOSURE_MIN_HITS, EnclosureScene, INTERIOR_AMBIENT_FLOOR_LUX,
@@ -485,6 +512,7 @@ pub use interior::{
     InteriorVolume, build_daylit_interior, build_interior_lighting, detect_enclosure, hollow_box,
     interior_floor_luminance, plan_interior_coverage, shade_for_eye, shade_for_view,
 };
+pub use interior::{INTERIOR_FACE_MARGIN_M, interior_shade_rows};
 pub use lab_frame::SkyLayerStats;
 pub use lab_frame::{
     ALPHA_ADDITIVE, ALPHA_BLEND, ALPHA_MASK, ALPHA_OPAQUE, ALPHA_PREMULTIPLIED, HardSurfaceFactors,
@@ -536,7 +564,12 @@ pub use mesh_lod::{
     MESH_LOD_SHADOW_SCALE_RANGE, MeshLodBias, MeshLodChain, MeshLodCrossfade, MeshLodLevel, MeshLodMemory,
     MeshLodRestart, MeshLodScales, ShadowLodHint, mesh_lod_cache_key, select_mesh_lods,
 };
-pub use mesh_occluders::{FAR_BAND_FADE, MAX_FAR_MESH_OCCLUDERS, OccluderBands, far_band_shade};
+pub use mesh_occluders::{
+    DEFAULT_FAR_OCCLUDER_BUDGET, FAR_BAND_FADE, FAR_OCCLUDER_MIN_STORAGE_BUFFERS,
+    FAR_OCCLUDER_STORAGE_BINDING, FarOccluderBand, FarOccluderBlob, MAX_FAR_MESH_OCCLUDERS, OccluderBands,
+    OccluderFarBackend, OccluderFarDiagnostics, far_band_shade, far_band_shade_with_far,
+    far_occluder_capacity, far_occluder_storage_supported, occluder_light_with_far,
+};
 pub use mesh_occluders::{
     GpuMeshOccluder, MAX_MESH_OCCLUDERS, MeshOccluder, MeshOccluderBlock, OccluderLighting, OcclusionProxy,
     extract_mesh_occluders, polygon_view_factor, reflection_shadow,
@@ -575,6 +608,10 @@ pub fn late_overlay_warm_system() -> impl regia_ecs::ecs::system::System<In = ()
 #[cfg(all(feature = "frame-gen", feature = "test-hooks"))]
 pub use surface::{FrameGenTick, feed_frame_gen_tick};
 
+pub use material_quality::{
+    MaterialQualityLevel, MaterialQualityPrewarm, MaterialQualityPrewarmReport, MaterialQualityStats,
+    MaterialScheme, apply_material_schemes, level_for_shadow_profile, prewarm_material_quality,
+};
 pub use pipeline_warm::{
     GameFrameWarm, GameWarmReport, HostTick, OffscreenWarm, PipelineWarmProgress, PipelineWarmQueue,
     RendererWarm, TierProgress, WARM_FRAME_SIZE, WarmMode, WarmTier, WarmedRenderer, boot_threads,
@@ -608,9 +645,10 @@ pub use render_thread::{
     RenderThreadError, RenderThreadHost, RenderThreadSettings, RenderThreadStats, with_render_thread,
 };
 pub use resource_inspector::{
-    BufferInfo, DumpFormat, DumpedImage, InspectError, ResourceInfo, ResourceKind, Texels,
-    buffer_labels_dropped, buffer_usage_names, debug_readback, dump_resource, list_buffers, list_resources,
-    read_texels, resource_usage, set_debug_readback, track_buffer, usage_names,
+    BufferInfo, DumpFormat, DumpedImage, InspectError, PREVIEW_STAGING_BPP, PreviewRead, ResourceInfo,
+    ResourceKind, Texels, buffer_labels_dropped, buffer_usage_names, debug_readback, dump_resource,
+    fitted_preview_size, list_buffers, list_resources, preview_staging_footprint, read_texels,
+    read_texels_preview, resource_usage, set_debug_readback, track_buffer, usage_names,
 };
 pub use runtime::{
     CpuMaterial, CpuMesh, Environment, ExtractedCamera, ExtractedFrame, ExtractedMesh, ExtractedTarget,
@@ -710,6 +748,8 @@ pub use translucent::{LayerCamera, TranslucentLayer};
 pub use upload_attribution::link_mesh_upload;
 // ADR-10495: the frame light shadows a translucent layer may receive.
 pub use translucent::LayerLightShadows;
+// ADR-14835: the planar reflection a translucent layer may sample.
+pub use translucent::LayerPlanarReflection;
 pub use tsr::TsrSettings;
 pub use upload_queue::{UploadBytes, UploadQueue, UploadStats};
 pub use upscaler::{UpscaleQuality, UpscalerFeatures, UpscalerKind, UpscalerStatus, VendorUpscaler};
@@ -852,6 +892,8 @@ impl Plugin for RenderPlugin {
             .init_resource::<OutputSettings>()
             .init_resource::<output::FrameCallbackSettings>()
             .init_resource::<WindowSurfaces>()
+            .init_resource::<RenderNotices>()
+            .init_resource::<present_timing::PresentTimes>()
             .init_resource::<DeviceLostHooks>()
             // Opt-in recreation of a lost device (ADR-11031).
             .init_resource::<device_recovery::DeviceRecoveryHooks>()
@@ -868,6 +910,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<color_vision::ColorVision>()
             .init_resource::<PipelineWarmQueue>()
             .init_resource::<GameFrameWarm>()
+            .init_resource::<FrameKeyDeferral>()
             .init_resource::<scene_ready::SceneReadiness>()
             .add_message::<scene_ready::SceneReady>()
             .init_resource::<QualityProbe>()
@@ -936,6 +979,8 @@ impl Plugin for RenderPlugin {
         app.init_resource::<mesh_lod::ClusterLodHandoff>();
         app.init_resource::<render_override::ExtractedRenderOverrides>();
         app.init_resource::<shading_model::ExtractedMaterialShading>();
+        app.init_resource::<material_quality::MaterialQualityStats>();
+        app.init_resource::<material_quality::MaterialQualityPrewarmReport>();
         app.add_systems(PreUpdate, morph::name_morph_targets);
         app.init_resource::<skinning::ExtractedSkinning>();
         // Debug view modes (wireframe) append to the extracted gizmos once they are final.
@@ -969,6 +1014,19 @@ impl Plugin for RenderPlugin {
             Render,
             color_vision::apply_color_vision
                 .after(runtime::extract_frame)
+                .before(mesh_lod::select_mesh_lods),
+        );
+        // Scheme materials replace the extracted ones before anything reads them (LOD, overrides,
+        // shading side tables, culling, draws).
+        app.add_systems(
+            Render,
+            (
+                material_quality::apply_material_schemes,
+                material_quality::prewarm_material_quality,
+            )
+                .chain()
+                .after(runtime::extract_frame)
+                .before(color_vision::apply_color_vision)
                 .before(mesh_lod::select_mesh_lods),
         );
         app.add_systems(
@@ -1027,7 +1085,11 @@ impl Plugin for RenderPlugin {
             app.add_systems(Lifecycle, surface::on_lifecycle)
                 .add_systems(
                     PreUpdate,
-                    (surface::track_resizes, surface::warm_late_overlay_layers),
+                    (
+                        surface::track_resizes,
+                        surface::warm_late_overlay_layers,
+                        present_timing::follow_monitor_refresh,
+                    ),
                 )
                 .add_systems(
                     Render,
@@ -1038,6 +1100,7 @@ impl Plugin for RenderPlugin {
                             // Before the texture views: a new prepare holds them too (ADR-8122).
                             scene_ready::take_scene_prepare,
                             runtime::render_texture_views,
+                            planar_reflection_runtime::render_planar_reflections,
                             surface::render_windows.in_set(WindowRenderSet),
                             scene_ready::publish_scene_ready,
                             prepare::record::record_presented_scene,
@@ -1062,6 +1125,7 @@ impl Plugin for RenderPlugin {
                     // Before the texture views: a new prepare holds them too (ADR-8122).
                     scene_ready::take_scene_prepare,
                     runtime::render_texture_views,
+                    planar_reflection_runtime::render_planar_reflections,
                     // Off until an agent starts it (ADR-12512).
                     headless_draw::draw_headless_views,
                     scene_ready::advance_headless_scene_ready,
@@ -1349,3 +1413,43 @@ pub use mesh_paint::{MeshPaint, MeshPaintPart};
 
 // Frame debugger single-draw replay (ADR-12474).
 mod draw_replay;
+
+pub use frame::ScreenReuseReport;
+
+mod encode_counters;
+/// Pipeline manifest: record the pipelines a run created, for a later launch to build first
+/// (ADR-14654).
+pub mod pipeline_manifest;
+pub use encode_counters::{EncodeCounters, OverrideDraws};
+
+// Planar reflection views of flat reflectors (ADR-14607, book/systems/planar-reflections.md).
+pub mod planar_reflection;
+// The per-reflector opt-in, the frame budget and the `Render` system that draws the views.
+pub mod planar_reflection_runtime;
+pub use frame::PlanarReflectionFrame;
+pub use planar_reflection::{
+    PLANAR_REFLECTION_VIEW_BASE, PlanarReflectionBudget, PlanarReflectionCamera, PlanarReflectionDecision,
+    PlanarReflectionRequest, PlanarReflectionSettings, PlanarReflectionSkip, ReflectionPlane,
+    is_planar_reflection_view, main_view_projection, oblique_projection, plan_planar_reflections,
+    planar_reflection_camera, planar_reflection_view_id,
+};
+pub use planar_reflection_runtime::{
+    PlanarBudgetSource, PlanarReflectionRow, PlanarReflectionStats, PlanarReflector, Reflection,
+    planar_reflection_stats, render_planar_reflections,
+};
+
+/// Pipeline manifest replay: draw a recorded run's frame configurations before the window
+/// opens, so its first frame creates no pipelines (ADR-14836).
+pub mod pipeline_replay;
+pub use pipeline_replay::{
+    PipelineReplay, ReplaySettings, replay_pipeline_manifest, replay_pipeline_manifest_with,
+};
+
+// The build script's vendored wgpu-hal/naga decision (ADR-14772), tested here.
+#[cfg(test)]
+#[path = "../build_vendored.rs"]
+mod vendored_build;
+
+// Project-wide shared material values GPU uniform table (MAT-07, ADR-14897).
+pub mod shared_material_params;
+pub use shared_material_params::{SharedParamTable, SharedParamTableError};

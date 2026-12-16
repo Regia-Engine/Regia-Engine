@@ -2,6 +2,7 @@
 //! Document autosave of the state tree editor (`crate::doc_autosave`, ADR-9770): the open tree
 //! as its canonical save text.
 
+use regia_ai::state_tree::StateTreeDef;
 use regia_ai::state_tree_edit;
 use regia_ecs::prelude::*;
 
@@ -32,14 +33,16 @@ fn dirty(world: &World) -> Vec<DocKey> {
 
 fn snapshot(world: &World) -> Vec<DocSnapshot> {
     unsaved(world)
-        .filter_map(|editor| match state_tree_edit::to_canonical_ron(&editor.doc) {
-            Ok(text) => Some(DocSnapshot {
-                key: tabs::autosave_key(KIND, editor),
-                bytes: text.into_bytes(),
-            }),
-            Err(err) => {
-                tracing::warn!(target: "regia_editor", "state tree autosave: {}", err.message);
-                None
+        .filter_map(|editor| {
+            match state_tree_edit::to_canonical_ron_version(&editor.doc, super::format_to_write(editor)) {
+                Ok(text) => Some(DocSnapshot {
+                    key: tabs::autosave_key(KIND, editor),
+                    bytes: text.into_bytes(),
+                }),
+                Err(err) => {
+                    tracing::warn!(target: "regia_editor", "state tree autosave: {}", err.message);
+                    None
+                }
             }
         })
         .collect()
@@ -49,11 +52,13 @@ fn snapshot(world: &World) -> Vec<DocSnapshot> {
 fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not text: {e}"))?;
     let doc = state_tree_edit::parse_statetree_ron(text)?;
+    let file_format = StateTreeDef::declared_format_version(text)?;
     let mut editor = StEditor {
         doc,
         saved: None,
         path: key.original.clone(),
         session: tabs::new_session(),
+        file_format,
         ..Default::default()
     };
     editor.revision += 1;

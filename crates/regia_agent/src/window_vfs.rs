@@ -10,8 +10,8 @@
 
 use regia_app::prelude::*;
 use regia_platform::{
-    CursorGrab, CursorGrabState, CursorRelease, MountPoint, PresentMode, PrimaryWindow, Vfs, VfsError,
-    VfsPath, Window, WindowMode,
+    CursorGrab, CursorGrabState, CursorRelease, ExtraWindowRefused, MonitorSelector, MountPoint, PresentMode,
+    PrimaryWindow, Vfs, VfsError, VfsPath, Window, WindowHandles, WindowMode, WindowStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -63,7 +63,56 @@ fn primary_window(world: &mut World) -> Result<Entity, RpcError> {
     })
 }
 
-fn window_json(w: &Window, grab: Option<&CursorGrabState>, release: Option<&CursorRelease>) -> Value {
+/// `window.get`'s `monitor`: `null` when unset, else `{ kind, name?, index? }`.
+fn monitor_selector_json(selector: Option<&MonitorSelector>) -> Value {
+    match selector {
+        None => Value::Null,
+        Some(MonitorSelector::ByName(name)) => json!({ "kind": "name", "name": name }),
+        Some(MonitorSelector::ByIndex(index)) => json!({ "kind": "index", "index": index }),
+        Some(other) => json!({ "kind": other.kind() }),
+    }
+}
+
+/// `window.set`'s `monitor`: `"current"`, `"primary"`, `{ "name": string }` or
+/// `{ "index": integer }`.
+fn monitor_selector_param(params: &Value) -> Result<Option<MonitorSelector>, RpcError> {
+    const ALLOWED: &str = "\"current\", \"primary\", { name } or { index }";
+    let bad = |what: &str| unknown_value("monitor", what, ALLOWED);
+    match params.get("monitor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(kind)) => match kind.as_str() {
+            "current" => Ok(Some(MonitorSelector::Current)),
+            "primary" => Ok(Some(MonitorSelector::Primary)),
+            other => Err(bad(other)),
+        },
+        Some(Value::Object(fields)) if fields.len() == 1 => {
+            if let Some(name) = fields.get("name") {
+                match name.as_str() {
+                    Some(name) if !name.is_empty() && name.len() <= 4096 => {
+                        Ok(Some(MonitorSelector::ByName(name.to_owned())))
+                    }
+                    _ => Err(bad(&name.to_string())),
+                }
+            } else if let Some(index) = fields.get("index") {
+                index
+                    .as_u64()
+                    .and_then(|i| u32::try_from(i).ok())
+                    .map(|i| Some(MonitorSelector::ByIndex(i)))
+                    .ok_or_else(|| bad(&index.to_string()))
+            } else {
+                Err(bad(&Value::Object(fields.clone()).to_string()))
+            }
+        }
+        Some(other) => Err(bad(&other.to_string())),
+    }
+}
+
+fn window_json(
+    w: &Window,
+    status: Option<&WindowStatus>,
+    grab: Option<&CursorGrabState>,
+    release: Option<&CursorRelease>,
+) -> Value {
     let effective = grab.map(|g| g.effective.name());
     let backend = grab.map(|g| g.backend.name());
     let fallback = grab.and_then(|g| g.fallback);
@@ -84,6 +133,9 @@ fn window_json(w: &Window, grab: Option<&CursorGrabState>, release: Option<&Curs
         "width": w.logical_size.0,
         "height": w.logical_size.1,
         "mode": mode_name(w.mode),
+        "monitor": monitor_selector_json(w.monitor.as_ref()),
+        "fullscreen_monitor": status.and_then(|s| s.fullscreen_monitor),
+        "fullscreen_monitor_name": status.and_then(|s| s.fullscreen_monitor_name.clone()),
         "present_mode": present_name(w.present_mode),
         "resizable": w.resizable,
         "decorations": w.decorations,
@@ -102,6 +154,35 @@ fn window_json(w: &Window, grab: Option<&CursorGrabState>, release: Option<&Curs
     })
 }
 
+/// Adds `extra_windows` to a `window.get` / `window.set` answer: every other `Window` entity in
+/// entity order, with its title, whether it has an OS window, and the typed refusal when the platform
+/// or the OS declined to open one (ADR-14074).
+fn with_extra_windows(world: &mut World, primary: Entity, mut body: Value) -> Value {
+    let mut q = world.query::<(Entity, &Window, Option<&ExtraWindowRefused>)>();
+    let handles = world.get_resource::<WindowHandles>();
+    let mut extra: Vec<(Entity, Value)> = q
+        .iter(world)
+        .filter(|(entity, ..)| *entity != primary)
+        .map(|(entity, window, refused)| {
+            let row = json!({
+                "entity": entity.to_bits(),
+                "title": window.title,
+                "os_window": handles.is_some_and(|h| h.get(entity).is_some()),
+                "refused": refused.map(|r| r.reason.code()),
+            });
+            (entity, row)
+        })
+        .collect();
+    extra.sort_unstable_by_key(|(entity, _)| *entity);
+    if let Value::Object(map) = &mut body {
+        map.insert(
+            "extra_windows".to_owned(),
+            Value::Array(extra.into_iter().map(|(_, row)| row).collect()),
+        );
+    }
+    body
+}
+
 /// `window.get`: the primary window's settings, effective cursor grab and current surface size.
 pub(crate) fn window_get(world: &mut World) -> Result<Value, RpcError> {
     let entity = primary_window(world)?;
@@ -110,7 +191,8 @@ pub(crate) fn window_get(world: &mut World) -> Result<Value, RpcError> {
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
     let grab = world.get::<CursorGrabState>(entity);
     let release = world.get_resource::<CursorRelease>();
-    Ok(window_json(window, grab, release))
+    let body = window_json(window, world.get::<WindowStatus>(entity), grab, release);
+    Ok(with_extra_windows(world, entity, body))
 }
 
 fn opt_bool(params: &Value, key: &str) -> Result<Option<bool>, RpcError> {
@@ -147,9 +229,9 @@ fn opt_edge(params: &Value, key: &str) -> Result<Option<f64>, RpcError> {
     }
 }
 
-/// `window.set { title?, width?, height?, mode?, present_mode?, resizable?, decorations?,
-/// cursor_visible?, cursor_grab?, ime_enabled? }`: every given field is checked before any is
-/// applied; returns the window as `window.get` does.
+/// `window.set { title?, width?, height?, mode?, monitor?, present_mode?, resizable?,
+/// decorations?, cursor_visible?, cursor_grab?, ime_enabled? }`: every given field is checked
+/// before any is applied; returns the window as `window.get` does.
 pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = primary_window(world)?;
     let title = opt_str(params, "title")?;
@@ -178,6 +260,7 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
             ));
         }
     };
+    let monitor = monitor_selector_param(params)?;
     let present_mode = match opt_str(params, "present_mode")? {
         None => None,
         Some("vsync") => Some(PresentMode::Vsync),
@@ -217,6 +300,9 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     if let Some(m) = mode {
         window.mode = m;
     }
+    if let Some(m) = monitor {
+        window.monitor = Some(m);
+    }
     if let Some(p) = present_mode {
         window.present_mode = p;
     }
@@ -240,7 +326,8 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
     let grab = world.get::<CursorGrabState>(entity);
     let release = world.get_resource::<CursorRelease>();
-    Ok(window_json(window, grab, release))
+    let body = window_json(window, world.get::<WindowStatus>(entity), grab, release);
+    Ok(with_extra_windows(world, entity, body))
 }
 
 fn vfs(world: &World) -> Result<&Vfs, RpcError> {
@@ -419,6 +506,46 @@ mod tests {
             .to_owned()
     }
 
+    /// `window.get` lists the non-primary windows with the typed refusal a fixed-window platform or
+    /// a failed OS create left on them.
+    #[test]
+    fn window_get_lists_extra_windows_and_their_refusal() {
+        let mut world = World::new();
+        world.spawn((Window::default(), PrimaryWindow));
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["extra_windows"], json!([]));
+        let waiting = world
+            .spawn(Window {
+                title: "Map".into(),
+                ..Window::default()
+            })
+            .id();
+        let refused = world
+            .spawn((
+                Window::default(),
+                ExtraWindowRefused {
+                    reason: regia_platform::ExtraWindowRefusal::FixedWindowPlatform,
+                },
+            ))
+            .id();
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        // Rows come in `Entity` order, which is not spawn order (the row index is stored inverted).
+        let mut rows = vec![
+            (
+                waiting,
+                json!({ "entity": waiting.to_bits(), "title": "Map", "os_window": false, "refused": null }),
+            ),
+            (
+                refused,
+                json!({ "entity": refused.to_bits(), "title": Window::default().title, "os_window": false,
+                        "refused": regia_platform::WINDOW_EXTRA_FIXED_PLATFORM }),
+            ),
+        ];
+        rows.sort_unstable_by_key(|(entity, _)| *entity);
+        let want = Value::Array(rows.into_iter().map(|(_, row)| row).collect());
+        assert_eq!(got["extra_windows"], want);
+    }
+
     #[test]
     fn window_get_and_set_round_trip_through_the_dispatcher() {
         let mut world = World::new();
@@ -454,12 +581,54 @@ mod tests {
                 "window_value_unknown",
             ),
             (json!({ "title": "x", "width": 0 }), "window_size_invalid"),
+            (json!({ "title": "x", "monitor": "left" }), "window_value_unknown"),
+            (
+                json!({ "title": "x", "monitor": { "index": -1 } }),
+                "window_value_unknown",
+            ),
+            (
+                json!({ "title": "x", "monitor": { "name": "" } }),
+                "window_value_unknown",
+            ),
             (json!({ "title": "x", "height": 1e9 }), "window_size_invalid"),
         ] {
             let err = call(&mut world, "window.set", bad).expect_err("refused");
             assert_eq!(code(&err), want);
         }
         assert_eq!(call(&mut world, "window.get", json!({})).ok(), Some(set));
+    }
+
+    /// `window.set { monitor }` selects the output a fullscreen window covers; `window.get`
+    /// reports the selector and the monitor the window layer last used.
+    #[test]
+    fn window_monitor_selector_round_trips_and_reports_the_monitor_used() {
+        let mut world = World::new();
+        let entity = world.spawn((Window::default(), PrimaryWindow)).id();
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["monitor"], Value::Null);
+        assert_eq!(got["fullscreen_monitor"], Value::Null);
+        for (param, want) in [
+            (json!({ "name": "B" }), json!({ "kind": "name", "name": "B" })),
+            (json!({ "index": 2 }), json!({ "kind": "index", "index": 2 })),
+            (json!("primary"), json!({ "kind": "primary" })),
+            (json!("current"), json!({ "kind": "current" })),
+        ] {
+            let set = call(
+                &mut world,
+                "window.set",
+                json!({ "mode": "borderless_fullscreen", "monitor": param }),
+            )
+            .unwrap_or_else(|e| panic!("set {param}: {e:?}"));
+            assert_eq!(set["monitor"], want, "{param}");
+        }
+        world.entity_mut(entity).insert(WindowStatus {
+            fullscreen_monitor: Some(1),
+            fullscreen_monitor_name: Some("B".into()),
+            ..Default::default()
+        });
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["fullscreen_monitor"], 1);
+        assert_eq!(got["fullscreen_monitor_name"], "B");
     }
 
     #[test]

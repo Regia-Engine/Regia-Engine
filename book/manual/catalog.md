@@ -294,7 +294,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Spec 11 — Platform (`regia_platform`) and Input (`regia_input`) | built | [input](../user-guide/input.md) |
 | Spec 12 — Assets: `regia_asset` (runtime) and `regia_asset_pipeline` (desktop tools) | built | [instant load](../agents/instant-load.md), [startup assets](../agents/startup-assets.md), [texture compression](../agents/texture-compression.md) |
 | Spec 121 — World geometry core (`regia_world_geom`) | built | — |
-| Spec 122 — Integer voxel core for deformable terrain (`regia_voxel_core`) | built | [do27 interface contract](../user-guide/do27-interface-contract.md) |
+| Spec 122 — Integer voxel core for deformable terrain (`regia_voxel_core`) | built | [volume mesh](../user-guide/volume-mesh.md) |
 | Spec 13 — Renderer (`regia_render`) | built | [instant load](../agents/instant-load.md), [introduction](../introduction.md) |
 | Spec 14 — Scene (`regia_scene`) and Gameplay Framework (`regia_framework`, `regia_macros`) | built | [runtime gameplay](../agents/runtime-gameplay.md), [scenes](../user-guide/scenes.md) |
 | Spec 15 — Physics (`regia_physics`, rapier3d) | built | [physics](../user-guide/physics.md) |
@@ -307,7 +307,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Spec 22: v0.4.0 feature set | built | [ai perception](../agents/ai-perception.md), [ai](../agents/ai.md), [bt v1 trace oracle](../agents/bt-v1-trace-oracle.md) |
 | Spec 23 — Agent-native engine (`regia_agent`) | built | [agent benchmark](../agents/agent-benchmark.md), [agent protocol](../user-guide/agent-protocol.md) |
 | Spec 24 — Steam integration (`regia_steam`) | partial | [steam real run](../user-guide/steam-real-run.md), [steam](../user-guide/steam.md) |
-| Spec 25 — External-simulation bridge, and the Direct Order 27 shell | built | [sim bridge](../systems/sim-bridge.md), [do27 interface contract](../user-guide/do27-interface-contract.md), [hot reload](../user-guide/hot-reload.md) |
+| Spec 25 — External-simulation bridge | built | [sim bridge](../systems/sim-bridge.md), [hot reload](../user-guide/hot-reload.md) |
 | Spec 26 — Terrain & tunnels, GPU VFX & decals, desktop high-end renderer | built | [vfx](../systems/vfx.md), [terrain vfx](../user-guide/terrain-vfx.md) |
 | Spec 27 — Renderer excellence: ground truth, numeric targets, reference plates as the visual gate | built | [editor lookdev](../agents/editor-lookdev.md), [gi validation](../agents/gi-validation.md), [renderer excellence](../agents/renderer-excellence.md) |
 | Spec 28: Log contract between Regia Engine and its host games | built | [telemetry rate model](../agents/telemetry-rate-model.md) |
@@ -386,7 +386,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia assets why | built | [COVERAGE](../COVERAGE.md), [asset ids](../agents/asset-ids.md), [asset provenance](../agents/asset-provenance.md) |
 | regia atlas | built | [atlas](../agents/atlas.md), [cli](../reference/cli.md), [COVERAGE](../COVERAGE.md) |
 | regia bake-captures | built | [reflection captures](../agents/reflection-captures.md), [cli](../reference/cli.md), [COVERAGE](../COVERAGE.md) |
-| regia bake-gi | built | [do27 host checklist](../user-guide/do27-host-checklist.md), [bake panel](../user-guide/bake-panel.md), [editor](../user-guide/editor.md) |
+| regia bake-gi | built | [bake panel](../user-guide/bake-panel.md), [editor](../user-guide/editor.md) |
 | regia bake-lightmaps | built | [bake](../user-guide/editor-guide/bake.md), [lightmap cli reject no write](../agents/lightmap-cli-reject-no-write.md), [lightmaps](../agents/lightmaps.md) |
 | regia bench | built | [feature costs](../agents/feature-costs.md), [bench](../agents/bench.md), [gpu selection](../agents/gpu-selection.md) |
 | regia clean | built | [packaging](../user-guide/packaging.md), [editor menus](../agents/editor-menus.md), [cli](../reference/cli.md) |
@@ -404,10 +404,10 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia dcc-feed replay | built | [COVERAGE](../COVERAGE.md), [dcc feed](../agents/dcc-feed.md), [cli](../reference/cli.md) |
 | regia dcc-feed send | built | [COVERAGE](../COVERAGE.md), [dcc feed](../agents/dcc-feed.md), [cli](../reference/cli.md) |
 | regia describe | built | [entity kinds](../user-guide/entity-kinds.md), [entity kinds](../agents/entity-kinds.md), [cli](../reference/cli.md) |
-| regia doctor | built | [do27 host checklist](../user-guide/do27-host-checklist.md), [doctor](../user-guide/doctor.md), [editor launcher](../user-guide/editor-launcher.md) |
+| regia doctor | built | [doctor](../user-guide/doctor.md), [editor launcher](../user-guide/editor-launcher.md) |
 | regia editor | built | [agent protocol](../user-guide/agent-protocol.md), [editor launcher](../user-guide/editor-launcher.md), [onboarding](../agents/onboarding.md) |
 | regia editor install-launcher | built | [COVERAGE](../COVERAGE.md), [doctor](../agents/doctor.md), [editor launcher](../agents/editor-launcher.md) |
-| regia engine | built | [do27 switch v07](../user-guide/do27-switch-v07.md), [project structure](../user-guide/project-structure.md), [security](../user-guide/security.md) |
+| regia engine | built | [project structure](../user-guide/project-structure.md), [security](../user-guide/security.md) |
 | regia engine chunk | built | [COVERAGE](../COVERAGE.md), [distribution upgrade](../agents/distribution-upgrade.md), [onboarding](../agents/onboarding.md) |
 | regia engine chunk cut | built | [COVERAGE](../COVERAGE.md), [distribution upgrade](../agents/distribution-upgrade.md), [onboarding](../agents/onboarding.md) |
 | regia engine chunk pack | built | [COVERAGE](../COVERAGE.md), [distribution upgrade](../agents/distribution-upgrade.md), [onboarding](../agents/onboarding.md) |
@@ -420,7 +420,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia export glb | built | [COVERAGE](../COVERAGE.md), [export glb](../agents/export-glb.md), [export usda](../agents/export-usda.md) |
 | regia export usda | built | [export usda](../agents/export-usda.md) |
 | regia fracture | built | [destruction](../agents/destruction.md), [cli](../reference/cli.md), [COVERAGE](../COVERAGE.md) |
-| regia gen | built | [do27 switch v07](../user-guide/do27-switch-v07.md), [generators](../agents/generators.md), [cli](../reference/cli.md) |
+| regia gen | built | [generators](../agents/generators.md), [cli](../reference/cli.md) |
 | regia gen list | built | [COVERAGE](../COVERAGE.md), [generators](../agents/generators.md), [cli](../reference/cli.md) |
 | regia gen run | built | [COVERAGE](../COVERAGE.md), [generators](../agents/generators.md), [cli](../reference/cli.md) |
 | regia gen verify | built | [COVERAGE](../COVERAGE.md), [generators](../agents/generators.md), [cli](../reference/cli.md) |
@@ -433,7 +433,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia hooks status | built | [COVERAGE](../COVERAGE.md), [project health](../agents/project-health.md), [cli](../reference/cli.md) |
 | regia hooks uninstall | built | [COVERAGE](../COVERAGE.md), [project health](../agents/project-health.md), [cli](../reference/cli.md) |
 | regia import | built | [importing assets](../user-guide/importing-assets.md), [fbx import](../agents/fbx-import.md), [distribution upgrade](../agents/distribution-upgrade.md) |
-| regia install-android | built | [android](../user-guide/android.md), [do27 host checklist](../user-guide/do27-host-checklist.md), [android bringup](../user-guide/android-bringup.md) |
+| regia install-android | built | [android](../user-guide/android.md), [android bringup](../user-guide/android-bringup.md) |
 | regia level | built | [world map](../user-guide/editor-guide/world-map.md), [world streaming editor](../agents/world-streaming-editor.md), [levels layers instances](../agents/levels-layers-instances.md) |
 | regia level merge | built | [COVERAGE](../COVERAGE.md), [levels layers instances](../agents/levels-layers-instances.md), [world streaming editor](../agents/world-streaming-editor.md) |
 | regia level split | built | [COVERAGE](../COVERAGE.md), [levels layers instances](../agents/levels-layers-instances.md), [world streaming editor](../agents/world-streaming-editor.md) |
@@ -457,20 +457,20 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia loc validate | built | [COVERAGE](../COVERAGE.md), [asset validators](../agents/asset-validators.md), [conversation](../agents/conversation.md) |
 | regia loc validate-conv | built | [COVERAGE](../COVERAGE.md), [asset validators](../agents/asset-validators.md), [conversation](../agents/conversation.md) |
 | regia loc vo-report | built | [COVERAGE](../COVERAGE.md), [asset validators](../agents/asset-validators.md), [conversation](../agents/conversation.md) |
-| regia logs | built | [do27 switch v07](../user-guide/do27-switch-v07.md), [logs triage](../agents/logs-triage.md), [perf gate](../agents/perf-gate.md) |
+| regia logs | built | [logs triage](../agents/logs-triage.md), [perf gate](../agents/perf-gate.md) |
 | regia logs perf-gate | built | [COVERAGE](../COVERAGE.md), [logs triage](../agents/logs-triage.md), [perf gate](../agents/perf-gate.md) |
 | regia logs triage | built | [COVERAGE](../COVERAGE.md), [logs triage](../agents/logs-triage.md), [perf gate](../agents/perf-gate.md) |
 | regia mcp | built | [agent protocol](../user-guide/agent-protocol.md), [rename regia](../user-guide/rename-regia.md), [first agent check](../start/first-agent-check.md) |
 | regia mcp token | built | [COVERAGE](../COVERAGE.md), [agent benchmark](../agents/agent-benchmark.md), [headless editor](../agents/headless-editor.md) |
 | regia media | built | [video encode](../agents/video-encode.md), [cli](../reference/cli.md), [COVERAGE](../COVERAGE.md) |
 | regia media encode | built | [COVERAGE](../COVERAGE.md), [video encode](../agents/video-encode.md), [cli](../reference/cli.md) |
-| regia net | built | [networking](../user-guide/networking.md), [do27 switch v07](../user-guide/do27-switch-v07.md), [net desync](../agents/net-desync.md) |
+| regia net | built | [networking](../user-guide/networking.md), [net desync](../agents/net-desync.md) |
 | regia net desync-replay | built | [COVERAGE](../COVERAGE.md), [det state](../agents/det-state.md), [net desync](../agents/net-desync.md) |
 | regia net replay-audit | built | [COVERAGE](../COVERAGE.md), [det state](../agents/det-state.md), [net desync](../agents/net-desync.md) |
 | regia new | built | [quick start](../user-guide/quick-start.md), [project structure](../user-guide/project-structure.md), [third person template](../user-guide/third-person-template.md) |
 | regia package | built | [android bringup](../user-guide/android-bringup.md), [merge gate](../user-guide/merge-gate.md), [localization](../user-guide/localization.md) |
 | regia package parity | built | [package a game](../how-to/platforms/package-a-game.md), [package parity](../agents/package-parity.md) |
-| regia play-gate | built | [do27 switch v07](../user-guide/do27-switch-v07.md), [play gate](../agents/play-gate.md), [cli](../reference/cli.md) |
+| regia play-gate | built | [play gate](../agents/play-gate.md), [cli](../reference/cli.md) |
 | regia play-gate check | built | [COVERAGE](../COVERAGE.md), [play gate](../agents/play-gate.md), [cli](../reference/cli.md) |
 | regia play-gate replay | built | [COVERAGE](../COVERAGE.md), [play gate](../agents/play-gate.md), [cli](../reference/cli.md) |
 | regia play-gate run | built | [COVERAGE](../COVERAGE.md), [play gate](../agents/play-gate.md), [cli](../reference/cli.md) |
@@ -485,7 +485,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia plugin sync | built | [COVERAGE](../COVERAGE.md), [book coverage](../agents/book-coverage.md), [extension resolution properties](../agents/extension-resolution-properties.md) |
 | regia plugin tool | built | [COVERAGE](../COVERAGE.md), [book coverage](../agents/book-coverage.md), [extension resolution properties](../agents/extension-resolution-properties.md) |
 | regia preflight | built | [entity kinds](../user-guide/entity-kinds.md), [entity kinds](../agents/entity-kinds.md), [cli](../reference/cli.md) |
-| regia prepare | built | [do27 host checklist](../user-guide/do27-host-checklist.md), [packaging](../user-guide/packaging.md), [baked gi export](../agents/baked-gi-export.md) |
+| regia prepare | built | [packaging](../user-guide/packaging.md), [baked gi export](../agents/baked-gi-export.md) |
 | regia preview | built | [materials](../user-guide/materials.md), [terrain vfx](../user-guide/terrain-vfx.md), [startup assets](../agents/startup-assets.md) |
 | regia procgen | built | [procgen](../agents/procgen.md), [book coverage](../agents/book-coverage.md), [biomes](../agents/biomes.md) |
 | regia procgen bake | built | [COVERAGE](../COVERAGE.md), [biomes](../agents/biomes.md), [book coverage](../agents/book-coverage.md) |
@@ -494,17 +494,17 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia procgen import-scatter | built | [COVERAGE](../COVERAGE.md), [biomes](../agents/biomes.md), [book coverage](../agents/book-coverage.md) |
 | regia procgen plant | built | [COVERAGE](../COVERAGE.md), [biomes](../agents/biomes.md), [book coverage](../agents/book-coverage.md) |
 | regia procgen verify | built | [COVERAGE](../COVERAGE.md), [biomes](../agents/biomes.md), [book coverage](../agents/book-coverage.md) |
-| regia release | built | [do27 switch v07](../user-guide/do27-switch-v07.md), [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
+| regia release | built | [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
 | regia release diff | built | [COVERAGE](../COVERAGE.md), [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
 | regia release sign | built | [COVERAGE](../COVERAGE.md), [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
 | regia release upload | built | [COVERAGE](../COVERAGE.md), [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
 | regia release upload-plan | built | [COVERAGE](../COVERAGE.md), [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
 | regia release verify | built | [COVERAGE](../COVERAGE.md), [release sign](../agents/release-sign.md), [release verify diff](../agents/release-verify-diff.md) |
-| regia render | built | [do27 host checklist](../user-guide/do27-host-checklist.md), [render out](../user-guide/render-out.md), [sequencer](../user-guide/sequencer.md) |
+| regia render | built | [render out](../user-guide/render-out.md), [sequencer](../user-guide/sequencer.md) |
 | regia rules | built | [game modes](../user-guide/game-modes.md), [match rules](../agents/match-rules.md), [cli](../reference/cli.md) |
 | regia rules check | built | [COVERAGE](../COVERAGE.md), [match rules](../agents/match-rules.md), [cli](../reference/cli.md) |
-| regia run | built | [do27 host checklist](../user-guide/do27-host-checklist.md), [quick start](../user-guide/quick-start.md), [project structure](../user-guide/project-structure.md) |
-| regia server | built | [networking](../user-guide/networking.md), [do27 host checklist](../user-guide/do27-host-checklist.md), [game modes](../user-guide/game-modes.md) |
+| regia run | built | [quick start](../user-guide/quick-start.md), [project structure](../user-guide/project-structure.md) |
+| regia server | built | [networking](../user-guide/networking.md), [game modes](../user-guide/game-modes.md) |
 | regia server results | built | [COVERAGE](../COVERAGE.md), [match results](../agents/match-results.md), [net dedicated server](../agents/net-dedicated-server.md) |
 | regia steam | built | [steam deck](../user-guide/steam-deck.md), [steam](../user-guide/steam.md), [packaging](../user-guide/packaging.md) |
 | regia steam input-manifest | built | [COVERAGE](../COVERAGE.md), [book coverage](../agents/book-coverage.md), [steam](../agents/steam.md) |
@@ -516,7 +516,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | regia table to-json | built | [COVERAGE](../COVERAGE.md), [data tables](../agents/data-tables.md), [editor data panels](../agents/editor-data-panels.md) |
 | regia table to-ron | built | [COVERAGE](../COVERAGE.md), [data tables](../agents/data-tables.md), [editor data panels](../agents/editor-data-panels.md) |
 | regia table validate | built | [COVERAGE](../COVERAGE.md), [data tables](../agents/data-tables.md), [editor data panels](../agents/editor-data-panels.md) |
-| regia terrain | built | [do27 switch v07](../user-guide/do27-switch-v07.md), [terrain sources](../user-guide/terrain-sources.md), [viscells](../agents/viscells.md) |
+| regia terrain | built | [terrain sources](../user-guide/terrain-sources.md), [viscells](../agents/viscells.md) |
 | regia terrain check-layers | built | [COVERAGE](../COVERAGE.md), [covered overview](../agents/covered-overview.md), [terrain mesh layers formats](../agents/terrain-mesh-layers-formats.md) |
 | regia terrain cook | built | [COVERAGE](../COVERAGE.md), [covered overview](../agents/covered-overview.md), [terrain mesh layers formats](../agents/terrain-mesh-layers-formats.md) |
 | regia terrain overview-bake | built | [COVERAGE](../COVERAGE.md), [covered overview](../agents/covered-overview.md), [terrain mesh layers formats](../agents/terrain-mesh-layers-formats.md) |

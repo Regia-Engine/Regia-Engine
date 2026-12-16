@@ -798,6 +798,62 @@ Rust: `seq_tracks::{bind_dropped, check_drop, DroppedItem, unique_binding_name}`
 `seq_timeline::filter::{selected_tracks, track_passes, visible_tracks_in}` and
 `seq_timeline::waveform::{WavePeaks, WaveCache, section_columns}`.
 
+## Effect tracks and shot thumbnails (ADR-14895)
+
+**Effect tracks (SEQ-07).** `TrackKind::Effect` (`kind: "effect"` in `editor.seq_track_edit`, and
+`"effect"` in `editor.seq_track_filter`) authors `.seq.ron` v7 `Channel::Effect` tracks. Each section
+is an active window `[start, end)` driving a `.vfx.ron` particle system deterministically at fixed
+steps (`1 / fps`, never the wall clock) through `SequenceEffects`. Overlapping sections on the same
+effect track are refused (`seq_section_overlap`). A section's random seed defaults to a deterministic
+hash of its track name and tree path (`seed: 0`), so duplicating a section yields a distinct seed;
+`editor.seq_section_edit { op: "effect_seed", index, seed }` pins an explicit non-zero seed, and
+`op: "effect_param"` sets or clears per-section scalar (`value`) or RGBA color (`color`) overrides.
+Any keyed sequence track targeting the effect binding's `vfx.param.<name>` or `param.<name>` is
+sampled at each fixed step's sequence time.
+
+Jumping (scrub, seek, reverse play, loop wrap, or parameter change) resets the effect to step 0 and
+re-simulates with the same fixed step, so jumping to `t` from any prior playhead position produces
+the same `live_particles`, `state_hash` and rendered frame as continuous forward play to `t`.
+Interactive jumps cap re-simulation at 600 steps (`MAX_RESIM_STEPS`) and mark `capped: true` (shown
+with a warning-token `Cap` badge on the timeline bar) while simulating the trailing 600 steps so
+repeated jumps to the same `t` stay identical. External-clock render-out (`ClockSource::External` or
+`uncapped: true`) is never capped. Outside sections, `stop_mode: "clear"` (default) clears the effect
+immediately and `"stop_spawning"` lets live particles finish their lifetimes.
+
+**Shot thumbnails (SEQ-08).** Shot sections on the timeline cut row can display rendered camera
+thumbnails (with `Shot::active_take` applied) refreshed on demand — never automatically while
+editing. Display settings live in `EditorPreferences`, never in `.seq.ron` or `.shots.ron`:
+`seq.shot_thumbs` (boolean, default `true`; off shrinks the cut row to compact height) and
+`seq.shot_thumb_size` (`"small"`, `"medium"`, `"large"`, default `"medium"`). Thumbnails are cached
+atomically in `<project>/.regia/derived/shot-thumbs/<hash>_f<frame>_<w>x<h>.png` keyed by the shot's
+content hash (the shot plus sequence keys affecting its time span) and local frame. Editing a key
+inside one shot marks only that shot `stale` (drawn with the warning theme token) until refreshed. A
+shot whose camera path is missing or invalid is skipped and left `stale` (`camera_missing: true`).
+Refreshing thumbnails never modifies `.seq.ron` or `.shots.ron` and pushes no undo entry.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `editor.seq_effect_state` | `player?`, `track?` (name or index), `section?`, `time?` (seconds, default playhead), `uncapped?` (bool), `stop_mode?` (`clear` \| `stop_spawning`) | `{ player, time, fps, uncapped, stop_mode, effects: [{ path, track, section, target, effect, active, sim_time, age, step, seed, live_particles, capped, cap_steps, state_hash, resims, stop_mode, error }] }` |
+| `editor.seq_shot_thumbs` | `player?`, `op?` (`state` \| `refresh` \| `pin_frame` \| `prefs`), `shot?` (index or name), `all?` (bool), `use_playhead?` (bool), `frame?` (integer or null), `enabled?` (bool), `size?` (`small` \| `medium` \| `large`) | `{ op, enabled, size, row_height, renders, disk_hits, cache_dir, shots: [{ index, name, thumbnail: { status, frame, pinned_frame, hash, image_hash, cached_on_disk, camera_missing, source } }] }` |
+
+`editor.seq_timeline_state` also includes `shot_thumbnails: { enabled, size, row_height }` and a
+per-shot `thumbnail` object on every entry of `cuts.shots`.
+
+Error codes:
+
+| Code | Meaning |
+|---|---|
+| `seq_section_overlap` | An edit would cause two sections on the same effect track to overlap. |
+| `seq_effect_bad_time` | `time` is negative or not finite. |
+| `seq_effect_bad_stop_mode` | `stop_mode` is neither `clear` nor `stop_spawning`. |
+| `seq_effect_bad_track` | No track has that name or index. |
+| `seq_effect_not_effect` | The named track is not an effect track. |
+| `seq_thumb_no_shots` | No shot sequence is loaded on the timeline. |
+| `seq_thumb_bad_shot` | No shot has that index or name. |
+| `seq_thumb_playhead_outside` | `use_playhead: true` was requested while the playhead is outside the shot's span. |
+| `seq_thumb_bad_size` | `size` is not `small`, `medium` or `large`. |
+| `seq_thumb_bad_op` | `op` is not `state`, `refresh`, `pin_frame` or `prefs`. |
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -805,4 +861,6 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 editor.seq_timeline_state {"player": 4294967301}
+editor.seq_effect_state {"track": "sparks", "time": 1.5}
+editor.seq_shot_thumbs {"op": "refresh", "all": true}
 ```

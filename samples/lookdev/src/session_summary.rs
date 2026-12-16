@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Spec 28 `summary.json` for `do27_chase`.
+//! Spec 28 `summary.json` for `partner_chase`.
 //!
 //! The chase is not an app world, so it does not run TelemetryPlugin's 60 s
 //! writer thread. It writes the same [`SessionSummary`] (schema 1) at
@@ -16,7 +16,7 @@ use regia_telemetry::{
 use crate::LookdevError;
 use crate::chase::{DT, percentile};
 
-/// What one `do27_chase` process records.
+/// What one `partner_chase` process records.
 #[derive(Clone, Debug)]
 pub struct RunRecord {
     /// `--scenario`, or `chase`.
@@ -92,7 +92,7 @@ fn dir_has_file(dir: &Path) -> bool {
 pub fn build(record: &RunRecord, partial: bool) -> SessionSummary {
     let content = regia_core::privacy::scrub_home(&record.content).into_owned();
     let host = serde_json::json!({
-        "app": "do27_chase",
+        "app": "partner_chase",
         "scenario": record.scenario,
         "window": record.window,
         "maps": record.maps,
@@ -243,7 +243,7 @@ fn panic_record(scenario: &str) -> RunRecord {
         content: String::new(),
         clean: false,
         panic: true,
-        note: "do27_chase --crash-test".to_owned(),
+        note: "partner_chase --crash-test".to_owned(),
     }
 }
 
@@ -280,7 +280,7 @@ mod tests {
             backend: "Vulkan".to_owned(),
             content: {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp/regia-no-home".into());
-                format!("{home}/ferrite-do27-content")
+                format!("{home}/ferrite-partner-content")
             },
             clean: true,
             panic: false,
@@ -305,7 +305,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(value["schema"], 1);
         assert!(value.get("partial").is_none());
-        assert_eq!(value["host"]["app"], "do27_chase");
+        assert_eq!(value["host"]["app"], "partner_chase");
         assert_eq!(value["host"]["scenario"], "replay");
         assert_eq!(value["exit"]["clean"], true);
         assert_eq!(value["exit"]["panic"], false);

@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 
 use crate::overview::{
-    LETTERBOX_RGB, MISSING_RGB, OverviewMarker, OverviewProgress, OverviewSettings, PlacedMarker,
-    RegisteredOverview, bake_overview_registered, draw_markers,
+    LETTERBOX_RGB, MISSING_RGB, OverviewLayer, OverviewMarker, OverviewProgress, OverviewSettings,
+    PlacedMarker, RegisteredOverview, bake_overview_registered, draw_markers,
 };
 use crate::source::{SourceError, TerrainSource};
 
@@ -86,7 +86,7 @@ fn refuse_overview_over_cap(bytes: &[u8]) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverviewReadError {
     /// `terrain_overview_unknown_field`, `terrain_overview_version`,
-    /// `terrain_overview_digest` or `terrain_overview_limit`.
+    /// `terrain_overview_digest`, `terrain_overview_settings` or `terrain_overview_limit`.
     pub code: &'static str,
     /// What was wrong, including the version when the file is not version 2.
     pub detail: String,
@@ -129,12 +129,13 @@ pub fn overview_file_version(bytes: &[u8]) -> Result<Option<u32>, String> {
 }
 
 /// Reads a descriptor and refuses an unknown top-level key, a version other than
-/// [`OVERVIEW_DESCRIPTOR_VERSION`], or a `descriptor_digest` that is not the digest of the rest.
+/// [`OVERVIEW_DESCRIPTOR_VERSION`], a `descriptor_digest` that is not the digest of the rest,
+/// or malformed `settings` (`layer` or `passable_max_slope_deg`).
 ///
 /// # Errors
 ///
 /// [`OverviewReadError`] with `terrain_overview_unknown_field`, `terrain_overview_version`,
-/// `terrain_overview_digest` or `terrain_overview_limit` (a file over
+/// `terrain_overview_digest`, `terrain_overview_settings` or `terrain_overview_limit` (a file over
 /// [`OVERVIEW_DESCRIPTOR_MAX_BYTES`], refused before it is parsed).
 pub fn read_overview_descriptor(bytes: &[u8]) -> Result<Value, OverviewReadError> {
     if let Err(detail) = refuse_overview_over_cap(bytes) {
@@ -177,6 +178,32 @@ pub fn read_overview_descriptor(bytes: &[u8]) -> Result<Value, OverviewReadError
             code: "terrain_overview_digest",
             detail: "descriptor_digest does not match the rest of the descriptor".into(),
         });
+    }
+    if let Some(settings) = object.get("settings") {
+        let Some(settings_obj) = settings.as_object() else {
+            return Err(OverviewReadError {
+                code: "terrain_overview_settings",
+                detail: "`settings` must be a JSON object".into(),
+            });
+        };
+        if let Some(layer) = settings_obj.get("layer")
+            && layer.as_str().and_then(OverviewLayer::parse).is_none()
+        {
+            return Err(OverviewReadError {
+                code: "terrain_overview_settings",
+                detail: format!("`settings.layer` must be \"shaded\" or \"slope\", not {layer}"),
+            });
+        }
+        if let Some(max) = settings_obj.get("passable_max_slope_deg")
+            && !max.as_f64().is_some_and(|v| v > 0.0 && v < 90.0)
+        {
+            return Err(OverviewReadError {
+                code: "terrain_overview_settings",
+                detail: format!(
+                    "`settings.passable_max_slope_deg` must be a finite number in (0, 90), not {max}"
+                ),
+            });
+        }
     }
     Ok(value)
 }
@@ -361,7 +388,7 @@ pub fn source_content_digest(source: &TerrainSource) -> String {
 /// moves no pixel, is left out).
 #[must_use]
 pub fn settings_json(settings: &OverviewSettings) -> Value {
-    json!({
+    let mut value = json!({
         "size": settings.size,
         "fit": settings.fit.as_str(),
         "relief": settings.relief,
@@ -371,7 +398,18 @@ pub fn settings_json(settings: &OverviewSettings) -> Value {
         "ambient": settings.ambient,
         "contrast": settings.contrast,
         "frame_pixels": settings.frame_pixels,
-    })
+    });
+    // ADR-14179: the layer and the passability hatch are recorded only when they change pixels, so
+    // a shaded bake keeps the descriptor and cache key of earlier releases.
+    if let Some(map) = value.as_object_mut() {
+        if settings.layer != OverviewLayer::Shaded {
+            map.insert("layer".into(), json!(settings.layer.as_str()));
+        }
+        if let Some(max) = settings.passable_max_slope_deg {
+            map.insert("passable_max_slope_deg".into(), json!(max));
+        }
+    }
+    value
 }
 
 fn markers_json(markers: &[OverviewMarker]) -> Value {
@@ -561,6 +599,7 @@ pub fn publish_overview(
     png: &Path,
     mut observer: impl FnMut(OverviewProgress) -> ControlFlow<()>,
 ) -> Result<PublishedOverview, SourceError> {
+    crate::overview::validate_settings(&job.settings)?;
     let key = overview_cache_key(job);
     let desc_path = descriptor_path(png);
     if let Some(descriptor) = cached_overview(png, &key) {

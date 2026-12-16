@@ -7,7 +7,7 @@
 //! 2. `android-lifecycle` (suspend/resume cycles and rotations, PSS leak check);
 //! 3. the presets: for each of Mobile Low / Mobile High, `render.set_profile`, a warm-up, then
 //!    `play.hitch_report` (frame and GPU p50/p99, per-pass GPU times) and `seeing.memory_report`;
-//! 4. optionally the DO27 map (`--do27-chase`, a `do27_chase` binary built for aarch64 and the
+//! 4. optionally the partner map (`--partner-chase`, a `partner_chase` binary built for aarch64 and the
 //!    content folder, pushed to `/data/local/tmp/regia-pass`);
 //! 5. the thermal run: `--thermal-minutes` (20 by default) of continuous rendering at Mobile High
 //!    with a sample every `--sample-secs`: frame p50, GPU p50, thermal status, skin temperature,
@@ -28,7 +28,7 @@
 //!
 //! Everything lands in `--out` (default `target/android-pass/<timestamp>`): `lifecycle.json`,
 //! `presets.jsonl`, `thermal.tsv`, `startup.tsv`, `checks.json`, `budgets.json`, `budgets.tsv`,
-//! `screen-*.png`, `do27-*.txt`, `logcat-regia.txt`, `logcat-all.txt`, `crash-scan.txt` and
+//! `screen-*.png`, `partner-*.txt`, `logcat-regia.txt`, `logcat-all.txt`, `crash-scan.txt` and
 //! `summary.txt`.
 //!
 //! `--crash-test` runs only the native crash record check instead (ADR-328): install, launch with
@@ -87,15 +87,15 @@ pub struct Args {
     /// Suspend with the screen key instead of HOME (a PIN-locked phone needs this).
     #[arg(long)]
     screen_suspend: bool,
-    /// An aarch64 `do27_chase` binary: also runs the DO27 map on the device (needs `--do27-content`).
-    #[arg(long, requires = "do27_content")]
-    do27_chase: Option<PathBuf>,
-    /// DO27's read-only content folder to push (never copied into the repo).
+    /// An aarch64 `partner_chase` binary: also runs the partner map on the device (needs `--partner-content`).
+    #[arg(long, requires = "partner_content")]
+    partner_chase: Option<PathBuf>,
+    /// a partner game's read-only content folder to push (never copied into the repo).
     #[arg(long)]
-    do27_content: Option<PathBuf>,
-    /// Map name the DO27 step loads.
+    partner_content: Option<PathBuf>,
+    /// Map name the partner game step loads.
     #[arg(long, default_value = "bore_twelve")]
-    do27_map: String,
+    partner_map: String,
     /// Run only the native crash record check (ADR-328): crash the app on purpose, relaunch it and
     /// check that the record arrived. Skips every other step.
     #[arg(long)]
@@ -597,7 +597,7 @@ pub fn uninstall_verdict(listed: Option<&str>, package: &str) -> &'static str {
     }
 }
 
-/// Every step after the install (startup, lifecycle, presets, phone checks, DO27, thermal, back
+/// Every step after the install (startup, lifecycle, presets, phone checks, a partner game, thermal, back
 /// button). `Err` aborts the rest; `run` still scans for crashes, writes the summary and
 /// uninstalls.
 fn device_steps(
@@ -692,9 +692,9 @@ fn device_steps(
     step("phone checks");
     ok &= phone_checks(device, &mut client, args, stream, out, summary)?;
 
-    if let (Some(bin), Some(content)) = (&args.do27_chase, &args.do27_content) {
-        step("do27 map");
-        do27(device, bin, content, &args.do27_map, out, summary)?;
+    if let (Some(bin), Some(content)) = (&args.partner_chase, &args.partner_content) {
+        step("partner map");
+        partner(device, bin, content, &args.partner_map, out, summary)?;
         reattach(root, args, device)?;
         client = Client::connect_project(&args.project.canonicalize()?)?;
     }
@@ -948,7 +948,7 @@ fn thermal_run(
     Ok(())
 }
 
-fn do27(
+fn partner(
     device: &Device,
     bin: &Path,
     content: &Path,
@@ -972,8 +972,8 @@ fn do27(
         Ok(())
     };
     device.shell(&format!("mkdir -p {DIR}/content"))?;
-    push(bin, &format!("{DIR}/do27_chase"))?;
-    device.shell(&format!("chmod 755 {DIR}/do27_chase"))?;
+    push(bin, &format!("{DIR}/partner_chase"))?;
+    device.shell(&format!("chmod 755 {DIR}/partner_chase"))?;
     // The chase reads the plate cameras from the content root; the map folder alone is not enough.
     for spec in ["ue_camera_spec.json", "fx_camera_spec.json"] {
         let from = content.join(spec);
@@ -991,15 +991,15 @@ fn do27(
     }
     for tier in ["mobile-low", "mobile-high"] {
         let text = device.shell(&format!(
-            "cd {DIR} && REGIA_DO27_CONTENT={DIR}/content LOOK_R2_TIER={tier} ./do27_chase --map {map} --size 1200x540 --frames 60 2>&1"
+            "cd {DIR} && REGIA_PARTNER_CONTENT={DIR}/content LOOK_R2_TIER={tier} ./partner_chase --map {map} --size 1200x540 --frames 60 2>&1"
         ))?;
-        fs::write(out.join(format!("do27-{map}-{tier}.txt")), &text)?;
+        fs::write(out.join(format!("partner-{map}-{tier}.txt")), &text)?;
         let line = text
             .lines()
             .rev()
             .find(|l| l.contains("p50"))
             .unwrap_or("(no p50 line, see the file)");
-        writeln!(summary, "do27 {map} {tier}: {}", line.trim())?;
+        writeln!(summary, "partner {map} {tier}: {}", line.trim())?;
     }
     device.shell(&format!("rm -rf {DIR}"))?;
     Ok(())

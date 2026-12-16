@@ -453,6 +453,8 @@ pub(crate) fn camera_set_path(world: &mut World, params: &Value) -> Result<Value
                 fade_in: 0.0,
                 fade_out: 0.0,
                 fade_color: [0.0; 3],
+                takes: Vec::new(),
+                active_take: None,
             };
             let sequence = ShotSequence {
                 name,
@@ -1106,9 +1108,11 @@ mod tests {
                 json!({ "fov": [{ "time": 0.0, "value": 30.0 }, { "time": 0.0, "value": 40.0 }] }),
                 "fov keys not increasing",
             ),
+            // v4 (ADR-14432) keeps a scalar key past the shot's end as a control key; a negative key
+            // time is still outside the shot.
             (
-                json!({ "fov": [{ "time": 5.0, "value": 30.0 }] }),
-                "fov key past the shot",
+                json!({ "fov": [{ "time": -1.0, "value": 30.0 }] }),
+                "fov key before the shot",
             ),
             (
                 json!({ "roll": [{ "time": 0.0, "value": 99999.0 }] }),

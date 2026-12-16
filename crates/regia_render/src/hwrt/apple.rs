@@ -311,6 +311,32 @@ pub fn metal_rt_defaults(
         .map(|feature| metal_rt_default(feature, adapter_name, probe, macos, MEASURED_COSTS, render_pixels))
 }
 
+/// Applies [`metal_rt_defaults`] to an Apple default `profile`, setting
+/// [`crate::RenderProfile::sun_shadow_trace`] to [`super::RtShadowRequest::On`] only when
+/// [`MetalRtFeature::SunShadowTrace`] is on by default (`Off` otherwise), and returns the
+/// per-feature verdicts.
+///
+/// Preserves [`crate::RenderSettings::preset`] and [`crate::quality::QualityTier::of_settings`],
+/// both of which mask `sun_shadow_trace`.
+pub fn apply_metal_rt_defaults(
+    profile: &mut crate::RenderProfile,
+    adapter_name: &str,
+    probe: &RayTracingProbe,
+    macos: Option<MacosVersion>,
+    render_pixels: Option<u32>,
+) -> [MetalRtDefault; 2] {
+    let verdicts = metal_rt_defaults(adapter_name, probe, macos, render_pixels);
+    let sun_on = verdicts
+        .iter()
+        .any(|v| v.feature == MetalRtFeature::SunShadowTrace && v.on);
+    profile.sun_shadow_trace = if sun_on {
+        super::RtShadowRequest::On
+    } else {
+        super::RtShadowRequest::Off
+    };
+    verdicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +653,31 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), all.len());
         assert!(all.iter().all(|r| !r.message().is_empty()));
+    }
+
+    #[test]
+    fn apply_metal_rt_defaults_sets_sun_shadow_trace_only_when_on() {
+        let mut on_profile = crate::RenderProfile::from_preset(crate::RenderProfilePreset::DesktopHigh);
+        let verdicts =
+            apply_metal_rt_defaults(&mut on_profile, "Apple M5", &metal(true), v(26, 6), Some(P1080));
+        assert!(verdicts[0].on);
+        assert_eq!(on_profile.sun_shadow_trace, crate::hwrt::RtShadowRequest::On);
+
+        let mut retina_profile = on_profile.clone();
+        let retina_verdicts = apply_metal_rt_defaults(
+            &mut retina_profile,
+            "Apple M5",
+            &metal(true),
+            v(26, 6),
+            Some(2560 * 1664),
+        );
+        assert_eq!(retina_verdicts[0].reason, MetalRtReason::OverBudget);
+        assert_eq!(retina_profile.sun_shadow_trace, crate::hwrt::RtShadowRequest::Off);
+
+        let mut old_os = on_profile.clone();
+        let old_verdicts =
+            apply_metal_rt_defaults(&mut old_os, "Apple M5", &metal(true), v(14, 6), Some(P1080));
+        assert_eq!(old_verdicts[0].reason, MetalRtReason::MacosBelow15);
+        assert_eq!(old_os.sun_shadow_trace, crate::hwrt::RtShadowRequest::Off);
     }
 }

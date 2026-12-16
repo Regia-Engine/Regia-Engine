@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The size-intent check for placed scatter (DO27's `scatter.json`).
+//! The size-intent check for placed scatter (a partner game's `scatter.json`).
 //!
-//! DO27's scatter defines `size_m` as the intent: the longest side of the source mesh × the
+//! A partner game's scatter defines `size_m` as the intent: the longest side of the source mesh × the
 //! instance's uniform scale equals `size_m` before the per-axis jitter (`size_rule`). `scale`
 //! stays the transform, and nothing here changes which field a loader reads. A mesh swap that
-//! leaves stale scales (DO27's tunnel rocks came out ~4 m) shows up as a disagreement; a
+//! leaves stale scales (a partner game's tunnel rocks came out ~4 m) shows up as a disagreement; a
 //! loader calls [`check_size_intent`] per instance (or [`check_size_intents`] for a set) and
 //! gets a `tracing` warning (target `regia_terrain::content`) naming the class and both
 //! values.
@@ -15,7 +15,7 @@ pub const SIZE_INTENT_TOLERANCE: f32 = 0.2;
 /// One instance whose transform does not give its intended size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SizeIntentMismatch {
-    /// Scatter class (DO27's `kind`, or the mesh id).
+    /// Scatter class (a partner game's `kind`, or the mesh id).
     pub class: String,
     /// Longest side of the source mesh × the uniform scale, metres.
     pub transformed_m: f32,
@@ -23,7 +23,7 @@ pub struct SizeIntentMismatch {
     pub intended_m: f32,
 }
 
-/// The uniform part of a jittered `scale` (glTF axes, Y up): DO27 jitters the two horizontal
+/// The uniform part of a jittered `scale` (glTF axes, Y up): a partner game jitters the two horizontal
 /// axes around the uniform scale and flattens Y, so the horizontal geometric mean recovers
 /// the uniform factor.
 #[must_use]
@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn an_instance_that_matches_its_size_passes_and_a_stale_scale_is_named() {
-        // DO27's first bore_twelve chunk: a 0.23 m mesh at horizontal scale ~0.92 → 0.21 m.
+        // A partner game's first bore_twelve chunk: a 0.23 m mesh at horizontal scale ~0.92 → 0.21 m.
         assert_eq!(
             check_size_intent("chunk", 0.23, [0.88262, 0.8141, 0.96566], 0.206),
             None

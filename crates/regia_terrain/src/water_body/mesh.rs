@@ -5,7 +5,8 @@
 //! beyond the banks (`WaterLook::wet_width`), so the wet-bank darkening has pixels to run on; the
 //! other five span the water. Each vertex carries the surface velocity (the centerline speed times
 //! [`lateral_profile`], along the local tangent), the unit vector to the right of the flow, and its
-//! signed distance from the centerline. A plane becomes a level grid with a uniform drift.
+//! signed distance from the centerline. A plane becomes a level grid with a uniform drift. An
+//! outline lake becomes its triangulation, and a mesh body (ADR-14610) its own triangles.
 //!
 //! A plane with a swell (ADR-1620) is not in this mesh: it is drawn on the camera-centered ring
 //! grid ([`build_ring_grid`], [`build_ring_mesh`]), whose vertices hold offsets from the grid's
@@ -92,6 +93,7 @@ pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
                 holes,
                 flow,
             } => push_outline(&mut mesh, next, *level, outline, holes, *flow),
+            WaterShape::Mesh { vertices, indices } => push_surface_mesh(&mut mesh, next, vertices, indices),
         }
         slots.push(Some(next));
         next += 1;
@@ -144,6 +146,26 @@ fn push_outline(
             ripple: [-z, x],
         }));
     mesh.indices.extend(tri.indices.iter().map(|i| base + i));
+}
+
+/// An imported surface mesh (ADR-14610): its own triangles, unchanged, with the per-vertex flow.
+/// Like a plane it has no banks and ripples in world position; the draw is two-sided, so either
+/// winding shows.
+fn push_surface_mesh(mesh: &mut WaterMesh, body: u32, vertices: &[super::WaterMeshVertex], indices: &[u32]) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.extend(vertices.iter().map(|v| {
+        let [x, _, z] = v.position;
+        WaterVertex {
+            position: v.position,
+            body,
+            flow: v.flow,
+            right: [1.0, 0.0],
+            lateral: 0.0,
+            half_width: PLANE_HALF_WIDTH,
+            ripple: [-z, x],
+        }
+    }));
+    mesh.indices.extend(indices.iter().map(|i| base + i));
 }
 
 /// Lateral positions of a ribbon's seven columns, as multiples of the half width; the outer two

@@ -67,6 +67,12 @@ pub struct Game;
 
 impl Plugin for Game {
     fn build(&self, app: &mut App) {
+        // Release and shipping builds quit fast: the window hides at once, saves and the pipeline
+        // cache flush inside a bounded budget, and the process ends without tearing the world down.
+        // Debug builds keep the clean exit, whose ordered teardown tests and leak checks read.
+        if cfg!(not(debug_assertions)) {
+            app.insert_resource(regia::platform::ExitMode::Fast);
+        }
         let config = InputConfig::new()
             .action("Move", ActionKind::Axis2D)
             .action("Look", ActionKind::Axis2D)

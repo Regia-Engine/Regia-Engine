@@ -1419,13 +1419,13 @@ pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
         {
             Some(adapter) => {
                 // wgpu picks DXC when `dxcompiler.dll` and `dxil.dll` are reachable and FXC
-                // otherwise; FXC overflows its stack on the forward shaders (ADR-1583), so the
-                // run puts a DXC it can find on PATH and records which compiler it used.
+                // otherwise; FXC cold shader compilation is much slower than DXC (ADR-14544), so
+                // the run puts a DXC it can find on PATH and records which compiler it used.
                 let dxc = find_dxc_dir();
                 summary["dx12_compiler"] = match &dxc {
                     Some(dir) => json!({ "kind": "dxc", "dir": dir.display().to_string() }),
                     None => {
-                        json!({ "kind": "fxc", "note": "no dxcompiler.dll with dxil.dll on PATH or in the Windows SDK redist folder; FXC overflows its stack on lab_forward (ADR-1583)" })
+                        json!({ "kind": "fxc", "note": "no dxcompiler.dll with dxil.dll on PATH or in the Windows SDK redist folder; DX12 falls back to FXC with slow cold shader compilation (ADR-14544)" })
                     }
                 };
                 let (dx12, dx12_compile) = backend_section(

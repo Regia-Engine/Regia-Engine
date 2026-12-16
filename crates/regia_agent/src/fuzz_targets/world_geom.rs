@@ -75,9 +75,9 @@ fn document_load(text: &str) -> Result<String, String> {
     doc.to_ron().map_err(|e| e.to_string())
 }
 
-/// The layout imported from its own `do27-tunnels/1` export, so the sampled block is present.
+/// The layout imported from its own `partner-tunnels/1` export, so the sampled block is present.
 fn passages_fixture() -> String {
-    PassagesDocument::import_do27_json(&layout().export_json(None))
+    PassagesDocument::import_partner_json(&layout().export_json(None))
         .and_then(|doc| doc.to_ron())
         .unwrap_or_default()
 }

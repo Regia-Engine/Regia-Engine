@@ -112,27 +112,61 @@ fn ensure_glb(path: &Path, url: &str) -> Result<(), String> {
 
 /// Runs `regia cook` for the sample project (a no-op when the cache is fresh).
 ///
-/// From a test binary the build goes to its own target dir ([`cook_target_dir`]): a
-/// `cargo run -p regia_cli` into the `cargo test` run's own target dir resolves features for
-/// `regia_cli` alone and rebuilds crates the run already built. `regia_web` (a `cdylib` path
-/// crate, whose `libregia_web.rlib` cargo names without a hash) is then overwritten under the
-/// running `cargo test`, and every doctest it compiles afterwards fails with E0460/E0463
-/// (ADR-7484, the M5 run).
+/// Reuses an already-built `regia` executable (`REGIA_CLI`, or `<target>/<profile>/regia` beside
+/// this binary) when present so test runs do not pay a cold `regia_cli` build. When no prebuilt
+/// binary exists, falls back to `cargo run -q -p regia_cli` in its own target dir
+/// ([`cook_target_dir`]): building into the `cargo test` run's own target dir resolves features
+/// for `regia_cli` alone and overwrites `libregia_web.rlib` (ADR-7484).
 fn cook(project: &Path) -> Result<(), String> {
-    let mut command = std::process::Command::new("cargo");
-    command.args(["run", "-q", "-p", "regia_cli"]);
-    if let Some(target) = std::env::current_exe().ok().and_then(|exe| cook_target_dir(&exe)) {
-        command.arg("--target-dir").arg(target);
-    }
-    let status = command
-        .args(["--", "cook", "--project"])
-        .arg(project)
-        .status()
-        .map_err(|e| format!("cook subprocess: {e}"))?;
+    let exe = std::env::current_exe().ok();
+    let env_cli = std::env::var_os("REGIA_CLI");
+    let mut command = cook_command(project, exe.as_deref(), env_cli.as_deref());
+    let status = command.status().map_err(|e| format!("cook subprocess: {e}"))?;
     if !status.success() {
         return Err(format!("regia cook exited {status}"));
     }
     Ok(())
+}
+
+/// Builds the cook subprocess command for `project`: runs [`prebuilt_regia_cli`] directly when
+/// available, otherwise falls back to `cargo run -q -p regia_cli` in [`cook_target_dir`].
+fn cook_command(
+    project: &Path,
+    exe: Option<&Path>,
+    env_override: Option<&std::ffi::OsStr>,
+) -> std::process::Command {
+    if let Some(cli) = prebuilt_regia_cli(exe, env_override) {
+        let mut command = std::process::Command::new(cli);
+        command.args(["cook", "--project"]).arg(project);
+        return command;
+    }
+    let mut command = std::process::Command::new("cargo");
+    command.args(["run", "-q", "-p", "regia_cli"]);
+    if let Some(target) = exe.and_then(cook_target_dir) {
+        command.arg("--target-dir").arg(target);
+    }
+    command.args(["--", "cook", "--project"]).arg(project);
+    command
+}
+
+/// Locates an already-built `regia` executable: `REGIA_CLI` when it names an existing file, else
+/// `<target>/<profile>/regia` beside `exe` (handling `deps/` and `examples/` test layouts).
+fn prebuilt_regia_cli(exe: Option<&Path>, env_override: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(override_path) = env_override.filter(|p| !p.is_empty()).map(PathBuf::from)
+        && override_path.is_file()
+    {
+        return Some(override_path);
+    }
+    let mut dir = exe?.parent()?.to_path_buf();
+    if dir
+        .file_name()
+        .is_some_and(|name| name == "deps" || name == "examples")
+        && !dir.pop()
+    {
+        return None;
+    }
+    let candidate = dir.join(format!("regia{}", std::env::consts::EXE_SUFFIX));
+    candidate.is_file().then_some(candidate)
 }
 
 /// The target dir for the cook's `regia_cli` build when `exe` is a cargo test binary
@@ -249,6 +283,52 @@ mod tests {
             exe.display(),
             target.display()
         );
+    }
+
+    /// When a prebuilt `regia` executable sits beside the test binary's `deps/` dir (or is named
+    /// by `REGIA_CLI`), `cook_command` invokes it directly instead of cold-building `regia_cli`.
+    #[test]
+    fn prebuilt_regia_cli_is_reused_when_present() {
+        let dir = regia_test_utils::unique_temp_dir("third-person-prebuilt-cli");
+        let profile_dir = dir.join("debug");
+        let deps_dir = profile_dir.join("deps");
+        std::fs::create_dir_all(&deps_dir).expect("deps dir");
+        let fake_test = deps_dir.join("third_person-1234");
+        let fake_cli = profile_dir.join(format!("regia{}", std::env::consts::EXE_SUFFIX));
+
+        // Without a prebuilt CLI, falls back to cargo in third-person-cook.
+        assert_eq!(super::prebuilt_regia_cli(Some(&fake_test), None), None);
+        let fallback = super::cook_command(Path::new("/proj"), Some(&fake_test), None);
+        assert_eq!(fallback.get_program(), "cargo");
+        let fallback_args: Vec<_> = fallback.get_args().collect();
+        assert!(fallback_args.contains(&std::ffi::OsStr::new("--target-dir")));
+
+        // With `<target>/<profile>/regia` present, runs it directly without cargo.
+        std::fs::write(&fake_cli, b"cli").expect("fake cli");
+        assert_eq!(
+            super::prebuilt_regia_cli(Some(&fake_test), None).as_deref(),
+            Some(fake_cli.as_path())
+        );
+        let direct = super::cook_command(Path::new("/proj"), Some(&fake_test), None);
+        assert_eq!(direct.get_program(), fake_cli.as_os_str());
+        let direct_args: Vec<_> = direct.get_args().collect();
+        assert_eq!(
+            direct_args,
+            [
+                std::ffi::OsStr::new("cook"),
+                std::ffi::OsStr::new("--project"),
+                std::ffi::OsStr::new("/proj"),
+            ]
+        );
+
+        // `REGIA_CLI` overrides the sibling lookup when it names an existing file.
+        let override_cli = dir.join("custom-regia");
+        std::fs::write(&override_cli, b"override").expect("override cli");
+        assert_eq!(
+            super::prebuilt_regia_cli(Some(&fake_test), Some(override_cli.as_os_str())).as_deref(),
+            Some(override_cli.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

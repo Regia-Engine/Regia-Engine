@@ -74,7 +74,7 @@ state.
 |---|---|
 | `start` | `translate`, `rotate`, or `scale`. Needs a selection. Cannot be combined with the other parameters. |
 | `constraints` | Up to 32 successive `{ axis, plane? }` chords, as the X, Y and Z keys (Shift+X, Shift+Y and Shift+Z for a plane). Repeating a chord toggles World and Local. |
-| `amount` | The typed amount, a number or a numeric string: meters, degrees, or a scale factor. An empty string clears it. Without a constraint a typed rotation turns about the view axis and a typed scale is uniform. |
+| `amount` | The typed amount, a number or a numeric string: meters, degrees, or a scale factor. An empty string clears it. Without a constraint a typed rotation turns about the view axis and a typed scale is uniform. The string may also be a typed entry from the grammar below. |
 | `confirm` | Commit the preview as one undo step (Enter or a left click). |
 | `cancel` | Restore the starting poses (Esc or a right click). |
 
@@ -84,20 +84,49 @@ state.
 ```
 
 The result has `pending` (the queued tool or `null`), `live` (the running tool or `null`),
-`constraint` (`{ axis, plane, space }` or `null`), `typed` (the amount as typed), `committed`, and
-`canceled`. A confirmed change adds one undo entry; a cancel and an unchanged pose leave the history
-as it was. The tool, the pane and the camera are view state and never enter the history.
+`constraint` (`{ axis, plane, space }` or `null`), `typed` (the amount as typed), `field` (the
+0-based active field index of a multi-field entry, cycled by Tab), `committed`, and `canceled`. A
+confirmed change adds one undo entry; a cancel and an unchanged pose leave the history as it was.
+The tool, the pane and the camera are view state and never enter the history.
 
 | Error | Meaning |
 |---|---|
 | `modal_transform_not_live` | No keyboard transform is running. Call with `start`, let the viewport draw a frame, then step. |
 | `modal_transform_no_selection` | `start` with nothing selected. |
-| `invalid_params` | An unknown tool, a malformed chord, a non-numeric amount, or `confirm` with `cancel`. |
+| `typed_too_long` | `amount` exceeds the 32-byte typed-entry limit. |
+| `typed_syntax` | `amount` does not match the typed-entry grammar, or a scale factor is not positive. |
+| `typed_unit_mismatch` | A unit or entry form does not match the active tool (for example an angle unit or `<angle` during a move, a length unit or coordinates during a rotate, or any unit/coordinate form during a scale). |
+| `typed_not_finite` | A number or its unit-converted value overflows `f32`. |
+| `invalid_params` | An unknown tool, a malformed chord, a wrong parameter type, `start` combined with step parameters, or `confirm` with `cancel`. |
+
+### Typed entry grammar
+
+The `amount` the keys or `editor.modal_transform` type is one of five forms, parsed by
+`regia_editor::viewport::typed_entry`. Only a translate drag takes coordinate forms; a rotate takes an
+amount or an angle, and a scale takes a bare positive factor.
+
+| Form | Example | Meaning |
+|---|---|---|
+| Plain number | `2`, `90`, `3cm` | Distance along the drag or constraint axis (meters), an angle (degrees), or a scale factor. A trailing `mm cm m km in ft yd mi` converts a length; `deg` or `°` marks an angle. |
+| Absolute | `1,2,3` | Place at `x,y,z` meters (a missing `z` is zero). |
+| Relative | `@1,2,3` | Move by `dx,dy,dz` meters from the drag's start. |
+| Angle only | `<45` | Turn by `angle` degrees. |
+| Polar | `5@45` | Move `distance` meters at `angle` degrees in the view plane (angle zero to the right, positive upward). |
+
+**Tab** (and **Shift+Tab**) cycles the active field of a multi-field entry. **Enter** commits one
+undo step and **Escape** restores the starting pose. Snap and axis constraints still apply: the
+constraint's axis mask picks which components of an absolute, relative, or polar entry change. A
+failed or partial entry keeps the last valid preview.
+
+```json
+{ "method": "editor.modal_transform", "params": { "start": "translate" } }
+{ "method": "editor.modal_transform", "params": { "amount": "1,2,3", "confirm": true } }
+```
 
 Two related controls share the viewport's transform keys:
 
 - `editor.set_tool { cycle: true }` steps the tool through translate, rotate, and scale, as Space
-  does (the select tool steps to translate).
+  does (the select and combined tools step to translate).
 - `editor.set_viewport { pane, gizmo_hidden }` hides the transform gizmo in one pane, as the
   `gizmo.toggle_pane` command does for the active pane. The pane then shows a "Gizmo hidden" badge;
   `editor.viewport_badges { pane, show_gizmo: true }` is that badge's click, and its result reports

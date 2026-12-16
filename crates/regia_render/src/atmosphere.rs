@@ -368,7 +368,7 @@ impl AtmosphereParameters {
     ///
     /// At τ = 0.3 the afternoon sun carries about three quarters of the light on flat
     /// ground (shadow ≈ 0.25 of sunlit), so sunlit rock and shadow separate the way the
-    /// DO27 reference plates do. The earlier τ = 0.8 is dusty-season air: the direct
+    /// partner game reference plates do. The earlier τ = 0.8 is dusty-season air: the direct
     /// sun fell to 1.6 klx at 11° elevation and dusk was lit almost only by the sky.
     #[must_use]
     pub fn mars() -> Self {
@@ -1279,7 +1279,7 @@ fn march_segment_split(
     let mut t_end = t_top.max(0.0);
     // The sky ends where a ray meets the planet. Aerial perspective does not: it is the air
     // in front of a surface `max_km` away, and real terrain stands above and below the
-    // ideal sphere (DO27's canyons put the eye 2 m over a sphere the mesas rise from). Cut
+    // ideal sphere (a partner game's canyons put the eye 2 m over a sphere the mesas rise from). Cut
     // at the sphere, every ray a degree below the horizon stopped ~100 m out while the
     // rays above it ran the full distance, so the haze stepped at the horizon line across
     // every distant wall (look-r2 round 10). Past the sphere the march keeps the ground
@@ -1479,7 +1479,7 @@ fn ray_meets_planet(p: &AtmosphereParameters, r: f32, mu: f32, min_t: f32) -> bo
 
 /// Lowest camera the tables are built for (metres above the planet's surface).
 ///
-/// A camera exactly on the surface (any eye at or below `y = 0`, e.g. DO27's maps, whose
+/// A camera exactly on the surface (any eye at or below `y = 0`, e.g. A partner game's maps, whose
 /// ground sits below zero) made every downward ray graze the sphere at `t = 0`, which
 /// [`ray_sphere`] does not count, so the march ran the planet's whole chord at surface
 /// density: the sky-view table below the horizon came out 5–10× brighter than the sky,
@@ -2071,7 +2071,7 @@ mod tests {
 
     #[test]
     fn a_camera_on_or_below_the_surface_sees_dark_ground_below_the_horizon() {
-        // DO27's maps put the eye below y = 0 (camera height 0). Downward rays used to march
+        // A partner game's maps put the eye below y = 0 (camera height 0). Downward rays used to march
         // the planet's whole chord at surface density: 12 000–23 000 cd/m² below the horizon
         // on Mars against ~2 700 for the sky, which the mesh IBL bake turned into sky light on
         // every tilted face.
@@ -2237,7 +2237,7 @@ mod tests {
     fn aerial_haze_is_continuous_across_the_horizon() {
         // A wall 8 km out seen 2° below the horizon from a 2 m eye: the ideal sphere is ~57 m
         // away along that ray, and stopping there printed a hard step in the haze at the
-        // horizon line (look-r2 round 10, DO27 switchbacks_mid).
+        // horizon line (look-r2 round 10, a partner game switchbacks_mid).
         let luts = build_atmosphere_luts(sun_position(&TimeOfDay::noon()).direction, 2.0);
         let above = sample_aerial(&luts, normalize([0.0, 0.035, 1.0]), 8_000.0);
         let below = sample_aerial(&luts, normalize([0.0, -0.035, 1.0]), 8_000.0);

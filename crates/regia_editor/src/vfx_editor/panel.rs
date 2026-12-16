@@ -190,6 +190,8 @@ struct Actions {
     save: bool,
     undo: bool,
     redo: bool,
+    /// Placed-input edits, applied after the panel is back in the world.
+    placed: Vec<super::input_ui::PlacedInputOp>,
 }
 
 fn run_actions(world: &mut World, actions: Actions) {
@@ -208,6 +210,9 @@ fn run_actions(world: &mut World, actions: Actions) {
     }
     if actions.save {
         result = result.and_then(|()| save_effect(world).map(|_| ()));
+    }
+    for op in actions.placed {
+        result = result.and_then(|()| super::input_ui::apply_placed(world, op));
     }
     if actions.undo {
         undo(world);
@@ -253,6 +258,11 @@ fn draw_doc(
         }
     });
     ui.separator();
+    // egui runs this panel again when a pass is discarded, and the second pass sees the same
+    // click. The first pass applies the edit (the key event is on that pass). The stamp is in
+    // egui temp data, so the following pass of this frame does not apply it again.
+    let accept_inputs = crate::canvas_keys::first_in_this_frame(ui, egui::Id::new("vfx-editor-input-edits"));
+    super::input_ui::preview_strip(ui, panel, accept_inputs);
     let mut measured_doc = doc.clone();
     measured_doc.state.def = preview_definition(panel, def);
     measure_costs(panel, &measured_doc);
@@ -267,6 +277,7 @@ fn draw_doc(
         emitter_list(left, panel, def, actions);
         left.separator();
         module_stack(left, panel, &doc, actions);
+        super::input_ui::inspector(left, panel, &mut actions.placed, def, accept_inputs);
         preview_ui(right, panel, &preview_doc, device, actions);
         right.separator();
         cost_table(right, panel, &preview_doc);
@@ -876,7 +887,7 @@ fn preview_ui(
         ));
         return;
     };
-    let want = (doc.revision, panel.ui.seed, steps_for(panel.ui.time));
+    let want = (cache_revision(doc), panel.ui.seed, steps_for(panel.ui.time));
     if panel.ui.texture.as_ref().is_none_or(|(have, _)| *have != want) {
         let request = PreviewRequest {
             revision: doc.revision,
@@ -942,7 +953,7 @@ fn measure_costs(panel: &mut VfxEditorPanel, doc: &super::VfxDoc) {
     // Re-measured per half second of preview time, not every played frame (the CPU reference
     // simulation runs from zero each time).
     let bucket = steps_for(panel.ui.time) / 30;
-    let key = (doc.revision, panel.ui.seed, bucket);
+    let key = (cache_revision(doc), panel.ui.seed, bucket);
     if panel.ui.costs.as_ref().is_none_or(|(have, _)| *have != key) {
         let gpu_ms = panel
             .preview
@@ -996,12 +1007,19 @@ fn cost_table(ui: &mut egui::Ui, panel: &mut VfxEditorPanel, doc: &super::VfxDoc
         });
 }
 
-/// The definition simulated by the preview. Isolation never changes the document.
+/// Document revision mixed with the driven effect, so a runtime or placed value refreshes
+/// caches that otherwise key only on the asset revision.
+fn cache_revision(doc: &super::VfxDoc) -> u64 {
+    doc.revision ^ super::preview::effect_stamp(&doc.state.def)
+}
+
+/// The definition simulated by the preview. Input overrides are applied first; isolation never
+/// changes the document.
 pub(crate) fn preview_definition(
     panel: &VfxEditorPanel,
     def: &regia_vfx::format::VfxSystemDef,
 ) -> regia_vfx::format::VfxSystemDef {
-    let mut out = def.clone();
+    let mut out = panel.inputs.apply_to_def(def);
     let any_solo = def
         .emitters
         .iter()
@@ -1184,7 +1202,7 @@ pub(crate) fn gpu_bounds_json(def: &regia_vfx::format::VfxSystemDef, bounds: &[O
 }
 
 fn cached_bounds<'a>(panel: &'a mut VfxEditorPanel, doc: &super::VfxDoc) -> &'a [Option<Aabb>] {
-    let key = (doc.revision, panel.ui.seed, steps_for(panel.ui.time));
+    let key = (cache_revision(doc), panel.ui.seed, steps_for(panel.ui.time));
     if panel.ui.bounds.as_ref().is_none_or(|(k, _)| *k != key) {
         panel.ui.bounds = Some((key, computed_bounds(&doc.state.def, panel.ui.seed, panel.ui.time)));
     }
@@ -1512,7 +1530,7 @@ fn read_gpu_bounds(panel: &mut VfxEditorPanel, doc: &super::VfxDoc) {
     let Some(session) = panel.preview.as_mut() else {
         return;
     };
-    let key = (doc.revision, panel.ui.seed, session.steps() / 30);
+    let key = (cache_revision(doc), panel.ui.seed, session.steps() / 30);
     if panel.ui.gpu_bounds.as_ref().is_some_and(|(k, _)| *k == key) {
         return;
     }

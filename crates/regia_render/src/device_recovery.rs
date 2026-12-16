@@ -404,6 +404,9 @@ fn recreate(world: &mut World) -> Result<u64, String> {
         // A windowless app (a headless host, a test), or windows that gave no surface.
         let device = crate::RenderDevice::headless().map_err(|e| e.to_string())?;
         crate::gpu_health::install_device_hooks(&device.device);
+        world
+            .get_resource_or_init::<crate::RenderNotices>()
+            .set_active(device.notices().to_vec());
         world.insert_resource(device);
     }
     if crate::gpu_health::device_lost() {
@@ -536,6 +539,38 @@ mod tests {
         app.world_mut().insert_resource(Marker(0));
         let hooks = app.world().resource::<DeviceRecoveryHooks>();
         assert_eq!(hooks.blocking(app.world()), ["test.lazy"]);
+    }
+
+    #[test]
+    fn headless_recovery_refreshes_render_notices_from_new_device() {
+        let device = match crate::RenderDevice::headless() {
+            Ok(d) => d,
+            Err(err) => panic!("no GPU: {err}"),
+        };
+        let mut world = World::new();
+        world.insert_resource(device.clone());
+        world.insert_resource(DeviceRecovery { max_attempts: 1 });
+        world.insert_resource(crate::RenderNotices::from_selection(
+            wgpu::Backend::Dx12,
+            Some(crate::backend_policy::Dx12ShaderCompiler::Fxc),
+            true,
+            false,
+        ));
+        world.init_resource::<crate::surface::WindowSurfaces>();
+        world.init_resource::<Messages<DeviceEvent>>();
+        device.device.destroy();
+        let _ = device.wait_idle();
+        drop(device);
+        assert!(try_recover(&mut world), "recovery must recreate headless device");
+        world
+            .resource::<crate::RenderDevice>()
+            .device
+            .set_device_lost_callback(|_, _| {});
+        assert_eq!(
+            world.resource::<crate::RenderNotices>().active(),
+            world.resource::<crate::RenderDevice>().notices(),
+            "RenderNotices must be refreshed to the recovered device's notices"
+        );
     }
 
     #[test]

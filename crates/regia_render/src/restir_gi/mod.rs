@@ -256,6 +256,29 @@ pub const fn restir_gi_fallback(s: RestirGiSupport) -> Option<RestirGiFallback> 
     None
 }
 
+/// How the ReSTIR GI hit shader derives a hit surface's base color (`render.restir_gi`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HitMaterialSource {
+    /// The hit samples the material's albedo texture at the recovered hit UV (the bindless path).
+    TextureSampled,
+    /// Bindless textures are off, so the hit reads the per-material average albedo computed once
+    /// at material upload from the base-color factor and the albedo texture's linear mean.
+    #[default]
+    AverageAlbedo,
+}
+
+impl HitMaterialSource {
+    /// Stable lowercase protocol name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TextureSampled => "texture_sampled",
+            Self::AverageAlbedo => "average_albedo",
+        }
+    }
+}
+
 /// Last main-view state reported by `FrameRenderer::restir_gi_report`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RestirGiReport {
@@ -281,6 +304,8 @@ pub struct RestirGiReport {
     pub work: Option<RestirGiWork>,
     /// Sum of all completed work readbacks.
     pub total_work: RestirGiWork,
+    /// How the hit surface's base color is derived this frame.
+    pub hit_material: HitMaterialSource,
     /// Last preparation error, if any.
     pub last_error: Option<String>,
 }
@@ -299,6 +324,7 @@ impl Default for RestirGiReport {
             history_valid: false,
             work: None,
             total_work: RestirGiWork::default(),
+            hit_material: HitMaterialSource::AverageAlbedo,
             last_error: None,
         }
     }

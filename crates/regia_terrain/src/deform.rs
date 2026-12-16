@@ -6,7 +6,7 @@
 //! dirty-rect re-upload rather than a full one. Scorch marks are kept as albedo-darkening
 //! data consumed by the terrain shader (and later the decal system, M14).
 //!
-//! In a sim-bridged game (DO27) the shell replays the simulation's crater/scorch events into
+//! In a sim-bridged game (a partner game) the shell replays the simulation's crater/scorch events into
 //! these hooks on both the render side and its own sampler, keeping the two in lock-step; the
 //! engine never writes back into the simulation.
 

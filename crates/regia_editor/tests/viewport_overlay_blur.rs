@@ -86,7 +86,7 @@ fn overlay_blur_is_off_by_default_and_blurs_the_chips_when_on() {
         .entity_mut(cube)
         .insert(MeshSource::new(MeshSource::BUILTIN_CUBE, ""));
     let mut layout = regia_editor::views::ViewportLayout::default();
-    layout.show.stats = true;
+    layout.display_mut(0).show.stats = true;
     app.world_mut().insert_resource(layout);
     app.update();
 

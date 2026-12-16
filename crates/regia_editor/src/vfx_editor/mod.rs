@@ -2,7 +2,8 @@
 //! The VFX editor (`docs/specs/26-terrain-vfx-highend.md` § 3, ADR-3171): a `.vfx.ron` effect's
 //! module stack per emitter, the curve and gradient editors, a live preview through
 //! `regia_vfx`'s offscreen harness and per-emitter cost rows. Agent surface: `editor.vfx_open`,
-//! `editor.vfx_state`, `editor.vfx_edit`, `editor.vfx_preview` (`book/agents/vfx.md`).
+//! `editor.vfx_state`, `editor.vfx_edit`, `editor.vfx_preview`, `editor.vfx_inputs`,
+//! `editor.vfx_input_set`, `editor.vfx_input_clear` (`book/agents/vfx.md`).
 //!
 //! The document is edited through `regia_vfx`'s own types (`VfxSystemDef` and the module structs),
 //! checked after every change by the format's validator (`VfxSystemDef::validate`) and written with
@@ -18,11 +19,15 @@ pub mod agent;
 pub(crate) mod autosave;
 pub mod curves;
 pub mod debug;
+pub mod input_agent;
+mod input_ui;
 mod mesh_drop;
 pub mod modules;
 pub mod panel;
 pub mod preview;
 pub mod sim;
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use regia_ecs::prelude::*;
 use regia_vfx::format::{
@@ -74,6 +79,12 @@ pub const ERROR_CODES: &[&str] = &[
     "vfx_editor_clipboard_empty",
     "vfx_editor_shape_handles_not_shown",
     "vfx_editor_shape_handle_unknown",
+    "vfx_editor_unknown_input",
+    "vfx_editor_kind_mismatch",
+    "vfx_editor_non_finite",
+    "vfx_editor_bad_name",
+    "vfx_editor_bad_target",
+    "vfx_editor_bad_layer",
 ];
 
 pub(crate) fn err(code: &str, message: impl Into<String>) -> PanelError {
@@ -174,10 +185,18 @@ impl VfxDoc {
     }
 }
 
+/// Process-unique session id for opened effects so reopening the same path starts a fresh session.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+fn next_session() -> u64 {
+    NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The VFX editor's state (a resource of the edit world).
 #[derive(Resource, Debug, Default)]
 pub struct VfxEditorPanel {
     doc: Option<VfxDoc>,
+    session: u64,
     next_revision: u64,
     /// The preview session (GPU), rebuilt when the effect changes.
     pub(crate) preview: Option<preview::PreviewSession>,
@@ -187,6 +206,9 @@ pub struct VfxEditorPanel {
     /// The copied module: kept when another effect opens, so a module pastes across effects.
     clipboard: Option<ModuleClip>,
     meshes: std::collections::BTreeMap<String, regia_vfx::mesh_shape::VfxMesh>,
+    /// Runtime, placed and orphan layers of the open effect. Placed values are saved on the
+    /// level (`LevelEffectInputs`), not in `.vfx.ron`. Runtime values are not saved.
+    inputs: regia_vfx::inputs::EffectInputState,
 }
 
 impl VfxEditorPanel {
@@ -243,6 +265,34 @@ pub enum VfxChange {
     /// Writes a copied module into emitter `emitter`, replacing that module's values (see
     /// [`paste_into`]).
     PasteModule(usize, ModuleClip),
+    /// Declares `name` from the literal of `field` on `emitter` and binds it.
+    PromoteInput {
+        /// Emitter name. Empty binds every emitter and reads the first.
+        emitter: String,
+        /// Bindable field path, such as `spawn.rate`.
+        field: String,
+        /// Input name.
+        name: String,
+    },
+    /// Renames an input and every binding that names it.
+    RenameInput {
+        /// Current name.
+        from: String,
+        /// New name.
+        to: String,
+    },
+    /// Removes an input and writes its default back onto each bound field.
+    DeleteInput {
+        /// Input name.
+        name: String,
+    },
+    /// Replaces the asset default of an input. A float is clamped to the saved range.
+    SetInputDefault {
+        /// Input name.
+        name: String,
+        /// The new default. The kind must match.
+        value: regia_vfx::format::VfxParamValue,
+    },
 }
 
 /// A copied module's values.
@@ -370,6 +420,7 @@ impl VfxChange {
             Self::Budget(_) => Some("budget".into()),
             // A drag of one box field is one undo step; setting or clearing the box is its own.
             Self::FixedBounds(Some(_)) => Some("fixed_bounds".into()),
+            Self::SetInputDefault { name, .. } => Some(format!("input-default:{name}")),
             _ => None,
         }
     }
@@ -392,6 +443,10 @@ impl VfxChange {
             Self::FixedBounds(None) => "clear fixed bounds",
             Self::DuplicateEmitter(_) => "duplicate emitter",
             Self::PasteModule(..) => "paste module",
+            Self::PromoteInput { .. } => "promote input",
+            Self::RenameInput { .. } => "rename input",
+            Self::DeleteInput { .. } => "delete input",
+            Self::SetInputDefault { .. } => "input default",
         }
     }
 }
@@ -736,13 +791,30 @@ pub fn apply_change(state: &mut DocState, change: &VfxChange) -> Result<(), Pane
             }
             paste_into(&mut state.def.emitters[*i], &clip.values);
         }
+        VfxChange::PromoteInput { emitter, field, name } => {
+            regia_vfx::inputs::promote_field(&mut state.def, emitter, field, name).map_err(input_err)?;
+        }
+        VfxChange::RenameInput { from, to } => {
+            regia_vfx::inputs::rename_input(&mut state.def, from, to).map_err(input_err)?;
+        }
+        VfxChange::DeleteInput { name } => {
+            regia_vfx::inputs::delete_input(&mut state.def, name).map_err(input_err)?;
+        }
+        VfxChange::SetInputDefault { name, value } => {
+            regia_vfx::inputs::set_default(&mut state.def, name, value.clone()).map_err(input_err)?;
+        }
     }
     state.def.validate().map_err(|e| err("invalid", e.to_string()))
 }
 
+fn input_err(error: regia_vfx::inputs::InputError) -> PanelError {
+    err(error.code(), error.message())
+}
+
 /// One reversible change (one undo step) to the effect at `path`. Undo and redo leave the open
-/// document alone when another effect has been opened since.
+/// document alone when another effect session has been opened since.
 pub struct VfxEdit {
+    session: u64,
     path: String,
     before: DocState,
     after: DocState,
@@ -751,36 +823,49 @@ pub struct VfxEdit {
 }
 
 impl VfxEdit {
-    fn set(world: &mut World, path: &str, state: &DocState) {
-        let Some(mut panel) = world.get_resource_mut::<VfxEditorPanel>() else {
-            return;
+    fn set(world: &mut World, session: u64, path: &str, state: &DocState) {
+        let saved = {
+            let Some(mut panel) = world.get_resource_mut::<VfxEditorPanel>() else {
+                return;
+            };
+            if panel.session != session || panel.doc.as_ref().is_none_or(|doc| doc.path != path) {
+                // The step belongs to an effect session that is no longer open: nothing to change.
+                return;
+            }
+            let revision = panel.bump();
+            let def = state.def.clone();
+            if let Some(doc) = panel.doc.as_mut() {
+                doc.state = state.clone();
+                doc.revision = revision;
+            }
+            // A rename moves override keys before they are classified against the new defaults.
+            panel.inputs.reload_asset(&def);
+            regia_vfx::inputs::saved_overrides(&panel.inputs)
         };
-        if panel.doc.as_ref().is_none_or(|doc| doc.path != path) {
-            // The step belongs to an effect that is no longer open: nothing to change.
-            return;
-        }
-        let revision = panel.bump();
-        if let Some(doc) = panel.doc.as_mut() {
-            doc.state = state.clone();
-            doc.revision = revision;
-        }
+        world
+            .get_resource_or_insert_with(regia_scene::effect_inputs::LevelEffectInputs::default)
+            .upsert_editor_copy(path, saved);
     }
 }
 
 impl EditorCommand for VfxEdit {
     fn apply(&mut self, world: &mut World) {
-        Self::set(world, &self.path, &self.after);
+        Self::set(world, self.session, &self.path, &self.after);
     }
 
     fn revert(&mut self, world: &mut World) {
-        Self::set(world, &self.path, &self.before);
+        Self::set(world, self.session, &self.path, &self.before);
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
         let Some(next) = (next as &dyn std::any::Any).downcast_ref::<VfxEdit>() else {
             return false;
         };
-        if self.key.is_some() && self.key == next.key && self.path == next.path {
+        if self.key.is_some()
+            && self.key == next.key
+            && self.session == next.session
+            && self.path == next.path
+        {
             self.after = next.after.clone();
             true
         } else {
@@ -788,9 +873,31 @@ impl EditorCommand for VfxEdit {
         }
     }
 
+    fn changes_level_state(&self) -> bool {
+        // The `.vfx.ron` file is its own document: keeping level state untouched leaves level dirty
+        // tracking accurate and lets `UndoStack::prune` drop closed-effect entries.
+        false
+    }
+
     fn description(&self) -> String {
         format!("VFX: {}", self.label)
     }
+}
+
+/// Drops [`VfxEdit`] entries whose effect session is no longer open from the shared [`UndoStack`].
+pub(crate) fn prune_closed(world: &mut World) {
+    let live = world
+        .get_resource::<VfxEditorPanel>()
+        .and_then(|panel| panel.doc.as_ref().map(|_| panel.session))
+        .filter(|&session| session != 0);
+    let Some(mut stack) = world.get_resource_mut::<UndoStack>() else {
+        return;
+    };
+    stack.prune(|command| {
+        (command as &dyn std::any::Any)
+            .downcast_ref::<VfxEdit>()
+            .is_some_and(|edit| Some(edit.session) != live)
+    });
 }
 
 /// Opens the effect at the project-relative `path`.
@@ -807,9 +914,17 @@ pub fn open_effect(world: &mut World, path: &str) -> Result<(), PanelError> {
         std::fs::read_to_string(&full).map_err(|e| err("io_failed", format!("{}: {e}", full.display())))?;
     let def = VfxSystemDef::from_ron(&text).map_err(|e| err("parse_failed", format!("{path}: {e}")))?;
     let (meshes, mesh_error) = mesh_drop::load_definition(&root, &def);
+    let saved = world
+        .get_resource::<regia_scene::effect_inputs::LevelEffectInputs>()
+        .and_then(|level| level.editor_copy(path).map(|copy| copy.overrides.clone()));
     let mut panel = world.remove_resource::<VfxEditorPanel>().unwrap_or_default();
     panel.meshes = meshes;
+    panel.inputs = match saved {
+        Some(overrides) => regia_vfx::inputs::load_saved_overrides(&def, &overrides),
+        None => regia_vfx::inputs::EffectInputState::from_def(&def),
+    };
     let revision = panel.bump();
+    panel.session = next_session();
     path.clone_into(&mut panel.ui.path_input);
     panel.doc = Some(VfxDoc {
         path: path.to_owned(),
@@ -829,6 +944,7 @@ pub fn open_effect(world: &mut World, path: &str) -> Result<(), PanelError> {
     panel.ui.preview_solo.clear();
     panel.last_error = mesh_error;
     world.insert_resource(panel);
+    prune_closed(world);
     Ok(())
 }
 
@@ -856,11 +972,14 @@ pub fn edit_effect(world: &mut World, change: &VfxChange) -> Result<bool, PanelE
     } else {
         None
     };
-    let path = world
-        .get_resource::<VfxEditorPanel>()
-        .and_then(|p| p.doc.as_ref())
-        .map(|d| d.path.clone())
-        .unwrap_or_default();
+    let (path, session) = {
+        let mut panel = world.resource_mut::<VfxEditorPanel>();
+        if panel.session == 0 {
+            panel.session = next_session();
+        }
+        let path = panel.doc.as_ref().map(|d| d.path.clone()).unwrap_or_default();
+        (path, panel.session)
+    };
     let mut after = before.clone();
     apply_change(&mut after, change)?;
     if after == before {
@@ -873,6 +992,7 @@ pub fn edit_effect(world: &mut World, change: &VfxChange) -> Result<bool, PanelE
         return Ok(false);
     }
     let mut command = VfxEdit {
+        session,
         path,
         before,
         after,
@@ -998,5 +1118,7 @@ pub fn template(name: &str) -> VfxSystemDef {
     }
 }
 
+#[cfg(test)]
+mod input_tests;
 #[cfg(test)]
 mod tests;

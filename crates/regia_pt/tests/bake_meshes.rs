@@ -202,7 +202,7 @@ fn a_sealed_rooms_probes_see_no_sky() {
 
 #[test]
 fn a_mirrored_placement_is_front_facing_to_the_tracer() {
-    // A 20 m quad in the XY plane facing +Z, mirrored about X (DO27's set pieces, det −1).
+    // A 20 m quad in the XY plane facing +Z, mirrored about X (a partner game's set pieces, det −1).
     let q = quad([
         [-10.0, -10.0, 0.0],
         [10.0, -10.0, 0.0],

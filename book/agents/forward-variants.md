@@ -23,20 +23,25 @@ instead:
 
 ## Modes
 
-- `per_frame` (the default on Adreno): a frame composes the forward module with only the blocks
-  its features use. The per-object forward sets and the GPU-driven colour pipelines are keyed by
-  that set. Turning a feature on builds the variant with its block on the next frame; turning it
-  off goes back to the sets already built. Nothing is dropped.
-- `full` (every other device): every block on every frame, the module these devices always drew.
-  No define is added, so its SPIR-V is byte-identical to before ADR-10767.
+- `per_frame` (the default on every device since ADR-12523): a frame composes the forward module
+  with only the blocks its features use. The per-object forward sets and the GPU-driven colour
+  pipelines are keyed by that set. Turning a feature on builds the variant with its block on the
+  next frame; turning it off goes back to the sets already built. Nothing is dropped. The smaller
+  module holds fewer live values. Historical RTX 5080 observations recorded a 14-24 % shorter non-terrain
+  forward interval (`play.hitch_report` `gpu_passes.forward_split.rest_ms`, see [hitches](hitches.md)).
+  Those runs used heading cameras and fixed camera steps per rendered frame with wall-time capture windows
+  (ADR-12611), so they do not establish a controlled speedup. A matched-pose frozen-scene rerun is owed.
+- `full` (`REGIA_FORWARD_VARIANTS=0`): every block on every frame, the module every device but
+  Adreno drew before ADR-12523. No define is added, so its SPIR-V is byte-identical to before
+  ADR-10767.
 
 A block a frame leaves out is one whose uniform test is false in that frame, so the variant
 draws the full module's pixels. `tests/forward_variants.rs` checks this byte for byte on
-lavapipe for a plain frame and for frames with an extra light, an ambient volume, a debug view
-and all three.
+lavapipe and native Metal (Apple M5) for a plain frame and for frames with an extra light,
+an ambient volume, a debug view and all three. The mesh-occluder and far-band cases pass on both too.
 
-`REGIA_FORWARD_VARIANTS=1` turns per-frame variants on for a process on any device,
-`=0` turns them off (also on Adreno, to test a new driver).
+`REGIA_FORWARD_VARIANTS=0` turns per-frame variants off for a process (also on Adreno, to test a
+new driver); `=1` keeps them on.
 
 ## Forward families
 
@@ -54,7 +59,7 @@ graph does, at 10 313). A graph whose module is past it composes without the fiv
 instead, as on Adreno since v0.7.3, and is counted under `trimmed_modules` (warned once).
 
 A module no caller keyed (the shader reload's revalidation) composes without the five blocks in
-`per_frame` mode, as before.
+`per_frame` mode on Adreno, as before, and with every block on every other device.
 
 ## The Adreno fit
 

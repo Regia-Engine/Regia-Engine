@@ -622,3 +622,71 @@ fn an_empty_slot_name_is_invalid_input_everywhere() {
     assert!(header_from_bytes(&bytes).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A save requested in the frame the game quits with `ExitMode::Fast` never reaches the `Last`
+/// drain: the fast exit's flush writes it, so the file is on disk before the process ends.
+#[cfg(feature = "client")]
+#[test]
+fn fast_exit_writes_a_pending_save() {
+    use regia_platform::{ExitMode, FastExitSettings, request_fast_exit, run_fast_exit_flush};
+    let dir = regia_test_utils::unique_temp_dir("save-flow-fast-exit");
+    let mut app = app(&dir);
+    app.insert_resource(ExitMode::Fast)
+        .insert_resource(FastExitSettings {
+            hard_deadline: None,
+            ..FastExitSettings::default()
+        });
+    app.update();
+    app.insert_resource(Chapter(7));
+    app.world_mut().write_message(SaveRequest::Save {
+        slot: "Pending".into(),
+    });
+    app.world_mut().write_message(SaveRequest::QuickSave);
+    request_fast_exit(app.world_mut(), 0, "fast exit save flush test", 0);
+    let Some(report) = run_fast_exit_flush(app.world_mut()) else {
+        panic!("the fast exit flush ran");
+    };
+    let save = report.flush.iter().find(|o| o.name == "save");
+    assert!(
+        save.is_some_and(|o| o.done),
+        "the save flush job ran: {:?}",
+        report.flush
+    );
+    assert!(dir.join("Pending.save").is_file(), "the pending save is on disk");
+    assert!(
+        dir.join("Quick.save").is_file(),
+        "the pending quicksave is on disk"
+    );
+    let mut reloaded = self::app(&dir);
+    reloaded.insert_resource(Chapter(0));
+    let loaded = load_from_store(reloaded.world_mut(), "Pending");
+    assert!(loaded.is_ok(), "{loaded:?}");
+    assert_eq!(reloaded.world().resource::<Chapter>(), &Chapter(7));
+    assert_eq!(reloaded.world().resource::<SaveInfo>().save_count, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nothing pending: the save flush adds no job (an idle quit spends none of the budget).
+#[cfg(feature = "client")]
+#[test]
+fn fast_exit_without_a_pending_save_adds_no_save_job() {
+    use regia_platform::{ExitMode, FastExitSettings, request_fast_exit, run_fast_exit_flush};
+    let dir = regia_test_utils::unique_temp_dir("save-flow-fast-exit-idle");
+    let mut app = app(&dir);
+    app.insert_resource(ExitMode::Fast)
+        .insert_resource(FastExitSettings {
+            hard_deadline: None,
+            ..FastExitSettings::default()
+        });
+    app.update();
+    request_fast_exit(app.world_mut(), 0, "fast exit idle test", 0);
+    let Some(report) = run_fast_exit_flush(app.world_mut()) else {
+        panic!("the fast exit flush ran");
+    };
+    assert!(
+        report.flush.iter().all(|o| o.name != "save"),
+        "{:?}",
+        report.flush
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

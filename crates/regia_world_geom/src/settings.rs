@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `GeomSettings` (spec 121 § 5.1, § 7): DO27's caps as settings, cooked into the canonical section.
+//! `GeomSettings` (spec 121 § 5.1, § 7): a partner game's caps as settings, cooked into the canonical section.
 
 use serde::{Deserialize, Serialize};
 
 /// The most spans `SpanBuf` holds (spec 121 § 5.1); `max_floors` may not exceed it.
 pub const SPAN_CAPACITY: u8 = 16;
 
-/// Settings with DO27's values as defaults (ADR-8012 A-1: caps become settings). Cooked into the
+/// Settings with a partner game's values as defaults (ADR-8012 A-1: caps become settings). Cooked into the
 /// canonical section of the file (spec 121 § 9.2), so `content_hash` covers them: a peer with other
-/// settings has another content hash and fails the match handshake (DO27 sign-off E6). The cook
+/// settings has another content hash and fails the match handshake (partner sign-off E6). The cook
 /// refuses a non-finite value and writes `-0.0` as `+0.0` ([`GeomSettings::normalized`]), so equal
 /// settings always have equal bytes (ADR-8084).
 ///
@@ -16,26 +16,26 @@ pub const SPAN_CAPACITY: u8 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeomSettings {
-    /// Query index cell, metres (DO27: 16.0). A performance setting, never a sim bit.
+    /// Query index cell, metres (a partner game: 16.0). A performance setting, never a sim bit.
     pub index_cell_m: f32,
     /// Wall triangles are filed this much wider so a disc of up to this radius finds every wall
-    /// (DO27: 8.0). Also the largest `push_disc` radius.
+    /// (a partner game: 8.0). Also the largest `push_disc` radius.
     pub wall_pad_m: f32,
-    /// Floors closer than this are one floor (T3; DO27: 1e-3).
+    /// Floors closer than this are one floor (T3; a partner game: 1e-3).
     pub same_height_m: f32,
-    /// A span's ceiling is the lowest lid more than this over its floor (T3; DO27: 0.05).
+    /// A span's ceiling is the lowest lid more than this over its floor (T3; a partner game: 0.05).
     pub lid_gap_m: f32,
-    /// A layer span with less clearance than this (and a lid) carries no placed body (DO27: 2.5).
+    /// A layer span with less clearance than this (and a lid) carries no placed body (a partner game: 2.5).
     pub hull_fit_m: f32,
     /// Largest per-tick floor step the query may report at full speed, millimetres (acceptance
-    /// only; default 50, DO27 sign-off E3).
+    /// only; default 50, partner sign-off E3).
     pub step_bound_mm: i32,
     /// Floors kept per column in `floors_at` (default 8; at most [`SPAN_CAPACITY`]).
     pub max_floors: u8,
     /// Minimum rock kept over a layer roof by a ground edit, millimetres (default 2000).
     pub min_cover_mm: i32,
     /// Nested-pitch fallback: the most a coarser tile's ground may differ from the full-pitch
-    /// ground, metres (DO27's hop gate: 0.05).
+    /// ground, metres (a partner game's hop gate: 0.05).
     pub pitch_error_m: f32,
     /// Nested-pitch fallback: no pitch border within this distance of a mouth ring or a layer
     /// footprint, metres (default 16.0).
@@ -158,7 +158,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_do27s_values_and_normalize_to_themselves() {
+    fn defaults_are_the_partner_values_and_normalize_to_themselves() {
         let d = GeomSettings::default();
         assert_eq!(d.index_cell_m, 16.0);
         assert_eq!(d.max_floors, 8);

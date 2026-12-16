@@ -1,12 +1,15 @@
-# clang-cl, lld-link and llvm-lib for cargo-xwin builds of x86_64-pc-windows-msvc. The MSVC CRT headers
-# cargo-xwin downloads stop every C++ compile below Clang 19 (yvals_core.h STL1000), and Ubuntu 24.04's
-# default clang is 18, so this installs the versioned clang-19, lld-19 and llvm-19 packages where apt can,
-# then takes the newest LLVM bin dir that really holds clang-cl (a libllvm-only /usr/lib/llvm-N has no bin
-# tools), or clang-cl on PATH. It fails with the reason when no Clang 19 or newer clang-cl is found.
-# With `isa-wrapper: "true"` it also puts a same-named clang-cl wrapper first on PATH that adds
-# -msse4.1 -mpopcnt -mf16c: ctt-astcenc builds its SSE4.1 variant with no MSVC flags; cl.exe accepts the
-# intrinsics, clang-cl rejects them without the GNU ISA flags. The flags go before "$@" because cc-rs puts
-# -- before assembly inputs, after which flags are file names.
+# clang-cl, lld-link and llvm-lib for cargo-xwin builds of x86_64-pc-windows-msvc. The MSVC CRT
+# headers cargo-xwin downloads stop every C++ compile below Clang 19 (yvals_core.h STL1000).
+# Ubuntu 24.04's default clang is 18, and its clang-19 package ships `clang` but not a `clang-cl`
+# binary, so a search that requires the name `clang-cl` still finds `/usr/lib/llvm-18/bin/clang-cl`.
+# This installs clang-19, lld-19 and llvm-19 where apt can, then stages a directory whose
+# `clang-cl` is a symlink to that Clang (argv0 selects the MSVC driver), `lld-link` is a symlink
+# to `lld` (argv0 selects the link flavor) and `llvm-lib` is a symlink to `llvm-ar` (argv0 selects
+# the lib tool). It fails with the reason when no Clang 19 or newer is found.
+# With `isa-wrapper: "true"` a same-named wrapper is first on PATH and execs the staged symlink
+# (not the real `clang` path, which would drop the MSVC driver) with -msse4.1 -mpopcnt -mf16c.
+# The flags go before "$@" because cc-rs puts -- before assembly inputs, after which flags are
+# file names. ctt-astcenc builds its SSE4.1 variant with no MSVC flags.
 name: clang-cl 19 or newer
 description: Install or locate clang-cl (Clang 19 or newer), lld-link and llvm-lib for cargo-xwin
 inputs:
@@ -24,35 +27,83 @@ runs:
         if command -v apt-get >/dev/null; then
           sudo apt-get update
           if ! sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
-            echo "::warning::apt could not install clang-19, lld-19 and llvm-19; looking for an installed clang-cl"
+            echo "::warning::apt could not install clang-19, lld-19 and llvm-19; looking for an installed Clang 19"
           fi
         fi
-        real=""
-        for dir in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -rV); do
-          if [ -x "$dir/clang-cl" ]; then real="$dir/clang-cl"; break; fi
-        done
-        if [ -z "$real" ]; then real=$(command -v clang-cl || true); fi
-        if [ -z "$real" ]; then
-          echo "::error::no clang-cl in /usr/lib/llvm-*/bin or on PATH: install clang-19, lld-19 and llvm-19 (Debian/Ubuntu) or clang, lld and llvm (Arch) on the runner"
+        clang_bin=""
+        llvm_major=""
+        shopt -s nullglob
+        dirs=(/usr/lib/llvm-*/bin)
+        if [ "${#dirs[@]}" -gt 0 ]; then
+          while IFS= read -r dir; do
+            [ -d "$dir" ] || continue
+            cand=""
+            if [ -x "$dir/clang-cl" ]; then
+              cand="$dir/clang-cl"
+            elif [ -x "$dir/clang" ]; then
+              cand="$dir/clang"
+            fi
+            [ -n "$cand" ] || continue
+            major=$("$cand" --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
+            if [ -n "$major" ] && [ "$major" -ge 19 ]; then
+              clang_bin="$cand"
+              llvm_major="$major"
+              break
+            fi
+          done < <(printf '%s\n' "${dirs[@]}" | sort -rV)
+        fi
+        if [ -z "$clang_bin" ] && command -v clang-19 >/dev/null; then
+          clang_bin=$(command -v clang-19)
+          llvm_major=$("$clang_bin" --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
+        fi
+        if [ -z "$clang_bin" ] || [ -z "$llvm_major" ] || [ "$llvm_major" -lt 19 ]; then
+          echo "::error::${clang_bin:-no clang} is Clang ${llvm_major:-of unknown version}; the MSVC CRT headers need Clang 19 or newer (STL1000): install clang-19, lld-19 and llvm-19 on the runner"
           exit 1
         fi
-        major=$("$real" --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
-        if [ -z "$major" ] || [ "$major" -lt 19 ]; then
-          echo "::error::$real is Clang ${major:-of unknown version}; the MSVC CRT headers need Clang 19 or newer (STL1000): install clang-19, lld-19 and llvm-19 on the runner"
-          exit 1
-        fi
-        llvm_bin=$(dirname "$real")
-        for tool in lld-link llvm-lib; do
-          if [ ! -x "$llvm_bin/$tool" ] && ! command -v "$tool" >/dev/null; then
-            echo "::error::no $tool next to $real or on PATH: install lld-19 and llvm-19 on the runner"
-            exit 1
-          fi
-        done
-        echo "clang-cl: $real (Clang $major)"
-        echo "$llvm_bin" >> "$GITHUB_PATH"
+        llvm_bin=$(dirname "$clang_bin")
+        pick() {
+          local cand
+          for cand in "$@"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              printf '%s\n' "$cand"
+              return 0
+            fi
+          done
+          return 1
+        }
+        # The `::error::` goes to stdout (not into the command substitution), so the failure
+        # reason reaches the workflow log instead of being swallowed by `set -e`.
+        lld_bin=$(pick \
+          "$llvm_bin/lld-link" \
+          "$llvm_bin/lld" \
+          "/usr/lib/llvm-$llvm_major/bin/lld-link" \
+          "/usr/lib/llvm-$llvm_major/bin/lld" \
+          "/usr/bin/lld-link-$llvm_major" \
+          "/usr/bin/lld-$llvm_major") \
+          || { echo "::error::no lld-link for Clang $llvm_major (looked next to $clang_bin): install lld-19 and llvm-19 on the runner"; exit 1; }
+        lib_bin=$(pick \
+          "$llvm_bin/llvm-lib" \
+          "$llvm_bin/llvm-ar" \
+          "/usr/lib/llvm-$llvm_major/bin/llvm-lib" \
+          "/usr/lib/llvm-$llvm_major/bin/llvm-ar" \
+          "/usr/bin/llvm-lib-$llvm_major" \
+          "/usr/bin/llvm-ar-$llvm_major") \
+          || { echo "::error::no llvm-lib for Clang $llvm_major (looked next to $clang_bin): install lld-19 and llvm-19 on the runner"; exit 1; }
+        stage="$HOME/clang-cl-bin"
+        rm -rf "$stage"
+        mkdir -p "$stage"
+        ln -s "$clang_bin" "$stage/clang-cl"
+        ln -s "$lld_bin" "$stage/lld-link"
+        ln -s "$lib_bin" "$stage/llvm-lib"
+        # The symlink's name is the driver mode. Do not resolve it before exec.
+        version=$("$stage/clang-cl" --version | head -n 1)
+        echo "clang-cl: $stage/clang-cl -> $clang_bin ($version)"
+        echo "lld-link: $stage/lld-link -> $lld_bin"
+        echo "llvm-lib: $stage/llvm-lib -> $lib_bin"
+        echo "$stage" >> "$GITHUB_PATH"
         if [ "$ISA_WRAPPER" = "true" ]; then
           mkdir -p "$HOME/clang-cl-wrap"
-          printf '#!/bin/sh\nexec %s -msse4.1 -mpopcnt -mf16c "$@"\n' "$real" > "$HOME/clang-cl-wrap/clang-cl"
+          printf '#!/bin/sh\nexec "%s" -msse4.1 -mpopcnt -mf16c "$@"\n' "$stage/clang-cl" > "$HOME/clang-cl-wrap/clang-cl"
           chmod +x "$HOME/clang-cl-wrap/clang-cl"
           echo "$HOME/clang-cl-wrap" >> "$GITHUB_PATH"
         fi

@@ -650,7 +650,14 @@ fn walker_step_is_a_member_of_the_character_family() {
             ..WalkerInput::default()
         };
         let a = step(&p, &EARTH, &mover, &mut direct, &input, 1.0 / 60.0);
-        let b = CharacterStep::step(&mut walker, &p, &world, &mut family, &input, 1.0 / 60.0);
+        let b = regia_phys_core::character::CharacterStep::step(
+            &mut walker,
+            &p,
+            &world,
+            &mut family,
+            &input,
+            1.0 / 60.0,
+        );
         assert_eq!(a, b, "tick {tick}");
         assert_eq!(direct.state_hash(), family.state_hash(), "tick {tick}");
     }
@@ -667,4 +674,58 @@ fn walker_step_is_a_member_of_the_character_family() {
         family.state_hash(),
         "the hash reads every word"
     );
+}
+
+#[test]
+fn zero_jump_buffer_fires_on_press_tick_without_double_firing() {
+    let dt = TickRate::DEFAULT.dt();
+    let p = WalkerParams {
+        jump_buffer_time: 0.0,
+        max_jumps: 2,
+        ..WalkerParams::DEFAULT
+    };
+    let mover = FlatMover::new(0.0);
+    let mut s = WalkerState::at(&p, [0.0, rest_y(&p, 0.0), 0.0], true);
+
+    let jump = WalkerInput {
+        jump_pressed: true,
+        ..WalkerInput::default()
+    };
+    let r1 = step(&p, &EARTH, &mover, &mut s, &jump, dt);
+    assert!(r1.jumped, "grounded jump with buffer 0 fires on press tick");
+    assert_eq!(s.jumps_used, 1);
+    assert_eq!(s.buffer_left, 0.0);
+
+    // Next tick with jump released must not double-fire even with max_jumps = 2.
+    let r2 = step(&p, &EARTH, &mover, &mut s, &WalkerInput::default(), dt);
+    assert!(!r2.jumped, "consumed jump must not double-fire");
+    assert_eq!(s.jumps_used, 1);
+
+    // Pressing jump mid-air with buffer 0 and max_jumps = 1 must not buffer into touchdown.
+    let p1 = WalkerParams {
+        jump_buffer_time: 0.0,
+        max_jumps: 1,
+        ..WalkerParams::DEFAULT
+    };
+    let mut falling = WalkerState::at(&p1, [0.0, rest_y(&p1, 0.25), 0.0], false);
+    let mut landed = false;
+    for tick in 0..40u32 {
+        let input = WalkerInput {
+            jump_pressed: tick == 1,
+            ..WalkerInput::default()
+        };
+        let r = step(&p1, &EARTH, &mover, &mut falling, &input, dt);
+        assert!(
+            !r.jumped,
+            "airborne press with zero buffer must not fire on tick {tick}"
+        );
+        if r.landed {
+            landed = true;
+            // One extra tick after landing confirms no stale buffer fires.
+            let next = step(&p1, &EARTH, &mover, &mut falling, &WalkerInput::default(), dt);
+            assert!(!next.jumped, "no buffered jump after landing");
+            break;
+        }
+    }
+    assert!(landed, "falling walker lands");
 }

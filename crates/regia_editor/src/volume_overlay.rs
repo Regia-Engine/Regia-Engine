@@ -112,25 +112,68 @@ pub fn post_volume_shapes(world: &World, view: &ViewCamera, size: Vec2) -> Vec<O
         .collect()
 }
 
-/// Paints the post-volume outlines into a captured pane when `layout`'s effective show flags
-/// ask for them (never through a possessed game camera). `None` reads the world's
+/// [`post_volume_shapes`] for the shown state of the volumes kind (VPD-05): with `depth`, only
+/// the runs of each line no nearer surface covers.
+#[must_use]
+pub fn post_volume_shapes_with_depth(
+    world: &World,
+    view: &ViewCamera,
+    size: Vec2,
+    depth: Option<&crate::overlays::OverlayDepth>,
+) -> Vec<OverlayShape> {
+    let mut out = Vec::new();
+    for (a, b, color) in post_volume_segments(world) {
+        crate::overlays::push_line_depth(&mut out, view, size, (a, b), color, depth);
+    }
+    out
+}
+
+/// Paints the post-volume outlines into a captured pane when `layout`'s effective show flags for
+/// its active pane ask for them (never through a possessed game camera). `None` reads the world's
 /// [`ViewportLayout`].
 pub fn paint_capture_post_volumes(frame: &mut PaneFrame, world: &World, layout: Option<&ViewportLayout>) {
+    let pane = layout.map_or_else(
+        || {
+            world
+                .get_resource::<ViewportLayout>()
+                .map_or(0, ViewportLayout::active_pane)
+        },
+        ViewportLayout::active_pane,
+    );
+    paint_capture_post_volumes_for_pane(frame, world, layout, pane);
+}
+
+/// [`paint_capture_post_volumes`] for an explicit `pane` index (0-3), using that pane's own show
+/// flags and icon filters (ADR-14089).
+pub fn paint_capture_post_volumes_for_pane(
+    frame: &mut PaneFrame,
+    world: &World,
+    layout: Option<&ViewportLayout>,
+    pane: usize,
+) {
     if frame.info.possessed {
         return;
     }
     let show = match layout {
-        Some(layout) => layout.effective_show(),
+        Some(layout) => layout.pane_show(pane),
         None => world
             .get_resource::<ViewportLayout>()
-            .map(ViewportLayout::effective_show)
+            .map(|layout| layout.pane_show(pane))
             .unwrap_or_default(),
     };
     if !show.post_volumes {
         return;
     }
     let size = Vec2::new(frame.image.width() as f32, frame.image.height() as f32);
-    let shapes = post_volume_shapes(world, &frame.view, size);
+    let shapes = if show.icon_filter.is_depth_tested("volumes") {
+        let depth = frame
+            .ids
+            .as_ref()
+            .and_then(|ids| crate::overlays::OverlayDepth::new(ids, size));
+        post_volume_shapes_with_depth(world, &frame.view, size, depth.as_ref())
+    } else {
+        post_volume_shapes(world, &frame.view, size)
+    };
     crate::overlays::paint_shapes(&mut frame.image, &shapes);
 }
 
@@ -215,14 +258,11 @@ mod tests {
     #[test]
     fn the_flag_is_off_by_default_and_game_view_hides_it() {
         assert!(!ShowFlags::default().post_volumes);
-        let layout = ViewportLayout {
-            show: ShowFlags {
-                post_volumes: true,
-                ..ShowFlags::default()
-            },
+        let mut layout = ViewportLayout {
             game_view: true,
             ..ViewportLayout::default()
         };
+        layout.active_display_mut().show.post_volumes = true;
         assert!(!layout.effective_show().post_volumes);
     }
 

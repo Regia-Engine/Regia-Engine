@@ -146,6 +146,7 @@ copy the pattern (they are ordinary argument parsing in each sample's `main.rs`)
 | `--exit-after-frames N` | most samples, and every project `regia new` writes | Quit after N frames (smoke tests, soak runs) |
 | `--screenshot PATH` | `third_person` | Write a PNG a few frames before exiting |
 | `--seed N`, `--bots N`, `--no-local-player`, `--bench` | `arena` | Deterministic matches and the bot benchmark |
+| `--window-size WxH` | `sim_bridge` | Create the window at that logical size; one larger than the monitor is clamped on the first frame |
 
 ## Running on Android
 
@@ -203,3 +204,8 @@ It lists what would change: content-format migrations, the engine dependency pat
 line. Nothing is written until you add `--write` (it keeps a backup of every file it rewrites); on a
 project that is already current it changes nothing. `--engine path:<engine folder>` moves the
 project to another engine folder ([Distribution and upgrades](../agents/distribution-upgrade.md)).
+
+A game that adds the engine to its own Cargo workspace also needs a few settings at its build root:
+the engine patch lines, the C++ cook flags, path remaps and the Windows stack size. `regia doctor
+--platform project` checks them, and `regia upgrade-project --write` writes most of them. See
+[Adopting the engine: root settings](../user-guide/adopting-root-settings.md).

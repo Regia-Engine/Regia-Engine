@@ -250,7 +250,10 @@ fn escape_cancels_and_nothing_is_written() {
 #[test]
 fn nothing_is_bound_by_default() {
     let config = FeedbackConfig::default();
-    assert_eq!(config.hotkey, None, "no F-key by default (DO27 uses them)");
+    assert_eq!(
+        config.hotkey, None,
+        "no F-key by default (a partner game uses them)"
+    );
     assert_eq!(config.action, FEEDBACK_ACTION);
     let keyboard = Keyboard::default();
     let actions = Actions::default();
@@ -276,6 +279,7 @@ fn direct_capture_without_renderer_or_ui() {
             category: FeedbackCategory::Performance,
             note: "stutter at the gate".into(),
             screenshot: true,
+            include: None,
         },
         Some(Box::new(move |r| {
             let _ = tx.send(r);
@@ -295,8 +299,7 @@ fn direct_capture_without_renderer_or_ui() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A main-loop stall is sampled at its real length, not gameplay's 250 ms clamp (work item
-/// v018-stalls: DO27 testers' 4.7 s and 8.8 s frames were reported as 250 ms).
+/// A main-loop stall is sampled at its real length rather than gameplay's 250 ms clamp.
 #[test]
 fn the_sampler_reads_a_stall_at_its_real_length() {
     let start = std::time::Instant::now();

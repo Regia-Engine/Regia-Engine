@@ -1,8 +1,8 @@
 # `.bake.ron`: GI bake description (format v3)
 
 Reader: `regia_pt::bake_desc::GiBakeDescription` (`parse_versioned`, `build_with`). Writer: hand-written or
-an exporter (DO27's `static_meshes.json` exporter, work item B-01). Used by `regia bake-gi <file.bake.ron>`, which
-bakes a `.fgiv` (`docs/formats/baked-gi.md`). ADR-279 (format, meshes, automatic bricks) and ADR-280 (DO27
+an exporter (a partner game's `static_meshes.json` exporter, work item B-01). Used by `regia bake-gi <file.bake.ron>`, which
+bakes a `.fgiv` (`docs/formats/baked-gi.md`). ADR-279 (format, meshes, automatic bricks) and ADR-280 (a partner game
 bundle files); ADR-1095 (v2: HDRI sky and area emitters), ADR-1096 (v2: bake quality controls) and ADR-7818 (v3: a list of
 suns). Registered as
 `bake` in `cargo xtask check-formats` and `regia upgrade-project`.
@@ -34,7 +34,7 @@ v3 file that sets `sun`, or a v0-v2 file that sets `suns`, is refused with `bake
 ```ron
 (
     format_version: 3,
-    // The DO27 bundle, read-only. Everything below except `terrain` is relative to it.
+    // The partner game bundle, read-only. Everything below except `terrain` is relative to it.
     root: Some("<build-dir>"),
     manifest: Some("MANIFEST.sha256"),
 
@@ -42,7 +42,7 @@ v3 file that sets `sun`, or a v0-v2 file that sets `suns`, is refused with `bake
     // Uncovered samples (the open borehole mouth) are holes.
     terrain_mesh: Some((source: "terrain/terrain.gltf", spacing: 1.25, albedo: (0.32, 0.30, 0.28))),
 
-    // DO27's mesh list. The entry whose source is the terrain mesh is not placed twice.
+    // A partner game's mesh list. The entry whose source is the terrain mesh is not placed twice.
     static_meshes: Some("static_meshes.json"),
     interiors_file: Some("interiors.json"),
 
@@ -106,9 +106,9 @@ v3 file that sets `sun`, or a v0-v2 file that sets `suns`, is refused with `bake
 | `sky_atmosphere` | `SkyAtmosphereDesc` | none | The runtime's atmosphere sky for the first sun's direction (v2). Needs a sun; not with `sky` or `sky_hdri`. |
 | `emitters` | list of `EmitterDesc` | `[]` | Area emitters (v2). |
 | `meshes` | list of `MeshDesc` | `[]` | Static meshes. |
-| `static_meshes` | path | none | A DO27 `static_meshes.json` (version 1). Its entries are added after `meshes`. |
+| `static_meshes` | path | none | A partner game `static_meshes.json` (version 1). Its entries are added after `meshes`. |
 | `interiors` | list of `InteriorDesc` | `[]` | Enclosed volumes. |
-| `interiors_file` | path | none | A DO27 `interiors.json` (`do27-bake-interiors/1`). Its entries are added after `interiors`. |
+| `interiors_file` | path | none | A partner game `interiors.json` (`partner-bake-interiors/1`). Its entries are added after `interiors`. |
 | `manifest` | path | none | A `MANIFEST.sha256` (`<sha256>  <path>` per line, paths relative to `root`). Every file the bake reads under `root` must be listed with a matching hash. For a `.gltf` this includes its buffers and images. Files outside `root` are not checked. |
 | `default_albedo` | RGB 0..1 | `(0.5, 0.5, 0.5)` | Albedo of textured parts without an override. The bake does not sample textures. |
 | `layout` | `LayoutDesc` | required | Probe layout. |
@@ -230,7 +230,7 @@ the map needs a `scale` (or an `irradiance` target).
 |---|---|---|
 | `id` | `meshes[<index>]` | Name in reports and errors. |
 | `source` | required | A cooked mesh (`.fckd`) or a glTF (`.gltf`, `.glb`). All primitives load, with their node transforms, LOD0 only. |
-| `transform` | identity | Column-major 4x4, object to world. A negative determinant (a mirror, DO27's `mirror_x`) flips the triangle winding. The normals stay consistent, so faces stay front-facing. |
+| `transform` | identity | Column-major 4x4, object to world. A negative determinant (a mirror, a partner game's `mirror_x`) flips the triangle winding. The normals stay consistent, so faces stay front-facing. |
 | `instances` | `None` | Column-major 4x4 per instance, each placed as `transform × instance`. `None` = one placement at `transform`; `Some([])` = no placement. |
 | `layer` | `None` | Tag (`terrain`, `setpiece`, `scatter`, `structure`, `dynamic`). `structure` and `dynamic` are never baked. |
 | `static` | `true` | `false` = not baked. |
@@ -281,7 +281,7 @@ brick boundaries with a one-cell overlap band (`plan.split_parts` lists the byte
 `<stem>.part<k>.fgiv`; ADR-2618, `docs/formats/baked-gi.md`). Only a layout no split fits (a single brick above
 128 MiB, or more than four parts) fails with `bake_volume_too_large`.
 
-## DO27 `static_meshes.json` (version 1)
+## A partner game `static_meshes.json` (version 1)
 
 The bake reads `header` (`version: 1`, `units: "metres"`, `up: "+Y"`, `handedness: "right"`) and per entry `id`,
 `transform`, `static` and `layer` (required), plus `source` (the glTF, required for a placed entry), `instances`
@@ -290,7 +290,7 @@ and `approximate`. It never reads `mesh` (the shell's cooked `.gltc`). Other key
 `structure` or `dynamic` layer, and `instances: null` with a `placement` (scatter that Regia Engine generates at runtime,
 dynamic for GI). An error names the field, for example `static_meshes.json: meshes[3].layer`.
 
-## DO27 `interiors.json` (`do27-bake-interiors/1`)
+## A partner game `interiors.json` (`partner-bake-interiors/1`)
 
 The root is an object with `format` (checked) and an `interiors` list. Each entry has `id`, `aabb_min`, `aabb_max`,
 and optionally `sky_open` (bool) and `openings` (any value that is not null or false counts as openings). Other

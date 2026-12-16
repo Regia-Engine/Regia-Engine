@@ -122,6 +122,7 @@ mod tests {
             .add_message::<regia_platform::GamepadDisconnected>()
             .add_message::<regia_platform::GamepadButtonChanged>()
             .add_message::<regia_platform::GamepadAxisChanged>()
+            .add_message::<regia_platform::GamepadMotion>()
             .add_message::<regia_platform::RumbleRequest>()
             .init_resource::<Gamepads>()
             .init_resource::<regia_input::LastUsedDevice>()

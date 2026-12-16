@@ -66,6 +66,8 @@ allow = [
     "MPL-2.0",
     # Samples and starter-template code are MIT-0 (ADR-10225); permissive, no attribution needed.
     "MIT-0",
+    # The Unlicense (public-domain dedication), on the ADR-14637 alpha-reuse licence list.
+    "Unlicense",
 ]
 exceptions = [
     # egui's bundled default fonts (editor only). 03 § 4.

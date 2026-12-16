@@ -24,6 +24,7 @@
 
 use regia_app::prelude::*;
 use regia_terrain::water_body::float::Floater;
+use regia_terrain::water_body::mesh_shape;
 use regia_terrain::water_body::ocean::{self, FftOcean, OCEAN_GRIDS, OCEAN_LOOP_SECONDS, OCEAN_QUERY_SIZE};
 use regia_terrain::water_body::swell::{MAX_RAY_DISTANCE, MAX_SWELL_WAVES};
 use regia_terrain::water_body::{
@@ -31,8 +32,8 @@ use regia_terrain::water_body::{
     WaterSurface, WaveMode, WeatherSea, raycast_all, surface_at,
 };
 use regia_terrain::{
-    IceShelf, Swell, WaterBody, WaterCaustics, WaterClock, WaterLook, WaterSettings, WaterShape, WaterState,
-    WaterTier,
+    IceShelf, LavaLook, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, Swell, WaterBody, WaterCaustics, WaterClock,
+    WaterLook, WaterMeshVertex, WaterSettings, WaterShape, WaterState, WaterTier,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -101,7 +102,12 @@ fn query_bodies(world: &mut World) -> Vec<(Entity, WaterBody, Option<Arc<ShoreFi
         Some((tier, draw)) => list
             .into_iter()
             .map(|(e, b, s)| {
-                let ocean = regia_terrain::water_body::WaterDrawnOceans::ocean_drawn(drawn, e, tier, draw);
+                let ocean = regia_terrain::water_body::WaterDrawnOceans::ocean_drawn(
+                    drawn,
+                    e,
+                    b.drawn_tier(tier),
+                    draw,
+                );
                 (e, b.drawn_with(tier, ocean).into_owned(), s)
             })
             .collect(),
@@ -189,9 +195,18 @@ fn ocean_json_of(o: &FftOcean) -> Value {
     })
 }
 
-fn body_json(entity: Entity, body: &WaterBody, terrain: Option<Entity>) -> Result<Value, RpcError> {
-    let look = serde_json::to_value(body.look)
+/// A look as JSON with every field listed: the saved form leaves `low_refraction` out while off.
+fn look_json(look: &WaterLook) -> Result<Value, RpcError> {
+    let mut value = serde_json::to_value(look)
         .map_err(|e| RpcError::internal(format!("water look serialization failed: {e}")))?;
+    if let Value::Object(map) = &mut value {
+        map.insert("low_refraction".to_owned(), Value::Bool(look.low_refraction));
+    }
+    Ok(value)
+}
+
+fn body_json(entity: Entity, body: &WaterBody, terrain: Option<Entity>) -> Result<Value, RpcError> {
+    let look = look_json(&body.look)?;
     let ice = serde_json::to_value(body.ice)
         .map_err(|e| RpcError::internal(format!("water ice serialization failed: {e}")))?;
     let shape = match &body.shape {
@@ -245,6 +260,20 @@ fn body_json(entity: Entity, body: &WaterBody, terrain: Option<Entity>) -> Resul
                 "flow": flow,
             })
         }
+        WaterShape::Mesh { vertices, indices } => {
+            let (lo, hi) =
+                mesh_shape::mesh_bounds(vertices, indices).unwrap_or(([f32::NAN; 3], [f32::NAN; 3]));
+            json!({
+                "kind": "mesh",
+                "vertices": vertices.len(),
+                "triangles": indices.len() / 3,
+                "area_m2": mesh_shape::mesh_plan_area(vertices, indices),
+                "bounds": [finite_or_null(lo[0]), finite_or_null(lo[2]), finite_or_null(hi[0]), finite_or_null(hi[2])],
+                "height_m": [finite_or_null(lo[1]), finite_or_null(hi[1])],
+                "has_flow": vertices.iter().any(|v| v.flow != [0.0, 0.0]),
+                "has_depth": vertices.iter().any(|v| v.depth.is_some()),
+            })
+        }
     };
     Ok(json!({
         "entity": entity.to_bits(),
@@ -253,6 +282,7 @@ fn body_json(entity: Entity, body: &WaterBody, terrain: Option<Entity>) -> Resul
         "ice": ice,
         "manning_n": body.manning_n,
         "look": look,
+        "tier": body.tier.map(WaterTier::name),
         "swell": swell_json(body),
         "ocean": ocean_json(body),
         "mode": body.wave_mode().map(WaveMode::name),
@@ -895,8 +925,17 @@ fn patched<T: serde::Serialize + serde::de::DeserializeOwned>(
     patch: &Value,
     what: &str,
 ) -> Result<T, RpcError> {
-    let mut merged = serde_json::to_value(base)
+    let merged = serde_json::to_value(base)
         .map_err(|e| RpcError::internal(format!("{what} serialization failed: {e}")))?;
+    patched_value(merged, patch, what)
+}
+
+/// [`patched`] over `merged`, the current value as JSON with every patchable field listed.
+fn patched_value<T: serde::de::DeserializeOwned>(
+    mut merged: Value,
+    patch: &Value,
+    what: &str,
+) -> Result<T, RpcError> {
     let (Value::Object(patch), Value::Object(target)) = (patch, &mut merged) else {
         return Err(RpcError::invalid_params(format!("`{what}` must be an object")));
     };
@@ -910,6 +949,24 @@ fn patched<T: serde::Serialize + serde::de::DeserializeOwned>(
         target.insert(k.clone(), v.clone());
     }
     serde_json::from_value(merged).map_err(|e| RpcError::invalid_params(format!("invalid {what}: {e}")))
+}
+
+/// A `look` patch over `base`: a field patch whose `lava` is itself a field patch over the
+/// current or default [`LavaLook`], or `false` or `null` to draw the body as water again
+/// (ADR-14606).
+fn look_patched(base: &WaterLook, patch: &Value) -> Result<WaterLook, RpcError> {
+    let Value::Object(fields) = patch else {
+        return Err(RpcError::invalid_params("`look` must be an object"));
+    };
+    let mut rest = fields.clone();
+    let lava = rest.remove("lava");
+    let mut look = patched_value::<WaterLook>(look_json(base)?, &Value::Object(rest), "look")?;
+    match lava {
+        None => {}
+        Some(Value::Bool(false) | Value::Null) => look.lava = None,
+        Some(p) => look.lava = Some(patched::<LavaLook>(&base.lava.unwrap_or_default(), &p, "lava")?),
+    }
+    Ok(look)
 }
 
 /// `entity` of a body edit (`None` when absent).
@@ -1149,6 +1206,12 @@ fn outline_from_patch(current: &WaterShape, patch: &Value) -> Result<WaterShape,
             Vec::new(),
             [0.0, 0.0],
         ),
+        WaterShape::Mesh { vertices, indices } => (
+            mesh_shape::mesh_bounds(vertices, indices).map_or(0.0, |(_, hi)| hi[1]),
+            Vec::new(),
+            Vec::new(),
+            [0.0, 0.0],
+        ),
     };
     if let Some(v) = obj.get("level") {
         level = v
@@ -1199,11 +1262,115 @@ fn outline_from_patch(current: &WaterShape, patch: &Value) -> Result<WaterShape,
     })
 }
 
+/// Reads one finite JSON number as `f32`. The label is built only for the error, so reading a
+/// large array formats nothing per number.
+fn finite_f32(value: &Value, label: impl FnOnce() -> String) -> Result<f32, RpcError> {
+    value
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .map(|n| n as f32)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{}` must be a finite number", label())))
+}
+
+/// Reads a JSON array of fixed-length number tuples (`[[a, b, ...], ...]`), at most `max` long.
+fn parse_tuples<const N: usize>(value: &Value, label: &str, max: usize) -> Result<Vec<[f32; N]>, RpcError> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| RpcError::invalid_params(format!("`{label}` must be an array")))?;
+    if items.len() > max {
+        return Err(RpcError::invalid_params(format!(
+            "`{label}` has {} entries (at most {max})",
+            items.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let tuple = item
+            .as_array()
+            .filter(|a| a.len() == N)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{label}[{i}]` must hold {N} numbers")))?;
+        let mut parsed = [0.0; N];
+        for (k, v) in tuple.iter().enumerate() {
+            parsed[k] = finite_f32(v, || format!("{label}[{i}][{k}]"))?;
+        }
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+/// Builds a mesh shape from a `water.set { mesh }` object: world-space `vertices` ([[x, y, z]]),
+/// triangle `indices`, and optional per-vertex `flow` ([[fx, fz]]) and `depth` (meters or null),
+/// each as long as `vertices`. The geometry itself is checked by `WaterBody::validate`.
+fn mesh_from_patch(patch: &Value) -> Result<WaterShape, RpcError> {
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("`mesh` must be an object"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "vertices" | "indices" | "flow" | "depth") {
+            return Err(RpcError::invalid_params(format!(
+                "unknown mesh field `{key}` (expected vertices, indices, flow, depth)"
+            )));
+        }
+    }
+    let positions = parse_tuples::<3>(
+        obj.get("vertices")
+            .ok_or_else(|| RpcError::invalid_params("`mesh.vertices` is required"))?,
+        "mesh.vertices",
+        MAX_MESH_VERTICES,
+    )?;
+    let raw_indices = obj
+        .get("indices")
+        .ok_or_else(|| RpcError::invalid_params("`mesh.indices` is required"))?
+        .as_array()
+        .ok_or_else(|| RpcError::invalid_params("`mesh.indices` must be an array of whole numbers"))?;
+    if raw_indices.len() > MAX_MESH_TRIANGLES * 3 {
+        return Err(RpcError::invalid_params(format!(
+            "`mesh.indices` has {} entries (at most {})",
+            raw_indices.len(),
+            MAX_MESH_TRIANGLES * 3
+        )));
+    }
+    let mut indices = Vec::with_capacity(raw_indices.len());
+    for (i, v) in raw_indices.iter().enumerate() {
+        indices.push(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+            RpcError::invalid_params(format!("`mesh.indices[{i}]` must be a whole number ≥ 0"))
+        })?);
+    }
+    let mut vertices: Vec<WaterMeshVertex> = positions.into_iter().map(WaterMeshVertex::at).collect();
+    if let Some(v) = obj.get("flow") {
+        let flows = parse_tuples::<2>(v, "mesh.flow", MAX_MESH_VERTICES)?;
+        if flows.len() != vertices.len() {
+            return Err(RpcError::invalid_params(
+                "`mesh.flow` must have one [fx, fz] per vertex",
+            ));
+        }
+        for (vertex, flow) in vertices.iter_mut().zip(flows) {
+            vertex.flow = flow;
+        }
+    }
+    if let Some(v) = obj.get("depth") {
+        let depths = v
+            .as_array()
+            .filter(|a| a.len() == vertices.len())
+            .ok_or_else(|| {
+                RpcError::invalid_params("`mesh.depth` must have one depth (or null) per vertex")
+            })?;
+        for (i, (vertex, d)) in vertices.iter_mut().zip(depths).enumerate() {
+            vertex.depth = match d {
+                Value::Null => None,
+                d => Some(finite_f32(d, || format!("mesh.depth[{i}]"))?),
+            };
+        }
+    }
+    Ok(WaterShape::Mesh { vertices, indices })
+}
+
 /// `water.set`: any of `enabled`, `tier` (auto | low | high | ultra), `debug`, `running`, `tick`,
 /// `terrain_planes`; and, for one body (`entity`, default the first), `look` (a field patch),
 /// `ice` (a field patch over the current or default shelf, or `false` to remove it) and `swell`
 /// (a field patch over the current or default swell, `waves` replaced whole, or `false` to remove
-/// it). Every change is validated before any is applied. Returns the state before and after.
+/// it), `outline` (reshape as an outline lake) or `mesh` (reshape as a triangle mesh, ADR-14610).
+/// Every change is validated before any is applied. Returns the state before and after.
 pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if !params.is_object() && !params.is_null() {
         return Err(RpcError::invalid_params("params must be an object"));
@@ -1244,22 +1411,36 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 .ok_or_else(|| RpcError::invalid_params("`tick` must be a whole number ≥ 0"))?,
         ),
     };
+    // The body's own tier (ADR-14609): `auto` follows the plugin's.
+    let body_tier = match str_param(params, "body_tier")? {
+        None => None,
+        Some("auto") => Some(None),
+        Some(name) => Some(Some(WaterTier::from_name(name).ok_or_else(|| {
+            RpcError::invalid_params(format!("unknown body_tier `{name}` (auto | low | high | ultra)"))
+        })?)),
+    };
     let look_patch = params.get("look");
     let ice_patch = params.get("ice");
     let swell_patch = params.get("swell");
     let ocean_patch = params.get("ocean");
     let sea_patch = params.get("sea");
     let outline_patch = params.get("outline");
+    let mesh_patch = params.get("mesh");
+    if outline_patch.is_some() && mesh_patch.is_some() {
+        return Err(RpcError::invalid_params("pass `outline` or `mesh`, not both"));
+    }
     let entity_param = entity_param(params)?;
     let body_edit = look_patch.is_some()
+        || body_tier.is_some()
         || ice_patch.is_some()
         || swell_patch.is_some()
         || ocean_patch.is_some()
         || sea_patch.is_some()
-        || outline_patch.is_some();
+        || outline_patch.is_some()
+        || mesh_patch.is_some();
     if entity_param.is_some() && !body_edit {
         return Err(RpcError::invalid_params(
-            "`entity` selects the body `look`, `ice`, `swell`, `ocean`, `sea` or `outline` edits",
+            "`entity` selects the body `look`, `body_tier`, `ice`, `swell`, `ocean`, `sea`, `outline` or `mesh` edits",
         ));
     }
     if [
@@ -1282,7 +1463,7 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     .all(|set| !set)
     {
         return Err(RpcError::invalid_params(
-            "pass any of enabled, tier, debug, running, tick, terrain_planes, shore, ocean_draw, underwater, ring_culling, ring_snap, queries_follow_tier, gpu_timing, look, ice, swell, ocean, sea, outline",
+            "pass any of enabled, tier, debug, running, tick, terrain_planes, shore, ocean_draw, underwater, ring_culling, ring_snap, queries_follow_tier, gpu_timing, look, body_tier, ice, swell, ocean, sea, outline, mesh",
         ));
     }
     let settings = world
@@ -1298,7 +1479,10 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         let (entity, body) = body_to_edit(world, entity_param)?;
         let mut edited = body.clone();
         if let Some(patch) = look_patch {
-            edited.look = patched::<WaterLook>(&body.look, patch, "look")?;
+            edited.look = look_patched(&body.look, patch)?;
+        }
+        if let Some(tier) = body_tier {
+            edited.tier = tier;
         }
         match ice_patch {
             None => {}
@@ -1326,6 +1510,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         if let Some(patch) = outline_patch {
             edited.shape = outline_from_patch(&edited.shape, patch)?;
         }
+        if let Some(patch) = mesh_patch {
+            edited.shape = mesh_from_patch(patch)?;
+        }
         edited
             .validate()
             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -1333,7 +1520,7 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             None => {}
             Some(Value::Bool(false)) => new_sea = Some((entity, None)),
             Some(patch) => {
-                if !matches!(body.shape, WaterShape::Plane { .. }) {
+                if !matches!(edited.shape, WaterShape::Plane { .. }) {
                     return Err(RpcError::invalid_params("`sea` needs a plane body"));
                 }
                 let current = world.get::<WeatherSea>(entity).copied().unwrap_or_default();
@@ -1422,6 +1609,25 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
 mod tests {
     use super::*;
     use regia_terrain::{RibbonPoint, WaterPlugin, WaterRenderer};
+
+    #[test]
+    fn mesh_patch_errors_name_the_bad_number() {
+        let message = |patch: Value| match mesh_from_patch(&patch) {
+            Ok(shape) => panic!("refused patch parsed: {shape:?}"),
+            Err(err) => err.message,
+        };
+        let bad_vertex = json!({ "vertices": [[0, 0, 0], [1, 0, "x"], [0, 0, 1]], "indices": [0, 1, 2] });
+        assert_eq!(
+            message(bad_vertex),
+            "`mesh.vertices[1][2]` must be a finite number"
+        );
+        let bad_depth = json!({
+            "vertices": [[0, 0, 0], [1, 0, 0], [0, 0, 1]],
+            "indices": [0, 1, 2],
+            "depth": [1.0, null, "deep"]
+        });
+        assert_eq!(message(bad_depth), "`mesh.depth[2]` must be a finite number");
+    }
 
     fn app() -> App {
         let mut app = App::new();
@@ -2153,6 +2359,70 @@ mod tests {
         assert_eq!(code(&err), Some("F0003"), "{err:?}");
     }
 
+    /// `water.set { look: { lava } }` turns a body to lava over the default lava look, patches it
+    /// field by field, refuses bad values with `F0002` and changes nothing, and `false` turns it
+    /// back to water; `water.state` reports the lava look under the body's `look`.
+    #[test]
+    fn set_look_lava_patches_reports_and_removes() {
+        let mut app = sea_app();
+        let start = state_fn(&mut app);
+        assert!(
+            start["bodies"][0]["look"].get("lava").is_none(),
+            "water carries no lava look: {start}"
+        );
+        set(
+            app.world_mut(),
+            &json!({ "look": { "lava": { "luminance": 4000.0, "crust_coverage": 0.3 } } }),
+        )
+        .expect("lava on");
+        let lava = bodies(app.world_mut())[0].1.look.lava.expect("the body is lava");
+        assert_eq!(lava.luminance, 4000.0);
+        assert_eq!(lava.crust_coverage, 0.3);
+        assert_eq!(
+            lava.crust_scale,
+            LavaLook::default().crust_scale,
+            "the rest are defaults"
+        );
+        let shown = state_fn(&mut app);
+        assert_eq!(
+            shown["bodies"][0]["look"]["lava"]["luminance"],
+            json!(4000.0),
+            "{shown}"
+        );
+        set(
+            app.world_mut(),
+            &json!({ "look": { "roughness": 0.3, "lava": { "crust_scale": 5.0 } } }),
+        )
+        .expect("second patch");
+        let look = bodies(app.world_mut())[0].1.look;
+        let lava = look.lava.expect("still lava");
+        assert_eq!(
+            (lava.luminance, lava.crust_scale),
+            (4000.0, 5.0),
+            "a patch keeps the rest"
+        );
+        assert_eq!(look.roughness, 0.3);
+        for (bad, why) in [
+            (
+                json!({ "look": { "lava": { "crust_coverage": 2.0 } } }),
+                "coverage",
+            ),
+            (json!({ "look": { "lava": { "ramp": [0.0, 1.0, 1.0] } } }), "ramp"),
+            (json!({ "look": { "lava": { "heat": 1.0 } } }), "unknown field"),
+            (json!({ "look": { "lava": true } }), "not an object"),
+        ] {
+            let err = set(app.world_mut(), &bad).expect_err(why);
+            assert_eq!(code(&err), Some("F0002"), "{why}: {err:?}");
+        }
+        assert_eq!(
+            bodies(app.world_mut())[0].1.look,
+            look,
+            "a refused call changed nothing"
+        );
+        set(app.world_mut(), &json!({ "look": { "lava": false } })).expect("lava off");
+        assert!(bodies(app.world_mut())[0].1.look.lava.is_none());
+    }
+
     /// `water.caustics_stats` refuses a bad depth, needs a renderer, and reports no tile and no
     /// passes before one has run.
     #[test]
@@ -2447,6 +2717,66 @@ mod tests {
         assert_eq!(surface(app.world_mut(), &at).expect("surface"), ocean_answer);
     }
 
+    /// ADR-14609: `water.set { body_tier, look: { low_refraction } }` pins one body's tier and opts
+    /// it into the Low one tap, `water.state` lists both, a query that follows the tier answers the
+    /// pinned tier's surface, `auto` unpins, and a bad name changes nothing.
+    #[test]
+    fn set_pins_a_body_tier_and_the_low_refraction() {
+        let mut app = sea_app();
+        set(
+            app.world_mut(),
+            &json!({ "tick": 600, "ocean": { "wind_speed": 14.0 } }),
+        )
+        .expect("ocean");
+        let before = state_fn(&mut app);
+        assert_eq!(before["bodies"][0]["tier"], Value::Null);
+        assert_eq!(before["bodies"][0]["look"]["low_refraction"], json!(false));
+        let at = json!({ "at": [[3.0, 4.0], [40.0, -11.0]] });
+        let ocean_answer = surface(app.world_mut(), &at).expect("surface");
+        set(
+            app.world_mut(),
+            &json!({ "tier": "low", "queries_follow_tier": true }),
+        )
+        .expect("low");
+        let swell_answer = surface(app.world_mut(), &at).expect("surface");
+        assert_ne!(swell_answer, ocean_answer, "Low answers its stand-in swell");
+
+        let out = set(
+            app.world_mut(),
+            &json!({ "body_tier": "high", "look": { "low_refraction": true } }),
+        )
+        .expect("pin");
+        assert_eq!(out["after"]["bodies"][0]["tier"], json!("high"));
+        assert_eq!(out["after"]["bodies"][0]["look"]["low_refraction"], json!(true));
+        let body = app
+            .world_mut()
+            .query::<&WaterBody>()
+            .iter(app.world())
+            .next()
+            .cloned()
+            .expect("sea");
+        assert_eq!(body.tier, Some(WaterTier::High));
+        assert!(body.look.low_refraction);
+        assert_eq!(
+            surface(app.world_mut(), &at).expect("surface"),
+            ocean_answer,
+            "a body pinned High answers its ocean in a Low frame"
+        );
+
+        let err = set(app.world_mut(), &json!({ "body_tier": "max" })).expect_err("refused");
+        assert_eq!(code(&err), Some("F0002"), "{err:?}");
+        assert_eq!(state_fn(&mut app)["bodies"][0]["tier"], json!("high"));
+
+        let out = set(
+            app.world_mut(),
+            &json!({ "body_tier": "auto", "look": { "low_refraction": false } }),
+        )
+        .expect("unpin");
+        assert_eq!(out["after"]["bodies"][0]["tier"], Value::Null);
+        assert_eq!(out["after"]["bodies"][0]["look"]["low_refraction"], json!(false));
+        assert_eq!(surface(app.world_mut(), &at).expect("surface"), swell_answer);
+    }
+
     #[test]
     fn set_without_the_plugin_is_not_found() {
         let mut app = App::new();
@@ -2622,5 +2952,103 @@ mod tests {
         )
         .expect("raycast hole");
         assert_eq!(miss_hole["hit"], json!(false));
+    }
+
+    #[test]
+    fn water_agent_mesh_body_state_set_surface_raycast() {
+        let mut app = App::new();
+        app.insert_resource(WaterSettings::default())
+            .insert_resource(WaterClock::default());
+        let entity = app
+            .world_mut()
+            .spawn(WaterBody::plane([0.0, 1.0, 0.0], [5.0, 5.0], WaterLook::lake()))
+            .id();
+
+        // An L of six triangles at y = 1.5, one arm with reversed winding; the square with
+        // x and z both in 0..6 is the gap.
+        let res = set(
+            app.world_mut(),
+            &json!({
+                "entity": entity.to_bits(),
+                "mesh": {
+                    "vertices": [
+                        [-6.0, 1.5, -6.0], [0.0, 1.5, -6.0], [6.0, 1.5, -6.0], [6.0, 1.5, 0.0],
+                        [0.0, 1.5, 0.0], [-6.0, 1.5, 0.0], [0.0, 1.5, 6.0], [-6.0, 1.5, 6.0]
+                    ],
+                    "indices": [0, 1, 4, 0, 4, 5, 1, 2, 3, 1, 3, 4, 5, 4, 6, 5, 6, 7],
+                    "flow": [
+                        [0.5, 0.0], [0.5, 0.0], [0.5, 0.0], [0.5, 0.0],
+                        [0.5, 0.0], [0.5, 0.0], [0.5, 0.0], [0.5, 0.0]
+                    ],
+                    "depth": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, null]
+                }
+            }),
+        )
+        .expect("set mesh body");
+        let shape = &res["after"]["bodies"][0]["shape"];
+        assert_eq!(shape["kind"], json!("mesh"));
+        assert_eq!(shape["vertices"], json!(8));
+        assert_eq!(shape["triangles"], json!(6));
+        assert_eq!(shape["has_flow"], json!(true));
+        assert_eq!(shape["has_depth"], json!(true));
+        assert_eq!(shape["bounds"], json!([-6.0, -6.0, 6.0, 6.0]));
+        assert_eq!(shape["height_m"], json!([1.5, 1.5]));
+        let area = shape["area_m2"].as_f64().expect("area_m2");
+        assert!((area - 108.0).abs() < 1.0e-3, "three 6 m squares, got {area}");
+
+        // An index past the vertices is refused and leaves the body as it was.
+        let bad = set(
+            app.world_mut(),
+            &json!({
+                "entity": entity.to_bits(),
+                "mesh": { "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "indices": [0, 1, 9] }
+            }),
+        )
+        .expect_err("out-of-range index refused");
+        assert_eq!(bad.code, crate::protocol::INVALID_PARAMS);
+        let both = set(
+            app.world_mut(),
+            &json!({
+                "entity": entity.to_bits(),
+                "mesh": { "vertices": [], "indices": [] },
+                "outline": { "points": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]] }
+            }),
+        )
+        .expect_err("mesh with outline refused");
+        assert_eq!(both.code, crate::protocol::INVALID_PARAMS);
+        assert_eq!(
+            state(app.world_mut()).expect("state")["bodies"][0]["shape"]["triangles"],
+            json!(6)
+        );
+
+        // Each arm is wet at the mesh height; the corner gap is dry.
+        let surf = surface(
+            app.world_mut(),
+            &json!({ "at": [[-3.0, 3.0], [3.0, -3.0], [-3.0, -3.0], [3.0, 3.0]] }),
+        )
+        .expect("water.surface");
+        let list = surf["points"].as_array().expect("points array");
+        for (i, p) in list.iter().take(3).enumerate() {
+            assert_eq!(p["body"], json!(entity.to_bits()), "arm point {i} is wet");
+            let h = p["height"].as_f64().expect("height");
+            assert!(
+                (h - 1.5).abs() < 1.0e-5,
+                "arm point {i} at the mesh height, got {h}"
+            );
+        }
+        assert!(list[3]["body"].is_null(), "corner gap is dry");
+
+        let hit = raycast(
+            app.world_mut(),
+            &json!({ "origin": [3.0, 8.0, -3.0], "direction": [0.0, -1.0, 0.0] }),
+        )
+        .expect("raycast arm");
+        assert_eq!(hit["hit"], json!(true));
+        let miss = raycast(
+            app.world_mut(),
+            &json!({ "origin": [3.0, 8.0, 3.0], "direction": [0.0, -1.0, 0.0] }),
+        )
+        .expect("raycast gap");
+        assert_eq!(miss["hit"], json!(false));
     }
 }

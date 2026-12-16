@@ -617,6 +617,9 @@ fn seed_scene(world: &mut World) -> Result<(), String> {
             .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
             .push(Box::new(command));
     }
+    // Save-time ordering metadata belongs to the sealed scene, not to the scripted edits.
+    let level = world.resource::<regia_editor::level_io::OpenLevel>().id;
+    regia_editor::outliner_columns::stamp_creation_ordinals(world, level);
     world.resource_mut::<UndoStack>().seal();
     Ok(())
 }

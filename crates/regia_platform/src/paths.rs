@@ -1,7 +1,65 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Standard directories behind the `user://`, `cache://` and `logs://` VFS mounts (specs/11 § 4).
+//!
+//! On desktop and iOS, [`DATA_DIR_ENV`] (`REGIA_DATA_DIR`) or [`set_data_dir`] moves them all under
+//! one root: `<root>/user`, `<root>/cache` and `<root>/logs` (ADR-14499).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock};
+
+/// Environment variable that moves every per-user folder under one root (ADR-14499):
+/// `REGIA_DATA_DIR=<root>` puts `user://` at `<root>/user`, `cache://` at `<root>/cache` and
+/// `logs://` (session logs and crash reports) at `<root>/logs`, instead of the OS folders. An empty
+/// value counts as unset; a relative one is resolved against the working directory. Android keeps
+/// its app sandbox and ignores it.
+pub const DATA_DIR_ENV: &str = "REGIA_DATA_DIR";
+
+/// The root set in code with [`set_data_dir`]; it wins over [`DATA_DIR_ENV`].
+static CODE_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Sets (or with `None` clears) the data root in code: the same effect as [`DATA_DIR_ENV`], and it
+/// wins over the variable. For a portable install that keeps its data beside the executable. Call
+/// it before `PlatformPlugin` is built: the VFS mounts and the log folder read the root once, at
+/// start. A relative path is resolved against the working directory. Android ignores it.
+pub fn set_data_dir(root: Option<PathBuf>) {
+    let root = root.map(|root| absolute(&root));
+    *CODE_DATA_DIR.write().unwrap_or_else(PoisonError::into_inner) = root;
+}
+
+/// The data root in effect: the one from [`set_data_dir`], else [`DATA_DIR_ENV`] (absolute);
+/// `None` when neither is set and the OS folders apply. Always `None` on Android.
+#[must_use]
+pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    let code = CODE_DATA_DIR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    resolve_data_dir(code, regia_core::brand::env_var_os(DATA_DIR_ENV))
+}
+
+/// The root from the code setting and the variable's value: the code setting first, then a
+/// non-empty variable made absolute.
+fn resolve_data_dir(code: Option<PathBuf>, env: Option<OsString>) -> Option<PathBuf> {
+    code.or_else(|| {
+        env.filter(|value| !value.is_empty())
+            .map(|value| absolute(Path::new(&value)))
+    })
+}
+
+/// `path` made absolute against the working directory; unchanged when that fails.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `<data root>/<folder>` when a data root is set (ADR-14499).
+#[cfg(not(target_os = "android"))]
+fn under_data_dir(folder: &str) -> Option<PathBuf> {
+    data_dir().map(|root| root.join(folder))
+}
 
 /// Name of the running executable without extension, used to separate apps' data on desktop.
 pub fn exe_stem() -> String {
@@ -12,11 +70,13 @@ pub fn exe_stem() -> String {
 }
 
 /// Desktop `user://`: `<data dir>/RegiaEngine/<exe name>` (`~/.local/share/...` on Linux,
-/// `%APPDATA%\...` on Windows). A directory under the name from before the rename is moved to the
-/// current name on first use (`regia_core::brand::user_app_dir`, ADR-1388).
+/// `%APPDATA%\...` on Windows), or `<root>/user` under a [`data_dir`] root. A directory under the
+/// name from before the rename is moved to the current name on first use
+/// (`regia_core::brand::user_app_dir`, ADR-1388).
 #[cfg(not(target_os = "android"))]
 pub fn user_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| regia_core::brand::user_app_dir(&d, &exe_stem()))
+    under_data_dir("user")
+        .or_else(|| dirs::data_dir().map(|d| regia_core::brand::user_app_dir(&d, &exe_stem())))
 }
 
 /// Android `user://`: the app's internal data path. `None` until `PlatformPlugin` has been built
@@ -27,10 +87,11 @@ pub fn user_dir() -> Option<PathBuf> {
 }
 
 /// Desktop `cache://`: `<cache dir>/RegiaEngine/<exe name>` (`~/.cache/...` on Linux,
-/// `%LOCALAPPDATA%\...` on Windows).
+/// `%LOCALAPPDATA%\...` on Windows), or `<root>/cache` under a [`data_dir`] root.
 #[cfg(not(target_os = "android"))]
 pub fn cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| regia_core::brand::user_app_dir(&d, &exe_stem()))
+    under_data_dir("cache")
+        .or_else(|| dirs::cache_dir().map(|d| regia_core::brand::user_app_dir(&d, &exe_stem())))
 }
 
 /// Android `cache://`: `Context.getCacheDir()` when the activity answers, `<internal data>/cache`
@@ -43,10 +104,12 @@ pub fn cache_dir(app: &crate::AndroidApp) -> Option<PathBuf> {
 /// Desktop local (non-roaming) app data: `<local data dir>/RegiaEngine/<exe name>`
 /// (`%LOCALAPPDATA%\...` on Windows, the same directory as [`user_dir`] on Linux and macOS).
 /// Machine-specific files that should not travel with a roaming Windows profile live here:
-/// crash bundles and minidumps ([`feedback_dir_for`], ADR-525).
+/// crash bundles and minidumps ([`feedback_dir_for`], ADR-525). Under a [`data_dir`] root, which
+/// never roams, it is `<root>/user`, the same directory as [`user_dir`].
 #[cfg(not(target_os = "android"))]
 pub fn local_data_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| regia_core::brand::user_app_dir(&d, &exe_stem()))
+    under_data_dir("user")
+        .or_else(|| dirs::data_local_dir().map(|d| regia_core::brand::user_app_dir(&d, &exe_stem())))
 }
 
 /// Bytes this process may still write on the volume that holds `path`. `path` need not exist yet:
@@ -164,12 +227,12 @@ pub fn feedback_dir_for(user_host: Option<PathBuf>) -> Option<PathBuf> {
 /// The Windows `Saved Games` known folder, where games conventionally keep save files; `None`
 /// elsewhere (Linux and Android saves live under [`user_dir`]). Settings stay in [`user_dir`]
 /// (`%APPDATA%`); only a game that wants its saves where Windows players look for them asks for
-/// this folder.
+/// this folder. Under a [`data_dir`] root it is `<root>/saved-games` (still Windows only).
 #[cfg(not(target_os = "android"))]
 pub fn saved_games_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        crate::platform::saved_games_dir()
+        under_data_dir("saved-games").or_else(crate::platform::saved_games_dir)
     }
     #[cfg(not(windows))]
     {
@@ -177,10 +240,11 @@ pub fn saved_games_dir() -> Option<PathBuf> {
     }
 }
 
-/// Default directory for session logs on desktop: `logs://`, i.e. `<user dir>/logs`.
+/// Default directory for session logs and crash reports on desktop: `logs://`, i.e.
+/// `<user dir>/logs`, or `<root>/logs` under a [`data_dir`] root.
 #[cfg(not(target_os = "android"))]
 pub fn default_log_dir() -> Option<PathBuf> {
-    user_dir().map(|d| d.join("logs"))
+    under_data_dir("logs").or_else(|| user_dir().map(|d| d.join("logs")))
 }
 
 /// Default directory for session logs on Android: `logs://`, i.e. `<internal data path>/logs`.
@@ -191,14 +255,15 @@ pub fn default_log_dir(app: &crate::AndroidApp) -> Option<PathBuf> {
 
 /// Platform pictures directory for photo stills (ADR-8415).
 ///
-/// Desktop: the OS pictures folder (`dirs::picture_dir`). Android: `<internal data>/pictures`.
-/// There is no game-named subfolder. Callers that must not touch the real folder pass their own
-/// directory to photo mode instead of calling this.
+/// Desktop: the OS pictures folder (`dirs::picture_dir`), or `<root>/pictures` under a
+/// [`data_dir`] root. Android: `<internal data>/pictures`. There is no game-named subfolder.
+/// Callers that must not touch the real folder pass their own directory to photo mode instead of
+/// calling this.
 #[must_use]
 pub fn pictures_dir() -> Option<PathBuf> {
     #[cfg(not(target_os = "android"))]
     {
-        dirs::picture_dir()
+        under_data_dir("pictures").or_else(dirs::picture_dir)
     }
     #[cfg(target_os = "android")]
     {
@@ -209,6 +274,20 @@ pub fn pictures_dir() -> Option<PathBuf> {
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_code_root_wins_and_an_empty_variable_is_unset() {
+        let code = std::env::temp_dir().join("portable").join("partner-game");
+        let env_root = std::env::temp_dir().join("env-root");
+        let env = Some(env_root.clone().into_os_string());
+        assert_eq!(resolve_data_dir(Some(code.clone()), env.clone()), Some(code));
+        assert_eq!(resolve_data_dir(None, env), Some(env_root));
+        assert_eq!(resolve_data_dir(None, Some(OsString::new())), None);
+        assert_eq!(resolve_data_dir(None, None), None);
+        let relative = resolve_data_dir(None, Some(OsString::from("portable-data")));
+        let cwd = std::env::current_dir().expect("the working directory");
+        assert_eq!(relative, Some(cwd.join("portable-data")));
+    }
 
     #[test]
     fn free_space_asks_the_nearest_existing_ancestor() {

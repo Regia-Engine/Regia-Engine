@@ -27,7 +27,7 @@ keep-content branch-triage.tsv
 keep-content xtask/release-notes-baseline.txt
 keep-content docs/ci/docs-links.toml
 keep-text lane/sprint-fix-auto-ferrite_
-keep-text ferrite-do27-sheet.png
+keep-text ferrite-partner-sheet.png
 # Generated from the book (`cargo xtask manual`); the book itself is checked.
 keep-content docs/manual/manual.html
 
@@ -100,7 +100,7 @@ keep-text /srv/build-bulk/ferrite
 keep-text /srv/build-fast2/ferrite
 keep-text /srv/build-fast/ferrite
 keep-text /srv/fast2/ferrite
-keep-text /srv/build-bulk/do27/ferrite_bake
+keep-text /srv/build-bulk/partner/ferrite_bake
 # The pre-rename GPU card locks: repository tools take `/tmp/regia-gpu-<n>.lock` first, then this
 # one, so they exclude the host tools that take only the old lock (ADR-8670). Keep it until every
 # host tool has moved.
@@ -111,9 +111,9 @@ keep-text HOME/ferrite-out
 keep-text HOME/ferrite-prof
 keep-text regia-scratch
 keep-text ferrite-farm
-keep-text ferrite-do27-content
+keep-text ferrite-partner-content
 keep-text ferrite-nvme-src
-# Direct Order 27's own names: its `shell-ferrite/` directory and its `assets_ferrite/` content tree.
+# A partner game's own names: its `shell-ferrite/` directory and its `assets_ferrite/` content tree.
 keep-text shell-ferrite
 keep-text assets_ferrite
 # The repository directory on the owner's machines (renamed separately, ADR-1388 § repo).

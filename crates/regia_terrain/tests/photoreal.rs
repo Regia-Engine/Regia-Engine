@@ -575,7 +575,7 @@ fn sim_delta_view_renders() {
         }
         TerrainMap::from_heights(n, n, heights, 256.0, 16.0, -2.0).expect("visual")
     };
-    // The sim grid: the same base at half resolution (the DO27 shape: coarse sim ground).
+    // The sim grid: the same base at half resolution (the partner game shape: coarse sim ground).
     let n = 129u32;
     let mut heights = Vec::with_capacity((n * n) as usize);
     for row in 0..n {
@@ -1016,7 +1016,7 @@ fn assert_flag(pixels: &[u8], kind: &str) {
     );
 }
 
-/// Debug view 7 uses the DO27 bounds: ±0.25 m on driveable ground, ±2 m on cliffs.
+/// Debug view 7 uses the partner game bounds: ±0.25 m on driveable ground, ±2 m on cliffs.
 /// A 1 m cliff error stays blue; the old 0.5 m heat painted it red.
 #[test]
 fn agreement_view_flags_driveable_and_cliff_bounds() {
@@ -1079,7 +1079,7 @@ fn agreement_view_flags_driveable_and_cliff_bounds() {
 /// glTF ORM occlusion (R) occludes indirect light, as glTF 2.0 § 3.9.4 defines
 /// `occlusionTexture`: AO 0 crushes the sky-lit (ambient-only) ground and leaves the
 /// sunlit albedo alone. ADR-060 (terrain round 5) moved it from the albedo, where it also
-/// dimmed the sun (DO27's snow ORM averages 0.55 and dune sand 0.36: their sunlit ground
+/// dimmed the sun (a partner game's snow ORM averages 0.55 and dune sand 0.36: their sunlit ground
 /// printed 2–3× under its reflectance).
 #[test]
 fn orm_occlusion_darkens_indirect_light_not_the_albedo() {

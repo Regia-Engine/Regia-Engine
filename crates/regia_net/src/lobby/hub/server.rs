@@ -553,8 +553,11 @@ impl HubServer {
 
     /// Installs the request policy (ADR-11065; see [`HubRequestPolicy`]). From now
     /// on every `Create`, lobby-data and member-data write, session confirmation, join, list,
-    /// reach offer and reach ask is checked by it after the core's own checks and before anything
-    /// changes; a refusal leaves the hub as it was. Replaces an earlier policy.
+    /// reach offer and reach ask, every `Hello`'s handle and every chat line is checked by it after
+    /// the core's own checks and before anything changes; a refusal leaves the hub as it was, and a
+    /// chat rewrite ([`HubRequestPolicy::check_chat`]) is what the hub keeps and sends. Sessions
+    /// connected before it was installed keep their handles until they reconnect. Replaces an
+    /// earlier policy.
     ///
     /// Returns the lobbies that already exist and that the policy refuses as a `Create` of their
     /// current data (lobbies created before it was installed). They are not changed; joins, offers
@@ -700,6 +703,8 @@ impl HubServer {
         now_ms: u64,
     ) -> Result<MemberId, HubError> {
         let handle = clean_handle(handle, self.settings.handle_max_bytes)?;
+        let verdict = self.handle_verdict(identity, &handle, now_ms);
+        self.count_policy(verdict)?;
         let key = fold(&handle);
         if let Some(id) = identity.and_then(|i| self.by_identity.get(&i).copied()) {
             let Some(s) = self.sessions.get_mut(&id) else {
@@ -1606,36 +1611,20 @@ impl HubServer {
     ) -> Result<(), HubError> {
         self.touch(member, now_ms)?;
         let text = text.trim();
-        if check_chat(text).is_err() || text.chars().count() > self.settings.chat_max_chars {
+        if !self.chat_text_ok(text) {
             return Err(HubError::ChatInvalid);
         }
         let per_sec = self.settings.chat_per_sec;
         let history = self.settings.chat_history;
-        let from_handle = self
-            .sessions
-            .get(&member)
-            .map(|s| s.handle.clone())
-            .unwrap_or_default();
-        let (recipients, mark): (Vec<MemberId>, ChatMark) = match scope {
+        // Every read-only check runs before the policy, and nothing (rate windows, sequence
+        // numbers, history) changes until it allowed the line: a refused line costs nothing.
+        match scope {
             ChatScope::Global => {
                 // Every session receives every global line: the hub as a whole takes a bounded rate.
                 let hub_rate = self.settings.global_chat_per_sec;
-                self.global_chat_times
-                    .retain(|t| now_ms.saturating_sub(*t) < 1000);
-                if self.global_chat_times.len() >= hub_rate {
-                    return Err(HubError::ChatRateLimited);
-                }
+                rate_open(&mut self.global_chat_times, now_ms, hub_rate)?;
                 let session = self.sessions.get_mut(&member).ok_or(HubError::NoSession)?;
-                admit(&mut session.chat_times, now_ms, per_sec)?;
-                self.global_chat_times.push(now_ms);
-                self.global_chat_seq += 1;
-                let seq = self.global_chat_seq;
-                self.global_chat
-                    .push_back((seq, member, from_handle.clone(), text.to_owned()));
-                while self.global_chat.len() > history {
-                    self.global_chat.pop_front();
-                }
-                (self.sessions.keys().copied().collect(), ChatMark::Global(seq))
+                rate_open(&mut session.chat_times, now_ms, per_sec)?;
             }
             ChatScope::Lobby(lobby) => {
                 let key = self.sessions.get(&member).and_then(|s| s.identity);
@@ -1646,11 +1635,47 @@ impl HubServer {
                 if room.muted.contains(&member) || key.is_some_and(|k| room.muted_keys.contains(&k)) {
                     return Err(HubError::Muted);
                 }
-                admit(room.chat_times.entry(member).or_default(), now_ms, per_sec)?;
+                rate_open(room.chat_times.entry(member).or_default(), now_ms, per_sec)?;
+            }
+        }
+        let verdict = self.chat_verdict(member, scope, text, now_ms);
+        let text = match verdict {
+            Ok(None) => text.to_owned(),
+            Ok(Some(rewrite)) => {
+                let rewrite = rewrite.trim();
+                if !self.chat_text_ok(rewrite) {
+                    return Err(HubError::ChatInvalid);
+                }
+                rewrite.to_owned()
+            }
+            Err(e) => return self.count_policy(Err(e)),
+        };
+        let from_handle = self
+            .sessions
+            .get(&member)
+            .map(|s| s.handle.clone())
+            .unwrap_or_default();
+        let (recipients, mark): (Vec<MemberId>, ChatMark) = match scope {
+            ChatScope::Global => {
+                let session = self.sessions.get_mut(&member).ok_or(HubError::NoSession)?;
+                session.chat_times.push(now_ms);
+                self.global_chat_times.push(now_ms);
+                self.global_chat_seq += 1;
+                let seq = self.global_chat_seq;
+                self.global_chat
+                    .push_back((seq, member, from_handle.clone(), text.clone()));
+                while self.global_chat.len() > history {
+                    self.global_chat.pop_front();
+                }
+                (self.sessions.keys().copied().collect(), ChatMark::Global(seq))
+            }
+            ChatScope::Lobby(lobby) => {
+                let room = self.rooms.get_mut(&lobby).ok_or(LobbyError::NotInLobby)?;
+                room.chat_times.entry(member).or_default().push(now_ms);
                 room.chat_seq += 1;
                 let seq = room.chat_seq;
                 room.chat
-                    .push_back((seq, member, from_handle.clone(), text.to_owned()));
+                    .push_back((seq, member, from_handle.clone(), text.clone()));
                 while room.chat.len() > history {
                     room.chat.pop_front();
                 }
@@ -1661,12 +1686,17 @@ impl HubServer {
             scope,
             from: member,
             from_handle,
-            text: text.to_owned(),
+            text,
         };
         for r in recipients {
             self.push_marked(r, event.clone(), mark);
         }
         Ok(())
+    }
+
+    /// Whether `text` (already trimmed) passes the hub's own chat checks.
+    fn chat_text_ok(&self, text: &str) -> bool {
+        check_chat(text).is_ok() && text.chars().count() <= self.settings.chat_max_chars
     }
 
     /// The lobby's kept chat lines, oldest first (at most [`HubSettings::chat_history`]).
@@ -2646,6 +2676,59 @@ impl HubServer {
         };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| policy.check(&context, view))) {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(HubError::Policy(e.code())),
+            Err(_) => Err(HubError::Policy(super::POLICY_FAILED)),
+        }
+    }
+
+    /// The policy's verdict on a `Hello` for `handle` (`Ok` without a policy). No session exists
+    /// yet: the context carries only the proved key.
+    fn handle_verdict(&self, identity: Option<PlayerKey>, handle: &str, now_ms: u64) -> Result<(), HubError> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        let context = HubRequestContext {
+            member: None,
+            handle: None,
+            identity,
+            now_ms,
+        };
+        let view = HubRequestView::Handle { handle };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| policy.check(&context, &view))) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(HubError::Policy(e.code())),
+            Err(_) => Err(HubError::Policy(super::POLICY_FAILED)),
+        }
+    }
+
+    /// The policy's verdict on a chat line from `member` (`Ok(None)` without a policy):
+    /// `Ok(Some(text))` is its rewrite.
+    fn chat_verdict(
+        &self,
+        member: MemberId,
+        scope: ChatScope,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<Option<String>, HubError> {
+        let Some(policy) = &self.policy else {
+            return Ok(None);
+        };
+        let session = self.sessions.get(&member);
+        let context = HubRequestContext {
+            member: Some(member),
+            handle: session.map(|s| s.handle.as_str()),
+            identity: session.and_then(|s| s.identity),
+            now_ms,
+        };
+        let room = match scope {
+            ChatScope::Global => None,
+            ChatScope::Lobby(lobby) => self.room_view(lobby),
+        };
+        let view = HubRequestView::Chat { room, text };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            policy.check_chat(&context, &view)
+        })) {
+            Ok(Ok(rewrite)) => Ok(rewrite),
             Ok(Err(e)) => Err(HubError::Policy(e.code())),
             Err(_) => Err(HubError::Policy(super::POLICY_FAILED)),
         }
@@ -4271,12 +4354,13 @@ fn data_bytes(data: &BTreeMap<String, String>) -> usize {
     data.iter().map(|(k, v)| k.len() + v.len()).sum()
 }
 
-fn admit(window: &mut Vec<u64>, now_ms: u64, per_sec: usize) -> Result<(), HubError> {
+/// Drops the stamps older than one second from a chat rate window and checks it has room for one
+/// more line. The caller records the line's stamp once the line is sent.
+fn rate_open(window: &mut Vec<u64>, now_ms: u64, per_sec: usize) -> Result<(), HubError> {
     window.retain(|t| now_ms.saturating_sub(*t) < 1000);
     if window.len() >= per_sec {
         return Err(HubError::ChatRateLimited);
     }
-    window.push(now_ms);
     Ok(())
 }
 

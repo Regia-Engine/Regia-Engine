@@ -664,7 +664,7 @@ fn offscreen(world: &World, entity: Entity, ctx: &ChildCtx) -> bool {
     let scale = computed.scale.max(0.001);
     // Shadow quads extend past the caster (`UiQuad::shadow_margin` is `(blur * 1.5).ceil()`).
     let mut expanded = rect;
-    if let Some(shadow) = world.get::<Shadow>(entity) {
+    if let Some(shadow) = cast_shadow(world, entity) {
         let margin = ((shadow.blur * scale).max(0.01) * 1.5).ceil();
         let offset = [shadow.offset[0] * scale, shadow.offset[1] * scale];
         expanded = union_rect(
@@ -710,6 +710,15 @@ fn offscreen(world: &World, entity: Entity, ctx: &ChildCtx) -> bool {
         || style.is_some_and(|s| {
             s.overflow[0] == crate::style::Overflow::Clip || s.overflow[1] == crate::style::Overflow::Clip
         })
+}
+
+/// The drop shadow `entity` casts: its explicit [`Shadow`] component, else the shadow its theme
+/// elevation step resolves to ([`Themed::elevation_shadow`]).
+fn cast_shadow(world: &World, entity: Entity) -> Option<Shadow> {
+    world
+        .get::<Shadow>(entity)
+        .copied()
+        .or_else(|| world.get::<Themed>(entity).and_then(|t| t.elevation_shadow))
 }
 
 /// Emits `entity`'s quads into `out` and, when `descend`, its subtree's. Returns the context its
@@ -785,7 +794,7 @@ fn walk(
     let themed = world.get::<Themed>(entity).copied();
 
     // Shadow first (behind everything): the caster's own rounded rect, offset and blurred.
-    if let Some(shadow) = world.get::<Shadow>(entity) {
+    if let Some(shadow) = cast_shadow(world, entity) {
         let offset = [shadow.offset[0] * scale, shadow.offset[1] * scale];
         let radius = themed
             .and_then(|t| t.radius)

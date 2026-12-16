@@ -93,6 +93,15 @@ pub struct ActionState {
     /// not report the press to frame-level readers a second time, on a later frame (partner request R94,
     /// ADR-11183). Every fixed step clears it; [`clear_frame_edges`] does not.
     edge_previewed: bool,
+    /// The action was `Triggered` on some evaluation of the current frame; cleared at the start
+    /// of every frame ([`clear_frame_edges`]). A `Hold` that fires on the first of two fixed
+    /// steps has left `Triggered` by the end of the frame, so once-per-frame readers need this.
+    frame_triggered: bool,
+    /// The zero-step-frame fallback already reported a `Triggered` to the frame-level view since
+    /// the last fixed step; the fixed step that reaches the same trigger does not report it on a
+    /// second frame. Kept apart from `edge_previewed`, which a `Started` preview also sets, so a
+    /// previewed start cannot hide a later fire. Every fixed step clears it.
+    triggered_previewed: bool,
     /// The player's input assist bookkeeping (ADR-2646).
     assist: crate::assist::AssistState,
 }
@@ -113,6 +122,8 @@ impl ActionState {
             pulse_timer: 0.0,
             frame_fired: false,
             edge_previewed: false,
+            frame_triggered: false,
+            triggered_previewed: false,
             assist: crate::assist::AssistState::default(),
         }
     }
@@ -148,6 +159,19 @@ impl ActionState {
     /// [`ActionState::just_pressed`] still fires on exactly one fixed step.
     pub fn just_pressed_this_frame(&self) -> bool {
         self.frame_fired
+    }
+
+    /// True when the action was [`ActionPhase::Triggered`] on any evaluation of the current
+    /// frame: the frame-level view of a trigger firing, for readers that run once per frame
+    /// (`Update` systems, UI, agents). The phase alone can miss it: on a frame that runs two fixed
+    /// steps, a `Hold` that fires on the first step reads `Ongoing` after the second.
+    ///
+    /// Each firing is reported on one frame at every display rate, like
+    /// [`ActionState::just_pressed_this_frame`]: a `Tap` released on a frame that runs no fixed
+    /// step is reported on that frame, and the later fixed step that fires the same tap does not
+    /// report it again. Stays true from the firing evaluation to the end of the frame.
+    pub fn triggered_this_frame(&self) -> bool {
+        self.frame_triggered
     }
 }
 
@@ -191,6 +215,14 @@ pub struct Actions {
     /// Whether each binding's `Hold` has fired during its current press. Like the elapsed time
     /// and tap window, this is step state: a sibling cannot consume or rearm another hold.
     binding_hold_fired: BTreeMap<BindingKey, bool>,
+    /// The frame whose device press edge each binding last registered, so the several
+    /// evaluations of one frame (its fixed steps, or the fallback) register one press once.
+    binding_press_frame: BTreeMap<BindingKey, u64>,
+    /// Device press edges the zero-step-frame fallback registered for the next fixed step: a
+    /// release and a press that both land between two fixed steps leave the key down at both
+    /// steps, so the step reads this instead of a level change. Step state: the next fixed step
+    /// consumes every entry.
+    binding_repress: BTreeSet<BindingKey>,
 }
 
 /// One player's action states.
@@ -245,6 +277,16 @@ impl Actions {
     /// True on a frame whose phase is [`ActionPhase::Triggered`].
     pub fn triggered(&self, name: &str) -> bool {
         self.phase(name) == ActionPhase::Triggered
+    }
+
+    /// The frame-level view of [`Actions::triggered`] (player 0, see
+    /// [`ActionState::triggered_this_frame`]): true when the action was `Triggered` on any
+    /// evaluation of the current frame. Unknown names return `false`.
+    pub fn triggered_this_frame(&self, name: &str) -> bool {
+        self.player(0)
+            .states
+            .get(name)
+            .is_some_and(|s| s.triggered_this_frame())
     }
 
     /// Seconds the action has been continuously actuated; 0 while idle.
@@ -560,6 +602,19 @@ struct BindingSample<'a> {
     key: BindingKey,
     value: Vec3,
     triggers: &'a [crate::Trigger],
+    /// The device pressed this binding again since the last fixed step (see
+    /// `Actions::binding_repress`): its trigger reads the previous sample as up.
+    re_pressed: bool,
+}
+
+/// Whether a binding's triggers react to a fresh press the way a level change from up to down
+/// does: the default `Down`, and explicit `Down`/`Pressed`. Timed and release-driven triggers
+/// (`Hold`, `Tap`, `Released`, `Pulse`, `Chord`) keep reading the level, so a release and a
+/// press that both fall between two fixed steps do not restart their timers.
+fn press_edge_triggers(triggers: &[crate::Trigger]) -> bool {
+    triggers
+        .iter()
+        .all(|trigger| matches!(trigger, crate::Trigger::Down | crate::Trigger::Pressed))
 }
 
 /// Runs one binding's triggers. An empty list is [`crate::Trigger::Down`]. A [`crate::Trigger::Chord`]
@@ -804,6 +859,8 @@ fn evaluate_actions_impl(
                 state.assist = previous.assist;
                 state.frame_fired = previous.frame_fired;
                 state.edge_previewed = previous.edge_previewed;
+                state.frame_triggered = previous.frame_triggered;
+                state.triggered_previewed = previous.triggered_previewed;
                 state.seen_actuated = previous.seen_actuated;
                 state.step_active = previous.step_active;
                 // `frame_fired` is frame-level: carried across this frame's steps (cleared in
@@ -878,6 +935,23 @@ fn evaluate_actions_impl(
                     // nothing, and a level trigger that was held can complete.
                     Vec3::ZERO
                 };
+                // A device press edge on a binding that was already down at the previous
+                // evaluation is a release and a press in between: register it once per frame.
+                // The fallback leaves it for the next fixed step, which reads every pending
+                // press and then drops them all.
+                let device_pressed = eligible
+                    && kind == ActionKind::Button
+                    && press_edge_triggers(&binding.triggers)
+                    && binding.input.device_just_pressed(&devices);
+                let fresh_press = device_pressed && actions.binding_press_frame.get(&key) != Some(&frame);
+                if fresh_press {
+                    actions.binding_press_frame.insert(key.clone(), frame);
+                    if persistence == StepPersistence::FrameOnly {
+                        actions.binding_repress.insert(key.clone());
+                    }
+                }
+                let re_pressed = fresh_press
+                    || (persistence == StepPersistence::Full && actions.binding_repress.contains(&key));
                 if value != Vec3::ZERO {
                     if context.consume_lower {
                         marks.push(&binding.input);
@@ -889,6 +963,7 @@ fn evaluate_actions_impl(
                     key,
                     value,
                     triggers: binding.triggers.as_slice(),
+                    re_pressed,
                 });
             }
             for mark in marks {
@@ -975,6 +1050,11 @@ fn evaluate_actions_impl(
             // One pulse timer per action. The first Pulse binding that is down steps it;
             // a later one that is also down must not step it again this evaluation.
             let mut pulse_lock: Option<f32> = None;
+            // Whether a binding that was down at the previous evaluation stayed down without a
+            // re-press, and whether one was re-pressed: an action held only through re-pressed
+            // bindings starts again, one held through any unbroken binding does not.
+            let mut held_through = false;
+            let mut re_pressed_any = false;
             for sample in samples.iter().filter(|sample| sample.action == name.as_str()) {
                 saw_binding = true;
                 let device_down = sample.value != Vec3::ZERO;
@@ -993,7 +1073,15 @@ fn evaluate_actions_impl(
                 } else {
                     device_down && current_actuated
                 };
-                let was_bit = if action_level { *was_raw } else { was_binding };
+                let mut was_bit = if action_level { *was_raw } else { was_binding };
+                if !action_level && was_bit && actuated_bit {
+                    if sample.re_pressed {
+                        was_bit = false;
+                        re_pressed_any = true;
+                    } else {
+                        held_through = true;
+                    }
+                }
                 // `Hold` and `Tap` time this binding's own press. Under an action-level value
                 // (an injection, an assist that changes whether the action is down) they keep
                 // the action's `elapsed`, as every binding then sees one value.
@@ -1085,7 +1173,8 @@ fn evaluate_actions_impl(
             // going down while the action is already held does not restart it. Triggered
             // still wins, so a Pressed binding fires beside a held Down binding, and a
             // Released binding still fires on the frame the value returns to zero.
-            if *was_active && phase == ActionPhase::Started {
+            let was_active = *was_active && !(re_pressed_any && !held_through);
+            if was_active && phase == ActionPhase::Started {
                 phase = ActionPhase::Ongoing;
             }
             state.phase = phase;
@@ -1129,8 +1218,23 @@ fn evaluate_actions_impl(
                     }
                 }
             }
+            // The same once-per-firing rule for the frame-level `Triggered` view.
+            if state.phase == ActionPhase::Triggered {
+                match persistence {
+                    StepPersistence::Full => {
+                        if !state.triggered_previewed {
+                            state.frame_triggered = true;
+                        }
+                    }
+                    StepPersistence::FrameOnly => {
+                        state.frame_triggered = true;
+                        state.triggered_previewed = true;
+                    }
+                }
+            }
             if persistence == StepPersistence::Full {
                 state.edge_previewed = false;
+                state.triggered_previewed = false;
             }
             state.elapsed = if state.actuated { state.elapsed + dt } else { 0.0 };
             state.step_active = state.actuated;
@@ -1168,7 +1272,11 @@ fn evaluate_actions_impl(
         actions.binding_elapsed = fresh_elapsed;
         actions.binding_tap_open = fresh_tap;
         actions.binding_hold_fired = fresh_hold;
+        actions.binding_repress.clear();
     }
+    actions
+        .binding_press_frame
+        .retain(|key, _| fresh_bindings.contains_key(key));
     actions.binding_seen = fresh_bindings;
     // A player no longer listed anywhere is gone: drop its states and smoothing so a held
     // button cannot read as down forever after the player leaves.
@@ -1241,6 +1349,7 @@ pub fn clear_frame_edges(mut actions: ResMut<Actions>) {
     for player in actions.players.values_mut() {
         for state in player.states.values_mut() {
             state.frame_fired = false;
+            state.frame_triggered = false;
         }
     }
 }

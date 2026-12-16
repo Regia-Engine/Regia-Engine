@@ -120,13 +120,79 @@ pub fn scan(root: &Path) -> Hierarchy {
     Hierarchy { graphs, orphans }
 }
 
-/// Where an instance chain ends (RF-024, ADR-10615).
+/// Where an instance chain ends (RF-024, ADR-10615), with what each level of it sets
+/// (ADR-13194).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChainGraph {
     /// The `.matgraph.ron` (or library name) at the end of the chain.
     pub graph: PathBuf,
     /// Every `.matinst.ron` the walk visited, the given parent first (canonical paths).
     pub instances: Vec<PathBuf>,
+    /// Each instance of [`Self::instances`] as stored, in the same order.
+    pub levels: Vec<MaterialInstance>,
+    /// The overrides of every level merged, the nearer level winning; `parent` is the graph
+    /// reference the chain ends at. No overrides when the parent is a graph.
+    pub inherited: MaterialInstance,
+}
+
+/// Which level of an instance chain sets one value (ADR-13194).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueOrigin {
+    /// The open instance overrides it.
+    Here,
+    /// A parent instance overrides it: the index into [`ChainGraph::instances`] (0 = the
+    /// direct parent).
+    Level(usize),
+    /// No instance of the chain overrides it: the graph's default.
+    Graph,
+}
+
+/// The kind of an override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverrideKind {
+    /// A parameter.
+    Param,
+    /// A texture.
+    Texture,
+    /// A static switch.
+    Switch,
+}
+
+impl OverrideKind {
+    /// `param`, `texture` or `switch`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Param => "param",
+            Self::Texture => "texture",
+            Self::Switch => "switch",
+        }
+    }
+}
+
+/// True when `instance` overrides `name` of `kind`.
+#[must_use]
+pub fn overrides(instance: &MaterialInstance, kind: OverrideKind, name: &str) -> bool {
+    match kind {
+        OverrideKind::Param => instance.params.contains_key(name),
+        OverrideKind::Texture => instance.textures.contains_key(name),
+        OverrideKind::Switch => instance.switches.contains_key(name),
+    }
+}
+
+impl ChainGraph {
+    /// The level that sets `name` of `kind` for `open`, an instance whose parent is this chain:
+    /// `open` itself, else the nearest parent instance that overrides it, else the graph.
+    #[must_use]
+    pub fn origin(&self, open: &MaterialInstance, kind: OverrideKind, name: &str) -> ValueOrigin {
+        if overrides(open, kind, name) {
+            return ValueOrigin::Here;
+        }
+        self.levels
+            .iter()
+            .position(|level| overrides(level, kind, name))
+            .map_or(ValueOrigin::Graph, ValueOrigin::Level)
+    }
 }
 
 /// The graph file a parent file stands for: `parent` itself when it is a graph, else the end of
@@ -143,6 +209,8 @@ pub fn chain_graph_file(parent: &Path, root: Option<&Path>) -> Result<ChainGraph
         return Ok(ChainGraph {
             graph: parent.to_path_buf(),
             instances: Vec::new(),
+            levels: Vec::new(),
+            inherited: MaterialInstance::new(parent.to_string_lossy()),
         });
     }
     let load = |file: &Path| -> Result<MaterialInstance, String> {
@@ -152,6 +220,7 @@ pub fn chain_graph_file(parent: &Path, root: Option<&Path>) -> Result<ChainGraph
     };
     let start = load(parent)?;
     let mut instances = vec![canonical(parent.to_path_buf())];
+    let mut levels = vec![start.clone()];
     let mut naming = parent.to_path_buf();
     let merged =
         regia_matgraph::instance::resolve_chain(&start, &parent.to_string_lossy(), &mut |reference| {
@@ -163,12 +232,44 @@ pub fn chain_graph_file(parent: &Path, root: Option<&Path>) -> Result<ChainGraph
                 super::instance_parent_path(Some(naming.as_path()), root, reference).map_err(parent_err)?;
             let loaded = load(&file).map_err(parent_err)?;
             instances.push(canonical(file.clone()));
+            levels.push(loaded.clone());
             naming = file;
             Ok(loaded)
         })
         .map_err(|e| format!("{e} ({})", e.code()))?;
     let graph = super::instance_parent_path(Some(naming.as_path()), root, &merged.parent)?;
-    Ok(ChainGraph { graph, instances })
+    Ok(ChainGraph {
+        graph,
+        instances,
+        levels,
+        inherited: merged,
+    })
+}
+
+/// The graph an instance whose parent file is `parent` draws over: the graph at the end of the
+/// chain with the parent instances' overrides as its defaults, so the open instance's
+/// non-overridden values, its preview and its compile show what it inherits (ADR-13194).
+/// An inherited parameter whose type differs from the declaration is skipped (the cook rejects
+/// that chain; the declaration keeps its type); a color stored as a vector, or the reverse,
+/// counts as the declared type.
+///
+/// # Errors
+///
+/// As [`chain_graph_file`], or the graph does not read or parse.
+pub fn chain_parent_graph(parent: &Path, root: Option<&Path>) -> Result<(ChainGraph, MaterialGraph), String> {
+    let chain = chain_graph_file(parent, root)?;
+    let text = std::fs::read_to_string(&chain.graph)
+        .map_err(|e| format!("cannot read the parent {}: {e}", chain.graph.display()))?;
+    let graph = MaterialGraph::from_ron(&text)
+        .map_err(|e| format!("cannot load the parent {}: {e}", chain.graph.display()))?;
+    let mut fitting = chain.inherited.clone();
+    fitting.params.retain(|name, value| {
+        graph.params.iter().any(|d| {
+            &d.name == name && super::model::as_declared(d.value, *value).value_type() == d.value.value_type()
+        })
+    });
+    let graph = super::model::instance_view(&graph, &fitting);
+    Ok((chain, graph))
 }
 
 /// The `parent` reference that resolves from an instance at `instance` to `parent` the way the
@@ -309,7 +410,8 @@ pub fn reparent_open(world: &mut World, parent: &Path) -> Result<ReparentReport,
     };
     // A parent that is an instance stands for the graph at the end of its chain (RF-024,
     // ADR-10615); a chain that leads back to the open instance would be a ring.
-    let chain = chain_graph_file(parent, root.as_deref())?;
+    // The graph carries the new chain's inherited values as its defaults (ADR-13194).
+    let (chain, graph) = chain_parent_graph(parent, root.as_deref())?;
     if let Some(open) = instance_path.as_deref().map(|p| canonical(p.to_path_buf()))
         && chain.instances.contains(&open)
     {
@@ -318,10 +420,6 @@ pub fn reparent_open(world: &mut World, parent: &Path) -> Result<ReparentReport,
             parent.display()
         ));
     }
-    let text = std::fs::read_to_string(&chain.graph)
-        .map_err(|e| format!("cannot read the parent {}: {e}", chain.graph.display()))?;
-    let graph = MaterialGraph::from_ron(&text)
-        .map_err(|e| format!("cannot load the parent {}: {e}", chain.graph.display()))?;
     let reference = parent_reference(instance_path.as_deref(), root.as_deref(), parent)?;
     let layout = super::read_layout_file(&chain.graph);
     let report = super::edit(world, "reparent instance", None, move |d| {

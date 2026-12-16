@@ -1015,11 +1015,14 @@ fn value_ui(
         Value::Number(number) => {
             let integral = number.is_i64() || number.is_u64();
             let mut v = number.as_f64().unwrap_or_default();
-            let response = ui.add(
-                egui::DragValue::new(&mut v)
-                    .speed(if integral { 1.0 } else { 0.01 })
-                    .max_decimals(if integral { 0 } else { 4 }),
-            );
+            let speed = if integral { 1.0 } else { 0.01 };
+            let response = super::number_steps::drag(ui, &mut v, speed, |ui, v| {
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed(speed)
+                        .max_decimals(if integral { 0 } else { 4 }),
+                )
+            });
             let dragging = response.dragged();
             if response.drag_stopped() || response.lost_focus() {
                 *seal = true;

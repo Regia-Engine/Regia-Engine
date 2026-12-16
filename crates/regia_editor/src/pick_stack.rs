@@ -299,20 +299,62 @@ pub fn popup_ui(ui: &mut egui::Ui, world: &mut World, pane: egui::Id) {
                     ))
                     .strong(),
                 );
+                let panel = crate::theme::tokens(world).panel;
+                let sat = crate::icon_set::saturation(world);
+                let icon_side = crate::icon_set::row_icon_side(ui, ui.spacing().interact_size.y);
+                // The icon is an atom of the row's button, so a click on it picks the row.
+                let icon_atom = egui::Id::new("pick-stack-row-icon");
                 for (row, entry) in popup.entries.iter().enumerate() {
-                    let text = format!("{} {}  ({:.1} m)", entry.glyph, entry.name, entry.distance);
+                    let text = format!("{}  ({:.1} m)", entry.name, entry.distance);
                     // The highlighted row is strong and underlined (no color of its own).
                     let text = if row == popup.cursor {
                         egui::RichText::new(text).strong().underline()
                     } else {
                         egui::RichText::new(text)
                     };
-                    let response = crate::agent_parity::action_button_text(
-                        ui,
-                        &crate::agent_parity::VIEWPORT_PICK_STACK_ROW,
-                        text,
-                    )
-                    .on_hover_text(if entry.kind.is_empty() {
+                    let response = if entry.glyph.is_empty() {
+                        crate::agent_parity::action_button_text(
+                            ui,
+                            &crate::agent_parity::VIEWPORT_PICK_STACK_ROW,
+                            text,
+                        )
+                    } else {
+                        let (response, icon_rect) = crate::agent_parity::action_button_icon_text(
+                            ui,
+                            &crate::agent_parity::VIEWPORT_PICK_STACK_ROW,
+                            icon_atom,
+                            egui::vec2(icon_side, icon_side),
+                            text,
+                        );
+                        if let Some(icon_rect) = icon_rect {
+                            let row_icon = if world.get_entity(entry.entity).is_ok() {
+                                Some(crate::kind_icons::row_icon(world, entry.entity))
+                            } else {
+                                None
+                            };
+                            let icon_id = row_icon
+                                .as_ref()
+                                .map_or_else(|| crate::kind_icons::icon_id(&entry.kind), |r| r.icon);
+                            // The icon sits on the button's fill, composited over the popup.
+                            let state = ui.style().interact(&response);
+                            let popup_bg =
+                                crate::a11y_audit::over(ui.visuals().window_fill, egui::Color32::BLACK);
+                            let bg = crate::a11y_audit::over(state.weak_bg_fill, popup_bg);
+                            let fg = state.fg_stroke.color;
+                            let color = match row_icon.as_ref().and_then(|r| r.color) {
+                                Some([r, g, b]) => crate::icon_set::resolve_color_on(
+                                    egui::Color32::from_rgb(r, g, b),
+                                    sat,
+                                    bg,
+                                    fg,
+                                ),
+                                None => crate::icon_set::icon_color_on(icon_id, panel, sat, bg, fg),
+                            };
+                            crate::icon_set::paint(ui.painter(), icon_rect, icon_id, color);
+                        }
+                        response
+                    };
+                    let response = response.on_hover_text(if entry.kind.is_empty() {
                         "no kind"
                     } else {
                         entry.kind.as_str()
@@ -376,7 +418,10 @@ fn pick_stack_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
     let cpu = params.get("cpu").and_then(Value::as_bool).unwrap_or(false)
         || crate::agent_ext::viewport_device(world).is_err();
     let (view, ids) = if cpu {
-        (ViewCamera::of(request.kind, &request.camera), None)
+        (
+            crate::ortho_panes::pane_view(world, request.kind, &request.camera),
+            None,
+        )
     } else {
         let frame = crate::viewport_agent::id_frame(world, params)?;
         (frame.view, frame.ids)
@@ -520,7 +565,7 @@ fn drop_preview_method(world: &mut World, params: &Value) -> Result<Value, RpcEr
     let request = crate::viewport_agent::pane_request(world, params)?;
     let size = Vec2::new(request.width as f32, request.height as f32);
     let pixel = Vec2::new(coord("x", size.x * 0.5), coord("y", size.y * 0.5));
-    let view = ViewCamera::of(request.kind, &request.camera);
+    let view = crate::ortho_panes::pane_view(world, request.kind, &request.camera);
     let (origin, direction) = view.ray(pixel, size);
     world.insert_resource(crate::content::ViewportDropAim {
         origin,

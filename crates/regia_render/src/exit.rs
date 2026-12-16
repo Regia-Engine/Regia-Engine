@@ -21,6 +21,8 @@
 //!   is released (ADR-5794): the last instance unloads them here, not in the process's exit
 //!   handlers.
 //! - [`ExitStep::SaveCaches`]: the pipeline cache file is written.
+//! - Fast exit (`ExitMode::Fast`, ADR-8833): [`ExitHooks::add_flush`] registers a bounded flush
+//!   job that saves unsaved pipeline cache entries while the device is still alive.
 //!
 //! [`last_gpu_exit_report`] tells what happened (tests, hosts' quit telemetry).
 
@@ -473,6 +475,28 @@ pub(crate) fn register(app: &mut App) {
             }
         }
         st.publish();
+    });
+
+    // Fast exit (`ExitMode::Fast`, ADR-8833): save unsaved pipeline cache entries on a bounded
+    // flush thread while the device is still alive (fast exit never drops the device before
+    // ending the process). Skipped when no cache is installed, nothing new compiled, or the
+    // device was lost.
+    hooks.add_flush("pipeline cache", |_world| {
+        if crate::gpu_health::device_lost() {
+            return None;
+        }
+        let cache = crate::pipeline_cache::installed()?;
+        if !cache.has_unsaved_pipelines() {
+            return None;
+        }
+        Some(Box::new(move || {
+            if let Err(err) = cache.save() {
+                tracing::warn!(
+                    target: "regia_render",
+                    "pipeline cache save during fast exit failed: {err}"
+                );
+            }
+        }))
     });
 }
 

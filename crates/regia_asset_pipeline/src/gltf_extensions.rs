@@ -13,16 +13,16 @@
 //! | `REGIA_materials_detail`, or `extras.regia_detail` | `HardSurfaceParams::detail` (ADR-2000, `docs/formats/gltf-extensions.md`); textures in the side table |
 //! | `KHR_materials_iridescence` | `MaterialAssetRon::thin_film` (factor, IOR, thickness range, both maps) when the factor is above 0 |
 //! | `extras.regia_transmission_roughness` | `MaterialAssetRon::transmission_roughness` on a transmissive material, opt-in (ADR-2732, `docs/formats/gltf-extensions.md`) |
-//! | `KHR_materials_sheen` | [`GltfMaterialExtensions::sheen`]; [`GltfSheen::fabric_sheen`] feeds the renderer's `FabricSheen` |
-//! | `KHR_materials_specular` | [`GltfMaterialExtensions::specular`]; the renderer has no specular colour or factor yet, so it ignores it |
+//! | `KHR_materials_sheen` | [`GltfMaterialExtensions::sheen`]; `MaterialAssetRon::sheen` (colour, roughness, both maps) when the colour is not black; [`GltfSheen::fabric_sheen`] feeds the renderer's `FabricSheen` |
+//! | `KHR_materials_specular` | [`GltfMaterialExtensions::specular`]; `MaterialAssetRon::specular` (factor, colour, both maps) when either differs from the default; the renderer scales the dielectric F0 and F90 with it |
 //! | `KHR_texture_transform` | [`GltfTextureRef::transform`] preserves the source; compatible mappings bake into UV0 on open (ADR-8056) |
 //! | `KHR_materials_variants` | [`GltfExtensionTable::variant_names`] and [`GltfExtensionTable::variants`]; the cook writes one `MaterialVariantSet` per mapped primitive (ADR-3016) |
 //! | `KHR_mesh_quantization`, `EXT_meshopt_compression`, `EXT_mesh_gpu_instancing`, `EXT_texture_webp` | applied when the file opens ([`crate::gltf_normalize`], ADR-3016) |
 //! | `KHR_lights_punctual` | [`GltfExtensionTable::lights`] and [`GltfExtensionTable::node_lights`]; the editor's named hierarchy spawns them; the cook does not (ADR-3016) |
 //! | any other | [`GltfExtensionTable::unknown`] (raw JSON), one warning per file; a required one stops the import (`gltf_ext_unsupported`) |
 //!
-//! The cooked material and mesh formats do not change: the side table travels in
-//! [`crate::GltfImportResult::extensions`], not in the pak.
+//! The side table travels in [`crate::GltfImportResult::extensions`], not in the pak; specular and
+//! sheen also land in the material (`.material.ron` v8, cooked material v9).
 //!
 //! A host or tool that wants an extension's JSON registers a [`GltfExtensionHandler`] (or a
 //! closure through [`GltfExtensionRegistry::on_extension`]) and imports with
@@ -33,7 +33,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use regia_asset::{
-    AnisotropyParams, ClearcoatParams, DetailMapParams, MaterialAssetRon, TextureSlot, ThinFilmParams,
+    AnisotropyParams, ClearcoatParams, DetailMapParams, MaterialAssetRon, SheenParams, SpecularParams,
+    TextureSlot, ThinFilmParams,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -270,7 +271,8 @@ impl GltfSheen {
     }
 }
 
-/// `KHR_materials_specular`. The renderer ignores it until it has a specular colour and factor.
+/// `KHR_materials_specular`: the dielectric reflectance's strength and tint. The cooked material
+/// carries it as [`regia_asset::SpecularParams`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GltfSpecular {
     /// `specularFactor`.
@@ -640,6 +642,8 @@ impl GltfExtensionTable {
         }
         apply_iridescence(ext, authored, &slot);
         apply_transmission_roughness(ext, authored);
+        apply_specular(ext, authored, &slot);
+        apply_sheen(ext, authored, &slot);
     }
 
     /// Source images of understood extension textures and the cook usage each needs, for tools
@@ -659,12 +663,15 @@ impl GltfExtensionTable {
                 let usage = match key.as_str() {
                     // Linear with every channel: the thickness is in G, which a mask would drop.
                     "iridescence" | "iridescence_thickness" => ColorLinear,
+                    // The strength is the texture's alpha and the sheen roughness is too: a mask
+                    // would keep one channel, and a colour format with alpha is needed.
+                    "specular" | "sheen_roughness" => ColorLinear,
                     "clearcoat_normal" => NormalMap,
                     // The detail layer reads all four channels of its packed maps, so no block
                     // format that drops one (`CompressedMaps::detail`, `detail_normal`).
                     "detail_albedo" | "detail_normal" | "detail_roughness" | "detail_mask" => ColorLinear,
                     "sheen_color" | "specular_color" | "base_color" | "emissive" => ColorSrgb,
-                    "clearcoat" | "specular" => Mask,
+                    "clearcoat" => Mask,
                     "normal" | "occlusion" | "metallic_roughness" => continue,
                     _ => ColorLinear,
                 };
@@ -693,6 +700,50 @@ fn apply_transmission_roughness(ext: &GltfMaterialExtensions, authored: &mut Mat
     };
     if roughness.is_finite() && roughness > 0.0 {
         authored.transmission_roughness = Some(roughness.min(1.0));
+    }
+}
+
+/// `KHR_materials_specular` as the material's dielectric specular. The extension's defaults (factor
+/// 1, white, no textures) change nothing, so such a block cooks exactly as no block.
+fn apply_specular(
+    ext: &GltfMaterialExtensions,
+    authored: &mut MaterialAssetRon,
+    slot: &impl Fn(usize) -> Option<TextureSlot>,
+) {
+    let Some(specular) = ext.specular.as_ref() else {
+        return;
+    };
+    let map = |key: &str| ext.textures.get(key).and_then(|t| slot(t.image));
+    let params = SpecularParams {
+        factor: specular.factor,
+        factor_map: map("specular"),
+        color: specular.color,
+        color_map: map("specular_color"),
+    };
+    if !params.is_default() {
+        authored.specular = Some(params);
+    }
+}
+
+/// `KHR_materials_sheen` as the material's sheen lobe. A black tint with no tint texture is no
+/// sheen, so such a material cooks exactly as one without the extension.
+fn apply_sheen(
+    ext: &GltfMaterialExtensions,
+    authored: &mut MaterialAssetRon,
+    slot: &impl Fn(usize) -> Option<TextureSlot>,
+) {
+    let Some(sheen) = ext.sheen.as_ref() else {
+        return;
+    };
+    let map = |key: &str| ext.textures.get(key).and_then(|t| slot(t.image));
+    let params = SheenParams {
+        color: sheen.color,
+        color_map: map("sheen_color"),
+        roughness: sheen.roughness,
+        roughness_map: map("sheen_roughness"),
+    };
+    if params.is_on() {
+        authored.sheen = Some(params);
     }
 }
 
@@ -1068,7 +1119,7 @@ fn parse_material(
         add_tex("specular", s.get("specularTexture"), true);
         add_tex("specular_color", s.get("specularColorTexture"), true);
         GltfSpecular {
-            factor: num(s, "specularFactor", 1.0).clamp(0.0, 1.0),
+            factor: num(s, "specularFactor", 1.0).max(0.0),
             color: vec3(s, "specularColorFactor", [1.0; 3]).map(|c| c.max(0.0)),
         }
     });

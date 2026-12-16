@@ -7,8 +7,8 @@
 use crossbeam_channel::Sender;
 use regia_app::prelude::*;
 use regia_framework::feedback::{
-    BundleInfo, CaptureOptions, Feedback, FeedbackCategory, bundle::is_bundle_name, feedback_folder,
-    list_bundles, read_bundle,
+    BundleInfo, CaptureOptions, Feedback, FeedbackCategory, FilePart, bundle::is_bundle_name,
+    feedback_folder, list_bundles, read_bundle,
 };
 use serde_json::{Value, json};
 
@@ -28,7 +28,32 @@ fn info_json(info: &BundleInfo) -> Value {
         "bytes": info.bytes,
         "category": info.category.as_str(),
         "entries": info.entries,
+        "parts": info.parts.to_json(),
     })
+}
+
+/// `include`: absent or null takes every part the game configured.
+fn include_param(params: &Value) -> Result<Option<Vec<FilePart>>, RpcError> {
+    let list = match params.get("include") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(RpcError::invalid_params("`include` must be an array of strings")),
+    };
+    let mut parts = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(name) = item.as_str() else {
+            return Err(RpcError::invalid_params("`include` must be an array of strings"));
+        };
+        let part = FilePart::parse(name).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "unknown part {name:?} (logs, crashes, replay or content)"
+            ))
+        })?;
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    Ok(Some(parts))
 }
 
 /// `feedback.capture`: writes a bundle now; the reply comes when the file is on disk.
@@ -59,12 +84,14 @@ pub(crate) fn capture(
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(RpcError::invalid_params("`screenshot` must be a boolean")),
     };
+    let include = include_param(params)?;
     let mut feedback = world.get_resource_mut::<Feedback>().ok_or_else(no_plugin)?;
     feedback.capture(
         CaptureOptions {
             category,
             note,
             screenshot,
+            include,
         },
         Some(Box::new(move |result| {
             let response = match result {
@@ -278,6 +305,67 @@ mod tests {
         assert!(opened["files"].as_array().is_some_and(|f| f.len() >= 10));
         assert!(list(app.world_mut(), &json!({ "name": "../etc/passwd" })).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_include_content_lists_the_content_folder_and_leaves_logs_out() {
+        use crate::{LocalReply, call_local};
+        use regia_framework::feedback::FeedbackHost;
+        use regia_framework::feedback::files::{BundleFiles, ContentFolder, LogPattern};
+
+        let root = regia_test_utils::unique_temp_dir("agent-feedback-include");
+        std::fs::create_dir_all(root.join("logs")).expect("logs dir");
+        std::fs::create_dir_all(root.join("content/maps")).expect("content dir");
+        regia_test_utils::write_atomic(&root.join("logs/game.log"), b"a log line\n").expect("log");
+        regia_test_utils::write_atomic(&root.join("content/maps/partner-game-map.dat"), b"map")
+            .expect("content");
+        let mut app = App::new();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.add_plugins(FeedbackPlugin {
+            config: FeedbackConfig {
+                dir: Some(root.join("reports")),
+                crash_bundles: false,
+                ..FeedbackConfig::default()
+            },
+        });
+        let mut host = FeedbackHost::default();
+        host.set_files(BundleFiles {
+            log_dirs: vec![(root.join("logs"), LogPattern::any())],
+            content: vec![ContentFolder::new("game", root.join("content"))],
+            ..BundleFiles::default()
+        });
+        app.insert_resource(host);
+        let LocalReply::Pending(reply) = call_local(
+            app.world_mut(),
+            "feedback.capture",
+            json!({ "include": ["content"], "screenshot": false }),
+            None,
+        ) else {
+            panic!("capture must dispatch to the feedback worker");
+        };
+        app.update();
+        // Completion is a channel rendezvous, with no sleeps or elapsed-time assertion.
+        let response = serde_json::to_value(reply.recv().expect("capture reply")).expect("json");
+        let parts = &response["result"]["parts"];
+        assert!(
+            parts["content_files"].as_u64().is_some_and(|n| n > 0),
+            "{response}"
+        );
+        assert_eq!(parts["logs"], json!([]), "{response}");
+        let entries = response["result"]["entries"].as_array().expect("entries");
+        assert!(entries.iter().any(|n| n == "content.txt"), "{response}");
+        assert!(!entries.iter().any(|n| n == "logs/game.log"), "{response}");
+
+        for bad in [json!({ "include": "content" }), json!({ "include": ["mods"] })] {
+            let LocalReply::Done(Err(err)) =
+                call_local(app.world_mut(), "feedback.capture", bad.clone(), None)
+            else {
+                panic!("{bad} must be refused before capture");
+            };
+            assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{bad}");
+        }
+        drop(app);
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]

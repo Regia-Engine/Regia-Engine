@@ -69,11 +69,16 @@ enum Action {
 }
 
 fn reg(scratch: &mut PanelScratch, name: impl Into<String>, response: &egui::Response) {
+    remember(scratch, name, response.id);
+}
+
+/// Records a control id under `name`, replacing the previous id when the frame draws twice.
+pub(crate) fn remember(scratch: &mut PanelScratch, name: impl Into<String>, id: egui::Id) {
     let name = name.into();
     if let Some(slot) = scratch.controls.iter_mut().find(|(n, _)| *n == name) {
-        slot.1 = response.id;
+        slot.1 = id;
     } else {
-        scratch.controls.push((name, response.id));
+        scratch.controls.push((name, id));
     }
 }
 
@@ -259,6 +264,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
         ));
         world.insert_resource(panel);
         apply(world, actions);
+        super::view::draw(ui, world);
         return;
     };
     let def = &doc.def;
@@ -503,6 +509,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
     });
     world.insert_resource(panel);
     apply(world, actions);
+    super::view::draw(ui, world);
 }
 
 fn set_error(world: &mut World, error: Option<PanelError>) {

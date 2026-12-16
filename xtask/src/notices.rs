@@ -504,10 +504,6 @@ pub struct PortedSource {
 struct PortedFile {
     #[serde(default)]
     source: Vec<PortedSource>,
-    // Code from Direct Order 27 (ADR-8012): read and checked by `crate::do27_ports`, not
-    // rendered into the notices.
-    #[serde(default, rename = "do27")]
-    _do27: Vec<toml::Value>,
     /// Absorb rows. Not a redistributed licence, so [`parse_ported`] leaves them out.
     #[serde(default)]
     absorb: Vec<AbsorbSource>,
@@ -524,10 +520,9 @@ pub struct AbsorbSource {
     pub path: String,
     /// Inclusive line range, for example `1-1096`.
     pub lines: String,
-    /// Commit prefix cited in the Regia header. `d6ed37677` for pin `regia-absorb-1`,
-    /// or `c9513623f` for pin `regia-absorb-4`.
+    /// Legacy source-revision field retained for reading old metadata.
     pub sha: String,
-    /// Pin name. `regia-absorb-1` or `regia-absorb-4`.
+    /// Legacy source-pin field retained for reading old metadata.
     pub pin: String,
     /// `as-is`, `adapt` or `requirements`.
     pub mark: String,
@@ -557,88 +552,12 @@ pub fn load_absorb(root: &Path) -> Result<Vec<AbsorbSource>> {
     }
 }
 
-/// Problems with absorb rows: required fields, the pin, and a header citation.
-///
-/// `regia-absorb-1` cites `d6ed37677`. `regia-absorb-4` cites `c9513623f`. The header of each
-/// `files_to` path must contain that row's own 9-character sha prefix.
-pub fn validate_absorb(root: &Path, rows: &[AbsorbSource]) -> Vec<String> {
-    const MARKS: &[&str] = &["as-is", "adapt", "requirements"];
-    let mut problems = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let name = if row.path.trim().is_empty() {
-            format!("absorb {}", i + 1)
-        } else {
-            row.path.clone()
-        };
-        for (field, value) in [
-            ("project", &row.project),
-            ("path", &row.path),
-            ("lines", &row.lines),
-            ("sha", &row.sha),
-            ("pin", &row.pin),
-            ("mark", &row.mark),
-            ("class", &row.class),
-        ] {
-            if value.trim().is_empty() {
-                problems.push(format!("{name}: `{field}` is empty"));
-            }
-        }
-        if !absorb_sha_ok(&row.sha) {
-            problems.push(format!(
-                "{name}: `sha` must cite d6ed37677 (regia-absorb-1) or c9513623f (regia-absorb-4)"
-            ));
-        }
-        if !absorb_pin_ok(&row.pin) {
-            problems.push(format!("{name}: `pin` must be regia-absorb-1 or regia-absorb-4"));
-        }
-        if absorb_sha_ok(&row.sha) && absorb_pin_ok(&row.pin) && !absorb_pin_matches(&row.sha, &row.pin) {
-            let pin = &row.pin;
-            let sha = &row.sha;
-            problems.push(format!("{name}: `pin` {pin} does not match `sha` {sha}"));
-        }
-        if !MARKS.contains(&row.mark.as_str()) {
-            problems.push(format!("{name}: `mark` must be as-is, adapt or requirements"));
-        }
-        if row.files_to.is_empty() {
-            problems.push(format!("{name}: `files_to` must list files"));
-        }
-        let prefix = absorb_sha_prefix(&row.sha);
-        for to in &row.files_to {
-            let path = root.join(to);
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                problems.push(format!("{name}: `{to}` does not exist or is not readable"));
-                continue;
-            };
-            let head = text.lines().take(HEADER_LINES).collect::<Vec<_>>().join("\n");
-            if prefix.is_empty() || !head.contains(prefix) {
-                problems.push(format!(
-                    "{name}: `{to}` does not cite {prefix} in its first {HEADER_LINES} lines"
-                ));
-            }
-        }
-    }
-    problems
-}
-
-fn absorb_sha_ok(sha: &str) -> bool {
-    sha == "d6ed37677"
-        || sha.starts_with("d6ed3767703b1cabb12348cb3deb97ac27ac4fcb")
-        || sha == "c9513623f"
-        || sha.starts_with("c9513623fe278ce58a3df3bd707d6fe91796e50a")
-}
-
-fn absorb_pin_ok(pin: &str) -> bool {
-    pin == "regia-absorb-1" || pin == "regia-absorb-4"
-}
-
-fn absorb_pin_matches(sha: &str, pin: &str) -> bool {
-    let absorb_1 = sha == "d6ed37677" || sha.starts_with("d6ed3767703b1cabb12348cb3deb97ac27ac4fcb");
-    let absorb_4 = sha == "c9513623f" || sha.starts_with("c9513623fe278ce58a3df3bd707d6fe91796e50a");
-    (absorb_1 && pin == "regia-absorb-1") || (absorb_4 && pin == "regia-absorb-4")
-}
-
-fn absorb_sha_prefix(sha: &str) -> &str {
-    if sha.len() >= 9 { &sha[..9] } else { sha }
+/// Rejects legacy sibling-attribution rows. Owner-code provenance belongs in the provenance log,
+/// while third-party ports continue through the independently licensed `source` rows.
+pub fn validate_absorb(_root: &Path, rows: &[AbsorbSource]) -> Vec<String> {
+    rows.iter().enumerate().map(|(i, _)| format!(
+        "absorb {}: sibling attribution is unsupported; use owner-code provenance without origin metadata", i + 1
+    )).collect()
 }
 
 /// Loads the ported-source list from the workspace root; a missing file means nothing was ported.
@@ -766,7 +685,7 @@ pub const ASSET_EXTENSIONS: &[&str] = &[
     "rfdrec",
     "flmap",
     "save",
-    "do27replay",
+    "matchreplay",
     "regiatrace",
     "trace",
     "tmx",
@@ -1276,7 +1195,7 @@ pub fn tracked_assets(root: &Path) -> Result<Vec<String>> {
 /// `samples/third_person/assets/Fox.glb`), which a checkout's `git ls-files` never lists. A file
 /// that is tracked although a `.gitignore` matches it (force-added) is not seen by the walk; the
 /// unit test `ignored_tracked_files_are_not_assets` keeps every such file out of the asset list.
-fn repository_files(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn repository_files(root: &Path) -> Result<Vec<String>> {
     if !root.join(".git").exists() {
         let mut files = Vec::new();
         let mut ignores = Vec::new();
@@ -1785,44 +1704,6 @@ x = ["glam/serde"]
         assert!(
             parse_ported(&format!("{text}\nauthor = \"x\"\n")).is_err(),
             "unknown fields are errors"
-        );
-    }
-
-    #[test]
-    fn do27_rows_parse_and_are_not_ported_sources() {
-        // ADR-7998's rows in the `[[do27]]` shape (ADR-8012): `crate::do27_ports` reads and checks
-        // them, `parse_ported` returns only the `[[source]]` rows.
-        let text = r#"
-            [[source]]
-            project = "Fyrox"
-            url = "https://github.com/FyroxEngine/Fyrox"
-            licence = "MIT"
-            copyright = "Copyright (c) 2019-present Dmitry Stepanov and Fyrox Engine contributors"
-            commit = "0876f67"
-            files_from = ["fyrox-core/src/pool/mod.rs"]
-            files_to = ["crates/regia_core/src/pool.rs"]
-
-            [[do27]]
-            crate = "ir-net"
-            path = "src/socket.rs"
-            lines = "11-74"
-            sha = "f7e8f474094f9d17929185530871b14bb44fab54"
-            mark = "adapt"
-            class = "P3"
-            note = "buffer read-back and DSCP EF"
-            files_to = ["crates/regia_net/src/socket.rs"]
-        "#;
-        assert_eq!(
-            parse_ported(text).expect("a do27 row does not break the source list"),
-            vec![fyrox()]
-        );
-        assert!(
-            crate::do27_ports::parse("[[do27]]\ncrate = \"x\"\n").is_err(),
-            "a do27 row needs every field"
-        );
-        assert!(
-            crate::do27_ports::parse(&format!("{text}\nextra = \"no\"\n")).is_err(),
-            "unknown do27 fields are errors"
         );
     }
 

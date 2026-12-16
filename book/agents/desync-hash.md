@@ -46,14 +46,14 @@ folded struct is covered without touching the fold when it serializes a value. A
 field, a `#[serde(skip)]` field and a `skip_serializing_if` field that is skipped write nothing, so
 they are invisible, and because names are not mixed two structs whose written values line up fold
 to the same word (two `skip_serializing_if` options, one `Some(5)` and the other skipped, collide with
-the mirror image). This is Direct Order 27's encoding, kept as is (ADR-8621); the test
+the mirror image). This is a partner game's encoding, kept as is (ADR-8621); the test
 `the_mixer_does_not_see_unit_fields_or_skipped_option_slots` pins both collisions, so a change of the
 encoding is a deliberate pin move. Fold a value, not a marker, for state that must be covered. Fold only
 collections with a stable order (`Vec`, arrays, `BTreeMap`, `BTreeSet`), never a `HashMap`.
 
 **Floats** fold by their canonical bits: `-0.0` folds as `+0.0`, and every NaN as one quiet NaN
 (`canonical_f32_bits`, `canonical_f64_bits`). Two peers that agree on a value but not on the sign of
-a zero or a NaN's payload do not report a split. The rule is Direct Order 27's own code, bit for bit (ADR-8078): a lockstep
+a zero or a NaN's payload do not report a split. The rule is a partner game's own code, bit for bit (ADR-8078): a lockstep
 game that used that rule keeps every word when it switches to this crate. Every other value, subnormals and both
 infinities included, keeps its bits. The other side of that rule: a real zero-sign split (a `min`/`max` that returns
 `-0.0` on one host and `+0.0` on another) is invisible to the per-system words, so the report names the first later
@@ -149,7 +149,7 @@ sim-version change) and `tests/hash_alloc.rs` (0 allocations per fold, per full-
 
 ## Raw diagnose ring
 
-The canonical float rule (the wire rule, DO27's NET_DESYNC2 bits) folds `-0.0` as `+0.0` and every
+The canonical float rule (the wire rule, a partner game's NET_DESYNC2 bits) folds `-0.0` as `+0.0` and every
 NaN as one pattern. That keeps two peers that agree on every value from reporting a false split, but
 it also hides the tick where a zero's sign first differs: the canonical words split only later, when
 the sign changes a value (`1.0 / -0.0` is `-inf`), so the report names a later tick than the root
@@ -213,7 +213,7 @@ avalanche criterion with fixed seeds (2 x 2^20 single-bit flips):
   probability within 6 standard deviations of one half.
 - A flip in the last word before the finish: the top input byte reaches only part of the output bits
   (at most 128 of the 4096 pairs are outside the bound, all from input bits 56-63). Detection is not
-  affected (still no collision); only the spread of the difference is narrower. The mix is DO27's
+  affected (still no collision); only the spread of the difference is narrower. The mix is a partner game's
   and stays bit-identical until a Stage B ADR.
 
 `cargo run --release -p regia_detsim --example hash_cost -- 900 2000 [raw]` times `SystemRing::record`

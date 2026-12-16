@@ -122,7 +122,7 @@ pub struct Layers(pub u32);
 #[reflect(Component, Default)]
 pub struct MapLayer(pub u8);
 
-/// Which indoor visibility cell an entity belongs to (`docs/specs/25-sim-bridge-and-do27.md`
+/// Which indoor visibility cell an entity belongs to (`docs/specs/25-sim-bridge.md`
 /// § 7.7, ADR-7586): an id from the map's `<map>.viscells.ron`. Cell 0 is outdoors. The renderer
 /// walks the portals from each view and leaves out of the colour pass the draws of an entity whose
 /// cell no view reaches (`regia_render::viscells`). An entity without `VisCell` takes its nearest

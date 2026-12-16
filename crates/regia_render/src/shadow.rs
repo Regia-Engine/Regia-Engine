@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_thin_close_caster_keeps_a_crisp_shadow_at_hero_distance() {
-        // DO27's X-12 side shot: cascade 0 spans 0–16 m, ~1.08 cm texels at 2048²; the fin
+        // A partner game's X-12 side shot: cascade 0 spans 0–16 m, ~1.08 cm texels at 2048²; the fin
         // stands 0.2–1 m off the cargo box. The tracers' penumbra half-width is gap × tan
         // (≤ 4.7 mm); the raster's filter radius must stay at one texel there, not the
         // 1.5–1.6 texels (1.6–1.9 cm) the 1° sun with a 1.5-texel floor gave.

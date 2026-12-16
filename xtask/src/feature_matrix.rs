@@ -16,12 +16,14 @@
 //! [`OUTSIDE`] with the reason it is not compiled here.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
+
+mod carry;
 
 /// What a feature set needs from the host before it can be compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,7 @@ pub const REGIA_ALL: &[&str] = &[
     "media",
     "dcc-feed",
     "steam",
+    "steamworks",
     "lua",
     "logic",
     "crash",
@@ -186,6 +189,9 @@ pub const REGIA_ALL: &[&str] = &[
     "net-quic",
     "destruction-fx",
     "xess",
+    "update",
+    "upstream-wgpu-hal",
+    "tracy",
 ];
 
 /// The matrix, in run order: the leaf crates first (cheap, and a break there is named at its source),
@@ -290,6 +296,15 @@ pub const MATRIX: &[FeatureSet] = &[
     set("ui-accesskit", "regia_ui", &["accesskit"])
         .tests()
         .why("the screen-reader bridge and its test"),
+    set("update-signing", "regia_update", &["signing"])
+        .tests()
+        .why("manifest signing and key files for release tools (ADR-14442), and their tests"),
+    set("update-github", "regia_update", &["github"])
+        .tests()
+        .why("the GitHub releases source and its fetch test"),
+    set("update-test-support", "regia_update", &["test-support"])
+        .tests()
+        .why("the loopback update server and install failure hooks that update tests use"),
     set("crash-tls", "regia_crash", &["tls"])
         .tests()
         .why("https:// crash uploads"),
@@ -348,7 +363,9 @@ pub const MATRIX: &[FeatureSet] = &[
         .needs(Needs::Tool("nasm"))
         .why("the AV1 assembly through the umbrella"),
     set("regia-steam", "regia", &["steam"]).why("regia::steam"),
+    set("regia-steamworks", "regia", &["steamworks"]).why("regia::steam over the real Steamworks client"),
     set("regia-crash", "regia", &["crash"]).why("regia::crash"),
+    set("regia-update", "regia", &["update"]).why("regia::update (signed update manifests, ADR-14442)"),
     set("regia-net", "regia", &["net"]).why("regia::net"),
     set("regia-voice-net", "regia", &["voice-net"]).why("regia::net::voice"),
     set("regia-physics2d", "regia", &["physics2d"]).why("2D physics through the umbrella"),
@@ -407,6 +424,7 @@ pub const MATRIX: &[FeatureSet] = &[
     set("xess-stub", "regia_xess", &["sdk"]).tests()
         .why("XeSS SDK-free contract and opt-in hardware smoke; SDK builds require external headers"),
     set("regia-xess", "regia", &["xess"]).why("XeSS through the umbrella"),
+    set("regia-tracy", "regia", &["tracy"]).why("Tracy profiler layer through the umbrella (ADR-14889)"),
     set("core-cross-platform-determinism", "regia_core", &["cross-platform-determinism"])
         .tests()
         .why("glam's scalar math (glam/scalar-math) under regia_core and its tests (ADR-5176)"),
@@ -444,9 +462,10 @@ pub const MATRIX: &[FeatureSet] = &[
     set("physics-capture", "regia_physics", &["capture"])
         .tests()
         .why("the per-step capture hook, PhysicsCapture and the facade test (ADR-14718); regia_agent turns it on, a default physics build leaves it off"),
-    set("physics-phys-v2", "regia_physics", &["phys_v2"])
+    set("physics-rapier", "regia_physics", &["rapier"])
+        .bare()
         .tests()
-        .why("the 3D world stepped on regia_phys_core instead of rapier's pipeline, and the phys_v2 tests (ADR-14796); a default physics build stays on rapier"),
+        .why("the legacy rapier3d pipeline selected via --no-default-features --features rapier (ADR-15623); a default physics build steps on phys_v2"),
     set("net-soak-desync-inject", "regia_net_soak", &["desync-inject"])
         .tests()
         .why("the lockstep fault hook (LockSim::perturb, the planted drift, the bot's --inject-desync-at) and the tests that plant a divergence: in a build exactly when the feature is named (ADR-8209)"),
@@ -475,6 +494,12 @@ pub const MATRIX: &[FeatureSet] = &[
     set("web-test-hooks", "regia_web", &["test-hooks"])
         .tests()
         .why("PlayerOptions::test_allocation_failure for the OOM acceptance harness; the browser half builds with the wasm32 player, a shipping player leaves it off"),
+    set("web-bridge-browser-tests", "regia_web_bridge", &["browser-tests"])
+        .tests()
+        .why("the real-browser CDP/WebDriver integration tests (tests/web_agent_browser.rs, ADR-11328); default builds leave them off"),
+    set("phys-core-tools", "regia_phys_core", &["tools"])
+        .tests()
+        .why("offline heightfield baking and its tests (ADR-15416); a default build leaves the feature off"),
 ];
 
 /// Features deliberately not in [`MATRIX`], as `(package, feature, reason)`; `*` is every feature of
@@ -501,6 +526,13 @@ pub const OUTSIDE: &[(&str, &str, &str)] = &[
         "on in every workspace build (regia_render's own dev-dependency); render-shipping builds the off side",
     ),
     (
+        "regia_render",
+        "upstream-wgpu-hal",
+        "read only by build.rs, and only when the vendored wgpu-hal and naga are absent; the workspace root patches \
+         them in, so a row here would compile the vendored build again; `cargo xtask downstream-check`'s opt-out \
+         scenario builds it without the patch table (ADR-14772)",
+    ),
+    (
         "regia_world_geom",
         "fixtures",
         "test data: the crate's own tests turn it on (self dev-dependency); every non-test build compiles the off side",
@@ -524,6 +556,11 @@ pub const OUTSIDE: &[(&str, &str, &str)] = &[
         "regia_net",
         "browser-webtransport",
         "a wasm32-only module (web::browser_wt is cfg'd to wasm32-unknown-unknown): a native row would compile nothing; wasm32 clippy (`cargo clippy -p regia_net --no-default-features --features browser-webtransport --target wasm32-unknown-unknown`) builds it (ADR-11806)",
+    ),
+    (
+        "regia_web_bridge",
+        "facade-js",
+        "wasm32-only JS export (`window.regiaAgent`, ADR-11328): compiled under `--target wasm32-unknown-unknown`, not a native host feature row",
     ),
 ];
 
@@ -655,6 +692,10 @@ pub fn coverage_findings(
 /// Arguments of `cargo xtask check-features`.
 #[derive(ClapArgs, Debug, Clone, Default)]
 pub struct Args {
+    /// Reuse passed rows from FILE when resolved local package contents, Cargo inputs, environment,
+    /// command arguments and toolchain versions match. Unreadable/corrupt files run every row.
+    #[arg(long, value_name = "FILE")]
+    pub carry: Option<PathBuf>,
     /// Print the rows (name, command, what each compiles) and exit.
     #[arg(long)]
     pub list: bool,
@@ -701,6 +742,8 @@ pub fn select<'a>(matrix: &'a [FeatureSet], args: &Args) -> Result<Vec<&'a Featu
 pub enum RowOutcome {
     /// Compiled (and linted) clean.
     Passed,
+    /// Reused a persisted pass with identical inputs; contains the passing revision.
+    Carried(String),
     /// Failed; the error lines of its output.
     Failed(Vec<String>),
     /// Not run on this host, and why.
@@ -740,6 +783,22 @@ pub fn execute(
     unmet: impl Fn(&FeatureSet) -> Option<String>,
     mut runner: impl FnMut(&FeatureSet) -> (bool, String),
 ) -> Vec<(RowOutcome, f64)> {
+    execute_inner(rows, fail_fast, unmet, |row| {
+        let (ok, output) = runner(row);
+        if ok {
+            RowOutcome::Passed
+        } else {
+            RowOutcome::Failed(error_lines(&output, 12))
+        }
+    })
+}
+
+fn execute_inner(
+    rows: &[&FeatureSet],
+    fail_fast: bool,
+    unmet: impl Fn(&FeatureSet) -> Option<String>,
+    mut runner: impl FnMut(&FeatureSet) -> RowOutcome,
+) -> Vec<(RowOutcome, f64)> {
     let mut out = Vec::with_capacity(rows.len());
     let mut failed = false;
     for (i, row) in rows.iter().enumerate() {
@@ -754,20 +813,20 @@ pub fn execute(
         }
         println!("[{}/{}] {} ...", i + 1, rows.len(), row.name);
         let t = Instant::now();
-        let (ok, output) = runner(row);
+        let outcome = runner(row);
         let secs = t.elapsed().as_secs_f64();
-        if ok {
-            println!("      ok ({secs:.1}s)");
-            out.push((RowOutcome::Passed, secs));
-        } else {
-            let lines = error_lines(&output, 12);
-            for line in &lines {
+        if let RowOutcome::Failed(lines) = &outcome {
+            for line in lines {
                 eprintln!("      {line}");
             }
             eprintln!("      FAILED ({secs:.1}s)");
             failed = true;
-            out.push((RowOutcome::Failed(lines), secs));
+        } else if let RowOutcome::Carried(revision) = &outcome {
+            println!("CARRIED {} (inputs unchanged since {revision})", row.name);
+        } else {
+            println!("      ok ({secs:.1}s)");
         }
+        out.push((outcome, secs));
     }
     out
 }
@@ -786,6 +845,7 @@ pub fn summary(
         total += secs;
         let label = match outcome {
             RowOutcome::Passed => format!("ok {secs:>7.1}s"),
+            RowOutcome::Carried(revision) => format!("CARRIED (inputs unchanged since {revision})"),
             RowOutcome::Failed(_) => {
                 failed.push((row, outcome));
                 format!("FAILED {secs:.1}s")
@@ -821,6 +881,84 @@ fn on_path(program: &str) -> bool {
         vec![program.to_string()]
     };
     std::env::split_paths(&path).any(|dir| names.iter().any(|n| dir.join(n).is_file()))
+}
+
+/// Execute selected rows using their original Cargo commands and optional persisted passes.
+///
+/// This is also the offline automation surface for a caller supplying its own matrix. Coverage and
+/// row selection remain the responsibility of the caller; [`run`] performs both for [`MATRIX`].
+pub fn execute_rows(root: &Path, args: &Args, rows: &[&FeatureSet]) -> Vec<(RowOutcome, f64)> {
+    let command_root = root;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let canonical = root.canonicalize();
+    let mut carry = args
+        .carry
+        .as_ref()
+        .and_then(|path| canonical.as_ref().ok().map(|root| carry::Carry::load(root, path)));
+    let root = canonical.as_deref().unwrap_or(root);
+    execute_inner(
+        rows,
+        args.fail_fast,
+        |row| row.unmet(std::env::consts::OS, on_path),
+        |row| {
+            let key =
+                carry
+                    .as_ref()
+                    .and_then(|cache| match cache.key(root, command_root, row, args, &cargo) {
+                        Ok(key) => Some(key),
+                        Err(error) => {
+                            eprintln!(
+                                "check-features: {}: carry unavailable ({error:#}); running",
+                                row.name
+                            );
+                            None
+                        }
+                    });
+            if let (Some(cache), Some(key)) = (&carry, &key)
+                && let Some(revision) = cache.matched(row.name, key)
+            {
+                return RowOutcome::Carried(revision.to_owned());
+            }
+            if let Some(cache) = &mut carry
+                && let Err(error) = cache.forget(row.name)
+            {
+                eprintln!("check-features: cannot remove old carry pass: {error:#}");
+            }
+            let out = Command::new(&cargo)
+                .current_dir(command_root)
+                .args(row.cargo_args(!args.check, args.jobs))
+                .envs(row.env.iter().map(|(k, v)| (*k, expand_env(v, command_root))))
+                .stdin(Stdio::null())
+                .output();
+            let (ok, output) = match out {
+                Ok(out) => {
+                    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    text.push_str(&String::from_utf8_lossy(&out.stderr));
+                    (out.status.success(), text)
+                }
+                Err(err) => (false, format!("error: running cargo: {err}")),
+            };
+            if !ok {
+                return RowOutcome::Failed(error_lines(&output, 12));
+            }
+            if let (Some(cache), Some(key)) = (&mut carry, key) {
+                // A build script can generate files inside its package. A pass only carries when
+                // the inputs measured before and after compilation are identical.
+                match cache.key(root, command_root, row, args, &cargo) {
+                    Ok(after) if after == key => {
+                        if let Err(error) = cache.record(row.name, key) {
+                            eprintln!("check-features: cannot save carry pass: {error:#}");
+                        }
+                    }
+                    _ => eprintln!(
+                        "check-features: {}: inputs changed or became unreadable; pass not stored",
+                        row.name
+                    ),
+                }
+            }
+            RowOutcome::Passed
+        },
+    )
 }
 
 /// Runs the check; the process exit code is the result.
@@ -878,28 +1016,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             ExitCode::FAILURE
         });
     }
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let outcomes = execute(
-        &rows,
-        args.fail_fast,
-        |row| row.unmet(std::env::consts::OS, on_path),
-        |row| {
-            let out = Command::new(&cargo)
-                .current_dir(root)
-                .args(row.cargo_args(clippy, args.jobs))
-                .envs(row.env.iter().map(|(k, v)| (*k, expand_env(v, root))))
-                .stdin(Stdio::null())
-                .output();
-            match out {
-                Ok(out) => {
-                    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                    text.push_str(&String::from_utf8_lossy(&out.stderr));
-                    (out.status.success(), text)
-                }
-                Err(err) => (false, format!("error: running cargo: {err}")),
-            }
-        },
-    );
+    let outcomes = execute_rows(root, args, &rows);
     print!("{}", summary(&rows, &outcomes, clippy, args.jobs));
     let any_failed = outcomes.iter().any(|(o, _)| matches!(o, RowOutcome::Failed(_)));
     Ok(if any_failed || !findings.is_empty() {

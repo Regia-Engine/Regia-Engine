@@ -64,8 +64,8 @@ writes `logs/check.log`. The Deck runs the x86-64 Linux stage of a native run's 
 
 `stage-skips.txt` lists the tests a staged leg cannot run (they spawn build-host binaries or read the source tree);
 they still run on the native legs. Never add a golden or pin to it. A cross-target check that only needs committed
-inputs reads a staged copy instead: the world-geometry suite stages `tests/fixtures/do27` as `fixtures/do27/`
-(`REGIA_WORLD_GEOM_DO27_FIXTURES`, read by `float_tokens`) and its vectors as `fixtures/t3-vectors/`
+inputs reads a staged copy instead: the world-geometry suite stages `tests/fixtures/partner` as `fixtures/partner/`
+(`REGIA_WORLD_GEOM_PARTNER_FIXTURES`, read by `float_tokens`) and its vectors as `fixtures/t3-vectors/`
 (`REGIA_WORLD_GEOM_FIXTURES`).
 
 To record a target's lines from a stage, run `sh run-stage.sh bless`, copy the stage's `goldens/` back and run

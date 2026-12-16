@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Effect pipeline warm-up (DO27 PERF_JANK 5): after `vfx_warm_job` ran on a
+//! Effect pipeline warm-up (a partner game PERF_JANK 5): after `vfx_warm_job` ran on a
 //! `PipelineWarmQueue` (and the renderer warmed its decal receiver), the first emitter of every
 //! kind (haze, additive, sorted alpha, soft smoke, mesh, stretched), the first projected decal
 //! and the first trail compile nothing on the frame path, on HDR frames and on display-pass
@@ -66,6 +66,8 @@ fn emitter(name: &str, render: RenderModule) -> VfxSystemDef {
             bounds: None,
             budget: 16,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: name.into(),

@@ -247,6 +247,65 @@ pub fn apply_planned_bind(
     Ok(())
 }
 
+/// Two bindings of different actions in one context that fire on a shared input under the same
+/// chord: the overlap [`plan_bind`] reports as a conflict.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindingClash {
+    /// The action whose name sorts first.
+    pub first: String,
+    /// The other action.
+    pub second: String,
+    /// The binding source of `first` that overlaps.
+    pub first_input: InputSource,
+    /// The binding source of `second` that overlaps.
+    pub second_input: InputSource,
+}
+
+/// Every pair of actions in `context` whose bindings already overlap, under the same rule as
+/// [`plan_bind`]: equal sources, key groups that share a key, or shared pad axes, each with the
+/// same chord modifier. Chord helper bindings are not compared themselves, and pairs `policy`
+/// allows are left out. One entry per action pair (its first overlapping bindings in context
+/// order), sorted by action names.
+///
+/// # Errors
+/// `rebind_unknown_context` when the config has no such context.
+pub fn context_clashes(
+    config: &InputConfig,
+    context: &str,
+    policy: &BindPolicy,
+) -> Result<Vec<BindingClash>, BindPlanError> {
+    let ctx = config
+        .contexts
+        .get(context)
+        .ok_or(BindPlanError("rebind_unknown_context"))?;
+    let plain: Vec<&Binding> = ctx
+        .bindings
+        .iter()
+        .filter(|b| !crate::is_chord_helper(&b.action))
+        .collect();
+    let mut found = std::collections::BTreeMap::new();
+    for (i, a) in plain.iter().enumerate() {
+        for b in &plain[i + 1..] {
+            if a.action == b.action
+                || policy.allows(context, &a.action, &b.action)
+                || !clashes(&ctx.bindings, a, b)
+            {
+                continue;
+            }
+            let (first, second) = if a.action <= b.action { (a, b) } else { (b, a) };
+            found
+                .entry((first.action.clone(), second.action.clone()))
+                .or_insert_with(|| BindingClash {
+                    first: first.action.clone(),
+                    second: second.action.clone(),
+                    first_input: first.input.clone(),
+                    second_input: second.input.clone(),
+                });
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
 /// A binding a home-row shift would move onto a key that an action outside the shift keeps.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ShiftClash {

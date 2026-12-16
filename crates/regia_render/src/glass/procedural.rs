@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Built-in crack sets drawn procedurally: `laminate` (unit canopies) and `pressure_pane`
 //! (building windows). They follow the same format as authored sets
-//! (`docs/formats/glass-crack.md`), so games and tests have damage glass before DO27's art
-//! lands, and DO27's sets replace them by name.
+//! (`docs/formats/glass-crack.md`), so games and tests have damage glass before a partner game's art
+//! lands, and a partner game's sets replace them by name.
 //!
 //! The patterns follow the fracture morphology of impacted glazing described in the public
 //! literature on glass fractography (radial cracks from the impact, concentric cracks joining
@@ -423,7 +423,7 @@ fn stamp(name: &str, size_m: f32) -> CrackStamp {
     }
 }
 
-/// The built-in `laminate` set (DO27 unit canopies).
+/// The built-in `laminate` set (partner unit canopies).
 #[must_use]
 pub fn laminate_set() -> CookedCrackSet {
     let manifest = GlassCrackSet {
@@ -465,7 +465,7 @@ pub fn laminate_set() -> CookedCrackSet {
     CookedCrackSet { manifest, stamps }
 }
 
-/// The built-in `pressure_pane` set (DO27 building windows).
+/// The built-in `pressure_pane` set (a partner game building windows).
 #[must_use]
 pub fn pressure_pane_set() -> CookedCrackSet {
     let mut d3 = stamp("pp_d3_fail", 2.0);

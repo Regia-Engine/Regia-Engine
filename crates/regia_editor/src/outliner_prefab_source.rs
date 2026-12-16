@@ -199,16 +199,34 @@ pub fn revision_hover(world: &World, entity: Entity, cell: &str) -> Option<Strin
     } else {
         cell.to_string()
     };
+    let in_prefab_edit = world
+        .get_resource::<crate::prefab_edit::PrefabEditMode>()
+        .and_then(|mode| mode.path.as_deref())
+        .is_some()
+        && world.get::<crate::prefab_edit::PrefabContext>(entity).is_none();
+    let entity_per_file = !in_prefab_edit
+        && world
+            .get_resource::<crate::level_io::OpenLevel>()
+            .and_then(|open| open.path.as_deref())
+            .is_some_and(crate::level_io::is_level_dir);
     let Some(id) = world
         .get::<PrefabInstance>(entity)
         .map(PrefabInstance::prefab_guid)
     else {
         return (!cell.is_empty()).then(|| {
-            tr!(
-                "ed-outliner-prefab-source-saved-in-state",
-                "Saved in the level: { $state }",
-                state = row
-            )
+            if entity_per_file {
+                tr!(
+                    "ed-outliner-prefab-source-saved-in-entity-file",
+                    "Saved in entity file: { $state }",
+                    state = row
+                )
+            } else {
+                tr!(
+                    "ed-outliner-prefab-source-saved-in-state",
+                    "Saved in the level: { $state }",
+                    state = row
+                )
+            }
         });
     };
     let prefab = match prefab_file(world, id) {
@@ -227,12 +245,21 @@ pub fn revision_hover(world: &World, entity: Entity, cell: &str) -> Option<Strin
             id = id.to_string()
         ),
     };
-    Some(tr!(
-        "ed-outliner-prefab-source-level-and-prefab",
-        "Saved in the level: { $state }; { $prefab }",
-        state = row,
-        prefab = prefab
-    ))
+    Some(if entity_per_file {
+        tr!(
+            "ed-outliner-prefab-source-entity-file-and-prefab",
+            "Saved in entity file: { $state }; { $prefab }",
+            state = row,
+            prefab = prefab
+        )
+    } else {
+        tr!(
+            "ed-outliner-prefab-source-level-and-prefab",
+            "Saved in the level: { $state }; { $prefab }",
+            state = row,
+            prefab = prefab
+        )
+    })
 }
 
 #[cfg(test)]

@@ -601,7 +601,6 @@ impl AxisPart {
         g: AxisGeom,
         row: MotorRow<'_>,
         h: f32,
-        use_bias: bool,
     ) {
         let (a, b) = bodies;
         let (s_a, s_b, inv_ia_sa, inv_ib_sb, eff_mass) = Self::jacobian_arms(p, g);
@@ -637,9 +636,6 @@ impl AxisPart {
                     self.total_lambda = 0.0;
                     return;
                 }
-                if !use_bias {
-                    return;
-                }
                 let s = row.settings.spring.to_softness(eff_mass, h);
                 let min_l = impulse_bound(row.settings.min_force_limit, h);
                 let max_l = impulse_bound(row.settings.max_force_limit, h);
@@ -654,9 +650,6 @@ impl AxisPart {
             MotorState::PositionAndVelocity => {
                 if !row.settings.spring.has_stiffness_or_damping() {
                     self.total_lambda = 0.0;
-                    return;
-                }
-                if !use_bias {
                     return;
                 }
                 let s = row.settings.spring.to_softness(eff_mass, h);
@@ -802,7 +795,6 @@ impl AnglePart {
         axis: Vec3,
         row: MotorRow<'_>,
         h: f32,
-        use_bias: bool,
     ) {
         let (a, b) = bodies;
         let (g_a, g_b, eff_mass) = Self::angular_mass(p, axis);
@@ -838,9 +830,6 @@ impl AnglePart {
                     self.total_lambda = 0.0;
                     return;
                 }
-                if !use_bias {
-                    return;
-                }
                 let s = row.settings.spring.to_softness(eff_mass, h);
                 let min_l = impulse_bound(row.settings.min_torque_limit, h);
                 let max_l = impulse_bound(row.settings.max_torque_limit, h);
@@ -855,9 +844,6 @@ impl AnglePart {
             MotorState::PositionAndVelocity => {
                 if !row.settings.spring.has_stiffness_or_damping() {
                     self.total_lambda = 0.0;
-                    return;
-                }
-                if !use_bias {
                     return;
                 }
                 let s = row.settings.spring.to_softness(eff_mass, h);

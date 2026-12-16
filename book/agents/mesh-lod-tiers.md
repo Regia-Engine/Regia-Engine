@@ -4,7 +4,7 @@ Rigid meshes with a `MeshLodChain` pick a level each frame from their projected 
 (ADR-208). Since v0.1.20 the render profile has two tier knobs on top of
 `mesh_lod_bias`, so the top tiers keep close-up detail:
 
-| Preset | DO27 tier | `mesh_lod_bias` | `mesh_lod_distance_scale` | `mesh_lod_shadow_scale` |
+| Preset | A partner game tier | `mesh_lod_bias` | `mesh_lod_distance_scale` | `mesh_lod_shadow_scale` |
 |---|---|---|---|---|
 | Mobile Low | ULTRA LOW (candidate) | 0.5 | 1 | 0.5 |
 | Mobile High | - | 0.7 | 1 | 0.5 |

@@ -9,8 +9,8 @@
 
 use regia_app::prelude::*;
 use regia_render::{
-    BindlessCaps, FrameDrawCounts, PassDrawCounts, RenderDevice, RuntimeRenderer, TableSupport,
-    TextureTableStats,
+    BindlessCaps, EncodeCounters, FrameDrawCounts, PassDrawCounts, RenderDevice, RenderNotice, RenderNotices,
+    RuntimeRenderer, TableSupport, TextureTableStats,
 };
 use serde_json::{Value, json};
 
@@ -87,20 +87,47 @@ fn frame_stats_json(
     })
 }
 
+/// The `encode` field of `render.get_frame_stats`: the frame's encode counters for a CPU
+/// benchmark (draw list size, distinct meshes and materials, upload bytes, override categories).
+fn encode_json(encode: &EncodeCounters) -> Value {
+    let overrides: serde_json::Map<String, Value> = encode
+        .overrides
+        .categories()
+        .into_iter()
+        .map(|(name, draws)| (name.to_string(), json!(draws)))
+        .collect();
+    json!({
+        "draws": encode.draws,
+        "instances": encode.instances,
+        "unique_meshes": encode.unique_meshes,
+        "unique_materials": encode.unique_materials,
+        "material_batches": encode.material_batches,
+        "material_changes": encode.material_changes,
+        "pipeline_switches": encode.pipeline_switches,
+        "upload_bytes": encode.upload_bytes,
+        "texture_upload_bytes": encode.texture_upload_bytes,
+        "mesh_upload_bytes": encode.mesh_upload_bytes,
+        "belt_upload_bytes": encode.belt_upload_bytes,
+        "overrides": overrides,
+    })
+}
+
 /// `render.get_frame_stats`: `{ frame, passes: { shadow, depth_prepass, visbuffer_resolve,
-/// opaque, translucent }, total, material_constants, texture_table }` of the runtime renderer's
-/// last main-view frame. Each pass is `{ draws, pipeline_switches, bind_group_switches: [g0, g1,
-/// g2, g3], bind_group_switches_total, material_batches }`; `texture_table` is `null` off the
-/// texture table path.
+/// opaque, translucent }, total, material_constants, texture_table, encode }` of the runtime
+/// renderer's last main-view frame. Each pass is `{ draws, pipeline_switches, bind_group_switches:
+/// [g0, g1, g2, g3], bind_group_switches_total, material_batches }`; `texture_table` is `null` off
+/// the texture table path; `encode` holds the frame's encode counters.
 pub(crate) fn get_frame_stats(world: &mut World) -> Result<Value, RpcError> {
     let renderer = world.get_resource::<RuntimeRenderer>().ok_or_else(no_renderer)?;
     let renderer = &renderer.0;
-    Ok(frame_stats_json(
+    let mut value = frame_stats_json(
         renderer.frame_index(),
         &renderer.draw_counts(),
         renderer.material_arena_stats(),
         renderer.texture_table_stats(),
-    ))
+    );
+    value["encode"] = encode_json(&renderer.encode_counters());
+    Ok(value)
 }
 
 fn bindless_json(caps: &BindlessCaps) -> Value {
@@ -133,17 +160,47 @@ fn table_support_json(support: TableSupport) -> Value {
     }
 }
 
-/// `render.get_capabilities`: `{ adapter, backend, dx12_compiler, features: {...}, limits: {...},
-/// fallbacks: [code], bindless: { tier, adapter_tier, material_path, texture_table, binding_arrays,
-/// non_uniform_indexing, partially_bound, max_binding_array_elements, storage_buffers_per_stage,
-/// max_storage_buffer_binding_size, storage_offset_alignment }, texture_paths: { bc, astc, etc2 },
+/// Selects active startup notices for `render.get_capabilities`: prefers a populated
+/// `RenderNotices` resource and falls back to `device_notices` when the resource is absent or
+/// still at its empty `RenderPlugin` default (for example on headless or `from_parts` devices).
+fn capabilities_notices<'a>(
+    resource: Option<&'a RenderNotices>,
+    device_notices: &'a [RenderNotice],
+) -> &'a [RenderNotice] {
+    resource
+        .filter(|notices| !notices.is_empty())
+        .map(RenderNotices::active)
+        .unwrap_or(device_notices)
+}
+
+/// Active startup renderer notices formatted for `render.get_capabilities` (ADR-14544).
+fn notices_json(notices: &[RenderNotice]) -> Vec<Value> {
+    notices
+        .iter()
+        .map(|notice| {
+            json!({
+                "code": notice.code,
+                "message": notice.message,
+                "estimated_first_load_secs": notice.estimated_first_load_secs,
+            })
+        })
+        .collect()
+}
+
+/// `render.get_capabilities`: `{ adapter, backend, dx12_compiler, dx12_shader_cache, notices,
+/// features: {...}, limits: {...}, fallbacks: [code], bindless: { tier, adapter_tier,
+/// material_path, texture_table, binding_arrays, non_uniform_indexing, partially_bound,
+/// max_binding_array_elements, storage_buffers_per_stage, max_storage_buffer_binding_size,
+/// storage_offset_alignment }, texture_paths: { bc, astc, etc2 },
 /// material_anisotropy_lod_offset }` of the render device (`texture_paths`: `native`, `cpu_decode` or
 /// `unbound`, ADR-2063; `material_anisotropy_lod_offset`: the mips the material sampler adds to the
 /// texture bias after its per-device calibration, 0.25 on Mesa RADV, 0 on NVIDIA and lavapipe, null
 /// before a renderer built its pipelines, ADR-5670; `dx12_compiler`: `dxc` or `fxc` on DX12, null
-/// elsewhere, ADR-10121).
+/// elsewhere, ADR-10121; `notices`: active startup notices from `RenderNotices` / `RenderDevice`,
+/// ADR-14544; `wgpu_hal` and `naga`: `vendored` or `upstream`, ADR-14772).
 pub(crate) fn get_capabilities(world: &mut World) -> Result<Value, RpcError> {
     let device = world.get_resource::<RenderDevice>().ok_or_else(no_device)?;
+    let notices = capabilities_notices(world.get_resource::<RenderNotices>(), device.notices());
     let caps = &device.capabilities;
     let bindless = BindlessCaps::from_device(&device.device);
     // What the adapter could do once the renderer requests the binding-array features (step 2).
@@ -186,6 +243,11 @@ pub(crate) fn get_capabilities(world: &mut World) -> Result<Value, RpcError> {
             "evicted": cache.evicted,
             "limit_bytes": cache.limit_bytes,
         })),
+        // ADR-14544: active startup renderer notices (dx12_fxc, dx12_cold_shader_cache, upstream_wgpu_hal).
+        "notices": notices_json(notices),
+        // ADR-14772: `vendored` or `upstream` (a build with the `upstream-wgpu-hal` opt-out).
+        "wgpu_hal": regia_render::pipeline_cache::WGPU_HAL_SOURCE,
+        "naga": regia_render::pipeline_cache::NAGA_SOURCE,
         // ADR-10866: `checked` unless REGIA_SHADER_RUNTIME_CHECKS turned some off for an A/B run.
         "shader_runtime_checks": regia_render::shader_runtime_checks::process_runtime_checks()
             .map_or("checked", |o| o.name()),
@@ -248,6 +310,31 @@ mod tests {
         }
         assert_eq!(got["total"]["material_batches"], 0);
         assert_eq!(got["material_constants"]["path"], "per_material");
+        assert_eq!(got["encode"]["unique_meshes"], 0, "{got}");
+        assert_eq!(got["encode"]["overrides"]["plain"], 0, "{got}");
+    }
+
+    #[test]
+    fn encode_json_names_every_counter_and_override_category() {
+        let got = encode_json(&EncodeCounters::default());
+        for key in [
+            "draws",
+            "instances",
+            "unique_meshes",
+            "unique_materials",
+            "material_batches",
+            "material_changes",
+            "pipeline_switches",
+            "upload_bytes",
+            "texture_upload_bytes",
+            "mesh_upload_bytes",
+            "belt_upload_bytes",
+        ] {
+            assert_eq!(got[key], 0, "{key}: {got}");
+        }
+        for category in ["plain", "tinted", "ghost", "xray", "unlit", "emissive"] {
+            assert_eq!(got["overrides"][category], 0, "{category}: {got}");
+        }
     }
 
     #[test]
@@ -370,6 +457,9 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(device);
         let got = get_capabilities(&mut world).expect("read");
+        // ADR-14772: the engine workspace patches both crates.
+        assert_eq!(got["wgpu_hal"], "vendored", "{got}");
+        assert_eq!(got["naga"], "vendored", "{got}");
         let compiler = got.get("dx12_compiler").expect("dx12_compiler key");
         if backend == wgpu::Backend::Dx12 {
             assert!(["dxc", "fxc"].contains(&compiler.as_str().unwrap_or("")), "{got}");
@@ -383,5 +473,73 @@ mod tests {
         if std::env::var_os(regia_render::shader_runtime_checks::SHADER_RUNTIME_CHECKS_ENV).is_none() {
             assert_eq!(checks, "checked", "{got}");
         }
+    }
+
+    #[test]
+    fn capabilities_report_active_render_notices() {
+        let Ok(device) = crate::seeing::headless_render_device() else {
+            eprintln!("skipping: no GPU adapter (lavapipe) available");
+            return;
+        };
+        let mut world = World::new();
+        world.insert_resource(device);
+        let got = get_capabilities(&mut world).expect("read");
+        let notices = got
+            .get("notices")
+            .and_then(Value::as_array)
+            .expect("render.get_capabilities must expose a notices array");
+        assert!(
+            notices.is_empty(),
+            "lavapipe Vulkan with vendored wgpu-hal emits no notices: {got}"
+        );
+
+        // When RenderNotices holds active DX12/HAL notices, render.get_capabilities lists them
+        // with their stable codes, messages and cold-cache estimate.
+        world.insert_resource(RenderNotices::from_selection(
+            wgpu::Backend::Dx12,
+            Some(regia_render::backend_policy::Dx12ShaderCompiler::Fxc),
+            false,
+            false,
+        ));
+        let got = get_capabilities(&mut world).expect("read with notices");
+        let listed = got["notices"].as_array().expect("notices array");
+        let codes: Vec<&str> = listed.iter().filter_map(|row| row["code"].as_str()).collect();
+        assert_eq!(
+            codes,
+            vec!["dx12_fxc", "dx12_cold_shader_cache", "upstream_wgpu_hal"],
+            "{got}"
+        );
+        assert!(listed[0]["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(listed[0]["estimated_first_load_secs"].is_null());
+        assert_eq!(
+            listed[1]["estimated_first_load_secs"],
+            json!(regia_render::DX12_COLD_CACHE_FXC_ESTIMATE_SECS)
+        );
+        assert!(listed[2]["estimated_first_load_secs"].is_null());
+    }
+
+    #[test]
+    fn empty_default_render_notices_falls_back_to_device_notices() {
+        let device_notices = regia_render::select_render_notices(
+            wgpu::Backend::Dx12,
+            Some(regia_render::backend_policy::Dx12ShaderCompiler::Fxc),
+            true,
+            false,
+        );
+        let default_res = RenderNotices::default();
+        assert_eq!(
+            capabilities_notices(Some(&default_res), &device_notices),
+            device_notices.as_slice()
+        );
+        assert_eq!(
+            capabilities_notices(None, &device_notices),
+            device_notices.as_slice()
+        );
+
+        let explicit = RenderNotices::from_selection(wgpu::Backend::Vulkan, None, false, false);
+        assert_eq!(
+            capabilities_notices(Some(&explicit), &device_notices),
+            explicit.active()
+        );
     }
 }

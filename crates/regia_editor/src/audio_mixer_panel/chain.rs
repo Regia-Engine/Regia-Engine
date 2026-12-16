@@ -367,6 +367,44 @@ pub fn edit_chain(world: &mut World, bus: &str, op: &ChainOp) -> Result<bool, Pa
     })
 }
 
+/// Moves an effect to another ordinary bus, preserving its settings in one mixer undo entry.
+pub(crate) fn move_effect(
+    world: &mut World,
+    bus: &str,
+    index: usize,
+    to_bus: &str,
+    to: usize,
+) -> Result<bool, PanelError> {
+    if bus == to_bus {
+        return edit_chain(world, bus, &ChainOp::Move { from: index, to });
+    }
+    let label = tr!(
+        "ed-audio-mixer-panel-move-effect-between-buses",
+        "Move effect from { $from } to { $to }",
+        from = bus,
+        to = to_bus
+    );
+    commit(world, label, |state| {
+        let source = &mut bus_mut(state, bus)?.effects;
+        if index >= source.len() {
+            return Err(bad_index(index, source.len()));
+        }
+        let effect = source.remove(index);
+        let destination = &mut bus_mut(state, to_bus)?.effects;
+        if destination.len() >= MAX_CHAIN {
+            return Err(err(
+                "chain_full",
+                format!("a chain holds at most {MAX_CHAIN} effects"),
+            ));
+        }
+        if to > destination.len() {
+            return Err(bad_index(to, destination.len()));
+        }
+        destination.insert(to, effect);
+        Ok(())
+    })
+}
+
 /// Sets the level of `bus`'s send into the send bus `send` (adding the route when it has none),
 /// or removes the route (`volume_db: None`), as one undo step. `Ok(false)` when nothing changed.
 ///
@@ -479,7 +517,7 @@ fn tap_label(tap: SendTap) -> &'static str {
 }
 
 /// The agent spelling of a tap: `pre_fader` / `post_fader`.
-pub(super) fn tap_name(tap: SendTap) -> &'static str {
+pub(crate) fn tap_name(tap: SendTap) -> &'static str {
     match tap {
         SendTap::PreFader => "pre_fader",
         SendTap::PostFader => "post_fader",
@@ -1121,18 +1159,32 @@ fn bad_op(op: &str, ops: &str) -> RpcError {
 }
 
 fn mixer_chain(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let bus = req_str(params, "bus")?.to_owned();
-    let op = match req_str(params, "op")? {
+    let bus = req_str(params, "bus")?;
+    let name = req_str(params, "op")?;
+    if name == "move" {
+        let to_bus = match params.get("to_bus") {
+            None | Some(Value::Null) => bus,
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("to_bus must be a bus name"))?,
+        };
+        let changed = move_effect(
+            world,
+            bus,
+            req_index(params, "index")?,
+            to_bus,
+            req_index(params, "to")?,
+        )
+        .map_err(|error| error.rpc(HINT))?;
+        return Ok(answer(world, changed));
+    }
+    let op = match name {
         "add" => ChainOp::Add {
             kind: req_str(params, "kind")?.to_owned(),
             index: opt_index(params, "index")?,
         },
         "remove" => ChainOp::Remove {
             index: req_index(params, "index")?,
-        },
-        "move" => ChainOp::Move {
-            from: req_index(params, "index")?,
-            to: req_index(params, "to")?,
         },
         "bypass" => ChainOp::Bypass {
             index: req_index(params, "index")?,
@@ -1146,7 +1198,7 @@ fn mixer_chain(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         },
         other => return Err(bad_op(other, "add, remove, move, bypass, set_param")),
     };
-    let changed = edit_chain(world, &bus, &op).map_err(|e| e.rpc(HINT))?;
+    let changed = edit_chain(world, bus, &op).map_err(|e| e.rpc(HINT))?;
     Ok(answer(world, changed))
 }
 
@@ -1268,6 +1320,12 @@ const CHAIN_PARAMS: &[ParamSchema] = &[
         kind: "number",
         required: false,
         description: "set_param: the new value, inside the parameter's range (audio_mixer_bad_value outside it).",
+    },
+    ParamSchema {
+        name: "to_bus",
+        kind: "string",
+        required: false,
+        description: "move: destination bus, defaulting to bus. A different bus accepts to at the end of its chain.",
     },
 ];
 

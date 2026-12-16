@@ -1,8 +1,13 @@
-# Build (`jewelry.build/1`)
+# Build (`jewelry.build/2`)
 
 Schema: [`jewelry-build.schema.json`](jewelry-build.schema.json). Shared rules and refusal reasons:
-[jewelry-contracts.md](jewelry-contracts.md). ADR-2480, ADR-2535. Registry name: `jewelry-build`. Format version 1
-(the major in `schema`); no migrator yet.
+[jewelry-contracts.md](jewelry-contracts.md). ADR-2480, ADR-2535, ADR-10521. Registry name: `jewelry-build`.
+Format version 2 (the major in `schema`). A `jewelry.build/1` file still loads: `regia upgrade-project` rewrites
+it to version 2, and rewrites the v1 cart spelling to `storefront_lines`. A version 2 file is not rewritten.
+The byte reader and migrator both accept at most 64 MiB, including JSON whitespace.
+`cart_mode` is `storefront_lines` (lines in an online store cart) or `manual_line`.
+The obsolete v1 spelling and unknown modes are refused in v2, including without the optional
+validator (`contract_inconsistent_resolution` at `/resolution/cart_mode`).
 
 One configured piece: the picks, the view state, and what they resolve to. Regia makes it; the host page, the order
 platform and the integrator read it. It never holds cost, a price or client data: every object refuses fields the schema
@@ -11,7 +16,7 @@ does not name.
 ## Fields
 
 **Required:** `build_hash`; `house`; `product_key`; `design_key`; `geometry_key`; `picks` (option group → value label; a
-multi group takes a list); `resolution { orderable, variant_key, sku, cart_mode: shopify_lines | manual_line,
+multi group takes a list); `resolution { orderable, variant_key, sku, cart_mode: storefront_lines | manual_line,
 cart_lines[{ id, quantity }], made_to_order_line, statement, reasons[] }` (`made_to_order_line` is `null`, text or
 `{ statement, style_sku?, variation_id?, metal_code?, attrs? }`; a reason is text or `{ code, group?, value? }`, the codes
 in the kit builder's option graph schema); `snapshot_id`; `recipe { design_key, version,
@@ -59,7 +64,7 @@ computes it and needs no optional feature, so a web player can.
 `build_hash` matches (`contract_hash_mismatch`); `product_key` and `design_key` start with `house`, and the recipe is
 for the build's design (`contract_key_mismatch`); a `house:<slug>` tenant only builds its own house
 (`contract_house_not_allowed`); the resolution agrees with itself (orderable ⇒ variant, SKU and no
-refusal reasons; not orderable ⇒ reasons; `shopify_lines` ⇒ cart lines; `manual_line` ⇒ a made-to-order line and no
+refusal reasons; not orderable ⇒ reasons; `storefront_lines` ⇒ cart lines; `manual_line` ⇒ a made-to-order line and no
 cart lines) and `sku` and `house_variant_id`, when present, equal `resolution.sku` and `resolution.variant_key`
 (`contract_inconsistent_resolution`).
 

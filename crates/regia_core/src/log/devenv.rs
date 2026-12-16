@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-log/src/devenv.rs, commit d6ed37677), ADR-8012.
-// Ported from DO27 ir-log/src/devenv.rs:1-65, d6ed37677 (regia-absorb-1).
-// Class P3 (see docs/provenance.md); runtime as-is.
 //! Developer-only environment reads.
 //!
 //! A tester build compiles without the `devtools` feature: every read here then returns

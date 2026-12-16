@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `FillCanyonScope` on the shared terrain path (ADR-8412, DO27 request look-fill-canyon-scoped).
+//! `FillCanyonScope` on the shared terrain path (ADR-8412, partner request look-fill-canyon-scoped).
 //!
 //! Airless flat ground lit by the sky body's fill only (the sun at 0 lux, no sky light, SSAO and
 //! the irradiance probes off), with a trench 40 m away and one hull box sent as a mesh occluder

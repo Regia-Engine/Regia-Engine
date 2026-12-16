@@ -4,7 +4,7 @@ The forward shader carries the studio image-light extras (ADR-2000): the image l
 plane (its cover in the diffuse term and its reflection), the blend of local reflection captures,
 and the image-light debug views. Uniforms switch them off at run time, but on an RTX 5090 their
 code alone cost every frame that never used them about 0.03-0.05 ms of mesh forward (ADR-2087).
-That included every Direct Order 27 frame.
+That included every partner frame.
 
 Since ADR-2308 a frame composes the forward module with those extras only while one of them is
 on:

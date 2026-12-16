@@ -282,8 +282,9 @@ follows the entity's transform, with the exhaust along `exhaust` (local, default
 - **airless:** the exhaust is invisible. Only the nozzle glows, and its light makes a lit spot on
   the ground when the unit is low.
 
-Kinds are `duct` (gleaner lift/thrust ducts, Kraken fans) and `jetpack` (pilots). `vfx.plumes`
-lists the plumes and DO27's thruster table (unit, kind, sockets, exhaust direction).
+Kinds are `duct` and `jetpack`. `vfx.plumes` returns `{count, plumes, partner_units}`.
+`partner_units` lists the host's `regia_vfx::plume::ThrusterCatalog` entries (unit, kind,
+sockets, exhaust direction); it is empty when the host has not registered a catalog.
 `vfx.set_plume` adds or changes one; throttle 0 is idle, with no particles and no light.
 
 ```json
@@ -307,16 +308,16 @@ ground (soft against it), then rolls up at the jet's edge into round billows tha
 
 Decals ride `target` (a moving hull keeps its marks) and retire with it. Airless hits fly drag-free
 and nothing puffs; sparks stay hot longer (no air to cool them). The calibre (`light`, `medium`,
-`heavy`, or a DO27 `weapon` id) scales the effect and the decal, and sets the glass energy.
+`heavy`, or a host-registered `weapon` id) scales the effect and the decal, and sets the glass energy.
 
 ```json
-{"method": "vfx.hit", "params": {"position": [3.1, 1.2, 0.4], "normal": [1, 0, 0], "surface": "glass", "weapon": "rifle", "target": 4294967321}}
+{"method": "vfx.hit", "params": {"position": [3.1, 1.2, 0.4], "normal": [1, 0, 0], "surface": "glass", "calibre": "light", "target": 4294967321}}
 ```
 
-`vfx.weapons` lists DO27's weapons and what each plays: muzzles `muzzle_flash` (rifles, pistols,
-spike and ricochet guns), `muzzle_cannon` (chaincannon, sentry, guntower) and `muzzle_launcher`
-(thumpgun, arcmortar, quakeshell, heatseeker); tracers `tracer` and `tracer_heavy`; hits by
-calibre, explosive rounds as the atmosphere-aware `explosion`.
+`vfx.weapons` lists the host's `regia_vfx::combat::WeaponCatalog` entries and what each plays.
+Available muzzle effects are `muzzle_flash`, `muzzle_cannon` and `muzzle_launcher`; tracers are
+`tracer` and `tracer_heavy`. Hosts choose a bullet calibre, an explosive scale or a beam hit.
+Explosive rounds use the atmosphere-aware `explosion`.
 
 Muzzle flashes and tracers draw their color *over* the scene, so they read as orange on Europa's
 bright ice in full sun instead of clipping to white. Their additive cores are small. Airless and on
@@ -456,6 +457,10 @@ curve and gradient editors, a live preview and a per-emitter cost table (spec 26
 four methods below drive the same code. Every change is one step on the editor's undo stack (shared
 with every other panel; `editor.undo` works too) and is checked by the `.vfx.ron` validator: an edit it
 refuses changes nothing, not the effect, the undo stack or the file.
+The steps belong to the effect as it was opened: `editor.vfx_open` (another effect, or the same file
+again from disk) removes the previous effect's steps from the undo stack, so `editor.undo` never
+spends a step on an effect that is no longer open. An effect step does not mark the level dirty; the
+effect has its own `dirty` flag.
 
 **Modules.** `.vfx.ron` v7 has no module list; an emitter is a fixed spawn, init, update and render
 block. The editor shows a module wherever a group of fields leaves its default: `spawn`, `init` and
@@ -889,6 +894,49 @@ step. Assigned visible geometry is registered with the live preview and `editor.
 references remain openable for repair. See [Editor NICE parity](editor-nice-parity.md) for keyboard paths,
 path validation, errors and screenshot acceptance.
 
+## Named effect inputs
+
+An effect declares named inputs (a float, a color or a curve) and binds each one to a module field.
+`editor.vfx_inputs` lists them. `name` returns one input; an unknown name is `vfx_editor_unknown_input`.
+Each row is `{ name, kind, default, range, resolved, runtime, placed, stage, bindings }`. `orphans`
+lists overrides whose name or kind no longer matches. `undo_depth` and `redo_depth` are the shared
+editor stack.
+
+`editor.vfx_input_set` writes `value` on `layer`:
+
+- `runtime` changes the live copy and is not an undo step. `blend_s` (seconds, default 0) linearly blends a float on this layer only.
+- `placed` is one undo step. Consecutive writes of the same `name` coalesce. It is saved on the level (`LevelEffectInputs`, scene format v16) and marks the level dirty. A write that does not change the saved map is not a step. Runtime values are not saved.
+- `asset` replaces the default and is one undo step. A float is clamped to the saved range.
+
+`editor.vfx_input_clear` drops a `runtime` or `placed` override. Omit `name` to clear that whole layer. Clearing `asset` is `vfx_editor_bad_layer`; delete the input instead. A runtime clear is not an undo step. A placed clear is one undo step.
+
+`editor.vfx_edit` ops `promote_input` (`emitter`, `param` as the field path, `name`), `rename_input` (`name`, `value` as the new name) and `delete_input` (`name`) each take one undo step. Promote reads the current literal into the default and binds it. Rename rewrites every binding. Delete writes that default back onto each bound field and drops the input.
+
+Resolution order is runtime, then placed, then the asset default. A spawn or init binding is read when a particle is born. An update or render binding is read on every step.
+
+Errors (`data.reason`):
+
+| Code | When |
+|---|---|
+| `vfx_editor_unknown_input` | No declared input or orphan has that name. |
+| `vfx_editor_kind_mismatch` | The value kind does not match the input, or the field does not take that kind. |
+| `vfx_editor_non_finite` | A float, color channel, curve key or blend time is not finite. The stored value stays. |
+| `vfx_editor_bad_name` | The name is empty, longer than 64 bytes, already used, or not a letter or `_` followed by letters, digits and `_`. |
+| `vfx_editor_bad_target` | The field path is not bindable, or the emitter does not have that field. |
+| `vfx_editor_bad_layer` | `layer` is not `runtime`, `placed` or `asset`, or clear was asked to remove the asset input. |
+| `vfx_editor_bad_value` | `blend_s` is used off the runtime layer, or a blend was given a non-float. |
+| `vfx_editor_too_many` | The effect already has 64 inputs, or a curve input has more than 256 keys. |
+
+```json
+{ "method": "editor.vfx_inputs", "params": { "name": "rate" } }
+{ "method": "editor.vfx_input_set", "params": { "name": "rate", "layer": "placed", "value": 4.0, "blend_s": 0 } }
+{ "method": "editor.vfx_input_clear", "params": { "name": "rate", "layer": "runtime" } }
+```
+
+Tests: `cargo test -p regia_editor --lib vfx_editor::input_tests`, `cargo test -p regia_vfx --lib effect_inputs`, `cargo test -p regia_vfx --lib effect_input_overrides_two_copies_save_reload_and_resolve`, `cargo test -p regia_vfx --lib effect_input_orphan_saved_unchanged_and_not_applied`, and `cargo test -p regia_scene --lib effect_inputs`.
+
+The effect editor draws the same layers. Override and the placed number write the placed layer (one undo step, coalesced by input name, saved on the level, and the level is dirty until save). The preview strip writes the runtime layer and is not an undo step and is not saved. Reset preview inputs clears runtime values. A runtime value locks the placed number. Spawn and init inputs apply to new particles; update and render inputs apply to every live particle.
+
 <!-- example-calls (ADR-12468) -->
 ## More example calls
 
@@ -896,6 +944,9 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 editor.vfx_edit {"time": 0.5, "op": "<op>", "index": 0.0, "to": 4294967301}
+editor.vfx_input_clear {"name": "rate", "layer": "placed"}
+editor.vfx_input_set {"name": "rate", "layer": "placed", "value": 4.0, "blend_s": 0.0}
+editor.vfx_inputs {"name": "rate"}
 editor.vfx_open {"path": "<path>"}
 editor.vfx_preview {"time": 0.5}
 editor.vfx_state
@@ -904,3 +955,8 @@ vfx.plumes
 editor.vfx_shape_handle_drag {"entity": 1.0, "handle": "<handle>", "to": []}
 editor.vfx_shape_handles
 ```
+
+A world without `WeaponCatalog` returns `{"weapons": []}`. For `vfx.hit`, pass `calibre`
+directly or a `weapon` id registered in that catalog. An unknown id is `invalid_params`.
+Hosts construct `WeaponFx` and `UnitThrusters` entries from their own content; the engine
+ships no game roster or socket table.

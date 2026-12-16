@@ -49,9 +49,23 @@ same home link): its tick syncs arrive late, so its estimate of the server tick 
   p5 (`margin_p5_tick`), `inputs_late`,
   `inputs_missing`, `inputs_too_far_ahead`, the upstream loss it measured, and its `input_buffer_ticks`. Players that
   have sent no input yet, and spectators, get none.
+- **What the acknowledgment means.** The newest contiguous input tick acknowledges every tick the server simulated,
+  whether or not that tick's input arrived: a tick simulated without its input (late or lost in every copy) counts as
+  acknowledged, and the client never sends that input again. A one-shot action (a single-tick button press) carried
+  only in the tick's input can therefore be lost. Repeat it in the following inputs until the game's own state shows
+  it consumed, or send it reliably; see
+  [One-shot inputs](../user-guide/networking.md#one-shot-inputs-and-the-input-acknowledgment-partner-request-r89).
 - **Clock.** `estimated_server_tick` comes from the least delayed of the last 8 tick syncs plus half the round trip. It
-  never moves backward: it runs up to 5 % fast or slow toward a new offset and steps forward only when more than 8
-  ticks behind (`clock_resyncs`).
+  runs up to 5 % fast or slow toward a new offset and steps forward only when more than 8 ticks behind
+  (`clock_resyncs`). It moves backward only after the server fell silent while the client was polling: when a tick sync
+  follows a gap (less the client's own poll gap) longer than the one before by more than 8 ticks (a server that stalled
+  and skipped its ticks instead of catching up), the post-silence syncs hold a steady offset rather than draining a
+  queued burst, and the server's tick then runs behind the estimate by more than 8 ticks, the estimate steps back once
+  to it, at most by the silence (`NetClient::clock_steps_back`, `net.stats` `clock_steps_back`, ADR-14458, ADR-15913).
+  Syncs queued while the client was not polling coalesce in one poll and do not step back. A round trip that grew by
+  more than half of 8 ticks across the gap is a queue on the way down, not a silent server, and slews as before. Ticks
+  `due_input_ticks` already returned are not stamped again; the inputs after the step wait until the estimate passes
+  them.
   Until the connection has measured a round trip of its own, the round trip is the handshake's: the shortest of its
   legs, each counted from a flight's first send to the last `receive` that did not hold the answer, less one tick for
   the server's wait (ADR-10096). So the estimate is on the server's tick from the accept on, on any path; before, it

@@ -495,6 +495,18 @@ pub fn panel_help(panel: crate::shell::Panel) -> Result<PanelHelp, &'static str>
             "agents/api-reference.md",
         ),
         P::SpriteClip => ("user-guide/2d.md", "agents/sprite-clips.md"),
+        P::SharedMaterialValues => ("user-guide/materials.md", "agents/shared-material-values.md"),
+        P::UvEditor => ("user-guide/editor.md", "agents/uv-editor.md"),
+        P::Sessions => (
+            "user-guide/editor-guide/play-in-editor.md",
+            "agents/remote-profiling.md",
+        ),
+        P::RenderQueue => ("agents/render-queue.md", "agents/render-queue.md"),
+        P::TagManager => ("user-guide/gameplay.md", "agents/tag-manager.md"),
+        P::PhysicsRecorder => (
+            "user-guide/editor-guide/play-in-editor.md",
+            "agents/physics-recorder.md",
+        ),
         P::Agent => ("user-guide/editor.md", "agents/agent-panel.md"),
         P::ExtensionPanel(..) => {
             return Err("an extension's panel is documented by the extension, not the engine book");

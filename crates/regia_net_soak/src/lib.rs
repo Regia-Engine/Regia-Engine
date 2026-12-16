@@ -27,6 +27,8 @@
 //!   transport (spec 123 § 15 row 3).
 //! - [`pair`]: the real-process pair soak (ADR-11221): crash and divergence counters for a
 //!   `lockstep_bot` host and its seat processes on two operating systems, and the judge.
+//! - [`lockstep_resume`]: a scripted virtual-time lockstep seat rejoin that proves what the
+//!   seat's return showed, beside the `+rejoin` row of [`lockstep`].
 //!
 //! `cargo xtask net-soak` runs a plan through the `net_soak` test of `regia_test_utils`
 //! (`crates/regia_test_utils/tests/net_soak.rs`), which calls [`run_plan`] with that crate's counting
@@ -37,6 +39,7 @@
 pub mod game;
 pub mod impair;
 pub mod lockstep;
+pub mod lockstep_resume;
 pub mod lockstep_save;
 pub mod pair;
 pub mod probe;
@@ -91,6 +94,12 @@ pub const LOCKSTEP_BOTS_GATE_MS: u64 = 600_000;
 pub const LOCKSTEP_PAUSE: &str = "lockstep-mix+pause";
 /// Seat counts of `lockstep-mix+pause` in the nightly plan (spec 124 § 15: 8 and 40 seats).
 pub const LOCKSTEP_PAUSE_SEATS: [usize; 2] = [8, 40];
+/// The lockstep profile with a seat that drops and returns on its transport resume ticket
+/// (`lockstep-mix+rejoin`, spec 120 § 10.3): the lockstep row `reconnect_within_grace` is judged
+/// on; nightly only.
+pub const LOCKSTEP_REJOIN: &str = "lockstep-mix+rejoin";
+/// Seat counts of `lockstep-mix+rejoin` in the nightly plan: 8 seats, enough for one to leave.
+pub const LOCKSTEP_REJOIN_SEATS: [usize; 1] = [8];
 /// Client counts of the nightly plan.
 pub const NIGHTLY_CLIENTS: [usize; 4] = [8, 32, 64, 128];
 /// Seat counts of `lockstep-mix` in the gate plan: the 8 and 32 the other profiles run at, and the
@@ -99,6 +108,10 @@ pub const LOCKSTEP_GATE_SEATS: [usize; 3] = [8, 32, 40];
 /// Seat counts of `lockstep-mix+action` in the gate plan: its upload is reported at 16, 24 and 40
 /// seats (ADR-8209); `lockstep_upload` is judged up to the seat count it is stated for on that mix.
 pub const LOCKSTEP_ACTION_GATE_SEATS: [usize; 3] = [16, 24, 40];
+/// Clients of the gate plan's full listen-server row on `listen-uplink`: 64 clients share the
+/// host's 20 Mbit/s uplink, the start where the last peers in each flush could wedge (KI-NT-031,
+/// RF-053).
+pub const LISTEN_UPLINK_GATE_CLIENTS: usize = 64;
 /// Most seats a gate or nightly plan gives a lockstep run. Every frames datagram carries every
 /// seat's input, so the host's upload grows with the square of the seats; past about 64 seats on
 /// a home uplink a game should replicate instead (spec 120 § 7.5).
@@ -107,8 +120,9 @@ pub const LOCKSTEP_MAX_SEATS: usize = 40;
 /// The merge-gate plan: every replication profile at 8 clients on a dedicated server, the harder
 /// profiles and spec 120's twenty at 32, `mixed` at 40, `congested+bulk` at 8, the lockstep match
 /// at [`LOCKSTEP_GATE_SEATS`] seats, on the action mix at [`LOCKSTEP_ACTION_GATE_SEATS`], and one
-/// wander-fire row at [`LOCKSTEP_BOTS_GATE_SEATS`] for [`LOCKSTEP_BOTS_GATE_MS`], plus two
-/// listen-server runs; 60 virtual seconds each, or longer where a profile's schedule needs it
+/// wander-fire row at [`LOCKSTEP_BOTS_GATE_SEATS`] for [`LOCKSTEP_BOTS_GATE_MS`], plus three
+/// listen-server runs (`good-wifi` and `congested` at 8, `listen-uplink` at
+/// [`LISTEN_UPLINK_GATE_CLIENTS`]); 60 virtual seconds each, or longer where a profile's schedule needs it
 /// ([`Profile`] `min_duration_ms`, `min_clients`; the orders and action lockstep runs take the
 /// five minutes their upload bar is stated over). Profiles that need a missing engine part give
 /// skipped results.
@@ -156,6 +170,13 @@ pub fn gate_plan(seed: u64) -> Vec<Scenario> {
     for name in ["good-wifi", "congested"] {
         out.extend(scenario(name, 8, ServerMode::Listen, seed, d));
     }
+    out.extend(scenario(
+        "listen-uplink",
+        LISTEN_UPLINK_GATE_CLIENTS,
+        ServerMode::Listen,
+        seed,
+        d,
+    ));
     out
 }
 
@@ -229,7 +250,8 @@ fn lockstep_nightly_seats(name: &str) -> Vec<usize> {
 /// seconds each. The lockstep profiles are not run at 64 or 128 seats: they get the seat counts up
 /// to [`LOCKSTEP_MAX_SEATS`] (8, 32, 40, and 16 and 24 on the action mix). The wander-fire mix
 /// at 40 seats runs for [`LOCKSTEP_BOTS_GATE_MS`]; its shorter nightly rows stay at 300 s. The
-/// multiplayer pause ([`LOCKSTEP_PAUSE`]) runs at [`LOCKSTEP_PAUSE_SEATS`].
+/// multiplayer pause ([`LOCKSTEP_PAUSE`]) runs at [`LOCKSTEP_PAUSE_SEATS`], and the lockstep
+/// rejoin ([`LOCKSTEP_REJOIN`]) at [`LOCKSTEP_REJOIN_SEATS`].
 pub fn nightly_plan(seed: u64) -> Vec<Scenario> {
     let modes = [ServerMode::Dedicated, ServerMode::Listen];
     let mut plan = Vec::new();
@@ -271,6 +293,20 @@ pub fn nightly_plan(seed: u64) -> Vec<Scenario> {
         stretch(s);
     }
     plan.extend(pause);
+    // A lockstep seat that drops and returns on its resume ticket (spec 120 § 10.3): the lockstep
+    // row `reconnect_within_grace` is judged on. Nightly only, like the pause.
+    let mut rejoin = custom_plan(
+        &[LOCKSTEP_REJOIN.to_string()],
+        &LOCKSTEP_REJOIN_SEATS,
+        &modes,
+        seed,
+        NIGHTLY_SECONDS * 1000,
+    )
+    .unwrap_or_default();
+    for s in &mut rejoin {
+        stretch(s);
+    }
+    plan.extend(rejoin);
     plan
 }
 
@@ -278,7 +314,8 @@ pub fn nightly_plan(seed: u64) -> Vec<Scenario> {
 /// ([`Profile::is_lockstep`]; ADR-8209): the scenario's clients are the seats, a dedicated server
 /// is an observer host that steps its own simulation and votes, a listen server plays seat 0
 /// itself, the settings are the defaults, and the input mix is the profile's (`+action`: the
-/// action mix, `+bots`: the wander-fire mix; `+pause` adds the multiplayer pause).
+/// action mix, `+bots`: the wander-fire mix; `+pause` adds the multiplayer pause, `+rejoin` a
+/// seat that drops and returns).
 pub fn lockstep_scenario(s: &Scenario) -> Option<LockstepScenario> {
     let mix = match s.profile.lockstep_mix()? {
         "action" => InputMix::ACTION,
@@ -292,6 +329,7 @@ pub fn lockstep_scenario(s: &Scenario) -> Option<LockstepScenario> {
     };
     out.mix = mix;
     out.pause = s.profile.lockstep_pause();
+    out.rejoin = s.profile.lockstep_rejoin();
     Some(out)
 }
 
@@ -630,8 +668,8 @@ mod tests {
         let gate = gate_plan(1);
         // 27 replication profiles and congested+bulk at 8; 4 + 19 at 32; mixed at 40; lockstep-mix
         // at 8, 32 and 40 seats; lockstep-mix+action at 16, 24 and 40; lockstep-mix+bots at 40;
-        // 2 listen runs.
-        assert_eq!(gate.len(), 28 + 23 + 1 + 3 + 3 + 1 + 2);
+        // 3 listen runs.
+        assert_eq!(gate.len(), 28 + 23 + 1 + 3 + 3 + 1 + 3);
         assert!(gate.iter().all(|s| s.duration_ms >= 60_000));
         let long = |name: &str| {
             gate.iter()
@@ -682,8 +720,9 @@ mod tests {
         // 28 replication names at 4 client counts in 2 modes; lockstep-mix at 8, 32 and 40 seats,
         // its action variant at 8, 16, 24, 32 and 40, and the bots variant at 8, 32 and 40, in 2
         // modes: what the gate runs is in the nightly, and no lockstep run has more than 40 seats.
-        // The pause variant at 8 and 40 seats in 2 modes (ADR-11575), nightly only.
-        assert_eq!(nightly.len(), 28 * 4 * 2 + 3 * 2 + 5 * 2 + 3 * 2 + 2 * 2);
+        // The pause variant at 8 and 40 seats in 2 modes (ADR-11575), nightly only; the rejoin
+        // variant at 8 seats in 2 modes (2 rows).
+        assert_eq!(nightly.len(), 28 * 4 * 2 + 3 * 2 + 5 * 2 + 3 * 2 + 2 * 2 + 2);
         assert_eq!(seats(&nightly, "lockstep-mix"), [8, 32, 40]);
         assert_eq!(seats(&nightly, "lockstep-mix+action"), [8, 16, 24, 32, 40]);
         assert_eq!(seats(&nightly, "lockstep-mix+bots"), [8, 32, 40]);
@@ -750,6 +789,54 @@ mod tests {
         assert!(!plain.pause);
     }
 
+    /// `lockstep-mix+rejoin` (spec 120 § 10.3) is a nightly row at 8 seats in both modes, a
+    /// lockstep match that drops one seat and returns it on its resume ticket, judged by the same
+    /// lockstep bars as `lockstep-mix`. The gate plan does not carry it, only the lockstep profile
+    /// takes the suffix, and the suffixes do not stack.
+    #[test]
+    fn the_rejoin_row_is_nightly_only() {
+        let nightly = nightly_plan(1);
+        let rows: Vec<&Scenario> = nightly
+            .iter()
+            .filter(|s| s.profile.name == LOCKSTEP_REJOIN)
+            .collect();
+        let mut seats: Vec<(usize, ServerMode)> = rows.iter().map(|s| (s.clients, s.mode)).collect();
+        seats.sort_by_key(|(n, m)| (*n, *m == ServerMode::Listen));
+        assert_eq!(seats, [(8, ServerMode::Dedicated), (8, ServerMode::Listen)]);
+        for row in &rows {
+            assert_eq!(row.duration_ms, NIGHTLY_SECONDS * 1000);
+            let lock = lockstep_scenario(row).expect("a lockstep run");
+            assert!(lock.rejoin, "the rejoin row drops a seat");
+            assert_eq!(lock.rejoin_seat().map(|s| s.0), Some(7));
+            let base = Profile::named(LOCKSTEP_MIX).expect("lockstep-mix");
+            assert_eq!(report::bars_for(&row.profile), report::bars_for(&base));
+        }
+        assert!(gate_plan(1).iter().all(|s| s.profile.name != LOCKSTEP_REJOIN));
+        for name in [LOCKSTEP_MIX, LOCKSTEP_PAUSE, LOCKSTEP_ACTION] {
+            let plain = nightly
+                .iter()
+                .find(|s| s.profile.name == name)
+                .and_then(lockstep_scenario)
+                .unwrap_or_else(|| panic!("{name} is a nightly row"));
+            assert!(!plain.rejoin && plain.rejoin_seat().is_none(), "{name}");
+        }
+        assert_eq!(
+            LOCKSTEP_REJOIN,
+            format!("{LOCKSTEP_MIX}{}", profiles::REJOIN_SUFFIX)
+        );
+        assert!(Profile::named(LOCKSTEP_REJOIN).is_some_and(|p| p.is_lockstep() && p.lockstep_rejoin()));
+        assert!(Profile::named(&format!("clean{}", profiles::REJOIN_SUFFIX)).is_none());
+        assert!(
+            Profile::named(&format!("{LOCKSTEP_PAUSE}{}", profiles::REJOIN_SUFFIX)).is_none(),
+            "the suffixes do not stack"
+        );
+        // No remote seat, nothing to drop.
+        let mut one = LockstepScenario::new(Profile::named(LOCKSTEP_MIX).expect("lockstep-mix"), 1, 1, 1_000);
+        one.host = SoakHost::Listen;
+        one.rejoin = true;
+        assert!(one.rejoin_seat().is_none());
+    }
+
     /// The lockstep names and seat counts hang together: the variant is the profile plus the
     /// suffix, both resolve to lockstep profiles, and no planned seat count passes the cap.
     #[test]
@@ -784,6 +871,30 @@ mod tests {
         // The seat count the upload bar is stated for on each mix is one the gate runs.
         assert!(LOCKSTEP_GATE_SEATS.contains(&report::LOCKSTEP_UPLOAD_SEATS_ORDERS));
         assert!(LOCKSTEP_ACTION_GATE_SEATS.contains(&report::LOCKSTEP_UPLOAD_SEATS_ACTION));
+    }
+
+    /// The gate plan runs the full listen server: `listen-uplink` at 64 clients on a listen
+    /// server for 60 virtual seconds, judged by the harness's gating `no_wedged_client` and
+    /// reported on `rate_vs_bottleneck` (not gating), so a return of the start wedge (KI-NT-031,
+    /// RF-053) fails the merge gate and not only the seed sweep in `tests/rate_control.rs`.
+    #[test]
+    fn gate_plan_has_the_listen_uplink_row_at_64_clients() {
+        let gate = gate_plan(DEFAULT_SEED);
+        let rows: Vec<_> = gate
+            .iter()
+            .filter(|s| s.profile.name == "listen-uplink" && s.mode == ServerMode::Listen)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the gate plan has no listen-uplink row on a listen server"
+        );
+        assert_eq!(rows[0].clients, LISTEN_UPLINK_GATE_CLIENTS);
+        assert_eq!(rows[0].clients, 64);
+        assert_eq!(rows[0].duration_ms, GATE_SECONDS * 1000);
+        let bars = report::bars_for(&rows[0].profile);
+        assert!(bars.contains(&"rate_vs_bottleneck"), "{bars:?}");
+        assert!(report::GATING_BARS.contains(&"no_wedged_client"));
     }
 
     /// NL-09: the gate plan carries one `lockstep-mix+bots` row, 40 seats for 600 virtual

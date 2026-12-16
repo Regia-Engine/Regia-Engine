@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The content manifest (`content-manifest.ron`, format `content-manifest` v1), the chunk map
+//! The content manifest (`content-manifest.ron`, format `content-manifest` v2), the chunk map
 //! (`chunk-map.bin`, v1), the per-device install record (`content-state.ron`, v1), chunk-name
 //! rules and the mount-order sort (`docs/specs/40-content-chunks-dlc-asset-packs.md` § 2.3, § 4).
 
@@ -31,10 +31,19 @@ use serde::{Deserialize, Serialize};
 use super::ContentError;
 use crate::id::AssetId;
 
-/// Version of `content-manifest.ron` this build reads and writes.
-pub const CONTENT_MANIFEST_FORMAT_VERSION: u32 = 1;
+/// Version of `content-manifest.ron` this build writes. v1 files still parse (`sequence` defaults
+/// to 0); [`migrate_content_manifest`] rewrites them to v2.
+pub const CONTENT_MANIFEST_FORMAT_VERSION: u32 = 2;
 /// File name of the content manifest, next to the paks.
 pub const CONTENT_MANIFEST_FILE: &str = "content-manifest.ron";
+/// Adopted manifest in the install directory: the signed bytes, not a re-serialization.
+/// The packaged file stays untouched.
+pub const ADOPTED_MANIFEST_FILE: &str = "content-manifest.adopted.ron";
+/// Detached signature of [`ADOPTED_MANIFEST_FILE`] (the hosted signature file's exact bytes).
+pub const ADOPTED_SIGNATURE_FILE: &str = "content-manifest.adopted.ron.sig";
+/// BLAKE3 hex of the packaged manifest bytes at the moment [`ContentManifest::write_adopted`] ran.
+/// A later store patch changes those bytes, so an adopted file at the same sequence does not hide it.
+pub const ADOPTED_PACKAGED_HASH_FILE: &str = "content-manifest.adopted.packaged-hash";
 /// Version of `chunk-map.bin`.
 pub const CHUNK_MAP_FORMAT_VERSION: u32 = 1;
 /// File name of the chunk map, next to the manifest.
@@ -68,10 +77,31 @@ pub fn content_manifest_schema_fingerprint() -> String {
     ])
 }
 
-/// `content-manifest.ron` has no migration steps yet (v1).
+/// Versions [`migrate_content_manifest`] rewrites up to [`CONTENT_MANIFEST_FORMAT_VERSION`].
 #[must_use]
 pub fn content_manifest_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
+}
+
+/// Rewrites a v1 `content-manifest.ron` to v2: `format_version` becomes 2 and a missing `sequence`
+/// stays 0. A file already at the current version is returned unchanged.
+///
+/// # Errors
+/// The text is not UTF-8, not a manifest this build reads, or not a version this function migrates.
+pub fn migrate_content_manifest(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
+    if from == CONTENT_MANIFEST_FORMAT_VERSION {
+        return Ok(bytes.to_vec());
+    }
+    if from != 1 {
+        return Err(format!("no migrator from content-manifest v{from}"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    let mut manifest = ContentManifest::from_ron_str(text).map_err(|e| e.to_string())?;
+    manifest.format_version = CONTENT_MANIFEST_FORMAT_VERSION;
+    manifest
+        .to_ron_string()
+        .map(String::into_bytes)
+        .map_err(|e| e.to_string())
 }
 
 /// The serde field-list fingerprint of `chunk-map.bin` and `content-state.ron`.
@@ -344,6 +374,19 @@ impl ChunkEntry {
             .iter()
             .find_map(|r| r.strip_prefix(BASE_CHUNK).and_then(|rest| rest.strip_prefix('@')))
     }
+
+    /// Canonical RON text of this entry (a `<chunk>.chunk.ron` file).
+    ///
+    /// # Errors
+    /// RON serialization failed.
+    pub fn to_ron_string(&self) -> Result<String, ContentError> {
+        ron::ser::to_string_pretty(self, regia_core::ron_pretty())
+            .map(|mut text| {
+                text.push('\n');
+                text
+            })
+            .map_err(|e| ContentError::Format(format!("chunk entry: {e}")))
+    }
 }
 
 /// `content-manifest.ron`: every chunk of a build.
@@ -358,6 +401,10 @@ pub struct ContentManifest {
     /// Other build ids this build accepts as a base for DLC.
     #[serde(default)]
     pub compatible_with: Vec<String>,
+    /// Publication counter. A verified manifest with a lower sequence than the one already running
+    /// is refused (`content_manifest_rollback`, ADR-14077). v1 files omit it and read as 0.
+    #[serde(default)]
+    pub sequence: u64,
     /// The chunks, in mount order.
     #[serde(default)]
     pub chunks: Vec<ChunkEntry>,
@@ -372,6 +419,7 @@ impl ContentManifest {
             build_id: build_id.into(),
             platform: platform.into(),
             compatible_with: Vec::new(),
+            sequence: 0,
             chunks: Vec::new(),
         }
     }
@@ -453,7 +501,7 @@ impl ContentManifest {
 
     /// The checks [`ContentManifest::from_ron_str`] runs after parsing: safe build ids, chunk names
     /// and file names, one chunk per file.
-    fn validate(&self) -> Result<(), ContentError> {
+    pub(crate) fn validate(&self) -> Result<(), ContentError> {
         let manifest = self;
         // The build id goes into every chunk request line (`<base_url>/<build_id>/<file>`): CR/LF
         // would split it and `/` or `..` would name another CDN path.
@@ -516,8 +564,10 @@ impl ContentManifest {
     }
 
     /// [`ContentManifest::read_from_dir`] plus the DLC entries next to it
-    /// ([`ContentManifest::add_dlc_entries`]): what the asset server and the content manager read
-    /// (spec 40 § 2.4: a DLC needs only its pak and its entry file).
+    /// ([`ContentManifest::add_dlc_entries`]): what the asset server reads (spec 40 § 2.4: a DLC
+    /// needs only its pak and its entry file). The content manager's open reads the packaged
+    /// manifest, lets a signed adopted one replace it ([`ContentManifest::prefer_adopted`]), and
+    /// then adds the DLC entries.
     ///
     /// # Errors
     /// As [`ContentManifest::read_from_dir`]; a bad DLC entry is skipped with a warning instead.
@@ -551,7 +601,6 @@ impl ContentManifest {
             .collect();
         files.sort();
         for (file_name, path) in files {
-            let stem = file_name.strip_suffix(CHUNK_ENTRY_SUFFIX).unwrap_or(&file_name);
             let entry = match std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| ron::from_str::<ChunkEntry>(&text).map_err(|e| e.to_string()))
@@ -562,25 +611,94 @@ impl ContentManifest {
                     continue;
                 }
             };
-            if entry.name != stem {
-                skipped.push(format!("{file_name}: names chunk {:?}, not {stem:?}", entry.name));
+            if let Err(why) = self.push_new_chunk(&file_name, entry) {
+                skipped.push(why);
+            }
+        }
+        skipped
+    }
+
+    /// Accepts one DLC entry: the file stem is the chunk name, the chunk is new, it records
+    /// `base@<build id>`, and the manifest still validates with it appended.
+    fn push_new_chunk(&mut self, file_name: &str, entry: ChunkEntry) -> Result<(), String> {
+        let stem = file_name.strip_suffix(CHUNK_ENTRY_SUFFIX).unwrap_or(file_name);
+        if entry.name != stem {
+            return Err(format!("{file_name}: names chunk {:?}, not {stem:?}", entry.name));
+        }
+        if self.chunk(&entry.name).is_some() {
+            return Err(format!("{file_name}: chunk {:?} is already listed", entry.name));
+        }
+        if entry.base_build().is_none() {
+            return Err(format!("{file_name}: records no `{BASE_CHUNK}@<build id>`"));
+        }
+        let mut candidate = self.clone();
+        candidate.chunks.push(entry);
+        if let Err(why) = candidate.validate() {
+            return Err(format!("{file_name}: {why}"));
+        }
+        *self = candidate;
+        Ok(())
+    }
+
+    /// Adds signed `<chunk>.chunk.ron` files from `dir` (an install directory) whose `.sig` sibling
+    /// verifies under `trust`. An entry with no signature is ignored. Returns why any signed entry
+    /// was skipped. An entry larger than [`MAX_MANIFEST_FILE_BYTES`] is skipped before it is read.
+    /// Without `trust` nothing is added: an unsigned file in the install directory must not change
+    /// the packaged manifest.
+    pub fn add_signed_chunk_entries(
+        &mut self,
+        dir: &Path,
+        trust: Option<&super::ContentTrust>,
+    ) -> Vec<String> {
+        let Some(trust) = trust else {
+            return Vec::new();
+        };
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<(String, std::path::PathBuf)> = read
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                name.ends_with(CHUNK_ENTRY_SUFFIX).then(|| (name, e.path()))
+            })
+            .collect();
+        files.sort();
+        let mut skipped = Vec::new();
+        for (file_name, path) in files {
+            let mut sig_path = path.clone();
+            sig_path.as_mut_os_string().push(".sig");
+            let Ok(sig) = std::fs::read(&sig_path) else {
+                continue;
+            };
+            if sig.len() > super::MAX_SIGNATURE_BYTES {
+                skipped.push(format!("{file_name}: signature file is too large"));
                 continue;
             }
-            if self.chunk(&entry.name).is_some() {
-                skipped.push(format!("{file_name}: chunk {:?} is already listed", entry.name));
+            let bytes = match read_capped(&path, MAX_MANIFEST_FILE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(why) => {
+                    skipped.push(format!("{file_name}: {why}"));
+                    continue;
+                }
+            };
+            if let Err(error) = super::check_chunk_entry_signature(Some(trust), &bytes, Some(&sig)) {
+                skipped.push(format!("{file_name}: {error}"));
                 continue;
             }
-            if entry.base_build().is_none() {
-                skipped.push(format!("{file_name}: records no `{BASE_CHUNK}@<build id>`"));
-                continue;
+            let entry = match std::str::from_utf8(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|text| ron::from_str::<ChunkEntry>(text).map_err(|e| e.to_string()))
+            {
+                Ok(entry) => entry,
+                Err(why) => {
+                    skipped.push(format!("{file_name}: {why}"));
+                    continue;
+                }
+            };
+            if let Err(why) = self.push_new_chunk(&file_name, entry) {
+                skipped.push(why);
             }
-            let mut candidate = self.clone();
-            candidate.chunks.push(entry);
-            if let Err(why) = candidate.validate() {
-                skipped.push(format!("{file_name}: {why}"));
-                continue;
-            }
-            *self = candidate;
         }
         skipped
     }
@@ -604,6 +722,228 @@ impl ContentManifest {
     pub fn write_to_dir(&self, dir: &Path) -> Result<(), ContentError> {
         write_atomic(&dir.join(CONTENT_MANIFEST_FILE), self.to_ron_string()?.as_bytes())
     }
+
+    /// Writes the signed manifest bytes, their signature, and the BLAKE3 of `packaged_bytes` under
+    /// `install_dir`. The packaged manifest is not replaced. The bytes must be the ones the
+    /// signature covers: a re-serialization would not verify on the next open.
+    ///
+    /// # Errors
+    /// [`ContentError::SignatureInvalid`] when `signature` is larger than the signature cap, or an
+    /// IO error. `install_dir` is created when it is missing.
+    pub fn write_adopted(
+        install_dir: &Path,
+        signed_manifest: &[u8],
+        signature: &[u8],
+        packaged_bytes: &[u8],
+    ) -> Result<(), ContentError> {
+        if signature.len() > super::MAX_SIGNATURE_BYTES {
+            return Err(ContentError::SignatureInvalid(
+                "adopted signature file is too large".into(),
+            ));
+        }
+        std::fs::create_dir_all(install_dir).map_err(|e| ContentError::Io(e.to_string()))?;
+        let hash = blake3::hash(packaged_bytes).to_hex().to_string();
+        write_atomic(&install_dir.join(ADOPTED_PACKAGED_HASH_FILE), hash.as_bytes())?;
+        write_atomic(&install_dir.join(ADOPTED_MANIFEST_FILE), signed_manifest)?;
+        write_atomic(&install_dir.join(ADOPTED_SIGNATURE_FILE), signature)?;
+        Ok(())
+    }
+
+    /// Removes the adopted manifest, its signature and the packaged hash from `install_dir`, so
+    /// the next open runs the packaged manifest. The manifest goes first: a removal that stops
+    /// part way leaves no adopted manifest to run. A file that is already gone is not an error.
+    ///
+    /// # Errors
+    /// IO error other than not-found.
+    pub fn remove_adopted(install_dir: &Path) -> Result<(), ContentError> {
+        for name in [
+            ADOPTED_MANIFEST_FILE,
+            ADOPTED_SIGNATURE_FILE,
+            ADOPTED_PACKAGED_HASH_FILE,
+        ] {
+            match std::fs::remove_file(install_dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ContentError::Io(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a signed `<chunk>.chunk.ron` and its `.sig` under `install_dir`.
+    ///
+    /// # Errors
+    /// [`ContentError::BadParams`] when `chunk` is not a chunk name, [`ContentError::SignatureInvalid`]
+    /// when `signature` is larger than the signature cap, or an IO error.
+    pub fn write_signed_chunk_entry(
+        install_dir: &Path,
+        chunk: &str,
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> Result<(), ContentError> {
+        validate_chunk_name(chunk)
+            .map_err(|why| ContentError::BadParams(format!("chunk {chunk:?}: {why}")))?;
+        if signature.len() > super::MAX_SIGNATURE_BYTES {
+            return Err(ContentError::SignatureInvalid(
+                "chunk entry signature file is too large".into(),
+            ));
+        }
+        std::fs::create_dir_all(install_dir).map_err(|e| ContentError::Io(e.to_string()))?;
+        write_atomic(&install_dir.join(format!("{chunk}{CHUNK_ENTRY_SUFFIX}")), bytes)?;
+        write_atomic(
+            &install_dir.join(format!("{chunk}{CHUNK_ENTRY_SUFFIX}.sig")),
+            signature,
+        )?;
+        Ok(())
+    }
+
+    /// The manifest to run. `adopted` replaces `packaged` only when its signature verifies under
+    /// `trust`, it is for `packaged`'s platform, `packaged` accepts its build id, and either its
+    /// sequence is strictly greater or the packaged bytes are still the ones recorded at adopt
+    /// time. A missing signature, a failed check, an adopted file larger than
+    /// [`MAX_MANIFEST_FILE_BYTES`], or no `trust` keeps `packaged`.
+    #[must_use]
+    pub fn prefer_adopted(
+        install_dir: &Path,
+        packaged: Self,
+        packaged_bytes: &[u8],
+        trust: Option<&super::ContentTrust>,
+    ) -> Self {
+        let Some(trust) = trust else {
+            return packaged;
+        };
+        let bytes = match read_capped(&install_dir.join(ADOPTED_MANIFEST_FILE), MAX_MANIFEST_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(ReadCappedError::NotFound) => return packaged,
+            Err(why) => {
+                tracing::warn!(
+                    target: "regia_asset",
+                    %why,
+                    "adopted content manifest was not read; the packaged manifest is kept"
+                );
+                return packaged;
+            }
+        };
+        let Ok(signature) = std::fs::read(install_dir.join(ADOPTED_SIGNATURE_FILE)) else {
+            tracing::warn!(
+                target: "regia_asset",
+                "adopted content manifest has no signature; the packaged manifest is kept"
+            );
+            return packaged;
+        };
+        if signature.len() > super::MAX_SIGNATURE_BYTES {
+            tracing::warn!(
+                target: "regia_asset",
+                "adopted content manifest signature is too large; the packaged manifest is kept"
+            );
+            return packaged;
+        }
+        if let Err(error) = super::check_manifest_signature(Some(trust), &bytes, Some(&signature)) {
+            tracing::warn!(
+                target: "regia_asset",
+                %error,
+                "adopted content manifest signature did not verify; the packaged manifest is kept"
+            );
+            return packaged;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            tracing::warn!(
+                target: "regia_asset",
+                "adopted content manifest is not UTF-8; the packaged manifest is kept"
+            );
+            return packaged;
+        };
+        let adopted = match Self::from_ron_str(text) {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                tracing::warn!(target: "regia_asset", %error, "adopted content manifest did not parse; the packaged manifest is kept");
+                return packaged;
+            }
+        };
+        if adopted.platform != packaged.platform || !packaged.accepts_base(&adopted.build_id) {
+            tracing::warn!(
+                target: "regia_asset",
+                adopted_platform = %adopted.platform,
+                adopted_build = %adopted.build_id,
+                packaged_platform = %packaged.platform,
+                packaged_build = %packaged.build_id,
+                "adopted content manifest is not for this platform or base; the packaged manifest is kept"
+            );
+            return packaged;
+        }
+        let packaged_hash = blake3::hash(packaged_bytes).to_hex().to_string();
+        let stored =
+            std::fs::read_to_string(install_dir.join(ADOPTED_PACKAGED_HASH_FILE)).unwrap_or_default();
+        let packaged_unchanged = stored.trim() == packaged_hash;
+        if adopted.sequence > packaged.sequence
+            || (adopted.sequence == packaged.sequence && packaged_unchanged)
+        {
+            return adopted;
+        }
+        tracing::warn!(
+            target: "regia_asset",
+            adopted = adopted.sequence,
+            packaged = packaged.sequence,
+            packaged_unchanged,
+            "adopted content manifest does not replace the packaged one"
+        );
+        packaged
+    }
+}
+
+/// Largest content manifest or chunk entry file read, from a host or from the install directory
+/// (16 MiB). The install directory is writable by other programs, so its files are checked before
+/// they are read into memory.
+pub const MAX_MANIFEST_FILE_BYTES: u64 = 16 << 20;
+
+/// Why [`read_capped`] returned no bytes.
+#[derive(Debug)]
+enum ReadCappedError {
+    NotFound,
+    /// The file's length and the cap it exceeds.
+    TooLarge {
+        len: u64,
+        cap: u64,
+    },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ReadCappedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("does not exist"),
+            Self::TooLarge { len, cap } => write!(f, "is {len} bytes, larger than {cap} bytes"),
+            Self::Io(e) => write!(f, "could not be read ({e})"),
+        }
+    }
+}
+
+/// Reads `path` whole when it is a regular file of at most `cap` bytes. The length is checked
+/// before the read, and the read stops at `cap + 1` bytes in case the file grows in between.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, ReadCappedError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ReadCappedError::NotFound,
+        _ => ReadCappedError::Io(e),
+    })?;
+    let meta = file.metadata().map_err(ReadCappedError::Io)?;
+    if !meta.is_file() {
+        return Err(ReadCappedError::Io(std::io::Error::other("not a regular file")));
+    }
+    if meta.len() > cap {
+        return Err(ReadCappedError::TooLarge { len: meta.len(), cap });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(ReadCappedError::Io)?;
+    if bytes.len() as u64 > cap {
+        return Err(ReadCappedError::TooLarge {
+            len: bytes.len() as u64,
+            cap,
+        });
+    }
+    Ok(bytes)
 }
 
 /// Checks a chunk name: lowercase ASCII letters, digits, `_` and `-`, starting with a letter, at
@@ -1005,4 +1345,85 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ContentError
         let _ = std::fs::remove_file(&tmp);
     }
     written.map_err(|e| ContentError::Io(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CONTENT_MANIFEST_FORMAT_VERSION, ContentManifest, MAX_MANIFEST_FILE_BYTES, ReadCappedError,
+        migrate_content_manifest, read_capped,
+    };
+
+    /// A v1 manifest (no `sequence`) migrates to the current version with sequence 0 and its chunks
+    /// intact; the result migrates again unchanged, and an unknown source version is refused.
+    #[test]
+    fn a_v1_manifest_migrates_to_v2() {
+        let v1 = r#"ContentManifest(
+            format_version: 1,
+            build_id: "1.2.0-7-3fa94c0d1e2b",
+            platform: "linux",
+            compatible_with: ["1.1.0-3-aaaaaaaaaaaa"],
+            chunks: [
+                (name: "base", file: "base.fpak", size: 10, hash: "00", delivery: Install,
+                 requires: [], overrides: false, mount_order: 0, assets: 3),
+            ],
+        )"#;
+        let old = ContentManifest::from_ron_str(v1).expect("v1 parses");
+        assert_eq!((old.format_version, old.sequence), (1, 0));
+        let out = migrate_content_manifest(v1.as_bytes(), 1).expect("migrates");
+        let text = String::from_utf8(out.clone()).expect("utf-8");
+        let new = ContentManifest::from_ron_str(&text).expect("v2 parses");
+        assert_eq!(CONTENT_MANIFEST_FORMAT_VERSION, 2);
+        assert_eq!(new.format_version, CONTENT_MANIFEST_FORMAT_VERSION);
+        assert_eq!(new.sequence, 0);
+        assert_eq!(
+            ContentManifest {
+                format_version: 1,
+                ..new.clone()
+            },
+            old
+        );
+        assert_eq!(
+            migrate_content_manifest(&out, CONTENT_MANIFEST_FORMAT_VERSION).expect("current"),
+            out
+        );
+        assert!(migrate_content_manifest(v1.as_bytes(), 0).is_err());
+    }
+
+    /// Install-directory reads check the length first: an oversized adopted manifest or chunk entry
+    /// is refused without being read, a missing file is `NotFound`, and a directory is an IO error.
+    #[test]
+    fn read_capped_refuses_oversized_files_before_reading() {
+        let dir = regia_test_utils::unique_temp_dir("content-read-capped");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let big = dir.join("content-manifest.adopted.ron");
+        let file = std::fs::File::create(&big).expect("create");
+        file.set_len(MAX_MANIFEST_FILE_BYTES + 1).expect("sparse");
+        drop(file);
+        match read_capped(&big, MAX_MANIFEST_FILE_BYTES) {
+            Err(ReadCappedError::TooLarge { len, cap }) => {
+                assert_eq!((len, cap), (MAX_MANIFEST_FILE_BYTES + 1, MAX_MANIFEST_FILE_BYTES));
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        let small = dir.join("small.chunk.ron");
+        std::fs::write(&small, b"ChunkEntry()").expect("small");
+        assert_eq!(
+            read_capped(&small, MAX_MANIFEST_FILE_BYTES).expect("small reads"),
+            b"ChunkEntry()"
+        );
+        assert!(matches!(
+            read_capped(&small, 4),
+            Err(ReadCappedError::TooLarge { cap: 4, .. })
+        ));
+        assert!(matches!(
+            read_capped(&dir.join("missing"), MAX_MANIFEST_FILE_BYTES),
+            Err(ReadCappedError::NotFound)
+        ));
+        assert!(matches!(
+            read_capped(&dir, MAX_MANIFEST_FILE_BYTES),
+            Err(ReadCappedError::Io(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

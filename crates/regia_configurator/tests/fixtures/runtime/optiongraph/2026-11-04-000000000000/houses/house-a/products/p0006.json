@@ -38,8 +38,8 @@
   ],
   "canonical_of": null,
   "cart": {
-    "mode": "shopify_lines",
-    "platform": "shopify"
+    "mode": "storefront_lines",
+    "platform": "storefront"
   },
   "design_key": "house-a/d0006",
   "house": "house-a",

@@ -11,7 +11,7 @@
 
 use regia_net::{NetCodec, NetGame, WireError, WireReader, WireWriter};
 
-/// Largest command tail of one input sample, bytes (a legal sample; DO27's large samples are
+/// Largest command tail of one input sample, bytes (a legal sample; a partner game's large samples are
 /// about half this).
 pub const MAX_COMMAND_SAMPLE: usize = 1024;
 /// Largest reliable command, bytes.

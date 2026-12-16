@@ -56,10 +56,21 @@ fn camera_json(camera: &EditorCamera) -> Value {
     })
 }
 
-/// The navigation fields `editor.set_viewport` reads and returns.
+/// The navigation fields `editor.set_viewport` reads and returns for the main camera.
+#[cfg(test)]
 pub(crate) fn nav_json(world: &World) -> Map<String, Value> {
+    let layout = world
+        .get_resource::<ViewportLayout>()
+        .cloned()
+        .unwrap_or_default();
+    nav_json_for_pane(world, &layout, 0)
+}
+
+/// The navigation fields `editor.set_viewport` reads and returns for pane `pane` (ADR-7755,
+/// ADR-14089).
+pub(crate) fn nav_json_for_pane(world: &World, layout: &ViewportLayout, pane: usize) -> Map<String, Value> {
     let nav = world.get_resource::<CameraNav>().copied().unwrap_or_default();
-    let camera = world.get_resource::<EditorCamera>().cloned().unwrap_or_default();
+    let (_, camera) = layout.pane_camera(world, pane);
     let mut out = Map::new();
     out.insert(
         "invert".into(),
@@ -89,13 +100,30 @@ pub(crate) fn nav_json(world: &World) -> Map<String, Value> {
 
 /// Reads the navigation fields of `editor.set_viewport` (all optional) and applies them to the
 /// session ([`CameraNav`] and the main camera) only when every one is valid.
+#[cfg(test)]
+pub(crate) fn apply_nav_params(world: &mut World, params: &Value) -> Result<(), RpcError> {
+    let mut layout = world
+        .get_resource::<ViewportLayout>()
+        .cloned()
+        .unwrap_or_default();
+    apply_nav_params_for_pane(world, &mut layout, 0, params)
+}
+
+/// Reads the navigation fields of `editor.set_viewport` (all optional) and applies them to the
+/// session ([`CameraNav`] and pane `pane`'s camera) only when every one is valid (ADR-14089).
 ///
 /// # Errors
 ///
 /// `bad_speed`, `bad_fov`, `bad_clip`, `bad_preset`, or `F0002` for a wrong type.
-pub(crate) fn apply_nav_params(world: &mut World, params: &Value) -> Result<(), RpcError> {
+pub(crate) fn apply_nav_params_for_pane(
+    world: &mut World,
+    layout: &mut ViewportLayout,
+    pane: usize,
+    params: &Value,
+) -> Result<(), RpcError> {
     let mut nav = world.get_resource::<CameraNav>().copied().unwrap_or_default();
-    let mut camera = world.get_resource::<EditorCamera>().cloned().unwrap_or_default();
+    let (_, mut camera) = layout.pane_camera(world, pane);
+    let before = camera.clone();
     let flag = |name: &str| -> Result<Option<bool>, RpcError> {
         match params.get(name) {
             None | Some(Value::Null) => Ok(None),
@@ -174,8 +202,8 @@ pub(crate) fn apply_nav_params(world: &mut World, params: &Value) -> Result<(), 
     crate::viewport::check_clip(near, far).map_err(|message| bad("bad_clip", message))?;
     (camera.near, camera.far) = (near, far);
     world.insert_resource(nav);
-    if world.get_resource::<EditorCamera>() != Some(&camera) {
-        world.insert_resource(camera);
+    if camera != before {
+        layout.set_pane_camera(world, pane, camera);
     }
     Ok(())
 }
@@ -214,15 +242,35 @@ fn selection_to_camera(world: &mut World, _params: &Value) -> Result<Value, RpcE
     }))
 }
 
-fn layout_json(layout: &ViewportLayout) -> Value {
+fn layout_json(world: &World, layout: &ViewportLayout) -> Value {
     let shown = if layout.quad { layout.split.pane_count() } else { 1 };
     let panes: Vec<Value> = (0..shown)
         .map(|i| {
-            let index = if layout.quad { i } else { layout.active.min(3) };
+            let index = if layout.quad { i } else { layout.active_pane() };
             json!({ "index": index, "kind": layout.panes[index].kind.name() })
         })
         .collect();
-    json!({ "layout": layout.layout_name(), "active": layout.active, "panes": panes })
+    let pane_states: Vec<Value> = (0..shown)
+        .map(|i| {
+            let index = if layout.quad { i } else { layout.active_pane() };
+            let (kind, camera) = layout.pane_camera(world, index);
+            let display = layout.display(index);
+            json!({
+                "index": index,
+                "kind": kind.name(),
+                "camera": camera_json(&camera),
+                "view_mode": display.view_mode.name(),
+                "quality": display.quality.name(),
+                "show": display.show.diff_from_default(),
+            })
+        })
+        .collect();
+    json!({
+        "layout": layout.layout_name(),
+        "active": layout.active_pane(),
+        "panes": panes,
+        "pane_states": pane_states,
+    })
 }
 
 /// `editor.viewport_layout`.
@@ -271,7 +319,25 @@ fn viewport_layout(world: &mut World, params: &Value) -> Result<Value, RpcError>
         }
         layout.panes = next;
     }
-    let out = layout_json(&layout);
+    if let Some(active) = params.get("active").filter(|v| !v.is_null()) {
+        let index = active
+            .as_u64()
+            .filter(|i| *i < 4)
+            .ok_or_else(|| bad("bad_pane", "`active` must be an integer 0..=3"))?
+            as usize;
+        if layout.quad && index >= layout.split.pane_count() {
+            return Err(bad(
+                "bad_pane",
+                format!(
+                    "pane {index} is not shown in layout `{}` (0..{})",
+                    layout.layout_name(),
+                    layout.split.pane_count()
+                ),
+            ));
+        }
+        layout.active = index;
+    }
+    let out = layout_json(world, &layout);
     world.insert_resource(layout);
     Ok(out)
 }
@@ -317,7 +383,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.viewport_layout",
                 tool: "viewport_layout",
                 description: "The main viewport's pane layout: 1 pane, 2 side by side or stacked, 3 (one large plus \
-                    two) or 4. Each pane keeps its own camera and view kind. Without params, reads it.",
+                    two) or 4. Each pane keeps its own camera, view kind, view mode, quality preset and show flags \
+                    (ADR-14089). Without params, reads it. Error codes: bad_layout, bad_view, bad_pane.",
                 params: &[
                     ParamSchema {
                         name: "preset",
@@ -332,8 +399,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "View kind per pane index (null keeps one): pane 0 perspective, panes 1-3 one of \
                             top, front, side, bottom, back, opposite_side.",
                     },
+                    ParamSchema {
+                        name: "active",
+                        kind: "integer",
+                        required: false,
+                        description: "Focused pane index (0-3; must be shown in a multi-pane preset).",
+                    },
                 ],
-                result: "{ layout, active, panes: [{ index, kind }] }",
+                result: "{ layout, active, panes: [{ index, kind }], pane_states: [{ index, kind, camera, view_mode, quality, show }] }",
                 mutating: false,
                 permission: Permission::Read,
             },

@@ -670,3 +670,149 @@ fn log_05_read_only_layout_grips_ignores_frame_drags() {
     assert_eq!(layout.frame(id), Some(&original));
     assert!(drag.is_none());
 }
+
+#[test]
+fn mat_12_shared_nested_frames_carry_once_preserve_tints_and_pins() {
+    use super::layout::{CanvasLayout, CommentFrame};
+    let mut layout = CanvasLayout::<u32>::default();
+    let parent = layout
+        .add_frame(CommentFrame {
+            title: "Parent".into(),
+            min: [0.0; 2],
+            max: [400.0; 2],
+        })
+        .expect("parent");
+    let child = layout
+        .add_frame(CommentFrame {
+            title: "Child".into(),
+            min: [50.0; 2],
+            max: [300.0; 2],
+        })
+        .expect("child");
+    let leaf = layout
+        .add_frame(CommentFrame {
+            title: "Leaf".into(),
+            min: [80.0; 2],
+            max: [150.0; 2],
+        })
+        .expect("leaf");
+    let overlap = layout
+        .add_frame(CommentFrame {
+            title: "Overlap".into(),
+            min: [350.0; 2],
+            max: [500.0; 2],
+        })
+        .expect("overlap");
+    layout.set_color(child, [12, 34, 56]).expect("color");
+    for _ in 0..10 {
+        layout.move_frame(parent, [10.0, 20.0]).expect("move");
+    }
+    assert_eq!(layout.frame(child).expect("child").min, [150.0, 250.0]);
+    assert_eq!(layout.frame(leaf).expect("leaf").min, [180.0, 280.0]);
+    assert_eq!(layout.frame(overlap).expect("overlap").min, [350.0; 2]);
+    assert_eq!(layout.color(child), Some([12, 34, 56]));
+    layout.set_pinned(parent, true).expect("pin");
+    let before = layout.clone();
+    layout.move_frame(parent, [900.0; 2]).expect("pinned");
+    assert_eq!(layout, before);
+    assert!(layout.position_is_pinned([180.0, 280.0]));
+    layout.set_pinned(parent, false).expect("unpin");
+    let before = layout.clone();
+    assert!(layout.move_frame(parent, [f32::INFINITY, 0.0]).is_err());
+    assert_eq!(layout, before);
+    assert!(layout.remove_frame(child));
+    assert_eq!(layout.color(child), None);
+}
+
+#[test]
+fn mat_12_parent_move_carries_a_pinned_nested_frame_with_its_nodes() {
+    use super::layout::{CanvasLayout, CommentFrame};
+    let mut layout = CanvasLayout::<u32>::default();
+    let parent = layout
+        .add_frame(CommentFrame {
+            title: "Parent".into(),
+            min: [0.0; 2],
+            max: [400.0; 2],
+        })
+        .expect("parent");
+    let child = layout
+        .add_frame(CommentFrame {
+            title: "Pinned child".into(),
+            min: [50.0; 2],
+            max: [200.0; 2],
+        })
+        .expect("child");
+    layout.set_pinned(child, true).expect("pin child");
+    // Hosts carry every node inside the parent's bounds, the pinned child's nodes included.
+    let carried = super::frames::nodes_inside([0.0; 2], [400.0; 2], [(7_u32, [80.0, 80.0])]);
+    assert_eq!(carried, [7]);
+    layout.move_frame(parent, [10.0, 20.0]).expect("move");
+    let moved = layout.frame(child).expect("child");
+    assert_eq!(
+        moved.min,
+        [60.0, 70.0],
+        "the pinned child travels with its parent"
+    );
+    assert_eq!(moved.max, [210.0, 220.0]);
+    assert!(layout.is_pinned(child), "carrying keeps the pin");
+    let before = layout.clone();
+    layout.move_frame(child, [500.0; 2]).expect("pinned drag");
+    assert_eq!(layout, before, "a pinned frame refuses its own drag");
+}
+
+#[test]
+fn mat_12_tint_picker_channels_have_spoken_names_and_keyboard_focus() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut color = [12, 34, 56];
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 500.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                frames::tint_picker(ui, &mut color);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let output = frame(Vec::new());
+    let update = output
+        .platform_output
+        .accesskit_update
+        .expect("accessibility tree");
+    let names = crate::a11y_audit::widget_names(&update);
+    assert!(
+        crate::a11y_audit::unnamed_widgets(&update).is_empty(),
+        "{names:?}"
+    );
+    for want in [
+        "Accent", "Success", "Warning", "Error", "Neutral", "Red", "Green", "Blue",
+    ] {
+        assert!(
+            names.iter().any(|(_, name)| name.contains(want)),
+            "{want}: {names:?}"
+        );
+    }
+    let mut focused = std::collections::HashSet::new();
+    for _ in 0..8 {
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        if let Some(id) = ctx.memory(|memory| memory.focused()) {
+            focused.insert(id);
+        }
+    }
+    assert_eq!(
+        focused.len(),
+        8,
+        "each palette button and channel is reachable with Tab"
+    );
+}

@@ -340,13 +340,6 @@ pub struct PackageCheck {
     pub problems: Vec<Problem>,
 }
 
-/// True when a path names Direct Order 27 content (`do27`, `direct_order`, `directorder`, any case).
-#[must_use]
-pub fn names_do27(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase().replace(['-', ' '], "_");
-    lower.contains("do27") || lower.contains("direct_order") || lower.contains("directorder")
-}
-
 /// Walks `dir` without following links: regular files as relative `/` paths, and a problem for
 /// every link or special file.
 fn walk_regular(dir: &Path, problems: &mut Vec<Problem>) -> Result<Vec<String>> {
@@ -390,7 +383,7 @@ fn relative(root: &Path, path: &Path) -> Result<String> {
 
 /// Checks a finished demo package: its summary (`demo-package.json`: kind, shipping profile,
 /// `panic = "abort"`, both targets), and for each depot content folder no link or special file,
-/// no Direct Order 27 path, a shipping `dist-manifest.json` for the right target, and every file's
+/// no partner game path, a shipping `dist-manifest.json` for the right target, and every file's
 /// size and BLAKE3 against it (`dist --verify`). Both depots must be one engine version, and each
 /// depot's build id must be known and equal the one `demo-package.json` records for it (a package
 /// without per-target ids needs one id for both depots; ADR-5002).
@@ -485,11 +478,11 @@ pub fn check_package(dir: &Path) -> Result<PackageCheck> {
             continue;
         }
         let found = walk_regular(&content, &mut check.problems)?;
-        for rel in found.iter().filter(|r| names_do27(r)) {
+        for rel in found.iter().filter(|r| crate::partner_names::marker(r).is_some()) {
             check.problems.push(Problem::new(
-                "steam_package_do27_content",
+                "steam_package_partner_content",
                 format!(
-                    "{}/{rel}: Direct Order 27 content never ships in the demo",
+                    "{}/{rel}: partner game content never ships in the demo",
                     platform.name()
                 ),
             ));
@@ -1338,22 +1331,25 @@ mod tests {
     }
 
     #[test]
-    fn direct_order_27_paths_and_mixed_builds_are_refused() {
-        assert!(
-            names_do27("content/DO27_map.ron")
-                && names_do27("Direct-Order/x")
-                && names_do27("directorder.pak")
-        );
-        assert!(!names_do27("content/scene/forest.ron"));
-        let (base, package) = package_fixture("steam_upload_do27", "shipping");
-        write_atomic(&package.join("depot/content/windows/content/do27_map.ron"), b"x").expect("do27");
+    fn partner_content_paths_and_mixed_builds_are_refused() {
+        let (base, package) = package_fixture("steam_upload_partner", "shipping");
+        // The markers are private data: a tree without the list checks the mixed build only.
+        let marker = crate::partner_names::markers().first();
+        if let Some(marker) = marker {
+            let file = format!("depot/content/windows/content/{marker}_map.ron");
+            write_atomic(&package.join(file), b"x").expect("partner file");
+        }
         let manifest_path = package.join("depot/content/linux").join(dist::MANIFEST_FILE);
         let mut manifest: Value =
             serde_json::from_slice(&fs::read(&manifest_path).expect("read")).expect("json");
         manifest["git"] = json!("another-build");
         write_atomic(&manifest_path, manifest.to_string().as_bytes()).expect("write");
         let found = codes(&check_package(&package).expect("check"));
-        assert!(found.contains(&"steam_package_do27_content"), "{found:?}");
+        assert_eq!(
+            found.contains(&"steam_package_partner_content"),
+            marker.is_some(),
+            "{found:?}"
+        );
         assert!(found.contains(&"steam_package_mismatch"), "{found:?}");
         fs::remove_dir_all(base).expect("cleanup");
     }

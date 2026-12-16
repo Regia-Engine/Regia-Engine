@@ -15,6 +15,10 @@
 //! candidate address. The lobby's data is shown as stored, which includes `regia.server` once the
 //! owner confirmed a session (the members already know it).
 //!
+//! A session's handle is checked at `Hello` ([`HubRequestView::Handle`]: allow or refuse) and each
+//! chat line before it is kept or sent ([`HubRequestView::Chat`]: allow, refuse or rewrite through
+//! [`HubRequestPolicy::check_chat`]).
+//!
 //! The policy must be pure and must not panic; it runs for every checked request after the
 //! address and identity gate, so its cost is bounded by that gate.
 
@@ -79,7 +83,8 @@ pub fn is_policy_code(code: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubRequestContext<'a> {
     /// The session, or `None` for a session-free request ([`HubRequestView::List`] from
-    /// `ListOnce`).
+    /// `ListOnce`) and for a `Hello` ([`HubRequestView::Handle`]), which is checked before a
+    /// session is assigned.
     pub member: Option<MemberId>,
     /// The session's handle (`None` without a session).
     pub handle: Option<&'a str>,
@@ -108,8 +113,8 @@ pub struct HubRoomView<'a> {
     pub data: &'a BTreeMap<String, String>,
 }
 
-/// What a checked request asks for. New kinds may be added (a handle and chat text
-/// policy), so a policy matches with a `_` arm.
+/// What a checked request asks for. New kinds may be added, so a policy matches with a `_` arm;
+/// a `_` arm that refuses also refuses every kind added later (`Handle` and `Chat` included).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HubRequestView<'a> {
@@ -173,11 +178,29 @@ pub enum HubRequestView<'a> {
         /// The lobby.
         room: HubRoomView<'a>,
     },
+    /// A `Hello`: the handle a new or reconnecting session asks for, after the hub's own handle
+    /// checks (trimmed, within the byte limit, no control characters; an address-shaped handle is
+    /// already replaced). A refusal fails the `Hello` with the policy's code. A handle is allowed
+    /// or refused, never rewritten: invites name a session by its handle, and a reconnect must
+    /// present the same handle.
+    Handle {
+        /// The handle as the session would hold it.
+        handle: &'a str,
+    },
+    /// A chat line, after the hub's own checks (trimmed, not empty, within the length limits, the
+    /// sender in the lobby and not muted, within the rate limits) and before it is kept in the
+    /// history or sent. [`HubRequestPolicy::check_chat`] may rewrite it.
+    Chat {
+        /// The lobby for lobby chat, `None` for global chat.
+        room: Option<HubRoomView<'a>>,
+        /// The line as sent.
+        text: &'a str,
+    },
 }
 
 impl HubRequestView<'_> {
     /// The stable kind name (`create`, `set_data`, `set_server`, `set_member_data`, `join`,
-    /// `list`, `offer`, `ask_reach`).
+    /// `list`, `offer`, `ask_reach`, `handle`, `chat`).
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -189,19 +212,21 @@ impl HubRequestView<'_> {
             Self::List => "list",
             Self::Offer { .. } => "offer",
             Self::AskReach { .. } => "ask_reach",
+            Self::Handle { .. } => "handle",
+            Self::Chat { .. } => "chat",
         }
     }
 
     /// The lobby data the request would leave: the proposed data of a `Create`, `SetData` or
-    /// `SetServer`, the room's data for the others that name a room, `None` for `List` and
-    /// `SetMemberData`.
+    /// `SetServer`, the room's data for the others that name a room, `None` for `List`,
+    /// `SetMemberData`, `Handle` and `Chat`.
     #[must_use]
     pub fn lobby_data(&self) -> Option<&BTreeMap<String, String>> {
         match self {
             Self::Create { data, .. } => Some(data),
             Self::SetData { proposed, .. } | Self::SetServer { proposed, .. } => Some(proposed),
             Self::Join { room } | Self::Offer { room } | Self::AskReach { room } => Some(room.data),
-            Self::SetMemberData { .. } | Self::List => None,
+            Self::SetMemberData { .. } | Self::List | Self::Handle { .. } | Self::Chat { .. } => None,
         }
     }
 }
@@ -220,6 +245,25 @@ pub trait HubRequestPolicy: Send + Sync {
         context: &HubRequestContext<'_>,
         request: &HubRequestView<'_>,
     ) -> Result<(), HubPolicyError>;
+
+    /// The verdict on a chat line ([`HubRequestView::Chat`]): `Ok(None)` sends it as written,
+    /// `Ok(Some(text))` sends `text` in its place (kept in the history and delivered to every
+    /// recipient, the sender included), `Err` refuses it. A rewrite is trimmed and must pass the
+    /// hub's own chat checks again, or the line is refused `hub_chat_invalid`.
+    ///
+    /// The default calls [`HubRequestPolicy::check`] and never rewrites, so a closure policy
+    /// allows or refuses chat; implement this method to rewrite.
+    ///
+    /// # Errors
+    ///
+    /// The refusal the hub sends.
+    fn check_chat(
+        &self,
+        context: &HubRequestContext<'_>,
+        request: &HubRequestView<'_>,
+    ) -> Result<Option<String>, HubPolicyError> {
+        self.check(context, request).map(|()| None)
+    }
 
     /// A short name for the report (`lobby.hub_load`); defaults to `custom`.
     fn name(&self) -> &str {
@@ -368,7 +412,7 @@ mod tests {
     fn policy() -> GameProtocolPolicy {
         GameProtocolPolicy {
             game_key: "regia.game".into(),
-            game: "partner".into(),
+            game: "partner-game".into(),
             protocol_key: "regia.protocol".into(),
             allowed: vec!["17".into()],
             other_games: false,
@@ -389,20 +433,23 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         assert_eq!(
-            p.check_data(&data(&[("regia.game", "partner"), ("regia.protocol", "17")])),
+            p.check_data(&data(&[("regia.game", "partner-game"), ("regia.protocol", "17")])),
             Ok(())
         );
         let code = |d| p.check_data(&d).map_err(|e| e.code());
         assert_eq!(
-            code(data(&[("regia.game", "partner"), ("regia.protocol", "16")])),
+            code(data(&[("regia.game", "partner-game"), ("regia.protocol", "16")])),
             Err("protocol_mismatch")
         );
-        assert_eq!(code(data(&[("regia.game", "partner")])), Err("protocol_mismatch"));
+        assert_eq!(
+            code(data(&[("regia.game", "partner-game")])),
+            Err("protocol_mismatch")
+        );
         assert_eq!(code(data(&[("regia.game", "other")])), Err("game_not_allowed"));
         assert_eq!(code(data(&[])), Err("game_not_allowed"));
         assert_eq!(
             code(data(&[
-                ("regia.game", "partner"),
+                ("regia.game", "partner-game"),
                 ("regia.protocol", "17"),
                 ("name", "a\u{202e}b")
             ])),

@@ -69,7 +69,7 @@ impl FrameBound {
     }
 }
 
-/// Why a frame's bound class is [`FrameBound::Unknown`] (v0.5.1, DO27 telemetry-hitch-floor):
+/// Why a frame's bound class is [`FrameBound::Unknown`] (v0.5.1, a partner game telemetry-hitch-floor):
 /// load frames said `unknown` with no reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -403,7 +403,7 @@ mod tests {
             FrameBound::CpuBound,
             "exactly 75 %"
         );
-        // DO27 10-16: a 59 ms frame with a 30 ms GPU is not GPU-bound.
+        // a partner game 10-16: a 59 ms frame with a 30 ms GPU is not GPU-bound.
         assert_eq!(FrameBound::classify(59.0, 30.0), FrameBound::CpuBound);
         assert_eq!(FrameBound::classify(16.0, 0.0), FrameBound::Unknown);
         assert_eq!(FrameBound::classify(0.0, 5.0), FrameBound::Unknown);

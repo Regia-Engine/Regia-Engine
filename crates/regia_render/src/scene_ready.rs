@@ -962,7 +962,7 @@ mod tests {
         }
     }
 
-    /// DO27 first-frame-stall, order (a): the map spawns in two batches behind the loading page
+    /// A partner game first-frame-stall, order (a): the map spawns in two batches behind the loading page
     /// (40 MiB, which starts the size-threshold warm, then 300 MiB more while that warm runs) and
     /// the host prepares the scene after the second. The first scene frame must find everything resident and compile nothing.
     #[test]
@@ -1021,7 +1021,7 @@ mod tests {
         queue.shutdown();
     }
 
-    /// DO27 first-frame-stall, order (b) (tester A2): a warm requested while the frame had
+    /// A partner game first-frame-stall, order (b) (tester A2): a warm requested while the frame had
     /// nothing to upload (a lobby backdrop already resident) must not use up the scene-less
     /// stretch: the map that arrives while it runs is warmed before it draws.
     #[test]

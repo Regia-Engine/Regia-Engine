@@ -125,8 +125,8 @@ skipped, gray ones are switched off, and the arcs on the left are transitions (r
 The page edits the asset (ADR-7734): **Parameters**, **Rigs** (move, duplicate, remove, rename, add a node, add an own
 transition, the rig's `tags` and `blend_out`) and **Transitions** (the shared list, then each rig's: move, duplicate, remove,
 and every field), and on the **Rig graph** tab the clicked node's typed form with move, duplicate, remove, add after and add
-inside (a `Group` or `When`). There is no node canvas: boxes are laid out from the asset, not dragged. Each change is one step of
-the asset's own history (**Undo**, **Redo**); a drag or typing in one field is one step until you let go. **Save** (Ctrl+S
+inside (a `Group` or `When`). The Rig graph tab uses the shared node canvas with a session-only layout
+and isolated preview. Each document change is one step on the editor's global history (**Undo**, **Redo**); a drag or typing in one field is one step until you let go. **Save** (Ctrl+S
 while the pointer is over the panel) writes the canonical text and marks the history saved; **Save\*** means unsaved edits.
 A file that reloads from disk starts a new history. Unsaved edits are kept by document autosave (kind `camera`) and offered
 for recovery after a crash. **Content ▸ New ▸ Camera rig** (`editor.create_asset { kind: "camera" }`) makes a valid asset named
@@ -154,7 +154,7 @@ index, form }]`; the top level adds `history: { dirty, undo_depth, redo_depth, n
 | `add_transition` | `owner?`, `from_rig?`, `to_rig?` | A 0.25 s smooth transition at the end of the shared list (no `owner`) or a rig's own; ends are `any` (default), `tag:<tag>` or a rig name. Answers `transition: { owner, index }`. |
 | `remove_transition`, `duplicate_transition`, `move_transition` | `owner?`, `index`, `to` (move) | By list and index; the list order is the order a driver searches. |
 | `transition_field`, `transition_variant` | `owner?`, `index`, `field`, `value` / `variant` | Through the transition's form: `blend.Smooth`, `from.Rig`, `conditions`, `share_state`. |
-| `undo`, `redo` | | One step of the asset's history. |
+| `undo`, `redo` | | One step on the editor's global history. |
 
 Every answer is `{ status, comments_dropped, history, node?, rig?, transition? }`. A refused edit changes nothing and is no
 step; an edit that changes nothing is no step either. The ops never touch the file: Save writes it.
@@ -231,3 +231,12 @@ editor.smart_object_panel_get
 editor.smart_object_panel_set
 editor.state_tree_panel_select {"entity": 4294967301}
 ```
+
+### Camera canvas and global history
+
+The Rig graph tab now uses the shared node canvas. Camera form edits, subtree
+moves and graph clipboard edits use the editor's single global undo stack;
+the page's history response filters entries belonging to the current camera
+document. An external reload starts a new document identity. See
+[Camera rig canvas](camera-rig-canvas.md) for guarded canvas editing and isolated
+fixed-step preview. The legacy rig graph response remains a logical overview.

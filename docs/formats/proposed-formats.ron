@@ -14,7 +14,7 @@
             version: 1,
             adr: "ADR-8116",
             spec: "docs/specs/122-voxel-core.md",
-            lane: "V-02 do27-voxel-core-format",
+            lane: "V-02 partner-voxel-core-format",
         ),
     ],
 )

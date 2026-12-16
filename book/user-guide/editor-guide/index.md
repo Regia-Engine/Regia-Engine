@@ -181,6 +181,10 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `Mode2d` | 2D | [2D](mode-2d.md) |
 | `SpriteClip` | Sprite Clip | [2D](../2d.md) |
 | `MatchRules` | Match Rules | [Match rules](match-rules.md) |
+| `RenderQueue` | Render Queue | [Render queue](../../agents/render-queue.md) |
+| `TagManager` | Tag Manager | [Tag manager](../../agents/tag-manager.md) |
+| `Sessions` | Sessions | [Play-in-editor](play-in-editor.md#sessions) |
+| `PhysicsRecorder` | Physics Recorder | [Physics recorder](../../agents/physics-recorder.md) |
 
 ### Panels without a page of their own
 
@@ -191,6 +195,8 @@ These variants are not a built-in panel id of their own. Each row says where the
 | `Instance` | A second or later copy of the Outliner, Inspector or Content Browser (Window ▸ New Inspector and the palette commands); the guide page is not written yet; [Editor layouts (agents)](../../agents/editor-layouts.md) covers `editor.panel_new_instance` |
 | `UtilityPanel` | A panel a project builds from a `.ui.ron` document and a driver (Window ▸ Utility Panels); the guide page is not written yet; [Utility panels (agents)](../../agents/utility-panels.md) covers it |
 | `Goap` | The GOAP editor (`.goap.ron` facts, actions, goals and the plan-from-state preview, gap BA-1) is in, but its editor guide page is not written yet; [GOAP](../goap.md) and [GOAP editor (agents)](../../agents/goap-editor.md) cover it |
+| `UvEditor` | The UV Editor panel (`.model.ron` v2 UV channels, 2D UV canvas, seams, unwrap, projection, packing, diagnostics and level checker preview, ADR-14250, ADR-14893) is in, and [UV editor (agents)](../../agents/uv-editor.md) covers its workflow and agent surface |
+| `SharedMaterialValues` | The Shared material values panel edits one `.matparams.ron` set (entries, defaults, ranges, project or level scope; ADR-14897) and opens from the Content Browser; [Materials](../materials.md) and [Shared material values (agents)](../../agents/shared-material-values.md) cover it |
 
 ### Features with no tab of their own
 
@@ -211,7 +217,7 @@ Shell, search and settings:
 - Named layouts and workspaces (Level, Animation, Materials, UI, World, Cinematics, Debug): **built**
   ([Layouts, workspaces and feature profiles](layouts-workspaces.md)).
 - Maximize a panel or the viewport; add or replace a panel in any pane: planned.
-- Floated panels as operating-system windows, and further copies of the Outliner, Content Browser and Inspector: **built**, with a limit. A game `Window` component still becomes an OS window only for the primary window ([Editor](../editor.md#windows)). Editor floats follow `ui.floating_windows` (`os` or `in_window`). Extra Outliner, Content and Inspector copies use the same panel ids.
+- Floated panels as operating-system windows, and further copies of the Outliner, Content Browser and Inspector: **built**, with a limit. A game `Window` component on any entity becomes an OS window on desktop ([Editor](../editor.md#windows)). Editor floats follow `ui.floating_windows` (`os` or `in_window`). Extra Outliner, Content and Inspector copies use the same panel ids.
 - A clickable status bar, content and log drawers, and a console line for commands and agent methods: **built** ([Editor](../editor.md#status-bar-drawers-and-the-console)).
 - One search window for assets, entities, commands, menus, settings and agent methods: planned.
 - Keymap presets, shortcuts that depend on the focused panel, and F1 help for the focused panel: **built** ([Keymap](keymap.md)).

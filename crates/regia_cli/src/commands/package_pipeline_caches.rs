@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bounded feedback ZIP harvesting, derived from the requirements of
-//! DO27 tools/ops/fpc_collect.py at d6ed37677 (regia-absorb-1), rewritten in Rust.
+//! Bounded feedback ZIP harvesting.
 //! Existing Regia FPCH/ZIP decoders own the formats; no driver blobs are combined.
 
 use std::collections::BTreeMap;
@@ -212,7 +211,6 @@ mod tests {
 
     #[test]
     fn pipeline_caches_preserve_the_collectors_hash_vectors() {
-        // The two mandatory selftest vectors in the requirements source, d6ed37677.
         // Regia reuses blake3 instead of carrying the Python one-chunk hash implementation.
         for (input, expected) in [
             (

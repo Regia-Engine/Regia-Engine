@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-core/tests/tunnel_t3.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 102-130 (`discontinuity`), 233-265 (mouth and passage routes), mark: requirements (Stage A: unchanged).
-// Ranges re-checked against regia-absorb-2 e6c84ba6d and unmoved. Edits: module paths; the drive is the
-// kinematic polyline of tests/stage_a_hop.rs (the host step stays a DO27 pin); packing is [x, z, y] as in
-// the source; float sqrt through regia_detsim::math. No product names.
 
 //! Shared hop meter for the Stage A proofs (plan row W-05).
 //!

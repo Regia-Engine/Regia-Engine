@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Layout annotations belonging to one graph canvas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::frames::COMMENT_MIN_SIZE;
 
@@ -38,6 +38,8 @@ pub enum LayoutError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasLayout<W> {
     last_frame: u32,
+    colors: BTreeMap<u32, [u8; 3]>,
+    pinned: BTreeSet<u32>,
     frames: BTreeMap<u32, CommentFrame>,
     reroutes: BTreeMap<W, Vec<[f32; 2]>>,
 }
@@ -46,6 +48,8 @@ impl<W> Default for CanvasLayout<W> {
     fn default() -> Self {
         Self {
             last_frame: 0,
+            colors: BTreeMap::new(),
+            pinned: BTreeSet::new(),
             frames: BTreeMap::new(),
             reroutes: BTreeMap::new(),
         }
@@ -93,7 +97,85 @@ impl<W: Ord> CanvasLayout<W> {
 
     /// Removes the frame. Returns whether the ID was in use.
     pub fn remove_frame(&mut self, id: u32) -> bool {
+        self.colors.remove(&id);
+        self.pinned.remove(&id);
         self.frames.remove(&id).is_some()
+    }
+
+    /// The optional user-selected sRGB tint; absent means use the current theme.
+    #[must_use]
+    pub fn color(&self, id: u32) -> Option<[u8; 3]> {
+        self.colors.get(&id).copied()
+    }
+
+    /// Changes a frame's tint without changing its bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frame ID is absent.
+    pub fn set_color(&mut self, id: u32, color: [u8; 3]) -> Result<(), LayoutError> {
+        self.frame(id).ok_or(LayoutError::MissingFrame(id))?;
+        self.colors.insert(id, color);
+        Ok(())
+    }
+
+    /// Whether arrangement and direct frame dragging should preserve this frame.
+    #[must_use]
+    pub fn is_pinned(&self, id: u32) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    /// Sets a session-local frame pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frame ID is absent.
+    pub fn set_pinned(&mut self, id: u32, pinned: bool) -> Result<(), LayoutError> {
+        self.frame(id).ok_or(LayoutError::MissingFrame(id))?;
+        if pinned {
+            self.pinned.insert(id);
+        } else {
+            self.pinned.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Whether a node position is held by any pinned frame.
+    #[must_use]
+    pub fn position_is_pinned(&self, at: [f32; 2]) -> bool {
+        self.pinned
+            .iter()
+            .filter_map(|id| self.frame(*id))
+            .any(|f| super::frames::holds(f.min, f.max, at))
+    }
+
+    /// Moves a frame and every geometrically nested frame once by `delta`.
+    /// A pinned frame refuses its own move; a pinned nested frame travels with its parent,
+    /// as hosts carry every node inside the parent's bounds. Invalid moves change nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an absent frame or invalid resulting bounds.
+    pub fn move_frame(&mut self, id: u32, delta: [f32; 2]) -> Result<(), LayoutError> {
+        let parent = self.frame(id).ok_or(LayoutError::MissingFrame(id))?;
+        if self.is_pinned(id) {
+            return Ok(());
+        }
+        let moved: Vec<_> = self
+            .frames()
+            .filter(|(child, frame)| {
+                *child == id
+                    || super::frames::contains_frame((parent.min, parent.max), (frame.min, frame.max))
+            })
+            .map(|(id, frame)| {
+                let next = super::overlay::nudged(frame, delta);
+                check_bounds(&next).map(|()| (id, next))
+            })
+            .collect::<Result<_, _>>()?;
+        for (id, frame) in moved {
+            self.frames.insert(id, frame);
+        }
+        Ok(())
     }
 
     /// Rerouted wires in key order, with points in source-to-destination order.

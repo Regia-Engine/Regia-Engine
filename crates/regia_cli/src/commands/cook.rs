@@ -430,7 +430,7 @@ pub fn run(args: &CookArgs) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    // Terrain-data budget report: computed from the canonical DO27 map dimensions (spec 26 § 1)
+    // Terrain-data budget report: computed from the canonical partner map dimensions (spec 26 § 1)
     // and independent of the project's actual assets. Recorded in docs/evidence/terrain-data/budgets.md.
     if args.stats && args.json {
         let platform = platform_tag(args)?;
@@ -488,6 +488,52 @@ impl CookArgs {
     }
 }
 
+/// Test hook: a hex (`0x…`) or decimal value that stands in for
+/// [`regia_asset_pipeline::determinism::cxx_canary`]'s answer, so a test can force a mismatch.
+pub(crate) const CXX_CANARY_TEST_ENV: &str = "REGIA_TEST_CXX_CANARY";
+
+/// The canary hash of this binary's C++ cook code, or the [`CXX_CANARY_TEST_ENV`] value when set.
+fn cxx_canary_value() -> anyhow::Result<u64> {
+    if let Ok(text) = regia_core::brand::env_var(CXX_CANARY_TEST_ENV) {
+        let text = text.trim();
+        let parsed = match text.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => text.parse(),
+        };
+        return parsed.map_err(|err| anyhow::anyhow!("{CXX_CANARY_TEST_ENV}={text:?}: {err}"));
+    }
+    Ok(regia_asset_pipeline::determinism::cxx_canary()?)
+}
+
+/// The cook-host C++ canary gate (ADR-14773): compares [`cxx_canary_value`] with the engine's pinned
+/// value. On a mismatch a ship cook (`refuse`) stops with `cxx_codegen_differs` and the `[env]`
+/// lines that fix it; a plain cook prints the same as a warning and goes on. Best effort: the
+/// canary catches what changes its fixed input's bytes on this host (`regia doctor`'s
+/// `cxxflags_env` check reads the settings themselves).
+///
+/// # Errors
+/// `cxx_codegen_differs` when `refuse` and the values differ, or the canary itself failing.
+pub(crate) fn cxx_canary_gate(refuse: bool) -> anyhow::Result<()> {
+    use regia_asset_pipeline::determinism::{CXX_CANARY_PINNED, CXX_CODEGEN_DIFFERS};
+    let value = cxx_canary_value()?;
+    if value == CXX_CANARY_PINNED {
+        return Ok(());
+    }
+    let message = format!(
+        "{CXX_CODEGEN_DIFFERS}: this binary's C++ cook code answers the determinism canary with \
+         {value:#018x}, the engine's builds with {CXX_CANARY_PINNED:#018x}: it was compiled without \
+         the engine's CXXFLAGS, so its cooked textures and meshes may differ from other hosts' bytes.\n\
+         fix: add to the build root's .cargo/config.toml (or run `regia upgrade-project --write`), then \
+         rebuild:\n{}",
+        regia_templates::engine_cxxflags_env_table()
+    );
+    if refuse {
+        anyhow::bail!(message);
+    }
+    eprintln!("warning: {message}");
+    Ok(())
+}
+
 /// The cook and pack of [`run`] past the report-only flags; answers the `--json` result object of
 /// a plain cook: `ok`, `platform`, `quality`, `texture_quality`, `pak_dir`, `paks`, `cooked`,
 /// `skipped`, `imports_skipped`, `warnings`, `elapsed_ms`, `lint` and `overlay_fill`
@@ -509,6 +555,8 @@ fn cook_and_pack(args: &CookArgs) -> anyhow::Result<serde_json::Value> {
     if args.quality != "fast" && args.quality != "final" {
         anyhow::bail!("--quality must be `fast` or `final`, got `{}`", args.quality);
     }
+    // A ship cook refuses C++ compiled other than the engine's; a plain cook warns (ADR-14773).
+    cxx_canary_gate(args.ship)?;
     // `--ids` (ADR-8460): the missing sidecars of sources not in version control get their
     // recorded ids before anything reads a `.meta`; a conflicting sidecar stops the cook here.
     if let Some(file) = &args.ids {
@@ -937,7 +985,7 @@ mod tests {
         assert!(err.to_string().contains("ios paks keep compact meshes"), "{err}");
     }
 
-    /// DO27 COOKED_PACKS_DESIGN pak-min-ratio (ADR-7971): `--ship` writes with the 15 % minimum
+    /// A partner game COOKED_PACKS_DESIGN pak-min-ratio (ADR-7971): `--ship` writes with the 15 % minimum
     /// lz4 saving, on every platform; a plain cook keeps any saving.
     #[test]
     fn ship_cooks_store_poorly_compressing_blobs_raw() {

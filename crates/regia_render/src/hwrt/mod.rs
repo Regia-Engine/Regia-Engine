@@ -45,8 +45,8 @@ pub use accel::{
 pub use adapters::{AdapterRayTracing, probe_adapters};
 pub use apple::{
     MEASURED_COSTS, MIN_MACOS_MAJOR_FOR_RAY_QUERIES, MacosVersion, MetalRtCost, MetalRtDefault,
-    MetalRtFeature, MetalRtReason, RT_FEATURE_BUDGET_MS, apple_gpu_generation, measured_cost,
-    metal_rt_default, metal_rt_defaults, running_macos_version,
+    MetalRtFeature, MetalRtReason, RT_FEATURE_BUDGET_MS, apple_gpu_generation, apply_metal_rt_defaults,
+    measured_cost, metal_rt_default, metal_rt_defaults, running_macos_version,
 };
 pub use bvh::{BvhError, BvhNode, BvhTriangle, ShadowBvh, any_hit, triangle_coverage_byte};
 pub use casters::{

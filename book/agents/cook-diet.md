@@ -22,7 +22,7 @@ seed = 7
 ```
 
 Without a `[content.diet]` or `[profiles.<name>.diet]` table nothing is capped, dropped or picked.
-A table that names no key takes the defaults above (DO27's values: 4096 texels, 1 500 000
+A table that names no key takes the defaults above (a partner game's values: 4096 texels, 1 500 000
 triangles). Globs match the path under `assets/` (`*`, `**`, `?`; ASCII case ignored; `**/props/**`
 matches a whole `props` folder at any depth, never `myprops`).
 
@@ -105,6 +105,6 @@ file exists under neither name is a stale note, not an error). Only a leading pr
 
 - `cargo test -p regia_asset_pipeline --test cook_diet`: the ceiling (`lod_dropped_over_1_5m_triangles`,
   `diet_never_drops_the_last_lod`), `texture_cap_first_match_wins`, `variant_pick_is_deterministic`,
-  the pak plan over a cooked cache, the cap in a real cook, and DO27's three path tests.
+  the pak plan over a cooked cache, the cap in a real cook, and a partner game's three path tests.
 - `cargo test -p regia_cli --bin regia a_profile_diet_trims_lods_and_variants_in_the_pak`: the pak.
 - `cargo test -p regia_agent --lib diet_report`: the method through the dispatcher.

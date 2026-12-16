@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/rate_gate.rs, commit d6ed37677), ADR-8012.
-// Mark: as-is for the gate values, `integrate_pose`'s loop and `flat_shot_impact_ms` (the bytes of the
-// arithmetic are DO27's). Named changes: the hover step and its default parameters are the game's
-// (plan row S-07), so `integrate_pose` drives any `RateModel` instead of `hover::step_physics` with
-// `HoverPhysicsParams::default()`; the gates are a `RateGates` setting with DO27's values as the
-// default; `measure` and `RateGateReport::failures` let a host run the same gates on its own model.
 
 //! 60 Hz vs 120 Hz agreement gates (ADR-8046).
 //!

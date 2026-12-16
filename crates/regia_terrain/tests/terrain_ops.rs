@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Heightfield operators: fBm and ridged noise, domain warp, terraces,
-//! impact craters and flattened pads. The tool tests (`tools/terrain/test_terrain_features.py`,
-//! `test_terrain_noise.py`, DO27 at d6ed37677) are ported case by case and named after them; the
-//! acceptance test is `flatten_pad_is_flat_within_1cm`.
+//! impact craters and flattened pads. The acceptance test is `flatten_pad_is_flat_within_1cm`.
 
 use regia_terrain::TerrainMap;
 use regia_terrain::ops::{
@@ -572,7 +570,7 @@ fn flatten_pad_without_height_needs_a_covered_sample() {
     );
 }
 
-/// The standard resource-pad radius of the DO27 tool is a setting here: any radius works, and a
+/// The standard resource-pad radius of the partner tool is a setting here: any radius works, and a
 /// hard-edged pad changes only the samples inside it.
 #[test]
 fn flatten_pad_hard_edge_changes_only_the_inside() {
@@ -598,7 +596,7 @@ fn flatten_pad_hard_edge_changes_only_the_inside() {
 }
 
 /// KI-WD-012, measured. The operators run their sine, cosine and powers through
-/// `regia_core::math::detmath` so cooked bytes match on every platform; DO27's Python used the
+/// `regia_core::math::detmath` so cooked bytes match on every platform; a partner game's Python used the
 /// platform's `f64` libm. This is the difference in metres for the crater profile (the operator
 /// with the most power calls) against an `f64` `powf` reference, over the whole profile. It is
 /// the `f32` rounding of the argument and result, far under a millimeter on a 10 m feature, so
@@ -633,7 +631,7 @@ fn crater_profile_tracks_f64_libm_within_a_micrometer() {
 }
 
 /// KI-WD-012, measured. The terrace's collapse is a pointwise noise threshold, so `collapse` is an
-/// approximate share of the area restored (DO27's Python ranked the whole grid, which gives the
+/// approximate share of the area restored (a partner game's Python ranked the whole grid, which gives the
 /// exact share but a mask that changes with the window). The share of samples restored bit for
 /// bit grows with `collapse`, is 0 at 0 and 1 at 1; the printed numbers are the measured shares.
 #[test]

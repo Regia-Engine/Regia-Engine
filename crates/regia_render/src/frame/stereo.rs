@@ -283,6 +283,8 @@ impl FrameRenderer {
 
     /// Ends one XR frame: the eviction sweep the main view runs at its frame end.
     pub fn end_stereo_frame(&mut self) {
+        #[cfg(debug_assertions)]
+        self.check_unused_pins();
         if self.cache_trim_pending || self.frame_index.is_multiple_of(super::EVICT_SWEEP_EVERY) {
             let pressure = std::mem::take(&mut self.cache_trim_pending);
             self.evict(self.frame_index, pressure);

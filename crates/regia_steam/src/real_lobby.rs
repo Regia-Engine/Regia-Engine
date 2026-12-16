@@ -80,7 +80,55 @@ pub(crate) struct RealLobbies {
     /// attributes itself through this map; a stale entry is overwritten by the next join of the
     /// same lobby).
     pending: Arc<Mutex<BTreeMap<u64, RequestId>>>,
+    /// The lobbies' sink in the callback dispatcher; dropping it removes them (ADR-14183).
+    _sink: crate::dispatch::Sink<steamworks::CallbackResult>,
     _callbacks: Vec<steamworks::CallbackHandle>,
+}
+
+/// The state the lobby callbacks write: the raw event queue, the joins waiting on `LobbyEnter`,
+/// and the cached member names.
+struct LobbyCallbacks {
+    raw: Arc<Mutex<Vec<Raw>>>,
+    pending: Arc<Mutex<BTreeMap<u64, RequestId>>>,
+    names: Arc<Mutex<BTreeMap<LobbyId, Vec<LobbyMember>>>>,
+}
+
+impl LobbyCallbacks {
+    /// Records one Steam callback; callbacks the lobbies do not handle are ignored.
+    fn on_callback(&self, result: &steamworks::CallbackResult) {
+        use steamworks::CallbackResult as R;
+        match result {
+            R::LobbyChatMsg(cb) => lock(&self.raw).push(Raw::Chat {
+                lobby: cb.lobby.raw(),
+                user: cb.user.raw(),
+                chat_id: cb.chat_id,
+            }),
+            R::GameLobbyJoinRequested(cb) => lock(&self.raw).push(Raw::Invite {
+                lobby: cb.lobby_steam_id.raw(),
+                friend: cb.friend_steam_id.raw(),
+            }),
+            R::LobbyDataUpdate(cb) if cb.success => lock(&self.raw).push(Raw::Data {
+                lobby: cb.lobby.raw(),
+                member: cb.member.raw(),
+            }),
+            R::LobbyEnter(cb) => {
+                let lobby = cb.lobby.raw();
+                let Some(request) = lock(&self.pending).remove(&lobby) else {
+                    return;
+                };
+                lock(&self.raw).push(Raw::Enter {
+                    request,
+                    lobby,
+                    blocked: cb.blocked,
+                    response: cb.chat_room_enter_response,
+                });
+            }
+            R::PersonaStateChange(cb) if cb.flags.contains(steamworks::PersonaChange::NAME) => {
+                crate::lobby::forget_member_name(&mut lock(&self.names), MemberId(cb.steam_id.raw()));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -154,63 +202,34 @@ fn key(k: &str) -> Result<steamworks::LobbyKey<'_>, LobbyError> {
 impl RealLobbies {
     pub(crate) fn new(client: steamworks::Client) -> Self {
         let raw: Arc<Mutex<Vec<Raw>>> = Arc::default();
-        let mut callbacks = Vec::new();
-        let q = raw.clone();
-        callbacks.push(client.register_callback(move |cb: steamworks::LobbyChatMsg| {
-            lock(&q).push(Raw::Chat {
-                lobby: cb.lobby.raw(),
-                user: cb.user.raw(),
-                chat_id: cb.chat_id,
-            });
-        }));
-        let q = raw.clone();
-        callbacks.push(
-            client.register_callback(move |cb: steamworks::GameLobbyJoinRequested| {
-                lock(&q).push(Raw::Invite {
-                    lobby: cb.lobby_steam_id.raw(),
-                    friend: cb.friend_steam_id.raw(),
-                });
-            }),
-        );
-        let q = raw.clone();
-        callbacks.push(client.register_callback(move |cb: steamworks::LobbyDataUpdate| {
-            if cb.success {
-                lock(&q).push(Raw::Data {
-                    lobby: cb.lobby.raw(),
-                    member: cb.member.raw(),
-                });
-            }
-        }));
         // `join_lobby`'s call result collapses every failure to `Err(())`; the LobbyEnter
         // callback carries the response code and the locked flag. It also fires for lobbies we
-        // create ourselves — those are not in `pending` and are ignored here (the Created path
+        // create ourselves — those are not in `pending` and are ignored (the Created path
         // reports them).
         let pending: Arc<Mutex<BTreeMap<u64, RequestId>>> = Arc::default();
-        let q = raw.clone();
-        let joins = pending.clone();
-        callbacks.push(client.register_callback(move |cb: steamworks::LobbyEnter| {
-            let lobby = cb.lobby.raw();
-            let Some(request) = lock(&joins).remove(&lobby) else {
-                return;
-            };
-            lock(&q).push(Raw::Enter {
-                request,
-                lobby,
-                blocked: cb.blocked,
-                response: cb.chat_room_enter_response,
-            });
-        }));
         // Steam fills in a non-friend's persona name after the lobby join; a cached name read
         // before that is a placeholder, so a name change forgets it and the next refresh reads it.
         let names: Arc<Mutex<BTreeMap<LobbyId, Vec<LobbyMember>>>> = Arc::default();
-        let cached = names.clone();
-        callbacks.push(
-            client.register_callback(move |cb: steamworks::PersonaStateChange| {
-                if cb.flags.contains(steamworks::PersonaChange::NAME) {
-                    crate::lobby::forget_member_name(&mut lock(&cached), MemberId(cb.steam_id.raw()));
-                }
-            }),
-        );
+        // The lobby callbacks go through the dispatcher so a host registration for one of these
+        // types cannot silence them (ADR-14183); the registrations stay so a host that runs the
+        // callbacks itself still feeds the lobbies.
+        let state = LobbyCallbacks {
+            raw: raw.clone(),
+            pending: pending.clone(),
+            names: names.clone(),
+        };
+        let sink: crate::dispatch::Sink<steamworks::CallbackResult> =
+            Arc::new(move |result: &steamworks::CallbackResult| state.on_callback(result));
+        crate::dispatch::LIVE.join(&sink);
+        use crate::dispatch::register_live;
+        use steamworks::CallbackResult as R;
+        let callbacks = vec![
+            register_live(&client, &sink, R::LobbyChatMsg),
+            register_live(&client, &sink, R::GameLobbyJoinRequested),
+            register_live(&client, &sink, R::LobbyDataUpdate),
+            register_live(&client, &sink, R::LobbyEnter),
+            register_live(&client, &sink, R::PersonaStateChange),
+        ];
         Self {
             client,
             raw,
@@ -219,6 +238,7 @@ impl RealLobbies {
             member_keys: Mutex::new([keys::READY.to_owned()].into_iter().collect()),
             names,
             pending,
+            _sink: sink,
             _callbacks: callbacks,
         }
     }

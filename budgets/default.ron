@@ -3,7 +3,7 @@
 // written report against it.
 //
 // Frame budgets are for `samples/third_person` at 1080p High; until it exists (M20) they are
-// measured on `samples/sim_bridge` (and the DO27 benchmark replay from M17).
+// measured on `samples/sim_bridge` (and the partner game benchmark replay from M17).
 (
     // Frame time p99: <= 6.9 ms.
     frame_p99_ms: 6.9,

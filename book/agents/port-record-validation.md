@@ -1,6 +1,6 @@
 # Port record validation
 
-`cargo xtask notices --check` validates the `[[do27]]` records in
+`cargo xtask notices --check` validates the `[[partner]]` records in
 `docs/ported-sources.toml`. This is a repository check, with diagnostics
 and a nonzero exit status on failure; it has no runtime protocol method.
 
@@ -23,7 +23,7 @@ particular, the measured-hull fixture excluded by ADR-8164 has no copy draft;
 Regia keeps its own vector. The arena implemented under ADR-8151 has one landed
 requirements record, not a pending copy record.
 
-Run `cargo test -p xtask --lib do27_ports` for the regression suite. It plants
+Run `cargo test -p xtask --lib partner_ports` for the regression suite. It plants
 overlapping draft/landed records in both orders, checks adjacent and touching
 ranges, rejects a draft with destinations, and checks the real manifest's copy
 coverage, requirements record and excluded-file set.

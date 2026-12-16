@@ -38,12 +38,21 @@ use crate::constants::{FLT_MAX, PI};
 use crate::field::{DirtyCell, HeightDeltaEdit, HeightDeltaField, HeightDeltaHook};
 use crate::float::{det_max, det_min};
 use crate::geom::height::{
-    Diagonal, EdgeRule, GridConvention, GridFrame, HeightGrid, HeightInterp, HeightPatch, PatchRule,
-    PeakBound, TriangleForm,
+    Diagonal, EdgeRule, GridConvention, GridFrame, HeightGrid, HeightHookResolver, HeightInterp, HeightPatch,
+    NoHeightHooks, PatchRule, PeakBound, TriangleForm, load_edge_rule_v2, load_edge_rule_with_hooks,
+    load_interp_v2, load_interp_with_hooks, load_patch_rule_v2, load_patch_rule_with_hooks, save_edge_rule,
+    save_interp, save_patch_rule,
 };
 use crate::hash::{Mix, StateHash};
 use crate::linalg::{Aabb, Vec3};
-use crate::state::{DetReader, DetState, DetStateError, DetWriter};
+use crate::state::{self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter, SnapshotKind};
+
+/// Current [`DetState`] snapshot layout version for [`HeightField`] (ADR-15910).
+pub const HEIGHT_FIELD_SNAPSHOT_VERSION: u32 = 3;
+
+/// Oldest [`HeightField`] snapshot version accepted by [`HeightField::restore_with_hooks`] and
+/// [`upgrade_height_field_snapshot`].
+pub const MIN_HEIGHT_FIELD_SNAPSHOT_VERSION: u32 = 2;
 
 /// Edge `v0 -> v1` is concave (or flat within 5 degrees) on the front side (`b3_concaveEdge1`).
 pub const CONCAVE_EDGE_1: u8 = 0x01;
@@ -347,7 +356,7 @@ pub(crate) fn intersect_ray_triangle(ray_start: Vec3, ray_delta: Vec3, v1: Vec3,
         let vol1 = n1.x * ray_delta.x + n1.y * ray_delta.y + n1.z * ray_delta.z;
         let vol2 = n2.x * ray_delta.x + n2.y * ray_delta.y + n2.z * ray_delta.z;
         let vol3 = n3.x * ray_delta.x + n3.y * ray_delta.y + n3.z * ray_delta.z;
-        if vol1 < 0.0 || vol2 < 0.0 || vol3 < 0.0 {
+        if !(vol1 >= 0.0 && vol2 >= 0.0 && vol3 >= 0.0) {
             return 1.0;
         }
     }
@@ -357,12 +366,12 @@ pub(crate) fn intersect_ray_triangle(ray_start: Vec3, ray_delta: Vec3, v1: Vec3,
     let normal = edge1.cross(edge2);
 
     let denominator = normal.dot(ray_delta);
-    if denominator >= 0.0 {
+    if denominator.is_nan() || denominator >= 0.0 {
         return 1.0;
     }
 
     let lambda = normal.dot(v1 - ray_start) / denominator;
-    if lambda <= 0.0 {
+    if lambda.is_nan() || lambda <= 0.0 {
         return 1.0;
     }
 
@@ -937,7 +946,10 @@ pub(crate) fn height_is_in_vertex_cone(
 
         for j in 0..2 {
             let lean = local_normal.dot(edges[j]);
-            if lean > 0.0 && lean * lean > tol_sq * edges[j].length_squared() {
+            if lean.is_nan()
+                || tol_sq.is_nan()
+                || (lean > 0.0 && lean * lean > tol_sq * edges[j].length_squared())
+            {
                 return false;
             }
             if cell_neighbor(surf, f_ix, f_iz, f_tri, edge_indices[j]).is_none() {
@@ -945,7 +957,8 @@ pub(crate) fn height_is_in_vertex_cone(
                 let fan_normal = (f_verts[1] - f_verts[0])
                     .cross(f_verts[2] - f_verts[0])
                     .normalize();
-                if local_normal.dot(fan_normal) < -tolerance {
+                let dot = local_normal.dot(fan_normal);
+                if dot.is_nan() || tolerance.is_nan() || dot < -tolerance {
                     return false;
                 }
             }
@@ -1446,68 +1459,31 @@ impl StateHash for HeightField {
     }
 }
 
-impl DetState for HeightField {
-    const STATE_TAG: [u8; 8] = *b"phhfield";
-    const STATE_VERSION: u32 = 2;
-
-    fn save(&self, w: &mut DetWriter) {
-        let f = self.grid.frame();
-        w.f32(f.origin[0]);
-        w.f32(f.origin[1]);
-        w.f32(f.spacing);
-        w.bool(f.mirror_x);
-        w.f32(f.height_scale);
-        w.u8(match f.convention {
-            GridConvention::SpanNMinus1 => 0,
-            GridConvention::SpanN => 1,
-        });
-        match self.grid.interp() {
-            HeightInterp::Bilinear => w.u8(0),
-            HeightInterp::TwoTriangle { diagonal, tie, form } => {
-                w.u8(1);
-                w.u8(diagonal as u8);
-                w.u8(tie as u8);
-                w.u8(form as u8);
-            }
-            HeightInterp::Custom(_) => w.u8(2),
-            HeightInterp::BilinearDiff => w.u8(3),
-        }
-        let pb = self.grid.peak_bound();
-        w.u32(pb.tile_cells as u32);
-        w.u32(pb.pad_cells as u32);
-        w.f32(pb.relative);
-        w.f32(pb.absolute);
-        w.u32(self.grid.cols() as u32);
-        w.u32(self.grid.rows() as u32);
-        for &raw in self.grid.raw_samples() {
-            w.f32(raw);
-        }
-        w.length(self.cell_materials.len());
-        w.raw(&self.cell_materials);
-        w.u8(match self.grid.edge_rule() {
-            EdgeRule::Clamp => 0,
-            EdgeRule::NoneOutside => 1,
-            EdgeRule::Wrap => 2,
-            EdgeRule::Custom(_) => 3,
-        });
-        let mask = self.grid.cell_mask();
-        w.length(mask.len());
-        w.raw(mask);
-        w.u8(match self.grid.patch_rule() {
-            PatchRule::MinWithGrid => 0,
-            PatchRule::MaxWithGrid => 1,
-            PatchRule::Replace => 2,
-            PatchRule::Add => 3,
-            PatchRule::Custom(_) => 4,
-        });
-        w.length(self.grid.patches().len());
-        for p in self.grid.patches() {
-            p.save(w);
-        }
-        self.displacement.save(w);
+impl HeightField {
+    /// Decode a v3 [`HeightField`] body, resolving any custom interpolation, edge-rule or
+    /// patch-rule hook through `resolver` (ADR-15910).
+    pub fn load_with_hooks<R: HeightHookResolver + ?Sized>(
+        r: &mut DetReader<'_>,
+        resolver: &R,
+    ) -> Result<Self, DetStateError> {
+        Self::load_body(
+            r,
+            |r| load_interp_with_hooks(r, resolver),
+            |r| load_edge_rule_with_hooks(r, resolver),
+            |r| load_patch_rule_with_hooks(r, resolver),
+        )
     }
 
-    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+    fn load_v2(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Self::load_body(r, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
+    }
+
+    fn load_body(
+        r: &mut DetReader<'_>,
+        read_interp: impl FnOnce(&mut DetReader<'_>) -> Result<HeightInterp, DetStateError>,
+        read_edge: impl FnOnce(&mut DetReader<'_>) -> Result<EdgeRule, DetStateError>,
+        read_patch: impl FnOnce(&mut DetReader<'_>) -> Result<PatchRule, DetStateError>,
+    ) -> Result<Self, DetStateError> {
         let ox = r.f32()?;
         let oz = r.f32()?;
         let spacing = r.f32()?;
@@ -1518,31 +1494,7 @@ impl DetState for HeightField {
             1 => GridConvention::SpanN,
             v => return Err(DetStateError::bad_value(format_args!("grid convention {v}"))),
         };
-        let interp = match r.u8()? {
-            0 => HeightInterp::Bilinear,
-            1 => {
-                let diagonal = match r.u8()? {
-                    0 => Diagonal::Rising,
-                    1 => Diagonal::Falling,
-                    2 => Diagonal::CheckerRising,
-                    3 => Diagonal::CheckerFalling,
-                    v => return Err(DetStateError::bad_value(format_args!("grid diagonal {v}"))),
-                };
-                let tie = match r.u8()? {
-                    0 => crate::geom::height::DiagonalTie::First,
-                    1 => crate::geom::height::DiagonalTie::Second,
-                    v => return Err(DetStateError::bad_value(format_args!("grid tie {v}"))),
-                };
-                let form = match r.u8()? {
-                    0 => TriangleForm::Barycentric,
-                    1 => TriangleForm::Corner,
-                    v => return Err(DetStateError::bad_value(format_args!("grid form {v}"))),
-                };
-                HeightInterp::TwoTriangle { diagonal, tie, form }
-            }
-            3 => HeightInterp::BilinearDiff,
-            v => return Err(DetStateError::bad_value(format_args!("grid interp {v}"))),
-        };
+        let interp = read_interp(r)?;
         let pb = PeakBound {
             tile_cells: r.u32()? as usize,
             pad_cells: r.u32()? as usize,
@@ -1563,24 +1515,13 @@ impl DetState for HeightField {
         for _ in 0..mat_len {
             cell_materials.push(r.u8()?);
         }
-        let edge_rule = match r.u8()? {
-            0 => EdgeRule::Clamp,
-            1 => EdgeRule::NoneOutside,
-            2 => EdgeRule::Wrap,
-            v => return Err(DetStateError::bad_value(format_args!("grid edge rule {v}"))),
-        };
+        let edge_rule = read_edge(r)?;
         let mask_len = r.length()?;
         let mut cell_holes = Vec::with_capacity(mask_len.min(4096));
         for _ in 0..mask_len {
             cell_holes.push(r.u8()?);
         }
-        let patch_rule = match r.u8()? {
-            0 => PatchRule::MinWithGrid,
-            1 => PatchRule::MaxWithGrid,
-            2 => PatchRule::Replace,
-            3 => PatchRule::Add,
-            v => return Err(DetStateError::bad_value(format_args!("grid patch rule {v}"))),
-        };
+        let patch_rule = read_patch(r)?;
         let patch_count = r.length()?;
         let mut patches = Vec::with_capacity(patch_count.min(64));
         for _ in 0..patch_count {
@@ -1625,5 +1566,124 @@ impl DetState for HeightField {
             )));
         }
         Ok(field)
+    }
+
+    /// Restore a framed [`HeightField`] snapshot under [`DetReadLimits::DEFAULT`], resolving any
+    /// v3 custom hooks through `resolver` (ADR-15910).
+    ///
+    /// Also accepts v2 snapshots whose rules are built-in, while rejecting v2 unkeyed custom tags
+    /// with [`DetStateError::BadValue`] and versions below [`MIN_HEIGHT_FIELD_SNAPSHOT_VERSION`]
+    /// with [`DetStateError::BadVersion`].
+    pub fn restore_with_hooks<R: HeightHookResolver + ?Sized>(
+        bytes: &[u8],
+        resolver: &R,
+    ) -> Result<(u64, Self), DetStateError> {
+        Self::restore_with_hooks_with_limits(bytes, DetReadLimits::DEFAULT, resolver)
+    }
+
+    /// [`HeightField::restore_with_hooks`] with explicit [`DetReadLimits`].
+    pub fn restore_with_hooks_with_limits<R: HeightHookResolver + ?Sized>(
+        bytes: &[u8],
+        limits: DetReadLimits,
+        resolver: &R,
+    ) -> Result<(u64, Self), DetStateError> {
+        let _span = tracing::trace_span!("height_field.restore_with_hooks", len = bytes.len()).entered();
+        let (tick, version, mut body) = state::open_frame_upto(
+            bytes,
+            limits,
+            SnapshotKind::State,
+            <Self as DetState>::STATE_TAG,
+            HEIGHT_FIELD_SNAPSHOT_VERSION,
+        )?;
+        let field = if version == HEIGHT_FIELD_SNAPSHOT_VERSION {
+            Self::load_with_hooks(&mut body, resolver)?
+        } else if version >= MIN_HEIGHT_FIELD_SNAPSHOT_VERSION {
+            Self::load_v2(&mut body)?
+        } else {
+            return Err(DetStateError::BadVersion {
+                found: version,
+                expected: HEIGHT_FIELD_SNAPSHOT_VERSION,
+            });
+        };
+        body.finish()?;
+        Ok((tick, field))
+    }
+}
+
+/// Migrate a framed [`HeightField`] snapshot to [`HEIGHT_FIELD_SNAPSHOT_VERSION`] at the same tick
+/// (ADR-15910).
+pub fn upgrade_height_field_snapshot(bytes: &[u8]) -> Result<Vec<u8>, DetStateError> {
+    upgrade_height_field_snapshot_with_limits(bytes, DetReadLimits::DEFAULT)
+}
+
+/// [`upgrade_height_field_snapshot`] with explicit [`DetReadLimits`].
+pub fn upgrade_height_field_snapshot_with_limits(
+    bytes: &[u8],
+    limits: DetReadLimits,
+) -> Result<Vec<u8>, DetStateError> {
+    let _span = tracing::trace_span!("height_field.upgrade_snapshot", len = bytes.len()).entered();
+    let (tick, version, mut body) = state::open_frame_upto(
+        bytes,
+        limits,
+        SnapshotKind::State,
+        <HeightField as DetState>::STATE_TAG,
+        HEIGHT_FIELD_SNAPSHOT_VERSION,
+    )?;
+    if version == HEIGHT_FIELD_SNAPSHOT_VERSION {
+        return Ok(bytes.to_vec());
+    }
+    if version < MIN_HEIGHT_FIELD_SNAPSHOT_VERSION {
+        return Err(DetStateError::BadVersion {
+            found: version,
+            expected: HEIGHT_FIELD_SNAPSHOT_VERSION,
+        });
+    }
+    let field = HeightField::load_v2(&mut body)?;
+    body.finish()?;
+    state::snapshot(&field, tick)
+}
+
+impl DetState for HeightField {
+    const STATE_TAG: [u8; 8] = *b"phhfield";
+    const STATE_VERSION: u32 = HEIGHT_FIELD_SNAPSHOT_VERSION;
+
+    fn save(&self, w: &mut DetWriter) {
+        let f = self.grid.frame();
+        w.f32(f.origin[0]);
+        w.f32(f.origin[1]);
+        w.f32(f.spacing);
+        w.bool(f.mirror_x);
+        w.f32(f.height_scale);
+        w.u8(match f.convention {
+            GridConvention::SpanNMinus1 => 0,
+            GridConvention::SpanN => 1,
+        });
+        save_interp(self.grid.interp(), w);
+        let pb = self.grid.peak_bound();
+        w.u32(pb.tile_cells as u32);
+        w.u32(pb.pad_cells as u32);
+        w.f32(pb.relative);
+        w.f32(pb.absolute);
+        w.u32(self.grid.cols() as u32);
+        w.u32(self.grid.rows() as u32);
+        for &raw in self.grid.raw_samples() {
+            w.f32(raw);
+        }
+        w.length(self.cell_materials.len());
+        w.raw(&self.cell_materials);
+        save_edge_rule(self.grid.edge_rule(), w);
+        let mask = self.grid.cell_mask();
+        w.length(mask.len());
+        w.raw(mask);
+        save_patch_rule(self.grid.patch_rule(), w);
+        w.length(self.grid.patches().len());
+        for p in self.grid.patches() {
+            p.save(w);
+        }
+        self.displacement.save(w);
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Self::load_with_hooks(r, &NoHeightHooks)
     }
 }

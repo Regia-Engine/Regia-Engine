@@ -1,12 +1,13 @@
 # Audio patch panel
 
-The editor's read-only **Audio Patch** inspector (ADR-10464, plan KI-ED-042). It opens a `.audiopatch.ron`
-file and shows the layers, the parameter bindings and the version stored in the file. Editor only.
-It changes no format and it does not write the file.
+The editor opens a `.audiopatch.ron` file in the **DSP Graph** dock (ADR-10464, ADR-15103). Opening
+shows the layers, the parameter bindings and the version stored in the file. Editor only. Opening
+changes no format and it does not write the file.
 
-The asset-open dispatcher kind is `audio_patch`. The row has no dock tab (`panel` is null), the same
-shape as a data asset: `editor.audio_patch_open` fills an edit-world resource, and `audio_patch_panel`
-draws it when a shell calls that function. This change does not add a `Panel` variant.
+The asset-open dispatcher kind is `audio_patch`. `editor.open_asset` on that suffix answers
+`panel` `"DSP Graph"` and queues the DSP Graph dock. `editor.audio_patch_open` fills the same
+edit-world resource. `editor.audio_patch_state` reads it. `editor.audio_patch_edit` writes the
+open file.
 
 ## What an open shows
 
@@ -39,11 +40,34 @@ and does not keep the previous file. Its MCP tool is `editor_audio_patch_state`.
 `audio_patch_state` is `audio.patch_state` (spawned patches); sharing that name drops this method
 from MCP (ADR-5628).
 
+## Editing the open file
+
+`editor.audio_patch_edit` takes two optional parameters.
+
+- `upgrade` (boolean). When true, an older stored version is written through the current serializer
+  before the ops run. When omitted, it is false.
+- `ops` (array, at most 32). Each entry is `set_parameter` (`index`, and at least one of `min`,
+  `max`, `smoothing_secs`) or `set_layer` (`index`, and at least one of `volume_db`, `name`).
+
+A successful answer is `{ "wrote": true, "version": <n>, "undo_depth": <n> }`. The write is one
+entry on the editor's global undo stack. Consecutive edits of the same parameter or the same layer
+coalesce. An `upgrade` with an empty `ops` list is its own entry. `editor.audio_patch_open` and
+`editor.audio_patch_state` still answer `read_only: true`, `wrote: false` and `migrated: false`.
+
+Pan, zoom and selection on the canvas are view state. They are not written into the file and they
+are not undo entries. `editor.dsp_edit` does not write the patch file.
+
+When the open patch stores an older version and the body can be edited, the DSP Graph dock shows
+Upgrade patch. Activating that control calls `editor.audio_patch_edit` with `upgrade` true and no
+ops. That write is its own global undo entry. A file already at the current serializer, and a body
+this build cannot edit, do not show the control.
+
 ## What it does not do
 
-The inspector never writes `.audiopatch.ron`. Changing a value on a patch that is already playing is
-`editor.set_property` on the entity that carries `AudioPatchSource` (the playing-entity id, not this
-file). Saving an edited document back to disk is out of scope.
+Opening never writes `.audiopatch.ron`. An older file stays at its stored version until
+`editor.audio_patch_edit` is called with `upgrade` true. Changing a value on a patch that is already
+playing is `editor.set_property` on the entity that carries `AudioPatchSource` (the playing-entity
+id, not this file).
 
 ## Errors
 
@@ -58,9 +82,17 @@ Agent `data.code` is `F0002`, or `F0003` when the code ends in `_not_found`. The
 | `audio_patch_unreadable` | The file could not be read, or it is not UTF-8. |
 | `audio_patch_parse` | The text has no `version` field (or the top level is not a RON map). |
 | `audio_patch_too_large` | The file is larger than 8 MiB. The inspector does not read it. |
+| `audio_patch_not_open` | `editor.audio_patch_edit` ran with no patch open. |
+| `audio_patch_not_editable` | The open body has no source, a `body_error`, a future version, or a migration failure. |
+| `audio_patch_needs_upgrade` | The stored version is older and `upgrade` is not true. The file is untouched and no undo entry is pushed. |
+| `audio_patch_unchanged` | The migrated definition equals the open source. No write and no undo entry. |
+| `audio_patch_bad_op` | `upgrade` is not a boolean, `ops` is not an array, an op is unknown or missing a field, more than 32 ops were sent, or a present field has the wrong JSON type. |
+| `audio_patch_bad_index` | `index` is not an integer in range, including a negative index. |
+| `audio_patch_bad_value` | A number is not a finite f32, or a layer name is empty. |
+| `audio_patch_io_failed` | The file could not be written. No undo entry is pushed. |
 
 A body that has a version and does not deserialize is not `audio_patch_parse`: the open succeeds and
-`body_error` is set.
+`body_error` is set. Shape errors (`audio_patch_bad_op`) are reported before the open check.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls
@@ -70,4 +102,5 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 editor.audio_patch_open {"path": "<path>"}
 editor.audio_patch_state
+editor.audio_patch_edit {"upgrade": true, "ops": [{"op": "set_parameter", "index": 0, "max": 2.0}]}
 ```

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use regia_core::math::{Mat4, Vec3};
 use regia_ecs::prelude::{Resource, World, bevy_ecs};
-use regia_render::{CpuMesh, FrameMesh, FrameQuality, FrameScene, LabTexture, RenderDevice};
+use regia_render::{CpuMesh, FrameMesh, FrameQuality, FrameScene, LabTexture, RenderDevice, RenderOverride};
 
 use crate::mesh_source::{LoadedModel, MeshLibrary, ModelPart, resolve_asset_path};
 
@@ -51,17 +51,23 @@ impl AssetKind {
 /// The viewer kind for a path, by extension.
 #[must_use]
 pub fn kind_of(path: &str) -> Option<AssetKind> {
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with("builtin:") || lower.ends_with(".gltf") || lower.ends_with(".glb") {
+    use crate::asset_search::{ends_with_ignore_case, starts_with_ignore_case};
+    if starts_with_ignore_case(path, "builtin:")
+        || ends_with_ignore_case(path, ".gltf")
+        || ends_with_ignore_case(path, ".glb")
+    {
         Some(AssetKind::Mesh)
     } else if [".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr", ".exr"]
         .iter()
-        .any(|ext| lower.ends_with(ext))
+        .any(|ext| ends_with_ignore_case(path, ext))
     {
         Some(AssetKind::Texture)
-    } else if sound_extensions().iter().any(|ext| lower.ends_with(ext)) {
+    } else if sound_extensions()
+        .iter()
+        .any(|ext| ends_with_ignore_case(path, ext))
+    {
         Some(AssetKind::Sound)
-    } else if is_animation_path(&lower) {
+    } else if is_animation_path(path) {
         Some(AssetKind::Animation)
     } else {
         None
@@ -148,6 +154,40 @@ pub fn build_lods(model: &LoadedModel) -> Vec<ModelLod> {
     lods
 }
 
+/// Renders every LOD of a model from the same camera, one `cell` image each, so the levels can
+/// be compared side by side. A level whose render failed is `None`.
+#[must_use]
+pub fn render_lod_thumbnails(
+    device: &RenderDevice,
+    lods: &[ModelLod],
+    bounds: (Vec3, Vec3),
+    (yaw, pitch): (f32, f32),
+    cell: [u32; 2],
+) -> Vec<Option<egui::ColorImage>> {
+    let _span = tracing::info_span!(target: "regia_editor", "asset_viewer_lod_thumbnails", lods = lods.len())
+        .entered();
+    lods.iter()
+        .map(|lod| render_model(device, &lod.parts, bounds, yaw, pitch, cell))
+        .collect()
+}
+
+/// Joins equally sized images left to right into one strip (LOD 0 on the left). Images of
+/// another size than the first are skipped; `None` for no images.
+#[must_use]
+pub fn lod_strip_image(cells: &[egui::ColorImage]) -> Option<egui::ColorImage> {
+    let first = cells.first()?;
+    let [w, h] = first.size;
+    let cells: Vec<&egui::ColorImage> = cells.iter().filter(|c| c.size == [w, h]).collect();
+    let width = w * cells.len();
+    let mut pixels = Vec::with_capacity(width * h);
+    for y in 0..h {
+        for cell in &cells {
+            pixels.extend_from_slice(&cell.pixels[y * w..(y + 1) * w]);
+        }
+    }
+    Some(egui::ColorImage::new([width, h], pixels))
+}
+
 /// The viewer stage's orbit camera around a bounding box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbitCamera {
@@ -203,7 +243,7 @@ impl OrbitCamera {
     }
 }
 
-/// Renders a model's parts on the viewer stage: centred, framed by its bounds, yaw/pitch orbit,
+/// Renders a model's parts on the viewer stage: centered, framed by its bounds, yaw/pitch orbit,
 /// key light, backdrop sky, editor quality.
 #[must_use]
 pub fn render_model(
@@ -214,8 +254,79 @@ pub fn render_model(
     pitch: f32,
     size: [u32; 2],
 ) -> Option<egui::ColorImage> {
-    let placed: Vec<(&ModelPart, Mat4)> = parts.iter().map(|part| (part, Mat4::IDENTITY)).collect();
-    render_placed_parts(device, &placed, bounds, yaw, pitch, size)
+    let scene = crate::preview_scene::PreviewContext::default();
+    let view = StageView {
+        bounds,
+        yaw,
+        pitch,
+        size,
+        scene: &scene,
+        debug_view: regia_render::DebugViewMode::Lit,
+    };
+    with_shared_stage_renderer(device, |renderer| {
+        render_placed_parts_core(
+            renderer,
+            device,
+            parts.iter().map(|part| PlacedPart::new(part, Mat4::IDENTITY)),
+            &view,
+        )
+    })
+}
+
+/// [`render_model`] in a renderer debug view mode ([`regia_render::DebugViewMode`]).
+///
+/// Reuses `regia_render`'s surface debug views (`uv_checker`, `texel_density`, `material_id`),
+/// shading debug views (`normals`, `unlit`, `base_color`, `roughness`, `metallic`,
+/// `ambient_occlusion`, `overdraw`, `mip_level`), and `wireframe` without a second debug shader.
+/// Returns `None` when `debug_view` is not supported on the off-screen model stage (see
+/// [`is_stage_debug_view_supported`]) or when rendering fails. Debug state never leaks to later
+/// calls on the shared stage renderer.
+#[must_use]
+pub fn render_model_debug(
+    device: &RenderDevice,
+    parts: &[ModelPart],
+    bounds: (Vec3, Vec3),
+    yaw: f32,
+    pitch: f32,
+    size: [u32; 2],
+    debug_view: regia_render::DebugViewMode,
+) -> Option<egui::ColorImage> {
+    let placed: Vec<PlacedPart<'_>> = parts
+        .iter()
+        .map(|part| PlacedPart::new(part, Mat4::IDENTITY))
+        .collect();
+    render_placed_part_overrides_debug(
+        device,
+        &placed,
+        bounds,
+        yaw,
+        pitch,
+        size,
+        &crate::preview_scene::PreviewContext::default(),
+        debug_view,
+    )
+}
+
+/// Whether `mode` is supported on the off-screen model viewer stage.
+#[must_use]
+pub const fn is_stage_debug_view_supported(mode: regia_render::DebugViewMode) -> bool {
+    use regia_render::DebugViewMode;
+    matches!(
+        mode,
+        DebugViewMode::Lit
+            | DebugViewMode::Wireframe
+            | DebugViewMode::UvChecker { .. }
+            | DebugViewMode::TexelDensity { .. }
+            | DebugViewMode::MaterialId
+            | DebugViewMode::Unlit
+            | DebugViewMode::Normals
+            | DebugViewMode::BaseColor
+            | DebugViewMode::Roughness
+            | DebugViewMode::Metallic
+            | DebugViewMode::AmbientOcclusion
+            | DebugViewMode::Overdraw
+            | DebugViewMode::MipLevel
+    )
 }
 
 /// [`render_model`] with a model matrix per part (a kit's cockpit at its socket, for one).
@@ -242,6 +353,9 @@ pub fn render_placed_parts(
 /// [`render_placed_parts`] in a shared preview scene (`crate::preview_scene`, ADR-7771): the
 /// lighting preset and environment intensity, an optional floor with a grid at the bounds' lowest
 /// point, and the turntable turning every part about the bounds' vertical axis.
+///
+/// Draws through the same stage core as [`render_placed_part_overrides`] with no per-part
+/// override, so the shared renderer carries none afterwards.
 #[must_use]
 pub fn render_placed_parts_scene(
     device: &RenderDevice,
@@ -252,16 +366,263 @@ pub fn render_placed_parts_scene(
     size: [u32; 2],
     scene: &crate::preview_scene::PreviewContext,
 ) -> Option<egui::ColorImage> {
-    use crate::preview_scene::{Backdrop, PreviewFloor, SunBase};
+    let view = StageView {
+        bounds,
+        yaw,
+        pitch,
+        size,
+        scene,
+        debug_view: regia_render::DebugViewMode::Lit,
+    };
+    with_shared_stage_renderer(device, |renderer| {
+        render_placed_parts_core(
+            renderer,
+            device,
+            parts.iter().map(|(part, model)| PlacedPart::new(part, *model)),
+            &view,
+        )
+    })
+}
+
+/// The first object key of the placed parts: part `i` of a call is drawn as
+/// [`placed_part_object_key`]`(i)`. The range is clear of the floor, grid and backdrop keys of the
+/// preview scene, so an override on a part never lands on the stage.
+pub const PLACED_PART_OBJECT_KEY_BASE: u64 = 0x00ed_2000;
+
+/// The object key part `index` of a [`render_placed_part_overrides`] call is drawn under: the
+/// part's position in the slice, so a part keeps its key (and its override) from call to call
+/// while the slice order is the same.
+#[must_use]
+pub const fn placed_part_object_key(index: usize) -> u64 {
+    PLACED_PART_OBJECT_KEY_BASE + index as u64
+}
+
+/// A model part on the viewer stage: the part, its model matrix and a per-instance override.
+///
+/// The override rides the instance, not the material: a tint, ghost, x-ray or unlit switch leaves
+/// the part's mesh and material `Arc`s (and so their GPU buffers and textures) shared with every
+/// other call, and an identity override draws the part exactly as a plain placement does.
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedPart<'a> {
+    /// The geometry and material to draw.
+    pub part: &'a ModelPart,
+    /// Model matrix of the part on the stage (identity draws it as authored).
+    pub model: Mat4,
+    /// Per-instance override; [`RenderOverride::default`] is no override.
+    pub over: RenderOverride,
+}
+
+impl<'a> PlacedPart<'a> {
+    /// `part` at `model` with no override.
+    #[must_use]
+    pub fn new(part: &'a ModelPart, model: Mat4) -> Self {
+        Self {
+            part,
+            model,
+            over: RenderOverride::default(),
+        }
+    }
+
+    /// The same placement drawn with `over`.
+    #[must_use]
+    pub fn with_override(mut self, over: RenderOverride) -> Self {
+        self.over = over;
+        self
+    }
+}
+
+/// Borrows the stage renderer for one render, clears per-call overrides, and, when `active`, puts its lights/views,
+/// image-light view and gizmos back to the lit defaults on drop (also when the render unwinds).
+struct DebugViewReset<'r> {
+    renderer: &'r mut regia_render::FrameRenderer,
+    active: bool,
+}
+
+impl Drop for DebugViewReset<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_render_overrides(std::iter::empty());
+        if self.active {
+            self.renderer
+                .set_lights_views(&regia_render::LightsViews::default());
+            self.renderer
+                .set_image_light_view(regia_render::DebugViewMode::Lit);
+            self.renderer.set_gizmos(None);
+        }
+    }
+}
+
+fn shared_stage_renderer() -> &'static std::sync::Mutex<regia_render::DeviceFrameRenderer> {
     use std::sync::{Mutex, OnceLock};
     static RENDERER: OnceLock<Mutex<regia_render::DeviceFrameRenderer>> = OnceLock::new();
-    let camera = OrbitCamera::framing(bounds, yaw, pitch);
+    RENDERER.get_or_init(|| Mutex::new(regia_render::DeviceFrameRenderer::new()))
+}
+
+/// [`render_placed_parts_scene`] with a [`RenderOverride`] per part, on the process-wide stage
+/// renderer for `device`.
+///
+/// Part `i` is drawn as object [`placed_part_object_key`]`(i)`. Every call installs this call's
+/// overrides for the draw and clears the renderer's override table before returning, so nothing
+/// set here outlives it and the next model drawn through the stage starts clean. Geometry and
+/// material uploads stay resident across calls: moving or tinting a part uploads nothing.
+#[must_use]
+pub fn render_placed_part_overrides(
+    device: &RenderDevice,
+    parts: &[PlacedPart<'_>],
+    bounds: (Vec3, Vec3),
+    yaw: f32,
+    pitch: f32,
+    size: [u32; 2],
+    scene: &crate::preview_scene::PreviewContext,
+) -> Option<egui::ColorImage> {
+    render_placed_part_overrides_debug(
+        device,
+        parts,
+        bounds,
+        yaw,
+        pitch,
+        size,
+        scene,
+        regia_render::DebugViewMode::Lit,
+    )
+}
+
+/// [`render_placed_part_overrides`] in a [`regia_render::DebugViewMode`] on the process-wide stage
+/// renderer for `device`.
+///
+/// [`regia_render::DebugViewMode::Lit`] draws byte-identically to [`render_placed_part_overrides`].
+/// Every non-lit debug mode resets the renderer's lights/views and gizmo state immediately after
+/// rendering so debug mode never leaks to a later call on the shared stage.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // the stage's whole input, matching sibling entry points
+pub fn render_placed_part_overrides_debug(
+    device: &RenderDevice,
+    parts: &[PlacedPart<'_>],
+    bounds: (Vec3, Vec3),
+    yaw: f32,
+    pitch: f32,
+    size: [u32; 2],
+    scene: &crate::preview_scene::PreviewContext,
+    debug_view: regia_render::DebugViewMode,
+) -> Option<egui::ColorImage> {
+    with_shared_stage_renderer(device, |renderer| {
+        render_placed_part_overrides_debug_with(
+            renderer, device, parts, bounds, yaw, pitch, size, scene, debug_view,
+        )
+    })
+}
+
+fn with_shared_stage_renderer<T>(
+    device: &RenderDevice,
+    draw: impl FnOnce(&mut regia_render::FrameRenderer) -> T,
+) -> T {
+    let mut renderer = shared_stage_renderer()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    draw(renderer.get(device))
+}
+
+struct StageView<'a> {
+    bounds: (Vec3, Vec3),
+    yaw: f32,
+    pitch: f32,
+    size: [u32; 2],
+    scene: &'a crate::preview_scene::PreviewContext,
+    debug_view: regia_render::DebugViewMode,
+}
+
+/// [`render_placed_part_overrides`] on a caller-owned `renderer`, for a host that keeps its own
+/// stage (and its resource counters). Clears the renderer's override table before returning.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // the stage's whole input, as the sibling entry points take it
+pub fn render_placed_part_overrides_with(
+    renderer: &mut regia_render::FrameRenderer,
+    device: &RenderDevice,
+    parts: &[PlacedPart<'_>],
+    bounds: (Vec3, Vec3),
+    yaw: f32,
+    pitch: f32,
+    size: [u32; 2],
+    scene: &crate::preview_scene::PreviewContext,
+) -> Option<egui::ColorImage> {
+    render_placed_part_overrides_debug_with(
+        renderer,
+        device,
+        parts,
+        bounds,
+        yaw,
+        pitch,
+        size,
+        scene,
+        regia_render::DebugViewMode::Lit,
+    )
+}
+
+/// [`render_placed_part_overrides_debug`] on a caller-owned `renderer`.
+///
+/// Reuses [`regia_render::debug_surface_meshes`], [`regia_render::debug_shading::debug_shading_meshes`],
+/// [`regia_render::wireframe_frame`], and [`regia_render::LightsViews`] so the off-screen model
+/// stage shares the exact same debug view implementation as world rendering.
+///
+/// [`regia_render::DebugViewMode::Lit`] leaves the renderer's lights/views, image-light view and
+/// gizmos as the caller set them, like [`render_placed_part_overrides_with`]. A non-lit mode
+/// replaces them for the render and then resets them to the lit defaults (`LightsViews::default()`,
+/// a lit image-light view, no gizmos), also when the render unwinds; a caller that keeps its own
+/// views or gizmos on `renderer` sets them again after a non-lit call. A debug twin (UV checker,
+/// texel density, material id) stays resident across calls while its source mesh lives.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // the stage's whole input, matching sibling entry points
+pub fn render_placed_part_overrides_debug_with(
+    renderer: &mut regia_render::FrameRenderer,
+    device: &RenderDevice,
+    parts: &[PlacedPart<'_>],
+    bounds: (Vec3, Vec3),
+    yaw: f32,
+    pitch: f32,
+    size: [u32; 2],
+    scene: &crate::preview_scene::PreviewContext,
+    debug_view: regia_render::DebugViewMode,
+) -> Option<egui::ColorImage> {
+    let view = StageView {
+        bounds,
+        yaw,
+        pitch,
+        size,
+        scene,
+        debug_view,
+    };
+    render_placed_parts_core(renderer, device, parts.iter().copied(), &view)
+}
+
+fn render_placed_parts_core<'a, I>(
+    renderer: &mut regia_render::FrameRenderer,
+    device: &RenderDevice,
+    parts: I,
+    view: &StageView<'_>,
+) -> Option<egui::ColorImage>
+where
+    I: ExactSizeIterator<Item = PlacedPart<'a>> + Clone,
+{
+    use crate::preview_scene::{Backdrop, PreviewFloor, SunBase};
+    if !is_stage_debug_view_supported(view.debug_view) {
+        return None;
+    }
+    let part_count = parts.len();
+    let _span = tracing::debug_span!(
+        target: "regia_editor",
+        "render_placed_part_overrides",
+        parts = part_count,
+        width = view.size[0],
+        height = view.size[1],
+        debug_lit = view.debug_view == regia_render::DebugViewMode::Lit,
+    )
+    .entered();
+    let camera = OrbitCamera::framing(view.bounds, view.yaw, view.pitch);
     let (eye, center) = (camera.eye, camera.target);
     let distance = (eye - center).length();
-    let radius = ((bounds.1 - bounds.0).length() * 0.5).max(0.05);
+    let radius = ((view.bounds.1 - view.bounds.0).length() * 0.5).max(0.05);
     let sky_mat = crate::render::sky_material();
     let sky = crate::render::sky_sphere();
-    let rig = scene.rig(
+    let rig = view.scene.rig(
         SunBase {
             direction: [-0.45, -0.75, -0.5],
             color: [1.0, 0.97, 0.92],
@@ -273,7 +634,59 @@ pub fn render_placed_parts_scene(
         Backdrop::Sky => [0.0; 3],
     });
     let floor_materials = PreviewFloor::default();
-    let mut meshes = Vec::new();
+    let debug_view = view.debug_view;
+    let turn = view.scene.spin.model(&view.scene.settings, center);
+    let debug_parts: Vec<PlacedPart<'a>> = if debug_view == regia_render::DebugViewMode::Lit {
+        Vec::new()
+    } else {
+        parts.clone().collect()
+    };
+
+    // Non-lit modes reuse regia_render's surface/shading debug passes over the model's parts only;
+    // Lit avoids building any temporary ExtractedMesh list.
+    let debug_extracted: Vec<regia_render::ExtractedMesh> = if debug_view == regia_render::DebugViewMode::Lit
+    {
+        Vec::new()
+    } else {
+        let mut extracted: Vec<regia_render::ExtractedMesh> = debug_parts
+            .iter()
+            .enumerate()
+            .map(|(index, placed)| regia_render::ExtractedMesh {
+                entity: regia_ecs::ecs::entity::Entity::from_bits(placed_part_object_key(index)),
+                mesh: Arc::clone(&placed.part.mesh),
+                material: Arc::clone(&placed.part.material),
+                layer: 0,
+                model: (turn * placed.model).to_cols_array_2d(),
+                joints: Vec::new(),
+                decal_layer: 0,
+                uv1: None,
+                shadow: regia_render::ShadowCast::All,
+                draw_indices: None,
+                lod_key: 0,
+                object_key_xor: 0,
+                gi_proxy: false,
+                lod_dither: 0.0,
+                is_static: false,
+            })
+            .collect();
+        let label = |entity: regia_ecs::ecs::entity::Entity| {
+            entity
+                .to_bits()
+                .checked_sub(PLACED_PART_OBJECT_KEY_BASE)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|index| debug_parts.get(index))
+                .map(|placed| placed.part.material_name.clone())
+        };
+        if let Some(surface) = regia_render::debug_surface_meshes(&extracted, debug_view, &label) {
+            extracted = surface.meshes;
+        }
+        if let Some(shaded) = regia_render::debug_shading::debug_shading_meshes(&extracted, debug_view) {
+            extracted = shaded;
+        }
+        extracted
+    };
+
+    let mut meshes = Vec::with_capacity(part_count + 3);
     crate::preview_scene::push_backdrop(
         &mut meshes,
         rig.backdrop,
@@ -282,41 +695,72 @@ pub fn render_placed_parts_scene(
         eye,
         distance * 20.0,
     );
-    if scene.settings.floor {
-        let (y, half) = crate::preview_scene::floor_placement(bounds.0.y, radius);
+    if view.scene.settings.floor {
+        let (y, half) = crate::preview_scene::floor_placement(view.bounds.0.y, radius);
         // The floor is centered under the bounds, not the origin.
         let before = meshes.len();
         crate::preview_scene::push_floor(&mut meshes, &floor_materials, y, half);
         let slide = Mat4::from_translation(Vec3::new(
-            (bounds.0.x + bounds.1.x) * 0.5,
+            (view.bounds.0.x + view.bounds.1.x) * 0.5,
             0.0,
-            (bounds.0.z + bounds.1.z) * 0.5,
+            (view.bounds.0.z + view.bounds.1.z) * 0.5,
         ));
         for mesh in &mut meshes[before..] {
             mesh.model = (slide * Mat4::from_cols_array_2d(&mesh.model)).to_cols_array_2d();
         }
     }
-    let turn = scene.spin.model(&scene.settings, center);
-    for (index, (part, model)) in parts.iter().enumerate() {
-        meshes.push(FrameMesh {
-            is_static: false,
-            mesh_key: Arc::as_ptr(&part.mesh) as u64,
-            material_key: Arc::as_ptr(&part.material) as u64,
-            object_key: 0x00ed_17b0 + index as u64,
-            vertices: &part.mesh.vertices,
-            indices: &part.mesh.indices,
-            material: &part.material,
-            model: (turn * *model).to_cols_array_2d(),
-            joints: &[],
-            receiver_layer: 0,
-            shadow: regia_render::ShadowCast::All,
-            uv1: &[],
-            lod_dither: 0.0,
-        });
+    let overrides = parts.clone();
+    if debug_view == regia_render::DebugViewMode::Lit {
+        for (index, placed) in parts.enumerate() {
+            let part = placed.part;
+            meshes.push(FrameMesh {
+                is_static: false,
+                mesh_key: regia_render::mesh_key(&part.mesh),
+                material_key: regia_render::shading_model::material_key(&part.material),
+                object_key: placed_part_object_key(index),
+                vertices: &part.mesh.vertices,
+                indices: &part.mesh.indices,
+                material: &part.material,
+                model: (turn * placed.model).to_cols_array_2d(),
+                joints: &[],
+                receiver_layer: 0,
+                shadow: regia_render::ShadowCast::All,
+                uv1: &[],
+                lod_dither: 0.0,
+            });
+        }
+    } else {
+        for (index, extracted) in debug_extracted.iter().enumerate() {
+            let indices = extracted
+                .draw_indices
+                .as_deref()
+                .map_or(extracted.mesh.indices.as_slice(), Vec::as_slice);
+            // A debug twin can be purged and its heap address reused by another model's twin of
+            // the same byte size, so its address is not a safe cache key. The registry
+            // generation id is never reused by another `Arc` and stays the same while the twin
+            // cache keeps the twin, so the twin stays resident across calls instead of
+            // re-uploading on every render (key 0 is per-frame ephemeral).
+            let mesh_key = regia_render::mesh_key(&extracted.mesh);
+            meshes.push(FrameMesh {
+                is_static: false,
+                mesh_key,
+                material_key: regia_render::shading_model::material_key(&extracted.material),
+                object_key: placed_part_object_key(index),
+                vertices: &extracted.mesh.vertices,
+                indices,
+                material: &extracted.material,
+                model: extracted.model,
+                joints: &[],
+                receiver_layer: 0,
+                shadow: regia_render::ShadowCast::All,
+                uv1: &[],
+                lod_dither: 0.0,
+            });
+        }
     }
     let mut frame = FrameScene {
-        width: size[0].max(16),
-        height: size[1].max(16),
+        width: view.size[0].max(16),
+        height: view.size[1].max(16),
         eye: eye.to_array(),
         target: center.to_array(),
         fov_y: camera.fov_y,
@@ -335,11 +779,40 @@ pub fn render_placed_parts_scene(
         quality: FrameQuality::EDITOR,
         meshes,
     };
-    let renderer = RENDERER.get_or_init(|| Mutex::new(regia_render::DeviceFrameRenderer::new()));
-    let mut renderer = renderer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let frame_renderer = renderer.get(device);
-    frame.ibl = rig.ibl && crate::preview_scene::apply_environment(frame_renderer, device, &rig.environment);
-    let result = frame_renderer.render_offscreen(device, &frame).ok()?;
+    // Lit leaves the renderer's view and gizmo state as the caller set it. A non-lit mode installs
+    // its view state through a guard that resets it on drop, so the reset also runs when the
+    // render unwinds and the shared stage (whose lock recovers from poisoning) starts clean.
+    let lit = debug_view == regia_render::DebugViewMode::Lit;
+    let guard = DebugViewReset {
+        renderer,
+        active: !lit,
+    };
+    if !lit {
+        let lights_views = regia_render::LightsViews {
+            shading_view: debug_view,
+            ..regia_render::LightsViews::default()
+        };
+        guard.renderer.set_lights_views(&lights_views);
+        guard.renderer.set_image_light_view(debug_view);
+        let gizmos = (debug_view == regia_render::DebugViewMode::Wireframe).then(|| {
+            let view = regia_render::DebugView {
+                mode: debug_view,
+                ..regia_render::DebugView::default()
+            };
+            let empty = Arc::new(regia_render::gizmos::GizmoFrame::default());
+            regia_render::wireframe_frame(&empty, &debug_extracted, &view)
+        });
+        guard.renderer.set_gizmos(gizmos);
+    }
+    guard.renderer.set_render_overrides(
+        overrides
+            .enumerate()
+            .map(|(index, placed)| (placed_part_object_key(index), placed.over)),
+    );
+    frame.ibl = rig.ibl && crate::preview_scene::apply_environment(guard.renderer, device, &rig.environment);
+    let result = guard.renderer.render_offscreen(device, &frame);
+    drop(guard);
+    let result = result.ok()?;
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [result.width as usize, result.height as usize],
         &result.pixels,
@@ -832,6 +1305,13 @@ pub struct AssetViewerState {
     pub anim: AnimViewerState,
     /// The texture viewer's Cut into sprites form (`crate::sprite_cut`, ADR-13237).
     pub sprite_cut: crate::sprite_cut::SpriteCutForm,
+    /// Whether the mesh viewer shows every LOD side by side (view state).
+    pub lod_compare: bool,
+    /// The side-by-side LOD thumbnails of the open mesh and the pixel size they were rendered
+    /// at: rendered once when the comparison opens, dropped on open.
+    pub lod_strip: Option<LodStrip>,
+    /// The texture viewer's size rows, one per enabled platform target (ADR-14937).
+    pub texture_targets: crate::texture_targets::TextureTargetReadout,
 }
 
 impl AssetViewerState {
@@ -853,6 +1333,7 @@ impl AssetViewerState {
         self.lightmap_atlas = None;
         self.helper_toast = None;
         self.texture_view = None;
+        self.lod_strip = None;
         self.anim = AnimViewerState::default();
         match load_asset(root, library, path) {
             Ok(loaded) => self.loaded = loaded,
@@ -891,6 +1372,89 @@ pub fn load_asset(root: Option<&Path>, library: &MeshLibrary, path: &str) -> Res
             sound_extensions().join(" ")
         )),
     }
+}
+
+/// Side length of one LOD thumbnail in the comparison strip, in points.
+const LOD_THUMB_POINTS: f32 = 112.0;
+
+/// The orbit the LOD thumbnails are rendered from (the viewer's opening orbit).
+const LOD_THUMB_ORBIT: (f32, f32) = (0.6, 0.35);
+
+/// The LOD comparison's thumbnails: the pixel size they rendered at and one texture per level
+/// (`None` where a level failed to render).
+pub type LodStrip = (u32, Vec<Option<egui::TextureHandle>>);
+
+/// The mesh viewer's LOD comparison: every level from the same camera, captioned with its
+/// triangle count; selecting one shows that level in the main view. The thumbnails render once
+/// per open mesh and display scale, not per frame; without a device the captions stay
+/// selectable.
+fn lod_compare_strip(
+    ui: &mut egui::Ui,
+    (shown, strip): (&mut usize, &mut Option<LodStrip>),
+    model: &LoadedModel,
+    lods: &[ModelLod],
+    device: Option<&RenderDevice>,
+) {
+    let pixels = (LOD_THUMB_POINTS * ui.ctx().pixels_per_point())
+        .round()
+        .clamp(32.0, 512.0) as u32;
+    if let Some(device) = device
+        && strip.as_ref().is_none_or(|(size, _)| *size != pixels)
+    {
+        let images = render_lod_thumbnails(
+            device,
+            lods,
+            (model.aabb_min, model.aabb_max),
+            LOD_THUMB_ORBIT,
+            [pixels, pixels],
+        );
+        let handles = images
+            .into_iter()
+            .enumerate()
+            .map(|(index, image)| {
+                image.map(|image| {
+                    ui.ctx().load_texture(
+                        format!("asset-viewer-lod-thumb-{index}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+            })
+            .collect();
+        *strip = Some((pixels, handles));
+    }
+    let textures = strip.as_ref().map(|(_, t)| t.as_slice()).unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        for (index, lod) in lods.iter().enumerate() {
+            let caption = tr!(
+                "ed-asset-viewer-lod-thumb",
+                "LOD{ $index } · { $triangles } tris",
+                index = index,
+                triangles = lod.triangles
+            );
+            let button = match textures.get(index).and_then(Option::as_ref) {
+                Some(texture) => egui::Button::image_and_text(
+                    egui::Image::new(texture)
+                        .fit_to_exact_size(egui::vec2(LOD_THUMB_POINTS, LOD_THUMB_POINTS)),
+                    caption,
+                ),
+                None => egui::Button::new(caption),
+            };
+            let response = crate::a11y_audit::name(
+                ui.add(button.selected(*shown == index)),
+                egui::WidgetType::Button,
+                &tr!(
+                    "ed-asset-viewer-lod-thumb-name",
+                    "Show LOD { $index }, { $triangles } triangles",
+                    index = index,
+                    triangles = lod.triangles
+                ),
+            );
+            if response.clicked() {
+                *shown = index;
+            }
+        }
+    });
 }
 
 /// The asset viewer panel.
@@ -952,7 +1516,14 @@ pub fn asset_viewer_panel(
                         ),
                     );
                 }
+                ui.toggle_value(
+                    &mut state.lod_compare,
+                    tr!("ed-asset-viewer-lod-compare", "Compare LODs"),
+                );
             });
+            if state.lod_compare {
+                lod_compare_strip(ui, (&mut state.lod, &mut state.lod_strip), model, lods, device);
+            }
             for part in &model.parts {
                 let m = &part.material;
                 ui.weak(tr!("ed-asset-viewer-material-base-metal-rough", "material { $material_name } · base { $n },{ $n2 },{ $n3 } · metal { $metallic } rough { $roughness }{ $n4 }{ $n5 }{ $n6 }", material_name = part.material_name, n = format!("{:.2}", m.base_color[0]), n2 = format!("{:.2}", m.base_color[1]), n3 = format!("{:.2}", m.base_color[2]), metallic = format!("{:.2}", m.metallic), roughness = format!("{:.2}", m.roughness), n4 = if m.albedo.is_some() { " · albedo" } else { "" }, n5 = if m.normal_map.is_some() { " · normal" } else { "" }, n6 = if m.surface_graph.is_some() {
@@ -1095,6 +1666,7 @@ pub fn asset_viewer_panel(
                 height = base.height,
                 len = chain.len()
             ));
+            crate::texture_targets::readout_ui(ui, state.texture_targets.rows(root, &path, base));
             ui.horizontal(|ui| {
                 let mip_menu = egui::ComboBox::from_id_salt("asset-viewer-mip")
                     .selected_text(tr!("ed-asset-viewer-mip", "mip { $mip }", mip = state.mip))
@@ -3662,6 +4234,41 @@ mod tests {
         }
     }
 
+    /// AST-21: the texture viewer shows one size row per platform target the manifest enables,
+    /// each named for assistive tech (the agent half is
+    /// `view_asset_reports_one_target_row_per_enabled_platform`).
+    #[test]
+    fn the_texture_viewer_shows_one_size_row_per_enabled_target() {
+        let root = crate::texture_targets::test_project("texture-target-rows");
+        let state = std::cell::RefCell::new(AssetViewerState::default());
+        state.borrow_mut().open_request = Some("assets/wall.png".into());
+        let ctx = egui::Context::default();
+        let mut draw = |ui: &mut egui::Ui| {
+            asset_viewer_panel(
+                ui,
+                &mut state.borrow_mut(),
+                Some(&root),
+                &MeshLibrary::default(),
+                None,
+            );
+        };
+        let update = crate::canvas_keys::test_input::frame(&ctx, [900.0, 800.0], vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+        // The rows are static text, so their spoken names are on the AccessKit label nodes.
+        let rows: Vec<String> = crate::a11y_audit::label_names(&update)
+            .into_iter()
+            .filter(|n| n.contains(" in memory, "))
+            .collect();
+        assert_eq!(rows.len(), 2, "one row per enabled target: {rows:?}");
+        assert!(rows.iter().any(|n| n.starts_with("linux: BC")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|n| n.starts_with("android: ASTC") || n.starts_with("android: ETC2")),
+            "{rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Writes a contact sheet of the mesh and texture viewers in the preview scene to the folder
     /// named by `REGIA_PREVIEW_SCENE_PLATES` (a look review, not a check): `cargo test -p
     /// regia_editor --lib mesh_and_texture_scene_plates -- --ignored`.
@@ -3750,6 +4357,246 @@ mod tests {
         eprintln!("wrote {}", path.display());
         std::fs::remove_dir_all(&root).ok();
     }
+
+    /// The mesh viewer's LOD comparison lists every generated level with its triangle count,
+    /// selecting one (by keyboard here) switches the level the viewer shows, and opening another
+    /// asset drops the thumbnails. On a GPU the thumbnails render once and are kept across
+    /// frames, the levels differ, and `editor.view_asset { side_by_side }` returns the strip.
+    #[test]
+    fn ast_20_lod_strip_compares_levels_and_switches_the_shown_lod() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        // Strip joining: left to right, LOD 0 first.
+        let red = egui::ColorImage::new([2, 1], vec![egui::Color32::RED; 2]);
+        let blue = egui::ColorImage::new([2, 1], vec![egui::Color32::BLUE; 2]);
+        let joined = lod_strip_image(&[red, blue]).expect("joined");
+        assert_eq!(joined.size, [4, 1]);
+        assert_eq!(joined.pixels[1], egui::Color32::RED);
+        assert_eq!(joined.pixels[2], egui::Color32::BLUE);
+        assert!(lod_strip_image(&[]).is_none());
+
+        let state = std::cell::RefCell::new(AssetViewerState::default());
+        state
+            .borrow_mut()
+            .open(None, &MeshLibrary::default(), "builtin:sphere");
+        let lods = match &state.borrow().loaded {
+            Loaded::Mesh { lods, .. } => lods.iter().map(|l| l.triangles).collect::<Vec<_>>(),
+            _ => panic!("sphere is a mesh"),
+        };
+        assert!(lods.len() >= 3, "{lods:?}");
+        let ctx = egui::Context::default();
+        let size = [1000.0, 900.0];
+        let mut draw = |ui: &mut egui::Ui| {
+            asset_viewer_panel(ui, &mut state.borrow_mut(), None, &MeshLibrary::default(), None);
+        };
+        let closed = frame(&ctx, size, vec![], &mut draw);
+        let names = |update: &egui::accesskit::TreeUpdate| -> Vec<String> {
+            crate::a11y_audit::widget_names(update)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect()
+        };
+        assert!(
+            !names(&closed).iter().any(|n| n.starts_with("Show LOD")),
+            "closed by default"
+        );
+        state.borrow_mut().lod_compare = true;
+        let open = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&open), Vec::<String>::new());
+        for (index, triangles) in lods.iter().enumerate() {
+            let wanted = format!("Show LOD {index}, {triangles} triangles");
+            assert!(names(&open).contains(&wanted), "no {wanted}: {:?}", names(&open));
+        }
+        let target = format!("Show LOD 2, {} triangles", lods[2]);
+        tab_to(&ctx, size, &target, false, 40, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(state.borrow().lod, 2, "the selected level is shown");
+
+        let _gpu = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = match crate::render::headless_device() {
+            Ok(d) => d,
+            Err(err) => {
+                eprintln!(
+                    "skip the GPU half of ast_20_lod_strip_compares_levels_and_switches_the_shown_lod: {err}"
+                );
+                return;
+            }
+        };
+        let (model, model_lods) = match load_asset(None, &MeshLibrary::default(), "builtin:sphere") {
+            Ok(Loaded::Mesh { model, lods }) => (model, lods),
+            _ => panic!("sphere loads"),
+        };
+        let thumbs = render_lod_thumbnails(
+            &device,
+            &model_lods,
+            (model.aabb_min, model.aabb_max),
+            LOD_THUMB_ORBIT,
+            [64, 64],
+        );
+        assert_eq!(thumbs.len(), model_lods.len());
+        let first = thumbs[0].as_ref().expect("LOD 0 renders");
+        let last = thumbs[thumbs.len() - 1].as_ref().expect("last LOD renders");
+        assert_ne!(first.pixels, last.pixels, "fewer triangles draw differently");
+        let mut gpu_draw = |ui: &mut egui::Ui| {
+            asset_viewer_panel(
+                ui,
+                &mut state.borrow_mut(),
+                None,
+                &MeshLibrary::default(),
+                Some(&device),
+            );
+        };
+        frame(&ctx, size, vec![], &mut gpu_draw);
+        let ids = |state: &AssetViewerState| -> Vec<Option<egui::TextureId>> {
+            state
+                .lod_strip
+                .as_ref()
+                .map(|(_, t)| {
+                    t.iter()
+                        .map(|h| h.as_ref().map(egui::TextureHandle::id))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let rendered = ids(&state.borrow());
+        assert_eq!(rendered.len(), lods.len());
+        assert!(
+            rendered.iter().all(Option::is_some),
+            "every level has a thumbnail"
+        );
+        for _ in 0..3 {
+            frame(&ctx, size, vec![], &mut gpu_draw);
+        }
+        assert_eq!(ids(&state.borrow()), rendered, "rendered once, then kept");
+        state
+            .borrow_mut()
+            .open(None, &MeshLibrary::default(), "builtin:cube");
+        assert!(state.borrow().lod_strip.is_none(), "opening drops the thumbnails");
+
+        // The agent surface: the same strip through the dispatcher on a project-relative mesh.
+        let sphere_glb = {
+            let mesh = &model.parts[0].mesh;
+            let mut bin = Vec::new();
+            let mut views = Vec::new();
+            let mut push = |bytes: Vec<u8>, bin: &mut Vec<u8>| {
+                let offset = bin.len();
+                bin.extend_from_slice(&bytes);
+                while !bin.len().is_multiple_of(4) {
+                    bin.push(0);
+                }
+                views.push(json!({ "buffer": 0, "byteOffset": offset, "byteLength": bytes.len() }));
+                views.len() - 1
+            };
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            let mut pos_bytes = Vec::with_capacity(mesh.vertices.len() * 12);
+            let mut norm_bytes = Vec::with_capacity(mesh.vertices.len() * 12);
+            for v in &mesh.vertices {
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(v.position[axis]);
+                    hi[axis] = hi[axis].max(v.position[axis]);
+                    pos_bytes.extend_from_slice(&v.position[axis].to_le_bytes());
+                    norm_bytes.extend_from_slice(&v.normal[axis].to_le_bytes());
+                }
+            }
+            let idx_bytes: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let p_view = push(pos_bytes, &mut bin);
+            let n_view = push(norm_bytes, &mut bin);
+            let i_view = push(idx_bytes, &mut bin);
+            let doc = json!({
+                "asset": { "version": "2.0" },
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "name": "sphere", "mesh": 0 }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2 }] }],
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": views,
+                "accessors": [
+                    { "bufferView": p_view, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3", "min": lo, "max": hi },
+                    { "bufferView": n_view, "componentType": 5126, "count": mesh.vertices.len(), "type": "VEC3" },
+                    { "bufferView": i_view, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" },
+                ],
+            });
+            let mut text = serde_json::to_vec(&doc).expect("json");
+            while !text.len().is_multiple_of(4) {
+                text.push(b' ');
+            }
+            let mut glb = Vec::new();
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&((12 + 8 + text.len() + 8 + bin.len()) as u32).to_le_bytes());
+            glb.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            glb.extend_from_slice(b"JSON");
+            glb.extend_from_slice(&text);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(b"BIN\0");
+            glb.extend_from_slice(&bin);
+            glb
+        };
+        let root = overlay_project("ast-20-lod-strip", "sphere.glb", &sphere_glb);
+        let sphere_lods = match load_asset(Some(&root), &MeshLibrary::default(), "assets/sphere.glb") {
+            Ok(Loaded::Mesh { lods, .. }) => lods,
+            _ => panic!("sphere.glb loads"),
+        };
+        assert!(sphere_lods.len() >= 2, "sphere.glb generates multiple LODs");
+        let mut app = crate::engine::app::App::new();
+        app.add_plugins(crate::engine::app::MinimalPlugins);
+        app.insert_resource(regia_agent::AgentSettings {
+            project_dir: Some(root.clone()),
+        });
+        app.add_plugins(regia_agent::AgentPlugin);
+        crate::agent_ext::install(app.world_mut());
+        app.world_mut().insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        app.world_mut().insert_resource(device.clone());
+        app.finish_plugins();
+        let (sender, inbox) = crossbeam_channel::unbounded();
+        app.insert_resource(regia_agent::AgentInbox(inbox));
+        let mut call = |params: serde_json::Value| {
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            sender
+                .send(regia_agent::server::Inbound {
+                    request: regia_agent::protocol::Request {
+                        jsonrpc: "2.0".into(),
+                        id: Some(json!(1)),
+                        method: "editor.view_asset".into(),
+                        params,
+                    },
+                    reply,
+                })
+                .expect("agent inbox");
+            app.update();
+            answer.try_recv().expect("dispatch answers in one frame")
+        };
+        let strip = call(json!({
+            "path": "assets/sphere.glb",
+            "width": 64 * sphere_lods.len(),
+            "height": 64,
+            "side_by_side": true
+        }));
+        assert!(strip.error.is_none(), "{:?}", strip.error);
+        let strip = strip.result.expect("result");
+        assert_eq!(strip["width"], json!(64 * sphere_lods.len()), "{strip}");
+        assert_eq!(strip["height"], json!(64));
+        assert_eq!(
+            strip["info"]["lods"].as_array().map(Vec::len),
+            Some(sphere_lods.len())
+        );
+        let refused = call(json!({
+            "path": "assets/sphere.glb",
+            "side_by_side": true,
+            "overlay": "normals"
+        }));
+        assert!(refused.error.is_some(), "overlays are refused side by side");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3789,7 +4636,7 @@ impl AnimPreview {
 /// extension and previews its clips too ([`load_anim_preview`]).
 #[must_use]
 pub fn is_animation_path(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".bvh")
+    crate::asset_search::ends_with_ignore_case(path, ".bvh")
 }
 
 /// Loads the skeleton and clips of a `.bvh` or a skinned glTF.

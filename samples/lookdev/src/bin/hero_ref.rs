@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! `hero_ref`: a DO27 hero asset in a reference studio (sun, sky, 0.18 grey ground, camera),
-//! written as linear EXR and a Standard-view PNG for comparison with DO27's Cycles references
+//! `hero_ref`: a partner game hero asset in a reference studio (sun, sky, 0.18 grey ground, camera),
+//! written as linear EXR and a Standard-view PNG for comparison with a partner game's Cycles references
 //! (see [`lookdev::hero_ref`]).
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> hero_ref --out <dir> --asset <name>
+//! REGIA_PARTNER_CONTENT=<partner-content> hero_ref --out <dir> --asset <name>
 //!     [--sun <elevation°>,<azimuth°>,<lux>] [--sky flat:<lux>|atmosphere] [--ground 0.18]
 //!     [--cam <ex>,<ey>,<ez>:<tx>,<ty>,<tz>:<vertical fov°>] [--size 1920x1080] [--frames 14]
 //!     [--tex 4096]
@@ -14,13 +14,13 @@
 //! ground at linear 0.5) and `<dir>/<asset>.json` (the setup and the ground luminance).
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> hero_ref --out <dir> --ref <asset>_ref.json
+//! REGIA_PARTNER_CONTENT=<partner-content> hero_ref --out <dir> --ref <asset>_ref.json
 //!     [--units 930] [--emissive ref|cycles|engine|<factor>] [--ids] [--frames 32] [--tex 4096]
 //!     [--cams front34,side] [--as-authored] [--focal <mm>] [--pt <spp>] [--ev <EV100>]
 //!     [--cam <name>:<ex>,<ey>,<ez>:<tx>,<ty>,<tz>:<fov°>]...
 //! ```
 //!
-//! `--ref` reproduces one of DO27's Cycles hero references from its setup JSON (see
+//! `--ref` reproduces one of a partner game's Cycles hero references from its setup JSON (see
 //! [`lookdev::hero_ref::CyclesRef`]): the glTF files it lists (found by name under the content
 //! drop, unmirrored, stood in the studio as the references stand it: horizontal bounds centre
 //! at the origin, lowest point on the ground), its sun, flat world, ground, resolution and every
@@ -81,8 +81,8 @@ fn floats(text: &str, sep: char) -> Result<Vec<f32>, LookdevError> {
 }
 
 fn run(args: &[String]) -> Result<(), LookdevError> {
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let out = PathBuf::from(
         value(args, "--out").ok_or_else(|| LookdevError::Config("--out <dir> is required".into()))?,
     );
@@ -367,7 +367,7 @@ fn run_ref(
         }
         // One renderer per camera, dropped before the auxiliary passes (each of which has its
         // own), so a camera peaks at one renderer's VRAM: two renderers' texture sets plus the
-        // tracer's scene on a 16 GB card wedged the driver (Xid 62) on DO27's heavier heroes.
+        // tracer's scene on a 16 GB card wedged the driver (Xid 62) on a partner game's heavier heroes.
         let mut renderer = regia_render::FrameRenderer::new();
         let frame = render_studio(&device, &mut renderer, &model, &setup)?;
         let (w, h) = (frame.hdr.width, frame.hdr.height);

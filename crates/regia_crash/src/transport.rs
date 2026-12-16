@@ -3,8 +3,9 @@
 //!
 //! `http://` endpoints use a dependency-free `std::net::TcpStream` transport (suitable for local
 //! dev servers and the offline tests). `https://` endpoints need the crate's `tls` feature, which
-//! brings in `ureq` + `rustls` (`ring` provider — no native-tls/openssl); without that feature an
-//! `https://` URL is refused with [`TransportError::TlsUnavailable`], so the reporter never silently
+//! brings in `ureq` + `rustls` (`ring` provider — no native-tls/openssl) on every target except
+//! wasm32 (no sockets there, and `ring` does not build for wasm32-unknown-unknown); without that
+//! feature, or on wasm32, an `https://` URL is refused with [`TransportError::TlsUnavailable`], so the reporter never silently
 //! downgrades to plaintext. Production crash-report endpoints must be `https://` (specs/21 § 5,
 //! docs/03 § 7).
 
@@ -15,8 +16,9 @@ use std::time::{Duration, Instant};
 /// Transport failures.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    /// The endpoint is `https://` but no TLS backend is compiled in (the `tls` feature is off).
-    #[error("https:// uploads need the `tls` feature (ureq + rustls): {url}")]
+    /// The endpoint is `https://` but no TLS backend is compiled in (the `tls` feature is off, or the
+    /// target is wasm32, which has no sockets for the ureq client).
+    #[error("https:// uploads need the `tls` feature (ureq + rustls) on a non-wasm32 target: {url}")]
     TlsUnavailable {
         /// The rejected URL.
         url: String,
@@ -106,7 +108,7 @@ impl Default for TransportTimeouts {
 
 /// The longest timeout handed to ureq (one year): it adds timeouts to `Instant::now()`
 /// unchecked, so `Duration::MAX` (no limit) would panic there (audit-concurrency-1103 crash L1).
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// How many write timeouts the whole request (headers + body) may take. The per-call socket write
@@ -399,7 +401,7 @@ fn post_inner(
     reject_userinfo(url)?;
     match scheme_of(url)? {
         Scheme::Https => {
-            #[cfg(feature = "tls")]
+            #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
             {
                 if timeouts == TransportTimeouts::default() {
                     post_https(
@@ -423,7 +425,7 @@ fn post_inner(
                     )
                 }
             }
-            #[cfg(not(feature = "tls"))]
+            #[cfg(any(not(feature = "tls"), target_arch = "wasm32"))]
             {
                 let _ = user_agent;
                 Err(TransportError::TlsUnavailable { url: url.to_owned() })
@@ -435,7 +437,7 @@ fn post_inner(
 
 /// Like [`post`] but through a caller-supplied [`ureq::Agent`], so a test can trust only a
 /// self-signed certificate. Only available with the `tls` feature.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub fn post_with_agent(
     agent: &ureq::Agent,
     url: &str,
@@ -449,7 +451,7 @@ pub fn post_with_agent(
     post_https(agent, url, body, content_type, name, None, timeouts)
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 fn default_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| build_agent(TransportTimeouts::default()))
@@ -459,7 +461,7 @@ fn default_agent() -> &'static ureq::Agent {
 /// body-less GET, so following one could report success for a request that carried no report.
 /// Hosts that pass their own agent to [`post_with_agent`] should build it here: ureq has no
 /// per-request redirect override, so a caller's agent keeps its own redirect policy.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub fn build_agent(timeouts: TransportTimeouts) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .tls_connector(crate::tls_guard::default_connector())
@@ -475,7 +477,7 @@ pub fn build_agent(timeouts: TransportTimeouts) -> ureq::Agent {
 
 /// `https://` (or any scheme) through ureq + rustls. Returns the status code, mapping ureq's
 /// status-carrying error back to a plain status so the reporter's retry/2xx logic is transport-agnostic.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 fn post_https(
     agent: &ureq::Agent,
     url: &str,
@@ -1143,7 +1145,7 @@ mod tests {
         assert!(matches!(result, Err(TransportError::Io { .. })), "{result:?}");
     }
 
-    #[cfg(not(feature = "tls"))]
+    #[cfg(any(not(feature = "tls"), target_arch = "wasm32"))]
     #[test]
     fn https_is_refused_without_the_tls_feature() {
         let result = post(

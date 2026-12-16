@@ -99,13 +99,20 @@ to the frame thread. The headless demo (`--headless`, the agent tests) builds th
 
 Medium, High and Ultra run the physical atmosphere: the time of day moves the sun through a drawn sky, and the
 weather draws clouds. Low, Deck and the phone tiers draw a fixed sky, so there the time of day moves the sun's light
-and shadows (it fades at the horizon, warms when low, and is gone at night) and cloud cover dims it. The panel says so
+and shadows (it fades at the horizon, warms when low, and is gone at night). Cloud cover scales its direct
+illuminance by `1 - coverage`, reaching zero under a closed deck while retaining the fixed sky light. The panel says so
 under the picker, and `demo.state`'s `quality.draws_sky` and `quality.sky_note` report it. The demo does not switch
 the atmosphere on for those tiers: a benchmark row has to measure the tier as it ships.
 
 The demo turns on the rain and snow its slider promises (weather effects are otherwise off unless a project's
 `config/weather.ron` turns them on); `render.precipitation` reports what it draws, and `render.set_precipitation`
 can turn it off again.
+
+The demo initializes `CloudSettings.shadow_map`, `fog_coupling` and `overcast_ibl` to true
+(ADR-14420). On physical-atmosphere tiers, surfaces and air receive the sun through the
+spatial cloud transmittance map; sky light follows its separate overcast rule. Generic engine
+defaults remain off. `render.set_clouds` can override these switches after startup; the demo
+does not reset them each frame.
 
 ## The player's range (ADR-5419)
 
@@ -115,11 +122,21 @@ The panel keeps the player where the forest looks right; agent calls keep the wh
   sun at least `PLAYER_MIN_SUN_ELEVATION` = 0 rad high; solar noon in a polar night). Moving the day slider pulls the
   hour into that day's daylight. About half an hour after sunset the ground renders black on every tier (the scene
   has no night lighting), so the slider stops at sunset.
-- **Sky:** cloud cover up to `PLAYER_MAX_COVERAGE` = 0.6 (the `cloudy` preset), and the preset buttons clear, fair and
-  cloudy (`PLAYER_WEATHER_PRESETS`). Under fuller cover the renderer still draws hard sun shadows.
+- **Sky:** cloud cover up to `PLAYER_MAX_COVERAGE` = 1.0, including a fully obscuring deck,
+  and the dry preset buttons clear, fair and cloudy (`PLAYER_WEATHER_PRESETS`).
 
 `demo.set_time_of_day { "hour": 23 }` and `demo.set_weather { "preset": "overcast" }` still work for an agent; the
 panel's slider then shows the state as it is.
+
+For a deterministic clear/overcast comparison, pause, set noon and a fixed camera, call
+`demo.set_weather` with coverage 0 then 1 and `transition_s: 0`, and use `play.step`.
+Render an offscreen warm-up capture before waiting on the `Weather` and `Clouds` predicate
+snapshots described in [clouds](clouds.md). Record `render.get_weather`, `render.get_clouds`
+and `render.lights` beside each `seeing.screenshot`. `render.lights.sun` is the authored
+light: physical-atmosphere tiers replace it when drawing, so it alone cannot prove cloud
+attenuation. `samples/showcase/tests/overcast_agent.rs` exercises both Low and High through
+the actual dispatcher; `regia_test_utils --test cloud_shadow` measures raw transmittance
+and linear-HDR object-shadow contrast independently of sky brightness.
 
 ## The frame-rate overlay
 

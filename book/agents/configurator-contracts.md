@@ -12,7 +12,7 @@ The capability marker `configurator_contracts_v1` in `agent.hello` says this bui
 
 ```json
 {"method": "configurator.contract_check",
- "params": {"document": {"schema": "jewelry.build/1", "build_hash": "...", "...": "..."}, "interface": "build"}}
+ "params": {"document": {"schema": "jewelry.build/2", "build_hash": "...", "...": "..."}, "interface": "build"}}
 ```
 
 `configurator.contract_check` validates one document against its JSON Schema 2020-12 and then runs the
@@ -32,14 +32,14 @@ wrong) or `F0003` (it names something absent), `reason` is a stable `contract_*`
 pointer into the document:
 
 ```json
-{"method":"configurator.contract_check","params":{"document":{"schema":"jewelry.build/1", "...":"..."},"interface":"build"}}
--> {"ok": false, "interface": "build", "schema_id": "jewelry.build/1",
+{"method":"configurator.contract_check","params":{"document":{"schema":"jewelry.build/2", "...":"..."},"interface":"build"}}
+-> {"ok": false, "interface": "build", "schema_id": "jewelry.build/2",
  "errors": [{"code": "F0002", "reason": "contract_unknown_field", "path": "/cost",
              "message": "`cost` is not a known field"}]}
 ```
 
 `interface` (optional) refuses any other interface: give a wire name (`build`), a schema id
-(`jewelry.build/1`) or a registry name (`jewelry-build`). The two interfaces the kit builder owns (`option_graph`,
+(`jewelry.build/2`; a `jewelry.build/1` id still selects this interface) or a registry name (`jewelry-build`). The two interfaces the kit builder owns (`option_graph`,
 `piece_recipe`) have no shipped schema: pass the owner's published `schema.json` content as `schema`, or the answer is `contract_no_schema`. `schema` also overrides
 the shipped schema of a Regia interface (to test a draft).
 
@@ -130,3 +130,13 @@ The contract tests in `crates/regia_configurator/tests/exchange.rs` validate eve
 `schema.json` its owner published under `$JEWELRY_OUT/exchange/`, and the real artifacts under `$JEWELRY_OUT`;
 `REGIA_JW_CONTRACT_REQUIRED=1` turns every missing input into a failure (ADR-278). See the contracts page for the
 exact layout.
+
+
+Build compatibility (ADR-14416): `configurator.contract_check` accepts majors 1 and 2. Without
+an explicit `schema`, a v1 build is checked against the current schema after migration in
+memory; the request document stays unchanged. With a published schema override, the original
+document is checked against that schema and its migrated value receives the consistency
+checks. A major-2 build must use `storefront_lines` or `manual_line`, including builds checked
+without the optional validator. Invalid cart modes use `contract_inconsistent_resolution`
+(`F0002`, `/resolution/cart_mode`) when the validator is absent; with the validator, its enum
+check reports `contract_bad_value`. No agent method or reason code is added.

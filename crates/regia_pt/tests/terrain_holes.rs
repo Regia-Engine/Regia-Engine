@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 ask 4: the path tracer and the GI bake see terrain holes (ADR-247). A NaN height is a
+//! partner ask 4: the path tracer and the GI bake see terrain holes (ADR-247). A NaN height is a
 //! cut sample (`PtHeightfield::cut_holes`): camera rays pass through the mouth, a probe in the
 //! mouth below the rim is a valid probe (not under the terrain), and a baked terrain-layer
 //! column over the mouth starts at the rim, not at 0 m or NaN. Runs on lavapipe.

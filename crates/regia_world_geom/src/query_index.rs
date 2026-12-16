@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/tunnels.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1008-1033, mark: as-is arithmetic (Stage B).
-// Edits: unnormalized plane on the candidate; the unit normal is built only for a returned hit.
-// Canonical directed edges replace inclusive barycentrics.
 //! Load-time query acceleration and canonical edge ownership (ADR-8246).
 
 use crate::GeomSettings;

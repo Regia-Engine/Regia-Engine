@@ -2,7 +2,7 @@
 //! The stress scene's geometry as a cooked Regia Engine project (`vis_stress` bin).
 //!
 //! The scene's meshes go through the engine's own pipeline: the procedural rock variants are
-//! written as glTF, DO27's hero buildings are copied without their images (geometry only; the
+//! written as glTF, a partner game's hero buildings are copied without their images (geometry only; the
 //! frame still textures them from the drop), every source gets `.meta` settings
 //! `(meshlets: true)`, and `regia cook` (a subprocess: the sample links no importer code,
 //! `docs/06` § 7) writes the cooked meshes, the `.fmlt` meshlet sub-assets and the pak. The tool

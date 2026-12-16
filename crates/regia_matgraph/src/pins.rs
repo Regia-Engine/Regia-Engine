@@ -61,6 +61,9 @@ impl Node {
         "Call",
         "Input",
         "Code",
+        "SharedParam",
+        "NamedRerouteDecl",
+        "NamedRerouteUse",
     ];
 
     /// A new node of `kind` with every input unwired (`""`, optional inputs `None`), empty
@@ -186,6 +189,16 @@ impl Node {
                 outputs: Vec::new(),
                 code: "return a;".into(),
             },
+            "SharedParam" => Node::SharedParam {
+                set: e(),
+                name: e(),
+                ty: crate::format::ValueType::Float,
+            },
+            "NamedRerouteDecl" => Node::NamedRerouteDecl {
+                name: e(),
+                input: e(),
+            },
+            "NamedRerouteUse" => Node::NamedRerouteUse(e()),
             _ => return None,
         })
     }
@@ -210,6 +223,8 @@ impl Node {
             | Self::Time
             | Self::Wind
             | Self::Param(_)
+            | Self::SharedParam { .. }
+            | Self::NamedRerouteUse(_)
             | Self::Input(_)
             | Self::Float(_)
             | Self::Vec2(_)
@@ -242,7 +257,9 @@ impl Node {
             | Self::Cos(x)
             | Self::Frac(x)
             | Self::UnpackNormal(x) => vec![s("x", x)],
-            Self::Swizzle { input, .. } | Self::Noise { input, .. } => vec![s("input", input)],
+            Self::Swizzle { input, .. }
+            | Self::Noise { input, .. }
+            | Self::NamedRerouteDecl { input, .. } => vec![s("input", input)],
             Self::Fresnel { power } => vec![s("power", power)],
             Self::HeightBlend {
                 a,

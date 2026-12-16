@@ -72,6 +72,9 @@ pub struct ReloadView {
 pub struct StEditor {
     /// The file the tree saves to (`None` for a new tree not saved yet).
     pub path: Option<PathBuf>,
+    /// Format version of the file this tree was opened from. A new tree uses the current version.
+    /// Save promotes this version when the document uses fields introduced in a later format.
+    file_format: u32,
     /// The document.
     pub doc: StateTreeDef,
     /// The document as last opened or saved (`None`: never saved).
@@ -91,6 +94,16 @@ pub struct StEditor {
     pub watch: Option<u64>,
     /// The watched tree's live state while the game plays.
     pub live: Option<LiveView>,
+    /// The watched tree's recent ticks (one flag per state, set while the state is active) for
+    /// stepping back through them, jumping to a state's changes and breaking on a state's entry or
+    /// exit (view state, off the undo stack).
+    pub history: crate::ai_history::TickHistory<bool>,
+    /// The running tree's state names in definition order: the node index of [`Self::history`].
+    pub history_states: Vec<String>,
+    /// One flag per [`Self::history_states`] entry, reused each editor frame.
+    history_flags: Vec<bool>,
+    /// Hash of [`Self::history_states`], the history's layout key.
+    history_layout: u64,
     /// What the last save did to running agents.
     pub reload: Option<ReloadView>,
     /// Saves so far.
@@ -107,6 +120,7 @@ impl Default for StEditor {
     fn default() -> Self {
         Self {
             path: None,
+            file_format: regia_ai::state_tree::STATE_TREE_FORMAT_VERSION,
             doc: StateTreeDef::new(""),
             saved: None,
             revision: 0,
@@ -116,6 +130,10 @@ impl Default for StEditor {
             agents: Vec::new(),
             watch: None,
             live: None,
+            history: crate::ai_history::TickHistory::default(),
+            history_states: Vec::new(),
+            history_flags: Vec::new(),
+            history_layout: 0,
             reload: None,
             saves: 0,
             pending_reload: None,
@@ -151,6 +169,7 @@ impl StEditor {
             self.doc.states.push(regia_ai::state_tree::StateDef::new(root));
         }
         self.path = path;
+        self.file_format = regia_ai::state_tree::STATE_TREE_FORMAT_VERSION;
         self.saved = None;
         self.session = crate::graph_kit::tabs::new_session();
         self.ui.clipboard_selection.clear();
@@ -172,7 +191,10 @@ impl StEditor {
             std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let doc = state_tree_edit::parse_statetree_ron(&text)
             .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+        let file_format = StateTreeDef::declared_format_version(&text)
+            .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
         self.doc = doc;
+        self.file_format = file_format;
         self.saved = Some(self.doc.clone());
         self.path = Some(path.to_path_buf());
         self.session = crate::graph_kit::tabs::new_session();
@@ -288,6 +310,11 @@ impl SaveError {
     }
 }
 
+/// The opened file's version, promoted when a non-default field needs a newer format.
+pub(crate) fn format_to_write(editor: &StEditor) -> u32 {
+    editor.file_format.max(editor.doc.minimum_format_version())
+}
+
 /// Saves the open tree as canonical text to `path` (or where it was opened), atomically. A tree
 /// with validation errors is refused (`invalid_tree`) and nothing is written. While a play session
 /// runs, the next [`pump`] tells it the file changed, so agents whose `StateTreeSource` names it
@@ -325,9 +352,11 @@ pub fn save(world: &mut World, path: Option<&Path>) -> Result<PathBuf, SaveError
             format!("the tree has errors and was not saved (first: {first})"),
         ));
     }
-    let text =
-        state_tree_edit::to_canonical_ron(&editor.doc).map_err(|e| SaveError::new(e.code, e.message))?;
+    let version = format_to_write(&editor);
+    let text = state_tree_edit::to_canonical_ron_version(&editor.doc, version)
+        .map_err(|e| SaveError::new(e.code, e.message))?;
     write_atomic(&path, &text).map_err(|e| SaveError::new("save_failed", e))?;
+    editor.file_format = version;
     editor.path = Some(path.clone());
     editor.saved = Some(editor.doc.clone());
     editor.saves += 1;
@@ -545,13 +574,87 @@ pub fn pump_world(edit: &mut World, play: Option<&mut World>) {
         Some(play) => {
             let _span = tracing::debug_span!(target: "regia_editor", "statetree_editor_pump").entered();
             pump_play(&mut editor, play);
+            if record_history(&mut editor, play).is_some() {
+                edit.get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
+                    .push(crate::pie::PieRequest::Pause);
+            }
         }
         None => {
             editor.agents.clear();
             editor.live = None;
+            editor.history.go_live();
         }
     }
     edit.insert_resource(editor);
+}
+
+/// Records the watched tree's tick into [`StEditor::history`]: one flag per state of the running
+/// tree, set for the states on the active path. Returns the breakpoint that fired, if any.
+fn record_history(editor: &mut StEditor, play: &World) -> Option<crate::ai_history::BreakHit> {
+    use std::hash::{Hash, Hasher};
+    let entity = editor.live.as_ref()?.entity;
+    let tree = play.get::<StateTree>(Entity::try_from_bits(entity)?)?;
+    let states = &tree.def().states;
+    if editor.history_states.len() != states.len()
+        || editor
+            .history_states
+            .iter()
+            .zip(states)
+            .any(|(have, s)| *have != s.name)
+    {
+        editor.history_states = states.iter().map(|s| s.name.clone()).collect();
+        editor.history.retain_breaks_below(states.len());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        editor.history_states.hash(&mut hasher);
+        editor.history_layout = hasher.finish();
+    }
+    let n = editor.history_states.len();
+    if editor.history_flags.len() != n {
+        editor.history_flags.resize(n, false);
+    }
+    {
+        let StEditor {
+            live,
+            history_states,
+            history_flags,
+            ..
+        } = &mut *editor;
+        if let Some(live) = live.as_ref() {
+            for (flag, name) in history_flags.iter_mut().zip(history_states.iter()) {
+                *flag = live.active_path.iter().any(|active| active == name);
+            }
+        }
+    }
+    let ticks = editor.live.as_ref()?.ticks;
+    let layout = editor.history_layout;
+    // Move the reused flag buffer out so the ring can borrow it, then put it back. A repeated
+    // frame of the same tick returns before the ring allocates.
+    let flags = std::mem::take(&mut editor.history_flags);
+    let hit = editor
+        .history
+        .record(entity, layout, ticks, &flags, |active| *active);
+    editor.history_flags = flags;
+    hit
+}
+
+/// The states the node view shows as active: from the pinned history frame while stepping
+/// through history, else the live active path (empty when nothing plays).
+#[must_use]
+pub fn shown_active_states(editor: &StEditor) -> std::collections::BTreeSet<&str> {
+    if let Some(flags) = crate::ai_history::pinned_nodes(&editor.history) {
+        return editor
+            .history_states
+            .iter()
+            .zip(flags)
+            .filter(|(_, on)| **on)
+            .map(|(name, _)| name.as_str())
+            .collect();
+    }
+    editor
+        .live
+        .as_ref()
+        .map(|l| l.active_path.iter().map(String::as_str).collect())
+        .unwrap_or_default()
 }
 
 fn reload_total(play: &World) -> u64 {

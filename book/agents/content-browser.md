@@ -143,12 +143,12 @@ file opens the same way from each and answers the same codes. Each kind opens th
 | `logic_graph` | `.logic.ron` | Logic Graph | `editor.logic_state` → `path` |
 | `camera` | `.camera.ron` | Cameras | `editor.camera_panel_get` → `selected_path` |
 | `smart_object` | `.smartobject.ron` | Smart Object Definition | `editor.smart_object_def_state` → `path` |
-| `audio_patch` | `.audiopatch.ron` | Audio Patch inspector (no dock tab) | `editor.audio_patch_state` → `path` |
+| `audio_patch` | `.audiopatch.ron` | DSP Graph | `editor.audio_patch_state` → `path` |
 | `utility_ai` | `.utility.ron`, `.detutility.ron` | Utility AI | `editor.utility_state` → `path` |
 | `rig_graph` | `.riggraph.ron` | Rig Graph | `riggraph.state` → `path` |
 | `viewer` | meshes (`.gltf`, `.glb`), textures, sounds | Asset Viewer | the panel (no state method) |
 
-An audio patch (`.audiopatch.ron`) opens through `editor.audio_patch_open` in the read-only Audio Patch inspector ([Audio patch panel](audio-patch-panel.md), ADR-10464). The dispatcher kind is `audio_patch`. The row has no dock tab (`panel` is null), so the shell does not bring a tab forward. `editor.audio_patch_state` reports the open path. The inspector does not write the file.
+An audio patch (`.audiopatch.ron`) opens through `editor.audio_patch_open` and focuses the DSP Graph dock ([Audio patch panel](audio-patch-panel.md), ADR-10464, ADR-15103). The dispatcher kind is `audio_patch`. `editor.open_asset` answers `panel` `"DSP Graph"`. `editor.audio_patch_state` reports the open path. Opening does not rewrite the file. Edits go through `editor.audio_patch_edit`. When the stored version is older and the body can be edited, the dock shows Upgrade patch; activating it is `editor.audio_patch_edit` with `upgrade` true.
 
 `editor.open_asset` (mutating, `Permission::EditScene`). Params:
 
@@ -308,11 +308,30 @@ reports and writes nothing. `editor.content_favorites_get` (read-only, no params
 
 ### `editor.collection_list`, `editor.collection_create`, `editor.collection_add`, `editor.collection_remove`, `editor.collection_delete`
 
-- `collection_list { name? }` → `{ collections: [{ name, scope, kind, query, count, paths, missing }], errors }`
-  (`missing`: static members whose asset is gone; `errors`: a collections file that could not be read).
-- `collection_create { name, scope?: "personal"|"shared", query? }` (a `query` makes it dynamic).
+- `collection_list { name? }` → `{ collections: [{ name, scope, kind, query, parent, children, color, include_children,
+  count, paths, missing }], errors }` (`missing`: static members whose asset is gone; `errors`: a collections file that
+  could not be read; `paths` of a parent with `include_children` on also holds its child collections' assets).
+- `collection_create { name, scope?: "personal"|"shared", query?, parent? }` (a `query` makes it dynamic; a `parent`
+  makes it a child collection and gives it the parent's scope).
 - `collection_add { name, paths }`, `collection_remove { name, paths }` (static collections only; files never move).
-- `collection_delete { name }` → `{ deleted, scope }` (the assets stay).
+- `collection_delete { name, children? }` → `{ deleted, scope }` (the assets stay; child collections move up to the
+  deleted one's parent, or are deleted too with `children: true`).
+
+#### `editor.collection_edit`
+
+- `collection_edit { name, parent?, color?, include_children?, rename? }` → the edited collection. `parent: null` moves
+  it to the top level; `color` is a folder color token (`signal`, `warn`, `error`, `strong`, `muted`) or `null`;
+  `include_children` (default on) decides whether a parent's view lists its children's assets. The file stores
+  direct members only.
+
+```json
+{ "method": "editor.collection_edit", "params": { "name": "Needs review", "parent": null, "color": "warn" } }
+```
+
+Each create, add, remove, delete and edit is one step on the editor's undo stack. Nesting is at most 8 levels deep; a
+parent must be in the same scope and cannot be the collection itself or one of its descendants. Members of a colored
+collection show a color strip at the bottom of their tile (up to three, then `+n`) and a dot at the right end of the
+list view's Name cell.
 
 ```json
 { "method": "editor.collection_create", "params": { "name": "Needs review", "scope": "shared", "query": "is:review" } }
@@ -320,7 +339,8 @@ reports and writes nothing. `editor.content_favorites_get` (read-only, no params
 
 Errors (`data.collection_error`): `collection_no_project`, `collection_bad_params`, `collection_bad_name`,
 `collection_exists`, `collection_bad_query`, `collection_not_found`, `collection_is_dynamic`,
-`collection_asset_not_found`, `collection_file_unreadable` (the collection's file does not parse, for example a newer
+`collection_cycle` (the new parent is the collection or one of its descendants), `collection_mixed_scopes`,
+`collection_too_deep` (deeper than 8 levels), `collection_bad_color`, `collection_asset_not_found`, `collection_file_unreadable` (the collection's file does not parse, for example a newer
 version or a merge conflict: it is not written until fixed), `collection_write_failed` (nothing changed in memory
 either).
 
@@ -334,6 +354,25 @@ always copied in (never referenced in place); a file already under the project's
 it is. Files no importer reads are listed in one toast. winit gives no position with a dropped file, so
 the target is the pointer's last known position. The panel's import runs as the background job
 `import:<n>` (View ▸ Asset Jobs lists it); placement waits for it.
+
+On X11, Windows and macOS the windowing layer delivers the drop. On Wayland it delivers none, so the
+editor binds its own Wayland data device on the window's connection (ADR-14937): it accepts drags that
+offer `text/uri-list` over the main window, moves the pointer with the drag (the compositor sends no
+pointer motion during one), and turns the dropped `file://` URIs into the same drop. Drops onto a
+detached panel window are refused on Wayland.
+
+`editor.os_drop_status` (read-only, `Permission::Read`, no params) says what delivers the drops:
+
+```json
+{ "method": "editor.os_drop_status", "params": {} }
+```
+
+Returns `{ backend, reason, delivers_drops, hovering, drops, last_files }`. `backend` is `windowing`
+(X11, Windows, macOS), `wayland_data_device` (the editor's own data device), `unavailable` (Wayland
+without a data device manager; `reason` says why) or `none` (headless: no window). `hovering` is true
+while a file drag is over the window, `drops` counts the drops the data device delivered and
+`last_files` is the file count of the latest. A drop check on Wayland: wait until `drops` grows, then
+read the imported paths with `editor.list_assets`.
 
 `editor.import_files` (mutating, `Permission::Assets`) does the same synchronously:
 
@@ -658,3 +697,226 @@ editor.thumbnail_refresh {"paths": ["assets/models/crate.glb"]}
 editor.duplicate_assets {"paths": []}
 editor.transfer_assets {"paths": [], "to": "<to>"}
 ```
+
+## List columns, sorting, CSV export, flat view and folder lock (ADR-13687)
+
+The Content Browser list view has configurable columns: **Name** (always shown), **Kind**, **Size** (on disk),
+**Modified** (UTC timestamp), **Revision** (revision-control state), **Texture size** (pixel dimensions for textures),
+and **Triangles** (triangle count for meshes). Clicking any column header sorts by that column and flips ascending /
+descending on repeat clicks; assets without an optional value (such as non-meshes when sorting by Triangles) always
+sort after assets that have one. The **Sort** toolbar menu applies the same sort order in both List and Grid views,
+and the **Columns** menu (or right-clicking a column header) chooses which columns are shown.
+
+Column visibility, sort column/direction and the **Flat view** toggle persist per project in `.regia/content_view.ron`
+(user-local view state; never on the undo stack). **Flat view** hides the folder tree and lists every asset inside the
+current folder and its subfolders as one flat list, with search and filter chips applied to that flattened subtree.
+**View ▸ Export CSV…** writes the currently visible rows (in the active sort order, with the currently shown columns)
+to an RFC 4180 CSV file.
+
+Multiple Content Browser tabs (`Window ▸ New Content Browser` or `View ▸ New Content Browser`, `content#1` through
+`content#7`) dock independently and keep their own folder, search, navigation history, view/filters, selection and
+folder lock. Clicking **Lock** pins a browser to its current folder so external sync-to-asset requests (Locate in
+Content Browser, Problems, Reference Graph, Size Map, Universal Search) ignore it while unlocked browsers still follow.
+
+### `editor.content_columns`
+
+```text
+editor.content_columns {"hide": ["modified"], "click_header": "triangles", "flat": true, "include_rows": true, "folder": "assets/props"}
+```
+
+- `columns` (optional): replaces the shown columns (`name` is always kept first).
+- `show` / `hide` (optional): shows or hides named columns (`kind`, `size`, `modified`, `revision`, `texture_size`, `triangles`). Hiding `name` is refused with `content_column_required`.
+- `sort_by` (optional): `name`, `kind`, `size`, `modified`, `revision`, `texture_size` or `triangles`.
+- `sort_direction` (optional): `asc` (`ascending`) or `desc` (`descending`).
+- `click_header` (optional): toggles direction if already sorting by that column, else sorts ascending by it.
+- `flat` (optional): enables or disables flat recursive view.
+- `instance` (optional): Content Browser instance `0..=7` (default `0`; instance `0` persists to `.regia/content_view.ron`).
+- `include_rows` (optional): when `true`, includes `rows` (capped by `limit`, default `200`, max `5000`) in current sorted order with `name`, `path`, `kind`, `size_bytes`, `modified`, `revision`, `texture_size`, and `triangles`.
+
+Returns `{ instance, columns, sort_by, sort_direction, flat, file, file_error, rows? }`.
+
+### `editor.content_export_csv`
+
+```text
+editor.content_export_csv {"path": "exports/props.csv", "folder": "assets/props", "flat": true}
+```
+
+Exports the currently visible sorted rows with the currently shown columns (`path` included after `name`). When `path`
+is given (project-relative `.csv`), writes the file atomically; when omitted, returns the CSV text in `csv` without
+writing a file.
+
+Returns `{ instance, path, rows, columns, csv }`.
+
+### `editor.content_lock`
+
+```text
+editor.content_lock {"instance": 0, "locked": true, "sync_asset": "assets/props/sub/pillar.gltf"}
+```
+
+Reads or updates the folder lock of Content Browser instance `0..=7`. When `sync_asset` is provided, routes a
+sync-to-asset request across all open Content Browser instances: unlocked instances move to the asset's folder and
+select it; locked instances ignore it.
+
+Returns `{ instance, locked, folder, selection, synced_instances?, ignored_locked_instances? }`.
+
+| Error code | Meaning |
+|---|---|
+| `content_bad_column` | Column name is not one of `name`, `kind`, `size`, `modified`, `revision`, `texture_size`, `triangles`. |
+| `content_column_required` | Attempted to hide the required `name` column. |
+| `content_bad_sort_direction` | `sort_direction` is not `asc`, `ascending`, `desc` or `descending`. |
+| `content_bad_instance` | `instance` is not an integer in `0..=7`. |
+| `content_view_save_failed` | `.regia/content_view.ron` could not be saved (or is corrupt and preserved untouched). |
+| `content_export_bad_path` | `path` is empty, contains backslashes or `.`, starts with `/`, or does not end with `.csv`. |
+| `content_export_io` | Writing the CSV file failed. |
+| `content_bad_asset_path` | `sync_asset` is empty or not a string. |
+| `path_outside_project` | Export `path` climbs out with `..` or resolves through a symlink outside the project. |
+| `F0003` (`not_found`) | No project is open (`editor.content_export_csv`). |
+
+## Place and replace
+
+Right-click the viewport (or the front orthographic pane in 2D mode) to open the place menu. **Place here** puts the
+asset selected in the Content Browser (a mesh, prefab or sound) at the surface point under the click: the mesh under
+the cursor, else the terrain, else the orbit-target depth. **Replace selected** replaces each selected entity with a
+new instance of that asset. The replacement keeps the old entity's guid, transform, parent, level and Outliner folder,
+and the old entity's children move to the new one. Each action is one undo step. The menu is keyboard reachable
+(focus starts on the first entry, Escape closes it).
+
+When a replacement removes entities that live components still name (by guid), the result lists each such reference
+so you can retarget it. Entities inside a prefab instance cannot be replaced on their own (`replace_prefab_member`);
+replace the instance root instead.
+
+Dragging an asset from the Content Browser over a pane shows a hint line at the bottom of the pane with what a release
+will do. Modifiers held at release change the drop:
+
+| Asset | No modifier | Shift | Alt |
+|---|---|---|---|
+| Mesh, prefab, sound | Placed at the level root | Placed under the primary selection, keeping its world position | — |
+| Material | Set on the mesh under the cursor | — | Set on every mesh of the hit object (the nearest prefab instance, else the hierarchy root) |
+| Texture | Offers **Make material** next to the cursor | — | The offered material goes on every mesh of the hit object |
+
+**Make material** writes `<folder>/<texture stem>.material.ron` next to the texture (adding `_1`, `_2`, ... when the
+name is taken), with the texture as its base-color map, and sets it on the hit mesh. Setting the material is one undo
+step; the new material file stays on disk after an undo.
+
+There are no per-part material slots on a mesh entity yet, so "one slot" is the one mesh entity under the cursor.
+
+### `editor.place_asset`
+
+```text
+editor.place_asset {"path": "assets/props/crate.gltf", "x": 160, "y": 120, "view": "perspective", "under_selection": false}
+```
+
+- `path` (optional): the asset; default the single asset selected in the Content Browser.
+- `x`, `y`, `width`, `height`, `view` (optional): the pane pixel and pane (`perspective`, `top`, `front` or
+  `side`), as for `editor.pick` (default the center of a 320×240 perspective pane).
+- `parent` (optional): entity to parent under. `under_selection: true` parents under the primary selection.
+
+Returns `{ path, entity, guid, name, position, parent }`.
+
+### `editor.replace_with_asset`
+
+```text
+editor.replace_with_asset {"path": "assets/props/crate.prefab.ron", "entities": [4294967301]}
+```
+
+- `path` (optional): the asset; default the Content Browser selection.
+- `entities` (optional): entities to replace; default the selection. An entity below another listed entity is
+  replaced with its ancestor.
+
+Returns `{ path, replaced: [{ old, new, guid, guid_kept }], broken_refs: [{ entity, name, component, guid }] }`.
+`broken_refs` lists live entities whose component data names a guid that the replacement removed.
+
+### `editor.drop_asset`
+
+```text
+editor.drop_asset {"path": "assets/props/bricks.png", "x": 40, "y": 30, "make_material": true}
+```
+
+Performs a Content Browser release on a pane pixel. `under_selection` is the Shift modifier and `whole_object` the Alt
+modifier. For a texture, `make_material: true` accepts the offer; without it the result carries the open `offer`.
+
+Returns `{ path, hint, toast, offer, material?, assigned? }`.
+
+### `editor.drop_hint`
+
+```text
+editor.drop_hint {"path": "assets/materials/steel.material.ron", "whole_object": true}
+```
+
+Returns `{ path, hint }`: the hint line a drag of `path` shows with those modifiers (`null` when the asset has no drop
+behavior). Read only.
+
+| Error code | Meaning |
+|---|---|
+| `place_no_project` | No project is open. |
+| `place_no_asset` | No `path` and the Content Browser does not have exactly one asset selected. |
+| `place_not_placeable` | The asset is not a mesh, prefab or sound. |
+| `place_asset_not_found` | The asset file is missing. |
+| `place_spawn_failed` | The entity could not be created (for example a broken prefab). |
+| `place_no_level` | No level is open to drop into. |
+| `place_no_mesh` | No mesh is under the cursor for a material or texture drop. |
+| `place_assign_failed` | Setting the material property failed. |
+| `place_material_failed` | The material file could not be created or written. |
+| `replace_no_selection` | No entities were given and nothing is selected. |
+| `replace_prefab_member` | An entity is a member of a prefab instance. |
+
+## Copy menu and open externally (ADR-14936)
+
+An asset's right-click menu has **Copy ▸** with four forms: project path (`assets/...`, forward slashes), disk path
+(absolute, the OS's separators), asset id (the `.meta` id) and reference (`asset:<id>`, the text form levels, prefabs
+and game code use). A multi-selection copies one line per asset in path order. A folder offers the two path forms
+only. Pasting a reference into an inspector asset field resolves it by id, so a moved or renamed asset still
+resolves; a reference of the wrong kind is refused with "wrong asset kind".
+
+**Open in terminal** (folders) and **Open in external program** (files) run per-machine preferences:
+`content.terminal_command` (`{dir}` is replaced by the folder; without it the folder is the working directory; empty
+picks `$TERMINAL` then common terminals on Linux, Windows Terminal then the console on Windows, Terminal on macOS) and
+`content.external_programs` (`png,jpg=gimp; blend=blender {file}`: `{file}` is replaced by the file, else the file is
+appended; an extension with no entry opens with the OS default). Only the user sets these; an agent request never
+picks the program. A command that cannot start shows a toast with the command line. Neither item shows for the
+read-only library root or virtual roots.
+
+### `editor.asset_copy`
+
+`{ paths?: [string], ids?: [string], form?: "project_path"|"disk_path"|"id"|"reference" }` →
+`{ form, lines, text }`. `text` is exactly what the menu puts on the clipboard.
+
+```json
+{ "method": "editor.asset_copy", "params": { "paths": ["assets/tex/bark.png", "assets/mesh/crate.glb"], "form": "reference" } }
+```
+
+### `editor.asset_reference_resolve`
+
+`{ text, filter? }` → `{ path, by_id }`: what an asset field does with a pasted reference. `filter` is the field's kind
+filter (for example `mesh`).
+
+```text
+editor.asset_reference_resolve {"text": "asset:5d0c8a3e-4b1f-4c62-9e07-3a41c2d87f10", "filter": "mesh"}
+```
+
+### `editor.open_external`
+
+`{ path, how?: "terminal"|"program"|"file_manager", dry_run? }` → `{ how, command, command_line, cwd, launched }`
+(`how` defaults to `file_manager`, which shows the item in the OS file manager). `dry_run` returns
+the command without starting it; tests never start a process.
+
+```json
+{ "method": "editor.open_external", "params": { "path": "assets/tex", "how": "terminal", "dry_run": true } }
+```
+
+| Error code | Meaning |
+|---|---|
+| `asset_copy_no_project` | No project is open (`editor.asset_copy`, `editor.asset_reference_resolve`). |
+| `asset_copy_bad_params` | `paths`/`ids` is not an array of strings, or `form` is not one of the four. |
+| `asset_copy_empty` | No asset to copy. |
+| `asset_copy_folder` | Id or reference asked for a folder. |
+| `asset_copy_no_id` | The asset has no `.meta` id yet. |
+| `asset_reference_unknown` | The id or path names no asset. |
+| `asset_reference_wrong_kind` | The asset does not fit the field's kind filter ("wrong asset kind"). |
+| `open_external_bad_params` | `path` is missing, `how` is not `terminal`, `program` or `file_manager`, or `dry_run` is not a boolean. |
+| `open_external_no_project` | No project is open. |
+| `open_external_not_project` | `path` is not under the project's `assets/` folder. |
+| `open_external_missing` | `path` does not exist. |
+| `open_external_not_file` | `how: "program"` on a folder, or its `content.external_programs` entry names no program. |
+| `open_external_no_terminal` | No terminal configured or found. |
+| `open_external_launch_failed` | The command could not start; the message holds the command line. |

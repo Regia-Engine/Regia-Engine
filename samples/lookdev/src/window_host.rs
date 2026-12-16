@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT-0
-//! Desktop window for `do27_chase --window`.
+//! Desktop window for `partner_chase --window`.
 //!
-//! The chase still builds the DO27 frame. This host only acquires a swapchain image, lets
+//! The chase still builds the partner frame. This host only acquires a swapchain image, lets
 //! the chase draw into it, and presents. Android is not built: the shell presents through
 //! `regia::run`. Headless machines need `xvfb-run -a` (there is no display server on the
 //! test box).
@@ -28,7 +28,7 @@ use crate::LookdevError;
 use crate::chase::FramePresent;
 
 /// Title prefix `regia.` so the window lands on the silent dev workspace.
-pub const WINDOW_TITLE: &str = "regia.do27_chase";
+pub const WINDOW_TITLE: &str = "regia.partner_chase";
 
 /// sRGB formats, in preference order, before whatever the surface lists first.
 const SRGB_FORMATS: &[wgpu::TextureFormat] = &[
@@ -79,7 +79,7 @@ impl WindowHost {
         }
         if app.window.is_none() {
             return Err(LookdevError::Config(
-                "do27_chase --window: the window did not open. On a headless box run under xvfb-run -a"
+                "partner_chase --window: the window did not open. On a headless box run under xvfb-run -a"
                     .into(),
             ));
         }
@@ -106,7 +106,7 @@ impl FramePresent for WindowHost {
         device: &RenderDevice,
         draw: &mut crate::chase::PresentDraw<'_>,
     ) -> Result<bool, LookdevError> {
-        let _span = tracing::info_span!("do27_chase_window").entered();
+        let _span = tracing::info_span!("partner_chase_window").entered();
         self.pump()?;
         if self.app.close {
             return Ok(false);
@@ -314,6 +314,6 @@ mod tests {
     #[test]
     fn the_title_uses_the_regia_prefix() {
         assert!(WINDOW_TITLE.starts_with("regia."));
-        assert_eq!(WINDOW_TITLE, "regia.do27_chase");
+        assert_eq!(WINDOW_TITLE, "regia.partner_chase");
     }
 }

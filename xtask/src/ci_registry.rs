@@ -50,7 +50,7 @@ const TARGET_KINDS: &[&str] = &[
 const JOB_NEEDS: &[&str] = &[
     "gpu",
     "gpu-exclusive",
-    "do27-content",
+    "partner-content",
     "device",
     "display",
     "network",
@@ -230,7 +230,7 @@ pub struct NightlyJob {
     /// Whether a failure blocks a merge or a tag.
     #[serde(default)]
     pub blocking: bool,
-    /// What the host must have (`gpu`, `gpu-exclusive`, `do27-content`, `device`, ...).
+    /// What the host must have (`gpu`, `gpu-exclusive`, `partner-content`, `device`, ...).
     #[serde(default)]
     pub needs: Vec<String>,
     /// Where the results go.
@@ -1071,7 +1071,7 @@ command = "cargo xtask player-sweep --replay-seconds 120"
 host = "buildhost"
 schedule = "daily 03:30"
 status = "scheduled"
-needs = ["gpu-exclusive", "do27-content"]
+needs = ["gpu-exclusive", "partner-content"]
 results = "reports/"
 owner = "lead"
 

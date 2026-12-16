@@ -10,7 +10,7 @@ no bounce loops). Every material value is data from a material library
 
 | Part | What it does |
 |---|---|
-| `cuts` | Stand-in gem cuts from published proportions, in the part kit's gem-local frame (length along +y, width along +x, table toward +z, origin at the girdle's center); `GemCut::to_kit_entry` / `from_kit_entry` read and write a kit's `gem_cuts[]` entry (facet planes `{ kind, normal, offset_mm }`, written as the shortest decimals that read back as the same 32-bit floats, so a written kit rebuilds the same planes and mesh; the cut's own `proportions`; a read cut's `depth_mm` is its solid's extent along z, table to culet, even when the culet sits off the axis), so a real kit's stones build the same way: `round_brilliant` (Tolkowsky), `marquise` (2:1), `pear` (1.5:1), `princess`, `heart`. A cut is a list of facet planes in millimetres; `GemCut::mesh()` is the flat-shaded convex solid (the heart is two convex halves). |
+| `cuts` | Stand-in gem cuts from published proportions, in the part kit's gem-local frame (length along +y, width along +x, table toward +z, origin at the girdle's center); `GemCut::to_kit_entry` / `from_kit_entry` read and write a kit's `gem_cuts[]` entry (facet planes `{ kind, normal, offset_mm }`, written as the shortest decimals that read back as the same 32-bit floats, so a written kit rebuilds the same planes and mesh; the cut's own `proportions`; a read cut's `depth_mm` is its solid's extent along z, table to culet, even when the culet sits off the axis). `CutType` covers all 16 values of `jewelry.part_kit/1`, with stand-in facet solids for all 14 faceted cuts (`round_brilliant`, `marquise`, `pear`, `princess`, `heart`, `oval`, `emerald`, `baguette`, `tapered_baguette`, `trillion`, `cushion`, `radiant`, `asscher`, `rose`) and explicit non-stand-in variants for `cabochon` and `other`. A missing or unknown `cut_type` is refused strictly (`LookError::MissingField` / `LookError::UnknownCut`), never silently mapped to another cut. |
 | `mesh` | The vertex format (`position`, `normal`, `facet`) and generic parts: ring band, ball, cabochon dome, bezel cup. |
 | `material` | `Library` (parse, `by_facet("Material=Titanium")`, `look(id, finish)`) and `LookMaterial` with `LookKind` = `metal`, `gem`, `cabochon`, `opal`, `frosted`. A clear stone on a cabochon cut draws as `cabochon` (`for_cut(false)`); a gem entry with `surface_roughness >= 0.25` draws as `frosted`. |
 | `anodize`, `bake` | The offline anodize baker: one oxide film on the substrate's n,k, 32 entries over cos theta. `bake_library` fills every `anodized.fresnel_lut`. Never run per frame. |
@@ -35,8 +35,8 @@ The three data queries remain `read`.
 |---|---|---|
 | `looks.list` | none | `materials[]` (`material_id`, `kind`, `look`, `display_name`, `catalogue_facets`, `status`), `cuts[]`, `kinds[]` |
 | `looks.material` | `material_id`, optional `finish` (a finish entry id), optional `faceted` (default `true`) | `kind`, `fragment_entry`, `params` (the four uniform `vec4`s), `detail` (F0, roughness and `grain_mm`, or index, Abbe number and attenuation, or opal body) |
-| `looks.cut` | `cut_type`, optional `width_mm` (0.5 to 40, default 3), optional `kit` (default `false`) | `size_mm`, `depth_mm`, `facet_family` (`brilliant` or `step`), `pieces`, `facets` (count per `table`, `crown`, `girdle`, `pavilion`), `triangles`, `bounds_mm`, and with `kit` the cut as a part kit `gem_cuts[]` entry (`kit_entry`, `null` for the concave heart) |
-| `looks.render_board` | optional `width`, `height` (1 to 4096, default 960 x 600), `tilt_deg` (-60 to 60, default 22), `close_up` (`x_mm`, `y_mm`, `fov_deg` 0.5 to 90), `path` (a PNG, output-root rule of `render.out_start`) | `hash` (the same inputs on the same driver give the same hash), `items`, `adapter`, `sample_count`, `stats` (`pipelines_created`, `draw_calls`, `triangles_drawn`, `material_writes`), `path`, `bytes` |
+| `looks.cut` | `cut_type` (required unless `kit_entry` is given), optional `width_mm` (0.5 to 40, default 3), optional `kit` (default `false`), optional `kit_entry` (a part kit `gem_cuts[]` entry validated strictly; it carries its own cut type and size, so `cut_type` or `width_mm` beside it is `looks_bad_value`) | `size_mm`, `depth_mm`, `facet_family` (`brilliant` or `step`), `pieces`, `facets` (count per `table`, `crown`, `girdle`, `pavilion`), `triangles`, `bounds_mm`, and with `kit` the cut as a part kit `gem_cuts[]` entry (`kit_entry`, `null` for the concave heart) |
+| `looks.render_board` | optional `board` (`"look"`, default, or `"cuts"` for every stand-in `CutType`), optional `width`, `height` (1 to 4096, default 960 x 600), `tilt_deg` (-60 to 60, default 22), `close_up` (`x_mm`, `y_mm`, `fov_deg` 0.5 to 90), `path` (a PNG, output-root rule of `render.out_start`) | `hash` (the same inputs on the same driver give the same hash), `items`, `adapter`, `sample_count`, `stats` (`pipelines_created`, `draw_calls`, `triangles_drawn`, `material_writes`), `path`, `bytes` |
 
 Refusals are `F0002` with `data.reason`:
 
@@ -44,12 +44,13 @@ Refusals are `F0002` with `data.reason`:
 |---|---|
 | `looks_missing_param` | `material_id` or `cut_type` is missing. |
 | `looks_material_unknown` | No library entry has that id (also a finish id that does not exist). |
-| `looks_material_not_drawable` | The entry is a `finish` (a modifier, not a material), or an anodize substrate is not a metal. |
-| `looks_material_missing_field` | The entry lacks a field its look needs (for example `conductor.f0_rgb_linear`). |
+| `looks_material_not_drawable` | The entry is a `finish` (a modifier, not a material), an anodize substrate is not a metal, or a cut has no stand-in facet solid (`cabochon`, `other`, or a concave `kit_entry`). |
+| `looks_material_missing_field` | The material or cut entry lacks a required field (for example `conductor.f0_rgb_linear` or `cut_type`). |
+| `looks_material_unknown_cut` | A part kit `gem_cuts[]` entry names a `cut_type` outside `jewelry.part_kit/1`; the message names the cut id and the unrecognized string. |
 | `looks_library_parse`, `looks_library_schema` | The built-in library does not parse (a build defect). |
-| `looks_unknown_cut` | `cut_type` is not a stand-in cut. |
+| `looks_unknown_cut` | `cut_type` is not a contract cut. |
 | `looks_bad_size` | `width_mm` is not a number or is outside 0.5 to 40, or a still side outside 1 to 4096. |
-| `looks_bad_value` | `tilt_deg` or a `close_up` value is not a finite number in range, `close_up` is not an object, `finish` is not a string, or `faceted` or `kit` is not a boolean. |
+| `looks_bad_value` | `board` is not `"look"` or `"cuts"`, `tilt_deg` or a `close_up` value is not a finite number in range, `close_up` or `kit_entry` is not an object, `kit_entry` comes with `cut_type` or `width_mm`, `finish` is not a string, or `faceted` or `kit` is not a boolean. |
 | `looks_unknown_field` | `looks.render_board` got a field it does not know. |
 | `looks_render_failed` | The viewer refused the board or the still failed. |
 | `looks_write_failed` | The PNG could not be written. |
@@ -71,10 +72,10 @@ upper halves), or leaks dark out of the pavilion. Beer absorption over about twi
 key lights add glints on the facet and along the exit rays. No noise and no history: a still view renders the
 same bytes every frame, and while dragging the pattern moves facet by facet.
 
-A princess takes the **step** facet family (`looks.cut` reports it): a four-sided pyramid in chevron tiers
+A princess or step cut (`princess`, `emerald`, `baguette`, `tapered_baguette`, `radiant`, `asscher`) takes the **step** facet family (`looks.cut` reports it): a four-sided pyramid in chevron tiers
 instead of the cone, up to three bounces, tinted per pane by the facets its ray met, a wider key-light lobe so a
 whole facet flashes as it turns past a light, and a cap on the surface reflection so a softbox in the table
-stays a veil over the pavilion. A kit `cut_type` this crate does not know draws with the brilliant family.
+stays a veil over the pavilion. A kit `cut_type` outside `jewelry.part_kit/1` is refused as `material_unknown_cut` (never drawn as a brilliant).
 
 A low-index stone also gets a small constant lift in its dark zones, since it leaks studio light through its
 pavilion. A pale quartz gets more of it, so a citrine center reads as yellow rather than olive; the extra step

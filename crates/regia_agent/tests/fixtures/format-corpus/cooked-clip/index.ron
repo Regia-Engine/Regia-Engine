@@ -25,5 +25,11 @@
             origin: "v3.fckd decoded by the runtime loader, with node-tracks/v1.bin attached and written through to_cooked_payload / encode_cooked_file (ADR-8157)",
             exercises: "the additive RawNodes variant in the unreleased v0.6 format batch; source identity and plain-node TRS survive migration",
         ),
+        (
+            version: 4,
+            file: "v4.fckd",
+            origin: "the real v3 fixture (v3-nodes.fckd) migrated by the loader and written at v4",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
     ],
 )

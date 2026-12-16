@@ -360,6 +360,8 @@ pub(crate) fn scene_library() -> VfxLibrary {
                 bounds: None,
                 budget: 1500,
                 lod: None,
+                parameters: Vec::new(),
+                param_bindings: Vec::new(),
             },
             emitters: vec![
                 emitter("smoke", BlendMode::Alpha, 400.0, (1.0, 1.0)),

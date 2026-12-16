@@ -244,6 +244,7 @@ DiscoveryHub	pub struct DiscoveryHub { .. }
 DiscoveryHub impl Clone	derive(Clone)
 DiscoveryHub impl Default	derive(Default)
 DiscoveryHub::new	pub fn new() -> Self
+DisplayNameCheck	pub type DisplayNameCheck = dyn Fn(&str) -> Result<(), String> + Send + Sync
 ECS_FEATURE	pub const ECS_FEATURE: bool
 EncodeReport	pub struct EncodeReport { pub seq: Seq, pub tick: NetTick, pub baseline: Option<Seq>, pub is_full: bool, pub complete: bool, pub included: Vec<NetId>, pub omitted: Vec<NetId>, pub bytes: usize }
 EncodeReport impl Clone	derive(Clone)
@@ -387,7 +388,7 @@ InputCommand impl Component	#[cfg(feature = "ecs")] derive(Component)
 InputCommand impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 InputCommand impl Default	#[cfg(feature = "ecs")] derive(Default)
 InputCommand impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
-InputTiming	pub struct InputTiming { pub lead_ticks: u32, pub clock_resyncs: u64, pub late_spells: u64, pub feedback: Option<LinkFeedback>, pub unacked_inputs: u32, pub input_copies: u8, pub input_send_interval: u32 }
+InputTiming	pub struct InputTiming { pub lead_ticks: u32, pub clock_resyncs: u64, pub late_spells: u64, pub feedback: Option<LinkFeedback>, pub unacked_inputs: u32, pub input_copies: u8, pub input_send_interval: u32, pub clock_reanchors: u64 }
 InputTiming impl Clone	derive(Clone)
 InputTiming impl Copy	derive(Copy)
 InputTiming impl Debug	derive(Debug)
@@ -806,7 +807,9 @@ NetClient	pub struct NetClient<G: NetGame, S: DatagramSocket> { .. }
 NetClient impl Debug	impl<G: NetGame, S: DatagramSocket> Debug for NetClient<G, S>
 NetClient::capture	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn capture(&self) -> Option<&CaptureTap>
 NetClient::class	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn class(&self) -> crate::handshake::ConnectionClass
+NetClient::clock_reanchors	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn clock_reanchors(&self) -> u64
 NetClient::clock_resyncs	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn clock_resyncs(&self) -> u64
+NetClient::clock_steps_back	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn clock_steps_back(&self) -> u64
 NetClient::conditioner	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn conditioner(&self) -> &NetConditioner
 NetClient::connect	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn connect(_: S, _: SocketAddr, _: ClientConfig, _: &G::JoinData) -> Result<Self, WireError>
 NetClient::disconnect	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn disconnect(&mut self)
@@ -1040,6 +1043,7 @@ NetLink::role	#[cfg(feature = "ecs")] pub fn role(&self) -> &'static str
 NetLink::server_key	#[cfg(feature = "ecs")] pub fn server_key(&self) -> Option<ServerKey>
 NetLink::set_capture	#[cfg(feature = "ecs")] pub fn set_capture(&mut self, _: Option<CaptureTap>) -> bool
 NetLink::set_conditioner	#[cfg(feature = "ecs")] pub fn set_conditioner(&mut self, _: ConditionerConfig)
+NetLink::set_display_name_check	#[cfg(feature = "ecs")] pub fn set_display_name_check(&mut self, _: std::sync::Arc<crate::server::DisplayNameCheck>) -> bool
 NetLink::set_socket_opener	#[cfg(feature = "ecs")] pub fn set_socket_opener(&mut self, _: Option<LinkSocketOpener>)
 NetLink::set_spread_unreliable	#[cfg(feature = "ecs")] pub fn set_spread_unreliable(&mut self, _: bool)
 NetLink::set_ticket_check	#[cfg(feature = "ecs")] pub fn set_ticket_check(&mut self, _: std::sync::Arc<dyn crate::ticket::JoinTicketCheck>) -> bool
@@ -1259,6 +1263,7 @@ NetServer::ban	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn ban(&
 NetServer::ban_ip	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn ban_ip(&mut self, _: IpAddr, _: &str, _: u64)
 NetServer::ban_ip_exact	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn ban_ip_exact(&mut self, _: IpAddr, _: &str, _: u64)
 NetServer::broadcast	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn broadcast(&mut self, _: Channel, _: &G::Message) -> Result<usize, SendError>
+NetServer::clear_display_name_check	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn clear_display_name_check(&mut self)
 NetServer::conditioner	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn conditioner(&self) -> &NetConditioner
 NetServer::config	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn config(&self) -> &ServerConfig
 NetServer::content_hash	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn content_hash(&self) -> Option<u64>
@@ -1283,6 +1288,7 @@ NetServer::next_send_at_ms	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: 
 NetServer::next_spread_release_ms	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn next_spread_release_ms(&self) -> Option<u64>
 NetServer::now_unix_s	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn now_unix_s(&self) -> u64
 NetServer::overlay	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn overlay(&self) -> DiagnosticsOverlay
+NetServer::password_backoff_status	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn password_backoff_status(&self) -> PasswordBackoffStatus
 NetServer::peer_handshake_hash	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn peer_handshake_hash(&self, _: PeerId) -> Option<[u8; 32]>
 NetServer::peer_inbound	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn peer_inbound(&self, _: PeerId) -> Option<PeerInboundStatus>
 NetServer::peer_quality	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn peer_quality(&self, _: PeerId) -> Option<PeerQuality>
@@ -1304,6 +1310,7 @@ NetServer::server_key	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub f
 NetServer::session	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn session(&self) -> &Session
 NetServer::set_conditioner	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_conditioner(&mut self, _: ConditionerConfig)
 NetServer::set_content_hash	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_content_hash(&mut self, _: u64)
+NetServer::set_display_name_check	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_display_name_check(&mut self, _: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static)
 NetServer::set_max_peers_per_ip	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_max_peers_per_ip(&mut self, _: usize)
 NetServer::set_password	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_password(&mut self, _: Option<String>)
 NetServer::set_spectator_tick	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_spectator_tick(&mut self, _: u64)
@@ -1312,11 +1319,13 @@ NetServer::set_ticket_check	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>:
 NetServer::set_unix_now_s	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_unix_now_s(&mut self, _: u64)
 NetServer::set_version_stamp	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_version_stamp(&mut self, _: VersionStamp)
 NetServer::shutdown	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn shutdown(&mut self)
+NetServer::skip_ticks	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn skip_ticks(&mut self, _: u64) -> u64
 NetServer::spectator_status	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn spectator_status(&self) -> crate::spectator::SpectatorStatus
 NetServer::spread_unreliable	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn spread_unreliable(&self) -> bool
 NetServer::start_at_tick	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn start_at_tick(&mut self, _: u64) -> bool
 NetServer::status	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn status(&self) -> NetStatus
 NetServer::stream_status	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn stream_status(&self, _: PeerId, _: crate::connection::StreamId) -> Option<crate::connection::StreamStatus>
+NetServer::tick_timeline	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn tick_timeline(&self) -> Option<u8>
 NetServer::ticket_keys	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn ticket_keys(&self) -> &TicketKeys
 NetServer::totals	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn totals(&self) -> EndpointTotals
 NetServer::unban_ip	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn unban_ip(&mut self, _: IpAddr) -> bool
@@ -1340,6 +1349,7 @@ NetSession::bandwidth_view	#[cfg(feature = "ecs")] pub fn bandwidth_view(&self) 
 NetSession::clear_simulated_clients	#[cfg(feature = "ecs")] pub fn clear_simulated_clients(&mut self) -> Result<usize, SessionError>
 NetSession::client	#[cfg(feature = "ecs")] pub fn client(&self) -> Option<&SessionClient>
 NetSession::client_travel_counts	#[cfg(feature = "ecs")] pub fn client_travel_counts(&self) -> TravelCounts
+NetSession::clock_steps_back	#[cfg(feature = "ecs")] pub fn clock_steps_back(&self) -> Option<u64>
 NetSession::conditioner	#[cfg(feature = "ecs")] pub fn conditioner(&self) -> &SessionConditioner
 NetSession::connect	#[cfg(feature = "ecs")] pub fn connect(&mut self, _: ConnectTarget, _: ConnectOptions) -> Result<(), SessionError>
 NetSession::connect_by_code_on	#[cfg(feature = "ecs")] pub fn connect_by_code_on<S: DatagramSocket + Send + 'static>(&mut self, _: S, _: SocketAddr, _: &str, _: ConnectOptions) -> Result<(), SessionError>
@@ -1471,7 +1481,7 @@ NetStarved impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 NetStarved impl Default	#[cfg(feature = "ecs")] derive(Default)
 NetStarved impl Eq	#[cfg(feature = "ecs")] derive(Eq)
 NetStarved impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
-NetStatus	pub struct NetStatus { pub password_required: Option<bool>, pub interrupted: bool, pub role: String, pub state: String, pub local_addr: Option<String>, pub remote_addr: Option<String>, pub peer_id: Option<u32>, pub tick: u64, pub tick_rate_hz: u32, pub peer_count: usize, pub max_peers: usize, pub conditioner: ConditionerConfig, pub conditioner_stats: ConditionerStats, pub totals: EndpointTotals, pub link: Option<LinkStats>, pub crypto: CryptoStatus, pub version_mismatch: Option<crate::version_probe::VersionMismatchReport>, pub input_timing: Option<crate::feedback::InputTiming>, pub reconnect: Option<ReconnectStatus>, pub streams: Vec<crate::connection::StreamStatus>, pub socket: Option<crate::socket::SocketReport>, pub resume_refusals: BTreeMap<String, u64>, pub quality: Option<crate::quality::PeerQuality>, pub spectators: Option<crate::spectator::SpectatorStatus> }
+NetStatus	pub struct NetStatus { pub password_required: Option<bool>, pub interrupted: bool, pub role: String, pub state: String, pub local_addr: Option<String>, pub remote_addr: Option<String>, pub peer_id: Option<u32>, pub tick: u64, pub tick_rate_hz: u32, pub peer_count: usize, pub max_peers: usize, pub conditioner: ConditionerConfig, pub conditioner_stats: ConditionerStats, pub totals: EndpointTotals, pub link: Option<LinkStats>, pub crypto: CryptoStatus, pub version_mismatch: Option<crate::version_probe::VersionMismatchReport>, pub input_timing: Option<crate::feedback::InputTiming>, pub reconnect: Option<ReconnectStatus>, pub streams: Vec<crate::connection::StreamStatus>, pub socket: Option<crate::socket::SocketReport>, pub resume_refusals: BTreeMap<String, u64>, pub quality: Option<crate::quality::PeerQuality>, pub spectators: Option<crate::spectator::SpectatorStatus>, pub password_backoff: Option<crate::password_backoff::PasswordBackoffStatus>, pub tick_timeline: Option<u8> }
 NetStatus impl Clone	derive(Clone)
 NetStatus impl Debug	derive(Debug)
 NetStatus impl Deserialize	derive(Deserialize)
@@ -1572,6 +1582,26 @@ NotifyWhen impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 NotifyWhen impl Default	#[cfg(feature = "ecs")] derive(Default)
 NotifyWhen impl Eq	#[cfg(feature = "ecs")] derive(Eq)
 NotifyWhen impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+PasswordBackoff	pub struct PasswordBackoff { pub failures_before_delay: u32, pub initial_delay_ms: u64, pub max_delay_ms: u64, pub forget_after_ms: u64 }
+PasswordBackoff impl Clone	derive(Clone)
+PasswordBackoff impl Copy	derive(Copy)
+PasswordBackoff impl Debug	derive(Debug)
+PasswordBackoff impl Default	impl Default for PasswordBackoff
+PasswordBackoff impl Deserialize	derive(Deserialize)
+PasswordBackoff impl Eq	derive(Eq)
+PasswordBackoff impl PartialEq	derive(PartialEq)
+PasswordBackoff impl Serialize	derive(Serialize)
+PasswordBackoff::delay_after	pub fn delay_after(&self, _: u32) -> u64
+PasswordBackoff::is_on	pub fn is_on(&self) -> bool
+PasswordBackoff::off	pub fn off() -> Self
+PasswordBackoffStatus	pub struct PasswordBackoffStatus { pub policy: PasswordBackoff, pub sources: usize, pub waiting: usize, pub failures_total: u64, pub refused_total: u64 }
+PasswordBackoffStatus impl Clone	derive(Clone)
+PasswordBackoffStatus impl Copy	derive(Copy)
+PasswordBackoffStatus impl Debug	derive(Debug)
+PasswordBackoffStatus impl Deserialize	derive(Deserialize)
+PasswordBackoffStatus impl Eq	derive(Eq)
+PasswordBackoffStatus impl PartialEq	derive(PartialEq)
+PasswordBackoffStatus impl Serialize	derive(Serialize)
 PausedDelivery	pub enum PausedDelivery { Deliver, Hold }
 PausedDelivery impl Clone	derive(Clone)
 PausedDelivery impl Copy	derive(Copy)
@@ -1944,7 +1974,7 @@ Seq impl Hash	derive(Hash)
 Seq impl Ord	derive(Ord)
 Seq impl PartialEq	derive(PartialEq)
 Seq impl PartialOrd	derive(PartialOrd)
-ServerConfig	pub struct ServerConfig { pub max_peers: usize, pub tick_rate_hz: u32, pub build: String, pub password: Option<String>, pub health: HealthPolicy, pub link: LinkConfig, pub conditioner: ConditionerConfig, pub reliable_msgs_per_s: u32, pub input_buffer_ticks: usize, pub tick_sync_interval_ms: u64, pub max_peers_per_ip: usize, pub crypto: CryptoMode, pub identity: Option<ServerIdentity>, pub max_handshakes_per_s: u32, pub handshakes_per_ip_per_s: u32, pub pre_proof_answers_per_s: u32, pub rekey: RekeyPolicy, pub resume_grace_ms: u64, pub shared_uplink: bool, pub uplink_bytes_per_second: u32, pub server_buffer_bytes: usize, pub inbound: InboundRateConfig, pub max_spectators: usize, pub spectator_delay_ticks: u16 }
+ServerConfig	pub struct ServerConfig { pub max_peers: usize, pub tick_rate_hz: u32, pub build: String, pub password: Option<String>, pub health: HealthPolicy, pub link: LinkConfig, pub conditioner: ConditionerConfig, pub reliable_msgs_per_s: u32, pub input_buffer_ticks: usize, pub tick_sync_interval_ms: u64, pub max_peers_per_ip: usize, pub crypto: CryptoMode, pub identity: Option<ServerIdentity>, pub max_handshakes_per_s: u32, pub handshakes_per_ip_per_s: u32, pub pre_proof_answers_per_s: u32, pub rekey: RekeyPolicy, pub resume_grace_ms: u64, pub shared_uplink: bool, pub uplink_bytes_per_second: u32, pub server_buffer_bytes: usize, pub inbound: InboundRateConfig, pub max_spectators: usize, pub spectator_delay_ticks: u16, pub password_backoff: PasswordBackoff }
 ServerConfig impl Clone	derive(Clone)
 ServerConfig impl Debug	derive(Debug)
 ServerConfig impl Default	impl Default for ServerConfig
@@ -1953,7 +1983,7 @@ ServerConfig impl PartialEq	derive(PartialEq)
 ServerConfig impl Serialize	derive(Serialize)
 ServerConfig::listen_server	pub fn listen_server() -> Self
 ServerConfig::reassembly_budget_bytes	pub fn reassembly_budget_bytes(&self) -> usize
-ServerEvent	pub enum ServerEvent<G: NetGame> { PeerInterrupted { peer: PeerId }, PeerRestored { peer: PeerId }, PeerJoined { peer: PeerId, name: String, role: PeerRole, join: G::JoinData }, PeerDormant { peer: PeerId, reason: DisconnectReason }, PeerResumed { peer: PeerId, name: String, role: PeerRole, join: G::JoinData }, PeerLeft { peer: PeerId, reason: DisconnectReason }, Message { peer: PeerId, channel: Channel, message: G::Message }, Rejected { peer: PeerId, kind: RejectKind, error: WireError }, QualityChanged { peer: PeerId, from: LinkGrade, to: LinkGrade } }
+ServerEvent	pub enum ServerEvent<G: NetGame> { PeerInterrupted { peer: PeerId }, PeerRestored { peer: PeerId }, PeerJoined { peer: PeerId, name: String, role: PeerRole, join: G::JoinData }, PeerDormant { peer: PeerId, reason: DisconnectReason }, PeerResumed { peer: PeerId, name: String, role: PeerRole, join: G::JoinData }, PeerLeft { peer: PeerId, reason: DisconnectReason }, Message { peer: PeerId, channel: Channel, message: G::Message }, Rejected { peer: PeerId, kind: RejectKind, error: WireError }, QualityChanged { peer: PeerId, from: LinkGrade, to: LinkGrade }, PasswordRefused { addr: SocketAddr, block: AddrBlock, attempts: u32, retry_after_ms: u64 } }
 ServerEvent impl Clone	derive(Clone)
 ServerEvent impl Debug	derive(Debug)
 ServerIdentity	pub struct ServerIdentity { .. }
@@ -2856,6 +2886,7 @@ connection::Connection::resend_timeout_ms	pub fn resend_timeout_ms(&self) -> u64
 connection::Connection::send	pub fn send(&mut self, _: Channel, _: Vec<u8>, _: usize) -> Result<(), SendError>
 connection::Connection::send_allowance_bytes_per_second	pub fn send_allowance_bytes_per_second(&self) -> Option<u32>
 connection::Connection::send_essential	pub fn send_essential(&mut self, _: Vec<u8>, _: usize) -> Result<(), SendError>
+connection::Connection::sent_window_evictions	pub fn sent_window_evictions(&self) -> u64
 connection::Connection::set_ack_ride_ms	pub fn set_ack_ride_ms(&mut self, _: u64)
 connection::Connection::set_max_rate	pub fn set_max_rate(&mut self, _: u32)
 connection::Connection::set_rate_cap	pub fn set_rate_cap(&mut self, _: Option<f64>)
@@ -5353,6 +5384,7 @@ lobby::hub::HubRequestContext impl Eq	derive(Eq)
 lobby::hub::HubRequestContext impl PartialEq	derive(PartialEq)
 lobby::hub::HubRequestPolicy	pub trait HubRequestPolicy: Send + Sync { fn check(&self, _: &HubRequestContext<'_>, _: &HubRequestView<'_>) -> Result<(), HubPolicyError>; .. }
 lobby::hub::HubRequestPolicy impl HubRequestPolicy	impl<F> HubRequestPolicy for F where F: Fn(&HubRequestContext<'_>, &HubRequestView<'_>) -> Result<(), HubPolicyError> + Send + Sync
+lobby::hub::HubRequestPolicy::check_chat	fn check_chat(&self, _: &HubRequestContext<'_>, _: &HubRequestView<'_>) -> Result<Option<String>, HubPolicyError> { .. }
 lobby::hub::HubRequestPolicy::name	fn name(&self) -> &str { .. }
 lobby::hub::HubRequestView	#[non_exhaustive] pub enum HubRequestView<'a> { .. }
 lobby::hub::HubRequestView impl Clone	derive(Clone)
@@ -5361,7 +5393,9 @@ lobby::hub::HubRequestView impl Debug	derive(Debug)
 lobby::hub::HubRequestView impl Eq	derive(Eq)
 lobby::hub::HubRequestView impl PartialEq	derive(PartialEq)
 lobby::hub::HubRequestView::AskReach	AskReach { room: HubRoomView<'a> }
+lobby::hub::HubRequestView::Chat	Chat { room: Option<HubRoomView<'a>>, text: &'a str }
 lobby::hub::HubRequestView::Create	Create { visibility: LobbyVisibility, max_members: u32, joinable: bool, data: &'a BTreeMap<String, String> }
+lobby::hub::HubRequestView::Handle	Handle { handle: &'a str }
 lobby::hub::HubRequestView::Join	Join { room: HubRoomView<'a> }
 lobby::hub::HubRequestView::List	List
 lobby::hub::HubRequestView::Offer	Offer { room: HubRoomView<'a> }
@@ -5865,7 +5899,7 @@ lockstep::Lane impl Eq	derive(Eq)
 lockstep::Lane impl Hash	derive(Hash)
 lockstep::Lane impl PartialEq	derive(PartialEq)
 lockstep::Lane impl Serialize	derive(Serialize)
-lockstep::LockstepConfig	pub struct LockstepConfig { pub tick_rate_hz: u32, pub initial_delay_ticks: u16, pub min_delay_ticks: u16, pub max_delay_ticks: u16, pub host_input: HostInput, pub delay_policy: DelayPolicy, pub delay_window_ms: u64, pub calm_windows_to_lower: u32, pub late_grace_ms: u64, pub redundancy: FrameRedundancy, pub datagram_budget_bytes: usize, pub max_input_bytes: usize, pub input_buffer_ticks: usize, pub frame_log_ticks: usize, pub hash_every: u32, pub vote_deadline_ticks: u32, pub self_check: bool, pub max_resyncs: u32, pub tie_policy: TiePolicy, pub max_tie_resyncs: u32, pub max_extra_lead_ticks: u16, pub missing_input: MissingInputPolicy, pub timeout: TimeoutPolicy, pub catchup_steps_per_frame: u32, pub resume_window_ms: u64, pub mode: LockstepMode, pub release_slow_seat_hold: bool }
+lockstep::LockstepConfig	pub struct LockstepConfig { pub tick_rate_hz: u32, pub initial_delay_ticks: u16, pub min_delay_ticks: u16, pub max_delay_ticks: u16, pub host_input: HostInput, pub delay_policy: DelayPolicy, pub delay_window_ms: u64, pub calm_windows_to_lower: u32, pub late_grace_ms: u64, pub redundancy: FrameRedundancy, pub datagram_budget_bytes: usize, pub max_input_bytes: usize, pub input_buffer_ticks: usize, pub frame_log_ticks: usize, pub hash_every: u32, pub vote_deadline_ticks: u32, pub self_check: bool, pub max_resyncs: u32, pub tie_policy: TiePolicy, pub max_tie_resyncs: u32, pub max_extra_lead_ticks: u16, pub missing_input: MissingInputPolicy, pub timeout: TimeoutPolicy, pub catchup_steps_per_frame: u32, pub resume_window_ms: u64, pub mode: LockstepMode, pub release_slow_seat_hold: bool, pub rollback_seat_lead: bool }
 lockstep::LockstepConfig impl Clone	derive(Clone)
 lockstep::LockstepConfig impl Debug	derive(Debug)
 lockstep::LockstepConfig impl Default	impl Default for LockstepConfig
@@ -5935,6 +5969,7 @@ lockstep::LockstepHost::set_ai_inputs	impl<G: NetGame> LockstepHost<G>: pub fn s
 lockstep::LockstepHost::set_input_rules	impl<G: NetGame> LockstepHost<G>: pub fn set_input_rules(&mut self, _: InputRules<G::Input>)
 lockstep::LockstepHost::set_observer_voting	impl<G: NetGame> LockstepHost<G>: pub fn set_observer_voting(&mut self, _: bool) -> bool
 lockstep::LockstepHost::set_pause_policy	impl<G: NetGame> LockstepHost<G>: pub fn set_pause_policy(&mut self, _: Option<&PausePolicy>, _: PauseRoles)
+lockstep::LockstepHost::set_tick_hash_log	impl<G: NetGame> LockstepHost<G>: pub fn set_tick_hash_log(&mut self, _: bool)
 lockstep::LockstepHost::share_roster	impl<G: NetGame> LockstepHost<G>: pub fn share_roster(&mut self, _: MigrationRoster)
 lockstep::LockstepHost::start	impl<G: NetGame> LockstepHost<G>: pub fn start(&mut self, _: u64)
 lockstep::LockstepHost::start_fault	impl<G: NetGame> LockstepHost<G>: pub fn start_fault(&self) -> Option<&'static str>
@@ -5945,6 +5980,7 @@ lockstep::LockstepHost::submit_countdown_input	impl<G: NetGame> LockstepHost<G>:
 lockstep::LockstepHost::submit_tick_input	impl<G: NetGame> LockstepHost<G>: pub fn submit_tick_input(&mut self, _: SeatId, _: u64, _: &G::Input) -> Result<(), LockstepError>
 lockstep::LockstepHost::subsystem_rows	impl<G: NetGame> LockstepHost<G>: pub fn subsystem_rows(&self) -> &SubsystemRing
 lockstep::LockstepHost::tick	impl<G: NetGame> LockstepHost<G>: pub fn tick(&self) -> u64
+lockstep::LockstepHost::tick_hash_log	impl<G: NetGame> LockstepHost<G>: pub fn tick_hash_log(&self) -> bool
 lockstep::LockstepHost::unresolved	impl<G: NetGame> LockstepHost<G>: pub fn unresolved(&self) -> bool
 lockstep::LockstepHost::vote_start	impl<G: NetGame> LockstepHost<G>: pub fn vote_start(&mut self, _: u64)
 lockstep::LockstepHost::world_ran	impl<G: NetGame> LockstepHost<G>: pub fn world_ran(&self) -> bool
@@ -6014,6 +6050,7 @@ lockstep::LockstepSeat::seat	impl<G: NetGame> LockstepSeat<G>: pub fn seat(&self
 lockstep::LockstepSeat::send_pause_ctl	impl<G: NetGame> LockstepSeat<G>: pub fn send_pause_ctl(&mut self, _: PauseCtl) -> Option<u64>
 lockstep::LockstepSeat::set_input_rules	impl<G: NetGame> LockstepSeat<G>: pub fn set_input_rules(&mut self, _: InputRules<G::Input>)
 lockstep::LockstepSeat::set_pause_policy	impl<G: NetGame> LockstepSeat<G>: pub fn set_pause_policy(&mut self, _: Option<&PausePolicy>, _: PauseRoles)
+lockstep::LockstepSeat::set_tick_hash_log	impl<G: NetGame> LockstepSeat<G>: pub fn set_tick_hash_log(&mut self, _: bool)
 lockstep::LockstepSeat::status	impl<G: NetGame> LockstepSeat<G>: pub fn status(&self) -> LockstepStatus
 lockstep::LockstepSeat::stream_stats	impl<G: NetGame> LockstepSeat<G>: pub fn stream_stats(&self) -> (u64, u64)
 lockstep::LockstepSeat::submit_countdown_input	impl<G: NetGame> LockstepSeat<G>: pub fn submit_countdown_input(&mut self, _: u64, _: &G::Input) -> Result<(), LockstepError>
@@ -6023,6 +6060,7 @@ lockstep::LockstepSeat::take_engine_sections	impl<G: NetGame> LockstepSeat<G>: p
 lockstep::LockstepSeat::take_start_record	impl<G: NetGame> LockstepSeat<G>: pub fn take_start_record(&mut self) -> Option<StartTaken>
 lockstep::LockstepSeat::take_state	impl<G: NetGame> LockstepSeat<G>: pub fn take_state(&mut self) -> Option<(u64, Vec<u8>)>
 lockstep::LockstepSeat::tick	impl<G: NetGame> LockstepSeat<G>: pub fn tick(&self) -> u64
+lockstep::LockstepSeat::tick_hash_log	impl<G: NetGame> LockstepSeat<G>: pub fn tick_hash_log(&self) -> bool
 lockstep::LockstepSeat::vote_start	impl<G: NetGame> LockstepSeat<G>: pub fn vote_start(&mut self, _: u64)
 lockstep::LockstepSeat::world_ran	impl<G: NetGame> LockstepSeat<G>: pub fn world_ran(&self) -> bool
 lockstep::LockstepSeat::world_ran_on	impl<G: NetGame> LockstepSeat<G>: pub fn world_ran_on(&self, _: u64) -> Option<bool>
@@ -6208,6 +6246,7 @@ lockstep::StartTaken impl Clone	derive(Clone)
 lockstep::StartTaken impl Debug	derive(Debug)
 lockstep::StartTaken impl Eq	derive(Eq)
 lockstep::StartTaken impl PartialEq	derive(PartialEq)
+lockstep::TICK_HASH_LOG_TARGET	pub const TICK_HASH_LOG_TARGET: &str
 lockstep::TiePolicy	pub enum TiePolicy { HostGroup, EndMatch }
 lockstep::TiePolicy impl Clone	derive(Clone)
 lockstep::TiePolicy impl Copy	derive(Copy)
@@ -7328,6 +7367,30 @@ password::PasswordGate::salt	pub fn salt(&self) -> [u8; 16]
 password::PasswordGate::with_password	pub fn with_password(_: &str, _: [u8; 16]) -> Self
 password::prove	pub fn prove(_: &str, _: &[u8; 16], _: &[u8; 16]) -> [u8; 32]
 password::verifier	pub fn verifier(_: &str, _: &[u8; 16]) -> [u8; 32]
+password_backoff	pub mod password_backoff
+password_backoff::PASSWORD_BACKOFF_SOURCES	pub const PASSWORD_BACKOFF_SOURCES: usize
+password_backoff::PasswordBackoff	pub use PasswordBackoff
+password_backoff::PasswordBackoffStatus	pub use PasswordBackoffStatus
+password_backoff::PasswordBackoffTable	pub struct PasswordBackoffTable { .. }
+password_backoff::PasswordBackoffTable impl Clone	derive(Clone)
+password_backoff::PasswordBackoffTable impl Debug	derive(Debug)
+password_backoff::PasswordBackoffTable impl Default	derive(Default)
+password_backoff::PasswordBackoffTable::clear	pub fn clear(&mut self)
+password_backoff::PasswordBackoffTable::failures_total	pub fn failures_total(&self) -> u64
+password_backoff::PasswordBackoffTable::forget	pub fn forget(&mut self, _: IpAddr)
+password_backoff::PasswordBackoffTable::is_empty	pub fn is_empty(&self) -> bool
+password_backoff::PasswordBackoffTable::len	pub fn len(&self) -> usize
+password_backoff::PasswordBackoffTable::new	pub fn new() -> Self
+password_backoff::PasswordBackoffTable::note_failure	pub fn note_failure(&mut self, _: &PasswordBackoff, _: IpAddr, _: u64) -> PasswordFailure
+password_backoff::PasswordBackoffTable::refused_total	pub fn refused_total(&self) -> u64
+password_backoff::PasswordBackoffTable::retry_after_ms	pub fn retry_after_ms(&mut self, _: &PasswordBackoff, _: IpAddr, _: u64) -> Option<u64>
+password_backoff::PasswordBackoffTable::waiting	pub fn waiting(&self, _: u64) -> usize
+password_backoff::PasswordFailure	pub struct PasswordFailure { pub attempts: u32, pub retry_after_ms: u64 }
+password_backoff::PasswordFailure impl Clone	derive(Clone)
+password_backoff::PasswordFailure impl Copy	derive(Copy)
+password_backoff::PasswordFailure impl Debug	derive(Debug)
+password_backoff::PasswordFailure impl Eq	derive(Eq)
+password_backoff::PasswordFailure impl PartialEq	derive(PartialEq)
 path	pub mod path
 path::ANTI_AMPLIFICATION_FACTOR	pub const ANTI_AMPLIFICATION_FACTOR: u64
 path::DUPLICATE_CANDIDATE_RECORDS	pub const DUPLICATE_CANDIDATE_RECORDS: u64
@@ -9260,6 +9323,7 @@ send_clock::send_interval_ticks	pub fn send_interval_ticks(_: u32, _: u32) -> u6
 send_clock::stagger_period	pub fn stagger_period(_: u32, _: u32) -> u64
 server	pub mod server
 server::AdoptError	pub use AdoptError
+server::DisplayNameCheck	pub use DisplayNameCheck
 server::MALFORMED_SCORE_LIMIT	pub const MALFORMED_SCORE_LIMIT: u32
 server::MALFORMED_WEIGHT	pub const MALFORMED_WEIGHT: u32
 server::MALFORMED_WEIGHT_MISUSE	pub const MALFORMED_WEIGHT_MISUSE: u32

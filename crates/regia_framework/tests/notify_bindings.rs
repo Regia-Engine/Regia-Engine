@@ -64,6 +64,7 @@ fn notify_map_sound_row_plays_once_per_notify() {
         time: 0.25,
         name: "Swing".into(),
         payload: None,
+        duration: None,
     });
     clip_notifies(
         &mut app,
@@ -219,6 +220,7 @@ fn notify_map_large_step_no_loss() {
             time,
             name: name.into(),
             payload: None,
+            duration: None,
         });
     }
     clip_notifies(
@@ -285,11 +287,13 @@ fn notify_map_footstep_equivalence() {
                 time: 0.25,
                 name: "Footstep_L".into(),
                 payload: None,
+                duration: None,
             },
             Notify {
                 time: 0.75,
                 name: "Footstep_R".into(),
                 payload: None,
+                duration: None,
             },
         ];
         for (i, step) in [
@@ -565,6 +569,7 @@ fn animation_plugin_routes_looping_clips_without_double_delivery() {
         time: 0.25,
         name: "Swing".into(),
         payload: None,
+        duration: None,
     });
     app.world_mut().entity_mut(rig).insert((
         Transform::IDENTITY,
@@ -1018,6 +1023,7 @@ fn notify_map_authored_montage_points_and_window_openings_deliver_once() {
         },
         MontageEventKind::WindowEnd {
             name: "SwingWindow".into(),
+            interrupted: false,
         },
         MontageEventKind::BranchPoint {
             name: "SwingBranch".into(),

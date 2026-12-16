@@ -681,7 +681,7 @@ pub fn zone_goal_ev(metered_ev: f32, target: EvTarget, compensation: f32) -> f32
 /// within the tolerance. `None` when the speed, `dt` or the tolerance is not
 /// positive and finite (the eye never gets there), or the count overflows `u32`.
 ///
-/// The darkening leg of the DO27 tunnel (6 EV at 1.5 EV/s and 30 fps, to within
+/// The darkening leg of the partner tunnel (6 EV at 1.5 EV/s and 30 fps, to within
 /// [`EXPOSURE_SETTLED_TOLERANCE_EV`]) is 96 steps, 3.2 s.
 ///
 /// ```

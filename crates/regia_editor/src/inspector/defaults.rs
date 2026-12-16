@@ -204,7 +204,9 @@ pub fn all_leaf_paths(value: &dyn PartialReflect) -> BTreeSet<String> {
 }
 
 /// [`modified_paths`] of `entity`'s live component against its [`baseline`] (every leaf,
-/// [`all_leaf_paths`], when there is no baseline); `None` when the entity lacks the component.
+/// [`all_leaf_paths`], when there is no baseline); `None` when the entity lacks the component. A
+/// script component whose mod is loaded gives its properties that differ from the declaration's
+/// defaults, as `props.<name>`.
 #[must_use]
 pub fn modified_fields(world: &World, entity: Entity, component: &str) -> Option<BTreeSet<String>> {
     let base = baseline(world, entity, component).map(|(_, base)| base);
@@ -215,6 +217,12 @@ pub fn modified_fields(world: &World, entity: Entity, component: &str) -> Option
         .or_else(|| registry.get_with_short_type_path(component))?;
     let reflect = registration.data::<regia_ecs::reflect::ReflectComponent>()?;
     let live = reflect.reflect(world.get_entity(entity).ok()?)?;
+    // A script component's fields are its declared properties (`props.<name>`).
+    if registration.type_info().type_path() == crate::lua_inspector::TYPE_PATH
+        && let Some(props) = crate::lua_inspector::modified_props(world, entity, live.as_partial_reflect())
+    {
+        return Some(props);
+    }
     Some(match base {
         Some(base) => modified_paths(live.as_partial_reflect(), base.as_ref()),
         None => all_leaf_paths(live.as_partial_reflect()),

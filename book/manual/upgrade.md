@@ -2,6 +2,8 @@
 
 <!-- index: regia upgrade-project -->
 
+v0.9.1 folds optional placed effect-input overrides into scene format v16, which is already one step past the v0.8.1 scene v15 (ADR-15125, ADR-7724). A v15 level, and a v16 level with no `LevelEffectInputs` resource, loads with no overrides. `regia upgrade-project` resaves `.level.ron` and `.prefab.ron` and does not invent overrides. A placed override now marks the level dirty until that level is saved. See [the release notes](../../docs/releases/v0.1.28-rv2-v09-edui-184-effect-parameters-fin.md#upgrade).
+
 v0.9.0 opens the 0.9 line. Run `regia upgrade-project --write` once: eleven content formats move one step
 (each with a migrator) and twelve new formats start at version 1; `motiondb-cooked` 4 needs a re-cook. Regia
 Physics is opt-in (`regia_physics/phys_v2`); rapier stays the default. See

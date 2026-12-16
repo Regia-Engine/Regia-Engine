@@ -554,11 +554,26 @@ const MODELING_DOCUMENT_RON: &str = "(format_version: 1, seed: Primitive(shape: 
     triangles: [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), \
     (2, 7, 6), (3, 0, 4), (3, 4, 7)], materials: [0, 0, 3, 3, 0, 0, 0, 0, 1, 1, 0, 0]))";
 
+const MODELING_DOCUMENT_V2_RON: &str = "(format_version: 2, seed: Primitive(shape: Box, size: (1.0, 1.0, 1.0)), \
+    export: Some(\"assets/models/crate.glb\"), mesh: (positions: [(-0.5, -0.5, -0.5), (0.5, -0.5, -0.5), \
+    (0.5, 0.5, -0.5), (-0.5, 0.5, -0.5), (-0.5, -0.5, 0.5), (0.5, -0.5, 0.5), (0.5, 0.5, 0.5), (-0.5, 0.5, 0.5)], \
+    uvs: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-0.0, 0.1), (1.0, 0.1), (0.75, 0.25), (0.0, 0.3333333)], \
+    triangles: [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), \
+    (2, 7, 6), (3, 0, 4), (3, 4, 7)], materials: [0, 0, 3, 3, 0, 0, 0, 0, 1, 1, 0, 0]), \
+    extra_uvs: [[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)]], \
+    uv_seams: [(0, 1), (2, 3)])";
+
 #[test]
 fn modeling_document_ron_never_panics() {
-    modeling_document_load(MODELING_DOCUMENT_RON).expect("the v1 fixture loads");
+    modeling_document_load(MODELING_DOCUMENT_RON).expect("the v1 fixture loads and migrates");
+    modeling_document_load(MODELING_DOCUMENT_V2_RON).expect("the v2 fixture loads");
     fuzz_text_loader(MODELING_DOCUMENT_RON, 0x1078_9001, N / 4, modeling_document_load);
-    fuzz_text_values_loader(MODELING_DOCUMENT_RON, 0x1078_9002, N / 4, modeling_document_load);
+    fuzz_text_values_loader(
+        MODELING_DOCUMENT_V2_RON,
+        0x1078_9002,
+        N / 4,
+        modeling_document_load,
+    );
     // The seeds' documents too (a different seed variant each).
     for shape in regia_asset_pipeline::modeling_document::PrimitiveShape::ALL {
         let doc =

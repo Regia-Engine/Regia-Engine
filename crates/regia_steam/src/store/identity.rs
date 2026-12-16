@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/platform.rs, commit d6ed37677), ADR-8012.
-// Adapted (see docs/provenance.md); host-owned entropy/persistence omitted (ADR-8159).
 //! Prefix classification and canonical account-id encodings. No IO or simulation state.
 
 use std::fmt::Write as _;

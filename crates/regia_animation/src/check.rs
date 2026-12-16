@@ -40,9 +40,16 @@ pub const JOINT_OUT_OF_RANGE: &str = "joint_out_of_range";
 pub const DUPLICATE_TRACK: &str = "duplicate_track";
 /// The clip declares root motion on a joint it has no track for (it extracts nothing).
 pub const ROOT_MOTION_TRACK_MISSING: &str = "root_motion_track_missing";
+/// A ranged notify's duration is negative, NaN or infinite; it plays as an instant notify.
+pub const BAD_NOTIFY_DURATION: &str = "bad_notify_duration";
+/// A ranged notify's window runs past the clip end; playback cuts it at the end.
+pub const NOTIFY_WINDOW_PAST_END: &str = "notify_window_past_end";
+/// A ranged notify's duration is positive but too short to move its end time past its start at
+/// float resolution; it plays as an instant notify (advisory).
+pub const NOTIFY_WINDOW_EMPTY: &str = "notify_window_empty";
 
 /// Every issue code [`check_clip`] can report.
-pub const ISSUE_CODES: [&str; 10] = [
+pub const ISSUE_CODES: [&str; 13] = [
     BAD_DURATION,
     NON_FINITE_KEY,
     UNSORTED_TIMES,
@@ -53,6 +60,9 @@ pub const ISSUE_CODES: [&str; 10] = [
     JOINT_OUT_OF_RANGE,
     DUPLICATE_TRACK,
     ROOT_MOTION_TRACK_MISSING,
+    BAD_NOTIFY_DURATION,
+    NOTIFY_WINDOW_PAST_END,
+    NOTIFY_WINDOW_EMPTY,
 ];
 
 /// One problem found in a clip.
@@ -75,6 +85,51 @@ impl ClipIssue {
 
 /// How far times may sit past the clip ends before they count as outside, seconds.
 const TIME_SLACK: f32 = 1e-4;
+
+/// The ranged-notify checks of notify `index`: the duration is finite and not negative, the
+/// window ends inside the clip, and it is long enough to be a window at all. Details name the
+/// clip and the notify index so a tool can point at the row.
+fn check_notify_window(clip: &AnimationClip, index: usize, issues: &mut Vec<ClipIssue>) {
+    let Some(notify) = clip.notifies.get(index) else {
+        return;
+    };
+    let Some(duration) = notify.duration else {
+        return;
+    };
+    let at = |what: String| format!("clip {:?} notify {index} ({:?}): {what}", clip.name, notify.name);
+    if !duration.is_finite() || duration < 0.0 {
+        issues.push(ClipIssue::new(
+            BAD_NOTIFY_DURATION,
+            at(format!(
+                "duration {duration} s is not a finite length of 0 s or more"
+            )),
+        ));
+        return;
+    }
+    if duration == 0.0 || !notify.time.is_finite() {
+        return;
+    }
+    let end = notify.time + duration;
+    if end <= notify.time {
+        issues.push(ClipIssue::new(
+            NOTIFY_WINDOW_EMPTY,
+            at(format!(
+                "duration {duration} s does not move the end past the start at {} s",
+                notify.time
+            )),
+        ));
+        return;
+    }
+    let clip_end = clip.duration;
+    if !clip_end.is_finite() || clip_end <= 0.0 || end > clip_end + TIME_SLACK {
+        issues.push(ClipIssue::new(
+            NOTIFY_WINDOW_PAST_END,
+            at(format!(
+                "window ends at {end} s, past the clip end at {clip_end} s"
+            )),
+        ));
+    }
+}
 
 /// Check a clip's key data, notifies and root-motion setup. With a `skeleton`, tracks are also
 /// checked against its joint count. Returns every issue found (empty when the clip is sound);
@@ -178,7 +233,8 @@ pub fn check_clip(clip: &AnimationClip, skeleton: Option<&Skeleton>) -> Vec<Clip
             |v| v.is_finite(),
         );
     }
-    for notify in &clip.notifies {
+    for (index, notify) in clip.notifies.iter().enumerate() {
+        check_notify_window(clip, index, &mut issues);
         let inside = notify.time.is_finite()
             && notify.time >= -TIME_SLACK
             && (!duration_ok || notify.time <= duration + TIME_SLACK);
@@ -376,6 +432,7 @@ mod tests {
             time: 1.0,
             name: "step".into(),
             payload: None,
+            duration: None,
         });
         let skeleton =
             Skeleton::from_local_bind(vec!["root".into()], vec![None], vec![translated(Vec3::ZERO)])
@@ -398,6 +455,7 @@ mod tests {
             time: 3.0,
             name: "late".into(),
             payload: None,
+            duration: None,
         });
         clip.root_motion = Some(RootMotionTrack {
             joint: 4,
@@ -479,5 +537,45 @@ mod tests {
         clip.tracks.truncate(1);
         clip.tracks[0] = track(0, vec![0.0, 0.5, 1.0], vec![Vec3::ZERO, Vec3::X, Vec3::ZERO]);
         assert_eq!(loop_seam(&clip), LoopSeam::default());
+    }
+
+    #[test]
+    fn ranged_notify_windows_are_checked_against_the_clip_and_name_the_row() {
+        let ranged = |time: f32, duration: f32| Notify {
+            time,
+            name: "swing".into(),
+            payload: None,
+            duration: Some(duration),
+        };
+        let mut clip = AnimationClip::empty("attack", 1.0);
+        clip.notifies.push(ranged(0.2, 0.3));
+        clip.notifies.push(ranged(0.8, 0.5));
+        clip.notifies.push(ranged(0.1, -0.2));
+        clip.notifies.push(ranged(0.1, f32::NAN));
+        clip.notifies.push(ranged(0.1, f32::INFINITY));
+        clip.notifies.push(ranged(0.5, 1e-12));
+        clip.notifies.push(ranged(0.5, 0.0));
+        let issues = check_clip(&clip, None);
+        assert_eq!(
+            codes(&issues),
+            vec![
+                NOTIFY_WINDOW_PAST_END,
+                BAD_NOTIFY_DURATION,
+                BAD_NOTIFY_DURATION,
+                BAD_NOTIFY_DURATION,
+                NOTIFY_WINDOW_EMPTY,
+            ]
+        );
+        for (issue, index) in issues.iter().zip([1, 2, 3, 4, 5]) {
+            assert!(issue.detail.contains("\"attack\""), "{}", issue.detail);
+            assert!(
+                issue.detail.contains(&format!("notify {index} ")),
+                "{}",
+                issue.detail
+            );
+        }
+        for code in [BAD_NOTIFY_DURATION, NOTIFY_WINDOW_PAST_END, NOTIFY_WINDOW_EMPTY] {
+            assert!(ISSUE_CODES.contains(&code));
+        }
     }
 }

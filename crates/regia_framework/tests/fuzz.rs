@@ -122,9 +122,8 @@ fn seq_ron_hostile_inputs_are_errors() {
     use regia_framework::sequencer::Sequence;
     let cases = [
         ("empty", ""),
-        // v6 is current since ADR-8105 (event tracks, the track lock); the next version is the
-        // future one (also checked against `SEQUENCE_FORMAT_VERSION` below, so the next bump cannot
-        // turn this case into a valid file).
+        // v7 is current (ADR-12509); 8 is the first future version. The check against
+        // `SEQUENCE_FORMAT_VERSION` below keeps a later bump from making this case a valid file.
         ("future version minimal", "(version: 8)"),
         ("future version", "(version: 4294967295, tracks: [])"),
         (
@@ -387,8 +386,7 @@ fn save_hostile_inputs_are_errors() {
 fn replay_v5_extensions_never_panic() {
     use regia_framework::replay_sim::ReplayFile;
     use regia_test_utils::fuzz::{FuzzRng, assert_no_panic, mutate_bytes};
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay/v5_extension.do27replay");
+    let path = regia_test_utils::replay_fixture_path("v5_extension").expect("fixture path");
     let fixture = std::fs::read(&path).expect("v5 fixture");
     assert_eq!(
         ReplayFile::parse(&fixture)

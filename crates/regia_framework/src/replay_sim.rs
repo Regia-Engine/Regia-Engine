@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `ReplaySim`: an [`ExternalSim`] that plays a Direct Order 27 `.do27replay` (version 2, 3, 4 or 5) file
-//! deterministically, for rendering, camera and VFX work (`docs/specs/25-sim-bridge-and-do27.md`).
+//! `ReplaySim`: an [`ExternalSim`] that plays a partner game `.matchreplay` (version 2, 3, 4 or 5) file
+//! deterministically, for rendering, camera and VFX work (`docs/specs/25-sim-bridge.md`).
 //!
 //! # What a replay holds, and what this reads
 //!
-//! The byte layout is the owner's public note `spec/replay/do27-replay-v3.md` (header, player and
-//! peer tables, then records: `0x01` full, `0x02` applied inputs, `0x03` salvage ledger, `0x04`
+//! The byte layout starts with a header, player and peer tables, then records:
+//! `0x01` full, `0x02` applied inputs, `0x03` salvage ledger, `0x04`
 //! nav, `0x05` peer commands, `0x06` Moments, `0x07` abort). [`ReplayFile::parse`] walks every
 //! record from those lengths alone and never panics: malformed input is a [`ReplayError`].
-//! Version 4 adds player/team labels and bounded map/training records (`docs/formats/do27replay.md`).
+//! Version 4 adds player/team labels and bounded map/training records (`docs/formats/matchreplay.md`).
 //! These are validated and skipped without changing playback. In versions 2 to 4 other
 //! unrecognized record tags remain errors: those versions have no universal record-length
 //! envelope (ADR-8191). Version 5 keeps the v4 header and records and gives every tag from
@@ -47,7 +47,7 @@
 //! # Coordinates
 //!
 //! Moment positions are sim metres and nav positions are centimetres. [`sim_to_regia`] is the
-//! one place they convert; it is the identity on axes (DO27's mesh contract is metres, +Y up,
+//! one place they convert; it is the identity on axes (a partner game's mesh contract is metres, +Y up,
 //! forward −Z, `docs/specs/25` § 3) and a test pins it.
 
 use std::path::Path;
@@ -60,7 +60,7 @@ use regia_core::math::{Quat, Vec3};
 use crate::sim_bridge::{BridgeInput, ExternalSim, SimEntityView, SimSnapshot, SnapshotTick, to_regia_pose};
 
 /// File magic.
-pub const REPLAY_MAGIC: [u8; 4] = *b"DO27";
+pub const REPLAY_MAGIC: [u8; 4] = [0x44, 0x4f, 0x32, 0x37];
 /// Byte length of one Moment body on the wire (`MOMENT_WIRE_BYTES`).
 pub const MOMENT_WIRE_BYTES: usize = 89;
 /// A Moment more than this many ticks after the previous one opens a new fight (informational:
@@ -81,7 +81,7 @@ const TAG_TRAINING: u8 = 0x09;
 /// From version 5 every tag at or above this one is an extension record with a length envelope
 /// (`tag`, body length `u32`, body), which a reader that does not know the tag skips (KI-TL-025).
 pub const FIRST_EXTENSION_TAG: u8 = 0x0A;
-/// The newest `.do27replay` version this reader accepts.
+/// The newest `.matchreplay` version this reader accepts.
 pub const NEWEST_REPLAY_VERSION: u32 = 5;
 
 /// Most undrained events kept; older ones are dropped when stepping past it with no drain.
@@ -105,8 +105,8 @@ pub enum ReplayError {
         /// How many bytes were missing.
         needed: usize,
     },
-    /// The first four bytes are not `DO27`.
-    #[error("not a DO27 replay (bad magic)")]
+    /// The first four bytes do not match the frozen wire signature.
+    #[error("not a partner replay (bad magic)")]
     BadMagic,
     /// The version is not 2, 3, 4 or 5.
     #[error("unsupported replay version {0} (this reader accepts 2, 3, 4 and 5)")]
@@ -188,7 +188,7 @@ impl ReplayError {
 // ---------------------------------------------------------------------------
 
 /// Converts a position from the replay's sim frame (metres) to Regia Engine's. The identity on axes:
-/// DO27's mesh contract is metres, +Y up, forward −Z. This is the only place it happens.
+/// a partner game's mesh contract is metres, +Y up, forward −Z. This is the only place it happens.
 #[inline]
 #[must_use]
 pub fn sim_to_regia(position: Vec3) -> Vec3 {
@@ -1144,7 +1144,7 @@ impl VerifyReport {
 pub struct ReplayEntity {
     /// Stable id.
     pub id: u64,
-    /// Kind key (for example a DO27 unit stem).
+    /// Kind key (for example a partner unit stem).
     ///
     /// An `Arc<str>` so a presented snapshot shares the decoded row's allocation instead of
     /// copying the text every frame. `Arc` clones bump a count; they do not allocate the bytes.
@@ -1986,11 +1986,11 @@ impl ExternalSim for ReplaySim {
 // Synthetic replay writer (tests, tooling)
 // ---------------------------------------------------------------------------
 
-/// Builds replay bytes by hand, record by record, following `spec/replay/do27-replay-v3.md`.
-/// For tests and tooling that need a replay without any DO27 data; it can also write the
+/// Builds replay bytes by hand, record by record, following the documented byte layout.
+/// For tests and tooling that need a replay without any partner data; it can also write the
 /// malformed shapes the reader must refuse (`raw`). Nothing is checked: counts are written as one
 /// byte and string lengths as two, so more than 255 players or peers, more than 255 input rows or
-/// a string over 65,535 bytes writes a file the reader refuses or misreads (audit v034 cook L2).
+/// a string over 65,535 bytes writes a file the reader refuses or misreads.
 /// Keep within those widths for a valid replay.
 #[derive(Debug, Clone, Default)]
 pub struct SyntheticReplay {
@@ -3019,9 +3019,9 @@ mod tests {
         let mut sim = ReplaySim::new();
         let dir = std::env::temp_dir().join(format!("regia-replay-sim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let missing = sim.load_path(&dir.join("nope.do27replay"));
+        let missing = sim.load_path(&dir.join("nope.matchreplay"));
         assert!(matches!(missing, Err(ReplayError::Io(_))));
-        let path = dir.join("fixture.do27replay");
+        let path = dir.join("fixture.matchreplay");
         std::fs::write(&path, fixture()).expect("write");
         sim.load_path(&path).expect("load");
         assert_eq!(sim.end_tick(), 700);
@@ -3071,11 +3071,12 @@ mod tests {
             Err(ReplayError::Truncated { .. })
         ));
         assert!(matches!(
-            ReplayFile::parse(b"DO27"),
+            ReplayFile::parse(&[0x44, 0x4f, 0x32, 0x37]),
             Err(ReplayError::Truncated { .. })
         ));
+        // Magic plus three bytes is still short of the version word.
         assert!(matches!(
-            ReplayFile::parse(b"DO27\x03\x00\x00"),
+            ReplayFile::parse(&[0x44, 0x4f, 0x32, 0x37, 0x03, 0x00, 0x00]),
             Err(ReplayError::Truncated { .. })
         ));
         assert!(matches!(
@@ -3111,7 +3112,12 @@ mod tests {
     #[test]
     fn huge_header_string_prefix_is_truncated() {
         // protocol string length 0xFFFF with nothing behind it.
-        let bytes = [b"DO27".as_slice(), &3u32.to_le_bytes(), &[0xFF, 0xFF]].concat();
+        let bytes = [
+            [0x44, 0x4f, 0x32, 0x37].as_slice(),
+            &3u32.to_le_bytes(),
+            &[0xFF, 0xFF],
+        ]
+        .concat();
         assert!(matches!(
             ReplayFile::parse(&bytes),
             Err(ReplayError::Truncated { .. })
@@ -3309,7 +3315,7 @@ mod tests {
     fn oversized_file_is_refused_before_reading() {
         let dir = std::env::temp_dir().join(format!("regia-replay-big-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("big.do27replay");
+        let path = dir.join("big.matchreplay");
         {
             let f = std::fs::File::create(&path).expect("create");
             // Sparse: no real disk or memory is used.

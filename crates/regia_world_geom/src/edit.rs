@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/terrain_deform.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1-118, mark: adapt (Stage B).
-// Edits: the cone and the clamp move from a cell grid to integer millimetres on the ground lattice (spec 121 § 6);
-// the berm takes the same profile raised; ceiling stop, mouth-ring clip, tile promotion, state hash and snapshot are
-// original; module docs rewritten.
 //! D1 ground edits, the mutable geometry state and its hash (spec 121 § 5.2 and § 6,
 //! ADR-8313).
 //!

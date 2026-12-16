@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/surface.rs and ir-sim/src/tunnels.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 122-270, mark: adapt (Stage B).
-// Edits: typed hits, settings, 16-entry buffers, overflow reporting, canonical ownership and lattice ground.
 //! Native, allocation-free column queries (spec 121 §5, ADR-8246).
 
 use crate::cooked::{TRI_FLAG_NO_SUPPORT, TriKind};
@@ -1019,7 +1016,11 @@ impl WorldGeom {
     /// Whether the selected span is covered by a lid above the point.
     #[must_use]
     pub fn covered_at(&self, state: &GeomState, x: f32, z: f32, y: f32) -> bool {
+        // A lid above `y` crosses this line somewhere from `y` up. When the segment grid's roof
+        // ranges show none can (ADR-8815, as `clamp_under_ceiling_contact`), the column query
+        // could only answer "uncovered": it is skipped.
         [x, z, y].iter().all(|v| v.is_finite())
+            && !self.clear_of_lids(state, x, z, y, f32::MAX)
             && self.support(state, x, z, y).ceiling.is_some_and(|lid| lid.y > y)
     }
     /// Highest layer floor with enough clearance or open sky; otherwise the ground.

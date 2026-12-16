@@ -2,8 +2,8 @@
 //! The Profiler panel (`docs/specs/83-prefab-profiler-volumes.md` § 4.3, ADR-2323, ADR-9740): a
 //! floating window (View → Profiler) with a source picker (edit world, play, a separate-process
 //! PIE child or a dev build, [`crate::profiler_source`]), the frame time, and six tabs: a flame
-//! view of the span call tree with the GPU passes; the per-thread Timeline of one frame
-//! ([`crate::thread_timeline`], ADR-7325); the 300-frame history with its hitches (click a frame to
+//! view of the span call tree with the GPU passes; the per-thread Timeline of the retained
+//! multi-frame strip ([`crate::thread_timeline`], ADR-7325, ADR-15101); the 300-frame history with its hitches (click a frame to
 //! freeze its spans); entity counts; memory per subsystem, owner, GPU allocation and asset type;
 //! and Compare, two opened captures diffed per span with the flame colored by the change. Capture writes `captures/<time>.rprof.json` under the project; Open reads one back. The
 //! agent twins are `profiler.*` and `editor.profiler_*` (`book/agents/profiler.md`).
@@ -306,17 +306,8 @@ pub fn timeline_data(world: &mut World, frame: u64) -> TimelineData {
     data
 }
 
-/// Fill of a timeline bar: by depth, merged runs gray.
-fn timeline_fill(rect: &crate::thread_timeline::ThreadRect) -> egui::Color32 {
-    if rect.count > 1 {
-        return egui::Color32::from_gray(150);
-    }
-    let shade = 90 + ((usize::from(rect.depth) * 37) % 120) as u8;
-    egui::Color32::from_rgb(70, shade, 210)
-}
-
 fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
-    use crate::thread_timeline::{ROW_HEIGHT, cached_strip_layout, frame_at_offset, rect_at};
+    use crate::thread_timeline::{ROW_HEIGHT, frame_at_offset, rect_at};
     use crate::timeline_geometry::{pan_by, zoom_about};
     let data = timeline_data(world, frame_nr);
     let local = matches!(data.source, "edit" | "pie");
@@ -400,12 +391,62 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
         });
         return;
     };
+    let _ = world.get_resource_or_insert_with(crate::profiler_range::ProfilerRangeState::default);
+    let Some((strip, auto_fit, depth)) = world
+        .get_resource_mut::<crate::profiler_range::ProfilerRangeState>()
+        .map(|mut state| {
+            let strip = state.retained_strip(data.source, &frame, &data.frames);
+            (strip, state.auto_fit, state.depth_clamp)
+        })
+    else {
+        return;
+    };
+    if auto_fit {
+        let mut view = world.get_resource_or_insert_with(ProfilerView::default);
+        view.timeline_view.zoom = 1.0;
+        view.timeline_view.pan = 0.0;
+    }
+    let effect = {
+        let mut carried = crate::profiler_timeline_ui::TimelineUiEffect::default();
+        egui::ScrollArea::vertical()
+            .id_salt("profiler_timeline_range_scroll")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                if let Some(mut state) = world.get_resource_mut::<crate::profiler_range::ProfilerRangeState>()
+                {
+                    carried = crate::profiler_timeline_ui::show_range_tools(
+                        ui,
+                        &mut state,
+                        strip.as_ref(),
+                        data.source,
+                    );
+                }
+            });
+        carried
+    };
+    crate::profiler_csv::flush_timeline_export(world, &strip);
+    if let Some(mut framed) = effect.frame_view {
+        framed.width = ui.available_width().max(100.0);
+        world
+            .get_resource_or_insert_with(ProfilerView::default)
+            .timeline_view = framed;
+        if let Some(mut state) = world.get_resource_mut::<crate::profiler_range::ProfilerRangeState>() {
+            state.auto_fit = false;
+        }
+    }
     let width = ui.available_width().max(100.0);
     let layout = {
         let mut view = world.get_resource_or_insert_with(ProfilerView::default);
         view.timeline_view.width = width;
         let v = view.timeline_view;
-        cached_strip_layout(&mut view.timeline_layout, data.source, &frame, &data.frames, &v)
+        crate::thread_timeline::cached_strip_layout_clamped(
+            &mut view.timeline_layout,
+            data.source,
+            &frame,
+            &data.frames,
+            &v,
+            depth.max_depth(),
+        )
     };
     ui.weak(tr!(
         "ed-profiler-panel-ms-spans-on-threads-bars",
@@ -422,46 +463,102 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
     ));
     let height = layout.rows.max(1) as f32 * ROW_HEIGHT;
     let (area, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+    crate::canvas_keys::name_canvas(
+        ui.ctx(),
+        response.id,
+        &tr!(
+            "ed-profiler-panel-timeline-canvas",
+            "Timeline, { $frames } frames",
+            frames = data.frames.len()
+        ),
+    );
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let view = world
+        .get_resource::<ProfilerView>()
+        .map(|v| v.timeline_view)
+        .unwrap_or_default()
+        .clamped();
+    let _paint = tracing::info_span!("profiler_timeline_paint", bars = layout.rects.len()).entered();
     let painter = ui.painter_at(area);
-    for rect in &layout.rects {
-        let bar = egui::Rect::from_min_size(
-            area.min + egui::vec2(rect.x, rect.row as f32 * ROW_HEIGHT),
-            egui::vec2(rect.width.max(1.0), ROW_HEIGHT - 1.0),
-        );
-        painter.rect_filled(bar, 1.0, timeline_fill(rect));
-        if rect.width > 40.0 {
-            painter.text(
-                bar.left_center() + egui::vec2(2.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                rect.label(),
-                egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS),
-                egui::Color32::BLACK,
+    {
+        let state = world.get_resource::<crate::profiler_range::ProfilerRangeState>();
+        let selected_range = state.as_ref().and_then(|s| s.selected_range);
+        let color_mode = state.as_ref().map(|s| s.color_mode).unwrap_or_default();
+        let min_ms = layout
+            .rects
+            .iter()
+            .map(|rect| rect.duration_ms())
+            .fold(f64::INFINITY, f64::min);
+        let max_ms = layout
+            .rects
+            .iter()
+            .map(|rect| rect.duration_ms())
+            .fold(0.0_f64, f64::max);
+        if let Some(range) = selected_range {
+            let span = (layout.window_ns.1.saturating_sub(layout.window_ns.0)).max(1) as f32;
+            let at = |t: u64| (t.saturating_sub(layout.window_ns.0) as f32 / span * width).clamp(0.0, width);
+            let x0 = area.min.x + at(range.start_ns);
+            let x1 = area.min.x + at(range.end_ns);
+            if x1 > x0 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x0, area.min.y), egui::pos2(x1, area.max.y)),
+                    0.0,
+                    tokens.accents.select.gamma_multiply(0.25),
+                );
+            }
+        }
+        for rect in &layout.rects {
+            let thread = layout
+                .threads
+                .get(rect.thread)
+                .map_or("", |thread| thread.name.as_str());
+            let visual = state
+                .as_ref()
+                .map_or(crate::profiler_range::SpanVisualState::Normal, |s| {
+                    s.classify_bar(&rect.name, thread, rect.start_ns, rect.end_ns, rect.depth)
+                });
+            let fill = crate::profiler_timeline_ui::bar_fill(
+                &tokens,
+                &rect.name,
+                crate::profiler_timeline_ui::BarPaint {
+                    mode: color_mode,
+                    visual,
+                    duration_ms: rect.duration_ms(),
+                    count: rect.count,
+                    min_ms,
+                    max_ms,
+                },
             );
+            let bar = egui::Rect::from_min_size(
+                area.min + egui::vec2(rect.x, rect.row as f32 * ROW_HEIGHT),
+                egui::vec2(rect.width.max(1.0), ROW_HEIGHT - 1.0),
+            );
+            painter.rect_filled(bar, 1.0, fill);
+            if rect.width > 40.0 {
+                painter.text(
+                    bar.left_center() + egui::vec2(2.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    rect.label(),
+                    egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS),
+                    tokens.text,
+                );
+            }
         }
     }
     for (i, thread) in layout.threads.iter().enumerate() {
         let y = area.min.y + thread.first_row as f32 * ROW_HEIGHT;
         if i > 0 {
-            painter.hline(
-                area.x_range(),
-                y,
-                egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
-            );
+            painter.hline(area.x_range(), y, egui::Stroke::new(1.0, tokens.line));
         }
         painter.text(
             egui::pos2(area.max.x - 2.0, y + 1.0),
             egui::Align2::RIGHT_TOP,
             &thread.name,
             egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS),
-            egui::Color32::GRAY,
+            tokens.muted,
         );
     }
     // The strip's frame boundaries (ADR-7409): a line and the frame number at each frame start.
-    let view = world
-        .get_resource::<ProfilerView>()
-        .map(|v| v.timeline_view)
-        .unwrap_or_default()
-        .clamped();
     if data.frames.len() > 1 {
         let span = (layout.window_ns.1.saturating_sub(layout.window_ns.0)).max(1) as f32;
         let at = |t: u64| {
@@ -469,17 +566,13 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
         };
         for strip_frame in &data.frames {
             let x = area.min.x + at(strip_frame.start_ns);
-            painter.vline(
-                x,
-                area.y_range(),
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 140, 40)),
-            );
+            painter.vline(x, area.y_range(), egui::Stroke::new(1.0, tokens.accents.unsaved));
             painter.text(
                 egui::pos2(x + 2.0, area.min.y + 1.0),
                 egui::Align2::LEFT_TOP,
                 strip_frame.number.to_string(),
                 egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS),
-                egui::Color32::from_rgb(230, 170, 80),
+                tokens.accents.unsaved,
             );
         }
     }
@@ -501,6 +594,7 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
     if !mark_hover.is_empty() {
         let _ = response.clone().on_hover_text(mark_hover.join("\n"));
     }
+    let mut navigated = false;
     let hover = response.hover_pos();
     if let Some(pos) = hover {
         let row = ((pos.y - area.min.y) / ROW_HEIGHT) as usize;
@@ -544,19 +638,35 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
             (scroll * 0.01).exp()
         };
         if (factor - 1.0).abs() > f32::EPSILON {
+            navigated = true;
             let mut view = world.get_resource_or_insert_with(ProfilerView::default);
             view.timeline_view = zoom_about(view.timeline_view, factor, pos.x - area.min.x);
         }
     }
     if response.dragged() {
+        navigated = true;
         let dx = response.drag_delta().x;
         let mut view = world.get_resource_or_insert_with(ProfilerView::default);
         view.timeline_view = pan_by(view.timeline_view, dx);
     }
+    if navigated
+        && let Some(mut state) = world.get_resource_mut::<crate::profiler_range::ProfilerRangeState>()
+    {
+        state.auto_fit = false;
+    }
     // UI site (click holds the frame under the pointer: in a strip the frame drawn there, else the
     // shown frame): view state; the agent reads it as `held` from `editor.profiler_timeline` and
-    // holds a frame with its `frame` parameter.
-    if response.clicked() {
+    // holds a frame with its `frame` parameter. A double-click isolates the bar and does not hold.
+    if response.double_clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let row = ((pos.y - area.min.y) / ROW_HEIGHT) as usize;
+            if let Some(rect) = rect_at(&layout, pos.x - area.min.x, row)
+                && let Some(mut state) = world.get_resource_mut::<crate::profiler_range::ProfilerRangeState>()
+            {
+                state.toggle_isolate(&rect.name);
+            }
+        }
+    } else if response.clicked() {
         let clicked = response
             .interact_pointer_pos()
             .and_then(|pos| {
@@ -567,6 +677,11 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
             .get_resource_or_insert_with(ProfilerView::default)
             .timeline_frame = Some(clicked);
     }
+    // Task links for the frame this tab is showing. Toggles and selection are view state,
+    // not an undo command. A multi-frame strip passes the combined frame record.
+    let mut task_ui =
+        world.get_resource_or_insert_with(crate::profiler_task_graph_ui::TaskGraphUiState::default);
+    crate::profiler_task_graph_ui::show_task_links(ui, &mut task_ui, frame.as_ref());
 }
 
 /// Paints a flame view; `colors` maps a span path to its delta (ms) for Compare.
@@ -658,6 +773,7 @@ fn draw_flame_in(
 }
 
 fn source_picker(ui: &mut egui::Ui, world: &mut World) {
+    crate::sessions_panel::profiler_session_sources(ui, world);
     let current = world
         .get_resource::<ProfilerView>()
         .map(|v| v.source().clone())
@@ -854,6 +970,18 @@ pub fn history_bar_color(
 fn history_tab(ui: &mut egui::Ui, world: &mut World, data: &SourceData) {
     use crate::profiler_model::{hitch_threshold_ms, hitches, median_ms};
     let samples = &data.history;
+    crate::profiler_csv::ui_export(
+        ui,
+        world,
+        &crate::agent_parity::PROFILER_EXPORT_CSV,
+        "frame_history",
+        samples.len(),
+        80,
+        || {
+            let rows = crate::profiler_csv::frame_history_rows(samples);
+            regia::telemetry::csv_table::frame_history_csv(&rows)
+        },
+    );
     if samples.is_empty() {
         ui.label(tr!(
             "ed-profiler-panel-no-frames-recorded-yet",
@@ -934,7 +1062,9 @@ fn history_tab(ui: &mut egui::Ui, world: &mut World, data: &SourceData) {
             ));
         }
     }
-    crate::profiler_modules::mark_list(ui, world, &marks);
+    if let Some(index) = crate::profiler_modules::mark_list(ui, world, &marks) {
+        crate::profiler_source::freeze_history(world, Some(index), samples);
+    }
     ui.separator();
     let rows = hitches(samples, threshold);
     ui.label(tr!(
@@ -1084,12 +1214,15 @@ fn compare_tab(ui: &mut egui::Ui, world: &World) {
 /// Draws the window when the panel is open (called every editor frame). The source is read once
 /// per repaint inside the `profiler_panel` span ([`frame_data`]).
 pub fn window(ctx: &egui::Context, world: &mut World) {
+    if !world
+        .get_resource::<ProfilerPanel>()
+        .is_some_and(|panel| panel.open)
+    {
+        return;
+    }
     let Some(mut panel) = world.get_resource::<ProfilerPanel>().cloned() else {
         return;
     };
-    if !panel.open {
-        return;
-    }
     let _span = tracing::info_span!("profiler_panel").entered();
     let data = frame_data(world, ctx.cumulative_frame_nr());
     crate::profiler_modules::collect(world, ctx.cumulative_frame_nr());
@@ -1123,11 +1256,15 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 // UI site: agent twin `profiler.capture { path }`.
                 if ui.button(tr!("ed-profiler-panel-capture", "Capture")).clicked() {
                     panel.status = match capture_to_project(world) {
-                        Ok(path) => format!("wrote {}", path.display()),
+                        Ok(path) => {
+                            crate::profiler_captures::note_written(world, &path);
+                            format!("wrote {}", path.display())
+                        }
                         Err(err) => err,
                     };
                 }
                 capture_row(ui, world);
+                crate::profiler_captures::show_capture_menu(ui, world);
             });
             if !panel.status.is_empty() {
                 ui.weak(&panel.status);
@@ -1819,16 +1956,20 @@ mod tests {
         world.resource_mut::<ProfilerView>().timeline_frames = 3;
         let ctx = egui::Context::default();
         let size = [900.0, 400.0];
+        // The timeline canvas by its accessible name: the tab draws more below it (task links).
         let draw = |world: &mut World, events: Vec<egui::Event>| -> egui::Rect {
-            let mut drawn = egui::Rect::NOTHING;
-            let _ = crate::canvas_keys::test_input::frame(&ctx, size, events, |ui| {
+            let update = crate::canvas_keys::test_input::frame(&ctx, size, events, |ui| {
                 let nr = ui.ctx().cumulative_frame_nr();
                 timeline_tab(ui, world, nr);
-                drawn = ui.min_rect();
             });
-            drawn
+            crate::canvas_keys::test_input::bounds_of(&update, egui::accesskit::Role::Canvas, "Timeline,")
+                .unwrap_or(egui::Rect::NOTHING)
         };
         let drawn = draw(&mut world, Vec::new());
+        assert!(
+            drawn.is_positive(),
+            "the timeline canvas is in the AccessKit tree"
+        );
         let (frames, total, width) = {
             let view = world.resource::<ProfilerView>();
             let (_, data) = view.timeline_data.clone().expect("the tab read its timeline");

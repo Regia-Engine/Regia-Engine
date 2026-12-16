@@ -3,7 +3,7 @@
 //! frame then draws a material's pre-compressed map instead of falling back to RGBA8.
 //!
 //! Regression: `RenderDevice::new` never requested `TEXTURE_COMPRESSION_BC` (nor ASTC or
-//! ETC2), so every engine-created device (the runtime's, DO27's shell) uploaded uncompressed
+//! ETC2), so every engine-created device (the runtime's, a partner game's shell) uploaded uncompressed
 //! maps; only harnesses that requested BC themselves got the compressed path.
 
 use std::sync::Arc;

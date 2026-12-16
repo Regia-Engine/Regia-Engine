@@ -158,10 +158,19 @@ Codes are lowercase and listed by `errors.explain`.
 `utility_panel_driver_failed`, `utility_panel_method_refused` and `utility_panel_call_failed` arrive in the
 command result (`ran[].code`, `status.code`), not as the reply's error: the input itself was delivered.
 
+## Layouts and workspaces
+
+Utility panel tabs are saved and restored with project layouts, user default layouts, named layouts and user workspaces
+(`editor-layout` v4, ADR-12507, ADR-14111). Each utility tab is stored as `utility:<id>` (for example
+`utility:starter/rename_with_prefix`). Restoring a layout or switching to a user workspace loads each utility panel
+definition into its saved docked or floating slot; a definition that no longer exists in the project is dropped.
+`editor.layout_apply { layout }` reports the dropped ids in `queued[].apply.dropped` and, once applied, in
+`layout_get.dropped`; the workspace loaders drop them with a log line and no reply key. Pane and layout methods (`editor.tab_overflow`, `editor.maximize_panel`, `editor.panel_replace`,
+`editor.layout_join`, `editor.layout_swap`, `editor.layout_apply { open | hide }`) accept `utility:<id>` like any
+other panel id.
+
 ## Known limits
 
-- Utility panel tabs are not saved in layouts; reopen them from Window → Utility Panels. Saving them needs a new tab
-  id in the layout file (`editor-layout`, a frozen editor format): listed for format batch 3 (ADR-10216).
 - A Lua driver reads the results of its calls through the `results` event (above); a logic graph driver cannot, it
   sees only the command's context.
 - A panel's document is laid out at the sidecar's authored `size` and is not reflowed to the tab size; making `size`

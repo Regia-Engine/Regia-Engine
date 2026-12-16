@@ -371,8 +371,12 @@ pub fn read_preview(
     let device = world
         .get_resource::<regia_render::RenderDevice>()
         .ok_or(PreviewError::NoDevice)?;
-    let texels = regia_render::read_texels(device, label, mip, layer).map_err(PreviewError::Inspect)?;
-    Ok(preview_image(&texels, channel, max))
+    let read =
+        regia_render::read_texels_preview(device, label, mip, layer, max).map_err(PreviewError::Inspect)?;
+    let mut image = preview_image(&read.texels, channel, max);
+    image.source_width = read.source_width;
+    image.source_height = read.source_height;
+    Ok(image)
 }
 
 /// Every registered target with its usage flags.
@@ -472,9 +476,22 @@ pub fn browser_ui(ui: &mut egui::Ui, world: &mut World) {
 /// [`browser_ui`] over `rows` (the tests pass a fixed list: the registry is process-wide).
 fn rows_ui(ui: &mut egui::Ui, world: &mut World, rows: &[GpuRow], backend: Option<&str>) {
     use crate::agent_parity::{
-        PROFILER_GPU_CHANNEL, PROFILER_GPU_LIVE, PROFILER_GPU_MIP_DOWN, PROFILER_GPU_MIP_UP,
-        PROFILER_GPU_REFRESH, action_button, action_enabled, action_selectable, action_toggle,
+        PROFILER_EXPORT_CSV, PROFILER_GPU_CHANNEL, PROFILER_GPU_LIVE, PROFILER_GPU_MIP_DOWN,
+        PROFILER_GPU_MIP_UP, PROFILER_GPU_REFRESH, action_button, action_enabled, action_selectable,
+        action_toggle,
     };
+    crate::profiler_csv::ui_export(
+        ui,
+        world,
+        &PROFILER_EXPORT_CSV,
+        "gpu_memory",
+        rows.len(),
+        120,
+        || {
+            let converted = crate::profiler_csv::gpu_memory_rows(rows);
+            regia::telemetry::csv_table::gpu_memory_csv(&converted)
+        },
+    );
     let mut b = world.get_resource_or_insert_with(GpuBrowser::default).clone();
     let total: u64 = rows.iter().map(|r| r.bytes).sum();
     ui.label(tr!(
@@ -659,19 +676,29 @@ fn u32_param(params: &Value, key: &str, default: u32, code: &'static str) -> Res
     }
 }
 
-/// `editor.gpu_resources { action, label?, mip?, layer?, channel?, max_size?, top?, pixels? }`.
+/// `editor.gpu_resources { action, label?, mip?, layer?, channel?, max_size?, top?, pixels?, format? }`.
 fn gpu_resources(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    // A bad format refuses before list or preview runs. Preview ignores a valid csv request.
+    let inline_csv = crate::profiler_csv::csv_inline_want(params)?;
     match params.get("action").and_then(Value::as_str).unwrap_or_default() {
         "list" => {
             let top = u32_param(params, "top", 200, "gpu_bad_top")?.clamp(1, 5000) as usize;
             let (rows, backend) = current_rows(world);
             let total: u64 = rows.iter().map(|r| r.bytes).sum();
-            Ok(json!({
+            let listed: Vec<GpuRow> = rows.iter().take(top).cloned().collect();
+            let mut answer = json!({
                 "backend": backend,
                 "total_bytes": total,
                 "count": rows.len(),
-                "resources": rows.iter().take(top).map(row_json).collect::<Vec<_>>(),
-            }))
+                "resources": listed.iter().map(row_json).collect::<Vec<_>>(),
+            });
+            if inline_csv {
+                let converted = crate::profiler_csv::gpu_memory_rows(&listed);
+                let text = regia::telemetry::csv_table::gpu_memory_csv(&converted)
+                    .map_err(|err| refused("profiler_write_failed", err.to_string()))?;
+                answer = crate::profiler_csv::attach_inline_csv(answer, listed.len(), text);
+            }
+            Ok(answer)
         }
         "preview" => {
             let label = params
@@ -783,6 +810,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     kind: "boolean",
                     required: false,
                     description: "preview: answer the RGBA8 pixels, row-major (default false).",
+                },
+                ParamSchema {
+                    name: "format",
+                    kind: "string",
+                    required: false,
+                    description: "list: csv attaches the listed rows as inline CSV. Absent keeps the JSON answer. Any other value is profiler_bad_format. preview ignores csv.",
                 },
             ],
             result: "list: { backend, total_bytes, count, resources: [{ label, kind, format, usage, width, height, layers, mips, bytes, count, owner, category, previewable }] }; preview: { label, mip, layer, channel, width, height, source_width, source_height, pixels: [[r, g, b, a]] | null }",
@@ -1231,5 +1264,29 @@ mod tests {
             "the preview follows the selection"
         );
         assert_eq!(shown.image.as_ref().map(|i| (i.width, i.height)), Ok((256, 256)));
+    }
+
+    /// ADR-15790: `editor.gpu_resources` stays read-only and never writes CSV files on disk.
+    #[test]
+    fn gpu_resources_csv_stays_inline_and_writes_no_file() {
+        let root = regia_test_utils::unique_temp_dir("gpu-browser-inline-csv");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let out = gpu_resources(
+            &mut world,
+            &json!({
+                "action": "list",
+                "format": "csv",
+                "path": "captures/profiler/should_not_exist.csv"
+            }),
+        )
+        .expect("inline csv");
+        assert!(out["csv"].as_str().is_some());
+        assert!(out.get("path").is_none());
+        assert!(!root.join("captures/profiler/should_not_exist.csv").exists());
+        assert!(!root.join("captures/profiler/gpu_memory.csv").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

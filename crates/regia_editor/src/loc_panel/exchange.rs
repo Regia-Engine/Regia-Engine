@@ -33,6 +33,16 @@ pub fn filter_name(filter: ExportFilter) -> &'static str {
     }
 }
 
+/// An export filter's label in the editor's language (the panel's picker).
+#[must_use]
+pub fn filter_label(filter: ExportFilter) -> String {
+    match filter {
+        ExportFilter::All => tr!("ed-loc-panel-filter-all", "all"),
+        ExportFilter::Untranslated => tr!("ed-loc-panel-filter-untranslated", "untranslated"),
+        ExportFilter::Stale => tr!("ed-loc-panel-filter-stale", "stale"),
+    }
+}
+
 /// Parses an export filter name.
 ///
 /// # Errors
@@ -54,8 +64,8 @@ pub fn parse_filter(name: &str) -> Result<ExportFilter, PanelError> {
 #[must_use]
 pub fn format_name(format: ExchangeFormat) -> &'static str {
     match format {
-        ExchangeFormat::Po => "po",
-        ExchangeFormat::Xliff => "xliff",
+        ExchangeFormat::Po => "po",       // l10n: verbatim
+        ExchangeFormat::Xliff => "xliff", // l10n: verbatim
     }
 }
 

@@ -2,7 +2,7 @@
 //! GPU particle VFX, projected decals, cosmetic debris events and camera shake.
 //!
 //! Specification: `docs/specs/26-terrain-vfx-highend.md` § 3 (VFX, decals, destruction) and the
-//! DO27 event set of `docs/specs/25-sim-bridge-and-do27.md` § 4. Physics-backed debris lives in
+//! partner game event set of `docs/specs/25-sim-bridge.md` § 4. Physics-backed debris lives in
 //! `regia_physics` (cosmetic-only subset, `docs/specs/15-physics.md` § 1); this crate spawns
 //! everything else.
 //!
@@ -22,7 +22,7 @@
 //! - [`scene`]: the ECS-facing [`scene::VfxScene`] + [`plugin::VfxPlugin`] that tie it together.
 //! - [`entry`]: atmospheric entry streak (bolide head, ionised trail, dust train, shed pieces, dark flight).
 //! - [`shake`]: trauma-decayed camera shake driven by [`shake::CameraShakeRequest`] messages.
-//! - [`showcase`]: the DO27 reference effect set (also used by `samples/vfx_lab` and the
+//! - [`showcase`]: the partner game reference effect set (also used by `samples/vfx_lab` and the
 //!   offscreen evidence suite), with atmosphere-aware explosion and smoke variants.
 //! - [`medium`]: the level's air for effects ([`medium::VfxMedium`]: airless, Mars, Earth, and
 //!   gravity); the scene plays `name@airless` / `name@mars` variants by default.
@@ -30,9 +30,9 @@
 //!   up under hulls, scaled by height and footprint, atmosphere-aware.
 //! - [`plume`]: engine and thruster plumes ([`plume::ThrusterPlume`]) per atmosphere: shimmer and
 //!   a faint exhaust in air, a thin plume on Mars, only the nozzle glow (lighting the ground when
-//!   low) airless; keyed to DO27's ducts and jetpacks.
+//!   low) airless; keyed to a partner game's ducts and jetpacks.
 //! - [`combat`]: weapon hits on hulls, buildings and glass ([`combat::WeaponHit`], feeding
-//!   glass-damage), muzzle flashes and tracers that read in daylight, keyed to DO27's weapons.
+//!   glass-damage), muzzle flashes and tracers that read in daylight, keyed to a partner game's weapons.
 //! - [`crash`]: crash and impact effects that scale from a vehicle crash to a large surface
 //!   explosion ([`crash::CrashScale`]): fireball and flash, condensation shell, blast ring, base
 //!   surge, ejecta, mushroom column, ground fires and a first-contact puff, on a clock with
@@ -141,8 +141,8 @@ pub use decal_strip::{DecalStrip, sample_quadratic};
 pub use entry_runtime::{EntryStreak, EntryStreakPlugin};
 pub use fire_light::{CrashFires, FireLight, FireLightInstance, FireLightSample, FireLights};
 pub use format::{
-    EventSpawnDef, EventTrigger, VFX_FORMAT_VERSION, VfxFormatError, VfxSystemDef, vfx_migration_sources,
-    vfx_schema_fingerprint,
+    EventSpawnDef, EventTrigger, VFX_FORMAT_VERSION, VfxFormatError, VfxParamBinding, VfxParamDef,
+    VfxParamValue, VfxSystemDef, vfx_migration_sources, vfx_schema_fingerprint,
 };
 pub use gpu::events::PoolParticle;
 pub use gpu::{EmitterGpu, VfxCamera, VfxError, VfxGpu, VfxProfile, VfxWarmReport, vfx_warm_job};
@@ -199,3 +199,11 @@ pub use damage_atlas::{
 pub use damage_atlas::{damage_decal_cell_image, damage_decal_cell_key};
 pub use decal::DECAL_FOOTSTEP_NAMES_MAX;
 pub use decal_format::{DECAL_SURFACE_NAME_MAX, validate_surface_name};
+pub use probe::{DeterministicEffectSim, apply_param_overrides};
+// Named effect inputs: three layers over the v9 parameter list (ADR-15107).
+pub mod inputs;
+pub use inputs::{
+    EffectInputState, InputError, InputOrder, InputStage, InputTrackKey, OverrideLayer, apply_orders,
+    load_saved_overrides, sample_track, saved_overrides,
+};
+pub use probe::ParticleReadback;

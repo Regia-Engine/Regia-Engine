@@ -132,6 +132,9 @@ pub struct Runner {
     settle: bool,
     done: bool,
     started: bool,
+    /// Set when [`Runner::begin_set`] runs for the current [`Runner::start`]. Stays false when
+    /// [`Runner::finish_after_current`] cancels a start before the first tick.
+    opened_set: bool,
     total: usize,
     finished_count: usize,
     iterations: u64,
@@ -156,6 +159,7 @@ impl Default for Runner {
             settle: false,
             done: false,
             started: false,
+            opened_set: false,
             total: 0,
             finished_count: 0,
             iterations: 0,
@@ -192,6 +196,26 @@ impl Runner {
         self.pending_start = Some((selection, opts));
         self.done = false;
         self.started = true;
+        self.opened_set = false;
+    }
+
+    /// Whether the current start has finished, including one cancelled before any test opened.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Whether the current start reached discovery. False until the first tick, and false when
+    /// [`Runner::finish_after_current`] cancelled the start before that tick.
+    #[must_use]
+    pub fn has_opened_set(&self) -> bool {
+        self.opened_set
+    }
+
+    /// The test that is open, if one is.
+    #[must_use]
+    pub fn current_test_name(&self) -> Option<&str> {
+        self.current.as_ref().map(|cur| cur.entry.name.as_str())
     }
 
     /// Whether a run is queued or in progress (the run condition of the tick system).
@@ -276,7 +300,28 @@ impl Runner {
         }
     }
 
+    /// Ends the run after the current test: that test runs to its own verdict and teardown, the
+    /// tests still queued are dropped (they stay out of the report, so a caller lists them as not
+    /// run), and a looped set does not restart. A run that has not opened a test yet ends at once.
+    pub fn finish_after_current(&mut self) {
+        self.queue.clear();
+        self.shared.opts.looped = false;
+        if self.pending_start.take().is_some() && self.current.is_none() {
+            self.done = true;
+            self.started = false;
+        }
+    }
+
+    /// The step the current test is in: the last step it recorded, if any.
+    pub fn current_step(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .and_then(|cur| cur.steps.last())
+            .map(|step| step.name.as_str())
+    }
+
     fn begin_set(&mut self, world: &mut World, selection: Selection, mut opts: RunOptions) {
+        self.opened_set = true;
         self.report = TestReport::new(self.build.clone(), opts.seed);
         let loaded = match &opts.project_root {
             Some(root) if !opts.level.is_empty() => {
@@ -391,7 +436,7 @@ impl Runner {
     }
 
     fn open(&mut self, world: &mut World, mut entry: DiscoveredTest) {
-        if entry.test.tags.iter().any(|t| t == "isolated")
+        if (self.shared.opts.reload_each_test || entry.test.tags.iter().any(|t| t == "isolated"))
             && let Some(reload) = self.shared.hooks.reload_level
         {
             match reload(world) {

@@ -101,10 +101,17 @@ impl FrameRenderer {
         };
         {
             let _span = tracing::info_span!("mesh_occluders").entered();
-            *self.mesh_occluder_block = match sky_ambient {
+            let host_budget = self.far_occluder_budget();
+            let (backend, capacity) = crate::far_occluder_capacity(&d.limits(), host_budget);
+            self.mesh_occluder_far_diag = crate::OccluderFarDiagnostics {
+                backend,
+                capacity,
+                host_budget,
+            };
+            let block = match sky_ambient {
                 Some(sky_ambient) if !self.mesh_occluders.is_empty() => {
                     let travel = directional.direction;
-                    crate::MeshOccluderBlock::build(
+                    crate::MeshOccluderBlock::build_with_far_band_into(
                         &self.mesh_occluders,
                         &crate::OccluderLighting {
                             toward_sun: [-travel[0], -travel[1], -travel[2]],
@@ -113,10 +120,16 @@ impl FrameRenderer {
                             fill: fill_light,
                             eye: scene.eye,
                         },
+                        capacity,
+                        &mut self.mesh_occluder_far_band,
                     )
                 }
-                _ => crate::MeshOccluderBlock::default(),
+                _ => {
+                    self.mesh_occluder_far_band.blobs.clear();
+                    crate::MeshOccluderBlock::default()
+                }
             };
+            *self.mesh_occluder_block = block;
             if let Some(buf) = self.mesh_occluder_buf.as_ref() {
                 crate::staging::defer_if_changed(
                     &mut self.belt,
@@ -126,7 +139,62 @@ impl FrameRenderer {
                     bytemuck::bytes_of(&*self.mesh_occluder_block),
                 );
             }
+            if backend == crate::OccluderFarBackend::Storage {
+                let needed = self.mesh_occluder_far_band.len().max(1);
+                if self.mesh_occluder_far_buf.is_none() || needed > self.mesh_occluder_far_cap {
+                    let next_cap = needed.next_power_of_two().min(capacity.max(1)).max(needed);
+                    let byte_len = (next_cap * size_of::<crate::FarOccluderBlob>()) as u64;
+                    self.mesh_occluder_far_buf = Some(d.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mesh occluders far"),
+                        size: byte_len,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.mesh_occluder_far_cap = next_cap;
+                    self.mesh_occluder_far_bytes.clear();
+                    self.mesh_occluder_far_gen = self.mesh_occluder_far_gen.wrapping_add(1);
+                }
+                if let Some(buf) = self.mesh_occluder_far_buf.as_ref() {
+                    let zero_blob = crate::FarOccluderBlob::default();
+                    let bytes = if self.mesh_occluder_far_band.is_empty() {
+                        bytemuck::bytes_of(&zero_blob)
+                    } else {
+                        self.mesh_occluder_far_band.as_bytes()
+                    };
+                    crate::staging::defer_if_changed(
+                        &mut self.belt,
+                        d,
+                        &mut self.mesh_occluder_far_bytes,
+                        buf,
+                        bytes,
+                    );
+                }
+            }
         }
+
+        // Without the bake, shared draws light with the flat ambient in the procedural sky's
+        // zenith and ground colors (`utils.wgsl` `sky_color`); a tinted ambient
+        // (`FrameRenderer::set_ambient_tint`) hands them that pair already tinted, and an ambient
+        // color (`FrameRenderer::set_ambient_color`) replaces both with that one color. Frames with
+        // neither keep `None`, the draws' own flat fallback.
+        let shared_sky_ambient = sky_ambient.or_else(|| {
+            (self.ambient_tint.is_some() || self.ambient_color.is_some()).then(|| {
+                const ZENITH: [f32; 3] = [0.20, 0.40, 0.92];
+                const GROUND: [f32; 3] = [0.34, 0.33, 0.31];
+                let [r, g, b, sky] = self.flat_ambient_row();
+                let tint = [r, g, b];
+                let l = scene.ambient_lux.max(0.0) / std::f32::consts::PI;
+                let (zenith, ground) = if sky > 0.5 {
+                    (ZENITH, GROUND)
+                } else {
+                    ([1.0; 3], [1.0; 3])
+                };
+                [
+                    std::array::from_fn(|c| zenith[c] * l * tint[c]),
+                    std::array::from_fn(|c| ground[c] * l * tint[c]),
+                ]
+            })
+        });
 
         // Shared draws (terrain) upload before any pass uses the buffers.
         self.shared_upload_last = (0, 0);
@@ -168,8 +236,9 @@ impl FrameRenderer {
                 sun_color: directional.color,
                 sun_illuminance: directional.illuminance,
                 ambient_lux: scene.ambient_lux,
-                // Meshes take the atmosphere bake as IBL exactly when this holds.
-                sky_ambient,
+                // The atmosphere bake (meshes take it as IBL exactly when it is there), else the
+                // tinted flat ambient.
+                sky_ambient: shared_sky_ambient,
                 fill_light,
                 // `w` of each colour row: the light's shadow tile code (ADR-10214).
                 extra_directional: plan.extra_dir_rows(&self.lights_views.extra_dir),
@@ -193,6 +262,10 @@ impl FrameRenderer {
                 dynamic_shadow_cascades,
                 foliage_wind: self.foliage_wind.filter(|_| !self.foliage_wind_from_scene),
             };
+            let far_band_for_draw = (self.mesh_occluder_far_diag.backend
+                == crate::OccluderFarBackend::Storage)
+                .then_some(&self.mesh_occluder_far_band);
+            draw.set_mesh_occluder_far_band(far_band_for_draw);
             let mut upload = crate::SharedUpload::new(&mut self.belt, d);
             draw.prepare(&info, &mut upload);
             self.shared_upload_last = (upload.writes(), upload.bytes());
@@ -217,7 +290,8 @@ impl FrameRenderer {
                     packed.extend_from_slice(&level.radiance);
                 }
                 let horizons = !valid.is_empty() && valid.iter().all(|l| !l.horizon.is_empty());
-                if let (true, Some([_, ground])) = (horizons, info.sky_ambient) {
+                // The bake only: a tinted flat ambient is no horizon light.
+                if let (true, Some([_, ground])) = (horizons, sky_ambient) {
                     packed[levels] = [ground[0], ground[1], ground[2], 1.0];
                     for level in &valid {
                         packed.extend(level.horizon.iter().copied());

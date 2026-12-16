@@ -1050,9 +1050,10 @@ fn one_pass_replays_one_draw() {
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
-/// SP-17 replay (ADR-12474), lavapipe: a capture armed to replay a draw of a pass that has no
-/// replay (the forward pass) reports `draw_replay_unsupported` for that draw and for the pass,
-/// while the depth prepass's draws of the same capture can replay on request.
+/// SP-17 replay (ADR-12474, ADR-14117), lavapipe: a capture armed to replay a draw of a pass
+/// that has no replay (a shadow draw) reports `draw_replay_unsupported` for that draw and for
+/// the pass, while the depth prepass and the forward opaque draws of the same capture can
+/// replay on request.
 #[test]
 fn unsupported_pass_still_returns_the_code() {
     let _gpu = SERIAL_GPU
@@ -1063,7 +1064,14 @@ fn unsupported_pass_still_returns_the_code() {
     let mut agent = Agent::new(&root);
     let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
     agent.app.insert_resource(device.clone());
-    let (entities, request) = two_quad_scene(&mut agent);
+    agent.app.world_mut().spawn((
+        Transform::default(),
+        regia_render::DirectionalLight {
+            cast_shadows: true,
+            ..Default::default()
+        },
+    ));
+    let (_entities, request) = two_quad_scene(&mut agent);
     for _ in 0..2 {
         render_pane(&device, agent.app.world_mut(), &request).expect("warm frame");
     }
@@ -1074,11 +1082,11 @@ fn unsupported_pass_still_returns_the_code() {
     let state = agent
         .call("editor.frame_capture", json!({"action":"state"}))
         .expect("state");
-    let forward = entity_draws(&state, "forward", &entities);
-    let identity = forward
-        .first()
-        .and_then(|d| d["identity"].as_str())
-        .expect("a forward draw")
+    let identity = state["draws"]
+        .as_array()
+        .and_then(|draws| draws.iter().find(|draw| draw["pass"] == "shadows"))
+        .and_then(|draw| draw["identity"].as_str())
+        .expect("a shadow draw")
         .to_owned();
     agent
         .call("editor.frame_capture", json!({"action":"resume"}))
@@ -1105,7 +1113,7 @@ fn unsupported_pass_still_returns_the_code() {
             "editor.frame_draw",
             json!({"identity": identity, "select": false}),
         )
-        .expect("the forward draw");
+        .expect("the shadow draw");
     assert_eq!(draw["partial_image"], Value::Null, "{draw}");
     assert_eq!(
         draw["partial_image_unavailable"], "draw_replay_unsupported",
@@ -1118,7 +1126,8 @@ fn unsupported_pass_still_returns_the_code() {
             .cloned()
             .unwrap_or_default()
     };
-    assert_eq!(row("forward")["partial_images"], "draw_replay_unsupported");
+    assert_eq!(row("shadows")["partial_images"], "draw_replay_unsupported");
+    assert_eq!(row("forward")["partial_images"], "replay_on_request");
     assert_eq!(row("depth_prepass")["partial_images"], "replay_on_request");
     // An identity no draw of the capture has is named as such.
     agent
@@ -1149,6 +1158,152 @@ fn unsupported_pass_still_returns_the_code() {
     agent
         .call("editor.frame_capture", json!({"action":"resume"}))
         .expect("resume");
+    drop(agent);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// SP-17 replay (ADR-12474, ADR-14117), lavapipe: the forward pass's opaque draws replay one at
+/// a time into a scratch color target. The partial image matches that draw's target name and
+/// encoding, two different draws read back different bytes, and the same draw reads back the
+/// same bytes. A draw the capture did not ask to replay stays `draw_replay_not_requested`.
+#[test]
+fn forward_opaque_replays_one_draw() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = regia_test_utils::unique_temp_dir("frame-debugger-forward-replay");
+    std::fs::create_dir_all(&root).expect("project");
+    let mut agent = Agent::new(&root);
+    let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
+    agent.app.insert_resource(device.clone());
+    let (entities, request) = two_quad_scene(&mut agent);
+    for _ in 0..2 {
+        render_pane(&device, agent.app.world_mut(), &request).expect("warm frame");
+    }
+    agent
+        .call("editor.frame_capture", json!({"action":"start"}))
+        .expect("start");
+    render_pane(&device, agent.app.world_mut(), &request).expect("captured frame");
+    let state = agent
+        .call("editor.frame_capture", json!({"action":"state"}))
+        .expect("state");
+    assert_eq!(state["state"], "frozen", "{}", state["error"]);
+    let forward = entity_draws(&state, "forward", &entities);
+    assert!(
+        forward.len() >= 2,
+        "both quads draw in the forward pass: {state:#}"
+    );
+    let opaque: Vec<_> = forward
+        .iter()
+        .copied()
+        .filter(|draw| draw["counted"] == "opaque")
+        .collect();
+    assert!(
+        opaque.len() >= 2,
+        "both quads are opaque forward draws: {forward:#?}"
+    );
+    let first = opaque[0]["identity"].as_str().expect("identity").to_owned();
+    let target = opaque[0]["target"].as_str().expect("target").to_owned();
+    let later = opaque
+        .iter()
+        .find(|draw| draw["entities"] != opaque[0]["entities"])
+        .and_then(|draw| draw["identity"].as_str())
+        .expect("the other quad's forward draw")
+        .to_owned();
+    let pass_index = opaque[0]["pass_index"].as_u64().expect("pass index");
+    let row = &state["passes"][pass_index as usize];
+    assert_eq!(row["name"], "forward", "{row}");
+    assert_eq!(row["partial_images"], "replay_on_request", "{row}");
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+
+    let replay = |agent: &mut Agent, identity: &str| -> (Value, (u32, u32, Vec<u8>)) {
+        let started = agent
+            .call(
+                "editor.frame_capture",
+                json!({"action":"start", "replay": identity}),
+            )
+            .expect("start with replay");
+        assert_eq!(started["request"]["replay"], json!(identity), "{started}");
+        render_pane(&device, agent.app.world_mut(), &request).expect("replayed frame");
+        let state = agent
+            .call("editor.frame_capture", json!({"action":"state"}))
+            .expect("state");
+        assert_eq!(state["state"], "frozen", "{}", state["error"]);
+        assert_eq!(
+            state["replay"]["identity"],
+            json!(identity),
+            "{}",
+            state["replay"]
+        );
+        assert_eq!(state["replay"]["unavailable"], Value::Null, "{}", state["replay"]);
+        let draw = agent
+            .call(
+                "editor.frame_draw",
+                json!({"identity": identity, "select": false}),
+            )
+            .expect("the replayed draw");
+        assert_eq!(draw["partial_image_unavailable"], Value::Null, "{draw}");
+        let image = draw["partial_image"]["png_base64"]
+            .as_str()
+            .and_then(decode_png_base64)
+            .expect("a partial image");
+        agent
+            .call("editor.frame_capture", json!({"action":"resume"}))
+            .expect("resume");
+        (draw, image)
+    };
+    let (draw, (width, height, partial)) = replay(&mut agent, &first);
+    let encoding = if target == "hdr_color" {
+        "linear_clamp"
+    } else {
+        "display"
+    };
+    assert_eq!(draw["partial_image"]["resource"], target, "{draw}");
+    assert_eq!(draw["partial_image"]["encoding"], encoding, "{draw}");
+    assert_eq!(
+        (
+            draw["partial_image"]["width"].as_u64(),
+            draw["partial_image"]["height"].as_u64()
+        ),
+        (Some(u64::from(width)), Some(u64::from(height)))
+    );
+    assert!(width > 0 && height > 0, "the scratch target has a size");
+    assert_eq!(partial.len(), (width * height * 4) as usize);
+    let distinct = partial
+        .as_chunks::<4>()
+        .0
+        .windows(2)
+        .any(|pair| pair[0] != pair[1]);
+    assert!(distinct, "the replayed opaque draw wrote no color variation");
+    agent
+        .call("editor.frame_capture", json!({"action":"start", "replay": first}))
+        .expect("start");
+    render_pane(&device, agent.app.world_mut(), &request).expect("frame");
+    let other_draw = agent
+        .call("editor.frame_draw", json!({"identity": later, "select": false}))
+        .expect("the later draw");
+    assert_eq!(other_draw["partial_image"], Value::Null, "{other_draw}");
+    assert_eq!(
+        other_draw["partial_image_unavailable"], "draw_replay_not_requested",
+        "{other_draw}"
+    );
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+    let (_, (_, _, later_image)) = replay(&mut agent, &later);
+    assert_ne!(
+        fnv1a(&later_image),
+        fnv1a(&partial),
+        "two different opaque draws replayed to the same bytes"
+    );
+    let (_, (_, _, again)) = replay(&mut agent, &first);
+    assert_eq!(
+        fnv1a(&again),
+        fnv1a(&partial),
+        "the same opaque draw replays to the same bytes"
+    );
     drop(agent);
     std::fs::remove_dir_all(root).expect("cleanup");
 }

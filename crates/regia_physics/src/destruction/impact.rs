@@ -259,19 +259,48 @@ fn handle_bits(h: ColliderHandle) -> u64 {
 
 /// Inverse linear mass of a collider's body: 0 for fixed, kinematic or parentless colliders.
 fn inverse_mass(physics: &PhysicsWorld, collider: ColliderHandle) -> f32 {
-    let Some(body) = physics
-        .colliders
-        .get(collider)
-        .and_then(|c| c.parent())
-        .and_then(|b| physics.bodies.get(b))
-    else {
-        return 0.0;
-    };
-    let mass = body.mass();
-    if body.is_dynamic() && mass.is_finite() && mass > 0.0 {
-        1.0 / mass
-    } else {
-        0.0
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        let parent = physics
+            .colliders
+            .with_untracked(|c| c.get(collider).and_then(|co| co.parent()));
+        let Some(body) = parent else {
+            return 0.0;
+        };
+        if !physics.bodies.has_pending_change_for(body) {
+            let v2 = physics.backend.v2.read();
+            if let Some(inv) = v2.body_inv_mass(body) {
+                return inv;
+            }
+        }
+        physics.bodies.with_untracked(|store| {
+            let Some(rb) = store.set.get(body) else {
+                return 0.0;
+            };
+            let mass = rb.mass();
+            if rb.is_dynamic() && mass.is_finite() && mass > 0.0 {
+                1.0 / mass
+            } else {
+                0.0
+            }
+        })
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let Some(body) = physics
+            .colliders
+            .get(collider)
+            .and_then(|c| c.parent())
+            .and_then(|b| physics.bodies.get(b))
+        else {
+            return 0.0;
+        };
+        let mass = body.mass();
+        if body.is_dynamic() && mass.is_finite() && mass > 0.0 {
+            1.0 / mass
+        } else {
+            0.0
+        }
     }
 }
 
@@ -286,10 +315,26 @@ fn measure_pairs(
     out: &mut Vec<PairMeasure>,
 ) {
     out.clear();
-    let Some(own) = physics.colliders.get(collider) else {
-        return;
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    let (t, r) = {
+        let v2 = physics.backend.v2.read();
+        let Some(pose) = physics.colliders.with_untracked(|colliders| {
+            let own = colliders.get(collider)?;
+            Some(crate::backend::phys_v2_query::collider_world_pose(
+                physics, &v2, own,
+            ))
+        }) else {
+            return;
+        };
+        from_rapier_pose(&pose)
     };
-    let (t, r) = from_rapier_pose(own.position());
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    let (t, r) = {
+        let Some(own) = physics.colliders.get(collider) else {
+            return;
+        };
+        from_rapier_pose(own.position())
+    };
     let own_inverse = inverse_mass(physics, collider);
     for pair in physics.contact_pairs_with(collider) {
         if !pair.active {

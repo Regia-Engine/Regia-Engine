@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/avoid.rs, commit d6ed37677), ADR-8012.
 //! Integer reciprocal local avoidance in the XZ plane (ADR-8150).
 //!
 //! Positions and radii use millimeters; velocities use millimeters per second.

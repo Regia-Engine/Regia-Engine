@@ -23,6 +23,13 @@ fn main() {
         .view(view)
         .title("{{name}}")
         .size(800, 600)
+        // Release and shipping builds quit fast: the window hides at once and the process ends
+        // without tearing the world down. Debug builds keep the clean exit.
+        .exit_mode(if cfg!(not(debug_assertions)) {
+            regia::platform::ExitMode::Fast
+        } else {
+            regia::platform::ExitMode::Clean
+        })
         .run();
 }
 

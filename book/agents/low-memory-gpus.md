@@ -2,7 +2,7 @@
 
 How an agent checks the out-of-memory handling of a running game: whether the integrated-GPU defaults apply, whether
 texture streaming caught allocation failures, and what fills GPU memory. The engine side is in
-[the host checklist](../user-guide/do27-host-checklist.md#low-memory-gpus-v0116).
+the host checklist.
 
 ## `render.memory_pressure`
 

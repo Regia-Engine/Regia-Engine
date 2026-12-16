@@ -1,4 +1,4 @@
-# .vfx.ron — Frozen VFX system v8
+# .vfx.ron — Frozen VFX system v9
 
 Spec: `docs/specs/26-terrain-vfx-highend.md` § 3.
 
@@ -10,7 +10,7 @@ optional per-system timing, and each emitter has a four-stage module stack: **Sp
 **Update**, **Render**.
 
 The format is RON (Rusty Object Notation) with `#[serde(deny_unknown_fields)]`. The current version
-is **8**. A v1, v2, v3, v4, v5, v6 or v7 file still loads: the loader migrates it. v2 fields take their defaults on a
+is **9**. A v1 through v8 file still loads: the loader migrates it. v2 fields take their defaults on a
 v1 file (emissive 1, unlit, self-shadow 0.65, no screen floor, flipbook `random_start` /
 `blend_frames` off). v3 adds the `FireAnim` sprite; older files keep the sprites they named. v4 adds
 the `FireballAnim` sprite and `RenderModule::heat_haze` (default 0, off). v5 adds the `Planar`
@@ -20,7 +20,9 @@ velocity mode (ADR-1398); v4 files load unchanged. v6 adds the scene wind (`wind
 skinned-mesh shapes, the `Normal` velocity, `kill_volume` and the `Ribbon` render mode with
 `RenderModule::ribbon` (ADR-2800); a v6 file loads with no kill volume and simulates
 bit-identically. v8 adds `RenderModule::mesh`, the mesh asset a `Mesh` particle draws (ADR-7210);
-a v7 file loads with no mesh and keeps the built-in cube. A
+a v7 file loads with no mesh and keeps the built-in cube. v9 adds named effect inputs and
+emitter bindings on `SystemModule` (ADR-14432); older files load with empty input and binding
+lists. Saving any migrated file writes the current version. A
 newer version is rejected before the body is parsed (`specs/12` § 4a). `regia
 upgrade-project` registers `.vfx.ron` at `VFX_FORMAT_VERSION` and upgrades an older file by loading
 it (the migrator chain) and re-saving it at the current version. The in-memory loader migrates old
@@ -42,7 +44,7 @@ the 24-bit packed count field (16 777 215) is refused (ADR-7560).
 
 ```
 VfxSystemDef {
-    version: u32,                          // Must be 8 (v1 to v7 migrate)
+    version: u32,                          // Must be 9 (v1 to v8 migrate)
     name: String,                          // Stable identifier (event router key)
     system: SystemModule,                  // Global budget + LOD
     emitters: [EmitterDef],                // ≥ 1; played together on trigger
@@ -52,6 +54,8 @@ SystemModule {
     budget: u32 = 4096,                    // Max live particles per system instance
     lod: Option<LodDef>,                   // Distance LOD bands
     bounds: Option<FixedBoundsDef> = None, // v8 fold: authored fixed bounds (culling); None = computed
+    parameters: [VfxParamDef] = [],       // v9: named effect inputs; omitted when empty
+    param_bindings: [VfxParamBinding] = [], // v9: emitter property bindings; omitted when empty
 }
 
 FixedBoundsDef {                           // v8 fold (ADR-8105 row (h), P-225)
@@ -333,8 +337,8 @@ children have the ring. An instance stays alive until its last possible child is
 ### Migrating to v7
 
 Nothing to do: a v6 file means the same thing at v7 (`tests/v6_bit_identity.rs` pins it).
-`regia upgrade-project --write` re-saves it with `version: 7`. A host that builds the structs in
-code adds `kill_volume: None` to an `UpdateModule` literal and `ribbon: RibbonDef::default()` to a
+`regia upgrade-project --write` completes the migration chain and saves the current version.
+A host that builds the structs in code adds `kill_volume: None` to an `UpdateModule` literal and `ribbon: RibbonDef::default()` to a
 `RenderModule` literal (or uses `..Default::default()`); an exhaustive `match` needs the new
 `ShapeDef`, `VelocityMode` and `RenderMode` arms.
 
@@ -385,8 +389,8 @@ system: (budget: 512, bounds: Some((min: (-2.5, -0.5, -2.5), max: (2.5, 6.0, 2.5
 ### Migrating to v8
 
 Nothing to do: a v7 file means the same thing at v8 (a `Mesh` particle without `mesh` is the
-cube). `regia upgrade-project --write` re-saves it with `version: 8`; the saved body has no `mesh`
-field unless one is set. A host that builds the structs in code adds `mesh: None` to a
+cube). `regia upgrade-project --write` completes the migration chain and saves the current version;
+the saved body has no `mesh` field unless one is set. A host that builds the structs in code adds `mesh: None` to a
 `RenderModule` literal (or uses `..Default::default()`).
 
 ## Ribbons (v7)
@@ -418,12 +422,12 @@ why). `VfxScene::ribbon_vertices` holds the frame's strips; the runtime plugin a
 
 ### Migrating to v6
 
-Nothing to do: a v5 file means the same thing at v6. `regia upgrade-project --write` re-saves it
-with `version: 6` (the new fields at their defaults) and the loader migrates it in memory
+Nothing to do: a v5 file means the same thing at v6. `regia upgrade-project --write` completes the
+migration chain and saves the current version (the new fields at their defaults); the loader migrates it in memory
 meanwhile. A host that builds `VfxSystemDef` in code uses `..UpdateModule::default()` already or
 adds the three fields; an exhaustive `match` on `SpawnMode` needs an `Event` arm.
 
-## Example — DO27 muzzle flash
+## Example — a partner game muzzle flash
 
 ```ron
 (
@@ -913,3 +917,31 @@ to linear. The present pass does not repaint a pixel to get there (ADR-049).
 The gallery fireball is `FireballAnim`, premultiplied alpha, emissive 6: a few large
 overlapping body cards, so the blast reads as one fire body with a hot core. Its grey tint
 keeps tint × texture × 6 under the `Rgba16Float` ceiling so AgX does not swap red and green.
+
+## Named effect inputs (v9)
+
+`system.parameters` declares typed inputs and `system.param_bindings` maps their names to emitter
+properties. Both lists default to empty and are omitted when empty, so migrating a v8 asset preserves
+its previous behavior. The existing v8-to-v9 migration and `regia upgrade-project` save the current
+version without introducing inputs or changing a mesh particle's built-in cube fallback.
+
+```
+VfxParamDef {
+    name: String,                         // Unique, non-empty input name
+    default: VfxParamValue,
+    range: Option<RangeDef> = None,        // Float inputs only
+}
+
+VfxParamValue = Float(f32)
+              | Color([f32; 4])          // Linear RGBA
+              | Curve([FloatKey])       // Normalized particle life
+
+VfxParamBinding {
+    param: String,                        // Name of a declared input
+    emitter: String = "",                // Empty applies to every emitter
+    target: String,                       // Module property path
+}
+```
+
+The supported binding paths and runtime override rules are specified in
+[`26-terrain-vfx-highend.md` §8](../specs/26-terrain-vfx-highend.md#8-named-effect-inputs).

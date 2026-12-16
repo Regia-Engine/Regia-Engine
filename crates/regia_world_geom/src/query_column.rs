@@ -80,7 +80,7 @@ pub(crate) struct ColumnIndex {
     origin: [i32; 2],
     /// Blocks along x and z.
     blocks: [u32; 2],
-    /// Per block (`bz * blocks[0] + bx`): the occupied cells, bit `cz * 8 + cx`.
+    /// Per block (`b_z * blocks[0] + bx`): the occupied cells, bit `cz * 8 + cx`.
     masks: Vec<u64>,
     /// Per block: the index in `cells` of its first occupied cell.
     bases: Vec<u32>,
@@ -174,9 +174,9 @@ impl ColumnIndex {
                 ];
             }
             let span = |axis: usize| ((i64::from(hi[axis]) - i64::from(lo[axis])) >> BLOCK_SHIFT) as u64 + 1;
-            let (bx, bz) = (span(0), span(1));
-            if bx * bz <= MAX_BLOCKS {
-                break (inv, lo, [bx as u32, bz as u32]);
+            let (bx, b_z) = (span(0), span(1));
+            if bx * b_z <= MAX_BLOCKS {
+                break (inv, lo, [bx as u32, b_z as u32]);
             }
             side *= 2.0;
             if side > 65_536.0 {
@@ -221,13 +221,13 @@ impl ColumnIndex {
         let occupied = cursor.iter().filter(|&&n| n > 0).count();
         let mut cells = Vec::with_capacity(occupied + 1);
         let mut total = 0u32;
-        for bz in 0..blocks[1] as usize {
+        for b_z in 0..blocks[1] as usize {
             for bx in 0..blocks[0] as usize {
                 let mut mask = 0u64;
                 bases.push(cells.len() as u32);
                 for cz in 0..per_block {
                     for cx in 0..per_block {
-                        let slot = &mut cursor[(bz * per_block + cz) * width + bx * per_block + cx];
+                        let slot = &mut cursor[(b_z * per_block + cz) * width + bx * per_block + cx];
                         let n = *slot;
                         // From a count to the cell's write position.
                         *slot = total;

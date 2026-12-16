@@ -1,0 +1,88 @@
+(
+    format_version: 1,
+    alignment: LagSearch(
+        max_lag_s: 0.25,
+    ),
+    window: Some((0.0, 10.0)),
+    channels: {
+        "speed": (
+            abs: 0.05,
+            rel: 0.02,
+            rms: Some(0.03),
+        ),
+        "yaw": (
+            abs: 0.01,
+            rel: 0.0,
+            rms: None,
+        ),
+    },
+    metrics: [
+        (
+            name: "speed_peak",
+            kind: Peak,
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_min",
+            kind: Min,
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_final",
+            kind: Final,
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_t90",
+            kind: TimeToThreshold(
+                threshold: 18.0,
+                rising: true,
+            ),
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_settle",
+            kind: SettleTime(
+                band: 0.02,
+                target: 20.0,
+            ),
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_overshoot",
+            kind: Overshoot(
+                target: 20.0,
+            ),
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_distance",
+            kind: Integral,
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+        (
+            name: "speed_mean_early",
+            kind: MeanOver(
+                from_s: 0.0,
+                to_s: 1.5,
+            ),
+            channel: "speed",
+            abs: 0.1,
+            rel: 0.05,
+        ),
+    ],
+)

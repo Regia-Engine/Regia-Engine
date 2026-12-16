@@ -14,7 +14,11 @@ use crate::profile::RenderProfile;
 pub const HORIZONTAL_PLUS_REFERENCE_ASPECT: f32 = 16.0 / 9.0;
 
 /// How the swapchain should pace presents (`specs/26` § 4 output row).
+///
+/// Non-exhaustive: new pacing policies may be added; a match outside this crate needs a wildcard
+/// arm, or can use [`PresentPolicy::name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PresentPolicy {
     /// Wait for vertical blank (FIFO). Pairs with a frame cap.
     #[default]
@@ -31,6 +35,29 @@ pub enum PresentPolicy {
     /// tearing flag), else FIFO. Never `Immediate`, on any backend. Pair it with a frame cap: the
     /// renderer otherwise runs as fast as it can and the display shows the newest frame.
     Mailbox,
+    /// Strict FIFO (ADR-14603): `wgpu::PresentMode::Fifo` on every backend, whatever the window's
+    /// [`regia_platform::PresentMode`] asks and whatever else the surface lists. Every frame waits
+    /// for vertical blank and none tears, including a late one (`FifoRelaxed` would tear it).
+    /// FIFO is the one mode every surface supports, so there is no fallback. While frame
+    /// generation runs, the window presents with `Mailbox` where the surface lists it (two presents
+    /// per tick would halve the rate on FIFO); `Mailbox` does not tear either, and FIFO returns
+    /// when generation stops.
+    Fifo,
+}
+
+impl PresentPolicy {
+    /// The policy's protocol name (`render.swapchain` `requested.present`): `vsync`, `uncapped`,
+    /// `vrr`, `mailbox` or `fifo`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vsync => "vsync",
+            Self::Uncapped => "uncapped",
+            Self::Vrr => "vrr",
+            Self::Mailbox => "mailbox",
+            Self::Fifo => "fifo",
+        }
+    }
 }
 
 /// Requested output dynamic range.
@@ -150,10 +177,12 @@ pub(crate) fn sync_frame_callback_settings(settings: Option<Res<FrameCallbackSet
 ///
 /// `Mailbox` is preferred for [`PresentPolicy::Vrr`] (latest image, no tear, the
 /// compositor can track a variable refresh). `Immediate` is the uncapped path.
+/// [`PresentPolicy::Fifo`] is `Fifo` whatever is listed: every surface supports it.
 #[must_use]
 pub fn select_present_mode(policy: PresentPolicy, supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     let has = |mode: wgpu::PresentMode| supported.contains(&mode);
     match policy {
+        PresentPolicy::Fifo => wgpu::PresentMode::Fifo,
         PresentPolicy::Vsync => {
             if has(wgpu::PresentMode::Fifo) {
                 wgpu::PresentMode::Fifo

@@ -1283,3 +1283,114 @@ fn fx02_paste_into_a_disabled_module_is_refused() {
     assert!(paste_module(&mut world, 1).expect("paste into burst"));
     assert!((def_of(&world).emitters[1].update.drag - 0.5).abs() < 1e-6);
 }
+
+/// Opening another effect, reopening the same effect from disk, or closing the VFX editor drops
+/// the previous effect session's undo and redo steps from the shared history.
+#[test]
+fn closed_effect_steps_leave_the_shared_history() {
+    let (mut world, file) = project(HAND);
+    let other = file.parent().expect("parent").join("other.vfx.ron");
+    std::fs::write(&other, HAND).expect("write");
+    world.resource_mut::<UndoStack>().mark_saved();
+
+    open_effect(&mut world, REL).expect("open");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "set_param", "emitter": "fountain", "module": "gravity", "param": "y", "value": -2.0 }),
+    )
+    .expect("edit 1");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "set_param", "emitter": "fountain", "module": "drag", "param": "drag", "value": 1.2 }),
+    )
+    .expect("edit 2");
+    assert!(undo(&mut world));
+    assert_eq!(
+        (undo_depth(&world), world.resource::<UndoStack>().redo_depth()),
+        (1, 1)
+    );
+
+    // Opening another effect drops both undo and redo entries of the closed effect.
+    open_effect(&mut world, "vfx/other.vfx.ron").expect("open other");
+    assert_eq!(
+        (undo_depth(&world), world.resource::<UndoStack>().redo_depth()),
+        (0, 0),
+        "closed effect's steps are gone"
+    );
+    assert!(!undo(&mut world), "nothing to undo");
+    assert!(!world.resource::<UndoStack>().is_dirty(), "level stays clean");
+
+    // Reopening the same path from disk starts a new session and prunes the discarded edits.
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "set_param", "emitter": "fountain", "module": "gravity", "param": "y", "value": -5.0 }),
+    )
+    .expect("edit other");
+    assert_eq!(undo_depth(&world), 1);
+    open_effect(&mut world, "vfx/other.vfx.ron").expect("reopen other");
+    assert_eq!(
+        (undo_depth(&world), world.resource::<UndoStack>().redo_depth()),
+        (0, 0),
+        "reopening the same file prunes the old session's edits"
+    );
+
+    // Removing the open effect and flushing the shared history drops its steps too.
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "set_param", "emitter": "fountain", "module": "gravity", "param": "y", "value": -3.5 }),
+    )
+    .expect("edit again");
+    assert_eq!(undo_depth(&world), 1);
+    world.remove_resource::<VfxEditorPanel>();
+    crate::shared_panel_history::flush(&mut world);
+    assert_eq!(
+        (undo_depth(&world), world.resource::<UndoStack>().redo_depth()),
+        (0, 0),
+        "flushing with no open effect prunes its steps"
+    );
+}
+
+/// The open effect keeps its undo and redo steps through any number of shared-history flushes
+/// (the request boundaries), and undo and redo still change it.
+#[test]
+fn open_effect_steps_survive_the_shared_history_flush() {
+    let (mut world, _file) = project(HAND);
+    open_effect(&mut world, REL).expect("open");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "set_param", "emitter": "fountain", "module": "gravity", "param": "y", "value": -2.0 }),
+    )
+    .expect("edit 1");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "set_param", "emitter": "fountain", "module": "drag", "param": "drag", "value": 1.2 }),
+    )
+    .expect("edit 2");
+    assert!(undo(&mut world));
+    for _ in 0..3 {
+        crate::shared_panel_history::flush(&mut world);
+    }
+    assert_eq!(
+        (undo_depth(&world), world.resource::<UndoStack>().redo_depth()),
+        (1, 1),
+        "the open effect's steps stay"
+    );
+    let update = |world: &World| {
+        let def = def_of(world);
+        (def.emitters[0].update.gravity.1, def.emitters[0].update.drag)
+    };
+    assert_eq!(update(&world), (-2.0, 0.5));
+    assert!(redo(&mut world));
+    assert_eq!(update(&world), (-2.0, 1.2));
+    crate::shared_panel_history::flush(&mut world);
+    assert!(undo(&mut world));
+    assert!(undo(&mut world));
+    assert_eq!(update(&world), (-6.0, 0.5), "back to the file");
+    assert!(!undo(&mut world));
+}

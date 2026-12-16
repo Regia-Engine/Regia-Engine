@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use regia_app::prelude::*;
 use regia_asset::data_asset::{
-    DATA_ASSET_TYPE_PATH, DataAssetFile, DataAssets, ReflectAsset, RegisterDataAssetExt, data_asset_types,
+    DATA_ASSET_TYPE_PATH, DataAssetFile, DataAssetLoader, DataAssets, ReflectAsset, RegisterDataAssetExt,
+    data_asset_types,
 };
 use regia_asset::engine_source::EngineAssets;
 use regia_asset::registry::{AssetRegistry, cache_registry_path};
@@ -531,4 +532,24 @@ mod hot_reload {
         h.edit("weapons/rifle.data.ron", &fixed, |h| h.damage(id) == Some(61));
         assert_eq!(h.app.world().resource::<DataAssets>().last_error(id), None);
     }
+}
+
+/// `DataAssetLoader::load` decodes a `.data.ron` file whose type uses `#[derive(regia_macros::Asset)]`.
+#[test]
+fn data_asset_loader_loads_a_derived_asset_type() {
+    let mut app = App::new();
+    app.register_data_asset::<WeaponStats>();
+    let registry = app.type_registry().read();
+    let loaded = DataAssetLoader::load(RIFLE, &registry).unwrap_or_else(|e| panic!("load: {e}"));
+    assert_eq!(loaded.type_path, WeaponStats::type_path());
+    assert_eq!(
+        loaded.value.downcast_ref::<WeaponStats>(),
+        Some(&WeaponStats {
+            name: "rifle".into(),
+            damage: 34,
+            range_m: 120.5,
+            tags: vec!["long".into(), "loud".into()],
+            falloff: None,
+        })
+    );
 }

@@ -1439,7 +1439,7 @@ mod tests {
 
     #[test]
     fn heightfield_consumed_as_u16_source_of_truth() {
-        // The baker must work from a cooked heightfield too (the DO27 path).
+        // The baker must work from a cooked heightfield too (the partner game path).
         let n = 32u32;
         let samples: Vec<u16> = (0..n * n).map(|i| (i * 97 % 65536) as u16).collect();
         let map = TerrainMap::new(

@@ -693,6 +693,8 @@ mod tests {
             "aarch64_unknown_linux_gnu",
             "aarch64_apple_darwin",
             "x86_64_apple_darwin",
+            "aarch64_apple_ios",
+            "aarch64_apple_ios_sim",
             "aarch64_linux_android",
             "x86_64_linux_android",
             "x86_64_pc_windows_gnu",

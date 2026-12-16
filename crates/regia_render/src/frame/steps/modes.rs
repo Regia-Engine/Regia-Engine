@@ -92,11 +92,9 @@ pub(in crate::frame) struct FrameModes {
     pub(in crate::frame) frustum: Frustum,
     /// Previous frame's unjittered view-projection.
     pub(in crate::frame) prev_vp: [[f32; 4]; 4],
-    /// The view clears to a solid color (`PostSettings::clear_color`): no sky draws behind
-    /// the geometry.
-    pub(in crate::frame) solid_clear: bool,
-    /// The color attachment's clear value (the background where no sky draws).
-    pub(in crate::frame) clear_color: wgpu::Color,
+    /// How the color attachment clears: the background value and whether it is the view's
+    /// solid color instead of the sky.
+    pub(in crate::frame) clear: crate::frame::forward_pass::FrameClear,
 }
 
 /// What the modes step reads from the frame's opening.
@@ -252,7 +250,7 @@ impl FrameRenderer {
         // The terrain takes the same bias on every temporally upscaled frame, TAAU included
         // (ADR-192): its layers are high-frequency tiling detail that the jittered history
         // resolves, and at TAAU's 0.58–0.67 scales the render-resolution mips left grazing
-        // ground at the mean color of its layers (DO27 request 20). Mesh materials keep
+        // ground at the mean color of its layers (partner request 20). Mesh materials keep
         // ADR-101's TSR-only rule.
         let terrain_texture_lod_bias = if taau_on && scene.quality.msaa_samples < 4 && scaled {
             crate::tsr::texture_lod_bias(internal_w, width, self.tsr_pass.settings().texture_bias_offset)
@@ -391,7 +389,7 @@ impl FrameRenderer {
         // A reflection-probe face on another planet (LDR, no post stack, so no LUT sky) is
         // still lit by that planet's atmosphere: its sun, its IBL bake, and its sky map as the
         // background. The analytic sky is Earth's (blue zenith), and the procedural IBL it
-        // swapped in turned DO27's Mars probes sky-blue. Other LDR or MSAA frames on a planet
+        // swapped in turned a partner game's Mars probes sky-blue. Other LDR or MSAA frames on a planet
         // keep the analytic sky.
         let planet_ldr = self.capturing_probe
             && scene.ibl
@@ -486,8 +484,10 @@ impl FrameRenderer {
             view_proj,
             frustum,
             prev_vp,
-            solid_clear: solid.is_some(),
-            clear_color,
+            clear: crate::frame::forward_pass::FrameClear {
+                color: clear_color,
+                solid: solid.is_some(),
+            },
         }
     }
 }

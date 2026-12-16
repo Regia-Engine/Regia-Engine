@@ -378,3 +378,12 @@ it never changes the simulation.
 - **Agent protocol.** `physics.capture_probe` runs a fixed scene with a counting observer and returns per-channel
   record counts and bytes; `physics.stats` reports `capture_attached` and `capture_channels`
   (`book/agents/physics-capture.md`).
+
+### G11 — presentation debris and ragdolls (ADR-15598)
+
+A host can pass copied poses and impulses to an independently stepped
+`regia_physics::presentation::PresentationWorld`. Its Fast solver owns all visual bodies and
+constraints. Ballistic debris, rigid debris and ragdolls share a body budget. The scene also
+caps live joints and spawn attempts per visual step. The renderer reads poses using local
+handles that expire with the effect. The agent guide describes the live inspection and preview
+methods. [Presentation debris and ragdolls](../../book/agents/presentation-world.md)

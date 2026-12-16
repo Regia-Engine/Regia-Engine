@@ -86,7 +86,7 @@ fn spec(game: Option<&str>) -> LobbySpec {
 
 /// Refuses a creation (any path) whose `game` data is not the test's game tag, and records every
 /// view kind.
-fn install_bz_only(hub: &mut HubServer) -> Arc<Mutex<Vec<&'static str>>> {
+fn install_partner_only(hub: &mut HubServer) -> Arc<Mutex<Vec<&'static str>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     hub.set_request_policy(
@@ -96,7 +96,7 @@ fn install_bz_only(hub: &mut HubServer) -> Arc<Mutex<Vec<&'static str>>> {
             }
             match view {
                 HubRequestView::Create { data, .. }
-                    if data.get("game").map(String::as_str) != Some("partner") =>
+                    if data.get("game").map(String::as_str) != Some("partner-game") =>
                 {
                     Err(HubPolicyError::new(REFUSED))
                 }
@@ -120,7 +120,7 @@ fn refused(hub: &HubServer) -> u64 {
 fn an_ownerless_server_create_runs_the_request_policy_before_publication() {
     let (hub_key, mut hub) = open_hub(HubSettings::default());
     let srv = server(&mut hub, &hub_key, Vec::new());
-    let seen = install_bz_only(&mut hub);
+    let seen = install_partner_only(&mut hub);
     let gens = hub.generations();
 
     let err = hub.create(srv, &spec(None), 0).expect_err("no game key");
@@ -136,7 +136,7 @@ fn an_ownerless_server_create_runs_the_request_policy_before_publication() {
     assert_eq!(hub.generations(), gens, "the directory never moved");
     assert_eq!(refused(&hub), 2);
 
-    let lobby = hub.create(srv, &spec(Some("partner")), 0).expect("allowed");
+    let lobby = hub.create(srv, &spec(Some("partner-game")), 0).expect("allowed");
     let card = hub.lobbies().into_iter().find(|c| c.id == lobby).expect("listed");
     assert_eq!(card.kind, LobbyKind::Dedicated);
     assert_eq!(
@@ -154,7 +154,7 @@ fn a_delegated_create_runs_the_request_policy_and_assigns_nothing_when_refused()
     let owner = hub.connect_player(ann.public(), "ann", 0).expect("ann");
     hub.set_wire(owner, 2);
     let _ = hub.take_events(srv);
-    install_bz_only(&mut hub);
+    install_partner_only(&mut hub);
     let gens = hub.generations();
 
     let err = hub
@@ -172,7 +172,7 @@ fn a_delegated_create_runs_the_request_policy_and_assigns_nothing_when_refused()
     assert_eq!(refused(&hub), 1);
 
     let lobby = hub
-        .create_delegated(owner, &spec(Some("partner")), game.public(), 0)
+        .create_delegated(owner, &spec(Some("partner-game")), game.public(), 0)
         .expect("allowed");
     assert!(hub.lobbies().iter().any(|c| c.id == lobby));
     assert!(
@@ -186,11 +186,13 @@ fn a_delegated_create_runs_the_request_policy_and_assigns_nothing_when_refused()
 fn a_dedicated_offer_and_a_listen_confirm_are_checked_by_the_policy() {
     let (hub_key, mut hub) = open_hub(HubSettings::default());
     let srv = server(&mut hub, &hub_key, Vec::new());
-    let dedicated = hub.create(srv, &spec(Some("partner")), 0).expect("dedicated");
+    let dedicated = hub
+        .create(srv, &spec(Some("partner-game")), 0)
+        .expect("dedicated");
     let host = hub
         .connect_player(player(0x11).public(), "host", 0)
         .expect("host");
-    let listen = hub.create(host, &spec(Some("partner")), 0).expect("listen");
+    let listen = hub.create(host, &spec(Some("partner-game")), 0).expect("listen");
     let views = Arc::new(Mutex::new(Vec::<(&'static str, BTreeMap<String, String>)>::new()));
     let log = Arc::clone(&views);
     hub.set_request_policy(
@@ -242,7 +244,9 @@ fn moving_to_wire_2_gets_its_snapshot_from_the_next_flush() {
         };
         let (hub_key, mut hub) = open_hub(settings);
         let srv = server(&mut hub, &hub_key, Vec::new());
-        let dedicated = hub.create(srv, &spec(Some("partner")), 0).expect("dedicated");
+        let dedicated = hub
+            .create(srv, &spec(Some("partner-game")), 0)
+            .expect("dedicated");
         let browser = hub.connect_player(player(0xB2).public(), "bob", 0).expect("bob");
         hub.flush();
         let first = hub.take_events(browser);

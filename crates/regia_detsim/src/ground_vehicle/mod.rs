@@ -53,7 +53,7 @@
 //!
 //! # Position integration lives in the step
 //!
-//! The hover step leaves position to its host (DO27's call sites keep their shape). These models
+//! The hover step leaves position to its host (a partner game's call sites keep their shape). These models
 //! integrate the position themselves: a kinematic vehicle's motion is defined by its pose (the turn
 //! is an arc of the heading at mid-step), the slope terms need the floor at the new position, and a
 //! host that integrated `speed * facing` on its own would re-derive the heading with its own trig.

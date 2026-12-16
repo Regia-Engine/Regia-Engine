@@ -309,3 +309,70 @@ fn a_scene_file_names_a_graph_through_the_reflected_component() {
         Some(&MaterialGraphRef::new(INSTANCE_PATH))
     );
 }
+
+#[test]
+fn cook_stacked_material_and_instance_override_shares_shader_key() {
+    let root = regia_test_utils::unique_temp_dir("matgraph_cook_layers");
+    std::fs::create_dir_all(root.join("assets/materials")).expect("materials dir");
+
+    let red = r#"(
+        format_version: 1,
+        name: "red_layer",
+        params: [(name: "tint", value: Color((0.9, 0.05, 0.05)))],
+        nodes: { "t": Param("tint") },
+        output: (base_color: Some("t")),
+    )"#;
+    let blue = r#"(
+        format_version: 1,
+        name: "blue_layer",
+        params: [(name: "tint", value: Color((0.05, 0.1, 0.9)))],
+        nodes: { "t": Param("tint") },
+        output: (base_color: Some("t")),
+    )"#;
+    let graph = r#"(
+        format_version: 7,
+        name: "stacked",
+        layers: [
+            (name: "base", layer: "assets/materials/red.matlayer.ron"),
+            (name: "top", layer: "assets/materials/blue.matlayer.ron", weight: 0.5),
+        ],
+        nodes: {},
+        output: (),
+    )"#;
+    let inst = r#"(
+        format_version: 3,
+        parent: "assets/materials/stacked.matgraph.ron",
+        params: { "layer_base__tint": Color((0.1, 0.8, 0.2)) },
+    )"#;
+
+    std::fs::write(root.join("assets/materials/red.matlayer.ron"), red).expect("red");
+    std::fs::write(root.join("assets/materials/blue.matlayer.ron"), blue).expect("blue");
+    std::fs::write(root.join("assets/materials/stacked.matgraph.ron"), graph).expect("graph");
+    std::fs::write(root.join("assets/materials/stacked_var.matinst.ron"), inst).expect("inst");
+
+    let report = cook(&root);
+    assert!(report.cooked >= 2, "graph and instance cook: {report:?}");
+
+    // Loads from the cooked cache under the project root (no pak mounted).
+    let mut server = AssetServer::open(AssetServerSettings {
+        project_root: root.clone(),
+        platform: regia_asset_pipeline::host_platform().to_string(),
+        content_dir: None,
+    })
+    .expect("server");
+    let mut mats = GraphMaterials::default();
+    let base_mat = mats
+        .load(&mut server, "assets/materials/stacked.matgraph.ron")
+        .expect("load stacked graph");
+    let inst_mat = mats
+        .load(&mut server, "assets/materials/stacked_var.matinst.ron")
+        .expect("load stacked instance");
+    let base_sg = base_mat.surface_graph.as_ref().expect("base surface graph");
+    let inst_sg = inst_mat.surface_graph.as_ref().expect("inst surface graph");
+    assert_eq!(
+        base_sg.key, inst_sg.key,
+        "instance overriding a layer parameter keeps the exact same shader key"
+    );
+    assert_eq!(inst_sg.params[1], [0.1, 0.8, 0.2, 0.0]);
+    let _ = std::fs::remove_dir_all(&root);
+}

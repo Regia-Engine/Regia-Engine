@@ -13,6 +13,8 @@ use core::arch::x86_64::{
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     __m128i,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _MM_HINT_T0,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_add_epi32,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_add_ps,
@@ -24,8 +26,6 @@ use core::arch::x86_64::{
     _mm_castps_si128,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_castsi128_ps,
-    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
-    _mm_cmpeq_epi32,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_cmpeq_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -52,8 +52,8 @@ use core::arch::x86_64::{
     _mm_mul_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_or_ps,
-    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
-    _mm_or_si128,
+    // det-scan: allow(simd_type): non-arithmetic cache-line prefetch hint
+    _mm_prefetch,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_set1_epi32,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -62,8 +62,6 @@ use core::arch::x86_64::{
     _mm_setr_epi32,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_setzero_ps,
-    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
-    _mm_setzero_si128,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
     _mm_shuffle_ps,
     // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
@@ -80,7 +78,11 @@ use core::arch::x86_64::{
     _mm_xor_ps,
 };
 
-use super::{BodyStateW, QuatW, SimdWide, Vec3W};
+#[cfg(test)]
+// det-scan: allow(simd_type): test-only lane-mask primitive
+use core::arch::x86_64::{_mm_cmpeq_epi32, _mm_or_si128, _mm_setzero_si128};
+
+use super::{BodyStateW, BodyVelW, QuatW, SimdWide, Vec3W};
 use crate::solver::sync_buf::SyncSlice;
 use crate::solver::{BODY_STATE_DYNAMIC, BodyState};
 
@@ -92,6 +94,18 @@ pub(crate) struct Sse2Float(pub __m128);
 /// 4-wide SSE2 backend.
 #[derive(Clone, Copy)]
 pub(crate) struct Sse2W4;
+
+/// Hints the CPU to fetch the cache line containing `ptr` into L1/L2 cache ahead of a random-access
+/// lookup. Pure microarchitectural hint: produces zero observable state or arithmetic difference.
+#[inline(always)]
+pub(crate) fn prefetch_t0<T>(ptr: *const T) {
+    // SAFETY: `_mm_prefetch` is a non-faulting cache hint on x86_64.
+    // det-scan: allow(simd_type): non-arithmetic cache-line prefetch hint
+    unsafe {
+        // det-scan: allow(simd_type): non-arithmetic cache-line prefetch hint
+        _mm_prefetch(ptr.cast::<i8>(), _MM_HINT_T0);
+    }
+}
 
 #[inline(always)]
 fn transpose4(
@@ -140,6 +154,18 @@ fn load_body_f32_ptr(states: SyncSlice<'_, BodyState>, index: i32) -> *const f32
 impl SimdWide for Sse2W4 {
     const LANES: usize = 4;
     type Float = Sse2Float;
+    type Indices = [i32; 4];
+    type Lanes = [f32; 4];
+
+    #[inline(always)]
+    fn zero_indices() -> Self::Indices {
+        [0; 4]
+    }
+
+    #[inline(always)]
+    fn splat_lanes(value: f32) -> Self::Lanes {
+        [value; 4]
+    }
 
     #[inline(always)]
     fn zero() -> Self::Float {
@@ -260,6 +286,7 @@ impl SimdWide for Sse2W4 {
         Sse2Float(unsafe { _mm_or_ps(a.0, b.0) })
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float {
         debug_assert!(index_a.len() >= 4 && index_b.len() >= 4);
@@ -340,7 +367,7 @@ impl SimdWide for Sse2W4 {
     }
 
     #[inline(always)]
-    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32]) -> BodyStateW<Self> {
+    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyStateW<Self> {
         let p0 = load_body_f32_ptr(states, indices[0]);
         let p1 = load_body_f32_ptr(states, indices[1]);
         let p2 = load_body_f32_ptr(states, indices[2]);
@@ -388,8 +415,10 @@ impl SimdWide for Sse2W4 {
                 Sse2Float(_mm_loadu_ps(p3.add(12))),
             );
             BodyStateW {
-                v: Vec3W { x: vx, y: vy, z: vz },
-                w: Vec3W { x: wx, y: wy, z: wz },
+                vel: BodyVelW {
+                    v: Vec3W { x: vx, y: vy, z: vz },
+                    w: Vec3W { x: wx, y: wy, z: wz },
+                },
                 dp: Vec3W {
                     x: dpx,
                     y: dpy,
@@ -408,10 +437,45 @@ impl SimdWide for Sse2W4 {
     }
 
     #[inline(always)]
-    fn scatter_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32], body: &BodyStateW<Self>) {
+    fn gather_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyVelW<Self> {
+        let p0 = load_body_f32_ptr(states, indices[0]);
+        let p1 = load_body_f32_ptr(states, indices[1]);
+        let p2 = load_body_f32_ptr(states, indices[2]);
+        let p3 = load_body_f32_ptr(states, indices[3]);
+        // SAFETY: `BodyState` is `#[repr(C, align(64))]` with `v` at offset 0 and `w` at offset 4.
+        unsafe {
+            let (vx, vy, vz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p0)),
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p1)),
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p2)),
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p3)),
+            );
+            let (wx, wy, wz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p0.add(4))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p1.add(4))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p2.add(4))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 velocity gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p3.add(4))),
+            );
+            BodyVelW {
+                v: Vec3W { x: vx, y: vy, z: vz },
+                w: Vec3W { x: wx, y: wy, z: wz },
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn scatter_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices, vel: &BodyVelW<Self>) {
         let zero = Self::zero();
-        let (v0, v1, v2, v3) = transpose4(body.v.x, body.v.y, body.v.z, zero);
-        let (w0, w1, w2, w3) = transpose4(body.w.x, body.w.y, body.w.z, zero);
+        let (v0, v1, v2, v3) = transpose4(vel.v.x, vel.v.y, vel.v.z, zero);
+        let (w0, w1, w2, w3) = transpose4(vel.w.x, vel.w.y, vel.w.z, zero);
         let vs = [v0, v1, v2, v3];
         let ws = [w0, w1, w2, w3];
         for lane in 0..4 {

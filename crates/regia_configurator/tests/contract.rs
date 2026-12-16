@@ -156,8 +156,14 @@ fn envelope_errors() {
         err(check(&json!({"schema": "jewelry.nope/1"}), None, None)),
         Some("contract_unknown_interface")
     );
+    // jewelry.build/2 is current (ADR-10521). A bare document fails the schema;
+    // a newer major is still refused before that.
     assert_eq!(
         err(check(&json!({"schema": "jewelry.build/2"}), None, None)),
+        Some("contract_missing_field")
+    );
+    assert_eq!(
+        err(check(&json!({"schema": "jewelry.build/3"}), None, None)),
         Some("contract_unsupported_major")
     );
     let other = check(&json!({"schema": "jewelry.piece_recipe/1"}), None, None);
@@ -218,7 +224,11 @@ fn cancelled_interfaces_are_not_contracts() {
             formats.join(format!("{}.md", interface.format_name())).is_file(),
             "{interface:?}"
         );
-        assert_eq!(interface.format_version(), 1);
+        let current = match interface {
+            Interface::Build => 2,
+            _ => 1,
+        };
+        assert_eq!(interface.format_version(), current, "{interface:?}");
     }
 }
 
@@ -1120,7 +1130,11 @@ fn every_reason_is_documented_on_a_format_page() {
 #[test]
 fn upgrade_project_probe_recognises_only_its_interface() {
     let build = std::fs::read(fixtures_dir().join("jewelry-build/build-house-a.json")).expect("read");
-    assert_eq!(Interface::Build.probe_file_version(&build), Ok(Some(1)));
+    assert_eq!(Interface::Build.probe_file_version(&build), Ok(Some(2)));
+    assert_eq!(
+        Interface::Build.probe_file_version(br#"{"schema":"jewelry.build/1"}"#),
+        Ok(Some(1))
+    );
     assert_eq!(Interface::PartKit.probe_file_version(&build), Ok(None));
     assert_eq!(
         Interface::Build.probe_file_version(b"{\"schema\": \"jewelry.build/2\"}"),

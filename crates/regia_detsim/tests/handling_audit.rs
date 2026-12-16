@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/handling_audit.rs, commit c9513623f), ADR-8012.
-// Mark: as-is. Named changes: the caller passes HoverParams (A-8 names) instead of a class table;
-// reference-hull names, the on-foot row and the jetpack row are not part of the engine rig. The
-// `REGIA_HANDLING_AUDIT_OUT` dump is optional.
 
 //! Feel-target measurement rig and the handling audit (plan row S-08, ADR-8393).
 //!
 //! `rig_reports_the_feel_targets` is the acceptance: the rig reports the engine default hull's
-//! feel targets. `handling_audit_table` is the handling audit ported from Direct Order 27
-//! `ir-sim/tests/handling_audit.rs` (regia-absorb-4, commit c9513623f): the same tier
-//! table (top speed, launch, coast, brake, yaw, strafe, hover height, crest), with the caller
+//! feel targets. The handling table covers top speed, launch, coast, brake, yaw, strafe, hover height and crest, with the caller
 //! passing hull parameters instead of a game class table. Reference-hull names and the on-foot and
 //! jetpack rows are not part of the engine rig.
 

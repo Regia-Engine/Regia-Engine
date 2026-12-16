@@ -330,3 +330,103 @@ fn window_session_methods_are_discoverable_and_dispatch_with_typed_choices() {
     drop(agent);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn running_tool_provided_methods_are_in_schema_and_search_and_drop_when_stopped() {
+    // ADR-15305: a running editor tool's provided methods appear in `agent.schema` and
+    // `agent.find_tool` under `tool.<id>.<name>` with description and permission, and drop when the
+    // `ProvidedMethods` resource no longer holds them (the editor clears it when the tool stops).
+    let mut agent = Agent::new();
+    let row = json!({
+        "name": "tool.fixture-tool.do.thing",
+        "tool": "",
+        "description": "The fixture thing.",
+        "permission": "read",
+        "mutating": false,
+        "params": { "type": "object", "properties": {}, "required": [] },
+        "result": "the tool's answer",
+    });
+    agent
+        .app
+        .world_mut()
+        .insert_resource(regia_agent::ProvidedMethods(vec![row.clone()]));
+
+    // In the whole table, with the qualified name, description and permission.
+    let table = agent.call("agent.schema", json!({})).expect("table");
+    let names: Vec<&str> = table["methods"]
+        .as_array()
+        .expect("methods")
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"tool.fixture-tool.do.thing"),
+        "provided method listed"
+    );
+
+    // Describable by its qualified name.
+    let described = agent
+        .call(
+            "agent.describe_tool",
+            json!({"name": "tool.fixture-tool.do.thing"}),
+        )
+        .expect("describe");
+    assert_eq!(described["name"], "tool.fixture-tool.do.thing");
+    assert_eq!(described["permission"], "read");
+
+    // Findable by its summary words.
+    let found = agent
+        .call("agent.find_tool", json!({"query": "fixture thing"}))
+        .expect("find");
+    assert!(
+        found["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .any(|t| t["name"] == "tool.fixture-tool.do.thing"),
+        "provided method is findable: {found}"
+    );
+
+    // Dropping the resource (the tool stopped) drops the method.
+    agent
+        .app
+        .world_mut()
+        .remove_resource::<regia_agent::ProvidedMethods>();
+    let table = agent.call("agent.schema", json!({})).expect("table");
+    let names: Vec<&str> = table["methods"]
+        .as_array()
+        .expect("methods")
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        !names.contains(&"tool.fixture-tool.do.thing"),
+        "provided method dropped when the tool stopped"
+    );
+}
+
+#[test]
+fn call_tool_matches_a_direct_call() {
+    // ADR-15305: `agent.call_tool` runs the target method with the same result as a direct call.
+    // `errors.explain` is deterministic (no frame/elapsed fields), so the two results compare equal.
+    let mut agent = Agent::new();
+    let direct = agent
+        .call("errors.explain", json!({"code": "F0001"}))
+        .expect("direct");
+    let via_tool = agent
+        .call(
+            "agent.call_tool",
+            json!({"name": "errors.explain", "params": {"code": "F0001"}}),
+        )
+        .expect("call_tool");
+    assert_eq!(direct, via_tool, "call_tool matches a direct call");
+    // A provided name maps to editor.tool_call; with no tool running it refuses, not `unknown`.
+    let error = agent
+        .call("agent.call_tool", json!({"name": "tool.fixture-tool.do.thing"}))
+        .expect_err("provided method with no tool running");
+    assert_ne!(
+        error.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("method_not_found"),
+        "a provided method is dispatched through editor.tool_call, not treated as unknown"
+    );
+}

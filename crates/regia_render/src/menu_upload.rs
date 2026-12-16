@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/lobby_ramp.rs, commit c8593ef5), ADR-8012.
 //! Prepare-stage live-menu upload admission (ADR-11293). Call before warming/preparing/drawing
 //! the borrowed scene, after extraction. Stable nonzero mesh/material keys must name immutable
 //! payloads during a ramp; reset on map replacement, cache eviction or device loss.

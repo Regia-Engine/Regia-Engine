@@ -89,6 +89,10 @@ pub struct RagdollPanel {
     pending: Vec<RagdollEdit>,
     /// A shared-history undo (`false`) or redo (`true`) to run when the call ends.
     history_request: Option<bool>,
+    /// Active pointer gesture for the current edit call (continuous drag coalescing).
+    active_gesture: Option<u64>,
+    /// Gesture of the most recently recorded edit; edits with the same gesture coalesce into one step.
+    recorded_gesture: Option<u64>,
 }
 
 /// One ragdoll edit on the shared editor history: the profile before and after.
@@ -98,6 +102,7 @@ struct RagdollEdit {
     joint: Option<String>,
     before: RagdollProfile,
     after: RagdollProfile,
+    gesture: Option<u64>,
 }
 
 impl RagdollEdit {
@@ -125,8 +130,21 @@ impl crate::command::EditorCommand for RagdollEdit {
     fn revert(&mut self, world: &mut World) {
         self.restore(world, &self.before);
     }
-    fn merge(&mut self, _next: &dyn crate::command::EditorCommand) -> bool {
-        false
+    fn merge(&mut self, next: &dyn crate::command::EditorCommand) -> bool {
+        let Some(next) = (next as &dyn std::any::Any).downcast_ref::<Self>() else {
+            return false;
+        };
+        if self.gesture.is_some()
+            && self.gesture == next.gesture
+            && self.path == next.path
+            && self.op == next.op
+            && self.joint == next.joint
+        {
+            self.after = next.after.clone();
+            true
+        } else {
+            false
+        }
     }
     fn changes_level_state(&self) -> bool {
         false
@@ -162,9 +180,14 @@ fn with_shared<T>(
     if panel.shared {
         let mut stack = world.resource_mut::<crate::command::UndoStack>();
         for command in panel.pending.drain(..) {
-            stack.seal();
+            let continuous = command.gesture.is_some();
+            if !continuous {
+                stack.seal();
+            }
             stack.push(Box::new(command));
-            stack.seal();
+            if !continuous {
+                stack.seal();
+            }
         }
     }
     let request = panel.history_request.take();
@@ -212,6 +235,8 @@ impl Default for RagdollPanel {
             shared_depths: (0, 0),
             pending: Vec::new(),
             history_request: None,
+            active_gesture: None,
+            recorded_gesture: None,
         }
     }
 }
@@ -619,6 +644,9 @@ impl RagdollPanel {
         };
         let after = self.shared.then(|| next.clone());
         let previous = std::mem::replace(self.profile_mut()?, next);
+        let gesture = self.active_gesture;
+        let joins = gesture.is_some() && gesture == self.recorded_gesture;
+        self.recorded_gesture = gesture;
         if let (Some(after), Some(path)) = (after, self.path.clone()) {
             self.pending.push(RagdollEdit {
                 path,
@@ -626,8 +654,9 @@ impl RagdollPanel {
                 joint,
                 before: previous,
                 after,
+                gesture,
             });
-        } else {
+        } else if !joins {
             if self.undo.len() == UNDO_DEPTH {
                 self.undo.remove(0);
             }
@@ -976,6 +1005,17 @@ pub fn ragdoll_gizmo_segments(world: &World) -> Vec<Segment> {
 
 // ------------------------------------------------------------------------------------------- drawing
 
+fn pointer_gesture(ui: &egui::Ui) -> Option<u64> {
+    ui.input(|input| {
+        input
+            .pointer
+            .primary_down()
+            .then(|| input.pointer.press_start_time())
+            .flatten()
+            .map(f64::to_bits)
+    })
+}
+
 /// Draws the panel.
 pub fn ragdoll_panel(ui: &mut egui::Ui, world: &mut World) {
     let selection = world
@@ -983,11 +1023,15 @@ pub fn ragdoll_panel(ui: &mut egui::Ui, world: &mut World) {
         .and_then(crate::selection::Selection::primary)
         .filter(|e| world.get::<SkinnedMesh>(*e).is_some());
     let frame = ui.ctx().cumulative_frame_nr();
+    let gesture = pointer_gesture(ui);
     with_shared(world, Some(frame), |panel, world, project| {
+        if gesture.is_none() {
+            panel.recorded_gesture = None;
+        }
         let issues = panel.issues(world);
-        let mut edits: Vec<Value> = Vec::new();
+        let mut edits: Vec<(Value, Option<u64>)> = Vec::new();
         let mut action = Action::None;
-        draw(ui, panel, &issues, selection, &mut edits, &mut action);
+        draw(ui, panel, &issues, selection, gesture, &mut edits, &mut action);
         let result = match action {
             Action::None => Ok(()),
             Action::Open(path) => panel.open(project, &path),
@@ -998,8 +1042,11 @@ pub fn ragdoll_panel(ui: &mut egui::Ui, world: &mut World) {
         if let Err(e) = result {
             panel.error = Some(e);
         }
-        for edit in edits {
-            if let Err(e) = panel.edit(world, &edit) {
+        for (edit, edit_gesture) in edits {
+            panel.active_gesture = edit_gesture;
+            let outcome = panel.edit(world, &edit);
+            panel.active_gesture = None;
+            if let Err(e) = outcome {
                 panel.error = Some(e);
                 break;
             }
@@ -1021,10 +1068,18 @@ fn draw(
     panel: &mut RagdollPanel,
     issues: &[RagdollIssue],
     selection: Option<Entity>,
-    edits: &mut Vec<Value>,
+    gesture: Option<u64>,
+    edits: &mut Vec<(Value, Option<u64>)>,
     action: &mut Action,
 ) {
-    crate::data_panels::header(ui, "Ragdoll", "physics asset: bodies · joints · limits");
+    crate::data_panels::header(
+        ui,
+        &tr!("ed-ragdoll-panel-ragdoll", "Ragdoll"),
+        &tr!(
+            "ed-ragdoll-panel-header-detail",
+            "physics asset: bodies · joints · limits"
+        ),
+    );
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
             "ed-ragdoll-panel-assets-chars-hero-ragdoll-ron",
@@ -1052,7 +1107,7 @@ fn draw(
             )
             .clicked()
         {
-            edits.push(json!({ "op": "undo" }));
+            edits.push((json!({ "op": "undo" }), None));
         }
         if ui
             .add_enabled(
@@ -1061,7 +1116,7 @@ fn draw(
             )
             .clicked()
         {
-            edits.push(json!({ "op": "redo" }));
+            edits.push((json!({ "op": "redo" }), None));
         }
     });
     ui.horizontal(|ui| {
@@ -1094,7 +1149,7 @@ fn draw(
             )
             .clicked()
         {
-            edits.push(json!({ "op": "humanoid" }));
+            edits.push((json!({ "op": "humanoid" }), None));
         }
         if ui
             .add_enabled(
@@ -1164,22 +1219,25 @@ fn draw(
                 ui.visuals().text_color()
             });
             if ui.selectable_label(panel.selected == Some(i), text).clicked() {
-                edits.push(json!({ "op": "select", "index": i }));
+                edits.push((json!({ "op": "select", "index": i }), None));
             }
             let (mut r, mut m) = (bone.radius, bone.mass);
             if ui.add(egui::DragValue::new(&mut r).speed(0.005).range(0.001..=2.0)).changed() {
-                edits.push(json!({ "op": "set_bone", "index": i, "radius": r }));
+                edits.push((json!({ "op": "set_bone", "index": i, "radius": r }), gesture));
             }
             if ui.add(egui::DragValue::new(&mut m).speed(0.1).range(0.01..=1000.0)).changed() {
-                edits.push(json!({ "op": "set_bone", "index": i, "mass": m }));
+                edits.push((json!({ "op": "set_bone", "index": i, "mass": m }), gesture));
             }
             ui.label(bone.length.map_or_else(|| "auto".to_owned(), |l| format!("{l:.3}")));
             let mut limited = bone.limits.is_some();
             if ui.checkbox(&mut limited, "").changed() {
-                edits.push(json!({ "op": "set_bone", "index": i, "limits": if limited { json!({}) } else { Value::Null } }));
+                edits.push((
+                    json!({ "op": "set_bone", "index": i, "limits": if limited { json!({}) } else { Value::Null } }),
+                    None,
+                ));
             }
             if ui.small_button(tr!("ed-ragdoll-panel-remove", "Remove")).clicked() {
-                edits.push(json!({ "op": "remove_bone", "index": i }));
+                edits.push((json!({ "op": "remove_bone", "index": i }), None));
             }
             ui.end_row();
         }
@@ -1197,7 +1255,7 @@ fn draw(
             for name in ["capsule", "sphere", "box"] {
                 if ui.selectable_label(bone.shape.name() == name, name).clicked() && bone.shape.name() != name
                 {
-                    edits.push(json!({ "op": "set_bone", "index": i, "shape": name }));
+                    edits.push((json!({ "op": "set_bone", "index": i, "shape": name }), None));
                 }
             }
             if let RagdollShape::Box { width, depth } = bone.shape {
@@ -1213,7 +1271,7 @@ fn draw(
                         )
                         .changed()
                     {
-                        edits.push(json!({ "op": "set_bone", "index": i, key: v }));
+                        edits.push((json!({ "op": "set_bone", "index": i, key: v }), gesture));
                     }
                 }
             }
@@ -1232,7 +1290,7 @@ fn draw(
                 } else {
                     json!(bone.shape.leaf_length(bone.radius))
                 };
-                edits.push(json!({ "op": "set_bone", "index": i, "length": length }));
+                edits.push((json!({ "op": "set_bone", "index": i, "length": length }), None));
             }
             if let Some(mut length) = bone.length
                 && ui
@@ -1244,7 +1302,7 @@ fn draw(
                     )
                     .changed()
             {
-                edits.push(json!({ "op": "set_bone", "index": i, "length": length }));
+                edits.push((json!({ "op": "set_bone", "index": i, "length": length }), gesture));
             }
         });
     }
@@ -1266,7 +1324,10 @@ fn draw(
             )
             .changed()
         {
-            edits.push(json!({ "op": "set_bone", "index": i, "limits": { "flex": if flex_back { "backward" } else { "forward" } } }));
+            edits.push((
+                json!({ "op": "set_bone", "index": i, "limits": { "flex": if flex_back { "backward" } else { "forward" } } }),
+                None,
+            ));
         }
         for (name, (min, max)) in [("bend", l.bend), ("side", l.side), ("twist", l.twist)] {
             ui.horizontal(|ui| {
@@ -1275,7 +1336,10 @@ fn draw(
                 let ca = ui.add(egui::DragValue::new(&mut a).speed(0.5).range(-180.0..=180.0)).changed();
                 let cb = ui.add(egui::DragValue::new(&mut b).speed(0.5).range(-180.0..=180.0)).changed();
                 if (ca || cb) && a <= b {
-                    edits.push(json!({ "op": "set_bone", "index": i, "limits": { name: [a.to_radians(), b.to_radians()] } }));
+                    edits.push((
+                        json!({ "op": "set_bone", "index": i, "limits": { name: [a.to_radians(), b.to_radians()] } }),
+                        gesture,
+                    ));
                 }
             });
         }
@@ -1289,7 +1353,7 @@ fn draw(
         if ui.button(tr!("ed-ragdoll-panel-add-body", "Add body")).clicked()
             && !panel.add_joint.trim().is_empty()
         {
-            edits.push(json!({ "op": "add_bone", "joint": panel.add_joint.trim() }));
+            edits.push((json!({ "op": "add_bone", "joint": panel.add_joint.trim() }), None));
         }
     });
     for issue in issues {

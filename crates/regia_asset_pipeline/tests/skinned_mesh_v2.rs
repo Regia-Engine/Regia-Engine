@@ -6,7 +6,7 @@
 //! A skinned mesh under a rotated, 0.01-scaled armature skins to the glTF 2.0 reference at bind
 //! and in an animated pose, for `Forward::Keep` and `Forward::Convert` (ADR-226).
 //!
-//! Generated fixtures always run (67 joints like DO27's pilots, 82 like the helmet-off pilots,
+//! Generated fixtures always run (67 joints like a partner game's pilots, 82 like the helmet-off pilots,
 //! 256 at the renderer's cap, 300 for `u16` joints). CesiumMan and Fox run when
 //! `REGIA_KHRONOS_ASSETS` (or a `.regia/test-assets/khronos-gltf` above the crate) has them.
 

@@ -9,7 +9,7 @@
 //! popping.
 //!
 //! Prediction needs a backend that can save and restore its whole state bit for bit. The Physics v2
-//! core can; the default `rapier3d` [`PhysicsWorld`](crate::PhysicsWorld) cannot, so asking for it
+//! core can; the legacy `rapier3d` [`PhysicsWorld`](crate::PhysicsWorld) cannot, so asking for it
 //! answers [`PredictionFacadeError::UnsupportedBackend`] (`unsupported_backend`).
 
 use regia_ecs::prelude::*;
@@ -26,7 +26,7 @@ use regia_phys_core::world_snapshot::WorldCommand;
 pub enum PredictionBackend {
     /// The Physics v2 core (`regia_phys_core`): supported.
     PhysCore,
-    /// The default `rapier3d` world: its state cannot be saved and restored bit for bit, so it cannot
+    /// The legacy `rapier3d` world: its state cannot be saved and restored bit for bit, so it cannot
     /// be rewound.
     Rapier,
 }

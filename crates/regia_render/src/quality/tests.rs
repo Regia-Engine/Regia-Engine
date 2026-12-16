@@ -1743,3 +1743,26 @@ fn an_amd_discrete_card_gets_the_desktop_low_terrain_vt_by_default() {
         );
     }
 }
+
+/// Enabling `sun_shadow_trace` (as `hwrt::metal_rt_defaults` does on an Apple default profile)
+/// must keep both `RenderSettings::preset()` and `QualityTier::of_settings()` recognising the tier.
+#[test]
+fn of_settings_masks_sun_shadow_trace_from_metal_rt_defaults() {
+    for tier in QualityTier::EVERY {
+        let mut settings = RenderSettings::default();
+        tier.apply(&mut settings);
+        settings.profile.sun_shadow_trace = crate::hwrt::RtShadowRequest::On;
+        assert_eq!(
+            QualityTier::of_settings(&settings),
+            Some(tier),
+            "tier {tier:?} should still match with sun_shadow_trace enabled"
+        );
+        if tier != QualityTier::Medium {
+            assert_eq!(
+                settings.preset(),
+                Some(tier.preset()),
+                "preset for {tier:?} should still match with sun_shadow_trace enabled"
+            );
+        }
+    }
+}

@@ -29,6 +29,10 @@ same query: words separated by spaces, matched without regard to case.
 Results are ranked: first the file names that start with the first word, then the file names that hold
 every word, then the paths that match only through a folder name. Each rank is sorted by path.
 
+`type:material` includes `.matlayer.ron` layer assets together with `.material.ron`, `.matgraph.ron`
+and `.matinst.ron`. `ext:matlayer.ron` keeps only layer assets. Deleting a layer asset lists every
+project file whose text names that path, including a material graph's `layers` entries.
+
 A blank search lists the selected folder. A search that is not a valid query lists nothing; the browser
 shows the reason under the toolbar, and `editor.content_index` fails with `data.index_error` set to the
 code:

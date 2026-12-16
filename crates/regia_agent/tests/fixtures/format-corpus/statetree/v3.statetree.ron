@@ -1,0 +1,36 @@
+(
+    format_version: 3,
+    description: "guard with context parameter bindings",
+    root: "Guard",
+    seed: 7,
+    state_key: "guard_mode",
+    states: [
+        (
+            name: "Guard",
+            children: ["Idle", "Alert"],
+        ),
+        (
+            name: "Idle",
+            transitions: [
+                (
+                    trigger: Event("heard"),
+                    target: State("Alert"),
+                ),
+            ],
+        ),
+        (
+            name: "Alert",
+            tasks: ["game::Investigate"],
+            enter_bind: {
+                "target_pos": Blackboard("last_heard_pos"),
+                "move_speed": OwnerField(component: "MovementStats", field: "chase_speed"),
+            },
+            transitions: [
+                (
+                    trigger: Completed,
+                    target: State("Idle"),
+                ),
+            ],
+        ),
+    ],
+)

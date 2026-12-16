@@ -381,7 +381,7 @@ fn a_pressurised_interior_has_its_own_air_and_exterior_impacts_come_through_the_
 
 #[test]
 fn europa_pilot_on_foot_hears_only_the_suit() {
-    // DO27 fixture: airless Europa, the pilot standing. Suit (breathing), radio and ground
+    // Partner fixture: airless Europa, the pilot standing. Suit (breathing), radio and ground
     // thumps through the boots are heard; a hovering hull and a projectile in flight are not.
     let mut audio = headless(AudioMedium::airless());
     let breathing = tones(&[330.0], 0.8, 0.2);

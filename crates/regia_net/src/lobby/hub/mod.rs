@@ -31,9 +31,6 @@
 //! - Nothing is broadcast on a timer: a generation moves only when a row changes, and a session that
 //!   already has a generation is sent nothing.
 //!
-//! The behavior (operations, caps and their defaults, presence states, open, invite and friends
-//! visibility, generations) follows DO27's `ir-hub` as requirements only; no line is copied, and its
-//! crypto and C ABI are not used (`docs/do27-port-review.md` § 5).
 
 use std::collections::BTreeMap;
 
@@ -117,32 +114,32 @@ pub const LOBBY_DATA_LIMIT_BYTES: usize = 32 * 1024;
 /// [`LOBBY_DATA_LIMIT_BYTES`] and 250 members a room snapshot stays inside one reliable message.
 pub const MEMBER_DATA_LIMIT_BYTES: usize = 256;
 
-/// The hub's caps and timeouts (spec 89 § 11). Every DO27 cap is a setting whose default is
-/// DO27's value; [`HubSettings::sanitized`] clamps each into what the wire can carry.
+/// The hub's caps and timeouts (spec 89 § 11). Every partner game cap is a setting whose default is
+/// a partner game's value; [`HubSettings::sanitized`] clamps each into what the wire can carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubSettings {
-    /// Longest handle in bytes (DO27 `HANDLE_MAX` 24), `1..=32`.
+    /// Longest handle in bytes (a partner game `HANDLE_MAX` 24), `1..=32`.
     pub handle_max_bytes: usize,
-    /// Longest chat line in characters (DO27 `CHAT_MAX_CHARS` 160), `1..=1024`.
+    /// Longest chat line in characters (a partner game `CHAT_MAX_CHARS` 160), `1..=1024`.
     pub chat_max_chars: usize,
-    /// Chat lines one session may send per second, per scope (DO27 `CHAT_PER_SEC` 4).
+    /// Chat lines one session may send per second, per scope (a partner game `CHAT_PER_SEC` 4).
     pub chat_per_sec: usize,
-    /// Chat lines kept per lobby and for the global room (DO27 `CHAT_HISTORY` 100).
+    /// Chat lines kept per lobby and for the global room (a partner game `CHAT_HISTORY` 100).
     pub chat_history: usize,
-    /// Most lobbies the hub holds (DO27 `GAME_CAP` 256).
+    /// Most lobbies the hub holds (a partner game `GAME_CAP` 256).
     pub lobby_cap: usize,
-    /// Most sessions the hub holds (DO27 `SESSION_CAP` 1024).
+    /// Most sessions the hub holds (a partner game `SESSION_CAP` 1024).
     pub session_cap: usize,
-    /// Most friends one session lists (DO27 `FRIEND_CAP` 64), at most 256.
+    /// Most friends one session lists (a partner game `FRIEND_CAP` 64), at most 256.
     pub friend_cap: usize,
-    /// Silence after which a session expires, in milliseconds (DO27 `IDLE_MS` 30 000).
+    /// Silence after which a session expires, in milliseconds (a partner game `IDLE_MS` 30 000).
     pub idle_ms: u64,
-    /// How long an invite is good for, in milliseconds (DO27 `INVITE_TTL` 2 h).
+    /// How long an invite is good for, in milliseconds (a partner game `INVITE_TTL` 2 h).
     pub invite_ttl_ms: u64,
     /// Most open invites the hub holds; the oldest goes first.
     pub invite_cap: usize,
-    /// Directory and presence changes kept for deltas (DO27 128); an older cursor gets a snapshot.
+    /// Directory and presence changes retained for deltas; an older cursor gets a snapshot.
     pub changelog: usize,
     /// Largest member limit a lobby may ask for, `1..=250`.
     pub max_members: u32,
@@ -309,7 +306,7 @@ impl HubSettings {
     }
 }
 
-/// What a session is doing, as the directory shows it (DO27's menu, hosting and match states).
+/// What a session is doing, as the directory shows it (a partner game's menu, hosting and match states).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HubPresence {
     /// Online, in no lobby.
@@ -1104,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_default_to_the_do27_caps_and_clamp() {
+    fn settings_default_to_the_partner_caps_and_clamp() {
         let s = HubSettings::default();
         assert_eq!(
             (

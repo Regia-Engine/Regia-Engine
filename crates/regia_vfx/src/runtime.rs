@@ -771,7 +771,7 @@ fn runtime_formats(world: &World, device: &RenderDevice) -> Vec<wgpu::TextureFor
 /// With a started [`regia_render::PipelineWarmQueue`] on the same device, the context is
 /// built on a warm worker (map tier), with its render pipelines for the window and HDR
 /// formats ([`VfxGpu::warm`]), and installed on the first `Update` after the job returns: the
-/// main thread compiles none of the effect pipelines (DO27 INTEGRATE_005 § 3, ADR-195). Without
+/// main thread compiles none of the effect pipelines (a partner game INTEGRATE_005 § 3, ADR-195). Without
 /// one it is built here, as before.
 fn ensure_runtime_layer(world: &mut World) {
     install_runtime_layer(world, false);
@@ -847,7 +847,14 @@ fn install_runtime_layer(world: &mut World, now: bool) {
                     // Dropped when the closure returns, after the slot is filled.
                     let _flag = flag;
                     let result = match VfxGpu::new_warmed(device, profile, &formats) {
-                        Ok(Some(gpu)) => Ok(gpu),
+                        Ok(Some(gpu)) => {
+                            // The receiver the layer's decals project onto, device-wide: the
+                            // frame that draws the first decal then compiles none of it.
+                            if let Err(err) = regia_render::pipeline_warm::warm_decal_receiver(device) {
+                                tracing::warn!(target: "regia_vfx", "decal receiver warm: {err}");
+                            }
+                            Ok(gpu)
+                        }
                         // The app is quitting: nothing to install.
                         Ok(None) => return Err("canceled at shutdown".into()),
                         Err(err) => Err(err),
@@ -978,6 +985,76 @@ fn install_runtime_layer(world: &mut World, now: bool) {
         .set_translucent_layers(vec![Arc::new(layer)]);
     world.insert_resource(handle);
     tracing::info!(target: "regia_vfx", "vfx runtime layer installed");
+}
+
+/// Pre-warmed VFX, precipitation, and ambient-life GPU pipelines built off the UI thread for
+/// adoption by a play world via [`install_prewarmed_runtime`].
+pub struct PrewarmedVfxRuntime {
+    gpu: VfxGpu,
+    precip: Option<PrecipitationGpu>,
+    ambient: Option<AmbientLifeGpu>,
+}
+
+/// Builds and warms the VFX, precipitation, and ambient-life GPU pipelines for `formats` off the
+/// frame thread, returning `Ok(None)` when a warm queue requests cancellation.
+///
+/// # Errors
+/// Returns [`VfxError`] if the core [`VfxGpu`] context fails to initialize or warm.
+pub fn prewarm_runtime(
+    device: &RenderDevice,
+    profile: VfxProfile,
+    formats: &[wgpu::TextureFormat],
+) -> Result<Option<PrewarmedVfxRuntime>, VfxError> {
+    let Some(gpu) = VfxGpu::new_warmed(device, profile, formats)? else {
+        return Ok(None);
+    };
+    let precip = match PrecipitationGpu::new(device, &profile) {
+        Ok(built) => Some(built),
+        Err(err) => {
+            tracing::error!(target: "regia_vfx", "precipitation GPU init failed: {err:?}");
+            None
+        }
+    };
+    let ambient = match AmbientLifeGpu::new(device, &profile) {
+        Ok(built) => Some(built),
+        Err(err) => {
+            tracing::error!(target: "regia_vfx", "ambient life GPU init failed: {err:?}");
+            None
+        }
+    };
+    Ok(Some(PrewarmedVfxRuntime { gpu, precip, ambient }))
+}
+
+/// Installs a [`PrewarmedVfxRuntime`] into `world`, binding its translucent layer to the world's
+/// [`RuntimeRenderer`] so the first update and frame compile no VFX pipelines on the UI thread.
+pub fn install_prewarmed_runtime(world: &mut World, device: &RenderDevice, prewarmed: PrewarmedVfxRuntime) {
+    let handle = VfxGpuHandle {
+        gpu: Arc::new(Mutex::new(prewarmed.gpu)),
+        dt: Arc::new(Mutex::new(1.0 / 60.0)),
+        rendered: Arc::new(Mutex::new(None)),
+        stepped: Arc::new(AtomicBool::new(false)),
+        forward: Arc::default(),
+    };
+    let precip = world.get_resource::<PrecipitationHandle>().cloned();
+    if let (Some(precip), Some(built)) = (&precip, prewarmed.precip)
+        && let Ok(mut slot) = precip.gpu.lock()
+    {
+        *slot = Some(built);
+    }
+    let ambient = world.get_resource::<AmbientLifeHandle>().cloned();
+    if let (Some(ambient), Some(built)) = (&ambient, prewarmed.ambient)
+        && let Ok(mut slot) = ambient.gpu.lock()
+    {
+        *slot = Some(built);
+    }
+    let mut layer = runtime_layer(&handle, precip, Some(device.queue.clone()));
+    layer.ambient = ambient;
+    world
+        .resource_mut::<RuntimeRenderer>()
+        .0
+        .set_translucent_layers(vec![Arc::new(layer)]);
+    world.insert_resource(handle);
+    tracing::info!(target: "regia_vfx", "prewarmed vfx runtime layer installed");
 }
 
 /// Tells the renderer the tier's occlusion view, and warms the precipitation's pipelines once the

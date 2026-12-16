@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `collision_*` nodes are collision hulls, not render meshes (ADR-1622, DO27 request DO-6): the
+//! `collision_*` nodes are collision hulls, not render meshes (ADR-1622): the
 //! editor's glTF loaders leave them undrawn, as the cook always has. A generated GLB with a
 //! visible `Hull` triangle and a two-triangle `collision_hull_0` child is loaded through the
 //! merged-mesh path and the hierarchy spawn; the collision triangles must not reach a renderer
@@ -21,6 +21,28 @@ fn f32s(values: &[f32]) -> Vec<u8> {
 
 /// `Hull` (one triangle) ─ `collision_hull_0` (two triangles), plus an empty `collision_marker`.
 fn fixture_glb() -> Vec<u8> {
+    fixture_with_nodes(
+        json!([
+            { "name": "Hull", "mesh": 0, "children": [1] },
+            { "name": "collision_hull_0", "mesh": 1 },
+            { "name": "collision_marker" }
+        ]),
+        json!([0, 2]),
+    )
+}
+
+fn collision_only_glb() -> Vec<u8> {
+    fixture_with_nodes(
+        json!([
+            { "name": "collision_parent", "mesh": 0, "children": [1],
+              "translation": [10.0, 2.0, 3.0], "scale": [2.0, 3.0, 1.0] },
+            { "name": "collision_child", "mesh": 1, "translation": [1.0, 0.0, 2.0] }
+        ]),
+        json!([0]),
+    )
+}
+
+fn fixture_with_nodes(nodes: serde_json::Value, roots: serde_json::Value) -> Vec<u8> {
     let hull: [f32; 9] = [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0];
     let hull_collision: [f32; 18] = [
         -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
@@ -31,12 +53,8 @@ fn fixture_glb() -> Vec<u8> {
     let json = json!({
         "asset": { "version": "2.0" },
         "scene": 0,
-        "scenes": [{ "nodes": [0, 2] }],
-        "nodes": [
-            { "name": "Hull", "mesh": 0, "children": [1] },
-            { "name": "collision_hull_0", "mesh": 1 },
-            { "name": "collision_marker" }
-        ],
+        "scenes": [{ "nodes": roots }],
+        "nodes": nodes,
         "meshes": [
             { "primitives": [{ "attributes": { "POSITION": 0 } }] },
             { "primitives": [{ "attributes": { "POSITION": 1 } }] }
@@ -73,10 +91,18 @@ fn fixture_glb() -> Vec<u8> {
 }
 
 fn write_fixture() -> PathBuf {
+    write_glb(fixture_glb())
+}
+
+fn write_glb(bytes: Vec<u8>) -> PathBuf {
+    write_asset("hull.glb", bytes)
+}
+
+fn write_asset(name: &str, bytes: Vec<u8>) -> PathBuf {
     let dir = regia_test_utils::unique_temp_dir("gltf-collision-nodes");
-    let path = dir.join("hull.glb");
-    let tmp = dir.join("hull.glb.tmp");
-    std::fs::write(&tmp, fixture_glb()).expect("write fixture");
+    let path = dir.join(name);
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, bytes).expect("write fixture");
     std::fs::rename(&tmp, &path).expect("rename fixture");
     path
 }
@@ -184,6 +210,14 @@ fn keep_collision_nodes_marks_the_layer_and_leaves_the_drawn_parts_alone() {
     let kept = load_gltf_model_with_options(&path, &material, &|_| true, options).expect("load");
     // The drawn side is identical: a renderer that draws `parts` sees no change.
     assert_eq!(kept.parts.len(), plain.parts.len());
+    for (kept_part, plain_part) in kept.parts.iter().zip(&plain.parts) {
+        assert_eq!(kept_part.mesh.indices, plain_part.mesh.indices);
+        assert_eq!(kept_part.material_name, plain_part.material_name);
+        let positions = |part: &regia_editor::mesh_source::ModelPart| {
+            part.mesh.vertices.iter().map(|v| v.position).collect::<Vec<_>>()
+        };
+        assert_eq!(positions(kept_part), positions(plain_part));
+    }
     assert_eq!(kept.triangles(), 1);
     assert_eq!(kept.vertices(), 3);
     assert_eq!(kept.aabb_min, plain.aabb_min);
@@ -196,7 +230,13 @@ fn keep_collision_nodes_marks_the_layer_and_leaves_the_drawn_parts_alone() {
     assert_eq!(layer.material_name, "collision");
     // The filter does not apply to the layer; it still applies to the drawn side.
     let hidden = load_gltf_model_with_options(&path, &material, &|name| name != "Hull", options);
-    assert!(hidden.is_err(), "nothing drawn is still an error");
+    let hidden = hidden.expect("the retained collision layer is content");
+    assert!(hidden.parts.is_empty());
+    assert_eq!(hidden.triangles(), 0);
+    assert_eq!(hidden.vertices(), 0);
+    assert_eq!(hidden.collision_parts[0].mesh.indices.len(), 6);
+    assert_eq!(hidden.aabb_min.to_array(), [-1.0, -1.0, 0.0]);
+    assert_eq!(hidden.aabb_max.to_array(), [1.0, 1.0, 0.0]);
 }
 
 #[test]
@@ -217,6 +257,114 @@ fn the_collision_layer_agent_call_reports_the_hulls() {
     assert_eq!(value["collision_bounds"]["max"], json!([1.0, 1.0, 0.0]));
     let missing = handler(world, &json!({ "path": "no/such.glb" }));
     assert!(missing.is_err());
+}
+
+#[test]
+fn collision_only_content_uses_transformed_hull_bounds_without_visible_parts() {
+    let path = write_glb(collision_only_glb());
+    let material = Arc::new(CpuMaterial::default());
+    let model = load_gltf_model_with_options(
+        &path,
+        &material,
+        &|_| false,
+        GltfLoadOptions {
+            keep_collision_nodes: true,
+        },
+    )
+    .expect("retained hulls are content even when the visible filter rejects all names");
+    assert!(model.parts.is_empty());
+    assert_eq!(model.triangles(), 0);
+    assert_eq!(model.vertices(), 0);
+    assert_eq!(model.collision_parts.len(), 1);
+    let hull = &model.collision_parts[0];
+    assert_eq!(hull.mesh.indices.len(), 9);
+    assert_eq!(hull.mesh.vertices.len(), 9);
+    assert_eq!(hull.material_name, "collision");
+    assert!(Arc::ptr_eq(&hull.material, &material));
+    assert_eq!(model.aabb_min.to_array(), [9.0, -1.0, 3.0]);
+    assert_eq!(model.aabb_max.to_array(), [14.0, 5.0, 5.0]);
+    let error = load_gltf_model(&path, &material).expect_err("default still drops hulls");
+    assert!(error.contains("no triangles in the default scene"), "{error}");
+}
+
+#[test]
+fn empty_and_fully_filtered_content_still_fail_and_unnamed_nodes_stay_visible() {
+    let material = Arc::new(CpuMaterial::default());
+    let empty = write_asset(
+        "empty.gltf",
+        serde_json::to_vec(&json!({
+            "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [] }]
+        }))
+        .expect("empty document"),
+    );
+    let marker = write_glb(fixture_with_nodes(
+        json!([{ "name": "collision_marker" }]),
+        json!([0]),
+    ));
+    // Neither the node nor its mesh has a name; node_0 remains the filter identity.
+    let unnamed = write_glb(fixture_with_nodes(json!([{ "mesh": 0 }]), json!([0])));
+    for keep_collision_nodes in [false, true] {
+        let options = GltfLoadOptions { keep_collision_nodes };
+        for path in [&empty, &marker, &unnamed] {
+            let error = load_gltf_model_with_options(path, &material, &|_| false, options)
+                .expect_err("nothing retained");
+            assert!(error.contains("no triangles in the default scene"), "{error}");
+            assert!(error.contains(path.to_str().expect("fixture path")), "{error}");
+        }
+        let model = load_gltf_model_with_options(&unnamed, &material, &|name| name == "node_0", options)
+            .expect("unnamed mesh stays visible");
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.triangles(), 1);
+        assert_eq!(model.vertices(), 3);
+        assert!(model.collision_parts.is_empty());
+        assert_eq!(model.aabb_min.to_array(), [-0.5, 0.0, 0.0]);
+        assert_eq!(model.aabb_max.to_array(), [0.5, 1.0, 0.0]);
+    }
+}
+
+#[test]
+fn collision_only_layer_is_reported_through_the_agent_dispatcher() {
+    use regia_agent::protocol::Request;
+    use regia_agent::server::Inbound;
+
+    let path = write_glb(collision_only_glb());
+    let mut app = regia_app::App::new();
+    app.add_plugins(regia_app::MinimalPlugins);
+    app.add_plugins(regia_scene::ScenePlugin);
+    app.insert_resource(regia_agent::AgentSettings {
+        project_dir: Some(path.parent().expect("fixture directory").to_path_buf()),
+    });
+    app.add_plugins(regia_agent::AgentPlugin);
+    regia_editor::agent_ext::install(app.world_mut());
+    app.finish_plugins();
+    let (inbox, requests) = crossbeam_channel::unbounded();
+    app.insert_resource(regia_agent::AgentInbox(requests));
+    let (reply, answer) = crossbeam_channel::bounded(1);
+    inbox
+        .send(Inbound {
+            request: Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "editor.collision_layer".into(),
+                params: json!({ "path": "hull.glb" }),
+            },
+            reply,
+        })
+        .expect("inbox");
+    app.update();
+    let response = answer.try_recv().expect("one fixed dispatcher update");
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let value = response.result.expect("collision layer response");
+    assert_eq!(value["has_collision"], true);
+    assert_eq!(value["collision_triangles"], 3);
+    assert_eq!(value["collision_vertices"], 9);
+    assert_eq!(value["render_triangles"], 0);
+    assert_eq!(value["collision_bounds"]["min"], json!([9.0, -1.0, 3.0]));
+    assert_eq!(value["collision_bounds"]["max"], json!([14.0, 5.0, 5.0]));
+    assert_eq!(
+        app.world_mut().query::<&MeshRenderer>().iter(app.world()).count(),
+        0
+    );
 }
 
 /// Pixels of a pane's id buffer that name `entity`.

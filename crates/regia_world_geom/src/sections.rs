@@ -2,7 +2,7 @@
 //! Sections, portals, zones and blocker plugs of a `Passages` layer (spec 121 § 5.6, § 5.7; plan row W-08,
 //! ADR-8210). Cook-time only: the run time reads the results from the canonical section and never runs this.
 //!
-//! **The cut rule** (spec 121 § 5.6, original rules; DO27's requirements from its tunnel layout and shell):
+//! **The cut rule** (spec 121 § 5.6, original rules; a partner game's requirements from its tunnel layout and shell):
 //! a passage is cut into sections at sample boundaries, at
 //! - every **cover change** (`SampledPassage::covered` differs between two segments), so a section is either covered
 //!   (a lid over every floor) or an open cut;
@@ -46,11 +46,11 @@ pub const ZONE_PAD_M: f64 = 0.25;
 /// Two open-end portals that join the same two sections with nav nodes this close (on every axis, millimetres) are
 /// one portal (two passages that start at one point open into each other once).
 pub const END_PORTAL_MERGE_MM: i64 = 2_000;
-/// Reverb preset of an open-cut section (DO27's `AUDIO_PRESETS` "open").
+/// Reverb preset of an open-cut section (a partner game's `AUDIO_PRESETS` "open").
 pub const REVERB_OPEN: &str = "open";
-/// Reverb preset of a covered tube or ramp section (DO27's `AUDIO_PRESETS` "tube").
+/// Reverb preset of a covered tube or ramp section (a partner game's `AUDIO_PRESETS` "tube").
 pub const REVERB_TUBE: &str = "tube";
-/// Reverb preset of a covered gallery section (DO27's `AUDIO_PRESETS` "gallery").
+/// Reverb preset of a covered gallery section (a partner game's `AUDIO_PRESETS` "gallery").
 pub const REVERB_GALLERY: &str = "gallery";
 
 /// Whether an opening kind is a skylight shaft (`skylight`, `skylight_*`, or the description format's `shaft`).

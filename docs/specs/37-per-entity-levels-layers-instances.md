@@ -165,6 +165,9 @@ is met by two lossless tools and one registered format:
 
 - `regia level split <level.ron> [--out <dir>]` and `regia level merge <dir> [--out <file>]` (CLI, `regia_cli`). The
   round trip `file → dir → file` is byte-identical after both are normalized through the writer (§ 10 test 1).
+  Both fold the level's `<level>.<layer>.layer.ron` files (§ 12) into the output, whole under any output stem, and
+  remove them with the source form when it is removed; `--keep` and an output under another stem leave them beside
+  the level they were read from (ADR-14386).
 - `regia upgrade-project` (existing command) rewrites every level directory it finds to the latest
   `scene_format_version` and `LEVEL_DIR_FORMAT_VERSION`, and leaves each level in the form it had.
 - The directory form is registered in `cargo xtask check-formats` as format name `level-dir` (v1; schema
@@ -442,7 +445,7 @@ asserts.
 
 Acceptance, as the maintainers read it: `cargo test -p regia_scene -p regia_asset -p regia_agent -p regia_cli`;
 `cargo xtask check-formats --update` then `check-formats`; `cargo xtask manual`; `cargo xtask agent-coverage`;
-`regia level split` / `merge` round trip on DO27-shaped fixtures is not required (DO27 is out of scope).
+`regia level split` / `merge` round trip on partner-shaped fixtures is not required (a partner game is out of scope).
 
 ## 11. Performance, determinism, platforms
 

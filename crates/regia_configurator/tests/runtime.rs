@@ -815,7 +815,7 @@ fn a_bad_host_or_option_field_is_a_parameter_error_not_an_engine_bug() {
     c.build(&good).expect("valid options build");
 }
 
-/// A camera or wear outside the `jewelry.build/1` bounds, stored as given, would make that build
+/// A camera or wear outside the `jewelry.build/2` bounds, stored as given, would make that build
 /// and every later one fail its own contract check with `configurator_build_invalid` ("an engine
 /// bug"). Lens numbers, pan and wear turns stay inside the schema; a saved build with a wear
 /// preset id the schema refuses is refused on reopen.
@@ -871,4 +871,46 @@ fn an_out_of_range_camera_or_wear_never_poisons_later_builds() {
         .load_build(&saved)
         .expect_err("a preset id the build schema refuses");
     assert_eq!(refused.reason, "configurator_bad_document");
+}
+
+#[test]
+fn old_builds_and_option_graphs_reopen_as_current_neutral_builds() {
+    let path = format!("optiongraph/{SNAP}/houses/house-a/products/p0001.json");
+    let mut product: Value = serde_json::from_slice(&read(&fixture_dir().join(&path))).expect("fixture");
+    product["cart"]["mode"] = json!(regia_configurator::JEWELRY_BUILD_V1_CART_MODE);
+    let mut old_source = source();
+    old_source.insert(&path, serde_json::to_vec(&product).expect("JSON"));
+    let content = load_product(&old_source, &request("house-a/p0001")).expect("historical option graph");
+    let original = Configurator::open(content, shop()).expect("open historical content");
+    let current = original.build(&BuildOptions::default()).expect("current output");
+    assert_eq!(current["schema"], "jewelry.build/2");
+    assert_eq!(
+        current["resolution"]["cart_mode"],
+        regia_configurator::STOREFRONT_CART_MODE
+    );
+    let mut old = current.clone();
+    old["schema"] = json!("jewelry.build/1");
+    old["resolution"]["cart_mode"] = json!(regia_configurator::JEWELRY_BUILD_V1_CART_MODE);
+    for saved in [&old, &current] {
+        let mut reopened = open("house-a/p0001");
+        let report = reopened.load_build(saved).expect("supported build major");
+        assert!(report.was_orderable && report.orderable_now);
+        assert_eq!(
+            reopened.build(&BuildOptions::default()).expect("rebuild"),
+            current
+        );
+    }
+    for major in [0, 3] {
+        let mut unsupported = current.clone();
+        unsupported["schema"] = json!(format!("jewelry.build/{major}"));
+        let mut reopened = open("house-a/p0001");
+        let before = reopened.build(&BuildOptions::default()).expect("before");
+        let error = reopened.load_build(&unsupported).expect_err("unsupported major");
+        assert_eq!(error.reason, "configurator_bad_document");
+        assert!(
+            error.message.contains(&format!("jewelry.build/{major}")),
+            "{error}"
+        );
+        assert_eq!(reopened.build(&BuildOptions::default()).expect("after"), before);
+    }
 }

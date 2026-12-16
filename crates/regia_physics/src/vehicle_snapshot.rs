@@ -25,7 +25,9 @@
 //! [`VehicleSimWorld::checkpoint`] covers that case, because the whole world is private to the car.
 
 use rapier3d::control::Wheel;
-use rapier3d::dynamics::{IntegrationParameters, IslandManager};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::IslandManager;
 use rapier3d::geometry::{BroadPhaseBvh, NarrowPhase};
 use regia_core::math::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -546,12 +548,10 @@ impl Vehicle {
         let (translation, rotation) = from_rapier_pose(body.position());
         let (wheels, vehicle_speed) = self.controller_state();
         let (input, steps, contact_shift) = self.step_fields();
-        let chassis_in_contact = body.colliders().iter().any(|collider| {
-            physics
-                .narrow_phase
-                .contact_pairs_with(*collider)
-                .any(|pair| pair.has_any_active_contact())
-        });
+        let chassis_in_contact = body
+            .colliders()
+            .iter()
+            .any(|collider| physics.contact_pairs_with(*collider).any(|pair| pair.active));
         Ok(VehicleSnapshot {
             format_version: VEHICLE_SNAPSHOT_FORMAT_VERSION,
             translation,
@@ -742,6 +742,8 @@ pub struct VehicleCheckpoint {
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    backend: crate::backend::BackendSnapshot,
 }
 
 impl std::fmt::Debug for VehicleCheckpoint {
@@ -873,40 +875,53 @@ fn step_world(physics: &mut PhysicsWorld, settings: &VehicleSimSettings, dt: f32
     // The live step clamps these to MAX_SOLVER_ITERATIONS / MAX_CCD_SUBSTEPS (world.rs); the
     // private world must clamp the same way or settings past the clamp step a car differently
     // from the shared world it exists to reproduce.
-    let integration = IntegrationParameters {
-        dt,
-        num_solver_iterations: settings.solver_iterations.clamp(1, MAX_SOLVER_ITERATIONS),
-        max_ccd_substeps: settings.ccd_substeps.clamp(1, MAX_CCD_SUBSTEPS),
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(settings.gravity),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        use crate::backend::{StepParams, WorldBackend};
+        let params = StepParams {
+            dt,
+            solver_iterations: settings.solver_iterations.clamp(1, MAX_SOLVER_ITERATIONS),
+            ccd_substeps: settings.ccd_substeps.clamp(1, MAX_CCD_SUBSTEPS),
+        };
+        let _outcome = WorldBackend::step_world(physics, settings.gravity, params);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt,
+            num_solver_iterations: settings.solver_iterations.clamp(1, MAX_SOLVER_ITERATIONS),
+            max_ccd_substeps: settings.ccd_substeps.clamp(1, MAX_CCD_SUBSTEPS),
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(settings.gravity),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// Copies the static colliders and builds their bounding volume, so the first wheel ray finds them.
@@ -1056,11 +1071,19 @@ impl VehicleSimWorld {
     /// # Errors
     /// [`VehicleError::ChassisMissing`] when the chassis is gone.
     pub fn checkpoint(&self) -> Result<VehicleCheckpoint, VehicleError> {
+        let snapshot = self.snapshot()?;
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let backend = self
+            .physics
+            .save_backend_state()
+            .map_err(|_| VehicleError::StateNotFinite)?;
         Ok(VehicleCheckpoint {
-            snapshot: self.snapshot()?,
-            islands: self.physics.islands.clone(),
-            broad_phase: self.physics.broad_phase.clone(),
+            snapshot,
+            islands: (*self.physics.islands).clone(),
+            broad_phase: (*self.physics.broad_phase).clone(),
             narrow_phase: self.physics.narrow_phase.clone(),
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            backend,
         })
     }
 
@@ -1071,9 +1094,13 @@ impl VehicleSimWorld {
     /// names colliders that are gone: take a new one after a rebuild.
     pub fn rewind(&mut self, checkpoint: &VehicleCheckpoint) -> Result<(), VehicleSnapshotError> {
         self.restore(&checkpoint.snapshot)?;
-        self.physics.islands = checkpoint.islands.clone();
-        self.physics.broad_phase = checkpoint.broad_phase.clone();
+        *self.physics.islands = checkpoint.islands.clone();
+        *self.physics.broad_phase = checkpoint.broad_phase.clone();
         self.physics.narrow_phase = checkpoint.narrow_phase.clone();
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        self.physics
+            .restore_backend_state(&checkpoint.backend)
+            .map_err(|_| VehicleSnapshotError::Vehicle(VehicleError::StateNotFinite))?;
         Ok(())
     }
 }

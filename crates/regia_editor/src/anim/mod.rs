@@ -283,6 +283,8 @@ pub struct AnimUi {
     pub(crate) frame_row: Option<u32>,
     /// The wires drawn through guide points when the canvas was last built (left out of snarl).
     pub(crate) snarl_rerouted: std::collections::BTreeSet<canvas_layout::CanvasWire>,
+    /// The node canvas's live connect feedback and pin modifiers.
+    pub(crate) feedback: crate::graph_kit::connect_feedback::ConnectFeedback,
 }
 
 /// The animation editor's world resource.

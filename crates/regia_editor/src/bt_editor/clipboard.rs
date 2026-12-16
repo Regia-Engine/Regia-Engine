@@ -33,6 +33,32 @@ impl kit::Editor for BtEditor {
         super::panel::node_positions(self)
     }
 
+    fn connections(&self) -> Vec<(usize, usize)> {
+        self.doc
+            .nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(id, node)| node.children.iter().map(move |&child| (id, child)))
+            .collect()
+    }
+
+    fn move_nodes(world: &mut World, positions: BTreeMap<usize, kit::Point>) -> Result<(), String> {
+        let editor = world.resource::<Self>();
+        let mut layout = editor.ui.clipboard_layout.clone();
+        layout.extend(positions);
+        let after = editor.doc.clone();
+        super::commit_clipboard(world, &kit::arrange_label(), after, layout);
+        Ok(())
+    }
+
+    fn primary_selection(&self) -> Option<usize> {
+        self.selected
+    }
+
+    fn restore_primary_selection(&mut self, primary: Option<usize>) {
+        self.selected = primary;
+    }
+
     fn selected(&self) -> BTreeSet<usize> {
         kit::choose(&self.ui.clipboard_selection, self.selected.as_ref())
     }

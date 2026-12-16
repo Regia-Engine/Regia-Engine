@@ -182,7 +182,8 @@ The separate play window uses the same flags and palette.
 
 ADR-8463. Seven more Show rows draw what each agent is doing in the world. They are
 `editor.set_viewport` booleans, default false: `ai_bt`, `ai_state_tree`, `ai_goap`, `ai_squad`,
-`ai_formation`, `ai_move_to`, and `ai_blackboard`. The menu ids are `viewport.show_ai_bt`,
+`ai_formation`, `ai_move_to`, and `ai_blackboard`. They are stored per pane and sync the
+world-level `AiDebugDraw` overlay from the active pane. The menu ids are `viewport.show_ai_bt`,
 `viewport.show_ai_state_tree`, `viewport.show_ai_goap`, `viewport.show_ai_squad`,
 `viewport.show_ai_formation`, `viewport.show_ai_move_to`, and `viewport.show_ai_blackboard`.
 
@@ -192,6 +193,29 @@ row on enables the `ai_debug` gizmo group. Turning the last one off disables tha
 the viewport with every row off does not change layers an agent already set with
 `ai.debug_layers_set`. While the toolbar runs, the editor selection is the overlay's selected
 entity. See [Seeing AI in play](ai.md).
+
+## Show ▸ Mesh data
+
+ADR-14956. Four Show rows draw the vertex data of the selected meshes. They are `editor.set_viewport`
+booleans, default false, stored per pane and hidden in game view:
+
+- `mesh_normals`: a line along each vertex normal (blue, the gizmo Z color).
+- `mesh_tangents`: a line along each vertex tangent (red, the gizmo X color).
+- `mesh_vertices`: a small cross on each vertex (the selection outline color).
+- `mesh_pivots`: each selected entity's local X, Y and Z axes from its origin.
+
+A selected entity draws its own mesh and every part of its imported model. Line lengths follow each
+mesh's size. The overlay draws at most 8192 vertices a frame across the selection; a larger selection
+draws every n-th vertex, so a selected city block stays interactive. Skinned meshes draw their bind
+pose. The menu ids are `viewport.show_mesh_normals`, `viewport.show_mesh_tangents`,
+`viewport.show_mesh_vertices` and `viewport.show_mesh_pivots`.
+
+```
+editor.set_viewport { "mesh_normals": true, "mesh_pivots": true }
+→ { …, "mesh_normals": true, "mesh_tangents": false, "mesh_vertices": false, "mesh_pivots": true }
+```
+
+Check it worked: select a mesh (`editor.select`), then `editor.capture_viewport` shows the lines.
 
 ## SP-15 background bake acceptance
 

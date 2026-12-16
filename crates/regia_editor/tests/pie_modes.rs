@@ -25,6 +25,12 @@ use regia_scene::prelude::{Name, Transform};
 /// The edit world the editor binary builds (scene + editor resources + the `editor.*` surface),
 /// with the physics body types registered so authored bodies are level content.
 fn edit_app() -> App {
+    let mut app = edit_app_before_startup();
+    app.update();
+    app
+}
+
+fn edit_app_before_startup() -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.add_plugins(regia_scene::ScenePlugin);
@@ -40,7 +46,6 @@ fn edit_app() -> App {
     let open = level_io::new_level(app.world_mut());
     app.world_mut().insert_resource(open);
     regia_editor::agent_ext::install(app.world_mut());
-    app.update();
     app
 }
 
@@ -3354,6 +3359,7 @@ fn play_and_draw(
 #[test]
 fn the_first_split_screen_frame_creates_no_more_pipelines_than_a_single_view_frame() {
     use tracing_subscriber::layer::SubscriberExt;
+    let _lock = play_warm_lock();
     let device = gpu_device();
     let mut app = render_edit_app(&device);
     // Diagnostics only (printed, never asserted): spans of this thread that took 200 ms or more.
@@ -3445,11 +3451,12 @@ where
     }
 }
 
-/// PO-323: which sessions adopt the warmed renderer. Simulate keeps the editor camera, and one
+/// PO-323: which sessions look through a game camera. Simulate keeps the editor camera, and one
 /// player in a level without a camera draws through it too; split-screen players, a game crate
-/// and a level's window camera are game cameras.
+/// and a level's window camera are game cameras. (The warmed renderer covers both looks, so every
+/// session adopts it.)
 #[test]
-fn only_sessions_through_a_game_camera_adopt_the_warmed_renderer() {
+fn sessions_through_a_game_camera_are_told_apart() {
     use regia_editor::play_warm::session_looks_through_game_camera as looks;
     let mut app = edit_app();
     let world = app.world_mut();
@@ -3482,4 +3489,194 @@ fn only_sessions_through_a_game_camera_adopt_the_warmed_renderer() {
     );
     world.spawn(regia_render::Camera::default());
     assert!(looks(world, &play(1), false), "the level's window camera");
+}
+// ---- KI-ED-005: the first editor-camera play frame and the Create ▸ Decal frame ----
+
+/// The process-wide play warm (`play_warm`'s one slot) is shared by every test of this binary
+/// that plays from an edit world with a device and a runtime renderer: such tests hold this lock,
+/// so one test's session never adopts the renderer another test's edit frame warmed.
+fn play_warm_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Pipelines created on this thread so far (the test thread is the editor's UI thread here).
+fn ui_pipelines() -> u64 {
+    regia_render::pipeline_cache::pipelines_created_on_this_thread()
+}
+
+/// One frame of the edit world's main pane through the windowed editor's path
+/// (`render_pane_gpu`, pane 0, the editor camera).
+fn edit_pane_frame(device: &regia_render::RenderDevice, app: &mut App) -> regia_editor::render::PaneInfo {
+    let world = app.world_mut();
+    let request = regia_editor::render::PaneRequest {
+        pane: 0,
+        kind: regia_editor::views::ViewKind::Perspective,
+        camera: world
+            .get_resource::<regia_editor::viewport::EditorCamera>()
+            .cloned()
+            .unwrap_or_default(),
+        width: 1280,
+        height: 720,
+        ids: false,
+        warm_frames: 0,
+        debug_view: regia_render::DebugViewMode::Lit,
+        reference: None,
+    };
+    regia_editor::render::render_pane_gpu(device, world, &request)
+        .expect("edit pane frame")
+        .info
+}
+
+/// KI-ED-005: once the editor has shown the level and one edit frame ran the play warm, the first
+/// frame of a Play session with one player in a level without a camera, and of a Simulate
+/// session (both look through the editor camera), creates no pipeline on the UI thread: the
+/// session starts on the renderer the warm built off it. Counters only, no wall clock.
+#[test]
+fn the_first_editor_camera_play_and_simulate_frames_create_no_pipeline_on_the_ui_thread() {
+    let _lock = play_warm_lock();
+    let device = gpu_device();
+    let mut app = render_edit_app(&device);
+    create(&mut app, "floor", Vec3::new(0.0, -1.0, 0.0));
+    // The editor shows the level before anyone presses Play.
+    for _ in 0..2 {
+        edit_pane_frame(&device, &mut app);
+    }
+    for (name, kind) in [("Play", PlayKind::Play), ("Simulate", PlayKind::Simulate)] {
+        edit_frame_with_warm(&mut app);
+        let warm = regia_editor::play_warm::status();
+        let before = ui_pipelines();
+        let mut slot = Some(play(
+            &mut app,
+            PlayOptions {
+                kind,
+                players: 1,
+                ..PlayOptions::default()
+            },
+            None,
+        ));
+        let session = slot.as_mut().expect("session");
+        assert!(session.frame().is_none(), "{name} frame");
+        let first = possessed_pane_frame(&device, session, [1280, 720]).info;
+        let created = ui_pipelines() - before;
+        let _ = apply_request(app.world_mut(), &mut slot, PieRequest::Stop, None);
+        eprintln!(
+            "KI-ED-005 {name}: first frame ui_pipelines={created} counters {:?}; warm before {warm:?}",
+            first.counters
+        );
+        assert!(
+            !first.possessed,
+            "{name} with one player and no camera draws through the editor camera"
+        );
+        assert_eq!(
+            created, 0,
+            "the first {name} frame through the editor camera created {created} pipelines on the UI \
+             thread (warm {warm:?})"
+        );
+    }
+}
+
+/// KI-ED-005: Create ▸ Decal in the editor (the game's effects layer installed on the viewport's
+/// runtime renderer, as the editor binary installs it) creates no pipeline on the UI thread
+/// across the create and the next viewport frame, which draws the new decal.
+#[test]
+fn creating_a_decal_creates_no_pipeline_on_the_ui_thread() {
+    let _lock = play_warm_lock();
+    let device = gpu_device();
+    let mut app = edit_app_before_startup();
+    app.insert_resource(device.clone())
+        .init_resource::<regia_render::RuntimeRenderer>()
+        .init_resource::<regia_render::ExtractedFrame>()
+        .init_resource::<regia_editor::views::ViewportLayout>()
+        .add_plugins((regia_vfx::VfxPlugin, regia_vfx::VfxRuntimePlugin));
+    regia_editor::shapes::create_kind(app.world_mut(), "cuboid", Some(Vec3::new(0.0, -0.5, 0.0)))
+        .expect("receiver cube");
+    // The editor shows the level (and installs the effects layer) before the create.
+    // The editor's `Update` also ticks the play warm, which builds the decal receiver off the UI
+    // thread.
+    for _ in 0..3 {
+        app.update();
+        regia_editor::play_warm::tick(app.world_mut());
+        edit_pane_frame(&device, &mut app);
+    }
+    regia_editor::preview_worker::wait_idle();
+    regia_editor::play_warm::wait_idle();
+    let before = ui_pipelines();
+    let decal = regia_editor::shapes::create_kind(app.world_mut(), "decal", Some(Vec3::ZERO));
+    app.update();
+    let frame = edit_pane_frame(&device, &mut app);
+    let created = ui_pipelines() - before;
+    eprintln!(
+        "KI-ED-005 decal: ui_pipelines={created} counters {:?} draws {:?}",
+        frame.counters, frame.draws
+    );
+    assert!(decal.is_ok(), "{decal:?}");
+    assert!(frame.runtime_renderer, "the pane uses the VFX render hook");
+    assert!(frame.draws.drawn > 0, "the receiver geometry was drawn");
+    assert!(
+        app.world()
+            .resource::<regia_vfx::runtime::VfxGpuHandle>()
+            .lock()
+            .expect("VFX GPU context")
+            .has_decals(),
+        "the created decal reached the projected GPU pass"
+    );
+    assert_eq!(
+        created, 0,
+        "Create ▸ Decal and the frame after it created {created} pipelines on the UI thread"
+    );
+}
+
+/// NAV-12: with `viewport.restore_cameras_after_play` on (the default) every pane's editor camera
+/// is back where it was when play began, even one moved while play ran; with it off the main
+/// viewport keeps the pose the play world's view ended on.
+#[test]
+fn restore_cameras_after_play_puts_every_pane_back() {
+    use regia_editor::editor_prefs::{EditorPreferences, PrefValue};
+    use regia_editor::viewport::EditorCamera;
+    use regia_editor::views::ViewportLayout;
+    let mut app = edit_app();
+    app.world_mut().insert_resource(EditorPreferences::default());
+    app.world_mut().insert_resource(ViewportLayout::default());
+    let camera = app.world().resource::<EditorCamera>().clone();
+    let side = app.world().resource::<ViewportLayout>().panes[1].camera.clone();
+    let moved = |camera: &EditorCamera, by: f32| EditorCamera {
+        target: camera.target + Vec3::new(by, 1.0, -by),
+        yaw: camera.yaw + 0.4,
+        ..camera.clone()
+    };
+    let simulate = PlayOptions {
+        kind: PlayKind::Simulate,
+        ..PlayOptions::default()
+    };
+
+    let mut session = play(&mut app, simulate, None);
+    // The play view flies; a second view of the edit world moves its panes too.
+    session.app.world_mut().insert_resource(moved(&camera, 5.0));
+    app.world_mut().insert_resource(moved(&camera, 2.0));
+    app.world_mut().resource_mut::<ViewportLayout>().panes[1].camera = moved(&side, 3.0);
+    let mut slot = Some(session);
+    apply_request(app.world_mut(), &mut slot, PieRequest::Stop, None);
+    assert!(slot.is_none());
+    assert_eq!(*app.world().resource::<EditorCamera>(), camera, "pane 0 back");
+    assert_eq!(
+        app.world().resource::<ViewportLayout>().panes[1].camera,
+        side,
+        "pane 1 back"
+    );
+
+    app.world_mut()
+        .resource_mut::<EditorPreferences>()
+        .set("viewport.restore_cameras_after_play", &PrefValue::Bool(false))
+        .expect("a viewport preference");
+    let mut session = play(&mut app, simulate, None);
+    let flown = moved(&camera, 5.0);
+    session.app.world_mut().insert_resource(flown.clone());
+    let mut slot = Some(session);
+    apply_request(app.world_mut(), &mut slot, PieRequest::Stop, None);
+    assert_eq!(
+        *app.world().resource::<EditorCamera>(),
+        flown,
+        "off: the view stays where play left it"
+    );
 }

@@ -1030,11 +1030,11 @@ fn toolbar(
         }
         ui.separator();
         ui.label(tr!("ed-anim-rig", "Rig:"));
-        let rig_name = editor
-            .rig
-            .as_ref()
-            .map_or("Demo biped", |r| r.name.as_str())
-            .to_string();
+        // The built-in rig's name is editor text; an imported rig's name is project data.
+        let rig_name = match editor.rig.as_ref() {
+            Some(r) if r.source != crate::anim::RigSource::Demo => r.name.clone(),
+            _ => tr!("ed-anim-demo-biped", "Demo biped"),
+        };
         egui::ComboBox::from_id_salt("anim-rig")
             .selected_text(rig_name)
             .show_ui(ui, |ui| {
@@ -1280,7 +1280,7 @@ fn canvas_ui(
 ) -> Option<clip::Action> {
     // Breadcrumbs.
     let crumbs = breadcrumbs(&editor.docs.graph, &editor.ui);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (i, (label, scope, machine)) in crumbs.iter().enumerate() {
             if i > 0 {
                 ui.weak("›");
@@ -1315,8 +1315,9 @@ fn canvas_ui(
                 .map(|err| (badges::Severity::Warning, err)),
         };
         if let Some((severity, message)) = diagnostic {
+            let message = compile_error_text(&message);
             badges::badge(ui, severity, &message);
-            ui.colored_label(severity.color(&crate::theme::ui_tokens(ui.ctx())), message);
+            compile_error_line(ui, severity.color(&crate::theme::ui_tokens(ui.ctx())), message);
         }
     });
     // A deleted machine or state falls back to the root canvas.
@@ -1387,6 +1388,7 @@ fn canvas_ui(
     let mut selected = editor.ui.selected_node;
     let mut open_machine = None;
     let pins = SharedPins::default();
+    let canvas_edits = pending.len();
     let events;
     {
         let focused = editor
@@ -1445,6 +1447,10 @@ fn canvas_ui(
         let to_global = viewer.transform;
         events = std::mem::take(&mut viewer.events);
         drop(viewer);
+        if wire_feedback(ui.ctx(), editor, &snarl, to_global, &pins, pending, canvas_edits) {
+            // The canvas dropped the picked-up wires itself: rebuild it from the model.
+            editor.ui.snarl_key = None;
+        }
         frame_title_field(ui, editor, &scope, to_global);
         if let Some(at) = clip::cursor(&response, to_global) {
             editor.ui.clipboard_at = at;
@@ -1496,6 +1502,173 @@ fn canvas_ui(
         editor.ui.selected_node = Some(machine);
     }
     clipboard
+}
+
+/// A wire of the model on the canvas: `(child, consumer, input slot)`; the consumer is a node or
+/// the scope's output.
+type ModelWire = (NodeId, CanvasNode, usize);
+
+/// The model's wires on the canvas of `scope`, without the ones drawn through reroute points
+/// (snarl does not hold those, so a pin pick-up must not move them).
+fn model_wires(model: &GraphModel, scope: &Scope, rerouted: &BTreeSet<CanvasWire>) -> Vec<ModelWire> {
+    let mut wires = Vec::new();
+    for (parent, node) in model.nodes_in(scope) {
+        let names = node.kind.input_names();
+        for (slot, child) in node.inputs.iter().enumerate() {
+            let Some(child) = *child else { continue };
+            let wire = CanvasWire {
+                child,
+                parent: Some(parent),
+                input: names.get(slot).cloned(),
+            };
+            if !rerouted.contains(&wire) {
+                wires.push((child, CanvasNode::Node(parent), slot));
+            }
+        }
+    }
+    if let Some(child) = model.scope_output(scope)
+        && !rerouted.contains(&CanvasWire {
+            child,
+            parent: None,
+            input: None,
+        })
+    {
+        wires.push((child, CanvasNode::Output, 0));
+    }
+    wires
+}
+
+/// The model wires on `pin` of the canvas `snarl`.
+fn wires_on(snarl: &Snarl<CanvasNode>, wires: &[ModelWire], pin: PinKey) -> Vec<ModelWire> {
+    match pin {
+        PinKey::In(p) => {
+            let consumer = snarl.get_node(p.node).copied();
+            wires
+                .iter()
+                .filter(|(_, c, slot)| Some(*c) == consumer && *slot == p.input)
+                .copied()
+                .collect()
+        }
+        PinKey::Out(p) => match snarl.get_node(p.node) {
+            Some(CanvasNode::Node(child)) => wires.iter().filter(|(c, ..)| c == child).copied().collect(),
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// The pins at the other end of the model wires on `pin`.
+fn remotes_of(snarl: &Snarl<CanvasNode>, wires: &[ModelWire], pin: PinKey) -> Vec<PinKey> {
+    let sid = |node: CanvasNode| {
+        snarl
+            .nodes_ids_data()
+            .find(|(_, n)| n.value == node)
+            .map(|(sid, _)| sid)
+    };
+    wires_on(snarl, wires, pin)
+        .into_iter()
+        .filter_map(|(child, consumer, slot)| match pin {
+            PinKey::In(_) => {
+                sid(CanvasNode::Node(child)).map(|node| PinKey::Out(OutPinId { node, output: 0 }))
+            }
+            PinKey::Out(_) => sid(consumer).map(|node| PinKey::In(InPinId { node, input: slot })),
+        })
+        .collect()
+}
+
+/// Whether a wire from `out` onto `inp` would connect: a trial connect on a copy of the model
+/// (cycles and unknown slots are refused there).
+fn anim_verdict(
+    model: &GraphModel,
+    snarl: &Snarl<CanvasNode>,
+    out: OutPinId,
+    inp: InPinId,
+) -> crate::graph_kit::connect_feedback::Verdict {
+    use crate::graph_kit::connect_feedback::{CYCLE, Refusal, TYPE_MISMATCH};
+    let (Some(CanvasNode::Node(child)), Some(consumer)) = (
+        snarl.get_node(out.node).copied(),
+        snarl.get_node(inp.node).copied(),
+    ) else {
+        return Ok(());
+    };
+    let CanvasNode::Node(parent) = consumer else {
+        return Ok(());
+    };
+    let mut trial = model.clone();
+    trial
+        .connect(child, parent, &inp.input.to_string())
+        .map_err(|message| {
+            let reason = if message.contains("cycle") {
+                CYCLE
+            } else {
+                TYPE_MISMATCH
+            };
+            Refusal::new(reason, message)
+        })
+}
+
+/// One edit that removes `wires` from the model (`scope`'s output for the output sink).
+fn unwire_edit(label: &str, scope: &Scope, wires: Vec<ModelWire>) -> PendingEdit {
+    let scope = scope.clone();
+    PendingEdit::new(label, None, move |d| {
+        for (_, consumer, slot) in &wires {
+            match consumer {
+                CanvasNode::Node(parent) => d.graph.disconnect(*parent, &slot.to_string())?,
+                CanvasNode::Output => d.graph.set_output(&scope, None)?,
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Live connect feedback, Alt + click break and the Command pick-up on the blend-tree canvas.
+/// `canvas_edits` is where this pass's canvas edits start in `pending`. Returns whether picked-up
+/// wires were released (snarl dropped them itself, so the canvas is rebuilt from the model).
+fn wire_feedback(
+    ctx: &egui::Context,
+    editor: &mut AnimEditor,
+    snarl: &Snarl<CanvasNode>,
+    to_global: egui::emath::TSTransform,
+    pins: &SharedPins,
+    pending: &mut Vec<PendingEdit>,
+    canvas_edits: usize,
+) -> bool {
+    use crate::graph_kit::connect_feedback::PointerRead;
+    let scope = editor.ui.scope.clone().unwrap_or(Scope::Root);
+    let pins = overlay::lock(pins).pins();
+    let read = PointerRead::read(ctx);
+    let model = &editor.docs.graph;
+    let wires = model_wires(model, &scope, &editor.ui.snarl_rerouted);
+    let feedback = &mut editor.ui.feedback;
+    feedback.update(
+        &read,
+        to_global,
+        editor.revision,
+        &pins,
+        |pin| remotes_of(snarl, &wires, pin),
+        |out, inp| anim_verdict(model, snarl, out, inp),
+    );
+    feedback.paint(ctx, to_global, &pins);
+    if let Some(pin) = feedback.take_break(&read, to_global, &pins) {
+        let on_pin = wires_on(snarl, &wires, pin);
+        if !on_pin.is_empty() {
+            pending.push(unwire_edit("break wires", &scope, on_pin));
+        }
+    }
+    let Some((yank, _)) = feedback.take_yank_release(&read, to_global, &pins) else {
+        return false;
+    };
+    let connected = pending.get(canvas_edits..).is_some_and(|edits| {
+        edits
+            .iter()
+            .any(|e| e.label == "connect" || e.label == "set output")
+    });
+    if !connected {
+        let picked = wires_on(snarl, &wires, yank.pin);
+        if !picked.is_empty() {
+            pending.push(unwire_edit("pick up wire", &scope, picked));
+        }
+    }
+    true
 }
 
 /// Draws the rerouted wires of the viewer's layout between the pins snarl recorded this frame.
@@ -1882,6 +2055,7 @@ fn nodes_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, pending: &mut Vec<Pendin
             .map(|l| kind_title(l).to_string())
             .collect()
     };
+    let nodes_heading = tr!("ed-anim-nodes", "Nodes");
     let rows = GraphRows {
         len: nodes.len(),
         name: &name,
@@ -1891,7 +2065,7 @@ fn nodes_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, pending: &mut Vec<Pendin
         read_only: false,
         input_pins: true,
         deletable: true,
-        heading: "Nodes",
+        heading: &nodes_heading,
         noun: "node",
     };
     let actions = graph_keys_ui(ui, "anim-graph-nodes", &mut editor.ui.keys, &rows);
@@ -2003,6 +2177,26 @@ fn set_output_pos_memory(ui: &egui::Ui, scope: &Scope, pos: [f32; 2]) {
     ui.data_mut(|d| d.insert_temp(egui::Id::new(("anim-output-pos", format!("{scope:?}"))), pos));
 }
 
+/// A graph compile error as shown in the panel: the missing-output case is drawn in the editor's
+/// language; other errors name nodes and parameters and stay as the compiler wrote them.
+fn compile_error_text(err: &str) -> String {
+    if err == super::model::NO_OUTPUT_NODE {
+        tr!(
+            "ed-anim-graph-no-output-node",
+            "the graph has no output node (connect a node to Output)"
+        )
+    } else {
+        err.to_owned()
+    }
+}
+
+/// Draws a compile error on one line, elided to the row's width with the full text on hover, so
+/// a long error (or a longer translation) never pushes the clipboard toolbar below the canvas.
+fn compile_error_line(ui: &mut egui::Ui, color: egui::Color32, text: String) {
+    ui.add(egui::Label::new(egui::RichText::new(text.as_str()).color(color)).truncate())
+        .on_hover_text(text);
+}
+
 fn preview_ui(
     ui: &mut egui::Ui,
     world: &mut World,
@@ -2013,10 +2207,19 @@ fn preview_ui(
 ) {
     ui.horizontal(|ui| {
         ui.strong(tr!("ed-anim-preview", "Preview"));
-        ui.weak(&rig.name);
+        // The built-in rig has a fixed English name; an imported rig shows its file name.
+        if rig.source == crate::anim::RigSource::Demo {
+            ui.weak(tr!("ed-anim-demo-biped", "Demo biped"));
+        } else {
+            ui.weak(&rig.name);
+        }
     });
     ui.horizontal(|ui| {
-        let label = if editor.preview.playing { "Pause" } else { "Play" };
+        let label = if editor.preview.playing {
+            tr!("ed-anim-pause", "Pause")
+        } else {
+            tr!("ed-anim-play", "Play")
+        };
         if ui.button(label).clicked() {
             editor.preview.playing = !editor.preview.playing;
         }
@@ -2750,6 +2953,109 @@ mod tests {
                 .iter()
                 .any(|b| b == "Add a guide point to the node's next wire"),
             "wire-guide controls must stay visible for selected_node in scope: {buttons:?}"
+        );
+    }
+
+    /// A clip into blend `b1` (`a`), `b1` into blend `b2` (`a`), `b2` into the output; returns the
+    /// world, `[clip, b1, b2]` and the canvas built from the model.
+    fn wired_world() -> (World, [NodeId; 3], Snarl<CanvasNode>) {
+        let (mut world, ids) = graph_world(&[
+            ("clip", [0.0, 0.0]),
+            ("blend", [200.0, 0.0]),
+            ("blend", [400.0, 0.0]),
+        ]);
+        let [clip, b1, b2] = [ids[0], ids[1], ids[2]];
+        {
+            let mut editor = world.resource_mut::<AnimEditor>();
+            let graph = &mut editor.docs.graph;
+            graph.connect(clip, b1, "a").expect("clip into b1");
+            graph.connect(b1, b2, "a").expect("b1 into b2");
+            graph.set_output(&Scope::Root, Some(b2)).expect("output");
+        }
+        let snarl = build_snarl(&world.resource::<AnimEditor>().docs.graph, &Scope::Root, None);
+        (world, [clip, b1, b2], snarl)
+    }
+
+    fn sid(snarl: &Snarl<CanvasNode>, node: CanvasNode) -> egui_snarl::NodeId {
+        snarl
+            .nodes_ids_data()
+            .find(|(_, n)| n.value == node)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("{node:?} is on the canvas"))
+    }
+
+    /// LOG-08 on the animation canvas: a wire that would close a loop is refused as a cycle before
+    /// release, a free input is allowed, and the pins' remotes come from the model.
+    #[test]
+    fn log08_anim_verdict_names_the_cycle_and_reads_remotes_from_the_model() {
+        use crate::graph_kit::connect_feedback::CYCLE;
+        let (world, [clip, b1, b2], snarl) = wired_world();
+        let model = &world.resource::<AnimEditor>().docs.graph;
+        let out = |n: NodeId| OutPinId {
+            node: sid(&snarl, CanvasNode::Node(n)),
+            output: 0,
+        };
+        let inp = |n: NodeId, input: usize| InPinId {
+            node: sid(&snarl, CanvasNode::Node(n)),
+            input,
+        };
+        let refusal = anim_verdict(model, &snarl, out(b2), inp(b1, 1)).expect_err("b2 already reads b1");
+        assert_eq!(refusal.reason, CYCLE, "{}", refusal.message);
+        assert!(anim_verdict(model, &snarl, out(clip), inp(b2, 1)).is_ok());
+        let wires = model_wires(model, &Scope::Root, &BTreeSet::new());
+        assert_eq!(
+            remotes_of(&snarl, &wires, PinKey::In(inp(b1, 0))),
+            vec![PinKey::Out(out(clip))]
+        );
+        let output = InPinId {
+            node: sid(&snarl, CanvasNode::Output),
+            input: 0,
+        };
+        assert_eq!(
+            remotes_of(&snarl, &wires, PinKey::Out(out(b1))),
+            vec![PinKey::In(inp(b2, 0))]
+        );
+        assert_eq!(
+            remotes_of(&snarl, &wires, PinKey::In(output)),
+            vec![PinKey::Out(out(b2))]
+        );
+        assert!(remotes_of(&snarl, &wires, PinKey::In(inp(b2, 1))).is_empty());
+    }
+
+    /// LOG-09 on the animation canvas: breaking a pin removes every wire on it in one undo step,
+    /// the output sink included.
+    #[test]
+    fn log09_anim_break_pin_is_one_undo_step() {
+        let (mut world, [clip, b1, b2], snarl) = wired_world();
+        let depth = world.resource::<crate::command::UndoStack>().undo_depth();
+        let wires = model_wires(
+            &world.resource::<AnimEditor>().docs.graph,
+            &Scope::Root,
+            &BTreeSet::new(),
+        );
+        let out_b1 = PinKey::Out(OutPinId {
+            node: sid(&snarl, CanvasNode::Node(b1)),
+            output: 0,
+        });
+        let output = PinKey::In(InPinId {
+            node: sid(&snarl, CanvasNode::Output),
+            input: 0,
+        });
+        let mut broken = wires_on(&snarl, &wires, out_b1);
+        broken.extend(wires_on(&snarl, &wires, output));
+        assert_eq!(broken.len(), 2);
+        apply_pending(&mut world, vec![unwire_edit("break wires", &Scope::Root, broken)]);
+        let graph = &world.resource::<AnimEditor>().docs.graph;
+        assert_eq!(graph.node(b2).expect("b2").inputs[0], None);
+        assert_eq!(graph.scope_output(&Scope::Root), None);
+        assert_eq!(
+            graph.node(b1).expect("b1").inputs[0],
+            Some(clip),
+            "other wires stay"
+        );
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
         );
     }
 }

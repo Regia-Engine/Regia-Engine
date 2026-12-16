@@ -95,7 +95,9 @@ Beside Shape, the **Create** menu places a **Player start**, **Trigger volume**,
 the runtime component with its default values (a rect light faces the floor; a decal names the
 built-in scorch marking; a spline has two points 4 m apart), selected and saved with the level; one
 Undo removes it. Agents use `editor.create_entity { kind }` ([Create menu](../agents/create-menu.md)).
-Water planes and fog volumes are not Create entries yet.
+**Water plane** and **Fog volume** are Create entries as well, and so are **River**, **Lake** and **Ocean edge**:
+water splines that build their water and carve the terrain under it, with width, depth and flow handles in the
+viewport ([Water splines](../agents/water-splines.md)).
 
 ## Editing and play
 
@@ -222,7 +224,7 @@ through [the status bar, drawer and console methods](../agents/editor-console.md
 
 <!-- index: OS window -->
 
-A game has one primary OS window. `docs/specs/11-platform-and-input.md`: a `Window` component on another entity does not become an OS window. `apply_window_changes` skips a window entity that has no handle (ADR-2252). Closing the primary window asks the app to exit unless the game handles `WindowCloseRequested` itself. Runtime games normally use that one window.
+A game has one primary OS window. `docs/specs/11-platform-and-input.md`: on desktop a `Window` component on another entity becomes its own OS window on the next frame, and despawning the entity closes it (ADR-14074). Android and iOS keep one OS window and mark a further `Window` refused. Closing the primary window asks the app to exit unless the game handles `WindowCloseRequested` itself; closing another window only sends that event. Runtime games normally use one window.
 
 The editor's dock is separate from that limit. Drag a tab out of the dock to float its group. Preference `ui.floating_windows` is `os` or `in_window`. `os` is the default on Linux and Windows and makes the float its own OS window. `in_window` (the default elsewhere, and single-window mode) keeps the float inside the main editor window. A headless editor has no OS windows for floats. A floated window shares the editor's device, theme and worlds. Closing it docks the panels back. A window whose monitor is gone docks back. Where the window system gives no positions (Wayland), the compositor places the window. Details: [Floated panels and OS windows](../agents/editor-os-windows.md).
 

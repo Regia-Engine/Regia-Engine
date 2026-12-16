@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Terrain holes (ADR-088): a tunnel-mouth footprint cut through the shared terrain.
 //!
-//! DO27's tunnels were blocked because the terrain was never cut at the mouths. Here a
+//! A partner game's tunnels were blocked because the terrain was never cut at the mouths. Here a
 //! 25 m × 20 m rotated rectangle is cut through flat ground with a red floor slab 9 m below
 //! (standing in for the ramp and tube). Every pixel of the frame is predicted by casting its
 //! ray against the exact footprint: ground outside the cut is grey, the floor seen through it

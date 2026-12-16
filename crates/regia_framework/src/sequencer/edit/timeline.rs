@@ -16,7 +16,7 @@
 //!
 //! ```
 //! use regia_framework::sequencer::edit::timeline::{KeyBatch, KeyRef, apply_key_batch};
-//! use regia_framework::sequencer::{Channel, Ease, ScalarKey, Sequence, Track};
+//! use regia_framework::sequencer::{Channel, CurveExtrap, Ease, ScalarKey, Sequence, Track};
 //!
 //! let mut sequence = Sequence::default();
 //! sequence.tracks.push(Track {
@@ -26,6 +26,9 @@
 //!     keys: Channel::Float(vec![ScalarKey::new(0.0, 0.0, Ease::Linear), ScalarKey::new(1.0, 1.0, Ease::Linear)]),
 //!     enabled: true,
 //!     locked: false,
+//!     folder: None,
+//!     pre_extrap: CurveExtrap::Hold,
+//!     post_extrap: CurveExtrap::Hold,
 //! });
 //! let keys = vec![KeyRef { track: 0, index: 0 }, KeyRef { track: 0, index: 1 }];
 //! apply_key_batch(&mut sequence, &KeyBatch::Move { keys, delta: 0.5 }).expect("moved");
@@ -944,6 +947,7 @@ fn section_subset(channel: &Channel, picked: &BTreeSet<usize>) -> Channel {
         Channel::Audio(l) => Channel::Audio(pick(l, picked)),
         Channel::Sub(l) => Channel::Sub(pick(l, picked)),
         Channel::Video(l) => Channel::Video(pick(l, picked)),
+        Channel::Effect(l) => Channel::Effect(pick(l, picked)),
         keyed => keyed.clone(),
     }
 }
@@ -971,6 +975,7 @@ fn sections_of(channel: &Channel) -> Vec<crate::sequencer::sections::Section> {
         Channel::Audio(l) => l.iter().cloned().map(Section::Audio).collect(),
         Channel::Sub(l) => l.iter().cloned().map(Section::Sub).collect(),
         Channel::Video(l) => l.iter().cloned().map(Section::Video).collect(),
+        Channel::Effect(l) => l.iter().cloned().map(Section::Effect).collect(),
         Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => Vec::new(),
     }
 }
@@ -1514,6 +1519,7 @@ fn remove_sections(channel: &mut Channel, gone: &BTreeSet<usize>) {
         Channel::Audio(l) => drop_from(l, gone),
         Channel::Sub(l) => drop_from(l, gone),
         Channel::Video(l) => drop_from(l, gone),
+        Channel::Effect(l) => drop_from(l, gone),
         _ => {}
     }
 }
@@ -1691,6 +1697,8 @@ pub fn still_shot(name: &str, pose: CutPose, duration: f32) -> Shot {
         fade_in: 0.0,
         fade_out: 0.0,
         fade_color: [0.0; 3],
+        takes: Vec::new(),
+        active_take: None,
     }
 }
 
@@ -1708,10 +1716,21 @@ pub fn new_shot_list(pose: CutPose, duration: f32, fps: f32) -> Result<ShotSeque
     Ok(list)
 }
 
-/// Ends a scalar track at `end`: keys after `end` are dropped, with a key at `end` holding the
-/// value the track had there when one was dropped.
+/// Ends a scalar track at `end`: keys after `end` are dropped with a key at `end`, unless the
+/// active segment crossing `end` is [`crate::shots::Ease::Smooth`], in which case tail keys are
+/// kept as control keys (`.shots.ron` v4, PO-235 / KI-ED-092, ADR-10210 (3), ADR-14432) so the
+/// curve before the cut is unchanged and trimming back restores the original keys.
 fn trim_track(track: &mut ShotTrack, end: f32) {
     if track.0.iter().any(|k| k.time > end) {
+        if track
+            .0
+            .iter()
+            .rev()
+            .find(|k| k.time <= end)
+            .is_some_and(|k| k.ease == crate::shots::Ease::Smooth)
+        {
+            return;
+        }
         let value = track.sample(end);
         track.0.retain(|k| k.time <= end);
         if let Some(value) = value
@@ -1759,16 +1778,24 @@ fn trim_shot(shot: &mut Shot, end: f32) {
         trim_path(keys, end, target.to_array(), interp);
     }
     if camera.rotation.iter().any(|k| k.time > end) {
-        let rotation = sample_rotation(&camera.rotation, end);
-        camera.rotation.retain(|k| k.time <= end);
-        if let Some(rotation) = rotation
-            && camera.rotation.last().is_none_or(|k| k.time < end)
-        {
-            camera.rotation.push(RotationKey {
-                time: end,
-                rotation: rotation.to_array(),
-                ease: crate::shots::Ease::Linear,
-            });
+        let keep_smooth = camera
+            .rotation
+            .iter()
+            .rev()
+            .find(|k| k.time <= end)
+            .is_some_and(|k| k.ease == crate::shots::Ease::Smooth);
+        if !keep_smooth {
+            let rotation = sample_rotation(&camera.rotation, end);
+            camera.rotation.retain(|k| k.time <= end);
+            if let Some(rotation) = rotation
+                && camera.rotation.last().is_none_or(|k| k.time < end)
+            {
+                camera.rotation.push(RotationKey {
+                    time: end,
+                    rotation: rotation.to_array(),
+                    ease: crate::shots::Ease::Linear,
+                });
+            }
         }
     }
     trim_track(&mut camera.fov, end);

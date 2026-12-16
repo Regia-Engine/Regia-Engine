@@ -808,12 +808,16 @@ fn state(world: &mut World) -> Value {
     let hint_bar: Vec<String> = world
         .get_resource::<crate::hints::HintBar>()
         .map_or_else(Vec::new, |bar| bar.lines(device));
+    let input_filters: Vec<String> = world
+        .get_resource::<crate::text_edit::UiInputFilters>()
+        .map_or_else(Vec::new, |r| r.names().into_iter().map(str::to_owned).collect());
     json!({
         "focus": focused.map(Entity::to_bits),
         "input_mode": mode,
         "focus_ring": focus_ring_json(world, focused),
         "tooltip": tooltip,
         "hints": { "device": device.name(), "bar": hint_bar },
+        "input_filters": input_filters,
         "scale": { "window_size": scales.window_size, "scale_factor": scales.scale_factor, "roots": root_scales },
         "locale": { "selected": selected, "available": available },
         "pointer": { "cursor": cursor, "hovered": hovered.map(Entity::to_bits), "pressed": pressed.map(Entity::to_bits) },

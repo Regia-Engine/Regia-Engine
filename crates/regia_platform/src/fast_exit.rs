@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/fast_quit.rs, commit c9513623f), ADR-8012.
 //! Fast exit (ADR-8833, absorb plan P-07): the window goes away in the frame the quit arrives,
 //! a bounded flush writes what must persist, then the process ends without tearing anything down.
 //!

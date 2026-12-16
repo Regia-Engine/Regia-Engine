@@ -18,7 +18,7 @@ with no setup.
   (one span per system run) read by the frame-profiler layer; see `tests/span_cost.rs` for its
   cost per frame. The phase split is two `Instant::now()` reads per schedule.
 - **≤ 0.05 ms CPU per frame.** The same test times the per-frame system against that bound.
-  On a real scene (`do27_bench`, Switchbacks, High, 2560×1440, RTX 5080, `REGIA_TELEMETRY=verbose`):
+  On a real scene (`partner_bench`, Switchbacks, High, 2560×1440, RTX 5080, `REGIA_TELEMETRY=verbose`):
   - telemetry's own frame work: 2.3–3.3 µs mean, p95 ≤ 4.8 µs;
   - the optional frame-profiler layer: +26 ns per span, at about 58 spans per frame, so about
     1.5 µs per frame;
@@ -122,7 +122,7 @@ tracing_subscriber::registry()
 **Always give the JSON layer a filter.** `RECOMMENDED_FILTER` is
 `info,regia=debug,regia_render=debug,regia_terrain=debug,wgpu_core=warn,wgpu_hal=warn,naga=warn,fontdb=error,winit::platform_impl::ios::app_state=error`.
 Without one, naga's shader-compiler `log` output reaches the layer: about 140 000 lines per level
-load on `do27_bench`. `fontdb=error` (v0.5.1, also in `regia_core::log::DEFAULT_FILTER`) drops the
+load on `partner_bench`. `fontdb=error` (v0.5.1, also in `regia_core::log::DEFAULT_FILTER`) drops the
 font database's per-file "malformed font" warnings, which name a player's font paths: the engine
 counts the system font files it could not parse into one `debug` line per launch instead
 (`regia_ui::text::count_font_scan_warnings`; the line names the count, never a path). Formatting those cost about 1 ms of `render_into` CPU per frame and filled
@@ -268,12 +268,12 @@ and stall reports.
 | `frame_breakdown_ms` | Mean main-thread ms per frame by phase, from `regia_app::FramePhases` (two clock reads per schedule): `outside_update`, `host_schedules`, `pacing`, `first`, `pre_update`, `state_transition`, `fixed_update`, `update`, `post_update`, `extract`, `render`, `last`, `clear_trackers`, `event_wait`. Optional `runner` is the most recent completed phase record's visibility and throttle configuration. `render_split` is `{acquire, render_into, tail, present, other}` of `render` (`regia_render::window_phases`). `sum_ms`, `frame_ms` (the window mean) and `unaccounted_ms` = `frame_ms` − `sum_ms`; `fixed_steps_per_frame`; `frames`. Null without an app. |
 | `top_systems` | `{timed, all_systems_ms, top: [{system, mean_ms, p95_ms, max_ms, runs_per_frame}]}`: the 10 costliest ECS systems by mean ms per window frame. Timed from `bevy_ecs`'s per-system spans by `regia::frame_profiler()`; `timed` is 0 when the subscriber lacks that layer. `p95_ms` is a bucket edge (within a factor √2). Systems on worker threads overlap, so `all_systems_ms` can exceed the frame. Exclusive systems and observers are not listed. |
 | `churn` | `created_by_label: [{kind, label, count, bytes}]` (12 most frequent frame-path creations), `labels_not_kept`, `pipelines_by_label`, `upload_bytes: {total, per_frame, belt, texture, mesh, other_buffer}` (`other_buffer` = total − belt − texture − mesh, signed: negative means a source was counted twice), `mesh_buffers_created`, `cache: {meshes, materials, objects, *_growth}` (renderer caches now and their change over the window). |
-| `host_spans` | The host's own sections, by span name: every span whose target starts with a prefix from `regia_core::profiling::set_host_span_prefixes`. Until that call succeeds, a span matches `do27::` (`DEFAULT_HOST_SPAN_PREFIXES`) or `default_host_span_prefix()` (the executable stem plus `::`, when the stem is usable: not empty, and not starting with `regia` or a reserved crate name such as `wgpu`). A successful call replaces both defaults; a later call returns false and changes nothing. `main: {sections: [{span, target, mean_ms, max_ms, calls_per_frame}], top_level_ms, frame_ms, unattributed_ms}` covers the thread that runs `App::update`. `top_level_ms` counts nested sections once, and `unattributed_ms` = `frame_ms` − `top_level_ms` is the main-thread time outside every host section (engine phases included). `other_threads: {sections}` covers spans on any other thread (a sim thread). Sections are inclusive and nest inside the `frame_breakdown_ms` phases. Needs `regia::frame_profiler()`; null when the host emits no matching span. |
+| `host_spans` | The host's own sections, by span name: every span whose target starts with a prefix from `regia_core::profiling::set_host_span_prefixes`. Until that call succeeds, a span matches `partner::` (`DEFAULT_HOST_SPAN_PREFIXES`) or `default_host_span_prefix()` (the executable stem plus `::`, when the stem is usable: not empty, and not starting with `regia` or a reserved crate name such as `wgpu`). A successful call replaces both defaults; a later call returns false and changes nothing. `main: {sections: [{span, target, mean_ms, max_ms, calls_per_frame}], top_level_ms, frame_ms, unattributed_ms}` covers the thread that runs `App::update`. `top_level_ms` counts nested sections once, and `unattributed_ms` = `frame_ms` − `top_level_ms` is the main-thread time outside every host section (engine phases included). `other_threads: {sections}` covers spans on any other thread (a sim thread). Sections are inclusive and nest inside the `frame_breakdown_ms` phases. Needs `regia::frame_profiler()`; null when the host emits no matching span. |
 | `counts` | `{mean, max}` of `mesh_instances` (extracted), `drawn`, `per_object_draws`, `local_lights`, `shadow_casters`, `culled`, `skinned_draws` (skinned colour draws) and `skinned_batches_possible` (the draws they would take batched by cull mode, mesh, material and pipeline; [skinned instancing](../agents/skinned-instancing.md)); `entities` (spawned) and `entity_slots` at the summary. |
 | `texture_views` | Render-to-texture cameras (v0.1.6): `views_mean` and `views_max` (texture cameras extracted per frame), `renders_per_frame` (views rendered; the rest were paused or between `update_every` refreshes), `cpu_ms_per_frame` and `gpu_ms_per_frame` (all views, summed), `frames`, and `per_view: [{asset_id, renders, cpu_ms_mean, gpu_ms_mean}]` (up to 8 views). GPU ms needs GPU timing and lags two frames; 0 otherwise. All zero when the host has no texture camera. |
 
 Not counted yet: triangles (the renderer does not count them). Physics, audio and network
-counters belong in a game-side `do27::summary` line.
+counters belong in a game-side `partner::summary` line.
 
 ### `regia::hitch` (INFO; WARN at ≥ 250 ms)
 
@@ -300,7 +300,7 @@ Since v0.5.1 (ADR-7898) two more rules keep pacing out of the hitch count:
   of its excess over the median in this frame's acquire + present wait, with an excess of at most
   `hitch_abs_ms`, is a `present_wait`: counted in `TelemetryCounts::present_waits` and the summary's
   `present_waits`, not a hitch, and no event. A longer wait is a stall, whatever it waits on, and
-  stays a hitch. A DO27 tester session logged 6324 "hitches" that were 14 ms frames against a 7 ms
+  stays a hitch. A partner game tester session logged 6324 "hitches" that were 14 ms frames against a 7 ms
   median, the excess spent in acquire; replayed through v0.5.1 they are 0 hitches and 6324 present
   waits.
 
@@ -417,7 +417,7 @@ and host sections. A host that installs its own subscriber must add the layer
 (`.with(regia::frame_profiler())`); after 600 frames without any span (checked from frame 120, once 60 frames have been profiled) the engine logs one WARN on
 `regia::telemetry` saying so. Until the host calls
 `regia_core::profiling::set_host_span_prefixes`, host sections are spans whose target starts with
-`do27::` or with the executable's name as a crate path (`arena` → `arena::`; `do27.exe` → `do27::`).
+`partner::` or with the executable's name as a crate path (`arena` → `arena::`; `partner.exe` → `partner::`).
 A name that is empty, starts with `regia`, or starts with a reserved crate name (`wgpu`, `bevy`,
 `tracing`, and the others named on `default_host_span_prefix`) is not used. A successful call
 replaces both of those defaults and can be made only once.

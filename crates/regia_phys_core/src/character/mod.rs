@@ -692,3 +692,42 @@ pub struct CapsuleReport {
     /// The load on the moving body it stood on at the start of the tick.
     pub platform_load: Option<PlatformLoad>,
 }
+
+pub mod seat;
+pub mod walker;
+
+use crate::{DetMath, Mode};
+
+/// The time, execution mode and deterministic math provider for a character policy tick.
+#[derive(Clone, Copy)]
+pub struct StepTick<'a> {
+    /// Positive finite duration in seconds.
+    pub dt: f32,
+    /// Strict enters the default IEEE floating-point environment before arithmetic.
+    pub mode: Mode,
+    /// Match-wide math provider; peers use the same provider and version.
+    pub math: &'a dyn DetMath,
+}
+
+/// One character policy tick, independent of how a controller stores its state or queries obstacles.
+///
+/// Implementations keep their own state, input and report types: sharing this trait does not
+/// convert saved state or substitute one movement function for another. A host calls characters
+/// in stable entity order. The context holds queries and other externally supplied world data.
+pub trait CharacterPolicy<C: ?Sized> {
+    /// Persistent simulation state, included in the host's snapshot and state hash.
+    type State: crate::Snapshot + crate::StateHash;
+    /// One tick's command.
+    type Input;
+    /// Tick outcome, including any events or validation error.
+    type Output;
+
+    /// Advance `state` with `input` over `context` using `tick`.
+    fn step(
+        &self,
+        context: &C,
+        state: &mut Self::State,
+        input: &Self::Input,
+        tick: StepTick<'_>,
+    ) -> Self::Output;
+}

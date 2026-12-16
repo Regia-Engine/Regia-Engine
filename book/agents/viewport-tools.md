@@ -92,6 +92,42 @@ physics step does.
 
 Returns `{ entity, changed, collider }`.
 
+## `editor.volume_handles`
+
+Lists a volume entity's six box face grips (`extent_x+`, `extent_x-`, `extent_y+`, `extent_y-`, `extent_z+`,
+`extent_z-`) with their world positions, and reads or sets the viewport's handle tool (shared with
+`editor.collider_handles` and `editor.capture_handles`). Works for every box volume component: post volumes
+(`post_volume`), fog volumes (`fog_volume`), reflection probes (`reflection_capture`), decals (`decal`), triggers
+(`trigger_volume`), box colliders (`collider`), audio reverb zones (`audio_zone`), and exposure zones
+(`exposure_zone`). Params: `entity` (omitted: only the tool state), `enabled` (sets the tool: view state, no undo
+step, read permission), `kind` (optional filter when an entity carries more than one volume component).
+
+Returns `{ enabled, entity?, shown?, kind?, center?, rotation?, half_extents?, handles?: [{ name, position }] }`.
+
+```json
+{ "method": "editor.volume_handles", "params": { "entity": 4294967297 } }
+```
+
+## `editor.volume_handle_drag`
+
+Drags a volume box face grip to a world point through the shared box-handle helper (`regia_editor::volume_handles`,
+ADR-14141). Params: `entity`, `handle` (`extent_x+` .. `extent_z-`), `to` (`[x, y, z]`), `symmetric` (boolean,
+default `false`), `steps` (default 4, cap 240), `kind` (optional filter).
+
+- `symmetric: false` (default, viewport drag without modifiers): resizes only the dragged side. The opposite face
+  stays pinned and the center shifts by half the size change (for colliders/triggers, `offset.translation` shifts and
+  the entity `Transform` stays put; for other volumes, `Transform.translation` shifts alongside the component extents).
+- `symmetric: true` (holding Alt in the viewport): resizes both sides equally about the initial center.
+
+Every drag previews live and pushes one atomic undo step onto the editor's single `UndoStack` (undo restores both the
+component extents and any center shift); a drag that ends where it began pushes none.
+
+```json
+{ "method": "editor.volume_handle_drag", "params": { "entity": 4294967297, "handle": "extent_x+", "to": [3, 1, 0], "symmetric": false } }
+```
+
+Returns `{ entity, kind, symmetric, changed, center, half_extents }`.
+
 ## `editor.world_settings_get`
 
 The current level's `LevelSettings`, as `{ settings, level, dirty }`. `level` is the saved path or null.
@@ -222,7 +258,7 @@ Runs a File or Edit menu item by path. Params: `path` (required).
 | `File/Recent` | Lists recently opened or saved levels, newest first (kept per project in `.regia/editor_view.ron` since ADR-7275, so the last session's levels are listed) | `{ recent }` |
 | `File/Recent/<n>` | Opens entry `n` | `{ opened }` |
 | `File/Exit` | The window's close request | `{ exiting }` |
-| `Edit/Undo`, `Edit/Redo` | As `editor.undo` / `editor.redo`, with the toast naming the entry | `{ undone, refused }` / `{ redone, refused }` (`refused`: `null` or `"pointer_held"`, see [undo and redo](undo-redo.md#in-the-editor)) |
+| `Edit/Undo`, `Edit/Redo` | As `editor.undo` / `editor.redo`, with the toast naming the entry | `{ undone, refused }` / `{ redone, refused }` (`refused`: `null`, `"pointer_held"` or `"step_failed"`, see [undo and redo](undo-redo.md#in-the-editor)) |
 | `Edit/Copy` | Copies the selected subtrees to the clipboard | `{ copied }` |
 | `Edit/Cut` | Copies, then deletes them (one undo step) | `{ copied, deleted }` |
 | `Edit/Paste` | Spawns the clipboard with fresh guids at the level root, children under their pasted parents (one undo step); the pasted roots become the selection | `{ pasted }` |
@@ -258,12 +294,14 @@ newer editor, or one that does not parse, is read as empty and never overwritten
 
 Reads what the editor keeps (read only, no params). Returns
 `{ file, exists, level, recent, levels: { <path>: { camera, bookmarks: [{ slot, camera }], locked: [guid], hidden:
-[guid], isolated: [guid], panes: [{ pane, kind, camera }] } }, dirty, read_only, writes, error }` (`hidden` and
-`isolated`: the editor-only hide, ADR-7770; `panes`: the orthographic panes' cameras by pane index 0-3, `kind` the
-pane's view such as `top`, format version 2, ADR-12507). A saved pane camera is restored when the level opens only into
-the pane at that index that still shows the same view; the pane keeps its clip planes. `level` is the open level's project-relative path once its state was restored; `dirty`
-means the editor holds changes the file does not have yet; `error` is `{ code, message }` of the last read or write
-failure (`view_state_parse`, `view_state_newer`, `view_state_io`).
+[guid], isolated: [guid], layout, active_pane, panes: [{ pane, kind, camera, view_mode, quality, show }] } }, dirty,
+read_only, writes, error }` (`hidden` and `isolated`: the editor-only hide, ADR-7770; `layout`: the saved viewport
+layout name; `active_pane`: the focused pane index 0-3; `panes`: each pane's view state by pane index 0-3 — `kind`,
+`camera` pose/orthographic zoom/field of view, `view_mode`, `quality` preset and non-default `show` flag overrides,
+format version 2, ADR-12507, Foundation F2 / ADR-14089). When the level opens, the layout, active pane and every saved
+pane are restored while keeping each pane's session clip planes. `level` is the open level's project-relative path once
+its state was restored; `dirty` means the editor holds changes the file does not have yet; `error` is `{ code, message }`
+of the last read or write failure (`view_state_parse`, `view_state_newer`, `view_state_io`).
 
 ```
 editor.view_state {}
@@ -271,14 +309,16 @@ editor.view_state {}
     "recent": ["assets/maps/room.level.ron"],
     "levels": { "assets/maps/room.level.ron": { "camera": { "target": [0, 1, 0], "distance": 8, "yaw": 0,
       "pitch": 1.57, "fov_deg": 60 }, "bookmarks": [{ "slot": 3, "camera": { … } }], "locked": ["67e55044-…"],
-      "panes": [{ "pane": 1, "kind": "top", "camera": { … } }] } },
+      "layout": "side_by_side", "active_pane": 1,
+      "panes": [{ "pane": 0, "kind": "perspective", "camera": { … }, "view_mode": "unlit", "quality": "game", "show": { "grid": false } },
+                { "pane": 1, "kind": "top", "camera": { … }, "view_mode": "lit", "quality": "editor", "show": {} }] } },
     "dirty": false, "read_only": false, "writes": 2, "error": null }
 ```
 
-Check it worked: restart the editor on the project, `editor.open_level` the level, then `editor.camera_ease {}` and
-`editor.bookmark { "action": "list" }` show the saved poses and `editor.outliner_set { entity }` reports `locked: true`. The
-restored orthographic pane cameras show in `editor.view_state {}`'s `panes` for the open level (it reads the live
-panes after the restore).
+Check it worked: restart the editor on the project, `editor.open_level` the level, then `editor.viewport_layout {}`,
+`editor.set_viewport { "pane": 1 }`, `editor.camera_ease {}` and `editor.bookmark { "action": "list" }` show the saved
+layout, per-pane cameras, view modes, quality presets and show flags, and `editor.outliner_set { entity }` reports
+`locked: true`. The restored per-pane records show in `editor.view_state {}`'s `panes` for the open level.
 
 ## Camera navigation (ADR-7755)
 
@@ -313,7 +353,9 @@ are also in the View menu).
 `orbit_x`, `orbit_y`, `pan_x`, `pan_y`, `fly_y`, `wheel`), `speed` (m/s, 0.5 to 500), `speed_step` (1 to 8),
 `speed_with_distance`, `orbit_selection`, `zoom_to_cursor`, `navigation_preset`, `fov` (degrees, 20 to 120), `near`
 (m, 0.001 to 100) and `far` (m, 1 to 100000, at least ten times near), and returns them with `speed_step` beside the
-display fields. `layout` takes `single`, `quad`, `side_by_side`, `stacked` or `one_large_two`.
+display fields. When `pane` is omitted, `speed`, `speed_step`, `fov`, `near` and `far` target the perspective camera;
+when `pane` (`0..=3`) is given, they target that pane's camera (ADR-14089). `layout` takes `single`, `quad`,
+`side_by_side`, `stacked` or `one_large_two`.
 
 ```json
 { "method": "editor.set_viewport", "params": { "invert": { "orbit_y": true }, "orbit_selection": true, "speed_step": 6 } }
@@ -343,21 +385,65 @@ primary's new local one). Check it worked: the distances between the moved entit
 
 ## `editor.viewport_layout`
 
-The main viewport's panes: `preset` (`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`) and `kinds` (per pane
+The main viewport's panes: `preset` (`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`), `kinds` (per pane
 index, `null` keeps one: pane 0 is `perspective`, panes 1-3 one of `top`, `front`, `side`, `bottom`, `back`,
-`opposite_side`). Each pane keeps its own camera. Without params it reads. Returns `{ layout, active, panes: [{ index,
-kind }] }`.
+`opposite_side`) and `active` (0-3: focus that pane; must be visible in a multi-pane preset, else `bad_pane`). Each
+pane keeps its own camera, view mode, quality preset and show flags (ADR-14089). Without params it reads. Returns
+`{ layout, active, panes: [{ index, kind }], pane_states: [{ index, kind, camera, view_mode, quality, show }] }`.
 
 ```json
-{ "method": "editor.viewport_layout", "params": { "preset": "one_large_two", "kinds": [null, "top", "back"] } }
+{ "method": "editor.viewport_layout", "params": { "preset": "one_large_two", "kinds": [null, "top", "back"], "active": 1 } }
 ```
 
-Check it worked: `panes` lists three panes with those kinds.
+Check it worked: `panes` lists three panes with those kinds and `active` is `1`.
 
-## Pane display: view modes, icons, exposure, screen percentage, badges (ADR-7770)
+## Orthographic panes: depth fit and linked panes (ADR-14910)
 
-Each viewport pane has its own display settings, set from the toolbar above the panes (they apply to the
-active pane) and through `editor.set_viewport` with `pane` (0-3, default the active pane):
+An orthographic pane's clip range holds the whole level in depth: by default it covers the box of every mesh and every
+placed entity, and with `camera.ortho_depth` = `selection` the selection's box (the level's when nothing is selected).
+A level that fits inside the default ±2000 m slab keeps the default view; a deeper one stands the pane's eye farther back
+and widens the near/far range, keeping the zoom on the pane's center plane. Rendering, overlays, the gizmo and picking
+all read the fitted range, so an entity 6 km above the center draws and picks from the top view.
+
+Dragging an orthographic pane is a grab pan: the world point under the pointer when the drag began stays under it at
+any zoom. With **Link orthographic views** (`camera.link_ortho`, Preferences > Camera) on, panning or zooming one
+orthographic pane moves the others: every pane takes the same zoom, and each takes the moved pane's center along the
+screen axes the two share (the top view's X follows into the front view's X, its Z into the side view's Z), so the panes
+stay in register. Both options are view state: nothing goes on the undo stack.
+
+## `editor.ortho_panes`
+
+Reads the main viewport's orthographic panes and sets the session's options. Params (all optional): `link` (boolean,
+the session's `camera.link_ortho`), `depth_fit` (`level` or `selection`, the session's `camera.ortho_depth`), `pane`
+(0-3, an orthographic pane; required with `pan` or `zoom`), `pan` (`{ from: [x, y], to: [x, y] }` pane pixels: a grab
+pan, the world point under `from` ends under `to`), `zoom` (`{ factor, at?: [x, y] }`: multiplies the zoom distance,
+below 1 zooms in, keeping the point under `at` in place) and `size` (`[width, height]` of the pane the pixels refer to,
+default `[800, 600]`). With linking on, a pan or zoom moves the other orthographic panes too.
+
+Returns `{ link, depth_fit, default_depth, level_bounds: { min, max } | null, moved: [pane], panes: [{ pane, kind,
+target, distance, near, far, standoff, units_per_pixel }] }` (`near`/`far` are the fitted clip planes, measured from the
+eye `standoff` meters behind the pane's center; `moved` lists the panes the call moved).
+
+```json
+{ "method": "editor.ortho_panes", "params": { "link": true, "pane": 1, "pan": { "from": [400, 300], "to": [500, 300] } } }
+```
+
+Check it worked: `moved` holds `1` and the other orthographic panes; the top pane's `target[0]` equals the front pane's
+`target[0]`, and every pane's `distance` is the same. For the depth fit, a level with an entity at y = 5000 reports a top
+pane whose `standoff - near` is past 5000.
+
+## Pane display: view modes, quality, show flags, icons, exposure, screen percentage, badges (ADR-7770, ADR-14089)
+
+Each viewport pane has its own display settings — including its **quality preset** (`quality`), **show flags** (`grid`,
+`origin`, `icons`, `bounds`, `outline`, `proxies`, `stats`, `info`, `preview_light`, `audio`, `colliders`, `colliders_selected`,
+`light_radii`, `navigation`, `paths`, `post_volumes`, `fog`, `lockstep`, `ai_bt`, `ai_state_tree`, `ai_goap`,
+`ai_squad`, `ai_formation`, `ai_move_to`, `ai_blackboard`, `mesh_normals`, `mesh_tangents`, `mesh_vertices`,
+`mesh_pivots`), **view mode**, **camera field of view** (`fov`), **icons**, **exposure**, **screen percentage**
+and **level of detail** (`lod`) — set from the toolbar above the panes (the toolbar edits the focused pane) and
+through `editor.set_viewport` with `pane` (0-3, default the active pane for display/quality/show and the perspective
+pane for camera navigation fields). Two panes can show different view modes, quality presets and show flags at once,
+and the per-pane state persists per level in `.regia/editor_view.ron` with NAV-02. The seven `ai_*` show flags are
+stored per pane and sync the world-level `AiDebugDraw` overlay from the active pane.
 
 - **View mode** (`view_mode`; keys Alt+1 to Alt+8 on the focused or hovered pane, except the digits the navigation
   preset turns views with: Alt+2, Alt+3 and Alt+4 under `regia_default`; ADR-8039): `lit`, `unlit`,
@@ -370,10 +456,23 @@ active pane) and through `editor.set_viewport` with `pane` (0-3, default the act
   same pane request as `editor.capture_viewport { debug_view }`: a capture with `debug_view` draws what a
   pane in that mode shows, and a capture without it draws the pane's own mode.
 - **Show ▸ Icons by kind** (`icon_filters: { lights, cameras, audio, decals, player_starts, match_rules,
-  colliders, captures, volumes, nav }`; `match_rules` is the team-tinted spawn points and objective
-  gizmos of [Match rules in the editor](editor-match-rules.md)), **icon size** (`icon_size`, 50-200 %) and **opacity** (`icon_opacity`,
-  10-100 %). A kind that is off hides its icons and its always-on helpers (light radii, audio ranges,
-  collider and trigger outlines, the navigation mesh, post volumes, capture boxes).
+  colliders, captures, volumes, nav, splines }`; `match_rules` is the team-tinted spawn points and objective
+  gizmos of [Match rules in the editor](editor-match-rules.md); `splines` is the spline curves and the selected
+  spline's handles), **icon size** (`icon_size`, 50-200 %; it also sizes the spline handles) and **opacity**
+  (`icon_opacity`, 10-100 %). A kind that is off hides its icons and its always-on helpers (light radii, audio
+  ranges, collider and trigger outlines, the navigation mesh, post volumes, capture boxes, splines).
+- **Icon states** (`icon_states: { kind: "shown" | "xray" | "hidden" }`, ADR-14912): each kind has three
+  states, chosen per kind in the same menu. **Shown** helpers are hidden where nearer scene geometry covers
+  them (icons, player starts and objectives vanish whole when a surface in front covers their anchor; lines
+  keep only their uncovered runs; the helper's own surface never hides it). **Through geometry** (`xray`)
+  helpers draw over everything, on top of shown ones. **Hidden** draws nothing and is the same as
+  `icon_filters: { kind: false }`; `icon_filters: { kind: true }` brings the kind back in its last shown or
+  x-ray state. Every kind defaults to `xray` except `splines`, which default to `shown`. A pane without a
+  depth picture (a CPU fallback with no id buffer) draws shown helpers whole.
+- **Information** (`info`, bool, default false): the pane's lower-left corner shows the camera position
+  (meters), yaw and pitch (degrees), the internal render resolution with its screen percentage, and the view
+  kind and mode. The text is selectable (drag, then the platform copy shortcut) and its **Copy** button copies
+  the whole block. `editor.viewport_info` returns the same fields.
 - **Exposure** (`exposure`: `auto`, `fixed` with `exposure_ev` -4 to 20, `level_band`): Auto is the editor's
   deterministic studio EV (14.5) at editor quality and the level band's centre at the other presets; Fixed
   pins the EV you set; Level band pins the band's centre at every preset. `exposure_ev` alone selects fixed.
@@ -383,10 +482,17 @@ active pane) and through `editor.set_viewport` with `pane` (0-3, default the act
 - **Transform gizmo** (`gizmo_hidden`, bool, default false): hides the transform gizmo handles in this pane
   only (view state, never saved, never on the undo stack; palette command `gizmo.toggle_pane`). The pane
   shows a **Gizmo hidden** badge while set; keyboard transforms (`editor.modal_transform`) still run there.
+- **Level of detail** (`lod`: `"auto"`, or a level index 0-7 as a string or integer; default `auto`; the
+  toolbar's **LOD** menu): a fixed level draws every mesh that has a level-of-detail chain at that level in
+  this pane (a chain with fewer levels draws its last one), so you can inspect a far level up close. The
+  `lod_color` view mode colors those meshes with the forced level. In `auto` the editor panes draw full
+  detail. Meshes without a chain (level models whose parts were imported as one mesh) are not affected, and
+  picking still tests the full mesh. View state: never saved, never on the undo stack. The pane shows an
+  **LOD N forced** warning badge while set; clicking it returns the pane to automatic.
 
-`editor.set_viewport` returns `pane`, `view_mode`, `icon_filters`, `icon_size`, `icon_opacity`, `exposure`,
-`exposure_ev` (null unless fixed), `screen_percentage`, `level_audio`, `level_doppler` and `gizmo_hidden`
-with the earlier fields. `editor.capture_viewport`'s
+`editor.set_viewport` returns `pane`, `view_mode`, `icon_filters`, `icon_states`, `icon_size`, `icon_opacity`,
+`info`, `exposure`, `exposure_ev` (null unless fixed), `screen_percentage`, `level_audio`, `level_doppler`,
+`gizmo_hidden` and `lod` with the earlier fields. `editor.capture_viewport`'s
 `info` also carries `view_mode`, `render_size`, `screen_percentage` and `exposure_ev` (the EV the frame is
 pinned to, null when its own auto exposure runs).
 
@@ -401,24 +507,101 @@ The viewport renders on change by default (ADR-10809): input, an agent request o
 it keeps drawing for one second so temporal effects settle, and an untouched editor idles. While realtime is on
 (`editor.set_viewport { "realtime": true }`, the toolbar's Realtime switch) a pane shows a **Realtime** badge
 (click it to render on change again), a **Gizmo hidden** badge while `gizmo_hidden` is set (click it to show
-the transform gizmo again), and a warning badge (`⚠ N changed`) when any of its settings differs from the default: view mode,
-quality, exposure, screen percentage, show flags, icons. The badge's menu resets one setting or all of them.
-Quality and show flags belong to the whole viewport, so their reset applies to every pane.
+the transform gizmo again), an **LOD N forced** badge while `lod` is not `auto` (click it to return to automatic),
+a **Following** badge while the camera follows the selection, a **Rotation locked** warning while orbit and look
+are off, an **FOV N°** badge while the perspective field of view differs from the default,
+and a warning badge (`⚠ N changed`) when any of its settings differs from the default: view mode,
+quality, exposure, screen percentage, show flags, icons, level of detail. The badge's menu resets one setting or all of them.
+Every setting belongs to the pane (ADR-14089), so resetting quality or show flags affects only that pane.
 
 ## `editor.viewport_badges`
 
 Params: `pane` (default the active pane), `reset` (`all` or a setting name), `restore_realtime` (bool: turn
-realtime on), `show_gizmo` (bool: clear `gizmo_hidden` on that pane, the **Gizmo hidden** badge's click).
-Returns `{ pane, realtime_off, gizmo_hidden, changed: [{ setting, label }] }` after the resets; `realtime_off` is
-`true` in the default on-change mode.
+realtime on), `show_gizmo` (bool: clear `gizmo_hidden` on that pane, the **Gizmo hidden** badge's click),
+`stop_follow` (bool: the **Following** badge's click), `unlock_rotation` (bool: the **Rotation locked** badge's
+click), `reset_fov` (bool: the field-of-view badge's click).
+Returns `{ pane, realtime_off, gizmo_hidden, follow_selection, rotation_locked, lod, fov_deg, changed: [{ setting,
+label }] }` after the resets (`lod` is the pane's level-of-detail setting, `"auto"` or the forced level;
+`reset: "lod"` returns it to automatic); `realtime_off` is `true` in the default on-change mode; `fov_deg` is the
+perspective field of view while it differs from the default, else `null`.
+
+| Key | Meaning |
+|---|---|
+| `follow_selection` | The pane's camera follows the selection (**Following** badge) |
+| `rotation_locked` | Orbit and look are off in the pane (**Rotation locked** warning badge) |
+| `lod` | The pane's level of detail (`auto`, or the forced level) |
+| `fov_deg` | The pane's field of view while it differs from the default (**FOV N°** badge), else `null` |
 
 ```
 editor.viewport_badges { "reset": "view_mode" }
-→ { "pane": 0, "realtime_off": true, "gizmo_hidden": false, "changed": [{ "setting": "screen_percentage", "label": "Screen percentage" }] }
+→ { "pane": 0, "realtime_off": true, "gizmo_hidden": false, "follow_selection": false, "rotation_locked": false, "lod": "auto", "fov_deg": null, "changed": [{ "setting": "screen_percentage", "label": "Screen percentage" }] }
 ```
 
 Check it worked: the same call with no params lists what is still changed; `editor.set_viewport {}` shows the
 reset values.
+
+## Pane camera modes (ADR-14911)
+
+Each pane has three camera modes. They are view state: off by default, never on the undo stack, never saved in
+`.regia/editor_view.ron`.
+
+- **Follow selection**: frame the selection (the F key, or `frame_selection`) twice in a row and the pane's camera
+  keeps tracking the selection as it moves, in edit mode and during play. Any camera input in that pane (orbit,
+  look, pan, zoom, fly keys, a 3D mouse, a bookmark or view preset) ends it. The pane shows a **Following** badge;
+  clicking it stops following. The toolbar's Camera menu has the toggle, and the command palette has
+  **Toggle follow selection in this pane**.
+- **Lock view rotation**: orbit and look do nothing in the pane, and view presets are skipped; pan, zoom and framing
+  still work. The pane shows a **Rotation locked** warning badge; clicking it unlocks. The Camera menu has the
+  toggle, and the palette has **Toggle view rotation lock in this pane**.
+- **Field of view keys**: the palette commands **Narrow**, **Widen** and **Reset the field of view in this pane**
+  step the focused pane's perspective field of view by 5° within 20°-120° (reset: 60°). They have no default key;
+  bind them in the keyboard shortcuts settings. While the field of view differs from the default the pane shows a
+  **FOV N°** badge; clicking it resets.
+
+## `editor.pane_camera_mode`
+
+Params: `pane` (default the active pane), `follow_selection` (bool), `rotation_locked` (bool), `fov` (`narrow`,
+`widen`, `reset`, or degrees 20-120), `frame_selection` (bool: frame the selection as the F key does and count it
+toward follow), `nav_input` (bool: count as camera input, ending follow). Returns `{ pane, follow_selection,
+rotation_locked, framings, fov_deg }` after the changes.
+
+| Key | Meaning |
+|---|---|
+| `pane` | The pane index (0-3) |
+| `follow_selection` | Whether the camera follows the selection |
+| `rotation_locked` | Whether orbit and look are off |
+| `framings` | Framings in a row since the last camera input (2 turns follow on) |
+| `fov_deg` | The perspective field of view in degrees, `null` on an orthographic pane |
+
+```
+editor.pane_camera_mode { "frame_selection": true }
+editor.pane_camera_mode { "frame_selection": true }
+→ { "pane": 0, "follow_selection": true, "rotation_locked": false, "framings": 2, "fov_deg": 60.0 }
+```
+
+Errors: `pane_fov_orthographic` when `fov` targets an orthographic pane.
+
+Check it worked: `editor.viewport_badges {}` reports `follow_selection`, `rotation_locked` and `fov_deg`, and
+`editor.capture_viewport` shows the badges.
+
+## `editor.viewport_info`
+
+Params: `pane` (0-3, default the active pane). Read only. Returns `{ pane, shown, view, position, yaw_deg,
+pitch_deg, render_size, screen_percentage, view_mode, text }`: `shown` is the pane's `info` show flag;
+`position` is the camera eye in meters; `yaw_deg` and `pitch_deg` are the eye's orbit angles around its look-at
+point (the camera's own yaw and pitch on a perspective pane); `render_size` is `[width, height]` of the last
+frame the pane drew (null before the first); `text` is the overlay's text, as the Copy button copies it. A
+`pane` that is not an integer in 0-3 is `invalid_params`.
+
+```
+editor.set_viewport { "pane": 0, "info": true }
+editor.viewport_info { "pane": 0 }
+→ { "pane": 0, "shown": true, "view": "perspective", "position": [5.3, 4.5, 7.0], "yaw_deg": 34.4, "pitch_deg": 25.8, "render_size": [1280, 720], "screen_percentage": 100, "view_mode": "lit", "text": "Position 5.30, 4.50, 7.00 m\nYaw 34.4°  Pitch 25.8°\nResolution 1280 x 720 (100%)\nView perspective · lit" }
+```
+
+Check it worked: `editor.capture_viewport { "pane": 0 }` shows the block in the lower-left corner;
+`editor.set_viewport { "icon_states": { "lights": "shown" } }` followed by a capture shows light icons behind
+walls gone and those in the open still drawn.
 
 ## Level audio from a pane's camera (ADR-12904)
 
@@ -510,6 +693,10 @@ lists its guid under `hidden`, and `editor.history` shows no new entry.
 | `collider_missing` | `editor.collider_handles`, `editor.collider_handle_drag` | The entity has no `Collider` |
 | `collider_handle_unknown` | `editor.collider_handle_drag` | This shape has no such handle |
 | `collider_feed_owned` | `editor.collider_handle_drag` | The DCC feed owns the entity |
+| `volume_missing` | `editor.volume_handles`, `editor.volume_handle_drag` | The entity has no supported box volume component |
+| `volume_kind_unknown` | `editor.volume_handles`, `editor.volume_handle_drag` | `kind` is not one of the supported volume kinds |
+| `volume_handle_unknown` | `editor.volume_handle_drag` | `handle` is not one of `extent_x+` .. `extent_z-` |
+| `volume_feed_owned` | `editor.volume_handle_drag` | The DCC feed owns the entity |
 | `world_settings_no_level` | `editor.world_settings_set` | No level is open |
 | `world_settings_bad_value` | `editor.world_settings_set` | A value does not read as its type or is out of range |
 | `world_settings_unknown_field` | `editor.world_settings_set` | Not a field of `LevelSettings`, or a number its type cannot hold |
@@ -526,6 +713,8 @@ lists its guid under `hidden`, and `editor.history` shows no new entry.
 | `view_state_parse` | `editor.view_state` (`error.code`) | `.regia/editor_view.ron` does not parse; it is not overwritten |
 | `view_state_newer` | `editor.view_state` (`error.code`) | The file is from a newer editor; it is not overwritten |
 | `view_state_io` | `editor.view_state` (`error.code`) | The file could not be read or written |
+| `ortho_pane_perspective` | `editor.ortho_panes` | `pane` names a perspective pane |
+| `ortho_depth_fit_unknown` | `editor.ortho_panes` | `depth_fit` is not `level` or `selection` |
 
 ## Reference space, select tool, pivots, snap steps, surface snap (ADR-7756)
 
@@ -569,8 +758,23 @@ Also takes `space` (`world`, `local`, `parent`, `view`) and `mode` `select`; ret
 
 ### `editor.set_tool`
 
-Reads or sets the viewport tool: `tool` = `select`, `translate`, `rotate` or `scale`; `cycle: true` steps translate,
-rotate, scale as Space does (not with `tool`). Returns `{ tool, gizmo }` (`gizmo` false for `select`).
+Reads or sets the viewport tool: `tool` = `select`, `translate`, `rotate`, `scale` or `combined`; `cycle: true` steps
+translate, rotate, scale as Space does (not with `tool`; `select` and `combined` step to `translate`). Returns
+`{ tool, gizmo }` (`gizmo` false for `select`).
+
+`combined` shows the move, rotate and scale handles at once (ADR-14914): the axis arrows, the three axis rings, and
+the scale handles. The handle you grab picks the operation, and the drag is one undo step like any other gizmo
+drag. The camera-facing ring is left out so the uniform scale handle stays reachable. The combined tool has no
+default key, so it never takes Q (select); the `gizmo.combined` command runs it, from the palette or a binding in
+the keymap. `editor.set_gizmo { mode: "combined" }` sets the same tool.
+
+```json
+{ "method": "editor.set_tool", "params": { "tool": "combined" } }
+```
+
+Check it worked: the result is `{ "tool": "combined", "gizmo": true }`, and `editor.capture_viewport` with an entity
+selected shows the rotate ring and the axis lines together (the capture draws the move and scale tools as axis lines
+alike).
 
 ```json
 { "method": "editor.set_tool", "params": { "tool": "select" } }
@@ -619,7 +823,7 @@ the other way. Returns `{ moved: [{ entity, translation, rotation }], degrees, p
 | Code | Method | Meaning |
 |---|---|---|
 | `gizmo_space_unknown` | `editor.set_gizmo`, `editor.gizmo_drag` | `space` is not world, local, parent or view |
-| `tool_unknown` | `editor.set_tool` | `tool` is not select, translate, rotate or scale |
+| `tool_unknown` | `editor.set_tool` | `tool` is not select, translate, rotate, scale or combined |
 | `pivot_offset_no_selection` | `editor.set_pivot_mode` | An `offset` with nothing selected |
 | `snap_step_invalid` | (the toolbar's log) | A step that is not a number above zero |
 | `snap_steps_io` | `editor.set_snap` | `.regia/viewport_snap.ron` could not be written (the steps are set anyway) |
@@ -632,12 +836,21 @@ the other way. Returns `{ moved: [{ entity, translation, rotation }], degrees, p
 | `bad_preset` | `editor.set_viewport` | Unknown `navigation_preset` |
 | `bad_layout` | `editor.viewport_layout` | Unknown `preset` |
 | `bad_view` | `editor.viewport_layout` | Unknown view name, or pane 0 not perspective / panes 1-3 not orthographic |
+| `bad_pane` | `editor.viewport_layout` | `active` is outside 0..=3 or names a hidden pane in the active multi-pane preset |
 
 ## Pilot, look through, camera preview, screenshots and guides
 
 ADR-7768 (spec addendum § 3.6-3.8). Code: `regia_editor::viewport_pilot`, `camera_preview`, `screenshot`, and
-`overlays::ViewportGuides`. The main viewport only; view state (never saved, never on the undo stack) except a pilot's
-moves, which are one undo step per session.
+`overlays::ViewportGuides`. View state (never saved, never on the undo stack) except a pilot's moves, which are one
+undo step per session.
+
+**Every pane (ADR-14929).** Pilot, look through and the camera preview work in any perspective pane of the main
+viewport or of a viewport instance, each pane with its own session. The toolbar's **Camera** menu, Ctrl+Shift+L and the
+palette's `view.pilot`, `view.eject`, `view.look_through_next` and `view.editor_camera` act on the focused pane (the
+active pane of the viewport holding keyboard focus). Eject restores that pane only. One pilot runs at a time: piloting
+in one pane ejects a pilot running in another, while look-through sessions in other panes keep running. An
+orthographic pane cannot pilot or look through: its Camera menu greys those rows out, and a session ends when its pane
+turns orthographic. The camera preview inset draws in the focused pane.
 
 **Pilot.** With an entity selected (a camera, a light or anything with a `Transform`), **Pilot selection**
 (Ctrl+Shift+L, the palette command `view.pilot`, the toolbar's **Camera** menu) locks the editor camera to it: the
@@ -690,10 +903,10 @@ boxes sit inside the letterboxed picture.
 
 | Method | Params | Result |
 |---|---|---|
-| `editor.pilot` | `entity` (id, or null to eject), `fly` `{ forward, right, up, seconds, steps }` | `{ mode, entity, name, eye, fov_deg }` |
-| `editor.cameras` | `query` | `{ cameras: [{ entity, name, fov_deg, viewing }], session }` |
-| `editor.look_through` | `entity` (camera id, or null for the editor camera) | `{ mode, entity, name, eye, fov_deg }` |
-| `editor.camera_preview` | `size` (`off`, `small`, `medium`, `large`) | `{ size, camera, requests }` |
+| `editor.pilot` | `entity` (id, or null to eject), `fly` `{ forward, right, up, seconds, steps }`, `instance`, `pane` | `{ mode, entity, name, eye, fov_deg, pane: { instance, pane } }` |
+| `editor.cameras` | `query` | `{ cameras: [{ entity, name, fov_deg, viewing }], session, sessions }` (`session`: the main viewport's pane 0; `sessions`: every pane's running session) |
+| `editor.look_through` | `entity` (camera id, or null for the editor camera), `instance`, `pane` | `{ mode, entity, name, eye, fov_deg, pane: { instance, pane } }` |
+| `editor.camera_preview` | `size` (`off`, `small`, `medium`, `large`) | `{ size, camera, requests, pane }` (`pane`: the pane the inset last drew in, or null) |
 | `editor.screenshot` | `multiplier`, or `width` + `height` (or `size: [w, h]`), `pane`, `helpers`, `name`; or `close: true` alone | `{ path, width, height, tiles, multiple, helpers, pixels_per_point }` (`pixels_per_point`: the window's scale, 2 on a Retina display, where the pane size is in pixels; `null` headless; ADR-10152); `{ closed }` with `close` |
 | `editor.set_viewport` | `guides` `{ thirds, center, safe_areas, letterbox }` | adds `guides` |
 
@@ -706,6 +919,16 @@ Example: pilot a light 10 steps forward, eject, check the history.
 {"method": "editor.history", "params": {}}
 ```
 
+`instance` is a viewport instance id from `editor.viewport_instances` (omitted or null: the main viewport) and `pane`
+its pane index 0 to 3 (default 0). Example: look through a camera in the main viewport's second pane, then return that
+pane alone to its editor camera.
+
+```json
+{"method": "editor.look_through", "params": {"entity": 4294967301, "pane": 1}}
+{"method": "editor.cameras", "params": {}}
+{"method": "editor.look_through", "params": {"entity": null, "pane": 1}}
+```
+
 | Code | Method | Meaning |
 |---|---|---|
 | `pilot_not_found` | `editor.pilot`, `editor.look_through` | No such entity |
@@ -714,6 +937,8 @@ Example: pilot a light 10 steps forward, eject, check the history.
 | `pilot_not_active` | `editor.pilot` | `fly` with no pilot session running |
 | `pilot_no_selection` | `view.pilot` (status line) | Nothing selected to pilot |
 | `look_through_not_camera` | `editor.look_through` | The entity is not a scene camera |
+| `pilot_no_pane` | `editor.pilot`, `editor.look_through` | No such viewport instance, or `pane` outside 0..=3 |
+| `pilot_pane_not_perspective` | `editor.pilot`, `editor.look_through` | The pane shows an orthographic view |
 | `camera_preview_bad_size` | `editor.camera_preview` | Not off, small, medium or large |
 | `screenshot_bad_multiplier` | `editor.screenshot` | Multiplier outside 1..=8 |
 | `screenshot_bad_size` | `editor.screenshot` | A side outside 16..=16384 |
@@ -787,6 +1012,7 @@ the viewport rig tests `alt_click_lists_the_stack_and_the_keyboard_picks_a_row`,
 `tests/viewport_render.rs` `a_lasso_over_two_of_three_cubes_selects_those_and_subtract_removes_one` (lavapipe) and
 `tests/headless_editor` `select_similar_pick_stack_selection_root_and_measure_answer_over_the_protocol`.
 | `viewport_badge_unknown_setting` | `editor.viewport_badges` | `reset` names no setting |
+| `pane_fov_orthographic` | `editor.pane_camera_mode` | `fov` targets an orthographic pane |
 | `hide_no_entity` | `editor.hide` | An id in `entities` names no entity |
 | `isolate_empty_selection` | `editor.isolate`, Shift+H | Nothing is selected to isolate |
 

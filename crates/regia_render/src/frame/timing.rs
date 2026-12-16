@@ -1117,6 +1117,34 @@ pub(super) fn next_timing_sample_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Content identity and decisions for the last frame's static-screen reuse.
+///
+/// Pass dispatches remain in [`ScreenPassReport`]; a frozen resolve records no screen pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScreenReuseReport {
+    /// Content identity of the submitted skin palettes associated with the frame's draws.
+    /// Includes joint order, matrix bits, capped palette lengths and object keys; ignores
+    /// allocation addresses. Zero when no draw has a palette. Diagnostic only, not a stable
+    /// asset identifier. Folded and compute-skinned draws retain their submitted palettes.
+    pub skin_content_key: u64,
+    /// Consecutive frames whose complete screen key matched an available cached view.
+    /// A changed palette resets this to zero even with a fixed camera and object transform.
+    pub held_frames: u32,
+    /// The half-resolution SSGI gather was reused while compositing the new frame.
+    pub gather_reuse: bool,
+    /// The converged temporal resolve served its previous output without resolving again.
+    pub resolve_frozen: bool,
+}
+
+impl FrameRenderer {
+    /// Content identity, held-frame age and reuse decisions for the last main-view frame.
+    /// Texture views retain their own report and restore the main view's report afterward.
+    #[must_use]
+    pub fn screen_reuse_report(&self) -> ScreenReuseReport {
+        self.screen_reuse_report
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

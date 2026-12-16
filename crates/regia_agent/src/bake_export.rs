@@ -12,7 +12,7 @@
 //!   ([`level_lights`]).
 //! - a layout: the terrain layer when there is a terrain, a coarse brick over the statics'
 //!   bounds (plus [`BOUNDS_MARGIN_M`]) when there is none, and automatic detail bricks.
-//! - optionally a DO27 bake bundle (`static_meshes.json`, `interiors.json`, `MANIFEST.sha256`),
+//! - optionally a partner bake bundle (`static_meshes.json`, `interiors.json`, `MANIFEST.sha256`),
 //!   named in the description and read by the bake itself.
 //!
 //! The text is deterministic: entities are sorted by guid and written through serde with the
@@ -20,7 +20,7 @@
 //! hash of the inputs ([`Export::input_hash`]), not of the text, kept in a sidecar
 //! `<name>.bake.stamp.json` ([`Stamp`]); `.bake.ron` v1 has no field for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -167,6 +167,94 @@ pub struct SceneStatics {
     /// The terrains' mesh layers (ADR-10060): every chunk at LOD 0 and the open mouths' bands and
     /// collars, exported as static mesh entries so tunnel interiors bake their own light.
     pub mesh_layers: Vec<MeshLayerStatics>,
+    /// The level's terrain heightfield (ADR-13708): raw 16-bit samples and their world mapping,
+    /// exported as `.bake.ron`'s `terrain` block and `<stem>.bake.terrain.r16`.
+    pub terrain_heightfield: Option<TerrainHeightfield>,
+}
+
+/// A level's terrain heightfield as a bake input (ADR-13708): raw 16-bit samples and their world
+/// mapping, exported as `.bake.ron`'s `terrain` block and `<stem>.bake.terrain.r16`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainHeightfield {
+    /// How errors and the summary name it (for instance the layer file path or `"terrain"`).
+    pub label: String,
+    /// Samples along X.
+    pub width: u32,
+    /// Samples along Z.
+    pub depth: u32,
+    /// Extent along X between the outer samples, metres.
+    pub world_width: f32,
+    /// Metres from sample 0 to sample 65535.
+    pub height_scale: f32,
+    /// Height of sample 0, metres.
+    pub height_offset: f32,
+    /// Row-major 16-bit samples (`width * depth`), row 0 at −Z.
+    pub samples: Vec<u16>,
+}
+
+impl TerrainHeightfield {
+    /// Quantizes a runtime [`regia_terrain::TerrainMap`] into a [`TerrainHeightfield`].
+    #[must_use]
+    pub fn from_terrain_map(label: impl Into<String>, map: &regia_terrain::TerrainMap) -> Self {
+        let hf = map.to_heightfield();
+        Self {
+            label: label.into(),
+            width: hf.width,
+            depth: hf.height,
+            world_width: map.world_width(),
+            height_scale: map.height_scale(),
+            height_offset: map.height_offset(),
+            samples: hf.samples,
+        }
+    }
+
+    /// The lowest and highest ground, world metres, over the rectangle `min_x..=max_x` by
+    /// `min_z..=max_z`, from every sample of the cells it touches. `None` when the heightfield is
+    /// invalid or the rectangle leaves its footprint.
+    fn height_range_over_xz(&self, min_x: f32, max_x: f32, min_z: f32, max_z: f32) -> Option<(f32, f32)> {
+        if self.width < 2
+            || self.depth < 2
+            || !self.world_width.is_finite()
+            || self.world_width <= 0.0
+            || !self.height_scale.is_finite()
+            || !self.height_offset.is_finite()
+            || self.samples.len() != (self.width as usize).saturating_mul(self.depth as usize)
+        {
+            return None;
+        }
+        if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() {
+            return None;
+        }
+        let half = self.world_width * 0.5;
+        let edge_eps = 1e-3;
+        if min_x < -half - edge_eps
+            || max_x > half + edge_eps
+            || min_z < -half - edge_eps
+            || max_z > half + edge_eps
+        {
+            return None;
+        }
+        let cols = (self.width - 1) as f32;
+        let rows = (self.depth - 1) as f32;
+        let gx = |x: f32| ((x.clamp(-half, half) + half) / self.world_width) * cols;
+        let gz = |z: f32| ((z.clamp(-half, half) + half) / self.world_width) * rows;
+        let c0 = (gx(min_x).floor() as usize).min(self.width as usize - 1);
+        let c1 = (gx(max_x).ceil() as usize).min(self.width as usize - 1);
+        let r0 = (gz(min_z).floor() as usize).min(self.depth as usize - 1);
+        let r1 = (gz(max_z).ceil() as usize).min(self.depth as usize - 1);
+        let mut min_sample = u16::MAX;
+        let mut max_sample = u16::MIN;
+        let w = self.width as usize;
+        for r in r0..=r1 {
+            for &s in &self.samples[r * w + c0..=r * w + c1] {
+                min_sample = min_sample.min(s);
+                max_sample = max_sample.max(s);
+            }
+        }
+        let h_min = f32::from(min_sample) / 65535.0 * self.height_scale + self.height_offset;
+        let h_max = f32::from(max_sample) / 65535.0 * self.height_scale + self.height_offset;
+        Some((h_min.min(h_max), h_min.max(h_max)))
+    }
 }
 
 /// One terrain's mesh layers as bake inputs (ADR-10060), from its
@@ -180,6 +268,10 @@ pub struct MeshLayerStatics {
     pub chunks: Vec<regia_terrain::LayerBakeChunk>,
     /// The open mouths' bands and collars (`TerrainMeshLayers::reference_pieces`), world meters.
     pub pieces: Vec<regia_terrain::LayerReferencePiece>,
+    /// Layer ids that are render-only cliff shells (`TerrainMeshLayers::shells` or presentation
+    /// layers with zero canonical triangles in `WorldGeom`), sorted and deduplicated. Their chunks
+    /// export as static occlusion meshes, never as `INTERIOR` volumes (ADR-14042).
+    pub shell_layers: Vec<String>,
 }
 
 /// A file the export writes beside the description (ADR-10060: the mesh-layer pieces as cooked
@@ -204,6 +296,71 @@ pub fn mesh_layer_files_dir(desc: &Path) -> PathBuf {
     desc.with_file_name(format!("{stem}.bake.layers"))
 }
 
+/// The raw heightfield file of the description `desc` (ADR-13708):
+/// `<dir>/<stem>.bake.terrain.r16` (`stem` up to the first dot).
+#[must_use]
+pub fn terrain_heightfield_file(desc: &Path) -> PathBuf {
+    let name = desc
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file_stem_to_first_dot(&name);
+    desc.with_file_name(format!("{stem}.bake.terrain.r16"))
+}
+
+/// The runtime terrain heightfield in `world`, if any (ADR-13708).
+fn collect_terrain_heightfield(world: &mut World) -> Result<Option<TerrainHeightfield>, ExportError> {
+    let mut found: Vec<(Entity, TerrainHeightfield)> = world
+        .query::<(
+            Entity,
+            &regia_terrain::Terrain,
+            Option<&regia_scene::components::EntityGuid>,
+        )>()
+        .iter(world)
+        .map(|(e, terrain, guid)| {
+            let label = guid
+                .map(|g| g.0.to_string())
+                .unwrap_or_else(|| "terrain".to_string());
+            (e, TerrainHeightfield::from_terrain_map(label, &terrain.map))
+        })
+        .collect();
+    found.sort_unstable_by_key(|f| f.0);
+    if found.len() > 1 {
+        return Err(ExportError::new(
+            "export_terrain_ambiguous",
+            Some(found[1].1.label.clone()),
+            format!(
+                "a second terrain heightfield is present in the world (the first is {})",
+                found[0].1.label
+            ),
+        ));
+    }
+    Ok(found.into_iter().next().map(|(_, hf)| hf))
+}
+
+/// Layer ids in `layers` that are render-only cliff shells: either registered in
+/// `TerrainMeshLayers::shells` or, when canonical `WorldGeom` is loaded, presentation layers that
+/// produced zero canonical triangles (ADR-14042).
+fn shell_layer_ids(layers: &regia_terrain::TerrainMeshLayers) -> Vec<String> {
+    let mut shells: BTreeSet<String> = layers.shells().iter().map(|s| s.id.clone()).collect();
+    if let (Some(presentation), Some(geom)) = (layers.presentation(), layers.geom()) {
+        let mut canonical: BTreeSet<u16> = BTreeSet::new();
+        for tile in &geom.cooked().tiles {
+            for tri in &tile.triangles {
+                canonical.insert(tri.layer);
+            }
+        }
+        for (li, layer) in presentation.layers.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(li)
+                && !canonical.contains(&idx)
+            {
+                shells.insert(layer.id.clone());
+            }
+        }
+    }
+    shells.into_iter().collect()
+}
+
 /// The terrains with mesh layers in `world`, in entity order (ADR-10060). Chunk files resolve
 /// under each component's cooked directory, else the asset server's cache.
 fn collect_mesh_layers(world: &mut World) -> Vec<MeshLayerStatics> {
@@ -225,6 +382,7 @@ fn collect_mesh_layers(world: &mut World) -> Vec<MeshLayerStatics> {
                     id: String::new(),
                     chunks: layers.bake_chunks(cache.as_deref()),
                     pieces: layers.reference_pieces(),
+                    shell_layers: shell_layer_ids(layers),
                 },
             )
         })
@@ -318,6 +476,17 @@ pub fn collect_statics(world: &mut World) -> Result<SceneStatics, ExportError> {
         }
     }
     out.mesh_layers = collect_mesh_layers(world);
+    out.terrain_heightfield = collect_terrain_heightfield(world)?;
+    if let (Some(mesh), Some(hf)) = (&out.terrain, &out.terrain_heightfield) {
+        return Err(ExportError::new(
+            "export_terrain_ambiguous",
+            Some(hf.label.clone()),
+            format!(
+                "the world has both a terrain-tagged static mesh ({}) and a terrain heightfield",
+                mesh.label
+            ),
+        ));
+    }
     Ok(out)
 }
 
@@ -510,7 +679,7 @@ pub fn level_lights(
     lights
 }
 
-/// A DO27 bake bundle named by the description (`regia bake-gi --from-static-meshes`).
+/// A partner bake bundle named by the description (`regia bake-gi --from-static-meshes`).
 /// The bake reads and checks it (`regia_pt::bake_meshes`); the exporter writes the names and
 /// hashes the files.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,13 +707,13 @@ pub struct ExportOptions {
     /// Volume bounds overriding the statics' bounds `(min, max)`, world metres.
     #[serde(default)]
     pub bounds: Option<([f32; 3], [f32; 3])>,
-    /// The DO27 bundle.
+    /// The partner game bundle.
     #[serde(default)]
     pub bundle: Option<BundleRef>,
     /// The terrain hole mask (`<map>.holes.ron`), project-relative.
     #[serde(default)]
     pub terrain_holes: Option<String>,
-    /// A sun replacing the level's (a DO27 map's sun lives in its `map_look.json`).
+    /// A sun replacing the level's (a partner map's sun lives in its `map_look.json`).
     #[serde(default)]
     pub sun: Option<SunOverride>,
 }
@@ -609,6 +778,17 @@ pub struct Export {
 }
 
 #[derive(Serialize)]
+struct TerrainOut {
+    heights: String,
+    width: u32,
+    depth: u32,
+    world_width: f32,
+    height_scale: f32,
+    height_offset: f32,
+    holes: Option<String>,
+}
+
+#[derive(Serialize)]
 struct TerrainMeshOut {
     source: String,
     spacing: f32,
@@ -660,12 +840,24 @@ struct LayoutOut {
 }
 
 #[derive(Serialize)]
+struct InteriorOut {
+    id: String,
+    min: [f32; 3],
+    max: [f32; 3],
+    openings: bool,
+}
+
+#[derive(Serialize)]
 struct DescOut {
     format_version: u32,
     root: Option<String>,
     manifest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terrain: Option<TerrainOut>,
     terrain_mesh: Option<TerrainMeshOut>,
     static_meshes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interiors: Vec<InteriorOut>,
     interiors_file: Option<String>,
     meshes: Vec<MeshOut>,
     /// v1's one sun (absent from a v3 text).
@@ -1008,16 +1200,24 @@ pub fn export(
 
     if statics.meshes.is_empty()
         && statics.terrain.is_none()
+        && statics.terrain_heightfield.is_none()
         && statics.mesh_layers.is_empty()
         && options.bundle.is_none()
     {
         return Err(ExportError::new(
             "export_no_input",
             None,
-            "the level has no GiMobility::Static entity with a mesh, and no bundle was given",
+            "the level has no GiMobility::Static entity with a mesh, no terrain heightfield, and no bundle was given",
         ));
     }
-    if statics.terrain.is_some()
+    if statics.terrain.is_some() && statics.terrain_heightfield.is_some() {
+        return Err(ExportError::new(
+            "export_terrain_ambiguous",
+            statics.terrain_heightfield.as_ref().map(|t| t.label.clone()),
+            "the level has both a terrain-tagged static mesh and a terrain heightfield",
+        ));
+    }
+    if (statics.terrain.is_some() || statics.terrain_heightfield.is_some())
         && options
             .bundle
             .as_ref()
@@ -1025,8 +1225,12 @@ pub fn export(
     {
         return Err(ExportError::new(
             "export_terrain_ambiguous",
-            statics.terrain.as_ref().map(|t| t.label.clone()),
-            "the level has a terrain-tagged static mesh and the bundle names a terrain",
+            statics
+                .terrain
+                .as_ref()
+                .map(|t| t.label.clone())
+                .or_else(|| statics.terrain_heightfield.as_ref().map(|t| t.label.clone())),
+            "the level has a terrain and the bundle names a terrain",
         ));
     }
 
@@ -1084,6 +1288,50 @@ pub fn export(
     if let Some(b) = layers.bounds {
         bounds = Some(union(bounds, b));
     }
+    let mut files = layers.files;
+    let mut terrain = None;
+    if let Some(th) = &statics.terrain_heightfield {
+        let mut bytes = Vec::with_capacity(th.samples.len() * 2);
+        for &sample in &th.samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        blake_str(&mut hasher, "terrain_heightfield");
+        hasher.update(&th.width.to_le_bytes());
+        hasher.update(&th.depth.to_le_bytes());
+        hasher.update(&th.world_width.to_bits().to_le_bytes());
+        hasher.update(&th.height_scale.to_bits().to_le_bytes());
+        hasher.update(&th.height_offset.to_bits().to_le_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(blake3::hash(&bytes).as_bytes());
+        let holes = match &options.terrain_holes {
+            Some(h) => {
+                let path = project_file(project, h, "terrain_holes")?;
+                let _ = blake_file(&mut hasher, &path);
+                // `TerrainDesc::holes` resolves relative to the description's directory (`base`),
+                // unlike `TerrainMeshDesc::holes` which resolves relative to `root`.
+                Some(relative_path(desc_dir, &path).map_or_else(|| slash(&path), |p| slash(&p)))
+            }
+            None => None,
+        };
+        let heights_path = terrain_heightfield_file(desc_path);
+        let heights_rel = heights_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| slash(&heights_path));
+        files.push(ExportFile {
+            path: heights_path,
+            bytes,
+        });
+        terrain = Some(TerrainOut {
+            heights: heights_rel,
+            width: th.width,
+            depth: th.depth,
+            world_width: th.world_width,
+            height_scale: th.height_scale,
+            height_offset: th.height_offset,
+            holes,
+        });
+    }
     let mut terrain_mesh = None;
     if let Some(t) = &statics.terrain {
         hash_entry(&mut hasher, t, project)?;
@@ -1118,7 +1366,7 @@ pub fn export(
     }
 
     let lights = level_lights(settings, statics.sun.as_ref(), options.sun.as_ref());
-    let has_terrain = terrain_mesh.is_some();
+    let has_terrain = terrain.is_some() || terrain_mesh.is_some();
     let mut bricks = Vec::new();
     match options.bounds {
         Some(b) => bricks.push(volume_brick(b, 0.0)),
@@ -1153,8 +1401,10 @@ pub fn export(
         format_version,
         root: Some(root),
         manifest: bundle.and_then(|b| b.manifest.clone()),
+        terrain,
         terrain_mesh,
         static_meshes: bundle.map(|b| b.static_meshes.clone()),
+        interiors: layers.interiors,
         interiors_file: bundle.and_then(|b| b.interiors_file.clone()),
         meshes,
         sun,
@@ -1185,6 +1435,7 @@ pub fn export(
         "skipped_by": skipped_by,
         "skipped_entities": statics.skipped.iter().map(|(e, why)| json!({"entity": e, "reason": why})).collect::<Vec<_>>(),
         "terrain": statics.terrain.as_ref().map(|t| t.source.clone())
+            .or_else(|| statics.terrain_heightfield.as_ref().map(|t| t.label.clone()))
             .or_else(|| bundle.and_then(|b| b.terrain_source.clone())),
         "triangles": triangles_known.then_some(triangles),
         "bounds": bounds.map(|(min, max)| json!({"min": min, "max": max})),
@@ -1205,17 +1456,60 @@ pub fn export(
         text,
         input_hash,
         summary,
-        files: layers.files,
+        files,
     })
 }
 
 /// The mesh-layer entries of an export (ADR-10060).
 struct LayerEntries {
     meshes: Vec<MeshOut>,
+    interiors: Vec<InteriorOut>,
     files: Vec<ExportFile>,
     triangles: u64,
     bounds: Option<([f32; 3], [f32; 3])>,
     summary: Value,
+}
+
+/// Ground relief under a box above which a box reaching past the lowest ground is halved, so a
+/// slope does not cut the whole box down to its downhill end.
+const INTERIOR_SPLIT_RELIEF_M: f32 = 1.0;
+/// A box is not halved into sides shorter than this.
+const INTERIOR_MIN_SIDE_M: f32 = 8.0;
+/// A box cut down by the ground to less than this holds no passage and is dropped.
+const INTERIOR_MIN_CUT_HEIGHT_M: f32 = 2.0;
+
+/// Appends to `out` the parts of the box `lo..=hi` that lie under `ground`: boxes whose top is
+/// never above the lowest ground under them (ADR-14042). A box that leaves the terrain's footprint
+/// adds nothing.
+fn underground_boxes(
+    ground: &TerrainHeightfield,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    out: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    let Some((low, high)) = ground.height_range_over_xz(lo[0], hi[0], lo[2], hi[2]) else {
+        return;
+    };
+    if hi[1] <= low {
+        out.push((lo, hi));
+        return;
+    }
+    if lo[1] >= high {
+        return;
+    }
+    let axis = if hi[0] - lo[0] >= hi[2] - lo[2] { 0 } else { 2 };
+    if high - low > INTERIOR_SPLIT_RELIEF_M && hi[axis] - lo[axis] >= 2.0 * INTERIOR_MIN_SIDE_M {
+        let mid = 0.5 * (lo[axis] + hi[axis]);
+        let (mut below, mut above) = (hi, lo);
+        below[axis] = mid;
+        above[axis] = mid;
+        underground_boxes(ground, lo, below, out);
+        underground_boxes(ground, above, hi, out);
+        return;
+    }
+    if low - lo[1] >= INTERIOR_MIN_CUT_HEIGHT_M {
+        out.push((lo, [hi[0], low, hi[2]]));
+    }
 }
 
 /// Every terrain's chunk LOD 0 files (the cooked sub-assets, read by the bake as cooked meshes)
@@ -1232,6 +1526,7 @@ fn mesh_layer_entries(
 ) -> Result<LayerEntries, ExportError> {
     let mut out = LayerEntries {
         meshes: Vec::new(),
+        interiors: Vec::new(),
         files: Vec::new(),
         triangles: 0,
         bounds: None,
@@ -1254,6 +1549,11 @@ fn mesh_layer_entries(
     for (t, layers) in statics.mesh_layers.iter().enumerate() {
         blake_str(hasher, "mesh_layers");
         blake_str(hasher, &layers.id);
+        let shell_set: BTreeSet<&str> = layers.shell_layers.iter().map(String::as_str).collect();
+        for &shell in &shell_set {
+            blake_str(hasher, "shell");
+            blake_str(hasher, shell);
+        }
         for c in &layers.chunks {
             let label = format!("{} {}", layers.id, c.asset_path);
             let Some(file) = &c.file else {
@@ -1293,6 +1593,28 @@ fn mesh_layer_entries(
                 layer: Some(DEFAULT_LAYER.to_string()),
                 material: c.albedo.map(|a| MaterialOut { albedo: Some(a) }),
             });
+            // An `INTERIOR` brick takes over every point inside its box and drops the outdoor
+            // terrain layer there, so boxes cover only what lies under the ground; cliff shells
+            // are surface dressing and get none (ADR-13708, ADR-14042).
+            if let Some(ground) = statics.terrain_heightfield.as_ref()
+                && !shell_set.contains(c.layer.as_str())
+            {
+                let mut boxes = Vec::new();
+                underground_boxes(ground, c.bounds[0], c.bounds[1], &mut boxes);
+                let id = format!("{}/meshlayers/{}/{}_{}", layers.id, c.layer, c.x, c.z);
+                let split = boxes.len() > 1;
+                for (n, (lo, hi)) in boxes.into_iter().enumerate() {
+                    let (min, max) = (round3(lo), round3(hi));
+                    if (0..3).all(|k| max[k] > min[k]) {
+                        out.interiors.push(InteriorOut {
+                            id: if split { format!("{id}/{n}") } else { id.clone() },
+                            min,
+                            max,
+                            openings: true,
+                        });
+                    }
+                }
+            }
             chunks += 1;
         }
         for (i, piece) in layers.pieces.iter().enumerate() {
@@ -1623,7 +1945,7 @@ pub fn bake_input_status(world: &mut World) -> Option<Value> {
 
 /// `level.export_bake { path? }`: exports the open level to `path` (default
 /// `bake/<volume stem>.bake.ron`) with its stamp. The options of an existing stamp at that path
-/// are kept (terrain spacing, bounds, a DO27 bundle the CLI named).
+/// are kept (terrain spacing, bounds, a partner game bundle the CLI named).
 pub(crate) fn export_bake(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let path = crate::params::opt_str(params, "path")?;
     let (settings, project, desc) = agent_target(world, path).map_err(|e| agent_error(&e))?;
@@ -2324,5 +2646,412 @@ mod tests {
             !section.contains("still one sun: the level export"),
             "spec 13 §6 still says the level export and the bake panel write one sun; ADR-10204 writes every drawn sun"
         );
+    }
+
+    #[test]
+    fn terrain_heightfield_exports_sidecar_r16_and_hashes_samples() {
+        let base = regia_test_utils::unique_temp_dir("bake_export_terrain_hf");
+        std::fs::create_dir_all(base.join("assets/maps")).expect("dir");
+        regia_test_utils::write_atomic(&base.join("assets/maps/ridge.holes.ron"), b"[]").expect("holes");
+        let desc = base.join("bake/ridge.bake.ron");
+        let settings = LevelSettings::default();
+        let options = ExportOptions {
+            terrain_holes: Some("assets/maps/ridge.holes.ron".to_string()),
+            ..ExportOptions::default()
+        };
+        let mut statics = SceneStatics {
+            terrain_heightfield: Some(TerrainHeightfield {
+                label: "maps/ridge.terrain.ron".to_string(),
+                width: 4,
+                depth: 4,
+                world_width: 30.0,
+                height_scale: 10.0,
+                height_offset: 0.0,
+                samples: vec![0u16; 16],
+            }),
+            ..SceneStatics::default()
+        };
+        let first = export(&statics, &settings, &base, &desc, &options, &mut NoMeshInfo).expect("export");
+        assert!(
+            first.text.contains("heights: \"ridge.bake.terrain.r16\""),
+            "{}",
+            first.text
+        );
+        assert!(
+            first
+                .text
+                .contains("holes: Some(\"../assets/maps/ridge.holes.ron\")"),
+            "{}",
+            first.text
+        );
+        assert!(
+            first.text.contains("terrain_spacing: Some((8.0, 8.0))"),
+            "{}",
+            first.text
+        );
+        assert_eq!(first.summary["terrain"], "maps/ridge.terrain.ron");
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, terrain_heightfield_file(&desc));
+        assert_eq!(first.files[0].bytes.len(), 32);
+
+        statics.terrain_heightfield.as_mut().expect("hf").samples[0] = 65535;
+        let second = export(&statics, &settings, &base, &desc, &options, &mut NoMeshInfo).expect("export 2");
+        assert_ne!(first.input_hash, second.input_hash);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_statics_reads_live_terrain_and_refuses_ambiguous_terrain() {
+        let mut world = World::new();
+        let hf = regia_asset::Heightfield {
+            width: 4,
+            height: 4,
+            samples: vec![0u16; 16],
+        };
+        let terrain = regia_terrain::Terrain::new(
+            &hf,
+            30.0,
+            10.0,
+            0.0,
+            regia_terrain::CdlodConfig::default(),
+            0,
+            regia_terrain::TerrainLayers::default(),
+        )
+        .expect("terrain");
+        world.spawn((EntityGuid(Guid::from_u128(7)), terrain));
+        let statics = collect_statics(&mut world).expect("collect");
+        let th = statics.terrain_heightfield.expect("live terrain heightfield");
+        assert_eq!((th.width, th.depth), (4, 4));
+        assert_eq!(th.world_width, 30.0);
+
+        world.spawn((
+            EntityGuid(Guid::from_u128(8)),
+            GiMobility::Static,
+            MeshSource::new("assets/meshes/ground.gltf", ""),
+            regia_scene::components::Tags::from_iter_str([TERRAIN_TAG]),
+        ));
+        let err = collect_statics(&mut world).expect_err("ambiguous terrain");
+        assert_eq!(err.code, "export_terrain_ambiguous");
+    }
+
+    #[test]
+    fn cliff_shell_and_above_ground_mesh_layers_do_not_emit_interior_boxes() {
+        use regia_asset::AssetId;
+        use regia_terrain::{
+            CookedChunkLod, CookedLayer, CookedLayerChunk, LayerChunkGrid, ShellCover, ShellLayer,
+            TerrainMeshLayers, TerrainMeshLayersCooked, chunk_lod_asset_id,
+        };
+
+        let base = regia_test_utils::unique_temp_dir("bake_export_shell_interiors");
+        let cooked_dir = base.join("cooked");
+        std::fs::create_dir_all(&cooked_dir).expect("cooked dir");
+        let map_id = AssetId::sub_asset(AssetId::NIL, "shell_interiors_test");
+
+        let make_layer = |id: &str, bounds: [[f32; 3]; 2]| -> CookedLayer {
+            let mesh = chunk_lod_asset_id(map_id, id, 0, 0, 0);
+            let file = cooked_dir.join(regia_asset::cooked_file_name(mesh));
+            regia_test_utils::write_atomic(&file, id.as_bytes()).expect("chunk file");
+            CookedLayer {
+                id: id.to_string(),
+                map_layer: 0,
+                cast_shadows: true,
+                collider: false,
+                material: String::new(),
+                material_id: None,
+                chunks: vec![CookedLayerChunk {
+                    x: 0,
+                    z: 0,
+                    bounds,
+                    lods: vec![CookedChunkLod {
+                        mesh,
+                        triangles: 12,
+                        bytes: 128,
+                        error_m: 0.0,
+                    }],
+                }],
+            }
+        };
+
+        let presentation = TerrainMeshLayersCooked {
+            version: regia_terrain::mesh_layer::PRESENTATION_VERSION,
+            grid: LayerChunkGrid::new(64.0, 2, 16, 2.0, [0.0, 0.0], 32.0),
+            layers: vec![
+                // Cliff shells: one straddling the ground, one even placed below ground to prove
+                // shell exclusion is independent of elevation.
+                make_layer("cliff_face", [[-8.0, -1.0, -8.0], [8.0, 18.0, 8.0]]),
+                make_layer("cliff_buried", [[-8.0, -12.0, -8.0], [8.0, -2.0, 8.0]]),
+                // Canonical layers above or straddling the y = 0 heightfield.
+                make_layer("rock_arch", [[10.0, 0.0, -4.0], [20.0, 12.0, 4.0]]),
+                make_layer("cliff_overhang", [[10.0, -1.0, 6.0], [20.0, 10.0, 14.0]]),
+                // Canonical underground tunnel strictly below y = 0.
+                make_layer("underground_tube", [[-16.0, -15.0, -6.0], [16.0, -4.0, 6.0]]),
+            ],
+            chunk_importer: 1,
+        };
+
+        let cover = ShellCover::new([2, 2], 4.0, [-8.0, -8.0], vec![255; 4], 0.5).expect("cover");
+        let mut layers = TerrainMeshLayers::new().with_presentation(presentation, Some(cooked_dir));
+        layers.push_shell(ShellLayer::new("cliff_face", cover.clone()).expect("shell"));
+        layers.push_shell(ShellLayer::new("cliff_buried", cover).expect("shell"));
+
+        // Flat 64 m × 64 m ground at y = 0.0.
+        let hf = regia_asset::Heightfield {
+            width: 17,
+            height: 17,
+            samples: vec![32_768u16; 17 * 17],
+        };
+        let terrain = regia_terrain::Terrain::new(
+            &hf,
+            64.0,
+            65_535.0 / 1024.0,
+            -32.0,
+            regia_terrain::CdlodConfig::default(),
+            0,
+            regia_terrain::TerrainLayers::default(),
+        )
+        .expect("terrain");
+
+        let mut world = World::new();
+        world.spawn((EntityGuid(Guid::from_u128(10)), terrain, layers));
+        let statics = collect_statics(&mut world).expect("collect");
+
+        let desc = base.join("bake/cliff.bake.ron");
+        let settings = LevelSettings::default();
+        let exported = export(
+            &statics,
+            &settings,
+            &base,
+            &desc,
+            &ExportOptions::default(),
+            &mut NoMeshInfo,
+        )
+        .expect("export");
+
+        // All five layers still participate as static mesh occluders.
+        for name in [
+            "cliff_face",
+            "cliff_buried",
+            "rock_arch",
+            "cliff_overhang",
+            "underground_tube",
+        ] {
+            assert!(
+                exported.text.contains(&format!("meshlayers/{name}/0_0/lod0")),
+                "mesh entry missing for {name}:\n{}",
+                exported.text
+            );
+        }
+
+        // Only `underground_tube` gets an INTERIOR box.
+        let interiors_start = exported.text.find("interiors: [").unwrap_or_else(|| {
+            panic!(
+                "expected interiors block for underground_tube:\n{}",
+                exported.text
+            )
+        });
+        let interiors_end = exported.text[interiors_start..]
+            .find("interiors_file:")
+            .map(|o| interiors_start + o)
+            .unwrap_or(exported.text.len());
+        let interiors_block = &exported.text[interiors_start..interiors_end];
+        assert!(
+            interiors_block.contains("meshlayers/underground_tube"),
+            "underground_tube must get an interior box:\n{interiors_block}"
+        );
+        for forbidden in ["cliff_face", "cliff_buried", "rock_arch", "cliff_overhang"] {
+            assert!(
+                !interiors_block.contains(&format!("meshlayers/{forbidden}")),
+                "{forbidden} must NOT get an interior box:\n{interiors_block}"
+            );
+        }
+
+        // Changing shell_layers invalidates the export input hash.
+        let mut with_extra_shell = statics.clone();
+        with_extra_shell.mesh_layers[0]
+            .shell_layers
+            .push("underground_tube".to_string());
+        let exported_all_shells = export(
+            &with_extra_shell,
+            &settings,
+            &base,
+            &desc,
+            &ExportOptions::default(),
+            &mut NoMeshInfo,
+        )
+        .expect("export with extra shell");
+        assert_ne!(exported_all_shells.input_hash, exported.input_hash);
+        assert!(
+            !exported_all_shells.text.contains("interiors: ["),
+            "marking underground_tube as a shell suppresses its interior box:\n{}",
+            exported_all_shells.text
+        );
+
+        // Without a heightfield, no mesh layer emits an interior box.
+        let mut no_hf = statics;
+        no_hf.terrain_heightfield = None;
+        let exported_no_hf = export(
+            &no_hf,
+            &settings,
+            &base,
+            &desc,
+            &ExportOptions::default(),
+            &mut NoMeshInfo,
+        )
+        .expect("export without heightfield");
+        assert!(
+            !exported_no_hf.text.contains("interiors: ["),
+            "no interior boxes without a heightfield:\n{}",
+            exported_no_hf.text
+        );
+
+        // Sloped heightfield (y = 0 at x = -32 rising to y = 32 at x = +32):
+        // an underground chunk under the high side (x in [8, 24], y in [2, 12], ground >= 20)
+        // emits an interior box, while a chunk at the same elevation on the low side
+        // (x in [-24, -8], y in [2, 12], ground as low as 4) or outside the heightfield does not.
+        let mut slope_samples = Vec::with_capacity(17 * 17);
+        for _r in 0..17u32 {
+            for c in 0..17u32 {
+                // height_offset = 0, height_scale = 32 -> sample = c / 16 * 65535
+                slope_samples.push(((c * 65_535) / 16) as u16);
+            }
+        }
+        let slope_hf = TerrainHeightfield {
+            label: "slope".to_string(),
+            width: 17,
+            depth: 17,
+            world_width: 64.0,
+            height_scale: 32.0,
+            height_offset: 0.0,
+            samples: slope_samples,
+        };
+        assert_eq!(slope_hf.height_range_over_xz(-40.0, 0.0, -4.0, 4.0), None);
+        let high_min = slope_hf
+            .height_range_over_xz(8.0, 24.0, -4.0, 4.0)
+            .expect("high side")
+            .0;
+        assert!(high_min >= 19.9, "expected >= 20 m on high side, got {high_min}");
+        let low_min = slope_hf
+            .height_range_over_xz(-24.0, -8.0, -4.0, 4.0)
+            .expect("low side")
+            .0;
+        assert!(low_min <= 4.1, "expected <= 4 m on low side, got {low_min}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_tunnel_under_sloping_ground_gets_interior_boxes_that_stay_below_it() {
+        use regia_asset::AssetId;
+        use regia_terrain::{
+            CookedChunkLod, CookedLayer, CookedLayerChunk, LayerChunkGrid, TerrainMeshLayers,
+            TerrainMeshLayersCooked, chunk_lod_asset_id,
+        };
+
+        #[derive(serde::Deserialize)]
+        struct Desc {
+            interiors: Vec<Box3>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Box3 {
+            min: [f32; 3],
+            max: [f32; 3],
+        }
+
+        let base = regia_test_utils::unique_temp_dir("bake_export_sloped_interiors");
+        let cooked_dir = base.join("cooked");
+        std::fs::create_dir_all(&cooked_dir).expect("cooked dir");
+        let map_id = AssetId::sub_asset(AssetId::NIL, "sloped_interiors_test");
+        let mesh = chunk_lod_asset_id(map_id, "tube", 0, 0, 0);
+        let file = cooked_dir.join(regia_asset::cooked_file_name(mesh));
+        regia_test_utils::write_atomic(&file, b"tube").expect("chunk file");
+
+        // A level tunnel from y = -2 to 6. Its roof is above the ground at the downhill end of the
+        // chunk (3.75 m) and far below it uphill (26.25 m).
+        let presentation = TerrainMeshLayersCooked {
+            version: regia_terrain::mesh_layer::PRESENTATION_VERSION,
+            grid: LayerChunkGrid::new(64.0, 2, 16, 2.0, [0.0, 0.0], 32.0),
+            layers: vec![CookedLayer {
+                id: "tube".to_string(),
+                map_layer: 0,
+                cast_shadows: true,
+                collider: false,
+                material: String::new(),
+                material_id: None,
+                chunks: vec![CookedLayerChunk {
+                    x: 0,
+                    z: 0,
+                    bounds: [[-24.0, -2.0, -6.0], [24.0, 6.0, 6.0]],
+                    lods: vec![CookedChunkLod {
+                        mesh,
+                        triangles: 12,
+                        bytes: 128,
+                        error_m: 0.0,
+                    }],
+                }],
+            }],
+            chunk_importer: 1,
+        };
+        let layers = TerrainMeshLayers::new().with_presentation(presentation, Some(cooked_dir));
+
+        // 64 m x 64 m, rising 1.875 m per 4 m sample in +x from y = 0 at x = -32.
+        let ground = |x: f32| (x + 32.0) * 1.875 / 4.0;
+        let hf = regia_asset::Heightfield {
+            width: 17,
+            height: 17,
+            samples: (0..17 * 17)
+                .map(|i| 32_768u16 + (i % 17) as u16 * 1_920)
+                .collect(),
+        };
+        let terrain = regia_terrain::Terrain::new(
+            &hf,
+            64.0,
+            65_535.0 / 1024.0,
+            -32.0,
+            regia_terrain::CdlodConfig::default(),
+            0,
+            regia_terrain::TerrainLayers::default(),
+        )
+        .expect("terrain");
+
+        let mut world = World::new();
+        world.spawn((EntityGuid(Guid::from_u128(11)), terrain, layers));
+        let statics = collect_statics(&mut world).expect("collect");
+        let exported = export(
+            &statics,
+            &LevelSettings::default(),
+            &base,
+            &base.join("bake/slope.bake.ron"),
+            &ExportOptions::default(),
+            &mut NoMeshInfo,
+        )
+        .expect("export");
+        let desc: Desc = ron::from_str(&exported.text)
+            .unwrap_or_else(|e| panic!("no interiors for the tunnel: {e}\n{}", exported.text));
+
+        // The ground rises in +x, so a box's lowest ground is at its minimum x.
+        for b in &desc.interiors {
+            assert!(
+                b.max[1] <= ground(b.min[0]) + 0.01,
+                "box {:?}..{:?} reaches above the ground:\n{}",
+                b.min,
+                b.max,
+                exported.text
+            );
+        }
+        // Tunnel air under the local surface is inside a box, downhill and uphill.
+        for p in [
+            [-20.0f32, 0.0, 0.0],
+            [-6.0, 5.0, 0.0],
+            [12.0, 5.0, 0.0],
+            [23.0, 5.0, 5.0],
+        ] {
+            assert!(
+                desc.interiors
+                    .iter()
+                    .any(|b| (0..3).all(|k| b.min[k] <= p[k] && p[k] <= b.max[k])),
+                "{p:?} is under the ground and inside no interior box:\n{}",
+                exported.text
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -773,6 +773,7 @@ fn a_probe_smaller_than_the_fullscreen_monitor_is_marked_and_runs_again() {
     let mut app = launch(None, gpu("NVIDIA GeForce RTX 3080 Ti", 12_288), true);
     let display = |window: [u32; 2]| ProbeDisplay {
         fullscreen: true,
+        exclusive: false,
         window_size: Some(window),
         monitor_size: Some([1920, 1080]),
     };
@@ -830,6 +831,59 @@ fn a_probe_smaller_than_the_fullscreen_monitor_is_marked_and_runs_again() {
     assert_eq!(ProbeDisplay::default().mode_name(), "");
 }
 
+/// A primary window in exclusive fullscreen is a fullscreen display to the probe: it reports
+/// `exclusive_fullscreen`, marks a draw smaller than the monitor, and waits for the window to fill
+/// the monitor (ADR-14183). Borderless and windowed primary windows keep their names.
+#[test]
+fn an_exclusive_fullscreen_primary_window_is_probed_as_fullscreen() {
+    let mut world = World::new();
+    let window = world
+        .spawn((
+            regia_platform::Window {
+                mode: regia_platform::WindowMode::ExclusiveFullscreen(regia_platform::VideoModeRequest {
+                    size: Some((1920, 1080)),
+                    refresh_millihertz: None,
+                    monitor: None,
+                }),
+                physical_size: (1920, 1050),
+                ..Default::default()
+            },
+            regia_platform::PrimaryWindow,
+        ))
+        .id();
+    let display = current_display(&mut world);
+    assert!(display.fullscreen && display.exclusive, "{display:?}");
+    assert_eq!(display.mode_name(), "exclusive_fullscreen");
+    assert_eq!(display.window_size, Some([1920, 1050]));
+    let on_monitor = ProbeDisplay {
+        monitor_size: Some([1920, 1080]),
+        ..display
+    };
+    assert!(on_monitor.size_mismatch([1920, 1050]));
+    assert!(!on_monitor.fills_monitor());
+    assert!(
+        ProbeDisplay {
+            window_size: Some([1920, 1080]),
+            ..on_monitor
+        }
+        .fills_monitor()
+    );
+
+    if let Some(mut w) = world.get_mut::<regia_platform::Window>(window) {
+        w.mode = regia_platform::WindowMode::BorderlessFullscreen;
+    }
+    let display = current_display(&mut world);
+    assert!(display.fullscreen && !display.exclusive, "{display:?}");
+    assert_eq!(display.mode_name(), "borderless_fullscreen");
+
+    if let Some(mut w) = world.get_mut::<regia_platform::Window>(window) {
+        w.mode = regia_platform::WindowMode::Windowed;
+    }
+    let display = current_display(&mut world);
+    assert!(!display.fullscreen && !display.exclusive, "{display:?}");
+    assert_eq!(display.mode_name(), "windowed");
+}
+
 /// A slow probe that drew smaller than the fullscreen monitor is not
 /// the monitor's number, so it steps nothing down: the preset, the detected tier and the render
 /// tier stay the table's pick, and the probe again at the monitor size starts from that pick. A
@@ -840,6 +894,7 @@ fn a_slow_probe_smaller_than_the_fullscreen_monitor_steps_nothing_down() {
     let mut app = launch(None, gpu("NVIDIA GeForce RTX 3080 Ti", 12_288), true);
     let display = |window: [u32; 2]| ProbeDisplay {
         fullscreen: true,
+        exclusive: false,
         window_size: Some(window),
         monitor_size: Some([1920, 1080]),
     };

@@ -128,7 +128,7 @@ and contextual detail. Invalid CLI usage exits **2** with clap's diagnostic on s
 Pin the v0.6 integration commit containing this command and replace the game's duplicate
 source-scan invocation with the external command for all its simulation crates. Review findings;
 keep the game-side clippy policy and numeric regression pins. This tool changes no simulation
-math. For the DO27 handoff, its owner runs the steering golden, all 3000-tick world pins and the
+math. For the partner game handoff, its owner runs the steering golden, all 3000-tick world pins and the
 fight pin after switching the invocation, and again after any math-call edits made to resolve
 findings. The scan does not read or run that game's repository as part of Regia's acceptance tests.
 

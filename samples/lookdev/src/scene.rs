@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Procedural Europa and Mars stand-ins in the DO27 terrain data shape.
+//! Procedural Europa and Mars stand-ins in the partner terrain data shape.
 //!
 //! Each scene is a 16-bit heightfield ([`regia_asset::Heightfield`] decoded through
 //! [`regia_terrain::TerrainMap`]), six [`regia_terrain::LayerDesc`] layers plus a

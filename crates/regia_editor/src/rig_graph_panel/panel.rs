@@ -161,6 +161,8 @@ enum Request {
     SavePreset,
     ApplyPreset(String),
     DeletePreset(String),
+    KeyPose,
+    ViewportPosing(bool),
 }
 
 /// Draws the Rig Graph panel and applies what the user did (once per egui frame).
@@ -245,6 +247,19 @@ fn apply(world: &mut World, request: Request) {
         Request::Mirror => {
             let result = super::mirror_pose(world);
             toast(world, result);
+        }
+        Request::KeyPose => {
+            // key_now shows its own message.
+            let _ = super::gesture::key_now(world);
+        }
+        Request::ViewportPosing(on) => {
+            world
+                .get_resource_or_insert_with(RigGraphEditor::default)
+                .viewport
+                .active = on;
+            if !on {
+                super::gesture::release(world);
+            }
         }
         Request::MirrorFollow(on) => {
             world
@@ -425,6 +440,32 @@ fn draw(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Reque
             .changed()
         {
             requests.push(Request::MirrorFollow(follow));
+        }
+        if ui
+            .button(tr!("ed-rig-graph-panel-key-pose", "Key pose"))
+            .on_hover_text(tr!(
+                "ed-rig-graph-panel-key-pose-hint",
+                "Key the joints the pose changed into the clip at its time (K)"
+            ))
+            .clicked()
+        {
+            requests.push(Request::KeyPose);
+        }
+        let mut posing = editor.viewport.active;
+        if ui
+            .checkbox(
+                &mut posing,
+                tr!("ed-rig-graph-panel-pose-in-viewport", "Pose in level viewport"),
+            )
+            .on_hover_text(tr!(
+                "ed-rig-graph-panel-pose-in-viewport-hint",
+                "Draw the controls in the level viewport: drag to move or turn, Shift-drag turns a root, \
+                 Alt-click picks the control behind, double-click a bone for its chain's effector, \
+                 Esc cancels a drag, Tab switches FK and IK, K keys the pose"
+            ))
+            .changed()
+        {
+            requests.push(Request::ViewportPosing(posing));
         }
         ui.separator();
         for (axis, label) in [(ViewAxis::Front, "Front view"), (ViewAxis::Side, "Side view")] {
@@ -785,6 +826,10 @@ fn viewport(
     }
     if response.drag_stopped() && dragging {
         requests.push(Request::DragEnd);
+    }
+    // K on the focused viewport keys the pose (Tab stays free for panel focus traversal).
+    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.is_none()) {
+        requests.push(Request::KeyPose);
     }
     // Enter or Space on the focused viewport selects the next control; a pointer click selects
     // the control under it.

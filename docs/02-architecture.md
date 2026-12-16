@@ -20,6 +20,7 @@ Layer 3  gameplay     regia_framework (incl. sim_bridge; feature "net" → regia
                       regia_procgen (procedural content graphs and generators, specs/62-63; regia_agent → regia_procgen; ADR-1640)
                       regia_configurator (product viewer contracts: jewelry.* JSON schemas and checks; regia_agent → regia_configurator; ADR-2480, ADR-2535)
                       regia_web_game (browser game host, cooperative task queue, async seams and shared fixture; spec 141, ADR-11334)
+                      regia_update (signed update manifests, release decision, safe archive unpacking; no network; feature "update"; ADR-14442)
                       (regia_agent → regia_viewer: the product viewer's renderer, checked headlessly; ADR-2539)
                       (regia_agent → regia_looks: looks.* data and the look board still; ADR-2538)
 Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation  regia_ui(→render,input)
@@ -38,12 +39,15 @@ Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation 
                       regia_gen(→asset)                                     (procedural mesh helpers: extrude, bevel, lathe, boolean-lite, UV projection; spec 23 § 6; regia_agent → regia_gen; ADR-7240)
 Layer 1  world        regia_scene(→asset)   regia_asset   regia_input(→platform)
 Layer 0b platform     regia_platform   regia_dlss (ADR-2002)   regia_xess (external SDK Vulkan FFI, ADR-4656)
-                      regia_web_jobs (platform-free job queue plus native-thread and browser-worker executors; spec 141 § 4, ADR-11413)
+                      regia_web_jobs (browser games' worker-job seam: job queue, cooperative and Web Worker executors, the two wasm artifacts; no Regia crate; spec 141 § 4, ADR-11413)
+                      regia_web_bridge (dev-only browser game agent bridge: devtools adapter + page facade, no engine crate; regia_agent → regia_web_bridge; ADR-11328)
 Layer 0a foundation   regia_core  regia_ecs(→core)  regia_app(→ecs)  regia_macros
                       regia_phys_core (deterministic physics core: Strict/Fast modes, DetMath providers, libm-pinned math, FTZ/DAZ guard, state codec and hash; deps libm, serde, tracing only; ADR-14144, spec 142)
                       regia_detsim(→phys_core) (lockstep kit: tick constants, desync hash, golden harness; re-exports phys_core's math, float, fpu and state; no ECS/GPU/platform; ADR-8012 A-5, ADR-8013, ADR-14144)
                       regia_world_geom(→detsim,phys_core) (lockstep world geometry: tunnel meshes, floor and wall queries; spec 121, ADR-8050, ADR-8166, ADR-14207)
                       regia_rules(→regia_detsim) (ECS-free match modes, objectives, flow and playlists; ADR-8239)
+                      regia_voxel_core (integer voxel fields: sparse 8³ bricks, fixed-point CSG ops, op logs, hashes; no Regia crate; spec 122, ADR-8116)
+                      regia_feel (feel recordings, tolerance specs, run-to-run comparison; serde and ron only; ADR-14443)
 Test only             regia_test_utils, regia_net_soak   (dev-dependency only; outside the runtime rules below)
 ```
 
@@ -89,7 +93,7 @@ Right-handed, **+Y up, −Z forward, +X right**. 1 unit = 1 metre. Handedness, u
 glTF. Facing does not: glTF defines the *front* of an asset as +Z, the opposite of Regia Engine's forward. The
 glTF importer therefore turns every imported asset 180° about +Y by default (ADR-009, `specs/12` § 7), so
 a standard glTF model's nose ends up on −Z and "forward" means the same thing for cameras, lights,
-characters and vehicles. This is also DO27's own mesh contract (metres, +Y up, forward −Z). Angles in
+characters and vehicles. This is also a partner game's own mesh contract (metres, +Y up, forward −Z). Angles in
 radians in code, degrees in the editor UI. Reversed-Z depth with an infinite far plane. Front faces wind
 counter-clockwise. Mass in kg, time in seconds, audio levels in dB at the API.
 

@@ -276,11 +276,7 @@ fn scene_app(project: &Path, settings: RenderSettings, exposure_ev: Option<f32>)
     app.insert_resource(time);
     app.insert_resource(Spin(0.0));
     app.insert_resource(settings);
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
 
     let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 2.6));
     app.world_mut().spawn((

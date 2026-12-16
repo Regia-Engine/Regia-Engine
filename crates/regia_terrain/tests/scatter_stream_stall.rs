@@ -4,7 +4,7 @@
 //! On a 12-thread CPU the async pool has 3 threads (cpus / 4), shared with other background
 //! work: Desktop High's DDGI brick bakes queue there at spawn. `update` used to `block_on` a
 //! needed tile whose background placement was still queued behind that work, which froze
-//! DO27's bore_twelve spawn for 0.2–0.3 s on an i7-8700K (frame 31 of the bench's spawn
+//! A partner game's bore_twelve spawn for 0.2–0.3 s on an i7-8700K (frame 31 of the bench's spawn
 //! segment). Here the pool has one thread and a task holds it for the whole walk, so every
 //! prefetched tile stays queued; each update must place what it needs itself, in a few
 //! milliseconds, and end with exactly the tiles a blocking field places.

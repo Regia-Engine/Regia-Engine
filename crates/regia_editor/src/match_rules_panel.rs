@@ -371,7 +371,7 @@ pub fn game_rules_row(ui: &mut egui::Ui, world: &mut World) {
         ui.label(tr!("ed-match-rules-panel-game-rules", "Game Rules"));
         let shown = current
             .clone()
-            .unwrap_or_else(|| "(the game's own rules)".to_owned());
+            .unwrap_or_else(|| tr!("ed-match-rules-panel-the-game-s-own-rules", "(the game's own rules)"));
         egui::ComboBox::from_id_salt("world-settings-game-rules")
             .selected_text(shown)
             .show_ui(ui, |ui| {

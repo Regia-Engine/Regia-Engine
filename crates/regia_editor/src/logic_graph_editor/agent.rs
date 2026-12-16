@@ -92,7 +92,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 "The open graph: nodes (id, kind, fields, position), wires, rules in declaration order with \
                  their chains, locals, validation issues with codes and nodes, the selection, and while the \
                  game plays the graph entities, the watched graph's live activity and variables and what \
-                 the last save did to running graphs. Optionally the palette and the .logic.ron text.",
+                 the last save did to running graphs. New-graph event hints are listed separately in starters. Optionally the palette and the .logic.ron text.",
                 &const {
                     [
                         p(
@@ -110,7 +110,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     ]
                 },
                 "{ path, dirty, revision, description, seed, locals, nodes, wires, rules, valid, issues, \
-                 selected, agents, watch, live, reload, saves, next_id, palette?, ron? }",
+                 selected, agents, watch, live, reload, saves, next_id, starters, palette?, ron? }",
                 false,
             ),
             logic_state as Handler,
@@ -192,6 +192,65 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 false,
             ),
             logic_validate as Handler,
+        ),
+        (
+            m(
+                "editor.logic_drop",
+                "logic_drop",
+                "Drop a scene entity or a project asset on the open graph, as an Outliner or Content \
+                 Browser drag does, in one undoable edit. An entity (`entity` bits or its stable `guid`) adds \
+                 a scene.resolve_entity action at `at` that writes the entity to an entity key named after \
+                 it (an existing key for that GUID is reused). An `asset` fills the matching field of the \
+                 action `node`, or adds an action that uses it at `at`.",
+                &const {
+                    [
+                        p("entity", "number", false, "An edit-world entity (bits)."),
+                        p("guid", "string", false, "An entity's stable scene GUID."),
+                        p("asset", "string", false, "A project asset path."),
+                        p("node", "number", false, "The action node an asset is dropped on."),
+                        p("at", "array", false, "Canvas position [x, y] of a new node."),
+                    ]
+                },
+                "{ revision, created, key, param }",
+                true,
+            ),
+            logic_drop as Handler,
+        ),
+        (
+            m(
+                "editor.logic_connect_check",
+                "logic_connect_check",
+                "Whether a wire from node `from`'s out pin onto node `to`'s in pin would connect, as the \
+                 canvas shows while the wire is dragged: allowed, or the reason (same_node, type_mismatch, \
+                 cycle) and the message. Changes nothing.",
+                &const {
+                    [
+                        p("from", "number", true, "The node the wire leaves."),
+                        p("to", "number", true, "The node the wire enters."),
+                    ]
+                },
+                "{ allowed, reason, message }",
+                false,
+            ),
+            logic_connect_check as Handler,
+        ),
+        (
+            m(
+                "editor.logic_break_pin",
+                "logic_break_pin",
+                "Break every wire on one pin of a node (`side` in or out), as Alt + click on the pin does, \
+                 in one undoable edit. To move a wire, call editor.logic_edit with a disconnect and a \
+                 connect in one batch.",
+                &const {
+                    [
+                        p("node", "number", true, "The node."),
+                        p("side", "string", true, "in or out."),
+                    ]
+                },
+                "{ revision, removed }",
+                true,
+            ),
+            logic_break_pin as Handler,
         ),
     ]
 }
@@ -368,6 +427,7 @@ fn logic_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "seed": editor.doc.seed,
         "locals": serde_json::to_value(&editor.doc.locals).unwrap_or(Value::Null),
         "nodes": nodes,
+        "starters": super::starters::state(editor),
         "wires": wires,
         "rules": rules,
         "next_id": editor.doc.next_id,
@@ -513,6 +573,142 @@ fn logic_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
     }))
 }
 
+/// A node id parameter.
+fn node_param(params: &Value, name: &str) -> Result<logic_edit::NodeId, RpcError> {
+    params
+        .get(name)
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or_else(|| {
+            refused(
+                "missing_param",
+                format!("`{name}` must be a node id"),
+                "see editor.logic_state nodes",
+            )
+        })
+}
+
+fn logic_drop(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use super::drop::DropSource;
+    require_open(world)?;
+    let entity = params.get("entity").and_then(Value::as_u64);
+    let guid = params.get("guid").and_then(Value::as_str);
+    let asset = params.get("asset").and_then(Value::as_str);
+    let source = match (entity, guid, asset) {
+        (Some(bits), None, None) => DropSource::Entity(bits),
+        (None, Some(guid), None) => DropSource::Guid(guid.to_string()),
+        (None, None, Some(path)) => DropSource::Asset(path.to_string()),
+        _ => {
+            return Err(refused(
+                "bad_params",
+                "pass exactly one of `entity`, `guid` or `asset`",
+                "see book/agents/logic-graph-wires.md",
+            ));
+        }
+    };
+    let node = match params.get("node") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(node_param(params, "node")?),
+    };
+    let at = match params.get("at") {
+        None | Some(Value::Null) => [0.0, 0.0],
+        Some(value) => match value.as_array().map(Vec::as_slice) {
+            Some([x, y]) => match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => [x as f32, y as f32],
+                _ => {
+                    return Err(refused(
+                        "bad_params",
+                        "`at` must be [x, y] numbers",
+                        "e.g. [120, 40]",
+                    ));
+                }
+            },
+            _ => return Err(refused("bad_params", "`at` must be [x, y]", "e.g. [120, 40]")),
+        },
+    };
+    let dropped = super::drop::drop_onto(world, &source, node, at).map_err(|(code, message)| {
+        refused(
+            code,
+            message,
+            "nothing was changed; see book/agents/logic-graph-wires.md",
+        )
+    })?;
+    Ok(json!({
+        "revision": dropped.revision,
+        "created": dropped.created,
+        "key": dropped.key,
+        "param": dropped.param,
+    }))
+}
+
+fn logic_connect_check(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let from = node_param(params, "from")?;
+    let to = node_param(params, "to")?;
+    let editor = world.resource::<LogicEditor>();
+    for id in [from, to] {
+        if !editor.doc.nodes.contains_key(&id) {
+            return Err(refused(
+                "unknown_node",
+                format!("no node {id}"),
+                "see editor.logic_state nodes",
+            ));
+        }
+    }
+    Ok(match super::wires::connect_verdict(&editor.doc, from, to) {
+        Ok(()) => json!({ "allowed": true, "reason": null, "message": null }),
+        Err(refusal) => json!({ "allowed": false, "reason": refusal.reason, "message": refusal.message }),
+    })
+}
+
+fn logic_break_pin(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use super::watch::PinSide;
+    require_open(world)?;
+    let node = node_param(params, "node")?;
+    let side = match params.get("side").and_then(Value::as_str) {
+        Some("in") => PinSide::In,
+        Some("out") => PinSide::Out,
+        _ => {
+            return Err(refused(
+                "bad_params",
+                "`side` must be in or out",
+                "see book/agents/logic-graph-wires.md",
+            ));
+        }
+    };
+    let ops = {
+        let editor = world.resource::<LogicEditor>();
+        if !editor.doc.nodes.contains_key(&node) {
+            return Err(refused(
+                "unknown_node",
+                format!("no node {node}"),
+                "see editor.logic_state nodes",
+            ));
+        }
+        super::wires::break_ops(&editor.doc, node, side)
+    };
+    let removed: Vec<[logic_edit::NodeId; 2]> = ops
+        .iter()
+        .filter_map(|op| match op {
+            LogicOp::Disconnect { from, to } => Some([*from, *to]),
+            _ => None,
+        })
+        .collect();
+    if !ops.is_empty() {
+        edit(world, "break wires", None, &ops).map_err(|e| {
+            refused(
+                e.error.code,
+                format!("op {}: {}", e.op_index, e.error.message),
+                "nothing was changed",
+            )
+        })?;
+    }
+    Ok(json!({
+        "revision": world.resource::<LogicEditor>().revision,
+        "removed": removed,
+    }))
+}
+
 fn logic_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     require_open(world)?;
     let path = params
@@ -608,6 +804,148 @@ mod tests {
             .and_then(|d| d["reason"].as_str())
             .unwrap_or("")
             .to_string()
+    }
+
+    fn open_graph(world: &mut World) {
+        world.insert_resource(crate::command::UndoStack::new());
+        call(world, "editor.logic_open", json!({ "create": true })).expect("open");
+        call(
+            world,
+            "editor.logic_edit",
+            json!({ "ops": [
+                { "op": "add_event", "rule": "go", "event": { "EntityEvent": "go" }, "id": 1 },
+                { "op": "add_condition", "condition": "Always", "id": 2 },
+                { "op": "add_action", "task": "logic::EmitEvent", "id": 3 },
+                { "op": "add_action", "task": "logic::EmitEvent", "id": 4 },
+                { "op": "connect", "from": 1, "to": 2 },
+                { "op": "connect", "from": 2, "to": 3 },
+                { "op": "connect", "from": 3, "to": 4 },
+            ] }),
+        )
+        .expect("chain");
+    }
+
+    #[test]
+    fn log08_connect_check_reports_the_reason_and_changes_nothing() {
+        let mut world = World::new();
+        open_graph(&mut world);
+        let revision = world.resource::<LogicEditor>().revision;
+        let ok = call(
+            &mut world,
+            "editor.logic_connect_check",
+            json!({ "from": 1, "to": 3 }),
+        )
+        .expect("check");
+        assert_eq!(ok["allowed"], true, "{ok}");
+        for (from, to, why) in [(4, 3, "cycle"), (3, 2, "type_mismatch"), (2, 2, "same_node")] {
+            let out = call(
+                &mut world,
+                "editor.logic_connect_check",
+                json!({ "from": from, "to": to }),
+            )
+            .expect("check");
+            assert_eq!(
+                (out["allowed"].clone(), out["reason"].clone()),
+                (json!(false), json!(why)),
+                "{out}"
+            );
+            assert!(out["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+        assert_eq!(
+            world.resource::<LogicEditor>().revision,
+            revision,
+            "a check is not an edit"
+        );
+        let err = call(
+            &mut world,
+            "editor.logic_connect_check",
+            json!({ "from": 1, "to": 99 }),
+        )
+        .expect_err("unknown");
+        assert_eq!(reason(&err), "unknown_node");
+        let err = call(&mut world, "editor.logic_connect_check", json!({ "from": 1 })).expect_err("missing");
+        assert_eq!(reason(&err), "missing_param");
+    }
+
+    #[test]
+    fn log09_break_pin_is_one_undoable_step() {
+        let mut world = World::new();
+        open_graph(&mut world);
+        let depth = world.resource::<crate::command::UndoStack>().undo_depth();
+        let out = call(
+            &mut world,
+            "editor.logic_break_pin",
+            json!({ "node": 3, "side": "in" }),
+        )
+        .expect("break");
+        assert_eq!(out["removed"], json!([[2, 3]]));
+        assert!(!world.resource::<LogicEditor>().doc.wires.contains_key(&2));
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        world.resource_scope(|world, mut stack: Mut<crate::command::UndoStack>| stack.undo(world));
+        assert_eq!(
+            world.resource::<LogicEditor>().doc.wires.get(&2),
+            Some(&3),
+            "undo restores the wire"
+        );
+        let out = call(
+            &mut world,
+            "editor.logic_break_pin",
+            json!({ "node": 1, "side": "in" }),
+        )
+        .expect("nothing");
+        assert_eq!(out["removed"], json!([]));
+        let err = call(
+            &mut world,
+            "editor.logic_break_pin",
+            json!({ "node": 3, "side": "up" }),
+        )
+        .expect_err("side");
+        assert_eq!(reason(&err), "bad_params");
+        let err = call(
+            &mut world,
+            "editor.logic_break_pin",
+            json!({ "node": 9, "side": "in" }),
+        )
+        .expect_err("node");
+        assert_eq!(reason(&err), "unknown_node");
+    }
+
+    #[test]
+    fn log07_drop_method_adds_a_resolve_action_by_guid() {
+        let mut world = World::new();
+        open_graph(&mut world);
+        let guid = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        let err = call(
+            &mut world,
+            "editor.logic_drop",
+            json!({ "guid": guid, "asset": "a.png" }),
+        )
+        .expect_err("two");
+        assert_eq!(reason(&err), "bad_params");
+        let out = call(
+            &mut world,
+            "editor.logic_drop",
+            json!({ "guid": guid, "at": [40, 80] }),
+        )
+        .expect("drop");
+        assert_eq!(out["created"].as_array().map(Vec::len), Some(1), "{out}");
+        assert_eq!(out["key"], "entity");
+        let id = out["created"][0]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .expect("id");
+        let editor = world.resource::<LogicEditor>();
+        let node = editor.doc.nodes.get(&id).expect("node");
+        assert_eq!(node.pos, [40.0, 80.0]);
+        assert!(matches!(
+            &node.kind,
+            regia_ai::logic_edit::LogicNodeKind::Action { task, .. } if task == regia_ai::logic::RESOLVE_ENTITY_TASK
+        ));
+        let err = call(&mut world, "editor.logic_drop", json!({ "entity": 12345 })).expect_err("no entity");
+        assert_eq!(reason(&err), "no_entity");
     }
 
     #[test]

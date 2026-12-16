@@ -151,6 +151,14 @@ fn server_step<S: DatagramSocket>(
                 println!("server: refused {} from {peer}: {error}", kind.as_str())
             }
             ServerEvent::QualityChanged { peer, from, to } => println!("server: {peer} link {from} -> {to}"),
+            ServerEvent::PasswordRefused {
+                addr,
+                attempts,
+                retry_after_ms,
+                ..
+            } => {
+                println!("server: wrong password from {addr} (attempt {attempts}, wait {retry_after_ms} ms)")
+            }
         }
     }
     let interval = send_interval_ticks(clock.tick_rate_hz(), 15);

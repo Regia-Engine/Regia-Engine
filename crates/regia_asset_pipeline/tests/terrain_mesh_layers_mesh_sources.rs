@@ -3,7 +3,7 @@
 //! blocker plugs of such a layer cook to canonical triangles, as `Volume` sources do since
 //! ADR-10071.
 //!
-//! Fixtures are binary glTF files written by this test (no DO27 data): rock boxes under flat
+//! Fixtures are binary glTF files written by this test (no partner data): rock boxes under flat
 //! synthetic ground, with node transforms (a translation, and a mirror that must keep the
 //! winding).
 

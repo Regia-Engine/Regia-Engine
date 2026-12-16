@@ -7,7 +7,7 @@ curves use the lockstep math (ADR-8152). It depends on no ECS, GPU or platform c
 `cargo xtask det-scan` checks it with the rest of `regia_detsim` (see
 [Lockstep math and the determinism scan](lockstep-math.md)).
 
-The scorer, the generator and the schedule have the same bits as Direct Order 27's sim (copied
+The scorer, the generator and the schedule have the same bits as a partner game's sim (copied
 under ADR-8012), so a game moving its AI onto Regia keeps its checksums.
 
 ## The pieces
@@ -89,7 +89,7 @@ test can bound the work per tick. With the default cadence, 60 units re-score 6 
 ## Checks
 
 - `cargo test -p regia_detsim --test ai_core`: the slice per tick (`ai_schedule_slices_by_entity_id`),
-  determinism over 120 ticks, the ported Direct Order 27 tests, and the bit pins
+  determinism over 120 ticks, the ported partner tests, and the bit pins
   (`ai_bits_match_the_pinned_hashes_on_every_arch`), which must hold on x86-64 and aarch64 alike.
 - `cargo xtask det-scan`: no std transcendentals, hash containers, rayon or SIMD types in the core.
 
@@ -99,8 +99,8 @@ Perception, the influence grid, tactics with hysteresis, aim, motor and squads b
 ## Team rosters and the id index
 
 An AI layer that asks "who is on my team" or "who are my enemies" by filtering the whole world
-for every unit pays `units x rows` reads per tick: at 900 units that is 810,000 per query. Direct
-Order 27's sim fixed this without changing a bit of its results (its SIM_TICK_PERF work, re-copied
+for every unit pays `units x rows` reads per tick: at 900 units that is 810,000 per query. A
+partner game's sim fixed this without changing a bit of its results (its SIM_TICK_PERF work, re-copied
 here under ADR-8484): build each team's list once per tick in world order, and look entities up
 by id through an index instead of a forward scan.
 
@@ -254,13 +254,13 @@ ai_targets_cost`.
 `AiCadence` is a list of named channels plus importance tiers (audit gap AI-3, ADR-8560). `decide` and
 `sight` are always channels 0 and 1 (`ChannelId::DECIDE`, `ChannelId::SIGHT`); a game adds its own, such
 as `target`, `route` or `squad`, each with its own period, phase rule and cap. The default
-(`AiCadence::default()`, or the legacy `AiCadence::new(decision_ticks, sight_ticks)`) is DO27's schedule
+(`AiCadence::default()`, or the legacy `AiCadence::new(decision_ticks, sight_ticks)`) is a partner game's schedule
 bit for bit: decide every 10 ticks, sight every 6, id-modulo phase, no caps, no tiers.
 
 | Item | What it is |
 |------|------------|
 | `CadenceChannel { name, ticks, phase, max_per_tick }` | One channel. `CadenceChannel::new(name, ticks)`, `.with_phase(rule)`, `.with_max_per_tick(Some(n))`. `ticks` 0 and a cap of 0 are stored as 1. |
-| `PhaseRule::IdModulo` | `base = id % ticks`, `sub = id / ticks` (the default; DO27's rule). Even for contiguous ids; ids that share a factor with the period land on one tick. |
+| `PhaseRule::IdModulo` | `base = id % ticks`, `sub = id / ticks` (the default; a partner game's rule). Even for contiguous ids; ids that share a factor with the period land on one tick. |
 | `PhaseRule::Hashed { salt }` | Fibonacci hashing: `w = id * 0x9E3779B97F4A7C15 + AiRng::mix(salt, 0)`, `base = (w * ticks) >> 64`. Spreads clustered ids (multiples of the period, other strides) close to evenly; give each channel its own salt. |
 | `CadenceTier { multiplier }` | A tier multiplies every channel's period for the units in it. `AiCadence::with_tiers(vec![..])`. A tier index past the list uses the last tier; no tiers means 1x. |
 | `AiAgent::cadence_tier(&self) -> u8` | The unit's tier this tick (default 0). Derive it from sim state every peer shares (distance to the nearest enemy, squad role), never from a camera. |
@@ -321,7 +321,7 @@ ticks, a cap that fits the load and one that does not, both phase rules), `tier_
 `channels_are_independent`, `cadence_settings_round_trip_and_validate`, `a_snapshot_keeps_the_queues`,
 `cadence_bits_match_the_pinned_hash` (every due list of a seeded hashed, tiered and capped run);
 `cargo test -p regia_detsim --test ai_cadence_alloc` (`warm_due_lists_allocate_nothing`); and
-`cargo test -p regia_detsim --test ai_core default_cadence_is_bit_identical` (DO27's pins under the default
+`cargo test -p regia_detsim --test ai_core default_cadence_is_bit_identical` (a partner game's pins under the default
 settings and an explicit 1x tier).
 
 ## Your own catalogue
@@ -330,8 +330,8 @@ The scorer's options and inputs are data (audit gap AI-7, ADR-8609). A `UtilityC
 options (`OptionDef { name, considerations, min_score }`) and named inputs (`InputDef { name }`), addressed
 by `OptionIdx(u16)` and `InputIdx(u16)`. A unit's inputs are a plain `&[f32]` (`InputValues`) in input
 order. `score_idx` is `score` with the struct field replaced by a slice index: the same float operations
-in the same order, so the same curves give the same bits. DO27's twelve options and fifteen inputs are
-the preset `UtilityCatalogue::do27_preset(&thresholds)` (option index == `OptionId::bit`, input index ==
+in the same order, so the same curves give the same bits. A partner game's twelve options and fifteen inputs are
+the preset `UtilityCatalogue::partner_preset(&thresholds)` (option index == `OptionId::bit`, input index ==
 `ConsiderationId::index`), so `OptionId`, `ConsiderationId` and `Inputs` stay as typed names and nothing
 that uses them changes.
 
@@ -359,7 +359,7 @@ that uses them changes.
 |------|------------|
 | `UtilityCatalogue::from_ron_str(text)` | Parse and validate `.detutility.ron` (format `ai-det-utility` v1, `docs/formats/ai-det-utility.md`). No asset system, no IO: a headless sim calls it on text it read. The asset pipeline cooks the same file (importer `det_utility`) to its canonical text. |
 | `to_ron()`, `to_file()`, `from_file(&file)` | Canonical text (floats round-trip bit for bit) and the serde file form. |
-| `do27_preset(&t)`, `from_enum_options(name, &[AiOption])` | DO27's catalogue for a level's thresholds; any enum catalogue in slice order. |
+| `partner_preset(&t)`, `from_enum_options(name, &[AiOption])` | A partner game's catalogue for a level's thresholds; any enum catalogue in slice order. |
 | `options()`, `inputs()`, `option(idx)`, `option_name(idx)`, `input_name(idx)`, `option_by_name`, `input_by_name` | Lookup. Name lookup is a binary search of a table sorted at load (no hash map). |
 | `score(idx, &values)`, `explain(idx, &values) -> OptionExplain` | One option's score; its considerations by input name with raw input, curve value, weight and kind. |
 | `score_options_idx(&cat, &values, allowed, bias, &mut out)` | `score_options` by index: `(OptionIdx, f32)` in option order. |

@@ -69,7 +69,7 @@ fn product() -> Value {
             {"group": "Anodization", "kind": "anodize", "applies_to": ti, "values": vals("Anodization", &colours, 2000)},
             {"group": "Finish", "kind": "finish", "multi": true,
              "values": vals("Finish", &s(&["Sandblast", "Reverse Set", "Hammered", "Brushed"]), 3000)}],
-        "cart": {"mode": "shopify_lines"}
+        "cart": {"mode": "storefront_lines"}
     })
 }
 

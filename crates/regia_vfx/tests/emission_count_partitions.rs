@@ -30,6 +30,8 @@ fn definition(mode: SpawnMode, lod_scale: f32, count_scale: f32) -> VfxSystemDef
                 distances: vec![1024.0],
                 rate_scale: vec![lod_scale, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "source".into(),

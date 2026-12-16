@@ -166,8 +166,10 @@ The editor's Retarget panel (`regia_editor::anim::retarget_panel`, agent methods
   `<out>/<clip>.cooked`: the cook's compressed clip payload in a cooked-file container. Clips are staged and moved
   into place only when all are baked, so a cancel writes none. A baked clip's end pose matches `retarget_pose` of the
   same setup within the compression tolerances.
-- **Not built.** Writing the map into a BVH `.meta` (`BvhRetarget.bone_map` cannot hold roles or rest offsets). It
-  needs a `BvhRetarget.setup` field and waits for a format step. Parked (O-SPECOUT, ADR-10625).
+- **BVH `.meta` (`BvhRetarget.setup`).** The format field exists (`BvhRetarget.setup: Option<String>`, a project
+  path to a `.retarget.ron` setup file; `.meta` v4, ADR-14068) and `editor.retarget_write_bvh` preserves an
+  existing `setup`, but the panel does not write it and the cook does not read it yet. The shared v3 → v4 migration removes ignored
+  `lossless_clip_names` keys (ADR-13956) and updates the version. Settings without that key remain unchanged.
 
 ## 3. Crowds (`regia_animation::crowd`)
 

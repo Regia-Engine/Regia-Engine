@@ -289,6 +289,8 @@ struct DepLine {
     kept: Vec<String>,
     /// The source the line names.
     source: DepSource,
+    /// The key a git source's reference came from (`tag`, `branch` or `rev`; empty otherwise).
+    reference_key: &'static str,
     /// A trailing comment (with its leading whitespace), kept verbatim.
     comment: String,
 }
@@ -344,6 +346,7 @@ fn parse_source_line(line: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Option
                 krate: key,
                 kept: Vec::new(),
                 source: DepSource::Workspace,
+                reference_key: "",
                 comment,
             }))
         } else {
@@ -360,6 +363,7 @@ fn parse_source_line(line: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Option
                 registry: None,
                 version,
             },
+            reference_key: "",
             comment,
         }));
     }
@@ -393,18 +397,23 @@ fn parse_source_line(line: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Option
         }
     }
     let get = |name: &str| found.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let mut reference_key = "";
     let source = if workspace {
         DepSource::Workspace
     } else if let Some(path) = get("path") {
         DepSource::Path(path)
     } else if let Some(url) = get("git") {
-        DepSource::Git {
-            url,
-            reference: get("tag")
-                .or_else(|| get("branch"))
-                .or_else(|| get("rev"))
-                .unwrap_or_default(),
-        }
+        let reference = ["tag", "branch", "rev"]
+            .into_iter()
+            .find_map(|key| get(key).map(|value| (key, value)));
+        let reference = match reference {
+            Some((key, value)) => {
+                reference_key = key;
+                value
+            }
+            None => String::new(),
+        };
+        DepSource::Git { url, reference }
     } else if let Some(version) = get("version") {
         DepSource::Registry {
             registry: get("registry"),
@@ -418,6 +427,7 @@ fn parse_source_line(line: &str, wanted: &dyn Fn(&str) -> bool) -> Result<Option
         krate: key,
         kept,
         source,
+        reference_key,
         comment,
     }))
 }
@@ -704,6 +714,252 @@ pub fn rewrite_pin(project: &Path, source: &EngineSource) -> Result<Vec<PinEdit>
         }
     }
     Ok(edits)
+}
+
+/// What the project's root `Cargo.toml` needs for the engine's `[patch.crates-io]` lines
+/// ([`ENGINE_PATCHES`]); see [`engine_patch_addition`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatchAddition {
+    /// The root manifest patches every engine crate it can (it may name the game's own copy).
+    Current,
+    /// Lines to add.
+    Add {
+        /// The root manifest's full new text.
+        text: String,
+        /// The crates whose patch line is added, in [`ENGINE_PATCHES`] order.
+        crates: Vec<&'static str>,
+    },
+    /// The engine comes from a registry, which ships no `vendor/` tree: the game builds upstream
+    /// `naga` and `wgpu-hal`.
+    Registry,
+    /// Nothing to add, and nothing to report beyond `why` (no root manifest, no engine
+    /// dependency, mixed sources, or a path engine without `vendor/` copies).
+    Skipped(String),
+    /// The root manifest needs lines this does not write (`why`): edit it by hand.
+    Manual(String),
+}
+
+/// Where the added patch lines point, one entry list per crate.
+enum PatchFrom {
+    /// `(crate, source entries)` for each crate the engine has a copy of.
+    Entries(Vec<(&'static str, Vec<String>)>),
+    /// A registry engine.
+    Registry,
+    /// No source to take (`why`).
+    Skipped(String),
+}
+
+/// The `vendor/<crate>` copies of a path engine at `root` (relative to the project unless
+/// absolute) that exist on disk, with their entries for the root manifest. A path patch to a
+/// missing directory fails every cargo command, so a crate without its copy gets no line.
+fn path_patch_entries(project: &Path, root: &Path) -> PatchFrom {
+    let dir = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        project.join(root)
+    };
+    let entries: Vec<(&'static str, Vec<String>)> = ENGINE_PATCHES
+        .iter()
+        .filter(|krate| dir.join("vendor").join(krate).join("Cargo.toml").is_file())
+        .map(|krate| {
+            (
+                *krate,
+                vec![engine_path_entry(root, "Cargo.toml", &format!("vendor/{krate}"))],
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        PatchFrom::Skipped(format!(
+            "{} has no vendor/ copies of naga or wgpu-hal",
+            dir.display()
+        ))
+    } else {
+        PatchFrom::Entries(entries)
+    }
+}
+
+/// The patch source the project's own engine dependencies name: the first non-workspace engine
+/// dependency's source, or `Skipped` when there is none or they disagree. A git source keeps the
+/// dependency's own reference key (`tag`, `branch` or `rev`), so the patch builds from the same
+/// commit as the engine crates.
+fn patch_from_dependencies(project: &Path) -> Result<PatchFrom, DistError> {
+    let files = manifests(project)?;
+    let own = own_packages(project, &files);
+    let mut found: Vec<(String, DepLine)> = Vec::new();
+    for file in files {
+        let path = project.join(&file);
+        let text = std::fs::read_to_string(&path).map_err(|err| DistError::io(&path, &err))?;
+        for (_, dep) in dep_lines(&file, &text, &own)? {
+            if dep.source != DepSource::Workspace {
+                found.push((file.clone(), dep));
+            }
+        }
+    }
+    let texts: BTreeSet<String> = found
+        .iter()
+        .filter_map(|(file, dep)| {
+            let site = DepSite {
+                file: file.clone(),
+                line: 0,
+                krate: dep.krate.clone(),
+                source: dep.source.clone(),
+            };
+            site.engine_source_text(project)
+                .map(|text| format!("{text} {}", dep.reference_key))
+        })
+        .collect();
+    let Some((file, dep)) = found.first() else {
+        return Ok(PatchFrom::Skipped("the project has no engine dependency".into()));
+    };
+    if texts.len() > 1 {
+        return Ok(PatchFrom::Skipped(
+            "the engine dependencies name more than one source".into(),
+        ));
+    }
+    Ok(match &dep.source {
+        DepSource::Path(path) => {
+            // The engine root relative to the project (kept relative, even outside it, so the
+            // root manifest names no machine path the dependency lines do not).
+            let root = strip_crate_suffix(path, &dep.krate);
+            let root = if is_absolute_text(&root) {
+                PathBuf::from(root)
+            } else {
+                let manifest_dir = Path::new(file).parent().unwrap_or(Path::new(""));
+                normalize(&manifest_dir.join(&root))
+            };
+            path_patch_entries(project, &root)
+        }
+        DepSource::Git { url, reference } => {
+            let mut entries = vec![format!("git = \"{url}\"")];
+            if !dep.reference_key.is_empty() {
+                entries.push(format!("{} = \"{reference}\"", dep.reference_key));
+            }
+            PatchFrom::Entries(ENGINE_PATCHES.iter().map(|k| (*k, entries.clone())).collect())
+        }
+        DepSource::Registry { .. } => PatchFrom::Registry,
+        DepSource::Workspace => PatchFrom::Skipped("the project has no engine dependency".into()),
+    })
+}
+
+/// The comment line above a `[patch.crates-io]` table [`engine_patch_addition`] appends.
+pub const ENGINE_PATCH_COMMENT: &str = "# The engine's copies of naga and wgpu-hal (ADR-12561): Cargo applies [patch] only from the \
+     build root.";
+
+/// The engine patch lines the root manifest (text `root`) lacks, as a new text.
+///
+/// The source is `explicit` (`--engine`), else the project's engine dependencies: a path engine
+/// patches from `<engine>/vendor/<crate>` (only copies that exist), a git engine from the same
+/// repository and `tag`/`branch`/`rev`, and a registry engine from nothing ([`PatchAddition::Registry`]).
+/// A crate the root already patches, with any source or under another name (`package = "<crate>"`),
+/// keeps its line. Missing lines go under an existing `[patch.crates-io]` header, or a new table
+/// is appended; the result is re-parsed.
+///
+/// # Errors
+///
+/// As [`read_pin`] when the dependencies are read.
+pub fn engine_patch_addition(
+    project: &Path,
+    root: &str,
+    explicit: Option<&EngineSource>,
+) -> Result<PatchAddition, DistError> {
+    let from = match explicit {
+        Some(EngineSource::Path(dir)) => path_patch_entries(project, dir),
+        Some(EngineSource::Registry { .. }) => PatchFrom::Registry,
+        Some(source) => PatchFrom::Entries(
+            ENGINE_PATCHES
+                .iter()
+                .filter_map(|krate| patch_entries(source, "Cargo.toml", krate).map(|e| (*krate, e)))
+                .collect(),
+        ),
+        None => patch_from_dependencies(project)?,
+    };
+    let entries = match from {
+        PatchFrom::Entries(entries) => entries,
+        PatchFrom::Registry => return Ok(PatchAddition::Registry),
+        PatchFrom::Skipped(why) => return Ok(PatchAddition::Skipped(why)),
+    };
+    let parsed: toml::Table = match root.parse() {
+        Ok(table) => table,
+        Err(err) => {
+            return Ok(PatchAddition::Manual(format!(
+                "Cargo.toml does not parse: {}",
+                err.message()
+            )));
+        }
+    };
+    let patched = parsed
+        .get("patch")
+        .and_then(|p| p.get("crates-io"))
+        .and_then(toml::Value::as_table);
+    // An entry patches `krate` by its key or, renamed, by `package = "<krate>"`; Cargo rejects a
+    // second patch for the same crate.
+    let patches = |table: &toml::Table, krate: &str| {
+        table.contains_key(krate)
+            || table
+                .values()
+                .any(|entry| entry.get("package").and_then(toml::Value::as_str) == Some(krate))
+    };
+    let missing: Vec<(&'static str, Vec<String>)> = entries
+        .into_iter()
+        .filter(|(krate, _)| patched.is_none_or(|table| !patches(table, krate)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(PatchAddition::Current);
+    }
+    let newline = if root.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<String> = missing
+        .iter()
+        .map(|(krate, entries)| format!("{krate} = {{ {} }}{newline}", entries.join(", ")))
+        .collect();
+    let mut out: Vec<String> = root.split_inclusive('\n').map(str::to_string).collect();
+    let header = out.iter().position(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with('[')
+            && !trimmed.starts_with("[[")
+            && trimmed
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .is_some_and(|inner| header_keys(inner) == ["patch", "crates-io"])
+    });
+    if let Some(at) = header {
+        if !out[at].ends_with('\n') {
+            out[at].push_str(newline);
+        }
+        for (offset, line) in lines.into_iter().enumerate() {
+            out.insert(at + 1 + offset, line);
+        }
+    } else if patched.is_some() {
+        return Ok(PatchAddition::Manual(
+            "Cargo.toml writes [patch.crates-io] as dotted keys or an inline table; add the engine's \
+             naga and wgpu-hal lines to it by hand"
+                .into(),
+        ));
+    } else {
+        if let Some(last) = out.last_mut()
+            && !last.ends_with('\n')
+        {
+            last.push_str(newline);
+        }
+        if !out.is_empty() {
+            out.push(newline.to_string());
+        }
+        out.push(format!(
+            "{ENGINE_PATCH_COMMENT}{newline}[patch.crates-io]{newline}"
+        ));
+        out.extend(lines);
+    }
+    let text = out.concat();
+    if let Err(err) = text.parse::<toml::Table>() {
+        return Ok(PatchAddition::Manual(format!(
+            "the patch lines would not parse in Cargo.toml ({}); add them by hand",
+            err.message()
+        )));
+    }
+    Ok(PatchAddition::Add {
+        text,
+        crates: missing.iter().map(|(krate, _)| *krate).collect(),
+    })
 }
 
 /// Reads `Regia.toml [project] engine` (the legacy manifest name too, ADR-1388). `Ok(None)` when
@@ -1337,5 +1593,133 @@ serde = { path = \"../my-serde\" }\n\n[dependencies]\n";
                 "{name}"
             );
         }
+    }
+
+    /// The root patch lines follow the dependencies' git reference key; a crate the root already
+    /// patches (a fork) keeps its line and the missing one goes under the existing header.
+    #[test]
+    fn engine_patch_addition_follows_the_dependency_reference() {
+        let game = "[package]\nname = \"g\"\n\n[dependencies]\n\
+regia = { git = \"https://example.com/regia.git\", branch = \"stable\" }\n";
+        let root = "[workspace]\nmembers = [\"game\"]\n";
+        let dir = project(&[("game/Cargo.toml", game), ("Cargo.toml", root)]);
+        let PatchAddition::Add { text, crates } = engine_patch_addition(&dir, root, None).expect("plan")
+        else {
+            panic!("lines to add");
+        };
+        assert_eq!(crates, ["naga", "wgpu-hal"]);
+        assert_eq!(
+            text,
+            format!(
+                "{root}\n{ENGINE_PATCH_COMMENT}\n[patch.crates-io]\n\
+naga = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n\
+wgpu-hal = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n"
+            )
+        );
+        assert_eq!(
+            engine_patch_addition(&dir, &text, None).expect("replan"),
+            PatchAddition::Current
+        );
+
+        let forked = "[workspace]\r\nmembers = [\"game\"]\r\n\r\n[patch.crates-io]\r\nnaga = { path = \"forks/naga\" }\r\n";
+        let PatchAddition::Add { text, crates } = engine_patch_addition(&dir, forked, None).expect("plan")
+        else {
+            panic!("the missing line");
+        };
+        assert_eq!(crates, ["wgpu-hal"]);
+        assert_eq!(
+            text,
+            "[workspace]\r\nmembers = [\"game\"]\r\n\r\n[patch.crates-io]\r\n\
+wgpu-hal = { git = \"https://example.com/regia.git\", branch = \"stable\" }\r\n\
+naga = { path = \"forks/naga\" }\r\n"
+        );
+        let dotted =
+            "[workspace]\nmembers = [\"game\"]\n\n[patch]\ncrates-io.naga = { path = \"forks/naga\" }\n";
+        assert!(matches!(
+            engine_patch_addition(&dir, dotted, None).expect("plan"),
+            PatchAddition::Manual(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A `[patch.crates-io]` entry under another name with `package = "<crate>"` already patches
+    /// that crate: a second patch for it fails every cargo command, so no line is added for it.
+    #[test]
+    fn engine_patch_addition_counts_a_renamed_patch_entry() {
+        let game = "[package]\nname = \"g\"\n\n[dependencies]\n\
+regia = { git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }\n";
+        let renamed = "[workspace]\nmembers = [\"game\"]\n\n[patch.crates-io]\n\
+naga-fork = { path = \"forks/naga\", package = \"naga\" }\n";
+        let dir = project(&[("game/Cargo.toml", game), ("Cargo.toml", renamed)]);
+        let PatchAddition::Add { text, crates } = engine_patch_addition(&dir, renamed, None).expect("plan")
+        else {
+            panic!("the wgpu-hal line");
+        };
+        assert_eq!(crates, ["wgpu-hal"], "naga is patched as naga-fork");
+        let parsed: toml::Table = text.parse().expect("TOML");
+        let patches = parsed["patch"]["crates-io"]
+            .as_table()
+            .expect("[patch.crates-io]");
+        assert!(!patches.contains_key("naga"), "{text}");
+        assert_eq!(
+            patches["naga-fork"]["path"].as_str(),
+            Some("forks/naga"),
+            "the game's entry stays"
+        );
+
+        let both = "[workspace]\nmembers = [\"game\"]\n\n[patch.crates-io]\n\
+my-naga = { path = \"forks/naga\", package = \"naga\" }\n\
+my-hal = { path = \"forks/hal\", package = \"wgpu-hal\" }\n";
+        assert_eq!(
+            engine_patch_addition(&dir, both, None).expect("plan"),
+            PatchAddition::Current
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A path engine patches only from the `vendor/` copies it has; a registry engine and mixed
+    /// sources add nothing.
+    #[test]
+    fn engine_patch_addition_path_registry_and_mixed() {
+        let root = "[workspace]\nmembers = [\"game\"]\n";
+        let path_game =
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"../../engine/crates/regia\" }\n";
+        let top = project(&[("proj/game/Cargo.toml", path_game), ("proj/Cargo.toml", root)]);
+        let dir = top.join("proj");
+        assert!(matches!(
+            engine_patch_addition(&dir, root, None).expect("plan"),
+            PatchAddition::Skipped(_)
+        ));
+        let engine = top.join("engine");
+        std::fs::create_dir_all(engine.join("vendor/naga")).expect("vendor");
+        std::fs::write(engine.join("vendor/naga/Cargo.toml"), "").expect("naga");
+        let PatchAddition::Add { text, crates } = engine_patch_addition(&dir, root, None).expect("plan")
+        else {
+            panic!("a path line");
+        };
+        assert_eq!(crates, ["naga"], "no line for the missing wgpu-hal copy");
+        assert!(
+            text.ends_with("[patch.crates-io]\nnaga = { path = \"../engine/vendor/naga\" }\n"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&top).ok();
+
+        let registry_game = "[package]\nname = \"g\"\n\n[dependencies]\nregia = \"0.9\"\n";
+        let dir = project(&[("game/Cargo.toml", registry_game), ("Cargo.toml", root)]);
+        assert_eq!(
+            engine_patch_addition(&dir, root, None).expect("plan"),
+            PatchAddition::Registry
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        let mixed = "[package]\nname = \"g\"\n\n[dependencies]\n\
+regia = { git = \"https://example.com/regia.git\", tag = \"v1\" }\n\
+regia_dylib = { git = \"https://example.com/regia.git\", tag = \"v2\" }\n";
+        let dir = project(&[("game/Cargo.toml", mixed), ("Cargo.toml", root)]);
+        assert!(matches!(
+            engine_patch_addition(&dir, root, None).expect("plan"),
+            PatchAddition::Skipped(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

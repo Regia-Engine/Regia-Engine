@@ -25,11 +25,14 @@ fn build_box_pile(
         enable_sleep: false,
         ..WorldDef::default()
     });
-    world.set_exec_config(ExecConfig {
-        wide_solver: true,
-        worker_count,
-        simd_width,
-    });
+    if mode == Mode::Fast {
+        world.set_exec_config(ExecConfig {
+            wide_solver: true,
+            worker_count,
+            simd_width,
+            force_scalar_sat: false,
+        });
+    }
     let pitch = 1.5f32;
     let half_x = nx as f32 * pitch * 0.5;
     let half_z = nz as f32 * pitch * 0.5;
@@ -127,13 +130,14 @@ fn run_scene(
     let mean = times.iter().sum::<f64>() / times.len() as f64;
     times.sort_by(|a, b| a.total_cmp(b));
     let p50 = percentile(&times, 0.50);
+    let p90 = percentile(&times, 0.90);
     let p99 = percentile(&times, 0.99);
     let max = *times.last().unwrap_or(&0.0);
     let hash = world.state_hash();
     let stats = world.last_solve_stats();
     println!(
-        "{name:<10} mode={mode:?} width={simd_width:?} workers={worker_count:>2}  p50={p50:7.3} ms  p99={p99:7.3} ms  mean={mean:7.3} ms  max={max:7.3} ms  contacts={}  overflow={}  fell={fell_through}  nonfinite={nonfinite}  hash={hash:#018x}",
-        stats.constraints, stats.overflow_constraints,
+        "{name:<10} mode={mode:?} width={simd_width:?} workers={worker_count:>2}  p50={p50:7.3} ms  p90={p90:7.3} ms  p99={p99:7.3} ms  mean={mean:7.3} ms  max={max:7.3} ms  contacts={}  overflow={}  wide_rows={}  scalar_rows={}  fell={fell_through}  nonfinite={nonfinite}  hash={hash:#018x}",
+        stats.constraints, stats.overflow_constraints, stats.wide_rows, stats.scalar_rows,
     );
     assert_eq!(nonfinite, 0, "{name}: non-finite bodies");
     assert_eq!(fell_through, 0, "{name}: boxes fell through ground");
@@ -184,4 +188,14 @@ fn boxes_20k_throughput() {
         );
         assert_eq!(h, h1, "boxes_20k hash diverged at {workers} workers");
     }
+    let h_strict = run_scene(
+        "boxes_20k",
+        [50, 8, 50],
+        Mode::Strict,
+        1,
+        SimdWidth::Scalar4,
+        600,
+        0,
+    );
+    assert_eq!(h_strict, h1, "boxes_20k Strict hash diverged from Fast");
 }

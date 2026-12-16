@@ -1,13 +1,13 @@
 # Spec 26 — Terrain & tunnels, GPU VFX & decals, desktop high-end renderer
 
-Pulled forward from Tier 2 because Direct Order 27 needs them (spec 25 § 5). New crates:
+Pulled forward from Tier 2 because a partner game needs them (spec 25 § 5). New crates:
 `regia_terrain` and `regia_vfx` (layer 2, depend on `regia_render`); high-end features live in
 `regia_render` behind the `Desktop High/Ultra` profiles. Each section starts with a short design ADR
 citing public sources (`01-cleanroom.md` § 5).
 
 ## 1. Terrain (`regia_terrain`)
 - **Source of truth:** a 16-bit grayscale PNG heightfield + `world_width` + height scale/offset, read by
-  the same math the game's simulation uses (DO27: `TerrainSampler`, bilinear). Regia Engine never resamples
+  the same math the game's simulation uses (a partner game: `TerrainSampler`, bilinear). Regia Engine never resamples
   the heights the sim collides with; render geometry may add detail *on top* (displacement/normal
   detail). On a smooth heightfield the base rendered surface matches the bilinear sampler within 1 cm
   (the 513² map over 256 m, 10k random points). A non-coplanar cell is two triangles, so its centre can
@@ -32,11 +32,11 @@ citing public sources (`01-cleanroom.md` § 5).
   heightfield self-shadowing, concavity occlusion and crust. Specular is GGX, with discrete-facet glints on
   smooth ice/snow only. On the shared frame the sky light is the planet's sky/ground hemisphere: the same
   bake meshes get, passed in `SharedFrameInfo::sky_ambient`. A host may override it with `SkyAmbient` (ADR-044).
-- Holes mask (for tunnel entrances); physics heightfield collider (for cosmetic debris only in DO27;
+- Holes mask (for tunnel entrances); physics heightfield collider (for cosmetic debris only in a partner game;
   built in M14 together with the debris physics subset, `specs/15`).
 - **Scatter:** seeded procedural placement (rules: density, slope/height/layer filters, exclusion
   splines/volumes, scale/rotation jitter, alignment to normal) → GPU-instanced with per-cell culling,
-  distance fade, LOD. Same seed ⇒ same placement on every client (DO27 requirement).
+  distance fade, LOD. Same seed ⇒ same placement on every client (a partner game requirement).
   Implemented as `.scatter.ron` v2 (ADR-047, `docs/formats/terrain.md` § 2): a set of classes, each
   with weighted glTF meshes (authored `_LODn`), a density map and noise, slope/altitude/layer-mask
   filters, exclusion paths, tilt/sink, tint, base blend and contact AO. Placement is per (class,
@@ -54,7 +54,7 @@ citing public sources (`01-cleanroom.md` § 5).
   [`water.md`](water.md) (ADR-1620): water bodies in the runtime frame (ADR-1399), the terrain's
   plane drawn there, and a deterministic swell with surface and ray queries.
 - Editor: import heightfield PNG, layer painting, scatter rule editing with live preview; sculpting is
-  optional for DO27 (its maps come from generators) — sculpt tools are Tier 2.
+  optional for a partner game (its maps come from generators) — sculpt tools are Tier 2.
 
 ## 2. Tunnels and carved interiors
 - Tunnel render meshes are the game's collision triangles + render detail, imported as glTF with a
@@ -70,13 +70,13 @@ citing public sources (`01-cleanroom.md` § 5).
 
 ## 2a. Terrain mesh layers (tunnels, overhangs, stacked levels)
 
-Status: proposed (ADR-7974, design work item do27-terrain-mesh-layers-design, 2026-11-15; **rewritten by ADR-8019**, work item
-world-geometry-design, 2026-11-16). Nothing below is built yet. Line: v0.6 (the DO27-absorb plan, phase 4). Citations
+Status: proposed (ADR-7974, design work item partner-terrain-mesh-layers-design, 2026-11-15; **rewritten by ADR-8019**, work item
+world-geometry-design, 2026-11-16). Nothing below is built yet. Line: v0.6 (the partner-absorb plan, phase 4). Citations
 are `file:line` at `55eff2751`.
 
 **What ADR-8019 changed.** Sim collision is in scope. The canonical geometry, the query, the wall push, segments,
 sections, portals, zones, blockers, the sim ground and D1 edits live in the GPU-free crate `regia_world_geom`
-(spec 121), which DO27's lockstep sim links. This section keeps the presentation half (the seam, streaming, LOD,
+(spec 121), which a partner game's lockstep sim links. This section keeps the presentation half (the seam, streaming, LOD,
 lighting, picks) and reads every geometric answer from that crate, so render, query and sim agree by construction.
 Rewritten: § 2a.1, § 2a.3, § 2a.7 to § 2a.13; § 2a.4 items 2, 7 and 8.
 
@@ -94,7 +94,7 @@ static mesh the terrain owns, cooked from one source together with its canonical
    floor under and the ceiling over a point, the wall push, segments, sections and zones. The sim, the camera, foot
    planting, decals and footstep audio read that one answer.
 
-Out of scope here: the query itself, sim collision, blockers and D1 edits (spec 121); deformable volumes (DO27 stage
+Out of scope here: the query itself, sim collision, blockers and D1 edits (spec 121); deformable volumes (a partner game stage
 D2, the voxel core design, which reuses the blocker and edit calls); layer-to-layer seams. Two layers that meet are
 one authored mesh, or the author welds them.
 
@@ -150,7 +150,7 @@ pub struct TerrainMeshLayers {
     /// The canonical geometry, query index, sections, portals, zones and blocker plugs (`regia_world_geom`).
     pub geom: Arc<WorldGeom>,
     /// The geometry state the presentation draws: blockers, D1 edits and the generation. An engine-native game owns
-    /// it here; a lockstep host (DO27) owns it in its sim and mirrors it each tick with `sync_state`.
+    /// it here; a lockstep host (a partner game) owns it in its sim and mirrors it each tick with `sync_state`.
     pub state: GeomState,
     /// Layers in id order (deterministic).
     pub layers: Vec<TerrainMeshLayer>,
@@ -179,7 +179,7 @@ pub struct TerrainMeshLayer {
     /// Chunk entities cast shadows; default true.
     pub cast_shadows: bool,
     /// Build engine-physics colliders from the canonical triangles, for hosts that do not lockstep (§ 2a.8); default
-    /// false (DO27: false; its sim calls `regia_world_geom`).
+    /// false (a partner game: false; its sim calls `regia_world_geom`).
     pub collider: bool,
 }
 
@@ -341,7 +341,7 @@ a ring at fixed world XZ that samples the height; skirts alone; an exact-polygon
   (LOD-0 positions) and collar.
 - **Baked GI (probe volumes, lightmap scene, AO).** `collect_statics` (`bake_export.rs:165`) adds every layer chunk
   at LOD 0, each open mouth's band and its collar as static meshes in the existing mesh list. The bake description
-  does not change shape. The GI the tunnel interior receives is the probe volume of the do27-tunnel-interior-gi lane.
+  does not change shape. The GI the tunnel interior receives is the probe volume of the partner-tunnel-interior-gi lane.
   Lightmaps on layer chunks need stable entry keys (`meshlayer:<layer>/<x>_<z>`); they are a follow-up (§ 2a.13).
   DDGI voxelizes the chunk entities as meshes.
 - **Pick.** Chunk entities are `MeshRenderer`s with the layer's `MapLayer`, so `world_pick_layers` filters them with
@@ -398,7 +398,7 @@ bit-identical across arches without its enhanced-determinism mode, and is not lo
 `TerrainTileCollision` on, a chunk's piece exists while any collision tile under its rectangle is held. It is built in
 the same fixed step as the tile, counts toward `max_tiles_per_step`, sits on the terrain's static body (so rebases move
 it and hits report the terrain entity) and is covered by the `terrain_collision` gate. Without tiling, one trimesh per
-layer goes on the terrain's body. A hole that closes or a blocker that clears removes its pieces. DO27 leaves
+layer goes on the terrain's body. A hole that closes or a blocker that clears removes its pieces. A partner game leaves
 `collider` false: its sim calls `regia_world_geom`.
 
 *As built (ADR-8537):* `TerrainMeshLayers::collider_pieces` gives the canonical triangles per layer and chunk (never the
@@ -416,7 +416,7 @@ Every source cooks to canonical triangles first; render, cut, sections, zones, p
 (spec 121 § 9.1).
 
 - **Passages** (`Passages { path }`, new): a passage description (centrelines, widths, ceilings, openings,
-  junctions; `<map>.passages.ron`, imported from DO27's `do27-tunnels/1` by `regia terrain passages import`). Its
+  junctions; `<map>.passages.ron`, imported from a partner game's `partner-tunnels/1` by `regia terrain passages import`). Its
   pinned mesher (Stage A's `compat::layout`, spec 121 § 4) gives the canonical triangles; the render mesh shares its
   section planes and adds bounded detail (W-07).
 - **glTF** (`Gltf { path, node?, collision_node? }`): the render mesh, plus optional collision triangles from a node
@@ -424,7 +424,7 @@ Every source cooks to canonical triangles first; render, cut, sections, zones, p
   the counts.
 - **Collision triangles** (`Collision { path, detail: TunnelDetail }`): the `MeshTunnel::from_collision` path. The
   render mesh is the triangles plus detail displacement, with boundary-loop vertices left undisplaced so the zipper
-  meets them; displacement past the 0.05 m bound fails the cook (DO27's v0.5.0 default of 0.05 plus noise 0.12 does).
+  meets them; displacement past the 0.05 m bound fails the cook (a partner game's v0.5.0 default of 0.05 plus noise 0.12 does).
   The run-time builder (`mesh_layer::build_layer`, the pure CPU function the cook calls) lets a host hand triangles
   live; a run-time layer gets LOD 0 only.
 - **Volume** (`Volume { sdf, iso, cell_m }`): `mesh_chunk` meshes each chunk at cook. Triangles above the LOD-0 ground
@@ -542,7 +542,7 @@ cover still follows `enabled && hide_ground`. A toggle issues no load. On v0.7.x
   billboard, mesh particles, ribbons/trails, light-emitting particles with a budget).
   *Status (v7 asset, ADR-2800): every module above exists. v6 added scene wind (`wind_response`, `wind_drag`) and event spawns: child emitters fired by a particle's spawn, death or depth collision, through a bounded event buffer and a separate child ring (ADR-2642). v7 adds mesh-surface and skinned-mesh init shapes (area alias table at registration; skinned spawns sampled on the CPU from the current palette, capped per frame, reaching the GPU through the emit stage), the along-normal velocity, box and sphere kill volumes (inside or outside, one rule on the GPU and the CPU) and ribbons as a render mode (CPU-simulated strips through the trail pipelines). As built (v8 asset, ADR-7210): a `Mesh` particle with `render.mesh` draws the registered mesh asset (the mesh-shape registry), one indexed indirect draw per registered mesh over the mesh list; without it, the built-in cube. A missing or refused mesh draws nothing and is reported (`missing_mesh` / `bad_mesh`). *As built (ADR-7261):* a `lit` emitter's mesh asset is shaded by the frame's sun and ambient (face normals, front faces only; the built-in cube stays unlit), the pipeline warm compiles the mesh-asset pipeline with the other effect pipelines, and a compute pass buckets the mesh list by mesh so each mesh's draw covers only its own instances.* *As built (ADR-7285):* lit mesh assets shade with per-corner normals (the mesh asset's own, computed area-weighted vertex normals split at a 60° crease for positions-only meshes, or face normals for meshes registered faceted) on both faces (a back-face pass with the flipped normal before the front pass per mesh), and the built-in cube draws from bucket slot 0 (its own instances only) whenever a mesh is registered.*
 - Simulation in compute; indirect draws; bitonic sort for alpha-blended emitters (desktop), CPU-ordered
-  emitters on mobile; LOD and a global particle budget per profile ("smoke budget" in DO27).
+  emitters on mobile; LOD and a global particle budget per profile ("smoke budget" in a partner game).
   *As built (ADR-7210): a profile without the alpha sort ranks the allocated emitter slots back to front per view on
   the CPU each frame and an 8-bit GPU radix pass orders the alpha list by that rank; particles keep their
   gather order inside an emitter.*
@@ -570,7 +570,7 @@ cover still follows `enabled && hide_ground`. A toggle issues no load. On v0.7.x
   (`ProbeSettings::particle_capacity`) and keeps the GPU's event set on a whole-pool update window.
 
 ## 4. Desktop high-end renderer track
-Target: DO27's floor tier (1080p60 on RTX 3060 Ti) and mid tier (1440p90 on RTX 4070) with a look that
+Target: a partner game's floor tier (1080p60 on RTX 3060 Ti) and mid tier (1440p90 on RTX 4070) with a look that
 competes with current AAA engines. Not a clone of any engine's proprietary techniques; each item is
 built from public research and gets an ADR.
 
@@ -589,8 +589,8 @@ built from public research and gets an ADR.
 | Output | HDR output (HDR10/scRGB where the surface supports it), ultrawide/32:9 with horizontal-plus FOV, VRR, uncapped frame rate, frame cap | Desktop | M15a |
 | Cosmetic destruction | Pre-fractured meshes (cook-time Voronoi fracture) + rapier debris, triggered by sim events, despawned on budget | Desktop (reduced on mobile) | M14 |
 
-**Milestones (ADR-009).** M15a–c are what DO27's gating tiers need and run before Gate C; M15d holds
-the showcase extras and runs after DO27's launch (`05-milestones.md`, Phase G). M15a comes first
+**Milestones (ADR-009).** M15a–c are what a partner game's gating tiers need and run before Gate C; M15d holds
+the showcase extras and runs after a partner game's launch (`05-milestones.md`, Phase G). M15a comes first
 because the GPU-driven scene buffers and the temporal upscaler are what the later parts build on, and
 what the floor tier's frame rate depends on most.
 
@@ -601,16 +601,16 @@ every frame, or cascaded instead of paged sun shadows) rather than missing the m
 side-by-side review accepts the look.
 
 ## 6. Acceptance
-- **Terrain (M13):** sim/render height agreement test; 8 km² DO27 map at floor-tier budget (terrain
+- **Terrain (M13):** sim/render height agreement test; 8 km² partner map at floor-tier budget (terrain
   ≤ 2.5 ms GPU at 1080p); scatter determinism across two machines; tunnel entrance holes; water map.
 - **VFX (M14):** `samples/vfx_lab` with every module; 100k live particles ≤ 2 ms GPU desktop High; 10k on
-  Mobile High ≤ 2 ms; decal pool aging; DO27 event set (muzzle, tracer, impact, explosion, exhaust, dust,
+  Mobile High ≤ 2 ms; decal pool aging; a partner game event set (muzzle, tracer, impact, explosion, exhaust, dust,
   sparks, weather) authored as `.vfx.ron` by generators. *(Status, ADR-5629: the set is in code,
   `regia_vfx::showcase::showcase_effects`, and serializes through `VfxSystemDef::to_ron`; the `.vfx.ron` files from
-  DO27's generators are DO27-side work.)*
+  a partner game's generators are partner-side work.)*
 - **High-end renderer (M15a–d)** — common to every part: golden scenes per feature; GPU timings per pass
   recorded; each feature can be toggled live for A/B in the editor and via the agent protocol; and after
-  each part the DO27 benchmark replay (rendered by the `shell-ferrite` slice as it stands) still holds
+  each part the partner game benchmark replay (rendered by the `shell-ferrite` slice as it stands) still holds
   floor tier ≥ 60 fps locked (p99) and mid tier ≥ 90 fps on the High preset. A feature that breaks this
   ships disabled in that preset or is rescoped under § 5.
   - **M15a:** the GPU-driven path matches the CPU path on the M5 golden scenes (same SSIM threshold); a
@@ -620,7 +620,7 @@ side-by-side review accepts the look.
   - **M15b:** sun shadows stay stable under camera motion and time-of-day change (golden sequence); a
     tunnel interior lit only by local lights and probe GI shows no sky leak (golden); GI and SSR on/off
     goldens.
-  - **M15c:** atmosphere goldens at four times of day driven from DO27 map data; a fog volume with
+  - **M15c:** atmosphere goldens at four times of day driven from partner map data; a fog volume with
     shadowed light shafts; a cloud layer golden.
   - **M15d (after the alpha, as the `specs/27` § 4.2 programme; plus `specs/27` § 2 numbers against the reference path tracer and the § 3 plate verdict):** each feature's cost measured on the floor, mid and showcase tiers;
     showcase tier 4K60 measured (best effort); cluster geometry holds 60 fps on the floor tier in a scene
@@ -660,9 +660,9 @@ limit codes. PNG retains its predecode dimension checks. Native observer counter
 support cooperative cancellation with no partial source publication. Source
 schema, frozen cooked data, direct f32 token rounding and meter operations remain
 unchanged. See `book/agents/terrain-source.md` and `book/user-guide/terrain-sources.md`.
-## 7. Cooked photoreal terrain (DO27 CP_TERRAIN, ADR-8024)
+## 7. Cooked photoreal terrain (a partner game CP_TERRAIN, ADR-8024)
 
-A host whose package step already builds a terrain's final ground and photoreal material (DO27 builds both at
+A host whose package step already builds a terrain's final ground and photoreal material (partner builds both at
 package time: mirrored heights with fractional parts and shell sinks, holes, a macro bake with tint, cavity AO,
 normal and backdrop transforms) ships them cooked, and the player installs them without rebuilding a material or
 writing files. The cooked map carries, under stable ids derived from the map id:
@@ -707,3 +707,15 @@ matching atlas for projected and forward decals. The current renderer supports
 four custom 64×64 pages in addition to its four built-ins. See
 [the format contract](../formats/decal-ron.md) for limits and host integration,
 and [the agent guide](../../book/agents/custom-decal-textures.md) for verification.
+
+## 8. Named effect inputs
+
+A `.vfx.ron` v9 effect may declare named inputs on `system.parameters` and bind each one with `system.param_bindings`. The saved kinds are a float (optional hard range), a color and a curve. This section does not add kinds or bump the format.
+
+Each live copy resolves a name in three layers, highest first: a runtime write (dropped when the copy returns to the pool; not saved), a placed override saved on the level (`LevelEffectInputs`, scene format v16, ADR-15125), then the asset default. An override whose name or kind no longer matches is kept as an orphan, saved unchanged, and not applied. A float write clamps to the saved range. A non-finite write is refused and the previous value stays. A runtime float may blend in a straight line over a non-negative duration.
+
+Bindable float fields are `spawn.rate`, `spawn.count_scale`, `spawn.burst`, `init.size`, `init.lifetime`, `update.drag`, `update.gravity_y`, `render.alpha_scale` and `render.emissive`. A color binds `init.color`. A curve binds `update.size_over_life`. Spawn and init fields are sampled when a particle is born. Update and render fields are sampled on every step.
+
+A sequence channel named `vfx.param.<name>` or `param.<name>` writes the runtime layer. `logic::SetEffectInput` and `logic::ClearEffectInput` push an order that the client drain applies to the same layer. The editor lists the layers with `editor.vfx_inputs` and writes them with `editor.vfx_input_set` and `editor.vfx_input_clear`. Promoting, renaming, deleting or changing a default is one undo step on the shared stack. A placed write that changes the saved map is one undo step and marks the level dirty. A write that changes nothing is not a step. A runtime write is not an undo step and is not saved. One save of the level is the undo-clean point.
+
+The effect editor shows each input's resolved value, a placed override, and a preview strip that writes the runtime layer for the open preview. The placed number is locked while a runtime value is present. Placed edits share the editor undo stack and are written into the level. The preview strip is not saved. The preview keeps its GPU pipelines when only a driven number, color or curve changes.

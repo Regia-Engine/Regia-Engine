@@ -394,7 +394,7 @@ fn skinned_joints_write_motion_depth_velocity() {
     skinned_joints_write_motion(true);
 }
 
-// ---- DO27 joint counts and the joint buffer growing ----
+// ---- a partner game joint counts and the joint buffer growing ----
 
 /// `palettes.len()` instances of the limbs mesh at one spot (object keys 100..), one palette each.
 fn crowd_scene<'a>(rig: &'a Rig, palettes: &'a [Vec<JointMatrix>], depth_velocity: bool) -> FrameScene<'a> {
@@ -443,11 +443,11 @@ fn crowd_scene<'a>(rig: &'a Rig, palettes: &'a [Vec<JointMatrix>], depth_velocit
     }
 }
 
-/// DO27's skeletons: eight pilots plus first-person arms on 67 joints (animated every frame,
+/// A partner game's skeletons: eight pilots plus first-person arms on 67 joints (animated every frame,
 /// then a static pose), helmet-off pilots on 80, and the 256-joint per-skin cap. The crowds
 /// grow the velocity joint buffer past its 128 KiB floor (six 256-joint instances need 144 KiB):
 /// the buffer and the object bind group are rebuilt, and motion stays right after the growth.
-fn do27_joint_counts(depth_velocity: bool) {
+fn partner_joint_counts(depth_velocity: bool) {
     let device = device();
     let rig = Rig::new();
     let width = view_width_m();
@@ -508,19 +508,19 @@ fn do27_joint_counts(depth_velocity: bool) {
 }
 
 #[test]
-fn do27_joint_counts_per_mesh_velocity() {
+fn partner_joint_counts_per_mesh_velocity() {
     let _gpu = SERIAL_GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    do27_joint_counts(false);
+    partner_joint_counts(false);
 }
 
 #[test]
-fn do27_joint_counts_depth_velocity() {
+fn partner_joint_counts_depth_velocity() {
     let _gpu = SERIAL_GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    do27_joint_counts(true);
+    partner_joint_counts(true);
 }
 
 // ---- TSR: a moving striped card, skinned vs rigid ----

@@ -200,12 +200,13 @@ impl ViewportInstance {
         }
     }
 
-    /// The camera of pane `index` (0–3): [`Self::camera`] for the perspective pane, the
-    /// layout's own camera for orthographic ones.
+    /// The camera of pane `index` (0–3): [`Self::camera`] for pane 0 when perspective, the
+    /// pane's own camera otherwise.
     #[must_use]
     pub fn pane_camera(&self, index: usize) -> (ViewKind, EditorCamera) {
-        let pane = &self.layout.panes[index.min(3)];
-        if pane.kind == ViewKind::Perspective {
+        let index = index.min(3);
+        let pane = &self.layout.panes[index];
+        if index == 0 && pane.kind == ViewKind::Perspective {
             (pane.kind, self.camera.clone())
         } else {
             (pane.kind, pane.camera.clone())
@@ -214,8 +215,10 @@ impl ViewportInstance {
 
     /// Stores a camera back into pane `index` (see [`Self::pane_camera`]).
     pub fn set_pane_camera(&mut self, index: usize, camera: EditorCamera) {
-        let pane = &mut self.layout.panes[index.min(3)];
-        if pane.kind == ViewKind::Perspective {
+        let index = index.min(3);
+        let pane = &mut self.layout.panes[index];
+        if index == 0 && pane.kind == ViewKind::Perspective {
+            pane.camera = camera.clone();
             self.camera = camera;
         } else {
             pane.camera = camera;

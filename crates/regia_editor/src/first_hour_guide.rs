@@ -662,6 +662,7 @@ fn fallback_menu_for_panel(panel: &str) -> Option<&'static str> {
         "shell.file" => Some("File"),
         "shell.create" => Some("Create"),
         "shell.edit" => Some("Edit"),
+        "shell.object" => Some("Object"),
         "shell.view" => Some("View"),
         "shell.tools" => Some("Tools"),
         "shell.prefab_menu" => Some("Prefab"),

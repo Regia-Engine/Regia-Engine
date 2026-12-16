@@ -14,7 +14,7 @@
 //!   linear, rotation slerp), through the animation tools' key writer
 //!   (`regia_animation::anim_tools::key_joint`). One clip-swap undo entry
 //!   ([`ClipKeyEdit`]) per call. Chosen joints: the named controls, else the tool selection
-//!   (`AnimViewportTools::selection`), else every joint.
+//!   (`AnimViewportTools::selection`), else the highlighted Clip preview joint, else every joint.
 //! - **Mirror** maps each target joint to its partner by the mirror setup's name tokens
 //!   (`regia_animation::rig_graph::mirror_name`) and reflects the partner's local transform
 //!   through the setup's plane (`MirrorAxis::reflect_translation` / `reflect_rotation`, scale
@@ -43,6 +43,8 @@ use super::AnimEditor;
 use super::viewport_tools::{AnimViewportTools, ClipKeyEdit, control_joints, rig_clip};
 use crate::command::{EditorCommand, UndoStack};
 use crate::rig_graph_panel::{RigGraphEditor, RigPanelError};
+
+pub(super) mod panel;
 
 /// The `data.reason` codes the pose library adds (besides the animation tools' codes and the Rig
 /// Graph codes `rig_not_open`, `unknown_preset`, `duplicate_pose` and `bad_mirror`).
@@ -117,8 +119,8 @@ pub struct PoseLibrary {
 pub struct PoseWrite {
     /// 0 = what the clip already plays, 1 = the source pose; in 0..=1.
     pub blend: f32,
-    /// Control names (Rig Graph controls or preview-rig joints); `None`: the tool selection, else
-    /// every joint.
+    /// Control names (Rig Graph controls or preview-rig joints). With `None`, uses the tool
+    /// selection, then the highlighted Clip preview joint, then all joints.
     pub controls: Option<Vec<String>>,
     /// Mirror the source through this setup (each joint takes its partner's reflected transform).
     pub mirror: Option<MirrorSetup>,
@@ -178,32 +180,37 @@ fn sample_joints(
     PosePreset::capture("", PresetSource::Bind, skeleton, &pose).joints
 }
 
-/// The chosen joints, in joint order: the named controls, else the tool selection, else all.
+/// The chosen joints in skeleton order.
 fn chosen_joints(
     world: &World,
     skeleton: &Skeleton,
     controls: Option<&[String]>,
 ) -> Result<Vec<u32>, PoseLibraryError> {
-    let names: Vec<String> = match controls {
-        Some(names) => {
-            if names.is_empty() {
-                return Err(err(
-                    "bad_setting",
-                    "`controls` is empty: name at least one control, or leave it out",
-                ));
-            }
-            names.to_vec()
+    let names = match controls {
+        Some([]) => {
+            return Err(err(
+                "bad_setting",
+                "`controls` is empty: name at least one control, or leave it out",
+            ));
         }
+        Some(names) => names,
         None => world
             .get_resource::<AnimViewportTools>()
-            .map(|t| t.selection.clone())
+            .map(|t| t.selection.as_slice())
             .unwrap_or_default(),
     };
     if names.is_empty() {
+        if let Some(joint) = world
+            .get_resource::<AnimEditor>()
+            .and_then(|e| e.ui.selected_joint)
+            .filter(|&joint| (joint as usize) < skeleton.len())
+        {
+            return Ok(vec![joint]);
+        }
         return Ok((0..skeleton.len() as u32).collect());
     }
     let mut out: Vec<u32> = Vec::new();
-    for name in &names {
+    for name in names {
         for j in control_joints(world, skeleton, name)? {
             if !out.contains(&j) {
                 out.push(j);
@@ -344,7 +351,12 @@ pub fn copy_pose(
         joints: sample_joints(&skeleton, &found, time),
     };
     let mut library = world.get_resource_or_insert_with(PoseLibrary::default);
-    library.toast = format!("copied the pose of {} at {time} s", copied.clip);
+    library.toast = tr!(
+        "ed-anim-pose-copied",
+        "Copied pose from { $clip } at { $time } s",
+        clip = copied.clip,
+        time = format_args!("{time:.3}")
+    );
     library.clipboard = Some(copied.clone());
     Ok(copied)
 }
@@ -362,7 +374,7 @@ pub fn paste_pose(world: &mut World, write: &PoseWrite) -> Result<PoseWriteRepor
         .map(|c| c.joints.clone())
         .ok_or_else(|| err("empty_clipboard", "nothing copied: copy a pose first"))?;
     let report = write_pose(world, &source, write, "paste pose")?;
-    toast(world, &report, "pasted the pose");
+    toast(world, &report, tr!("ed-anim-pose-pasted", "Pasted pose"));
     Ok(report)
 }
 
@@ -405,7 +417,11 @@ pub fn save_pose(
         &pose,
     );
     crate::rig_graph_panel::add_preset(world, preset.clone())?;
-    world.get_resource_or_insert_with(PoseLibrary::default).toast = format!("saved pose {:?}", preset.name);
+    world.get_resource_or_insert_with(PoseLibrary::default).toast = tr!(
+        "ed-anim-pose-saved",
+        "Saved pose { $name } in the Rig Graph",
+        name = preset.name
+    );
     Ok(preset)
 }
 
@@ -423,8 +439,7 @@ pub fn apply_pose(
     write: &PoseWrite,
 ) -> Result<PoseWriteReport, PoseLibraryError> {
     let _span = tracing::info_span!(target: "regia_editor", "anim_pose_apply").entered();
-    let name = name.trim();
-    let source = {
+    let preset = {
         let doc = world
             .get_resource::<RigGraphEditor>()
             .and_then(|e| e.doc.as_ref())
@@ -437,11 +452,24 @@ pub fn apply_pose(
         doc.poses
             .iter()
             .find(|p| p.name == name)
-            .map(|p| p.joints.clone())
+            .or_else(|| {
+                let trimmed = name.trim();
+                if trimmed == name {
+                    None
+                } else {
+                    doc.poses.iter().find(|p| p.name == trimmed)
+                }
+            })
             .ok_or_else(|| err("unknown_preset", format!("no saved pose named {name:?}")))?
     };
+    let name = preset.name.clone();
+    let source = preset.joints.clone();
     let report = write_pose(world, &source, write, &format!("apply pose {name}"))?;
-    toast(world, &report, &format!("applied pose {name:?}"));
+    toast(
+        world,
+        &report,
+        tr!("ed-anim-pose-applied", "Applied pose { $name }", name = name),
+    );
     Ok(report)
 }
 
@@ -472,7 +500,7 @@ pub fn mirror_pose(world: &mut World, write: &PoseWrite) -> Result<PoseWriteRepo
         ..write.clone()
     };
     let report = write_pose(world, &source, &write, "mirror pose")?;
-    toast(world, &report, "mirrored the pose");
+    toast(world, &report, tr!("ed-anim-pose-mirrored", "Mirrored pose"));
     Ok(report)
 }
 
@@ -504,13 +532,25 @@ pub fn list_poses(world: &World) -> Vec<PosePreset> {
         .unwrap_or_default()
 }
 
-fn toast(world: &mut World, report: &PoseWriteReport, what: &str) {
-    world.get_resource_or_insert_with(PoseLibrary::default).toast = format!(
-        "{what}: {} joints keyed on {} at {} s",
-        report.keys.len(),
-        report.clip,
-        report.time
+fn toast(world: &mut World, report: &PoseWriteReport, action: String) {
+    let summary = tr!(
+        "ed-anim-pose-write-summary",
+        "{ $action } · { $count ->\n    [one] { $count } joint\n   *[other] { $count } joints\n} keyed in { $clip } at { $time } s",
+        action = action,
+        count = report.keys.len(),
+        clip = report.clip,
+        time = format_args!("{:.3}", report.time)
     );
+    world.get_resource_or_insert_with(PoseLibrary::default).toast = if report.unmatched.is_empty() {
+        summary
+    } else {
+        tr!(
+            "ed-anim-pose-unmatched-summary",
+            "{ $summary } · { $count ->\n    [one] { $count } joint\n   *[other] { $count } joints\n} without a match",
+            summary = summary,
+            count = report.unmatched.len()
+        )
+    };
 }
 
 // ---- agent methods --------------------------------------------------------------------------
@@ -538,7 +578,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             description: "Pose library on the preview rig's clips (ADR-13590): copy the pose at a time to the \
                           clipboard, paste it on another time or character (joints matched by name), save it as a \
                           named pose of the open Rig Graph document, apply a saved pose, or mirror left and right. \
-                          A write keys the chosen joints (controls, else the tool selection, else all) blended by \
+                          A write keys the chosen joints (controls, else the tool selection, else the highlighted \
+                          Clip preview joint, else all) blended by \
                           `blend` with what the clip plays there; one undo entry.",
             params: &const {
                 [
@@ -559,7 +600,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         "controls",
                         "array",
                         false,
-                        "Control names (Rig Graph controls or preview-rig joints) to write; default the tool selection, else every joint.",
+                        "Control names to write. Defaults to the tool selection, then the highlighted Clip preview joint, then all joints.",
                     ),
                     p(
                         "mirror",
@@ -865,6 +906,23 @@ mod tests {
     use regia_animation::rig_graph::RigGraphDocument;
     use regia_core::math::{Quat, Vec3};
 
+    #[test]
+    fn ani_04_schema_names_the_highlighted_joint_fallback() {
+        let methods = methods();
+        let schema = &methods[0].0;
+        let controls = schema
+            .params
+            .iter()
+            .find(|param| param.name == "controls")
+            .map(|param| param.description);
+        for text in [Some(schema.description), controls] {
+            assert!(
+                text.is_some_and(|text| text.contains("highlighted Clip preview joint")),
+                "{text:?}"
+            );
+        }
+    }
+
     fn world_with_demo() -> World {
         let mut world = World::new();
         world.insert_resource(AnimEditor {
@@ -927,6 +985,214 @@ mod tests {
 
     fn undo_len(world: &World) -> usize {
         world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth)
+    }
+
+    const CLIP_PANEL_SIZE: [f32; 2] = [1200.0, 1000.0];
+
+    fn clip_panel_key(ctx: &egui::Context, world: &mut World, key: egui::Key) {
+        use crate::canvas_keys::test_input::{frame, key as press};
+        frame(
+            ctx,
+            CLIP_PANEL_SIZE,
+            vec![press(key, egui::Modifiers::NONE)],
+            |ui| {
+                super::super::clip_panel::anim_clip_panel(ui, world, None);
+            },
+        );
+    }
+
+    fn focus_pose_widget(ctx: &egui::Context, world: &mut World, label: &str) {
+        use crate::canvas_keys::test_input::{focused_name, frame, tab_to};
+        let mut draw = |ui: &mut egui::Ui| super::super::clip_panel::anim_clip_panel(ui, world, None);
+        let update = frame(ctx, CLIP_PANEL_SIZE, vec![], &mut draw);
+        if focused_name(&update).as_deref() != Some(label) {
+            tab_to(ctx, CLIP_PANEL_SIZE, label, false, 100, draw);
+        }
+    }
+
+    #[test]
+    fn ani_04_clip_panel_copies_and_pastes_with_keyboard_and_undo() {
+        use crate::canvas_keys::test_input::{frame, labels_of};
+        let mut world = world_with_demo();
+        let ctx = egui::Context::default();
+        let source_time = 0.25;
+        let target_time = 0.75;
+        let source = sampled(&world, "Walk", source_time);
+        let before = sampled(&world, "Walk", target_time);
+        {
+            let mut editor = world.resource_mut::<AnimEditor>();
+            editor.ui.clip = Some("Walk".into());
+            editor.ui.scrub = source_time;
+            editor.ui.selected_joint = Some(0);
+        }
+        focus_pose_widget(&ctx, &mut world, "Copy pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        assert_eq!(undo_len(&world), 0);
+        let library = world.resource::<PoseLibrary>();
+        assert_eq!(library.clipboard.as_ref().expect("copied pose").time, source_time);
+        assert!(library.toast.starts_with("Copied pose"));
+
+        world.resource_mut::<AnimEditor>().ui.scrub = target_time;
+        focus_pose_widget(&ctx, &mut world, "Paste pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        assert_eq!(undo_len(&world), 1);
+        let after = sampled(&world, "Walk", target_time);
+        assert!(same(&after["root"], &source["root"]));
+        assert!(
+            after
+                .iter()
+                .all(|(name, joint)| name == "root" || same(joint, &before[name]))
+        );
+        let update = frame(&ctx, CLIP_PANEL_SIZE, vec![], |ui| {
+            super::super::clip_panel::anim_clip_panel(ui, &mut world, None);
+        });
+        assert!(
+            labels_of(&update, egui::accesskit::Role::Status)
+                .iter()
+                .any(|label| label.starts_with("Pasted pose"))
+        );
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(sampled(&world, "Walk", target_time), before);
+    }
+
+    #[test]
+    fn ani_04_clip_panel_saves_blends_and_mirrors_with_keyboard() {
+        use crate::canvas_keys::test_input::{frame, text};
+        let mut world = world_with_demo();
+        open_doc(&mut world, Some(lr()));
+        let ctx = egui::Context::default();
+        let time = 0.25;
+        let pose = sampled(&world, "Wave", time);
+        let before = sampled(&world, "Idle", time);
+        {
+            let mut editor = world.resource_mut::<AnimEditor>();
+            editor.ui.clip = Some("Wave".into());
+            editor.ui.scrub = time;
+            editor.ui.selected_joint = Some(6);
+        }
+        focus_pose_widget(&ctx, &mut world, "Pose name");
+        frame(&ctx, CLIP_PANEL_SIZE, vec![text("Raised arm")], |ui| {
+            super::super::clip_panel::anim_clip_panel(ui, &mut world, None);
+        });
+        focus_pose_widget(&ctx, &mut world, "Save pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        assert_eq!(undo_len(&world), 1);
+        assert_eq!(list_poses(&world)[0].name, "Raised arm");
+
+        focus_pose_widget(&ctx, &mut world, "Mirror pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        let expected = MirrorAxis::X.reflect_rotation(pose["upperarm_r"].rotation);
+        assert!(near_q(
+            sampled(&world, "Wave", time)["upperarm_l"].rotation,
+            expected
+        ));
+        assert_eq!(undo_len(&world), 2);
+
+        focus_pose_widget(&ctx, &mut world, "Blend amount");
+        clip_panel_key(&ctx, &mut world, egui::Key::ArrowLeft);
+        world.resource_mut::<AnimEditor>().ui.selected_joint = Some(9);
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Idle".into());
+        focus_pose_widget(&ctx, &mut world, "Raised arm");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        focus_pose_widget(&ctx, &mut world, "Apply pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        assert_eq!(undo_len(&world), 3);
+        let rotation = sampled(&world, "Idle", time)["upperarm_r"].rotation;
+        assert!(!near_q(rotation, before["upperarm_r"].rotation));
+        assert!(!near_q(rotation, pose["upperarm_r"].rotation));
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(sampled(&world, "Idle", time), before);
+
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Wave".into());
+        focus_pose_widget(&ctx, &mut world, "Copy pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        focus_pose_widget(&ctx, &mut world, "Blend amount");
+        clip_panel_key(&ctx, &mut world, egui::Key::ArrowRight);
+        focus_pose_widget(&ctx, &mut world, "Mirror pasted pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Space);
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Idle".into());
+        world.resource_mut::<AnimEditor>().ui.selected_joint = Some(6);
+        focus_pose_widget(&ctx, &mut world, "Paste pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        assert_eq!(undo_len(&world), 3);
+        assert!(near_q(
+            sampled(&world, "Idle", time)["upperarm_l"].rotation,
+            expected
+        ));
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(sampled(&world, "Idle", time), before);
+
+        assert!(crate::command::undo_world(&mut world));
+        assert!(same(
+            &sampled(&world, "Wave", time)["upperarm_l"],
+            &pose["upperarm_l"]
+        ));
+        assert!(crate::command::undo_world(&mut world));
+        assert!(list_poses(&world).is_empty());
+    }
+
+    #[test]
+    fn ani_04_clip_panel_reaches_virtualized_poses() {
+        use crate::canvas_keys::test_input::{focused_name, frame};
+        let mut world = world_with_demo();
+        open_doc(&mut world, None);
+        let rig = PreviewRig::demo();
+        let preset = PosePreset::capture(
+            "Pose",
+            PresetSource::Bind,
+            &rig.skeleton,
+            &rig.skeleton.bind_pose_pose(),
+        );
+        world
+            .resource_mut::<RigGraphEditor>()
+            .doc
+            .as_mut()
+            .expect("open rig graph")
+            .poses = (0..12)
+            .map(|i| PosePreset {
+                name: if i == 11 {
+                    " Pose 11 ".into()
+                } else {
+                    format!("Pose {i:02}")
+                },
+                ..preset.clone()
+            })
+            .collect();
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Wave".into());
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+        let first = frame(&ctx, CLIP_PANEL_SIZE, vec![], |ui| {
+            super::super::clip_panel::anim_clip_panel(ui, &mut world, None);
+        });
+        assert!(
+            first
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Pose 00"))
+        );
+        assert!(
+            !first
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label().map(str::trim) == Some("Pose 11"))
+        );
+
+        focus_pose_widget(&ctx, &mut world, "Pose 00");
+        for _ in 1..12 {
+            clip_panel_key(&ctx, &mut world, egui::Key::ArrowDown);
+            frame(&ctx, CLIP_PANEL_SIZE, vec![], |ui| {
+                super::super::clip_panel::anim_clip_panel(ui, &mut world, None);
+            });
+        }
+        let done = frame(&ctx, CLIP_PANEL_SIZE, vec![], |ui| {
+            super::super::clip_panel::anim_clip_panel(ui, &mut world, None);
+        });
+        assert_eq!(focused_name(&done).as_deref().map(str::trim), Some("Pose 11"));
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        focus_pose_widget(&ctx, &mut world, "Apply pose");
+        clip_panel_key(&ctx, &mut world, egui::Key::Enter);
+        assert_eq!(undo_len(&world), 1);
+        assert!(world.resource::<PoseLibrary>().toast.contains("Pose 11"));
     }
 
     #[test]

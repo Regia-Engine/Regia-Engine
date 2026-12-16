@@ -1,0 +1,8 @@
+LevelDirFile(
+    format_version: 2,
+    scene_format_version: 16,
+    resources: {
+        "regia_scene::level::LevelSettings": (gravity: (0.0, -9.81, 0.0)),
+    },
+    entity_naming: Readable,
+)

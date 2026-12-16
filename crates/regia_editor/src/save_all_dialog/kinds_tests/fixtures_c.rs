@@ -241,6 +241,32 @@ fn utility_ai(app: &mut regia_app::App, root: &Path) -> PathBuf {
     file
 }
 
+/// A `.model.ron` box open in the UV editor with its vertices nudged.
+fn model(app: &mut regia_app::App, root: &Path) -> PathBuf {
+    use crate::modeling::{ModelTool, ModelingDocument, Nudge};
+    use regia_asset_pipeline::modeling_document::PrimitiveShape;
+    let rel = "assets/fixture.model.ron";
+    let file = root.join(rel);
+    let world = app.world_mut();
+    let seed = ModelingDocument::seed(PrimitiveShape::Box, [1.0, 1.0, 1.0]).expect("box");
+    crate::modeling::open_document(world, seed);
+    crate::uv_editor::save_model_ron(world, rel, &file).expect("first save");
+    crate::uv_editor::open_model_document(world, rel, &file).expect("opens");
+    crate::modeling::set_active(world, true);
+    crate::modeling::select_all(world).expect("selection");
+    crate::modeling::set_tool(world, ModelTool::Move);
+    crate::modeling::nudge(world, Nudge::Right).expect("edit");
+    assert!(
+        world.resource::<ModelingDocument>().dirty(),
+        "model: the edit makes the doc dirty"
+    );
+    // The edit lands on the shared undo stack; the level is not what this fixture tests.
+    if let Some(mut stack) = world.get_resource_mut::<crate::command::UndoStack>() {
+        stack.mark_saved();
+    }
+    file
+}
+
 /// The fixtures of this file.
 pub(super) fn fixtures() -> Vec<(&'static str, Fixture)> {
     vec![
@@ -258,6 +284,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Fixture)> {
         ("bike", bike as Fixture),
         ("hoverhull", hoverhull as Fixture),
         ("utility_ai", utility_ai as Fixture),
+        ("model", model as Fixture),
     ]
 }
 

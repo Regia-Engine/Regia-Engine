@@ -275,7 +275,7 @@ allocations, caps, refusals by reason and the bytes of each allocation; with a r
 
 ### What a relay costs to run
 
-Each relayed byte is received once and sent once. A 32-player match at Direct Order 27's state-sync budget
+Each relayed byte is received once and sent once. A 32-player match at a partner game's state-sync budget
 (about 230 kbit/s down and 40 kbit/s up per player) moves about 7.4 Mbit/s from the server to the players
 and 1.3 Mbit/s from the players to the server through the relay: about 8.6 Mbit/s in and 8.6 Mbit/s out,
 or about 3.9 GB in and 3.9 GB out per match hour. A small virtual server with a 1 Gbit/s port and a

@@ -543,8 +543,8 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 Some(Err(err)) => {
                     ui.colored_label(ui.visuals().error_fg_color, err.to_string())
                         .on_hover_text(tr!(
-                            "ed-rename-many-agent-error",
-                            "Agent: error code { $code }",
+                            "ed-rename-many-agent-error-code",
+                            "Agent error code: { $code }",
                             code = err.code()
                         ));
                 }

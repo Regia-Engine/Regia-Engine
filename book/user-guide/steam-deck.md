@@ -266,7 +266,7 @@ leaves the old lines mixed with the new. The whole pass takes about 60 minutes. 
 | `showcase [CAP...]` | One showcase run. For each cap (default 30 40 60), `loop.set { max_fps }`, a 20 s warm-up, then 300 s measured. It records a telemetry summary every 10 s and the sensors every 5 s: temperatures, APU slow and fast PPT, GPU clock and busy, VRAM and GTT, battery, fan, process and system CPU, RSS. Each cap ends with a window screenshot. At the end come `seeing.memory_report`, the session summary and the log. | `showcase/cap<N>_*.{jsonl,txt,png}` |
 | `knobs` | One showcase run at a 45 fps cap (`KNOB_CAP`). It measures 60 s each (`KNOB_SECS`) of the Deck preset, render scale 0.588 and 0.5 (`render.set_upscaler { quality }`), and the DesktopLow and MobileHigh presets. Shows which setting fits the frame into the cap. | `knobs/<setting>_*` |
 | `deckcheck` | `vfx_lab --deck-check --fullscreen` for 5 minutes at the default cap, then 1 minute each at 30, 45 and 60 fps and uncapped. | `deck-check/` |
-| `memory` | The showcase at a 45 fps cap for 60 s, with `SteamDeck=1` (as Steam launches a game) and without: `render.get_profile`, `render.memory_pressure`, `render.memory_budget {"tier":"deck"}` (the `Deck` preset is DO27's MEDIUM tier), `seeing.memory_report`, and the kernel's VRAM and GTT use. | `memory-steam/`, `memory-desktop/` |
+| `memory` | The showcase at a 45 fps cap for 60 s, with `SteamDeck=1` (as Steam launches a game) and without: `render.get_profile`, `render.memory_pressure`, `render.memory_budget {"tier":"deck"}` (the `Deck` preset is a partner game's MEDIUM tier), `seeing.memory_report`, and the kernel's VRAM and GTT use. | `memory-steam/`, `memory-desktop/` |
 | `streambench` | stream_world's teleport bench (`bin/stream_world_acceptance`) at 1280×800 with the Deck's streaming budgets, the VRAM bound and residency wait off and on, `RUNS` (2) times each. Each JSON line carries the fill numbers and the VRAM numbers a bound is chosen from. | `streambench/` |
 | `arena` | The arena sample fullscreen for 3600 frames (`ARENA_FRAMES`) with the sensors, then its headless budget probe (8 bots, 200 crates, about 20,000 particles). | `arena/` |
 | `renderout` | A headless showcase and two `render.out_start` jobs: 60 PNG frames at 1280×800, then 60 at 1920×1080 with 2× supersampling, polled with `render.out_progress` until done. | `renderout/` |
@@ -311,7 +311,7 @@ The numbers are in `docs/evidence/deck/2026-11-05/summary.md` and ADR-2952. In s
 - The showcase with the `Deck` preset holds 30, 40, 45, 60 and 90 fps, with p99 33.6, 25.2, 22.6, 16.9 and 12.4 ms and no
   hitches, the same as v0.2.5 with its Wayland fix. RSS is 300 to 325 MB, about 60 MB more than v0.2.5, and flat within
   each run.
-- The `deck` memory tier (DO27 MEDIUM: 5 GiB RAM, 3 GiB VRAM) has room to spare. The showcase uses 330 MB and 238 MB, and the
+- The `deck` memory tier (a partner game MEDIUM: 5 GiB RAM, 3 GiB VRAM) has room to spare. The showcase uses 330 MB and 238 MB, and the
   Deck's Vulkan device-local heap is 6 GiB.
 - stream_world fills a 2 km teleport in 1.57 s with no holes, with the VRAM bound and residency wait off or on. Its cells
   carry no VRAM estimate, so the bound's default still waits for a world with cooked textures (ADR-2952 item 3).

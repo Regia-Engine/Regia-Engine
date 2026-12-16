@@ -10,6 +10,7 @@ cargo xtask det-golden gate                                  # the merge gate's 
 cargo xtask det-golden run --legs host,qemu,mac,windows,deck --adb <serial>
 cargo xtask det-golden stage --legs android --out <dir>      # build only; run the leg's script elsewhere
 cargo xtask det-golden verify <dir> --require host,qemu      # compare <dir>/logs/<leg>.log
+cargo xtask det-golden verify <dir> --require mac --single-target   # compare one target leg against committed goldens
 ```
 
 ## Legs
@@ -89,8 +90,9 @@ regia-det-probe {"target":"aarch64-macos","glam_simd":true,"samples":4096,"vec3a
 | `leg_error` | the leg script printed `regia-det-leg-error <code>: ...`: `qemu_missing`, `adb_serial_missing`, `adb_device_missing`, `ssh_failed`, `rig_busy` |
 | `tests_failed` | a test in the binary failed or the binary exited non-zero |
 | `scenario_missing` | an engine scenario has no line on a leg |
-| `scenario_failed` | a clean scenario's status is not `ok` or `unrecorded_target`; the detail names the first diverging tick |
-| `clean_differs` | a clean scenario (an engine one, or a registered one wherever it is reported) hashes differently on two legs; the detail groups the legs by hash |
+| `golden_missing` | `--single-target` mode has no committed reference hash for a required scenario (ADR-15920) |
+| `scenario_failed` | a clean scenario's status is not `ok` or `unrecorded_target`, or it failed reference agreement; the detail names the first diverging tick |
+| `clean_differs` | a clean scenario (an engine one, or a registered one wherever it is reported) hashes differently across legs or differs from the committed reference hash in `--single-target` mode |
 | `plant_not_caught` | an aarch64 leg reports the planted scenario as equal |
 | `plant_moved_on_x86_64` | an x86-64 leg moved the planted scenario off the reference bits |
 | `leg_owed` | not a failure: with `--qemu-when-present` and no `qemu-aarch64`, the qemu leg did not run; `summary.json` lists it under `owed` and `status` is `OWED` (ADR-8838) |

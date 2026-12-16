@@ -272,6 +272,8 @@ fn weight_curve_zero_fades_foot_placement_out() {
     off.curves.push(NamedCurve {
         name: "FootPlacementWeight".into(),
         curve: TrackCurve::Static(0.0),
+        pre: Default::default(),
+        post: Default::default(),
     });
     let mut library = ClipLibrary::new();
     library.insert(off);

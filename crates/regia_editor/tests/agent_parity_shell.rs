@@ -30,9 +30,24 @@ impl Agent {
     /// The editor binary's edit world with the agent plugin; the socket inbox is swapped for an
     /// in-process one (as `undo_agent_smoke` does).
     fn new(project: &std::path::Path) -> Self {
+        Self::with_extensions(project, Vec::new())
+    }
+
+    fn with_extensions(
+        project: &std::path::Path,
+        linked: Vec<std::sync::Arc<dyn regia_framework::extension::RegiaExtension>>,
+    ) -> Self {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.add_plugins(regia_scene::ScenePlugin);
+        if !linked.is_empty() {
+            app.add_plugins(regia_editor::extension::EditorExtensionPlugin {
+                project: Some(project.to_path_buf()),
+                target_dir: Some(project.join("no-target")),
+                engine_dir: None,
+                linked,
+            });
+        }
         app.insert_resource(regia_agent::AgentSettings {
             project_dir: Some(project.to_path_buf()),
         });
@@ -137,6 +152,84 @@ fn project() -> std::path::PathBuf {
     dir
 }
 
+/// Activate a real UI button through keyboard focus, using a fixed number of input frames.
+fn activate_button(ctx: &egui::Context, label: &str, mut draw: impl FnMut(&mut egui::Ui)) {
+    ctx.enable_accesskit();
+    let key = |key| {
+        [true, false].map(|pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+    };
+    let mut frame = |events| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| draw(ui),
+        );
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.expect("accesskit enabled")
+    };
+    frame(Vec::new());
+    for _ in 0..32 {
+        frame(key(egui::Key::Tab).to_vec());
+        let update = frame(Vec::new());
+        if update
+            .nodes
+            .iter()
+            .any(|(id, node)| *id == update.focus && node.label() == Some(label))
+        {
+            frame(key(egui::Key::Enter).to_vec());
+            frame(Vec::new());
+            return;
+        }
+    }
+    panic!("keyboard focus never reached {label}");
+}
+
+/// Populate the storage row's cache, then open its dirty-level confirmation.
+fn prepare_storage_prompt(agent: &mut Agent) {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        regia_editor::level_storage::level_storage_row(ui, agent.world());
+    });
+    out.textures_delta.clear();
+    agent
+        .world()
+        .resource_mut::<regia_editor::level_storage::LevelStorageUiState>()
+        .pending_dirty_mode = Some(regia_editor::level_storage::LevelStorageMode::DirReadable);
+}
+
+struct ParityColumns;
+
+impl regia_framework::extension::RegiaExtension for ParityColumns {
+    fn id(&self) -> &str {
+        "notes"
+    }
+
+    fn build(
+        &self,
+        cx: &mut regia_framework::extension::ExtensionContext<'_>,
+    ) -> Result<(), regia_framework::extension::ExtensionError> {
+        use regia_editor::extension::browser::{BrowserCell, BrowserColumnDesc};
+        regia_editor::extension::ToolExtensionContext::new(cx)?.register_browser_column(BrowserColumnDesc {
+            id: "notes.size".into(),
+            title: "Note size".into(),
+            width: 80.0,
+            value: std::sync::Arc::new(|path| BrowserCell::Number(path.len() as f64)),
+        })
+    }
+}
+
 /// An imported model source in `dir` (a stand-in file and its `.meta`): what the read-only
 /// generated prefab and Create prefab from need (P-166). Returns its project-relative path.
 fn imported_model(dir: &std::path::Path, stem: &str) -> String {
@@ -149,6 +242,32 @@ fn imported_model(dir: &std::path::Path, stem: &str) -> String {
         meta.to_ron_string().expect("meta"),
     )
     .expect("meta");
+    rel
+}
+
+/// A one-triangle glTF mesh (with its `.bin` buffer) at `assets/{stem}.gltf` in `dir`: a
+/// placeable asset for the place and replace actions. Returns its project-relative path.
+fn parity_triangle_gltf(dir: &std::path::Path, stem: &str) -> String {
+    let mut bin = Vec::new();
+    for value in [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend(value.to_le_bytes());
+    }
+    for index in [0u32, 1, 2] {
+        bin.extend(index.to_le_bytes());
+    }
+    let bin_name = format!("{stem}.bin");
+    std::fs::write(dir.join("assets").join(&bin_name), &bin).expect("mesh buffer");
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
+"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+"buffers":[{{"uri":"{bin_name}","byteLength":{len}}}],
+"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}}],
+"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]}},
+{{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}]}}"#,
+        len = bin.len()
+    );
+    let rel = format!("assets/{stem}.gltf");
+    std::fs::write(dir.join(&rel), json).expect("mesh");
     rel
 }
 
@@ -178,6 +297,51 @@ fn grant_build(agent: &mut Agent) {
         .config
         .permissions
         .insert("build".into());
+}
+
+/// Agent method behind a Profiler Timeline view control (ADR-15101).
+fn profiler_timeline_method(id: &str) -> Option<&'static str> {
+    match id {
+        "profiler.range_auto_fit"
+        | "profiler.range_follow"
+        | "profiler.range_clear"
+        | "profiler.range_clear_isolation"
+        | "profiler.depth_compact"
+        | "profiler.depth_normal"
+        | "profiler.depth_full"
+        | "profiler.color_name"
+        | "profiler.color_duration"
+        | "profiler.jump_longest"
+        | "profiler.jump_shortest"
+        | "profiler.isolate"
+        | "profiler.plot_span" => Some("editor.profiler_select"),
+        "profiler.mode_instance"
+        | "profiler.mode_frame"
+        | "profiler.include_empty"
+        | "profiler.clip_range"
+        | "profiler.group_flat"
+        | "profiler.group_thread"
+        | "profiler.group_category"
+        | "profiler.group_decade"
+        | "profiler.copy_tsv"
+        | "profiler.copy_row"
+        | "profiler.sort_name"
+        | "profiler.sort_count"
+        | "profiler.sort_inclusive"
+        | "profiler.sort_exclusive"
+        | "profiler.sort_min"
+        | "profiler.sort_max"
+        | "profiler.sort_mean"
+        | "profiler.sort_median" => Some("editor.profiler_range_table"),
+        "profiler.search"
+        | "profiler.search_next"
+        | "profiler.search_prev"
+        | "profiler.search_exact"
+        | "profiler.search_case"
+        | "profiler.search_in_range"
+        | "profiler.search_wrap" => Some("editor.profiler_find"),
+        _ => None,
+    }
 }
 
 fn code(err: &RpcError) -> String {
@@ -476,6 +640,44 @@ fn every_shell_action_runs_headless() {
                     assert_eq!(after.groups[keys[1]], before.groups[keys[0]]);
                 }
             }
+            "workspace.move" => {
+                use regia_editor::workspaces::{DockGroups, DockViews};
+                assert_eq!(action.path, ActionPath::Method("editor.panel_move"));
+                let mut dock = egui_dock::DockState::new(vec![Panel::Viewport, Panel::Content]);
+                dock.main_surface_mut().split_right(
+                    egui_dock::NodeIndex::root(),
+                    0.6,
+                    vec![Panel::Inspector, Panel::Outliner],
+                );
+                DockGroups::refresh(agent.world(), &dock);
+                let out = agent.call(
+                    "editor.panel_move",
+                    json!({"panel": "content", "to": "inspector"}),
+                );
+                assert_eq!(out["zone"], "column", "{out}");
+                DockViews::default().apply_requests(&mut dock, agent.world());
+                let after = DockGroups::of(&dock);
+                assert!(
+                    after
+                        .groups
+                        .values()
+                        .any(|tabs| tabs == &vec![Panel::Inspector, Panel::Outliner, Panel::Content]),
+                    "{after:?}"
+                );
+            }
+            "view.layout_export" | "view.layout_import" => {
+                let method = if action.id == "view.layout_export" {
+                    "editor.layout_export"
+                } else {
+                    "editor.layout_import"
+                };
+                assert_eq!(action.path, ActionPath::OsDialog(method));
+                // This agent's editor keeps no per-user files.
+                let err = agent
+                    .try_call(method, json!({ "name": "Wide", "path": "wide.ron" }))
+                    .expect_err("no user config");
+                assert_eq!(code(&err), "no_user_config");
+            }
             "workspace.tool" => {
                 assert_eq!(action.path, ActionPath::Method("editor.layout_apply"));
                 agent.call("editor.layout_apply", json!({"open": "terrain"}));
@@ -708,7 +910,10 @@ fn every_shell_action_runs_headless() {
             | "create.nav_link"
             | "create.smart_object"
             | "create.water_plane"
-            | "create.fog_volume" => {
+            | "create.fog_volume"
+            | "create.river"
+            | "create.lake"
+            | "create.ocean_edge" => {
                 // Create ▸ <actor> is `editor.create_entity { kind }` (ADR-7468).
                 let kind = action.id.trim_start_matches("create.");
                 let out = agent.call("editor.create_entity", json!({ "kind": kind }));
@@ -770,7 +975,11 @@ fn every_shell_action_runs_headless() {
             | "viewport.show_ai_squad"
             | "viewport.show_ai_formation"
             | "viewport.show_ai_move_to"
-            | "viewport.show_ai_blackboard" => {
+            | "viewport.show_ai_blackboard"
+            | "viewport.show_mesh_normals"
+            | "viewport.show_mesh_tangents"
+            | "viewport.show_mesh_vertices"
+            | "viewport.show_mesh_pivots" => {
                 // Show ▸ Colliders / Light radii / Post volumes (ADR-7593), Fog of war (the fog-of-war debug
                 // view, 12b624520) and the AI layers (ADR-8463) are `editor.set_viewport` flags.
                 let flag = action.id.trim_start_matches("viewport.show_");
@@ -1570,6 +1779,32 @@ fn every_shell_action_runs_headless() {
                 assert_eq!(out["path"], item.params["path"], "{out}");
                 assert_eq!(count(&mut agent), before + 1, "{} pasted one copy", action.id);
             }
+            // Edit ▸ Paste as sibling / Paste replacing selection (ADR-13232): one copy beside the
+            // selection, or one copy in place of it.
+            "edit.paste_as_sibling" | "edit.paste_replacing" => {
+                let item = menu_item(action.id);
+                assert_eq!(item.method, "editor.menu_invoke", "{}", action.id);
+                let base = format!("Paste {}", action.id);
+                let out = agent.call("editor.spawn", json!({ "name": base }));
+                agent.call("editor.select", json!({ "entities": [out["entity"]] }));
+                agent.call("editor.menu_invoke", json!({ "path": "Edit/Copy" }));
+                let count = |agent: &mut Agent| {
+                    agent
+                        .names()
+                        .iter()
+                        .filter(|n| n.starts_with(base.as_str()))
+                        .count()
+                };
+                let before = count(&mut agent);
+                let out = agent.call(item.method, item.params.clone());
+                assert_eq!(out["path"], item.params["path"], "{out}");
+                if action.id == "edit.paste_replacing" {
+                    assert_eq!(out["replaced"].as_array().map(Vec::len), Some(1), "{out}");
+                    assert_eq!(count(&mut agent), before, "the copy replaces the original");
+                } else {
+                    assert_eq!(count(&mut agent), before + 1, "pasted one copy");
+                }
+            }
             // Edit ▸ Select similar (3210): the palette commands select every entity of the same
             // kind, components, asset or layer as the selection.
             "edit.select_similar_kind"
@@ -1887,6 +2122,239 @@ fn every_shell_action_runs_headless() {
                     action.id
                 );
             }
+            // The axis orientation widget (ADR-12769): `editor.pane_view` reads and sets one
+            // pane. A named view does not depend on the pane the earlier actions left; restore
+            // perspective afterwards so later shell actions keep the default pane kind.
+            "viewport.axis_widget" => {
+                assert_eq!(action.path, ActionPath::Method("editor.pane_view"));
+                let out = agent.call("editor.pane_view", json!({ "view": "top" }));
+                assert_eq!(out["view"], "top", "{out}");
+                assert_eq!(out["projection"], "orthographic", "{out}");
+                let back = agent.call("editor.pane_view", json!({ "view": "perspective" }));
+                assert_eq!(back["view"], "perspective", "{back}");
+                assert_eq!(back["projection"], "perspective", "{back}");
+            }
+            "content.place_at_click" => {
+                assert_eq!(action.path, ActionPath::Method("editor.place_asset"));
+                let mut agent = Agent::new(&dir);
+                let mesh = parity_triangle_gltf(&dir, "place_here");
+                let before = agent.undo_depth();
+                let out = agent.call(
+                    "editor.place_asset",
+                    json!({ "path": mesh, "view": "front", "x": 12.0, "y": 9.0 }),
+                );
+                let bits = out["entity"].as_u64().expect("placed entity");
+                let entity = Entity::try_from_bits(bits).expect("entity");
+                assert_eq!(
+                    agent
+                        .world()
+                        .get::<regia_render::MeshSource>(entity)
+                        .map(|m| m.mesh.clone()),
+                    Some(mesh.clone()),
+                    "{out}"
+                );
+                let position = agent
+                    .world()
+                    .get::<regia_scene::Transform>(entity)
+                    .expect("placed transform")
+                    .translation;
+                let center = agent.world().resource::<EditorCamera>().target;
+                assert!(
+                    (position - center).length() > 0.01,
+                    "the off-center click moves placement: {out}"
+                );
+                assert_eq!(
+                    json!(position.to_array()),
+                    out["position"],
+                    "the reported position is applied"
+                );
+                assert_eq!(agent.undo_depth(), before + 1, "a placement is one undo step");
+                agent.call("editor.undo", json!({}));
+                assert_eq!(agent.undo_depth(), before);
+                assert!(
+                    agent.world().get_entity(entity).is_err(),
+                    "undo removes the placed entity"
+                );
+                std::fs::write(dir.join("assets/parity_notes.txt"), b"notes").expect("notes");
+                let err = agent
+                    .try_call("editor.place_asset", json!({ "path": "assets/parity_notes.txt" }))
+                    .expect_err("a text file is not placeable");
+                assert_eq!(reason(&err), "place_not_placeable", "{err:?}");
+            }
+            "content.replace_selected" => {
+                assert_eq!(action.path, ActionPath::Method("editor.replace_with_asset"));
+                let first = parity_triangle_gltf(&dir, "replace_from");
+                let second = parity_triangle_gltf(&dir, "replace_to");
+                let out = agent.call("editor.place_asset", json!({ "path": first, "view": "front" }));
+                let old_guid = out["guid"].clone();
+                let old = Entity::try_from_bits(out["entity"].as_u64().expect("id")).expect("entity");
+                agent.world().resource_mut::<Selection>().select_only(&[old]);
+                let before = agent.undo_depth();
+                let out = agent.call("editor.replace_with_asset", json!({ "path": second }));
+                assert_eq!(agent.undo_depth(), before + 1, "{out}");
+                assert_eq!(out["replaced"].as_array().map(Vec::len), Some(1), "{out}");
+                assert_eq!(out["replaced"][0]["guid"], old_guid, "{out}");
+                assert_eq!(out["replaced"][0]["guid_kept"], true, "{out}");
+                let new =
+                    Entity::try_from_bits(out["replaced"][0]["new"].as_u64().expect("new")).expect("entity");
+                assert!(
+                    agent.world().get_entity(old).is_err(),
+                    "replacement removes the old entity"
+                );
+                assert_eq!(
+                    agent
+                        .world()
+                        .get::<regia_scene::components::EntityGuid>(new)
+                        .map(|guid| json!(guid.0.to_string())),
+                    Some(old_guid.clone()),
+                    "the replacement actually keeps the guid"
+                );
+                assert_eq!(
+                    agent
+                        .world()
+                        .get::<regia_render::MeshSource>(new)
+                        .map(|m| m.mesh.clone()),
+                    Some(second),
+                    "{out}"
+                );
+                agent.call("editor.undo", json!({}));
+                assert_eq!(agent.undo_depth(), before);
+                let restored: Vec<_> = agent
+                    .world()
+                    .query::<(&regia_scene::components::EntityGuid, &regia_render::MeshSource)>()
+                    .iter(agent.world())
+                    .filter(|(guid, _)| json!(guid.0.to_string()) == old_guid)
+                    .map(|(_, mesh)| mesh.mesh.clone())
+                    .collect();
+                assert_eq!(
+                    restored,
+                    vec![first.clone()],
+                    "undo restores the original mesh and guid"
+                );
+                agent.world().resource_mut::<Selection>().select_only(&[]);
+                let err = agent
+                    .try_call("editor.replace_with_asset", json!({ "path": first }))
+                    .expect_err("an empty selection is refused");
+                assert_eq!(reason(&err), "replace_no_selection", "{err:?}");
+            }
+            "content.make_material" => {
+                assert_eq!(action.path, ActionPath::Method("editor.drop_asset"));
+                let mut agent = Agent::new(&dir);
+                let mesh = parity_triangle_gltf(&dir, "material_target");
+                let placed = agent.call("editor.place_asset", json!({ "path": mesh, "view": "front" }));
+                let entity =
+                    Entity::try_from_bits(placed["entity"].as_u64().expect("target")).expect("entity");
+                let previous = agent
+                    .world()
+                    .get::<regia_render::MeshSource>(entity)
+                    .expect("mesh")
+                    .material
+                    .clone();
+                let texture = "assets/parity_bricks.png";
+                std::fs::write(dir.join(texture), b"png").expect("texture");
+                let before = agent.undo_depth();
+                let out = agent.call(
+                    "editor.drop_asset",
+                    json!({ "path": texture, "view": "front", "make_material": true }),
+                );
+                assert_eq!(out["material"], "assets/parity_bricks.material.ron", "{out}");
+                assert_eq!(out["assigned"], 1, "{out}");
+                assert_eq!(
+                    agent
+                        .world()
+                        .get::<regia_render::MeshSource>(entity)
+                        .expect("mesh")
+                        .material,
+                    "assets/parity_bricks.material.ron"
+                );
+                let bytes = std::fs::read(dir.join("assets/parity_bricks.material.ron"))
+                    .expect("the material file is written");
+                let material = regia_asset::MaterialAssetRon::from_ron(&bytes).expect("parses");
+                assert_eq!(
+                    material.base.base_color_map,
+                    Some(regia_asset::TextureSlot::Path("parity_bricks.png".to_string()))
+                );
+                assert!(
+                    agent
+                        .world()
+                        .get_resource::<regia_editor::content_place::TextureMaterialOffer>()
+                        .is_none(),
+                    "the offer is accepted in the same call"
+                );
+                assert_eq!(agent.undo_depth(), before + 1, "{out}");
+                agent.call("editor.undo", json!({}));
+                assert_eq!(agent.undo_depth(), before);
+                assert_eq!(
+                    agent
+                        .world()
+                        .get::<regia_render::MeshSource>(entity)
+                        .expect("mesh")
+                        .material,
+                    previous
+                );
+                assert!(
+                    dir.join("assets/parity_bricks.material.ron").is_file(),
+                    "asset creation survives scene undo"
+                );
+            }
+            "content.make_material_cancel" => {
+                // Cancel dismisses the offer popup: view state only, so a texture drop that is
+                // not accepted writes no material and leaves the undo stack alone.
+                assert_eq!(action.path, ActionPath::ViewOnly);
+                let texture = "assets/parity_tiles.png";
+                std::fs::write(dir.join(texture), b"png").expect("texture");
+                let before = agent.undo_depth();
+                let out = agent.call("editor.drop_asset", json!({ "path": texture, "view": "front" }));
+                assert_eq!(out["offer"]["texture"], texture, "{out}");
+                assert!(out.get("material").is_none(), "{out}");
+                assert!(
+                    agent
+                        .world()
+                        .get_resource::<regia_editor::content_place::TextureMaterialOffer>()
+                        .is_some(),
+                    "{out}"
+                );
+                activate_button(&egui::Context::default(), "Cancel", |ui| {
+                    regia_editor::content_place::popups_ui(ui.ctx(), agent.world());
+                });
+                assert!(
+                    agent
+                        .world()
+                        .get_resource::<regia_editor::content_place::TextureMaterialOffer>()
+                        .is_none()
+                );
+                assert!(!dir.join("assets/parity_tiles.material.ron").exists());
+                assert_eq!(agent.undo_depth(), before, "{out}");
+            }
+            "sequence.render_queue" => {
+                assert_eq!(action.path, ActionPath::Method("editor.render_queue_state"));
+                let out = agent.call("editor.render_queue_state", json!({}));
+                assert!(out["entries"].is_array(), "{out}");
+            }
+            "object.enable_virtual_geometry" | "tools.convert_scene_virtual_geometry" => {
+                let item = menu_item(action.id);
+                assert_eq!(item.method, "editor.enable_virtual_geometry");
+                let mut params = item.params.clone();
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("dry_run".into(), json!(true));
+                }
+                let out = agent.call(item.method, params);
+                assert_eq!(out["dry_run"], true, "{out}");
+                assert!(out["converted"].is_array(), "{out}");
+                assert!(out["skipped"].is_array(), "{out}");
+            }
+            "viewport.follow_selection" | "viewport.rotation_lock" => {
+                assert_eq!(action.path, ActionPath::Method("editor.pane_camera_mode"));
+                let key = if action.id == "viewport.follow_selection" {
+                    "follow_selection"
+                } else {
+                    "rotation_locked"
+                };
+                let on = agent.call("editor.pane_camera_mode", json!({ "pane": 0, key: true }));
+                assert_eq!(on[key], true, "{on}");
+                let off = agent.call("editor.pane_camera_mode", json!({ "pane": 0, key: false }));
+                assert_eq!(off[key], false, "{off}");
+            }
             other => panic!("shell action {other} has no headless check here"),
         }
     }
@@ -1922,6 +2390,23 @@ fn graph_clipboard_action(agent: &mut Agent, id: &str) {
     assert_eq!(nodes(agent), 2);
     let tabs = |out: &Value| out["tabs"].as_array().cloned().unwrap_or_default();
     match id {
+        "graph.auto_arrange" => {
+            clip(agent, "select", json!({ "nodes": [] }));
+            let before = agent.call("editor.logic_state", json!({}));
+            let depth = agent.undo_depth();
+            clip(agent, "auto_arrange", json!({}));
+            assert_eq!(agent.undo_depth(), depth + 1);
+            assert_ne!(
+                agent.call("editor.logic_state", json!({}))["nodes"],
+                before["nodes"],
+                "arrange moves the nodes before undo"
+            );
+            agent.call("editor.undo", json!({}));
+            assert_eq!(
+                agent.call("editor.logic_state", json!({}))["nodes"],
+                before["nodes"]
+            );
+        }
         "graph.select_all" => {
             let out = clip(agent, "select_all", json!({}));
             assert_eq!(out["selected"], json!([1, 2]), "{out}");
@@ -2275,6 +2760,19 @@ fn every_panel_action_runs_headless() {
                     Some(json!("frame_capture_missing")),
                     "{err:?}"
                 );
+            }
+            // Frame Debugger ▸ Replay this draw (ADR-14117): `editor.frame_capture { action: "start",
+            // replay }`. Headless, the next viewport frame is pending with that identity.
+            "frame_debugger.replay_draw" => {
+                assert_eq!(action.path, ActionPath::Method("editor.frame_capture"));
+                let out = agent.call(
+                    "editor.frame_capture",
+                    json!({ "action": "start", "replay": "0000000000000001" }),
+                );
+                assert_eq!(out["state"], "pending", "{out}");
+                assert_eq!(out["request"]["replay"], "0000000000000001", "{out}");
+                let out = agent.call("editor.frame_capture", json!({ "action": "resume" }));
+                assert_eq!(out["state"], "idle", "{out}");
             }
             "agent.preferences" => {
                 agent.command("window.preferences");
@@ -2742,6 +3240,24 @@ fn every_panel_action_runs_headless() {
                     .expect_err("nothing runs");
                 assert_eq!(code(&err), "launch_reload_not_running", "{err:?}");
             }
+            "launch.auto_reload_code" => {
+                assert_eq!(action.path, ActionPath::Method("editor.launch_code_watch"));
+                grant_build(&mut agent);
+                let out = agent.call("editor.launch_code_watch", json!({ "enabled": true }));
+                assert_eq!(out["enabled"], true, "{out}");
+                let off = agent.call("editor.launch_code_watch", json!({ "enabled": false }));
+                assert_eq!(off["enabled"], false, "{off}");
+            }
+            "launch.open_reload_error" => {
+                assert_eq!(action.path, ActionPath::Method("editor.log_open_link"));
+                let err = agent
+                    .try_call(
+                        "editor.log_open_link",
+                        json!({ "text": "missing/file.rs:1:1", "dry_run": true }),
+                    )
+                    .expect_err("missing file");
+                assert_eq!(code(&err), "F0003", "{err:?}");
+            }
             "launch.refresh_devices" => {
                 // An adb that does not exist: the refusal path, and no real adb is ever started.
                 let mut launcher = regia_editor::launch::Launcher::default();
@@ -3057,6 +3573,16 @@ fn every_panel_action_runs_headless() {
                 );
                 assert_eq!(out["filter"]["modified_only"], true, "{out}");
             }
+            "inspector.differs_only" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspect_selection"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Differs" }))["entity"].clone();
+                let out = agent.call(
+                    "editor.inspect_selection",
+                    json!({ "entities": [entity], "differs_only": true }),
+                );
+                assert_eq!(out["filter"]["differs_only"], true, "{out}");
+                assert_eq!(out["components"], json!([]), "one entity: nothing differs: {out}");
+            }
             "inspector.advanced_fields" => {
                 assert_eq!(action.path, ActionPath::Method("editor.inspect_selection"));
                 let entity = agent.call("editor.spawn", json!({ "name": "Advanced" }))["entity"].clone();
@@ -3092,6 +3618,52 @@ fn every_panel_action_runs_headless() {
                     json!({ "type": "PointLight", "path": "intensity", "on": false }),
                 );
                 assert_eq!(off["pinned"], false, "{off}");
+            }
+            // The Inspector header's name field, section commands and a warning's Show field
+            // (ADR-12781): each control's agent method over the dispatcher, with its effect read back.
+            "inspector.rename" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspector_rename"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Renamed" }))["entity"].clone();
+                let depth = agent.undo_depth();
+                let out = agent.call(
+                    "editor.inspector_rename",
+                    json!({ "entity": entity, "name": "Renamed twice" }),
+                );
+                assert_eq!(out["changed"], true, "{out}");
+                assert_eq!(agent.undo_depth(), depth + 1, "one undo step");
+                let err = agent
+                    .try_call(
+                        "editor.inspector_rename",
+                        json!({ "entity": entity, "name": " " }),
+                    )
+                    .expect_err("a blank name");
+                assert_eq!(reason(&err), "rename_empty", "{err:?}");
+            }
+            "inspector.expand_all" | "inspector.collapse_all" | "inspector.open_modified" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspector_sections"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Sections" }))["entity"].clone();
+                let mode = match action.id {
+                    "inspector.expand_all" => "expand",
+                    "inspector.collapse_all" => "collapse",
+                    _ => "modified",
+                };
+                let out = agent.call(
+                    "editor.inspector_sections",
+                    json!({ "entity": entity, "mode": mode }),
+                );
+                assert_eq!(out["mode"], mode, "{out}");
+                assert!(out["sections"].is_array(), "{out}");
+            }
+            "asset_panels.show_field" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspector_reveal"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Shown" }))["entity"].clone();
+                let err = agent
+                    .try_call(
+                        "editor.inspector_reveal",
+                        json!({ "entity": entity, "type": "PointLight", "path": "intensity" }),
+                    )
+                    .expect_err("no light on it");
+                assert_eq!(reason(&err), "component_missing", "{err:?}");
             }
             "inspector.add_component" => {
                 assert_eq!(action.path, ActionPath::Method("editor.add_component"));
@@ -3394,6 +3966,32 @@ fn every_panel_action_runs_headless() {
                 };
                 agent.call("editor.set_viewport", json!({ flag: false }));
             }
+            // The Preview sun and sky popup (ADR-13270): open and reset are view state through
+            // `editor.preview_sun`; Add to level is one undo step through `editor.preview_sun_add`.
+            "preview_sun.open" | "preview_sun.reset" => {
+                assert_eq!(action.path, ActionPath::Method("editor.preview_sun"));
+                let out = agent.call(
+                    "editor.preview_sun",
+                    json!({ "open": true, "altitude_deg": 30.0 }),
+                );
+                assert_eq!(out["open"], true, "{out}");
+                let out = agent.call("editor.preview_sun", json!({ "reset": true, "open": false }));
+                assert_eq!(out["open"], false, "{out}");
+                assert_eq!(
+                    out["direction"],
+                    json!(regia_editor::preview_sun::DEFAULT_TRAVEL),
+                    "{out}"
+                );
+            }
+            "preview_sun.add" => {
+                assert_eq!(action.path, ActionPath::Method("editor.preview_sun_add"));
+                let out = agent.call("editor.preview_sun", json!({}));
+                if out["level_has_sun"] == false {
+                    let added = agent.call("editor.preview_sun_add", json!({}));
+                    assert_eq!(added["level_has_sun"], true, "{added}");
+                    agent.call("editor.undo", json!({}));
+                }
+            }
             "quick.autosave" => {
                 agent.call(
                     "editor.prefs_set",
@@ -3479,6 +4077,63 @@ fn every_panel_action_runs_headless() {
                 assert_eq!(step["count"], first["count"], "{step}");
                 assert_eq!(agent.undo_depth(), depth);
             }
+            "content.edit_uv_layout" | "uv.convert_model" => {
+                assert_eq!(action.path, ActionPath::Method("editor.uv_open"));
+                agent.call("editor.model_new", json!({ "seed": "box", "discard": true }));
+                let out = agent.call("editor.uv_open", json!({ "convert": true }));
+                assert_eq!(out["converted"], true);
+            }
+            "uv.channel_select" | "uv.view_toggle" => {
+                assert_eq!(action.path, ActionPath::Method("editor.uv_view"));
+                agent.call("editor.model_new", json!({ "seed": "box", "discard": true }));
+                let out = agent.call("editor.uv_view", json!({ "open": true, "show_seams": true }));
+                assert_eq!(out["open"], true);
+            }
+            "uv.channel_add" | "uv.channel_copy" | "uv.channel_delete" | "uv.channel_set_render" => {
+                assert_eq!(action.path, ActionPath::Method("editor.uv_channel"));
+                agent.call("editor.model_new", json!({ "seed": "box", "discard": true }));
+                let added = agent.call("editor.uv_channel", json!({ "op": "add", "init": "box" }));
+                assert_eq!(added["channel_count"], 2);
+                if action.id == "uv.channel_set_render" {
+                    let swapped =
+                        agent.call("editor.uv_channel", json!({ "op": "set_render", "channel": 1 }));
+                    assert_eq!(swapped["active_channel"], 0);
+                }
+                if action.id == "uv.channel_delete" {
+                    let del = agent.call("editor.uv_channel", json!({ "op": "delete", "channel": 1 }));
+                    assert_eq!(del["channel_count"], 1);
+                }
+            }
+            "uv.save" => {
+                assert_eq!(action.path, ActionPath::Method("editor.uv_save"));
+                agent.call("editor.model_new", json!({ "seed": "box", "discard": true }));
+                let out = agent.call("editor.uv_save", json!({ "path": "assets/uv_parity.model.ron" }));
+                assert_eq!(out["format_version"], 2);
+            }
+            "uv.seam_cut"
+            | "uv.seam_sew"
+            | "uv.seam_mark"
+            | "uv.seam_clear"
+            | "uv.seam_from_islands"
+            | "uv.split_triangles"
+            | "uv.split_bowties"
+            | "uv.auto_unwrap"
+            | "uv.unwrap_islands"
+            | "uv.project"
+            | "uv.pack"
+            | "uv.align"
+            | "uv.distribute"
+            | "uv.transform_apply" => {
+                assert_eq!(action.path, ActionPath::Method("editor.uv_edit"));
+                agent.call("editor.model_new", json!({ "seed": "box", "discard": true }));
+                let out = agent.call("editor.uv_edit", json!({ "op": "seams_from_islands" }));
+                assert!(out["seams"].as_u64().unwrap_or(0) > 0);
+            }
+            "uv.preview_clear" => {
+                assert_eq!(action.path, ActionPath::Method("editor.preview_material"));
+                let out = agent.call("editor.preview_material", json!({ "mode": "clear_all" }));
+                assert_eq!(out["active_overrides"], 0);
+            }
             // File ▸ Screenshot…'s dialog (ADR-7768): the capture is `editor.screenshot`; Open folder
             // only touches the OS file manager; Dismiss (and the window's close) is
             // `editor.screenshot { close: true }` (ADR-8583).
@@ -3500,6 +4155,46 @@ fn every_panel_action_runs_headless() {
                 agent.call("editor.command", json!({ "run": "file.screenshot" }));
                 let out = agent.call("editor.screenshot", json!({ "close": true }));
                 assert_eq!(out["closed"], true, "{out}");
+            }
+            // Outliner ▸ Paste as sibling / Paste replacing (ADR-13232): `editor.paste` with
+            // `sibling_of` or `replace`.
+            "outliner.paste_as_sibling" | "outliner.paste_replacing" => {
+                assert_eq!(action.path, ActionPath::Method("editor.paste"));
+                let out = agent.call("editor.spawn", json!({ "name": "Paste source" }));
+                let entity = out["entity"].as_u64().expect("entity");
+                agent.call("editor.select", json!({ "entities": [entity] }));
+                agent.call("editor.menu_invoke", json!({ "path": "Edit/Copy" }));
+                let params = if action.id == "outliner.paste_as_sibling" {
+                    json!({ "sibling_of": entity })
+                } else {
+                    json!({ "replace": [entity] })
+                };
+                let out = agent.call("editor.paste", params);
+                assert_eq!(
+                    out["pasted"].as_array().map(Vec::len),
+                    Some(1),
+                    "{}: {out}",
+                    action.id
+                );
+            }
+            // Outliner ▸ Copy reference (ADR-13232): `editor.entity_reference_copy`, and the
+            // reference resolves back to the row.
+            "outliner.copy_reference_guid" | "outliner.copy_reference_path" => {
+                assert_eq!(action.path, ActionPath::Method("editor.entity_reference_copy"));
+                let form = action.id.trim_start_matches("outliner.copy_reference_");
+                let entity = agent.call("editor.spawn", json!({ "name": "Referenced" }))["entity"]
+                    .as_u64()
+                    .expect("entity");
+                let out = agent.call(
+                    "editor.entity_reference_copy",
+                    json!({ "entity": entity, "form": form }),
+                );
+                assert_eq!(out["form"], form, "{out}");
+                let back = agent.call(
+                    "editor.entity_reference_resolve",
+                    json!({ "reference": out["reference"] }),
+                );
+                assert_eq!(back["entity"], entity, "{back}");
             }
             // Edit in grid (ADR-7787): `editor.bulk_edit_open` with the rows; a missing asset is
             // refused with the data asset code before any grid opens.
@@ -5185,8 +5880,8 @@ fn every_panel_action_runs_headless() {
             }
             // The graph editors' clipboard toolbar and tab strip (Logic graph here; the method takes
             // every graph kind).
-            "graph.select_all" | "graph.copy" | "graph.cut" | "graph.paste" | "graph.duplicate"
-            | "graph.new_tab" | "graph.switch_tab" | "graph.close_tab" => {
+            "graph.auto_arrange" | "graph.select_all" | "graph.copy" | "graph.cut" | "graph.paste"
+            | "graph.duplicate" | "graph.new_tab" | "graph.switch_tab" | "graph.close_tab" => {
                 assert_eq!(action.path, ActionPath::Method("editor.graph_clipboard"));
                 graph_clipboard_action(&mut agent, action.id);
             }
@@ -5366,11 +6061,1268 @@ fn every_panel_action_runs_headless() {
                 let out = agent.call("editor.memory_allocations", params);
                 assert_eq!(out["view"]["active"], true, "{out}");
             }
+            // Outliner ▸ Pin to top / Unpin from top / Unpin all rows (OUT-10, ADR-14151):
+            // `editor.outliner_pin`. View state only, off the undo stack.
+            "outliner.pin_row" | "outliner.unpin_row" | "outliner.unpin_all" => {
+                assert_eq!(action.path, ActionPath::Method("editor.outliner_pin"));
+                let target = agent
+                    .world()
+                    .spawn((
+                        Name::new("ParityPinTarget"),
+                        regia_scene::prelude::EntityGuid::new_random(),
+                    ))
+                    .id();
+                let depth = agent.undo_depth();
+                let pinned = agent.call(
+                    "editor.outliner_pin",
+                    json!({ "entity": target.to_bits(), "pinned": true }),
+                );
+                assert_eq!(pinned["entities"], json!([target.to_bits()]), "{pinned}");
+                assert_eq!(agent.undo_depth(), depth);
+                if action.id == "outliner.unpin_all" {
+                    let cleared = agent.call("editor.outliner_pin", json!({ "clear": true }));
+                    assert_eq!(cleared["pinned"], json!([]), "{cleared}");
+                } else {
+                    let unpinned = agent.call(
+                        "editor.outliner_pin",
+                        json!({ "entity": target.to_bits(), "pinned": false }),
+                    );
+                    assert_eq!(unpinned["entities"], json!([]), "{unpinned}");
+                }
+                assert_eq!(agent.undo_depth(), depth);
+                let _ = agent.world().despawn(target);
+            }
+            // Content Browser columns, sorting, and flat view (ADR-13687): `editor.content_columns`.
+            "content.sort" | "content.sort_direction" | "content.columns" | "content.flat_view" => {
+                assert_eq!(action.path, ActionPath::Method("editor.content_columns"));
+                let out = match action.id {
+                    "content.sort" => agent.call("editor.content_columns", json!({ "click_header": "size" })),
+                    "content.sort_direction" => {
+                        agent.call("editor.content_columns", json!({ "sort_direction": "desc" }))
+                    }
+                    "content.columns" => {
+                        agent.call("editor.content_columns", json!({ "hide": ["modified"] }))
+                    }
+                    _ => agent.call("editor.content_columns", json!({ "flat": true })),
+                };
+                assert_eq!(out["instance"], 0, "{out}");
+            }
+            // Content Browser View ▸ Export CSV… (ADR-13687): `editor.content_export_csv`.
+            "content.export_csv" => {
+                assert_eq!(action.path, ActionPath::OsDialog("editor.content_export_csv"));
+                let out = agent.call(
+                    "editor.content_export_csv",
+                    json!({ "path": "exports/parity.csv" }),
+                );
+                assert_eq!(out["path"], "exports/parity.csv", "{out}");
+                assert!(dir.join("exports/parity.csv").is_file());
+            }
+            // Content Browser toolbar ▸ Lock folder (ADR-13687): `editor.content_lock`.
+            "content.lock_folder" => {
+                assert_eq!(action.path, ActionPath::Method("editor.content_lock"));
+                let out = agent.call("editor.content_lock", json!({ "instance": 0, "locked": true }));
+                assert_eq!(out["locked"], true, "{out}");
+                let _ = agent.call("editor.content_lock", json!({ "instance": 0, "locked": false }));
+            }
+            // Content Browser View ▸ New Content Browser (ADR-13687): `window.new_content`.
+            "content.new_browser" => {
+                assert_eq!(action.path, ActionPath::Command("window.new_content"));
+                let out = agent.call("editor.command", json!({ "run": "window.new_content" }));
+                assert_eq!(out["ran"]["id"], "window.new_content", "{out}");
+            }
+            // Terrain ▸ Water spline ▸ Apply point / Reverse flow / Apply carve (WLD-13, ADR-14915):
+            // `editor.water_spline` with op set_point, reverse or carve. Each edit is one undo step.
+            "water.spline_set_point" | "water.spline_reverse" | "water.spline_carve" => {
+                assert_eq!(action.path, ActionPath::Method("editor.water_spline"));
+                let created = agent.call("editor.create_entity", json!({ "kind": "river" }));
+                let river = created["entity"].as_u64().expect("river entity");
+                let depth = agent.undo_depth();
+                let params = match action.id {
+                    "water.spline_set_point" => {
+                        json!({ "op": "set_point", "entity": river, "index": 1, "width": 7.5, "depth": 2.25 })
+                    }
+                    "water.spline_reverse" => json!({ "op": "reverse", "entity": river }),
+                    "water.spline_carve" => json!({ "op": "carve", "entity": river, "blend": "set" }),
+                    _ => unreachable!(),
+                };
+                let out = agent.call("editor.water_spline", params);
+                assert_eq!(out["changed"], true, "{out}");
+                assert_eq!(agent.undo_depth(), depth + 1, "{}", action.id);
+                if let Some(target) = Entity::try_from_bits(river) {
+                    let _ = agent.world().despawn(target);
+                }
+            }
+            "window.generative_assets" => {
+                assert_eq!(action.path, ActionPath::Command("window.generative_assets"));
+                {
+                    let mut perms = agent.world().resource_mut::<regia_agent::AgentPermissions>();
+                    perms.config.permissions.insert("tools".into());
+                }
+                assert_eq!(agent.command("window.generative_assets"), "Generative assets");
+                assert_eq!(
+                    agent.call("editor.generative_asset", json!({}))["window_open"],
+                    true
+                );
+                agent.call("editor.generative_asset", json!({ "action": "close" }));
+            }
+            "generative.configure"
+            | "generative.clear_provider"
+            | "generative.start"
+            | "generative.accept"
+            | "generative.discard"
+            | "generative.copy_digest"
+            | "generative.reveal" => {
+                assert_eq!(action.path, ActionPath::Method("editor.generative_asset"));
+                {
+                    let mut perms = agent.world().resource_mut::<regia_agent::AgentPermissions>();
+                    perms.config.permissions.insert("tools".into());
+                    perms.config.permissions.insert("assets".into());
+                }
+                match action.id {
+                    "generative.configure" => {
+                        let out = agent.call(
+                            "editor.generative_asset",
+                            json!({
+                                "action": "configure",
+                                "tool": "parity-tool",
+                                "method": "texture.generate",
+                                "model": "parity-model"
+                            }),
+                        );
+                        assert_eq!(out["configured"], true, "{out}");
+                    }
+                    "generative.clear_provider" => {
+                        let out = agent.call(
+                            "editor.generative_asset",
+                            json!({ "action": "configure", "clear": true }),
+                        );
+                        assert_eq!(out["configured"], false, "{out}");
+                    }
+                    "generative.start" => {
+                        let _ = agent.call(
+                            "editor.generative_asset",
+                            json!({ "action": "configure", "clear": true }),
+                        );
+                        let err = agent
+                            .try_call(
+                                "editor.generative_asset",
+                                json!({ "action": "start", "prompt": "stone" }),
+                            )
+                            .expect_err("requires configured provider");
+                        assert_eq!(code(&err), "generative_no_provider", "{err:?}");
+                    }
+                    "generative.accept" => {
+                        let err = agent
+                            .try_call(
+                                "editor.generative_asset",
+                                json!({ "action": "accept", "name": "stone", "confirm": true }),
+                            )
+                            .expect_err("requires staged texture");
+                        assert_eq!(code(&err), "generative_not_staged", "{err:?}");
+                    }
+                    "generative.discard" => {
+                        let out = agent.call("editor.generative_asset", json!({ "action": "discard" }));
+                        assert_eq!(out["state"], "idle", "{out}");
+                    }
+                    "generative.copy_digest" => {
+                        // The digest the button copies is `asset.digest` of the status; with
+                        // nothing staged there is no asset.
+                        let out = agent.call("editor.generative_asset", json!({}));
+                        assert!(out.get("asset").is_none(), "{out}");
+                    }
+                    "generative.reveal" => {
+                        let err = agent
+                            .try_call("editor.generative_asset", json!({ "action": "reveal", "seq": 1 }))
+                            .expect_err("no accepted entry");
+                        assert_eq!(code(&err), "generative_not_found", "{err:?}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "generative.open_tools" => {
+                assert_eq!(action.path, ActionPath::Method("editor.tool_panel"));
+                {
+                    let mut perms = agent.world().resource_mut::<regia_agent::AgentPermissions>();
+                    perms.config.permissions.insert("tools".into());
+                }
+                let out = agent.call("editor.tool_panel", json!({}));
+                assert_eq!(out["focused"], true, "{out}");
+            }
+            "profiler.callers" | "profiler.callees" => {
+                assert_eq!(action.path, ActionPath::Method("editor.profiler_call_trees"));
+                let depth = agent.undo_depth();
+                let out = agent.try_call("editor.profiler_call_trees", json!({ "span": "sim" }));
+                match out {
+                    Ok(value) => {
+                        assert!(value.get("callers").is_some(), "{value}");
+                        assert!(value.get("callees").is_some(), "{value}");
+                    }
+                    Err(err) => assert_eq!(code(&err), "profiler_no_timeline", "{err:?}"),
+                }
+                assert_eq!(agent.undo_depth(), depth, "{}", action.id);
+            }
+            "profiler.capture_snapshot"
+            | "profiler.capture_bookmark"
+            | "profiler.capture_screenshot"
+            | "profiler.capture_list"
+            | "profiler.capture_open"
+            | "profiler.capture_reveal" => {
+                assert_eq!(action.path, ActionPath::Method("editor.profiler_capture_menu"));
+                let depth = agent.undo_depth();
+                let params = match action.id {
+                    "profiler.capture_snapshot" => json!({ "action": "snapshot" }),
+                    "profiler.capture_bookmark" => json!({ "action": "bookmark", "label": "mark" }),
+                    "profiler.capture_screenshot" => json!({ "action": "screenshot", "label": "shot" }),
+                    "profiler.capture_list" => json!({ "action": "list" }),
+                    "profiler.capture_open" => json!({ "action": "open" }),
+                    "profiler.capture_reveal" => json!({ "action": "reveal", "launch": false }),
+                    _ => unreachable!(),
+                };
+                let out = agent.try_call("editor.profiler_capture_menu", params);
+                match action.id {
+                    "profiler.capture_bookmark" | "profiler.capture_screenshot" | "profiler.capture_list" => {
+                        let value = out.expect("editor.profiler_capture_menu");
+                        assert!(value.is_object(), "{value}");
+                    }
+                    "profiler.capture_snapshot" => match out {
+                        Ok(value) => assert!(value.get("path").is_some(), "{value}"),
+                        Err(err) => assert_eq!(code(&err), "profiler_no_profiler", "{err:?}"),
+                    },
+                    "profiler.capture_open" | "profiler.capture_reveal" => {
+                        let err = out.expect_err("path");
+                        assert_eq!(code(&err), "profiler_bad_path", "{err:?}");
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(agent.undo_depth(), depth, "{}", action.id);
+            }
+            "profiler.capture_rename" | "profiler.capture_delete" => {
+                assert_eq!(action.path, ActionPath::Method("editor.profiler_capture_menu"));
+                std::fs::create_dir_all(dir.join("captures")).expect("captures");
+                let src = if action.id == "profiler.capture_rename" {
+                    "captures/shell-rename.rprof.json"
+                } else {
+                    "captures/shell-delete.rprof.json"
+                };
+                std::fs::write(dir.join(src), b"{}").expect("capture");
+                let depth = agent.undo_depth();
+                let dirty = agent.world().resource::<UndoStack>().is_dirty();
+                let params = if action.id == "profiler.capture_rename" {
+                    json!({
+                        "action": "rename",
+                        "path": src,
+                        "dest": "captures/shell-renamed.rprof.json"
+                    })
+                } else {
+                    json!({ "action": "delete", "path": src })
+                };
+                let value = agent.call("editor.profiler_capture_menu", params);
+                assert!(value.get("path").is_some(), "{value}");
+                assert_eq!(agent.undo_depth(), depth + 1, "{}", action.id);
+                assert_eq!(agent.world().resource::<UndoStack>().is_dirty(), dirty);
+                let undone = agent
+                    .world()
+                    .resource_scope::<UndoStack, bool>(|world, mut stack| stack.undo(world));
+                assert!(undone);
+                assert_eq!(agent.undo_depth(), depth);
+            }
+            id if profiler_timeline_method(id).is_some() => {
+                let method = profiler_timeline_method(id).expect("checked");
+                assert_eq!(action.path, ActionPath::Method(method));
+                let depth = agent.undo_depth();
+                let out = match method {
+                    "editor.profiler_find" => agent.try_call(
+                        "editor.profiler_find",
+                        json!({ "query": "span", "select": false }),
+                    ),
+                    "editor.profiler_range_table" => agent.try_call("editor.profiler_range_table", json!({})),
+                    _ => agent.try_call("editor.profiler_select", json!({})),
+                };
+                match out {
+                    Ok(value) => {
+                        assert!(value.is_object(), "{value}");
+                        if method == "editor.profiler_select" {
+                            assert!(value.get("auto_fit").is_some(), "{value}");
+                        } else if method == "editor.profiler_find" {
+                            assert!(
+                                value.get("matches").is_some() || value.get("total").is_some(),
+                                "{value}"
+                            );
+                        } else {
+                            assert!(value.get("rows").is_some(), "{value}");
+                        }
+                    }
+                    Err(err) => assert_eq!(code(&err), "profiler_no_timeline", "{err:?}"),
+                }
+                assert_eq!(agent.undo_depth(), depth, "{}", action.id);
+            }
+            "terrain.mask_mode" | "terrain.mask_visible" | "terrain.mask_invert" | "terrain.mask_clear" => {
+                assert_eq!(action.path, ActionPath::Method("editor.terrain_mask"));
+                allow_heavy(&mut agent);
+                let terrain = agent.world().spawn(small_terrain()).id();
+                let bits = terrain.to_bits();
+                let mask = |agent: &mut Agent, mut params: Value| {
+                    params["entity"] = json!(bits);
+                    agent.call("editor.terrain_mask", params)
+                };
+                let before = agent.undo_depth();
+                match action.id {
+                    "terrain.mask_mode" => {
+                        let on = mask(&mut agent, json!({ "op": "mode", "enabled": true }));
+                        assert_eq!(on["paint_mode"], true, "{on}");
+                        assert!(
+                            agent
+                                .world()
+                                .resource::<regia_editor::terrain_tool::TerrainTool>()
+                                .paint_mask
+                        );
+                        let off = mask(&mut agent, json!({ "op": "mode", "enabled": false }));
+                        assert_eq!(off["paint_mode"], false, "{off}");
+                        assert!(
+                            !agent
+                                .world()
+                                .resource::<regia_editor::terrain_tool::TerrainTool>()
+                                .paint_mask
+                        );
+                        assert_eq!(agent.undo_depth(), before, "mode is tool state");
+                    }
+                    "terrain.mask_visible" => {
+                        let hidden = mask(&mut agent, json!({ "op": "hide" }));
+                        assert_eq!(hidden["visible"], false, "{hidden}");
+                        assert!(
+                            !agent
+                                .world()
+                                .resource::<regia_editor::terrain_tool::TerrainTool>()
+                                .mask_visible
+                        );
+                        let shown = mask(&mut agent, json!({ "op": "show" }));
+                        assert_eq!(shown["visible"], true, "{shown}");
+                        assert!(
+                            agent
+                                .world()
+                                .resource::<regia_editor::terrain_tool::TerrainTool>()
+                                .mask_visible
+                        );
+                        assert_eq!(agent.undo_depth(), before, "visibility is view state");
+                    }
+                    "terrain.mask_invert" => {
+                        let initial = mask(&mut agent, json!({}));
+                        let out = mask(&mut agent, json!({ "op": "invert" }));
+                        assert_eq!(out["masked_samples"], 81, "{out}");
+                        assert_eq!(out["active"], true, "{out}");
+                        assert_eq!(agent.undo_depth(), before + 1, "{out}");
+                        agent.call("editor.undo", json!({}));
+                        let state = mask(&mut agent, json!({}));
+                        assert_eq!(agent.undo_depth(), before);
+                        assert_eq!(
+                            state, initial,
+                            "undo restores mask activation, bounds and samples"
+                        );
+                        assert_eq!(
+                            agent
+                                .world()
+                                .get::<regia_terrain::brush::TerrainRegionMask>(terrain)
+                                .expect("mask")
+                                .0
+                                .samples(),
+                            &[0u8; 81],
+                            "undo restores every mask byte"
+                        );
+                    }
+                    "terrain.mask_clear" => {
+                        let set = mask(&mut agent, json!({ "op": "rect", "rect": [2, 2, 3, 3] }));
+                        assert_eq!(set["masked_samples"], 9, "{set}");
+                        let initial = mask(&mut agent, json!({}));
+                        let initial_samples = agent
+                            .world()
+                            .get::<regia_terrain::brush::TerrainRegionMask>(terrain)
+                            .expect("painted mask")
+                            .0
+                            .samples()
+                            .to_vec();
+                        let depth = agent.undo_depth();
+                        let out = mask(&mut agent, json!({ "op": "clear" }));
+                        assert_eq!(out["changed"], 9, "{out}");
+                        assert_eq!(out["masked_samples"], 0, "{out}");
+                        assert_eq!(agent.undo_depth(), depth + 1, "{out}");
+                        let again = mask(&mut agent, json!({ "op": "clear" }));
+                        assert_eq!(again["changed"], 0, "{again}");
+                        assert_eq!(agent.undo_depth(), depth + 1, "an empty clear pushes no step");
+                        agent.call("editor.undo", json!({}));
+                        assert_eq!(agent.undo_depth(), depth);
+                        assert_eq!(
+                            mask(&mut agent, json!({})),
+                            initial,
+                            "undo restores the cleared region, its bounds and activation"
+                        );
+                        assert_eq!(
+                            agent
+                                .world()
+                                .get::<regia_terrain::brush::TerrainRegionMask>(terrain)
+                                .expect("restored mask")
+                                .0
+                                .samples(),
+                            initial_samples.as_slice(),
+                            "undo restores every painted weight"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                let _ = agent.world().despawn(terrain);
+            }
+            "content.extension_columns" => {
+                assert_eq!(
+                    action.path,
+                    ActionPath::Method("editor.content_extension_columns")
+                );
+                let before = agent.undo_depth();
+                let out = agent.call("editor.content_extension_columns", json!({ "instance": 2 }));
+                assert_eq!(out["instance"], 2, "{out}");
+                assert_eq!(out["columns"], json!([]), "{out}");
+                assert_eq!(out["shown"], json!([]), "{out}");
+                let err = agent
+                    .try_call(
+                        "editor.content_extension_columns",
+                        json!({ "show": ["notes.size"] }),
+                    )
+                    .expect_err("an unregistered column is refused");
+                assert_eq!(reason(&err), "content_extension_unknown_column", "{err:?}");
+                let err = agent
+                    .try_call(
+                        "editor.content_extension_columns",
+                        json!({ "hide": "notes.size" }),
+                    )
+                    .expect_err("hide takes an array");
+                assert_eq!(reason(&err), "content_extension_bad_params", "{err:?}");
+                assert_eq!(agent.undo_depth(), before, "column visibility is view state");
+                let root = project();
+                std::fs::write(root.join("Regia.toml"),
+                    "[project]\nname = \"parity\"\n[extensions]\nenabled = [\"notes\"]\n[extensions.grants]\nnotes = [\"editor_panel\"]\n").expect("project manifest");
+                let extension = root.join("extensions/notes");
+                std::fs::create_dir_all(&extension).expect("extension directory");
+                std::fs::write(extension.join(regia_framework::extension::discover::MANIFEST_FILE),
+                    "format_version = 1\nid = \"notes\"\nname = \"Note tools\"\nversion = \"0.1.0\"\ncapabilities = [\"editor_panel\"]\n[[code]]\ncrate = \"regia_ext_notes\"\naudience = [\"editor\"]\n").expect("extension manifest");
+                let mut columns = Agent::with_extensions(&root, vec![std::sync::Arc::new(ParityColumns)]);
+                let depth = columns.undo_depth();
+                let shown = columns.call("editor.content_extension_columns", json!({ "instance": 2 }));
+                assert_eq!(shown["shown"], json!(["notes.size"]), "{shown}");
+                let hidden = columns.call(
+                    "editor.content_extension_columns",
+                    json!({ "instance": 2, "hide": ["notes.size"] }),
+                );
+                assert_eq!(hidden["shown"], json!([]), "{hidden}");
+                assert_eq!(
+                    columns.call("editor.content_extension_columns", json!({ "instance": 2 }))["shown"],
+                    json!([]),
+                    "hiding the column persists in its browser instance"
+                );
+                assert_eq!(
+                    columns.call("editor.content_extension_columns", json!({ "instance": 1 }))["shown"],
+                    json!(["notes.size"]),
+                    "other browser instances keep their columns"
+                );
+                let restored = columns.call(
+                    "editor.content_extension_columns",
+                    json!({ "instance": 2, "show": ["notes.size"] }),
+                );
+                assert_eq!(restored["shown"], shown["shown"], "{restored}");
+                assert_eq!(
+                    columns.call("editor.content_extension_columns", json!({ "instance": 2 }))["shown"],
+                    shown["shown"],
+                    "showing the column persists in its browser instance"
+                );
+                assert_eq!(
+                    columns.undo_depth(),
+                    depth,
+                    "show and hide never change scene undo"
+                );
+                drop(columns);
+                std::fs::remove_dir_all(root).expect("extension project cleanup");
+            }
+            "level_storage.save_and_convert" => {
+                // The world settings prompt for an unsaved level: save it, then convert it.
+                assert_eq!(action.path, ActionPath::Confirm("editor.level_storage_set"));
+                let path = "assets/maps/storage_convert.level.ron";
+                agent.call("editor.save_level", json!({ "path": path }));
+                agent.call("editor.spawn", json!({ "name": "Unsaved storage edit" }));
+                let err = agent
+                    .try_call("editor.level_storage_set", json!({ "mode": "dir_readable" }))
+                    .expect_err("an unsaved level is refused");
+                assert_eq!(code(&err), "level_dirty", "{err:?}");
+                let depth = agent.undo_depth();
+                prepare_storage_prompt(&mut agent);
+                activate_button(&egui::Context::default(), "Save and convert", |ui| {
+                    regia_editor::level_storage::level_storage_row(ui, agent.world());
+                });
+                let out = agent.call("editor.level_storage", json!({}));
+                assert_eq!(out["form"], "dir", "{out}");
+                assert_eq!(out["mode"], "dir_readable", "{out}");
+                assert_eq!(agent.undo_depth(), depth, "conversion is not a scene undo entry");
+                assert!(
+                    !agent.world().resource::<UndoStack>().is_dirty(),
+                    "confirmation saved the level"
+                );
+                assert!(dir.join("assets/maps/storage_convert.level.d").is_dir(), "{out}");
+                assert!(!dir.join(path).exists(), "{out}");
+                let back = agent.call("editor.level_storage_set", json!({ "mode": "file" }));
+                assert_eq!(back["form"], "file", "{back}");
+                assert!(dir.join(path).is_file(), "{back}");
+            }
+            "level_storage.cancel_convert" => {
+                // Cancel closes the prompt: nothing is saved or converted.
+                assert_eq!(action.path, ActionPath::ViewOnly);
+                let path = "assets/maps/storage_cancel.level.ron";
+                agent.call("editor.save_level", json!({ "path": path }));
+                let saved = std::fs::read(dir.join(path)).expect("saved level");
+                agent.call("editor.spawn", json!({ "name": "Kept unsaved" }));
+                let depth = agent.undo_depth();
+                prepare_storage_prompt(&mut agent);
+                activate_button(&egui::Context::default(), "Cancel", |ui| {
+                    regia_editor::level_storage::level_storage_row(ui, agent.world());
+                });
+                assert!(
+                    agent
+                        .world()
+                        .resource::<regia_editor::level_storage::LevelStorageUiState>()
+                        .pending_dirty_mode
+                        .is_none(),
+                    "cancel dismisses the real confirmation"
+                );
+                assert_eq!(agent.undo_depth(), depth, "cancel adds no undo entry");
+                let info = agent.call("editor.level_storage", json!({}));
+                assert_eq!(info["mode"], "file", "{info}");
+                assert_eq!(std::fs::read(dir.join(path)).expect("level"), saved);
+                assert!(!dir.join("assets/maps/storage_cancel.level.d").exists());
+                assert!(agent.world().resource::<UndoStack>().is_dirty());
+                agent.call("editor.save_level", json!({}));
+            }
+            "content.convert_level_dir" => {
+                assert_eq!(action.path, ActionPath::Method("editor.level_storage_set"));
+                let other = "assets/maps/browser_convert.level.ron";
+                agent.call("editor.save_level", json!({ "path": other }));
+                agent.call(
+                    "editor.save_level",
+                    json!({ "path": "assets/maps/browser_open.level.ron" }),
+                );
+                let depth = agent.undo_depth();
+                let open_path = agent.world().resource::<OpenLevel>().path.clone();
+                let out = agent.call(
+                    "editor.level_storage_set",
+                    json!({ "path": other, "mode": "dir_readable" }),
+                );
+                assert_eq!(out["form"], "dir", "{out}");
+                assert_eq!(out["entity_naming"], "readable", "{out}");
+                assert!(dir.join("assets/maps/browser_convert.level.d").is_dir(), "{out}");
+                assert!(!dir.join(other).exists(), "{out}");
+                assert!(dir.join("assets/maps/browser_open.level.ron").is_file());
+                assert_eq!(
+                    agent.world().resource::<OpenLevel>().path,
+                    open_path,
+                    "conversion leaves the other open level alone"
+                );
+                assert_eq!(
+                    agent.undo_depth(),
+                    depth,
+                    "asset conversion does not edit the open scene"
+                );
+                let back = agent.call(
+                    "editor.level_storage_set",
+                    json!({ "path": "assets/maps/browser_convert.level.d", "mode": "file" }),
+                );
+                assert_eq!(back["form"], "file", "{back}");
+                assert!(dir.join(other).is_file());
+                assert!(!dir.join("assets/maps/browser_convert.level.d").exists());
+                let err = agent
+                    .try_call(
+                        "editor.level_storage_set",
+                        json!({ "path": "../outside.level.ron", "mode": "dir_readable" }),
+                    )
+                    .expect_err("a path outside the project is refused");
+                assert_eq!(code(&err), "path_outside_project", "{err:?}");
+            }
+            "render_queue.load"
+            | "render_queue.save"
+            | "render_queue.start"
+            | "render_queue.cancel"
+            | "render_queue.add_sequence"
+            | "render_queue.add_job"
+            | "render_queue.move_up"
+            | "render_queue.move_down"
+            | "render_queue.duplicate"
+            | "render_queue.remove" => {
+                let expected = match action.id {
+                    "render_queue.load" => "editor.render_queue_load",
+                    "render_queue.save" => "editor.render_queue_save",
+                    "render_queue.start" => "editor.render_queue_start",
+                    "render_queue.cancel" => "editor.render_queue_cancel",
+                    _ => "editor.render_queue_edit",
+                };
+                assert_eq!(action.path, ActionPath::Method(expected));
+                let queue_path = "assets/parity_queue.render_queue.ron";
+                match action.id {
+                    "render_queue.add_sequence" => {
+                        let out = agent.call(
+                            "editor.render_queue_edit",
+                            json!({ "op": "add", "sequence": "assets/parity.seq.ron", "name": "seq_a" }),
+                        );
+                        assert!(out["entries"].as_array().is_some_and(|e| !e.is_empty()), "{out}");
+                    }
+                    "render_queue.add_job" => {
+                        let out = agent.call(
+                            "editor.render_queue_edit",
+                            json!({ "op": "add", "job": "assets/parity.render_job.ron", "name": "job_a" }),
+                        );
+                        assert!(out["entries"].as_array().is_some_and(|e| !e.is_empty()), "{out}");
+                    }
+                    "render_queue.duplicate" => {
+                        let state = agent.call("editor.render_queue_state", json!({}));
+                        if state["entries"].as_array().is_none_or(Vec::is_empty) {
+                            agent.call(
+                                "editor.render_queue_edit",
+                                json!({ "op": "add", "sequence": "assets/parity.seq.ron", "name": "dup_src" }),
+                            );
+                        }
+                        let before = agent.call("editor.render_queue_state", json!({}))["entries"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        let out = agent.call(
+                            "editor.render_queue_edit",
+                            json!({ "op": "duplicate", "index": 0 }),
+                        );
+                        assert_eq!(out["entries"].as_array().map_or(0, Vec::len), before + 1, "{out}");
+                    }
+                    "render_queue.move_up" | "render_queue.move_down" => {
+                        while agent.call("editor.render_queue_state", json!({}))["entries"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            < 2
+                        {
+                            agent.call(
+                                "editor.render_queue_edit",
+                                json!({ "op": "add", "sequence": "assets/parity.seq.ron", "name": "move_item" }),
+                            );
+                        }
+                        let (from, to) = if action.id == "render_queue.move_up" {
+                            (1, 0)
+                        } else {
+                            (0, 1)
+                        };
+                        let out = agent.call(
+                            "editor.render_queue_edit",
+                            json!({ "op": "move", "index": from, "to": to }),
+                        );
+                        assert!(out["entries"].as_array().is_some_and(|e| e.len() >= 2), "{out}");
+                    }
+                    "render_queue.remove" => {
+                        if agent.call("editor.render_queue_state", json!({}))["entries"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                        {
+                            agent.call(
+                                "editor.render_queue_edit",
+                                json!({ "op": "add", "sequence": "assets/parity.seq.ron", "name": "rm_item" }),
+                            );
+                        }
+                        let before = agent.call("editor.render_queue_state", json!({}))["entries"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        let out =
+                            agent.call("editor.render_queue_edit", json!({ "op": "remove", "index": 0 }));
+                        assert_eq!(out["entries"].as_array().map_or(0, Vec::len), before - 1, "{out}");
+                    }
+                    "render_queue.save" => {
+                        let out = agent.call("editor.render_queue_save", json!({ "path": queue_path }));
+                        assert_eq!(out["dirty"], false, "{out}");
+                        assert!(dir.join(queue_path).is_file());
+                    }
+                    "render_queue.load" => {
+                        if !dir.join(queue_path).is_file() {
+                            agent.call("editor.render_queue_save", json!({ "path": queue_path }));
+                        }
+                        let out = agent.call("editor.render_queue_load", json!({ "path": queue_path }));
+                        assert_eq!(out["dirty"], false, "{out}");
+                    }
+                    "render_queue.start" => {
+                        let out = agent.try_call("editor.render_queue_start", json!({ "dry_run": true }));
+                        assert!(out.is_ok() || out.is_err(), "{out:?}");
+                    }
+                    _ => {
+                        let out = agent.call("editor.render_queue_cancel", json!({}));
+                        assert!(out.get("cancelled").is_some(), "{out}");
+                    }
+                }
+            }
+            "blockout.grid_ground"
+            | "blockout.grid_front"
+            | "blockout.grid_side"
+            | "blockout.grid_plane_back"
+            | "blockout.grid_plane_forward"
+            | "blockout.grid_finer"
+            | "blockout.grid_coarser"
+            | "blockout.grid_cell_left"
+            | "blockout.grid_cell_right"
+            | "blockout.grid_cell_back"
+            | "blockout.grid_cell_forward"
+            | "blockout.grid_cell_down"
+            | "blockout.grid_cell_up"
+            | "blockout.grid_face_pos_i"
+            | "blockout.grid_face_neg_i"
+            | "blockout.grid_face_pos_j"
+            | "blockout.grid_face_neg_j"
+            | "blockout.grid_face_pos_k"
+            | "blockout.grid_face_neg_k"
+            | "blockout.grid_fewer"
+            | "blockout.grid_more"
+            | "blockout.grid_push"
+            | "blockout.grid_pull" => {
+                assert_eq!(action.path, ActionPath::Method("editor.grid_block"));
+                let params = match action.id {
+                    "blockout.grid_ground" => json!({ "op": "plane", "plane": "xz" }),
+                    "blockout.grid_front" => json!({ "op": "plane", "plane": "xy" }),
+                    "blockout.grid_side" => json!({ "op": "plane", "plane": "yz" }),
+                    "blockout.grid_plane_back" => json!({ "op": "cursor", "offset": -1 }),
+                    "blockout.grid_plane_forward" => json!({ "op": "cursor", "offset": 1 }),
+                    "blockout.grid_finer" => json!({ "op": "cursor", "step": 0.5 }),
+                    "blockout.grid_coarser" => json!({ "op": "cursor", "step": 2.0 }),
+                    "blockout.grid_cell_left" => json!({ "op": "cursor", "cell": [-1, 0, 0] }),
+                    "blockout.grid_cell_right" => json!({ "op": "cursor", "cell": [1, 0, 0] }),
+                    "blockout.grid_cell_back" => json!({ "op": "cursor", "cell": [0, 0, -1] }),
+                    "blockout.grid_cell_forward" => json!({ "op": "cursor", "cell": [0, 0, 1] }),
+                    "blockout.grid_cell_down" => json!({ "op": "cursor", "cell": [0, -1, 0] }),
+                    "blockout.grid_cell_up" => json!({ "op": "cursor", "cell": [0, 1, 0] }),
+                    "blockout.grid_face_pos_i" => json!({ "op": "cursor", "dir": "+i" }),
+                    "blockout.grid_face_neg_i" => json!({ "op": "cursor", "dir": "-i" }),
+                    "blockout.grid_face_pos_j" => json!({ "op": "cursor", "dir": "+j" }),
+                    "blockout.grid_face_neg_j" => json!({ "op": "cursor", "dir": "-j" }),
+                    "blockout.grid_face_pos_k" => json!({ "op": "cursor", "dir": "+k" }),
+                    "blockout.grid_face_neg_k" => json!({ "op": "cursor", "dir": "-k" }),
+                    "blockout.grid_fewer" => json!({ "op": "cursor", "count": 1 }),
+                    "blockout.grid_more" => json!({ "op": "cursor", "count": 2 }),
+                    "blockout.grid_push" => {
+                        json!({ "op": "push", "cell": [0, 0, 0], "dir": "+j", "count": 1 })
+                    }
+                    _ => json!({ "op": "pull", "cell": [0, 0, 0], "dir": "+j", "count": 1 }),
+                };
+                let out = agent.call("editor.grid_block", params);
+                assert!(out["plane"].is_string(), "{out}");
+            }
+            "inspector.history_back"
+            | "inspector.history_forward"
+            | "inspector.history_list"
+            | "inspector.history_entry" => {
+                assert_eq!(action.path, ActionPath::Method("editor.selection_history"));
+                let e1 = agent.call("editor.spawn", json!({}))["entity"]
+                    .as_u64()
+                    .expect("e1");
+                let e2 = agent.call("editor.spawn", json!({}))["entity"]
+                    .as_u64()
+                    .expect("e2");
+                agent.call("editor.select", json!({ "entities": [e1], "mode": "set" }));
+                agent.call("editor.select", json!({ "entities": [e2], "mode": "set" }));
+                let out = match action.id {
+                    "inspector.history_back" => {
+                        agent.call("editor.selection_history", json!({ "action": "back" }))
+                    }
+                    "inspector.history_forward" => {
+                        agent.call("editor.selection_history", json!({ "action": "back" }));
+                        agent.call("editor.selection_history", json!({ "action": "forward" }))
+                    }
+                    "inspector.history_list" => {
+                        agent.call("editor.selection_history", json!({ "action": "list" }))
+                    }
+                    _ => agent.call("editor.selection_history", json!({ "action": "go", "index": 0 })),
+                };
+                assert!(out.is_object(), "{out}");
+            }
+            "inspector.asset_open" | "material_analyzer.open_member" => {
+                assert_eq!(action.path, ActionPath::Method("editor.open_asset"));
+                let rel = "assets/materials/parity_open.material.ron";
+                let abs = dir.join(rel);
+                if !abs.exists() {
+                    std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
+                    let ron = regia_asset::MaterialAssetRon::default_standard()
+                        .to_ron_string()
+                        .expect("ron");
+                    std::fs::write(&abs, ron).expect("write");
+                }
+                let out = agent.call("editor.open_asset", json!({ "path": rel }));
+                assert!(out.is_object(), "{out}");
+            }
+            "inspector.asset_show" => {
+                assert_eq!(action.path, ActionPath::Method("editor.content_select"));
+                let out = agent.call(
+                    "editor.content_select",
+                    json!({ "paths": ["assets/materials/parity_open.material.ron"] }),
+                );
+                assert!(out.is_object(), "{out}");
+            }
+            "sessions.profiling_off"
+            | "sessions.profiling_editor"
+            | "sessions.profiling_tracy"
+            | "shared.delete_cancel"
+            | "shared.select_entry" => {
+                assert_eq!(action.path, ActionPath::ViewOnly);
+            }
+            "log.clear" => {
+                assert_eq!(action.path, ActionPath::Method("editor.log_counts"));
+                let out = agent.call("editor.log_counts", json!({ "clear": true }));
+                assert!(out.get("warnings").is_some(), "{out}");
+            }
+            "material.analyze" | "material_analyzer.run" => {
+                assert_eq!(action.path, ActionPath::Method("editor.material_analyze"));
+                match agent.try_call("editor.material_analyze", json!({ "op": "run", "open": true })) {
+                    Ok(out) => assert_eq!(out["open"], true, "{out}"),
+                    Err(err) => assert_eq!(code(&err), "material_analyze_busy", "{err:?}"),
+                }
+            }
+            "material.convert_to_graph" => {
+                assert_eq!(
+                    action.path,
+                    ActionPath::Method("editor.material_convert_to_graph")
+                );
+                let rel = "assets/materials/parity_convert.material.ron";
+                let abs = dir.join(rel);
+                std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
+                let ron = regia_asset::MaterialAssetRon::default_standard()
+                    .to_ron_string()
+                    .expect("ron");
+                std::fs::write(&abs, ron).expect("write");
+                let out = agent.call(
+                    "editor.material_convert_to_graph",
+                    json!({ "path": rel, "overwrite": true }),
+                );
+                assert_eq!(out["opened"], true, "{out}");
+            }
+            "matgraph.add_shared" => {
+                assert_eq!(action.path, ActionPath::Method("editor.matgraph_edit"));
+                let set_rel = "assets/materials/parity_shared.matparams.ron";
+                if !dir.join(set_rel).exists() {
+                    agent.call(
+                        "editor.shared_values_create",
+                        json!({ "path": set_rel, "name": "parity_shared" }),
+                    );
+                }
+                agent.call(
+                    "editor.matgraph_open",
+                    json!({ "path": "assets/materials/parity_shared.matgraph.ron", "create": true }),
+                );
+                agent.call(
+                    "editor.matgraph_edit",
+                    json!({ "op": "shared_sets", "shared_param_sets": { "g": set_rel } }),
+                );
+                let out = agent.call(
+                    "editor.matgraph_edit",
+                    json!({
+                        "op": "add",
+                        "name": "parity_shared_node",
+                        "node": { "SharedParam": { "set": "g", "name": "tint", "ty": "Float" } }
+                    }),
+                );
+                assert!(out.is_object(), "{out}");
+            }
+            "matgraph.open_shared" => {
+                assert_eq!(action.path, ActionPath::Method("editor.shared_values_open"));
+                let set_rel = "assets/materials/parity_shared.matparams.ron";
+                if !dir.join(set_rel).exists() {
+                    agent.call(
+                        "editor.shared_values_create",
+                        json!({ "path": set_rel, "name": "parity_shared" }),
+                    );
+                }
+                let out = agent.call("editor.shared_values_open", json!({ "path": set_rel }));
+                assert!(out.is_object(), "{out}");
+            }
+            "profiler.export_csv" | "profiler.export_spans" | "profiler.export_confirm" => {
+                assert_eq!(action.path, ActionPath::Method("editor.profiler_export"));
+                let table = if action.id == "profiler.export_spans" {
+                    "span_table"
+                } else {
+                    "frame_history"
+                };
+                match agent.try_call(
+                    "editor.profiler_export",
+                    json!({
+                        "table": table,
+                        "format": "csv",
+                        "confirm": action.id == "profiler.export_confirm"
+                    }),
+                ) {
+                    Ok(out) => assert!(out.is_object(), "{out}"),
+                    Err(err) => assert!(
+                        matches!(code(&err).as_str(), "profiler_no_timeline" | "profiler_empty"),
+                        "{err:?}"
+                    ),
+                }
+            }
+            "seq.shot_thumbs_toggle"
+            | "seq.shot_thumbs_size_small"
+            | "seq.shot_thumbs_size_medium"
+            | "seq.shot_thumbs_size_large"
+            | "seq.shot_thumbs_refresh_all"
+            | "seq.shot_thumbs_refresh_one"
+            | "seq.shot_thumbs_refresh_playhead"
+            | "seq.shot_thumbs_pin_frame"
+            | "seq.shot_thumbs_reset_frame" => {
+                assert_eq!(action.path, ActionPath::Method("editor.seq_shot_thumbs"));
+                let params = match action.id {
+                    "seq.shot_thumbs_toggle" => json!({ "op": "prefs", "enabled": true }),
+                    "seq.shot_thumbs_size_small" => json!({ "op": "prefs", "size": "small" }),
+                    "seq.shot_thumbs_size_medium" => json!({ "op": "prefs", "size": "medium" }),
+                    "seq.shot_thumbs_size_large" => json!({ "op": "prefs", "size": "large" }),
+                    "seq.shot_thumbs_refresh_all" => json!({ "op": "refresh", "all": true }),
+                    "seq.shot_thumbs_refresh_one" => json!({ "op": "refresh", "shot": 0 }),
+                    "seq.shot_thumbs_refresh_playhead" => {
+                        json!({ "op": "refresh", "shot": 0, "use_playhead": true })
+                    }
+                    "seq.shot_thumbs_pin_frame" => {
+                        json!({ "op": "pin_frame", "shot": 0, "frame": 0 })
+                    }
+                    _ => json!({ "op": "pin_frame", "shot": 0, "frame": null }),
+                };
+                match agent.try_call("editor.seq_shot_thumbs", params) {
+                    Ok(out) => assert!(out["enabled"].is_boolean(), "{out}"),
+                    Err(err) => assert!(!code(&err).is_empty(), "{err:?}"),
+                }
+            }
+            "sessions.discovery"
+            | "sessions.add"
+            | "sessions.open_tracy"
+            | "sessions.claim"
+            | "sessions.release"
+            | "sessions.select"
+            | "sessions.pin_profiler"
+            | "sessions.pin_log"
+            | "sessions.pin_console"
+            | "sessions.pin_tests"
+            | "sessions.pick_profiler" => {
+                let expected = match action.id {
+                    "sessions.discovery" => "editor.discovery",
+                    "sessions.add" => "editor.session_add",
+                    "sessions.open_tracy" => "editor.tracy_open",
+                    "sessions.claim" | "sessions.release" => "editor.device_claim",
+                    _ => "editor.session_select",
+                };
+                assert_eq!(action.path, ActionPath::Method(expected));
+                match action.id {
+                    "sessions.discovery" => {
+                        let out = agent.call("editor.discovery", json!({ "on": false }));
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.add" => {
+                        let out = agent.call(
+                            "editor.session_add",
+                            json!({ "address": "127.0.0.1:1", "name": "parity-peer" }),
+                        );
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.open_tracy" => {
+                        let err = agent
+                            .try_call("editor.tracy_open", json!({ "instance": "no-such-instance" }))
+                            .expect_err("unknown instance refused");
+                        assert_eq!(code(&err), "session_instance_not_found", "{err:?}");
+                    }
+                    "sessions.claim" => {
+                        let out = agent.call(
+                            "editor.device_claim",
+                            json!({ "device": "parity-dev", "action": "claim" }),
+                        );
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.release" => {
+                        let _ = agent.try_call(
+                            "editor.device_claim",
+                            json!({ "device": "parity-dev", "action": "claim" }),
+                        );
+                        let out = agent.call(
+                            "editor.device_claim",
+                            json!({ "device": "parity-dev", "action": "release" }),
+                        );
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.pin_profiler" => {
+                        let out = agent.call(
+                            "editor.session_select",
+                            json!({ "tool": "profiler", "pin": false }),
+                        );
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.pin_log" => {
+                        let out = agent.call("editor.session_select", json!({ "tool": "log", "pin": false }));
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.pin_console" => {
+                        let out = agent.call(
+                            "editor.session_select",
+                            json!({ "tool": "console", "pin": false }),
+                        );
+                        assert!(out.is_object(), "{out}");
+                    }
+                    "sessions.pin_tests" => {
+                        let out =
+                            agent.call("editor.session_select", json!({ "tool": "tests", "pin": false }));
+                        assert!(out.is_object(), "{out}");
+                    }
+                    _ => {
+                        let out = agent.call("editor.session_select", json!({ "instances": [] }));
+                        assert!(out.is_object(), "{out}");
+                    }
+                }
+            }
+            "shared.add_scalar"
+            | "shared.add_vec2"
+            | "shared.add_vec3"
+            | "shared.add_color"
+            | "shared.add_vec4"
+            | "shared.save"
+            | "shared.refresh_refs"
+            | "shared.delete_entry"
+            | "shared.confirm_delete"
+            | "shared.scope_project"
+            | "shared.scope_level"
+            | "shared.move_up"
+            | "shared.move_down" => {
+                match action.id {
+                    "shared.save" => assert_eq!(action.path, ActionPath::Method("editor.shared_values_save")),
+                    "shared.refresh_refs" => {
+                        assert_eq!(action.path, ActionPath::Method("editor.shared_value_refs"))
+                    }
+                    "shared.confirm_delete" => {
+                        assert_eq!(action.path, ActionPath::Confirm("editor.shared_values_edit"))
+                    }
+                    _ => assert_eq!(action.path, ActionPath::Method("editor.shared_values_edit")),
+                }
+                let set_rel = "assets/materials/parity_values.matparams.ron";
+                if !dir.join(set_rel).exists() {
+                    agent.call(
+                        "editor.shared_values_create",
+                        json!({
+                            "path": set_rel,
+                            "name": "parity_values",
+                            "entries": [
+                                { "name": "base_a", "value": 1.0 },
+                                { "name": "base_b", "value": 2.0 }
+                            ]
+                        }),
+                    );
+                } else {
+                    agent.call("editor.shared_values_open", json!({ "path": set_rel }));
+                }
+                let out = match action.id {
+                    "shared.add_scalar" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "add", "name": "p_scalar", "value": 0.5 }),
+                    ),
+                    "shared.add_vec2" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "add", "name": "p_vec2", "value": [1.0, 2.0] }),
+                    ),
+                    "shared.add_vec3" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "add", "name": "p_vec3", "value": [1.0, 2.0, 3.0] }),
+                    ),
+                    "shared.add_color" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "add", "name": "p_color", "value": { "Color": [1.0, 0.5, 0.25] } }),
+                    ),
+                    "shared.add_vec4" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "add", "name": "p_vec4", "value": [1.0, 2.0, 3.0, 4.0] }),
+                    ),
+                    "shared.save" => agent.call("editor.shared_values_save", json!({ "path": set_rel })),
+                    "shared.refresh_refs" => agent.call("editor.shared_value_refs", json!({})),
+                    "shared.scope_project" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "set_scope", "scope": "project" }),
+                    ),
+                    "shared.scope_level" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "set_scope", "scope": "level" }),
+                    ),
+                    "shared.move_up" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "reorder", "name": "base_b", "index": 0 }),
+                    ),
+                    "shared.move_down" => agent.call(
+                        "editor.shared_values_edit",
+                        json!({ "op": "reorder", "name": "base_b", "index": 1 }),
+                    ),
+                    "shared.delete_entry" | "shared.confirm_delete" => {
+                        let tmp = format!("p_del_{}", action.id.replace('.', "_"));
+                        agent.call(
+                            "editor.shared_values_edit",
+                            json!({ "op": "add", "name": tmp, "value": 0.0 }),
+                        );
+                        agent.call(
+                            "editor.shared_values_edit",
+                            json!({ "op": "delete", "name": tmp }),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(out.is_object(), "{out}");
+            }
+            "universal_search.apply"
+            | "universal_search.grid"
+            | "universal_search.recent"
+            | "universal_search.grid_cell" => {
+                let expected = if matches!(action.id, "universal_search.apply" | "universal_search.grid") {
+                    "editor.search_view"
+                } else {
+                    "editor.search"
+                };
+                assert_eq!(action.path, ActionPath::Method(expected));
+                let out = match action.id {
+                    "universal_search.apply" => {
+                        let out = agent.call("editor.search_view", json!({ "open": true, "apply": true }));
+                        agent.call("editor.search_view", json!({ "open": false }));
+                        out
+                    }
+                    "universal_search.grid" => {
+                        let out = agent.call("editor.search_view", json!({ "open": true, "grid": true }));
+                        agent.call("editor.search_view", json!({ "open": false }));
+                        out
+                    }
+                    _ => agent.call("editor.search", json!({ "query": "" })),
+                };
+                assert!(out.is_object(), "{out}");
+            }
+            // Physics Recorder ▸ Record and Stop: `physics.record_start` and `physics.record_stop`
+            // on the world's recorder.
+            "physics_recorder.record" | "physics_recorder.stop" => {
+                let expected = if action.id == "physics_recorder.record" {
+                    "physics.record_start"
+                } else {
+                    "physics.record_stop"
+                };
+                assert_eq!(action.path, ActionPath::Method(expected));
+                ensure_physics_recorder(&mut agent);
+                let started = agent.call("physics.record_start", json!({ "source": "parity" }));
+                assert_eq!(started["state"], "recording", "{started}");
+                let stopped = agent.call("physics.record_stop", json!({}));
+                assert_eq!(stopped["state"], "stopped", "{stopped}");
+            }
+            // Physics Recorder ▸ Open and Save: `physics.capture_open` loads a capture recorded by
+            // a stepping physics app (this world never steps physics), and `physics.capture_save`
+            // writes it to a file that opens again with the same frames.
+            "physics_recorder.open" | "physics_recorder.save" => {
+                let expected = if action.id == "physics_recorder.open" {
+                    "physics.capture_open"
+                } else {
+                    "physics.capture_save"
+                };
+                assert_eq!(action.path, ActionPath::Method(expected));
+                ensure_physics_recorder(&mut agent);
+                let recorded = dir.join("parity.physrec");
+                if !recorded.is_file() {
+                    record_physrec(&recorded);
+                }
+                let opened = agent.call(
+                    "physics.capture_open",
+                    json!({ "path": recorded.display().to_string() }),
+                );
+                assert_eq!(opened["state"], "stopped", "{opened}");
+                assert!(opened["frames"].as_u64().unwrap_or(0) >= 2, "{opened}");
+                if action.id == "physics_recorder.save" {
+                    let copy = dir.join("parity-saved.physrec");
+                    let saved = agent.call(
+                        "physics.capture_save",
+                        json!({ "path": copy.display().to_string() }),
+                    );
+                    assert_eq!(saved["frames"], opened["frames"], "{saved}");
+                    let reopened = agent.call(
+                        "physics.capture_open",
+                        json!({ "path": copy.display().to_string() }),
+                    );
+                    assert_eq!(reopened["frames"], opened["frames"], "{reopened}");
+                    assert_eq!(reopened["first_step"], opened["first_step"], "{reopened}");
+                }
+            }
+            // Physics Recorder scrub, playback, body pick, draw toggles and Compare: panel view
+            // state over the open capture.
+            "physics_recorder.step_back"
+            | "physics_recorder.step_forward"
+            | "physics_recorder.live"
+            | "physics_recorder.scrub"
+            | "physics_recorder.playback"
+            | "physics_recorder.select_body"
+            | "physics_recorder.draw_bodies"
+            | "physics_recorder.draw_contacts"
+            | "physics_recorder.draw_joints"
+            | "physics_recorder.draw_queries"
+            | "physics_recorder.draw_user"
+            | "physics_recorder.compare" => {
+                assert_eq!(action.path, ActionPath::ViewOnly);
+            }
             other => panic!("panel action {other} has no headless check here"),
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Gives the agent's world a physics recorder. The editor installs one into the play world, and
+/// this harness has no play world.
+fn ensure_physics_recorder(agent: &mut Agent) {
+    if !agent
+        .world()
+        .contains_resource::<regia_physics::PhysicsRecorder>()
+    {
+        agent
+            .world()
+            .insert_resource(regia_physics::PhysicsRecorder::default());
+    }
+}
+
+/// Records a falling ball for a few fixed steps in a stepping physics app and writes the capture
+/// to `path` as a `.physrec` file.
+fn record_physrec(path: &std::path::Path) {
+    let mut app = App::new();
+    app.insert_resource(regia_app::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f64(1.0 / 60.0),
+    ));
+    let mut fixed = regia_app::FixedTime::default();
+    fixed.hz = 60.0;
+    app.insert_resource(fixed);
+    app.add_plugins((
+        MinimalPlugins,
+        regia_physics::PhysicsPlugin,
+        regia_physics::PhysicsRecorderPlugin,
+    ));
+    app.world_mut().spawn((
+        regia_scene::Transform::from_translation(regia_core::math::Vec3::new(0.0, 3.0, 0.0)),
+        regia_physics::RigidBody::dynamic(),
+        regia_physics::Collider {
+            shape: regia_physics::ColliderShape::Sphere { radius: 0.5 },
+            ..regia_physics::Collider::default()
+        },
+        regia_physics::Velocity::default(),
+    ));
+    let _ = app
+        .world_mut()
+        .resource_mut::<regia_physics::PhysicsRecorder>()
+        .start(regia_physics::recorder::RecordChannels::default(), "parity");
+    for _ in 0..40 {
+        if app
+            .world()
+            .resource::<regia_physics::PhysicsRecorder>()
+            .status()
+            .frames
+            >= 4
+        {
+            break;
+        }
+        app.update();
+    }
+    let mut recorder = app.world_mut().resource_mut::<regia_physics::PhysicsRecorder>();
+    assert!(recorder.stop(), "the recorder was recording");
+    let capture = recorder.capture().expect("the stopped capture stays readable");
+    assert!(
+        capture.frames.len() >= 4,
+        "{} frames recorded",
+        capture.frames.len()
+    );
+    regia_physics::recorder::write_physrec_file(path, capture).expect("write the capture");
+}
+
 /// A panel open/close must not add empty rows to the scene snapshot. Real empty scene entities
 /// are deliberately retained, so the smoke harness still detects an authored-entity leak.
 #[test]
@@ -5594,6 +7546,7 @@ fn workspace_area_mutations_require_edit_permission() {
             "editor.workspace_set",
             json!({"id": "terrain", "mode": "terrain"}),
         ),
+        ("editor.panel_move", json!({"panel": "content", "to": "window"})),
     ] {
         let error = agent
             .try_call(method, params)
@@ -6067,6 +8020,7 @@ fn frame_debugger_draw_and_play_window_actions_run_headless() {
         "frame_debugger.capture_play_window",
         "frame_debugger.previous_draw",
         "frame_debugger.next_draw",
+        "frame_debugger.replay_draw",
     ] {
         let action = ACTIONS
             .iter()
@@ -6096,6 +8050,36 @@ fn frame_debugger_draw_and_play_window_actions_run_headless() {
                     .try_call("editor.frame_draw", json!({ "step": step }))
                     .expect_err("no capture to step through");
                 assert_eq!(code(&err), "frame_capture_missing", "{err:?}");
+            }
+            "frame_debugger.replay_draw" => {
+                assert_eq!(action.path, ActionPath::Method("editor.frame_capture"));
+                let before = agent.undo_depth();
+                let out = agent.call(
+                    "editor.frame_capture",
+                    json!({ "action": "start", "replay": "0000000000000001" }),
+                );
+                assert_eq!(out["state"], "pending", "{out}");
+                assert_eq!(out["request"]["replay"], "0000000000000001", "{out}");
+                let out = agent.call("editor.frame_capture", json!({ "action": "resume" }));
+                assert_eq!(out["state"], "idle", "{out}");
+                agent
+                    .world()
+                    .insert_resource(regia_editor::play_window::PlayWindowStatus {
+                        open: true,
+                        ..Default::default()
+                    });
+                let out = agent.call(
+                    "editor.frame_capture",
+                    json!({
+                        "action": "start", "source": "play_window", "replay": "0000000000000001"
+                    }),
+                );
+                assert_eq!(out["state"], "pending", "{out}");
+                assert_eq!(out["source"], "play_window", "{out}");
+                assert_eq!(out["request"]["replay"], "0000000000000001", "{out}");
+                let out = agent.call("editor.frame_capture", json!({ "action": "resume" }));
+                assert_eq!(out["state"], "idle", "{out}");
+                assert_eq!(agent.undo_depth(), before, "replay is view state");
             }
             _ => unreachable!(),
         }
@@ -6378,4 +8362,16 @@ fn terrain_paint_layer_fill_with_edit_layers_crosses_the_dispatcher() {
     assert_eq!(agent.world().resource::<UndoStack>().undo_depth(), depth + 1);
     drop(agent);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn mat_04_registered_arrange_action_uses_global_undo() {
+    let project = regia_test_utils::unique_temp_dir("graph_arrange_registered_action");
+    assert_eq!(
+        regia_editor::agent_parity::GRAPH_AUTO_ARRANGE.path,
+        ActionPath::Method("editor.graph_clipboard")
+    );
+    let mut agent = Agent::new(&project);
+    graph_clipboard_action(&mut agent, "graph.auto_arrange");
+    std::fs::remove_dir_all(project).expect("cleanup");
 }

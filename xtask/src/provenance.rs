@@ -35,12 +35,16 @@ const CLASSES: &[&str] = &[
     "reader-builder",
     "regia-design",
     "licensed-vendor-sdk",
-    "do27-owner-code",
+    "owner-code",
 ];
 
-/// The copy exception for Direct Order 27 code (ADR-8012 part A-1). A `do27-owner-code`
-/// row must name it as `; approval: ADR-8012`.
-const DO27_APPROVAL: &str = "ADR-8012";
+/// The whole evidence of an `owner-code` row: such code carries no source name, path or commit.
+const OWNER_CODE_EVIDENCE: &str =
+    "the owner's own code, moved from a sibling project without attribution (project ruling 12-08)";
+
+/// [`OWNER_CODE_EVIDENCE`] as the public export rewrites it.
+const OWNER_CODE_EVIDENCE_EXPORTED: &str =
+    "the owner's own code, moved from a sibling project without attribution (project ruling 12-08)";
 
 /// Recorded approvals of a licensed vendor SDK (ADR-4931): the approval ADR, the license name and
 /// the license's public URL. A `licensed-vendor-sdk` row must name one approval here exactly,
@@ -162,11 +166,29 @@ fn has_public_page(source: &str) -> bool {
         .any(|part| public_page(part.trim_end_matches([',', ';', '.'])))
 }
 
+fn mentions_adr_1526(lower: &str) -> bool {
+    let needle = "adr-1526";
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find(needle) {
+        let pos = start + offset;
+        let end = pos + needle.len();
+        let preceded_by_alnum = pos > 0 && bytes[pos - 1].is_ascii_alphanumeric();
+        let followed_by_digit = bytes.get(end).is_some_and(u8::is_ascii_digit);
+        if !preceded_by_alnum && !followed_by_digit {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
 fn mentions_set(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["public-sources", "set area", "set spec", "set ids", "adr-1526"]
+    ["public-sources", "set area", "set spec", "set ids"]
         .iter()
         .any(|phrase| lower.contains(phrase))
+        || mentions_adr_1526(&lower)
 }
 
 fn has_spec_link(source: &str) -> bool {
@@ -216,16 +238,6 @@ fn vendor_sdk_approval(declaration: &str) -> Option<&'static (&'static str, &'st
     VENDOR_SDK_APPROVALS
         .iter()
         .find(|(approval, _, _)| *approval == adr.trim())
-}
-
-/// A DO27 commit in the evidence: an 8 to 40 digit lowercase hex token with at least one digit.
-fn has_commit_sha(evidence: &str) -> bool {
-    evidence.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
-        (8..=40).contains(&t.len())
-            && t.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && t.bytes().any(|b| b.is_ascii_digit())
-    })
 }
 
 /// Check the declarations in a Markdown provenance log without opening its cited sources.
@@ -331,28 +343,14 @@ fn check_log(text: &str, exported: bool) -> Report {
                 }
             }
         }
-        if class == "do27-owner-code" {
-            let approved = declaration
-                .split(';')
-                .skip(1)
-                .any(|term| term.trim().strip_prefix("approval: ") == Some(DO27_APPROVAL));
-            if !approved {
-                report.problem(
-                    number,
-                    "do27_approval",
-                    "cite the owner's DO27 copy exception using '; approval: ADR-8012'",
-                );
-            }
-            let marked = ["as-is", "adapt", "requirements"]
-                .iter()
-                .any(|mark| evidence.contains(mark));
-            if !has_commit_sha(evidence) || !marked {
-                report.problem(
-                    number,
-                    "do27_source",
-                    "name the DO27 crate, file, commit SHA and mark (as-is, adapt or requirements); the file also needs a [[do27]] row in docs/ported-sources.toml",
-                );
-            }
+        let owner_sentence = evidence.trim() == OWNER_CODE_EVIDENCE
+            || (exported && evidence.trim() == OWNER_CODE_EVIDENCE_EXPORTED);
+        if class == "owner-code" && !owner_sentence {
+            report.problem(
+                number,
+                "owner_code_evidence",
+                "an owner-code row states the fixed sentence and names no source, path or commit",
+            );
         }
         let cites_page = has_public_page(source) || (exported && source.contains(EXPORTED_ENGINE_PAGE));
         if mentions_set(line) && !cites_page {
@@ -481,39 +479,13 @@ mod tests {
     }
 
     #[test]
-    fn do27_owner_code_rows_need_the_owner_exception_sha_and_mark() {
-        let good = "[class: do27-owner-code; approval: ADR-8012] Direct Order 27 `ir-sim/src/math.rs` all, commit f7e8f4740, as-is";
-        let report = check_text(&log(good, "Copied under the owner's exception"));
+    fn owner_code_rows_carry_the_fixed_sentence_and_nothing_else() {
+        let good = format!("[class: owner-code] {OWNER_CODE_EVIDENCE}");
+        let report = check_text(&log(&good, "none"));
         assert!(report.findings.is_empty(), "{:?}", report.findings);
-        assert_eq!(report.classes.get("do27-owner-code"), Some(&1));
-        assert!(
-            codes(
-                "[class: do27-owner-code] Direct Order 27 `ir-sim/src/math.rs`, commit f7e8f4740, as-is",
-                ""
-            )
-            .contains(&"do27_approval")
-        );
-        assert!(
-            codes("[class: do27-owner-code; approval: ADR-2002] Direct Order 27 `ir-sim/src/math.rs`, commit f7e8f4740, adapt", "")
-                .contains(&"do27_approval")
-        );
-        assert!(
-            codes(
-                "[class: do27-owner-code; approval: ADR-8012] Direct Order 27 `ir-sim/src/math.rs`, as-is",
-                ""
-            )
-            .contains(&"do27_source"),
-            "a row without the commit fails"
-        );
-        assert!(
-            codes("[class: do27-owner-code; approval: ADR-8012] Direct Order 27 `ir-sim/src/math.rs`, commit f7e8f4740", "")
-                .contains(&"do27_source"),
-            "a row without the mark fails"
-        );
-        assert!(
-            codes("[class: regia-design; approval: ADR-8012] Original design", "").is_empty(),
-            "the approval term opens nothing for other classes"
-        );
+        assert_eq!(report.classes.get("owner-code"), Some(&1));
+        let named = format!("{good}; `src/math.rs`, commit f7e8f4740");
+        assert!(codes(&named, "").contains(&"owner_code_evidence"));
     }
 
     #[test]
@@ -545,6 +517,30 @@ mod tests {
         assert!(
             codes("[class: regia-design] Regia spec (set specs `area-one`)", "").contains(&"set_url_missing")
         );
+        assert!(
+            !codes(
+                "[class: regia-design] Own derivation (ADR-15263)",
+                "Original Rust"
+            )
+            .contains(&"set_url_missing")
+        );
+    }
+
+    /// The set decision is matched as a whole ADR number, so a record that cites a longer number
+    /// with the same leading digits is not taken for a set-derived one.
+    #[test]
+    fn a_longer_adr_number_is_not_the_set_decision() {
+        let longer = "[class: regia-design] Own derivation of a small input grammar (ADR-15263)";
+        assert_eq!(codes(longer, ""), Vec::<&str>::new());
+        assert!(!mentions_set(
+            "| Typed entry (ADR-15263) | scanner | ADR-152600 | notes |"
+        ));
+        for cited in ["(ADR-1526)", "ADR-1526.", "ADR-1526; area one", "adr-1526"] {
+            let source = format!("[class: regia-design] Regia spec {cited}");
+            assert!(codes(&source, "").contains(&"set_url_missing"), "{cited}");
+        }
+        assert!(mentions_set("ADR-15263 and ADR-1526"));
+        assert!(mentions_set("cites ADR-1526"));
     }
 
     /// ADR-11248: the public export replaces another engine's documentation URL with a
@@ -761,9 +757,6 @@ mod tests {
         let report = check(&root).expect("read the repository provenance log");
         assert!(report.findings.is_empty(), "{:#?}", report.findings);
         assert!(report.rows > 0);
-        // The L4 source revision is supplied as eight hex digits; shorter tokens are not revisions.
-        assert!(has_commit_sha("commit c7926b79"));
-        assert!(!has_commit_sha("commit c7926b7"));
     }
 
     /// The ADR-10185 source cell must be a valid provenance record (`check_text` reports nothing

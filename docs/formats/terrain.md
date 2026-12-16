@@ -145,7 +145,7 @@ shadows are below a shadow texel (gravel beyond ~40 m) with `shadow_max_lod` / `
 emit only what it changes. Scale is `min + (max − min) · uᵇ` with `b = scale_bias` (b > 1: mostly
 small rocks, a few big ones).
 
-**Meshes** (what DO27 drops in): glTF 2.0 per `docs/formats/gltf-conventions.md` — metres, +Y up;
+**Meshes** (what a partner game drops in): glTF 2.0 per `docs/formats/gltf-conventions.md` — metres, +Y up;
 pivot at the centre of the rock's base, at the height where it meets flat ground (the engine buries
 `sink` of the height below that); any facing (yaw is random); nominal size about 1 m (the scale
 range sets the real size). LODs: 1–4, authored as `<stem>_LOD0` … `_LOD3` nodes (LOD0 most
@@ -575,7 +575,7 @@ field is written when it is at the default. The example below is a valid v1 file
 (
     version: 1,
     chunk_m: 64.0,                       // render chunk side (default 64)
-    geom: (max_floors: 5),               // GeomSettings; every field optional, defaults are DO27's values
+    geom: (max_floors: 5),               // GeomSettings; every field optional, defaults are a partner game's values
     ground: Full,                        // or Nested(max_level: 2); authored, hashed, never switched by the cook
     ground_tile_cells: 64,               // power of two, 16..=256
     sections: (section_chord_m: 4.0, plug_length_m: 6.0),
@@ -605,9 +605,9 @@ version), `layout` (the Stage A `TunnelLayout`: `map_id`, its own layout `versio
 in Regia omits the last three. The cook samples the layout on the map's terrain and refuses an imported `sampled` block
 that disagrees (`passages_drift`).
 
-`regia terrain passages import <tunnels.json> [-o OUT] [--json]` converts DO27's `do27-tunnels/1` export to this file
+`regia terrain passages import <tunnels.json> [-o OUT] [--json]` converts a partner game's `partner-tunnels/1` export to this file
 (default `<map_id>.passages.ron` next to the input); `regia terrain passages export <file> [-o OUT]` writes the JSON back,
-byte for byte for an imported file (`passages_unsampled` for a Regia-authored one). `do27-tunnels/1` is a foreign host
+byte for byte for an imported file (`passages_unsampled` for a Regia-authored one). `partner-tunnels/1` is a foreign host
 format: Regia imports it and never freezes it.
 
 ## 13. Cooked mesh layers (`<map>.meshlayers`, format v2)
@@ -749,7 +749,7 @@ wire layout of this version does not change.
 
 ## 14. Cooked photoreal terrain (`terrain-index` v2, `terrain-final-heights` v1, ADR-8024)
 
-A host's package step (DO27) may cook a terrain whose final heights, holes and photoreal material it built itself,
+A host's package step (a partner game) may cook a terrain whose final heights, holes and photoreal material it built itself,
 through `regia_asset_pipeline::write_photoreal_terrain` (spec 26 § 7). Every file is a standard `.fckd` under a
 deterministic id derived from the map id, like § 9's.
 
@@ -900,7 +900,8 @@ presentation-only: no simulation, cook or runtime system reads them.
   `missing_pixels`.
 - `source`: `path`, `input_digest`, `content_digest`, `cols`, `rows`, `spacing_m`, `sample0_m`, `missing_samples`.
 - `settings`: `size`, `fit` (`stretch` | `preserve_aspect`), `relief`, `contour_step_m`, `blur_passes`, `light`,
-  `ambient`, `contrast`, `frame_pixels`.
+  `ambient`, `contrast`, `frame_pixels`, and optionally `layer` (`"shaded"` | `"slope"`, omitted when `"shaded"`)
+  and `passable_max_slope_deg` (strictly in `(0, 90)`, omitted when absent; ADR-14179).
 - `mapping`: `image_size`, `content_px` (`[x, y, width, height]` of the source rectangle), `world_min` and `world_max`
   (X/Z of the source rectangle's west/south and east/north edges: the outer cell edges, half a spacing beyond the first
   and last sample centers), `meters_per_pixel`. Coordinates are continuous pixels: `(0, 0)` is the top-left corner of
@@ -930,9 +931,12 @@ so an interrupted rename never passes for a published pair; a publish whose key 
 
 Version 2 adds `descriptor_digest` and is the registered format `terrain-overview` (ADR-10404). The cache
 reader does not migrate: a version other than 2 (`terrain_overview_version`), an unknown top-level key
-(`terrain_overview_unknown_field`) or a digest that does not match (`terrain_overview_digest`) is a cache
-miss, and the pair bakes again. A descriptor over 1 MiB (1048576 bytes) is refused for its size
-(`terrain_overview_limit`) before it is parsed (ADR-10446). `regia upgrade-project` migrates a version 1 file to version 2: it drops
-unknown top-level keys, sets `overview_descriptor` to 2 and stamps `descriptor_digest`. A future shape
-change bumps `overview_descriptor` (`docs/specs/12-assets.md` § 4a). Slope and passability
-layers will reach overviews only through the C-19 adapter, not through this descriptor.
+(`terrain_overview_unknown_field`), a digest that does not match (`terrain_overview_digest`) or malformed
+`settings` (`terrain_overview_settings`: non-object `settings`, unknown `layer` or out-of-range
+`passable_max_slope_deg`, ADR-14632) is a cache miss, and the pair bakes again. A descriptor over 1 MiB
+(1048576 bytes) is refused for its size (`terrain_overview_limit`) before it is parsed (ADR-10446).
+`regia upgrade-project` migrates a version 1 file to version 2: it drops unknown top-level keys, sets
+`overview_descriptor` to 2 and stamps `descriptor_digest`. A future shape change bumps
+`overview_descriptor` (`docs/specs/12-assets.md` § 4a). Optional `settings.layer` and
+`settings.passable_max_slope_deg` stay under version 2 because shaded bakes without a hatch omit both keys
+and keep their descriptor bytes and cache key unchanged (ADR-14179).

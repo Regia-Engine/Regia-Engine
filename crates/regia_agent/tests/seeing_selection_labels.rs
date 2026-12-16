@@ -118,11 +118,7 @@ fn selection_and_labels_overlays_draw_over_the_runtime_capture() {
         project_dir: Some(project.clone()),
     })
     .insert_resource(deterministic_settings())
-    .insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    .insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     let eye = Transform::from_translation(Vec3::new(0.0, 0.0, 3.0));
     app.world_mut().spawn((
         eye,

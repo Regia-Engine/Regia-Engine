@@ -43,11 +43,13 @@ use std::collections::BTreeMap;
 use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
 
-/// Current `.matgraph.ron` version.
-pub const MATGRAPH_FORMAT_VERSION: u32 = 6;
+/// Current `.matgraph.ron` version (v7: shared parameter sets, layer stack, named reroutes,
+/// and inline material function library metadata, ADR-14432).
+pub const MATGRAPH_FORMAT_VERSION: u32 = 7;
 
-/// Current `.matfunc.ron` version.
-pub const MATFUNC_FORMAT_VERSION: u32 = 5;
+/// Current `.matfunc.ron` version (v6: library metadata, optional inputs with defaults, shared
+/// parameter and named reroute node kinds, ADR-14432).
+pub const MATFUNC_FORMAT_VERSION: u32 = 6;
 
 /// Errors reading or writing a material graph file.
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +100,13 @@ pub struct MaterialGraph {
     /// `.matfunc.ron` file the loader resolves ([`MaterialGraph::resolve_function_files`]).
     #[serde(default)]
     pub functions: BTreeMap<String, FunctionSource>,
+    /// Named project-wide shared parameter sets (`.matparams.ron` paths, v7, MAT-07):
+    /// alias -> project-relative `.matparams.ron` path. Left out when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_param_sets: BTreeMap<String, String>,
+    /// Stacked material layers blended onto this material (v7, MAT-10). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<crate::layer::MaterialLayerSlot>,
     /// Nodes by name. Inputs refer to other nodes by name.
     pub nodes: BTreeMap<String, Node>,
     /// Which node drives each surface output. Unset outputs keep the contract default.
@@ -368,14 +377,38 @@ pub enum FunctionSource {
     File(String),
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One input of a material function.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FunctionInput {
     /// Name used by `Input` nodes inside the function and by `Call` arguments.
     pub name: String,
     /// The argument's type (checked at each call).
     pub ty: ValueType,
+    /// Whether callers may omit this input and fall back to [`Self::default`] (v6, MAT-14).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+    /// Preview and fallback value when [`Self::optional`] is `true` and a call omits this input
+    /// (v6, MAT-14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<ParamValue>,
+}
+
+impl FunctionInput {
+    /// Creates a required function input with no default value.
+    #[must_use]
+    pub fn new(name: impl Into<String>, ty: ValueType) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            optional: false,
+            default: None,
+        }
+    }
 }
 
 /// A material function (sub-graph): named inputs, a node map and named outputs. A `Call`
@@ -392,6 +425,15 @@ pub struct MaterialFunction {
     /// Display name.
     #[serde(default)]
     pub name: String,
+    /// Library category shown in the editor's add-node search (v6, MAT-14; empty = uncategorized).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    /// Short description shown in the editor's add-node search (v6, MAT-14).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Whether this function is exposed in the editor's add-node library search (v6, MAT-14).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expose_to_library: bool,
     /// Inputs, in order.
     #[serde(default)]
     pub inputs: Vec<FunctionInput>,
@@ -474,6 +516,11 @@ pub fn builtin_function_migrations() -> &'static [VersionStep<MaterialFunction>]
             to: 5,
             migrate: matfunc_v4_to_v5,
         },
+        VersionStep {
+            from: 5,
+            to: 6,
+            migrate: matfunc_v5_to_v6,
+        },
     ]
 }
 
@@ -492,6 +539,13 @@ fn matfunc_v3_to_v4(_function: &mut MaterialFunction) -> Result<(), String> {
 /// `.matfunc.ron` v4 → v5: v5 only adds the optional `outputs` of a Code node (matgraph v6,
 /// ADR-10496), empty by default with the v4 meaning; a v4 function reads unchanged.
 fn matfunc_v4_to_v5(_function: &mut MaterialFunction) -> Result<(), String> {
+    Ok(())
+}
+
+/// `.matfunc.ron` v5 → v6 (ADR-14432): v6 adds optional library metadata (`category`,
+/// `description`, `expose_to_library`), optional function input defaults, and `SharedParam` /
+/// `NamedRerouteDecl` / `NamedRerouteUse` node kinds; a v5 function reads unchanged.
+fn matfunc_v5_to_v6(_function: &mut MaterialFunction) -> Result<(), String> {
     Ok(())
 }
 
@@ -515,6 +569,7 @@ pub fn matfunc_schema_fingerprint() -> String {
         serde_field_names::<CodeInput>(),
         serde_field_names::<CodeOutput>(),
         serde_variant_names::<ValueType>(),
+        serde_variant_names::<ParamValue>(),
         serde_variant_names::<Node>(),
         serde_variant_shapes::<Node>(),
         serde_variant_names::<Channel>(),
@@ -925,6 +980,27 @@ pub enum Node {
         /// assigning them).
         code: String,
     },
+
+    // -- v7 (matfunc v6, ADR-14432) -----------------------------------------
+    /// Reads one entry from a project-wide shared parameter set (`.matparams.ron`, MAT-07).
+    SharedParam {
+        /// Alias in [`MaterialGraph::shared_param_sets`] or project-relative `.matparams.ron` path.
+        set: String,
+        /// Parameter name within the set.
+        name: String,
+        /// Expected value type of the parameter.
+        ty: ValueType,
+    },
+    /// Declares a named reroute value bound to `input` (MAT-11): readers reference `name` via
+    /// [`Node::NamedRerouteUse`] without drawing a long wire.
+    NamedRerouteDecl {
+        /// Unique reroute name within the graph or function.
+        name: String,
+        /// Input node whose value is aliased.
+        input: String,
+    },
+    /// Reads the value declared by a matching [`Node::NamedRerouteDecl`] (MAT-11).
+    NamedRerouteUse(String),
 }
 
 fn default_octaves() -> u32 {
@@ -959,6 +1035,8 @@ impl Node {
             | Self::Time
             | Self::Wind
             | Self::Param(_)
+            | Self::SharedParam { .. }
+            | Self::NamedRerouteUse(_)
             | Self::Input(_)
             | Self::Float(_)
             | Self::Vec2(_)
@@ -994,7 +1072,9 @@ impl Node {
             | Self::Cos(x)
             | Self::Frac(x)
             | Self::UnpackNormal(x) => vec![x.as_str()],
-            Self::Swizzle { input, .. } | Self::Noise { input, .. } => vec![input.as_str()],
+            Self::Swizzle { input, .. }
+            | Self::Noise { input, .. }
+            | Self::NamedRerouteDecl { input, .. } => vec![input.as_str()],
             Self::Switch { on, off, .. } => vec![on.as_str(), off.as_str()],
             Self::Call { args, .. } => args.values().map(String::as_str).collect(),
             Self::Code { inputs, .. } => inputs.iter().map(|i| i.node.as_str()).collect(),
@@ -1032,6 +1112,8 @@ impl Node {
             | Self::Time
             | Self::Wind
             | Self::Param(_)
+            | Self::SharedParam { .. }
+            | Self::NamedRerouteUse(_)
             | Self::Input(_)
             | Self::Float(_)
             | Self::Vec2(_)
@@ -1080,7 +1162,9 @@ impl Node {
             | Self::Cos(x)
             | Self::Frac(x)
             | Self::UnpackNormal(x) => f(x),
-            Self::Swizzle { input, .. } | Self::Noise { input, .. } => f(input),
+            Self::Swizzle { input, .. }
+            | Self::Noise { input, .. }
+            | Self::NamedRerouteDecl { input, .. } => f(input),
             Self::Fresnel { power } => f(power),
             Self::HeightBlend {
                 a,
@@ -1177,6 +1261,9 @@ impl Node {
             Self::Wind => "Wind",
             Self::Noise { .. } => "Noise",
             Self::Code { .. } => "Code",
+            Self::SharedParam { .. } => "SharedParam",
+            Self::NamedRerouteDecl { .. } => "NamedRerouteDecl",
+            Self::NamedRerouteUse(_) => "NamedRerouteUse",
         }
     }
 }
@@ -1296,6 +1383,8 @@ impl MaterialGraph {
             textures: Vec::new(),
             switches: Vec::new(),
             functions: BTreeMap::new(),
+            shared_param_sets: BTreeMap::new(),
+            layers: Vec::new(),
             nodes: BTreeMap::new(),
             output: SurfaceOutputs::default(),
             shading: Shading::default(),
@@ -1323,7 +1412,31 @@ impl MaterialGraph {
         if let Some(error) = graph.switch_tier_error() {
             return Err(FormatError::Param(error));
         }
+        if let Some(error) = graph.layer_slot_error() {
+            return Err(FormatError::Param(error));
+        }
         Ok(graph)
+    }
+
+    /// The first invalid [`MaterialGraph::layers`] entry, as "layer `name`: why", or `None`. A
+    /// slot needs a `.matlayer.ron` path, a finite weight in `0..=1` and finite overrides (the
+    /// finite-number rule of ADR-2077: a NaN weight or override would reach the blend). The
+    /// loader refuses such a file.
+    #[must_use]
+    pub fn layer_slot_error(&self) -> Option<String> {
+        self.layers.iter().find_map(|slot| {
+            let why = if slot.layer.is_empty() {
+                Some("needs a `.matlayer.ron` path".to_string())
+            } else if !(slot.weight.is_finite() && (0.0..=1.0).contains(&slot.weight)) {
+                Some(format!("weight {} is not in 0..=1", slot.weight))
+            } else {
+                slot.param_overrides
+                    .iter()
+                    .find(|(_, v)| !v.is_finite())
+                    .map(|(key, _)| format!("override `{key}` is not finite"))
+            };
+            why.map(|why| format!("layer `{}`: {why}", slot.name))
+        })
     }
 
     /// The first switch naming an unknown tier ([`SwitchDecl::unknown_tier`]), as
@@ -1480,6 +1593,13 @@ fn v5_to_v6(_graph: &mut MaterialGraph) -> Result<(), String> {
     Ok(())
 }
 
+/// v6 → v7 (ADR-14432): v7 adds optional `shared_param_sets`, `layers`, `SharedParam` /
+/// `NamedRerouteDecl` / `NamedRerouteUse` node kinds, and inline function library metadata;
+/// a v6 file reads unchanged.
+fn v6_to_v7(_graph: &mut MaterialGraph) -> Result<(), String> {
+    Ok(())
+}
+
 /// The built-in migrator chain for `.matgraph.ron` (the matching rows live in
 /// `regia upgrade-project`).
 #[must_use]
@@ -1510,6 +1630,11 @@ pub fn builtin_migrations() -> &'static [VersionStep<MaterialGraph>] {
             to: 6,
             migrate: v5_to_v6,
         },
+        VersionStep {
+            from: 6,
+            to: 7,
+            migrate: v6_to_v7,
+        },
     ]
 }
 
@@ -1537,6 +1662,7 @@ pub fn matgraph_schema_fingerprint() -> String {
         serde_field_names::<FunctionInput>(),
         serde_field_names::<CodeInput>(),
         serde_field_names::<CodeOutput>(),
+        serde_field_names::<crate::layer::MaterialLayerSlot>(),
         serde_field_names::<SurfaceOutputs>(),
         serde_field_names::<Shading>(),
         serde_variant_names::<FunctionSource>(),
@@ -1660,8 +1786,8 @@ mod tests {
         assert_eq!(function.format_version, MATFUNC_FORMAT_VERSION);
         let v2 = v1.replace("format_version: 1", "format_version: 2");
         assert_eq!(function, MaterialFunction::from_ron(&v2).expect("v2 parses"));
-        assert_eq!(matfunc_migration_sources(), vec![1, 2, 3, 4]);
-        // A v2 function may read the wind; a v6 file is newer than this engine.
+        assert_eq!(matfunc_migration_sources(), vec![1, 2, 3, 4, 5]);
+        // A v2 function may read the wind; a version above current is newer than this engine.
         let windy = r#"(
             format_version: 2,
             nodes: { "w": Wind, "speed": Length("w") },
@@ -1669,10 +1795,11 @@ mod tests {
         )"#;
         let windy = MaterialFunction::from_ron(windy).expect("v2 with Wind parses");
         assert_eq!(windy.nodes["w"], Node::Wind);
-        let newer = v2.replace("format_version: 2", "format_version: 6");
+        let next = MATFUNC_FORMAT_VERSION + 1;
+        let newer = v2.replace("format_version: 2", &format!("format_version: {next}"));
         assert!(matches!(
             MaterialFunction::from_ron(&newer),
-            Err(FormatError::NewerVersion { found: 6, .. })
+            Err(FormatError::NewerVersion { found, .. }) if found == next
         ));
     }
 
@@ -1780,8 +1907,8 @@ mod tests {
         ] {
             assert!(fingerprint.contains(kind), "{kind} missing from {fingerprint}");
         }
-        assert_eq!(matgraph_migration_sources(), vec![1, 2, 3, 4, 5]);
-        assert_eq!(matfunc_migration_sources(), vec![1, 2, 3, 4]);
+        assert_eq!(matgraph_migration_sources(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(matfunc_migration_sources(), vec![1, 2, 3, 4, 5]);
         assert!(matfunc_schema_fingerprint().contains("Input"));
         assert!(
             matfunc_schema_fingerprint().contains("Wind"),
@@ -1796,8 +1923,8 @@ mod tests {
     /// versions, and a v4 graph with noise round-trips.
     #[test]
     fn v2_graphs_and_v1_functions_read_unchanged_and_noise_round_trips() {
-        assert_eq!(MATGRAPH_FORMAT_VERSION, 6);
-        assert_eq!(MATFUNC_FORMAT_VERSION, 5);
+        assert_eq!(MATGRAPH_FORMAT_VERSION, 7);
+        assert_eq!(MATFUNC_FORMAT_VERSION, 6);
         let v2 = MaterialGraph::from_ron(MINIMAL).expect("v2 parses");
         assert_eq!(v2.format_version, MATGRAPH_FORMAT_VERSION);
         let v3 = MaterialGraph::from_ron(&MINIMAL.replace("format_version: 2,", "format_version: 3,"))
@@ -1834,9 +1961,14 @@ mod tests {
         assert_eq!(noisy.nodes["n"].inputs(), vec!["uv"]);
         let text = noisy.to_ron().expect("write");
         assert_eq!(MaterialGraph::from_ron(&text).expect("reparse"), noisy);
-        // A v3 reader refuses it; this engine refuses a v7.
-        let err = MaterialGraph::from_ron("(format_version: 7, nodes: {}, output: ())").expect_err("newer");
-        assert!(matches!(err, FormatError::NewerVersion { found: 7, .. }), "{err}");
+        // A v3 reader refuses it; this engine refuses a version newer than current.
+        let newer = MATGRAPH_FORMAT_VERSION + 1;
+        let err = MaterialGraph::from_ron(&format!("(format_version: {newer}, nodes: {{}}, output: ())"))
+            .expect_err("newer");
+        assert!(
+            matches!(err, FormatError::NewerVersion { found, .. } if found == newer),
+            "{err}"
+        );
     }
 
     /// v5 only adds the `Code` node (ADR-7852): a v4 graph and a v3 function read unchanged,

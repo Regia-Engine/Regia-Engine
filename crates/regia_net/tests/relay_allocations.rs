@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Relay protocol 2 allocations over real UDP on 127.0.0.1 (spec 120 § 10.6, ADR-7982, DO27 need
+//! Relay protocol 2 allocations over real UDP on 127.0.0.1 (spec 120 § 10.6, ADR-7982, a partner game need
 //! "net-relay-many-clients"): one host, 32 relayed clients, each on its own allocation port, every
 //! link sealed (`CryptoMode::Required`). The 33rd client over a per-host cap of 32 is refused with
 //! `Full`, a forger on a third address cannot spend or block an allocation, and a protocol 1 peer

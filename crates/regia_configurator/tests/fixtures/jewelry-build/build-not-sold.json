@@ -28,7 +28,7 @@
   },
   "resolution": {
     "cart_lines": [],
-    "cart_mode": "shopify_lines",
+    "cart_mode": "storefront_lines",
     "made_to_order_line": null,
     "orderable": false,
     "reasons": [
@@ -38,7 +38,7 @@
     "statement": "",
     "variant_key": null
   },
-  "schema": "jewelry.build/1",
+  "schema": "jewelry.build/2",
   "sku": null,
   "snapshot_id": "2026-11-04-000000000000",
   "wear": {

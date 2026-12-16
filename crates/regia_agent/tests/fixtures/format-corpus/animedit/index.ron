@@ -11,7 +11,13 @@
             version: 2,
             file: "v2.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: v2 per-clip end crop (trim_end) and stretch (time_scale)",
+            exercises: "v2: per-clip end crop (trim_end) and stretch (time_scale)",
+        ),
+        (
+            version: 2,
+            file: "v2-extrap-ranged.ron",
+            origin: "handwritten for ADR-14432 (v2 additive fold, format batch 3)",
+            exercises: "v2 fold: ranged notifies (Notify::duration) and curve/property-track pre/post extrapolation",
         ),
     ],
 )

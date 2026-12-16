@@ -116,8 +116,8 @@ fn children(app: &App, e: Entity) -> Vec<Entity> {
 fn the_parity_fixture_parses_and_writes_back_to_the_same_document() {
     let file = parse_ui_ron(PARITY, "parity.ui.ron", &UiMigrators::default()).unwrap();
     assert_eq!(
-        file.version, 12,
-        "the fold kept v11 (ADR-7724); the v11 file loads as v12 (ADR-10499)"
+        file.version, 13,
+        "the fold kept v11 (ADR-7724); the v11 file loads as v13 (ADR-10499, ADR-14598)"
     );
     let body = &file.root.children[1];
     let Some(WidgetDef::Split(split)) = &body.widget else {
@@ -179,7 +179,7 @@ fn earlier_v11_and_v10_files_read_with_the_same_meaning() {
 
     let upgraded = upgrade_ui_ron(FROZEN_V10, "v10.ron").unwrap();
     let v10 = parse_ui_ron(&upgraded, "v10.ron", &UiMigrators::default()).unwrap();
-    assert_eq!(v10.version, 12);
+    assert_eq!(v10.version, 13);
     assert_eq!(
         upgrade_ui_ron(&upgraded, "v10.ron").unwrap(),
         upgraded,

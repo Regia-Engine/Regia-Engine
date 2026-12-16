@@ -224,6 +224,31 @@ pub fn quat_from_rotation_z(angle: f32) -> Quat {
     Quat::from_xyzw(0.0, 0.0, s, c)
 }
 
+/// Normalize a quaternion whose squared length is finite and positive.
+/// The four squared components are summed as `(x² + z²) + (y² + w²)`, then each component
+/// is divided by the length. This fixes the rounding order across SIMD backends.
+#[inline]
+#[must_use]
+pub fn quat_normalize(q: Quat) -> Quat {
+    q / quat_dot(q, q).sqrt()
+}
+
+/// Shortest rotation between unit directions, including the parallel and antiparallel limits.
+#[inline]
+#[must_use]
+pub fn quat_from_rotation_arc(from: Vec3, to: Vec3) -> Quat {
+    let cosine = from.dot(to);
+    let parallel = 1.0 - 2.0 * f32::EPSILON;
+    if cosine > parallel {
+        return Quat::IDENTITY;
+    }
+    if cosine < -parallel {
+        return quat_from_axis_angle(from.any_orthonormal_vector(), std::f32::consts::PI);
+    }
+    let axis = from.cross(to);
+    quat_normalize(Quat::from_xyzw(axis.x, axis.y, axis.z, 1.0 + cosine))
+}
+
 /// Spherical interpolation through the shared deterministic f64 quaternion kernel.
 ///
 /// Uses the same shortest-path and near-parallel contract as [`super::det_slerp`], so
@@ -823,6 +848,17 @@ mod framework_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortest_arc_covers_parallel_general_and_opposite_directions() {
+        let from = Vec3::new(1.0, -2.0, 3.0).normalize();
+        assert_eq!(quat_from_rotation_arc(from, from), Quat::IDENTITY);
+        for to in [Vec3::Y, -from] {
+            let rotation = quat_from_rotation_arc(from, to);
+            assert!((rotation.length() - 1.0).abs() < 2.0 * f32::EPSILON);
+            assert!((rotation * from - to).length() < 1e-6);
+        }
+    }
 
     /// The fixed accuracy grids: deterministic inputs, no clocks.
     #[test]

@@ -64,6 +64,9 @@ fn child() -> Sequence {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
             Track {
                 name: "drift".into(),
@@ -78,6 +81,9 @@ fn child() -> Sequence {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
             Track {
                 name: "flicker".into(),
@@ -96,6 +102,9 @@ fn child() -> Sequence {
                 }]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
             Track {
                 name: "hum".into(),
@@ -116,6 +125,9 @@ fn child() -> Sequence {
                 }]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
             Track {
                 name: "wall".into(),
@@ -132,6 +144,9 @@ fn child() -> Sequence {
                 }]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
             // Back into the input: the walk must skip it, not loop.
             Track {
@@ -150,6 +165,9 @@ fn child() -> Sequence {
                 }]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
         ],
         ..Sequence::default()
@@ -171,6 +189,7 @@ fn sample_times(sequence: &Sequence) -> Vec<f64> {
             Channel::Sub(s) => events.extend(s.iter().flat_map(|s| [s.start, s.end])),
             Channel::Video(s) => events.extend(s.iter().flat_map(|s| [s.start, s.end])),
             Channel::Event(keys) => events.extend(keys.iter().map(|k| k.time)),
+            Channel::Effect(s) => events.extend(s.iter().flat_map(|s| [s.start, s.end])),
         }
     }
     events.extend(sequence.markers.iter().map(|m| m.time));
@@ -327,6 +346,7 @@ fn check_section_edits(sequence: &Sequence) -> Result<(), String> {
             Channel::Audio(s) => s.first().map(|s| (s.start, s.end)),
             Channel::Sub(s) => s.first().map(|s| (s.start, s.end)),
             Channel::Video(s) => s.first().map(|s| (s.start, s.end)),
+            Channel::Effect(s) => s.first().map(|s| (s.start, s.end)),
             Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => None,
         };
         let Some((start, end)) = span else { continue };

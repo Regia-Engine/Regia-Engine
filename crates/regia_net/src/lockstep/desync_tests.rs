@@ -106,6 +106,8 @@ struct Link {
     loss_per_mille: u64,
     rng: u64,
     queue: VecDeque<(u64, Lane, Vec<u8>)>,
+    /// FNV-1a over every datagram and stream payload handed to the link, in order.
+    sent: u64,
 }
 
 impl Link {
@@ -115,6 +117,7 @@ impl Link {
             loss_per_mille,
             rng: seed,
             queue: VecDeque::new(),
+            sent: 0xcbf2_9ce4_8422_2325,
         }
     }
 
@@ -128,6 +131,9 @@ impl Link {
     }
 
     fn send(&mut self, now: u64, out: Outgoing) {
+        for byte in std::iter::once(u8::from(out.lane == Lane::Stream)).chain(out.bytes.iter().copied()) {
+            self.sent = (self.sent ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
         if out.lane == Lane::Datagram && self.next() % 1000 < self.loss_per_mille {
             return;
         }
@@ -1174,4 +1180,128 @@ fn a_healed_host_self_check_does_not_move_the_next_seats_first_diverged_tick() {
         "the probe names seat 2's drift, not a tick the host's ring held from before its replay: {later:?}"
     );
     rig.assert_stepped_in_order(&[0, 1, 2, 3], 300);
+}
+
+/// One `regia::net::tick_hash` line: the seat (the host logs its local seat), the tick and the
+/// logged hash text.
+type HashLine = (Option<u64>, Option<u64>, String);
+
+/// Collects every event under [`TICK_HASH_LOG_TARGET`] on this thread.
+struct TickHashLines(std::sync::Arc<std::sync::Mutex<Vec<HashLine>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TickHashLines {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(HashLine);
+        impl tracing::field::Visit for Fields {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                match field.name() {
+                    "seat" => self.0.0 = Some(value),
+                    "tick" => self.0.1 = Some(value),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "hash" {
+                    self.0.2 = format!("{value:?}");
+                }
+            }
+        }
+        if event.metadata().target() != TICK_HASH_LOG_TARGET {
+            return;
+        }
+        let mut fields = Fields((None, None, String::new()));
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fields.0);
+    }
+}
+
+/// What a match leaves behind that the tick-hash log must not change: every simulation's rows,
+/// the bytes each link carried, the verdicts and the agreed checkpoint count.
+type MatchTrace = (
+    BTreeMap<u64, Vec<(Voter, [u64; 4])>>,
+    Vec<u64>,
+    Vec<DesyncVerdict>,
+    u64,
+);
+
+/// Runs the injected-desync match with the tick-hash log on or off everywhere, capturing the log.
+fn traced_match(log: bool) -> (MatchTrace, Vec<HashLine>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(TickHashLines(lines.clone()));
+    // A second live dispatcher keeps the callsite interest a union over dispatchers, so a callsite
+    // another test thread registered first without a subscriber is not cached as never-enabled.
+    let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let trace = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        let mut rig = Rig::new(config(), 0);
+        rig.host.set_tick_hash_log(log);
+        assert_eq!(rig.host.tick_hash_log(), log);
+        for node in rig.nodes.values_mut() {
+            node.seat.set_tick_hash_log(log);
+            assert_eq!(node.seat.tick_hash_log(), log);
+        }
+        if let Some(node) = rig.nodes.get_mut(&SeatId(2)) {
+            node.sim.inject = Some(DesyncInject::new("economy", 100));
+        }
+        rig.run_ticks(300);
+        let wire = rig
+            .nodes
+            .values()
+            .flat_map(|n| [n.up.sent, n.down.sent])
+            .collect();
+        let verdicts = rig.verdicts().into_iter().cloned().collect();
+        let agreed = rig.host.status(rig.now).checkpoints_agreed;
+        (rig.rows, wire, verdicts, agreed)
+    });
+    let lines = std::mem::take(&mut *lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    (trace, lines)
+}
+
+/// The per-tick hash log line (ADR-14448) is diagnostics only: the same match with it on and off
+/// steps the same states, votes the same hashes, puts the same bytes on every link and reaches the
+/// same verdict. With it on, every seat logs each live tick once, and the lines show where the
+/// injected seat's hash parts from the others.
+#[test]
+fn the_tick_hash_log_changes_no_hash_and_no_wire_byte() {
+    let (off, off_lines) = traced_match(false);
+    let (on, on_lines) = traced_match(true);
+    assert!(off_lines.is_empty(), "{} lines with the log off", off_lines.len());
+    assert_eq!(off.0, on.0, "the simulations' rows differ with the log on");
+    assert_eq!(off.1, on.1, "the wire bytes differ with the log on");
+    assert_eq!(off.2, on.2, "the verdicts differ with the log on");
+    assert_eq!(off.3, on.3, "the agreed checkpoints differ with the log on");
+    assert_eq!(on.2.len(), 1, "{:?}", on.2);
+
+    let mut by_tick: BTreeMap<(u64, u64), Vec<String>> = BTreeMap::new();
+    for (seat, tick, hash) in on_lines {
+        let (Some(seat), Some(tick)) = (seat, tick) else {
+            panic!("a tick-hash line without its seat or tick");
+        };
+        assert_eq!(hash.len(), 16, "{hash}");
+        by_tick.entry((tick, seat)).or_default().push(hash);
+    }
+    for tick in 0..300u64 {
+        for seat in 0..4u64 {
+            let hashes = by_tick.get(&(tick, seat)).map_or(0, Vec::len);
+            assert_eq!(hashes, 1, "seat {seat} logged tick {tick} {hashes} time(s)");
+        }
+    }
+    let at = |tick: u64, seat: u64| by_tick[&(tick, seat)][0].clone();
+    for tick in [0, 50, 99] {
+        assert!(
+            (1..4).all(|s| at(tick, s) == at(tick, 0)),
+            "tick {tick} before the fault"
+        );
+    }
+    assert_ne!(
+        at(100, 2),
+        at(100, 0),
+        "the injected seat's line parts at tick 100"
+    );
+    assert_eq!(at(100, 1), at(100, 0));
+    assert_eq!(at(100, 3), at(100, 0));
 }

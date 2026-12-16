@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! (d) Process RSS under the host memory budget (ADR-7891, DO27 tester item host-memory-spill),
+//! (d) Process RSS under the host memory budget (ADR-7891, a partner game tester item host-memory-spill),
 //! alone in its own binary (its own process) so no other test's memory moves the number.
 //!
 //! A pak of 8 distinct static meshes (~67 MiB each, 536 MiB) is loaded through a

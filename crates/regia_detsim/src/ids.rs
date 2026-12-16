@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/entity_ids.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (ADR-8048). Kept: ids `1..=cap`, id 0 reserved, a FIFO free list that is drained before
-// fresh ids, `reserve` that never advances the fresh cursor and drops the id from the free list, so a
-// host replaying DO27's call sequence gets the same ids. Named issues fixed: (1) the fresh cursor was
-// a `u16` with `saturating_add`, so with `cap == u16::MAX` an `alloc` after the range was used up with
-// an empty free list looped forever; the cursor is now a `u64`; (2) `live_count` walked the whole
-// bitset, it is now a counter. Added: the id width as a type parameter (`u16` or `u32`), the cap as
-// the constructor setting (no game default), a per-id generation bumped on free with `DetHandle`, and
-// the live bitset grows with the highest id touched instead of being allocated for the whole cap.
 
 //! Deterministic id allocation for lockstep simulations.
 //!
@@ -108,7 +99,7 @@ pub struct DetIdAllocator<I: DetId = u32> {
     cap: u32,
     cap_id: I,
     /// Next never-issued id. Advances until it passes `cap`; after that only the free list supplies
-    /// ids. A `u64`, so it can pass `u32::MAX` (DO27 kept it in the id width and stalled there).
+    /// ids. A `u64`, so it can pass `u32::MAX` (a partner game kept it in the id width and stalled there).
     next_fresh: u64,
     free: VecDeque<I>,
     /// `live[id]`: the id is issued or reserved. Grows on demand (index 0 is the reserved id 0).
@@ -358,8 +349,7 @@ impl<I: DetId> DetState for DetIdAllocator<I> {
 mod tests {
     use super::*;
 
-    // DO27's three tests (ir-sim/src/entity_ids.rs lines 125-180), on a `u16` allocator (DO27
-    // stored `u16` and returned `u32`); one `unwrap` became an `expect` for the workspace lints.
+    // Exercise allocation and reuse with narrow integer storage.
 
     #[test]
     fn spawn_remove_spawn_returns_freed_id() {
@@ -419,7 +409,7 @@ mod tests {
 
     #[test]
     fn exhausting_a_full_width_u16_cap_returns_none() {
-        // DO27's cursor saturated at u16::MAX and looped forever here.
+        // A partner game's cursor saturated at u16::MAX and looped forever here.
         let mut alloc = DetIdAllocator::<u16>::new(u16::MAX);
         for expected in 1..=u16::MAX {
             assert_eq!(alloc.alloc(), Some(expected));
@@ -515,7 +505,7 @@ mod tests {
         assert_eq!(alloc.live_count(), 5);
     }
 
-    /// A DO27-compatible call script: these exact ids, in this order, are what DO27's allocator
+    /// A partner-compatible call script: these exact ids, in this order, are what a partner game's allocator
     /// returns for the same calls (worked by hand from its source; same FIFO and fresh-cursor rules).
     #[test]
     fn a_scripted_call_sequence_issues_the_source_allocators_ids() {

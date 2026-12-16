@@ -134,6 +134,32 @@ pub struct ContentInstanceViews(
     pub BTreeMap<u8, (crate::content::ContentView, crate::content_index::ContentFilter)>,
 );
 
+/// The asset selection of Content Browser instances `1..=7` (instance 0's is the world's own
+/// [`crate::content_actions::ContentSelection`]; ADR-13687).
+#[derive(Resource, Debug, Clone, Default)]
+pub struct ContentInstanceSelections(pub BTreeMap<u8, crate::content_actions::ContentSelection>);
+
+/// The folder navigation state of Content Browser instances `1..=7` (instance 0's is the world's
+/// own [`crate::content_favorites::ContentNav`]; ADR-13687).
+#[derive(Resource, Debug, Clone, Default)]
+pub struct ContentInstanceNavs(pub BTreeMap<u8, crate::content_favorites::ContentNav>);
+
+/// The folder lock state of Content Browser instances `1..=7` (instance 0's is the world's own
+/// [`crate::content_columns::ContentBrowserLock`]; ADR-13687).
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentInstanceLocks(pub BTreeMap<u8, bool>);
+
+/// Per-instance column, sort and flat-view preferences of Content Browser instances `1..=7`
+/// (instance 0's live in [`crate::content_columns::ContentViewSettings`]; ADR-13687).
+#[derive(Resource, Debug, Clone, Default)]
+pub struct ContentInstancePrefs(pub BTreeMap<u8, crate::content_columns::ContentBrowserPrefs>);
+
+/// Typed search box text of Content Browser instances `0..=7`, mirrored from
+/// [`ContentBrowserState::search`] when each panel draws so agent methods observe the active
+/// search box (ADR-13687).
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentInstanceSearches(pub BTreeMap<u8, String>);
+
 /// The row caches of Outliner instances `1..=7` (instance 0's are the world's own
 /// [`crate::outliner::OutlinerView`] and [`crate::outliner::OutlinerRows`]).
 #[derive(Resource, Default)]
@@ -220,27 +246,76 @@ pub fn with_instance(world: &mut World, panel: Panel, draw: impl FnOnce(&mut Wor
         }
         Some(InstancedPanel::Content) => {
             use crate::content::ContentView;
+            use crate::content_actions::ContentSelection;
+            use crate::content_columns::ContentBrowserLock;
+            use crate::content_favorites::ContentNav;
             use crate::content_index::ContentFilter;
             let main_view = world.remove_resource::<ContentView>();
             let main_filter = world.remove_resource::<ContentFilter>();
+            let main_selection = world.remove_resource::<ContentSelection>();
+            let main_nav = world.remove_resource::<ContentNav>();
+            let main_lock = world.remove_resource::<ContentBrowserLock>();
             let (view, filter) = world
                 .get_resource::<ContentInstanceViews>()
                 .and_then(|views| views.0.get(&n).cloned())
                 .unwrap_or_default();
+            let selection = world
+                .get_resource::<ContentInstanceSelections>()
+                .and_then(|sels| sels.0.get(&n).cloned())
+                .unwrap_or_default();
+            let nav = world
+                .get_resource::<ContentInstanceNavs>()
+                .and_then(|navs| navs.0.get(&n).cloned())
+                .unwrap_or_default();
+            let locked = world
+                .get_resource::<ContentInstanceLocks>()
+                .and_then(|locks| locks.0.get(&n).copied())
+                .unwrap_or(false);
             world.insert_resource(view);
             world.insert_resource(filter);
+            world.insert_resource(selection);
+            world.insert_resource(nav);
+            world.insert_resource(ContentBrowserLock { locked });
             draw(world);
             let view = world.remove_resource::<ContentView>().unwrap_or_default();
             let filter = world.remove_resource::<ContentFilter>().unwrap_or_default();
+            let selection = world.remove_resource::<ContentSelection>().unwrap_or_default();
+            let nav = world.remove_resource::<ContentNav>().unwrap_or_default();
+            let locked = world
+                .remove_resource::<ContentBrowserLock>()
+                .is_some_and(|lock| lock.locked);
             world
                 .get_resource_or_insert_with(ContentInstanceViews::default)
                 .0
                 .insert(n, (view, filter));
+            world
+                .get_resource_or_insert_with(ContentInstanceSelections::default)
+                .0
+                .insert(n, selection);
+            world
+                .get_resource_or_insert_with(ContentInstanceNavs::default)
+                .0
+                .insert(n, nav);
+            let mut locks = world.get_resource_or_insert_with(ContentInstanceLocks::default);
+            if locked {
+                locks.0.insert(n, true);
+            } else {
+                locks.0.remove(&n);
+            }
             if let Some(view) = main_view {
                 world.insert_resource(view);
             }
             if let Some(filter) = main_filter {
                 world.insert_resource(filter);
+            }
+            if let Some(selection) = main_selection {
+                world.insert_resource(selection);
+            }
+            if let Some(nav) = main_nav {
+                world.insert_resource(nav);
+            }
+            if let Some(lock) = main_lock {
+                world.insert_resource(lock);
             }
         }
         _ => draw(world),
@@ -279,6 +354,174 @@ pub fn set_inspector_lock(world: &mut World, n: u8, entity: Option<Entity>) {
     };
 }
 
+/// Whether Content Browser instance `n` is locked to its folder (ignores sync-to-asset).
+#[must_use]
+pub fn content_lock(world: &World, n: u8) -> bool {
+    if n == 0 {
+        return world
+            .get_resource::<crate::content_columns::ContentBrowserLock>()
+            .is_some_and(|lock| lock.locked);
+    }
+    world
+        .get_resource::<ContentInstanceLocks>()
+        .and_then(|locks| locks.0.get(&n).copied())
+        .unwrap_or(false)
+}
+
+/// Sets the folder lock of Content Browser instance `n`.
+pub fn set_content_lock(world: &mut World, n: u8, locked: bool) {
+    if n == 0 {
+        world.insert_resource(crate::content_columns::ContentBrowserLock { locked });
+        return;
+    }
+    let mut locks = world.get_resource_or_insert_with(ContentInstanceLocks::default);
+    if locked {
+        locks.0.insert(n, true);
+    } else {
+        locks.0.remove(&n);
+    }
+}
+
+/// The selected asset paths of Content Browser instance `n`.
+#[must_use]
+pub fn content_selection(world: &World, n: u8) -> Vec<String> {
+    if n == 0 {
+        return world
+            .get_resource::<crate::content_actions::ContentSelection>()
+            .map(|s| s.paths().to_vec())
+            .unwrap_or_default();
+    }
+    world
+        .get_resource::<ContentInstanceSelections>()
+        .and_then(|sels| sels.0.get(&n))
+        .map(|s| s.paths().to_vec())
+        .unwrap_or_default()
+}
+
+/// Replaces the selected asset paths of Content Browser instance `n`.
+pub fn set_content_selection(world: &mut World, n: u8, paths: Vec<String>) {
+    if n == 0 {
+        world
+            .get_resource_or_insert_with(crate::content_actions::ContentSelection::default)
+            .set(paths);
+        return;
+    }
+    world
+        .get_resource_or_insert_with(ContentInstanceSelections::default)
+        .0
+        .entry(n)
+        .or_default()
+        .set(paths);
+}
+
+/// The folder currently shown by Content Browser instance `n` (`""` = `assets/`).
+#[must_use]
+pub fn content_nav_folder(world: &World, n: u8) -> String {
+    if n == 0 {
+        return world
+            .get_resource::<crate::content_favorites::ContentNav>()
+            .map(|nav| nav.folder.clone())
+            .unwrap_or_default();
+    }
+    world
+        .get_resource::<ContentInstanceNavs>()
+        .and_then(|navs| navs.0.get(&n))
+        .map(|nav| nav.folder.clone())
+        .unwrap_or_default()
+}
+
+/// Navigates Content Browser instance `n` to `folder` (`""` = `assets/`).
+pub fn set_content_nav_folder(world: &mut World, n: u8, folder: &str) {
+    if n == 0 {
+        world
+            .get_resource_or_insert_with(crate::content_favorites::ContentNav::default)
+            .navigate(folder);
+        return;
+    }
+    world
+        .get_resource_or_insert_with(ContentInstanceNavs::default)
+        .0
+        .entry(n)
+        .or_default()
+        .navigate(folder);
+}
+
+/// The typed search box text of Content Browser instance `n` (empty when unset).
+#[must_use]
+pub fn content_search(world: &World, n: u8) -> String {
+    world
+        .get_resource::<ContentInstanceSearches>()
+        .and_then(|searches| searches.0.get(&n))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Mirrors the typed search box text of Content Browser instance `n` into [`ContentInstanceSearches`].
+pub fn set_content_search(world: &mut World, n: u8, search: &str) {
+    let current = world
+        .get_resource::<ContentInstanceSearches>()
+        .and_then(|searches| searches.0.get(&n))
+        .map_or("", String::as_str);
+    if current == search {
+        return;
+    }
+    let mut searches = world.get_resource_or_insert_with(ContentInstanceSearches::default);
+    if search.is_empty() {
+        searches.0.remove(&n);
+    } else {
+        searches.0.insert(n, search.to_owned());
+    }
+}
+
+/// The active filter chips of Content Browser instance `n` (instance 0: the world's own
+/// [`crate::content_index::ContentFilter`]; instances `1..=7`: [`ContentInstanceViews`]).
+#[must_use]
+pub fn content_filter(world: &World, n: u8) -> crate::content_index::ContentFilter {
+    if n == 0 {
+        return world
+            .get_resource::<crate::content_index::ContentFilter>()
+            .cloned()
+            .unwrap_or_default();
+    }
+    world
+        .get_resource::<ContentInstanceViews>()
+        .and_then(|views| views.0.get(&n))
+        .map(|(_, filter)| filter.clone())
+        .unwrap_or_default()
+}
+
+/// Every open or tracked Content Browser instance number (`0`, plus any active `1..=7`), sorted.
+#[must_use]
+pub fn known_content_instances(world: &World) -> Vec<u8> {
+    let mut ids = vec![0u8];
+    for panel in open_panels(world) {
+        if InstancedPanel::of(panel) == Some(InstancedPanel::Content) && panel.instance() > 0 {
+            ids.push(panel.instance());
+        }
+    }
+    if let Some(views) = world.get_resource::<ContentInstanceViews>() {
+        ids.extend(views.0.keys().copied());
+    }
+    if let Some(sels) = world.get_resource::<ContentInstanceSelections>() {
+        ids.extend(sels.0.keys().copied());
+    }
+    if let Some(navs) = world.get_resource::<ContentInstanceNavs>() {
+        ids.extend(navs.0.keys().copied());
+    }
+    if let Some(locks) = world.get_resource::<ContentInstanceLocks>() {
+        ids.extend(locks.0.keys().copied());
+    }
+    if let Some(prefs) = world.get_resource::<ContentInstancePrefs>() {
+        ids.extend(prefs.0.keys().copied());
+    }
+    if let Some(searches) = world.get_resource::<ContentInstanceSearches>() {
+        ids.extend(searches.0.keys().copied());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Forgets everything instance `n` (`>= 1`) of `kind` kept in `world` (its tab closed).
 pub fn drop_world_state(world: &mut World, kind: InstancedPanel, n: u8) {
     if n == 0 {
@@ -309,6 +552,21 @@ pub fn drop_world_state(world: &mut World, kind: InstancedPanel, n: u8) {
         InstancedPanel::Content => {
             if let Some(mut views) = world.get_resource_mut::<ContentInstanceViews>() {
                 views.0.remove(&n);
+            }
+            if let Some(mut sels) = world.get_resource_mut::<ContentInstanceSelections>() {
+                sels.0.remove(&n);
+            }
+            if let Some(mut navs) = world.get_resource_mut::<ContentInstanceNavs>() {
+                navs.0.remove(&n);
+            }
+            if let Some(mut locks) = world.get_resource_mut::<ContentInstanceLocks>() {
+                locks.0.remove(&n);
+            }
+            if let Some(mut prefs) = world.get_resource_mut::<ContentInstancePrefs>() {
+                prefs.0.remove(&n);
+            }
+            if let Some(mut searches) = world.get_resource_mut::<ContentInstanceSearches>() {
+                searches.0.remove(&n);
             }
         }
     }
@@ -557,6 +815,7 @@ mod tests {
             query: "radius".into(),
             modified_only: true,
             component_filter: String::new(),
+            differs_only: false,
         });
         let second = Panel::Instance(InstancedPanel::Inspector, 1);
         with_instance(&mut world, second, |world| {
@@ -569,6 +828,7 @@ mod tests {
                 query: "intensity".into(),
                 modified_only: false,
                 component_filter: "light".into(),
+                differs_only: true,
             });
         });
         assert_eq!(
@@ -635,6 +895,35 @@ mod tests {
                 "a closed instance's filters are gone"
             );
         });
+    }
+
+    #[test]
+    fn content_search_and_filter_helpers_isolate_instances_and_drop_on_close() {
+        use crate::content_index::ContentFilter;
+        let mut world = World::new();
+        let mut f0 = ContentFilter::default();
+        f0.toggle_kind("mesh");
+        world.insert_resource(f0);
+        set_content_search(&mut world, 0, "pillar");
+
+        let second = Panel::Instance(InstancedPanel::Content, 2);
+        with_instance(&mut world, second, |world| {
+            let mut f2 = ContentFilter::default();
+            f2.toggle_kind("texture");
+            world.insert_resource(f2);
+            set_content_search(world, 2, "large");
+        });
+
+        assert_eq!(content_search(&world, 0), "pillar");
+        assert_eq!(content_search(&world, 2), "large");
+        assert_eq!(content_filter(&world, 0).kinds, ["mesh"]);
+        assert_eq!(content_filter(&world, 2).kinds, ["texture"]);
+
+        drop_world_state(&mut world, InstancedPanel::Content, 2);
+        assert_eq!(content_search(&world, 2), "");
+        assert!(content_filter(&world, 2).is_empty());
+        assert_eq!(content_search(&world, 0), "pillar");
+        assert_eq!(content_filter(&world, 0).kinds, ["mesh"]);
     }
 
     #[test]

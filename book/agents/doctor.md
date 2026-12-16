@@ -10,6 +10,7 @@ $ regia doctor --platform deck --json
 $ regia doctor --platform ios --project .   # on the Mac: Xcode, Simulator, rustup targets, signing, devices
 $ regia doctor --platform all --json
 $ regia doctor --platform gpu --json --redact   # what the machine is, safe to quote
+$ regia doctor --platform project --project . --json   # a game project's root settings alone
 ```
 
 The `host` section runs on every platform, `gpu` included (spec 125 § 6.2, ADR-10134). It says what the machine is
@@ -17,11 +18,13 @@ in one command: OS, CPU, RAM, one row per GPU adapter, the graphics APIs and the
 object names the adapter the editor and games will use and the quality tier a game picks on it at first launch,
 computed by the same code the game runs (`regia_render::quality::detect` with the built-in GPU tier table).
 
-`--platform` takes `linux`, `windows`, `android`, `macos`, `ios`, `deck`, `gpu` or `all`. Any other value is an error
+`--platform` takes `linux`, `windows`, `android`, `macos`, `ios`, `deck`, `gpu`, `project` or `all`. Any other value is an error
 that lists these. The exit code is `0` when no check fails (warnings do not count), `1` when a check fails, and `2` when the arguments
 are wrong (an unknown `--platform`; clap's own usage errors also exit 2), so `regia doctor && regia package ...`
 stops. Tool checks run in `--project` (default `.`), so a `rust-toolchain.toml` there picks the
-toolchain whose version and targets are reported.
+toolchain whose version and targets are reported. When `--project` holds a `Regia.toml`, a run without
+`--platform` (or with `all`) adds the [`project` section](#the-project-section); `--platform project` runs it
+alone, with `host`.
 
 ## The JSON document (schema 1)
 
@@ -156,6 +159,9 @@ Codes are lowercase ASCII, digits and `_`, and stable: a script may match on the
 | android | `android_platform_missing`, `android_build_tools_missing` | fail | The SDK has no `platforms/` or `build-tools/` entry: `sdkmanager "platforms;android-35"` / `"build-tools;35.0.0"`. |
 | android | `android_ndk_too_old` | fail | The NDK is older than r27. |
 | android | `android_target_missing` | fail | `rustup target add aarch64-linux-android` (or `x86_64-linux-android`). |
+| android (with `--project`) | `android_keystore_missing` | warn | The project's `Regia.toml` has `[platforms.android]` but no `keystore`: `regia package --platform android --profile shipping` fails (AGP 8 never debug-signs a release build). The fix names the four signing keys `regia new` writes commented out (`env:REGIA_ANDROID_KEYSTORE`, `env:REGIA_ANDROID_KEYSTORE_PASSWORD`, `env:REGIA_ANDROID_KEY_ALIAS`, `env:REGIA_ANDROID_KEY_PASSWORD`). No row for a project without the table. |
+| android (with `--project`) | `android_keystore_env_unset` | warn | `keystore = "env:VAR"` and `VAR` is unset or empty. |
+| android (with `--project`) | `android_keystore_not_found` | warn | The keystore path (literal, or the value of its `env:VAR`) is not a file, or is relative: the packager writes it verbatim into the generated Gradle project, where a relative `storeFile` resolves inside that project. |
 | windows | `dxc_pair_missing` | warn | No `dxcompiler.dll` with `dxil.dll` in `REGIA_DXC_DIR` (or its `bin/x64`) or, on Windows, the Windows SDK's `Redist\D3D\x64`: Windows packages ship without the pair and Direct3D 12 falls back to FXC. The fix names the DXC release download and `REGIA_DXC_DIR` (ADR-10121). The `ok` row says where the pair was found (`regia_dxc_dir` or `windows_sdk`). |
 | windows | `dxc_pair_incomplete` | warn | A folder holds one file of the pair but not the other; packages ship both or neither. |
 | ios (off the Mac) | `ios_needs_macos` | info | iOS apps build, sign and install on a Mac with Xcode; run the doctor there. |
@@ -173,6 +179,18 @@ Codes are lowercase ASCII, digits and `_`, and stable: a script may match on the
 | ios | `ios_device_not_ready` | warn | A device is not paired, or Developer Mode is off (Settings > Privacy & Security > Developer Mode, then restart). |
 | ios | `ios_signing_env_unset` | warn | `[platforms.ios] team_id`, `sign_identity` or `profile` is `env:VAR` and `VAR` is not set in this shell. |
 | ios | `ios_profile_path_missing` | warn | `[platforms.ios] profile` names a path that is not a file. |
+| project | `patch_table_missing` | fail | The root `Cargo.toml` has no `[patch.crates-io]` line for the engine's `naga` or `wgpu-hal`: the game builds the crates.io release instead of the engine's copy. The fix is `regia upgrade-project --write`, with the exact lines. |
+| project | `patch_table_mismatch` | fail | A patch line names another source than the engine dependencies (another path, repository, tag or rev). The fix is the exact replacement line. |
+| project | `engine_sources_mixed` | fail | The engine dependencies name more than one source, so no patch source matches them all. |
+| project | `engine_dependency_unreadable` | warn | A manifest's engine dependency line could not be read; the detail names it. |
+| project | `engine_from_registry`, `no_engine_dependency` | info | The engine comes from a registry (no vendored copies to patch), or no manifest depends on it. |
+| project | `cxxflags_missing` | warn | An engine `CXXFLAGS_<triple>` line is not set in any `.cargo/config.toml` a build reads: the cook's C++ may build with FP contraction or without astcenc's invariance (ADR-7878). |
+| project | `cxxflags_differs` | fail | The nearest configuration sets an engine `CXXFLAGS_<triple>` to another value. The fix is the exact line. |
+| project | `path_remap_missing` | warn | No `--remap-path-prefix` rustflag in the configuration or `RUSTFLAGS`: shipped panic messages carry the build machine's directories (ADR-10370). |
+| project | `windows_stack_missing` | warn | No game binary's build script (and no configuration) sets the 8 MiB Windows main-thread stack (ADR-5181). Checked on every host. |
+| project | `no_game_binary` | info | No binary crate depends on the engine. |
+| project | `feature_sdk_missing` | fail / warn | An enabled engine feature's SDK or tool is missing; the detail names the variable. `steamworks` without `STEAM_SDK_LOCATION` and `media-codecs-asm` without `nasm` fail (the build fails); `dlss` without `DLSS_SDK` or `VULKAN_SDK` and `xess` without `XESS_SDK` warn (the build links a stub that reports the upscaler unavailable). |
+| project | `dev_opt_level_unset` | info | No `[profile.dev.package."*"] opt-level`: dependencies build unoptimized in dev builds, and a debug game runs well below frame rate. The fix is the two lines. |
 
 `--verify-paks DIR` checks the integrity of every `.fpak` in `DIR` (exit 1 when one is corrupt). With `--json` it prints
 
@@ -212,6 +230,31 @@ never the name or Apple ID e-mail after the colon. A profile shows its bundle id
 never its name or team name. A device shows its model, UDID and OS version, never its name. An `env:` setting says
 whether the variable is set, never its value, and a literal `sign_identity` is reported only as set. Add `--redact`
 too before quoting the report (it hides the home directory and user name in paths).
+
+## The `project` section
+
+The build-root settings a game needs (ADR-14773). Cargo reads `[patch]` only from the root `Cargo.toml` and `[env]`
+and rustflags only from the `.cargo/config.toml` files of the build directory, its parents and `CARGO_HOME`, so an
+engine crate cannot carry them: the game's own root does. The section reads those files directly (no `cargo
+metadata`, no network) and has one row per check, named by its check id:
+
+| Check `name` | What it reads | Passes when |
+|---|---|---|
+| `patch_table` | the root `Cargo.toml`, every engine dependency line | `naga` and `wgpu-hal` are patched from the engine's source: `<engine>/vendor/<crate>` for a path engine (the copies that exist), the same repository and tag, branch or rev for a git engine |
+| `cxxflags_env` | `[env]` of the configuration chain, nearest first | every engine `CXXFLAGS_<triple>` is set with the engine's value |
+| `path_remap` | `[build]` and `[target.*]` of the chain, `RUSTFLAGS` | some `--remap-path-prefix` rustflag is set |
+| `windows_stack` | the build script of each binary crate that depends on the engine, the chain | `main_stack_link_arg`, `/STACK:` or `--stack` appears |
+| `feature_sdks` | `features` on `regia`, `regia_steam`, `regia_dlss`, `regia_xess`, and `"<crate>/<feature>"` entries of the game's `[features]` | each enabled SDK feature's variable is set (`nasm --version` runs for `media-codecs-asm`) |
+| `dev_opt_level` | the root `Cargo.toml` | `[profile.dev.package."*"] opt-level` is set (otherwise an `info` row) |
+
+The `editor.project_health` method runs the same doctor, so these rows also show in the editor's project health list.
+How to set each value, and what breaks without it: [Adopting the engine: root settings](../user-guide/adopting-root-settings.md).
+
+The cook checks the C++ settings once more at run time: `regia cook --ship` and `regia package` refuse with
+`cxx_codegen_differs` when the binary's C++ cook code answers the determinism canary
+(`regia_asset_pipeline::determinism::cxx_canary`) with another value than the engine's builds, and print the
+`[env]` lines that fix it; a plain `regia cook` prints the same as a warning. The canary is best effort (an x86_64
+build without `-mfma` does not contract either way), so `cxxflags_env` is the primary guard.
 
 ## Exit codes
 

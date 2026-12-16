@@ -25,7 +25,10 @@ SceneFile(
     // resource (Outliner folders with no entity in them) and the per-entity
     // `regia_scene::components::CreationOrdinal` component (the Outliner's creation order); both
     // are optional, no runtime system reads them, and a v15 file loads unchanged. It also adds
-    // the optional prefab override `via` path (below).
+    // the optional prefab override `via` path (below). Folded into the same v16 (ADR-15125):
+    // optional `regia_scene::effect_inputs::LevelEffectInputs` and
+    // `regia_scene::effect_inputs::EffectInputOverrides`. A file without them has no overrides,
+    // and the v15 step does not insert them.
     format_version: 16,
 
     // Required. Entity records. Order is irrelevant: parents may be declared after children.
@@ -231,7 +234,7 @@ prefab_instance: (
     `bright_bias_ev`: bright-subject (snow) exposure compensation. A metered pixel from the
     threshold up to 16× it counts as bright subject; the bias (EV, brighter) applies in proportion
     to its coverage of the metered frame (none below 25 %, all above 60 %). Both are 0 (off) by
-    default; the v6 → v7 step spells them out as 0. DO27's Bore Twelve uses 250 cd/m² and +1 EV.
+    default; the v6 → v7 step spells them out as 0. A partner game's Bore Twelve uses 250 cd/m² and +1 EV.
   - **v8** (earth-aerosol work item) added `LevelAtmosphere::aerosol_turbidity` (aerosol optical depth
     τ, Earth preset only). Its serde default is today's near-clean air (≈ 0.0053,
     `TODAY_AEROSOL_TURBIDITY`), so an existing Earth level renders unchanged; a *new* level

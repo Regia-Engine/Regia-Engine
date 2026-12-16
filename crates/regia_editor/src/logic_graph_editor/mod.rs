@@ -28,13 +28,16 @@ pub mod bindings;
 pub mod breakpoints;
 mod clipboard;
 pub mod debugger_agent;
+pub mod drop;
 pub mod handlers;
 pub mod panel;
 pub mod problems;
 pub mod remote;
+pub(crate) mod starters;
 pub mod usages;
 pub mod variables;
 pub mod watch;
+pub mod wires;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -191,6 +194,7 @@ pub struct LogicEditor {
     pub remote: remote::RemoteDebug,
     /// The issues of the document revision the Problems panel last read.
     problems: Option<(u64, std::sync::Arc<Vec<LogicIssue>>)>,
+    starter_hints: bool,
 }
 
 impl Default for LogicEditor {
@@ -219,6 +223,7 @@ impl Default for LogicEditor {
             step_fire: None,
             remote: remote::RemoteDebug::default(),
             problems: None,
+            starter_hints: false,
         }
     }
 }
@@ -245,6 +250,7 @@ impl LogicEditor {
     /// Starts a new, empty graph (saved to `path` later).
     pub fn new_graph(&mut self, path: Option<PathBuf>) {
         self.doc = LogicGraphDoc::new();
+        self.starter_hints = true;
         self.path = path;
         self.saved = None;
         self.saved_layout = BTreeMap::new();
@@ -265,6 +271,7 @@ impl LogicEditor {
         self.saved = Some(doc.to_def());
         self.saved_layout = doc.layout();
         self.doc = doc;
+        self.starter_hints = false;
         self.path = None;
         self.session = crate::graph_kit::tabs::new_session();
         self.ui.clipboard_selection.clear();
@@ -293,6 +300,7 @@ impl LogicEditor {
         self.saved = Some(doc.to_def());
         self.saved_layout = doc.layout();
         self.doc = doc;
+        self.starter_hints = false;
         self.path = Some(path.to_path_buf());
         self.session = crate::graph_kit::tabs::new_session();
         self.ui.clipboard_selection.clear();
@@ -459,6 +467,8 @@ pub fn save(world: &mut World, path: Option<&Path>) -> Result<PathBuf, SaveError
     editor.saved_layout = layout.positions;
     editor.path = Some(path.clone());
     editor.saves += 1;
+    editor.starter_hints = false;
+    editor.ui.forget_canvas();
     editor.reload = Some(ReloadView {
         save: editor.saves,
         ..ReloadView::default()

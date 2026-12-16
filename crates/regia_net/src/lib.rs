@@ -220,7 +220,7 @@ pub use inbound::InboundRateConfig;
 pub use link::{LinkClock, LinkEvent, LinkInterpolationPlugin, LinkOptions, NetLink, NetLinkPlugin};
 pub use payload::{NetCodec, NetGame, REGIA_NET_WIRE_VERSION, protocol_id};
 pub use rollback::{RollbackCounters, RollbackError, RollbackLog, VisualOffset};
-pub use server::{AdoptError, NetServer, RejectKind, ServerConfig, ServerEvent};
+pub use server::{AdoptError, DisplayNameCheck, NetServer, RejectKind, ServerConfig, ServerEvent};
 pub use session::{HealthPolicy, PeerId};
 pub use snapshot_delta::{
     DecodedSnapshot, EncodeReport, EntitySnapshot, FieldDef, FieldKind, FieldValue, RecordSelection, Seq,
@@ -401,3 +401,6 @@ pub mod packet_view;
 // Spectator connections: their own cap, a delayed feed and no input (wire 7 N-27, ADR-11576).
 pub mod spectator;
 pub use spectator::SpectatorStatus;
+// Per-source backoff after wrong host passwords (ADR-14597).
+pub mod password_backoff;
+pub use password_backoff::{PasswordBackoff, PasswordBackoffStatus};

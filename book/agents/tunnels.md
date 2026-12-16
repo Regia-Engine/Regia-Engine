@@ -51,7 +51,7 @@ so the ground beside the hole has to rise across the ray.
 
 `TerrainSharedDraw::set_holes(Some(&mask))` cuts any footprints through the drawn terrain
 (ADR-088): `HoleShape::Rect`, `Polygon`, `Ellipse`, a coverage `Raster` in terrain space, or
-`HoleShape::segment(from, to, width)` for an open-cut ramp (a DO27 mouth is about 20 m × 25 m).
+`HoleShape::segment(from, to, width)` for an open-cut ramp (a partner game mouth is about 20 m × 25 m).
 Inside, nothing is drawn in the color, depth, velocity, decal-receiver or shadow passes, so
 the cut casts no shadow while the ground around it still shades the tube below. The edge is
 per pixel and fixed in world XZ at every LOD. `rendered_heights` and the `RenderedSurface`
@@ -145,6 +145,48 @@ and the frame takes that field plus one reflection probe. Desktop High keeps 256
 of those lights; a shorter list is what a Deck profile will warn about. See
 [high-end lighting](high-end-lighting.md).
 
+## The underside over caves
+
+The terrain is a single surface drawn with its back faces culled, so a camera below it (in a
+cave under a mouth) sees through it to the sky. `TerrainSharedDraw::set_underside(Some(&mask))`
+draws the underside of the cells the mask covers: the same CDLOD nodes again, front faces culled,
+in the terrain's material, into the depth, color and velocity passes. Call it after
+`update_heights` with a `HolesMask` of the cave's roof cells (any shape kind):
+
+```rust,wrap
+# use regia_terrain::{HoleShape, HolesMask, TerrainSharedDraw};
+# let draw: &mut TerrainSharedDraw = todo!();
+let roof = HolesMask::from_shapes(vec![HoleShape::Rect {
+    center: [0.0, 0.0],
+    half_extents: [14.0, 14.0],
+    rotation_radians: 0.0,
+}])?;
+draw.set_underside(Some(&roof));
+```
+
+From the agent protocol (with `draw.holes_handle()` inserted as the `TerrainHoles` resource),
+`terrain.set_underside` takes the same footprints as `terrain.set_holes`, or `clear: true`:
+
+```json
+{"method": "terrain.set_underside", "params": {"shapes": [{"rect": {"center": [0.0, 0.0], "half_extents": [14.0, 14.0], "rotation_radians": 0.0}}]}}
+```
+
+It answers `{ before: { shapes, pending }, requested }`: `shapes` is the applied mask's shape
+count (`null` while the underside is off) and `pending` is true until the next frame applies the
+request.
+
+- **Where it draws:** inside the mask and outside the holes (the mouth stays open from below).
+  The mask is tested per pixel; only the nodes it touches are drawn a second time.
+- **Lighting:** the normal is flipped. The sun, the sky ambient, the sky body's planet-shine and
+  the sun's specular are zero (no sunlight from below); local lights, extra lights and the GI
+  probes light it. A roof with no lights under it is black.
+- **Shadows:** the terrain casts its sun shadow as before. The underside adds no shadow
+  caster, so it does not shadow the local lights below the roof.
+- **Not drawn on the underside:** decals (no receiver pass) and scatter.
+- **Cost:** `set_underside(None)` (the default) builds no pipeline and records no draw.
+  `TerrainSharedDraw::stats().underside_draws()` counts the underside draw calls and
+  `underside_nodes()` the nodes the last frame drew; both are 0 when the switch is off.
+
 ## Rays
 
 - Into the mouth, stopping before the far end: misses terrain and walls.
@@ -176,4 +218,5 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 terrain.holes
 terrain.raycast {"direction": [0, -1, 0], "origin": [0, 80, 0]}
+terrain.set_underside {"shapes": [{"rect": {"center": [0.0, 0.0], "half_extents": [14.0, 14.0], "rotation_radians": 0.0}}]}
 ```

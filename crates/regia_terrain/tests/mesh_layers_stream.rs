@@ -277,3 +277,107 @@ fn resident_bytes_count_the_meshes_the_stream_holds() {
     }
     assert!(finer_seen, "the source streamed finer LODs");
 }
+
+/// An eye on the +x side of chunk `(x, z)` whose rectangle distance gives the chunk LOD `lod`
+/// (the fixture's four LODs), found by walking out from the chunk's center in 1 m steps.
+fn eye_at_lod(cooked: &TerrainMeshLayersCooked, x: u32, z: u32, lod: usize) -> [f32; 2] {
+    let (min_x, min_z, size) = cooked.grid.chunk_rect(x, z);
+    let center = [min_x + size * 0.5, min_z + size * 0.5];
+    (0..2048)
+        .map(|i| [center[0] + i as f32, center[1]])
+        .find(|&p| {
+            cooked
+                .grid
+                .lod_for_distance(cooked.grid.rect_distance(x, z, p), 4)
+                == lod
+        })
+        .expect("the fixture reaches every LOD within 2 km")
+}
+
+/// The LOD chunk `key` draws in `draws`.
+fn drawn_lod(draws: &[regia_terrain::ChunkDraw], key: ChunkKey) -> Option<u8> {
+    draws
+        .iter()
+        .find(|d| d.key == key)
+        .and_then(|d| d.draw.as_ref().map(|(lod, _)| *lod))
+}
+
+/// Spec 26 § 2a.5 residency: a chunk drawing LOD 1 whose wanted LOD becomes 0 keeps drawing LOD 1
+/// while LOD 0 waits for its load, instead of dropping to the coarsest LOD 3 and coming back (two
+/// switches, two cross-fades). Once LOD 0 lands the chunk draws it and LOD 1 goes.
+#[test]
+fn a_chunk_keeps_its_drawn_lod_while_a_finer_one_loads() {
+    let cooked = cooked();
+    let key = ChunkKey { layer: 0, z: 8, x: 8 };
+    let far = eye_at_lod(&cooked, 8, 8, 1);
+    let near = eye_at_lod(&cooked, 8, 8, 0);
+    let mut stream = TerrainLayerStream::new(f32::INFINITY, u64::MAX);
+    stream.max_loads_per_step = usize::MAX;
+    let mut fetch = |_: AssetId| Ok(empty_mesh());
+    let draws = stream.step(&cooked, &[far], &mut fetch);
+    assert_eq!(drawn_lod(&draws, key), Some(1));
+    // No loads this step: LOD 0 is wanted and pending.
+    stream.max_loads_per_step = 0;
+    let draws = stream.step(&cooked, &[near], &mut fetch);
+    assert!(stream.stats().pending > 0, "{:?}", stream.stats());
+    assert_eq!(
+        drawn_lod(&draws, key),
+        Some(1),
+        "the drawn LOD holds while its successor loads ({:?} resident)",
+        stream.resident_lods(key)
+    );
+    assert_eq!(stream.resident_lods(key), vec![1, 3]);
+    let stats = stream.stats();
+    assert_eq!(
+        draws.iter().filter(|d| d.draw.is_some()).count() as u32,
+        stats.wanted,
+        "every wanted chunk draws"
+    );
+    // The load lands: LOD 0 draws and the held LOD 1 is dropped.
+    stream.max_loads_per_step = usize::MAX;
+    let draws = stream.step(&cooked, &[near], &mut fetch);
+    assert_eq!(drawn_lod(&draws, key), Some(0));
+    assert_eq!(stream.resident_lods(key), vec![0, 3]);
+    assert_eq!(stream.stats().pending, 0);
+}
+
+/// The held LOD lives inside the budget: moving away (LOD 0 drawn, LOD 1 wanted and pending), the
+/// hold costs LOD 0's bytes above LOD 1's. With room for that the chunk keeps drawing LOD 0; one
+/// byte short, it draws the coarsest LOD and LOD 0 is dropped, and the finer bytes resident never
+/// pass the budget.
+#[test]
+fn the_held_lod_fits_in_the_budget_or_the_chunk_draws_its_coarsest() {
+    let mut cooked = cooked();
+    cooked.layers.truncate(1);
+    cooked.layers[0].chunks.retain(|c| (c.x, c.z) == (8, 8));
+    let key = ChunkKey { layer: 0, z: 8, x: 8 };
+    let near = eye_at_lod(&cooked, 8, 8, 0);
+    let far = eye_at_lod(&cooked, 8, 8, 1);
+    let mut fetch = |_: AssetId| Ok(empty_mesh());
+    for (budget, held) in [(10_000u64, true), (9_999, false)] {
+        let mut stream = TerrainLayerStream::new(f32::INFINITY, 10_000);
+        stream.max_loads_per_step = usize::MAX;
+        let draws = stream.step(&cooked, &[near], &mut fetch);
+        assert_eq!(drawn_lod(&draws, key), Some(0));
+        stream.budget_bytes = budget;
+        stream.max_loads_per_step = 0;
+        let draws = stream.step(&cooked, &[far], &mut fetch);
+        let stats = stream.stats();
+        assert_eq!(stats.pending, 1, "budget {budget}: {stats:?}");
+        assert!(
+            stats.bytes - stats.coarsest_bytes <= stats.budget_bytes,
+            "budget {budget}: {stats:?}"
+        );
+        if held {
+            assert_eq!(drawn_lod(&draws, key), Some(0), "budget {budget}");
+            assert_eq!(stream.resident_lods(key), vec![0, 3]);
+        } else {
+            assert_eq!(drawn_lod(&draws, key), Some(3), "budget {budget}");
+            assert_eq!(stream.resident_lods(key), vec![3]);
+        }
+        stream.max_loads_per_step = usize::MAX;
+        let draws = stream.step(&cooked, &[far], &mut fetch);
+        assert_eq!(drawn_lod(&draws, key), Some(1), "budget {budget}");
+        assert_eq!(stream.resident_lods(key), vec![1, 3]);
+    }
+}

@@ -12,6 +12,7 @@ AndroidApp	#[cfg(target_os = "android")] pub use winit::platform::android::activ
 AndroidAppHandle	#[cfg(target_os = "android")] pub struct AndroidAppHandle(pub AndroidApp);
 AndroidAppHandle impl Clone	#[cfg(target_os = "android")] derive(Clone)
 AndroidAppHandle impl Resource	#[cfg(target_os = "android")] derive(Resource)
+AndroidAppHandle::launch_args	#[cfg(target_os = "android")] pub fn launch_args(&self) -> Vec<String>
 ApkAssetMount	#[cfg(target_os = "android")] pub struct ApkAssetMount { .. }
 ApkAssetMount impl Debug	#[cfg(target_os = "android")] derive(Debug)
 ApkAssetMount impl VfsMount	#[cfg(target_os = "android")] impl VfsMount for ApkAssetMount
@@ -268,7 +269,22 @@ ExitWatchdog	#[cfg(has_window)] pub struct ExitWatchdog { .. }
 ExitWatchdog impl Clone	#[cfg(has_window)] derive(Clone)
 ExitWatchdog impl Debug	#[cfg(has_window)] derive(Debug)
 ExitWatchdog::disarm	#[cfg(has_window)] pub fn disarm(&self)
+ExtraWindowRefusal	pub enum ExtraWindowRefusal { FixedWindowPlatform, CreateFailed }
+ExtraWindowRefusal impl Clone	derive(Clone)
+ExtraWindowRefusal impl Copy	derive(Copy)
+ExtraWindowRefusal impl Debug	derive(Debug)
+ExtraWindowRefusal impl Eq	derive(Eq)
+ExtraWindowRefusal impl PartialEq	derive(PartialEq)
+ExtraWindowRefusal::code	pub fn code(self) -> &'static str
+ExtraWindowRefused	pub struct ExtraWindowRefused { pub reason: ExtraWindowRefusal }
+ExtraWindowRefused impl Clone	derive(Clone)
+ExtraWindowRefused impl Component	derive(Component)
+ExtraWindowRefused impl Copy	derive(Copy)
+ExtraWindowRefused impl Debug	derive(Debug)
+ExtraWindowRefused impl Eq	derive(Eq)
+ExtraWindowRefused impl PartialEq	derive(PartialEq)
 FAST_EXIT_DEADLINE_CODE	#[cfg(has_window)] pub const FAST_EXIT_DEADLINE_CODE: i32
+FULLSCREEN_NO_MONITOR	pub const FULLSCREEN_NO_MONITOR: &str
 FastExitReport	#[cfg(has_window)] pub struct FastExitReport { pub request: FastExitRequest, pub flush: Vec<FlushOutcome>, pub flush_total: Duration }
 FastExitReport impl Clone	#[cfg(has_window)] derive(Clone)
 FastExitReport impl Debug	#[cfg(has_window)] derive(Debug)
@@ -311,7 +327,7 @@ FocusedWindow impl PartialEq	#[cfg(has_window)] derive(PartialEq)
 FocusedWindow impl Resource	#[cfg(has_window)] derive(Resource)
 FocusedWindow::update	#[cfg(has_window)] pub fn update(&mut self, _: Entity, _: bool)
 FocusedWindow::window_destroyed	#[cfg(has_window)] pub fn window_destroyed(&mut self, _: Entity)
-FullscreenPlan	pub enum FullscreenPlan { Windowed, Borderless { fallback: Option<&'static str> }, Exclusive { monitor: usize, mode: usize, chosen: VideoModeInfo, note: Option<&'static str> } }
+FullscreenPlan	pub enum FullscreenPlan { Windowed, Borderless { monitor: usize, fallback: Option<&'static str> }, Exclusive { monitor: usize, mode: usize, chosen: VideoModeInfo, note: Option<&'static str> } }
 FullscreenPlan impl Clone	derive(Clone)
 FullscreenPlan impl Copy	derive(Copy)
 FullscreenPlan impl Debug	derive(Debug)
@@ -368,6 +384,12 @@ GamepadDisconnected impl Debug	derive(Debug)
 GamepadDisconnected impl Eq	derive(Eq)
 GamepadDisconnected impl Message	derive(Message)
 GamepadDisconnected impl PartialEq	derive(PartialEq)
+GamepadMotion	pub struct GamepadMotion { pub device: u64, pub yaw: f32, pub pitch: f32, pub roll: f32, pub up: Option<[f32; 3]> }
+GamepadMotion impl Clone	derive(Clone)
+GamepadMotion impl Copy	derive(Copy)
+GamepadMotion impl Debug	derive(Debug)
+GamepadMotion impl Message	derive(Message)
+GamepadMotion impl PartialEq	derive(PartialEq)
 GpuWorker	pub struct GpuWorker { .. }
 GpuWorker impl Debug	impl Debug for GpuWorker
 GpuWorker impl Drop	impl Drop for GpuWorker
@@ -448,6 +470,16 @@ KeyboardInput impl Debug	derive(Debug)
 KeyboardInput impl Eq	derive(Eq)
 KeyboardInput impl Message	derive(Message)
 KeyboardInput impl PartialEq	derive(PartialEq)
+KeymapEntry	pub struct KeymapEntry { .. }
+KeymapEntry impl Clone	derive(Clone)
+KeymapEntry impl Debug	derive(Debug)
+KeymapEntry impl Eq	derive(Eq)
+KeymapEntry impl Hash	derive(Hash)
+KeymapEntry impl PartialEq	derive(PartialEq)
+KeymapEntry::label	pub fn label(&self) -> String
+KeymapEntry::logical	pub fn logical(&self) -> &str
+KeymapEntry::new	pub fn new(_: impl Into<String>, _: impl Into<String>) -> Self
+KeymapEntry::physical	pub fn physical(&self) -> &str
 LINUX_POWER_SUPPLY_CLASS	pub const LINUX_POWER_SUPPLY_CLASS: &str
 LOCALE_ENV	pub const LOCALE_ENV: &str
 LOCALE_FLAG	pub const LOCALE_FLAG: &str
@@ -538,6 +570,15 @@ MonitorInfo impl Clone	derive(Clone)
 MonitorInfo impl Debug	derive(Debug)
 MonitorInfo impl Default	derive(Default)
 MonitorInfo impl PartialEq	derive(PartialEq)
+MonitorSelector	pub enum MonitorSelector { Current, Primary, ByName(String), ByIndex(u32) }
+MonitorSelector impl Clone	derive(Clone)
+MonitorSelector impl Debug	derive(Debug)
+MonitorSelector impl Default	derive(Default)
+MonitorSelector impl Eq	derive(Eq)
+MonitorSelector impl Hash	derive(Hash)
+MonitorSelector impl PartialEq	derive(PartialEq)
+MonitorSelector impl Reflect	derive(Reflect)
+MonitorSelector::kind	pub fn kind(&self) -> &'static str
 Monitors	pub struct Monitors { pub monitors: Vec<MonitorInfo>, pub exclusive_unavailable: Option<&'static str>, pub refreshes: u64, pub refresh_requested: bool }
 Monitors impl Clone	derive(Clone)
 Monitors impl Debug	derive(Debug)
@@ -546,6 +587,7 @@ Monitors impl PartialEq	derive(PartialEq)
 Monitors impl Resource	derive(Resource)
 Monitors::current	pub fn current(&self) -> Option<usize>
 Monitors::current_refresh_hz	pub fn current_refresh_hz(&self) -> Option<f32>
+Monitors::current_refresh_period	pub fn current_refresh_period(&self) -> Option<std::time::Duration>
 Monitors::find	pub fn find(&self, _: &str) -> Option<usize>
 Monitors::request_refresh	pub fn request_refresh(&mut self)
 MountPoint	pub enum MountPoint { Assets, Config, User, Cache, Logs }
@@ -608,6 +650,18 @@ OsInfo impl Eq	derive(Eq)
 OsInfo impl PartialEq	derive(PartialEq)
 OsInfo impl Resource	derive(Resource)
 OsInfo::detect	pub fn detect() -> Self
+OsKeymap	pub struct OsKeymap { .. }
+OsKeymap impl Clone	derive(Clone)
+OsKeymap impl Debug	derive(Debug)
+OsKeymap impl Default	derive(Default)
+OsKeymap impl Eq	derive(Eq)
+OsKeymap impl PartialEq	derive(PartialEq)
+OsKeymap::entries	pub fn entries(&self) -> &[KeymapEntry]
+OsKeymap::logical	pub fn logical(&self, _: &str) -> Option<&str>
+OsKeymap::name	pub fn name(&self) -> Option<&str>
+OsKeymap::new	pub fn new(_: Option<String>, _: Vec<KeymapEntry>) -> Self
+OsKeymap::physical_keys	pub fn physical_keys(&self, _: &str) -> Vec<&str>
+OsKeymap::set_logical	pub fn set_logical(&mut self, _: impl Into<String>, _: impl Into<String>) -> bool
 OsWindow	#[cfg(has_window)] pub use winit::window::Window
 PakMountOpener	pub type PakMountOpener = fn(&Path) -> io::Result<Arc<dyn VfsMount>>
 PauseOnFocusLoss	pub struct PauseOnFocusLoss(pub bool);
@@ -956,6 +1010,8 @@ VmAccounting impl Copy	derive(Copy)
 VmAccounting impl Debug	derive(Debug)
 VmAccounting impl Eq	derive(Eq)
 VmAccounting impl PartialEq	derive(PartialEq)
+WINDOW_EXTRA_CREATE_FAILED	pub const WINDOW_EXTRA_CREATE_FAILED: &str
+WINDOW_EXTRA_FIXED_PLATFORM	pub const WINDOW_EXTRA_FIXED_PLATFORM: &str
 WINDOW_MODE_FIXED	pub const WINDOW_MODE_FIXED: &str
 WINDOW_SIZE_FIXED	pub const WINDOW_SIZE_FIXED: &str
 WINDOW_SIZE_INVALID	pub const WINDOW_SIZE_INVALID: &str
@@ -971,7 +1027,7 @@ WheelUnit impl Copy	derive(Copy)
 WheelUnit impl Debug	derive(Debug)
 WheelUnit impl Eq	derive(Eq)
 WheelUnit impl PartialEq	derive(PartialEq)
-Window	pub struct Window { pub title: String, pub logical_size: (f64, f64), pub mode: WindowMode, pub present_mode: PresentMode, pub resizable: bool, pub decorations: bool, pub cursor_visible: bool, pub cursor_grab: CursorGrab, pub ime_enabled: bool, pub app_id: Option<String>, pub physical_size: (u32, u32), pub scale_factor: f64 }
+Window	pub struct Window { pub title: String, pub logical_size: (f64, f64), pub mode: WindowMode, pub monitor: Option<crate::MonitorSelector>, pub present_mode: PresentMode, pub resizable: bool, pub decorations: bool, pub cursor_visible: bool, pub cursor_grab: CursorGrab, pub ime_enabled: bool, pub app_id: Option<String>, pub physical_size: (u32, u32), pub scale_factor: f64 }
 Window impl Clone	derive(Clone)
 Window impl Component	derive(Component)
 Window impl Debug	derive(Debug)
@@ -1041,7 +1097,7 @@ WindowSettings impl Clone	derive(Clone)
 WindowSettings impl Debug	derive(Debug)
 WindowSettings impl Default	derive(Default)
 WindowSettings impl Resource	derive(Resource)
-WindowStatus	pub struct WindowStatus { pub monitor: Option<MonitorExtent>, pub applied_logical_size: Option<(f64, f64)>, pub applied_mode: Option<WindowMode>, pub refused: Option<WindowRefusal>, pub size_requests: u64, pub mode_requests: u64, pub moves: u64, pub applied_video_mode: Option<crate::VideoModeInfo>, pub fullscreen_fallback: Option<&'static str>, pub exclusive_yielded: bool, pub exclusive_yields: u64 }
+WindowStatus	pub struct WindowStatus { pub monitor: Option<MonitorExtent>, pub applied_logical_size: Option<(f64, f64)>, pub applied_mode: Option<WindowMode>, pub refused: Option<WindowRefusal>, pub size_requests: u64, pub mode_requests: u64, pub moves: u64, pub applied_video_mode: Option<crate::VideoModeInfo>, pub fullscreen_fallback: Option<&'static str>, pub exclusive_yielded: bool, pub exclusive_yields: u64, pub fullscreen_monitor: Option<usize>, pub fullscreen_monitor_name: Option<String> }
 WindowStatus impl Clone	derive(Clone)
 WindowStatus impl Component	derive(Component)
 WindowStatus impl Debug	derive(Debug)
@@ -1285,6 +1341,13 @@ crash::CrashFile impl Debug	derive(Debug)
 crash::CrashFile impl Eq	derive(Eq)
 crash::CrashFile impl PartialEq	derive(PartialEq)
 crash::CrashFile impl Serialize	derive(Serialize)
+crash::GameBuild	pub struct GameBuild { pub crate_name: &'static str, pub crate_version: &'static str, pub build_version: Option<&'static str>, pub git_hash: Option<&'static str>, pub profile: Option<&'static str> }
+crash::GameBuild impl Clone	derive(Clone)
+crash::GameBuild impl Copy	derive(Copy)
+crash::GameBuild impl Debug	derive(Debug)
+crash::GameBuild impl Eq	derive(Eq)
+crash::GameBuild impl PartialEq	derive(PartialEq)
+crash::GameBuild impl Resource	derive(Resource)
 crash::OUT_OF_MEMORY	pub const OUT_OF_MEMORY: &str
 crash::ReportSection	pub type ReportSection = fn() -> String
 crash::ReportingAllocator	pub use regia_core::memory::ReportingAllocator
@@ -1292,12 +1355,14 @@ crash::add_report_section	pub fn add_report_section(_: &'static str, _: ReportSe
 crash::alloc_failure_report_path	pub fn alloc_failure_report_path() -> Option<PathBuf>
 crash::configure	pub fn configure(_: Option<PathBuf>, _: BuildInfo, _: OsInfo)
 crash::crash_dir	pub fn crash_dir() -> Option<PathBuf>
+crash::game_build	pub fn game_build() -> Option<GameBuild>
 crash::gpu_info	pub fn gpu_info() -> String
 crash::install_alloc_failure_report	pub fn install_alloc_failure_report() -> bool
 crash::install_panic_hook	pub fn install_panic_hook()
 crash::is_crash_file_name	pub fn is_crash_file_name(_: &str) -> bool
 crash::pending	pub fn pending() -> Vec<CrashFile>
 crash::read	pub fn read(_: &str) -> Option<String>
+crash::register_game_build	pub fn register_game_build(_: GameBuild) -> bool
 crash::remove	pub fn remove(_: &str) -> std::io::Result<()>
 crash::report_sections	pub fn report_sections() -> Vec<&'static str>
 crash::scrub_field	pub fn scrub_field(_: &str) -> String
@@ -1585,6 +1650,23 @@ install_pak_mount_opener	pub fn install_pak_mount_opener(_: PakMountOpener) -> b
 instance_lock_path	pub fn instance_lock_path(_: &str) -> Option<PathBuf>
 is_reserved_device_name	pub fn is_reserved_device_name(_: &str) -> bool
 keep_file_on_fast_exit	#[cfg(has_window)] pub fn keep_file_on_fast_exit(_: &Path)
+keyboard_layout_name	pub fn keyboard_layout_name() -> Option<String>
+keymap	pub mod keymap
+keymap::KeymapEntry	pub use KeymapEntry
+keymap::KeymapError	#[cfg(target_os = "linux")] pub enum KeymapError { LibraryMissing, InteriorNul, Compile }
+keymap::KeymapError impl Clone	#[cfg(target_os = "linux")] derive(Clone)
+keymap::KeymapError impl Debug	#[cfg(target_os = "linux")] derive(Debug)
+keymap::KeymapError impl Eq	#[cfg(target_os = "linux")] derive(Eq)
+keymap::KeymapError impl Error	#[cfg(target_os = "linux")] derive(Error)
+keymap::KeymapError impl PartialEq	#[cfg(target_os = "linux")] derive(PartialEq)
+keymap::OsKeymap	pub use OsKeymap
+keymap::key_label	pub fn key_label(_: &str) -> String
+keymap::keyboard_layout_name	pub use keyboard_layout_name
+keymap::keymap_from_xkb_text	#[cfg(target_os = "linux")] pub fn keymap_from_xkb_text(_: &str, _: u32) -> Result<OsKeymap, KeymapError>
+keymap::read_os_keymap	pub use read_os_keymap
+launch_args	pub mod launch_args
+launch_args::LAUNCH_ARGS_EXTRA	pub const LAUNCH_ARGS_EXTRA: &str
+launch_args::launch_args	pub fn launch_args() -> Vec<String>
 launch_intent_string_extra	#[cfg(target_os = "android")] pub fn launch_intent_string_extra(_: &str) -> Option<String>
 leave_fullscreen	#[cfg(has_window)] pub fn leave_fullscreen<'a>(_: impl IntoIterator<Item = &'a dyn FullscreenWindow>) -> usize
 lifecycle_drill	pub mod lifecycle_drill
@@ -1772,11 +1854,33 @@ open_path	#[cfg(not(target_os = "android"))] #[cfg(not(any(target_os = "android"
 open_path	#[cfg(not(target_os = "android"))] #[cfg(target_arch = "wasm32")] pub fn open_path(_: &std::path::Path) -> Result<(), ServiceError>
 open_url	pub fn open_url(_: &str) -> Result<(), ServiceError>
 orient_monitor	pub fn orient_monitor(_: (f64, f64), _: (f64, f64)) -> Option<(f64, f64)>
+os_drop	pub mod os_drop
+os_drop::OsDropBackend	pub enum OsDropBackend { Windowing, WaylandDataDevice, Unavailable { reason: String } }
+os_drop::OsDropBackend impl Clone	derive(Clone)
+os_drop::OsDropBackend impl Debug	derive(Debug)
+os_drop::OsDropBackend impl Eq	derive(Eq)
+os_drop::OsDropBackend impl PartialEq	derive(PartialEq)
+os_drop::OsDropBackend::delivers_drops	pub fn delivers_drops(&self) -> bool
+os_drop::OsDropBackend::name	pub fn name(&self) -> &'static str
+os_drop::OsDropEvent	pub enum OsDropEvent { Hover { x: f64, y: f64 }, Leave, Drop { x: f64, y: f64, paths: Vec<PathBuf> } }
+os_drop::OsDropEvent impl Clone	derive(Clone)
+os_drop::OsDropEvent impl Debug	derive(Debug)
+os_drop::OsDropEvent impl PartialEq	derive(PartialEq)
+os_drop::OsDropListener	pub struct OsDropListener { .. }
+os_drop::OsDropListener impl Debug	impl Debug for OsDropListener
+os_drop::OsDropListener::attach	#[cfg(has_window)] pub fn attach(_: std::sync::Arc<winit::window::Window>, _: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self
+os_drop::OsDropListener::backend	pub fn backend(&self) -> &OsDropBackend
+os_drop::OsDropListener::drain	pub fn drain(&mut self) -> Vec<OsDropEvent>
+os_drop::OsDropListener::idle	pub fn idle(_: OsDropBackend) -> Self
+os_drop::URI_LIST_MIME	pub const URI_LIST_MIME: &str
+os_drop::parse_uri_list	pub fn parse_uri_list(_: &[u8]) -> Vec<PathBuf>
 pak_mounts_available	pub fn pak_mounts_available() -> bool
 parse_exit_worker_wait	pub fn parse_exit_worker_wait(_: Option<&str>) -> Duration
 paths	pub mod paths
+paths::DATA_DIR_ENV	pub const DATA_DIR_ENV: &str
 paths::cache_dir	#[cfg(not(target_os = "android"))] pub fn cache_dir() -> Option<PathBuf>
 paths::cache_dir	#[cfg(target_os = "android")] pub fn cache_dir(_: &crate::AndroidApp) -> Option<PathBuf>
+paths::data_dir	pub fn data_dir() -> Option<PathBuf>
 paths::default_feedback_dir	pub fn default_feedback_dir(_: &str, _: Option<&std::path::Path>, _: Option<&std::path::Path>, _: Option<&std::path::Path>) -> Option<PathBuf>
 paths::default_log_dir	#[cfg(not(target_os = "android"))] pub fn default_log_dir() -> Option<PathBuf>
 paths::default_log_dir	#[cfg(target_os = "android")] pub fn default_log_dir(_: &crate::AndroidApp) -> Option<PathBuf>
@@ -1786,10 +1890,11 @@ paths::free_space	pub fn free_space(_: &Path) -> std::io::Result<u64>
 paths::local_data_dir	#[cfg(not(target_os = "android"))] pub fn local_data_dir() -> Option<PathBuf>
 paths::pictures_dir	pub fn pictures_dir() -> Option<PathBuf>
 paths::saved_games_dir	#[cfg(not(target_os = "android"))] pub fn saved_games_dir() -> Option<PathBuf>
+paths::set_data_dir	pub fn set_data_dir(_: Option<PathBuf>)
 paths::user_dir	#[cfg(not(target_os = "android"))] pub fn user_dir() -> Option<PathBuf>
 paths::user_dir	#[cfg(target_os = "android")] pub fn user_dir() -> Option<PathBuf>
 plan_cursor_grab	pub const fn plan_cursor_grab(_: CursorGrab, _: CursorGrabBackend) -> CursorGrabPlan
-plan_fullscreen	pub fn plan_fullscreen(_: WindowMode, _: bool, _: Option<&'static str>, _: &[MonitorInfo], _: Option<usize>) -> Result<FullscreenPlan, &'static str>
+plan_fullscreen	pub fn plan_fullscreen(_: WindowMode, _: Option<&MonitorSelector>, _: bool, _: Option<&'static str>, _: &[MonitorInfo], _: Option<usize>) -> Result<FullscreenPlan, &'static str>
 plan_window_mode	pub fn plan_window_mode(_: WindowMode, _: bool) -> Result<WindowMode, &'static str>
 plan_window_size	pub fn plan_window_size(_: (f64, f64), _: Option<(f64, f64)>, _: bool) -> Result<(f64, f64), &'static str>
 poll_fast_exit	#[cfg(has_window)] pub fn poll_fast_exit(_: &mut App)
@@ -1822,9 +1927,13 @@ process::supported	pub const fn supported() -> bool
 process_memory	pub fn process_memory() -> Option<ProcessMemory>
 process_memory	pub use process_memory::process_memory
 process_memory_limit_bytes	pub fn process_memory_limit_bytes() -> Option<u64>
+read_os_keymap	pub fn read_os_keymap() -> Option<OsKeymap>
 read_power_supply_dir	pub fn read_power_supply_dir(_: &Path) -> Result<PowerState, ServiceError>
 reclaim_stage_memory	pub fn reclaim_stage_memory()
 record_surface_observation	pub fn record_surface_observation(_: &mut World, _: SurfaceObservation)
+refresh_period_from_millihertz	pub fn refresh_period_from_millihertz(_: u32) -> Option<std::time::Duration>
+release_free_heap	pub fn release_free_heap() -> bool
+release_free_heap	pub use process_memory::release_free_heap
 rename_no_replace	#[cfg(windows)] pub fn rename_no_replace(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()>
 request_clean_exit	#[cfg(has_window)] pub fn request_clean_exit(_: &mut World)
 request_fast_exit	#[cfg(has_window)] pub fn request_fast_exit(_: &mut World, _: i32, _: &str, _: u64) -> FastExitRequest
@@ -1832,6 +1941,7 @@ request_microphone_permission	pub fn request_microphone_permission()
 request_quit	pub fn request_quit(_: &mut World) -> QuitRequest
 resolve_cursor_grab	pub fn resolve_cursor_grab<F>(_: CursorGrab, _: CursorGrabBackend, _: F) -> Result<CursorGrabApplied, CursorGrabError> where F: FnMut(CursorGrab) -> Result<(), (CursorGrabErrorKind, String)>
 resolve_microphone_permission	pub fn resolve_microphone_permission(_: bool, _: i32, _: bool) -> MicrophonePermission
+resolve_monitor	pub fn resolve_monitor(_: Option<&MonitorSelector>, _: &[MonitorInfo], _: Option<usize>) -> Option<(usize, Option<&'static str>)>
 run_bounded	#[cfg(has_window)] pub fn run_bounded(_: Vec<(&'static str, FlushJob)>, _: Duration) -> Vec<FlushOutcome>
 run_clean_exit	#[cfg(has_window)] pub fn run_clean_exit(_: &mut App, _: &[LifecycleEvent]) -> CleanExitReport
 run_fast_exit_flush	#[cfg(has_window)] pub fn run_fast_exit_flush(_: &mut World) -> Option<FastExitReport>

@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-# DO27's three armed tunnel layouts and the synthetic meshes as test fixtures (plan row W-01). Off by
+# A partner game's three armed tunnel layouts and the synthetic meshes as test fixtures (plan row W-01). Off by
 # default: they are test data, not engine API.
 fixtures = []
 # Additive native query API; never changes compat arithmetic.
@@ -49,24 +49,9 @@ libm = { workspace = true }
 # The integration tests use the fixtures.
 regia_world_geom = { path = ".", features = ["fixtures", "allocation-tests"] }
 
-[[bench]]
-name = "column"
-harness = false
-required-features = ["stage_b"]
 
 # Plan § 4.7 (row W-31): the 500-call mixed tick, the index build and the resident bytes on the
 # cooked Switchbacks map; budgets in docs/perf/budgets.ron.
-[[bench]]
-name = "mixed_calls"
-harness = false
-required-features = ["stage_b"]
 
 # Spec 121 § 11 "index build" (ADR-8816): the load of the cooked Switchbacks map alone, by part.
-[[bench]]
-name = "index_build"
-harness = false
-required-features = ["stage_b"]
 
-[[example]]
-name = "native_edge_vectors"
-required-features = ["stage_b"]

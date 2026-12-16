@@ -148,7 +148,7 @@ fn editor_window_screenshot_shows_the_real_frame_inside_the_shell() {
     let mut shell = EditorShell::new(Some(device.clone()), Some(root.clone()));
     let ctx = egui::Context::default();
     let mut layout = regia_editor::views::ViewportLayout::default();
-    layout.show.stats = true;
+    layout.display_mut(0).show.stats = true;
     app.world_mut().insert_resource(layout);
     let image = regia_editor::window_capture::capture_editor_window(
         &mut shell,

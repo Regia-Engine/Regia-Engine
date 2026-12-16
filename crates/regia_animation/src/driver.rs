@@ -39,8 +39,9 @@ use crate::pose::Pose;
 use crate::skeleton::Skeleton;
 use crate::twist::{CompiledHelper, CompiledTwist, HelperJoint, TwistChain, rotation_angle, swing_twist};
 
-/// The `.drivers.ron` format version. Version 1 is the first freeze.
-pub const DRIVERS_FORMAT_VERSION: u32 = 1;
+/// The `.drivers.ron` format version. Version 2 (ADR-14432) adds optional `Curve::{pre, post}`
+/// extrapolation on driver curves (v1 files migrate cleanly with `Hold` on both sides).
+pub const DRIVERS_FORMAT_VERSION: u32 = 2;
 
 fn one() -> f32 {
     1.0
@@ -210,18 +211,20 @@ pub fn drivers_schema_fingerprint() -> String {
         serde_field_names::<Curve>(),
         serde_field_names::<crate::curve::CurveKey>(),
         serde_variant_names::<crate::curve::CurveKeyKind>(),
+        serde_variant_names::<crate::curve::CurveExtrapolation>(),
     ])
 }
 
 /// `from` versions of the registered migrations (for `cargo xtask check-formats`).
 #[must_use]
 pub fn drivers_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 impl DriverSet {
     /// Parses `.drivers.ron` text: a newer version is rejected even when the body no longer
-    /// parses.
+    /// parses. Older versions migrate in place (v1 → v2 adds optional `Curve::{pre, post}`
+    /// defaulting to `Hold`).
     ///
     /// # Errors
     ///
@@ -229,10 +232,12 @@ impl DriverSet {
     pub fn from_ron_str(text: &str) -> Result<Self, DriverError> {
         let version = regia_core::version::peek_ron_version(text)
             .map_err(|e| DriverError::Invalid(format!("cannot read format_version: {e}")))?;
-        if version != DRIVERS_FORMAT_VERSION {
+        if version == 0 || version > DRIVERS_FORMAT_VERSION {
             return Err(DriverError::UnknownVersion(version));
         }
-        Ok(ron::from_str(text)?)
+        let mut set: Self = ron::from_str(text)?;
+        set.format_version = DRIVERS_FORMAT_VERSION;
+        Ok(set)
     }
 
     /// Serializes at the current version.
@@ -961,8 +966,8 @@ mod tests {
         let text = set.to_ron_string().expect("writes");
         assert_eq!(DriverSet::from_ron_str(&text).expect("reads"), set);
         assert!(matches!(
-            DriverSet::from_ron_str("(format_version: 2)"),
-            Err(DriverError::UnknownVersion(2))
+            DriverSet::from_ron_str(&format!("(format_version: {})", DRIVERS_FORMAT_VERSION + 1)),
+            Err(DriverError::UnknownVersion(v)) if v == DRIVERS_FORMAT_VERSION + 1
         ));
         assert!(matches!(
             DriverSet::from_ron_str("(drivers: [])"),
@@ -973,9 +978,16 @@ mod tests {
     #[test]
     fn fingerprint_lists_the_fields() {
         let fp = drivers_schema_fingerprint();
-        for field in ["source_keep", "correctives", "JointAngle", "Multiply", "radius"] {
+        for field in [
+            "source_keep",
+            "correctives",
+            "JointAngle",
+            "Multiply",
+            "radius",
+            "LoopWithOffset",
+        ] {
             assert!(fp.contains(field), "{field} missing from {fp}");
         }
-        assert!(drivers_migration_sources().is_empty());
+        assert_eq!(drivers_migration_sources(), vec![1]);
     }
 }

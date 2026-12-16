@@ -173,7 +173,7 @@ fn tracer_reads_on_bright_ground_without_clipping_it() {
         "the tracer clips the ground to white: {n_clip}/{n_cov}"
     );
     // The harness ground is a sunlit green checker, not white ice: neither core clips here, so
-    // the before/after comparison lives on DO27's bright ice (`lookdev combat_shots`, the
+    // the before/after comparison lives on a partner game's bright ice (`lookdev combat_shots`, the
     // `daylight_read` metrics). Here the tracer must keep a strong colour of its own.
     assert!(
         n_chroma > 0.2,

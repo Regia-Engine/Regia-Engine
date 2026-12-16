@@ -73,7 +73,7 @@ pub enum Ktx2WriteError {
 }
 
 impl BcnFormat {
-    fn vk_format(self) -> Result<Format, Ktx2WriteError> {
+    pub(crate) fn vk_format(self) -> Result<Format, Ktx2WriteError> {
         let v = match self {
             BcnFormat::Bc1Srgb => Format::BC1_RGB_SRGB_BLOCK,
             BcnFormat::Bc1Linear => Format::BC1_RGB_UNORM_BLOCK,
@@ -101,7 +101,7 @@ impl BcnFormat {
         })
     }
 
-    fn block_dims(self) -> (u32, u32, usize) {
+    pub(crate) fn block_dims(self) -> (u32, u32, usize) {
         match self {
             BcnFormat::Bc4 => (4, 4, 8),
             BcnFormat::Bc1Srgb | BcnFormat::Bc1Linear => (4, 4, 8),
@@ -115,7 +115,7 @@ impl BcnFormat {
 }
 
 impl AstcBlock {
-    fn vk_format_srgb(self) -> Format {
+    pub(crate) fn vk_format_srgb(self) -> Format {
         match self {
             AstcBlock::Block4x4 => Format::ASTC_4x4_SRGB_BLOCK,
             AstcBlock::Block5x5 => Format::ASTC_5x5_SRGB_BLOCK,
@@ -124,7 +124,7 @@ impl AstcBlock {
         }
     }
 
-    fn vk_format_linear(self) -> Format {
+    pub(crate) fn vk_format_linear(self) -> Format {
         match self {
             AstcBlock::Block4x4 => Format::ASTC_4x4_UNORM_BLOCK,
             AstcBlock::Block5x5 => Format::ASTC_5x5_UNORM_BLOCK,
@@ -219,16 +219,32 @@ pub fn write_ktx2_etc2(
     srgb: bool,
     mips: &[Vec<u8>],
 ) -> Result<Vec<u8>, Ktx2WriteError> {
+    let vk = etc2_vk_format(kind, srgb);
+    write_ktx2_compressed(width, height, vk, (4, 4, kind.block_bytes()), (0, 1, 1), mips)
+}
+
+/// The VkFormat [`write_ktx2_etc2`] writes for `kind` (EAC formats have UNORM only).
+pub(crate) fn etc2_vk_format(kind: crate::etc2_compress::Etc2Kind, srgb: bool) -> Format {
     use crate::etc2_compress::Etc2Kind;
-    let vk = match (kind, srgb) {
+    match (kind, srgb) {
         (Etc2Kind::Rgb8, false) => Format::ETC2_R8G8B8_UNORM_BLOCK,
         (Etc2Kind::Rgb8, true) => Format::ETC2_R8G8B8_SRGB_BLOCK,
         (Etc2Kind::Rgba8, false) => Format::ETC2_R8G8B8A8_UNORM_BLOCK,
         (Etc2Kind::Rgba8, true) => Format::ETC2_R8G8B8A8_SRGB_BLOCK,
         (Etc2Kind::R11, _) => Format::EAC_R11_UNORM_BLOCK,
         (Etc2Kind::Rg11, _) => Format::EAC_R11G11_UNORM_BLOCK,
-    };
-    write_ktx2_compressed(width, height, vk, (4, 4, kind.block_bytes()), (0, 1, 1), mips)
+    }
+}
+
+/// Bytes of the Data Format Descriptor section (its 4-byte total length, then the basic block)
+/// the writers emit for `vk_format`.
+///
+/// # Errors
+/// The format has no basic DFD.
+pub(crate) fn dfd_section_len(vk_format: Format) -> Result<usize, Ktx2WriteError> {
+    let (basic, _) =
+        ktx2::dfd::Basic::from_format(vk_format).map_err(|e| Ktx2WriteError::Dfd(e.to_string()))?;
+    Ok(4 + Block::Basic(basic).to_vec().len())
 }
 
 fn write_ktx2_compressed(

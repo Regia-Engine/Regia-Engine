@@ -6,7 +6,7 @@ agent call, and neither changes a running game.
 
 ```sh
 regia logs perf-gate --thresholds perf-gate.toml session.jsonl
-regia logs perf-gate --target do27::summary --thresholds perf-gate.toml session.jsonl
+regia logs perf-gate --target partner::summary --thresholds perf-gate.toml session.jsonl
 regia logs perf-gate --thresholds perf-gate.toml --baseline previous.jsonl --json session.jsonl
 regia logs perf-gate --run captures/ --baseline baseline.json --regression-pct 10
 ```

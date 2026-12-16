@@ -4,7 +4,7 @@
 //!
 //! The policy names the provenance fields each asset kind must carry, the tools, origins and
 //! licences a project accepts, the review states that count as reviewed, and the project's own
-//! extension fields (DO27 declares `foreign_game_file` and `third_party_mod_file`). It is checked
+//! extension fields (a partner game declares `foreign_game_file` and `third_party_mod_file`). It is checked
 //! against every source's `.meta` by `regia assets validate` (validator `provenance_policy`) and by
 //! `regia cook --quality final` and `regia package`, which refuse an asset that breaks it with the
 //! code `provenance_policy`.

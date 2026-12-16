@@ -1,0 +1,12 @@
+[package]
+name = "regia"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+regia_steam = { path = "../regia_steam", optional = true }
+
+[features]
+steam = ["dep:regia_steam"]
+steamworks = ["steam", "regia_steam/steamworks"]

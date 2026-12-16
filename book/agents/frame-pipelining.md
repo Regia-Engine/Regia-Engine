@@ -68,17 +68,19 @@ that decide anything.
 
 `regia_render::with_render_thread` runs `FrameRenderer` on a thread named `regia-render` for as long
 as a closure runs, for a host that drives the renderer itself. The closure hands frames over with
-`submit`, which blocks while an earlier frame waits (a channel of capacity one), and reaches the
+`submit`, which blocks until the render thread takes the frame (a rendezvous by default), and reaches the
 renderer with `with_renderer`, which runs on the render thread after every frame handed over so far.
 `post` queues a call the same way but does not wait for it. A host that presents to a swapchain posts
 its whole frame this way (acquire, `render_into`, present), so the acquire's wait for the display falls
 on the render thread. The frames are byte-identical to inline frames.
 
 `RenderThreadSettings::queued_frames` is how many frames the channel holds while the render thread
-works on another. The default 1 lets the host run furthest ahead, but a frame then reaches the display
-about two frames later than inline when the render thread is the slower side. 0 makes the hand-over a
-rendezvous: the next frame's simulation still overlaps this frame's recording, and the added latency is
-at most one frame (measured in a window, `docs/perf-log.md`, ADR-2798).
+works on another. The default 0 makes the hand-over a rendezvous: the next frame's simulation still
+overlaps this frame's recording, and the added latency is at most one frame. 1 lets the host run one
+frame further ahead to absorb jitter, but a frame then reaches the display about two frames later than
+inline when the render thread is the slower side (measured in a window, `docs/perf-log.md`, ADR-2798).
+Both depths give the same steady frame interval; on a Steam Deck only the rendezvous met the
+two-interval input-latency budget (ADR-14182).
 
 | Error code | Meaning |
 |---|---|

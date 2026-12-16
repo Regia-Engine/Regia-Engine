@@ -673,6 +673,23 @@ from that export, and leaves its full content list to the maintainers' release d
    relative link on the start page must name a file of the export, without leaving the root, and it must link both
    intake pages; otherwise no repository is made. Sending the handout is a separate manual step.
 
+7. **Historical compatibility** (ADR-14373). Text cleanup preserves frozen wire signatures, versions,
+   protocol strings and decoded fixture payloads. `hex_fixture` globs in `xtask/public-export.toml`
+   store historical binary fixtures as whitespace-separated hexadecimal bytes in `<path>.hex`.
+   The compatibility tests decode that storage and check the original independent lengths and hashes
+   before calling the real reader. Decoded fixture filenames and serialized schema identifiers retain
+   their historical values through equivalent escaped literals (ADR-14430). Renaming a source symbol
+   never authorizes rewriting a frozen input. Rules that remove private modules across lines use
+   explicit `whole_file = true`, `code = true` and scoped paths; ordinary scrub rules retain their
+   comment-aware line semantics and declared ordering (ADR-14430).
+8. **Content and policy** (ADR-14373). Host game catalogs, private corpora and their dependent test
+   modules are excluded or supplied by the host. Public name checks use the shared matcher and require
+   the private policy before claiming a publication verdict; packaging also refuses missing or invalid
+   policy. Sibling source history is removed while independently licensed third-party notices remain.
+   Repository CLI commands are the agent surface for these checks; the guide is
+   `book/agents/repository-name-checks.md`. Snapshot message, branch and author are checked before
+   writing output; forbidden metadata returns `snapshot_metadata_name` (ADR-14430).
+
 ## 12. Acceptance: the fresh-machine onboarding run (v0.9 exit bar)
 
 ### 12.1 What runs

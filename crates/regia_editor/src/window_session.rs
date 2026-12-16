@@ -442,7 +442,20 @@ pub fn choice_label(key: &str, value: &str) -> String {
             "ed-window-session-accept-after",
             "Accepting action after other actions"
         ),
-        _ => value.to_owned(),
+        (k, value) if k == crate::level_storage::LEVEL_ENTITY_FILES_PREF => {
+            crate::level_storage::choice_label_for_pref(value).unwrap_or_else(|| value.to_owned())
+        }
+        _ => crate::editor_prefs::PREFS
+            .iter()
+            .find(|def| def.key == key)
+            .and_then(|def| match def.kind {
+                crate::editor_prefs::PrefKind::Choice(choices) => choices.iter().find(|c| **c == value),
+                _ => None,
+            })
+            .map_or_else(
+                || value.to_owned(),
+                |choice| crate::l10n::table_text(&crate::l10n::table_key("ed-pref-choice", choice), choice),
+            ),
     }
 }
 

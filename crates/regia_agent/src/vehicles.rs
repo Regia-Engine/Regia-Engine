@@ -38,6 +38,14 @@ use serde_json::{Value, json};
 use crate::physics::vec3_param;
 use crate::protocol::RpcError;
 
+/// The compiled physics backend's name, or `"rapier"` when the world has no `PhysicsWorld`.
+pub(crate) fn physics_backend_name(world: &World) -> &'static str {
+    world
+        .get_resource::<PhysicsWorld>()
+        .map(|physics| physics.backend_info().name)
+        .unwrap_or("rapier")
+}
+
 /// `[x, y, z]` as JSON.
 fn arr3(v: Vec3) -> Value {
     json!([v.x, v.y, v.z])
@@ -138,6 +146,7 @@ pub fn vehicles(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if !world.contains_resource::<PhysicsWorld>() {
         return Err(no_physics());
     }
+    let backend = physics_backend_name(world);
     let mut query = world.query::<(Entity, &VehicleController, Option<&VehicleInput>)>();
     let mut rows: Vec<(Entity, &VehicleController, Option<&VehicleInput>)> = query.iter(world).collect();
     rows.sort_by_key(|(entity, _, _)| (entity.index().index(), entity.to_bits()));
@@ -188,7 +197,7 @@ pub fn vehicles(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         })
         .collect();
     let count = list.len();
-    Ok(json!({ "vehicles": list, "count": count }))
+    Ok(json!({ "backend": backend, "vehicles": list, "count": count }))
 }
 
 /// The drivetrain half of a telemetry row: `drivetrain: "simple"` and zeros without a gearbox.
@@ -221,6 +230,7 @@ pub fn vehicle_telemetry(world: &mut World, params: &Value) -> Result<Value, Rpc
     if !world.contains_resource::<PhysicsWorld>() {
         return Err(no_physics());
     }
+    let backend = physics_backend_name(world);
     let mut query = world.query::<(
         Entity,
         &VehicleController,
@@ -295,7 +305,7 @@ pub fn vehicle_telemetry(world: &mut World, params: &Value) -> Result<Value, Rpc
         })
         .collect();
     let count = list.len();
-    Ok(json!({ "vehicles": list, "count": count }))
+    Ok(json!({ "backend": backend, "vehicles": list, "count": count }))
 }
 
 /// The vehicle half of the transients (ADR-3276): the steering torque, its split per steered axle,
@@ -829,6 +839,11 @@ mod tests {
         }
         let report = vehicles(app.world_mut(), &json!({})).expect("physics.vehicles");
         assert_eq!(report["count"], 1);
+        let backend = report["backend"].as_str();
+        assert!(
+            backend == Some("rapier") || backend == Some("phys_v2"),
+            "{report}"
+        );
         let row = &report["vehicles"][0];
         assert_eq!(row["entity"], json!(car.to_bits()));
         assert_eq!(row["grounded_wheels"], 4);

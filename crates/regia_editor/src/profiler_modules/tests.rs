@@ -785,3 +785,622 @@ fn mix_load_agent_source_names_the_percent_the_chart_stores() {
         out["metrics"][mix]["source"]
     );
 }
+
+fn click_at(ctx: &egui::Context, size: [f32; 2], pos: egui::Pos2, draw: &mut impl FnMut(&mut egui::Ui)) {
+    frame(
+        ctx,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut *draw,
+    );
+    frame(
+        ctx,
+        size,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut *draw,
+    );
+}
+
+fn canvas_rect(update: &egui::accesskit::TreeUpdate, prefix: &str) -> egui::Rect {
+    let rect = update
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            if node.role() == egui::accesskit::Role::Canvas
+                && node.label().is_some_and(|l| l.starts_with(prefix))
+            {
+                node.bounds()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("no canvas starting with `{prefix}`"));
+    egui::Rect::from_min_max(
+        egui::pos2(rect.x0 as f32, rect.y0 as f32),
+        egui::pos2(rect.x1 as f32, rect.y1 as f32),
+    )
+}
+
+fn sample_click_pos(rect: egui::Rect, sample_count: usize, index: usize) -> egui::Pos2 {
+    let slots = sample_count.max(MODULE_HISTORY).max(2);
+    let step = rect.width() / (slots - 1) as f32;
+    let offset = slots - sample_count;
+    egui::pos2(rect.min.x + (offset + index) as f32 * step, rect.center().y)
+}
+
+/// PRF-01 acceptance: clicking a point on the Monitors chart selects that sample and displays the
+/// exact value of every plotted counter at that point (right-aligned when series differ in length),
+/// keyboard controls step and clear the point, and `editor.profiler_monitors` reads/sets/clears it.
+#[test]
+fn prf_01_click_monitors_graph_point_shows_counter_values() {
+    let suffix = std::process::id();
+    let enemies = format!("prf01_monitors_{suffix}.enemies_alive");
+    let projectiles = format!("prf01_monitors_{suffix}.projectiles");
+    for v in [2.0, 9.0, 4.0] {
+        regia::telemetry::counters::counter(&enemies, v);
+    }
+    for v in [10.0, 20.0] {
+        regia::telemetry::counters::counter(&projectiles, v);
+    }
+    let filter = format!("prf01_monitors_{suffix}.");
+    let mut world = World::new();
+    let monitors = handler("editor.profiler_monitors");
+    monitors(&mut world, &json!({ "add": enemies, "filter": filter })).expect("add enemies");
+    monitors(&mut world, &json!({ "add": projectiles })).expect("add projectiles");
+
+    let ctx = egui::Context::default();
+    let size = [900.0, 600.0];
+    {
+        let mut draw = |ui: &mut egui::Ui| monitors_tab(ui, &mut world);
+        frame(&ctx, size, vec![], &mut draw);
+        let before = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&before), Vec::<String>::new());
+
+        // Click sample index 1 (of 3): enemies_alive = 9.0 (index 1 of 3), projectiles = 10.0 (index 0 of 2).
+        let rect = canvas_rect(&before, "Monitors chart");
+        let pos = sample_click_pos(rect, 3, 1);
+        click_at(&ctx, size, pos, &mut draw);
+        let after = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&after), Vec::<String>::new());
+    }
+
+    let out = monitors(&mut world, &json!({})).expect("read selected");
+    assert_eq!(out["selected"]["index"], json!(1), "{out:#}");
+    assert_eq!(out["selected"]["samples"], json!(3), "{out:#}");
+    let vals = out["selected"]["values"].as_array().expect("selected values");
+    assert_eq!(vals.len(), 2, "{out:#}");
+    assert_eq!(vals[0]["name"], json!(enemies));
+    assert_eq!(vals[0]["value"], json!(9.0));
+    assert_eq!(vals[1]["name"], json!(projectiles));
+    assert_eq!(vals[1]["value"], json!(10.0));
+
+    // Step left via the keyboard-reachable Prev sample button -> sample index 0 (projectiles has no sample).
+    {
+        let mut draw = |ui: &mut egui::Ui| monitors_tab(ui, &mut world);
+        tab_to(&ctx, size, "Prev sample", false, 20, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        frame(&ctx, size, vec![], &mut draw);
+    }
+    let out = monitors(&mut world, &json!({})).expect("after prev");
+    assert_eq!(out["selected"]["index"], json!(0), "{out:#}");
+    assert_eq!(out["selected"]["values"][0]["value"], json!(2.0), "{out:#}");
+    assert_eq!(out["selected"]["values"][1]["value"], Value::Null, "{out:#}");
+
+    // Agent sample parameter sets and clears the selection; out of range is refused.
+    let out = monitors(&mut world, &json!({ "sample": 2 })).expect("set sample 2");
+    assert_eq!(out["selected"]["index"], json!(2));
+    assert_eq!(out["selected"]["values"][0]["value"], json!(4.0));
+    assert_eq!(out["selected"]["values"][1]["value"], json!(20.0));
+    let out = monitors(&mut world, &json!({ "clear_sample": true })).expect("clear");
+    assert_eq!(out["selected"], Value::Null);
+    let err = monitors(&mut world, &json!({ "sample": 99 })).expect_err("out of range");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_sample"));
+}
+
+/// PRF-01 acceptance: clicking a point on a subsystem module chart selects that sample and shows
+/// all metrics at that sample, keyboard controls step/clear it, and `editor.profiler_modules`
+/// reads/sets/clears it.
+#[test]
+fn prf_01_click_module_graph_point_shows_metric_values() {
+    let mut app = physics_app();
+    for frame_nr in 0..5u64 {
+        app.update();
+        collect(app.world_mut(), frame_nr);
+    }
+    let world = app.world_mut();
+    let expected_step = world.resource::<ProfilerModulesView>().history[Module::Physics.index()][2][0];
+    let expected_bodies = world.resource::<ProfilerModulesView>().history[Module::Physics.index()][2][1];
+
+    let ctx = egui::Context::default();
+    let size = [900.0, 500.0];
+    let mut draw = |ui: &mut egui::Ui| module_tab(ui, world, Module::Physics);
+    frame(&ctx, size, vec![], &mut draw);
+    let before = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&before), Vec::<String>::new());
+
+    let rect = canvas_rect(&before, "Physics chart");
+    let pos = sample_click_pos(rect, 5, 2);
+    click_at(&ctx, size, pos, &mut draw);
+    let after = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&after), Vec::<String>::new());
+
+    let modules = handler("editor.profiler_modules");
+    let out = modules(world, &json!({ "module": "physics" })).expect("read selected");
+    assert_eq!(out["selected"]["index"], json!(2), "{out:#}");
+    assert_eq!(out["selected"]["metric"], json!("step_ms"), "{out:#}");
+    assert_eq!(out["selected"]["value"], json!(expected_step), "{out:#}");
+    assert_eq!(
+        out["selected"]["values"]["bodies"],
+        json!(expected_bodies),
+        "{out:#}"
+    );
+
+    // Agent sample parameter sets, clears, and refuses out-of-range indices.
+    let out = modules(world, &json!({ "module": "physics", "sample": 4 })).expect("set sample");
+    assert_eq!(out["selected"]["index"], json!(4), "{out:#}");
+    let out = modules(world, &json!({ "module": "physics", "clear_sample": true })).expect("clear");
+    assert_eq!(out["selected"], Value::Null, "{out:#}");
+    let err = modules(world, &json!({ "module": "physics", "sample": 500 })).expect_err("bad sample");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_sample"));
+}
+
+/// Pure geometry of `chart_sample_at`, `chart_sample_x`, `chart_point_at`, and
+/// `monitor_point_sample`, plus module point pinning when history rolls over `MODULE_HISTORY`.
+#[test]
+fn prf_01_chart_point_geometry_and_pinning_on_rollover() {
+    assert_eq!(chart_sample_at(0, 300.0, 10.0), None);
+    assert_eq!(chart_sample_at(5, 0.0, 10.0), None);
+    assert_eq!(chart_sample_at(5, 300.0, f32::NAN), None);
+    assert_eq!(chart_sample_x(0, 0, 300.0), None);
+    assert_eq!(chart_sample_x(5, 5, 300.0), None);
+
+    let width = 299.0_f32;
+    for i in 0..10 {
+        let x = chart_sample_x(10, i, width).expect("x");
+        assert_eq!(chart_sample_at(10, width, x), Some(i));
+    }
+    // Clicking left of the earliest sample clamps to 0; right of the newest clamps to len - 1.
+    assert_eq!(chart_sample_at(10, width, 0.0), Some(0));
+    assert_eq!(chart_sample_at(10, width, width + 50.0), Some(9));
+
+    let values = vec![Some(5.0), None, Some(10.0)];
+    let pt = chart_point_at(&values, 2, width, 100.0).expect("max point");
+    assert!((pt[0] - width).abs() < 1e-4);
+    assert!(pt[1].abs() < 1e-4, "maximum maps to top y=0: {pt:?}");
+    assert_eq!(chart_point_at(&values, 1, width, 100.0), None);
+
+    let row = MonitorRow {
+        name: "c".into(),
+        values: vec![10.0, 20.0],
+        frames: vec![41, 42],
+        summary: summarize([10.0, 20.0]),
+        total: 2,
+    };
+    assert_eq!(monitor_point_sample(&row, 4, 0), None);
+    assert_eq!(monitor_point_sample(&row, 4, 1), None);
+    assert_eq!(
+        monitor_point_sample(&row, 4, 2),
+        Some(MonitorPointValue {
+            name: "c".into(),
+            sample_index: 0,
+            frame: 41,
+            value: 10.0,
+        })
+    );
+    assert_eq!(
+        monitor_point_sample(&row, 4, 3),
+        Some(MonitorPointValue {
+            name: "c".into(),
+            sample_index: 1,
+            frame: 42,
+            value: 20.0,
+        })
+    );
+
+    // Pinning stays on the same sample across rollovers and clears when it leaves the window.
+    let mut view = ProfilerModulesView::default();
+    let sample_of = |v: f64| [vec![Some(v)], vec![Some(v)], vec![Some(v)], vec![Some(v)]];
+    for i in 0..MODULE_HISTORY {
+        push_samples(&mut view, "edit", sample_of(i as f64), false);
+    }
+    view.module_point[Module::Audio.index()] = Some(2);
+    push_samples(&mut view, "edit", sample_of(300.0), false);
+    assert_eq!(view.module_point[Module::Audio.index()], Some(1));
+    assert_eq!(view.history[Module::Audio.index()][1][0], Some(2.0));
+    push_samples(&mut view, "edit", sample_of(301.0), false);
+    assert_eq!(view.module_point[Module::Audio.index()], Some(0));
+    push_samples(&mut view, "edit", sample_of(302.0), false);
+    assert_eq!(view.module_point[Module::Audio.index()], None);
+    view.module_point[Module::Audio.index()] = Some(5);
+    view.monitor_point = Some(2);
+    switch_history(&mut view, "pie");
+    assert_eq!(view.module_point, [None; 4]);
+    assert_eq!(view.monitor_point, None);
+}
+
+/// Activating a row in the History graph's Marks list via keyboard returns that mark's history
+/// index so the History tab freezes that frame.
+#[test]
+fn prf_01_mark_list_activation_returns_marked_frame_index() {
+    let marks = vec![
+        HistoryMark {
+            index: 3,
+            kind: "trace".into(),
+            label: "wave_start (trace, frame 13)".into(),
+            frame: Some(13),
+        },
+        HistoryMark {
+            index: 7,
+            kind: "level_load".into(),
+            label: "level 1 loaded (level load, frame 17)".into(),
+            frame: Some(17),
+        },
+    ];
+    let mut world = World::new();
+    let ctx = egui::Context::default();
+    let size = [700.0, 300.0];
+    let mut activated = None;
+    let mut draw = |ui: &mut egui::Ui| {
+        if let Some(idx) = mark_list(ui, &mut world, &marks) {
+            activated = Some(idx);
+        }
+    };
+    frame(&ctx, size, vec![], &mut draw);
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    tab_to(
+        &ctx,
+        size,
+        "frame 3: wave_start (trace, frame 13)",
+        false,
+        10,
+        &mut draw,
+    );
+    frame(
+        &ctx,
+        size,
+        vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        &mut draw,
+    );
+    frame(
+        &ctx,
+        size,
+        vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+        &mut draw,
+    );
+    frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(activated, Some(7));
+}
+
+/// Clicking a chart focuses it and keyboard stepping (Left/Right, Shift+Right, Home, End, Escape)
+/// keeps focus on the chart across repeated presses.
+#[test]
+fn rv2_chart_click_focuses_and_arrow_keys_step_repeatedly_without_losing_focus() {
+    let mut app = physics_app();
+    for frame_nr in 0..5u64 {
+        app.update();
+        collect(app.world_mut(), frame_nr);
+    }
+    let world = app.world_mut();
+    let ctx = egui::Context::default();
+    let size = [900.0, 500.0];
+    // Each frame draws through its own short-lived closure so the view can be read between frames.
+    let physics_frame = |world: &mut World, events: Vec<egui::Event>| {
+        frame(&ctx, size, events, |ui: &mut egui::Ui| {
+            module_tab(ui, world, Module::Physics)
+        })
+    };
+    let point = |world: &World| world.resource::<ProfilerModulesView>().module_point[Module::Physics.index()];
+    physics_frame(world, vec![]);
+    let before = physics_frame(world, vec![]);
+
+    let rect = canvas_rect(&before, "Physics chart");
+    let pos = sample_click_pos(rect, 5, 3);
+    click_at(&ctx, size, pos, &mut |ui: &mut egui::Ui| {
+        module_tab(ui, world, Module::Physics)
+    });
+    physics_frame(world, vec![]);
+    assert_eq!(point(world), Some(3));
+
+    // Two consecutive Left presses step 3 -> 2 -> 1 without losing focus on the first arrow.
+    physics_frame(world, vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)]);
+    assert_eq!(
+        point(world),
+        Some(2),
+        "first Left after clicking the chart must step to sample 2"
+    );
+    physics_frame(world, vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)]);
+    assert_eq!(
+        point(world),
+        Some(1),
+        "second Left must keep focus on the chart and step to sample 1"
+    );
+    physics_frame(world, vec![key(egui::Key::ArrowRight, egui::Modifiers::SHIFT)]);
+    assert_eq!(point(world), Some(4), "Shift+Right clamps at the newest sample");
+    physics_frame(world, vec![key(egui::Key::Home, egui::Modifiers::NONE)]);
+    assert_eq!(point(world), Some(0));
+    physics_frame(world, vec![key(egui::Key::End, egui::Modifiers::NONE)]);
+    assert_eq!(point(world), Some(4));
+    physics_frame(world, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+    assert_eq!(point(world), None);
+}
+
+/// Non-finite monitor counter values (`NaN`, `±inf`) report `None` from `monitor_point_sample`
+/// and serialize all three point fields as `null` in `editor.profiler_monitors`.
+#[test]
+fn rv2_monitor_point_sample_ignores_non_finite_values() {
+    let row = MonitorRow {
+        name: "non_finite".into(),
+        values: vec![1.0, f64::NAN, f64::INFINITY, 4.0],
+        frames: vec![10, 11, 12, 13],
+        summary: summarize([1.0, 4.0]),
+        total: 4,
+    };
+    assert_eq!(
+        monitor_point_sample(&row, 4, 0),
+        Some(MonitorPointValue {
+            name: "non_finite".into(),
+            sample_index: 0,
+            frame: 10,
+            value: 1.0,
+        })
+    );
+    assert_eq!(monitor_point_sample(&row, 4, 1), None);
+    assert_eq!(monitor_point_sample(&row, 4, 2), None);
+    assert_eq!(
+        monitor_point_sample(&row, 4, 3),
+        Some(MonitorPointValue {
+            name: "non_finite".into(),
+            sample_index: 3,
+            frame: 13,
+            value: 4.0,
+        })
+    );
+
+    let name = format!("rv2_nonfinite_{}.c", std::process::id());
+    regia::telemetry::counters::counter(&name, 2.0);
+    regia::telemetry::counters::counter(&name, f64::NAN);
+    let mut world = World::new();
+    let monitors = handler("editor.profiler_monitors");
+    let out = monitors(&mut world, &json!({ "add": name, "sample": 1 })).expect("select nan sample");
+    assert_eq!(out["selected"]["values"][0]["value"], Value::Null, "{out:#}");
+    assert_eq!(out["selected"]["values"][0]["frame"], Value::Null, "{out:#}");
+    assert_eq!(
+        out["selected"]["values"][0]["sample_index"],
+        Value::Null,
+        "{out:#}"
+    );
+}
+
+/// A refused `sample` or `clear_sample` call leaves tab, metric, monitor list, filter and
+/// sampling state unchanged.
+#[test]
+fn rv2_bad_sample_refusal_leaves_view_state_unchanged() {
+    let suffix = std::process::id();
+    let c1 = format!("rv2_atomic_{suffix}.c1");
+    let c2 = format!("rv2_atomic_{suffix}.c2");
+    regia::telemetry::counters::counter(&c1, 1.0);
+    regia::telemetry::counters::counter(&c2, 2.0);
+
+    let mut world = World::new();
+    world.insert_resource(regia::physics::PhysicsWorld::default());
+    collect(&mut world, 1);
+    {
+        let mut view = world.resource_mut::<ProfilerModulesView>();
+        view.tab = Some(ExtraTab::Loads);
+        view.chart_metric[Module::Physics.index()] = 0;
+        view.module_point[Module::Physics.index()] = Some(0);
+        view.monitors = vec![c1.clone()];
+        view.monitor_filter = "keep".into();
+        view.monitor_point = Some(0);
+    }
+    let samples_before = world.resource::<ProfilerModulesView>().samples_taken;
+
+    let modules = handler("editor.profiler_modules");
+    let err = modules(
+        &mut world,
+        &json!({ "module": "physics", "metric": "bodies", "sample": "oops" }),
+    )
+    .expect_err("bad sample type");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_sample"));
+    let view = world.resource::<ProfilerModulesView>();
+    assert_eq!(view.samples_taken, samples_before);
+    assert_eq!(view.tab, Some(ExtraTab::Loads));
+    assert_eq!(view.chart_metric[Module::Physics.index()], 0);
+    assert_eq!(view.module_point[Module::Physics.index()], Some(0));
+
+    let err = modules(
+        &mut world,
+        &json!({ "module": "physics", "metric": "bodies", "sample": 999 }),
+    )
+    .expect_err("out of range sample");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_sample"));
+    let view = world.resource::<ProfilerModulesView>();
+    assert_eq!(view.tab, Some(ExtraTab::Loads));
+    assert_eq!(view.chart_metric[Module::Physics.index()], 0);
+    assert_eq!(view.module_point[Module::Physics.index()], Some(0));
+
+    let samples_before_mon = world.resource::<ProfilerModulesView>().samples_taken;
+    let monitors = handler("editor.profiler_monitors");
+    let err = monitors(
+        &mut world,
+        &json!({ "add": c2, "filter": "changed", "sample": 0, "clear_sample": true }),
+    )
+    .expect_err("conflicting params");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_sample"));
+    let view = world.resource::<ProfilerModulesView>();
+    assert_eq!(view.samples_taken, samples_before_mon);
+    assert_eq!(view.tab, Some(ExtraTab::Loads));
+    assert_eq!(view.monitors, vec![c1.clone()]);
+    assert_eq!(view.monitor_filter, "keep");
+    assert_eq!(view.monitor_point, Some(0));
+
+    let err = monitors(
+        &mut world,
+        &json!({ "add": c2, "filter": "changed", "sample": 999 }),
+    )
+    .expect_err("out of range monitor sample");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_sample"));
+    let view = world.resource::<ProfilerModulesView>();
+    assert_eq!(view.tab, Some(ExtraTab::Loads));
+    assert_eq!(view.monitors, vec![c1]);
+    assert_eq!(view.monitor_filter, "keep");
+    assert_eq!(view.monitor_point, Some(0));
+}
+
+/// Switching the Profiler source to `pie` while no play session is active clears stale edit
+/// history and inspected chart points.
+#[test]
+fn rv2_collect_clears_history_and_points_when_switching_to_pie_without_session() {
+    let mut world = World::new();
+    world.insert_resource(regia::physics::PhysicsWorld::default());
+    for f in 1..=3u64 {
+        collect(&mut world, f);
+    }
+    {
+        let mut view = world.resource_mut::<ProfilerModulesView>();
+        view.module_point[Module::Physics.index()] = Some(1);
+        view.monitor_point = Some(0);
+    }
+    crate::profiler_source::set_source(&mut world, crate::profiler_source::ProfilerSource::Pie)
+        .expect("switch to pie");
+    collect(&mut world, 4);
+    let view = world.resource::<ProfilerModulesView>();
+    assert_eq!(view.history_source, "pie");
+    assert!(view.history[Module::Physics.index()].is_empty());
+    assert_eq!(view.module_point, [None; 4]);
+    assert_eq!(view.monitor_point, None);
+}
+
+/// Closed panel runs no profiler collection, and running a chart or mark list twice in one egui
+/// frame only applies a keyboard step or mark activation once.
+#[test]
+fn rv2_double_pass_and_closed_panel_guard() {
+    // epaint aborts if a FullOutput is dropped with an unapplied font delta (ADR-15238).
+    // The assertions below count keyboard steps, not texture uploads.
+    fn finish(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+    }
+    let mut world = World::new();
+    world.insert_resource(crate::profiler_panel::ProfilerPanel {
+        open: false,
+        status: "closed".into(),
+        ..Default::default()
+    });
+    let ctx = egui::Context::default();
+    finish(ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::profiler_panel::window(ui.ctx(), &mut world);
+    }));
+    assert!(world.get_resource::<ProfilerModulesView>().is_none());
+    assert!(
+        world
+            .get_resource::<crate::profiler_source::ProfilerView>()
+            .is_none()
+    );
+
+    // Two passes of module_tab in one egui frame with ArrowLeft pressed must step only once.
+    let mut app = physics_app();
+    for frame_nr in 0..5u64 {
+        app.update();
+        collect(app.world_mut(), frame_nr);
+    }
+    let world = app.world_mut();
+    let ctx = egui::Context::default();
+    let size = [900.0, 500.0];
+    let mut draw = |ui: &mut egui::Ui| module_tab(ui, world, Module::Physics);
+    frame(&ctx, size, vec![], &mut draw);
+    let before = frame(&ctx, size, vec![], &mut draw);
+    let rect = canvas_rect(&before, "Physics chart");
+    click_at(&ctx, size, sample_click_pos(rect, 5, 3), &mut draw);
+    frame(&ctx, size, vec![], &mut draw);
+    let mut passes = 0usize;
+    finish(ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0], size[1]),
+            )),
+            events: vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+            ..Default::default()
+        },
+        |ui| {
+            passes += 1;
+            // The chart id follows its parent. These passes use the root ui, the same parent as
+            // the frames that focused the chart, so ArrowLeft reaches that widget.
+            module_tab(ui, world, Module::Physics);
+            if passes == 1 {
+                ui.ctx().request_discard("exercise egui double pass");
+            }
+        },
+    ));
+    assert_eq!(passes, 2, "egui ran two passes in one frame");
+    assert_eq!(
+        world.resource::<ProfilerModulesView>().module_point[Module::Physics.index()],
+        Some(2),
+        "double pass in one egui frame must not step twice"
+    );
+
+    // Two passes of mark_list in one egui frame with Space pressed must activate only once.
+    let marks = vec![HistoryMark {
+        index: 3,
+        kind: "trace".into(),
+        label: "wave_start (trace, frame 13)".into(),
+        frame: Some(13),
+    }];
+    let mut mark_world = World::new();
+    let mark_ctx = egui::Context::default();
+    let mut draw_marks = |ui: &mut egui::Ui| {
+        let _ = mark_list(ui, &mut mark_world, &marks);
+    };
+    frame(&mark_ctx, size, vec![], &mut draw_marks);
+    tab_to(
+        &mark_ctx,
+        size,
+        "frame 3: wave_start (trace, frame 13)",
+        false,
+        10,
+        &mut draw_marks,
+    );
+    let mut mark_passes = 0usize;
+    let mut activations = 0usize;
+    finish(mark_ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0], size[1]),
+            )),
+            events: vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            ..Default::default()
+        },
+        |ui| {
+            mark_passes += 1;
+            // Same parent as the frames that focused the mark row.
+            if mark_list(ui, &mut mark_world, &marks).is_some() {
+                activations += 1;
+            }
+            if mark_passes == 1 {
+                ui.ctx().request_discard("exercise egui double pass");
+            }
+        },
+    ));
+    assert_eq!(mark_passes, 2, "egui ran two passes in one frame");
+    assert_eq!(activations, 1, "mark_list must activate at most once per frame");
+}

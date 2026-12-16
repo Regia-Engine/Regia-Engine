@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `cargo xtask gpu-bench` — v0.2.0 evidence runs on one card (ADR-1360).
 //!
-//! Runs a prebuilt `do27_chase` (this builds nothing) headless on the card `REGIA_GPU_INDEX`
+//! Runs a prebuilt `partner_chase` (this builds nothing) headless on the card `REGIA_GPU_INDEX`
 //! selects, once per scenario of a suite, and writes `gpu-bench.json` and `gpu-bench.md` under
 //! `--out`: frame-time p50 / p95 / p99, the GPU pass timings the chase records per frame, the
 //! adapter name, the driver and the commit. Every launch holds `flock /tmp/regia-gpu-<n>.lock`
@@ -15,7 +15,7 @@
 //! - `gi`: GI terms on, probes off, probes and SSGI off.
 //! - `baked-light`: baked GI off and on. Needs a binary that has the `--baked-gi` flag; without
 //!   it every row is `not available` and the run still succeeds.
-//! - `features`: every opt-in renderer feature (`do27_chase --on`, [`crate::gpu_bench_features`])
+//! - `features`: every opt-in renderer feature (`partner_chase --on`, [`crate::gpu_bench_features`])
 //!   against the plain frame, per tier (`--tiers`), interleaved in `--rounds` rounds on the one
 //!   card, with the renderer's GPU memory and the heap allocations per frame of each run. Writes
 //!   `features.md` and `features.json` (cost p50/p99 per feature and tier, allocations, VRAM)
@@ -33,7 +33,7 @@ use crate::sweep::{Metrics, parse_metrics, write_atomic};
 /// The card the build machines never benches on (Vulkan order, `docs/06-testing-and-ci.md`).
 pub const FORBIDDEN_GPU_INDEX: u32 = 6;
 
-/// The flag a `do27_chase` build has when it can install a baked GI volume.
+/// The flag a `partner_chase` build has when it can install a baked GI volume.
 pub const BAKED_FLAG: &str = "--baked-gi";
 
 /// Arguments for `cargo xtask gpu-bench`.
@@ -45,10 +45,10 @@ pub struct BenchArgs {
     /// Directory for `gpu-bench.json`, `gpu-bench.md` and per-scenario files.
     #[arg(long)]
     pub out: PathBuf,
-    /// Prebuilt `do27_chase`. Default: `target/release/do27_chase` (honors `CARGO_TARGET_DIR`).
+    /// Prebuilt `partner_chase`. Default: `target/release/partner_chase` (honors `CARGO_TARGET_DIR`).
     #[arg(long)]
     pub bin: Option<PathBuf>,
-    /// DO27 content directory. When omitted, `REGIA_DO27_CONTENT` is used.
+    /// Partner content directory. When omitted, `REGIA_PARTNER_CONTENT` is used.
     #[arg(long)]
     pub content: Option<PathBuf>,
     /// Map the chase loads.
@@ -72,7 +72,7 @@ pub struct BenchArgs {
     /// `features` suite: the `LOOK_R2_TIER` names to measure, comma-separated.
     #[arg(long, default_value = "desktop-high,desktop-ultra")]
     pub tiers: String,
-    /// `features` suite: the `do27_chase --on` names, comma-separated (default: every one).
+    /// `features` suite: the `partner_chase --on` names, comma-separated (default: every one).
     #[arg(long)]
     pub features: Option<String>,
     /// `features` suite: interleaved rounds (each runs the plain frame and every feature once
@@ -90,7 +90,7 @@ pub struct BenchArgs {
     /// `features` suite: where `regia bench --fetch` put the glTF scenes.
     #[arg(long)]
     pub assets: Option<PathBuf>,
-    /// `features` suite: run only `--bench-scenes`, not the DO27 chase (no content needed).
+    /// `features` suite: run only `--bench-scenes`, not the partner game chase (no content needed).
     #[arg(long)]
     pub skip_chase: bool,
 }
@@ -169,7 +169,7 @@ impl Suite {
 /// The value is unset, not a number, or the forbidden card.
 pub fn validate_gpu_index(value: Option<&str>) -> Result<u32> {
     let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
-        bail!("REGIA_GPU_INDEX is not set: pick the card explicitly (see `do27_chase --list-gpus`)");
+        bail!("REGIA_GPU_INDEX is not set: pick the card explicitly (see `partner_chase --list-gpus`)");
     };
     let index: u32 = text
         .parse()
@@ -591,7 +591,7 @@ fn default_bin(workspace: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"))
-        .join("release/do27_chase")
+        .join("release/partner_chase")
 }
 
 /// Runs the suite and writes `gpu-bench.json` and `gpu-bench.md` under `--out`.
@@ -651,7 +651,7 @@ pub fn run(args: &BenchArgs, workspace: &Path) -> Result<ExitCode> {
         let bin = args.bin.clone().unwrap_or_else(|| default_bin(workspace));
         if !bin.is_file() {
             bail!(
-                "{} is not a built do27_chase (this command builds nothing: `cargo build --release -p lookdev --bin do27_chase`)",
+                "{} is not a built partner_chase (this command builds nothing: `cargo build --release -p lookdev --bin partner_chase`)",
                 bin.display()
             );
         }
@@ -663,10 +663,10 @@ pub fn run(args: &BenchArgs, workspace: &Path) -> Result<ExitCode> {
             let content = args
                 .content
                 .clone()
-                .or_else(|| std::env::var_os("REGIA_DO27_CONTENT").map(PathBuf::from))
+                .or_else(|| std::env::var_os("REGIA_PARTNER_CONTENT").map(PathBuf::from))
                 .filter(|path| path.is_dir());
             let Some(content) = content else {
-                bail!("no DO27 content directory: pass --content or set REGIA_DO27_CONTENT");
+                bail!("no partner content directory: pass --content or set REGIA_PARTNER_CONTENT");
             };
             let (done, adapter) = execute(args, suite, index, workspace, &bin, &content, &jobs)?;
             rows = done;
@@ -763,7 +763,7 @@ fn execute(
             .arg(&timeout)
             .arg(bin)
             .args(&job.args)
-            .env("REGIA_DO27_CONTENT", content)
+            .env("REGIA_PARTNER_CONTENT", content)
             .envs(job.env.iter().map(|(key, value)| (key, value)))
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))

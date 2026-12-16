@@ -372,6 +372,64 @@ fn a_m_catalog_plurals_are_fluent_selects() {
     );
 }
 
+/// Both shipped messages format zero, one and many independently, without source fallback.
+#[test]
+fn content_and_locale_counts_format_in_english_and_german() {
+    use regia_ui::localization::Localization;
+
+    let catalogs = ["en", "de"].map(|tag| {
+        let text = std::fs::read_to_string(crate_dir().join(format!("l10n/{tag}/editor.ftl")))
+            .expect("shipped catalog");
+        (tag.to_owned(), text)
+    });
+    let localization = Localization::new(catalogs.into(), Some("en".into())).expect("valid catalogs");
+    for tag in ["en", "de"] {
+        for count in [0, 1, 3] {
+            let line = if count == 1 { "line" } else { "lines" };
+            let zeile = if count == 1 { "Zeile" } else { "Zeilen" };
+            let expected = if tag == "en" {
+                format!("Copied {count} {line}")
+            } else {
+                format!("{count} {zeile} kopiert")
+            };
+            assert_eq!(
+                localization.resolve_in(
+                    tag,
+                    "ed-content-copied-lines",
+                    &[("count".into(), count.to_string())]
+                ),
+                Some(expected),
+                "{tag}, count={count}"
+            );
+        }
+        for locales in [0, 1, 3] {
+            for keys in [0, 1, 3] {
+                let locale = if locales == 1 { "locale" } else { "locales" };
+                let key = if keys == 1 { "key" } else { "keys" };
+                let sprache = if locales == 1 { "Sprache" } else { "Sprachen" };
+                let expected = if tag == "en" {
+                    format!("source en · {locales} {locale} · {keys} {key}")
+                } else {
+                    format!("Quelle en · {locales} {sprache} · {keys} Schlüssel")
+                };
+                assert_eq!(
+                    localization.resolve_in(
+                        tag,
+                        "ed-loc-panel-header-detail",
+                        &[
+                            ("source".into(), "en".into()),
+                            ("locales".into(), locales.to_string()),
+                            ("keys".into(), keys.to_string()),
+                        ]
+                    ),
+                    Some(expected),
+                    "{tag}, locales={locales}, keys={keys}"
+                );
+            }
+        }
+    }
+}
+
 /// Puts the shipped English catalog back if a test replaced it on this thread.
 struct RestoreEn;
 

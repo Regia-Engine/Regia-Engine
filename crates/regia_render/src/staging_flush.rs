@@ -5,7 +5,7 @@
 //! staging buffer, which wgpu keeps until the next `queue.submit` and frees once the GPU has run
 //! that submit. The first frame of a level uploads every new material texture and mesh, so with
 //! one submit per frame the whole level's texture bytes sat in staging at once, on top of the CPU
-//! copies the materials hold: the DO27 map pak (4.9 GiB of textures) peaked at about 9 GiB of RSS
+//! copies the materials hold: the partner map pak (4.9 GiB of textures) peaked at about 9 GiB of RSS
 //! (`docs/evidence/perf/zero-copy-load-v020`).
 //!
 //! The renderer's tracked queue counts the bytes written on this thread since its last submit.

@@ -3,9 +3,8 @@
 //!
 //! Shallow checks compare each manifest to the files on disk, including SHA-256. Deep checks
 //! also decompress every chunk, compare member names, and when a manifest records them, member
-//! hashes and `content_key`. Chunk names, the 1.9 GiB cap, and the error codes follow the
-//! release-verify requirements at pin `c9513623f` (`regia-absorb-4`). A shallow run hashes too;
-//! the source scripts hashed only with `--deep`.
+//! hashes and `content_key`. Shallow verification hashes manifest-listed files; deep verification
+//! additionally checks every archive member.
 //!
 //! [`verify_tree`](crate::verify_tree) is a different check. It always decompresses one packed
 //! tree. This module reads a directory of manifests and does not replace that function.

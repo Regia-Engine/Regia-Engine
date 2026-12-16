@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/map_vote.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. Named issues: the rotation ids are neutral (mesa, canyon, ridge, flats); ballots
-// live in a BTreeMap; the rotation walk is Playlist::vote_candidates. There is no host override.
 
 //! End-of-match map vote coverage through the public API.
 //!

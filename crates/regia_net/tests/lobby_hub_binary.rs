@@ -65,7 +65,7 @@ fn hub_soak_1000_presences_bounded_memory() {
     );
 }
 
-/// A bad field is named. `relay` as a string (the old DO27 flag) is a field error: version 2
+/// A bad field is named. `relay` as a string (the old partner game flag) is a field error: version 2
 /// carries `[relay]` as a table.
 #[test]
 fn hub_toml_bad_field_is_named() {

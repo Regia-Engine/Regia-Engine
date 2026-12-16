@@ -719,3 +719,136 @@ fn source_tile_set_previews_coverage_and_refuses_seams_and_gaps() {
     assert_eq!(result["pass"], true);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
+
+fn decode(path: &std::path::Path) -> (u32, Vec<u8>) {
+    let bytes = std::fs::read(path).expect("PNG");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .expect("header");
+    let width = reader.info().width;
+    let mut pixels = vec![0; reader.output_buffer_size().expect("size")];
+    reader.next_frame(&mut pixels).expect("pixels");
+    (width, pixels)
+}
+
+/// ADR-14179: `overview.layer` and `overview.passable_max_slope_deg` reach the bake, the reply
+/// names the layer and how to read it, a registered descriptor records them, and a bad layer name
+/// is `invalid_params`.
+#[test]
+fn bake_overview_draws_the_slope_layer_and_the_passability_hatch() {
+    let root = regia_test_utils::unique_temp_dir("terrain_source_slope_layer");
+    std::fs::create_dir_all(&root).expect("root");
+    regia_agent::bake_export::write_atomic(&root.join("source.json"), fixture().to_string().as_bytes())
+        .expect("source");
+    let mut app = app(&root);
+    let shaded = bake(
+        app.world_mut(),
+        &json!({"path":"source.json","output":"shaded.png","overview":{"size":[12,8],"blur_passes":0}}),
+    )
+    .expect("shaded");
+    assert_eq!(shaded["layer"], "shaded");
+    assert_eq!(shaded["slope_legend"], Value::Null);
+    let (_, gray) = decode(&root.join("shaded.png"));
+    assert!(gray.chunks(3).all(|p| p[0] == p[1] && p[1] == p[2]));
+
+    // One pixel per sample: the fixture rises 3 m per 2 m row and 1 m per 2 m column, about 58
+    // degrees everywhere, past the ramp's steep end and the 10 degree maximum.
+    let slope = bake(
+        app.world_mut(),
+        &json!({"path":"source.json","output":"slope.png",
+        "overview":{"size":[3,2],"blur_passes":0,"layer":"slope","passable_max_slope_deg":10.0}}),
+    )
+    .expect("slope");
+    assert_eq!(slope["layer"], "slope");
+    let legend = &slope["slope_legend"];
+    assert_eq!(legend["ramp_max_deg"], 45.0);
+    assert_eq!(legend["impassable_rgb"], json!([0, 255, 255]));
+    assert_eq!(legend["passable_max_slope_deg"], 10.0);
+    let hatch = legend["hatch_pixels"].as_u64().expect("hatch") as usize;
+    let (width, rgb) = decode(&root.join("slope.png"));
+    let steep = legend["ramp_rgb"][2].clone();
+    for (i, p) in rgb.chunks(3).enumerate() {
+        let (x, y) = (i % width as usize, i / width as usize);
+        if (x + y).is_multiple_of(hatch) {
+            assert_eq!(p, [0, 255, 255], "({x}, {y}) hatched");
+        } else {
+            assert_eq!(json!(p), steep, "({x}, {y}) is past the ramp's steep end");
+        }
+    }
+
+    let registered = bake(
+        app.world_mut(),
+        &json!({"path":"source.json","output":"reg/slope.png",
+        "register":true,"overview":{"size":[12,8],"layer":"slope"}}),
+    )
+    .expect("registered");
+    assert_eq!(registered["layer"], "slope");
+    assert_eq!(registered["slope_legend"]["passable_max_slope_deg"], Value::Null);
+    let descriptor: Value =
+        serde_json::from_slice(&std::fs::read(root.join("reg/slope.overview.json")).expect("descriptor"))
+            .expect("json");
+    assert_eq!(descriptor["settings"]["layer"], "slope");
+    assert!(descriptor["settings"].get("passable_max_slope_deg").is_none());
+
+    for overview in [
+        json!({"layer":"steep"}),
+        json!({"passable_max_slope_deg":"steep"}),
+    ] {
+        let err = bake(
+            app.world_mut(),
+            &json!({"path":"source.json","output":"bad.png","overview":overview}),
+        )
+        .expect_err("refused");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS, "{overview}");
+    }
+    assert!(!root.join("bad.png").exists());
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn overview_settings_and_guide_validate_and_document_slope_options() {
+    for bad in [0.0f32, -1.0, 90.0, 120.0] {
+        let err = regia_agent::overview_settings(&json!({
+            "overview": { "passable_max_slope_deg": bad }
+        }))
+        .expect_err("out-of-range passable_max_slope_deg must fail in overview_settings");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS, "{bad}: {err:?}");
+    }
+
+    let root = regia_test_utils::unique_temp_dir("terrain_source_slope_validation");
+    std::fs::create_dir_all(&root).expect("root");
+    regia_agent::bake_export::write_atomic(&root.join("source.json"), fixture().to_string().as_bytes())
+        .expect("source");
+    let mut app = app(&root);
+    for bad in [0.0f32, -1.0, 90.0] {
+        let err = bake(
+            app.world_mut(),
+            &json!({"path":"source.json","output":"bad.png","overview":{"passable_max_slope_deg":bad}}),
+        )
+        .expect_err("refused");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS, "{bad}: {err:?}");
+        let reason = err
+            .data
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str);
+        assert_ne!(
+            reason,
+            Some("height_io_decode"),
+            "invalid passable_max_slope_deg must not be reported as height_io_decode: {err:?}"
+        );
+    }
+    assert!(!root.join("bad.png").exists());
+    std::fs::remove_dir_all(root).expect("cleanup");
+
+    let overview_guide = regia_agent::GUIDE_TOPICS
+        .iter()
+        .find(|t| t.name == "terrain-overview")
+        .expect("terrain-overview guide topic");
+    for needle in ["layer", "passable_max_slope_deg", "slope_legend"] {
+        assert!(
+            overview_guide.text.contains(needle),
+            "terrain-overview guide topic missing `{needle}`"
+        );
+    }
+}

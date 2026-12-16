@@ -1071,6 +1071,8 @@ mod tests {
                 bounds: None,
                 budget: 256,
                 lod: None,
+                parameters: Vec::new(),
+                param_bindings: Vec::new(),
             },
             emitters: vec![EmitterDef {
                 name: "puff".into(),
@@ -1187,6 +1189,148 @@ mod tests {
         assert!(
             mean_abs < 6.0,
             "the half-res puff diverged from the full-res puff: mean |Δ| {mean_abs:.2}"
+        );
+    }
+
+    /// A driven color and a later scrub of that same drive, compared in memory.
+    ///
+    /// No image is stored. The driven frame must differ from the undriven frame, a second run
+    /// to the same step must match, and a later step must differ from the earlier one so the
+    /// scrub position is visible.
+    #[test]
+    fn a_driven_effect_and_its_scrub_match_without_a_stored_image() {
+        use crate::format::{
+            BlendMode, ColorKey, EmitterDef, FloatKey, InitModule, RangeDef, RenderMode, RenderModule,
+            ShapeDef, SpawnMode, SpawnModule, SpriteId, SystemModule, UpdateModule, VelocityDef,
+            VelocityMode, VfxParamBinding, VfxParamDef, VfxParamValue,
+        };
+        use crate::inputs::EffectInputState;
+        use crate::scene::{VfxLibrary, VfxScene};
+        use crate::sim::LodInput;
+
+        let device = match RenderDevice::shared_headless() {
+            Ok(d) => d,
+            Err(err) => panic!("no headless GPU (lavapipe?): {err}"),
+        };
+
+        let def = crate::VfxSystemDef {
+            version: crate::format::VFX_FORMAT_VERSION,
+            name: "driven".into(),
+            system: SystemModule {
+                bounds: None,
+                budget: 128,
+                lod: None,
+                parameters: vec![VfxParamDef {
+                    name: "tint".into(),
+                    default: VfxParamValue::Color([0.5, 0.5, 0.5, 1.0]),
+                    range: None,
+                }],
+                param_bindings: vec![VfxParamBinding {
+                    param: "tint".into(),
+                    emitter: String::new(),
+                    target: "init.color".into(),
+                }],
+            },
+            emitters: vec![EmitterDef {
+                name: "puff".into(),
+                delay: 0.0,
+                duration: None,
+                spawn: SpawnModule {
+                    mode: SpawnMode::Burst(48),
+                    lifetime: RangeDef::from(30.0),
+                    count_scale: 1.0,
+                },
+                init: InitModule {
+                    shape: ShapeDef::Point,
+                    velocity: VelocityDef {
+                        mode: VelocityMode::Directional {
+                            dir: (0.0, 1.0, 0.0),
+                            spread: 0.0,
+                            speed: RangeDef::from(1.5),
+                        },
+                        inherit: 0.0,
+                    },
+                    size: RangeDef::from(1.2),
+                    rotation: RangeDef::from(0.0),
+                    spin: RangeDef::from(0.0),
+                    color: vec![ColorKey {
+                        t: 0.0,
+                        color: "#808080ff".into(),
+                    }],
+                },
+                update: UpdateModule {
+                    size_over_life: vec![FloatKey { t: 0.0, v: 1.0 }, FloatKey { t: 1.0, v: 0.4 }],
+                    ..UpdateModule::default()
+                },
+                render: RenderModule {
+                    mode: RenderMode::Billboard,
+                    sprite: SpriteId::Puff,
+                    blend: BlendMode::Alpha,
+                    softness: 0.0,
+                    ..RenderModule::default()
+                },
+            }],
+        };
+        def.validate().expect("driven effect");
+        let mut driven_state = EffectInputState::from_def(&def);
+        driven_state
+            .set_placed("tint", VfxParamValue::Color([1.0, 0.05, 0.05, 1.0]))
+            .expect("tint");
+        let driven = driven_state.apply_to_def(&def);
+        let plain = EffectInputState::from_def(&def).apply_to_def(&def);
+
+        let render_steps = |effect: &crate::VfxSystemDef, steps: u32| -> Vec<u8> {
+            let mut profile = VfxProfile::desktop_high();
+            profile.particle_capacity = 128;
+            let mut harness = VfxHarness::new(&device, profile).expect("harness builds");
+            let mut library = VfxLibrary::new();
+            library.add(effect.clone()).expect("effect");
+            let mut scene = VfxScene::new(library);
+            scene
+                .spawn("driven", Vec3::new(0.0, 1.4, 0.0), Vec3::Z, 1)
+                .expect("spawn");
+            let camera = VfxCamera::looking_at(Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, 1.4, 0.0));
+            let lod = LodInput {
+                camera_pos: camera.eye,
+            };
+            let mut pixels = Vec::new();
+            for _ in 0..steps {
+                scene.update(1.0 / 60.0, &lod, 128);
+                scene.upload(harness.gpu());
+                let frame = harness
+                    .render(&device, &camera, 160, 90, 1.0 / 60.0)
+                    .expect("frame");
+                pixels = frame.pixels;
+            }
+            pixels
+        };
+        let changed = |a: &[u8], b: &[u8]| -> usize {
+            let n = 160 * 90;
+            (0..n)
+                .filter(|&i| {
+                    let mut max = 0u8;
+                    for channel in 0..3 {
+                        max = max.max(a[i * 4 + channel].abs_diff(b[i * 4 + channel]));
+                    }
+                    max > 12
+                })
+                .count()
+        };
+
+        let undriven = render_steps(&plain, 8);
+        let at_8 = render_steps(&driven, 8);
+        let at_8_again = render_steps(&driven, 8);
+        let at_24 = render_steps(&driven, 24);
+        let driven_px = changed(&at_8, &undriven);
+        assert!(
+            driven_px > 40,
+            "the driven tint did not change the frame ({driven_px} px)"
+        );
+        assert_eq!(at_8, at_8_again, "two runs to the same step must match");
+        let scrub_px = changed(&at_8, &at_24);
+        assert!(
+            scrub_px > 40,
+            "the later scrub step did not move the effect ({scrub_px} px)"
         );
     }
 }

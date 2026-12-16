@@ -290,11 +290,7 @@ fn run(tag: &str, look: Look, jobs: Vec<(&'static str, Value)>, shape: Shape) ->
     time.paused = true;
     app.insert_resource(time);
     app.insert_resource(deterministic_settings(shape.aa));
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.add_systems(Update, slide);
 
     let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 2.6));

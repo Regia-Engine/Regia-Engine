@@ -1,7 +1,7 @@
 # glTF conventions (LOD, sockets, ORM, variants)
 
 The cook path reads `docs/formats/gltf-conventions.md` and writes runtime payloads. No manual
-remap after import. Author synthetic files the same way; do not depend on DO27 source assets.
+remap after import. Author synthetic files the same way; do not depend on partner source assets.
 
 ## LOD
 

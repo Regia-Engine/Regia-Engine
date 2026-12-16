@@ -713,6 +713,11 @@ fn tex_path(set: &str, map: &str) -> String {
     format!("{INSTALL_PREFIX}/textures/{set}_{map}.png")
 }
 
+/// The `.material.ron` version the pack's materials are written at. `regia_asset` is only a
+/// dev-dependency here, so the number is restated; `core_materials_parse_and_name_pack_textures`
+/// fails when it falls behind `regia_asset::MATERIAL_FORMAT_VERSION`.
+const MATERIAL_FORMAT_VERSION: u32 = 8;
+
 fn material_ron(name: &str, surface: Surface) -> String {
     let f = |v: f32| format!("{v:?}");
     let (base, extra) = match surface {
@@ -798,7 +803,7 @@ fn material_ron(name: &str, surface: Surface) -> String {
     format!(
         concat!(
             "(\n",
-            "    format_version: 7,\n",
+            "    format_version: {version},\n",
             "    name: \"{name}\",\n",
             "    shader: Standard,\n",
             "    base: (\n{base}    ),\n",
@@ -807,6 +812,7 @@ fn material_ron(name: &str, surface: Surface) -> String {
             "    render_state: (alpha_mode: opaque, queue_offset: 0, alpha_cutoff: 0.5),\n",
             ")\n"
         ),
+        version = MATERIAL_FORMAT_VERSION,
         name = name,
         base = base,
         extra = extra

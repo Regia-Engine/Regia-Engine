@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/soak.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (ADR-8148): circular seating (lines 139-159) and entity-id-ordered
-// fingerprint shape (202-241). Game rosters, names, economy, health and layout are
-// replaced with configurable neutral discs and seat inputs. F-02 owns the hasher;
-// F-06 owns IDs and ordered contacts. This is not a port of the game's simulation.
 
 //! Configurable CPU-only scale soak (ADR-8148), independent of game content.
 //!

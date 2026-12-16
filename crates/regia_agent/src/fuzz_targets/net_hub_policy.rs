@@ -29,7 +29,7 @@ const CHECKED_LOBBIES: u64 = 66;
 fn policy() -> GameProtocolPolicy {
     GameProtocolPolicy {
         game_key: "regia.game".into(),
-        game: "partner".into(),
+        game: "partner-game".into(),
         protocol_key: "regia.protocol".into(),
         allowed: vec!["17".into()],
         other_games: false,
@@ -97,7 +97,7 @@ fn fixture() -> Vec<u8> {
             create(
                 1,
                 &[
-                    ("regia.game", "partner"),
+                    ("regia.game", "partner-game"),
                     ("regia.protocol", "17"),
                     ("name", "Ice"),
                 ],
@@ -105,7 +105,7 @@ fn fixture() -> Vec<u8> {
         ),
         record(
             1,
-            create(2, &[("regia.game", "partner"), ("regia.protocol", "16")]),
+            create(2, &[("regia.game", "partner-game"), ("regia.protocol", "16")]),
         ),
         record(
             0,

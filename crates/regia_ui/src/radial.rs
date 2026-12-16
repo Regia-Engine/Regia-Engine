@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Radial menu (weapon wheel, unit HUD wheel) for gamepad stick, mouse and touch (DO27 ask 16).
+//! Radial menu (weapon wheel, unit HUD wheel) for gamepad stick, mouse and touch (partner ask 16).
 //!
 //! Three layers:
 //!

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The scale soak (spec 120 § 1.1 "It scales", § 15.2 `tick_p99`, plan N215, ADR-8454): the
-//! harness's sample game on a dedicated server at the counts DO27 ships (40 clients, gate-sized)
+//! harness's sample game on a dedicated server at the counts a partner game ships (40 clients, gate-sized)
 //! on the `mixed` bad-network profile, with one hostile peer, and a listen server at 32 on
 //! `listen-uplink`, every link encrypted. Each test is seeded and runs in virtual time; the
 //! numbers that need a wall clock (tick p99, server CPU) are printed and judged by the soak run

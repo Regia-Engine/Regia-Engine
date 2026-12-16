@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Planar reflection views: a reduced-resolution camera mirrored about a flat reflector (a lake,
+//! a puddle, a floor mirror) that draws the opaque world and the sky into a texture the
+//! reflector samples.
+//!
+//! The mirrored camera is the main camera composed with the reflection about the plane
+//! (`R = I − 2nnᵀ`, translated by `2hn`). A reflection reverses handedness, which would turn
+//! every triangle's winding and break back-face culling, so the view also flips its own x axis:
+//! the view stays a proper rotation and the image is stored left-right mirrored. A consumer
+//! looks the texture up projectively through [`PlanarReflectionCamera::clip_from_world`], which
+//! accounts for the flip.
+//!
+//! Geometry on the far side of the plane (under the water, behind the mirror) must not reach the
+//! reflection. The view's near plane is replaced by the reflector itself (an oblique near plane,
+//! Lengyel 2005, see `docs/provenance.md`), so the rasterizer clips it with no shader change and
+//! no clip-distance feature.
+//!
+//! [`plan_planar_reflections`] decides each frame which reflectors get a view: the reflector
+//! must be in the main view, within its `max_distance`, with the camera on its front side, and
+//! inside the frame's [`PlanarReflectionBudget`] (views and texels). A reflector without a view
+//! falls back to screen-space reflections. [`crate::FrameRenderer::render_planar_reflection`]
+//! draws one view.
+
+// The `Resource` derive emits `bevy_ecs::` paths: the prelude re-exports the crate under that name.
+use regia_app::prelude::{Resource, bevy_ecs};
+use regia_core::glam::{Mat4, Vec3, Vec4};
+
+/// Below this, a plane normal, a projection denominator or a clip `w` counts as zero.
+const EPSILON: f32 = 1.0e-6;
+
+/// First texture-view id of the planar reflection views: [`planar_reflection_view_id`] adds the
+/// slot. The range sits apart from game texture-view asset ids and the stereo eyes.
+pub const PLANAR_REFLECTION_VIEW_BASE: u64 = 0xFD01_0000_0000_0000;
+
+/// The texture-view id of planar reflection slot `slot` ([`PLANAR_REFLECTION_VIEW_BASE`] +
+/// `slot`): the id [`crate::FrameRenderer::read_texture_target`] and
+/// [`crate::FrameRenderer::texture_target_view`] take.
+#[must_use]
+pub const fn planar_reflection_view_id(slot: u32) -> u64 {
+    PLANAR_REFLECTION_VIEW_BASE | slot as u64
+}
+
+/// True when the texture view `view` (a [`crate::FramePassContext::texture_view`]) is a planar
+/// reflection. A registered pass that draws a reflector skips itself there: the reflection holds
+/// no reflectors, so it never recurses.
+#[must_use]
+pub const fn is_planar_reflection_view(view: Option<u64>) -> bool {
+    match view {
+        Some(id) => id & 0xFFFF_FFFF_0000_0000 == PLANAR_REFLECTION_VIEW_BASE,
+        None => false,
+    }
+}
+
+/// A flat reflector: the points `p` with `normal · p = offset`. The front side (the side the
+/// reflection shows) is the one `normal` points to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReflectionPlane {
+    /// Unit normal, pointing to the reflected side.
+    pub normal: Vec3,
+    /// `normal · p` of every point on the plane (the height of a horizontal plane).
+    pub offset: f32,
+}
+
+impl ReflectionPlane {
+    /// The horizontal plane `y = height`, reflecting what is above it (a water surface).
+    #[must_use]
+    pub const fn horizontal(height: f32) -> Self {
+        Self {
+            normal: Vec3::Y,
+            offset: height,
+        }
+    }
+
+    /// The plane through `point` facing `normal` (normalized here). `None` for a zero or
+    /// non-finite normal or point.
+    #[must_use]
+    pub fn through(point: Vec3, normal: Vec3) -> Option<Self> {
+        let normal = normal.try_normalize()?;
+        let offset = normal.dot(point);
+        offset.is_finite().then_some(Self { normal, offset })
+    }
+
+    /// Signed distance of `point` from the plane: positive on the front side.
+    #[must_use]
+    pub fn signed_distance(&self, point: Vec3) -> f32 {
+        self.normal.dot(point) - self.offset
+    }
+
+    /// `point` mirrored about the plane.
+    #[must_use]
+    pub fn mirror_point(&self, point: Vec3) -> Vec3 {
+        point - 2.0 * self.signed_distance(point) * self.normal
+    }
+
+    /// The world-space reflection about the plane: `p ↦ p − 2 (n·p − h) n`, a symmetric linear
+    /// part `I − 2nnᵀ` plus the translation `2hn`. Its determinant is −1.
+    #[must_use]
+    pub fn mirror_matrix(&self) -> Mat4 {
+        let n = self.normal;
+        let t = 2.0 * self.offset * n;
+        Mat4::from_cols(
+            Vec4::new(1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y, -2.0 * n.x * n.z, 0.0),
+            Vec4::new(-2.0 * n.x * n.y, 1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z, 0.0),
+            Vec4::new(-2.0 * n.x * n.z, -2.0 * n.y * n.z, 1.0 - 2.0 * n.z * n.z, 0.0),
+            Vec4::new(t.x, t.y, t.z, 1.0),
+        )
+    }
+
+    /// The plane as `(n, −h)`: `dot(plane, (p, 1))` is the signed distance.
+    #[must_use]
+    pub fn as_vec4(&self) -> Vec4 {
+        self.normal.extend(-self.offset)
+    }
+}
+
+/// How one reflector's view is drawn. Every value is the game's to choose; the defaults are a
+/// half-resolution view drawn within 150 m with a 2 cm clip bias.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarReflectionSettings {
+    /// Texture size as a share of the main view's size, `1/16..=1`.
+    pub resolution_scale: f32,
+    /// The view is drawn only while the camera is within this distance (m) of the reflector's
+    /// bounds; farther, the reflector falls back to screen-space reflections.
+    pub max_distance: f32,
+    /// Moves the clip plane this far (m) to the front side, so geometry that just touches the
+    /// surface (a shore, a hull at the waterline, a displaced wave) does not leak a sliver of
+    /// what lies under it into the reflection.
+    pub clip_plane_bias: f32,
+}
+
+impl Default for PlanarReflectionSettings {
+    fn default() -> Self {
+        Self {
+            resolution_scale: 0.5,
+            max_distance: 150.0,
+            clip_plane_bias: 0.02,
+        }
+    }
+}
+
+impl PlanarReflectionSettings {
+    /// Smallest [`Self::resolution_scale`].
+    pub const MIN_SCALE: f32 = 1.0 / 16.0;
+
+    /// The settings with every value made usable: scale clamped to `MIN_SCALE..=1` (1 when not
+    /// finite), distance at least 0 (0 when NaN, infinite means no limit), bias at least 0 (0
+    /// when not finite).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let finite_or = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+        let max_distance = if self.max_distance.is_nan() {
+            0.0
+        } else {
+            self.max_distance.max(0.0)
+        };
+        Self {
+            resolution_scale: finite_or(self.resolution_scale, 1.0).clamp(Self::MIN_SCALE, 1.0),
+            max_distance,
+            clip_plane_bias: finite_or(self.clip_plane_bias, 0.0).max(0.0),
+        }
+    }
+
+    /// The view's texture size for a main view of `size` pixels: each side scaled and rounded,
+    /// at least 1 and at most [`crate::TextureViewSettings::MAX_EDGE`].
+    #[must_use]
+    pub fn extent(&self, size: [u32; 2]) -> [u32; 2] {
+        let scale = self.sanitized().resolution_scale;
+        size.map(|side| {
+            let scaled = (side as f32 * scale).round() as u32;
+            scaled.clamp(1, crate::TextureViewSettings::MAX_EDGE)
+        })
+    }
+}
+
+/// The mirrored camera of a planar reflection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarReflectionCamera {
+    /// World to view: the main view composed with the mirror and an x flip (a proper rotation).
+    pub view: Mat4,
+    /// View to clip: the main projection with its near plane replaced by the reflector
+    /// (standard depth, near 0, far 1).
+    pub projection: Mat4,
+}
+
+impl PlanarReflectionCamera {
+    /// World to clip (`projection * view`): project a world point through this to find its
+    /// texel in the reflection texture (`uv = (x/w · 0.5 + 0.5, 0.5 − y/w · 0.5)`).
+    #[must_use]
+    pub fn clip_from_world(&self) -> Mat4 {
+        self.projection * self.view
+    }
+
+    /// The mirrored eye's position in the world.
+    #[must_use]
+    pub fn eye(&self) -> Vec3 {
+        self.view.inverse().w_axis.truncate()
+    }
+
+    /// The camera as the frame's eye override: it culls with its own oblique frustum, whose
+    /// near plane is the reflector.
+    #[must_use]
+    pub fn eye_camera(&self) -> crate::EyeCamera {
+        crate::EyeCamera {
+            view: self.view,
+            projection: self.projection,
+            cull: self.clip_from_world(),
+        }
+    }
+}
+
+/// The mirrored camera of the main camera `view` / `projection` (standard depth, near 0, far 1)
+/// about `plane`, clipped at the plane moved `clip_plane_bias` to its front side.
+///
+/// `None` when the main eye is not in front of the clip plane (a camera under the water sees no
+/// reflection of the world above), or a matrix is not invertible.
+#[must_use]
+pub fn planar_reflection_camera(
+    view: Mat4,
+    projection: Mat4,
+    plane: ReflectionPlane,
+    clip_plane_bias: f32,
+) -> Option<PlanarReflectionCamera> {
+    let flip = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let mirrored = flip * view * plane.mirror_matrix();
+    if !mirrored.is_finite() || mirrored.determinant().abs() < EPSILON {
+        return None;
+    }
+    let bias = if clip_plane_bias.is_finite() {
+        clip_plane_bias.max(0.0)
+    } else {
+        0.0
+    };
+    // The main eye must be in front of the clip plane: a camera under the water (or inside the
+    // bias) sees no reflection of the world above.
+    let main_eye = view.inverse().w_axis.truncate();
+    if !clears_clip_plane(plane.signed_distance(main_eye), bias) {
+        return None;
+    }
+    let clip = ReflectionPlane {
+        normal: plane.normal,
+        offset: plane.offset + bias,
+    };
+    // A world plane P maps to camera space as M⁻ᵀ P: P · p = (M⁻ᵀ P) · (M p).
+    let camera_plane = mirrored.inverse().transpose() * clip.as_vec4();
+    // The camera sits at the camera-space origin, so `w` is the mirrored eye's signed distance
+    // from the clip plane; the oblique projection needs it on the clipped side.
+    if camera_plane.w.is_nan() || camera_plane.w >= -EPSILON {
+        return None;
+    }
+    let projection = oblique_projection(projection, camera_plane)?;
+    Some(PlanarReflectionCamera {
+        view: mirrored,
+        projection,
+    })
+}
+
+/// `projection` (standard depth, near 0, far 1) with its near plane replaced by the camera-space
+/// plane `plane` (`dot(plane, (p, 1)) ≥ 0` is kept; the camera must be on the clipped side).
+///
+/// Oblique near-plane clipping (Lengyel 2005): clip `z` becomes `a · dot(plane, p)`, so `z ≥ 0`
+/// is exactly the kept side. The scale `a` puts the far plane (`w − z = 0`) through the frustum
+/// corner `q` farthest along the plane's side, `q = M⁻¹ (sgn cx, sgn cy, 1, 1)`, which keeps the
+/// far plane as far out as the new near plane allows: `a = (row₃ · q) / (plane · q)`.
+///
+/// `None` when the projection is not invertible or the plane is parallel to the corner ray.
+#[must_use]
+pub fn oblique_projection(projection: Mat4, plane: Vec4) -> Option<Mat4> {
+    if projection.determinant().abs() < EPSILON * EPSILON {
+        return None;
+    }
+    let corner_clip = Vec4::new(plane.x.signum(), plane.y.signum(), 1.0, 1.0);
+    let corner = projection.inverse() * corner_clip;
+    let denominator = plane.dot(corner);
+    if !denominator.is_finite() || denominator.abs() < EPSILON {
+        return None;
+    }
+    let scale = projection.row(3).dot(corner) / denominator;
+    // Rows are columns of the transpose: replace row 2 (clip z) and transpose back.
+    let mut rows = projection.transpose();
+    rows.z_axis = plane * scale;
+    let oblique = rows.transpose();
+    oblique.is_finite().then_some(oblique)
+}
+
+/// The main view's world-to-view and view-to-clip matrices (standard depth) for a look-at camera
+/// at `eye` facing `target` with vertical field of view `fov_y` (radians), as the frame builds
+/// them: Y up, and with `horizontal_plus` the field of view widened for aspect ratios past 16:9
+/// ([`crate::output::horizontal_plus_fov_y`]). `None` for a degenerate camera.
+#[must_use]
+pub fn main_view_projection(
+    eye: Vec3,
+    target: Vec3,
+    fov_y: f32,
+    near: f32,
+    far: f32,
+    horizontal_plus: bool,
+    size: [u32; 2],
+) -> Option<(Mat4, Mat4)> {
+    let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
+    let fov_y = if horizontal_plus {
+        crate::output::horizontal_plus_fov_y(fov_y, aspect)
+    } else {
+        fov_y
+    };
+    if !eye.is_finite() || !target.is_finite() || eye.distance_squared(target) <= 0.0 {
+        return None;
+    }
+    let view = crate::view_math::look_at_view(eye, target, Vec3::Y);
+    let projection = regia_core::glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
+    (view.is_finite() && projection.is_finite()).then_some((view, projection))
+}
+
+/// One reflector asking for a view this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarReflectionRequest {
+    /// The caller's id for the reflector (an entity bits, a body index); returned in the
+    /// decision.
+    pub id: u64,
+    /// The reflector's plane.
+    pub plane: ReflectionPlane,
+    /// World-space minimum corner of the reflector's surface bounds.
+    pub bounds_min: Vec3,
+    /// World-space maximum corner of the reflector's surface bounds.
+    pub bounds_max: Vec3,
+    /// How its view is drawn.
+    pub settings: PlanarReflectionSettings,
+}
+
+/// The frame's planar reflection budget: how many views and texels it may draw. Reflectors
+/// past the budget fall back to screen-space reflections. As a resource it replaces the render
+/// preset's budget (`render_planar_reflections`).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarReflectionBudget {
+    /// Views per frame (0 turns planar reflections off).
+    pub max_views: u32,
+    /// Texels per frame over every view drawn (width × height summed).
+    pub max_texels: u64,
+}
+
+impl PlanarReflectionBudget {
+    /// No planar reflections: every reflector uses screen-space reflections.
+    pub const OFF: Self = Self {
+        max_views: 0,
+        max_texels: 0,
+    };
+
+    /// The budget of a render preset. Mobile and the Steam Deck draw none (a second view of
+    /// the opaque world costs more than their frame has); Desktop Low draws one quarter-size
+    /// 1080p view's worth; High two full 1080p views; Ultra and Cinematic four.
+    #[must_use]
+    pub fn for_preset(preset: crate::RenderProfilePreset) -> Self {
+        use crate::RenderProfilePreset as Preset;
+        match preset {
+            Preset::DesktopLow => Self {
+                max_views: 1,
+                max_texels: 960 * 540,
+            },
+            Preset::DesktopHigh => Self {
+                max_views: 2,
+                max_texels: 2 * 1920 * 1080,
+            },
+            Preset::DesktopUltra | Preset::Cinematic => Self {
+                max_views: 4,
+                max_texels: 4 * 1920 * 1080,
+            },
+            _ => Self::OFF,
+        }
+    }
+}
+
+/// Why a reflector got no planar reflection view this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlanarReflectionSkip {
+    /// The budget is off (this tier draws none).
+    Off,
+    /// The reflector's bounds are outside the main view.
+    OutOfView,
+    /// The camera is farther than `max_distance` from the reflector.
+    TooFar,
+    /// The camera is not in front of the reflector (under the water).
+    BehindPlane,
+    /// Nearer reflectors used the frame's views or texels.
+    Budget,
+}
+
+impl PlanarReflectionSkip {
+    /// Stable lower-case name (agent results and logs).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::OutOfView => "out_of_view",
+            Self::TooFar => "too_far",
+            Self::BehindPlane => "behind_plane",
+            Self::Budget => "budget",
+        }
+    }
+}
+
+/// What [`plan_planar_reflections`] decided for one reflector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanarReflectionDecision {
+    /// The request's id.
+    pub id: u64,
+    /// Distance (m) from the camera to the reflector's bounds.
+    pub distance: f32,
+    /// The view's texture size when drawn.
+    pub size: [u32; 2],
+    /// `None`: draw the view. `Some`: the reason it falls back to screen-space reflections.
+    pub skip: Option<PlanarReflectionSkip>,
+}
+
+impl PlanarReflectionDecision {
+    /// True when the reflector gets a view this frame.
+    #[must_use]
+    pub const fn drawn(&self) -> bool {
+        self.skip.is_none()
+    }
+}
+
+/// Decides which reflectors get a planar reflection view this frame, for a main camera at `eye`
+/// with world-to-clip `clip_from_world` (standard depth) and a view of `size` pixels.
+///
+/// Each request is checked for sight (its bounds against the view frustum), distance, and the
+/// camera's side of the plane; the survivors are drawn nearest first while the budget's views
+/// and texels last. Decisions come back in request order.
+#[must_use]
+pub fn plan_planar_reflections(
+    eye: Vec3,
+    clip_from_world: Mat4,
+    size: [u32; 2],
+    requests: &[PlanarReflectionRequest],
+    budget: PlanarReflectionBudget,
+) -> Vec<PlanarReflectionDecision> {
+    let frustum = crate::Frustum::from_view_proj(&clip_from_world);
+    let mut decisions: Vec<PlanarReflectionDecision> = requests
+        .iter()
+        .map(|request| {
+            let settings = request.settings.sanitized();
+            let closest = eye.clamp(request.bounds_min, request.bounds_max);
+            let distance = eye.distance(closest);
+            let skip = if budget.max_views == 0 {
+                Some(PlanarReflectionSkip::Off)
+            } else if !clears_clip_plane(request.plane.signed_distance(eye), settings.clip_plane_bias) {
+                Some(PlanarReflectionSkip::BehindPlane)
+            } else if distance.is_nan() || distance > settings.max_distance {
+                Some(PlanarReflectionSkip::TooFar)
+            } else if !aabb_in_frustum(&frustum, request.bounds_min, request.bounds_max) {
+                Some(PlanarReflectionSkip::OutOfView)
+            } else {
+                None
+            };
+            PlanarReflectionDecision {
+                id: request.id,
+                distance,
+                size: settings.extent(size),
+                skip,
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..decisions.len()).filter(|&i| decisions[i].drawn()).collect();
+    order.sort_by(|&a, &b| decisions[a].distance.total_cmp(&decisions[b].distance));
+    let mut views = 0_u32;
+    let mut texels = 0_u64;
+    for index in order {
+        let decision = &mut decisions[index];
+        let cost = u64::from(decision.size[0]) * u64::from(decision.size[1]);
+        if views < budget.max_views && texels + cost <= budget.max_texels {
+            views += 1;
+            texels += cost;
+        } else {
+            decision.skip = Some(PlanarReflectionSkip::Budget);
+        }
+    }
+    decisions
+}
+
+/// True when an eye `height` meters in front of a reflector is in front of its clip plane, moved
+/// `bias` meters to the front side. The planner and [`planar_reflection_camera`] share it, so a
+/// reflector the planner draws is never refused by the camera.
+fn clears_clip_plane(height: f32, bias: f32) -> bool {
+    height > bias + EPSILON
+}
+
+/// True unless one frustum plane has all eight corners of the box behind it.
+fn aabb_in_frustum(frustum: &crate::Frustum, min: Vec3, max: Vec3) -> bool {
+    frustum.planes().iter().all(|plane| {
+        // The box corner farthest along the plane's inward normal.
+        let corner = Vec3::new(
+            if plane[0] >= 0.0 { max.x } else { min.x },
+            if plane[1] >= 0.0 { max.y } else { min.y },
+            if plane[2] >= 0.0 { max.z } else { min.z },
+        );
+        plane[0] * corner.x + plane[1] * corner.y + plane[2] * corner.z + plane[3] >= 0.0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regia_core::glam::camera::rh::proj::directx::perspective;
+
+    fn look(eye: Vec3, target: Vec3) -> Mat4 {
+        crate::view_math::look_at_view(eye, target, Vec3::Y)
+    }
+
+    fn ndc(clip_from_world: Mat4, point: Vec3) -> Vec4 {
+        let clip = clip_from_world * point.extend(1.0);
+        Vec4::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w, clip.w)
+    }
+
+    #[test]
+    fn mirror_matrix_reflects_points_and_fixes_the_plane() {
+        let plane = ReflectionPlane::horizontal(2.0);
+        let mirror = plane.mirror_matrix();
+        let p = Vec3::new(1.0, 5.0, -3.0);
+        assert!((mirror.transform_point3(p) - Vec3::new(1.0, -1.0, -3.0)).length() < 1e-5);
+        assert!((plane.mirror_point(p) - Vec3::new(1.0, -1.0, -3.0)).length() < 1e-5);
+        let on = Vec3::new(-4.0, 2.0, 7.0);
+        assert!((mirror.transform_point3(on) - on).length() < 1e-5);
+        assert!((mirror.determinant() + 1.0).abs() < 1e-5);
+        // A tilted plane: mirroring twice is the identity.
+        let tilted = ReflectionPlane::through(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.3, 1.0, -0.2))
+            .expect("finite plane");
+        let twice = tilted.mirror_matrix() * tilted.mirror_matrix();
+        assert!(twice.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+        assert!(ReflectionPlane::through(Vec3::ZERO, Vec3::ZERO).is_none());
+    }
+
+    /// The mirrored view is a proper rotation (winding and back-face culling survive), its eye
+    /// is the mirrored eye, and a point on the plane lands on the main view's pixel with x
+    /// flipped: the screen-space lookup of a reflector.
+    #[test]
+    fn reflection_camera_mirrors_the_eye_and_flips_x() {
+        let eye = Vec3::new(0.0, 5.0, 0.0);
+        let view = look(eye, Vec3::new(0.0, 0.0, -10.0));
+        let projection = perspective(0.8, 1.5, 0.1, 500.0);
+        let plane = ReflectionPlane::horizontal(0.0);
+        let camera = planar_reflection_camera(view, projection, plane, 0.0).expect("eye above plane");
+        assert!((camera.view.determinant() - 1.0).abs() < 1e-4);
+        assert!((camera.eye() - Vec3::new(0.0, -5.0, 0.0)).length() < 1e-4);
+        let main = projection * view;
+        for point in [Vec3::new(1.5, 0.0, -8.0), Vec3::new(-2.0, 0.0, -12.0)] {
+            let a = ndc(main, point);
+            let b = ndc(camera.clip_from_world(), point);
+            assert!((a.x + b.x).abs() < 1e-4, "x flipped: {a} vs {b}");
+            assert!((a.y - b.y).abs() < 1e-4, "y kept: {a} vs {b}");
+        }
+        // A point above the plane lands where its mirror image does in the main view, x flipped.
+        let above = Vec3::new(1.0, 3.0, -20.0);
+        let a = ndc(main, plane.mirror_point(above));
+        let b = ndc(camera.clip_from_world(), above);
+        assert!((a.x + b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4, "{a} vs {b}");
+    }
+
+    /// The oblique near plane is the reflector: depth 0 on the (biased) plane, inside 0..1 above
+    /// it within the frustum, negative (clipped) below it.
+    #[test]
+    fn oblique_near_plane_clips_at_the_reflector() {
+        let view = look(Vec3::new(0.0, 4.0, 0.0), Vec3::new(0.0, 0.0, -8.0));
+        let projection = perspective(0.9, 1.0, 0.1, 300.0);
+        let plane = ReflectionPlane::horizontal(0.0);
+        let bias = 0.05;
+        let camera = planar_reflection_camera(view, projection, plane, bias).expect("eye above plane");
+        let clip_from_world = camera.clip_from_world();
+        let on_plane = ndc(clip_from_world, Vec3::new(0.3, bias, -10.0));
+        assert!(on_plane.z.abs() < 1e-3, "on the clip plane: {on_plane}");
+        let above = ndc(clip_from_world, Vec3::new(0.0, 2.0, -12.0));
+        assert!(above.w > 0.0 && above.z > 0.0 && above.z < 1.0, "kept: {above}");
+        let below = ndc(clip_from_world, Vec3::new(0.0, -1.0, -6.0));
+        assert!(below.z < 0.0, "clipped: {below}");
+        // Between the plane and its bias: clipped too.
+        let sliver = ndc(clip_from_world, Vec3::new(0.0, 0.5 * bias, -10.0));
+        assert!(sliver.z < 0.0, "inside the bias: {sliver}");
+        // The x and y rows are the main projection's: the field of view is unchanged.
+        assert_eq!(camera.projection.row(0), projection.row(0));
+        assert_eq!(camera.projection.row(1), projection.row(1));
+        assert_eq!(camera.projection.row(3), projection.row(3));
+    }
+
+    /// The far plane of the oblique frustum still contains the corner Lengyel's method puts it
+    /// through, so a point far along the view is still inside the depth range.
+    #[test]
+    fn oblique_far_plane_passes_through_the_corner() {
+        let projection = perspective(1.0, 1.6, 0.1, 100.0);
+        // A camera-space plane facing up-forward, with the camera (origin) on its clipped side.
+        let plane = Vec4::new(0.0, 0.8, -0.6, -2.0);
+        let oblique = oblique_projection(projection, plane).expect("oblique");
+        let corner = projection.inverse() * Vec4::new(1.0, 1.0, 1.0, 1.0);
+        let clip = oblique * corner;
+        assert!(
+            (clip.z / clip.w - 1.0).abs() < 1e-3,
+            "corner on the far plane: {clip}"
+        );
+        assert!(oblique_projection(Mat4::ZERO, plane).is_none());
+    }
+
+    #[test]
+    fn camera_under_the_plane_gets_no_reflection() {
+        let projection = perspective(0.9, 1.0, 0.1, 300.0);
+        let plane = ReflectionPlane::horizontal(0.0);
+        let under = look(Vec3::new(0.0, -2.0, 0.0), Vec3::new(0.0, -3.0, -8.0));
+        assert!(planar_reflection_camera(under, projection, plane, 0.0).is_none());
+        // Above the plane but inside the bias: also none.
+        let skimming = look(Vec3::new(0.0, 0.01, 0.0), Vec3::new(0.0, 0.0, -8.0));
+        assert!(planar_reflection_camera(skimming, projection, plane, 0.05).is_none());
+    }
+
+    #[test]
+    fn view_ids_are_their_own_range() {
+        assert!(is_planar_reflection_view(Some(planar_reflection_view_id(0))));
+        assert!(is_planar_reflection_view(Some(planar_reflection_view_id(7))));
+        assert!(!is_planar_reflection_view(None));
+        assert!(!is_planar_reflection_view(Some(0x5C)));
+        assert!(!is_planar_reflection_view(Some(crate::STEREO_EYE_VIEWS[0])));
+    }
+
+    #[test]
+    fn settings_extent_scales_and_clamps() {
+        let settings = PlanarReflectionSettings {
+            resolution_scale: 0.5,
+            ..PlanarReflectionSettings::default()
+        };
+        assert_eq!(settings.extent([1920, 1080]), [960, 540]);
+        let tiny = PlanarReflectionSettings {
+            resolution_scale: 0.0,
+            ..settings
+        };
+        assert_eq!(tiny.extent([1920, 1080]), [120, 68]);
+        let broken = PlanarReflectionSettings {
+            resolution_scale: f32::NAN,
+            max_distance: f32::NAN,
+            clip_plane_bias: -1.0,
+        }
+        .sanitized();
+        assert_eq!(broken.resolution_scale, 1.0);
+        assert_eq!(broken.max_distance, 0.0);
+        assert_eq!(broken.clip_plane_bias, 0.0);
+    }
+
+    fn request(id: u64, center: Vec3, half: f32, max_distance: f32) -> PlanarReflectionRequest {
+        PlanarReflectionRequest {
+            id,
+            plane: ReflectionPlane::horizontal(center.y),
+            bounds_min: center - Vec3::new(half, 0.0, half),
+            bounds_max: center + Vec3::new(half, 0.0, half),
+            settings: PlanarReflectionSettings {
+                resolution_scale: 0.5,
+                max_distance,
+                clip_plane_bias: 0.02,
+            },
+        }
+    }
+
+    #[test]
+    fn plan_skips_out_of_view_far_behind_and_over_budget() {
+        let eye = Vec3::new(0.0, 5.0, 0.0);
+        let clip_from_world =
+            perspective(0.9, 16.0 / 9.0, 0.1, 1000.0) * look(eye, Vec3::new(0.0, 0.0, -20.0));
+        let requests = [
+            request(1, Vec3::new(0.0, 0.0, -20.0), 10.0, 120.0), // in view, near
+            request(2, Vec3::new(0.0, 0.0, 60.0), 5.0, 500.0),   // behind the camera
+            request(3, Vec3::new(0.0, 0.0, -400.0), 10.0, 120.0), // beyond max distance
+            request(4, Vec3::new(0.0, 8.0, -30.0), 10.0, 120.0), // camera under its plane
+            request(5, Vec3::new(5.0, 0.0, -60.0), 10.0, 120.0), // in view, farther
+        ];
+        let budget = PlanarReflectionBudget {
+            max_views: 1,
+            max_texels: u64::MAX,
+        };
+        let plan = plan_planar_reflections(eye, clip_from_world, [1920, 1080], &requests, budget);
+        let skips: Vec<_> = plan.iter().map(|d| (d.id, d.skip)).collect();
+        assert_eq!(
+            skips,
+            vec![
+                (1, None),
+                (2, Some(PlanarReflectionSkip::OutOfView)),
+                (3, Some(PlanarReflectionSkip::TooFar)),
+                (4, Some(PlanarReflectionSkip::BehindPlane)),
+                (5, Some(PlanarReflectionSkip::Budget)),
+            ]
+        );
+        assert_eq!(plan[0].size, [960, 540]);
+        // Two views but texels for one: the nearer one wins.
+        let texel_bound = PlanarReflectionBudget {
+            max_views: 2,
+            max_texels: 960 * 540,
+        };
+        let plan = plan_planar_reflections(eye, clip_from_world, [1920, 1080], &requests, texel_bound);
+        assert!(plan[0].drawn() && !plan[4].drawn());
+        // Off: every reflector falls back.
+        let plan = plan_planar_reflections(
+            eye,
+            clip_from_world,
+            [1920, 1080],
+            &requests,
+            PlanarReflectionBudget::OFF,
+        );
+        assert!(plan.iter().all(|d| d.skip == Some(PlanarReflectionSkip::Off)));
+    }
+
+    #[test]
+    fn planner_and_camera_agree_at_the_clip_plane() {
+        // A reflector the planner draws must get a camera: otherwise the view fails every frame.
+        let projection = perspective(0.9, 16.0 / 9.0, 0.1, 1000.0);
+        let target = Vec3::new(0.0, 0.0, -20.0);
+        let requests = [request(1, target, 10.0, 120.0)];
+        let budget = PlanarReflectionBudget {
+            max_views: 1,
+            max_texels: u64::MAX,
+        };
+        let bias = requests[0].settings.clip_plane_bias;
+        for (height, expect_drawn) in [(bias + EPSILON * 0.5, false), (bias + 1.0e-4, true)] {
+            let eye = Vec3::new(0.0, height, 0.0);
+            let view = look(eye, target);
+            let plan = plan_planar_reflections(eye, projection * view, [1920, 1080], &requests, budget);
+            let camera = planar_reflection_camera(view, projection, requests[0].plane, bias);
+            assert_eq!(plan[0].drawn(), expect_drawn, "planner at height {height}");
+            assert_eq!(camera.is_some(), expect_drawn, "camera at height {height}");
+        }
+    }
+
+    #[test]
+    fn deck_and_mobile_presets_draw_none() {
+        use crate::RenderProfilePreset as Preset;
+        assert_eq!(
+            PlanarReflectionBudget::for_preset(Preset::Deck),
+            PlanarReflectionBudget::OFF
+        );
+        assert_eq!(
+            PlanarReflectionBudget::for_preset(Preset::MobileHigh),
+            PlanarReflectionBudget::OFF
+        );
+        assert!(PlanarReflectionBudget::for_preset(Preset::DesktopHigh).max_views > 0);
+    }
+}

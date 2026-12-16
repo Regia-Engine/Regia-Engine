@@ -215,7 +215,13 @@ fn usage_errors_use_lowercase_codes() {
     assert_eq!(bad_name.status.code(), Some(2));
     assert!(text(&bad_name).contains("clean_machine_usage"));
     // A real run with no archive on disk is refused before anything is installed.
-    let real = run(&["--here", "--archive", "/nonexistent/regia-engine-0.9.0.tar.gz"]);
+    let real = run(&[
+        "--here",
+        "--distro",
+        "debian",
+        "--archive",
+        "/nonexistent/regia-engine-0.9.0.tar.gz",
+    ]);
     assert_eq!(real.status.code(), Some(1));
     let t = text(&real);
     assert!(
@@ -253,7 +259,7 @@ fn leaks(text: &str) -> Vec<String> {
         }
     }
     for word in text.split(|c: char| c.is_whitespace() || "\"'`()<>,;[]{}|".contains(c)) {
-        // An e-mail address: something@host.tld.
+        // An e-mail address: user@example.com.
         if let Some((user, host)) = word.split_once('@')
             && !user.is_empty()
             && host.contains('.')

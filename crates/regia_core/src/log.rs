@@ -205,8 +205,9 @@ pub fn file_stats() -> Option<AsyncFileStats> {
 pub const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Flushes the logging [`init`] installed in this process (the console queue and the session
-/// file, each bounded by [`EXIT_FLUSH_TIMEOUT`]). Call it right before `std::process::exit`: no
-/// destructor runs there, so the guard's drop never flushes. The engine's own immediate exits
+/// file, each bounded by [`EXIT_FLUSH_TIMEOUT`]). No destructor runs on `std::process::exit`, so the
+/// guard's drop never flushes there: [`init`] registers this as a C-runtime exit hook, which covers
+/// `process::exit` everywhere but Windows (`ExitProcess` skips the hook), where a host calls it first. The engine's own immediate exits
 /// (the fast exit, the exit watchdog, a deliberate exit) call it. Returns `true` when both sinks
 /// are drained, or when logging was never installed.
 ///
@@ -214,6 +215,13 @@ pub const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// a process killed without a flush may lose queued events.
 pub fn flush() -> bool {
     flush_within(EXIT_FLUSH_TIMEOUT)
+}
+
+/// The process exit hook [`init`] registers: drains the installed sinks (bounded by
+/// [`EXIT_FLUSH_TIMEOUT`] each) while the file worker thread still runs. Never unwinds into the C
+/// runtime.
+extern "C" fn flush_at_exit() {
+    let _ = std::panic::catch_unwind(flush);
 }
 
 /// [`flush`] with another bound per sink (the exit watchdog, which runs because something is
@@ -368,6 +376,11 @@ fn init_configured(
         install_panic_hook(guard.clone());
     }
     let guard = INSTALLED.get_or_init(|| guard).clone();
+    // The session file and a piped console are queues: `std::process::exit` runs no destructor, so
+    // without this the queued tail of the log is lost (no-op where the guard already drained them).
+    if !crate::platform::at_exit(flush_at_exit) {
+        tracing::warn!(target: "regia_core", "no exit hook: call regia_core::log::flush() before process::exit");
+    }
     tracing::info!(target: "regia_core", "logging started (filter: {filter_text})");
     Ok(guard)
 }

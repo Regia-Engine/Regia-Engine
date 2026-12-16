@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/photo_mode.rs, commit c9513623f), ADR-8012.
-// Adaptations (ADR-8415): leash radii, speeds, look rate, pitch limit and dolly are
-// `PhotoLimits` settings whose defaults equal the source constants; the pictures
-// subfolder and key defaults are dropped (named actions, platform pictures directory);
-// capture names are `<game>-<map>-t<tick>-<n>.png`; the look direction is written as a
-// Regia −Z camera rotation. Presentation only: not in the lockstep closure.
 
 //! Leashed photo mode (ADR-8415).
 //!

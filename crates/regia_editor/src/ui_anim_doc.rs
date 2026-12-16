@@ -997,4 +997,14 @@ impl SharedDoc for UiAnimHistory {
             .and_then(UiAnimEditor::doc)
             .map(|doc| (doc.serial, doc.history_path()))
     }
+
+    fn live_docs(world: &World) -> Option<Vec<u64>> {
+        Some(
+            world
+                .get_resource::<UiAnimEditor>()
+                .and_then(UiAnimEditor::doc)
+                .map(|doc| vec![doc.serial])
+                .unwrap_or_default(),
+        )
+    }
 }

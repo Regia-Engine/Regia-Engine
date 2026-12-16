@@ -22,7 +22,7 @@ use regia_core::glam::Vec3;
 ///
 /// 8 (256-texel pages at 2048²): a moving vehicle dirties a page or two per cascade, and a
 /// redrawn page re-rasterises every caster and the terrain under it, so smaller pages
-/// redraw less. With 4 the vehicle in the DO27 chase redrew a quarter of three cascades
+/// redraw less. With 4 the vehicle in the partner game chase redrew a quarter of three cascades
 /// every frame. The pixels are the same either way.
 pub const SUN_PAGES_PER_AXIS: u32 = 8;
 

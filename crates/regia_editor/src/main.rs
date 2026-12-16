@@ -246,6 +246,9 @@ struct EditorState {
     wgpu: Option<WgpuResources>,
     egui_ctx: egui::Context,
     egui_winit: Option<egui_winit::State>,
+    /// The digits the physical numeric keypad sent since the last frame (egui reports them as
+    /// number-row digits); handed to the world as `KeypadDigits` each frame.
+    keypad_digits: regia_editor::camera_nav::KeypadDigits,
     /// When the last on-screen frame was drawn (the idle keep-alive paces against this).
     last_redraw: std::time::Instant,
     /// Until when the editor keeps drawing at full rate after the last input or agent request
@@ -286,6 +289,9 @@ struct EditorState {
     cache_checkpointed: bool,
     /// macOS Control+click and ⌫ remaps of the main window's events (ADR-10152).
     mac_remap: regia_editor::os_input::MacEventRemap,
+    /// The main window's OS file-drop listener: on Wayland its own data device delivers the drops
+    /// winit does not (ADR-14937). Stopped before the window and its connection go away.
+    os_drop: Option<regia_platform::os_drop::OsDropListener>,
 }
 
 /// The separate play window's OS window and its own surface on the editor's shared device
@@ -364,19 +370,14 @@ impl PlayWindowPlatform for WinitPlayWindow<'_> {
         let device = self
             .device
             .ok_or_else(|| "the editor has no GPU device for a play window".to_owned())?;
-        #[cfg(target_os = "linux")]
-        use winit::platform::wayland::WindowAttributesExtWayland;
-        let mut attributes = Window::default_attributes()
-            .with_title(regia_editor::play_window::PLAY_WINDOW_TITLE)
-            .with_window_icon(regia_editor::app_icon::window_icon())
-            .with_inner_size(winit::dpi::PhysicalSize::new(geometry.width, geometry.height));
+        // The editor's app-id family (`app_icon::PLAY_APP_ID`), so one window rule places both.
+        let mut attributes = regia_editor::app_icon::with_play_window_identity(
+            Window::default_attributes()
+                .with_title(regia_editor::play_window::PLAY_WINDOW_TITLE)
+                .with_inner_size(winit::dpi::PhysicalSize::new(geometry.width, geometry.height)),
+        );
         if let Some([x, y]) = geometry.position {
             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
-        }
-        // The same app-id family as the editor window, so the owner's window rule places both.
-        #[cfg(target_os = "linux")]
-        {
-            attributes = attributes.with_name("regia.editor-play", "");
         }
         let window = Arc::new(
             self.event_loop
@@ -550,6 +551,7 @@ impl EditorState {
             wgpu: None,
             egui_ctx,
             egui_winit: None,
+            keypad_digits: regia_editor::camera_nav::KeypadDigits::default(),
             last_redraw: std::time::Instant::now(),
             settle_until: None,
             egui_wake,
@@ -566,6 +568,7 @@ impl EditorState {
             root_pass_ran: false,
             drop_carry: regia_editor::os_windows::DropCarry::default(),
             main_cursor: None,
+            os_drop: None,
             cache_checkpointed: false,
             mac_remap: regia_editor::os_input::MacEventRemap::default(),
         }
@@ -1057,6 +1060,19 @@ impl EditorState {
             .world_mut()
             .insert_resource(regia_editor::os_windows::OsWindowSupport { monitors });
 
+        // OS file drops: winit delivers them on X11, Windows and macOS; on Wayland the listener's
+        // data device does (ADR-14937). Its thread wakes the loop through egui's repaint request.
+        let wake_ctx = self.egui_ctx.clone();
+        let listener = regia_platform::os_drop::OsDropListener::attach(
+            Arc::clone(&window),
+            Arc::new(move || wake_ctx.request_repaint()),
+        );
+        self.app
+            .app
+            .world_mut()
+            .insert_resource(regia_editor::os_drop::OsDropStatus::new(listener.backend()));
+        self.os_drop = Some(listener);
+
         self.window = Some(window);
         self.observe_pending = true;
     }
@@ -1084,7 +1100,25 @@ impl EditorState {
             // The main window's desktop rectangle: an OS window opens relative to it (ADR-7821).
             let info = raw_input.viewports.entry(egui::ViewportId::ROOT).or_default();
             egui_winit::update_viewport_info(info, &self.egui_ctx, window, false);
+            // Drags and drops the platform listener saw since the last frame (ADR-14937).
+            if let Some(listener) = &mut self.os_drop {
+                let events = listener.drain();
+                if !events.is_empty() {
+                    let points_per_logical = scale_factor / self.egui_ctx.pixels_per_point();
+                    let world = self.app.app.world_mut();
+                    let status = world.get_resource_mut::<regia_editor::os_drop::OsDropStatus>();
+                    regia_editor::os_drop::apply_listener_events(
+                        &mut raw_input,
+                        &events,
+                        points_per_logical,
+                        status.map(|s| s.into_inner()),
+                    );
+                }
+            }
         }
+        // The keypad digits of this frame's input, for the viewport's keypad layout.
+        let keypad = std::mem::take(&mut self.keypad_digits);
+        self.app.app.world_mut().insert_resource(keypad);
 
         // Take the wgpu resources out for the whole frame: the surface texture acquired below
         // must outlive the UI phase, which borrows self.app (a disjoint field, but the borrow
@@ -1224,6 +1258,20 @@ impl EditorState {
                 let ime = egui_output.platform_output.ime;
                 let pixels_per_point = egui_output.pixels_per_point;
                 egui_winit.handle_platform_output(window, egui_output.platform_output.clone());
+                // A scrubbed number field wraps the pointer at the window edge
+                // (`inspector::number_steps`). A platform that cannot move the pointer refuses;
+                // the field then keeps the pointer where it is.
+                if let Some(root) = egui_output.viewport_output.get(&egui::ViewportId::ROOT) {
+                    for command in &root.commands {
+                        if let egui::ViewportCommand::CursorPosition(pos) = command {
+                            let scale = egui_output.pixels_per_point;
+                            let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(
+                                f64::from(pos.x * scale),
+                                f64::from(pos.y * scale),
+                            ));
+                        }
+                    }
+                }
                 // The window integration anchors the candidate window on the whole field.
                 // Place it on the caret instead (ADR-13934).
                 if let Some(ime) = ime {
@@ -1876,6 +1924,11 @@ impl EditorState {
                             carried_in = Some(*device_id);
                         }
                     }
+                    WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                        if let Some(digit) = keypad_digit(event.physical_key) {
+                            self.keypad_digits.press(digit);
+                        }
+                    }
                     WindowEvent::MouseInput {
                         state: ElementState::Released,
                         ..
@@ -2130,6 +2183,7 @@ fn read_back(
 impl Drop for EditorState {
     fn drop(&mut self) {
         self.play_gpu = None;
+        self.os_drop = None;
         release_for_exit(&mut self.wgpu, &mut self.window, &mut self.egui_winit);
     }
 }
@@ -2194,6 +2248,8 @@ impl ApplicationHandler<Wake> for EditorState {
         }
         // The view state's last changes (ADR-7275).
         regia_editor::view_state::flush(self.app.app.world_mut());
+        // The drop listener reads the window's Wayland connection: stop it while that is open.
+        self.os_drop = None;
         // The pipelines this session compiled are kept for the next launch (ADR-8886; nothing is
         // written when nothing is new, and never after a device loss), then the install lets go
         // of the device so no Vulkan device waits in the process's exit handlers for it.
@@ -2267,6 +2323,11 @@ impl ApplicationHandler<Wake> for EditorState {
                     .entered(&self.egui_ctx, MAIN_WINDOW_KEY, self.app.frame_count)
                 {
                     carried_in = Some(*device_id);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(digit) = keypad_digit(event.physical_key) {
+                    self.keypad_digits.press(digit);
                 }
             }
             WindowEvent::MouseInput {
@@ -2432,6 +2493,10 @@ impl ApplicationHandler<Wake> for EditorState {
                         .shell
                         .set_toast(format!("play stopped by a panic: {panic}"));
                 }
+                regia_editor::physics_recorder_panel::apply_to_play(
+                    self.app.app.world_mut(),
+                    self.app.pie.as_mut(),
+                );
                 regia_editor::pie::sync_status(self.app.app.world_mut(), self.app.pie.as_ref());
                 // The separate play window follows play (opens, moves to a restarted world, closes).
                 self.sync_play_window(event_loop);
@@ -2948,6 +3013,28 @@ fn edit_app(
     // never affected; `frame_effects` repeats the sweep each frame.
     regia_editor::visibility::mark_internal_entities(app.world_mut());
     (app, window_marker)
+}
+
+/// The digit of a numeric keypad key, by its physical position.
+fn keypad_digit(key: winit::keyboard::PhysicalKey) -> Option<u8> {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    let digit = match code {
+        KeyCode::Numpad0 => 0,
+        KeyCode::Numpad1 => 1,
+        KeyCode::Numpad2 => 2,
+        KeyCode::Numpad3 => 3,
+        KeyCode::Numpad4 => 4,
+        KeyCode::Numpad5 => 5,
+        KeyCode::Numpad6 => 6,
+        KeyCode::Numpad7 => 7,
+        KeyCode::Numpad8 => 8,
+        KeyCode::Numpad9 => 9,
+        _ => return None,
+    };
+    Some(digit)
 }
 
 /// Without `--game`, runs the editor on its own edit world. With `--game <crate>`, additionally

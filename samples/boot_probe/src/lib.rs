@@ -4,7 +4,7 @@
 //! A [`regia_render::BootSplash`] (logo + text) is presented from the first resume; the engine
 //! warms its boot tier (the canonical lit frame) on worker threads. The probe spawns its game
 //! scene — a hard-surface hull; with `game` the Desktop Ultra profile plus sky, clouds and
-//! volumetric fog, a DO27-like frame configuration — and finishes the splash as soon as that
+//! volumetric fog, a partner-like frame configuration — and finishes the splash as soon as that
 //! scene is extracted, like a game whose level is spawned. The engine's
 //! [`regia_render::GameFrameWarm`] then warms the runtime renderer on that frame on a warm
 //! worker while the splash holds, and the first game frame compiles nothing. It marks
@@ -12,8 +12,8 @@
 //! timeline, the warm-up report, the first game frame's CPU time, the slowest frame after it
 //! and the pipelines created on the main thread after the warm as one JSON line and exits.
 //!
-//! `late_scene` reproduces DO27's order: the splash is finished at boot with
-//! no scene (DO27 calls `finish()` at sim boot), the window shows only the clear colour for a
+//! `late_scene` reproduces a partner game's order: the splash is finished at boot with
+//! no scene (a partner game calls `finish()` at sim boot), the window shows only the clear colour for a
 //! while (the UI-only menu), then a map of about `map_mb` MB of distinct meshes is spawned
 //! behind it. The report's `late_scene` block gives the longest main-loop interval after the
 //! spawn, the intervals over 250 ms and over 5 s (gaps), and the pipelines created outside the
@@ -47,7 +47,7 @@ pub struct BootProbe {
     /// Also run the first-launch quality probe (ADR-173) behind the scene and report its result
     /// and the slowest visible frame while it ran.
     pub quality_probe: bool,
-    /// DO27's order: finish the splash with no scene, spawn the map this long after start.
+    /// A partner game's order: finish the splash with no scene, spawn the map this long after start.
     pub late_scene: Option<Duration>,
     /// Size of the late map's distinct mesh data, MB.
     pub map_mb: u32,
@@ -186,7 +186,7 @@ fn spawn_menu_backdrop(world: &mut World) {
 }
 
 /// The late map: the hull close-up plus `map_mb` MB of distinct ground tiles (128×128 quads,
-/// about 2 MB each) under it, like a DO27 map's meshes becoming resident at once.
+/// about 2 MB each) under it, like a partner map's meshes becoming resident at once.
 #[must_use]
 pub fn late_map(map_mb: u32) -> regia_render::LabScene {
     let mut scene = regia_render::hard_surface::hull_closeup_scene();
@@ -304,7 +304,7 @@ fn finish_splash(
         regia_render::boot::mark_named("menu_interactive");
         return;
     };
-    // DO27's order (late scene): `finish()` at boot, before any scene exists.
+    // A partner game's order (late scene): `finish()` at boot, before any scene exists.
     if frame.is_some_and(|f| f.is_renderable()) || state_late {
         splash.finish();
     }

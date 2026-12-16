@@ -81,28 +81,43 @@ pub enum InputSet {
 /// ```
 pub struct InputPlugin {
     config: InputConfig,
+    os_keymap: bool,
 }
 
 impl InputPlugin {
     /// Creates the plugin with the given action mapping; the `Gameplay` context starts enabled
     /// for player 0.
     pub fn new(config: InputConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            os_keymap: true,
+        }
+    }
+
+    /// Does not read the OS keyboard layout ([`crate::refresh_os_keymap`]): the [`Keyboard`]'s
+    /// layout lookups answer from its preset and from learned presses only. For tests and tools
+    /// that need the same answers on every machine.
+    #[must_use]
+    pub fn without_os_keymap(mut self) -> Self {
+        self.os_keymap = false;
+        self
     }
 }
 
 impl Default for InputPlugin {
     /// An empty config (no actions); replace the `InputConfig` resource to extend it at runtime.
     fn default() -> Self {
-        Self {
-            config: InputConfig::default(),
-        }
+        Self::new(InputConfig::default())
     }
 }
 
 impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
         let mut config = self.config.clone();
+        if let Err(err) = config.validate_action_aliases() {
+            // A config built in code skips the RON load check; names on the loop stay unrenamed.
+            tracing::warn!(target: "regia_input", "{err}; those names are not renamed");
+        }
 
         // Merge persisted rebinding overrides when a Vfs is already mounted (PlatformPlugin is
         // built first in DefaultPlugins; in tests without one, overrides stay memory-only).
@@ -110,7 +125,9 @@ impl Plugin for InputPlugin {
         let loaded_overrides = app.world().get_resource::<Vfs>().and_then(|vfs| {
             let path = VfsPath::parse(OVERRIDES_PATH).ok()?;
             match InputOverrides::load_or_recover(vfs, &path) {
-                Ok(overrides) => {
+                Ok(mut overrides) => {
+                    // Stored under current action names, so the next save drops old names.
+                    overrides.apply_action_aliases(&config.action_aliases);
                     let applied = config.merge_overrides(&overrides);
                     if applied > 0 {
                         tracing::info!(
@@ -144,8 +161,10 @@ impl Plugin for InputPlugin {
             .add_message::<regia_platform::GamepadDisconnected>()
             .add_message::<regia_platform::GamepadButtonChanged>()
             .add_message::<regia_platform::GamepadAxisChanged>()
+            .add_message::<regia_platform::GamepadMotion>()
             .add_message::<regia_platform::RumbleRequest>()
             .add_message::<crate::touch::GestureEvent>()
+            .add_message::<crate::KeyboardLayoutChanged>()
             .init_resource::<Keyboard>()
             .init_resource::<Mouse>()
             .init_resource::<Touches>()
@@ -201,6 +220,13 @@ impl Plugin for InputPlugin {
                     .in_set(InputSet::Evaluation)
                     .before(crate::actions::plan_mouse_delta),
             )
+            // The layout lookups' change notice, after the presses that may have corrected them.
+            .add_systems(
+                PreUpdate,
+                crate::announce_keyboard_layout
+                    .in_set(InputSet::Devices)
+                    .after(update_keyboard),
+            )
             .add_systems(PreUpdate, apply_rebinding_with_policy.in_set(InputSet::Rebinding))
             // Action evaluation advances the simulation's action state one *fixed step* at a
             // time (see `evaluate_actions`): the evaluation lives in `FixedUpdate`. On frames
@@ -231,6 +257,16 @@ impl Plugin for InputPlugin {
                     .chain()
                     .in_set(InputSet::Evaluation),
             );
+
+        // The OS keyboard layout, read on the first frame and on focus gain (ADR-14602).
+        if self.os_keymap {
+            app.add_systems(
+                PreUpdate,
+                crate::refresh_os_keymap
+                    .in_set(InputSet::Devices)
+                    .before(update_keyboard),
+            );
+        }
 
         // The default context starts enabled for player 0.
         if !self.config.contexts.is_empty() {

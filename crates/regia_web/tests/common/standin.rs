@@ -133,7 +133,7 @@ impl ProductModel for StandInProduct {
 
     fn build(&self, view: &ViewValues) -> Result<Value, WebError> {
         Ok(json!({
-            "schema": "jewelry.build/1",
+            "schema": "jewelry.build/2",
             "product_key": "shared/stand-in",
             "picks": {"Material": self.picks[0], "Gem": self.picks[1], "Gauge": self.picks[2]},
             "resolution": {"orderable": true, "reasons": []},

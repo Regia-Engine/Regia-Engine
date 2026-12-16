@@ -57,6 +57,7 @@ pub fn hovercraft(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             "add regia_physics::PhysicsPlugin and regia_physics::vehicle::VehiclePlugin",
         ));
     }
+    let backend = crate::vehicles::physics_backend_name(world);
     let mut query = world.query::<(Entity, &HoverController, Option<&VehicleInput>)>();
     let mut rows: Vec<(Entity, &HoverController, Option<&VehicleInput>)> = query.iter(world).collect();
     rows.sort_by_key(|(entity, _, _)| (entity.index().index(), entity.to_bits()));
@@ -98,7 +99,7 @@ pub fn hovercraft(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         })
         .collect();
     let count = list.len();
-    Ok(json!({ "hovercraft": list, "count": count }))
+    Ok(json!({ "backend": backend, "hovercraft": list, "count": count }))
 }
 
 /// `physics.vehicle_config_check`: parses and validates a `.vehicle.ron` text.
@@ -191,6 +192,11 @@ mod tests {
         }
         let report = hovercraft(app.world_mut(), &json!({})).expect("physics.hovercraft");
         assert_eq!(report["count"], 1);
+        let backend = report["backend"].as_str();
+        assert!(
+            backend == Some("rapier") || backend == Some("phys_v2"),
+            "{report}"
+        );
         let row = &report["hovercraft"][0];
         assert_eq!(row["entity"], json!(craft.to_bits()));
         assert_eq!(row["grounded_thrusters"], 4);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Procedural hinges, spins and slews on plain nodes (ADR-8410).
 //!
-//! The spin axle numbers are the acceptance contract derived from the DO27 rig
+//! The spin axle numbers are the acceptance contract derived from the partner game rig
 //! spin test. This file does not copy that source.
 
 use std::time::Duration;

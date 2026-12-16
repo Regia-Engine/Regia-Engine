@@ -6,7 +6,7 @@ zones into the frame (ADR-322): every frame `ExposureZonesPlugin` (in
 exposure keeps the eye inside the combined range. The math is
 `regia_render::exposure_zones` (`ExposureZone`, `zone_weight`,
 `combine_zones`, `adapt_ev`, `ExposureLog`, `ZoneExposure`). See the
-[DO27 host checklist](../user-guide/do27-host-checklist.md). Mesh bores stay on
+partner host checklist. Mesh bores stay on
 [Tunnels](tunnels.md).
 
 ## Volume
@@ -179,7 +179,7 @@ Errors carry `data.reason`:
 ```rust
 use regia_render::exposure_zones::{ExposureZone, ExposureZoneShape};
 
-/// The DO27 tube: 400 m long, entered along +Z, EV 8.5 inside, a 25 m mouth.
+/// The partner game tube: 400 m long, entered along +Z, EV 8.5 inside, a 25 m mouth.
 fn tube_zone() -> ExposureZone {
     ExposureZone {
         shape: ExposureZoneShape::Box {

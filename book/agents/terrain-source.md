@@ -98,6 +98,8 @@ below). All filtering and exaggeration affect only the preview.
 | `contrast` | `1` | Finite, nonnegative shading contrast |
 | `frame_pixels` | `0` | Gray border width, at most half the smaller output side |
 | `fit` | `"stretch"` | `"stretch"` (legacy, fills the image) or `"preserve_aspect"` (ADR-8596) |
+| `layer` | `"shaded"` | `"shaded"` (gray relief) or `"slope"` (the ground's slope as a color ramp; ADR-14179) |
+| `passable_max_slope_deg` | absent | A walker's maximum slope in degrees, between 0 and 90 exclusive: steeper pixels are hatched cyan |
 
 The bake area-averages samples, flips north-up, blurs, then shades using surface
 slopes. The 1st/99th percentile heights modulate brightness; contour-band changes
@@ -600,7 +602,7 @@ the comparison tolerance. Overview images are presentation-only.
 }}
 ```
 
-Every bake now also answers `fit`, `registered`, `mapping`, `legend` and `markers`:
+Every bake now also answers `fit`, `layer`, `slope_legend`, `registered`, `mapping`, `legend` and `markers`:
 
 - `mapping`: `image_size`, `content_px` (`[x, y, width, height]` of the source
   rectangle), `world_min`/`world_max` (X/Z of the outer cell edges, half a spacing
@@ -617,6 +619,21 @@ Every bake now also answers `fit`, `registered`, `mapping`, `legend` and `marker
 - `legend`: `elevation_range_m` (1st/99th percentile heights; brightness runs 70 % to
   100 % across it), `scale_bar_m` (1, 2 or 5 times a power of ten meters, at most a
   quarter of the source width) and `scale_bar_px`, `missing_rgb`, `letterbox_rgb`.
+- `layer` and `slope_legend` (ADR-14179): `layer: "slope"` colors each pixel by the
+  slope of the preview's heights (after the area average and the blur; `relief` does
+  not scale it): `slope_legend.ramp_rgb` gives the colors at 0, half of and all of
+  `ramp_max_deg` (45), `[46, 125, 50]` green, `[240, 220, 70]` yellow and
+  `[120, 60, 30]` brown, blended linearly between, steeper slopes stay brown.
+  `passable_max_slope_deg` hatches pixels steeper than it over either layer: pixel
+  `(x, y)` is `impassable_rgb` `[0, 255, 255]` when `(x + y) % hatch_pixels == 0`, so
+  the layer stays readable between the stripes. A navmesh agent's `max_slope` is in
+  radians (45 degrees by default): pass its degrees. `slope_legend` is `null` for a
+  shaded bake without a hatch. A shaded bake without a hatch records the same settings
+  and cache key as before, so its registered pair stays current; the slope layer and
+  the hatch add `layer` and `passable_max_slope_deg` to the descriptor's `settings`
+  (strict descriptor reads refuse malformed `settings`, `layer` or
+  `passable_max_slope_deg` with `terrain_overview_settings`; ADR-14632).
+  For a slope check at full detail use `blur_passes: 0` and one pixel per sample.
 - `markers`: up to 256, each `{label?, xz: [x, z], rgb?}` or `{label?, entity, rgb?}`
   (an entity reference as in `play.wait_until`; its world X/Z, its name as the
   default label). Drawn as red plus signs (3 pixels per arm) clipped to the source

@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use super::context::{EditorExtensions, InspectorDraw};
 
 /// The banner the panel always shows (spec § 2.7: never "sandboxed" or "safe").
-pub const TRUST_BANNER: &str = "In-process extensions are trusted native code with the editor's full \
-privileges. Capabilities are a review aid, not a sandbox. Install extensions only from a source you trust.";
+pub const TRUST_BANNER: crate::l10n::EdStr = ed_str!(
+    "ed-extension-trust-banner",
+    "In-process extensions are trusted native code with the editor's full privileges. Capabilities are a review aid, not a sandbox. Install extensions only from a source you trust."
+);
 
 /// The panel's own state: the selected extension and the last answer.
 #[derive(Resource, Default)]
@@ -63,7 +65,7 @@ pub fn grants_needed(info: &Value) -> Vec<String> {
 pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
     // The theme's warning color (ADR-8589: the fixed gold was unreadable on the light theme).
     let warn = ui.visuals().warn_fg_color;
-    ui.colored_label(warn, TRUST_BANNER);
+    ui.colored_label(warn, TRUST_BANNER.text());
     ui.separator();
     let Some(list) = world
         .get_resource::<ExtensionRegistry>()
@@ -430,6 +432,20 @@ pub fn inspector_for(world: &World, type_path: &str) -> Option<(String, Inspecto
         .then(|| (owner.to_owned(), std::sync::Arc::clone(&customization.draw)))
 }
 
+/// The field paths the active customization of `type_path` registered with
+/// [`crate::extension::context::ToolExtensionContext::register_field_labels`]; `None` when there
+/// is no active customization or its owner registered none.
+#[must_use]
+pub fn inspector_fields(world: &World, type_path: &str) -> Option<Vec<String>> {
+    use regia_framework::extension::registry::RegistrationKind;
+    let editor = world.get_resource::<EditorExtensions>()?;
+    let (owner, paths) = editor.field_labels(type_path)?;
+    let (drawer, _) = editor.inspector(type_path)?;
+    let registry = world.get_resource::<ExtensionRegistry>()?;
+    (owner == drawer && registry.owner_of(RegistrationKind::Inspector, type_path) == Some(owner))
+        .then(|| paths.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,7 +465,7 @@ mod tests {
 
     #[test]
     fn the_banner_never_promises_safety() {
-        let text = TRUST_BANNER.to_lowercase();
+        let text = TRUST_BANNER.en.to_lowercase();
         assert!(text.contains("not a sandbox"));
         assert!(!text.contains("sandboxed"));
         assert!(!text.contains(" safe"));

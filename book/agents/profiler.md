@@ -14,11 +14,15 @@ window (View → Profiler), writes captures with its Capture button, and reads o
 | Method | Permission | What it does |
 |---|---|---|
 | `profiler.set_capture { flame?, timeline? }` | edit_scene | Turns call-tree capture (`flame`) and the per-thread timeline (`timeline`) on (`true`) or off; at least one is required. Both off by default: each costs one record per span exit while on (at most 65,536 call-tree edges and 8,192 timeline spans per frame). |
-| `profiler.frame { frames?, depth?, max_nodes?, since_frame?, entities? }` | read | The CPU call tree over the newest `frames` (1–300, default 60), cut at `depth` (1–32, default 8) and `max_nodes` (1–5000, default 2000), the ten costliest spans, the GPU passes, and the ECS system counts (`systems` interned, `systems_over_cap` past the 2,048-slot cap). `since_frame` (a frame number) adds `frame_times`, every retained frame from that number on, so a poller sees every frame; `entities` (1–200) adds the ECS counts with that many component types ranked. |
+| `profiler.frame { frames?, depth?, max_nodes?, since_frame?, entities?, format? }` | read | The CPU call tree over the newest `frames` (1–300, default 60), cut at `depth` (1–32, default 8) and `max_nodes` (1–5000, default 2000), the ten costliest spans, the GPU passes, and the ECS system counts (`systems` interned, `systems_over_cap` past the 2,048-slot cap). `since_frame` (a frame number) adds `frame_times`, every retained frame from that number on, so a poller sees every frame; `entities` (1–200) adds the ECS counts with that many component types ranked. Optional `format: "csv"` adds the frame-history table as inline CSV without writing a file (ADR-15790). |
 | `profiler.capture { path, frames?, depth?, max_nodes?, timeline? }` | edit scene | Writes the same data as a capture file (below) to `path`, relative to the asset server's project root and ending in `.rprof.json`; with `timeline` (default: when the profiler's timeline is on) the window's per-thread timeline too, at most 200,000 spans. A symlink that leaves the project is refused before the file is written. |
 | `profiler.compare { a, b, top? }` | read | Compares two capture files (project-relative, `.rprof.json`): per span, matched by its path from the root, the inclusive and self ms of `a` and `b` and `b - a`, largest change first (the first `top` rows, 1–5000, default 50); GPU passes likewise. Deterministic: the same files give the same bytes. |
-| `profiler.timeline { frame?, frames?, threads?, max_spans? }` | read | The per-thread timeline of one retained frame (`frame`, a number from an earlier answer; default the newest): per thread its spans with start and end in ns from the frame's start and the nesting depth. `frames` (1–8, default 1) lays that many consecutive frames, ending at `frame`, on one [time axis](#the-per-thread-timeline): the spans keep their place on the axis and the `frames` list gives each frame's start offset. `threads` keeps the named threads; `max_spans` (1–100,000, default 5,000) cuts the list. Needs the timeline on. |
-| `profiler.counters { names?, since_mark?, modules? }` | read | The telemetry counter listing of this process (every counter name a game reports through `regia::telemetry::counters::counter`, the engine's `core.*` counters, and how many names past the board's cap were dropped), the samples of up to 16 named counters, the marks recorded at or after mark number `since_mark` (trace marks, level loads, a host's own kinds) each with the frame it was noted on, and with `modules` one sample of the audio, physics, ui and rendering module metrics (the [module tabs](#the-editors-profiler-window)' tables). The editor's Profiler window polls it every fourth poll of a PIE process or a dev build (about once a second) for its Monitors, module tabs and History marks. |
+| `profiler.timeline { frame?, frames?, threads?, max_spans?, format? }` | read | The per-thread timeline of one retained frame (`frame`, a number from an earlier answer; default the newest): per thread its spans with start and end in ns from the frame's start and the nesting depth. `frames` (1–300, default 1) lays that many consecutive frames, ending at `frame`, on one [time axis](#the-per-thread-timeline): the spans keep their place on the axis and the `frames` list gives each frame's start offset. `threads` keeps the named threads; `max_spans` (1–100,000, default 5,000) cuts the list. Optional `format: "csv"` adds the answered spans as inline CSV without writing a file (ADR-15790). Needs the timeline on. |
+| `profiler.counters { names?, since_mark?, modules?, format? }` | read | The telemetry counter listing of this process (every counter name a game reports through `regia::telemetry::counters::counter`, the engine's `core.*` counters, and how many names past the board's cap were dropped), the samples of up to 16 named counters, the marks recorded at or after mark number `since_mark` (trace marks, level loads, a host's own kinds) each with the frame it was noted on, and with `modules` one sample of the audio, physics, ui and rendering module metrics (the [module tabs](#the-editors-profiler-window)' tables). Optional `format: "csv"` adds the counter summaries as inline CSV without writing a file (ADR-15790). The editor's Profiler window polls it every fourth poll of a PIE process or a dev build (about once a second) for its Monitors, module tabs and History marks. |
+| `profiler.range_table { start_ms?, end_ms?, frame_range?, frame?, frames?, mode?, include_empty_frames?, clip_to_range?, sort?, descending?, group?, filter?, threads?, limit?, format? }` | read | Aggregates spans over a multi-frame timeline range (`start_ms` / `end_ms` or inclusive `frame_range`, over up to `frames` 1–300 ending at `frame`, default all retained frames) into one row per span name with `count`, `inclusive_total_ms`, direct-child `exclusive_total_ms`, `min_ms`, `max_ms`, `mean_ms`, deterministic lower-middle `median_ms`, and `longest`/`shortest` instances. `mode` is `instance` (default, optional `clip_to_range`) or `frame` (whole intersecting frames, optional `include_empty_frames`). Supports `sort` (`name`, `count`, `inclusive`, `exclusive`, `min`, `max`, `mean`, `median`), `descending`, `group` (`flat`, `thread`, `category`, `count_decade`), `filter`, `threads`, and `limit` (1–5,000, default 200). Optional `format: "csv"` adds the returned rows as inline CSV without writing a file (ADR-15790). Uses the same pure function as the editor panel. Needs the timeline on. |
+| `profiler.find { query, exact?, case_sensitive?, thread?, min_ms?, max_ms?, start_ms?, end_ms?, frame_range?, frame?, frames?, direction?, from?, wrap?, limit? }` | read | Searches spans across the multi-frame timeline by substring (`query`, case-insensitive unless `case_sensitive: true`, whole-name when `exact: true`), combining optional `thread`, `min_ms`, `max_ms`, and range (`start_ms`, `end_ms`, `frame_range`) conditions with all-of logic over up to `frames` (1–300) ending at `frame`. Steps in start-time order by `direction` (`next`, `prev`, `first`, `last`) from optional cursor `from` (`{ thread, start_ns, end_ns, depth }`) with optional `wrap` (default `false`), listing up to `limit` (1–5,000, default 50) matches. Needs the timeline on. |
+| `profiler.call_trees { span, depth?, start_ms?, end_ms?, frame_range?, frame?, frames?, threads?, clip_to_range? }` | read | Caller and callee trees for span name `span` over the same multi-frame range as `profiler.range_table` (`start_ms`, `end_ms` or `frame_range`, up to `frames` 1–300 ending at `frame`). `depth` is 1–32 (default 8). `threads` keeps named threads. `clip_to_range` trims each counted duration to the overlap. A caller's inclusive time is the selected span's time attributed through that caller, not the caller's own duration. Callee inclusive time is the callee's own duration. Needs the timeline on. |
+| `profiler.export { table, format?, path?, confirm?, start_ms?, end_ms?, frame_range?, frame?, frames?, mode?, include_empty_frames?, clip_to_range?, sort?, descending?, group?, filter?, threads?, names?, max_spans? }` | edit_scene | Writes one table as RFC 4180 CSV (`mutating: true`, ADR-15790). `table` is `frame_history`, `span_table`, `monitors` or `timeline_spans`. `format` defaults to `csv`; any other value is `bad_format`. `path` is a project-relative file ending in `.csv` (default `captures/profiler/<table>.csv`). `confirm` writes a table of more than 1,000,000 rows; without it the answer is an estimate and the file is not written. `span_table` takes the same range and sort arguments as `profiler.range_table`. `monitors` takes `names`. `timeline_spans` takes `frame`, `frames`, `threads`, `max_spans` (default the full retained window), and keeps spans that intersect `start_ms`/`end_ms` or `frame_range`. The file write is not a document edit. |
 
 Results:
 
@@ -56,6 +60,29 @@ Results:
   delta }] }`. `path` is the list of span names from the root; `presence` is `both`, `only_a` (the span went away) or
   `only_b` (it is new). Rows sort by the absolute inclusive change, then the absolute self change, then the path; every
   number is rounded to the microsecond. The diff is `regia_telemetry::profile_compare::compare`, a pure function.
+- `profiler.range_table`: `{ first_frame, newest_frame, strip_frames, strip_duration_ms, range_ns, range_ms, clipped,
+  mode, include_empty_frames, clip_to_range, sort, descending, group, frames_in_range, total_spans_in_range,
+  total_rows, rows: [{ name, group, threads, count, frames_present, inclusive_total_ms, exclusive_total_ms, min_ms,
+  max_ms, mean_ms, median_ms, longest, shortest }] }`. `clipped` is `true` when the requested range extended past
+  retained history; `median_ms` uses the deterministic lower middle for even counts; `exclusive_total_ms` subtracts
+  direct children only.
+- `profiler.find`: `{ query, total, index, label, wrapped, match, matches }`. `label` is `"k of n"` (1-based) when a
+  match is selected or `"0 of n"` when none is selected; `match` is `null` when no span matches or stepping past an
+  end with `wrap: false`.
+- `profiler.call_trees`: `{ first_frame, newest_frame, strip_frames, clipped, span, depth, range_ns, callers, callees }`.
+  `callers` and `callees` are trees `{ name, count, inclusive_ms, exclusive_ms, children }`. Children are most
+  inclusive first, then by name. `clipped` is `true` when a frame range extended past retained history. `range_ns`
+  is `[start, end]` on the strip axis. Compare names and counts, not exact milliseconds.
+- `profiler.export`: `{ table, rows, csv?, path?, confirm_required?, estimate_bytes? }` (`edit_scene`, mutating; ADR-15790). `rows` is the number of CSV
+  data rows. `csv` is the file text when the table is under the confirm threshold. A larger table sets
+  `confirm_required` and `estimate_bytes` and omits `csv` until `confirm` is true, and then writes the file without
+  inlining the text. `profiler.frame`, `profiler.timeline`, `profiler.counters` and `profiler.range_table` stay
+  `read` (`mutating: false`), accept optional `format: "csv"` for inline CSV only (no `path`, no `confirm`, no file
+  write), keep their JSON fields, and do not replace an existing `rows` array (`csv_rows` is added instead); call
+  `profiler.export` to write a file. `timeline_spans` keeps spans that intersect `start_ms`/`end_ms`
+  or `frame_range` (absent bounds use the start of the strip and its end). The editor export uses the panel's
+  selected range and visible threads. A cell whose text starts with `=`, `+`, `@`, a tab, a carriage return, or
+  a `-` that is not a plain decimal (`-1.250` stays a number) is stored with a leading `'`.
 
 Times are wall clock and differ between runs: compare shapes and orders of magnitude, never exact values.
 
@@ -65,7 +92,7 @@ Times are wall clock and differ between runs: compare shapes and orders of magni
 |---|---|---|
 | `no_profiler` | F0003 | No frame profiler is installed (an app without `DefaultPlugins` and without `regia::frame_profiler()` as a layer). |
 | `bad_flame` | F0002 | `flame` is missing or not a boolean. |
-| `bad_frames` | F0002 | `frames` is not an integer in 1–300 (`profiler.frame`, `profiler.capture`) or 1–8 (`profiler.timeline`). |
+| `bad_frames` | F0002 | `frames` is not an integer in 1–300 (`profiler.frame`, `profiler.capture`, `profiler.timeline`, `profiler.range_table`, `profiler.find`). |
 | `bad_depth` | F0002 | `depth` is not an integer in 1–32. |
 | `bad_max_nodes` | F0002 | `max_nodes` is not an integer in 1–5000. |
 | `bad_path` | F0002 | `path` is missing, absolute, contains `..`, or does not end in `.rprof.json`. |
@@ -86,6 +113,18 @@ Times are wall clock and differ between runs: compare shapes and orders of magni
 | `bad_names` | F0002 | `profiler.counters`: `names` is not an array of at most 16 counter names. |
 | `bad_since_mark` | F0002 | `profiler.counters`: `since_mark` is not a non-negative integer. |
 | `bad_modules` | F0002 | `profiler.counters`: `modules` is not a boolean. |
+| `bad_range` | F0002 | `profiler.range_table` or `profiler.find`: `frame_range`, `start_ms`, `end_ms`, `min_ms` or `max_ms` is invalid. |
+| `bad_mode` | F0002 | `profiler.range_table`: `mode` is not `instance` or `frame`. |
+| `bad_sort` | F0002 | `profiler.range_table`: `sort` is not one of `name`, `count`, `inclusive`, `exclusive`, `min`, `max`, `mean` or `median`. |
+| `bad_group` | F0002 | `profiler.range_table`: `group` is not `flat`, `thread`, `category` or `count_decade`. |
+| `bad_limit` | F0002 | `profiler.range_table` or `profiler.find`: `limit` is not an integer in 1–5,000. |
+| `bad_query` | F0002 | `profiler.find`: `query` is missing or empty. |
+| `bad_direction` | F0002 | `profiler.find`: `direction` is not `next`, `prev`, `first` or `last`. |
+| `bad_from` | F0002 | `profiler.find`: `from` is missing `thread`, `start_ns`, `end_ns` or `depth`. |
+| `bad_span` | F0002 | `profiler.call_trees`: `span` is missing, empty or only whitespace. |
+| `bad_call_depth` | F0002 | `profiler.call_trees`: `depth` is not an integer in 1–32. |
+| `bad_format` | F0002 | `format` is not `csv` (`profiler.export`, or `format` on `profiler.frame`, `profiler.timeline`, `profiler.counters`, `profiler.range_table`). |
+| `bad_table` | F0002 | `profiler.export`: `table` is missing, or not `frame_history`, `span_table`, `monitors` or `timeline_spans`. |
 
 The stable protocol codes are `F0001` (internal write failure), `F0002` (invalid parameters),
 and `F0003` (missing profiler or project root). The dispatcher's limit check (`frames` in 1..=300)
@@ -139,7 +178,7 @@ work. A full history at the cap holds about 118 MB, so leave it off when not loo
 
 ### The multi-frame strip
 
-`profiler.timeline { frames: N }` (1–8) answers N consecutive retained frames — the strip ends at
+`profiler.timeline { frames: N }` (1–300) answers N consecutive retained frames — the strip ends at
 `frame` (or the newest) and reaches back N−1 frames further — laid on **one** time axis: each
 frame's spans are shifted past the extents of the frames before it, so frame k's first span
 starts at or after frame k-1's last end, and threads of the same name share their rows across
@@ -150,6 +189,10 @@ hovered bar belongs to (`editor.profiler_timeline { frames }` answers the same l
 ```json
 {"method":"profiler.timeline","params":{"frames":4,"max_spans":20000}}
 ```
+
+### Timeline range table and search
+
+The Timeline tab draws a frame strip for the retained frames, a virtualized range timer table, and a span search. Drag the strip to fill the table; click one frame, or Shift-click to extend the frame run. The table lists every span in the range with count, inclusive and exclusive totals, min, max, mean and median. Sorting, grouping, per-instance or per-frame aggregation, and the name filter use the same options as `editor.profiler_range_table`. Search uses the same query as `editor.profiler_find`, with next and previous and optional wrap. A minimum or maximum of `0` in the duration fields means that bound is unset. Range, zoom, search and highlight are view state and stay off the undo stack. `editor.profiler_range_table`, `editor.profiler_select` and `editor.profiler_find` return the same rows and matches the tab shows.
 
 ECS systems past the frame profiler's 2,048-slot cap (`MAX_SYSTEMS`) are not lost either: each
 keeps its own name in the timeline and the flame records and is timed by name in the frame
@@ -183,11 +226,16 @@ twins are editor methods (they need the editor; a game has the `profiler.*` meth
 | `editor.profiler_state { top? }` | read | What the window shows for its source: `{ source: { kind, label, address, process }, status, message, frame_ms, frames, top: [{ name, ms }], cpu, gpu: [{ pass, ms }], history: { frames, median_ms, hitch_threshold_ms, hitches: [{ index, ms, spans }] }, frozen, entities: { entities, archetypes, components: [{ name, entities }], archetype_rows: [{ entities, components }] }, memory: { subsystems, owners, top_gpu, assets_by_type, heap, gpu }, opened, compare: { a, b } }`. `top` 1–200, default 10. |
 | `editor.profiler_source { kind, address?, token? }` | edit_scene | Chooses the source; answers like `editor.profiler_state`. |
 | `editor.profiler_capture_slot { slot, path? }` | edit_scene | Opens a `.rprof.json` (project-relative or absolute) into `view` (shown instead of the live tree), `a` or `b` (the Compare sides); no `path` clears the slot. Answers `{ view, a, b, diff }`, `diff` as `profiler.compare` when both sides are set. |
-| `editor.profiler_timeline { frame?, frames?, zoom?, pan?, width?, max_bars? }` | edit_scene | The Timeline tab for its source, laid out in a view (default the tab's own; `zoom` 1–10,000, `pan` 0–1, `width` in points): `{ status, held, frame, frame_ms, dropped, spans, visible_spans, window_ns, frames: [{ number, frame_ns, start_ns, span_ns, dropped }], threads: [{ name, first_row, rows }], rects, merged_rects, bars: [{ label, thread, row, depth, x, width, start_ns, end_ns, count }], layout_cache: { builds, hits } }`. `bars` lists the first `max_bars` (1–100,000, default 200); `held` is the frame a click holds, or null; `frame` holds one (a `frame` outside the history fails `profiler_no_timeline` and leaves the hold as it was). `frames` (1–8, default the tab's, initially 1) lays that many consecutive frames on one strip axis — the answer's `frames` list each with its start offset, the boundary the panel draws. Sub-pixel bars merge within one strip frame only, so no merged bar crosses a boundary. A frame held from a process or dev-build source is read once and stays shown after the process's 300-frame history has moved past it (KI-ED-102). |
+| `editor.profiler_timeline { frame?, frames?, zoom?, pan?, width?, max_bars? }` | edit_scene | The Timeline tab for its source, laid out in a view (default the tab's own; `zoom` 1–10,000, `pan` 0–1, `width` in points): `{ status, held, frame, frame_ms, dropped, spans, visible_spans, window_ns, frames: [{ number, frame_ns, start_ns, span_ns, dropped }], threads: [{ name, first_row, rows }], rects, merged_rects, bars: [{ label, thread, row, depth, x, width, start_ns, end_ns, count }], layout_cache: { builds, hits } }`. `bars` lists the first `max_bars` (1–100,000, default 200); `held` is the frame a click holds, or null; `frame` holds one (a `frame` outside the history fails `profiler_no_timeline` and leaves the hold as it was). `frames` (1–300, default the tab's, initially 1) lays that many consecutive frames on one strip axis — the answer's `frames` list each with its start offset, the boundary the panel draws. Sub-pixel bars merge within one strip frame only, so no merged bar crosses a boundary. A frame held from a process or dev-build source is read once and stays shown after the process's 300-frame history has moved past it (KI-ED-102). |
+| `editor.profiler_range_table { start_ms?, end_ms?, frame_range?, frame?, frames?, mode?, include_empty_frames?, clip_to_range?, sort?, descending?, group?, filter?, threads?, limit? }` | edit_scene | Computes the Profiler panel's range timer table for the active source (or opened capture) through `regia_telemetry::range_analysis::compute_range_table`, returning the same rows as `profiler.range_table` (`source`, `strip_frames`, `strip_duration_ms`, `range_ns`, `range_ms`, `clipped`, `mode`, `include_empty_frames`, `clip_to_range`, `sort`, `descending`, `group`, `frames_in_range`, `total_spans_in_range`, `total_rows`, `rows`). |
+| `editor.profiler_select { start_ms?, end_ms?, frames?, clear_range?, clear_selection?, span?, jump?, jump_scope?, isolate?, highlight?, plot_span?, auto_fit?, follow_selection?, depth_clamp?, color_mode? }` | edit_scene | Reads or updates the Profiler timeline selection state: frame or time range (`frames`, `start_ms`, `end_ms`, `clear_range`), span selection/isolation/highlight (`clear_selection`, `isolate`, `highlight`), per-frame series overlay (`plot_span`), frame-strip toggles (`auto_fit`, `follow_selection`), depth clamping (`depth_clamp`: `compact`, `normal`, `full`), bar coloring (`color_mode`: `name`, `duration`), and jump-to-extreme (`span`, `jump`: `longest` or `shortest`, `jump_scope`: `range` or `overall`), scrolling `view` to frame the target. |
+| `editor.profiler_find { query, exact?, case_sensitive?, thread?, min_ms?, max_ms?, inside_range?, direction?, wrap?, select?, frames?, limit? }` | edit_scene | Searches spans on the Profiler panel's multi-frame timeline (substring or `exact`, optional `case_sensitive`, `thread`, `min_ms`, `max_ms`, `inside_range`) and steps by `direction` (`next`, `prev`, `first`, `last`) with optional `wrap`; when `select` is true (default), selects and frames the match in `view`. |
+| `editor.profiler_call_trees { span, depth?, start_ms?, end_ms?, frame_range?, frame?, frames?, threads?, clip_to_range? }` | edit_scene | Caller and callee trees for `span` on the panel's timeline or an opened capture, using the same aggregation as `profiler.call_trees`. Sets the highlighted span. `depth` is 1–32 (default 8). `start_ms`, `end_ms` and `frame_range` select the range; `frame` and `frames` choose the strip; `threads` keeps named threads; `clip_to_range` trims durations to the overlap. Answers `{ source, span, depth, range_ns, clipped, callers, callees }`. Errors: `profiler_bad_span`, `profiler_bad_call_depth`, `profiler_bad_frames`, `profiler_bad_threads`, `profiler_bad_range`, `profiler_no_timeline`. |
+| `editor.profiler_capture_menu { action, path?, label?, dest?, launch? }` | edit_scene | The Profiler capture menu. `action` is `snapshot`, `bookmark`, `screenshot`, `list`, `rename`, `delete`, `open`, `reveal` or `note_stop`. `path` is `captures/<name>.rprof.json` (screenshots are `captures/shots/<name>.png`). `label` is 1–80 characters. `dest` is the new path for `rename`. `launch` defaults to false: `reveal` returns the path and does not open a file browser unless `launch` is true. Snapshot leaves recording on. Bookmarks and screenshots are frame-strip markers (view state, off the undo stack). A screenshot with no presented frame is an 8×8 solid PNG. Rename and delete are one file-only undo step each and do not mark the level dirty. List returns at most 50 recent captures. Errors: `profiler_bad_action`, `profiler_bad_path`, `profiler_bad_label`, `profiler_no_project`, `profiler_no_profiler`, `profiler_capture_exists`, `profiler_write_failed`, `profiler_reveal_failed`. |
 | `editor.profiler_freeze { frame? }` | edit_scene | The History tab's freeze click: freezes history frame `frame` (an index into the shown history, as the bars and hitch rows number them) — the panel highlights the bar and shows that frame's spans, and `editor.profiler_state` reports it as `frozen`. While a frame is frozen the history takes in no new frames (the frozen index and the hitch rows keep naming the same frames); an absent `frame` unfreezes and the history resumes. Answers `{ frozen, history: { frames } }`; out of range is `profiler_bad_frame`. |
 | `editor.profiler_units { percent? }` | edit_scene | The **% of frame** toggle of the Flame and Timeline tabs: `percent: true` shows span times as percent of the frame, `false` as ms; absent keeps it. Answers `{ percent, frame_ms, shares: [{ name, ms, percent }], total_percent }`: the source's top-level spans and `(outside spans)` (the rest of the frame), whose percentages sum to 100. `frame_ms` is the frame time, or the root spans' sum when larger. |
-| `editor.profiler_modules { module, metric? }` | edit_scene | Shows a module tab (`audio`, `physics`, `ui` or `rendering`) and answers `{ module, source, counters_error, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } }], chart: { metric, values, points } }` over its history (one sample per repaint for `edit` and `pie`, one per `profiler.counters` answer for `process` and `remote`; up to 300). `source` is the source kind the history was sampled from; `counters_error` is why a process refused `profiler.counters`, or null. `metric` picks the charted metric by key. |
-| `editor.profiler_monitors { add?, remove?, filter? }` | edit_scene | Shows the Monitors tab: `{ source, counters: [name], dropped_names, shown: [{ name, summary, samples, total }], counters_error }`, read from this editor's counter listing for `edit` and `pie` and from the process's `profiler.counters` answers for `process` and `remote`. `add` charts a counter (at most 8; the oldest leaves), `remove` takes it off, `filter` narrows the list (case-insensitive). |
+| `editor.profiler_modules { module, metric?, sample?, clear_sample? }` | edit_scene | Shows a module tab (`audio`, `physics`, `ui` or `rendering`) and answers `{ module, source, counters_error, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } }], chart: { metric, values, points }, selected: { index, metric, value, values } \| null }` over its history (one sample per repaint for `edit` and `pie`, one per `profiler.counters` answer for `process` and `remote`; up to 300). `source` is the source kind the history was sampled from; `counters_error` is why a process refused `profiler.counters`, or null. `metric` picks the charted metric by key; `sample` (0..`samples`, oldest first) inspects that point on the chart (answering every metric's value at that sample in `selected`); `clear_sample: true` clears the inspected point. |
+| `editor.profiler_monitors { add?, remove?, filter?, sample?, clear_sample? }` | edit_scene | Shows the Monitors tab: `{ source, counters: [name], dropped_names, shown: [{ name, summary, samples, total }], selected: { index, samples, values: [{ name, value, frame, sample_index }] } \| null, counters_error }`, read from this editor's counter listing for `edit` and `pie` and from the process's `profiler.counters` answers for `process` and `remote`. `add` charts a counter (at most 8; the oldest leaves), `remove` takes it off, `filter` narrows the list (case-insensitive). `sample` (0..`max_samples`, oldest first along the longest plotted series) inspects that point on the chart; `clear_sample: true` clears it. |
 | `editor.profiler_loads { sort?, descending?, limit?, timeline? }` | edit_scene | Shows the Loads tab: `{ sort, descending, timeline, span_ms, recorded, dropped, uploads_applied, rows_total, rows: [{ id, path, kind, bytes, read_ms, decode_ms, upload_ms, total_ms, refs, source, ok, start_ms, end_ms, renderer_upload_ms, uploaded_at_ms }] }`, sorted by `asset`, `kind`, `size`, `read`, `decode`, `upload`, `total` (the default) or `refs`; `limit` 1–10,000 (default 100). `timeline: true` shows the timeline view and lists rows in start order, `false` the table; absent keeps the tab's view. `start_ms`, `end_ms` and `uploaded_at_ms` are ms after the earliest start (`uploaded_at_ms` is null without a renderer upload); `span_ms` is the earliest start to the latest end; `uploads_applied` counts renderer uploads added to rows. |
 | `editor.profiler_marks {}` | read | The marks drawn on the History graph: `{ source, history: { frames }, marks: [{ index, kind, label, frame }] }`, `kind` `trace`, `level_load` or `hitch`, `index` into the shown history. |
 
@@ -226,14 +274,17 @@ result without waiting, so a slow or dead process never holds a frame. In-proces
 Tabs:
 
 - **Flame**: the call tree, width ∝ inclusive time, and the GPU passes; an opened capture replaces the live tree.
-- **Timeline**: one frame — or a strip of up to eight — of the per-thread timeline (ADR-7325, ADR-7409): a
+- **Timeline**: one frame — or a strip of up to 300 — of the per-thread timeline (ADR-7325, ADR-7409, ADR-15101): a
   block of rows per thread (named on the right), one row per nesting depth, a bar per span at its start and
-  end. The **Frames** control (1–8, default 1) lays that many consecutive frames on one time axis with a
+  end. The **Frames** control (1–300, default 1) lays that many consecutive frames on one time axis with a
   boundary line and the frame number at each frame start; zoom and pan cover the whole strip, ◀ ▶ step it by
   one frame and a hover names the frame a bar belongs to. The wheel (or a pinch) zooms about the pointer, a
-  drag pans, and a click holds the shown frame (Live follows the newest again). Bars narrower than a pixel
-  next to each other merge into one gray bar labelled with the count, so a row draws at most one bar per
-  pixel column; the layout is kept while the frame and the view are unchanged. Record
+  drag pans, and a click holds the shown frame (Live follows the newest again). A double-click isolates the
+  bar under the pointer. Bars narrower than a pixel next to each other merge into one bar labelled with the
+  count, so a row draws at most one bar per pixel column; the layout is kept while the frame and the view are
+  unchanged. Above the bars, the frame strip, range timer table and span search share
+  `editor.profiler_range_table`, `editor.profiler_select` and `editor.profiler_find`. Colors come from theme
+  tokens. Record
   timeline turns the in-process profiler's timeline on. `pie` shows the spans inside the play spans' time,
   `edit` the rest; a process or remote source is read by the same worker, which polls `profiler.timeline`
   only while this tab is shown (and turns the process's timeline on the first time).
@@ -277,15 +328,22 @@ Tabs:
   | Rendering | `graph_pipelines`, `pipelines_created` | `GraphPipelineStats::ready`, the process's pipeline creations |
 
   Every metric of an in-process source is also listed as the telemetry counter `<module>.<key>` (for example
-  `physics.step_ms`), so Monitors can graph it next to others.
+  `physics.step_ms`), so Monitors can graph it next to others. Click or drag on the module chart to inspect a sample
+  (or use **Prev sample**, **Next sample**, **Clear point**, or Left/Right/Home/End/Escape with the chart focused):
+  a cursor line, curve dot, inline value badge and **Point** table column show every metric's value at that sample,
+  and the selection stays pinned to the sample as new samples arrive until it leaves the 300-sample history.
 - **Monitors** (P-312): every named counter of the telemetry counter listing, filtered by name; Space (or a click) on a
   row puts the counter on the chart or takes it off (up to eight, each in a theme data color), and the table gives
-  last, min, max and average. The listing holds the engine's built-in counters and gauges as `core.<name>`, the
-  module metrics, and a game's own counters: `regia::telemetry::counters::counter("enemies_alive", n as f64)` keeps
-  the newest 300 samples of the name (and records it in a trace's `counters` stream). The listing keeps at most 512
-  names (`dropped_names` counts samples of further names). A `process` or `remote` source lists that process's
-  counters instead, from its `profiler.counters` answers (every fourth poll): the charted names (at most 8, within
-  the method's 16) are asked for by name, so their samples carry the process's frame numbers.
+  last, min, max and average. Click or drag on the Monitors chart (or use **Prev sample**, **Next sample**, **Clear
+  point**, or Left/Right/Home/End/Escape with the chart focused) to inspect any point: a vertical cursor line, curve
+  dots, inline readout and **Point** table column show every plotted counter's value (and frame number when recorded)
+  at that right-aligned slot (`n/a` when the point lies before a shorter counter's earliest sample). The listing holds
+  the engine's built-in counters and gauges as `core.<name>`, the module metrics, and a game's own counters:
+  `regia::telemetry::counters::counter("enemies_alive", n as f64)` keeps the newest 300 samples of the name (and
+  records it in a trace's `counters` stream). The listing keeps at most 512 names (`dropped_names` counts samples of
+  further names). A `process` or `remote` source lists that process's counters instead, from its `profiler.counters`
+  answers (every fourth poll): the charted names (at most 8, within the method's 16) are asked for by name, so their
+  samples carry the process's frame numbers.
 - **Loads** (P-314): the editor asset server's per-asset load times, one row per asset (its newest load): read,
   decode and upload ms, cooked bytes, source (`pak` or `cache`), live strong handles. Upload is the loader's prepare
   step for a counted load (`load::<T>`). A typed load (`load_mesh`, `load_texture`, ...) has no prepare step; its GPU
@@ -303,7 +361,8 @@ Tabs:
 
 **Marks** (P-318): the History graph draws a line and a marker at the bar of every trace mark
 (`trace.mark`, `regia::telemetry::trace::mark`), level load (`LevelLoaded`) and hitch; hovering the bar names them,
-and the **Marks** list under the graph (Tab, then the arrow keys) reads the same labels. The Timeline tab draws a
+and the **Marks** list under the graph (Tab, then the arrow keys; Enter or Space freezes that mark's frame) reads the
+same labels. The Timeline tab draws a
 line at the mark's `at_ns` offset from the start of the frame it was recorded in, clamped to that frame's span. A `process` or `remote`
 source's marks come from its `profiler.counters` answers (the newest 256, read from the last answer's `next_mark`
 on) and sit on the bar of the process frame they were noted on: the worker keeps the frame number of every history
@@ -327,16 +386,22 @@ Editor error codes (`data.code`, invalid parameters):
 | `profiler_bad_capture` | The file cannot be read or is not a capture. |
 | `profiler_no_timeline` | `editor.profiler_timeline` while the source's timeline is off, has no frame yet, or no longer holds the asked `frame` (`data.status` in the message: `timeline_off`, `no_profiler`, `no_frame`, `disconnected`, `refused`). |
 | `profiler_bad_max_bars` | `max_bars` is not an integer in 1–100,000. |
-| `profiler_bad_frames` | `editor.profiler_timeline`: `frames` is not an integer in 1–8. |
+| `profiler_bad_frames` | `editor.profiler_timeline`, `editor.profiler_range_table`, `editor.profiler_find`: `frames` is not an integer in 1–300. |
 | `profiler_bad_frame` | `editor.profiler_timeline`: `frame` is not an integer. `editor.profiler_freeze`: `frame` is not an integer, or not in the shown history. |
 | `profiler_bad_percent` | `editor.profiler_units`: `percent` is not a boolean. |
 | `profiler_bad_module` | `editor.profiler_modules`: `module` is not `audio`, `physics`, `ui` or `rendering`. |
 | `profiler_bad_metric` | `editor.profiler_modules`: `metric` is not one of the module's metric keys. |
 | `profiler_bad_counter` | `editor.profiler_monitors`: `add` or `remove` is not a string. |
 | `profiler_unknown_counter` | `editor.profiler_monitors`: `add` names a counter that never reported. |
+| `profiler_bad_sample` | `editor.profiler_modules` or `editor.profiler_monitors`: `sample` is not an integer in range, `clear_sample` is not a boolean, or both `sample` and `clear_sample: true` were passed. |
 | `profiler_bad_sort` | `editor.profiler_loads`: `sort` is not a column key. |
 | `profiler_bad_limit` | `editor.profiler_loads`: `limit` is not an integer in 1–10,000. |
 | `profiler_bad_timeline` | `editor.profiler_loads`: `timeline` is not a boolean. |
+| `profiler_bad_range` | `editor.profiler_range_table`, `editor.profiler_select` or `editor.profiler_find`: invalid range, `threads`, `min_ms`, `max_ms`, `depth_clamp`, `color_mode`, `jump` or `jump_scope`. |
+| `profiler_bad_mode` | `editor.profiler_range_table`: `mode` is not `instance` or `frame`, or boolean flag invalid. |
+| `profiler_bad_group` | `editor.profiler_range_table`: `group` is not `flat`, `thread`, `category` or `count_decade`. |
+| `profiler_bad_query` | `editor.profiler_find`, `editor.profiler_select` or `editor.profiler_range_table`: missing or non-string query/span/filter parameter. |
+| `profiler_bad_direction` | `editor.profiler_find`: `direction` is not `next`, `prev`, `first` or `last`. |
 
 ```json
 {"method":"editor.pie_net_config","params":{"mode":"dedicated","clients":1,"separate_processes":true}}
@@ -499,13 +564,57 @@ Error codes (`data.code`):
 One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
 
 ```json
+editor.profiler_find {"query": "render", "direction": "next"}
 editor.profiler_freeze
 editor.profiler_loads {"limit": 100}
 editor.profiler_marks
 editor.profiler_modules {"module": "audio"}
 editor.profiler_monitors
+editor.profiler_range_table {"mode": "instance", "sort": "inclusive"}
+editor.profiler_select {"depth_clamp": "normal", "color_mode": "name"}
+editor.profiler_task_graph {"frame": 1, "max_nodes": 2000}
 editor.profiler_timeline {"frames": 3}
 editor.profiler_units
 profiler.compare {"a": "captures/before.rprof.json", "b": "captures/after.rprof.json"}
 profiler.counters
+profiler.find {"query": "render", "direction": "next"}
+profiler.range_table {"mode": "instance", "sort": "inclusive"}
+editor.profiler_export {"table": "frame_history", "format": "csv"}
+editor.log_counts
+profiler.export {"table": "frame_history", "format": "csv"}
+profiler.call_trees {"span": "render", "depth": 8}
+editor.profiler_call_trees {"span": "render", "depth": 8, "frames": 3}
+editor.profiler_capture_menu {"action": "list"}
+editor.profiler_capture_menu {"action": "bookmark", "label": "spike"}
 ```
+
+## Task dependency view
+
+`editor.profiler_task_graph` is read-only. It answers one frame's task links, the critical path and the per-core context switches (`regia_editor::task_graph`, ADR-15118). It does not move the Timeline tab's held frame and does not poll a process source. Edit and play read the in-process profiler. A process or dev-build source uses a timeline snapshot the panel already holds.
+
+| Param | Kind | Required | Meaning |
+|---|---|---|---|
+| `frame` | integer | no | Retained frame number. Absent reads the newest in-process frame, or the held snapshot for a process source. A non-integer, or a number missing from the history, is `profiler_bad_frame`. |
+| `max_nodes` | integer | no | Most spans kept, 1–8192, default 2000, in thread-index order then span order. Outside that range is `profiler_bad_max_nodes`. |
+| `waits` | array | no | Predecessor edges, at most 8192. Each object has `predecessor_thread`, `predecessor_span`, `successor_thread` and `successor_span`. A missing span, a span that names itself, a non-array, or a longer list is `profiler_bad_waits`. A wait whose predecessor ends after the successor starts is still returned and is not a critical-path edge. |
+| `core_runs` | array | no | Per-core slices, at most 8192. Each object has `core`, `thread`, `start_ns` and `end_ns`, with the end at or after the start. A bad object or a longer list is `profiler_bad_core_runs`. Absent or empty means no core is inferred. |
+
+`profiler_no_timeline` is the same code as `editor.profiler_timeline`: the timeline is off, no profiler is installed, no frame is recorded yet, or a process source holds no timeline snapshot.
+
+The answer is `{ frame, truncated, cycle, schedule_recorded, critical_path_ns, critical_path: [{ thread, span }], nodes: [{ thread, span, name, thread_name, depth, start_ns, end_ns, exclusive_ns, layer, order, core }], links: [{ from: { thread, span }, to: { thread, span }, kind, on_critical_path }], switches: [{ core, at_ns, from_thread, to_thread }] }`. `kind` is `contains`, `follows` or `waits`. `cycle` true means a depth-first back edge was dropped and `critical_path` is empty; that is a result, not a refused call. Two zero-length spans at one timestamp on the same thread are one `follows` link, from the lower span index to the higher, and do not set `cycle`. `core` is null when no run overlaps the span. The call does not edit a document, so it stays off the undo stack. The Timeline tab draws those links for the frame it is showing. `contains`, `follows` and `waits` can be hidden, and a critical-path-only toggle keeps the longest chain. The link list is virtualized. Arrow keys move the selection while a link row has focus. Down on the last row stays there. When the list shrinks past the selection, Up lands on the last remaining row and Down on the first. Per-core rows and context-switch marks use the same switches and each node's core. Colors and row height come from the theme and the interface scale. The toggles and the selection are view state and stay off the undo stack. Waits and core runs are still not recorded by the frame profiler. The tab shows them when its view holds a list; otherwise it shows that no core schedule was recorded.
+
+## CSV export and log tab counts (ADR-15116)
+
+`editor.profiler_export { table, format?, path?, confirm? }` (`edit_scene`, mutating; ADR-15790) writes one Profiler table without opening the panel. `table` is `frame_history`, `span_table`, `monitors`, `timeline_spans` or `gpu_memory`. `format` defaults to `csv`. `path` is project-relative and must end in `.csv`; absent writes `captures/profiler/<table>.csv`. `confirm` writes a table of more than 1,000,000 rows. The answer is `{ table, rows, csv?, path?, confirm_required?, estimate_bytes? }` and `rows` is the row count. `span_table` and `timeline_spans` use the panel's current range, sort, filter and thread list. `timeline_spans` keeps only spans that intersect the selected range on the visible threads. `monitors` exports the charted counters. `gpu_memory` exports every GPU resource row, largest first.
+
+`format`, `path` and `confirm` attach CSV to the `edit_scene` panel methods (`editor.profiler_range_table`, `editor.profiler_monitors`) and leave their JSON fields in place; `editor.gpu_resources` stays `read` and accepts `format: "csv"` for inline CSV only (ADR-15790):
+
+- `editor.profiler_range_table` (`edit_scene`) exports the rows that answer already lists (`span_table`).
+- `editor.profiler_monitors` (`edit_scene`) exports the charted counters. A bad `format` refuses before `add` or `remove` changes the chart.
+- `editor.gpu_resources` (`read`) with `action` `list` and `format: "csv"` attaches the rows `top` keeps as inline CSV without writing a file (use `editor.profiler_export { table: "gpu_memory" }` to write a file). `preview` ignores a valid `csv` request. A bad `format` refuses before either action.
+
+Each of those tables has an **Export CSV** button. The Timeline tab also has **Export span CSV** for the spans in the selected range. Ctrl+S (Cmd+S) exports the focused table when the pointer is inside that table and no text field is focused; otherwise the key stays with Save. A table over the threshold shows the estimate and **Export anyway**. Export writes a file. It is not a document edit and stays off the undo stack.
+
+Error codes (`data.code`): `profiler_bad_format`, `profiler_bad_table`, `profiler_bad_path`, `profiler_bad_flag` (`confirm` is not a boolean), `profiler_no_project`, `profiler_write_failed`.
+
+`editor.log_counts { mark_read?, clear? }` answers `{ warnings, errors, phrase }`. `phrase` is the tab's screen-reader description: `0 warnings, 0 errors` when both are zero, otherwise the sides above zero joined with a comma, warnings first (`2 warnings, 1 error`). The dock tab label stays `Output Log` at zero and otherwise appends the phrase in parentheses. Counts include every warning and error ingested since the last read, including collapsed repeats and lines the filter hides. Focusing the Output Log tab, or opening the log drawer, marks them read. `mark_read` zeros them on the next editor frame. `clear` drops the kept lines and zeros the counts; the Clear button does that immediately. A non-boolean flag is `log_bad_flag`. Counts are view state and stay off the undo stack.

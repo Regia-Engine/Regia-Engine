@@ -24,8 +24,6 @@
 //! mapped address, and the member's ticket is rewritten to an unspecified address with the same
 //! server key. A listen exchange with the flag clear keeps the order above.
 //!
-//! The order, the mapped-first rule and the punch-or-relay prediction follow DO27's `ir-hub`
-//! `join.rs` as requirements only (`docs/do27-port-review.md` § 2); no line is copied.
 
 use std::net::SocketAddr;
 
@@ -677,7 +675,7 @@ mod tests {
     }
 
     /// Acceptance (NL-05): a port mapping wins over punching and the relay, even when both sides
-    /// are symmetric (DO27 `mapped_path_beats_punch_and_relay`, as requirements).
+    /// are symmetric (a partner game `mapped_path_beats_punch_and_relay`, as requirements).
     #[test]
     fn mapped_path_beats_punch_and_relay() {
         let mapped = SocketAddr::from(([203, 0, 113, 8], 7777));
@@ -723,7 +721,7 @@ mod tests {
     }
 
     /// Acceptance (NL-05): a symmetric member behind a port-restricted owner, or symmetric on both
-    /// sides, goes to the relay at once (DO27 `symmetric_nat_falls_back_to_relay_bind`).
+    /// sides, goes to the relay at once (a partner game `symmetric_nat_falls_back_to_relay_bind`).
     #[test]
     fn symmetric_nat_plans_the_relay() {
         let o = offer(Vec::new(), Some(NatClass::PORT_RESTRICTED));

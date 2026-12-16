@@ -121,10 +121,13 @@ pub fn preferences_panel(ui: &mut egui::Ui, world: &mut World) {
     state.refresh_project(project_root(world));
     ui.horizontal(|ui| {
         for (name, label) in [
-            ("settings", "Preferences"),
-            ("keymap", "Keymap"),
-            ("theme", "Theme"),
-            ("project", "Project Settings"),
+            ("settings", tr!("ed-prefs-panel-tab-preferences", "Preferences")),
+            ("keymap", tr!("ed-prefs-panel-tab-keymap", "Keymap")),
+            ("theme", tr!("ed-prefs-panel-tab-theme", "Theme")),
+            (
+                "project",
+                tr!("ed-prefs-panel-tab-project-settings", "Project Settings"),
+            ),
         ] {
             if ui.selectable_label(state.tab_name() == name, label).clicked() {
                 state.set_tab(name);
@@ -243,7 +246,7 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                 category = def.category;
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.strong(category);
+                    ui.strong(def.category_text());
                     let changed = crate::editor_prefs::PREFS
                         .iter()
                         .any(|d| d.category == category && !prefs.is_default(d.key));
@@ -1460,6 +1463,102 @@ fn hex_text(color: egui::Color32) -> String {
     }
 }
 
+/// The selection and transform gizmo look rows of the Theme page: four colors and the gizmo's
+/// size and opacity, each a preference laid over the theme with a "use the theme's" button.
+fn selection_and_gizmo_rows(
+    ui: &mut egui::Ui,
+    tokens: &crate::theme::ThemeTokens,
+    prefs: &mut EditorPreferences,
+    state: &mut PrefsPanelState,
+) {
+    use crate::editor_prefs::{GIZMO_OPACITY_PREF, GIZMO_SIZE_PREF, OVERLAY_COLOR_PREFS};
+    let shown = {
+        let mut base = tokens.clone();
+        crate::editor_prefs::overlay_overrides(prefs).apply_to(&mut base);
+        base.overlay
+    };
+    let use_theme = |ui: &mut egui::Ui, prefs: &mut EditorPreferences, key: &str, label: &str| {
+        if !prefs.is_default(key)
+            && crate::a11y_audit::glyph_button(
+                ui,
+                "Use theme",
+                &tr!(
+                    "ed-prefs-panel-use-the-theme-s",
+                    "{ $label }: use the theme's",
+                    label = label
+                ),
+            )
+            .clicked()
+        {
+            let _ = prefs.reset(key);
+        }
+    };
+    let colors = [
+        (
+            OVERLAY_COLOR_PREFS[0],
+            tr!("ed-prefs-panel-selection-color", "Selection color"),
+            shown.selection_outline,
+        ),
+        (
+            OVERLAY_COLOR_PREFS[1],
+            tr!("ed-prefs-panel-hover-color", "Hover color"),
+            shown.selection_hover,
+        ),
+        (
+            OVERLAY_COLOR_PREFS[2],
+            tr!("ed-prefs-panel-locked-selection-color", "Locked selection color"),
+            shown.selection_locked,
+        ),
+        (
+            OVERLAY_COLOR_PREFS[3],
+            tr!("ed-prefs-panel-gizmo-hover-color", "Gizmo hover color"),
+            shown.gizmo_hover,
+        ),
+    ];
+    for (key, label, color) in colors {
+        if let Some(color) = color_row(ui, key, &label, color) {
+            let [r, g, b, _] = color.to_srgba_unmultiplied();
+            if let Err(err) = prefs.set(key, &PrefValue::Text(format!("#{r:02x}{g:02x}{b:02x}"))) {
+                state.status = err.to_string();
+            }
+        }
+        use_theme(ui, prefs, key, &label);
+    }
+    let numbers = [
+        (
+            GIZMO_SIZE_PREF,
+            tr!("ed-prefs-panel-gizmo-size", "Gizmo size"),
+            shown.gizmo_size,
+            crate::theme::GIZMO_SIZE_RANGE,
+            1.0,
+        ),
+        (
+            GIZMO_OPACITY_PREF,
+            tr!("ed-prefs-panel-gizmo-opacity", "Gizmo opacity"),
+            shown.gizmo_opacity,
+            crate::theme::GIZMO_OPACITY_RANGE,
+            0.01,
+        ),
+    ];
+    for (key, label, value, range, speed) in numbers {
+        ui.horizontal(|ui| {
+            let name = ui.label(label.as_str());
+            let mut edited = value;
+            let field = ui
+                .add(egui::DragValue::new(&mut edited).range(range).speed(speed))
+                .labelled_by(name.id);
+            let field = crate::a11y_audit::name(field, egui::WidgetType::DragValue, &label);
+            if field.changed()
+                && edited != value
+                && let Err(err) = prefs.set(key, &PrefValue::Float(f64::from(edited)))
+            {
+                state.status = err.to_string();
+            }
+            use_theme(ui, prefs, key, &label);
+        });
+    }
+}
+
 /// The Theme tab: the theme choice and saved themes, the accent and every token with a live
 /// preview, the diagnostic colors, Save as, import and export. Token edits change the world's
 /// theme at once (`editor.set_theme`); Save as keeps them (`editor.theme_save`).
@@ -1616,6 +1715,10 @@ fn theme_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState) 
                 }
             }
         },
+    );
+    ui.collapsing(
+        tr!("ed-prefs-panel-selection-and-gizmo", "Selection and gizmo"),
+        |ui| selection_and_gizmo_rows(ui, &tokens, &mut prefs, state),
     );
     ui.collapsing(tr!("ed-prefs-panel-every-color", "Every color"), |ui| {
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {

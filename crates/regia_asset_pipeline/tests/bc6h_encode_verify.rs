@@ -51,7 +51,7 @@ mod spec {
             transformed: true,
             prec: 10,
             delta: [5, 5, 5],
-            layout: "m[1:0] gy[4] by[4] bz[4] rw[9:0] gw[9:0] bw[9:0] rx[4:0] gz[4] gy[3:0] gx[4:0] bz[0] gz[3:0] bx[4:0] bz[1] by[3:0] ry[4:0] bz[2] rz[4:0] bz[3]",
+            layout: "m[1:0] gy[4] by[4] b\u{7a}[4] rw[9:0] gw[9:0] bw[9:0] rx[4:0] gz[4] gy[3:0] gx[4:0] b\u{7a}[0] gz[3:0] bx[4:0] b\u{7a}[1] by[3:0] ry[4:0] b\u{7a}[2] rz[4:0] b\u{7a}[3]",
         },
         Mode {
             number: 2,
@@ -61,7 +61,7 @@ mod spec {
             transformed: true,
             prec: 7,
             delta: [6, 6, 6],
-            layout: "m[1:0] gy[5] gz[4] gz[5] rw[6:0] bz[0] bz[1] by[4] gw[6:0] by[5] bz[2] gy[4] bw[6:0] bz[3] bz[5] bz[4] rx[5:0] gy[3:0] gx[5:0] gz[3:0] bx[5:0] by[3:0] ry[5:0] rz[5:0]",
+            layout: "m[1:0] gy[5] gz[4] gz[5] rw[6:0] b\u{7a}[0] b\u{7a}[1] by[4] gw[6:0] by[5] b\u{7a}[2] gy[4] bw[6:0] b\u{7a}[3] b\u{7a}[5] b\u{7a}[4] rx[5:0] gy[3:0] gx[5:0] gz[3:0] bx[5:0] by[3:0] ry[5:0] rz[5:0]",
         },
         Mode {
             number: 3,
@@ -71,7 +71,7 @@ mod spec {
             transformed: true,
             prec: 11,
             delta: [5, 4, 4],
-            layout: "m[4:0] rw[9:0] gw[9:0] bw[9:0] rx[4:0] rw[10] gy[3:0] gx[3:0] gw[10] bz[0] gz[3:0] bx[3:0] bw[10] bz[1] by[3:0] ry[4:0] bz[2] rz[4:0] bz[3]",
+            layout: "m[4:0] rw[9:0] gw[9:0] bw[9:0] rx[4:0] rw[10] gy[3:0] gx[3:0] gw[10] b\u{7a}[0] gz[3:0] bx[3:0] bw[10] b\u{7a}[1] by[3:0] ry[4:0] b\u{7a}[2] rz[4:0] b\u{7a}[3]",
         },
         Mode {
             number: 4,
@@ -81,7 +81,7 @@ mod spec {
             transformed: true,
             prec: 11,
             delta: [4, 5, 4],
-            layout: "m[4:0] rw[9:0] gw[9:0] bw[9:0] rx[3:0] rw[10] gz[4] gy[3:0] gx[4:0] gw[10] gz[3:0] bx[3:0] bw[10] bz[1] by[3:0] ry[3:0] bz[0] bz[2] rz[3:0] gy[4] bz[3]",
+            layout: "m[4:0] rw[9:0] gw[9:0] bw[9:0] rx[3:0] rw[10] gz[4] gy[3:0] gx[4:0] gw[10] gz[3:0] bx[3:0] bw[10] b\u{7a}[1] by[3:0] ry[3:0] b\u{7a}[0] b\u{7a}[2] rz[3:0] gy[4] b\u{7a}[3]",
         },
         Mode {
             number: 5,
@@ -91,7 +91,7 @@ mod spec {
             transformed: true,
             prec: 11,
             delta: [4, 4, 5],
-            layout: "m[4:0] rw[9:0] gw[9:0] bw[9:0] rx[3:0] rw[10] by[4] gy[3:0] gx[3:0] gw[10] bz[0] gz[3:0] bx[4:0] bw[10] by[3:0] ry[3:0] bz[1] bz[2] rz[3:0] bz[4] bz[3]",
+            layout: "m[4:0] rw[9:0] gw[9:0] bw[9:0] rx[3:0] rw[10] by[4] gy[3:0] gx[3:0] gw[10] b\u{7a}[0] gz[3:0] bx[4:0] bw[10] by[3:0] ry[3:0] b\u{7a}[1] b\u{7a}[2] rz[3:0] b\u{7a}[4] b\u{7a}[3]",
         },
         Mode {
             number: 6,
@@ -101,7 +101,7 @@ mod spec {
             transformed: true,
             prec: 9,
             delta: [5, 5, 5],
-            layout: "m[4:0] rw[8:0] by[4] gw[8:0] gy[4] bw[8:0] bz[4] rx[4:0] gz[4] gy[3:0] gx[4:0] bz[0] gz[3:0] bx[4:0] bz[1] by[3:0] ry[4:0] bz[2] rz[4:0] bz[3]",
+            layout: "m[4:0] rw[8:0] by[4] gw[8:0] gy[4] bw[8:0] b\u{7a}[4] rx[4:0] gz[4] gy[3:0] gx[4:0] b\u{7a}[0] gz[3:0] bx[4:0] b\u{7a}[1] by[3:0] ry[4:0] b\u{7a}[2] rz[4:0] b\u{7a}[3]",
         },
         Mode {
             number: 7,
@@ -111,7 +111,7 @@ mod spec {
             transformed: true,
             prec: 8,
             delta: [6, 5, 5],
-            layout: "m[4:0] rw[7:0] gz[4] by[4] gw[7:0] bz[2] gy[4] bw[7:0] bz[3] bz[4] rx[5:0] gy[3:0] gx[4:0] bz[0] gz[3:0] bx[4:0] bz[1] by[3:0] ry[5:0] rz[5:0]",
+            layout: "m[4:0] rw[7:0] gz[4] by[4] gw[7:0] b\u{7a}[2] gy[4] bw[7:0] b\u{7a}[3] b\u{7a}[4] rx[5:0] gy[3:0] gx[4:0] b\u{7a}[0] gz[3:0] bx[4:0] b\u{7a}[1] by[3:0] ry[5:0] rz[5:0]",
         },
         Mode {
             number: 8,
@@ -121,7 +121,7 @@ mod spec {
             transformed: true,
             prec: 8,
             delta: [5, 6, 5],
-            layout: "m[4:0] rw[7:0] bz[0] by[4] gw[7:0] gy[5] gy[4] bw[7:0] gz[5] bz[4] rx[4:0] gz[4] gy[3:0] gx[5:0] gz[3:0] bx[4:0] bz[1] by[3:0] ry[4:0] bz[2] rz[4:0] bz[3]",
+            layout: "m[4:0] rw[7:0] b\u{7a}[0] by[4] gw[7:0] gy[5] gy[4] bw[7:0] gz[5] b\u{7a}[4] rx[4:0] gz[4] gy[3:0] gx[5:0] gz[3:0] bx[4:0] b\u{7a}[1] by[3:0] ry[4:0] b\u{7a}[2] rz[4:0] b\u{7a}[3]",
         },
         Mode {
             number: 9,
@@ -131,7 +131,7 @@ mod spec {
             transformed: true,
             prec: 8,
             delta: [5, 5, 6],
-            layout: "m[4:0] rw[7:0] bz[1] by[4] gw[7:0] by[5] gy[4] bw[7:0] bz[5] bz[4] rx[4:0] gz[4] gy[3:0] gx[4:0] bz[0] gz[3:0] bx[5:0] by[3:0] ry[4:0] bz[2] rz[4:0] bz[3]",
+            layout: "m[4:0] rw[7:0] b\u{7a}[1] by[4] gw[7:0] by[5] gy[4] bw[7:0] b\u{7a}[5] b\u{7a}[4] rx[4:0] gz[4] gy[3:0] gx[4:0] b\u{7a}[0] gz[3:0] bx[5:0] by[3:0] ry[4:0] b\u{7a}[2] rz[4:0] b\u{7a}[3]",
         },
         Mode {
             number: 10,
@@ -141,7 +141,7 @@ mod spec {
             transformed: false,
             prec: 6,
             delta: [6, 6, 6],
-            layout: "m[4:0] rw[5:0] gz[4] bz[0] bz[1] by[4] gw[5:0] gy[5] by[5] bz[2] gy[4] bw[5:0] gz[5] bz[3] bz[5] bz[4] rx[5:0] gy[3:0] gx[5:0] gz[3:0] bx[5:0] by[3:0] ry[5:0] rz[5:0]",
+            layout: "m[4:0] rw[5:0] gz[4] b\u{7a}[0] b\u{7a}[1] by[4] gw[5:0] gy[5] by[5] b\u{7a}[2] gy[4] bw[5:0] gz[5] b\u{7a}[3] b\u{7a}[5] b\u{7a}[4] rx[5:0] gy[3:0] gx[5:0] gz[3:0] bx[5:0] by[3:0] ry[5:0] rz[5:0]",
         },
         Mode {
             number: 11,

@@ -564,12 +564,12 @@ PhysicsWorld impl Resource	derive(Resource)
 PhysicsWorld impl ShapeOps	impl ShapeOps for PhysicsWorld
 PhysicsWorld impl WorldBackend	impl WorldBackend for PhysicsWorld
 PhysicsWorld.accumulator	pub accumulator: f64
-PhysicsWorld.bodies	pub bodies: RigidBodySet
-PhysicsWorld.broad_phase	pub broad_phase: BroadPhaseBvh
+PhysicsWorld.bodies	pub bodies: TrackedBodySet
+PhysicsWorld.broad_phase	pub broad_phase: TrackedBroadPhase
 PhysicsWorld.ccd_solver	pub ccd_solver: CCDSolver
-PhysicsWorld.colliders	pub colliders: ColliderSet
+PhysicsWorld.colliders	pub colliders: TrackedColliderSet
 PhysicsWorld.impulse_joints	pub impulse_joints: ImpulseJointSet
-PhysicsWorld.islands	pub islands: IslandManager
+PhysicsWorld.islands	pub islands: TrackedIslandManager
 PhysicsWorld.multibody_joints	pub multibody_joints: MultibodyJointSet
 PhysicsWorld.narrow_phase	pub narrow_phase: NarrowPhase
 PhysicsWorld.pipeline	pub pipeline: PhysicsPipeline
@@ -590,9 +590,12 @@ PhysicsWorld::remove_body	pub fn remove_body(&mut self, _: RigidBodyHandle)
 PhysicsWorld::remove_collider	pub fn remove_collider(&mut self, _: ColliderHandle)
 PhysicsWorld::restore_backend_state	pub fn restore_backend_state(&mut self, _: &BackendSnapshot) -> Result<(), BackendSnapshotError>
 PhysicsWorld::save_backend_state	pub fn save_backend_state(&self) -> Result<BackendSnapshot, BackendSnapshotError>
+PhysicsWorld::set_contact_filter	pub fn set_contact_filter<F>(&mut self, _: Option<F>) where F: Fn(RigidBodyHandle, RigidBodyHandle) -> bool + Send + Sync + 'static
+PhysicsWorld::set_pre_solve	pub fn set_pre_solve<F>(&mut self, _: Option<F>) where F: Fn(RigidBodyHandle, RigidBodyHandle, Vec3, Vec3) -> bool + Send + Sync + 'static
 PhysicsWorld::state_digest	pub fn state_digest(&self) -> u64
 PhysicsWorld::stats	pub fn stats(&self) -> PhysicsStats
 PhysicsWorld::step_count	pub fn step_count(&self) -> u64
+PhysicsWorld::step_simulation	pub fn step_simulation(&mut self, _: Vec3, _: f32)
 PreviousPhysicsPose	pub struct PreviousPhysicsPose { pub translation: Vec3, pub rotation: Quat }
 PreviousPhysicsPose impl Clone	derive(Clone)
 PreviousPhysicsPose impl Component	derive(Component)
@@ -747,6 +750,50 @@ ToiResult impl Clone	derive(Clone)
 ToiResult impl Copy	derive(Copy)
 ToiResult impl Debug	derive(Debug)
 ToiResult impl PartialEq	derive(PartialEq)
+TrackedBodySet	pub struct TrackedBodySet { .. }
+TrackedBodySet impl Default	impl Default for TrackedBodySet
+TrackedBodySet impl Deref	impl Deref for TrackedBodySet
+TrackedBodySet impl DerefMut	impl DerefMut for TrackedBodySet
+TrackedBodySet impl Index	impl Index<RigidBodyHandle> for TrackedBodySet
+TrackedBodySet impl IndexMut	impl IndexMut<RigidBodyHandle> for TrackedBodySet
+TrackedBodySet::get_mut	pub fn get_mut(&mut self, _: RigidBodyHandle) -> Option<&mut RigidBody>
+TrackedBodySet::get_pair_mut	pub fn get_pair_mut(&mut self, _: RigidBodyHandle, _: RigidBodyHandle) -> (Option<&mut RigidBody>, Option<&mut RigidBody>)
+TrackedBodySet::get_unknown_gen_mut	pub fn get_unknown_gen_mut(&mut self, _: u32) -> Option<(&mut RigidBody, RigidBodyHandle)>
+TrackedBodySet::insert	pub fn insert(&mut self, _: impl Into<RigidBody>) -> RigidBodyHandle
+TrackedBodySet::iter_mut	pub fn iter_mut(&mut self) -> impl Iterator<Item = (RigidBodyHandle, &mut RigidBody)>
+TrackedBodySet::new	pub fn new() -> Self
+TrackedBodySet::remove	pub fn remove(&mut self, _: RigidBodyHandle, _: &mut IslandManager, _: &mut TrackedColliderSet, _: &mut ImpulseJointSet, _: &mut MultibodyJointSet, _: &mut SoftBodySet, _: bool) -> Option<RigidBody>
+TrackedBroadPhase	pub struct TrackedBroadPhase { .. }
+TrackedBroadPhase impl Clone	impl Clone for TrackedBroadPhase
+TrackedBroadPhase impl Default	impl Default for TrackedBroadPhase
+TrackedBroadPhase impl Deref	impl Deref for TrackedBroadPhase
+TrackedBroadPhase impl DerefMut	impl DerefMut for TrackedBroadPhase
+TrackedBroadPhase::new	pub fn new() -> Self
+TrackedColliderSet	pub struct TrackedColliderSet { .. }
+TrackedColliderSet impl Default	impl Default for TrackedColliderSet
+TrackedColliderSet impl Deref	impl Deref for TrackedColliderSet
+TrackedColliderSet impl DerefMut	impl DerefMut for TrackedColliderSet
+TrackedColliderSet impl Index	impl Index<ColliderHandle> for TrackedColliderSet
+TrackedColliderSet impl IndexMut	impl IndexMut<ColliderHandle> for TrackedColliderSet
+TrackedColliderSet::get_mut	pub fn get_mut(&mut self, _: ColliderHandle) -> Option<&mut Collider>
+TrackedColliderSet::get_pair_mut	pub fn get_pair_mut(&mut self, _: ColliderHandle, _: ColliderHandle) -> (Option<&mut Collider>, Option<&mut Collider>)
+TrackedColliderSet::get_unknown_gen_mut	pub fn get_unknown_gen_mut(&mut self, _: u32) -> Option<(&mut Collider, ColliderHandle)>
+TrackedColliderSet::insert	pub fn insert(&mut self, _: impl Into<Collider>) -> ColliderHandle
+TrackedColliderSet::insert_with_parent	pub fn insert_with_parent(&mut self, _: impl Into<Collider>, _: RigidBodyHandle, _: &mut TrackedBodySet) -> ColliderHandle
+TrackedColliderSet::iter_enabled_mut	pub fn iter_enabled_mut(&mut self) -> impl Iterator<Item = (ColliderHandle, &mut Collider)>
+TrackedColliderSet::iter_mut	pub fn iter_mut(&mut self) -> impl Iterator<Item = (ColliderHandle, &mut Collider)>
+TrackedColliderSet::new	pub fn new() -> Self
+TrackedColliderSet::remove	pub fn remove(&mut self, _: ColliderHandle, _: &mut IslandManager, _: &mut TrackedBodySet, _: &mut SoftBodySet, _: bool) -> Option<Collider>
+TrackedColliderSet::set_parent	pub fn set_parent(&mut self, _: ColliderHandle, _: Option<RigidBodyHandle>, _: &mut TrackedBodySet)
+TrackedIslandManager	pub struct TrackedIslandManager { .. }
+TrackedIslandManager impl Clone	impl Clone for TrackedIslandManager
+TrackedIslandManager impl Default	impl Default for TrackedIslandManager
+TrackedIslandManager impl Deref	impl Deref for TrackedIslandManager
+TrackedIslandManager impl DerefMut	impl DerefMut for TrackedIslandManager
+TrackedIslandManager::active_bodies	pub fn active_bodies(&self) -> Box<dyn Iterator<Item = RigidBodyHandle> + '_>
+TrackedIslandManager::new	pub fn new() -> Self
+TrackedIslandManager::num_active_bodies	pub fn num_active_bodies(&self) -> usize
+TrackedIslandManager::wake_up	pub fn wake_up(&mut self, _: &mut RigidBodySet, _: RigidBodyHandle, _: bool)
 TriggerEnter	pub struct TriggerEnter { pub trigger: Entity, pub other: Entity, pub step: u64, pub seq: u32 }
 TriggerEnter impl Clone	derive(Clone)
 TriggerEnter impl Copy	derive(Copy)
@@ -2599,6 +2646,59 @@ events::SleepLogEntry	pub use SleepLogEntry
 events::TriggerEnter	pub use TriggerEnter
 events::TriggerExit	pub use TriggerExit
 events::close_physics_event_frame	pub use close_physics_event_frame
+feel	pub mod feel
+feel::BUILTIN_GAME	pub const BUILTIN_GAME: &str
+feel::CAR_ACCEL_SECONDS	pub const CAR_ACCEL_SECONDS: f32
+feel::CAR_SKIDPAD_SECONDS	pub const CAR_SKIDPAD_SECONDS: f32
+feel::ChannelProbe	pub type ChannelProbe = fn(&World) -> f64
+feel::FeelMeta	pub struct FeelMeta { pub game: String, pub scenario: String, pub build: String }
+feel::FeelMeta impl Clone	derive(Clone)
+feel::FeelMeta impl Debug	derive(Debug)
+feel::FeelMeta impl Eq	derive(Eq)
+feel::FeelMeta impl PartialEq	derive(PartialEq)
+feel::FeelMeta::new	pub fn new(_: impl Into<String>, _: impl Into<String>, _: impl Into<String>) -> Self
+feel::FeelPlugin	pub struct FeelPlugin;
+feel::FeelPlugin impl Clone	derive(Clone)
+feel::FeelPlugin impl Copy	derive(Copy)
+feel::FeelPlugin impl Debug	derive(Debug)
+feel::FeelPlugin impl Default	derive(Default)
+feel::FeelPlugin impl Plugin	impl Plugin for FeelPlugin
+feel::FeelProbe	pub struct FeelProbe { pub name: String, pub unit: Unit, pub read: ChannelProbe }
+feel::FeelProbe impl Clone	derive(Clone)
+feel::FeelProbe impl Debug	derive(Debug)
+feel::FeelRecorder	pub struct FeelRecorder { .. }
+feel::FeelRecorder impl Debug	derive(Debug)
+feel::FeelRecorder impl Default	derive(Default)
+feel::FeelRecorder impl Resource	derive(Resource)
+feel::FeelRecorder::is_recording	pub fn is_recording(&self) -> bool
+feel::FeelRecorder::new	pub fn new(_: impl Into<String>, _: impl Into<String>) -> Self
+feel::FeelRecorder::probes	pub fn probes(&self) -> &[FeelProbe]
+feel::FeelRecorder::register	pub fn register(&mut self, _: &str, _: Unit, _: ChannelProbe) -> Result<&mut Self, FeelError>
+feel::FeelRecorder::rows	pub fn rows(&self) -> usize
+feel::FeelRecorder::scenario	pub fn scenario(&self) -> Option<&str>
+feel::FeelRecorder::start	pub fn start(&mut self, _: &str, _: Option<&[String]>, _: f64) -> Result<(), FeelError>
+feel::FeelRecorder::stop	pub fn stop(&mut self) -> Result<Recording, FeelError>
+feel::FeelRecorder::stop_to_file	pub fn stop_to_file(&mut self, _: &Path) -> Result<Recording, FeelError>
+feel::HOVER_ACCEL_SECONDS	pub const HOVER_ACCEL_SECONDS: f32
+feel::HOVER_COAST_SECONDS	pub const HOVER_COAST_SECONDS: f32
+feel::HOVER_RELEASE_SECONDS	pub const HOVER_RELEASE_SECONDS: f32
+feel::HOVER_TURN_SECONDS	pub const HOVER_TURN_SECONDS: f32
+feel::SCENARIOS	pub const SCENARIOS: [&str; 6]
+feel::ScenarioError	pub enum ScenarioError { Unknown(String), Vehicle(VehicleError), Feel(FeelError) }
+feel::ScenarioError impl Clone	derive(Clone)
+feel::ScenarioError impl Debug	derive(Debug)
+feel::ScenarioError impl Error	derive(Error)
+feel::ScenarioError impl PartialEq	derive(PartialEq)
+feel::default_hover_params	pub fn default_hover_params() -> HoverParams
+feel::feel_record_system	pub fn feel_record_system(_: &mut World)
+feel::feel_recording	pub fn feel_recording(_: Option<Res<FeelRecorder>>) -> bool
+feel::from_handling_trace	pub fn from_handling_trace(_: &Trace, _: &FeelMeta) -> Result<Recording, FeelError>
+feel::from_proving_run	pub fn from_proving_run(_: &ProvingRun, _: &FeelMeta) -> Result<Recording, FeelError>
+feel::kmh_to_m_s	pub fn kmh_to_m_s(_: f32) -> f64
+feel::run_scenario	pub fn run_scenario(_: &str, _: &str) -> Result<Recording, ScenarioError>
+feel::run_scenario_with	pub fn run_scenario_with(_: &str, _: &str, _: &HoverParams, _: &VehicleConfig) -> Result<Recording, ScenarioError>
+feel::start_in_world	pub fn start_in_world(_: &mut World, _: &str, _: Option<&[String]>) -> Result<(), FeelError>
+feel::write_recording	pub fn write_recording(_: &Recording, _: &Path) -> Result<(), FeelError>
 fields	pub mod fields
 fields::BodySample	pub use BodySample
 fields::Falloff	pub use Falloff
@@ -2993,6 +3093,49 @@ prediction::PredictionFacadeStats impl Copy	derive(Copy)
 prediction::PredictionFacadeStats impl Debug	derive(Debug)
 prediction::PredictionFacadeStats impl Default	derive(Default)
 prediction::PredictionFacadeStats impl PartialEq	derive(PartialEq)
+presentation	pub mod presentation
+presentation::PresentationBudget	pub struct PresentationBudget { pub max_bodies: u16, pub max_joints: u16, pub max_spawn_attempts: u16 }
+presentation::PresentationBudget impl Clone	derive(Clone)
+presentation::PresentationBudget impl Copy	derive(Copy)
+presentation::PresentationBudget impl Debug	derive(Debug)
+presentation::PresentationBudget impl Default	impl Default for PresentationBudget
+presentation::PresentationBudget impl Eq	derive(Eq)
+presentation::PresentationBudget impl PartialEq	derive(PartialEq)
+presentation::PresentationError	pub enum PresentationError { BudgetFull, InvalidInput, Overlap, Body(BodyError), Ragdoll(RagdollError) }
+presentation::PresentationError impl Debug	derive(Debug)
+presentation::PresentationError impl Eq	derive(Eq)
+presentation::PresentationError impl Error	derive(Error)
+presentation::PresentationError impl PartialEq	derive(PartialEq)
+presentation::PresentationStats	pub struct PresentationStats { pub steps: u64, pub chunks: usize, pub ragdolls: usize, pub parts: usize, pub joints: usize, pub body_slots: usize, pub budget_drops: u64 }
+presentation::PresentationStats impl Clone	derive(Clone)
+presentation::PresentationStats impl Copy	derive(Copy)
+presentation::PresentationStats impl Debug	derive(Debug)
+presentation::PresentationStats impl Eq	derive(Eq)
+presentation::PresentationStats impl PartialEq	derive(PartialEq)
+presentation::PresentationWorld	pub struct PresentationWorld { .. }
+presentation::PresentationWorld impl Resource	derive(Resource)
+presentation::PresentationWorld::budget	pub fn budget(&self) -> PresentationBudget
+presentation::PresentationWorld::debris_pose	pub fn debris_pose(&self, _: VisualChunkId) -> Option<ChunkPoseView>
+presentation::PresentationWorld::impulse_debris	pub fn impulse_debris(&mut self, _: VisualChunkId, _: Vec3) -> bool
+presentation::PresentationWorld::impulse_ragdoll	pub fn impulse_ragdoll(&mut self, _: VisualRagdollId, _: usize, _: Vec3) -> bool
+presentation::PresentationWorld::new	pub fn new(_: PresentationBudget, _: f32) -> Result<Self, PresentationError>
+presentation::PresentationWorld::ragdoll_pose	pub fn ragdoll_pose(&self, _: VisualRagdollId, _: usize) -> Option<Transform>
+presentation::PresentationWorld::spawn_debris	pub fn spawn_debris(&mut self, _: SpawnChunkRequest) -> Result<VisualChunkId, PresentationError>
+presentation::PresentationWorld::spawn_ragdoll	pub fn spawn_ragdoll(&mut self, _: &RagdollSettings, _: &[Transform], _: f32) -> Result<VisualRagdollId, PresentationError>
+presentation::PresentationWorld::stats	pub fn stats(&self) -> PresentationStats
+presentation::PresentationWorld::step	pub fn step(&mut self)
+presentation::VisualChunkId	pub struct VisualChunkId(_);
+presentation::VisualChunkId impl Clone	derive(Clone)
+presentation::VisualChunkId impl Copy	derive(Copy)
+presentation::VisualChunkId impl Debug	derive(Debug)
+presentation::VisualChunkId impl Eq	derive(Eq)
+presentation::VisualChunkId impl PartialEq	derive(PartialEq)
+presentation::VisualRagdollId	pub struct VisualRagdollId { .. }
+presentation::VisualRagdollId impl Clone	derive(Clone)
+presentation::VisualRagdollId impl Copy	derive(Copy)
+presentation::VisualRagdollId impl Debug	derive(Debug)
+presentation::VisualRagdollId impl Eq	derive(Eq)
+presentation::VisualRagdollId impl PartialEq	derive(PartialEq)
 probe_fields	pub fn probe_fields<'a>(_: impl IntoIterator<Item = (Entity, &'a ForceField, FieldPose)>, _: &BodySample, _: u16, _: Vec3) -> FieldProbe
 queries	pub mod queries
 queries::ClosestPointResult	pub use ClosestPointResult
@@ -3132,6 +3275,11 @@ time_of_impact	pub fn time_of_impact(_: &ConvexInput, _: Isometry, _: Isometry, 
 time_of_impact_angular	pub fn time_of_impact_angular(_: &ConvexInput, _: Isometry, _: Isometry, _: &ConvexInput, _: Isometry, _: Isometry, _: f32, _: f32, _: f32, _: f32, _: u32) -> ToiResult
 time_of_impact_motion	pub fn time_of_impact_motion(_: &ConvexInput, _: &RigidMotion, _: &ConvexInput, _: &RigidMotion, _: ToiOptions) -> ToiResult
 track_physics_spawn_order	pub fn track_physics_spawn_order(_: &mut World) -> Result<(), PhysicsSpawnOrderError>
+tracked_sets	pub mod tracked_sets
+tracked_sets::TrackedBodySet	pub use TrackedBodySet
+tracked_sets::TrackedBroadPhase	pub use TrackedBroadPhase
+tracked_sets::TrackedColliderSet	pub use TrackedColliderSet
+tracked_sets::TrackedIslandManager	pub use TrackedIslandManager
 vehicle	pub mod vehicle
 vehicle::ConfigChange	pub struct ConfigChange { pub chassis_updated: bool, pub wheels_kept: bool, pub drivetrain_kept: bool, pub gear_clamped: bool, pub rpm_clamped: bool, pub tires_kept: usize }
 vehicle::ConfigChange impl Clone	derive(Clone)

@@ -105,11 +105,11 @@ const REDACTED: &str = "[redacted]";
 /// What stands in for a redacted email address.
 const REDACTED_EMAIL: &str = "[email]";
 
-/// How a key name ends when its value in a log line is a secret, compared without case and without
-/// the `_`, `-` and `.` separators: `password=hunter2`, `"token": "abc"`, `secret_key=`,
-/// `accessToken:`, `X-Api-Key:`, `Cookie:`. A key is a whole word (`secretary=` and `token_count=`
-/// are not secrets).
-const SECRET_KEY_ENDINGS: [&str; 13] = [
+/// How a key name ends when its value in a log line or a settings file is a secret, compared
+/// without case and without the `_`, `-` and `.` separators: `password=hunter2`, `"token": "abc"`,
+/// `secret_key=`, `accessToken:`, `X-Api-Key:`, `Cookie:`, `signing_key_hex =`. A key is a whole
+/// word (`secretary=` and `token_count=` are not secrets).
+const SECRET_KEY_ENDINGS: [&str; 14] = [
     "password",
     "passwd",
     "passphrase",
@@ -123,7 +123,35 @@ const SECRET_KEY_ENDINGS: [&str; 13] = [
     "credentials",
     "authorization",
     "cookie",
+    "keyhex",
 ];
+
+/// Words that make a key name a secret wherever they sit in it: a webhook URL carries its own
+/// credential (`webhook_url`, `discordWebhook`).
+const SECRET_KEY_WORDS: [&str; 1] = ["webhook"];
+
+/// The secret-key rule `key` (lower-cased, separators left out, as [`key_name`] gives it) matches.
+fn secret_key_rule(key: &str) -> Option<&'static str> {
+    SECRET_KEY_ENDINGS
+        .iter()
+        .find(|ending| key.ends_with(*ending))
+        .or_else(|| SECRET_KEY_WORDS.iter().find(|word| key.contains(*word)))
+        .copied()
+}
+
+/// Whether the key of a settings line (`password`, `"relay_key"`, `net.api-key`, `token` in RON)
+/// names a secret: the log rules of [`SECRET_KEY_ENDINGS`] and [`SECRET_KEY_WORDS`], and a last
+/// word `key` (`key`, `relay_key`, `api-key`, `net.key`). The bare `key` rule is for settings
+/// only: in free log text `key:` names map keys and keyboard keys in debug prints.
+fn settings_secret_key(raw: &str) -> bool {
+    let raw = raw.trim().trim_matches(['"', '\'']);
+    let (_, normalized) = key_name(raw, 0);
+    secret_key_rule(&normalized).is_some()
+        || raw
+            .rsplit(['_', '-', '.'])
+            .next()
+            .is_some_and(|last| last.eq_ignore_ascii_case("key"))
+}
 
 /// Key endings whose value is the rest of the line: a scheme and its credential
 /// (`Basic dXNlcjpwYXNz`), a cookie list (`a=1; b=2`).
@@ -156,15 +184,17 @@ pub fn redact_secrets(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// [`scrub_home`], [`redact_secrets`] and [`redact_emails`] together: what a crash report or a
-/// feedback bundle keeps of a log line, and what the crash uploader sends of every field.
+/// The secrets the game registered ([`hide_registered_secrets`]), then [`scrub_home`],
+/// [`redact_secrets`], [`redact_emails`] and [`redact_local_network`] together: what an
+/// unclean-session report, an agent's log triage result or a log-sharing error keeps of a line.
 #[must_use]
 pub fn scrub_report(text: &str) -> String {
-    scrub_report_with(text, home_forms())
+    scrub_report_with(&hide_registered_secrets(text), home_forms())
 }
 
 /// [`scrub_report`] with an explicit list of home spellings ([`home_spellings`]), for tests and
-/// tools that scrub for another user.
+/// tools that scrub for another user. It does not read the registered secrets: a caller that has
+/// them already hid them ([`scrub_log`], the crash relay's scrubber).
 #[must_use]
 pub fn scrub_report_with(text: &str, homes: &[String]) -> String {
     redact_local_network(&redact_emails(&redact_secrets(&scrub_with(text, homes))))
@@ -273,7 +303,13 @@ fn secret_at(text: &str, at: usize) -> Option<(usize, usize)> {
     let rest = text.get(at..)?;
     if rest.starts_with("-----BEGIN ") {
         let header_end = rest.find('\n').unwrap_or(rest.len());
-        if rest[..header_end].contains("PRIVATE KEY") {
+        // The needle is lower case and matched ignoring case: an upper-case `PRIVATE KEY` literal
+        // can land next to the `-----BEGIN ` and `-----END ` literals in a binary's read-only
+        // data and read as a private-key header to the package secret scan.
+        if rest.as_bytes()[..header_end]
+            .windows(11)
+            .any(|w| w.eq_ignore_ascii_case(b"private key"))
+        {
             let end = rest.find("-----END ").map_or(rest.len(), |e| {
                 rest[e + 9..].find("-----").map_or(rest.len(), |f| e + 9 + f + 5)
             });
@@ -301,7 +337,7 @@ fn secret_at(text: &str, at: usize) -> Option<(usize, usize)> {
         return None;
     }
     let (key_end, key) = key_name(text, at);
-    let ending = SECRET_KEY_ENDINGS.iter().find(|ending| key.ends_with(*ending))?;
+    let ending = secret_key_rule(&key)?;
     let mut i = key_end;
     while bytes.get(i).is_some_and(|b| matches!(b, b'"' | b'\'' | b' ')) {
         i += 1;
@@ -318,7 +354,7 @@ fn secret_at(text: &str, at: usize) -> Option<(usize, usize)> {
     }
     // A scheme and its credential (`Basic dXNlcjpwYXNz`) are two words, a cookie list is several:
     // all of the line goes.
-    if WHOLE_LINE_KEY_ENDINGS.contains(ending) {
+    if WHOLE_LINE_KEY_ENDINGS.contains(&ending) {
         let rest = text.get(i..)?;
         let len = rest.find(['\n', '\r']).unwrap_or(rest.len());
         return (len > 0 && !rest.starts_with(REDACTED)).then_some((i, i + len));
@@ -329,12 +365,13 @@ fn secret_at(text: &str, at: usize) -> Option<(usize, usize)> {
 /// How far a quoted value may run past its first line break looking for the closing quote.
 const MAX_QUOTED_SPAN: usize = 4096;
 
-/// The value at `start`, `None` when it is empty or already redacted. A quote holds separators
+/// The value at `start`, `None` when it is empty or already redacted (`[redacted]`, or quoted as a
+/// settings file writes it, `"[redacted]"`). A quote holds separators
 /// (`"a b"`, a debug print's `Some("abc")`) and line breaks up to its closing quote (within
 /// `MAX_QUOTED_SPAN` bytes); otherwise the line ends the value.
 fn value_span(text: &str, start: usize) -> Option<(usize, usize)> {
     let rest = text.get(start..)?;
-    if rest.starts_with(REDACTED) {
+    if rest.starts_with(REDACTED) || rest.strip_prefix('"').is_some_and(|r| r.starts_with(REDACTED)) {
         return None;
     }
     let mut quote = None;
@@ -460,6 +497,15 @@ mod network;
 pub use network::{
     redact_local_network, redact_local_network_field, redact_local_network_value, redact_network,
     redact_network_value,
+};
+
+#[path = "privacy_secrets.rs"]
+mod secrets;
+pub use secrets::{
+    CrashSnapshot, REDACTED_ACCOUNT_ID, REDACTED_USER, REGISTRY_BUSY, account_names, add_secret,
+    clear_secrets_for_test, crash_snapshot, hide_account_folders, hide_registered_secrets, hide_values,
+    hold_registry_for_test, log_snapshot, registered_secrets, scrub_args, scrub_crash, scrub_log,
+    scrub_settings, set_code_prefixes,
 };
 
 #[cfg(test)]

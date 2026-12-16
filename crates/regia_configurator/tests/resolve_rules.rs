@@ -54,7 +54,7 @@ fn codes(r: &Resolution) -> Vec<&str> {
 
 #[test]
 fn labels_and_groups_match_ignoring_ascii_case_and_answer_in_the_records_spelling() {
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     let r = resolve(&p, &picks(json!({"metal": "RED", "STONE": "clear"})));
     assert!(r.orderable, "{:?}", r.reasons);
     assert_eq!(r.variant_key.as_deref(), Some("11"));
@@ -64,7 +64,7 @@ fn labels_and_groups_match_ignoring_ascii_case_and_answer_in_the_records_spellin
         "the implied axis and the multi group that applies are filled in"
     );
     // Only ASCII folds.
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["axes"][0]["values"][0]["label"] = json!("Éclat");
     doc["variants"][0]["picks"]["Metal"] = json!("Éclat");
     let r = resolve(
@@ -76,7 +76,7 @@ fn labels_and_groups_match_ignoring_ascii_case_and_answer_in_the_records_spellin
 
 #[test]
 fn the_statement_names_every_dimension_and_a_refusal_has_none() {
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     let r = resolve(
         &p,
         &picks(
@@ -106,7 +106,7 @@ fn the_statement_names_every_dimension_and_a_refusal_has_none() {
 
 #[test]
 fn the_shared_format_has_exactly_the_schemas_fields_and_no_cost() {
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["variants"][0]["cost"] = json!(50.0);
     doc["addons"][0]["values"][0]["price_delta"] = json!(10.0);
     let p = product(doc);
@@ -148,7 +148,7 @@ fn the_shared_format_has_exactly_the_schemas_fields_and_no_cost() {
 #[test]
 fn only_live_priced_variants_take_part() {
     let unpriced = |cost: Value| {
-        let mut doc = record("shopify_lines");
+        let mut doc = record("storefront_lines");
         doc["variants"][0]["cost"] = cost;
         resolve(&product(doc), &picks(json!({"Metal": "Red", "Stone": "Clear"})))
     };
@@ -160,7 +160,7 @@ fn only_live_priced_variants_take_part() {
     assert_eq!(codes(&unpriced(json!(0.0))), ["not_offered"]);
     assert!(unpriced(json!(5.0)).orderable);
 
-    let mut stripped = record("shopify_lines");
+    let mut stripped = record("storefront_lines");
     stripped["variants"][1]["cost"] = json!(5.0);
     assert!(
         resolve(
@@ -171,13 +171,13 @@ fn only_live_priced_variants_take_part() {
         "a client pack has no cost field at all"
     );
 
-    let mut gone = record("shopify_lines");
+    let mut gone = record("storefront_lines");
     gone["variants"][0]["discontinued"] = json!(true);
     let r = resolve(&product(gone), &picks(json!({"Metal": "Red", "Stone": "Clear"})));
     assert_eq!(codes(&r), ["not_offered"]);
 
     // A value no longer offered is never accepted, even implied by a variant nobody picked it on.
-    let mut sold_out = record("shopify_lines");
+    let mut sold_out = record("storefront_lines");
     sold_out["axes"][1]["values"][1]["available"] = json!(false);
     let r = resolve(
         &product(sold_out),
@@ -192,14 +192,14 @@ fn only_live_priced_variants_take_part() {
 
 #[test]
 fn applies_to_null_is_every_variant_and_an_empty_list_is_none() {
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["addons"][1]["applies_to"] = json!(null);
     let everywhere = resolve(
         &product(doc),
         &picks(json!({"Metal": "Red", "Stone": "Clear", "Finish": "Matte"})),
     );
     assert!(everywhere.orderable);
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["addons"][1]["applies_to"] = json!([]);
     let nowhere = resolve(
         &product(doc),
@@ -213,7 +213,7 @@ fn applies_to_null_is_every_variant_and_an_empty_list_is_none() {
 
 #[test]
 fn checks_run_in_the_published_order() {
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     // Group errors in sorted name order, then the axes in record order; add-ons wait for a variant.
     let r = resolve(
         &p,
@@ -255,7 +255,7 @@ fn checks_run_in_the_published_order() {
 #[test]
 fn a_status_that_never_sells_answers_with_the_status() {
     for status in ["not_orderable", "duplicate"] {
-        let mut doc = record("shopify_lines");
+        let mut doc = record("storefront_lines");
         doc["status"] = json!(status);
         let r = resolve(&product(doc), &picks(json!({"Metal": "Red", "Stone": "Clear"})));
         assert_eq!(
@@ -292,7 +292,7 @@ fn a_manual_line_needs_a_code_too_and_a_multi_group_holds_a_list() {
 
 #[test]
 fn an_add_on_code_that_is_the_variants_own_axis_value_adds_no_line() {
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["axes"][0]["values"][0]["code"] = json!("51");
     let r = resolve(&product(doc), &picks(json!({"Metal": "Red", "Stone": "Clear"})));
     let lines: Vec<&str> = r.cart_lines.iter().map(|l| l.id.as_str()).collect();
@@ -301,7 +301,7 @@ fn an_add_on_code_that_is_the_variants_own_axis_value_adds_no_line() {
 
 #[test]
 fn variants_no_axis_tells_apart_refuse_with_a_reason() {
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["variants"][1]["picks"] = json!({"Metal": "Red", "Size": "S"});
     let r = resolve(&product(doc), &picks(json!({"Metal": "Red", "Stone": "Clear"})));
     assert!(!r.orderable && r.open.is_empty());
@@ -354,7 +354,7 @@ fn a_recipe_loads_with_or_without_a_bake_block() {
 fn the_geometry_key_follows_each_groups_role() {
     // Each hash is of the exact text the reference hashes, written out by hand (sorted keys, no
     // spaces, numbers as parsed) and hashed outside this crate.
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["design_key"] = json!("house-a/D1");
     doc["axes"][0]["geometry_role"] = json!("excluded");
     doc["addons"][0]["geometry_role"] = json!("gem");
@@ -386,7 +386,7 @@ fn the_geometry_key_follows_each_groups_role() {
     assert_ne!(large.geometry_key, r.geometry_key);
 
     // A multi group adds its list only when not empty; a role left out is `geometry`.
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     let none = geometry_key(&p, &picks(json!({"Metal": "Red", "Extras": []})));
     // sha256 of {"design_key":"house-a/p1","picks":{"Metal":"Red"}}
     let want = "7866be483224020514882824478af336e0715b44679a10538b6763c02de77fd4";
@@ -400,7 +400,7 @@ fn the_geometry_key_follows_each_groups_role() {
     assert_eq!(resolve(&p, &picks(json!({"Metal": "Blue"}))).geometry_key, None);
 
     // A gem value without gem facets counts by its label.
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["addons"][0]["geometry_role"] = json!("gem");
     let r = resolve(&product(doc), &picks(json!({"Metal": "Red", "Stone": "Clear"})));
     // sha256 of {"design_key":"house-a/p1","picks":{"Metal":"Red","Size":"S","Stone":"Clear"}}
@@ -410,7 +410,7 @@ fn the_geometry_key_follows_each_groups_role() {
 
 #[test]
 fn an_unknown_geometry_role_is_refused_on_load() {
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["axes"][0]["geometry_role"] = json!("shape");
     assert!(ProductRecord::from_value(doc).is_err());
 }
@@ -550,7 +550,7 @@ fn a_geometry_pick_that_is_not_an_object_refuses_the_record() {
 
 #[test]
 fn an_empty_list_never_sells_a_required_multi_add_on() {
-    let mut doc = record("shopify_lines");
+    let mut doc = record("storefront_lines");
     doc["addons"][2]["required"] = json!(true);
     let p = product(doc);
     let base = json!({"Metal": "Red", "Size": "S", "Stone": "Clear"});
@@ -572,7 +572,7 @@ fn an_empty_list_never_sells_a_required_multi_add_on() {
 
 #[test]
 fn an_empty_label_is_no_pick_on_axes_and_add_ons() {
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     // An empty axis label leaves the axis open instead of naming an unknown value.
     let r = resolve(&p, &picks(json!({"Metal": "", "Size": "S", "Stone": "Clear"})));
     assert_eq!(codes(&r), ["axis_open"], "{:?}", r.reasons);
@@ -594,7 +594,7 @@ fn an_empty_label_is_no_pick_on_axes_and_add_ons() {
 
 #[test]
 fn two_spellings_of_one_group_must_agree() {
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     let r = resolve(
         &p,
         &picks(json!({"Metal": "Red", "metal": "Blue", "Size": "S", "Stone": "Clear"})),
@@ -643,7 +643,7 @@ fn incomplete_is_a_build_caveat_not_a_refusal_code() {
 /// option-graph `to_json()` wire format untouched so old strict readers and fixtures still load.
 #[test]
 fn incomplete_listing_records_incomplete_caveat_without_breaking_shared_schema() {
-    let mut p = product(record("shopify_lines"));
+    let mut p = product(record("storefront_lines"));
     p.status = "incomplete".to_owned();
     let r = resolve(&p, &picks(json!({"Metal": "Red", "Size": "S", "Stone": "Clear"})));
     assert!(r.orderable, "{:?}", r.reasons);
@@ -681,7 +681,7 @@ fn incomplete_listing_records_incomplete_caveat_without_breaking_shared_schema()
 /// without altering `RESOLVE_REASONS` or the frozen shared option-graph `to_json()` shape.
 #[test]
 fn record_incomplete_records_caveat_for_explicit_callers() {
-    let p = product(record("shopify_lines"));
+    let p = product(record("storefront_lines"));
     let mut r = resolve(&p, &picks(json!({"Metal": "Red", "Size": "S", "Stone": "Clear"})));
     assert!(!r.is_incomplete());
     assert_eq!(r.to_agent_json()["caveats"], json!([]));

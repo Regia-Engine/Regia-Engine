@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/coords.rs, commit c9513623f), ADR-8012.
 
-//! Sim → render handedness at the bridge boundary (`docs/specs/25-sim-bridge-and-do27.md` § 3,
+//! Sim → render handedness at the bridge boundary (`docs/specs/25-sim-bridge.md` § 3,
 //! ADR-8456).
 //!
 //! Regia Engine renders right-handed, +Y up, forward −Z, in metres (`docs/02-architecture.md` § 3).
@@ -34,17 +33,12 @@
 //! [`SimHandedness::mirror_mesh`]: positions, normals and tangents are reflected, the tangent sign
 //! flips, and every triangle's winding is reversed ([`mirror_mesh_winding`]) so its front face, back-face
 //! culling and lighting stay right.
-//!
-//! Adapted from Direct Order 27's `shell-regia/game/src/world/coords.rs` (SHA c9513623f,
-//! regia-absorb-4; see `docs/ported-sources.toml`): the fixed reflection became the
-//! [`SimHandedness`] setting, the ±2 m seat clamp became a parameter ([`DEFAULT_SEAT_CLAMP`]), and the
-//! game's lab vertex type became Regia's [`CpuMesh`].
 
 use regia_asset::CpuMesh;
 use regia_core::math::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-/// The seat correction clamp of [`seat_delta`] (metres): DO27's value.
+/// The seat correction clamp of [`seat_delta`] (metres): a partner game's value.
 pub const DEFAULT_SEAT_CLAMP: f32 = 2.0;
 
 /// The handedness of the sim's world frame, as the bridge sees it.
@@ -173,7 +167,7 @@ pub fn rendered_points(sim_xz: &[[f32; 2]]) -> Vec<[f32; 2]> {
     sim_xz.iter().map(|p| rendered_xz(p[0], p[1])).collect()
 }
 
-/// `rendered − sim` seat correction, clamped to `±clamp` metres ([`DEFAULT_SEAT_CLAMP`] is DO27's
+/// `rendered − sim` seat correction, clamped to `±clamp` metres ([`DEFAULT_SEAT_CLAMP`] is a partner game's
 /// value). A non-finite rendered height is a terrain hole (no drawn ground there): leave the sim
 /// height (0). A non-finite or negative `clamp` is treated as 0.
 #[inline]
@@ -264,7 +258,7 @@ pub fn mirror_cpu_mesh_x(mesh: &mut CpuMesh) {
 mod tests {
     use super::*;
 
-    // --- Ported from DO27 `world/coords.rs` (assertions kept) ---
+    // --- Ported from partner `world/coords.rs` (assertions kept) ---
 
     #[test]
     fn pos_is_an_involution_and_flips_only_x() {

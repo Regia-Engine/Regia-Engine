@@ -12,7 +12,7 @@ running agents).
 
 The `ai.statetree_*` methods check and edit files without the editor; the `editor.statetree_*` methods drive the
 open panel. Both use the same operations, validator and canonical text (`regia_ai::state_tree_edit`, ADR-3342).
-The file format did not change (version 2).
+The current file format is version 3; versions 1 and 2 remain readable.
 
 ## Operations
 
@@ -88,7 +88,7 @@ at the first.
 
 | Code | Severity | Meaning |
 |---|---|---|
-| `unsupported_version` | error | `format_version` is not 1 or 2. |
+| `unsupported_version` | error | `format_version` is not 1, 2 or 3. |
 | `empty_tree` | error | The tree has no states. |
 | `too_many_states` | error | More than 4096 states. |
 | `empty_name` | error | A state has an empty name. |
@@ -137,6 +137,26 @@ list in [state trees](state-tree.md)).
   `watch` picks the play-world agent whose active path to show (0: automatic).
 - `editor.statetree_save { path? }` writes the canonical text atomically. A tree with errors is refused with
   `invalid_tree` (the issues in `data.issues`) and nothing is written.
+
+### History: `editor.statetree_history`, `editor.statetree_history_control`
+
+While play runs, the panel records which states of the watched agent are active each tick. A state enters when it
+joins the active path and exits when it leaves it. `node` is a state name here: `editor.statetree_history { node? }`
+adds `node_changes`, the ticks on which that state was entered or left, and `changes` and `breakpoints` name states.
+The panel's history bar has step back and forward, a tick slider, previous and next change of the selected state,
+Live, and break on enter or exit for the selected state; a breakpoint pauses play on that tick.
+
+Both answer `{ frames, capacity, recorded, oldest_tick, newest_tick, cursor, live, shown_tick, changes, breakpoints,
+last_hit, shown }`: how many ticks are kept (at most `capacity`, 256) and how many were recorded since the watch began,
+the cursor (`live` follows the newest tick; otherwise `cursor` and `shown_tick` name the pinned one), the newest 64
+`changes { tick, node }`, the `breakpoints { node, edge }`, the breakpoint that last paused play (`last_hit { tick, node,
+edge }`) and `shown`, the tick on screen. The control answers `moved_to` too. Watching another agent, or a change in
+the tree's layout, clears the history. The cursor and breakpoints are view state, off the undo stack.
+
+The control takes one of `step` (move that many recorded ticks; negative is older), `tick` (show the newest recorded
+tick at or before it), `live: true`, `change: "previous" | "next"` with `node` (jump to the tick the node last or next
+changed) or `break: "enter" | "exit"` with `node` and `on` (default true; false clears). A breakpoint that fires
+also pins the cursor to its tick. Reasons: `bad_params` (no control, or two), `unknown_state`, `bad_edge`.
 
 ### Tree fields, ambient tasks, includes and utility in the panel
 
@@ -197,4 +217,14 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 ai.statetree_validate {"path": "assets/ai/guard.statetree.ron"}
+editor.statetree_history {"node": "Alert"}
+editor.statetree_history_control {"break": "enter", "node": "Alert"}
 ```
+
+## Legacy save versions
+
+`editor.statetree_save` and document autosave preserve the opened file's format version when
+its contents fit that version. Adding entry literals, ambient tasks, includes, fallback, held
+transitions or a v2 transition target promotes a v1 file to v2. Entry context bindings require
+v3 and survive both save and recovery. A new document uses the current format. These rules
+change neither the `editor.statetree_*` parameters nor their error codes.

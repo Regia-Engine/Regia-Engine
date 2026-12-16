@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::geom::hull::greedy_hull;
-use crate::geom::{CollisionModel, ConvexPart, EncodeError};
+use crate::geom::{CollisionModel, ConvexPart, DecodeError, EncodeError, HullParams, MAGIC};
 use crate::linalg::{Mat3, Vec3};
 use crate::narrow::hull::{Hull, HullBuildError};
 use crate::snap;
@@ -108,13 +108,62 @@ impl HullRegistry {
     /// Look up the shared `Arc<CollisionModel>` registered under `key` (ASCII case-insensitive).
     #[must_use]
     pub fn get_arc(&self, key: &str) -> Option<&Arc<CollisionModel>> {
-        self.hulls.get(&key.to_ascii_lowercase())
+        if key.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.hulls.get(key)
+        } else {
+            self.hulls.get(&key.to_ascii_lowercase())
+        }
     }
 
     /// Register (or replace) `model` under `key` (stored ASCII-lowercased), returning any previous
     /// model for that key.
     pub fn register(&mut self, key: &str, model: CollisionModel) -> Option<Arc<CollisionModel>> {
         self.hulls.insert(key.to_ascii_lowercase(), Arc::new(model))
+    }
+
+    /// Decode a canonical (`RGCOLM01`) binary collision model from `bytes` and register it under
+    /// `key` (ASCII-lowercased), returning any previous model for that key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when `bytes` is not a valid canonical collision model.
+    pub fn import_canonical(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<Option<Arc<CollisionModel>>, DecodeError> {
+        self.import_with_magic(key, bytes, MAGIC)
+    }
+
+    /// Decode a per-part binary collision model whose 8-byte header matches `expected_magic` and
+    /// register it under `key` (ASCII-lowercased), returning any previous model for that key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when `bytes` does not match `expected_magic` or fails validation.
+    pub fn import_with_magic(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        expected_magic: &[u8; 8],
+    ) -> Result<Option<Arc<CollisionModel>>, DecodeError> {
+        let model = CollisionModel::decode_with_magic(bytes, expected_magic)?;
+        Ok(self.register(key, model))
+    }
+
+    /// Build a per-part [`CollisionModel`] from named point sets using `params`, register it under
+    /// `key` (ASCII-lowercased), and return the stored `Arc<CollisionModel>`. Returns `None` when
+    /// no part produces a valid convex hull.
+    pub fn import_part_points(
+        &mut self,
+        key: &str,
+        parts: &[(&str, &[[f32; 3]])],
+        params: &HullParams,
+    ) -> Option<Arc<CollisionModel>> {
+        let model = Arc::new(CollisionModel::from_part_points(parts, params)?);
+        let key_lower = key.to_ascii_lowercase();
+        self.hulls.insert(key_lower, Arc::clone(&model));
+        Some(model)
     }
 
     /// Remove and return the model registered under `key` (ASCII case-insensitive).

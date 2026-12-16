@@ -29,13 +29,19 @@
 //! first controller), and Steam's own per-origin glyphs for prompts (`deck_glyphs` labels the
 //! standard layout instead). A suspend or resume releases everything the bridge holds and starts
 //! a fresh Steam Input session (ADR-526).
+//!
+//! The first controller's motion sensor (`GetMotionData`) is reported every frame as a
+//! `GamepadMotion` message for [`STEAM_INPUT_PAD_DEVICE`], so gyro bindings
+//! (`InputSource::GamepadGyro`) read it like any other pad's gyro ([`SteamMotion`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_input::{ActionKind, DeviceClass, InputConfig, InputContext, InputContexts, InputInjection};
-use regia_platform::{AppLifecycle, ButtonState, GamepadButton, GamepadButtonChanged, LifecycleEvent};
+use regia_platform::{
+    AppLifecycle, ButtonState, GamepadButton, GamepadButtonChanged, GamepadMotion, LifecycleEvent,
+};
 
 use crate::backend::SteamBackend;
 use crate::resource::Steam;
@@ -43,6 +49,70 @@ use crate::resource::Steam;
 /// The device id the bridge uses for the `GamepadButtonChanged` messages it synthesizes from the
 /// UI actions (the bytes spell `STIP`).
 pub const STEAM_INPUT_PAD_DEVICE: u64 = 0x5354_4950;
+
+/// Full scale of Steam Input's raw motion values (`SHRT_MAX`).
+const STEAM_MOTION_FULL_SCALE: f32 = 32767.0;
+
+/// The angular rate Steam Input's full scale stands for, in degrees per second.
+const STEAM_GYRO_FULL_SCALE_DEG_PER_S: f32 = 2000.0;
+
+/// One motion-sensor reading from Steam Input, converted to the units and frame of
+/// `regia_platform::GamepadMotion`: rates in rad/s, `yaw` positive turning right, `pitch` positive
+/// when the far edge rises, `roll` positive when the right side dips, and `up` the accelerometer
+/// direction away from the ground in the pad frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SteamMotion {
+    /// Turn rate in rad/s, positive to the right.
+    pub yaw: f32,
+    /// Tilt rate in rad/s, positive when the far edge rises.
+    pub pitch: f32,
+    /// Roll rate in rad/s, positive when the right side dips.
+    pub roll: f32,
+    /// The direction away from the ground in the pad frame; `None` without an accelerometer
+    /// reading.
+    pub up: Option<[f32; 3]>,
+}
+
+impl SteamMotion {
+    /// Converts Steam Input's raw `InputMotionData_t` angular velocity (`rotVelX/Y/Z`) and
+    /// positional acceleration (`posAccelX/Y/Z`).
+    ///
+    /// Steam reports both in `-SHRT_MAX..SHRT_MAX`. The angular velocity spans -2000..+2000
+    /// degrees per second, with X the local pitch, Y the local roll and Z the local yaw about the
+    /// pad's axes (X to the right-hand side, Y to the charging port on the far edge, Z out of the
+    /// face where the sticks point). Those axes are the `GamepadMotion` pad frame, so `pitch` and
+    /// `roll` are the X and Y rates. `yaw` is the negated Z rate: a positive angular velocity about
+    /// Z turns the pad counter-clockwise seen from above, which is a turn to the left. The
+    /// acceleration is positive along an axis pointing at the sky, so it is already the up
+    /// direction.
+    ///
+    /// Returns `None` when every value is zero: a controller without a motion sensor reports an
+    /// all-zero reading, while a real sensor always measures gravity.
+    pub fn from_raw(rot_vel: [f32; 3], pos_accel: [f32; 3]) -> Option<Self> {
+        if rot_vel == [0.0; 3] && pos_accel == [0.0; 3] {
+            return None;
+        }
+        let rad_per_unit =
+            STEAM_GYRO_FULL_SCALE_DEG_PER_S / STEAM_MOTION_FULL_SCALE * std::f32::consts::PI / 180.0;
+        Some(Self {
+            yaw: -rot_vel[2] * rad_per_unit,
+            pitch: rot_vel[0] * rad_per_unit,
+            roll: rot_vel[1] * rad_per_unit,
+            up: (pos_accel != [0.0; 3]).then_some(pos_accel),
+        })
+    }
+
+    /// This reading as the gamepad motion message for `device`.
+    pub fn message(&self, device: u64) -> GamepadMotion {
+        GamepadMotion {
+            device,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            roll: self.roll,
+            up: self.up,
+        }
+    }
+}
 
 /// The fixed UI navigation actions every action set carries, and the standard-layout gamepad
 /// button each one is reported as. The Steam action name is `<context>_<suffix>`.
@@ -356,6 +426,8 @@ pub(crate) struct SteamInputRuntime {
     cached_for: Option<String>,
     actions: Vec<CachedAction>,
     ui: Vec<CachedUi>,
+    /// A motion reading was reported, so a stop must report a still pad.
+    motion_sent: bool,
 }
 
 /// Marks every action and UI slot whose handle resolved to `0` ("absent") as unresolved, so the
@@ -446,6 +518,15 @@ fn ui_message(index: usize, down: bool) -> GamepadButtonChanged {
     }
 }
 
+/// Reports a still pad for [`STEAM_INPUT_PAD_DEVICE`] if a motion reading was reported, so a gyro
+/// binding does not keep the last rate after the bridge stops. Call before [`release_all`], which
+/// forgets that a reading was sent.
+fn stop_motion(rt: &SteamInputRuntime, motion: &mut MessageWriter<GamepadMotion>) {
+    if rt.motion_sent {
+        motion.write(SteamMotion::default().message(STEAM_INPUT_PAD_DEVICE));
+    }
+}
+
 /// Releases everything the bridge holds and returns the release messages for pressed UI actions.
 fn release_all(
     rt: &mut SteamInputRuntime,
@@ -466,10 +547,10 @@ fn release_all(
 
 /// `PreUpdate`, after the Steam pump and before action evaluation: chooses and activates the
 /// action set, reads the actions of that set, holds them on `InputInjection` and reports the UI
-/// actions as gamepad button messages. Action names are formatted and resolved once per context;
-/// a quiet frame reads cached handles and skips `hold` when the value did not change. A no-op
-/// while [`SteamInputSettings::enabled`] is off.
-// ECS systems take one parameter per resource/message they touch (as `pump_steam` does); eight is
+/// actions as gamepad button messages and the motion sensor as gamepad motion messages. Action
+/// names are formatted and resolved once per context; a quiet frame reads cached handles and skips
+/// `hold` when the value did not change. A no-op while [`SteamInputSettings::enabled`] is off.
+// ECS systems take one parameter per resource/message they touch (as `pump_steam` does); nine is
 // this bridge's honest signature.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, target = "regia_steam", name = "steam_input")]
@@ -482,9 +563,11 @@ pub(crate) fn steam_input_system(
     mut status: ResMut<SteamInputStatus>,
     mut rt: ResMut<SteamInputRuntime>,
     mut buttons: MessageWriter<GamepadButtonChanged>,
+    mut motion: MessageWriter<GamepadMotion>,
 ) {
     if !settings.enabled || !steam.is_ready() || rt.init_failed {
         if rt.initialized {
+            stop_motion(&rt, &mut motion);
             for message in release_all(&mut rt, injection.as_deref_mut()) {
                 buttons.write(message);
             }
@@ -620,6 +703,19 @@ pub(crate) fn steam_input_system(
         }
     }
 
+    // The motion sensor holds its last reading in `Gamepads` until the next message, so a reading
+    // that goes away (no controller, no sensor) is reported once as a still pad.
+    match (controllers > 0).then(|| backend.input_motion()).flatten() {
+        Some(reading) => {
+            motion.write(reading.message(STEAM_INPUT_PAD_DEVICE));
+            rt.motion_sent = true;
+        }
+        None => {
+            stop_motion(rt, &mut motion);
+            rt.motion_sent = false;
+        }
+    }
+
     let mut ui_dirty = false;
     let ui = &mut rt.ui;
     let ui_down = &mut rt.ui_down;
@@ -664,6 +760,7 @@ pub(crate) fn steam_input_on_lifecycle(
     mut status: ResMut<SteamInputStatus>,
     mut rt: ResMut<SteamInputRuntime>,
     mut buttons: MessageWriter<GamepadButtonChanged>,
+    mut motion: MessageWriter<GamepadMotion>,
 ) {
     if !matches!(
         lifecycle.last_event,
@@ -672,6 +769,7 @@ pub(crate) fn steam_input_on_lifecycle(
         return;
     }
     if rt.initialized || rt.init_failed {
+        stop_motion(&rt, &mut motion);
         for message in release_all(&mut rt, injection.as_deref_mut()) {
             buttons.write(message);
         }

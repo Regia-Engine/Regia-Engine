@@ -48,6 +48,46 @@ fn configure(app: &mut App) {
 }
 ```
 
+### Presets added at run time
+
+A game can add its own named weather while it runs, beside the built-in presets and the ones in
+`config/weather.ron` (ADR-14509). `WeatherConfig::insert_preset` checks the definition the same way
+a file's presets are checked, then adds it, or replaces the preset with the same name and returns
+the old definition:
+
+```rust
+use regia::prelude::*;
+use regia_vfx::weather::WeatherPresetDef;
+use regia_vfx::{Weather, WeatherConfig, WeatherConfigError};
+
+fn add_squall(
+    mut config: ResMut<WeatherConfig>,
+    mut weather: ResMut<Weather>,
+) -> Result<(), WeatherConfigError> {
+    config.insert_preset(WeatherPresetDef {
+        name: "squall".into(),
+        base: "storm".into(),
+        gustiness: Some(0.9),
+        temperature_c: Some(4.0),
+        ..WeatherPresetDef::default()
+    })?;
+    if let Some(squall) = config.preset("squall") {
+        weather.transition_to(squall, 30.0);
+    }
+    Ok(())
+}
+```
+
+`render.set_weather { "preset": "squall" }` then finds it too. These definitions are an error, and
+the config stays as it was:
+
+- an empty name, or the name of a built-in preset;
+- a `base` that is neither a built-in preset nor a preset before this one (a new preset goes after
+  every other one, and a replaced preset keeps its place);
+- an override value that is NaN or infinite.
+
+Values outside a field's range are clamped, as they are for a file's presets.
+
 ## Agent methods
 
 - `render.get_weather` → `{ active, current: { coverage, cloud_type, density, wind_m_per_s,
@@ -155,3 +195,101 @@ To check it by eye, take a screenshot with the switch off and on at the same fra
 seam on the image is `regia_render::horizon_seam::measure_horizon_seam` on a linear readback and
 its sky mask. The maintainers' plates come from `REGIA_AERIAL_PLATES=<dir> cargo test -p regia_render
 --test aerial_tables` (off | on, noon clear, noon heavy rain, sunset).
+
+## Weather volumes
+
+A `WeatherVolume` component (`regia_vfx::weather`, ADR-14625) gives a place its own weather: a
+dust front, a storm cell over a valley, clear air inside a crater. Put one on an entity with a
+`GlobalTransform`, like a [post volume](post-volumes.md):
+
+- `shape`: `Box { half_extents }`, `Sphere { radius }` (local space; the entity scale stretches
+  it) or `Unbound` (everywhere, for a level-wide weather a smaller volume overrides). A box with a
+  zero half extent or a sphere of radius 0 encloses nothing and weighs 0 everywhere.
+- `blend_m`: meters **inside** the surface over which the camera's weather moves to the volume's.
+  The weight is 0 on and outside the surface, 1 from `blend_m` inside it inward, and a smoothstep
+  of the depth between. So a front drawn at the volume's edge is where the change starts, and the
+  volume's state is reached exactly `blend_m` past it. 0 is a hard edge.
+- `state`: the `WeatherState` inside (any preset or a game's own values).
+- `priority`: overlapping volumes resolve by priority. Tiers apply from the lowest priority to the
+  highest: within a tier the states are weight-averaged, and the result moves toward that average
+  by the tier's total weight (capped at 1). A higher-priority volume the camera is fully inside
+  therefore wins outright, and partly inside it mixes over what lies below. The precipitation kind and the genus switch to
+  the tier's heaviest volume at half weight. Equal priorities resolve by entity order.
+- `enabled`: a disabled volume weighs nothing.
+
+`WeatherPlugin` samples the volumes each `Update`, before the cloud driver, at the eye of the
+window camera with the lowest `order`. A game can pin another point with the
+`WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a cutscene rig).
+`WeatherPlugin` inserts a default probe (following the camera) unless one is already there, and
+the probe reports what each update sampled. Steady frames make no heap allocation. The sample reads the transforms propagated the frame before,
+so a volume or camera moved this frame takes effect a frame later.
+
+`Weather::current()` and `Weather::rates(&config)` then give the weather at the camera, so the
+clouds, the rain and snow, the surfaces and the wind near the ground all follow it.
+`Weather::global_current()` and `Weather::global_rates(&config)` give the weather outside every
+volume. Transitions (`transition_to`, `render.set_weather`) change the global weather only, and
+start from it, not from the camera's. The cloud clock and wind drift follow the global wind, so
+walking into a windy volume does not move the cloud field. While the camera is partly inside a
+volume (in its blend band), the cloud layer gets the stepped values, as during a transition. Once
+every volume is fully in and the global weather is settled, the values are exact. Without volumes
+everything is as before, bit for bit.
+
+```rust
+use regia::prelude::*;
+use regia_core::math::Vec3;
+use regia_scene::Transform;
+use regia_vfx::weather::{WeatherVolume, WeatherVolumeShape};
+use regia_vfx::{PrecipitationKind, WeatherState};
+
+fn spawn_dust_front(mut commands: Commands) {
+    let dust = WeatherState {
+        coverage: 0.15,
+        wind_m_per_s: [16.0, 4.0],
+        temperature_c: 38.0,
+        gustiness: 0.9,
+        precipitation_kind: PrecipitationKind::Auto,
+        ..WeatherState::CLEAR
+    };
+    commands.spawn((
+        WeatherVolume {
+            shape: WeatherVolumeShape::Box { half_extents: [600.0, 120.0, 40.0] },
+            blend_m: 30.0,
+            state: dust,
+            priority: 1,
+            ..WeatherVolume::default()
+        },
+        Transform::from_translation(Vec3::new(0.0, 0.0, 400.0)),
+    ));
+}
+```
+
+The volume is a runtime component: scenes do not save it yet, so a game spawns it from its own
+data.
+
+- `render.weather_volumes { point? }` → `{ active, eye, eye_source, volumes: [{ entity, enabled,
+  shape: { kind, half_extents?, radius? }, blend_m, priority, weight_here, state }], contributing:
+  [{ entity, priority, weight }], global, local }`. `global` is the weather outside every volume
+  (null without a `Weather` resource). Without `point` the answer is what the renderer uses:
+  `eye` is the point the last update sampled (the probe's pinned eye, else the active window
+  camera's; `eye_source` is `probe` or `camera`), `contributing` lists the volumes that reached it
+  with their weights in blend order (`priority` is null for one despawned since), and `local` is
+  `Weather::current()`. `weight_here` is measured now at that eye, so a camera or volume moved
+  since the update shows there first and in `local` from the next update on. Before the first
+  update, or without a `WeatherVolumeProbe`, the eye is the camera now and `contributing` is
+  measured now (`eye_source` `camera`, or `none` without one). With `point` every value is
+  measured now at that point (`eye_source` `point`). Sampling changes nothing. A `point` that is
+  not three finite numbers, or an unknown field, answers `F0002`.
+
+```json
+{ "method": "render.weather_volumes" }
+{ "method": "render.weather_volumes", "params": { "point": [0.0, 2.0, 380.0] } }
+```
+
+Checks: `regia_vfx/tests/weather_volumes.rs` (a camera walking into a box reaches its state at
+`blend_m` inside the edge, and leaving restores the global weather exactly; overlaps resolve by
+priority and swap with it; a global transition inside a volume starts from the global weather;
+disabled volumes and texture cameras do nothing), `regia_vfx/tests/weather_volumes_alloc.rs`
+(no heap allocation on steady frames inside four volumes or walking through their blend bands),
+unit tests in `regia_vfx::weather::volumes` (weights, empty and inverted shapes, tiers, rates), and
+`regia_agent::weather_volumes` (weights, blend order, the local weather the renderer reads,
+F0002).

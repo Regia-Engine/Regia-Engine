@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Photoreal look-dev harness on the DO27 alpha maps.
+//! Photoreal look-dev harness on the partner game alpha maps.
 //!
 //! Two procedural stand-ins — Europa (*Bore Twelve*) and Mars (*The Switchbacks*) —
 //! match the terrain data shape the game streams: a 16-bit eroded heightfield, six
@@ -24,8 +24,6 @@ pub mod chase;
 pub mod cooked_runtime;
 pub mod default_look;
 pub mod dense_scatter;
-pub mod do27;
-pub mod do27_bench;
 pub mod dyn_light;
 pub mod erosion;
 pub mod feature_cost;
@@ -43,6 +41,8 @@ pub mod mem_budget;
 pub mod mobile_aa;
 pub mod motion;
 pub mod moving_units;
+pub mod partner;
+pub mod partner_bench;
 pub mod perf_heat;
 mod portal;
 pub mod pt_plates;
@@ -119,7 +119,7 @@ impl Planet {
         }
     }
 
-    /// DO27 map this stand-in stands in for.
+    /// Partner map this stand-in stands in for.
     #[must_use]
     pub fn map_name(self) -> &'static str {
         match self {

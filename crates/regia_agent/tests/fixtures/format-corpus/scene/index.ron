@@ -103,5 +103,11 @@
             origin: "handwritten scene format 16 (ADR-12507): LevelFolders resource, CreationOrdinal and LightLayers components, a prefab override `via` path",
             exercises: "the current version: an empty Outliner folder, a creation ordinal, a light's render-layer mask and an override that picks one nested prefab copy reload",
         ),
+        (
+            version: 16,
+            file: "v16-effect-inputs.ron",
+            origin: "handwritten scene format 16 (ADR-15125): LevelEffectInputs and an EffectInputOverrides component, folded into the unreleased v16",
+            exercises: "two placed copies with different overrides, and an orphan, reload; a file without the record still has none",
+        ),
     ],
 )

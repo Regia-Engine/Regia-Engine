@@ -4,7 +4,7 @@ A game that loads its next level on a worker (a lobby preloading the picked map,
 switches maps) must stop the old load when the player picks another map, and free what the old
 load and the old map built before the next load fills memory. If it only forgets the old load (drops
 the receiving end of the worker's channel), the old load runs to its end beside the new one and the
-old map is freed while the new one loads: the process holds two maps at once. One DO27 rehearsal
+old map is freed while the new one loads: the process holds two maps at once. One partner game rehearsal
 went from 4.7 GB to 11.3 GB of RSS in 3 s that way.
 
 The level switch keeps loads in a line (ADR-8027):
@@ -21,7 +21,7 @@ steps.
 
 ## Engine API
 
-- `regia_core::load_switch::LoadSwitch<T>`: the generic switch, without ECS (DO27's shell and any
+- `regia_core::load_switch::LoadSwitch<T>`: the generic switch, without ECS (a partner game's shell and any
   host that loads its own banks). `switch_to(name, |token| ...)`, `cancel()`, `unload()`,
   `retire(value)`, `poll()` / `wait(timeout)` (an event: `Loaded { name }` or
   `Failed { name, error }`), `current()`, `take_current()`, `loading()`, `retiring()`,

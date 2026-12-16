@@ -5,7 +5,13 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v1 baseline: twists, helpers, drivers and correctives (curve pre/post default to Hold)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v2: driver curve pre/post extrapolation (CurveExtrapolation)",
         ),
     ],
 )

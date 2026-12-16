@@ -140,9 +140,30 @@ pub struct InspectorContext {
     pub pickers: super::picker_links::PickerLinks,
     /// Row labels by field path for a panel that shows a type without `@DisplayName`s (World
     /// Settings, ADR-8586); a `@DisplayName` still wins.
-    field_labels: Option<fn(&str) -> Option<&'static str>>,
+    field_labels: Option<fn(&str) -> Option<String>>,
     fill_down_enabled: bool,
     fill_down_requests: Vec<(String, String)>,
+    /// The stored open state of this component's `@Category` sub-headers (`inspector::sections`);
+    /// `None` leaves them to egui's own memory.
+    categories: Option<BTreeMap<String, bool>>,
+    /// Category headers clicked this frame: `(category, open)`.
+    category_toggles: Vec<(String, bool)>,
+    /// The field row to reveal (`inspector::reveal`).
+    reveal: Option<RevealRow>,
+    /// Whether the revealed row was drawn this frame.
+    revealed: bool,
+}
+
+/// The field row an [`InspectorContext`] reveals: scrolled into view once, highlighted while
+/// `highlight` is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealRow {
+    /// Reflect path of the field.
+    pub path: String,
+    /// Scroll the row into view this frame.
+    pub scroll: bool,
+    /// Paint the highlight behind the row this frame.
+    pub highlight: bool,
 }
 
 /// What a prefab-override marker's menu asked for.
@@ -184,9 +205,36 @@ impl InspectorContext {
     /// With row labels by field path (`game_rules` -> `Game Rules`); the field ids stay the reflect
     /// paths of edits, files and agent params (ADR-8586).
     #[must_use]
-    pub fn with_field_labels(mut self, labels: fn(&str) -> Option<&'static str>) -> Self {
+    pub fn with_field_labels(mut self, labels: fn(&str) -> Option<String>) -> Self {
         self.field_labels = Some(labels);
         self
+    }
+
+    /// With the stored open state of this component's categories (`category -> open`; a missing
+    /// category is open). Category headers then follow it, and their clicks are recorded for
+    /// [`Self::take_category_toggles`].
+    #[must_use]
+    pub fn with_categories(mut self, categories: BTreeMap<String, bool>) -> Self {
+        self.categories = Some(categories);
+        self
+    }
+
+    /// Takes the category header clicks of this frame: `(category, open)`.
+    pub fn take_category_toggles(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.category_toggles)
+    }
+
+    /// With a field row to reveal.
+    #[must_use]
+    pub fn with_reveal(mut self, reveal: Option<RevealRow>) -> Self {
+        self.reveal = reveal;
+        self
+    }
+
+    /// Whether the revealed row was drawn.
+    #[must_use]
+    pub fn revealed(&self) -> bool {
+        self.revealed
     }
 
     /// With the assets offered by asset pickers.
@@ -557,6 +605,8 @@ struct RowInfo<'a> {
     condition: Option<ConditionState>,
     /// A `@Toggle` group's `enabled` (drawn as the row's header checkbox).
     toggle: Option<bool>,
+    /// Whether this row's value is a scalar numeric field eligible for drag-down fill.
+    is_numeric: bool,
 }
 
 /// An evaluated `@EditCondition`.
@@ -655,13 +705,18 @@ pub(crate) fn context_menu_with_key(
 ) {
     let ctx = &response.ctx;
     let id = egui::Popup::default_response_id(response);
-    let mut popup = egui::Popup::context_menu(response);
+    let mut popup = egui::Popup::context_menu(response).align(crate::l10n::popup_align());
     if by_key {
         popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
     }
     // A menu opened from the keyboard has no pointer position to sit at: it opens under the label.
     if by_key || (egui::Popup::is_id_open(ctx, id) && egui::Popup::position_of_id(ctx, id).is_none()) {
-        popup = popup.at_position(response.rect.left_bottom());
+        let corner = if crate::l10n::mirrored() {
+            response.rect.right_bottom()
+        } else {
+            response.rect.left_bottom()
+        };
+        popup = popup.at_position(corner);
     }
     let _ = popup.show(add);
 }
@@ -1057,23 +1112,39 @@ impl<'a> InspectorUi<'a> {
         }
         let doc = super::tooltip::property_doc(attrs.and_then(|a| a.tooltip), row.doc);
         let previous_doc = super::field_doc::push(ui, doc.as_deref());
+        let field_text = self.context.field_labels.and_then(|labels| labels(&field_path));
         let shown = attrs
             .and_then(|a| a.display_name)
-            .or_else(|| self.context.field_labels.and_then(|labels| labels(&field_path)))
+            .or(field_text.as_deref())
             .unwrap_or(label);
         // `@Button("Bake")` (ADR-7785): the field is a button that runs the component action
         // named after the field; it has no value to edit.
+        let mirrored = crate::l10n::mirrored();
         if let Some(button) = attrs.and_then(|a| a.button) {
             let path = self.context.child_field(label);
-            ui.label("");
             let enabled = !attrs.is_some_and(|a| a.read_only);
-            let mut response = ui.add_enabled(enabled, egui::Button::new(button));
-            if let Some(tooltip) = attrs.and_then(|a| a.tooltip) {
-                response = response.on_hover_text(tooltip);
-            }
-            if response.clicked() && self.context.suppress == 0 {
-                self.context.action_requests.push(path);
-            }
+            let mut draw_button = |ui: &mut egui::Ui| -> egui::Response {
+                let mut response = ui.add_enabled(enabled, egui::Button::new(button));
+                if let Some(tooltip) = attrs.and_then(|a| a.tooltip) {
+                    if mirrored {
+                        crate::l10n::show_tooltip_text(&response, tooltip);
+                    } else {
+                        response = response.on_hover_text(tooltip);
+                    }
+                }
+                if response.clicked() && self.context.suppress == 0 {
+                    self.context.action_requests.push(path.clone());
+                }
+                response
+            };
+            let response = if mirrored {
+                let response = draw_button(ui);
+                ui.label("");
+                response
+            } else {
+                ui.label("");
+                draw_button(ui)
+            };
             super::field_doc::attach(ui, &response);
             super::field_doc::pop(ui, previous_doc);
             ui.end_row();
@@ -1093,105 +1164,192 @@ impl<'a> InspectorUi<'a> {
         }
         let modified = self.context.is_modified(&field_path);
         let read_only = attrs.is_some_and(|a| a.read_only) || hidden || blocked.is_some();
-        let fill_label = self.context.fill_down_enabled
-            && !read_only
-            && !field_path.contains('.')
-            && self.context.tools.is_some();
+        // A revealed row (inspector::reveal): a placeholder behind it for the highlight.
+        let reveal = self
+            .context
+            .reveal
+            .as_ref()
+            .filter(|reveal| reveal.path == field_path)
+            .cloned();
+        let backdrop = reveal
+            .as_ref()
+            .filter(|reveal| reveal.highlight)
+            .map(|_| ui.painter().add(egui::Shape::Noop));
+        let fill_label =
+            self.context.fill_down_enabled && !read_only && row.is_numeric && self.context.tools.is_some();
         // The header checkbox's pick, handed to the struct drawer after the body is drawn (the
         // body's own rows must not take it).
         let mut picked = None;
-        let label_cell = ui.horizontal(|ui| {
-            // @Toggle: the group's `enabled` as a checkbox in its header (P-121).
-            if let Some(on) = row.toggle {
-                let mut on_now = on;
-                let spoken = format!("Enable {shown}");
-                let response = crate::agent_parity::action_bare_checkbox(
-                    ui,
-                    &crate::agent_parity::INSPECTOR_TOGGLE_GROUP,
-                    &mut on_now,
-                    &spoken,
+        let scrub_id = ui.id().with(("rtl_label_scrub", &field_path));
+        let draw_label = |this: &mut Self, ui: &mut egui::Ui, picked: &mut Option<bool>| -> egui::Response {
+            let label_cell = crate::l10n::horizontal(ui, |ui| {
+                // @Toggle: the group's `enabled` as a checkbox in its header (P-121).
+                if let Some(on) = row.toggle {
+                    let mut on_now = on;
+                    let spoken = format!("Enable {shown}");
+                    let response = crate::agent_parity::action_bare_checkbox(
+                        ui,
+                        &crate::agent_parity::INSPECTOR_TOGGLE_GROUP,
+                        &mut on_now,
+                        &spoken,
+                    );
+                    if response.changed() && !read_only {
+                        *picked = Some(on_now);
+                    }
+                }
+                // A frameless button rather than a label: egui keeps labels out of the Tab order, and
+                // the field shortcuts (Ctrl+C / Ctrl+V) need the label to take keyboard focus.
+                let response = ui.add(
+                    egui::Button::new(text)
+                        .frame(false)
+                        .sense(egui::Sense::click_and_drag()),
                 );
-                if response.changed() && !read_only {
-                    picked = Some(on_now);
+                // A drag over the label scrubs a number field like a drag over its body (ADR-7785);
+                // Shift on a fill-down label, or a fill-down drag already running, is not a scrub.
+                this.context.label_scrub = None;
+                let fill_drag = this.context.fill_down_enabled
+                    && egui::DragAndDrop::payload::<(u64, String, String)>(ui.ctx()).is_some();
+                if response.dragged() && !(fill_label && ui.input(|i| i.modifiers.shift)) && !fill_drag {
+                    let delta = response.drag_delta();
+                    let points = f64::from(delta.x - delta.y);
+                    if points != 0.0 && !read_only {
+                        let scrub = (points, ui.input(|i| i.modifiers));
+                        if mirrored {
+                            ui.ctx().data_mut(|d| d.insert_temp(scrub_id, scrub));
+                            ui.ctx().request_repaint();
+                        } else {
+                            this.context.label_scrub = Some(scrub);
+                        }
+                    }
+                    ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                // `@EditorStatus` on the field: a short experimental or deprecated tag beside the label.
+                if let Some(status) = attrs.and_then(|a| a.editor_status) {
+                    super::status::status_tag(ui, status, shown);
+                }
+                // A prefab instance's override of this field (or of something inside it) is marked beside
+                // the label, not under the component (ADR-7744).
+                if let Some(exact) = this.context.override_mark(&field_path) {
+                    this.override_marker(ui, &field_path, exact);
+                }
+                // The reset arrow beside a field that differs from its default (P-114).
+                if modified && !read_only {
+                    let reset = crate::agent_parity::action_button_text(
+                        ui,
+                        &crate::agent_parity::INSPECTOR_RESET_FIELD,
+                        egui::RichText::new("\u{21ba}").small(),
+                    );
+                    let spoken = format!("Reset {shown} to default");
+                    if crate::a11y_audit::name(reset, egui::WidgetType::Button, &spoken).clicked() {
+                        this.context
+                            .field_requests
+                            .push(super::clipboard::FieldRequest::Reset(field_path.clone()));
+                    }
+                }
+                response
+            });
+            let response = label_cell.inner;
+            // Shift-drag from a numeric label fills the value down the rows it passes (fill-down).
+            if fill_label && let Some(tools) = &this.context.tools {
+                if ui.input(|i| i.modifiers.shift) {
+                    response.dnd_set_drag_payload((
+                        tools.entity,
+                        this.context.component.clone(),
+                        field_path.clone(),
+                    ));
+                }
+                if let Some(payload) = egui::DragAndDrop::payload::<(u64, String, String)>(ui.ctx())
+                    && payload.0 == tools.entity
+                    && payload.1 == this.context.component
+                {
+                    if response.hovered() {
+                        super::fill_down::note_drag_hover(
+                            ui.ctx(),
+                            tools.entity,
+                            &this.context.component,
+                            &field_path,
+                        );
+                        ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    if super::fill_down::in_active_drag_span(
+                        ui.ctx(),
+                        tools.entity,
+                        &this.context.component,
+                        &field_path,
+                    ) {
+                        let accent = ui.visuals().selection.bg_fill;
+                        let rect = response.rect.expand2(egui::vec2(2.0, 1.0));
+                        ui.painter().rect_filled(rect, 2.0, accent.gamma_multiply(0.24));
+                        let bar = egui::Rect::from_min_max(
+                            rect.left_top(),
+                            egui::pos2(rect.left() + 2.0, rect.bottom()),
+                        );
+                        ui.painter().rect_filled(bar, 1.0, accent);
+                    }
+                }
+                if let Some(payload) = response.dnd_release_payload::<(u64, String, String)>()
+                    && payload.0 == tools.entity
+                    && payload.1 == this.context.component
+                {
+                    this.context
+                        .fill_down_requests
+                        .push((payload.2.clone(), field_path.clone()));
                 }
             }
-            // A frameless button rather than a label: egui keeps labels out of the Tab order, and
-            // the field shortcuts (Ctrl+C / Ctrl+V) need the label to take keyboard focus.
-            let response = ui.add(
-                egui::Button::new(text)
-                    .frame(false)
-                    .sense(egui::Sense::click_and_drag()),
-            );
-            // A drag over the label scrubs a number field like a drag over its body (ADR-7785).
-            self.context.label_scrub = None;
-            let fill_drag = self.context.fill_down_enabled
-                && egui::DragAndDrop::payload::<(u64, String, String)>(ui.ctx()).is_some();
-            if response.dragged() && !(fill_label && ui.input(|i| i.modifiers.shift)) && !fill_drag {
-                let delta = response.drag_delta();
-                let points = f64::from(delta.x - delta.y);
-                if points != 0.0 && !read_only {
-                    self.context.label_scrub = Some((points, ui.input(|i| i.modifiers)));
-                }
-                ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            crate::about::HoveredField::record(&response, &this.context.component, &field_path);
+            // Tooltip: doc, default value, agent path (P-032); built only while shown.
+            if response.hovered() || response.has_focus() {
+                let tip = this.field_tooltip(&field_path, attrs, row.doc, blocked);
+                crate::l10n::show_tooltip_ui(&response, |ui| tip.ui(ui));
             }
-            // `@EditorStatus` on the field: a short experimental or deprecated tag beside the label.
-            if let Some(status) = attrs.and_then(|a| a.editor_status) {
-                super::status::status_tag(ui, status, shown);
-            }
-            // A prefab instance's override of this field (or of something inside it) is marked beside
-            // the label, not under the component (ADR-7744).
-            if let Some(exact) = self.context.override_mark(&field_path) {
-                self.override_marker(ui, &field_path, exact);
-            }
-            // The reset arrow beside a field that differs from its default (P-114).
-            if modified && !read_only {
-                let reset = crate::agent_parity::action_button_text(
-                    ui,
-                    &crate::agent_parity::INSPECTOR_RESET_FIELD,
-                    egui::RichText::new("\u{21ba}").small(),
-                );
-                let spoken = format!("Reset {shown} to default");
-                if crate::a11y_audit::name(reset, egui::WidgetType::Button, &spoken).clicked() {
-                    self.context
-                        .field_requests
-                        .push(super::clipboard::FieldRequest::Reset(field_path.clone()));
-                }
-            }
+            super::field_doc::attach(ui, &response);
+            this.field_menu(&response, &field_path, modified && !read_only, !read_only);
             response
-        });
-        let mut response = label_cell.inner;
-        if fill_label && let Some(tools) = &self.context.tools {
-            if ui.input(|i| i.modifiers.shift) {
-                response.dnd_set_drag_payload((
-                    tools.entity,
-                    self.context.component.clone(),
-                    field_path.clone(),
-                ));
-            }
-            if let Some(payload) = response.dnd_release_payload::<(u64, String, String)>()
-                && payload.0 == tools.entity
-                && payload.1 == self.context.component
-            {
-                self.context
-                    .fill_down_requests
-                    .push((payload.2.clone(), field_path.clone()));
-            }
-        }
-        crate::about::HoveredField::record(&response, &self.context.component, &field_path);
-        // Tooltip: doc, default value, agent path (P-032); built only while shown.
-        if response.hovered() || response.has_focus() {
-            let tip = self.field_tooltip(&field_path, attrs, row.doc, blocked);
-            response = response.on_hover_ui(|ui| tip.ui(ui));
-        }
-        super::field_doc::attach(ui, &response);
-        self.field_menu(&response, &field_path, modified && !read_only, !read_only);
-        let changed = if read_only {
-            ui.add_enabled_ui(false, |ui| self.suppressed(|this| draw(this, ui)));
-            false
-        } else {
-            draw(self, ui)
         };
-        self.context.label_scrub = None;
+        let draw_value = |this: &mut Self, ui: &mut egui::Ui| -> bool {
+            if read_only {
+                ui.add_enabled_ui(false, |ui| this.suppressed(|this| draw(this, ui)));
+                false
+            } else {
+                draw(this, ui)
+            }
+        };
+        let (changed, label) = if mirrored {
+            self.context.label_scrub = ui
+                .ctx()
+                .data_mut(|d| d.remove_temp::<(f64, egui::Modifiers)>(scrub_id));
+            let changed = draw_value(self, ui);
+            self.context.label_scrub = None;
+            let label = draw_label(self, ui, &mut picked);
+            (changed, label)
+        } else {
+            let label = draw_label(self, ui, &mut picked);
+            let changed = draw_value(self, ui);
+            self.context.label_scrub = None;
+            (changed, label)
+        };
+        if let Some(reveal) = reveal {
+            self.context.revealed = true;
+            if reveal.scroll {
+                label.scroll_to_me(Some(egui::Align::Center));
+            }
+            if let Some(backdrop) = backdrop {
+                let rect = egui::Rect::from_min_max(
+                    label.rect.min,
+                    egui::pos2(ui.max_rect().right().max(label.rect.max.x), label.rect.max.y),
+                )
+                .expand(ui.spacing().item_spacing.y * 0.5);
+                let tokens = crate::theme::ui_tokens(ui.ctx());
+                ui.painter().set(
+                    backdrop,
+                    egui::Shape::rect_filled(
+                        rect,
+                        ui.visuals().widgets.noninteractive.corner_radius,
+                        tokens.accents.select.gamma_multiply(0.3),
+                    ),
+                );
+            }
+        }
         ui.end_row();
         if picked.is_some() {
             self.context.toggle_pick = picked;
@@ -1428,14 +1586,29 @@ impl<'a> InspectorUi<'a> {
                     }
                     let sub = id.with(("category", name));
                     let header = egui::CollapsingHeader::new(name).id_salt(sub).default_open(true);
+                    // The stored state (inspector::sections) when the panel lent it.
+                    let stored = self
+                        .context
+                        .categories
+                        .as_ref()
+                        .map(|states| states.get(name).copied().unwrap_or(true));
                     let header = if self.context.filtering() {
                         header.open(Some(true))
+                    } else if let Some(open) = stored {
+                        header.open(Some(open))
                     } else {
                         header
                     };
-                    header.show(ui, |ui| {
+                    let shown = header.show(ui, |ui| {
                         changed |= self.struct_group(value, &parts, &indices, ui, sub, Some(name));
                     });
+                    if let Some(open) = stored
+                        && !self.context.filtering()
+                        && shown.header_response.clicked()
+                        && self.context.suppress == 0
+                    {
+                        self.context.category_toggles.push((name.to_owned(), !open));
+                    }
                 }
             }
         }
@@ -1542,10 +1715,12 @@ impl<'a> InspectorUi<'a> {
                 .map_or(&fallback.attrs, |f| &f.attrs);
             let condition = ConditionState::of(attrs, value.as_partial_reflect());
             let toggle = value.field_at(i).and_then(|field| toggle_state(attrs, field));
+            let is_numeric = value.field_at(i).is_some_and(super::fill_down::is_scalar_numeric);
             let row = RowInfo {
                 doc: field_info.docs(),
                 condition,
                 toggle,
+                is_numeric,
             };
             let enabled_path = toggle.map(|_| format!("{}.enabled", self.context.child_field(name)));
             if let Some(path) = &enabled_path {
@@ -1667,12 +1842,16 @@ impl<'a> InspectorUi<'a> {
                 let field_options = struct_field_options(options, i, fallback);
                 let Some(field) = value.field_mut(i) else { continue };
                 let index = i.to_string();
-                if label {
+                let mirrored = crate::l10n::mirrored();
+                if label && !mirrored {
                     ui.label(&index);
                 }
                 changed |= self.with_segment(Segment::Field(&index), |this| {
                     this.ui_for_reflect_with_options(field, ui, id.with(i), field_options)
                 });
+                if label && mirrored {
+                    ui.label(&index);
+                }
                 if label {
                     ui.end_row();
                 }

@@ -55,6 +55,11 @@ pub struct TerrainDrawStats {
     /// Mouth-band draws per band camera (main, texture views) and pass slot
     /// (`BAND_SLOT_*`), since the draw was made (ADR-8824).
     band_draws: [[AtomicU64; BAND_SLOTS]; super::BAND_CAMERAS],
+    /// Underside draws (camera passes that drew [`TerrainSharedDraw::set_underside`]'s cells),
+    /// since the draw was made.
+    underside_draws: AtomicU64,
+    /// Nodes in the last frame's underside draw list.
+    underside_nodes: AtomicU32,
 }
 
 /// Band draw counter slots: colour, depth, velocity, receiver, the four full cascade draws,
@@ -140,6 +145,20 @@ impl TerrainDrawStats {
     #[must_use]
     pub fn hole_tests(&self) -> u32 {
         self.hole_tests.load(Ordering::Relaxed)
+    }
+
+    /// Camera passes (depth prepass, color, velocity) that drew the terrain's underside
+    /// ([`TerrainSharedDraw::set_underside`]), since the draw was made. 0 while no underside is
+    /// set: the passes then draw nothing more than before.
+    #[must_use]
+    pub fn underside_draws(&self) -> u64 {
+        self.underside_draws.load(Ordering::Relaxed)
+    }
+
+    /// Nodes the last frame put in the underside's draw list (0 without an underside).
+    #[must_use]
+    pub fn underside_nodes(&self) -> u32 {
+        self.underside_nodes.load(Ordering::Relaxed)
     }
 
     /// Nodes the last frame's camera passes (depth, colour, velocity) draw after culling.
@@ -379,6 +398,8 @@ pub struct TerrainSharedDraw {
     gi_albedo_map: Option<(wgpu::TextureView, u64)>,
     /// The local origin in the terrain's space, from the last prepared frame (spec 78 § 12.2).
     origin_offset: [f32; 3],
+    /// Storage-backed far-band contact blobs handed in before `prepare` (ADR-14739).
+    far_occluders: regia_render::FarOccluderBand,
     /// `TerrainFrame::debug_view` for the shared colour pass ([`Self::set_debug_view`],
     /// [`Self::debug_view_handle`]), read at every prepare.
     debug_view: crate::TerrainDebugViewHandle,
@@ -689,6 +710,7 @@ impl TerrainSharedDraw {
             gi_albedo: [0.5; 3],
             gi_albedo_map: None,
             origin_offset: [0.0; 3],
+            far_occluders: regia_render::FarOccluderBand::default(),
             bounce_strength: 1.0,
             debug_view: crate::TerrainDebugViewHandle::default(),
             screen_space_reflections: false,
@@ -1049,6 +1071,30 @@ impl TerrainSharedDraw {
     #[must_use]
     pub fn holes(&self) -> Option<&crate::HolesMask> {
         self.gpu.holes()
+    }
+
+    /// Draws the terrain's underside over the cells `mask` covers, so a camera below the
+    /// heightfield (inside a cave whose roof is raised terrain, or looking up through a hole)
+    /// sees the ground's underside instead of the sky. The depth prepass, color and velocity
+    /// passes draw those cells a second time with front faces culled and the normal reversed,
+    /// in the ground's material; the holes of [`Self::set_holes`] stay open. No sun, sky or
+    /// sky-body light reaches the underside: the frame's local lights, its extra directional
+    /// lights and the irradiance probes light it.
+    /// It casts no shadow of its own (the top surface already casts the terrain's) and takes no
+    /// decals. `None`, or an empty mask, turns it off: no pipeline
+    /// is built and no pass draws more than before ([`TerrainDrawStats::underside_draws`]).
+    /// Call it after the heights it roofs are in place; the mask is kept across height edits.
+    /// Also reachable through the holes handle ([`crate::TerrainHoles::request_underside`],
+    /// `terrain.set_underside`).
+    pub fn set_underside(&mut self, mask: Option<&crate::HolesMask>) {
+        self.gpu.set_underside(mask);
+        self.holes_handle.underside_applied(self.gpu.underside());
+    }
+
+    /// The underside mask in use ([`Self::set_underside`]).
+    #[must_use]
+    pub fn underside(&self) -> Option<&crate::HolesMask> {
+        self.gpu.underside()
     }
 
     /// Draws the open named holes a mesh layer fills from their ground-lattice cut
@@ -2145,6 +2191,14 @@ impl SharedPassDraw for TerrainSharedDraw {
         self.gpu.warm_seen_formats();
     }
 
+    fn set_mesh_occluder_far_band(&mut self, far_band: Option<&regia_render::FarOccluderBand>) {
+        // Copies into the held band so a steady frame reuses its allocation.
+        match far_band {
+            Some(band) => self.far_occluders.blobs.clone_from(&band.blobs),
+            None => self.far_occluders.blobs.clear(),
+        }
+    }
+
     fn prepare(&mut self, info: &SharedFrameInfo, upload: &mut SharedUpload<'_>) {
         let _span = tracing::info_span!("terrain_prepare").entered();
         let started = std::time::Instant::now();
@@ -2179,6 +2233,9 @@ impl SharedPassDraw for TerrainSharedDraw {
         if let Some(bands) = self.holes_handle.take_bands_request() {
             self.set_mouth_bands(bands);
         }
+        if let Some(mask) = self.holes_handle.take_underside_request() {
+            self.set_underside(mask.as_ref());
+        }
         self.apply_height_patches();
         self.gpu.ensure_shared(info.color_format);
         // `terrain.set_vt` (agent protocol): a virtual-texture change requested on the handle.
@@ -2205,7 +2262,7 @@ impl SharedPassDraw for TerrainSharedDraw {
         // exposes the whole frame); on an LDR frame the terrain shader tonemaps itself and
         // `TerrainFrame::ambient` is pre-exposed, exactly like the sun term's
         // `illuminance · REFERENCE_EXPOSURE`. Without this the airless ambient of an LDR frame
-        // came out ~10⁴× too strong against the sun (DO27 pin 1132).
+        // came out ~10⁴× too strong against the sun (a partner game pin 1132).
         // The layers' own mean first: the atmosphere's ground light is a sky-model guess, and
         // where it disagreed with the terrain's material (Mars's implied ground vs a 0.18
         // test ground) a mesh on the terrain took a different bounce than the terrain beside it.
@@ -2365,6 +2422,8 @@ impl SharedPassDraw for TerrainSharedDraw {
         let lists: [&[u32]; 10] = std::array::from_fn(|i| self.lists[i].as_slice());
         let eyes: [Option<[f32; 2]>; 4] = std::array::from_fn(|i| self.shadows[i].eye());
         self.gpu.set_detail_eye(Some([info.eye[0], info.eye[2]]));
+        self.gpu
+            .set_mesh_occluder_far_band(&self.far_occluders, info.origin_offset);
         {
             let _upload = tracing::info_span!("terrain_upload").entered();
             self.gpu
@@ -2412,6 +2471,9 @@ impl SharedPassDraw for TerrainSharedDraw {
             .hole_tests
             .store(self.gpu.last_hole_tests(), Ordering::Relaxed);
         self.stats
+            .underside_nodes
+            .store(self.gpu.underside_nodes(), Ordering::Relaxed);
+        self.stats
             .camera_nodes
             .store(self.camera_list.len() as u32, Ordering::Relaxed);
         self.stats
@@ -2444,6 +2506,10 @@ impl SharedPassDraw for TerrainSharedDraw {
             SharedPass::Depth | SharedPass::Color | SharedPass::Velocity | SharedPass::Receiver => 4,
         };
         self.gpu.draw_shared(pass, kind, &self.draw_list, list);
+        // The underside of the cells `set_underside` names, in the camera passes only.
+        if self.gpu.draw_underside(pass, kind, &self.draw_list) {
+            self.stats.underside_draws.fetch_add(1, Ordering::Relaxed);
+        }
         // The mouth bands, placed on this pass's selection by this camera (ADR-8569, ADR-8824).
         if self.gpu.draw_mouth_bands(pass, kind) {
             self.stats.count_band(self.gpu.band_camera(), band_slot(kind));

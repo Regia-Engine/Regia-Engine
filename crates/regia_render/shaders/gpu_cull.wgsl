@@ -107,7 +107,7 @@ fn hiz_occluded(center: vec3<f32>, radius: f32) -> bool {
     // possibly its centre) project from behind the eye, the sign of the projected
     // depth flips, and the test culled it. That dropped a cockpit roof from the colour
     // pass while the depth prepass still wrote it, leaving clear-colour black (the
-    // black cockpit interiors in the DO27 frames). Such objects are always drawn.
+    // black cockpit interiors in the partner game frames). Such objects are always drawn.
     if (clip.w - radius <= 0.0 || clip.w - reach <= 0.0) {
         return false;
     }

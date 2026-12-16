@@ -5,7 +5,7 @@
 //!
 //! The crowd is spread so a unit has about 11 enemies (22 units) within 80 m (the field grows with the count). Every unit
 //! knows every live enemy, the shape of the gap this closes (900 units on two teams: 405,000 scores per tick).
-//! Two score closures: `cheap` (nearest) and `do27` (slot rows: health, a kind weight table, threat, focus on
+//! Two score closures: `cheap` (nearest) and `partner` (slot rows: health, a kind weight table, threat, focus on
 //! the current target and a distance falloff; no strings, no allocation). Columns per count and closure:
 //! - `exh`: the `Exhaustive` pick over prebuilt known lists (the lists come from `TeamRosters`, built once per
 //!   tick and not timed, as a game already has them);
@@ -77,7 +77,7 @@ fn step(rows: &mut [Row], side: f32) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Cheap,
-    Do27,
+    Partner,
 }
 
 struct Host<'a> {
@@ -94,7 +94,7 @@ impl TargetHost for Host<'_> {
         let d2 = dx * dx + dz * dz;
         match self.shape {
             Shape::Cheap => -d2,
-            Shape::Do27 => {
+            Shape::Partner => {
                 let focus = if self.targets[unit] == Some(candidate) {
                     1.25
                 } else {
@@ -211,7 +211,7 @@ fn main() {
         load.split_whitespace().take(3).collect::<Vec<_>>().join(",")
     );
     for n in [300usize, 600, 900, 1500] {
-        for (shape, name) in [(Shape::Cheap, "cheap"), (Shape::Do27, "do27")] {
+        for (shape, name) in [(Shape::Cheap, "cheap"), (Shape::Partner, "partner")] {
             let exh = run(n, ticks, AiRules::default(), shape);
             let ring = run(
                 n,

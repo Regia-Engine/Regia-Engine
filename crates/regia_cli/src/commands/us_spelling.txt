@@ -1,0 +1,241 @@
+# UK spelling -> US spelling, one pair per line, for `regia loc lint-text --spelling us`.
+#
+# Base forms only where a suffix rule covers the rest: the checker also matches a listed word plus
+# -s, -es, -ed, -d, -ing, -er, -ers, -al, -ful, -less, -ly, -able, -ably (dropping a final e where
+# both spellings end in one). Doubled-l and -re forms whose inflections change shape are listed.
+# Words that are correct US English in some sense (dialogue, practise/practice, judgement,
+# programme/program, storey, disc, axe, amongst) are left out on purpose. A `!word` line marks a
+# correct US word that a suffix rule would otherwise flag.
+
+!analyses
+!paralyses
+
+# -our -> -or
+ardour ardor
+armour armor
+armoury armory
+behaviour behavior
+candour candor
+clamour clamor
+colour color
+endeavour endeavor
+favour favor
+favourite favorite
+fervour fervor
+flavour flavor
+harbour harbor
+honour honor
+humour humor
+labour labor
+neighbour neighbor
+neighbourhood neighborhood
+odour odor
+parlour parlor
+rancour rancor
+rigour rigor
+rumour rumor
+saviour savior
+splendour splendor
+tumour tumor
+valour valor
+vapour vapor
+vigour vigor
+
+# -ise -> -ize
+apologise apologize
+authorise authorize
+capitalise capitalize
+categorise categorize
+centralise centralize
+characterise characterize
+criticise criticize
+customise customize
+emphasise emphasize
+energise energize
+equalise equalize
+finalise finalize
+harmonise harmonize
+idealise idealize
+initialise initialize
+italicise italicize
+jeopardise jeopardize
+legalise legalize
+localise localize
+materialise materialize
+maximise maximize
+memorise memorize
+minimise minimize
+mobilise mobilize
+modernise modernize
+monopolise monopolize
+neutralise neutralize
+normalise normalize
+optimise optimize
+organise organize
+penalise penalize
+personalise personalize
+prioritise prioritize
+publicise publicize
+randomise randomize
+rationalise rationalize
+realise realize
+recognise recognize
+revolutionise revolutionize
+scrutinise scrutinize
+serialise serialize
+socialise socialize
+specialise specialize
+stabilise stabilize
+standardise standardize
+summarise summarize
+symbolise symbolize
+sympathise sympathize
+synchronise synchronize
+theorise theorize
+utilise utilize
+vandalise vandalize
+vaporise vaporize
+visualise visualize
+weaponise weaponize
+
+# -isation -> -ization
+authorisation authorization
+capitalisation capitalization
+categorisation categorization
+centralisation centralization
+characterisation characterization
+civilisation civilization
+colonisation colonization
+customisation customization
+equalisation equalization
+finalisation finalization
+globalisation globalization
+initialisation initialization
+localisation localization
+maximisation maximization
+minimisation minimization
+mobilisation mobilization
+modernisation modernization
+neutralisation neutralization
+normalisation normalization
+optimisation optimization
+organisation organization
+personalisation personalization
+prioritisation prioritization
+randomisation randomization
+realisation realization
+serialisation serialization
+specialisation specialization
+stabilisation stabilization
+synchronisation synchronization
+utilisation utilization
+visualisation visualization
+
+# -yse -> -yze
+analyse analyze
+catalyse catalyze
+paralyse paralyze
+
+# -re -> -er
+calibre caliber
+centre center
+centred centered
+centimetre centimeter
+fibre fiber
+kilometre kilometer
+litre liter
+lustre luster
+meagre meager
+metre meter
+millimetre millimeter
+sabre saber
+sceptre scepter
+sombre somber
+spectre specter
+theatre theater
+
+# -ence -> -ense
+defence defense
+licence license
+offence offense
+pretence pretense
+
+# -ogue -> -og
+analogue analog
+catalogue catalog
+
+# doubled l
+cancelled canceled
+cancelling canceling
+channelled channeled
+channelling channeling
+counsellor counselor
+dialled dialed
+dialling dialing
+distil distill
+enrol enroll
+enrolment enrollment
+equalled equaled
+equalling equaling
+fuelled fueled
+fuelling fueling
+fulfil fulfill
+fulfilment fulfillment
+instalment installment
+instil instill
+jewellery jewelry
+labelled labeled
+labelling labeling
+levelled leveled
+levelling leveling
+marvellous marvelous
+modelled modeled
+modelling modeling
+panelled paneled
+panelling paneling
+pedalled pedaled
+quarrelled quarreled
+rivalled rivaled
+shovelled shoveled
+signalled signaled
+signalling signaling
+skilful skillful
+swivelled swiveled
+totalled totaled
+totalling totaling
+travelled traveled
+traveller traveler
+travelling traveling
+tunnelled tunneled
+tunnelling tunneling
+wilful willful
+woollen woolen
+
+# single words
+aeroplane airplane
+ageing aging
+aluminium aluminum
+anaesthetic anesthetic
+artefact artifact
+cheque check
+cosy cozy
+draught draft
+encyclopaedia encyclopedia
+grey gray
+kerb curb
+learnt learned
+manoeuvre maneuver
+manoeuvred maneuvered
+manoeuvring maneuvering
+maths math
+mould mold
+paediatric pediatric
+plough plow
+pyjamas pajamas
+sceptical skeptical
+smoulder smolder
+speciality specialty
+sulphur sulfur
+tyre tire
+whilst while
+yoghurt yogurt

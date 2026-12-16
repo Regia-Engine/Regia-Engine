@@ -55,7 +55,7 @@ assume: a `Transport` that moves byte packets per connection on four channels (`
 and the fixed tick driver. Decision (ADR-1585): this spec adds no dependency. UDP uses `std::net`; any crypto or QUIC crate the
 extraction needs gets its own `docs/03` row and ADR in the extraction lane, not here. Encryption is ADR-1901.
 
-Not in scope: peer-to-peer and lockstep topologies (DO27's own model stays DO27's), host migration, a client that is
+Not in scope: peer-to-peer and lockstep topologies (a partner game's own model stays a partner game's), host migration, a client that is
 authoritative for gameplay state (only the narrow movement tolerance in spec 73 § 6.8), cross-process call return values (use a
 request message and a reply message), scripting-language bindings.
 

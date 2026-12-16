@@ -16,7 +16,7 @@ pub use indicators::{outliner_indicator, paint};
 pub use ui::{show_window, toggle_window};
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
 
 use regia_core::id::Guid;
@@ -266,6 +266,9 @@ enum Role {
 struct Session {
     role: Role,
     transport: Option<Transport>,
+    /// TCP listener reserved with the presence port when the host asked for port 0.
+    /// A caller-chosen port binds TCP later, so a taken port still ends the session.
+    edit_listener: Option<TcpListener>,
     clock: Instant,
     last_tick: Option<Duration>,
     last_frame: Option<u64>,
@@ -281,6 +284,7 @@ impl Default for Session {
         Self {
             role: Role::Off,
             transport: None,
+            edit_listener: None,
             clock: Instant::now(),
             last_tick: None,
             last_frame: None,
@@ -295,7 +299,12 @@ impl Default for Session {
 
 impl Session {
     fn host(transport: Transport, name: String) -> Self {
+        Self::host_with_listener(transport, name, None)
+    }
+
+    fn host_with_listener(transport: Transport, name: String, edit_listener: Option<TcpListener>) -> Self {
         Self {
+            edit_listener,
             role: Role::Host(Host {
                 epoch: Guid::new_random(),
                 own: Participant {
@@ -382,6 +391,7 @@ impl Session {
     fn close(&mut self, reason: Option<&str>) {
         self.role = Role::Off;
         self.transport = None;
+        self.edit_listener = None;
         self.error = reason.map(str::to_owned);
     }
 

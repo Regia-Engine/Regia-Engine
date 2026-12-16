@@ -647,6 +647,10 @@ something to change mid-match.
 | `vehicle_tuning_no_target` | No `DetHoverHull` matches (several and none steps this file: pass `entity`). |
 | `not_finite`, `negative`, `zero_rate`, `out_of_range`, `inverted_range`, `bad_flight`, `bad_name` | The hull refused the value (`data.field` names it). |
 
+`physics.vehicles`, `physics.vehicle_telemetry` and `physics.hovercraft` include `backend`:
+`"rapier"` on the default build, `"phys_v2"` when the crate is built with that feature. The value
+is the backend that steps the world (ADR-15624). The example objects above omit it.
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 

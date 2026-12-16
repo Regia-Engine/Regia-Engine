@@ -24,13 +24,18 @@
 //! - [`presets`]: named presets of extension settings, per user or per project (ADR-13147).
 //! - [`validators`]: asset validators extensions register, each with a Project Settings switch
 //!   (ADR-13370).
+//! - [`browser`]: Content Browser list columns, tile badges, drop handlers and source roots
+//!   (ADR-14939).
+//! - [`document_hooks`]: flush before save, unsaved state and per-level state (ADR-14939).
 //!
 //! In-process extension code is trusted native code with the editor's full privileges. Nothing
 //! here is a sandbox (spec § 2.7).
 
 pub mod actions;
+pub mod browser;
 pub mod code_signature;
 pub mod context;
+pub mod document_hooks;
 pub mod events;
 pub mod hooks;
 pub mod host;

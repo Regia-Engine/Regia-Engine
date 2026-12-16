@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mod.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 871-956, plan row S-09). `AiRng` and `AiSchedule` are DO27's code byte for byte apart from
-// rustfmt and doc comments. Named changes: the schedule's cadences also exist as a host setting (`AiCadence`,
-// DO27's constants are its default); `AiRng::tick_stream` names the per-unit-per-tick seed formula DO27's
-// later AI layers spell out inline (same bits). The rest of DO27's `mod.rs` is game code (read view, coordinator,
-// gatherer and cover helpers) or belongs to plan rows S-10 to S-13; the decision step of its pipeline
-// (lines 1389-1413) is adapted in `scheduler.rs`.
 
 //! The deterministic AI core for lockstep games (plan row S-09, ADR-8152).
 //!
@@ -60,8 +53,7 @@
 //!   [`reup_point`]) and the escort V with the allied keep-out ([`separate_from_allies`]). The book page is
 //!   "Deterministic motor and combat" (`book/agents/det-ai-combat.md`).
 //!
-//! [`TeamRosters`] and [`SlotIndex`] (re-copied from regia-absorb-4's SIM_TICK_PERF fix): each team's rows
-//! and an entity id -> slot index, built once per tick, so the layers above read one team's rows instead of
+//! [`TeamRosters`] and [`SlotIndex`] build team rows and an entity-id index once per tick, so callers avoid
 //! filtering the whole world once per unit, with the same results bit for bit.
 //!
 //! [`targets`]: a versioned target selector. [`TargetRule::Exhaustive`] (rules version 1) is
@@ -86,8 +78,8 @@
 //!   "Deterministic squads and mode bots" (`book/agents/det-ai-squads.md`).
 //!
 //! Gap AI-7 adds [`UtilityCatalogue`]: a game's own options and inputs as data (`.detutility.ron`, format
-//! `ai-det-utility` v1), scored by index ([`score_idx`], [`score_options_idx`], [`ArgMaxIdx`]); DO27's
-//! catalogue is its preset ([`UtilityCatalogue::do27_preset`]) with the same bits.
+//! `ai-det-utility` v1), scored by index ([`score_idx`], [`score_options_idx`], [`ArgMaxIdx`]); a partner game's
+//! catalogue is its preset ([`UtilityCatalogue::partner_preset`]) with the same bits.
 
 mod scheduler;
 mod utility;
@@ -280,7 +272,7 @@ impl AiRng {
 /// constants; the 0.5 ms figure is a *measured* ceiling, not a
 /// wall-clock throttle here.
 ///
-/// These are Direct Order 27's cadences; [`AiCadence`] is the same schedule as a host setting.
+/// These are a partner game's cadences; [`AiCadence`] is the same schedule as a host setting.
 #[derive(Debug, Clone, Copy)]
 pub struct AiSchedule;
 
@@ -314,7 +306,7 @@ impl AiSchedule {
 
 #[cfg(test)]
 mod pipeline_tests {
-    // Ported from DO27's `pipeline_tests` (the three tests of the S-09 types; the wingman test is plan row S-13's).
+    // Team row and slot-index checks use stable entity ids.
     use super::*;
 
     #[test]

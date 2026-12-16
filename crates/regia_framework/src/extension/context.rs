@@ -330,7 +330,7 @@ impl<'a> ExtensionContext<'a> {
     /// `capability_not_granted`; `registration_conflict`; `not_supported` for any other kind.
     pub fn claim(&mut self, kind: RegistrationKind, name: &str) -> Result<(), ExtensionError> {
         let capability = match kind {
-            RegistrationKind::Importer => "asset_importer",
+            RegistrationKind::Importer | RegistrationKind::BrowserDropHandler => "asset_importer",
             RegistrationKind::EditorPanel
             | RegistrationKind::Inspector
             | RegistrationKind::EditorAction
@@ -343,7 +343,11 @@ impl<'a> ExtensionContext<'a> {
             | RegistrationKind::EditorEventHandler
             | RegistrationKind::EditorStartup
             | RegistrationKind::LocGatherSource
-            | RegistrationKind::AssetValidator => "editor_panel",
+            | RegistrationKind::AssetValidator
+            | RegistrationKind::BrowserColumn
+            | RegistrationKind::BrowserBadge
+            | RegistrationKind::BrowserSourceRoot
+            | RegistrationKind::DocumentHook => "editor_panel",
             other => {
                 return Err(ExtensionError::NotSupported(format!(
                     "`{}` registrations go through their own call",

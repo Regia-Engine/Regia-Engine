@@ -19,10 +19,12 @@ a signed-distance field. The cook meshes it and clips it to the ground. That is 
 
 `docs/specs/122-voxel-core.md` is a different feature: an integer voxel core,
 `regia_voxel_core`, with a fixed-point field, an operation log that replays bit for bit,
-integer queries, a `.voxfield` file, and a plug-in on `regia_world_geom`. That crate is not in
-this tree. There is no runtime voxel edit, no operation-log replay, and no `.voxfield` load.
-The catalog status for voxel terrain stays partial until that crate exists and this page
-describes it. Do not treat the sections below as that core.
+integer queries, a `.voxfield` file, and a plug-in on `regia_world_geom`. The crate is in this
+tree with its first part: the field, the fixed-point carve, fill and paint ops, the operation
+log and its replay, and the field hashes. The rest of spec 122 is not in this tree: there are
+no integer queries, no `.voxfield` load, no world-geometry plug-in, and no runtime voxel edit
+on a map. The catalog status for voxel terrain stays partial until those exist and this page
+describes them. Do not treat the sections below as that core.
 
 What you can do today:
 
@@ -203,4 +205,4 @@ mean point).
 
 A `.voxfield` path in `sdf` is not a file the cook opens for a canonical Volume layer (ADR-13978). The string is the host key above. A render-only Volume layer already passes `sdf` to `read_file`; a missing path is `input_missing`. The reader
 that would decode a registered `voxel-field` file into a `VolumeSource` is specified and parked in
-`docs/design/voxfield-volume-source.md`. That park is the reader only. It is not the O-VOXEL park. V-01 through V-08 still wait on the voxel-core sign-off. Until then, pass the field yourself.
+`docs/design/voxfield-volume-source.md`. That park is the reader only. It is not the O-VOXEL park. The voxel-core sign-off is recorded and V-01 is built; V-02 (the `.voxfield` format) and the later parts are not. Until they are, pass the field yourself.

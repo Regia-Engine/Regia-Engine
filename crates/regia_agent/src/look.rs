@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(look.exposure_bias_ev, 0.5);
         assert_eq!(look.meter.expect("meter").center_weight, 0.4);
 
-        // Local exposure (DO27's `local_exposure_shadows 0.75`): off until set, the rest neutral.
+        // Local exposure (a partner game's `local_exposure_shadows 0.75`): off until set, the rest neutral.
         set_look(
             &mut world,
             &json!({ "look": { "local_exposure": { "shadow_contrast": 0.75 } } }),
@@ -287,10 +287,12 @@ fn texture_memory_json(report: &regia_render::TextureMemoryReport, top: usize) -
 
 /// `render.mesh_occluders`: the large-mesh occlusion proxies the runtime renderer shades with
 /// (`OcclusionProxy` entities, `FrameRenderer::set_mesh_occluders`): `{ in_use, bands: { near,
-/// far, dropped, near_max, far_max }, occluders: [{ center, axes, half_extents, albedo,
-/// ground_y, far_band }] }`. `in_use` is how many the last frame shaded at full quality (0 on
-/// frames not lit by the planet atmosphere's IBL); `bands` splits the last frame's proxies into
-/// full quality, far-band contact blobs and dropped (ADR-7970).
+/// far, dropped, near_max, far_max }, far_backend, far_budget, occluders: [{ center, axes,
+/// half_extents, albedo, ground_y, far_band }] }`. `in_use` is how many the last frame shaded at
+/// full quality (0 on frames not lit by the planet atmosphere's IBL); `bands` splits the last
+/// frame's proxies into full quality, far-band contact blobs and dropped (ADR-7970, ADR-14739),
+/// with `far_max` reporting the active backend's effective capacity and `far_backend` naming
+/// `"storage"` or `"uniform"`.
 pub(crate) fn render_mesh_occluders(world: &mut World) -> Result<Value, RpcError> {
     let renderer = world
         .get_resource::<regia_render::RuntimeRenderer>()
@@ -317,6 +319,7 @@ pub(crate) fn render_mesh_occluders(world: &mut World) -> Result<Value, RpcError
         })
         .collect();
     let bands = renderer.0.mesh_occluder_bands();
+    let far_diag = renderer.0.mesh_occluder_far_diagnostics();
     Ok(json!({
         "in_use": renderer.0.mesh_occluders_in_use(),
         "bands": {
@@ -324,8 +327,10 @@ pub(crate) fn render_mesh_occluders(world: &mut World) -> Result<Value, RpcError
             "far": bands.far,
             "dropped": bands.dropped,
             "near_max": regia_render::MAX_MESH_OCCLUDERS,
-            "far_max": regia_render::MAX_FAR_MESH_OCCLUDERS,
+            "far_max": far_diag.capacity,
         },
+        "far_backend": far_diag.backend.name(),
+        "far_budget": far_diag.host_budget,
         "occluders": occluders,
     }))
 }
@@ -515,5 +520,7 @@ mod problem_tests {
                 "far_max": regia_render::MAX_FAR_MESH_OCCLUDERS,
             })
         );
+        assert_eq!(v["far_backend"], json!("uniform"));
+        assert_eq!(v["far_budget"], json!(regia_render::DEFAULT_FAR_OCCLUDER_BUDGET));
     }
 }

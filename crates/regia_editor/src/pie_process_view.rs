@@ -861,20 +861,34 @@ pub fn sync(world: &mut World) {
 /// The [`PadInbox`] changes, then the OS pads' changes since the last pass (none when the tabs do
 /// not read them). Opens the reader on first use.
 fn read_os_pads(world: &mut World) -> Vec<regia_input::PadEvent> {
+    let _span = tracing::trace_span!(target: "regia_editor", "pie_read_os_pads").entered();
     let mut events = world
         .get_resource_mut::<PadInbox>()
         .map(|mut inbox| std::mem::take(&mut inbox.events))
         .unwrap_or_default();
-    #[cfg(not(target_os = "android"))]
-    if world.get_resource::<GameViews>().is_some_and(|v| v.read_os_pads) {
-        if !world.contains_non_send::<regia_input::PadReader>() {
-            world.insert_non_send(regia_input::PadReader::new());
-        }
-        if let Some(mut reader) = world.get_non_send_mut::<regia_input::PadReader>() {
-            events.extend(reader.read());
-        }
-    }
+    events.extend(os_pad_events(world));
     events
+}
+
+/// The OS pad reader's events since the last pass, or none when the tabs do not read them.
+#[cfg(not(target_os = "android"))]
+fn os_pad_events(world: &mut World) -> Vec<regia_input::PadEvent> {
+    if !world.get_resource::<GameViews>().is_some_and(|v| v.read_os_pads) {
+        return Vec::new();
+    }
+    if !world.contains_non_send::<regia_input::PadReader>() {
+        world.insert_non_send(regia_input::PadReader::new());
+    }
+    world
+        .get_non_send_mut::<regia_input::PadReader>()
+        .map(|mut reader| reader.read())
+        .unwrap_or_default()
+}
+
+/// Android has no OS pad reader: pads arrive as activity input events.
+#[cfg(target_os = "android")]
+fn os_pad_events(_world: &mut World) -> Vec<regia_input::PadEvent> {
+    Vec::new()
 }
 
 /// One pass of the pad and sound rules over the open tabs:

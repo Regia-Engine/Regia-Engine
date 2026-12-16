@@ -1073,7 +1073,7 @@ fn web_cache_update_is_transactional_rejects_origin_prefix_spoof_and_scheme_urls
     for bad_base in [
         "https://play.example.evil.com/packs",
         "https://play.example:8443/packs",
-        "https://play.example@evil.com/packs",
+        "https://play.example@evil.example.com/packs",
         "javascript:alert(1)",
         "data:text/plain,abc",
         "/b1/packs?x=1",

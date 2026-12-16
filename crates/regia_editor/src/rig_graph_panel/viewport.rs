@@ -31,6 +31,8 @@ pub struct ViewportPosing {
     pub active: bool,
     /// Rig space to level space: where the preview rig stands.
     pub rig_to_world: Mat4,
+    /// The pointer gesture in progress ([`super::gesture`]), if any.
+    pub gesture: Option<super::gesture::Gesture>,
 }
 
 impl Default for ViewportPosing {
@@ -38,6 +40,7 @@ impl Default for ViewportPosing {
         Self {
             active: false,
             rig_to_world: Mat4::IDENTITY,
+            gesture: None,
         }
     }
 }
@@ -216,6 +219,19 @@ fn ray_box(origin: Vec3, direction: Vec3, center: Vec3, rotation: Quat, half: f3
 /// document order). Empty for a zero or non-finite direction.
 #[must_use]
 pub fn pick(editor: &RigGraphEditor, origin: Vec3, direction: Vec3) -> Vec<GizmoHit> {
+    pick_sized(editor, origin, direction, &|_| 0.0)
+}
+
+/// [`pick`] with each control's pick half size at least `min_half(position)` (level units at the
+/// gizmo's level position): the viewport passes the size a few pixels cover at that depth, the
+/// same floor it draws with, so a control far from the camera stays as pickable as it is visible.
+#[must_use]
+pub fn pick_sized(
+    editor: &RigGraphEditor,
+    origin: Vec3,
+    direction: Vec3,
+    min_half: &dyn Fn(Vec3) -> f32,
+) -> Vec<GizmoHit> {
     let direction = direction.normalize_or_zero();
     if direction == Vec3::ZERO || !origin.is_finite() {
         return Vec::new();
@@ -225,9 +241,10 @@ pub fn pick(editor: &RigGraphEditor, origin: Vec3, direction: Vec3) -> Vec<Gizmo
     let mut hits: Vec<GizmoHit> = list
         .iter()
         .filter_map(|g| {
+            let half = g.half_size.max(min_half(g.position));
             let distance = match g.shape {
-                ControlShape::Box => ray_box(origin, direction, g.position, g.rotation, g.half_size),
-                _ => ray_sphere(origin, direction, g.position, g.half_size),
+                ControlShape::Box => ray_box(origin, direction, g.position, g.rotation, half),
+                _ => ray_sphere(origin, direction, g.position, half),
             }?;
             Some(GizmoHit {
                 control: g.control,

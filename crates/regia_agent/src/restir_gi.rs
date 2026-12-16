@@ -123,6 +123,7 @@ fn frame_json(report: &RestirGiReport, memory: &RestirGiMemory) -> Value {
         },
         "work": report.work.map(work_json),
         "total_work": work_json(report.total_work),
+        "hit_material": report.hit_material.as_str(),
         "last_error": report.last_error,
         "memory": memory_json(memory),
     })
@@ -356,6 +357,7 @@ mod tests {
             history_valid: false,
             work: Some(work),
             total_work: work,
+            hit_material: regia_render::restir_gi::HitMaterialSource::AverageAlbedo,
             last_error: None,
         };
         let value = frame_json(&report, &RestirGiMemory::default());

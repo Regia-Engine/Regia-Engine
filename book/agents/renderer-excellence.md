@@ -37,7 +37,7 @@ seeing.reference_trace { "job": 1, "wait": true }
   the origin as `[0, 0, 0]` and no clock or wind — the extracted frame alone cannot know them).
 - **Airless maps** (Europa, the Moon): the sky is black with the planet's star field, the sun
   is a disc light of the planet's angular size, and each sky body (Jupiter from Europa) lights
-  the scene as a disc area light with the frame's planet-shine fill (`fill_lux`, e.g. DO27's
+  the scene as a disc area light with the frame's planet-shine fill (`fill_lux`, e.g. A partner game's
   1600 lx) and real soft shadows.
 - **Glass** (`transmission` > 0) is a thin pane: light passes straight through with the
   forward pass's weight (1 − Fresnel, base color, volume tint), and shadow rays pass it.
@@ -78,7 +78,7 @@ seeing.reference_trace { "job": 1, "wait": true }
   lab scene (`material_grid`, `clustered_lights`, `light_shadows`, `surface_maps`,
   `alpha_modes`, `ibl_spheres`) or a validation scene (`cornell`, `cornell_room`, `furnace`)
   and writes `<scene>_pt.exr/.png/.json` next to the real-time `<scene>_rt.png`.
-- `pt_plates --evidence docs/evidence/pt` (in `samples/lookdev`, with `REGIA_DO27_CONTENT`)
+- `pt_plates --evidence docs/evidence/pt` (in `samples/lookdev`, with `REGIA_PARTNER_CONTENT`)
   is the nightly ground-truth job: all twelve parity plates at 1280×720 / 2048 spp into
   `docs/evidence/pt/<date>/` with `scores.json`, a score table in `README.md` and one contact
   sheet per plate; `--resume` continues a killed run.
@@ -328,6 +328,40 @@ the standard surface with decals instead). Glass instances apply to standard mat
 before. Blended graph materials still cast translucent shadows, through a caster variant over
 their own group. The pixels of standard materials are byte-identical to level 1 on lavapipe
 (`texture_table::frame_tests`).
+
+## Encode counters for a CPU bench
+
+When the frame's CPU time is the problem, `render.get_frame_stats` also returns `encode`: what the
+last main-view frame asked of the encoder and how many bytes it uploaded. A draw-bound frame shows
+many `draws` over few `unique_meshes`; an upload-bound frame shows a large `upload_bytes`.
+
+```json
+"encode": { "draws": 8, "instances": 2, "unique_meshes": 1, "unique_materials": 2,
+            "material_batches": 4, "material_changes": 4, "pipeline_switches": 2,
+            "upload_bytes": 70048, "texture_upload_bytes": 65536, "mesh_upload_bytes": 0,
+            "belt_upload_bytes": 4512,
+            "overrides": { "plain": 2, "tinted": 0, "ghost": 0, "xray": 0, "unlit": 0, "emissive": 0 } }
+```
+
+- `draws`, `material_batches`, `material_changes` (material group binds) and `pipeline_switches`:
+  the sums over every counted pass, the same encoder calls as `total` above.
+- `instances`: mesh instances in the frame's visible draw list (the colour passes).
+- `unique_meshes` and `unique_materials`: distinct vertex and index buffer pairs and distinct
+  materials among those instances. Two instances of one mesh with two materials report one mesh,
+  two materials and two material batches per pass. A morphed instance draws its own copy, and a
+  dithered LOD cross-fade draws under a key of its own, so each counts as its own mesh.
+- `upload_bytes`: bytes written with `write_buffer` and `write_texture` on the rendering thread
+  between the frame's start and end, split into `texture_upload_bytes` (a new material's textures
+  land on the first frame that draws it), `mesh_upload_bytes` (meshes uploaded to the renderer's
+  mesh cache) and `belt_upload_bytes` (the staging belt's per-frame instance, uniform and draw
+  data). Uploads that worker threads make for the frame are not counted.
+- `overrides`: the instances per render override category. `plain` counts instances without an
+  override; an instance with several effects (a tinted x-ray, for example) counts in each of its
+  categories.
+
+The counts do not depend on timing, so a CPU bench can assert them for a fixed scene and view
+(`encode_counters::tests` does on lavapipe). `RuntimeRenderer.encode_counters()` returns the
+same struct (`regia_render::EncodeCounters`) to Rust code.
 
 ### More `seeing.reference_trace` parameters
 

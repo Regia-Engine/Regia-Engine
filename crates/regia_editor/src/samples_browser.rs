@@ -86,7 +86,7 @@ impl Roots {
     #[must_use]
     pub fn detect() -> Self {
         Self {
-            engine: crate::scaffold::engine_root().ok(),
+            engine: crate::scaffold::engine_checkout(),
         }
     }
 }
@@ -699,6 +699,10 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 ui.weak(tr!(
                     "ed-samples-browser-no-engine-checkout-was-found",
                     "No engine checkout was found: only the project templates are listed."
+                ));
+                ui.weak(tr!(
+                    "ed-samples-browser-new-projects-use-the-published-engine",
+                    "A new project uses the published engine release at this editor's version."
                 ));
             }
             ui.separator();

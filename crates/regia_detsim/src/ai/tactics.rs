@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/tactics.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-331, plan row S-11, ADR-8462). The catalogue, the bias and the hysteresis loop are DO27's
-// code apart from rustfmt, doc comments and these named changes:
-// - the two float `max` calls (`force_ratio_norm`, the outnumbered knee) go through `regia_detsim::float::det_max`
-//   (ADR-8085: the same bits away from a zero or NaN result; lockstep crates deny std `max`);
-// - `decide`'s best-score pick uses `f32::total_cmp` (DO27's `math::total_cmp` is the same order), as S-09's
-//   `ArgMax` does;
-// - `Hysteresis` implements S-09's `DecisionPolicy` (DO27's pipeline calls `decide` with `invalidated = false`,
-//   which is what `commit` does), and `Hysteresis::cadence` names the schedule its decision interval is;
-// - DO27's design-document section numbers are dropped from the comments.
 
 //! Tactics: the option catalogue and the hysteresis decision loop.
 //!

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bake sizing (ADR-1099): a synthetic stand-in for a large DO27-shaped map, and the sizing
+//! Bake sizing (ADR-1099): a synthetic stand-in for a large partner-shaped map, and the sizing
 //! model of a probe layout.
 //!
-//! [`SyntheticLevel`] generates a level with no DO27 content in it: a terrain grid mesh (the
-//! shape DO27 hands the bake, ADR-280), 20 interiors as closed two-sided shells (one of them a
+//! [`SyntheticLevel`] generates a level with no partner content in it: a terrain grid mesh (the
+//! shape a partner game hands the bake, ADR-280), 20 interiors as closed two-sided shells (one of them a
 //! shaft open to the sky that reaches down through a hole in the terrain), towers, shipping
 //! containers, instanced scatter rocks marked `approximate` and a backdrop ring of cliffs. It
 //! writes a `.bake.ron` v1 description of that level ([`SyntheticLevel::bake_ron`]) and serves
@@ -115,7 +115,7 @@ impl SyntheticInterior {
     }
 }
 
-/// A synthetic level: the size of a large DO27 map, made of stand-in geometry only.
+/// A synthetic level: the size of a large partner map, made of stand-in geometry only.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SyntheticLevel {
     /// Preset name.
@@ -134,7 +134,7 @@ pub struct SyntheticLevel {
     pub tower_ring: f32,
     /// Shipping containers beside the interiors.
     pub containers: u32,
-    /// Scatter rocks: one instanced entry marked `approximate` (DO27's large-rock hints).
+    /// Scatter rocks: one instanced entry marked `approximate` (a partner game's large-rock hints).
     pub rocks: u32,
     /// A ring of cliff segments near the map edge, as one mesh entry (a backdrop).
     pub backdrop: bool,
@@ -288,7 +288,7 @@ impl SyntheticLevel {
         }
     }
 
-    /// The scale of DO27's Bore Twelve (a 1025 × 1025 terrain grid at 1.25 m, a borehole shaft
+    /// The scale of a partner game's Bore Twelve (a 1025 × 1025 terrain grid at 1.25 m, a borehole shaft
     /// about 45 × 100 × 45 m; ADR-279, ADR-280), with 20 interiors of our own sizes: the shaft,
     /// two hangars with vehicle bays, six habs, four workshops, three bunkers, two corridors, a
     /// control room and a store. 12 towers, 40 containers, 600 rocks and a backdrop ring.
@@ -686,7 +686,7 @@ impl SyntheticLevel {
             "// Synthetic stand-in `{}` (regia_pt::bake_sizing, ADR-1099).",
             self.name
         );
-        let _ = writeln!(t, "// No DO27 content: every mesh is generated.");
+        let _ = writeln!(t, "// No partner content: every mesh is generated.");
         t.push_str("(\n    format_version: 1,\n");
         let _ = writeln!(
             t,
@@ -1222,10 +1222,10 @@ pub fn split_axis_study(layout: &VolumeLayout, terrain_heights: Option<(f32, f32
             let (mut whole_bytes, mut cropped) = (terrain_bytes / 4, terrain_bytes / 4);
             for b in &layout.bricks {
                 let (bx0, bx1) = span(b, 0);
-                let (bz0, bz1) = span(b, 2);
+                let (bz0, b_z1) = span(b, 2);
                 let cx = centre(b, 0);
                 let cz = centre(b, 2);
-                let reaches = bx1 >= x0 && bx0 <= x1 && bz1 >= z0 && bz0 <= z1;
+                let reaches = bx1 >= x0 && bx0 <= x1 && b_z1 >= z0 && bz0 <= z1;
                 let owned = cx >= x0 && cx < x1 && cz >= z0 && cz < z1;
                 if reaches || owned {
                     whole_bytes += brick_bytes(b);
@@ -1411,11 +1411,13 @@ pub fn size_job(job: &GiBakeJob) -> Result<SizingReport, PtError> {
     sizes.sort_by(|a, b| b.probes.cmp(&a.probes).then_with(|| a.label.cmp(&b.label)));
     sizes.truncate(5);
     let kind = |k: &str| by_kind.get(k).copied().unwrap_or_default();
+    let in_interior = crate::probe::in_interior_brick(layout);
     let under_terrain = match &job.scene.terrain {
         Some(hf) => layout
             .nominal_positions()
             .iter()
-            .filter(|p| hf.height_at(p[0], p[2]).is_some_and(|h| p[1] < h))
+            .enumerate()
+            .filter(|&(i, p)| !in_interior[i] && hf.height_at(p[0], p[2]).is_some_and(|h| p[1] < h))
             .count(),
         None => 0,
     };

@@ -47,7 +47,12 @@ use regia_physics::destruction::{
 use regia_render::{CpuMaterial, CpuMesh, LabVertex, MeshRenderer};
 use regia_scene::Transform;
 
+pub mod box_cut;
 mod host;
+pub use box_cut::{
+    BoxCutCache, BoxCutKey, BoxCutOptions, BoxCutPart, BoxCutPiece, BoxCutSet, BoxCutStats,
+    BoxCutSurfacePart, HeatSteps, PieceBox,
+};
 #[cfg(feature = "destruction-fx")]
 pub(crate) use host::remaining_fraction;
 pub use host::{BreakHeat, HostChunk, HostChunkDraw, HostChunkHeat};
@@ -118,6 +123,7 @@ pub struct DestructionMeshSet {
 #[derive(Resource, Debug, Default)]
 pub struct DestructionMeshes {
     sets: BTreeMap<String, Arc<DestructionMeshSet>>,
+    box_cuts: BTreeMap<String, Arc<BoxCutSet>>,
 }
 
 impl DestructionMeshes {
@@ -128,7 +134,31 @@ impl DestructionMeshes {
         name: impl Into<String>,
         set: DestructionMeshSet,
     ) -> Option<Arc<DestructionMeshSet>> {
-        self.sets.insert(name.into(), Arc::new(set))
+        let name = name.into();
+        self.box_cuts.remove(&name);
+        self.sets.insert(name, Arc::new(set))
+    }
+
+    /// Registers a runtime [`BoxCutSet`] for the asset named `name`; returns any previous set.
+    ///
+    /// [`HostChunk`] entities naming `name` draw every per-material surface slice (with `MeshUv1`
+    /// when present) and each piece's inner shell with no other change.
+    pub fn register_box_cut(
+        &mut self,
+        name: impl Into<String>,
+        set: BoxCutSet,
+    ) -> Option<Arc<DestructionMeshSet>> {
+        let name = name.into();
+        let mesh_set = Arc::new(set.to_destruction_mesh_set());
+        self.box_cuts.insert(name.clone(), Arc::new(set));
+        self.sets.insert(name, mesh_set)
+    }
+
+    /// The runtime box-cut set of the asset named `name`, when registered via
+    /// [`Self::register_box_cut`].
+    #[must_use]
+    pub fn get_box_cut(&self, name: &str) -> Option<&Arc<BoxCutSet>> {
+        self.box_cuts.get(name)
     }
 
     /// The set of the asset named `name`.
@@ -139,6 +169,7 @@ impl DestructionMeshes {
 
     /// Removes the set of the asset named `name`; its draws go on the next update.
     pub fn remove(&mut self, name: &str) -> Option<Arc<DestructionMeshSet>> {
+        self.box_cuts.remove(name);
         self.sets.remove(name)
     }
 
@@ -559,17 +590,19 @@ pub struct DestructionDrawPlugin;
 
 impl Plugin for DestructionDrawPlugin {
     fn build(&self, app: &mut App) {
-        host::install(app);
         app.init_resource::<DestructionMeshes>()
+            .init_resource::<BoxCutCache>()
             .init_resource::<DestructionDrawSettings>()
             .init_resource::<DestructionDrawStats>()
-            .init_resource::<DrawTracker>()
-            .add_systems(
-                Update,
-                (sync_chunk_draws, sync_intact_meshes)
-                    .chain()
-                    .in_set(DestructionDrawSet),
-            );
+            .init_resource::<DrawTracker>();
+        host::install(app);
+        app.add_systems(
+            Update,
+            (sync_chunk_draws, sync_intact_meshes)
+                .chain()
+                .after(box_cut::tick_box_cut_cache)
+                .in_set(DestructionDrawSet),
+        );
     }
 }
 

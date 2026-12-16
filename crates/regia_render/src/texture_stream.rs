@@ -1794,7 +1794,7 @@ mod tests {
         assert_eq!(needed_px(0.0, 1.0, ppr), 0.0);
     }
 
-    /// The DO27 tester's Radeon 610M (3153 MiB heap, 5877 MiB RAM) at Desktop Low: 384 MiB, not
+    /// The partner game tester's Radeon 610M (3153 MiB heap, 5877 MiB RAM) at Desktop Low: 384 MiB, not
     /// eager. Smaller machines get less; unbudgeted and off policies are untouched.
     #[test]
     fn integrated_gpus_get_a_small_non_eager_budget() {

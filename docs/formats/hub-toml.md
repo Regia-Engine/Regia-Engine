@@ -141,7 +141,7 @@ heartbeat. Approval starts the Planned exchange's own deadline, `ask_timeout_ms`
 10000 ms punch session lifetime (ADR-12289). Completed exchange histories remain.
 
 v1, v2 and v3 still load with these defaults. These three keys require v4: a file that says
-`format_version` 1, 2 or 3 and names one is a field error. (The v0.7.2-based a partner game build wrote
+`format_version` 1, 2 or 3 and names one is a field error. (The v0.7.2-based partner build wrote
 them under version 3, which ADR-11115 had already given the ceiling keys; such a file sets
 `format_version = 4`.) The migrator upgrades v1, v2 or v3 to v4 by the version value (plus the
 v1 relay tables above), preserving all other bytes. `regia upgrade-project --write` already

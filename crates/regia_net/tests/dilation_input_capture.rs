@@ -155,7 +155,7 @@ fn feed(
 
 /// The bad-wifi shape on one direction: 0-30 ms jitter (0 or 1 extra tick at 60 Hz), 1 % random
 /// loss plus Gilbert-Elliott bursts (good -> bad 1 %, bad -> good 30 %, 60 % loss while bad).
-/// `extra` adds a per-peer delay in ticks (the per-peer latency of the DO27 scenario).
+/// `extra` adds a per-peer delay in ticks (the per-peer latency of the partner scenario).
 struct BadWifi {
     rng: SplitMix64,
     bad: bool,

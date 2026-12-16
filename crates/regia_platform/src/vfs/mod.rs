@@ -16,6 +16,9 @@
 //! | `cache://` | `dirs::cache_dir()/RegiaEngine/<exe stem>` | `Context.getCacheDir()` |
 //! | `logs://` | `user://logs` | `user://logs` |
 //!
+//! `REGIA_DATA_DIR=<root>` (or `paths::set_data_dir`) puts the desktop `user://`, `cache://` and
+//! `logs://` at `<root>/user`, `<root>/cache` and `<root>/logs` instead (ADR-14499).
+//!
 //! `user://`, `cache://` and `logs://` never follow a symbolic link below their root
 //! ([`DirMount::without_symlinks`]); `assets://` and `config://` do.
 //!

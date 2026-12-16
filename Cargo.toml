@@ -5,7 +5,7 @@ members = ["crates/*", "xtask", "samples/*", "samples/*/android"]
 exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MPL-2.0"
@@ -66,7 +66,11 @@ regia_phys_core = { path = "crates/regia_phys_core" }
 # GPU-free, ECS-free world geometry for lockstep sims: Stage A compat, the meshlayers formats (spec 121, ADR-8050,
 # ADR-8112); the deterministic tunnel layer reads it (ADR-8195).
 regia_world_geom = { path = "crates/regia_world_geom" }
+# Integer voxel field for lockstep digs: bricks, fixed-point CSG ops, op log, hashes (spec 122, ADR-8116).
+regia_voxel_core = { path = "crates/regia_voxel_core" }
 regia_rules = { path = "crates/regia_rules" }
+# Feel recordings, tolerance specs and the tolerance comparison of two runs (ADR-14443).
+regia_feel = { path = "crates/regia_feel" }
 # Particle liquid (PIC/FLIP, whitewater, `.fluidcache`, ADR-2441); optional (`regia` feature `fluid`).
 regia_fluid = { path = "crates/regia_fluid" }
 regia_xr = { path = "crates/regia_xr" }
@@ -78,6 +82,7 @@ regia_project_upgrade = { path = "crates/regia_project_upgrade" }
 regia_release_chunks = { path = "crates/regia_release_chunks" }
 regia_templates = { path = "crates/regia_templates" }
 regia_test_utils = { path = "crates/regia_test_utils" }
+regia_update = { path = "crates/regia_update" }
 regia_net_soak = { path = "crates/regia_net_soak" }
 regia_agent = { path = "crates/regia_agent" }
 regia_steam = { path = "crates/regia_steam" }
@@ -95,6 +100,7 @@ regia_viewer_view = { path = "crates/regia_viewer_view" }
 # Product viewer package: quantized mesh, manifest with hashes, `regia viewer pack` cook (ADR-2540).
 regia_viewer_pack = { path = "crates/regia_viewer_pack" }
 regia_web = { path = "crates/regia_web" }
+regia_web_bridge = { path = "crates/regia_web_bridge" }
 
 # --- ECS / reflection (pinned; see docs/03-workspace-and-dependencies.md "Upgrade policy") ---
 # Bevy 0.20 is the first line on glam 0.33, which rapier/kira require. Stable 0.20.0 (ADR-258).
@@ -140,7 +146,7 @@ log = "0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 ron = { version = "0.12", features = ["integer128"] }
 postcard = { version = "1.1", features = ["use-std"] }
-# ADR-8194 (amended by ADR-13973): sim-data parsing is a bit contract; update both DO27 workspaces and rerun token pins.
+# ADR-8194 (amended by ADR-13973): sim-data parsing is a bit contract; update both partner game workspaces and rerun token pins.
 # alloc/raw_value already unify in integrated builds; isolated sim crates must use the same set.
 serde_json = { version = "=1.0.157", features = ["alloc", "float_roundtrip", "raw_value"] }
 # JSON Schema `pattern` for the configurator contracts (ADR-2480); already locked through naga_oil.
@@ -154,7 +160,12 @@ memmap2 = "0.9"
 # `flag` API only; default features (channel/iterator threads) off.
 signal-hook = { version = "0.3", default-features = false }
 winit = { version = "0.30.13", features = ["android-game-activity"] }
-# partner request R84 (ADR-11245): direct path also carries the fix into downstream games.
+# Linux, `regia_platform` `window` only (ADR-14937): the data-device client for Wayland file drops, which winit
+# 0.30 does not deliver. The versions winit itself links; `system` (libwayland) is what lets the drop listener
+# share winit's `wl_display`. No calloop or xkbcommon of our own.
+smithay-client-toolkit = { version = "0.19.2", default-features = false }
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"] }
+# ADR-11245: direct path also carries the fix into downstream games.
 gilrs = { path = "vendor/gilrs", version = "0.11.2" }
 # iOS only (spec 140 § 6.3, § 6.4, ADR-10925): Apple's GameController framework (the one new crate,
 # MIT OR Apache-2.0) and the AVAudioSession half of AVFAudio, with the objc2 runtime, Foundation and
@@ -308,7 +319,7 @@ winresource = { version = "0.1.34", default-features = false }   # the editor ex
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }   # pixmap and transform types resvg draws into; already in the tree (egui/sctk-adwaita)
 roxmltree = "0.20"   # the XML parse with node limit and no DTD that runs before usvg; already in the tree via usvg and fontconfig-parser
 base64 = "0.22"   # Tiled JSON base64 tile data (T2.10); already in the tree via tiled; desktop pipeline only
-flate2 = "1"      # Tiled JSON zlib/gzip tile data (T2.10); already in the tree via tiled; desktop pipeline only
+flate2 = "1"      # Tiled JSON zlib/gzip tile data (T2.10, desktop pipeline) and update archives (regia_update, runtime; pure-Rust backend)
 ufbx = { version = "=0.11.5", default-features = false }   # FBX import (ADR-1602): MIT OR Unlicense bindings that build the bundled ufbx C file with `cc`; desktop pipeline only, never a runtime crate
 openusd = { version = "=0.8.0", default-features = false }   # USD import (ADR-3235): MIT, pure Rust .usda/.usdc/.usdz reader with composition; desktop pipeline only, never a runtime crate
 # Embedded Lua 5.1 for mods (ADR-1751): MIT bindings over the PUC-Rio Lua 5.1.5 C sources (MIT), compiled by
@@ -326,13 +337,15 @@ tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "io-std", "
 # --- reference path tracer previews (oss-survey3 item 10; docs/03 § 7) ---
 oidn = "2.5.1"                                      # MIT bindings to Intel OIDN (Apache-2.0, native lib); `regia_pt/denoise` only, tools never runtime
 
-# --- crash upload (DO27 alpha blocker, specs/21 § 5; docs/03 § 7) ---
+# --- crash upload (a partner game alpha blocker, specs/21 § 5; docs/03 § 7) ---
 # rustls-backed sync HTTP client for the opt-in `regia_crash` uploader's `tls` feature. `tls` pulls
 # rustls with the `ring` provider (no native-tls/openssl, no cmake/C build, cross-compiles to Android).
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # Ed25519 for signed content manifests (ADR-2710): the `ring` rustls already builds (same 0.17
 # line, no new crate in the lock). `alloc` for key generation, `std` for error types.
 ring = { version = "0.17.14", default-features = false, features = ["alloc", "std"] }
+# `.tar.gz` update archives (regia_update, ADR-14442); without `xattr`.
+tar = { version = "0.4.46", default-features = false }
 
 # --- Steam (M19, specs/24; SDK licence notes in docs/03 § 1 and crates/regia_steam/README.md) ---
 # Optional dep of regia_steam behind its `steamworks` feature: builds only on desktop and only
@@ -353,9 +366,37 @@ libloading = "0.9"
 # DLSS through NGX (regia_dlss, ADR-2002): raw Vulkan handles (the ash wgpu-hal 30 uses) and,
 # only with its `sdk` feature, bindings to the NGX headers plus a C file for their inline helpers.
 ash = "0.38"
-bindgen = "0.73"
+# `prettyplease` stays off. bindgen 0.73.2's default feature formats with
+# `prettyplease::unparse(&syn::parse_quote!(...))`. prettyplease 0.3 takes syn 3's
+# `File`; bindgen accepts `syn >=2, <4`. This workspace also depends on syn 2 with
+# `full`, and Cargo then resolves bindgen onto that syn 2, so `parse_quote!` asks
+# syn 3's `File` to implement syn 2's `Parse` and bindgen does not compile.
+# `Builder::default` formats with rustfmt, which is the path the SDK build scripts use.
+bindgen = { version = "0.73", default-features = false, features = ["logging", "runtime"] }
 cc = "1"
 clap = { version = "4.6", features = ["derive"] }
+
+# --- shared editor UI libraries (ADR-14639, docs/03 § 2a) ---
+# One entry each, so the editor panel lanes reuse it. The egui add-ons are their egui-0.36 releases
+# (transform-gizmo-egui 0.11 holds egui at 0.36); never take a later one without bumping egui itself.
+# Members add features they need on their own `{ workspace = true, features = [...] }` line.
+# Virtualized tables (`TableBuilder`, `StripBuilder`); the default image/file loaders stay off.
+egui_extras = { version = "0.36.2", default-features = false }
+# Line, bar and box plots for the monitor graphs (profiler, audio meters, net bandwidth).
+egui_plot = "0.37.0"
+# Editor UI tests through AccessKit queries (dev-dependency only). No features: the `wgpu` /
+# `snapshot` features render image snapshots, which need blessed goldens.
+egui_kittest = "0.36.2"
+# Graph algorithms for auto-arrange and the task graph's critical path (toposort, longest path).
+petgraph = { version = "0.8", default-features = false, features = ["std", "stable_graph"] }
+# CSV export of tables and logs.
+csv = "1.4"
+# Open a file or URL with the OS handler; `reveal` selects it in the file manager (D-Bus on Linux).
+opener = { version = "0.9", features = ["reveal"] }
+# LAN session discovery for co-editing (mDNS / DNS-SD). Its async and log features stay off.
+mdns-sd = { version = "0.22.1", default-features = false }
+# EBU R128 loudness (LUFS) meters. Pure Rust, so the runtime audio crates may use it too.
+ebur128 = "0.1.11"
 
 # --- proc macros ---
 syn = { version = "2", features = ["full"] }
@@ -440,5 +481,5 @@ naga = { path = "vendor/naga" }
 # run DXC again for a shader an earlier launch compiled; see vendor/wgpu-hal/REGIA-PATCHES.md.
 wgpu-hal = { path = "vendor/wgpu-hal" }
 
-# partner request R84 (ADR-11245): announce an unannounced backend pad before its input.
+# ADR-11245: announce an unannounced backend pad before its input.
 gilrs = { path = "vendor/gilrs" }

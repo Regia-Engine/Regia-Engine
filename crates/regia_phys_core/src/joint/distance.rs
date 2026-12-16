@@ -280,6 +280,11 @@ impl DistanceJoint {
 
     /// The axial impulse magnitude (Box3D's `b3GetDistanceJointForce` before the `inv_h` scale).
     pub(crate) fn linear_impulse(&self) -> f32 {
-        (self.impulse + self.lower_impulse - self.upper_impulse + self.motor_impulse).abs()
+        self.axial_impulse().abs()
+    }
+
+    /// Signed impulse along the anchor-to-anchor axis (`N*s`), positive pushing the anchors apart.
+    pub(crate) fn axial_impulse(&self) -> f32 {
+        self.impulse + self.lower_impulse - self.upper_impulse + self.motor_impulse
     }
 }

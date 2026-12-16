@@ -47,6 +47,7 @@ audio_occlusion::PhysicsAudioOcclusionPlugin	#[cfg(feature = "client")] pub stru
 audio_occlusion::PhysicsAudioOcclusionPlugin impl Default	#[cfg(feature = "client")] derive(Default)
 audio_occlusion::PhysicsAudioOcclusionPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for PhysicsAudioOcclusionPlugin
 audio_occlusion::physics_audio_occlusion	#[cfg(feature = "client")] pub fn physics_audio_occlusion(_: PhysicsQuery, _: Option<ResMut<AudioOcclusion>>, _: ResMut<OcclusionRayStats>, _: Query<&ChildOf>, _: Local<OcclusionScratch>)
+build_info!	macro_rules! build_info
 core	pub use regia_core
 crash	#[cfg(feature = "crash")] pub use regia_crash
 dev_client	#[cfg(all(feature = "net", feature = "client"))] pub mod dev_client
@@ -101,6 +102,7 @@ lagcomp_bridge::physics_occlusion	#[cfg(feature = "net")] pub fn physics_occlusi
 lagcomp_bridge::rig_entity	#[cfg(feature = "net")] pub fn rig_entity(_: &World, _: Entity) -> Option<Entity>
 logic_bridge	#[cfg(feature = "logic")] pub mod logic_bridge
 logic_bridge::CALL_LUA	#[cfg(feature = "logic")] pub const CALL_LUA: &str
+logic_bridge::CLEAR_EFFECT_INPUT	#[cfg(feature = "logic")] pub const CLEAR_EFFECT_INPUT: &str
 logic_bridge::LogicBridgePlugin	#[cfg(feature = "logic")] pub struct LogicBridgePlugin;
 logic_bridge::LogicBridgePlugin impl Clone	#[cfg(feature = "logic")] derive(Clone)
 logic_bridge::LogicBridgePlugin impl Copy	#[cfg(feature = "logic")] derive(Copy)
@@ -136,6 +138,7 @@ logic_bridge::LogicSequenceSource impl PartialEq	#[cfg(feature = "logic")] deriv
 logic_bridge::MAX_LOGIC_LUA_UNROUTED	#[cfg(feature = "logic")] pub const MAX_LOGIC_LUA_UNROUTED: usize
 logic_bridge::PLAY_CUE	#[cfg(feature = "logic")] pub const PLAY_CUE: &str
 logic_bridge::PLAY_SEQUENCE	#[cfg(feature = "logic")] pub const PLAY_SEQUENCE: &str
+logic_bridge::SET_EFFECT_INPUT	#[cfg(feature = "logic")] pub const SET_EFFECT_INPUT: &str
 logic_bridge::STOP_SEQUENCE	#[cfg(feature = "logic")] pub const STOP_SEQUENCE: &str
 logic_bridge::net_logic_authority	#[cfg(feature = "logic")] #[cfg(feature = "net")] pub fn net_logic_authority(_: Entity, _: &World) -> bool
 logic_bridge::register_tasks	#[cfg(feature = "logic")] pub fn register_tasks(_: &mut BtTaskRegistry)
@@ -247,6 +250,7 @@ prelude::run	pub use run
 prelude::system_locale	pub use regia_platform::system_locale
 prelude::trace	pub use tracing::trace
 prelude::warn	pub use tracing::warn
+privacy	pub use regia_core::privacy
 procgen	#[cfg(feature = "procgen")] pub use regia_procgen
 quick	#[cfg(feature = "quick")] pub mod quick
 quick::*	#[cfg(feature = "quick")] pub use regia_quick::*
@@ -308,5 +312,6 @@ stream_relevance::sync_loaded_cells	#[cfg(feature = "net")] pub fn sync_loaded_c
 telemetry	#[cfg(feature = "client")] pub use regia_telemetry
 two_d	#[cfg(feature = "client")] pub use regia_2d
 ui	#[cfg(feature = "ui")] pub use regia_ui
+update	#[cfg(feature = "update")] pub use regia_update
 world	pub use regia_world
 xr	#[cfg(feature = "xr")] pub use regia_xr

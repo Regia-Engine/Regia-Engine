@@ -91,7 +91,7 @@ counter definitions and the query/update contracts.
 The collision pair pass retains its own movement-aware build and unchanged
 results. The spatial index is shared across the range/nearest passes in a tick;
 if collision resolution moves entities, rebuild or update the query index before
-using it again. No frozen format or existing simulation hash changes here. DO27
+using it again. No frozen format or existing simulation hash changes here. A partner game
 adopts the API on its own swap branch and checks all five per-tick hash chains.
 
 ## Pathfinding for thousands of units
@@ -1110,7 +1110,7 @@ sim-version change: every peer must load the same file.
 (`det_utility_unknown_input`, `det_utility_duplicate_name`, `det_utility_non_finite`, `det_utility_parse`,
 `det_utility_newer_version`), and the asset cook fails on the same file.
 
-**The built-in catalogue.** `UtilityCatalogue::do27_preset(&profile.thresholds)` is the built-in twelve-option
+**The built-in catalogue.** `UtilityCatalogue::partner_preset(&profile.thresholds)` is the built-in twelve-option
 catalogue as data, scoring the same bits as before. `preset.to_ron()` writes it out as a starting point for
 your own.
 
@@ -1190,7 +1190,7 @@ ADR-8511 (proposed) measured what that feature buys with five scenarios in
 | `rapier_ramp_slide` | boxes and capsules with six frictions sliding down a 20 degree ramp into a wall |
 | `rapier_chain_joints` | a 20-link chain on revolute impulse joints, every other joint limited, swinging into a block |
 | `rapier_kcc_course` | the character controller (`move_character`) on stairs, a platform edge, a fall, pushed boxes and a 25 degree slope |
-| `rapier_ray_car` | the ray-cast car (`vehicle::Vehicle`) over a 180 m bump strip with seeded steering, then braking |
+| `rapier_ray_car` | the ray-cast car (`vehicle::Vehicle`) over a 180 m bump strip with seeded steering, then braking; on the rapier backend it is `rapier_ray_car_rapier_backend` with its own golden, since that backend steers through rapier |
 
 ### What was measured
 

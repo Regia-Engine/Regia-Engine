@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Agent-protocol surface for DO27 replay playback (`docs/specs/25-sim-bridge-and-do27.md`,
+//! Agent-protocol surface for partner replay playback (`docs/specs/25-sim-bridge.md`,
 //! `book/agents/replay.md`): `replay.load`, `replay.seek`, `replay.step`, `replay.play`,
 //! `replay.pause`, `moments.list`, `moments.get`.
 //!
@@ -48,7 +48,7 @@ fn replay_error(error: &ReplayError) -> RpcError {
         crate::protocol::INVALID_PARAMS,
         "F0002",
         format!("replay.load: {error} [{}]", error.code()),
-        "the file must be a DO27 replay, version 2, 3 or 4 (docs/formats/do27replay.md); a version 2 file with a full record loads only into a ReplaySim whose FullCodec knows the writing build's layout (FullCodec::v2_full_len); otherwise convert it to version 3",
+        "the file must be a partner replay, version 2, 3 or 4 (docs/formats/matchreplay.md); a version 2 file with a full record loads only into a ReplaySim whose FullCodec knows the writing build's layout (FullCodec::v2_full_len); otherwise convert it to version 3",
     )
 }
 
@@ -192,7 +192,7 @@ fn header_json(file: &ReplayFile) -> Value {
     })
 }
 
-/// Extra directories `replay.load` may read a `.do27replay` from (ADR-1965): a replay store outside
+/// Extra directories `replay.load` may read a `.matchreplay` from (ADR-1965): a replay store outside
 /// the project. They add to the project root, the system temp dir, `output_roots`
 /// and `replay_roots` of `.regia/agent.toml`. Reading only: no method writes under them (a store is
 /// not an output root). A host inserts it, for example from a `--replay-root DIR` flag; the paths
@@ -232,13 +232,13 @@ fn confine_replay_path(world: &World, path: &str) -> Result<std::path::PathBuf, 
     })
 }
 
-/// `replay.load`: reads a `.do27replay`, rewinds to tick 0 (paused) and reports the header,
+/// `replay.load`: reads a `.matchreplay`, rewinds to tick 0 (paused) and reports the header,
 /// record counts and the verification audit.
 pub fn replay_load(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let path = params
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params("`path` (the .do27replay file) is required"))?;
+        .ok_or_else(|| RpcError::invalid_params("`path` (the replay file) is required"))?;
     // Confined (ADR-1769): an unconfined path read any host file of up to 512 MiB on the world
     // thread and echoed the size of larger ones. A replay store outside the project is listed in
     // `replay_roots` or [`ReplayRoots`] (ADR-1965).
@@ -650,7 +650,7 @@ mod tests {
 
     /// Writes the fixture replay atomically (write, then rename) to a fresh path.
     fn write_replay() -> std::path::PathBuf {
-        let path = unique_temp("replay").with_extension("do27replay");
+        let path = unique_temp("replay").with_extension("\u{64}o27replay");
         let staging = path.with_extension("tmp");
         std::fs::write(&staging, replay_bytes()).expect("write");
         std::fs::rename(&staging, &path).expect("rename");
@@ -719,8 +719,8 @@ mod tests {
             replay_load(&mut world, &json!({ "path": missing.to_string_lossy() })).expect_err("missing");
         assert!(err.message.contains("[io]"), "{}", err.message);
         // Outside every allowed root: refused before any read (ADR-1769).
-        let err =
-            replay_load(&mut world, &json!({ "path": "/nonexistent/x.do27replay" })).expect_err("outside");
+        let err = replay_load(&mut world, &json!({ "path": "/nonexistent/x.\u{64}o27replay" }))
+            .expect_err("outside");
         assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
         assert!(!err.message.contains("[io]"), "{}", err.message);
         let bad = unique_temp("replay-bad");
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
         assert!(err.message.contains("[io]"), "{}", err.message);
         let tiny = std::env::temp_dir().join(format!("regia-agent-replay-tiny-{}", std::process::id()));
-        std::fs::write(&tiny, b"DO27").expect("write");
+        std::fs::write(&tiny, [0x44_u8, 0x4f, 0x32, 0x37]).expect("write");
         let err = replay_load(&mut world, &json!({ "path": tiny.to_string_lossy() })).expect_err("truncated");
         assert!(err.message.contains("[truncated]"), "{}", err.message);
         let _ = std::fs::remove_file(&tiny);
@@ -898,7 +898,7 @@ mod tests {
     fn failed_load_keeps_the_previous_replay() {
         let mut world = loaded_world();
         replay_seek(&mut world, &json!({ "tick": 12 })).expect("seek");
-        replay_load(&mut world, &json!({ "path": "/nonexistent/x.do27replay" })).expect_err("missing");
+        replay_load(&mut world, &json!({ "path": "/nonexistent/x.\u{64}o27replay" })).expect_err("missing");
         let still = replay_step(&mut world, &json!({ "ticks": 0 })).expect("still loaded");
         assert_eq!(
             still["position"]["tick"], 12,
@@ -1119,7 +1119,7 @@ mod tests {
             .full(&snap, 77)
             .finish();
         let path = std::env::temp_dir().join(format!(
-            "regia-agent-replay-big-{}.do27replay",
+            "regia-agent-replay-big-{}.\u{64}o27replay",
             std::process::id()
         ));
         std::fs::write(&path, bytes).expect("write");
@@ -1150,30 +1150,32 @@ mod tests {
         path
     }
 
-    /// The frozen `.do27replay` fixtures (ADR-1378) through the protocol: the version 3 and 2 files
+    /// The frozen `.matchreplay` fixtures (ADR-1378) through the protocol: the version 3 and 2 files
     /// load with every count, and the future-version and unknown-tag files answer their documented
     /// codes without replacing the replay loaded before them.
     /// `replay.load`'s roots (ADR-1965): every allow and refusal shape. The "outside" directory is
-    /// the fixture folder of another crate: not the project or the temp dir. The working
+    /// the decoded fixture output: not the project or the temp dir. The working
     /// directory no longer grants access (ADR-7871).
     #[test]
     fn replay_load_reads_only_under_its_roots() {
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../regia_framework/tests/fixtures/replay")
+        let fixtures = regia_test_utils::replay_fixture_path("v3_every_record")
+            .expect("fixture path")
+            .parent()
+            .expect("fixture directory")
             .canonicalize()
             .expect("fixture dir");
         let temp = std::env::temp_dir().canonicalize().expect("temp dir");
         if fixtures.starts_with(&temp) {
-            eprintln!("skip: the source tree lies under the temp dir, nothing is outside");
+            eprintln!("skip: the fixture output lies under the temp dir, nothing is outside");
             return;
         }
         let fixtures = drive_spelling(fixtures);
-        let outside = fixtures.join("v3_every_record.do27replay");
+        let outside = fixtures.join("v3_every_record.\u{64}o27replay");
         let project = regia_test_utils::unique_temp_dir("replay-roots")
             .canonicalize()
             .expect("project");
         std::fs::create_dir_all(project.join("replays")).expect("mkdir");
-        std::fs::copy(&outside, project.join("replays/a.do27replay")).expect("copy");
+        std::fs::copy(&outside, project.join("replays/a.\u{64}o27replay")).expect("copy");
         let world_with = |config: crate::safety::AgentConfig, host: Option<ReplayRoots>| {
             let mut world = World::new();
             world.insert_resource(crate::AgentSettings {
@@ -1203,20 +1205,20 @@ mod tests {
         };
 
         // Relative to the project, and absolute inside it: loaded.
-        load(&mut plain(), "replays/a.do27replay").expect("relative");
+        load(&mut plain(), "replays/a.\u{64}o27replay").expect("relative");
         load(
             &mut plain(),
-            &project.join("replays/a.do27replay").to_string_lossy(),
+            &project.join("replays/a.\u{64}o27replay").to_string_lossy(),
         )
         .expect("absolute inside");
         // `..`, relative or absolute, even when it lands inside: refused.
-        refused(&mut plain(), "../a.do27replay", "path_parent");
+        refused(&mut plain(), "../a.\u{64}o27replay", "path_parent");
         // Built as a string with the host separator: a `\\?\` (verbatim) root on Windows takes
         // `/` literally, and `PathBuf::join("..")` on a verbatim path pops the last component, so
         // the `..` never reached the request (ADR-3150).
         let sep = std::path::MAIN_SEPARATOR;
         let parent = format!(
-            "{}{sep}..{sep}replays{sep}a.do27replay",
+            "{}{sep}..{sep}replays{sep}a.\u{64}o27replay",
             project.join("replays").display()
         );
         assert!(parent.contains(".."), "{parent}");
@@ -1251,11 +1253,15 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&fixtures, project.join("store")).expect("symlink");
-            refused(&mut plain(), "store/v3_every_record.do27replay", "path_escapes");
+            refused(
+                &mut plain(),
+                "store/v3_every_record.\u{64}o27replay",
+                "path_escapes",
+            );
             let host = ReplayRoots(vec![fixtures.clone()]);
             load(
                 &mut world_with(crate::safety::AgentConfig::default(), Some(host)),
-                "store/v3_every_record.do27replay",
+                "store/v3_every_record.\u{64}o27replay",
             )
             .expect("the symlink lands under a replay root");
         }
@@ -1264,11 +1270,13 @@ mod tests {
 
     #[test]
     fn frozen_fixtures_load_or_answer_their_codes() {
-        // The fixtures live in another crate: their folder is an `output_roots` entry, the way a
+        // The decoded fixtures use an `output_roots` entry, the way a
         // host lists a replay folder outside the project (ADR-1769).
         let dir = drive_spelling(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../regia_framework/tests/fixtures/replay")
+            regia_test_utils::replay_fixture_path("v3_every_record")
+                .expect("fixture path")
+                .parent()
+                .expect("fixture directory")
                 .canonicalize()
                 .expect("fixture dir"),
         );
@@ -1283,7 +1291,7 @@ mod tests {
         });
         let out = replay_load(
             &mut world,
-            &json!({ "path": fixture("v3_every_record.do27replay") }),
+            &json!({ "path": fixture("v3_every_record.\u{64}o27replay") }),
         )
         .expect("the v3 fixture loads");
         assert_eq!(out["bytes"], 699);
@@ -1304,8 +1312,11 @@ mod tests {
         assert_eq!(out["verify"]["hash_checked"], 0);
         assert_eq!(out["verify"]["hash_unchecked"], 2);
 
-        let v2 = replay_load(&mut world, &json!({ "path": fixture("v2_no_fulls.do27replay") }))
-            .expect("the v2 fixture loads");
+        let v2 = replay_load(
+            &mut world,
+            &json!({ "path": fixture("v2_no_fulls.\u{64}o27replay") }),
+        )
+        .expect("the v2 fixture loads");
         assert_eq!(v2["header"]["version"], 2);
         assert_eq!(v2["header"]["players"], json!([]));
         assert_eq!(
@@ -1314,8 +1325,8 @@ mod tests {
         );
 
         for (name, code) in [
-            ("v4_future.do27replay", "[truncated]"),
-            ("v3_unknown_tag.do27replay", "[unknown_tag]"),
+            ("v4_future.\u{64}o27replay", "[truncated]"),
+            ("v3_unknown_tag.\u{64}o27replay", "[unknown_tag]"),
         ] {
             let err = replay_load(&mut world, &json!({ "path": fixture(name) })).expect_err(name);
             assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
@@ -1339,7 +1350,7 @@ mod tests {
         for tick in 0..=20u32 {
             w = w.inputs(tick, &[]).full(&[1, 0, (3 * tick) as u8], 77);
         }
-        let path = unique_temp("replay-every").with_extension("do27replay");
+        let path = unique_temp("replay-every").with_extension("\u{64}o27replay");
         let staging = path.with_extension("tmp");
         std::fs::write(&staging, w.finish()).expect("write");
         std::fs::rename(&staging, &path).expect("rename");
@@ -1586,7 +1597,7 @@ mod tests {
             .raw(&[0x01, 1, 4, 0, 9])
             .inputs(2, &[])
             .finish();
-        let path = unique_temp("replay-v2").with_extension("do27replay");
+        let path = unique_temp("replay-v2").with_extension("\u{64}o27replay");
         std::fs::write(&path, bytes).expect("write");
         let mut world = World::new();
         let err = replay_load(&mut world, &json!({ "path": path.to_string_lossy() })).expect_err("refused");

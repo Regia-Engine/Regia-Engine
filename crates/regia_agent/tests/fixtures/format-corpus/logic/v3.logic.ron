@@ -1,0 +1,40 @@
+// A `.logic.ron` v3 graph (ADR-14432): adds editor comment frames and reroute points.
+LogicGraphDef(
+    format_version: 3,
+    description: "Gatehouse guard with comment frames and reroutes",
+    seed: 11,
+    locals: [(name: "alarms", default: Int(0))],
+    world: ["gatehouse"],
+    entity_vars: [
+        (name: "hp", default: Int(100)),
+        (name: "alert", default: Bool(false)),
+    ],
+    rules: [
+        (
+            name: "hit",
+            event: EntityEvent("hit"),
+            actions: [
+                (task: "logic::SetBlackboard", set: {
+                    "key": Literal(String("entity/alert")),
+                    "value": Literal(Bool(true)),
+                }),
+            ],
+        ),
+    ],
+    comment_frames: [
+        (
+            id: 1,
+            title: "Alert handling",
+            pos: (120.0, 80.0),
+            size: (420.0, 260.0),
+            color: Some((0.2, 0.35, 0.55, 0.4)),
+        ),
+    ],
+    reroutes: [
+        (
+            from_key: "hit:event",
+            to_key: "hit:action:0",
+            points: [(260.0, 140.0)],
+        ),
+    ],
+)

@@ -528,6 +528,8 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             fade_color: [0.0; 3],
+            takes: Vec::new(),
+            active_take: None,
         };
         let sequence = ShotSequence {
             shots: vec![shot],

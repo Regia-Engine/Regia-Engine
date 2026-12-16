@@ -156,16 +156,21 @@ its own work through this method.
 ```
 
 `list` returns `{commands,sessions}`. Other actions return the affected session:
-`{id,name,mode,running,attention,messages,plan,history,history_error,staged}`. A message has
+`{id,name,mode,running,restored,attention,messages,plan,history,history_error,staged}`. A message has
 `{mode,role,text}`; every entry keeps its reception-time mode. A plan has
-`{steps,approved,revision}`. A staged call has `{id,method,params,preview}`; see
+`{steps,approved,revision}`. A staged call has `{id,method,params,preview,restored}`; see
 [Propose and staged calls](#propose-and-staged-calls). No response includes tokens, environment variables or command
 arguments. History lives in `.regia/agent_sessions/<pid>-<timestamp>-<id>.jsonl`;
 each row has `format_version: 1`, `agent`, `session`, and `message`. The latest
 256 messages are kept per session, written using a temporary file and rename.
-Existing files remain available after restart; old sessions are not restarted.
+Existing files remain available after restart; old sessions are not restarted,
+but a session that left staged calls comes back stopped so they can be decided
+(see [Staged calls after a stop or restart](#staged-calls-after-a-stop-or-restart)).
 `history` is a display path: invalid Unicode uses replacement characters, while
 file operations retain the native OS path.
+`history_error` also covers a staged-queue save failure. Pending calls stay in memory, but may not
+survive a restart while this warning is set. After resolving the filesystem problem, repeat
+`action: "stop"` for that session to retry both saves; a successful retry clears the warning.
 
 ## Modes and plans
 
@@ -244,15 +249,50 @@ optional `items`.
 - **Reject** discards the chosen calls; nothing runs and the world is unchanged.
 
 Read-only calls are never staged, so they see the world without the staged edits.
-The queue is session-only: it is never written to disk, holds at most 32 calls
-(more are refused with `session_staged_full`), and is discarded when the session
-stops for any reason. Switching away from Propose keeps the queue for the owner to
-decide. Calls that manage history or replace the world (`editor.undo`,
+The queue holds at most 32 calls and 8 MiB of saved data (more is refused with `session_staged_full`).
+The byte check includes the whole serialized queue and the candidate call before it is accepted,
+so every accepted queue fits the restore limit. A refused call leaves the queue, ids and staging transcript unchanged.
+Switching away from Propose keeps the queue for the owner to decide, and so does
+stopping the session (below). Calls that manage history or replace the world (`editor.undo`,
 `editor.redo`, `editor.history_jump`, the `editor.transaction_*` calls, opening
 levels, projects or prefabs, `editor.command` and `editor.menu_invoke`), deferred
 methods, and calls outside `editor.*` (for example `scene.spawn`) cannot be staged
 and still return `session_propose_live_unsupported`. Approval needs no open undo
 transaction; with one open it returns `session_staged_busy`.
+
+### Staged calls after a stop or restart
+
+Staged calls wait for the owner, not for the agent (KI-ED-112, ADR-13115):
+
+- **Stop.** When a session stops for any reason (Stop, the agent exiting, an output
+  failure, a project change or the editor closing), its staged calls stay listed
+  with the stopped session, and the transcript records `Kept N staged calls for
+  review`. They can still be approved or rejected; approval runs them with the
+  stopped agent's identity, permissions and provenance, as one undo entry. The
+  agent is not told of the decision, since it is no longer running.
+- **Saved queue.** Whenever the queue changes (a call staged or decided, or the
+  session stopped), it is written next to the session's history as
+  `.regia/agent_sessions/<pid>-<timestamp>-<id>.staged.json`, using a temporary
+  file and rename. The file holds `format_version: 1`, the agent name, the mode and
+  each pending call's id, method, parameters, preview and, for every entity id in
+  its parameters, that entity's guid. It is removed once the queue is empty. The
+  file is editor-local session state like the history, not a project asset.
+- **Restart.** When the project opens again, each saved queue comes back as a
+  stopped session with `restored: true`, a new session id, its transcript from the
+  history file, and attention set. The panel shows **Restored after a restart:
+  review, then approve or reject** above the calls. Each call is checked again
+  before it is listed: it must still be a method Propose can stage, and its
+  parameters must still fit the method's schema (including `staged_ref`s to
+  earlier calls). A call that fails is dropped and named in the transcript
+  (`Dropped staged call N (method): reason`); unreadable files, files over 8 MiB,
+  symbolic links and other format versions are skipped.
+- **Entities after a restart.** Entity ids are not stable across editor runs, so a
+  restored call's entity ids are matched to the entities that now carry the guids
+  saved with the call. An entity that is gone, or one that had no guid when the call
+  was staged, fails the approval with `session_staged_failed` naming the entity,
+  and nothing is applied.
+- **Another project.** Calls restored for, or staged in, a project other than the
+  open one can be rejected but not approved (`session_staged_other_project`).
 
 ## Child protocol, version 1
 
@@ -335,8 +375,9 @@ history or request repaint. Output and protocol arrivals wake the editor.
 | `session_spawn` | Executable, pipes, worker, or process containment failed |
 | `session_staged_busy` | An undo transaction is open; approve after it ends |
 | `session_staged_failed` | An approved call failed; none of the approved calls stay applied |
-| `session_staged_full` | 32 calls are already staged in this session |
+| `session_staged_full` | 32 calls are already staged, or the candidate would exceed the 8 MiB saved-queue limit |
 | `session_staged_invalid` | A staged call's parameters are malformed or a `staged_ref` does not resolve; nothing was staged |
+| `session_staged_other_project` | The staged calls belong to another project; open it to approve them, or reject them |
 | `session_stopped` | The session has ended |
 
 `F0012` is the existing permission-denied code. Revoked connections use the existing
@@ -353,6 +394,20 @@ file review, history redaction, working directory, token revocation and idle wor
 `rejecting_leaves_the_world_unchanged` compare scene snapshots around staging,
 approval with one Undo, and rejection; further tests cover per-item decisions and a
 failing call reverting the group.
+`agent_sessions_staged_calls_survive_a_session_stop`,
+`agent_sessions_staged_queue_restores_after_a_restart`,
+`agent_sessions_a_restored_call_whose_entity_is_gone_applies_nothing` and
+`agent_sessions_restore_skips_bad_files_and_calls` cover the kept queue, its file,
+restoring it after a restart with entities matched by guid, and skipped files and
+calls (KI-ED-112).
+`agent_sessions_partial_decisions_survive_repeated_restarts` checks that decided calls never
+reappear, and `agent_sessions_another_project_can_only_reject_kept_calls` checks project isolation.
+`agent_sessions_restored_camera_target_keeps_its_coordinates` verifies that restored integer camera
+coordinates stay numeric data when the call is approved (ADR-13319).
+`agent_sessions_staged_save_failure_stays_visible_after_stop` obstructs the queue's temporary file,
+checks that a successful transcript save cannot hide the queue failure, then retries and restores it.
+`agent_sessions_oversize_saved_queue_is_refused_before_staging` checks the serialized byte limit
+through the scoped dispatcher and verifies refusal without queue or id changes.
 `x05_a_launcher_that_clears_the_environment_keeps_the_connection_and_the_modes`
 runs the fixture behind a launcher that clears the environment down to the four
 session variables and checks the agent's environment, Ask refusal, Act selection and

@@ -30,7 +30,8 @@ use std::sync::Arc;
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_asset_pipeline::modeling_document::{
-    ModelSeed, ModelingDocumentFile, PrimitiveShape, check_export_path, model_glb, seed_from_gltf,
+    ModelSeed, ModelingDocumentFile, PrimitiveShape, check_export_path, model_glb_with_uv_channels,
+    seed_from_gltf_with_uv_channels,
 };
 use regia_core::id::Guid;
 use regia_core::math::Vec3;
@@ -252,8 +253,9 @@ pub fn new_linked_document(
 /// A document from the project glTF or GLB file `asset` (parameter `param` names it in errors).
 fn open_asset(world: &World, param: &str, asset: &str) -> Result<ModelingDocument, RpcError> {
     let path = regia_agent::req_path::project_file(world, param, asset)?;
-    let file = seed_from_gltf(asset, &path).map_err(|e| from_modeling(e.into()))?;
-    ModelingDocument::from_file(file).map_err(from_modeling)
+    let (file, extra_uvs) =
+        seed_from_gltf_with_uv_channels(asset, &path).map_err(|e| from_modeling(e.into()))?;
+    ModelingDocument::from_file_with_uv(file, extra_uvs).map_err(from_modeling)
 }
 
 /// Closes the open document (`editor.model_close`). Closing is not an edit: it adds no undo
@@ -344,8 +346,8 @@ pub fn export(world: &mut World, out: Option<&str>) -> Result<String, RpcError> 
 pub fn export_with(world: &mut World, options: &ExportOptions) -> Result<String, RpcError> {
     let _span = tracing::info_span!("regia_editor::modeling_export::export").entered();
     let doc = world.get_resource::<ModelingDocument>().ok_or_else(no_document)?;
-    let (document, revision, mesh): (u64, u64, Arc<EditMesh>) =
-        (doc.identity(), doc.revision(), doc.mesh_arc());
+    let (document, revision, mesh, uv_data): (u64, u64, Arc<EditMesh>, Arc<crate::uv_editor::ModelUvData>) =
+        (doc.identity(), doc.revision(), doc.mesh_arc(), doc.uv_data_arc());
     if let Some(job) = running(world) {
         return Err(refused(
             codes::JOB_BUSY,
@@ -383,6 +385,7 @@ pub fn export_with(world: &mut World, options: &ExportOptions) -> Result<String,
     regia_agent::req_path::check_derived(&root, "out", &temp)?;
     let worker_temp = temp.clone();
     let worker_mesh = Arc::clone(&mesh);
+    let worker_uvs = Arc::clone(&uv_data);
     let job = WorkerJob::spawn(
         world,
         EXPORT_JOB_KIND,
@@ -395,7 +398,8 @@ pub fn export_with(world: &mut World, options: &ExportOptions) -> Result<String,
                 return Err("cancelled".into());
             }
             cx.progress(Some(0.1), "Writing mesh");
-            let bytes = model_glb(&name, &worker_mesh).map_err(|e| e.to_string())?;
+            let bytes = model_glb_with_uv_channels(&name, &worker_mesh, &worker_uvs.extra_channels)
+                .map_err(|e| e.to_string())?;
             if cx.cancelled() {
                 return Err("cancelled".into());
             }
@@ -640,6 +644,7 @@ pub fn autosave(world: &mut World) -> Result<Option<String>, RpcError> {
     }
     let _span = tracing::info_span!("regia_editor::modeling_export::autosave").entered();
     let mesh = doc.mesh_arc();
+    let uv_data = doc.uv_data_arc();
     let path = regia_agent::req_path::project_path(world, "out", &target)?;
     let root = regia_agent::req_path::project_root(world);
     regia_agent::req_path::check_derived(&root, "out", &path)?;
@@ -648,7 +653,8 @@ pub fn autosave(world: &mut World) -> Result<Option<String>, RpcError> {
         .and_then(|s| s.to_str())
         .unwrap_or("model")
         .to_owned();
-    let bytes = model_glb(&name, &mesh).map_err(|e| invalid(e.to_string()))?;
+    let bytes = model_glb_with_uv_channels(&name, &mesh, &uv_data.extra_channels)
+        .map_err(|e| invalid(e.to_string()))?;
     crate::atomic_write::write_atomic(&path, &bytes).map_err(|e| invalid(format!("{target}: {e}")))?;
     if let Some(mut doc) = world.get_resource_mut::<ModelingDocument>()
         && doc.identity() == identity

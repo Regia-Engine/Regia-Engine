@@ -110,7 +110,7 @@ state survives, a small edit is back in under a second. Play-in-editor runs the 
   resource first) and started again from that resource in `on_load`. Engine task pools are fine.
 - An external simulation does not live in the reloaded library: build it as its own dylib that
   links `regia_dylib`, and keep its handle in an engine-owned resource
-  (`docs/specs/25-sim-bridge-and-do27.md` § 3). Editing that simulation means restarting the editor.
+  (`docs/specs/25-sim-bridge.md` § 3). Editing that simulation means restarting the editor.
 - Changing **engine** code means restarting the editor: rebuild the editor and the game together.
   The editor fingerprints the engine dylib when it starts and refuses every reload once that dylib
   was relinked ("engine changed — restart the editor"), whether the game build or another cargo run

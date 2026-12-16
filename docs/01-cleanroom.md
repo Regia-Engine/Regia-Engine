@@ -33,7 +33,9 @@ Before commercial release, the owner should have counsel review this process and
 | Regia's own design, derivation and composition of its existing systems | Record the design and any public references separately; no outside code is implied |
 | A vendor SDK whose license the maintainers approved in an ADR (the NVIDIA RTX SDKs license for the DLSS/NGX SDK, ADR-2002; class `licensed-vendor-sdk`, ADR-4931) | Integration against the SDK under its license only: the SDK is never committed; the provenance row names the approval ADR, the license and its public URL. A new SDK needs its own owner ADR first |
 | Permissively licensed code under `Apache-2.0 WITH LLVM-exception` (LLVM, ADR-4931) | As permissive code above: the exception only adds permissions to Apache-2.0. No other license exception is accepted without an ADR |
-| The owner's own game code, Direct Order 27 (owner exception 2026-11-16, ADR-8012; class `do27-owner-code`) | Engine-general DO27 Rust may be copied or adapted under the rules of § 3d and `specs/25` § 2 |
+| The owner's own code from a sibling project (class `owner-code`) | May be moved into Regia with no attribution, under § 3d |
+
+Until the v1.0-alpha tag, permissively licensed libraries in any language may also be linked through FFI, run as external tools or bulk-ported outside deterministic simulation paths, under ADR-14637 and its ledger `docs/alpha-rewrite-ledger.md`; this widens how allowed code may be used, not which sources are allowed, and § 3 is unchanged.
 
 ## 3. Forbidden sources and outputs
 
@@ -48,8 +50,8 @@ Before commercial release, the owner should have counsel review this process and
    Do not use: *Unreal, Blueprint, Nanite, Lumen, Niagara, MetaSound, MetaHuman, Chaos (as a
    product name), UObject, UCLASS, UPROPERTY, UFUNCTION, Pawn, GameMode, PlayerState,
    GameInstance, Sequencer, Persona, Cascade, Slate, UMG, World Partition, Fab*. Use the glossary
-   in `04-conventions.md`. Naming another product in order to refer to it ("DO27's Unreal shell", the
-   licence comparison in `07-licensing.md`, the migration notes in `specs/25`) is fine; using its terms
+   in `04-conventions.md`. Naming another product in order to refer to it (the
+   licence comparison in `07-licensing.md`, migration notes) is fine; using its terms
    for Regia Engine's own features is not. Common industry terms and standard editor shortcuts (player
    controller, player start, content browser, outliner, prefab, possess, play-in-editor, ...) belong to
    no one and are used wherever they are the clearest name (project decision, ADR-009).
@@ -58,9 +60,8 @@ Before commercial release, the owner should have counsel review this process and
 ## 3a. Machine-specific deny list
 `CLEANROOM-DENY.txt` (repo root) lists exact paths on the main development machine that must never be read,
 searched or opened — notably the Unreal Engine source checkout at `<workspace>`
-and the old engine-project directory `DO27/` of the Direct Order 27 repository, in every commit, branch and
-worktree, history included (ADR-8012 A-2). DO27's own `CLEANROOM-DENY.txt` applies as well. Rules for what in
-DO27 may be read or copied are in `specs/25` § 2 and § 3d.
+and the directories of the owner's other projects that the file names; its rules cover every commit, branch and
+worktree of those, history included.
 
 ## 3b. Behavior-only specs from copyleft source (ADR-1441)
 Narrow exception to § 3.2, recorded in ADR-1441 (owner, 2026-10-23). For features listed in `docs/provenance.md`
@@ -76,16 +77,14 @@ names; other engines' names never appear in Regia text; a spec writer (never a b
 Regia terms and the glossary; builders read only the Regia spec; provenance rows cite the public page URLs, not the set's
 files. Ten hazard files are excluded or scrubbed (list in ADR-1526). §§ 3, 3a and 3b are unchanged.
 
-## 3d. Code from Direct Order 27 (ADR-8012, owner 2026-11-16)
-The owner's exception to "requirements only": engine-general Rust from the owner's own game may be copied into
-Regia so that DO27 can switch to Regia's crates. Only files a DO27 handover manifest or audit names, of class P3
-(or P2 after the per-file review), with the binding marks *as-is*, *adapt* (a named issue) or *requirements*
-(never copied). Never: P4 (baseline-game values), P5 (privacy files), crypto, non-Rust sources (rewritten in Rust),
-anything under a deny path of either repo. Each copied file has a `[[do27]]` row in `docs/ported-sources.toml`, a
-`do27-owner-code` provenance row with `; approval: ADR-8012`, and the header
-`// Portions copied from Direct Order 27 (<crate>/<path>, commit <sha>), ADR-8012.`; DO27 identifiers are renamed and
-DO27's caps become settings. `cargo xtask notices --check` and `cargo xtask check-provenance` enforce the records.
-§§ 3, 3a, 3b and 3c are unchanged.
+## 3d. The owner's own code from sibling projects (ADR-14227)
+The owner's own code may move from a sibling project into Regia with no attribution: no license header, no
+copyright line, no URL, no `docs/ported-sources.toml` row, no notices entry and no project or tag name anywhere.
+Its `docs/provenance.md` row is `[class: owner-code]` followed by exactly "the owner's own code, moved from a
+sibling project without attribution (project ruling 12-08)". Never moved: crypto, privacy files, another game's
+values, and anything under a deny path of either project. Project identifiers are renamed and project caps become
+settings. Third-party code is not covered: it keeps its license and attribution (§ 2). §§ 3, 3a, 3b and 3c are
+unchanged.
 
 ## 4. Agent procedure
 

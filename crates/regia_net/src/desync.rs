@@ -98,7 +98,7 @@ pub struct ProbeRows {
     pub rows: Vec<SubsystemRow>,
 }
 
-/// The last [`ROW_RING_TICKS`] ticks of a simulation's subsystem hashes (spec 120 § 7.6, a DO27 design).
+/// The last [`ROW_RING_TICKS`] ticks of a simulation's subsystem hashes (spec 120 § 7.6, a partner game design).
 ///
 /// Recording a tick at or before the newest one (a replay, a state transfer) first drops the rows
 /// from that tick on, so the ring always holds the history the simulation has now. Once full it

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Audio-zone mouths from the cells' portals (stage 2; `docs/specs/25-sim-bridge-and-do27.md`
-//! § 7.6 and § 7.7). DO27's bake lists each cavity's mouths in `regia_audio::AudioZonePortals`
+//! Audio-zone mouths from the cells' portals (stage 2; `docs/specs/25-sim-bridge.md`
+//! § 7.6 and § 7.7). A partner game's bake lists each cavity's mouths in `regia_audio::AudioZonePortals`
 //! (zone-local). A map that already ships `<map>.viscells.ron` has those mouths as portals:
 //! [`audio_zone_mouths`] derives them so the bake does not author them twice.
 //!

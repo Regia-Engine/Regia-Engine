@@ -2,7 +2,7 @@
 
 `regia_detsim::hover` is a hover hull's movement for a lockstep simulation: one pure function per
 fixed tick, the same bits on every OS and CPU architecture (ADR-8012 A-4, ADR-8079). It is the hover
-step of Direct Order 27, moved into Regia with neutral parameter names; its arithmetic is unchanged,
+step of a partner game, moved into Regia with neutral parameter names; its arithmetic is unchanged,
 so a game that passes the same parameters gets the same bits. The engine's own default hull and every
 default number are Regia's (ADR-8164); a game passes its own hull at runtime.
 

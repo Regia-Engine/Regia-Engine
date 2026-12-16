@@ -492,7 +492,7 @@ pub fn resolve_lod_screen_sizes(
 mod tests {
     use super::*;
 
-    const DO27: &str = r#"
+    const PARTNER: &str = r#"
 version = 1
 
 [classes]
@@ -514,8 +514,8 @@ class = "battle"
 "#;
 
     #[test]
-    fn parses_the_do27_classes_and_assigns_by_glob_and_extras() {
-        let (table, warnings) = LodClassTable::parse(DO27);
+    fn parses_the_partner_classes_and_assigns_by_glob_and_extras() {
+        let (table, warnings) = LodClassTable::parse(PARTNER);
         assert!(warnings.is_empty(), "{warnings:?}");
         let table = table.expect("table");
         assert_eq!(table.classes.len(), 7);
@@ -743,7 +743,7 @@ class = "good"
 
     #[test]
     fn an_unknown_class_warns_and_keeps_the_defaults() {
-        let (table, _) = LodClassTable::parse(DO27);
+        let (table, _) = LodClassTable::parse(PARTNER);
         let bytes = glb(
             r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"name":"R","extras":{"lod_class":"dropship"}}]}"#,
         );
@@ -790,7 +790,7 @@ class = "good"
 
     #[test]
     fn assign_globs_match_ignoring_ascii_case() {
-        let (table, _) = LodClassTable::parse(DO27);
+        let (table, _) = LodClassTable::parse(PARTNER);
         let table = table.expect("table");
         assert_eq!(
             table.class_for("assets/Units/Light/Skimmer/Hull.GLB", None),

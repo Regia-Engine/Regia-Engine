@@ -884,30 +884,110 @@ pub(crate) fn pinned_section(
                     };
                     let label = path.rsplit('.').next().unwrap_or(path);
                     let shown = options.attrs.display_name.unwrap_or(label);
-                    let response = ui.add(egui::Label::new(shown).sense(egui::Sense::click()));
-                    super::reflect_ui::field_context_menu(&response, |ui| {
-                        if crate::agent_parity::action_button_text(
+                    let mirrored = crate::l10n::mirrored();
+                    let draw_label = |ui: &mut egui::Ui, context: &mut super::InspectorContext| {
+                        let response = ui.add(egui::Label::new(shown).sense(egui::Sense::click()));
+                        super::reflect_ui::field_context_menu(&response, |ui| {
+                            if crate::agent_parity::action_button_text(
+                                ui,
+                                &crate::agent_parity::INSPECTOR_PIN_FIELD,
+                                tr!("ed-inspector-unpin-from-top", "Unpin from top"),
+                            )
+                            .clicked()
+                            {
+                                context.request_pin(path, false);
+                                ui.close();
+                            }
+                        });
+                    };
+                    if mirrored {
+                        super::InspectorUi::new(registry, context).ui_at_path(
+                            field,
+                            path,
                             ui,
-                            &crate::agent_parity::INSPECTOR_PIN_FIELD,
-                            tr!("ed-inspector-unpin-from-top", "Unpin from top"),
-                        )
-                        .clicked()
-                        {
-                            context.request_pin(path, false);
-                            ui.close();
-                        }
-                    });
-                    super::InspectorUi::new(registry, context).ui_at_path(
-                        field,
-                        path,
-                        ui,
-                        id.with(path.as_str()),
-                        &options,
-                    );
+                            id.with(path.as_str()),
+                            &options,
+                        );
+                        draw_label(ui, context);
+                    } else {
+                        draw_label(ui, context);
+                        super::InspectorUi::new(registry, context).ui_at_path(
+                            field,
+                            path,
+                            ui,
+                            id.with(path.as_str()),
+                            &options,
+                        );
+                    }
                     ui.end_row();
                 }
             });
         });
+}
+
+/// The fields an extension's inspector registered to draw as rows while a filter is on: the
+/// reflect paths to draw (`paths`) and which of them are pinned to the top (`pinned`), for
+/// `component`.
+pub(crate) struct ExtensionRows<'a> {
+    pub(crate) component: &'a str,
+    pub(crate) paths: &'a [String],
+    pub(crate) pinned: &'a [String],
+}
+
+/// Draws the fields in `rows` of `value` as reflected rows in a grid, each label with a menu that
+/// pins or unpins it (`filter` gives the search highlight). Used for the fields an extension's
+/// inspector registered while a filter is on, since the extension's own widget cannot be filtered.
+pub(crate) fn field_rows(
+    ui: &mut egui::Ui,
+    registry: &regia_ecs::reflect::TypeRegistry,
+    context: &mut super::InspectorContext,
+    value: &mut dyn regia_ecs::reflect::PartialReflect,
+    rows: ExtensionRows<'_>,
+    filter: Option<&super::search::RowFilter>,
+) {
+    use regia_ecs::reflect::ReflectPath as _;
+    let id = egui::Id::new(("inspector_field_rows", rows.component));
+    egui::Grid::new(id).num_columns(2).show(ui, |ui| {
+        for path in rows.paths {
+            let options = pinned_field_options(rows.component, value, path);
+            let Ok(field) = path.as_str().reflect_element_mut(value) else {
+                continue;
+            };
+            let label = path.rsplit('.').next().unwrap_or(path);
+            let shown = options.attrs.display_name.unwrap_or(label);
+            let positions = filter
+                .and_then(|filter| filter.highlight(path))
+                .unwrap_or_default();
+            let text = super::search::highlighted(ui, shown, positions);
+            let response = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+            let is_pinned = rows.pinned.contains(path);
+            super::reflect_ui::field_context_menu(&response, |ui| {
+                let text = if is_pinned {
+                    tr!("ed-inspector-unpin-from-top", "Unpin from top")
+                } else {
+                    tr!("ed-inspector-pin-to-top", "Pin to top")
+                };
+                if crate::agent_parity::action_button_text(
+                    ui,
+                    &crate::agent_parity::INSPECTOR_PIN_FIELD,
+                    text,
+                )
+                .clicked()
+                {
+                    context.request_pin(path, !is_pinned);
+                    ui.close();
+                }
+            });
+            super::InspectorUi::new(registry, context).ui_at_path(
+                field,
+                path,
+                ui,
+                id.with(path.as_str()),
+                &options,
+            );
+            ui.end_row();
+        }
+    });
 }
 
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;

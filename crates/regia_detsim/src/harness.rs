@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/harness.rs, commit d6ed37677), ADR-8012.
-// Adapt: host-owned bootstrap/state through F-02, portable full-state hash, bounded
-// u32 tick numbering and recoverable errors instead of unbounded stepping (ADR-8151).
 
 //! Seed → host bootstrap → fixed steps → fingerprint, using F-02 scenarios.
 //!

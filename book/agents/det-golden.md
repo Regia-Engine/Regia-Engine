@@ -297,6 +297,9 @@ comes from the simulation.
 The goldens are per build configuration: `crates/regia_physics/goldens/crossarch/` for builds with
 `physics-cross-platform-determinism`, `crates/regia_physics/goldens/crossarch_default/` for builds
 without it. A runner sets `REGIA_DET_GOLDEN_DIR` to the directory holding both.
+The ray-cast car steers through the deterministic kernel on the default `phys_v2` build and through
+rapier on the rapier backend (`--no-default-features --features rapier`), so on that backend the
+scenario is named `rapier_ray_car_rapier_backend` and checks its own golden (ADR-15671).
 
 ```sh
 cargo test -p regia_physics --features physics-cross-platform-determinism --test crossarch_golden -- --nocapture

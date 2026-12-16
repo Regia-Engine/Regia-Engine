@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT-0
-//! The hitch soak (`specs/27` § 2.4, `do27_chase --soak`): a long scripted drive over every
-//! region of a DO27 map through the full runtime frame, with the events that make a game
+//! The hitch soak (`specs/27` § 2.4, `partner_chase --soak`): a long scripted drive over every
+//! region of a partner map through the full runtime frame, with the events that make a game
 //! hitch — camera cuts (the plate cameras and teleports across the map), time-of-day jumps,
 //! scatter tiles streaming in and out, set pieces entering view, decals and VFX spawned.
 //!
@@ -18,7 +18,7 @@ use regia_vfx::{Decal, DecalPool, VfxGpu, VfxProfile, VfxScene};
 
 use crate::LookdevError;
 use crate::chase::{DT, SPEED};
-use crate::do27::sun_toward;
+use crate::partner::sun_toward;
 
 /// Bit in [`SoakPose::events`]: the camera cut this frame.
 pub const EVENT_CUT: u8 = 1;
@@ -350,7 +350,7 @@ impl SoakVfx {
 
     /// A permanent `n`×`n` grid of 4 m decals every `spacing` metres around `center` (the pool
     /// keeps the newest [`VfxProfile::decal_capacity`]), for a
-    /// frame whose decal-receiver pass covers a whole view (`do27_chase --decals`). Every
+    /// frame whose decal-receiver pass covers a whole view (`partner_chase --decals`). Every
     /// other decal accepts terrain only, so the receiver's layers decide what it covers;
     /// the rest fade with the receiver normal.
     pub fn spawn_decal_grid(

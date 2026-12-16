@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Spec 120 § 6.3 (N209, ADR-8217), the DO27 scenario on the prediction path: late inputs under
+//! Spec 120 § 6.3 (N209, ADR-8217), the partner scenario on the prediction path: late inputs under
 //! 0-300 ms per-peer latency with bursts, a blackout and duplicates lose or double no press. The
 //! input counts its presses and overrides `NetInput::merge_late` to add them (two presses merged
 //! into one tick stay two), as a game with one-shot fields does. Same rig and conditions as
@@ -160,7 +160,7 @@ fn feed(
 
 /// The bad-wifi shape on one direction: 0-30 ms jitter (0 or 1 extra tick at 60 Hz), 1 % random
 /// loss plus Gilbert-Elliott bursts (good -> bad 1 %, bad -> good 30 %, 60 % loss while bad).
-/// `extra` adds a per-peer delay in ticks (the per-peer latency of the DO27 scenario).
+/// `extra` adds a per-peer delay in ticks (the per-peer latency of the partner scenario).
 struct BadWifi {
     rng: SplitMix64,
     bad: bool,
@@ -330,7 +330,7 @@ fn check_presses(hub: &LoopbackHub, label: &str) -> usize {
     events
 }
 
-// ---- the DO27 scenario -------------------------------------------------------------------------
+// ---- the partner scenario -------------------------------------------------------------------------
 
 /// Per-peer latency: peer 1 none, peer 2 6 ticks, peer 3 12, peer 4 18 (300 ms); plus a one-second
 /// blackout from step 5,000 whose input is queued and flushed at its end.
@@ -344,7 +344,7 @@ fn latency_and_blackout(peer: PeerId, step: u64) -> u64 {
     latency + blackout
 }
 
-/// The DO27 scenario (spec 120 § 6.3) on the prediction path: no press is lost or doubled, with
+/// The partner scenario (spec 120 § 6.3) on the prediction path: no press is lost or doubled, with
 /// the late copies merged into later ticks. At the base a command that missed its tick was dropped.
 #[test]
 fn late_inputs_under_per_peer_latency_bursts_a_blackout_and_duplicates_keep_every_press() {

@@ -800,12 +800,19 @@ pub fn mm_panel(ui: &mut egui::Ui, world: &mut World) {
         ui.add(
             egui::DragValue::new(&mut k)
                 .range(1..=MAX_CANDIDATES)
-                .prefix("top "),
+                .prefix(tr!("ed-mm-panel-top-prefix", "top ")),
         );
         panel.candidates = k;
         let frozen = panel.frozen.is_some();
         if ui
-            .selectable_label(frozen, if frozen { "Frozen" } else { "Freeze" })
+            .selectable_label(
+                frozen,
+                if frozen {
+                    tr!("ed-mm-panel-frozen", "Frozen")
+                } else {
+                    tr!("ed-mm-panel-freeze", "Freeze")
+                },
+            )
             .clicked()
         {
             let _ = panel.freeze(world, !frozen);
@@ -863,7 +870,15 @@ pub fn mm_panel(ui: &mut egui::Ui, world: &mut World) {
                 .show(ui, |ui| draw_cost_parts(ui, &snapshot, &tokens));
         }
         Err(e) => {
-            ui.colored_label(tokens.muted, e.message.clone());
+            let text = if e.code.ends_with("no_character") {
+                tr!(
+                    "ed-mm-panel-no-character",
+                    "no entity has a MotionMatching component"
+                )
+            } else {
+                e.message.clone()
+            };
+            ui.colored_label(tokens.muted, text);
         }
     }
     if let Some(entity) = panel.target(world)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `terrain.apply_operator` (DO27 absorb row C-18, ADR-8465, `book/agents/terrain-ops.md`): runs one
+//! `terrain.apply_operator` (partner absorb row C-18, ADR-8465, `book/agents/terrain-ops.md`): runs one
 //! heightfield operator of [`regia_terrain::ops`] (terrace, crater, flatten_pad, domain_warp, noise)
 //! over the first terrain, or a sample window of it, and queues the changed samples through the
 //! runtime height-patch queue that `terrain.patch_heights` uses (drawn terrain, CPU map and

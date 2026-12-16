@@ -179,6 +179,8 @@ impl InspectorImpls {
         self.add::<std::ops::RangeInclusive<f32>>();
         self.add::<std::ops::RangeInclusive<f64>>();
         self.insert::<regia_scene::components::Layers>(scene_layers_ui);
+        self.insert::<regia_framework::tags::TagContainer>(crate::tag_manager::tag_container_ui);
+        self.insert::<regia_framework::tags::Tag>(crate::tag_manager::tag_ui);
     }
 
     fn register_glam(&mut self) {
@@ -327,8 +329,35 @@ pub fn display_number<T: egui::emath::Numeric>(
 ) -> bool {
     let default_speed = if T::INTEGRAL { 0.25 } else { 0.05 };
     let before = *value;
+    // Up/Down and the wheel step the focused field before it is drawn (`number_steps`).
+    // A drag value is the next widget, so its id is `next_auto_id` here. A slider's number is a
+    // separate drag value beside the rail: the rail's id is not that number's id.
+    let step_speed = if options.speed != 0.0 {
+        f64::from(options.speed)
+    } else {
+        match options.display {
+            NumberDisplay::Drag => default_speed,
+            NumberDisplay::Slider => {
+                let min = options.min.map_or(0.0, |min| min.to_f64());
+                let max = options.max.map_or(1.0, |max| max.to_f64());
+                ((max - min).abs() / 100.0).max(f64::MIN_POSITIVE)
+            }
+        }
+    };
     let mut changed = match options.display {
         NumberDisplay::Drag => {
+            let field_id = ui.next_auto_id();
+            let drag_speed = modified_speed(step_speed, ui.input(|i| i.modifiers));
+            if let Some(stepped) = super::number_steps::before_field(
+                ui,
+                field_id,
+                value.to_f64(),
+                step_speed,
+                drag_speed,
+                T::INTEGRAL,
+            ) {
+                *value = T::from_f64(stepped);
+            }
             let current = value.to_f64();
             let refused: std::cell::RefCell<Option<super::expr::ExprError>> = std::cell::RefCell::new(None);
             let suffix = options.suffix.as_str();
@@ -378,6 +407,7 @@ pub fn display_number<T: egui::emath::Numeric>(
             }
             widget = widget.speed(modified_speed(base_speed, modifiers));
             let mut response = ui.add(widget);
+            super::number_steps::after_field(ui, &response);
             // A vector lane or an Euler axis says which one it is (KI-ED-108); a reader hears
             // `translation x`, not an unnamed spin button.
             if let Some(spoken) = ui.data_mut(|data| data.remove_temp::<String>(lane_name_id())) {
@@ -434,9 +464,38 @@ pub fn display_number<T: egui::emath::Numeric>(
         NumberDisplay::Slider => {
             let min = options.min.unwrap_or_else(|| T::from_f64(0.0));
             let max = options.max.unwrap_or_else(|| T::from_f64(1.0));
-            let response = ui.add(egui::Slider::new(value, min..=max));
-            super::field_doc::attach(ui, &response);
-            response.changed()
+            let modifiers = ui.input(|i| i.modifiers);
+            // The rail maps the pointer's position to the value, so it hides the pointer and does
+            // not wrap it. The number beside the rail is a drag value, and it takes the keys, the
+            // wheel and the scrub wrap.
+            let widget_speed = modified_speed(step_speed, modifiers);
+            let mut slider_changed = false;
+            ui.horizontal(|ui| {
+                let rail = ui.add(egui::Slider::new(value, min..=max).show_value(false));
+                super::number_steps::hide_pointer_while_scrubbed(ui, &rail);
+                super::field_doc::attach(ui, &rail);
+                let field_id = ui.next_auto_id();
+                let at = value.to_f64();
+                if let Some(stepped) =
+                    super::number_steps::before_field(ui, field_id, at, step_speed, widget_speed, T::INTEGRAL)
+                {
+                    *value = T::from_f64(stepped);
+                }
+                let response = ui.add(egui::DragValue::new(value).speed(widget_speed).range(min..=max));
+                super::number_steps::after_field(ui, &response);
+                if let Some(spoken) = ui.data_mut(|data| data.remove_temp::<String>(lane_name_id())) {
+                    crate::a11y_bridge::name_node(&response, &spoken);
+                }
+                super::field_doc::attach(ui, &response);
+                let mut number_changed = response.changed() || value.to_f64() != at;
+                if number_changed && response.dragged() && modifiers.command {
+                    let step = snap_step(options.speed, T::INTEGRAL);
+                    *value = T::from_f64(snap_to_step(value.to_f64(), step));
+                    number_changed = value.to_f64() != at;
+                }
+                slider_changed = rail.changed() || number_changed;
+            });
+            slider_changed
         }
     };
     if let Some(min) = options.min
@@ -451,6 +510,8 @@ pub fn display_number<T: egui::emath::Numeric>(
         *value = max;
         changed = true;
     }
+    // A key or wheel step moved the value before the field drew.
+    changed |= value.to_f64() != before.to_f64();
     // Typed text such as `inf`, `nan` or `1e40` (past f32) would put a non-finite number into
     // the field (found by the monkey test, ADR-3290): keep the old value instead.
     if !value.to_f64().is_finite() {
@@ -1119,18 +1180,29 @@ fn asset_picker(
                     egui::vec2(PICKER_THUMB, PICKER_THUMB),
                 )));
             }
+            let before = value.clone();
             let response = ui.add(
                 egui::TextEdit::singleline(value)
                     .hint_text(filter)
                     .desired_width(180.0),
             );
+            // Pasted reference text (`asset:<id>`, Copy ▸ Copy reference) is resolved to the asset
+            // it names after the draw; the field keeps its value until then.
+            if response.changed() && crate::content_copy_forms::is_reference(value) {
+                let text = std::mem::replace(value, before.clone());
+                env.context.pickers.request(PickerRequest::PasteReference {
+                    field: env.context.path().to_owned(),
+                    filter: filter.to_owned(),
+                    text,
+                });
+            }
             let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &name)
                 .on_hover_text(tr!(
                     "ed-inspector-asset-drop-one-from-the",
                     "Asset ({ $filter }); drop one from the Content Browser",
                     filter = filter
                 ));
-            if response.changed() {
+            if response.changed() && *value != before {
                 changed = true;
                 ui.data_mut(|data| data.remove::<String>(refusal_id));
             }
@@ -1430,7 +1502,8 @@ impl InspectorPrimitive for regia_ecs::prelude::Entity {
 }
 
 /// An entity reference field: the entity, an eyedropper (click it, then an entity in the
-/// viewport or the Outliner; Esc cancels) and **Clear** (ADR-7786).
+/// viewport or the Outliner; Esc cancels), **Clear** (ADR-7786) and **Paste reference**
+/// (ADR-13232).
 fn entity_field(
     value: &mut regia_ecs::prelude::Entity,
     ui: &mut egui::Ui,
@@ -1502,6 +1575,32 @@ fn entity_field(
         .clicked()
         {
             *value = regia_ecs::prelude::Entity::PLACEHOLDER;
+            changed = true;
+            context.record(true);
+        }
+        // Paste reference (ADR-13232): the entity the Outliner's Copy reference named.
+        let copied = context.pickers.copied_entity;
+        let paste = ui.add_enabled(
+            copied.is_some_and(|copied| copied != *value),
+            egui::Button::new(tr!("ed-inspector-paste-reference", "Paste reference")),
+        );
+        let paste = crate::a11y_audit::name(
+            paste,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-inspector-paste-reference-for",
+                "Paste the copied entity reference into { $name }",
+                name = name
+            ),
+        )
+        .on_hover_text(tr!(
+            "ed-inspector-paste-reference-hint",
+            "Sets this field to the entity of the last Outliner Copy reference"
+        ));
+        if paste.clicked()
+            && let Some(copied) = copied
+        {
+            *value = copied;
             changed = true;
             context.record(true);
         }
@@ -1781,10 +1880,19 @@ impl RotationEdit for YawPitchRoll {
     fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let (yaw, pitch, roll) = &mut self.0;
         let mut changed = false;
+        let mirrored = crate::l10n::mirrored();
         egui::Grid::new("ypr grid").show(ui, |ui| {
             for (label, angle) in [("Yaw", yaw), ("Pitch", pitch), ("Roll", roll)] {
-                ui.label(label);
-                changed |= ui.drag_angle(angle).changed();
+                let mut draw_angle = |ui: &mut egui::Ui| {
+                    changed |= ui.drag_angle(angle).changed();
+                };
+                if mirrored {
+                    draw_angle(ui);
+                    ui.label(label);
+                } else {
+                    ui.label(label);
+                    draw_angle(ui);
+                }
                 ui.end_row();
             }
         });
@@ -1814,18 +1922,36 @@ impl RotationEdit for AxisAngle {
     fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let (axis, angle) = &mut self.0;
         let mut changed = false;
+        let mirrored = crate::l10n::mirrored();
         egui::Grid::new("axis-angle quat").show(ui, |ui| {
-            ui.label(tr!("ed-inspector-axis", "Axis"));
-            ui.horizontal(|ui| {
-                for (i, prefix) in ["x ", "y ", "z "].into_iter().enumerate() {
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut axis[i]).speed(0.01).prefix(prefix))
+            let mut draw_axis = |ui: &mut egui::Ui, changed: &mut bool| {
+                ui.horizontal(|ui| {
+                    for (i, prefix) in ["x ", "y ", "z "].into_iter().enumerate() {
+                        *changed |= super::number_steps::drag(ui, &mut axis[i], 0.01, |ui, v| {
+                            ui.add(egui::DragValue::new(v).speed(0.01).prefix(prefix))
+                        })
                         .changed();
-                }
-            });
+                    }
+                });
+            };
+            if mirrored {
+                draw_axis(ui, &mut changed);
+                ui.label(tr!("ed-inspector-axis", "Axis"));
+            } else {
+                ui.label(tr!("ed-inspector-axis", "Axis"));
+                draw_axis(ui, &mut changed);
+            }
             ui.end_row();
-            ui.label(tr!("ed-inspector-angle", "Angle"));
-            changed |= ui.drag_angle(angle).changed();
+            let mut draw_angle = |ui: &mut egui::Ui| {
+                changed |= ui.drag_angle(angle).changed();
+            };
+            if mirrored {
+                draw_angle(ui);
+                ui.label(tr!("ed-inspector-angle", "Angle"));
+            } else {
+                ui.label(tr!("ed-inspector-angle", "Angle"));
+                draw_angle(ui);
+            }
             ui.end_row();
         });
         changed
@@ -1882,12 +2008,14 @@ fn euler_axes_ui(value: &mut Quat, ui: &mut egui::Ui, env: &mut InspectorUi<'_>)
         for (index, lane) in lanes.iter().enumerate() {
             mixed_marker(ui, env.context.lane_mixed(lane));
             let before = euler[index];
-            let drag = ui.add(
-                egui::DragValue::new(&mut euler[index])
-                    .speed(1.0)
-                    .prefix(format!("{lane} "))
-                    .suffix("°"),
-            );
+            let drag = super::number_steps::drag(ui, &mut euler[index], 1.0, |ui, v| {
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed(1.0)
+                        .prefix(format!("{lane} "))
+                        .suffix("°"),
+                )
+            });
             crate::a11y_bridge::name_node(&drag, &lane_spoken_name(env, lane));
             let lane_changed = drag.changed();
             // The raw drag accepts `inf` / `nan` / `1e40`. Yaw-pitch-roll and axis-angle already
@@ -1940,7 +2068,9 @@ pub fn quat_ui(
             let mut changed = false;
             ui.horizontal(|ui| {
                 for (i, prefix) in ["x ", "y ", "z ", "w "].into_iter().enumerate() {
-                    let drag = ui.add(egui::DragValue::new(&mut raw[i]).speed(0.01).prefix(prefix));
+                    let drag = super::number_steps::drag(ui, &mut raw[i], 0.01, |ui, v| {
+                        ui.add(egui::DragValue::new(v).speed(0.01).prefix(prefix))
+                    });
                     crate::a11y_bridge::name_node(&drag, &lane_spoken_name(&env, prefix.trim_end()));
                     changed |= drag.changed();
                 }
@@ -2061,14 +2191,15 @@ pub(crate) fn color_ui_in(
                         });
                         mixed_marker(ui, mixed);
                         let before = *channel;
-                        let edited = ui
-                            .add(
-                                egui::DragValue::new(channel)
+                        let edited = super::number_steps::drag(ui, channel, 0.01, |ui, v| {
+                            ui.add(
+                                egui::DragValue::new(v)
                                     .speed(0.01)
                                     .range(0.0..=f32::MAX)
                                     .prefix(prefix),
                             )
-                            .changed();
+                        })
+                        .changed();
                         if edited && *channel != before {
                             channel_changed[index] = true;
                         }

@@ -71,6 +71,18 @@ impl<'a, T> SyncSlice<'a, T> {
         self.ptr
     }
 
+    /// Borrow a shared contiguous subslice `range`.
+    ///
+    /// # Safety
+    /// `range` must lie within `0..self.len()`, and no thread may mutably access any element in
+    /// `range` for the duration of the returned borrow.
+    #[inline(always)]
+    pub unsafe fn subslice_ref(self, range: Range<usize>) -> &'a [T] {
+        debug_assert!(range.start <= range.end && range.end <= self.len);
+        // SAFETY: caller upholds bounds and immutability during the shared borrow.
+        unsafe { core::slice::from_raw_parts(self.ptr.add(range.start), range.end - range.start) }
+    }
+
     /// Borrow a disjoint contiguous subslice `range`.
     ///
     /// # Safety
@@ -102,14 +114,36 @@ impl SyncSlice<'_, BodyState> {
     /// writes any body read by this contact.
     #[inline(always)]
     pub fn read_body_1based(self, index_1based: i32) -> BodyState {
-        if index_1based == 0 {
-            BodyState::IDENTITY
+        let source = if index_1based == 0 {
+            core::ptr::from_ref(&BodyState::IDENTITY)
         } else {
             let idx = (index_1based - 1) as usize;
             debug_assert!(idx < self.len);
-            // SAFETY: graph coloring guarantees no other thread writes this body in the same color;
-            // non-dynamic bodies are never written by any thread.
-            unsafe { self.ptr.add(idx).read() }
+            self.as_ptr().wrapping_add(idx)
+        };
+        // SAFETY: the identity is immutable. Coloring excludes writers to the selected
+        // dynamic body, and all workers read non-dynamic bodies without writing them.
+        unsafe { source.read() }
+    }
+
+    /// Read linear and angular velocities for one body by 1-based awake index (`0` returns zero).
+    ///
+    /// Avoids loading `dp` and `dq` in velocity-only stages.
+    #[inline(always)]
+    pub fn read_body_vel_1based(self, index_1based: i32) -> (Vec3, Vec3) {
+        if index_1based == 0 {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let idx = (index_1based - 1) as usize;
+        debug_assert!(idx < self.len);
+        // SAFETY: coloring excludes writers to the selected dynamic body, and all workers read
+        // non-dynamic bodies without writing them.
+        unsafe {
+            let p = self.ptr.add(idx);
+            (
+                core::ptr::addr_of!((*p).v).read(),
+                core::ptr::addr_of!((*p).w).read(),
+            )
         }
     }
 
@@ -136,32 +170,54 @@ impl SyncSlice<'_, BodyState> {
 }
 
 impl SyncSlice<'_, Contact> {
-    /// Store accumulated impulses into one contact's manifold by contact id.
+    /// Hint the CPU to pull the hot manifold lines of `contact_id` into L1 before impulse store.
+    #[inline(always)]
+    pub fn prefetch_contact(self, contact_id: i32) {
+        let idx = contact_id as usize;
+        if idx < self.len {
+            // SAFETY: pointer is in-bounds of the backing contact slice; prefetch only hints cache.
+            unsafe {
+                let p = self.ptr.add(idx).cast::<u8>();
+                super::wide::lanes::prefetch_read(p);
+                super::wide::lanes::prefetch_read(p.add(128));
+            }
+        }
+    }
+
+    /// Store accumulated impulses at `(contact_id, manifold_index)`.
     ///
     /// Safe when each live contact id is written by at most one work branch worker during the store stage
     /// (guaranteed because every touching contact appears in exactly one graph color at most once).
     #[inline(always)]
     pub fn store_manifold_impulses(
         self,
-        contact_id: i32,
+        (contact_id, manifold_index): (i32, usize),
         friction_impulse: Vec3,
         twist_impulse: f32,
         rolling_impulse: Vec3,
-        normal_impulses: &[f32],
-        total_normal_impulses: &[f32],
+        point_impulses: &[[f32; 3]; crate::constants::MAX_MANIFOLD_POINTS],
     ) {
         let idx = contact_id as usize;
         debug_assert!(idx < self.len);
         // SAFETY: each touching contact id appears once in the constraint graph, so concurrent
         // stores touch strictly disjoint `Contact` slots.
         unsafe {
-            let m = &mut (*self.ptr.add(idx)).sim.manifold;
+            let sim = &mut (*self.ptr.add(idx)).sim;
+            let m = if manifold_index == 0 && sim.manifold_count <= 1 {
+                &mut sim.manifold
+            } else {
+                sim.manifold_mut(manifold_index)
+            };
             m.friction_impulse = friction_impulse;
             m.twist_impulse = twist_impulse;
             m.rolling_impulse = rolling_impulse;
-            for j in 0..m.point_count {
-                m.points[j].normal_impulse = normal_impulses[j];
-                m.points[j].total_normal_impulse = total_normal_impulses[j];
+            for (point, &[normal, support, total]) in m.points[..m.point_count].iter_mut().zip(point_impulses)
+            {
+                point.normal_impulse = normal;
+                point.support_impulse = support;
+                point.total_normal_impulse = total;
+                // Hit-event contacts use scalar storage; grouped rows clear the approach speed.
+                point.normal_velocity = 0.0;
             }
         }
     }

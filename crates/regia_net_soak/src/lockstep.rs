@@ -18,7 +18,9 @@ use std::net::SocketAddr;
 use regia_detsim::float::{canonical, det_clamp, det_max};
 use regia_detsim::math;
 use regia_net::desync::{BundleFrame, BundleSnapshot, DesyncHash, DesyncReplay, DesyncReport, GameIdentity};
-use regia_net::lockstep::net::{LockstepCarrier, host_receive, seat_receive, send_host, send_seat};
+use regia_net::lockstep::net::{
+    LockstepCarrier, SeatLink, SeatPeers, host_receive, seat_receive, send_host, send_seat,
+};
 use regia_net::lockstep::replay::{LsReplayHeader, LsReplaySettings, LsReplayWriter, ReplayAbortInfo};
 use regia_net::lockstep::{
     DesyncVerdict, HostEvent, HostRole, InputRules, LockstepConfig, LockstepFrame, LockstepHost,
@@ -32,8 +34,8 @@ use regia_net::{
 use regia_rules::pause::{PauseCtl, PauseEvent, PausePolicy, PauseRoles};
 use serde::{Deserialize, Serialize};
 
-use crate::impair::{IP_UDP_OVERHEAD, ImpairedNet, ImpairedSocket, SoakRng};
-use crate::profiles::Profile;
+use crate::impair::{IP_UDP_OVERHEAD, ImpairedNet, ImpairedSocket, LinkSpec, SoakRng};
+use crate::profiles::{OUTAGE_RESUME_GRACE_MS, Profile};
 
 /// The lockstep sample game: its only message is a lockstep payload.
 #[derive(Debug, Clone, Copy)]
@@ -156,7 +158,7 @@ pub struct InputMix {
 
 impl InputMix {
     /// An order-driven match: seats mostly hold their input and issue commands (the engine's
-    /// stand-in for Direct Order 27's recorded mix, which is not in this repository).
+    /// stand-in for a partner game's recorded mix, which is not in this repository).
     pub const ORDERS: Self = Self {
         aim_per_mille: 80,
         move_per_mille: 30,
@@ -1044,10 +1046,25 @@ pub struct LockstepScenario {
     /// cycle every [`PAUSE_CYCLE_MS`] ([`pause_cycle`]). The results land in
     /// [`LockstepRecord::pause`].
     pub pause: bool,
+    /// A seat drops mid-run and returns on its transport resume ticket (`lockstep-mix+rejoin`):
+    /// the server keeps a timed-out peer dormant for [`REJOIN_RESUME_GRACE_MS`], the seat
+    /// [`Self::rejoin_seat`] names is dropped [`REJOIN_AT_MS`] after the frame clock starts, and
+    /// it returns once the server holds its peer dormant. What the return showed lands in
+    /// [`LockstepRecord::rejoins`].
+    pub rejoin: bool,
 }
 
 /// Virtual milliseconds between two scripted pause cycles of a `+pause` run.
 pub const PAUSE_CYCLE_MS: u64 = 20_000;
+/// When the `+rejoin` seat is dropped, virtual milliseconds after the frame clock starts: past
+/// the network policy's `min_running_s` (5 s), like the first pause cycle.
+pub const REJOIN_AT_MS: u64 = 8_000;
+/// How long the server of a `+rejoin` run holds a timed-out peer dormant
+/// (`ServerConfig::resume_grace_ms`): the 60 s of the outage profiles.
+pub const REJOIN_RESUME_GRACE_MS: u64 = OUTAGE_RESUME_GRACE_MS;
+/// Virtual milliseconds a `+rejoin` run waits for the dropped seat's peer to go dormant (the
+/// transport's silence timeout is 20 s) before it returns the seat anyway.
+pub const REJOIN_DORMANT_WAIT_MS: u64 = 60_000;
 /// When the first pause cycle starts, virtual milliseconds after the frame clock starts: past
 /// the network policy's `min_running_s` (5 s).
 pub const PAUSE_FIRST_MS: u64 = 8_000;
@@ -1127,7 +1144,16 @@ impl LockstepScenario {
             catch_up_lagging: true,
             replay: None,
             pause: false,
+            rejoin: false,
         }
+    }
+
+    /// The seat the `+rejoin` script drops and returns ([`Self::rejoin`]): the last one, which is
+    /// always remote (a listen host plays seat 0 itself). `None` without the script, or when the
+    /// run has no remote seat to take out.
+    pub fn rejoin_seat(&self) -> Option<SeatId> {
+        let remote = self.seats > usize::from(self.host == SoakHost::Listen);
+        (self.rejoin && remote).then(|| SeatId(self.seats as u16 - 1))
     }
 
     #[cfg(feature = "desync-inject")]
@@ -1202,8 +1228,37 @@ pub struct SeatRecord {
     pub path_mirrored: u64,
 }
 
+/// One lockstep seat that dropped and came back, in virtual milliseconds.
+///
+/// `start_ms` is when the new client was created. `link_up_ms` is when that path could carry
+/// traffic again (the same instant when no outage covers the return). `connected_ms` is when
+/// `ClientEvent::Connected` fired, if it did. [`crate::report::evaluate_lockstep`] judges these
+/// against [`crate::report::RECONNECT_GRACE_MS`] when the list is not empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockstepRejoin {
+    /// Seat that rejoined.
+    pub seat: u16,
+    /// `scripted` for a planned return.
+    pub kind: String,
+    /// When the returning client was created.
+    pub start_ms: u64,
+    /// When its link was usable again.
+    pub link_up_ms: u64,
+    /// When it was connected again, if it was.
+    pub connected_ms: Option<u64>,
+    /// When the host resumed the seat on its peer's return (`ServerEvent::PeerResumed` under the
+    /// `PeerId` it held, through `LockstepHost::resume_seat`); `None` when it never connected
+    /// again or the host did not resume it. Older `result.json` files omit the field.
+    #[serde(default)]
+    pub resumed_ms: Option<u64>,
+    /// When the host saw the seat back at the live edge after its return
+    /// (`HostEvent::SeatCaughtUp`); `None` when it never got there.
+    #[serde(default)]
+    pub caught_up_ms: Option<u64>,
+}
+
 /// What one lockstep run measured.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LockstepRecord {
     /// Per-seat measurements (remote seats).
     pub seats: Vec<SeatRecord>,
@@ -1299,6 +1354,11 @@ pub struct LockstepRecord {
     /// What the multiplayer pause did (`+pause` runs only).
     #[serde(default)]
     pub pause: Option<PauseSoakRecord>,
+    /// Scripted seat rejoins: one entry for the seat a `+rejoin` run took out, whether or not it
+    /// came back. Empty on every other lockstep run, which never drops a seat. A non-empty list
+    /// is what `reconnect_within_grace` judges. Old `result.json` files omit the field.
+    #[serde(default)]
+    pub rejoins: Vec<LockstepRejoin>,
 }
 
 /// The host transport's totals over a lockstep run (see `LockstepRecord::host_link`).
@@ -1340,7 +1400,9 @@ const FRAME_MS: u64 = 16;
 
 struct SeatNode {
     seat: SeatId,
-    client: NetClient<LockGame, ImpairedSocket>,
+    /// The seat's client. `None` only while the `+rejoin` script holds the seat out of the match
+    /// ([`SeatNode::rejoin`]).
+    client: Option<NetClient<LockGame, ImpairedSocket>>,
     core: LockstepSeat<LockGame>,
     /// Under [`LockstepMode::Rollback`]: the seat predicts and rolls back; `track` mirrors its
     /// confirmed state.
@@ -1352,6 +1414,152 @@ struct SeatNode {
     first_sent: bool,
     last_step_ms: Option<u64>,
     rec: SeatRecord,
+    /// The `+rejoin` script's hold on this seat.
+    rejoin: Option<SeatRejoin>,
+}
+
+/// The `+rejoin` script's state on the seat it takes out ([`LockstepScenario::rejoin_seat`]).
+struct SeatRejoin {
+    /// The resume ticket the dropped client's accept carried.
+    ticket: [u8; regia_net::handshake::RESUME_TICKET_BYTES],
+    /// When the client was dropped, virtual milliseconds.
+    dropped_ms: u64,
+    /// What the run showed of the return, as [`LockstepRecord::rejoins`] lists it.
+    record: LockstepRejoin,
+    /// Whether the returning client was made.
+    returning: bool,
+}
+
+/// The address the `+rejoin` seat returns from: the address it started on, another port (a new
+/// socket, the way a game that lost its socket reconnects).
+fn return_addr(i: usize) -> SocketAddr {
+    let first = client_addr(i);
+    SocketAddr::new(first.ip(), first.port() + 1)
+}
+
+/// Has the host send `seat` the catch-up the driver gives a seat it stopped feeding: a checkpoint
+/// the host's own simulation holds, as the game's bytes, plus every frame since (spec 120 § 7.4).
+/// The checkpoint is the newest one at least [`CATCHUP_MIN_FRAMES`] frames before the host's next
+/// tick, so the seat has more than its first pass of frames to step once it took the state: a
+/// seat whose catch-up leaves it at the live edge counts as caught up before it sends a datagram,
+/// and the host counts the datagrams of a seat's new chain only once one said it is catching up.
+/// True when the host took it.
+fn try_catch_up(
+    s: &LockstepScenario,
+    host: &mut LockstepHost<LockGame>,
+    host_track: Option<&Track>,
+    seat: SeatId,
+    now: u64,
+) -> bool {
+    let oldest = host_track.and_then(|t| t.snapshots.first_key_value());
+    let state = host_track
+        .and_then(|t| {
+            let latest = host.tick().saturating_sub(CATCHUP_MIN_FRAMES);
+            t.snapshots.range(..=latest).next_back().or(oldest)
+        })
+        .filter(|_| s.catch_up_lagging)
+        .and_then(|(tick, sim)| serde_json::to_vec(sim).ok().map(|bytes| (*tick, bytes)));
+    let Some((tick, bytes)) = state else {
+        return false;
+    };
+    host.catch_up(seat, tick, &bytes, now).is_ok()
+}
+
+/// Frames a catch-up's state is at least behind the host's next tick: the eight frames a seat
+/// steps in its first pass after taking a state, the two it may have left when it counts as caught
+/// up, and one more.
+const CATCHUP_MIN_FRAMES: u64 = 8 + 2 + 1;
+
+/// The connection the host may send `seat`'s payloads on: its peer, unless the server holds that
+/// peer dormant (the seat keeps its binding, and a stream payload for it waits).
+fn live_peer_of(
+    peer_of: &BTreeMap<SeatId, PeerId>,
+    dormant: &BTreeSet<PeerId>,
+    seat: SeatId,
+) -> Option<PeerId> {
+    peer_of.get(&seat).copied().filter(|peer| !dormant.contains(peer))
+}
+
+/// One frame pass of the `+rejoin` script on its seat ([`LockstepScenario::rejoin_seat`]). At
+/// [`REJOIN_AT_MS`] after the frame clock starts the seat's client is dropped with its ticket;
+/// once the server holds its peer dormant, or [`REJOIN_DORMANT_WAIT_MS`] later, the returning
+/// client is made on a new socket with that ticket, on what is left of the seat's link schedule.
+fn rejoin_step(
+    node: &mut SeatNode,
+    s: &LockstepScenario,
+    net: &ImpairedNet,
+    server: &NetServer<LockGame, ImpairedSocket>,
+    peer_of: &BTreeMap<SeatId, PeerId>,
+    started_ms: Option<u64>,
+    now: u64,
+) -> io::Result<()> {
+    let Some(rejoin) = node.rejoin.as_mut() else {
+        return Ok(());
+    };
+    let i = usize::from(node.seat.0);
+    match (node.client.is_some(), rejoin.dropped_ms) {
+        // Still playing: the drop waits for its time.
+        (true, 0) => {
+            if started_ms.is_none_or(|t| now < t + REJOIN_AT_MS) {
+                return Ok(());
+            }
+            let Some(ticket) = node
+                .client
+                .take()
+                .ok_or_else(|| io::Error::other(format!("seat {i}: no client to drop")))?
+                .resume_ticket()
+            else {
+                return Err(io::Error::other(format!(
+                    "seat {i}: connected without a resume ticket to drop with"
+                )));
+            };
+            let rejoin = node
+                .rejoin
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the rejoin seat"))?;
+            rejoin.ticket = ticket;
+            rejoin.dropped_ms = now;
+            node.connected = false;
+        }
+        // Out of the match: it returns once the server holds its peer dormant.
+        (false, dropped_ms) => {
+            let dormant = server
+                .dormant_peers()
+                .any(|(peer, _)| peer_of.get(&node.seat) == Some(&peer));
+            if !dormant && now < dropped_ms.saturating_add(REJOIN_DORMANT_WAIT_MS) {
+                return Ok(());
+            }
+            let link = s.profile.client_link(i, s.duration_ms);
+            let link = LinkSpec {
+                rebinds_ms: link.rebinds_ms.iter().copied().filter(|&t| t > now).collect(),
+                ip_moves: link.ip_moves.iter().copied().filter(|&(t, _)| t > now).collect(),
+                ..link
+            };
+            let link_up_ms = link.outage_end(now).unwrap_or(now);
+            let client = NetClient::<LockGame, _>::connect(
+                net.socket(net.add_endpoint(return_addr(i), link)?),
+                server_addr(),
+                ClientConfig {
+                    name: format!("seat{i}"),
+                    resume: Some(rejoin.ticket),
+                    ..ClientConfig::default()
+                },
+                &(i as u32),
+            )
+            .map_err(|e| io::Error::other(format!("rejoin connect: {e:?}")))?;
+            let rejoin = node
+                .rejoin
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the rejoin seat"))?;
+            rejoin.record.start_ms = now;
+            rejoin.record.link_up_ms = link_up_ms;
+            rejoin.returning = true;
+            node.client = Some(client);
+        }
+        // Dropped and back: the run measures what its return did.
+        (true, _) => {}
+    }
+    Ok(())
 }
 
 /// Runs `s` and returns its measurements.
@@ -1374,6 +1582,8 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
         ServerConfig {
             max_peers: s.seats + 4,
             tick_rate_hz: config.tick_rate_hz,
+            // A `+rejoin` run returns its seat on the ticket the server holds its dormant peer for.
+            resume_grace_ms: if s.rejoin { REJOIN_RESUME_GRACE_MS } else { 0 },
             ..ServerConfig::default()
         },
         secret,
@@ -1426,9 +1636,23 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
             core.set_input_rules(lock_input_rules());
         }
         core.set_pause_policy(pause_policy.as_ref(), pause_roles.clone());
+        let rejoin = (s.rejoin_seat() == Some(seat)).then(|| SeatRejoin {
+            ticket: [0; regia_net::handshake::RESUME_TICKET_BYTES],
+            dropped_ms: 0,
+            record: LockstepRejoin {
+                seat: seat.0,
+                kind: "scripted".into(),
+                start_ms: 0,
+                link_up_ms: 0,
+                connected_ms: None,
+                resumed_ms: None,
+                caught_up_ms: None,
+            },
+            returning: false,
+        });
         nodes.push(SeatNode {
             seat,
-            client,
+            client: Some(client),
             core,
             runner: rollback.then(|| RollbackRunner::new(&config, seat, LockSim::default())),
             track: Track::new(),
@@ -1458,10 +1682,20 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                 rebinds_refused: 0,
                 path_mirrored: 0,
             },
+            rejoin,
         });
     }
     let mut seat_of: BTreeMap<PeerId, SeatId> = BTreeMap::new();
     let mut peer_of: BTreeMap<SeatId, PeerId> = BTreeMap::new();
+    // The peers the server holds dormant (a `+rejoin` run): their seats keep their binding and
+    // get nothing until they come back.
+    let mut dormant: BTreeSet<PeerId> = BTreeSet::new();
+    // The engine's own binding table (`SeatPeers`): it follows the server's events for the seat
+    // resume, the way a game's host does, so the run judges that path and not a copy of it.
+    let mut seats = SeatPeers::default();
+    // Seats that owe a catch-up and had no connection to send it on: it goes out once their
+    // peer is live again, at the next frame the host builds.
+    let mut catch_up_pending: BTreeSet<SeatId> = BTreeSet::new();
     let mut rec = LockstepRecord {
         seats: Vec::new(),
         host: LockstepStatus::default(),
@@ -1498,6 +1732,7 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
         common_hash: None,
         replay: None,
         pause: None,
+        rejoins: Vec::new(),
     };
     // The host's replay (ADR-8513): its own simulation's frames, Fulls and checkpoint hashes.
     let mut replay = match (&s.replay, host_track.is_some()) {
@@ -1524,12 +1759,24 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
             if now % FRAME_MS != node.phase {
                 continue;
             }
-            node.client.receive(now);
-            while let Some(event) = node.client.poll_event() {
+            rejoin_step(node, s, &net, &server, &peer_of, rec.started_ms, now)?;
+            let Some(client) = node.client.as_mut() else {
+                // The `+rejoin` seat is out of the match.
+                continue;
+            };
+            client.receive(now);
+            while let Some(event) = client.poll_event() {
                 match event {
                     ClientEvent::Connected { .. } => {
+                        // A `+rejoin` seat's return is in its rejoin record; this is its first.
                         node.connected = true;
-                        node.rec.connected_ms = Some(now);
+                        if let Some(rejoin) = node.rejoin.as_mut()
+                            && rejoin.returning
+                        {
+                            rejoin.record.connected_ms = Some(now);
+                        } else {
+                            node.rec.connected_ms = Some(now);
+                        }
                     }
                     ClientEvent::Ended(end) => {
                         node.connected = false;
@@ -1645,21 +1892,66 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                     }
                 }
                 if let Some(p) = pause_rec.as_mut() {
-                    seat_pause_script(node, rec.started_ms, now, s.seats, listen, p);
+                    seat_pause_script(node.seat, &mut node.core, rec.started_ms, now, s.seats, listen, p);
                 }
-                let report = send_seat(&mut node.client, &mut node.core, now);
+                let report = send_seat(client, &mut node.core, now);
                 rec.transport_refused += u64::from(report.datagrams_refused + report.stream_refused);
             }
-            node.client.flush(now);
+            client.flush(now);
         }
         // Host.
         server.receive(now);
         while let Some(event) = server.poll_event() {
+            // A bound peer that comes back with its ticket resumes its seat here, in this pass.
+            let link = seats.on_event(&mut host, &event, now);
             match event {
                 ServerEvent::PeerJoined { peer, join, .. } => {
                     let seat = SeatId(join as u16);
                     seat_of.insert(peer, seat);
                     peer_of.insert(seat, peer);
+                    dormant.remove(&peer);
+                    seats.bind(seat, peer);
+                }
+                // The server holds a timed-out peer for its ticket: the seat keeps its binding
+                // and gets nothing until the peer returns (wire 6, ADR-10052).
+                ServerEvent::PeerDormant { peer, .. } => {
+                    dormant.insert(peer);
+                }
+                ServerEvent::PeerResumed { peer, .. } => {
+                    dormant.remove(&peer);
+                    match link {
+                        Some(SeatLink::Resumed { seat }) => {
+                            if let Some(rejoin) = nodes
+                                .iter_mut()
+                                .find(|n| n.seat == seat)
+                                .and_then(|n| n.rejoin.as_mut())
+                            {
+                                rejoin.record.resumed_ms = Some(now);
+                            }
+                            // The seat was silent past the frame log: it returns through a catch-up,
+                            // in this pass, so its first payload leaves right behind the accept.
+                            if try_catch_up(s, &mut host, host_track.as_ref(), seat, now) {
+                                rec.catchups += 1;
+                            } else {
+                                catch_up_pending.insert(seat);
+                            }
+                        }
+                        _ => {
+                            // The host refused the resume (the seat left for good, or its resume
+                            // window passed): nothing to return to.
+                            if let Some(&seat) = seat_of.get(&peer) {
+                                peer_of.remove(&seat);
+                            }
+                            seat_of.remove(&peer);
+                        }
+                    }
+                }
+                ServerEvent::PeerLeft { peer, .. } if s.rejoin => {
+                    if let Some(&seat) = seat_of.get(&peer) {
+                        peer_of.remove(&seat);
+                    }
+                    seat_of.remove(&peer);
+                    dormant.remove(&peer);
                 }
                 ServerEvent::Message {
                     peer,
@@ -1790,21 +2082,40 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                     };
                     transfers.push((host_voter, source, tick));
                 }
-                HostEvent::SeatRemoved { seat, .. } => rec.removed.push(seat.0),
+                HostEvent::SeatRemoved { seat, reason, .. } => {
+                    // The `+rejoin` seat's silence retires it for `timeout` by construction: the
+                    // script's doing, not a divergence's. It comes back through its record.
+                    if !(reason == "timeout" && s.rejoin_seat() == Some(seat)) {
+                        rec.removed.push(seat.0);
+                    }
+                }
                 HostEvent::SeatLagging { seat } => {
                     rec.lagging.push(seat.0);
-                    // The newest checkpoint the host's own simulation holds, as the game's bytes.
-                    let state = host_track.as_ref().and_then(|t| t.snapshots.last_key_value());
-                    let sent = match state.map(|(tick, sim)| (*tick, serde_json::to_vec(sim))) {
-                        Some((tick, Ok(bytes))) if s.catch_up_lagging => {
-                            host.catch_up(seat, tick, &bytes, now).is_ok()
+                    match peer_of.get(&seat).copied() {
+                        // A seat whose peer the server holds dormant has no connection to catch up
+                        // on: the catch-up waits for the peer's return.
+                        Some(peer) if dormant.contains(&peer) => {
+                            catch_up_pending.insert(seat);
                         }
-                        _ => false,
-                    };
-                    if sent {
-                        rec.catchups += 1;
-                    } else {
-                        rec.catchups_refused += 1;
+                        _ => {
+                            if try_catch_up(s, &mut host, host_track.as_ref(), seat, now) {
+                                rec.catchups += 1;
+                            } else {
+                                rec.catchups_refused += 1;
+                            }
+                        }
+                    }
+                }
+                // The `+rejoin` seat is back at the live edge: its rejoin record says so.
+                HostEvent::SeatCaughtUp { seat, .. } => {
+                    if let Some(rejoin) = nodes
+                        .iter_mut()
+                        .find(|n| n.seat == seat)
+                        .and_then(|n| n.rejoin.as_mut())
+                        && rejoin.returning
+                        && rejoin.record.connected_ms.is_some()
+                    {
+                        rejoin.record.caught_up_ms.get_or_insert(now);
                     }
                 }
                 HostEvent::Unresolved { .. } => rec.unresolved = true,
@@ -1871,15 +2182,42 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                 }
             }
         }
+        // A catch-up that waited for a connection goes out once the seat's peer is live again,
+        // at the next frame the host builds.
+        if built && !catch_up_pending.is_empty() {
+            let ready: Vec<SeatId> = catch_up_pending
+                .iter()
+                .copied()
+                .filter(|seat| live_peer_of(&peer_of, &dormant, *seat).is_some())
+                .collect();
+            for seat in ready {
+                if try_catch_up(s, &mut host, host_track.as_ref(), seat, now) {
+                    catch_up_pending.remove(&seat);
+                    rec.catchups += 1;
+                }
+            }
+        }
         // A host loop sends once per tick: the transport's acknowledgements ride with the frames.
         if built {
-            let report = send_host(&mut server, &mut host, |seat| peer_of.get(&seat).copied(), now);
+            let report = send_host(
+                &mut server,
+                &mut host,
+                |seat| live_peer_of(&peer_of, &dormant, seat),
+                now,
+            );
             rec.transport_refused += u64::from(report.datagrams_refused + report.stream_refused);
         }
         if built || !host.started() {
             server.flush(now);
         }
         now += 1;
+    }
+
+    // What the `+rejoin` seat's return showed, whether or not it came back.
+    for node in &nodes {
+        if let Some(rejoin) = &node.rejoin {
+            rec.rejoins.push(rejoin.record.clone());
+        }
     }
 
     // Every simulation agrees at the last tick they all stepped.
@@ -2006,14 +2344,15 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
 /// A remote seat's part of the pause script: seat 0 (the holder, on a dedicated host) presses,
 /// resumes and accepts the requests that reach it; the seat the script names asks.
 fn seat_pause_script(
-    node: &mut SeatNode,
+    seat: SeatId,
+    core: &mut LockstepSeat<LockGame>,
     started_ms: Option<u64>,
     now: u64,
     seats: usize,
     listen: bool,
     p: &mut PauseSoakRecord,
 ) {
-    let holder = !listen && node.seat.0 == 0;
+    let holder = !listen && seat.0 == 0;
     // A seat runs every `FRAME_MS`; the script's step is taken on the seat's first pass at or
     // after its millisecond.
     if let Some(started) = started_ms {
@@ -2021,21 +2360,21 @@ fn seat_pause_script(
         for ms in since.saturating_sub(FRAME_MS - 1)..=since {
             match pause_cycle(ms, seats) {
                 Some(PauseStep::HolderPause) if holder => {
-                    node.core.send_pause_ctl(PauseCtl::Pause { name: "soak".into() });
+                    core.send_pause_ctl(PauseCtl::Pause { name: "soak".into() });
                     p.presses += 1;
                 }
                 Some(PauseStep::HolderResume) if holder => {
-                    node.core.send_pause_ctl(PauseCtl::Resume);
+                    core.send_pause_ctl(PauseCtl::Resume);
                 }
-                Some(PauseStep::Request(seat)) if seat == node.seat.0 => {
-                    node.core.send_pause_ctl(PauseCtl::Request);
+                Some(PauseStep::Request(requested)) if requested == seat.0 => {
+                    core.send_pause_ctl(PauseCtl::Request);
                     p.requests += 1;
                 }
                 _ => {}
             }
         }
     }
-    for event in node.core.drain_pause_events() {
+    for event in core.drain_pause_events() {
         match event {
             PauseEvent::Requested {
                 id,
@@ -2043,7 +2382,7 @@ fn seat_pause_script(
                 resume: false,
                 ..
             } if holder && recipients.contains(&0) => {
-                node.core.send_pause_ctl(PauseCtl::Answer { id, accept: true });
+                core.send_pause_ctl(PauseCtl::Answer { id, accept: true });
                 p.accepted += 1;
             }
             PauseEvent::Refused { .. } => p.refused += 1,

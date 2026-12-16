@@ -270,6 +270,13 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_asset_pipeline/tests/fuzz.rs",
         "modeling_document_ron_never_panics",
     ),
+    // The signed update manifest (ADR-14442) lives in the gameplay-layer `regia_update`, not a dependency here;
+    // its fixture must be signed, so the test signs and mutates both the envelope and the signed text.
+    (
+        "update-manifest",
+        "crates/regia_update/tests/fuzz.rs",
+        "update_manifest_verify_never_panics",
+    ),
 ];
 
 /// Byte targets whose data starts with a free field, not a magic or length word, so a hostile leading word is
@@ -356,6 +363,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("permutations", Doc::Target("render.permutations")),
     ("animedit-ron", Doc::Target("animedit")),
     ("asset-tags-ron", Doc::Target("asset.tag_rules")),
+    ("asset-redirects-ron", Doc::Target("asset.redirects")),
     ("asset-collections-ron", Doc::Target("asset.collections")),
     ("import-presets-ron", Doc::Target("asset.import_presets")),
     ("atlas-ron", Doc::Target("atlas")),
@@ -420,7 +428,17 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("foliage-config", Doc::Target("foliage-config")),
     ("effect-ron", Doc::Target("effect")),
     ("expected-ron", Doc::Target("expected-values")),
+    // Saved Tests-panel presets (`config/test_presets.ron` v1, ADR-15233).
+    ("test-presets-ron", Doc::Target("test-presets")),
     ("extensions-ron", Doc::Target("extension.cooked")),
+    // The bundle is read back through the stored-zip reader, which rejects garbage and CRC damage.
+    (
+        "feedback-bundle-v1",
+        Doc::Test(
+            "crates/regia_framework/src/feedback/zip.rs",
+            "rejects_garbage_and_corruption",
+        ),
+    ),
     (
         "fracture",
         Doc::Test(
@@ -467,6 +485,9 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("loopgen-ron", Doc::Target("loopgen")),
     ("loudness-ron", Doc::Target("loudness-table")),
     ("matgraph-ron", Doc::Target("matgraph")),
+    ("matparams-ron", Doc::Target("matparams")),
+    ("matlayer-ron", Doc::Target("matlayer")),
+    ("render-queue-ron", Doc::Target("render-queue")),
     // Finished-match records a host or the CLI reads back from a folder (audit gap GR-10.4).
     ("match-result", Doc::Target("match_result_json")),
     ("meta", Doc::Target("meta")),
@@ -654,7 +675,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ),
     // Fuzz-target pages of ADR-2562.
     (
-        "do27replay",
+        "matchreplay",
         Doc::Test("crates/regia_framework/tests/fuzz.rs", "replay_never_panics"),
     ),
     ("ecology-ron", Doc::Target("ecology")),
@@ -901,6 +922,20 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ),
     // Separate animation notify tables (`.notifymap.ron` v1, ADR-11403).
     ("notify-map", Doc::Target("notify_map_ron")),
+    // The pipeline manifest (`.rpman` v1, ADR-14654).
+    ("pipeline-manifest", Doc::Target("pipeline-manifest")),
+    (
+        "update-manifest-v1",
+        Doc::Test(
+            "crates/regia_update/tests/fuzz.rs",
+            "update_manifest_verify_never_panics",
+        ),
+    ),
+    // Feel recordings (`.feelrec` v1) and tolerance specs (`.feeltol.ron` v1), ADR-14443.
+    ("feel-recording-v1", Doc::Target("feel_recording_parse")),
+    ("feel-tolerance-v1", Doc::Target("feel_tolerance_parse")),
+    // Physics capture files (`.physrec` v1, ADR-15324).
+    ("physrec", Doc::Target("physrec")),
 ];
 
 /// Mutations per target through the time-boxed harness (one thread per call).
@@ -1213,6 +1248,10 @@ const COPIED_FIXTURES: &[(&str, &str)] = &[
     (
         "ui.v11-parity.example.ui.ron",
         "crates/regia_ui/tests/fixtures/ui.v11-parity.example.ui.ron",
+    ),
+    (
+        "ui.v13.example.ui.ron",
+        "crates/regia_ui/tests/fixtures/ui.v13.example.ui.ron",
     ),
     (
         "ui.example.uisettings.ron",

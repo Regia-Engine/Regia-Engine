@@ -65,20 +65,37 @@ fn device(world: &mut World) -> Result<regia_render::RenderDevice, RpcError> {
     crate::agent_ext::viewport_device(world)
 }
 
-/// The pane request a call names (`view`, `width`, `height`, `warm_frames`), plus the quality
-/// override applied to the world's layout for the call (restored by [`with_quality`]).
+/// The pane request a call names (`pane`, `view`, `width`, `height`, `warm_frames`), plus the
+/// quality override applied to the world's layout for the call (restored by [`with_quality`]).
 pub(crate) fn pane_request(world: &World, params: &Value) -> Result<PaneRequest, RpcError> {
-    let kind = match str_param(params, "view") {
-        Some(name) => ViewKind::from_name(name).ok_or_else(|| {
-            RpcError::invalid_params(format!("unknown view `{name}` (perspective, top, front, side)"))
-        })?,
-        None => ViewKind::Perspective,
-    };
     let layout = world
         .get_resource::<ViewportLayout>()
         .cloned()
         .unwrap_or_default();
-    let pane = layout.panes.iter().position(|p| p.kind == kind).unwrap_or(0);
+    let explicit_pane = match params.get("pane") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|p| *p < 4)
+                .ok_or_else(|| RpcError::invalid_params("`pane` must be 0..=3"))? as usize,
+        ),
+    };
+    let explicit_kind = match str_param(params, "view") {
+        Some(name) => Some(ViewKind::from_name(name).ok_or_else(|| {
+            RpcError::invalid_params(format!("unknown view `{name}` (perspective, top, front, side)"))
+        })?),
+        None => None,
+    };
+    let (pane, kind) = match (explicit_pane, explicit_kind) {
+        (Some(pane), Some(kind)) => (pane, kind),
+        (Some(pane), None) => (pane, layout.panes[pane].kind),
+        (None, Some(kind)) => (layout.pane_index_for_kind(kind), kind),
+        (None, None) => (
+            layout.pane_index_for_kind(ViewKind::Perspective),
+            ViewKind::Perspective,
+        ),
+    };
     let (_, camera) = layout.pane_camera(world, pane);
     Ok(PaneRequest {
         pane,
@@ -121,16 +138,17 @@ fn call_view_mode(params: &Value) -> Result<Option<crate::views::ViewMode>, RpcE
         })
 }
 
-/// Runs `f` with the call's `quality` (and `game_view`) applied to the layout, then restores it.
+/// Runs `f` with the call's `quality` (and `game_view`) applied to the target pane, then restores it.
 fn with_quality<T>(
     world: &mut World,
     params: &Value,
     f: impl FnOnce(&mut World) -> Result<T, RpcError>,
 ) -> Result<T, RpcError> {
     let saved = world.get_resource_or_insert_with(ViewportLayout::default).clone();
+    let pane = pane_of(world, params)?;
     let mut layout = saved.clone();
     if let Some(name) = str_param(params, "quality") {
-        layout.quality = ViewportQuality::from_name(name).ok_or_else(|| {
+        layout.display_mut(pane).quality = ViewportQuality::from_name(name).ok_or_else(|| {
             RpcError::invalid_params(format!(
                 "unknown quality `{name}` (editor, game, mobile_low, mobile_high, desktop_low, desktop_high, desktop_ultra, deck)"
             ))
@@ -141,10 +159,6 @@ fn with_quality<T>(
     }
     // A `debug_view` draws as the pane would in that view mode (one code path, ADR-7770).
     if let Some(mode) = call_view_mode(params)? {
-        let kind = str_param(params, "view")
-            .and_then(ViewKind::from_name)
-            .unwrap_or(ViewKind::Perspective);
-        let pane = layout.panes.iter().position(|p| p.kind == kind).unwrap_or(0);
         layout.display_mut(pane).view_mode = mode;
     }
     world.insert_resource(layout);
@@ -370,6 +384,7 @@ fn capture_viewport(world: &mut World, params: &Value) -> Result<Value, RpcError
 // Editor agent requests run in the edit world; the visible viewport may be in PIE.
 #[derive(Resource, Default)]
 struct PendingDebugFlags {
+    pane: usize,
     fog: Option<bool>,
     colliders: Option<bool>,
     colliders_selected: Option<bool>,
@@ -383,22 +398,25 @@ struct PendingDebugFlags {
 pub(crate) fn sync_debug_flags(edit: &mut World, mut play: Option<&mut World>) {
     // The fog debug view fills the game's `FogDebugView` only while a world's Show ▸ Fog is on.
     for world in [Some(&mut *edit), play.as_deref_mut()].into_iter().flatten() {
-        let on = world
-            .get_resource::<ViewportLayout>()
-            .is_some_and(|layout| layout.effective_show().fog);
+        let on = world.get_resource::<ViewportLayout>().is_some_and(|layout| {
+            layout
+                .visible_pane_indices()
+                .into_iter()
+                .any(|pane| layout.effective_show_for(pane).fog)
+        });
         crate::fog_debug::sync_flag(world, on);
     }
     let pending = edit.remove_resource::<PendingDebugFlags>();
     if let (Some(pending), Some(play)) = (pending, play) {
         let mut layout = play.get_resource_or_insert_with(ViewportLayout::default);
-        let layout = &mut *layout;
+        let show = &mut layout.display_mut(pending.pane).show;
         for (value, slot) in [
-            (pending.colliders, &mut layout.show.colliders),
-            (pending.colliders_selected, &mut layout.show.colliders_selected),
-            (pending.navigation, &mut layout.show.navigation),
-            (pending.paths, &mut layout.show.paths),
-            (pending.fog, &mut layout.show.fog),
-            (pending.lockstep, &mut layout.show.lockstep),
+            (pending.colliders, &mut show.colliders),
+            (pending.colliders_selected, &mut show.colliders_selected),
+            (pending.navigation, &mut show.navigation),
+            (pending.paths, &mut show.paths),
+            (pending.fog, &mut show.fog),
+            (pending.lockstep, &mut show.lockstep),
         ] {
             if let Some(value) = value {
                 *slot = value;
@@ -428,56 +446,17 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         }
         settings.overlay_blur = radius as f32;
     }
-    if let Some(grid) = flag("grid") {
-        settings.grid = grid;
-        layout.show.grid = grid;
-    }
     if let Some(labels) = flag("labels") {
         settings.labels = labels;
     }
     if let Some(realtime) = flag("realtime") {
         settings.realtime = realtime;
     }
-    if let Some(audio) = flag("audio") {
-        settings.audio = audio;
-        layout.show.audio = audio;
+    if let Some(value) = flag("game_view") {
+        layout.game_view = value;
     }
-    for (name, slot) in [
-        ("icons", &mut layout.show.icons),
-        ("bounds", &mut layout.show.bounds),
-        ("outline", &mut layout.show.outline),
-        ("proxies", &mut layout.show.proxies),
-        ("stats", &mut layout.show.stats),
-        ("preview_light", &mut layout.show.preview_light),
-        ("colliders", &mut layout.show.colliders),
-        ("colliders_selected", &mut layout.show.colliders_selected),
-        ("light_radii", &mut layout.show.light_radii),
-        ("navigation", &mut layout.show.navigation),
-        ("paths", &mut layout.show.paths),
-        ("lockstep", &mut layout.show.lockstep),
-        ("post_volumes", &mut layout.show.post_volumes),
-        ("fog", &mut layout.show.fog),
-        ("ai_bt", &mut layout.show.ai_bt),
-        ("ai_state_tree", &mut layout.show.ai_state_tree),
-        ("ai_goap", &mut layout.show.ai_goap),
-        ("ai_squad", &mut layout.show.ai_squad),
-        ("ai_formation", &mut layout.show.ai_formation),
-        ("ai_move_to", &mut layout.show.ai_move_to),
-        ("ai_blackboard", &mut layout.show.ai_blackboard),
-        ("game_view", &mut layout.game_view),
-        ("possessed", &mut layout.possessed),
-    ] {
-        if let Some(value) = flag(name) {
-            *slot = value;
-        }
-    }
-    if let Some(name) = str_param(params, "quality") {
-        layout.quality = ViewportQuality::from_name(name)
-            .ok_or_else(|| RpcError::invalid_params(format!("unknown quality `{name}`")))?;
-    }
-    // Composition guides (ADR-7768): `guides { thirds, center, safe_areas, letterbox }`.
-    if let Some(guides) = params.get("guides") {
-        crate::overlays::apply_guides_param(world, guides)?;
+    if let Some(value) = flag("possessed") {
+        layout.possessed = value;
     }
     if let Some(name) = str_param(params, "layout")
         && !layout.set_layout_name(name)
@@ -486,53 +465,94 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
             "unknown layout `{name}` (single, quad, side_by_side, stacked, one_large_two)"
         )));
     }
-    // Camera navigation (ADR-7755): applied only when every field is valid.
-    crate::camera_nav_agent::apply_nav_params(world, params)?;
-    // The pane display settings (ADR-7770): `pane` (default the active pane).
-    let pane = match params.get("pane") {
-        None | Some(Value::Null) => layout.active.min(3),
-        Some(value) => value
-            .as_u64()
-            .filter(|p| *p < 4)
-            .ok_or_else(|| RpcError::invalid_params("`pane` must be 0..=3"))? as usize,
+    // Target pane for per-pane display, quality, show flags and (when explicit) camera parameters
+    // (ADR-7770, ADR-14089). Camera navigation fields default to the perspective pane when `pane`
+    // is omitted so existing callers stay unaffected by hover or restored active-pane focus.
+    let explicit_pane = match params.get("pane") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|p| *p < 4)
+                .ok_or_else(|| RpcError::invalid_params("`pane` must be 0..=3"))? as usize,
+        ),
     };
+    let pane = explicit_pane.unwrap_or_else(|| layout.active_pane());
+    let nav_pane = explicit_pane.unwrap_or_else(|| layout.pane_index_for_kind(ViewKind::Perspective));
+    if let Some(name) = str_param(params, "quality") {
+        layout.display_mut(pane).quality = ViewportQuality::from_name(name)
+            .ok_or_else(|| RpcError::invalid_params(format!("unknown quality `{name}`")))?;
+    }
+    for name in crate::views::ShowFlags::NAMES {
+        if let Some(value) = flag(name)
+            && let Some(slot) = layout.display_mut(pane).show.flag_mut(name)
+        {
+            *slot = value;
+        }
+    }
+    // Keep the viewport-wide grid and audio switches in sync: enabling on any pane turns the
+    // master switch on, and disabling turns it off once no visible pane still requests it.
+    if let Some(grid) = flag("grid")
+        && (grid || !layout.any_visible_pane_show(|s| s.grid))
+    {
+        settings.grid = grid;
+    }
+    if let Some(audio) = flag("audio")
+        && (audio || !layout.any_visible_pane_show(|s| s.audio))
+    {
+        settings.audio = audio;
+    }
+    // Composition guides (ADR-7768): `guides { thirds, center, safe_areas, letterbox }`.
+    if let Some(guides) = params.get("guides") {
+        crate::overlays::apply_guides_param(world, guides)?;
+    }
+    // Camera navigation (ADR-7755, ADR-14089): applied only when every field is valid.
+    crate::camera_nav_agent::apply_nav_params_for_pane(world, &mut layout, nav_pane, params)?;
     crate::viewport_badges::apply_display_params(&mut layout, pane, params)?;
     let display = *layout.display(pane);
+    let show = display.show;
     let mut out = json!({
-        "grid": settings.grid,
+        "grid": show.grid && settings.grid,
+        "origin": show.origin,
         "labels": settings.labels,
         "realtime": settings.realtime,
         "overlay_blur": settings.overlay_blur,
-        "quality": layout.quality.name(),
+        "quality": display.quality.name(),
         "layout": layout.layout_name(),
-        "icons": layout.show.icons,
-        "bounds": layout.show.bounds,
-        "outline": layout.show.outline,
-        "proxies": layout.show.proxies,
-        "stats": layout.show.stats,
-        "preview_light": layout.show.preview_light,
-        "colliders": layout.show.colliders,
-        "colliders_selected": layout.show.colliders_selected,
-        "light_radii": layout.show.light_radii,
-        "navigation": layout.show.navigation,
-        "paths": layout.show.paths,
-        "lockstep": layout.show.lockstep,
-        "post_volumes": layout.show.post_volumes,
-        "fog": layout.show.fog,
-        "ai_bt": layout.show.ai_bt,
-        "ai_state_tree": layout.show.ai_state_tree,
-        "ai_goap": layout.show.ai_goap,
-        "ai_squad": layout.show.ai_squad,
-        "ai_formation": layout.show.ai_formation,
-        "ai_move_to": layout.show.ai_move_to,
-        "ai_blackboard": layout.show.ai_blackboard,
-        "audio": layout.show.audio,
+        "icons": show.icons,
+        "bounds": show.bounds,
+        "outline": show.outline,
+        "proxies": show.proxies,
+        "stats": show.stats,
+        "info": show.info,
+        "preview_light": show.preview_light,
+        "colliders": show.colliders,
+        "colliders_selected": show.colliders_selected,
+        "light_radii": show.light_radii,
+        "navigation": show.navigation,
+        "paths": show.paths,
+        "lockstep": show.lockstep,
+        "post_volumes": show.post_volumes,
+        "fog": show.fog,
+        "ai_bt": show.ai_bt,
+        "ai_state_tree": show.ai_state_tree,
+        "ai_goap": show.ai_goap,
+        "ai_squad": show.ai_squad,
+        "ai_formation": show.ai_formation,
+        "ai_move_to": show.ai_move_to,
+        "ai_blackboard": show.ai_blackboard,
+        "mesh_normals": show.mesh_normals,
+        "mesh_tangents": show.mesh_tangents,
+        "mesh_vertices": show.mesh_vertices,
+        "mesh_pivots": show.mesh_pivots,
+        "audio": show.audio && settings.audio,
         "game_view": layout.game_view,
         "possessed": layout.possessed,
         "guides": crate::overlays::guides_json(world),
         "pane": pane,
         "view_mode": display.view_mode.name(),
         "icon_filters": crate::viewport_badges::icon_filters_json(&display.icons),
+        "icon_states": crate::viewport_badges::icon_states_json(&display.icons),
         "icon_size": display.icons.size_percent,
         "icon_opacity": display.icons.opacity_percent,
         "exposure": display.exposure.name(),
@@ -541,11 +561,13 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         "level_audio": display.level_audio,
         "level_doppler": display.level_doppler,
         "gizmo_hidden": display.gizmo_hidden,
+        "lod": display.lod.name(),
     });
     if let Value::Object(fields) = &mut out {
-        fields.extend(crate::camera_nav_agent::nav_json(world));
+        fields.extend(crate::camera_nav_agent::nav_json_for_pane(
+            world, &layout, nav_pane,
+        ));
     }
-    let show = layout.show;
     let ai_touched = [
         "ai_bt",
         "ai_state_tree",
@@ -576,6 +598,7 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
     .any(|name| flag(name).is_some())
     {
         let mut pending = world.get_resource_or_insert_with(PendingDebugFlags::default);
+        pending.pane = pane;
         if let Some(value) = flag("colliders") {
             pending.colliders = Some(value);
         }
@@ -635,7 +658,7 @@ fn pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let cpu = cpu_req || device(world).is_err();
     let hit = if cpu {
         let request = pane_request(world, params)?;
-        let view = crate::views::ViewCamera::of(request.kind, &request.camera);
+        let view = crate::ortho_panes::pane_view(world, request.kind, &request.camera);
         let (origin, direction) = view.ray(pixel, Vec2::new(request.width as f32, request.height as f32));
         crate::viewport_ops::cpu_pick(world, origin, direction, view.far)
     } else {
@@ -834,7 +857,7 @@ fn region_call(
     let cpu = cpu_req || device(world).is_err();
     let (found, rule) = if cpu {
         // No id buffer: no pixel is known to be visible, so the bounds stand in for every object.
-        let view = crate::views::ViewCamera::of(request.kind, &request.camera);
+        let view = crate::ortho_panes::pane_view(world, request.kind, &request.camera);
         crate::region_select::select_in_shape(world, None, &view, size, shape, (select_mode, Some(true)))
     } else {
         let frame = id_frame(world, params)?;
@@ -1107,20 +1130,43 @@ fn view_asset(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 geometries.push(geometry);
             }
             let device = device(world)?;
-            let mut image = render_model(
-                &device,
-                &lod.parts,
-                (model.aabb_min, model.aabb_max),
-                yaw,
-                pitch,
-                [width, height],
-            )
-            .ok_or_else(|| RpcError::internal("mesh render failed"))?;
-            let camera =
-                crate::asset_viewer::OrbitCamera::framing((model.aabb_min, model.aabb_max), yaw, pitch);
-            for geometry in &geometries {
-                crate::asset_viewer::paint_overlay(&mut image, &camera, geometry);
-            }
+            // Every level side by side from the same camera: `width` is split across the levels.
+            let image = if params.get("side_by_side").and_then(Value::as_bool) == Some(true) {
+                if !overlays.is_empty() {
+                    return Err(RpcError::invalid_params(
+                        "`side_by_side` does not draw overlays: omit `overlay`",
+                    ));
+                }
+                let cell = [(width / lods.len().max(1) as u32).max(16), height];
+                let cells: Vec<egui::ColorImage> = crate::asset_viewer::render_lod_thumbnails(
+                    &device,
+                    &lods,
+                    (model.aabb_min, model.aabb_max),
+                    (yaw, pitch),
+                    cell,
+                )
+                .into_iter()
+                .collect::<Option<_>>()
+                .ok_or_else(|| RpcError::internal("mesh render failed"))?;
+                crate::asset_viewer::lod_strip_image(&cells)
+                    .ok_or_else(|| RpcError::internal("mesh render failed"))?
+            } else {
+                let mut image = render_model(
+                    &device,
+                    &lod.parts,
+                    (model.aabb_min, model.aabb_max),
+                    yaw,
+                    pitch,
+                    [width, height],
+                )
+                .ok_or_else(|| RpcError::internal("mesh render failed"))?;
+                let camera =
+                    crate::asset_viewer::OrbitCamera::framing((model.aabb_min, model.aabb_max), yaw, pitch);
+                for geometry in &geometries {
+                    crate::asset_viewer::paint_overlay(&mut image, &camera, geometry);
+                }
+                image
+            };
             let info = json!({
                 "overlays": drawn,
                 "kind": "mesh",
@@ -1145,7 +1191,7 @@ fn view_asset(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 })?,
                 None => Channel::Rgba,
             };
-            let info = json!({
+            let mut info = json!({
                 "kind": "texture",
                 "width": chain[0].width,
                 "height": chain[0].height,
@@ -1153,6 +1199,14 @@ fn view_asset(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 "mip": mip_index,
                 "channel": channel.name(),
             });
+            // The texture viewer's per-target size rows: one per enabled platform target.
+            match crate::texture_targets::readout(root.as_deref(), path, &chain[0]) {
+                Ok(rows) => info["targets"] = json!(rows),
+                Err(note) => {
+                    info["targets"] = json!([]);
+                    info["targets_note"] = json!(note);
+                }
+            }
             (texture_view(mip, channel), info)
         }
         Loaded::Sound(sound) => {
@@ -1398,7 +1452,12 @@ fn collision_layer(world: &mut World, params: &Value) -> Result<Value, RpcError>
         &|_| true,
         options,
     )
-    .map_err(|err| RpcError::not_found(err, "check the path; glTF/GLB with at least one drawn mesh"))?;
+    .map_err(|err| {
+        RpcError::not_found(
+            err,
+            "check the path; glTF/GLB with visible or collision triangles",
+        )
+    })?;
     let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     for part in &model.collision_parts {
         for vertex in &part.mesh.vertices {
@@ -1457,6 +1516,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     P_WIDTH,
                     P_HEIGHT,
                     P_VIEW,
+                    ParamSchema {
+                        name: "pane",
+                        kind: "integer",
+                        required: false,
+                        description: "Pane index (0-3) to capture directly; overrides view lookup when set.",
+                    },
                     P_QUALITY,
                     ParamSchema {
                         name: "game_view",
@@ -1591,7 +1656,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "grid",
                         kind: "boolean",
                         required: false,
-                        description: "Reference grid.",
+                        description: "Reference grid (per pane).",
+                    },
+                    ParamSchema {
+                        name: "origin",
+                        kind: "boolean",
+                        required: false,
+                        description: "World-origin axis marker (per pane).",
                     },
                     ParamSchema {
                         name: "labels",
@@ -1640,6 +1711,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "boolean",
                         required: false,
                         description: "Stats overlay.",
+                    },
+                    ParamSchema {
+                        name: "info",
+                        kind: "boolean",
+                        required: false,
+                        description: "Information overlay of the pane: camera position and rotation, render \
+                            resolution and view mode, as selectable text (editor.viewport_info, ADR-14912). Default false.",
                     },
                     ParamSchema {
                         name: "preview_light",
@@ -1773,19 +1851,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "fov",
                         kind: "number",
                         required: false,
-                        description: "The perspective camera's vertical field of view, degrees (20 to 120).",
+                        description: "The perspective camera's (or addressed `pane`'s when `pane` is given) vertical field of view, degrees (20 to 120).",
                     },
                     ParamSchema {
                         name: "near",
                         kind: "number",
                         required: false,
-                        description: "The perspective camera's near clip plane, m (0.001 to 100; far at least ten times near).",
+                        description: "The perspective camera's (or addressed `pane`'s when `pane` is given) near clip plane, m (0.001 to 100; far at least ten times near).",
                     },
                     ParamSchema {
                         name: "far",
                         kind: "number",
                         required: false,
-                        description: "The perspective camera's far clip plane, m (1 to 100000).",
+                        description: "The perspective camera's (or addressed `pane`'s when `pane` is given) far clip plane, m (1 to 100000).",
                     },
                     ParamSchema {
                         name: "guides",
@@ -1797,7 +1875,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "pane",
                         kind: "integer",
                         required: false,
-                        description: "The pane (0-3) the display settings below apply to; default the active pane (ADR-7770).",
+                        description: "The pane (0-3) per-pane display, quality, show flags and (when given) camera navigation fields apply to; default the active pane for display/quality/show and the perspective pane for camera navigation (ADR-7770, ADR-14089).",
                     },
                     ParamSchema {
                         name: "view_mode",
@@ -1809,7 +1887,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "icon_filters",
                         kind: "object",
                         required: false,
-                        description: "Per-kind icon switches of the pane: { lights, cameras, audio, decals, player_starts, match_rules, colliders, captures, volumes, nav }: bool.",
+                        description: "Per-kind icon switches of the pane: { lights, cameras, audio, decals, player_starts, match_rules, colliders, captures, volumes, nav, splines }: bool. false is the hidden state; true restores the kind's shown or x-ray state.",
+                    },
+                    ParamSchema {
+                        name: "icon_states",
+                        kind: "object",
+                        required: false,
+                        description: "Per-kind icon states of the pane (ADR-14912): { kind: \"shown\" | \"xray\" | \"hidden\" }. \
+                            Shown helpers are hidden where scene geometry is in front of them; x-ray helpers draw through \
+                            geometry and on top. Default xray for every kind but splines (shown).",
                     },
                     ParamSchema {
                         name: "icon_size",
@@ -1904,14 +1990,48 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Show watched blackboard keys in the world (ADR-8463). Default false.",
                     },
+                    ParamSchema {
+                        name: "mesh_normals",
+                        kind: "boolean",
+                        required: false,
+                        description: "Draw the selected meshes' vertex normals (at most 8192 vertices a frame \
+                            across the selection; more draws every n-th vertex). Hidden in game view. Default false.",
+                    },
+                    ParamSchema {
+                        name: "mesh_tangents",
+                        kind: "boolean",
+                        required: false,
+                        description: "Draw the selected meshes' vertex tangents (same cap). Default false.",
+                    },
+                    ParamSchema {
+                        name: "mesh_vertices",
+                        kind: "boolean",
+                        required: false,
+                        description: "Draw a small cross on each selected mesh vertex (same cap). Default false.",
+                    },
+                    ParamSchema {
+                        name: "mesh_pivots",
+                        kind: "boolean",
+                        required: false,
+                        description: "Draw each selected entity's local X, Y and Z axes from its origin. Default false.",
+                    },
+                    ParamSchema {
+                        name: "lod",
+                        kind: "string",
+                        required: false,
+                        description: "The pane's level of detail: \"auto\" (default) or a level index 0-7 (string \
+                            or integer). A fixed level draws every mesh with a level-of-detail chain at that level \
+                            (clamped to its last), shown by the lod_color view, and badges the pane. View state.",
+                    },
                 ],
-                result: "{ grid, labels, realtime, quality, layout, icons, bounds, outline, proxies, stats, \
+                result: "{ grid, labels, realtime, quality, layout, icons, bounds, outline, proxies, stats, info, \
                     preview_light, colliders, colliders_selected, light_radii, navigation, paths, lockstep, post_volumes, audio, overlay_blur, game_view, possessed, \
                     invert, speed, speed_step, speed_with_distance, orbit_selection, zoom_to_cursor, navigation_preset, \
                     fov, near, far, guides, \
-                    pane, view_mode, icon_filters, icon_size, icon_opacity, exposure, exposure_ev, screen_percentage, \
+                    pane, view_mode, icon_filters, icon_states, icon_size, icon_opacity, exposure, exposure_ev, screen_percentage, \
                     level_audio, level_doppler, gizmo_hidden, \
-                    ai_bt, ai_state_tree, ai_goap, ai_squad, ai_formation, ai_move_to, ai_blackboard }",
+                    ai_bt, ai_state_tree, ai_goap, ai_squad, ai_formation, ai_move_to, ai_blackboard, \
+                    mesh_normals, mesh_tangents, mesh_vertices, mesh_pivots, lod }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2227,8 +2347,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.view_asset",
                 tool: "view_asset",
                 description: "The asset viewer as a PNG plus details: a mesh (LOD, parts, materials, \
-                    overlays: UV0/UV1 layout, normals, collision), a texture (mip, channel) or a WAV \
-                    sound (waveform).",
+                    overlays: UV0/UV1 layout, normals, collision), a texture (mip, channel; \
+                    `info.targets`: per enabled platform target the cooked format, size, mips, \
+                    memory and disk bytes) or a WAV sound (waveform).",
                 params: &[
                     ParamSchema {
                         name: "path",
@@ -2275,6 +2396,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Mesh overlay (or a list): uv, uv1, normals, collision. Refusals: \
                             overlay_unknown, overlay_not_mesh, uv_set_missing, no_collision, \
                             collision_not_cooked (ADR-7469).",
+                    },
+                    ParamSchema {
+                        name: "side_by_side",
+                        kind: "boolean",
+                        required: false,
+                        description: "Mesh: every LOD left to right from the same camera, `width` split \
+                            across the levels (no overlays); `info.lods` lists each level's triangles.",
                     },
                 ],
                 result: "{ path, width, height, mime, png_base64, info }",
@@ -2441,6 +2569,39 @@ mod tests {
                 .sort_bias,
             -9
         );
+    }
+
+    /// AST-21: `editor.view_asset` on a texture lists one `info.targets` row per platform
+    /// target the manifest enables, each with a format and nonzero memory and disk sizes.
+    #[test]
+    fn view_asset_reports_one_target_row_per_enabled_platform() {
+        let root = crate::texture_targets::test_project("view-asset-targets");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let out = view_asset(
+            &mut world,
+            &json!({ "path": "assets/wall.png", "width": 64, "height": 48 }),
+        )
+        .expect("view_asset");
+        let targets = out["info"]["targets"].as_array().cloned().unwrap_or_default();
+        let platforms: Vec<&str> = targets.iter().filter_map(|t| t["platform"].as_str()).collect();
+        assert_eq!(platforms.len(), 2, "{}", out["info"]);
+        assert!(
+            platforms.contains(&"linux") && platforms.contains(&"android"),
+            "{platforms:?}"
+        );
+        for target in &targets {
+            assert!(
+                target["format"].as_str().is_some_and(|f| !f.is_empty()),
+                "{target}"
+            );
+            assert!(target["memory_bytes"].as_u64().unwrap_or(0) > 0, "{target}");
+            assert!(target["disk_bytes"].as_u64().unwrap_or(0) > 0, "{target}");
+        }
+        assert!(out["info"].get("targets_note").is_none(), "{}", out["info"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

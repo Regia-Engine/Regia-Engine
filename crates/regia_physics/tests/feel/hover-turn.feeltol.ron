@@ -1,0 +1,16 @@
+// hover-turn: full thrust and full steer at cruise, then the steer released. Drivers notice the
+// turn rate, the speed the turn costs and how fast the yaw stops after release. Limits: ADR-14792.
+(
+    format_version: 1,
+    alignment: SameTicks,
+    channels: {
+        "yaw_rate": (abs: 0.01, rel: 0.01),
+        "speed": (abs: 0.05, rel: 0.01),
+    },
+    metrics: [
+        (name: "yaw_rate_max", kind: Peak, channel: "yaw_rate", abs: 0.01, rel: 0.02),
+        (name: "yaw_rate_min", kind: Min, channel: "yaw_rate", abs: 0.01, rel: 0.02),
+        (name: "turn_speed_min", kind: Min, channel: "speed", abs: 0.0, rel: 0.02),
+        (name: "heading_change", kind: Integral, channel: "yaw_rate", abs: 0.01, rel: 0.02),
+    ],
+)

@@ -206,8 +206,8 @@ pub fn row_color(tokens: &crate::theme::ThemeTokens, name: &str) -> Option<egui:
         .map(|(_, slot)| tokens.data_kinds[*slot])
 }
 
-/// The Outliner's per-user view state: columns per tree instance and row colors per entity guid.
-/// Saved to [`VIEW_STATE_FILE`]; never on the undo stack and never part of a level.
+/// The Outliner's per-user view state: columns per tree instance, row colors and pinned rows per
+/// entity guid. Saved to [`VIEW_STATE_FILE`]; never on the undo stack and never part of a level.
 #[derive(Resource, Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct OutlinerViewState {
     /// Columns by tree instance.
@@ -216,6 +216,9 @@ pub struct OutlinerViewState {
     /// Row colors by entity guid (hex).
     #[serde(default)]
     pub colors: BTreeMap<String, String>,
+    /// Pinned entity rows, by entity guid (hex), in pin order (OUT-10, ADR-14151).
+    #[serde(default)]
+    pub pinned: Vec<String>,
     /// The file it was loaded from (and is saved to).
     #[serde(skip)]
     pub path: Option<PathBuf>,
@@ -302,11 +305,36 @@ impl OutlinerViewState {
     /// The color name of `guid`'s row.
     #[must_use]
     pub fn color_of(&self, guid: &EntityGuid) -> Option<&str> {
-        // Every visible row asks; the guid key is only formatted when some row has a color.
+        use std::io::Write as _;
+        // Every visible row asks: the guid key is only formatted when some row has a color, and
+        // then into a stack buffer (a hyphenated guid is 36 bytes), not a new `String` per row.
         if self.colors.is_empty() {
             return None;
         }
-        self.colors.get(&guid.to_string()).map(String::as_str)
+        let mut key = [0_u8; 48];
+        let mut out = &mut key[..];
+        write!(out, "{guid}").ok()?;
+        let len = 48 - out.len();
+        self.colors
+            .get(std::str::from_utf8(&key[..len]).ok()?)
+            .map(String::as_str)
+    }
+
+    /// The 0-based pin order index of `guid`, when pinned.
+    #[must_use]
+    pub fn pin_index(&self, guid: &EntityGuid) -> Option<usize> {
+        // Every visible row asks; skip formatting when no row is pinned.
+        if self.pinned.is_empty() {
+            return None;
+        }
+        let key = guid.to_string();
+        self.pinned.iter().position(|g| g == &key)
+    }
+
+    /// Whether `guid`'s row is pinned to the top of the tree.
+    #[must_use]
+    pub fn is_pinned(&self, guid: &EntityGuid) -> bool {
+        self.pin_index(guid).is_some()
     }
 }
 
@@ -429,6 +457,109 @@ pub fn row_color_of(world: &World, entity: Entity) -> Option<String> {
     let state = current_view_state(world)?;
     let guid = world.get::<EntityGuid>(entity)?;
     state.color_of(guid).map(str::to_string)
+}
+
+/// Whether `entity`'s row is pinned to the top of the Outliner (view state, ADR-14151).
+#[must_use]
+pub fn is_row_pinned(world: &World, entity: Entity) -> bool {
+    let Some(state) = current_view_state(world) else {
+        return false;
+    };
+    if state.pinned.is_empty() {
+        return false;
+    }
+    let Some(guid) = world.get::<EntityGuid>(entity) else {
+        return false;
+    };
+    state.is_pinned(guid)
+}
+
+/// All pinned entity guids in pin order (view state, ADR-14151).
+#[must_use]
+pub fn pinned_guids(world: &World) -> Vec<String> {
+    current_view_state(world)
+        .map(|state| state.pinned.clone())
+        .unwrap_or_default()
+}
+
+/// Pins (`pinned = true`) or unpins (`pinned = false`) `entity` in per-user view state
+/// (`.regia/outliner_view.ron`), never touching the undo stack. Returns whether the pin state
+/// changed.
+///
+/// # Errors
+/// `no_such_entity` when `entity` does not exist or is editor-internal; `no_guid` when it has no
+/// [`EntityGuid`].
+pub fn set_row_pinned(world: &mut World, entity: Entity, pinned: bool) -> Result<bool, &'static str> {
+    let changed = set_rows_pinned(world, &[entity], pinned)?;
+    Ok(!changed.is_empty())
+}
+
+/// Pins (`pinned = true`) or unpins (`pinned = false`) every entity in `entities` in one atomic
+/// view-state write, returning the entities whose pin state changed.
+///
+/// # Errors
+/// `no_entities` when `entities` is empty; `no_such_entity` when an entity does not exist or is
+/// editor-internal; `no_guid` when an entity lacks an [`EntityGuid`].
+pub fn set_rows_pinned(
+    world: &mut World,
+    entities: &[Entity],
+    pinned: bool,
+) -> Result<Vec<Entity>, &'static str> {
+    if entities.is_empty() {
+        return Err("no_entities");
+    }
+    let mut keys: Vec<(Entity, String)> = Vec::with_capacity(entities.len());
+    for &entity in entities {
+        if world.get_entity(entity).is_err() || crate::visibility::is_hidden(world, entity) {
+            return Err("no_such_entity");
+        }
+        let Some(guid) = world.get::<EntityGuid>(entity).copied() else {
+            return Err("no_guid");
+        };
+        keys.push((entity, guid.to_string()));
+    }
+    let mut changed = Vec::new();
+    edit_view_state(world, |state| {
+        for (entity, key) in keys {
+            if pinned {
+                if !state.pinned.contains(&key) {
+                    state.pinned.push(key);
+                    changed.push(entity);
+                }
+            } else {
+                let before = state.pinned.len();
+                state.pinned.retain(|existing| existing != &key);
+                if state.pinned.len() != before {
+                    changed.push(entity);
+                }
+            }
+        }
+    });
+    Ok(changed)
+}
+
+/// Clears every pinned row from per-user view state; returns how many pins were removed.
+pub fn clear_pinned_rows(world: &mut World) -> usize {
+    let before = view_state(world).pinned.len();
+    if before == 0 {
+        return 0;
+    }
+    edit_view_state(world, |state| {
+        state.pinned.clear();
+    });
+    before
+}
+
+/// Queues an unpin action for `entity`, applied after the Outliner panel draw
+/// ([`apply_row_menu_actions`]).
+pub(crate) fn queue_unpin(ui: &egui::Ui, entity: Entity) {
+    queue(
+        ui,
+        RowMenuAction::Pin {
+            entities: vec![entity],
+            pinned: false,
+        },
+    );
 }
 
 /// The revision-control column's source: what the Revision cell of an entity reads (the revision
@@ -1186,7 +1317,9 @@ pub fn enforce_unique_names(world: &mut World) -> Vec<(Entity, String)> {
 pub fn header(ui: &mut egui::Ui, world: &mut World) {
     // The tree of the Outliner instance being drawn (`main` for the first; P-003).
     let tree = crate::panel_instances::outliner_tree(world);
-    let columns = view_state(world).columns(tree);
+    let state = view_state(world);
+    let columns = state.columns(tree);
+    let has_pins = !state.pinned.is_empty();
     let mut next = columns.clone();
     ui.horizontal(|ui| {
         ui.menu_button(tr!("ed-outliner-columns-columns", "Columns"), |ui| {
@@ -1238,6 +1371,15 @@ pub fn header(ui: &mut egui::Ui, world: &mut World) {
                     "Sort by hierarchy order"
                 ),
             );
+            if has_pins {
+                ui.separator();
+                if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::OUTLINER_UNPIN_ALL)
+                    .clicked()
+                {
+                    queue(ui, RowMenuAction::ClearPins);
+                    ui.close();
+                }
+            }
         });
         for column in &next.shown {
             if *column != Column::VisibleLocked {
@@ -1255,15 +1397,20 @@ pub fn header(ui: &mut egui::Ui, world: &mut World) {
     }
 }
 
-/// Paints the row tint of `entity` (its user color) behind the row at `rect`.
-pub fn paint_row_tint(ui: &egui::Ui, world: &World, entity: Entity, rect: egui::Rect) {
-    let Some(name) = row_color_of(world, entity) else {
-        return;
-    };
+/// Paints the row tint of `entity` (its user color) behind the row at `rect` and returns the fill
+/// it painted, so the row's icon can be colored against it. The color name is borrowed from the
+/// view state rather than copied (unlike [`row_color_of`]), so the per-row path does not allocate.
+pub fn paint_row_tint(
+    ui: &egui::Ui,
+    world: &World,
+    entity: Entity,
+    rect: egui::Rect,
+) -> Option<egui::Color32> {
+    let name = current_view_state(world)?.color_of(world.get::<EntityGuid>(entity)?)?;
     let tokens = crate::theme::ui_tokens(ui.ctx());
-    if let Some(color) = row_color(&tokens, &name) {
-        ui.painter().rect_filled(rect, 2.0, color.gamma_multiply(0.22));
-    }
+    let fill = row_color(&tokens, name)?.gamma_multiply(0.22);
+    ui.painter().rect_filled(rect, 2.0, fill);
+    Some(fill)
 }
 
 /// Draws the row's badges, its configuration-warning badge and the shown cells after the label.
@@ -1411,9 +1558,9 @@ pub fn row_sort(world: &World) -> RowSort {
 }
 
 /// Re-sorts a hierarchy tree into hierarchy order: each node's children by their place in the
-/// parent's `Children`, the top-level rows by creation order.
+/// parent's `Children`, the top-level rows by creation order ([`creation_sort_key`]).
 pub fn sort_tree_by_hierarchy(world: &World, nodes: &mut [crate::outliner::HierarchyNode]) {
-    nodes.sort_by_key(|n| creation_key(n.entity));
+    nodes.sort_by_key(|n| creation_sort_key(world, n.entity));
     fn children_in_order(world: &World, node: &mut crate::outliner::HierarchyNode) {
         if let Some(children) = world.get::<Children>(node.entity) {
             let order: &[Entity] = children;
@@ -1503,9 +1650,28 @@ pub fn stamp_creation_ordinals(world: &mut World, level: LevelId) -> usize {
     unstamped.len()
 }
 
-/// The context-menu entries of a row: Add tag to selection…, Remove tag ▸, Unique name, Change
-/// kind ▸ and Row color ▸.
+/// The context-menu entries of a row: Pin/Unpin, Add tag to selection…, Remove tag ▸, Unique
+/// name, Change kind ▸ and Row color ▸.
 pub fn row_menu(ui: &mut egui::Ui, world: &World, entity: Entity, targets: &[Entity]) {
+    let all_have_guid = !targets.is_empty() && targets.iter().all(|e| world.get::<EntityGuid>(*e).is_some());
+    let all_pinned = all_have_guid && targets.iter().all(|e| is_row_pinned(world, *e));
+    let pin_action = if all_pinned {
+        &crate::agent_parity::OUTLINER_UNPIN_ROW
+    } else {
+        &crate::agent_parity::OUTLINER_PIN_ROW
+    };
+    ui.add_enabled_ui(all_have_guid, |ui| {
+        if crate::agent_parity::action_menu_item(ui, pin_action).clicked() {
+            queue(
+                ui,
+                RowMenuAction::Pin {
+                    entities: targets.to_vec(),
+                    pinned: !all_pinned,
+                },
+            );
+            ui.close();
+        }
+    });
     let draft_id = egui::Id::new(("outliner-tag-draft", entity.to_bits()));
     let mut draft = ui
         .ctx()
@@ -1571,21 +1737,13 @@ pub fn row_menu(ui: &mut egui::Ui, world: &World, entity: Entity, targets: &[Ent
             queue(ui, RowMenuAction::Unique { entity, unique });
             ui.close();
         }
-        let kinds = crate::change_kind::compatible_kinds(world, entity);
+        let picks = crate::create_picks::current_picks(world);
+        // Favorites first, then recent picks, then the rest (ADR-13268).
+        let kinds =
+            crate::create_picks::order_kinds(picks, &crate::change_kind::compatible_kinds(world, entity));
         ui.add_enabled_ui(!kinds.is_empty(), |ui| {
             ui.menu_button(tr!("ed-outliner-columns-change-kind", "Change kind"), |ui| {
-                for (kind, label) in kinds {
-                    if ui.button(label).clicked() {
-                        queue(
-                            ui,
-                            RowMenuAction::ChangeKind {
-                                entity,
-                                kind: kind.to_string(),
-                            },
-                        );
-                        ui.close();
-                    }
-                }
+                change_kind_rows(ui, entity, &kinds, picks);
             });
         });
         ui.menu_button(tr!("ed-outliner-columns-row-color", "Row color"), |ui| {
@@ -1612,6 +1770,103 @@ pub fn row_menu(ui: &mut egui::Ui, world: &World, entity: Entity, targets: &[Ent
     }
 }
 
+/// The Change kind picker's rows: each kind with its favorite star (and, on a favorite, moves
+/// among the favorites), then the hovered kind's description.
+fn change_kind_rows(
+    ui: &mut egui::Ui,
+    entity: Entity,
+    kinds: &[(&'static str, &'static str)],
+    picks: Option<&crate::create_picks::CreatePicks>,
+) {
+    use crate::kind_picks::DropSide;
+    let is_favorite = |kind: &str| picks.is_some_and(|p| p.is_favorite(kind));
+    let favorites: Vec<&str> = kinds.iter().map(|(k, _)| *k).filter(|k| is_favorite(k)).collect();
+    let mut hovered = None;
+    for (kind, label) in kinds {
+        ui.horizontal(|ui| {
+            let response = ui.button(*label);
+            if response.hovered() || response.has_focus() {
+                hovered = Some(crate::create_picks::kind_description(kind));
+            }
+            if response.clicked() {
+                queue(
+                    ui,
+                    RowMenuAction::ChangeKind {
+                        entity,
+                        kind: (*kind).to_string(),
+                    },
+                );
+                ui.close();
+            }
+            let favorite = is_favorite(kind);
+            let (glyph, spoken) = if favorite {
+                (
+                    "\u{2605}",
+                    tr!(
+                        "ed-outliner-columns-unfavorite-kind",
+                        "Remove { $label } from favorites",
+                        label = label
+                    ),
+                )
+            } else {
+                (
+                    "\u{2606}",
+                    tr!(
+                        "ed-outliner-columns-favorite-kind",
+                        "Add { $label } to favorites",
+                        label = label
+                    ),
+                )
+            };
+            if crate::a11y_audit::glyph_button(ui, glyph, &spoken).clicked() {
+                queue(
+                    ui,
+                    RowMenuAction::Favorite {
+                        kind: (*kind).to_string(),
+                        on: !favorite,
+                    },
+                );
+            }
+            let at = favorites.iter().position(|f| f == kind);
+            if let Some(prev) = at.and_then(|i| i.checked_sub(1)).and_then(|i| favorites.get(i)) {
+                let up = tr!(
+                    "ed-outliner-columns-favorite-up",
+                    "Move { $label } up",
+                    label = label
+                );
+                if crate::a11y_audit::glyph_button(ui, "\u{25b2}", &up).clicked() {
+                    queue(
+                        ui,
+                        RowMenuAction::MoveFavorite {
+                            kind: (*kind).to_string(),
+                            target: (*prev).to_string(),
+                            side: DropSide::Before,
+                        },
+                    );
+                }
+            }
+            if let Some(next) = at.and_then(|i| favorites.get(i + 1)) {
+                let down = tr!(
+                    "ed-outliner-columns-favorite-down",
+                    "Move { $label } down",
+                    label = label
+                );
+                if crate::a11y_audit::glyph_button(ui, "\u{25bc}", &down).clicked() {
+                    queue(
+                        ui,
+                        RowMenuAction::MoveFavorite {
+                            kind: (*kind).to_string(),
+                            target: (*next).to_string(),
+                            side: DropSide::After,
+                        },
+                    );
+                }
+            }
+        });
+    }
+    crate::create_picks::description_pane(ui, hovered.flatten());
+}
+
 /// A row-menu action, applied after the panel's draw ([`apply_row_menu_actions`]).
 #[derive(Debug, Clone, PartialEq)]
 enum RowMenuAction {
@@ -1636,6 +1891,20 @@ enum RowMenuAction {
         entity: Entity,
         badge: Badge,
     },
+    Pin {
+        entities: Vec<Entity>,
+        pinned: bool,
+    },
+    ClearPins,
+    Favorite {
+        kind: String,
+        on: bool,
+    },
+    MoveFavorite {
+        kind: String,
+        target: String,
+        side: crate::kind_picks::DropSide,
+    },
 }
 
 fn queue_id() -> egui::Id {
@@ -1656,7 +1925,19 @@ pub fn apply_row_menu_actions(ctx: &egui::Context, world: &mut World) {
         .data_mut(|d| d.remove_temp::<Vec<RowMenuAction>>(queue_id()))
         .unwrap_or_default();
     let mut opened: Vec<(Entity, Badge)> = Vec::new();
+    let mut picked: Vec<RowMenuAction> = Vec::new();
     for action in actions {
+        // One favorite edit of each kind per apply: a second pass of the panel's UI in the same
+        // frame queues the same edit again, and a toggle applied twice would undo itself.
+        if matches!(
+            action,
+            RowMenuAction::Favorite { .. } | RowMenuAction::MoveFavorite { .. }
+        ) {
+            if picked.contains(&action) {
+                continue;
+            }
+            picked.push(action.clone());
+        }
         let result = match action {
             RowMenuAction::Tag { entities, tag, add } => tag_entities(world, &entities, &tag, add).map(drop),
             RowMenuAction::Unique { entity, unique } => set_unique_name(world, entity, unique),
@@ -1675,6 +1956,17 @@ pub fn apply_row_menu_actions(ctx: &egui::Context, world: &mut World) {
                 open_badge(world, entity, badge, false)
                     .map(drop)
                     .map_err(|e| e.code)
+            }
+            RowMenuAction::Pin { entities, pinned } => set_rows_pinned(world, &entities, pinned).map(drop),
+            RowMenuAction::ClearPins => {
+                clear_pinned_rows(world);
+                Ok(())
+            }
+            RowMenuAction::Favorite { kind, on } => crate::create_picks::set_favorite(world, &kind, on)
+                .map(drop)
+                .map_err(|e| e.code()),
+            RowMenuAction::MoveFavorite { kind, target, side } => {
+                crate::create_picks::move_favorite(world, &kind, &target, side).map_err(|e| e.code())
             }
         };
         if let Err(code) = result {
@@ -1822,6 +2114,7 @@ fn columns_reply(
             .into();
     }
     let state = current_view_state(world);
+    reply["pinned"] = serde_json::json!(state.map(|s| s.pinned.clone()).unwrap_or_default());
     reply["file"] = serde_json::json!(
         state
             .and_then(|s| s.path.as_ref())
@@ -1829,6 +2122,117 @@ fn columns_reply(
     );
     reply["file_error"] = serde_json::json!(state.and_then(|s| s.refuse_save.clone()));
     Ok(reply)
+}
+
+/// `editor.outliner_pin`: pins or unpins entity rows (or clears all pins) in `.regia/outliner_view.ron`.
+fn outliner_pin_method(
+    world: &mut World,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, regia_agent::protocol::RpcError> {
+    use regia_agent::protocol::RpcError;
+    use serde_json::{Value, json};
+    let clear = match params.get("clear") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| RpcError::wrong_type("clear", "a boolean"))?,
+    };
+    let has_entity = params.get("entity").is_some_and(|v| !v.is_null());
+    let has_entities = params.get("entities").is_some_and(|v| !v.is_null());
+    if clear && (has_entity || has_entities) {
+        return Err(lane_error(
+            "pin_clear_conflict",
+            "`clear: true` cannot be combined with `entity` or `entities`",
+            "pass either `clear: true` or `entity` / `entities`",
+        ));
+    }
+    let pinned_flag = match params.get("pinned") {
+        None | Some(Value::Null) => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| RpcError::wrong_type("pinned", "a boolean"))?,
+    };
+    let (changed, cleared) = if clear {
+        (Vec::new(), clear_pinned_rows(world))
+    } else {
+        let mut targets: Vec<Entity> = Vec::new();
+        if has_entity {
+            let bits = params
+                .get("entity")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| RpcError::wrong_type("entity", "an entity id"))?;
+            let entity = crate::command::resolve_entity(world, bits).ok_or_else(|| {
+                lane_error(
+                    "no_such_entity",
+                    format!("no entity {bits}"),
+                    "list entities with editor.hierarchy",
+                )
+            })?;
+            targets.push(entity);
+        }
+        if let Some(raw_entities) = params.get("entities").filter(|v| !v.is_null()) {
+            let Value::Array(items) = raw_entities else {
+                return Err(RpcError::wrong_type("entities", "an array of entity ids"));
+            };
+            for item in items {
+                let bits = item
+                    .as_u64()
+                    .ok_or_else(|| RpcError::wrong_type("entities", "an array of entity ids"))?;
+                let entity = crate::command::resolve_entity(world, bits).ok_or_else(|| {
+                    lane_error(
+                        "no_such_entity",
+                        format!("no entity {bits}"),
+                        "list entities with editor.hierarchy",
+                    )
+                })?;
+                if !targets.contains(&entity) {
+                    targets.push(entity);
+                }
+            }
+        }
+        if !has_entity && !has_entities {
+            targets = world
+                .get_resource::<crate::selection::Selection>()
+                .map(|s| s.entities().to_vec())
+                .unwrap_or_default();
+        }
+        let changed = set_rows_pinned(world, &targets, pinned_flag).map_err(|code| {
+            lane_error(
+                code,
+                format!("outliner_pin: {code}"),
+                "pass entities with an EntityGuid or select entities first (see book/agents/outliner.md)",
+            )
+        })?;
+        (changed, 0)
+    };
+    let state = view_state(world);
+    let pinned_list = state.pinned.clone();
+    let file = state.path.as_ref().map(|p| p.display().to_string());
+    let file_error = state.refuse_save.clone();
+    let mut live_by_guid: std::collections::HashMap<String, Entity> = std::collections::HashMap::new();
+    if !pinned_list.is_empty() {
+        for entity_ref in world.iter_entities() {
+            let entity = entity_ref.id();
+            if crate::visibility::is_hidden(world, entity) {
+                continue;
+            }
+            if let Some(guid) = entity_ref.get::<EntityGuid>() {
+                live_by_guid.insert(guid.to_string(), entity);
+            }
+        }
+    }
+    let live_entities: Vec<u64> = pinned_list
+        .iter()
+        .filter_map(|guid| live_by_guid.get(guid).map(|e| e.to_bits()))
+        .collect();
+    Ok(json!({
+        "pinned": pinned_list,
+        "entities": live_entities,
+        "changed": changed.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        "cleared": cleared,
+        "file": file,
+        "file_error": file_error,
+    }))
 }
 
 /// `editor.outliner_view`: the read-only half of `editor.outliner_columns`.
@@ -2064,7 +2468,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                         description: "An entity id: return its row's cells, badges and cell hovers.",
                     },
                 ],
-                result: "{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }",
+                result: "{ tree, shown, widths, sort, cells?, badges?, hovers?, pinned, file, file_error }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -2123,7 +2527,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                         description: "An entity id: return its row's cells, badges and cell hovers.",
                     },
                 ],
-                result: "{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }",
+                result: "{ tree, shown, widths, sort, cells?, badges?, hovers?, pinned, file, file_error }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2182,6 +2586,45 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 permission: Permission::EditScene,
             },
             open_badge_method as crate::viewport_agent::Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.outliner_pin",
+                tool: "outliner_pin",
+                description: "Pin or unpin Outliner entity rows so pinned rows stay at the top of the tree across \
+                    every sort and search filter (or clear all pins with `clear: true`). Writes the per-user \
+                    view file .regia/outliner_view.ron (never touches the level or the undo stack).",
+                params: &[
+                    ParamSchema {
+                        name: "entity",
+                        kind: "integer",
+                        required: false,
+                        description: "One entity id to pin or unpin.",
+                    },
+                    ParamSchema {
+                        name: "entities",
+                        kind: "array",
+                        required: false,
+                        description: "Entity ids to pin or unpin; when neither `entity`, `entities` nor `clear` is given, acts on the editor selection.",
+                    },
+                    ParamSchema {
+                        name: "pinned",
+                        kind: "boolean",
+                        required: false,
+                        description: "true to pin (default), false to unpin.",
+                    },
+                    ParamSchema {
+                        name: "clear",
+                        kind: "boolean",
+                        required: false,
+                        description: "true to unpin every pinned row (cannot be combined with `entity` or `entities`).",
+                    },
+                ],
+                result: "{ pinned, entities, changed, cleared, file, file_error }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            outliner_pin_method as crate::viewport_agent::Handler,
         ),
     ]
 }

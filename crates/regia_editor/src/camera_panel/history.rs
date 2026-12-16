@@ -2,12 +2,9 @@
 //! The undo history of each open camera asset (ADR-7734) and the `camera` document autosave
 //! provider (`crate::doc_autosave`, ADR-9770).
 //!
-//! Each asset on the Cameras panel has a [`CameraDoc`]: one [`UndoStack`] (the editor's shared
-//! history type), the working copy it last left, and whether the file had comments. Every field edit
-//! and structure edit is one [`AssetEdit`] on that stack, which swaps the whole working copy: an
-//! asset is small, and a whole-value swap cannot drift from the edit that made it. A continuous GUI
-//! edit (a drag, typing in a field) merges into one step while the stack is not sealed; the panel
-//! seals it when the pointer is released, and an agent edit is always its own step.
+//! Each asset retains its last working and saved copies and a document identity. Commands live
+//! on the editor's single global `UndoStack`; document identities filter its history for the page
+//! and prevent commands for a closed or reloaded copy from modifying a new one.
 //!
 //! A working copy changed outside the panel (the file reloaded from disk) no longer matches the
 //! doc's last copy: the history then starts again from it, clean.
@@ -20,6 +17,9 @@ use regia_framework::camera::asset::CameraAsset;
 use regia_framework::camera::driver::CameraAssets;
 
 use crate::command::{EditorCommand, UndoStack};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
 
 /// What the panel and the agent reply show while a save would move comments of the file (ADR-10209: a
@@ -28,8 +28,9 @@ pub const COMMENTS_WARNING: &str = crate::ron_comments::MOVED_WARNING;
 
 /// One open camera asset's history.
 pub struct CameraDoc {
-    /// The undo history.
-    pub undo: UndoStack,
+    /// Identity used to distinguish an open document from a later reload.
+    pub(super) generation: u64,
+    pub(super) saved: Option<CameraAsset>,
     /// The working copy as the last edit, undo or save left it.
     pub last: CameraAsset,
     /// The file on disk had `//` or `/* */` comments when the doc opened (a save keeps them).
@@ -40,8 +41,6 @@ pub struct CameraDoc {
 impl std::fmt::Debug for CameraDoc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CameraDoc")
-            .field("undo_depth", &self.undo.undo_depth())
-            .field("redo_depth", &self.undo.redo_depth())
             .field("dirty", &self.dirty())
             .field("comments", &self.comments)
             .finish_non_exhaustive()
@@ -53,7 +52,8 @@ impl CameraDoc {
     #[must_use]
     pub fn new(working: CameraAsset, comments: bool) -> Self {
         Self {
-            undo: UndoStack::new(),
+            generation: NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed),
+            saved: Some(working.clone()),
             last: working,
             comments,
             clipboard_saved: None,
@@ -61,22 +61,31 @@ impl CameraDoc {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.undo.is_dirty()
-            || self
-                .clipboard_saved
-                .as_ref()
-                .is_some_and(|saved| saved != &self.last)
+        self.saved.as_ref() != Some(&self.last)
     }
 
-    /// The history as the agent reads it.
+    pub(super) fn document(&self) -> String {
+        format!("camera:{}:{}", self.last.name, self.generation)
+    }
+
+    /// The document's entries from the editor's single global history.
     #[must_use]
-    pub fn json(&self) -> serde_json::Value {
+    pub fn json(&self, world: &World) -> serde_json::Value {
+        let entries = world
+            .get_resource::<UndoStack>()
+            .map(UndoStack::history)
+            .unwrap_or_default();
+        let document = self.document();
+        let entries: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.documents.contains(&document))
+            .collect();
         serde_json::json!({
             "dirty": self.dirty(),
-            "undo_depth": self.undo.undo_depth(),
-            "redo_depth": self.undo.redo_depth(),
-            "next_undo": self.undo.next_undo(),
-            "next_redo": self.undo.next_redo(),
+            "undo_depth": entries.iter().filter(|entry| entry.applied).count(),
+            "redo_depth": entries.iter().filter(|entry| !entry.applied).count(),
+            "next_undo": entries.iter().rev().find(|entry| entry.applied).map(|entry| &entry.description),
+            "next_redo": entries.iter().find(|entry| !entry.applied).map(|entry| &entry.description),
             "comments_warning": serde_json::Value::Null,
         })
     }
@@ -230,7 +239,7 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
     });
     let mut panel = world.get_resource_or_insert_with(super::CameraPanel::default);
     let mut doc = CameraDoc::new(asset, false);
-    doc.undo.mark_dirty();
+    doc.saved = None;
     panel.docs.insert(name.clone(), doc);
     panel.selected_asset = Some(name);
     panel.selected_node = None;

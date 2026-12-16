@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! DO27 effect shots on DO27's own ground (`fireball_20m`, `smoke_80m`): the showcase
+//! A partner game effect shots on a partner game's own ground (`fireball_20m`, `smoke_80m`): the showcase
 //! explosion or smoke column spawned where the plate camera looks, simulated through the
 //! frame's translucent layer while [`crate::look_r2`] renders the shot.
 //!
@@ -20,7 +20,7 @@ use regia_vfx::{Decal, DecalPool, DecalSurface};
 
 use crate::LookdevError;
 
-/// Which DO27 effect the shot shows.
+/// Which a partner game effect the shot shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FxKind {
     /// The showcase explosion, captured `capture_age` seconds after it fires.

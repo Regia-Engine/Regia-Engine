@@ -16,8 +16,6 @@ use super::DemoState;
 
 /// The sun's color right at the horizon.
 const LOW_SUN_COLOR: [f32; 3] = [1.0, 0.55, 0.3];
-/// How much of the sun full cloud cover takes away.
-const OVERCAST_DIM: f32 = 0.7;
 /// The sun stays at least this far above the horizon (radians) for its shadows; it has no light by then.
 const LOWEST_SHADOW_ELEVATION: f32 = 0.03;
 
@@ -38,7 +36,9 @@ fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
 }
 
 /// The sun for `clock` under `coverage` (`0..=1`), from the scene's authored color and strength: it fades out at the
-/// horizon, warms as it gets low, and cloud cover dims it.
+/// horizon, warms as it gets low, and opaque cloud cover removes its covered fraction.
+/// This plain-sky approximation scales only the direct beam by `1 - coverage`; the
+/// fixed sky light remains available under a closed deck.
 #[must_use]
 pub fn plain_sun(clock: &LevelTimeOfDay, coverage: f32, color: [f32; 3], lux: f32) -> PlainSun {
     let sun = sun_position(&TimeOfDay {
@@ -58,7 +58,7 @@ pub fn plain_sun(clock: &LevelTimeOfDay, coverage: f32, color: [f32; 3], lux: f3
     PlainSun {
         direction,
         color: std::array::from_fn(|i| LOW_SUN_COLOR[i] + (color[i] - LOW_SUN_COLOR[i]) * high),
-        illuminance: lux * daylight * (1.0 - OVERCAST_DIM * coverage.clamp(0.0, 1.0)),
+        illuminance: lux * daylight * (1.0 - coverage.clamp(0.0, 1.0)),
     }
 }
 
@@ -67,9 +67,8 @@ pub fn plain_sun(clock: &LevelTimeOfDay, coverage: f32, color: [f32; 3], lux: f3
 /// sunrise to sunset. Agent calls (filming, tests) keep the whole day.
 pub const PLAYER_MIN_SUN_ELEVATION: f32 = 0.0;
 
-/// The densest cloud cover the panel offers (ADR-5419). The renderer keeps the sun's hard shadows under full cover, so
-/// the player's sky runs from clear to cloudy (the `cloudy` preset's cover); agent calls keep the whole range.
-pub const PLAYER_MAX_COVERAGE: f32 = 0.6;
+/// The densest cloud cover the panel offers: a fully obscuring deck (ADR-14420).
+pub const PLAYER_MAX_COVERAGE: f32 = 1.0;
 
 /// The weather presets the panel offers: every one within [`PLAYER_MAX_COVERAGE`] and without rain or snow.
 pub const PLAYER_WEATHER_PRESETS: [&str; 3] = ["clear", "fair", "cloudy"];
@@ -185,6 +184,17 @@ mod tests {
     const WHITE: [f32; 3] = [1.0; 3];
 
     #[test]
+    fn an_obscuring_deck_removes_the_plain_direct_sun() {
+        let clear = plain_sun(&at(12.0), 0.0, WHITE, 100.0);
+        for coverage in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let covered = plain_sun(&at(12.0), coverage, WHITE, 100.0);
+            assert_eq!(covered.direction, clear.direction);
+            assert_eq!(covered.color, clear.color);
+            assert!((covered.illuminance / clear.illuminance - (1.0 - coverage)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn the_sun_crosses_the_sky_and_is_gone_at_night() {
         let morning = plain_sun(&at(8.0), 0.0, WHITE, 100.0);
         let noon = plain_sun(&at(12.0), 0.0, WHITE, 100.0);
@@ -206,7 +216,7 @@ mod tests {
     fn clouds_dim_the_sun_and_a_low_sun_is_warm() {
         let clear = plain_sun(&at(12.0), 0.0, WHITE, 100.0);
         let overcast = plain_sun(&at(12.0), 1.0, WHITE, 100.0);
-        assert!((overcast.illuminance - 30.0).abs() < 1e-3);
+        assert_eq!(overcast.illuminance, 0.0);
         assert_eq!(clear.color, WHITE);
         let low = plain_sun(&at(6.6), 0.0, WHITE, 100.0);
         assert!(low.color[2] < low.color[0], "{:?}", low.color);
@@ -260,8 +270,8 @@ mod tests {
         }
         let overcast = regia_vfx::WeatherState::preset("overcast").expect("overcast");
         assert!(
-            overcast.coverage > PLAYER_MAX_COVERAGE,
-            "the overcast preset is outside"
+            overcast.coverage <= PLAYER_MAX_COVERAGE,
+            "the full cover range includes overcast"
         );
     }
 

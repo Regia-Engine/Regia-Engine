@@ -35,7 +35,7 @@
         (
             format: "nav-det-navmesh",
             version: 1,
-            reason: "there is no v1: the deterministic navmesh enters Regia at v2 because DO27's cooked `NVM2` mesh is copied whole with its version (ADR-8174); no v1 bytes exist anywhere",
+            reason: "there is no v1: the deterministic navmesh enters Regia at v2 because a partner game's cooked `NVM2` mesh is copied whole with its version (ADR-8174); no v1 bytes exist anywhere",
         ),
         (
             format: "perf-budgets",
@@ -71,6 +71,11 @@
             format: "version-probe",
             version: 0,
             reason: "a datagram layout, not a file (spec 120 § 12.2, ADR-7985): frozen forever and never migrated, and a later probe version keeps version 1's prefix, so the corpus's refuse-the-future rule does not apply; every byte is pinned by probe_bytes_are_pinned (crates/regia_net/src/version_probe.rs) and the decoders are fuzzed by the net.version_probe target",
+        ),
+        (
+            format: "update-manifest",
+            version: 0,
+            reason: "a signed envelope: a fixture verifies only under the key that signed it, and the corpus loaders take no trusted key; the fuzz test update_manifest_verify_never_panics (crates/regia_update/tests/fuzz.rs) signs its own fixture and mutates both the envelope and the signed text, and the update.manifest_verify fuzz target does the same under libFuzzer",
         ),
         (
             format: "regia-det-golden-1",

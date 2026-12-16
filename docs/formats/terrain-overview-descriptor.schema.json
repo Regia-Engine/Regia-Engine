@@ -68,7 +68,17 @@
         "light": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Direction from the ground to the light, [X, up, Z]." },
         "ambient": { "type": "number", "minimum": 0, "maximum": 1 },
         "contrast": { "type": "number", "minimum": 0 },
-        "frame_pixels": { "type": "integer", "minimum": 0 }
+        "frame_pixels": { "type": "integer", "minimum": 0 },
+        "layer": {
+          "enum": ["shaded", "slope"],
+          "description": "Absent: shaded (the legacy relief). slope: each pixel colored by the ground's slope on a 0 to 45 degree ramp (ADR-14179)."
+        },
+        "passable_max_slope_deg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 90,
+          "description": "Absent: no hatch. Pixels steeper than this are hatched cyan (ADR-14179)."
+        }
       }
     },
     "mapping": {

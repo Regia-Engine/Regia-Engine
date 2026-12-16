@@ -96,6 +96,63 @@ fn call(world: &mut World, method: &str, params: Value) -> Result<Value, String>
     })
 }
 
+#[test]
+fn reapplying_a_canonical_layout_under_a_profile_is_not_an_edit() {
+    use regia_editor::workspaces;
+
+    let config = unique_dir("canonical-noop-config");
+
+    let root = temp_project(
+        "canonical-noop",
+        "[project]\nname = \"W\"\nid = \"com.example.w\"\n",
+    );
+    let mut app = edit_app();
+    app.world_mut().insert_resource(EditorConfigPaths::at(&config));
+    set_project(&mut app, &root);
+    let ctx = egui::Context::default();
+    let mut shell = EditorShell::new(None, Some(root.clone()));
+    frames(&mut shell, &ctx, app.world_mut(), 2);
+    let file = workspaces::mode_layout_path(&config, workspaces::EditorMode::Terrain);
+    let doc: LayoutDoc = serde_json::from_value(json!({
+        "format_version":4,
+        "root":{"Tabs":{"tabs":["viewport","content"],"active":0}},
+        "known_panels":editor_layout::BUILT_IN_PANELS.iter().map(|p| p.id()).collect::<Vec<_>>(),
+        "floating":[{"tabs":["terrain"],"active":0,"rect":[680.0,0.0,300.0,180.0]}]
+    }))
+    .unwrap();
+    editor_layout::write_layout_file(&file, &doc).unwrap();
+    call(app.world_mut(), "editor.workspace_set", json!({"id":"terrain"})).unwrap();
+    frames(&mut shell, &ctx, app.world_mut(), 4);
+    let canonical = shell.layout();
+    std::fs::remove_file(&file).unwrap();
+    call(
+        app.world_mut(),
+        "editor.feature_profile_set",
+        json!({"name":"UI only"}),
+    )
+    .unwrap();
+    frames(&mut shell, &ctx, app.world_mut(), 2);
+    assert!(shell.layout().floating.is_empty());
+    shell.save_layout_on_exit(app.world());
+    assert!(!file.exists(), "profile selection dirtied the canonical layout");
+    call(
+        app.world_mut(),
+        "editor.layout_apply",
+        json!({"layout":canonical}),
+    )
+    .unwrap();
+    frames(&mut shell, &ctx, app.world_mut(), 2);
+    assert!(shell.layout().floating.is_empty());
+    shell.save_layout_on_exit(app.world());
+    let written = file.exists();
+    let _ = std::fs::remove_dir_all(config);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        !written,
+        "reapplying an identical canonical layout wrote an override"
+    );
+}
+
 // ------------------------------------------------------------------------------------------------
 // Preferences
 
@@ -363,8 +420,9 @@ fn prefs_agent_methods() {
     assert_eq!(panel["tab"], "keymap");
     // The viewport-camera navigation preferences (ADR-7755) also name flying: the title matches
     // first, then the ones whose label or description mentions it. "Revision control: Show
-    // lockable files read-only" and "Fixed display name" are fuzzy title matches too (f…l…y), so
-    // they rank with the titles, ahead of the description matches.
+    // lockable files read-only", "Fixed display name", the "Profiling: ..." preferences
+    // (LAN discovery / Tracy path) and "Viewport: Restore cameras after play" are fuzzy title
+    // matches too (f…l…y), so they rank with the titles, ahead of the description matches.
     assert_eq!(
         panel["matches"],
         json!([
@@ -372,6 +430,9 @@ fn prefs_agent_methods() {
             "camera.invert_fly_y",
             "vcs.lockable_read_only",
             "window.fixed_monitor",
+            "profiling.lan_discovery",
+            "profiling.tracy_path",
+            "viewport.restore_cameras_after_play",
             "camera.invert_wheel",
             "camera.speed_with_distance"
         ])

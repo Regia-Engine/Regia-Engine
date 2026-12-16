@@ -1405,6 +1405,42 @@ pub fn paste_with(world: &mut World, options: PasteOptions) -> Result<Vec<Entity
             }
         }
     }
+    let (pasted, commands) = spawn_clipboard_copy(world, file, options.into, options.at_original)?;
+    push_paste(world, commands, "Paste as child");
+    select_exactly(world, &pasted);
+    Ok(pasted)
+}
+
+/// Pushes the applied commands of one paste as one undo entry (a batch labeled `label` when
+/// there are several) and seals the stack.
+fn push_paste(world: &mut World, mut commands: Vec<Box<dyn EditorCommand>>, label: &str) {
+    let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
+    if commands.len() == 1 {
+        if let Some(command) = commands.pop() {
+            stack.push(command);
+        }
+    } else if !commands.is_empty() {
+        stack.push(Box::new(hierarchy_ops::CommandBatch {
+            label: label.to_string(),
+            commands,
+        }));
+    }
+    stack.seal();
+}
+
+/// Pasted roots and the commands that created them, not yet pushed onto the undo stack.
+type SpawnedClipboard = (Vec<Entity>, Vec<Box<dyn EditorCommand>>);
+
+/// Spawns one copy of a clipboard scene file with fresh guids (children under their pasted
+/// parents) and moves its roots under `into` (`None` = the top level; `keep_world` keeps their
+/// world pose, else their local transform). Returns the pasted roots and the applied commands,
+/// none of them pushed; on an error the applied ones are reverted.
+fn spawn_clipboard_copy(
+    world: &mut World,
+    mut file: regia_scene::prelude::SceneFile,
+    into: Option<Entity>,
+    keep_world: bool,
+) -> Result<SpawnedClipboard, HierarchyError> {
     let remap: HashMap<Guid, Guid> = file
         .entities
         .iter()
@@ -1433,10 +1469,10 @@ pub fn paste_with(world: &mut World, options: PasteOptions) -> Result<Vec<Entity
         .filter_map(|guid| hierarchy_ops::guid_entity(world, *guid))
         .collect();
     let mut commands: Vec<Box<dyn EditorCommand>> = vec![Box::new(spawn)];
-    if let Some(parent) = options.into {
-        // Paste as child: the roots move under `into` in the same undo step, keeping the world
-        // pose when pasting at the original position, else their copied local transform.
-        match hierarchy_ops::plan_reparent(world, &pasted, Some(parent), options.at_original) {
+    if let Some(parent) = into {
+        // The roots move under `into` in the same undo step, keeping the world pose when asked,
+        // else their copied local transform.
+        match hierarchy_ops::plan_reparent(world, &pasted, Some(parent), keep_world) {
             Ok(plan) => {
                 let mut command = plan.command;
                 command.apply(world);
@@ -1450,20 +1486,111 @@ pub fn paste_with(world: &mut World, options: PasteOptions) -> Result<Vec<Entity
             }
         }
     }
-    let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
-    if commands.len() == 1 {
-        if let Some(command) = commands.pop() {
-            stack.push(command);
-        }
-    } else {
-        stack.push(Box::new(hierarchy_ops::CommandBatch {
-            label: "Paste as child".to_string(),
-            commands,
-        }));
-    }
-    stack.seal();
+    Ok((pasted, commands))
+}
+
+/// Pastes the [`EditorClipboard`] next to `entity`: under `entity`'s parent, or at the level's
+/// top level when it has none (Edit ▸ Paste as sibling). Each pasted root keeps its copied local
+/// transform. One undo step; the pasted roots become the selection.
+///
+/// # Errors
+/// When the clipboard is empty, or `entity` is missing or editor-internal.
+pub fn paste_as_sibling(world: &mut World, entity: Entity) -> Result<Vec<Entity>, HierarchyError> {
+    hierarchy_ops::validate_entities(world, &[entity])?;
+    let Some(file) = world
+        .get_resource::<EditorClipboard>()
+        .and_then(|clipboard| clipboard.file.clone())
+    else {
+        return Err(HierarchyError::NoEntities);
+    };
+    let parent = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let (pasted, commands) = spawn_clipboard_copy(world, file, parent, false)?;
+    push_paste(world, commands, "Paste as sibling");
     select_exactly(world, &pasted);
     Ok(pasted)
+}
+
+/// What [`paste_replacing`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasteReplaced {
+    /// The pasted roots, in the order of the replaced entities (every clipboard root once per
+    /// replaced entity).
+    pub pasted: Vec<Entity>,
+    /// The replaced (deleted) entities, top level only.
+    pub replaced: Vec<Entity>,
+}
+
+/// Replaces each of `entities` (top level: a replaced entity's descendants go with it) with a
+/// copy of the [`EditorClipboard`] (Edit ▸ Paste replacing selection): the copy's roots go under
+/// the replaced entity's parent and take its local transform (a replaced entity without a
+/// `Transform` leaves the copied one), and the replaced entity is deleted with its subtree. The
+/// deletes and every spawn are one undo step; the pasted roots become the selection.
+///
+/// # Errors
+/// When the clipboard is empty or `entities` is, or an entity is missing, internal, owned by the
+/// DCC feed or on a `ChildOf` cycle. Nothing is changed then.
+pub fn paste_replacing(world: &mut World, entities: &[Entity]) -> Result<PasteReplaced, HierarchyError> {
+    let Some(file) = world
+        .get_resource::<EditorClipboard>()
+        .and_then(|clipboard| clipboard.file.clone())
+    else {
+        return Err(HierarchyError::NoEntities);
+    };
+    hierarchy_ops::validate_entities(world, entities)?;
+    hierarchy_ops::refuse_parent_cycles(world, entities)?;
+    let replaced = hierarchy_ops::top_level(world, entities);
+    // Where each copy goes, read before anything changes.
+    let slots: Vec<(Option<Entity>, Option<Transform>)> = replaced
+        .iter()
+        .map(|e| {
+            (
+                world.get::<ChildOf>(*e).map(ChildOf::parent),
+                world.get::<Transform>(*e).copied(),
+            )
+        })
+        .collect();
+    let copied: HashSet<Guid> = file.entities.iter().map(|record| record.guid).collect();
+    let mut pasted = Vec::new();
+    let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
+    for (parent, local) in slots {
+        let mut copy = file.clone();
+        if let Some(local) = local
+            && let Some(raw) = transform_raw(world, &local)
+        {
+            for record in copy
+                .entities
+                .iter_mut()
+                .filter(|record| record.parent.is_none_or(|p| !copied.contains(&p)))
+            {
+                record
+                    .components
+                    .insert("regia_scene::transform::Transform".to_string(), raw.clone());
+            }
+        }
+        match spawn_clipboard_copy(world, copy, parent, false) {
+            Ok((roots, applied)) => {
+                pasted.extend(roots);
+                commands.extend(applied);
+            }
+            Err(err) => {
+                for mut command in commands.into_iter().rev() {
+                    command.revert(world);
+                }
+                return Err(err);
+            }
+        }
+    }
+    // The undo stack's own delete: undo brings each replaced entity back under its parent at
+    // its sibling place.
+    let mut delete = crate::command::DespawnEntities {
+        entities: replaced.iter().map(|e| e.to_bits()).collect(),
+        snapshot: None,
+    };
+    delete.apply(world);
+    commands.push(Box::new(delete));
+    push_paste(world, commands, "Paste replacing selection");
+    select_exactly(world, &pasted);
+    Ok(PasteReplaced { pasted, replaced })
 }
 
 /// Serializes `transform` the way scene files store it.
@@ -1552,6 +1679,8 @@ pub const MENU_PATHS: &[&str] = &[
     "Edit/Select all",
     "Edit/Paste as child",
     "Edit/Paste at original position",
+    "Edit/Paste as sibling",
+    "Edit/Paste replacing selection",
 ];
 
 /// Why [`invoke_menu`] did nothing.
@@ -1612,6 +1741,9 @@ fn bits_json(entities: &[Entity]) -> serde_json::Value {
 /// - `Edit/Cut` copies then deletes the selection (one undo step), `Edit/Copy` copies it,
 ///   `Edit/Paste` spawns the clipboard (one undo step), `Edit/Duplicate` is Ctrl+D,
 ///   `Edit/Delete` deletes the selection, `Edit/Select all` selects every unlocked entity.
+/// - `Edit/Paste as sibling` pastes under the primary selection's parent ([`paste_as_sibling`]);
+///   `Edit/Paste replacing selection` replaces each selected entity with a copy
+///   ([`paste_replacing`]). One undo step each.
 ///
 /// # Errors
 /// [`MenuError`]: an unknown path, a missing selection or clipboard, or a failed item.
@@ -1751,6 +1883,26 @@ pub fn invoke_menu(world: &mut World, path: &str) -> Result<serde_json::Value, M
                 other => failed(other),
             })?;
             Ok(json!({ "pasted": bits_json(&pasted), "parent": into.map(|e| e.to_bits()) }))
+        }
+        "Edit/Paste as sibling" => {
+            need_selection()?;
+            let Some(primary) = world.get_resource::<Selection>().and_then(Selection::primary) else {
+                return Err(MenuError::NothingSelected);
+            };
+            let pasted = paste_as_sibling(world, primary).map_err(|e| match e {
+                HierarchyError::NoEntities => MenuError::ClipboardEmpty,
+                other => failed(other),
+            })?;
+            let parent = world.get::<ChildOf>(primary).map(|c| c.parent().to_bits());
+            Ok(json!({ "pasted": bits_json(&pasted), "parent": parent }))
+        }
+        "Edit/Paste replacing selection" => {
+            need_selection()?;
+            let done = paste_replacing(world, &selection).map_err(|e| match e {
+                HierarchyError::NoEntities => MenuError::ClipboardEmpty,
+                other => failed(other),
+            })?;
+            Ok(json!({ "pasted": bits_json(&done.pasted), "replaced": bits_json(&done.replaced) }))
         }
         other => Err(MenuError::UnknownPath(other.to_string())),
     }

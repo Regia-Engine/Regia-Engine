@@ -48,12 +48,24 @@ const NOT_HANDLED: &[(&str, &str)] = &[
         "a pak entry only (desktop paks; the cooked cache keeps the compact mesh), never a project file: v1 and v2 entries still load (GpuMeshView::parse, gpu_mesh_migration_sources) and the next cook writes v3; the loader's migrate-and-reencode is checked by format_corpus (ADR-10080)",
     ),
     (
-        "test-report",
-        "a run output, not project content: `regia test --report <path>` writes it where the caller points (commands/test.rs write_reports), nothing reads one back from a project, and it has no suffix of its own (`.json`); TestReport::from_json migrates v1 (ADR-7980, ADR-8580), checked by historical_test_reports_migrate_through_the_report_loader",
-    ),
-    (
         "detlog",
         "a recording, not project content: version 1 reads with no start save and is not rewritten; `regia match upgrade` rewrites one match save, not an input log (ADR-10372)",
+    ),
+    (
+        "feel-recording",
+        "a run output, not project content: a `.feelrec` is captured from a play session and compared against another run, then thrown away or kept as a test fixture; v1 is the first version and the parser refuses any other (ADR-14443)",
+    ),
+    (
+        "feel-tolerance",
+        "a test input read by the caller of `regia_feel::compare`, not engine-loaded project content; v1 is the first version and the loader refuses any other before decoding, so there is nothing to migrate yet (ADR-14443)",
+    ),
+    (
+        "level-dir",
+        "a directory format (<name>.level.d/ holding level.ron and entities/*.ron), upgraded via plan_level_dirs rather than the single-file format table; covered by upgrade_project unit tests and upgrade_project_upgrades_level_dir_v1_to_v2 (ADR-14432)",
+    ),
+    (
+        "physrec",
+        "a play capture, not project content: a `.physrec` is written from a recording and opened on another machine with no project; v1 is the first version and the reader refuses any other before the frames, so there is nothing to migrate (ADR-15324)",
     ),
 ];
 
@@ -79,6 +91,10 @@ const WHOLE_NAME: &[(&str, &str)] = &[
     ("editor-view-state", "editor_view.ron"),
     // `config/foliage.ron` (foliage-config, spec 141, ADR-10994): upgrade-project owns `/foliage.ron` by whole name.
     ("foliage-config", "foliage.ron"),
+    // `asset_collections.ron` v1 -> v2 (ADR-14936) and `content-manifest.ron` v1 -> v2 (ADR-14077): upgrade-project
+    // owns both by whole name (`content-manifest.adopted.ron` stays unclaimed).
+    ("asset-collections", "asset_collections.ron"),
+    ("content-manifest", "content-manifest.ron"),
 ];
 
 /// Formats upgrade-project classifies by a compound suffix that a blessed fixture name (`v<N>.ron`, as the corpus
@@ -177,6 +193,16 @@ const SUFFIX: &[(&str, &str)] = &[
     // `.variant.ron` and `.levelvariant.ron` v1 -> v2 (ADR-12507 (6a)): older fixtures carry bare `.ron` names.
     ("prefab-variant", "variant.ron"),
     ("level-variant", "levelvariant.ron"),
+    // Format batch 3 & 4 (ADR-14432): `.statetree.ron` v2 and `.drivers.ron` v1 fixtures carry bare
+    // `v<N>.ron` names, and new batch-4 families `.matparams.ron` / `.matlayer.ron` register their suffixes.
+    ("statetree", "statetree.ron"),
+    ("drivers", "drivers.ron"),
+    ("matparams", "matparams.ron"),
+    ("matlayer", "matlayer.ron"),
+    // `.material.ron` v7 -> v8 (ADR-14859): `material/v7.ron` carries a bare `.ron` name and must land under
+    // `.material.ron` so `upgrade-project` classifies and migrates it.
+    ("material", "material.ron"),
+    ("render-queue", "render_queue.ron"),
 ];
 
 /// Formats whose corpus fixture is the bare payload of a cooked `.fckd` file (the cook writes no standalone file):
@@ -457,7 +483,7 @@ fn upgrade_project_reads_uianim_files() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
-/// DO27 CONTENT_050 (ADR-7978): every older terrain-layers corpus fixture stored under the plain per-map name
+/// A partner game CONTENT_050 (ADR-7978): every older terrain-layers corpus fixture stored under the plain per-map name
 /// `maps/<map>/textures/terrain.layers.ron` (and a mixed-case `Terrain.Layers.ron`), the names the cook and the live
 /// loader take as a layer stack, is planned as `terrain-layers` at its version, reaches the current version under
 /// `--write` with a `.bak` of the original bytes, and a second run changes no byte.
@@ -540,10 +566,11 @@ fn upgrade_project_migrates_terrain_layers_under_the_names_the_cook_accepts() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
-/// ADR-7819 / ADR-8580 / ADR-10405 / ADR-10569: the corpus's v1 `.meta` sidecar (no `lossless_clips` key) upgrades to
-/// the current v3 with only its version number rewritten, every other byte kept; no sibling source file is needed.
+/// ADR-7819 / ADR-8580 / ADR-10405 / ADR-10569 / ADR-14068: the corpus's v1 `.meta` sidecar (no `lossless_clips`
+/// key) upgrades to the current version (v4) with only its version number rewritten, every other byte kept; no sibling
+/// source file is needed.
 #[test]
-fn the_v1_meta_fixture_upgrades_to_v3_by_bytes() {
+fn the_v1_meta_fixture_upgrades_to_v4_by_bytes() {
     let project = unique_temp_dir("format_corpus_meta_v1");
     let v1 = std::fs::read(corpus_dir().join("meta/v1.ron")).expect("read the v1 fixture");
     let meta = project.join("DamagedHelmet.glb.meta");
@@ -563,7 +590,7 @@ fn the_v1_meta_fixture_upgrades_to_v3_by_bytes() {
     assert_eq!(entry["format"], "meta", "{entry}");
     assert_eq!(entry["status"], "migrate", "{entry}");
     assert_eq!(entry["found"], 1, "{entry}");
-    // v3 (ADR-10569) is current: the fixture walks v1 -> v2 -> v3, and neither step touches its settings.
+    // The fixture walks every step to the current version. None of those steps touch its settings.
     assert_eq!(entry["current"], regia_asset::META_FORMAT_VERSION, "{entry}");
     assert_eq!(plan(&project, true)["ok"], true);
     let expected = String::from_utf8(v1.clone()).expect("UTF-8 fixture").replacen(
@@ -579,6 +606,61 @@ fn the_v1_meta_fixture_upgrades_to_v3_by_bytes() {
     assert_eq!(
         std::fs::read(project.join("DamagedHelmet.glb.meta.bak")).expect("a backup"),
         v1
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// ADR-14068: the corpus's v3 `.meta` fixtures upgrade to v4 through the real `regia upgrade-project`
+/// binary with only `format_version` rewritten. `format-hashes.ron` stays at v3 until
+/// `cargo xtask check-formats --update` runs, so this covers the v3 → v4 binary path directly.
+#[test]
+fn the_v3_meta_fixtures_upgrade_to_v4_by_bytes() {
+    let project = unique_temp_dir("format_corpus_meta_v3");
+    let cases = [
+        ("meta/v3.ron", "DamagedHelmet.glb.meta"),
+        ("meta/v3-fracture-sites.ron", "Wall.glb.meta"),
+    ];
+    let mut originals = Vec::new();
+    for (fixture, name) in cases {
+        let bytes = std::fs::read(corpus_dir().join(fixture)).expect("read v3 fixture");
+        std::fs::write(project.join(name), &bytes).expect("place v3 fixture");
+        originals.push((name, bytes));
+    }
+    let dry = plan(&project, false);
+    let files = dry["files"].as_array().expect("files");
+    for (name, _) in &originals {
+        let entry = files
+            .iter()
+            .find(|f| f["path"].as_str().is_some_and(|p| p.ends_with(name)))
+            .unwrap_or_else(|| panic!("upgrade-project must list {name}: {dry}"));
+        assert_eq!(entry["format"], "meta", "{entry}");
+        assert_eq!(entry["status"], "migrate", "{entry}");
+        assert_eq!(entry["found"], 3, "{entry}");
+        assert_eq!(entry["current"], regia_asset::META_FORMAT_VERSION, "{entry}");
+    }
+    assert_eq!(plan(&project, true)["ok"], true);
+    for (name, bytes) in &originals {
+        let expected = String::from_utf8(bytes.clone()).expect("UTF-8 fixture").replacen(
+            "format_version: 3,",
+            &format!("format_version: {},", regia_asset::META_FORMAT_VERSION),
+            1,
+        );
+        let actual = std::fs::read_to_string(project.join(name)).expect("read back");
+        assert_eq!(actual, expected, "{name}: only format_version moves");
+        assert_eq!(
+            std::fs::read(project.join(format!("{name}.bak"))).expect("backup"),
+            *bytes
+        );
+    }
+    // A second dry run reports both files up to date.
+    let again = plan(&project, false);
+    let again_files = again["files"].as_array().expect("files");
+    assert!(
+        again_files
+            .iter()
+            .filter(|f| f["format"] == "meta")
+            .all(|f| f["status"] == "current"),
+        "upgraded v3 fixtures must be current on the next plan: {again}"
     );
     let _ = std::fs::remove_dir_all(&project);
 }
@@ -669,7 +751,8 @@ fn a_v0_sight_table_upgrades_to_v1() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
-/// ADR-7980: report outputs migrate through the report reader, outside project rewriting.
+/// ADR-7980: `TestReport::from_json` migrates a historical report and keeps its fields.
+/// `upgrade-project` rewrites the same v1 fixture (ADR-14068); the corpus sweep checks that path.
 #[test]
 fn historical_test_reports_migrate_through_the_report_loader() {
     use regia_framework::functional::report::TestReport;
@@ -705,10 +788,10 @@ fn historical_test_reports_migrate_through_the_report_loader() {
 }
 
 /// KI-TD-022: the `test-report` 1 → 2 step has its row in the format table of `docs/specs/12-assets.md`
-/// § 4a, and the row says how an old report upgrades: not through `regia upgrade-project` (a report is
-/// a run output, not project content, ADR-8580) but through the report reader, which
-/// `historical_test_reports_migrate_through_the_report_loader` checks and the `NOT_HANDLED` reason above
-/// records. The row said "no row yet" although the reason had landed (ADR-8580).
+/// § 4a, and the newest row states how an old report upgrades today: `regia upgrade-project` rewrites a v1
+/// report it finds by its JSON probe (ADR-14068, which replaced the ADR-8580 "no entry" reason), and the
+/// report reader still migrates one on load, which `historical_test_reports_migrate_through_the_report_loader`
+/// checks. Because `test-report` is not in `NOT_HANDLED`, the corpus sweep above requires the rewrite.
 #[test]
 fn the_test_report_step_has_its_upgrade_row() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -744,19 +827,19 @@ fn the_test_report_step_has_its_upgrade_row() {
     );
     assert!(
         newest.contains("1 → 2")
-            && newest.contains("ADR-8580")
+            && newest.contains("ADR-14068")
             && newest.contains("historical_test_reports_migrate_through_the_report_loader"),
-        "the newest `test-report` row does not state the 1 → 2 step and its loader migration (ADR-8580):\n{newest}"
+        "the newest `test-report` row does not state the 1 → 2 step, its upgrade-project rewrite \
+         (ADR-14068) and its loader migration:\n{newest}"
     );
-    // The row and this file's reason name the same decision, and the code matches them.
-    let (_, reason) = NOT_HANDLED
-        .iter()
-        .find(|(format, _)| *format == "test-report")
-        .expect("test-report is listed in NOT_HANDLED");
     assert!(
-        reason.contains("ADR-8580")
-            && reason.contains("historical_test_reports_migrate_through_the_report_loader"),
-        "{reason}"
+        !newest.contains("no entry"),
+        "the newest `test-report` row of spec 12 § 4a still says upgrade-project has no entry:\n{newest}"
+    );
+    // The row and the corpus sweep name the same decision: upgrade-project owns the step.
+    assert!(
+        !NOT_HANDLED.iter().any(|(format, _)| *format == "test-report"),
+        "test-report is listed in NOT_HANDLED although upgrade-project rewrites it (ADR-14068)"
     );
     assert_eq!(current_versions()["test-report"], 2);
     assert_eq!(
@@ -1058,6 +1141,84 @@ fn upgrade_project_leaves_model_prefab_v1_and_skips_a_newer_one() {
     assert!(
         backups.is_empty(),
         "upgrade-project backed up model-prefab files it did not change: {backups:?}"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// Batch-4 families `.matparams.ron` and `.matlayer.ron` (ADR-14432): v1 files report current and
+/// stay untouched, while v2 files report newer and are skipped.
+#[test]
+fn upgrade_project_reads_matparams_and_matlayer_v1_and_skips_newer() {
+    let project = unique_temp_dir("format_corpus_matparams_matlayer");
+    let assets = project.join("assets");
+    std::fs::create_dir_all(&assets).expect("create assets dir");
+
+    let params_v1 =
+        std::fs::read_to_string(corpus_dir().join("matparams/v1.matparams.ron")).expect("read matparams v1");
+    let layer_v1 =
+        std::fs::read_to_string(corpus_dir().join("matlayer/v1.matlayer.ron")).expect("read matlayer v1");
+    std::fs::write(assets.join("weather.matparams.ron"), &params_v1).expect("write params");
+    std::fs::write(assets.join("moss.matlayer.ron"), &layer_v1).expect("write layer");
+    std::fs::write(
+        assets.join("future.matparams.ron"),
+        params_v1.replacen("format_version: 1", "format_version: 2", 1),
+    )
+    .expect("write future params");
+    std::fs::write(
+        assets.join("future.matlayer.ron"),
+        layer_v1.replacen("format_version: 1", "format_version: 2", 1),
+    )
+    .expect("write future layer");
+
+    let before = snapshot(&project);
+    let dry = plan(&project, false);
+    let files = dry["files"].as_array().expect("files");
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|f| f["path"].as_str().is_some_and(|p| p.ends_with(name)))
+            .unwrap_or_else(|| panic!("upgrade-project does not list {name}: {dry}"))
+    };
+    assert_eq!(find("weather.matparams.ron")["format"], "matparams");
+    assert_eq!(find("weather.matparams.ron")["status"], "current");
+    assert_eq!(find("moss.matlayer.ron")["format"], "matlayer");
+    assert_eq!(find("moss.matlayer.ron")["status"], "current");
+    assert_eq!(find("future.matparams.ron")["status"], "newer");
+    assert_eq!(find("future.matlayer.ron")["status"], "newer");
+
+    let _ = plan(&project, true);
+    assert_eq!(
+        snapshot(&project),
+        before,
+        "--write changed v1/newer matparams/matlayer"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// Level-directory format v1 -> v2 (ADR-14432): a `.level.d/` directory whose `level.ron` is at
+/// v1 (`level-dir/v1.ron`) is upgraded in place to v2 by `regia upgrade-project --write`.
+#[test]
+fn upgrade_project_upgrades_level_dir_v1_to_v2() {
+    let project = unique_temp_dir("format_corpus_level_dir_v2");
+    let level_dir = project.join("assets/levels/arena.level.d");
+    std::fs::create_dir_all(&level_dir).expect("create level dir");
+    std::fs::copy(corpus_dir().join("level-dir/v1.ron"), level_dir.join("level.ron"))
+        .expect("copy v1 header");
+
+    let write = plan(&project, true);
+    assert_eq!(write["ok"], true, "upgrade failed: {write}");
+    let upgraded = std::fs::read_to_string(level_dir.join("level.ron")).expect("read upgraded");
+    assert!(
+        upgraded.contains(&format!(
+            "format_version: {}",
+            regia_scene::level_dir::LEVEL_DIR_FORMAT_VERSION
+        )),
+        "expected v2 header: {upgraded}"
+    );
+    assert!(
+        project
+            .join("assets/levels/arena.level.d.bak/level.ron")
+            .is_file()
     );
     let _ = std::fs::remove_dir_all(&project);
 }

@@ -62,11 +62,52 @@ pub const REQUEST_TOO_LARGE: &str = "request_too_large";
 /// (and would run late, as every request did before).
 const MAX_ABANDONED: usize = 4096;
 
+/// Whether an unanswered fast quit may still end the process from a connection thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastQuitClaim {
+    /// Queued in the inbox; the app thread has not taken it yet.
+    Pending,
+    /// The app thread passed [`take_gone`] and owns handling the request (including its flush and
+    /// hard deadline); a late connection timeout must not cut that flush short.
+    Claimed,
+}
+
+/// Request abandonment and fast-quit claim state, guarded by one mutex so claiming in
+/// `dispatch::skip_abandoned` and abandoning on timeout are mutually exclusive.
+struct RequestTrackState {
+    abandoned: Vec<(Sender<Response>, Gone)>,
+    fast_quits: Vec<(Sender<Response>, FastQuitClaim)>,
+}
+
+impl RequestTrackState {
+    const fn new() -> Self {
+        Self {
+            abandoned: Vec::new(),
+            fast_quits: Vec::new(),
+        }
+    }
+
+    fn push_abandoned(&mut self, reply: Sender<Response>, why: Gone) {
+        if self.abandoned.len() >= MAX_ABANDONED {
+            self.abandoned.remove(0);
+        }
+        self.abandoned.push((reply, why));
+    }
+
+    fn remove_fast_quit(&mut self, reply: &Sender<Response>) -> Option<FastQuitClaim> {
+        let at = self
+            .fast_quits
+            .iter()
+            .position(|(kept, _)| kept.same_channel(reply))?;
+        Some(self.fast_quits.swap_remove(at).1)
+    }
+}
+
 /// Reply channels of queued requests whose caller already got its answer from the connection
 /// (F0006, no answer in time) or whose connection closed: the world must not run them when it
 /// drains them later (the caller may have retried; a late `scene.spawn` would spawn twice,
 /// audit-concurrency-1103 agent H1). Matched by channel identity (`Sender::same_channel`).
-static ABANDONED: std::sync::Mutex<Vec<(Sender<Response>, Gone)>> = std::sync::Mutex::new(Vec::new());
+static REQUEST_STATE: std::sync::Mutex<RequestTrackState> = std::sync::Mutex::new(RequestTrackState::new());
 
 /// Why a queued request's caller no longer waits for the world's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,13 +132,54 @@ pub(crate) fn abandon_board_for_test(reply: Sender<Response>) {
 }
 
 fn give_up(reply: Sender<Response>, why: Gone) {
-    let mut abandoned = ABANDONED
+    let mut state = REQUEST_STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if abandoned.len() >= MAX_ABANDONED {
-        abandoned.remove(0);
+    state.remove_fast_quit(&reply);
+    state.push_abandoned(reply, why);
+}
+
+/// Records a queued fast-quit request before forwarding it so [`take_gone`] and
+/// [`abandon_fast_quit_timeout`] coordinate atomically (ADR-14627).
+pub(crate) fn track_fast_quit(reply: &Sender<Response>) {
+    let mut state = REQUEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.fast_quits.len() >= MAX_ABANDONED {
+        state.fast_quits.remove(0);
     }
-    abandoned.push((reply, why));
+    state.fast_quits.push((reply.clone(), FastQuitClaim::Pending));
+}
+
+/// Removes fast-quit tracking once the request was answered or never queued.
+pub(crate) fn clear_fast_quit(reply: &Sender<Response>) {
+    let mut state = REQUEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.remove_fast_quit(reply);
+}
+
+/// Pure decision for whether a timed-out fast quit may arm the exit watchdog: only when the app
+/// thread never claimed it and no deliberate/fast exit flush has already begun (ADR-14627).
+pub(crate) fn should_end_unanswered_fast_quit(claimed_by_app: bool, deliberate_exit_begun: bool) -> bool {
+    !claimed_by_app && !deliberate_exit_begun
+}
+
+/// Atomically handles a connection timeout on a tracked fast-quit request. Returns `true` only
+/// when the app thread never claimed it (and is now prevented from running it via `abandoned`)
+/// and no deliberate exit is already finishing, so arming the 250 ms watchdog cannot cut a flush
+/// short (ADR-14627).
+pub(crate) fn abandon_fast_quit_timeout(reply: Sender<Response>) -> bool {
+    let mut state = REQUEST_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let claim = state.remove_fast_quit(&reply);
+    let claimed_by_app = matches!(claim, Some(FastQuitClaim::Claimed));
+    if !claimed_by_app {
+        state.push_abandoned(reply, Gone::TimedOut);
+    }
+    matches!(claim, Some(FastQuitClaim::Pending))
+        && should_end_unanswered_fast_quit(false, regia_platform::deliberate_exit_code().is_some())
 }
 
 /// Whether the request answering on `reply` was given up by its caller (a request the
@@ -106,13 +188,29 @@ pub(crate) fn take_abandoned(reply: &Sender<Response>) -> bool {
     take_gone(reply).is_some()
 }
 
-/// [`take_abandoned`] with the reason.
+/// [`take_abandoned`] with the reason. If the request is a tracked fast quit that was not
+/// abandoned, marks it claimed by the app thread under the same lock so a later connection
+/// timeout cannot arm the 250 ms exit watchdog over its flush (ADR-14627).
 pub(crate) fn take_gone(reply: &Sender<Response>) -> Option<Gone> {
-    let mut abandoned = ABANDONED
+    let mut state = REQUEST_STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = abandoned.iter().position(|(kept, _)| kept.same_channel(reply))?;
-    Some(abandoned.swap_remove(at).1)
+    if let Some(at) = state
+        .abandoned
+        .iter()
+        .position(|(kept, _)| kept.same_channel(reply))
+    {
+        state.remove_fast_quit(reply);
+        return Some(state.abandoned.swap_remove(at).1);
+    }
+    if let Some((_, claim)) = state
+        .fast_quits
+        .iter_mut()
+        .find(|(kept, _)| kept.same_channel(reply))
+    {
+        *claim = FastQuitClaim::Claimed;
+    }
+    None
 }
 
 /// Counts a live connection; releases its slot on drop.
@@ -162,8 +260,18 @@ pub fn start(token: String) -> std::io::Result<Server> {
 /// Binds `127.0.0.1:<port>` (`0`: a random port) and starts accepting connections that present
 /// `token`. A device dev launch names its port so the editor can forward to it (ADR-8472).
 pub fn start_at(token: String, port: u16) -> std::io::Result<Server> {
+    start_at_with_policy(token, port, true)
+}
+
+/// [`start_at`] with the project's fast-quit policy (`allow_fast_quit` is `false` when
+/// `.regia/agent.toml` is read-only or omits `play`, ADR-14627).
+pub(crate) fn start_at_with_policy(
+    token: String,
+    port: u16,
+    allow_fast_quit: bool,
+) -> std::io::Result<Server> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    serve_listener(listener, token, None)
+    serve_listener(listener, token, None, allow_fast_quit)
 }
 
 /// The log code of a LAN connection from any peer but the dev host (spec 140 § 6.5).
@@ -249,9 +357,19 @@ impl AcceptErrors {
 ///
 /// No route to `host` (no local address found) or the bind failed.
 pub fn start_lan(token: String, port: u16, host: IpAddr) -> std::io::Result<Server> {
+    start_lan_with_policy(token, port, host, true)
+}
+
+/// [`start_lan`] with the project's fast-quit policy (ADR-14627).
+pub(crate) fn start_lan_with_policy(
+    token: String,
+    port: u16,
+    host: IpAddr,
+    allow_fast_quit: bool,
+) -> std::io::Result<Server> {
     let local = local_address_toward(host)?;
     let listener = TcpListener::bind((local, port))?;
-    serve_listener(listener, token, Some(host))
+    serve_listener(listener, token, Some(host), allow_fast_quit)
 }
 
 /// The local address the OS would send from to reach `host`: a connected UDP socket picks the
@@ -272,6 +390,7 @@ fn serve_listener(
     listener: TcpListener,
     token: String,
     only_peer: Option<IpAddr>,
+    allow_fast_quit: bool,
 ) -> std::io::Result<Server> {
     let addr = listener.local_addr()?;
     let (tx, rx) = bounded(INBOX_CAPACITY);
@@ -363,7 +482,7 @@ fn serve_listener(
                 let (tx, token, board) = (tx.clone(), token.clone(), board.clone());
                 let spawned = std::thread::Builder::new().name("regia-agent-conn".into()).spawn(move || {
                     let _slot = slot;
-                    serve_connection(stream, &token, &tx, Some(&board));
+                    serve_connection_with_policy(stream, &token, &tx, Some(&board), allow_fast_quit);
                 });
                 if let Err(err) = spawned {
                     tracing::warn!(target: "regia_agent", "cannot start connection thread: {err}");
@@ -445,10 +564,17 @@ pub fn start_scoped(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Resu
                             .spawn(move || {
                                 let _slot = slot;
                                 let lookup = tokens.clone();
-                                serve(
+                                let fast_quit_tokens = tokens.clone();
+                                serve_with_policy(
                                     stream,
+                                    HANDSHAKE_TIMEOUT,
                                     None,
                                     move |req| scoped_caller(req, &lookup),
+                                    move |scope: &Arc<ToolScope>| {
+                                        fast_quit_tokens.is_live(scope.id)
+                                            && scope.allows_method("quit.request")
+                                            && scope.allows_permission(crate::schema::Permission::Play)
+                                    },
                                     |scope: &Arc<ToolScope>, request, reply| {
                                         if !tokens.is_live(scope.id) {
                                             return Forwarded::Refused(crate::scope::revoked_error(&scope.tool));
@@ -567,11 +693,24 @@ pub(crate) fn timeout_for(request: &Request) -> Duration {
         })
 }
 
+#[cfg(test)]
 fn serve_connection(stream: TcpStream, token: &str, inbox: &Sender<Inbound>, board: Option<&RenderOutBoard>) {
-    serve(
+    serve_connection_with_policy(stream, token, inbox, board, true);
+}
+
+fn serve_connection_with_policy(
+    stream: TcpStream,
+    token: &str,
+    inbox: &Sender<Inbound>,
+    board: Option<&RenderOutBoard>,
+    allow_fast_quit: bool,
+) {
+    serve_with_policy(
         stream,
+        HANDSHAKE_TIMEOUT,
         board,
         |req| authorised(req, token).then_some(()),
+        |_: &()| allow_fast_quit,
         |_: &(), request, reply| queue_within(inbox, Inbound { request, reply }, board),
     );
 }
@@ -674,26 +813,32 @@ pub(crate) enum Forwarded {
     Closed,
 }
 
-/// One connection: the handshake (`authorise` turns the HTTP request into the caller, or refuses
-/// it), then JSON-RPC requests in order, each handed to `forward` and answered from its reply
-/// channel within the request's timeout.
-fn serve<C>(
-    stream: TcpStream,
-    board: Option<&RenderOutBoard>,
-    authorise: impl FnOnce(&HttpRequest) -> Option<C>,
-    forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
-) {
-    serve_with_deadline(stream, HANDSHAKE_TIMEOUT, board, authorise, forward);
-}
-
-/// [`serve`] with the handshake deadline as a parameter (tests use a short one).
-// tungstenite fixes the handshake callback's error type (an HTTP response), hence the large Err.
+/// [`serve_with_policy`] with the default fast-quit allowance (used by tests with a short
+/// handshake deadline).
+#[cfg(test)]
 #[allow(clippy::result_large_err)]
 fn serve_with_deadline<C>(
     stream: TcpStream,
     handshake_timeout: Duration,
     board: Option<&RenderOutBoard>,
     authorise: impl FnOnce(&HttpRequest) -> Option<C>,
+    forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
+) {
+    serve_with_policy(stream, handshake_timeout, board, authorise, |_| true, forward);
+}
+
+/// One connection: the handshake (`authorise` turns the HTTP request into the caller, or refuses
+/// it), then JSON-RPC requests in order, each handed to `forward` and answered from its reply
+/// channel within the request's timeout. `allow_fast_quit` gates whether an unanswered
+/// `quit.request { mode: "fast" }` may end the process (ADR-14627).
+// tungstenite fixes the handshake callback's error type (an HTTP response), hence the large Err.
+#[allow(clippy::result_large_err)]
+fn serve_with_policy<C>(
+    stream: TcpStream,
+    handshake_timeout: Duration,
+    board: Option<&RenderOutBoard>,
+    authorise: impl FnOnce(&HttpRequest) -> Option<C>,
+    allow_fast_quit: impl Fn(&C) -> bool,
     mut forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
 ) {
     let peer = stream.peer_addr().ok();
@@ -772,6 +917,7 @@ fn serve_with_deadline<C>(
         };
         let id = request.id.clone();
         let timeout = timeout_for(&request);
+        let fast_quit = allow_fast_quit(&caller) && is_fast_quit(&request);
         // A request that may cancel a render-out also wakes an app thread waiting on a stalled
         // render-out output, once it is queued (ADR-2396; dispatch still decides).
         let wakes = may_cancel(&request.method);
@@ -786,6 +932,9 @@ fn serve_with_deadline<C>(
         // marked abandoned so the world does not run it later. A notification keeps none (its
         // receiver must disconnect once the world drops the sender).
         let kept = id.as_ref().map(|_| reply_tx.clone());
+        if fast_quit {
+            track_fast_quit(&reply_tx);
+        }
         let tracked = connection.track(&reply_tx, &request.method);
         let tracked_reply = reply_tx.clone();
         let forwarded = if tracked {
@@ -795,6 +944,9 @@ fn serve_with_deadline<C>(
         };
         if !matches!(forwarded, Forwarded::Sent) {
             take_connection(&tracked_reply);
+            if fast_quit {
+                clear_fast_quit(&tracked_reply);
+            }
         }
         drop(tracked_reply);
         match forwarded {
@@ -846,31 +998,99 @@ fn serve_with_deadline<C>(
         if let Some(kept) = &kept {
             take_connection(kept);
         }
+        // A fast quit the app thread never claimed still ends the process (ADR-14183, ADR-14627).
+        let mut ends_process = false;
         let response = match answered {
-            Some(answer) => answer.with_id(&id),
+            Some(answer) => {
+                if fast_quit && let Some(kept) = &kept {
+                    clear_fast_quit(kept);
+                }
+                answer.with_id(&id)
+            }
             None => {
                 // Marked before the caller hears F0006, so a retry can never race the original.
-                if let Some(kept) = kept {
-                    abandon(kept);
-                }
-                Response::err(
-                    id.clone(),
+                ends_process = if fast_quit {
+                    kept.is_some_and(abandon_fast_quit_timeout)
+                } else {
+                    if let Some(kept) = kept {
+                        abandon(kept);
+                    }
+                    false
+                };
+                let error = if ends_process {
+                    unanswered_fast_quit_error(timeout)
+                } else {
                     RpcError::new(
                         protocol::TIMEOUT,
                         "F0006",
                         format!("no answer within {} ms", timeout.as_millis()),
                         "the app may be paused by the OS or blocked; pass params.timeout_ms for long operations",
-                    ),
-                )
+                    )
+                };
+                Response::err(id.clone(), error)
             }
         };
         let sent = send(&mut socket, &response);
         recycle_reply(response);
+        if ends_process {
+            end_unanswered_fast_quit(timeout);
+        }
         if sent.is_err() {
             break;
         }
     }
     tracing::info!(target: "regia_agent", "agent client disconnected ({peer:?})");
+}
+
+/// Whether `request` is a well-formed `quit.request { mode: "fast" }` request: the host's decision
+/// to end the process now (ADR-8833), which holds even when the app thread never takes it
+/// (ADR-14183, ADR-14627). Matches `dispatch` envelope rules (`jsonrpc == "2.0"`, string or number
+/// id) and `runloop::quit_request`'s `ExitMode::from_name` parser.
+pub(crate) fn is_fast_quit(request: &Request) -> bool {
+    request.jsonrpc == "2.0"
+        && matches!(request.id, Some(Value::String(_) | Value::Number(_)))
+        && request.method == "quit.request"
+        && request
+            .params
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(regia_platform::ExitMode::from_name)
+            == Some(regia_platform::ExitMode::Fast)
+}
+
+/// The time between the `F0006` answer to an unanswered fast quit and the end of the process,
+/// so the answer leaves the socket first.
+pub(crate) const UNANSWERED_FAST_QUIT_GRACE: Duration = Duration::from_millis(250);
+
+/// The `F0006` answer to a fast quit the app thread did not answer in time: the process ends
+/// [`UNANSWERED_FAST_QUIT_GRACE`] later with [`regia_platform::FAST_EXIT_DEADLINE_CODE`].
+pub(crate) fn unanswered_fast_quit_error(waited: Duration) -> RpcError {
+    RpcError::new(
+        protocol::TIMEOUT,
+        "F0006",
+        format!(
+            "no answer within {} ms; the process ends now with exit code {}",
+            waited.as_millis(),
+            regia_platform::FAST_EXIT_DEADLINE_CODE
+        ),
+        "the app thread is blocked: no fast-exit flush ran; read the log for the stall",
+    )
+}
+
+/// Ends the process after an unanswered fast quit. The app thread is blocked (a stalled driver
+/// call, a deadlock), so its own fast exit and the hard deadline that exit arms never start; the
+/// exit watchdog ends the process from this connection thread instead.
+pub(crate) fn end_unanswered_fast_quit(waited: Duration) {
+    tracing::error!(
+        target: "regia_agent",
+        "quit.request (fast) had no answer from the app thread within {} ms; ending the process (code {})",
+        waited.as_millis(),
+        regia_platform::FAST_EXIT_DEADLINE_CODE
+    );
+    let _ = regia_platform::arm_exit_watchdog(
+        UNANSWERED_FAST_QUIT_GRACE,
+        regia_platform::FAST_EXIT_DEADLINE_CODE,
+    );
 }
 
 /// A request's answer: the app's, or the progress board's (ADR-2582).
@@ -1349,6 +1569,300 @@ mod tests {
         ));
     }
 
+    /// ADR-14183: a fast quit the app thread never takes still ends the process, with the fast
+    /// exit's deadline code, after the caller has its `F0006` answer. Before, the connection only
+    /// answered `F0006` and a blocked app thread kept the process alive. A child process, since
+    /// the exit ends it; the child returns (code 0) if nothing ends it within 30 s.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn an_unanswered_fast_quit_ends_the_process() {
+        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "server::tests::unanswered_fast_quit_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env("REGIA_UNANSWERED_FAST_QUIT_CHILD", "1")
+            .status()
+            .expect("child");
+        assert_eq!(
+            status.code(),
+            Some(regia_platform::FAST_EXIT_DEADLINE_CODE),
+            "the blocked process must end with the fast-exit deadline code: {status}"
+        );
+    }
+
+    /// The child of [`an_unanswered_fast_quit_ends_the_process`]: a server whose inbox nothing
+    /// takes (the app thread is blocked) gets `quit.request { mode: "fast" }`.
+    #[test]
+    #[ignore = "run by its parent test, with its environment"]
+    fn unanswered_fast_quit_child() {
+        if std::env::var_os("REGIA_UNANSWERED_FAST_QUIT_CHILD").is_none() {
+            return;
+        }
+        let server = start("secret".into()).expect("server starts");
+        let url = format!("ws://{}", server.addr);
+        let mut client = crate::client::Client::connect(&url, "secret").expect("connects");
+        let answer = client.call(
+            "quit.request",
+            serde_json::json!({ "mode": "fast", "timeout_ms": 50 }),
+        );
+        let text = match answer {
+            Err(crate::client::ClientError::Rpc(error)) => error.message,
+            other => panic!("expected an F0006 error, got {other:?}"),
+        };
+        assert!(text.contains("the process ends now"), "{text}");
+        // Bounded: without the exit this child returns and its parent sees code 0.
+        let (_keep, never) = bounded::<()>(1);
+        let _ = never.recv_timeout(Duration::from_secs(30));
+        drop(server);
+    }
+
+    /// A clean quit and other methods keep the plain `F0006`: only the fast quit is the host's
+    /// decision to end the process without the app thread.
+    #[test]
+    fn only_a_fast_quit_request_is_a_fast_quit() {
+        let request = |method: &str, params: Value| Request {
+            jsonrpc: "2.0".into(),
+            id: Some(Value::from(1)),
+            method: method.into(),
+            params,
+        };
+        assert!(is_fast_quit(&request(
+            "quit.request",
+            serde_json::json!({ "mode": "fast" })
+        )));
+        assert!(is_fast_quit(&request(
+            "quit.request",
+            serde_json::json!({ "mode": " FAST " })
+        )));
+        assert!(!is_fast_quit(&request("quit.request", serde_json::json!({}))));
+        assert!(!is_fast_quit(&request(
+            "quit.request",
+            serde_json::json!({ "mode": "clean" })
+        )));
+        assert!(!is_fast_quit(&request(
+            "agent.hello",
+            serde_json::json!({ "mode": "fast" })
+        )));
+        assert!(!is_fast_quit(&Request {
+            jsonrpc: "1.0".into(),
+            id: Some(Value::from(1)),
+            method: "quit.request".into(),
+            params: serde_json::json!({ "mode": "fast" }),
+        }));
+        assert!(!is_fast_quit(&Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "quit.request".into(),
+            params: serde_json::json!({ "mode": "fast" }),
+        }));
+        assert!(!is_fast_quit(&Request {
+            jsonrpc: "2.0".into(),
+            id: Some(Value::Null),
+            method: "quit.request".into(),
+            params: serde_json::json!({ "mode": "fast" }),
+        }));
+    }
+
+    /// A scoped caller without `quit.request` and `play` permission must never end the process
+    /// through an unanswered fast quit: the connection answers plain `F0006` and leaves the
+    /// watchdog unarmed.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn an_unpermitted_scoped_fast_quit_does_not_end_the_process() {
+        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "server::tests::unpermitted_scoped_fast_quit_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env("REGIA_UNPERMITTED_SCOPED_FAST_QUIT_CHILD", "1")
+            .status()
+            .expect("child");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "an unauthorized scoped caller must not end the process: {status}"
+        );
+    }
+
+    /// The child of [`an_unpermitted_scoped_fast_quit_does_not_end_the_process`]: a scoped server
+    /// with a read-only tool scope gets `quit.request { mode: "fast" }` while the inbox is unread.
+    #[test]
+    #[ignore = "run by its parent test, with its environment"]
+    fn unpermitted_scoped_fast_quit_child() {
+        if std::env::var_os("REGIA_UNPERMITTED_SCOPED_FAST_QUIT_CHILD").is_none() {
+            return;
+        }
+        let tokens = ToolTokens::default();
+        let (token, _) = tokens.issue(ToolScope::new(
+            "reader",
+            [crate::schema::Permission::Read],
+            vec!["agent.hello".into()],
+        ));
+        let server = start_scoped(tokens, None).expect("scoped server starts");
+        let url = format!("ws://{}", server.addr);
+        let mut client = crate::client::Client::connect(&url, &token).expect("connects");
+        let answer = client.call(
+            "quit.request",
+            serde_json::json!({ "mode": "fast", "timeout_ms": 50 }),
+        );
+        let text = match answer {
+            Err(crate::client::ClientError::Rpc(error)) => error.message,
+            other => panic!("expected an F0006 error, got {other:?}"),
+        };
+        // Wait past UNANSWERED_FAST_QUIT_GRACE + watchdog grace: if the watchdog was armed this
+        // child dies with code 5 before returning.
+        let (_keep, never) = bounded::<()>(1);
+        let _ = never.recv_timeout(Duration::from_millis(1200));
+        assert!(
+            !text.contains("the process ends now"),
+            "read-only scoped caller must get plain F0006, got: {text}"
+        );
+        drop(server);
+    }
+
+    /// Once the app thread has claimed `quit.request { mode: "fast" }` from the inbox (the same
+    /// `take_gone` boundary `dispatch::skip_abandoned` uses), a connection timeout must not arm
+    /// the 250 ms exit watchdog and cut the app's fast-exit flush short.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn a_claimed_fast_quit_does_not_end_the_process_early() {
+        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "server::tests::claimed_fast_quit_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env("REGIA_CLAIMED_FAST_QUIT_CHILD", "1")
+            .status()
+            .expect("child");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "a fast quit already claimed by the app thread must not be cut short: {status}"
+        );
+    }
+
+    /// The child of [`a_claimed_fast_quit_does_not_end_the_process_early`]: a simulated app thread
+    /// claims the fast-quit request before the timeout and holds it while simulating a flush.
+    #[test]
+    #[ignore = "run by its parent test, with its environment"]
+    fn claimed_fast_quit_child() {
+        if std::env::var_os("REGIA_CLAIMED_FAST_QUIT_CHILD").is_none() {
+            return;
+        }
+        let server = start("secret".into()).expect("server starts");
+        let inbox = server.inbox.clone();
+        let (timed_out_tx, timed_out_rx) = bounded::<()>(1);
+        let app_thread = std::thread::spawn(move || {
+            let inbound = inbox
+                .recv_timeout(Duration::from_secs(10))
+                .expect("request queued");
+            assert_eq!(
+                take_gone(&inbound.reply),
+                None,
+                "app thread claimed the request before timeout"
+            );
+            let _ = timed_out_rx.recv_timeout(Duration::from_secs(15));
+            // Simulate a fast-exit flush outlasting UNANSWERED_FAST_QUIT_GRACE + watchdog grace.
+            let (_keep, never) = bounded::<()>(1);
+            let _ = never.recv_timeout(Duration::from_millis(1200));
+            drop(inbound);
+        });
+        let url = format!("ws://{}", server.addr);
+        let mut client = crate::client::Client::connect(&url, "secret").expect("connects");
+        let answer = client.call(
+            "quit.request",
+            serde_json::json!({ "mode": "fast", "timeout_ms": 50 }),
+        );
+        let text = match answer {
+            Err(crate::client::ClientError::Rpc(error)) => error.message,
+            other => panic!("expected an F0006 error, got {other:?}"),
+        };
+        let _ = timed_out_tx.send(());
+        app_thread.join().expect("app thread finished flush");
+        assert!(
+            !text.contains("the process ends now"),
+            "claimed fast quit must not report forced code 5, got: {text}"
+        );
+        drop(server);
+    }
+
+    /// The local transport (Unix domain socket / Windows named pipe) is preferred by
+    /// `Client::connect_project`: an unanswered fast quit over it must also answer `F0006` and
+    /// end the process with exit code 5.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn an_unanswered_fast_quit_over_local_transport_ends_the_process() {
+        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "server::tests::unanswered_fast_quit_local_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env("REGIA_UNANSWERED_FAST_QUIT_LOCAL_CHILD", "1")
+            .status()
+            .expect("child");
+        assert_eq!(
+            status.code(),
+            Some(regia_platform::FAST_EXIT_DEADLINE_CODE),
+            "the blocked process over local transport must end with exit code 5: {status}"
+        );
+    }
+
+    /// The child of [`an_unanswered_fast_quit_over_local_transport_ends_the_process`]: a local
+    /// transport server whose inbox nothing drains gets `quit.request { mode: "fast" }`.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    #[ignore = "run by its parent test, with its environment"]
+    fn unanswered_fast_quit_local_child() {
+        if std::env::var_os("REGIA_UNANSWERED_FAST_QUIT_LOCAL_CHILD").is_none() {
+            return;
+        }
+        let dir = regia_test_utils::unique_temp_dir("unanswered-fast-quit-local");
+        let server = crate::local::start("secret".into(), &dir, None)
+            .expect("local server starts")
+            .expect("local transport available on this platform");
+        let mut client =
+            crate::client::Client::connect_local(&server.address, "secret").expect("connects local");
+        let answer = client.call(
+            "quit.request",
+            serde_json::json!({ "mode": "fast", "timeout_ms": 50 }),
+        );
+        let text = match answer {
+            Err(crate::client::ClientError::Rpc(error)) => error.message,
+            other => panic!("expected an F0006 error, got {other:?}"),
+        };
+        assert!(text.contains("the process ends now"), "{text}");
+        let (_keep, never) = bounded::<()>(1);
+        let _ = never.recv_timeout(Duration::from_secs(10));
+        drop(server);
+    }
+
+    /// A deliberate exit already begun (such as a fast-exit flush or lost-device teardown) or a
+    /// fast quit already claimed by the app thread must never be cut short by the 250 ms watchdog.
+    #[test]
+    fn fast_quit_watchdog_respects_app_claim_and_in_progress_exit() {
+        assert!(should_end_unanswered_fast_quit(false, false));
+        assert!(!should_end_unanswered_fast_quit(true, false));
+        assert!(!should_end_unanswered_fast_quit(false, true));
+        assert!(!should_end_unanswered_fast_quit(true, true));
+    }
+
     /// ADR-10786: keep the complete iOS recovery policy covered on every test host.
     #[test]
     fn a_dead_listener_backs_off_then_rebinds() {
@@ -1455,8 +1969,13 @@ mod tests {
         use tungstenite::client::IntoClientRequest;
         // The dev host is this machine's loopback: the connection is served.
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let server = serve_listener(listener, "secret".into(), Some("127.0.0.1".parse().expect("ip")))
-            .expect("serves");
+        let server = serve_listener(
+            listener,
+            "secret".into(),
+            Some("127.0.0.1".parse().expect("ip")),
+            true,
+        )
+        .expect("serves");
         let mut socket = raw_connect(&format!("ws://{}/", server.addr), "secret");
         socket
             .send(Message::Text(
@@ -1477,6 +1996,7 @@ mod tests {
             listener,
             "secret".into(),
             Some("192.168.77.77".parse().expect("ip")),
+            true,
         )
         .expect("serves");
         let mut request = format!("ws://{}/", server.addr)

@@ -31,7 +31,7 @@ on disk.
 - **Remote Inspector.** The selected entities' components as `scene.get_entity` gives them. Numbers
   are drag fields (or type a value and press Enter), switches are checkboxes, text is a text field
   (an asset path is text too: type the project-relative path), and a field whose type the editor knows
-  as an enum is a choice of its variants without data (`Mode: Fixed`; a variant carrying data shows its
+  as an enum is a choice of its variants (`Mode: Fixed`; a variant carrying data shows the choice, then its
   fields). An edit writes the whole component, with the field changed, on **every selected entity
   that has the component**, in one `scene.apply_edits` transaction, and reads them back. **One
   gesture is one transaction**: a number dragged over many frames, or text typed into a field, is
@@ -233,10 +233,12 @@ game_camera, eye, yaw, pitch, speed }`.
 - A device game is listed only for the editor's own Android launch of a dev build with the agent
   feature (`editor.launch { target: "android" }`, ADR-8472); a game started some other way is attached
   with `regia install-android --attach` and `attach`.
-- An enum field is a choice of its unit variants. The editor takes the type from its own registry when it
-  loaded it, else from the runtime's `types.describe` schema (asked once per component type per connection, at
-  most 16 types per read), so a game type the editor never loaded is a choice too. Switching to a variant that
-  carries data is done with `editor.remote_set` and the whole value.
+- An enum field is a choice of its variants. The editor takes them from the runtime's `types.describe` schema
+  (asked once per component type per connection, at most 16 types per read), else, for the unit variants, from
+  its own registry, so a game type the editor never loaded is a choice too. Switching to a variant that carries
+  data writes it with its fields at the schema's defaults, in the same `scene.apply_edits` transaction as any
+  edit; then edit the fields. A schema entry that is neither a `const` nor a one-field object is not offered:
+  write such a value with `editor.remote_set` (ADR-13129).
 - A text field whose type carries an asset filter (`@AssetFilter`; `types.describe` reports it as `x-asset-filter` on
   the field's schema) has a search button next to it that lists the project's matching assets; the value is still
   the project-relative path. A field the runtime does not describe, or whose type has no filter, stays plain text.

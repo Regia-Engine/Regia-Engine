@@ -403,6 +403,27 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
         let (value, kept) = carry_fields(world, entity, from_path, target_path, &LIGHT_ALIASES)?;
         let mut remove = RemoveComponent::capture(world, entity, from_path).map_err(reflect)?;
         let mut add = AddComponent::capture(world, entity, target_path, value).map_err(reflect)?;
+        // Extraction reads `LightLayers` on point and spot lights only. A swap to one of them adds
+        // the default mask (every layer) that Create gives it; a swap to another light kind drops
+        // the mask so the Inspector shows no grid the renderer ignores. Point to spot keeps it.
+        // Captured before anything is applied, so a refusal leaves the entity untouched.
+        let masked = matches!(kind, "point_light" | "spot_light");
+        let layers_step: Option<Box<dyn crate::command::EditorCommand>> =
+            if masked == world.get::<regia_render::LightLayers>(entity).is_some() {
+                None
+            } else {
+                if let Some(registry) = world.get_resource::<AppTypeRegistry>() {
+                    registry.write().register::<regia_render::LightLayers>();
+                }
+                let layers = std::any::type_name::<regia_render::LightLayers>();
+                let step: Box<dyn crate::command::EditorCommand> = if masked {
+                    let value = Box::new(regia_render::LightLayers::default());
+                    Box::new(AddComponent::capture(world, entity, layers, value).map_err(reflect)?)
+                } else {
+                    Box::new(RemoveComponent::capture(world, entity, layers).map_err(reflect)?)
+                };
+                Some(step)
+            };
         let before = component_ids(world, entity);
         remove.apply(world);
         add.apply(world);
@@ -425,6 +446,10 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
                 entity: bits,
                 required,
             }));
+        }
+        if let Some(mut step) = layers_step {
+            step.apply(world);
+            group.push(step);
         }
         KindChange {
             from: from_kind.to_string(),
@@ -486,6 +511,8 @@ pub fn change_kind(world: &mut World, entity: Entity, kind: &str) -> Result<Kind
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(group));
+    // The Change kind picker lists recent picks first (ADR-13268).
+    crate::create_picks::record_kind_change(world, kind);
     Ok(change)
 }
 
@@ -547,7 +574,8 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 another light type (point_light, spot_light, rect_light, tube_light, directional_light), a \
                 collider to another shape (collider_box, collider_sphere, collider_capsule, collider_cylinder, \
                 collider_cone), a camera to the other projection (camera_perspective, camera_orthographic). \
-                Without `kind`, lists the entity's current and compatible kinds.",
+                A light made a point or spot light gains LightLayers (every layer) when it has none; a light made \
+                another light type loses it. Without `kind`, lists the entity's current and compatible kinds.",
             params: &[
                 ParamSchema {
                     name: "entity",
@@ -583,6 +611,7 @@ mod tests {
             .register_type::<regia_render::RectLight>()
             .register_type::<regia_render::TubeLight>()
             .register_type::<regia_render::DirectionalLight>()
+            .register_type::<regia_render::LightLayers>()
             .register_type::<regia_render::Camera>()
             .register_type::<regia_physics::Collider>();
         app
@@ -761,6 +790,92 @@ mod tests {
         assert!(world.get::<Name>(lamp).is_some(), "and nothing else");
     }
 
+    /// A light changed to a point or spot light gains `LightLayers` at every layer, as Create ▸
+    /// Point light makes it, in the same undo step as the swap.
+    #[test]
+    fn a_light_changed_to_point_or_spot_gains_light_layers_in_one_step() {
+        let mut app = app();
+        let world = app.world_mut();
+        let sun = world
+            .spawn((
+                Name::new("Sun"),
+                EntityGuid::new_random(),
+                Transform::default(),
+                regia_render::DirectionalLight::default(),
+            ))
+            .id();
+        let before = snapshot(world, sun);
+        change_kind(world, sun, "point_light").expect("directional to point");
+        assert!(world.get::<regia_render::PointLight>(sun).is_some());
+        assert_eq!(
+            world.get::<regia_render::LightLayers>(sun).map(|l| l.mask),
+            Some(u32::MAX),
+            "a point light made by Change kind carries the mask"
+        );
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        assert!(crate::command::undo_world(world));
+        assert!(world.get::<regia_render::LightLayers>(sun).is_none());
+        assert_eq!(snapshot(world, sun), before);
+        assert!(crate::command::redo_world(world));
+        assert_eq!(
+            world.get::<regia_render::LightLayers>(sun).map(|l| l.mask),
+            Some(u32::MAX)
+        );
+
+        let panel = world
+            .spawn((
+                Name::new("Panel"),
+                EntityGuid::new_random(),
+                Transform::default(),
+                regia_render::RectLight::default(),
+            ))
+            .id();
+        change_kind(world, panel, "spot_light").expect("rect to spot");
+        assert!(world.get::<regia_render::SpotLight>(panel).is_some());
+        assert_eq!(
+            world.get::<regia_render::LightLayers>(panel).map(|l| l.mask),
+            Some(u32::MAX)
+        );
+    }
+
+    /// Point to spot keeps an edited mask (both read it). A swap to a light kind whose extraction
+    /// reads no mask drops `LightLayers` in the same step, and undo restores the edited mask.
+    #[test]
+    fn a_mask_survives_point_to_spot_and_leaves_with_a_maskless_kind() {
+        let mut app = app();
+        let world = app.world_mut();
+        let lamp = world
+            .spawn((
+                Name::new("Lamp"),
+                EntityGuid::new_random(),
+                Transform::default(),
+                regia_render::PointLight::default(),
+                regia_render::LightLayers { mask: 0b101 },
+            ))
+            .id();
+        change_kind(world, lamp, "spot_light").expect("point to spot");
+        assert_eq!(
+            world.get::<regia_render::LightLayers>(lamp).map(|l| l.mask),
+            Some(0b101),
+            "point to spot keeps the edited mask"
+        );
+        let before = snapshot(world, lamp);
+        for kind in ["directional_light", "rect_light", "tube_light"] {
+            change_kind(world, lamp, kind).unwrap_or_else(|e| panic!("spot to {kind}: {e}"));
+            assert!(
+                world.get::<regia_render::LightLayers>(lamp).is_none(),
+                "{kind}: no mask the renderer ignores"
+            );
+            assert!(crate::command::undo_world(world));
+            assert_eq!(
+                world.get::<regia_render::LightLayers>(lamp).map(|l| l.mask),
+                Some(0b101),
+                "{kind}: undo restores the mask"
+            );
+            assert_eq!(snapshot(world, lamp), before, "{kind}");
+        }
+    }
+
     #[test]
     fn collider_shapes_and_camera_projection_change_in_place() {
         let mut app = app();
@@ -818,5 +933,36 @@ mod tests {
                 .get::<regia_render::Camera>(camera)
                 .is_some_and(|c| !c.orthographic)
         );
+    }
+
+    #[test]
+    fn a_kind_change_is_a_recent_pick_kept_per_project() {
+        let dir = regia_test_utils::unique_temp_dir("change-kind-recent");
+        let mut app = app();
+        let world = app.world_mut();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(dir.clone()),
+        });
+        let lamp = world
+            .spawn((
+                Name::new("Lamp"),
+                EntityGuid::new_random(),
+                Transform::default(),
+                regia_render::PointLight::default(),
+            ))
+            .id();
+        change_kind(world, lamp, "spot_light").expect("point to spot");
+        change_kind(world, lamp, "tube_light").expect("spot to tube");
+        assert_eq!(
+            crate::create_picks::picks(world).kind_changes,
+            ["tube_light", "spot_light"]
+        );
+        // The picker lists recent picks before the rest.
+        let kinds = compatible_kinds(world, lamp);
+        let ordered = crate::create_picks::order_kinds(crate::create_picks::current_picks(world), &kinds);
+        assert_eq!(ordered[0].0, "spot_light");
+        let reread = crate::create_picks::CreatePicks::load(&dir.join(crate::create_picks::PICKS_FILE));
+        assert_eq!(reread.kind_changes, ["tube_light", "spot_light"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

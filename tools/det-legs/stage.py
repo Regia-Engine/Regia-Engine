@@ -6,8 +6,8 @@ usage: stage.py <repo> <suites.txt> <deps-dir> <stage-dir> <suite>
 Picks the newest executable `<target>-<16 hex>[.exe]` per test target of the suite from the deps dir
 (cargo-ndk does not pass --message-format through), copies it to <stage>/bin/<suite>__<file>, the suite's
 goldens to <stage>/goldens/<suite>/ and, for the world-geometry suite, the committed vectors to
-<stage>/fixtures/t3-vectors/ and the committed DO27 inputs (tests/fixtures/do27, the `float_tokens` cross-target bit
-check reads them through REGIA_WORLD_GEOM_DO27_FIXTURES) to <stage>/fixtures/do27/.
+<stage>/fixtures/t3-vectors/ and the committed a partner game inputs (tests/fixtures/partner, the `float_tokens` cross-target bit
+check reads them through REGIA_WORLD_GEOM_PARTNER_FIXTURES) to <stage>/fixtures/partner/.
 """
 import os
 import re
@@ -67,10 +67,10 @@ def main():
     if crate == "regia_world_geom":
         d = os.path.join(stage, "fixtures", "t3-vectors")
         shutil.rmtree(d, ignore_errors=True)
-        shutil.copytree(os.path.join(repo, "crates/regia_world_geom/tests/fixtures/do27/t3-vectors"), d)
-        d = os.path.join(stage, "fixtures", "do27")
+        shutil.copytree(os.path.join(repo, "crates/regia_world_geom/tests/fixtures/partner/t3-vectors"), d)
+        d = os.path.join(stage, "fixtures", "partner")
         shutil.rmtree(d, ignore_errors=True)
-        shutil.copytree(os.path.join(repo, "crates/regia_world_geom/tests/fixtures/do27"), d)
+        shutil.copytree(os.path.join(repo, "crates/regia_world_geom/tests/fixtures/partner"), d)
     print(f"staged {name}: {len(targets) - missing} of {len(targets)} test executables")
     return 1 if missing else 0
 

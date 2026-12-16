@@ -46,6 +46,9 @@ fn video_track(name: &str, sections: Vec<VideoSection>) -> Track {
         keys: Channel::Video(sections),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -121,6 +124,9 @@ fn two_seconds_of_output_show_the_expected_source_frame_on_every_frame() {
             )]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         };
         let p = app
             .world_mut()
@@ -256,6 +262,9 @@ fn a_missing_video_warns_and_the_rest_of_the_sequence_plays() {
         ]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     };
     let mut seq = sequence(vec![
         video_track("gone", vec![VideoSection::new("movies/gone.webm", 0.0, 1.0)]),
@@ -365,6 +374,9 @@ fn sections_under_a_sub_sequence_follow_its_clock() {
         keys: Channel::Sub(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }]));
     player.set_library(&library);
     assert!(player.has_video_sections());

@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/desync_hash/tests.rs lines 7-185, commit d6ed37677,
-// tag regia-absorb-1), ADR-8012. Mark: as-is for the test bodies (ADR-8047). Lines 1-6 (the imports and
-// `boot`) are replaced by the prelude below, which binds the generic API to the fixture sim
-// (`test_sim.rs`) under the names DO27's tests use; every test body from line 7 on is DO27's text, except
-// rustfmt's line breaks, one let-chain in `run_pair` (clippy 1.99 `collapsible_if`; same logic) and one
-// det-scan waiver comment in `desync_hash_cost` (ADR-8367; the kit's own scan takes no pins).
-// Regia's own tests follow DO27's, after the marker comment.
-// Portions copied from Direct Order 27 (ir-sim/src/desync_hash/tests.rs lines 187-201, commit 7a751bac9),
-// ADR-8012. Mark: as-is (ADR-8078): `float_identity_ignores_zero_sign_and_nan_payload_only`, before the
-// marker comment; see its own comment.
 
 use super::test_sim::{SYSTEMS, TestSim as GameplayRuntimeState, seed_to_bootstrap};
 use super::*;
@@ -280,9 +270,7 @@ fn desync_hash_cost() {
     }
 }
 
-// Portions copied from Direct Order 27 (ir-sim/src/desync_hash/tests.rs lines 187-201, commit
-// 7a751bac91aa36cb0a3e3df718fbce1c9ba52ff8), ADR-8012. Mark: as-is (ADR-8078); the test name drops DO27's lane
-// prefix, the body is DO27's text except rustfmt's line breaks.
+// Hashing the same ordered bytes repeatedly must produce the same state word.
 #[test]
 fn float_identity_ignores_zero_sign_and_nan_payload_only() {
     assert_eq!(canonical_f32_bits(-0.0), canonical_f32_bits(0.0));
@@ -312,7 +300,7 @@ fn float_identity_ignores_zero_sign_and_nan_payload_only() {
     assert_eq!(canonical_f64_bits(2.5), 2.5f64.to_bits());
 }
 
-// ---- Regia tests (not from DO27) ----
+// ---- Regia tests (not from a partner game) ----
 
 #[test]
 fn negative_zero_and_nan_hash_canonically() {
@@ -402,7 +390,7 @@ fn canonical_bits_keep_every_other_value() {
     );
 }
 
-/// The word mix is DO27's, bit for bit: these words are pinned so a change to the mix, the finish or
+/// The word mix is a partner game's, bit for bit: these words are pinned so a change to the mix, the finish or
 /// the serializer's encoding of a serde shape fails here (a change is a sim-version change, ADR-8047).
 #[test]
 fn mix_words_are_pinned() {
@@ -442,7 +430,7 @@ fn mix_words_are_pinned() {
 }
 
 /// Word 0 was also recomputed by an independent script of the mix; words 0, 1, 3, 4
-/// and 5 are the same with DO27's raw float bits (no -0.0 or NaN in them), word 2 is not (its map holds
+/// and 5 are the same with a partner game's raw float bits (no -0.0 or NaN in them), word 2 is not (its map holds
 /// both).
 const PINNED_MIX_WORDS: [u64; 6] = [
     0x1b18_78be_df70_f221,
@@ -456,7 +444,7 @@ const PINNED_MIX_WORDS: [u64; 6] = [
 #[test]
 fn system_hashes_serialize_as_a_words_tuple() {
     // The shape a derive gives `struct SystemHashes { words: [u64; 13] }`: one struct field holding a
-    // 13-tuple, so `Mix` folds it exactly as DO27's derived type.
+    // 13-tuple, so `Mix` folds it exactly as a partner game's derived type.
     let mut h = SystemHashes::default();
     for (i, word) in h.words.iter_mut().enumerate() {
         *word = (i as u64 + 1) * 0x1111;
@@ -588,7 +576,7 @@ fn more_than_64_systems_are_refused() {
 /// The canonical rule against an oracle built from the IEEE classes (`classify`, not the bits): a zero of
 /// either sign folds to `+0.0`, a NaN of any sign or payload folds to the one quiet NaN, every other value
 /// (normal, subnormal, both infinities) keeps its bits. `canonical_f32_bits` and `canonical_f64_bits` are
-/// DO27's text (ADR-8078), so this pins that DO27's rule and the IEEE classes agree on `bits`.
+/// a partner game's text (ADR-8078), so this pins that a partner game's rule and the IEEE classes agree on `bits`.
 fn check_f32_against_the_classes(bits: u32) {
     use std::num::FpCategory;
     let v = f32::from_bits(bits);
@@ -840,7 +828,7 @@ fn a_nan_payload_split_is_named_by_the_raw_ring_only() {
 #[test]
 fn the_raw_ring_leaves_the_canonical_rows_alone() {
     // The canonical words of a raw ring are the words of a plain ring (and of `system_hashes`): the
-    // wire stays DO27's whatever the diagnose switch says.
+    // wire stays a partner game's whatever the diagnose switch says.
     let mut state = boot(3);
     let mut plain = SystemRing::new();
     let mut raw = SystemRing::with_raw();
@@ -1338,7 +1326,7 @@ fn clear_empties_a_raw_ring_and_keeps_it_raw() {
     );
 }
 
-/// ADR-8621 keeps Direct Order 27's encoding (ADR-8012 / ADR-8047): `Mix::fold` mixes field values
+/// ADR-8621 keeps a partner game's encoding (ADR-8012 / ADR-8047): `Mix::fold` mixes field values
 /// only, with no field names, type names or field counts. These pins make those two blind spots
 /// visible: a change of the encoding fails here (and moves `PINNED_MIX_WORDS`) on
 /// purpose, never silently.

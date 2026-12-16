@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The own canopy's cheap shader (ADR-224; `lab_forward.wgsl` `shade_canopy`).
 //!
-//! A synthetic cockpit without DO27 content: the camera sits inside a curved glass shell (a
+//! A synthetic cockpit without partner content: the camera sits inside a curved glass shell (a
 //! sphere cap of 1 m radius, double-sided, transmissive, `viewer_inside`), with a ground, three
 //! point lights, two emissive panels (fitted area lights) and another ship's refracting canopy
 //! outside it, under a sun and the sky IBL. With screen-space refraction on, the frame takes

@@ -101,6 +101,28 @@ pub fn vm_accounting() -> Option<VmAccounting> {
     }
 }
 
+/// Returns the C allocator's free heap pages to the OS; `true` when some memory was returned.
+///
+/// glibc keeps the pages of freed blocks mapped when live blocks sit around them in the heap, so
+/// a burst of short-lived allocations made by C code on several threads (a driver's shader
+/// compiler) stays in the process's RSS after it is freed. `malloc_trim(0)` walks every arena
+/// and releases each whole free page (ADR-12485). Other C libraries (bionic, musl, the Windows
+/// and Apple allocators) have no such call here: `false`.
+///
+/// It takes every arena's lock in turn: call it off the frame path, after the burst.
+pub fn release_free_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim` takes a byte count and only changes the allocator's own state
+        // under its arena locks; it is safe to call from any thread at any time.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
     use super::ProcessMemory;

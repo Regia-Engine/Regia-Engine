@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/match_flow.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 285-295 and 323-331: launching the next playlist row and applying its mode).
-// Named issues: the launch runs on the flow's agreed step instead of inside the ready input, the board
-// is reset for the row's mode instead of the game's mode flags and presets, and the session steps the
-// flow, the playlist and the objective rules together in one fixed order.
 
 //! One hosted match session: the flow, the playlist and the objective board, stepped together once
 //! per lockstep step.

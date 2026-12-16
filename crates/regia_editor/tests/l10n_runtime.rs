@@ -110,31 +110,55 @@ impl Editor {
 
     /// One plain egui pass of the shell (menus closed); every text run it drew with its bounds.
     fn text_runs(&mut self) -> Vec<(String, egui::Rect)> {
+        self.text_runs_at(egui::vec2(1600.0, 1000.0), Vec::new())
+    }
+
+    /// One plain egui pass of the shell at `size` with `events`; returns all clipped shapes.
+    fn pass_shapes(&mut self, size: egui::Vec2, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+        self.pass_shapes_at(size, events, None)
+    }
+
+    /// One plain egui pass of the shell at `size` with `events` and an explicit `time` (seconds).
+    fn pass_shapes_at(
+        &mut self,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> Vec<egui::epaint::ClippedShape> {
         let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1600.0, 1000.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time,
             ..Default::default()
         };
         let (shell, app) = (&mut self.shell, &mut self.app);
         let mut output = self.ctx.run_ui(raw, |ui| shell.ui(ui, app.world_mut(), None));
         output.textures_delta.clear();
-        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| visit(s, out)),
-                egui::Shape::Text(text) if !text.galley.text().trim().is_empty() => {
-                    out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
-                }
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        for clipped in &output.shapes {
-            visit(&clipped.shape, &mut out);
-        }
-        out
+        output.shapes
     }
+
+    /// One plain egui pass of the shell at `size` with `events`; every non-empty text run with its bounds.
+    fn text_runs_at(&mut self, size: egui::Vec2, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        let shapes = self.pass_shapes(size, events);
+        collect_texts(&shapes)
+    }
+}
+
+fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+    fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| visit(s, out)),
+            egui::Shape::Text(text) if !text.galley.text().trim().is_empty() => {
+                out.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit(&clipped.shape, &mut out);
+    }
+    out
 }
 
 /// The bounds of the first drawn run whose text is `text`, among runs in the top `strip` points.
@@ -825,5 +849,432 @@ fn rtl_run_layout_is_recorded() {
     assert!(
         a_max < b_min,
         "egui 0.36 places the logical first word left of the second (a {a:?}, b {b:?})"
+    );
+}
+
+/// Whether a run cut only at its clip's bottom edge comes fully into view once the region under it
+/// is scrolled down with the mouse wheel: a row below the fold of a scrolling list or tab body.
+fn scrolls_into_view(ed: &mut Editor, size: egui::Vec2, c: &regia_editor::a11y_audit::ClippedText) -> bool {
+    let bottom_only = c.bounds.top() >= c.clip.top() - 0.5
+        && c.bounds.left() >= c.clip.left() - 0.5
+        && c.bounds.right() <= c.clip.right() + 0.5
+        && c.bounds.bottom() > c.clip.bottom();
+    if !bottom_only {
+        return false;
+    }
+    let at = egui::pos2(
+        c.bounds
+            .center()
+            .x
+            .clamp(c.clip.left() + 2.0, c.clip.right() - 2.0),
+        c.clip.bottom() - 3.0,
+    );
+    let need = c.bounds.bottom() - c.clip.bottom() + 8.0;
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    ed.pass_shapes(size, vec![egui::Event::PointerMoved(at)]);
+    let mut shown = false;
+    for i in 0..30 {
+        let events = if i == 0 {
+            vec![egui::Event::PointerMoved(at), wheel(-need)]
+        } else {
+            Vec::new()
+        };
+        let shapes = ed.pass_shapes(size, events);
+        if shown_whole_above(&shapes, &c.text, c.bounds.top()) {
+            shown = true;
+            break;
+        }
+    }
+    ed.pass_shapes(size, vec![egui::Event::PointerMoved(at), wheel(need)]);
+    for _ in 0..30 {
+        ed.pass_shapes(size, Vec::new());
+    }
+    ed.pass_shapes(size, vec![egui::Event::PointerGone]);
+    ed.pass_shapes(size, Vec::new());
+    shown
+}
+
+/// Whether a pass draws a run of `text` whole inside its clip, above `top`.
+fn shown_whole_above(shapes: &[egui::epaint::ClippedShape], text: &str, top: f32) -> bool {
+    fn visit(shape: &egui::Shape, clip: egui::Rect, text: &str, top: f32) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| visit(s, clip, text, top)),
+            egui::Shape::Text(t) => {
+                let bounds = t.visual_bounding_rect();
+                t.galley.text() == text && bounds.top() < top - 0.5 && clip.expand(0.5).contains_rect(bounds)
+            }
+            _ => false,
+        }
+    }
+    shapes.iter().any(|c| visit(&c.shape, c.clip_rect, text, top))
+}
+
+/// Spec 126 § 8.1, § 14: every built-in panel drawn under `en-XA` at 1920×1080 has no clipped text
+/// runs (scroll-area rows cut only at the bottom fold that scroll whole into view are excluded).
+#[test]
+fn pseudo_locale_has_no_clipped_labels() {
+    let size = egui::vec2(1920.0, 1080.0);
+    let mut ed = Editor::new("l10n_pseudo_clip", false);
+    ed.pass_shapes(size, Vec::new());
+    ed.call("editor.set_language", json!({ "language": "en-XA" }))
+        .expect("set_language en-XA");
+    for _ in 0..3 {
+        ed.pass_shapes(size, Vec::new());
+    }
+    let strip = regia_editor::theme::dock_style(&ed.ctx.global_style())
+        .tab_bar
+        .height;
+    let scrolled_tab = |c: &regia_editor::a11y_audit::ClippedText| {
+        (c.clip.height() - strip).abs() < 1.0
+            && c.bounds.top() >= c.clip.top() - 0.5
+            && c.bounds.bottom() <= c.clip.bottom() + 0.5
+    };
+    let mut found: Vec<String> = Vec::new();
+    for panel in regia_editor::editor_layout::BUILT_IN_PANELS {
+        ed.shell.open_panel(*panel);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = ed.pass_shapes(size, Vec::new());
+        }
+        for c in regia_editor::a11y_audit::clipped_text(&shapes, 0.5) {
+            if scrolled_tab(&c) || scrolls_into_view(&mut ed, size, &c) {
+                continue;
+            }
+            let line = format!("{}: {:?} in {:?}: {}", panel.id(), c.bounds, c.clip, c.text);
+            if !found.contains(&line) {
+                found.push(line);
+            }
+        }
+    }
+    assert_eq!(regia_editor::l10n::language(), "en-XA");
+    assert!(
+        found.is_empty(),
+        "{} clipped text run(s) under en-XA:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+/// Spec 126 § 9.2, § 14: under `ar-XB`, Inspector rows place the label column to the right of the
+/// value column, and hovering an Inspector field label anchors its tooltip to the right edge of the
+/// label (`RectAlign::BOTTOM_END`, extending leftward instead of rightward).
+#[test]
+fn rtl_inspector_mirrors_columns_and_anchors_tooltips() {
+    let size = egui::vec2(1600.0, 1000.0);
+    let mut ed = Editor::new("l10n_rtl_inspector", false);
+    let entity = ed
+        .world()
+        .spawn((
+            regia_scene::prelude::Name::new("Hero"),
+            regia_scene::transform::Transform::from_translation(regia_core::math::Vec3::new(1.25, 2.5, 3.75)),
+        ))
+        .id();
+    ed.world()
+        .get_resource_or_insert_with(regia_editor::selection::Selection::default)
+        .select_only(&[entity]);
+    ed.shell.open_panel(regia_editor::shell::Panel::Inspector);
+
+    // LTR baseline: `translation` sits left of its `1.25` value widget.
+    ed.pass_shapes_at(size, Vec::new(), Some(0.0));
+    let ltr = collect_texts(&ed.pass_shapes_at(size, Vec::new(), Some(0.1)));
+    let ltr_label = ltr
+        .iter()
+        .find(|(t, _)| t == "translation")
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("LTR `translation` label not found: {ltr:?}"));
+    let ltr_val = ltr
+        .iter()
+        .find(|(t, r)| t == "1.25" && (r.center().y - ltr_label.center().y).abs() < 24.0)
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("LTR `1.25` value not found near {ltr_label:?}: {ltr:?}"));
+    assert!(
+        ltr_label.center().x < ltr_val.center().x,
+        "LTR: label ({ltr_label:?}) left of value ({ltr_val:?})"
+    );
+
+    // Switch to ar-XB (RTL): `translation` label sits RIGHT of its `1.25` value widget.
+    ed.call("editor.set_language", json!({ "language": "ar-XB" }))
+        .expect("set_language ar-XB");
+    ed.pass_shapes_at(size, Vec::new(), Some(0.2));
+    let rtl = collect_texts(&ed.pass_shapes_at(size, Vec::new(), Some(0.3)));
+    let rtl_label = rtl
+        .iter()
+        .find(|(t, _)| t == "translation")
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("RTL `translation` label not found: {rtl:?}"));
+    let rtl_val = rtl
+        .iter()
+        .find(|(t, r)| t == "1.25" && (r.center().y - rtl_label.center().y).abs() < 24.0)
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("RTL `1.25` value not found near {rtl_label:?}: {rtl:?}"));
+    assert!(
+        rtl_label.center().x > rtl_val.center().x,
+        "RTL: label ({rtl_label:?}) must sit right of value ({rtl_val:?})"
+    );
+    assert_eq!(regia_editor::l10n::popup_align(), egui::RectAlign::BOTTOM_END);
+
+    // Hover the RTL field label and keep the pointer still past `tooltip_delay` (0.5 s), then
+    // verify the tooltip anchors to the label's right edge (`RectAlign::BOTTOM_END`).
+    ed.pass_shapes_at(
+        size,
+        vec![egui::Event::PointerMoved(rtl_label.center())],
+        Some(0.4),
+    );
+    ed.pass_shapes_at(size, Vec::new(), Some(1.2));
+    let hovered = collect_texts(&ed.pass_shapes_at(size, Vec::new(), Some(1.3)));
+    let tip = hovered
+        .iter()
+        .find(|(t, _)| t.contains("editor.set_property"))
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("RTL tooltip for `translation` did not appear: {hovered:?}"));
+    assert!(
+        tip.right() <= rtl_label.right() + 16.0,
+        "RTL tooltip ({tip:?}) must anchor to the label's right edge ({rtl_label:?}), not extend past it"
+    );
+}
+
+/// Removes every bracketed `[…]` span (a pseudo-localized message, placeables included) from
+/// `text`; what is left was not resolved through the editor catalog.
+fn outside_brackets(text: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every string literal on a source line of `dir` (recursively) that ends with a
+/// `// l10n: verbatim` comment: the tokens spec § 3.2 keeps as written (units, file extensions,
+/// API names, key names).
+fn verbatim_literals(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(verbatim_literals(&path));
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in source
+                .lines()
+                .filter(|l| l.trim_end().ends_with("// l10n: verbatim"))
+            {
+                out.extend(string_literals(line));
+            }
+        }
+    }
+    out
+}
+
+/// The contents of each plain `"…"` string literal on `line` (escapes kept as the next char).
+fn string_literals(line: &str) -> Vec<String> {
+    let code = line
+        .rsplit_once("// l10n: verbatim")
+        .map_or(line, |(code, _)| code);
+    let mut out = Vec::new();
+    let mut chars = code.chars();
+    let mut current: Option<String> = None;
+    while let Some(c) = chars.next() {
+        match (&mut current, c) {
+            (None, '"') => current = Some(String::new()),
+            (None, '\'') => {
+                // Skip a char literal so a `'"'` does not open a string.
+                let rest: String = chars.clone().take(3).collect();
+                if rest.starts_with('\\') {
+                    chars.nth(2);
+                } else if rest.chars().nth(1) == Some('\'') {
+                    chars.nth(1);
+                }
+            }
+            (Some(s), '\\') => {
+                if let Some(next) = chars.next() {
+                    s.push(next);
+                }
+            }
+            (Some(_), '"') => out.extend(current.take()),
+            (Some(s), c) => s.push(c),
+            (None, _) => {}
+        }
+    }
+    out
+}
+
+/// Whether `rest` holds no ASCII letter once the `// l10n: verbatim` tokens (longest first) are
+/// taken out of it. A one-character token (`V`, `M`) only covers a run that is exactly that token,
+/// so a lone key name never hides a word.
+fn only_verbatim(rest: &str, verbatim: &[String]) -> bool {
+    let mut left = rest.to_owned();
+    for token in verbatim {
+        if token.chars().count() > 1 {
+            left = left.replace(token.as_str(), " ");
+        } else {
+            // A one-letter token (`s`, `m`, `R`) only counts as a whole word: as a substring it
+            // would take letters out of any English word.
+            left = left
+                .split(' ')
+                .map(|word| if word == token { "" } else { word })
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+    !left.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Whether every worded part of `rest` is a path or a file name (holds `/` or `.`): project data
+/// such as `assets/levels/main.level.ron` (spec § 3.2 item 3).
+fn only_paths(rest: &str) -> bool {
+    rest.split_whitespace()
+        .filter(|word| word.chars().any(|c| c.is_ascii_alphabetic()))
+        .all(|word| {
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            word.contains('/') || word.contains('.')
+        })
+}
+
+/// `text` lowercased with `_` read as a space (`cloud_coverage` and `Cloud Coverage` match).
+fn normalized(text: &str) -> String {
+    text.trim().replace('_', " ").to_lowercase()
+}
+
+/// Every type, field and variant name of the world's type registry, [`normalized`]: data the
+/// inspector-style panels draw as they read it (spec § 3.2 item 3).
+fn reflected_names(world: &World) -> std::collections::BTreeSet<String> {
+    use regia_ecs::reflect::{AppTypeRegistry, TypeInfo};
+    let mut out = std::collections::BTreeSet::new();
+    let Some(registry) = world.get_resource::<AppTypeRegistry>() else {
+        return out;
+    };
+    let registry = registry.read();
+    for registration in registry.iter() {
+        let info = registration.type_info();
+        out.insert(normalized(info.type_path_table().short_path()));
+        match info {
+            TypeInfo::Struct(s) => out.extend(s.field_names().iter().map(|f| normalized(f))),
+            TypeInfo::Enum(e) => out.extend(e.variant_names().iter().map(|v| normalized(v))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Spec 126 § 13.5: with every built-in panel drawn under `en-XA`, no text run holds an ASCII letter
+/// outside the pseudo brackets (plain English that skipped the catalog), unless it is data the level
+/// holds (entity names, reflected type/field/variant names, mixer buses, paths, file names) or is
+/// made only of `// l10n: verbatim` tokens.
+#[test]
+fn pseudo_locale_leaves_no_plain_text() {
+    let size = egui::vec2(1920.0, 1080.0);
+    let mut verbatim = verbatim_literals(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"));
+    verbatim.retain(|v| !v.trim().is_empty());
+    verbatim.iter_mut().for_each(|v| *v = v.trim().to_owned());
+    verbatim.sort();
+    verbatim.dedup();
+    // Longest first, so a token is removed before a shorter one inside it.
+    verbatim.sort_by_key(|v| std::cmp::Reverse(v.chars().count()));
+    let mut ed = Editor::new("l10n_pseudo_leak", false);
+    ed.pass_shapes(size, Vec::new());
+    let reflected = reflected_names(ed.world());
+    ed.call("editor.set_language", json!({ "language": "en-XA" }))
+        .expect("set_language en-XA");
+    for _ in 0..3 {
+        ed.pass_shapes(size, Vec::new());
+    }
+    let mut drawn: Vec<(&'static str, String, String)> = Vec::new();
+    for panel in regia_editor::editor_layout::BUILT_IN_PANELS {
+        ed.shell.open_panel(*panel);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = ed.pass_shapes(size, Vec::new());
+        }
+        for (text, _) in collect_texts(&shapes) {
+            let rest = outside_brackets(&text).trim().to_owned();
+            if rest.chars().any(|c| c.is_ascii_alphabetic()) {
+                drawn.push((panel.id(), text, rest));
+            }
+        }
+    }
+    // Entity names, and the project's mixer buses once the mixer panel has drawn, are project data
+    // (spec § 3.2 item 3).
+    let mut data: Vec<String> = {
+        let world = ed.world();
+        let mut query = world.query::<&Name>();
+        query.iter(world).map(|n| n.as_str().to_owned()).collect()
+    };
+    if let Some(mixer) = ed
+        .world()
+        .get_resource::<regia_editor::audio_mixer_panel::AudioMixerPanel>()
+    {
+        data.extend(mixer.buses().iter().map(|b| b.name.clone()));
+    }
+    // A notification's source is the poster's panel id (spec § 3.2 item 2), drawn beside its text.
+    if let Some(center) = ed
+        .world()
+        .get_resource::<regia_editor::notifications::Notifications>()
+    {
+        data.extend(center.history().map(|n| n.source.clone()));
+    }
+    // The built-in demo rig's joint names are skeleton data the animation panels list.
+    data.extend(
+        regia_editor::anim::demo_rig::skeleton()
+            .joint_names
+            .iter()
+            .cloned(),
+    );
+    // The demo clips' names are clip data the animation panels list.
+    data.extend(
+        regia_editor::anim::demo_rig::clips()
+            .iter()
+            .map(|clip| clip.name.clone()),
+    );
+    // A fracture's effect tag is an asset id the panel edits in a text field.
+    data.push(regia_asset_pipeline::fracture_cook::FractureCookSettings::default().fx_tag);
+    // Material surface slots are pin ids of the material format (spec § 3.2 item 2).
+    data.extend(
+        regia_matgraph::format::SurfaceOutputs::SLOTS
+            .iter()
+            .map(|slot| (*slot).to_owned()),
+    );
+    // Data and verbatim tokens are taken out of a run together, longest first: a run is allowed
+    // only when nothing worded is left.
+    let mut tokens: Vec<String> = data
+        .iter()
+        .map(|d| d.trim().to_owned())
+        .filter(|d| !d.is_empty())
+        .chain(verbatim.iter().cloned())
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    let mut leaks: Vec<String> = Vec::new();
+    for (panel, text, rest) in &drawn {
+        let rest = rest.as_str();
+        let allowed =
+            reflected.contains(&normalized(rest)) || only_verbatim(rest, &tokens) || only_paths(rest);
+        let line = format!("{panel}: {text:?}");
+        if !allowed && !leaks.contains(&line) {
+            leaks.push(line);
+        }
+    }
+    assert_eq!(regia_editor::l10n::language(), "en-XA");
+    assert!(
+        leaks.is_empty(),
+        "{} plain text run(s) drawn under en-XA (each is a site that skips the catalog):\n{}",
+        leaks.len(),
+        leaks.join("\n")
     );
 }

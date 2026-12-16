@@ -221,6 +221,10 @@ pub(crate) struct SixDofJoint {
     rotation_motor_active: bool,
     rotation_pos_motor_mask: u8,
     fixed_rot_target: Quaternion,
+    // Position motor errors captured in the biased pass and reused in the relax pass so
+    // coupled joints converge without double-stepping the spring across position integration.
+    motor_trans_error: [f32; 3],
+    motor_rot_error: Vec3,
 }
 
 impl SixDofJoint {
@@ -555,7 +559,13 @@ impl SixDofJoint {
             let target_pos = self.target_position.to_array();
             let target_vel = self.target_velocity.to_array();
             for (i, &axis) in trans_axes.iter().enumerate() {
-                let d = axis.dot(u);
+                let pos_error = if use_bias {
+                    let err = axis.dot(u) - target_pos[i];
+                    self.motor_trans_error[i] = err;
+                    err
+                } else {
+                    self.motor_trans_error[i]
+                };
                 let friction = if self.is_fixed(i) {
                     0.0
                 } else {
@@ -567,13 +577,12 @@ impl SixDofJoint {
                     AxisGeom { r1_plus_u, r_b, axis },
                     MotorRow {
                         state: self.motor_state[i],
-                        pos_error: d - target_pos[i],
+                        pos_error,
                         target_velocity: target_vel[i],
                         settings: &self.motor_settings[i],
                         max_friction: friction,
                     },
                     ctx.h,
-                    use_bias,
                 );
             }
         } else {
@@ -586,14 +595,20 @@ impl SixDofJoint {
         if !p.fixed_rotation && self.rotation_motor_active {
             let rot_basis = quat_b.to_matrix();
             let rot_axes = [rot_basis.cx, rot_basis.cy, rot_basis.cz];
-            let rot_err = if self.rotation_pos_motor_mask != 0 && use_bias {
-                let rel_q = quat_a.inv_mul(quat_b);
-                relative_rotation_error(
-                    rel_q,
-                    self.target_orientation,
-                    self.rotation_pos_motor_mask,
-                    ctx.math,
-                )
+            let rot_err = if self.rotation_pos_motor_mask != 0 {
+                if use_bias {
+                    let rel_q = quat_a.inv_mul(quat_b);
+                    let err = relative_rotation_error(
+                        rel_q,
+                        self.target_orientation,
+                        self.rotation_pos_motor_mask,
+                        ctx.math,
+                    );
+                    self.motor_rot_error = err;
+                    err
+                } else {
+                    self.motor_rot_error
+                }
             } else {
                 Vec3::ZERO
             };
@@ -618,7 +633,6 @@ impl SixDofJoint {
                         max_friction: friction,
                     },
                     ctx.h,
-                    use_bias,
                 );
             }
         } else {
@@ -721,6 +735,12 @@ impl SixDofJoint {
 
     /// Linear impulse magnitude (`N*s`).
     pub(crate) fn linear_impulse(&self, p: &Prep) -> f32 {
+        self.linear_impulse_vec(p).length()
+    }
+
+    /// World-space linear impulse (`N*s`): the point or translation-limit rows plus the
+    /// translation motors, along frame A's axes.
+    pub(crate) fn linear_impulse_vec(&self, p: &Prep) -> Vec3 {
         let trans_basis = p.frame_a.q.to_matrix();
         let axes = [trans_basis.cx, trans_basis.cy, trans_basis.cz];
         let mut total = if self.is_translation_fully_constrained() {
@@ -736,7 +756,7 @@ impl SixDofJoint {
         for (i, &axis) in axes.iter().enumerate() {
             total = mul_add(total, self.motor_trans[i].total_lambda, axis);
         }
-        total.length()
+        total
     }
 
     /// World-space constraint torque (`N*m`).

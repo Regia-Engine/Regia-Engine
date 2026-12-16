@@ -938,10 +938,10 @@ fn migrate_v14_to_v15(file: &mut SceneFile) -> Result<(), SceneFormatError> {
     respell_level_settings(file, 14, 15)
 }
 
-/// v15 → v16 (ADR-12507): new saved records only (`LevelFolders`, `CreationOrdinal`, the light
-/// layer mask, the reflected water body and fog volume). A v15 level has none of them: it keeps no
-/// empty folder, its entities sort in spawn order and its lights reach every layer, so the step
-/// re-reads the settings and changes nothing else.
+/// v15 → v16 (ADR-12507, ADR-15125): new saved records only (`LevelFolders`, `CreationOrdinal`,
+/// the light layer mask, the reflected water body and fog volume, and optional effect-input
+/// overrides). A v15 level has none of them. The step re-reads the settings and does not insert
+/// an effect-input record, so a file that never stored one still has none.
 fn migrate_v15_to_v16(file: &mut SceneFile) -> Result<(), SceneFormatError> {
     respell_level_settings(file, 15, 16)
 }
@@ -1009,6 +1009,12 @@ pub fn scene_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<crate::level_folders::LevelFolders>(),
         regia_core::schema::serde_variant_names::<crate::level::AtmospherePreset>(),
         regia_core::schema::serde_variant_names::<crate::level::TerrainSampleLayout>(),
+        regia_core::schema::serde_field_names::<crate::effect_inputs::LevelEffectInputs>(),
+        regia_core::schema::serde_field_names::<crate::effect_inputs::PlacedEffectCopy>(),
+        regia_core::schema::serde_field_names::<crate::effect_inputs::EffectInputOverrides>(),
+        regia_core::schema::serde_field_names::<crate::effect_inputs::SavedEffectInput>(),
+        regia_core::schema::serde_field_names::<crate::effect_inputs::SavedEffectKey>(),
+        regia_core::schema::serde_variant_names::<crate::effect_inputs::SavedEffectInputKind>(),
     ])
 }
 
@@ -1063,9 +1069,81 @@ fn run_migration_chain(
     Ok(version)
 }
 
+/// A scene document read as untyped RON values by [`scene_values_from_ron_str`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneValues {
+    /// The document with an empty `entities` list, or the whole document when it could not be
+    /// split (then [`SceneValues::entities`] is empty and the records sit inside this value).
+    pub header: ron::Value,
+    /// The records of the top-level `entities` list, in file order.
+    pub entities: Vec<ron::Value>,
+}
+
+/// Parses a scene document (`.level.ron`, `.prefab.ron`, or an assembled `.level.d`) as untyped
+/// [`ron::Value`]s, in time linear in the text length.
+///
+/// A whole-document `ron::Value` parse is quadratic in `ron` 0.12.2: every number searches the
+/// rest of the input for `".."` (see `text_split`). This splits the `entities` list lexically,
+/// like [`SceneFile::from_ron_str`], and parses the header and each record on its own. Text the
+/// splitter does not understand is parsed whole. No version check or schema is applied, so any
+/// RON document is accepted.
+///
+/// # Errors
+/// The text is not RON; positions refer to the whole text.
+pub fn scene_values_from_ron_str(text: &str) -> Result<SceneValues, ron::error::SpannedError> {
+    let _span = tracing::info_span!("scene_values_from_ron_str", bytes = text.len()).entered();
+    let Some(split) = crate::text_split::split_scene_text(text) else {
+        return Ok(SceneValues {
+            header: ron::from_str(text)?,
+            entities: Vec::new(),
+        });
+    };
+    let header = ron::from_str(&split.header)?;
+    let entities = split
+        .entities
+        .iter()
+        .map(|range| {
+            ron::from_str::<ron::Value>(&text[range.clone()])
+                .map_err(|e| crate::text_split::relocate_error(e, text, range.start))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(SceneValues { header, entities })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The split parse holds the same records as the whole parse: putting the records back into
+    /// the header's empty `entities` list gives the whole-document value.
+    #[test]
+    fn scene_values_match_the_whole_document_parse() {
+        let text = "SceneFile(\n    format_version: 5,\n    entities: [\n        (guid: \"a\", name: \
+                    Some(\"A\"), components: {\"t\": (x: 1.5, y: [2, 3])}),\n        (guid: \"b\", \
+                    path: \"assets/x.png\"),\n    ],\n    resources: {\"r\": \"assets/y.ron\"},\n)";
+        let values = scene_values_from_ron_str(text).expect("parse");
+        assert_eq!(values.entities.len(), 2);
+        let ron::Value::Map(mut header) = values.header else {
+            panic!("header is a map");
+        };
+        let key = ron::Value::String("entities".into());
+        assert_eq!(header.get(&key), Some(&ron::Value::Seq(Vec::new())));
+        header.insert(key, ron::Value::Seq(values.entities));
+        let whole: ron::Value = ron::from_str(text).expect("whole parse");
+        assert_eq!(ron::Value::Map(header), whole);
+    }
+
+    /// Text the splitter declines is parsed whole, and record errors point into the whole text.
+    #[test]
+    fn scene_values_fall_back_and_relocate_errors() {
+        let values = scene_values_from_ron_str("(format_version: 5)").expect("parse");
+        assert!(values.entities.is_empty());
+        assert!(matches!(values.header, ron::Value::Map(_)));
+
+        let text = "(format_version: 5,\n entities: [\n  (a: 1),\n  (b: ),\n ])";
+        let split_error = scene_values_from_ron_str(text).expect_err("bad record");
+        assert_eq!(split_error.span.start.line, 4);
+    }
 
     #[test]
     fn deeply_nested_added_children_are_rejected() {

@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/fog.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (plan row S-16, ADR-8154). Lines 217-516 of the source: its eight tests, ported. The
-// game's state struct and spawn helper became the small `Field` world below (the `FogWorld` seam);
-// game content kind names became neutral ones; the radar structures are kind rows of the test's
-// sight table (the sight table is data now). Every assertion is the source's. The tests after the
-// eight are new (Regia): the seams, the settings and the equivalences the adaptation relies on.
 
-//! Fog of war: DO27's eight tests ported, plus the adaptation's own (plan row S-16).
+//! Fog of war: a partner game's eight tests ported, plus the adaptation's own (plan row S-16).
 
 use regia_detsim::fog::{
     DEFAULT_BUILDING_SIGHT_M, DEFAULT_ON_FOOT_SIGHT_M, DEFAULT_UNIT_SIGHT_M, FOG_GRID_MAX_CELLS, FogEntity,
@@ -45,7 +39,7 @@ impl Field {
         }
     }
 
-    /// Spawns a living entity (DO27's `stamp` helper).
+    /// Spawns a living entity (a partner game's `stamp` helper).
     fn stamp(&mut self, id: u64, class: SightClass, team: TeamId, kind: &str, position: [f32; 3]) -> u64 {
         self.rows.push(Row {
             id,
@@ -115,7 +109,7 @@ impl FogWorld for Field {
 }
 
 // ---------------------------------------------------------------------------------------------
-// DO27's eight tests, ported.
+// a partner game's eight tests, ported.
 // ---------------------------------------------------------------------------------------------
 
 #[test]

@@ -199,7 +199,7 @@ pub fn is_active(world: &World) -> bool {
         && (world.contains_resource::<NavPreview>()
             || world
                 .get_resource::<ViewportLayout>()
-                .is_some_and(|layout| layout.show.navigation))
+                .is_some_and(|layout| layout.any_pane_show(|show| show.navigation)))
 }
 
 /// The world box of `local` (min, max) under `pose`.
@@ -845,7 +845,11 @@ mod tests {
         nav_preview::finish_now(&mut world);
         world.remove_resource::<NavPreview>();
         world.remove_resource::<NavMesh>();
-        world.resource_mut::<ViewportLayout>().show.navigation = false;
+        world
+            .resource_mut::<ViewportLayout>()
+            .active_display_mut()
+            .show
+            .navigation = false;
         let err = nav_auto_rebuild_method(&mut world, &json!({ "flush": true })).expect_err("off");
         assert_eq!(
             err.data.as_ref().and_then(|d| d["code"].as_str()),

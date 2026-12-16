@@ -623,20 +623,20 @@ mod tests {
     #[test]
     fn legacy_user_dir_is_moved_once_with_its_files() {
         let base = temp_dir("userdir");
-        let old_save = base.join("Ferrite/do27/saves/slot0.sav");
+        let old_save = base.join("Ferrite/partner/saves/slot0.sav");
         std::fs::create_dir_all(old_save.parent().expect("parent")).expect("mkdir");
         std::fs::write(&old_save, b"FRTS\x01").expect("write");
 
-        let (path, source) = resolve_user_app_dir(&base, "do27", "RegiaEngine", "Ferrite");
+        let (path, source) = resolve_user_app_dir(&base, "partner", "RegiaEngine", "Ferrite");
         assert_eq!(source, UserDirSource::Migrated);
-        assert_eq!(path, base.join("RegiaEngine/do27"));
+        assert_eq!(path, base.join("RegiaEngine/partner"));
         assert_eq!(
             std::fs::read(path.join("saves/slot0.sav")).expect("read"),
             b"FRTS\x01"
         );
         assert!(!old_save.exists(), "moved, not copied");
 
-        let (again, source) = resolve_user_app_dir(&base, "do27", "RegiaEngine", "Ferrite");
+        let (again, source) = resolve_user_app_dir(&base, "partner", "RegiaEngine", "Ferrite");
         assert_eq!(
             (again, source),
             (path, UserDirSource::Current),

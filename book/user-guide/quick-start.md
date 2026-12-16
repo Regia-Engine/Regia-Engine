@@ -129,6 +129,10 @@ up. `q.mouse()` and `q.touches()` are already converted; `q.screen_to_world(..)`
 
 `LoopNTimes` suits generated images: draw once, `q.save_frame(..)`, look at it.
 
+`.exit_mode(regia::platform::ExitMode::Fast)` makes every quit hide the window at once and end the
+process after the flush jobs, without tearing the world down ([fast quit](../agents/process-guards.md)).
+The `quick` template passes it in release builds only.
+
 ## Examples
 
 `examples/quick/` has nine single-file games and demos (ported from macroquad's examples):

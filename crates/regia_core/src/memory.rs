@@ -20,13 +20,22 @@
 //! Without the allocator installed nothing is counted: [`tracking_installed`] is `false` and every
 //! total is 0, and [`enter`] costs one thread-local store. With it, each allocation costs a
 //! 16-byte (or alignment-sized) header and a handful of relaxed atomic adds.
+//!
+//! Counting has a switch (ADR-14509): [`TaggingAllocator::counting_off`] installs the allocator
+//! with counting off, [`enable_counting`] and [`disable_counting`] turn it on and off at run time,
+//! and [`counting_enabled`] reads it. While it is off, an allocation does no atomic
+//! read-modify-write at all, so threads allocating in parallel do not contend on the ledger's
+//! cache lines, and [`snapshot`] reports `tracking: false`.
+//!
+//! [`release_free_memory`] asks the C allocator to hand freed pages back to the system.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 mod alloc_failure;
 mod owners;
+mod release;
 mod reporting;
 mod tagging;
 mod trace;
@@ -40,6 +49,7 @@ pub use owners::{
     MAX_OWNERS, MemoryOwner, OwnerMemory, OwnerSnapshot, current_owner, enter_owner, owner_snapshot,
     scoped_owner,
 };
+pub use release::release_free_memory;
 pub use reporting::ReportingAllocator;
 pub use tagging::TaggingAllocator;
 pub use trace::{
@@ -169,6 +179,18 @@ static LEDGER: [Slot; Subsystem::COUNT] = [const { Slot::new() }; Subsystem::COU
 static LIVE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PEAK_TOTAL: AtomicU64 = AtomicU64::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Whether any [`TaggingAllocator`] has made an allocation, counted or not.
+static PRESENT: AtomicBool = AtomicBool::new(false);
+/// The counting switch: [`COUNT_DEFAULT`], [`COUNT_ON`] or [`COUNT_OFF`]. Written only by
+/// [`enable_counting`] and [`disable_counting`], so the allocator's per-allocation load of it hits
+/// a cache line that stays shared.
+static COUNTING: AtomicU8 = AtomicU8::new(COUNT_DEFAULT);
+/// Each allocator follows its own default ([`TaggingAllocator::counting_off`]).
+const COUNT_DEFAULT: u8 = 0;
+/// Every allocator counts ([`enable_counting`]).
+const COUNT_ON: u8 = 1;
+/// No allocator counts ([`disable_counting`]).
+const COUNT_OFF: u8 = 2;
 
 thread_local! {
     /// The running thread's subsystem, as its `u8` tag. Const-initialized with no destructor,
@@ -193,6 +215,42 @@ thread_local! {
     static CURRENT_OWNER: Cell<u8> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Ledger updates (`record_alloc`, `record_free`, `record_resize`) made on this thread: the
+    /// unit tests' witness that an uncounted allocation touches no shared counter.
+    static LEDGER_UPDATES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts one ledger update on this thread (test builds only).
+#[cfg(test)]
+fn note_ledger_update() {
+    let _ = LEDGER_UPDATES.try_with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_ledger_update() {}
+
+/// Ledger updates made on this thread so far (test builds only).
+#[cfg(test)]
+fn ledger_updates() -> u64 {
+    LEDGER_UPDATES.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Whether a new allocation of an allocator whose own default is `count_by_default` is counted.
+/// Relaxed loads only: the flags are read-mostly, so this adds no cross-thread traffic.
+fn counting_now(count_by_default: bool) -> bool {
+    if !PRESENT.load(Ordering::Relaxed) {
+        PRESENT.store(true, Ordering::Relaxed);
+    }
+    match COUNTING.load(Ordering::Relaxed) {
+        COUNT_ON => true,
+        COUNT_OFF => false,
+        _ => count_by_default,
+    }
+}
+
 fn slot(tag: u8) -> &'static Slot {
     LEDGER.get(usize::from(tag)).unwrap_or(&LEDGER[0])
 }
@@ -209,6 +267,7 @@ fn current_owner_tag() -> u8 {
 
 /// Counts a new allocation of `bytes` against `tag` and owner row `owner` (0: none).
 fn record_alloc(tag: u8, owner: u8, bytes: usize) {
+    note_ledger_update();
     if !INSTALLED.load(Ordering::Relaxed) {
         INSTALLED.store(true, Ordering::Relaxed);
     }
@@ -232,6 +291,7 @@ fn record_alloc(tag: u8, owner: u8, bytes: usize) {
 
 /// Counts the free of an allocation of `bytes` made against `tag` and owner row `owner`.
 fn record_free(tag: u8, owner: u8, bytes: usize) {
+    note_ledger_update();
     let bytes = bytes as u64;
     let s = slot(tag);
     s.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -246,6 +306,7 @@ fn record_free(tag: u8, owner: u8, bytes: usize) {
 /// Counts an allocation of `tag` resized in place or moved from `old` to `new` bytes. It stays
 /// with the subsystem that made it.
 fn record_resize(tag: u8, owner: u8, old: usize, new: usize) {
+    note_ledger_update();
     let s = slot(tag);
     let o = owners::owner_slot(owner);
     if new >= old {
@@ -341,10 +402,41 @@ pub fn tracking_installed() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
-/// Live heap bytes across every subsystem, when a [`TaggingAllocator`] is installed.
+/// Live heap bytes across every subsystem, when a [`TaggingAllocator`] is installed and counting
+/// ([`counting_enabled`]).
 #[must_use]
 pub fn live_heap_bytes() -> Option<u64> {
-    tracking_installed().then(|| LIVE_TOTAL.load(Ordering::Relaxed))
+    counting_enabled().then(|| LIVE_TOTAL.load(Ordering::Relaxed))
+}
+
+/// Whether a [`TaggingAllocator`] is the process's global allocator, counting or not (it has
+/// made at least one allocation). With counting off, [`tracking_installed`] is `false` but this
+/// is `true`.
+#[must_use]
+pub fn tagging_allocator_present() -> bool {
+    PRESENT.load(Ordering::Relaxed)
+}
+
+/// Turns counting on for every [`TaggingAllocator`], whatever its own default
+/// ([`TaggingAllocator::counting_off`]). Blocks allocated while counting was off stay uncounted
+/// until they are freed; the ledger shows only what was allocated after this call.
+pub fn enable_counting() {
+    COUNTING.store(COUNT_ON, Ordering::Relaxed);
+}
+
+/// Turns counting off for every [`TaggingAllocator`]: new allocations touch no ledger counter and
+/// [`snapshot`] reports `tracking: false`. Blocks counted earlier still leave the ledger when
+/// freed, so turning counting back on resumes a ledger that is not skewed by them.
+pub fn disable_counting() {
+    COUNTING.store(COUNT_OFF, Ordering::Relaxed);
+}
+
+/// Whether the ledger is counting: a [`TaggingAllocator`] has counted an allocation and counting
+/// has not been turned off since ([`disable_counting`]). `false` when no allocator is installed
+/// and when one was installed with [`TaggingAllocator::counting_off`] and never enabled.
+#[must_use]
+pub fn counting_enabled() -> bool {
+    tracking_installed() && COUNTING.load(Ordering::Relaxed) != COUNT_OFF
 }
 
 /// One subsystem's heap use.
@@ -366,7 +458,8 @@ pub struct SubsystemMemory {
 /// that still lists every subsystem in [`Subsystem::ALL`] order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemorySnapshot {
-    /// Whether a [`TaggingAllocator`] is installed; `false` means every number is 0.
+    /// Whether a [`TaggingAllocator`] is installed and counting ([`counting_enabled`]); `false`
+    /// means every number is 0.
     pub tracking: bool,
     /// Live heap bytes, all subsystems.
     pub live_bytes: u64,
@@ -393,8 +486,14 @@ impl Default for MemorySnapshot {
 /// some counters and not yet in others. The snapshot is made self-consistent instead: the total
 /// live bytes are the sum of the subsystem live bytes read in the same pass, and no peak is
 /// below its live value (ADR-2396).
+///
+/// With counting off ([`counting_enabled`] is `false`) it is the untracked, all-zero
+/// [`MemorySnapshot::default`].
 #[must_use]
 pub fn snapshot() -> MemorySnapshot {
+    if !counting_enabled() {
+        return MemorySnapshot::default();
+    }
     let subsystems: [(Subsystem, SubsystemMemory); Subsystem::COUNT] = std::array::from_fn(|i| {
         let s = &LEDGER[i];
         let live_bytes = s.live_bytes.load(Ordering::Relaxed);
@@ -413,7 +512,7 @@ pub fn snapshot() -> MemorySnapshot {
         .iter()
         .fold(0u64, |sum, (_, memory)| sum.saturating_add(memory.live_bytes));
     MemorySnapshot {
-        tracking: tracking_installed(),
+        tracking: true,
         live_bytes,
         peak_bytes: PEAK_TOTAL.load(Ordering::Relaxed).max(live_bytes),
         subsystems,

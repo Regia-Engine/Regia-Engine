@@ -1591,6 +1591,74 @@ fn with_input<R>(
     Some(out)
 }
 
+/// The registered filter a [`TextInput`] takes by name: `.ui.ron` `filter: named("pin")` (v13,
+/// ADR-14598). [`apply_named_input_filters`] keeps [`TextInput::filter`] equal to the rule
+/// registered under [`Self::name`] in [`crate::UiInputFilters`], so a rule registered after the
+/// field spawned (or replaced) still applies; while no rule has that name the field accepts any
+/// text and one warning is logged.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct NamedInputFilter {
+    /// The registry name.
+    pub name: String,
+    warned: bool,
+}
+
+impl NamedInputFilter {
+    /// A named filter for `name`.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            warned: false,
+        }
+    }
+}
+
+/// `Update` (inside `widgets::ui_widgets`, before [`ui_text_inputs`]): sets each
+/// [`NamedInputFilter`] field's [`TextInput::filter`] to the rule registered under its name, or
+/// [`InputFilter::Any`] while none is. A field whose filter already matches is not written.
+pub fn apply_named_input_filters(world: &mut World) {
+    let _span = tracing::trace_span!("apply_named_input_filters").entered();
+    // Only fields whose filter or warning state is out of date are collected, so a settled frame
+    // copies no names and allocates nothing.
+    let stale: Vec<(Entity, InputFilter, bool)> =
+        with_query::<(Entity, &NamedInputFilter, &TextInput), (), _>(world, |world, q| {
+            let world: &World = world;
+            let filters = world.get_resource::<crate::UiInputFilters>();
+            q.iter(world)
+                .filter_map(|(entity, named, input)| {
+                    let rule = filters.and_then(|f| f.filter(&named.name));
+                    let wanted = rule.unwrap_or(InputFilter::Any);
+                    (input.filter != wanted || named.warned != rule.is_none()).then_some((
+                        entity,
+                        wanted,
+                        rule.is_some(),
+                    ))
+                })
+                .collect()
+        });
+    for (entity, wanted, registered) in stale {
+        // Reading through `Mut` does not mark the component changed; only the write does.
+        if let Some(mut input) = world.get_mut::<TextInput>(entity)
+            && input.filter != wanted
+        {
+            input.filter = wanted;
+        }
+        if let Some(mut named) = world.get_mut::<NamedInputFilter>(entity) {
+            if !registered && !named.warned {
+                named.warned = true;
+                let name = &named.name;
+                tracing::warn!(
+                    entity = ?entity,
+                    filter = %name,
+                    "text input filter {name:?} is not registered in UiInputFilters; the field accepts any text until it is"
+                );
+            } else if registered && named.warned {
+                named.warned = false;
+            }
+        }
+    }
+}
+
 /// `Update` (inside `widgets::ui_widgets`): text input editing, pointer selection, IME commits and
 /// the caret, selection and scroll visuals.
 pub fn ui_text_inputs(world: &mut World) {

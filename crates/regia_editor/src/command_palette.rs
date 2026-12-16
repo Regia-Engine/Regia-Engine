@@ -481,6 +481,36 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         category: "Create",
         title: "Prism shape",
         shortcut: "",
+    },
+    CommandDef {
+        id: "create.water_plane",
+        category: "Create",
+        title: "Water plane",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "create.fog_volume",
+        category: "Create",
+        title: "Fog volume",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "create.river",
+        category: "Create",
+        title: "River",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "create.lake",
+        category: "Create",
+        title: "Lake",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "create.ocean_edge",
+        category: "Create",
+        title: "Ocean edge",
+        shortcut: "",
     }, // ADR-7733: the interface zoom, saved to `appearance.ui_scale` (egui's own keyboard zoom is
     // off: its Ctrl+0 reset clashed with camera bookmark 0).
     CommandDef {
@@ -507,6 +537,14 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         category: "Gizmo",
         title: "Select tool (no gizmo)",
         shortcut: "Q",
+    },
+    // The combined move, rotate and scale tool ships unbound so it never takes a tool key
+    // (ADR-14914); the keymap can bind it.
+    CommandDef {
+        id: "gizmo.combined",
+        category: "Gizmo",
+        title: "Combined move, rotate and scale tool",
+        shortcut: "",
     },
     CommandDef {
         id: "gizmo.toggle_space",
@@ -740,12 +778,86 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Next viewport layout (1, 2, 3, 4 panes)",
         shortcut: "",
     },
+    // Camera steps of the active pane (`crate::pane_view::COMMAND_IDS`).
+    CommandDef {
+        id: "view.orbit_left",
+        category: "View",
+        title: "Orbit camera left 15° (keypad 1)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.orbit_right",
+        category: "View",
+        title: "Orbit camera right 15° (keypad 3)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.orbit_up",
+        category: "View",
+        title: "Orbit camera up 15° (keypad 7)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.orbit_down",
+        category: "View",
+        title: "Orbit camera down 15° (keypad 9)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.turn_around",
+        category: "View",
+        title: "Turn camera around 180° (keypad Alt+1)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.toggle_projection",
+        category: "View",
+        title: "Toggle perspective / orthographic (keypad Alt+0)",
+        shortcut: "",
+    },
+    // Per-pane camera modes (ADR-14911, `crate::pane_nav_modes::COMMAND_IDS`).
+    CommandDef {
+        id: "view.toggle_follow_selection",
+        category: "View",
+        title: "Toggle follow selection in this pane",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.toggle_rotation_lock",
+        category: "View",
+        title: "Toggle view rotation lock in this pane",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.fov_narrow",
+        category: "View",
+        title: "Narrow the field of view in this pane",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.fov_widen",
+        category: "View",
+        title: "Widen the field of view in this pane",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view.fov_reset",
+        category: "View",
+        title: "Reset the field of view in this pane",
+        shortcut: "",
+    },
     // Favorites and the selection history (P-030, P-033, ADR-7766).
     CommandDef {
         id: "view.favorites",
         category: "View",
         title: "Favorites…",
         shortcut: "Ctrl+Shift+F",
+    },
+    CommandDef {
+        id: crate::radial_menu::HOLD_COMMAND_ID,
+        category: "View",
+        title: "Radial menu (hold to pick and release; the palette opens it in keyboard mode)",
+        shortcut: "`",
     },
     CommandDef {
         id: "selection.back",
@@ -762,7 +874,7 @@ const FIXED_COMMANDS: &[CommandDef] = &[
     CommandDef {
         id: "selection.history",
         category: "Selection",
-        title: "Selection history…",
+        title: "Inspector history",
         shortcut: "",
     },
     // Contextual help (ADR-7767): the book page of the focused panel, or the agent page section of
@@ -1083,6 +1195,30 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         shortcut: "",
     },
     CommandDef {
+        id: "inspector.rename",
+        category: "Inspector",
+        title: "Rename the inspected entity (F2 in the Inspector)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "inspector.expand_all",
+        category: "Inspector",
+        title: "Expand all Inspector sections",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "inspector.collapse_all",
+        category: "Inspector",
+        title: "Collapse all Inspector sections",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "inspector.open_modified",
+        category: "Inspector",
+        title: "Open only the Inspector sections holding changed values",
+        shortcut: "",
+    },
+    CommandDef {
         id: "workspace.terrain",
         category: "Workspace",
         title: "Terrain workspace",
@@ -1108,6 +1244,13 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Reload code into the launched game",
         shortcut: "Ctrl+Alt+R",
     },
+    // Toggle automatic code reload into the launched game on IDE saves (spec 20 § 7.1, ADR-14892).
+    CommandDef {
+        id: TOGGLE_AUTO_RELOAD_CODE_COMMAND_ID,
+        category: "Launch",
+        title: "Toggle auto-reload code for launched game",
+        shortcut: "",
+    },
     // The Logic Graph's F9 as a keymap action (ADR-10217 (2)): graph scope, so it acts only while
     // the Logic Graph has focus or the pointer, never during play with the viewport focused.
     CommandDef {
@@ -1121,6 +1264,13 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         id: "window.nav_bake",
         category: "Window",
         title: "Navigation bake",
+        shortcut: "",
+    },
+    // Tools ▸ Generative assets (ADR-14231). Opens the Generative assets window.
+    CommandDef {
+        id: "window.generative_assets",
+        category: "Window",
+        title: "Generative assets",
         shortcut: "",
     },
     // 2D pane zoom (ADR-12771, `crate::zoom2d::COMMAND_IDS`): the front pane while the 2D mode is
@@ -1202,6 +1352,9 @@ pub const GLOBAL_SHORTCUT_COMMANDS: &[&str] = &[
 /// The palette command (and Ctrl+Alt+R) that reloads code into the launched game (spec 20 § 7).
 pub const RELOAD_CODE_COMMAND_ID: &str = "launch.reload_code";
 
+/// The palette command that toggles automatic code reload into the launched game (spec 20 § 7.1, ADR-14892).
+pub const TOGGLE_AUTO_RELOAD_CODE_COMMAND_ID: &str = "launch.toggle_auto_reload_code";
+
 /// One `window.open_<panel id>` command per built-in panel ([`crate::editor_layout::BUILT_IN_PANELS`],
 /// which `Panel::id` keeps complete), titled `Open the <panel title> tab`. The strings are leaked once
 /// (about sixty short ones) because [`CommandDef`] holds `&'static str`.
@@ -1247,6 +1400,7 @@ pub const HOLD_COMMANDS: &[&str] = &[
     "camera.fly_down",
     "gizmo.pivot_offset",
     "selection.lasso",
+    crate::radial_menu::HOLD_COMMAND_ID,
 ];
 
 /// The chord of a hold command: the user's when bound, else the built-in shortcut.
@@ -1472,6 +1626,9 @@ pub struct CommandPalette {
     /// palette draws and before `editor.command` ranks (`extension::actions::command_defs`,
     /// ADR-7791).
     pub extension_rows: Vec<CommandDef>,
+    /// The kinds placed most recently in the open project, newest first
+    /// (`crate::create_picks::placed_kinds`, ADR-13268): their Create rows rank higher.
+    pub placed: Vec<String>,
 }
 
 /// The id prefix of the palette commands of user workspaces (`workspace.user:<layout name>`).
@@ -1505,6 +1662,7 @@ fn refresh_dynamic_rows(palette: &mut CommandPalette, world: &World, reload_work
         .copied()
         .collect();
     palette.extension_rows = crate::extension::actions::command_defs(world);
+    palette.placed = crate::create_picks::placed_kinds(world);
     if reload_workspaces {
         palette.extension_rows.extend(user_workspace_rows(world));
     } else {
@@ -1538,6 +1696,7 @@ impl CommandPalette {
                 if let Some(age) = self.recent.iter().position(|r| *r == def.id) {
                     score += RECENT_BONUS - (age as i32) * (RECENT_BONUS / RECENT_LEN as i32);
                 }
+                score += crate::create_picks::palette_bonus(&self.placed, def.id);
                 Some((
                     i,
                     Ranked {
@@ -1611,6 +1770,12 @@ pub fn frame_selection(world: &mut World) {
         .clone();
     camera.frame(&positions);
     world.insert_resource(camera);
+    // The palette frames the main viewport's camera, pane 0's: it counts toward follow there.
+    let mut layout = world
+        .get_resource_or_insert_with(crate::views::ViewportLayout::default)
+        .clone();
+    crate::pane_nav_modes::note_framing(world, &mut layout, 0, &selected);
+    world.insert_resource(layout);
 }
 
 /// The outliner's selection commands, as its keys run them.
@@ -1638,6 +1803,30 @@ fn outliner_command(world: &mut World, id: &str) -> String {
         _ => crate::hierarchy_ops::group_entities(world, &selected, "Group").map(|_| "Grouped".to_owned()),
     };
     result.unwrap_or_else(|err| err.to_string())
+}
+
+/// The Inspector header's commands (ADR-12781): the name field's focus and the section modes,
+/// on the entity the Inspector shows.
+fn inspector_command(world: &mut World, id: &str) -> String {
+    use crate::inspector::sections::{self, SectionsMode};
+    let Some(entity) = sections::inspected_entity(world) else {
+        return "Nothing selected".to_owned();
+    };
+    crate::editor_layout::LayoutRequests::push(
+        world,
+        crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::Inspector),
+    );
+    let mode = match id {
+        "inspector.expand_all" => SectionsMode::Expand,
+        "inspector.collapse_all" => SectionsMode::Collapse,
+        "inspector.open_modified" => SectionsMode::Modified,
+        _ => {
+            world.insert_resource(crate::inspector::rename::InspectorRenameFocus);
+            return "Rename in the Inspector".to_owned();
+        }
+    };
+    let changed = sections::set_all(world, entity, mode);
+    format!("Inspector sections: {} ({changed} changed)", mode.name())
 }
 
 /// Runs the command `id` against the world and returns a status line. `None` for an unknown id.
@@ -1679,7 +1868,13 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
         crate::fast_iterate::COMMAND_ID => crate::fast_iterate::run_command(world),
         // Reload code into the launched game (spec 20 § 7, ADR-12506).
         RELOAD_CODE_COMMAND_ID => crate::launch::run_reload_command(world),
+        // Toggle automatic launched-game code reload on IDE saves (spec 20 § 7.1, ADR-14892).
+        TOGGLE_AUTO_RELOAD_CODE_COMMAND_ID => crate::launch_code_watch::run_toggle_command(world),
         // Universal search, favorites and the selection history (P-019, P-030, P-033).
+        "window.generative_assets" => {
+            crate::generative_asset::open_window(world);
+            "Generative assets".to_owned()
+        }
         "search.everything" => {
             world
                 .get_resource_or_insert_with(crate::universal_search::UniversalSearch::default)
@@ -1695,6 +1890,10 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
                 if favorites.popup_open { "shown" } else { "hidden" }
             )
         }
+        crate::radial_menu::HOLD_COMMAND_ID => {
+            crate::radial_menu::open_toggle(world);
+            "Radial menu opened".to_owned()
+        }
         "selection.back" | "selection.forward" => {
             let step = if def.id == "selection.back" {
                 crate::selection::HistoryStep::Back
@@ -1709,10 +1908,15 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
         "selection.history" => {
             let mut favorites = world.get_resource_or_insert_with(PaletteFavorites::default);
             favorites.history_open = !favorites.history_open;
-            format!(
-                "Selection history {}",
-                if favorites.history_open { "shown" } else { "hidden" }
-            )
+            let open = favorites.history_open;
+            // The list is docked in the Inspector's header: bring the Inspector up to show it.
+            if open {
+                crate::editor_layout::LayoutRequests::push(
+                    world,
+                    crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::Inspector),
+                );
+            }
+            format!("Inspector history {}", if open { "shown" } else { "hidden" })
         }
         "review.add_note" => {
             crate::review_notes::begin_note(world);
@@ -1844,6 +2048,12 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
                 .mode = crate::viewport::GizmoMode::Select;
             "Select tool".to_owned()
         }
+        "gizmo.combined" => {
+            world
+                .get_resource_or_insert_with(crate::viewport::GizmoState::default)
+                .mode = crate::viewport::GizmoMode::Combined;
+            "Combined gizmo".to_owned()
+        }
         "gizmo.toggle_space" => {
             let mut gizmo = world.get_resource_or_insert_with(crate::viewport::GizmoState::default);
             gizmo.space = gizmo.space.next();
@@ -1958,6 +2168,10 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             "Hold this key with the right mouse button over the viewport".to_owned()
         }
         "outliner.delete" | "outliner.duplicate" | "outliner.group" => outliner_command(world, def.id),
+        "inspector.rename"
+        | "inspector.expand_all"
+        | "inspector.collapse_all"
+        | "inspector.open_modified" => inspector_command(world, def.id),
         "outliner.rename_many" => crate::rename_many::open_on_selection(world),
         "logic.toggle_breakpoint" => crate::logic_graph_editor::panel::toggle_selected_rule_breakpoint(world),
         // The shell's menus as commands (ADR-7307): File → New level, Create → Shape, View → windows.
@@ -2089,7 +2303,7 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             if world.get_resource::<AppTypeRegistry>().is_none() {
                 "Create failed: no edit world (no type registry)".to_owned()
             } else {
-                match crate::shapes::create_shape(world, kind) {
+                match crate::shapes::create_kind(world, kind, None) {
                     Ok(_) => format!("{} created", crate::shapes::shape_label(kind)),
                     Err(err) => format!("Create failed: {err}"),
                 }
@@ -2109,6 +2323,9 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
         "view.dock_drawer" => crate::drawers::dock_open(world),
         // Viewport camera (ADR-7755).
         id if crate::camera_nav::COMMAND_IDS.contains(&id) => crate::camera_nav::run_command(world, id)?,
+        id if crate::pane_nav_modes::COMMAND_IDS.contains(&id) => {
+            crate::pane_nav_modes::run_command(world, id)?
+        }
         // Pilot, look through and screenshots (ADR-7768).
         "view.pilot" | "view.eject" | "view.look_through_next" | "view.editor_camera" => {
             crate::viewport_pilot::run_command(world, def.id)
@@ -2660,10 +2877,30 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                     world
                         .get_resource_or_insert_with::<CommandPalette>(CommandPalette::default)
                         .note_run(RELOAD_CODE_COMMAND_ID);
-                    "code reload queued".to_owned()
+                    crate::launch::code_reload_queued_text()
                 }
                 regia_agent::LocalReply::Pending(_) => {
                     return Err(RpcError::internal("code reload must answer synchronously"));
+                }
+            }
+        } else if id == TOGGLE_AUTO_RELOAD_CODE_COMMAND_ID {
+            let next = !crate::launch_code_watch::is_auto_reload_enabled(world);
+            match regia_agent::call_local(
+                world,
+                "editor.launch_code_watch",
+                json!({ "enabled": next }),
+                None,
+            ) {
+                regia_agent::LocalReply::Done(result) => {
+                    result?;
+                    crate::launch_code_watch::sync_auto_reload_pref(world, next);
+                    world
+                        .get_resource_or_insert_with::<CommandPalette>(CommandPalette::default)
+                        .note_run(TOGGLE_AUTO_RELOAD_CODE_COMMAND_ID);
+                    crate::launch_code_watch::auto_reload_status_text(next)
+                }
+                regia_agent::LocalReply::Pending(_) => {
+                    return Err(RpcError::internal("launch code watch must answer synchronously"));
                 }
             }
         } else {
@@ -2930,7 +3167,7 @@ pub struct PaletteFavorites {
     pub popup_open: bool,
     /// The highlighted favorite in the popup.
     pub selected: usize,
-    /// Whether the selection history window (`selection.history`) shows.
+    /// Whether the Inspector header shows its history list (`selection.history`).
     pub history_open: bool,
     /// Bumped by every pin or unpin (the personal file is written when it moves).
     pub generation: u64,
@@ -3055,24 +3292,6 @@ pub fn favorites_popup(ctx: &egui::Context, world: &mut World) -> Option<String>
     chosen.and_then(|id| run(world, id))
 }
 
-/// The selection history window (`selection.history`).
-fn history_window(ctx: &egui::Context, world: &mut World) {
-    let open = world
-        .get_resource::<PaletteFavorites>()
-        .is_some_and(|f| f.history_open);
-    if !open {
-        return;
-    }
-    let mut still_open = true;
-    egui::Window::new(tr!("ed-command-palette-selection-history", "Selection history"))
-        .open(&mut still_open)
-        .collapsible(false)
-        .show(ctx, |ui| crate::selection::history_list(ui, world));
-    if !still_open {
-        world.resource_mut::<PaletteFavorites>().history_open = false;
-    }
-}
-
 /// The windows the palette's commands open, and their default keys: universal search (Ctrl+T),
 /// favorites (Ctrl+Shift+F) and the selection history (Alt+Left / Alt+Right). A user shortcut on
 /// one of these commands replaces its default key (the keymap loop in [`show`] runs it).
@@ -3109,7 +3328,6 @@ fn shell_windows(
     if !playing && let Some(line) = favorites_popup(ctx, world) {
         status = Some(line);
     }
-    history_window(ctx, world);
     crate::saved_searches::persist_personal(world);
     status
 }
@@ -3140,6 +3358,19 @@ mod tests {
         assert!(crate::l10n::with(|state| state.set_language("en")));
         assert!(has_undo("Undo"));
         assert!(!has_undo("Rückgängig"));
+    }
+
+    /// GIZ-17 (ADR-13268): the kinds placed most recently rank their Create rows first, newest
+    /// first, and a query still filters them out.
+    #[test]
+    fn recently_placed_create_rows_rank_first() {
+        let mut palette = CommandPalette::default();
+        assert_ne!(palette.rank("")[0].def.id, "create.torus");
+        palette.placed = vec!["torus".to_owned(), "cone".to_owned()];
+        let ranked = palette.rank("");
+        assert_eq!(ranked[0].def.id, "create.torus");
+        assert_eq!(ranked[1].def.id, "create.cone");
+        assert!(palette.rank("cuboid").iter().all(|r| r.def.id != "create.torus"));
     }
 
     #[test]
@@ -3510,6 +3741,14 @@ mod tests {
         assert!(world.resource::<PaletteFavorites>().popup_open);
         run(&mut world, "selection.history").unwrap();
         assert!(world.resource::<PaletteFavorites>().history_open);
+        assert!(
+            world
+                .resource::<crate::editor_layout::LayoutRequests>()
+                .pending
+                .contains(&crate::editor_layout::LayoutRequest::Open(
+                    crate::shell::Panel::Inspector
+                ))
+        );
     }
 
     /// KI-ED-063: the Package for platform and Clear caches entries open their in-editor windows

@@ -98,7 +98,7 @@ impl EditorAction {
     /// is the English source text, so an editor in `en` shows exactly `label`.
     #[must_use]
     pub fn label_text(&self) -> String {
-        crate::l10n::table_text(&crate::l10n::table_key("ed-action", self.id), self.label)
+        crate::l10n::table_text_for("ed-action", self.id, self.label)
     }
 }
 
@@ -284,6 +284,10 @@ actions! {
     EDIT_PASTE_AS_CHILD = ("edit.paste_as_child", "Paste as child", "shell.edit", Method("editor.menu_invoke"));
     /// Edit → Paste at original position (`editor.paste { at_original: true }`).
     EDIT_PASTE_AT_ORIGINAL = ("edit.paste_at_original", "Paste at original position", "shell.edit", Method("editor.menu_invoke"));
+    /// Edit → Paste as sibling (`editor.paste { sibling_of }`, or `editor.menu_invoke { path: "Edit/Paste as sibling" }`).
+    EDIT_PASTE_AS_SIBLING = ("edit.paste_as_sibling", "Paste as sibling", "shell.edit", Method("editor.menu_invoke"));
+    /// Edit → Paste replacing selection (`editor.paste { replace }`, or `editor.menu_invoke { path: "Edit/Paste replacing selection" }`).
+    EDIT_PASTE_REPLACING = ("edit.paste_replacing", "Paste replacing selection", "shell.edit", Method("editor.menu_invoke"));
     /// Tools → Rebuild asset database.
     TOOLS_REBUILD_ASSET_DB = ("tools.rebuild_asset_db", "Rebuild asset database", "shell.tools", Method("editor.rebuild_asset_db"));
     /// Tools → Open code editor (spec 19 § 5; `editor.open_code_editor`).
@@ -344,6 +348,10 @@ actions! {
     LAUNCH_STOP = ("launch.stop", "Stop launch", "launch_bar", Method("editor.launch_stop"));
     /// Output Log launch bar → Reload code into the launched game (spec 20 § 7, ADR-12506).
     LAUNCH_RELOAD_CODE = ("launch.reload_code", "Reload code", "launch_bar", Method("editor.launch_reload_code"));
+    /// Output Log launch bar → Toggle automatic code reload on IDE saves (`editor.launch_code_watch`, COD-01, ADR-14892).
+    LAUNCH_AUTO_RELOAD_CODE = ("launch.auto_reload_code", "Auto-reload code", "launch_bar", Method("editor.launch_code_watch"));
+    /// Output Log launch bar → Open first code-reload diagnostic in the code editor (`editor.log_open_link`, COD-01, ADR-14892).
+    LAUNCH_OPEN_RELOAD_ERROR = ("launch.open_reload_error", "Open reload error", "launch_bar", Method("editor.log_open_link"));
     /// Output Log launch bar → Refresh devices (`adb devices -l`).
     LAUNCH_REFRESH_DEVICES = ("launch.refresh_devices", "Refresh devices", "launch_bar", Method("editor.launch_devices"));
     /// Output Log launch bar (Android) → Device screen → Start mirror (ADR-7836).
@@ -457,6 +465,28 @@ actions! {
     RENDER_MOVIE_START = ("render_movie.start", "Render", "render_movie_dialog", Method("editor.render_movie"));
     /// Render movie dialog → Cancel, while it renders (`editor.cancel_task { id: "render_movie" }`).
     RENDER_MOVIE_CANCEL = ("render_movie.cancel", "Cancel", "render_movie_dialog", Method("editor.cancel_task"));
+    /// Sequence → Render Queue (opens the dockable Render Queue panel, ADR-14896).
+    SEQUENCE_RENDER_QUEUE = ("sequence.render_queue", "Render Queue", "shell.sequence", Method("editor.render_queue_state"));
+    /// Render Queue panel → Load (`.render_queue.ron` into working copy).
+    RENDER_QUEUE_LOAD = ("render_queue.load", "Load", "render_queue", Method("editor.render_queue_load"));
+    /// Render Queue panel → Save (working copy atomically to `.render_queue.ron`).
+    RENDER_QUEUE_SAVE = ("render_queue.save", "Save", "render_queue", Method("editor.render_queue_save"));
+    /// Render Queue panel → Render all (run enabled jobs in order).
+    RENDER_QUEUE_START = ("render_queue.start", "Render all", "render_queue", Method("editor.render_queue_start"));
+    /// Render Queue panel → Cancel (stop running job at frame boundary and cancel remaining jobs).
+    RENDER_QUEUE_CANCEL = ("render_queue.cancel", "Cancel", "render_queue", Method("editor.render_queue_cancel"));
+    /// Render Queue panel → Add sequence (`.seq.ron`).
+    RENDER_QUEUE_ADD_SEQUENCE = ("render_queue.add_sequence", "Add sequence", "render_queue", Method("editor.render_queue_edit"));
+    /// Render Queue panel → Add job (`.render_job.ron`).
+    RENDER_QUEUE_ADD_JOB = ("render_queue.add_job", "Add job", "render_queue", Method("editor.render_queue_edit"));
+    /// Render Queue panel → Move job up.
+    RENDER_QUEUE_MOVE_UP = ("render_queue.move_up", "Up", "render_queue", Method("editor.render_queue_edit"));
+    /// Render Queue panel → Move job down.
+    RENDER_QUEUE_MOVE_DOWN = ("render_queue.move_down", "Down", "render_queue", Method("editor.render_queue_edit"));
+    /// Render Queue panel → Duplicate job.
+    RENDER_QUEUE_DUPLICATE = ("render_queue.duplicate", "Duplicate", "render_queue", Method("editor.render_queue_edit"));
+    /// Render Queue panel → Remove job.
+    RENDER_QUEUE_REMOVE = ("render_queue.remove", "Remove", "render_queue", Method("editor.render_queue_edit"));
     /// Sequence Curves panel → Restore on stop (`.seq.ron` `restore_on_stop`, one undo step).
     SEQ_RESTORE_ON_STOP = ("seq.restore_on_stop", "Restore on stop", "seq_curve_panel", Method("editor.seq_restore_on_stop"));
     /// Shots panel → position or rotation track → Add key at playhead.
@@ -481,6 +511,8 @@ actions! {
     INSPECTOR_PINNED_COMPARE = ("inspector.pinned_compare", "Compare", "inspector", Method("editor.inspector_compare"));
     /// Inspector header → Modified only: hide fields equal to their default (`editor.inspect_selection { modified_only }`).
     INSPECTOR_MODIFIED_ONLY = ("inspector.modified_only", "Modified only", "inspector", Method("editor.inspect_selection"));
+    /// Inspector header → Differs only: with several entities selected, hide fields whose value is the same on every holder (`editor.inspect_selection { differs_only }`).
+    INSPECTOR_DIFFERS_ONLY = ("inspector.differs_only", "Differs only", "inspector", Method("editor.inspect_selection"));
     /// Inspector category disclosure for advanced fields (`editor.inspect_selection { show_advanced }`).
     INSPECTOR_ADVANCED_FIELDS = ("inspector.advanced_fields", "Advanced fields", "inspector", Method("editor.inspect_selection"));
     /// Inspector → a field label's context menu → Pin to top / Unpin from top (`editor.inspector_pin`).
@@ -495,6 +527,10 @@ actions! {
     VIEW_WORKSPACE = ("view.workspace", "Workspace", "shell.view", Method("editor.workspace_set"));
     /// View → Layouts → Save, a layout, Rename, Delete (ADR-7753).
     VIEW_NAMED_LAYOUTS = ("view.named_layouts", "Layouts", "shell.view", Method("editor.layout_save_named"));
+    /// View → Layouts → Export… beside each saved layout: writes it to a file (ADR-13290).
+    VIEW_LAYOUT_EXPORT = ("view.layout_export", "Export…", "shell.view", OsDialog("editor.layout_export"));
+    /// View → Layouts → Import…: saves a layout file under a name (ADR-13290).
+    VIEW_LAYOUT_IMPORT = ("view.layout_import", "Import…", "shell.view", OsDialog("editor.layout_import"));
     /// View → Panels → (one per panel) (ADR-7753).
     VIEW_PANELS = ("view.panels", "Panels", "shell.view", Method("editor.layout_apply"));
     /// View → Feature profile → (one per profile) (ADR-7753).
@@ -537,14 +573,73 @@ actions! {
     QUICK_AUTOSAVE = ("quick.autosave", "Autosave", "quick_settings", Method("editor.prefs_set"));
     /// Main toolbar → Quick settings → Play button default (ADR-13366).
     QUICK_PLAY_DEFAULT = ("quick.play_default", "Play button default", "quick_settings", Method("editor.play_mode"));
+    /// Quick settings and Show → Preview sun and sky… (ADR-13270): opens the popup that aims the
+    /// preview sun, `editor.preview_sun { open: true }`.
+    PREVIEW_SUN_OPEN = ("preview_sun.open", "Preview sun and sky…", "preview_sun", Method("editor.preview_sun"));
+    /// Preview sun and sky popup → Reset: `editor.preview_sun { reset: true }`.
+    PREVIEW_SUN_RESET = ("preview_sun.reset", "Reset", "preview_sun", Method("editor.preview_sun"));
+    /// Preview sun and sky popup → Add to level (one undo step): `editor.preview_sun_add`.
+    PREVIEW_SUN_ADD = ("preview_sun.add", "Add to level", "preview_sun", Method("editor.preview_sun_add"));
     /// Console Variables → move a variable up the list (ADR-13366).
     CONSOLE_VARS_MOVE_UP = ("console_vars.move_up", "Move up", "console_vars", Method("editor.console_var_edit"));
     /// Console Variables → move a variable down the list.
     CONSOLE_VARS_MOVE_DOWN = ("console_vars.move_down", "Move down", "console_vars", Method("editor.console_var_edit"));
     /// Console Variables → park or unpark a variable (its value set aside, the default in force).
     CONSOLE_VARS_PARK = ("console_vars.park", "Park", "console_vars", Method("editor.console_var_edit"));
+    /// Content Browser → Edit UV layout on a `.model.ron` or mesh asset (ADR-14893).
+    CONTENT_EDIT_UV_LAYOUT = ("content.edit_uv_layout", "Edit UV layout", "content.menu", Method("editor.uv_open"));
+    /// UV Editor → convert read-only imported mesh to an editable model document (ADR-14893).
+    UV_CONVERT_MODEL = ("uv.convert_model", "Convert to model document", "uv_editor", Method("editor.uv_open"));
+    /// UV Editor → select active UV channel.
+    UV_CHANNEL_SELECT = ("uv.channel_select", "Select UV channel", "uv_editor", Method("editor.uv_view"));
+    /// UV Editor → add a new UV channel.
+    UV_CHANNEL_ADD = ("uv.channel_add", "Add channel", "uv_editor", Method("editor.uv_channel"));
+    /// UV Editor → copy active UV channel.
+    UV_CHANNEL_COPY = ("uv.channel_copy", "Copy channel", "uv_editor", Method("editor.uv_channel"));
+    /// UV Editor → delete active UV channel (channel 0 refused).
+    UV_CHANNEL_DELETE = ("uv.channel_delete", "Delete channel", "uv_editor", Method("editor.uv_channel"));
+    /// UV Editor → promote active UV channel to channel 0 (render channel).
+    UV_CHANNEL_SET_RENDER = ("uv.channel_set_render", "Set render", "uv_editor", Method("editor.uv_channel"));
+    /// UV Editor → save model document to `.model.ron`.
+    UV_SAVE = ("uv.save", "Save .model.ron", "uv_editor", Method("editor.uv_save"));
+    /// UV Editor → toggle 2D view display or selection mode.
+    UV_VIEW_TOGGLE = ("uv.view_toggle", "UV view option", "uv_editor", Method("editor.uv_view"));
+    /// UV Editor → cut seams along selected edges.
+    UV_SEAM_CUT = ("uv.seam_cut", "Cut seams", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → sew split edges together.
+    UV_SEAM_SEW = ("uv.seam_sew", "Sew seams", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → mark selected edges as seams.
+    UV_SEAM_MARK = ("uv.seam_mark", "Mark seams", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → clear seams.
+    UV_SEAM_CLEAR = ("uv.seam_clear", "Clear seams", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → extract seams from UV island boundaries.
+    UV_SEAM_FROM_ISLANDS = ("uv.seam_from_islands", "Seams from islands", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → split selected triangles into their own island.
+    UV_SPLIT_TRIANGLES = ("uv.split_triangles", "Split triangles", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → split bowtie vertices across islands.
+    UV_SPLIT_BOWTIES = ("uv.split_bowties", "Split bowties", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → auto unwrap and pack active UV channel.
+    UV_AUTO_UNWRAP = ("uv.auto_unwrap", "Auto unwrap", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → re-flatten selected islands keeping seams.
+    UV_UNWRAP_ISLANDS = ("uv.unwrap_islands", "Unwrap islands", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → project selection (planar, box or cylinder).
+    UV_PROJECT = ("uv.project", "Project UVs", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → pack islands (repack, fit or stack).
+    UV_PACK = ("uv.pack", "Pack islands", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → align UV islands or vertices.
+    UV_ALIGN = ("uv.align", "Align UVs", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → distribute UV islands evenly.
+    UV_DISTRIBUTE = ("uv.distribute", "Distribute UVs", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → apply numeric UV transform.
+    UV_TRANSFORM_APPLY = ("uv.transform_apply", "Apply transform", "uv_editor", Method("editor.uv_edit"));
+    /// UV Editor → clear all editor-only level UV preview overrides.
+    UV_PREVIEW_CLEAR = ("uv.preview_clear", "Clear previews", "uv_editor", Method("editor.preview_material"));
     /// Viewport toolbar → Orbit selection (ADR-7755): `editor.set_viewport { orbit_selection }`.
     VIEWPORT_ORBIT_SELECTION = ("viewport.orbit_selection", "Orbit selection", "viewport.toolbar", Method("editor.set_viewport"));
+    /// Viewport toolbar → Camera → Follow selection (ADR-14911): `editor.pane_camera_mode { follow_selection }`.
+    VIEWPORT_FOLLOW_SELECTION = ("viewport.follow_selection", "Follow selection", "viewport.toolbar", Method("editor.pane_camera_mode"));
+    /// Viewport toolbar → Camera → Lock view rotation (ADR-14911): `editor.pane_camera_mode { rotation_locked }`.
+    VIEWPORT_ROTATION_LOCK = ("viewport.rotation_lock", "Lock view rotation", "viewport.toolbar", Method("editor.pane_camera_mode"));
     /// Viewport toolbar → Camera → Zoom toward cursor (`editor.set_viewport { zoom_to_cursor }`).
     VIEWPORT_ZOOM_TO_CURSOR = ("viewport.zoom_to_cursor", "Zoom toward cursor", "viewport.toolbar", Method("editor.set_viewport"));
     /// Viewport toolbar → Camera → Speed scales with distance (`editor.set_viewport { speed_with_distance }`).
@@ -662,6 +757,16 @@ actions! {
     INSPECTOR_RESET_COMPONENT = ("inspector.reset_component", "Reset component", "inspector", Method("editor.reset_property"));
     /// Inspector header → Raw: hidden fields and structural components, read-only (`editor.inspect_selection { raw }`).
     INSPECTOR_RAW_VIEW = ("inspector.raw_view", "Raw", "inspector", Method("editor.inspect_selection"));
+    /// Inspector → the entity's name field (F2 with the Inspector focused; `editor.inspector_rename`, ADR-12781).
+    INSPECTOR_RENAME = ("inspector.rename", "Name", "inspector", Method("editor.inspector_rename"));
+    /// Inspector header → Expand all sections (`editor.inspector_sections { mode: "expand" }`, ADR-12781).
+    INSPECTOR_EXPAND_ALL = ("inspector.expand_all", "Expand all", "inspector", Method("editor.inspector_sections"));
+    /// Inspector header → Collapse all sections (`editor.inspector_sections { mode: "collapse" }`, ADR-12781).
+    INSPECTOR_COLLAPSE_ALL = ("inspector.collapse_all", "Collapse all", "inspector", Method("editor.inspector_sections"));
+    /// Inspector header → Open modified: only the sections holding changed values (`editor.inspector_sections { mode: "modified" }`, ADR-12781).
+    INSPECTOR_OPEN_MODIFIED = ("inspector.open_modified", "Open modified", "inspector", Method("editor.inspector_sections"));
+    /// Problems → a configuration warning's Show field: reveals the field in the Inspector (`editor.inspector_reveal`, ADR-12781).
+    INSPECTOR_REVEAL_FIELD = ("asset_panels.show_field", "Show field", "asset_panels", Method("editor.inspector_reveal"));
     /// Inspector → an optional field's or @Toggle group's header checkbox (`editor.set_property`).
     INSPECTOR_TOGGLE_GROUP = ("inspector.toggle_group", "Enable", "inspector", Method("editor.set_property"));
     /// Inspector → a list item's Duplicate button (`editor.list_duplicate`).
@@ -674,6 +779,14 @@ actions! {
     VIEW_BULK_EDIT = ("view.bulk_edit", "Bulk Edit", "shell.view", Method("editor.bulk_edit_open"));
     /// Outliner row menu → Edit in grid: the targets in the Bulk Edit grid (ADR-7787).
     OUTLINER_EDIT_IN_GRID = ("outliner.edit_in_grid", "Edit in grid", "outliner", Method("editor.bulk_edit_open"));
+    /// Outliner row menu → Paste as sibling (`editor.paste { sibling_of }`).
+    OUTLINER_PASTE_AS_SIBLING = ("outliner.paste_as_sibling", "Paste as sibling", "outliner", Method("editor.paste"));
+    /// Outliner row menu → Paste replacing (`editor.paste { replace }`).
+    OUTLINER_PASTE_REPLACING = ("outliner.paste_replacing", "Paste replacing", "outliner", Method("editor.paste"));
+    /// Outliner row menu → Copy reference (guid) (`editor.entity_reference_copy { form: "guid" }`).
+    OUTLINER_COPY_REFERENCE_GUID = ("outliner.copy_reference_guid", "Copy reference (guid)", "outliner", Method("editor.entity_reference_copy"));
+    /// Outliner row menu → Copy reference (path) (`editor.entity_reference_copy { form: "path" }`).
+    OUTLINER_COPY_REFERENCE_PATH = ("outliner.copy_reference_path", "Copy reference (path)", "outliner", Method("editor.entity_reference_copy"));
     /// Content Browser → a data asset → Edit in grid: the folder's assets of its type (ADR-7787).
     CONTENT_EDIT_IN_GRID = ("content.edit_in_grid", "Edit in grid", "content_browser", Method("editor.bulk_edit_open"));
     /// View → Asset Jobs (the window of import, cook, thumbnail and package jobs; ADR-7788).
@@ -782,6 +895,10 @@ actions! {
     CREATE_BLOCKOUT = ("create.blockout", "Blockout brush", "blockout", Method("editor.blockout_add"));
     /// Bake the selected brush group (ADR-7809).
     BAKE_BLOCKOUT = ("blockout.bake", "Bake to mesh", "blockout", Method("editor.blockout_bake"));
+    /// Object ▸ Enable virtual geometry: convert the selection's meshes to meshlets (ADR-15261).
+    OBJECT_ENABLE_VIRTUAL_GEOMETRY = ("object.enable_virtual_geometry", "Enable Virtual Geometry", "shell.object", Method("editor.enable_virtual_geometry"));
+    /// Tools ▸ Rendering ▸ Convert scene to virtual geometry (ADR-15261).
+    TOOLS_CONVERT_SCENE_VIRTUAL_GEOMETRY = ("tools.convert_scene_virtual_geometry", "Convert Scene to Virtual Geometry", "shell.tools", Method("editor.enable_virtual_geometry"));
     /// Theme panel: create a variation with a base type.
     THEME_VARIATION = ("theme.variation", "New variation", "theme", Method("editor.theme_panel_set"));
     /// Theme panel: set a typed property.
@@ -1084,6 +1201,8 @@ actions! {
     WORKSPACE_JOIN = ("workspace.join", "Join with neighbor", "shell.workspace", Method("editor.layout_join"));
     /// Workspace area menu: exchange two tab stacks.
     WORKSPACE_SWAP = ("workspace.swap", "Swap with", "shell.workspace", Method("editor.layout_swap"));
+    /// Workspace area menu: Move to ▸, the dock map of accepting areas and New window (ADR-13290).
+    WORKSPACE_MOVE = ("workspace.move", "Move to", "shell.workspace", Method("editor.panel_move"));
     /// Active workspace mode's tool panel buttons.
     WORKSPACE_TOOL = ("workspace.tool", "Open mode tool", "shell.workspace", Method("editor.layout_apply"));
     /// Hosted Agent panel: Approve every staged editor call (P-369, ADR-8375).
@@ -1149,6 +1268,14 @@ actions! {
     VIEW_SHOW_AI_MOVE_TO = ("viewport.show_ai_move_to", "Move target", "viewport.toolbar", Method("editor.set_viewport"));
     /// Viewport toolbar → Show → Blackboard (`editor.set_viewport { ai_blackboard }`, ADR-8463).
     VIEW_SHOW_AI_BLACKBOARD = ("viewport.show_ai_blackboard", "Blackboard", "viewport.toolbar", Method("editor.set_viewport"));
+    /// Viewport toolbar → Show → Mesh normals: vertex normals of the selection (`editor.set_viewport { mesh_normals }`).
+    VIEW_SHOW_MESH_NORMALS = ("viewport.show_mesh_normals", "Mesh normals", "viewport.toolbar", Method("editor.set_viewport"));
+    /// Viewport toolbar → Show → Mesh tangents: vertex tangents of the selection (`editor.set_viewport { mesh_tangents }`).
+    VIEW_SHOW_MESH_TANGENTS = ("viewport.show_mesh_tangents", "Mesh tangents", "viewport.toolbar", Method("editor.set_viewport"));
+    /// Viewport toolbar → Show → Mesh vertices: vertex positions of the selection (`editor.set_viewport { mesh_vertices }`).
+    VIEW_SHOW_MESH_VERTICES = ("viewport.show_mesh_vertices", "Mesh vertices", "viewport.toolbar", Method("editor.set_viewport"));
+    /// Viewport toolbar → Show → Pivots: the selection's local axes (`editor.set_viewport { mesh_pivots }`).
+    VIEW_SHOW_MESH_PIVOTS = ("viewport.show_mesh_pivots", "Pivots", "viewport.toolbar", Method("editor.set_viewport"));
     /// World Settings → Game Rules → Edit rules… (`editor.rules_open`, ADR-8738).
     MATCH_RULES_OPEN_PANEL = ("world_settings.match_rules", "Edit rules…", "world_settings", Method("editor.rules_open"));
     /// Tools → Navigation bake.
@@ -1193,6 +1320,8 @@ actions! {
     GRAPH_SWITCH_TAB = ("graph.switch_tab", "Switch graph tab", "graph", Method("editor.graph_clipboard"));
     /// Close the active graph tab.
     GRAPH_CLOSE_TAB = ("graph.close_tab", "Close graph tab", "graph", Method("editor.graph_clipboard"));
+    /// Graph toolbar → Arrange selected nodes, or the graph when nothing is selected.
+    GRAPH_AUTO_ARRANGE = ("graph.auto_arrange", "Auto-arrange nodes", "graph", Method("editor.graph_clipboard"));
     /// Prefab → Create prefab from selection… (opens the Create prefab dialog, ADR-13419).
     PREFAB_MENU_CREATE = ("prefab_menu.create", "Create prefab from selection…", "shell.prefab_menu", Command("prefab.create"));
     /// Prefab → Open prefab (the selected instance's prefab file in prefab edit mode).
@@ -1359,6 +1488,376 @@ actions! {
     TERRAIN_SPLINE_JOIN = ("terrain.spline_join", "Join selected", "terrain_panel", Method("editor.terrain_spline"));
     /// Terrain ▸ Splines → Detach, giving the ground back (`editor.terrain_spline { op: "detach" }`).
     TERRAIN_SPLINE_DETACH = ("terrain.spline_detach", "Detach road", "terrain_panel", Method("editor.terrain_spline"));
+    /// Outliner row menu → Pin to top: keeps the row at the top of the tree across sorts and filters (`editor.outliner_pin`, ADR-14151).
+    OUTLINER_PIN_ROW = ("outliner.pin_row", "Pin to top", "outliner", Method("editor.outliner_pin"));
+    /// Outliner row menu / pin button → Unpin from top (`editor.outliner_pin`, ADR-14151).
+    OUTLINER_UNPIN_ROW = ("outliner.unpin_row", "Unpin from top", "outliner", Method("editor.outliner_pin"));
+    /// Outliner Columns menu → Unpin all rows (`editor.outliner_pin { clear: true }`, ADR-14151).
+    OUTLINER_UNPIN_ALL = ("outliner.unpin_all", "Unpin all rows", "outliner", Method("editor.outliner_pin"));
+    /// Terrain ▸ Region mask → Toggle mask painting in the viewport (`editor.terrain_mask { op: "mode" }`).
+    TERRAIN_MASK_MODE = ("terrain.mask_mode", "Paint mask", "terrain_panel", Method("editor.terrain_mask"));
+    /// Terrain ▸ Region mask → Show or hide the painted mask overlay (`editor.terrain_mask { op: "show" | "hide" }`).
+    TERRAIN_MASK_VISIBLE = ("terrain.mask_visible", "Show mask", "terrain_panel", Method("editor.terrain_mask"));
+    /// Terrain ▸ Region mask → Invert the terrain region mask (`editor.terrain_mask { op: "invert" }`).
+    TERRAIN_MASK_INVERT = ("terrain.mask_invert", "Invert mask", "terrain_panel", Method("editor.terrain_mask"));
+    /// Terrain ▸ Region mask → Clear the terrain region mask (`editor.terrain_mask { op: "clear" }`).
+    TERRAIN_MASK_CLEAR = ("terrain.mask_clear", "Clear mask", "terrain_panel", Method("editor.terrain_mask"));
+    /// Content Browser list column header and Sort menu (`editor.content_columns { sort_by }`, ADR-13687).
+    CONTENT_SORT = ("content.sort", "Sort", "content_browser", Method("editor.content_columns"));
+    /// Content Browser Sort menu → Ascending / Descending (`editor.content_columns { sort_direction }`, ADR-13687).
+    CONTENT_SORT_DIRECTION = ("content.sort_direction", "Sort direction", "content_browser", Method("editor.content_columns"));
+    /// Content Browser list Columns menu (`editor.content_columns { columns }`, ADR-13687).
+    CONTENT_COLUMNS = ("content.columns", "Columns", "content_browser", Method("editor.content_columns"));
+    /// Content Browser toolbar and View menu → Flat view (`editor.content_columns { flat }`, ADR-13687).
+    CONTENT_FLAT_VIEW = ("content.flat_view", "Flat view", "content_browser", Method("editor.content_columns"));
+    /// Content Browser View menu → Export CSV… (`editor.content_export_csv`, ADR-13687).
+    CONTENT_EXPORT_CSV = ("content.export_csv", "Export CSV…", "content_browser", OsDialog("editor.content_export_csv"));
+    /// Content Browser toolbar → Lock folder (`editor.content_lock`, ADR-13687).
+    CONTENT_LOCK_FOLDER = ("content.lock_folder", "Lock folder", "content_browser", Method("editor.content_lock"));
+    /// Content Browser View menu → New Content Browser (`editor.command { run: "window.new_content" }`, ADR-13687).
+    CONTENT_NEW_BROWSER = ("content.new_browser", "New Content Browser", "content_browser", Command("window.new_content"));
+    /// Viewport right-click menu → Place here (`editor.place_asset { x, y }`, ADR-14938).
+    CONTENT_PLACE_AT_CLICK = ("content.place_at_click", "Place here", "viewport.place_menu", Method("editor.place_asset"));
+    /// Viewport right-click menu → Replace selected (`editor.replace_with_asset`, ADR-14938).
+    CONTENT_REPLACE_SELECTED = ("content.replace_selected", "Replace selected", "viewport.place_menu", Method("editor.replace_with_asset"));
+    /// Texture drop offer → Make material (`editor.drop_asset { make_material: true }`, ADR-14938).
+    CONTENT_MAKE_MATERIAL = ("content.make_material", "Make material", "viewport.texture_offer", Method("editor.drop_asset"));
+    /// Texture drop offer → Cancel (closes the offer; nothing is written).
+    CONTENT_MAKE_MATERIAL_CANCEL = ("content.make_material_cancel", "Cancel", "viewport.texture_offer", ActionPath::ViewOnly);
+    /// Content Browser list header's column menu → an extension column (`editor.content_extension_columns`, ADR-14939).
+    CONTENT_EXTENSION_COLUMNS = ("content.extension_columns", "Extension columns", "content_browser", Method("editor.content_extension_columns"));
+    /// Create → River (a three-point water spline, 20 m long, 4 m wide, 1.5 m deep, flowing at 1 m/s; ADR-14915).
+    CREATE_RIVER = ("create.river", "River", "shell.create", Method("editor.create_entity"));
+    /// Create → Lake (a closed four-point water spline of 10 m radius, 2 m deep; ADR-14915).
+    CREATE_LAKE = ("create.lake", "Lake", "shell.create", Method("editor.create_entity"));
+    /// Create → Ocean edge (a two-point shore line at the focus height, water on its right; ADR-14915).
+    CREATE_OCEAN_EDGE = ("create.ocean_edge", "Ocean edge", "shell.create", Method("editor.create_entity"));
+    /// Terrain ▸ Water spline → Apply the point's width, depth and speed (`editor.water_spline { op: "set_point" }`).
+    WATER_SPLINE_SET_POINT = ("water.spline_set_point", "Apply point", "terrain_panel", Method("editor.water_spline"));
+    /// Terrain ▸ Water spline → Reverse the flow (`editor.water_spline { op: "reverse" }`).
+    WATER_SPLINE_REVERSE = ("water.spline_reverse", "Reverse flow", "terrain_panel", Method("editor.water_spline"));
+    /// Terrain ▸ Water spline → Apply the carve settings (`editor.water_spline { op: "carve" }`).
+    WATER_SPLINE_CARVE = ("water.spline_carve", "Apply carve", "terrain_panel", Method("editor.water_spline"));
+    /// Tools menu and Tools panel → Generative assets… (`window.generative_assets`; ADR-14231).
+    TOOLS_GENERATIVE_ASSETS = ("window.generative_assets", "Generative assets…", "generative_asset", Command("window.generative_assets"));
+    /// Generative assets → Configure (`editor.generative_asset { action: "configure" }`; ADR-14231).
+    GENERATIVE_CONFIGURE = ("generative.configure", "Configure", "generative_asset", Method("editor.generative_asset"));
+    /// Generative assets → Clear provider (`editor.generative_asset { action: "configure", clear: true }`; ADR-14231).
+    GENERATIVE_CLEAR_PROVIDER = ("generative.clear_provider", "Clear provider", "generative_asset", Method("editor.generative_asset"));
+    /// Generative assets → Generate texture (`editor.generative_asset { action: "start" }`; ADR-14231).
+    GENERATIVE_START = ("generative.start", "Generate texture", "generative_asset", Method("editor.generative_asset"));
+    /// Generative assets → Accept as new asset (`editor.generative_asset { action: "accept", confirm: true }`; ADR-14231).
+    GENERATIVE_ACCEPT = ("generative.accept", "Accept as new asset", "generative_asset", Method("editor.generative_asset"));
+    /// Generative assets → Discard request/result (`editor.generative_asset { action: "discard" }`; ADR-14231).
+    GENERATIVE_DISCARD = ("generative.discard", "Discard request/result", "generative_asset", Method("editor.generative_asset"));
+    /// Generative assets → Open Tools panel for a stopped provider tool (`editor.tool_panel { tool }`).
+    GENERATIVE_OPEN_TOOLS = ("generative.open_tools", "Open Tools panel", "generative_asset", Method("editor.tool_panel"));
+    /// Generative assets → Copy digest of the staged image (`editor.generative_asset` status `asset.digest`).
+    GENERATIVE_COPY_DIGEST = ("generative.copy_digest", "Copy digest", "generative_asset", Method("editor.generative_asset"));
+    /// Generative assets → history row → Reveal in Content Browser (`editor.generative_asset { action: "reveal", seq }`).
+    GENERATIVE_REVEAL = ("generative.reveal", "Reveal in Content Browser", "generative_asset", Method("editor.generative_asset"));
+    /// World Settings ▸ Level storage dirty confirmation → Save and convert (`editor.save_level` + `editor.level_storage_set`, ADR-15014).
+    LEVEL_STORAGE_SAVE_AND_CONVERT = ("level_storage.save_and_convert", "Save and convert", "world_settings", Confirm("editor.level_storage_set"));
+    /// World Settings ▸ Level storage dirty confirmation → Cancel (dismisses prompt, ADR-15014).
+    LEVEL_STORAGE_CANCEL_CONVERT = ("level_storage.cancel_convert", "Cancel", "world_settings", ActionPath::ViewOnly);
+    /// Content Browser ▸ `.level.ron` context menu → Convert to one file per entity (`editor.level_storage_set { mode: "dir_readable" }`, ADR-15014).
+    CONTENT_CONVERT_LEVEL_DIR = ("content.convert_level_dir", "Convert to one file per entity", "content_browser", Method("editor.level_storage_set"));
+    /// Profiler Timeline: keep the retained strip fitted to the view (`editor.profiler_select`, ADR-15101).
+    PROFILER_RANGE_AUTO_FIT = ("profiler.range_auto_fit", "Auto fit", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: zoom to the picked range when it changes (`editor.profiler_select`, ADR-15101).
+    PROFILER_RANGE_FOLLOW = ("profiler.range_follow", "Follow selection", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: clear the time range (`editor.profiler_select`, ADR-15101).
+    PROFILER_RANGE_CLEAR = ("profiler.range_clear", "Clear range", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: stop dimming every span except one (`editor.profiler_select`, ADR-15101).
+    PROFILER_RANGE_CLEAR_ISOLATION = ("profiler.range_clear_isolation", "Clear isolation", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: show two nesting levels (`editor.profiler_select`, ADR-15101).
+    PROFILER_DEPTH_COMPACT = ("profiler.depth_compact", "Depth 2", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: show eight nesting levels (`editor.profiler_select`, ADR-15101).
+    PROFILER_DEPTH_NORMAL = ("profiler.depth_normal", "Depth 8", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: show every nesting level (`editor.profiler_select`, ADR-15101).
+    PROFILER_DEPTH_FULL = ("profiler.depth_full", "All depths", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: color bars by span name (`editor.profiler_select`, ADR-15101).
+    PROFILER_COLOR_NAME = ("profiler.color_name", "Color by name", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: color bars by duration (`editor.profiler_select`, ADR-15101).
+    PROFILER_COLOR_DURATION = ("profiler.color_duration", "Color by duration", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: one table row per span name (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_MODE_INSTANCE = ("profiler.mode_instance", "Per instance", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: one table row per span name per frame (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_MODE_FRAME = ("profiler.mode_frame", "Per frame", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: count frames that contain no matching span (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_INCLUDE_EMPTY = ("profiler.include_empty", "Include empty frames", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: clip span times to the selected range (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_CLIP_RANGE = ("profiler.clip_range", "Clip to range", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: do not group table rows (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_GROUP_FLAT = ("profiler.group_flat", "Group flat", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: group table rows by thread (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_GROUP_THREAD = ("profiler.group_thread", "Group by thread", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: group table rows by category (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_GROUP_CATEGORY = ("profiler.group_category", "Group by category", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: group table rows by count decade (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_GROUP_DECADE = ("profiler.group_decade", "Group by count", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: copy the range table as tab-separated text (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_COPY_TSV = ("profiler.copy_tsv", "Copy table", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: copy the highlighted row (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_COPY_ROW = ("profiler.copy_row", "Copy row", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: the span search field (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH = ("profiler.search", "Find spans", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: select the next search match (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH_NEXT = ("profiler.search_next", "Next match", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: select the previous search match (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH_PREV = ("profiler.search_prev", "Previous match", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: match the whole span name (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH_EXACT = ("profiler.search_exact", "Exact name", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: match letter case (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH_CASE = ("profiler.search_case", "Match case", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: search only inside the selected range (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH_IN_RANGE = ("profiler.search_in_range", "Inside range", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: wrap next and previous at the ends (`editor.profiler_find`, ADR-15101).
+    PROFILER_SEARCH_WRAP = ("profiler.search_wrap", "Wrap search", "profiler", Method("editor.profiler_find"));
+    /// Profiler Timeline: select the longest instance of the highlighted span (`editor.profiler_select`, ADR-15101).
+    PROFILER_JUMP_LONGEST = ("profiler.jump_longest", "Jump to longest", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: select the shortest instance of the highlighted span (`editor.profiler_select`, ADR-15101).
+    PROFILER_JUMP_SHORTEST = ("profiler.jump_shortest", "Jump to shortest", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: dim every span except the highlighted name (`editor.profiler_select`, ADR-15101).
+    PROFILER_ISOLATE = ("profiler.isolate", "Isolate span", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: plot the highlighted span on the frame strip (`editor.profiler_select`, ADR-15101).
+    PROFILER_PLOT_SPAN = ("profiler.plot_span", "Plot on strip", "profiler", Method("editor.profiler_select"));
+    /// Profiler Timeline: sort the range table by name (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_NAME = ("profiler.sort_name", "Sort by name", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by count (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_COUNT = ("profiler.sort_count", "Sort by count", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by inclusive total (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_INCLUSIVE = ("profiler.sort_inclusive", "Sort by inclusive", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by exclusive total (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_EXCLUSIVE = ("profiler.sort_exclusive", "Sort by exclusive", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by minimum (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_MIN = ("profiler.sort_min", "Sort by minimum", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by maximum (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_MAX = ("profiler.sort_max", "Sort by maximum", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by mean (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_MEAN = ("profiler.sort_mean", "Sort by mean", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: sort the range table by median (`editor.profiler_range_table`, ADR-15101).
+    PROFILER_SORT_MEDIAN = ("profiler.sort_median", "Sort by median", "profiler", Method("editor.profiler_range_table"));
+    /// Profiler Timeline: show who called the highlighted span (`editor.profiler_call_trees`, ADR-15117).
+    PROFILER_CALLERS = ("profiler.callers", "Callers", "profiler", Method("editor.profiler_call_trees"));
+    /// Profiler Timeline: show what the highlighted span called (`editor.profiler_call_trees`, ADR-15117).
+    PROFILER_CALLEES = ("profiler.callees", "Callees", "profiler", Method("editor.profiler_call_trees"));
+    /// Profiler capture menu: write a capture without stopping recording (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_SNAPSHOT = ("profiler.capture_snapshot", "Snapshot", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: pin a bookmark on the frame strip (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_BOOKMARK = ("profiler.capture_bookmark", "Bookmark", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: write a screenshot marker (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_SCREENSHOT = ("profiler.capture_screenshot", "Screenshot", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: list recent captures (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_LIST = ("profiler.capture_list", "Recent captures", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: rename the path in the capture field (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_RENAME = ("profiler.capture_rename", "Rename capture", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: delete the path in the capture field (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_DELETE = ("profiler.capture_delete", "Delete capture", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: open a capture into the panel (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_OPEN = ("profiler.capture_open", "Open capture", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler capture menu: reveal a capture in the file manager (`editor.profiler_capture_menu`, ADR-15117).
+    PROFILER_CAPTURE_REVEAL = ("profiler.capture_reveal", "Reveal capture", "profiler", Method("editor.profiler_capture_menu"));
+    /// Profiler: write the focused table as CSV (`editor.profiler_export`, ADR-15116).
+    PROFILER_EXPORT_CSV = ("profiler.export_csv", "Export CSV", "profiler", Method("editor.profiler_export"));
+    /// Profiler Timeline: write the spans in the selected range as CSV (`editor.profiler_export`, ADR-15116).
+    PROFILER_EXPORT_SPANS = ("profiler.export_spans", "Export span CSV", "profiler", Method("editor.profiler_export"));
+    /// Profiler: write a table that asked for a size confirmation (`editor.profiler_export`, ADR-15116).
+    PROFILER_EXPORT_CONFIRM = ("profiler.export_confirm", "Export anyway", "profiler", Method("editor.profiler_export"));
+    /// Output Log: drop the kept lines and the unread counts (`editor.log_counts`, ADR-15116).
+    LOG_CLEAR = ("log.clear", "Clear", "log", Method("editor.log_counts"));
+    /// Shared material values → Add a scalar entry (`editor.shared_values_edit { op: "add" }`).
+    SHARED_ADD_SCALAR = ("shared.add_scalar", "Add scalar", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Add a two-component entry.
+    SHARED_ADD_VEC2 = ("shared.add_vec2", "Add vec2", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Add a three-component entry.
+    SHARED_ADD_VEC3 = ("shared.add_vec3", "Add vec3", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Add a color entry.
+    SHARED_ADD_COLOR = ("shared.add_color", "Add color", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Add a four-component entry.
+    SHARED_ADD_VEC4 = ("shared.add_vec4", "Add vec4", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Save the open `.matparams.ron` (`editor.shared_values_save`).
+    SHARED_SAVE = ("shared.save", "Save", "shared_material_values", Method("editor.shared_values_save"));
+    /// Shared material values → Rescan materials that read the open set (`editor.shared_value_refs`).
+    SHARED_REFRESH_REFS = ("shared.refresh_refs", "Refresh uses", "shared_material_values", Method("editor.shared_value_refs"));
+    /// Shared material values → Delete the selected entry (`editor.shared_values_edit { op: "delete" }`).
+    SHARED_DELETE_ENTRY = ("shared.delete_entry", "Delete entry", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Confirm delete: readers become constants (`editor.shared_values_edit`).
+    SHARED_CONFIRM_DELETE = ("shared.confirm_delete", "Convert to constants", "shared_material_values", Confirm("editor.shared_values_edit"));
+    /// Shared material values → Dismiss the delete confirmation. View state, not an undo step.
+    SHARED_DELETE_CANCEL = ("shared.delete_cancel", "Cancel", "shared_material_values", ActionPath::ViewOnly);
+    /// Shared material values → Project scope (`editor.shared_values_edit` scope).
+    SHARED_SCOPE_PROJECT = ("shared.scope_project", "Project", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Level scope. The file does not store scope.
+    SHARED_SCOPE_LEVEL = ("shared.scope_level", "Level", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Move the selected entry earlier in slot order.
+    SHARED_MOVE_UP = ("shared.move_up", "Move up", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Move the selected entry later in slot order.
+    SHARED_MOVE_DOWN = ("shared.move_down", "Move down", "shared_material_values", Method("editor.shared_values_edit"));
+    /// Shared material values → Select an entry row. Selection stays off the undo stack.
+    SHARED_SELECT_ENTRY = ("shared.select_entry", "Select entry", "shared_material_values", ActionPath::ViewOnly);
+    /// Material graph → Add a shared-value node (`editor.matgraph_edit`).
+    MATGRAPH_ADD_SHARED = ("matgraph.add_shared", "Shared value", "material_graph", Method("editor.matgraph_edit"));
+    /// Material graph → Open the shared-value set this node reads (`editor.shared_values_open`).
+    MATGRAPH_OPEN_SHARED = ("matgraph.open_shared", "Open set", "material_graph", Method("editor.shared_values_open"));
+    /// Create → Blockout → Ground plane (`editor.grid_block`).
+    BLOCKOUT_GRID_GROUND = ("blockout.grid_ground", "Ground plane", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → Front plane (`editor.grid_block`).
+    BLOCKOUT_GRID_FRONT = ("blockout.grid_front", "Front plane", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → Side plane (`editor.grid_block`).
+    BLOCKOUT_GRID_SIDE = ("blockout.grid_side", "Side plane", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the construction plane back one cell (`editor.grid_block`).
+    BLOCKOUT_GRID_PLANE_BACK = ("blockout.grid_plane_back", "Plane back", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the construction plane forward one cell (`editor.grid_block`).
+    BLOCKOUT_GRID_PLANE_FORWARD = ("blockout.grid_plane_forward", "Plane forward", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → halve the cell size (`editor.grid_block`).
+    BLOCKOUT_GRID_FINER = ("blockout.grid_finer", "Finer cells", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → double the cell size (`editor.grid_block`).
+    BLOCKOUT_GRID_COARSER = ("blockout.grid_coarser", "Coarser cells", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the cursor one cell toward -i (`editor.grid_block`).
+    BLOCKOUT_GRID_CELL_LEFT = ("blockout.grid_cell_left", "Cell left", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the cursor one cell toward +i (`editor.grid_block`).
+    BLOCKOUT_GRID_CELL_RIGHT = ("blockout.grid_cell_right", "Cell right", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the cursor one cell toward -j (`editor.grid_block`).
+    BLOCKOUT_GRID_CELL_BACK = ("blockout.grid_cell_back", "Cell back", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the cursor one cell toward +j (`editor.grid_block`).
+    BLOCKOUT_GRID_CELL_FORWARD = ("blockout.grid_cell_forward", "Cell forward", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the cursor one cell toward -k (`editor.grid_block`).
+    BLOCKOUT_GRID_CELL_DOWN = ("blockout.grid_cell_down", "Cell down", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → move the cursor one cell toward +k (`editor.grid_block`).
+    BLOCKOUT_GRID_CELL_UP = ("blockout.grid_cell_up", "Cell up", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → the +i face (`editor.grid_block`). The words keep the catalog key
+    /// distinct: a sign character is not part of a table key.
+    BLOCKOUT_GRID_FACE_POS_I = ("blockout.grid_face_pos_i", "Face plus I", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → the -i face (`editor.grid_block`).
+    BLOCKOUT_GRID_FACE_NEG_I = ("blockout.grid_face_neg_i", "Face minus I", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → the +j face (`editor.grid_block`).
+    BLOCKOUT_GRID_FACE_POS_J = ("blockout.grid_face_pos_j", "Face plus J", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → the -j face (`editor.grid_block`).
+    BLOCKOUT_GRID_FACE_NEG_J = ("blockout.grid_face_neg_j", "Face minus J", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → the +k face (`editor.grid_block`).
+    BLOCKOUT_GRID_FACE_POS_K = ("blockout.grid_face_pos_k", "Face plus K", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → the -k face (`editor.grid_block`).
+    BLOCKOUT_GRID_FACE_NEG_K = ("blockout.grid_face_neg_k", "Face minus K", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → decrease how many cubes a push or pull covers (`editor.grid_block`).
+    BLOCKOUT_GRID_FEWER = ("blockout.grid_fewer", "Fewer blocks", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → increase how many cubes a push or pull covers (`editor.grid_block`).
+    BLOCKOUT_GRID_MORE = ("blockout.grid_more", "More blocks", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → push cubes along the chosen face (`editor.grid_block`).
+    BLOCKOUT_GRID_PUSH = ("blockout.grid_push", "Push blocks", "blockout", Method("editor.grid_block"));
+    /// Create → Blockout → pull cubes along the chosen face (`editor.grid_block`).
+    BLOCKOUT_GRID_PULL = ("blockout.grid_pull", "Pull blocks", "blockout", Method("editor.grid_block"));
+    /// Sequence timeline → Toggle shot thumbnails on the cut row (`editor.seq_shot_thumbs { op: "prefs", enabled }`, ADR-14895).
+    SEQ_SHOT_THUMBS_TOGGLE = ("seq.shot_thumbs_toggle", "Shot thumbnails", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline → Small shot thumbnail row size (`editor.seq_shot_thumbs { op: "prefs", size: "small" }`, ADR-14895).
+    SEQ_SHOT_THUMBS_SIZE_SMALL = ("seq.shot_thumbs_size_small", "Small", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline → Medium shot thumbnail row size (`editor.seq_shot_thumbs { op: "prefs", size: "medium" }`, ADR-14895).
+    SEQ_SHOT_THUMBS_SIZE_MEDIUM = ("seq.shot_thumbs_size_medium", "Medium", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline → Large shot thumbnail row size (`editor.seq_shot_thumbs { op: "prefs", size: "large" }`, ADR-14895).
+    SEQ_SHOT_THUMBS_SIZE_LARGE = ("seq.shot_thumbs_size_large", "Large", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline → Refresh all shot thumbnails on demand (`editor.seq_shot_thumbs { op: "refresh", all: true }`, ADR-14895).
+    SEQ_SHOT_THUMBS_REFRESH_ALL = ("seq.shot_thumbs_refresh_all", "Refresh thumbnails", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline cut menu → Refresh one shot's thumbnail (`editor.seq_shot_thumbs { op: "refresh", shot }`, ADR-14895).
+    SEQ_SHOT_THUMBS_REFRESH_ONE = ("seq.shot_thumbs_refresh_one", "Refresh thumbnail", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline cut menu → Refresh shot thumbnail at playhead (`editor.seq_shot_thumbs { op: "refresh", shot, use_playhead: true }`, ADR-14895).
+    SEQ_SHOT_THUMBS_REFRESH_PLAYHEAD = ("seq.shot_thumbs_refresh_playhead", "Refresh at playhead", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline cut menu → Pin current playhead frame for shot thumbnail (`editor.seq_shot_thumbs { op: "pin_frame", shot, frame }`, ADR-14895).
+    SEQ_SHOT_THUMBS_PIN_FRAME = ("seq.shot_thumbs_pin_frame", "Pin playhead frame", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline cut menu → Reset shot thumbnail to first frame (`editor.seq_shot_thumbs { op: "pin_frame", shot, frame: null }`, ADR-14895).
+    SEQ_SHOT_THUMBS_RESET_FRAME = ("seq.shot_thumbs_reset_frame", "Reset thumbnail frame", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Viewport pane → axis orientation widget: an axis end, the center, a drag
+    /// (`editor.pane_view`, ADR-12769).
+    VIEWPORT_AXIS_WIDGET = ("viewport.axis_widget", "Axis orientation widget", "viewport.pane", Method("editor.pane_view"));
+    /// Sessions → LAN discovery (`editor.discovery`).
+    SESSIONS_DISCOVERY = ("sessions.discovery", "LAN discovery", "sessions", Method("editor.discovery"));
+    /// Sessions → Add a manual host:port (`editor.session_add`).
+    SESSIONS_ADD = ("sessions.add", "Add", "sessions", Method("editor.session_add"));
+    /// Sessions → Open the selected instance in Tracy (`editor.tracy_open`).
+    SESSIONS_OPEN_TRACY = ("sessions.open_tracy", "Open in Tracy", "sessions", Method("editor.tracy_open"));
+    /// Sessions → Claim the selected instance's device (`editor.device_claim`).
+    SESSIONS_CLAIM = ("sessions.claim", "Claim", "sessions", Method("editor.device_claim"));
+    /// Sessions → Release the selected instance's device (`editor.device_claim`).
+    SESSIONS_RELEASE = ("sessions.release", "Release", "sessions", Method("editor.device_claim"));
+    /// Sessions → toggle one instance in the selection (`editor.session_select`).
+    SESSIONS_SELECT = ("sessions.select", "Select instance", "sessions", Method("editor.session_select"));
+    /// Profiler → pin its targets to the current selection (`editor.session_select`).
+    SESSIONS_PIN_PROFILER = ("sessions.pin_profiler", "Pin profiler", "sessions", Method("editor.session_select"));
+    /// Output Log → pin its targets to the current selection (`editor.session_select`).
+    SESSIONS_PIN_LOG = ("sessions.pin_log", "Pin log", "sessions", Method("editor.session_select"));
+    /// Console → pin its targets to the current selection (`editor.session_select`).
+    SESSIONS_PIN_CONSOLE = ("sessions.pin_console", "Pin console", "sessions", Method("editor.session_select"));
+    /// Tests → pin its targets to the current selection (`editor.session_select`).
+    SESSIONS_PIN_TESTS = ("sessions.pin_tests", "Pin tests", "sessions", Method("editor.session_select"));
+    /// Profiler source list → choose a session instance (`editor.session_select`).
+    SESSIONS_PICK_PROFILER = ("sessions.pick_profiler", "Session source", "sessions", Method("editor.session_select"));
+    /// Launch Profiles → profiling off. View state on the session registry, not the profile file.
+    SESSIONS_PROFILING_OFF = ("sessions.profiling_off", "Off", "launch_profiles", ActionPath::ViewOnly);
+    /// Launch Profiles → editor profiler. View state on the session registry.
+    SESSIONS_PROFILING_EDITOR = ("sessions.profiling_editor", "Editor profiler", "launch_profiles", ActionPath::ViewOnly);
+    /// Launch Profiles → Tracy. View state on the session registry.
+    SESSIONS_PROFILING_TRACY = ("sessions.profiling_tracy", "Tracy", "launch_profiles", ActionPath::ViewOnly);
+    /// Material panel → Convert to graph (MAT-16).
+    MATERIAL_CONVERT_TO_GRAPH = ("material.convert_to_graph", "Convert to graph", "material_editor", Method("editor.material_convert_to_graph"));
+    /// Material panel → Analyze materials… (AST-22).
+    MATERIAL_ANALYZE = ("material.analyze", "Analyze materials…", "material_editor", Method("editor.material_analyze"));
+    /// Material analyzer → Analyze: scan the project's materials again.
+    MATERIAL_ANALYZER_RUN = ("material_analyzer.run", "Analyze", "material_analyzer", Method("editor.material_analyze"));
+    /// Material analyzer → a member row: open that material.
+    MATERIAL_ANALYZER_OPEN_MEMBER = ("material_analyzer.open_member", "Open material", "material_analyzer", Method("editor.open_asset"));
+    /// Inspector header → Back through what the Inspector showed (Alt+Left).
+    INSPECTOR_HISTORY_BACK = ("inspector.history_back", "Back", "inspector", Method("editor.selection_history"));
+    /// Inspector header → Forward through what the Inspector showed (Alt+Right).
+    INSPECTOR_HISTORY_FORWARD = ("inspector.history_forward", "Forward", "inspector", Method("editor.selection_history"));
+    /// Inspector header → History (docks the history list under the header).
+    INSPECTOR_HISTORY_LIST = ("inspector.history_list", "History", "inspector", Method("editor.selection_history"));
+    /// Inspector history list → one entry (goes to it).
+    INSPECTOR_HISTORY_ENTRY = ("inspector.history_entry", "History entry", "inspector", Method("editor.selection_history"));
+    /// Inspector asset card → Open (the asset's editor).
+    INSPECTOR_ASSET_OPEN = ("inspector.asset_open", "Open", "inspector", Method("editor.open_asset"));
+    /// Inspector asset card → Show in Content Browser.
+    INSPECTOR_ASSET_SHOW = ("inspector.asset_show", "Show in Content Browser", "inspector", Method("editor.content_select"));
+    /// Universal search → Apply while browsing (Alt+P).
+    SEARCH_APPLY_WHILE_BROWSING = ("universal_search.apply", "Apply while browsing", "universal_search", Method("editor.search_view"));
+    /// Universal search → Grid view of asset hits (Alt+G).
+    SEARCH_GRID_VIEW = ("universal_search.grid", "Grid", "universal_search", Method("editor.search_view"));
+    /// Universal search → one Recent pick row.
+    SEARCH_RECENT_PICK = ("universal_search.recent", "Recent pick", "universal_search", Method("editor.search"));
+    /// Universal search grid → one asset cell.
+    SEARCH_GRID_CELL = ("universal_search.grid_cell", "Asset", "universal_search", Method("editor.search"));
+    /// Frame Debugger → Replay this draw (ADR-12474, ADR-14117: the next capture replays this draw's pass up to and including it).
+    FRAME_DRAW_REPLAY = ("frame_debugger.replay_draw", "Replay this draw", "frame_debugger", Method("editor.frame_capture"));
+    /// Physics Recorder → Record. The panel resumes the open capture; `physics.record_start` replaces it.
+    PHYSICS_RECORDER_RECORD = ("physics_recorder.record", "Record", "physics_recorder", Method("physics.record_start"));
+    /// Physics Recorder → Stop.
+    PHYSICS_RECORDER_STOP = ("physics_recorder.stop", "Stop", "physics_recorder", Method("physics.record_stop"));
+    /// Physics Recorder → previous recorded step, including the previous segment.
+    PHYSICS_RECORDER_STEP_BACK = ("physics_recorder.step_back", "Step back", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder → next recorded step, including the next segment.
+    PHYSICS_RECORDER_STEP_FORWARD = ("physics_recorder.step_forward", "Step forward", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder → follow the latest step.
+    PHYSICS_RECORDER_LIVE = ("physics_recorder.live", "Live", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder → hold the picked step.
+    PHYSICS_RECORDER_SCRUB = ("physics_recorder.scrub", "Scrub", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder → play recorded steps forward.
+    PHYSICS_RECORDER_PLAYBACK = ("physics_recorder.playback", "Playback", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder → open a `.physrec` file.
+    PHYSICS_RECORDER_OPEN = ("physics_recorder.open", "Open", "physics_recorder", Method("physics.capture_open"));
+    /// Physics Recorder → save the capture as a `.physrec` file.
+    PHYSICS_RECORDER_SAVE = ("physics_recorder.save", "Save", "physics_recorder", Method("physics.capture_save"));
+    /// Physics Recorder outliner → select one body.
+    PHYSICS_RECORDER_SELECT_BODY = ("physics_recorder.select_body", "Select body", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder viewport → draw recorded bodies.
+    PHYSICS_RECORDER_DRAW_BODIES = ("physics_recorder.draw_bodies", "Bodies", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder viewport → draw recorded contacts.
+    PHYSICS_RECORDER_DRAW_CONTACTS = ("physics_recorder.draw_contacts", "Contacts", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder viewport → draw recorded joints.
+    PHYSICS_RECORDER_DRAW_JOINTS = ("physics_recorder.draw_joints", "Joints", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder viewport → draw recorded scene queries.
+    PHYSICS_RECORDER_DRAW_QUERIES = ("physics_recorder.draw_queries", "Queries", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder viewport → draw tagged user shapes.
+    PHYSICS_RECORDER_DRAW_USER = ("physics_recorder.draw_user", "User draws", "physics_recorder", ActionPath::ViewOnly);
+    /// Physics Recorder → open a second capture on the same step. View state, not a document edit.
+    PHYSICS_RECORDER_COMPARE = ("physics_recorder.compare", "Compare", "physics_recorder", ActionPath::ViewOnly);
 }
 
 /// The registered action called `id`.
@@ -1490,6 +1989,26 @@ pub fn action_button_text(
     response
 }
 
+/// [`action_button_text`] with an icon slot of `icon_size` before the text: the slot is a custom
+/// atom of the button (id `icon`), so a click on the icon is a click on the button. Returns the
+/// response and the slot's rect, where the caller paints the icon (none when the button is not
+/// visible).
+pub fn action_button_icon_text(
+    ui: &mut egui::Ui,
+    action: &EditorAction,
+    icon: egui::Id,
+    icon_size: egui::Vec2,
+    text: impl Into<egui::WidgetText>,
+) -> (egui::Response, Option<egui::Rect>) {
+    let text = text.into();
+    note_drawn(action, text.text());
+    let out = egui::Button::new((egui::Atom::custom(icon, icon_size), text)).atom_ui(ui);
+    let rect = out.rect(icon);
+    let response = out.response;
+    crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
+    (response, rect)
+}
+
 /// A button for a registered action that is greyed out unless `enabled`; `text` overrides the
 /// label when given.
 pub fn action_enabled(
@@ -1503,6 +2022,24 @@ pub fn action_enabled(
     let response = ui.add_enabled(enabled, egui::Button::new(text));
     crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
     response
+}
+
+/// A button for a registered action placed at `rect` and filling it (the dock map's areas),
+/// labeled `text`, drawn selected when `selected` and dimmed when not `enabled`.
+pub fn action_button_at(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    enabled: bool,
+    action: &EditorAction,
+    text: &str,
+    selected: bool,
+) -> egui::Response {
+    note_drawn(action, text);
+    let button = egui::Button::new(text)
+        .selected(selected)
+        .truncate()
+        .min_size(rect.size());
+    ui.add_enabled_ui(enabled, |ui| ui.put(rect, button)).inner
 }
 
 /// A selectable menu entry for a registered action (`selectable_label`: the active choice of a
@@ -2539,10 +3076,11 @@ fn editor_prefab_override(world: &mut World, params: &Value) -> Result<Value, Rp
     }
 }
 
-/// The `editor.actions` and `editor.prefab_override` methods.
+/// Editor action inspection, prefab override and graph authoring methods.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
-    vec![
+    let mut out = crate::graph_kit::authoring::methods();
+    out.extend([
         (
             MethodSchema {
                 name: "editor.prefab_override",
@@ -2617,7 +3155,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             editor_actions as Handler,
         ),
         crate::graph_kit::clipboard::agent_method(),
-    ]
+    ]);
+    out
 }
 
 #[cfg(test)]

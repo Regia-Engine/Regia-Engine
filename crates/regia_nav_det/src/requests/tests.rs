@@ -8,7 +8,7 @@ use regia_detsim::golden::scenarios::SplitMix64;
 use super::*;
 use crate::grid::{GridSettings, NavStatic, Stamp};
 
-/// DO27's canvas (256 x 256 cells of 5 m) with a closed wall that has two gaps and a few discs.
+/// A partner game's canvas (256 x 256 cells of 5 m) with a closed wall that has two gaps and a few discs.
 fn canvas() -> NavGrid {
     let stat = Arc::new(NavStatic::build(None, Arc::new(GridSettings::default())).expect("static"));
     let (w, h) = (stat.width, stat.height);

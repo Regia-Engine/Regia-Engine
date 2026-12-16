@@ -34,7 +34,9 @@ Raw event types and their fields (absent numbers read as 0):
 | `touch` | `id`, `phase` (`started`, `moved`, `ended`, `cancelled`), `x`, `y` |
 | `back` | none (sends `BackPressed`, the Android back button or gesture; unless `ClosePolicy::back_closes_primary` is off it closes the primary window) |
 
-There is no raw gamepad event: drive gamepad-bound gameplay through `actions`. Action values are a number (x), an
+Gamepad events (`gamepad_connect`, `gamepad_button`, `gamepad_axis`, `gamepad_disconnect` and the gyro's
+`gamepad_gyro`) drive injected pads; their fields are on [Testing](testing.md#playinject_input), and the gyro is
+under [Gyro aiming](#gyro-aiming). Action values are a number (x), an
 array `[x, y]` / `[x, y, z]` or an object `{x, y, z}`. `at_frame` defaults to the current frame and is capped at
 10,000,000 frames ahead; `duration_frames` defaults to 1 and is capped at 1,000,000.
 
@@ -128,8 +130,57 @@ second time. Before v0.8.0 that step reported it again a few frames later, so on
 checks, inject the key with `play.inject_input` `events`, step frames with a frame time below the fixed step, and
 count the frames on which the action reads as just pressed: expect one per tap. No new method or error code.
 
+## Presses between fixed steps and `triggered_this_frame` (ADR-14497, v0.8.4)
+
+A `Down`/`Pressed` binding released and pressed again before the next fixed step (both on frames that run no step,
+or both in one frame's `events`) is two presses, at every display rate; `Hold`/`Tap`/`Released`/`Pulse`/`Chord`
+timers are not restarted by it, and `"repeat": true` key events are never presses. A pad trigger that crosses the
+press threshold and settles back under it within one frame's events is a press. To check a `Hold` (or any timed
+trigger) from an agent, read the `triggered_this_frame` key of `input.assists` once per stepped frame: the action is
+listed on exactly the frame its trigger fired, even when it fired on the first of two fixed steps and
+`Actions::triggered` already reads `Ongoing`.
+
+```json
+{"method": "input.assists", "params": {}}
+→ {"assists": {...}, "players": [...], "gamepads": [...], "toggled_on": [], "triggered_this_frame": ["Interact"], "live": {...}, "persisted": {...}}
+```
+
 Desktop WGI pads whose first backend event is input are announced before that input
 (gilrs 0.11.2 patch, ADR-11245 / partner request R84). The existing
 `gamepads` field of `input.haptics` includes them after stepping; no new method or error
 code is needed. The held input retains its timestamp and follows `Connected`.
 Use physical pads for backend discovery checks; action injection bypasses this path.
+
+## Gyro aiming
+
+`InputSource::GamepadGyro { space }` reads a pad's gyroscope as a 2D value in rad/s: x is the yaw rate (positive
+turning right), y the pitch rate (positive when the far edge of the pad rises). `GyroSpace::Local` takes the yaw about
+the pad's own axis; `GyroSpace::World` takes it about the accelerometer's up direction, so turning still pans the view
+when the pad is tilted toward the player, and falls back to local yaw without an accelerometer reading. Sensitivity is
+the binding's `Scale` modifier and a button-held gate is its `Chord` trigger:
+
+<!-- ignore-reason: an excerpt of a binding chain: `Vec3` and the action set come from the reader's input setup -->
+```rust,ignore
+Binding::new("Look", InputSource::GamepadGyro { space: GyroSpace::Local })
+    .with_modifier(Modifier::Scale(Vec3::new(1.0, 1.0, 0.0)))
+    .with_trigger(Trigger::Chord("Aim".into()))
+```
+
+The value is a rate, so a camera turns by `value * delta_seconds` each frame: one second at 1 rad/s with a scale of
+0.75 turns 0.75 rad. A pad without a gyroscope reads zero (`Pad::gyro` is `None`), and so does a reading that is not
+finite or faster than `regia_input::MAX_GYRO_RATE` (100 rad/s). Samples received in one frame are averaged; the last
+reading holds until the next one and clears when the pad disconnects.
+
+Sources: `play.inject_input` `gamepad_gyro` events (any app), and with Steam Input on, the first controller's motion
+sensor (Steam `GetMotionData`, reported for `regia_steam::STEAM_INPUT_PAD_DEVICE`). The other pad backends (desktop
+gilrs, Android, iOS GameController and the browser Gamepad API) do not report a gyroscope yet. Inject one sample per frame while the pad turns, then a still one:
+
+```json
+play.inject_input {"events": [{"type": "gamepad_gyro", "pad": 0, "yaw": 1.0, "up": [0.0, 0.0, 1.0]}]}
+```
+
+Read the pad's last reading from `Gamepads::pad(device).gyro` and the action from `Actions::axis2d`. A `Chord` gates
+the action's phase, not its value: aim only while `Actions::pressed("Look")` is true. A rate out of
+range, a non-number, or an `up` that is not three finite numbers (or is all zero) is `F0002` and the batch writes
+nothing; `play_inject_no_gamepads` in an app without `regia_input::InputPlugin`. Rebinding labels the source `Gyro`
+or `Gyro (World)`, and saved overrides that hold one are `format_version: 3` (older files load unchanged).

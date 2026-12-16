@@ -149,6 +149,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         p("textures", "array", false, "textures: the whole texture list."),
                         p("switches", "array", false, "switches: the whole switch list."),
                         p("shading", "object", false, "shading: the whole shading block."),
+                        p(
+                            "shared_param_sets",
+                            "object",
+                            false,
+                            "shared_sets: alias -> .matparams.ron path map.",
+                        ),
                     ]
                 },
                 "{ op, revision, ok, errors, name?, readers? }",
@@ -229,6 +235,18 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             false,
                             "Draw this node's value instead of the material (the node menu's Preview this node).",
                         ),
+                        p(
+                            "solo",
+                            "number",
+                            false,
+                            "Preview only this 0-based material layer stack entry (cannot be combined with mask or node).",
+                        ),
+                        p(
+                            "mask",
+                            "number",
+                            false,
+                            "Preview this 0-based material layer stack entry's clamped blend alpha as unlit grayscale (cannot be combined with solo or node).",
+                        ),
                     ]
                 },
                 "{ width, height, png, mean_rgb, center_rgb, coverage, profile }",
@@ -258,8 +276,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     out.extend(function_methods());
     out.extend(super::agent_s2::methods());
     out.extend(super::agent_w12::methods());
+    out.extend(super::instance_chain::methods());
     out.extend(super::agent_tidy::methods());
+    out.extend(super::agent_library::methods());
+    out.extend(super::agent_layers::methods());
     out.extend(super::code_editor::methods());
+    out.extend(super::agent_shared_values::methods());
     out
 }
 
@@ -605,11 +627,14 @@ fn matgraph_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }
     let nodes = editor.doc.graph.nodes.len();
     let ok = editor.diagnostics().ok;
+    let out_path = editor.path.as_ref().map(|p| p.display().to_string());
+    let revision = editor.revision;
+    super::prune_closed(world);
     Ok(json!({
-        "path": editor.path.as_ref().map(|p| p.display().to_string()),
+        "path": out_path,
         "nodes": nodes,
         "ok": ok,
-        "revision": editor.revision,
+        "revision": revision,
         "discarded_unsaved": unsaved,
     }))
 }
@@ -729,7 +754,9 @@ fn matgraph_state(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         "params": doc.graph.params,
         "textures": doc.graph.textures,
         "switches": doc.graph.switches,
+        "shared_param_sets": doc.graph.shared_param_sets,
         "functions": doc.graph.functions.keys().collect::<Vec<_>>(),
+        "layers": doc.graph.layers,
         "shading": doc.graph.shading,
         "next_undo": undo,
         "kind": super::doc_kind(doc),
@@ -866,6 +893,13 @@ fn matgraph_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 Ok(())
             })
         }
+        "shared_sets" => {
+            let sets: BTreeMap<String, String> = parse_block(params, "shared_param_sets")?;
+            edit(world, "shared parameter sets", None, move |d| {
+                d.graph.shared_param_sets = sets;
+                Ok(())
+            })
+        }
         other => {
             return Err(RpcError::invalid_params(format!(
                 "unknown op `{other}` (add, set, remove, rename, connect, disconnect, output, move, params, textures, switches, shading)"
@@ -940,6 +974,18 @@ fn matgraph_compile(world: &mut World, params: &Value) -> Result<Value, RpcError
                 .iter()
                 .map(|t| json!({ "name": t.name, "slot": t.slot, "color_space": format!("{:?}", t.color_space) }))
                 .collect();
+            let shared_sets: Vec<Value> = c
+                .shared_param_sets
+                .iter()
+                .map(|s| {
+                    json!({
+                        "slot": s.slot,
+                        "alias": s.alias,
+                        "path": s.path,
+                        "entries": s.entries,
+                    })
+                })
+                .collect();
             let mut out = json!({
                 "ok": true,
                 "key": format!("{:016x}", c.key),
@@ -947,6 +993,7 @@ fn matgraph_compile(world: &mut World, params: &Value) -> Result<Value, RpcError
                 "switches": c.switches,
                 "params": params,
                 "textures": textures,
+                "shared_param_sets": shared_sets,
                 "uses_time": c.uses_time,
                 "uses_uv1": c.uses_uv1,
                 "vertex_offset": c.vertex_wgsl.is_some(),
@@ -992,15 +1039,64 @@ fn matgraph_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
     };
     let (w, h) = (size("width"), size("height"));
     let (geometry, view) = super::agent_s2::preview_shape_params(world, params)?;
+    let parse_layer_idx = |name: &str| -> Result<Option<usize>, RpcError> {
+        let Some(raw) = params.get(name) else {
+            return Ok(None);
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let Some(n) = raw.as_u64() else {
+            return Err(code_error(
+                "matgraph_layer_preview_invalid",
+                format!("`{name}` must be a non-negative integer layer index"),
+                "pass a 0-based layer index from editor.matgraph_stack_get",
+            ));
+        };
+        usize::try_from(n).map(Some).map_err(|_| {
+            code_error(
+                "matgraph_layer_preview_invalid",
+                format!("`{name}` index is out of range"),
+                "pass a 0-based layer index from editor.matgraph_stack_get",
+            )
+        })
+    };
+    let solo = parse_layer_idx("solo")?;
+    let mask = parse_layer_idx("mask")?;
+    let node_name = str_param(params, "node");
+    if solo.is_some() && mask.is_some() {
+        return Err(code_error(
+            "matgraph_layer_preview_invalid",
+            "`solo` and `mask` cannot both be set in one preview request".into(),
+            "pass either `solo` or `mask`",
+        ));
+    }
+    if (solo.is_some() || mask.is_some()) && node_name.is_some() {
+        return Err(code_error(
+            "matgraph_layer_preview_invalid",
+            "`solo`/`mask` cannot be combined with `node`".into(),
+            "omit `node` when previewing a layer entry or mask",
+        ));
+    }
+    let layer_mode = match (solo, mask) {
+        (Some(idx), None) => regia_matgraph::LayerPreviewMode::Solo(idx),
+        (None, Some(idx)) => regia_matgraph::LayerPreviewMode::Mask(idx),
+        _ => regia_matgraph::LayerPreviewMode::Full,
+    };
     // A function tab previews its calling graph with the tab's definition (ADR-7730).
     let (source, root) = {
         let editor = open_editor(world)?;
-        (editor.preview_source(), editor.root.clone())
+        (editor.preview_source_for_layer(layer_mode), editor.root.clone())
     };
     let super::PreviewSource { graph, dir } = source.map_err(|e| {
+        let code = if !matches!(layer_mode, regia_matgraph::LayerPreviewMode::Full) {
+            "matgraph_layer_preview_invalid"
+        } else {
+            "matgraph_preview_failed"
+        };
         RpcError::new(
             INVALID_PARAMS,
-            "matgraph_preview_failed",
+            code,
             format!("the preview cannot draw this document: {e}"),
             "fix the errors editor.matgraph_state lists",
         )
@@ -1017,7 +1113,7 @@ fn matgraph_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
             })
         })
         .transpose()?;
-    let graph = match str_param(params, "node") {
+    let graph = match node_name {
         Some(node) => super::node_preview::derived_graph(&graph, node).map_err(|e| {
             RpcError::new(
                 INVALID_PARAMS,
@@ -1477,7 +1573,7 @@ pub(super) fn param_value(
 
 /// `editor.matgraph_instance_set`.
 fn matgraph_instance_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let declared = {
+    let (validation_parent, declared) = {
         let editor = open_editor(world)?;
         if editor.doc.instance_meta().is_none() {
             return Err(code_error(
@@ -1486,9 +1582,27 @@ fn matgraph_instance_set(world: &mut World, params: &Value) -> Result<Value, Rpc
                 "open one with editor.matgraph_instance_open",
             ));
         }
-        str_param(params, "param")
-            .and_then(|n| editor.doc.graph.params.iter().find(|p| p.name == n))
-            .map(|p| p.value)
+        let parent = if editor.doc.graph.layers.is_empty() {
+            editor.doc.graph.clone()
+        } else {
+            super::model::resolved_live(
+                &editor.doc.graph,
+                editor.graph_dir().as_deref(),
+                editor.root.as_deref(),
+                &editor.live_functions(),
+            )
+            .map_err(|e| {
+                code_error(
+                    "matgraph_instance_invalid",
+                    format!("cannot compose parent layer stack: {e}"),
+                    "fix the parent graph's layer stack first",
+                )
+            })?
+        };
+        let declared = str_param(params, "param")
+            .and_then(|n| parent.params.iter().find(|p| p.name == n))
+            .map(|p| p.value);
+        (parent, declared)
     };
     let clear = params.get("clear").and_then(Value::as_bool).unwrap_or(false);
     let value = params.get("value");
@@ -1506,7 +1620,7 @@ fn matgraph_instance_set(world: &mut World, params: &Value) -> Result<Value, Rpc
             };
             let name = name.to_string();
             edit(world, "instance parameter", None, move |d| {
-                d.set_param_override(&name, v)
+                d.set_param_override_against(&validation_parent, &name, v)
             })
         }
         (None, Some(name), None) => {
@@ -1522,7 +1636,7 @@ fn matgraph_instance_set(world: &mut World, params: &Value) -> Result<Value, Rpc
             };
             let name = name.to_string();
             edit(world, "instance texture", None, move |d| {
-                d.set_texture_override(&name, v.as_deref())
+                d.set_texture_override_against(&validation_parent, &name, v.as_deref())
             })
         }
         (None, None, Some(name)) => {
@@ -1537,7 +1651,7 @@ fn matgraph_instance_set(world: &mut World, params: &Value) -> Result<Value, Rpc
             };
             let name = name.to_string();
             edit(world, "instance switch", None, move |d| {
-                d.set_switch_override(&name, v)
+                d.set_switch_override_against(&validation_parent, &name, v)
             })
         }
         _ => {
@@ -1571,12 +1685,15 @@ fn matgraph_tabs(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             .select_tab(usize::try_from(index).unwrap_or(usize::MAX))
             .map_err(RpcError::invalid_params)?;
     }
-    if params.get("close").and_then(Value::as_bool).unwrap_or(false) {
+    let closed = if params.get("close").and_then(Value::as_bool).unwrap_or(false) {
         if !editor.is_open() {
             return Err(no_graph());
         }
         editor.close_tab();
-    }
+        true
+    } else {
+        false
+    };
     let tabs = editor.tabs();
     let list: Vec<Value> = tabs
         .iter()
@@ -1590,7 +1707,11 @@ fn matgraph_tabs(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             })
         })
         .collect();
-    Ok(json!({ "tabs": list, "active": tabs.iter().position(|t| t.active) }))
+    let active = tabs.iter().position(|t| t.active);
+    if closed {
+        super::prune_closed(world);
+    }
+    Ok(json!({ "tabs": list, "active": active }))
 }
 
 #[cfg(test)]
@@ -1616,7 +1737,19 @@ mod tests {
         let names: Vec<&str> = methods().iter().map(|(s, _)| s.name).collect();
         let unique: std::collections::BTreeSet<_> = names.iter().collect();
         assert_eq!(unique.len(), names.len());
-        assert!(names.iter().all(|n| n.starts_with("editor.matgraph_")));
+        // The shared material values methods register here but keep their own namespace.
+        let shared: std::collections::BTreeSet<&str> = super::super::agent_shared_values::methods()
+            .iter()
+            .map(|(s, _)| s.name)
+            .collect();
+        assert!(!shared.is_empty());
+        for name in &names {
+            if shared.contains(name) {
+                assert!(name.starts_with("editor.shared_value"), "{name}");
+            } else {
+                assert!(name.starts_with("editor.matgraph_"), "{name}");
+            }
+        }
     }
 
     #[test]
@@ -2725,6 +2858,55 @@ mod tests {
                 "a function preview needs only a GPU: {err:?}"
             ),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `editor.matgraph_open` and `editor.matgraph_tabs { close: true }` immediately prune the
+    /// closed session's entries from the shared undo stack while keeping open tabs' entries.
+    #[test]
+    fn matgraph_open_and_tab_close_prune_closed_session_steps() {
+        let (dir, mut world) = project("matgraph-agent-prune");
+        call(&mut world, "editor.matgraph_open", json!({ "create": true })).expect("open 1");
+        call(
+            &mut world,
+            "editor.matgraph_edit",
+            json!({ "op": "add", "name": "n1", "kind": "Time" }),
+        )
+        .expect("add n1");
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 1);
+        // Replacing the graph immediately prunes the previous session's steps.
+        call(&mut world, "editor.matgraph_open", json!({ "create": true })).expect("open 2");
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            0,
+            "replaced graph's steps are pruned"
+        );
+        // Open a function tab, edit both, then close the function tab: only its steps leave.
+        call(
+            &mut world,
+            "editor.matgraph_edit",
+            json!({ "op": "add", "name": "g1", "kind": "Time" }),
+        )
+        .expect("add g1");
+        call(
+            &mut world,
+            "editor.matgraph_function_open",
+            json!({ "path": "assets/f.matfunc.ron", "create": true }),
+        )
+        .expect("open func");
+        call(
+            &mut world,
+            "editor.matgraph_edit",
+            json!({ "op": "add", "name": "f1", "kind": "Time" }),
+        )
+        .expect("add f1");
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 2);
+        call(&mut world, "editor.matgraph_tabs", json!({ "close": true })).expect("close func");
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            1,
+            "closed function tab's step leaves while the graph tab's step stays"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

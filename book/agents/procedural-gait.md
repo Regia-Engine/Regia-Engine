@@ -62,8 +62,7 @@ stepper. It validates reflected state before using it.
 
 This is presentation code using Regia's deterministic math and plain f32 arrays, with
 no allocations per step. It does not claim bit identity with a simulation's math pin.
-The source scenarios are adapted from the owner-approved DO27 snapshot `d6ed37677`
-(regia-absorb-1); dimensions and speeds in the tests are synthetic. Before adopting it
+The tests use synthetic dimensions and speeds. Before adopting it
 inside lockstep, use the approved simulation math and verify the complete simulation's
 checksums. Existing simulation code stays until the host's compatibility checks pass.
 

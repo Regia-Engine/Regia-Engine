@@ -1,6 +1,6 @@
 # Spec 61: Starter content, the sample game and the project templates
 
-Status: proposed (ADR-1579); the sample game (§ 3, the `sample` template and the `samplegame.*` methods) is dropped, not planned (owner 2026-11-12, ADR-8588: DO27 is the proof game); the starter content pack, the template matrix and the learn flow stay. Target rung: v1.0 ("sellable product"; the master plan places starter content and a sample game
+Status: proposed (ADR-1579); the sample game (§ 3, the `sample` template and the `samplegame.*` methods) is dropped, not planned (owner 2026-11-12, ADR-8588: a partner game is the proof game); the starter content pack, the template matrix and the learn flow stay. Target rung: v1.0 ("sellable product"; the master plan places starter content and a sample game
 as "still to place", and the v1.0 checklist asks for developer-ready templates and an outside-proven shipping path).
 Reviewed: integ/specs (ADR-1585), 2026-10-28.
 Built baseline: `regia_templates::template_files` (compiled-in text templates `blank`, `first_person`, `third_person`, `quick`, ADR-1485), `regia_cli::new_project::{NewProjectRequest { name, template, parent }, create, CreatedProject, NewProjectError}`, `samples/arena`, `samples/third_person`; on `integ/ext2`: `regia_ai::abilities::Abilities` (ADR-1563 a), `regia_ui::subtitles::SubtitleQueue` and loc tools (ADR-1570), `regia_ai::state_tree` (ADR-1565). Built since (audit 2026-11-10, ADR-5643): the `templates` CI job (`cargo xtask templates-check`, ADR-2046); `top_down` and the `first_person` polish with agent smokes (ADR-2738); the networked template `net_game` (ADR-2039), which fills the `multiplayer` row; the `empty` id as an alias of `blank`, and one project-name rule and one project writer shared by `regia new` and the editor (`regia_templates::project_crate_name`, `write_project_dir`: an empty target folder is used, a failed generation leaves nothing; ADR-5643). Not built: `template.ron` descriptors, the `2d`, `ui_only` and `sample` templates, the starter pack and `regia_templates::starter`, `ember_vale`, the `NewProjectRequest`/`NewProjectError` extensions of § 6, `project.*`/`content.starter_*`/`starter.verify`/`learn.*`/`samplegame.*` agent methods and their guide pages, the learn panel.
@@ -26,7 +26,7 @@ legally ship, and a complete example showing how the engine's systems fit togeth
 5. The agent surface for all of the above.
 
 It is not: an asset store or marketplace; a second game (the owner defers a second game until everything else is complete);
-a content-creation tool (generators already exist, `specs/12`); a place for DO27 content (no DO27 asset enters starter
+a content-creation tool (generators already exist, `specs/12`); a place for partner content (no partner asset enters starter
 content, ever).
 
 Baseline (exists): `regia_templates` compiles template file lists in with `include_str!` (ADR-1485); `regia new` and the editor's
@@ -94,7 +94,7 @@ starter content still works.
 
 ## 3. The sample game: "Ember Vale"
 
-> **Dropped (owner 2026-11-12, ADR-8588).** The sample game is not planned: DO27 is the proof game, and its needs come
+> **Dropped (owner 2026-11-12, ADR-8588).** The sample game is not planned: a partner game is the proof game, and its needs come
 > first. This section, the `sample` template row, the `samplegame.*` agent methods and the sample-game tests elsewhere in
 > this spec are kept as history and are not built; ADR-1525's "complete" no longer counts them. Building a sample game
 > later needs a new project decision and a new ADR. The starter content pack (§ 4) and the other templates are unaffected.

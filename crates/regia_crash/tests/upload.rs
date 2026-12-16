@@ -330,7 +330,7 @@ fn match_log_uploads_with_its_name() {
     assert_eq!(got[0].body, b"match log body");
 }
 
-#[cfg(not(feature = "tls"))]
+#[cfg(any(not(feature = "tls"), target_arch = "wasm32"))]
 #[test]
 fn https_endpoints_are_refused_without_a_tls_backend() {
     let _serial = SERIAL.lock().expect("test mutex poisoned");

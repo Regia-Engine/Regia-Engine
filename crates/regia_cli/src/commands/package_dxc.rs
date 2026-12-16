@@ -2,7 +2,7 @@
 //! The DirectX Shader Compiler pair (`dxcompiler.dll` + `dxil.dll`) every Windows package ships
 //! beside its executable by default (ADR-10121). wgpu's DX12 backend loads `dxcompiler.dll` from
 //! the executable's folder and compiles with DXC (Shader Model 6); without it, it falls back to FXC
-//! (Shader Model 5.1), which overflows its stack on the forward shaders (ADR-1583).
+//! (Shader Model 5.1), which compiles the shipped shaders much more slowly cold than DXC (ADR-14544).
 //!
 //! The pair comes from `REGIA_DXC_DIR` (an unzipped DXC release: the folder itself or its
 //! `bin/x64`), then the Windows SDK's `Redist/D3D/x64` folder (Windows hosts). The files are copied
@@ -220,7 +220,8 @@ impl Resolution {
     fn skip(reason: String) -> Self {
         let warning = format!(
             "dxc_pair_missing: the Windows package ships without dxcompiler.dll and dxil.dll ({reason}): \
-             Direct3D 12 falls back to FXC, which cannot compile every engine shader (ADR-1583). Fix: {MISSING_FIX}"
+             Direct3D 12 falls back to FXC (Shader Model 5.1), which has much slower cold shader \
+             compilation than DXC (ADR-14544). Fix: {MISSING_FIX}"
         );
         Self::Skip {
             reason,
@@ -558,6 +559,11 @@ mod tests {
             // The exact fix: where to get the release and which variable to set.
             assert!(warning.contains(RELEASES_URL), "{warning}");
             assert!(warning.contains("set REGIA_DXC_DIR"), "{warning}");
+            assert!(
+                !warning.contains("cannot compile every engine shader"),
+                "stale FXC failure claim: {warning}"
+            );
+            assert!(warning.contains("ADR-14544"), "{warning}");
             let manifest = resolution.apply(&staging).expect("apply");
             assert_eq!(manifest["compiler"], "fxc");
             assert_eq!(manifest["source"], Value::Null);

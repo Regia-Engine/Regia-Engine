@@ -18,14 +18,9 @@ use regia_phys_core::world::{World, WorldDef};
 const DT: f32 = 1.0 / 60.0;
 const RAGDOLL_COUNT: usize = 30;
 
-/// State hash of the 30-ragdoll pile after 60 steps of `JointProfile::JOINT_HEAVY`.
-///
-/// ADR-15064. The previous word `0x754a1558b8a5c156` is the scene from before the
-/// continuous pass, with world inverse inertia still `R * (I * R^T)`, under the
-/// pre-snapshot hash fold. The current solver runs the continuous pass and rotates
-/// inertia as `(R * I) * R^T` (ADR-14732). This pin is that state hash, not the
-/// ignored wall-clock bench.
-const PILE_GOLDEN_60: u64 = 0x7b3f_31bd_78ba_3222;
+/// State hash of the 30-ragdoll pile after 60 steps of `JointProfile::JOINT_HEAVY`,
+/// including contacts carrying joint forces (ADR-15554).
+const PILE_GOLDEN_60: u64 = 0xd24c_280e_4a69_fa42;
 
 fn build_pile_scene(mode: Mode, profile: JointProfile) -> (World, Vec<Ragdoll>) {
     let mut world = World::new(WorldDef {

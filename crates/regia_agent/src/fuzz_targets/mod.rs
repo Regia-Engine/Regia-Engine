@@ -94,6 +94,10 @@ mod net_hub_policy;
 mod net_hub_security;
 // The project's foliage dynamics settings: `config/foliage.ron` v1 (spec 141 § 11.2, ADR-10994).
 mod foliage_config;
+// The pipeline manifest: `.rpman` v1 (ADR-14654).
+mod pipeline_manifest;
+// Feel recordings and tolerance specs: `.feelrec` and `.feeltol.ron` v1 (ADR-14443).
+mod feel;
 // The convex collision model codec: `RGCOLM01` v1 (`regia_phys_core::geom`, ADR-14206).
 mod collision_model;
 // The solver-world snapshot codec: `phyworld` v4 (`regia_phys_core::world_snapshot`, ADR-14304).
@@ -103,6 +107,8 @@ mod fracture_pieces;
 // The versioned state container: `RGSC` v1 (`regia_phys_core::container`, ADR-14330).
 mod ragdoll_v2;
 mod state_container;
+// Physics capture files: `.physrec` v1 (ADR-15324).
+mod physrec;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -221,11 +227,14 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(net_hub_policy::targets());
         all.extend(net_hub_security::targets());
         all.extend(foliage_config::targets());
+        all.extend(pipeline_manifest::targets());
+        all.extend(feel::targets());
         all.extend(collision_model::targets());
         all.extend(world_snapshot::targets());
         all.extend(fracture_pieces::targets());
         all.extend(state_container::targets());
         all.extend(ragdoll_v2::targets());
+        all.extend(physrec::targets());
         all
     })
 }

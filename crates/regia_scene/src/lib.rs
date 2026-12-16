@@ -89,6 +89,8 @@ pub mod wind_field;
 pub mod entity_data;
 // The Outliner's empty folders saved with a level (scene format v16, ADR-12507).
 pub mod level_folders;
+// Placed effect-input overrides saved with a level (scene format v16, ADR-15125).
+pub mod effect_inputs;
 
 // Root paths for the transform types: several crates (framework, samples, editor) use
 // `regia_scene::Transform` directly and predate the module split.
@@ -116,7 +118,7 @@ pub mod prelude {
     pub use crate::prefab::{
         PendingPrefab, PrefabCommands, PrefabInstance, PrefabLibrary, PrefabLink, PrefabWorldExt,
     };
-    pub use crate::propagate::propagate_transforms;
+    pub use crate::propagate::{PropagationMode, propagate_transforms};
     pub use crate::spawn::{SpawnOptions, snapshot_scene, spawn_scene};
     pub use crate::transform::{GlobalTransform, PreviousGlobalTransform, Transform};
 }
@@ -193,7 +195,17 @@ impl Plugin for ScenePlugin {
             .register_type::<weather::SceneWindMode>()
             .register_type::<weather::SurfaceWeather>()
             .register_type::<weather::SurfaceWeatherMode>()
-            .register_type::<weather::WeatherAir>();
+            .register_type::<weather::WeatherAir>()
+            .register_type::<effect_inputs::EffectInputOverrides>()
+            .register_type::<effect_inputs::SavedEffectInput>()
+            .register_type::<effect_inputs::SavedEffectInputKind>()
+            .register_type::<effect_inputs::SavedEffectKey>()
+            .register_type::<effect_inputs::PlacedEffectCopy>()
+            .register_type::<effect_inputs::LevelEffectInputs>()
+            .register_type::<Vec<effect_inputs::SavedEffectKey>>()
+            .register_type::<Vec<effect_inputs::SavedEffectInput>>()
+            .register_type::<Vec<effect_inputs::PlacedEffectCopy>>()
+            .register_type::<[f32; 4]>();
         kind::add_to_app(app);
         entity_data::register(app);
 

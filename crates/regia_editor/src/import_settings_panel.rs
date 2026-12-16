@@ -876,6 +876,105 @@ impl ImportSettingsPanel {
         self.error = None;
     }
 
+    /// The edited settings of `rel` that are not written to its `.meta` yet: `Some` while the
+    /// window is open over `rel` (project-relative, an optional `assets/` prefix) and its form
+    /// differs from the saved state. The Content Browser marks the source's re-import action
+    /// pending while this is `Some`, and Re-import with options starts from these settings.
+    #[must_use]
+    pub fn pending_form(&self, rel: &str) -> Option<&SettingsObject> {
+        if !self.open {
+            return None;
+        }
+        if self
+            .path
+            .as_deref()
+            .is_some_and(|path| same_source_path(path, rel))
+        {
+            return (self.form != self.saved).then_some(&self.form);
+        }
+        self.others
+            .iter()
+            .find(|o| same_source_path(&o.path, rel))
+            .filter(|o| o.form != o.saved)
+            .map(|o| &o.form)
+    }
+
+    /// Every source whose edits are not written yet ([`Self::pending_form`]), the primary first.
+    #[must_use]
+    pub fn pending_sources(&self) -> Vec<&str> {
+        self.sources()
+            .into_iter()
+            .filter(|path| self.pending_form(path).is_some())
+            .collect()
+    }
+
+    /// Re-reads `rel`'s settings from its `.meta` after a re-import wrote it: its saved state and
+    /// form both become the file's, so the pending marker clears. A source the panel does not
+    /// edit is left alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_path`] when the `.meta` cannot be read.
+    pub fn reload_source(&mut self, root: &Path, rel: &str) -> Result<(), RpcError> {
+        let primary = self
+            .path
+            .as_deref()
+            .is_some_and(|path| same_source_path(path, rel));
+        if !primary && !self.others.iter().any(|o| same_source_path(&o.path, rel)) {
+            return Ok(());
+        }
+        let (_, _, saved, problem) = read_source(root, rel)?;
+        if primary {
+            self.form = saved.clone();
+            self.saved = saved;
+            self.problem = problem;
+            self.buffers.clear();
+            self.invalid.clear();
+        } else if let Some(other) = self.others.iter_mut().find(|o| same_source_path(&o.path, rel)) {
+            other.form = saved.clone();
+            other.saved = saved;
+        }
+        Ok(())
+    }
+
+    /// Re-reads `rel`'s saved `.meta` after a re-import wrote it, updating the panel's editable
+    /// form only when it still matches the saved state or `started_from` (the form the re-import
+    /// started from) and has no invalid field buffers. Concurrent or uncaptured edits survive.
+    pub(crate) fn reload_after_reimport(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        started_from: &SettingsObject,
+    ) -> Result<(), RpcError> {
+        let primary = self
+            .path
+            .as_deref()
+            .is_some_and(|path| same_source_path(path, rel));
+        if !primary && !self.others.iter().any(|o| same_source_path(&o.path, rel)) {
+            return Ok(());
+        }
+        let (_, _, saved, problem) = read_source(root, rel)?;
+        if primary {
+            let follow = self.invalid.is_empty()
+                && (self.form == self.saved || self.form == saved || self.form == *started_from);
+            if follow {
+                self.form = saved.clone();
+                self.buffers.clear();
+                self.invalid.clear();
+            }
+            self.saved = saved;
+            self.problem = problem;
+        } else if let Some(other) = self.others.iter_mut().find(|o| same_source_path(&o.path, rel)) {
+            let follow = self.invalid.is_empty()
+                && (other.form == other.saved || other.form == saved || other.form == *started_from);
+            if follow {
+                other.form = saved.clone();
+            }
+            other.saved = saved;
+        }
+        Ok(())
+    }
+
     /// Whether Apply may write the form: it differs from the `.meta` and no text field holds a
     /// refused value (`invalid`).
     #[must_use]
@@ -1017,6 +1116,7 @@ impl ImportSettingsPanel {
             "sources": self.sources(),
             "importer": self.kind.map(ImporterKind::name),
             "dirty": self.dirty(),
+            "pending_reimport": self.pending_sources(),
             "settings": (!self.form.fields.is_empty()).then(|| self.form.to_ron()),
             "saved": (!self.saved.fields.is_empty()).then(|| self.saved.to_ron()),
             "fields": fields,
@@ -1108,6 +1208,9 @@ pub enum ApplyOrigin {
     Panel,
     /// `editor.set_import_settings`.
     Method,
+    /// The import dialog's re-import: a panel open over a written source re-reads it from the new
+    /// `.meta` ([`ImportSettingsPanel::reload_source`]), so its pending marker clears.
+    Reimport,
 }
 
 /// How an import-settings worker ended.
@@ -1492,6 +1595,13 @@ fn finish_write(
     match end {
         ApplyEnd::Applied(out) => {
             crate::content_index::invalidate(world);
+            if job.origin == ApplyOrigin::Reimport {
+                let written: Vec<(String, SettingsObject)> =
+                    std::iter::once((job.path.clone(), job.form.clone()))
+                        .chain(job.others.iter().cloned())
+                        .collect();
+                reload_reimported(world, &written);
+            }
             if panel_owned {
                 with_panel(world, |panel| {
                     panel.saved = job.form.clone();
@@ -1970,6 +2080,28 @@ fn project_root(world: &World) -> Result<PathBuf, RpcError> {
         })
 }
 
+/// Whether two project-relative source paths name the same asset, with or without `assets/`.
+fn same_source_path(a: &str, b: &str) -> bool {
+    a.strip_prefix("assets/").unwrap_or(a) == b.strip_prefix("assets/").unwrap_or(b)
+}
+
+/// Re-reads each re-imported source the open panel edits from its new `.meta` without overwriting
+/// edits made after the re-import started; a `.meta` that cannot be read leaves that source as it
+/// was.
+pub(crate) fn reload_reimported(world: &mut World, written: &[(String, SettingsObject)]) {
+    let Some(mut panel) = world.get_resource_mut::<ImportSettingsPanel>() else {
+        return;
+    };
+    let Some(root) = panel.root.clone() else {
+        return;
+    };
+    for (path, started_from) in written {
+        if let Err(error) = panel.reload_after_reimport(&root, path, started_from) {
+            tracing::warn!(target: "regia_editor", "import settings of {path} not re-read after the re-import: {}", error.message);
+        }
+    }
+}
+
 fn with_panel<T>(world: &mut World, f: impl FnOnce(&mut ImportSettingsPanel) -> T) -> T {
     let mut panel = world.get_resource_or_insert_with(ImportSettingsPanel::default);
     f(&mut panel)
@@ -2130,7 +2262,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Several sources of one importer to edit together (after path, if both are given): edits and resets go to every source, a field whose values differ reads `mixed: true` with a null value, and Apply writes each changed .meta and cooks once. Sources of different importers are refused (import_settings_mixed_importers).",
                     },
                 ],
-                result: "{ open, path, importer, dirty, settings, saved, fields: [{key, label, kind, set, value, default, choices?}], other_fields, problem, error, invalid, can_apply, recooks, last_apply, applying }",
+                result: "{ open, path, importer, dirty, pending_reimport, settings, saved, fields: [{key, label, kind, set, value, default, choices?}], other_fields, problem, error, invalid, can_apply, recooks, last_apply, applying }",
                 mutating: true,
                 permission: Permission::Assets,
             },

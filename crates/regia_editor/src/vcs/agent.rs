@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Agent surface of revision control (ADR-7837, `book/agents/revision-control.md`):
 //! `editor.vcs_status`, `editor.vcs_stage`, `editor.vcs_unstage`, `editor.vcs_discard`,
-//! `editor.vcs_commit`, `editor.vcs_diff`, `editor.vcs_log` and `editor.vcs_branch`. The panel's
-//! controls call the same functions ([`stage`], [`commit`], ...).
+//! `editor.vcs_commit`, `editor.vcs_diff`, `editor.vcs_log`, `editor.vcs_branch`, `editor.vcs_setup`,
+//! `editor.vcs_amend` and `editor.vcs_stash`. The panel's controls call the same functions
+//! ([`stage`], [`commit`], [`set_up`], ...).
 
 use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError, UNSUPPORTED};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -30,6 +31,15 @@ pub const ERROR_CODES: &[&str] = &[
     "branch_exists",
     "dirty_tree",
     "invalid_action",
+    "already_set_up",
+    "invalid_identity",
+    "no_identity",
+    "branch_current",
+    "not_merged",
+    "merge_conflicts",
+    "no_commits",
+    "nothing_to_stash",
+    "stash_not_found",
 ];
 
 /// History rows `editor.vcs_log` answers when `limit` is absent.
@@ -42,7 +52,14 @@ const PATHS_PARAM: ParamSchema = ParamSchema {
     description: "Project-relative paths (`/`-separated), as editor.vcs_status lists them.",
 };
 
-/// The eight methods.
+const CONFIRM_PARAM: ParamSchema = ParamSchema {
+    name: "confirm",
+    kind: "boolean",
+    required: false,
+    description: "Must be true for the actions that change history or drop changes (the panel's confirmation).",
+};
+
+/// The eleven methods.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
     vec![
@@ -193,19 +210,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.vcs_branch",
                 tool: "vcs_branch",
-                description: "Branches: list, switch (refused with dirty_tree while tracked files have changes) or create (at HEAD; switches to it unless switch is false).",
+                description: "Branches: list, switch (refused with dirty_tree while tracked files have changes), create (at HEAD; switches to it unless switch is false), delete (another branch; refused with not_merged when its commits are not in the current branch, unless force) or merge (another branch into the current one; a merge that stops on conflicts is undone and answers merge_conflicts). delete and merge need confirm: true.",
                 params: &[
                     ParamSchema {
                         name: "action",
                         kind: "string",
                         required: true,
-                        description: "list | switch | create.",
+                        description: "list | switch | create | delete | merge.",
                     },
                     ParamSchema {
                         name: "name",
                         kind: "string",
                         required: false,
-                        description: "The branch (switch, create).",
+                        description: "The branch (switch, create, delete, merge).",
                     },
                     ParamSchema {
                         name: "switch",
@@ -213,12 +230,113 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "create: switch to the new branch (default true).",
                     },
+                    CONFIRM_PARAM,
+                    ParamSchema {
+                        name: "force",
+                        kind: "boolean",
+                        required: false,
+                        description: "delete: delete even when its commits are not in the current branch (they are lost).",
+                    },
                 ],
-                result: "{ current, branches: [string] }",
+                result: "{ current, branches: [string], merge? }",
                 mutating: true,
                 permission: Permission::Assets,
             },
             branch_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.vcs_setup",
+                tool: "vcs_setup",
+                description: "Sets up revision control for a project that is not in a git work tree: initializes a repository in the project directory, adds the missing ignore rules (build output, per-user editor state) to .gitignore and the git LFS lockable lines for the binary formats to .gitattributes, enables git LFS when it is installed, and commits everything not ignored. author_name and author_email, when given, go into the new repository's configuration first (needed when git has no identity).",
+                params: &[
+                    ParamSchema {
+                        name: "author_name",
+                        kind: "string",
+                        required: false,
+                        description: "user.name for the new repository (with author_email).",
+                    },
+                    ParamSchema {
+                        name: "author_email",
+                        kind: "string",
+                        required: false,
+                        description: "user.email for the new repository (with author_name).",
+                    },
+                ],
+                result: "{ root, ignore_added: [string], attributes_added: [string], lfs, commit, committed }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            setup_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.vcs_amend",
+                tool: "vcs_amend",
+                description: "Replaces the last commit with one holding its changes plus the staged ones, validated as editor.vcs_commit validates; message replaces its message (absent: the old message stays). Needs confirm: true.",
+                params: &[
+                    ParamSchema {
+                        name: "message",
+                        kind: "string",
+                        required: false,
+                        description: "The new commit message (default: keep the old one).",
+                    },
+                    ParamSchema {
+                        name: "paths",
+                        kind: "array",
+                        required: false,
+                        description: "Paths to stage before amending.",
+                    },
+                    ParamSchema {
+                        name: "allow_warnings",
+                        kind: "boolean",
+                        required: false,
+                        description: "Amend even when validation reports warnings.",
+                    },
+                    ParamSchema {
+                        name: "confirm",
+                        kind: "boolean",
+                        required: true,
+                        description: "Must be true: amending rewrites the last commit.",
+                    },
+                ],
+                result: "{ commit, validated: [path], warnings: [string] }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            amend_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.vcs_stash",
+                tool: "vcs_stash",
+                description: "The stash: list, push (sets the project's uncommitted changes, untracked files included, aside; the tree returns to HEAD), apply (brings an entry back; it stays listed; refused with dirty_tree while tracked files have changes) or drop (deletes an entry; needs confirm: true). The open level reloads when its file changed (asking first when it has unsaved edits).",
+                params: &[
+                    ParamSchema {
+                        name: "action",
+                        kind: "string",
+                        required: true,
+                        description: "list | push | apply | drop.",
+                    },
+                    ParamSchema {
+                        name: "message",
+                        kind: "string",
+                        required: false,
+                        description: "push: the entry's message.",
+                    },
+                    ParamSchema {
+                        name: "index",
+                        kind: "integer",
+                        required: false,
+                        description: "apply, drop: the entry (0 is the newest; editor.vcs_stash { action: \"list\" } lists them).",
+                    },
+                    CONFIRM_PARAM,
+                ],
+                result: "{ stashes: [{ index, id, message, date }], entry? }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            stash_method as Handler,
         ),
     ]
 }
@@ -230,22 +348,35 @@ pub fn rpc_error(error: &VcsError) -> RpcError {
         "no_project" => (UNSUPPORTED, "open a project first (editor.open_project)"),
         "no_revision_control" => (
             UNSUPPORTED,
-            "the project is not in a git work tree; run git init there",
+            "the project is not in a git work tree; set it up with editor.vcs_setup",
         ),
+        "already_set_up" => (UNSUPPORTED, "the project already has revision control"),
+        "no_identity" => (
+            UNSUPPORTED,
+            "pass author_name and author_email, or set git's user.name and user.email",
+        ),
+        "stash_not_found" => (
+            NOT_FOUND,
+            "editor.vcs_stash { action: \"list\" } lists the entries",
+        ),
+        "not_merged" => (
+            UNSUPPORTED,
+            "merge it first, or pass force: true to lose its commits",
+        ),
+        "merge_conflicts" => (UNSUPPORTED, "resolve the conflicts with git"),
         "git_not_found" => (UNSUPPORTED, "install git, or set the preference vcs.git_command"),
         "unknown_branch" => (
             NOT_FOUND,
             "editor.vcs_branch { action: \"list\" } lists the branches",
         ),
-        "invalid_path" | "invalid_branch" | "invalid_action" | "confirm_required" | "empty_message" => {
-            (INVALID_PARAMS, "check the parameters against the method's schema")
-        }
+        "invalid_path" | "invalid_branch" | "invalid_action" | "confirm_required" | "empty_message"
+        | "invalid_identity" => (INVALID_PARAMS, "check the parameters against the method's schema"),
         "validation_failed" => (
             UNSUPPORTED,
             "fix the errors the Problems panel lists, then commit again",
         ),
         "validation_warnings" => (UNSUPPORTED, "fix the warnings, or pass allow_warnings: true"),
-        "dirty_tree" => (UNSUPPORTED, "commit or discard the changes first"),
+        "dirty_tree" => (UNSUPPORTED, "commit, stash or discard the changes first"),
         _ => (UNSUPPORTED, "see the message"),
     };
     RpcError::new(code, error.code, error.message.clone(), hint)
@@ -423,6 +554,27 @@ pub fn check_staged(world: &mut World, staged: &[String]) -> CommitCheck {
     check
 }
 
+/// Errors block (`validation_failed`); warnings block (`validation_warnings`) unless
+/// `allow_warnings`. `what` names the operation in the message.
+fn gate_check(check: &CommitCheck, allow_warnings: bool, what: &str) -> Result<(), VcsError> {
+    if !check.errors.is_empty() {
+        return Err(VcsError::new(
+            "validation_failed",
+            format!(
+                "validation failed; the {what} was not made (details in the Problems panel): {}",
+                check.errors.join("; ")
+            ),
+        ));
+    }
+    if !check.warnings.is_empty() && !allow_warnings {
+        return Err(VcsError::new(
+            "validation_warnings",
+            format!("validation reported warnings: {}", check.warnings.join("; ")),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates the staged assets, then commits. Errors block (`validation_failed`); warnings block
 /// (`validation_warnings`) unless `allow_warnings`.
 ///
@@ -444,21 +596,7 @@ pub fn commit(
         .map(|f| f.path.clone())
         .collect();
     let check = check_staged(world, &staged);
-    if !check.errors.is_empty() {
-        return Err(VcsError::new(
-            "validation_failed",
-            format!(
-                "validation failed; the commit was not made (details in the Problems panel): {}",
-                check.errors.join("; ")
-            ),
-        ));
-    }
-    if !check.warnings.is_empty() && !allow_warnings {
-        return Err(VcsError::new(
-            "validation_warnings",
-            format!("validation reported warnings: {}", check.warnings.join("; ")),
-        ));
-    }
+    gate_check(&check, allow_warnings, "commit")?;
     let result = driver.commit(message);
     super::refresh_now(world);
     if result.is_ok() {
@@ -552,19 +690,50 @@ fn log_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-/// `editor.vcs_branch` and the panel's branch controls.
+/// After an operation that rewrote files in the work tree (switch, merge, stash): the browser
+/// rescans, the badges refresh, and the open level reloads when its file changed (asking first
+/// when it has unsaved edits, [`crate::asset_watch::on_level_changed`]).
+pub fn after_tree_change(world: &mut World) {
+    crate::content_index::invalidate(world);
+    super::refresh_now(world);
+    let level = world
+        .get_resource::<crate::level_io::OpenLevel>()
+        .and_then(|open| open.path.clone());
+    if let Some(path) = level {
+        crate::asset_watch::on_level_changed(world, &path);
+    }
+}
+
+/// `editor.vcs_branch` and the panel's branch controls. `delete` and `merge` are the caller's
+/// confirmed actions; `force` deletes a branch whose commits are not in the current one.
 ///
 /// # Errors
-/// `invalid_action`, or see [`super::RevisionControl::switch_branch`] and
-/// [`super::RevisionControl::create_branch`].
+/// `invalid_action`, or see [`super::RevisionControl::switch_branch`],
+/// [`super::RevisionControl::create_branch`], [`super::RevisionControl::delete_branch`] and
+/// [`super::RevisionControl::merge_branch`].
 pub fn branch(
     world: &mut World,
     action: &str,
     name: Option<&str>,
     switch: bool,
 ) -> Result<super::Branches, VcsError> {
+    branch_with(world, action, name, switch, false).map(|(branches, _)| branches)
+}
+
+/// [`branch`] with the `force` flag of `delete`, answering the merge outcome of `merge`.
+///
+/// # Errors
+/// See [`branch`].
+pub fn branch_with(
+    world: &mut World,
+    action: &str,
+    name: Option<&str>,
+    switch: bool,
+    force: bool,
+) -> Result<(super::Branches, Option<super::MergeOutcome>), VcsError> {
     let driver = super::driver(world)?;
     let need_name = || name.ok_or_else(|| VcsError::new("invalid_branch", "`name` is required"));
+    let mut merged = None;
     let changed = match action {
         "list" => false,
         "switch" => {
@@ -575,25 +744,271 @@ pub fn branch(
             driver.create_branch(need_name()?, switch)?;
             switch
         }
+        "delete" => {
+            driver.delete_branch(need_name()?, force)?;
+            false
+        }
+        "merge" => {
+            let outcome = driver.merge_branch(need_name()?)?;
+            let changed = !outcome.up_to_date;
+            merged = Some(outcome);
+            changed
+        }
         other => {
             return Err(VcsError::new(
                 "invalid_action",
-                format!("action {other:?}: use list, switch or create"),
+                format!("action {other:?}: use list, switch, create, delete or merge"),
             ));
         }
     };
     if changed {
-        // A switch can change every file: the browser rescans, the badges refresh.
-        crate::content_index::invalidate(world);
-        super::refresh_now(world);
+        // A switch or merge can change every file.
+        after_tree_change(world);
     }
-    driver.branches()
+    Ok((driver.branches()?, merged))
+}
+
+/// A present parameter of the wrong JSON type is refused, not read as absent.
+fn typed<'a, T>(
+    params: &'a Value,
+    key: &str,
+    expected: &str,
+    read: impl Fn(&'a Value) -> Option<T>,
+) -> Result<Option<T>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => read(value)
+            .map(Some)
+            .ok_or_else(|| RpcError::wrong_type(key, expected)),
+    }
+}
+
+fn confirmed(params: &Value, what: &str) -> Result<(), RpcError> {
+    if typed(params, "confirm", "a boolean", Value::as_bool)? == Some(true) {
+        Ok(())
+    } else {
+        Err(rpc_error(&VcsError::new(
+            "confirm_required",
+            format!("{what}: pass confirm: true"),
+        )))
+    }
 }
 
 fn branch_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let action = params.get("action").and_then(Value::as_str).unwrap_or("list");
-    let name = params.get("name").and_then(Value::as_str);
-    let switch = params.get("switch").and_then(Value::as_bool).unwrap_or(true);
-    let branches = branch(world, action, name, switch).map_err(|e| rpc_error(&e))?;
-    Ok(json!({ "current": branches.current, "branches": branches.list }))
+    let action = typed(params, "action", "a string", Value::as_str)?.unwrap_or("list");
+    let name = typed(params, "name", "a string", Value::as_str)?;
+    let switch = typed(params, "switch", "a boolean", Value::as_bool)?.unwrap_or(true);
+    let force = typed(params, "force", "a boolean", Value::as_bool)?.unwrap_or(false);
+    match action {
+        "delete" => confirmed(params, "deleting a branch cannot be undone from the editor")?,
+        "merge" => confirmed(params, "merging changes the current branch")?,
+        _ => {}
+    }
+    let (branches, merged) = branch_with(world, action, name, switch, force).map_err(|e| rpc_error(&e))?;
+    let mut answer = json!({ "current": branches.current, "branches": branches.list });
+    if let Some(outcome) = merged {
+        answer["merge"] = json!({
+            "head": outcome.head,
+            "up_to_date": outcome.up_to_date,
+            "fast_forward": outcome.fast_forward,
+        });
+    }
+    Ok(answer)
+}
+
+/// Sets up revision control for the open project ([`super::setup::set_up`]), then refreshes the
+/// badges and the lock support.
+///
+/// # Errors
+/// `no_project`, or see [`super::setup::set_up`].
+pub fn set_up(
+    world: &mut World,
+    identity: Option<&super::setup::Identity>,
+) -> Result<super::setup::SetupReport, VcsError> {
+    let root = super::project_root(world).ok_or_else(|| VcsError::new("no_project", "no project is open"))?;
+    let result = super::setup::set_up(&root, &super::git_program(world), identity);
+    crate::content_index::invalidate(world);
+    super::refresh_now(world);
+    super::locks::request_refresh(world);
+    result
+}
+
+fn setup_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let name = typed(params, "author_name", "a string", Value::as_str)?;
+    let email = typed(params, "author_email", "a string", Value::as_str)?;
+    let identity = match (name, email) {
+        (None, None) => None,
+        (Some(name), Some(email)) => Some(super::setup::Identity {
+            name: name.to_string(),
+            email: email.to_string(),
+        }),
+        _ => {
+            return Err(rpc_error(&VcsError::new(
+                "invalid_identity",
+                "give author_name and author_email together",
+            )));
+        }
+    };
+    let report = set_up(world, identity.as_ref()).map_err(|e| rpc_error(&e))?;
+    Ok(report.to_json())
+}
+
+/// Validates the staged assets as [`commit`] does, then amends the last commit (`message`
+/// `None` keeps its message).
+///
+/// # Errors
+/// The validation codes, or see [`super::RevisionControl::amend`].
+pub fn amend(
+    world: &mut World,
+    message: Option<&str>,
+    allow_warnings: bool,
+) -> Result<(String, CommitCheck), VcsError> {
+    let driver = super::driver(world)?;
+    if message.is_some_and(|m| m.trim().is_empty()) {
+        return Err(VcsError::new(
+            "empty_message",
+            "the new message is empty: leave it out to keep the old one",
+        ));
+    }
+    let status = driver.status()?;
+    let staged: Vec<String> = status
+        .staged()
+        .filter(|f| f.staged != super::Change::Deleted)
+        .map(|f| f.path.clone())
+        .collect();
+    let check = check_staged(world, &staged);
+    gate_check(&check, allow_warnings, "amended commit")?;
+    let result = driver.amend(message);
+    super::refresh_now(world);
+    if result.is_ok() {
+        super::locks::note_committed(world, &staged);
+    }
+    result.map(|id| (id, check))
+}
+
+fn amend_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let message = typed(params, "message", "a string", Value::as_str)?;
+    let allow = typed(params, "allow_warnings", "a boolean", Value::as_bool)?.unwrap_or(false);
+    confirmed(params, "amending rewrites the last commit")?;
+    if message.is_some_and(|m| m.trim().is_empty()) {
+        return Err(rpc_error(&VcsError::new(
+            "empty_message",
+            "the new message is empty: leave it out to keep the old one",
+        )));
+    }
+    if params.get("paths").is_some_and(|v| !v.is_null()) {
+        let paths = paths_param(params).map_err(|e| rpc_error(&e))?;
+        stage(world, &paths).map_err(|e| rpc_error(&e))?;
+    }
+    let (id, check) = amend(world, message, allow).map_err(|e| rpc_error(&e))?;
+    Ok(json!({
+        "commit": id,
+        "validated": check.validated,
+        "warnings": check.warnings,
+    }))
+}
+
+/// The stash entries, newest first.
+///
+/// # Errors
+/// See [`super::RevisionControl::stash_list`].
+pub fn stash_list(world: &World) -> Result<Vec<super::StashEntry>, VcsError> {
+    super::driver(world)?.stash_list()
+}
+
+/// Sets the project's uncommitted changes aside, then follows the tree change.
+///
+/// # Errors
+/// See [`super::RevisionControl::stash_push`].
+pub fn stash_push(world: &mut World, message: &str) -> Result<super::StashEntry, VcsError> {
+    let result = super::driver(world)?.stash_push(message);
+    if result.is_ok() {
+        after_tree_change(world);
+    }
+    result
+}
+
+/// Brings stash entry `index` back, then follows the tree change. Conflicts and other git
+/// failures can leave files partially restored, so they refresh the editor too.
+///
+/// # Errors
+/// See [`super::RevisionControl::stash_apply`].
+pub fn stash_apply(world: &mut World, index: usize) -> Result<(), VcsError> {
+    let result = super::driver(world)?.stash_apply(index);
+    let tree_changed = match &result {
+        Ok(()) => true,
+        Err(error) => error.code == "merge_conflicts" || error.code == "git_failed",
+    };
+    if tree_changed {
+        after_tree_change(world);
+    }
+    result
+}
+
+/// Deletes stash entry `index`.
+///
+/// # Errors
+/// See [`super::RevisionControl::stash_drop`].
+pub fn stash_drop(world: &mut World, index: usize) -> Result<(), VcsError> {
+    super::driver(world)?.stash_drop(index)
+}
+
+fn stash_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let action = typed(params, "action", "a string", Value::as_str)?.ok_or_else(|| {
+        rpc_error(&VcsError::new(
+            "invalid_action",
+            "`action` (list, push, apply or drop) is required",
+        ))
+    })?;
+    let index = typed(params, "index", "a non-negative integer", |v| {
+        v.as_u64().and_then(|n| usize::try_from(n).ok())
+    })?;
+    let need_index =
+        || index.ok_or_else(|| rpc_error(&VcsError::new("stash_not_found", "`index` (integer) is required")));
+    let mut entry = Value::Null;
+    match action {
+        "list" => {}
+        "push" => {
+            let message = typed(params, "message", "a string", Value::as_str)?.unwrap_or("");
+            let pushed = stash_push(world, message).map_err(|e| rpc_error(&e))?;
+            entry = pushed.to_json();
+        }
+        "apply" => {
+            let index = need_index()?;
+            let target = stash_list(world)
+                .map_err(|e| rpc_error(&e))?
+                .into_iter()
+                .find(|item| item.index == index);
+            stash_apply(world, index).map_err(|e| rpc_error(&e))?;
+            if let Some(target) = target {
+                entry = target.to_json();
+            }
+        }
+        "drop" => {
+            let index = need_index()?;
+            confirmed(params, "dropping a stash entry cannot be undone")?;
+            let target = stash_list(world)
+                .map_err(|e| rpc_error(&e))?
+                .into_iter()
+                .find(|item| item.index == index);
+            stash_drop(world, index).map_err(|e| rpc_error(&e))?;
+            if let Some(target) = target {
+                entry = target.to_json();
+            }
+        }
+        other => {
+            return Err(rpc_error(&VcsError::new(
+                "invalid_action",
+                format!("action {other:?}: use list, push, apply or drop"),
+            )));
+        }
+    }
+    let stashes = stash_list(world).map_err(|e| rpc_error(&e))?;
+    let mut answer = json!({
+        "stashes": stashes.iter().map(super::StashEntry::to_json).collect::<Vec<_>>(),
+    });
+    if !entry.is_null() {
+        answer["entry"] = entry;
+    }
+    Ok(answer)
 }

@@ -3,7 +3,7 @@
 //!
 //! A lit ground + boxes + sky rendered through `regia_render`'s runtime path
 //! (Camera / MeshRenderer / DirectionalLight / Environment entities) with the full
-//! DO27 effect set cycling on top: every ~2.5 s the next effect fires (muzzle,
+//! A partner game effect set cycling on top: every ~2.5 s the next effect fires (muzzle,
 //! tracer, impact, explosion, exhaust, dust, sparks, weather, smoke), explosions
 //! scorched the ground with decals and shake the camera, a trail rig flies a
 //! figure-eight. VFX renders through the `TranslucentLayer` hook
@@ -260,11 +260,7 @@ fn setup(world: &mut World) {
 
     // The sky's black occlusion map zeroes IBL on that mesh (roughness 1 still
     // has a split-sum bias that varies across the dome). The ground keeps IBL.
-    world.insert_resource(Environment {
-        ibl: true,
-        ambient_lux: 12_000.0,
-        double_sided: false,
-    });
+    world.insert_resource(Environment::new(true, 12_000.0));
 
     world.insert_resource(orbit);
     world.insert_resource(Director {
@@ -368,7 +364,7 @@ fn orbit_control(
     }
 }
 
-/// Update: cycles the DO27 effect set; explosions scorch + shake.
+/// Update: cycles the partner game effect set; explosions scorch + shake.
 #[allow(clippy::too_many_arguments)]
 fn effect_director(
     time: Res<Time>,

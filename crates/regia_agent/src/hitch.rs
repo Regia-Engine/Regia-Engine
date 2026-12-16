@@ -308,7 +308,19 @@ pub(crate) fn start(
     let stream_residency_start = world
         .get_resource::<regia_render::StreamRenderResidency>()
         .map(|residency| (residency.waits, residency.timeouts));
-    let sessions = world.get_resource_or_insert_with(HitchSessions::default);
+    let mut sessions = world.get_resource_or_insert_with(HitchSessions::default);
+    // A report whose caller already got F0006 (the connection's deadline passed first, as a
+    // render-out's slow frames can make it) has nobody to answer: the new request replaces it
+    // instead of being refused for the rest of the orphan's window.
+    let orphan = if sessions
+        .running
+        .as_ref()
+        .is_some_and(|running| crate::server::take_abandoned(&running.reply))
+    {
+        sessions.running.take()
+    } else {
+        None
+    };
     if sessions.running.is_some() {
         return Err(RpcError::new(
             crate::protocol::INVALID_REQUEST,
@@ -317,9 +329,20 @@ pub(crate) fn start(
             "wait for its reply, then ask again",
         ));
     }
+    if let Some(orphan) = &orphan {
+        tracing::warn!(
+            target: "regia_agent",
+            "play.hitch_report: replacing a report whose caller already got F0006"
+        );
+        if orphan.drive.is_some() {
+            world.remove_resource::<HitchDrive>();
+        }
+    }
     // Before the recorder exists, so the timer's query set and buffers are not counted as
-    // frame-path creates.
-    let timing_was_off = set_runtime_gpu_timing(world, true) == Some(false);
+    // frame-path creates. A replaced report had turned the timer on: keep its record of whether
+    // the timer was off before it, so the end of this report restores that.
+    let timer_was_off_now = set_runtime_gpu_timing(world, true) == Some(false);
+    let timing_was_off = orphan.map_or(timer_was_off_now, |orphan| orphan.timing_was_off);
     let (cpu_now, gpu_now) = renderer_timings(world);
     let initial_elapsed = world.get_resource::<RealTime>().map(RealTime::elapsed);
     world.resource_mut::<HitchSessions>().running = Some(Session {
@@ -525,6 +548,7 @@ pub fn advance_hitch_report(world: &mut World) {
                 "water_ms": g.water_ms,
                 "post_ms": g.post_ms,
                 "frame_ms": g.frame_ms,
+                "forward_split": forward_split_json(&g),
                 "nodes": gpu_nodes_json(&g),
                 "stamps_outside_nodes": stamps_outside_json(&g),
             })
@@ -609,6 +633,21 @@ fn gpu_nodes_json(g: &regia_render::GpuTimings) -> Value {
             .map(|p| json!({ "node": p.node, "pass": p.pass, "ms": p.ms }))
             .collect(),
     )
+}
+
+/// The parts of `forward_ms` that have their own stamps: the shared draw's colour (terrain and
+/// its grass), the refraction copy, the glass front layer and the translucent section. `rest_ms`
+/// is what is left: the opaque meshes, the sky and the work recorded before the forward pass in
+/// the same interval. The in-pass parts read 0 on a device without in-pass timestamps.
+fn forward_split_json(g: &regia_render::GpuTimings) -> Value {
+    let parts = g.shared_forward_ms + g.refraction_copy_ms + g.glass_front_layer_ms + g.forward_glass_ms;
+    json!({
+        "shared_ms": g.shared_forward_ms,
+        "refraction_copy_ms": g.refraction_copy_ms,
+        "glass_front_layer_ms": g.glass_front_layer_ms,
+        "translucent_ms": g.forward_glass_ms,
+        "rest_ms": (g.forward_ms - parts).max(0.0),
+    })
 }
 
 /// The sample's stamps written outside their node's record site (ADR-5386; empty when every
@@ -857,6 +896,31 @@ mod tests {
         app.init_resource::<HitchSessions>()
             .add_systems(Last, advance_hitch_report);
         app
+    }
+
+    #[test]
+    fn forward_split_names_the_stamped_parts_and_the_rest() {
+        let g = regia_render::GpuTimings {
+            forward_ms: 2.0,
+            shared_forward_ms: 0.75,
+            refraction_copy_ms: 0.125,
+            glass_front_layer_ms: 0.0625,
+            forward_glass_ms: 0.25,
+            ..Default::default()
+        };
+        let split = forward_split_json(&g);
+        assert_eq!(split["shared_ms"], json!(0.75));
+        assert_eq!(split["refraction_copy_ms"], json!(0.125));
+        assert_eq!(split["glass_front_layer_ms"], json!(0.0625));
+        assert_eq!(split["translucent_ms"], json!(0.25));
+        assert_eq!(split["rest_ms"], json!(0.8125));
+        // Parts larger than the interval (a sample mixing frames) never report a negative rest.
+        let over = regia_render::GpuTimings {
+            forward_ms: 0.5,
+            shared_forward_ms: 0.75,
+            ..Default::default()
+        };
+        assert_eq!(forward_split_json(&over)["rest_ms"], json!(0.0));
     }
 
     #[test]
@@ -1532,6 +1596,108 @@ mod tests {
         assert!(start(app.world_mut(), &json!({}), json!(2), tx.clone()).is_err());
         let mut app = self::app();
         assert!(start(app.world_mut(), &json!({ "seconds": 900.0 }), json!(3), tx).is_err());
+    }
+
+    /// A report whose caller already got F0006 is replaced by the next request, which answers;
+    /// a report whose caller still waits keeps refusing with F0017.
+    #[test]
+    fn a_report_whose_caller_timed_out_is_replaced_by_the_retry() {
+        let mut app = app();
+        app.update();
+        let (first_tx, first_rx) = crossbeam_channel::bounded(1);
+        start(
+            app.world_mut(),
+            &json!({ "seconds": 600.0, "drive": "chase" }),
+            json!(1),
+            first_tx.clone(),
+        )
+        .expect("starts");
+        let (waiting_tx, _waiting_rx) = crossbeam_channel::bounded(1);
+        let busy = start(app.world_mut(), &json!({}), json!(2), waiting_tx).expect_err("busy");
+        assert_eq!(busy.data.as_ref().and_then(|d| d["code"].as_str()), Some("F0017"));
+        // The connection's deadline passes: it answers F0006 and marks the request given up.
+        crate::server::abandon(first_tx);
+        drop(first_rx);
+        let (retry_tx, retry_rx) = crossbeam_channel::bounded(1);
+        start(
+            app.world_mut(),
+            &json!({ "seconds": 0.5, "warmup_s": 0.0 }),
+            json!(3),
+            retry_tx,
+        )
+        .expect("the retry replaces the orphaned report");
+        assert!(
+            !app.world().contains_resource::<HitchDrive>(),
+            "the orphan's drive ends with it"
+        );
+        let mut answer = None;
+        for _ in 0..200 {
+            app.update();
+            if let Ok(response) = retry_rx.try_recv() {
+                answer = Some(response);
+                break;
+            }
+        }
+        let response = answer.expect("the retry answers");
+        let body = serde_json::to_value(&response).expect("json");
+        assert_eq!(body["id"], 3, "{body}");
+        assert!(body["result"]["frames"].as_u64().is_some_and(|f| f > 0), "{body}");
+        assert!(app.world().resource::<HitchSessions>().running.is_none());
+    }
+
+    /// A replaced report that had a drive and a retry that has one too: while the retry runs the
+    /// world holds the retry's drive alone, and it ends with the retry.
+    #[test]
+    fn a_retry_with_a_drive_replaces_the_orphans_drive() {
+        let mut app = app();
+        app.update();
+        let (first_tx, first_rx) = crossbeam_channel::bounded(1);
+        start(
+            app.world_mut(),
+            &json!({ "seconds": 600.0, "drive": "orphan" }),
+            json!(1),
+            first_tx.clone(),
+        )
+        .expect("starts");
+        assert_eq!(
+            app.world().get_resource::<HitchDrive>(),
+            Some(&HitchDrive {
+                name: "orphan".to_owned()
+            })
+        );
+        crate::server::abandon(first_tx);
+        drop(first_rx);
+        let (retry_tx, retry_rx) = crossbeam_channel::bounded(1);
+        start(
+            app.world_mut(),
+            &json!({ "seconds": 0.5, "warmup_s": 0.0, "drive": "retry" }),
+            json!(3),
+            retry_tx,
+        )
+        .expect("the retry replaces the orphaned report");
+        assert_eq!(
+            app.world().get_resource::<HitchDrive>(),
+            Some(&HitchDrive {
+                name: "retry".to_owned()
+            }),
+            "the retry's drive alone runs while the retry does"
+        );
+        let mut answer = None;
+        for _ in 0..200 {
+            app.update();
+            if let Ok(response) = retry_rx.try_recv() {
+                answer = Some(response);
+                break;
+            }
+        }
+        let response = answer.expect("the retry answers");
+        let body = serde_json::to_value(&response).expect("json");
+        assert_eq!(body["id"], 3, "{body}");
+        assert_eq!(body["result"]["drive"], "retry", "{body}");
+        assert!(
+            !app.world().contains_resource::<HitchDrive>(),
+            "the retry's drive ends with it"
+        );
     }
 
     #[test]

@@ -97,5 +97,11 @@
             origin: "frozen copy of crates/regia_ui/tests/fixtures/ui.v12.example.ui.ron",
             exercises: "the current version: the lobby widgets lobby_room (teams, words), lobby_chat (max_lines, words, manual) and join_status (stage words, localized) (ADR-10499)",
         ),
+        (
+            version: 13,
+            file: "v13.ui.ron",
+            origin: "frozen copy of crates/regia_ui/tests/fixtures/ui.v13.example.ui.ron",
+            exercises: "the current version: a list's authored selection (mode, selected) beside the two-element list, and text input filters named in UiInputFilters (ADR-14598)",
+        ),
     ],
 )

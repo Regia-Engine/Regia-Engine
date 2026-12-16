@@ -110,6 +110,12 @@ payload? }`, `set_notify { index, … }`, `remove_notify { index }`, `root_motio
 reflected path, e.g. `Transform.translation.y`). The first edit of a clip copies its imported
 notifies into the sidecar, so they are kept.
 
+`add_notify` and `set_notify` also take `duration` (seconds). Above 0 the notify becomes a
+window that fires begin, tick and end events while the clip plays. `0` or `null` makes it an
+instant notify again. A window keeps at least 1/30 s and is cut at the clip end. A negative or
+non-finite value is refused with `bad_notify_duration` (see
+[Curve extrapolation and ranged notifies](curve-extrapolation.md)).
+
 `resize { end, stretch? }` moves the edited clip's end to `end` seconds, like dragging the tab on
 the top edge of the Clip timeline. By default it crops: the clip plays only the first part of the
 import (`trim_end`, in import seconds; dragging past the import's end clears it). With

@@ -161,7 +161,7 @@ fn half_cell_registration_is_explicit() {
 
 #[test]
 fn x86_64_and_aarch64_coordinate_fixture_bits() {
-    // DO27-style 0.3125 m spacing with a -0.15625 m cell edge, and a 0.1 m Z spacing far from
+    // Partner-style 0.3125 m spacing with a -0.15625 m cell edge, and a 0.1 m Z spacing far from
     // zero: f64 arithmetic rounded once to f32; the expected bits were computed independently.
     let d = RasterDescriptor {
         registration: RasterRegistration::Edge,

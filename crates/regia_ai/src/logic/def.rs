@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::state_tree::{Condition, Literal};
 
-/// Current `.logic.ron` format version (2 since ADR-8900: typed entity and world variables).
-pub const LOGIC_FORMAT_VERSION: u32 = 2;
+/// Current `.logic.ron` format version (v2: typed entity and world variables; v3: comment frames
+/// and reroute points for the editor canvas, ADR-14432).
+pub const LOGIC_FORMAT_VERSION: u32 = 3;
 
 /// The most rules one graph may declare.
 pub const MAX_RULES: usize = 256;
@@ -187,6 +188,37 @@ pub struct WorldVarDef {
     pub default: Literal,
 }
 
+/// A comment frame drawn behind a group of nodes in the logic graph editor (v3, LOG-06).
+/// Runtime compilation ignores comment frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogicCommentFrame {
+    /// Stable frame identifier within the document.
+    pub id: u32,
+    /// Frame header title.
+    #[serde(default)]
+    pub title: String,
+    /// Top-left position in graph units `[x, y]`.
+    pub pos: [f32; 2],
+    /// Frame dimensions in graph units `[width, height]`.
+    pub size: [f32; 2],
+    /// Optional RGBA tint color `[r, g, b, a]` in `0..=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 4]>,
+}
+
+/// Ordered reroute control points along a wire in the logic graph editor (v3, LOG-06).
+/// Runtime compilation ignores reroute points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogicReroute {
+    /// Layout key of the wire's source node (e.g. `rule:event`, `rule:cond:0`, `rule:action:0`).
+    pub from_key: String,
+    /// Layout key of the wire's destination node.
+    pub to_key: String,
+    /// Ordered control points `[x, y]` in graph units.
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+}
+
 /// The `.logic.ron` document (spec 102 § 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogicGraphDef {
@@ -215,6 +247,12 @@ pub struct LogicGraphDef {
     /// The rules, in declaration order.
     #[serde(default)]
     pub rules: Vec<RuleDef>,
+    /// Editor comment frames saved with the document (v3, LOG-06; ignored at runtime).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comment_frames: Vec<LogicCommentFrame>,
+    /// Editor wire reroute points saved with the document (v3, LOG-06; ignored at runtime).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reroutes: Vec<LogicReroute>,
 }
 
 /// Why a logic graph could not be read or compiled. [`LogicGraphError::reason`] is the snake_case
@@ -359,6 +397,8 @@ impl LogicGraphDef {
             entity_vars: Vec::new(),
             world_vars: Vec::new(),
             rules: Vec::new(),
+            comment_frames: Vec::new(),
+            reroutes: Vec::new(),
         }
     }
 
@@ -410,10 +450,10 @@ impl Default for LogicGraphDef {
     }
 }
 
-/// The versions [`LogicGraphDef::from_ron`] migrates from: 1 (v2 only adds the optional
-/// `entity_vars` and `world_vars` lists, so the step is the number only; ADR-8900).
+/// The versions [`LogicGraphDef::from_ron`] migrates from: 1 and 2 (v2 adds optional
+/// `entity_vars` and `world_vars`; v3 adds optional `comment_frames` and `reroutes`, ADR-14432).
 pub fn logic_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 /// The serde shape fingerprint of `.logic.ron` (hashed by `cargo xtask check-formats`): the field
@@ -427,6 +467,8 @@ pub fn logic_schema_fingerprint() -> String {
         serde_field_names::<WorldVarDef>(),
         serde_field_names::<RuleDef>(),
         serde_field_names::<ActionDef>(),
+        serde_field_names::<LogicCommentFrame>(),
+        serde_field_names::<LogicReroute>(),
         serde_variant_names::<LogicEvent>(),
         serde_variant_names::<Binding>(),
         serde_variant_names::<Condition>(),

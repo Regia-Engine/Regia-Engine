@@ -232,6 +232,26 @@ fn same_component(left: &str, right: &str) -> bool {
     left == right || short(left) == short(right)
 }
 
+/// The prefab-side value of `component.path` on the live prefab entity `member`: resolves the
+/// immediate template plus enclosing nested-record and variant overrides (respecting `via`),
+/// falling back to the raw template lookup when a component is not reflected.
+fn prefab_value_for(
+    world: &World,
+    member: Entity,
+    asset: Guid,
+    local: u128,
+    component: &str,
+    path: &str,
+) -> Option<String> {
+    if let Ok(resolved) = crate::inspector::multi::resolved_prefab_field_value(world, member, component, path)
+        && let Some(registry) = world.get_resource::<AppTypeRegistry>()
+        && let Ok(text) = ReflectCodec::new(&registry.read()).to_ron_typed(resolved.as_ref())
+    {
+        return Some(text.trim().to_string());
+    }
+    prefab_value(world, asset, local, component, path)
+}
+
 /// The prefab-side value of `component.path` on the prefab entity `local` of `asset`: the
 /// template's value, then each variant step's override of exactly that field.
 fn prefab_value(world: &World, asset: Guid, local: u128, component: &str, path: &str) -> Option<String> {
@@ -274,8 +294,8 @@ fn prefab_value(world: &World, asset: Guid, local: u128, component: &str, path: 
 }
 
 /// The override entries a prefab that nests `root` wrote on its nested record (template data,
-/// not the instance's own edits): `(local, component, path, value)`.
-fn template_owned(world: &World, root: Entity) -> Vec<(u128, String, String, String)> {
+/// not the instance's own edits): `(local, component, path, value, via)`.
+fn template_owned(world: &World, root: Entity) -> Vec<(u128, String, String, String, Vec<u128>)> {
     let (Some(link), Some(parent), Some(library)) = (
         world.get::<PrefabLink>(root),
         nearest_root(world, root),
@@ -306,11 +326,49 @@ fn template_owned(world: &World, root: Entity) -> Vec<(u128, String, String, Str
                         entry.component.clone(),
                         strip_dot(&entry.path).to_string(),
                         entry.value.get_ron().trim().to_string(),
+                        entry.via.iter().map(|g| g.as_u128()).collect(),
                     )
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether `entity` sits strictly under `ancestor` in `ChildOf`.
+fn is_descendant(world: &World, ancestor: Entity, entity: Entity) -> bool {
+    let mut cursor = entity;
+    for _ in 0..256 {
+        let Some(parent) = world.get::<ChildOf>(cursor).map(ChildOf::parent) else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        cursor = parent;
+    }
+    false
+}
+
+/// The live members under `root` for local id `local` that match `via`.
+fn members_matching(
+    world: &World,
+    root: Entity,
+    members: &[Entity],
+    local: u128,
+    via: &[u128],
+) -> Vec<Entity> {
+    members
+        .iter()
+        .copied()
+        .filter(|&member| {
+            member != root
+                && world
+                    .get::<PrefabLink>(member)
+                    .is_some_and(|link| link.local_id == local)
+                && is_descendant(world, root, member)
+                && crate::inspector::multi::entity_matches_via(world, root, member, via)
+        })
+        .collect()
 }
 
 /// The live member of the instance rooted at `root` for the prefab-local id `local` (nearest
@@ -365,30 +423,43 @@ pub fn override_rows(world: &World, entity: Entity) -> Result<OverrideList, Edit
         for entry in &instance.overrides {
             let path = strip_dot(&entry.path).to_string();
             let value = entry.value.trim().to_string();
-            if owned.iter().any(|(local, component, owned_path, owned_value)| {
-                *local == entry.target
-                    && same_component(component, &entry.component)
-                    && *owned_path == path
-                    && *owned_value == value
-            }) {
+            if owned
+                .iter()
+                .any(|(local, component, owned_path, owned_value, owned_via)| {
+                    *local == entry.target
+                        && same_component(component, &entry.component)
+                        && *owned_path == path
+                        && *owned_value == value
+                        && *owned_via == entry.via
+                })
+            {
                 continue;
             }
-            let Some(member) = member_of(world, root, &members, entry.target) else {
-                continue;
-            };
-            let (targets, default_target) = prefab_apply_targets(world, member, &entry.component, &path);
-            rows.push(OverrideRow {
-                kind: RowKind::Field,
-                entity: member.to_bits(),
-                entity_name: name_of(world, member, Some(entry.target)),
-                component: entry.component.clone(),
-                prefab_value: prefab_value(world, asset, entry.target, &entry.component, &path)
+            for member in members_matching(world, root, &members, entry.target, &entry.via) {
+                let (targets, default_target) = prefab_apply_targets(world, member, &entry.component, &path);
+                let member_asset = nearest_root(world, member)
+                    .and_then(|r| world.get::<PrefabInstance>(r))
+                    .map_or(asset, PrefabInstance::prefab_guid);
+                rows.push(OverrideRow {
+                    kind: RowKind::Field,
+                    entity: member.to_bits(),
+                    entity_name: name_of(world, member, Some(entry.target)),
+                    component: entry.component.clone(),
+                    prefab_value: prefab_value_for(
+                        world,
+                        member,
+                        member_asset,
+                        entry.target,
+                        &entry.component,
+                        &path,
+                    )
                     .unwrap_or_else(|| "(unknown)".to_string()),
-                path,
-                instance_value: value,
-                targets,
-                default_target,
-            });
+                    path: path.clone(),
+                    instance_value: value.clone(),
+                    targets,
+                    default_target,
+                });
+            }
         }
         for added in &instance.added_components {
             let Some(member) = member_of(world, root, &members, added.target) else {
@@ -620,18 +691,117 @@ pub fn apply_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, Edi
     })
 }
 
-/// Reverts each of `rows` (the prefab's value comes back on this instance) as one undo step.
+/// Reverts each of `rows` as one undo step: the prefab's value comes back on this instance, or
+/// the value another override of the field still gives.
+///
+/// The window lists an entry once per copy it addresses, and two entries may cover one field (a
+/// wildcard beside a `via`-scoped one). So the rows go pass by pass. Each pass drops, once per
+/// entry, the override that gives a row's field its value at the start of the pass, restoring
+/// every copy that entry addressed; a row whose field still has an override afterwards goes
+/// round again, until no row's field has one left.
 ///
 /// # Errors
 /// `rows_empty`, or the first row's error (`override_absent`, ...); rows already reverted are
 /// put back.
 pub fn revert_rows(world: &mut World, rows: &[RowRef]) -> Result<BatchReport, EditError> {
-    batch(world, rows, "Revert", |world, row| {
-        if let Some(kind) = structural::classify(world, row) {
-            return structural::revert_row(world, kind);
+    if rows.is_empty() {
+        return Err(edit_error("rows_empty", "no rows to apply or revert"));
+    }
+    let depth_before = undo_depth(world);
+    let undo_all = |world: &mut World| {
+        let pushed = undo_depth(world).saturating_sub(depth_before);
+        for mut command in take_entries(world, pushed).into_iter().rev() {
+            command.revert(world);
         }
-        crate::inspector::revert_prefab_override(world, row.entity, &row.component, &row.path)?;
-        Ok(None)
+    };
+    let key = |row: &RowRef| {
+        (
+            row.entity,
+            short(&row.component).to_string(),
+            strip_dot(&row.path).to_string(),
+        )
+    };
+    let mut queue: Vec<RowRef> = Vec::new();
+    for row in rows {
+        let row_key = key(row);
+        if !queue.iter().any(|seen| key(seen) == row_key) {
+            queue.push(row.clone());
+        }
+    }
+    let mut done = 0usize;
+    let mut first_pass = true;
+    loop {
+        // What gives each field row its value at the start of the pass.
+        let governed: Vec<_> = queue
+            .iter()
+            .map(|row| {
+                if first_pass && structural::classify(world, row).is_some() {
+                    return None;
+                }
+                crate::inspector::multi::governing_override(world, row.entity, &row.component, &row.path)
+            })
+            .collect();
+        let mut dropped: Vec<(Entity, regia_scene::prefab::OverrideEntry)> = Vec::new();
+        let mut again: Vec<RowRef> = Vec::new();
+        let mut progressed = false;
+        for (row, governs) in queue.iter().zip(governed) {
+            if first_pass && let Some(kind) = structural::classify(world, row) {
+                if let Err(err) = structural::revert_row(world, kind) {
+                    undo_all(world);
+                    return Err(err);
+                }
+                done += 1;
+                continue;
+            }
+            let Some(governs) = governs else {
+                if !first_pass {
+                    continue;
+                }
+                // No override behind the row: the single revert names why, and the batch is undone.
+                let err =
+                    crate::inspector::revert_prefab_override(world, row.entity, &row.component, &row.path)
+                        .err()
+                        .unwrap_or_else(|| {
+                            edit_error("override_absent", "that field has no override on this instance")
+                        });
+                undo_all(world);
+                return Err(err);
+            };
+            // A row of an entry this pass already dropped: its copy was restored with it.
+            if dropped.contains(&governs) {
+                done += 1;
+                again.push(row.clone());
+                continue;
+            }
+            if let Err(err) =
+                crate::inspector::revert_prefab_override(world, row.entity, &row.component, &row.path)
+            {
+                undo_all(world);
+                return Err(err);
+            }
+            dropped.push(governs);
+            done += 1;
+            progressed = true;
+            again.push(row.clone());
+        }
+        if !progressed {
+            break;
+        }
+        queue = again;
+        first_pass = false;
+    }
+    let pushed = undo_depth(world).saturating_sub(depth_before);
+    if pushed > 1 {
+        let mut group = CommandGroup::new(format!("Revert {pushed} overrides"));
+        for command in take_entries(world, pushed) {
+            group.push(command);
+        }
+        crate::undo_agent::push_discrete(world, Box::new(group));
+    }
+    Ok(BatchReport {
+        done,
+        undo_depth: undo_depth(world),
+        files: Vec::new(),
     })
 }
 

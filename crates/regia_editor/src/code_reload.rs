@@ -51,6 +51,29 @@ impl CodeReloadStatus {
             Some(CompileState::Reloaded(toast)) => format!("code: {toast}"),
         }
     }
+
+    /// [`Self::label`] in the editor's language, for the toolbar; the compiler's first line and the
+    /// reload toast are shown as written (data, spec 126 § 3.2). [`Self::label`] stays English for
+    /// the agent surface.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match &self.state {
+            None | Some(CompileState::Idle) => tr!("ed-code-reload-code-idle", "code: idle"),
+            Some(CompileState::Compiling(secs)) => tr!(
+                "ed-code-reload-code-compiling",
+                "code: compiling { $seconds } s",
+                seconds = format!("{secs:.1}")
+            ),
+            Some(CompileState::Error(err)) => tr!(
+                "ed-code-reload-code-error",
+                "code: error — { $message }",
+                message = err.lines().next().unwrap_or_default()
+            ),
+            Some(CompileState::Reloaded(toast)) => {
+                tr!("ed-code-reload-code-reloaded", "code: { $toast }", toast = toast)
+            }
+        }
+    }
 }
 
 /// Set by the Compile button or Ctrl+Alt+F11; the editor loop starts a build and clears it.

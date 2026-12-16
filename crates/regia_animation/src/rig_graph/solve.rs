@@ -6,7 +6,7 @@ use regia_core::math::{Quat, Vec3, det};
 use super::compile::{CompiledBinding, CompiledRigGraph, Frames, aim_rotation};
 use super::{ConstraintKind, ControlMode, RigSolverKind};
 use crate::chain_ik::{ChainIkScratch, ChainSolver, solve_chain};
-use crate::ik::solve_two_bone_into;
+use crate::ik::solve_two_bone_rounded;
 use crate::pose::Pose;
 
 /// One control moved this pass: its target transform in rig space (the skeleton-root frame).
@@ -227,7 +227,7 @@ pub fn solve_into(
             ConstraintKind::Orient { .. } => (
                 None,
                 Some(if keep {
-                    (qt * constraint.rest_rotation).normalize()
+                    det::quat_normalize(qt * constraint.rest_rotation)
                 } else {
                     qt
                 }),
@@ -236,7 +236,7 @@ pub fn solve_into(
                 if keep {
                     (
                         Some(pt + qt * constraint.rest_translation),
-                        Some((qt * constraint.rest_rotation).normalize()),
+                        Some(det::quat_normalize(qt * constraint.rest_rotation)),
                     )
                 } else {
                     (Some(pt), Some(qt))
@@ -245,7 +245,7 @@ pub fn solve_into(
             ConstraintKind::Aim { axis, up, .. } => {
                 // With an offset, aim the control's frame without it, then put it back.
                 let base = if keep {
-                    (qo * constraint.rest_rotation.inverse()).normalize()
+                    det::quat_normalize(qo * constraint.rest_rotation.inverse())
                 } else {
                     qo
                 };
@@ -253,7 +253,7 @@ pub fn solve_into(
                 (
                     None,
                     Some(if keep {
-                        (aimed * constraint.rest_rotation).normalize()
+                        det::quat_normalize(aimed * constraint.rest_rotation)
                     } else {
                         aimed
                     }),
@@ -428,10 +428,10 @@ fn apply_fk(
         scratch.frames.refresh(&compiled.skeleton, pose);
         let (_, current) = scratch.frames.control_world(c);
         if !bits_eq4(current, target) {
-            let delta = (target * current.inverse()).normalize();
-            let world = (delta * scratch.frames.rotation(joint)).normalize();
+            let delta = det::quat_normalize(target * current.inverse());
+            let world = det::quat_normalize(delta * scratch.frames.rotation(joint));
             let parent_rotation = parent.map_or(Quat::IDENTITY, |p| scratch.frames.rotation(p as u32));
-            pose.rotations[j] = (parent_rotation.inverse() * world).normalize();
+            pose.rotations[j] = det::quat_normalize(parent_rotation.inverse() * world);
         }
     }
     if let (Some(target), true) = (translation, translate) {
@@ -493,7 +493,8 @@ fn solve_chain_to(
     match c.solver {
         RigSolverKind::TwoBone => {
             if let Some(ik) = c.two_bone() {
-                solve_two_bone_into(
+                compiled.skeleton.globals_into(pose, None, &mut scratch.two_bone);
+                solve_two_bone_rounded::<true>(
                     &compiled.skeleton,
                     pose,
                     &ik,
@@ -528,13 +529,13 @@ fn solve_chain_to(
             Some(e) => scratch.frames.control_world(&compiled.controls[e]).1,
             None => scratch.frames.rotation(tip),
         };
-        let delta = (target_rotation * current.inverse()).normalize();
-        let world = (delta * scratch.frames.rotation(tip)).normalize();
+        let delta = det::quat_normalize(target_rotation * current.inverse());
+        let world = det::quat_normalize(delta * scratch.frames.rotation(tip));
         let parent_rotation = compiled
             .skeleton
             .parent_of(tip as usize)
             .map_or(Quat::IDENTITY, |p| scratch.frames.rotation(p as u32));
-        pose.rotations[tip as usize] = (parent_rotation.inverse() * world).normalize();
+        pose.rotations[tip as usize] = det::quat_normalize(parent_rotation.inverse() * world);
     }
     scratch.frames.refresh(&compiled.skeleton, pose);
     report.residuals.push(ChainResidual {

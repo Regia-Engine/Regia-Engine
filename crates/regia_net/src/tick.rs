@@ -215,8 +215,15 @@ impl<I: Clone> TickDriver<I> {
     }
 
     /// Moves an empty driver to `tick` (a lockstep host that resumes a migrated match, spec 120
-    /// § 10.5): the next tick simulated is `tick`. Buffered inputs before it are dropped.
+    /// § 10.5), or a server that skips ticks: the next tick simulated is `tick`. Buffered inputs
+    /// before it are dropped. When `tick` moves the driver, so are the late inputs waiting to merge
+    /// and the record of missed ticks a late input could still fill: a tick before the move would
+    /// otherwise merge into the first tick after it.
     pub(crate) fn resume_at(&mut self, tick: u64) {
+        if tick != self.tick {
+            self.late.clear();
+            self.missed_ticks.clear();
+        }
         self.tick = tick;
         if let Some(before) = tick.checked_sub(1) {
             for buffer in self.buffers.values_mut() {
@@ -1636,7 +1643,7 @@ mod tests {
         assert!(!d.push_input(PeerId(1), 1, 99), "past tick refused");
     }
 
-    /// DO27's case (ADR-7892): A and B are registered, A sent tick 0, B is leaving cleanly and its
+    /// A partner game's case (ADR-7892): A and B are registered, A sent tick 0, B is leaving cleanly and its
     /// removal tick is not reached yet. The live set [A] is ready; the full set is not; nothing is
     /// consumed by asking.
     #[test]
@@ -1892,7 +1899,7 @@ mod tests {
 
     #[test]
     fn large_inputs_split_newest_first_within_the_budget() {
-        // The DO27 shape: a 548-byte sample, 15 remembered, a 1153-byte bundle budget.
+        // The partner game shape: a 548-byte sample, 15 remembered, a 1153-byte bundle budget.
         let mut h = InputHistory::new(15);
         for tick in 0..15u64 {
             h.push(100 + tick, sample(546, tick as u8));
@@ -2141,7 +2148,43 @@ mod tests {
         assert_eq!(d.late_merged(PeerId(1)), 0);
     }
 
-    /// The DO27 scenario on the `TickDriver` path (spec 120 § 6.3): four peers at 0, 6, 12 and 18
+    #[test]
+    fn resuming_further_on_drops_late_inputs_from_before_it() {
+        let mut d: TickDriver<Pad> = TickDriver::new(8);
+        d.set_late_merge(Some(merge_pad));
+        d.add_peer(PeerId(1));
+        // Ticks 0 and 1 run without the peer's input; tick 0's arrives late and waits to merge.
+        d.advance(|_, _| {});
+        d.advance(|_, _| {});
+        assert!(d.push_input(PeerId(1), 0, Pad { x: 1, presses: 1 }));
+        d.resume_at(30);
+        assert!(
+            !d.push_input(PeerId(1), 1, Pad { x: 2, presses: 1 }),
+            "a tick before the resume is not merged after it"
+        );
+        d.push_input(PeerId(1), 30, Pad { x: 3, presses: 0 });
+        let inputs = d.advance(|t, _| assert_eq!(t, 30));
+        assert_eq!(
+            inputs.get(&PeerId(1)),
+            Some(&Pad { x: 3, presses: 0 }),
+            "the waiting late press from before the resume is dropped"
+        );
+        assert_eq!(d.missed(PeerId(1)), 2, "the moved-over ticks are not missed");
+    }
+
+    #[test]
+    fn resuming_at_the_same_tick_keeps_late_inputs() {
+        let mut d: TickDriver<Pad> = TickDriver::new(8);
+        d.set_late_merge(Some(merge_pad));
+        d.add_peer(PeerId(1));
+        d.advance(|_, _| {});
+        d.resume_at(1);
+        assert!(d.push_input(PeerId(1), 0, Pad { x: 1, presses: 1 }));
+        let inputs = d.advance(|t, _| assert_eq!(t, 1));
+        assert_eq!(inputs.get(&PeerId(1)), Some(&Pad { x: 1, presses: 1 }));
+    }
+
+    /// The partner scenario on the `TickDriver` path (spec 120 § 6.3): four peers at 0, 6, 12 and 18
     /// ticks (0-300 ms at 60 Hz) plus 0-2 ticks of jitter, Gilbert-Elliott loss bursts, 5 %
     /// duplicates and a one-second blackout whose packets are queued and flushed. Each client
     /// stamps its input a fixed lead ahead and repeats its last [`MAX_BUNDLE_INPUTS`] inputs per

@@ -40,6 +40,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_core::math::{det_atan2, det_cos, det_sin};
 use serde::{Deserialize, Serialize};
 
+use crate::curve::CurveExtrapolation;
 use crate::pose::Pose;
 
 /// One keyed curve of a track: either a constant value (collapsed) or timed keys.
@@ -252,17 +253,52 @@ pub struct NamedCurve {
     pub name: String,
     /// Float keys.
     pub curve: TrackCurve<f32>,
+    /// Extrapolation before the first key (cooked-clip v4, ANI-02; default `Hold`).
+    #[serde(default)]
+    pub pre: CurveExtrapolation,
+    /// Extrapolation after the last key (cooked-clip v4, ANI-02; default `Hold`).
+    #[serde(default)]
+    pub post: CurveExtrapolation,
 }
 
-/// A notify ("anim event"): fires when playback crosses `time`.
+impl NamedCurve {
+    /// Samples the curve at `time`, honoring [`Self::pre`] and [`Self::post`] outside the key span.
+    #[must_use]
+    pub fn sample(&self, time: f32) -> f32 {
+        sample_f32_track_extrapolated(&self.curve, time, self.pre, self.post)
+    }
+}
+
+/// A notify ("anim event"): fires when playback crosses `time`, or spans `[time, time + duration]`
+/// when [`Self::duration`] is `Some(d)` with `d > 0.0` (ranged notify, cooked-clip v4, ANI-06).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Notify {
-    /// Fire time in seconds from clip start.
+    /// Fire (or begin) time in seconds from clip start.
     pub time: f32,
     /// Notify name (for example `"Footstep_L"`).
     pub name: String,
     /// Optional payload: a RON value string authored with the clip.
     pub payload: Option<String>,
+    /// Optional duration in seconds for a ranged notify (`None` = instant notify; v4, ANI-06).
+    #[serde(default)]
+    pub duration: Option<f32>,
+}
+
+impl Notify {
+    /// `true` when this notify spans a positive time range.
+    #[must_use]
+    pub fn is_ranged(&self) -> bool {
+        self.duration.is_some_and(|d| d.is_finite() && d > 0.0)
+    }
+
+    /// End time in seconds (`time + duration` for ranged notifies, or `time` for instant ones).
+    #[must_use]
+    pub fn end_time(&self) -> f32 {
+        match self.duration {
+            Some(d) if d.is_finite() && d > 0.0 => self.time + d,
+            _ => self.time,
+        }
+    }
 }
 
 /// A property track: animates a reflected field by path (for example `"translation.y"` on a
@@ -273,6 +309,58 @@ pub struct PropertyTrack {
     pub path: String,
     /// Float keys.
     pub curve: TrackCurve<f32>,
+    /// Extrapolation before the first key (cooked-clip v4, ANI-02; default `Hold`).
+    #[serde(default)]
+    pub pre: CurveExtrapolation,
+    /// Extrapolation after the last key (cooked-clip v4, ANI-02; default `Hold`).
+    #[serde(default)]
+    pub post: CurveExtrapolation,
+}
+
+impl PropertyTrack {
+    /// Samples the track at `time`, honoring [`Self::pre`] and [`Self::post`] outside the key span.
+    #[must_use]
+    pub fn sample(&self, time: f32) -> f32 {
+        sample_f32_track_extrapolated(&self.curve, time, self.pre, self.post)
+    }
+}
+
+/// Samples a `TrackCurve<f32>` with pre/post [`CurveExtrapolation`] outside `[t0, t1]`.
+pub(crate) fn sample_f32_track_extrapolated(
+    curve: &TrackCurve<f32>,
+    time: f32,
+    pre: CurveExtrapolation,
+    post: CurveExtrapolation,
+) -> f32 {
+    let TrackCurve::Animated { times, values, .. } = curve else {
+        return curve.sample(time);
+    };
+    let n = times.len().min(values.len());
+    if n < 2 || time.is_nan() {
+        return curve.sample(time);
+    }
+    let (t0, t1) = (times[0], times[n - 1]);
+    if time >= t0 && time <= t1 {
+        return curve.sample(time);
+    }
+    let secant = |a: usize, b: usize| {
+        let dt = times[b] - times[a];
+        if dt > 0.0 {
+            (values[b] - values[a]) / dt
+        } else {
+            0.0
+        }
+    };
+    let ends = crate::curve::CurveEnds {
+        first_time: t0,
+        last_time: t1,
+        first_value: values[0],
+        last_value: values[n - 1],
+        first_slope: secant(0, 1),
+        last_slope: secant(n - 2, n - 1),
+    };
+    let mode = if time < t0 { pre } else { post };
+    crate::curve::extrapolate(time, ends, mode, |t| curve.sample(t))
 }
 
 /// How root motion was extracted at import (`docs/specs/17-animation.md` § 1).
@@ -652,6 +740,7 @@ impl AnimationClip {
                     time: notify.time - start,
                     name: notify.name.clone(),
                     payload: notify.payload.clone(),
+                    duration: notify.duration.map(|d| d.min((end - notify.time).max(0.0))),
                 })
                 .collect(),
             curves: self
@@ -660,6 +749,8 @@ impl AnimationClip {
                 .map(|curve| NamedCurve {
                     name: curve.name.clone(),
                     curve: slice_curve_f32(&curve.curve, start, end),
+                    pre: curve.pre,
+                    post: curve.post,
                 })
                 .collect(),
             property_tracks: self
@@ -668,6 +759,8 @@ impl AnimationClip {
                 .map(|track| PropertyTrack {
                     path: track.path.clone(),
                     curve: slice_curve_f32(&track.curve, start, end),
+                    pre: track.pre,
+                    post: track.post,
                 })
                 .collect(),
             root_motion: self.root_motion.clone(),
@@ -695,6 +788,9 @@ impl AnimationClip {
         }
         for notify in &mut out.notifies {
             notify.time *= scale;
+            if let Some(duration) = &mut notify.duration {
+                *duration *= scale;
+            }
         }
         for curve in &mut out.curves {
             scale_curve_times(&mut curve.curve, scale);
@@ -931,12 +1027,14 @@ fn slice_samples<T: Copy>(
 /// with every morph track unbound, so old content behaves exactly as before. Version 3 (ADR-7227)
 /// holds either the clip losslessly ([`AnimationClip::to_cooked_payload`]) or its joint tracks
 /// compressed at cook ([`AnimationClip::to_compressed_cooked_payload`], `docs/specs/17-animation.md`
-/// § 1); a version 1 or 2 payload migrates to a lossless version 3 one.
-pub const CLIP_FORMAT_VERSION: u32 = 3;
+/// § 1). Version 4 (ADR-14432) adds [`Notify::duration`] (ANI-06) and pre/post
+/// [`CurveExtrapolation`] on [`NamedCurve`] and [`PropertyTrack`] (ANI-02); v1, v2, and v3 binary
+/// payloads decode and migrate cleanly to v4.
+pub const CLIP_FORMAT_VERSION: u32 = 4;
 
 /// The cooked-clip versions a migration step reads from.
 pub fn clip_migration_sources() -> Vec<u32> {
-    vec![1, 2]
+    vec![1, 2, 3]
 }
 
 /// Serde shape of the cooked clip payload, for `cargo xtask check-formats`.
@@ -952,6 +1050,7 @@ pub fn clip_schema_fingerprint() -> String {
         serde_field_names::<PropertyTrack>(),
         serde_field_names::<RootMotionTrack>(),
         serde_variant_names::<RootMotionMode>(),
+        serde_variant_names::<CurveExtrapolation>(),
         serde_variant_names::<TrackCurve<f32>>(),
         serde_variant_names::<CookedClipBody>(),
         vec![crate::node_tracks::node_tracks_schema_fingerprint()],
@@ -969,6 +1068,61 @@ pub fn clip_schema_fingerprint() -> String {
 /// two apart by decoding.
 const CLIP_PAYLOAD_MAGIC: &[u8; 4] = b"FCLP";
 
+/// Version 1-3 of [`Notify`] (positional binary postcard: no `duration`).
+#[derive(Deserialize)]
+struct NotifyV3 {
+    time: f32,
+    name: String,
+    payload: Option<String>,
+}
+
+impl NotifyV3 {
+    fn upgrade(self) -> Notify {
+        Notify {
+            time: self.time,
+            name: self.name,
+            payload: self.payload,
+            duration: None,
+        }
+    }
+}
+
+/// Version 1-3 of [`NamedCurve`] (positional binary postcard: no `pre`/`post`).
+#[derive(Deserialize)]
+struct NamedCurveV3 {
+    name: String,
+    curve: TrackCurve<f32>,
+}
+
+impl NamedCurveV3 {
+    fn upgrade(self) -> NamedCurve {
+        NamedCurve {
+            name: self.name,
+            curve: self.curve,
+            pre: CurveExtrapolation::Hold,
+            post: CurveExtrapolation::Hold,
+        }
+    }
+}
+
+/// Version 1-3 of [`PropertyTrack`] (positional binary postcard: no `pre`/`post`).
+#[derive(Deserialize)]
+struct PropertyTrackV3 {
+    path: String,
+    curve: TrackCurve<f32>,
+}
+
+impl PropertyTrackV3 {
+    fn upgrade(self) -> PropertyTrack {
+        PropertyTrack {
+            path: self.path,
+            curve: self.curve,
+            pre: CurveExtrapolation::Hold,
+            post: CurveExtrapolation::Hold,
+        }
+    }
+}
+
 /// Version 1 of [`MorphTrack`]: no node.
 #[derive(Deserialize)]
 struct MorphTrackV1 {
@@ -976,7 +1130,7 @@ struct MorphTrackV1 {
     weights: TrackCurve<f32>,
 }
 
-/// Version 1 of [`AnimationClip`] (same fields, version 1 morph tracks).
+/// Version 1 of [`AnimationClip`] (same fields, version 1 morph tracks, v1-v3 notifies/curves).
 #[derive(Deserialize)]
 struct AnimationClipV1 {
     name: String,
@@ -984,9 +1138,9 @@ struct AnimationClipV1 {
     sample_rate: f32,
     tracks: Vec<JointTrack>,
     morph_tracks: Vec<MorphTrackV1>,
-    notifies: Vec<Notify>,
-    curves: Vec<NamedCurve>,
-    property_tracks: Vec<PropertyTrack>,
+    notifies: Vec<NotifyV3>,
+    curves: Vec<NamedCurveV3>,
+    property_tracks: Vec<PropertyTrackV3>,
     root_motion: Option<RootMotionTrack>,
 }
 
@@ -1003,12 +1157,104 @@ impl AnimationClipV1 {
                 .into_iter()
                 .map(|t| MorphTrack::new(t.target, t.weights))
                 .collect(),
-            notifies: self.notifies,
-            curves: self.curves,
-            property_tracks: self.property_tracks,
+            notifies: self.notifies.into_iter().map(NotifyV3::upgrade).collect(),
+            curves: self.curves.into_iter().map(NamedCurveV3::upgrade).collect(),
+            property_tracks: self
+                .property_tracks
+                .into_iter()
+                .map(PropertyTrackV3::upgrade)
+                .collect(),
             root_motion: self.root_motion,
             node_animation: None,
         }
+    }
+}
+
+/// Version 2-3 [`ClipBase`] binary layout (before `Notify::duration` and curve extrapolation).
+#[derive(Deserialize)]
+struct ClipBaseV3 {
+    name: String,
+    duration: f32,
+    sample_rate: f32,
+    tracks: Vec<JointTrack>,
+    morph_tracks: Vec<MorphTrack>,
+    notifies: Vec<NotifyV3>,
+    curves: Vec<NamedCurveV3>,
+    property_tracks: Vec<PropertyTrackV3>,
+    root_motion: Option<RootMotionTrack>,
+}
+
+impl ClipBaseV3 {
+    fn into_clip(self) -> AnimationClip {
+        AnimationClip {
+            name: self.name,
+            duration: self.duration,
+            sample_rate: self.sample_rate,
+            tracks: self.tracks,
+            morph_tracks: self.morph_tracks,
+            notifies: self.notifies.into_iter().map(NotifyV3::upgrade).collect(),
+            curves: self.curves.into_iter().map(NamedCurveV3::upgrade).collect(),
+            property_tracks: self
+                .property_tracks
+                .into_iter()
+                .map(PropertyTrackV3::upgrade)
+                .collect(),
+            root_motion: self.root_motion,
+            node_animation: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CompressedClipBodyV3 {
+    _settings: crate::compress::CompressionSettings,
+    joints: Vec<crate::compress::CompressedJointTrack>,
+    exact_rotation: Vec<u32>,
+    rest: ClipBaseV3,
+}
+
+impl CompressedClipBodyV3 {
+    fn into_clip(self) -> AnimationClip {
+        let mut clip = self.rest.into_clip();
+        clip.tracks = self
+            .joints
+            .iter()
+            .map(crate::compress::decompress_joint_track)
+            .collect();
+        for &i in &self.exact_rotation {
+            if let Some(TrackCurve::Animated { exact_rotation, .. }) =
+                clip.tracks.get_mut(i as usize).map(|t| &mut t.rotations)
+            {
+                *exact_rotation = true;
+            }
+        }
+        clip
+    }
+}
+
+#[derive(Deserialize)]
+enum CookedClipBodyV3 {
+    Raw(ClipBaseV3),
+    Compressed(CompressedClipBodyV3),
+    RawNodes(ClipBaseV3, crate::node_tracks::NodeAnimation),
+    CompressedNodes(CompressedClipBodyV3, crate::node_tracks::NodeAnimation),
+}
+
+impl CookedClipBodyV3 {
+    fn into_clip(self) -> Result<AnimationClip, postcard::Error> {
+        let (mut clip, nodes) = match self {
+            Self::Raw(clip) => (clip.into_clip(), None),
+            Self::Compressed(body) => (body.into_clip(), None),
+            Self::RawNodes(clip, nodes) => (clip.into_clip(), Some(nodes)),
+            Self::CompressedNodes(body, nodes) => (body.into_clip(), Some(nodes)),
+        };
+        if let Some(nodes) = &nodes {
+            nodes
+                .validate()
+                .map_err(|_| postcard::Error::DeserializeBadEncoding)?;
+        }
+        clip.node_animation = nodes;
+        Ok(clip)
     }
 }
 
@@ -1243,32 +1489,62 @@ impl AnimationClip {
     /// `morph_tracks` are empty: a cooked clip keeps morph weights at `f32` (they are in the clip
     /// [`Self::from_cooked_payload`] returns).
     pub fn compressed_cooked_payload(bytes: &[u8]) -> Option<crate::compress::CompressedClip> {
-        let body = match bytes {
-            [b'F', b'C', b'L', b'P', a, b, c, d, body @ ..] if u32::from_le_bytes([*a, *b, *c, *d]) == 3 => {
-                body
-            }
+        let (version, body) = match bytes {
+            [b'F', b'C', b'L', b'P', a, b, c, d, body @ ..] => (u32::from_le_bytes([*a, *b, *c, *d]), body),
             _ => return None,
         };
-        let (body, node_animation) = match postcard::from_bytes::<CookedClipBody>(body).ok()? {
-            CookedClipBody::Raw(_) | CookedClipBody::RawNodes(..) => return None,
-            CookedClipBody::Compressed(body) => (body, None),
-            CookedClipBody::CompressedNodes(body, nodes) => {
-                nodes.validate().ok()?;
-                (body, Some(nodes))
+        match version {
+            3 => {
+                let (body, node_animation) = match postcard::from_bytes::<CookedClipBodyV3>(body).ok()? {
+                    CookedClipBodyV3::Raw(_) | CookedClipBodyV3::RawNodes(..) => return None,
+                    CookedClipBodyV3::Compressed(body) => (body, None),
+                    CookedClipBodyV3::CompressedNodes(body, nodes) => {
+                        nodes.validate().ok()?;
+                        (body, Some(nodes))
+                    }
+                };
+                Some(crate::compress::CompressedClip {
+                    name: body.rest.name,
+                    duration: body.rest.duration,
+                    sample_rate: body.rest.sample_rate,
+                    tracks: body.joints,
+                    morph_tracks: Vec::new(),
+                    notifies: body.rest.notifies.into_iter().map(NotifyV3::upgrade).collect(),
+                    curves: body.rest.curves.into_iter().map(NamedCurveV3::upgrade).collect(),
+                    property_tracks: body
+                        .rest
+                        .property_tracks
+                        .into_iter()
+                        .map(PropertyTrackV3::upgrade)
+                        .collect(),
+                    root_motion: body.rest.root_motion,
+                    node_animation,
+                })
             }
-        };
-        Some(crate::compress::CompressedClip {
-            name: body.rest.name,
-            duration: body.rest.duration,
-            sample_rate: body.rest.sample_rate,
-            tracks: body.joints,
-            morph_tracks: Vec::new(),
-            notifies: body.rest.notifies,
-            curves: body.rest.curves,
-            property_tracks: body.rest.property_tracks,
-            root_motion: body.rest.root_motion,
-            node_animation,
-        })
+            4 => {
+                let (body, node_animation) = match postcard::from_bytes::<CookedClipBody>(body).ok()? {
+                    CookedClipBody::Raw(_) | CookedClipBody::RawNodes(..) => return None,
+                    CookedClipBody::Compressed(body) => (body, None),
+                    CookedClipBody::CompressedNodes(body, nodes) => {
+                        nodes.validate().ok()?;
+                        (body, Some(nodes))
+                    }
+                };
+                Some(crate::compress::CompressedClip {
+                    name: body.rest.name,
+                    duration: body.rest.duration,
+                    sample_rate: body.rest.sample_rate,
+                    tracks: body.joints,
+                    morph_tracks: Vec::new(),
+                    notifies: body.rest.notifies,
+                    curves: body.rest.curves,
+                    property_tracks: body.rest.property_tracks,
+                    root_motion: body.rest.root_motion,
+                    node_animation,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The version of a cooked clip payload: the one [`Self::decode_cooked_payload`] reads it as,
@@ -1313,8 +1589,9 @@ impl AnimationClip {
             }
         };
         let versioned: Result<Self, postcard::Error> = match claimed {
-            2 => postcard::from_bytes::<ClipBase>(body).map(ClipBase::into_clip),
-            3 => postcard::from_bytes::<CookedClipBody>(body).and_then(CookedClipBody::into_clip),
+            2 => postcard::from_bytes::<ClipBaseV3>(body).map(ClipBaseV3::into_clip),
+            3 => postcard::from_bytes::<CookedClipBodyV3>(body).and_then(CookedClipBodyV3::into_clip),
+            4 => postcard::from_bytes::<CookedClipBody>(body).and_then(CookedClipBody::into_clip),
             _ => Err(postcard::Error::DeserializeBadEncoding),
         };
         match versioned {
@@ -1559,11 +1836,13 @@ mod tests {
                 time: 0.5,
                 name: "a".into(),
                 payload: None,
+                duration: None,
             },
             Notify {
                 time: 1.5,
                 name: "b".into(),
                 payload: Some("(damage: 10)".into()),
+                duration: None,
             },
         ];
         let mut fired = Vec::new();
@@ -1590,11 +1869,13 @@ mod tests {
                 time: 1.8,
                 name: "tail".into(),
                 payload: None,
+                duration: None,
             },
             Notify {
                 time: 0.2,
                 name: "head".into(),
                 payload: None,
+                duration: None,
             },
         ];
         let mut fired = Vec::new();
@@ -1683,6 +1964,7 @@ mod tests {
             time: 1.25,
             name: "mid".into(),
             payload: None,
+            duration: None,
         });
         let slice = clip.slice("mid", 1.0, 2.0);
         assert!((slice.duration - 1.0).abs() < 1e-6);
@@ -2115,6 +2397,7 @@ mod tests {
                 time,
                 name: format!("at{time}"),
                 payload: None,
+                duration: None,
             })
             .collect();
         clip

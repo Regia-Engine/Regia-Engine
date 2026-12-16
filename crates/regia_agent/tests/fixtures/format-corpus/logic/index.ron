@@ -11,7 +11,13 @@
             version: 2,
             file: "v2.ron",
             origin: "v07-fmt-logic-uianim (ADR-8900), the `logic-vars` fuzz target's fixture",
-            exercises: "the current version: typed entity_vars (int, string, bool) and world_vars (int, float) on a declared board, written with values of their types",
+            exercises: "v2: typed entity_vars (int, string, bool) and world_vars (int, float) on a declared board, written with values of their types",
+        ),
+        (
+            version: 3,
+            file: "v3.logic.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v3: editor comment frames (comment_frames) and reroute points (reroutes)",
         ),
     ],
 )

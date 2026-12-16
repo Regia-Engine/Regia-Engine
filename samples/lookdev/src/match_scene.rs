@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT-0
-//! A match-like scene for the chase bench (`do27_chase --match`): DO27's units, parked vehicles,
+//! A match-like scene for the chase bench (`partner_chase --match`): a partner game's units, parked vehicles,
 //! buildings and props from the content mirror placed along the Switchbacks route at a live
-//! match's counts, with local lights, VFX emitters and decals (DO27 tester item gpu-cost-midhigh).
+//! match's counts, with local lights, VFX emitters and decals (a partner game tester item gpu-cost-midhigh).
 //!
-//! The census chase (`do27_chase --census`) draws the map, its terrain, the scatter rocks and the
+//! The census chase (`partner_chase --census`) draws the map, its terrain, the scatter rocks and the
 //! set pieces: no units, no local lights, no glass. A tester's live match drew 2,600-4,100
 //! objects out of 3,700-5,400 submitted mesh instances, with 24 local lights (up to 32) and
 //! 730-1,020 shadow casters, and its GPU time hardly moved when the draws fell tenfold: the
@@ -19,7 +19,7 @@
 //! - [`MatchLayout::instance_hash`] hashes the instance list of a frame, so two runs can be
 //!   checked to draw the same scene.
 //!
-//! Shadow casters: DO27 casts from its near objects only (730-1,020 of 3,700-5,400). The bench
+//! Shadow casters: a partner game casts from its near objects only (730-1,020 of 3,700-5,400). The bench
 //! does the same: an instance whose origin lies within [`MatchPlan::caster_range_m`] of the eye
 //! casts, the rest do not ([`MatchLayout::casts`]).
 //!
@@ -100,7 +100,7 @@ pub struct MatchAsset {
 
 /// An object farther than these lateral distances from the road (beyond its own radius) draws
 /// its LOD1 / LOD2 parts, where the asset has them: the camera drives the road, so the lateral
-/// distance is about the viewing distance. DO27 switches LODs by screen size; these distances
+/// distance is about the viewing distance. A partner game switches LODs by screen size; these distances
 /// keep near objects at LOD0, as a chase camera sees them.
 pub const LOD_FROM_M: [f32; 2] = [35.0, 80.0];
 
@@ -200,7 +200,7 @@ pub fn pick_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The match's assets in a DO27 content drop, sorted by kind then name: Rem units and buildings
+/// The match's assets in a partner content drop, sorted by kind then name: Rem units and buildings
 /// (the `_a52` directories and `arsenal_pods` are left out: pods are a unit's loadout, and the
 /// A52 directories reuse the Rem parts), [`VEHICLES`] as [`crate::hero::catalog`] lists them,
 /// and every prop's `v1`. Assets without a part are dropped.
@@ -262,7 +262,7 @@ fn kind_rank(kind: MatchKind) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// How many of what, and where (`do27_chase --match`).
+/// How many of what, and where (`partner_chase --match`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatchPlan {
     /// Placement seed.
@@ -642,7 +642,7 @@ impl Fnv {
     }
 }
 
-/// `do27_chase --match`'s switches ([`crate::chase::ChaseOptions::match_scene`]).
+/// `partner_chase --match`'s switches ([`crate::chase::ChaseOptions::match_scene`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatchOptions {
     /// Counts and placement.

@@ -519,7 +519,7 @@ mod tests {
 "##;
 
     const HUD: &str = r##"(
-    version: 12,
+    version: 13,
     // The player's bars.
     root: (
         name: "Hud",
@@ -754,7 +754,7 @@ mod tests {
         let ui = dir.join("assets/ui");
         let doc_path = ui.join("generated.ui.ron");
         let initial = r##"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [

@@ -2,7 +2,7 @@
 //! Minimum-spec device profiles: what the renderer may require of the GPU
 //! (`specs/13` § 2, work item `minspec-features`).
 //!
-//! Regia Engine is developed on Blackwell (RTX 5080/5090) and lavapipe, but DO27's Steam players
+//! Regia Engine is developed on Blackwell (RTX 5080/5090) and lavapipe, but a partner game's Steam players
 //! have older cards. A [`MinspecProfile`] captures what a tier of real GPUs exposes, so a
 //! device can be created — on any adapter, in tests on lavapipe — with the limits and
 //! features of that tier clamped in: every wgpu limit is min()'d with the profile's number,
@@ -37,7 +37,7 @@ use wgpu::{Features, Limits};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MinspecProfile {
     /// NVIDIA Pascal desktop (GTX 10xx) via the current driver, and Ampere (RTX 30xx),
-    /// which exposes the same or more. The floor of DO27's desktop Steam hardware.
+    /// which exposes the same or more. The floor of a partner game's desktop Steam hardware.
     Pascal,
     /// A mid-range Android Vulkan 1.1 tier (Adreno 7xx / Mali-G7xx class): the floor of the
     /// mobile quality presets. Every limit is min()'d with a conservative mobile floor — below

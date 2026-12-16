@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A thin, close caster's sun shadow at hero distance against the path tracer.
 //!
-//! DO27's X-12 side hero shot: a 9 m camera, the hull's fin standing a few tens of centimetres
+//! A partner game's X-12 side hero shot: a 9 m camera, the hull's fin standing a few tens of centimetres
 //! off the cargo box, a 35° sun lighting the box at n·l ≈ 0.45. The path tracer and Cycles
 //! print the fin's crisp triangle; the raster's sun PCSS (Desktop High) used a 1° sun and a
 //! 1.5-texel filter floor, which rounded it.

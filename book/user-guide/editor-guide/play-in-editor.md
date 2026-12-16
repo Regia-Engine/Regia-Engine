@@ -46,3 +46,12 @@ focusable button or checkbox. Click the picture, or reach it with Tab, to send k
 only (Tab and the arrows go to the game too); **Shift+F1** gives the keyboard back to the editor. Closing the tab
 leaves the process running. Details: [PIE with several clients and net stats § Game
 tabs](../../agents/pie-net.md#game-tabs).
+
+## Sessions
+
+**Sessions** (panel id `sessions`) lists this editor's play, your other launches, other users, and
+standalone `host:port` rows. A lost row is drawn in the theme's weak text and keeps its error. Pick
+one or more rows to point the Profiler, the Output Log, the Console and the Tests panel at those
+instances. **LAN discovery**, **Add**, **Open in Tracy**, **Claim** and **Release** are on the same
+panel. **Open in Tracy** stays disabled, and says why, until that build was launched with Tracy.
+Agent methods and the frame summary: [Profiling a launched or remote game](../../agents/remote-profiling.md).

@@ -416,7 +416,7 @@ fn sim_interval(device: &RenderDevice, data: &SceneData, sim_ms: usize, threaded
     if threaded {
         let settings = RenderThreadSettings {
             frames_in_flight: IN_FLIGHT,
-            ..RenderThreadSettings::default()
+            queued_frames: 1,
         };
         let view = &view;
         let stamps = &mut stamps;

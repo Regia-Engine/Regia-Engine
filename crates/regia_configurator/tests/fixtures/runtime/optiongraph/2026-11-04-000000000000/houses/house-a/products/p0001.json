@@ -205,8 +205,8 @@
   ],
   "canonical_of": null,
   "cart": {
-    "mode": "shopify_lines",
-    "platform": "shopify"
+    "mode": "storefront_lines",
+    "platform": "storefront"
   },
   "content_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "design_key": "house-a/d0001",

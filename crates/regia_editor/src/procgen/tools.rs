@@ -52,6 +52,17 @@ impl ToolKind {
         }
     }
 
+    /// The tool's label in the editor's language (the panel's tool picker).
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Path => tr!("ed-procgen-tool-path", "path"),
+            Self::Area => tr!("ed-procgen-tool-area", "area"),
+            Self::Paint => tr!("ed-procgen-tool-paint", "paint"),
+            Self::Box => tr!("ed-procgen-tool-box", "box"),
+        }
+    }
+
     /// Parses a name.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {

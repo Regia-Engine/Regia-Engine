@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-log/src/session.rs, commit d6ed37677), ADR-8012.
 //! NL-07 acceptance: peer-local checkpoints, session recovery, and developer gates.
 use regia_core::log::{
     devenv,

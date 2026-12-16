@@ -267,8 +267,33 @@ pub fn dirty_documents(world: &World) -> Vec<DirtyDoc> {
             note,
         });
     }
+    // Extension edits held outside the world (ADR-14939): Save flushes them into the level and
+    // saves it.
+    let flushable: Vec<String> = crate::extension::document_hooks::hooks(world)
+        .into_iter()
+        .filter(|(_, desc)| desc.flush.is_some())
+        .map(|(_, desc)| desc.id)
+        .collect();
+    for hook in crate::extension::document_hooks::unsaved(world) {
+        let can_save = !prefab_mode && flushable.contains(&hook.id);
+        out.push(DirtyDoc {
+            id: format!("{EXTENSION_PREFIX}{}", hook.id),
+            kind: "extension".to_string(),
+            label: hook.title,
+            path: None,
+            can_save,
+            note: Some(if can_save {
+                hook.detail
+            } else {
+                format!("{}: save it from its extension", hook.detail)
+            }),
+        });
+    }
     out
 }
+
+/// The id prefix of an extension's unsaved-edits row (`ext:<hook id>`).
+pub const EXTENSION_PREFIX: &str = "ext:";
 
 /// Every document with unsaved edits and the shell's rows ([`ShellDocuments`]): what
 /// `editor.save_all` lists.
@@ -305,22 +330,31 @@ impl SaveOutcome {
     }
 }
 
+/// Saves the open level as its Save All row does (an untitled level parks under `assets/`).
+fn save_level_row(world: &mut World) -> Result<(), String> {
+    let untitled = world
+        .get_resource::<crate::level_io::OpenLevel>()
+        .is_none_or(|open| open.path.is_none());
+    let params = match (untitled, crate::mesh_source::project_root(world)) {
+        (true, Some(root)) => {
+            let parked = crate::level_io::free_untitled_level_path(&root.join("assets"));
+            json!({ "path": display_path(Some(&root), &parked) })
+        }
+        _ => json!({}),
+    };
+    crate::agent_ext::editor_save_level(world, &params)
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
 fn save_one(world: &mut World, doc: &DirtyDoc) -> Result<(), String> {
     match doc.kind.as_str() {
-        "level" => {
-            let untitled = world
-                .get_resource::<crate::level_io::OpenLevel>()
-                .is_none_or(|open| open.path.is_none());
-            let params = match (untitled, crate::mesh_source::project_root(world)) {
-                (true, Some(root)) => {
-                    let parked = crate::level_io::free_untitled_level_path(&root.join("assets"));
-                    json!({ "path": display_path(Some(&root), &parked) })
-                }
-                _ => json!({}),
-            };
-            crate::agent_ext::editor_save_level(world, &params)
-                .map(|_| ())
-                .map_err(|e| e.message)
+        "level" => save_level_row(world),
+        "extension" => {
+            let hook = doc.id.strip_prefix(EXTENSION_PREFIX).unwrap_or(&doc.id);
+            crate::extension::document_hooks::flush(world, hook)?;
+            // The flush moved the edits into the level; the level save writes them.
+            save_level_row(world)
         }
         _ => {
             // The editor's own save, through the hook it registered (P-147, ADR-8147).

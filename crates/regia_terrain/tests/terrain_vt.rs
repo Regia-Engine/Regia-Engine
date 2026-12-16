@@ -448,7 +448,7 @@ fn a_held_view_converges_and_matches_the_uncached_frame() {
             .collect()
     };
     // Floors a little under what lavapipe measures (no TAA here, so the texel
-    // reconstruction shows more than on the DO27 plates).
+    // reconstruction shows more than on the partner game plates).
     for (cache, floor) in [
         (VtCache::Lighting, 0.999),
         (VtCache::Relief, 0.995),
@@ -654,7 +654,7 @@ fn vt_served_pixels_keep_the_horizon_visibility_of_the_fill() {
 
 #[test]
 fn a_jittering_sun_and_ambient_do_not_flush_and_a_sun_turn_does() {
-    // A host re-sends the sun and the ambient every frame with float drift (DO27's shell
+    // A host re-sends the sun and the ambient every frame with float drift (a partner game's shell
     // recomputes them from a light focus that follows the camera): ±1e-4 rad on the sun and
     // ±1e-4 relative on its illuminance and the ambient must keep the pages (the content key's
     // hysteresis, `VT_SUN_TOLERANCE_RAD` = 0.1°); a 2° turn must flush.
@@ -794,7 +794,7 @@ struct ParityRow {
 }
 
 /// The view of the parity table: `mid` is the lab view (60–250 m), `wide` looks across the map
-/// from higher up (100–400 m), the kind of view where DO27's plates measured 30.8 / 31.4 dB.
+/// from higher up (100–400 m), the kind of view where a partner game's plates measured 30.8 / 31.4 dB.
 fn parity_light(view: &str, anisotropy: u8) -> Light {
     let (eye, target) = match view {
         "wide" => ([0.0, 70.0, -200.0], [0.0, 0.0, 60.0]),

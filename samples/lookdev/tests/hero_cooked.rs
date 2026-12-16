@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT-0
 //! A cooked material reproduces what the hero harness draws from the glTF.
 //!
-//! DO27's X12 canopy (`KHR_materials_transmission`, `_volume`, `_ior`) and a building (packed ORM,
+//! A partner game's X12 canopy (`KHR_materials_transmission`, `_volume`, `_ior`) and a building (packed ORM,
 //! `KHR_materials_emissive_strength` lamps) go through the engine's import mapping
 //! (`regia_asset_pipeline::gltf_materials`), the cooked material payload (postcard,
 //! `COOKED_MATERIAL_VERSION`) and the runtime bridge (`LabMaterial::from_authored_resolved`).
 //! Rendered with the same textures as the harness's direct glTF mapping, the frames are
 //! pixel-identical. Texture compression is not under test (both sides get the source PNGs).
 //!
-//! Needs `REGIA_DO27_CONTENT`; without it the test passes after a note.
+//! Needs `REGIA_PARTNER_CONTENT`; without it the test passes after a note.
 
 use lookdev::hero::{self, HeroAsset};
 use regia_asset::CookedStandardMaterial;
@@ -94,8 +94,8 @@ fn cooked_materials(file: &std::path::Path, direct: &[LabMaterial]) -> Vec<LabMa
 
 #[test]
 fn cooked_hero_materials_render_like_the_direct_gltf() {
-    let Some(content) = lookdev::do27::content_dir() else {
-        eprintln!("REGIA_DO27_CONTENT is not set: the hero cook comparison needs DO27's drop");
+    let Some(content) = lookdev::partner::content_dir() else {
+        eprintln!("REGIA_PARTNER_CONTENT is not set: the hero cook comparison needs a partner game's drop");
         return;
     };
     let device = regia_terrain::gpu::headless_bcn_device().expect("device");

@@ -16,6 +16,8 @@ name = "naga"
 version = "30.0.1"
 authors = ["gfx-rs developers"]
 build = "build.rs"
+# Regia patch (ADR-14772): lets direct dependents read DEP_REGIA_NAGA_API (build.rs).
+links = "regia_naga"
 exclude = [
     "bin/**/*",
     "tests/**/*",

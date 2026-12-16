@@ -141,7 +141,7 @@ identity, rejected batches, zero ticks, transient/bootstrapped divergence,
 integer percentile ranks, timing/hash isolation, repeated arena reset, cooldowns,
 simultaneous lethal attacks, invalid settings, process repeatability and errors.
 
-## DO27 switch
+## Partner switch
 
 Keep game bootstrap, game AI, content and full-state checksums with the host.
 Replace generic orchestration with these APIs after adapting `DetScenario`.

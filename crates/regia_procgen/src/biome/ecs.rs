@@ -523,6 +523,11 @@ pub fn capture_biomes_with(
                     });
                 }
             }
+            // A mesh body (ADR-14610): each triangle is a small lake at its highest corner, so the
+            // plan coverage is exact and holes or gaps between pieces stay dry.
+            regia_terrain::water_body::WaterShape::Mesh { vertices, indices } => {
+                push_mesh_lakes(&vertices, &indices, &mut water.lakes);
+            }
         }
     }
     let scatter = if with_scatter {
@@ -708,6 +713,35 @@ pub fn mark_readers_stale(world: &mut World, path: &str) -> usize {
         }
     }
     n
+}
+
+/// One level lake per triangle of a mesh water body, at the triangle's highest corner. A triangle
+/// with no area in plan (a wall) is skipped as the water queries skip it: its outline would be a
+/// segment, and the outline test counts points on the ring as inside.
+fn push_mesh_lakes(
+    vertices: &[regia_terrain::WaterMeshVertex],
+    indices: &[u32],
+    lakes: &mut Vec<WaterOutlineLake>,
+) {
+    use regia_terrain::water_body::mesh_shape::{MIN_PLAN_AREA, mesh_plan_area};
+    for t in indices.as_chunks::<3>().0 {
+        let (Some(a), Some(b), Some(c)) = (
+            vertices.get(t[0] as usize),
+            vertices.get(t[1] as usize),
+            vertices.get(t[2] as usize),
+        ) else {
+            continue;
+        };
+        if mesh_plan_area(vertices, t) <= MIN_PLAN_AREA {
+            continue;
+        }
+        let corners = [a.position, b.position, c.position];
+        lakes.push(WaterOutlineLake {
+            level: corners[0][1].max(corners[1][1]).max(corners[2][1]),
+            outline: corners.iter().map(|p| [p[0], p[2]]).collect(),
+            holes: Vec::new(),
+        });
+    }
 }
 
 /// A ribbon's banks as a closed XZ polygon: the left bank downstream, then the right bank back.
@@ -937,5 +971,46 @@ pub fn biome_grass_handoff(world: &mut World, mut seen: Local<GrassHandoffSeen>)
     };
     if changed {
         world.insert_resource(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regia_terrain::WaterMeshVertex;
+
+    #[test]
+    fn mesh_lakes_skip_walls_and_cover_only_the_plan_triangles() {
+        let vertices: Vec<WaterMeshVertex> = [
+            // A level square at 1 m over [0, 2] x [0, 2].
+            [0.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 1.0, 2.0],
+            [0.0, 1.0, 2.0],
+            // A wall standing on x = 4 from 0 to 5 m: a segment seen from above.
+            [4.0, 0.0, 0.0],
+            [4.0, 5.0, 0.0],
+            [4.0, 5.0, 2.0],
+        ]
+        .into_iter()
+        .map(WaterMeshVertex::at)
+        .collect();
+        let mut lakes = Vec::new();
+        push_mesh_lakes(&vertices, &[0, 1, 2, 0, 2, 3, 4, 5, 6, 0, 1, 99], &mut lakes);
+        assert_eq!(
+            lakes.len(),
+            2,
+            "two square halves; the wall and the bad index add none"
+        );
+        assert!(lakes.iter().all(|l| l.level == 1.0));
+        let snap = WaterSnap {
+            lakes,
+            ..WaterSnap::default()
+        };
+        let wet = |x: f32, y: f32, z: f32| snap.lakes.iter().any(|l| l.covers(x, y, z));
+        assert!(wet(1.0, 0.0, 1.5) && wet(1.5, 0.5, 0.5));
+        assert!(!wet(1.0, 1.5, 1.0), "ground above the level is dry");
+        assert!(!wet(4.0, 0.0, 1.0), "the wall's foot is dry ground");
+        assert!(!wet(3.0, 0.0, 1.0));
     }
 }

@@ -141,7 +141,7 @@ fn frame(sun_lux: f32, exposure_ev: f32, tilt_deg: f32, with_mesh: bool) -> Vec<
         ambient_lux: 12_000.0,
         double_sided: false,
         post: Some(post.clone()),
-        // A low sun (14°) from +X, as on DO27's Switchbacks plates.
+        // A low sun (14°) from +X, as on a partner game's Switchbacks plates.
         directional: DirectionalLightUniform::new([-0.97, -0.24, 0.0], [1.0, 0.72, 0.48], sun_lux),
         local_lights: Vec::new(),
         materials: vec![regia_render::LabMaterial {

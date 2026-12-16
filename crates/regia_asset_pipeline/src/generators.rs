@@ -8,7 +8,7 @@
 //! installs the outputs into the project (only the files whose bytes changed are rewritten, each
 //! atomically) and records provenance `generator + seed` in each output's `.meta`. [`verify`]
 //! re-runs the generators into staging directories and compares every byte with the project's
-//! copies: any changed, missing or extra file is a [`GenDiff`] (DO27's pack-doctor rule).
+//! copies: any changed, missing or extra file is a [`GenDiff`] (a partner game's pack-doctor rule).
 //!
 //! The command contract: the process starts in the project root with `REGIA_GEN_NAME`,
 //! `REGIA_GEN_SEED`, `REGIA_GEN_OUT` (the staging root) and `REGIA_PROJECT_DIR` set, and the

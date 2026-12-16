@@ -130,12 +130,27 @@ editor's session holds, counted the same way.
 | `editor.pie_net_key` | play | `{ key, down? }` | `{ client, key, down }` |
 | `editor.capture_viewport` | read | `{ client, width?, height? }` | `{ client, width, height, mime, png_base64, view, possessed, render_us }` |
 | `editor.hierarchy` | read | `{ client, root?, max_depth?, filter? }` | `{ roots, count, client }` |
-| `net.stats` | read | none | `{ role, now_ms, connections: [row], lines }` |
+| `net.stats` | read | none | `{ role, now_ms, connections: [row], lines, clock_steps_back }` |
 | `net.traffic` | read | none | `{ kinds: [kind row], total_out, total_in, messages, lines }` |
 
 `net.stats` and `net.traffic` work in any app that runs `NetSessionPlugin`, on a server: they read the loopback
 and simulated clients (`net.sim_clients`) of its session. In the editor, `editor.pie_net_state` returns the same
 `stats` and `traffic` objects for the PIE session.
+
+On a client session with a datagram transport, `net.stats` also reports `clock_steps_back`: the times the
+client's server-tick estimate stepped back to the server's tick (`NetClient::clock_steps_back`). That happens
+only after the server's tick syncs fell silent while the client was polling for longer than their usual spacing plus 8
+ticks and the server came back steady and more than 8 ticks behind the estimate: a server that stopped ticking for a
+while (a hitch, a debugger, a suspended host) and carried on from the tick it stopped at. The estimate steps back
+once, as soon as the client's clock filter holds only steady syncs from after the silence (eight syncs, two seconds at
+the default 250 ms spacing); it used to slew back at 5 %, twenty times the silence. Syncs queued while the client was
+not polling coalesce in one poll and do not trigger a step back (ADR-15913). A gap with a round trip that grew across
+it (a download queue on the way down delays the syncs too) is not counted and still slews. It is `null` on a server or
+an idle session.
+
+```json
+{ "role": "client", "now_ms": 48210, "connections": [], "lines": [], "clock_steps_back": 1 }
+```
 
 A stats **row** is `{ label, peer, state, simulated, rtt_ms, jitter_ms, loss_out, loss_in, bytes_out_per_s,
 bytes_in_per_s, packets_per_s, bytes_out, bytes_in, corrections_per_s, interp_delay_ms }`. `out` is client to

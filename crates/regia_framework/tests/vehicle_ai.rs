@@ -211,16 +211,30 @@ fn two_runs_give_identical_trajectories() {
 fn vehicle_ai_trajectory_pin() {
     let (hash, .., steps) = lap();
     println!("vehicle_ai trajectory pin: hash {hash:#018x}, {steps} steps");
+    let backend = PhysicsWorld::default().backend_info().name;
     // Pinned on x86_64 Linux: 1898 steps. The track and the
     // car are built with the platform's `sin`/`cos`/`atan2` and run through the default (per
     // instruction set, ADR-5176) physics build, so the hash is one value per platform: macOS on
     // Apple silicon has its own value, also 1898 steps (ADR-5550, ADR-5860).
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    const PIN: Option<u64> = Some(0xad7f_2d98_41bd_08b7);
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    const PIN: Option<u64> = Some(0x3f31_d79e_4717_af00);
-    if let Some(pin) = PIN {
-        assert_eq!(hash, pin, "trajectory pin moved: {hash:#018x}");
+    let pin = match backend {
+        "phys_v2" => {
+            assert_eq!(steps, 1898, "phys_v2 lap step count moved");
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                Some(0x1afa_45b3_d3fc_5c65)
+            } else {
+                None
+            }
+        }
+        _ => {
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            const RAPIER_PIN: Option<u64> = Some(0xad7f_2d98_41bd_08b7);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            const RAPIER_PIN: Option<u64> = Some(0x3f31_d79e_4717_af00);
+            RAPIER_PIN
+        }
+    };
+    if let Some(pin) = pin {
+        assert_eq!(hash, pin, "trajectory pin moved ({backend}): {hash:#018x}");
     }
 }
 

@@ -63,7 +63,10 @@ fn the_cooked_clip_is_compressed_within_the_spec_tolerances() {
         .expect("clip id");
     let bytes = std::fs::read(cache.join(regia_asset::cooked_file_name(id))).expect("cooked clip");
     let (_, payload) = regia_asset::decode_cooked_file(&bytes).expect("cooked file");
-    assert_eq!(AnimationClip::cooked_payload_version(payload), 3);
+    assert_eq!(
+        AnimationClip::cooked_payload_version(payload),
+        regia_animation::clip::CLIP_FORMAT_VERSION
+    );
     let compressed =
         AnimationClip::compressed_cooked_payload(payload).expect("the cook writes a compressed body");
 

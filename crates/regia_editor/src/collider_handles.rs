@@ -175,15 +175,19 @@ pub fn handles_for(collider: &Collider, body: Isometry) -> Vec<ColliderGrip> {
     }];
     match collider.shape {
         ColliderShape::Box { half_extents } => {
-            for a in 0..3_u8 {
-                let half = half_extents[usize::from(a)];
-                for positive in [true, false] {
-                    let dir = if positive { axis(a) } else { -axis(a) };
-                    out.push(ColliderGrip {
-                        kind: ColliderHandleKind::Extent { axis: a, positive },
-                        handle: grip(center, dir, half),
-                    });
-                }
+            let box_frame = crate::volume_handles::BoxFrame {
+                center,
+                rotation: frame.rotation,
+                half_extents,
+            };
+            for face_grip in crate::volume_handles::box_face_handles(box_frame) {
+                out.push(ColliderGrip {
+                    kind: ColliderHandleKind::Extent {
+                        axis: face_grip.face.axis,
+                        positive: face_grip.face.positive,
+                    },
+                    handle: face_grip.handle,
+                });
             }
         }
         ColliderShape::Sphere { radius } => {
@@ -226,19 +230,48 @@ pub fn apply_handle(
     kind: ColliderHandleKind,
     point: Vec3,
 ) -> Option<Collider> {
+    apply_handle_with_mode(collider, body, kind, point, true)
+}
+
+/// [`apply_handle`] with explicit box-face resize mode: when `symmetric` is `false`, dragging a
+/// box [`ColliderHandleKind::Extent`] moves only that face (shifting `collider.offset.translation`
+/// so the opposite face stays fixed and the entity transform stays put); when `symmetric` is
+/// `true`, both sides resize equally about the center.
+#[must_use]
+pub fn apply_handle_with_mode(
+    collider: &Collider,
+    body: Isometry,
+    kind: ColliderHandleKind,
+    point: Vec3,
+    symmetric: bool,
+) -> Option<Collider> {
     if !point.is_finite() {
         return None;
     }
-    let local = shape_frame(collider, body).inverse().transform_point(point);
+    let frame = shape_frame(collider, body);
+    let local = frame.inverse().transform_point(point);
     let mut next = collider.clone();
     match (kind, &mut next.shape) {
         (ColliderHandleKind::Offset, _) => {
             next.offset.translation = body.inverse().transform_point(point);
         }
         (ColliderHandleKind::Extent { axis, positive }, ColliderShape::Box { half_extents }) => {
-            let a = usize::from(axis.min(2));
-            let along = if positive { local[a] } else { -local[a] };
-            half_extents[a] = along.max(MIN_COLLIDER_SIZE);
+            let initial = crate::volume_handles::BoxFrame {
+                center: frame.translation,
+                rotation: frame.rotation,
+                half_extents: *half_extents,
+            };
+            let resized = crate::volume_handles::resize_box_face(
+                initial,
+                crate::volume_handles::BoxFace { axis, positive },
+                point,
+                symmetric,
+                MIN_COLLIDER_SIZE,
+            )?;
+            *half_extents = resized.half_extents;
+            if !symmetric {
+                next.offset.translation = body.inverse().transform_point(resized.center);
+            }
         }
         (ColliderHandleKind::Radius { axis }, ColliderShape::Sphere { radius }) => {
             *radius = local[usize::from(axis.min(2))].max(MIN_COLLIDER_SIZE);
@@ -275,15 +308,13 @@ pub fn outline_segments(collider: &Collider, body: Isometry) -> Vec<(Vec3, Vec3)
         }
     };
     match collider.shape {
-        ColliderShape::Box { half_extents: h } => {
-            let corner = |x: f32, y: f32, z: f32| at(Vec3::new(x * h.x, y * h.y, z * h.z));
-            for s in [-1.0, 1.0] {
-                for t in [-1.0, 1.0] {
-                    out.push((corner(-1.0, s, t), corner(1.0, s, t)));
-                    out.push((corner(s, -1.0, t), corner(s, 1.0, t)));
-                    out.push((corner(s, t, -1.0), corner(s, t, 1.0)));
-                }
-            }
+        ColliderShape::Box { half_extents } => {
+            let box_frame = crate::volume_handles::BoxFrame {
+                center: frame.translation,
+                rotation: frame.rotation,
+                half_extents,
+            };
+            out.extend(crate::volume_handles::box_outline_segments(box_frame));
         }
         ColliderShape::Sphere { radius } => {
             circle(&mut out, Vec3::ZERO, Vec3::X, Vec3::Y, radius);
@@ -411,6 +442,12 @@ pub fn begin_drag(world: &mut World, entity: Entity, kind: ColliderHandleKind) -
 /// Moves the dragged grip to the world point `point`, previewing on the entity. Returns whether the
 /// collider changed.
 pub fn update_drag(world: &mut World, point: Vec3) -> bool {
+    update_drag_with_mode(world, point, true)
+}
+
+/// [`update_drag`] with explicit box-face resize mode (`symmetric = false` resizes one face from
+/// the initial box at drag start; `symmetric = true` resizes both sides about the initial center).
+pub fn update_drag_with_mode(world: &mut World, point: Vec3, symmetric: bool) -> bool {
     let Some(drag) = world
         .get_resource::<ColliderHandleTool>()
         .and_then(|tool| tool.drag.clone())
@@ -421,7 +458,7 @@ pub fn update_drag(world: &mut World, point: Vec3) -> bool {
     let Some(current) = world.get::<Collider>(drag.entity).cloned() else {
         return false;
     };
-    let Some(next) = apply_handle(&current, body, drag.kind, point) else {
+    let Some(next) = apply_handle_with_mode(&drag.old, body, drag.kind, point, symmetric) else {
         return false;
     };
     if next == current {
@@ -509,6 +546,11 @@ pub fn viewport_input(
     let Some(event) = crate::handles::handles(ui, view, rect, id, &shapes, &SnapSet::empty()) else {
         return false;
     };
+    // Trigger volumes (sensor colliders) resize one side by default and symmetrically with Alt,
+    // matching every other volume kind (ADR-14141). Solid colliders keep their symmetric default
+    // (ADR-2696) and switch to one-sided with Alt.
+    let alt = ui.input(|i| i.modifiers.alt);
+    let symmetric = if collider.sensor { alt } else { !alt };
     match event.phase {
         DragPhase::Hover => {}
         DragPhase::Begin => {
@@ -517,10 +559,10 @@ pub fn viewport_input(
             }
         }
         DragPhase::Drag => {
-            update_drag(world, event.position);
+            update_drag_with_mode(world, event.position, symmetric);
         }
         DragPhase::End => {
-            update_drag(world, event.position);
+            update_drag_with_mode(world, event.position, symmetric);
             end_drag(world);
         }
     }

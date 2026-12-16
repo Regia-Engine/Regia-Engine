@@ -119,12 +119,18 @@ pub fn mix(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .get_resource::<regia_audio::AudioResumeRetry>()
         .copied()
         .unwrap_or_default();
+    let focus_policy = world
+        .get_resource::<regia_audio::AudioFocusPolicy>()
+        .copied()
+        .unwrap_or_default();
     let mut audio = world.resource_mut::<Audio>();
     let output = json!({
         "suspended": audio.output_suspended(),
         "resume": retry.state(),
         "resume_failures": retry.failures(),
         "resume_retry_in_frames": retry.next_in_frames(),
+        "focus_policy": crate::audio_focus::focus_policy_json(focus_policy),
+        "focus_duck_db": audio.focus_duck_db(),
     });
     let buses: Vec<Value> = audio.bus_status().iter().map(bus_json).collect();
     let out = json!({

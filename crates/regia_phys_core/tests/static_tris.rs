@@ -1817,3 +1817,70 @@ fn column_candidates_agree_when_thin_triangle_barycentrics_cancel() {
         );
     }
 }
+
+#[test]
+fn height_on_tri_and_geom_siblings_reject_nan_inputs() {
+    use regia_phys_core::geom::height::{HeightPatchView, sample_patch_slice};
+
+    let tri = [[0.0, 40.0, 0.0], [80.0, 40.0, 0.0], [0.0, 40.0, 80.0]];
+    assert_eq!(
+        height_on_tri(tri[0], tri[1], tri[2], 10.0, 10.0, 1e-5),
+        Some(40.0)
+    );
+    assert_eq!(height_on_tri(tri[0], tri[1], tri[2], f32::NAN, 10.0, 1e-5), None);
+    assert_eq!(height_on_tri(tri[0], tri[1], tri[2], 10.0, f32::NAN, 1e-5), None);
+    assert_eq!(height_on_tri(tri[0], tri[1], tri[2], 10.0, 10.0, f32::NAN), None);
+
+    // A NaN x or z in any triangle corner must return None.
+    for corner in 0..3 {
+        for axis in [0usize, 2] {
+            let mut bad = tri;
+            bad[corner][axis] = f32::NAN;
+            assert_eq!(
+                height_on_tri(bad[0], bad[1], bad[2], 10.0, 10.0, 1e-5),
+                None,
+                "corner {corner} axis {axis} NaN"
+            );
+        }
+    }
+
+    // Sibling: sample_patch_slice must return None for NaN query or origin coordinates.
+    let samples = [1.0f32, 2.0, 3.0, 4.0];
+    let view = HeightPatchView {
+        origin: [0.0, 0.0],
+        spacing: 2.0,
+        cols: 2,
+        rows: 2,
+        samples: &samples,
+        unset_sentinel: -1.0e9,
+        edge_radius_sq: 0.25,
+    };
+    assert!(sample_patch_slice(&view, 1.0, 1.0).is_some());
+    assert_eq!(sample_patch_slice(&view, f32::NAN, 1.0), None);
+    assert_eq!(sample_patch_slice(&view, 1.0, f32::NAN), None);
+
+    // Sibling: StaticTriSet::segment_hit_with rejects NaN ray direction even with a custom index.
+    let set = StaticTriSet::new(&[tri], &[]).expect("valid triangle");
+    let linear = LinearIndex(&set);
+    let mut scratch = Vec::new();
+    assert_eq!(
+        set.segment_hit_with(&linear, [10.0, 50.0, 10.0], [f32::NAN, -20.0, 0.0], &mut scratch),
+        None
+    );
+
+    // Sibling: HeightGrid::is_in_vertex_cone rejects NaN normals and NaN tolerance.
+    use regia_phys_core::geom::height::{Diagonal, GridFrame, HeightGrid, HeightInterp};
+    use regia_phys_core::geom::tri_source::TriangleSource;
+    use regia_phys_core::linalg::Vec3;
+    let hg = HeightGrid::new(
+        GridFrame::default(),
+        HeightInterp::two_triangle(Diagonal::Rising),
+        2,
+        2,
+        vec![0.0; 4],
+    )
+    .expect("flat height grid");
+    assert!(hg.is_in_vertex_cone(0, 0, Vec3::new(0.0, 1.0, 0.0), 0.1));
+    assert!(!hg.is_in_vertex_cone(0, 0, Vec3::new(f32::NAN, 1.0, 0.0), 0.1));
+    assert!(!hg.is_in_vertex_cone(0, 0, Vec3::new(0.0, 1.0, 0.0), f32::NAN));
+}

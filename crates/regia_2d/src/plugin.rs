@@ -222,6 +222,7 @@ impl Plugin for Sprite2dPlugin {
         regia_ecs::spawn_order::track_spawn_order::<TileMap>(app.world_mut());
         app.init_resource::<SpriteAssets>()
             .init_resource::<crate::autotile::AutoTiles>()
+            .init_resource::<crate::scene_tiles::SceneTilePrefabs>()
             .init_resource::<View2d>()
             .insert_resource(pass)
             .register_type::<Sprite>()
@@ -236,7 +237,11 @@ impl Plugin for Sprite2dPlugin {
             .add_systems(Update, (resolve_sprite_clips, play_sprite_clips).chain())
             .add_systems(
                 PostUpdate,
-                (load_2d_assets, extract_2d_frame)
+                (
+                    load_2d_assets,
+                    crate::scene_tiles::sync_scene_tiles,
+                    extract_2d_frame,
+                )
                     .chain()
                     .after(PostUpdateSet::TransformPropagate),
             )

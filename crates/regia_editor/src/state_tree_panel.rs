@@ -535,8 +535,17 @@ pub fn pump(edit: &mut World, session: Option<&mut PieSession>) {
 }
 
 fn draw(ui: &mut egui::Ui, panel: &mut StateTreePanel) {
-    let detail = format!("{} trees", panel.total);
-    header(ui, "State Trees", panel.source, &detail);
+    let detail = tr!(
+        "ed-state-tree-panel-trees-count",
+        "{ $count } trees",
+        count = panel.total
+    );
+    header(
+        ui,
+        &tr!("ed-state-tree-panel-state-trees", "State Trees"),
+        panel.source,
+        &detail,
+    );
     if panel.trees.is_empty() {
         ui.weak(tr!(
             "ed-state-tree-panel-no-entity-carries-a-statetree",

@@ -43,9 +43,6 @@ use crate::viewport_agent::Handler;
 /// The type path of the entity name component (a record field in scene files).
 const NAME_PATH: &str = "regia_scene::components::Name";
 
-/// Frames between two refreshes of the marks while edits keep coming (a gizmo drag).
-const MARK_REFRESH_FRAMES: u64 = 15;
-
 /// A failed level variant operation: a stable reason (the agent's `data.reason`) and a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelVariantEditError {
@@ -434,9 +431,11 @@ pub fn save_variant(world: &mut World, open: &OpenLevel, path: &Path) -> Result<
     Ok(())
 }
 
-/// Refreshes the cached differences the marks read: after an edit (the undo state moved), at most
-/// once every `MARK_REFRESH_FRAMES` frames. Call with the panel's frame number.
+/// Refreshes the cached differences the marks read whenever the undo state moved (immediately
+/// after an edit, undo or redo; idle frames return without diffing). Call with the panel's frame
+/// number.
 pub fn refresh_marks(world: &mut World, frame: u64) {
+    let _span = tracing::debug_span!(target: "regia_editor", "level_variant.refresh_marks").entered();
     if !is_variant_open(world) {
         return;
     }
@@ -449,9 +448,7 @@ pub fn refresh_marks(world: &mut World, frame: u64) {
         .and_then(|s| s.marks.as_ref())
     {
         None => true,
-        Some((old_state, old_frame, _)) => {
-            *old_state != state && frame.saturating_sub(*old_frame) >= MARK_REFRESH_FRAMES
-        }
+        Some((old_state, _, _)) => *old_state != state,
     };
     if !stale {
         return;
@@ -517,9 +514,15 @@ pub fn inspector_entity_header(ui: &mut egui::Ui, world: &mut World, entity: Ent
     ui.horizontal(|ui| {
         ui.strong("\u{25c6}");
         ui.label(if mark == EntityMark::Added {
-            "Added by this level variant"
+            tr!(
+                "ed-level-variant-added-by-this-level-variant",
+                "Added by this level variant"
+            )
         } else {
-            "Differs from the base level"
+            tr!(
+                "ed-level-variant-differs-from-the-base-level",
+                "Differs from the base level of this level variant"
+            )
         });
         if crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_REVERT_LEVEL_VARIANT_ENTITY)
             .clicked()

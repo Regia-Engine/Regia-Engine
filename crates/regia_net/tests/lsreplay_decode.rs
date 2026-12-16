@@ -3,7 +3,7 @@
 //! without a panic, and a counting allocator shows the reader never sizes a buffer from a length
 //! field: the bytes allocated while decoding are bounded by the input's length for every mutation,
 //! including ones that write huge counts and lengths into it. Hostile cases adapted as
-//! requirements from DO27's hostile replay test (a string-length bomb, a count bomb).
+//! Hostile inputs include oversized string lengths and record counts.
 //!
 //! Its own test binary: it installs a counting global allocator. Seeded, no wall clock.
 

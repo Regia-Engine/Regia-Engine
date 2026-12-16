@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use regia_app::prelude::*;
 use regia_terrain::overview::{
-    MARKER_RGB, OverviewFit, OverviewMarker, OverviewProgress, OverviewSettings, PlacedMarker,
-    RegisteredOverview, bake_overview_registered, draw_markers,
+    IMPASSABLE_HATCH_PIXELS, IMPASSABLE_RGB, MARKER_RGB, OverviewFit, OverviewLayer, OverviewMarker,
+    OverviewProgress, OverviewSettings, PlacedMarker, RegisteredOverview, SLOPE_RAMP_MAX_DEG, SLOPE_RAMP_RGB,
+    bake_overview_registered, draw_markers,
 };
 use regia_terrain::overview_artifact::{OverviewJob, descriptor_path, publish_overview};
 use regia_terrain::source::{
@@ -707,6 +708,8 @@ struct BakeParams {
     contrast: Option<f32>,
     frame_pixels: Option<u32>,
     fit: Option<String>,
+    layer: Option<String>,
+    passable_max_slope_deg: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -721,10 +724,12 @@ struct MarkerParams {
 }
 
 /// The overview settings of a `terrain.bake_overview` request (`overview` object, ADR-8063; `fit`,
-/// ADR-8596), the same for the agent, `regia terrain overview` and the editor's overview job.
+/// ADR-8596; `layer` and `passable_max_slope_deg`, ADR-14179), the same for the agent,
+/// `regia terrain overview` and the editor's overview job.
 ///
 /// # Errors
-/// `invalid_params` for an unknown field or fit name.
+/// `invalid_params` for an unknown field, fit name, layer name or out-of-range
+/// `passable_max_slope_deg`.
 pub fn overview_settings(params: &Value) -> Result<OverviewSettings, RpcError> {
     let args: BakeParams =
         serde_json::from_value(params.get("overview").cloned().unwrap_or_else(|| json!({})))
@@ -759,6 +764,21 @@ pub fn overview_settings(params: &Value) -> Result<OverviewSettings, RpcError> {
             ))
         })?;
     }
+    if let Some(name) = args.layer {
+        settings.layer = OverviewLayer::parse(&name).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "overview settings: layer must be \"shaded\" or \"slope\", not {name:?}"
+            ))
+        })?;
+    }
+    if let Some(max) = args.passable_max_slope_deg
+        && !(max > 0.0 && max < 90.0)
+    {
+        return Err(RpcError::invalid_params(format!(
+            "overview settings: passable_max_slope_deg must be finite and between 0 and 90 exclusive, not {max}"
+        )));
+    }
+    settings.passable_max_slope_deg = args.passable_max_slope_deg;
     Ok(settings)
 }
 
@@ -829,6 +849,21 @@ fn overview_error(e: &regia_terrain::source::SourceError) -> RpcError {
     }
 }
 
+/// How to read a slope layer's colors and the passability hatch (ADR-14179), `null` for a shaded
+/// bake without a hatch.
+fn slope_legend_json(settings: &OverviewSettings) -> Value {
+    if settings.layer == OverviewLayer::Shaded && settings.passable_max_slope_deg.is_none() {
+        return Value::Null;
+    }
+    json!({
+        "ramp_max_deg": SLOPE_RAMP_MAX_DEG,
+        "ramp_rgb": SLOPE_RAMP_RGB,
+        "passable_max_slope_deg": settings.passable_max_slope_deg,
+        "impassable_rgb": IMPASSABLE_RGB,
+        "hatch_pixels": IMPASSABLE_HATCH_PIXELS,
+    })
+}
+
 /// The mapping, legend and markers of a bake as the agent reports them (the descriptor's fields).
 fn overview_layout_json(
     baked: &RegisteredOverview,
@@ -896,6 +931,7 @@ pub fn publish_project_overview(
     let _span = tracing::info_span!(target: "regia_agent", "terrain_source.publish_overview").entered();
     let output = required(params, "output")?;
     let settings = overview_settings(params)?;
+    let slope_legend = slope_legend_json(&settings);
     let (file, _) = overview_output(root, params)?;
     let read = read_project_source(root, policy, params)?;
     let job = OverviewJob {
@@ -922,7 +958,9 @@ pub fn publish_project_overview(
         "width": d["image"]["width"], "height": d["image"]["height"], "bytes": d["image"]["bytes"],
         "north_up": true, "missing_pixels": d["image"]["missing_pixels"],
         "missing_rgb": regia_terrain::overview::MISSING_RGB,
-        "fit": d["settings"]["fit"], "mapping": d["mapping"], "legend": d["legend"], "markers": d["markers"],
+        "fit": d["settings"]["fit"], "layer": d["settings"].get("layer").cloned().unwrap_or_else(|| json!("shaded")),
+        "slope_legend": slope_legend,
+        "mapping": d["mapping"], "legend": d["legend"], "markers": d["markers"],
         "registered": true, "descriptor": descriptor_rel, "cached": published.cached,
         "cache_key": d["cache_key"],
     }))
@@ -967,7 +1005,8 @@ pub(crate) fn bake(world: &World, params: &Value) -> Result<Value, RpcError> {
     let mut reply = json!({ "source": summary(&source, limits), "output": output, "width": settings.size[0],
         "height": settings.size[1], "bytes": png.len(), "north_up": true,
         "missing_pixels": baked.image.missing_pixels(), "missing_rgb": regia_terrain::overview::MISSING_RGB,
-        "fit": settings.fit.as_str(), "registered": false });
+        "fit": settings.fit.as_str(), "layer": settings.layer.as_str(),
+        "slope_legend": slope_legend_json(&settings), "registered": false });
     if let (Some(reply), Value::Object(layout)) = (
         reply.as_object_mut(),
         overview_layout_json(&baked, &placed, &markers),

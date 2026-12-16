@@ -44,7 +44,7 @@ pub(crate) fn patch_error(e: &HeightPatchError) -> RpcError {
     )
 }
 
-/// The DO27 contract's refusals (`heights_mm`, ADR-7585): its own codes, or the patch codes.
+/// The partner contract's refusals (`heights_mm`, ADR-7585): its own codes, or the patch codes.
 fn edit_error(e: &HeightEditError) -> RpcError {
     match e {
         HeightEditError::Patch(inner) => patch_error(inner),
@@ -338,7 +338,7 @@ pub(crate) fn queue_json(handle: &TerrainHeightPatches) -> Value {
 
 /// `terrain.patch_heights`: queues `width × height` samples at sample `(col, row)`: `heights`
 /// (metres, row-major, X fastest), `samples` (16-bit values), `fill` (one height for all) or
-/// `heights_mm` (the DO27 contract's integer millimetres through [`TerrainHeightEdits`], with
+/// `heights_mm` (the partner contract's integer millimetres through [`TerrainHeightEdits`], with
 /// its limits: 128 samples a side, 16 edits a frame; ADR-7585).
 /// `budget` sets the samples written per frame (alone, it only sets the budget). Heights are
 /// clamped and quantised to the map's 16-bit grid. Returns the patch id; wait until
@@ -990,7 +990,7 @@ mod tests {
         assert_eq!(messages.len(), 2, "one message per band");
     }
 
-    /// `heights_mm` (ADR-7585): the DO27 contract's integer millimetres go through
+    /// `heights_mm` (ADR-7585): the partner contract's integer millimetres go through
     /// `TerrainHeightEdits`, land on the 16-bit grid, and its limits answer with their codes.
     #[test]
     fn patch_heights_takes_the_contracts_millimetres_and_limits() {

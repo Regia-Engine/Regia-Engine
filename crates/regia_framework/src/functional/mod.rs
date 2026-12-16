@@ -11,6 +11,7 @@ pub mod assert;
 pub mod context;
 pub mod driver;
 pub mod expected;
+pub mod presets;
 pub mod report;
 pub mod runner;
 pub mod script;
@@ -73,6 +74,7 @@ pub mod formats {
     use regia_core::schema::{join_field_lists, serde_field_names, serde_variant_names};
 
     use super::expected::{EXPECTED_FORMAT_VERSION, ExpectedStore};
+    pub use super::presets::{test_presets_migration_sources, test_presets_schema_fingerprint};
     pub use super::report::test_report_migration_sources;
     use super::report::{PassRecord, StepRecord, TEST_REPORT_FORMAT_VERSION, TestRecord, TestReport};
     use super::script::{
@@ -88,6 +90,8 @@ pub mod formats {
     pub const TEST_REPORT_VERSION: u32 = TEST_REPORT_FORMAT_VERSION;
     /// Version of `<level>.expected.ron`.
     pub const EXPECTED_VALUES_VERSION: u32 = EXPECTED_FORMAT_VERSION;
+    /// Version of `config/test_presets.ron`.
+    pub const TEST_PRESETS_VERSION: u32 = super::presets::TEST_PRESETS_FORMAT_VERSION;
 
     /// Fingerprint of the `FunctionalTest` component.
     #[must_use]

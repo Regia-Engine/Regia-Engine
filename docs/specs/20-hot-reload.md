@@ -233,3 +233,47 @@ previous binary again and restores the slot into it; `code_reload.error` names t
 The same constraints as § 4 apply, with "reflected" read as "saved": state the save system does not write is
 built again by the new process as on a normal start. The in-process swap of § 3 into a launched game needs the
 facade split (§ 1, ADR-7206) and a dynamic `std` beside the launcher and in the APK; it is not built.
+
+### 7.1 IDE watch, trigger file, coalescing and structured failure diagnostics (ADR-14453)
+
+While a reloadable launched game is `running` and launched-game code watching is enabled (`LaunchCodeWatch`,
+configured through `editor.launch_code_watch`):
+
+1. **Source watch.** A recursive file watcher on the launched project root observes `.rs` files and `Cargo.toml`
+   manifests, ignoring `target/`, `.git/`, `.regia/`, `.ferrite/`, `assets/`, `build/`, `node_modules/` and
+   editor swap/backup files (`*.tmp`, `*~`, `.#*`, `*.swp`, `*.swo`, `*.bak`) at any depth (a `launcher/target/`
+   too). Each editor frame drains a bounded batch of events (`MAX_EVENTS_PER_FRAME`); the rest stay queued, so
+   a rebuild writing thousands of files under `target/` is filtered, not counted as an edit. Only an OS
+   report of lost events (a watcher error or a rescan flag) counts as a change without a path. Event paths
+   under the resolved project root (macOS reports `/private/var/...`, a symlinked project resolves) are mapped
+   back under the root before filtering. Changes arm a trailing-edge debounce
+   (default 500 ms, configurable `0..=30000` ms) and queue a § 7 reload once quiet.
+2. **IDE trigger file.** When `watch_trigger` is enabled (the default), the pump also polls
+   `<project>/.regia/launch/reload-trigger`. Creating that file from an IDE build task or script removes it and
+   queues a reload immediately without waiting for the debounce window.
+3. **Coalescing mid-reload edits.** A watched edit or trigger arriving while `code_reload.phase != idle` sets
+   `reload_owed = true` instead of failing with `launch_reload_busy`. As soon as `code_reload.phase` returns to
+   `idle` (and the launch is still `running`), one follow-up reload is queued automatically. Stopping the launch
+   or disabling the watch drops any pending `reload_owed` state.
+4. **Structured failure diagnostics in the log.** Cargo builds run with `--message-format=json-render-diagnostics`.
+   Compiler `error` and `warning` JSON records (and fallback stderr lines for packaging tools) are parsed into
+   bounded `CodeReloadDiagnostic { level, code, message, file, line, column }` entries (cap 32) on
+   `editor.launch_status.code_reload.diagnostics` alongside `code_reload.log_tail`. Errors and reload failure
+   summaries are logged to `regia_editor::launch` at `ERROR` level (warnings at `WARN` level) formatted as
+   `file:line:col: level[code]: message` so the Output Log's link parser opens the failing line in the user's IDE.
+5. **Editor preferences (ADR-14892).** `launch.auto_reload_code` (bool, default `false`, Basic tier) and
+   `launch.code_reload_debounce_ms` (integer `0..=30000`, default `500`, Advanced tier) are stored in
+   `<user config>/regia/editor_prefs.ron` (off the undo stack) and synced into `LaunchCodeWatch` on startup and
+   whenever preferences change (`apply_prefs`).
+6. **Launch bar UI, keyboard path and command palette.** The Output Log's launch bar provides an
+   **Auto-reload code** toggle (`LAUNCH_AUTO_RELOAD_CODE` → `editor.launch_code_watch`) alongside **Reload code**;
+   both are keyboard-reachable (Tab + Space/Enter), localized with `tr!` keys, theme-tokenized, scaled with
+   `ui_scale`, and carry accessible names. The command palette exposes `launch.toggle_auto_reload_code` (category
+   `Launch`), whose agent alias (`editor.command`) forwards through `editor.launch_code_watch` so `Permission::Build`,
+   tool scope, rate limits, and audit are preserved. When a reload fails (`code_reload.phase == idle` and
+   `code_reload.error` is set), the launch bar displays a theme-colored error badge (`Code reload failed (N)`)
+   showing the first diagnostic on hover; when that diagnostic includes `file:line`, activating the badge
+   (`LAUNCH_OPEN_RELOAD_ERROR` → `editor.log_open_link`) opens the failing location in the configured code editor.
+   Watcher startup or trigger-removal errors surface as an accessible warning indicator.
+7. **Notification center.** Each completed or failed launched-game code reload posts once (`Info` or `Error`,
+   source `"launch"`) to `Notifications` (`editor.notifications`), tracked by `(launch_id, reloads + failed)`.

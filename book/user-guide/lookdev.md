@@ -3,7 +3,7 @@
 <!-- index: Look-dev -->
 <!-- index: Shot list -->
 
-`samples/lookdev` is the measured feedback loop for the DO27 alpha maps. It builds two
+`samples/lookdev` is the measured feedback loop for the partner game alpha maps. It builds two
 procedural stand-ins in the terrain data shape, renders a fixed shot list offscreen, and
 writes `shots.json`. After a render or terrain merge, `lookdev --compare` prints the deltas.
 
@@ -93,7 +93,7 @@ or upload byte-count that changed.
 
 ## Default-look shots
 
-`cargo run --release -p lookdev --bin default_look -- --out <dir>` renders four DO27-like
+`cargo run --release -p lookdev --bin default_look -- --out <dir>` renders four partner-like
 frames through the mesh renderer with nothing but the runtime defaults: props on snow, a
 vehicle in the air, an enclosed cockpit, and a wide vista. `--fixed-ev <ev100>` pins the
 exposure, `--side-by-side <before> <after> <out>` builds comparison images, and `LOOK_DEBUG_*`

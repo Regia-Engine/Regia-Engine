@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Input delay control (spec 120 § 7.3).
 //!
-//! The rule Direct Order 27 runs is kept: **raise at once**, **lower by one tick after five calm
+//! The rule a partner game runs is kept: **raise at once**, **lower by one tick after five calm
 //! two-second windows**, and the change starts at a capture tick the frames carry. What sizes the
 //! delay is new: not the round-trip time but what the host measures,
 //!

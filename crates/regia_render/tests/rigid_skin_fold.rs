@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One-joint rigid skins fold into the instance transform (DO27 PERF_JANK item 7).
+//! One-joint rigid skins fold into the instance transform (a partner game PERF_JANK item 7).
 //!
 //! A part skinned to a single joint (a canopy, a fan, a door) used to draw one by one with a CPU
 //! uniform, uncull'd and outside the visibility buffer. With its joint folded into the model

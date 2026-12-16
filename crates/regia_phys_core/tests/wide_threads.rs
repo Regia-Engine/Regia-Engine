@@ -245,8 +245,7 @@ fn build_stack_20(def: WorldDef) -> World {
     world
 }
 
-/// A 200-box pile (5x8x5) so every parallel stage (`update_pairs`, `collide`, `solve`, `finalize`)
-/// exceeds its minimum block threshold and actually splits across worker threads.
+/// A 5×8×5 pile for comparing the same small step across worker counts.
 fn build_box_pile_200(def: WorldDef) -> World {
     let mut world = World::new(def);
     let mut ground_shape = ShapeDef::new(Shape::cuboid(30.0, 0.5, 30.0));
@@ -291,6 +290,7 @@ fn fast_world(build: impl Fn(WorldDef) -> World, worker_count: usize, simd_width
         wide_solver: true,
         worker_count,
         simd_width,
+        force_scalar_sat: false,
     });
     world
 }
@@ -346,6 +346,7 @@ fn strict_never_invokes_task_executor() {
         wide_solver: true,
         worker_count: 16,
         simd_width: SimdWidth::W8,
+        force_scalar_sat: false,
     });
     for _ in 0..30 {
         world.step_with(DT, &PanickingExecutor);
@@ -376,11 +377,13 @@ fn strict_ignores_exec_config() {
             wide_solver: true,
             worker_count: 8,
             simd_width: SimdWidth::W8,
+            force_scalar_sat: true,
         },
         ExecConfig {
             wide_solver: true,
             worker_count: 4,
             simd_width: SimdWidth::Scalar4,
+            force_scalar_sat: false,
         },
     ] {
         assert_eq!(run(exec), default, "Strict hash moved with {exec:?}");
@@ -408,6 +411,7 @@ fn exec_config_is_not_state() {
         wide_solver: true,
         worker_count: 8,
         simd_width: SimdWidth::W4,
+        force_scalar_sat: false,
     };
     b.set_exec_config(exec);
     assert_eq!(b.exec_config(), exec);
@@ -616,4 +620,275 @@ fn bevy_task_pool_matches_reference_at_1_2_4_8_16_workers() {
     println!(
         "PLATFORM LEGS: bevy_task_pool_matches_reference_at_1_2_4_8_16_workers mixed={h1:#018x} pile={h2:#018x}"
     );
+}
+
+#[test]
+fn scalar_sat_preserves_native_solver_lanes_and_is_not_state() {
+    let mut scalar = fast_world(build_box_pile_200, 1, SimdWidth::Scalar4);
+    let mut native = fast_world(build_box_pile_200, 4, SimdWidth::Auto);
+    let hash = native.state_hash();
+    let snapshot = native.save_snapshot().unwrap();
+    native.set_exec_config(ExecConfig {
+        force_scalar_sat: true,
+        ..native.exec_config()
+    });
+    assert_eq!(native.state_hash(), hash);
+    assert_eq!(native.save_snapshot().unwrap(), snapshot);
+    assert_eq!(native.exec_config().simd_width, SimdWidth::Auto);
+    assert_eq!(native.exec_config().worker_count, 4);
+    let pool = ScopedExecutor { max_workers: 4 };
+    let mut wide_rows = 0;
+    for step in 0..30 {
+        scalar.step_with(DT, &pool);
+        native.step_with(DT, &pool);
+        assert_eq!(native.state_hash(), scalar.state_hash(), "step {step}");
+        let stats = native.last_solve_stats();
+        assert_eq!(stats.constraints, stats.wide_rows + stats.scalar_rows);
+        assert_eq!(stats.scalar_rows, stats.overflow_constraints);
+        wide_rows += stats.wide_rows;
+    }
+    assert!(wide_rows > 0, "native solver must still solve lane groups");
+    let snapshot = native.save_snapshot().unwrap();
+    let (_, restored) = World::restore_with_mode(&snapshot, Mode::Fast).unwrap();
+    assert!(!restored.exec_config().force_scalar_sat);
+    native.restore_snapshot(&snapshot).unwrap();
+    assert!(native.exec_config().force_scalar_sat);
+}
+
+#[test]
+fn solve_stats_contact_rows_exclude_joints() {
+    use regia_phys_core::joint::JointProfile;
+    use regia_phys_core::ragdoll::RagdollSettings;
+
+    let mut world = World::new(WorldDef {
+        enable_sleep: false,
+        ..WorldDef::default()
+    });
+    RagdollSettings::humanoid(Vec3::new(0.0, 10.0, 0.0), JointProfile::JOINT_HEAVY)
+        .create_ragdoll(&mut world, 0)
+        .unwrap();
+    world.step(DT);
+    let stats = world.last_solve_stats();
+    assert!(world.joint_count() > 0);
+    assert_eq!(stats.constraints, stats.scalar_rows + world.joint_count());
+    assert_eq!(stats.wide_rows, 0);
+}
+
+/// Count actual session starts, including a session whose work fits in one block.
+#[derive(Default)]
+struct CountingExecutor(std::sync::atomic::AtomicUsize);
+
+impl TaskExecutor for CountingExecutor {
+    fn max_concurrency(&self) -> usize {
+        4
+    }
+
+    fn run_workers(&self, workers: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ScopedExecutor { max_workers: 4 }.run_workers(workers, f);
+    }
+}
+
+fn resting_columns(nx: usize, nz: usize) -> World {
+    let mut world = World::new(WorldDef {
+        mode: Mode::Fast,
+        enable_sleep: false,
+        ..WorldDef::default()
+    });
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::ZERO,
+            ShapeDef::new(Shape::half_space(Vec3::Y, 0.0)),
+        ))
+        .unwrap();
+    for x in 0..nx {
+        for z in 0..nz {
+            for y in [0.49, 1.48] {
+                world
+                    .create_body(&BodyDef::new(
+                        BodyType::Dynamic,
+                        Vec3::new(2.0 * x as f32, y, 2.0 * z as f32),
+                        ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+                    ))
+                    .unwrap();
+            }
+        }
+    }
+    world.set_exec_config(ExecConfig {
+        worker_count: 4,
+        ..ExecConfig::default()
+    });
+    world
+}
+
+#[test]
+fn small_contact_batches_stay_on_the_caller() {
+    let mut world = resting_columns(40, 25);
+    let pool = CountingExecutor::default();
+    world.step_with(DT, &pool);
+    assert_eq!(world.last_solve_stats().wide_rows, 2_000);
+    assert_eq!(pool.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn large_multicolor_batches_use_workers_and_match_serial_steps() {
+    let mut world = resting_columns(48, 48);
+    // A host callback keeps collision detection serial, isolating solver worker sessions.
+    world.set_pre_solve(Some(|_, _, _, _| true));
+    let mut serial = world.clone();
+    let pool = CountingExecutor::default();
+    for _ in 0..3 {
+        serial.step_with(DT, &SerialExecutor);
+        world.step_with(DT, &pool);
+        assert_eq!(world.last_solve_stats().wide_rows, 4_608);
+        assert_eq!(world.state_hash(), serial.state_hash());
+    }
+    assert_eq!(
+        pool.0.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "expected one persistent worker session per step"
+    );
+}
+
+#[test]
+fn large_jointed_restitution_recovery_single_session_matches_serial() {
+    use regia_phys_core::joint::JointProfile;
+    use regia_phys_core::ragdoll::RagdollSettings;
+
+    let mut world = World::new(WorldDef {
+        mode: Mode::Fast,
+        enable_sleep: false,
+        ..WorldDef::default()
+    });
+    // Finite convex static ground exercises the static-slop recovery stage inside the session.
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::new(0.0, -0.5, 0.0),
+            ShapeDef::new(Shape::cuboid(120.0, 0.5, 120.0)),
+        ))
+        .unwrap();
+    for x in 0..48usize {
+        for z in 0..48usize {
+            for (layer, y) in [0.49f32, 1.48].into_iter().enumerate() {
+                let mut shape = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
+                if (x + z + layer).is_multiple_of(5) {
+                    shape.material.restitution = 0.4;
+                }
+                if x == 0 && z == 0 && layer == 0 {
+                    shape.enable_hit_events = true;
+                }
+                let mut def = BodyDef::new(
+                    BodyType::Dynamic,
+                    Vec3::new(2.0 * x as f32 - 48.0, y, 2.0 * z as f32 - 48.0),
+                    shape,
+                );
+                if (x + z + layer).is_multiple_of(5) {
+                    def.linear_velocity = Vec3::new(0.0, -4.0, 0.0);
+                }
+                world.create_body(&def).unwrap();
+            }
+        }
+    }
+    RagdollSettings::humanoid(Vec3::new(0.0, 4.0, 0.0), JointProfile::JOINT_HEAVY)
+        .create_ragdoll(&mut world, 0)
+        .unwrap();
+    world.set_exec_config(ExecConfig {
+        worker_count: 4,
+        ..ExecConfig::default()
+    });
+    // Keep collision detection serial to count solver worker sessions alone.
+    world.set_pre_solve(Some(|_, _, _, _| true));
+    let mut serial = world.clone();
+    let mut staggered = world.clone();
+    staggered.set_exec_config(ExecConfig {
+        worker_count: 64,
+        ..ExecConfig::default()
+    });
+    let pool = CountingExecutor::default();
+    let late = StaggeredExecutor { max_workers: 64 };
+    for step in 0..3 {
+        serial.step_with(DT, &SerialExecutor);
+        world.step_with(DT, &pool);
+        staggered.step_with(DT, &late);
+        let stats = world.last_solve_stats();
+        assert!(stats.wide_rows >= 4_096);
+        assert!(stats.scalar_rows >= 1);
+        assert!(world.joint_count() > 0);
+        assert_eq!(world.state_hash(), serial.state_hash(), "step {step}");
+        assert_eq!(
+            staggered.state_hash(),
+            serial.state_hash(),
+            "staggered step {step}"
+        );
+    }
+    assert_eq!(
+        pool.0.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "expected one persistent worker session per step with joints, restitution, recovery and scalar rows"
+    );
+}
+
+#[test]
+fn large_colored_batches_match_at_every_width_and_worker_count() {
+    let initial = resting_columns(48, 48);
+    let mut serial = initial.clone();
+    serial.step_with(DT, &SerialExecutor);
+    let reference = serial.state_hash();
+    let exec = ScopedExecutor { max_workers: 16 };
+    for width in ALL_WIDTHS {
+        for workers in WORKER_COUNTS {
+            let mut world = initial.clone();
+            world.set_exec_config(ExecConfig {
+                worker_count: workers,
+                simd_width: width,
+                ..ExecConfig::default()
+            });
+            world.step_with(DT, &exec);
+            assert_eq!(world.last_solve_stats().wide_rows, 4_608);
+            assert_eq!(world.state_hash(), reference, "{width:?} workers={workers}");
+        }
+    }
+
+    let mut late = initial;
+    late.set_exec_config(ExecConfig {
+        worker_count: 64,
+        ..ExecConfig::default()
+    });
+    late.step_with(DT, &StaggeredExecutor { max_workers: 64 });
+    assert_eq!(late.state_hash(), reference);
+}
+
+#[test]
+fn compact_velocity_inputs_match_per_substep_forces_damping_and_gyro() {
+    let mut staged = World::new(WorldDef {
+        mode: Mode::Fast,
+        enable_sleep: false,
+        substeps: 6,
+        ..WorldDef::default()
+    });
+    let mut def = BodyDef::new(
+        BodyType::Dynamic,
+        Vec3::ZERO,
+        ShapeDef::new(Shape::cuboid(0.2, 0.8, 1.5)),
+    );
+    def.linear_damping = 0.7;
+    def.angular_damping = 0.3;
+    def.angular_velocity = Vec3::new(1.25, -2.5, 3.0);
+    let id = staged.create_body(&def).unwrap();
+    let mut reference = staged.clone();
+    reference.set_exec_config(ExecConfig {
+        wide_solver: false,
+        ..ExecConfig::default()
+    });
+    for tick in 0..12 {
+        let t = tick as f32;
+        for w in [&mut staged, &mut reference] {
+            w.set_gravity_scale(id, 0.25 + t * 0.125);
+            w.apply_force(id, Vec3::new(-1.5, t, 0.5), Vec3::new(0.3, -0.4, 0.2), true);
+            w.step(DT);
+        }
+        assert_eq!(staged.state_hash(), reference.state_hash(), "tick {tick}");
+    }
 }

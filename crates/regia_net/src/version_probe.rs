@@ -27,7 +27,7 @@
 //! A client that gets a `protocol_mismatch` deny without a stamp sends probes for
 //! [`PROBE_WAIT_MS`]; an answer names the server's versions, and no answer after a valid deny means
 //! the server predates the probe, so it is older than this build ([`MismatchSide::ServerOlder`]).
-//! The design is the owner's DO27 version probe, re-derived with Regia's own bytes (the `[D27]` rows
+//! The design is the owner's a partner game version probe, re-derived with Regia's own bytes (the `[D27]` rows
 //! of spec 120).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

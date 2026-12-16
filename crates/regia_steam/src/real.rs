@@ -10,12 +10,38 @@ use std::sync::{Arc, Mutex};
 use crate::backend::{AppId, EventQueue, SteamBackend, SteamError, SteamEvent, SteamId, SteamState};
 use crate::real_lobby::{RealLobbies, RealP2p};
 
-/// One initialized Steamworks client: the client handle plus the callback registrations that must
-/// stay alive for the callbacks to fire.
+/// One initialized Steamworks client: the client handle, the engine's sink in the callback
+/// dispatcher, and the callback registrations that feed the sink from a host's `run_callbacks`
+/// (ADR-14183).
 struct Connected {
     client: steamworks::Client,
+    #[allow(dead_code)] // dropping this removes the backend from the dispatcher; it is intentionally held
+    sink: crate::dispatch::Sink<steamworks::CallbackResult>,
     #[allow(dead_code)] // dropping these unregisters the callbacks; they are intentionally held
     callbacks: Vec<steamworks::CallbackHandle>,
+}
+
+/// The backend's [`SteamEvent`] for one Steam callback, pushed to `events`; callbacks the backend
+/// does not handle are ignored.
+fn backend_event(events: &EventQueue, result: &steamworks::CallbackResult) {
+    use steamworks::CallbackResult as R;
+    match result {
+        R::GameOverlayActivated(cb) => events.push(SteamEvent::OverlayActivated { active: cb.active }),
+        R::GameRichPresenceJoinRequested(cb) => events.push(SteamEvent::JoinRequested {
+            friend: SteamId(cb.friend_steam_id.raw()),
+            connect: cb.connect.clone(),
+        }),
+        // Progress callbacks (a non-zero progress pair) are not unlocks.
+        R::UserAchievementStored(cb) if cb.current_progress == 0 && cb.max_progress == 0 => {
+            events.push(SteamEvent::AchievementStored {
+                id: cb.achievement_name.clone(),
+            });
+        }
+        R::UserStatsStored(cb) => events.push(SteamEvent::StatsStored {
+            ok: cb.result.is_ok(),
+        }),
+        _ => {}
+    }
 }
 
 /// The Steamworks-backed [`SteamBackend`]. Created offline by [`RealBackend::offline`] (the
@@ -143,45 +169,30 @@ impl SteamBackend for RealBackend {
         }
         .map_err(|err| err.to_string())?;
 
-        // Steamworks delivers its callbacks only while registrations are alive.
-        let mut callbacks = Vec::new();
+        // The backend's overlay, join, achievement and stats events, through the dispatcher so a
+        // host registration for one of these types cannot silence them (ADR-14183). The
+        // registrations stay so a host that runs the callbacks itself still feeds the backend.
         let events = self.events.clone();
-        callbacks.push(
-            client.register_callback(move |cb: steamworks::GameOverlayActivated| {
-                events.push(SteamEvent::OverlayActivated { active: cb.active });
-            }),
-        );
-        let join_events = self.events.clone();
-        callbacks.push(
-            client.register_callback(move |cb: steamworks::GameRichPresenceJoinRequested| {
-                join_events.push(SteamEvent::JoinRequested {
-                    friend: SteamId(cb.friend_steam_id.raw()),
-                    connect: cb.connect,
-                });
-            }),
-        );
-        let stored_events = self.events.clone();
-        callbacks.push(
-            client.register_callback(move |cb: steamworks::UserAchievementStored| {
-                // Progress callbacks (a non-zero progress pair) are not unlocks.
-                if cb.current_progress == 0 && cb.max_progress == 0 {
-                    stored_events.push(SteamEvent::AchievementStored {
-                        id: cb.achievement_name,
-                    });
-                }
-            }),
-        );
-        let stats_events = self.events.clone();
-        callbacks.push(client.register_callback(move |cb: steamworks::UserStatsStored| {
-            stats_events.push(SteamEvent::StatsStored {
-                ok: cb.result.is_ok(),
-            });
-        }));
+        let sink: crate::dispatch::Sink<steamworks::CallbackResult> =
+            Arc::new(move |result: &steamworks::CallbackResult| backend_event(&events, result));
+        crate::dispatch::LIVE.join(&sink);
+        use crate::dispatch::register_live;
+        use steamworks::CallbackResult as R;
+        let callbacks = vec![
+            register_live(&client, &sink, R::GameOverlayActivated),
+            register_live(&client, &sink, R::GameRichPresenceJoinRequested),
+            register_live(&client, &sink, R::UserAchievementStored),
+            register_live(&client, &sink, R::UserStatsStored),
+        ];
 
         *self.deck.lock().unwrap_or_else(|e| e.into_inner()) =
             client.utils().is_steam_running_on_steam_deck();
         *self.app_id.lock().unwrap_or_else(|e| e.into_inner()) = app_id;
-        *guard = Some(Arc::new(Connected { client, callbacks }));
+        *guard = Some(Arc::new(Connected {
+            client,
+            sink,
+            callbacks,
+        }));
         Ok(SteamState::Ready)
     }
 
@@ -201,7 +212,7 @@ impl SteamBackend for RealBackend {
         // acknowledgement of an earlier store_stats still sitting in the queue must not pass for
         // the shutdown flush, or the final stats upload would be dropped with the client.
         crate::backend::wait_stats_stored(&self.events, ROUNDS, || {
-            connected.client.run_callbacks();
+            crate::dispatch::pump_live(&connected.client);
             std::thread::sleep(std::time::Duration::from_millis(10));
         });
     }
@@ -462,6 +473,25 @@ impl SteamBackend for RealBackend {
             .and_then(steam_input_type_number)
     }
 
+    fn input_motion(&self) -> Option<crate::input::SteamMotion> {
+        // The first controller of the last `input_connected` list, as the action reads use. The
+        // first call per controller switches its motion sensor on for the rest of the session.
+        let controller = {
+            let cache = self.input_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.controller_count == 0 {
+                return None;
+            }
+            cache.controllers[0]
+        };
+        let data = self
+            .with_client(|client| Ok(client.input().get_motion_data(controller)))
+            .ok()?;
+        crate::input::SteamMotion::from_raw(
+            [data.rotVelX, data.rotVelY, data.rotVelZ],
+            [data.posAccelX, data.posAccelY, data.posAccelZ],
+        )
+    }
+
     fn input_read_analog(&self, handle: u64) -> Option<(f32, f32)> {
         if handle == 0 {
             return None;
@@ -498,7 +528,7 @@ impl SteamBackend for RealBackend {
         // through `Steam`; the lock must not be held while they run.
         let connected = self.connected.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(connected) = connected {
-            connected.client.run_callbacks();
+            crate::dispatch::pump_live(&connected.client);
         }
         self.events.take()
     }

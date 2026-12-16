@@ -236,7 +236,8 @@ fn the_authored_sun_follows_the_clock_and_the_clouds() {
     call(&mut app, "demo.set_weather", json!({ "coverage": 1.0 }));
     updates(&mut app, 2);
     let (_, overcast) = sun(&mut app);
-    assert!(overcast < clear * 0.5, "clear {clear}, overcast {overcast}");
+    assert!(clear > 0.0, "clear noon has a direct sun");
+    assert_eq!(overcast, 0.0, "an opaque deck removes the direct sun");
     call(&mut app, "demo.set_time_of_day", json!({ "hour": 23.0 }));
     updates(&mut app, 2);
     assert_eq!(sun(&mut app).1, 0.0, "no sun at night");
@@ -965,4 +966,97 @@ fn the_demos_pick_is_published_for_quality_get_detected() {
         .0
         .clone();
     assert_eq!(host.expect("published")["tier"], "Low", "follows a pick");
+}
+
+#[test]
+fn demo_weather_opts_into_direct_sun_cloud_shadows_without_rewriting_agent_overrides() {
+    let out = unique_temp_dir("showcase-demo-cloud-coupling");
+    let mut app = cpu_app(&out);
+    let clouds = app
+        .world()
+        .get_resource::<regia_render::CloudSettings>()
+        .expect("demo cloud settings");
+    assert!(
+        clouds.shadow_map,
+        "weather must attenuate the physical direct sun"
+    );
+    assert!(
+        clouds.fog_coupling,
+        "the fog must receive the same attenuated direct sun"
+    );
+    assert!(
+        clouds.overcast_ibl,
+        "ground bounce must follow the shadowed ground"
+    );
+    app.world_mut()
+        .resource_mut::<regia_render::CloudSettings>()
+        .shadow_map = false;
+    updates(&mut app, 3);
+    assert!(
+        !app.world().resource::<regia_render::CloudSettings>().shadow_map,
+        "an agent may still disable the cloud map explicitly"
+    );
+}
+
+#[test]
+fn demo_cloud_coupling_preserves_the_authored_level_layer() {
+    let mut app = App::new();
+    let mut level = LevelSettings::default();
+    level.atmosphere.cloud_coverage = 0.37;
+    level.atmosphere.cloud_type = 0.21;
+    let mut expected = regia_vfx::level_clouds(Some(&level));
+    expected.shadow_map = true;
+    expected.fog_coupling = true;
+    expected.overcast_ibl = true;
+    app.insert_resource(level);
+    app.add_plugins(DemoPlugin {
+        options: DemoOptions {
+            ui: false,
+            ..DemoOptions::default()
+        },
+    });
+    assert_eq!(*app.world().resource::<regia_render::CloudSettings>(), expected);
+}
+
+#[test]
+fn cloud_agent_switches_survive_demo_weather_and_preset_queries() {
+    let out = unique_temp_dir("showcase-demo-cloud-overrides");
+    let mut app = cpu_app(&out);
+    app.add_systems(Update, regia_vfx::drive_cloud_weather);
+    let profile = {
+        let mut settings = app.world_mut().resource_mut::<RenderSettings>();
+        settings.profile.sun_specular_disc = true;
+        settings.profile.clone()
+    };
+    match regia_agent::call_local(
+        app.world_mut(),
+        "render.set_clouds",
+        json!({"shadow_map":false,"fog_coupling":false,"overcast_ibl":false}),
+        None,
+    ) {
+        regia_agent::LocalReply::Done(result) => {
+            result.expect("cloud overrides");
+        }
+        regia_agent::LocalReply::Pending(_) => panic!("cloud overrides must apply immediately"),
+    }
+    for preset in ["clear", "overcast", "fair"] {
+        call(
+            &mut app,
+            "demo.set_weather",
+            json!({"preset":preset,"transition_s":0}),
+        );
+        updates(&mut app, 16);
+        let clouds = app.world().resource::<regia_render::CloudSettings>();
+        assert!(!clouds.shadow_map && !clouds.fog_coupling && !clouds.overcast_ibl);
+        let settings = app.world().resource::<RenderSettings>();
+        assert_eq!(
+            settings.preset(),
+            Some(regia_render::RenderProfilePreset::DesktopHigh)
+        );
+        assert_eq!(
+            settings.profile, profile,
+            "weather and preset queries keep runtime fields"
+        );
+    }
+    std::fs::remove_dir_all(out).expect("remove fixture");
 }

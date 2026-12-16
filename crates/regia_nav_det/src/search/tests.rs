@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/search.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 883-898, mark: as-is (Stage A: unchanged): `fine_cap_and_tick_budget_hold_on_256_and_grow_at_410`.
-// Also ir-sim/src/pathing/tests.rs (same tag) lines 137-170, 209-258 and 519-545 (the grid-only planner proofs) and
-// 675-690 (the tunnel planner proof, on the layer alone), mark: adapt: asserts unchanged; the fixtures build S-01's
-// `HeightCells` (the same 1/32 m quantized heights) and the tunnel world's layout from `regia_world_geom::compat`
-// (no game state: the layer is built straight from the sampled layout), `dist2` and the `terrain`/`wall` fixtures
-// at lines 13-42 and mod.rs 537-541 come with them; unit names in comments made neutral.
 
 use std::sync::Arc;
 
@@ -868,7 +861,7 @@ impl DetScenario for SearchScenario {
     }
 }
 
-/// DO27's search determinism (`two_runs_give_the_same_hash`, tests.rs 429-457, requirements): the
+/// A partner game's search determinism (`two_runs_give_the_same_hash`, tests.rs 429-457, requirements): the
 /// seeded plans give the same hash per tick on two fresh runs, and the run covers full, partial and
 /// underground plans.
 #[test]
@@ -901,7 +894,7 @@ fn two_runs_give_the_same_hash() {
     assert!(coarse > 0, "the maze gives coarse plans: {:?}", a.kinds);
 }
 
-/// The requirement of DO27's `a_collapse_closes_its_passage_and_clearing_reopens_it` (tests.rs
+/// The requirement of a partner game's `a_collapse_closes_its_passage_and_clearing_reopens_it` (tests.rs
 /// 1195-1238) on the layer alone: open, the plan goes underground; every tube node closed, it goes
 /// round the wall; cleared, it is back in the tube (and bit for bit the first plan).
 #[test]

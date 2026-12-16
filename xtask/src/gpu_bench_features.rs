@@ -3,20 +3,20 @@
 //! card (ADR-2309).
 //!
 //! Each round launches, per tier (`--tiers`, `LOOK_R2_TIER` names), the plain chase frame and then
-//! the frame with one feature on (`do27_chase --on <feature>`, [`lookdev::chase::ON_FEATURES`]),
+//! the frame with one feature on (`partner_chase --on <feature>`, [`lookdev::chase::ON_FEATURES`]),
 //! all on the card `REGIA_GPU_INDEX` selects. The rounds interleave the plain and the feature
 //! runs on one card in one session, so a drift of the card or the shared host lands on both sides
 //! (two cards of one model differ by about 3 %, so a difference is only ever taken on one card).
 //!
 //! A feature's cost is the median over the rounds of the round's difference to the plain frame:
 //! `gpu_frame` p50 and p99 (the GPU timestamps of the whole frame) and the CPU-inclusive frame
-//! p50. Each run also writes `memory.json` (`do27_chase --memory-json`): the renderer's GPU
+//! p50. Each run also writes `memory.json` (`partner_chase --memory-json`): the renderer's GPU
 //! memory after the last frame, in `seeing.memory_report`'s fields, and the heap allocations per
-//! measured frame (counted only by a `do27_chase` built with `--features alloc-count`).
+//! measured frame (counted only by a `partner_chase` built with `--features alloc-count`).
 //!
 //! With `--bench-scenes`, each round also runs `regia bench <scenes> --json --on <feature>
 //! --preset <tier>` (the public benchmark scenes, `book/agents/bench.md`), whose glTF scenes
-//! carry blended materials the DO27 maps lack (and transmissive ones, read with the
+//! carry blended materials the partner maps lack (and transmissive ones, read with the
 //! `transmission` probes); each scene is its own row
 //! (`<tier>@<scene>`), costed the same way. `regia bench` does not count heap allocations.
 //!
@@ -45,10 +45,10 @@ use crate::gpu_bench::{
 };
 use crate::sweep::Metrics;
 
-/// The flag that turns a feature on, in `do27_chase` and `regia bench`.
+/// The flag that turns a feature on, in `partner_chase` and `regia bench`.
 pub const ON_FLAG: &str = "--on";
 
-/// The flag literal a `do27_chase` build that has [`ON_FLAG`] also contains: distinctive, where
+/// The flag literal a `partner_chase` build that has [`ON_FLAG`] also contains: distinctive, where
 /// `--on` alone also matches `--only` and the like in an older binary that would ignore it.
 pub const CAPABILITY_FLAG: &str = "--memory-json";
 
@@ -78,7 +78,7 @@ pub const TIERS: [&str; 3] = ["desktop-low", "desktop-high", "desktop-ultra"];
 /// A feature's GPU budget as its spec or ADR states it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budget {
-    /// `do27_chase --on` name.
+    /// `partner_chase --on` name.
     pub feature: &'static str,
     /// Milliseconds per frame, when a budget is stated.
     pub ms: Option<f64>,
@@ -292,13 +292,13 @@ pub fn plan_scenes(args: &BenchArgs) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
-/// The image size of the `regia bench` launches: the DO27 chase's.
+/// The image size of the `regia bench` launches: the partner game chase's.
 pub const SCENE_SIZE: &str = "2560x1440";
 
 /// The `--features` names split by the launches that take them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureSplit {
-    /// Names `do27_chase --on` takes ([`lookdev::chase::ON_FEATURES`]).
+    /// Names `partner_chase --on` takes ([`lookdev::chase::ON_FEATURES`]).
     pub chase: Vec<String>,
     /// Names `regia bench --on` takes ([`SCENE_FEATURES`]).
     pub scenes: Vec<String>,
@@ -542,7 +542,7 @@ pub struct RunMemory {
 }
 
 impl RunMemory {
-    /// Reads `do27_chase --memory-json`'s document; `None` when it is not one.
+    /// Reads `partner_chase --memory-json`'s document; `None` when it is not one.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(text).ok()?;

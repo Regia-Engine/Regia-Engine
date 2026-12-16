@@ -24,10 +24,10 @@ On a card, build the binaries once, then hold the card's lock for the whole run 
 between two launches:
 
 ```sh
-cargo build --release -p lookdev --features alloc-count --bin do27_chase -p regia_cli --bin regia -p xtask
+cargo build --release -p lookdev --features alloc-count --bin partner_chase -p regia_cli --bin regia -p xtask
 regia bench --fetch toy_car a_beautiful_game flight_helmet --assets .regia/bench-scenes
 flock /tmp/regia-gpu-0.lock flock /tmp/ferrite-gpu-0.lock env REGIA_GPU_LOCK_HELD=0 REGIA_GPU_INDEX=0 \
-    REGIA_GPU_UUID=<uuid from nvidia-smi -L> REGIA_GPU_STRICT=1 REGIA_DO27_CONTENT=<do27-content> \
+    REGIA_GPU_UUID=<uuid from nvidia-smi -L> REGIA_GPU_STRICT=1 REGIA_PARTNER_CONTENT=<partner-content> \
     target/release/xtask gpu-bench --suite features --rounds 3 \
     --bench-scenes synthetic_atrium,toy_car,a_beautiful_game,flight_helmet \
     --assets .regia/bench-scenes --out out/features
@@ -44,10 +44,10 @@ card whose lock the caller already holds.
 | `--bench-scenes LIST` | none | Also toggle every feature on these `regia bench` scenes (2560x1440). |
 | `--regia FILE` | `target/release/regia` | The `regia` binary for `--bench-scenes`. |
 | `--assets DIR` | `regia bench`'s | Where the glTF scenes were fetched. |
-| `--skip-chase` | off | Scenes only: no DO27 content needed. |
+| `--skip-chase` | off | Scenes only: no partner content needed. |
 | `--frames N`, `--warmup N`, `--map`, `--bin`, `--content` | as the other suites | The chase run. |
 
-The chase takes the same switches directly: `do27_chase --on oit,sss` and `--memory-json FILE`. `regia
+The chase takes the same switches directly: `partner_chase --on oit,sss` and `--memory-json FILE`. `regia
 bench` takes `--on LIST` and `--preset NAME` ([Public benchmark scenes](bench.md)).
 
 ## What it measures
@@ -59,7 +59,7 @@ the heap allocations per measured frame (process-wide, every thread).
 
 A feature costs something only where it has work: OIT needs blended meshes on screen, SSS a material that
 scatters, the radiance cache a frame that runs both the probes and screen-space GI, the lens effects a tier
-that allows the pass. The DO27 maps have no blended or scattering materials, so those rows read about 0
+that allows the pass. The partner maps have no blended or scattering materials, so those rows read about 0
 there; the scene rows say what a frame that uses them pays.
 
 The weather and material probes give a feature work where the content has none:
@@ -91,7 +91,7 @@ object per tier (or `<tier>@<scene>`) and feature with `rounds`, `gpu_p50_ms`, `
 `-` when there is no budget). `features.md` is the same table. `gpu-bench.json` keeps every run, with a
 `memory` object per row.
 
-`do27_chase --memory-json` writes `schema` (1), `available`, `backend`, `allocated_bytes`,
+`partner_chase --memory-json` writes `schema` (1), `available`, `backend`, `allocated_bytes`,
 `reserved_bytes`, `rss_bytes`, `categories`, `labels` (top 20), `features`, `measured_frames`,
 `allocs_total` and `allocs_per_frame` (`null` without the `alloc-count` build).
 
@@ -130,14 +130,14 @@ another adapter checks a per-pass bound.
 The shadow casters' cull is a profile column now: `RenderProfile::shadow_occlusion` (off in every preset;
 `RenderSettings::shadow_occlusion` forces it), so a preset can turn it on once the card numbers allow.
 
-## The match bench (`do27_chase --match`)
+## The match bench (`partner_chase --match`)
 
-The census chase has no units, local lights or glass, so it cannot show what a live match costs. `do27_chase --match`
-(`lookdev::match_scene`, ADR-7887) places DO27's units, parked vehicles, buildings and props from the content mirror
+The census chase has no units, local lights or glass, so it cannot show what a live match costs. `partner_chase --match`
+(`lookdev::match_scene`, ADR-7887) places a partner game's units, parked vehicles, buildings and props from the content mirror
 along the Switchbacks route, seeded, at a live match's counts, with 24 local lights (every other one shadowed), four
 VFX emitters and a 6 x 6 decal grid. The table gains the counts telemetry reports in `frame_summary` (`drawn`,
 `mesh instances`, `shadow casters`, `local lights`), so a run can be checked against a player's log, and splits the
-forward pass into terrain, glass and the rest (`meshes+sky (forward-terrain-glass)`; on DO27's planets the sky is
+forward pass into terrain, glass and the rest (`meshes+sky (forward-terrain-glass)`; on a partner game's planets the sky is
 drawn by the atmosphere pass, not in forward). The run prints a first-frame hash of the instance list: two runs of
 one seed draw the same scene.
 
@@ -148,7 +148,7 @@ run (base rounds 2+ are the run-to-run floor).
 
 ## Shadow caches and glass on the match bench
 
-`do27_chase` prints what the shadow caches redrew, from `FrameRenderer::shadow_cache_report` (ADR-7986): per sun
+`partner_chase` prints what the shadow caches redrew, from `FrameRenderer::shadow_cache_report` (ADR-7986): per sun
 cascade the pages redrawn per frame and the hit rate (pages kept of 64), the frames it was redrawn whole and its caster
 draws (a caster over several redrawn pages is drawn once per page); the casters that moved, appeared and disappeared
 in the kept cascades; and for the local-light atlas the dirty lights, tiles redrawn, faces kept and caster draws

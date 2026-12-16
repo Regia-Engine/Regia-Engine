@@ -24,7 +24,7 @@ cargo xtask demo-package --scene samples/showcase/example_scene --app-id 1234560
 
 The checks run before anything compiles, and every finding is printed:
 
-- `do27_content_path`: a scene path, file name, manifest row or the scene directory's own path names Direct Order 27 content.
+- `partner_content_path`: a scene path, file name, manifest row or the scene directory's own path names partner content.
 - `asset_no_licence`: a scene file has no row in `asset_manifest.json`, or the row's licence is empty, `unknown`, `TBD` or `TODO`.
 - `asset_manifest_missing`, `asset_manifest_invalid`, `asset_row_duplicate`, `asset_row_orphan`, `scene_special_file`.
 - `shipping_not_abort`: `[profile.shipping]` in the workspace does not set `panic = "abort"`.

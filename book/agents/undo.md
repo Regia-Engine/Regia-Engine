@@ -15,8 +15,11 @@ older command has not supplied details. `level` means the current edit level.
 
 `editor.history_jump {"index": 0}` undoes every retained entry. An index of N
 leaves N entries applied. Each command's revert or apply runs separately; jumps
-do not replace the world with a snapshot. Indices refer to the current retained
-history, so read history again after an edit, branch change, or eviction.
+do not replace the world with a snapshot. A jump stops at an entry whose step
+cannot run (see [undo and redo](undo-redo.md#in-the-editor)): the entries before
+it stay stepped, and the call fails with reason `history_step_failed`. Indices
+refer to the current retained history, so read history again after an edit,
+branch change, or eviction.
 
 ## Script transactions
 
@@ -110,6 +113,7 @@ error envelope:
 | `transaction_missing` | Commit or abort has no open transaction. |
 | `transaction_active` | History navigation or edit-world replacement was requested during a transaction. |
 | `transaction_owner` | Another transport owns the open transaction. |
+| `history_step_failed` | A history jump stopped at an entry whose step could not run; the history stays on the boundary before that entry, and the log names the cause. |
 | `safe_mode_inactive` | Normal restart was requested outside safe mode. |
 
 History and recovery state require Read. History jumps and transaction operations

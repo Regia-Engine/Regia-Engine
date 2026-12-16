@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The Profiler panel's Timeline tab (`docs/specs/83-prefab-profiler-volumes.md` § 9, ADR-7325):
-//! one frame of the frame profiler's per-thread timeline, one block of rows per thread, span bars
-//! nested by depth, zoom about the pointer, pan, hover with name and duration, click to hold the
-//! frame.
+//! The Profiler panel's Timeline tab (`docs/specs/83-prefab-profiler-volumes.md` § 9, ADR-7325,
+//! ADR-14888): the retained multi-frame strip, one block of rows per thread, span bars nested by
+//! depth with an optional depth clamp, zoom about the pointer, pan, hover with name and duration,
+//! click to hold the frame.
 //!
 //! The geometry is [`thread_timeline_layout`], a pure function of the frame and the view (the
 //! pattern of [`crate::trace_timeline::trace_layout`]), so it is tested without a GPU. Sub-pixel
@@ -121,18 +121,35 @@ pub fn thread_strip_layout(
     boundaries_ns: &[u64],
     view: &TimelineView,
 ) -> ThreadLayout {
+    thread_strip_layout_clamped(frame, boundaries_ns, view, None)
+}
+
+/// [`thread_strip_layout`] with an optional per-thread maximum nesting depth (`max_depth`:
+/// `Some(2)` keeps depths `0..2`, `None` keeps all recorded depths).
+#[must_use]
+pub fn thread_strip_layout_clamped(
+    frame: &CaptureTimelineFrame,
+    boundaries_ns: &[u64],
+    view: &TimelineView,
+    max_depth: Option<u16>,
+) -> ThreadLayout {
     let _span = tracing::info_span!("thread_timeline_layout").entered();
     let view = view.clamped();
+    let depth_limit = max_depth.map(|d| d.max(1));
     let mut threads = Vec::with_capacity(frame.threads.len());
     let mut row = 0;
     for thread in &frame.threads {
-        let rows = thread
+        let mut rows = thread
             .spans
             .iter()
+            .filter(|s| depth_limit.is_none_or(|cap| s.depth < cap))
             .map(|s| usize::from(s.depth))
             .max()
             .unwrap_or(0)
             + 1;
+        if let Some(cap) = depth_limit {
+            rows = rows.min(usize::from(cap));
+        }
         threads.push(ThreadRows {
             name: thread.name.clone(),
             first_row: row,
@@ -164,6 +181,9 @@ pub fn thread_strip_layout(
     for (t, thread) in frame.threads.iter().enumerate() {
         let first_row = layout.threads[t].first_row;
         for s in &thread.spans {
+            if depth_limit.is_some_and(|cap| s.depth >= cap) {
+                continue;
+            }
             let (x0, x1) = (at(s.start_ns), at(s.end_ns.max(s.start_ns)));
             if x1 < 0.0 || x0 > width {
                 continue;
@@ -368,6 +388,35 @@ pub fn cached_strip_layout(
     );
     let boundaries: Vec<u64> = frames.iter().map(|f| f.start_ns).collect();
     cache.get_or_build(key, || thread_strip_layout(frame, &boundaries, &view))
+}
+
+/// [`cached_strip_layout`] with an optional nesting cap.
+///
+/// One frame and `max_depth == None` is [`cached_layout`]. Any other case keeps its own cache key
+/// so a depth cap does not reuse an unclamped strip. `depth_tag` is `0` when the cap is unset.
+pub fn cached_strip_layout_clamped(
+    cache: &mut ThreadLayoutCache,
+    source: &str,
+    frame: &CaptureTimelineFrame,
+    frames: &[regia::telemetry::profile_capture::CaptureStripFrame],
+    view: &TimelineView,
+    max_depth: Option<u16>,
+) -> std::sync::Arc<ThreadLayout> {
+    if frames.len() <= 1 && max_depth.is_none() {
+        return cached_layout(cache, source, frame, view);
+    }
+    let view = view.clamped();
+    let depth_tag = max_depth.map_or(0, u32::from);
+    let key = (
+        format!("{source}/strip{}/d{depth_tag}", frames.len()),
+        frame.number,
+        frame.span_count(),
+        view_key(&view),
+    );
+    let boundaries: Vec<u64> = frames.iter().map(|frame| frame.start_ns).collect();
+    cache.get_or_build(key, || {
+        thread_strip_layout_clamped(frame, &boundaries, &view, max_depth)
+    })
 }
 
 /// The play part (`play`) or the editor part of a frame: a span is play when it lies inside a

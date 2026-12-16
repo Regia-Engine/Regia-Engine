@@ -206,11 +206,7 @@ fn scenario(device: TestDevice) {
             .expect("headless device (lavapipe)");
         app.insert_resource(withheld);
     }
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 2.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 2.0).with_double_sided(true));
     let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 3.0));
     app.world_mut().spawn((
         camera,

@@ -595,9 +595,15 @@ impl World {
         let base_contacts = std::mem::take(&mut self.islands[base_id as usize].contacts);
         let base_joints = std::mem::take(&mut self.islands[base_id as usize].joints);
         let n = base_bodies.len();
-        let mut parents: Vec<usize> = (0..n).collect();
-        let mut ranks = vec![0u32; n];
-        let mut counts = vec![0u32; n];
+        let mut parents = core::mem::take(&mut self.step_scratch.split_parents);
+        parents.clear();
+        parents.extend(0..n);
+        let mut ranks = core::mem::take(&mut self.step_scratch.split_ranks);
+        ranks.clear();
+        ranks.resize(n, 0);
+        let mut counts = core::mem::take(&mut self.step_scratch.split_counts);
+        counts.clear();
+        counts.resize(n, 0);
         let mut union_pair = |body_a: i32, body_b: i32| {
             let ia = self.bodies[body_a as usize].island_index;
             let ib = self.bodies[body_b as usize].island_index;
@@ -650,11 +656,16 @@ impl World {
             island.contacts = base_contacts;
             island.joints = base_joints;
             island.constraint_remove_count = 0;
+            self.step_scratch.split_parents = parents;
+            self.step_scratch.split_ranks = ranks;
+            self.step_scratch.split_counts = counts;
             return;
         }
 
         let set = self.islands[base_id as usize].set_index;
-        let mut root_map = vec![NULL; n];
+        let mut root_map = core::mem::take(&mut self.step_scratch.split_root_map);
+        root_map.clear();
+        root_map.resize(n, NULL);
         for &root in &parents[..n] {
             if root_map[root] == NULL {
                 let id = self.create_island(set);
@@ -696,6 +707,10 @@ impl World {
             self.joint_islands[link.joint_id as usize] = (island_id, idx);
         }
         self.destroy_island(base_id);
+        self.step_scratch.split_parents = parents;
+        self.step_scratch.split_ranks = ranks;
+        self.step_scratch.split_counts = counts;
+        self.step_scratch.split_root_map = root_map;
     }
 
     // ----- sleep and wake -----
@@ -748,6 +763,7 @@ impl World {
             body.delta_rotation = Quaternion::IDENTITY;
             self.sets[sleep_set as usize].bodies.push(body_id);
             self.remove_body_from_set(AWAKE_SET, awake_local);
+            self.mark_proxy_dirty(body_id);
 
             // Non-touching contacts whose other body is not awake move to the disabled set; one against
             // a still-awake body stays until that body sleeps too.
@@ -812,6 +828,7 @@ impl World {
             body.delta_position = Vec3::ZERO;
             body.delta_rotation = Quaternion::IDENTITY;
             self.sets[AWAKE_SET as usize].bodies.push(body_id);
+            self.mark_proxy_dirty(body_id);
             // A start-asleep body woken before its first step is an ordinary awake body: it
             // leaves the pending list, which holds only bodies still in a sleeping set.
             if !self.pending_asleep.is_empty()

@@ -121,6 +121,8 @@ struct MockInput {
     analog_by_handle: BTreeMap<u64, (f32, f32)>,
     /// The `ESteamInputType` number `input_controller_type` reports (ADR-1332); `None` by default.
     controller_type: Option<u32>,
+    /// The motion reading `input_motion` reports while a controller is connected.
+    motion: Option<crate::input::SteamMotion>,
 }
 
 fn assign_handle(input: &mut MockInput, action: &str) -> u64 {
@@ -240,6 +242,11 @@ impl MockSteam {
     /// Sets the `ESteamInputType` number the mock's first controller reports (`None`: unknown).
     pub fn set_input_controller_type(&self, input_type: Option<u32>) {
         self.input_state().controller_type = input_type;
+    }
+
+    /// Sets the motion reading the mock's first controller reports (`None`: no motion sensor).
+    pub fn set_input_motion(&self, motion: Option<crate::input::SteamMotion>) {
+        self.input_state().motion = motion;
     }
 
     /// Every action set the game activated, in order (repeats included).
@@ -515,6 +522,13 @@ impl SteamBackend for MockSteam {
             return None;
         }
         input.controller_type
+    }
+    fn input_motion(&self) -> Option<crate::input::SteamMotion> {
+        let input = self.input_state();
+        if input.controllers == 0 {
+            return None;
+        }
+        input.motion
     }
     fn input_activate_action_set(&self, set: &str) -> Result<(), SteamError> {
         let mut input = self.input_state();

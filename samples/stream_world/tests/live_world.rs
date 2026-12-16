@@ -815,7 +815,7 @@ struct LiveLog {
 /// The flight with the real renderer (spec 78 § 18 acceptance A and B, burn-down row C01). The path
 /// is `Flight`'s, sampled every `STREAM_LIVE_STRIDE`-th step (default 8 on lavapipe, 1 on a card)
 /// at `STREAM_LIVE_SIZE` (default 320x180). The declared GPU cap is the tier named by
-/// `STREAM_LIVE_TIER` (default `minimum`, DO27's minimum card).
+/// `STREAM_LIVE_TIER` (default `minimum`, a partner game's minimum card).
 #[test]
 fn live_flight_holds_the_memory_caps_with_real_proxy_residency() {
     use regia_render::{

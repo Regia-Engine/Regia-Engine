@@ -19,7 +19,7 @@
 //!   rich presence, overlay queries, dev reset tooling.
 //! - [`OverlayActive`] + [`OverlayOpened`]/[`OverlayClosed`]: the overlay suspends gameplay
 //!   input contexts and can pause game time (opt-in).
-//! - [`JoinRequested`] arrives when a friend joins through the overlay or friends list (DO27 maps
+//! - [`JoinRequested`] arrives when a friend joins through the overlay or friends list (partner maps
 //!   it to its connect flow).
 //! - [`SteamDeck`] carries Deck detection and the `Deck` render profile flag.
 //! - [`cloud`] defines [`SaveBackend`] (the seam for the framework's `SaveGame`, M20) and emits
@@ -79,6 +79,10 @@ mod status;
 pub mod real;
 #[cfg(all(feature = "steamworks", not(target_os = "android")))]
 mod real_lobby;
+// One dispatcher for the engine's Steam callbacks, so a host registration cannot silence them
+// (ADR-14183). Its routing is pure, so its tests run without the SDK.
+#[cfg(any(test, all(feature = "steamworks", not(target_os = "android"))))]
+mod dispatch;
 // The `LobbyInfo` the real lobby backend builds from raw Steam data: pure, so its hostile-data test
 // runs without the SDK (w7-runtime-smalls-z item 6).
 #[cfg(any(test, all(feature = "steamworks", not(target_os = "android"))))]

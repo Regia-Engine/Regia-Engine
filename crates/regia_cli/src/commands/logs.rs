@@ -2,6 +2,7 @@
 //! Offline tester-upload analysis (`regia logs triage`, ADR-8035).
 
 mod input;
+pub(crate) mod multiseat;
 mod sharing;
 
 pub use sharing::first_run_prompt;
@@ -33,6 +34,11 @@ pub enum LogsCommand {
     CrashTriage(TriageArgs),
     /// Judge session summaries, or a trace run, against a thresholds file.
     PerfGate(PerfGateArgs),
+    /// Merge several seats' logs into one timeline: by sim tick, then wall time, each line
+    /// prefixed with its seat.
+    Merge(multiseat::MergeArgs),
+    /// Fit each seat's resident-memory slope after a warmup and fail on a leak.
+    RssTrend(multiseat::RssTrendArgs),
 }
 
 /// Settings and inputs of `regia logs perf-gate`.
@@ -40,7 +46,7 @@ pub enum LogsCommand {
 pub struct PerfGateArgs {
     /// Session logs (JSONL or one JSON summary). Omit when `--run` is set.
     pub logs: Vec<PathBuf>,
-    /// Additional exact summary mark (for example `do27::summary`); also used for the baseline.
+    /// Additional exact summary mark (for example `partner::summary`); also used for the baseline.
     #[arg(long, visible_alias = "mark", conflicts_with = "run")]
     pub target: Option<String>,
     /// Thresholds TOML. Required unless `--run` is set.
@@ -280,6 +286,7 @@ fn execute_perf(args: &PerfGateArgs) -> CommandOutput {
 ///
 /// Triage exit 0 means analysis completed, even when it found an unhealthy session.
 /// Perf-gate exit 0 is a pass, 1 is a failed gate, and 2 is bad input.
+/// Merge exits 0 with a timeline and 2 on bad input; rss-trend exits 0, 1 on a leak, 2 on bad input.
 pub fn run(command: &LogsCommand) -> ExitCode {
     match command {
         LogsCommand::Ask(args) => sharing::run_ask(args),
@@ -288,6 +295,8 @@ pub fn run(command: &LogsCommand) -> ExitCode {
         LogsCommand::Status(args) => sharing::run_status(args),
         LogsCommand::Send(args) => sharing::run_send(args),
         LogsCommand::Triage(args) => run_triage(args),
+        LogsCommand::Merge(args) => multiseat::run_merge(args),
+        LogsCommand::RssTrend(args) => multiseat::run_rss_trend(args),
         LogsCommand::CrashTriage(args) => match execute_mode(args, true) {
             Ok(report) => {
                 if args.json {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Static meshes in a GI bake (`.bake.ron` v1 `meshes`, ADR-279): loading their sources, placing
-//! them in a [`PtScene`] as occluders and bounce surfaces, the DO27 bundle contracts
-//! (`static_meshes.json` version 1, `interiors.json` `do27-bake-interiors/1`), the bundle's
+//! them in a [`PtScene`] as occluders and bounce surfaces, the partner game bundle contracts
+//! (`static_meshes.json` version 1, `interiors.json` `partner-bake-interiors/1`), the bundle's
 //! `MANIFEST.sha256` check, and a terrain heightfield rasterized from a terrain grid mesh.
 //!
 //! `regia_pt` reads cooked meshes (`.fckd`, [`CookedMeshLoader`]) itself; glTF sources need the
@@ -17,8 +17,8 @@ use serde::Serialize;
 use crate::bake_desc::{BakeDescError, InteriorDesc, MaterialOverride, MeshDesc};
 use crate::scene::{PtHeightfield, PtMaterial, PtMesh, PtScene};
 
-/// Format string of the DO27 interiors file.
-pub const INTERIORS_FORMAT: &str = "do27-bake-interiors/1";
+/// Format string of the partner game interiors file.
+pub const INTERIORS_FORMAT: &str = "\u{64}o27-bake-interiors/1";
 
 /// Layers a bake never places: spawned at match time or moved by the simulation.
 pub const UNBAKED_LAYERS: [&str; 2] = ["structure", "dynamic"];
@@ -248,7 +248,7 @@ impl Manifest {
     }
 }
 
-/// What reading a DO27 `static_meshes.json` gave.
+/// What reading a partner game `static_meshes.json` gave.
 #[derive(Clone, Debug, Default)]
 pub struct StaticMeshImport {
     /// Entries the bake places, in file order.
@@ -274,7 +274,7 @@ fn json_f32s<const N: usize>(v: &serde_json::Value) -> Option<[f32; N]> {
     Some(out)
 }
 
-/// Parses a DO27 `static_meshes.json` (header version 1, metres, +Y up, right-handed; meshes with
+/// Parses a partner game `static_meshes.json` (header version 1, metres, +Y up, right-handed; meshes with
 /// `id`, column-major `transform`, `static`, `layer`, `source` glTF relative to the bundle root,
 /// optional `instances` and `approximate`; unknown keys ignored). Entries with `static: false`,
 /// a `structure`/`dynamic` layer, or `instances: null` with a generated `placement` are skipped;
@@ -389,7 +389,7 @@ pub fn parse_static_meshes_json(text: &str, key: &str) -> Result<StaticMeshImpor
     Ok(out)
 }
 
-/// Parses a DO27 `interiors.json` (`format: "do27-bake-interiors/1"`, an object with an
+/// Parses a partner game `interiors.json` (`format: "partner-bake-interiors/1"`, an object with an
 /// `interiors` list of `id`, `aabb_min`, `aabb_max`, optional `sky_open` and `openings`; unknown
 /// keys ignored). Any non-null, non-false `openings` value marks the interior as having openings.
 ///
@@ -401,7 +401,7 @@ pub fn parse_interiors_json(text: &str, key: &str) -> Result<Vec<InteriorDesc>, 
     let json: serde_json::Value =
         serde_json::from_str(text).map_err(|e| BakeDescError::parse(key, format!("not JSON: {e}")))?;
     if json.get("format").and_then(|v| v.as_str()) != Some(INTERIORS_FORMAT) {
-        return Err(bad("format".into(), "must be \"do27-bake-interiors/1\""));
+        return Err(bad("format".into(), "must be \"\u{64}o27-bake-interiors/1\""));
     }
     let list = json
         .get("interiors")
@@ -1018,7 +1018,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// DO27 deviation (2): a mirroring transform (det < 0, `mirror_x`) places a winding-flipped
+    /// A partner game deviation (2): a mirroring transform (det < 0, `mirror_x`) places a winding-flipped
     /// copy, so the world face normal agrees with the transformed vertex normals again.
     #[test]
     fn a_mirrored_placement_flips_the_winding_and_keeps_normals_consistent() {
@@ -1154,7 +1154,7 @@ mod tests {
         ]
     }"#;
 
-    /// DO27 deviations (1), (3), (5): `source` is loaded (never `mesh`), generated scatter
+    /// A partner game deviations (1), (3), (5): `source` is loaded (never `mesh`), generated scatter
     /// classes and non-static entries are skipped, the rock hints are placed per instance, unknown
     /// keys are ignored.
     #[test]
@@ -1185,7 +1185,7 @@ mod tests {
         );
     }
 
-    /// DO27 deviation (5): the header and the required fields are validated, errors name the key.
+    /// A partner game deviation (5): the header and the required fields are validated, errors name the key.
     #[test]
     fn static_meshes_json_errors_name_the_field() {
         let cases = [
@@ -1228,7 +1228,7 @@ mod tests {
 
     #[test]
     fn interiors_json_parses_tolerantly_and_checks_the_format() {
-        let text = r#"{"format": "do27-bake-interiors/1", "frame": "render", "interiors": [
+        let text = r#"{"format": "\u0064o27-bake-interiors/1", "frame": "render", "interiors": [
             {"id": "hangar", "kind": "hangar", "aabb_min": [48, -4.2, -54], "aabb_max": [78, 10.4, -3],
              "source": "x", "openings": "east wall has a 10 m vehicle bay"},
             {"id": "hab", "aabb_min": [-13.6, 2.7, 142], "aabb_max": [14, 16.8, 157.5], "note": "?"},

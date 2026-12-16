@@ -2,9 +2,10 @@
 //! Picture-in-picture preview of the selected scene camera (spec addendum § 3.7, ADR-7768,
 //! `book/agents/viewport-tools.md`).
 //!
-//! While the primary selection is a scene camera (`regia_render::Camera`) that the main view is
-//! not already looking through or piloting, the main viewport's perspective pane shows an inset of
-//! that camera's view in its bottom-right corner: the game's look (game view, no editor helpers),
+//! While the primary selection is a scene camera (`regia_render::Camera`) that the focused pane is
+//! not already looking through or piloting, the focused pane (the active pane of the viewport that
+//! holds the keys, whatever its view: [`crate::viewport_pilot::target_pane`], ADR-14929) shows an
+//! inset of that camera's view in its bottom-right corner: the game's look (game view, no editor helpers),
 //! the camera's own pose and vertical field of view, at a small size (the **Camera ▸ Preview** size:
 //! off, small, medium or large; medium by default). It is one more pane render, through its own
 //! renderer slot, at most once per egui frame, and only while such a camera is selected: with
@@ -120,6 +121,8 @@ pub struct CameraPreview {
     /// Preview render requests made so far (one per egui frame at most, only while a scene
     /// camera is selected and the size is not off).
     pub requests: u64,
+    /// The pane the inset was last drawn in (it follows the focused pane).
+    pub pane: Option<crate::viewport_pilot::PaneKey>,
     /// The egui frame of the last request (the panel may run twice in one frame).
     last_frame: Option<u64>,
 }
@@ -131,13 +134,25 @@ fn warm_job() -> &'static crate::preview_worker::AsyncPreview<()> {
 }
 
 /// The scene camera the preview shows: the primary selection when it has a `regia_render::Camera`
-/// and a transform and the main view is not already looking through or piloting it.
+/// and a transform and the pane the inset was last drawn in (else the focused pane) is not already
+/// looking through or piloting it.
 #[must_use]
 pub fn previewed_camera(world: &World) -> Option<Entity> {
+    let pane = world
+        .get_resource::<CameraPreview>()
+        .and_then(|preview| preview.pane)
+        .unwrap_or_else(|| crate::viewport_pilot::target_pane(world));
+    previewed_camera_in(world, pane)
+}
+
+/// The scene camera the preview shows over `pane`: the primary selection when it has a
+/// `regia_render::Camera` and a transform and `pane` is not looking through or piloting it.
+#[must_use]
+pub fn previewed_camera_in(world: &World, pane: crate::viewport_pilot::PaneKey) -> Option<Entity> {
     let entity = world.get_resource::<crate::selection::Selection>()?.primary()?;
     world.get::<regia_render::Camera>(entity)?;
     world.get::<regia_scene::prelude::Transform>(entity)?;
-    if crate::viewport_pilot::current(world).is_some_and(|session| session.entity == entity) {
+    if crate::viewport_pilot::session(world, pane).is_some_and(|session| session.entity == entity) {
         return None;
     }
     Some(entity)
@@ -180,13 +195,14 @@ pub fn camera_of(world: &World, entity: Entity) -> Option<EditorCamera> {
     Some(camera)
 }
 
-/// Draws the inset over the main viewport's perspective pane `pane` when a scene camera is
+/// Draws the inset over the focused pane `at`, whose rectangle is `pane`, when a scene camera is
 /// selected (see the module docs). Counts a request per egui frame; renders only with a device.
 pub fn draw(
     ui: &mut egui::Ui,
     world: &mut World,
     device: Option<&regia_render::RenderDevice>,
     pane: egui::Rect,
+    at: crate::viewport_pilot::PaneKey,
 ) {
     let size = world
         .get_resource::<CameraPreview>()
@@ -194,7 +210,7 @@ pub fn draw(
     if size == PreviewSize::Off {
         return;
     }
-    let Some(entity) = previewed_camera(world) else {
+    let Some(entity) = previewed_camera_in(world, at) else {
         return;
     };
     let margin = ui.spacing().item_spacing.x * 2.0;
@@ -206,6 +222,7 @@ pub fn draw(
     let texture_id = egui::Id::new("regia_editor::camera-preview-texture");
     let mut preview = world.remove_resource::<CameraPreview>().unwrap_or_default();
     let fresh = preview.last_frame != Some(frame_nr);
+    preview.pane = Some(at);
     if fresh {
         preview.last_frame = Some(frame_nr);
         preview.requests += 1;
@@ -343,6 +360,7 @@ fn camera_preview_method(world: &mut World, params: &Value) -> Result<Value, Rpc
         "size": preview.size.name(),
         "camera": showing.map(Entity::to_bits),
         "requests": preview.requests,
+        "pane": preview.pane.map(crate::viewport_pilot::PaneKey::to_json),
     }))
 }
 
@@ -353,14 +371,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.camera_preview",
             tool: "camera_preview",
-            description: "The picture-in-picture preview of the selected scene camera in the main viewport (ADR-7768): read or set its size. It renders only while a scene camera is selected.",
+            description: "The picture-in-picture preview of the selected scene camera in the focused viewport pane (ADR-7768, ADR-14929): read or set its size. It renders only while a scene camera is selected.",
             params: &[ParamSchema {
                 name: "size",
                 kind: "string",
                 required: false,
                 description: "off, small, medium (default) or large.",
             }],
-            result: "{ size, camera (the previewed camera id or null), requests (preview renders requested so far) }",
+            result: "{ size, camera (the previewed camera id or null), requests (preview renders requested so far), pane ({ instance, pane } the inset was last drawn in, or null) }",
             mutating: false,
             permission: Permission::Read,
         },

@@ -1038,7 +1038,7 @@ mod tests {
         let md = markdown(&stamp(), &tiers, &views, &rows);
         assert!(
             md.contains(
-                "| canopy | not run | not run | not run | not run | not run | not run | not recorded | not recorded | dry run |"
+                "| canopy | not run | not run | not run | not run | not run | not run | not run | not run | dry run |"
             ),
             "{md}"
         );

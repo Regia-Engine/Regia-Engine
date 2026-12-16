@@ -293,12 +293,18 @@ fn attribution_is_stable_and_names_the_copyright_holder() {
     assert!(first.contains("| CC0-1.0 | 102 |"));
 }
 
-/// Every material parses as a `.material.ron` and every texture it names is in the pack.
+/// Every material is stamped with the current `.material.ron` version, parses, and names only
+/// textures that are in the pack.
 #[test]
 fn core_materials_parse_and_name_pack_textures() {
     let pack = core_pack();
     for asset in &pack.manifest.classes["materials"] {
         let bytes = std::fs::read(pack.root.join(asset)).expect("read a material");
+        let stamp = format!("format_version: {},", regia_asset::MATERIAL_FORMAT_VERSION);
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&stamp),
+            "{asset} is not written at the current material version ({stamp})"
+        );
         let material = regia_asset::MaterialAssetRon::from_ron(&bytes)
             .unwrap_or_else(|e| panic!("{asset} does not parse: {e}"));
         let base = &material.base;

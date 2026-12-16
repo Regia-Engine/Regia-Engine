@@ -149,6 +149,38 @@ migration for version 0→1 that calls `map_component` with the registry and mul
 by 10. A game that renames a component from `OldHealth` to `Health` walks `raw.entities` and
 renames the key in `components` (no registry needed).
 
+### Renamed fields in RON files (`#[serde(alias)]`)
+
+The save payload is postcard, which is positional: a field rename inside a component changes
+nothing on disk, and a reorder or type change needs a migration as above. The player's RON files
+(`settings.ron`, `input_overrides.ron`, a game's own RON sidecars) are keyed by field name, so a
+renamed field would load as its default and the player's value would be lost. Keep the old name
+as a serde alias:
+
+```rust
+#[derive(Serialize, Deserialize)]
+pub struct InputSettings {
+    /// Was `mouse_sensitivity`.
+    #[serde(alias = "mouse_sensitivity")]
+    pub sensitivity: f32,
+}
+```
+
+- Both names load into the field; the next write uses the new name only, so the file migrates on
+  its first save.
+- A file holding both names is a duplicate-field error, and the settings loader treats it as a
+  damaged file (defaults, the old bytes kept in `settings.ron.bad-<n>`). Pick one name per field.
+- Keep the alias as long as players may hold files written before the rename.
+- `regia_framework::settings::InputSettings::sensitivity` carries this alias; the test
+  `renamed_settings_key_loads_through_its_alias` loads an older file through both parsers.
+- Renamed input actions are not field renames: they go in `InputConfig::action_aliases` (old name
+  to new name), which `merge_overrides` and `InputOverrides::from_ron_with_aliases` apply to the
+  player's saved rebinds.
+- Moved asset paths go through the redirect table (`assets/.redirects.ron`), not serde.
+
+The engine has no generic key-alias layer above serde; per-field aliases cover the
+settings and rebind files (ADR-14445).
+
 ## Extension
 
 - The format version is included in the payload (not only the header) so that migration hooks

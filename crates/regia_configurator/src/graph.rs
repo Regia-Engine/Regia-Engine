@@ -161,7 +161,7 @@ pub struct OptionValue {
     pub value_key: String,
     /// The label the supplier shows; picks name values by it.
     pub label: String,
-    /// The supplier's code for the value (a Shopify id or an attribute code), as a string.
+    /// The supplier's code for the value (an online store id or an attribute code), as a string.
     #[serde(default, deserialize_with = "code_string")]
     pub code: Option<String>,
     /// Whether the supplier still offers it (`available = 0` is never accepted).
@@ -270,7 +270,7 @@ pub struct Cart {
     /// The supplier's shop platform.
     #[serde(default)]
     pub platform: Option<String>,
-    /// `shopify_lines` or `manual_line`; empty when the record does not say.
+    /// `storefront_lines` or `manual_line`; empty when the record does not say.
     #[serde(default)]
     pub mode: String,
 }
@@ -278,8 +278,8 @@ pub struct Cart {
 /// The cart mode of a resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CartMode {
-    /// Lines added to a Shopify cart: the variant, then every chosen add-on value by code.
-    ShopifyLines,
+    /// Lines added to an online store cart: the variant, then every chosen add-on value by code.
+    StorefrontLines,
     /// One made-to-order line a person places on the supplier's site.
     ManualLine,
 }
@@ -288,7 +288,7 @@ impl CartMode {
     /// The wire name.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ShopifyLines => "shopify_lines",
+            Self::StorefrontLines => crate::migrate::STOREFRONT_CART_MODE,
             Self::ManualLine => "manual_line",
         }
     }
@@ -519,7 +519,9 @@ impl ProductRecord {
     /// The cart mode, `None` when the record names none this build knows.
     pub fn cart_mode(&self) -> Option<CartMode> {
         match self.cart.mode.as_str() {
-            "shopify_lines" => Some(CartMode::ShopifyLines),
+            crate::migrate::STOREFRONT_CART_MODE | crate::migrate::JEWELRY_BUILD_V1_CART_MODE => {
+                Some(CartMode::StorefrontLines)
+            }
             "manual_line" => Some(CartMode::ManualLine),
             _ => None,
         }
@@ -655,13 +657,13 @@ impl ProductRecord {
     }
 
     /// Whether an add-on value is acceptable for this product's order: available, with a numeric
-    /// code for a Shopify cart and any code for a manual line (a chosen add-on without one refuses
+    /// code for an online store cart and any code for a manual line (a chosen add-on without one refuses
     /// the build).
     pub fn addon_value_acceptable(&self, value: &OptionValue) -> bool {
         let code = value.code.as_deref().map_or("", str::trim);
         value.available
             && match self.cart_mode() {
-                Some(CartMode::ShopifyLines) => is_numeric_code(code),
+                Some(CartMode::StorefrontLines) => is_numeric_code(code),
                 _ => !code.is_empty(),
             }
     }
@@ -705,7 +707,7 @@ fn same_canonical_pick(a: &Pick, b: &Pick) -> bool {
     }
 }
 
-/// A Shopify add-on code is all ASCII digits.
+/// An online store add-on code is all ASCII digits.
 pub fn is_numeric_code(code: &str) -> bool {
     !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit())
 }
@@ -741,7 +743,7 @@ mod tests {
         ProductRecord::from_value(serde_json::json!({
             "schema": "jewelry.option_graph/1",
             "product_key": "house-a/p1",
-            "cart": {"mode": "shopify_lines"},
+            "cart": {"mode": "storefront_lines"},
             "axes": [{
                 "group": "Size",
                 "kind": "gem_size",
@@ -781,7 +783,7 @@ mod tests {
     fn record(slots: Value) -> Result<ProductRecord, LoadError> {
         ProductRecord::from_value(serde_json::json!({
             "schema": "jewelry.option_graph/1", "product_key": "house-a/p1",
-            "cart": {"mode": "shopify_lines"}, "slots": slots,
+            "cart": {"mode": "storefront_lines"}, "slots": slots,
         }))
     }
 
@@ -802,7 +804,7 @@ mod tests {
         assert!(
             ProductRecord::from_value(serde_json::json!({
                 "schema": "jewelry.option_graph/1", "product_key": "house-a/p1",
-                "cart": {"mode": "shopify_lines"},
+                "cart": {"mode": "storefront_lines"},
             }))
             .expect("no slots")
             .slots
@@ -846,7 +848,7 @@ mod tests {
         let doc = |axes: Value| {
             ProductRecord::from_value(serde_json::json!({
                 "schema": "jewelry.option_graph/1", "product_key": "house-a/p1",
-                "cart": {"mode": "shopify_lines"}, "axes": axes,
+                "cart": {"mode": "storefront_lines"}, "axes": axes,
             }))
         };
         let groups = doc(serde_json::json!([

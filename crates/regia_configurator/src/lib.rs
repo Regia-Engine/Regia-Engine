@@ -26,7 +26,7 @@
 //! [`source::ContentSource`] (no file system, thread or network in the core, so it builds for the
 //! browser and Android), holds the current picks in a [`runtime::Configurator`], refuses every
 //! combination the snapshot does not sell with the shared [`resolve::resolve`], and writes the
-//! `jewelry.build/1` JSON.
+//! `jewelry.build/2` JSON. A saved `jewelry.build/1` still loads (ADR-10521).
 
 pub mod checks;
 pub mod hull;
@@ -43,6 +43,8 @@ pub mod source;
 #[cfg(feature = "validate")]
 pub mod vectors;
 
+pub mod migrate;
+
 use serde_json::Value;
 
 #[cfg(feature = "validate")]
@@ -58,8 +60,18 @@ pub use resolve::{Pick, Picks, Resolution, resolve};
 pub use runtime::{BuildOptions, Camera, ConfigError, Configurator, SetMode, Tenant, Wear};
 pub use source::{ContentSource, MemorySource, OpenRequest, load_product};
 
-/// The major version every interface of this crate is at (`jewelry.<name>/1`).
+/// The major version of every interface except [`Interface::Build`] (`jewelry.<name>/1`).
 pub const CONTRACT_MAJOR: u32 = 1;
+
+/// The major a current `jewelry.build` file is written at (ADR-10521).
+///
+/// Readers still accept major 1. [`migrate::migrate_jewelry_build`] rewrites a v1 file.
+pub const BUILD_FORMAT_VERSION: u32 = 2;
+
+pub use migrate::{
+    JEWELRY_BUILD_V1_CART_MODE, STOREFRONT_CART_MODE, build_migration_sources, migrate_build_value,
+    migrate_jewelry_build,
+};
 
 /// Largest contract file accepted (bytes): a hostile-input bound.
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -74,7 +86,7 @@ pub enum Interface {
     PartKit,
     /// `jewelry.material_library/1` (`library.json`): owned by Regia.
     MaterialLibrary,
-    /// `jewelry.build/1`: owned by Regia.
+    /// `jewelry.build/2` (a `jewelry.build/1` file still loads, ADR-10521): owned by Regia.
     Build,
     /// `jewelry.product_package/1` (a package folder's `manifest.json`): owned by Regia.
     ProductPackage,
@@ -115,9 +127,9 @@ impl Interface {
         }
     }
 
-    /// The `schema` value of a current file: `jewelry.<name>/1`.
+    /// The `schema` value of a current file: `jewelry.<name>/<major>`.
     pub fn schema_id(self) -> String {
-        format!("jewelry.{}/{CONTRACT_MAJOR}", self.wire_name())
+        format!("jewelry.{}/{}", self.wire_name(), self.format_version())
     }
 
     /// The interface of a wire name.
@@ -144,7 +156,21 @@ impl Interface {
 
     /// The format version of a current file: the `<major>` of its `schema` field.
     pub fn format_version(self) -> u32 {
-        CONTRACT_MAJOR
+        match self {
+            Self::Build => BUILD_FORMAT_VERSION,
+            _ => CONTRACT_MAJOR,
+        }
+    }
+
+    /// Whether this engine reads `major` of this interface.
+    ///
+    /// `jewelry.build` reads majors 1 and 2 (ADR-10521). Every other interface reads only
+    /// [`CONTRACT_MAJOR`].
+    pub fn accepts_major(self, major: u32) -> bool {
+        match self {
+            Self::Build => (1..=BUILD_FORMAT_VERSION).contains(&major),
+            _ => major == CONTRACT_MAJOR,
+        }
     }
 
     /// The schema Regia ships (the crate's `assets/<format_name>.schema.json`, byte-identical to
@@ -196,7 +222,8 @@ impl Interface {
     pub fn probe_file_version(self, bytes: &[u8]) -> Result<Option<u32>, String> {
         // Cheap reject first: `upgrade-project` probes every `.json` file of a project.
         let needle = format!("\"jewelry.{}/", self.wire_name());
-        if !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+        // An escaped schema id may not contain its plain spelling.
+        if !bytes.contains(&b'\\') && !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
             return Ok(None);
         }
         let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
@@ -529,14 +556,15 @@ pub fn check(
             format!("expected {}, found {id}", want.schema_id()),
         ));
     }
-    if major != CONTRACT_MAJOR {
-        let message = if major > CONTRACT_MAJOR {
+    if !interface.accepts_major(major) {
+        let current = interface.format_version();
+        let message = if major > current {
             format!(
-                "`{id}`: schema major {major} is a newer version than this engine reads (major {CONTRACT_MAJOR}); upgrade the engine"
+                "`{id}`: schema major {major} is a newer version than this engine reads (major {current}); upgrade the engine"
             )
         } else {
             format!(
-                "`{id}`: schema major {major} is an older version than this engine reads (major {CONTRACT_MAJOR}); upgrade the file"
+                "`{id}`: schema major {major} is an older version than this engine reads (major {current}); upgrade the file"
             )
         };
         return one(ContractError::invalid(
@@ -545,9 +573,21 @@ pub fn check(
             message,
         ));
     }
-    let mut errors = schema_errors(value, id, interface, schema_override)?;
+    // A v1 build is checked as v2: the shipped schema's const and cart enum are the
+    // current spelling (ADR-10521). The caller's value is not modified.
+    let migrated;
+    let doc = if interface == Interface::Build && major < interface.format_version() {
+        migrated = migrate::migrate_build_value(value);
+        &migrated
+    } else {
+        value
+    };
+    // A published override describes the caller's original envelope. The shipped
+    // schema describes the current envelope produced by migration.
+    let schema_doc = if schema_override.is_some() { value } else { doc };
+    let mut errors = schema_errors(schema_doc, id, interface, schema_override)?;
     if errors.is_empty() {
-        errors = checks::run(interface, value);
+        errors = checks::run(interface, doc);
     }
     if errors.is_empty() {
         Ok(interface)

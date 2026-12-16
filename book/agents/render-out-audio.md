@@ -78,6 +78,19 @@ The job's audio and the mixer:
   the game started before the job are silent. Start the sound you want during the job or its
   warm-up (a replay, a shot sequence, the game logic). When the job ends the output comes back
   (the device, or the headless renderer), with its buses rebuilt, and voices end again.
+- **The ambience restarts on frame 0** (ADR-14742). The ambience bed (`regia_audio::AmbienceBed`)
+  and every `.ambience.ron` file playing (`audio.ambience_play`) keep running across the job, but
+  the job does not import their live voices: they hold, silent and with their clocks stopped,
+  through the frame `render.out_start` runs in and the warm-up, then restart on delivered frame 0.
+  Each bed loop starts from its first sample at its settled level (no fade-in), and each file
+  restarts from its seed at clock 0, so its one-shot calls fall due on the job's clock. The WAV
+  does not depend on `warmup_frames` or on how long the ambience played before the job, two jobs
+  with one request write the same samples, and the job holds one voice per bed layer. A file's
+  `clock_secs` in `audio.ambience_list` after a job is the job's length. To capture a trailer with
+  its ambience, install the bed or play the file before the job (the showcase's `--ambience` does
+  the former) and list `Ambience` in `stems` to get it on its own. Restart is the only policy:
+  the `audio` object has no key for it (`ambience` is an unknown key). Ambient spots
+  (`AmbientSpot` entities) are emitters and follow the emitter rule above.
 - While the job runs the device plays nothing (the stream stays open). The slow-frame audio pause
   (`AudioThrottle`) is off during a job: a render-out frame may take seconds.
 - **Streamed sounds** (`streaming: true`) are decoded on a background thread. A job that renders far
@@ -170,4 +183,5 @@ To mux a PNG sequence with the mix, give ffmpeg both inputs, for example
 - No dither when quantizing to 16 or 24 bits.
 - Events start on the frame they fire in, not inside it (at 30 fps, up to 33 ms early relative to a
   subframe of a shutter job).
-- Music and one-shots playing before the job are not carried in (see above).
+- Music and one-shots playing before the job are not carried in (see above); the ambience bed
+  and ambience files restart on frame 0 instead.

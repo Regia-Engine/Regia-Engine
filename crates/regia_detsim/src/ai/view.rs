@@ -1,19 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mod.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 998-1058 and 1075-1103, plan row S-12, ADR-8516; lines 1196-1201 for `HoverView::from_params`).
-// `HoverView`, the unit view, `AiWorld`, `SteerCommand`, `AiUnitOutput` and `CoordState` are DO27's read view and
-// output types; named changes:
-// - the hover view's fields take the neutral names of ADR-8012 A-8 (`omega_turn` -> `yaw_rate_at_speed`,
-//   `accel_brake` -> `brake_accel`); `HoverView::from_params` is DO27's pipeline mapping from the hover parameters
-//   (its two float `max` calls through `det_max`, ADR-8085);
-// - the unit view keeps the fields the motor and combat layers read. DO27's hull and weapon stem tables (game
-//   content) become per-unit data the host fills from its own tables: `max_hull`, `target_value`, `weapon_dps` and
-//   the `reup` role (DO27's repair and supply stems); the entity class becomes `is_unit` and the on-foot crew flag
-//   `on_foot`; the gate's mortar range is the S-11 setting `mortar_min_range_m`. The squad, order, crew-class,
-//   known-enemy, sensor and lit fields belong to the wingman, mode-bot and perception layers (plan rows S-10, S-13)
-//   and stay with the host;
-// - `CoordState` holds one focus per team in a `Vec` (DO27's five-team array becomes the `team_slots` setting,
-//   five by default); serde derives and doc comments are added.
 
 //! The combat layer's read view and outputs: [`AiUnitView`] (one unit, frozen for the tick), [`AiWorld`] (the tick's
 //! snapshot in entity-id order), [`SteerCommand`] and [`AiUnitOutput`] (what the layer writes back), [`HoverView`]
@@ -26,16 +11,16 @@ use super::difficulty::AiLevel;
 use crate::float::det_max;
 use crate::hover::HoverParams;
 
-/// Hull points of a unit whose table entry is unknown (a contact that left the world view): DO27's default row.
+/// Hull points of a unit whose table entry is unknown (a contact that left the world view): a partner game's default row.
 pub const DEFAULT_MAX_HULL: f32 = 500.0;
 
-/// Target value of a unit whose table entry is unknown: DO27's default row (unknown targets rank last).
+/// Target value of a unit whose table entry is unknown: a partner game's default row (unknown targets rank last).
 pub const DEFAULT_TARGET_VALUE: f32 = 100.0;
 
 /// Collision radius of [`AiUnitView::new`], metres.
 pub const DEFAULT_RADIUS_M: f32 = 4.0;
 
-/// Teams [`CoordState::default`] holds a focus for (DO27's five).
+/// Teams [`CoordState::default`] holds a focus for (a partner game's five).
 pub const DEFAULT_TEAM_SLOTS: usize = 5;
 
 /// The handling the motor reads: how fast the hull goes, how fast it turns at speed and how hard it brakes.

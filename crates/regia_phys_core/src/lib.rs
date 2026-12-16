@@ -35,8 +35,8 @@
 //!   [`query::layered::LayeredGround`] multi-level floor, ride slope, solid ray entry and view-span
 //!   queries, [`query::unified::UnifiedQueryWorld`] canonically ordered ray, shape-cast, overlap and
 //!   closest-point queries over static geometry and bodies, [`query::terrain_ray`] ray marching and
-//!   [`query::terrain_ray::ShapeEntry`], and [`query::segment_grid::SegmentGrid`] scratch-based
-//!   segment broad phase.
+//!   [`query::terrain_ray::ShapeEntry`], [`query::segment_grid::SegmentGrid`] scratch-based
+//!   segment broad phase, and [`query::sphere_entry`] swept-sphere entry against convex hull planes.
 //! - [`snap`]: the canonical snapshot byte codec (field writers, the bounds-checked reader, count
 //!   ceilings, layout marks, FNV-1a and the decode-then-re-encode check), stored under [`Snapshot`].
 //! - [`arena`]: the generational slot arena (lowest free slot first, retired slots, spawn planning).
@@ -160,6 +160,14 @@ pub mod frame;
 pub mod predict;
 
 pub mod character;
+pub mod wreck;
+
+#[cfg(feature = "tools")]
+pub mod tools;
+
+pub mod seats;
+
+pub mod gait;
 
 pub use body::{BodyDef, BodyType, Filter, MassSource, Material, MotionLocks, ShapeDef};
 pub use ccd::{ContinuousHitEvent, ContinuousSensorHit};
@@ -221,3 +229,6 @@ mod tests {
         );
     }
 }
+
+/// Saved hover controllers over shared floor queries.
+pub mod hover;

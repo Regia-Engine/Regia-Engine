@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/stack_dump.rs,
-// commit d6ed37677, regia-absorb-1), ADR-8012; adapted under ADR-8156.
-//! Adapted ELF symbol-table lookup from DO27 stack_dump.rs:198-287,
-//! d6ed37677 (regia-absorb-1), owner-authorized P-08 copy-and-adapt, class P3.
-//! Adaptations: bounded checked indexes, PT_LOAD address translation, no subprocesses.
 
 use super::{SampleOutcome, ThreadSample};
 use std::collections::BTreeMap;

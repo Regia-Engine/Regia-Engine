@@ -258,3 +258,32 @@ fn unsupported_formats_and_mismatched_requests_are_format_unsupported() {
     assert_eq!(err.code(), "subresource_out_of_range");
     dump_resource(&device, label, 0, 0, Some(DumpFormat::Exr)).expect("r32float dumps as EXR");
 }
+
+/// A mip larger than the preview edge is point-sampled on the GPU. Pixel (0, 0) of the fitted
+/// image is source texel (0, 0). Skips when no headless device is available.
+#[test]
+fn whole_mip_preview_point_samples_on_the_gpu() {
+    let Some(device) = device() else { return };
+    set_debug_readback(true);
+    let label = "inspector preview downsample";
+    let width = 64u32;
+    let height = 32u32;
+    let mut bytes = vec![0u8; (width * height * 4) as usize];
+    bytes[0] = 255;
+    bytes[3] = 255;
+    tracked(
+        &device,
+        label,
+        wgpu::TextureFormat::Rgba8Unorm,
+        width,
+        height,
+        Some((&bytes, width * 4)),
+    );
+    let read = regia_render::read_texels_preview(&device, label, 0, 0, 8).expect("preview");
+    assert_eq!((read.staging_width, read.staging_height), (8, 4));
+    assert_eq!((read.source_width, read.source_height), (width, height));
+    let full = regia_render::preview_staging_footprint(width, height, width, 4);
+    assert!(read.staging_bytes < full, "{} vs {full}", read.staging_bytes);
+    let red = read.texels.get(0, 0, 0).unwrap_or(0.0);
+    assert!(red > 0.9, "{red}");
+}

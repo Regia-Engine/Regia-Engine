@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! User-configured model-provider texture staging and explicit publication (spec 138).
+//! User-configured model-provider texture staging, off-thread PNG validation,
+//! global undoable publication, and session history (spec 138, ADR-14231).
 
-use std::io::Cursor;
+use std::collections::VecDeque;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use regia_agent::LocalReply;
 use regia_agent::protocol::{INVALID_PARAMS, Response, RpcError};
@@ -11,43 +15,416 @@ use regia_ecs::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const MAX_PNG: usize = 16 * 1024 * 1024;
-const MAX_SIDE: u32 = 4096;
+use crate::command::{CommandTouch, EditorCommand, UndoStack};
+use crate::notifications::NotificationLevel;
+use crate::tools::host::{ToolHost, ToolStatus};
+
+/// Maximum accepted PNG file size in bytes (16 MiB).
+pub const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum accepted PNG width or height in pixels.
+pub const MAX_PNG_SIDE: u32 = 4096;
+/// Maximum preview thumbnail width or height in pixels computed during validation.
+pub const MAX_PREVIEW_SIDE: u32 = 512;
+/// Maximum in-session history entries retained per open project.
+pub const MAX_HISTORY_ENTRIES: usize = 64;
+/// Upper bound on file size for tiny inline validation (< 0.05 ms); larger files use a worker.
+pub const INLINE_VALIDATE_MAX_BYTES: u64 = 64 * 1024;
+/// Upper bound on pixel dimensions for tiny inline validation; larger images use a worker.
+pub const INLINE_VALIDATE_MAX_SIDE: u32 = 128;
+/// Notification center source identifier for generative asset notices.
+pub const NOTIFICATION_SOURCE: &str = "generative_asset";
+
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;
 
-#[derive(Clone)]
-struct Provider {
-    tool: String,
-    method: String,
-    model: String,
+/// Configured external provider tool, method and model identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderConfig {
+    /// External editor tool id declared in `<id>.tool.toml`.
+    pub tool: String,
+    /// Provider method name dispatched through `editor.tool_call`.
+    pub method: String,
+    /// Model identifier forwarded to the provider (never credentials).
+    pub model: String,
+}
+
+/// High-level workflow phase for the generative asset session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GenerativePhase {
+    /// No request or staged texture is active.
+    #[default]
+    Idle,
+    /// Waiting on the external provider tool reply.
+    WaitingProvider,
+    /// Background worker is validating, preview-thumbnailing and canonicalizing the PNG.
+    Validating,
+    /// Validated canonical RGBA8 PNG is staged in memory for user review.
+    Staged,
+    /// The last request or validation failed with an error code.
+    Failed,
+}
+
+impl GenerativePhase {
+    /// Detailed phase identifier reported in `status.phase`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::WaitingProvider => "provider",
+            Self::Validating => "validating",
+            Self::Staged => "staged",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Coarse spec-138 state identifier reported in `status.state`.
+    #[must_use]
+    pub const fn wire_state(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::WaitingProvider | Self::Validating => "pending",
+            Self::Staged => "staged",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Discrete step reported by the background PNG validation worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ValidationStep {
+    /// Reading bounded file bytes from `.regia/generative/`.
+    ReadingFile = 0,
+    /// Decoding and checking PNG header, static flag and bounds.
+    DecodingPng = 1,
+    /// Building the bounded RGBA8 preview thumbnail.
+    BuildingPreview = 2,
+    /// Re-encoding canonical RGBA8 PNG and computing the BLAKE3 digest.
+    EncodingCanonical = 3,
+    /// Validation completed.
+    Complete = 4,
+}
+
+impl ValidationStep {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::ReadingFile,
+            1 => Self::DecodingPng,
+            2 => Self::BuildingPreview,
+            3 => Self::EncodingCanonical,
+            _ => Self::Complete,
+        }
+    }
+
+    /// Approximate progress fraction in `0.0..=1.0`.
+    #[must_use]
+    pub const fn fraction(self) -> f32 {
+        match self {
+            Self::ReadingFile => 0.15,
+            Self::DecodingPng => 0.40,
+            Self::BuildingPreview => 0.65,
+            Self::EncodingCanonical => 0.85,
+            Self::Complete => 1.0,
+        }
+    }
+}
+
+/// Pre-decoded bounded RGBA8 thumbnail attached to a [`StagedAsset`] so UI rendering never
+/// decodes PNG bytes or uploads oversized textures on the main thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedPreview {
+    /// Preview width in pixels (`1..=MAX_PREVIEW_SIDE`).
+    pub width: u32,
+    /// Preview height in pixels (`1..=MAX_PREVIEW_SIDE`).
+    pub height: u32,
+    /// Unpremultiplied RGBA8 pixels (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+/// Immutable canonical PNG and metadata held in review staging.
+#[derive(Clone, Debug)]
+pub struct StagedAsset {
+    /// Canonical re-encoded RGBA8 PNG bytes.
+    pub png: Vec<u8>,
+    /// Hex BLAKE3 digest of `png`.
+    pub digest: String,
+    /// Full texture width in pixels.
+    pub width: u32,
+    /// Full texture height in pixels.
+    pub height: u32,
+    /// Bounded preview thumbnail computed off-thread during staging.
+    pub preview: StagedPreview,
+    /// Provider configuration that produced this image.
+    pub provider: ProviderConfig,
+    /// Seed sent to the provider.
+    pub seed: u64,
+    /// Hex BLAKE3 digest of the prompt (raw prompt text is never retained).
+    pub prompt_hash: String,
+    /// Provider-supplied license label shown for user review.
+    pub license: String,
+}
+
+/// Outcome recorded in [`GenerativeHistoryEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    /// Reviewed and published to `assets/generated/<name>/`.
+    Accepted,
+    /// Request or staged result was discarded by the user or agent.
+    Discarded,
+    /// Provider call or PNG validation failed.
+    Failed,
+}
+
+impl HistoryOutcome {
+    /// Lowercase wire string for JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Discarded => "discarded",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Bounded in-session log entry for a completed generative asset attempt.
+/// Never stores raw prompt text or provider credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerativeHistoryEntry {
+    /// Monotonic per-session sequence number starting at 1.
+    pub seq: u64,
+    /// Terminal outcome of the attempt.
+    pub outcome: HistoryOutcome,
+    /// Provider tool id.
+    pub provider_tool: String,
+    /// Provider method name.
+    pub provider_method: String,
+    /// Model identifier.
+    pub model: String,
+    /// Seed sent to the provider.
+    pub seed: u64,
+    /// Hex BLAKE3 digest of the prompt.
+    pub prompt_hash: String,
+    /// Provider license label when a result was staged.
+    pub license: Option<String>,
+    /// Image width when a result was staged.
+    pub width: Option<u32>,
+    /// Image height when a result was staged.
+    pub height: Option<u32>,
+    /// Hex BLAKE3 digest of canonical PNG bytes when staged.
+    pub digest: Option<String>,
+    /// Project-relative published PNG path on acceptance.
+    pub asset_path: Option<String>,
+    /// Published asset id string on acceptance.
+    pub asset_id: Option<String>,
+    /// Machine-readable error code on failure.
+    pub error_code: Option<String>,
+}
+
+impl GenerativeHistoryEntry {
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "seq": self.seq,
+            "outcome": self.outcome.as_str(),
+            "tool": self.provider_tool,
+            "method": self.provider_method,
+            "model": self.model,
+            "seed": self.seed,
+            "prompt_hash": self.prompt_hash,
+        });
+        if let Some(license) = &self.license {
+            obj["license"] = json!(license);
+        }
+        if let (Some(width), Some(height)) = (self.width, self.height) {
+            obj["width"] = json!(width);
+            obj["height"] = json!(height);
+        }
+        if let Some(digest) = &self.digest {
+            obj["digest"] = json!(digest);
+        }
+        if let Some(asset_path) = &self.asset_path {
+            obj["asset_path"] = json!(asset_path);
+        }
+        if let Some(asset_id) = &self.asset_id {
+            obj["asset_id"] = json!(asset_id);
+        }
+        if let Some(error_code) = &self.error_code {
+            obj["error_code"] = json!(error_code);
+        }
+        obj
+    }
+}
+
+/// One declared method on a discovered external tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredProviderMethod {
+    /// Method name (for example `texture.generate`).
+    pub name: String,
+    /// One-line description from the tool manifest.
+    pub description: String,
+    /// Permission name declared by the tool manifest.
+    pub permission: String,
+}
+
+/// One valid discovered external tool that declares callable methods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredProviderTool {
+    /// Tool identifier (`<id>.tool.toml`).
+    pub id: String,
+    /// Display title from the tool manifest.
+    pub title: String,
+    /// Whether the tool process is currently running in the Tools host.
+    pub running: bool,
+    /// Methods declared under `[[provides]]`.
+    pub methods: Vec<DiscoveredProviderMethod>,
 }
 
 struct Pending {
     receiver: crossbeam_channel::Receiver<Response>,
-    provider: Provider,
+    provider: ProviderConfig,
     seed: u64,
     prompt_hash: String,
 }
 
-struct Staged {
-    png: Vec<u8>,
-    digest: String,
-    width: u32,
-    height: u32,
-    provider: Provider,
+struct Validating {
+    receiver: crossbeam_channel::Receiver<Result<StagedAsset, RpcError>>,
+    cancel: Arc<AtomicBool>,
+    step: Arc<AtomicU8>,
+    provider: ProviderConfig,
     seed: u64,
     prompt_hash: String,
-    license: String,
 }
 
+/// Session-local model-provider state for the currently open project.
+/// Switching projects drops configuration, pending work, staged bytes and history.
 #[derive(Resource, Default)]
-struct Session {
+pub struct GenerativeSession {
     root: Option<PathBuf>,
     requested_root: Option<PathBuf>,
-    provider: Option<Provider>,
+    provider: Option<ProviderConfig>,
     pending: Option<Pending>,
-    staged: Option<Staged>,
+    validating: Option<Validating>,
+    staged: Option<StagedAsset>,
     error: Option<String>,
+    history: VecDeque<GenerativeHistoryEntry>,
+    next_seq: u64,
+}
+
+impl GenerativeSession {
+    /// Current workflow phase.
+    #[must_use]
+    pub fn phase(&self) -> GenerativePhase {
+        if self.pending.is_some() {
+            GenerativePhase::WaitingProvider
+        } else if self.validating.is_some() {
+            GenerativePhase::Validating
+        } else if self.staged.is_some() {
+            GenerativePhase::Staged
+        } else if self.error.is_some() {
+            GenerativePhase::Failed
+        } else {
+            GenerativePhase::Idle
+        }
+    }
+
+    /// Configured external provider, if any.
+    #[must_use]
+    pub fn provider(&self) -> Option<&ProviderConfig> {
+        self.provider.as_ref()
+    }
+
+    /// Staged immutable texture ready for review, if any.
+    #[must_use]
+    pub fn staged(&self) -> Option<&StagedAsset> {
+        self.staged.as_ref()
+    }
+
+    /// Last machine-readable error code when in [`GenerativePhase::Failed`].
+    #[must_use]
+    pub fn error_code(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Current background validation progress in `0.0..=1.0`, if validating.
+    #[must_use]
+    pub fn validation_progress(&self) -> Option<f32> {
+        self.validating
+            .as_ref()
+            .map(|v| ValidationStep::from_u8(v.step.load(Ordering::Relaxed)).fraction())
+    }
+
+    /// Current canonical project root bound to this session.
+    #[must_use]
+    pub fn project_root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// Chronological in-session history entries (oldest first, capped at [`MAX_HISTORY_ENTRIES`]).
+    pub fn history(&self) -> impl ExactSizeIterator<Item = &GenerativeHistoryEntry> + DoubleEndedIterator {
+        self.history.iter()
+    }
+
+    /// Number of recorded in-session history entries.
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending.is_some() || self.validating.is_some() || self.staged.is_some()
+    }
+
+    fn push_history(&mut self, mut entry: GenerativeHistoryEntry) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        entry.seq = self.next_seq;
+        while self.history.len() >= MAX_HISTORY_ENTRIES {
+            self.history.pop_front();
+        }
+        self.history.push_back(entry);
+    }
+
+    fn cancel_validating(&mut self) -> Option<Validating> {
+        if let Some(v) = self.validating.take() {
+            v.cancel.store(true, Ordering::Relaxed);
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+/// Separate view-state resource for the Generative assets window (never recorded on `UndoStack`).
+#[derive(Resource, Default)]
+pub struct GenerativeWindowState {
+    /// Whether the Generative assets window is currently visible.
+    pub open: bool,
+    /// Draft provider tool id input.
+    pub tool: String,
+    /// Draft provider method input.
+    pub method: String,
+    /// Draft provider model input.
+    pub model: String,
+    /// Draft generation prompt (kept in memory only; never persisted).
+    pub prompt: String,
+    /// Draft seed value.
+    pub seed: u64,
+    /// Draft target asset name for acceptance.
+    pub name: String,
+    /// Last inline status message for the form.
+    pub message: String,
+    preview: Option<(String, egui::TextureHandle)>,
+    last_tick_frame: Option<u64>,
+    last_action_frame: Option<u64>,
+    /// Discovered provider tools, refreshed once per frame for the picker.
+    providers: Vec<DiscoveredProviderTool>,
+    /// Review confirmation for the staged digest in `reviewed_digest`.
+    reviewed: bool,
+    reviewed_digest: Option<String>,
+    /// Shows the preview at one image pixel per physical pixel instead of fitting it.
+    actual_pixels: bool,
+    /// Machine-readable error code for the last refused window action, resolved live on draw.
+    last_error_code: Option<String>,
+    /// Canonical project root last seen by the window, used to clear stale refusal errors.
+    last_project: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,12 +439,19 @@ struct Params {
     seed: u64,
     name: Option<String>,
     confirm: bool,
+    seq: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProviderOutput {
     path: String,
+    license: String,
+}
+
+struct ValidatedOutputPath {
+    full_path: PathBuf,
+    file_len: u64,
     license: String,
 }
 
@@ -80,7 +464,16 @@ fn bad(code: &str, message: impl Into<String>) -> RpcError {
     )
 }
 
-fn sync_project(world: &World, session: &mut Session) {
+fn error_code_of(error: &RpcError) -> String {
+    error
+        .data
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(Value::as_str)
+        .map_or_else(|| "generative_provider_failed".to_owned(), str::to_owned)
+}
+
+fn sync_project(world: &World, session: &mut GenerativeSession) {
     let requested = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|project| project.root.as_deref());
@@ -90,23 +483,48 @@ fn sync_project(world: &World, session: &mut Session) {
     let root = requested.and_then(|path| path.canonicalize().ok());
     let requested_root = requested.map(Path::to_path_buf);
     if session.root != root {
-        *session = Session {
+        let _ = session.cancel_validating();
+        *session = GenerativeSession {
             root,
             requested_root,
-            ..Session::default()
+            ..GenerativeSession::default()
         };
     } else {
         session.requested_root = requested_root;
     }
 }
 
-fn state(session: &Session) -> Value {
-    let mut result = json!({"configured":session.provider.is_some(),"state":if session.pending.is_some(){"pending"}else if session.staged.is_some(){"staged"}else if session.error.is_some(){"failed"}else{"idle"}});
+fn status_json(session: &GenerativeSession, window_open: bool) -> Value {
+    let phase = session.phase();
+    let mut result = json!({
+        "configured": session.provider.is_some(),
+        "state": phase.wire_state(),
+        "phase": phase.as_str(),
+        "window_open": window_open,
+        "history_count": session.history.len(),
+    });
+    if let Some(progress) = session.validation_progress() {
+        result["progress"] = json!(progress);
+    }
     if let Some(provider) = &session.provider {
-        result["provider"] = json!({"tool":provider.tool,"method":provider.method,"model":provider.model});
+        result["provider"] = json!({
+            "tool": provider.tool,
+            "method": provider.method,
+            "model": provider.model,
+        });
     }
     if let Some(staged) = &session.staged {
-        result["asset"] = json!({"width":staged.width,"height":staged.height,"bytes":staged.png.len(),"digest":staged.digest,"license":staged.license,"seed":staged.seed,"model":staged.provider.model});
+        result["asset"] = json!({
+            "width": staged.width,
+            "height": staged.height,
+            "preview_width": staged.preview.width,
+            "preview_height": staged.preview.height,
+            "bytes": staged.png.len(),
+            "digest": staged.digest,
+            "license": staged.license,
+            "seed": staged.seed,
+            "model": staged.provider.model,
+        });
     }
     if let Some(error) = &session.error {
         result["error"] = json!(error);
@@ -139,14 +557,89 @@ fn no_links(root: &Path, relative: &Path) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn stage(
-    root: &Path,
-    provider: Provider,
-    seed: u64,
-    prompt_hash: String,
-    result: Value,
-) -> Result<Staged, RpcError> {
-    let _span = tracing::info_span!("generative_asset_validate").entered();
+/// Builds a bounded RGBA8 preview thumbnail (at most [`MAX_PREVIEW_SIDE`] pixels per side,
+/// preserving aspect ratio) using integer area-averaging over each output pixel's source box.
+/// Returns an empty preview when `width` or `height` is zero or `rgba.len() < width * height * 4`.
+/// When `rgba` is larger than `width * height * 4`, only the leading `width * height * 4` bytes are used.
+#[must_use]
+pub fn build_preview(rgba: &[u8], width: u32, height: u32) -> StagedPreview {
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return StagedPreview {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    };
+    if width == 0 || height == 0 || rgba.len() < expected_len {
+        return StagedPreview {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    }
+    let rgba = &rgba[..expected_len];
+    if width <= MAX_PREVIEW_SIDE && height <= MAX_PREVIEW_SIDE {
+        return StagedPreview {
+            width,
+            height,
+            rgba: rgba.to_vec(),
+        };
+    }
+    let max_side = u64::from(MAX_PREVIEW_SIDE);
+    let w = u64::from(width);
+    let h = u64::from(height);
+    let (preview_w, preview_h) = if width >= height {
+        let ph = ((h * max_side + w / 2) / w).clamp(1, max_side) as u32;
+        (MAX_PREVIEW_SIDE, ph)
+    } else {
+        let pw = ((w * max_side + h / 2) / h).clamp(1, max_side) as u32;
+        (pw, MAX_PREVIEW_SIDE)
+    };
+    let pw_u64 = u64::from(preview_w);
+    let ph_u64 = u64::from(preview_h);
+    let mut out = Vec::with_capacity(preview_w as usize * preview_h as usize * 4);
+    for oy in 0..preview_h {
+        let y0 = (u64::from(oy) * h / ph_u64) as u32;
+        let y1 = (((u64::from(oy) + 1) * h) / ph_u64).max(u64::from(y0) + 1).min(h) as u32;
+        for ox in 0..preview_w {
+            let x0 = (u64::from(ox) * w / pw_u64) as u32;
+            let x1 = (((u64::from(ox) + 1) * w) / pw_u64).max(u64::from(x0) + 1).min(w) as u32;
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row = sy as usize * width as usize;
+                for sx in x0..x1 {
+                    let idx = (row + sx as usize) * 4;
+                    if let Some(px) = rgba.get(idx..idx + 4) {
+                        sum[0] += u64::from(px[0]);
+                        sum[1] += u64::from(px[1]);
+                        sum[2] += u64::from(px[2]);
+                        sum[3] += u64::from(px[3]);
+                        count += 1;
+                    }
+                }
+            }
+            let denom = count.max(1);
+            let half = denom / 2;
+            out.push(((sum[0] + half) / denom) as u8);
+            out.push(((sum[1] + half) / denom) as u8);
+            out.push(((sum[2] + half) / denom) as u8);
+            out.push(((sum[3] + half) / denom) as u8);
+        }
+    }
+    StagedPreview {
+        width: preview_w,
+        height: preview_h,
+        rgba: out,
+    }
+}
+
+/// Validates provider JSON output, license bounds and project-relative PNG path without reading
+/// the image payload.
+fn validate_output_path(root: &Path, result: Value) -> Result<ValidatedOutputPath, RpcError> {
     let output: ProviderOutput = serde_json::from_value(result).map_err(|_| {
         bad(
             "generative_bad_output",
@@ -173,24 +666,99 @@ fn stage(
         ));
     }
     no_links(root, &relative)?;
-    let path = regia_core::project_path::resolve_read(root, &output.path).map_err(|_| {
+    let full_path = regia_core::project_path::resolve_read(root, &output.path).map_err(|_| {
         bad(
             "generative_bad_path",
             "provider output must remain inside the project",
         )
     })?;
-    if !path.is_file() {
-        return Err(bad(
-            "generative_bad_path",
-            "provider output must be a regular file",
-        ));
-    }
-    let bytes = regia_agent::req_path::read_file_capped(&path, MAX_PNG as u64).map_err(|_| {
+    let meta = std::fs::symlink_metadata(&full_path).map_err(|_| {
         bad(
             "generative_bad_output",
             "provider PNG is missing or exceeds 16 MiB",
         )
     })?;
+    if meta.file_type().is_symlink() {
+        return Err(bad("generative_bad_path", "symbolic links are not accepted"));
+    }
+    if !meta.is_file() {
+        return Err(bad(
+            "generative_bad_path",
+            "provider output must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_PNG_BYTES as u64 {
+        return Err(bad(
+            "generative_bad_output",
+            "provider PNG is missing or exceeds 16 MiB",
+        ));
+    }
+    Ok(ValidatedOutputPath {
+        full_path,
+        file_len: meta.len(),
+        license: output.license,
+    })
+}
+
+/// Peeks the 24-byte PNG IHDR header to check whether the image is tiny enough for inline
+/// validation without risking a frame hitch on a compressed 4K PNG.
+fn peek_png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 24];
+    file.read_exact(&mut head).ok()?;
+    if head[..8] != PNG_SIG || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+    let height = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+    Some((width, height))
+}
+
+fn can_validate_inline(validated: &ValidatedOutputPath) -> bool {
+    if validated.file_len > INLINE_VALIDATE_MAX_BYTES {
+        return false;
+    }
+    let Some((w, h)) = peek_png_dimensions(&validated.full_path) else {
+        return false;
+    };
+    w > 0 && h > 0 && w <= INLINE_VALIDATE_MAX_SIDE && h <= INLINE_VALIDATE_MAX_SIDE
+}
+
+fn check_canceled(cancel: Option<&AtomicBool>) -> Result<(), RpcError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(bad("generative_provider_failed", "validation canceled"));
+    }
+    Ok(())
+}
+
+fn set_step(step_atom: Option<&AtomicU8>, step: ValidationStep) {
+    if let Some(atom) = step_atom {
+        atom.store(step as u8, Ordering::Relaxed);
+    }
+}
+
+fn decode_and_stage_file(
+    validated: ValidatedOutputPath,
+    provider: ProviderConfig,
+    seed: u64,
+    prompt_hash: String,
+    cancel: Option<&AtomicBool>,
+    step: Option<&AtomicU8>,
+) -> Result<StagedAsset, RpcError> {
+    let _span = tracing::info_span!("generative_asset_validate").entered();
+    set_step(step, ValidationStep::ReadingFile);
+    check_canceled(cancel)?;
+    let bytes = regia_agent::req_path::read_file_capped(&validated.full_path, MAX_PNG_BYTES as u64).map_err(
+        |_| {
+            bad(
+                "generative_bad_output",
+                "provider PNG is missing or exceeds 16 MiB",
+            )
+        },
+    )?;
+    set_step(step, ValidationStep::DecodingPng);
+    check_canceled(cancel)?;
     let mut decoder = png::Decoder::new(Cursor::new(&bytes));
     decoder.set_limits(png::Limits {
         bytes: 64 * 1024 * 1024,
@@ -202,8 +770,8 @@ fn stage(
     let info = reader.info();
     if info.width == 0
         || info.height == 0
-        || info.width > MAX_SIDE
-        || info.height > MAX_SIDE
+        || info.width > MAX_PNG_SIDE
+        || info.height > MAX_PNG_SIDE
         || info.animation_control.is_some()
     {
         return Err(bad(
@@ -247,8 +815,16 @@ fn stage(
                 rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
             }
         }
-        png::ColorType::Indexed => return Err(bad("generative_bad_output", "PNG palette was not expanded")),
+        png::ColorType::Indexed => {
+            return Err(bad("generative_bad_output", "PNG palette was not expanded"));
+        }
     }
+    set_step(step, ValidationStep::BuildingPreview);
+    check_canceled(cancel)?;
+    let preview = build_preview(&rgba, width, height);
+
+    set_step(step, ValidationStep::EncodingCanonical);
+    check_canceled(cancel)?;
     let mut png = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut png, width, height);
@@ -264,130 +840,323 @@ fn stage(
             .finish()
             .map_err(|_| bad("generative_bad_output", "PNG encoding failed"))?;
     }
-    if png.len() > MAX_PNG {
+    if png.len() > MAX_PNG_BYTES {
         return Err(bad("generative_bad_output", "canonical PNG exceeds 16 MiB"));
     }
     let digest = blake3::hash(&png).to_hex().to_string();
-    Ok(Staged {
+    set_step(step, ValidationStep::Complete);
+    Ok(StagedAsset {
         png,
         digest,
         width,
         height,
+        preview,
         provider,
         seed,
         prompt_hash,
-        license: output.license,
+        license: validated.license,
     })
 }
 
-fn complete(
-    session: &mut Session,
-    provider: Provider,
+fn finish_staging(
+    world: &mut World,
+    session: &mut GenerativeSession,
+    provider: ProviderConfig,
+    seed: u64,
+    prompt_hash: String,
+    outcome: Result<StagedAsset, RpcError>,
+) {
+    match outcome {
+        Ok(staged) => {
+            let notice = tr!(
+                "ed-generative-asset-notice-staged",
+                "Generated texture ready for review ({ $width } × { $height }).",
+                width = staged.width,
+                height = staged.height
+            );
+            crate::notifications::post(world, NotificationLevel::Info, NOTIFICATION_SOURCE, &notice);
+            session.staged = Some(staged);
+            session.error = None;
+        }
+        Err(error) => {
+            let code = error_code_of(&error);
+            let notice = tr!(
+                "ed-generative-asset-notice-failed",
+                "Generative asset request failed ({ $code }).",
+                code = code.as_str()
+            );
+            crate::notifications::post(world, NotificationLevel::Error, NOTIFICATION_SOURCE, &notice);
+            session.push_history(GenerativeHistoryEntry {
+                seq: 0,
+                outcome: HistoryOutcome::Failed,
+                provider_tool: provider.tool,
+                provider_method: provider.method,
+                model: provider.model,
+                seed,
+                prompt_hash,
+                license: None,
+                width: None,
+                height: None,
+                digest: None,
+                asset_path: None,
+                asset_id: None,
+                error_code: Some(code.clone()),
+            });
+            session.error = Some(code);
+        }
+    }
+}
+
+fn begin_validation(
+    world: &mut World,
+    session: &mut GenerativeSession,
+    provider: ProviderConfig,
     seed: u64,
     prompt_hash: String,
     result: Result<Value, RpcError>,
 ) {
-    let staged = session
+    let validated = session
         .root
         .as_deref()
         .ok_or_else(|| bad("generative_no_project", "open a project"))
         .and_then(|root| {
             result
                 .map_err(|_| bad("generative_provider_failed", "provider request failed"))
-                .and_then(|value| stage(root, provider, seed, prompt_hash, value))
+                .and_then(|value| validate_output_path(root, value))
         });
-    match staged {
-        Ok(staged) => {
-            session.staged = Some(staged);
-            session.error = None;
-        }
+    let validated = match validated {
+        Ok(v) => v,
         Err(error) => {
-            session.error = Some(
-                error
-                    .data
-                    .and_then(|v| v.get("code").cloned())
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "generative_provider_failed".into()),
-            )
+            finish_staging(world, session, provider, seed, prompt_hash, Err(error));
+            return;
         }
-    }
-}
-
-fn poll(session: &mut Session) {
-    let Some(pending) = session.pending.take() else {
-        return;
     };
-    match pending.receiver.try_recv() {
-        Ok(response) => complete(
+    if can_validate_inline(&validated) {
+        let outcome =
+            decode_and_stage_file(validated, provider.clone(), seed, prompt_hash.clone(), None, None);
+        finish_staging(world, session, provider, seed, prompt_hash, outcome);
+        return;
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let step = Arc::new(AtomicU8::new(ValidationStep::ReadingFile as u8));
+    let worker_cancel = Arc::clone(&cancel);
+    let worker_step = Arc::clone(&step);
+    let worker_provider = provider.clone();
+    let worker_prompt_hash = prompt_hash.clone();
+    let spawn = std::thread::Builder::new()
+        .name("regia-gen-validate".to_owned())
+        .spawn(move || {
+            let result = decode_and_stage_file(
+                validated,
+                worker_provider,
+                seed,
+                worker_prompt_hash,
+                Some(&worker_cancel),
+                Some(&worker_step),
+            );
+            if !worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(result);
+            }
+        });
+    if spawn.is_ok() {
+        session.validating = Some(Validating {
+            receiver: rx,
+            cancel,
+            step,
+            provider,
+            seed,
+            prompt_hash,
+        });
+    } else {
+        finish_staging(
+            world,
             session,
-            pending.provider,
-            pending.seed,
-            pending.prompt_hash,
-            response.result.ok_or_else(|| {
-                response
-                    .error
-                    .unwrap_or_else(|| bad("generative_provider_failed", "provider returned no result"))
-            }),
-        ),
-        Err(crossbeam_channel::TryRecvError::Empty) => session.pending = Some(pending),
-        Err(crossbeam_channel::TryRecvError::Disconnected) => {
-            session.error = Some("generative_provider_failed".into())
+            provider,
+            seed,
+            prompt_hash,
+            Err(bad("generative_io", "could not start validation worker")),
+        );
+    }
+}
+
+fn poll(world: &mut World, session: &mut GenerativeSession) {
+    if let Some(pending) = session.pending.take() {
+        match pending.receiver.try_recv() {
+            Ok(response) => begin_validation(
+                world,
+                session,
+                pending.provider,
+                pending.seed,
+                pending.prompt_hash,
+                response.result.ok_or_else(|| {
+                    response
+                        .error
+                        .unwrap_or_else(|| bad("generative_provider_failed", "provider returned no result"))
+                }),
+            ),
+            Err(crossbeam_channel::TryRecvError::Empty) => session.pending = Some(pending),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => finish_staging(
+                world,
+                session,
+                pending.provider,
+                pending.seed,
+                pending.prompt_hash,
+                Err(bad("generative_provider_failed", "provider disconnected")),
+            ),
+        }
+    }
+    if let Some(validating) = session.validating.take() {
+        match validating.receiver.try_recv() {
+            Ok(result) => finish_staging(
+                world,
+                session,
+                validating.provider,
+                validating.seed,
+                validating.prompt_hash,
+                result,
+            ),
+            Err(crossbeam_channel::TryRecvError::Empty) => session.validating = Some(validating),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => finish_staging(
+                world,
+                session,
+                validating.provider,
+                validating.seed,
+                validating.prompt_hash,
+                Err(bad(
+                    "generative_provider_failed",
+                    "validation worker stopped unexpectedly",
+                )),
+            ),
         }
     }
 }
 
-/// Polls a configured provider without waiting. Project changes discard session-local state.
+/// Polls a configured provider and background validation worker without blocking.
+/// Project changes discard session-local state.
 pub fn tick(world: &mut World) {
     let _span = tracing::trace_span!("generative_asset_poll").entered();
-    let Some(mut session) = world.remove_resource::<Session>() else {
+    let Some(mut session) = world.remove_resource::<GenerativeSession>() else {
         return;
     };
     sync_project(world, &mut session);
-    poll(&mut session);
+    poll(world, &mut session);
     world.insert_resource(session);
 }
 
-fn accept(root: &Path, staged: &Staged, name: &str) -> Result<Value, RpcError> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(bad(
-            "generative_bad_params",
-            "name must contain 1–64 ASCII letters, digits, _ or -",
-        ));
+/// Lists valid discovered external editor tools that declare callable methods.
+/// Never launches processes or performs network I/O.
+#[must_use]
+pub fn discovered_providers(world: &mut World) -> Vec<DiscoveredProviderTool> {
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
+    let mut host = world.get_resource_or_insert_with(ToolHost::default);
+    host.ensure_discovered(project.as_deref());
+    let mut tools = Vec::new();
+    for tool in host.discovered() {
+        let Ok(manifest) = &tool.manifest else {
+            continue;
+        };
+        if manifest.provides.is_empty() {
+            continue;
+        }
+        let id = manifest.id.clone();
+        let running = matches!(host.status(&id), ToolStatus::Running);
+        let methods = manifest
+            .provides
+            .iter()
+            .map(|m| DiscoveredProviderMethod {
+                name: m.name.clone(),
+                description: m.description.clone(),
+                permission: m.permission.clone(),
+            })
+            .collect();
+        tools.push(DiscoveredProviderTool {
+            id,
+            title: manifest.title().to_owned(),
+            running,
+            methods,
+        });
     }
-    let relative = format!("assets/generated/{name}");
-    let destination = regia_core::project_path::resolve_write(root, &relative)
+    tools.sort_by(|a, b| a.id.cmp(&b.id));
+    tools
+}
+
+/// Opens the Generative assets window (view state; never recorded on `UndoStack`).
+pub fn open_window(world: &mut World) {
+    world
+        .get_resource_or_insert_with(GenerativeWindowState::default)
+        .open = true;
+}
+
+/// Closes the Generative assets window (view state; never recorded on `UndoStack`).
+pub fn close_window(world: &mut World) {
+    world
+        .get_resource_or_insert_with(GenerativeWindowState::default)
+        .open = false;
+}
+
+/// Returns whether the Generative assets window is currently open.
+#[must_use]
+pub fn is_window_open(world: &World) -> bool {
+    world
+        .get_resource::<GenerativeWindowState>()
+        .is_some_and(|w| w.open)
+}
+
+/// Atomic file publication helper shared by initial acceptance and undo-stack redo.
+fn write_generated_folder(
+    root: &Path,
+    name: &str,
+    dir_rel: &str,
+    png: &[u8],
+    meta_ron: &[u8],
+    allow_existing_empty_dir: bool,
+) -> Result<(), RpcError> {
+    let destination = regia_core::project_path::resolve_write(root, dir_rel)
         .map_err(|_| bad("generative_bad_path", "destination is outside the project"))?;
-    no_links(root, Path::new(&relative))?;
-    if destination.symlink_metadata().is_ok() {
-        return Err(bad("generative_exists", "destination already exists"));
+    no_links(root, Path::new(dir_rel))?;
+
+    let png_name = format!("{name}.png");
+    let meta_name = format!("{name}.png.meta");
+
+    if let Ok(meta) = destination.symlink_metadata() {
+        if !allow_existing_empty_dir || !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(bad("generative_exists", "destination already exists"));
+        }
+        let png_dest = destination.join(&png_name);
+        let meta_dest = destination.join(&meta_name);
+        if png_dest.symlink_metadata().is_ok() || meta_dest.symlink_metadata().is_ok() {
+            return Err(bad("generative_exists", "destination already exists"));
+        }
+        let token = regia_agent::endpoint::new_token();
+        let png_tmp = destination.join(format!(".{png_name}.{token}.tmp"));
+        let meta_tmp = destination.join(format!(".{meta_name}.{token}.tmp"));
+        let write_in_place = || -> Result<(), std::io::Error> {
+            std::fs::write(&png_tmp, png)?;
+            std::fs::write(&meta_tmp, meta_ron)?;
+            std::fs::rename(&png_tmp, &png_dest)?;
+            std::fs::rename(&meta_tmp, &meta_dest)?;
+            Ok(())
+        };
+        let res = write_in_place();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&png_tmp);
+            let _ = std::fs::remove_file(&meta_tmp);
+        }
+        return res.map_err(|_| {
+            bad(
+                "generative_io",
+                "could not publish new asset; existing assets retained",
+            )
+        });
     }
+
     let staging_rel = format!(".regia/generative/publish_{}", regia_agent::endpoint::new_token());
     let staging = regia_core::project_path::resolve_write(root, &staging_rel)
         .map_err(|_| bad("generative_bad_path", "staging is outside the project"))?;
     no_links(root, Path::new(&staging_rel))?;
-    let mut meta = regia_asset::MetaSidecar::new("png", regia_asset::AssetId::new_random());
-    meta.provenance = Some(regia_asset::Provenance {
-        tool: regia_asset::ProvenanceTool::Generator,
-        generator: Some("model-provider".into()),
-        seed: Some(staged.seed),
-        model: Some(staged.provider.model.clone()),
-        extensions: [
-            ("provider_tool".into(), staged.provider.tool.clone()),
-            ("provider_method".into(), staged.provider.method.clone()),
-            ("license".into(), staged.license.clone()),
-            ("prompt_blake3".into(), staged.prompt_hash.clone()),
-        ]
-        .into(),
-        ..regia_asset::Provenance::default()
-    });
-    let text = meta
-        .to_ron_string()
-        .map_err(|_| bad("generative_io", "could not serialize provenance"))?;
     let publish = || -> Result<(), std::io::Error> {
         std::fs::create_dir_all(
             staging
@@ -395,8 +1164,8 @@ fn accept(root: &Path, staged: &Staged, name: &str) -> Result<Value, RpcError> {
                 .ok_or_else(|| std::io::Error::other("missing staging parent"))?,
         )?;
         std::fs::create_dir(&staging)?;
-        std::fs::write(staging.join(format!("{name}.png")), &staged.png)?;
-        std::fs::write(staging.join(format!("{name}.png.meta")), text.as_bytes())?;
+        std::fs::write(staging.join(&png_name), png)?;
+        std::fs::write(staging.join(&meta_name), meta_ron)?;
         std::fs::create_dir_all(
             destination
                 .parent()
@@ -419,28 +1188,354 @@ fn accept(root: &Path, staged: &Staged, name: &str) -> Result<Value, RpcError> {
             "generative_io",
             "could not publish new asset; existing assets retained",
         )
-    })?;
-    Ok(
-        json!({"state":"accepted","path":format!("{relative}/{name}.png"),"asset_id":meta.id.to_string(),"reviewer":"pending"}),
-    )
+    })
+}
+
+/// Global undo-stack command representing one accepted generated texture publication.
+struct PublishGeneratedAsset {
+    root: PathBuf,
+    name: String,
+    dir_rel: String,
+    asset_rel: String,
+    png: Vec<u8>,
+    meta_ron: Vec<u8>,
+    applied: bool,
+}
+
+/// Returns whether the currently open project canonicalizes to `expected_root`.
+fn active_project_matches(world: &World, expected_root: &Path) -> bool {
+    world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|project| project.root.as_deref())
+        .and_then(|path| path.canonicalize().ok())
+        .is_some_and(|current| current == expected_root)
+}
+
+impl EditorCommand for PublishGeneratedAsset {
+    fn apply(&mut self, world: &mut World) {
+        if self.applied {
+            return;
+        }
+        if !active_project_matches(world, &self.root) {
+            tracing::warn!(
+                target: "regia_editor",
+                "redo generative asset {}: active project changed",
+                self.asset_rel
+            );
+            return;
+        }
+        match write_generated_folder(
+            &self.root,
+            &self.name,
+            &self.dir_rel,
+            &self.png,
+            &self.meta_ron,
+            true,
+        ) {
+            Ok(()) => {
+                self.applied = true;
+                crate::content_index::invalidate(world);
+                crate::extension::events::assets_imported(world, &[&self.asset_rel]);
+                let notice = tr!(
+                    "ed-generative-asset-notice-redone",
+                    "Restored generated texture { $path } (redo).",
+                    path = self.asset_rel.as_str()
+                );
+                crate::notifications::post(world, NotificationLevel::Info, NOTIFICATION_SOURCE, &notice);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "regia_editor",
+                    "redo generative asset {}: {}",
+                    self.asset_rel,
+                    err.message
+                );
+                let notice = tr!(
+                    "ed-generative-asset-notice-redo-blocked",
+                    "Could not restore generated texture { $path }: destination already exists.",
+                    path = self.asset_rel.as_str()
+                );
+                crate::notifications::post(world, NotificationLevel::Warning, NOTIFICATION_SOURCE, &notice);
+            }
+        }
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        if !self.applied {
+            return;
+        }
+        if !active_project_matches(world, &self.root) {
+            tracing::warn!(
+                target: "regia_editor",
+                "undo generative asset {}: active project changed",
+                self.asset_rel
+            );
+            return;
+        }
+        if no_links(&self.root, Path::new(&self.dir_rel)).is_err() {
+            tracing::warn!(
+                target: "regia_editor",
+                "undo generative asset {}: refused symlinked path",
+                self.asset_rel
+            );
+            return;
+        }
+        let Ok(dir) = regia_core::project_path::resolve_write(&self.root, &self.dir_rel) else {
+            return;
+        };
+        let mut removed_all = true;
+        for file_name in [format!("{}.png", self.name), format!("{}.png.meta", self.name)] {
+            let path = dir.join(file_name);
+            if let Ok(meta) = path.symlink_metadata() {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    tracing::warn!(
+                        target: "regia_editor",
+                        "undo generative asset {}: refused non-regular file {}",
+                        self.asset_rel,
+                        path.display()
+                    );
+                    removed_all = false;
+                } else if let Err(e) = std::fs::remove_file(&path) {
+                    tracing::warn!(
+                        target: "regia_editor",
+                        "undo generative asset {}: {e}",
+                        path.display()
+                    );
+                    removed_all = false;
+                }
+            }
+        }
+        if !removed_all {
+            crate::content_index::invalidate(world);
+            return;
+        }
+        // Only removes the directory when completely empty, preserving any foreign user files.
+        let _ = std::fs::remove_dir(&dir);
+        self.applied = false;
+        crate::content_index::invalidate(world);
+        crate::extension::events::asset_deleted(world, &self.asset_rel);
+        let notice = tr!(
+            "ed-generative-asset-notice-undone",
+            "Removed generated texture { $path } (undo).",
+            path = self.asset_rel.as_str()
+        );
+        crate::notifications::post(world, NotificationLevel::Info, NOTIFICATION_SOURCE, &notice);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+
+    fn changes_level_state(&self) -> bool {
+        false
+    }
+
+    fn touched(&self) -> Vec<CommandTouch> {
+        vec![CommandTouch::asset(&self.asset_rel, None)]
+    }
+
+    fn description(&self) -> String {
+        format!("Accept generated texture {}", self.name)
+    }
+
+    fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
+        (Vec::new(), vec![self.asset_rel.clone()])
+    }
+}
+
+fn accept_files(
+    root: &Path,
+    staged: &StagedAsset,
+    name: &str,
+) -> Result<(Value, PublishGeneratedAsset, String), RpcError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(bad(
+            "generative_bad_params",
+            "name must contain 1–64 ASCII letters, digits, _ or -",
+        ));
+    }
+    let dir_rel = format!("assets/generated/{name}");
+    let asset_rel = format!("{dir_rel}/{name}.png");
+    let mut meta = regia_asset::MetaSidecar::new("png", regia_asset::AssetId::new_random());
+    meta.provenance = Some(regia_asset::Provenance {
+        tool: regia_asset::ProvenanceTool::Generator,
+        generator: Some("model-provider".into()),
+        seed: Some(staged.seed),
+        model: Some(staged.provider.model.clone()),
+        extensions: [
+            ("provider_tool".into(), staged.provider.tool.clone()),
+            ("provider_method".into(), staged.provider.method.clone()),
+            ("license".into(), staged.license.clone()),
+            ("prompt_blake3".into(), staged.prompt_hash.clone()),
+        ]
+        .into(),
+        ..regia_asset::Provenance::default()
+    });
+    let text = meta
+        .to_ron_string()
+        .map_err(|_| bad("generative_io", "could not serialize provenance"))?;
+    let meta_bytes = text.into_bytes();
+    write_generated_folder(root, name, &dir_rel, &staged.png, &meta_bytes, false)?;
+    let asset_id = meta.id.to_string();
+    let command = PublishGeneratedAsset {
+        root: root.to_path_buf(),
+        name: name.to_owned(),
+        dir_rel,
+        asset_rel: asset_rel.clone(),
+        png: staged.png.clone(),
+        meta_ron: meta_bytes,
+        applied: true,
+    };
+    let reply = json!({
+        "state": "accepted",
+        "path": asset_rel,
+        "asset_id": asset_id,
+        "reviewer": "pending",
+    });
+    Ok((reply, command, asset_id))
 }
 
 fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let args: Params = serde_json::from_value(params.clone())
         .map_err(|_| bad("generative_bad_params", "unknown field or invalid parameter type"))?;
-    let mut session = world.remove_resource::<Session>().unwrap_or_default();
+    let mut session = world.remove_resource::<GenerativeSession>().unwrap_or_default();
     sync_project(world, &mut session);
-    poll(&mut session);
-    let result = (|| match args.action.as_deref().unwrap_or("status") {
-        "status" => Ok(state(&session)),
+    let action = args.action.as_deref().unwrap_or("status");
+    if action != "discard" {
+        poll(world, &mut session);
+    }
+    let result = (|| match action {
+        "status" => Ok(status_json(&session, is_window_open(world))),
+        "open" => {
+            open_window(world);
+            Ok(status_json(&session, true))
+        }
+        "close" => {
+            close_window(world);
+            Ok(status_json(&session, false))
+        }
+        "history" => {
+            let entries: Vec<Value> = session
+                .history
+                .iter()
+                .map(GenerativeHistoryEntry::to_json)
+                .collect();
+            Ok(json!({
+                "entries": entries,
+                "count": session.history.len(),
+                "capacity": MAX_HISTORY_ENTRIES,
+            }))
+        }
+        "providers" => {
+            let providers: Vec<Value> = discovered_providers(world)
+                .into_iter()
+                .map(|tool| {
+                    let methods: Vec<Value> = tool
+                        .methods
+                        .into_iter()
+                        .map(|m| {
+                            json!({
+                                "name": m.name,
+                                "description": m.description,
+                                "permission": m.permission,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "id": tool.id,
+                        "title": tool.title,
+                        "running": tool.running,
+                        "methods": methods,
+                    })
+                })
+                .collect();
+            Ok(json!({ "providers": providers }))
+        }
+        "reveal" => {
+            let seq = args
+                .seq
+                .ok_or_else(|| bad("generative_bad_params", "reveal needs seq"))?;
+            let path = session
+                .history
+                .iter()
+                .find(|entry| entry.seq == seq && entry.outcome == HistoryOutcome::Accepted)
+                .and_then(|entry| entry.asset_path.clone())
+                .ok_or_else(|| {
+                    bad(
+                        "generative_not_found",
+                        "no accepted history entry has that seq in this session",
+                    )
+                })?;
+            world
+                .get_resource_or_insert_with(crate::asset_panels::AssetPanels::default)
+                .select(path.clone());
+            Ok(json!({ "revealed": path, "seq": seq }))
+        }
         "discard" => {
-            session.pending = None;
-            session.staged = None;
+            if let Some(pending) = session.pending.take() {
+                session.push_history(GenerativeHistoryEntry {
+                    seq: 0,
+                    outcome: HistoryOutcome::Discarded,
+                    provider_tool: pending.provider.tool,
+                    provider_method: pending.provider.method,
+                    model: pending.provider.model,
+                    seed: pending.seed,
+                    prompt_hash: pending.prompt_hash,
+                    license: None,
+                    width: None,
+                    height: None,
+                    digest: None,
+                    asset_path: None,
+                    asset_id: None,
+                    error_code: None,
+                });
+            }
+            if let Some(validating) = session.cancel_validating() {
+                session.push_history(GenerativeHistoryEntry {
+                    seq: 0,
+                    outcome: HistoryOutcome::Discarded,
+                    provider_tool: validating.provider.tool,
+                    provider_method: validating.provider.method,
+                    model: validating.provider.model,
+                    seed: validating.seed,
+                    prompt_hash: validating.prompt_hash,
+                    license: None,
+                    width: None,
+                    height: None,
+                    digest: None,
+                    asset_path: None,
+                    asset_id: None,
+                    error_code: None,
+                });
+            }
+            if let Some(staged) = session.staged.take() {
+                session.push_history(GenerativeHistoryEntry {
+                    seq: 0,
+                    outcome: HistoryOutcome::Discarded,
+                    provider_tool: staged.provider.tool,
+                    provider_method: staged.provider.method,
+                    model: staged.provider.model,
+                    seed: staged.seed,
+                    prompt_hash: staged.prompt_hash,
+                    license: Some(staged.license),
+                    width: Some(staged.width),
+                    height: Some(staged.height),
+                    digest: Some(staged.digest),
+                    asset_path: None,
+                    asset_id: None,
+                    error_code: None,
+                });
+            }
             session.error = None;
-            Ok(state(&session))
+            Ok(status_json(&session, is_window_open(world)))
         }
         "configure" => {
-            if session.pending.is_some() || session.staged.is_some() {
+            if session.is_busy() {
                 return Err(bad(
                     "generative_busy",
                     "discard or accept the current request first",
@@ -449,14 +1544,14 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             session.provider = if args.clear {
                 None
             } else {
-                Some(Provider {
+                Some(ProviderConfig {
                     tool: short(args.tool)?,
                     method: short(args.method)?,
                     model: short(args.model)?,
                 })
             };
             session.error = None;
-            Ok(state(&session))
+            Ok(status_json(&session, is_window_open(world)))
         }
         "start" => {
             let provider = session.provider.clone().ok_or_else(|| {
@@ -465,7 +1560,7 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                     "configure an external model provider first",
                 )
             })?;
-            if session.pending.is_some() || session.staged.is_some() {
+            if session.is_busy() {
                 return Err(bad(
                     "generative_busy",
                     "discard or accept the current request first",
@@ -483,20 +1578,31 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             match regia_agent::call_local(
                 world,
                 "editor.tool_call",
-                json!({"tool":provider.tool,"method":provider.method,"params":{"prompt":prompt,"model":provider.model,"seed":args.seed},"timeout_ms":120000}),
+                json!({
+                    "tool": provider.tool,
+                    "method": provider.method,
+                    "params": {
+                        "prompt": prompt,
+                        "model": provider.model,
+                        "seed": args.seed,
+                    },
+                    "timeout_ms": 120_000,
+                }),
                 Some("editor:generative"),
             ) {
-                LocalReply::Done(result) => complete(&mut session, provider, args.seed, hash, result),
+                LocalReply::Done(result) => {
+                    begin_validation(world, &mut session, provider, args.seed, hash, result)
+                }
                 LocalReply::Pending(receiver) => {
                     session.pending = Some(Pending {
                         receiver,
                         provider,
                         seed: args.seed,
                         prompt_hash: hash,
-                    })
+                    });
                 }
             }
-            Ok(state(&session))
+            Ok(status_json(&session, is_window_open(world)))
         }
         "accept" => {
             if !args.confirm {
@@ -524,9 +1630,42 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 .name
                 .as_deref()
                 .ok_or_else(|| bad("generative_bad_params", "name is required"))?;
-            let result = accept(root, staged, name)?;
-            session.staged = None;
-            Ok(result)
+            let (reply, command, asset_id) = accept_files(root, staged, name)?;
+            let asset_rel = command.asset_rel.clone();
+            let accepted = session.staged.take();
+            {
+                let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
+                stack.seal();
+                stack.push(Box::new(command));
+                stack.seal();
+            }
+            crate::content_index::invalidate(world);
+            crate::extension::events::assets_imported(world, &[&asset_rel]);
+            let notice = tr!(
+                "ed-generative-asset-notice-accepted",
+                "Published generated texture { $path }.",
+                path = asset_rel.as_str()
+            );
+            crate::notifications::post(world, NotificationLevel::Info, NOTIFICATION_SOURCE, &notice);
+            if let Some(staged) = accepted {
+                session.push_history(GenerativeHistoryEntry {
+                    seq: 0,
+                    outcome: HistoryOutcome::Accepted,
+                    provider_tool: staged.provider.tool,
+                    provider_method: staged.provider.method,
+                    model: staged.provider.model,
+                    seed: staged.seed,
+                    prompt_hash: staged.prompt_hash,
+                    license: Some(staged.license),
+                    width: Some(staged.width),
+                    height: Some(staged.height),
+                    digest: Some(staged.digest),
+                    asset_path: Some(asset_rel),
+                    asset_id: Some(asset_id),
+                    error_code: None,
+                });
+            }
+            Ok(reply)
         }
         _ => Err(bad("generative_bad_params", "unknown workflow action")),
     })();
@@ -540,13 +1679,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.generative_asset",
             tool: "generative_asset",
-            description: "Configure a user model-provider tool, generate a PNG into review staging, inspect, discard or explicitly accept a new source asset. No bundled model or credentials.",
+            description: "Configure a user model-provider tool, generate a PNG into review staging, inspect, discard or explicitly accept a new source asset (undoable on the global undo stack), or inspect session history and discovered provider tools. No bundled model or credentials.",
             params: &[
                 ParamSchema {
                     name: "action",
                     kind: "string",
                     required: false,
-                    description: "status, configure, start, discard or accept.",
+                    description: "status, configure, start, discard, accept, history, providers, reveal, open or close.",
                 },
                 ParamSchema {
                     name: "tool",
@@ -596,8 +1735,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "Explicit approval after reviewing the staged result.",
                 },
+                ParamSchema {
+                    name: "seq",
+                    kind: "integer",
+                    required: false,
+                    description: "History entry for reveal; it must be an accepted entry.",
+                },
             ],
-            result: "{ state, configured?, provider?, asset?, error?, path?, asset_id?, reviewer? }",
+            result: "{ state?, phase?, progress?, window_open?, history_count?, configured?, provider?, asset?, error?, path?, asset_id?, reviewer?, entries?, count?, capacity?, providers?, revealed?, seq? }",
             mutating: true,
             permission: Permission::Tools,
         },
@@ -605,57 +1750,236 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     )]
 }
 
-#[derive(Resource, Default)]
-struct Form {
-    open: bool,
-    tool: String,
-    method: String,
-    model: String,
-    prompt: String,
-    seed: u64,
-    name: String,
-    message: String,
-    preview: Option<(String, egui::TextureHandle)>,
+/// Tools ▸ Generative assets… menu entry. Opens the Generative assets window.
+pub fn menu_item(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
+    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::TOOLS_GENERATIVE_ASSETS).clicked() {
+        open_window(world);
+        ui.close();
+    }
+    None
 }
 
 /// Adds the keyboard-accessible workflow entry to the Tools panel.
 pub fn entry(ui: &mut egui::Ui, world: &mut World) {
-    if ui
-        .button(tr!("ed-generative-asset-open", "Generative assets…"))
-        .clicked()
-    {
-        world.get_resource_or_insert_with(Form::default).open = true;
+    if crate::agent_parity::action_button(ui, &crate::agent_parity::TOOLS_GENERATIVE_ASSETS).clicked() {
+        open_window(world);
     }
 }
 
-/// Draws provider configuration, the staged PNG preview and explicit accept/discard controls.
+fn localized_phase(phase: GenerativePhase) -> String {
+    match phase {
+        GenerativePhase::Idle => tr!("ed-generative-asset-phase-idle", "Idle"),
+        GenerativePhase::WaitingProvider => {
+            tr!("ed-generative-asset-phase-provider", "Waiting for provider")
+        }
+        GenerativePhase::Validating => {
+            tr!("ed-generative-asset-phase-validating", "Validating PNG")
+        }
+        GenerativePhase::Staged => tr!("ed-generative-asset-phase-staged", "Staged for review"),
+        GenerativePhase::Failed => tr!("ed-generative-asset-phase-failed", "Failed"),
+    }
+}
+
+/// Localized recovery line for a workflow error code: what went wrong and what to do next.
+/// Codes a provider tool reports itself are not known here and read as a provider failure.
+#[must_use]
+pub fn error_recovery_text(code: &str) -> String {
+    match code {
+        "generative_bad_params" => tr!(
+            "ed-generative-asset-recover-bad-params",
+            "Check the fields: tool, method and model need 1–128 printable bytes, the prompt 1–4096 bytes, and the name a portable folder name."
+        ),
+        "generative_busy" => tr!(
+            "ed-generative-asset-recover-busy",
+            "A request or staged result is still active. Accept or discard it first."
+        ),
+        "generative_no_provider" => tr!(
+            "ed-generative-asset-recover-no-provider",
+            "Choose a provider tool and method, then press Configure."
+        ),
+        "generative_no_project" => tr!(
+            "ed-generative-asset-recover-no-project",
+            "Open a project first; generated assets are written into it."
+        ),
+        "generative_confirmation_required" => tr!(
+            "ed-generative-asset-recover-confirm",
+            "Review the image and its rights, then accept it."
+        ),
+        "generative_not_staged" => tr!(
+            "ed-generative-asset-recover-not-staged",
+            "There is no staged result. Generate a texture first."
+        ),
+        "generative_bad_path" => tr!(
+            "ed-generative-asset-recover-bad-path",
+            "The provider wrote outside .regia/generative/ or used a link. Fix the provider tool, then try again."
+        ),
+        "generative_bad_output" => tr!(
+            "ed-generative-asset-recover-bad-output",
+            "The provider output is not a static PNG within the size limits. Try again, or check the provider tool."
+        ),
+        "generative_exists" => tr!(
+            "ed-generative-asset-recover-exists",
+            "An asset folder with that name already exists. Choose another name."
+        ),
+        "generative_io" => tr!(
+            "ed-generative-asset-recover-io",
+            "The project files could not be read or written. Check free space and permissions, then try again."
+        ),
+        "generative_not_found" => tr!(
+            "ed-generative-asset-recover-not-found",
+            "That history entry is gone or was not accepted."
+        ),
+        _ => tr!(
+            "ed-generative-asset-recover-provider",
+            "The provider tool reported an error or did not answer in time. Check the tool in the Tools panel, then try again."
+        ),
+    }
+}
+
+fn provider_item_text(tool: &DiscoveredProviderTool, method: &DiscoveredProviderMethod) -> String {
+    let state = if tool.running {
+        tr!("ed-generative-asset-tool-running", "running")
+    } else {
+        tr!("ed-generative-asset-tool-stopped", "stopped")
+    };
+    tr!(
+        "ed-generative-asset-provider-item",
+        "{ $title } — { $method } ({ $state })",
+        title = tool.title.as_str(),
+        method = method.name.as_str(),
+        state = state
+    )
+}
+
+fn outcome_badge(outcome: HistoryOutcome, tokens: &crate::theme::ThemeTokens) -> (String, egui::Color32) {
+    match outcome {
+        HistoryOutcome::Accepted => (
+            tr!("ed-generative-asset-outcome-accepted", "Accepted"),
+            tokens.strong,
+        ),
+        HistoryOutcome::Discarded => (
+            tr!("ed-generative-asset-outcome-discarded", "Discarded"),
+            tokens.muted,
+        ),
+        HistoryOutcome::Failed => (tr!("ed-generative-asset-outcome-failed", "Failed"), tokens.error),
+    }
+}
+
+/// Draws one history row: outcome badge, sequence and model on the first line; reveal (accepted
+/// rows) and image facts on the second. Both lines are one control high so rows stay uniform for
+/// `show_rows`.
+fn history_row(
+    ui: &mut egui::Ui,
+    entry: &GenerativeHistoryEntry,
+    tokens: &crate::theme::ThemeTokens,
+    line_height: f32,
+) -> Option<Value> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(line_height);
+        let (badge, color) = outcome_badge(entry.outcome, tokens);
+        ui.colored_label(color, badge);
+        ui.add(
+            egui::Label::new(tr!(
+                "ed-generative-asset-history-row",
+                "#{ $seq } · { $model }",
+                seq = entry.seq,
+                model = entry.model.as_str()
+            ))
+            .truncate(),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.set_min_height(line_height);
+        if entry.outcome == HistoryOutcome::Accepted
+            && entry.asset_path.is_some()
+            && crate::agent_parity::action_button(ui, &crate::agent_parity::GENERATIVE_REVEAL).clicked()
+        {
+            action = Some(json!({"action": "reveal", "seq": entry.seq}));
+        }
+        let facts = match (entry.width, entry.height, entry.error_code.as_deref()) {
+            (_, _, Some(code)) => tr!(
+                "ed-generative-asset-history-failed",
+                "seed { $seed }; { $code }",
+                seed = entry.seed,
+                code = code
+            ),
+            (Some(width), Some(height), None) => tr!(
+                "ed-generative-asset-history-image",
+                "seed { $seed }; { $width } × { $height }",
+                seed = entry.seed,
+                width = width,
+                height = height
+            ),
+            _ => tr!(
+                "ed-generative-asset-history-seed",
+                "seed { $seed }",
+                seed = entry.seed
+            ),
+        };
+        ui.add(egui::Label::new(facts).truncate());
+    });
+    action
+}
+
+/// Draws the provider picker, request fields, the staged review (metadata, digest, preview,
+/// review confirmation, accept and discard), localized error recovery and the session history.
 pub fn show_window(ctx: &egui::Context, world: &mut World) {
     let _span = tracing::trace_span!("generative_asset_window").entered();
-    let Some(mut form) = world.remove_resource::<Form>() else {
+    let Some(mut form) = world.remove_resource::<GenerativeWindowState>() else {
         return;
     };
     if !form.open {
         world.insert_resource(form);
         return;
     }
-    tick(world);
-    let status = world
-        .get_resource::<Session>()
-        .map(state)
-        .unwrap_or_else(|| state(&Session::default()));
-    let staged = world.get_resource::<Session>().and_then(|s| s.staged.as_ref());
+    // egui may run the UI closure more than once in a single frame (sizing/discard passes).
+    // Guard polling, discovery and dispatched actions by cumulative frame number so side effects
+    // run once.
+    let frame = ctx.cumulative_frame_nr();
+    if form.last_tick_frame != Some(frame) {
+        form.last_tick_frame = Some(frame);
+        tick(world);
+        let current_project = world
+            .get_resource::<GenerativeSession>()
+            .and_then(GenerativeSession::project_root)
+            .map(Path::to_path_buf);
+        if form.last_project.is_some() && form.last_project != current_project {
+            form.message.clear();
+            form.last_error_code = None;
+        }
+        form.last_project = current_project;
+        let _span = tracing::trace_span!("generative_asset_discovery").entered();
+        form.providers = discovered_providers(world);
+    }
+    let tokens = crate::theme::ui_tokens(ctx);
+    let session_ref = &*world;
+    let session = session_ref.get_resource::<GenerativeSession>();
+    let phase = session.map_or(GenerativePhase::Idle, GenerativeSession::phase);
+    let progress = session.and_then(GenerativeSession::validation_progress);
+    let configured = session.is_some_and(|s| s.provider().is_some());
+    let staged = session.and_then(GenerativeSession::staged);
+    let session_error = session.and_then(GenerativeSession::error_code);
+    let staged_digest = staged.map(|s| s.digest.as_str());
+    if form.reviewed_digest.as_deref() != staged_digest {
+        // A new staged image needs its own review.
+        form.reviewed = false;
+        form.reviewed_digest = staged_digest.map(str::to_owned);
+    }
     if let Some(staged) = staged {
-        let digest = staged.digest.clone();
-        if form.preview.as_ref().is_none_or(|(old, _)| old != &digest)
-            && let Ok(image) = image::load_from_memory_with_format(&staged.png, image::ImageFormat::Png)
+        let expected_bytes = (staged.preview.width as usize)
+            .checked_mul(staged.preview.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if form.preview.as_ref().is_none_or(|(old, _)| old != &staged.digest)
+            && !staged.preview.rgba.is_empty()
+            && expected_bytes == Some(staged.preview.rgba.len())
         {
-            let rgba = image.into_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
+            let size = [staged.preview.width as usize, staged.preview.height as usize];
             form.preview = Some((
-                digest,
+                staged.digest.clone(),
                 ctx.load_texture(
                     "generative_asset_preview",
-                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                    egui::ColorImage::from_rgba_unmultiplied(size, &staged.preview.rgba),
                     egui::TextureOptions::LINEAR,
                 ),
             ));
@@ -665,40 +1989,357 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
     }
     let mut open = form.open;
     let mut action = None;
-    egui::Window::new(tr!("ed-generative-asset-title", "Generative assets")).open(&mut open).show(ctx,|ui| {
-        ui.label(tr!("ed-generative-asset-provider-trust", "Use a trusted model-provider tool. Credentials stay with that tool."));
-        for (label,value) in [(tr!("ed-generative-asset-tool", "Provider tool"),&mut form.tool),(tr!("ed-generative-asset-method", "Provider method"),&mut form.method),(tr!("ed-generative-asset-model", "Model"),&mut form.model)] {
-            ui.horizontal(|ui| {ui.label(label);ui.text_edit_singleline(value);});
-        }
-        ui.horizontal(|ui| {
-            if ui.button(tr!("ed-generative-asset-configure", "Configure")).clicked() { action=Some(json!({"action":"configure","tool":form.tool,"method":form.method,"model":form.model})); }
-            if ui.button(tr!("ed-generative-asset-clear-provider", "Clear provider")).clicked() {action=Some(json!({"action":"configure","clear":true}));}
+    let mut copy = None;
+    let mut picked: Option<(String, String)> = None;
+    let mut open_tools: Option<String> = None;
+    let is_busy = matches!(
+        phase,
+        GenerativePhase::WaitingProvider | GenerativePhase::Validating | GenerativePhase::Staged
+    );
+    // Body width in points: wide enough for the request fields, never wider than the screen.
+    let body_width = (ctx.content_rect().width() - 48.0).clamp(240.0, 460.0);
+    egui::Window::new(tr!("ed-generative-asset-title", "Generative assets"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_width(body_width);
+            ui.label(tr!(
+                "ed-generative-asset-provider-trust",
+                "Use a trusted model-provider tool. Credentials stay with that tool."
+            ));
+
+            // Provider picker over discovered tools; choosing a row fills tool and method.
+            let picker_label = tr!("ed-generative-asset-picker", "Discovered provider");
+            ui.label(&picker_label);
+            let current_tool = form.providers.iter().find(|tool| tool.id == form.tool);
+            let current = current_tool.and_then(|tool| {
+                tool.methods
+                    .iter()
+                    .find(|method| method.name == form.method)
+                    .map(|method| provider_item_text(tool, method))
+            });
+            let selected_text =
+                current.unwrap_or_else(|| tr!("ed-generative-asset-picker-none", "Choose a provider tool…"));
+            let picker = egui::ComboBox::from_id_salt("generative_asset_provider")
+                .width(ui.available_width())
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    if form.providers.is_empty() {
+                        ui.label(tr!(
+                            "ed-generative-asset-picker-empty",
+                            "No tool in .regia/tools/ declares a provider method."
+                        ));
+                    }
+                    for tool in &form.providers {
+                        for method in &tool.methods {
+                            let selected = form.tool == tool.id && form.method == method.name;
+                            if ui
+                                .selectable_label(selected, provider_item_text(tool, method))
+                                .clicked()
+                            {
+                                picked = Some((tool.id.clone(), method.name.clone()));
+                            }
+                        }
+                    }
+                });
+            crate::a11y_bridge::name_node(&picker.response, &picker_label);
+            if let Some(tool) = current_tool {
+                ui.horizontal_wrapped(|ui| {
+                    if tool.running {
+                        ui.colored_label(
+                            tokens.strong,
+                            tr!("ed-generative-asset-tool-badge-running", "Tool running"),
+                        );
+                    } else {
+                        ui.colored_label(
+                            tokens.warn,
+                            tr!("ed-generative-asset-tool-badge-stopped", "Tool stopped"),
+                        );
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::GENERATIVE_OPEN_TOOLS)
+                            .clicked()
+                        {
+                            open_tools = Some(tool.id.clone());
+                        }
+                    }
+                });
+            }
+
+            // Request.
+            for (label, value) in [
+                (tr!("ed-generative-asset-tool", "Provider tool"), &mut form.tool),
+                (
+                    tr!("ed-generative-asset-method", "Provider method"),
+                    &mut form.method,
+                ),
+                (tr!("ed-generative-asset-model", "Model"), &mut form.model),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&label);
+                    let response = ui.text_edit_singleline(value);
+                    crate::a11y_bridge::name_node(&response, &label);
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if crate::agent_parity::action_enabled(
+                    ui,
+                    !is_busy,
+                    &crate::agent_parity::GENERATIVE_CONFIGURE,
+                    None,
+                )
+                .clicked()
+                {
+                    action = Some(json!({
+                        "action": "configure",
+                        "tool": form.tool,
+                        "method": form.method,
+                        "model": form.model,
+                    }));
+                }
+                if crate::agent_parity::action_enabled(
+                    ui,
+                    !is_busy && configured,
+                    &crate::agent_parity::GENERATIVE_CLEAR_PROVIDER,
+                    None,
+                )
+                .clicked()
+                {
+                    action = Some(json!({"action": "configure", "clear": true}));
+                }
+            });
+            let prompt_label = tr!(
+                "ed-generative-asset-prompt",
+                "Prompt (sent to the configured provider)"
+            );
+            ui.label(&prompt_label);
+            let prompt_resp = ui.text_edit_multiline(&mut form.prompt);
+            crate::a11y_bridge::name_node(&prompt_resp, &prompt_label);
+            ui.horizontal_wrapped(|ui| {
+                let seed_label = tr!("ed-generative-asset-seed", "Seed");
+                ui.label(&seed_label);
+                let drag = ui.add(egui::DragValue::new(&mut form.seed));
+                crate::a11y_audit::named_drag_value(drag, &seed_label, form.seed as f64);
+            });
+            if crate::agent_parity::action_enabled(
+                ui,
+                configured && !is_busy,
+                &crate::agent_parity::GENERATIVE_START,
+                None,
+            )
+            .clicked()
+            {
+                action = Some(json!({
+                    "action": "start",
+                    "prompt": form.prompt,
+                    "seed": form.seed,
+                }));
+            }
+            ui.label(tr!(
+                "ed-generative-asset-state",
+                "State: { $state }",
+                state = localized_phase(phase)
+            ));
+            if let Some(fraction) = progress {
+                let percent = (fraction * 100.0).round() as u32;
+                ui.add(egui::ProgressBar::new(fraction).text(tr!(
+                    "ed-generative-asset-validating",
+                    "Validating PNG ({ $percent }%)…",
+                    percent = percent
+                )));
+            }
+
+            // Review.
+            if let Some(staged) = staged {
+                ui.separator();
+                ui.colored_label(tokens.strong, tr!("ed-generative-asset-review-heading", "Review"));
+                ui.label(tr!(
+                    "ed-generative-asset-review-source",
+                    "{ $tool } — { $method }; model { $model }; seed { $seed }",
+                    tool = staged.provider.tool.as_str(),
+                    method = staged.provider.method.as_str(),
+                    model = staged.provider.model.as_str(),
+                    seed = staged.seed
+                ));
+                ui.label(tr!(
+                    "ed-generative-asset-dimensions",
+                    "{ $width } × { $height } pixels; { $bytes } bytes",
+                    width = staged.width,
+                    height = staged.height,
+                    bytes = staged.png.len()
+                ));
+                ui.label(tr!(
+                    "ed-generative-asset-license",
+                    "Provider license: { $license }",
+                    license = staged.license.as_str()
+                ));
+                let digest = staged.digest.as_str();
+                ui.horizontal_wrapped(|ui| {
+                    let short: String = digest.chars().take(16).collect();
+                    ui.label(tr!(
+                        "ed-generative-asset-digest",
+                        "Digest { $digest }…",
+                        digest = short
+                    ));
+                    if crate::agent_parity::action_button(ui, &crate::agent_parity::GENERATIVE_COPY_DIGEST)
+                        .clicked()
+                    {
+                        copy = Some(digest.to_owned());
+                    }
+                });
+                let actual_label = tr!("ed-generative-asset-actual-pixels", "1:1 pixels");
+                ui.checkbox(&mut form.actual_pixels, actual_label);
+                if let Some((_, texture)) = &form.preview {
+                    let preview_extent = (ui.spacing().interact_size.y * 16.0).clamp(192.0, 512.0);
+                    if form.actual_pixels {
+                        // One preview pixel per physical pixel: the size in points shrinks as
+                        // ui_scale grows; a scroll area holds previews larger than the extent.
+                        let size = texture.size_vec2() / ui.ctx().pixels_per_point();
+                        egui::ScrollArea::both()
+                            .id_salt("generative_asset_preview_actual")
+                            .max_height(preview_extent)
+                            .max_width(ui.available_width())
+                            .show(ui, |ui| {
+                                ui.add(egui::Image::new(texture).fit_to_exact_size(size));
+                            });
+                    } else {
+                        let max_width = preview_extent.min(ui.available_width());
+                        ui.add(egui::Image::new(texture).max_size(egui::vec2(max_width, preview_extent)));
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let name_label = tr!("ed-generative-asset-new-name", "New asset name");
+                    ui.label(&name_label);
+                    let response = ui.text_edit_singleline(&mut form.name);
+                    crate::a11y_bridge::name_node(&response, &name_label);
+                });
+                let reviewed_label = tr!(
+                    "ed-generative-asset-reviewed",
+                    "I reviewed this image and its rights"
+                );
+                ui.checkbox(&mut form.reviewed, reviewed_label);
+                let can_accept = form.reviewed && !form.name.trim().is_empty();
+                if crate::agent_parity::action_enabled(
+                    ui,
+                    can_accept,
+                    &crate::agent_parity::GENERATIVE_ACCEPT,
+                    None,
+                )
+                .clicked()
+                {
+                    action = Some(json!({
+                        "action": "accept",
+                        "name": form.name,
+                        "confirm": true,
+                    }));
+                }
+                ui.colored_label(
+                    tokens.muted,
+                    tr!(
+                        "ed-generative-asset-review",
+                        "Review the image and its rights before accepting. Provenance stays pending."
+                    ),
+                );
+            }
+            if crate::agent_parity::action_button(ui, &crate::agent_parity::GENERATIVE_DISCARD).clicked() {
+                action = Some(json!({"action": "discard"}));
+            }
+
+            // Errors: a localized recovery line, then the machine-readable code.
+            if let Some(code) = session_error {
+                ui.colored_label(tokens.error, error_recovery_text(code));
+                ui.colored_label(
+                    tokens.muted,
+                    tr!("ed-generative-asset-error-code", "Error: { $code }", code = code),
+                );
+            }
+            if let Some(code) = form.last_error_code.as_deref() {
+                if session_error != Some(code) {
+                    ui.colored_label(tokens.error, error_recovery_text(code));
+                    ui.colored_label(
+                        tokens.muted,
+                        tr!("ed-generative-asset-error-code", "Error: { $code }", code = code),
+                    );
+                }
+            } else if !form.message.is_empty() {
+                ui.colored_label(tokens.error, &form.message);
+            }
+
+            // History, newest first; only the visible rows are drawn.
+            let history_len = session.map_or(0, GenerativeSession::history_len);
+            if history_len > 0 {
+                ui.separator();
+                ui.colored_label(
+                    tokens.strong,
+                    tr!("ed-generative-asset-history", "History (newest first)"),
+                );
+                let line_height = ui.spacing().interact_size.y;
+                let row_height = line_height * 2.0 + ui.spacing().item_spacing.y;
+                let history_height = (row_height + ui.spacing().item_spacing.y) * history_len.min(6) as f32;
+                egui::ScrollArea::vertical()
+                    .id_salt("generative_asset_history")
+                    .min_scrolled_height(history_height)
+                    .max_height(history_height)
+                    .show_rows(ui, row_height, history_len, |ui, rows| {
+                        let _span = tracing::trace_span!("generative_asset_history_rows").entered();
+                        let Some(session) = session else {
+                            return;
+                        };
+                        for row in rows {
+                            let Some(entry) = history_len
+                                .checked_sub(row + 1)
+                                .and_then(|index| session.history.get(index))
+                            else {
+                                continue;
+                            };
+                            ui.push_id(entry.seq, |ui| {
+                                ui.vertical(|ui| {
+                                    if let Some(row_action) = history_row(ui, entry, &tokens, line_height) {
+                                        action = Some(row_action);
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
         });
-        ui.label(tr!("ed-generative-asset-prompt", "Prompt (sent to the configured provider)"));
-        ui.text_edit_multiline(&mut form.prompt);
-        ui.horizontal(|ui| {ui.label(tr!("ed-generative-asset-seed", "Seed"));ui.add(egui::DragValue::new(&mut form.seed));});
-        if ui.button(tr!("ed-generative-asset-generate", "Generate texture")).clicked() {action=Some(json!({"action":"start","prompt":form.prompt,"seed":form.seed}));}
-        ui.label(tr!("ed-generative-asset-state", "State: { $state }", state = status["state"].as_str().unwrap_or("idle")));
-        if let Some(asset)=status.get("asset") {
-            ui.label(tr!("ed-generative-asset-dimensions", "{ $width } × { $height } pixels; { $bytes } bytes", width = asset["width"], height = asset["height"], bytes = asset["bytes"]));
-            ui.label(tr!("ed-generative-asset-license", "Provider license: { $license }", license = asset["license"]));
-            if let Some((_,texture))=&form.preview {ui.add(egui::Image::new(texture).max_size(egui::vec2(384.0,384.0)));}
-            ui.horizontal(|ui| {ui.label(tr!("ed-generative-asset-new-name", "New asset name"));ui.text_edit_singleline(&mut form.name);});
-            if ui.button(tr!("ed-generative-asset-accept", "Accept as new asset")).clicked() {action=Some(json!({"action":"accept","name":form.name,"confirm":true}));}
-            ui.weak(tr!("ed-generative-asset-review", "Review the image and its rights before accepting. Provenance stays pending."));
+    if let Some((tool, method)) = picked {
+        form.tool = tool;
+        form.method = method;
+    }
+    if let Some(tool) = open_tools {
+        let mut host = world.get_resource_or_insert_with(ToolHost::default);
+        host.selected = Some(tool);
+        host.focus_panel = true;
+    }
+    if (action.is_some() || copy.is_some()) && form.last_action_frame != Some(frame) {
+        form.last_action_frame = Some(frame);
+        if let Some(text) = copy {
+            ctx.copy_text(text);
         }
-        if ui.button(tr!("ed-generative-asset-discard", "Discard request/result")).clicked() {action=Some(json!({"action":"discard"}));}
-        if let Some(error)=status.get("error") {ui.label(error.to_string());}
-        ui.label(&form.message);
-    });
-    if let Some(action) = action {
-        form.message = match handle(world, &action) {
-            Ok(result) => result["state"].as_str().unwrap_or("updated").to_owned(),
-            Err(e) => e.message,
-        };
+        if let Some(action) = action {
+            match handle(world, &action) {
+                Ok(_) => {
+                    form.message.clear();
+                    form.last_error_code = None;
+                }
+                Err(error) => {
+                    let code = error_code_of(&error);
+                    form.message = error_recovery_text(&code);
+                    form.last_error_code = Some(code);
+                }
+            }
+        }
     }
     form.open = open;
-    if status["state"] == "pending" {
+    let post_phase = world
+        .get_resource::<GenerativeSession>()
+        .map_or(phase, GenerativeSession::phase);
+    if matches!(
+        post_phase,
+        GenerativePhase::WaitingProvider | GenerativePhase::Validating
+    ) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     world.insert_resource(form);
@@ -759,7 +2400,22 @@ mod tests {
     }
 
     fn configure(world: &mut World) {
-        handle(world,&json!({"action":"configure","tool":"local-provider","method":"texture.generate","model":"user-model"})).expect("configure");
+        handle(
+            world,
+            &json!({"action":"configure","tool":"local-provider","method":"texture.generate","model":"user-model"}),
+        )
+        .expect("configure");
+    }
+
+    fn stage_for_test(
+        root: &Path,
+        provider: ProviderConfig,
+        seed: u64,
+        prompt_hash: String,
+        result: Value,
+    ) -> Result<StagedAsset, RpcError> {
+        let validated = validate_output_path(root, result)?;
+        decode_and_stage_file(validated, provider, seed, prompt_hash, None, None)
     }
 
     #[test]
@@ -849,7 +2505,7 @@ mod tests {
     fn generative_validation_refuses_bad_outputs_and_preserves_existing_files() {
         let root = regia_test_utils::TempDir::new("generative_bad_output");
         let path = source(&root);
-        let provider = Provider {
+        let provider = ProviderConfig {
             tool: "provider".into(),
             method: "generate".into(),
             model: "model".into(),
@@ -860,9 +2516,9 @@ mod tests {
             json!({"path":path,"license":""}),
             json!({"path":path,"license":"CC0-1.0","api_key":"refuse-this-field"}),
         ] {
-            assert!(stage(&root, provider.clone(), 0, String::new(), output).is_err());
+            assert!(stage_for_test(&root, provider.clone(), 0, String::new(), output).is_err());
         }
-        let staged = stage(
+        let staged = stage_for_test(
             &root,
             provider.clone(),
             0,
@@ -872,14 +2528,14 @@ mod tests {
         .expect("stage");
         std::fs::create_dir_all(root.join("assets/generated/taken")).expect("existing");
         std::fs::write(root.join("assets/generated/taken/keep"), b"keep").expect("existing file");
-        assert!(accept(&root, &staged, "taken").is_err());
+        assert!(accept_files(&root, &staged, "taken").is_err());
         assert_eq!(
             std::fs::read(root.join("assets/generated/taken/keep")).expect("retained"),
             b"keep"
         );
         std::fs::write(root.join(&path), b"not PNG").expect("corrupt");
         assert!(
-            stage(
+            stage_for_test(
                 &root,
                 provider,
                 0,
@@ -896,13 +2552,13 @@ mod tests {
         let root = regia_test_utils::TempDir::new("generative_symlink");
         let path = source(&root);
         std::os::unix::fs::symlink(root.join(&path), root.join(".regia/generative/link.png")).expect("link");
-        let provider = Provider {
+        let provider = ProviderConfig {
             tool: "provider".into(),
             method: "generate".into(),
             model: "model".into(),
         };
         assert!(
-            stage(
+            stage_for_test(
                 &root,
                 provider,
                 0,
@@ -910,6 +2566,58 @@ mod tests {
                 json!({"path":".regia/generative/link.png","license":"CC0-1.0"})
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn generative_preview_downsampler_preserves_aspect_and_averages_box() {
+        // 1024x512 -> 512x256 with uniform color stays exact.
+        let mut rgba = Vec::with_capacity(1024 * 512 * 4);
+        for _ in 0..(1024 * 512) {
+            rgba.extend_from_slice(&[64, 128, 192, 255]);
+        }
+        let preview = build_preview(&rgba, 1024, 512);
+        assert_eq!(preview.width, 512);
+        assert_eq!(preview.height, 256);
+        assert_eq!(preview.rgba.len(), 512 * 256 * 4);
+        assert_eq!(&preview.rgba[0..4], &[64, 128, 192, 255]);
+
+        // Tall aspect ratio 256x1024 -> 128x512.
+        let tall = build_preview(&rgba, 256, 1024);
+        assert_eq!(tall.width, 128);
+        assert_eq!(tall.height, 512);
+    }
+
+    #[test]
+    fn generative_history_is_capped_at_max_entries() {
+        let mut session = GenerativeSession::default();
+        for i in 0..(MAX_HISTORY_ENTRIES + 10) {
+            session.push_history(GenerativeHistoryEntry {
+                seq: 0,
+                outcome: HistoryOutcome::Discarded,
+                provider_tool: "t".into(),
+                provider_method: "m".into(),
+                model: "mdl".into(),
+                seed: i as u64,
+                prompt_hash: "h".into(),
+                license: None,
+                width: None,
+                height: None,
+                digest: None,
+                asset_path: None,
+                asset_id: None,
+                error_code: None,
+            });
+        }
+        assert_eq!(session.history_len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(
+            session.history().next().expect("oldest").seed,
+            10,
+            "oldest entries drop first past cap"
+        );
+        assert_eq!(
+            session.history().next_back().expect("newest").seed,
+            (MAX_HISTORY_ENTRIES + 9) as u64
         );
     }
 }

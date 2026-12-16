@@ -61,6 +61,21 @@ Files go to app storage: `user://` is the app's internal files directory and `lo
 Several Mali driver bugs are worked around in the shaders (no texture arguments to functions,
 no dynamic indexing of vectors; both have tests that fail on a regression).
 
+## Launch arguments from the intent
+
+Desktop games read their command line. On Android the launching intent carries them instead, as a
+string-array extra named `args` (ADR-14499):
+
+```sh
+adb shell am start -n <package>/<activity> --esa args map01,--windowed
+```
+
+`regia_platform::launch_args::launch_args()` (or `AndroidAppHandle::launch_args`) returns
+`["map01", "--windowed"]`. A single string extra (`--es args map01`) is returned as one argument, and
+no extra returns an empty list. On every other platform the function returns an empty list, so a
+game can merge it with `std::env::args` on all targets. `am` splits `--esa` values on commas; write
+`\,` for a comma inside one argument.
+
 ## TalkBack
 
 With the `accesskit` feature the same screen-reader bridge as on desktop attaches to the activity's
@@ -147,17 +162,17 @@ repo root:
 ```sh
 cargo xtask android-pass --package <app id> --project <game> \
     [--device <serial>] [--thermal-minutes 20] [--screen-suspend] \
-    [--do27-chase <aarch64 do27_chase> --do27-content <content dir> --do27-map bore_twelve]
+    [--partner-chase <aarch64 partner_chase> --partner-content <content dir> --partner-map bore_twelve]
 ```
 
 It installs the app, then runs, in order: the lifecycle check (50 suspend/resume cycles and 10
 rotations, PSS leak check), the Mobile Low and Mobile High presets (frame and GPU p50/p99 with per-pass
-GPU times, memory report), the DO27 map if you pass the binary and content (build the binary with
-`cargo ndk -t arm64-v8a build --release -p lookdev --bin do27_chase`), and a 20-minute Mobile High
+GPU times, memory report), the partner map if you pass the binary and content (build the binary with
+`cargo ndk -t arm64-v8a build --release -p lookdev --bin partner_chase`), and a 20-minute Mobile High
 run sampled every 15 s. Everything is written to `target/android-pass/<timestamp>/`:
 `summary.txt` (read this first), `lifecycle.json`, `presets.jsonl`, `thermal.tsv`
 (elapsed, frame p50/p99, GPU p50, render scale, thermal status, skin and SoC °C, RSS),
-`do27-*.txt` and `logcat-regia.txt`. Send that folder back. In `thermal.tsv`, a falling
+`partner-*.txt` and `logcat-regia.txt`. Send that folder back. In `thermal.tsv`, a falling
 `render_scale` column with `thermal_status` staying at 0–2 is the governor working; status 3 for
 long stretches means the thresholds need to be lower.
 

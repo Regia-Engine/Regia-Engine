@@ -166,7 +166,11 @@ variants. `DisplayApplied` reports the window mode that stuck and the swapchain 
 On Android, off is refused (`android_display_paced`): frames stay on the display's vsync grid,
 and the rate comes from `display.frame_cap`. A surface with no unsynced mode keeps FIFO
 (`no_unsynced_mode_offered`). A host variable-refresh policy picks its own mode
-(`host_vrr_policy`).
+(`host_vrr_policy`). A host that sets `OutputSettings::present` to `PresentPolicy::Fifo` gets strict FIFO
+whatever the window and the vsync setting ask for (`host_fifo_policy`; ADR-14603): unlike `Vsync`, it never
+takes `FifoRelaxed`, so a late frame waits for the next vertical blank instead of tearing. While frame
+generation runs, the window presents with `Mailbox` where the surface lists it (no tearing either) and returns
+to FIFO when generation stops.
 
 ## Renderer features and opt-ins
 
@@ -383,7 +387,7 @@ in the sun's shadow that face the body are not black.
 - With `fill_lux: None` the engine uses the physical value: sun illuminance × the body's albedo
   × sin²(half its apparent diameter) × the Lambert phase law. That is about 30 lx for Jupiter
   at full phase under Europa's 4.4 klx sun.
-- `Some(lux)` sets an authored value (DO27's Bore Twelve uses 1600 lx).
+- `Some(lux)` sets an authored value (a partner game's Bore Twelve uses 1600 lx).
 - The fill is tinted by the body's `tint`. Mars and Airless use
 the physical sky on every profile that renders HDR; Earth uses it on Desktop High and Ultra.
 `regia upgrade-project --write` rewrites v1 levels with the Earth block spelled out.

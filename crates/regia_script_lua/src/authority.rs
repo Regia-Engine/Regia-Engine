@@ -14,10 +14,9 @@
 //! [`LuaMods::publish_snapshot`](crate::LuaMods::publish_snapshot). An unchanged snapshot costs
 //! nothing: no hook runs and no table is rebuilt.
 //!
-//! Requirements from DO27's script bridge (`ir-script/src/lib.rs` at d6ed37677, regia-absorb-1,
-//! requirements only; nothing copied): the host-only enqueue, the bounded queue that refuses with a
-//! reason instead of growing, finite payloads, and the skipped rebuild of an unchanged published
-//! state. The command names are the game's (an allow-list), not the engine's.
+//! The enqueue is host-only, the bounded queue refuses with a reason instead of growing, payloads are
+//! finite, and an unchanged published state is not rebuilt. The command names are the game's (an
+//! allow-list), not the engine's.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;

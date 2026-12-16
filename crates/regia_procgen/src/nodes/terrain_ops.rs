@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `terrain.terrace`, `terrain.crater`, `terrain.flatten_pad`, `terrain.domain_warp` and
 //! `terrain.noise`: the heightfield operators of [`regia_terrain::ops`] as bake-only terrain edits
-//! (DO27 absorb row C-18, ADR-8465).
+//! (partner absorb row C-18, ADR-8465).
 //!
 //! Each node takes a `Ground` item (from `in.ground`), runs its operator over the captured heights
 //! and passes the changed ground on, so operators chain (`in.ground → terrain.domain_warp →

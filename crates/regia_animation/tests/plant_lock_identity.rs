@@ -381,10 +381,9 @@ fn motion_matching_foot_locker_is_bit_identical() {
 /// target keeps the x86_64 value.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 const PLANTER_DIGEST: u64 = 0xad30_ad86_0e15_c79d;
-/// The aarch64 macOS planter digest (see the x86_64 value's notes; ADR-8784). Recorded before the
-/// ADR-8721 / ADR-8801 re-record of the x86_64 value; it is re-recorded on an Apple M5.
+/// The aarch64 macOS digest for the same stance and release behavior (ADR-8721, ADR-8784, ADR-8801).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-const PLANTER_DIGEST: u64 = 0xa396_9a83_f0e0_2fab;
+const PLANTER_DIGEST: u64 = 0xa579_23eb_da18_5f66;
 /// Recorded before the refactor (x86_64 Linux; every target but aarch64 macOS).
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 const CROWD_DIGEST: u64 = 0xa68f_b2d9_a1db_7476;

@@ -1,0 +1,42 @@
+[package]
+name = "regia_update"
+description = "Signed update manifests, release decisions and safe archive unpacking for game self-update (ADR-14442)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# `signing`: write and sign manifests (`sign` module, key generation from the OS random source). Release
+# tools turn it on; a game that only checks for updates leaves it off.
+signing = []
+# `github`: `GitHubReleases`, a release source that reads a repository's releases through the GitHub REST API.
+github = ["dep:serde"]
+# `test-support`: `test_server`, a loopback HTTP server for update tests, the install failure hooks, and
+# `signing` so tests can publish signed manifests.
+test-support = ["signing"]
+
+[dependencies]
+# `UpdatePlugin` and the `Updates` resource (ADR-14850). Both are already in this crate's build through regia_asset.
+regia_app = { workspace = true }
+# The `ed25519:<hex>` trusted-key parser and the two-key limit, shared with signed content manifests, and the
+# engine's HTTP client (`content-http`: ureq with rustls and the `ring` provider for `https://`) for checks and
+# downloads. Default features off: no file watcher.
+regia_asset = { workspace = true, default-features = false, features = ["content-http"] }
+# Ed25519 verification and SHA-256 (`ring::digest`); the version and features the workspace already resolves.
+ring = { workspace = true }
+semver = { workspace = true }
+serde_json = { workspace = true }
+# Fixed types for the GitHub release list (feature `github`).
+serde = { workspace = true, optional = true }
+# `.tar.gz` and `.zip` release archives. `flate2` runs on its default pure-Rust backend (`rust_backend`,
+# miniz_oxide); `tar` without `xattr`.
+flate2 = { workspace = true }
+tar = { workspace = true }
+# Logs a failed check's detail; the player sees only the sentence.
+tracing = { workspace = true }

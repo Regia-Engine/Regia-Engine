@@ -1012,8 +1012,10 @@ pub fn terrain_panel(ui: &mut egui::Ui, world: &mut World) {
     crate::terrain_create::dialog_window(ui.ctx(), world);
     ui.separator();
     brush_controls(ui, world);
+    crate::terrain_mask::panel_ui(ui, world, entity);
     crate::terrain_region::panel(ui, world);
     crate::terrain_spline::panel(ui, world);
+    crate::water_spline::panel(ui, world);
     ui.separator();
     ui.heading(tr!("ed-terrain-panel-heightmap", "Heightmap"));
     ui.horizontal(|ui| {
@@ -1135,6 +1137,7 @@ pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
         .and_then(|p| p.root.clone());
     let mut tool = world.get_resource_or_insert_with(crate::terrain_tool::TerrainTool::default);
     ui.heading(tr!("ed-terrain-panel-brush", "Brush"));
+    brush_mode_controls(ui, &mut tool);
     match &mut tool.brush.shape {
         BrushShape::Circle { radius } => {
             ui.add(
@@ -1159,7 +1162,16 @@ pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
             );
         }
     }
-    if tool.paint_density {
+    if tool.paint_mask {
+        ui.add(
+            egui::Slider::new(&mut tool.brush.alpha, 0.0..=1.0)
+                .text(tr!("ed-terrain-panel-strength", "Strength")),
+        )
+        .on_hover_text(tr!(
+            "ed-terrain-panel-mask-strength-hint",
+            "Region mask brush opacity; hold Shift to subtract from the mask."
+        ));
+    } else if tool.paint_density {
         ui.add(
             egui::Slider::new(&mut tool.density_target, 0.0..=1.0)
                 .text(tr!("ed-terrain-panel-strength", "Strength")),
@@ -1219,8 +1231,11 @@ pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
             curve_enabled,
             egui::Slider::new(&mut curve, 0..=3)
                 .text(tr!("ed-terrain-panel-falloff-curve", "Falloff curve"))
-                .custom_formatter(|v, _| {
-                    ["Smooth", "Linear", "Sphere", "Tip"][v.round().clamp(0.0, 3.0) as usize].into()
+                .custom_formatter(|v, _| match v.round().clamp(0.0, 3.0) as usize {
+                    0 => tr!("ed-terrain-panel-falloff-smooth", "Smooth"),
+                    1 => tr!("ed-terrain-panel-falloff-linear", "Linear"),
+                    2 => tr!("ed-terrain-panel-falloff-sphere", "Sphere"),
+                    _ => tr!("ed-terrain-panel-falloff-tip", "Tip"),
                 }),
         )
         .changed()
@@ -1228,8 +1243,171 @@ pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
         tool.brush.falloff = curves[curve];
     }
     if !tool.paint_scatter && !tool.paint_density && !tool.cut_holes {
+        erosion_controls(ui, &mut tool);
         brush_source_controls(ui, &mut tool, root.as_deref());
         flatten_controls(ui, &mut tool);
+    }
+}
+
+/// Sculpt/paint mode choice in the Terrain panel's Brush section (mirrors `editor.terrain_brush_set`).
+fn brush_mode_controls(ui: &mut egui::Ui, tool: &mut crate::terrain_tool::TerrainTool) {
+    use regia_terrain::BrushTarget;
+    let current = if tool.paint_mask {
+        "mask"
+    } else if tool.paint_density {
+        "grass_density"
+    } else if tool.paint_scatter {
+        "scatter"
+    } else if tool.cut_holes {
+        "hole"
+    } else if matches!(tool.brush.target, BrushTarget::LayerWeight { .. }) {
+        "paint"
+    } else {
+        tool.brush.mode.name()
+    };
+    let label_for = |id: &str| match id {
+        "raise" => tr!("ed-terrain-panel-mode-raise", "Raise"),
+        "lower" => tr!("ed-terrain-panel-mode-lower", "Lower"),
+        "flatten" => tr!("ed-terrain-panel-mode-flatten", "Flatten"),
+        "smooth" => tr!("ed-terrain-panel-mode-smooth", "Smooth"),
+        "noise" => tr!("ed-terrain-panel-mode-noise", "Noise"),
+        "ramp" => tr!("ed-terrain-panel-mode-ramp", "Ramp"),
+        "thermal_erosion" => tr!("ed-terrain-panel-mode-thermal-erosion", "Thermal erosion"),
+        "hydraulic_erosion" => tr!("ed-terrain-panel-mode-hydraulic-erosion", "Hydraulic erosion"),
+        "paint" => tr!("ed-terrain-panel-mode-paint", "Paint layer"),
+        "mask" => tr!("ed-terrain-panel-mode-mask", "Region mask"),
+        "hole" => tr!("ed-terrain-panel-mode-hole", "Hole"),
+        "scatter" => tr!("ed-terrain-panel-mode-scatter", "Scatter"),
+        "grass_density" => tr!("ed-terrain-panel-mode-grass-density", "Grass density"),
+        _ => tr!("ed-terrain-panel-mode-assign", "Assign"),
+    };
+    let mut picked = current;
+    egui::ComboBox::from_label(tr!("ed-terrain-panel-brush-mode", "Mode"))
+        .selected_text(label_for(current))
+        .show_ui(ui, |ui| {
+            for id in [
+                "raise",
+                "lower",
+                "flatten",
+                "smooth",
+                "noise",
+                "ramp",
+                "thermal_erosion",
+                "hydraulic_erosion",
+                "paint",
+                "mask",
+            ] {
+                ui.selectable_value(&mut picked, id, label_for(id));
+            }
+        });
+    if picked != current {
+        match picked {
+            "raise" => tool.select_mode(1),
+            "lower" => tool.select_mode(2),
+            "flatten" => tool.select_mode(3),
+            "smooth" => tool.select_mode(4),
+            "paint" => tool.select_mode(5),
+            "noise" => tool.select_mode(6),
+            "ramp" => tool.select_mode(7),
+            "thermal_erosion" => tool.select_thermal_erosion(),
+            "hydraulic_erosion" => tool.select_hydraulic_erosion(),
+            "mask" => tool.select_mask_mode(),
+            _ => {}
+        }
+    }
+}
+
+/// Thermal and hydraulic erosion sliders when either erosion sculpt mode is active (WLD-07).
+fn erosion_controls(ui: &mut egui::Ui, tool: &mut crate::terrain_tool::TerrainTool) {
+    use regia_terrain::brush::erosion::{
+        MAX_EROSION_ITERATIONS, MAX_HYDRAULIC_FACTOR, MAX_THERMAL_TALUS, MIN_HYDRAULIC_FACTOR,
+    };
+    use regia_terrain::{BrushMode, BrushTarget};
+    if tool.paint_mask || tool.brush.target != BrushTarget::Height {
+        return;
+    }
+    match &mut tool.brush.mode {
+        BrushMode::ThermalErosion { talus, iterations } => {
+            ui.separator();
+            if ui
+                .add(
+                    egui::Slider::new(talus, 0.0..=MAX_THERMAL_TALUS)
+                        .logarithmic(true)
+                        .suffix(" m")
+                        .text(tr!("ed-terrain-panel-erosion-talus", "Talus slope")),
+                )
+                .on_hover_text(tr!(
+                    "ed-terrain-panel-erosion-talus-hint",
+                    "Height difference per cell above which material slides downhill."
+                ))
+                .changed()
+            {
+                tool.thermal_talus = *talus;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(iterations, 1..=MAX_EROSION_ITERATIONS)
+                        .text(tr!("ed-terrain-panel-erosion-iterations", "Iterations")),
+                )
+                .on_hover_text(tr!(
+                    "ed-terrain-panel-erosion-iterations-hint",
+                    "Number of erosion passes run per stroke."
+                ))
+                .changed()
+            {
+                tool.thermal_iterations = *iterations;
+            }
+        }
+        BrushMode::HydraulicErosion {
+            iterations,
+            rain,
+            sediment,
+            ..
+        } => {
+            ui.separator();
+            if ui
+                .add(
+                    egui::Slider::new(iterations, 1..=MAX_EROSION_ITERATIONS)
+                        .text(tr!("ed-terrain-panel-erosion-iterations", "Iterations")),
+                )
+                .on_hover_text(tr!(
+                    "ed-terrain-panel-erosion-iterations-hint",
+                    "Number of erosion passes run per stroke."
+                ))
+                .changed()
+            {
+                tool.hydraulic_iterations = *iterations;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(rain, MIN_HYDRAULIC_FACTOR..=MAX_HYDRAULIC_FACTOR)
+                        .logarithmic(true)
+                        .text(tr!("ed-terrain-panel-erosion-rain", "Rain")),
+                )
+                .on_hover_text(tr!(
+                    "ed-terrain-panel-erosion-rain-hint",
+                    "Initial water volume per droplet."
+                ))
+                .changed()
+            {
+                tool.hydraulic_rain = *rain;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(sediment, MIN_HYDRAULIC_FACTOR..=MAX_HYDRAULIC_FACTOR)
+                        .logarithmic(true)
+                        .text(tr!("ed-terrain-panel-erosion-sediment", "Sediment")),
+                )
+                .on_hover_text(tr!(
+                    "ed-terrain-panel-erosion-sediment-hint",
+                    "Sediment carrying capacity multiplier."
+                ))
+                .changed()
+            {
+                tool.hydraulic_sediment = *sediment;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1626,6 +1804,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
     methods.extend(crate::terrain_source_import::methods());
     methods.extend(crate::terrain_overview_job::methods());
     methods.extend(crate::terrain_paint_layers::methods());
+    methods.extend(crate::terrain_mask::methods());
     methods
 }
 

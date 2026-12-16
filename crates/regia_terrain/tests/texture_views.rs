@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Texture views over a terrain (v0.1.6, ADR-184 "Texture views keep their own view state").
 //!
-//! DO27 turned on three render-to-texture cameras (cockpit screen, target feed, full-screen
+//! A partner game turned on three render-to-texture cameras (cockpit screen, target feed, full-screen
 //! map) and its frame went from 26 to 60–87 ms of GPU: every view frame reselected the terrain
 //! for its camera and overwrote the main camera's node slots, so the main camera re-uploaded
 //! them; the shadow cascades and pages were replanned for each camera in turn. Here a main

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! By-eye review captures: renders the widget gallery and the DO27-style HUD at Steam Deck,
+//! By-eye review captures: renders the widget gallery and the partner-style HUD at Steam Deck,
 //! 1080p, 1440p and 4K into PNGs.
 //!
 //! ```text

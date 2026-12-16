@@ -170,7 +170,7 @@ cargo xtask android-lifecycle --package <id> --cycles 0 --rotations 0 \
   measurements; the verdict does not use them.
 - This phase stops the app, so it runs after the rotations and the final PSS sample.
 
-The full pass (install, lifecycle, Mobile Low and High, optional DO27 map, 20-minute thermal run)
+The full pass (install, lifecycle, Mobile Low and High, optional partner map, 20-minute thermal run)
 is documented on the [Android](android.md) page:
 
 ```sh

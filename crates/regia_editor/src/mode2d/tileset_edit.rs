@@ -64,6 +64,8 @@ pub enum TileOp {
     },
     /// Replaces the alternatives (flipped or transposed variants).
     Alternatives(Vec<TileAlternative>),
+    /// Sets or clears the relative scene or prefab path placed at each painted cell (`None` clears).
+    Scene(Option<String>),
     /// Removes every field of the tile.
     Clear,
 }
@@ -81,6 +83,7 @@ impl TileOp {
             Self::Animation(_) => "animation",
             Self::AnimationGrid { .. } => "animation_grid",
             Self::Alternatives(_) => "alternatives",
+            Self::Scene(_) => "scene",
             Self::Clear => "clear",
         }
     }
@@ -142,6 +145,7 @@ fn is_blank(def: &TileDef) -> bool {
         && def.collision == TileCollision::Empty
         && def.animation.is_empty()
         && def.properties.is_empty()
+        && def.scene.is_none()
 }
 
 fn shape_error(error: tile_data::TileDataError) -> Mode2dError {
@@ -218,6 +222,13 @@ pub fn apply_tile_op(
             columns,
         } => def.animation = animation_grid(&map.tilesets[tileset], tile, *count, *duration_ms, *columns)?,
         TileOp::Alternatives(alts) => set_tile_alternatives(def, alts).map_err(shape_error)?,
+        TileOp::Scene(scene) => {
+            def.scene = scene
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.replace('\\', "/"));
+        }
         TileOp::Clear => {
             *def = TileDef {
                 id: tile,
@@ -717,6 +728,7 @@ fn tile_json(set: &TilesetDef, tile: u32) -> Result<Value, RpcError> {
         "properties": properties,
         "animation": def.animation.iter().map(|f| json!({ "tile": f.tile, "duration_ms": f.duration_ms })).collect::<Vec<_>>(),
         "alternatives": alternatives,
+        "scene": def.scene,
     }))
 }
 
@@ -783,11 +795,23 @@ fn tile_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             }
         }
         "alternatives" => TileOp::Alternatives(parse_alternatives(value()?)?),
+        "scene" => match value()? {
+            Value::Null => TileOp::Scene(None),
+            Value::String(s) => {
+                let trimmed = s.trim();
+                TileOp::Scene((!trimmed.is_empty()).then(|| trimmed.replace('\\', "/")))
+            }
+            _ => {
+                return Err(bad(
+                    "`value` is a relative scene or prefab path string, or null to clear",
+                ));
+            }
+        },
         "clear" => TileOp::Clear,
         other => {
             return Err(bad(format!(
                 "unknown op `{other}` (class, collision, shape, property, property_remove, animation, \
-                 animation_grid, alternatives, clear)"
+                 animation_grid, alternatives, scene, clear)"
             )));
         }
     };
@@ -882,7 +906,7 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         "op",
         "string",
         true,
-        "class, collision, shape, property, property_remove, animation, animation_grid, alternatives or clear.",
+        "class, collision, shape, property, property_remove, animation, animation_grid, alternatives, scene or clear.",
     ),
     param(
         "value",
@@ -890,7 +914,8 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         false,
         "class: a string; collision: empty, solid or one_way; shape: [[[x, y], ...], ...] in tile pixels \
          (an empty list clears); property: a boolean, number, string, {color}, {file} or {object}; \
-         animation: [{tile, duration_ms}]; alternatives: flip tokens [x, y, d, xy, xd, yd, xyd].",
+         animation: [{tile, duration_ms}]; alternatives: flip tokens [x, y, d, xy, xd, yd, xyd]; \
+         scene: relative prefab/scene path string or null to clear.",
     ),
     param(
         "kind",
@@ -984,12 +1009,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.tileset_tile_get",
                 tool: "tileset_tile_get",
                 description: "Reads the per-tile data of a tileset of the 2D mode map: class, collision kind, \
-                    collision, navigation and occlusion polygons, custom properties, animation frames and \
-                    alternative tiles (with their GIDs). Errors in data.mode2d_error: mode2d_bad_params, \
-                    mode2d_no_map.",
+                    collision, navigation and occlusion polygons, custom properties, animation frames, \
+                    alternative tiles (with their GIDs) and scene/prefab path. Errors in data.mode2d_error: \
+                    mode2d_bad_params, mode2d_no_map.",
                 params: GET_PARAMS,
                 result: "{ tileset, tile_count, columns, margin, spacing, tiles: [{ tileset, tile, gid, rect, class, \
-                    collision, shapes: { collision, navigation, occlusion }, properties, animation, alternatives }] }",
+                    collision, shapes: { collision, navigation, occlusion }, properties, animation, alternatives, \
+                    scene }] }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1002,8 +1028,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 description: "Edits one field of one tile of a tileset of the 2D mode map, as one undo entry: class, \
                     collision kind, a shape (collision, navigation or occlusion polygons), a custom property, \
                     the animation (a frame list or a grid of count frames across columns cells), the \
-                    alternative tiles, or clear. Saved with editor.tilemap_save. Errors in data.mode2d_error: \
-                    mode2d_bad_params, mode2d_no_map.",
+                    alternative tiles, the scene/prefab path, or clear. Saved with editor.tilemap_save. Errors in \
+                    data.mode2d_error: mode2d_bad_params, mode2d_no_map.",
                 params: EDIT_PARAMS,
                 result: "{ done, tile, undo_depth }",
                 mutating: true,

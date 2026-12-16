@@ -46,7 +46,11 @@ Since ADR-10214 the scatter impostors take the extra lights too (with their shad
 `regia_render::LightLayers { mask: u32 }` on a point or spot light names the render layers it lights (bit `n` =
 layer `n`, the bits a camera's `layer_mask` and a mesh's layer use; absent or the default = every layer). It is a
 reflected scene component (scene format 16, ADR-12507), so `editor.set_property` and the Inspector's render-layer
-grid edit it and a level saves it. The grid's cells carry the project's render layer names
+grid edit it and a level saves it. Create ▸ Point light and Create ▸ Spot light (`editor.create_entity`) add that
+component at every layer on the same undo step as the light, and a level template's point lights are spawned with
+it (a template level starts with an empty undo history) (ADR-14112). Outliner ▸ Change kind adds it when a light
+becomes a point or spot light and removes it when it becomes another light kind. A directional light is created
+without it. The grid's cells carry the project's render layer names
 ([Render layer names](render-layers.md)). Extraction records each local light's mask in `LightExtras::layer_masks`
 (index-aligned with the extracted local lights and culled with them); `LightLayers::reaches(layer)` is the
 per-mesh test. The GPU light passes do not apply the mask yet: a masked light still lights every mesh.
@@ -103,6 +107,11 @@ Since ADR-7211 the method also takes these modes, and `render.get_debug_view` li
 | `shadow_depth` | 15 | the cascades' depth maps tiled 2 × 2, near black to far white |
 | `overdraw` | – | every mesh drawn additively in one dim color, with no depth rejection between meshes: the brighter, the more layers |
 | `lod_color` | – | each mesh in the color of its LOD level: green, yellow, orange, red for LOD 0 to 3+ |
+
+The studio image light has its own term views apart from this table: `image_light`,
+`image_light_occlusion`, and the `diffuse_ibl` and `specular_ibl` views that isolate the diffuse
+and specular terms in scene-referred radiance (ADR-15157). See
+[Studio environment](studio-environment.md).
 
 The shader views (codes 1 to 15) draw display-referred colors divided by the frame's exposure, then
 go through the post stack. As with the other debug views, a channel reads as a shade, not an exact

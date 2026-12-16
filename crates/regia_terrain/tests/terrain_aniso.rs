@@ -4,10 +4,10 @@
 //!
 //! A flat photoreal terrain with one layer: stripes along the view direction (detail across
 //! the pixel's short axis) over fine stripes across it (the long axis, where too sharp a
-//! filter would alias). The eye is 1.7 m up (DO27 on foot), looking along the stripes, so
+//! filter would alias). The eye is 1.7 m up (a partner game on foot), looking along the stripes, so
 //! ground 20–120 m out is seen at 1–5° (footprints 10–60× longer than wide). Measured in that
 //! far band, as the high-frequency energy of the luma (standard deviation of its Laplacian,
-//! DO27's TERRAIN_RES metric):
+//! A partner game's TERRAIN_RES metric):
 //! - 16× anisotropic filtering keeps clearly more of it than the isotropic (v0.1.7) filter;
 //! - it never shows more than a 4× supersampled frame of the same view (no aliasing gain);
 //! - under TAAU upscaling from 0.67 with the camera moving, the same two hold for the

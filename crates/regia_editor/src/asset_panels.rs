@@ -9,7 +9,8 @@
 //! Browser selection.
 
 use regia_asset_pipeline::asset_audit::{
-    AuditError, Column, GraphQuery, GraphResult, GroupBy, Side, SizeMap, SizeMapQuery, graph_query, size_map,
+    AuditError, Column, Combine, GraphQuery, GraphResult, GroupBy, Side, SizeMap, SizeMapQuery,
+    graph_filter_accepts, graph_query, size_map,
 };
 use regia_asset_pipeline::asset_graph::{AssetKind, AssetSet, DependencyGraph};
 use regia_asset_pipeline::validation_rules::ValidationFile;
@@ -18,6 +19,7 @@ use regia_asset_pipeline::validators::{
 };
 use regia_ecs::prelude::*;
 
+use crate::content_collections::{CollectionError, CollectionScope, ContentLibrary, member_key};
 use crate::treemap::{Cell, squarify};
 
 /// The severities in the order rows sort by, worst first.
@@ -30,6 +32,15 @@ pub fn severity_name(severity: Severity) -> &'static str {
         Severity::Error => "error",
         Severity::Warning => "warning",
         Severity::Info => "info",
+    }
+}
+
+/// A severity's label in the editor's language (the filter checkboxes).
+fn severity_label(severity: Severity) -> String {
+    match severity {
+        Severity::Error => tr!("ed-asset-panels-severity-error", "error"),
+        Severity::Warning => tr!("ed-asset-panels-severity-warning", "warning"),
+        Severity::Info => tr!("ed-asset-panels-severity-info", "info"),
     }
 }
 
@@ -348,13 +359,20 @@ pub struct ReferenceGraphState {
     history: Vec<GraphQuery>,
     /// Where [`Self::query`] is in `history`.
     cursor: usize,
+    /// View setting: nodes the type, path and tag filters reject stay in the graph, drawn dimmed,
+    /// instead of being left out.
+    pub dim_filtered: bool,
+    /// With [`Self::dim_filtered`], the shown nodes the filters reject (sorted).
+    pub dimmed: Vec<String>,
+    /// The nodes picked for "shared references", in pick order.
+    pub picked: Vec<String>,
 }
 
 impl ReferenceGraphState {
     /// Runs `query` and, when it answers, records it after the current history position (a
     /// forward history is dropped, as a browser does). An error leaves the panel as it was.
     pub fn show(&mut self, set: &AssetSet, query: GraphQuery) -> Result<(), AuditError> {
-        let result = run_graph(set, &query)?;
+        let (result, dimmed) = self.answer(set, &query)?;
         self.history.truncate((self.cursor + 1).min(self.history.len()));
         if self.history.last() != Some(&query) {
             self.history.push(query.clone());
@@ -362,7 +380,132 @@ impl ReferenceGraphState {
         self.cursor = self.history.len().saturating_sub(1);
         self.query = query;
         self.result = Some(result);
+        self.dimmed = dimmed;
         Ok(())
+    }
+
+    /// `query`'s answer and its dimmed nodes. With [`Self::dim_filtered`] the graph is walked
+    /// without the type, path and tag filters, and the nodes those filters reject are returned
+    /// as dimmed.
+    fn answer(&self, set: &AssetSet, query: &GraphQuery) -> Result<(GraphResult, Vec<String>), AuditError> {
+        if !self.dim_filtered {
+            return Ok((run_graph(set, query)?, Vec::new()));
+        }
+        let mut open = query.clone();
+        open.kinds.clear();
+        open.path_glob = None;
+        open.tag_filters.clear();
+        let result = run_graph(set, &open)?;
+        let mut dimmed: Vec<String> = result
+            .columns
+            .iter()
+            .flat_map(|column| column.nodes.iter())
+            .filter(|path| !graph_filter_accepts(set, query, path))
+            .cloned()
+            .collect();
+        dimmed.sort();
+        dimmed.dedup();
+        Ok((result, dimmed))
+    }
+
+    /// Turns dimming of filtered nodes on or off and re-answers the query on screen (a view
+    /// setting: the history is unchanged). An error leaves the panel as it was.
+    pub fn set_dim_filtered(&mut self, set: &AssetSet, on: bool) -> Result<(), AuditError> {
+        let was = self.dim_filtered;
+        self.dim_filtered = on;
+        if self.result.is_none() {
+            return Ok(());
+        }
+        let query = self.query.clone();
+        match self.answer(set, &query) {
+            Ok((result, dimmed)) => {
+                self.result = Some(result);
+                self.dimmed = dimmed;
+                Ok(())
+            }
+            Err(err) => {
+                self.dim_filtered = was;
+                Err(err)
+            }
+        }
+    }
+
+    /// Whether `node` is drawn dimmed.
+    #[must_use]
+    pub fn is_dimmed(&self, node: &str) -> bool {
+        self.dimmed.binary_search_by(|d| d.as_str().cmp(node)).is_ok()
+    }
+
+    /// Picks `node` for shared references, or unpicks it when it is picked.
+    pub fn toggle_pick(&mut self, node: &str) {
+        if let Some(at) = self.picked.iter().position(|p| p == node) {
+            self.picked.remove(at);
+        } else {
+            self.picked.push(node.to_owned());
+        }
+    }
+
+    /// Re-centers the graph on `assets` together, keeping only what every one of them refers to
+    /// and is referred to by (the intersect combine). Clears the picks.
+    pub fn shared(&mut self, set: &AssetSet, assets: &[String]) -> Result<(), AuditError> {
+        let mut query = self.query.clone();
+        query.roots = assets.to_vec();
+        query.combine = Combine::Intersect;
+        query.folder_expanded = false;
+        query.pages.clear();
+        self.show(set, query)?;
+        self.picked.clear();
+        Ok(())
+    }
+
+    /// The nodes shown on one side, nearest hop first, each once.
+    #[must_use]
+    pub fn side_nodes(&self, side: Side) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let Some(result) = &self.result else {
+            return out;
+        };
+        let mut columns: Vec<&Column> = result.columns.iter().filter(|c| c.side == side).collect();
+        columns.sort_by_key(|c| c.hop);
+        for column in columns {
+            for node in &column.nodes {
+                if !out.contains(node) {
+                    out.push(node.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The shown lists as text, one path per line: one side's nodes alone, or (`None`) the roots
+    /// and both sides, each list under a `# <list>` line.
+    #[must_use]
+    pub fn copy_text(&self, side: Option<Side>) -> String {
+        let Some(result) = &self.result else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let list = |out: &mut String, header: Option<&str>, nodes: &[String]| {
+            if let Some(header) = header {
+                out.push_str("# ");
+                out.push_str(header);
+                out.push('\n');
+            }
+            for node in nodes {
+                out.push_str(node);
+                out.push('\n');
+            }
+        };
+        match side {
+            Some(side) => list(&mut out, None, &self.side_nodes(side)),
+            None => {
+                list(&mut out, Some("roots"), &result.roots);
+                for side in [Side::Referrers, Side::Dependencies] {
+                    list(&mut out, Some(side.label()), &self.side_nodes(side));
+                }
+            }
+        }
+        out
     }
 
     /// Whether there is an earlier query.
@@ -387,7 +530,9 @@ impl ReferenceGraphState {
             return Ok(false);
         };
         let query = self.history[target].clone();
-        self.result = Some(run_graph(set, &query)?);
+        let (result, dimmed) = self.answer(set, &query)?;
+        self.result = Some(result);
+        self.dimmed = dimmed;
         self.query = query;
         self.cursor = target;
         Ok(true)
@@ -397,6 +542,8 @@ impl ReferenceGraphState {
     pub fn recenter(&mut self, set: &AssetSet, asset: &str) -> Result<(), AuditError> {
         let mut query = self.query.clone();
         query.roots = vec![asset.to_owned()];
+        query.combine = Combine::Union;
+        query.folder_expanded = false;
         query.pages.clear();
         self.show(set, query)
     }
@@ -439,6 +586,76 @@ impl ReferenceGraphState {
 
 fn run_graph(set: &AssetSet, query: &GraphQuery) -> Result<GraphResult, AuditError> {
     graph_query(set, &DependencyGraph::build(set), query)
+}
+
+/// A graph path (with or without the `assets/` prefix, ADR-7725) as the project-relative path a
+/// collection stores: the spelling that names a file under `root`, else the `assets/` one.
+#[must_use]
+pub fn project_rel(root: &std::path::Path, path: &str) -> String {
+    if path.starts_with("assets/") || root.join(path).is_file() {
+        return path.to_owned();
+    }
+    format!("assets/{path}")
+}
+
+/// The name a new collection of one side gets: `<first root's stem> <side>`, with ` 2`, ` 3`, …
+/// appended while a collection of that name exists.
+#[must_use]
+pub fn side_collection_name(library: &ContentLibrary, graph: &ReferenceGraphState, side: Side) -> String {
+    let stem = graph
+        .result
+        .as_ref()
+        .and_then(|r| r.roots.first())
+        .or_else(|| graph.query.roots.first())
+        .map(|root| {
+            let file = root.rsplit('/').next().unwrap_or(root);
+            file.split('.').next().unwrap_or(file).to_owned()
+        })
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "graph".to_owned());
+    let base = format!("{stem} {}", side.label());
+    let mut name = base.clone();
+    let mut n = 2;
+    while library.find(&name, None).is_some() {
+        name = format!("{base} {n}");
+        n += 1;
+    }
+    name
+}
+
+/// Makes a static collection of the nodes `graph` shows on `side` (named `name`, or
+/// [`side_collection_name`]); answers its name and how many assets it holds. Collections are
+/// project files written at once, not undoable document edits (as every collection command).
+///
+/// # Errors
+///
+/// `collection_no_project`, or a [`ContentLibrary::create`] / [`ContentLibrary::add`] error.
+pub fn collection_from_side(
+    world: &mut World,
+    graph: &ReferenceGraphState,
+    side: Side,
+    name: Option<&str>,
+    scope: CollectionScope,
+) -> Result<(String, usize), CollectionError> {
+    let Some(root) = crate::content_collections::library(world) else {
+        return Err(CollectionError::new(
+            "collection_no_project",
+            "no project is open: start the editor with --project <dir>",
+        ));
+    };
+    let keys: Vec<String> = graph
+        .side_nodes(side)
+        .iter()
+        .map(|path| member_key(&root, &project_rel(&root, path)))
+        .collect();
+    let mut library = world.get_resource_or_insert_with(ContentLibrary::default);
+    let name = match name {
+        Some(name) => name.trim().to_owned(),
+        None => side_collection_name(&library, graph, side),
+    };
+    library.create(scope, &name, None)?;
+    let added = library.add(&name, &keys)?;
+    Ok((name, added))
 }
 
 /// The Size map panel: the query, its rows and the treemap of them.
@@ -715,16 +932,12 @@ pub fn run_action(world: &mut World, action: AssetAction) -> String {
             let (roots, folder_expanded) = roots_of(&set, &path);
             let query = GraphQuery {
                 roots,
+                combine: Combine::Union,
                 folder_expanded,
+                pages: Vec::new(),
                 ..panels.graph.query.clone()
             };
-            match panels.graph.show(
-                &set,
-                GraphQuery {
-                    pages: Vec::new(),
-                    ..query
-                },
-            ) {
+            match panels.graph.show(&set, query) {
                 Ok(()) => format!("reference graph of {path}"),
                 Err(err) => report_error(&mut panels, &err),
             }
@@ -798,6 +1011,27 @@ enum GraphAction {
     More(Side, u32),
     Recenter(String),
     OpenSizeMap,
+    /// Pick or unpick a node for shared references.
+    Pick(String),
+    /// Re-center on these nodes together, keeping their shared references.
+    Shared(Vec<String>),
+    /// Copy one side's list, or (`None`) every list, to the clipboard.
+    Copy(Option<Side>),
+    /// Make a collection of one side's nodes.
+    Collection(Side),
+    /// Dim filtered nodes instead of hiding them.
+    Dim(bool),
+}
+
+impl GraphAction {
+    /// Whether the action toggles or writes something, so a second UI pass of the same frame
+    /// must not apply it again.
+    fn once_per_frame(&self) -> bool {
+        matches!(
+            self,
+            Self::Pick(_) | Self::Shared(_) | Self::Copy(_) | Self::Collection(_) | Self::Dim(_)
+        )
+    }
 }
 
 /// A human size.
@@ -850,13 +1084,17 @@ pub fn problems_panel(ui: &mut egui::Ui, world: &mut World) {
         rerun = ui.button(tr!("ed-asset-panels-re-run", "Re-run")).clicked();
         for severity in SEVERITIES {
             let mut show = !panels.problems.hidden_severities.contains(&severity);
-            if ui.checkbox(&mut show, severity_name(severity)).changed() {
+            if ui.checkbox(&mut show, severity_label(severity)).changed() {
                 toggles.push(ProblemToggle::Severity(severity, show));
             }
         }
         let current = panels.problems.validator.clone();
         egui::ComboBox::from_id_salt("problems-validator")
-            .selected_text(current.as_deref().unwrap_or("all validators"))
+            .selected_text(
+                current
+                    .clone()
+                    .unwrap_or_else(|| tr!("ed-asset-panels-all-validators", "all validators")),
+            )
             .show_ui(ui, |ui| {
                 if ui
                     .selectable_label(
@@ -1079,15 +1317,20 @@ pub fn rerun_problems(world: &mut World) {
 }
 
 /// What the Reference Graph shows before an asset is chosen (ADR-8586).
-pub const REFERENCE_GRAPH_EMPTY: &str =
-    "No asset chosen yet. Right-click an asset in the Content Browser and choose Reference graph.";
+pub const REFERENCE_GRAPH_EMPTY: crate::l10n::EdStr = ed_str!(
+    "ed-asset-panels-reference-graph-empty",
+    "No asset chosen yet. Right-click an asset in the Content Browser and choose Reference graph."
+);
 
 /// What the Size Map shows before an asset is chosen (ADR-8586).
-pub const SIZE_MAP_EMPTY: &str =
-    "No asset chosen yet. Right-click an asset in the Content Browser and choose Size map.";
+pub const SIZE_MAP_EMPTY: crate::l10n::EdStr = ed_str!(
+    "ed-asset-panels-size-map-empty",
+    "No asset chosen yet. Right-click an asset in the Content Browser and choose Size map."
+);
 
 /// The Reference graph panel.
 pub fn reference_graph_panel(ui: &mut egui::Ui, world: &mut World) {
+    let _span = tracing::debug_span!("editor_reference_graph_panel").entered();
     let mut panels = world.remove_resource::<AssetPanels>().unwrap_or_default();
     let mut actions: Vec<GraphAction> = Vec::new();
     let mut fix: Option<String> = None;
@@ -1132,6 +1375,17 @@ pub fn reference_graph_panel(ui: &mut egui::Ui, world: &mut World) {
         {
             actions.push(GraphAction::OpenSizeMap);
         }
+        let mut dim = panels.graph.dim_filtered;
+        if ui
+            .checkbox(&mut dim, tr!("ed-asset-panels-dim-filtered", "Dim filtered"))
+            .on_hover_text(tr!(
+                "ed-asset-panels-dim-filtered-tip",
+                "Show the nodes the filters hide, dimmed"
+            ))
+            .changed()
+        {
+            actions.push(GraphAction::Dim(dim));
+        }
     });
     // Diagnostic colors from the theme (Preferences ▸ Theme ▸ Diagnostic colors, ADR-7838).
     let theme = crate::theme::ui_tokens(ui.ctx());
@@ -1165,16 +1419,21 @@ pub fn reference_graph_panel(ui: &mut egui::Ui, world: &mut World) {
                     .filter(|c| c.side == Side::Referrers)
                     .collect();
                 for column in referrers {
-                    graph_column(ui, column, &mut actions);
+                    graph_column(ui, &panels.graph, column, &mut actions);
                 }
                 ui.vertical(|ui| {
                     ui.strong(tr!("ed-asset-panels-selection", "selection"));
                     for root in &result.roots {
-                        ui.label(root);
+                        let picked = panels.graph.picked.contains(root);
+                        let response = ui.selectable_label(picked, root);
+                        if response.clicked() && ui.input(|i| i.modifiers.command) {
+                            actions.push(GraphAction::Pick(root.clone()));
+                        }
+                        node_menu(&response, root, &panels.graph, &mut actions);
                     }
                 });
                 for column in result.columns.iter().filter(|c| c.side == Side::Dependencies) {
-                    graph_column(ui, column, &mut actions);
+                    graph_column(ui, &panels.graph, column, &mut actions);
                 }
             });
             if !result.missing.is_empty() {
@@ -1186,10 +1445,40 @@ pub fn reference_graph_panel(ui: &mut egui::Ui, world: &mut World) {
             }
         });
     } else {
-        ui.weak(REFERENCE_GRAPH_EMPTY);
+        ui.weak(REFERENCE_GRAPH_EMPTY.text());
     }
+    // egui may run the panel again in the same frame and see the same click: a pick, copy or
+    // new collection is applied once per frame.
+    if actions.iter().any(GraphAction::once_per_frame)
+        && !crate::mode2d::first_apply_this_frame(ui.ctx(), egui::Id::new("reference-graph-node-menu"))
+    {
+        actions.retain(|action| !action.once_per_frame());
+    }
+    let mut collections: Vec<Side> = Vec::new();
+    actions.retain(|action| match action {
+        GraphAction::Pick(asset) => {
+            panels.graph.toggle_pick(asset);
+            false
+        }
+        GraphAction::Copy(side) => {
+            ui.ctx().copy_text(panels.graph.copy_text(*side));
+            false
+        }
+        GraphAction::Collection(side) => {
+            collections.push(*side);
+            false
+        }
+        _ => true,
+    });
     if !actions.is_empty() {
         apply_graph_actions(world, &mut panels, actions);
+    }
+    for side in collections {
+        panels.error = match collection_from_side(world, &panels.graph, side, None, CollectionScope::Personal)
+        {
+            Ok(_) => None,
+            Err(err) => Some(format!("{}: {}", err.code, err.message)),
+        };
     }
     world.insert_resource(panels);
     if let Some(missing) = fix {
@@ -1197,17 +1486,34 @@ pub fn reference_graph_panel(ui: &mut egui::Ui, world: &mut World) {
     }
 }
 
-fn graph_column(ui: &mut egui::Ui, column: &Column, actions: &mut Vec<GraphAction>) {
+fn graph_column(
+    ui: &mut egui::Ui,
+    graph: &ReferenceGraphState,
+    column: &Column,
+    actions: &mut Vec<GraphAction>,
+) {
+    let muted = crate::theme::ui_tokens(ui.ctx()).muted;
     ui.vertical(|ui| {
         ui.strong(format!("{} {}", column.side.label(), column.hop));
         for node in &column.nodes {
-            if ui
-                .selectable_label(false, node)
-                .on_hover_text(tr!("ed-asset-panels-re-center-here", "re-center here"))
-                .clicked()
-            {
-                actions.push(GraphAction::Recenter(node.clone()));
+            let picked = graph.picked.contains(node);
+            let text = if graph.is_dimmed(node) {
+                egui::RichText::new(node).color(muted)
+            } else {
+                egui::RichText::new(node)
+            };
+            let response = ui
+                .selectable_label(picked, text)
+                .on_hover_text(tr!("ed-asset-panels-re-center-here", "re-center here"));
+            if response.clicked() {
+                // Ctrl/Cmd-click picks the node for shared references; a plain click re-centers.
+                if ui.input(|i| i.modifiers.command) {
+                    actions.push(GraphAction::Pick(node.clone()));
+                } else {
+                    actions.push(GraphAction::Recenter(node.clone()));
+                }
             }
+            node_menu(&response, node, graph, actions);
         }
         if column.hidden > 0
             && ui
@@ -1219,6 +1525,109 @@ fn graph_column(ui: &mut egui::Ui, column: &Column, actions: &mut Vec<GraphActio
                 .clicked()
         {
             actions.push(GraphAction::More(column.side, column.hop));
+        }
+    });
+}
+
+/// The node context menu: re-center, pick for shared references, shared references of the picks
+/// and this node, a collection or a copy of either side's list, and dimming of filtered nodes. A
+/// right click opens it at the pointer; Shift+F10 on the focused node opens it under the node.
+fn node_menu(
+    response: &egui::Response,
+    node: &str,
+    graph: &ReferenceGraphState,
+    actions: &mut Vec<GraphAction>,
+) {
+    crate::inspector::reflect_ui::field_context_menu(response, |ui| {
+        if ui
+            .button(tr!("ed-asset-panels-menu-re-center", "Re-center here"))
+            .clicked()
+        {
+            actions.push(GraphAction::Recenter(node.to_owned()));
+            ui.close();
+        }
+        let picked = graph.picked.iter().any(|p| p == node);
+        let pick_label = if picked {
+            tr!("ed-asset-panels-menu-unpick", "Unpick for shared references")
+        } else {
+            tr!("ed-asset-panels-menu-pick", "Pick for shared references")
+        };
+        if ui.button(pick_label).clicked() {
+            actions.push(GraphAction::Pick(node.to_owned()));
+            ui.close();
+        }
+        let mut shared = graph.picked.clone();
+        if !picked {
+            shared.push(node.to_owned());
+        }
+        if ui
+            .add_enabled(
+                shared.len() >= 2,
+                egui::Button::new(tr!(
+                    "ed-asset-panels-menu-shared",
+                    "Show shared references of { $count } assets",
+                    count = shared.len()
+                )),
+            )
+            .on_disabled_hover_text(tr!(
+                "ed-asset-panels-menu-shared-tip",
+                "Pick another node first (Ctrl-click or Pick for shared references)"
+            ))
+            .clicked()
+        {
+            actions.push(GraphAction::Shared(shared));
+            ui.close();
+        }
+        ui.separator();
+        let referrers = !graph.side_nodes(Side::Referrers).is_empty();
+        let dependencies = !graph.side_nodes(Side::Dependencies).is_empty();
+        let items = [
+            (
+                referrers,
+                tr!(
+                    "ed-asset-panels-menu-collection-referrers",
+                    "New collection from referrers"
+                ),
+                GraphAction::Collection(Side::Referrers),
+            ),
+            (
+                dependencies,
+                tr!(
+                    "ed-asset-panels-menu-collection-dependencies",
+                    "New collection from dependencies"
+                ),
+                GraphAction::Collection(Side::Dependencies),
+            ),
+            (
+                referrers,
+                tr!("ed-asset-panels-menu-copy-referrers", "Copy referrers"),
+                GraphAction::Copy(Some(Side::Referrers)),
+            ),
+            (
+                dependencies,
+                tr!("ed-asset-panels-menu-copy-dependencies", "Copy dependencies"),
+                GraphAction::Copy(Some(Side::Dependencies)),
+            ),
+            (
+                true,
+                tr!("ed-asset-panels-copy-all", "Copy all"),
+                GraphAction::Copy(None),
+            ),
+        ];
+        for (enabled, label, action) in items {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(action);
+                ui.close();
+            }
+        }
+        ui.separator();
+        let mut dim = graph.dim_filtered;
+        if ui
+            .checkbox(&mut dim, tr!("ed-asset-panels-menu-dim", "Dim filtered nodes"))
+            .changed()
+        {
+            actions.push(GraphAction::Dim(dim));
+            ui.close();
         }
     });
 }
@@ -1257,6 +1666,10 @@ fn apply_graph_actions(world: &World, panels: &mut AssetPanels, actions: Vec<Gra
                 panels.graph.recenter(&set, &asset)
             }
             GraphAction::OpenSizeMap => panels.open_size_map(&set),
+            GraphAction::Shared(assets) => panels.graph.shared(&set, &assets),
+            GraphAction::Dim(on) => panels.graph.set_dim_filtered(&set, on),
+            // The panel runs these itself (view-only, clipboard, or world collection).
+            GraphAction::Pick(_) | GraphAction::Copy(_) | GraphAction::Collection(_) => Ok(()),
         };
         panels.error = result.err().map(|e| format!("{}: {e}", e.code()));
     }
@@ -1288,7 +1701,7 @@ pub fn size_map_panel(ui: &mut egui::Ui, world: &mut World) {
             n3 = format_bytes(map.exclusive_bytes)
         ));
     } else {
-        ui.weak(SIZE_MAP_EMPTY);
+        ui.weak(SIZE_MAP_EMPTY.text());
         world.insert_resource(panels);
         return;
     }
@@ -1381,6 +1794,7 @@ fn entity_warnings_section(ui: &mut egui::Ui, world: &mut World) {
         len = rows.len()
     ));
     let mut picked = None;
+    let mut reveal = None;
     let mut index = 0;
     for entity in entities {
         let count = world
@@ -1388,16 +1802,47 @@ fn entity_warnings_section(ui: &mut egui::Ui, world: &mut World) {
             .map_or(0, |c| c.warnings_of(entity).len());
         for row in rows.iter().skip(index).take(count) {
             let line = format!("warning {} {}: {}", row.code, row.asset, row.text);
-            let response = ui.selectable_label(false, line);
-            let response = match &row.hint {
-                Some(hint) => response.on_hover_text(hint),
-                None => response,
-            };
-            if response.clicked() {
-                picked = Some(entity);
-            }
+            let field = crate::config_checks::warning_field(world, entity, &row.code);
+            ui.horizontal_wrapped(|ui| {
+                let response = ui.selectable_label(false, line);
+                let response = match &row.hint {
+                    Some(hint) => response.on_hover_text(hint),
+                    None => response,
+                };
+                if response.clicked() {
+                    picked = Some(entity);
+                }
+                // The fix hint's field, revealed in the Inspector (ADR-12781).
+                if let Some((type_path, path)) = field {
+                    let label = crate::agent_parity::INSPECTOR_REVEAL_FIELD.label_text();
+                    let response =
+                        crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_REVEAL_FIELD);
+                    let spoken = tr!(
+                        "ed-asset-panels-show-field",
+                        "{ $label }: { $path } of { $entity }",
+                        label = label,
+                        path = path,
+                        entity = row.asset.clone()
+                    );
+                    if crate::a11y_audit::name(response, egui::WidgetType::Button, &spoken)
+                        .on_hover_text(&spoken)
+                        .clicked()
+                    {
+                        reveal = Some((entity, type_path, path));
+                    }
+                }
+            });
         }
         index += count;
+    }
+    // A click is an input event of one pass; a reveal of the same field again is harmless.
+    if let Some((entity, type_path, path)) = reveal {
+        if let Err((code, message)) =
+            crate::inspector::reveal::request_reveal(world, Some(entity), type_path, path)
+        {
+            world.resource_mut::<AssetPanels>().error = Some(format!("{code}: {message}"));
+        }
+        return;
     }
     if let Some(entity) = picked {
         let mut selection = world
@@ -1650,6 +2095,127 @@ mod tests {
         assert!(graph.query.kinds.is_empty());
     }
 
+    /// AST-12: picking two nodes and asking for their shared references re-centers on both with
+    /// the intersect combine, keeps only what both share, and clears the picks.
+    #[test]
+    fn graph_shared_keeps_only_common_references() {
+        let set = set();
+        let mut graph = ReferenceGraphState::default();
+        graph.show(&set, root("scenes/main.scene")).expect("show");
+        graph.toggle_pick("meshes/rock.mesh");
+        graph.toggle_pick("meshes/tree.mesh");
+        graph.toggle_pick("meshes/tree.mesh");
+        assert_eq!(graph.picked, ["meshes/rock.mesh"]);
+        graph.toggle_pick("meshes/tree.mesh");
+        let picked = graph.picked.clone();
+        graph.shared(&set, &picked).expect("shared");
+        assert_eq!(graph.query.combine, Combine::Intersect);
+        assert_eq!(graph.query.roots, picked);
+        assert!(graph.picked.is_empty());
+        assert_eq!(graph.side_nodes(Side::Dependencies), ["textures/shared.png"]);
+        assert_eq!(graph.side_nodes(Side::Referrers), ["scenes/main.scene"]);
+        assert!(graph.step(&set, -1).expect("back"), "shared is a history step");
+        assert_eq!(graph.query.roots, ["scenes/main.scene"]);
+    }
+
+    /// AST-12: the copied text lists the shown nodes, one side alone or every list under a header.
+    #[test]
+    fn graph_copy_text_lists_shown_nodes() {
+        let set = set();
+        let mut graph = ReferenceGraphState::default();
+        assert_eq!(graph.copy_text(None), "");
+        let mut query = root("meshes/rock.mesh");
+        query.referrer_depth = 1;
+        query.dependency_depth = 1;
+        graph.show(&set, query).expect("show");
+        assert_eq!(graph.copy_text(Some(Side::Referrers)), "scenes/main.scene\n");
+        assert_eq!(graph.copy_text(Some(Side::Dependencies)), "textures/shared.png\n");
+        assert_eq!(
+            graph.copy_text(None),
+            "# roots\nmeshes/rock.mesh\n# referrers\nscenes/main.scene\n# dependencies\ntextures/shared.png\n"
+        );
+    }
+
+    /// AST-12: with dimming on, the nodes the type filter hides stay in the graph and are listed
+    /// as dimmed; turning it off drops them again. Neither is a history step.
+    #[test]
+    fn graph_dim_filtered_keeps_and_lists_hidden_nodes() {
+        let set = set();
+        let mut graph = ReferenceGraphState::default();
+        let mut query = root("scenes/main.scene");
+        query.dependency_depth = 2;
+        query.kinds = vec![AssetKind::Texture];
+        graph.show(&set, query).expect("show");
+        assert!(
+            !graph
+                .side_nodes(Side::Dependencies)
+                .contains(&"meshes/rock.mesh".to_owned())
+        );
+
+        graph.set_dim_filtered(&set, true).expect("dim on");
+        let shown = graph.side_nodes(Side::Dependencies);
+        assert!(shown.contains(&"meshes/rock.mesh".to_owned()), "{shown:?}");
+        assert!(shown.contains(&"textures/shared.png".to_owned()), "{shown:?}");
+        assert_eq!(graph.dimmed, ["meshes/rock.mesh", "meshes/tree.mesh"]);
+        assert!(graph.is_dimmed("meshes/tree.mesh"));
+        assert!(!graph.is_dimmed("textures/shared.png"));
+        assert!(!graph.can_back(), "a view setting, not a history step");
+
+        graph.set_dim_filtered(&set, false).expect("dim off");
+        assert!(graph.dimmed.is_empty());
+        assert!(
+            !graph
+                .side_nodes(Side::Dependencies)
+                .contains(&"meshes/rock.mesh".to_owned())
+        );
+    }
+
+    /// AST-12: a side's collection is named after the first root and numbered while taken.
+    #[test]
+    fn graph_side_collection_names_follow_the_root() {
+        let root_dir = regia_test_utils::unique_temp_dir("graph_side_collection");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root_dir.clone()),
+        });
+        let set = set();
+        let mut graph = ReferenceGraphState::default();
+        graph.show(&set, root("meshes/rock.mesh")).expect("show");
+        let (name, added) = collection_from_side(
+            &mut world,
+            &graph,
+            Side::Referrers,
+            None,
+            CollectionScope::Personal,
+        )
+        .expect("collection");
+        assert_eq!((name.as_str(), added), ("rock referrers", 1));
+        let (again, _) = collection_from_side(
+            &mut world,
+            &graph,
+            Side::Referrers,
+            None,
+            CollectionScope::Personal,
+        )
+        .expect("second");
+        assert_eq!(again, "rock referrers 2");
+        let library = world.resource::<ContentLibrary>();
+        let (_, collection) = library.find("rock referrers", None).expect("stored");
+        assert_eq!(collection.assets, ["assets/scenes/main.scene"]);
+        assert_eq!(project_rel(&root_dir, "assets/x.png"), "assets/x.png");
+
+        let mut empty = World::new();
+        let err = collection_from_side(
+            &mut empty,
+            &graph,
+            Side::Referrers,
+            None,
+            CollectionScope::Personal,
+        )
+        .expect_err("no project");
+        assert_eq!(err.code, "collection_no_project");
+    }
+
     #[test]
     fn the_graph_opens_the_size_map_of_its_roots() {
         let set = set();
@@ -1716,6 +2282,115 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(world.contains_resource::<AssetPanels>());
+    }
+
+    /// AST-12: the panel draws picked and dimmed nodes (and their node menus) without a project.
+    #[test]
+    fn graph_draws_picked_and_dimmed_nodes() {
+        let mut world = World::new();
+        let mut panels = AssetPanels::default();
+        let mut query = root("scenes/main.scene");
+        query.dependency_depth = 2;
+        query.kinds = vec![AssetKind::Texture];
+        panels.graph.show(&set(), query).expect("graph");
+        panels.graph.set_dim_filtered(&set(), true).expect("dim");
+        panels.graph.toggle_pick("meshes/rock.mesh");
+        world.insert_resource(panels);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            reference_graph_panel(ui, &mut world);
+        });
+        output.textures_delta.clear();
+        let panels = world.resource::<AssetPanels>();
+        assert_eq!(panels.graph.picked, ["meshes/rock.mesh"]);
+        assert!(panels.graph.is_dimmed("meshes/rock.mesh"));
+    }
+
+    /// Re-centering after a shared-references query resets `combine` back to Union so later
+    /// multi-root or folder queries do not stay stuck in Intersect mode.
+    #[test]
+    fn graph_recenter_resets_intersect_combine_after_shared() {
+        let set = set();
+        let mut graph = ReferenceGraphState::default();
+        graph.show(&set, root("scenes/main.scene")).expect("show");
+        graph
+            .shared(&set, &["meshes/rock.mesh".into(), "meshes/tree.mesh".into()])
+            .expect("shared");
+        assert_eq!(graph.query.combine, Combine::Intersect);
+
+        graph.recenter(&set, "meshes/rock.mesh").expect("recenter");
+        assert_eq!(graph.query.combine, Combine::Union);
+        assert!(!graph.query.folder_expanded);
+    }
+
+    /// Picking a node in the panel UI (Ctrl-click) is view state and works without a loaded
+    /// asset registry, matching `editor.reference_graph_panel { action: "pick" }`.
+    #[test]
+    fn graph_ui_ctrl_click_pick_works_without_a_loaded_registry() {
+        let mut world = World::new();
+        let mut panels = AssetPanels::default();
+        panels
+            .graph
+            .show(&set(), root("meshes/rock.mesh"))
+            .expect("graph");
+        world.insert_resource(panels);
+        let ctx = egui::Context::default();
+        let size = [900.0, 600.0];
+        let mut draw = |ui: &mut egui::Ui| {
+            egui::CentralPanel::default().show(ui, |ui| reference_graph_panel(ui, &mut world));
+        };
+        let update = crate::canvas_keys::test_input::frame(&ctx, size, vec![], &mut draw);
+        let bounds = update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("meshes/rock.mesh"))
+                    .then(|| node.bounds())
+                    .flatten()
+            })
+            .expect("root node bounds");
+        let pos = egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 * 0.5,
+            (bounds.y0 + bounds.y1) as f32 * 0.5,
+        );
+        let cmd = egui::Modifiers::COMMAND;
+        crate::canvas_keys::test_input::frame(
+            &ctx,
+            size,
+            vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(pos)],
+            &mut draw,
+        );
+        crate::canvas_keys::test_input::frame(
+            &ctx,
+            size,
+            vec![
+                egui::Event::ModifiersChanged(cmd),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: cmd,
+                },
+            ],
+            &mut draw,
+        );
+        crate::canvas_keys::test_input::frame(
+            &ctx,
+            size,
+            vec![
+                egui::Event::ModifiersChanged(cmd),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: cmd,
+                },
+            ],
+            &mut draw,
+        );
+        let panels = world.resource::<AssetPanels>();
+        assert_eq!(panels.error, None);
+        assert_eq!(panels.graph.picked, ["meshes/rock.mesh"]);
     }
 
     #[test]

@@ -53,6 +53,77 @@ fn project(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn virtual_geometry_method_is_installed_and_preview_is_read_only() {
+    let root = regia_test_utils::TempDir::new("menus-virtual-geometry");
+    std::fs::create_dir_all(root.join("assets")).expect("assets");
+    std::fs::write(root.join("Regia.toml"), "[project]\nname = \"menus\"\n").expect("manifest");
+    let mut world = edit_world(Some(root.path()));
+    let result = call(
+        &mut world,
+        "editor.enable_virtual_geometry",
+        json!({ "all": true, "dry_run": true }),
+    )
+    .expect("installed virtual geometry method");
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(
+        result["threshold"],
+        regia_editor::virtual_geometry::DEFAULT_TRIANGLE_THRESHOLD
+    );
+    assert_eq!(result["converted"], json!([]));
+    assert_eq!(result["skipped"], json!([]));
+    assert_eq!(
+        world.resource::<regia_editor::command::UndoStack>().undo_depth(),
+        0
+    );
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn virtual_geometry_rejects_overflowing_declared_triangle_totals() {
+    let root = regia_test_utils::TempDir::new("menus-vgeo-overflow");
+    std::fs::create_dir_all(root.join("assets")).expect("assets");
+    let count = u64::MAX / 4;
+    let primitive = json!({ "attributes": { "POSITION": 0 }, "indices": 1 });
+    let document = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0 }],
+        "meshes": [{ "primitives": vec![primitive; 13] }],
+        "buffers": [{ "uri": "oversized.bin", "byteLength": count * 2 + 36 }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": count * 2 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+              "min": [0, 0, 0], "max": [1, 1, 1] },
+            { "bufferView": 1, "componentType": 5123, "count": count, "type": "SCALAR" }
+        ]
+    });
+    let bytes = serde_json::to_vec(&document).expect("document JSON");
+    regia_asset_pipeline::parse_gltf_document(&bytes).expect("structurally valid declared ranges");
+    let source = root.join("assets/oversized.gltf");
+    std::fs::write(&source, bytes).expect("source");
+    let meta = regia_asset::MetaSidecar::new("gltf", regia_asset::AssetId::new_random());
+    std::fs::write(
+        regia_asset::meta_path_for(&source),
+        meta.to_ron_string().expect("meta RON"),
+    )
+    .expect("meta");
+    let mut world = edit_world(Some(root.path()));
+    world.spawn(regia_render::MeshSource::new("assets/oversized.gltf", ""));
+    let result = call(
+        &mut world,
+        "editor.enable_virtual_geometry",
+        json!({ "all": true, "dry_run": true, "threshold": 0 }),
+    )
+    .expect("malformed metadata is reported without a panic");
+    assert_eq!(result["converted"], json!([]), "{result}");
+    assert_eq!(result["skipped"][0]["reason"], "unreadable", "{result}");
+}
+
+#[test]
 fn menu_list_lists_every_item_with_a_registered_agent_path() {
     let mut world = edit_world(None);
     // The editor host's whole method table, as `editor_method_snapshot` renders it: the headless
@@ -64,7 +135,8 @@ fn menu_list_lists_every_item_with_a_registered_agent_path() {
     assert_eq!(
         names,
         [
-            "File", "Create", "Edit", "View", "Tools", "Prefab", "Sequence", "Play", "Help", "Window"
+            "File", "Create", "Edit", "Object", "View", "Tools", "Prefab", "Sequence", "Play", "Help",
+            "Window"
         ]
     );
     let prefab = menus.iter().find(|m| m["name"] == "Prefab").expect("Prefab menu");

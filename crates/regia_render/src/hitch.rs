@@ -2,7 +2,7 @@
 //! Hitch metrics (`specs/27` § 2.4): frame-time percentiles against the median, the frames
 //! over 2 × p50, the longest frame and the frame-path device calls after warm-up.
 //!
-//! One implementation serves the DO27 soak (`lookdev::soak`), its soak test and the agent
+//! One implementation serves the partner game soak (`lookdev::soak`), its soak test and the agent
 //! method `play.hitch_report`, so the gate a merge is held to is the number an agent reads.
 
 use crate::FramePathCounters;

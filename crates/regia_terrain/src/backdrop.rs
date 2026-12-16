@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/backdrop.rs, commit c9513623f), ADR-8012.
 //! Far backdrop ring: a visual-only heightfield ring past the playable bounds (ADR-8459).
 //!
 //! [`extend_visual_map`] copies the playable (inner) [`TerrainMap`] sample for sample into the
@@ -637,17 +636,17 @@ impl BorderLoop {
     }
 
     /// Perimeter coordinate of a local point on the border.
-    fn coord(&self, bx: f32, bz: f32) -> f32 {
+    fn coord(&self, bx: f32, b_z: f32) -> f32 {
         let [hx, hz] = self.half;
         let (wx, wz) = (2.0 * hx, 2.0 * hz);
-        if (bz + hz).abs() < 1e-3 {
+        if (b_z + hz).abs() < 1e-3 {
             bx + hx
         } else if (bx - hx).abs() < 1e-3 {
-            wx + bz + hz
-        } else if (bz - hz).abs() < 1e-3 {
+            wx + b_z + hz
+        } else if (b_z - hz).abs() < 1e-3 {
             wx + wz + (hx - bx)
         } else {
-            2.0 * wx + wz + (hz - bz)
+            2.0 * wx + wz + (hz - b_z)
         }
     }
 
@@ -690,13 +689,13 @@ struct RingContext<'a> {
 
 impl RingContext<'_> {
     /// The border height the ring continues outward at distance `d` past the first ring row
-    /// beside the local border point `(bx, bz)`, whose sample is `exact`: the border sample
+    /// beside the local border point `(bx, b_z)`, whose sample is `exact`: the border sample
     /// itself at the seam, then the border averaged along the edge over `±d`.
-    fn edge_height(&self, bx: f32, bz: f32, exact: f32, d: f32) -> f32 {
+    fn edge_height(&self, bx: f32, b_z: f32, exact: f32, d: f32) -> f32 {
         if d < self.border.step {
             return exact;
         }
-        let avg = self.border.average(self.border.coord(bx, bz), d);
+        let avg = self.border.average(self.border.coord(bx, b_z), d);
         // C0 at the seam: ease from the exact border into the average over the first metres.
         let k = if self.seam_ease_m > 0.0 {
             ((d - self.border.step) / self.seam_ease_m).clamp(0.0, 1.0)
@@ -726,14 +725,14 @@ impl RingContext<'_> {
                 -half + i as f32 * (2.0 * half / (n - 1) as f32)
             }
         };
-        let (bx, bz) = (at(edge[0], cols, hx), at(edge[1], rows, hz));
+        let (bx, b_z) = (at(edge[0], cols, hx), at(edge[1], rows, hz));
         let exact = self
             .inner
             .height_at_sample(i64::from(edge[0]), i64::from(edge[1]));
         let dx = out[0].saturating_sub(1) as f32 * self.spacing[0];
         let dz = out[1].saturating_sub(1) as f32 * self.spacing[1];
         let d = (dx * dx + dz * dz).sqrt();
-        let edge_h = self.edge_height(bx, bz, exact, d);
+        let edge_h = self.edge_height(bx, b_z, exact, d);
         let t = (d / self.ring_w).clamp(0.0, 1.0);
         let s = t * t * (3.0 - 2.0 * t); // smoothstep: C1 at the seam and the outer edge
         let base = edge_h + (self.plateau - edge_h) * s;

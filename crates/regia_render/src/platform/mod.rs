@@ -59,6 +59,12 @@ pub(crate) use windows::{
 #[cfg(target_os = "ios")]
 pub(crate) use ios::release_stale_metal_layers;
 
+// The clock driver present times are reported in (ADR-14604): only Linux and Android map it to
+// `std::time::Instant` (both read `CLOCK_MONOTONIC`), so only their present timing reads driver
+// timestamps; elsewhere present timing keeps its CPU stamps and needs no clock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use linux::monotonic_clock_ns;
+
 /// Removes the layers earlier surfaces left in `window`'s view (ADR-10913): only iOS adds a new
 /// `CAMetalLayer` to the view for each surface, so elsewhere there is nothing to remove.
 #[cfg(not(target_os = "ios"))]

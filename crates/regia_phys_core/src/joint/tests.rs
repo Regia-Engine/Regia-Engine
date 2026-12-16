@@ -1427,6 +1427,39 @@ fn threshold_events_once_per_step_in_id_order() -> R {
     Ok(())
 }
 
+#[test]
+fn reaction_impulses_match_reaction_magnitudes() -> Result<(), JointError> {
+    // A hanging spherical chain: every joint carries the weight below it, so the linear impulse
+    // points up and its length times the substep rate is the reported reaction force.
+    let mut h = JointHarness::new(GRAVITY, 4, Mode::Strict);
+    let anchor = h.create_body(&HarnessBodyDef::fixed(Vec3::ZERO))?;
+    let mut prev = anchor;
+    for i in 0..3 {
+        let b = h.create_body(&small_box(Vec3::new(0.0, -(i as f32) - 1.0, 0.0)))?;
+        let def = SphericalJointDef {
+            base: base(Vec3::new(0.0, -0.5, 0.0), Vec3::new(0.0, 0.5, 0.0)),
+            ..SphericalJointDef::default()
+        };
+        h.create_spherical_joint(prev, b, &def)?;
+        prev = b;
+    }
+    run(&mut h, 120);
+    let inv_h = 4.0 / DT;
+    for i in 0..3 {
+        let id = JointId(i);
+        let (force, torque) = h.joint_reaction(id, DT)?;
+        let (linear, angular) = h.joint_reaction_impulses(id, Vec3::ZERO)?;
+        assert!(force > 0.0, "joint {i} carries the chain");
+        assert!(((linear.length() * inv_h) - force).abs() <= 1.0e-3 * det_max(force, 1.0));
+        assert!(((angular.length() * inv_h) - torque).abs() <= 1.0e-3 * det_max(torque, 1.0));
+        assert!(
+            linear.y.abs() > linear.x.abs() + linear.z.abs(),
+            "joint {i}: {linear:?} is vertical"
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Framework
 
@@ -2217,6 +2250,83 @@ fn locked_anchor_projection_closes_a_gap_and_leaves_a_distance_joint() -> R {
     Ok(())
 }
 
+/// `project_locked_anchors` drops the part of a locked-anchor correction that points into a
+/// touching static floor, and still applies the part that points back out.
+///
+/// The lower box rests on the floor. The upper box is then placed below it so the locked
+/// translation error pulls the lower box down by 0.2 m. Continuous collision is off, so a
+/// slow shape is not swept and only the static-contact clamp can keep the resting box up.
+#[test]
+fn locked_anchor_projection_respects_static_floor_contact() -> R {
+    use crate::{BodyDef, BodyType, Shape, ShapeDef, World, WorldDef};
+
+    let mut world = World::new(WorldDef {
+        mode: Mode::Strict,
+        enable_sleep: false,
+        enable_continuous: false,
+        ..WorldDef::default()
+    });
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::new(0.0, -0.5, 0.0),
+            ShapeDef::new(Shape::cuboid(10.0, 0.5, 10.0)),
+        ))
+        .map_err(|_| JointError::InvalidBody)?;
+    let lower = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.0, 0.1, 0.0),
+            ShapeDef::new(Shape::cuboid(0.1, 0.1, 0.1)),
+        ))
+        .map_err(|_| JointError::InvalidBody)?;
+    let upper = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.0, 0.4, 0.0),
+            ShapeDef::new(Shape::cuboid(0.1, 0.1, 0.1)),
+        ))
+        .map_err(|_| JointError::InvalidBody)?;
+    for _ in 0..90 {
+        world.step(1.0 / 60.0);
+    }
+    let y_before = world.position(lower).y;
+    assert!(
+        (y_before - 0.1).abs() < 0.05,
+        "lower box is not resting on the floor: {y_before}"
+    );
+    // Identity anchors: placing `upper` 0.4 m below `lower` requests a downward correction.
+    world.set_transform(
+        upper,
+        Transform::new(Vec3::new(0.0, y_before - 0.4, 0.0), Quaternion::IDENTITY),
+    );
+    let sep_y = world.position(upper).y - world.position(lower).y;
+    assert!(
+        sep_y < -0.2,
+        "setup must pull the resting body downward, sep_y={sep_y}"
+    );
+    let upper_before = world.position(upper).y;
+    let mut def = SixDofJointDef::default();
+    def.base.local_frame_a.p = Vec3::ZERO;
+    def.base.local_frame_b.p = Vec3::ZERO;
+    def.make_fixed_axis(SixDofAxis::TranslationX);
+    def.make_fixed_axis(SixDofAxis::TranslationY);
+    def.make_fixed_axis(SixDofAxis::TranslationZ);
+    world.create_six_dof_joint(lower, upper, &def)?;
+    world.project_locked_anchors(1);
+    let y_after = world.position(lower).y;
+    assert!(
+        y_after >= y_before - 1.0e-5,
+        "anchor projection pushed resting body into static floor: {y_before} -> {y_after}"
+    );
+    let upper_after = world.position(upper).y;
+    assert!(
+        upper_after > upper_before + 0.05,
+        "outward correction was dropped: {upper_before} -> {upper_after}"
+    );
+    Ok(())
+}
+
 /// `project_rotation_limits` clamps a limited hinge and a locked swing, and leaves a free axis,
 /// an in-range hinge, a distance joint and a sleeping body where they are. [`World::step`] is
 /// not called. Velocities and the sweep start stay.
@@ -2388,6 +2498,566 @@ fn rotation_limit_projection_clamps_a_limited_hinge_and_leaves_a_free_axis() -> 
     assert!(
         (awake_angle - 1.0).abs() < 1.0e-4,
         "the awake body did not take the angle, left {awake_angle} rad"
+    );
+    Ok(())
+}
+
+/// `project_locked_anchors_with_deadband` leaves separations inside the deadband bit-unchanged,
+/// closes only the excess beyond the deadband (never snapping below it), guards non-finite
+/// deadbands, and is bit-deterministic across repeated runs (ADR-15914).
+#[test]
+fn locked_anchor_projection_with_deadband_leaves_sag_and_closes_excess_only() -> R {
+    use crate::{BodyDef, BodyType, Shape, ShapeDef, World, WorldDef};
+
+    let make_pair = |gap: f32| -> Result<(World, crate::BodyId, crate::BodyId), JointError> {
+        let mut world = World::new(WorldDef {
+            mode: Mode::Strict,
+            enable_sleep: false,
+            enable_continuous: false,
+            ..WorldDef::default()
+        });
+        let shape = || ShapeDef::new(Shape::cuboid(0.1, 0.1, 0.1));
+        let a = world
+            .create_body(&BodyDef::new(BodyType::Dynamic, Vec3::ZERO, shape()))
+            .map_err(|_| JointError::InvalidBody)?;
+        let b = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(gap, 0.0, 0.0),
+                shape(),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let mut def = SixDofJointDef::default();
+        def.make_fixed_axis(SixDofAxis::TranslationX);
+        def.make_fixed_axis(SixDofAxis::TranslationY);
+        def.make_fixed_axis(SixDofAxis::TranslationZ);
+        world.create_six_dof_joint(a, b, &def)?;
+        Ok((world, a, b))
+    };
+
+    let deadband = 2.0e-3_f32;
+
+    // 0.35 mm sag (inside 2 mm deadband): untouched bit-for-bit.
+    let (mut sag, a, b) = make_pair(3.5e-4)?;
+    let a0 = sag.position(a);
+    let b0 = sag.position(b);
+    sag.project_locked_anchors_with_deadband(8, deadband);
+    assert_eq!(sag.position(a).x.to_bits(), a0.x.to_bits());
+    assert_eq!(sag.position(b).x.to_bits(), b0.x.to_bits());
+
+    // Exact 2 mm deadband boundary: untouched bit-for-bit.
+    let (mut edge, a, b) = make_pair(deadband)?;
+    let a0 = edge.position(a);
+    let b0 = edge.position(b);
+    edge.project_locked_anchors_with_deadband(8, deadband);
+    assert_eq!(edge.position(a).x.to_bits(), a0.x.to_bits());
+    assert_eq!(edge.position(b).x.to_bits(), b0.x.to_bits());
+
+    // 60 mm impact separation: closes only the 58 mm excess, landing on the 2 mm deadband.
+    let (mut wide1, a1, b1) = make_pair(0.06)?;
+    wide1.project_locked_anchors_with_deadband(8, deadband);
+    let remaining = (wide1.position(b1) - wide1.position(a1)).length();
+    assert!(
+        (remaining - deadband).abs() < 1.0e-5,
+        "excess-only projection left {remaining} m instead of {deadband} m"
+    );
+
+    // Determinism: a second identical run matches bit-for-bit.
+    let (mut wide2, a2, b2) = make_pair(0.06)?;
+    wide2.project_locked_anchors_with_deadband(8, deadband);
+    assert_eq!(wide1.position(a1).x.to_bits(), wide2.position(a2).x.to_bits());
+    assert_eq!(wide1.position(b1).x.to_bits(), wide2.position(b2).x.to_bits());
+
+    // Non-finite deadbands do nothing.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let (mut w, a, b) = make_pair(0.06)?;
+        w.project_locked_anchors_with_deadband(4, bad);
+        assert_eq!(w.position(a).x.to_bits(), 0.0f32.to_bits());
+        assert_eq!(w.position(b).x.to_bits(), 0.06f32.to_bits());
+    }
+
+    // Zero or negative deadband closes the full gap.
+    let (mut zero, a, b) = make_pair(0.06)?;
+    zero.project_locked_anchors_with_deadband(4, 0.0);
+    assert!(
+        (zero.position(b) - zero.position(a)).length() < 1.0e-5,
+        "zero deadband did not close full gap"
+    );
+
+    // Contact-scoped deadband closes a free joint (no sticking contacts) past the 2 mm band
+    // down to the 0.1 mm full-closure contract, while leaving a sticking-contact endpoint inside
+    // its 2 mm deadband untouched.
+    let (mut free_pair, fa, fb) = make_pair(3.5e-4)?;
+    free_pair.project_locked_anchors_with_contact_deadband(8, deadband);
+    assert!(
+        (free_pair.position(fb) - free_pair.position(fa)).length() < 1.0e-5,
+        "contact-scoped deadband failed to close a free joint without sticking contacts"
+    );
+    Ok(())
+}
+
+/// Anchor projection clamps inward normal AND tangential deltas against sticking non-partner
+/// Static, Kinematic, and Dynamic contacts, while still allowing pure outward separation
+/// (ADR-15914).
+#[test]
+fn locked_anchor_projection_clamps_sticking_dynamic_and_kinematic_contacts() -> R {
+    use crate::{BodyDef, BodyType, Material, Shape, ShapeDef, World, WorldDef};
+
+    let solid = |hx: f32, hy: f32, hz: f32| ShapeDef {
+        material: Material {
+            friction: 0.6,
+            restitution: 0.0,
+            ..Material::default()
+        },
+        ..ShapeDef::new(Shape::cuboid(hx, hy, hz))
+    };
+
+    for support_kind in [BodyType::Static, BodyType::Kinematic, BodyType::Dynamic] {
+        let mut world = World::new(WorldDef {
+            mode: Mode::Strict,
+            enable_sleep: false,
+            enable_continuous: false,
+            ..WorldDef::default()
+        });
+        // Floor holds the dynamic support in place; static/kinematic supports float on their own.
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::new(0.0, -0.5, 0.0),
+                solid(10.0, 0.5, 10.0),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let _support = world
+            .create_body(&BodyDef::new(
+                support_kind,
+                Vec3::new(0.0, 0.2, 0.0),
+                solid(1.0, 0.2, 1.0),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let resting = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(0.0, 0.5, 0.0),
+                solid(0.1, 0.1, 0.1),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let puller = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(5.0, 5.0, 0.0),
+                solid(0.1, 0.1, 0.1),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+
+        for _ in 0..90 {
+            world.step(1.0 / 60.0);
+        }
+        let pos_before = world.position(resting);
+        assert!(
+            (pos_before.y - 0.5).abs() < 0.05,
+            "{support_kind:?}: resting body did not settle on support: {pos_before:?}"
+        );
+
+        // Diagonal inward + tangential pull (+0.3 X, -0.3 Y): sticking contact drops both components.
+        world.set_transform(
+            puller,
+            Transform::new(pos_before + Vec3::new(0.3, -0.3, 0.0), Quaternion::IDENTITY),
+        );
+        let mut def = SixDofJointDef::default();
+        def.make_fixed_axis(SixDofAxis::TranslationX);
+        def.make_fixed_axis(SixDofAxis::TranslationY);
+        def.make_fixed_axis(SixDofAxis::TranslationZ);
+        world.create_six_dof_joint(resting, puller, &def)?;
+        world.project_locked_anchors(1);
+        let pos_after = world.position(resting);
+        assert!(
+            (pos_after - pos_before).length() < 1.0e-6,
+            "{support_kind:?}: sticking contact allowed projection drift: {pos_before:?} -> {pos_after:?}"
+        );
+
+        // Outward + tangential pull (+0.3 X, +0.3 Y): sticking contact allows pure outward normal
+        // lift while still suppressing the tangential drag.
+        world.set_transform(
+            puller,
+            Transform::new(pos_after + Vec3::new(0.3, 0.3, 0.0), Quaternion::IDENTITY),
+        );
+        world.project_locked_anchors(1);
+        let pos_lifted = world.position(resting);
+        assert!(
+            pos_lifted.y > pos_after.y + 0.05,
+            "{support_kind:?}: outward separation was blocked: {pos_after:?} -> {pos_lifted:?}"
+        );
+        assert!(
+            (pos_lifted.x - pos_after.x).abs() < 1.0e-5,
+            "{support_kind:?}: tangential drag leaked during outward pull: {pos_after:?} -> {pos_lifted:?}"
+        );
+    }
+
+    // Rocking body on a sticking static floor (|omega_rel| > 0.5 rad/s): inward normal remains
+    // clamped against the floor while tangential projection is released so a pivoting foot can
+    // close its ankle laterally (ADR-15914).
+    {
+        let mut world = World::new(WorldDef {
+            mode: Mode::Strict,
+            enable_sleep: false,
+            enable_continuous: false,
+            ..WorldDef::default()
+        });
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::new(0.0, -0.5, 0.0),
+                solid(10.0, 0.5, 10.0),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let rocking = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(0.0, 0.1, 0.0),
+                solid(0.1, 0.1, 0.1),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let puller = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(5.0, 5.0, 0.0),
+                solid(0.1, 0.1, 0.1),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        for _ in 0..90 {
+            world.step(1.0 / 60.0);
+        }
+        let pos_before = world.position(rocking);
+        world.set_angular_velocity(rocking, Vec3::new(0.0, 0.0, 1.0));
+        world.set_transform(
+            puller,
+            Transform::new(pos_before + Vec3::new(0.3, -0.3, 0.0), Quaternion::IDENTITY),
+        );
+        let mut def = SixDofJointDef::default();
+        def.make_fixed_axis(SixDofAxis::TranslationX);
+        def.make_fixed_axis(SixDofAxis::TranslationY);
+        def.make_fixed_axis(SixDofAxis::TranslationZ);
+        world.create_six_dof_joint(rocking, puller, &def)?;
+        world.project_locked_anchors(1);
+        let pos_after = world.position(rocking);
+        assert!(
+            pos_after.y >= pos_before.y - 1.0e-5,
+            "rocking body penetrated static floor: {pos_before:?} -> {pos_after:?}"
+        );
+        assert!(
+            pos_after.x > pos_before.x + 0.05,
+            "rocking body on static floor stayed tangentially frozen: {pos_before:?} -> {pos_after:?}"
+        );
+    }
+
+    // Unobstructed sticking dynamic non-partner: gentle inward normal delta (<= 1 cm) drops with
+    // zero dynamic recoil, while a violent inward normal delta (> 1 cm) engages combined-mass
+    // recoil without penetration.
+    {
+        let mut world = World::new(WorldDef {
+            mode: Mode::Strict,
+            gravity: Vec3::ZERO,
+            enable_sleep: false,
+            enable_continuous: false,
+            ..WorldDef::default()
+        });
+        let cube = solid(0.1, 0.1, 0.1);
+        let anchor_body = world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::new(0.0, -5.0, 0.0),
+                cube.clone(),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let limb = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(0.4, 0.0, 0.0),
+                cube.clone(),
+            ))
+            .map_err(|_| JointError::InvalidBody)?;
+        let obstacle = world
+            .create_body(&BodyDef::new(BodyType::Dynamic, Vec3::new(0.2, 0.0, 0.0), cube))
+            .map_err(|_| JointError::InvalidBody)?;
+        // Equal and opposite normal forces press the two unobstructed cubes together in zero
+        // gravity, establishing a live sticking manifold (final-substep normal_impulse > 0, zero
+        // tangential impulse) with no wall or floor behind `obstacle`.
+        for _ in 0..10 {
+            let obs_p = world.position(obstacle);
+            let limb_p = world.position(limb);
+            world.apply_force(obstacle, Vec3::new(10.0, 0.0, 0.0), obs_p, true);
+            world.apply_force(limb, Vec3::new(-10.0, 0.0, 0.0), limb_p, true);
+            world.step(1.0 / 60.0);
+        }
+        assert!(
+            world.touching_pairs().iter().any(|p| {
+                (p.body_a == limb && p.body_b == obstacle) || (p.body_a == obstacle && p.body_b == limb)
+            }),
+            "expected a touching sticking contact between limb and unobstructed dynamic obstacle"
+        );
+        let limb0 = world.position(limb);
+        let obs0 = world.position(obstacle);
+        // Outward 0.35 mm pull while sticking: contact-scoped 2 mm deadband leaves elastic sag
+        // bit-unchanged even along the unclamped outward normal.
+        let mut sag = SixDofJointDef::default();
+        sag.base.local_frame_a.p = Vec3::new(limb0.x + 3.5e-4, limb0.y + 5.0, limb0.z);
+        sag.make_fixed_axis(SixDofAxis::TranslationX);
+        sag.make_fixed_axis(SixDofAxis::TranslationY);
+        sag.make_fixed_axis(SixDofAxis::TranslationZ);
+        let j_sag = world.create_six_dof_joint(anchor_body, limb, &sag)?;
+        world.project_locked_anchors_with_contact_deadband(4, 2.0e-3);
+        assert_eq!(
+            world.position(limb).x.to_bits(),
+            limb0.x.to_bits(),
+            "contact-scoped deadband moved a sticking endpoint inside the 2 mm deadband"
+        );
+        world.destroy_joint(j_sag)?;
+
+        // Gentle 6 mm inward pull (<= 1 cm threshold): dropped with zero recoil.
+        let mut gentle = SixDofJointDef::default();
+        gentle.base.local_frame_a.p = Vec3::new(limb0.x - 6.0e-3, limb0.y + 5.0, limb0.z);
+        gentle.make_fixed_axis(SixDofAxis::TranslationX);
+        gentle.make_fixed_axis(SixDofAxis::TranslationY);
+        gentle.make_fixed_axis(SixDofAxis::TranslationZ);
+        let j_gentle = world.create_six_dof_joint(anchor_body, limb, &gentle)?;
+        world.project_locked_anchors_with_deadband(4, 0.0);
+        assert!(
+            (world.position(limb) - limb0).length() < 1.0e-6,
+            "gentle sticking dynamic pull leaked motion: {limb0:?} -> {:?}",
+            world.position(limb)
+        );
+        assert!(
+            (world.position(obstacle) - obs0).length() < 1.0e-6,
+            "gentle sticking dynamic pull recoiled obstacle: {obs0:?} -> {:?}",
+            world.position(obstacle)
+        );
+        world.destroy_joint(j_gentle)?;
+
+        // Violent 60 mm inward pull (> 1 cm threshold): combined-mass recoil engages without penetration.
+        let dist0 = limb0.x - obs0.x;
+        let mut violent = SixDofJointDef::default();
+        violent.base.local_frame_a.p = Vec3::new(limb0.x - 0.06, limb0.y + 5.0, limb0.z);
+        violent.make_fixed_axis(SixDofAxis::TranslationX);
+        violent.make_fixed_axis(SixDofAxis::TranslationY);
+        violent.make_fixed_axis(SixDofAxis::TranslationZ);
+        world.create_six_dof_joint(anchor_body, limb, &violent)?;
+        world.project_locked_anchors_with_deadband(4, 0.0);
+        let limb1 = world.position(limb);
+        let obs1 = world.position(obstacle);
+        assert!(
+            limb1.x < limb0.x - 0.02,
+            "violent sticking dynamic pull failed to close: {limb0:?} -> {limb1:?}"
+        );
+        assert!(
+            obs1.x < obs0.x - 0.02,
+            "violent sticking dynamic pull did not recoil obstacle: {obs0:?} -> {obs1:?}"
+        );
+        assert!(
+            (limb1.x - obs1.x) >= dist0 - 1.0e-5,
+            "violent sticking dynamic pull penetrated obstacle: dist {dist0} -> {}",
+            limb1.x - obs1.x
+        );
+    }
+    Ok(())
+}
+
+/// When a touching contact is frictionless or actively sliding on the friction cone boundary,
+/// anchor projection still clamps inward normal motion while preserving tangential motion; and
+/// contacts with an enabled joint partner are skipped so a joint can close onto its partner
+/// (ADR-15914).
+#[test]
+fn locked_anchor_projection_allows_tangential_slide_when_not_sticking_and_skips_partner() -> R {
+    use crate::{BodyDef, BodyType, Material, Shape, ShapeDef, World, WorldDef};
+
+    let make_floor_and_box =
+        |friction: f32, vx: f32| -> Result<(World, crate::BodyId, crate::BodyId), JointError> {
+            let mut world = World::new(WorldDef {
+                mode: Mode::Strict,
+                enable_sleep: false,
+                enable_continuous: false,
+                ..WorldDef::default()
+            });
+            let mat = Material {
+                friction,
+                restitution: 0.0,
+                ..Material::default()
+            };
+            let floor_shape = ShapeDef {
+                material: mat,
+                ..ShapeDef::new(Shape::cuboid(20.0, 0.5, 20.0))
+            };
+            let box_shape = ShapeDef {
+                material: mat,
+                ..ShapeDef::new(Shape::cuboid(0.1, 0.1, 0.1))
+            };
+            world
+                .create_body(&BodyDef::new(
+                    BodyType::Static,
+                    Vec3::new(0.0, -0.5, 0.0),
+                    floor_shape,
+                ))
+                .map_err(|_| JointError::InvalidBody)?;
+            let mut slider_def = BodyDef::new(BodyType::Dynamic, Vec3::new(0.0, 0.1, 0.0), box_shape.clone());
+            slider_def.linear_velocity = Vec3::new(vx, 0.0, 0.0);
+            let slider = world
+                .create_body(&slider_def)
+                .map_err(|_| JointError::InvalidBody)?;
+            let puller = world
+                .create_body(&BodyDef::new(
+                    BodyType::Dynamic,
+                    Vec3::new(0.0, 5.0, 0.0),
+                    box_shape,
+                ))
+                .map_err(|_| JointError::InvalidBody)?;
+            for _ in 0..10 {
+                world.step(1.0 / 60.0);
+            }
+            Ok((world, slider, puller))
+        };
+
+    // Case 1: frictionless resting box; Case 2: frictioned box actively sliding at 5 m/s.
+    for (label, friction, vx) in [("frictionless", 0.0, 0.0), ("sliding", 0.5, 5.0)] {
+        let (mut world, slider, puller) = make_floor_and_box(friction, vx)?;
+        if vx > 0.0 {
+            assert!(
+                world.linear_velocity(slider).x > 1.0,
+                "{label}: box stopped sliding before projection"
+            );
+        }
+        let before = world.position(slider);
+        world.set_transform(
+            puller,
+            Transform::new(before + Vec3::new(0.4, -0.4, 0.0), Quaternion::IDENTITY),
+        );
+        let mut def = SixDofJointDef::default();
+        def.make_fixed_axis(SixDofAxis::TranslationX);
+        def.make_fixed_axis(SixDofAxis::TranslationY);
+        def.make_fixed_axis(SixDofAxis::TranslationZ);
+        world.create_six_dof_joint(slider, puller, &def)?;
+        world.project_locked_anchors(1);
+        let after = world.position(slider);
+        assert!(
+            after.y >= before.y - 1.0e-5,
+            "{label}: inward normal leaked into floor: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.x > before.x + 0.05,
+            "{label}: tangential component was wrongly suppressed: {before:?} -> {after:?}"
+        );
+    }
+
+    // Case 3: touching enabled joint partner (collide_connected = true) is skipped by the clamp.
+    let mut world = World::new(WorldDef {
+        mode: Mode::Strict,
+        gravity: Vec3::ZERO,
+        enable_sleep: false,
+        enable_continuous: false,
+        ..WorldDef::default()
+    });
+    let box_shape = ShapeDef {
+        material: Material {
+            friction: 0.6,
+            ..Material::default()
+        },
+        ..ShapeDef::new(Shape::cuboid(0.1, 0.1, 0.1))
+    };
+    let a = world
+        .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, box_shape.clone()))
+        .map_err(|_| JointError::InvalidBody)?;
+    let b = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.0, 0.19, 0.0),
+            box_shape,
+        ))
+        .map_err(|_| JointError::InvalidBody)?;
+    let mut def = SixDofJointDef::default();
+    def.base.collide_connected = true;
+    def.make_fixed_axis(SixDofAxis::TranslationX);
+    def.make_fixed_axis(SixDofAxis::TranslationY);
+    def.make_fixed_axis(SixDofAxis::TranslationZ);
+    world.create_six_dof_joint(a, b, &def)?;
+    // Step once to generate the touching contact between the joint partners.
+    world.step(1.0 / 60.0);
+    assert!(
+        world
+            .touching_pairs()
+            .iter()
+            .any(|p| (p.body_a == a && p.body_b == b) || (p.body_a == b && p.body_b == a)),
+        "expected a touching contact between the joint partners"
+    );
+    // Pull b back to a slight touching offset and verify projection still closes onto partner a.
+    world.set_transform(
+        b,
+        Transform::new(Vec3::new(0.05, 0.19, 0.0), Quaternion::IDENTITY),
+    );
+    world.project_locked_anchors(4);
+    let gap = (world.position(b) - world.position(a)).length();
+    assert!(
+        gap < 1.0e-4,
+        "contact with enabled joint partner blocked anchor closure: gap = {gap}"
+    );
+
+    // Case 4: unobstructed awake dynamic non-partner recoils by its inverse-mass share so
+    // the jointed body never penetrates it while still closing its anchor.
+    let mut free_world = World::new(WorldDef {
+        mode: Mode::Strict,
+        gravity: Vec3::ZERO,
+        enable_sleep: false,
+        enable_continuous: false,
+        ..WorldDef::default()
+    });
+    let cube = ShapeDef::new(Shape::cuboid(0.1, 0.1, 0.1));
+    let anchor_body = free_world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::new(0.0, -5.0, 0.0),
+            cube.clone(),
+        ))
+        .map_err(|_| JointError::InvalidBody)?;
+    let limb = free_world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.4, 0.0, 0.0),
+            cube.clone(),
+        ))
+        .map_err(|_| JointError::InvalidBody)?;
+    let obstacle = free_world
+        .create_body(&BodyDef::new(BodyType::Dynamic, Vec3::new(0.205, 0.0, 0.0), cube))
+        .map_err(|_| JointError::InvalidBody)?;
+    // Step once before creating the joint so obstacle and limb establish a live touching contact.
+    free_world.set_linear_velocity(obstacle, Vec3::new(1.0, 0.0, 0.0));
+    free_world.step(1.0 / 60.0);
+    assert!(
+        free_world.touching_pairs().iter().any(|p| {
+            (p.body_a == limb && p.body_b == obstacle) || (p.body_a == obstacle && p.body_b == limb)
+        }),
+        "expected a touching contact between limb and free dynamic obstacle"
+    );
+    let mut def4 = SixDofJointDef::default();
+    def4.base.local_frame_a.p = Vec3::new(0.0, 5.0, 0.0);
+    def4.make_fixed_axis(SixDofAxis::TranslationX);
+    def4.make_fixed_axis(SixDofAxis::TranslationY);
+    def4.make_fixed_axis(SixDofAxis::TranslationZ);
+    free_world.create_six_dof_joint(anchor_body, limb, &def4)?;
+    let limb_x0 = free_world.position(limb).x;
+    let obs_x0 = free_world.position(obstacle).x;
+    let dist_before = limb_x0 - obs_x0;
+    free_world.project_locked_anchors_with_deadband(8, 2.0e-3);
+    let limb_x1 = free_world.position(limb).x;
+    let obs_x1 = free_world.position(obstacle).x;
+    assert!(
+        limb_x1 < limb_x0 - 0.1,
+        "limb failed to close toward anchor with free dynamic obstacle: {limb_x0} -> {limb_x1}"
+    );
+    assert!(
+        obs_x1 < obs_x0 - 0.1,
+        "free dynamic obstacle did not recoil out of the way: {obs_x0} -> {obs_x1}"
+    );
+    assert!(
+        (limb_x1 - obs_x1) >= dist_before - 1.0e-5,
+        "projection penetrated the dynamic obstacle: dist {dist_before} -> {}",
+        limb_x1 - obs_x1
     );
     Ok(())
 }

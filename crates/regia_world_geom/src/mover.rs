@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pilot_collide.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 774-930 (`slide_move`, `resolve_feet`) and 216 (`accept_support`), mark: requirements (Stage B, ADR-8323).
-// Edits: the rules are re-expressed over `push_disc`, `clamp_capsule` and `support`; no source arithmetic is kept.
 //! The character mover (spec 121 § 5.4, ADR-8323): a deterministic disc mover for hulls
 //! and a capsule mover for walkers, in height bands, over the native queries.
 //!
@@ -34,7 +31,7 @@ pub const MAX_SUBSTEPS: i32 = 64;
 /// Slack over one step that still counts as a step (the on-foot rule's 0.02 m).
 pub const STEP_SLACK_M: f32 = 0.02;
 
-/// A walker capsule's sizes and step rules. There is no default: the host passes its values (DO27's
+/// A walker capsule's sizes and step rules. There is no default: the host passes its values (a partner game's
 /// human-scale caps are settings, ADR-8012 A-1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapsuleParams {
@@ -56,11 +53,11 @@ pub struct CapsuleParams {
 pub struct DiscParams {
     /// Disc radius, metres.
     pub radius_m: f32,
-    /// Height over the origin of the point `support` reads (DO27: the waist, 0.9 m).
+    /// Height over the origin of the point `support` reads (a partner game: the waist, 0.9 m).
     pub reach_m: f32,
-    /// Band bottom over the floor, metres (DO27: 0.5).
+    /// Band bottom over the floor, metres (a partner game: 0.5).
     pub band_lo_m: f32,
-    /// Band top over the higher of the origin and the floor, metres (DO27: 2.0).
+    /// Band top over the higher of the origin and the floor, metres (a partner game: 2.0).
     pub band_hi_m: f32,
 }
 

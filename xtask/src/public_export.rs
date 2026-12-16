@@ -12,6 +12,10 @@
 //!   removes the `drop_jobs` and every workflow job that still needs self-hosted
 //!   runners (ADR-11157: the public repository never runs on them);
 //! - Rust files a `code` scrub changed are re-formatted with rustfmt (a shorter path can join lines);
+//! - markdown fragments are rewritten so each one is the slug of the heading after the scrub
+//!   (ADR-15637);
+//! - an excluded `docs/decisions.md` is exported as `## ADR-<n>` headings with no decision text
+//!   (ADR-15637);
 //! - the `overlay` directories are copied over the export (in order; by default over the root) (the user-facing `AGENTS.md` and
 //!   `CLAUDE.md` replace the builder manual).
 //!
@@ -89,6 +93,10 @@ pub struct Manifest {
     /// Globs that are kept even when an `exclude` glob matches them.
     #[serde(default)]
     pub keep: Vec<String>,
+    /// Frozen binary fixture globs encoded as whitespace-separated hex bytes in `<path>.hex`.
+    /// Decoding restores every original byte, including historical signatures and opaque strings.
+    #[serde(default)]
+    pub hex_fixture: Vec<String>,
     /// Tracked directories copied into the export (`from` is not exported itself), in order: a
     /// later overlay replaces an earlier one's file.
     #[serde(default)]
@@ -227,6 +235,13 @@ pub struct Scrub {
     /// identifier-safe replacements applied the same way to a value and the tests that read it.
     #[serde(default)]
     pub code: bool,
+    /// Apply to the complete file, including newlines. Requires `code` and nonempty `paths`.
+    #[serde(default)]
+    pub whole_file: bool,
+    /// Rewrite the bytes of binary files instead of text. Needs `paths`, and every match must be
+    /// replaced by the same number of bytes so that offsets inside the file stay valid.
+    #[serde(default)]
+    pub binary: bool,
 }
 
 /// One `--check` rule.
@@ -390,11 +405,20 @@ struct ScrubRule {
     re: Regex,
     replace: String,
     code: bool,
+    whole_file: bool,
+}
+
+struct BinaryRule {
+    paths: Vec<Glob>,
+    skip: Vec<Glob>,
+    re: regex::bytes::Regex,
+    replace: Vec<u8>,
 }
 
 /// Compiled scrub rules.
 pub struct Scrubber {
     rules: Vec<ScrubRule>,
+    binary: Vec<BinaryRule>,
     data_as_code: Vec<Glob>,
 }
 
@@ -402,7 +426,25 @@ impl Scrubber {
     /// Compile a manifest's scrub rules.
     pub fn new(manifest: &Manifest) -> Result<Self> {
         let mut rules = Vec::new();
+        let mut binary = Vec::new();
         for s in &manifest.scrub {
+            if s.whole_file && (s.binary || !s.code || s.paths.is_empty()) {
+                bail!("whole-file scrubs require code = true, nonempty paths and text input");
+            }
+            if s.binary {
+                if s.paths.is_empty() {
+                    bail!("binary scrub `{}` needs `paths`", s.pattern);
+                }
+                let re = regex::bytes::Regex::new(&s.pattern)
+                    .with_context(|| format!("scrub pattern `{}`", s.pattern))?;
+                binary.push(BinaryRule {
+                    paths: globs(&s.paths)?,
+                    skip: globs(&s.skip)?,
+                    re,
+                    replace: s.replace.clone().into_bytes(),
+                });
+                continue;
+            }
             let re = Regex::new(&s.pattern).with_context(|| format!("scrub pattern `{}`", s.pattern))?;
             rules.push(ScrubRule {
                 paths: globs(&s.paths)?,
@@ -410,12 +452,35 @@ impl Scrubber {
                 re,
                 replace: s.replace.clone(),
                 code: s.code,
+                whole_file: s.whole_file,
             });
         }
         Ok(Self {
             rules,
+            binary,
             data_as_code: globs(&manifest.data_as_code)?,
         })
+    }
+
+    /// Rewrite one binary file's bytes with the `binary` rules. A replacement whose length
+    /// differs from its match is an error.
+    pub fn apply_binary(&self, path: &str, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut out = data.to_vec();
+        for r in &self.binary {
+            if !any_match(&r.paths, path) || any_match(&r.skip, path) {
+                continue;
+            }
+            if r.re.find_iter(&out).any(|m| m.len() != r.replace.len()) {
+                bail!(
+                    "binary scrub `{}` would change the length of `{path}`",
+                    r.re.as_str()
+                );
+            }
+            out =
+                r.re.replace_all(&out, regex::bytes::NoExpand(&r.replace))
+                    .into_owned();
+        }
+        Ok((out != data).then_some(out))
     }
 
     /// Rewrite one file's text. Rust and WGSL files are only rewritten inside `//` comment lines,
@@ -426,13 +491,14 @@ impl Scrubber {
 
     /// [`Scrubber::apply`], also telling whether a code line (not only a comment) of a Rust or
     /// WGSL file changed: such a file may need rustfmt again (a shorter path can join two lines).
+    /// A rule spanning lines reports possible code changes whenever it changes a Rust or WGSL file.
     pub fn apply_code(&self, path: &str, text: &str) -> Option<(String, bool)> {
         let data_as_code = any_match(&self.data_as_code, path);
         let rules: Vec<&ScrubRule> = self
             .rules
             .iter()
             .filter(|r| {
-                let applies = if data_as_code {
+                let applies = if data_as_code && !r.whole_file {
                     r.code
                 } else {
                     r.paths.is_empty() || any_match(&r.paths, path)
@@ -453,21 +519,47 @@ impl Scrubber {
             return (out != text).then_some((out, false));
         }
         let code_file = is_comment_scrubbed(path);
-        let mut out = String::with_capacity(text.len());
+        let mut out = text.to_owned();
         let mut code_changed = false;
-        for line in text.split_inclusive('\n') {
-            let comment = !code_file || line.trim_start().starts_with("//");
-            let mut l = line.to_string();
-            for r in &rules {
-                if (comment || r.code) && r.re.is_match(&l) {
-                    l = r.re.replace_all(&l, r.replace.as_str()).into_owned();
-                }
+        let mut pending = Vec::new();
+        for rule in rules {
+            if !rule.whole_file {
+                pending.push(rule);
+                continue;
             }
-            code_changed |= code_file && !comment && l != line;
-            out.push_str(&l);
+            let (rewritten, changed) = apply_line_rules(&out, code_file, &pending);
+            out = rewritten;
+            code_changed |= changed;
+            pending.clear();
+            let rewritten = rule.re.replace_all(&out, rule.replace.as_str()).into_owned();
+            code_changed |= code_file && rewritten != out;
+            out = rewritten;
         }
+        let (rewritten, changed) = apply_line_rules(&out, code_file, &pending);
+        out = rewritten;
+        code_changed |= changed;
         (out != text).then_some((out, code_changed))
     }
+}
+
+fn apply_line_rules(text: &str, code_file: bool, rules: &[&ScrubRule]) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut code_changed = false;
+    for line in text.split_inclusive('\n') {
+        let comment = !code_file || line.trim_start().starts_with("//");
+        let mut rewritten = line.to_string();
+        for rule in rules {
+            if (comment || rule.code) && rule.re.is_match(&rewritten) {
+                rewritten = rule
+                    .re
+                    .replace_all(&rewritten, rule.replace.as_str())
+                    .into_owned();
+            }
+        }
+        code_changed |= code_file && !comment && rewritten != line;
+        out.push_str(&rewritten);
+    }
+    (out, code_changed)
 }
 
 /// Remove the jobs of a workflow whose `runs-on` names a self-hosted runner. Returns the new text
@@ -989,13 +1081,22 @@ pub(crate) fn worktree_file(path: &Path) -> Result<(Vec<u8>, &'static str)> {
 }
 
 /// Export `rev` of `repo` into `out` under `manifest`.
+///
+/// # Errors
+/// Missing or invalid publication policy, a nonempty output directory, or a Git/filesystem error.
 pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result<ExportSummary> {
+    crate::partner_names::require_list()?;
+    export_checked(repo, rev, out, manifest)
+}
+
+fn export_checked(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result<ExportSummary> {
     if out.exists() && fs::read_dir(out)?.next().is_some() {
         bail!("{} exists and is not empty", out.display());
     }
     fs::create_dir_all(out)?;
     let exclude = globs(&manifest.exclude)?;
     let keep = globs(&manifest.keep)?;
+    let hex_fixture = globs(&manifest.hex_fixture)?;
     let jobs = globs(&manifest.drop_self_hosted_jobs)?;
     let scrubber = Scrubber::new(manifest)?;
     let renamer = Renamer::new(manifest)?;
@@ -1023,6 +1124,11 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
     let mut reformat: Vec<String> = Vec::new();
     // BLAKE3 hex of each file a scrub changed, before the change (its `.provenance` sidecar pins it).
     let mut scrubbed_from: HashMap<String, String> = HashMap::new();
+    // Markdown before the scrub, keyed by export path, so a heading slug can be paired with the
+    // slug of the same heading after the scrub (ADR-15637).
+    let mut markdown_before: HashMap<String, String> = HashMap::new();
+    // The excluded decision log, when this revision has one: the export writes a heading stub.
+    let mut decisions_src: Option<Vec<u8>> = None;
     'entries: for e in tree(repo, rev)? {
         for (n, (from, to)) in overlay_dirs.iter().enumerate() {
             if let Some(rel) = e.path.strip_prefix(from.as_str()) {
@@ -1036,10 +1142,17 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
             }
         }
         if any_match(&exclude, &e.path) && !any_match(&keep, &e.path) {
+            if e.path == "docs/decisions.md" && e.mode != "120000" {
+                decisions_src = Some(blobs.read(&e.sha)?);
+            }
             summary.excluded += 1;
             continue;
         }
-        let dest = renamer.apply(&e.path);
+        let mut dest = renamer.apply(&e.path);
+        let encode_hex = e.mode != "120000" && any_match(&hex_fixture, &e.path);
+        if encode_hex {
+            dest.push_str(".hex");
+        }
         if let Some(other) = sources.insert(dest.clone(), e.path.clone()) {
             bail!("rename: `{other}` and `{}` both export as `{dest}`", e.path);
         }
@@ -1047,8 +1160,22 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
             summary.renamed += 1;
         }
         let mut data = blobs.read(&e.sha)?;
+        if encode_hex {
+            data = hex_fixture_bytes(&data).into_bytes();
+        }
+        if e.mode != "120000"
+            && !is_text(&data)
+            && let Some(bytes) = scrubber.apply_binary(&e.path, &data)?
+        {
+            summary.scrubbed += 1;
+            scrubbed_from.insert(dest.clone(), blake3::hash(&data).to_hex().to_string());
+            data = bytes;
+        }
         if e.mode != "120000" && is_text(&data) {
             let text = String::from_utf8_lossy(&data).into_owned();
+            if dest.ends_with(".md") {
+                markdown_before.insert(dest.clone(), text.clone());
+            }
             let mut text = match scrubber.apply_code(&e.path, &text) {
                 Some((t, code_changed)) => {
                     summary.scrubbed += 1;
@@ -1093,12 +1220,15 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
     // Overlay files are scrubbed like any other (a generated `llms-full.txt` mirrors the book),
     // whether they come from the revision or, below, from the working tree (RF-044).
     let mut scrub_overlay = |rel: &str, mut data: Vec<u8>, mode: &str| {
-        if mode != "120000"
-            && is_text(&data)
-            && let Some(t) = scrubber.apply(rel, &String::from_utf8_lossy(&data))
-        {
-            summary.scrubbed += 1;
-            data = t.into_bytes();
+        if mode != "120000" && is_text(&data) {
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if rel.ends_with(".md") {
+                markdown_before.insert(rel.to_string(), text.clone());
+            }
+            if let Some(t) = scrubber.apply(rel, &text) {
+                summary.scrubbed += 1;
+                data = t.into_bytes();
+            }
         }
         data
     };
@@ -1129,6 +1259,17 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
         }
     }
     summary.overlay_from_worktree = overlay_from_worktree;
+    if let Some(src) = decisions_src
+        && !written.contains_key("docs/decisions.md")
+    {
+        let stub = public_decisions_stub(&String::from_utf8_lossy(&src));
+        let stub = scrubber.apply("docs/decisions.md", &stub).unwrap_or(stub);
+        written.insert(
+            "docs/decisions.md".to_string(),
+            (stub.into_bytes(), "100644".to_string()),
+        );
+    }
+    reconcile_markdown_anchors(&mut written, &markdown_before, &mut scrubbed_from);
     repin_provenance(&mut written, &scrubbed_from);
     // The public docs job runs `mdbook build`, which refuses a summary that links a page twice.
     if let Some((data, _)) = written.get("book/SUMMARY.md") {
@@ -1166,7 +1307,41 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
             .map(|m| m.len())
             .unwrap_or_default();
     }
+    refuse_game_names(out)?;
     Ok(summary)
+}
+
+/// Encode fixture bytes without interpreting or changing their wire format.
+#[must_use]
+pub fn hex_fixture_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 3);
+    for (i, byte) in bytes.iter().enumerate() {
+        let _ = write!(
+            text,
+            "{byte:02x}{}",
+            if (i + 1).is_multiple_of(16) { '\n' } else { ' ' }
+        );
+    }
+    text
+}
+
+/// The last step of [`export`]: scan what was written, and remove it all when a game name is in it,
+/// so an export that names a partner game is never left on disk to be published (ADR-14227).
+/// `out` was empty or absent when the export started, so only the export's own files are removed.
+fn refuse_game_names(out: &Path) -> Result<()> {
+    let hits = crate::partner_names::public_scan_dir(out)?;
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = hits.iter().map(crate::partner_names::public_hit_line).collect();
+    fs::remove_dir_all(out).with_context(|| format!("remove the refused export {}", out.display()))?;
+    bail!(
+        "{}\nthe export had {} game-name hit(s) and was removed; reword the source, or exclude or \
+         scrub the file in {MANIFEST_PATH}",
+        list.join("\n"),
+        list.len()
+    );
 }
 
 /// A `<file>.provenance` sidecar pins its file's bytes (`blake3 = <hex>`, checked by `notices
@@ -1194,6 +1369,221 @@ fn repin_provenance(
     }
     for (rel, data) in updates {
         if let Some(entry) = written.get_mut(&rel) {
+            entry.0 = data;
+        }
+    }
+}
+
+/// Heading-only stand-in for an excluded `docs/decisions.md` (ADR-15637).
+///
+/// One `## ADR-<n>` line per source heading, titles and decision text left out. A citation check
+/// reads the number, and the feature catalog only needs the file to exist. Titles stay out so a
+/// process heading cannot carry a private name into the export.
+fn public_decisions_stub(source: &str) -> String {
+    let mut out = String::from(
+        "# Architecture decision records\n\n\
+         The public tree lists the ADR numbers the documentation cites. \
+         The decision text is not part of this tree.\n\n",
+    );
+    for line in source.lines() {
+        let Some(rest) = line.strip_prefix("## ") else {
+            continue;
+        };
+        let Some(after) = rest.strip_prefix("ADR-") else {
+            continue;
+        };
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            continue;
+        }
+        out.push_str("## ADR-");
+        out.push_str(&after[..digits]);
+        out.push('\n');
+    }
+    out
+}
+
+/// Slugs of one markdown file before and after a scrub.
+struct HeadingSlugs {
+    /// Slugs that occur once in the scrubbed file.
+    unique_new: BTreeSet<String>,
+    /// A unique pre-scrub slug mapped to that heading's unique post-scrub slug.
+    old_to_new: BTreeMap<String, String>,
+}
+
+fn heading_slug_map(original: &str, current: &str) -> HeadingSlugs {
+    let old_list = crate::book::markdown_heading_slugs(original);
+    let new_list = crate::book::markdown_heading_slugs(current);
+    let mut old_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for slug in &old_list {
+        *old_counts.entry(slug).or_insert(0) += 1;
+    }
+    let mut new_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for slug in &new_list {
+        *new_counts.entry(slug).or_insert(0) += 1;
+    }
+    let unique_new = new_counts
+        .iter()
+        .filter(|(_, n)| **n == 1)
+        .map(|(slug, _)| (*slug).to_string())
+        .collect();
+    let mut old_to_new = BTreeMap::new();
+    if old_list.len() == new_list.len() {
+        for (old, new) in old_list.iter().zip(&new_list) {
+            if old != new
+                && old_counts.get(old.as_str()) == Some(&1)
+                && new_counts.get(new.as_str()) == Some(&1)
+            {
+                old_to_new.insert(old.clone(), new.clone());
+            }
+        }
+    }
+    HeadingSlugs {
+        unique_new,
+        old_to_new,
+    }
+}
+
+/// The fragment book-check would accept, when `fragment` is not already that slug.
+fn reconciled_fragment(fragment: &str, slugs: &HeadingSlugs) -> Option<String> {
+    if fragment.is_empty() || slugs.unique_new.contains(fragment) {
+        return None;
+    }
+    if fragment.chars().any(char::is_whitespace) {
+        let slug = crate::manual::slug(fragment);
+        if slugs.unique_new.contains(&slug) {
+            return Some(slug);
+        }
+    }
+    if let Some(new) = slugs.old_to_new.get(fragment) {
+        return Some(new.clone());
+    }
+    let folded = crate::manual::slug(fragment);
+    if folded != fragment
+        && let Some(new) = slugs.old_to_new.get(&folded)
+    {
+        return Some(new.clone());
+    }
+    None
+}
+
+fn link_target_external(target: &str) -> bool {
+    let path = target.split_once('#').map_or(target, |(path, _)| path);
+    path.starts_with("http://")
+        || path.starts_with("https://")
+        || path.starts_with("mailto:")
+        || path.contains("://")
+}
+
+/// `from_rel`'s link path, collapsed, or None when it climbs out of the tree.
+fn join_repo_path(from_rel: &str, path_part: &str) -> Option<String> {
+    if path_part.is_empty() {
+        return Some(from_rel.to_string());
+    }
+    let dir = from_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let joined = if dir.is_empty() {
+        path_part.to_string()
+    } else {
+        format!("{dir}/{path_part}")
+    };
+    let mut parts = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn rewrite_link_target(
+    from_rel: &str,
+    target: &str,
+    slugs: &HashMap<String, HeadingSlugs>,
+) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || link_target_external(trimmed) {
+        return None;
+    }
+    let (path_part, fragment) = trimmed.split_once('#')?;
+    let path_part = path_part.trim();
+    let fragment = fragment.trim();
+    let dest = join_repo_path(from_rel, path_part)?;
+    let map = slugs.get(&dest)?;
+    let new_fragment = reconciled_fragment(fragment, map)?;
+    Some(format!("{path_part}#{new_fragment}"))
+}
+
+/// Replace `](…)` targets. `map` returns the new target, or None to leave the link.
+fn map_markdown_link_targets(text: &str, mut map: impl FnMut(&str) -> Option<String>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b')' {
+                end += 1;
+            }
+            if end < bytes.len()
+                && let Some(new_target) = map(&text[start..end])
+            {
+                out.push_str(&text[copied..start]);
+                out.push_str(&new_target);
+                copied = end;
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Rewrite markdown fragments a scrub left pointing at a heading's old slug (ADR-15637).
+///
+/// A scrub can insert spaces into a fragment, or change a heading's words while a hyphenated
+/// fragment stays on the old slug. The slug book-check uses is derived from the rewritten
+/// heading and has no spaces. A fragment that already names one heading is left alone.
+fn reconcile_markdown_anchors(
+    written: &mut BTreeMap<String, (Vec<u8>, String)>,
+    originals: &HashMap<String, String>,
+    scrubbed_from: &mut HashMap<String, String>,
+) {
+    let mut slugs = HashMap::new();
+    for (rel, (data, mode)) in written.iter() {
+        if mode == "120000" || !rel.ends_with(".md") {
+            continue;
+        }
+        let Ok(current) = std::str::from_utf8(data) else {
+            continue;
+        };
+        let original = originals.get(rel).map(String::as_str).unwrap_or(current);
+        slugs.insert(rel.clone(), heading_slug_map(original, current));
+    }
+    let mut updates = Vec::new();
+    for (rel, (data, mode)) in written.iter() {
+        if mode == "120000" || !rel.ends_with(".md") {
+            continue;
+        }
+        let Ok(current) = std::str::from_utf8(data) else {
+            continue;
+        };
+        let rewritten = map_markdown_link_targets(current, |target| rewrite_link_target(rel, target, &slugs));
+        if rewritten != current {
+            updates.push((rel.clone(), rewritten.into_bytes()));
+        }
+    }
+    for (rel, data) in updates {
+        if let Some(entry) = written.get_mut(&rel) {
+            if !scrubbed_from.contains_key(&rel) {
+                scrubbed_from.insert(rel.clone(), blake3::hash(&entry.0).to_hex().to_string());
+            }
             entry.0 = data;
         }
     }
@@ -1330,6 +1720,9 @@ pub struct Checker {
 impl Checker {
     /// Compile a manifest's checks.
     pub fn new(manifest: &Manifest) -> Result<Self> {
+        if manifest.rule.iter().any(|r| r.id == "partner_name") {
+            crate::partner_names::require_list()?;
+        }
         let mut rules = Vec::new();
         for r in &manifest.rule {
             rules.push(CompiledRule {
@@ -1370,6 +1763,19 @@ impl Checker {
         let line_of = |offset: usize| text[..offset].bytes().filter(|&b| b == b'\n').count() + 1;
         for r in &self.rules {
             if (!r.paths.is_empty() && !any_match(&r.paths, path)) || any_match(&r.skip, path) {
+                continue;
+            }
+            if r.id == "partner_name" {
+                hits.extend(
+                    crate::partner_names::public_text_hits(path, text)
+                        .into_iter()
+                        .map(|(line, found)| Hit {
+                            path: path.to_owned(),
+                            line,
+                            rule: r.id.clone(),
+                            detail: found.text,
+                        }),
+                );
                 continue;
             }
             for m in r.re.find_iter(text) {
@@ -1747,6 +2153,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.out.is_none() && args.check.is_none() {
         bail!("pass --rev REV --out DIR to export, and/or --check DIR to scan an export");
     }
+    // The verdict of this command is used to publish, so a missing term list is a failure.
+    crate::partner_names::require_list()?;
+    // The snapshot commit's own text is published with it.
+    for text in [&args.message, &args.branch, &args.author].into_iter().flatten() {
+        if !crate::partner_names::public_name_hits(text).is_empty() {
+            bail!("snapshot_metadata_name: snapshot message, branch and author must use generic names");
+        }
+    }
     // The author is checked before anything is written, so a bad `--author` leaves no export.
     let author = if args.commit {
         if args.out.is_none() {
@@ -1850,6 +2264,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if let Some(dir) = &args.check {
         let mut hits = Checker::new(&manifest)?.check_dir(dir)?;
         hits.extend(crate::public_snapshot::credential_hits(dir)?);
+        hits.extend(
+            crate::partner_names::public_scan_dir(dir)?
+                .into_iter()
+                .map(|h| Hit {
+                    path: h.path,
+                    line: h.line,
+                    rule: "game-name".to_string(),
+                    detail: h.term,
+                }),
+        );
         hits.sort();
         let mut per_rule: BTreeMap<&str, usize> = BTreeMap::new();
         for h in &hits {
@@ -1877,6 +2301,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Synthetic pipeline fixtures do not require private publication data.
+    fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result<ExportSummary> {
+        super::export_checked(repo, rev, out, manifest)
+    }
 
     #[test]
     fn globs_match_like_gitignore_paths() {
@@ -1926,6 +2355,37 @@ code = true
             s.apply("x/b.rs", both).as_deref(),
             Some("// at 192.0.2.9 on the build host\nlet ip = \"192.0.2.9\"; // hostzed\n")
         );
+    }
+
+    /// A binary rule rewrites bytes in place, only in the files it names, and never changes a
+    /// file's length.
+    #[test]
+    fn binary_rules_rewrite_bytes_without_changing_length() {
+        let m = parse_manifest(
+            r#"
+[[scrub]]
+paths = ["**/*.bin"]
+pattern = 'HOST'
+replace = "GAME"
+binary = true
+"#,
+        )
+        .expect("test fixture");
+        let s = Scrubber::new(&m).expect("test fixture");
+        let data = b"HOST\x00\xff HOST".as_slice();
+        assert_eq!(
+            s.apply_binary("a/b.bin", data).expect("same length"),
+            Some(b"GAME\x00\xff GAME".to_vec())
+        );
+        assert_eq!(s.apply_binary("a/b.dat", data).expect("other file"), None);
+        assert_eq!(s.apply("a/b.bin", "HOST\n"), None);
+
+        let longer = parse_manifest(
+            "[[scrub]]\npaths = [\"**/*.bin\"]\npattern = 'HOST'\nreplace = \"LONGER\"\nbinary = true\n",
+        )
+        .expect("test fixture");
+        let s = Scrubber::new(&longer).expect("test fixture");
+        assert!(s.apply_binary("a/b.bin", data).is_err());
     }
 
     /// A data file a test reads by name (`docs/perf/budgets.ron` names the bench row
@@ -2347,13 +2807,118 @@ replace = "the build host"
         let _ = fs::remove_dir_all(&out);
     }
 
+    /// A scrub that rewrites a heading also rewrites every link to that heading, and the slug is
+    /// the slug of the rewritten heading (no spaces). An excluded decision log exports as a
+    /// heading-number stub (ADR-15637). The anchor check is the book's, not a second slugger.
+    #[test]
+    fn scrubbed_headings_keep_book_anchors_and_decisions_export_as_a_stub() {
+        let partner = ["B", "Z", "-28"].concat();
+        let low = partner.to_ascii_lowercase();
+        let terrain_old = format!("{low}-terrain-surface-and-classic-fog-adr-11442");
+        let network_old = format!("{low}-network-admission-sequences-adr-11098");
+        let terrain_new = "a-partner-game-terrain-surface-and-classic-fog-adr-11442";
+        let network_new = "a-partner-game-network-admission-sequences-adr-11098";
+        let look_old = "short-owner-look-no-flashing-display-needed";
+        let look_new = "short-maintainer-look-no-flashing-display-needed";
+        let links = format!(
+            "# Index\n\n\
+             [terrain](../COVERAGE.md#{terrain_old})\n\
+             [net](../agents/fuzzing.md#{network_old})\n\
+             [look](../agents/photosensitivity.md#{look_old})\n\
+             [ready](../COVERAGE.md#{terrain_new})\n"
+        );
+        let repo = fixture_repo(
+            "public-export-anchors",
+            &[
+                (
+                    "book/COVERAGE.md",
+                    &format!("# Coverage\n\n## {partner} terrain surface and classic fog (ADR-11442)\n"),
+                ),
+                (
+                    "book/agents/fuzzing.md",
+                    &format!("# Fuzzing\n\n## {partner} network admission sequences (ADR-11098)\n"),
+                ),
+                (
+                    "book/agents/photosensitivity.md",
+                    "# Photosensitivity\n\n## Short owner look (no flashing display needed)\n",
+                ),
+                ("book/manual/index.md", &links),
+                ("book/reference/index.md", &links),
+                (
+                    "docs/decisions.md",
+                    "# Architecture decision records\n\n\
+                     secret process note\n\n\
+                     ## ADR-004: kept out of the export\n\n\
+                     The body names a private project.\n\n\
+                     ## ADR-010: also kept out\n",
+                ),
+            ],
+        );
+        let manifest = format!(
+            r#"
+exclude = ["docs/decisions.md"]
+
+[[scrub]]
+code = true
+pattern = '(?i)\b{partner}\b'
+replace = "a partner game"
+
+[[scrub]]
+pattern = '\bowner (look)\b'
+replace = "maintainer $1"
+"#
+        );
+        let m = parse_manifest(&manifest).expect("test fixture");
+        let out = regia_test_utils::unique_temp_dir("public-export-anchors-out");
+        let _ = fs::remove_dir_all(&out);
+        export(&repo, "HEAD", &out, &m).expect("test fixture");
+        let manual = fs::read_to_string(out.join("book/manual/index.md")).expect("test fixture");
+        let reference = fs::read_to_string(out.join("book/reference/index.md")).expect("test fixture");
+        let coverage = fs::read_to_string(out.join("book/COVERAGE.md")).expect("test fixture");
+        let fuzzing = fs::read_to_string(out.join("book/agents/fuzzing.md")).expect("test fixture");
+        let photo = fs::read_to_string(out.join("book/agents/photosensitivity.md")).expect("test fixture");
+        assert!(coverage.contains("## a partner game terrain surface and classic fog (ADR-11442)\n"));
+        assert!(fuzzing.contains("## a partner game network admission sequences (ADR-11098)\n"));
+        assert!(photo.contains("## Short maintainer look (no flashing display needed)\n"));
+        for page in [&manual, &reference] {
+            assert!(!page.contains(&partner), "{page}");
+            assert!(!page.contains(&format!("#{low}-")), "{page}");
+            assert!(!page.contains("#a partner game-"), "{page}");
+            assert!(!page.contains(look_old), "{page}");
+            assert!(page.contains(&format!("../COVERAGE.md#{terrain_new}")), "{page}");
+            assert!(
+                page.contains(&format!("../agents/fuzzing.md#{network_new}")),
+                "{page}"
+            );
+            assert!(
+                page.contains(&format!("../agents/photosensitivity.md#{look_new}")),
+                "{page}"
+            );
+            assert_eq!(
+                page.matches(terrain_new).count(),
+                2,
+                "rewritten link and the already-correct one"
+            );
+        }
+        let anchors = crate::book::markdown_link_errors(&out.join("book")).expect("test fixture");
+        assert!(anchors.is_empty(), "{anchors:?}");
+        let decisions = fs::read_to_string(out.join("docs/decisions.md")).expect("test fixture");
+        assert!(decisions.contains("## ADR-004\n"), "{decisions}");
+        assert!(decisions.contains("## ADR-010\n"), "{decisions}");
+        assert!(!decisions.contains("secret process note"), "{decisions}");
+        assert!(!decisions.contains("private project"), "{decisions}");
+        assert!(!decisions.contains("kept out"), "{decisions}");
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&out);
+    }
+
     /// ADR-12053: a whole-word identifier rename (a `code` scrub) and a path rename together keep
     /// the exported crate compiling: the renamed module file, its `mod` line, the renamed
     /// integration test and the constant it names all agree. The private name is built at run
     /// time, so this file carries none of the terms the real manifest checks for.
     #[test]
     fn identifier_and_path_renames_keep_the_exported_crate_compiling() {
-        let (up, low) = (["BZ", "28"].concat(), ["bz", "28"].concat());
+        let (up, low) = (["B", "Z", "28"].concat(), ["b", "z", "28"].concat());
         let lib = format!(
             "//! Thin-link floor for {up}.\npub mod {low}_knobs;\n/// The floor.\npub const {up}_MIN_TARGET: u32 = 256;\n"
         );
@@ -2460,168 +3025,6 @@ replace = "partner"
         );
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&out);
-    }
-
-    /// ADR-12053: each private-name deny rule of the reviewed manifest fires on its private forms
-    /// and stays quiet on the technical words that share letters with them. The manifest is not
-    /// exported, so in the public tree this test has nothing to check. Every private form is built
-    /// at run time, so this file carries none of them.
-    #[test]
-    fn private_name_rules_fire_on_private_forms_and_spare_technical_words() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("public-export.toml");
-        let Ok(text) = fs::read_to_string(&path) else {
-            return;
-        };
-        let m = parse_manifest(&text).expect("the reviewed manifest parses");
-        let c = Checker::new(&m).expect("the reviewed manifest compiles");
-        let j = |parts: &[&str]| parts.concat();
-        let fires: Vec<(&str, String)> = vec![
-            ("partner_name", j(&["see ", "battle", "zone-projects/net"])),
-            ("partner_name", j(&["asked by ", "BZ", "-28 (R47)"])),
-            ("partner_name", j(&["const ", "BZ", "28_MIN_TARGET: u32 = 1;"])),
-            (
-                "partner_name",
-                j(&["fn review_book_records_", "bz", "28_features() {}"]),
-            ),
-            ("partner_name", j(&["mod ", "bz", "_input_audio_tests {}"])),
-            ("outside_model", j(&["(", "Gro", "k render6 audit, finding 5)"])),
-            ("outside_model", j(&["(rev-", "ki", "mi-25 finding 6)"])),
-            ("outside_model", j(&["the ", "Mu", "se review of fix-x"])),
-            ("outside_model", j(&["via ", "Deep", "Seek"])),
-            ("outside_model", j(&["a ", "Z", ".ai answer"])),
-            ("outside_model", j(&["model ", "GL", "M-5"])),
-            ("outside_model", j(&["run by ", "open", "code workers"])),
-            ("outside_model", j(&["written by an ", "outside ", "model"])),
-            ("device_serial", j(&["adb -s ", "4A261", "FDAP", "000HL"])),
-            (
-                "device_serial",
-                j(&["udid ", "0000", "8150-", "0001490E3A44C01C"]),
-            ),
-            ("owner_process", j(&["The ", "owner ", "decided to ship it."])),
-            ("owner_process", j(&["after the ", "owner ", "gate"])),
-            ("owner_process", j(&["(", "Owner ", "11-27: no)"])),
-            ("owner_process", j(&["on the ", "owner's ", "machine"])),
-            ("owner_process", j(&["(", "owner ", "decision 2026-11-15)"])),
-        ];
-        for (rule, line) in &fires {
-            let mut hits = Vec::new();
-            c.check_text("book/x.md", line, &mut hits);
-            assert!(
-                hits.iter().any(|h| h.rule == *rule),
-                "`{rule}` misses {line:?}: {hits:?}"
-            );
-        }
-        let spared = [
-            "The museum scene; amused players; Opus at 48 kHz; a SIMD lane and a road lane.",
-            "The owner entity predicts; the lobby owner launches; owner-only permissions.",
-            "Use Claude Code, Codex, opencode and other agents with the agent protocol.",
-            "let bz = v[2][2] - v[0][2]; for bz in 0..n {} // bc6h bz[3]",
-            "The owner accepts in the Agent Changes panel.",
-        ];
-        for line in spared {
-            let mut hits = Vec::new();
-            c.check_text("book/x.md", line, &mut hits);
-            let ours: Vec<&Hit> = hits
-                .iter()
-                .filter(|h| {
-                    ["partner_name", "outside_model", "device_serial", "owner_process"]
-                        .contains(&h.rule.as_str())
-                })
-                .collect();
-            assert!(ours.is_empty(), "{line:?} is technical: {ours:?}");
-        }
-    }
-
-    /// ADR-12053: the reviewed manifest's scrubs turn the private forms into neutral wording, and
-    /// the export check then finds nothing on the result.
-    #[test]
-    fn private_name_scrubs_leave_nothing_for_the_rules() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("public-export.toml");
-        let Ok(text) = fs::read_to_string(&path) else {
-            return;
-        };
-        let m = parse_manifest(&text).expect("the reviewed manifest parses");
-        let s = Scrubber::new(&m).expect("scrubs compile");
-        let c = Checker::new(&m).expect("rules compile");
-        let j = |parts: &[&str]| parts.concat();
-        let doc = [
-            j(&[
-                "when a renderer needs it (ADR-10908, ",
-                "BZ",
-                "-28 request R47).\n",
-            ]),
-            j(&[
-                "",
-                "BZ",
-                "-28's checklist: links of 64 kbit/s (",
-                "BZ",
-                "-28 runs `256 * 1024`).\n",
-            ]),
-            j(&["On DX12 under load (", "BZ", "-28, RTX 3080 Ti) it hung.\n"]),
-            j(&[
-                "Fixed (sprint-rev-",
-                "ki",
-                "mi-9 finding 4; ",
-                "Gro",
-                "k27 diff-core #3).\n",
-            ]),
-            j(&[
-                "(",
-                "Mu",
-                "se read-only review of fix-x, high finding 1; audit-gameplay-",
-                "mu",
-                "se L5)\n",
-            ]),
-            j(&[
-                "The module was first written by an ",
-                "outside ",
-                "model without a compiler.\n",
-            ]),
-            j(&[
-                "Phone ",
-                "4A261",
-                "FDAP",
-                "000HL. ",
-                "The ",
-                "owner ",
-                "decided; ",
-                "Owner ",
-                "11-27.\n",
-            ]),
-        ]
-        .concat();
-        let out = s
-            .apply("book/agents/x.md", &doc)
-            .expect("the scrubs change the page");
-        let mut hits = Vec::new();
-        c.check_text("book/agents/x.md", &out, &mut hits);
-        let ours: Vec<&Hit> = hits
-            .iter()
-            .filter(|h| {
-                ["partner_name", "outside_model", "device_serial", "owner_process"].contains(&h.rule.as_str())
-            })
-            .collect();
-        assert!(ours.is_empty(), "{ours:?}\n{out}");
-        assert!(out.contains("(ADR-10908, partner request R47)"), "{out}");
-        assert!(out.contains("(partner report, RTX 3080 Ti)"), "{out}");
-        assert!(
-            out.contains("Fixed (review finding 4; review diff-core #3)."),
-            "{out}"
-        );
-        assert!(out.contains("first written without a compiler"), "{out}");
-        let code = j(&[
-            "const ",
-            "BZ",
-            "28_MIN: u32 = 1;\nfn ",
-            "bz",
-            "28() {}\n// ",
-            "BZ",
-            "-28 asked\n",
-        ]);
-        assert_eq!(
-            s.apply("crates/x/tests/t.rs", &code).as_deref(),
-            Some("const PARTNER_MIN: u32 = 1;\nfn partner() {}\n// a partner game asked\n")
-        );
     }
 
     /// ADR-12109: the reviewed manifest's third pass rewrites the process forms of "lane", "owner",
@@ -3426,5 +3829,64 @@ replace = "/srv/build-"
         );
         assert!(hits[0].line >= 1, "{hits:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn explicit_whole_file_scrubs_preserve_order_and_scope() {
+        let manifest = parse_manifest(
+            r#"
+[[scrub]]
+code = true
+pattern = 'OLD'
+replace = 'temporary'
+[[scrub]]
+code = true
+whole_file = true
+paths = ['sample.rs']
+pattern = '(?s)#\[cfg\(test\)\]\nmod tests \{.*\}\n'
+replace = ''
+[[scrub]]
+code = true
+pattern = 'temporary'
+replace = 'ready'
+"#,
+        )
+        .expect("scoped multiline manifest");
+        let source = "// OLD\nfn OLD() {}\n#[cfg(test)]\nmod tests {\nfn private() {}\n}\n";
+        let scrubber = Scrubber::new(&manifest).expect("scrubber");
+        assert_eq!(
+            scrubber.apply_code("sample.rs", source),
+            Some(("// ready\nfn ready() {}\n".into(), true))
+        );
+        let other = scrubber.apply("other.rs", source).expect("ordinary rewrites");
+        assert!(other.contains("mod tests"));
+        for (code, paths) in [(false, "['sample.rs']"), (true, "[]")] {
+            let text = format!(
+                "[[scrub]]\nwhole_file = true\ncode = {code}\npaths = {paths}\npattern = 'a'\nreplace = ''\n"
+            );
+            let manifest = parse_manifest(&text).expect("manifest syntax");
+            assert!(
+                Scrubber::new(&manifest).is_err(),
+                "whole-file scope must be explicit"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_file_scrubs_keep_their_scope_for_code_data() {
+        let manifest = parse_manifest(
+            r#"
+data_as_code = ['data.ron']
+[[scrub]]
+whole_file = true
+code = true
+paths = ['sample.rs']
+pattern = '(?s)private\nblock'
+replace = ''
+"#,
+        )
+        .expect("scoped multiline manifest");
+        let scrubber = Scrubber::new(&manifest).expect("scrubber");
+        assert!(scrubber.apply("data.ron", "private\nblock").is_none());
+        assert_eq!(scrubber.apply("sample.rs", "private\nblock"), Some(String::new()));
     }
 }

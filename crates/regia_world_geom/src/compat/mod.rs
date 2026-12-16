@@ -23,8 +23,5 @@ pub mod state;
 pub mod surface;
 pub mod wall_push;
 
-#[cfg(any(test, feature = "fixtures"))]
-pub mod fixtures;
-
 #[cfg(test)]
 mod tunnels_tests;

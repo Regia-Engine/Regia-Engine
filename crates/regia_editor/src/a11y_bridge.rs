@@ -53,6 +53,30 @@ pub fn region(ui: &egui::Ui, role: Role, name: &str) {
     });
 }
 
+/// Like [`region`], building the spoken name only while AccessKit collects nodes this frame.
+pub(crate) fn region_lazy(ui: &egui::Ui, role: Role, name: impl FnOnce() -> String) {
+    let collecting = ui
+        .ctx()
+        .accesskit_node_builder(ui.unique_id(), |node| node.set_role(role))
+        .is_some();
+    if !collecting {
+        return;
+    }
+    let name = name();
+    let rect = ui.max_rect();
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_label(name.as_str());
+        if rect.is_finite() {
+            node.set_bounds(egui::accesskit::Rect {
+                x0: f64::from(rect.min.x),
+                y0: f64::from(rect.min.y),
+                x1: f64::from(rect.max.x),
+                y1: f64::from(rect.max.y),
+            });
+        }
+    });
+}
+
 /// Sets the spoken name of `response`'s widget, keeping its role and actions (egui filled them
 /// when it drew the widget): for a field with only hint text, or a combo box that shows only its
 /// value. Unlike `on_hover_text`, this is what a reader speaks: the AccessKit label, or the value
@@ -66,6 +90,16 @@ pub fn name_node(response: &egui::Response, name: &str) {
             node.set_label(name);
         }
     });
+}
+
+/// Like [`name_node`], building the spoken name only while AccessKit collects nodes this frame.
+pub(crate) fn name_node_lazy(response: &egui::Response, name: impl FnOnce() -> String) {
+    let collecting = response.ctx.accesskit_node_builder(response.id, |_| {}).is_some();
+    if !collecting {
+        return;
+    }
+    let name = name();
+    name_node(response, &name);
 }
 
 /// Names a dock tab for a reader (KI-ED-108, `docs/evidence/editor-a11y-os-trees-2026-11.md` O-1).

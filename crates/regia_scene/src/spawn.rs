@@ -134,17 +134,18 @@ impl std::fmt::Debug for ResourceHook {
 /// The resource types a world can (de)serialize in scene files, by type path.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct SceneResourceHooks {
-    hooks: BTreeMap<String, ResourceHook>,
+    hooks: BTreeMap<&'static str, ResourceHook>,
 }
 
 impl SceneResourceHooks {
-    /// Hooks for the engine's own resources (`LevelSettings`).
+    /// Hooks for the engine's own resources (`LevelSettings`, `LevelEffectInputs`).
     pub fn with_engine_hooks() -> Self {
         let mut hooks = Self::default();
         hooks.register::<crate::level::LevelSettings>();
         hooks.register::<crate::layers::LevelLayers>();
         hooks.register::<crate::streaming::LevelStreaming>();
         hooks.register::<crate::level_folders::LevelFolders>();
+        hooks.register::<crate::effect_inputs::LevelEffectInputs>();
         hooks
     }
 
@@ -154,7 +155,7 @@ impl SceneResourceHooks {
         S: Resource + Reflect + TypePath + Clone + Send + Sync + 'static,
     {
         self.hooks.insert(
-            S::type_path().to_owned(),
+            S::type_path(),
             ResourceHook {
                 apply: |world, value| {
                     let Some(concrete) = value.try_downcast_ref::<S>() else {

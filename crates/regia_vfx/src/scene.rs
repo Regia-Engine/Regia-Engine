@@ -963,6 +963,38 @@ impl VfxScene {
         }
     }
 
+    /// Immediately removes instance `id` from the scene (dropping pending jobs and freeing its
+    /// slot). Returns `false` when not live.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(slot) = self
+            .instances
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|i| i.id() == id))
+        else {
+            return false;
+        };
+        if let Some(mut instance) = self.instances[slot].take() {
+            instance.stop();
+        }
+        self.free.push(slot);
+        if let Some((base, count)) = self.gpu_slots.remove(&id) {
+            self.retired_runs.push((base, count, 0.0));
+        }
+        true
+    }
+
+    /// Advances a single externally driven instance `id` by fixed step `dt`. Returns `None` when
+    /// `id` is not live; otherwise returns the number of spawn jobs scheduled on this step.
+    pub fn step_instance(&mut self, id: u64, dt: f32, lod: &LodInput, headroom: u32) -> Option<u32> {
+        let slot = self
+            .instances
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|i| i.id() == id))?;
+        let instance = self.instances[slot].as_mut()?;
+        let def = self.library.def(instance.def_index());
+        Some(instance.schedule(def, dt, lod, headroom))
+    }
+
     /// Iterates live instances mutably (per-frame transforms).
     pub fn instances_mut(&mut self) -> impl Iterator<Item = &mut VfxInstance> {
         self.instances.iter_mut().flatten()
@@ -1058,6 +1090,9 @@ impl VfxScene {
         let mut advanced = false;
         self.age_retired_runs(dt);
         for instance in self.instances.iter_mut().flatten() {
+            if instance.is_externally_driven() {
+                continue;
+            }
             let def = self.library.def(instance.def_index());
             advanced |= instance.advance(def, dt);
         }
@@ -1079,6 +1114,9 @@ impl VfxScene {
             let Some(instance) = instance.as_mut() else {
                 continue;
             };
+            if instance.is_externally_driven() {
+                continue;
+            }
             let def = self.library.def(instance.def_index());
             let (spawned, smoke) = if advanced {
                 instance.spawn_counted(def, dt, lod, headroom, smoke_headroom)
@@ -1148,6 +1186,9 @@ impl VfxScene {
         let mut advanced = false;
         self.age_retired_runs(dt);
         for instance in self.instances.iter_mut().flatten() {
+            if instance.is_externally_driven() {
+                continue;
+            }
             let def = self.library.def(instance.def_index());
             advanced |= instance.advance(def, dt);
         }
@@ -1177,6 +1218,9 @@ impl VfxScene {
             let Some(instance) = self.instances.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
             };
+            if instance.is_externally_driven() {
+                continue;
+            }
             let def = self.library.def(instance.def_index());
             let (spawned, smoke) = if advanced {
                 let allowed = headroom.min(frame_left);
@@ -1726,6 +1770,8 @@ mod tests {
                 bounds: None,
                 budget,
                 lod: None,
+                parameters: Vec::new(),
+                param_bindings: Vec::new(),
             },
             emitters: vec![EmitterDef {
                 name: "e".into(),

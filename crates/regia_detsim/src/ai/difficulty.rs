@@ -1,20 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/difficulty.rs, commit c9513623f, tag regia-absorb-4;
-// ir-sim/src/pilots.rs lines 87-117; ir-sim/src/ai/mod.rs lines 1396-1408), ADR-8012.
-// Mark: adapt (difficulty.rs lines 1-45, 61-185 and 196-501, plan row S-11, ADR-8462). The profile, its masks and
-// its Easy/Medium/Hard numbers are DO27's apart from rustfmt, doc comments and these named changes:
-// - `PerceptionParams` (lines 46-60) is S-10's `regia_detsim::ai::PerceptionParams` (ADR-8395), imported here;
-// - the commander pacing (`CommandPace`: build cadence, resource reserve, refits, retreat band, wave size) is
-//   DO27's real-time-strategy commander, game code: it is not copied, and the `command` field is not on this
-//   profile; DO27's tests of it (`each_level_changes_the_command_knobs`, the pacing half of
-//   `normal_equals_todays_behavior`) stay in DO27;
-// - `AiLevel` (DO27's pilots module, lines 87-117) moves here with `as_str` and `parse`;
-// - `DifficultyProfile::allows` and `DifficultyProfile::score_options` name the repertoire and coordination
-//   filter and the bias DO27's AI pipeline applies inline (mod.rs lines 1396-1408);
-// - `combat_stats_are_identical_across_difficulties` read DO27's hull and weapon tables (game content); the port
-//   checks the same invariant on the profile itself (`the_profile_carries_no_stat_field`);
-// - `mask_bits_are_stable_and_distinct` uses a `BTreeSet` (lockstep crates do not iterate hash containers);
-// - DO27's game names (hull, unit, mode and design-document names) are dropped from the comments.
 
 //! Difficulty profiles: one source of truth for the Easy/Medium/Hard decision-quality parameters.
 //!
@@ -313,7 +297,7 @@ impl DifficultyProfile {
         );
     }
 
-    /// The repertoire as a mask over the DO27 preset's [`OptionIdx`] (the same bits as [`RepertoireMask`]).
+    /// The repertoire as a mask over the partner preset's [`OptionIdx`] (the same bits as [`RepertoireMask`]).
     pub fn option_mask(&self) -> OptionMask {
         OptionMask::from(self.repertoire)
     }
@@ -323,8 +307,8 @@ impl DifficultyProfile {
         OptionId::from_idx(idx).is_some_and(|id| self.allows(id))
     }
 
-    /// [`Self::score_options`] over the DO27 preset by index: `catalogue` is
-    /// [`UtilityCatalogue::do27_preset`] for this profile's thresholds and `inputs` is [`Inputs::values`]; the
+    /// [`Self::score_options`] over the partner preset by index: `catalogue` is
+    /// [`UtilityCatalogue::partner_preset`] for this profile's thresholds and `inputs` is [`Inputs::values`]; the
     /// scores equal [`Self::score_options`]'s bit for bit, keyed by [`OptionId::idx`]. An index past the
     /// preset's twelve is never allowed.
     pub fn score_options_idx(
@@ -375,7 +359,7 @@ mod tests {
         }
     }
 
-    /// No hull, ammo, resource or damage number changes between levels: the profile carries no such field (DO27
+    /// No hull, ammo, resource or damage number changes between levels: the profile carries no such field (a partner game
     /// checked its stat tables take no level; here the profile's own serialized fields are checked).
     #[test]
     fn the_profile_carries_no_stat_field() {
@@ -412,7 +396,7 @@ mod tests {
         }
     }
 
-    /// Medium is "normal": its reaction delay and aim error keep DO27's Medium values, and its perception is the
+    /// Medium is "normal": its reaction delay and aim error keep a partner game's Medium values, and its perception is the
     /// sighting board's default.
     #[test]
     fn normal_equals_todays_behavior() {

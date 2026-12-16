@@ -1089,3 +1089,95 @@ fn new_cloth_and_soft_body_assets_load_in_the_runtime_and_open() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_blend_slider_drag_is_one_undo_entry() {
+    let (mut world, file, _, entity) = fixture(None);
+    open_file(&mut world, REL).expect("open");
+    world
+        .get_resource_or_insert_with(crate::selection::Selection::default)
+        .select_only(&[entity]);
+
+    let ctx = egui::Context::default();
+    let run_frame = |ctx: &egui::Context, world: &mut World, events: Vec<egui::Event>| -> egui::Rect {
+        let mut blend_label = egui::Rect::NOTHING;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            cloth_panel(ui, world);
+        });
+        output.textures_delta.clear();
+        for clipped in &output.shapes {
+            fn find_blend(shape: &egui::Shape, out: &mut egui::Rect) {
+                match shape {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find_blend(s, out)),
+                    egui::Shape::Text(t) if t.galley.text() == "blend" => {
+                        *out = t.visual_bounding_rect();
+                    }
+                    _ => {}
+                }
+            }
+            find_blend(&clipped.shape, &mut blend_label);
+        }
+        blend_label
+    };
+
+    let mut label_rect = egui::Rect::NOTHING;
+    for _ in 0..3 {
+        label_rect = run_frame(&ctx, &mut world, Vec::new());
+    }
+    assert!(label_rect.width() > 5.0, "blend label laid out: {label_rect:?}");
+
+    let before = world.get::<ClothSimSource>(entity).expect("cloth").blend;
+    let drag_once = |ctx: &egui::Context, world: &mut World, start_x: f32| {
+        let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(start_x, label_rect.center().y);
+        run_frame(ctx, world, vec![egui::Event::PointerMoved(start)]);
+        run_frame(ctx, world, vec![btn(start, true)]);
+        let mut at = start;
+        for _ in 0..5 {
+            at.x += 10.0;
+            run_frame(ctx, world, vec![egui::Event::PointerMoved(at)]);
+        }
+        run_frame(ctx, world, vec![btn(at, false)]);
+        run_frame(ctx, world, Vec::new());
+    };
+
+    drag_once(&ctx, &mut world, label_rect.right() + 20.0);
+    let after_first = world.get::<ClothSimSource>(entity).expect("cloth").blend;
+    assert_ne!(after_first, before, "the drag moved the blend slider");
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        1,
+        "one blend slider drag must be one undo entry"
+    );
+
+    drag_once(&ctx, &mut world, label_rect.right() + 30.0);
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        2,
+        "a second drag after release must be a second undo entry"
+    );
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(
+        world.get::<ClothSimSource>(entity).expect("cloth").blend,
+        after_first
+    );
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(world.get::<ClothSimSource>(entity).expect("cloth").blend, before);
+
+    if let Some(root) = file.parent().and_then(|p| p.parent()) {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

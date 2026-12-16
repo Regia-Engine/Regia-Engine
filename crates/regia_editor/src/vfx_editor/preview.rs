@@ -3,11 +3,11 @@
 //! (`regia_vfx::offscreen::VfxHarness`: sky, lit ground, the full GPU simulate and draw) at a fixed
 //! step, read back as RGBA8 for an egui texture or a PNG.
 //!
-//! A session is one harness, one scene and one spawned instance. Time only moves forward inside a
-//! session: a later time steps on, an earlier time (a scrub back, a restart), a new seed, a new size
-//! or an edit to the effect starts a fresh session, so a given `(effect, seed, time)` always shows the
-//! frame the same number of fixed steps produced. Nothing in the renderer's frame code is used or
-//! changed.
+//! A session is one harness, one scene and one spawned instance. A later time steps on. An earlier
+//! time, or a change that does not alter the pipelines (a driven input value), keeps the harness and
+//! restarts the instance from step zero. A new seed, a new size, or a structural edit starts a fresh
+//! harness, so a given `(effect, seed, time)` still shows the frame that many fixed steps produced.
+//! Nothing in the renderer's frame code is used or changed.
 
 use regia_core::math::Vec3;
 use regia_render::RenderDevice;
@@ -80,6 +80,10 @@ pub struct PreviewSession {
     last: Option<PreviewFrame>,
     /// The previewed instance's id (its GPU emitter records, [`Self::gpu_bounds`]).
     instance: u64,
+    /// Structural identity of the effect. A driven number, color or curve does not change it.
+    pipeline_key: u64,
+    /// Full effect identity, including driven values. A mismatch restarts the instance.
+    stamp: u64,
 }
 
 impl std::fmt::Debug for PreviewSession {
@@ -193,7 +197,37 @@ impl PreviewSession {
             steps: 0,
             last: None,
             instance,
+            pipeline_key: pipeline_key(def),
+            stamp: effect_stamp(def),
         })
+    }
+
+    /// Whether this session's harness can show `def` at this seed and size.
+    /// A driven value keeps the harness; a structural change does not.
+    fn same_harness(&self, key: u64, seed: u64, width: u32, height: u32) -> bool {
+        self.pipeline_key == key && self.seed == seed && self.width == width && self.height == height
+    }
+
+    /// Replaces the loaded effect and restarts the instance on the same harness.
+    ///
+    /// # Errors
+    ///
+    /// [`PreviewError::Gpu`] when the effect does not load or cannot spawn.
+    fn retarget(&mut self, def: &VfxSystemDef, stamp: u64) -> Result<(), PreviewError> {
+        let _span = tracing::info_span!("vfx_editor.preview_retarget").entered();
+        self.scene
+            .library_mut()
+            .upsert(def.clone())
+            .map_err(|e| PreviewError::Gpu(format!("the effect does not load: {e}")))?;
+        let _removed = self.scene.remove(self.instance);
+        let Some(instance) = self.scene.spawn(&def.name, ORIGIN, FORWARD, self.seed) else {
+            return Err(PreviewError::Gpu(format!("cannot spawn `{}`", def.name)));
+        };
+        self.instance = instance;
+        self.steps = 0;
+        self.last = None;
+        self.stamp = stamp;
+        Ok(())
     }
 
     /// The GPU particle bounds of the previewed effect, one per emitter (`None`: nothing alive),
@@ -387,18 +421,100 @@ pub(super) fn render_with_meshes<'a>(
         height,
     } = *request;
     let steps = check_request(width, height, time)?;
-    let reusable = session
+    let key = pipeline_key(def);
+    let stamp = effect_stamp(def);
+    let target = steps.max(1);
+    let keep = session
         .as_ref()
-        .is_some_and(|s| s.reaches(revision, seed, width, height, steps.max(1)));
-    if !reusable {
-        *session = Some(PreviewSession::start_with_meshes(
-            device, def, revision, seed, width, height, meshes,
-        )?);
+        .is_some_and(|s| s.same_harness(key, seed, width, height));
+    if keep {
+        let running = session
+            .as_mut()
+            .ok_or_else(|| PreviewError::Gpu("no preview session".into()))?;
+        if running.stamp != stamp || running.steps > target {
+            running.retarget(def, stamp)?;
+        }
+        running.revision = revision;
+        return running.advance_to(device, steps);
     }
+    *session = Some(PreviewSession::start_with_meshes(
+        device, def, revision, seed, width, height, meshes,
+    )?);
     match session.as_mut() {
         Some(s) => s.advance_to(device, steps),
         None => Err(PreviewError::Gpu("no preview session".into())),
     }
+}
+
+/// Structural identity of `def`. Driven numbers, colors and curves are left out, so a value
+/// change does not allocate a new pipeline or bind-group layout.
+#[must_use]
+pub(crate) fn pipeline_key(def: &VfxSystemDef) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    def.emitters.len().hash(&mut hasher);
+    def.system.budget.hash(&mut hasher);
+    def.system.bounds.is_some().hash(&mut hasher);
+    for emitter in &def.emitters {
+        emitter.name.hash(&mut hasher);
+        std::mem::discriminant(&emitter.init.shape).hash(&mut hasher);
+        std::mem::discriminant(&emitter.render.mode).hash(&mut hasher);
+        std::mem::discriminant(&emitter.render.blend).hash(&mut hasher);
+        std::mem::discriminant(&emitter.render.sprite).hash(&mut hasher);
+        emitter.render.mesh.hash(&mut hasher);
+        emitter.render.flipbook.is_some().hash(&mut hasher);
+        emitter.render.light.is_some().hash(&mut hasher);
+        emitter.render.lit.hash(&mut hasher);
+        (emitter.render.heat_haze > 0.0).hash(&mut hasher);
+        std::mem::discriminant(&emitter.render.ribbon.link).hash(&mut hasher);
+        emitter.render.ribbon.max_points.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Full identity of `def`, including driven values. Used to tell a value change from a
+/// structural one. The bytes are hashed as they are written, so a steady frame does not keep
+/// a copy of the document. A serialize failure falls back to the debug text, which still
+/// changes when the value does.
+#[must_use]
+pub(crate) fn effect_stamp(def: &VfxSystemDef) -> u64 {
+    let _span = tracing::info_span!("vfx_editor.effect_stamp").entered();
+    let mut writer = FnvWriter(0xcbf2_9ce4_8422_2325);
+    // `to_writer_pretty` writes `fmt::Write`. `to_ron` appends one newline after that text.
+    if ron::ser::to_writer_pretty(&mut writer, def, regia_core::ron_pretty()).is_ok() {
+        writer.fold_bytes(b"\n");
+        writer.0
+    } else {
+        fnv64(format!("{def:?}").as_bytes())
+    }
+}
+
+/// Folds RON text into an FNV-1a hash without storing it.
+struct FnvWriter(u64);
+
+impl FnvWriter {
+    fn fold_bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+impl std::fmt::Write for FnvWriter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.fold_bytes(text.as_bytes());
+        Ok(())
+    }
+}
+
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Encodes RGBA8 pixels as a PNG.

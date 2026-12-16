@@ -2,7 +2,7 @@
 
 Run any Regia Engine app **offscreen** (no window, no compositor) with a fixed timestep, step exact
 frames through the agent protocol, then screenshot. Two lavapipe runs of the same script produce
-**byte-identical** PNGs — the path DO27 and CI use for goldens.
+**byte-identical** PNGs — the path a partner game and CI use for goldens.
 
 ## Setup
 

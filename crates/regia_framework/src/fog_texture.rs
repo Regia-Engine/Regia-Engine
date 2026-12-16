@@ -355,7 +355,7 @@ pub struct FogDebugView {
 
 /// Syncs the fog texture of a [`FogViewSim<S>`] that has a grid ([`FogViewSim::with_grid`]) every
 /// frame, publishes [`FogTextureStats`] and fills [`FogDebugView`] when asked. In client builds it
-/// also feeds `regia_render`'s fog overlay (when a [`regia_render::FogOverlayHandle`] resource
+/// also feeds `regia_render`'s fog overlay (when a `regia_render::FogOverlayHandle` resource
 /// exists) and every `regia_ui` minimap with a `RadarFog` layer.
 pub struct FogPresentationPlugin<S>(PhantomData<fn() -> S>);
 

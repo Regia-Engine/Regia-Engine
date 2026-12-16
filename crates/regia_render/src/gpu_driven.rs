@@ -1156,6 +1156,18 @@ impl GpuCuller {
         self.extras = extras;
     }
 
+    /// Moves the color pipeline variants `warmed` built and this culler lacks (a color format
+    /// or sample count a warm copy renderer drew into first, `FrameRenderer::adopt_warm_pipelines`).
+    /// The caller checks that both were built over equal forward layouts; this culler's own
+    /// layouts then have the same descriptors, which wgpu deduplicates. Returns whether any moved.
+    pub(crate) fn adopt_color_pipelines(&mut self, warmed: &mut Self) -> bool {
+        let before = self.color_pipes.len();
+        for (key, pipe) in warmed.color_pipes.drain() {
+            self.color_pipes.entry(key).or_insert(pipe);
+        }
+        self.color_pipes.len() > before
+    }
+
     /// Colour pipelines built so far, by their per-frame forward blocks (ADR-10767).
     pub(crate) fn color_pipelines_by_extras(&self) -> Vec<(crate::ForwardExtras, usize)> {
         crate::forward_variants::count_by_extras(self.color_pipes.keys().map(|key| key.extras))
@@ -1260,7 +1272,22 @@ impl GpuCuller {
         let mut missing: Vec<PipeKey> = Vec::new();
         for &variant in variants {
             let key = key_of(variant);
-            if !self.color_pipes.contains_key(&key) && !missing.contains(&key) {
+            if self.color_pipes.contains_key(&key) {
+                continue;
+            }
+            // `GPU_DRIVEN` compiles only `fs_main`, which never reads `FORWARD_NO_PANE_TRACE`
+            // (ADR-10861): reuse the twin differing only in `PANE_TRACE` when already cached.
+            let pane_twin = PipeKey {
+                extras: crate::ForwardExtras::from_bits(
+                    key.extras.bits() ^ crate::ForwardExtras::PANE_TRACE.bits(),
+                ),
+                ..key
+            };
+            if let Some(pipe) = self.color_pipes.get(&pane_twin).cloned() {
+                self.color_pipes.insert(key, pipe);
+                continue;
+            }
+            if !missing.contains(&key) {
                 missing.push(key);
             }
         }
@@ -1302,6 +1329,14 @@ impl GpuCuller {
             restir_di,
             extras,
         } = key;
+        let _manifest = crate::pipeline_manifest::scope(
+            crate::pipeline_manifest::kinds::GPU_DRIVEN_COLOR,
+            || {
+                format!(
+                    "format={format:?};encode={encode};double_sided={double_sided};samples={samples};alpha_test={alpha_test};instanced={instanced};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?}"
+                )
+            },
+        );
         let mut defs = HashMap::new();
         if sun_rt {
             crate::hwrt::SunShadowVariant::RayQuery.add_forward_defs(&mut defs);
@@ -1654,6 +1689,15 @@ impl GpuCuller {
         if let Some(pipe) = self.depth_pipes.get(&key) {
             return Ok(pipe.clone());
         }
+        let _manifest =
+            crate::pipeline_manifest::scope(crate::pipeline_manifest::kinds::GPU_DRIVEN_DEPTH, || {
+                let DepthPipeKey {
+                    double_sided,
+                    samples,
+                    alpha_test,
+                } = key;
+                format!("double_sided={double_sided};samples={samples};alpha_test={alpha_test}")
+            });
         let mut defs = HashMap::new();
         defs.insert("GPU_DRIVEN".into(), naga_oil::compose::ShaderDefValue::Bool(true));
         if alpha_test {

@@ -1813,6 +1813,7 @@ mod tests {
             time: 0.5,
             name: "Footstep".into(),
             payload: None,
+            duration: None,
         });
         let baked = rt.retarget_clip(&clip);
         assert_eq!(baked.root_motion.as_ref().map(|r| r.joint), Some(1));

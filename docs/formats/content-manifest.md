@@ -3,17 +3,18 @@
 Spec: `docs/specs/40-content-chunks-dlc-asset-packs.md` § 2.3, § 4. Decision record: ADR-1667.
 Guide: `book/agents/content-chunks.md`.
 
-## `content-manifest.ron` (format `content-manifest`, v1)
+## `content-manifest.ron` (format `content-manifest`, v2)
 
 Written by `regia cook` / `regia package` next to the paks (`build/paks/<platform>/`), staged into the
 package's `content/` and, when a build has non-install chunks, into `dist/<platform>/chunks/`.
 
 ```ron
 ContentManifest(
-    format_version: 1,
+    format_version: 2,
     build_id: "1.2.0-7-3fa94c0d1e2b",    // <[project] version>-<build_number>-<12 hex of the cook's asset manifest hash>
     platform: "linux",
     compatible_with: [],                 // other base build ids this build accepts for DLC
+    sequence: 0,                         // v1 files omit this and read as 0 (ADR-14077)
     chunks: [
         (name: "base", file: "base.fpak", size: 412345678, hash: "<blake3 hex>", delivery: Install,
          requires: [], overrides: false, mount_order: 0, assets: 9120),
@@ -26,7 +27,14 @@ ContentManifest(
 - `build_id`, each `compatible_with` entry and a `base@<build_id>` in `requires`: one path segment of the
   chunk URL, so at most 128 bytes with no `/`, `\`, space, ASCII control character or `..`; a manifest
   that breaks this is refused (`Format`, audit v0.2.12). The cook maps other characters of
-  `[project] version` to `_`. No shape change: valid v1 manifests still load.
+  `[project] version` to `_`. v2 adds `sequence`. A v1 file still loads (`sequence` defaults to 0).
+  `regia upgrade-project` rewrites v1 to v2. A verified manifest with a lower `sequence` than the one
+  already running is `content_manifest_rollback`. The install directory may also hold three cache
+  files, which are not a format version: `content-manifest.adopted.ron` (the signed bytes),
+  `content-manifest.adopted.ron.sig`, and `content-manifest.adopted.packaged-hash` (BLAKE3 hex of
+  the packaged file at adopt time). The next open uses them only when the signature verifies, the
+  platform matches, the packaged manifest accepts the build, and the sequence is strictly greater
+  or the packaged bytes are unchanged.
 - `name`: lowercase letters, digits, `_` and `-`, starting with a letter, at most 40 characters, one
   chunk per name.
 - DLC entries: `<chunk>.chunk.ron` (one `ChunkEntry`) and `<chunk>.chunk-map.bin` (chunk-map v1, that

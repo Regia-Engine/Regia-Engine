@@ -793,7 +793,7 @@ impl Mesh {
                 let s = if is_cliff { cliff_scale } else { edge_scale };
                 limit *= mul_vv(s, direction).length();
             }
-            if lean > limit {
+            if lean.is_nan() || limit.is_nan() || lean > limit {
                 return false;
             }
         }

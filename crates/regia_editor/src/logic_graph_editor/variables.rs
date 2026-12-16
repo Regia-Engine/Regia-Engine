@@ -202,6 +202,13 @@ fn check_name(name: &str) -> Result<(), VarError> {
     }
 }
 
+/// Whether action parameter `param` of `task` is a literal key name: the key `logic::SetBlackboard`
+/// writes, or the entity key `scene.resolve_entity` fills (ADR-14363).
+pub(crate) fn names_key(task: &str, param: &str) -> bool {
+    (task == "logic::SetBlackboard" && param == "key")
+        || (task == regia_ai::logic::RESOLVE_ENTITY_TASK && param == "into")
+}
+
 /// Every key the graph reads or writes, with the node it is in.
 fn each_key(doc: &LogicGraphDoc, mut f: impl FnMut(&str)) {
     fn cond_keys(c: &Condition, f: &mut dyn FnMut(&str)) {
@@ -225,9 +232,7 @@ fn each_key(doc: &LogicGraphDoc, mut f: impl FnMut(&str)) {
                 for (param, binding) in set {
                     match binding {
                         Binding::BbRef(k) => f(k),
-                        Binding::Literal(Literal::String(k))
-                            if task == "logic::SetBlackboard" && param == "key" =>
-                        {
+                        Binding::Literal(Literal::String(k)) if names_key(task, param) => {
                             f(k);
                         }
                         Binding::Literal(_) => {}
@@ -454,9 +459,7 @@ fn reference_ops(doc: &LogicGraphDoc, scope: VarScope, from: &str, to: &str) -> 
                 for (param, binding) in set {
                     let next = match binding {
                         Binding::BbRef(k) => r(k).map(Binding::BbRef),
-                        Binding::Literal(Literal::String(k))
-                            if task == "logic::SetBlackboard" && param == "key" =>
-                        {
+                        Binding::Literal(Literal::String(k)) if names_key(task, param) => {
                             r(k).map(|k| Binding::Literal(Literal::String(k)))
                         }
                         Binding::Literal(_) => None,
@@ -509,9 +512,7 @@ fn exact_key_ops(doc: &LogicGraphDoc, from: &str, to: &str) -> Vec<LogicOp> {
                 for (param, binding) in set {
                     let next = match binding {
                         Binding::BbRef(k) => r(k).map(Binding::BbRef),
-                        Binding::Literal(Literal::String(k))
-                            if task == "logic::SetBlackboard" && param == "key" =>
-                        {
+                        Binding::Literal(Literal::String(k)) if names_key(task, param) => {
                             r(k).map(|k| Binding::Literal(Literal::String(k)))
                         }
                         Binding::Literal(_) => None,

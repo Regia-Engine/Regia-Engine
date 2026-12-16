@@ -555,6 +555,13 @@ fn swap_in(world: &mut World, level: Level) -> Result<(), String> {
         .get_resource_or_insert_with::<LevelLibrary>(LevelLibrary::new)
         .insert(level);
     level_io::preload_level_prefabs(world, &[id]);
+    // The session's empty Outliner folders belong to the level being replaced: the new level
+    // starts with only the folders its own file saved. They come back when the new level fails
+    // to open and the replaced level is spawned back.
+    let folders = (
+        world.remove_resource::<crate::outliner_folders::OutlinerFolders>(),
+        world.remove_resource::<regia_scene::level_folders::LevelFolders>(),
+    );
     let opened = open_level(world, id, LoadMode::Replace);
     {
         let mut library = world.get_resource_or_insert_with::<LevelLibrary>(LevelLibrary::new);
@@ -569,8 +576,16 @@ fn swap_in(world: &mut World, level: Level) -> Result<(), String> {
         }
     }
     let Err(err) = opened else {
+        crate::outliner_folders::absorb_saved_folders(world);
         return Ok(());
     };
+    let (session, saved) = folders;
+    if let Some(session) = session {
+        world.insert_resource(session);
+    }
+    if let Some(saved) = saved {
+        world.insert_resource(saved);
+    }
     if previous.is_some() {
         // The validation above passed, so the open got as far as the unload: the open level was
         // spawned back, with new entity ids.
@@ -617,6 +632,7 @@ fn part_command(world: &mut World, part: &Part) -> Result<SpawnEntities, String>
         registry.register::<Primitive>();
         registry.register::<Collider>();
         registry.register::<regia_render::PointLight>();
+        registry.register::<regia_render::LightLayers>();
         registry.register::<regia_render::DirectionalLight>();
         registry.register::<regia_framework::player::PlayerStart>();
     }
@@ -633,7 +649,11 @@ fn part_command(world: &mut World, part: &Part) -> Result<SpawnEntities, String>
     };
     command = match part.kind {
         "directional_light" => add(command, &regia_render::DirectionalLight::default())?,
-        "point_light" => add(command, &regia_render::PointLight::default())?,
+        "point_light" => {
+            // Same default mask as Create: every layer, so the Inspector shows the grid.
+            let command = add(command, &regia_render::PointLight::default())?;
+            add(command, &regia_render::LightLayers::default())?
+        }
         "player_start" => add(command, &regia_framework::player::PlayerStart)?,
         "plane" => add(
             command,
@@ -956,5 +976,25 @@ mod tests {
         assert_eq!(world.resource::<level_io::OpenLevel>().id, level);
         assert_eq!(names(world), before, "no Sun, no half-built level");
         assert!(world.resource::<LevelLibrary>().contains(level));
+    }
+
+    /// A template point light carries `LightLayers` (every layer) on the same spawn record as the
+    /// light. A template sun does not: extraction records a mask for point lights only.
+    #[test]
+    fn a_template_point_light_carries_light_layers_and_a_sun_does_not() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(regia_scene::ScenePlugin);
+        let world = app.world_mut();
+        let point = part_command(world, &Part::new("Lamp", "point_light", Vec3::ZERO)).expect("point");
+        let keys: Vec<&String> = point.file.entities[0].components.keys().collect();
+        assert!(keys.iter().any(|key| key.contains("PointLight")), "{keys:?}");
+        assert!(keys.iter().any(|key| key.contains("LightLayers")), "{keys:?}");
+        let sun = part_command(world, &Part::new("Sun", "directional_light", Vec3::ZERO)).expect("sun");
+        let sun_keys: Vec<&String> = sun.file.entities[0].components.keys().collect();
+        assert!(
+            sun_keys.iter().all(|key| !key.contains("LightLayers")),
+            "{sun_keys:?}"
+        );
     }
 }

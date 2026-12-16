@@ -1,24 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/match_flow.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 12-295, the pause, ready, observer and join ledger, and the tests 476-601).
-// Named issues:
-// - a lockstep start: when the last seat readies, the next match starts on an agreed step
-//   (`starts_at`, the ready step plus `start_delay_ticks`) that every peer computes from the same
-//   inputs, instead of launching inside the input handler; an unready during the countdown calls it
-//   off;
-// - the seat ledgers are kept in seat order, so one step's inputs give the same state in any
-//   arrival order;
-// - the flow owns its clocks: the lockstep step always advances, the match tick freezes under a
-//   pause, and the held steps count the friendly-pause hold (60 sim seconds by default);
-// - the four-team range, the seats per team, the human seat limit, the hold, the countdown and the
-//   pause-name length are settings; errors carry stable codes instead of the game's string table;
-// - the commander rules are stripped: any seat of the asking team may be approved for a join, and
-//   the game's roster kinds, hulls and AI fill stay in the game;
-// - HUD side effects became `RulesEvent`s.
-// The game's alpha playlist, map list, mode-name mapping, economy presets and battle scars are not
-// carried.
-// Issuer checks, leave, the ordered join queue, the per-seat pause budget and the per-match clock
-// are Regia's (ADR-8332). They are not part of the copied ledger.
 
 //! Pause, ready-up, observers and join requests for the match the host is running.
 //!
@@ -2009,7 +1989,7 @@ mod tests {
 
     /// The role table the policy tests share: seat (1, 0) hosts, (1, 1) is a commander.
     /// Call it after [`MatchFlow::set_pause_policy`], which builds a fresh ledger.
-    fn grant_do27_roles(flow: &mut MatchFlow) {
+    fn grant_partner_roles(flow: &mut MatchFlow) {
         let ledger = flow.pause_ledger.as_mut().expect("the ledger is set");
         let mut roles = crate::pause::PauseRoles {
             host: Some(0x0100),
@@ -2019,7 +1999,7 @@ mod tests {
         ledger.roles = roles.capped();
     }
 
-    /// A policy the flow tests use: DO27's shape without the too-soon hold, so the cycles stay
+    /// A policy the flow tests use: a partner game's shape without the too-soon hold, so the cycles stay
     /// short (the ledger's own tests cover the hold).
     fn flow_policy() -> crate::pause::PausePolicy {
         crate::pause::PausePolicy {
@@ -2027,7 +2007,7 @@ mod tests {
                 min_running_s: 0.0,
                 ..crate::pause::AbuseLimits::default()
             },
-            ..crate::pause::do27_example()
+            ..crate::pause::partner_example()
         }
     }
 
@@ -2049,7 +2029,7 @@ mod tests {
         flow.set_pause_policy(Some(flow_policy()));
         // The role table: (1, 0) hosts, (1, 1) is a commander, (2, 0) a wingman.
         // `set_pause_policy` builds a fresh ledger, so the table is installed after it.
-        grant_do27_roles(&mut flow);
+        grant_partner_roles(&mut flow);
         flow.step();
 
         // A wingman's pause becomes a request; a commander's pauses directly (charged).
@@ -2105,7 +2085,7 @@ mod tests {
         assert_eq!(flow.match_tick, frozen_at);
         assert_eq!(flow.paused_for_ticks, 5);
 
-        // A resume from a seat without the right opens a resume request (the DO27 routing); the
+        // A resume from a seat without the right opens a resume request (the partner game routing); the
         // pauser's own resume starts the 180-tick countdown, and the mirror keeps the world
         // frozen through it.
         flow.apply_from(
@@ -2186,7 +2166,7 @@ mod tests {
             on_pauser_leave: crate::pause::OnPauserLeave::Resume,
             ..flow_policy()
         }));
-        grant_do27_roles(&mut resumer);
+        grant_partner_roles(&mut resumer);
         resumer
             .apply_from(Issuer::guest(cmd), &FlowInput::Pause { name: "cmd".into() })
             .expect("pause");

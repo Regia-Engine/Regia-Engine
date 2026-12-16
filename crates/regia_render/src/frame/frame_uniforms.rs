@@ -186,6 +186,13 @@ impl FrameRenderer {
             self.probe_atlas_bytes.clear();
             self.probe_atlas_bytes.extend_from_slice(probe_bytes);
         }
+        if let Some(pipes) = self.pipes.as_ref()
+            && self
+                .shared_params
+                .flush_with(|offset, bytes| q.write_buffer(&pipes.shared_params_buf, offset, bytes))
+        {
+            self.material_epoch = self.material_epoch.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -235,16 +242,35 @@ impl FrameRenderer {
         // The interior volume that contains the eye localises the interior shade to
         // its box (the runtime copies the volumes into the outdoor params). With none,
         // an interior frame (enclosure test) is interior everywhere, as before.
-        let interior_box = if scene.quality.interior_ambient {
-            self.outdoor
-                .params()
-                .interiors
-                .iter()
-                .copied()
-                .find(|volume| volume.contains(scene.eye))
+        let interiors = &self.outdoor.params().interiors;
+        let eye_box_index = if scene.quality.interior_ambient {
+            interiors.iter().position(|volume| volume.contains(scene.eye))
         } else {
             None
         };
+        let interior_box = eye_box_index.map(|index| interiors[index]);
+        // With the eye in a volume, every fragment inside any listed volume takes the interior
+        // shade (ADR-14801): a passage sliced into several boxes shades all its visible slices,
+        // and surfaces outside every box (the exterior through a mouth) keep the sky. Row 0 is the
+        // eye's box, the rest the volumes nearest the eye (`interior_shade_rows`, which the agent
+        // protocol reports too); each is grown here by `INTERIOR_FACE_MARGIN_M` so the shader runs
+        // one box test per row.
+        let mut interior_list_head = [0.0; 4];
+        let mut interior_boxes = [[0.0; 4]; 2 * crate::MAX_INTERIOR_SHADE_VOLUMES];
+        if eye_box_index.is_some() {
+            let _span = tracing::trace_span!("interior_shade_slots").entered();
+            let (rows, count) = crate::interior::interior_shade_rows(interiors, scene.eye);
+            for (row, &index) in rows[..count].iter().enumerate() {
+                let volume = interiors[index];
+                let [cx, cy, cz] = volume.center;
+                let [hx, hy, hz] = volume
+                    .half_extent
+                    .map(|h| h + crate::interior::INTERIOR_FACE_MARGIN_M);
+                interior_boxes[2 * row] = [cx, cy, cz, 1.0];
+                interior_boxes[2 * row + 1] = [hx, hy, hz, 0.0];
+            }
+            interior_list_head[0] = count as f32;
+        }
         // The planet bake's sky map is the background of a planet frame without the LUT sky.
         let studio = if self.studio_background || planet_ldr {
             1.0
@@ -408,6 +434,10 @@ impl FrameRenderer {
             capsule_head: capsule_rows.head,
             capsule_chars: capsule_rows.chars,
             capsules: capsule_rows.capsules,
+            ambient_tint: self.flat_ambient_row(),
+            interior_list_head,
+            interior_boxes,
+            env_yaw: self.studio.env_yaw_uniform(&view),
         };
 
         // ---- Per-frame buffer writes (skipped when the bytes already match) ----

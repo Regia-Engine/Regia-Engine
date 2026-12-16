@@ -5,6 +5,8 @@
 //! and `--bench-frames N` for unthrottled frame-time measurement (see [`run_bench`]).
 //! `--presentation-physics` adds the presentation-physics demo (kinematic hulls on the discs,
 //! the terrain with a hole, debris bursts; `sim_bridge::presentation_physics`).
+//! `--window-size WxH` creates the window at that logical size (the window layer clamps a size
+//! larger than the monitor on the first frame).
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -20,6 +22,21 @@ fn flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
             _ => Err(format!("{name} needs a number")),
         },
     }
+}
+
+/// `--window-size WxH`: the window's creation size in logical pixels.
+fn window_size(args: &[String]) -> Result<Option<(f64, f64)>, String> {
+    let Some(i) = args.iter().position(|a| a == "--window-size") else {
+        return Ok(None);
+    };
+    let parsed = args.get(i + 1).and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+        (w > 0 && h > 0).then(|| (f64::from(w), f64::from(h)))
+    });
+    parsed
+        .map(Some)
+        .ok_or_else(|| "--window-size needs WxH, for example 1600x900".to_string())
 }
 
 /// Unthrottled frame-cost measurement for the soak lane: runs the sim + the ECS render
@@ -149,13 +166,22 @@ fn main() -> ExitCode {
         };
     }
     let presentation_physics = args.iter().any(|a| a == "--presentation-physics");
+    let creation_size = match window_size(&args) {
+        Ok(size) => size,
+        Err(e) => {
+            eprintln!("sim_bridge: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let exit = regia::run_with(SimBridgeSample, move |app| {
-        app.insert_resource(WindowSettings {
-            window: Window {
-                title: "Regia Engine - sim_bridge".into(),
-                ..Default::default()
-            },
-        });
+        let mut window = Window {
+            title: "Regia Engine - sim_bridge".into(),
+            ..Default::default()
+        };
+        if let Some(size) = creation_size {
+            window.logical_size = size;
+        }
+        app.insert_resource(WindowSettings { window });
         // Shipping builds must not embed the build machine's source path. Dev builds still point
         // the agent at this crate so a local session can see the project.
         app.insert_resource(regia::agent::AgentSettings {

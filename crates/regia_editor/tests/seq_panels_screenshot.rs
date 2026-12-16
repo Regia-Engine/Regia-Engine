@@ -23,6 +23,9 @@ fn track(name: &str, target: &str, keys: Channel) -> Track {
         keys,
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 

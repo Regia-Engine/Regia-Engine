@@ -9,7 +9,7 @@ Load a `WorldGeom` from its cooked file and keep `new_state()` alongside it. Thi
 initial immutable state; ground edits and blocker mutation belong to W-12 and W-13.
 
 - `support(state, x, z, y)` returns the selected floor and its optional ceiling. A body caller adds
-  its own reach to its origin before passing `y`; DO27 asks at its waist.
+  its own reach to its origin before passing `y`; partner asks at its waist.
 - `floors_at` writes an ascending column into a reusable `SpanBuf`. Its capacity is 16; `overflowed`
   reports excess floors or lids. The cook must reject content that exceeds the configured capacity.
 - `surface_at` is the presentation query: the highest floor under the requested height and tolerance,
@@ -235,7 +235,7 @@ assert!(!geom.section_open(&state, SectionId(plug.section)));
   `state_hash`. An unknown id anywhere in the list applies nothing.
 - **Nav and portals.** `section_open`, `portal_open` (a portal is closed when its own plug or either side is closed;
   VisCell traversal, portal sound and the layered nav read it), `closed_sections` (the whole closed list, ascending;
-  the shape of DO27's collapse closed set) and `cell_route(state, from, to, outdoor_cost_pct)`: a route over the
+  the shape of a partner game's collapse closed set) and `cell_route(state, from, to, outdoor_cost_pct)`: a route over the
   section graph (Dijkstra over the portals' nav nodes, integer millimetres; outdoors costs `outdoor_cost_pct` per
   cent of the distance). W-20's layered nav builds its polys on these reads.
 - **Agent view.** `GeomState::blockers(&geom)` lists `{ id, section, active }` ascending, the reply of the agent
@@ -256,5 +256,5 @@ cargo test -p regia_world_geom --features stage_b,fixtures --test blockers
 The four tests: `a_blocker_closes_and_reopens_in_one_generation` (support, floors, segment, rock, sight, push and
 nav at generations 0, 1 and 2), `two_peers_checksum_equal_across_a_close_and_reopen` (equal `state_hash` every tick
 and equal query tables), `blocker_flip_is_o1_in_state_hash` (one word and one hash term per flip over 10 000 flips;
-snapshot round trip) and `a_collapse_closes_its_passage_and_clearing_reopens_it_stage_b` (DO27's collapse proof on
+snapshot round trip) and `a_collapse_closes_its_passage_and_clearing_reopens_it_stage_b` (a partner game's collapse proof on
 the cooked Switchbacks fixture: through the passage, round on the surface, through again).

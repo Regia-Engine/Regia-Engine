@@ -826,7 +826,7 @@ impl HighEndPass {
 
     /// Frame warms (`FrameRenderer::prewarm_mid_play`): the half-resolution SSGI upsample, once
     /// the gather is built (an SSGI frame drew). Desktop High at exactly 0.67 with a 2048²
-    /// cascade gathers at half resolution (`FrameQuality::ssgi_half_res`, DO27's 4K lever): a
+    /// cascade gathers at half resolution (`FrameQuality::ssgi_half_res`, a partner game's 4K lever): a
     /// warm frame at native scale left the upsample to the first scaled frame. Returns whether
     /// it built it.
     ///

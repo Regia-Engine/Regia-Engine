@@ -1,0 +1,13 @@
+(
+    format_version: 1,
+    presets: [
+        (
+            name: "Doors",
+            selection: ["door_opens", "door_locks"],
+            filter: "door -slow",
+            statuses: (passed: false, skipped: false, not_run: false),
+            group: tag,
+            run: (repeat: 2, stop_on_failure: true, isolated_reload: true),
+        ),
+    ],
+)

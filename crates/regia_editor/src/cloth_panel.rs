@@ -650,6 +650,7 @@ pub struct ClothPanel {
     stroke_frame: Option<u64>,
     stroke_pressure: f32,
     path_input: String,
+    last_instance_gesture: Option<u64>,
 }
 
 impl Default for ClothPanel {
@@ -673,6 +674,7 @@ impl Default for ClothPanel {
             stroke_frame: None,
             stroke_pressure: 1.0,
             path_input: String::new(),
+            last_instance_gesture: None,
         }
     }
 }
@@ -967,6 +969,14 @@ pub enum InstanceChange {
 /// `SoftSimSource` (LOD); `cloth_panel_bad_value` for a blend outside `0..=1` or LOD distances
 /// that are not positive and ascending.
 pub fn edit_instance(world: &mut World, change: &InstanceChange) -> Result<bool, PanelError> {
+    edit_instance_in_gesture(world, change, None)
+}
+
+fn edit_instance_in_gesture(
+    world: &mut World,
+    change: &InstanceChange,
+    gesture: Option<u64>,
+) -> Result<bool, PanelError> {
     let target = world
         .get_resource::<ClothPanel>()
         .and_then(|p| p.target)
@@ -1018,13 +1028,39 @@ pub fn edit_instance(world: &mut World, change: &InstanceChange) -> Result<bool,
     if unchanged {
         return Ok(false);
     }
+    let prev_gesture = world
+        .get_resource::<ClothPanel>()
+        .and_then(|p| p.last_instance_gesture);
+    let joins = gesture.is_some() && gesture == prev_gesture;
     let mut command = SetProperty::capture(world, target, component, path, value)
         .map_err(|e| err("no_target", e.to_string()))?;
+    command.coalesce = gesture.is_some();
     command.apply(world);
-    world
-        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
-        .push(Box::new(command));
+    {
+        let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
+        if !joins {
+            stack.seal();
+        }
+        stack.push(Box::new(command));
+        if gesture.is_none() {
+            stack.seal();
+        }
+    }
+    if let Some(mut panel) = world.get_resource_mut::<ClothPanel>() {
+        panel.last_instance_gesture = gesture;
+    }
     Ok(true)
+}
+
+fn pointer_gesture(ui: &egui::Ui) -> Option<u64> {
+    ui.input(|input| {
+        input
+            .pointer
+            .primary_down()
+            .then(|| input.pointer.press_start_time())
+            .flatten()
+            .map(f64::to_bits)
+    })
 }
 
 // ------------------------------------------------------------------------------------- paint
@@ -2085,6 +2121,10 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
     if let Some(e) = &panel.error {
         e.draw(ui);
     }
+    let gesture = pointer_gesture(ui);
+    if gesture.is_none() {
+        panel.last_instance_gesture = None;
+    }
     *panel_mut(world) = panel;
 
     let mut result: Result<(), PanelError> = Ok(());
@@ -2095,7 +2135,7 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
         result = result.and_then(|()| edit_file(world, &change).map(|_| ()));
     }
     if let Some(change) = instance {
-        result = result.and_then(|()| edit_instance(world, &change).map(|_| ()));
+        result = result.and_then(|()| edit_instance_in_gesture(world, &change, gesture).map(|_| ()));
     }
     if do_save {
         result = result.and_then(|()| save_file(world).map(|_| ()));

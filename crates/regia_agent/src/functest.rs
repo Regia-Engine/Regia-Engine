@@ -99,12 +99,19 @@ pub fn hooks() -> TestHooks {
             .map_err(|e| e.message)
     }
     fn reload_level(world: &mut World) -> Result<(), String> {
-        let mut start = world
-            .get_resource_mut::<regia_framework::start_level::StartLevel>()
-            .ok_or("no start level to reload")?;
-        start.dirty = true;
-        regia_framework::start_level::open_start_level(world);
-        Ok(())
+        if let Some(mut start) = world.get_resource_mut::<regia_framework::start_level::StartLevel>() {
+            start.dirty = true;
+            regia_framework::start_level::open_start_level(world);
+            return Ok(());
+        }
+        // No start level: play-in-editor plays a recorded copy of the edit world. Opening the current
+        // level again respawns it in place from its `LevelLibrary` copy (the level as play began).
+        let current = world
+            .get_resource::<regia_scene::level::LevelManager>()
+            .and_then(regia_scene::level::LevelManager::current)
+            .ok_or("no start level and no open level to reload")?;
+        regia_scene::level::open_level(world, current, regia_scene::level::LoadMode::Replace)
+            .map_err(|e| format!("level reload failed: {e}"))
     }
     TestHooks {
         condition: Some(condition),
@@ -192,6 +199,7 @@ pub fn run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         looped: crate::params::opt_bool(params, "looped")?.unwrap_or(false),
         level: crate::params::opt_str(params, "level")?.unwrap_or("").to_owned(),
         project_root: project_dir(world),
+        reload_each_test: crate::params::opt_bool(params, "isolated")?.unwrap_or(false),
         ..RunOptions::default()
     };
     // The level names the `.expected.ron` file written beside it (`update_expected`, `bless`), so

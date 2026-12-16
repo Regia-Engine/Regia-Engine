@@ -523,9 +523,8 @@ fn run_hash(mode: Mode, steps: usize) -> u64 {
     world.state_hash()
 }
 
-/// The Strict state hash of [`mixed_scene`] after 600 steps (ADR-14304: folds `WorldDef` physics settings
-/// and sorted pair keys), under the `(R * I) * Rᵀ` inertia rotation order (ADR-14732, re-pinned in ADR-14795).
-const GOLDEN_600: u64 = 0x55ed_a146_a2c9_f762;
+/// State of [`mixed_scene`] after 600 Strict steps, including the contact reaction at each feature.
+const GOLDEN_600: u64 = 0x12e5_16db_1760_bfae;
 
 #[test]
 fn strict_golden_hash_of_mixed_scene() {

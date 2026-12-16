@@ -561,7 +561,9 @@ pub fn pack_cooked_directory_report(
 
     if chunks.is_empty() || chunks.iter().all(|(_, paths)| paths.is_empty()) {
         // Single pak for all assets.
-        let entries: Vec<_> = asset_map.values().cloned().collect();
+        let mut entries: Vec<_> = asset_map.values().cloned().collect();
+        let redirects = pak_redirects(cooked_dir, &entries)?;
+        push_redirects_entry(&mut entries, redirects.as_deref());
         let out_path = out_dir.join("base.fpak");
         write_pak_with(
             &out_path,
@@ -574,7 +576,7 @@ pub fn pack_cooked_directory_report(
                 ..PakWriteOptions::default()
             },
             gpu_meshes,
-            read_cooked_from(cooked_dir),
+            read_with_redirects(redirects.as_deref(), read_cooked_from(cooked_dir)),
         )?;
         write_pak_registry_sibling(cooked_dir, &out_path, &manifest);
         return Ok(CookedPack {
@@ -590,7 +592,7 @@ pub fn pack_cooked_directory_report(
         if chunk_name == UNMATCHED_CHUNK {
             continue;
         }
-        let entries: Vec<_> = asset_map
+        let mut entries: Vec<_> = asset_map
             .iter()
             .filter(|(p, _)| paths.iter().any(|glob| simple_glob_match(p, glob)))
             .map(|(p, v)| {
@@ -612,6 +614,8 @@ pub fn pack_cooked_directory_report(
             entries: chunk_manifest_entries,
         };
 
+        let redirects = pak_redirects(cooked_dir, &entries)?;
+        push_redirects_entry(&mut entries, redirects.as_deref());
         let out_path = out_dir.join(format!("chunk_{chunk_name}.fpak"));
         write_pak_with(
             &out_path,
@@ -624,7 +628,7 @@ pub fn pack_cooked_directory_report(
                 ..PakWriteOptions::default()
             },
             gpu_meshes,
-            read_cooked_from(cooked_dir),
+            read_with_redirects(redirects.as_deref(), read_cooked_from(cooked_dir)),
         )?;
         write_pak_registry_sibling(cooked_dir, &out_path, &chunk_manifest);
         paks.push(out_path);
@@ -651,6 +655,57 @@ pub(crate) fn write_pak_registry_sibling(cooked_dir: &Path, pak: &Path, manifest
     let root = crate::registry_build::project_root_of_cache(cooked_dir);
     if let Err(e) = crate::registry_build::write_pak_registry(root, cooked_dir, pak, manifest) {
         tracing::warn!(target: "regia_asset_pipeline", pak = %pak.display(), "asset registry not written: {e}");
+    }
+}
+
+/// The redirect table a pak of `entries` carries (ADR-14445): the project's
+/// `assets/.redirects.ron` (found from the cooked cache's location) cut down to the redirects
+/// whose target id is one of the pak's entries, as RON bytes. `None` when there is none, so a
+/// project without moves writes the same pak bytes as before. A cache outside a project (a bare
+/// cooked directory) has no table.
+///
+/// # Errors
+/// The project's redirect table cannot be read or parsed, or its redirects loop
+/// ([`PakWriteError::Redirects`]): a pak built without it would turn every load through an old
+/// path into a miss.
+pub(crate) fn pak_redirects(
+    cooked_dir: &Path,
+    entries: &[(AssetId, TypePathHash)],
+) -> Result<Option<Vec<u8>>, PakWriteError> {
+    let Some(root) = crate::registry_build::project_root_of_cache(cooked_dir) else {
+        return Ok(None);
+    };
+    let table = regia_asset::redirects::Redirects::load(root).map_err(PakWriteError::Redirects)?;
+    if table.is_empty() {
+        return Ok(None);
+    }
+    let ids: std::collections::BTreeSet<AssetId> = entries.iter().map(|(id, _)| *id).collect();
+    let kept = table.filtered(|id| ids.contains(&id));
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    kept.to_ron_bytes().map(Some).map_err(PakWriteError::Redirects)
+}
+
+/// Adds the redirect table entry to a pak's `entries` when `redirects` holds one.
+pub(crate) fn push_redirects_entry(entries: &mut Vec<(AssetId, TypePathHash)>, redirects: Option<&[u8]>) {
+    if redirects.is_some() {
+        entries.push((
+            regia_asset::redirects::REDIRECTS_ENTRY_ID,
+            TypePathHash::of(regia_asset::redirects::REDIRECTS_TYPE_PATH),
+        ));
+    }
+}
+
+/// Wraps an entry reader so the redirect table entry reads as `redirects` and every other id
+/// goes to `read`.
+pub(crate) fn read_with_redirects<'a>(
+    redirects: Option<&'a [u8]>,
+    mut read: impl FnMut(AssetId) -> Result<Vec<u8>, PakWriteError> + 'a,
+) -> impl FnMut(AssetId) -> Result<Vec<u8>, PakWriteError> + 'a {
+    move |id| match redirects {
+        Some(bytes) if id == regia_asset::redirects::REDIRECTS_ENTRY_ID => Ok(bytes.to_vec()),
+        _ => read(id),
     }
 }
 
@@ -684,6 +739,11 @@ pub enum PakWriteError {
     /// IO error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The project's asset path redirect table (`assets/.redirects.ron`, ADR-14445) does not read
+    /// or parse, or its redirects loop.
+    #[error("asset path redirect table: {0}")]
+    Redirects(regia_asset::redirects::RedirectsError),
 }
 
 #[cfg(test)]
@@ -1690,7 +1750,7 @@ mod tests {
             .collect()
     }
 
-    /// DO27 COOKED_PACKS_DESIGN pak-min-ratio (ADR-7971): with `min_ratio = 0.15` a blob lz4
+    /// A partner game COOKED_PACKS_DESIGN pak-min-ratio (ADR-7971): with `min_ratio = 0.15` a blob lz4
     /// shrinks by about 8 % is stored raw and `read_shared` serves it from the mapping, while a
     /// blob lz4 shrinks by about 33 % stays lz4; with `min_ratio = 0` (the default) both stay lz4.
     #[test]

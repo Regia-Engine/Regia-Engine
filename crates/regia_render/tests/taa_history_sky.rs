@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! One-shot Desktop High TAA (temporal upscale from 0.67) must keep the sky.
 //! A history-less resolve that clears to black and then rejects the current
-//! colour paints the background black while the ground stays lit — the DO27
+//! colour paints the background black while the ground stays lit — the partner game
 //! capture bug.
 
 use regia_render::{

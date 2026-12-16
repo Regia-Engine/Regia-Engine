@@ -475,7 +475,8 @@ Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or s
 - Machine translation or crowd-platform variants of PO (only the plain format; XLIFF 2.0 is a second wire format since ADR-2550), number/date/
   currency formatting by locale beyond Fluent's built-ins, text-to-speech, lip sync, subtitle tracks inside video
   files (belongs to video playback, spec 50; `SubtitleRequest.owner` is the hook), voice recording tools, content
-  rating policy, character-level bidirectional editing, per-line audio ducking rules, replication of dialogue.
+  rating policy, character-level bidirectional editing, per-line audio ducking rules, replication of dialogue beyond
+  spec 56 § 14 (server-run conversations, ADR-3243).
 
 ## 13. Format and migration summary
 

@@ -19,6 +19,7 @@
 //! | `crash.txt` | crash bundles only: panic message, location and backtrace; for a native crash the signal, fault address, thread and last frame |
 //! | `minidump.dmp` | native crash bundles only: the minidump (`cargo xtask minidump` reads it) |
 //! | `pipelines/*.fpc` | optional last saved cache, validated for the capture's GPU/driver key |
+//! | `README.txt`, `logs/*`, `crashes/*`, `replay/*`, `content.txt` | the game's own files ([`super::files`]), when it set [`BundleInput::files`] |
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ use regia_platform::crash::BuildInfo;
 use regia_render::{CapturedImage, FramePathCounters, HitchFrame, HitchReport, HitchTargets};
 use serde_json::{Value, json};
 
+use super::files::{BundleFiles, BundleParts, Prepared};
 use super::zip::{ZipWriter, entry_names, read_entries};
 
 /// File-name prefix of a bundle.
@@ -483,6 +485,10 @@ pub struct BundleInput {
     /// pipeline cache (for example, inside synchronous GPU error callbacks where re-entering the
     /// driver could deadlock). Crash bundles always force disk-only regardless of this flag.
     pub pipeline_cache_disk_only: bool,
+    /// The game's log, crash, replay and content files ([`super::files`]); read on the worker
+    /// thread. Default: none. Crash bundles (with [`Self::crash`] or [`Self::native_crash`])
+    /// never read them: those are written from the panic hook or the crash monitor.
+    pub files: BundleFiles,
 }
 
 /// The breadcrumb parts of a bundle ([`regia_render::breadcrumbs::BreadcrumbReport`] rendered).
@@ -520,6 +526,7 @@ impl BundleInput {
             pipeline_cache: None,
             pipeline_cache_max_bytes: 32 * 1024 * 1024,
             pipeline_cache_disk_only: false,
+            files: BundleFiles::default(),
         }
     }
 
@@ -543,6 +550,8 @@ pub struct BundleInfo {
     pub category: FeedbackCategory,
     /// The archive's entry names.
     pub entries: Vec<String>,
+    /// What the archive holds of the game's own files (`feedback.json` `parts`).
+    pub parts: BundleParts,
 }
 
 /// A bundle found in the feedback folder.
@@ -562,35 +571,85 @@ pub struct BundleFile {
 
 /// Encodes `input` as a bundle archive. Returns the bytes and the entry names.
 pub fn build_bundle(input: &BundleInput) -> (Vec<u8>, Vec<String>) {
-    build_bundle_limited(input, MAX_BUNDLE_BYTES)
+    let (bytes, names, _) = build_bundle_parts(input, MAX_BUNDLE_BYTES);
+    (bytes, names)
 }
 
+#[cfg(test)]
 fn build_bundle_limited(input: &BundleInput, limit: u64) -> (Vec<u8>, Vec<String>) {
+    let (bytes, names, _) = build_bundle_parts(input, limit);
+    (bytes, names)
+}
+
+/// Encodes `input` in at most `limit` bytes where it can, and reports what it holds of the game's
+/// files. Over the limit it drops, in order, the replay, the pipeline cache, the oldest logs, then
+/// the oldest crash files, naming each drop in `README.txt` and `parts.skipped`; the rest of the
+/// report always stays.
+pub(crate) fn build_bundle_parts(input: &BundleInput, limit: u64) -> (Vec<u8>, Vec<String>, BundleParts) {
+    // One read of the secret registry for the whole bundle (ADR-14441). A crash bundle is written
+    // from the panic hook, so it waits at most 50 ms and fails closed, as a crash report does; any
+    // other bundle waits for the registry.
+    let crashed =
+        input.crash.is_some() || input.native_crash.is_some() || input.category == FeedbackCategory::Crash;
+    let secrets = if crashed {
+        regia_core::privacy::crash_snapshot()
+    } else {
+        regia_core::privacy::log_snapshot()
+    };
+    let _scrub_span = (!crashed).then(|| tracing::debug_span!("feedback.bundle_scrub").entered());
+    // The panic hook and the crash monitor never walk the game's folders.
+    let mut prepared = if input.crash.is_none() && input.native_crash.is_none() {
+        Prepared::gather(&input.files, &secrets)
+    } else {
+        Prepared::default()
+    };
     // Crash bundles and disk-only bundles (e.g., synchronous validation-error breadcrumbs)
     // only read the last saved `.fpc` on disk and never call the GPU driver.
     let allow_live = !input.pipeline_cache_disk_only
         && input.category != FeedbackCategory::Crash
         && input.crash.is_none()
         && input.native_crash.is_none();
-    let cache = input
+    let mut cache = input
         .pipeline_cache
         .as_ref()
         .map(|source| source.read(input.pipeline_cache_max_bytes, allow_live));
-    let encoded = encode_bundle(input, &cache);
-    if encoded.0.len() as u64 > limit && matches!(cache, Some(Ok(_))) {
-        // Preserve the diagnostic report when the screenshot/logs leave too little room.
-        // The cache is optional; never create a report its own reader cannot open because
-        // of the attachment. The uncommon retry does no file or driver IO.
-        encode_bundle(
-            input,
-            &Some(Err("pipeline cache omitted: bundle byte limit".into())),
-        )
-    } else {
-        encoded
+    loop {
+        let (bytes, names) = encode_bundle(input, &cache, &secrets, &prepared);
+        let size = bytes.len() as u64;
+        if size <= limit {
+            return (bytes, names, prepared.parts());
+        }
+        // Entries are stored, so dropping one saves about its length: drop until that covers the
+        // excess, then encode again (the README grows by a line per drop; the loop re-checks).
+        let mut freed = 0;
+        while freed < size - limit {
+            if prepared.has_replay() {
+                freed += prepared.drop_for_size().unwrap_or(0);
+            } else if let Some(Ok(bytes)) = &cache {
+                // Preserve the diagnostic report when the screenshot/logs leave too little room.
+                // The cache is optional; never create a report its own reader cannot open because
+                // of the attachment. The retry does no file or driver IO.
+                freed += bytes.len() as u64;
+                cache = Some(Err("pipeline cache omitted: bundle byte limit".into()));
+            } else if let Some(saved) = prepared.drop_for_size() {
+                freed += saved;
+            } else {
+                break;
+            }
+        }
+        if freed == 0 {
+            return (bytes, names, prepared.parts());
+        }
     }
 }
 
-fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -> (Vec<u8>, Vec<String>) {
+fn encode_bundle(
+    input: &BundleInput,
+    cache: &Option<Result<Vec<u8>, String>>,
+    secrets: &regia_core::privacy::CrashSnapshot,
+    prepared: &Prepared,
+) -> (Vec<u8>, Vec<String>) {
+    let note = secrets.hide_secrets(&input.note);
     let mut zip = ZipWriter::new(input.unix_ms / 1000);
     let mut names = Vec::new();
     let mut add = |zip: &mut ZipWriter, name: &str, data: &[u8]| {
@@ -644,22 +703,27 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
     if let Some(name) = &cache_name {
         present.push(name);
     }
+    let part_entries = prepared.entries();
+    present.extend(part_entries.iter().map(|(name, _)| *name));
+    // The crash summary repeats crash.txt fields, so it goes through the same scrub.
     let crash_meta = match (&input.crash, &input.native_crash) {
         (Some(c), _) => json!({
             "kind": if c.label.is_empty() { "panic" } else { c.label.as_str() },
-            "message": c.message, "location": c.location, "thread": c.thread,
+            "message": secrets.scrub(&c.message),
+            "location": secrets.scrub(&c.location),
+            "thread": secrets.scrub(&c.thread),
         }),
         (None, Some(n)) => json!({
             "native": true,
             "signal": n.signal_name(),
             "reason": n.reason(),
             "address": format!("{:#x}", n.address),
-            "thread": n.thread,
+            "thread": secrets.scrub(&n.thread),
             "tid": n.tid,
             "minidump": minidump.map(|_| "minidump.dmp"),
-            "minidump_error": n.minidump_error,
+            "minidump_error": n.minidump_error.as_deref().map(|e| secrets.scrub(e)),
             "platform": if n.platform.is_empty() { std::env::consts::OS } else { n.platform.as_str() },
-            "stack": n.stack,
+            "stack": n.stack.iter().map(|f| secrets.scrub(f)).collect::<Vec<_>>(),
         }),
         (None, None) => Value::Null,
     };
@@ -682,12 +746,12 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
         "format": BUNDLE_FORMAT,
         "render_timing": render_timing,
         "category": input.category.as_str(),
-        "note": input.note,
+        "note": note,
         "unix_ms": input.unix_ms,
         "time_utc": utc_stamp(input.unix_ms / 1000, " "),
         "crash": crash_meta,
-        "map": input.host_field("map"),
-        "position": input.host_field("position"),
+        "map": input.host_field("map").map(|v| secrets.hide_secrets(v)),
+        "position": input.host_field("position").map(|v| secrets.hide_secrets(v)),
         "screenshot": png.as_ref().map(|_| "screenshot.png"),
         "screenshot_missing": if png.is_some() { None } else { screenshot_missing.clone() },
         "frames": input.frames.len(),
@@ -698,6 +762,7 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
         "pipeline_cache_missing": cache_missing,
         "build": { "version": input.build.version, "git": input.build.git_hash, "profile": input.build.profile },
         "files": present,
+        "parts": prepared.parts().to_json(),
         "privacy": "Written on this machine only. The engine uploads nothing; the game decides whether to send it.",
     });
     add(
@@ -705,7 +770,7 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
         "feedback.json",
         serde_json::to_string_pretty(&meta).unwrap_or_default().as_bytes(),
     );
-    add(&mut zip, "note.txt", input.note.as_bytes());
+    add(&mut zip, "note.txt", note.as_bytes());
     if let Some(png) = &png {
         add(&mut zip, "screenshot.png", png);
     }
@@ -713,17 +778,23 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
     let hitch_text = hitch_text(&input.frames, &hitch, input.window_s);
     add(&mut zip, "hitch_report.txt", hitch_text.as_bytes());
     add(&mut zip, "system.txt", system_text(&input.system).as_bytes());
-    let settings = input
-        .settings_ron
-        .clone()
-        .unwrap_or_else(|| "// no GameSettings resource in this app\n".into());
+    // Settings files hold passwords, tokens and keys: secret keys' values and registered secrets
+    // are hidden before the file enters the bundle.
+    let settings = input.settings_ron.as_deref().map_or_else(
+        || "// no GameSettings resource in this app\n".into(),
+        |ron| secrets.scrub_settings(ron, None),
+    );
     add(&mut zip, "settings.ron", settings.as_bytes());
     add(
         &mut zip,
         "render_problems.txt",
         problems_text(input.render_problems.as_deref()).as_bytes(),
     );
-    add(&mut zip, "log_tail.txt", log_text(&input.log_tail).as_bytes());
+    add(
+        &mut zip,
+        "log_tail.txt",
+        log_text(&input.log_tail, secrets).as_bytes(),
+    );
     let build = json!({
         "version": input.build.version,
         "git": input.build.git_hash,
@@ -744,7 +815,7 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
     let host: serde_json::Map<String, Value> = input
         .host
         .iter()
-        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .map(|(k, v)| (k.clone(), Value::String(secrets.hide_secrets(v))))
         .collect();
     add(
         &mut zip,
@@ -767,6 +838,12 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
             text.push('\n');
             text.push_str(&crumbs.text);
         }
+        // The panic message, location and backtrace go through the crash-report scrub: a panic
+        // message can carry a token, a backtrace the home folder.
+        let mut text = secrets.scrub(&text);
+        if !secrets.is_complete() {
+            let _ = writeln!(text, "{}", regia_core::privacy::REGISTRY_BUSY);
+        }
         add(&mut zip, "crash.txt", text.as_bytes());
     }
     if let Some(crumbs) = &input.gpu_breadcrumbs {
@@ -779,11 +856,16 @@ fn encode_bundle(input: &BundleInput, cache: &Option<Result<Vec<u8>, String>>) -
         add(
             &mut zip,
             "crash.txt",
-            native_crash_text(native, &input.frames).as_bytes(),
+            secrets
+                .scrub(&native_crash_text(native, &input.frames))
+                .as_bytes(),
         );
         if let Some(dmp) = minidump {
             add(&mut zip, "minidump.dmp", dmp);
         }
+    }
+    for (name, data) in &part_entries {
+        add(&mut zip, name, data);
     }
     (zip.finish(), names)
 }
@@ -869,7 +951,7 @@ fn native_crash_text(n: &NativeCrash, frames: &[FrameSample]) -> String {
 /// never pruned, so a burst of feedback captures cannot delete it before the next launch.
 pub fn write_bundle(dir: &Path, input: &BundleInput, keep: usize) -> std::io::Result<BundleInfo> {
     std::fs::create_dir_all(dir)?;
-    let (bytes, entries) = build_bundle(input);
+    let (bytes, entries, parts) = build_bundle_parts(input, MAX_BUNDLE_BYTES);
     let stem = format!(
         "{BUNDLE_PREFIX}{}",
         utc_stamp(input.unix_ms / 1000, "_").replace(':', "-")
@@ -928,6 +1010,7 @@ pub fn write_bundle(dir: &Path, input: &BundleInput, keep: usize) -> std::io::Re
         path,
         category: input.category,
         entries,
+        parts,
     })
 }
 
@@ -1132,7 +1215,7 @@ fn problems_text(problems: Option<&[(String, String)]>) -> String {
     }
 }
 
-fn log_text(records: &[LogRecord]) -> String {
+fn log_text(records: &[LogRecord], secrets: &regia_core::privacy::CrashSnapshot) -> String {
     if records.is_empty() {
         return "(log ring empty: logging was not initialized)\n".into();
     }
@@ -1144,7 +1227,7 @@ fn log_text(records: &[LogRecord]) -> String {
             utc_stamp_ms(r.unix_ms),
             r.level,
             r.target,
-            regia_core::privacy::scrub_report(&r.message)
+            secrets.scrub(&r.message)
         );
     }
     s
@@ -1238,6 +1321,81 @@ mod tests {
             "pipeline cache omitted: bundle byte limit"
         );
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// ADR-14441: a secret key's value in `settings.ron` and a secret the game registered never
+    /// reach the zip, whether they sit in the settings or in a log record.
+    #[test]
+    fn settings_and_log_secrets_never_reach_the_bundle() {
+        const REGISTERED: &str = "partner-game-session-7f3k9q";
+        regia_core::privacy::add_secret(REGISTERED);
+        let mut input = BundleInput::new(FeedbackCategory::Bug, "settings secrets");
+        input.settings_ron = Some(format!(
+            "(\n    name: \"Ann\",\n    token: \"tok-5150-zz\",\n    relay: \"{REGISTERED}\",\n    volume: 0.8,\n)\n"
+        ));
+        input.log_tail = vec![LogRecord {
+            seq: 0,
+            unix_ms: 0,
+            level: "INFO".into(),
+            target: "partner-game::net".into(),
+            message: format!("joined with {REGISTERED}"),
+            context: regia_core::log::ring::LogContext::default(),
+            completeness: None,
+        }];
+        let (bytes, _) = build_bundle(&input);
+        let entries = read_entries(&bytes).expect("readable report");
+        let text = |name: &str| {
+            let entry = entries.iter().find(|e| e.name == name).expect(name);
+            String::from_utf8_lossy(&entry.data).into_owned()
+        };
+        let settings = text("settings.ron");
+        assert!(settings.contains("token: \"[redacted]\""), "{settings}");
+        assert!(
+            settings.contains("name: \"Ann\"") && settings.contains("volume: 0.8"),
+            "{settings}"
+        );
+        let log = text("log_tail.txt");
+        assert!(log.contains("joined with [redacted]"), "{log}");
+        for entry in &entries {
+            let data = String::from_utf8_lossy(&entry.data);
+            for secret in ["tok-5150-zz", REGISTERED] {
+                assert!(!data.contains(secret), "{secret} in {}", entry.name);
+            }
+        }
+    }
+
+    /// ADR-14500: a registered secret in a panic message, location or backtrace, in the player's
+    /// note or in a host field never reaches a crash bundle; the panic text keeps its shape.
+    #[test]
+    fn a_crash_bundle_note_and_host_fields_never_carry_a_registered_secret() {
+        const REGISTERED: &str = "partner-game-match-4k2v8n";
+        regia_core::privacy::add_secret(REGISTERED);
+        let mut input = BundleInput::new(FeedbackCategory::Crash, format!("stuck after {REGISTERED}"));
+        input.host = vec![
+            ("match_id".into(), REGISTERED.into()),
+            ("map".into(), format!("arena {REGISTERED}")),
+        ];
+        input.crash = Some(CrashDetails {
+            message: format!("session {REGISTERED} expired"),
+            location: format!("src/{REGISTERED}.rs:4:2"),
+            backtrace: format!("0: net::join({REGISTERED})"),
+            thread: "main".into(),
+            label: String::new(),
+        });
+        let (bytes, _) = build_bundle(&input);
+        let entries = read_entries(&bytes).expect("readable report");
+        let text = |name: &str| {
+            let entry = entries.iter().find(|e| e.name == name).expect(name);
+            String::from_utf8_lossy(&entry.data).into_owned()
+        };
+        let crash = text("crash.txt");
+        assert!(crash.contains("panic: session [redacted] expired"), "{crash}");
+        assert!(crash.contains("thread: main"), "{crash}");
+        assert_eq!(text("note.txt"), "stuck after [redacted]");
+        for entry in &entries {
+            let data = String::from_utf8_lossy(&entry.data);
+            assert!(!data.contains(REGISTERED), "secret in {}", entry.name);
+        }
     }
 
     fn sample(t: f64, ms: f32) -> FrameSample {

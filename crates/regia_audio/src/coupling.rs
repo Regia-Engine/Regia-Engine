@@ -136,7 +136,7 @@ pub enum PathClass {
     Bypass,
 }
 
-/// Preset emitter categories (DO27's fixture list) and their ground coupling.
+/// Preset emitter categories (a partner game's fixture list) and their ground coupling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
 pub enum EmitterCategory {
     /// A projectile or debris hitting the ground.
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn categories_cover_the_do27_fixture_list() {
+    fn categories_cover_the_partner_fixture_list() {
         use EmitterCategory::*;
         for on in [
             Impact,

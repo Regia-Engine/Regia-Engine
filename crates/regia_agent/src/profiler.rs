@@ -10,7 +10,7 @@
 //! device has timestamp queries and GPU timing is on.
 //!
 //! Error reasons (`data.reason`): `no_profiler`, `bad_flame`, `bad_frames`, `bad_depth`, `bad_max_nodes`,
-//! `bad_path`, `no_project_root`, `path_outside_project`, `golden_path_denied`, `write_failed`, `bad_top`, `bad_capture`, `bad_timeline`, `timeline_off`, `bad_frame`, `bad_threads`, `bad_max_spans`, `bad_since_frame`, `bad_entities`, `bad_names`, `bad_since_mark`, `bad_modules`.
+//! `bad_path`, `no_project_root`, `path_outside_project`, `golden_path_denied`, `write_failed`, `bad_top`, `bad_capture`, `bad_timeline`, `timeline_off`, `bad_frame`, `bad_threads`, `bad_max_spans`, `bad_since_frame`, `bad_entities`, `bad_names`, `bad_since_mark`, `bad_modules`, `bad_range`, `bad_mode`, `bad_sort`, `bad_group`, `bad_limit`, `bad_query`, `bad_direction`, `bad_from`, `bad_span`, `bad_call_depth`, `bad_format`, `bad_table`.
 
 use std::path::PathBuf;
 
@@ -142,16 +142,34 @@ pub fn set_capture(world: &mut World, params: &Value) -> Result<Value, RpcError>
 pub const DEFAULT_TIMELINE_SPANS: u64 = 5_000;
 /// Most spans `profiler.timeline` may return.
 pub const MAX_TIMELINE_SPANS: u64 = 100_000;
-/// Most frames a `profiler.timeline` strip may cover (ADR-7409).
-pub const MAX_TIMELINE_FRAMES: u64 = 8;
+/// Most frames a `profiler.timeline` strip may cover (up to the profiler's retained history,
+/// ADR-7409, ADR-14888).
+pub const MAX_TIMELINE_FRAMES: u64 = MAX_FRAMES;
+/// Default rows `profiler.range_table` returns.
+pub const DEFAULT_RANGE_ROWS: u64 = 200;
+/// Most rows `profiler.range_table` and matches `profiler.find` may return.
+pub const MAX_RANGE_ROWS: u64 = 5_000;
+/// Default matches listed in `profiler.find`.
+pub const DEFAULT_FIND_LIMIT: u64 = 50;
 
 /// `profiler.timeline { frame?, frames?, threads?, max_spans? }`: the per-thread timeline of
 /// one retained frame (default the newest): per thread its spans with start and end (ns from
-/// the frame start) and nesting depth. `frames` (1-8, default 1) lays that many consecutive
+/// the frame start) and nesting depth. `frames` (1-300, default 1) lays that many consecutive
 /// frames (ending at `frame`, oldest first) on one time axis: every span keeps its place on the
 /// axis and `frames` lists each frame with its start offset. `timeline_off` while the
 /// profiler's timeline is off.
 pub fn timeline(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let inline_csv = csv_inline_want(params)?;
+    timeline_inner(world, params, inline_csv, None)
+}
+
+fn timeline_inner(
+    world: &mut World,
+    params: &Value,
+    inline_csv: bool,
+    export_csv: Option<CsvWant>,
+) -> Result<Value, RpcError> {
+    let want_csv = inline_csv || export_csv.is_some();
     let profiler = profiler(world)?;
     let max_spans = bounded(
         params,
@@ -193,30 +211,23 @@ pub fn timeline(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         ));
     }
     let numbers = profiler.frame_numbers();
-    // The strip ends at the asked frame (or the newest) and covers the `strip_frames` newest
-    // retained frames up to it, oldest first.
-    let end = match number {
-        Some(n) => numbers.iter().position(|&k| k == n).ok_or_else(|| {
-            invalid(
-                "bad_frame",
-                format!(
-                    "frame {n} is not in the history (frames {} to {})",
-                    numbers.first().copied().unwrap_or(0),
-                    numbers.last().copied().unwrap_or(0)
-                ),
-            )
-        })?,
-        // An empty history (the timeline is on and no frame has ended yet) has no newest frame.
-        None => numbers
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| missing("timeline_off", "no frame has been recorded yet"))?,
-    };
-    let first = end.saturating_sub(strip_frames.saturating_sub(1));
-    let per_frame: Vec<regia_core::profiling::TimelineFrame> = numbers[first..=end]
-        .iter()
-        .filter_map(|n| profiler.timeline_frame(Some(*n)))
-        .collect();
+    // Validate the requested frame number before copying the window.
+    if let Some(n) = number
+        && !numbers.contains(&n)
+    {
+        return Err(invalid(
+            "bad_frame",
+            format!(
+                "frame {n} is not in the history (frames {} to {})",
+                numbers.first().copied().unwrap_or(0),
+                numbers.last().copied().unwrap_or(0)
+            ),
+        ));
+    }
+    if numbers.is_empty() {
+        return Err(missing("timeline_off", "no frame has been recorded yet"));
+    }
+    let per_frame = profiler.timeline_frames_window(number, strip_frames);
     let captured_last = per_frame
         .last()
         .cloned()
@@ -262,7 +273,32 @@ pub fn timeline(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             })
             .collect()
     };
-    Ok(json!({
+    let csv_body = if want_csv {
+        let axis = if strip_frames_meta.is_empty() {
+            vec![regia_telemetry::profile_capture::CaptureStripFrame {
+                number: captured.number,
+                frame_ns: captured.frame_ns,
+                start_ns: 0,
+                span_ns: captured.span_ns(),
+                dropped: captured.dropped,
+            }]
+        } else {
+            strip_frames_meta.clone()
+        };
+        let laid = regia_telemetry::profile_capture::TimelineStrip {
+            frames: axis,
+            combined: captured.clone(),
+        };
+        // `start_ms` / `end_ms` / `frame_range` clip the CSV. The JSON thread list stays the window.
+        let clip = parse_strip_range(params, &laid)?.0;
+        Some(
+            regia_telemetry::csv_table::timeline_spans_csv(&laid, clip, None)
+                .map_err(|err| error(protocol::INTERNAL_ERROR, "F0001", "write_failed", err.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let mut answer = json!({
         "frame": captured.number,
         "first_frame": numbers.first(),
         "newest_frame": numbers.last(),
@@ -273,7 +309,14 @@ pub fn timeline(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "truncated": total.saturating_sub(max_spans),
         "frames": frames,
         "threads": captured.threads,
-    }))
+    });
+    if let Some((text, row_count)) = csv_body {
+        answer = match export_csv {
+            Some(want) => attach_csv(world, answer, "timeline_spans", row_count, text, want, 96)?,
+            None => attach_inline_csv(answer, row_count, text),
+        };
+    }
+    Ok(answer)
 }
 
 /// Spans listed per row of a `profiler.frame { since_frame }` answer (the costliest first).
@@ -403,6 +446,7 @@ pub fn archetype_rows(world: &World, top: usize) -> Vec<(u64, Vec<String>)> {
 /// that many component types ranked by entity count, and `archetype_rows`: the largest archetypes
 /// (at most that many and [`MAX_ARCHETYPE_ROWS`]) with their component sets.
 pub fn frame(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let inline_csv = csv_inline_want(params)?;
     let (profiler, capture) = capture_of(world, params)?;
     let frames = bounded(params, "frames", DEFAULT_FRAMES, MAX_FRAMES, "bad_frames")?;
     let since = match params.get("since_frame") {
@@ -472,6 +516,12 @@ pub fn frame(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 }),
             );
         }
+    }
+    if inline_csv {
+        let rows = frame_history_rows(&profiler);
+        let text = regia_telemetry::csv_table::frame_history_csv(&rows)
+            .map_err(|err| error(protocol::INTERNAL_ERROR, "F0001", "write_failed", err.to_string()))?;
+        answer = attach_inline_csv(answer, rows.len(), text);
     }
     Ok(answer)
 }
@@ -925,6 +975,17 @@ pub const MAX_COUNTER_NAMES: usize = 16;
 /// ([`modules::sample_json`]). Attaches the frame profiler to the listing when none is, so counter
 /// samples and marks carry this process's frame numbers.
 pub fn counters(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let inline_csv = csv_inline_want(params)?;
+    counters_inner(world, params, inline_csv, None)
+}
+
+fn counters_inner(
+    world: &mut World,
+    params: &Value,
+    inline_csv: bool,
+    export_csv: Option<CsvWant>,
+) -> Result<Value, RpcError> {
+    let want_csv = inline_csv || export_csv.is_some();
     use regia_telemetry::counters as board;
     let names: Vec<String> = match params.get("names") {
         None | Some(Value::Null) => Vec::new(),
@@ -978,7 +1039,590 @@ pub fn counters(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if with_modules && let Some(map) = answer.as_object_mut() {
         map.insert("modules".into(), modules::sample_json(world, profiler.as_ref()));
     }
+    if want_csv {
+        let source: Vec<String> = if names.is_empty() {
+            listing.names.clone()
+        } else {
+            names.clone()
+        };
+        let monitor_rows: Vec<regia_telemetry::csv_table::MonitorCsvRow> = source
+            .iter()
+            .filter_map(|name| {
+                let series = board::series(name)?;
+                let summary = series.summary();
+                Some(regia_telemetry::csv_table::MonitorCsvRow {
+                    counter: series.name,
+                    last: summary.map(|s| s.last),
+                    min: summary.map(|s| s.min),
+                    max: summary.map(|s| s.max),
+                    avg: summary.map(|s| s.avg),
+                })
+            })
+            .collect();
+        let text = regia_telemetry::csv_table::monitors_csv(&monitor_rows)
+            .map_err(|err| error(protocol::INTERNAL_ERROR, "F0001", "write_failed", err.to_string()))?;
+        answer = match export_csv {
+            Some(want) => attach_csv(world, answer, "monitors", monitor_rows.len(), text, want, 64)?,
+            None => attach_inline_csv(answer, monitor_rows.len(), text),
+        };
+    }
     Ok(answer)
+}
+
+/// Builds a multi-frame [`regia_telemetry::profile_capture::TimelineStrip`] from the process
+/// profiler for `profiler.range_table` and `profiler.find`.
+fn read_profiler_strip(
+    world: &World,
+    params: &Value,
+) -> Result<(regia_telemetry::profile_capture::TimelineStrip, Vec<u64>), RpcError> {
+    let profiler = profiler(world)?;
+    let strip_frames = bounded(
+        params,
+        "frames",
+        MAX_TIMELINE_FRAMES,
+        MAX_TIMELINE_FRAMES,
+        "bad_frames",
+    )?;
+    let end_frame = match params.get("frame") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            invalid(
+                "bad_frame",
+                "`frame` must be a frame number (an integer from a previous answer)",
+            )
+        })?),
+    };
+    if !profiler.timeline_enabled() {
+        return Err(missing(
+            "timeline_off",
+            "the per-thread timeline is off: call profiler.set_capture { timeline: true } and let a frame run",
+        ));
+    }
+    let numbers = profiler.frame_numbers();
+    if numbers.is_empty() {
+        return Err(missing("timeline_off", "no frame has been recorded yet"));
+    }
+    if let Some(n) = end_frame
+        && !numbers.contains(&n)
+    {
+        return Err(invalid(
+            "bad_frame",
+            format!(
+                "frame {n} is not in the history (frames {} to {})",
+                numbers.first().copied().unwrap_or(0),
+                numbers.last().copied().unwrap_or(0)
+            ),
+        ));
+    }
+    let per_frame = profiler.timeline_frames_window(end_frame, strip_frames);
+    if per_frame.is_empty() {
+        return Err(missing("timeline_off", "no frame has been recorded yet"));
+    }
+    let pieces: Vec<CaptureTimelineFrame> = per_frame.iter().map(CaptureTimelineFrame::from_frame).collect();
+    let strip = regia_telemetry::profile_capture::timeline_strip(&pieces);
+    Ok((strip, numbers))
+}
+
+/// Parses an optional `[first_frame, last_frame]` or `(start_ms, end_ms)` time range over `strip`.
+fn parse_strip_range(
+    params: &Value,
+    strip: &regia_telemetry::profile_capture::TimelineStrip,
+) -> Result<(Option<regia_telemetry::range_analysis::TimeRange>, bool), RpcError> {
+    use regia_telemetry::range_analysis::{TimeRange, strip_extent_ns};
+    if let Some(items) = crate::params::opt_array(params, "frame_range")? {
+        if items.len() != 2 {
+            return Err(invalid(
+                "bad_range",
+                "`frame_range` must be a two-element array [first_frame, last_frame]",
+            ));
+        }
+        let a = items[0].as_u64().ok_or_else(|| {
+            invalid(
+                "bad_range",
+                "`frame_range` elements must be non-negative integers",
+            )
+        })?;
+        let b = items[1].as_u64().ok_or_else(|| {
+            invalid(
+                "bad_range",
+                "`frame_range` elements must be non-negative integers",
+            )
+        })?;
+        let (range, clipped) = TimeRange::for_frames(strip, a, b);
+        return Ok((Some(range), clipped));
+    }
+    let start_ms = crate::params::opt_f64(params, "start_ms")?;
+    let end_ms = crate::params::opt_f64(params, "end_ms")?;
+    if start_ms.is_none() && end_ms.is_none() {
+        return Ok((None, false));
+    }
+    let extent_ms = strip_extent_ns(strip) as f64 / 1.0e6;
+    let s = start_ms.unwrap_or(0.0);
+    let e = end_ms.unwrap_or(extent_ms);
+    if !s.is_finite() || !e.is_finite() || s < 0.0 || e < 0.0 {
+        return Err(invalid(
+            "bad_range",
+            "`start_ms` and `end_ms` must be finite non-negative numbers",
+        ));
+    }
+    Ok((Some(TimeRange::from_ms(s, e)), false))
+}
+
+/// `profiler.range_table { start_ms?, end_ms?, frame_range?, frame?, frames?, mode?, include_empty_frames?, clip_to_range?, sort?, descending?, group?, filter?, threads?, limit? }`:
+/// aggregates spans across the multi-frame timeline into one row per span name with count,
+/// inclusive/exclusive totals, min, max, mean, deterministic lower-middle median, and longest/shortest
+/// instances. Calls `regia_telemetry::range_analysis::compute_range_table`, the same pure function
+/// used by the editor Profiler panel.
+pub fn range_table(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let inline_csv = csv_inline_want(params)?;
+    range_table_answer(world, params, false, inline_csv, None)
+}
+
+fn range_table_answer(
+    world: &mut World,
+    params: &Value,
+    all_rows_csv: bool,
+    inline_csv: bool,
+    export_csv: Option<CsvWant>,
+) -> Result<Value, RpcError> {
+    let want_csv = inline_csv || export_csv.is_some();
+    use regia_telemetry::range_analysis::{
+        RangeAggregationMode, RangeGroupMode, RangeSortColumn, RangeTableOptions, compute_range_table,
+        ns_to_ms_rounded, strip_extent_ns,
+    };
+    let limit = bounded(params, "limit", DEFAULT_RANGE_ROWS, MAX_RANGE_ROWS, "bad_limit")?;
+    let mode = match crate::params::opt_str(params, "mode")? {
+        None => RangeAggregationMode::PerInstance,
+        Some(text) => RangeAggregationMode::parse(text)
+            .ok_or_else(|| invalid("bad_mode", "`mode` must be `instance` or `frame`"))?,
+    };
+    let sort = match crate::params::opt_str(params, "sort")? {
+        None => RangeSortColumn::InclusiveTotal,
+        Some(text) => RangeSortColumn::parse(text).ok_or_else(|| {
+            invalid(
+                "bad_sort",
+                "`sort` must be name, count, inclusive, exclusive, min, max, mean or median",
+            )
+        })?,
+    };
+    let descending = crate::params::opt_bool(params, "descending")?.unwrap_or(true);
+    let include_empty_frames = crate::params::opt_bool(params, "include_empty_frames")?.unwrap_or(false);
+    let clip_to_range = crate::params::opt_bool(params, "clip_to_range")?.unwrap_or(false);
+    let group = match crate::params::opt_str(params, "group")? {
+        None => RangeGroupMode::Flat,
+        Some(text) => RangeGroupMode::parse(text).ok_or_else(|| {
+            invalid(
+                "bad_group",
+                "`group` must be flat, thread, category or count_decade",
+            )
+        })?,
+    };
+    let filter = crate::params::opt_str(params, "filter")?.map(str::to_owned);
+    let threads = match crate::params::opt_array(params, "threads")? {
+        None => None,
+        Some(items) => Some(
+            items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| invalid("bad_threads", "`threads` must be an array of thread names"))?,
+        ),
+    };
+    let (strip, numbers) = read_profiler_strip(world, params)?;
+    let (range, clipped_hint) = parse_strip_range(params, &strip)?;
+    let options = RangeTableOptions {
+        mode,
+        include_empty_frames,
+        clip_to_range,
+        sort,
+        descending,
+        group,
+        filter,
+        threads,
+    };
+    let table = compute_range_table(&strip, range, clipped_hint, &options);
+    let total_rows = table.rows.len();
+    let csv_rows: Vec<_> = if all_rows_csv {
+        table.rows.clone()
+    } else {
+        table.rows.iter().take(limit).cloned().collect()
+    };
+    let rows: Vec<_> = table.rows.into_iter().take(limit).collect();
+    let mut answer = json!({
+        "first_frame": numbers.first(),
+        "newest_frame": numbers.last(),
+        "strip_frames": strip.frames.len(),
+        "strip_duration_ms": ns_to_ms_rounded(strip_extent_ns(&strip)),
+        "range_ns": [table.range.start_ns, table.range.end_ns],
+        "range_ms": [table.range_ms.0, table.range_ms.1],
+        "clipped": table.clipped,
+        "mode": table.mode.as_str(),
+        "include_empty_frames": table.include_empty_frames,
+        "clip_to_range": table.clip_to_range,
+        "sort": table.sort.as_str(),
+        "descending": table.descending,
+        "group": table.group.as_str(),
+        "frames_in_range": table.frames_in_range,
+        "total_spans_in_range": table.total_spans_in_range,
+        "total_rows": total_rows,
+        "rows": rows,
+    });
+    if want_csv {
+        let text = regia_telemetry::csv_table::range_rows_csv(&csv_rows)
+            .map_err(|err| error(protocol::INTERNAL_ERROR, "F0001", "write_failed", err.to_string()))?;
+        answer = match export_csv {
+            Some(want) => attach_csv(world, answer, "span_table", csv_rows.len(), text, want, 160)?,
+            None => attach_inline_csv(answer, csv_rows.len(), text),
+        };
+    }
+    Ok(answer)
+}
+
+/// `profiler.call_trees { span, depth?, start_ms?, end_ms?, frame_range?, frame?, frames?, threads?, clip_to_range? }`:
+/// caller and callee trees for one span name, aggregated over the multi-frame timeline range.
+/// Calls `regia_telemetry::call_tree::compute_call_trees`, the same pure function the editor uses.
+pub fn call_trees(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_telemetry::call_tree::{MAX_CALL_TREE_DEPTH, compute_call_trees};
+    let span = match crate::params::opt_str(params, "span")? {
+        Some(text) if !text.trim().is_empty() => text.to_owned(),
+        _ => return Err(invalid("bad_span", "`span` must be a non-empty string")),
+    };
+    let depth = bounded(
+        params,
+        "depth",
+        regia_telemetry::call_tree::DEFAULT_CALL_TREE_DEPTH as u64,
+        MAX_CALL_TREE_DEPTH as u64,
+        "bad_call_depth",
+    )?;
+    let threads = match crate::params::opt_array(params, "threads")? {
+        None => None,
+        Some(items) => Some(
+            items
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| invalid("bad_threads", "`threads` must be an array of thread names"))?,
+        ),
+    };
+    let clip = match crate::params::opt_bool(params, "clip_to_range") {
+        Ok(value) => value.unwrap_or(false),
+        Err(_) => {
+            return Err(invalid("bad_range", "`clip_to_range` must be true or false"));
+        }
+    };
+    let (strip, numbers) = read_profiler_strip(world, params)?;
+    let (range, clipped) = parse_strip_range(params, &strip)?;
+    let trees = compute_call_trees(&strip, range, &span, depth, threads.as_deref(), clip);
+    Ok(json!({
+        "first_frame": numbers.first(),
+        "newest_frame": numbers.last(),
+        "strip_frames": strip.frames.len(),
+        "clipped": clipped,
+        "span": trees.span,
+        "depth": trees.depth,
+        "range_ns": [trees.range_ns.0, trees.range_ns.1],
+        "callers": trees.callers,
+        "callees": trees.callees,
+    }))
+}
+
+/// `profiler.find { query, exact?, case_sensitive?, thread?, min_ms?, max_ms?, start_ms?, end_ms?, frame_range?, frame?, frames?, direction?, from?, wrap?, limit? }`:
+/// searches spans across the multi-frame timeline and steps to the next, previous, first, or last
+/// match in start-time order.
+pub fn find(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_telemetry::range_analysis::{
+        SearchCursor, SearchDirection, SpanSearchQuery, search_spans, step_search,
+    };
+    let query = crate::params::opt_str(params, "query")?
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| invalid("bad_query", "`query` must be a non-empty string"))?;
+    let exact = crate::params::opt_bool(params, "exact")?.unwrap_or(false);
+    let case_sensitive = crate::params::opt_bool(params, "case_sensitive")?.unwrap_or(false);
+    let thread = crate::params::opt_str(params, "thread")?.map(str::to_owned);
+    let min_ms = crate::params::opt_f64(params, "min_ms")?;
+    let max_ms = crate::params::opt_f64(params, "max_ms")?;
+    if min_ms.is_some_and(|v| !v.is_finite() || v < 0.0) || max_ms.is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return Err(invalid(
+            "bad_range",
+            "`min_ms` and `max_ms` must be finite non-negative numbers",
+        ));
+    }
+    let direction = match crate::params::opt_str(params, "direction")? {
+        None => SearchDirection::Next,
+        Some(text) => SearchDirection::parse(text)
+            .ok_or_else(|| invalid("bad_direction", "`direction` must be next, prev, first or last"))?,
+    };
+    let wrap = crate::params::opt_bool(params, "wrap")?.unwrap_or(false);
+    let limit = bounded(params, "limit", DEFAULT_FIND_LIMIT, MAX_RANGE_ROWS, "bad_limit")?;
+    let from = match crate::params::opt_object(params, "from")? {
+        None => None,
+        Some(map) => {
+            let thread = crate::params::opt_str(map, "thread")?
+                .ok_or_else(|| invalid("bad_from", "`from.thread` must be a string"))?
+                .to_owned();
+            let start_ns = crate::params::opt_u64(map, "start_ns")?
+                .ok_or_else(|| invalid("bad_from", "`from.start_ns` must be a non-negative integer"))?;
+            let end_ns = crate::params::opt_u64(map, "end_ns")?
+                .ok_or_else(|| invalid("bad_from", "`from.end_ns` must be a non-negative integer"))?;
+            let depth_u64 = crate::params::opt_u64(map, "depth")?
+                .ok_or_else(|| invalid("bad_from", "`from.depth` must be a non-negative integer"))?;
+            let depth =
+                u16::try_from(depth_u64).map_err(|_| invalid("bad_from", "`from.depth` is out of range"))?;
+            Some(SearchCursor {
+                thread,
+                start_ns,
+                end_ns,
+                depth,
+            })
+        }
+    };
+    let (strip, _) = read_profiler_strip(world, params)?;
+    let (range, _) = parse_strip_range(params, &strip)?;
+    let search_query = SpanSearchQuery {
+        query: query.to_owned(),
+        exact,
+        case_sensitive,
+        thread,
+        min_ms,
+        max_ms,
+        range,
+    };
+    let matches = search_spans(&strip, &search_query);
+    let total = matches.len();
+    let stepped = step_search(&matches, from.as_ref(), direction, wrap);
+    let (index, selected, wrapped, label) = match stepped {
+        Some(step) => {
+            let label = step.label();
+            (Some(step.index), Some(step.span), step.wrapped, label)
+        }
+        None => (None, None, false, format!("0 of {total}")),
+    };
+    let listed: Vec<_> = matches.into_iter().take(limit).collect();
+    Ok(json!({
+        "query": query,
+        "total": total,
+        "index": index,
+        "label": label,
+        "wrapped": wrapped,
+        "match": selected,
+        "matches": listed,
+    }))
+}
+
+/// A CSV export request on `profiler.export` (file write enabled, ADR-15790).
+#[derive(Clone, Debug)]
+struct CsvWant {
+    /// Project-relative `.csv` path, when the caller named one.
+    path: Option<String>,
+    /// The caller accepted an export larger than the confirm threshold.
+    confirm: bool,
+    /// Write `captures/profiler/{table}.csv` when the caller omitted `path`.
+    write_default: bool,
+}
+
+/// Pure inline CSV switch for read-only profiler queries (`profiler.frame`, `profiler.timeline`,
+/// `profiler.counters`, `profiler.range_table`). Never reads `path` or `confirm` and never writes
+/// files (ADR-15790).
+fn csv_inline_want(params: &Value) -> Result<bool, RpcError> {
+    match regia_telemetry::csv_table::require_csv_format(crate::params::opt_str(params, "format")?) {
+        Ok(want) => Ok(want),
+        Err(reason) => Err(invalid(reason, "`format` must be csv")),
+    }
+}
+
+/// Parses `format` (optional, defaults to `csv`), `path`, and `confirm` for `profiler.export`.
+fn csv_export_want(params: &Value) -> Result<CsvWant, RpcError> {
+    let path = crate::params::opt_str(params, "path")?;
+    let confirm = crate::params::opt_bool(params, "confirm")?;
+    if let Some(format) = crate::params::opt_str(params, "format")?
+        && regia_telemetry::csv_table::require_csv_format(Some(format)).is_err()
+    {
+        return Err(invalid("bad_format", "`format` must be csv"));
+    }
+    Ok(CsvWant {
+        path: path.map(str::to_owned),
+        confirm: confirm.unwrap_or(false),
+        write_default: true,
+    })
+}
+
+/// Adds inline `csv` and row count to a read-only profiler answer without touching the filesystem.
+fn attach_inline_csv(mut answer: Value, rows: usize, csv_text: String) -> Value {
+    if let Some(obj) = answer.as_object_mut() {
+        if obj.get("rows").is_none() {
+            obj.insert("rows".into(), json!(rows));
+        } else {
+            obj.insert("csv_rows".into(), json!(rows));
+        }
+        obj.insert("csv".into(), Value::String(csv_text));
+    }
+    answer
+}
+
+fn error_reason(err: &RpcError) -> &str {
+    err.data
+        .as_ref()
+        .and_then(|data| data.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn frame_history_rows(profiler: &FrameProfiler) -> Vec<regia_telemetry::csv_table::FrameHistoryRow> {
+    let times = profiler.frame_times();
+    let ms: Vec<f64> = times.iter().copied().map(round_ms).collect();
+    let threshold = regia_telemetry::csv_table::hitch_threshold_ms(&ms);
+    ms.into_iter()
+        .enumerate()
+        .map(|(index, ms)| {
+            let spans = profiler
+                .frame_spans(index)
+                .into_iter()
+                .take(FRAME_TIME_SPANS)
+                .map(|(name, total, _)| (name.to_owned(), round_ms(total)))
+                .collect();
+            regia_telemetry::csv_table::FrameHistoryRow {
+                index: index as u64,
+                ms,
+                hitch: regia_telemetry::csv_table::frame_is_hitch(ms, threshold),
+                spans,
+            }
+        })
+        .collect()
+}
+
+fn write_csv_under_project(world: &World, rel: &str, text: &str) -> Result<(), RpcError> {
+    if regia_core::project_path::check_relative(rel).is_err() || !rel.to_ascii_lowercase().ends_with(".csv") {
+        return Err(invalid(
+            "bad_path",
+            "`path` must be project-relative, without `..`, and end in .csv",
+        ));
+    }
+    let root = world
+        .get_resource::<regia_asset::AssetServer>()
+        .map(|server| server.project_root().to_path_buf())
+        .ok_or_else(|| {
+            missing(
+                "no_project_root",
+                "no AssetServer resource: no project root to write under",
+            )
+        })?;
+    let file = crate::req_path::project_path_in(&root, "path", rel)?;
+    regia_telemetry::csv_table::write_csv_file(&file, text)
+        .map_err(|err| error(protocol::INTERNAL_ERROR, "F0001", "write_failed", err.to_string()))
+}
+
+/// Adds `csv` and an optional `path` to `answer`. A table over the confirm threshold
+/// omits the body until `confirm` is set, and then writes the file without inlining the text.
+///
+/// When `answer` already has a `rows` array (a range table), the row count is stored as
+/// `csv_rows` so the array stays. Otherwise `rows` is the count.
+fn attach_csv(
+    world: &World,
+    mut answer: Value,
+    table: &str,
+    rows: usize,
+    csv_text: String,
+    want: CsvWant,
+    bytes_per_row: usize,
+) -> Result<Value, RpcError> {
+    let Some(obj) = answer.as_object_mut() else {
+        return Ok(answer);
+    };
+    if obj.get("rows").is_none() {
+        obj.insert("rows".into(), json!(rows));
+    } else {
+        obj.insert("csv_rows".into(), json!(rows));
+    }
+    let huge = regia_telemetry::csv_table::needs_size_confirm(rows);
+    if huge && !want.confirm {
+        obj.insert("confirm_required".into(), json!(true));
+        obj.insert(
+            "estimate_bytes".into(),
+            json!(regia_telemetry::csv_table::estimate_bytes(rows, bytes_per_row)),
+        );
+        return Ok(answer);
+    }
+    if !huge {
+        obj.insert("csv".into(), Value::String(csv_text.clone()));
+    }
+    let rel = match want.path.clone() {
+        Some(path) => Some(path),
+        None if want.write_default => Some(format!("captures/profiler/{table}.csv")),
+        None => None,
+    };
+    if let Some(rel) = rel {
+        match write_csv_under_project(world, &rel, &csv_text) {
+            Ok(()) => {
+                obj.insert("path".into(), json!(rel));
+            }
+            Err(err) if want.path.is_none() && error_reason(&err) == "no_project_root" && !huge => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(answer)
+}
+
+/// `profiler.export { table, path?, format?, confirm?, start_ms?, end_ms?, frame_range?, frame?, frames?, mode?, include_empty_frames?, clip_to_range?, sort?, descending?, group?, filter?, threads? }`:
+/// writes one profiler table as CSV. `table` is `frame_history`, `span_table`, `monitors` or
+/// `timeline_spans`. `timeline_spans` keeps spans that intersect `start_ms`/`end_ms` or
+/// `frame_range`. `format` defaults to `csv`.
+pub fn export(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let want = csv_export_want(params)?;
+    let table = crate::params::opt_str(params, "table")?.ok_or_else(|| {
+        invalid(
+            "bad_table",
+            "`table` must be frame_history, span_table, monitors or timeline_spans",
+        )
+    })?;
+    match table {
+        "frame_history" => {
+            let profiler = profiler(world)?;
+            let rows = frame_history_rows(&profiler);
+            let text = regia_telemetry::csv_table::frame_history_csv(&rows)
+                .map_err(|err| error(protocol::INTERNAL_ERROR, "F0001", "write_failed", err.to_string()))?;
+            let answer = json!({ "table": "frame_history" });
+            attach_csv(world, answer, "frame_history", rows.len(), text, want, 80)
+        }
+        "span_table" => {
+            let full = range_table_answer(world, params, true, false, Some(want))?;
+            Ok(finish_export("span_table", full))
+        }
+        "monitors" => {
+            let full = counters_inner(world, params, false, Some(want))?;
+            Ok(finish_export("monitors", full))
+        }
+        "timeline_spans" => {
+            let mut asked = params.clone();
+            if let Some(obj) = asked.as_object_mut() {
+                obj.entry("frames").or_insert(json!(MAX_FRAMES));
+                obj.entry("max_spans").or_insert(json!(MAX_TIMELINE_SPANS));
+            }
+            let full = timeline_inner(world, &asked, false, Some(want))?;
+            Ok(finish_export("timeline_spans", full))
+        }
+        _ => Err(invalid(
+            "bad_table",
+            "`table` must be frame_history, span_table, monitors or timeline_spans",
+        )),
+    }
+}
+
+fn finish_export(table: &str, full: Value) -> Value {
+    let mut answer = json!({ "table": table });
+    if let Some(obj) = answer.as_object_mut() {
+        if let Some(count) = full.get("csv_rows") {
+            obj.insert("rows".to_owned(), count.clone());
+        } else if let Some(value) = full.get("rows").filter(|value| value.is_number()) {
+            obj.insert("rows".to_owned(), value.clone());
+        }
+        for key in ["csv", "path", "confirm_required", "estimate_bytes"] {
+            if let Some(value) = full.get(key) {
+                obj.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    answer
 }
 
 #[cfg(test)]
@@ -1071,11 +1715,46 @@ mod tests {
         assert_eq!(outer["calls"], 1.0);
         assert!(report["top"].as_array().is_some_and(|t| !t.is_empty()));
         assert_eq!(report["gpu"], json!([]), "no renderer, no GPU passes");
+        let missing = call_trees(&mut world, &json!({})).expect_err("span");
+        assert_eq!(reason(&missing), "bad_span");
+        let deep = call_trees(&mut world, &json!({ "span": "agent_inner", "depth": 0 })).expect_err("depth");
+        assert_eq!(reason(&deep), "bad_call_depth");
         // Depth 1 cuts the children and counts them.
         let shallow = frame(&mut world, &json!({ "frames": 2, "depth": 1 })).expect("shallow");
         assert!(shallow["truncated"].as_u64().is_some_and(|n| n >= 1));
         let off = set_capture(&mut world, &json!({ "flame": false })).expect("off");
         assert_eq!(off["flame"], false);
+    }
+
+    /// `profiler.call_trees` names the caller and the callee of an injected span.
+    #[test]
+    fn call_trees_reports_callers_and_callees() {
+        let (mut world, profiler) = world_with_profiler();
+        set_capture(&mut world, &json!({ "timeline": true })).expect("timeline");
+        let subscriber =
+            tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), profiler.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!("tree_outer").entered();
+            {
+                let _inner = tracing::info_span!("tree_inner").entered();
+            }
+            drop(outer);
+            profiler.end_frame();
+        });
+        let trees = call_trees(&mut world, &json!({ "span": "tree_inner" })).expect("profiler.call_trees");
+        assert_eq!(trees["span"], "tree_inner");
+        assert!(trees["depth"].as_u64().is_some());
+        let callers = trees["callers"]["children"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            callers
+                .iter()
+                .any(|row| row["name"] == "tree_outer" && row["count"].as_u64().unwrap_or(0) >= 1),
+            "{trees}"
+        );
+        assert!(trees["callees"]["count"].as_u64().unwrap_or(0) >= 1, "{trees}");
     }
 
     /// `profiler.frame { since_frame }` lists every retained frame from the cursor on (a poller
@@ -1679,11 +2358,195 @@ mod tests {
             "profiler.compare",
             "profiler.timeline",
             "profiler.counters",
+            "profiler.range_table",
+            "profiler.find",
+            "profiler.call_trees",
+            "profiler.export",
         ]) {
             assert!(
                 book.contains(&format!("`{name}`")),
                 "book/agents/profiler.md lacks `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn prf_04_agent_methods_accept_csv_format() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let world = app.world_mut();
+        let missing = export(world, &json!({})).expect_err("table required");
+        assert_eq!(reason(&missing), "bad_table");
+        assert!(missing.message.contains("profiler.export") || reason(&missing) == "bad_table");
+        let gpu = export(world, &json!({ "table": "gpu_memory" })).expect_err("not a runtime table");
+        assert_eq!(reason(&gpu), "bad_table");
+        assert!(
+            !gpu.message.contains("gpu_memory"),
+            "profiler.export does not advertise gpu_memory: {}",
+            gpu.message
+        );
+        let bad = export(world, &json!({ "table": "frame_history", "format": "json" })).expect_err("format");
+        assert_eq!(reason(&bad), "bad_format");
+        let early = frame(world, &json!({ "format": "tsv" })).expect_err("format");
+        assert_eq!(reason(&early), "bad_format");
+        world.insert_resource(regia_telemetry::SpanProfiler(FrameProfiler::new()));
+        let answer = export(world, &json!({ "table": "frame_history", "format": "csv" })).expect("export");
+        let csv = answer["csv"].as_str().expect("csv body");
+        assert!(csv.starts_with("index,ms,hitch,spans\r\n"), "{csv}");
+        assert_eq!(answer["rows"], 0);
+        assert_eq!(answer["table"], "frame_history");
+        let framed = frame(world, &json!({ "format": "csv" })).expect("frame csv");
+        assert!(
+            framed["csv"]
+                .as_str()
+                .is_some_and(|text| text.contains("index,ms,hitch,spans"))
+        );
+        assert!(framed.get("flame_enabled").is_some(), "json fields stay");
+        let plain = frame(world, &json!({})).expect("plain");
+        assert!(plain.get("csv").is_none(), "absent format keeps the json answer");
+        let monitors = counters(world, &json!({ "format": "csv" })).expect("counters");
+        assert!(
+            monitors["csv"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("counter,last,min,max,avg"))
+        );
+        assert!(monitors.get("names").is_some());
+    }
+
+    /// `profiler.export` of `timeline_spans` drops spans that end at or before `end_ms`.
+    #[test]
+    fn prf_04_export_timeline_spans_clips_to_start_and_end_ms() {
+        let (mut world, profiler) = world_with_profiler();
+        set_capture(&mut world, &json!({ "timeline": true })).expect("on");
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            profiler.clone(),
+        ));
+        tracing::dispatcher::with_default(&dispatch, || {
+            {
+                let _span = tracing::info_span!("csv_clip_early").entered();
+            }
+            profiler.end_frame();
+            {
+                let _span = tracing::info_span!("csv_clip_late").entered();
+            }
+            profiler.end_frame();
+        });
+        let view = timeline(&mut world, &json!({ "frames": 2 })).expect("timeline");
+        let frames = view["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 2, "{view}");
+        let boundary_ns = frames[1]["start_ns"].as_u64().expect("second frame start");
+        assert!(boundary_ns > 0, "the second frame starts after the first");
+        let end_ms = boundary_ns as f64 / 1.0e6;
+        let clipped = export(
+            &mut world,
+            &json!({
+                "table": "timeline_spans",
+                "format": "csv",
+                "start_ms": 0.0,
+                "end_ms": end_ms,
+                "frames": 2
+            }),
+        )
+        .expect("clipped export");
+        let csv = clipped["csv"].as_str().expect("csv");
+        let (_, rows) = regia_telemetry::csv_table::parse_csv_table(csv).expect("parse");
+        let names: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row.get(1).map(String::as_str))
+            .collect();
+        assert!(
+            names.contains(&"csv_clip_early"),
+            "the first frame stays inside 0..{end_ms}: {names:?}"
+        );
+        assert!(
+            !names.contains(&"csv_clip_late"),
+            "the second frame starts at {boundary_ns} ns and must be clipped: {names:?}"
+        );
+        let open = export(
+            &mut world,
+            &json!({ "table": "timeline_spans", "format": "csv", "frames": 2 }),
+        )
+        .expect("unclipped export");
+        let open_csv = open["csv"].as_str().expect("open csv");
+        assert!(
+            open_csv.contains("csv_clip_late"),
+            "without a range both frames are written: {open_csv}"
+        );
+    }
+
+    /// ADR-15790: pure read methods (`profiler.frame`, `profiler.counters`, `profiler.timeline`,
+    /// `profiler.range_table`) inline CSV and never write files even under an active project root,
+    /// whereas `profiler.export` writes the file.
+    #[test]
+    fn prf_04_read_methods_never_write_csv_files_while_export_writes() {
+        let base = regia_test_utils::unique_temp_dir("agent-profiler-pure-read-csv");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(regia_asset::AssetPlugin {
+            settings: regia_asset::AssetServerSettings {
+                project_root: base.clone(),
+                platform: "linux".into(),
+                content_dir: None,
+            },
+        });
+        let world = app.world_mut();
+        let prof = FrameProfiler::new();
+        world.insert_resource(regia_telemetry::SpanProfiler(prof.clone()));
+        set_capture(world, &json!({ "timeline": true })).expect("timeline on");
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            prof.clone(),
+        ));
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _span = tracing::info_span!("pure_read_span").entered();
+            prof.end_frame();
+        });
+
+        let fr = frame(
+            world,
+            &json!({ "format": "csv", "path": "captures/profiler/should_not_exist.csv" }),
+        )
+        .expect("frame csv");
+        assert!(fr["csv"].as_str().is_some());
+        assert!(fr.get("path").is_none());
+        let co = counters(
+            world,
+            &json!({ "format": "csv", "path": "captures/profiler/should_not_exist.csv" }),
+        )
+        .expect("counters csv");
+        assert!(co["csv"].as_str().is_some());
+        assert!(co.get("path").is_none());
+        let tl = timeline(
+            world,
+            &json!({ "format": "csv", "path": "captures/profiler/should_not_exist.csv" }),
+        )
+        .expect("timeline csv");
+        assert!(tl["csv"].as_str().is_some());
+        assert!(tl.get("path").is_none());
+        let rt = range_table(
+            world,
+            &json!({ "format": "csv", "path": "captures/profiler/should_not_exist.csv" }),
+        )
+        .expect("range_table csv");
+        assert!(rt["csv"].as_str().is_some());
+        assert!(rt.get("path").is_none());
+        assert!(
+            !base.join("captures/profiler/should_not_exist.csv").exists(),
+            "read methods must not write files"
+        );
+        assert!(
+            !base.join("captures/profiler/frame_history.csv").exists(),
+            "read methods must not write default export paths"
+        );
+
+        let exported = export(
+            world,
+            &json!({ "table": "frame_history", "path": "captures/profiler/explicit.csv" }),
+        )
+        .expect("export writes");
+        assert_eq!(exported["path"], "captures/profiler/explicit.csv");
+        assert!(base.join("captures/profiler/explicit.csv").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

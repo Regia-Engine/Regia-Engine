@@ -54,7 +54,7 @@ Host fields:
 | `seats[].frame_lag_ticks` | Frames built that the seat has not acknowledged: about a round trip in ticks. Rising without bound means the seat stopped acknowledging. |
 | `seats[].inputs_missing`, `inputs_late`, `inputs_too_far_ahead` | Ticks built without the seat's input (gap ticks excluded); inputs whose first copy arrived after their frame; inputs refused for being at or past the host's input buffer. |
 | `seats[].lateness_p99_us`, `loss_run_p99`, `delay_need_ticks` | The seat's input lateness p99 over the last window; the loss delay of its link in ticks (the larger direction): the delay that all but 0.5 % of the direction's datagrams stay within, from how often the link loses and how long its runs are, never above the longest run of the last minute (0 on a link that loses under 0.5 %); and the delay the seat alone needs. |
-| `seats[].extra_lead_ticks` | Ticks the seat stamps ahead of the frame delay (`DelayPolicy::PerSeat`). |
+| `seats[].extra_lead_ticks` | Ticks the seat stamps ahead of the frame delay (`DelayPolicy::PerSeat`, or a rollback seat lead with `LockstepConfig::rollback_seat_lead`); 0 otherwise. |
 | `seats[].resyncs`, `self_heals`, `resyncing` | Counted state transfers; self-check repairs; the seat's votes are ignored until one matches the reference again. |
 | `seats[].stream_frames`, `lagging` | Frames handed to the stream for the seat; the seat fell behind the frame log and needs a state transfer. |
 | `desync_reports`, `last_desync` | Probe reports so far, and the newest: `{checkpoint, voter, reference, first_diverged_tick, last_agreed_tick, subsystem, subsystems}` (spec 120 § 7.6, ADR-8211). `subsystem` is the first diverged subsystem; `null` when the game hashes with `report_hash` only (no rows), when only the world hash differs, or when the rows were gone. |
@@ -230,7 +230,7 @@ wait_until net.lockstep {"endpoint":"seat2"}: endpoints[0].catching_up == false
 ## Tests and the soak
 
 - `cargo test -p regia_net --lib lockstep`: the core on virtual-time links (redundancy, delay switches, host input,
-  stream fallback, hostile bytes, the quorum rules). `lockstep::tests::sessions` holds the DO27 session scenarios: a
+  stream fallback, hostile bytes, the quorum rules). `lockstep::tests::sessions` holds the partner game session scenarios: a
   silent seat never blocks the frame, late inputs merged with no press lost or doubled, a clean leave and the match
   end on the same tick everywhere, a killed seat removed at the timeout while the match ticks on, 3 s and 8 s stalls
   kept and 12 s past a 10 s timeout ejected, a slow loader kept inside the grace, a reconnect after 15 s in step within
@@ -257,32 +257,11 @@ wait_until net.lockstep {"endpoint":"seat2"}: endpoints[0].catching_up == false
 - `cargo test -p regia_net_soak --test lockstep_golden`: the cross-architecture pin. Run it on every platform; the
   digest must be the same number everywhere.
 
-### Per-system vectors and DO27's steering golden (ADR-8307)
+### Per-system vectors
 
-`regia_net_soak::vectors::drive_vectors` steps a game's per-system hash vector (one `u64` per system and tick)
-through `LockstepHost` and `LockstepSeat` in memory: implement `VectorWorld` (`Clone` is the snapshot; `step` returns
-the tick's words, or `None` for a frame that stepped nothing), give one input closure and one world per seat, and read
-`VectorRun`: each seat's rows (`in_step(ticks)`), the verdicts, the host's first-diverged frames and the per-system
-probes (`VectorProbe`: row and system of the first difference, taken when a transfer was ordered).
-`VectorDrive::fixed_delay(seats, ticks)` keeps the input delay at 4 ticks, so capture `k` is stepped at frame `4 + k`.
-`VectorText::parse` / `encode` read and write the golden text form (`# header`, then `<row from 1> <16 hex digits>
-...`); error codes `vector_no_header`, `vector_bad_row_number`, `vector_bad_word`, `vector_ragged`. `first_divergence`
-names the first row and system two runs differ at: run it against a golden to bisect a mismatch.
-
-DO27's regia-absorb-3 steering golden (`tests/fixtures/do27/steering-1200.txt`, SHA-256
-`535ce827795375e623e64317e41ddfa118a5d0eb33c956d1b001c52fa235dbb5`) is replayed through it:
-
-- `do27_steering_golden_words_through_the_lockstep_driver_keep_their_sha`: 8 seats, the two driven hulls' stick script
-  as seats 0 and 1's inputs, each frame's inputs checked against the script, the recorded words returned; the rows must
-  match the golden and hash to its SHA-256 on every platform.
-- `a_drifted_system_word_is_named_with_its_tick_and_repaired_through_the_driver`: seat 3's `ai` word drifts at tick
-  777; the verdict at checkpoint 810 names seat 3, the probe locates frame 781 and row 777 / `ai`, and the transfer
-  brings the seat back to the golden.
-- `do27_steering_golden_through_the_lockstep_driver_matches_its_sha` stays ignored: the words fold DO27's whole game
-  state, so only DO27's simulation can recompute them. DO27 runs that check in its repository with its own
-  `VectorWorld`.
-- `cargo xtask det-scan`: the lockstep module and the sample simulation are on the lockstep closure
-  (`docs/ci/lockstep-closure.toml`, `[[module]]` rows).
+`regia_net_soak::vectors::drive_vectors` sends host-supplied fixed-tick inputs and per-system
+state words through the lockstep driver. Use independently retained host fixtures to compare
+serialized inputs and state hashes. Host game simulations and their content stay in the host repository.
 
 ## Rollback lockstep
 
@@ -297,7 +276,11 @@ for, not dropped. A seat whose median input arrives more than the window late (i
 plus the window plus its clock lead cover) is not held for: holding could not bring most of its inputs in and would
 make every other seat wait at its window's edge. That seat's inputs are merged late, so it alone pays for its link
 (`seats[].hold_released` on the host's row; ADR-8855, KI-NT-038). `LockstepConfig::release_slow_seat_hold = false`
-keeps the pure hold: every seat waits for the slowest.
+keeps the pure hold: every seat waits for the slowest. `LockstepConfig::rollback_seat_lead = true` (default off) lets a
+released seat whose clock lead is used up stamp its inputs ahead, up to `max_extra_lead_ticks` (at most the delay plus
+two windows), so they reach the host before their frames; that seat pays in local input latency instead (ADR-14246).
+The host's row shows that lead as `seats[].extra_lead_ticks`; with the seat's inputs on time again,
+`seats[].hold_released` goes back to false and `seats[].inputs_late_merged` stops rising.
 
 A seat's `net.lockstep` row adds (a host reports `rollback_window_ticks` only):
 

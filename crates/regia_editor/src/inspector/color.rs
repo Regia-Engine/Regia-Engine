@@ -429,12 +429,14 @@ fn picker_body(
                          label: &str,
                          outcome: &mut PickerOutcome|
              -> bool {
-                let response = ui.add(
-                    egui::DragValue::new(value)
-                        .range(range)
-                        .speed(speed)
-                        .prefix(format!("{label} ")),
-                );
+                let response = super::number_steps::drag(ui, value, speed, |ui, v| {
+                    ui.add(
+                        egui::DragValue::new(v)
+                            .range(range)
+                            .speed(speed)
+                            .prefix(format!("{label} ")),
+                    )
+                });
                 let response = crate::a11y_audit::name(
                     response,
                     egui::WidgetType::DragValue,
@@ -515,13 +517,15 @@ fn picker_body(
         if hdr {
             ui.horizontal(|ui| {
                 let (base, mut ev) = split_intensity([rgba[0], rgba[1], rgba[2]]);
-                let response = ui.add(
-                    egui::DragValue::new(&mut ev)
-                        .range(EV_RANGE)
-                        .speed(0.05)
-                        .prefix("Intensity ")
-                        .suffix(" EV"),
-                );
+                let response = super::number_steps::drag(ui, &mut ev, 0.05, |ui, v| {
+                    ui.add(
+                        egui::DragValue::new(v)
+                            .range(EV_RANGE)
+                            .speed(0.05)
+                            .prefix("Intensity ")
+                            .suffix(" EV"),
+                    )
+                });
                 let response = crate::a11y_audit::name(
                     response,
                     egui::WidgetType::DragValue,

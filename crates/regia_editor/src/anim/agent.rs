@@ -108,6 +108,38 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         ),
         (
             m(
+                "editor.anim_preview_morphs",
+                "anim_preview_morphs",
+                "List or set the morph target weights the animation preview draws its mesh with (view state, not undoable).",
+                &const {
+                    [
+                        p(
+                            "view",
+                            "string",
+                            true,
+                            "graph | clip | blend_space | montage | retarget_source | retarget_target.",
+                        ),
+                        p(
+                            "weights",
+                            "object",
+                            false,
+                            "{ target name: weight from 0 to 1 }; 0 releases a target.",
+                        ),
+                        p(
+                            "reset",
+                            "boolean",
+                            false,
+                            "Set every weight to 0 before applying `weights`.",
+                        ),
+                    ]
+                },
+                "{ mesh_ready, targets: [{ name, weight }] }",
+                true,
+            ),
+            super::preview_mesh::morphs_agent as Handler,
+        ),
+        (
+            m(
                 "editor.anim_open",
                 "anim_open",
                 "Open a .animgraph.ron in the anim graph editor, or start a new graph (create: true).",
@@ -615,6 +647,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             false,
                             "resize: time-scale the cropped clip to `end` instead of cropping (the Alt-drag).",
                         ),
+                        p(
+                            "duration",
+                            "number",
+                            false,
+                            "add_notify / set_notify: window length in seconds; 0 or null makes an instant notify. A window keeps at least 1/30 s and is cut at the clip end (error bad_notify_duration for a negative or non-finite value).",
+                        ),
                         p("speed", "number", false, "preview: playback speed, 0.1..=4."),
                         p("loop", "string", false, "preview: once | loop | ping_pong."),
                         p(
@@ -826,7 +864,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.capture_panel",
                 "capture_panel",
-                "Render an editor panel offscreen: anim_graph, anim_clip, anim_skeleton, anim_montage, anim_retarget, undo_history, safe_mode, match_rules, world_settings, logic_graph (the open logic graph), procgen_graph (the open procedural graph), problems, audio_mixer or rig_graph (the open Rig Graph).",
+                "Render an editor panel offscreen: anim_graph, anim_clip, anim_skeleton, anim_montage, anim_retarget, undo_history, safe_mode, match_rules, world_settings, logic_graph (the open logic graph), procgen_graph (the open procedural graph), problems, audio_mixer, rig_graph (the open Rig Graph) or dsp_graph (the open DSP Graph).",
                 &const {
                     [
                         p("panel", "string", true, "Panel name."),
@@ -1064,7 +1102,170 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             ),
             anim_new_clip as Handler,
         ),
+        (
+            m(
+                "editor.curve_extrapolation",
+                "curve_extrapolation",
+                "Read or set how clip-panel curves continue before their first key and after their last (hold, linear, loop, loop_with_offset, ping_pong), and sample them at given times, inside or outside the keyed span. Setting several curves is one undo entry; none when nothing changes. Errors: unknown_curve, curve_extrapolation_bad_mode, curve_extrapolation_bad_sample.",
+                &const {
+                    [
+                        p(
+                            "curves",
+                            "array",
+                            true,
+                            "Curve keys from editor.curve_view { panel: \"anim_clip\" } (curve:<name>, property:<path>).",
+                        ),
+                        p(
+                            "pre",
+                            "string",
+                            false,
+                            "Before the first key: hold | linear | loop | loop_with_offset | ping_pong.",
+                        ),
+                        p("post", "string", false, "After the last key: the same modes."),
+                        p(
+                            "sample",
+                            "array",
+                            false,
+                            "Times in seconds to sample each curve at (at most 256, finite).",
+                        ),
+                    ]
+                },
+                "{ curves: [{ key, pre, post, first, last, samples: [{ time, value, extrapolated }] }], changed }",
+                true,
+            ),
+            curve_extrapolation as Handler,
+        ),
     ]
+}
+
+/// The most times one `editor.curve_extrapolation` call samples.
+const MAX_CURVE_SAMPLES: usize = 256;
+
+fn curve_extrapolation(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_animation::curve::CurveExtrapolation;
+    let mode = |side: &str| -> Result<Option<CurveExtrapolation>, RpcError> {
+        match params.get(side) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .and_then(CurveExtrapolation::from_name)
+                .map(Some)
+                .ok_or_else(|| {
+                    coded(
+                        "curve_extrapolation_bad_mode",
+                        format!("unknown {side} mode {v}"),
+                        "hold | linear | loop | loop_with_offset | ping_pong",
+                    )
+                }),
+        }
+    };
+    let (pre, post) = (mode("pre")?, mode("post")?);
+    let times = match params.get("sample") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let bad_sample = || {
+                coded(
+                    "curve_extrapolation_bad_sample",
+                    "`sample` must be an array of at most 256 finite numbers",
+                    "pass times in seconds, e.g. [-0.5, 0.0, 2.5]",
+                )
+            };
+            let list = v.as_array().ok_or_else(bad_sample)?;
+            if list.len() > MAX_CURVE_SAMPLES {
+                return Err(bad_sample());
+            }
+            list.iter()
+                .map(|t| t.as_f64().map(|t| t as f32).filter(|t| t.is_finite()))
+                .collect::<Option<Vec<f32>>>()
+                .ok_or_else(bad_sample)?
+        }
+    };
+    let keys: Vec<String> = params
+        .get("curves")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .ok_or_else(|| bad("`curves` must be an array of curve keys"))?;
+    let listed = listed_curves(world, "anim_clip")?;
+    let mut targets = Vec::with_capacity(keys.len());
+    for key in &keys {
+        if !listed.iter().any(|(k, _, _)| k == key) {
+            return Err(coded(
+                "unknown_curve",
+                format!("the anim_clip panel lists no curve {key:?}"),
+                "call editor.curve_view { panel: \"anim_clip\" } for the keys",
+            ));
+        }
+        let target = match key.split_once(':') {
+            Some(("property", name)) => (true, name.to_string()),
+            Some((_, name)) => (false, name.to_string()),
+            None => (false, key.clone()),
+        };
+        targets.push(target);
+    }
+    let (clip, imported) = {
+        let mut e = editor(world);
+        let e = &mut *e;
+        let rig = e.rig_or_demo().clone();
+        let clip = e.ui.clip.clone().or_else(|| rig.clip_names().first().cloned());
+        let imported = clip.as_deref().and_then(|c| rig.clip(c)).map(|c| (**c).clone());
+        (clip, imported)
+    };
+    let curves_of = |world: &mut World| -> Vec<Curve> {
+        let e = editor(world);
+        let edits = clip.as_deref().and_then(|c| e.docs.edits.clip(c));
+        targets
+            .iter()
+            .filter_map(|(property, name)| {
+                let edits = edits?;
+                if *property {
+                    edits
+                        .property_tracks
+                        .iter()
+                        .find(|t| &t.path == name)
+                        .map(|t| t.curve.clone())
+                } else {
+                    edits
+                        .curves
+                        .iter()
+                        .find(|c| &c.name == name)
+                        .map(|c| c.curve.clone())
+                }
+            })
+            .collect()
+    };
+    let before = curves_of(world);
+    let changed = before
+        .iter()
+        .any(|c| pre.is_some_and(|m| m != c.pre) || post.is_some_and(|m| m != c.post));
+    if changed && let Some(imported) = imported.as_ref() {
+        let pending = super::clip_panel::curve_extrapolation_edit(imported, targets.clone(), pre, post);
+        edit(world, &pending.label, None, pending.change).map_err(bad)?;
+    }
+    let after = curves_of(world);
+    let curves = keys
+        .iter()
+        .zip(&after)
+        .map(|(key, curve)| {
+            let span = (!curve.keys.is_empty())
+                .then(|| (curve.keys[0].location, curve.keys[curve.keys.len() - 1].location));
+            let samples = times
+                .iter()
+                .map(|&t| {
+                    let extrapolated = span.is_some_and(|(a, b)| t < a || t > b);
+                    json!({ "time": t, "value": curve.value_at(t), "extrapolated": extrapolated })
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "key": key,
+                "pre": curve.pre.name(),
+                "post": curve.post.name(),
+                "first": span.map(|s| s.0),
+                "last": span.map(|s| s.1),
+                "samples": samples,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "curves": curves, "changed": changed }))
 }
 
 fn bad(message: impl Into<String>) -> RpcError {
@@ -2535,14 +2736,39 @@ fn anim_clip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let keys = params.get("keys").cloned();
     let end = params.get("end").and_then(Value::as_f64).map(|v| v as f32);
     let stretch = params.get("stretch").and_then(Value::as_bool).unwrap_or(false);
+    // `Some(None)`: make the notify instant; `Some(Some(d))`: a window of `d` seconds.
+    let duration = match params.get("duration") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => match v.as_f64().map(|d| d as f32) {
+            Some(d) if d.is_finite() && d >= 0.0 => Some((d > 0.0).then_some(d)),
+            _ => {
+                return Err(coded(
+                    "bad_notify_duration",
+                    format!("notify duration {v} is not a finite length of 0 s or more"),
+                    "pass seconds >= 0; 0 or null makes an instant notify",
+                ));
+            }
+        },
+    };
+    // A window keeps at least one frame and ends at the clip end at the latest (the drag rules).
+    let clip_duration = imported.duration;
+    let window = move |time: f32, d: Option<f32>| {
+        d.map(|d| {
+            let longest = (clip_duration - time).max(super::clip_panel::NOTIFY_STEP);
+            d.clamp(super::clip_panel::NOTIFY_STEP, longest)
+        })
+    };
     edit(world, &format!("clip {clip} {op}"), None, |d| {
         let edits = super::clip_panel::clip_edits_mut(d, &imported);
         match op.as_str() {
             "add_notify" => {
+                let time = time.ok_or("`time` is required")?;
                 edits.notifies.push(Notify {
-                    time: time.ok_or("`time` is required")?,
+                    time,
                     name: name.ok_or("`name` is required")?,
                     payload,
+                    duration: window(time, duration.flatten()),
                 });
                 edits.notifies.sort_by(|a, b| a.time.total_cmp(&b.time));
                 Ok(())
@@ -2560,6 +2786,9 @@ fn anim_clip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 }
                 if payload.is_some() {
                     n.payload = payload;
+                }
+                if let Some(d) = duration {
+                    n.duration = window(n.time, d);
                 }
                 Ok(())
             }
@@ -3455,6 +3684,7 @@ fn capture_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let audio_mixer = name == "audio_mixer";
     // The Rig Graph panel and its posing viewport (spec 104 § 7, ADR-10769).
     let rig_graph = name == "rig_graph";
+    let dsp_graph = name == "dsp_graph";
     if panel.is_none()
         && !history
         && !recovery
@@ -3465,9 +3695,10 @@ fn capture_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         && !problems
         && !audio_mixer
         && !rig_graph
+        && !dsp_graph
     {
         return Err(bad(format!(
-            "unknown panel {name:?} (anim_graph | anim_clip | anim_skeleton | anim_montage | anim_retarget | undo_history | safe_mode | match_rules | world_settings | logic_graph | procgen_graph | problems | audio_mixer | rig_graph)"
+            "unknown panel {name:?} (anim_graph | anim_clip | anim_skeleton | anim_montage | anim_retarget | undo_history | safe_mode | match_rules | world_settings | logic_graph | procgen_graph | problems | audio_mixer | rig_graph | dsp_graph)"
         )));
     }
     let strip = params.get("strip").and_then(Value::as_str);
@@ -3510,6 +3741,8 @@ fn capture_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 crate::audio_mixer_panel::audio_mixer_panel(ui, world);
             } else if rig_graph {
                 crate::rig_graph_panel::panel::rig_graph_panel(ui, world);
+            } else if dsp_graph {
+                crate::dsp::dsp_graph_panel(ui, world);
             } else {
                 crate::safe_mode::banner(ui, world);
             }
@@ -4207,6 +4440,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "move".into(),
@@ -4215,6 +4451,9 @@ mod tests {
                     keys: Channel::Vec3(vec![Vec3Key::new(0.0, [0.0, 0.0, 0.0], Ease::Linear)]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
             ],
             ..Sequence::default()
@@ -4712,6 +4951,9 @@ mod tests {
                 ),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };
@@ -4798,6 +5040,9 @@ mod tests {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };
@@ -4836,5 +5081,165 @@ mod tests {
         assert_eq!(values(&world, 2), vec![170.0, 178.0, 184.0, 190.0, 195.0]);
         assert_eq!(values(&world, 0), vec![0.0, 10.0, 0.0, 10.0, 0.0]);
         assert_eq!(values(&world, 1), vec![0.0, 2.0, 2.0, 2.0, 0.0]);
+    }
+
+    /// ANI-02: `editor.curve_extrapolation` sets the before/after modes on two clip curves as one
+    /// undo entry, samples them outside their keys, and refuses unknown modes and bad samples.
+    #[test]
+    fn curve_extrapolation_agent_sets_samples_and_undoes() {
+        let mut world = world();
+        call(&mut world, "editor.anim_rig", json!({ "source": "demo" })).expect("rig");
+        for name in ["Lean", "Bob"] {
+            call(
+                &mut world,
+                "editor.anim_clip",
+                json!({ "clip": "Walk", "op": "set_curve", "name": name,
+                        "keys": [[1.0, 0.0, "linear"], [2.0, 1.0, "linear"]] }),
+            )
+            .expect("curve");
+        }
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Walk".into());
+        let depth = |world: &World| {
+            world
+                .get_resource::<crate::command::UndoStack>()
+                .map_or(0, |s| s.undo_depth())
+        };
+        let before = depth(&world);
+        let out = call(
+            &mut world,
+            "editor.curve_extrapolation",
+            json!({ "curves": ["curve:Lean", "curve:Bob"], "pre": "linear", "post": "ping_pong",
+                    "sample": [0.5, 1.5, 2.5, 3.0] }),
+        )
+        .expect("set");
+        assert_eq!(out["changed"], true, "{out}");
+        assert_eq!(depth(&world), before + 1, "one undo entry for both curves");
+        for curve in out["curves"].as_array().expect("curves") {
+            assert_eq!(curve["pre"], "linear", "{out}");
+            assert_eq!(curve["post"], "ping_pong", "{out}");
+            assert_eq!(
+                (curve["first"].as_f64(), curve["last"].as_f64()),
+                (Some(1.0), Some(2.0))
+            );
+            let samples = curve["samples"].as_array().expect("samples");
+            let values: Vec<f64> = samples.iter().filter_map(|s| s["value"].as_f64()).collect();
+            let outside: Vec<bool> = samples
+                .iter()
+                .filter_map(|s| s["extrapolated"].as_bool())
+                .collect();
+            assert_eq!(outside, vec![true, false, true, true], "{out}");
+            for (got, want) in values.iter().zip([-0.5, 0.5, 0.5, 0.0]) {
+                assert!((got - want).abs() < 1e-5, "{values:?}");
+            }
+        }
+
+        let again = call(
+            &mut world,
+            "editor.curve_extrapolation",
+            json!({ "curves": ["curve:Lean"], "post": "ping_pong" }),
+        )
+        .expect("same");
+        assert_eq!(again["changed"], false, "{again}");
+        assert_eq!(depth(&world), before + 1, "no entry when nothing changes");
+
+        assert!(crate::command::undo_world(&mut world));
+        let read = call(
+            &mut world,
+            "editor.curve_extrapolation",
+            json!({ "curves": ["curve:Lean", "curve:Bob"] }),
+        )
+        .expect("read");
+        for curve in read["curves"].as_array().expect("curves") {
+            assert_eq!(
+                (curve["pre"].as_str(), curve["post"].as_str()),
+                (Some("hold"), Some("hold"))
+            );
+        }
+
+        let code = |err: RpcError| {
+            err.data
+                .as_ref()
+                .and_then(|d| d["code"].as_str().map(str::to_string))
+        };
+        let err = call(
+            &mut world,
+            "editor.curve_extrapolation",
+            json!({ "curves": ["curve:Lean"], "pre": "bounce" }),
+        )
+        .expect_err("mode");
+        assert_eq!(code(err).as_deref(), Some("curve_extrapolation_bad_mode"));
+        let err = call(
+            &mut world,
+            "editor.curve_extrapolation",
+            json!({ "curves": ["curve:Lean"], "sample": [0.0, "x"] }),
+        )
+        .expect_err("sample");
+        assert_eq!(code(err).as_deref(), Some("curve_extrapolation_bad_sample"));
+        let err = call(
+            &mut world,
+            "editor.curve_extrapolation",
+            json!({ "curves": ["curve:Nope"] }),
+        )
+        .expect_err("unknown");
+        assert_eq!(code(err).as_deref(), Some("unknown_curve"));
+    }
+
+    /// ANI-06: `editor.anim_clip` sets a notify's window length, clamps it to the clip, clears it
+    /// with 0, and refuses a negative length.
+    #[test]
+    fn anim_clip_notify_duration_sets_clamps_and_clears_a_window() {
+        let mut world = world();
+        call(&mut world, "editor.anim_rig", json!({ "source": "demo" })).expect("rig");
+        let out = call(
+            &mut world,
+            "editor.anim_clip",
+            json!({ "clip": "Walk", "op": "add_notify", "time": 0.1, "name": "Swing", "duration": 0.2 }),
+        )
+        .expect("add");
+        let clip_len = out["duration"].as_f64().expect("clip length") as f32;
+        let window = |world: &World| {
+            let e = world.resource::<AnimEditor>();
+            let edits = e.docs.edits.clip("Walk").expect("edits");
+            let n = edits
+                .notifies
+                .iter()
+                .position(|n| n.name == "Swing")
+                .expect("notify");
+            (n, edits.notifies[n].duration)
+        };
+        let (index, duration) = window(&world);
+        assert!(duration.is_some_and(|d| (d - 0.2).abs() < 1e-6), "{duration:?}");
+
+        call(
+            &mut world,
+            "editor.anim_clip",
+            json!({ "clip": "Walk", "op": "set_notify", "index": index, "duration": 1000.0 }),
+        )
+        .expect("long");
+        let (_, duration) = window(&world);
+        let longest = (clip_len - 0.1).max(super::super::clip_panel::NOTIFY_STEP);
+        assert!(
+            duration.is_some_and(|d| (d - longest).abs() < 1e-5),
+            "{duration:?} vs {longest}"
+        );
+
+        call(
+            &mut world,
+            "editor.anim_clip",
+            json!({ "clip": "Walk", "op": "set_notify", "index": index, "duration": 0.0 }),
+        )
+        .expect("clear");
+        assert_eq!(window(&world).1, None, "0 makes the notify instant");
+
+        let err = call(
+            &mut world,
+            "editor.anim_clip",
+            json!({ "clip": "Walk", "op": "set_notify", "index": index, "duration": -1.0 }),
+        )
+        .expect_err("negative");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("bad_notify_duration")
+        );
     }
 }

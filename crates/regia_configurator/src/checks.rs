@@ -692,6 +692,12 @@ fn resolution(r: &Value, at: &str, out: &mut Vec<ContractError>) {
             why,
         ));
     };
+    if !matches!(
+        s(r, "cart_mode"),
+        Some(crate::STOREFRONT_CART_MODE | "manual_line")
+    ) {
+        bad("cart_mode", "expected `storefront_lines` or `manual_line`");
+    }
     if orderable {
         if null("variant_key") {
             bad("variant_key", "an orderable resolution names its variant");
@@ -708,8 +714,8 @@ fn resolution(r: &Value, at: &str, out: &mut Vec<ContractError>) {
             bad("reasons", "an orderable resolution has no refusal reasons");
         }
         match s(r, "cart_mode") {
-            Some("shopify_lines") if lines.is_empty() => {
-                bad("cart_lines", "`shopify_lines` needs cart lines")
+            Some(crate::STOREFRONT_CART_MODE) if lines.is_empty() => {
+                bad("cart_lines", "`storefront_lines` needs cart lines")
             }
             Some("manual_line") if null("made_to_order_line") => {
                 bad("made_to_order_line", "`manual_line` needs the made-to-order line")

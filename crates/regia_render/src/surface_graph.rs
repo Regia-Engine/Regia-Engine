@@ -84,6 +84,23 @@ pub const UV1_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayo
 /// Bytes of the graph parameter block appended to the material uniform.
 pub const GRAPH_PARAM_BYTES: usize = GRAPH_PARAM_SLOTS * 16;
 
+/// Maximum distinct shared parameter sets one material graph may read (MAT-07, ADR-14897).
+pub const MAX_SHARED_PARAM_SETS: usize = 4;
+
+/// Total `vec4<f32>` slots in the renderer's shared material parameter uniform table (16 KiB,
+/// within the downlevel uniform buffer limit on all platforms). Slot 0 is reserved as zero.
+pub const SHARED_PARAM_TABLE_SLOTS: usize = 1024;
+
+/// Byte size of the shared material parameter uniform buffer (`16 KiB`).
+pub const SHARED_PARAM_TABLE_BYTES: usize = SHARED_PARAM_TABLE_SLOTS * 16;
+
+/// Bytes of `shared_bases: vec4<u32>` appended after the graph parameter block in `LabMaterial`
+/// / `GraphMaterial`.
+pub const GRAPH_SHARED_BASES_BYTES: usize = 16;
+
+/// Total extra bytes appended after `GpuMaterial` for a graph material (`graph` + `shared_bases`).
+pub const GRAPH_MATERIAL_EXTRA_BYTES: usize = GRAPH_PARAM_BYTES + GRAPH_SHARED_BASES_BYTES;
+
 /// One texture bound by a graph material.
 ///
 /// Upload order: [`Self::dynamic`], then [`Self::shared`], then [`Self::compressed`] when the
@@ -274,6 +291,9 @@ pub struct SurfaceGraph {
     pub params: [[f32; 4]; GRAPH_PARAM_SLOTS],
     /// Textures by slot; an empty slot binds white.
     pub textures: [Option<GraphTexture>; GRAPH_TEXTURE_SLOTS],
+    /// Shared parameter set keys (project-relative `.matparams.ron` paths or registered names)
+    /// referenced by this graph in local set-slot order `0..MAX_SHARED_PARAM_SETS`.
+    pub shared_sets: [Option<Arc<str>>; MAX_SHARED_PARAM_SETS],
 }
 
 impl SurfaceGraph {
@@ -295,6 +315,7 @@ impl SurfaceGraph {
             max_vertex_offset: 0.0,
             params: [[0.0; 4]; GRAPH_PARAM_SLOTS],
             textures: Default::default(),
+            shared_sets: Default::default(),
         }
     }
 

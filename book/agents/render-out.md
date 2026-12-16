@@ -33,7 +33,7 @@ the window and the output size.
     [Scene-linear EXR frames](#scene-linear-exr-frames-format-exr). For a deeper display image use
     `bit_depth: 16` (16-bit PNG).
   - `hud` (default true) draws the game UI; `layout` is `auto` (by orientation), `landscape` or
-    `portrait`. Author one `UiRoot` per layout and tag it `UiVariant` (see the DO27 host checklist).
+    `portrait`. Author one `UiRoot` per layout and tag it `UiVariant` (see the partner host checklist).
   - `cuts` lists frame numbers (0-based) that start with a camera cut; frame 0 always does (with `settle_frames`, the first settle frame does instead). A cut
     drops TAA/TSR history, fog history, the static-screen cache, shadow cascades (the terrain's too),
     irradiance probes and the metered exposure, as in a fresh renderer. With auto exposure on, the cut

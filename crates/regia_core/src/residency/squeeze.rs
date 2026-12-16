@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! A loaded host on demand (`do27_chase --memory-squeeze`, `SPAWN_SOAK_SQUEEZE` in
+//! A loaded host on demand (`partner_chase --memory-squeeze`, `SPAWN_SOAK_SQUEEZE` in
 //! `samples/arena/tests/spawn_hitch.rs`): a thread that keeps asking the kernel to reclaim this
 //! process's memory, so cold pages (rarely run code, rarely read data) are dropped or swapped
 //! out as they are on a box short of memory. The next frame that needs one sleeps in a major

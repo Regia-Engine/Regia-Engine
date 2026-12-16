@@ -80,7 +80,7 @@ pub struct Args {
     #[arg(long, default_value = "alpha")]
     pub tag: String,
     /// Backend name printed in the summary line.
-    #[arg(long, default_value = "rapier")]
+    #[arg(long, default_value = "phys_v2")]
     pub backend: String,
     /// Extra `--features` passed to each `cargo test`, for a backend behind a feature.
     #[arg(long)]

@@ -502,6 +502,44 @@ pub(crate) fn reject_hostile_glb_header(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// `gltf::Gltf::from_slice_without_validation`, accepting a scene with no `nodes` array. glTF 2.0
+/// makes `scene.nodes` optional (an empty scene), but the `gltf` crate's JSON model requires
+/// it, so such a file failed to parse instead of reaching the caller's own checks. Only a file the
+/// crate rejects is retried, with an empty root list given to each scene that lacks one; any other
+/// parse failure keeps the crate's message.
+fn parse_unvalidated(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
+    let first = match gltf::Gltf::from_slice_without_validation(bytes) {
+        Ok(gltf) => return Ok(gltf),
+        Err(err) => ImportError::Gltf(err.to_string()),
+    };
+    let mut raw = raw_json(bytes);
+    let mut patched = false;
+    if let Some(scenes) = raw.get_mut("scenes").and_then(serde_json::Value::as_array_mut) {
+        for scene in scenes.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            if !scene.contains_key("nodes") {
+                scene.insert("nodes".into(), serde_json::Value::Array(Vec::new()));
+                patched = true;
+            }
+        }
+    }
+    if !patched {
+        return Err(first);
+    }
+    let Ok(root) = gltf::json::deserialize::from_value::<gltf::json::Root>(raw) else {
+        return Err(first);
+    };
+    let blob = if bytes.starts_with(b"glTF") {
+        let glb = gltf::Glb::from_slice(bytes).map_err(|e| ImportError::Gltf(e.to_string()))?;
+        glb.bin.map(std::borrow::Cow::into_owned)
+    } else {
+        None
+    };
+    Ok(gltf::Gltf {
+        document: gltf::Document::from_json_without_validation(root),
+        blob,
+    })
+}
+
 /// `gltf::Gltf::from_slice` without the indices gltf 1.4 leaves unchecked: the primitive
 /// validation reads `accessors[POSITION]` before anything checks the index, and an animation
 /// channel's target node is never validated (`Channel::target().node()` unwraps it). Either
@@ -512,8 +550,7 @@ pub(crate) fn reject_hostile_glb_header(bytes: &[u8]) -> Result<(), String> {
 /// Also returns the file's raw JSON, for the extension blocks the typed document does not keep. The
 /// error keeps its agent code.
 pub(crate) fn checked_parse(bytes: &[u8]) -> Result<(gltf::Gltf, serde_json::Value), ImportError> {
-    let gltf =
-        gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| ImportError::Gltf(e.to_string()))?;
+    let gltf = parse_unvalidated(bytes)?;
     let raw = raw_json(bytes);
     let gltf = validated(gltf, &raw, true)?;
     Ok((gltf, raw))
@@ -522,8 +559,7 @@ pub(crate) fn checked_parse(bytes: &[u8]) -> Result<(gltf::Gltf, serde_json::Val
 /// [`checked_parse`] without the forest check, for a caller whose own node walk already visits
 /// each node once (the cloth cook): its answer for a looping file stays its own.
 pub(crate) fn checked_parse_any_nodes(bytes: &[u8]) -> Result<(gltf::Gltf, serde_json::Value), ImportError> {
-    let gltf =
-        gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| ImportError::Gltf(e.to_string()))?;
+    let gltf = parse_unvalidated(bytes)?;
     let raw = raw_json(bytes);
     let gltf = validated(gltf, &raw, false)?;
     Ok((gltf, raw))
@@ -2009,6 +2045,14 @@ fn texture_deps_from_material(
     }
     push_slot(&mat.thin_film.as_ref().and_then(|f| f.factor_map.clone()));
     push_slot(&mat.thin_film.as_ref().and_then(|f| f.thickness_map.clone()));
+    if let Some(specular) = &mat.specular {
+        push_slot(&specular.factor_map);
+        push_slot(&specular.color_map);
+    }
+    if let Some(sheen) = &mat.sheen {
+        push_slot(&sheen.color_map);
+        push_slot(&sheen.roughness_map);
+    }
     deps.sort();
     deps.dedup();
     deps
@@ -2038,7 +2082,7 @@ fn gltf_material_to_ron(
     // only an occlusion map gets G and B at 255 (`cook_packed_orm`), so the scale is a no-op.
     authored.base.orm_packed = true;
     // Emission is the factor times `KHR_materials_emissive_strength`, whether or not a texture
-    // modulates it: a lamp authored as a bare emissive factor (DO27's `M_Light`, `M_Glow`) used
+    // modulates it: a lamp authored as a bare emissive factor (a partner game's `M_Light`, `M_Glow`) used
     // to import dark.
     authored.base.emissive = material.emissive_factor();
     authored.base.emissive_strength = material
@@ -3582,7 +3626,7 @@ mod orm_and_variant_tests {
         glb
     }
 
-    /// GLB: a 1 m panel twice (DO27's cargo box), the second copy on its own vertices with
+    /// GLB: a 1 m panel twice (a partner game's cargo box), the second copy on its own vertices with
     /// its UVs transposed, plus the same panel's back face (opposite winding).
     fn duplicated_panel_glb() -> Vec<u8> {
         let corners = [

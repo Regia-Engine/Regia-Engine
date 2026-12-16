@@ -345,3 +345,144 @@ fn import_files_runs_through_the_registered_agent_extension() {
     assert_eq!(reply["unsupported"], json!(["notes.txt"]));
     assert_eq!(mesh_positions(world, "assets/agent/crate.glb").len(), 1);
 }
+
+/// The centers of the text the frame drew, by text.
+fn drawn_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Pos2)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_string(),
+                shape.visual_bounding_rect().center(),
+            )),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// AST-11: a drop delivered by the Wayland drop listener (which winit does not deliver) reaches the
+/// real Content Browser at the drop point and imports into the folder row under it. The listener's
+/// positions are logical surface pixels; with a 2x egui zoom they are halved into points.
+#[test]
+fn a_wayland_drop_over_a_folder_row_imports_into_that_folder() {
+    use regia_platform::os_drop::OsDropEvent;
+    let (root, outside) = fixture("os_drop_wayland_row");
+    std::fs::create_dir_all(root.join("assets/props")).expect("props folder");
+    std::fs::create_dir_all(root.join("assets/textures")).expect("textures folder");
+    let mut app = editor_world(&root);
+    let mut world = std::mem::take(app.world_mut());
+    world.insert_resource(OsDropMode::Inline);
+    world.insert_resource(OsDropStatus::new(
+        &regia_platform::os_drop::OsDropBackend::WaylandDataDevice,
+    ));
+    let mut open = level_io::new_level(&mut world);
+    let mut state = crate::content::ContentBrowserState {
+        project_root: Some(root.clone()),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let points_per_logical = 0.5;
+    let mut frame = |world: &mut World, events: &[OsDropEvent]| {
+        let mut raw = crate::canvas_keys::test_input::raw([1200.0, 900.0], Vec::new());
+        let mut status = world.remove_resource::<OsDropStatus>();
+        apply_listener_events(&mut raw, events, points_per_logical, status.as_mut());
+        if let Some(status) = status {
+            world.insert_resource(status);
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                crate::content::content_browser_panel(ui, world, &mut state, &mut open);
+            });
+        });
+        out.textures_delta.clear();
+        let hovered = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let toast = handle_os_drops(&ctx, world, Some(&root), false);
+        (drawn_texts(&out.shapes), hovered, toast)
+    };
+    frame(&mut world, &[]);
+    frame(&mut world, &[]);
+    let texts = frame(&mut world, &[]).0;
+    // The folder tree's row: the leftmost "props" (the asset area may show a tile too).
+    let row = texts
+        .iter()
+        .filter(|(t, _)| t == "props")
+        .map(|(_, p)| *p)
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap_or_else(|| panic!("no props folder row in {texts:?}"));
+    let (x, y) = (
+        f64::from(row.x / points_per_logical),
+        f64::from(row.y / points_per_logical),
+    );
+    let (_, hovered, toast) = frame(&mut world, &[OsDropEvent::Hover { x, y }]);
+    assert!(hovered, "a listener hover is a file hover in egui");
+    assert!(toast.is_none(), "a hover imports nothing: {toast:?}");
+    assert!(world.resource::<OsDropStatus>().hovering);
+    let paths = vec![outside.join("crate.glb"), outside.join("wall.png")];
+    let (_, hovered, toast) = frame(&mut world, &[OsDropEvent::Drop { x, y, paths }]);
+    let toast = toast.expect("the drop answers with a toast");
+    assert!(!hovered, "the drop ends the file hover");
+    assert!(root.join("assets/props/crate.glb").is_file(), "{toast}");
+    assert!(root.join("assets/props/wall.png").is_file(), "{toast}");
+    assert!(
+        !root.join("assets/crate.glb").exists(),
+        "not the shown folder: {toast}"
+    );
+    let status = world.resource::<OsDropStatus>();
+    assert_eq!((status.drops, status.last_files, status.hovering), (1, 2, false));
+}
+
+/// A listener leave ends egui's file hover and the pointer; nothing is imported.
+#[test]
+fn a_wayland_leave_ends_the_file_hover() {
+    use regia_platform::os_drop::OsDropEvent;
+    let mut raw = egui::RawInput::default();
+    let mut status = OsDropStatus::default();
+    apply_listener_events(
+        &mut raw,
+        &[OsDropEvent::Hover { x: 10.0, y: 20.0 }],
+        1.5,
+        Some(&mut status),
+    );
+    assert_eq!(raw.hovered_files.len(), 1);
+    assert!(matches!(raw.events[0], egui::Event::PointerMoved(p) if p == egui::pos2(15.0, 30.0)));
+    assert!(status.hovering);
+    apply_listener_events(&mut raw, &[OsDropEvent::Leave], 1.5, Some(&mut status));
+    assert!(raw.hovered_files.is_empty());
+    assert!(raw.dropped_files.is_empty());
+    assert!(matches!(raw.events.last(), Some(egui::Event::PointerGone)));
+    assert!(!status.hovering);
+    assert_eq!(status.drops, 0);
+}
+
+/// `editor.os_drop_status` answers `none` headless and the window's backend otherwise.
+#[test]
+fn os_drop_status_reports_the_backend() {
+    let mut world = World::new();
+    crate::agent_ext::install(&mut world);
+    let extension = world.resource::<regia_agent::extension::AgentExtension>().clone();
+    let (schema, handler) = extension.method("editor.os_drop_status").expect("registered");
+    assert!(!schema.mutating);
+    let headless = handler(&mut world, &json!({})).expect("status");
+    assert_eq!(headless["backend"], "none");
+    assert_eq!(headless["delivers_drops"], false);
+    world.insert_resource(OsDropStatus::new(
+        &regia_platform::os_drop::OsDropBackend::Unavailable {
+            reason: "no data device manager".into(),
+        },
+    ));
+    let status = handler(&mut world, &json!({})).expect("status");
+    assert_eq!(status["backend"], "unavailable");
+    assert_eq!(status["reason"], "no data device manager");
+    assert_eq!(status["delivers_drops"], false);
+    world.insert_resource(OsDropStatus::new(
+        &regia_platform::os_drop::OsDropBackend::WaylandDataDevice,
+    ));
+    let status = handler(&mut world, &json!({})).expect("status");
+    assert_eq!(status["backend"], "wayland_data_device");
+    assert_eq!(status["delivers_drops"], true);
+}

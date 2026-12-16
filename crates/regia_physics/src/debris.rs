@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Debris spawner API — spawn cosmetic physics chunks from a pre-fractured mesh.
 //!
-//! Specification: `docs/specs/25-sim-bridge-and-do27.md` § 4 Destruction row
+//! Specification: `docs/specs/25-sim-bridge.md` § 4 Destruction row
 //! (pre-fractured meshes + rapier debris driven by sim events; never affects the sim).
 //!
 //! Provenance: debris spawn from impulse origin using rapier external forces is a
@@ -223,8 +223,7 @@ fn remove_body(physics: &mut PhysicsWorld, handle: rapier3d::dynamics::RigidBody
         ref mut soft_bodies,
         ..
     } = *physics;
-    rapier3d::dynamics::RigidBodySet::remove(
-        bodies,
+    bodies.remove(
         handle,
         islands,
         colliders,

@@ -1735,6 +1735,7 @@ memory::TaggingAllocator impl Copy	derive(Copy)
 memory::TaggingAllocator impl Debug	derive(Debug)
 memory::TaggingAllocator impl Default	derive(Default)
 memory::TaggingAllocator impl GlobalAlloc	impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A>
+memory::TaggingAllocator::counting_off	impl<A> TaggingAllocator<A>: pub const fn counting_off(mut self) -> Self
 memory::TaggingAllocator::new	impl<A> TaggingAllocator<A>: pub const fn new(_: A) -> Self
 memory::TaggingAllocator::system	pub const fn system() -> Self
 memory::TraceConfig	pub struct TraceConfig { pub capacity: usize, pub min_bytes: u64, pub sample_every: u64 }
@@ -1762,21 +1763,26 @@ memory::alloc_failures	pub fn alloc_failures() -> AllocFailureStats
 memory::arm_trace	pub fn arm_trace(_: TraceConfig) -> TraceConfig
 memory::capturing_backtrace	pub fn capturing_backtrace<R>(_: impl FnOnce() -> R) -> R
 memory::capturing_backtrace_now	pub fn capturing_backtrace_now() -> bool
+memory::counting_enabled	pub fn counting_enabled() -> bool
 memory::current	pub fn current() -> Subsystem
 memory::current_owner	pub fn current_owner() -> Option<&'static str>
+memory::disable_counting	pub fn disable_counting()
 memory::disarm_trace	pub fn disarm_trace()
+memory::enable_counting	pub fn enable_counting()
 memory::enter	pub fn enter(_: Subsystem) -> MemoryScope
 memory::enter_owner	pub fn enter_owner(_: &'static MemoryOwner) -> super::MemoryScope
 memory::fallible	pub fn fallible<R>(_: impl FnOnce() -> R) -> R
 memory::frame	pub fn frame(_: &'static CallFrame) -> FrameScope
 memory::live_heap_bytes	pub fn live_heap_bytes() -> Option<u64>
 memory::owner_snapshot	pub fn owner_snapshot() -> OwnerSnapshot
+memory::release_free_memory	pub fn release_free_memory() -> Option<usize>
 memory::scoped	pub fn scoped<R>(_: Subsystem, _: impl FnOnce() -> R) -> R
 memory::scoped_frame	pub fn scoped_frame<R>(_: &'static CallFrame, _: impl FnOnce() -> R) -> R
 memory::scoped_owner	pub fn scoped_owner<R>(_: &'static MemoryOwner, _: impl FnOnce() -> R) -> R
 memory::set_alloc_failure_hook	pub fn set_alloc_failure_hook(_: AllocFailureHook) -> Option<AllocFailureHook>
 memory::set_alloc_failure_hook_if_unset	pub fn set_alloc_failure_hook_if_unset(_: AllocFailureHook) -> bool
 memory::snapshot	pub fn snapshot() -> MemorySnapshot
+memory::tagging_allocator_present	pub fn tagging_allocator_present() -> bool
 memory::take_alloc_failure_hook	pub fn take_alloc_failure_hook() -> Option<AllocFailureHook>
 memory::trace_mark	pub fn trace_mark() -> u64
 memory::trace_snapshot	pub fn trace_snapshot() -> AllocationTrace
@@ -1911,7 +1917,25 @@ package_dir::bundle_resources_dir	pub fn bundle_resources_dir(_: &Path) -> Optio
 package_dir::package_dir	pub fn package_dir() -> Option<PathBuf>
 package_dir::package_dir_of	pub fn package_dir_of(_: &Path, _: impl Fn(&Path) -> bool) -> PathBuf
 privacy	pub mod privacy
+privacy::CrashSnapshot	pub struct CrashSnapshot { .. }
+privacy::CrashSnapshot impl Clone	derive(Clone)
+privacy::CrashSnapshot::hide_secrets	pub fn hide_secrets(&self, _: &str) -> String
+privacy::CrashSnapshot::is_complete	pub fn is_complete(&self) -> bool
+privacy::CrashSnapshot::scrub	pub fn scrub(&self, _: &str) -> String
+privacy::CrashSnapshot::scrub_settings	pub fn scrub_settings(&self, _: &str, _: Option<&str>) -> String
+privacy::REDACTED_ACCOUNT_ID	pub const REDACTED_ACCOUNT_ID: &str
+privacy::REDACTED_USER	pub const REDACTED_USER: &str
+privacy::REGISTRY_BUSY	pub const REGISTRY_BUSY: &str
+privacy::account_names	pub fn account_names() -> &'static[String]
+privacy::add_secret	pub fn add_secret(_: &str)
+privacy::clear_secrets_for_test	pub fn clear_secrets_for_test()
+privacy::crash_snapshot	pub fn crash_snapshot() -> CrashSnapshot
+privacy::hide_account_folders	pub fn hide_account_folders(_: &str, _: &[String]) -> String
+privacy::hide_registered_secrets	pub fn hide_registered_secrets(_: &str) -> String
+privacy::hide_values	pub fn hide_values(_: &str, _: &[String], _: &str) -> String
+privacy::hold_registry_for_test	pub fn hold_registry_for_test() -> impl Sized
 privacy::home_spellings	pub fn home_spellings(_: &str) -> Vec<String>
+privacy::log_snapshot	pub fn log_snapshot() -> CrashSnapshot
 privacy::redact_emails	pub fn redact_emails(_: &str) -> Cow<'_, str>
 privacy::redact_local_network	pub fn redact_local_network(_: &str) -> String
 privacy::redact_local_network_field	pub fn redact_local_network_field(_: &str, _: &str) -> String
@@ -1919,10 +1943,16 @@ privacy::redact_local_network_value	pub fn redact_local_network_value(_: &mut se
 privacy::redact_network	pub fn redact_network(_: &str, _: &[&str]) -> String
 privacy::redact_network_value	pub fn redact_network_value(_: &mut serde_json::Value, _: &[&str]) -> bool
 privacy::redact_secrets	pub fn redact_secrets(_: &str) -> Cow<'_, str>
+privacy::registered_secrets	pub fn registered_secrets() -> Vec<String>
+privacy::scrub_args	pub fn scrub_args(_: &[String], _: &[&str]) -> String
+privacy::scrub_crash	pub fn scrub_crash(_: &str) -> String
 privacy::scrub_home	pub fn scrub_home(_: &str) -> Cow<'_, str>
+privacy::scrub_log	pub fn scrub_log(_: &str) -> String
 privacy::scrub_report	pub fn scrub_report(_: &str) -> String
 privacy::scrub_report_with	pub fn scrub_report_with(_: &str, _: &[String]) -> String
+privacy::scrub_settings	pub fn scrub_settings(_: &str, _: Option<&str>) -> String
 privacy::scrub_with	pub fn scrub_with<'a>(_: &'a str, _: &[String]) -> Cow<'a, str>
+privacy::set_code_prefixes	pub fn set_code_prefixes(_: &[&str])
 profiling	pub mod profiling
 profiling::AtomicFlameContext	pub struct AtomicFlameContext { .. }
 profiling::AtomicFlameContext impl Debug	derive(Debug)
@@ -1933,6 +1963,7 @@ profiling::AtomicFlameContext::new	pub const fn new() -> Self
 profiling::AtomicFlameContext::store	pub fn store(&self, _: Option<TaskFlameContext>)
 profiling::DEFAULT_HOST_SPAN_PREFIXES	pub const DEFAULT_HOST_SPAN_PREFIXES: &[&str]
 profiling::DEFAULT_REPORT_ROWS	pub const DEFAULT_REPORT_ROWS: usize
+profiling::DEFAULT_TRACY_PORT	pub const DEFAULT_TRACY_PORT: u16
 profiling::FlameContextGuard	pub struct FlameContextGuard { .. }
 profiling::FlameContextGuard impl Drop	impl Drop for FlameContextGuard
 profiling::FlameContextGuard::id	pub fn id(&self) -> u64
@@ -1978,6 +2009,9 @@ profiling::FrameProfiler::set_timeline_enabled	pub fn set_timeline_enabled(&self
 profiling::FrameProfiler::timeline_dropped_total	pub fn timeline_dropped_total(&self) -> u64
 profiling::FrameProfiler::timeline_enabled	pub fn timeline_enabled(&self) -> bool
 profiling::FrameProfiler::timeline_frame	pub fn timeline_frame(&self, _: Option<u64>) -> Option<TimelineFrame>
+profiling::FrameProfiler::timeline_frames_range	pub fn timeline_frames_range(&self, _: u64, _: u64) -> (Vec<TimelineFrame>, bool)
+profiling::FrameProfiler::timeline_frames_window	pub fn timeline_frames_window(&self, _: Option<u64>, _: usize) -> Vec<TimelineFrame>
+profiling::FrameProfiler::timeline_memory_stats	pub fn timeline_memory_stats(&self) -> TimelineMemoryStats
 profiling::FrameProfiler::top	pub fn top(&self, _: usize) -> Vec<(&'static str, Duration)>
 profiling::HISTORY_FRAMES	pub const HISTORY_FRAMES: usize
 profiling::MAX_HOST_SPANS	pub const MAX_HOST_SPANS: usize
@@ -2006,6 +2040,9 @@ profiling::SpanRow impl Clone	derive(Clone)
 profiling::SpanRow impl Debug	derive(Debug)
 profiling::SpanRow impl PartialEq	derive(PartialEq)
 profiling::SpanTimes	pub type SpanTimes = Vec<(&'static str, Duration)>
+profiling::TIMELINE_EVENT_BYTES	pub const TIMELINE_EVENT_BYTES: usize
+profiling::TIMELINE_HISTORY_CAP_BYTES	pub const TIMELINE_HISTORY_CAP_BYTES: usize
+profiling::TRACY_GUI_VERSION	pub const TRACY_GUI_VERSION: &str
 profiling::TaskFlameContext	pub struct TaskFlameContext { .. }
 profiling::TaskFlameContext impl Clone	derive(Clone)
 profiling::TaskFlameContext impl Copy	derive(Copy)
@@ -2026,6 +2063,13 @@ profiling::TimelineFrame impl Debug	derive(Debug)
 profiling::TimelineFrame impl Eq	derive(Eq)
 profiling::TimelineFrame impl PartialEq	derive(PartialEq)
 profiling::TimelineFrame::span_count	pub fn span_count(&self) -> usize
+profiling::TimelineMemoryStats	pub struct TimelineMemoryStats { pub frames: usize, pub spans: usize, pub event_bytes: usize, pub capacity_bytes: usize, pub cap_bytes: usize }
+profiling::TimelineMemoryStats impl Clone	derive(Clone)
+profiling::TimelineMemoryStats impl Copy	derive(Copy)
+profiling::TimelineMemoryStats impl Debug	derive(Debug)
+profiling::TimelineMemoryStats impl Default	derive(Default)
+profiling::TimelineMemoryStats impl Eq	derive(Eq)
+profiling::TimelineMemoryStats impl PartialEq	derive(PartialEq)
 profiling::TimelineSpan	pub struct TimelineSpan { pub name: Cow<'static, str>, pub start_ns: u64, pub end_ns: u64, pub depth: u16 }
 profiling::TimelineSpan impl Clone	derive(Clone)
 profiling::TimelineSpan impl Debug	derive(Debug)
@@ -2052,6 +2096,9 @@ profiling::systems_over_cap	pub fn systems_over_cap() -> usize
 profiling::take_host_times	pub fn take_host_times(_: &mut Vec<(u32, Duration, u32)>, _: &mut Vec<(u32, Duration, u32)>) -> Duration
 profiling::take_system_times	pub fn take_system_times(_: &mut Vec<(u32, Duration, u32)>)
 profiling::thread_cpu_time	pub fn thread_cpu_time() -> Option<Duration>
+profiling::tracy_enabled	pub const fn tracy_enabled() -> bool
+profiling::tracy_listen_port	pub fn tracy_listen_port() -> Option<u16>
+profiling::tracy_listen_port_from_env	pub fn tracy_listen_port_from_env(_: bool, _: Option<&str>) -> Option<u16>
 project_path	pub mod project_path
 project_path::ProjectPathError	pub enum ProjectPathError { Empty, Nul, Absolute, Prefix, ParentDir, Device(String), TrailingDotOrSpace, Remote, Escapes, Io(String) }
 project_path::ProjectPathError impl Clone	derive(Clone)

@@ -549,9 +549,8 @@ fn acceptance_3_ghost_collisions_mesh_and_height_grid() {
 
     let combined = strict_mesh ^ strict_grid.rotate_left(13);
     println!("PLATFORM LEGS: acceptance_3_ghost_collisions_mesh_and_height_grid {combined:#018x}");
-    // Strict world hash after the `(R * I) * Rᵀ` inverse-inertia product (ADR-14732) and the
-    // mesh-cache pose folded into the hash (ADR-14729). See ADR-15061.
-    const GOLDEN: u64 = 0x96d2_08f8_645c_78cb;
+    // The world hash includes the mesh-cache pose and per-feature support impulses.
+    const GOLDEN: u64 = 0x5674_9ff1_4789_7935;
     assert_eq!(combined, GOLDEN, "ghost collisions strict golden mismatch");
 }
 
@@ -561,9 +560,8 @@ fn acceptance_4_mesh_drop_settles_without_tunneling() {
     let fast = run_mesh_drop_scene(Mode::Fast);
     assert_eq!(fast, strict, "Mode::Fast diverged on mesh drop scene");
     println!("PLATFORM LEGS: acceptance_4_mesh_drop_settles_without_tunneling {strict:#018x}");
-    // Strict world hash after the coast window in ADR-15087 (675 steps). The solver is unchanged;
-    // the word moves because the run is longer than the 660-step pin.
-    const GOLDEN: u64 = 0xc3be_7c84_8f2c_e714;
+    // Hash the supported state after the full 675-step coast window (ADR-15087).
+    const GOLDEN: u64 = 0xda2d_fcc0_4fa2_84c3;
     assert_eq!(strict, GOLDEN, "mesh drop strict golden mismatch");
 }
 
@@ -573,9 +571,8 @@ fn acceptance_5_manifold_cap_and_rest() {
     let fast = run_manifold_cap_scene(Mode::Fast);
     assert_eq!(fast, strict, "Mode::Fast diverged on manifold cap scene");
     println!("PLATFORM LEGS: acceptance_5_manifold_cap_and_rest {strict:#018x}");
-    // Strict world hash after the `(R * I) * Rᵀ` inverse-inertia product (ADR-14732) and the
-    // mesh-cache pose folded into the hash (ADR-14729). See ADR-15061.
-    const GOLDEN: u64 = 0xb391_f3c7_26d6_caea;
+    // The world hash includes the mesh-cache pose and per-feature support impulses.
+    const GOLDEN: u64 = 0x9a82_960f_5629_bffe;
     assert_eq!(strict, GOLDEN, "manifold cap strict golden mismatch");
 }
 
@@ -585,9 +582,8 @@ fn acceptance_6_compound_l_shape_on_ground_and_mesh() {
     let fast = run_compound_scene(Mode::Fast);
     assert_eq!(fast, strict, "Mode::Fast diverged on compound scene");
     println!("PLATFORM LEGS: acceptance_6_compound_l_shape_on_ground_and_mesh {strict:#018x}");
-    // Strict world hash after the `(R * I) * Rᵀ` inverse-inertia product (ADR-14732) and the
-    // mesh-cache pose folded into the hash (ADR-14729). See ADR-15061.
-    const GOLDEN: u64 = 0x4ce6_ef10_2c3c_a371;
+    // The world hash includes the mesh-cache pose and per-feature support impulses.
+    const GOLDEN: u64 = 0xfe8f_8548_410b_7af2;
     assert_eq!(strict, GOLDEN, "compound strict golden mismatch");
 }
 

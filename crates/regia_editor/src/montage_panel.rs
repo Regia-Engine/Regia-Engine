@@ -1568,7 +1568,14 @@ fn draw(
     edits: &mut Vec<Value>,
     (world, device): (&mut World, Option<&regia_render::RenderDevice>),
 ) {
-    crate::data_panels::header(ui, "Montage", "slot tracks · sections · notifies · warps");
+    crate::data_panels::header(
+        ui,
+        &tr!("ed-montage-panel-montage", "Montage"),
+        &tr!(
+            "ed-montage-panel-header-detail",
+            "slot tracks · sections · notifies · warps"
+        ),
+    );
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
             "ed-montage-panel-assets-anim-combo-montage-ron",

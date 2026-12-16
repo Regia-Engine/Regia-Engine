@@ -2050,10 +2050,11 @@ mod tests {
     /// The pinned BLAKE3 of [`a_profile_without_texture_tier_writes_the_v070_pak_bytes`]'s
     /// `base.fpak`, the pak a profile writes without `texture_tier` (ADR-10537). It moves
     /// only when the cooked material or pak layout moves. Re-pinned for the pak layout step
-    /// `FPAK_VERSION` 1 -> 2 (entry hashes, ADR-10539; x86-64 Linux, rustc 1.99.0): the pin is
-    /// the v2 bytes of the same profile without the key; the v1 pin was 559dc916.
+    /// `FPAK_VERSION` 1 -> 2 (entry hashes, ADR-10539; x86-64 Linux, rustc 1.99.0; the v1 pin was
+    /// 559dc916, the v2 pre-material-v8 pin was cb8488aa) and for material v8 specular/sheen
+    /// blocks (which changed the cooked material bytes in `base.fpak`).
     const V070_PLAIN_PROFILE_PAK_BLAKE3: &str =
-        "cb8488aad750bd70efece7e00bd8d218cc32aef2ccfda507f14ed10a3b3d3e25";
+        "03dd2d9ad55249e75d96c2cfb6e391ce4d98452b077dee9b09740c46804fc864";
 
     /// Without `texture_tier` a profile writes the ordinary pak exactly as before the key existed
     /// (ADR-10537): the materials-only fixture's `base.fpak`, with pinned asset ids, hashes to the

@@ -90,10 +90,10 @@ pub(crate) fn default_vfs(_world: &World) -> Vfs {
     }
     match crate::paths::user_dir() {
         Some(user) => {
-            vfs.mount(
-                MountPoint::Logs,
-                DirMount::read_only(user.join("logs")).without_symlinks(),
-            );
+            // `<user>/logs`, or `<root>/logs` under a data root (ADR-14499): the folder the
+            // session log is written to.
+            let logs = crate::paths::default_log_dir().unwrap_or_else(|| user.join("logs"));
+            vfs.mount(MountPoint::Logs, DirMount::read_only(logs).without_symlinks());
             vfs.mount(MountPoint::User, DirMount::writable(user));
         }
         None => tracing::warn!(target: "regia_platform", "vfs: no user data directory; user:// unmounted"),

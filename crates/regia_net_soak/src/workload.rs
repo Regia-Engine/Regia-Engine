@@ -54,7 +54,7 @@ pub const FRAME_MS: u64 = 16;
 /// the client's estimate of the server tick: what [`InputLead::Fixed`] runs with when a test
 /// switches the feedback off. A run stamps with the engine's steered lead ([`InputLead::Steered`]).
 pub const INPUT_LEAD_TICKS: u64 = 2;
-/// Input redundancy of every client (DO27's setting).
+/// Input redundancy of every client (a partner game's setting).
 pub const INPUT_REDUNDANCY: usize = 15;
 /// Entities per snapshot part.
 pub const PART_ENTITIES: usize = 80;
@@ -2234,7 +2234,8 @@ impl Server {
                 ServerEvent::PeerInterrupted { .. }
                 | ServerEvent::PeerRestored { .. }
                 | ServerEvent::Rejected { .. }
-                | ServerEvent::QualityChanged { .. } => {}
+                | ServerEvent::QualityChanged { .. }
+                | ServerEvent::PasswordRefused { .. } => {}
             }
         }
         phases[1] = us(mark);

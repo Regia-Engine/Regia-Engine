@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! `do27_chase --memory-json`: what one chase run leaves for the feature-cost bench
+//! `partner_chase --memory-json`: what one chase run leaves for the feature-cost bench
 //! (`xtask gpu-bench --suite features`): the renderer's GPU memory after the last frame, in the
 //! fields `seeing.memory_report` returns, and the heap allocations per measured frame.
 //!
 //! The allocations are counted only when the binary installs
-//! [`regia_core::memory::TaggingAllocator`] (`do27_chase` built with `--features alloc-count`);
+//! [`regia_core::memory::TaggingAllocator`] (`partner_chase` built with `--features alloc-count`);
 //! otherwise they are `null`. They are process-wide (every thread), between the end of the
 //! warm-up and the end of the last measured frame; a run without warm-up frames has no frame to
 //! open the window after (content load and setup would count), so its rate is `null` too.
@@ -145,8 +145,8 @@ pub fn write_json(path: &Path, doc: &serde_json::Value) -> Result<(), crate::Loo
         })
 }
 
-/// The surface `do27_chase --on wet` shades with: the full water film, full hollows and full
-/// ripples (spec 99 § 6, the surface response at its most work), no snow. DO27's maps are dry;
+/// The surface `partner_chase --on wet` shades with: the full water film, full hollows and full
+/// ripples (spec 99 § 6, the surface response at its most work), no snow. A partner game's maps are dry;
 /// this is a cost probe, not the shell's frame.
 pub const WET_SURFACE: regia_render::SurfaceWeatherFrame = regia_render::SurfaceWeatherFrame {
     wetness: 1.0,
@@ -190,9 +190,9 @@ pub fn precip_state(
     }
 }
 
-/// The weather `do27_chase --on rain` (spec 99's `storm`) or `--on snow` (`blizzard`) draws: the
+/// The weather `partner_chase --on rain` (spec 99's `storm`) or `--on snow` (`blizzard`) draws: the
 /// runtime's precipitation layer at the tier's budget, its occlusion view, and the preset's wind,
-/// stepped on the chase's fixed time step. DO27's maps have no rain; this is a cost probe.
+/// stepped on the chase's fixed time step. A partner game's maps have no rain; this is a cost probe.
 pub struct OnPrecipitation {
     handle: regia_vfx::PrecipitationHandle,
     budget: regia_vfx::PrecipBudget,

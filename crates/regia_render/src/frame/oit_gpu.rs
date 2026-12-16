@@ -694,6 +694,11 @@ pub(super) struct OitFrame {
 }
 
 impl OitFrame {
+    /// The indices into the frame's draws of the draws this pass takes (moved out of `blend_ix`).
+    pub(super) fn draw_indices(&self) -> &[usize] {
+        &self.draws
+    }
+
     /// Whether the frame's translucent draws go through the pass: a held view's cached frame must
     /// not stand in across this changing (`ScreenCacheKey`).
     pub(super) fn runs(&self) -> bool {

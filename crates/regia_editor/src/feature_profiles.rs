@@ -124,6 +124,7 @@ pub fn panel_area(panel: Panel) -> Option<FeatureArea> {
     Some(match panel {
         Panel::Material
         | Panel::MaterialGraph
+        | Panel::SharedMaterialValues
         | Panel::Kit
         | Panel::Bake
         | Panel::BakeRunner
@@ -135,7 +136,8 @@ pub fn panel_area(panel: Panel) -> Option<FeatureArea> {
         | Panel::VfxEditor
         | Panel::DccFeed
         | Panel::Shots
-        | Panel::Cameras => A::ThreeD,
+        | Panel::Cameras
+        | Panel::UvEditor => A::ThreeD,
         Panel::Mode2d | Panel::SpriteClip => A::TwoD,
         Panel::AnimGraph
         | Panel::AnimClip
@@ -144,7 +146,8 @@ pub fn panel_area(panel: Panel) -> Option<FeatureArea> {
         | Panel::MotionMatching
         | Panel::Ragdoll
         | Panel::RigGraph
-        | Panel::SeqCurves => A::Animation,
+        | Panel::SeqCurves
+        | Panel::RenderQueue => A::Animation,
         Panel::UiDesigner | Panel::UiAnim | Panel::UiInspector | Panel::Localization => A::Ui,
         Panel::Net => A::Networking,
         Panel::Terrain => A::Terrain,
@@ -245,14 +248,16 @@ impl FeatureProfile {
             return false;
         }
         self.hidden_panels.iter().any(|id| id == panel.id())
-            || panel_area(panel).is_some_and(|a| self.hidden_areas.contains(&a))
+            || (!self.hidden_areas.is_empty()
+                && panel_area(panel).is_some_and(|a| self.hidden_areas.contains(&a)))
     }
 
     /// Whether Create entity kind `kind` is hidden.
     #[must_use]
     pub fn hides_kind(&self, kind: &str) -> bool {
         self.hidden_kinds.iter().any(|k| k == kind)
-            || kind_area(kind).is_some_and(|a| self.hidden_areas.contains(&a))
+            || (!self.hidden_areas.is_empty()
+                && kind_area(kind).is_some_and(|a| self.hidden_areas.contains(&a)))
     }
 
     /// Checks the name and list sizes, drops repeated entries and reports unknown panel or kind

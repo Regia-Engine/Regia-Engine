@@ -1,7 +1,7 @@
 // The Switchbacks stand-in scatter (`.scatter.ron` format v2, docs/formats/terrain.md § 2).
 // Sizes are metres (meshes are ~1 m across at scale 1). Matched by eye to the UE v13 plates:
 // many small red-brown stones, all darker than the dust, a few boulders, rubble on the slopes.
-// Mesh paths name the DO27 rock set; lookdev binds procedural stand-ins to them
+// Mesh paths name the partner game rock set; lookdev binds procedural stand-ins to them
 // (`regia_terrain::standin_library`, Mars palette).
 ScatterSet(
     version: 2,

@@ -19,8 +19,9 @@
 // SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 //! The Clip viewer: pick a clip of the preview rig, scrub or play it on the rig, edit its
 //! notifies on the timeline, author named curves and property tracks in the curve editor, set
-//! the root-motion mode and see the root's trajectory. Everything authored lands in the rig's
-//! `.animedit.ron` sidecar (undoable edits).
+//! the root-motion mode and see the root's trajectory. These edits land in the rig's
+//! `.animedit.ron` sidecar. The pose library saves presets in a Rig Graph document and applies
+//! keys to the session's editable clip.
 //!
 //! The timeline ruler is ported from Fyrox (<https://github.com/FyroxEngine/Fyrox>),
 //! `editor/src/plugins/animation/ruler.rs` (`Ruler::draw`: ticks from the shared curve
@@ -31,12 +32,13 @@
 
 use regia_animation::authoring::{ClipEdits, EditCurve, EditPropertyTrack};
 use regia_animation::clip::{AnimationClip, Notify, RootMotionMode};
-use regia_animation::curve::{Curve, CurveKey, CurveKeyKind};
+use regia_animation::curve::{Curve, CurveExtrapolation, CurveKey, CurveKeyKind};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 use regia_render::RenderDevice;
 
 use super::curve_view::{CurveAction, action_of, apply_action_report};
+use super::pose_library::panel as pose_panel;
 use super::preview_mesh::{self, MeshSource, View};
 use super::view2d::{STANDARD_GRID_SIZE, View2d};
 use super::{AnimDocs, AnimEditor, PendingEdit, PreviewRig, apply_pending, edited_clip};
@@ -89,20 +91,30 @@ pub fn anim_clip_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&Ren
     // SpaceMouse for the timeline (Timeline mode) and the curves (View2D), spec 29 § 2.3.
     crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
     let mut pending = Vec::new();
-    let mut save: Option<Option<String>> = None;
-    world.resource_scope(|world, mut editor: Mut<AnimEditor>| {
+    let actions = world.resource_scope(|world, mut editor: Mut<AnimEditor>| {
         let editor = &mut *editor;
         let rig = editor.rig_or_demo().clone();
-        save = draw(ui, editor, &rig, device, dt, &mut pending, world);
+        draw(ui, editor, &rig, device, dt, &mut pending, world)
     });
     apply_pending(world, pending);
     super::dynamics_panel::finish_pending_ui(world);
-    if let Some(path) = save {
-        super::graph_panel::perform(world, super::graph_panel::PanelAction::SaveEdits(path));
+    if let Some(actions) = actions {
+        if let Some(path) = actions.save {
+            super::graph_panel::perform(world, super::graph_panel::PanelAction::SaveEdits(path));
+        }
+        if let Some(pose) = actions.pose {
+            pose.run(world);
+            ui.ctx().request_repaint();
+        }
     }
     if world.resource::<AnimEditor>().ui.clip_playing {
         ui.ctx().request_repaint();
     }
+}
+
+struct ClipActions {
+    save: Option<Option<String>>,
+    pose: Option<pose_panel::Request>,
 }
 
 fn draw(
@@ -113,7 +125,7 @@ fn draw(
     dt: f32,
     pending: &mut Vec<PendingEdit>,
     world: &mut World,
-) -> Option<Option<String>> {
+) -> Option<ClipActions> {
     let mut save = None;
     let names = rig.clip_names();
     if editor.ui.clip.as_ref().is_none_or(|c| !names.contains(c)) {
@@ -213,7 +225,11 @@ fn draw(
             egui::WidgetType::ComboBox,
             &tr!("ed-anim-clip", "Clip"),
         );
-        let label = if editor.ui.clip_playing { "Pause" } else { "Play" };
+        let label = if editor.ui.clip_playing {
+            tr!("ed-anim-pause", "Pause")
+        } else {
+            tr!("ed-anim-play", "Play")
+        };
         if ui.button(label).clicked() {
             let (start, end) = editor.ui.clip_preview.range_of(clip.duration);
             // A once-through preview that ended starts over.
@@ -241,7 +257,7 @@ fn draw(
             RootMotionMode::Yaw,
         ] {
             if ui
-                .selectable_label(current == mode, format!("{mode:?}"))
+                .selectable_label(current == mode, root_motion_label(mode))
                 .clicked()
             {
                 let imported = (*imported).clone();
@@ -348,26 +364,41 @@ fn draw(
             root_motion_plot(ui, &clip, editor.ui.scrub);
         });
 
-    egui::CentralPanel::default().show(ui, |ui| {
-        editor.ui.timeline_view.position.y = 0.0;
-        if let Some(t) = timeline(ui, editor, &clip, &imported, pending) {
-            editor.ui.scrub = t.clamp(0.0, clip.duration);
-        }
-        ui.separator();
-        notify_inspector(ui, editor, &clip, &imported, pending);
-        super::notify_bindings_panel::show(ui, world);
-        ui.separator();
-        super::dynamics_panel::show(
-            ui,
-            world,
-            rig,
-            &clip_name,
-            editor.ui.selected_joint.map(|j| j as usize),
-        );
-        ui.separator();
-        curves_ui(ui, editor, &clip, &imported, pending);
-    });
-    save
+    let pose = egui::CentralPanel::default()
+        .show(ui, |ui| {
+            editor.ui.timeline_view.position.y = 0.0;
+            if let Some(t) = timeline(ui, editor, &clip, &imported, pending) {
+                editor.ui.scrub = t.clamp(0.0, clip.duration);
+            }
+            ui.separator();
+            let joint = editor
+                .ui
+                .selected_joint
+                .and_then(|joint| rig.skeleton.joint_names.get(joint as usize))
+                .map(String::as_str);
+            egui::ScrollArea::vertical()
+                .id_salt("anim-clip-body")
+                .show(ui, |ui| {
+                    let pose = pose_panel::draw(ui, world, joint);
+                    ui.separator();
+                    notify_inspector(ui, editor, &clip, &imported, pending);
+                    super::notify_bindings_panel::show(ui, world);
+                    ui.separator();
+                    super::dynamics_panel::show(
+                        ui,
+                        world,
+                        rig,
+                        &clip_name,
+                        editor.ui.selected_joint.map(|j| j as usize),
+                    );
+                    ui.separator();
+                    curves_ui(ui, editor, &clip, &imported, pending);
+                    pose
+                })
+                .inner
+        })
+        .inner;
+    Some(ClipActions { save, pose })
 }
 
 /// The playback row: speed, loop mode, the trimmed preview range, onion skins and the
@@ -402,7 +433,7 @@ fn playback_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, clip: &AnimationClip)
             egui::DragValue::new(&mut start)
                 .speed(0.01)
                 .range(0.0..=clip.duration)
-                .suffix(" s"),
+                .suffix(" s"), // l10n: verbatim
         );
         let a = crate::a11y_audit::name(
             a,
@@ -413,7 +444,7 @@ fn playback_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, clip: &AnimationClip)
             egui::DragValue::new(&mut end)
                 .speed(0.01)
                 .range(0.0..=clip.duration)
-                .suffix(" s"),
+                .suffix(" s"), // l10n: verbatim
         );
         let b = crate::a11y_audit::name(
             b,
@@ -466,7 +497,7 @@ fn playback_ui(ui: &mut egui::Ui, editor: &mut AnimEditor, clip: &AnimationClip)
                     .speed(0.005)
                     .range(0.01..=2.0)
                     .prefix("step ")
-                    .suffix(" s"),
+                    .suffix(" s"), // l10n: verbatim
             );
             crate::a11y_audit::name(
                 r,
@@ -552,30 +583,62 @@ fn timeline(
             ],
             egui::Stroke::new(1.0, egui::Color32::from_gray(150)),
         );
-        painter.text(
-            egui::pos2(sx + 2.0, rect.top()),
-            egui::Align2::LEFT_TOP,
-            format!("{x:.1}s"),
-            egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS),
-            egui::Color32::from_gray(170),
-        );
+        if sx + 2.0 >= rect.left() && sx <= rect.right() - 28.0 {
+            painter.text(
+                egui::pos2(sx + 2.0, rect.top()),
+                egui::Align2::LEFT_TOP,
+                format!("{x:.1}s"),
+                egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS),
+                egui::Color32::from_gray(170),
+            );
+        }
     }
     // Notify markers (Fyrox's signals: triangles on the bottom edge).
     let lane_y = rect.bottom() - 4.0;
     let pointer = response.hover_pos();
     let mut hovered = None;
+    let mut hovered_grab = None;
     for (i, n) in clip.notifies.iter().enumerate() {
         let x = view.to_screen(egui::vec2(n.time, 0.0)).x;
         let size = 12.0;
-        let near = pointer.is_some_and(|p| (p.x - x).abs() < size * 0.6 && p.y > lane_y - size - 14.0);
-        if near {
-            hovered = Some(i);
-        }
+        let in_lane = pointer.is_some_and(|p| p.y > lane_y - size - 14.0);
         let colour = if editor.ui.selected_notify == Some(i) {
             crate::theme::ui_tokens(painter.ctx()).accents.select
         } else {
             egui::Color32::from_rgb(70, 110, 190)
         };
+        // A ranged notify's window: a bar from its start to its end, with a grip on the end
+        // edge. The start edge and the end grip resize it; the body between them moves it.
+        let window_end = n
+            .duration
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| view.to_screen(egui::vec2(n.time + d, 0.0)).x);
+        if let Some(xe) = window_end {
+            let bar = egui::Rect::from_x_y_ranges(x..=xe.max(x + 1.0), (lane_y - 9.0)..=(lane_y - 3.0));
+            painter.rect_filled(bar, 1.0, colour.gamma_multiply(0.55));
+            painter.rect_filled(
+                egui::Rect::from_center_size(egui::pos2(xe, lane_y - 6.0), egui::vec2(4.0, 12.0)),
+                1.0,
+                colour,
+            );
+        }
+        if let Some(p) = pointer.filter(|_| in_lane) {
+            let grab = match window_end {
+                Some(xe) if (p.x - xe).abs() < 5.0 => Some(NotifyGrab::End),
+                Some(_) if (p.x - x).abs() < 4.0 => Some(NotifyGrab::Start),
+                Some(xe) if p.x > x && p.x < xe => Some(NotifyGrab::Body {
+                    offset: view.to_value(p).x - n.time,
+                }),
+                _ if (p.x - x).abs() < size * 0.6 => Some(NotifyGrab::Body {
+                    offset: view.to_value(p).x - n.time,
+                }),
+                _ => None,
+            };
+            if grab.is_some() {
+                hovered = Some(i);
+                hovered_grab = grab;
+            }
+        }
         painter.add(egui::Shape::convex_polygon(
             vec![
                 egui::pos2(x - size * 0.5, lane_y - size),
@@ -690,35 +753,34 @@ fn timeline(
     }
     let drag_id = egui::Id::new("anim-notify-drag");
     if response.drag_started() {
-        ui.data_mut(|d| d.insert_temp(drag_id, hovered));
+        let held = hovered.zip(hovered_grab);
+        ui.data_mut(|d| d.insert_temp(drag_id, held));
         if hovered.is_some() {
             editor.ui.selected_notify = hovered;
         }
     }
-    let dragging: Option<usize> = ui.data(|d| d.get_temp::<Option<usize>>(drag_id)).flatten();
+    let dragging = ui
+        .data(|d| d.get_temp::<Option<(usize, NotifyGrab)>>(drag_id))
+        .flatten();
     if response.drag_stopped() {
-        ui.data_mut(|d| d.remove::<Option<usize>>(drag_id));
+        ui.data_mut(|d| d.remove::<Option<(usize, NotifyGrab)>>(drag_id));
     }
     if response.dragged()
         && let Some(p) = response.interact_pointer_pos()
     {
         let t = to_time(p);
         match dragging {
-            Some(i) => {
-                let imported = (**imported).clone();
-                pending.push(PendingEdit::new(
-                    "move notify",
-                    Some(format!("notify:{}:{i}", imported.name)),
-                    move |d| {
-                        let edits = clip_edits_mut(d, &imported);
-                        let n = edits
-                            .notifies
-                            .get_mut(i)
-                            .ok_or_else(|| format!("no notify {i}"))?;
-                        n.time = t;
-                        Ok(())
-                    },
-                ));
+            Some((i, grab)) => {
+                if let Some(n) = clip.notifies.get(i) {
+                    let pointer = view.to_value(p).x;
+                    let (time, duration) =
+                        drag_notify_window(n.time, n.duration, grab, pointer, clip.duration, NOTIFY_STEP);
+                    if n.duration.is_some() {
+                        pending.push(notify_window_edit(imported, i, time, duration));
+                    } else {
+                        pending.push(move_notify_edit(imported, i, time));
+                    }
+                }
                 return None;
             }
             None => return Some(t),
@@ -735,6 +797,7 @@ fn timeline(
                 time: t,
                 name: "Notify".into(),
                 payload: None,
+                duration: None,
             });
             Ok(())
         }));
@@ -798,6 +861,116 @@ fn move_notify_edit(imported: &AnimationClip, i: usize, t: f32) -> PendingEdit {
     )
 }
 
+/// The part of a notify a timeline drag holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NotifyGrab {
+    /// The marker or the window body: the whole notify moves, `offset` seconds behind the pointer.
+    Body {
+        /// Pointer time minus notify time when the drag started.
+        offset: f32,
+    },
+    /// The window's start edge: the start moves and the end stays where it is.
+    Start,
+    /// The window's end edge: the duration changes and the start stays where it is.
+    End,
+}
+
+/// The `(time, duration)` a notify takes when `grab` is dragged to `pointer` seconds on a clip
+/// of `clip_duration` seconds. A window keeps at least `min_length` seconds (one frame) and stays
+/// inside `0..=clip_duration`; an instant notify (`duration` `None`) only moves.
+#[must_use]
+pub fn drag_notify_window(
+    time: f32,
+    duration: Option<f32>,
+    grab: NotifyGrab,
+    pointer: f32,
+    clip_duration: f32,
+    min_length: f32,
+) -> (f32, Option<f32>) {
+    let clip_end = clip_duration.max(0.0);
+    let length = duration.filter(|d| d.is_finite() && *d > 0.0);
+    match (grab, length) {
+        (NotifyGrab::Body { offset }, None) => ((pointer - offset).clamp(0.0, clip_end), duration),
+        (NotifyGrab::Body { offset }, Some(length)) => {
+            let latest = (clip_end - length).max(0.0);
+            ((pointer - offset).clamp(0.0, latest), Some(length))
+        }
+        (NotifyGrab::Start, Some(length)) => {
+            let end = (time + length).min(clip_end);
+            let start = pointer.clamp(0.0, (end - min_length).max(0.0));
+            (start, Some((end - start).max(min_length)))
+        }
+        (NotifyGrab::End, Some(_)) => {
+            let longest = (clip_end - time).max(min_length);
+            (time, Some((pointer - time).clamp(min_length, longest)))
+        }
+        (NotifyGrab::Start | NotifyGrab::End, None) => (time, duration),
+    }
+}
+
+/// The pending edit of a notify window drag or duration change: one merge key per notify, so a
+/// drag (or keyboard steps on one notify) is one undo step.
+pub fn notify_window_edit(
+    imported: &AnimationClip,
+    i: usize,
+    time: f32,
+    duration: Option<f32>,
+) -> PendingEdit {
+    let imported = imported.clone();
+    PendingEdit::new(
+        "edit notify window",
+        Some(format!("notify:{}:{i}", imported.name)),
+        move |d| {
+            let edits = clip_edits_mut(d, &imported);
+            let n = edits
+                .notifies
+                .get_mut(i)
+                .ok_or_else(|| format!("no notify {i}"))?;
+            n.time = time;
+            n.duration = duration;
+            Ok(())
+        },
+    )
+}
+
+/// The pending edit that sets the extrapolation of several clip curves at once, one undo step
+/// for all of them. `targets` are `(property, name)` pairs as [`multi_curve_key`] takes them;
+/// `pre` / `post` left `None` keep that side.
+pub fn curve_extrapolation_edit(
+    imported: &AnimationClip,
+    targets: Vec<(bool, String)>,
+    pre: Option<CurveExtrapolation>,
+    post: Option<CurveExtrapolation>,
+) -> PendingEdit {
+    let imported = imported.clone();
+    PendingEdit::new("set curve extrapolation", None, move |d| {
+        let edits = clip_edits_mut(d, &imported);
+        for (property, name) in &targets {
+            let curve = if *property {
+                edits
+                    .property_tracks
+                    .iter_mut()
+                    .find(|t| &t.path == name)
+                    .map(|t| &mut t.curve)
+            } else {
+                edits
+                    .curves
+                    .iter_mut()
+                    .find(|c| &c.name == name)
+                    .map(|c| &mut c.curve)
+            }
+            .ok_or_else(|| format!("no curve {name}"))?;
+            if let Some(pre) = pre {
+                curve.pre = pre;
+            }
+            if let Some(post) = post {
+                curve.post = post;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The notify list under the clip timeline (FU-5, the convention of `canvas_keys`): Up / Down
 /// move the focus; Enter selects the notify (its fields show below); Left / Right move it one
 /// step (Shift: ten; the marker drag's edit, so presses on one notify coalesce as a drag does);
@@ -854,6 +1027,7 @@ fn notify_list(
                         time: t,
                         name: "Notify".into(),
                         payload: None,
+                        duration: None,
                     });
                     Ok(())
                 }));
@@ -899,6 +1073,8 @@ fn notify_inspector(
     let mut name = n.name.clone();
     let mut time = n.time;
     let mut payload = n.payload.clone().unwrap_or_default();
+    // 0 s is an instant notify; a positive duration makes it a window (at least one frame).
+    let mut duration = n.duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(tr!("ed-anim-name", "Name"));
@@ -913,6 +1089,22 @@ fn notify_inspector(
                     .range(0.0..=clip.duration),
             )
             .changed();
+        ui.label(tr!("ed-anim-notify-duration", "Duration"));
+        let r = ui.add(
+            egui::DragValue::new(&mut duration)
+                .speed(0.005)
+                .range(0.0..=(clip.duration - time).max(0.0))
+                .suffix(" s"),
+        );
+        let r = crate::a11y_audit::name(
+            r,
+            egui::WidgetType::DragValue,
+            &tr!(
+                "ed-anim-notify-duration-name",
+                "Notify window duration in seconds, 0 for an instant notify"
+            ),
+        );
+        changed |= r.changed();
         ui.label(tr!("ed-anim-payload-ron", "Payload (RON)"));
         changed |= ui
             .add(egui::TextEdit::singleline(&mut payload).desired_width(140.0))
@@ -945,6 +1137,7 @@ fn notify_inspector(
                 n.name = name;
                 n.time = time;
                 n.payload = (!payload.is_empty()).then_some(payload);
+                n.duration = (duration > 0.0).then_some(duration.max(NOTIFY_STEP));
                 Ok(())
             },
         ));
@@ -1102,6 +1295,34 @@ fn curves_ui(
             }));
         }
     });
+    // Extrapolation before the first key and after the last: the pick applies to the open curve
+    // and every other shown, unlocked curve, as one undo step.
+    ui.horizontal(|ui| {
+        let mut picked = (None, None);
+        for before in [true, false] {
+            let current = if before { curve.pre } else { curve.post };
+            let salt = ("anim-curve-extrap", &clip.name, property, &name, before);
+            if let Some(mode) = curve_widget::extrapolation_picker(ui, salt, before, current) {
+                if before {
+                    picked.0 = Some(mode);
+                } else {
+                    picked.1 = Some(mode);
+                }
+            }
+        }
+        if picked != (None, None) {
+            let open = multi_curve_key(property, &name);
+            let targets = all
+                .iter()
+                .filter(|(p, n, _)| {
+                    let key = multi_curve_key(*p, n);
+                    key == open || (editor.ui.curves.visible(&key) && !editor.ui.curves.is_locked(&key))
+                })
+                .map(|(p, n, _)| (*p, (*n).to_owned()))
+                .collect();
+            pending.push(curve_extrapolation_edit(imported, targets, picked.0, picked.1));
+        }
+    });
     let id = egui::Id::new(("anim-curve", &clip.name, property, &name));
     let key = multi_curve_key(property, &name);
     let others: Vec<_> = all
@@ -1245,6 +1466,16 @@ fn root_motion_plot(ui: &mut egui::Ui, clip: &AnimationClip, scrub: f32) {
     }
 }
 
+/// A root motion mode's label in the editor's language; `XZ` and `XYZ` name axes and stay as they are.
+fn root_motion_label(mode: RootMotionMode) -> String {
+    match mode {
+        RootMotionMode::None => tr!("ed-anim-root-motion-none", "None"),
+        RootMotionMode::XZ => "XZ".to_owned(),   // l10n: verbatim
+        RootMotionMode::XYZ => "XYZ".to_owned(), // l10n: verbatim
+        RootMotionMode::Yaw => tr!("ed-anim-root-motion-yaw", "Yaw"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,6 +1500,7 @@ mod tests {
             time: 0.5,
             name: "Extra".into(),
             payload: None,
+            duration: None,
         });
         assert_eq!(
             docs.edits.clip("Walk").map(|c| c.notifies.len()),
@@ -1749,5 +1981,176 @@ mod tests {
             "span must grow to cover the baked keys"
         );
         assert_eq!(world.resource::<AnimEditor>().ui.selected_key, Some(1));
+    }
+
+    /// ANI-06: dragging a notify window's end changes only its duration, dragging its start keeps
+    /// its end where it was, the body moves the whole window; the window keeps at least one frame
+    /// and stays inside the clip; an instant notify only moves.
+    #[test]
+    fn notify_window_drags_keep_their_edges_and_one_frame() {
+        let frame = NOTIFY_STEP;
+        let near = |a: (f32, Option<f32>), b: (f32, f32)| {
+            let d = a.1.expect("a window");
+            assert!(
+                (a.0 - b.0).abs() < 1e-5 && (d - b.1).abs() < 1e-5,
+                "{a:?} vs {b:?}"
+            );
+        };
+        // End handle: start stays, duration follows the pointer, at least one frame, clamped.
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::End, 0.7, 1.0, frame),
+            (0.2, 0.5),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::End, 0.1, 1.0, frame),
+            (0.2, frame),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::End, 4.0, 1.0, frame),
+            (0.2, 0.8),
+        );
+        // Start handle: the end (0.5) stays fixed.
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::Start, 0.1, 1.0, frame),
+            (0.1, 0.4),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::Start, 0.45, 1.0, frame),
+            (0.45, 0.05),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::Start, 0.9, 1.0, frame),
+            (0.5 - frame, frame),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), NotifyGrab::Start, -1.0, 1.0, frame),
+            (0.0, 0.5),
+        );
+        // Body: the duration is kept and the window stays inside the clip.
+        let body = NotifyGrab::Body { offset: 0.1 };
+        near(
+            drag_notify_window(0.2, Some(0.3), body, 0.5, 1.0, frame),
+            (0.4, 0.3),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), body, 2.0, 1.0, frame),
+            (0.7, 0.3),
+        );
+        near(
+            drag_notify_window(0.2, Some(0.3), body, -2.0, 1.0, frame),
+            (0.0, 0.3),
+        );
+        // An instant notify only moves; its edges do not exist.
+        assert_eq!(drag_notify_window(0.2, None, body, 0.5, 1.0, frame), (0.4, None));
+        assert_eq!(
+            drag_notify_window(0.2, None, NotifyGrab::End, 0.9, 1.0, frame),
+            (0.2, None)
+        );
+    }
+
+    /// ANI-06: one window drag is one undo step (its edits share a merge key), and undo restores
+    /// the instant notify it started from.
+    #[test]
+    fn a_notify_window_drag_is_one_undo_step() {
+        let rig = PreviewRig::demo();
+        let walk = rig.clip("Walk").expect("walk").clone();
+        let mut world = World::new();
+        world.init_resource::<crate::command::UndoStack>();
+        let mut editor = AnimEditor::default();
+        editor.ui.clip = Some("Walk".into());
+        world.insert_resource(editor);
+        let start = walk.notifies[0].time;
+        for end in [0.1, 0.15, 0.2] {
+            apply_pending(&mut world, vec![notify_window_edit(&walk, 0, start, Some(end))]);
+        }
+        let notify = |world: &World| {
+            world
+                .resource::<AnimEditor>()
+                .docs
+                .edits
+                .clip("Walk")
+                .map(|e| e.notifies[0].clone())
+        };
+        assert_eq!(notify(&world).and_then(|n| n.duration), Some(0.2));
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 1);
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(notify(&world).and_then(|n| n.duration), None);
+    }
+
+    /// ANI-02: picking ping-pong before the first key sets it on both shown curves as one undo
+    /// step; undo puts both back; the extrapolated stretch of a curve picks nothing.
+    #[test]
+    fn extrapolation_picks_on_two_curves_undo_together_and_never_pick() {
+        let rig = PreviewRig::demo();
+        let walk = rig.clip("Walk").expect("walk").clone();
+        let mut world = World::new();
+        world.init_resource::<crate::command::UndoStack>();
+        let mut editor = AnimEditor::default();
+        editor.ui.clip = Some("Walk".into());
+        world.insert_resource(editor);
+        let ramp = Curve::from(vec![
+            CurveKey::new(1.0, 0.0, CurveKeyKind::Linear),
+            CurveKey::new(2.0, 1.0, CurveKeyKind::Linear),
+        ]);
+        let (a, b) = (ramp.clone(), ramp.clone());
+        let w = walk.clone();
+        apply_pending(
+            &mut world,
+            vec![PendingEdit::new("add curves", None, move |d| {
+                let edits = clip_edits_mut(d, &w);
+                edits.curves.push(EditCurve {
+                    name: "a".into(),
+                    curve: a,
+                });
+                edits.curves.push(EditCurve {
+                    name: "b".into(),
+                    curve: b,
+                });
+                Ok(())
+            })],
+        );
+        let depth = world.resource::<crate::command::UndoStack>().undo_depth();
+        let targets = vec![(false, "a".to_owned()), (false, "b".to_owned())];
+        apply_pending(
+            &mut world,
+            vec![curve_extrapolation_edit(
+                &walk,
+                targets,
+                Some(CurveExtrapolation::PingPong),
+                None,
+            )],
+        );
+        let modes = |world: &World| {
+            let edits = world.resource::<AnimEditor>().docs.edits.clip("Walk").cloned();
+            edits
+                .map(|e| {
+                    e.curves
+                        .iter()
+                        .map(|c| (c.curve.pre, c.curve.post))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let ping = (CurveExtrapolation::PingPong, CurveExtrapolation::Hold);
+        assert_eq!(modes(&world), vec![ping, ping]);
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        // Ping-pong mirrors the keyed span: 0.5 s before the first key reads 0.5.
+        let edited = world.resource::<AnimEditor>().docs.edits.clip("Walk").cloned();
+        let curve = edited.map(|e| e.curves[0].curve.clone()).expect("curve a");
+        assert!((curve.value_at(0.5) - 0.5).abs() < 1e-5);
+        // The dimmed extrapolated line is not a key or a handle: a pick on it finds nothing.
+        let mut view = View2d {
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0)),
+            ..View2d::default()
+        };
+        view.zoom_to_fit([0.0, -0.5, 3.0, 1.5], 0.0);
+        let on_line = view.to_screen(egui::vec2(0.5, curve.value_at(0.5)));
+        assert_eq!(super::super::curve_view::pick(&curve, &view, on_line), None);
+        assert!(crate::command::undo_world(&mut world));
+        let hold = (CurveExtrapolation::Hold, CurveExtrapolation::Hold);
+        assert_eq!(modes(&world), vec![hold, hold]);
     }
 }

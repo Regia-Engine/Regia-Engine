@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The polygon-modeling document's saved form (`.model.ron`, format `modeling-document` v1; spec 127
-//! § 4, § 5.9 and § 6; ADR-10315 and ADR-10789).
+//! The polygon-modeling document's saved form (`.model.ron`, format `modeling-document` v2; spec 127
+//! § 4, § 5.9 and § 6; ADR-10315, ADR-10789, ADR-14893).
 //!
 //! The editor's open modeling document (`ModelingDocument`, spec 127 § 6) holds an
 //! [`EditMesh`] plus session state (connectivity cache, selection, dirty flag, revision). This
@@ -49,7 +49,7 @@ use crate::gltf_write::{GlbMaterial, GlbMesh, GlbNode, GlbPrimitive, GlbScene};
 pub const MODELING_DOCUMENT_FORMAT: &str = "modeling-document";
 
 /// The version this build writes and reads.
-pub const MODELING_DOCUMENT_FORMAT_VERSION: u32 = 1;
+pub const MODELING_DOCUMENT_FORMAT_VERSION: u32 = 2;
 
 /// The file suffix of a saved modeling document.
 pub const MODELING_DOCUMENT_SUFFIX: &str = ".model.ron";
@@ -64,6 +64,15 @@ pub const MAX_SEED_TRIANGLES: usize = 4096;
 /// The longest seed name (blockout group, asset) or export path, in bytes; a longer one is
 /// [`codes::INVALID_INPUT`].
 pub const MAX_MODELING_NAME_BYTES: usize = 1024;
+
+/// Maximum UV channels supported on a modeling document and glTF export (`TEXCOORD_0`..`TEXCOORD_7`).
+pub const MAX_UV_CHANNELS: usize = 8;
+
+/// Per-vertex `[u, v]` coordinates for one UV channel.
+pub type UvChannel = Vec<[f32; 2]>;
+
+/// One primitive's vertex count paired with its optional `TEXCOORD_0..` channels.
+type PrimitiveUvParts = (usize, Vec<Option<UvChannel>>);
 
 /// Error codes (lowercase ASCII, digits and `_`; the editor's agent surface reports them as they
 /// are).
@@ -83,7 +92,7 @@ pub mod codes {
     pub const SKINNED_REFUSED: &str = "model_skinned_refused";
 }
 
-/// A saved modeling document (`.model.ron`, `modeling-document` v1).
+/// A saved modeling document (`.model.ron`, `modeling-document` v2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelingDocumentFile {
@@ -94,8 +103,25 @@ pub struct ModelingDocumentFile {
     /// The project-relative `.glb` the document last exported to (`assets/…`), which autosave may
     /// rewrite (spec 127 § 6); `None` before the first explicit export.
     pub export: Option<String>,
-    /// The mesh.
+    /// The mesh (positions, UV0, triangles, material slots).
     pub mesh: ModelMesh,
+    /// Additional UV channels beyond UV0 (`TEXCOORD_1..`, up to `MAX_UV_CHANNELS - 1` extra sets).
+    /// Each channel has length `mesh.positions.len()` and finite `[u, v]` coordinates; requires
+    /// UV0 (`mesh.uvs`) to be populated when non-empty.
+    pub extra_uvs: Vec<UvChannel>,
+    /// Canonical UV seam edges as `[a, b]` vertex index pairs (`a < b`, both in range).
+    pub uv_seams: Vec<[u32; 2]>,
+}
+
+/// Format version 1 of `.model.ron` (no `extra_uvs` or `uv_seams`), migrated transparently to v2
+/// on load (ADR-14893).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelingDocumentFileV1 {
+    format_version: u32,
+    seed: ModelSeed,
+    export: Option<String>,
+    mesh: ModelMesh,
 }
 
 /// The saved mesh: the fields of [`EditMesh`], frozen here so a kernel change cannot change the
@@ -344,6 +370,21 @@ fn version_check(found: u32) -> Result<(), ModelingDocumentError> {
     }
 }
 
+/// Checks a peeked on-disk version (v1 migrates to v2; v2 is current; 0 is unsupported; >2 is newer).
+fn readable_version_check(found: u32) -> Result<u32, ModelingDocumentError> {
+    match found {
+        1 | MODELING_DOCUMENT_FORMAT_VERSION => Ok(found),
+        v if v > MODELING_DOCUMENT_FORMAT_VERSION => Err(ModelingDocumentError::NewerFormat {
+            found: v,
+            supported: MODELING_DOCUMENT_FORMAT_VERSION,
+        }),
+        v => Err(ModelingDocumentError::UnsupportedVersion {
+            found: v,
+            supported: MODELING_DOCUMENT_FORMAT_VERSION,
+        }),
+    }
+}
+
 fn parse_error(err: &ron::error::SpannedError) -> ModelingDocumentError {
     let detail = err.to_string();
     match &err.code {
@@ -408,14 +449,29 @@ fn check_size(size: [f32; 3]) -> Result<(), ModelingDocumentError> {
 }
 
 impl ModelingDocumentFile {
-    /// A document at the current version.
+    /// A document at the current version with no extra UV channels or seams.
     #[must_use]
     pub fn new(seed: ModelSeed, export: Option<String>, mesh: EditMesh) -> Self {
+        Self::new_with_uv(seed, export, mesh, Vec::new(), Vec::new())
+    }
+
+    /// A document at the current version carrying `extra_uvs` (`TEXCOORD_1..`) and canonical
+    /// `uv_seams`.
+    #[must_use]
+    pub fn new_with_uv(
+        seed: ModelSeed,
+        export: Option<String>,
+        mesh: EditMesh,
+        extra_uvs: Vec<UvChannel>,
+        uv_seams: Vec<[u32; 2]>,
+    ) -> Self {
         Self {
             format_version: MODELING_DOCUMENT_FORMAT_VERSION,
             seed,
             export,
             mesh: mesh.into(),
+            extra_uvs,
+            uv_seams,
         }
     }
 
@@ -426,8 +482,8 @@ impl ModelingDocumentFile {
     }
 
     /// Checks the rules: the version, the kernel's document rules ([`EditMesh::validate`]: limits,
-    /// lengths, index range, slots `0..=255`, finite values), the seed (a finite positive size, a
-    /// non-blank group or asset) and the export path.
+    /// lengths, index range, slots `0..=255`, finite values), extra UV channels, seam indices, the
+    /// seed (a finite positive size, a non-blank group or asset) and the export path.
     ///
     /// # Errors
     ///
@@ -445,12 +501,49 @@ impl ModelingDocumentFile {
             check_export(path)?;
         }
         self.edit_mesh().validate()?;
+        let has_uv0 = !self.mesh.uvs.is_empty();
+        if !self.extra_uvs.is_empty() && !has_uv0 {
+            return Err(ModelingDocumentError::invalid(
+                "extra_uvs requires UV channel 0 (`mesh.uvs`) to be populated",
+            ));
+        }
+        let total_channels = usize::from(has_uv0) + self.extra_uvs.len();
+        if total_channels > MAX_UV_CHANNELS {
+            return Err(ModelingDocumentError::limit(format!(
+                "{total_channels} UV channels exceeds the limit of {MAX_UV_CHANNELS}"
+            )));
+        }
+        let v_count = self.mesh.positions.len();
+        for (i, ch) in self.extra_uvs.iter().enumerate() {
+            if ch.len() != v_count {
+                return Err(ModelingDocumentError::invalid(format!(
+                    "extra UV channel {} has {} entries for {} positions",
+                    i + 1,
+                    ch.len(),
+                    v_count
+                )));
+            }
+            if ch.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(ModelingDocumentError::invalid(format!(
+                    "extra UV channel {} contains a non-finite coordinate",
+                    i + 1
+                )));
+            }
+        }
+        for &[a, b] in &self.uv_seams {
+            if a as usize >= v_count || b as usize >= v_count || a == b {
+                return Err(ModelingDocumentError::invalid(format!(
+                    "UV seam [{a}, {b}] is invalid for {v_count} positions"
+                )));
+            }
+        }
         Ok(())
     }
 
-    /// Reads and validates `text`. The version is peeked first (ADR-8553): a newer or older
-    /// version is refused whatever the rest of the text holds. Unknown fields are refused, and the
-    /// error names the field.
+    /// Reads and validates `text`. The version is peeked first (ADR-8553): a newer or unsupported
+    /// version is refused whatever the rest of the text holds. Version 1 files migrate
+    /// transparently to version 2 (empty `extra_uvs` and `uv_seams`, ADR-14893). Unknown fields
+    /// are refused, and the error names the field.
     ///
     /// # Errors
     ///
@@ -467,10 +560,29 @@ impl ModelingDocumentFile {
         }
         // A peek that fails (not a map, no version) falls through to the typed parse, whose error
         // is the precise one.
-        if let Ok(found) = regia_core::version::peek_ron_version(text) {
-            version_check(found)?;
-        }
-        let doc: Self = ron::from_str(text).map_err(|e| parse_error(&e))?;
+        let version = match regia_core::version::peek_ron_version(text) {
+            Ok(found) => Some(readable_version_check(found)?),
+            Err(_) => None,
+        };
+        let doc = if version == Some(1) {
+            let v1: ModelingDocumentFileV1 = ron::from_str(text).map_err(|e| parse_error(&e))?;
+            if v1.format_version != 1 {
+                return Err(ModelingDocumentError::UnsupportedVersion {
+                    found: v1.format_version,
+                    supported: MODELING_DOCUMENT_FORMAT_VERSION,
+                });
+            }
+            Self {
+                format_version: MODELING_DOCUMENT_FORMAT_VERSION,
+                seed: v1.seed,
+                export: v1.export,
+                mesh: v1.mesh,
+                extra_uvs: Vec::new(),
+                uv_seams: Vec::new(),
+            }
+        } else {
+            ron::from_str(text).map_err(|e| parse_error(&e))?
+        };
         doc.validate()?;
         Ok(doc)
     }
@@ -494,22 +606,25 @@ impl fmt::Display for PrimitiveShape {
     }
 }
 
-/// The `modeling-document` migrator: a file at [`MODELING_DOCUMENT_FORMAT_VERSION`] that reads is
-/// returned unchanged; any other version is refused. Future versions chain their rewrites here
-/// (`docs/specs/12` § 4a).
+/// The `modeling-document` migrator: a file at [`MODELING_DOCUMENT_FORMAT_VERSION`] (v2) that
+/// reads is returned unchanged; a v1 file migrates to canonical v2 RON (empty `extra_uvs` and
+/// `uv_seams`, ADR-14893); any other version is refused (`docs/specs/12` § 4a).
 ///
 /// # Errors
 ///
-/// The errors of [`ModelingDocumentFile::from_ron`].
+/// The errors of [`ModelingDocumentFile::from_ron`] and [`ModelingDocumentFile::to_ron`].
 pub fn migrate_modeling_document_ron(text: &str) -> Result<String, ModelingDocumentError> {
-    ModelingDocumentFile::from_ron(text)?;
-    Ok(text.to_owned())
+    let doc = ModelingDocumentFile::from_ron(text)?;
+    if regia_core::version::peek_ron_version(text) == Ok(MODELING_DOCUMENT_FORMAT_VERSION) {
+        return Ok(text.to_owned());
+    }
+    doc.to_ron()
 }
 
-/// The versions [`migrate_modeling_document_ron`] rewrites from (none: v1 is the first).
+/// The versions [`migrate_modeling_document_ron`] rewrites from (v1 -> v2, ADR-14893).
 #[must_use]
 pub fn modeling_document_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 /// Serde field-list fingerprint of `modeling-document` (hashed by `cargo xtask check-formats`):
@@ -533,6 +648,8 @@ pub fn modeling_document_schema_fingerprint() -> String {
             "materials:u32".to_owned(),
             "size:[f32;3]".to_owned(),
             "export:Option<String>".to_owned(),
+            "extra_uvs:Vec<Vec<[f32;2]>>".to_owned(),
+            "uv_seams:Vec<[u32;2]>".to_owned(),
         ],
     ])
 }
@@ -644,6 +761,22 @@ pub fn seed_primitive(
 /// a material index above 255; [`codes::INVALID_INPUT`] when the file does not open, a primitive
 /// is not a triangle list or has no positions, or the result breaks a document rule.
 pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile, ModelingDocumentError> {
+    seed_from_gltf_with_uv_channels(asset, source).map(|(doc, _)| doc)
+}
+
+/// Like [`seed_from_gltf`], and also returns extra UV channels (`TEXCOORD_1`..`TEXCOORD_7`, up to
+/// [`MAX_UV_CHANNELS`] total including UV0) parallel to the mesh's positions.
+///
+/// When any primitive carries a higher `TEXCOORD_k` channel, missing primitives get `[0.0, 0.0]`
+/// for that channel and UV0 is zero-filled if absent so channel indices remain dense.
+///
+/// # Errors
+///
+/// As [`seed_from_gltf`], plus [`codes::INVALID_INPUT`] if an extra UV coordinate is non-finite.
+pub fn seed_from_gltf_with_uv_channels(
+    asset: &str,
+    source: &Path,
+) -> Result<(ModelingDocumentFile, Vec<UvChannel>), ModelingDocumentError> {
     let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::seed_from_gltf").entered();
     check_name("asset", asset)?;
     let (document, buffers) = crate::gltf_import::open_gltf_checked(source)
@@ -677,8 +810,9 @@ pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile
     }
 
     let mut mesh = EditMesh::default();
-    // Each primitive's vertex count and its UV0, when it has one.
-    let mut uv_parts: Vec<(usize, Option<Vec<[f32; 2]>>)> = Vec::new();
+    // Each primitive's vertex count and its UV channels `0..MAX_UV_CHANNELS`.
+    let mut uv_parts: Vec<PrimitiveUvParts> = Vec::new();
+    let mut max_uv_set: Option<usize> = None;
     for (node, world) in &order {
         let Some(gmesh) = node.mesh() else {
             continue;
@@ -747,12 +881,17 @@ pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile
                         .map(|p| world.transform_point3(Vec3::from_array(p)).to_array()),
                 );
             }
-            uv_parts.push((
-                count,
-                reader
-                    .read_tex_coords(0)
-                    .map(|uv| uv.into_f32().take(count).collect()),
-            ));
+            let mut prim_uvs: Vec<Option<Vec<[f32; 2]>>> = Vec::with_capacity(MAX_UV_CHANNELS);
+            for set in 0..MAX_UV_CHANNELS {
+                let data = reader
+                    .read_tex_coords(set as u32)
+                    .map(|uv| uv.into_f32().take(count).collect::<Vec<[f32; 2]>>());
+                if data.is_some() {
+                    max_uv_set = Some(max_uv_set.map_or(set, |cur| cur.max(set)));
+                }
+                prim_uvs.push(data);
+            }
+            uv_parts.push((count, prim_uvs));
             let local: Vec<u32> = match reader.read_indices() {
                 Some(i) => i.into_u32().collect(),
                 None => (0..count as u32).collect(),
@@ -780,24 +919,46 @@ pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile
             }
         }
     }
-    // UV0 is kept when any primitive has it; a primitive without it (or with a short accessor)
-    // gets zeros, so `uvs` stays one per position.
-    if uv_parts.iter().any(|(_, uvs)| uvs.is_some()) {
-        mesh.uvs.reserve(mesh.positions.len());
-        for (count, uvs) in &uv_parts {
-            match uvs {
+    // UV channels are kept densely from 0..=max_uv_set when any primitive carries UVs; a primitive
+    // without a channel (or with a short accessor) gets zeros, so every channel stays one per position.
+    let mut extra_uv_channels: Vec<Vec<[f32; 2]>> = Vec::new();
+    if let Some(highest) = max_uv_set {
+        let vertex_count = mesh.positions.len();
+        mesh.uvs.reserve(vertex_count);
+        for (count, sets) in &uv_parts {
+            match sets.first().and_then(Option::as_ref) {
                 Some(uvs) if uvs.len() == *count => mesh.uvs.extend_from_slice(uvs),
                 _ => mesh.uvs.extend(std::iter::repeat_n([0.0, 0.0], *count)),
             }
         }
+        for set in 1..=highest {
+            let mut channel = Vec::with_capacity(vertex_count);
+            for (count, sets) in &uv_parts {
+                match sets.get(set).and_then(Option::as_ref) {
+                    Some(uvs) if uvs.len() == *count => channel.extend_from_slice(uvs),
+                    _ => channel.extend(std::iter::repeat_n([0.0, 0.0], *count)),
+                }
+            }
+            if channel.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(ModelingDocumentError::invalid(format!(
+                    "TEXCOORD_{set} contains a non-finite coordinate"
+                )));
+            }
+            extra_uv_channels.push(channel);
+        }
     }
     mesh.validate()?;
-    Ok(ModelingDocumentFile::new(
-        ModelSeed::Asset {
-            asset: asset.to_owned(),
-        },
-        None,
-        mesh,
+    Ok((
+        ModelingDocumentFile::new_with_uv(
+            ModelSeed::Asset {
+                asset: asset.to_owned(),
+            },
+            None,
+            mesh,
+            extra_uv_channels.clone(),
+            Vec::new(),
+        ),
+        extra_uv_channels,
     ))
 }
 
@@ -827,6 +988,10 @@ pub fn model_material_name(slot: u32) -> String {
 /// A model export corner's (position, UV, normal) bits; equal keys share one vertex in a primitive.
 type CornerBits = ([u32; 3], [u32; 2], [u32; 3]);
 
+/// A model export corner's (position, normal, UV channels) bits; equal keys share one vertex in
+/// a primitive.
+type MultiCornerBits = ([u32; 3], [u32; 3], Vec<[u32; 2]>);
+
 /// The document mesh as a GLB (spec 127 § 10.1), one node named `name` with an identity
 /// transform and one mesh.
 ///
@@ -845,6 +1010,25 @@ type CornerBits = ([u32; 3], [u32; 2], [u32; 3]);
 /// needs a primitive); [`codes::LIMIT_REACHED`] above a document limit;
 /// [`ModelingDocumentError::Write`] when the GLB writer refuses.
 pub fn model_glb(name: &str, mesh: &EditMesh) -> Result<Vec<u8>, ModelingDocumentError> {
+    model_glb_with_uv_channels(name, mesh, &[])
+}
+
+/// Like [`model_glb`], and also writes `extra_uv_channels` as `TEXCOORD_1`, `TEXCOORD_2`, … up
+/// to [`MAX_UV_CHANNELS`] total UV sets (including UV0 from `mesh.uvs`).
+///
+/// Corners in a primitive share one vertex only when their position, flat normal and every UV
+/// channel agree by bits.
+///
+/// # Errors
+///
+/// As [`model_glb`], plus [`codes::LIMIT_REACHED`] when total channels exceed
+/// [`MAX_UV_CHANNELS`] and [`codes::INVALID_INPUT`] when `extra_uv_channels` is non-empty without
+/// UV0, has a length different from `mesh.positions.len()`, or holds a non-finite value.
+pub fn model_glb_with_uv_channels(
+    name: &str,
+    mesh: &EditMesh,
+    extra_uv_channels: &[UvChannel],
+) -> Result<Vec<u8>, ModelingDocumentError> {
     let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::model_glb").entered();
     mesh.validate()?;
     let Some(&top) = mesh.materials.iter().max() else {
@@ -852,7 +1036,34 @@ pub fn model_glb(name: &str, mesh: &EditMesh) -> Result<Vec<u8>, ModelingDocumen
             "the document has no triangles to export",
         ));
     };
-    let has_uvs = !mesh.uvs.is_empty();
+    let has_uv0 = !mesh.uvs.is_empty();
+    if !extra_uv_channels.is_empty() && !has_uv0 {
+        return Err(ModelingDocumentError::invalid(
+            "extra UV channels require UV0 on the mesh",
+        ));
+    }
+    let total_channels = usize::from(has_uv0) + extra_uv_channels.len();
+    if total_channels > MAX_UV_CHANNELS {
+        return Err(ModelingDocumentError::limit(format!(
+            "{total_channels} UV channels exceeds the limit of {MAX_UV_CHANNELS}"
+        )));
+    }
+    for (idx, ch) in extra_uv_channels.iter().enumerate() {
+        if ch.len() != mesh.positions.len() {
+            return Err(ModelingDocumentError::invalid(format!(
+                "UV channel {} has {} entries for {} positions",
+                idx + 1,
+                ch.len(),
+                mesh.positions.len()
+            )));
+        }
+        if ch.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(ModelingDocumentError::invalid(format!(
+                "UV channel {} contains a non-finite coordinate",
+                idx + 1
+            )));
+        }
+    }
     let mut by_slot: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
     for (t, &slot) in mesh.materials.iter().enumerate() {
         by_slot.entry(slot).or_default().push(t);
@@ -863,34 +1074,69 @@ pub fn model_glb(name: &str, mesh: &EditMesh) -> Result<Vec<u8>, ModelingDocumen
             material: Some(*slot as usize),
             ..GlbPrimitive::default()
         };
-        let mut uvs: Vec<[f32; 2]> = Vec::new();
-        // Corner bits -> vertex index in this primitive.
-        let mut corners: std::collections::BTreeMap<CornerBits, u32> = std::collections::BTreeMap::new();
+        let mut uv_sets: Vec<Vec<[f32; 2]>> = (0..total_channels).map(|_| Vec::new()).collect();
         primitive.indices.reserve(triangles.len() * 3);
-        for &t in triangles {
-            let tri = mesh.triangles[t];
-            let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.positions[i as usize]));
-            let normal = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Z).to_array();
-            for i in tri {
-                let position = mesh.positions[i as usize];
-                let uv = if has_uvs { mesh.uvs[i as usize] } else { [0.0; 2] };
-                let key = (
-                    position.map(f32::to_bits),
-                    uv.map(f32::to_bits),
-                    normal.map(f32::to_bits),
-                );
-                let next = primitive.positions.len() as u32;
-                let index = *corners.entry(key).or_insert_with(|| {
-                    primitive.positions.push(position);
-                    primitive.normals.push(normal);
-                    uvs.push(uv);
-                    next
-                });
-                primitive.indices.push(index);
+        if extra_uv_channels.is_empty() {
+            let mut corners: std::collections::BTreeMap<CornerBits, u32> = std::collections::BTreeMap::new();
+            for &t in triangles {
+                let tri = mesh.triangles[t];
+                let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.positions[i as usize]));
+                let normal = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Z).to_array();
+                for i in tri {
+                    let position = mesh.positions[i as usize];
+                    let uv = if has_uv0 { mesh.uvs[i as usize] } else { [0.0; 2] };
+                    let key = (
+                        position.map(f32::to_bits),
+                        uv.map(f32::to_bits),
+                        normal.map(f32::to_bits),
+                    );
+                    let next = primitive.positions.len() as u32;
+                    let index = *corners.entry(key).or_insert_with(|| {
+                        primitive.positions.push(position);
+                        primitive.normals.push(normal);
+                        if has_uv0 {
+                            uv_sets[0].push(uv);
+                        }
+                        next
+                    });
+                    primitive.indices.push(index);
+                }
+            }
+        } else {
+            let mut corners: std::collections::BTreeMap<MultiCornerBits, u32> =
+                std::collections::BTreeMap::new();
+            for &t in triangles {
+                let tri = mesh.triangles[t];
+                let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.positions[i as usize]));
+                let normal = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Z).to_array();
+                for i in tri {
+                    let idx = i as usize;
+                    let position = mesh.positions[idx];
+                    let mut all_uvs = Vec::with_capacity(total_channels);
+                    all_uvs.push(mesh.uvs[idx]);
+                    for extra in extra_uv_channels {
+                        all_uvs.push(extra[idx]);
+                    }
+                    let key = (
+                        position.map(f32::to_bits),
+                        normal.map(f32::to_bits),
+                        all_uvs.iter().map(|uv| uv.map(f32::to_bits)).collect(),
+                    );
+                    let next = primitive.positions.len() as u32;
+                    let index = *corners.entry(key).or_insert_with(|| {
+                        primitive.positions.push(position);
+                        primitive.normals.push(normal);
+                        for (c, uv) in all_uvs.iter().enumerate() {
+                            uv_sets[c].push(*uv);
+                        }
+                        next
+                    });
+                    primitive.indices.push(index);
+                }
             }
         }
-        if has_uvs {
-            primitive.uvs = vec![uvs];
+        if total_channels > 0 {
+            primitive.uvs = uv_sets;
         }
         primitives.push(primitive);
     }

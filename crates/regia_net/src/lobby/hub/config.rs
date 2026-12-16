@@ -47,7 +47,7 @@ const HUB_TOML_CEILING_KEYS_VERSION: u32 = 2;
 /// (ADR-12164).
 const HUB_TOML_ADDRESS_LIMIT_KEYS_VERSION: u32 = 4;
 
-/// Default UDP listen port (the DO27 hub listen default, kept as a setting).
+/// Default UDP listen port (the partner game hub listen default, kept as a setting).
 pub const DEFAULT_HUB_PORT: u16 = 7810;
 
 /// Default health-endpoint port, bound to loopback.
@@ -771,7 +771,7 @@ impl HubFile {
     }
 
     /// The hub caps as [`HubSettings`], with every field this file does not set left at the
-    /// DO27 default.
+    /// partner default.
     #[must_use]
     pub fn settings(&self) -> HubSettings {
         HubSettings {

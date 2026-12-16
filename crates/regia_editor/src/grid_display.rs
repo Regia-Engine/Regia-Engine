@@ -433,22 +433,33 @@ pub fn viewport_grid(world: &mut World, params: &Value) -> Result<Value, RpcErro
         display.major_every = major_every;
     }
     world.insert_resource(display);
+    let explicit_target =
+        params.get("pane").is_some_and(|v| !v.is_null()) || params.get("view").is_some_and(|v| !v.is_null());
     let mut layout = world
         .get_resource_or_insert_with(crate::views::ViewportLayout::default)
         .clone();
+    let origin_pane = if explicit_target {
+        request.pane
+    } else {
+        layout.active_pane()
+    };
     if let Some(origin) = origin {
-        layout.show.origin = origin;
+        layout.display_mut(origin_pane).show.origin = origin;
         world.insert_resource(layout.clone());
     }
     let spec = GridSpec::of(world);
     let view = ViewCamera::of(request.kind, &request.camera);
     let size = Vec2::new(request.width as f32, request.height as f32);
     let grid = GridLayout::new(&view, request.kind, size, &spec);
+    let pane_show = layout.display(origin_pane).show;
+    let grid_on = world
+        .get_resource::<crate::viewport::ViewportSettings>()
+        .is_none_or(|settings| settings.grid);
     Ok(json!({
         "plane": display.plane.name(),
         "major_every": display.major_every,
-        "origin": layout.show.origin,
-        "grid": layout.show.grid,
+        "origin": pane_show.origin,
+        "grid": pane_show.grid && grid_on,
         "snap_step": spec.base_step(),
         "view": request.kind.name(),
         "minor_step": grid.minor_step(),
@@ -467,7 +478,8 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                 line interval and the world-origin marker. The grid's finest cell is the translation \
                 snap step (`editor.set_snap`); coarser levels are `major_every` times larger each. \
                 Returns the settings and the cell sizes a pane draws at its current camera. View state: \
-                not saved, no undo step.",
+                `plane` and `major_every` are session-only; `origin` persists per pane in \
+                `.regia/editor_view.ron`, no undo step.",
             params: &[
                 ParamSchema {
                     name: "plane",
@@ -703,7 +715,7 @@ mod tests {
         assert!(
             world
                 .get_resource::<crate::views::ViewportLayout>()
-                .is_some_and(|layout| layout.show.origin)
+                .is_some_and(|layout| layout.active_display().show.origin)
         );
         // The snap step drives the levels.
         world.insert_resource(crate::viewport::GizmoState {

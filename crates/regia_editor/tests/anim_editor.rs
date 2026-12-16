@@ -425,6 +425,93 @@ fn h(world: &mut World, method: &str, params: Value) -> Value {
     handler(world, &params).unwrap_or_else(|e| panic!("{method}: {e:?}"))
 }
 
+#[test]
+fn ani_04_pose_asset_round_trips_through_agent() {
+    let root = regia_test_utils::unique_temp_dir("ani_04_pose_asset");
+    std::fs::create_dir_all(&root).expect("pose asset directory");
+    let asset = "gestures.riggraph.ron";
+    let mut world = handler_world();
+    world.insert_resource(EditorProject {
+        root: Some(root.clone()),
+    });
+    h(&mut world, "editor.anim_rig", json!({ "source": "demo" }));
+    h(
+        &mut world,
+        "riggraph.open",
+        json!({ "create": true, "path": asset }),
+    );
+    h(
+        &mut world,
+        "riggraph.mirror",
+        json!({ "axis": "x", "pairs": [["_l", "_r"]] }),
+    );
+    h(
+        &mut world,
+        "editor.anim_pose",
+        json!({ "action": "copy", "clip": "Wave", "time": 0.25 }),
+    );
+    h(
+        &mut world,
+        "editor.anim_pose",
+        json!({ "action": "save", "name": "Raised arm", "clip": "Wave", "time": 0.25 }),
+    );
+    h(&mut world, "riggraph.save", json!({}));
+    h(&mut world, "riggraph.open", json!({ "path": asset }));
+    let listed = h(&mut world, "editor.anim_pose", json!({ "action": "list" }));
+    assert_eq!(listed["poses"][0]["name"], "Raised arm");
+    assert_eq!(listed["clipboard"]["clip"], "Wave");
+    h(
+        &mut world,
+        "editor.anim_clip",
+        json!({ "op": "preview", "clip": "Idle", "time": 0.5 }),
+    );
+    let undo_before = world.resource::<regia_editor::command::UndoStack>().undo_depth();
+    let applied = h(
+        &mut world,
+        "editor.anim_pose",
+        json!({ "action": "apply", "name": "Raised arm", "blend": 0.5,
+                "mirror": true, "controls": ["upperarm_l"] }),
+    );
+    assert_eq!(applied["clip"], "Idle");
+    assert_eq!(applied["time"], 0.5);
+    assert_eq!(applied["mirrored"], true);
+    assert_eq!(applied["pushed"], true);
+    assert_eq!(applied["keys"].as_array().expect("pose keys").len(), 1);
+    assert_eq!(applied["keys"][0]["name"], "upperarm_l");
+    assert_eq!(
+        world.resource::<regia_editor::command::UndoStack>().undo_depth(),
+        undo_before + 1
+    );
+
+    let capture = std::env::var_os("REGIA_ANI_04_SHOT").is_some();
+    if capture {
+        let _gpu = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shot = h(
+            &mut world,
+            "editor.capture_panel",
+            json!({ "panel": "anim_clip", "width": 1280, "height": 720 }),
+        );
+        assert_eq!(shot["mime"], "image/png");
+        let png = regia_editor::reference::base64_decode(shot["png_base64"].as_str().expect("PNG reply"))
+            .expect("decode PNG");
+        assert_eq!(regia_editor::project_icon::png_size(&png), Some((1280, 720)));
+        let image = root.join("anim_clip_pose_library.png");
+        regia_editor::atomic_write::write_atomic(&image, &png).expect("write screenshot");
+        eprintln!("Clip pose library screenshot at {}", image.display());
+    }
+    assert!(regia_editor::command::undo_world(&mut world));
+    assert_eq!(
+        world.resource::<regia_editor::command::UndoStack>().undo_depth(),
+        undo_before
+    );
+    std::fs::remove_file(root.join(asset)).expect("remove pose asset");
+    if !capture {
+        std::fs::remove_dir(root).expect("remove pose asset directory");
+    }
+}
+
 /// A demo-rig graph: Layer(base = machine Idle ↔ Move(blend space), wave layer).
 fn build_demo_graph(world: &mut World) -> (u64, u64) {
     h(world, "editor.anim_open", json!({ "create": true }));

@@ -25,21 +25,36 @@ struct BearerHandshake {
     bearer: String,
 }
 
+/// Serves one local connection with the default fast-quit policy. Only the Unix-socket tests
+/// in `local::tests` call it, so it carries their cfg: on Windows it would be dead code.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn serve_connection(
+    stream: LocalStream,
+    token: &str,
+    inbox: &Sender<Inbound>,
+    board: Option<&RenderOutBoard>,
+) {
+    serve_connection_with_policy(stream, token, inbox, board, true);
+}
+
 /// Serves one local connection: the bearer-token handshake, then JSON-RPC frames until the
-/// peer disconnects or a violation ends the connection. Mirrors `server::serve_connection`:
+/// peer disconnects or a violation ends the connection. Mirrors `server::serve_connection_with_policy`:
 /// requests queue for the world with the request's own timeout, notifications are bounded by
-/// `server::MAX_QUEUED_NOTIFICATIONS`, and a request the world does not take in time is
-/// answered F0006 and marked abandoned so the world skips it later. A queued
-/// `render.out_cancel` or `agent.job_cancel` wakes an app thread waiting on a stalled
+/// `server::MAX_QUEUED_NOTIFICATIONS`, a request the world does not take in time is
+/// answered F0006 and marked abandoned so the world skips it later, and an unanswered
+/// `quit.request { mode: "fast" }` ends the process with exit code 5 when `allow_fast_quit` is
+/// set and the app thread has neither claimed it nor begun a deliberate exit (ADR-14183, ADR-14627).
+/// A queued `render.out_cancel` or `agent.job_cancel` wakes an app thread waiting on a stalled
 /// render-out output (ADR-2396), as it does over the WebSocket.
 ///
 /// The handshake must arrive whole within `server::HANDSHAKE_TIMEOUT` in total (each read gets
 /// only the time left), so a silent or trickling peer cannot hold a connection slot.
-pub(crate) fn serve_connection(
+pub(crate) fn serve_connection_with_policy(
     mut stream: LocalStream,
     token: &str,
     inbox: &Sender<Inbound>,
     board: Option<&RenderOutBoard>,
+    allow_fast_quit: bool,
 ) {
     let deadline = std::time::Instant::now() + server::HANDSHAKE_TIMEOUT;
     let handshake = match read_frame_before(&mut stream, MAX_HANDSHAKE_BYTES, deadline) {
@@ -79,6 +94,7 @@ pub(crate) fn serve_connection(
         };
         let id = request.id.clone();
         let timeout = server::timeout_for(&request);
+        let fast_quit = allow_fast_quit && server::is_fast_quit(&request);
         // A request that may cancel a render-out also wakes an app thread waiting on a stalled
         // render-out output, once it is queued, as on the WebSocket path (ADR-2396).
         let wakes = server::may_cancel(&request.method);
@@ -93,6 +109,9 @@ pub(crate) fn serve_connection(
             .map(|board| (board, request.params.clone()));
         let (reply_tx, reply_rx) = bounded(1);
         let kept = id.as_ref().map(|_| reply_tx.clone());
+        if fast_quit {
+            server::track_fast_quit(&reply_tx);
+        }
         let tracked = connection.track(&reply_tx, &request.method);
         let tracked_reply = reply_tx.clone();
         let forwarded = if tracked {
@@ -109,6 +128,9 @@ pub(crate) fn serve_connection(
         };
         if !matches!(forwarded, server::Forwarded::Sent) {
             server::take_connection(&tracked_reply);
+            if fast_quit {
+                server::clear_fast_quit(&tracked_reply);
+            }
         }
         drop(tracked_reply);
         match forwarded {
@@ -169,24 +191,41 @@ pub(crate) fn serve_connection(
         if let Some(kept) = &kept {
             server::take_connection(kept);
         }
+        let mut ends_process = false;
         let response = match answered {
-            Some(answer) => answer.with_id(&id),
-            None => {
-                if let Some(kept) = kept {
-                    server::abandon(kept);
+            Some(answer) => {
+                if fast_quit && let Some(kept) = &kept {
+                    server::clear_fast_quit(kept);
                 }
-                Response::err(
-                    id.clone(),
+                answer.with_id(&id)
+            }
+            None => {
+                ends_process = if fast_quit {
+                    kept.is_some_and(server::abandon_fast_quit_timeout)
+                } else {
+                    if let Some(kept) = kept {
+                        server::abandon(kept);
+                    }
+                    false
+                };
+                let error = if ends_process {
+                    server::unanswered_fast_quit_error(timeout)
+                } else {
                     crate::protocol::RpcError::new(
                         crate::protocol::TIMEOUT,
                         "F0006",
                         format!("no answer within {} ms", timeout.as_millis()),
                         "the app may be paused by the OS or blocked; pass params.timeout_ms for long operations",
-                    ),
-                )
+                    )
+                };
+                Response::err(id.clone(), error)
             }
         };
-        if send_response(&mut stream, &response).is_err() {
+        let sent = send_response(&mut stream, &response);
+        if ends_process {
+            server::end_unanswered_fast_quit(timeout);
+        }
+        if sent.is_err() {
             break;
         }
     }

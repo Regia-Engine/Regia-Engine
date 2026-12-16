@@ -44,7 +44,7 @@ pub struct RelayConfig {
     pub allocation_ports: u16,
     /// First allocation port; `0` lets the system pick each one.
     pub allocation_port_base: u16,
-    /// Relayed clients one host may have at once (default 40: DO27 runs 16 per player host and
+    /// Relayed clients one host may have at once (default 40: a partner game runs 16 per player host and
     /// 32, later 40, per community dedicated server).
     pub max_clients_per_host: u32,
     /// Allocations one source IP (or IPv6 /64) may hold at once (default 8).

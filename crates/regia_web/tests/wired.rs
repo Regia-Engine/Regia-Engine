@@ -314,7 +314,7 @@ fn the_build_has_no_cost_or_client_field() {
             ..ViewValues::default()
         })
         .expect("build");
-    assert_eq!(build["schema"], "jewelry.build/1");
+    assert_eq!(build["schema"], "jewelry.build/2");
     assert_eq!(build["camera"]["rig_preset"], "tilt");
     assert!(build["camera"]["tilt_deg"].as_f64().expect("tilt") > 5.0);
     let text = serde_json::to_string(&build).expect("json");
@@ -560,5 +560,36 @@ fn a_package_whose_option_record_is_for_another_house_or_product_is_refused() {
     let mut other_product = loaded(&dir);
     other_product.manifest.doc["product_keys"] = json!(["house-a/some-other-piece"]);
     assert_eq!(code(other_product), "package_invalid");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn an_unknown_or_missing_cut_type_is_reported_in_the_load_plan_problems() {
+    let root = temp_dir("unknown-cut-problem");
+    let dir = marquise(&root);
+
+    let mut unknown = loaded(&dir);
+    unknown.recipe["gem_slots"][0]["cut"] = json!("ovl");
+    let product = PackageProduct::open(unknown, "studio-test").expect("opens");
+    let plan = product.plan().expect("plan");
+    assert!(
+        plan.problems
+            .iter()
+            .any(|p| p.contains("material_unknown_cut") && p.contains("ovl")),
+        "expected material_unknown_cut in {:?}",
+        plan.problems
+    );
+
+    let mut empty = loaded(&dir);
+    empty.recipe["gem_slots"][0]["cut"] = json!("");
+    let product = PackageProduct::open(empty, "studio-test").expect("opens");
+    let plan = product.plan().expect("plan");
+    assert!(
+        plan.problems
+            .iter()
+            .any(|p| p.contains("material_missing_field") && p.contains("cut_type")),
+        "expected material_missing_field in {:?}",
+        plan.problems
+    );
     std::fs::remove_dir_all(&root).ok();
 }

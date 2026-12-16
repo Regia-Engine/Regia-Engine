@@ -59,7 +59,7 @@ use crate::body::{
     Body, BodyDef, BodyType, Filter, MAX_QUERY_GEOMETRY_OVERHANG, MassSource, Material, MotionLocks, NULL,
     ShapeRole,
 };
-use crate::broad::{BroadPhase, Proxy};
+use crate::broad::Proxy;
 use crate::ccd::{ContinuousHitEvent, ContinuousSensorHit, ContinuousStats, ContinuousTargets};
 use crate::constants::{
     CONTACT_RECYCLE_DISTANCE, GRAPH_COLOR_COUNT, HUGE, OVERFLOW_INDEX, PI, SPECULATIVE_DISTANCE,
@@ -99,7 +99,7 @@ use crate::solver::tasks::{
     MAX_WORKERS, SerialExecutor, TaskExecutor, block_partition_with_factor, with_fast_executor,
 };
 use crate::solver::wide::dispatch::SolverScratch;
-use crate::solver::wide::lanes::SimdWidth;
+use crate::solver::wide::lanes::{SimdWidth, prefetch_offset, prefetch_read};
 use crate::solver::{self, BodyState, SolveStats, StepContext};
 
 /// The stiffest contact a step uses, as a fraction of its substep rate: [`WorldDef::contact_hertz`] is
@@ -159,33 +159,37 @@ pub struct WorldDef {
     pub force_overflow: bool,
 }
 
-/// Local execution settings for [`Mode::Fast`] steps: whether the step may use the wide SIMD
-/// solver, and how many worker threads and which wide SIMD backend it then uses.
+/// Local execution settings for [`Mode::Fast`] steps.
 ///
-/// These are not simulation state. They are not part of [`WorldDef`], a saved snapshot or the
-/// [`StateHash`]; a restored world starts from [`ExecConfig::default`]. With `wide_solver` off (the
-/// default) a Fast step runs the scalar reference solver and hashes exactly like [`Mode::Strict`].
-/// With it on, every worker count and SIMD width produces the same bits, which can differ from
-/// Strict in the last bit of a few contact sums (the wide kernel's operation order). [`Mode::Strict`]
-/// ignores these settings: a Strict step runs single-threaded on the scalar reference solver.
+/// These settings are absent from simulation state, snapshots and [`StateHash`]. Solver width,
+/// worker count and `wide_solver` change packaging while preserving the scalar row arithmetic.
+/// A newly restored world starts from [`ExecConfig::default`]; restoring into an existing world
+/// retains that world's settings. [`Mode::Strict`] ignores these settings: it uses the
+/// bit-identical 4-wide SIMD backend (SSE2 on `x86_64`, NEON on `aarch64`, scalar fallback
+/// elsewhere), wide hull SAT, and one thread without invoking the task executor. Non-default solve
+/// schedules use the scalar stages in both modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecConfig {
-    /// Lets [`Mode::Fast`] steps run eligible worlds on the wide SIMD solver (default `false`: the
-    /// scalar reference solver, bit-identical to [`Mode::Strict`]).
+    /// Group supported contact rows into wide lanes in [`Mode::Fast`] (default `true`).
+    /// Turning this off selects scalar rows with the same arithmetic and graph order.
     pub wide_solver: bool,
     /// Worker threads for wide [`Mode::Fast`] steps (default `1`, single-threaded; clamped to 1
     /// through 64 and to the executor's concurrency).
     pub worker_count: usize,
     /// Wide SIMD lane backend for wide [`Mode::Fast`] steps (default [`SimdWidth::Auto`]).
     pub simd_width: SimdWidth,
+    /// Use the scalar hull SAT in Fast mode while retaining the selected solver lanes and workers.
+    /// Default `false`; Strict always uses the bit-identical wide SAT and ignores this setting.
+    pub force_scalar_sat: bool,
 }
 
 impl Default for ExecConfig {
     fn default() -> Self {
         Self {
-            wide_solver: false,
+            wide_solver: true,
             worker_count: 1,
             simd_width: SimdWidth::Auto,
+            force_scalar_sat: false,
         }
     }
 }
@@ -254,6 +258,18 @@ pub struct TouchingContact<'a> {
     pub flipped: bool,
     /// The contact's active manifolds, in the contact's own shape order.
     pub manifolds: &'a [Manifold],
+}
+
+/// Slop rule for locked-anchor position projection.
+#[derive(Clone, Copy)]
+enum AnchorSlop {
+    /// Leave errors with squared length `<= slop_sq` alone; close larger errors in full.
+    FullAbove { slop_sq: f32 },
+    /// Leave errors with length `<= deadband` alone; close only the excess beyond `deadband`.
+    ExcessBeyond { deadband: f32 },
+    /// Apply `ExcessBeyond { deadband }` when either movable endpoint has a touching non-partner
+    /// sticking solid contact, and `FullAbove { slop_sq }` otherwise (ADR-15914).
+    ContactExcessBeyond { slop_sq: f32, deadband: f32 },
 }
 
 /// One touching contact, as listed by [`World::touching_pairs`].
@@ -507,14 +523,21 @@ impl fmt::Display for ScaleError {
 
 impl std::error::Error for ScaleError {}
 
-/// Whether `data` can be a dynamic body's mass: positive finite mass, finite center and inertia.
+/// Whether `data` can be a dynamic body's mass: positive finite mass with finite inverse, finite
+/// center and inertia, and finite inverse inertia.
 fn mass_data_is_usable(data: &MassData) -> bool {
-    data.mass.is_finite()
+    if !(data.mass.is_finite()
         && data.mass > 0.0
+        && (1.0 / data.mass).is_finite()
         && data.center.is_finite()
         && data.inertia.cx.is_finite()
         && data.inertia.cy.is_finite()
-        && data.inertia.cz.is_finite()
+        && data.inertia.cz.is_finite())
+    {
+        return false;
+    }
+    let inv = data.inertia.inverse();
+    inv.cx.is_finite() && inv.cy.is_finite() && inv.cz.is_finite()
 }
 
 /// The geometry `base` takes at `scale`: sphere and capsule radii and centers scale uniformly,
@@ -578,19 +601,66 @@ fn scaled_geometry(base: &Shape, scale: Vec3) -> Result<Shape, ScaleError> {
 }
 
 fn def_is_valid(def: &BodyDef) -> bool {
+    let mat = def.shape.material;
     let finite = def.position.is_finite()
         && def.rotation.v.is_finite()
         && def.rotation.s.is_finite()
         && def.linear_velocity.is_finite()
         && def.angular_velocity.is_finite()
+        && def.linear_damping.is_finite()
+        && def.linear_damping >= 0.0
+        && def.angular_damping.is_finite()
+        && def.angular_damping >= 0.0
+        && def.gravity_scale.is_finite()
+        && def.sleep_threshold.is_finite()
+        && def.sleep_threshold >= 0.0
         && def.safety_factor.is_finite()
-        && def.safety_factor >= 0.0;
-    let shape = def.shape.geometry.is_valid();
+        && def.safety_factor >= 0.0
+        && mat.friction.is_finite()
+        && mat.friction >= 0.0
+        && mat.restitution.is_finite()
+        && mat.restitution >= 0.0
+        && mat.rolling_resistance.is_finite()
+        && mat.rolling_resistance >= 0.0
+        && mat.tangent_velocity.is_finite();
+    if !finite || !def.shape.geometry.is_valid() {
+        return false;
+    }
+    let xf = Transform::new(def.position, def.rotation.normalize());
+    let margin = if def.body_type == BodyType::Static {
+        SPECULATIVE_DISTANCE
+    } else {
+        def.shape.geometry.margin()
+    };
+    let fat_aabb = def
+        .shape
+        .geometry
+        .compute_aabb(xf)
+        .inflate(SPECULATIVE_DISTANCE)
+        .inflate(margin);
+    if !fat_aabb.lower.is_finite()
+        || !fat_aabb.upper.is_finite()
+        || !(fat_aabb.upper - fat_aabb.lower).is_finite()
+        || !(fat_aabb.lower + fat_aabb.upper).is_finite()
+    {
+        return false;
+    }
     // A query-only shape carries no mass, so its density is not read.
-    let density = def.body_type != BodyType::Dynamic
-        || def.shape.role == ShapeRole::QueryOnly
-        || (def.shape.density.is_finite() && def.shape.density > 0.0);
-    finite && shape && density
+    if def.body_type == BodyType::Dynamic && def.shape.role != ShapeRole::QueryOnly {
+        if !(def.shape.density.is_finite() && def.shape.density > 0.0) {
+            return false;
+        }
+        let md = def.shape.geometry.mass_data(def.shape.density);
+        if !(md.mass.is_finite()
+            && md.center.is_finite()
+            && md.inertia.cx.is_finite()
+            && md.inertia.cy.is_finite()
+            && md.inertia.cz.is_finite())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `complex` is valid and its body-space box lies within
@@ -657,7 +727,7 @@ fn resolve_contact_side<'a>(
     child_index: i32,
 ) -> (ContactShape<'a>, Option<Transform>, crate::linalg::Aabb) {
     if child_index != NULL
-        && let Shape::Compound(compound) = &body.shape.geometry
+        && let Shape::Compound(compound) = body.shape.geometry.as_ref()
         && let Some(child) = compound.child(child_index as usize)
     {
         let world_xf = mul_transforms(body.transform, child.transform);
@@ -680,12 +750,71 @@ fn resolve_contact_side<'a>(
 /// Returns the resolved [`crate::geom::ShapeKind`] of `(body, child_index)`.
 fn resolved_shape_kind(body: &Body, child_index: i32) -> crate::geom::ShapeKind {
     if child_index != NULL
-        && let Shape::Compound(compound) = &body.shape.geometry
+        && let Shape::Compound(compound) = body.shape.geometry.as_ref()
         && let Some(child) = compound.child(child_index as usize)
     {
         return child.shape.kind();
     }
-    body.shape.geometry.kind()
+    body.shape.shape_kind
+}
+
+/// Reusable derived per-step scratch buffers and shape-kind counters (never saved or hashed).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StepScratch {
+    pub proxies: Vec<Proxy>,
+    pub dirty_proxies: Vec<i32>,
+    pub proxies_synced: bool,
+    pub pairs: Vec<(i32, i32)>,
+    pub child_pairs: Vec<(i32, i32, i32, i32)>,
+    pub awake_bits: BitSet,
+    pub fast_non_bullets: Vec<i32>,
+    pub bullet_bodies: Vec<i32>,
+    pub disjoint_pairs: Vec<(i32, i32)>,
+    pub split_parents: Vec<usize>,
+    pub split_ranks: Vec<u32>,
+    pub split_counts: Vec<u32>,
+    pub split_root_map: Vec<i32>,
+    pub pair_cache_synced: bool,
+    pub height_field_count: usize,
+    pub compound_body_count: usize,
+    #[cfg(debug_assertions)]
+    pub debug_sweep: crate::broad::SweepX,
+    #[cfg(debug_assertions)]
+    pub debug_swept_pairs: Vec<(i32, i32)>,
+    #[cfg(debug_assertions)]
+    pub debug_tree_pairs: Vec<(i32, i32)>,
+}
+
+impl StepScratch {
+    pub fn from_bodies(bodies: &[Body]) -> Self {
+        let mut height_field_count = 0;
+        let mut compound_body_count = 0;
+        for b in bodies {
+            if !b.alive {
+                continue;
+            }
+            match b.shape.geometry.as_ref() {
+                Shape::HeightField(_) => height_field_count += 1,
+                Shape::Compound(_) => compound_body_count += 1,
+                _ => {}
+            }
+        }
+        Self {
+            height_field_count,
+            compound_body_count,
+            ..Self::default()
+        }
+    }
+}
+
+struct FinalizeContext<'a> {
+    bodies: &'a mut [Body],
+    islands: &'a [Island],
+    body_move: &'a mut Vec<BodyMoveEvent>,
+    fast_bodies: &'a mut usize,
+    enable_sleep: bool,
+    enable_continuous: bool,
+    scratch: FinalizeScratch,
 }
 
 struct FinalizeScratch {
@@ -693,6 +822,8 @@ struct FinalizeScratch {
     split: (i32, f32),
     fast_non_bullets: Vec<i32>,
     bullet_bodies: Vec<i32>,
+    dirty_proxies: Vec<i32>,
+    proxies_synced: bool,
 }
 
 /// A physics world of rigid bodies, contacts, sensors and events.
@@ -742,6 +873,8 @@ pub struct World {
     /// Reusable solver scratch buffers; `states` holds the last solve's awake-body states for
     /// finalize (cache, not state).
     pub(crate) solver_scratch: SolverScratch,
+    /// Derived per-step buffers and shape-kind counters (never saved or hashed).
+    pub(crate) step_scratch: StepScratch,
     /// Live sensor shapes, swap-removed when their body is destroyed.
     pub(crate) sensors: Vec<Sensor>,
     /// This step's events and the end events queued for delivery after the next step.
@@ -765,6 +898,27 @@ pub struct World {
     /// bodies for one broadphase pass so touching ones can join one sleeping island. A body
     /// leaves the list when it is woken, disabled or destroyed before that step.
     pub(crate) pending_asleep: Vec<i32>,
+}
+
+/// Squared-length distance from 1 within which a quaternion is already a rotation.
+///
+/// `normalize` multiplies by `1/sqrt(l2)`. Inside this band that factor is not 1, so the
+/// last bits move. A pose copied from the facade keeps the bits it arrived with.
+const NEAR_UNIT_SLACK: f32 = 1.0e-6;
+
+/// The rotation to store for `transform`. `always_normalize` is the historical pose write.
+/// A non-finite translation or rotation is refused.
+fn accepted_rotation(transform: Transform, always_normalize: bool) -> Option<Quaternion> {
+    if !transform.p.is_finite() || !transform.q.v.is_finite() || !transform.q.s.is_finite() {
+        return None;
+    }
+    let q = transform.q;
+    let l2 = q.v.length_squared() + q.s * q.s;
+    if !always_normalize && (l2 - 1.0).abs() <= NEAR_UNIT_SLACK {
+        Some(q)
+    } else {
+        Some(q.normalize())
+    }
 }
 
 impl World {
@@ -806,6 +960,7 @@ impl World {
             broad: TreeBroadPhase::new(),
             exec: ExecConfig::default(),
             solver_scratch: SolverScratch::default(),
+            step_scratch: StepScratch::default(),
             sensor_candidates: Vec::new(),
             sensor_prefix_max_x: Vec::new(),
             sensor_changed: Vec::new(),
@@ -876,9 +1031,14 @@ impl World {
     /// body joins the awake set in an island of its own. Reuses freed body ids when available.
     pub fn create_body(&mut self, def: &BodyDef) -> Result<BodyId, BodyError> {
         Self::validate_body_def(def)?;
+        Ok(BodyId::from_index(self.create_validated_shape(def).index))
+    }
+
+    /// Allocate after a whole batch has passed `validate_body_def` so its commit is infallible.
+    pub(crate) fn create_validated_shape(&mut self, def: &BodyDef) -> ShapeId {
         let id = self.body_ids.alloc();
         self.init_body_slot(id, def);
-        Ok(BodyId(id))
+        ShapeId::new(id as u32, self.bodies[id as usize].shape.generation)
     }
 
     /// Create a body at an explicit [`BodyId`] slot index.
@@ -939,6 +1099,11 @@ impl World {
             body.shape.sensor_index = sensor_index;
         }
         self.sets[set as usize].bodies.push(id);
+        match body.shape.geometry.as_ref() {
+            Shape::HeightField(_) => self.step_scratch.height_field_count += 1,
+            Shape::Compound(_) => self.step_scratch.compound_body_count += 1,
+            _ => {}
+        }
         if idx == self.bodies.len() {
             self.bodies.push(body);
         } else {
@@ -947,6 +1112,8 @@ impl World {
         if set >= AWAKE_SET {
             self.create_island_for_body(set, id);
         }
+        self.step_scratch.proxies_synced = false;
+        self.step_scratch.dirty_proxies.clear();
         self.capture_mark_shape(id as usize);
     }
 
@@ -1017,6 +1184,8 @@ impl World {
         body.delta_position = Vec3::ZERO;
         body.delta_rotation = Quaternion::IDENTITY;
         body.body_move_index = NULL;
+        self.step_scratch.proxies_synced = false;
+        self.step_scratch.dirty_proxies.clear();
         true
     }
 
@@ -1061,6 +1230,9 @@ impl World {
         if target_set >= AWAKE_SET {
             self.create_island_for_body(target_set, id.0);
         }
+        self.step_scratch.pair_cache_synced = false;
+        self.step_scratch.proxies_synced = false;
+        self.step_scratch.dirty_proxies.clear();
         true
     }
 
@@ -1095,19 +1267,48 @@ impl World {
     /// `bevy_tasks::ComputeTaskPool` when [`ExecConfig::worker_count`] is above 1 and the `parallel`
     /// feature is enabled; the result is the same bits for every worker count and SIMD width.
     pub fn step(&mut self, dt: f32) {
-        self.step_with_math(dt, &PinnedLibm);
+        self.step_on_executor(
+            dt,
+            solver::SolverMath::Sync(&PinnedLibm),
+            None,
+            solver::BulletSpeed::WorldLimit,
+        );
+    }
+
+    /// Advances one step with full linear velocity for bodies marked [`BodyDef::is_bullet`].
+    ///
+    /// Bullet sweeps use the complete displacement. Other bodies retain the world's linear
+    /// speed cap, and angular caps still apply. A replay must use the same stepping method
+    /// for each recorded tick. [`World::step`] applies the world cap to every body.
+    pub fn step_without_bullet_speed_cap(&mut self, dt: f32) {
+        self.step_on_executor(
+            dt,
+            solver::SolverMath::Sync(&PinnedLibm),
+            None,
+            solver::BulletSpeed::Uncapped,
+        );
     }
 
     /// Advance the world by `dt` seconds with an explicit [`DetMath`] provider (used by joints).
     /// A zero `dt` applies displacements and updates pairs and contacts only.
     pub fn step_with_math(&mut self, dt: f32, math: &dyn DetMath) {
-        self.step_on_executor(dt, math, None);
+        self.step_on_executor(
+            dt,
+            solver::SolverMath::Local(math),
+            None,
+            solver::BulletSpeed::WorldLimit,
+        );
     }
 
     /// Advance the world by `dt` seconds using [`PinnedLibm`], running `hook` inside each solver
     /// substep alongside contacts and joints (used by vehicles).
     pub(crate) fn step_with_hook(&mut self, dt: f32, hook: &mut dyn solver::SubstepConstraintHook) {
-        self.step_on_executor(dt, &PinnedLibm, Some(hook));
+        self.step_on_executor(
+            dt,
+            solver::SolverMath::Sync(&PinnedLibm),
+            Some(hook),
+            solver::BulletSpeed::WorldLimit,
+        );
     }
 
     /// Advance the world by `dt` seconds using [`PinnedLibm`] and an explicit [`TaskExecutor`].
@@ -1115,7 +1316,13 @@ impl World {
     /// [`Mode::Strict`] never invokes `executor`. [`Mode::Fast`] dispatches its parallel stages to
     /// `executor` when [`ExecConfig::worker_count`] is above 1.
     pub fn step_with(&mut self, dt: f32, executor: &dyn TaskExecutor) {
-        self.step_internal(dt, &PinnedLibm, None, executor);
+        self.step_internal(
+            dt,
+            solver::SolverMath::Sync(&PinnedLibm),
+            None,
+            executor,
+            solver::BulletSpeed::WorldLimit,
+        );
     }
 
     /// Steps on the serial executor in [`Mode::Strict`] and on the configured worker pool in
@@ -1123,14 +1330,17 @@ impl World {
     fn step_on_executor(
         &mut self,
         dt: f32,
-        math: &dyn DetMath,
+        math: solver::SolverMath<'_>,
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
+        bullet_speed: solver::BulletSpeed,
     ) {
         match self.def.mode {
-            Mode::Strict => self.step_internal(dt, math, hook, &SerialExecutor),
+            Mode::Strict => self.step_internal(dt, math, hook, &SerialExecutor, bullet_speed),
             Mode::Fast => {
                 let workers = self.exec.worker_count;
-                with_fast_executor(workers, |executor| self.step_internal(dt, math, hook, executor));
+                with_fast_executor(workers, |executor| {
+                    self.step_internal(dt, math, hook, executor, bullet_speed)
+                });
             }
         }
     }
@@ -1138,9 +1348,10 @@ impl World {
     fn step_internal(
         &mut self,
         dt: f32,
-        math: &dyn DetMath,
+        math: solver::SolverMath<'_>,
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
         executor: &dyn TaskExecutor,
+        bullet_speed: solver::BulletSpeed,
     ) {
         let _span = tracing::trace_span!("phys_core.step").entered();
         let _fp_report = self.def.mode.enter_step();
@@ -1151,7 +1362,7 @@ impl World {
         self.collide(executor);
         self.recolor_priorities();
         if dt > 0.0 {
-            self.solve(dt, math, hook, executor);
+            self.solve(dt, math, hook, executor, bullet_speed);
         }
         self.update_sensors();
         self.events.finish_step();
@@ -1177,7 +1388,7 @@ impl World {
         let Some(body) = self.bodies.get(id.index()) else {
             return false;
         };
-        if !matches!(body.shape.geometry, Shape::HeightField(_)) {
+        if !matches!(body.shape.geometry.as_ref(), Shape::HeightField(_)) {
             return false;
         }
         self.pending_displacement_edits.push((id.0, edit));
@@ -1197,7 +1408,7 @@ impl World {
                 return Vec::new();
             };
             let xf = body.transform;
-            let Shape::HeightField(hf) = &mut body.shape.geometry else {
+            let Shape::HeightField(hf) = body.shape.geometry.as_mut() else {
                 return Vec::new();
             };
             let (dirty, wake) = hf.apply_displacement_hook(hook);
@@ -1228,7 +1439,7 @@ impl World {
     /// Inspect a body's [`HeightField`], if its shape is [`Shape::HeightField`].
     #[must_use]
     pub fn height_field(&self, id: BodyId) -> Option<&HeightField> {
-        match &self.bodies.get(id.index())?.shape.geometry {
+        match self.bodies.get(id.index())?.shape.geometry.as_ref() {
             Shape::HeightField(hf) => Some(hf),
             _ => None,
         }
@@ -1240,11 +1451,15 @@ impl World {
     fn apply_displacements(&mut self) {
         let _span = tracing::trace_span!("phys_core.displace").entered();
         self.last_dirty_cells.clear();
+        if self.step_scratch.height_field_count == 0 && self.pending_displacement_edits.is_empty() {
+            return;
+        }
         let has_waves = self.bodies.iter().any(|b| {
-            matches!(
-                &b.shape.geometry,
-                Shape::HeightField(hf) if hf.displacement().has_waves()
-            )
+            b.alive
+                && matches!(
+                    b.shape.geometry.as_ref(),
+                    Shape::HeightField(hf) if hf.displacement().has_waves()
+                )
         });
         if self.pending_displacement_edits.is_empty() && !has_waves {
             return;
@@ -1257,7 +1472,7 @@ impl World {
         for (body_idx, edit) in pending {
             if let Some(body) = self.bodies.get_mut(body_idx as usize) {
                 let xf = body.transform;
-                if let Shape::HeightField(hf) = &mut body.shape.geometry {
+                if let Shape::HeightField(hf) = body.shape.geometry.as_mut() {
                     let (dirty, local_wake) = hf.apply_displacement_edit(&edit);
                     if !dirty.is_empty() {
                         touched_bodies.push(body_idx);
@@ -1274,7 +1489,7 @@ impl World {
         let next_tick = self.step_count + 1;
         for (body_idx, body) in self.bodies.iter_mut().enumerate() {
             let xf = body.transform;
-            if let Shape::HeightField(hf) = &mut body.shape.geometry
+            if let Shape::HeightField(hf) = body.shape.geometry.as_mut()
                 && hf.displacement().has_waves()
             {
                 let (dirty, local_wake) = hf.advance_displacement_tick(next_tick);
@@ -1321,6 +1536,7 @@ impl World {
                 c.sim.mesh_cache = None;
                 key = c.edges[edge].next_key;
             }
+            self.mark_proxy_dirty(hf_id);
         }
 
         if wake_boxes.is_empty() {
@@ -1344,66 +1560,176 @@ impl World {
         }
     }
 
-    /// Effective worker count for `Mode::Fast` stages (always `1` in `Mode::Strict`).
-    fn effective_workers(&self, executor: &dyn TaskExecutor) -> usize {
-        match self.def.mode {
-            Mode::Strict => 1,
-            Mode::Fast => self
-                .exec
-                .worker_count
-                .clamp(1, executor.max_concurrency().clamp(1, MAX_WORKERS)),
+    /// Small contact batches cost less to process inline than to hand off to a worker pool.
+    pub(crate) fn contact_workers(
+        &self,
+        executor: &dyn TaskExecutor,
+        count: impl FnOnce() -> usize,
+    ) -> usize {
+        const MIN_PARALLEL_CONTACTS: usize = 4096;
+        // The contact arena bounds every stage. Small worlds can skip counting their graph colors.
+        if self.contacts.len() < MIN_PARALLEL_CONTACTS
+            || self.def.mode == Mode::Strict
+            || self.exec.worker_count <= 1
+            || count() < MIN_PARALLEL_CONTACTS
+        {
+            return 1;
         }
+        self.exec
+            .worker_count
+            .clamp(1, executor.max_concurrency().clamp(1, MAX_WORKERS))
     }
 
     // ----- pairs and contacts -----
 
-    /// Box3D's `b3UpdateBroadPhasePairs`: create a contact for every new candidate pair, in pair order.
-    fn update_pairs(&mut self) {
-        let _span = tracing::trace_span!("phys_core.pairs").entered();
-        // Dead, disabled and sensor bodies take an inverted box so the broadphase never pairs them.
-        let empty_box = Aabb {
+    /// Mark `body_id` as needing a broadphase proxy update on the next step.
+    #[inline]
+    pub(crate) fn mark_proxy_dirty(&mut self, body_id: i32) {
+        if self.step_scratch.proxies_synced {
+            self.step_scratch.dirty_proxies.push(body_id);
+        }
+    }
+
+    #[inline]
+    fn proxy_for_body(b: &Body, index: usize, pending_asleep: &[i32]) -> Proxy {
+        const EMPTY_BOX: Aabb = Aabb {
             lower: Vec3::new(HUGE, HUGE, HUGE),
             upper: Vec3::new(-HUGE, -HUGE, -HUGE),
         };
-        let pending_asleep = &self.pending_asleep;
-        let proxies: Vec<Proxy> = self
-            .bodies
-            .iter()
-            .enumerate()
-            .map(|(index, b)| {
-                if b.can_collide() {
-                    Proxy {
-                        fat_aabb: b.shape.fat_aabb,
-                        // A just-created start-asleep body pairs once like an awake body so it can
-                        // find the sleeping and static bodies it rests on.
-                        awake: b.set_index == AWAKE_SET
-                            || (!pending_asleep.is_empty()
-                                && pending_asleep.binary_search(&(index as i32)).is_ok()),
-                        dynamic: b.is_dynamic(),
-                        query_only: b.shape.query_only,
-                    }
-                } else {
-                    Proxy {
-                        fat_aabb: empty_box,
-                        awake: false,
-                        dynamic: false,
-                        query_only: false,
-                    }
+        if b.can_collide() && b.shape.fat_aabb.lower.is_finite() && b.shape.fat_aabb.upper.is_finite() {
+            Proxy {
+                fat_aabb: b.shape.fat_aabb,
+                // A just-created start-asleep body pairs once like an awake body so it can
+                // find the sleeping and static bodies it rests on.
+                awake: b.set_index == AWAKE_SET
+                    || (!pending_asleep.is_empty() && pending_asleep.binary_search(&(index as i32)).is_ok()),
+                dynamic: b.is_dynamic(),
+                query_only: b.shape.query_only,
+            }
+        } else {
+            Proxy {
+                fat_aabb: EMPTY_BOX,
+                awake: false,
+                dynamic: false,
+                query_only: false,
+            }
+        }
+    }
+
+    /// Box3D's `b3UpdateBroadPhasePairs`: create a contact for every new candidate pair, in pair order.
+    fn update_pairs(&mut self) {
+        let _span = tracing::trace_span!("phys_core.pairs").entered();
+        let mut proxies = core::mem::take(&mut self.step_scratch.proxies);
+        let full_scan = !self.step_scratch.pair_cache_synced
+            || self.custom_filter.is_some()
+            || self.step_scratch.compound_body_count > 0
+            || !self.pending_asleep.is_empty();
+        let incremental_proxies = self.step_scratch.proxies_synced
+            && self.pending_asleep.is_empty()
+            && proxies.len() == self.bodies.len();
+        let mut pairs = core::mem::take(&mut self.step_scratch.pairs);
+        if incremental_proxies {
+            let mut dirty = core::mem::take(&mut self.step_scratch.dirty_proxies);
+            for &raw in &dirty {
+                let idx = raw as usize;
+                if let Some(b) = self.bodies.get(idx) {
+                    proxies[idx] = Self::proxy_for_body(b, idx, &self.pending_asleep);
                 }
-            })
-            .collect();
-        let mut pairs = Vec::new();
-        self.broad.find_pairs(&proxies, &mut pairs);
-        // Debug builds re-derive the pairs by sort and sweep: the tree must return the same sorted list,
-        // so every test scene checks that the swap leaves the contact order unchanged.
+            }
+            #[cfg(debug_assertions)]
+            {
+                for (idx, b) in self.bodies.iter().enumerate() {
+                    let expected = Self::proxy_for_body(b, idx, &self.pending_asleep);
+                    debug_assert!(
+                        proxies[idx].bit_eq(&expected),
+                        "incremental broadphase proxy cache diverged at body {idx}: left={:?}, right={:?}",
+                        proxies[idx],
+                        expected
+                    );
+                }
+            }
+            self.broad
+                .update_dirty_and_find_pairs(&proxies, &dirty, full_scan, &mut pairs);
+            dirty.clear();
+            self.step_scratch.dirty_proxies = dirty;
+        } else {
+            proxies.clear();
+            proxies.reserve(self.bodies.len());
+            let pending_asleep = &self.pending_asleep;
+            for (index, b) in self.bodies.iter().enumerate() {
+                proxies.push(Self::proxy_for_body(b, index, pending_asleep));
+            }
+            self.broad.update_and_find_pairs(&proxies, full_scan, &mut pairs);
+            self.step_scratch.dirty_proxies.clear();
+            self.step_scratch.proxies_synced = self.pending_asleep.is_empty();
+        }
+        if full_scan {
+            self.step_scratch.disjoint_pairs.clear();
+        } else if !self.step_scratch.disjoint_pairs.is_empty() {
+            let mut added = false;
+            for (a, b) in self.step_scratch.disjoint_pairs.drain(..) {
+                if self.broad.inner().contains_pair(a as u32, b as u32)
+                    && crate::broad::can_pair(&proxies[a as usize], &proxies[b as usize])
+                {
+                    pairs.push((a, b));
+                    added = true;
+                }
+            }
+            if added {
+                pairs.sort_unstable();
+                pairs.dedup();
+            }
+        }
+        // Debug builds re-derive all live pairs by sort and sweep: the tree must match it and the
+        // incremental candidate list must cover every missing non-filtered pair.
         #[cfg(debug_assertions)]
         {
-            let mut swept = Vec::new();
-            crate::broad::SweepX::default().find_pairs(&proxies, &mut swept);
-            debug_assert_eq!(pairs, swept, "tree broadphase pairs differ from sort and sweep");
+            use crate::broad::BroadPhase as _;
+            let mut sweep = core::mem::take(&mut self.step_scratch.debug_sweep);
+            let mut swept = core::mem::take(&mut self.step_scratch.debug_swept_pairs);
+            sweep.find_pairs(&proxies, &mut swept);
+            if full_scan {
+                debug_assert_eq!(pairs, swept, "tree broadphase pairs differ from sort and sweep");
+            } else {
+                let mut tree_all = core::mem::take(&mut self.step_scratch.debug_tree_pairs);
+                tree_all.clear();
+                for key in self.broad.inner().pairs() {
+                    let (a, b) = crate::pairs::pair_ids(key);
+                    if crate::broad::can_pair(&proxies[a as usize], &proxies[b as usize]) {
+                        tree_all.push((a as i32, b as i32));
+                    }
+                }
+                debug_assert_eq!(
+                    tree_all, swept,
+                    "incremental tree pairs differ from sort and sweep"
+                );
+                self.step_scratch.debug_tree_pairs = tree_all;
+                for &(i, j) in &swept {
+                    let bi = &self.bodies[i as usize];
+                    let bj = &self.bodies[j as usize];
+                    if !bi.can_collide()
+                        || !bj.can_collide()
+                        || bi.shape.query_only
+                        || bj.shape.query_only
+                        || !Filter::should_collide(bi.shape.filter, bj.shape.filter)
+                        || (bi.collision_group < 0 && bi.collision_group == bj.collision_group)
+                        || self.no_collide_pairs.contains(&(i.min(j), i.max(j)))
+                    {
+                        continue;
+                    }
+                    if !self.pairs.contains(&pair_key(i, NULL, j, NULL)) {
+                        debug_assert!(
+                            pairs.binary_search(&(i, j)).is_ok(),
+                            "incremental update_pairs missed new pair ({i}, {j})"
+                        );
+                    }
+                }
+            }
+            self.step_scratch.debug_sweep = sweep;
+            self.step_scratch.debug_swept_pairs = swept;
         }
-        let mut child_pairs: Vec<(i32, i32, i32, i32)> = Vec::new();
-        for (i, j) in pairs {
+        let mut child_pairs = core::mem::take(&mut self.step_scratch.child_pairs);
+        for &(i, j) in &pairs {
             let body_i = &self.bodies[i as usize];
             let body_j = &self.bodies[j as usize];
             if !body_i.can_collide()
@@ -1433,7 +1759,7 @@ impl World {
             child_pairs.clear();
             let bi = &self.bodies[i as usize];
             let bj = &self.bodies[j as usize];
-            match (&bi.shape.geometry, &bj.shape.geometry) {
+            match (bi.shape.geometry.as_ref(), bj.shape.geometry.as_ref()) {
                 (Shape::Compound(ca), Shape::Compound(cb)) => {
                     let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
                     let children_i = ca.overlapping_children(local_j);
@@ -1474,6 +1800,15 @@ impl World {
                 }
             }
         }
+        if self.custom_filter.is_none()
+            && self.step_scratch.compound_body_count == 0
+            && self.pending_asleep.is_empty()
+        {
+            self.step_scratch.pair_cache_synced = true;
+        }
+        self.step_scratch.proxies = proxies;
+        self.step_scratch.pairs = pairs;
+        self.step_scratch.child_pairs = child_pairs;
     }
 
     /// Box3D's `b3CreateContact`: a non-touching contact with the higher-ranked resolved shape as A,
@@ -1736,12 +2071,6 @@ impl World {
     /// begin/end/disjoint transitions in contact-id order.
     fn collide(&mut self, executor: &dyn TaskExecutor) {
         let _span = tracing::trace_span!("phys_core.collide").entered();
-        self.collide_ids.clear();
-        for color in &self.graph.colors {
-            self.collide_ids.extend_from_slice(&color.contacts);
-        }
-        self.collide_ids
-            .extend_from_slice(&self.sets[AWAKE_SET as usize].contacts);
 
         // Box3D's world defaults: recycling on, and the recycled separations updated here because
         // the poses do not move between collide and the solver's prepare stage.
@@ -1749,81 +2078,153 @@ impl World {
             recycle_distance: self.contact_recycle_distance,
             defer_recycled_update: false,
         };
-        // The wide SAT is bit-equal to the scalar SAT; Fast mode takes it unless a scalar width is forced.
-        let use_wide_sat = self.def.mode == Mode::Fast
-            && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8);
-        let workers = self.effective_workers(executor);
-        // The pre-solve hook is a host callback with no thread-safety contract, so it keeps the
-        // narrowphase serial.
-        let mut flagged = if workers <= 1 || self.collide_ids.len() <= 64 || self.pre_solve.is_some() {
-            // The serial path reuses the flagged scratch buffer's capacity.
+        // Solver width and scalar SAT can be selected independently in Fast mode to isolate
+        // platform parity failures; Strict always runs the bit-identical wide SAT.
+        let use_wide_sat = self.def.mode == Mode::Strict
+            || (!self.exec.force_scalar_sat
+                && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8));
+        // The host callback runs on the caller. Check it before a capacity query can start the pool.
+        let workers = if self.pre_solve.is_some() {
+            1
+        } else {
+            self.contact_workers(executor, || {
+                self.graph
+                    .colors
+                    .iter()
+                    .map(|color| color.contacts.len())
+                    .sum::<usize>()
+                    + self.sets[AWAKE_SET as usize].contacts.len()
+            })
+        };
+        let mut flagged = if workers <= 1 {
+            // The serial path iterates color/awake lists directly without copying contact ids, and
+            // reuses the flagged scratch buffer's capacity.
             let mut out = core::mem::take(&mut self.collide_flagged);
             out.clear();
             let bodies = &self.bodies;
+            let contacts = &mut self.contacts;
+            let graph_colors = &self.graph.colors;
+            let awake_contacts = &self.sets[AWAKE_SET as usize].contacts;
             let pre_solve = &self.pre_solve;
-            for &id in &self.collide_ids {
-                let c = &mut self.contacts[id as usize];
-                let a = &bodies[c.body_a() as usize];
-                let b = &bodies[c.body_b() as usize];
-                let (side_a, local_xf_a, aabb_a) = resolve_contact_side(a, c.child_a);
-                let (side_b, local_xf_b, aabb_b) = resolve_contact_side(b, c.child_b);
-                let overlap = aabb_a.overlaps(aabb_b);
-                let mut notify = if use_wide_sat {
-                    c.sim.collide_with_local_transforms_wide_sat(
-                        side_a,
-                        &contact_body(a),
-                        local_xf_a,
-                        side_b,
-                        &contact_body(b),
-                        local_xf_b,
-                        overlap,
-                        &settings,
-                    )
-                } else {
-                    c.sim.collide_with_local_transforms(
-                        side_a,
-                        &contact_body(a),
-                        local_xf_a,
-                        side_b,
-                        &contact_body(b),
-                        local_xf_b,
-                        overlap,
-                        &settings,
-                    )
-                };
-                if c.sim.touching()
-                    && (a.shape.enable_pre_solve_events || b.shape.enable_pre_solve_events)
-                    && let Some(hook) = pre_solve
-                {
-                    // A veto at any manifold point rejects the entire child contact.
-                    let allowed = c.sim.manifolds().iter().all(|manifold| {
-                        manifold.points.iter().take(manifold.point_count).all(|point| {
-                            (hook.0)(
-                                BodyId(c.body_a()),
-                                BodyId(c.body_b()),
-                                a.center + point.anchor_a,
-                                manifold.normal,
-                            )
-                        })
-                    });
-                    if !allowed {
-                        let was_touching = c.touching;
-                        c.sim.resize_manifolds(0);
-                        c.sim.flags &= !(SIM_TOUCHING | RELATIVE_TRANSFORM_VALID | SIM_STARTED_TOUCHING);
-                        if was_touching {
-                            c.sim.flags |= SIM_STOPPED_TOUCHING;
-                            notify = true;
+            let slices = graph_colors
+                .iter()
+                .map(|color| color.contacts.as_slice())
+                .chain(core::iter::once(awake_contacts.as_slice()));
+            for ids in slices {
+                let n = ids.len();
+                for (k, &id) in ids.iter().enumerate() {
+                    if k + 6 < n {
+                        let c6 = &contacts[ids[k + 6] as usize];
+                        prefetch_read(c6);
+                        prefetch_offset(c6, 128);
+                        prefetch_offset(c6, 256);
+                        prefetch_offset(c6, 384);
+                    }
+                    if k + 2 < n {
+                        let c2 = &contacts[ids[k + 2] as usize];
+                        let ba = &bodies[c2.body_a() as usize];
+                        let bb = &bodies[c2.body_b() as usize];
+                        prefetch_read(ba);
+                        prefetch_offset(ba, 128);
+                        prefetch_offset(ba, 192);
+                        prefetch_read(bb);
+                        prefetch_offset(bb, 128);
+                        prefetch_offset(bb, 192);
+                    }
+                    let c = &mut contacts[id as usize];
+                    let a = &bodies[c.body_a() as usize];
+                    let b = &bodies[c.body_b() as usize];
+                    let mut notify = if c.child_a == NULL && c.child_b == NULL {
+                        if !a.shape.fat_aabb.overlaps(b.shape.fat_aabb) {
+                            c.sim.flags |= SIM_DISJOINT;
+                            c.sim.flags &= !SIM_TOUCHING;
+                            true
                         } else {
-                            notify = (c.sim.flags & SIM_DISJOINT) != 0;
+                            c.sim.collide_deferred_shapes(
+                                &contact_body(a),
+                                &contact_body(b),
+                                true,
+                                &settings,
+                                use_wide_sat,
+                                || (contact_shape(a), None, contact_shape(b), None),
+                            )
+                        }
+                    } else {
+                        let (side_a, local_xf_a, aabb_a) = if c.child_a == NULL {
+                            (contact_shape(a), None, a.shape.fat_aabb)
+                        } else {
+                            resolve_contact_side(a, c.child_a)
+                        };
+                        let (side_b, local_xf_b, aabb_b) = if c.child_b == NULL {
+                            (contact_shape(b), None, b.shape.fat_aabb)
+                        } else {
+                            resolve_contact_side(b, c.child_b)
+                        };
+                        let overlap = aabb_a.overlaps(aabb_b);
+                        if use_wide_sat {
+                            c.sim.collide_with_local_transforms_wide_sat(
+                                side_a,
+                                &contact_body(a),
+                                local_xf_a,
+                                side_b,
+                                &contact_body(b),
+                                local_xf_b,
+                                overlap,
+                                &settings,
+                            )
+                        } else {
+                            c.sim.collide_with_local_transforms(
+                                side_a,
+                                &contact_body(a),
+                                local_xf_a,
+                                side_b,
+                                &contact_body(b),
+                                local_xf_b,
+                                overlap,
+                                &settings,
+                            )
+                        }
+                    };
+                    if c.sim.touching()
+                        && (a.shape.enable_pre_solve_events || b.shape.enable_pre_solve_events)
+                        && let Some(hook) = pre_solve
+                    {
+                        // A veto at any manifold point rejects the entire child contact.
+                        let allowed = c.sim.manifolds().iter().all(|manifold| {
+                            manifold.points.iter().take(manifold.point_count).all(|point| {
+                                (hook.0)(
+                                    BodyId(c.body_a()),
+                                    BodyId(c.body_b()),
+                                    a.center + point.anchor_a,
+                                    manifold.normal,
+                                )
+                            })
+                        });
+                        if !allowed {
+                            let was_touching = c.touching;
+                            c.sim.resize_manifolds(0);
+                            c.sim.flags &= !(SIM_TOUCHING | RELATIVE_TRANSFORM_VALID | SIM_STARTED_TOUCHING);
+                            if was_touching {
+                                c.sim.flags |= SIM_STOPPED_TOUCHING;
+                                notify = true;
+                            } else {
+                                notify = (c.sim.flags & SIM_DISJOINT) != 0;
+                            }
                         }
                     }
-                }
-                if notify {
-                    out.push(id);
+                    if notify {
+                        out.push(id);
+                    }
                 }
             }
             out
         } else {
+            self.collide_ids.clear();
+            for color in &self.graph.colors {
+                self.collide_ids.extend_from_slice(&color.contacts);
+            }
+            self.collide_ids
+                .extend_from_slice(&self.sets[AWAKE_SET as usize].contacts);
             parallel_collide(
                 &self.bodies,
                 &mut self.contacts,
@@ -1849,6 +2250,9 @@ impl World {
             let body_b_id = c.body_b();
             c.sim.flags &= !(SIM_DISJOINT | SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING);
             if disjoint {
+                self.step_scratch
+                    .disjoint_pairs
+                    .push((body_a_id.min(body_b_id), body_a_id.max(body_b_id)));
                 self.destroy_contact(id, false);
             } else if started {
                 let a = &self.bodies[body_a_id as usize];
@@ -1897,15 +2301,16 @@ impl World {
     fn solve(
         &mut self,
         dt: f32,
-        math: &dyn DetMath,
+        math: solver::SolverMath<'_>,
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
         executor: &dyn TaskExecutor,
+        bullet_speed: solver::BulletSpeed,
     ) {
         self.ccd_sensor_hits.clear();
         self.ccd_hit_events.clear();
         self.last_ccd_stats = ContinuousStats::default();
 
-        let ctx = StepContext::new(self, dt);
+        let ctx = StepContext::new(self, dt, bullet_speed);
         if self.split_island_id != NULL {
             let id = self.split_island_id;
             self.split_island(id);
@@ -1919,19 +2324,38 @@ impl World {
         let _span = tracing::trace_span!("phys_core.finalize").entered();
         self.split_island_id = NULL;
         let awake_islands = self.sets[AWAKE_SET as usize].islands.len();
-        let mut awake_bits = BitSet::default();
+        let mut awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
         awake_bits.reset(awake_islands);
-        let mut scratch = FinalizeScratch {
-            awake_bits,
-            split: (NULL, 0.0f32),
-            fast_non_bullets: Vec::new(),
-            bullet_bodies: Vec::new(),
-        };
-        let awake_bodies = self.sets[AWAKE_SET as usize].bodies.clone();
+        let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
+        fast_non_bullets.clear();
+        let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
+        bullet_bodies.clear();
+        let dirty_proxies = core::mem::take(&mut self.step_scratch.dirty_proxies);
+        let proxies_synced = self.step_scratch.proxies_synced;
         self.fast_bodies = 0;
+        let mut fctx = FinalizeContext {
+            bodies: &mut self.bodies,
+            islands: &self.islands,
+            body_move: &mut self.events.body_move,
+            fast_bodies: &mut self.fast_bodies,
+            enable_sleep: self.def.enable_sleep,
+            enable_continuous: self.def.enable_continuous,
+            scratch: FinalizeScratch {
+                awake_bits,
+                split: (NULL, 0.0f32),
+                fast_non_bullets,
+                bullet_bodies,
+                dirty_proxies,
+                proxies_synced,
+            },
+        };
         let states = core::mem::take(&mut self.solver_scratch.states);
-        for (state, &body_id) in states.iter().zip(awake_bodies.iter()) {
-            self.finalize_body(body_id, state, &ctx, &mut scratch);
+        {
+            let awake_bodies = &self.sets[AWAKE_SET as usize].bodies;
+            fctx.body_move.reserve(awake_bodies.len());
+            for (state, &body_id) in states.iter().zip(awake_bodies.iter()) {
+                Self::finalize_body(&mut fctx, body_id, state, &ctx);
+            }
         }
         self.solver_scratch.states = states;
         let FinalizeScratch {
@@ -1939,7 +2363,10 @@ impl World {
             split,
             mut fast_non_bullets,
             mut bullet_bodies,
-        } = scratch;
+            dirty_proxies,
+            proxies_synced: _,
+        } = fctx.scratch;
+        self.step_scratch.dirty_proxies = dirty_proxies;
 
         if !fast_non_bullets.is_empty() || !bullet_bodies.is_empty() {
             let targets = ContinuousTargets::build(&self.bodies);
@@ -1955,7 +2382,7 @@ impl World {
                 ..ContinuousStats::default()
             };
             // Non-bullet fast bodies sweep static shapes only and finalize their AABBs before bullets run.
-            for body_id in fast_non_bullets {
+            for &body_id in &fast_non_bullets {
                 crate::ccd::solve_continuous(
                     self,
                     body_id,
@@ -1967,7 +2394,7 @@ impl World {
                 );
             }
             // Bullet bodies sweep static, kinematic and non-bullet dynamic shapes.
-            for body_id in bullet_bodies {
+            for &body_id in &bullet_bodies {
                 crate::ccd::solve_continuous(
                     self,
                     body_id,
@@ -1997,6 +2424,9 @@ impl World {
                 self.try_sleep_island(island_id);
             }
         }
+        self.step_scratch.awake_bits = awake_bits;
+        self.step_scratch.fast_non_bullets = fast_non_bullets;
+        self.step_scratch.bullet_bodies = bullet_bodies;
     }
 
     /// Collect contact hit events from candidates flagged during impulse storage
@@ -2159,16 +2589,10 @@ impl World {
     }
 
     /// Box3D's `b3FinalizeBodiesTask` for one awake body.
-    fn finalize_body(
-        &mut self,
-        body_id: i32,
-        state: &BodyState,
-        ctx: &StepContext,
-        scratch: &mut FinalizeScratch,
-    ) {
-        let enable_sleep = self.def.enable_sleep;
-        let enable_continuous = self.def.enable_continuous;
-        let body = &mut self.bodies[body_id as usize];
+    fn finalize_body(fctx: &mut FinalizeContext<'_>, body_id: i32, state: &BodyState, ctx: &StepContext) {
+        let enable_sleep = fctx.enable_sleep;
+        let enable_continuous = fctx.enable_continuous;
+        let body = &mut fctx.bodies[body_id as usize];
         // Locked axes drop any velocity or translation a constraint pushed into them; unlocked bodies
         // read the solver state unchanged.
         let locks = body.motion_locks;
@@ -2187,29 +2611,35 @@ impl World {
         body.delta_rotation = Quaternion::IDENTITY;
 
         let q_old = body.transform.q;
-        let local_omega = q_old.inv_rotate(w);
-        let local_dr = q_old.inv_rotate(state.dq.v);
+        // A post-step projection publishes `center` and `transform.q` and leaves the sweep start
+        // at the pre-projection pose. The next step has to sweep from the published pose. A start
+        // that still touches the solid reports a fraction of 0, the rewind does not run, and the
+        // step keeps a displacement that crosses the solid (ADR-15123). Bodies the projection did
+        // not move already have the two poses equal, so this write does not change them.
+        if body.is_dynamic() && (body.center0 != body.center || body.rotation0 != q_old) {
+            body.center0 = body.center;
+            body.rotation0 = q_old;
+        }
         body.center += dp;
         let q = state.dq.mul_quat(q_old).normalize();
         body.transform.q = q;
-
-        // The fastest point's speed and the step's largest point motion bound the sleep test and the
-        // fast-body test.
-        let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
-        let max_velocity = v.length() + velocity_arc.length();
-        let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
-        let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
-        let sleep_velocity = det_max(max_velocity, 0.5 * ctx.inv_dt * max_delta_position);
-
-        body.transform.p = body.center - q.rotate(body.local_center);
+        body.transform.p = if body.local_center == Vec3::ZERO
+            && body.center.x != 0.0
+            && body.center.y != 0.0
+            && body.center.z != 0.0
+        {
+            body.center
+        } else {
+            body.center - q.rotate(body.local_center)
+        };
         body.force = Vec3::ZERO;
         body.torque = Vec3::ZERO;
         body.is_fast = false;
         body.had_time_of_impact = false;
 
-        let move_index = self.events.body_move.len() as i32;
+        let move_index = fctx.body_move.len() as i32;
         body.body_move_index = move_index;
-        self.events.body_move.push(BodyMoveEvent {
+        fctx.body_move.push(BodyMoveEvent {
             body_id: BodyId(body_id),
             shape_id: ShapeId::new(body_id as u32, body.shape.generation),
             user_data: body.user_data,
@@ -2217,59 +2647,117 @@ impl World {
             fell_asleep: false,
         });
 
-        if !enable_sleep || !body.enable_sleep || sleep_velocity > body.sleep_threshold {
-            body.sleep_time = 0.0;
-            if body.is_dynamic()
-                && enable_continuous
-                && body.continuous
-                && !body.shape.query_only
-                && crate::ccd::is_fast(
-                    max_delta_position,
-                    max_velocity,
-                    ctx.dt,
-                    body.min_extent,
-                    body.safety_factor,
-                )
-            {
-                body.is_fast = true;
-                self.fast_bodies += 1;
-                if body.is_bullet {
-                    scratch.bullet_bodies.push(body_id);
+        let check_sleep = enable_sleep && body.enable_sleep;
+        let check_ccd = body.is_dynamic() && enable_continuous && body.continuous && !body.shape.query_only;
+        let mut ccd_definitely_slow = false;
+        if !check_sleep && check_ccd {
+            let thresh = body.safety_factor * body.min_extent;
+            let q_norm_sq = q_old.v.length_squared() + q_old.s * q_old.s;
+            if thresh > 0.0 && q_norm_sq <= 1.01 {
+                let lim = 0.25 * thresh;
+                let lim_sq = lim * lim;
+                let ext_sq = body.max_extent.length_squared();
+                let dt_sq = ctx.dt * ctx.dt;
+                if dp.length_squared() < lim_sq
+                    && 16.0 * state.dq.v.length_squared() * ext_sq < lim_sq
+                    && v.length_squared() * dt_sq < lim_sq
+                    && 4.0 * w.length_squared() * ext_sq * dt_sq < lim_sq
+                {
+                    ccd_definitely_slow = true;
+                }
+            }
+        }
+
+        if check_sleep || (check_ccd && !ccd_definitely_slow) {
+            let local_omega = q_old.inv_rotate(w);
+            let local_dr = q_old.inv_rotate(state.dq.v);
+            // The fastest point's speed and the step's largest point motion bound the sleep test and
+            // the fast-body test.
+            let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
+            let max_velocity = v.length() + velocity_arc.length();
+            let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
+            let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
+            let sleep_velocity = det_max(max_velocity, 0.5 * ctx.inv_dt * max_delta_position);
+
+            if !check_sleep || sleep_velocity > body.sleep_threshold {
+                body.sleep_time = 0.0;
+                if check_ccd
+                    && crate::ccd::is_fast(
+                        max_delta_position,
+                        max_velocity,
+                        ctx.dt,
+                        body.min_extent,
+                        body.safety_factor,
+                    )
+                {
+                    body.is_fast = true;
+                    *fctx.fast_bodies += 1;
+                    if body.is_bullet {
+                        fctx.scratch.bullet_bodies.push(body_id);
+                    } else {
+                        fctx.scratch.fast_non_bullets.push(body_id);
+                    }
                 } else {
-                    scratch.fast_non_bullets.push(body_id);
+                    body.center0 = body.center;
+                    body.rotation0 = q;
                 }
             } else {
                 body.center0 = body.center;
                 body.rotation0 = q;
+                body.sleep_time += ctx.dt;
             }
         } else {
+            #[cfg(debug_assertions)]
+            if check_ccd {
+                let local_omega = q_old.inv_rotate(w);
+                let local_dr = q_old.inv_rotate(state.dq.v);
+                let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
+                let max_velocity = v.length() + velocity_arc.length();
+                let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
+                let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
+                debug_assert!(
+                    !crate::ccd::is_fast(
+                        max_delta_position,
+                        max_velocity,
+                        ctx.dt,
+                        body.min_extent,
+                        body.safety_factor,
+                    ),
+                    "conservative CCD slow bound disagreed with ccd::is_fast"
+                );
+            }
+            body.sleep_time = 0.0;
             body.center0 = body.center;
             body.rotation0 = q;
-            body.sleep_time += ctx.dt;
         }
 
-        body.inv_inertia_world = body.world_inv_inertia_at(q);
+        let rot = q.to_matrix();
+        body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
 
-        let island = &self.islands[body.island_id as usize];
-        if body.sleep_time < TIME_TO_SLEEP {
-            scratch.awake_bits.set(island.local_index);
-        } else if island.constraint_remove_count > 0
-            && (body.sleep_time > scratch.split.1
-                || (body.sleep_time == scratch.split.1 && body.island_id > scratch.split.0))
-        {
-            scratch.split = (body.island_id, body.sleep_time);
+        if enable_sleep {
+            let island = &fctx.islands[body.island_id as usize];
+            if body.sleep_time < TIME_TO_SLEEP {
+                fctx.scratch.awake_bits.set(island.local_index);
+            } else if island.constraint_remove_count > 0
+                && (body.sleep_time > fctx.scratch.split.1
+                    || (body.sleep_time == fctx.scratch.split.1 && body.island_id > fctx.scratch.split.0))
+            {
+                fctx.scratch.split = (body.island_id, body.sleep_time);
+            }
         }
 
         // Fast bodies update their AABBs at the end of `ccd::solve_continuous`.
         if !body.is_fast {
             let aabb = body
                 .shape
-                .geometry
-                .compute_aabb(body.transform)
+                .compute_aabb_with_rot(body.transform, rot)
                 .inflate(SPECULATIVE_DISTANCE);
             body.shape.aabb = aabb;
             if !body.shape.fat_aabb.contains(aabb) {
                 body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+                if fctx.scratch.proxies_synced {
+                    fctx.scratch.dirty_proxies.push(body_id);
+                }
             }
         }
     }
@@ -2297,6 +2785,12 @@ impl World {
     /// Number of body slots allocated (including destroyed bodies).
     pub fn body_count(&self) -> usize {
         self.bodies.len()
+    }
+
+    /// Number of destroyed body slots available to subsequent allocations. Slots whose
+    /// generation has been exhausted stay retired and are excluded.
+    pub fn reusable_body_slots(&self) -> usize {
+        self.body_ids.free.len()
     }
 
     /// Number of live bodies.
@@ -2403,7 +2897,20 @@ impl World {
             upper: Vec3::new(-HUGE, -HUGE, -HUGE),
         };
         let body = &mut self.bodies[id.index()];
+        match body.shape.geometry.as_ref() {
+            Shape::HeightField(_) => {
+                self.step_scratch.height_field_count = self.step_scratch.height_field_count.saturating_sub(1);
+            }
+            Shape::Compound(_) => {
+                self.step_scratch.compound_body_count =
+                    self.step_scratch.compound_body_count.saturating_sub(1);
+            }
+            _ => {}
+        }
         body.alive = false;
+        self.step_scratch.pair_cache_synced = false;
+        self.step_scratch.proxies_synced = false;
+        self.step_scratch.dirty_proxies.clear();
         body.set_index = NULL;
         body.local_index = NULL;
         body.island_id = NULL;
@@ -2487,6 +2994,7 @@ impl World {
         body.shape.aabb = aabb;
         if !body.shape.fat_aabb.contains(aabb) {
             body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+            self.mark_proxy_dirty(id.0);
         }
     }
 
@@ -2709,8 +3217,12 @@ impl World {
         body.center = xf.apply(body.local_center);
         body.center0 = body.center;
         body.rotation0 = q;
-        body.inv_inertia_world = body.world_inv_inertia_at(q);
-        let aabb = body.shape.geometry.compute_aabb(xf).inflate(SPECULATIVE_DISTANCE);
+        let rot = q.to_matrix();
+        body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
+        let aabb = body
+            .shape
+            .compute_aabb_with_rot(xf, rot)
+            .inflate(SPECULATIVE_DISTANCE);
         body.shape.aabb = aabb;
         if !body.shape.fat_aabb.contains(aabb) {
             let margin = if body.body_type == BodyType::Static {
@@ -2719,6 +3231,7 @@ impl World {
                 body.shape.aabb_margin
             };
             body.shape.fat_aabb = aabb.inflate(margin);
+            self.mark_proxy_dirty(id.0);
         }
     }
 
@@ -2731,22 +3244,117 @@ impl World {
     /// kinematic, sleeping or disabled body stays put. An error whose squared length is at most
     /// `1e-8` (0.1 mm) is left as it is; a larger error is removed in full. Velocities are not
     /// changed. `iterations` above 32 is capped, and `0` does nothing.
+    ///
+    /// Each body's share of the anchor error is clamped against every touching solid contact whose
+    /// other body is not an enabled joint partner of the moved body (static, kinematic, or dynamic)
+    /// before it is applied. The manifold normal points from contact edge 0 (shape A) to edge 1
+    /// (shape B); the clamp orients it from the other body toward the body being moved. Against an
+    /// immobile support (static, kinematic, sleeping, or linearly locked), any inward component is
+    /// removed; against an awake movable dynamic non-partner, the partner yields by at most its
+    /// inverse-mass share clamped against its own contacts (zero when backed by a floor or wall)
+    /// and the moved body's inward component is clamped to match so relative inward penetration
+    /// remains zero. When the touching manifold is sticking inside its Coulomb friction cone
+    /// (positive friction, positive final-substep normal impulse, and tangential friction impulse
+    /// strictly below `friction * normal_impulse`), the tangential component of the share is
+    /// dropped as well while outward normal separation stays allowed; against an immobile support,
+    /// tangential suppression applies only while the body is not actively rocking or rolling
+    /// (`|omega_body - omega_support| <= 0.5 rad/s`), so a grounded foot pivoting during an active
+    /// recovery step keeps its inward normal clamped without freezing horizontal ankle closure. A
+    /// share reduced to zero is not applied. The clamp does not use continuous collision. A slow
+    /// shape is not swept, so this is what keeps a resting jointed body from being driven into or
+    /// dragged across its support (ADR-15914).
+    ///
+    /// When continuous collision is enabled, each body this pass moved is then swept from the
+    /// pose the step left (`center0`, `rotation0`) to the corrected pose. A solid hit strictly
+    /// between those poses stops the body there. A correction that already touches a solid and
+    /// moves deeper into it is dropped. The velocity and that sweep start stay, and a body joined
+    /// by an enabled joint is not an obstacle, so the anchor can still close onto its partner.
+    /// The next [`Self::step`] sweeps from the published pose. See ADR-15123.
     pub fn project_locked_anchors(&mut self, iterations: u32) {
+        // 0.1 mm. A settled soft lock sits closer than this and must not be snapped.
+        const SLOP_SQ: f32 = 1.0e-8;
+        self.project_locked_anchors_impl(iterations, AnchorSlop::FullAbove { slop_sq: SLOP_SQ });
+    }
+
+    /// Close only the excess anchor separation beyond `deadband` (metres) for translation-locked
+    /// joints, never snapping an anchor closer than `deadband`.
+    ///
+    /// This follows the same joint walk, inverse-mass split, non-partner solid contact clamp
+    /// (inward normal and sticking-friction tangential suppression), and continuous-collision sweep
+    /// as [`Self::project_locked_anchors`], except that an anchor error of length `sep <= deadband`
+    /// is left untouched and an error `sep > deadband` is projected by `(sep - deadband) / sep` of
+    /// the separation vector instead of closing the full error to zero (ADR-15914). Leaving the
+    /// elastic sag band inside `deadband` untouched keeps post-step projection from fighting soft
+    /// joint springs while still bounding large impact separations.
+    ///
+    /// `iterations` above 32 is capped, and `0` does nothing. A non-finite `deadband` does nothing;
+    /// a negative finite `deadband` is clamped to `0.0`.
+    pub fn project_locked_anchors_with_deadband(&mut self, iterations: u32, deadband: f32) {
+        if !deadband.is_finite() {
+            return;
+        }
+        let deadband = det_max(deadband, 0.0);
+        self.project_locked_anchors_impl(iterations, AnchorSlop::ExcessBeyond { deadband });
+    }
+
+    /// Close only the excess anchor separation beyond `deadband` (metres) for translation-locked
+    /// joints that have a movable endpoint in a touching non-partner sticking solid contact, while
+    /// keeping the `0.1 mm` full-closure contract for free joints without sticking contacts
+    /// (ADR-15914).
+    ///
+    /// Applying the deadband only when a movable endpoint is resting in a sticking contact stops
+    /// resting limbs on floors or other dynamic bodies from ratcheting against elastic sag while
+    /// preserving full anchor stiffness on unsupported or active-motor chains (such as standing
+    /// and stepping ragdolls whose feet are locked in place).
+    ///
+    /// `iterations` above 32 is capped, and `0` does nothing. A non-finite `deadband` does nothing;
+    /// a negative finite `deadband` is clamped to `0.0`.
+    pub fn project_locked_anchors_with_contact_deadband(&mut self, iterations: u32, deadband: f32) {
+        if !deadband.is_finite() {
+            return;
+        }
+        // 0.1 mm, matching `project_locked_anchors` for joints without sticking non-partner contacts.
+        const SLOP_SQ: f32 = 1.0e-8;
+        let deadband = det_max(deadband, 0.0);
+        self.project_locked_anchors_impl(
+            iterations,
+            AnchorSlop::ContactExcessBeyond {
+                slop_sq: SLOP_SQ,
+                deadband,
+            },
+        );
+    }
+
+    fn project_locked_anchors_impl(&mut self, iterations: u32, slop: AnchorSlop) {
         let passes = iterations.min(32);
         if passes == 0 {
             return;
         }
-        // 0.1 mm. A settled soft lock sits closer than this and must not be snapped.
-        const SLOP_SQ: f32 = 1.0e-8;
+        let mut moved = Vec::new();
         for _ in 0..passes {
             let count = self.joints.joints.len();
             for index in 0..count {
                 let Some((raw_a, raw_b, frame_a, frame_b)) = self.locked_anchor_ends(index) else {
                     continue;
                 };
-                self.close_locked_anchor(raw_a, raw_b, frame_a, frame_b, SLOP_SQ);
+                self.close_locked_anchor(raw_a, raw_b, frame_a, frame_b, slop, &mut moved);
             }
         }
+        self.clamp_projected_motion(&mut moved);
+    }
+
+    /// True when an enabled joint connects bodies `a` and `b` in either order.
+    ///
+    /// A position correction is allowed to close onto its own joint partner, so that partner is
+    /// skipped by both the touching-contact clamp (ADR-15914) and the projection CCD sweep
+    /// (ADR-15123).
+    pub(crate) fn shares_enabled_joint(&self, a: i32, b: i32) -> bool {
+        self.joints.joints.iter().any(|slot| {
+            slot.as_ref().is_some_and(|joint| {
+                joint.enabled
+                    && ((joint.body_a == a && joint.body_b == b) || (joint.body_a == b && joint.body_b == a))
+            })
+        })
     }
 
     /// Body ids and local frames of joint `index` when it locks its anchors and is enabled.
@@ -2769,7 +3377,11 @@ impl World {
             return 0.0;
         }
         let body = &self.bodies[id.index()];
-        if body.body_type == BodyType::Dynamic && body.set_index == AWAKE_SET && body.inv_mass > 0.0 {
+        if body.body_type == BodyType::Dynamic
+            && body.set_index == AWAKE_SET
+            && body.inv_mass > 0.0
+            && !body.motion_locks.all_linear()
+        {
             body.inv_mass
         } else {
             0.0
@@ -2778,7 +3390,7 @@ impl World {
 
     /// Translate an awake dynamic body by `delta` and refresh its boxes. The sweep start
     /// (`center0`, `rotation0`) and the velocities stay as the step left them.
-    fn nudge_awake_origin(&mut self, id: BodyId, delta: Vec3) {
+    fn nudge_awake_origin(&mut self, id: BodyId, delta: Vec3, moved: &mut Vec<i32>) {
         if !delta.is_finite() {
             return;
         }
@@ -2793,7 +3405,343 @@ impl World {
         body.shape.aabb = aabb;
         if !body.shape.fat_aabb.contains(aabb) {
             body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+            self.mark_proxy_dirty(id.0);
         }
+        moved.push(id.raw());
+    }
+
+    /// True when `manifold` is sticking strictly inside its Coulomb friction cone.
+    fn is_manifold_sticking(friction: f32, manifold: &Manifold, n: Vec3) -> bool {
+        // Margin below the Coulomb cone boundary so a sliding contact clamped onto
+        // `friction * normal_impulse` (whose 3D reconstruction can round a few ULPs inward)
+        // is not misclassified as sticking.
+        const STICK_CONE_SCALE: f32 = 1.0 - 1.0e-4;
+        if !(friction > 0.0 && friction.is_finite()) {
+            return false;
+        }
+        let mut normal_impulse = 0.0f32;
+        for point in manifold.points() {
+            normal_impulse += point.normal_impulse;
+        }
+        if !(normal_impulse > 0.0 && normal_impulse.is_finite()) {
+            return false;
+        }
+        let ft = manifold.friction_impulse - n.scale(manifold.friction_impulse.dot(n));
+        let limit = friction * normal_impulse * STICK_CONE_SCALE;
+        let ft_sq = ft.length_squared();
+        ft_sq.is_finite() && limit.is_finite() && ft_sq < limit * limit
+    }
+
+    /// True when `id` has at least one touching non-partner solid manifold that is sticking
+    /// strictly inside its Coulomb friction cone (ADR-15914).
+    fn has_sticking_non_partner_contact(&self, id: BodyId) -> bool {
+        let body = &self.bodies[id.index()];
+        if body.shape.is_sensor || body.shape.query_only {
+            return false;
+        }
+        let mut key = body.head_contact_key;
+        while key != NULL {
+            let contact_id = (key >> 1) as usize;
+            let edge = (key & 1) as usize;
+            let c = &self.contacts[contact_id];
+            key = c.edges[edge].next_key;
+            if !(c.alive && c.sim.touching()) {
+                continue;
+            }
+            let other_id = c.edges[1 - edge].body_id;
+            let Some(other) = self.bodies.get(other_id as usize) else {
+                continue;
+            };
+            if !other.alive
+                || other.set_index == DISABLED_SET
+                || other.shape.is_sensor
+                || other.shape.query_only
+            {
+                continue;
+            }
+            if self.shares_enabled_joint(id.0, other_id) {
+                continue;
+            }
+            let sign = if edge == 1 { 1.0 } else { -1.0 };
+            for manifold in c.sim.manifolds() {
+                if manifold.point_count == 0 {
+                    continue;
+                }
+                let n = manifold.normal.scale(sign);
+                if !(n.is_finite() && n.length_squared() > 0.0) {
+                    continue;
+                }
+                if Self::is_manifold_sticking(c.sim.friction, manifold, n) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Clamp `delta` against every touching solid contact of `id` (skipping `skip_body` and any
+    /// enabled joint partner of `id`) without pushing the other body.
+    fn clamp_delta_against_solid_contacts(&self, id: BodyId, mut delta: Vec3, skip_body: i32) -> Vec3 {
+        let body = &self.bodies[id.index()];
+        if body.shape.is_sensor || body.shape.query_only {
+            return delta;
+        }
+        let mut key = body.head_contact_key;
+        while key != NULL {
+            let contact_id = (key >> 1) as usize;
+            let edge = (key & 1) as usize;
+            let c = &self.contacts[contact_id];
+            key = c.edges[edge].next_key;
+            if !(c.alive && c.sim.touching()) {
+                continue;
+            }
+            let other_id = c.edges[1 - edge].body_id;
+            if other_id == skip_body {
+                continue;
+            }
+            let Some(other) = self.bodies.get(other_id as usize) else {
+                continue;
+            };
+            if !other.alive
+                || other.set_index == DISABLED_SET
+                || other.shape.is_sensor
+                || other.shape.query_only
+            {
+                continue;
+            }
+            if self.shares_enabled_joint(id.0, other_id) {
+                continue;
+            }
+            // Manifold normal points from edge 0 to edge 1; orient outward from `other` toward `id`.
+            let sign = if edge == 1 { 1.0 } else { -1.0 };
+            for manifold in c.sim.manifolds() {
+                if manifold.point_count == 0 {
+                    continue;
+                }
+                let n = manifold.normal.scale(sign);
+                if !(n.is_finite() && n.length_squared() > 0.0) {
+                    continue;
+                }
+                let into = delta.dot(n);
+                if Self::is_manifold_sticking(c.sim.friction, manifold, n) {
+                    delta = if into > 0.0 { n.scale(into) } else { Vec3::ZERO };
+                    if delta == Vec3::ZERO {
+                        return Vec3::ZERO;
+                    }
+                } else if into < 0.0 {
+                    delta -= n.scale(into);
+                }
+            }
+        }
+        delta
+    }
+
+    /// Clamp `delta` against every touching solid contact whose other body is not an enabled joint
+    /// partner of `id`, allowing non-sticking or violent (`> 1 cm` inward) awake dynamic contacts
+    /// to recoil by their combined-mass share so `id` never penetrates `other` without pinning a
+    /// jointed limb to a free-flying dynamic collider.
+    ///
+    /// Pass 1 removes inward normal motion into every immobile non-partner contact (Static,
+    /// Kinematic, sleeping, or linearly locked Dynamic), drops the tangential component across
+    /// sticking awake dynamic contacts and non-rocking (`|omega_body - omega_other| <= 0.5 rad/s`)
+    /// sticking immobile contacts, and drops gentle (`<= 1 cm` inward) normal motion into sticking
+    /// Dynamic contacts with zero recoil. Pass 2 resolves any remaining inward normal motion into
+    /// an awake movable Dynamic non-partner (non-sticking contacts and violent `> 1 cm` sticking
+    /// impacts) by computing its combined-mass recoil clamped against its own contacts, then
+    /// clamping `id`'s inward normal to match so relative inward penetration stays zero
+    /// (ADR-15914).
+    fn clamp_delta_against_contacts(
+        &self,
+        id: BodyId,
+        w_self: f32,
+        w_partner: f32,
+        mut delta: Vec3,
+        recoils: &mut Vec<(BodyId, Vec3)>,
+    ) -> Vec3 {
+        // Minimum inward normal displacement (1 cm) required before a sticking awake dynamic
+        // non-partner contact recoils in Pass 2. Gentle sticking displacements (<= 1 cm, such as
+        // resting or landing ragdoll limbs) drop their inward normal with zero recoil, while
+        // non-sticking contacts and violent impacts (> 1 cm inward) keep combined-mass recoil
+        // (ADR-15914).
+        const STICKING_DYNAMIC_RECOIL_THRESHOLD: f32 = 1.0e-2;
+        // Maximum relative angular speed (rad/s) for an immobile-support contact to count as
+        // statically sticking for tangential projection clamping. A body rocking or rolling over
+        // an immobile contact patch (e.g., a swing foot pivoting on a static floor under active
+        // ankle torque) can sit inside the linear friction cone at the patch center while actively
+        // rotating; allowing tangential ankle closure above this threshold keeps inward normal
+        // clamping intact without stalling lateral foot alignment (ADR-15914).
+        const IMMOBILE_STICKING_MAX_ANGULAR_SPEED: f32 = 0.5;
+        const IMMOBILE_STICKING_MAX_ANGULAR_SPEED_SQ: f32 =
+            IMMOBILE_STICKING_MAX_ANGULAR_SPEED * IMMOBILE_STICKING_MAX_ANGULAR_SPEED;
+        recoils.clear();
+        let body = &self.bodies[id.index()];
+        if body.shape.is_sensor || body.shape.query_only {
+            return delta;
+        }
+        // Pass 1: immobile supports (normal + sticking tangential) and sticking clamps on all
+        // awake dynamic contacts.
+        let mut has_movable_dynamic = false;
+        let mut key = body.head_contact_key;
+        while key != NULL {
+            let contact_id = (key >> 1) as usize;
+            let edge = (key & 1) as usize;
+            let c = &self.contacts[contact_id];
+            key = c.edges[edge].next_key;
+            if !(c.alive && c.sim.touching()) {
+                continue;
+            }
+            let other_id = c.edges[1 - edge].body_id;
+            let Some(other) = self.bodies.get(other_id as usize) else {
+                continue;
+            };
+            if !other.alive
+                || other.set_index == DISABLED_SET
+                || other.shape.is_sensor
+                || other.shape.query_only
+            {
+                continue;
+            }
+            if self.shares_enabled_joint(id.0, other_id) {
+                continue;
+            }
+            let other_body_id = BodyId::from_raw(other_id);
+            let w_other = self.anchor_weight(other_body_id);
+            let sign = if edge == 1 { 1.0 } else { -1.0 };
+            if w_other > 0.0 {
+                has_movable_dynamic = true;
+                for manifold in c.sim.manifolds() {
+                    if manifold.point_count == 0 {
+                        continue;
+                    }
+                    let n = manifold.normal.scale(sign);
+                    if !(n.is_finite() && n.length_squared() > 0.0) {
+                        continue;
+                    }
+                    if Self::is_manifold_sticking(c.sim.friction, manifold, n) {
+                        let into = delta.dot(n);
+                        // Drop tangential drag; also drop gentle (<= 1 cm) inward normal
+                        // displacement without dynamic recoil. Outward separation (`into > 0`)
+                        // stays permitted and violent inward impacts (`-into > threshold`) defer
+                        // to Pass 2's combined-mass recoil.
+                        delta = if into > 0.0 || -into > STICKING_DYNAMIC_RECOIL_THRESHOLD {
+                            n.scale(into)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        if delta == Vec3::ZERO {
+                            return Vec3::ZERO;
+                        }
+                    }
+                }
+            } else {
+                let rel_w = body.angular_velocity - other.angular_velocity;
+                let rel_w_sq = rel_w.length_squared();
+                let immobile_sticking_allowed =
+                    rel_w_sq.is_finite() && rel_w_sq <= IMMOBILE_STICKING_MAX_ANGULAR_SPEED_SQ;
+                for manifold in c.sim.manifolds() {
+                    if manifold.point_count == 0 {
+                        continue;
+                    }
+                    let n = manifold.normal.scale(sign);
+                    if !(n.is_finite() && n.length_squared() > 0.0) {
+                        continue;
+                    }
+                    let into = delta.dot(n);
+                    if immobile_sticking_allowed && Self::is_manifold_sticking(c.sim.friction, manifold, n) {
+                        delta = if into > 0.0 { n.scale(into) } else { Vec3::ZERO };
+                        if delta == Vec3::ZERO {
+                            return Vec3::ZERO;
+                        }
+                    } else if into < 0.0 {
+                        delta -= n.scale(into);
+                    }
+                }
+            }
+        }
+        if !has_movable_dynamic || delta == Vec3::ZERO {
+            return delta;
+        }
+        // Pass 2: inward normal against awake movable dynamic non-partners with combined-mass
+        // recoil clamped against each dynamic partner's own contacts.
+        // Moving `id` (inv mass `w_self`) together with `other` (inv mass `w_other`) has effective
+        // inverse mass `w12 = w_self * w_other / (w_self + w_other)`, so the share relative to the
+        // joint's initial `w_self / (w_self + w_partner)` split is
+        // `w_other * (w_self + w_partner) / (w_self * w_other + w_partner * (w_self + w_other))`.
+        let mut key = self.bodies[id.index()].head_contact_key;
+        while key != NULL {
+            let contact_id = (key >> 1) as usize;
+            let edge = (key & 1) as usize;
+            let c = &self.contacts[contact_id];
+            key = c.edges[edge].next_key;
+            if !(c.alive && c.sim.touching()) {
+                continue;
+            }
+            let other_id = c.edges[1 - edge].body_id;
+            let Some(other) = self.bodies.get(other_id as usize) else {
+                continue;
+            };
+            if !other.alive
+                || other.set_index == DISABLED_SET
+                || other.shape.is_sensor
+                || other.shape.query_only
+            {
+                continue;
+            }
+            if self.shares_enabled_joint(id.0, other_id) {
+                continue;
+            }
+            let other_body_id = BodyId::from_raw(other_id);
+            let w_other = self.anchor_weight(other_body_id);
+            if w_other <= 0.0 {
+                continue;
+            }
+            let sign = if edge == 1 { 1.0 } else { -1.0 };
+            for manifold in c.sim.manifolds() {
+                if manifold.point_count == 0 {
+                    continue;
+                }
+                let n = manifold.normal.scale(sign);
+                if !(n.is_finite() && n.length_squared() > 0.0) {
+                    continue;
+                }
+                let into = delta.dot(n);
+                if into >= 0.0 {
+                    continue;
+                }
+                if -into <= STICKING_DYNAMIC_RECOIL_THRESHOLD
+                    && Self::is_manifold_sticking(c.sim.friction, manifold, n)
+                {
+                    delta -= n.scale(into);
+                    if delta == Vec3::ZERO {
+                        recoils.clear();
+                        return Vec3::ZERO;
+                    }
+                    continue;
+                }
+                let denom = w_self * w_other + w_partner * (w_self + w_other);
+                let other_delta = if denom.is_finite() && denom > 0.0 {
+                    let ratio = det_min(1.0, (w_other * (w_self + w_partner)) / denom);
+                    let want_other = n.scale(into * ratio);
+                    self.clamp_delta_against_solid_contacts(other_body_id, want_other, id.0)
+                } else {
+                    Vec3::ZERO
+                };
+                // Clamp `id`'s inward normal to match what `other` actually vacated along `n`.
+                let other_into = det_max(into, det_min(0.0, other_delta.dot(n)));
+                let blocked = into - other_into;
+                if blocked < 0.0 {
+                    delta -= n.scale(blocked);
+                }
+                if other_into < 0.0 && other_delta.dot(other_delta) > 0.0 {
+                    recoils.push((other_body_id, other_delta));
+                }
+                if delta == Vec3::ZERO {
+                    recoils.clear();
+                    return Vec3::ZERO;
+                }
+            }
+        }
+        delta
     }
 
     fn close_locked_anchor(
@@ -2802,18 +3750,12 @@ impl World {
         raw_b: i32,
         frame_a: Transform,
         frame_b: Transform,
-        slop_sq: f32,
+        slop: AnchorSlop,
+        moved: &mut Vec<i32>,
     ) {
         let id_a = BodyId::from_raw(raw_a);
         let id_b = BodyId::from_raw(raw_b);
         if !self.is_body_alive(id_a) || !self.is_body_alive(id_b) {
-            return;
-        }
-        let anchor = |body: &Body, frame: Transform| body.transform.p + body.transform.q.rotate(frame.p);
-        let separation =
-            anchor(&self.bodies[id_b.index()], frame_b) - anchor(&self.bodies[id_a.index()], frame_a);
-        let sep_sq = separation.dot(separation);
-        if !(sep_sq.is_finite() && sep_sq > slop_sq) {
             return;
         }
         let weight_a = self.anchor_weight(id_a);
@@ -2822,12 +3764,106 @@ impl World {
         if !(weight.is_finite() && weight > 0.0) {
             return;
         }
+        let effective_slop = match slop {
+            AnchorSlop::ContactExcessBeyond { slop_sq, deadband } => {
+                let sticking = (weight_a > 0.0 && self.has_sticking_non_partner_contact(id_a))
+                    || (weight_b > 0.0 && self.has_sticking_non_partner_contact(id_b));
+                if sticking {
+                    AnchorSlop::ExcessBeyond { deadband }
+                } else {
+                    AnchorSlop::FullAbove { slop_sq }
+                }
+            }
+            other => other,
+        };
+        let anchor = |body: &Body, frame: Transform| body.transform.p + body.transform.q.rotate(frame.p);
+        let separation =
+            anchor(&self.bodies[id_b.index()], frame_b) - anchor(&self.bodies[id_a.index()], frame_a);
+        let sep_sq = separation.dot(separation);
+        let correction = match effective_slop {
+            AnchorSlop::FullAbove { slop_sq } => {
+                if !(sep_sq.is_finite() && sep_sq > slop_sq) {
+                    return;
+                }
+                separation
+            }
+            AnchorSlop::ExcessBeyond { deadband } => {
+                let deadband_sq = deadband * deadband;
+                if !(sep_sq.is_finite() && sep_sq > deadband_sq) {
+                    return;
+                }
+                if deadband > 0.0 {
+                    let sep = crate::linalg::sqrt(sep_sq);
+                    if !(sep.is_finite() && sep > deadband) {
+                        return;
+                    }
+                    separation.scale((sep - deadband) / sep)
+                } else {
+                    separation
+                }
+            }
+            AnchorSlop::ContactExcessBeyond { .. } => unreachable!(),
+        };
+        let mut recoils = Vec::new();
         if weight_a > 0.0 {
-            self.nudge_awake_origin(id_a, separation.scale(weight_a / weight));
+            let delta = self.clamp_delta_against_contacts(
+                id_a,
+                weight_a,
+                weight_b,
+                correction.scale(weight_a / weight),
+                &mut recoils,
+            );
+            if delta.dot(delta) > 0.0 {
+                self.nudge_awake_origin(id_a, delta, moved);
+                for &(other_id, other_delta) in &recoils {
+                    self.nudge_awake_origin(other_id, other_delta, moved);
+                }
+            }
         }
         if weight_b > 0.0 {
-            self.nudge_awake_origin(id_b, separation.scale(-weight_b / weight));
+            let delta = self.clamp_delta_against_contacts(
+                id_b,
+                weight_b,
+                weight_a,
+                correction.scale(-weight_b / weight),
+                &mut recoils,
+            );
+            if delta.dot(delta) > 0.0 {
+                self.nudge_awake_origin(id_b, delta, moved);
+                for &(other_id, other_delta) in &recoils {
+                    self.nudge_awake_origin(other_id, other_delta, moved);
+                }
+            }
         }
+    }
+
+    /// Stop bodies in `moved` at the first solid time of impact of the correction just applied.
+    ///
+    /// Fractions are computed against the corrected poses, then the rewinds are applied, so the
+    /// result does not depend on body order. An empty list builds no candidate set. Continuous
+    /// collision turned off leaves every correction as the pass wrote it.
+    fn clamp_projected_motion(&mut self, moved: &mut Vec<i32>) {
+        if moved.is_empty() || !self.def.enable_continuous {
+            moved.clear();
+            return;
+        }
+        let _span = tracing::trace_span!("phys_core.projection_ccd").entered();
+        moved.sort_unstable();
+        moved.dedup();
+        let targets = crate::ccd::ContinuousTargets::build(&self.bodies);
+        let mut hits = Vec::new();
+        for &id in &*moved {
+            if let Some(fraction) = crate::ccd::projection_toi_fraction(self, id, &targets) {
+                hits.push((id, fraction));
+            }
+        }
+        for (id, fraction) in hits {
+            if let Some(body) = self.bodies.get_mut(id as usize) {
+                crate::ccd::rewind_projected_body(body, fraction);
+                self.mark_proxy_dirty(id);
+            }
+        }
+        moved.clear();
     }
 
     /// Pull six-dof rotation limits back onto their bounds by a position correction.
@@ -2836,21 +3872,32 @@ impl World {
     /// axis (`limit` at ±π) is left alone, so a drive sag on a free hinge stays. A limited or
     /// locked axis is clamped with the swing-twist limit. The correction is one world rotation,
     /// split by inverse inertia about that axis, and each awake dynamic body rotates about its
-    /// own anchor. A static, kinematic, sleeping or disabled body stays put. An angle error of
+    /// own anchor. A sticking contact with a static or kinematic support lifts the rotating body
+    /// along the contact normal as needed to preserve the clearance of its contact points.
+    /// A static, kinematic, sleeping or disabled body stays put. An angle error of
     /// 0.001 rad or less is left as it is. Velocities and the sweep start (`center0`,
     /// `rotation0`) are not changed. Other joint kinds are not projected. `iterations` above 32
     /// is capped, and `0` does nothing.
+    ///
+    /// When continuous collision is enabled, each body this pass rotated is then swept from the
+    /// pose the step left to the corrected pose. A solid hit strictly between those poses stops
+    /// the body there. A correction that already touches a solid and moves deeper into it is
+    /// dropped. The velocity and that sweep start stay, and a body joined by an enabled joint is
+    /// not an obstacle. The next [`Self::step`] sweeps from the published pose. See ADR-15123.
     pub fn project_rotation_limits(&mut self, iterations: u32) {
         let passes = iterations.min(32);
         if passes == 0 {
             return;
         }
+        let _span = tracing::trace_span!("phys_core.project_rotation_limits").entered();
+        let mut moved = Vec::new();
         for _ in 0..passes {
             let count = self.joints.joints.len();
             for index in 0..count {
-                self.close_rotation_limit_at(index);
+                self.close_rotation_limit_at(index, &mut moved);
             }
         }
+        self.clamp_projected_motion(&mut moved);
     }
 
     /// Inverse inertia of an awake dynamic body about a unit `axis`, or zero when it must not turn.
@@ -2870,6 +3917,73 @@ impl World {
         }
     }
 
+    /// Keep sticking contact points from moving deeper into an immovable support. An anchor
+    /// above the contact patch can otherwise rotate a resting limb back into the floor after
+    /// the velocity solve. Each touching point can use any clearance it already has.
+    fn supported_rotation_origin(&self, id: BodyId, q: Quaternion, mut origin: Vec3) -> Vec3 {
+        let body = &self.bodies[id.index()];
+        if body.shape.is_sensor || body.shape.query_only {
+            return origin;
+        }
+        let mut key = body.head_contact_key;
+        while key != NULL {
+            let edge = (key & 1) as usize;
+            let contact = &self.contacts[(key >> 1) as usize];
+            key = contact.edges[edge].next_key;
+            if !contact.alive || !contact.sim.touching() {
+                continue;
+            }
+            let other_id = contact.edges[1 - edge].body_id;
+            let other = &self.bodies[other_id as usize];
+            if other.body_type == BodyType::Dynamic
+                || !other.alive
+                || other.set_index == DISABLED_SET
+                || other.shape.is_sensor
+                || other.shape.query_only
+                || self.shares_enabled_joint(id.0, other_id)
+            {
+                continue;
+            }
+            let (cached, other_cached) = if edge == 0 {
+                (contact.sim.cached_rotation_a, contact.sim.cached_rotation_b)
+            } else {
+                (contact.sim.cached_rotation_b, contact.sim.cached_rotation_a)
+            };
+            for manifold in contact.sim.manifolds() {
+                let outward = if edge == 0 {
+                    -manifold.normal
+                } else {
+                    manifold.normal
+                };
+                // A sticking patch has material points that stay paired across the correction.
+                // Sliding points can leave the patch as a limb rolls across the support.
+                if !Self::is_manifold_sticking(contact.sim.friction, manifold, outward) {
+                    continue;
+                }
+                for point in manifold.points() {
+                    let (arm, other_arm) = if edge == 0 {
+                        (point.anchor_a, point.anchor_b)
+                    } else {
+                        (point.anchor_b, point.anchor_a)
+                    };
+                    let local_arm = cached.inv_rotate(arm);
+                    let current_arm = body.transform.q.rotate(local_arm);
+                    let other_arm = other.transform.q.rotate(other_cached.inv_rotate(other_arm));
+                    let separation = point.base_separation
+                        + ((body.center - other.center) + (current_arm - other_arm)).dot(outward);
+                    let local_point = body.local_center + local_arm;
+                    let displacement = (origin - body.transform.p)
+                        + (q.rotate(local_point) - body.transform.q.rotate(local_point));
+                    let remaining = det_max(separation, 0.0) + displacement.dot(outward);
+                    if remaining < 0.0 {
+                        origin -= outward.scale(remaining);
+                    }
+                }
+            }
+        }
+        origin
+    }
+
     /// Rotate an awake dynamic body by `radians` about `axis` through its anchor. The sweep start
     /// (`center0`, `rotation0`) and the velocities stay as the step left them.
     fn rotate_awake_about_anchor(
@@ -2879,6 +3993,7 @@ impl World {
         radians: f32,
         anchor_local: Vec3,
         math: &dyn DetMath,
+        moved: &mut Vec<i32>,
     ) {
         if !radians.is_finite() || radians == 0.0 || !self.is_body_alive(id) {
             return;
@@ -2891,7 +4006,7 @@ impl World {
         let rot = Quaternion::from_axis_half_cos_sin(axis, half_cos, half_sin);
         let q = rot.mul_quat(body.transform.q).normalize();
         let anchor_world = body.transform.p + body.transform.q.rotate(anchor_local);
-        let p = anchor_world - q.rotate(anchor_local);
+        let p = self.supported_rotation_origin(id, q, anchor_world - q.rotate(anchor_local));
         if !p.is_finite() || !q.v.is_finite() || !q.s.is_finite() {
             return;
         }
@@ -2908,11 +4023,13 @@ impl World {
         body.shape.aabb = aabb;
         if !body.shape.fat_aabb.contains(aabb) {
             body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+            self.mark_proxy_dirty(id.0);
         }
+        moved.push(id.raw());
     }
 
     /// Clamp joint `index` when it is an enabled six-dof joint with a rotation axis that is not free.
-    fn close_rotation_limit_at(&mut self, index: usize) {
+    fn close_rotation_limit_at(&mut self, index: usize, moved: &mut Vec<i32>) {
         let math = PinnedLibm;
         let Some((raw_a, raw_b, frame_a, frame_b, limits, swing_type)) = (|| {
             let joint = self.joints.joints.get(index)?.as_ref()?;
@@ -2984,10 +4101,10 @@ impl World {
         }
         let share_b = weight_b / weight;
         if weight_a > 0.0 {
-            self.rotate_awake_about_anchor(id_a, axis, (share_b - 1.0) * angle, frame_a.p, &math);
+            self.rotate_awake_about_anchor(id_a, axis, (share_b - 1.0) * angle, frame_a.p, &math, moved);
         }
         if weight_b > 0.0 {
-            self.rotate_awake_about_anchor(id_b, axis, share_b * angle, frame_b.p, &math);
+            self.rotate_awake_about_anchor(id_b, axis, share_b * angle, frame_b.p, &math, moved);
         }
     }
 
@@ -3019,6 +4136,26 @@ impl World {
     /// The angular velocity (zero while asleep).
     pub fn angular_velocity(&self, id: BodyId) -> Vec3 {
         self.body(id).angular_velocity
+    }
+
+    /// Reads a live body's type, world transform, linear velocity and angular velocity in one
+    /// lookup. Returns `None` if `id` is out of bounds or destroyed.
+    #[inline]
+    #[must_use]
+    pub fn body_kinematics(&self, id: BodyId) -> Option<(BodyType, Transform, Vec3, Vec3)> {
+        if id.0 < 0 {
+            return None;
+        }
+        let body = self.bodies.get(id.0 as usize)?;
+        if !body.alive {
+            return None;
+        }
+        Some((
+            body.body_type,
+            body.transform,
+            body.linear_velocity,
+            body.angular_velocity,
+        ))
     }
 
     /// The body's mass (zero for a static body).
@@ -3055,6 +4192,7 @@ impl World {
             return;
         }
         self.bodies[id.index()].collision_group = group;
+        self.step_scratch.pair_cache_synced = false;
         // A static body's filter can admit a sleeping overlap that has no contact edge yet.
         let bounds = self.body(id).shape.fat_aabb;
         let candidates: Vec<_> = self
@@ -3101,37 +4239,83 @@ impl World {
         let body = &mut self.bodies[id.index()];
         let ok = body.set_mass_data(mass_data);
         if ok {
-            body.mass_source = MassSource::Override {
+            body.set_mass_source(MassSource::Override {
                 data: mass_data,
                 rescale: false,
-            };
+            });
         }
         ok
     }
 
     /// Instantly move a body to `transform` and update its world center of mass, inverse inertia,
     /// and broadphase boxes. If `wake` is true, wakes the body's sleeping island.
+    ///
+    /// The rotation is renormalized. A quaternion already within `NEAR_UNIT_SLACK` of unit
+    /// length still changes its last bits under `1/sqrt(l2)`; [`Self::set_body_transform_preserved`]
+    /// keeps those bits.
     pub fn set_body_transform(&mut self, id: BodyId, transform: Transform, wake: bool) {
-        if !transform.p.is_finite() || !transform.q.v.is_finite() || !transform.q.s.is_finite() {
+        let Some(q) = accepted_rotation(transform, true) else {
+            return;
+        };
+        self.write_body_transform(id, Transform::new(transform.p, q), wake);
+    }
+
+    /// [`Self::set_body_transform`], but a quaternion already within `NEAR_UNIT_SLACK` of unit length
+    /// is stored unchanged.
+    ///
+    /// A facade pose is copied in so a later write-back can publish the same bits. Renormalizing
+    /// that copy makes the next step diverge from a body that was never overwritten (ADR-15669).
+    /// A rotation further from unit length is still normalized, and a non-finite pose is ignored.
+    pub fn set_body_transform_preserved(&mut self, id: BodyId, transform: Transform, wake: bool) {
+        let Some(q) = accepted_rotation(transform, false) else {
+            return;
+        };
+        self.write_body_transform(id, Transform::new(transform.p, q), wake);
+    }
+
+    /// Re-derives a body's stored center of mass from its published transform (`p + R local_center`).
+    ///
+    /// The core integrator updates `center` directly and publishes `p = center - R local_center`.
+    /// A facade that stores and restores only the published origin `p` (rebuilding `center` through
+    /// [`Self::set_body_transform_preserved`]) calls this on write-back so a restored body stays on
+    /// the path of one that was never overwritten (ADR-15669). A zero `local_center` is unchanged.
+    pub fn canonicalize_body_center(&mut self, id: BodyId) {
+        if id.0 < 0 || id.index() >= self.bodies.len() {
             return;
         }
+        let body = &mut self.bodies[id.index()];
+        if body.local_center != Vec3::ZERO {
+            let previous = body.center;
+            body.center = body.transform.apply(body.local_center);
+            if body.center0 == previous {
+                body.center0 = body.center;
+            }
+        }
+    }
+
+    /// Writes an already-accepted pose. `q` is the rotation that will be stored.
+    fn write_body_transform(&mut self, id: BodyId, xf: Transform, wake: bool) {
         if wake {
             self.wake_body(id);
         }
-        let q = transform.q.normalize();
-        let xf = Transform::new(transform.p, q);
+        let q = xf.q;
         let body = &mut self.bodies[id.index()];
         body.transform = xf;
         body.center = xf.apply(body.local_center);
         body.center0 = body.center;
         body.rotation0 = q;
+        let rot = q.to_matrix();
         if body.is_dynamic() {
-            body.inv_inertia_world = body.world_inv_inertia_at(q);
+            body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
         }
-        let aabb = body.shape.geometry.compute_aabb(xf).inflate(SPECULATIVE_DISTANCE);
+        let aabb = body
+            .shape
+            .compute_aabb_with_rot(xf, rot)
+            .inflate(SPECULATIVE_DISTANCE);
         body.shape.aabb = aabb;
         if !body.shape.fat_aabb.contains(aabb) {
             body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+            self.mark_proxy_dirty(id.0);
         }
     }
 
@@ -3174,6 +4358,9 @@ impl World {
         }
         let body = &mut self.bodies[id.index()];
         body.body_type = body_type;
+        self.step_scratch.pair_cache_synced = false;
+        self.step_scratch.proxies_synced = false;
+        self.step_scratch.dirty_proxies.clear();
         if body_type == BodyType::Kinematic {
             body.inv_mass = 0.0;
             body.inv_inertia_local = Mat3::ZERO;
@@ -3230,7 +4417,10 @@ impl World {
             self.wake_body(id);
         }
         if self.body(id).set_index == AWAKE_SET {
-            self.bodies[id.index()].linear_velocity += impulse.scale(inv_mass);
+            let next = self.bodies[id.index()].linear_velocity + impulse.scale(inv_mass);
+            if next.is_finite() {
+                self.bodies[id.index()].linear_velocity = next;
+            }
         }
     }
 
@@ -3379,6 +4569,19 @@ impl World {
         let substeps = self.def.substeps.max(1);
         let inv_h = if dt > 0.0 { substeps as f32 / dt } else { 0.0 };
         Ok(joint.reaction(inv_h))
+    }
+
+    /// The world-space linear and angular impulses (N·s, N·m·s) a joint applied on its last
+    /// substep: the vectors behind [`World::joint_reaction`]'s magnitudes. A distance joint's
+    /// impulse lies along its current anchor-to-anchor axis. Reading them does not change the
+    /// simulation.
+    ///
+    /// # Errors
+    /// [`JointError::InvalidJoint`] for an id that is not a live joint.
+    pub fn joint_reaction_impulses(&self, id: JointId) -> Result<(Vec3, Vec3), JointError> {
+        let axis = self.joint_separation(id)?.normalize();
+        let joint = self.joints.get(id)?;
+        Ok(joint.reaction_impulses(axis))
     }
 
     /// The angular-motor torque magnitude (N·m) a joint applied on the last substep of a step of
@@ -3560,6 +4763,7 @@ impl World {
         F: Fn(BodyId, BodyId) -> bool + Send + Sync + 'static,
     {
         self.custom_filter = filter.map(|f| CustomFilterHook(Arc::new(f)));
+        self.step_scratch.pair_cache_synced = false;
     }
 
     /// Install or clear the pre-solve callback (Box3D's `b3World_SetPreSolveCallback`).
@@ -3733,8 +4937,12 @@ impl World {
         }
         if self.body(id).set_index == AWAKE_SET {
             let b = &mut self.bodies[id.index()];
-            b.force += force;
-            b.torque += (world_point - b.center).cross(force);
+            let next_force = b.force + force;
+            let next_torque = b.torque + (world_point - b.center).cross(force);
+            if next_force.is_finite() && next_torque.is_finite() {
+                b.force = next_force;
+                b.torque = next_torque;
+            }
         }
     }
 
@@ -3744,10 +4952,10 @@ impl World {
     /// false }`, so later shape, density and scale changes keep these values.
     pub fn set_mass_data(&mut self, id: BodyId, mass_data: MassData) {
         if self.write_mass_data(id, mass_data) {
-            self.bodies[id.index()].mass_source = MassSource::Override {
+            self.bodies[id.index()].set_mass_source(MassSource::Override {
                 data: mass_data,
                 rescale: false,
-            };
+            });
         }
     }
 
@@ -3761,12 +4969,12 @@ impl World {
         if !self.is_alive(id) || self.body(id).body_type != BodyType::Dynamic {
             return false;
         }
-        let previous = self.body(id).mass_source;
-        self.bodies[id.index()].mass_source = MassSource::Override { data, rescale };
+        let previous = self.body(id).mass_source();
+        self.bodies[id.index()].set_mass_source(MassSource::Override { data, rescale });
         if self.apply_mass_source(id) {
             true
         } else {
-            self.bodies[id.index()].mass_source = previous;
+            self.bodies[id.index()].set_mass_source(previous);
             false
         }
     }
@@ -3777,13 +4985,13 @@ impl World {
         if !self.is_alive(id) {
             return false;
         }
-        self.bodies[id.index()].mass_source = MassSource::Derived;
+        self.bodies[id.index()].set_mass_source(MassSource::Derived);
         self.apply_mass_source(id)
     }
 
     /// The body's mass source.
     pub fn body_mass_source(&self, id: BodyId) -> MassSource {
-        self.body(id).mass_source
+        self.body(id).mass_source()
     }
 
     /// The body's per-axis scale; `(1, 1, 1)` unless [`World::set_body_scale`] changed it.
@@ -3809,7 +5017,7 @@ impl World {
             return false;
         }
         self.bodies[id.index()].shape.density = density;
-        if self.body(id).mass_source == MassSource::Derived {
+        if self.body(id).mass_source() == MassSource::Derived {
             return self.apply_mass_source(id);
         }
         true
@@ -3863,8 +5071,9 @@ impl World {
         let body = self.body(id);
         let base = body
             .base_geometry
-            .clone()
-            .unwrap_or_else(|| body.shape.geometry.clone());
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| (*body.shape.geometry).clone());
         self.install_geometry(id, base, scale)
     }
 
@@ -3890,7 +5099,7 @@ impl World {
         }
         // A rescaling override must stay usable at the new scale (`k * mass` and the `s^5`
         // inertia overflow at extreme scales); checked before anything changes.
-        if let MassSource::Override { data, rescale: true } = self.body(id).mass_source
+        if let MassSource::Override { data, rescale: true } = self.body(id).mass_source()
             && dynamic
             && !mass_data_is_usable(&crate::body::scale_mass_data(data, scale))
         {
@@ -3907,12 +5116,30 @@ impl World {
         } else {
             aabb_margin
         };
-        body.shape.geometry = geometry;
+        match body.shape.geometry.as_ref() {
+            Shape::HeightField(_) => {
+                self.step_scratch.height_field_count = self.step_scratch.height_field_count.saturating_sub(1);
+            }
+            Shape::Compound(_) => {
+                self.step_scratch.compound_body_count =
+                    self.step_scratch.compound_body_count.saturating_sub(1);
+            }
+            _ => {}
+        }
+        match &geometry {
+            Shape::HeightField(_) => self.step_scratch.height_field_count += 1,
+            Shape::Compound(_) => self.step_scratch.compound_body_count += 1,
+            _ => {}
+        }
+        body.shape.set_geometry(geometry);
         body.shape.aabb = aabb;
         body.shape.fat_aabb = aabb.inflate(margin);
         body.shape.aabb_margin = aabb_margin;
         body.scale = scale;
-        body.base_geometry = (!unit).then_some(base);
+        body.base_geometry = (!unit).then(|| Box::new(base));
+        self.step_scratch.pair_cache_synced = false;
+        self.step_scratch.proxies_synced = false;
+        self.step_scratch.dirty_proxies.clear();
         self.apply_mass_source(id);
         Ok(())
     }
@@ -4226,6 +5453,7 @@ impl World {
         });
         if !still_suppressed {
             self.no_collide_pairs.remove(&pair);
+            self.step_scratch.pair_cache_synced = false;
         }
     }
 
@@ -4923,6 +6151,20 @@ impl World {
         }
         Ok(())
     }
+
+    /// The persistent island id of a live non-static body, or `None` when the body is static,
+    /// disabled, removed, or not currently assigned to an island.
+    pub fn body_island_id(&self, id: BodyId) -> Option<u32> {
+        if !self.is_body_alive(id) {
+            return None;
+        }
+        let body = &self.bodies[id.index()];
+        if body.body_type == BodyType::Static || body.island_id < 0 {
+            None
+        } else {
+            Some(body.island_id as u32)
+        }
+    }
 }
 
 /// Parallel narrowphase over unique awake contact ids ([`Mode::Fast`], `workers > 1`).
@@ -4954,37 +6196,67 @@ fn parallel_collide(
             }
             let start = block * block_size;
             let end = (start + block_size).min(ids.len());
-            for &id in &ids[start..end] {
+            let block_ids = &ids[start..end];
+            let n = block_ids.len();
+            for (k, &id) in block_ids.iter().enumerate() {
+                if k + 6 < n {
+                    contacts_sync.prefetch_contact(block_ids[k + 6]);
+                }
                 // SAFETY: every contact id in `ids` is unique, so concurrent workers access
                 // disjoint slots in `contacts`.
                 let c = unsafe { contacts_sync.elem_mut(id as usize) };
                 let a = &bodies[c.body_a() as usize];
                 let b = &bodies[c.body_b() as usize];
-                let (side_a, local_xf_a, aabb_a) = resolve_contact_side(a, c.child_a);
-                let (side_b, local_xf_b, aabb_b) = resolve_contact_side(b, c.child_b);
-                let overlap = aabb_a.overlaps(aabb_b);
-                let notify = if use_wide_sat {
-                    c.sim.collide_with_local_transforms_wide_sat(
-                        side_a,
-                        &contact_body(a),
-                        local_xf_a,
-                        side_b,
-                        &contact_body(b),
-                        local_xf_b,
-                        overlap,
-                        settings,
-                    )
+                let notify = if c.child_a == NULL && c.child_b == NULL {
+                    if !a.shape.fat_aabb.overlaps(b.shape.fat_aabb) {
+                        c.sim.flags |= SIM_DISJOINT;
+                        c.sim.flags &= !SIM_TOUCHING;
+                        true
+                    } else {
+                        c.sim.collide_deferred_shapes(
+                            &contact_body(a),
+                            &contact_body(b),
+                            true,
+                            settings,
+                            use_wide_sat,
+                            || (contact_shape(a), None, contact_shape(b), None),
+                        )
+                    }
                 } else {
-                    c.sim.collide_with_local_transforms(
-                        side_a,
-                        &contact_body(a),
-                        local_xf_a,
-                        side_b,
-                        &contact_body(b),
-                        local_xf_b,
-                        overlap,
-                        settings,
-                    )
+                    let (side_a, local_xf_a, aabb_a) = if c.child_a == NULL {
+                        (contact_shape(a), None, a.shape.fat_aabb)
+                    } else {
+                        resolve_contact_side(a, c.child_a)
+                    };
+                    let (side_b, local_xf_b, aabb_b) = if c.child_b == NULL {
+                        (contact_shape(b), None, b.shape.fat_aabb)
+                    } else {
+                        resolve_contact_side(b, c.child_b)
+                    };
+                    let overlap = aabb_a.overlaps(aabb_b);
+                    if use_wide_sat {
+                        c.sim.collide_with_local_transforms_wide_sat(
+                            side_a,
+                            &contact_body(a),
+                            local_xf_a,
+                            side_b,
+                            &contact_body(b),
+                            local_xf_b,
+                            overlap,
+                            settings,
+                        )
+                    } else {
+                        c.sim.collide_with_local_transforms(
+                            side_a,
+                            &contact_body(a),
+                            local_xf_a,
+                            side_b,
+                            &contact_body(b),
+                            local_xf_b,
+                            overlap,
+                            settings,
+                        )
+                    }
                 };
                 if notify {
                     local.push(id);
@@ -5004,4 +6276,77 @@ fn parallel_collide(
         out.extend_from_slice(&batch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::ShapeDef;
+
+    #[test]
+    fn extreme_shapes_and_positions_are_rejected_at_create_body() {
+        let mut world = World::new(WorldDef::default());
+        let huge_sphere = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::ZERO,
+            ShapeDef::new(Shape::sphere(Vec3::ZERO, 1.0e19)),
+        );
+        assert_eq!(world.create_body(&huge_sphere), Err(BodyError::InvalidDefinition));
+
+        let max_sphere = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::ZERO,
+            ShapeDef::new(Shape::sphere(Vec3::ZERO, f32::MAX)),
+        );
+        assert_eq!(world.create_body(&max_sphere), Err(BodyError::InvalidDefinition));
+
+        let max_pos = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(f32::MAX, 0.0, 0.0),
+            ShapeDef::new(Shape::sphere(Vec3::ZERO, 1.0)),
+        );
+        assert_eq!(world.create_body(&max_pos), Err(BodyError::InvalidDefinition));
+    }
+
+    #[test]
+    fn subnormal_mass_override_is_ignored_without_infinite_inv_mass() {
+        let mut world = World::new(WorldDef::default());
+        let id = world
+            .create_body(&BodyDef::new(
+                BodyType::Dynamic,
+                Vec3::new(0.0, 1.0, 0.0),
+                ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.5)),
+            ))
+            .expect("valid sphere");
+        let before = world.mass(id);
+        world.set_mass_data(
+            id,
+            MassData {
+                mass: f32::from_bits(1),
+                center: Vec3::ZERO,
+                inertia: Mat3::ZERO,
+            },
+        );
+        assert_eq!(world.mass(id), before);
+        assert!(world.bodies[id.index()].inv_mass.is_finite());
+        for _ in 0..4 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.position(id).is_finite());
+    }
+
+    #[test]
+    fn proxy_bit_eq_treats_identical_nan_payloads_as_equal() {
+        let nan_box = Aabb {
+            lower: Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+            upper: Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+        };
+        let a = Proxy {
+            fat_aabb: nan_box,
+            awake: true,
+            dynamic: true,
+            query_only: false,
+        };
+        assert!(a.bit_eq(&a));
+    }
 }

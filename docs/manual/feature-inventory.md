@@ -90,8 +90,8 @@ These two checks follow `xtask/src/book.rs`: dead links, and markdown files miss
 - `user-guide/content-lint.md` — 2 links
 - `user-guide/default-look.md` — 2 links
 - `user-guide/deterministic-simulation.md` — 6 links
-- `user-guide/do27-host-checklist.md` — 2 links
-- `user-guide/do27-interface-contract.md` — 2 links
+- the partner integration notes — 2 links
+- the partner integration notes — 2 links
 - `user-guide/editor-guide/asset-creators.md` — 2 links
 - `user-guide/editor-guide/autosave-recovery.md` — 2 links
 - `user-guide/editor-guide/panel-timings.md` — 2 links
@@ -155,7 +155,7 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | Spec 12 — Assets: `regia_asset` (runtime) and `regia_asset_pipeline` (desktop tools) | spec | built | agents/instant-load.md; agents/startup-assets.md; agents/texture-compression.md | docs/specs/12-assets.md |
 | 120 — Netcode next generation: transport v2, lockstep and desync, resume, migration, quality and soak bars | spec | built | NONE | docs/specs/120-net-next-generation.md |
 | Spec 121 — World geometry core (`regia_world_geom`) | spec | built | NONE | docs/specs/121-world-geometry.md |
-| Spec 122 — Integer voxel core for deformable terrain (`regia_voxel_core`) | spec | built | user-guide/do27-interface-contract.md | docs/specs/122-voxel-core.md |
+| Spec 122 — Integer voxel core for deformable terrain (`regia_voxel_core`) | spec | built | the partner integration notes | docs/specs/122-voxel-core.md |
 | Spec 13 — Renderer (`regia_render`) | spec | built | agents/instant-load.md; introduction.md | docs/specs/13-renderer.md |
 | Spec 14 — Scene (`regia_scene`) and Gameplay Framework (`regia_framework`, `regia_macros`) | spec | built | agents/runtime-gameplay.md; user-guide/scenes.md | docs/specs/14-scene-and-framework.md |
 | Spec 15 — Physics (`regia_physics`, rapier3d) | spec | partial | user-guide/physics.md | docs/specs/15-physics.md |
@@ -168,7 +168,7 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | Spec 22: v0.4.0 feature set | spec | built | agents/ai-perception.md; agents/ai.md; agents/bt-v1-trace-oracle.md | docs/specs/22-tier2.md |
 | Spec 23 — Agent-native engine (`regia_agent`) | spec | built | agents/agent-benchmark.md; user-guide/agent-protocol.md | docs/specs/23-agent-native.md |
 | Spec 24 — Steam integration (`regia_steam`) | spec | partial | user-guide/steam-real-run.md; user-guide/steam.md | docs/specs/24-steam.md |
-| Spec 25 — External-simulation bridge, and the Direct Order 27 shell | spec | built | systems/sim-bridge.md; user-guide/do27-interface-contract.md; user-guide/hot-reload.md | docs/specs/25-sim-bridge-and-do27.md |
+| Spec 25 — External-simulation bridge, and the partner shell | spec | built | systems/sim-bridge.md; the partner integration notes; user-guide/hot-reload.md | docs/specs/25-sim-bridge.md |
 | Spec 26 — Terrain & tunnels, GPU VFX & decals, desktop high-end renderer | spec | built | systems/vfx.md; user-guide/terrain-vfx.md | docs/specs/26-terrain-vfx-highend.md |
 | Spec 27 — Renderer excellence: ground truth, numeric targets, reference plates as the visual gate | spec | built | agents/editor-lookdev.md; agents/gi-validation.md; agents/renderer-excellence.md | docs/specs/27-renderer-excellence.md |
 | Spec 28: Log contract between Regia Engine and its host games | spec | built | agents/telemetry-rate-model.md | docs/specs/28-log-contract.md |
@@ -271,12 +271,12 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | regia agent | cli | built | user-guide/steam-deck.md; user-guide/android-bringup.md; user-guide/agent-protocol.md | crates/regia_cli |
 | regia agent call | cli | built | COVERAGE.md; agents/2d.md; agents/asset-ops.md | crates/regia_cli |
 | regia package | cli | built | user-guide/android-bringup.md; user-guide/merge-gate.md; user-guide/localization.md | crates/regia_cli |
-| regia install-android | cli | built | user-guide/android.md; user-guide/do27-host-checklist.md; user-guide/android-bringup.md | crates/regia_cli |
+| regia install-android | cli | built | user-guide/android.md; the partner integration notes; user-guide/android-bringup.md | crates/regia_cli |
 | regia steam | cli | built | user-guide/steam-deck.md; user-guide/steam.md; user-guide/packaging.md | crates/regia_cli |
 | regia steam upload | cli | built | COVERAGE.md; agents/book-coverage.md; agents/steam.md | crates/regia_cli |
 | regia steam input-manifest | cli | built | COVERAGE.md; agents/book-coverage.md; agents/steam.md | crates/regia_cli |
 | regia steam layout | cli | built | COVERAGE.md; agents/book-coverage.md; agents/steam.md | crates/regia_cli |
-| regia net | cli | built | user-guide/networking.md; user-guide/do27-switch-v07.md; agents/net-desync.md | crates/regia_cli |
+| regia net | cli | built | user-guide/networking.md; the partner integration notes; agents/net-desync.md | crates/regia_cli |
 | regia net desync-replay | cli | built | COVERAGE.md; agents/det-state.md; agents/net-desync.md | crates/regia_cli |
 | regia net replay-audit | cli | built | COVERAGE.md; agents/det-state.md; agents/net-desync.md | crates/regia_cli |
 | regia mcp | cli | built | user-guide/agent-protocol.md; user-guide/rename-regia.md; start/first-agent-check.md | crates/regia_cli |
@@ -287,15 +287,15 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | regia cook cache stats | cli | built | COVERAGE.md; agents/2d.md; agents/abilities.md | crates/regia_cli |
 | regia upgrade-project | cli | built | user-guide/ui.md; user-guide/terrain-sources.md; user-guide/scenes.md | crates/regia_cli |
 | regia preview | cli | built | user-guide/materials.md; user-guide/terrain-vfx.md; agents/startup-assets.md | crates/regia_cli |
-| regia run | cli | built | user-guide/do27-host-checklist.md; user-guide/quick-start.md; user-guide/project-structure.md | crates/regia_cli |
-| regia server | cli | built | user-guide/networking.md; user-guide/do27-host-checklist.md; user-guide/game-modes.md | crates/regia_cli |
+| regia run | cli | built | the partner integration notes; user-guide/quick-start.md; user-guide/project-structure.md | crates/regia_cli |
+| regia server | cli | built | user-guide/networking.md; the partner integration notes; user-guide/game-modes.md | crates/regia_cli |
 | regia server results | cli | built | COVERAGE.md; agents/match-results.md; agents/net-dedicated-server.md | crates/regia_cli |
-| regia render | cli | built | user-guide/do27-host-checklist.md; user-guide/render-out.md; user-guide/sequencer.md | crates/regia_cli |
-| regia bake-gi | cli | built | user-guide/do27-host-checklist.md; user-guide/bake-panel.md; user-guide/editor.md | crates/regia_cli |
+| regia render | cli | built | the partner integration notes; user-guide/render-out.md; user-guide/sequencer.md | crates/regia_cli |
+| regia bake-gi | cli | built | the partner integration notes; user-guide/bake-panel.md; user-guide/editor.md | crates/regia_cli |
 | regia bench | cli | built | agents/feature-costs.md; agents/bench.md; agents/gpu-selection.md | crates/regia_cli |
 | regia clean | cli | built | user-guide/packaging.md; agents/editor-menus.md; reference/cli.md | crates/regia_cli |
-| regia doctor | cli | built | user-guide/do27-host-checklist.md; user-guide/doctor.md; user-guide/editor-launcher.md | crates/regia_cli |
-| regia prepare | cli | built | user-guide/do27-host-checklist.md; user-guide/packaging.md; agents/baked-gi-export.md | crates/regia_cli |
+| regia doctor | cli | built | the partner integration notes; user-guide/doctor.md; user-guide/editor-launcher.md | crates/regia_cli |
+| regia prepare | cli | built | the partner integration notes; user-guide/packaging.md; agents/baked-gi-export.md | crates/regia_cli |
 | regia new | cli | built | user-guide/quick-start.md; user-guide/project-structure.md; user-guide/third-person-template.md | crates/regia_cli |
 | regia bake-lightmaps | cli | built | user-guide/editor-guide/bake.md; agents/lightmap-cli-reject-no-write.md; agents/lightmaps.md | crates/regia_cli |
 | regia apk-size | cli | built | user-guide/android.md; user-guide/binary-size.md; reference/cli.md | crates/regia_cli |
@@ -307,7 +307,7 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | regia table from-json | cli | built | COVERAGE.md; agents/data-tables.md; agents/editor-data-panels.md | crates/regia_cli |
 | regia rules | cli | built | user-guide/game-modes.md; agents/match-rules.md; reference/cli.md | crates/regia_cli |
 | regia rules check | cli | built | COVERAGE.md; agents/match-rules.md; reference/cli.md | crates/regia_cli |
-| regia terrain | cli | built | user-guide/do27-switch-v07.md; user-guide/terrain-sources.md; agents/viscells.md | crates/regia_cli |
+| regia terrain | cli | built | the partner integration notes; user-guide/terrain-sources.md; agents/viscells.md | crates/regia_cli |
 | regia terrain passages | cli | built | COVERAGE.md; agents/covered-overview.md; agents/terrain-mesh-layers-formats.md | crates/regia_cli |
 | regia terrain passages import | cli | built | COVERAGE.md; agents/covered-overview.md; agents/terrain-mesh-layers-formats.md | crates/regia_cli |
 | regia terrain passages export | cli | built | COVERAGE.md; agents/covered-overview.md; agents/terrain-mesh-layers-formats.md | crates/regia_cli |
@@ -401,7 +401,7 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | regia trace export | cli | built | COVERAGE.md; agents/gpu-breadcrumbs-and-trace.md; reference/cli.md | crates/regia_cli |
 | regia test | cli | built | user-guide/editor-guide/tests.md; agents/book-coverage.md; agents/functional-tests.md | crates/regia_cli |
 | regia test session | cli | built | COVERAGE.md; agents/book-coverage.md; agents/functional-tests.md | crates/regia_cli |
-| regia engine | cli | built | user-guide/do27-switch-v07.md; user-guide/project-structure.md; user-guide/security.md | crates/regia_cli |
+| regia engine | cli | built | the partner integration notes; user-guide/project-structure.md; user-guide/security.md | crates/regia_cli |
 | regia engine info | cli | built | COVERAGE.md; agents/distribution-upgrade.md; agents/onboarding.md | crates/regia_cli |
 | regia engine package | cli | built | COVERAGE.md; agents/distribution-upgrade.md; agents/onboarding.md | crates/regia_cli |
 | regia engine verify | cli | built | COVERAGE.md; agents/distribution-upgrade.md; agents/onboarding.md | crates/regia_cli |
@@ -412,7 +412,7 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | regia engine chunk verify | cli | built | COVERAGE.md; agents/distribution-upgrade.md; agents/onboarding.md | crates/regia_cli |
 | regia editor | cli | built | user-guide/agent-protocol.md; user-guide/editor-launcher.md; agents/onboarding.md | crates/regia_cli |
 | regia editor install-launcher | cli | built | COVERAGE.md; agents/doctor.md; agents/editor-launcher.md | crates/regia_cli |
-| regia gen | cli | built | user-guide/do27-switch-v07.md; agents/generators.md; reference/cli.md | crates/regia_cli |
+| regia gen | cli | built | the partner integration notes; agents/generators.md; reference/cli.md | crates/regia_cli |
 | regia gen list | cli | built | COVERAGE.md; agents/generators.md; reference/cli.md | crates/regia_cli |
 | regia gen run | cli | built | COVERAGE.md; agents/generators.md; reference/cli.md | crates/regia_cli |
 | regia gen verify | cli | built | COVERAGE.md; agents/generators.md; reference/cli.md | crates/regia_cli |
@@ -431,15 +431,15 @@ Known duplication in the book source, from reading SUMMARY.md and COVERAGE.md:
 | regia hooks install | cli | built | COVERAGE.md; agents/project-health.md; reference/cli.md | crates/regia_cli |
 | regia hooks uninstall | cli | built | COVERAGE.md; agents/project-health.md; reference/cli.md | crates/regia_cli |
 | regia hooks status | cli | built | COVERAGE.md; agents/project-health.md; reference/cli.md | crates/regia_cli |
-| regia play-gate | cli | built | user-guide/do27-switch-v07.md; agents/play-gate.md; reference/cli.md | crates/regia_cli |
+| regia play-gate | cli | built | the partner integration notes; agents/play-gate.md; reference/cli.md | crates/regia_cli |
 | regia play-gate replay | cli | built | COVERAGE.md; agents/play-gate.md; reference/cli.md | crates/regia_cli |
 | regia play-gate check | cli | built | COVERAGE.md; agents/play-gate.md; reference/cli.md | crates/regia_cli |
 | regia play-gate run | cli | built | COVERAGE.md; agents/play-gate.md; reference/cli.md | crates/regia_cli |
-| regia logs | cli | built | user-guide/do27-switch-v07.md; agents/logs-triage.md; agents/perf-gate.md | crates/regia_cli |
+| regia logs | cli | built | the partner integration notes; agents/logs-triage.md; agents/perf-gate.md | crates/regia_cli |
 | regia logs triage | cli | built | COVERAGE.md; agents/logs-triage.md; agents/perf-gate.md | crates/regia_cli |
 | regia logs perf-gate | cli | built | COVERAGE.md; agents/logs-triage.md; agents/perf-gate.md | crates/regia_cli |
 | regia contact-sheet | cli | built | agents/content-smalls.md; reference/cli.md; COVERAGE.md | crates/regia_cli |
-| regia release | cli | built | user-guide/do27-switch-v07.md; agents/release-sign.md; agents/release-verify-diff.md | crates/regia_cli |
+| regia release | cli | built | the partner integration notes; agents/release-sign.md; agents/release-verify-diff.md | crates/regia_cli |
 | regia release verify | cli | built | COVERAGE.md; agents/release-sign.md; agents/release-verify-diff.md | crates/regia_cli |
 | regia release diff | cli | built | COVERAGE.md; agents/release-sign.md; agents/release-verify-diff.md | crates/regia_cli |
 | regia release upload-plan | cli | built | COVERAGE.md; agents/release-sign.md; agents/release-verify-diff.md | crates/regia_cli |

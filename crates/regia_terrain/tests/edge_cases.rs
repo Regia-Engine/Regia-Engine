@@ -9,7 +9,7 @@ use regia_terrain::noise::{fbm2, hash2, hash3, value_noise2, value_noise3};
 use regia_terrain::sampler::TerrainMapError;
 use regia_terrain::sim::{
     AgreementFlag, CLIFF_DELTA_M, DRIVEABLE_DELTA_M, DRIVEABLE_SLOPE_RAD, SimGround, agreement_flag,
-    do27_gpu_budgets, visual_sim_delta,
+    partner_gpu_budgets, visual_sim_delta,
 };
 use regia_terrain::slope_mips::{f16_bits, f16_value, level_size, sample_slope};
 use regia_terrain::{
@@ -532,7 +532,7 @@ fn agreement_flag_thresholds_are_exact() {
 
 #[test]
 fn gpu_budgets_are_sane_and_ordered() {
-    let budgets = do27_gpu_budgets();
+    let budgets = partner_gpu_budgets();
     assert_eq!(budgets.len(), 3);
     for b in budgets {
         assert!(!b.gpu.is_empty());

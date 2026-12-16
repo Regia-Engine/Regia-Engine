@@ -224,7 +224,7 @@ impl DragReadout {
                 });
                 (ReadoutKind::Factor, f64::from(factor), "", 3)
             }
-            GizmoMode::Select => return None,
+            GizmoMode::Select | GizmoMode::Combined => return None,
         };
         value.is_finite().then_some(Self {
             kind,
@@ -298,7 +298,7 @@ pub fn snap_motion(mode: GizmoMode, settings: &super::GizmoState, motion: Vec3) 
         GizmoMode::Translate => settings.snap_distance,
         GizmoMode::Rotate => settings.snap_angle_deg.to_radians(),
         GizmoMode::Scale => settings.snap_scale,
-        GizmoMode::Select => 0.0,
+        GizmoMode::Select | GizmoMode::Combined => 0.0,
     };
     if step.is_finite() && step > 0.0 {
         ((motion / step).round() * step, true)

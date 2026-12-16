@@ -1,6 +1,6 @@
 // Bore Twelve stand-in scatter (`.scatter.ron` format v2, docs/formats/terrain.md § 2).
 // Sizes are metres (meshes are ~1 m across at scale 1).
-// Mesh paths name the DO27 ice-rock set; lookdev binds procedural stand-ins to them.
+// Mesh paths name the partner game ice-rock set; lookdev binds procedural stand-ins to them.
 ScatterSet(
     version: 2,
     seed: 1212,

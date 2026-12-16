@@ -23,6 +23,9 @@ pub mod validate;
 pub mod voice;
 // The cooked `.convc` (spec 56 § 4.3, ADR-1882).
 pub mod cooked;
+// Conversations over regia_net (ADR-3243): server-run, client-presented, opt-in.
+#[cfg(feature = "net")]
+pub mod net;
 
 #[cfg(test)]
 use std::cell::Cell;

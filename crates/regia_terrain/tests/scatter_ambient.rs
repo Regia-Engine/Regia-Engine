@@ -48,7 +48,7 @@ impl Rig {
             TerrainSharedDraw::new(&device, map, &layers(), CdlodConfig::default(), 4).expect("terrain");
         let mut renderer = FrameRenderer::new();
         renderer.set_shared_draw(Some(Box::new(draw) as Box<dyn SharedPassDraw + Send + Sync>));
-        // As a DO27 level does: the planet's sun strength matches the scene's sun.
+        // As a partner level does: the planet's sun strength matches the scene's sun.
         let mut planet = AtmosphereParameters::from_preset(AtmospherePreset::Airless);
         planet.sun_illuminance = SUN_LUX;
         renderer.set_outdoor(OutdoorParams {

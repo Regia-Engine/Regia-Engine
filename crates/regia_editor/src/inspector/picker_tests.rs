@@ -640,3 +640,80 @@ fn the_engine_curve_and_gradient_types_are_key_lists_the_drawer_reads() {
     assert_eq!(stops.len(), 2);
     assert_eq!(stops[0].color, [1.0, 0.0, 0.0, 1.0]);
 }
+
+/// OUT-11 (ADR-13232): a reference copied from the Outliner (guid or path) pastes into an entity
+/// field, from the keyboard through **Paste reference** and through
+/// `editor.entity_reference_paste`, each as one undo step.
+#[test]
+fn a_copied_reference_pastes_into_an_entity_field() {
+    let mut app = app();
+    let world = app.world_mut();
+    let entity = world.spawn((Name::new("Lamp"), Falloff::default())).id();
+    let target = world
+        .spawn((
+            Name::new("Target"),
+            Transform::default(),
+            regia_scene::prelude::EntityGuid::new_random(),
+        ))
+        .id();
+    let spare = world.spawn((Name::new("Spare"), Transform::default())).id();
+    select(world, entity);
+    let ctx = egui::Context::default();
+    open_header(&ctx, world, "Falloff");
+
+    // The button: copy Target's guid, then Paste reference from the keyboard.
+    let copied = call(
+        &mut app,
+        "editor.entity_reference_copy",
+        json!({ "entity": target.to_bits(), "form": "guid" }),
+    )
+    .expect("copy");
+    let guid = app
+        .world()
+        .get::<regia_scene::prelude::EntityGuid>(target)
+        .map(|g| g.0.to_string());
+    assert_eq!(copied["reference"].as_str().map(str::to_owned), guid);
+    let world = app.world_mut();
+    let before = undo_depth(world);
+    tab_and_enter(
+        &ctx,
+        world,
+        "Paste the copied entity reference into Falloff.target",
+    );
+    assert_eq!(world.get::<Falloff>(entity).map(|f| f.target), Some(target));
+    assert_eq!(undo_depth(world), before + 1, "one undo step");
+
+    // The method: a path reference given inline, then the copied one (no change, no step).
+    let field = |reference: Option<&str>| {
+        let mut params = json!({ "entity": entity.to_bits(), "component": "Falloff", "field": "target" });
+        if let Some(reference) = reference {
+            params["reference"] = json!(reference);
+        }
+        params
+    };
+    let before = undo_depth(app.world());
+    let v = call(&mut app, "editor.entity_reference_paste", field(Some("/Spare"))).expect("paste");
+    assert_eq!(v["after"], spare.to_bits());
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["undoable"], before + 1);
+    assert_eq!(app.world().get::<Falloff>(entity).map(|f| f.target), Some(spare));
+    let v = call(&mut app, "editor.entity_reference_paste", field(None)).expect("copied");
+    assert_eq!(v["after"], target.to_bits());
+    assert_eq!(v["undoable"], before + 2);
+    let v = call(&mut app, "editor.entity_reference_paste", field(None)).expect("same");
+    assert_eq!(v["changed"], false);
+    assert_eq!(v["undoable"], before + 2);
+
+    // Refusals.
+    let refused = |app: &mut regia_app::App, params: Value| {
+        reason(&call(app, "editor.entity_reference_paste", params).expect_err("refused"))
+    };
+    assert_eq!(refused(&mut app, field(Some("/Nowhere"))), "reference_not_found");
+    assert_eq!(
+        refused(&mut app, field(Some("not-a-guid"))),
+        "reference_malformed"
+    );
+    let mut wrong = field(Some("/Spare"));
+    wrong["field"] = json!("ramp");
+    assert_eq!(refused(&mut app, wrong), "reference_field_not_entity");
+}

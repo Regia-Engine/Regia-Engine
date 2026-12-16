@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT-0
-//! Warm coverage (ADR-195; DO27 INTEGRATE_005 § 3): after the game
-//! frame warm, a DO27-like session creates no pipeline outside the warm queue.
+//! Warm coverage (ADR-195; a partner game INTEGRATE_005 § 3): after the game
+//! frame warm, a partner-like session creates no pipeline outside the warm queue.
 //!
-//! The DO27 smoke logged pipelines "created outside the warm queue" for minutes after START:
+//! The partner game smoke logged pipelines "created outside the warm queue" for minutes after START:
 //! terrain sets (a terrain built by the host, its hole cut), material graphs met after the
 //! warm, the forward sets of double-sided meshes, the translucent shadow and the effects
 //! context. This test plays the same session on synthetic content, in the runtime's order:
@@ -23,7 +23,7 @@
 //!
 //! Probe capture and glass (ADR-210): a real session can log pipelines "outside" at the start
 //! of play from what the shell does beyond the steps above: a reflection-probe capture
-//! (`do27.apply_lighting`, six faces in the readback target
+//! (`partner.apply_lighting`, six faces in the readback target
 //! with no post stack, the terrain's hole-cut set included) and a glass canopy (a transmissive
 //! mesh with a glass instance) that spawned after the warm and compiled the glass sets on the
 //! frame path. The session captures a probe at level load (the shell's order: before the game-frame
@@ -103,22 +103,32 @@ fn device() -> RenderDevice {
     }
 }
 
-/// Lets the GPU finish before a test's device goes (ADR-287; ADR-269 left this open). Declared
-/// right after the device, so it drops after the renderers, the warm queue and everything else
-/// that holds the device, and just before the device itself: the warm workers a shutdown left
-/// in a compile are joined, then `poll(Wait)` drains the queue, so the last device clone is
-/// never dropped with work in flight or a worker still in the driver. Changes no assertion.
+/// Lets the GPU and background compile workers finish before a test's device goes (ADR-287,
+/// ADR-8768 (2)). Declared right after the device, so it drops after the renderers, the warm
+/// queue and everything else that holds the device, and just before the device itself: leftover
+/// warm workers and registered GPU workers (`regia-matgraph-*`, etc.) are waited on, then
+/// `poll(Wait)` drains the queue, so the last device clone is never dropped with work in flight
+/// or a worker still in the driver. Changes no assertion.
 struct SettleBeforeDeviceDrop(RenderDevice);
 
 impl Drop for SettleBeforeDeviceDrop {
     fn drop(&mut self) {
-        let left = regia_render::pipeline_warm::join_leftover_workers(Duration::from_secs(30));
+        let budget = Duration::from_secs(30);
+        let left = regia_render::pipeline_warm::join_leftover_workers(budget);
         if left > 0 {
             eprintln!("warm coverage: {left} warm worker(s) still compiling when the test ended");
         }
+        let gpu_left = regia_platform::gpu_workers().wait(budget);
+        if !gpu_left.is_empty() {
+            eprintln!(
+                "warm coverage: {} GPU worker(s) still active when the test ended: {:?}",
+                gpu_left.len(),
+                gpu_left.iter().map(ToString::to_string).collect::<Vec<_>>()
+            );
+        }
         if let Err(err) = self.0.device.poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(Duration::from_secs(30)),
+            timeout: Some(budget),
         }) {
             eprintln!("warm coverage: the GPU did not go idle before the device drop: {err}");
         }
@@ -224,7 +234,7 @@ fn canopy() -> GlassInstance {
     }
 }
 
-/// DO27's `apply_lighting`: a reflection probe captured from the map's view on the calling
+/// A partner game's `apply_lighting`: a reflection probe captured from the map's view on the calling
 /// thread (six faces, `capture_reflection_probe`) and installed.
 fn capture_probe(device: &RenderDevice, renderer: &mut FrameRenderer, frame: &ExtractedFrame, id: u64) {
     let (view_index, _) = frame.window_views()[0];
@@ -290,7 +300,7 @@ fn game_frame_warm(
 
 #[test]
 #[allow(clippy::too_many_lines)] // one session, in order
-fn a_do27_like_session_creates_no_pipeline_outside_the_warm_after_the_first_game_frame() {
+fn a_partner_like_session_creates_no_pipeline_outside_the_warm_after_the_first_game_frame() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let device = device();
     let _settle = SettleBeforeDeviceDrop(device.clone());
@@ -350,7 +360,7 @@ fn a_do27_like_session_creates_no_pipeline_outside_the_warm_after_the_first_game
     assert!(warmed.error.is_none(), "{:?}", warmed.error);
     let mut renderer = warmed.renderer.expect("renderer back");
 
-    // 4. The first game frame (measured: DO27's first frame compiled the glass sets), then play.
+    // 4. The first game frame (measured: a partner game's first frame compiled the glass sets), then play.
     let outside_at_first = queue.progress().pipelines_outside;
     let created_at_first = pipelines_created();
     // This thread is the frame thread: its own creates (`frame_path_counters` is per thread).
@@ -434,7 +444,7 @@ fn a_do27_like_session_creates_no_pipeline_outside_the_warm_after_the_first_game
             65 => renderer.set_canopy_glass(None),
             // The shell applies its 4K lever, 0.67 + TSR (host checklist "FSR 3, TSR, SGSR and 4K
             // render scale"), after the first-launch preset re-seeded the profile native + TAAU
-            // (DO27's rehearsal B, a fresh HOME: `tsr/mod.rs` and the depth match 5–15 s into
+            // (a partner game's rehearsal B, a fresh HOME: `tsr/mod.rs` and the depth match 5–15 s into
             // play). The window path hands the profile's upscaler over every frame.
             70 => {
                 frame.temporal_upscaler = TemporalUpscaler::Tsr;
@@ -445,7 +455,7 @@ fn a_do27_like_session_creates_no_pipeline_outside_the_warm_after_the_first_game
             75 => prewarm_on_a_stand_in(&device, &graph_next),
             // The window goes fullscreen: a new output size.
             80 => size = FULL,
-            // The next map, with no warm of its own (DO27's shell warms once per session): its
+            // The next map, with no warm of its own (a partner game's shell warms once per session): its
             // terrain, built on the host thread, and its sky with clouds and froxel fog.
             90 => {
                 let next = terrain(&device, 129, 256.0);
@@ -572,7 +582,7 @@ fn a_probe_capture_after_the_game_frame_warm_compiles_nothing() {
     );
 }
 
-/// A TSR session over two maps, each with its own game-frame warm (the order DO27's shell
+/// A TSR session over two maps, each with its own game-frame warm (the order a partner game's shell
 /// moves to, WARM_PER_MAP): the profile draws with TSR at 0.67 from the start, the first map
 /// plays, then the next map loads. While its warm has the runtime renderer, the next map's
 /// graph materials resolve on the stand-in (`prewarm_graph_pipelines`), and the next map has
@@ -661,5 +671,43 @@ fn a_tsr_session_over_two_maps_creates_no_pipeline_outside_the_warm() {
     assert_eq!(
         thread, 0,
         "pipelines created on the host thread in a TSR session over two maps"
+    );
+}
+
+/// ADR-8768 (2): `SettleBeforeDeviceDrop` must wait for registered GPU workers (including
+/// `regia-matgraph-*` material-graph compile workers) before returning so the test process
+/// never drops the device or exits while a worker is still active.
+#[test]
+fn settle_guard_waits_for_material_graph_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let device = device();
+    let settle = SettleBeforeDeviceDrop(device.clone());
+
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+    let finished = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&finished);
+
+    let handle = regia_platform::GpuWorkerBuilder::new("regia-matgraph-test")
+        .abandoned_at_exit()
+        .spawn(move |gpu| {
+            let _call = gpu.driver_call();
+            let _ = started_tx.send(());
+            let _ = cancel_rx.recv_timeout(Duration::from_millis(150));
+            done_flag.store(true, Ordering::SeqCst);
+        })
+        .expect("spawn test material-graph worker");
+
+    started_rx.recv().expect("worker started");
+    drop(settle);
+    let settled_before_return = finished.load(Ordering::SeqCst);
+    drop(cancel_tx);
+    let _ = handle.join();
+    assert!(
+        settled_before_return,
+        "SettleBeforeDeviceDrop returned while a regia-matgraph worker was still active"
     );
 }

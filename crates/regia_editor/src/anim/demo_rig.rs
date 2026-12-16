@@ -150,11 +150,13 @@ fn gait(name: &str, duration: f32, stride: f32, speed: f32) -> AnimationClip {
             time: duration * 0.25,
             name: "Footstep_L".into(),
             payload: None,
+            duration: None,
         },
         Notify {
             time: duration * 0.75,
             name: "Footstep_R".into(),
             payload: None,
+            duration: None,
         },
     ];
     clip
@@ -195,6 +197,7 @@ fn jump() -> AnimationClip {
         time: 0.7,
         name: "Land".into(),
         payload: None,
+        duration: None,
     }];
     clip
 }

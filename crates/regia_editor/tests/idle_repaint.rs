@@ -20,13 +20,12 @@ impl ViewportHarness {
             realtime,
             ..Default::default()
         });
-        world.insert_resource(ViewportLayout {
-            show: ShowFlags {
-                stats,
-                ..Default::default()
-            },
+        let mut layout = ViewportLayout::default();
+        layout.display_mut(0).show = ShowFlags {
+            stats,
             ..Default::default()
-        });
+        };
+        world.insert_resource(layout);
         Self {
             ctx: egui::Context::default(),
             world,

@@ -164,6 +164,9 @@ fn a_proved_source_is_still_held_to_its_handshake_budget() {
             handshakes_per_ip_per_s: 4,
             password: Some("right".into()),
             crypto: CryptoMode::Off,
+            // The wrong-password backoff would stop this address after five failures, ahead of
+            // the budget; it is off so the budget alone is measured.
+            password_backoff: regia_net::PasswordBackoff::off(),
             ..ServerConfig::default()
         },
         [11; 32],

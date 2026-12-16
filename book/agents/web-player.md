@@ -53,7 +53,7 @@ viewer.setView({ tilt: [10, -5], zoom: 1.5, animate: true });
 | `open(url)` | Fetches and checks the package folder, opens the configurator, uploads every mesh, draws. Resolves after the first frame. A later `open` replaces the earlier one | `package_fetch_failed`, `package_hash_mismatch`, `package_version_unsupported`, `package_invalid`, `product_not_orderable`, `open_superseded` |
 | `options()` | `[{group, kind, current, visual, required, applies, values: [{value, label, available, reason?, conflicts?, material_id?}]}]`. `available` says whether `setPick` would pass right now | `no_product` |
 | `setPick(group, value, opts?)` | Applies the pick only if the result is sold; a refusal changes nothing. `{adjust: true}` keeps the pick and changes the fewest other groups. Returns `{ok, build, adjusted}` | `pick_not_sold`, `pick_unknown_group`, `pick_unknown_value`, `bad_argument`, `no_product` |
-| `build()` | The current `jewelry.build/1` | `no_product` |
+| `build()` | The current `jewelry.build/2` | `no_product` |
 | `setView({tilt, spin, pan, zoom, animate})` | Sets the view target; absent fields stay. Limits clamp and never fail. Returns `{view, clamped}` | `bad_argument`, `no_product` |
 | `view()` | `{tilt, spin, pan, zoom}` as shown now | `no_product` |
 | `resetView()` | Animates to the default view (also a double tap) | `no_product` |

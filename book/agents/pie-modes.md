@@ -45,6 +45,13 @@ local players and still join.
 In the editor window, the toolbar has **▶ Simulate** next to **▶ Play**, and **⧉ Play in window** where the
 host has a window system.
 
+**First frame.** While no session runs, the editor warms a play renderer on a GPU worker thread: it draws the
+edit world once through a stand-in game camera (whole pane and split screen) and once through the editor
+camera with the viewport's editor look. The next Play or Simulate adopts it, so its first frame builds no render
+pipeline on the UI thread, whichever camera it looks through; a session that starts before the warm ends uses a
+fresh renderer. The same warm builds the decal receiver's pipelines, which the device shares, so Create ▸ Decal
+builds none on the UI thread either (ADR-13129).
+
 ## The play window
 
 `editor.play { window: true }` (or the toolbar's **⧉ Play in window**) plays in a second OS window titled
@@ -71,6 +78,9 @@ editor camera (Simulate), with no editor overlays. It has its own GPU surface on
   shows a note naming the window and its resolution (ADR-7283). Play renders once per editor frame, in the
   window. The Outliner and Inspector still show the play world. With two or more split-screen `players`, the
   window composites one pane per player (see [Split-screen players](#split-screen-players)).
+- **Window identity.** On Linux the window's Wayland app id and both parts of its X11 `WM_CLASS` are
+  `regia.editor-play`, in the editor's `regia.` family, so one window rule can place both windows or this
+  one alone (ADR-13129).
 - **Hidden editor window.** A compositor stops the redraws of an editor window that the play window
   covers. When the editor window's own redraws ran no frame for 100 ms, every redraw of the play window runs
   the editor frame, so play keeps stepping at the play window's rate (not once per 100 ms); the editor
@@ -406,6 +416,13 @@ Selecting a simulated device through `editor.play` or `editor.play_controls` dra
 corners over the composed play-window picture. The bezel uses the editor theme's strong token; the cutout and
 safe-area outline remain visible. It does not change the game render target, resolution, or input coordinates.
 Selecting no device removes the bezel. The existing device picker and keyboard controls use the same state.
+
+## Warm failures
+
+The receiver and camera warm form one operation. If the receiver warm fails, the camera warm does not
+start, no ready renderer is published, and `play_renderer.last_error` contains the reason; the next
+session uses the fresh-renderer fallback. A failed receiver pipeline remains in the device cache, so
+starting a fresh play session does not clear that failure (ADR-13279).
 
 ## Play button mode
 

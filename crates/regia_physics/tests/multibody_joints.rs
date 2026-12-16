@@ -134,7 +134,7 @@ fn the_same_body_without_the_joint_falls() {
 
 /// On phys_v2 the multibody joint is no longer reported unsupported, and stepping a world that
 /// has one does not count a `multibody-joints` gap.
-#[cfg(feature = "phys_v2")]
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 #[test]
 fn phys_v2_reports_multibody_joints_as_supported() {
     let mut app = physics_app();

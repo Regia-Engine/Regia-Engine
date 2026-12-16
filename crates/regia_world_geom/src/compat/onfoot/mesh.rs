@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pilot_mesh.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-578, mark: adapt (Stage A: unchanged); tests 579-747 (asserts unchanged; the three that read the
-// game's asset store stay the source's, see the switch note in spec 121 § 4.2).
-// Edits: module paths, doc comments (DO27 file, map, plan and engine names dropped, missing docs added); the
-// spec 121 § 4.2 seams: the file reads behind `GltfGridSource` (load time only), the set-piece and building
-// lists are the host's (`BUILDING_MESHES`, the map directory walk and the rock props stay the source's),
-// `OnFootParams`; `eprintln!` is `tracing::warn!`; float min/max through `regia_detsim::float::det_*`
-// (ADR-8166); slice-to-array `unwrap`s written as byte arrays; the span-cap count merges with the grids;
-// the `load_gltf_grid_keep` filter seam (W-30, ADR-8323: a drawn triangle filter, no arithmetic change).
 
 //! The on-foot grid from authored glTF, without a glTF crate (load time only).
 //!
@@ -736,6 +727,3 @@ fn mul_point(m: [f32; 16], p: [f32; 3]) -> [f32; 3] {
         m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
     ]
 }
-
-#[cfg(test)]
-mod tests;

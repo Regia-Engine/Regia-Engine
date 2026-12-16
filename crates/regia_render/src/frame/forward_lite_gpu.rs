@@ -28,7 +28,7 @@ pub(super) struct LiteVariant {
     pub(super) extra_dir_shadow: bool,
 }
 
-/// One key's lite colour pipelines.
+/// One key's lite color pipelines.
 pub(super) struct LiteColor {
     /// Opaque draws: no `discard`, so a tile GPU keeps its hidden-surface removal.
     pub(super) opaque: wgpu::RenderPipeline,
@@ -43,6 +43,18 @@ pub(super) struct LiteCache {
     modules: HashMap<(ForwardLite, bool, bool, LiteVariant), wgpu::ShaderModule>,
     /// `(key, tier, variant)`.
     colors: HashMap<(PipelineKey, ForwardLite, LiteVariant), Arc<LiteColor>>,
+}
+
+impl LiteCache {
+    /// Moves the lite color pipelines `warmed` has and this cache lacks (keyed adoption,
+    /// `FrameRenderer::adopt_warm_pipelines`). Returns whether any moved.
+    pub(super) fn adopt_colors(&mut self, warmed: &mut LiteCache) -> bool {
+        let before = self.colors.len();
+        for (key, color) in warmed.colors.drain() {
+            self.colors.entry(key).or_insert(color);
+        }
+        self.colors.len() > before
+    }
 }
 
 fn lite_module(
@@ -151,7 +163,7 @@ fn lite_color(
     Ok(color)
 }
 
-/// The frame's lite colour pipelines, `[key, key_ds]`, or `None` at [`ForwardLite::Off`].
+/// The frame's lite color pipelines, `[key, key_ds]`, or `None` at [`ForwardLite::Off`].
 /// `variant` picks the optional parts ([`LiteVariant`]).
 pub(super) fn frame_lite_colors(
     pipes: &mut Pipes,

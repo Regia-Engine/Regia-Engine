@@ -16,7 +16,7 @@ use crate::units::mm_to_m;
 
 /// A triangle reference: the layer and the triangle's index in that layer's canonical (source)
 /// order. Total order = candidate order. The cooked tile is not part of it, so no answer depends on
-/// the tiling (DO27 sign-off E3).
+/// the tiling (partner sign-off E3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TriRef {
     /// The layer.

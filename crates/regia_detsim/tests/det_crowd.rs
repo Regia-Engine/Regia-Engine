@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// The last test, `stress_210_entity_equivalent_determinism`: portions copied from Direct Order 27
-// (ir-sim/src/harness.rs, commit d6ed37677), ADR-8012. Mark: adapt (lines 385-400; ADR-8048). The
-// source runs its whole game sim from a seed for 100 ticks twice and compares snapshots; the game sim
-// is not in Regia, so the port runs the same shape of check (seed 0xBA77_1E20_1EEE, 210 entities in
-// 14 groups, 100 ticks, two independent runs, snapshot equality) on what this crate owns: ids from
-// `DetIdAllocator` with despawns and FIFO reuse, and contacts from `DetBroadphase`, plus a third run
-// through the all-pairs loop that must match too. Everything else in this file is Regia's.
 
 //! Lockstep crowd scenarios: the grid broadphase against the all-pairs loop, bit for bit, plus the
 //! height-band rule and the id allocator under load.

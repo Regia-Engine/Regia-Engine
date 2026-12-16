@@ -332,11 +332,11 @@ audit without a cargo run, so "present" means code exists, not that tests were r
 
 ## 4. Open questions for the owner (product choices only)
 
-1. Is the visual `.ui.ron` designer (U03, about three large items) wanted before DO27/Red-Rouge need it, or do hand
+1. Is the visual `.ui.ron` designer (U03, about three large items) wanted before a partner game/Red-Rouge need it, or do hand
    authoring plus Item 1's agent loop suffice for the next release?
 2. Accessibility: is a screen-reader-grade accessibility tree (L03, adds a dependency) a ship requirement for the
    Steam release, or a post-launch goal? Colour-blind and text-scale are cheap and proposed regardless.
-3. World-space UI (Y13): needed for DO27 markers or Red-Rouge diegetic screens soon? It touches the renderer.
+3. World-space UI (Y13): needed for a partner game markers or Red-Rouge diegetic screens soon? It touches the renderer.
 4. Should the runtime UI and editor ever share one widget stack (U06, editor built with the runtime toolkit), or does
    ADR-002 (two stacks) stand? This roadmap assumes it stands.
 5. Menus and shortcuts (Items 5, 7): game-facing too, or editor and tools only? Changes priority of W03 and I02.

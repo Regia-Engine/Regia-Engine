@@ -31,12 +31,14 @@ mod descriptor;
 mod device;
 mod drm;
 mod instance;
+mod regia_present_wait;
 mod regia_read_only_depth_store;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
+pub use regia_present_wait::{present_wait_wanted, set_present_wait_wanted, PresentWaitPoll};
 
 use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
 use core::{borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32};
@@ -275,6 +277,48 @@ impl Surface {
             .downcast_mut::<swapchain::NativeSwapchain>()
             .expect("Surface should have a native Vulkan swapchain")
             .set_next_present_time(present_timing);
+    }
+
+    /// Regia patch (ADR-14604): tags the next [presentation](crate::Queue::present()) of this
+    /// surface with `id` through `VK_KHR_present_id`, for a later
+    /// [`regia_wait_for_present`](Self::regia_wait_for_present). Ids must increase from one tagged
+    /// present to the next on the same swapchain. `false`, and nothing tagged, when the surface is
+    /// not configured with a native Vulkan swapchain, its device did not enable present id and
+    /// present wait ([`set_present_wait_wanted`]), or `id` is 0.
+    pub fn regia_set_next_present_id(&self, id: u64) -> bool {
+        let mut swapchain = self.swapchain.write();
+        swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+            .is_some_and(|sc| sc.regia_set_next_present_id(id))
+    }
+
+    /// Regia patch (ADR-14604): whether this surface's swapchain can tag presents and wait for
+    /// them (a native Vulkan swapchain on a device with present id and present wait enabled).
+    pub fn regia_present_wait_enabled(&self) -> bool {
+        let swapchain = self.swapchain.read();
+        swapchain
+            .as_ref()
+            .and_then(|sc| sc.as_any().downcast_ref::<swapchain::NativeSwapchain>())
+            .is_some_and(|sc| sc.regia_present_wait_enabled())
+    }
+
+    /// Regia patch (ADR-14604): `vkWaitForPresentKHR` for present `id` with `timeout_ns` (0 polls),
+    /// under the swapchain lock that acquire and present also take, so the call is externally
+    /// synchronized with them as the specification requires. A long timeout blocks this
+    /// surface's acquire and present for as long. `None` when present wait is not enabled for
+    /// this surface ([`regia_present_wait_enabled`](Self::regia_present_wait_enabled)).
+    pub fn regia_wait_for_present(
+        &self,
+        id: u64,
+        timeout_ns: u64,
+    ) -> Option<Result<PresentWaitPoll, vk::Result>> {
+        let swapchain = self.swapchain.write();
+        swapchain
+            .as_ref()?
+            .as_any()
+            .downcast_ref::<swapchain::NativeSwapchain>()?
+            .regia_wait_for_present(id, timeout_ns)
     }
 }
 

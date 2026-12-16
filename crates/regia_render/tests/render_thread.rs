@@ -256,8 +256,9 @@ fn frames_on_the_render_thread_are_byte_identical_to_inline_frames() {
     );
 }
 
-/// Without a barrier the host runs ahead of the frames (the point of the thread), and the last
-/// frame still comes out the same: nothing was dropped, reordered or overwritten.
+/// Without a barrier the host does not wait for a frame to finish: under the default rendezvous
+/// it stays at most one frame ahead of the render thread. The last frame still comes out the
+/// same: nothing was dropped, reordered or overwritten.
 #[test]
 fn a_host_running_ahead_gets_the_same_last_frame() {
     let Some(device) = device() else { return };
@@ -434,6 +435,48 @@ fn the_queue_depth_decides_how_far_the_host_runs_ahead() {
         .expect("the thread started");
         assert!(first_done.load(Ordering::SeqCst));
     }
+}
+
+/// The default hand-over is a rendezvous: with a blocked first call, a second `post` under the
+/// default settings returns only after the first call finished. One queued frame by default added
+/// about a frame of input latency that a presenting host does not get back in frame rate. No timing:
+/// the first call waits for a signal sent from another thread.
+#[test]
+fn the_default_queue_is_a_rendezvous() {
+    assert_eq!(
+        RenderThreadSettings::default().queued_frames,
+        0,
+        "the default hand-over holds no frame"
+    );
+    let Some(device) = device() else { return };
+    let mut renderer = FrameRenderer::new();
+    let first_done = AtomicBool::new(false);
+    let (signal, release) = std::sync::mpsc::channel::<()>();
+    let settings = RenderThreadSettings {
+        frames_in_flight: 0,
+        ..RenderThreadSettings::default()
+    };
+    with_render_thread(&mut renderer, &device, settings, |host| {
+        let first_done = &first_done;
+        host.post(move |_| {
+            let _ = release.recv();
+            first_done.store(true, Ordering::SeqCst);
+        })
+        .expect("alive");
+        std::thread::scope(|scope| {
+            let signal = signal.clone();
+            scope.spawn(move || {
+                let _ = signal.send(());
+            });
+            host.post(|_| ()).expect("alive");
+        });
+        assert!(
+            first_done.load(Ordering::SeqCst),
+            "the default hands the second call over only after the first returned"
+        );
+        host.with_renderer(|_| ()).expect("alive");
+    })
+    .expect("the thread started");
 }
 
 /// With a frames-in-flight limit the render thread takes each submission to wait on it; with 0 it

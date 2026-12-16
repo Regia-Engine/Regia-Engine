@@ -28,6 +28,9 @@ pub(crate) struct ViewGpu {
     frame_buffer: wgpu::Buffer,
     occluder_buffer: wgpu::Buffer,
     occluder_bytes: Vec<u8>,
+    occluder_far_buffer: Option<wgpu::Buffer>,
+    occluder_far_cap: usize,
+    occluder_far_bytes: Vec<u8>,
     frame_bind: wgpu::BindGroup,
     sky_irradiance: wgpu::TextureView,
     sky_brdf: wgpu::TextureView,
@@ -86,6 +89,19 @@ impl ViewGpu {
             "terrain view mesh occluders",
             size_of::<regia_render::MeshOccluderBlock>(),
         );
+        let (occluder_far_buffer, occluder_far_cap) = if gpu.far_occluder_storage {
+            (
+                Some(d.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain view mesh occluders far"),
+                    size: size_of::<regia_render::FarOccluderBlob>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })),
+                1usize,
+            )
+        } else {
+            (None, 0usize)
+        };
         let frame_bind = frame_bind_group(
             d,
             &gpu.frame_layout,
@@ -93,7 +109,7 @@ impl ViewGpu {
             &gpu.sky_irradiance_dummy,
             &gpu.sky_sampler,
             &gpu.sky_irradiance_dummy,
-            &occluder_buffer,
+            (&occluder_buffer, occluder_far_buffer.as_ref()),
         );
         let mut cascade_bufs = Vec::with_capacity(4);
         let mut cascade_binds = Vec::with_capacity(4);
@@ -137,6 +153,9 @@ impl ViewGpu {
             frame_buffer,
             occluder_buffer,
             occluder_bytes: Vec::new(),
+            occluder_far_buffer,
+            occluder_far_cap,
+            occluder_far_bytes: Vec::new(),
             frame_bind,
             sky_irradiance: gpu.sky_irradiance_dummy.clone(),
             sky_brdf: gpu.sky_irradiance_dummy.clone(),
@@ -186,6 +205,9 @@ impl TerrainGpu {
         swap(&mut self.frame_buffer, &mut view.frame_buffer);
         swap(&mut self.occluder_buffer, &mut view.occluder_buffer);
         swap(&mut self.occluder_bytes, &mut view.occluder_bytes);
+        swap(&mut self.occluder_far_buffer, &mut view.occluder_far_buffer);
+        swap(&mut self.occluder_far_cap, &mut view.occluder_far_cap);
+        swap(&mut self.occluder_far_bytes, &mut view.occluder_far_bytes);
         swap(&mut self.frame_bind, &mut view.frame_bind);
         swap(&mut self.sky_irradiance, &mut view.sky_irradiance);
         swap(&mut self.sky_brdf, &mut view.sky_brdf);

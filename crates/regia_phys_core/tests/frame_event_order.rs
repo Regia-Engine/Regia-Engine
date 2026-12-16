@@ -319,11 +319,8 @@ fn pile_frame_hash(mode: Mode, steps: usize) -> (u64, [usize; 7]) {
     (mix.finish(), counts)
 }
 
-/// The frame-list hash over 600 Strict pile steps. Recorded on x86_64 Linux and on aarch64 Linux
-/// under qemu-user; Windows, the Steam Deck, macOS and Android legs compare against it. Pinned
-/// under the `(R * I) * Rᵀ` inertia rotation order (ADR-14732, re-pinned in ADR-14849); the
-/// earlier `R * (I * Rᵀ)` order gives `0xaf8a_4118_eb93_3a3a` with the same event counts.
-const PILE_FRAME_HASH_600: u64 = 0xd16a_5482_ce88_cafc;
+/// The frame-list hash over 600 Strict pile steps, including events during support acquisition.
+const PILE_FRAME_HASH_600: u64 = 0x3d70_1966_529c_8260;
 
 #[test]
 fn pile_frame_events_strict_pin() {

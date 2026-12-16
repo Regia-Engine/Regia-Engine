@@ -28,6 +28,55 @@ impl kit::Editor for AnimEditor {
             .collect()
     }
 
+    fn connections(&self) -> Vec<(NodeId, NodeId)> {
+        let scope = self.ui.scope.as_ref().unwrap_or(&Scope::Root);
+        self.docs
+            .graph
+            .nodes_in(scope)
+            .flat_map(|(id, node)| node.inputs.iter().flatten().map(move |&child| (child, id)))
+            .collect()
+    }
+
+    fn arrange_nodes(&self) -> BTreeMap<NodeId, crate::graph_kit::arrange::ArrangeNode> {
+        let scope = self.ui.scope.as_ref().unwrap_or(&Scope::Root);
+        self.positions()
+            .into_iter()
+            .map(|(id, position)| {
+                let node = &self.docs.graph.nodes[&id];
+                let pinned = self
+                    .ui
+                    .canvas_layout
+                    .get(scope)
+                    .is_some_and(|l| l.position_is_pinned(position));
+                (
+                    id,
+                    crate::graph_kit::arrange::ArrangeNode {
+                        position,
+                        size: [240.0, 160.0 + node.inputs.len() as f32 * 32.0],
+                        pinned,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn move_nodes(world: &mut World, positions: BTreeMap<NodeId, kit::Point>) -> Result<(), String> {
+        super::edit(world, &kit::arrange_label(), None, |docs| {
+            for (id, at) in positions {
+                docs.graph.move_node(id, at)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn primary_selection(&self) -> Option<NodeId> {
+        self.ui.selected_node
+    }
+
+    fn restore_primary_selection(&mut self, primary: Option<NodeId>) {
+        self.ui.selected_node = primary;
+    }
+
     fn selected(&self) -> BTreeSet<NodeId> {
         let scope = self.ui.scope.as_ref().unwrap_or(&Scope::Root);
         let mut picked = kit::choose(&self.ui.clipboard_selection, self.ui.selected_node.as_ref());

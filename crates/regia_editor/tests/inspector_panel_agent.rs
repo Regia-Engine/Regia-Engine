@@ -106,6 +106,43 @@ fn field_paths(inspected: &Value, component: &str) -> Vec<String> {
         .collect()
 }
 
+/// INS-14: `differs_only` keeps the fields whose value differs across the selection and combines
+/// with `modified_only`.
+#[test]
+fn inspect_selection_differs_only_keeps_fields_that_differ() {
+    let config = regia_test_utils::unique_temp_dir("inspector-panel-agent-differs");
+    let mut rig = Rig::new(&config);
+    let default_intensity = PointLight::default().intensity;
+    let a = lamp(rig.app.world_mut(), "A", default_intensity + 100.0);
+    let b = lamp(rig.app.world_mut(), "B", default_intensity + 200.0);
+    let ids = json!([a.to_bits(), b.to_bits()]);
+    let differs = rig.call(
+        "editor.inspect_selection",
+        json!({ "entities": ids, "differs_only": true }),
+    );
+    assert!(
+        field_paths(&differs, "PointLight").contains(&"intensity".to_owned()),
+        "{differs}"
+    );
+    assert!(
+        !field_paths(&differs, "PointLight").contains(&"color".to_owned()),
+        "color is the same on both: {differs}"
+    );
+    assert_eq!(differs["filter"]["differs_only"], true);
+    let both = rig.call(
+        "editor.inspect_selection",
+        json!({ "entities": ids, "differs_only": true, "modified_only": true }),
+    );
+    assert_eq!(field_paths(&both, "PointLight"), ["intensity"], "{both}");
+    let bad = rig
+        .send(
+            "editor.inspect_selection",
+            json!({ "entities": ids, "differs_only": "yes" }),
+        )
+        .expect_err("differs_only must be a boolean");
+    assert!(bad.message.contains("differs_only"), "{bad:?}");
+}
+
 #[test]
 fn inspect_selection_search_and_modified_only_filter_fields() {
     let config = regia_test_utils::unique_temp_dir("inspector-panel-agent-config");

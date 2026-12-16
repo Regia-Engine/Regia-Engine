@@ -27,6 +27,10 @@
 //! `localized/<L>/<from>` to `localized/<L>/<to>` (with its sidecar and the path references to
 //! it) in the same all-or-nothing step, so the runtime keeps resolving them for the new path.
 //! [`localized_variants`] lists them (on the destination, after a move).
+//!
+//! Every moved file also gets a redirect from its old path in `assets/.redirects.ron`
+//! ([`crate::redirects`]), written as the move's last step, so a path the rewrite cannot reach
+//! (game code, a save, another project) still resolves.
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +42,10 @@ use crate::meta::{MetaSidecar, meta_path_for};
 pub struct MoveOutcome {
     /// Project-relative slash paths (`assets/…`) of the referencer files whose text was rewritten.
     pub fixed_referencers: Vec<String>,
+    /// The old paths (`assets/…`, sorted) the move added to the project's redirect table
+    /// (`assets/.redirects.ron`, [`crate::redirects`]): one per moved file, so a lookup of an old
+    /// path still finds the asset. Empty when the move undid an earlier one.
+    pub redirect_added: Vec<String>,
 }
 
 /// Why a move/rename was refused or failed.
@@ -621,6 +629,21 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
         });
     }
 
+    // The redirects this move adds: one per moved file, keyed by its old path. A table that does
+    // not parse is left as it is (the move still runs, with no redirects recorded).
+    let moved_files: Vec<(String, String, crate::AssetId)> =
+        planned.iter().flat_map(moved_file_ids).collect();
+    let mut redirects = match crate::redirects::Redirects::load(project_root) {
+        Ok(table) => Some(table),
+        Err(e) => {
+            tracing::warn!(
+                target: "regia::asset",
+                "asset redirect table not updated by the move of assets/{from}: {e}"
+            );
+            None
+        }
+    };
+
     let mut applied = Applied::default();
     let fail = |applied: Applied, rewrites: &[Rewrite], what: String| {
         let failed = applied.roll_back(rewrites);
@@ -680,9 +703,168 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
             applied.renamed.push((to_meta, from_meta, p.case_only));
         }
     }
+    let mut redirect_added = Vec::new();
+    if let Some(table) = redirects.as_mut() {
+        for (old, new, id) in &moved_files {
+            if table.record_move(old, new, *id) {
+                redirect_added.push(old.clone());
+            }
+        }
+        if let Err(e) = table.save(project_root) {
+            return Err(fail(applied, &rewrites, e.to_string()));
+        }
+    }
+    redirect_added.sort();
     let mut fixed_referencers: Vec<String> = rewrites.into_iter().map(|r| r.rel).collect();
     fixed_referencers.sort();
-    Ok(MoveOutcome { fixed_referencers })
+    Ok(MoveOutcome {
+        fixed_referencers,
+        redirect_added,
+    })
+}
+
+/// Every file a planned move renames, as `(old "assets/…" path, new path, id)`: the entry itself
+/// or, for a folder, each file under it (hidden entries, `.meta` sidecars and symlinked folders
+/// skipped). The id comes from the file's `.meta` sidecar, [`crate::AssetId::NIL`] without one.
+fn moved_file_ids(p: &Planned) -> Vec<(String, String, crate::AssetId)> {
+    let id_of = |file: &Path| {
+        std::fs::read(meta_path_for(file))
+            .ok()
+            .and_then(|bytes| MetaSidecar::from_ron(&bytes).ok())
+            .map_or(crate::AssetId::NIL, |meta| meta.id)
+    };
+    let is_dir = p
+        .from_full
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir());
+    if !is_dir {
+        return vec![(
+            format!("assets/{}", p.from),
+            format!("assets/{}", p.to),
+            id_of(&p.from_full),
+        )];
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![p.from_full.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name.ends_with(".meta") {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file()
+                && let Ok(under) = path.strip_prefix(&p.from_full)
+            {
+                let under = slash(under);
+                out.push((
+                    format!("assets/{}/{under}", p.from),
+                    format!("assets/{}/{under}", p.to),
+                    id_of(&path),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// One project file whose path mentions [`fix_redirect_references`] rewrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedRedirectReference {
+    /// Project-relative slash path of the rewritten file (`assets/levels/one.scene.ron`).
+    pub file: String,
+    /// The redirect's old path (`assets/…`) the file named.
+    pub from: String,
+    /// The path it names now (`assets/…`).
+    pub to: String,
+}
+
+/// What [`fix_redirect_references`] found and changed. The redirect table itself is never
+/// edited: references outside the project (code, saves, other projects) still need it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FixRedirectsReport {
+    /// Redirects in the table.
+    pub redirects: usize,
+    /// Every rewrite, sorted by file then old path (also filled by a dry run).
+    pub rewritten: Vec<FixedRedirectReference>,
+    /// Old paths skipped because a real file is there again; the real asset wins, so a
+    /// reference to that path already names it.
+    pub shadowed: Vec<String>,
+    /// Old paths skipped because the redirect's target is not on disk.
+    pub missing_target: Vec<String>,
+}
+
+/// Rewrites every in-project path mention of a redirect's old path to its target, so the
+/// project's own files stop relying on the redirect table (`regia assets fix-redirects`).
+/// Uses the rewrite rule of the module docs on the same files the referencer scan reads.
+/// Redirects whose old path holds a real file again, or whose target is gone, are reported and
+/// skipped. With `dry_run` the report is filled and nothing is written.
+///
+/// # Errors
+/// The redirect table does not read ([`crate::redirects::RedirectsError`]), or a file cannot be
+/// written ([`crate::redirects::RedirectsError::Io`]; files written before it keep their edit,
+/// and running the command again finishes the rest).
+pub fn fix_redirect_references(
+    project_root: &Path,
+    dry_run: bool,
+) -> Result<FixRedirectsReport, crate::redirects::RedirectsError> {
+    let table = crate::redirects::Redirects::load(project_root)?;
+    let mut report = FixRedirectsReport {
+        redirects: table.len(),
+        ..FixRedirectsReport::default()
+    };
+    let mut live = Vec::new();
+    for (from, redirect) in table.iter() {
+        if project_root.join(from).is_file() {
+            report.shadowed.push(from.to_string());
+        } else if !project_root.join(&redirect.to).is_file() {
+            report.missing_target.push(from.to_string());
+        } else {
+            live.push((from.to_string(), redirect.to.clone()));
+        }
+    }
+    for path in ron_files(project_root) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let file = path
+            .strip_prefix(project_root)
+            .map(slash)
+            .unwrap_or_else(|_| slash(&path));
+        let mut current = text.clone();
+        for (from, to) in &live {
+            if let Some(next) = rewrite_path_references(&current, from, to) {
+                report.rewritten.push(FixedRedirectReference {
+                    file: file.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                current = next;
+            }
+        }
+        if !dry_run && current != text {
+            write_atomic(&path, current.as_bytes()).map_err(|message| {
+                crate::redirects::RedirectsError::Io {
+                    path: file.clone(),
+                    message,
+                }
+            })?;
+        }
+    }
+    report
+        .rewritten
+        .sort_by(|a, b| (&a.file, &a.from).cmp(&(&b.file, &b.from)));
+    Ok(report)
 }
 
 /// Writes `bytes` to `path` atomically (temp file + rename in the same directory).

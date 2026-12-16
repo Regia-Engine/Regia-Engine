@@ -252,3 +252,12 @@ wheeled models of `regia_detsim::ground_vehicle` instead (ADR-8841; see
 `physics.vehicles`, `physics.vehicle_input` and `physics.vehicle_reset` read, drive and reset
 vehicles over the agent protocol, and `physics.vehicle_telemetry` and `physics.vehicle_shift` read the
 drivetrain and change gear; see [Vehicles (agents)](../agents/vehicles.md).
+
+## phys_v2
+
+With the `phys_v2` feature the same ray-cast wheel impulses and the hover craft's impulses are
+copied into the Regia Physics core. The core integrates that velocity and resolves the chassis
+contact (ADR-15624). `PhysicsWorld::step_simulation` is the headless step. Drive, turn, brake and
+suspension travel are pinned in `vehicle_facade_goldens`; on the Strict path that pin is the
+cross-architecture check. `"vehicles"` is not an unsupported capability of this backend. The
+separate `physics.v2_vehicle_simulate` model is unchanged.

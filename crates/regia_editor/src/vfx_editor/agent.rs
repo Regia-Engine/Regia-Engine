@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The VFX editor's agent surface: `editor.vfx_open`, `editor.vfx_state`, `editor.vfx_edit` and
-//! `editor.vfx_preview` (`book/agents/vfx.md`, "VFX editor").
+//! The VFX editor's agent surface: `editor.vfx_open`, `editor.vfx_state`, `editor.vfx_edit`,
+//! `editor.vfx_preview`, `editor.vfx_inputs`, `editor.vfx_input_set` and `editor.vfx_input_clear`
+//! (`book/agents/vfx.md`, "VFX editor").
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -383,6 +384,32 @@ fn change_of(world: &World, op: &str, params: &Value) -> Result<VfxChange, RpcEr
             })?;
             VfxChange::FixedBounds(Some(fixed))
         }
+        "promote_input" => {
+            let index = emitter_index(world, params)?;
+            let emitter = doc(world)?.state.def.emitters[index].name.clone();
+            let field = str_param(params, "param")
+                .ok_or_else(|| RpcError::invalid_params("`param` (a field path) is required"))?
+                .to_owned();
+            let name = str_param(params, "name")
+                .ok_or_else(|| RpcError::invalid_params("`name` (the input name) is required"))?
+                .to_owned();
+            VfxChange::PromoteInput { emitter, field, name }
+        }
+        "rename_input" => {
+            let from = str_param(params, "name")
+                .ok_or_else(|| RpcError::invalid_params("`name` (the current input name) is required"))?
+                .to_owned();
+            let to = str_param(params, "value")
+                .ok_or_else(|| RpcError::invalid_params("`value` (the new input name) is required"))?
+                .to_owned();
+            VfxChange::RenameInput { from, to }
+        }
+        "delete_input" => {
+            let name = str_param(params, "name")
+                .ok_or_else(|| RpcError::invalid_params("`name` is required"))?
+                .to_owned();
+            VfxChange::DeleteInput { name }
+        }
         other => {
             return Err(RpcError::invalid_params(format!(
                 "`op` must be one of {}, got `{other}`",
@@ -419,6 +446,9 @@ pub const EDIT_OPS: &[&str] = &[
     "duplicate_emitter",
     "copy_module",
     "paste_module",
+    "promote_input",
+    "rename_input",
+    "delete_input",
     "save",
     "undo",
     "redo",
@@ -839,7 +869,7 @@ const PREVIEW_PARAMS: &[ParamSchema] = &[
 /// The VFX editor's agent surface.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
-    vec![
+    let mut out = vec![
         (
             MethodSchema {
                 name: "editor.vfx_open",
@@ -900,5 +930,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             vfx_preview as Handler,
         ),
-    ]
+    ];
+    out.extend(super::input_agent::methods());
+    out
 }

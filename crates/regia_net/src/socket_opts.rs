@@ -5,8 +5,6 @@
 //! granted size, and the grant is clamped by `rmem_max` and `wmem_max`. The DSCP EF codepoint
 //! is 46 (RFC 3246). The TOS byte is `46 << 2` (`0xB8`, RFC 2474). IPv4 uses `IP_TOS` (`ip(7)`);
 //! IPv6 uses `IPV6_TCLASS`. A refused sockopt is not a failed bind.
-//!
-//! Portions copied from Direct Order 27 (ir-net/src/host.rs, commit f7e8f4740), ADR-8012 (ADR-7998).
 #![allow(unsafe_code)]
 
 use std::io;

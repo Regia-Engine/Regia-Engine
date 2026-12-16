@@ -35,7 +35,7 @@ enable wgpu_binding_array;
 #import regia::shadows
 #import regia::fog
 #import regia::aerial
-#import regia::forward::util::{cube_face, override_emissive, override_tint}
+#import regia::forward::util::{cube_face, override_emissive, override_tint, yaw_rotate}
 #ifdef LITE_SURFACE_WEATHER
 #import regia::forward::surface_weather
 #endif
@@ -104,6 +104,26 @@ struct LabFrame {
     capsule_chars: array<vec4<f32>, 32>,
     // Per capsule: one end (w = radius), the other end.
     capsules: array<vec4<f32>, 512>,
+    // Linear RGB multiplier on the flat ambient (`post_exposure.w`) and its interior floor. w = 1 shades
+    // the flat ambient with the procedural sky's colors (`sky_color`); w = 0 drops them, so rgb alone is
+    // the ambient's color (`Environment::ambient_color`).
+    ambient_tint: vec4<f32>,
+    // Interior volumes each fragment is classified against (ADR-14801, `interior_shade_slots`):
+    // x = volumes in use (0 unless `interior_center` is set).
+    interior_list_head: vec4<f32>,
+    // Row 0 is the eye's box, then the volumes nearest the eye. 32 volumes
+    // (`MAX_INTERIOR_SHADE_VOLUMES`); the same bytes as 64 vec4 rows.
+    interior_boxes: array<InteriorBox, 32>,
+    // The studio image light's lookup yaw (`LabFrame::env_yaw`): x = cos, y = sin of the azimuth
+    // rotation around world +Y, z = 1 when camera-relative. [1, 0, 0, 0] (yaw 0) changes nothing.
+    env_yaw: vec4<f32>,
+}
+
+// One interior volume of `LabFrame::interior_boxes`: 32 bytes, the centre in the first 16 and the
+// half extents (grown by the 2 cm face margin) in the second.
+struct InteriorBox {
+    center: vec3<f32>,
+    extent: vec3<f32>,
 }
 
 struct GpuLight {
@@ -150,6 +170,8 @@ struct LabMaterial {
 #endif
 #ifdef MATERIAL_GRAPH
     graph: array<vec4<f32>, 16>,
+    // Base offsets into `shared_params` for up to 4 shared parameter sets (MAT-07, ADR-14897).
+    shared_bases: vec4<u32>,
 #endif
 }
 
@@ -362,6 +384,20 @@ const SUN_DEPTH_BIAS_TEXELS: f32 = 1.5;
 const SUN_NORMAL_OFFSET_TEXELS: f32 = 1.5;
 const SUN_MAX_TAN: f32 = 12.0;
 
+// `lab_forward.wgsl`'s `in_interior_volume` (ADR-14801): true when `p` lies in a volume of the
+// frame's list (the eye's box first, each uploaded grown by the 2 cm face margin). Outdoor frames
+// run no iterations; an interior frame tests at most `MAX_INTERIOR_SHADE_VOLUMES` boxes, stopping
+// at the first hit.
+fn in_interior_volume(p: vec3<f32>) -> bool {
+    for (var i = 0u; i < u32(frame.interior_list_head.x); i++) {
+        let interior_box = frame.interior_boxes[i];
+        if (all(abs(p - interior_box.center) <= interior_box.extent)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // One hardware 2x2 compare tap in cascade `index`'s map.
 fn cascade_tap(index: u32, uv: vec2<f32>, z: f32) -> f32 {
     switch index {
@@ -556,7 +592,7 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, pix: vec2<f32>, vi
 #ifdef LITE_SURFACE_WEATHER
 // `lab_forward.wgsl`'s `precip_exposure`, less the atlas bookkeeping: 1 under open sky, 0 under
 // cover. Only the High tier binds the atlas; the Low tier has no occlusion view (spec 99 § 5.7)
-// and counts every point outside the eye's interior volume as open.
+// and counts every point outside the frame's interior volumes as open.
 fn lite_precip_exposure(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
 #ifdef FORWARD_LITE_HIGH
     let index = i32(frame.weather2.y);
@@ -575,11 +611,8 @@ fn lite_precip_exposure(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
         }
     }
 #endif
-    if (frame.interior_center.w > 0.5) {
-        let inside = abs(world - frame.interior_center.xyz) - frame.interior_half.xyz;
-        if (max(inside.x, max(inside.y, inside.z)) <= 0.0) {
-            return 0.0;
-        }
+    if (in_interior_volume(world)) {
+        return 0.0;
     }
     return 1.0;
 }
@@ -1189,10 +1222,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
     lit += local_lights(in.world_position, n, v, in.clip_position.xy, view_z, diffuse_color, f0, perceptual, dfg);
 
-    // Indirect: one irradiance and one prefilter fetch. An interior view (or the interior box)
+    // Indirect: one irradiance and one prefilter fetch. An interior view (or its interior volumes)
     // takes the neutral floor, as the lab shader's no-probe path.
-    let floor_diffuse = vec3<f32>(frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI));
-    let in_box = all(abs(in.world_position - frame.interior_center.xyz) <= frame.interior_half.xyz);
+    let floor_diffuse = vec3<f32>(frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI)) * frame.ambient_tint.rgb;
+    let in_box = in_interior_volume(in.world_position);
 #ifdef LIGHTMAP
     // A receiver: the baked irradiance replaces the diffuse term of all three branches below, and
     // holds the vertex occlusion already, so only the material's occlusion applies (as the lab
@@ -1250,7 +1283,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         let lm_weight = vec3<f32>(1.0) - lm_diffuse_weight;
         lit += lightmap_lobe_radiance(lm_e, lm_direction, lm_lobe) * lm_weight * lm_ao;
     } else if (!(frame.camera_pos.w > 0.5 && (frame.interior_center.w < 0.5 || in_box)) && frame.extra.z > 0.5) {
-        let pref = textureSampleLevel(prefilter_tex, ibl_samp, fast_equirect_uv(reflect(-v, n)), perceptual * frame.extra.w).rgb * frame.post_exposure.z;
+        let pref = textureSampleLevel(prefilter_tex, ibl_samp, fast_equirect_uv(yaw_rotate(reflect(-v, n), frame.env_yaw.x, frame.env_yaw.y)), perceptual * frame.extra.w).rgb * frame.post_exposure.z;
         let ab = env_brdf_approx(perceptual, no_v);
         lit += pref * (f0 * ab.x + vec3<f32>(ab.y)) * ao;
     }
@@ -1264,17 +1297,17 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 #endif
     } else if (frame.extra.z > 0.5) {
         let ibl_scale = frame.post_exposure.z;
-        let sky = textureSampleLevel(irradiance_tex, ibl_samp, fast_equirect_uv(n), 0.0).rgb * ibl_scale;
+        let sky = textureSampleLevel(irradiance_tex, ibl_samp, fast_equirect_uv(yaw_rotate(n, frame.env_yaw.x, frame.env_yaw.y)), 0.0).rgb * ibl_scale;
         let r = reflect(-v, n);
-        let pref = textureSampleLevel(prefilter_tex, ibl_samp, fast_equirect_uv(r), perceptual * frame.extra.w).rgb * ibl_scale;
+        let pref = textureSampleLevel(prefilter_tex, ibl_samp, fast_equirect_uv(yaw_rotate(r, frame.env_yaw.x, frame.env_yaw.y)), perceptual * frame.extra.w).rgb * ibl_scale;
         let ab = env_brdf_approx(perceptual, no_v);
         lit += (diffuse_color * sky + pref * (f0 * ab.x + vec3<f32>(ab.y))) * ao;
     } else {
 #ifdef BRDF_ENERGY_COMPENSATED
         // Flat ambient: no reflection beside it, so the whole base (ADR-2632).
-        lit += base * (1.0 - metallic) * regia::utils::sky_color(n) * (frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI) * ao);
+        lit += base * (1.0 - metallic) * mix(vec3<f32>(1.0), regia::utils::sky_color(n), frame.ambient_tint.w) * frame.ambient_tint.rgb * (frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI) * ao);
 #else
-        lit += diffuse_color * regia::utils::sky_color(n) * (frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI) * ao);
+        lit += diffuse_color * mix(vec3<f32>(1.0), regia::utils::sky_color(n), frame.ambient_tint.w) * frame.ambient_tint.rgb * (frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI) * ao);
 #endif
     }
 #endif

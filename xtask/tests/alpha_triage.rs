@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `cargo xtask alpha-triage` over a synthetic fixture: telemetry JSONL (with a truncated
 //! tail), a telemetry-free log whose header comes from crate text lines, and a crash bundle
-//! written through the real feedback path. No DO27 data is committed.
+//! written through the real feedback path. No partner data is committed.
 
 use std::fs;
 use std::path::PathBuf;
@@ -56,7 +56,7 @@ fn summary(seq: u64, t_s: f64, frames: u64, histo: serde_json::Value) -> serde_j
             "timed": 300,
             "all_systems_ms": 9.0,
             "top": [
-                {"system": "do27_shell::sim::step", "mean_ms": 4.2, "p95_ms": 6.0, "max_ms": 9.0, "runs_per_frame": 1.0},
+                {"system": "partner_shell::sim::step", "mean_ms": 4.2, "p95_ms": 6.0, "max_ms": 9.0, "runs_per_frame": 1.0},
                 {"system": "regia_render::extract::extract_scene", "mean_ms": 1.1, "p95_ms": 2.0, "max_ms": 3.0, "runs_per_frame": 1.0}
             ]
         },
@@ -74,12 +74,12 @@ fn summary(seq: u64, t_s: f64, frames: u64, histo: serde_json::Value) -> serde_j
             "frames": 600,
             "main": {
                 "frame_ms": 7.1,
-                "sections": [{"span": "do27.sim", "target": "do27::frame", "mean_ms": 2.1, "max_ms": 4.0, "calls_per_frame": 1.0}],
+                "sections": [{"span": "partner.sim", "target": "partner::frame", "mean_ms": 2.1, "max_ms": 4.0, "calls_per_frame": 1.0}],
                 "top_level_ms": 2.1,
                 "unattributed_ms": 25.5
             },
             "other_threads": {
-                "sections": [{"span": "do27.front_frame", "target": "do27::frame", "mean_ms": 0.5, "max_ms": 1.0, "calls_per_frame": 1.0}]
+                "sections": [{"span": "partner.front_frame", "target": "partner::frame", "mean_ms": 0.5, "max_ms": 1.0, "calls_per_frame": 1.0}]
             }
         },
         "counts": {
@@ -99,7 +99,7 @@ fn session_a_jsonl() -> String {
     // A non-regia line first (start timestamp).
     out.push_str(&line(
         0.0,
-        "do27::main",
+        "partner::main",
         serde_json::json!({"tick": 0, "extra_unknown": [1, 2, 3]}),
     ));
     // Session header with settings RON.
@@ -150,7 +150,7 @@ fn session_a_jsonl() -> String {
             "created": {"pipelines": 0, "bind_groups": 0, "buffers": 0, "textures": 0,
                          "blocking_polls": 0, "inline_bakes": 0, "labels": []},
             "frame_breakdown_ms": {"sum_ms": 88.2, "render_split": {"acquire": 7.1, "render_into": 40.0, "tail": 1.0, "present": 2.0, "other": 0.5}},
-            "host_spans": {"top_level_ms": 3.0, "sections": [{"span": "do27.sim", "ms": 3.0}]}
+            "host_spans": {"top_level_ms": 3.0, "sections": [{"span": "partner.sim", "ms": 3.0}]}
         }),
     ));
     // A gpu_error with repeats, a device loss, surface errors, problems, stream events.
@@ -189,12 +189,12 @@ fn synthetic_fixture_reports_sessions_groups_crashes_and_suspects() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("fixture dir");
     fs::write(
-        dir.join("do27-regia-20261017-180000-111.jsonl"),
+        dir.join("partner-regia-20261017-180000-111.jsonl"),
         session_a_jsonl(),
     )
     .expect("write a");
     fs::write(
-        dir.join("do27-regia-20261017-190000-222.jsonl"),
+        dir.join("partner-regia-20261017-190000-222.jsonl"),
         session_b_jsonl(),
     )
     .expect("write b");
@@ -229,8 +229,8 @@ fn synthetic_fixture_reports_sessions_groups_crashes_and_suspects() {
 
     // Both sessions, worst first (a has frames, b sinks).
     assert_eq!(summary["sessions"].as_array().map(Vec::len), Some(2), "{json}");
-    assert!(md.contains("do27-regia-20261017-180000-111.jsonl"), "{md}");
-    assert!(md.contains("do27-regia-20261017-190000-222.jsonl"), "{md}");
+    assert!(md.contains("partner-regia-20261017-180000-111.jsonl"), "{md}");
+    assert!(md.contains("partner-regia-20261017-190000-222.jsonl"), "{md}");
 
     // Header facts.
     assert!(md.contains("RX 7900 XTX"), "{md}");
@@ -414,9 +414,9 @@ fn summary_json_phases_and_both_data_shapes_are_read() {
         &serde_json::json!({"kind": "validation", "frame": 5, "message": "oops", "repeated": 0}),
         "data_json",
     ));
-    fs::write(dir.join("do27-20261018-100000-7.jsonl"), log).expect("write log");
+    fs::write(dir.join("partner-20261018-100000-7.jsonl"), log).expect("write log");
     fs::write(
-        dir.join("do27-20261018-100000-7.summary.json"),
+        dir.join("partner-20261018-100000-7.summary.json"),
         serde_json::json!({
             "schema": 1,
             "settings": {"preset": "High", "upscaler": "TAAU", "auto_plan": {"tier": "High", "reason": "RTX 4080 -> High"}},
@@ -428,7 +428,7 @@ fn summary_json_phases_and_both_data_shapes_are_read() {
             },
             "stalls": [{"t_s": 349.7, "ms": 3120.0, "phase": "scene_load_start"}],
             "shaders": {"backend": "Vulkan", "driver_cache": "off"},
-            "host": {"app": "do27"},
+            "host": {"app": "partner"},
             "exit": {"clean": true, "ms": 255.0, "watchdog": false},
             "previous_exit": {"clean": false, "last_partial": {"session": {"seconds": 412.0, "frames": 18000}}}
         })

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Unit-budget bench (batch v020, DO27's frozen per-class triangle table; `--ignored`, prints numbers).
+//! Unit-budget bench (batch v020, a partner game's frozen per-class triangle table; `--ignored`, prints numbers).
 //!
-//! DO27 froze LOD0 triangles per unit class and the LOD1/LOD2/LOD3 ratios (light skimmer 150k,
+//! A partner game froze LOD0 triangles per unit class and the LOD1/LOD2/LOD3 ratios (light skimmer 150k,
 //! 25 % / 6 % but under 15k / 1.5 % but under 4k; battle, heavy and walker 300k, 20 % / 5 % /
 //! 1.2 %; structure exterior 150k; walk-in interior 100k; cockpit 160k at LOD0 only), with three
 //! materials per hull (body, glass as glTF `alphaMode: BLEND`, emissive lights) and 2K BC7/BC5
-//! maps shared per class. This file measures what that table costs on a real GPU, without DO27
+//! maps shared per class. This file measures what that table costs on a real GPU, without partner
 //! content:
 //!
 //! - Hulls are procedural: closed, displaced ellipsoid pieces (exact triangle counts, checked
@@ -21,7 +21,7 @@
 //! - Scenes: N = 1, 5, 10, 20, 40 hulls of one class; (a) every hull forced to LOD0
 //!   (`DisableMeshLod`) and (b) the engine's selection on a by-distance layout built from the
 //!   cooked thresholds (nearest 2 in the LOD0 band, about a fifth in LOD1, the rest LOD2/LOD3),
-//!   and the same places with DO27's intended mix pinned (each hull draws the cooked level of
+//!   and the same places with a partner game's intended mix pinned (each hull draws the cooked level of
 //!   its band, whatever the thresholds select: the thresholds come from the simplification
 //!   error, so they depend on the content);
 //!   (c) for the walker: rigid through the visibility buffer, and skinned (vertex and compute
@@ -295,7 +295,7 @@ fn build_parts(shape: &Shape, lod0: u32) -> [Part; 3] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Classes (DO27's frozen table)
+// Classes (a partner game's frozen table)
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -344,7 +344,7 @@ struct ClassSpec {
 }
 
 impl ClassSpec {
-    /// The ratios the cook is asked for: DO27's, lowered where a cap is tighter.
+    /// The ratios the cook is asked for: a partner game's, lowered where a cap is tighter.
     fn cook_ratios(&self) -> Vec<f32> {
         self.ratios
             .iter()
@@ -966,7 +966,7 @@ enum Layout {
     Lod0,
     /// By-distance places from the cooked thresholds; the engine selects.
     Mix,
-    /// DO27's intended mix pinned (same places as `Mix`): each hull draws the cooked level of its
+    /// a partner game's intended mix pinned (same places as `Mix`): each hull draws the cooked level of its
     /// band (2 at LOD0, about a fifth at LOD1, the rest LOD2/LOD3) whatever the thresholds say.
     Table,
     /// Same places; the engine selects with colour LOD0 held to 20 m and shadows at the table
@@ -1881,8 +1881,8 @@ fn fits(rows: &[Row]) -> String {
     out
 }
 
-/// DO27's quality tier for a preset (`shell-ferrite` settings; ULTRA LOW is not mapped yet).
-fn do27_tier(preset: RenderProfilePreset) -> &'static str {
+/// Quality-tier mapping for a preset; the lowest tier has no mapping yet.
+fn partner_tier(preset: RenderProfilePreset) -> &'static str {
     match preset {
         RenderProfilePreset::MobileLow => "ULTRA LOW (candidate)",
         RenderProfilePreset::MobileHigh => "-",
@@ -1910,7 +1910,7 @@ fn tier_table(cooked: &BTreeMap<ClassKey, ClassAssets>, resolutions: &[(u32, u32
             .join(" / ")
     };
     let mut out = String::from(
-        "| res | class | preset | DO27 tier | bias × distance | shadow scale | colour LOD0→1 / 1→2 / 2→3 (m) | shadow LOD0→1 / 1→2 / 2→3 (m) |\n|---|---|---|---|---|---|---|---|\n",
+        "| res | class | preset | A partner game tier | bias × distance | shadow scale | colour LOD0→1 / 1→2 / 2→3 (m) | shadow LOD0→1 / 1→2 / 2→3 (m) |\n|---|---|---|---|---|---|---|---|\n",
     );
     for &(_, height) in resolutions {
         for (key, assets) in cooked {
@@ -1922,7 +1922,7 @@ fn tier_table(cooked: &BTreeMap<ClassKey, ClassAssets>, resolutions: &[(u32, u32
                 .map(|p| {
                     (
                         p.name().to_string(),
-                        do27_tier(*p),
+                        partner_tier(*p),
                         MeshLodScales::of_profile(&RenderProfile::from_preset(*p)),
                     )
                 })

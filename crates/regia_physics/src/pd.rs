@@ -122,7 +122,7 @@ pub fn touching_contact_points(
 /// writes back the last substep's impulses. On the phys_v2 backend the core already reports N·m for the step, and
 /// `substep_dt` is unused; a joint with no angular motor reports zero.
 pub fn joint_drive_torque(world: &PhysicsWorld, entity: Entity, substep_dt: f32) -> f32 {
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     {
         let _ = substep_dt;
         let Some(&handle) = world.joint_handles.get(&entity) else {
@@ -142,7 +142,7 @@ pub fn joint_drive_torque(world: &PhysicsWorld, entity: Entity, substep_dt: f32)
             .v2
             .drive_torque(crate::backend::phys_v2::joint_key(handle))
     }
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     {
         let Some(joint) = world
             .joint_handles
@@ -316,7 +316,11 @@ pub fn set_joint_drive(world: &mut PhysicsWorld, entity: Entity, drive: Option<J
     let imaginary = [measured.x, measured.y, measured.z];
     let axes = Mat3::from_quat(rotation * frame1);
     for (index, (axis, part)) in ANGULAR_AXES.into_iter().zip(imaginary).enumerate() {
-        let angle = part.clamp(-1.0, 1.0).asin() * 2.0;
+        let component = part.clamp(-1.0, 1.0);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let angle = 2.0 * regia_phys_core::math::asin(component);
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let angle = 2.0 * component.asin();
         let limit = axes.col(index).abs().dot(drive.max_torque.abs());
         joint.data.set_motor(
             axis,

@@ -622,6 +622,17 @@ impl FrameRenderer {
                 size_of::<crate::MeshOccluderBlock>() as u64,
                 wgpu::BufferUsages::UNIFORM,
             ));
+            if crate::mesh_occluders::far_occluder_storage_supported(&d.limits()) {
+                self.mesh_occluder_far_buf = Some(make_buffer(
+                    d,
+                    "mesh occluders far",
+                    size_of::<crate::FarOccluderBlob>() as u64,
+                    wgpu::BufferUsages::STORAGE,
+                ));
+                self.mesh_occluder_far_cap = 1;
+                self.mesh_occluder_far_bytes.clear();
+                self.mesh_occluder_far_gen = self.mesh_occluder_far_gen.wrapping_add(1);
+            }
         }
         // Shared by every view: the same contents (sun, GI field), or written by the frame's own
         // cluster pass before it is read.

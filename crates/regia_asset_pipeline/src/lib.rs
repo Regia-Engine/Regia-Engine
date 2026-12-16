@@ -38,6 +38,7 @@ pub mod collision_cook;
 pub mod data_cook;
 mod db;
 pub mod dcc_feed_bake;
+pub mod determinism;
 mod etc2_compress;
 pub mod etc2_encode;
 // Extension content in a cook (specs/57 § 4.4) and importers extensions register (§ 3.3.2).
@@ -133,6 +134,7 @@ pub mod lightmap_cook;
 // Lightmaps for every package tier from one bake (ADR-3120).
 pub mod lightmap_tiers;
 pub mod texture_size_report;
+pub mod texture_target_size;
 // Authored `collision_*` proxies fitted to collider shapes at import (ADR-2341).
 pub mod collision_proxies;
 // Baked HLOD proxy atlases (ADR-2483).
@@ -1046,7 +1048,7 @@ pub mod gltf_lint;
 pub mod gltf_material_lint;
 
 /// Cook diet rules: per-glob texture edge caps, a triangle ceiling that drops LODs, deterministic
-/// variant picks (DO27-absorb row C-04, ADR-8461).
+/// variant picks (partner-absorb row C-04, ADR-8461).
 pub mod cook_diet;
 
 // One bounded root-evidence resolver for chunk cooks and named build profiles (CT-25, ADR-8477).

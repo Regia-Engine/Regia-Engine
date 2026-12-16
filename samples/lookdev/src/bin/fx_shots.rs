@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! `fx_shots`: DO27's `fireball_20m` and `smoke_80m` with the showcase explosion and smoke on
-//! DO27's ground, before (flat soft fade) and after (spherical billboards), plus the shot
+//! `fx_shots`: a partner game's `fireball_20m` and `smoke_80m` with the showcase explosion and smoke on
+//! A partner game's ground, before (flat soft fade) and after (spherical billboards), plus the shot
 //! without its effect for the hard-edge metric ([`lookdev::fx::hard_edges`]).
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> fx_shots --out <dir> [--size 1280x720] [--frames 24] [--only burn,smoke] [--burn-age 0.8]
+//! REGIA_PARTNER_CONTENT=<partner-content> fx_shots --out <dir> [--size 1280x720] [--frames 24] [--only burn,smoke] [--burn-age 0.8]
 //!          [--medium earth|mars|airless] [--age <s>] [--no-flat]
 //! ```
 //!

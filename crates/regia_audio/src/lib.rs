@@ -127,10 +127,11 @@ pub use audio::{
     Audio, EmitterStatus, EmitterUpdate, GroundHaptics, GroundRumble, HAPTIC_GAIN, HAPTIC_THRESHOLD,
     send_music_beats,
 };
-pub use audio::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownBlock, MixdownSettings};
+pub use audio::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownAmbience, MixdownBlock, MixdownSettings};
 pub use audio::{PatchInfo, PatchLayerInfo, PatchParamInfo};
 // The gameplay pause of the mixer (ADR-10105).
-pub use audio::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE};
+pub use audio::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE, GamePauseSource};
+// The voice list for tools (`Audio::voice_list`).
 pub use audio::{VoiceInfo, voice_kind_name};
 pub use audio_zone::{
     ArmedZone, AudioRockField, AudioZonePortals, FieldRoute, FnRockField, PlacedZone, PortalRoute, RockField,
@@ -213,7 +214,8 @@ pub use patch::{
 };
 pub use patch_binding::{AudioPatchSource, PatchBindingState, patch_binding_sync, reflected_f32};
 pub use plugin::{
-    AudioPlugin, AudioSyncState, AudioThrottle, audio_lifecycle, audio_sync, drain_one_shots, placed_zones,
+    AudioFocusPolicy, AudioFocusState, AudioPlugin, AudioSyncState, AudioThrottle, audio_lifecycle,
+    audio_sync, drain_one_shots, placed_zones,
 };
 // The audio session: category and interruptions (spec 140 § 6.4, ADR-10925).
 pub use platform::ios_session::{
@@ -270,13 +272,13 @@ pub use spatial::polyline;
 pub mod prelude {
     pub use crate::{
         AnnounceOutcome, AnnouncePriority, AnnouncerBank, Audio, AudioCapture, AudioEmitter,
-        AudioInteriorVolume, AudioListener, AudioListenerFollow, AudioMedium, AudioOcclusion, AudioPatch,
-        AudioPatchDef, AudioPlugin, AudioPropagation, AudioReverbZone, AudioSettings, AudioSnapshot,
-        CueEntry, DuckRule, EmitterCategory, EmitterFrame, ListenerContact, ListenerCoupling, ListenerFrame,
-        LoopRegion, MusicAsset, MusicBeat, MusicDef, MusicStem, MusicSync, PatchCurveDef, PatchKeyDef,
-        PatchLayerDef, PatchParamDef, PlaybackParams, ReverbZoneShape, RolloffCurve, SoundAsset, SoundAssets,
-        SoundClip, SoundCue, SoundCueDef, SoundInstanceId, SpatialFrame, VadSettings, VoiceCaptureSettings,
-        drain_one_shots, spatialize,
+        AudioFocusPolicy, AudioInteriorVolume, AudioListener, AudioListenerFollow, AudioMedium,
+        AudioOcclusion, AudioPatch, AudioPatchDef, AudioPlugin, AudioPropagation, AudioReverbZone,
+        AudioSettings, AudioSnapshot, CueEntry, DuckRule, EmitterCategory, EmitterFrame, ListenerContact,
+        ListenerCoupling, ListenerFrame, LoopRegion, MusicAsset, MusicBeat, MusicDef, MusicStem, MusicSync,
+        PatchCurveDef, PatchKeyDef, PatchLayerDef, PatchParamDef, PlaybackParams, ReverbZoneShape,
+        RolloffCurve, SoundAsset, SoundAssets, SoundClip, SoundCue, SoundCueDef, SoundInstanceId,
+        SpatialFrame, VadSettings, VoiceCaptureSettings, drain_one_shots, spatialize,
     };
     pub use regia_core::math::Vec3;
 }

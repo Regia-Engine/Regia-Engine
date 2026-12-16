@@ -596,7 +596,7 @@ impl FrameRenderer {
             entry.static_bound |= entry.bounds.is_some() && visitor_static;
         }
         // Test hook: the cache before ADR-4577, where a skinned visit cleared the
-        // entry's cull bound and a static visit put it back (`lifecycle` tests, the DO27
+        // entry's cull bound and a static visit put it back (`lifecycle` tests, the partner game
         // hand-built pilot).
         #[cfg(test)]
         if self.entries.legacy_skinned_visit_clears_bound
@@ -999,6 +999,22 @@ impl FrameRenderer {
     }
 }
 
+/// Content identity of the palette prefix the frame uploads. Float bits and joint order are
+/// significant; allocation addresses are not. Empty palettes use zero for rigid draws.
+pub(super) fn skin_palette_content_key(joints: &[JointMatrix]) -> u64 {
+    use std::hash::Hasher;
+
+    if joints.is_empty() {
+        return 0;
+    }
+    let joints = &joints[..joints.len().min(MAX_JOINTS_PER_SKIN)];
+    let mut key = crate::key_hash::KeyHasher::default();
+    key.write_usize(joints.len());
+    // JointMatrix is padding-free Pod, so these are the exact bits the palette upload reads.
+    key.write(bytemuck::cast_slice(joints));
+    key.finish()
+}
+
 impl FrameRenderer {
     /// Packs the frame's joint palette (identity first, then each skinned mesh's joints) and
     /// writes it; returns the palette, each non-empty mesh's `(joint base, model, folded)` span
@@ -1380,5 +1396,69 @@ mod counted_variant_bytes_tests {
             vb.size() as usize,
             "a variant keeps the shared buffer's size"
         );
+    }
+}
+
+#[cfg(test)]
+mod skin_content_tests {
+    use super::{JointMatrix, MAX_JOINTS_PER_SKIN, skin_palette_content_key};
+
+    #[test]
+    fn skin_content_uses_bits_lengths_and_joint_order() {
+        let mut joints = vec![JointMatrix::identity(), JointMatrix::translation(0.0, 1.0, 0.0)];
+        let key = skin_palette_content_key(&joints);
+        let copy = joints.clone();
+        assert_ne!(joints.as_ptr(), copy.as_ptr());
+        assert_eq!(key, skin_palette_content_key(&copy));
+        let address = joints.as_ptr();
+        joints[1].m[0][3] = 0.25;
+        assert_eq!(address, joints.as_ptr());
+        assert_ne!(key, skin_palette_content_key(&joints));
+        joints.clone_from(&copy);
+        joints.swap(0, 1);
+        assert_ne!(key, skin_palette_content_key(&joints));
+        assert_eq!(skin_palette_content_key(&[]), 0);
+        assert_ne!(key, skin_palette_content_key(&copy[..1]));
+        assert_ne!(skin_palette_content_key(&copy[..1]), 0);
+        joints.clone_from(&copy);
+        joints[0].m[0][1] = -0.0;
+        assert_ne!(
+            key,
+            skin_palette_content_key(&joints),
+            "signed zero bits are content"
+        );
+        joints[0].m[0][1] = f32::from_bits(0x7fc0_0001);
+        let nan = skin_palette_content_key(&joints);
+        assert_eq!(nan, skin_palette_content_key(&joints.clone()));
+        joints[0].m[0][1] = f32::from_bits(0x7fc0_0002);
+        assert_ne!(
+            nan,
+            skin_palette_content_key(&joints),
+            "NaN payload bits are content"
+        );
+        let mut capped = vec![JointMatrix::identity(); MAX_JOINTS_PER_SKIN + 1];
+        let uploaded = skin_palette_content_key(&capped[..MAX_JOINTS_PER_SKIN]);
+        capped[MAX_JOINTS_PER_SKIN] = JointMatrix::translation(2.0, 3.0, 4.0);
+        assert_eq!(
+            uploaded,
+            skin_palette_content_key(&capped),
+            "unuploaded tail is ignored"
+        );
+    }
+
+    #[test]
+    #[ignore = "diagnostic CPU measurement; no timing assertion"]
+    fn skin_palette_content_key_cost() {
+        for count in [0, 2, 64, MAX_JOINTS_PER_SKIN] {
+            let joints = vec![JointMatrix::identity(); count];
+            let start = std::time::Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(skin_palette_content_key(std::hint::black_box(&joints)));
+            }
+            eprintln!(
+                "skin content: {count} joints, {:.1} ns/palette, 100000 iterations, CPU only",
+                start.elapsed().as_nanos() as f64 / 100_000.0
+            );
+        }
     }
 }

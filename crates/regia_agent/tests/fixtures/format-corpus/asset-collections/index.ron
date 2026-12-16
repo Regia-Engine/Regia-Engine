@@ -4,6 +4,12 @@
         (
             version: 1,
             file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture plus the documented example (before the v2 bump)",
+            exercises: "v1 flat, uncolored collections, favorites and folder colors (v2 adds parent, color, include_children)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
             origin: "frozen copy of the fuzz-target registry fixture plus the documented example",
             exercises: "the current version: what the editor writes today must stay readable",
         ),

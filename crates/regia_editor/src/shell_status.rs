@@ -458,25 +458,27 @@ pub fn quick_settings(ui: &mut egui::Ui, world: &mut World) {
     {
         let _ = crate::command_palette::run(world, "view.toggle_realtime");
     }
-    // The main viewport's show flags and preview sun: its Show menu (`editor.set_viewport`).
+    // The main viewport's active pane show flags and preview sun: its Show menu (`editor.set_viewport`).
     let mut layout = world
         .get_resource_or_insert_with(crate::views::ViewportLayout::default)
         .clone();
-    let show_before = layout.show;
+    let show = &mut layout.active_display_mut().show;
+    let show_before = *show;
     ui.horizontal_wrapped(|ui| {
-        parity::action_toggle(ui, &parity::QUICK_SHOW_GRID, &mut layout.show.grid);
-        parity::action_toggle(ui, &parity::QUICK_SHOW_ICONS, &mut layout.show.icons);
-        parity::action_toggle(ui, &parity::QUICK_SHOW_BOUNDS, &mut layout.show.bounds);
-        parity::action_toggle(ui, &parity::QUICK_SHOW_COLLIDERS, &mut layout.show.colliders);
-        parity::action_toggle(ui, &parity::QUICK_SHOW_STATS, &mut layout.show.stats);
+        parity::action_toggle(ui, &parity::QUICK_SHOW_GRID, &mut show.grid);
+        parity::action_toggle(ui, &parity::QUICK_SHOW_ICONS, &mut show.icons);
+        parity::action_toggle(ui, &parity::QUICK_SHOW_BOUNDS, &mut show.bounds);
+        parity::action_toggle(ui, &parity::QUICK_SHOW_COLLIDERS, &mut show.colliders);
+        parity::action_toggle(ui, &parity::QUICK_SHOW_STATS, &mut show.stats);
     });
-    parity::action_toggle(ui, &parity::QUICK_PREVIEW_SUN, &mut layout.show.preview_light).on_hover_text(tr!(
+    parity::action_toggle(ui, &parity::QUICK_PREVIEW_SUN, &mut show.preview_light).on_hover_text(tr!(
         "ed-shell-status-light-the-viewport-with-a",
         "Light the viewport with a preview sun and sky when the level has no sun"
     ));
-    if layout.show != show_before {
+    if *show != show_before {
         world.insert_resource(layout);
     }
+    crate::preview_sun::open_button(ui, world);
     ui.separator();
     // Autosave: Preferences ▸ Autosave interval (0 = off; on restores the default interval).
     let mut prefs = world

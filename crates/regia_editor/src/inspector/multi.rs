@@ -375,6 +375,23 @@ pub(crate) fn extension_changes(original: &dyn PartialReflect, edited: &dyn Part
         .collect()
 }
 
+/// [`extension_changes`] when a clone of the sample exists. Without one, a whole-value change is
+/// recorded only when `fallback_whole` says the drawer or a reflected row edited the sample.
+fn extension_edit_changes(
+    original: Option<&dyn PartialReflect>,
+    edited: &dyn PartialReflect,
+    fallback_whole: bool,
+) -> Vec<Change> {
+    match original {
+        Some(original) => extension_changes(original, edited),
+        None if fallback_whole => vec![Change {
+            path: String::new(),
+            discrete: true,
+        }],
+        None => Vec::new(),
+    }
+}
+
 fn mixed_paths(sample: &dyn PartialReflect, others: &[&dyn PartialReflect]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for other in others {
@@ -825,6 +842,83 @@ fn instance_root(world: &World, entity: Entity) -> Option<Entity> {
     None
 }
 
+/// The authored instance root whose `PrefabInstance.overrides` stores level- or parent-authored
+/// edits for `entity` (and is written by `snapshot_scene`): the outermost ancestor carrying
+/// `PrefabInstance` without `PrefabLink`.
+fn override_owner_root(world: &World, entity: Entity) -> Option<Entity> {
+    let nearest = instance_root(world, entity)?;
+    Some(outermost_root(world, nearest))
+}
+
+/// Local ids of every nested prefab instance strictly between `scope_root` and `entity`,
+/// outermost first (`PrefabOverride.via`).
+pub(crate) fn via_chain_below(world: &World, scope_root: Entity, entity: Entity) -> Vec<u128> {
+    let mut chain = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cursor = entity;
+    for _ in 0..256 {
+        let Some(parent) = world.get::<ChildOf>(cursor).map(ChildOf::parent) else {
+            break;
+        };
+        if parent == scope_root || !seen.insert(parent) {
+            break;
+        }
+        if world.get::<PrefabInstance>(parent).is_some()
+            && let Some(link) = world.get::<PrefabLink>(parent)
+        {
+            chain.push(link.local_id);
+        }
+        cursor = parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Returns a `via` path for `entity` below `scope_root` when more than one entity below
+/// `scope_root` shares `local_id`, or an empty path when `local_id` is unique.
+pub(crate) fn via_if_ambiguous(
+    world: &World,
+    scope_root: Entity,
+    entity: Entity,
+    local_id: u128,
+) -> Vec<u128> {
+    if local_id_unique_below(world, scope_root, local_id) {
+        Vec::new()
+    } else {
+        via_chain_below(world, scope_root, entity)
+    }
+}
+
+/// Whether `entity`'s ancestors strictly below `scope_root` carry the local ids of `via` in
+/// order (outermost first, matching `regia_scene::prefab::reached_via`). Empty `via` matches
+/// every entity under `scope_root`.
+pub(crate) fn entity_matches_via(world: &World, scope_root: Entity, entity: Entity, via: &[u128]) -> bool {
+    if via.is_empty() {
+        return true;
+    }
+    let mut wanted = via.iter().rev().peekable();
+    let mut seen = BTreeSet::new();
+    let mut cursor = entity;
+    for _ in 0..256 {
+        let Some(parent) = world.get::<ChildOf>(cursor).map(ChildOf::parent) else {
+            break;
+        };
+        if parent == scope_root || !seen.insert(parent) {
+            break;
+        }
+        if let (Some(&&next), Some(link)) = (wanted.peek(), world.get::<PrefabLink>(parent))
+            && next == link.local_id
+        {
+            wanted.next();
+            if wanted.peek().is_none() {
+                return true;
+            }
+        }
+        cursor = parent;
+    }
+    false
+}
+
 fn value_ron(world: &World, value: &dyn PartialReflect) -> Result<String, EditError> {
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
@@ -839,11 +933,13 @@ fn upsert_override(
     component: &str,
     path: &str,
     value: String,
+    via: Vec<u128>,
 ) {
     if let Some(existing) = overrides.iter_mut().find(|entry| {
         entry.target == target
             && components_match(&entry.component, component)
             && paths_match(&entry.path, path)
+            && entry.via == via
     }) {
         existing.component = component.to_string();
         existing.path = path.to_string();
@@ -854,7 +950,7 @@ fn upsert_override(
             component: component.to_string(),
             path: path.to_string(),
             value,
-            via: Vec::new(),
+            via,
         });
     }
 }
@@ -869,9 +965,10 @@ fn note_override(
     let Some(link) = world.get::<PrefabLink>(entity).copied() else {
         return Ok(());
     };
-    let Some(root) = instance_root(world, entity) else {
+    let Some(root) = override_owner_root(world, entity) else {
         return Ok(());
     };
+    let via = via_if_ambiguous(world, root, entity, link.local_id);
     let ron = value_ron(world, value)?;
     let override_path = dot_path(path);
     let Some(mut instance) = world.get_mut::<PrefabInstance>(root) else {
@@ -883,6 +980,7 @@ fn note_override(
         component,
         &override_path,
         ron,
+        via,
     );
     Ok(())
 }
@@ -890,7 +988,7 @@ fn note_override(
 fn snapshot_roots(world: &World, entities: &[Entity]) -> BTreeMap<u64, Vec<OverrideEntry>> {
     let mut roots = BTreeMap::new();
     for entity in entities {
-        let Some(root) = instance_root(world, *entity) else {
+        let Some(root) = override_owner_root(world, *entity) else {
             continue;
         };
         roots.entry(root.to_bits()).or_insert_with(|| {
@@ -935,9 +1033,10 @@ pub fn prefab_override_commands(
         let Some(link) = world.get::<PrefabLink>(entity).copied() else {
             continue;
         };
-        let Some(root) = instance_root(world, entity) else {
+        let Some(root) = override_owner_root(world, entity) else {
             continue;
         };
+        let via = via_if_ambiguous(world, root, entity, link.local_id);
         let value = value_ron(world, write.new.as_ref())?;
         upsert_override(
             after.entry(root.to_bits()).or_default(),
@@ -945,6 +1044,7 @@ pub fn prefab_override_commands(
             &full,
             &dot_path(&write.path),
             value,
+            via,
         );
     }
     let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
@@ -1167,9 +1267,10 @@ fn commit_writes(
         let Some(link) = world.get::<PrefabLink>(*entity) else {
             continue;
         };
-        let Some(root) = instance_root(world, *entity) else {
+        let Some(root) = override_owner_root(world, *entity) else {
             continue;
         };
+        let via = via_if_ambiguous(world, root, *entity, link.local_id);
         let value = value_ron(world, command.new.as_ref())?;
         upsert_override(
             after.entry(root.to_bits()).or_default(),
@@ -1177,6 +1278,7 @@ fn commit_writes(
             full,
             &dot_path(&command.path),
             value,
+            via,
         );
     }
     let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
@@ -1686,6 +1788,12 @@ fn modified_union(
     let _span = tracing::trace_span!(target: "regia_editor", "inspector_multi_modified").entered();
     let mut union = BTreeSet::new();
     for (entity, value) in values {
+        if component == crate::lua_inspector::TYPE_PATH
+            && let Some(props) = crate::lua_inspector::modified_props(world, *entity, value.as_ref())
+        {
+            union.extend(props);
+            continue;
+        }
         match super::defaults::baseline(world, *entity, component) {
             Some((_, base)) => union.extend(super::defaults::modified_paths(value.as_ref(), base.as_ref())),
             None if fallback_all => union.extend(super::defaults::all_leaf_paths(value.as_ref())),
@@ -1696,8 +1804,9 @@ fn modified_union(
 }
 
 /// The search / **Modified only** row filter of `component` on a multi-selection (P-110, P-116):
-/// search hits on the shown sample (`primary` when it has the component), and a field counts as
-/// modified when it differs from its baseline on any selected entity. `None` when no filter is on
+/// search hits on the shown sample (`primary` when it has the component), a field counts as
+/// modified when it differs from its baseline on any selected entity, and with the differs-only
+/// filter a field is kept when its value is not the same on every holder. `None` when no filter is on
 /// or no entity has the component.
 #[must_use]
 pub fn multi_row_filter(
@@ -1728,7 +1837,25 @@ pub fn multi_row_filter(
             world, component, &values, true,
         )));
     }
-    Some(filter)
+    if search.differs_only {
+        let others: Vec<&dyn PartialReflect> = values
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != sample_at)
+            .map(|(_, (_, other))| other.as_ref())
+            .collect();
+        let differs = if component == crate::lua_inspector::TYPE_PATH {
+            crate::lua_inspector::differing_props(value.as_ref(), &others)
+        } else {
+            None
+        };
+        filter.differs = Some(super::search::PathSet::new(
+            differs.unwrap_or_else(|| mixed_paths(value.as_ref(), &others)),
+        ));
+    }
+    Some(super::search::restrict_to_extension_fields(
+        world, component, filter,
+    ))
 }
 
 /// The frame component actions last ran in on a multi-selection (a click runs once per frame even
@@ -1812,8 +1939,82 @@ pub fn component_ui_multi_filtered(
     let reset_modified = modified_union(world, component, &clones, false);
     let (sample, mut edited) = clones.swap_remove(sample_at);
     if let Some((owner, draw)) = crate::extension::panel::inspector_for(world, component) {
-        drop(registry);
         ui.small(tr!("ed-inspector-drawn-by", "drawn by { $owner }", owner = owner));
+        // The fields the extension registered are drawn as reflected rows when a filter is on or
+        // one of them is pinned, the same as a single selection. The custom widget has no rows,
+        // so a filter replaces it; pins alone keep it under the pinned section.
+        let fields = crate::extension::panel::inspector_fields(world, component).unwrap_or_default();
+        let full = registry
+            .get_with_type_path(component)
+            .or_else(|| registry.get_with_short_type_path(component))
+            .map(|registration| registration.type_info().type_path().to_owned())
+            .unwrap_or_else(|| component.to_owned());
+        let pins: Vec<String> = world
+            .get_resource::<super::pinned::InspectorPins>()
+            .map(|pins| {
+                pins.paths(&full)
+                    .iter()
+                    .filter(|path| fields.contains(path))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let listed = !fields.is_empty() && (filter.is_some() || !pins.is_empty());
+        if listed {
+            let original = reflect_ui::clone_value(edited.as_ref());
+            let mut context = InspectorContext::new(component)
+                .with_assets(std::sync::Arc::clone(&assets))
+                .with_mixed(mixed.iter().cloned())
+                .with_filter(filter.clone())
+                .with_pinned(pins.clone());
+            if !pins.is_empty() {
+                super::pinned::pinned_section(ui, &registry, &mut context, edited.as_mut(), component, &pins);
+            }
+            if let Some(row_filter) = &filter {
+                let shown: Vec<String> = fields
+                    .iter()
+                    .filter(|path| row_filter.row_visible(path))
+                    .cloned()
+                    .collect();
+                super::pinned::field_rows(
+                    ui,
+                    &registry,
+                    &mut context,
+                    edited.as_mut(),
+                    super::pinned::ExtensionRows {
+                        component,
+                        paths: &shown,
+                        pinned: &pins,
+                    },
+                    Some(row_filter),
+                );
+            }
+            let row_edits = !context.take_changes().is_empty();
+            let pin_requests = context.take_pin_requests();
+            drop(context);
+            drop(registry);
+            // A pin pick is one input event and setting a pin is idempotent, including on the
+            // grid pass egui discards.
+            for (path, on) in pin_requests {
+                if let Err(err) = super::pinned::set_pin(world, &full, &path, on) {
+                    tracing::warn!(target: "regia_editor", "pin field: {err}");
+                }
+            }
+            let drew = filter.is_none() && draw(ui, edited.as_mut());
+            // Write only the fields that changed, so the other holders keep their own values.
+            let changes = extension_edit_changes(original.as_deref(), edited.as_ref(), drew || row_edits);
+            if ui.ctx().will_discard() {
+                return changes;
+            }
+            if !changes.is_empty()
+                && let Err(err) = commit_widget_changes(world, &holders, component, edited.as_ref(), &changes)
+            {
+                tracing::warn!(target: "regia_editor", "inspector edit: {err}");
+            }
+            prefab_override_controls(ui, world, &holders, component, &BTreeSet::new());
+            return changes;
+        }
+        drop(registry);
         let original = reflect_ui::clone_value(edited.as_ref());
         if !draw(ui, edited.as_mut()) {
             prefab_override_controls(ui, world, &holders, component, &BTreeSet::new());
@@ -1821,13 +2022,7 @@ pub fn component_ui_multi_filtered(
         }
         // The extension edits the sample's whole value. Write only the fields it changed, so the
         // other holders keep their own values everywhere else.
-        let changes = match original {
-            Some(original) => extension_changes(original.as_ref(), edited.as_ref()),
-            None => vec![Change {
-                path: String::new(),
-                discrete: true,
-            }],
-        };
+        let changes = extension_edit_changes(original.as_deref(), edited.as_ref(), true);
         if changes.is_empty() {
             prefab_override_controls(ui, world, &holders, component, &BTreeSet::new());
             return changes;
@@ -1860,6 +2055,8 @@ pub fn component_ui_multi_filtered(
         .with_field_tools(tools)
         .with_thumbnails(world.remove_resource::<crate::thumb_cache::ThumbCache>())
         .with_pickers(super::picker_links::links(world, Some(sample), component));
+    context.enable_fill_down();
+    super::fill_down::update_drag_order(ui.ctx(), world, sample, component);
     InspectorUi::new(&registry, &mut context).ui_for_reflect_with_options(
         edited.as_mut(),
         ui,
@@ -1915,6 +2112,19 @@ pub fn component_ui_multi_filtered(
         &linked,
     ) {
         tracing::warn!(target: "regia_editor", "inspector edit: {err}");
+    }
+    // Fill-down reads its source value and field list from the first entity, so it leads with the
+    // sample the Inspector shows and the drag payload names.
+    let fill_order: Vec<Entity> = std::iter::once(sample)
+        .chain(holders.iter().copied().filter(|holder| *holder != sample))
+        .collect();
+    super::fill_down::controls_multi(ui, world, &fill_order, component);
+    for (source, through) in context.take_fill_down_requests() {
+        if let Err(error) =
+            super::fill_down::apply_range_multi(world, &fill_order, component, &source, &through)
+        {
+            super::clipboard::notify(world, error.message, true);
+        }
     }
     // `@Button` fields and the action row run on every holder, once per frame (P-130).
     let mut actions = context.take_action_requests();
@@ -2149,31 +2359,119 @@ fn link_and_root(world: &World, entity: Entity) -> Result<(PrefabLink, Entity), 
     Ok((link, root))
 }
 
-fn find_override<'a>(
+/// The entry of `instance.overrides` that gives `entity`'s `component.path` its value, with its
+/// index in the list: the last one that addresses `entity`. The loader applies the matching
+/// entries in list order and a later one wins, so a wildcard entry after a `via`-scoped one
+/// still overrides the copy the scoped entry names.
+fn governing_override_on<'a>(
+    world: &World,
+    scope_root: Entity,
+    entity: Entity,
     instance: &'a PrefabInstance,
     target: u128,
     component: &str,
     path: &str,
-) -> Option<&'a OverrideEntry> {
-    instance.overrides.iter().find(|entry| {
+) -> Option<(usize, &'a OverrideEntry)> {
+    instance.overrides.iter().enumerate().rev().find(|(_, entry)| {
         entry.target == target
             && components_match(&entry.component, component)
             && paths_match(&entry.path, path)
+            && entity_matches_via(world, scope_root, entity, &entry.via)
     })
 }
 
-fn template_field(
-    template: &PrefabTemplate,
+/// Finds the live `PrefabInstance` entity that holds the override that gives `component.path` of
+/// `entity` its value, with the entry and its index in the holder's list (preferring the
+/// outermost authored root, falling back to the nearest nested root).
+fn find_override_holder(
+    world: &World,
+    entity: Entity,
     local_id: u128,
+    root: Entity,
+    component: &str,
+    path: &str,
+) -> Option<(Entity, usize, OverrideEntry)> {
+    let outer = outermost_root(world, root);
+    if let Some(instance) = world.get::<PrefabInstance>(outer)
+        && let Some((index, entry)) =
+            governing_override_on(world, outer, entity, instance, local_id, component, path)
+    {
+        return Some((outer, index, entry.clone()));
+    }
+    if root != outer
+        && let Some(instance) = world.get::<PrefabInstance>(root)
+        && let Some((index, entry)) =
+            governing_override_on(world, root, entity, instance, local_id, component, path)
+    {
+        return Some((root, index, entry.clone()));
+    }
+    None
+}
+
+/// The override that gives `component.path` of `entity` its value, and the instance root whose
+/// `PrefabInstance` holds it (`None`: no override of that field addresses `entity`, or `entity`
+/// is not inside a prefab instance). A revert drops exactly this entry.
+pub(crate) fn governing_override(
+    world: &World,
+    entity: Entity,
+    component: &str,
+    path: &str,
+) -> Option<(Entity, OverrideEntry)> {
+    let (link, root) = link_and_root(world, entity).ok()?;
+    let (holder, _, entry) = find_override_holder(world, entity, link.local_id, root, component, path)?;
+    Some((holder, entry))
+}
+
+/// Applies one serialized override entry onto a reflected component value (used when computing
+/// the resolved prefab baseline for Revert and the Overrides window).
+fn apply_ron_override_to_component(
+    component_val: &mut dyn PartialReflect,
+    path: &str,
+    ron_text: &str,
+    registry: &TypeRegistry,
+) {
+    let normalized = strip_dot(path);
+    let target_field = reflect_at_mut(component_val, normalized).ok();
+    let Some(target_field) = target_field else {
+        return;
+    };
+    let Some(reg) = target_field
+        .get_represented_type_info()
+        .and_then(|info| registry.get(info.type_id()))
+    else {
+        return;
+    };
+    if let Ok(decoded) = ReflectCodec::new(registry).from_ron_typed(ron_text, reg) {
+        let _ = target_field.try_apply(decoded.as_partial_reflect());
+    }
+}
+
+/// Resolves the prefab-side value of `component.path` on `entity`, starting from `entity`'s
+/// immediate prefab template and applying enclosing nested-record overrides and variant steps
+/// (respecting `via`) up to the outermost instance root.
+pub(crate) fn resolved_prefab_field_value(
+    world: &World,
+    entity: Entity,
     component: &str,
     path: &str,
 ) -> Result<Box<dyn PartialReflect>, EditError> {
-    let entity = template
+    let (link, root) = link_and_root(world, entity)?;
+    let outer = outermost_root(world, root);
+    let library = world.resource::<PrefabLibrary>().clone();
+    let root_asset = world
+        .get::<PrefabInstance>(root)
+        .map(PrefabInstance::prefab_guid)
+        .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
+    let resolved_root = library
+        .resolve(root_asset)
+        .map_err(|_| EditError::new("prefab_template_missing", "the prefab template is not loaded"))?;
+    let template_entity = resolved_root
+        .template
         .entities
         .iter()
-        .find(|entity| entity.local_id.as_u128() == local_id)
+        .find(|item| item.local_id.as_u128() == link.local_id)
         .ok_or_else(|| EditError::new("prefab_template_missing", "the prefab has no such entity"))?;
-    let (_, baked) = entity
+    let (_, baked) = template_entity
         .components
         .iter()
         .find(|(type_path, _)| components_match(type_path, component))
@@ -2189,22 +2487,189 @@ fn template_field(
             "the template component is not a reflected value",
         ));
     };
+    let registry_handle = world.resource::<AppTypeRegistry>().clone();
+    let registry = registry_handle.read();
+    let mut comp = reflect_ui::clone_concrete(&registry, value.as_partial_reflect())
+        .or_else(|| must_clone(value.as_partial_reflect()).ok())
+        .ok_or_else(|| {
+            EditError::new(
+                "prefab_apply_failed",
+                "the template component could not be cloned",
+            )
+        })?;
+
+    // Collect the chain of enclosing instance roots from `root` (innermost) up to `outer`.
+    let mut chain_roots = vec![root];
+    let mut cursor = root;
+    for _ in 0..64 {
+        if cursor == outer {
+            break;
+        }
+        let Some(parent) = instance_root(world, cursor) else {
+            break;
+        };
+        chain_roots.push(parent);
+        cursor = parent;
+    }
+
+    for (idx, &inst) in chain_roots.iter().enumerate() {
+        let Some(inst_asset) = world.get::<PrefabInstance>(inst).map(PrefabInstance::prefab_guid) else {
+            continue;
+        };
+        let Ok(resolved) = library.resolve(inst_asset) else {
+            continue;
+        };
+        // If `inst` nests the previous root in the chain, apply that nested record's overrides.
+        if idx > 0 {
+            let child_inst = chain_roots[idx - 1];
+            if let Some(child_link) = world.get::<PrefabLink>(child_inst)
+                && let Some(nested) = resolved
+                    .template
+                    .entities
+                    .iter()
+                    .find(|item| item.local_id.as_u128() == child_link.local_id)
+                    .and_then(|item| item.nested.as_ref())
+            {
+                for ov in &nested.instance.overrides {
+                    let via_u128: Vec<u128> = ov.via.iter().map(|g| g.as_u128()).collect();
+                    if ov.target.as_u128() == link.local_id
+                        && components_match(&ov.component, component)
+                        && entity_matches_via(world, child_inst, entity, &via_u128)
+                    {
+                        apply_ron_override_to_component(
+                            comp.as_mut(),
+                            &ov.path,
+                            ov.value.get_ron(),
+                            &registry,
+                        );
+                    }
+                }
+            }
+        }
+        // Apply variant steps on `inst`, base-most first.
+        for step in &resolved.chain {
+            for ov in &step.edits.overrides {
+                let via_u128: Vec<u128> = ov.via.iter().map(|g| g.as_u128()).collect();
+                if ov.target.as_u128() == link.local_id
+                    && components_match(&ov.component, component)
+                    && entity_matches_via(world, inst, entity, &via_u128)
+                {
+                    apply_ron_override_to_component(comp.as_mut(), &ov.path, ov.value.get_ron(), &registry);
+                }
+            }
+        }
+    }
+
     let normalized = strip_dot(path);
     if normalized.is_empty() {
-        return must_clone(value.as_partial_reflect());
+        return Ok(comp);
     }
-    let field = value
-        .reflect_path(normalized)
-        .map_err(|_| EditError::new("path_unknown", format!("no field {normalized} on the template")))?;
+    let field = reflect_at(comp.as_ref(), normalized)?;
     must_clone(field)
 }
 
-/// Drops one override on `entity`'s instance and writes the template value back. Other instances
-/// are left alone. One undo restores the value and the override.
+/// The live entities an override entry of the instance rooted at `holder` addresses: every
+/// prefab-internal entity under `holder` with the entry's target local id whose ancestors below
+/// `holder` carry the entry's `via` path (an empty `via` addresses every copy), in entity order.
+/// The walk follows prefab-internal children only (a child the level added belongs to the level,
+/// not to the instance) and is bounded, like the loader's own work budget.
+fn entities_addressed_by(world: &World, holder: Entity, entry: &OverrideEntry) -> Vec<Entity> {
+    let mut addressed = Vec::new();
+    let mut stack: Vec<Entity> = world
+        .get::<Children>(holder)
+        .map(|children| children.iter().collect())
+        .unwrap_or_default();
+    let mut visited = 0usize;
+    while let Some(entity) = stack.pop() {
+        visited += 1;
+        if visited > 1_000_000 {
+            break;
+        }
+        let Some(link) = world.get::<PrefabLink>(entity) else {
+            continue;
+        };
+        if link.local_id == entry.target && entity_matches_via(world, holder, entity, &entry.via) {
+            addressed.push(entity);
+        }
+        if let Some(children) = world.get::<Children>(entity) {
+            stack.extend(children.iter());
+        }
+    }
+    addressed.sort_unstable();
+    addressed
+}
+
+/// Whether `prefix` is `path` itself, an ancestor of it, or the whole component.
+fn is_field_prefix(prefix: &str, path: &str) -> bool {
+    prefix.is_empty()
+        || prefix == path
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(['.', '[']))
+}
+
+/// Whether either field path is the other's ancestor (or both are the same field): an entry on
+/// one of them changes what the other's field shows once the loader has applied it.
+fn paths_touch(a: &str, b: &str) -> bool {
+    is_field_prefix(strip_dot(a), strip_dot(b)) || is_field_prefix(strip_dot(b), strip_dot(a))
+}
+
+/// The value `component.path` on `entity` shows once the entry at `dropped` (an index into
+/// `holder`'s live list, which still holds it) is gone: the prefab's resolved value (template,
+/// enclosing nested records and variant steps), then every remaining entry that addresses
+/// `entity` and touches `path` or one of its ancestors, applied in list order as the loader
+/// applies them. The entries of the outermost root come last, when `holder` is a nested root:
+/// the loader applies the outer instance's record after the nested ones.
+/// [`resolved_prefab_field_value`] leaves the authored entries out on purpose, so dropping one
+/// of several entries of one field must fold the others back in, or the live value and a reload
+/// disagree.
+fn value_after_drop(
+    world: &World,
+    entity: Entity,
+    holder: Entity,
+    component: &str,
+    path: &str,
+    dropped: usize,
+) -> Result<Box<dyn PartialReflect>, EditError> {
+    let (link, root) = link_and_root(world, entity)?;
+    let mut component_value = resolved_prefab_field_value(world, entity, component, "")?;
+    let registry_handle = world.resource::<AppTypeRegistry>().clone();
+    let registry = registry_handle.read();
+    let outer = outermost_root(world, root);
+    let scopes: &[Entity] = if root == outer { &[outer] } else { &[root, outer] };
+    for &scope in scopes {
+        let Some(instance) = world.get::<PrefabInstance>(scope) else {
+            continue;
+        };
+        for (position, entry) in instance.overrides.iter().enumerate() {
+            if (scope == holder && position == dropped)
+                || entry.target != link.local_id
+                || !components_match(&entry.component, component)
+                || !paths_touch(&entry.path, path)
+                || !entity_matches_via(world, scope, entity, &entry.via)
+            {
+                continue;
+            }
+            apply_ron_override_to_component(component_value.as_mut(), &entry.path, &entry.value, &registry);
+        }
+    }
+    let normalized = strip_dot(path);
+    if normalized.is_empty() {
+        return Ok(component_value);
+    }
+    must_clone(reflect_at(component_value.as_ref(), normalized)?)
+}
+
+/// Drops the override that gives `entity`'s `component.path` its value and writes back what the
+/// remaining overrides give: the prefab's value, or the value of another entry that still
+/// addresses the field (a wildcard entry beside a `via`-scoped one, in either order). Every live
+/// entity the dropped entry addressed is updated the same way (a wildcard entry addresses each
+/// copy of a nested prefab), so the live world equals a save and a reload of the level. Other
+/// instances are left alone. One undo restores every value and the override.
 ///
 /// # Errors
 /// [`EditError`] with `not_prefab_instance`, `override_absent`, `prefab_template_missing`,
-/// `path_unknown`, `feed_owned` or `prefab_apply_failed`.
+/// `path_unknown`, `feed_owned` or `prefab_apply_failed`; nothing is changed then.
 pub fn revert_prefab_override(
     world: &mut World,
     entity: Entity,
@@ -2214,51 +2679,48 @@ pub fn revert_prefab_override(
     require_alive(world, &[entity])?;
     refuse_feed_owned(world, &[entity])?;
     let (link, root) = link_and_root(world, entity)?;
-    let instance = world
-        .get::<PrefabInstance>(root)
-        .cloned()
-        .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
-    let entry = find_override(&instance, link.local_id, component, path)
-        .cloned()
+    let (holder, dropped, entry) = find_override_holder(world, entity, link.local_id, root, component, path)
         .ok_or_else(|| EditError::new("override_absent", "that field has no override on this instance"))?;
-    let library = world.resource::<PrefabLibrary>().clone();
-    let template = library
-        .get(regia_core::id::Guid::from_u128(instance.prefab))
-        .cloned()
-        .ok_or_else(|| EditError::new("prefab_template_missing", "the prefab template is not loaded"))?;
-    let baked = template_field(&template, link.local_id, component, &entry.path)?;
+    // Every value resolves before anything is written, so a failure changes nothing.
+    let mut targets = entities_addressed_by(world, holder, &entry);
+    if !targets.contains(&entity) {
+        targets.push(entity);
+    }
+    refuse_feed_owned(world, &targets)?;
     let reflect_path = strip_dot(&entry.path).to_string();
-    let full = full_type_path(world, component).unwrap_or(entry.component.clone());
+    let full = full_type_path(world, component).unwrap_or_else(|| entry.component.clone());
     let name = if full.is_empty() { component } else { full.as_str() };
-    let mut property =
-        SetProperty::capture(world, entity, name, &reflect_path, baked).map_err(map_command)?;
-    property.coalesce = false;
-    property.apply(world);
-    let old = instance.overrides.clone();
+    let mut commands: Vec<Box<dyn EditorCommand>> = Vec::with_capacity(targets.len() + 1);
+    for &target in &targets {
+        let value = value_after_drop(world, target, holder, component, &entry.path, dropped)?;
+        let mut property =
+            SetProperty::capture(world, target, name, &reflect_path, value).map_err(map_command)?;
+        property.coalesce = false;
+        commands.push(Box::new(property));
+    }
+    for command in &mut commands {
+        command.apply(world);
+    }
+    let old = world
+        .get::<PrefabInstance>(holder)
+        .map(|instance| instance.overrides.clone())
+        .unwrap_or_default();
     let mut new = old.clone();
-    new.retain(|candidate| {
-        !(candidate.target == link.local_id
-            && components_match(&candidate.component, component)
-            && paths_match(&candidate.path, path))
-    });
-    if let Some(mut live) = world.get_mut::<PrefabInstance>(root) {
+    // The list was read moments ago; a holder that lost the entry meanwhile keeps its list.
+    if dropped < new.len() {
+        new.remove(dropped);
+    }
+    if let Some(mut live) = world.get_mut::<PrefabInstance>(holder) {
         live.overrides.clone_from(&new);
     }
-    let undo_depth = push_applied(
-        world,
-        vec![
-            Box::new(property),
-            Box::new(SetPrefabOverrides {
-                entity: root.to_bits(),
-                old,
-                new,
-            }),
-        ],
-        format!("Revert {component}.{path}"),
-        true,
-    );
+    commands.push(Box::new(SetPrefabOverrides {
+        entity: holder.to_bits(),
+        old,
+        new,
+    }));
+    let undo_depth = push_applied(world, commands, format!("Revert {component}.{path}"), true);
     Ok(EditReport {
-        edited: vec![entity.to_bits()],
+        edited: targets.iter().map(|target| target.to_bits()).collect(),
         skipped: Vec::new(),
         undo_depth,
     })
@@ -2295,37 +2757,26 @@ pub fn apply_prefab_override(
     require_alive(world, &[entity])?;
     refuse_feed_owned(world, &[entity])?;
     let (link, root) = link_and_root(world, entity)?;
+    let (holder, _, entry) = find_override_holder(world, entity, link.local_id, root, component, path)
+        .ok_or_else(|| EditError::new("override_absent", "that field has no override on this instance"))?;
     let instance = world
         .get::<PrefabInstance>(root)
         .cloned()
         .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
-    let entry = find_override(&instance, link.local_id, component, path)
-        .cloned()
-        .ok_or_else(|| EditError::new("override_absent", "that field has no override on this instance"))?;
     // A prefab with a file in the open project: write the outermost instance's file (ADR-7203).
     let outer = outermost_root(world, root);
     let outer_asset = world
         .get::<PrefabInstance>(outer)
         .map_or(instance.prefab_guid(), PrefabInstance::prefab_guid);
     // A variant with a file in the open project: the override goes into its `.variant.ron`
-    // (ADR-7263); the base file is not touched.
+    // (ADR-7263); the base file is not touched. When a nested prefab appears more than once in
+    // the variant's base, `via` picks this copy (scene format 16, prefab-variant format 2).
     if let Some(variant_path) = variant_file_of(world, outer_asset) {
-        // An override on a prefab nested inside the variant instance goes into the variant's
-        // edit list too (KI-ED-033): a variant step's override reaches every entity of its target
-        // local id in the resolved subtree, nested prefabs included, after the nested records'
-        // own overrides. Refused only when that local id is not one entity of the instance (the
-        // same prefab nested twice), where the step would set both copies.
-        if root != outer && !local_id_unique_below(world, outer, link.local_id) {
-            return Err(EditError::new(
-                "prefab_apply_failed",
-                "the override is on a prefab nested more than once inside this variant: a variant override would set every copy; apply it to the nested prefab or the base instead",
-            ));
-        }
         return apply_override_to_variant(
             world,
             FileApply {
                 entity,
-                root,
+                override_holder: holder,
                 outer,
                 local_id: link.local_id,
                 entry: &entry,
@@ -2342,7 +2793,7 @@ pub fn apply_prefab_override(
             world,
             FileApply {
                 entity,
-                root,
+                override_holder: holder,
                 outer,
                 local_id: link.local_id,
                 entry: &entry,
@@ -2461,14 +2912,18 @@ pub fn apply_prefab_override(
     }
     drop(registry);
     drop(library);
-    let old = instance.overrides.clone();
+    let old = world
+        .get::<PrefabInstance>(holder)
+        .map(|i| i.overrides.clone())
+        .unwrap_or_default();
     let mut new = old.clone();
     new.retain(|candidate| {
         !(candidate.target == link.local_id
             && components_match(&candidate.component, component)
-            && paths_match(&candidate.path, path))
+            && paths_match(&candidate.path, path)
+            && candidate.via == entry.via)
     });
-    if let Some(mut live) = world.get_mut::<PrefabInstance>(root) {
+    if let Some(mut live) = world.get_mut::<PrefabInstance>(holder) {
         live.overrides.clone_from(&new);
     }
     world.resource_mut::<PrefabLibrary>().insert(new_template);
@@ -2481,7 +2936,7 @@ pub fn apply_prefab_override(
                 new: file,
             }),
             Box::new(SetPrefabOverrides {
-                entity: root.to_bits(),
+                entity: holder.to_bits(),
                 old,
                 new,
             }),
@@ -2584,50 +3039,60 @@ pub struct ApplyChoice {
     pub file: std::path::PathBuf,
 }
 
-/// Whether a variant step of `steps` overrides `component.path` (or the whole component) of the
-/// prefab entity `target`: an Apply below those steps would not show through them.
+/// Identifies one live prefab entity and field for override shadow/lookup checks.
+#[derive(Clone, Copy)]
+struct FieldTarget<'a> {
+    entity: Entity,
+    local_id: u128,
+    component: &'a str,
+    path: &'a str,
+}
+
+/// Whether a variant step of `steps` overrides `field` (or the whole component) of `field.entity`
+/// (respecting `via` below `scope_root`): an Apply below those steps would not show through them.
 fn shadowed_by_steps(
+    world: &World,
+    scope_root: Entity,
     library: &PrefabLibrary,
     steps: &[regia_core::id::Guid],
-    target: regia_core::id::Guid,
-    component: &str,
-    path: &str,
+    field: FieldTarget<'_>,
 ) -> bool {
     steps.iter().any(|step| {
-        library.variant(*step).is_some_and(|derived| {
-            derived.edits.overrides.iter().any(|existing| {
-                existing.target == target
-                    && components_match(&existing.component, component)
-                    && (paths_match(&existing.path, path) || strip_dot(&existing.path).is_empty())
-            })
-        })
+        library
+            .variant(*step)
+            .is_some_and(|derived| overrides_field_for(world, scope_root, &derived.edits.overrides, field))
     })
 }
 
-/// Whether `overrides` holds an override of `component.path` (or of the whole component) on the
-/// prefab entity `local_id`.
-fn overrides_field(
+/// Whether `overrides` holds an override of `field` (or of the whole component) whose `via`
+/// matches `field.entity` below `scope_root`.
+fn overrides_field_for(
+    world: &World,
+    scope_root: Entity,
     overrides: &[regia_scene::format::PrefabOverride],
-    local_id: u128,
-    component: &str,
-    path: &str,
+    field: FieldTarget<'_>,
 ) -> bool {
     overrides.iter().any(|existing| {
-        existing.target.as_u128() == local_id
-            && components_match(&existing.component, component)
-            && (paths_match(&existing.path, path) || strip_dot(&existing.path).is_empty())
+        if existing.target.as_u128() != field.local_id
+            || !components_match(&existing.component, field.component)
+            || !(paths_match(&existing.path, field.path) || strip_dot(&existing.path).is_empty())
+        {
+            return false;
+        }
+        let via_u128: Vec<u128> = existing.via.iter().map(|g| g.as_u128()).collect();
+        entity_matches_via(world, scope_root, field.entity, &via_u128)
     })
 }
 
 /// Whether the added-child record `nested` (searched through `children` and the added children
-/// of their own instance records) instantiates a prefab with an override of `component.path` on
-/// `local_id`: a variant that adds the nested instance as a child and overrides the field there.
+/// of their own instance records) instantiates a prefab with an override of `field`: a variant
+/// that adds the nested instance as a child and overrides the field there.
 fn added_child_overrides(
+    world: &World,
+    nested_root: Entity,
     children: &[SceneEntity],
     nested: u128,
-    local_id: u128,
-    component: &str,
-    path: &str,
+    field: FieldTarget<'_>,
 ) -> bool {
     let mut stack: Vec<&SceneEntity> = children.iter().collect();
     // A bounded walk: records are data from files.
@@ -2637,7 +3102,7 @@ fn added_child_overrides(
         };
         if let Some(instance) = &child.prefab_instance {
             if child.guid.as_u128() == nested
-                && overrides_field(&instance.overrides, local_id, component, path)
+                && overrides_field_for(world, nested_root, &instance.overrides, field)
             {
                 return true;
             }
@@ -2647,20 +3112,13 @@ fn added_child_overrides(
     false
 }
 
-/// Whether a prefab that nests the instance `root` (up to `outer`) overrides `component.path` of
-/// `local_id`: a value written into `root`'s own prefab would not show through it. Each nesting
-/// instance is resolved through its variant chain: a variant step's edit list that overrides the
-/// field (the shadow [`shadowed_by_steps`] finds for the base), a variant step's added child that
-/// is this nested instance and overrides the field, or the template at the bottom of the chain
-/// whose nested instance record overrides it.
-fn nested_record_overrides(
-    world: &World,
-    root: Entity,
-    outer: Entity,
-    local_id: u128,
-    component: &str,
-    path: &str,
-) -> bool {
+/// Whether a prefab that nests the instance `root` (up to `outer`) overrides `field`: a value
+/// written into `root`'s own prefab would not show through it. Each nesting instance is resolved
+/// through its variant chain: a variant step's edit list that overrides the field (matching
+/// `field.entity`'s `via`), a variant step's added child that is this nested instance and
+/// overrides the field, or the template at the bottom of the chain whose nested instance record
+/// overrides it.
+fn nested_record_overrides(world: &World, root: Entity, outer: Entity, field: FieldTarget<'_>) -> bool {
     let Some(library) = world.get_resource::<PrefabLibrary>() else {
         return false;
     };
@@ -2681,13 +3139,13 @@ fn nested_record_overrides(
             .unwrap_or_default();
         let by_variant = chain.iter().any(|step| {
             library.variant(*step).is_some_and(|variant| {
-                overrides_field(&variant.edits.overrides, local_id, component, path)
+                overrides_field_for(world, parent, &variant.edits.overrides, field)
                     || added_child_overrides(
+                        world,
+                        cursor,
                         &variant.edits.added_children,
                         link.local_id,
-                        local_id,
-                        component,
-                        path,
+                        field,
                     )
             })
         });
@@ -2701,7 +3159,7 @@ fn nested_record_overrides(
                     .find(|item| item.local_id.as_u128() == link.local_id)
             })
             .and_then(|item| item.nested.as_ref())
-            .is_some_and(|nested| overrides_field(&nested.instance.overrides, local_id, component, path));
+            .is_some_and(|nested| overrides_field_for(world, cursor, &nested.instance.overrides, field));
         if by_variant || by_template {
             return true;
         }
@@ -2711,7 +3169,9 @@ fn nested_record_overrides(
 }
 
 /// Whether the live entity `member` takes its value from `asset`: an instance above it is of
-/// `asset`, or of a variant built on `asset` whose steps leave the field alone.
+/// `asset`, or of a variant built on `asset` whose steps leave the field alone. When `scope_via`
+/// is non-empty, `member` must also sit under those ancestor local ids below that instance of
+/// `asset` (so an Apply to one nested copy only updates the matching copy in other instances).
 fn follows_asset(
     world: &World,
     library: &PrefabLibrary,
@@ -2719,25 +3179,30 @@ fn follows_asset(
     asset: regia_core::id::Guid,
     component: &str,
     path: &str,
+    scope_via: &[u128],
 ) -> bool {
     let Some(link) = world.get::<PrefabLink>(member) else {
         return false;
     };
-    ancestors(world, member).into_iter().any(|at| {
-        world.get::<PrefabInstance>(at).is_some_and(|instance| {
+    let field = FieldTarget {
+        entity: member,
+        local_id: link.local_id,
+        component,
+        path,
+    };
+    ancestors(world, member).into_iter().any(|inst| {
+        world.get::<PrefabInstance>(inst).is_some_and(|instance| {
             let chain = library.variant_chain(instance.prefab_guid());
-            chain
-                .iter()
-                .position(|step| *step == asset)
-                .is_some_and(|at| !shadowed_by_steps(library, &chain[..at], link.guid(), component, path))
+            chain.iter().position(|step| *step == asset).is_some_and(|pos| {
+                !shadowed_by_steps(world, inst, library, &chain[..pos], field)
+                    && entity_matches_via(world, inst, member, scope_via)
+            })
         })
     })
 }
 
 /// The valid Apply targets of the override of `component.path` on `entity`, in picker order,
-/// and the one [`apply_prefab_override`] picks by itself (`None` when it picks none of them: the
-/// session-only Apply, or an override on a prefab nested more than once inside a variant
-/// instance).
+/// and the one [`apply_prefab_override`] picks by itself (`None` for the session-only Apply).
 #[must_use]
 pub fn prefab_apply_targets(
     world: &World,
@@ -2758,8 +3223,14 @@ pub fn prefab_apply_targets(
     ) else {
         return (choices, None);
     };
+    let field = FieldTarget {
+        entity,
+        local_id: link.local_id,
+        component,
+        path,
+    };
     if root != outer
-        && !nested_record_overrides(world, root, outer, link.local_id, component, path)
+        && !nested_record_overrides(world, root, outer, field)
         && let Some(file) = prefab_file_of(world, inner_asset)
     {
         choices.push(ApplyChoice {
@@ -2769,18 +3240,16 @@ pub fn prefab_apply_targets(
     }
     let mut default = None;
     if let Some(variant) = variant_file_of(world, outer_asset) {
-        if root == outer || local_id_unique_below(world, outer, link.local_id) {
-            choices.push(ApplyChoice {
-                target: ApplyTarget::Variant,
-                file: variant,
-            });
-            default = Some(ApplyTarget::Variant);
-        }
+        choices.push(ApplyChoice {
+            target: ApplyTarget::Variant,
+            file: variant,
+        });
+        default = Some(ApplyTarget::Variant);
         if let Some(library) = world.get_resource::<PrefabLibrary>() {
             let chain = library.variant_chain(outer_asset);
             if let Some((base, steps)) = chain.split_last()
                 && *base != outer_asset
-                && !shadowed_by_steps(library, steps, link.guid(), component, path)
+                && !shadowed_by_steps(world, outer, library, steps, field)
                 && let Some(file) = prefab_file_of(world, *base)
             {
                 choices.push(ApplyChoice {
@@ -2829,13 +3298,12 @@ pub fn apply_prefab_override_to(
     require_alive(world, &[entity])?;
     refuse_feed_owned(world, &[entity])?;
     let (link, root) = link_and_root(world, entity)?;
+    let (holder, _, entry) = find_override_holder(world, entity, link.local_id, root, component, path)
+        .ok_or_else(|| EditError::new("override_absent", "that field has no override on this instance"))?;
     let instance = world
         .get::<PrefabInstance>(root)
         .cloned()
         .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
-    let entry = find_override(&instance, link.local_id, component, path)
-        .cloned()
-        .ok_or_else(|| EditError::new("override_absent", "that field has no override on this instance"))?;
     let Some(choice) = choices.into_iter().find(|choice| choice.target == target) else {
         return Err(EditError::new(
             "apply_target_invalid",
@@ -2846,7 +3314,7 @@ pub fn apply_prefab_override_to(
         ));
     };
     let outer = outermost_root(world, root);
-    let (outer, asset) = match target {
+    let (target_outer, asset) = match target {
         ApplyTarget::Nested => (root, None),
         ApplyTarget::Base => {
             let outer_asset = world
@@ -2866,8 +3334,8 @@ pub fn apply_prefab_override_to(
         world,
         FileApply {
             entity,
-            root,
-            outer,
+            override_holder: holder,
+            outer: target_outer,
             local_id: link.local_id,
             entry: &entry,
             component,
@@ -2879,12 +3347,12 @@ pub fn apply_prefab_override_to(
 }
 
 /// Apply override into a variant file (spec 14 § A3, ADR-7263): the instance's override entry
-/// goes, as it is, into the variant's own edit list (`base.overrides`, replacing an override of
-/// the same field), the file is written atomically in the current format and the variant is
-/// registered again. This instance's override goes; every other live instance of the variant
-/// (or of a variant built on it) that neither overrides the field itself nor sits on a variant
-/// step that does takes the value in place. The base file is not touched. One undo puts the
-/// variant bytes, the override and the values back.
+/// goes into the variant's own edit list (`base.overrides`, with `via` when `local_id` is
+/// ambiguous below the variant instance, replacing an override of the same target/field/`via`),
+/// the file is written atomically in the current format and the variant is registered again. This
+/// instance's override goes; every other live copy matching the variant and `via` that neither
+/// overrides the field itself nor sits on a variant step that does takes the value in place. The
+/// base file is not touched. One undo puts the variant bytes, the override and the values back.
 fn apply_override_to_variant(
     world: &mut World,
     apply: FileApply<'_>,
@@ -2892,7 +3360,8 @@ fn apply_override_to_variant(
 ) -> Result<EditReport, EditError> {
     let FileApply {
         entity,
-        root,
+        override_holder,
+        outer,
         local_id,
         entry,
         component,
@@ -2906,17 +3375,24 @@ fn apply_override_to_variant(
     let mut file = regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(&old_text)
         .map_err(|err| failed(format!("cannot parse {}: {err}", file_path.display())))?;
     let target = regia_core::id::Guid::from_u128(local_id);
+    let via_u128 = via_if_ambiguous(world, outer, entity, local_id);
+    let via_guids: Vec<regia_core::id::Guid> = via_u128
+        .iter()
+        .copied()
+        .map(regia_core::id::Guid::from_u128)
+        .collect();
     file.base.overrides.retain(|existing| {
         !(existing.target == target
             && components_match(&existing.component, component)
-            && paths_match(&existing.path, path))
+            && paths_match(&existing.path, path)
+            && existing.via == via_guids)
     });
     file.base.overrides.push(regia_scene::prelude::PrefabOverride {
         target,
         component: entry.component.clone(),
         path: entry.path.clone(),
         value: raw_ron(entry.value.trim())?,
-        via: Vec::new(),
+        via: via_guids,
     });
     // Canonical text, current format version (`to_ron_string` writes what this build reads).
     file.format_version = regia_scene::prefab_variant::PREFAB_VARIANT_FORMAT_VERSION;
@@ -2933,7 +3409,7 @@ fn apply_override_to_variant(
     write.try_apply(world).map_err(failed)?;
 
     let instance = world
-        .get::<PrefabInstance>(root)
+        .get::<PrefabInstance>(override_holder)
         .cloned()
         .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
     let old = instance.overrides.clone();
@@ -2941,15 +3417,16 @@ fn apply_override_to_variant(
     new.retain(|candidate| {
         !(candidate.target == local_id
             && components_match(&candidate.component, component)
-            && paths_match(&candidate.path, path))
+            && paths_match(&candidate.path, path)
+            && candidate.via == entry.via)
     });
-    if let Some(mut live) = world.get_mut::<PrefabInstance>(root) {
+    if let Some(mut live) = world.get_mut::<PrefabInstance>(override_holder) {
         live.overrides.clone_from(&new);
     }
     let mut commands: Vec<Box<dyn EditorCommand>> = vec![
         Box::new(write),
         Box::new(SetPrefabOverrides {
-            entity: root.to_bits(),
+            entity: override_holder.to_bits(),
             old,
             new,
         }),
@@ -2966,25 +3443,31 @@ fn apply_override_to_variant(
     members.sort_unstable();
     for member in members {
         // An instance of the variant, or of a variant built on it whose own steps above this
-        // one leave the field alone. The member may sit in a prefab nested inside that instance
-        // (KI-ED-033): the instance is the nearest ancestor whose chain holds the variant.
-        let Some((chain, at)) = ancestors(world, member).into_iter().find_map(|at| {
+        // one leave the field alone. The member may sit in a prefab nested inside that instance:
+        // find the nearest ancestor whose chain holds the variant and match `via`.
+        let Some((holder_inst, chain, pos)) = ancestors(world, member).into_iter().find_map(|at| {
             let holder = world.get::<PrefabInstance>(at)?.prefab_guid();
             let chain = library.variant_chain(holder);
             let position = chain.iter().position(|step| *step == variant)?;
-            Some((chain, position))
+            Some((at, chain, position))
         }) else {
             continue;
         };
-        let shadowed = chain[..at].iter().any(|step| {
-            library.variant(*step).is_some_and(|derived| {
-                derived.edits.overrides.iter().any(|existing| {
-                    existing.target == target
-                        && components_match(&existing.component, component)
-                        && (paths_match(&existing.path, path) || strip_dot(&existing.path).is_empty())
-                })
-            })
-        });
+        if !entity_matches_via(world, holder_inst, member, &via_u128) {
+            continue;
+        }
+        let shadowed = shadowed_by_steps(
+            world,
+            holder_inst,
+            &library,
+            &chain[..pos],
+            FieldTarget {
+                entity: member,
+                local_id,
+                component,
+                path,
+            },
+        );
         if shadowed || overridden_above(world, member, local_id, component, path) {
             continue;
         }
@@ -3087,9 +3570,9 @@ fn outermost_root(world: &World, root: Entity) -> Entity {
 /// One file-backed Apply's inputs.
 struct FileApply<'a> {
     entity: Entity,
-    /// The instance root that holds the override.
-    root: Entity,
-    /// The outermost instance root: its prefab's file is written.
+    /// The instance root whose live `PrefabInstance.overrides` holds the override being applied.
+    override_holder: Entity,
+    /// The instance root whose prefab file is being written (`outer`, or `root` for `Nested`).
     outer: Entity,
     local_id: u128,
     entry: &'a OverrideEntry,
@@ -3146,7 +3629,7 @@ fn ancestors(world: &World, entity: Entity) -> Vec<Entity> {
 }
 
 /// Whether an instance above `member` (its own nested root or any enclosing one) overrides
-/// `component.path` of `local_id`, or the whole component.
+/// `component.path` of `member` (`local_id`), or the whole component, respecting `via`.
 fn overridden_above(world: &World, member: Entity, local_id: u128, component: &str, path: &str) -> bool {
     ancestors(world, member).into_iter().any(|at| {
         world.get::<PrefabInstance>(at).is_some_and(|instance| {
@@ -3154,20 +3637,22 @@ fn overridden_above(world: &World, member: Entity, local_id: u128, component: &s
                 entry.target == local_id
                     && components_match(&entry.component, component)
                     && (paths_match(&entry.path, path) || strip_dot(&entry.path).is_empty())
+                    && entity_matches_via(world, at, member, &entry.via)
             })
         })
     })
 }
 
 /// Apply override into the prefab file: the value goes into the file (the entity's record, or
-/// for an entity of a nested prefab an outer-wins override on the nested instance record), the
-/// file is written atomically in the current format, the template is baked again, this
-/// instance's override goes, and every other live instance that does not override the field
-/// takes the new value. One undo puts the file bytes, the override and the values back.
+/// for an entity of a nested prefab an outer-wins override on the nested instance record, with
+/// `via` when ambiguous), the file is written atomically in the current format, the template is
+/// baked again, this instance's override goes, and every other matching live copy that does not
+/// override the field takes the new value. One undo puts the file bytes, the override and the
+/// values back.
 fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<EditReport, EditError> {
     let FileApply {
         entity,
-        root,
+        override_holder,
         outer,
         local_id,
         entry,
@@ -3186,6 +3671,7 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
     let live_field = read_property(world, entity, &full, &reflect_path).map_err(map_command)?;
     let target = regia_core::id::Guid::from_u128(local_id);
     let registry_handle = world.resource::<AppTypeRegistry>().clone();
+    let mut scope_via: Vec<u128> = Vec::new();
     if let Some(record) = file.entities.iter_mut().find(|record| record.guid == target) {
         // The entity is the file's own: patch its component value.
         let registry = registry_handle.read();
@@ -3228,7 +3714,7 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
         // Trimmed like a parsed file's values, so the written bytes parse back to the same text.
         record.components.insert(key, raw_ron(text.trim())?);
     } else {
-        // An entity of a nested prefab: the outermost nested instance below the root whose
+        // An entity of a nested prefab: the outermost nested instance below `outer` whose
         // record is in this file takes an override (outer wins); the inner file is untouched.
         let records: BTreeSet<regia_core::id::Guid> = file
             .entities
@@ -3236,11 +3722,11 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
             .filter(|record| record.prefab_instance.is_some())
             .map(|record| record.guid)
             .collect();
-        let holder = ancestors(world, entity)
+        let (holder_entity, holder) = ancestors(world, entity)
             .into_iter()
             .take_while(|at| *at != outer)
-            .filter_map(|at| world.get::<PrefabLink>(at).map(|link| link.guid()))
-            .filter(|guid| records.contains(guid))
+            .filter_map(|at| world.get::<PrefabLink>(at).map(|link| (at, link.guid())))
+            .filter(|(_, guid)| records.contains(guid))
             .last()
             .ok_or_else(|| {
                 failed(format!(
@@ -3248,6 +3734,15 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
                     file_path.display()
                 ))
             })?;
+        let nested_via_u128 = via_if_ambiguous(world, holder_entity, entity, local_id);
+        let nested_via_guids: Vec<regia_core::id::Guid> = nested_via_u128
+            .iter()
+            .copied()
+            .map(regia_core::id::Guid::from_u128)
+            .collect();
+        // Propagate only to live members under this nested record (and matching `nested_via`).
+        scope_via.push(holder.as_u128());
+        scope_via.extend(nested_via_u128);
         let record = file
             .entities
             .iter_mut()
@@ -3261,19 +3756,20 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
         nested.overrides.retain(|existing| {
             !(existing.target == target
                 && components_match(&existing.component, component)
-                && paths_match(&existing.path, path))
+                && paths_match(&existing.path, path)
+                && existing.via == nested_via_guids)
         });
         nested.overrides.push(regia_scene::prelude::PrefabOverride {
             target,
             component: entry.component.clone(),
             path: entry.path.clone(),
             value,
-            via: Vec::new(),
+            via: nested_via_guids,
         });
     }
     let new_text = file.to_ron_string().map_err(|err| failed(err.to_string()))?;
     let instance = world
-        .get::<PrefabInstance>(root)
+        .get::<PrefabInstance>(override_holder)
         .cloned()
         .ok_or_else(|| EditError::new("not_prefab_instance", "the instance root lost PrefabInstance"))?;
     let asset = file_asset.unwrap_or_else(|| {
@@ -3299,15 +3795,16 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
     new.retain(|candidate| {
         !(candidate.target == local_id
             && components_match(&candidate.component, component)
-            && paths_match(&candidate.path, path))
+            && paths_match(&candidate.path, path)
+            && candidate.via == entry.via)
     });
-    if let Some(mut live) = world.get_mut::<PrefabInstance>(root) {
+    if let Some(mut live) = world.get_mut::<PrefabInstance>(override_holder) {
         live.overrides.clone_from(&new);
     }
     let mut commands: Vec<Box<dyn EditorCommand>> = vec![
         Box::new(write),
         Box::new(SetPrefabOverrides {
-            entity: root.to_bits(),
+            entity: override_holder.to_bits(),
             old,
             new,
         }),
@@ -3324,8 +3821,9 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
     members.sort_unstable();
     let library = world.get_resource::<PrefabLibrary>().cloned().unwrap_or_default();
     for member in members {
-        // An instance of the prefab, or of a variant built on it that leaves the field alone.
-        let of_asset = follows_asset(world, &library, member, asset, component, path);
+        // An instance of the prefab, or of a variant built on it that leaves the field alone,
+        // matching the nested copy (`scope_via`) when applied to a nested record.
+        let of_asset = follows_asset(world, &library, member, asset, component, path, &scope_via);
         if !of_asset || overridden_above(world, member, local_id, component, path) {
             continue;
         }
@@ -3587,12 +4085,14 @@ pub(super) fn prefab_override_controls(
         let Ok((link, root)) = link_and_root(world, *entity) else {
             continue;
         };
-        let Some(instance) = world.get::<PrefabInstance>(root) else {
+        let outer = outermost_root(world, root);
+        let Some(instance) = world.get::<PrefabInstance>(outer) else {
             continue;
         };
         for entry in &instance.overrides {
             if entry.target == link.local_id
                 && components_match(&entry.component, component)
+                && entity_matches_via(world, outer, *entity, &entry.via)
                 && !marked.contains(strip_dot(&entry.path))
             {
                 rows.push((*entity, entry.path.clone()));
@@ -3639,13 +4139,18 @@ pub(super) fn overridden_field_paths(world: &World, entity: Entity, component: &
     let Ok((link, root)) = link_and_root(world, entity) else {
         return Vec::new();
     };
-    let Some(instance) = world.get::<PrefabInstance>(root) else {
+    let outer = outermost_root(world, root);
+    let Some(instance) = world.get::<PrefabInstance>(outer) else {
         return Vec::new();
     };
     instance
         .overrides
         .iter()
-        .filter(|entry| entry.target == link.local_id && components_match(&entry.component, component))
+        .filter(|entry| {
+            entry.target == link.local_id
+                && components_match(&entry.component, component)
+                && entity_matches_via(world, outer, entity, &entry.via)
+        })
         .map(|entry| strip_dot(&entry.path).to_owned())
         .filter(|path| !path.is_empty())
         .collect()
@@ -3734,7 +4239,7 @@ mod tests {
             value: "1".to_string(),
             via: Vec::new(),
         }];
-        upsert_override(&mut overrides, 1, "b::Prop", ".x", "2".to_string());
+        upsert_override(&mut overrides, 1, "b::Prop", ".x", "2".to_string(), Vec::new());
         assert_eq!(overrides.len(), 2, "{overrides:?}");
         assert_eq!(overrides[0].component, "a::Prop");
         assert_eq!(overrides[0].value, "1");
@@ -3770,6 +4275,45 @@ mod tests {
     struct Pair {
         a: f32,
         b: f32,
+    }
+
+    /// INS-14: with the differs-only filter, a multi-selection shows the fields whose value is not
+    /// the same on every holder; with Modified only too, a field has to pass both.
+    #[test]
+    fn differs_only_keeps_the_fields_that_differ_across_the_selection() {
+        let mut world = World::new();
+        world.init_resource::<AppTypeRegistry>();
+        world.resource::<AppTypeRegistry>().write().register::<Pair>();
+        let first = world.spawn(Pair { a: 1.0, b: 0.0 }).id();
+        let second = world.spawn(Pair { a: 2.0, b: 0.0 }).id();
+        let search = crate::inspector::search::InspectorSearch {
+            differs_only: true,
+            ..Default::default()
+        };
+        let filter =
+            multi_row_filter(&world, &[first, second], Some(first), "Pair", &search).expect("filter");
+        assert!(filter.row_visible("a"));
+        assert!(!filter.row_visible("b"), "b is 0 on both");
+        assert!(filter.has_rows());
+        // Both a and b equal on every holder: nothing differs.
+        world.entity_mut(second).insert(Pair { a: 1.0, b: 0.0 });
+        let filter =
+            multi_row_filter(&world, &[first, second], Some(first), "Pair", &search).expect("filter");
+        assert!(!filter.has_rows());
+        // With Modified only too: b differs and is modified on one holder; a is modified but equal.
+        world.entity_mut(second).insert(Pair { a: 1.0, b: 0.5 });
+        world.entity_mut(first).insert(Pair { a: 1.0, b: 0.0 });
+        let both = crate::inspector::search::InspectorSearch {
+            differs_only: true,
+            modified_only: true,
+            ..Default::default()
+        };
+        let filter = multi_row_filter(&world, &[first, second], Some(first), "Pair", &both).expect("filter");
+        assert!(
+            filter.row_visible("b"),
+            "b differs and is modified on the second holder"
+        );
+        assert!(!filter.row_visible("a"), "a is modified on both but the same");
     }
 
     /// An extension drawer that changes one field of the sample writes that field on every holder;
@@ -3812,6 +4356,158 @@ mod tests {
             mixed.into_iter().collect::<Vec<_>>(),
             ["shape.1"],
             "only the second field differs"
+        );
+    }
+
+    /// Two field paths touch when one is the other's ancestor (at a field or an index boundary)
+    /// or both are the same field; sibling fields and look-alike prefixes do not.
+    #[test]
+    fn paths_touch_only_along_an_ancestor_chain() {
+        for (a, b) in [
+            ("", "translation"),
+            (".translation", "translation.x"),
+            ("tint", "tint[2]"),
+            ("rotation", ".rotation"),
+        ] {
+            assert!(paths_touch(a, b), "{a:?} touches {b:?}");
+            assert!(paths_touch(b, a), "{b:?} touches {a:?}");
+        }
+        for (a, b) in [
+            ("translation.x", "translation.y"),
+            ("translation", "translation_x"),
+            ("scale", "translation"),
+        ] {
+            assert!(!paths_touch(a, b), "{a:?} does not touch {b:?}");
+            assert!(!paths_touch(b, a), "{b:?} does not touch {a:?}");
+        }
+    }
+
+    /// An extension inspector for `Pair` that paints only `CUSTOM-DRAWER` and lists fields `a` and `b`.
+    fn pair_extension_world() -> (World, Entity, Entity, String) {
+        let mut world = World::new();
+        world.init_resource::<AppTypeRegistry>();
+        world.resource::<AppTypeRegistry>().write().register::<Pair>();
+        world.insert_resource(UndoStack::new());
+        let component = super::full_type_path(&world, "Pair").expect("Pair is registered");
+        let mut registry = regia_framework::extension::ExtensionRegistry::resolve_from(
+            regia_framework::extension::RegistryInputs::for_host(
+                None,
+                regia_framework::extension::ExtensionsConfig::default(),
+                regia_framework::extension::discover::Discovery::default(),
+            ),
+        );
+        registry
+            .claim(
+                "ext",
+                regia_framework::extension::RegistrationKind::Inspector,
+                &component,
+            )
+            .expect("claim the inspector");
+        world.insert_resource(registry);
+        let mut extensions = crate::extension::context::EditorExtensions::default();
+        extensions.inspectors.insert(
+            component.clone(),
+            (
+                "ext".to_owned(),
+                crate::extension::context::InspectorCustomization {
+                    type_path: component.clone(),
+                    draw: std::sync::Arc::new(|ui, _value| {
+                        ui.label("CUSTOM-DRAWER");
+                        false
+                    }),
+                },
+            ),
+        );
+        extensions.field_labels.insert(
+            component.clone(),
+            ("ext".to_owned(), vec!["a".to_owned(), "b".to_owned()]),
+        );
+        world.insert_resource(extensions);
+        let first = world.spawn(Pair { a: 1.0, b: 0.0 }).id();
+        let second = world.spawn(Pair { a: 2.0, b: 0.0 }).id();
+        (world, first, second, component)
+    }
+
+    /// The text runs one frame of `component_ui_multi` painted. Two frames, so a new grid's
+    /// discarded pass is not the one that is read.
+    fn painted_multi(
+        world: &mut World,
+        entities: &[Entity],
+        primary: Entity,
+        component: &str,
+    ) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..2 {
+            output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = component_ui_multi(
+                    ui,
+                    world,
+                    entities,
+                    Some(primary),
+                    component,
+                    std::sync::Arc::from([]),
+                );
+            });
+            output.textures_delta.clear();
+        }
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// INS-14 on an extension component: with several entities selected, Differs only draws the
+    /// listed fields that differ and not the extension's own widget.
+    #[test]
+    fn differs_only_draws_an_extension_components_differing_fields() {
+        let (mut world, first, second, component) = pair_extension_world();
+        world.insert_resource(crate::inspector::search::InspectorSearch {
+            differs_only: true,
+            ..Default::default()
+        });
+        let texts = painted_multi(&mut world, &[first, second], first, &component);
+        assert!(
+            texts.iter().any(|text| text == "a"),
+            "the differing field is drawn: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| text != "b"),
+            "the equal field is hidden: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| text != "CUSTOM-DRAWER"),
+            "a filter replaces the custom widget: {texts:?}"
+        );
+    }
+
+    /// A pinned field of an extension component is drawn on a multi-selection, and the custom
+    /// widget stays because no filter is on.
+    #[test]
+    fn a_pinned_extension_field_is_drawn_on_a_multi_selection() {
+        let (mut world, first, second, component) = pair_extension_world();
+        let mut pins = crate::inspector::pinned::InspectorPins {
+            loaded: true,
+            ..Default::default()
+        };
+        pins.set(&component, "b", true);
+        world.insert_resource(pins);
+        let texts = painted_multi(&mut world, &[first, second], first, &component);
+        assert!(
+            texts.iter().any(|text| text == "b"),
+            "the pinned field is drawn: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "CUSTOM-DRAWER"),
+            "without a filter the custom widget stays: {texts:?}"
         );
     }
 }

@@ -1052,6 +1052,12 @@ fn themed_json(t: &Themed) -> Json {
         "text_px": opt_num(t.text_px),
         "icon_color": color_json(t.icon_color),
         "elevation": t.elevation,
+        // The drop shadow the elevation step draws (UI px), null when it draws none.
+        "elevation_shadow": t.elevation_shadow.map(|s| json!({
+            "color": color_json(Some(s.color)),
+            "blur": num(s.blur),
+            "offset": [num(s.offset[0]), num(s.offset[1])],
+        })),
         "translate": t.translate.map(|[x, y]| json!([num(x), num(y)])),
         "scale": opt_num(t.scale),
     })
@@ -2298,6 +2304,36 @@ mod tests {
             json!({ "height": null, "padding_x": null, "gap": null }),
             "no theme property moves the button's layout"
         );
+    }
+
+    /// `resolved.props.elevation_shadow` is the shadow the type's elevation step draws: the step-2
+    /// tokens for a menu, null for a type with no elevation.
+    #[test]
+    fn get_reports_the_shadow_an_elevation_step_draws() {
+        let mut app = app();
+        let menu = call(
+            app.world_mut(),
+            "ui.theme_get",
+            &json!({ "type": "Menu", "keys": [] }),
+        )
+        .expect("get");
+        let props = &menu["resolved"]["props"];
+        assert_eq!(props["elevation"], json!(2));
+        let shadow = &props["elevation_shadow"];
+        assert_eq!(shadow["blur"], json!(12.0), "{shadow}");
+        assert_eq!(shadow["offset"], json!([0.0, 4.0]), "{shadow}");
+        let color = shadow["color"].as_str().unwrap_or_default();
+        assert!(
+            color.len() == 9 && color.starts_with("#000000"),
+            "color.shadow at the step's alpha: {color}"
+        );
+        let bar = call(
+            app.world_mut(),
+            "ui.theme_get",
+            &json!({ "type": "MenuBar", "keys": [] }),
+        )
+        .expect("get");
+        assert!(bar["resolved"]["props"]["elevation_shadow"].is_null());
     }
 
     #[test]

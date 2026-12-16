@@ -1239,10 +1239,13 @@ pub fn step_standalone(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
     // The phys_v2 backend steps its core world (rapier's pipeline would leave the core's bodies
     // and contacts behind). Its step buffers collision events; they are dropped here, as the
     // rapier step below collects none, and events buffered before the call are kept.
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     {
         let kept = physics.event_buffer.drain();
         physics.removed_awaiting_step.clear();
+        // A standalone step re-checks every body (a full scan), so its result never depends on
+        // the dirty set.
+        physics.bodies.changes_mut().mark_all();
         let params = crate::backend::StepParams {
             dt,
             solver_iterations: rapier3d::dynamics::IntegrationParameters::default().num_solver_iterations,
@@ -1255,12 +1258,12 @@ pub fn step_standalone(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
         }
         physics.step_count += 1;
     }
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     step_standalone_rapier(physics, dt, gravity);
 }
 
 /// The rapier pipeline's step for [`step_standalone`].
-#[cfg(not(feature = "phys_v2"))]
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 fn step_standalone_rapier(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
     let integration = rapier3d::dynamics::IntegrationParameters {
         dt,

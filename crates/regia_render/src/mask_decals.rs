@@ -3,7 +3,7 @@
 //!
 //! One material and one set of textures, many looks: a [`MaskDecals`] component on a mesh entity
 //! recolors that instance through a **mask texture** and paints up to [`MAX_DECAL_SLOTS`]
-//! **decals** from an atlas, with no per-look texture bake and no material clone. DO27 uses it
+//! **decals** from an atlas, with no per-look texture bake and no material clone. A partner game uses it
 //! for faction colors, chest numbers, callsign decals, faction marks and visor tint.
 //!
 //! - **Mask** (linear RGBA, sampled with the base UV set): R, G and B are the weights of the

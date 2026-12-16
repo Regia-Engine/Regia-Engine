@@ -33,8 +33,10 @@ use crate::server::{self, Inbound};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod serve;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use serve::serve_connection;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) use serve::serve_connection_with_policy;
 
 /// Largest single frame the local transport accepts — the same cap the
 /// WebSocket path applies to one message (`server::MAX_FRAME_BYTES`). A frame over it ends
@@ -91,7 +93,18 @@ impl std::fmt::Debug for LocalServer {
 /// first one's socket over) or something that is not a socket; or the listener/pipe cannot
 /// be created (on Windows also when another process already owns the pipe name).
 pub fn start(token: String, dir: &Path, board: Option<RenderOutBoard>) -> io::Result<Option<LocalServer>> {
-    platform::start(token, dir, board)
+    start_with_policy(token, dir, board, true)
+}
+
+/// [`start`] with the project's fast-quit policy (`allow_fast_quit` is `false` when
+/// `.regia/agent.toml` is read-only or omits `play`, ADR-14627).
+pub(crate) fn start_with_policy(
+    token: String,
+    dir: &Path,
+    board: Option<RenderOutBoard>,
+    allow_fast_quit: bool,
+) -> io::Result<Option<LocalServer>> {
+    platform::start_with_policy(token, dir, board, allow_fast_quit)
 }
 
 /// The listeners this process serves, by address, with the platform's proof that the address

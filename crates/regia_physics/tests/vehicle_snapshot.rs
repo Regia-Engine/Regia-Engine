@@ -2,7 +2,9 @@
 //! Saving and restoring a vehicle (ADR-3080): a saved-then-restored vehicle matches one that never
 //! saved, bit for bit, and the isolated world steps exactly like the shared one.
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::RigidBodyBuilder;
 use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::PhysicsWorld;
@@ -17,41 +19,50 @@ use regia_physics::vehicle_tire::{SlipTire, TireModel};
 
 const DT: f32 = 1.0 / 60.0;
 
+/// Steps the selected backend once. The rapier build keeps the direct pipeline step
+/// (4 solver iterations, 1 CCD substep, the `IntegrationParameters` defaults).
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        num_solver_iterations: 4,
-        max_ccd_substeps: 1,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            num_solver_iterations: 4,
+            max_ccd_substeps: 1,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// Flat ground with a kicker ramp ahead, so a driven car leaves the ground: a wheel in the air

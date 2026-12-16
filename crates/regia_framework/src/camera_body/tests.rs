@@ -41,6 +41,8 @@ fn flight(speed: f32, duration: f32) -> ShotSequence {
             fade_in: 0.0,
             fade_out: 0.0,
             fade_color: [0.0; 3],
+            takes: Vec::new(),
+            active_take: None,
         }],
         ..ShotSequence::default()
     }

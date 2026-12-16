@@ -603,11 +603,21 @@ fn draw(ui: &mut egui::Ui, panel: &mut SmartObjectPanel) -> Option<(Option<Entit
     #[cfg(test)]
     tests::DRAWN.with(|drawn| drawn.borrow_mut().clear());
     let c = panel.counts;
-    let detail = format!(
-        "{} slots: {} free, {} claimed, {} in use, {} off",
-        panel.slots_total, c.free, c.claimed, c.in_use, c.disabled
+    let detail = tr!(
+        "ed-smart-object-panel-slot-counts",
+        "{ $total } slots: { $free } free, { $claimed } claimed, { $in_use } in use, { $off } off",
+        total = panel.slots_total,
+        free = c.free,
+        claimed = c.claimed,
+        in_use = c.in_use,
+        off = c.disabled
     );
-    header(ui, "Smart Objects", panel.source, &detail);
+    header(
+        ui,
+        &tr!("ed-smart-object-panel-smart-objects", "Smart Objects"),
+        panel.source,
+        &detail,
+    );
     ui.checkbox(
         &mut panel.show_gizmo,
         tr!(

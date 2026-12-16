@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Hero-asset look-dev (`hero_r1`): DO27's hero buildings and vehicles on DO27's own ground.
+//! Hero-asset look-dev (`hero_r1`): a partner game's hero buildings and vehicles on a partner game's own ground.
 //!
 //! Each asset (`<content>/hero/buildings/*`, `<content>/hero/vehicles/x12`) is read from its
 //! glTF files (LOD0 nodes only, node transforms applied), placed on the flattest ground near
@@ -14,15 +14,15 @@
 //!
 //! - base colour factor × texture (sRGB, decoded once by the GPU);
 //! - metallic / roughness factors × the B / G channels of `metallicRoughnessTexture`, with
-//!   `occlusionTexture` R as occlusion: one packed ORM image (DO27 points both slots at the
+//!   `occlusionTexture` R as occlusion: one packed ORM image (a partner game points both slots at the
 //!   same file) or, when they differ, packed here;
 //! - normal texture with its `scale` (tangents from UV gradients, glTF's +Y-up convention);
 //! - emissive factor × `emissiveStrength` × emissive texture, in nits;
 //! - `alphaMode` / `alphaCutoff`; transmission draws premultiplied;
 //! - hard-surface multi-scatter and specular occlusion on (ADR-043).
 //!
-//! The DO27 content frame is left-handed and the harness mirrors the finished image once
-//! (see [`crate::do27`]); hero glTFs are right-handed, so their local X is mirrored here and
+//! The partner content frame is left-handed and the harness mirrors the finished image once
+//! (see [`crate::partner`]); hero glTFs are right-handed, so their local X is mirrored here and
 //! the image mirror puts them back.
 
 use std::collections::HashMap;
@@ -93,7 +93,7 @@ pub fn catalog(content: &Path) -> Vec<HeroAsset> {
             d.flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|e| e == "gltf"))
-                // `SM_X11_Interior.gltf` is the X-12's rear cargo box (DO27's hero-ref note);
+                // `SM_X11_Interior.gltf` is the X-12's rear cargo box (a partner game's hero-ref note);
                 // the X-11's cockpit is `SM_X11_Interior_00.gltf`.
                 .filter(|p| !p.ends_with("SM_X11_Interior.gltf"))
                 .collect()
@@ -103,7 +103,7 @@ pub fn catalog(content: &Path) -> Vec<HeroAsset> {
         groups.insert("x11".into(), (x11.clone(), Planet::Mars));
         groups.insert("x11_europa".into(), (x11, Planet::Europa));
     }
-    // The Remora as DO27's shell loads it (`SM_Remora*.gltf`): not the `_00` re-exports
+    // The Remora as a partner game's shell loads it (`SM_Remora*.gltf`): not the `_00` re-exports
     // (`HullU0_00`, `Interior_00`, …, a second copy of the same hull) or the fastener sheet.
     let remora: Vec<PathBuf> = std::fs::read_dir(content.join("vehicles/remora"))
         .map(|d| {
@@ -190,7 +190,7 @@ pub fn load(asset: &HeroAsset, max_texture: u32) -> Result<HeroModel, LookdevErr
 }
 
 /// Loads `files` as one model (LOD0 meshes, textures at most `max_texture` texels a side).
-/// `mirror` mirrors local X into the DO27 content frame (as [`load`] does); without it the
+/// `mirror` mirrors local X into the partner content frame (as [`load`] does); without it the
 /// model keeps glTF's right-handed frame, which is what a reference render made from the same
 /// glTF (Blender, Cycles) shows.
 ///
@@ -325,7 +325,7 @@ fn load_file(
                 tracing::warn!(target: "lookdev", "missing image {}", p.display());
                 return Ok(None);
             }
-            let t = crate::do27::load_png_scaled(&p, max_texture)?;
+            let t = crate::partner::load_png_scaled(&p, max_texture)?;
             cache.insert(source, t.clone());
             Ok(Some(t))
         };
@@ -476,7 +476,7 @@ fn load_file(
         // HERO_GLASS_OPAQUE draws glass as an opaque dielectric (as `regia_pt` does);
         // HERO_OPAQUE_BLACK makes every other surface unlit black, leaving the glass's own light.
         let glass = m.transmission > 0.0 || m.alpha_mode == ALPHA_BLEND;
-        // HERO_GLASS_FLAT_NORMAL drops the glass's normal map (DO27's X-11 glass maps hold a
+        // HERO_GLASS_FLAT_NORMAL drops the glass's normal map (a partner game's X-11 glass maps hold a
         // constant 55° tilt inside their UV islands; a content A/B of the glass normal).
         if glass && std::env::var_os("HERO_GLASS_FLAT_NORMAL").is_some() {
             m.normal_scale = 0.0;
@@ -652,7 +652,7 @@ fn load_file(
                     LabVertex::from_pos_normal_uv(p.to_array(), nn.to_array(), [uvs[k * 2], uvs[k * 2 + 1]])
                 })
                 .collect();
-            // Coincident duplicate triangles (DO27's cargo boxes carry every panel twice, the
+            // Coincident duplicate triangles (a partner game's cargo boxes carry every panel twice, the
             // copy with transposed UVs) z-fight into a moiré: keep the first copy, as the
             // cook does (`regia_render::drop_coincident_triangles`). HERO_KEEP_DUPLICATES
             // keeps them (diagnostic).
@@ -660,7 +660,7 @@ fn load_file(
                 let corners: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
                 regia_render::drop_coincident_triangles(&corners, &mut indices);
             }
-            crate::do27::compute_tangents(&mut vertices, &indices);
+            crate::partner::compute_tangents(&mut vertices, &indices);
             model.meshes.push(LabMesh {
                 vertices,
                 indices,

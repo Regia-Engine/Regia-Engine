@@ -652,7 +652,7 @@ fn a_version_1_file_loads_and_is_written_back_as_version_2() {
     )
     .expect("set");
     let written = std::fs::read_to_string(dir.join("input_overrides.ron")).expect("read");
-    assert!(written.contains("format_version: 2"), "{written}");
+    assert!(written.contains("format_version: 3"), "{written}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

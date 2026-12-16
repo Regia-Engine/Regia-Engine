@@ -11,6 +11,10 @@
 //! `data.reason` carry the field and its validation code), `hover_bad_input` (an input, state, floor
 //! or `dt` that is not a finite number of the right shape), `hover_no_hull` (the entity has no
 //! hover hull), `hover_steps_limit` (`steps` outside 1 to 100000).
+//!
+//! `detsim.hover_spec_step` steps [`regia_detsim::hover::spec::step_spec`] and does not read a hull
+//! entity. Its codes are `hover_spec_bad_params`, `hover_spec_bad_input` and `hover_spec_steps_limit`
+//! (`book/agents/det-hover-spec.md`).
 
 use regia_detsim::hover::host::{FlatFloor, FloorSampler, HeightGrid, HoverBody};
 use regia_detsim::hover::{FlightMode, HoverLimits, HoverParams, HoverState, WorldPhysics};
@@ -608,12 +612,30 @@ pub(crate) fn hover_set_input(world: &mut World, params: &Value) -> Result<Value
     Ok(json!({ "entity": entity.to_bits(), "before": as_json(&before), "input": as_json(&input) }))
 }
 
+// `detsim.hover_spec_step`: the spec hover family (ADR-15575).
+mod spec_step;
+pub(crate) use spec_step::hover_spec_step;
 // `detsim.hover_hull_check`: the `.hoverhull.ron` load check (ADR-8512, ADR-8637).
 mod hull_check;
 pub(crate) use hull_check::hover_hull_check;
 // `detsim.hover_fleet_collide`: a hover fleet with the hull contact pass (ADR-10747).
 mod fleet_collide;
 pub(crate) use fleet_collide::hover_fleet_collide;
+// `detsim.hover_hull_seam`: hover hulls as phys_core seam controllers with real per-part convex hulls (ADR-15574).
+mod hull_seam;
+pub(crate) use hull_seam::hover_hull_seam;
+// `detsim.hover_fleet_disc_collide`: a hover fleet with the disc-parity contact pass (ADR-15576).
+mod disc_collide;
+pub(crate) use disc_collide::hover_fleet_disc_collide;
+// `detsim.hover_contact_*`: framework hover contacts on HoverSeam (ADR-15613).
+mod contacts;
+pub(crate) use contacts::{hover_contact_assert, hover_contact_inspect, hover_contact_step};
+// `detsim.hover_layered`: trimesh, ceiling, moving-body and surface-tag hover scenes (ADR-15612).
+mod layered;
+pub(crate) use layered::hover_layered;
+// `detsim.hover_tow_*`: rigid grapple and carried cargo on a hover seam (ADR-15625).
+mod tow_carry;
+pub(crate) use tow_carry::{hover_tow_attach, hover_tow_detach, hover_tow_state};
 
 #[cfg(test)]
 mod tests;

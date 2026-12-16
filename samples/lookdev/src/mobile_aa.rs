@@ -5,7 +5,7 @@
 //! The chart is a lattice tower silhouetted against a bright backdrop, one world unit per
 //! output pixel: [`LEGS`] 1-px legs, each leaning by its own small angle (so every leg has
 //! a different stair-step pattern), crossed by 1-px rungs every [`RUNG_PITCH`] rows. A
-//! "thin tower" in DO27's wide shots is exactly this: dark 1-px members against the sky.
+//! "thin tower" in a partner game's wide shots is exactly this: dark 1-px members against the sky.
 //!
 //! The reference is the same chart rendered at 4× the output size without AA and box-filtered
 //! down in linear light (16 samples per pixel). [`measure`] compares each configuration with it:

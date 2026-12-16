@@ -551,19 +551,7 @@ fn signature_value(
 /// `http` sources move to the new build. `base_url` defaults to the game's content base URL. On
 /// any error the running manifest is kept. It waits for the host, like `content.check_host`.
 pub fn update(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let url = match crate::params::opt_str(params, "base_url")? {
-        Some(url) => url.to_owned(),
-        None => world
-            .get_resource::<regia_asset::content::ContentSettings>()
-            .and_then(|s| s.base_url.clone())
-            .ok_or_else(|| {
-                refused(
-                    "bad_params",
-                    "`base_url` is required: the game has no content base URL",
-                    "pass base_url, or set [content] base_url in Regia.toml and cook",
-                )
-            })?,
-    };
+    let url = base_url_param(world, params)?;
     with_manager(world, |m| {
         let update = m
             .update_from_host(&regia_asset::content::HttpClient::new(), &url)
@@ -574,6 +562,47 @@ pub fn update(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             "changed": update.changed,
             "removed": update.removed,
             "signature": signature_value(&update.signature, m.trust()),
+        }))
+    })
+}
+
+/// The `base_url` parameter, or the game's content base URL when it is absent.
+fn base_url_param(world: &World, params: &Value) -> Result<String, RpcError> {
+    match crate::params::opt_str(params, "base_url")? {
+        Some(url) => Ok(url.to_owned()),
+        None => world
+            .get_resource::<regia_asset::content::ContentSettings>()
+            .and_then(|s| s.base_url.clone())
+            .ok_or_else(|| {
+                refused(
+                    "bad_params",
+                    "`base_url` is required: the game has no content base URL",
+                    "pass base_url, or set [content] base_url in Regia.toml and cook",
+                )
+            }),
+    }
+}
+
+/// `content.adopt_dlc { chunk, base_url? }`: fetch the running build's signed DLC entry
+/// (`<build_id>/<chunk>.chunk.ron` and its `.sig`), check the signature against the game's trusted
+/// keys (ADR-14077), write the signed bytes under the install directory, and add the chunk to the
+/// running manifest. The next open lists the chunk again after checking the stored signature. On
+/// any error the running manifest is kept. It waits for the host, like `content.update`.
+pub fn adopt_dlc(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let chunk = str_param(params, "chunk")?.to_owned();
+    let url = base_url_param(world, params)?;
+    with_manager(world, |m| {
+        m.adopt_signed_dlc_from_host(&regia_asset::content::HttpClient::new(), &url, &chunk)
+            .map_err(|e| content_error(&e))?;
+        let manifest = m.manifest();
+        let entry = manifest.chunk(&chunk);
+        Ok(json!({
+            "chunk": chunk,
+            "build_id": manifest.build_id,
+            "file": entry.map(|c| c.file.as_str()),
+            "size": entry.map(|c| c.size),
+            "delivery": entry.map(|c| c.delivery.name()),
+            "state": m.state(&chunk).map(|s| s.label()),
         }))
     })
 }
@@ -989,6 +1018,66 @@ mod tests {
             reason(&unmount(&mut world, &json!({ "chunk": "base", "force": true })).expect_err("base")),
             "chunk_in_use"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-14194: `content.adopt_dlc` refuses without a chunk or a base URL, refuses a host entry
+    /// with no trust record, no signature or a malformed one (all checked before any key is used,
+    /// so this runs without the content-signing feature), and keeps the running manifest.
+    #[test]
+    fn adopt_dlc_refuses_unsigned_entries_and_keeps_the_manifest() {
+        use regia_asset::content::{ContentTrust, SignaturePolicy, format_public_key};
+        let (mut world, root) = world_with_manager("agent-content-adopt-dlc");
+        let host = root.join("host");
+        let served = host.join("1-1-x");
+        std::fs::create_dir_all(&served).expect("mkdir");
+        std::fs::write(served.join("hats.fpak"), b"hats").expect("pak");
+        let entry = ChunkEntry {
+            name: "hats".into(),
+            file: "hats.fpak".into(),
+            size: 4,
+            hash: regia_asset::content::hash_file(&served.join("hats.fpak")).expect("hash"),
+            delivery: Delivery::External,
+            requires: vec!["base@1-1-x".into()],
+            overrides: false,
+            mount_order: 1,
+            assets: 1,
+            blocks: Vec::new(),
+        };
+        std::fs::write(
+            served.join("hats.chunk.ron"),
+            entry.to_ron_string().expect("entry"),
+        )
+        .expect("entry file");
+        let (url, _) = regia_asset::content::serve_dir_loopback(host.clone()).expect("server");
+        let before = world.resource::<ContentManager>().manifest().clone();
+        assert_eq!(
+            reason(&adopt_dlc(&mut world, &json!({ "base_url": url })).expect_err("no chunk")),
+            "bad_params"
+        );
+        assert_eq!(
+            reason(&adopt_dlc(&mut world, &json!({ "chunk": "hats" })).expect_err("no base url")),
+            "bad_params"
+        );
+        let args = json!({ "chunk": "hats", "base_url": url });
+        assert_eq!(
+            reason(&adopt_dlc(&mut world, &args).expect_err("no trust record")),
+            "content_signature_missing"
+        );
+        let trust =
+            ContentTrust::new(SignaturePolicy::Required, vec![format_public_key(&[4; 32])]).expect("trust");
+        world.resource_mut::<ContentManager>().set_trust(Some(trust));
+        assert_eq!(
+            reason(&adopt_dlc(&mut world, &args).expect_err("no signature")),
+            "content_signature_missing"
+        );
+        std::fs::write(served.join("hats.chunk.ron.sig"), "garbage").expect("sig");
+        assert_eq!(
+            reason(&adopt_dlc(&mut world, &args).expect_err("malformed signature")),
+            "content_signature_invalid"
+        );
+        assert_eq!(world.resource::<ContentManager>().manifest(), &before, "kept");
+        assert!(!root.join("install").join("hats.chunk.ron").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

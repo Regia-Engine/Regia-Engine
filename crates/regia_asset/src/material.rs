@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `.material.ron` authoring format v7 (`docs/specs/12-assets.md` § 4a, `docs/specs/13-renderer.md` § 7,
-//! layered row in `docs/specs/26-terrain-vfx-highend.md` § 4). [`MATERIAL_FORMAT_VERSION`] is 7.
+//! `.material.ron` authoring format v8 (`docs/specs/12-assets.md` § 4a, `docs/specs/13-renderer.md` § 7,
+//! layered row in `docs/specs/26-terrain-vfx-highend.md` § 4). [`MATERIAL_FORMAT_VERSION`] is 8.
 //!
 //! v1 files still load: the built-in migration inserts [`HardSurfaceParams::default`]. v2 files load
 //! with the v3 defaults (emissive strength 1, packed ORM, IOR 1.5, no transmission, alpha cutoff 0.5).
 //! v3 files load with no thin film. v4 files load with the default weather response. v5 files load
 //! with no subsurface scattering. v6 files load with no transmission roughness (clear glass). v7
-//! stores [`MaterialAssetRon::transmission_roughness`].
+//! files load with the default dielectric reflectance and no sheen. v8 stores
+//! [`MaterialAssetRon::specular`] and [`MaterialAssetRon::sheen`].
 //! Cooked payloads are a separate postcard document at [`COOKED_MATERIAL_VERSION`]:
 //! texture slots are externally tagged there, because postcard cannot decode an untagged enum.
 
@@ -27,9 +28,10 @@ use crate::id::AssetId;
 /// [`MaterialAssetRon::transmission`] and [`MaterialRenderState::alpha_cutoff`]. v4 appends
 /// [`MaterialAssetRon::thin_film`] (`KHR_materials_iridescence`). v5 appends
 /// [`MaterialAssetRon::weather`] (spec 99 § 7.3). v6 appends [`MaterialAssetRon::subsurface`]. v7
-/// appends [`MaterialAssetRon::transmission_roughness`] (frosted glass, ADR-2075). Older files
-/// migrate on load; a newer version is rejected.
-pub const MATERIAL_FORMAT_VERSION: u32 = 7;
+/// appends [`MaterialAssetRon::transmission_roughness`] (frosted glass, ADR-2075). v8 appends
+/// [`MaterialAssetRon::specular`] and [`MaterialAssetRon::sheen`] (`KHR_materials_specular`,
+/// `KHR_materials_sheen`, ADR-14859). Older files migrate on load; a newer version is rejected.
+pub const MATERIAL_FORMAT_VERSION: u32 = 8;
 
 /// Cooked standard-material payload version stored in the postcard blob.
 ///
@@ -40,27 +42,33 @@ pub const MATERIAL_FORMAT_VERSION: u32 = 7;
 /// Version 3 appends the v2 hard-surface fields to that body. Version 4 carries the v3
 /// fields (emissive strength, packed-ORM flag, IOR, transmission, alpha cutoff). Version 5
 /// appends the v4 thin film. Version 6 appends the v5 weather response. Version 7 appends the v6
-/// subsurface scattering. Version 8 appends the v7 transmission roughness.
-/// [`CookedStandardMaterial::from_postcard`] also reads versions 7, 6, 5 and 4 (every pak shipped so
-/// far), which migrate to clear glass, no subsurface scattering, the default weather response (and,
-/// from 4, no film). Loaders reject every other value so the cooker rebuilds the cache instead of
-/// surfacing a decode error.
-pub const COOKED_MATERIAL_VERSION: u32 = 8;
+/// subsurface scattering. Version 8 appends the v7 transmission roughness. Version 9 appends the v8
+/// specular and sheen blocks.
+/// [`CookedStandardMaterial::from_postcard`] also reads versions 8, 7, 6, 5 and 4 (every pak shipped
+/// so far), which migrate to the default dielectric reflectance and no sheen, clear glass, no
+/// subsurface scattering, the default weather response (and, from 4, no film). Loaders reject every
+/// other value so the cooker rebuilds the cache instead of surfacing a decode error.
+pub const COOKED_MATERIAL_VERSION: u32 = 9;
 
 /// An older cooked version: its body is the current one without the trailing film, weather,
-/// subsurface and roughness.
+/// subsurface, roughness, specular and sheen.
 const COOKED_MATERIAL_VERSION_NO_FILM: u32 = 4;
 
-/// An older cooked version: its body is the current one without the trailing weather, subsurface
-/// and roughness.
+/// An older cooked version: its body is the current one without the trailing weather, subsurface,
+/// roughness, specular and sheen.
 const COOKED_MATERIAL_VERSION_NO_WEATHER: u32 = 5;
 
-/// An older cooked version: its body is the current one without the trailing subsurface and
-/// roughness.
+/// An older cooked version: its body is the current one without the trailing subsurface,
+/// roughness, specular and sheen.
 const COOKED_MATERIAL_VERSION_NO_SUBSURFACE: u32 = 6;
 
-/// The previous cooked version: its body is the current one without the trailing roughness.
+/// An older cooked version: its body is the current one without the trailing roughness, specular
+/// and sheen.
 const COOKED_MATERIAL_VERSION_NO_ROUGHNESS: u32 = 7;
+
+/// The previous cooked version: its body is the current one without the trailing specular and
+/// sheen.
+const COOKED_MATERIAL_VERSION_NO_SPECULAR: u32 = 8;
 
 /// Maximum masked overlay layers (paint, dust, wear, wetness) in the standard shader.
 pub const MAX_MATERIAL_LAYERS: usize = 4;
@@ -121,6 +129,96 @@ pub struct MaterialAssetRon {
     /// [`StandardMaterialParams::roughness`], which keeps shaping the reflection alone.
     #[serde(default)]
     pub transmission_roughness: Option<f32>,
+    /// Dielectric specular reflectance scale and tint (v8; glTF `KHR_materials_specular`).
+    /// `None` is the extension's defaults (factor 1, white), which is the plain `ior` response.
+    #[serde(default)]
+    pub specular: Option<SpecularParams>,
+    /// Fabric sheen lobe (v8; glTF `KHR_materials_sheen`). `None` is no sheen.
+    #[serde(default)]
+    pub sheen: Option<SheenParams>,
+}
+
+/// Dielectric specular response authored with `KHR_materials_specular`, v8.
+///
+/// The dielectric F0 is `min(((ior − 1) / (ior + 1))² · color · color_map.rgb, 1) · factor ·
+/// factor_map.a`, and the grazing reflectance F90 is `factor · factor_map.a`; a metal keeps its
+/// base-colour F0. The defaults are the extension's, so a block with no field set draws as no block.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct SpecularParams {
+    /// Strength of the dielectric reflection (`specularFactor`); 0 removes it, 1 is the `ior`
+    /// response. The extension allows values above 1 (F0 still clamps at 1).
+    #[serde(default = "default_specular_factor")]
+    pub factor: f32,
+    /// Strength texture, read from A and multiplied into [`Self::factor`] (`specularTexture`).
+    #[serde(default)]
+    pub factor_map: Option<TextureSlot>,
+    /// Tint of the dielectric F0, linear RGB (`specularColorFactor`).
+    #[serde(default = "default_white")]
+    pub color: [f32; 3],
+    /// Tint texture, sRGB RGB multiplied into [`Self::color`] (`specularColorTexture`).
+    #[serde(default)]
+    pub color_map: Option<TextureSlot>,
+}
+
+fn default_specular_factor() -> f32 {
+    1.0
+}
+
+impl Default for SpecularParams {
+    fn default() -> Self {
+        Self {
+            factor: default_specular_factor(),
+            factor_map: None,
+            color: default_white(),
+            color_map: None,
+        }
+    }
+}
+
+impl SpecularParams {
+    /// This block changes nothing: factor 1, white tint, no textures.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Fabric sheen authored with `KHR_materials_sheen`, v8: a soft retro-reflective lobe over the
+/// base layer.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct SheenParams {
+    /// Sheen tint, linear RGB `0..=1` (`sheenColorFactor`). Black is no sheen.
+    #[serde(default)]
+    pub color: [f32; 3],
+    /// Tint texture, sRGB RGB multiplied into [`Self::color`] (`sheenColorTexture`).
+    #[serde(default)]
+    pub color_map: Option<TextureSlot>,
+    /// Perceptual roughness of the lobe, `0..=1` (`sheenRoughnessFactor`).
+    #[serde(default)]
+    pub roughness: f32,
+    /// Roughness texture, read from A and multiplied into [`Self::roughness`]
+    /// (`sheenRoughnessTexture`).
+    #[serde(default)]
+    pub roughness_map: Option<TextureSlot>,
+}
+
+impl Default for SheenParams {
+    fn default() -> Self {
+        Self {
+            color: [0.0; 3],
+            color_map: None,
+            roughness: 0.0,
+            roughness_map: None,
+        }
+    }
+}
+
+impl SheenParams {
+    /// The block draws a sheen lobe: a non-black tint, or a tint texture that supplies one.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.color_map.is_some() || self.color.iter().any(|&c| c > 0.0)
+    }
 }
 
 /// Which measured or authored diffusion profile a material's light scatters with, v6.
@@ -800,7 +898,7 @@ where
 impl Serialize for MaterialAssetRon {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let human_readable = serializer.is_human_readable();
-        let mut state = serializer.serialize_struct("MaterialAssetRon", 13)?;
+        let mut state = serializer.serialize_struct("MaterialAssetRon", 15)?;
         state.serialize_field("format_version", &self.format_version)?;
         serialize_optional_field(&mut state, human_readable, "name", &self.name)?;
         state.serialize_field("shader", &self.shader)?;
@@ -821,6 +919,32 @@ impl Serialize for MaterialAssetRon {
             "transmission_roughness",
             &self.transmission_roughness,
         )?;
+        serialize_optional_field(&mut state, human_readable, "specular", &self.specular)?;
+        serialize_optional_field(&mut state, human_readable, "sheen", &self.sheen)?;
+        state.end()
+    }
+}
+
+impl Serialize for SpecularParams {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let human_readable = serializer.is_human_readable();
+        let mut state = serializer.serialize_struct("SpecularParams", 4)?;
+        state.serialize_field("factor", &self.factor)?;
+        serialize_optional_field(&mut state, human_readable, "factor_map", &self.factor_map)?;
+        state.serialize_field("color", &self.color)?;
+        serialize_optional_field(&mut state, human_readable, "color_map", &self.color_map)?;
+        state.end()
+    }
+}
+
+impl Serialize for SheenParams {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let human_readable = serializer.is_human_readable();
+        let mut state = serializer.serialize_struct("SheenParams", 4)?;
+        state.serialize_field("color", &self.color)?;
+        serialize_optional_field(&mut state, human_readable, "color_map", &self.color_map)?;
+        state.serialize_field("roughness", &self.roughness)?;
+        serialize_optional_field(&mut state, human_readable, "roughness_map", &self.roughness_map)?;
         state.end()
     }
 }
@@ -941,9 +1065,10 @@ impl CookedStandardMaterial {
         postcard::to_allocvec(self)
     }
 
-    /// Deserialize a cooked payload at [`COOKED_MATERIAL_VERSION`], or at version 7 (migrated to
-    /// clear glass), 6 (also no subsurface scattering), 5 (also the default weather response) or 4
-    /// (also no film), and reject any other version.
+    /// Deserialize a cooked payload at [`COOKED_MATERIAL_VERSION`], or at version 8 (migrated to the
+    /// default dielectric reflectance and no sheen), 7 (also clear glass), 6 (also no subsurface
+    /// scattering), 5 (also the default weather response) or 4 (also no film), and reject any other
+    /// version.
     ///
     /// The version integer is checked before the rest of the blob, so a version-1
     /// cache (untagged texture slots) returns [`MaterialLoadError::UnsupportedVersion`]
@@ -959,10 +1084,11 @@ impl CookedStandardMaterial {
         // Postcard is positional and the fields a version lacks are the last ones: the body is a
         // current one short of their `None` bytes.
         let missing_fields = match version {
-            COOKED_MATERIAL_VERSION_NO_FILM => 4,
-            COOKED_MATERIAL_VERSION_NO_WEATHER => 3,
-            COOKED_MATERIAL_VERSION_NO_SUBSURFACE => 2,
-            COOKED_MATERIAL_VERSION_NO_ROUGHNESS => 1,
+            COOKED_MATERIAL_VERSION_NO_FILM => 6,
+            COOKED_MATERIAL_VERSION_NO_WEATHER => 5,
+            COOKED_MATERIAL_VERSION_NO_SUBSURFACE => 4,
+            COOKED_MATERIAL_VERSION_NO_ROUGHNESS => 3,
+            COOKED_MATERIAL_VERSION_NO_SPECULAR => 2,
             _ => 0,
         };
         if missing_fields > 0 {
@@ -1061,6 +1187,36 @@ impl MaterialAssetRon {
         {
             return Err(MaterialError::TransmissionRoughness(r));
         }
+        if let Some(specular) = &self.specular {
+            let non_negative = |v: f32| v.is_finite() && v >= 0.0;
+            if !non_negative(specular.factor) {
+                return Err(MaterialError::InvalidParam {
+                    name: "specular_factor",
+                    value: specular.factor,
+                });
+            }
+            if let Some(&bad) = specular.color.iter().find(|&&c| !non_negative(c)) {
+                return Err(MaterialError::InvalidParam {
+                    name: "specular_color",
+                    value: bad,
+                });
+            }
+        }
+        if let Some(sheen) = &self.sheen {
+            let unit = |v: f32| (0.0..=1.0).contains(&v);
+            if let Some(&bad) = sheen.color.iter().find(|&&c| !unit(c)) {
+                return Err(MaterialError::InvalidParam {
+                    name: "sheen_color",
+                    value: bad,
+                });
+            }
+            if !unit(sheen.roughness) {
+                return Err(MaterialError::InvalidParam {
+                    name: "sheen_roughness",
+                    value: sheen.roughness,
+                });
+            }
+        }
         let b = &self.base;
         let unit = |name: &'static str, v: f32| {
             if (0.0..=1.0).contains(&v) {
@@ -1142,6 +1298,8 @@ impl MaterialAssetRon {
             weather: None,
             subsurface: None,
             transmission_roughness: None,
+            specular: None,
+            sheen: None,
         }
     }
 }
@@ -1229,6 +1387,22 @@ pub fn migrate_material_v6_to_v7(mat: &mut MaterialAssetRon) -> Result<(), Strin
     Ok(())
 }
 
+/// v7 → v8: [`MaterialAssetRon::specular`] and [`MaterialAssetRon::sheen`] are absent (the default
+/// dielectric reflectance, no sheen), which is what a v7 file drew. Nothing a v7 file says changes
+/// meaning.
+pub fn migrate_material_v7_to_v8(mat: &mut MaterialAssetRon) -> Result<(), String> {
+    // A v7 file cannot hold the v8 blocks: one that does is mislabelled (a hand edit or
+    // a downgrade tool), and clearing it would lose data silently.
+    if mat.specular.is_some() || mat.sheen.is_some() {
+        return Err(
+            "a v7 material has a `specular` or `sheen` block, which format version 8 added; \
+             fix its `format_version`"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Load `.material.ron` bytes and write them back at [`MATERIAL_FORMAT_VERSION`].
 ///
 /// # Errors
@@ -1272,6 +1446,11 @@ fn builtin_migrations() -> &'static [VersionStep<MaterialAssetRon>] {
             to: 7,
             migrate: migrate_material_v6_to_v7,
         },
+        VersionStep {
+            from: 7,
+            to: 8,
+            migrate: migrate_material_v7_to_v8,
+        },
     ]
 }
 
@@ -1305,6 +1484,8 @@ pub fn material_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<ThinFilmParams>(),
         regia_core::schema::serde_field_names::<MaterialWeatherParams>(),
         regia_core::schema::serde_field_names::<SubsurfaceParams>(),
+        regia_core::schema::serde_field_names::<SpecularParams>(),
+        regia_core::schema::serde_field_names::<SheenParams>(),
         regia_core::schema::serde_variant_names::<MaterialShaderRef>(),
         regia_core::schema::serde_variant_names::<AlphaMode>(),
         regia_core::schema::serde_variant_names::<CullMode>(),
@@ -1570,6 +1751,18 @@ mod tests {
             tint: [0.2, 0.9, 0.3],
         });
         mat.transmission_roughness = Some(0.35);
+        mat.specular = Some(SpecularParams {
+            factor: 0.4,
+            factor_map: Some(TextureSlot::Path("textures/specular.png".to_string())),
+            color: [1.0, 0.8, 0.6],
+            color_map: Some(TextureSlot::Path("textures/specular_color.png".to_string())),
+        });
+        mat.sheen = Some(SheenParams {
+            color: [0.9, 0.2, 0.3],
+            color_map: Some(TextureSlot::Path("textures/sheen_color.png".to_string())),
+            roughness: 0.6,
+            roughness_map: Some(TextureSlot::Path("textures/sheen_roughness.png".to_string())),
+        });
         mat
     }
 
@@ -1578,6 +1771,10 @@ mod tests {
     fn at_version(full: &MaterialAssetRon, version: u32) -> MaterialAssetRon {
         let mut mat = full.clone();
         mat.format_version = version;
+        if version < 8 {
+            mat.specular = None;
+            mat.sheen = None;
+        }
         if version < 7 {
             mat.transmission_roughness = None;
         }
@@ -1629,6 +1826,8 @@ mod tests {
         let latest = at_version(&full, MATERIAL_FORMAT_VERSION);
         assert!(
             latest.subsurface.is_some()
+                && latest.specular.is_some()
+                && latest.sheen.is_some()
                 && latest.transmission_roughness.is_some()
                 && latest.weather.is_some()
                 && latest.thin_film.is_some()
@@ -1653,10 +1852,11 @@ mod tests {
         // Bodies older cooks wrote: the authored document of their day, short of the trailing
         // fields' `None` bytes.
         for (cooked_version, authored_version, missing) in [
-            (COOKED_MATERIAL_VERSION_NO_FILM, 3, 4),
-            (COOKED_MATERIAL_VERSION_NO_WEATHER, 4, 3),
-            (COOKED_MATERIAL_VERSION_NO_SUBSURFACE, 5, 2),
-            (COOKED_MATERIAL_VERSION_NO_ROUGHNESS, 6, 1),
+            (COOKED_MATERIAL_VERSION_NO_FILM, 3, 6),
+            (COOKED_MATERIAL_VERSION_NO_WEATHER, 4, 5),
+            (COOKED_MATERIAL_VERSION_NO_SUBSURFACE, 5, 4),
+            (COOKED_MATERIAL_VERSION_NO_ROUGHNESS, 6, 3),
+            (COOKED_MATERIAL_VERSION_NO_SPECULAR, 7, 2),
         ] {
             let authored = at_version(&full, authored_version);
             let mut cooked = CookedStandardMaterial::new(authored.clone());
@@ -1749,7 +1949,7 @@ mod tests {
         assert_eq!(mat.transmission.expect("kept").factor, 0.5);
         // `regia upgrade-project` rewrites through the same chain, and omits the empty block.
         let text = String::from_utf8(migrate_material_ron_bytes(v3).expect("rewrite")).expect("utf8");
-        assert!(text.contains("format_version: 7"), "{text}");
+        assert!(text.contains("format_version: 8"), "{text}");
         assert!(!text.contains("thin_film"), "{text}");
         assert!(!text.contains("weather"), "{text}");
         assert!(!text.contains("transmission_roughness"), "{text}");
@@ -1757,7 +1957,7 @@ mod tests {
 
     #[test]
     fn material_migration_chain_starts_at_every_older_version() {
-        assert_eq!(material_migration_sources(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(material_migration_sources(), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -1773,7 +1973,7 @@ mod tests {
         assert_eq!(mat.subsurface, None);
         assert_eq!(mat.thin_film.expect("kept").factor, 0.5);
         let text = String::from_utf8(migrate_material_ron_bytes(v5).expect("rewrite")).expect("utf8");
-        assert!(text.contains("format_version: 7"), "{text}");
+        assert!(text.contains("format_version: 8"), "{text}");
         assert!(!text.contains("subsurface"), "{text}");
     }
 
@@ -1802,6 +2002,127 @@ mod tests {
         let text = mat.to_ron_string().expect("ron");
         assert!(text.contains("foliage"), "{text}");
         assert_eq!(MaterialAssetRon::from_ron(text.as_bytes()).expect("reload"), mat);
+    }
+
+    #[test]
+    fn a_v7_file_loads_with_the_dielectric_default_and_no_sheen() {
+        let v7 = br#"(
+            format_version: 7,
+            shader: standard,
+            base: (roughness: 0.3),
+            transmission_roughness: 0.2,
+        )"#;
+        let mat = MaterialAssetRon::from_ron(v7).expect("v7");
+        assert_eq!(mat.format_version, MATERIAL_FORMAT_VERSION);
+        assert_eq!(mat.specular, None);
+        assert_eq!(mat.sheen, None);
+        assert_eq!(mat.transmission_roughness, Some(0.2));
+        let text = mat.to_ron_string().expect("ron");
+        assert!(!text.contains("specular") && !text.contains("sheen"), "{text}");
+    }
+
+    #[test]
+    fn a_v7_file_with_a_specular_or_sheen_block_is_refused_as_mislabelled() {
+        for block in ["specular: (factor: 0.5)", "sheen: (color: (0.5, 0.5, 0.5))"] {
+            let text = format!("(format_version: 7, shader: standard, base: (), {block})");
+            let err = MaterialAssetRon::from_ron(text.as_bytes()).expect_err("mislabelled");
+            assert!(err.to_string().contains("format version 8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn specular_and_sheen_blocks_take_the_extension_defaults_and_round_trip() {
+        let v8 = br#"(
+            format_version: 8,
+            shader: standard,
+            base: (),
+            specular: (),
+            sheen: (color: (0.5, 0.25, 0.125)),
+        )"#;
+        let mat = MaterialAssetRon::from_ron(v8).expect("v8");
+        let specular = mat.specular.clone().expect("block");
+        assert_eq!(specular.factor, 1.0);
+        assert_eq!(specular.color, [1.0, 1.0, 1.0]);
+        assert!(specular.is_default());
+        let sheen = mat.sheen.clone().expect("block");
+        assert_eq!(sheen.color, [0.5, 0.25, 0.125]);
+        assert_eq!(sheen.roughness, 0.0);
+        let text = mat.to_ron_string().expect("ron");
+        assert_eq!(MaterialAssetRon::from_ron(text.as_bytes()).expect("reload"), mat);
+    }
+
+    #[test]
+    fn out_of_range_specular_and_sheen_values_are_rejected() {
+        for bad in [-0.1, f32::NAN, f32::INFINITY] {
+            let mut m = MaterialAssetRon::default_standard();
+            m.specular = Some(SpecularParams {
+                factor: bad,
+                ..SpecularParams::default()
+            });
+            assert!(
+                matches!(
+                    m.validate(),
+                    Err(MaterialError::InvalidParam {
+                        name: "specular_factor",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+            m.specular = Some(SpecularParams {
+                color: [1.0, bad, 1.0],
+                ..SpecularParams::default()
+            });
+            assert!(
+                matches!(
+                    m.validate(),
+                    Err(MaterialError::InvalidParam {
+                        name: "specular_color",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        for bad in [-0.1, 1.5, f32::NAN] {
+            let mut m = MaterialAssetRon::default_standard();
+            m.sheen = Some(SheenParams {
+                color: [0.2, 0.2, bad],
+                ..SheenParams::default()
+            });
+            assert!(
+                matches!(
+                    m.validate(),
+                    Err(MaterialError::InvalidParam {
+                        name: "sheen_color",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+            m.sheen = Some(SheenParams {
+                roughness: bad,
+                ..SheenParams::default()
+            });
+            assert!(
+                matches!(
+                    m.validate(),
+                    Err(MaterialError::InvalidParam {
+                        name: "sheen_roughness",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        // The extension allows a specular factor and colour above 1.
+        let mut m = MaterialAssetRon::default_standard();
+        m.specular = Some(SpecularParams {
+            factor: 2.0,
+            color: [3.0, 1.0, 0.5],
+            ..SpecularParams::default()
+        });
+        m.validate().expect("above 1 is authored");
     }
 
     #[test]
@@ -1852,7 +2173,7 @@ mod tests {
         }
     }
 
-    /// A cooked body of version 4 to 7 (shipped paks) keeps loading: a current body without its
+    /// A cooked body of version 4 to 8 (shipped paks) keeps loading: a current body without its
     /// trailing fields decodes to its older meaning, and a broken one gets the recook advice.
     #[test]
     fn older_cooked_bodies_load_without_the_trailing_fields() {
@@ -1860,7 +2181,13 @@ mod tests {
         mat.base.roughness = 0.6;
         let cooked = CookedStandardMaterial::new(mat.clone());
         let current = cooked.to_postcard().expect("postcard");
-        for (version, trailing) in [(7u8, 1usize), (6u8, 2usize), (5u8, 3usize), (4u8, 4usize)] {
+        for (version, trailing) in [
+            (8u8, 2usize),
+            (7u8, 3usize),
+            (6u8, 4usize),
+            (5u8, 5usize),
+            (4u8, 6usize),
+        ] {
             // The `None` bytes are at the very end of a body without either block.
             let mut old = current[..current.len() - trailing].to_vec();
             old[0] = version;
@@ -1984,7 +2311,7 @@ mod tests {
         assert_eq!(mat.weather, None);
         assert_eq!(mat.thin_film.expect("kept").factor, 0.25);
         let text = String::from_utf8(migrate_material_ron_bytes(v4).expect("rewrite")).expect("utf8");
-        assert!(text.contains("format_version: 7"), "{text}");
+        assert!(text.contains("format_version: 8"), "{text}");
         assert!(!text.contains("weather"), "{text}");
     }
 
@@ -2117,7 +2444,7 @@ mod tests {
 
 #[cfg(test)]
 mod shader_spelling_tests {
-    use super::{MaterialShaderRef, material_schema_fingerprint};
+    use super::{MaterialShaderRef, SheenParams, SpecularParams, material_schema_fingerprint};
 
     #[test]
     fn both_v1_shader_spellings_load() {
@@ -2147,6 +2474,29 @@ mod shader_spelling_tests {
                     .split(';')
                     .any(|list| list.split(',').any(|n| n == spelling)),
                 "{spelling} missing from the fingerprint: {fingerprint}"
+            );
+        }
+    }
+
+    /// The specular and sheen blocks are nested structs, so their field lists must be hashed
+    /// for a field change inside either block to trip `check-formats`.
+    #[test]
+    fn fingerprint_hashes_the_specular_and_sheen_blocks() {
+        let fingerprint = material_schema_fingerprint();
+        for (name, fields) in [
+            (
+                "specular",
+                regia_core::schema::try_serde_field_names::<SpecularParams>(),
+            ),
+            (
+                "sheen",
+                regia_core::schema::try_serde_field_names::<SheenParams>(),
+            ),
+        ] {
+            let fields = fields.unwrap_or_else(|e| panic!("{name}: {e}")).join(",");
+            assert!(
+                fingerprint.split(';').any(|list| list == fields),
+                "the {name} block ({fields}) is missing from the fingerprint: {fingerprint}"
             );
         }
     }

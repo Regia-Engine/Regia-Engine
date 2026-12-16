@@ -8,7 +8,7 @@
 #
 # status:   scheduled (a cron or CI schedule runs it) | manual (a person runs it at the named times) | planned
 # schedule: daily HH:MM | weekly <mon..sun> HH:MM | per-tag | on-demand   (local time on the host; CI cron is UTC)
-# needs:    gpu | gpu-exclusive | do27-content | device | display | network | windows | mac | deck
+# needs:    gpu | gpu-exclusive | partner-content | device | display | network | windows | mac | deck
 # Farm rules for every GPU job: never Vulkan 6 / nvidia 6-7 on the build server; build with no GPU lock held, run under the
 # card's lock (the GPU job wrapper); skip while a merge gate holds <scratch>
 
@@ -16,13 +16,13 @@ version = 1
 
 [[job]]
 id = "player-sweep"
-what = "Nightly player sweep: cold first launch, a replay, quits and a crash test of do27_chase at the high, mid and low profiles; CSV and JSON per night."
+what = "Nightly player sweep: cold first launch, a replay, quits and a crash test of partner_chase at the high, mid and low profiles; CSV and JSON per night."
 command = "cargo xtask nightly-sweep --profiles high,mid,low --replay-seconds 120 --out target/nightly-sweep"
 wrapper = "maintainer-scripts/nightly-sweep.sh"
 host = "the build server card 2 (bench, exclusive, /tmp/ferrite-gpu-2.lock through the GPU job wrapper)"
 schedule = "daily 03:30"
 status = "planned"
-needs = ["gpu-exclusive", "do27-content"]
+needs = ["gpu-exclusive", "partner-content"]
 results = "<scratch>>/ (sweep.csv, sweep.json, per-scene folders)"
 owner = "the maintainers"
 refs = ["ADR-199", "sprint C29 (work branch nightly-sweep adds the sub-command)", "the cron line in nightly-sweep.sh", ".github/workflows/nightly.yml player-sweep (self-hosted, off until vars.FERRITE_GPU_RUNNER=true), ADR-1379"]
@@ -34,20 +34,20 @@ command = "cargo xtask player-sweep"
 host = "the rig (5080) plus the owner's 3080 Ti, GTX 1080 and Arc machines"
 schedule = "on-demand"
 status = "planned"
-needs = ["gpu-exclusive", "do27-content"]
+needs = ["gpu-exclusive", "partner-content"]
 results = "maintainer-scripts/reports/sweep-<date>.md"
 owner = "the maintainers for the hardware"
 refs = ["ADR-199", "sprint plan B7"]
 
 [[job]]
 id = "look-ci"
-what = "Renders a green tag's twelve parity plates (Desktop High and Deck) and the six do27_chase --plates timing runs, compares them with the previous green tag."
-command = "cargo build --release -p lookdev --bin look_ci --bin do27_chase --bin look_r2"
+what = "Renders a green tag's twelve parity plates (Desktop High and Deck) and the six partner_chase --plates timing runs, compares them with the previous green tag."
+command = "cargo build --release -p lookdev --bin look_ci --bin partner_chase --bin look_r2"
 wrapper = "maintainer-scripts/lookci.sh <tag>"
 host = "the build server bench 5090 (card lock through the GPU job wrapper)"
 schedule = "per-tag"
 status = "manual"
-needs = ["gpu-exclusive", "do27-content"]
+needs = ["gpu-exclusive", "partner-content"]
 results = "maintainer-scripts/lookci/<tag>.md"
 owner = "the maintainers (judged by eye against the reference plates)"
 
@@ -58,7 +58,7 @@ command = "cargo run --release -p lookdev --bin pt_plates -- --evidence docs/evi
 host = "the build server bench 5090"
 schedule = "on-demand"
 status = "manual"
-needs = ["gpu-exclusive", "do27-content"]
+needs = ["gpu-exclusive", "partner-content"]
 results = "docs/evidence/pt/<date>/ (scores.json, README.md, contact sheets)"
 owner = "the maintainers"
 refs = ["book/agents/renderer-excellence.md"]
@@ -163,18 +163,18 @@ refs = ["docs/evidence/flaky-tests/README.md fix 3", "docs/06-testing-and-ci.md 
 
 [[job]]
 id = "alpha-smoke"
-what = "Engine side of the DO27 alpha smoke list (PASS / FAIL / N-A / REPORT), under 15 minutes on the 5080."
+what = "Engine side of the partner game alpha smoke list (PASS / FAIL / N-A / REPORT), under 15 minutes on the 5080."
 command = "cargo xtask smoke"
 host = "the rig (5080)"
 schedule = "per-tag"
 status = "manual"
-needs = ["gpu-exclusive", "do27-content"]
+needs = ["gpu-exclusive", "partner-content"]
 results = "alpha-smoke.json and alpha-smoke.md"
 owner = "the maintainers"
 
 [[job]]
 id = "android-device-pass"
-what = "The owner's one-command real-device pass: install, lifecycle, presets, DO27 map, thermal run."
+what = "The owner's one-command real-device pass: install, lifecycle, presets, partner map, thermal run."
 command = "cargo xtask android-pass --package com.regiaengine.samples.hello_window --project samples/hello_window"
 host = "the workstation over adb (no build there: the APK is built on the build server or the rig)"
 schedule = "on-demand"
@@ -209,7 +209,7 @@ refs = ["docs/06-testing-and-ci.md sections 1 and 5", "book/agents/fuzzing.md", 
 
 [[job]]
 id = "sweep-plan"
-what = "The nightly player sweep's plan and its CSV/JSON writers, without a GPU or DO27 content (nightly-sweep --dry-run): catches a broken sub-command before the build machines run does."
+what = "The nightly player sweep's plan and its CSV/JSON writers, without a GPU or partner content (nightly-sweep --dry-run): catches a broken sub-command before the build machines run does."
 command = "cargo xtask nightly-sweep --dry-run --out target/nightly-sweep-plan"
 wrapper = ".github/workflows/nightly.yml"
 host = "GitHub Actions ubuntu-24.04 (no GPU)"

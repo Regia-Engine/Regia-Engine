@@ -89,7 +89,7 @@ regia_detsim --example scale_soak`, then use only `adb -s TESTPHONE0001H`, under
 Build/run the Windows example under `<build-dir>` on the N150. Never replace a
 missing device with an unapproved phone, or infer measurements from another CPU.
 
-## Acceptance and DO27 switch
+## Acceptance and partner switch
 
 `scale_soak_900_entities_hash_is_stable` compares independent 600-tick runs at
 40 seats/900 entities and requires actual contacts and ID reuse. Other tests
@@ -98,7 +98,7 @@ recycle batches, validate reset and bad settings, identify an injected bit at it
 first tick, and test quantiles/exceedances from fixed samples. No unit test asserts
 an elapsed-time budget. The profiling observer must preserve the state hash.
 
-DO27 may replace its generic soak orchestration with this runner or register its
+A partner game may replace its generic soak orchestration with this runner or register its
 own full-sim `DetScenario`; retain its game-specific roster/content setup. Before
 retiring its own code, its agent must run its own deterministic stress checks,
 `determinism_fuzz_short_fixtures_agree_every_tick`, the 3600-tick two-seat replay

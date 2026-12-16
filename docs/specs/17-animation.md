@@ -213,12 +213,31 @@ volumes only (spec 14 § B2); footsteps read `AnimNotify` directly.
   graph canvas positions in an editor-only `.animgraph.layout.ron`. Agent surface:
   `editor.anim_*` (`book/agents/animation-editor.md`). See ADR "Animation authoring sidecar".
 
+### Pose library (ANI-04)
+
+The Clip panel samples the active clip at the playhead. **Copy pose** captures every joint
+in a session clipboard shared by preview rigs. **Paste pose** matches the clipboard to the
+current rig by joint name. **Mirror pasted pose** uses the open Rig Graph's mirror plane
+and name pairs when pasting. **Mirror pose** samples and mirrors the current frame.
+
+**Pose name** and **Save pose** capture a named preset in the open Rig Graph. Select a
+saved pose and choose **Apply pose** to key it at the playhead. The saved-pose list shows
+the open document's presets. Its rows support Up, Down and keyboard activation, including
+rows that must scroll into view. Save the Rig Graph document to persist its presets.
+
+**Blend amount** applies to paste, apply and mirror. The target joints come from explicit
+agent controls, the tool selection, the highlighted Clip preview joint, or every joint
+when there is no selection, in that order. Capture, blend and mirror settings stay off
+the global undo stack. Each save or key write is one undo step when it changes the
+document. Joint keys live in the session's editable clip. The agent method is
+`editor.anim_pose` ([guide](../../book/agents/anim-pose-library.md)).
+
 ## 6. Acceptance (M12)
 - Unit tests: sampling exactness at keys, compression error bounds, blend space weights sum to 1,
   transition timing, IK reaches reachable targets within 1 mm.
 - `samples/anim_lab`: idle/walk/run blend space, state machine with start/loop/land transitions,
   upper-body layer (wave), two-bone IK and look-at reaching moving targets, footstep notifies driving
-  audio, weapon socket; plus the DO27 cases — walker gait, turret aim driven by parameters, pilot attached
+  audio, weapon socket; plus the partner cases — walker gait, turret aim driven by parameters, pilot attached
   to a socket.
   As built (ADR-7216): the moving-target part is an automated test with no download,
   `samples/anim_lab/tests/reach_acceptance.rs` over `anim_lab::reach` (a code-built rig and the

@@ -162,6 +162,7 @@ AssetServer::probe	pub fn probe(&mut self, _: &str) -> Result<AssetSource, Asset
 AssetServer::project_root	pub fn project_root(&self) -> &Path
 AssetServer::pushed_count	pub fn pushed_count(&self) -> usize
 AssetServer::read_cooked	pub fn read_cooked(&mut self, _: AssetId) -> Result<(Vec<u8>, AssetSource), AssetLoadError>
+AssetServer::redirects	pub fn redirects(&self) -> &crate::redirects::Redirects
 AssetServer::reference_cycles	pub fn reference_cycles(&self) -> Vec<Vec<AssetId>>
 AssetServer::refresh_manifest	pub fn refresh_manifest(&mut self)
 AssetServer::refused_chunks	pub fn refused_chunks(&self) -> &std::collections::BTreeMap<String, &'static str>
@@ -169,6 +170,7 @@ AssetServer::register_loader	pub fn register_loader<L: AssetLoader>(&mut self, _
 AssetServer::register_prepare	pub fn register_prepare<P: PrepareAsset>(&mut self, _: P)
 AssetServer::reload_id	pub fn reload_id(&mut self, _: AssetId) -> Result<Option<LoadedKind>, AssetLoadError>
 AssetServer::reload_localized	pub fn reload_localized(&mut self) -> Vec<crate::localized::LocalizedAssetChanged>
+AssetServer::reload_redirects	pub fn reload_redirects(&mut self)
 AssetServer::reset_unavailable_warnings	pub fn reset_unavailable_warnings(&mut self)
 AssetServer::resolve_localized	pub fn resolve_localized(&mut self, _: &str, _: crate::localized::LocaleGroup) -> String
 AssetServer::set_chunk_map	pub fn set_chunk_map(&mut self, _: Option<crate::content::ChunkMap>)
@@ -776,6 +778,7 @@ META_FORMAT_VERSION	pub const META_FORMAT_VERSION: u32
 META_V2_SETTINGS_KEYS	pub const META_V2_SETTINGS_KEYS: &[&str]
 META_V3_DROPPED_FRACTURE_KEYS	pub const META_V3_DROPPED_FRACTURE_KEYS: &[&str]
 META_V3_FRACTURE_KEYS	pub const META_V3_FRACTURE_KEYS: &[&str]
+META_V4_RETARGET_KEYS	pub const META_V4_RETARGET_KEYS: &[&str]
 MIP_STREAM_KEY	pub const MIP_STREAM_KEY: &str
 MIP_STREAM_VERSION	pub const MIP_STREAM_VERSION: u32
 MODEL_PREFAB_FORMAT_VERSION	pub const MODEL_PREFAB_FORMAT_VERSION: u32
@@ -791,7 +794,7 @@ ManifestEntry impl Serialize	derive(Serialize)
 ManifestError	pub enum ManifestError { Postcard(postcard::Error), Io(std::io::Error) }
 ManifestError impl Debug	derive(Debug)
 ManifestError impl Error	derive(Error)
-MaterialAssetRon	pub struct MaterialAssetRon { pub format_version: u32, pub name: Option<String>, pub shader: MaterialShaderRef, pub base: StandardMaterialParams, pub clearcoat: Option<ClearcoatParams>, pub anisotropy: Option<AnisotropyParams>, pub layers: Vec<MaterialLayer>, pub render_state: MaterialRenderState, pub parent: Option<AssetId>, pub hard_surface: Option<HardSurfaceParams>, pub transmission: Option<TransmissionParams>, pub thin_film: Option<ThinFilmParams>, pub weather: Option<MaterialWeatherParams>, pub subsurface: Option<SubsurfaceParams>, pub transmission_roughness: Option<f32> }
+MaterialAssetRon	pub struct MaterialAssetRon { pub format_version: u32, pub name: Option<String>, pub shader: MaterialShaderRef, pub base: StandardMaterialParams, pub clearcoat: Option<ClearcoatParams>, pub anisotropy: Option<AnisotropyParams>, pub layers: Vec<MaterialLayer>, pub render_state: MaterialRenderState, pub parent: Option<AssetId>, pub hard_surface: Option<HardSurfaceParams>, pub transmission: Option<TransmissionParams>, pub thin_film: Option<ThinFilmParams>, pub weather: Option<MaterialWeatherParams>, pub subsurface: Option<SubsurfaceParams>, pub transmission_roughness: Option<f32>, pub specular: Option<SpecularParams>, pub sheen: Option<SheenParams> }
 MaterialAssetRon impl Clone	derive(Clone)
 MaterialAssetRon impl Debug	derive(Debug)
 MaterialAssetRon impl Deserialize	derive(Deserialize)
@@ -1166,6 +1169,14 @@ ReviewerState impl Deserialize	derive(Deserialize)
 ReviewerState impl Eq	derive(Eq)
 ReviewerState impl PartialEq	derive(PartialEq)
 ReviewerState impl Serialize	derive(Serialize)
+SheenParams	pub struct SheenParams { pub color: [f32; 3], pub color_map: Option<TextureSlot>, pub roughness: f32, pub roughness_map: Option<TextureSlot> }
+SheenParams impl Clone	derive(Clone)
+SheenParams impl Debug	derive(Debug)
+SheenParams impl Default	impl Default for SheenParams
+SheenParams impl Deserialize	derive(Deserialize)
+SheenParams impl PartialEq	derive(PartialEq)
+SheenParams impl Serialize	impl Serialize for SheenParams
+SheenParams::is_on	pub fn is_on(&self) -> bool
 SourceAssetChanged	pub struct SourceAssetChanged { pub path: PathBuf, pub kind: SourceKind }
 SourceAssetChanged impl Clone	derive(Clone)
 SourceAssetChanged impl Debug	derive(Debug)
@@ -1199,6 +1210,14 @@ SourceRoots::overlay_key	pub fn overlay_key(&self, _: &Path) -> Option<(usize, S
 SourceRoots::overlays	pub fn overlays(&self) -> &[PathBuf]
 SourceRoots::path_for	pub fn path_for(&self, _: &str) -> PathBuf
 SourceRoots::resolve	pub fn resolve(&self, _: &str) -> Option<ResolvedSource>
+SpecularParams	pub struct SpecularParams { pub factor: f32, pub factor_map: Option<TextureSlot>, pub color: [f32; 3], pub color_map: Option<TextureSlot> }
+SpecularParams impl Clone	derive(Clone)
+SpecularParams impl Debug	derive(Debug)
+SpecularParams impl Default	impl Default for SpecularParams
+SpecularParams impl Deserialize	derive(Deserialize)
+SpecularParams impl PartialEq	derive(PartialEq)
+SpecularParams impl Serialize	impl Serialize for SpecularParams
+SpecularParams::is_default	pub fn is_default(&self) -> bool
 StandardMaterialParams	pub struct StandardMaterialParams { pub base_color: [f32; 4], pub metallic: f32, pub roughness: f32, pub normal_map: Option<TextureSlot>, pub orm_map: Option<TextureSlot>, pub base_color_map: Option<TextureSlot>, pub emissive: [f32; 3], pub emissive_map: Option<TextureSlot>, pub emissive_strength: f32, pub orm_packed: bool, pub ior: f32 }
 StandardMaterialParams impl Clone	derive(Clone)
 StandardMaterialParams impl Debug	derive(Debug)
@@ -1352,10 +1371,10 @@ access_trace::snapshot	pub fn snapshot(_: usize) -> AccessTraceSnapshot
 apply_reload_messages	pub fn apply_reload_messages(_: &mut World, _: Vec<ReloadMessage>)
 asset_collections	pub mod asset_collections
 asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION	pub const ASSET_COLLECTIONS_FORMAT_VERSION: u32
-asset_collections::AssetCollection	pub struct AssetCollection { pub name: String, pub assets: Vec<String>, pub query: Option<String> }
+asset_collections::AssetCollection	pub struct AssetCollection { pub name: String, pub assets: Vec<String>, pub query: Option<String>, pub parent: Option<String>, pub color: Option<String>, pub include_children: bool }
 asset_collections::AssetCollection impl Clone	derive(Clone)
 asset_collections::AssetCollection impl Debug	derive(Debug)
-asset_collections::AssetCollection impl Default	derive(Default)
+asset_collections::AssetCollection impl Default	impl Default for AssetCollection
 asset_collections::AssetCollection impl Deserialize	derive(Deserialize)
 asset_collections::AssetCollection impl Eq	derive(Eq)
 asset_collections::AssetCollection impl PartialEq	derive(PartialEq)
@@ -1369,9 +1388,13 @@ asset_collections::AssetCollectionsFile impl Deserialize	derive(Deserialize)
 asset_collections::AssetCollectionsFile impl Eq	derive(Eq)
 asset_collections::AssetCollectionsFile impl PartialEq	derive(PartialEq)
 asset_collections::AssetCollectionsFile impl Serialize	derive(Serialize)
+asset_collections::AssetCollectionsFile::children	pub fn children(&self, _: &str) -> Vec<&AssetCollection>
+asset_collections::AssetCollectionsFile::depth	pub fn depth(&self, _: &str) -> Result<usize, CollectionsError>
 asset_collections::AssetCollectionsFile::find	pub fn find(&self, _: &str) -> Option<&AssetCollection>
 asset_collections::AssetCollectionsFile::find_mut	pub fn find_mut(&mut self, _: &str) -> Option<&mut AssetCollection>
 asset_collections::AssetCollectionsFile::from_ron	pub fn from_ron(_: &str) -> Result<Self, CollectionsError>
+asset_collections::AssetCollectionsFile::load	pub fn load(_: &str) -> Result<Self, CollectionsError>
+asset_collections::AssetCollectionsFile::subtree	pub fn subtree(&self, _: &str) -> Vec<&AssetCollection>
 asset_collections::AssetCollectionsFile::to_ron_string	pub fn to_ron_string(&self) -> Result<String, CollectionsError>
 asset_collections::AssetCollectionsFile::validate	pub fn validate(&self) -> Result<(), CollectionsError>
 asset_collections::CollectionsError	pub struct CollectionsError(pub String);
@@ -1381,11 +1404,15 @@ asset_collections::CollectionsError impl Display	impl Display for CollectionsErr
 asset_collections::CollectionsError impl Eq	derive(Eq)
 asset_collections::CollectionsError impl Error	impl Error for CollectionsError
 asset_collections::CollectionsError impl PartialEq	derive(PartialEq)
+asset_collections::MAX_COLLECTION_DEPTH	pub const MAX_COLLECTION_DEPTH: usize
 asset_collections::MAX_COLLECTION_NAME	pub const MAX_COLLECTION_NAME: usize
+asset_collections::MAX_COLOR_TOKEN	pub const MAX_COLOR_TOKEN: usize
 asset_collections::SHARED_COLLECTIONS_PATH	pub const SHARED_COLLECTIONS_PATH: &str
 asset_collections::asset_collections_migration_sources	pub fn asset_collections_migration_sources() -> Vec<u32>
 asset_collections::asset_collections_schema_fingerprint	pub fn asset_collections_schema_fingerprint() -> String
 asset_collections::collection_name_problem	pub fn collection_name_problem(_: &str) -> Option<&'static str>
+asset_collections::color_token_problem	pub fn color_token_problem(_: &str) -> Option<&'static str>
+asset_collections::migrate_asset_collections	pub fn migrate_asset_collections(_: &str) -> Result<String, CollectionsError>
 asset_db_path	pub fn asset_db_path(_: &Path) -> PathBuf
 asset_hot_reload_system	pub fn asset_hot_reload_system(_: &mut World)
 asset_ids	pub mod asset_ids
@@ -1882,7 +1909,11 @@ collision_set_file_version	pub fn collision_set_file_version(_: &[u8]) -> Result
 collision_set_migration_sources	pub fn collision_set_migration_sources() -> Vec<u32>
 collision_set_schema_fingerprint	pub fn collision_set_schema_fingerprint() -> String
 content	pub mod content
+content::ADOPTED_MANIFEST_FILE	pub const ADOPTED_MANIFEST_FILE: &str
+content::ADOPTED_PACKAGED_HASH_FILE	pub const ADOPTED_PACKAGED_HASH_FILE: &str
+content::ADOPTED_SIGNATURE_FILE	pub const ADOPTED_SIGNATURE_FILE: &str
 content::BASE_CHUNK	pub const BASE_CHUNK: &str
+content::CHUNK_ENTRY_SIGNATURE_DOMAIN	pub const CHUNK_ENTRY_SIGNATURE_DOMAIN: &[u8]
 content::CHUNK_ENTRY_SUFFIX	pub const CHUNK_ENTRY_SUFFIX: &str
 content::CHUNK_FILE_EXTENSION	pub const CHUNK_FILE_EXTENSION: &str
 content::CHUNK_MAP_FILE	pub const CHUNK_MAP_FILE: &str
@@ -1912,6 +1943,7 @@ content::ChunkEntry impl PartialEq	derive(PartialEq)
 content::ChunkEntry impl Serialize	derive(Serialize)
 content::ChunkEntry::base_build	pub fn base_build(&self) -> Option<&str>
 content::ChunkEntry::required_chunks	pub fn required_chunks(&self) -> impl Iterator<Item = &str>
+content::ChunkEntry::to_ron_string	pub fn to_ron_string(&self) -> Result<String, ContentError>
 content::ChunkMap	pub struct ChunkMap { pub chunks: Vec<String>, pub entries: Vec<(AssetId, u32)> }
 content::ChunkMap impl Clone	derive(Clone)
 content::ChunkMap impl Debug	derive(Debug)
@@ -1962,7 +1994,7 @@ content::ChunkWhy::read_from_dir	pub fn read_from_dir(_: &Path) -> Result<Option
 content::ChunkWhy::resolve	pub fn resolve(&self, _: &str) -> Option<AssetId>
 content::ChunkWhy::to_bytes	pub fn to_bytes(&self) -> Result<Vec<u8>, ContentError>
 content::ChunkWhy::write_to_dir	pub fn write_to_dir(&self, _: &Path) -> Result<(), ContentError>
-content::ContentError	pub enum ContentError { ManifestMissing, ManifestVersion { found: u32, supported: u32 }, ChunkNotFound(String), AssetNotFound(String), ChunkNotInstalled(String), ChunkIntegrityMismatch(String), ChunkInUse(String), ChunkBaseMismatch { chunk: String, expected: String, running: String }, RequestNotFound(u64), RequestFinished(u64), RequestNotPaused(u64), SourceUnreachable(String), SourceNotSupported(String), ChunkCycle(Vec<String>), BadParams(String), Format(String), Io(String), SignatureInvalid(String), SignatureMissing(String), ChunkSizeMismatch { chunk: String, expected: u64, found: u64 } }
+content::ContentError	pub enum ContentError { ManifestMissing, ManifestVersion { found: u32, supported: u32 }, ManifestRollback { running: u64, found: u64 }, ChunkNotFound(String), AssetNotFound(String), ChunkNotInstalled(String), ChunkIntegrityMismatch(String), ChunkInUse(String), ChunkBaseMismatch { chunk: String, expected: String, running: String }, RequestNotFound(u64), RequestFinished(u64), RequestNotPaused(u64), SourceUnreachable(String), SourceNotSupported(String), ChunkCycle(Vec<String>), BadParams(String), Format(String), Io(String), SignatureInvalid(String), SignatureMissing(String), ChunkSizeMismatch { chunk: String, expected: u64, found: u64 } }
 content::ContentError impl Clone	derive(Clone)
 content::ContentError impl Debug	derive(Debug)
 content::ContentError impl Eq	derive(Eq)
@@ -1993,6 +2025,7 @@ content::ContentManager impl Debug	impl Debug for ContentManager
 content::ContentManager impl Resource	derive(Resource)
 content::ContentManager::add_source	pub fn add_source(&mut self, _: Box<dyn ChunkSource>)
 content::ContentManager::adopt_manifest	pub fn adopt_manifest(&mut self, _: ContentManifest) -> Result<(Vec<String>, Vec<String>), ContentError>
+content::ContentManager::adopt_signed_dlc_from_host	pub fn adopt_signed_dlc_from_host(&mut self, _: &HttpClient, _: &str, _: &str) -> Result<(), ContentError>
 content::ContentManager::advance	pub fn advance(&mut self, _: u64, _: Option<&mut AssetServer>)
 content::ContentManager::approve_all_metered	pub fn approve_all_metered(&mut self)
 content::ContentManager::approve_metered	pub fn approve_metered(&mut self, _: RequestId) -> Result<String, ContentError>
@@ -2040,7 +2073,7 @@ content::ContentManager::wait_verifications	pub fn wait_verifications(&mut self,
 content::ContentManager::why_table	pub fn why_table(&mut self) -> Option<&ChunkWhy>
 content::ContentManager::with_chunk_map	pub fn with_chunk_map(mut self, _: ChunkMap) -> Self
 content::ContentManager::with_why_table	pub fn with_why_table(mut self, _: ChunkWhy) -> Self
-content::ContentManifest	pub struct ContentManifest { pub format_version: u32, pub build_id: String, pub platform: String, pub compatible_with: Vec<String>, pub chunks: Vec<ChunkEntry> }
+content::ContentManifest	pub struct ContentManifest { pub format_version: u32, pub build_id: String, pub platform: String, pub compatible_with: Vec<String>, pub sequence: u64, pub chunks: Vec<ChunkEntry> }
 content::ContentManifest impl Clone	derive(Clone)
 content::ContentManifest impl Debug	derive(Debug)
 content::ContentManifest impl Deserialize	derive(Deserialize)
@@ -2049,13 +2082,18 @@ content::ContentManifest impl PartialEq	derive(PartialEq)
 content::ContentManifest impl Serialize	derive(Serialize)
 content::ContentManifest::accepts_base	pub fn accepts_base(&self, _: &str) -> bool
 content::ContentManifest::add_dlc_entries	pub fn add_dlc_entries(&mut self, _: &Path) -> Vec<String>
+content::ContentManifest::add_signed_chunk_entries	pub fn add_signed_chunk_entries(&mut self, _: &Path, _: Option<&super::ContentTrust>) -> Vec<String>
 content::ContentManifest::chunk	pub fn chunk(&self, _: &str) -> Option<&ChunkEntry>
 content::ContentManifest::chunk_index	pub fn chunk_index(&self, _: &str) -> Option<usize>
 content::ContentManifest::from_ron_str	pub fn from_ron_str(_: &str) -> Result<Self, ContentError>
 content::ContentManifest::new	pub fn new(_: impl Into<String>, _: impl Into<String>) -> Self
+content::ContentManifest::prefer_adopted	pub fn prefer_adopted(_: &Path, _: Self, _: &[u8], _: Option<&super::ContentTrust>) -> Self
 content::ContentManifest::read_from_dir	pub fn read_from_dir(_: &Path) -> Result<Option<Self>, ContentError>
 content::ContentManifest::read_from_dir_with_dlc	pub fn read_from_dir_with_dlc(_: &Path) -> Result<Option<Self>, ContentError>
+content::ContentManifest::remove_adopted	pub fn remove_adopted(_: &Path) -> Result<(), ContentError>
 content::ContentManifest::to_ron_string	pub fn to_ron_string(&self) -> Result<String, ContentError>
+content::ContentManifest::write_adopted	pub fn write_adopted(_: &Path, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), ContentError>
+content::ContentManifest::write_signed_chunk_entry	pub fn write_signed_chunk_entry(_: &Path, _: &str, _: &[u8], _: &[u8]) -> Result<(), ContentError>
 content::ContentManifest::write_to_dir	pub fn write_to_dir(&self, _: &Path) -> Result<(), ContentError>
 content::ContentPlugin	pub struct ContentPlugin { pub settings: Option<ContentSettings> }
 content::ContentPlugin impl Clone	derive(Clone)
@@ -2131,25 +2169,63 @@ content::DirSource impl Clone	derive(Clone)
 content::DirSource impl Debug	derive(Debug)
 content::DirSource::new	pub fn new(_: impl Into<PathBuf>) -> Self
 content::DirSource::served	pub fn served(&self) -> u64
+content::DownloadError	#[cfg(feature = "content-signing")] #[non_exhaustive] pub enum DownloadError { .. }
+content::DownloadError impl Clone	#[cfg(feature = "content-signing")] derive(Clone)
+content::DownloadError impl Debug	#[cfg(feature = "content-signing")] derive(Debug)
+content::DownloadError impl Display	#[cfg(feature = "content-signing")] impl Display for DownloadError
+content::DownloadError impl Eq	#[cfg(feature = "content-signing")] derive(Eq)
+content::DownloadError impl Error	#[cfg(feature = "content-signing")] impl Error for DownloadError
+content::DownloadError impl PartialEq	#[cfg(feature = "content-signing")] derive(PartialEq)
+content::DownloadError::BadPartPath	#[cfg(feature = "content-signing")] BadPartPath
+content::DownloadError::Cancelled	#[cfg(feature = "content-signing")] Cancelled
+content::DownloadError::Disk	#[cfg(feature = "content-signing")] Disk(String)
+content::DownloadError::Hash	#[cfg(feature = "content-signing")] Hash
+content::DownloadError::Offline	#[cfg(feature = "content-signing")] Offline(String)
+content::DownloadError::Size	#[cfg(feature = "content-signing")] Size
+content::DownloadError::Status	#[cfg(feature = "content-signing")] Status(u16)
+content::DownloadError::WebPage	#[cfg(feature = "content-signing")] WebPage
 content::FailReason	pub enum FailReason { HashMismatch, NoSpace, SourceUnreachable(String), StoreUnknownStatus, Injected, Io(String), SizeMismatch }
 content::FailReason impl Clone	derive(Clone)
 content::FailReason impl Debug	derive(Debug)
 content::FailReason impl Eq	derive(Eq)
 content::FailReason impl PartialEq	derive(PartialEq)
 content::FailReason::code	pub fn code(&self) -> &'static str
-content::FetchedManifest	pub struct FetchedManifest { pub manifest: super::manifest::ContentManifest, pub signature: super::SignatureCheck }
+content::FetchedChunkEntry	pub struct FetchedChunkEntry { pub entry: super::manifest::ChunkEntry, pub bytes: Vec<u8>, pub signature_bytes: Vec<u8> }
+content::FetchedChunkEntry impl Clone	derive(Clone)
+content::FetchedChunkEntry impl Debug	derive(Debug)
+content::FetchedChunkEntry impl Eq	derive(Eq)
+content::FetchedChunkEntry impl PartialEq	derive(PartialEq)
+content::FetchedManifest	pub struct FetchedManifest { pub manifest: super::manifest::ContentManifest, pub signature: super::SignatureCheck, pub bytes: Vec<u8>, pub signature_bytes: Vec<u8> }
 content::FetchedManifest impl Clone	derive(Clone)
 content::FetchedManifest impl Debug	derive(Debug)
 content::FetchedManifest impl Eq	derive(Eq)
 content::FetchedManifest impl PartialEq	derive(PartialEq)
+content::GetOptions	pub struct GetOptions { pub headers: Vec<(String, String)>, pub origin_headers: Vec<(String, String)>, pub user_agent: Option<String>, pub max_redirects: u8 }
+content::GetOptions impl Clone	derive(Clone)
+content::GetOptions impl Debug	impl Debug for GetOptions
+content::GetOptions impl Default	derive(Default)
 content::HttpClient	pub struct HttpClient { .. }
 content::HttpClient impl Clone	derive(Clone)
 content::HttpClient impl Debug	impl Debug for HttpClient
 content::HttpClient impl Default	derive(Default)
 content::HttpClient::allow_plain_http	pub fn allow_plain_http(mut self, _: bool) -> Self
+content::HttpClient::download_to	#[cfg(feature = "content-signing")] pub fn download_to(&self, _: &str, _: &GetOptions, _: &Path, _: u64, _: &[u8; 32], _: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf, DownloadError>
+content::HttpClient::get_with	pub fn get_with(&self, _: &str, _: u64, _: &GetOptions) -> Result<HttpResponse, String>
 content::HttpClient::new	pub fn new() -> Self
+content::HttpClient::proxy_from_env	pub fn proxy_from_env(mut self, _: bool) -> Self
 content::HttpClient::supports_https	pub fn supports_https() -> bool
 content::HttpClient::with_agent	#[cfg(feature = "content-http")] pub fn with_agent(_: ureq::Agent) -> Self
+content::HttpResponse	pub struct HttpResponse { .. }
+content::HttpResponse impl Debug	impl Debug for HttpResponse
+content::HttpResponse impl Read	impl Read for HttpResponse
+content::HttpResponse.content_length	pub content_length: Option<u64>
+content::HttpResponse.content_type	pub content_type: Option<String>
+content::HttpResponse.range_start	pub range_start: Option<u64>
+content::HttpResponse.range_total	pub range_total: Option<u64>
+content::HttpResponse.status	pub status: u16
+content::HttpResponse.url	pub url: String
+content::HttpResponse::is_web_page	pub fn is_web_page(&self) -> bool
+content::HttpResponse::read_capped	pub fn read_capped(mut self, _: u64) -> Result<Vec<u8>, String>
 content::HttpSource	pub struct HttpSource { .. }
 content::HttpSource impl ChunkSource	impl ChunkSource for HttpSource
 content::HttpSource impl Clone	derive(Clone)
@@ -2180,6 +2256,8 @@ content::LocalSource impl Debug	derive(Debug)
 content::LocalSource::new	pub fn new(_: impl Into<PathBuf>) -> Self
 content::MAX_BUILD_ID_LEN	pub const MAX_BUILD_ID_LEN: usize
 content::MAX_CHUNK_NAME_LEN	pub const MAX_CHUNK_NAME_LEN: usize
+content::MAX_MANIFEST_FILE_BYTES	pub const MAX_MANIFEST_FILE_BYTES: u64
+content::MAX_REDIRECTS	pub const MAX_REDIRECTS: u8
 content::MAX_SIGNATURE_BYTES	pub const MAX_SIGNATURE_BYTES: usize
 content::MAX_TRUSTED_KEYS	pub const MAX_TRUSTED_KEYS: usize
 content::METERED_POLL_TICKS	pub const METERED_POLL_TICKS: u32
@@ -2257,6 +2335,7 @@ content::SigningKey::generate	#[cfg(feature = "content-signing")] pub fn generat
 content::SigningKey::key_id	#[cfg(feature = "content-signing")] pub fn key_id(&self) -> String
 content::SigningKey::public_key	#[cfg(feature = "content-signing")] pub fn public_key(&self) -> String
 content::SigningKey::public_key_bytes	#[cfg(feature = "content-signing")] pub fn public_key_bytes(&self) -> [u8; 32]
+content::SigningKey::sign_chunk_entry	#[cfg(feature = "content-signing")] pub fn sign_chunk_entry(&self, _: &[u8]) -> ContentSignature
 content::SigningKey::sign_manifest	#[cfg(feature = "content-signing")] pub fn sign_manifest(&self, _: &[u8]) -> ContentSignature
 content::SourceStatus	pub enum SourceStatus { Present(PathBuf), Available, Missing }
 content::SourceStatus impl Clone	derive(Clone)
@@ -2310,6 +2389,7 @@ content::WhyRecord impl Eq	derive(Eq)
 content::WhyRecord impl PartialEq	derive(PartialEq)
 content::WhyRecord impl Serialize	derive(Serialize)
 content::block_hashes	pub fn block_hashes(_: &mut impl Read) -> std::io::Result<Vec<String>>
+content::check_chunk_entry_signature	pub fn check_chunk_entry_signature(_: Option<&ContentTrust>, _: &[u8], _: Option<&[u8]>) -> Result<SignatureCheck, ContentError>
 content::check_manifest_signature	pub fn check_manifest_signature(_: Option<&ContentTrust>, _: &[u8], _: Option<&[u8]>) -> Result<SignatureCheck, ContentError>
 content::chunk_entry_clones	pub fn chunk_entry_clones() -> u64
 content::chunk_map_schema_fingerprint	pub fn chunk_map_schema_fingerprint() -> String
@@ -2328,10 +2408,12 @@ content::content_trust_schema_fingerprint	pub fn content_trust_schema_fingerprin
 content::fetch_manifest	pub fn fetch_manifest(_: &str, _: &super::manifest::ContentManifest) -> Result<super::manifest::ContentManifest, super::ContentError>
 content::fetch_manifest_trusted	pub fn fetch_manifest_trusted(_: &HttpClient, _: &str, _: &super::manifest::ContentManifest, _: Option<&super::ContentTrust>) -> Result<FetchedManifest, super::ContentError>
 content::fetch_manifest_with	pub fn fetch_manifest_with(_: &HttpClient, _: &str, _: &super::manifest::ContentManifest) -> Result<super::manifest::ContentManifest, super::ContentError>
+content::fetch_signed_chunk_entry	pub fn fetch_signed_chunk_entry(_: &HttpClient, _: &str, _: &str, _: &str, _: Option<&super::ContentTrust>) -> Result<FetchedChunkEntry, super::ContentError>
 content::format_public_key	pub fn format_public_key(_: &[u8; 32]) -> String
 content::hash_file	pub fn hash_file(_: &Path) -> std::io::Result<String>
 content::io_pool_verify_runner	pub fn io_pool_verify_runner() -> VerifyRunner
 content::key_id	pub fn key_id(_: &[u8; 32]) -> String
+content::migrate_content_manifest	pub fn migrate_content_manifest(_: &[u8], _: u32) -> Result<Vec<u8>, String>
 content::mount_order	pub fn mount_order(_: &BTreeMap<String, Vec<String>>) -> Result<BTreeMap<String, u32>, ContentError>
 content::pack_name	pub fn pack_name(_: &str) -> String
 content::parse_public_key	pub fn parse_public_key(_: &str) -> Result<[u8; 32], String>
@@ -2504,6 +2586,8 @@ data_asset::DataAssetHeader impl Clone	derive(Clone)
 data_asset::DataAssetHeader impl Debug	derive(Debug)
 data_asset::DataAssetHeader impl Eq	derive(Eq)
 data_asset::DataAssetHeader impl PartialEq	derive(PartialEq)
+data_asset::DataAssetLoader	pub struct DataAssetLoader;
+data_asset::DataAssetLoader::load	pub fn load(_: &str, _: &TypeRegistry) -> Result<DataAssetFile, DataAssetError>
 data_asset::DataAssetReloaded	pub struct DataAssetReloaded { pub id: AssetId, pub path: Option<String>, pub type_path: String, pub generation: u64 }
 data_asset::DataAssetReloaded impl Clone	derive(Clone)
 data_asset::DataAssetReloaded impl Debug	derive(Debug)
@@ -3880,6 +3964,7 @@ migrate_material_v3_to_v4	pub fn migrate_material_v3_to_v4(_: &mut MaterialAsset
 migrate_material_v4_to_v5	pub fn migrate_material_v4_to_v5(_: &mut MaterialAssetRon) -> Result<(), String>
 migrate_material_v5_to_v6	pub fn migrate_material_v5_to_v6(_: &mut MaterialAssetRon) -> Result<(), String>
 migrate_material_v6_to_v7	pub fn migrate_material_v6_to_v7(_: &mut MaterialAssetRon) -> Result<(), String>
+migrate_material_v7_to_v8	pub fn migrate_material_v7_to_v8(_: &mut MaterialAssetRon) -> Result<(), String>
 model_prefab	pub mod model_prefab
 model_prefab::MAX_MODEL_PREFAB_ROOT_NAME_CHARS	pub const MAX_MODEL_PREFAB_ROOT_NAME_CHARS: usize
 model_prefab::MODEL_PREFAB_FORMAT_VERSION	pub use MODEL_PREFAB_FORMAT_VERSION
@@ -4281,10 +4366,21 @@ prefab_instances_file_version	pub fn prefab_instances_file_version(_: &[u8]) -> 
 prefab_instances_migration_sources	pub fn prefab_instances_migration_sources() -> Vec<u32>
 prefab_instances_schema_fingerprint	pub fn prefab_instances_schema_fingerprint() -> String
 project_ops	pub mod project_ops
+project_ops::FixRedirectsReport	pub struct FixRedirectsReport { pub redirects: usize, pub rewritten: Vec<FixedRedirectReference>, pub shadowed: Vec<String>, pub missing_target: Vec<String> }
+project_ops::FixRedirectsReport impl Clone	derive(Clone)
+project_ops::FixRedirectsReport impl Debug	derive(Debug)
+project_ops::FixRedirectsReport impl Default	derive(Default)
+project_ops::FixRedirectsReport impl Eq	derive(Eq)
+project_ops::FixRedirectsReport impl PartialEq	derive(PartialEq)
+project_ops::FixedRedirectReference	pub struct FixedRedirectReference { pub file: String, pub from: String, pub to: String }
+project_ops::FixedRedirectReference impl Clone	derive(Clone)
+project_ops::FixedRedirectReference impl Debug	derive(Debug)
+project_ops::FixedRedirectReference impl Eq	derive(Eq)
+project_ops::FixedRedirectReference impl PartialEq	derive(PartialEq)
 project_ops::MoveError	pub enum MoveError { SourceMissing(String), DestinationExists(String), InvalidPath(String), Io { from: String, to: String, message: String } }
 project_ops::MoveError impl Debug	derive(Debug)
 project_ops::MoveError impl Error	derive(Error)
-project_ops::MoveOutcome	pub struct MoveOutcome { pub fixed_referencers: Vec<String> }
+project_ops::MoveOutcome	pub struct MoveOutcome { pub fixed_referencers: Vec<String>, pub redirect_added: Vec<String> }
 project_ops::MoveOutcome impl Clone	derive(Clone)
 project_ops::MoveOutcome impl Debug	derive(Debug)
 project_ops::MoveOutcome impl Eq	derive(Eq)
@@ -4292,6 +4388,7 @@ project_ops::MoveOutcome impl PartialEq	derive(PartialEq)
 project_ops::asset_project_path	pub fn asset_project_path(_: &str) -> Result<String, MoveError>
 project_ops::find_path_referencers	pub fn find_path_referencers(_: &Path, _: &str) -> Vec<String>
 project_ops::find_referencers	pub fn find_referencers(_: &Path, _: &str) -> Vec<String>
+project_ops::fix_redirect_references	pub fn fix_redirect_references(_: &Path, _: bool) -> Result<FixRedirectsReport, crate::redirects::RedirectsError>
 project_ops::localized_variants	pub fn localized_variants(_: &Path, _: &str) -> Vec<(String, String)>
 project_ops::move_asset	pub fn move_asset(_: &Path, _: &str, _: &str) -> Result<MoveOutcome, MoveError>
 project_ops::rewrite_path_references	pub fn rewrite_path_references(_: &str, _: &str, _: &str) -> Option<String>
@@ -4374,6 +4471,60 @@ push::SOURCE_PUSH_ROOT	pub const SOURCE_PUSH_ROOT: &str
 push::confine_source_path	pub fn confine_source_path(_: &Path, _: &str) -> Result<PathBuf, PushError>
 push::write_pushed	pub fn write_pushed(_: &Path, _: &[u8]) -> Result<PushOutcome, PushError>
 quantize_skin_weights	pub fn quantize_skin_weights<const N: usize>(_: [f32; N]) -> [u16; N]
+redirects	pub mod redirects
+redirects::MAX_REDIRECTS_BYTES	pub const MAX_REDIRECTS_BYTES: usize
+redirects::REDIRECTS_ENTRY_ID	pub const REDIRECTS_ENTRY_ID: AssetId
+redirects::REDIRECTS_FILE	pub const REDIRECTS_FILE: &str
+redirects::REDIRECTS_FORMAT_VERSION	pub const REDIRECTS_FORMAT_VERSION: u32
+redirects::REDIRECTS_TYPE_PATH	pub const REDIRECTS_TYPE_PATH: &str
+redirects::Redirect	pub struct Redirect { pub id: AssetId, pub to: String }
+redirects::Redirect impl Clone	derive(Clone)
+redirects::Redirect impl Debug	derive(Debug)
+redirects::Redirect impl Eq	derive(Eq)
+redirects::Redirect impl PartialEq	derive(PartialEq)
+redirects::RedirectEntry	pub struct RedirectEntry { pub from: String, pub id: AssetId, pub to: String }
+redirects::RedirectEntry impl Clone	derive(Clone)
+redirects::RedirectEntry impl Debug	derive(Debug)
+redirects::RedirectEntry impl Deserialize	derive(Deserialize)
+redirects::RedirectEntry impl Eq	derive(Eq)
+redirects::RedirectEntry impl PartialEq	derive(PartialEq)
+redirects::RedirectEntry impl Serialize	derive(Serialize)
+redirects::Redirects	pub struct Redirects { .. }
+redirects::Redirects impl Clone	derive(Clone)
+redirects::Redirects impl Debug	derive(Debug)
+redirects::Redirects impl Default	derive(Default)
+redirects::Redirects impl Eq	derive(Eq)
+redirects::Redirects impl PartialEq	derive(PartialEq)
+redirects::Redirects::filtered	pub fn filtered(&self, _: impl FnMut(AssetId) -> bool) -> Redirects
+redirects::Redirects::from_ron_bytes	pub fn from_ron_bytes(_: &[u8]) -> Result<Self, RedirectsError>
+redirects::Redirects::get	pub fn get(&self, _: &str) -> Option<&Redirect>
+redirects::Redirects::insert	pub fn insert(&mut self, _: &str, _: AssetId, _: &str)
+redirects::Redirects::is_empty	pub fn is_empty(&self) -> bool
+redirects::Redirects::iter	pub fn iter(&self) -> impl Iterator<Item = (&str, &Redirect)>
+redirects::Redirects::len	pub fn len(&self) -> usize
+redirects::Redirects::load	pub fn load(_: &Path) -> Result<Self, RedirectsError>
+redirects::Redirects::merge	pub fn merge(&mut self, _: &Redirects) -> Vec<String>
+redirects::Redirects::new	pub fn new() -> Self
+redirects::Redirects::path_in	pub fn path_in(_: &Path) -> PathBuf
+redirects::Redirects::pointing_to	pub fn pointing_to(&self, _: &str) -> Vec<&str>
+redirects::Redirects::record_move	pub fn record_move(&mut self, _: &str, _: &str, _: AssetId) -> bool
+redirects::Redirects::remove	pub fn remove(&mut self, _: &str) -> bool
+redirects::Redirects::save	pub fn save(&self, _: &Path) -> Result<(), RedirectsError>
+redirects::Redirects::to_file	pub fn to_file(&self) -> RedirectsFile
+redirects::Redirects::to_ron_bytes	pub fn to_ron_bytes(&self) -> Result<Vec<u8>, RedirectsError>
+redirects::RedirectsError	pub enum RedirectsError { Io { path: String, message: String }, Parse(String) }
+redirects::RedirectsError impl Debug	derive(Debug)
+redirects::RedirectsError impl Error	derive(Error)
+redirects::RedirectsFile	pub struct RedirectsFile { pub format_version: u32, pub redirects: Vec<RedirectEntry> }
+redirects::RedirectsFile impl Clone	derive(Clone)
+redirects::RedirectsFile impl Debug	derive(Debug)
+redirects::RedirectsFile impl Deserialize	derive(Deserialize)
+redirects::RedirectsFile impl Eq	derive(Eq)
+redirects::RedirectsFile impl PartialEq	derive(PartialEq)
+redirects::RedirectsFile impl Serialize	derive(Serialize)
+redirects::redirect_key	pub fn redirect_key(_: &str) -> String
+redirects::redirects_migration_sources	pub fn redirects_migration_sources() -> Vec<u32>
+redirects::redirects_schema_fingerprint	pub fn redirects_schema_fingerprint() -> String
 refresh_load_sets	pub fn refresh_load_sets(_: Option<Res<LoadSets>>, _: Option<Res<crate::AssetServer>>)
 registry	pub mod registry
 registry::AssetRegistry	pub struct AssetRegistry { .. }

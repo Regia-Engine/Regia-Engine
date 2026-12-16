@@ -369,3 +369,9 @@ path = "xtask/tests/versions_ladder.rs"
 rule = "release"
 text = "no row for v0.7"
 reason = "the release lines whose ladder rows the test requires"
+
+[[allow]]
+path = "crates/regia_editor/src/inspector/number_steps.rs"
+rule = "sha"
+text = "commit ed1daf0bf001b61586d9930840f2f1394092c079,"
+reason = "the upstream Godot Engine commit on the continuation line of the \"Portions ported from\" header (docs/ported-sources.toml)"

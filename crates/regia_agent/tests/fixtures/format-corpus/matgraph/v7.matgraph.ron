@@ -1,0 +1,27 @@
+// A v7 material graph (ADR-14432): shared parameter sets, material layer stack,
+// SharedParam node, and NamedRerouteDecl/NamedRerouteUse nodes.
+(
+    format_version: 7,
+    name: "layered_wet_stone",
+    shared_param_sets: {
+        "weather": "materials/weather.matparams.ron",
+    },
+    layers: [
+        (
+            name: "moss",
+            layer: "materials/moss.matlayer.ron",
+            mask_node: Some("wet_use"),
+            weight: 0.75,
+        ),
+    ],
+    nodes: {
+        "wet": SharedParam(set: "weather", name: "rain_wetness", ty: Float),
+        "wet_decl": NamedRerouteDecl(name: "wetness", input: "wet"),
+        "wet_use": NamedRerouteUse("wetness"),
+        "base": Vec3((0.4, 0.42, 0.45)),
+    },
+    output: (
+        base_color: Some("base"),
+        roughness: Some("wet_use"),
+    ),
+)

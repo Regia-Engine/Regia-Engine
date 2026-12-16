@@ -40,3 +40,13 @@ Tab reaches the list; Up and Down move through it. The agent twins are `profiler
 
 A dockable profiler panel with frame history and counters is on the branch
 work branch `v06-profiler-panel`; this page gains it at the v0.6 integration.
+
+## Task links
+
+The Timeline tab lists the task links of the frame it is showing. Each row reads contains, follows or waits, the two span names, and critical path when the link is on the longest chain. Four toggles hide a kind or keep only that chain. Up and Down move the selection while a link row has focus. Down on the last row stays there. When the list shrinks past the selection, Up lands on the last remaining row and Down on the first. When a core schedule is supplied, the tab draws one row per core and a context-switch mark. The toggles and the selection are view state. The agent method is `editor.profiler_task_graph`.
+
+The Profiler window's range table shows callers and callees for the selected span. The Captures
+menu writes a snapshot without stopping recording, pins bookmarks and screenshots on the frame
+strip, lists recent captures, and renames or deletes a capture (one undo step each). After
+recording stops it offers open and reveal for the capture written last. A screenshot taken when
+no frame has been presented is an 8×8 solid PNG.

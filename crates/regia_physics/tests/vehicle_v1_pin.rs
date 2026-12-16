@@ -6,9 +6,13 @@
 //! matrix; the second test compares against the plain controller mapping on every target.
 
 use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::RigidBodyBuilder;
 use rapier3d::geometry::ColliderBuilder;
 use rapier3d::pipeline::QueryFilter;
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+use regia_core::math::det_quat_from_axis_angle;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::PhysicsWorld;
 use regia_physics::convert::to_rapier_vec3;
@@ -39,39 +43,48 @@ const RALLY_CAR: &str = r#"(
     ),
 )"#;
 
+/// Steps the selected backend once. The rapier build keeps the direct pipeline step so the
+/// v1 digest pins stay on rapier's own integration.
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// A world with a 2 km flat plane at y = 0.
@@ -176,7 +189,8 @@ fn v1_cars_keep_their_exact_bits() {
     #[cfg(all(
         target_arch = "x86_64",
         target_os = "linux",
-        not(feature = "physics-cross-platform-determinism")
+        not(feature = "physics-cross-platform-determinism"),
+        any(not(feature = "phys_v2"), feature = "rapier")
     ))]
     {
         assert_eq!(default_car, PIN_DEFAULT, "the default car's bits moved");
@@ -184,7 +198,10 @@ fn v1_cars_keep_their_exact_bits() {
     }
     // With `physics-cross-platform-determinism` on, rapier's float path is the same on every
     // target, so these pins have no target gate (ADR-10139).
-    #[cfg(feature = "physics-cross-platform-determinism")]
+    #[cfg(all(
+        feature = "physics-cross-platform-determinism",
+        any(not(feature = "phys_v2"), feature = "rapier")
+    ))]
     assert_eq!(
         (default_car, rally),
         (PIN_DEFAULT_ENHANCED, PIN_RALLY_ENHANCED),
@@ -193,24 +210,32 @@ fn v1_cars_keep_their_exact_bits() {
 }
 
 /// `PIN_DEFAULT` with `physics-cross-platform-determinism` on, for every target (ADR-10139).
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 const PIN_DEFAULT_ENHANCED: u64 = 0x062c_3815_6722_eec0;
 /// `PIN_RALLY` with `physics-cross-platform-determinism` on, for every target (ADR-10139).
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 const PIN_RALLY_ENHANCED: u64 = 0x091d_1d02_5db5_af22;
 
 /// Captured before the drivetrain existed.
 #[cfg(all(
     target_arch = "x86_64",
     target_os = "linux",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 const PIN_DEFAULT: u64 = 0xf854_46ba_dc0d_b755;
 /// Captured before the drivetrain existed.
 #[cfg(all(
     target_arch = "x86_64",
     target_os = "linux",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 const PIN_RALLY: u64 = 0x6faa_fb90_d6c5_7328;
 
@@ -261,6 +286,14 @@ fn the_simple_drivetrain_is_the_plain_controller_mapping() {
             let braking = tuned.brake && brake > 0.0;
             let driving = tuned.drive && !braking && engine != 0.0;
             wheel.steering = if tuned.steer { steering } else { 0.0 };
+            // On phys_v2 the wrapper steers by pre-rotating the axle with the deterministic
+            // kernel and calling the controller with zero steering (ADR-15671); the plain
+            // mapping does the same so both runs feed rapier identical inputs.
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            {
+                wheel.axle_cs = to_rapier_vec3(det_quat_from_axis_angle(Vec3::Y, wheel.steering) * Vec3::X);
+                wheel.steering = 0.0;
+            }
             wheel.engine_force = if driving { engine } else { 0.0 };
             wheel.brake = if braking {
                 brake

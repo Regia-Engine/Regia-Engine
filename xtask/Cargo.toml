@@ -59,7 +59,11 @@ regia_world = { workspace = true }
 regia_terrain = { workspace = true }
 # check-formats: the meshlayers formats (spec 121 § 9, ADR-8112).
 regia_world_geom = { workspace = true }
+# `check-formats` hashes the feel recording and tolerance formats (ADR-14443).
+regia_feel = { workspace = true }
 regia_ui = { workspace = true }
+# `check-formats` hashes the update manifest shape; the fuzz registry signs its fixture (`regia_update::sign`).
+regia_update = { workspace = true, features = ["signing"] }
 regia_vfx = { workspace = true }
 # `check-formats` hashes the net, XR and CLI-owned file shapes (ADR-2316): `config/net.ron`, `server.toml`,
 # `bans.ron` and the other `regia_net` files; `config/xr.ron`, the action manifest and `.xrsim.ron`;
@@ -70,7 +74,7 @@ regia_xr = { workspace = true }
 regia_cli = { workspace = true }
 # `check-formats` records `.renv` (ADR-2539).
 regia_viewer = { workspace = true }
-# The alpha smoke session drives `do27_chase`'s soak in-process. Automation may depend on samples.
+# The alpha smoke session drives `partner_chase`'s soak in-process. Automation may depend on samples.
 lookdev = { path = "../samples/lookdev" }
 # `showcase-table` shares the table writers with the showcase demo's benchmark (`showcase::perf_table`, ADR-3013).
 showcase = { path = "../samples/showcase" }

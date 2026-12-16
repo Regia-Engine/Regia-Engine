@@ -56,7 +56,7 @@ mod wear;
 // Rounded primitives, sweeps and marching-squares contours (ADR-8044).
 mod contour;
 mod meshkit;
-// Terrain shaping and analysis operators (DO27 absorb row C-19, ADR-8515).
+// Terrain shaping and analysis operators (partner absorb row C-19, ADR-8515).
 pub mod terrain_ops;
 // Polygon-modeling kernel (spec 127, ADR-10749).
 pub mod edit;

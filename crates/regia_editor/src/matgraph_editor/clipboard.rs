@@ -86,6 +86,7 @@ pub fn paste_nodes(
     if !at.iter().all(|v| v.is_finite()) {
         return Err("paste position is not finite".into());
     }
+    let declared = super::named_reroutes::declared_names(doc);
     let mut taken: BTreeSet<String> = doc.graph.nodes.keys().cloned().collect();
     let mut renamed = BTreeMap::new();
     for name in clip.nodes.keys() {
@@ -115,6 +116,9 @@ pub fn paste_nodes(
         doc.graph.nodes.insert(new.clone(), node);
         doc.layout.insert(new.clone(), positions[name.as_str()]);
     }
+    // A pasted declaration whose reroute name the target already declares gets a free name,
+    // and the usages pasted with it follow.
+    super::named_reroutes::fix_pasted(doc, &declared, &renamed);
     Ok(renamed)
 }
 
@@ -258,6 +262,68 @@ impl kit::Editor for MatGraphEditor {
 
     fn positions(&self) -> BTreeMap<String, kit::Point> {
         self.doc.positions()
+    }
+
+    fn connections(&self) -> Vec<(String, String)> {
+        self.doc
+            .graph
+            .nodes
+            .iter()
+            .flat_map(|(to, node)| {
+                node.input_slots()
+                    .into_iter()
+                    .filter_map(move |(_, from)| from.map(|from| (from.to_string(), to.clone())))
+            })
+            .collect()
+    }
+
+    fn arrange_nodes(&self) -> BTreeMap<String, crate::graph_kit::arrange::ArrangeNode> {
+        let drawn_size = self
+            .ui
+            .node_rects
+            .iter()
+            .fold([240.0_f32, 140.0_f32], |size, rect| {
+                [size[0].max(rect.width()), size[1].max(rect.height())]
+            });
+        self.doc
+            .positions()
+            .into_iter()
+            .map(|(id, position)| {
+                let inputs = self.doc.graph.nodes[&id].input_slots().len();
+                let size = [drawn_size[0], drawn_size[1].max(140.0 + inputs as f32 * 32.0)];
+                let pinned = self
+                    .ui
+                    .pinned_comments
+                    .iter()
+                    .filter_map(|&index| self.doc.notes.comments.get(index))
+                    .any(|frame| crate::graph_kit::frames::holds(frame.min, frame.max, position));
+                (
+                    id,
+                    crate::graph_kit::arrange::ArrangeNode {
+                        position,
+                        size,
+                        pinned,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn move_nodes(world: &mut World, positions: BTreeMap<String, kit::Point>) -> Result<(), String> {
+        super::edit(world, &kit::arrange_label(), None, |doc| {
+            for (name, at) in positions {
+                doc.move_node(&name, at)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn primary_selection(&self) -> Option<String> {
+        self.ui.selected.clone()
+    }
+
+    fn restore_primary_selection(&mut self, primary: Option<String>) {
+        self.ui.selected = primary;
     }
 
     fn selected(&self) -> BTreeSet<String> {

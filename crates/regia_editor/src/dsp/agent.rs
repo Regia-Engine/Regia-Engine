@@ -14,10 +14,13 @@ use regia_audio::dsp_graph::{
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
+use super::canvas::{mixer_graph, place_patch_layers};
 use super::doc::{
     DspGraphPanel, DspOp, SaveError, compile_graph, current_def, edit_graph, editor_codes, err, new_graph,
     open_graph, recompile, save_graph, target_kind,
 };
+use crate::audio_mixer_panel::{AudioMixerPanel, project_layout};
+use crate::audio_patch_panel::AudioPatchPanel;
 use crate::command::UndoStack;
 use crate::data_panels::PanelError;
 use crate::viewport_agent::Handler;
@@ -506,6 +509,65 @@ fn dsp_get(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(doc_json(world))
 }
 
+fn dsp_canvas(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let _span = tracing::debug_span!("editor.dsp_canvas").entered();
+    let doc = world.get_resource::<DspGraphPanel>().and_then(DspGraphPanel::doc);
+    let def = doc.map(|doc| &doc.def);
+    match params.get("view") {
+        Some(Value::String(view)) if view == "patch" => {
+            let Some(panel) = world.get_resource::<AudioPatchPanel>() else {
+                return Ok(json!({ "view": "patch", "open": false }));
+            };
+            let Some(view) = panel.view() else {
+                return Ok(json!({ "view": "patch", "open": false }));
+            };
+            let graph = panel.canvas().cloned().map(|mut graph| {
+                if let Some(def) = def {
+                    place_patch_layers(&mut graph, &def.layout, &view.path);
+                }
+                graph
+            });
+            let available = graph.is_some();
+            let graph = graph.unwrap_or_default();
+            Ok(json!({
+                "view": "patch",
+                "open": true,
+                "available": available,
+                "path": view.path,
+                "name": view.name,
+                "version": view.version,
+                "engine_version": view.engine_version,
+                "body_error": view.body_error,
+                "nodes": graph.nodes,
+                "wires": graph.wires,
+            }))
+        }
+        view if view.is_none() || view.and_then(Value::as_str) == Some("mixer") => {
+            let panel = world
+                .get_resource::<AudioMixerPanel>()
+                .filter(|panel| !panel.buses().is_empty());
+            let (layout, error) =
+                panel.map_or_else(|| project_layout(world), |panel| (panel.layout_now(), None));
+            let graph = mixer_graph(&layout, def, |name| {
+                panel.map_or(regia_audio::bus_meter::BusMeterReading::SILENT, |panel| {
+                    panel.meter(name)
+                })
+            });
+            let view = def.map_or(DspGraphView::Chain, |def| def.layout.view);
+            Ok(json!({
+                "view": view.as_str(),
+                "graph_path": doc.map(|doc| &doc.path),
+                "nodes": graph.nodes,
+                "wires": graph.wires,
+                "notes": def.map(|def| def.layout.notes.as_slice()).unwrap_or_default(),
+                "snapshots": layout.snapshots.iter().map(|snapshot| &snapshot.name).collect::<Vec<_>>(),
+                "layout_error": error,
+            }))
+        }
+        _ => Err(RpcError::invalid_params("view must be mixer or patch")),
+    }
+}
+
 fn dsp_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let ops = params
         .get("ops")
@@ -696,6 +758,25 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::Assets,
             },
             dsp_save as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.dsp_canvas",
+                tool: "dsp_canvas",
+                description: "Read nodes and wires for the DSP mixer canvas or the opened audio patch. Mixer follows \
+                    the current chain/free mode and Audio Mixer state. Patch follows editor.audio_patch_open. \
+                    The method leaves document and view state unchanged.",
+                params: &[ParamSchema {
+                    name: "view",
+                    kind: "string",
+                    required: false,
+                    description: "mixer (default) or patch.",
+                }],
+                result: "{ view, nodes, wires, ... } or { view: patch, open: false }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            dsp_canvas as Handler,
         ),
     ]
 }

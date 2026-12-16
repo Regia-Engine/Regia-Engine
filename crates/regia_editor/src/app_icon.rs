@@ -14,6 +14,11 @@
 /// It also matches window rules written as `regia\..*`.
 pub const APP_ID: &str = "regia.editor";
 
+/// The Wayland app_id and the X11 `WM_CLASS` (class and instance) of the separate play window:
+/// in the editor's family, so a `regia\..*` window rule places both, and apart from it, so a rule
+/// can treat the play window alone.
+pub const PLAY_APP_ID: &str = "regia.editor-play";
+
 /// The icon theme name of the editor (`Icon=` of the desktop entry, the hicolor file stem).
 pub const ICON_NAME: &str = "regia-editor";
 
@@ -92,23 +97,46 @@ pub fn with_app_identity(attributes: winit::window::WindowAttributes) -> winit::
     platform_identity(attributes.with_window_icon(window_icon()))
 }
 
-/// Linux: the same name sets the Wayland app_id and the X11 `WM_CLASS` (class and instance).
-#[cfg(target_os = "linux")]
+/// [`with_app_identity`] for the separate play window: the editor's icon, and on Linux
+/// [`PLAY_APP_ID`] as the Wayland app_id and as both parts of the X11 `WM_CLASS`.
+#[must_use]
+pub fn with_play_window_identity(
+    attributes: winit::window::WindowAttributes,
+) -> winit::window::WindowAttributes {
+    platform_identity_named(attributes.with_window_icon(window_icon()), PLAY_APP_ID)
+}
+
 fn platform_identity(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    platform_identity_named(attributes, APP_ID)
+}
+
+/// Linux: one name sets the Wayland app_id and the X11 `WM_CLASS`, class and instance (an empty
+/// instance leaves X11 window rules and docks that match the instance nothing to match).
+#[cfg(target_os = "linux")]
+fn platform_identity_named(
+    attributes: winit::window::WindowAttributes,
+    name: &str,
+) -> winit::window::WindowAttributes {
     use winit::platform::wayland::WindowAttributesExtWayland as _;
-    attributes.with_name(APP_ID, APP_ID)
+    attributes.with_name(name, name)
 }
 
 /// Windows: the taskbar and Alt-Tab take the larger icon.
 #[cfg(windows)]
-fn platform_identity(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+fn platform_identity_named(
+    attributes: winit::window::WindowAttributes,
+    _name: &str,
+) -> winit::window::WindowAttributes {
     use winit::platform::windows::WindowAttributesExtWindows as _;
     attributes.with_taskbar_icon(taskbar_icon())
 }
 
 /// macOS takes the icon and the name from the app bundle.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn platform_identity(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+fn platform_identity_named(
+    attributes: winit::window::WindowAttributes,
+    _name: &str,
+) -> winit::window::WindowAttributes {
     attributes
 }
 

@@ -76,7 +76,7 @@ original `local_lights` index; selection maps them to uploaded indices. Shared
 terrain lighting consumes the same records. The shared GPU record stride is
 96 bytes; custom buffer providers use `SHARED_LIGHTS_LIGHT_BYTES`.
 
-Verification: `bz_looks` exercises full, Low and High forward shading with both per-object and GPU-driven submission,
+Verification: `partner_looks` exercises full, Low and High forward shading with both per-object and GPU-driven submission,
 component extraction, budget reordering and clearing; `restir_di_gpu` compares
 authored light math against the CPU reference. Held-view tests ensure order/light edits invalidate cached composites and equal light tables keep reuse. Reference-image blessing belongs
 to the integration lead.

@@ -25,7 +25,7 @@ fn orca_bits_match_on_aarch64() {
     assert_eq!(
         corpus_hash(),
         0xf1a1_97b3_f232_f005,
-        "DO27 d6ed37677 corpus bits moved"
+        "a partner game d6ed37677 corpus bits moved"
     );
     println!("2048-case corpus: {:#018x}", corpus_hash());
     println!(
@@ -35,7 +35,6 @@ fn orca_bits_match_on_aarch64() {
     );
 }
 
-// Pin generated from the unmodified d6ed37677 source, not from this port.
 fn corpus_hash() -> u64 {
     let mut state = 0x2545_f491_u32;
     let mut next = |span: i64| {

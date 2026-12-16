@@ -79,6 +79,9 @@ fn audio_track(name: &str, section: AudioSection) -> Track {
         keys: Channel::Audio(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -262,6 +265,9 @@ fn a_looping_sub_sequence_repeats_its_cues() {
         keys: Channel::Sub(vec![sub]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     };
     let p = spawn(&mut app, vec![outer], 12.0);
     let mut first_cues = 0;

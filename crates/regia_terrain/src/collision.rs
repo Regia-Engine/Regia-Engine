@@ -28,7 +28,7 @@
 //! The editor sculpts the `f32` mirror; the game loads the saved 16-bit heightfield
 //! ([`TerrainMap::to_heightfield`]), which rounds every height to `height_scale / 65535` and
 //! clamps it to `[height_offset, height_offset + height_scale]`. [`TerrainMap::save_drift`]
-//! reports how far the live map is from what a reload (and DO27's simulation) will see.
+//! reports how far the live map is from what a reload (and a partner game's simulation) will see.
 
 use crate::deform::DirtyRect;
 use crate::holes::HolesMask;

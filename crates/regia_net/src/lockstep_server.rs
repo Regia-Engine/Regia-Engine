@@ -100,7 +100,7 @@ use crate::lockstep::{
 };
 use crate::payload::NetGame;
 
-/// Seats a lockstep server takes by default (DO27's all-seat load test; its 22-seat match cap is
+/// Seats a lockstep server takes by default (a partner game's all-seat load test; its 22-seat match cap is
 /// the same setting set lower).
 pub const DEFAULT_MAX_SEATS: u32 = 40;
 /// The largest `max_seats`: what one frame can list.

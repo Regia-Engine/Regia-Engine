@@ -38,6 +38,12 @@ composes with either reading. The editor binary reads the files on its first fra
 | `appearance.color_warning` | text `#rrggbb` or empty | empty | warning color (also the content browser's warning badges and the unsaved-changes label) |
 | `appearance.color_info` | text `#rrggbb` or empty | empty | info color of the Output Log and the Problems panel |
 | `appearance.color_success` | text `#rrggbb` or empty | empty | color of passing checks and valid items |
+| `appearance.color_selection` | text `#rrggbb` or empty | empty | the viewport's selection outline (`overlay.selection_outline`); empty uses the theme's ([Selection and gizmo look](theme.md#selection-and-gizmo-look)) |
+| `appearance.color_selection_hover` | text `#rrggbb` or empty | empty | the ring around the entity under the pointer, drawn at half strength (`overlay.selection_hover`) |
+| `appearance.color_selection_locked` | text `#rrggbb` or empty | empty | the selection outline of a locked entity (`overlay.selection_locked`) |
+| `appearance.color_gizmo_hover` | text `#rrggbb` or empty | empty | the transform gizmo handle under the pointer or being dragged (`overlay.gizmo_hover`); empty uses the theme's, which by default is the handle's own axis color |
+| `appearance.gizmo_size` | float 0 to 300 | 0 | the transform gizmo's size in points, 20 to 300 (`overlay.gizmo_size`); 0 uses the theme's (75) |
+| `appearance.gizmo_opacity` | float 0 to 1 | 0 | the opacity of the gizmo handles the pointer is not on, 0.1 to 1 (`overlay.gizmo_opacity`); 0 uses the theme's (0.7) |
 | `appearance.color_vision` | choice `off`, `protanopia`, `deuteranopia`, `tritanopia`, `compensate-protanopia`, `compensate-deuteranopia`, `compensate-tritanopia` | `off` | the View ▸ Color Vision filter on the editor chrome and the viewport; View ▸ Color Vision and `editor.color_vision` write it, so the choice is kept for the next session (a partial `severity` is not saved) ([Color vision](theme.md#color-vision)) |
 | `appearance.icon_saturation` | float 0-2 | 1 | how vivid the editor's colored icons are: 0 gray, 1 as designed, 2 twice as vivid; icons on panels keep 3:1 contrast at every value ([Editor icon set](editor-icon-set.md)) |
 | `camera.fly_speed` | float 0.1 to 500 | 6.0 | the viewport camera's fly speed when a session starts (m/s) |
@@ -45,6 +51,7 @@ composes with either reading. The editor binary reads the files on its first fra
 | `viewport.grid` | bool | true | grid shown at start |
 | `viewport.realtime` | bool | false | viewport redraws every frame at start; off, it redraws on change and idles (ADR-10809) |
 | `viewport.camera_preview` | choice `off`, `small`, `medium`, `large` | `medium` | size of the selected scene camera's picture-in-picture preview ([Viewport tools](viewport-tools.md#pilot-look-through-camera-preview-screenshots-and-guides)) |
+| `viewport.restore_cameras_after_play` | bool | `true` | when play stops, every viewport pane's camera goes back to its pose from when play began; off, the main viewport keeps the view play ended on (ADR-14929) |
 | `viewport.box_select_mode` | choice `touching`, `enclosed`, `direction` | `touching` | whether a box or lasso drag selects what it touches, what it encloses, or decides by drag direction (right encloses) ([Box select modes](box-select-modes.md)) |
 | `viewport.box_select_occluded` | bool | `false` | a box or lasso also selects objects hidden behind others, by their bounds ([Box select modes](box-select-modes.md)) |
 | `autosave.interval_minutes` | int 0 to 120 | 5 | crash-recovery autosave interval; 0 turns it off |
@@ -53,7 +60,10 @@ composes with either reading. The editor binary reads the files on its first fra
 | `history.max_mb` | int 1 to 100000 | 512 | size cap of the project's version history; the oldest versions go first |
 | `layout.restore` | bool | true | open a project with its saved layout (else the user's default, else the built-in one) |
 | `layout.save_on_exit` | bool | true | save the dock layout into the project when the editor closes |
+| `layout.workspace_modes` | text up to 8192 bytes | empty | persisted editor mode overrides per workspace as a JSON map of workspace id to mode id (`world`, `terrain`, `tiles2d`, `animation`, `ui_design`, `modeling`; ADR-14111) |
 | `code.editor_command` | text | empty | what a click on `file:line` in the Output Log runs: `code`, `zed`, `$EDITOR`, or a command with `{file}`, `{line}` and `{col}`; empty uses `[editor] code_editor` of `.regia/agent.toml`, then `$VISUAL` and `$EDITOR`. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` ([Viewport tools](viewport-tools.md)) |
+| `launch.auto_reload_code` | bool | false | automatically rebuild and reload Rust code into a running launched game when source files are saved or `.regia/launch/reload-trigger` is created ([Launch standalone and on an Android device](editor-launch.md#ide-code-watch-editorlaunch_code_watch-cod-01-adr-14453), ADR-14892) |
+| `launch.code_reload_debounce_ms` | int 0 to 30000 | 500 | quiet delay in milliseconds after the last Rust source save before automatically rebuilding and reloading a running launched game |
 | `procgen.hit.<tool>.terrain` | bool | true | the procedural `<tool>` (`path`, `area`, `paint`, `box`) may land on terrain ([Procedural graph editor](procgen-editor.md#placement-tools)) |
 | `procgen.hit.<tool>.meshes` | bool | true | the procedural `<tool>` may land on meshes |
 | `procgen.hit.<tool>.skip_generated` | bool | true | the procedural `<tool>` ignores entities a generator made |
@@ -78,12 +88,17 @@ composes with either reading. The editor binary reads the files on its first fra
 | `camera.zoom_to_cursor` | bool | true | the wheel zooms toward the point under the pointer instead of the view center |
 | `camera.trackpad_scroll` | choice `auto`, `pan`, `zoom` | `auto` | what two-finger trackpad scrolling does in the viewport: `auto` pans on macOS and zooms like a wheel elsewhere, `pan` pans (pinch zooms, Cmd+scroll zooms), `zoom` zooms; a mouse wheel always zooms (ADR-10152, [macOS editor](macos-editor.md)) |
 | `camera.navigation_preset` | choice `regia_default`, `three_button`, `numpad` | `regia_default` | mouse chords and view keys: the default, three-button mouse emulation (Alt+Shift+left pans), or numpad emulation (the number row as a keypad for views) |
+| `camera.top_row_as_keypad` | bool | false | the number row acts as the numeric keypad: the keypad layout's views (8 top, 2 bottom, 6 side, 4 opposite side, 5 front, 0 perspective) and camera steps (1 and 3 orbit left and right, 7 and 9 up and down by 15°, Alt+1 turns around, Alt+0 toggles perspective and orthographic) whatever `camera.navigation_preset` says; a physical keypad always follows that layout ([Axis widget and keypad steps](viewport-axis-widget.md)) |
+| `camera.link_ortho` | bool | false | panning or zooming one orthographic pane moves the others so they stay in register ([Viewport tools](viewport-tools.md#orthographic-panes-depth-fit-and-linked-panes-adr-14910), ADR-14910) |
+| `camera.ortho_depth` | choice `level`, `selection` | `level` | what an orthographic pane's clip range holds in depth: the whole level, or the selection (the level when nothing is selected) |
 | `camera.near_clip` | float 0.001 to 100 | 0.1 | the perspective viewport's near clip plane when a session starts (m); far stays at least ten times near, and a change of near and far together is checked as a pair (ADR-7797) |
 | `camera.far_clip` | float 1 to 100000 | 4000.0 | the perspective viewport's far clip plane when a session starts (m) |
 | `inspector.linked_vectors` | text up to 1024 bytes | empty | vector fields edited with linked components (`Transform.scale,Decal.size`); the inspector's chain toggle beside a Vec2/Vec3 field adds or removes its entry |
 | `color.swatches` | text, at most 320 bytes | empty | the color picker's saved swatches, `#rrggbbaa` separated by commas ([Color picker](inspector.md#color-picker-adr-7786)); `editor.color_swatches` edits it |
 | `color.recent` | text, at most 120 bytes | empty | the color picker's recent colors, newest first |
 | `content.filter_chips` | text, at most 16384 bytes | empty | the Content Browser's own filter chips, a JSON list of `{ name, query, color }` ([Filter chips](content-chips.md)); `editor.content_chips` edits it |
+| `content.terminal_command` | text, at most 1024 bytes | empty | what Open folder in terminal runs; `{dir}` stands for the folder, which is also the working directory; empty picks an OS default. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` ([Copy menu and open externally](content-browser.md#copy-menu-and-open-externally-adr-14936)) |
+| `content.external_programs` | text, at most 4096 bytes | empty | what Open in external program runs per extension, `png,jpg=gimp {file}; blend=blender`; other extensions open with the OS default. The owner's only, like `content.terminal_command` |
 | `vcs.git_command` | text | empty | the git program the Revision Control window runs (a path, or a name on `PATH`); empty uses `git` from `PATH`. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` ([Revision control](revision-control.md)) |
 | `ui.floating_windows` | choice `os`, `in_window` | `os` on Linux and Windows, `in_window` elsewhere | where a floated panel goes: its own OS window, or a window inside the main editor window (single-window mode; [Floated panels and OS windows](editor-os-windows.md), ADR-7821) |
 | `vcs.lock_on_edit` | choice `ask`, `always`, `never` | `ask` | what the first edit of a lockable file (git LFS) does: ask whether to lock it, lock it, or nothing ([Revision control](revision-control.md#file-locks-git-lfs)) |
@@ -221,15 +236,25 @@ are null. The observations are reset every pass and are never saved into `.regia
 Layout save/apply/reset replies include the same observations; a queued change is visible only after drawing.
 
 
-`editor.layout_save { scope? }` writes the shown layout into the project (`scope: "project"`, default) or as the user's
-default (`"user"`) and adds `saved_to`. A file written by a newer editor is not overwritten (`layout_newer`). Mutating;
-permission `edit_scene`.
+`editor.layout_save { scope? }` writes the shown layout into the project (`scope: "project"`, default), as the user's
+default (`"user"`), or as the active mode's layout override (`"mode"`, under `<user config>/regia/layouts/modes/<mode>.editor_layout.ron`;
+only while the built-in workspace that declares the mode is active, else `bad_scope`: World mode has no per-mode
+layout, and neither does a workspace that is not the mode's own) and adds `saved_to`. A mode save restores temporarily profile-hidden panels
+in its canonical workspace layout, keeping manually closed panels closed (ADR-14380). A file written by a newer editor is not
+overwritten (`layout_newer`). Mutating; permission `edit_scene`.
 
-`editor.layout_apply { layout?, open?, reload? }` queues layout changes for the next frame: `layout` shows a layout in the
-shape `layout_get` returns (validated now: a layout naming no panel is refused), `open` brings a panel forward by id
-(adding its tab when closed), `reload` re-reads the saved layout. Adds `queued`. Mutating; permission `edit_scene`.
+`editor.layout_apply { layout?, open?, hide?, reload? }` queues layout changes for the next frame: `layout` shows a layout in the
+shape `layout_get` returns (validated now: a layout naming no panel is refused), `open` brings a panel (or `utility:<id>`) forward by id
+(restoring its remembered hidden slot when closed, else adding its tab), `hide` closes a panel (or `utility:<id>`) while remembering its exact dock slot, `reload` re-reads the saved layout. Adds `queued`. Mutating; permission `edit_scene`.
 
-`editor.layout_reset` queues the built-in layout (the saved files are not touched). Mutating; permission `edit_scene`.
+`editor.layout_reset` queues the built-in layout and adds `queued` and `deletes`: the layout override file the reset removes on its
+frame (`<user config>/regia/layouts/modes/<mode>.editor_layout.ron` on the workspace that declares the active mode,
+`layouts/modes/ws_<workspace>.editor_layout.ron` on another built-in World-mode workspace; `[]` when the active workspace
+owns none). The project layout and the named layouts are not touched. Mutating; permission `edit_scene`.
+
+```json
+{"method": "editor.layout_reset", "params": {}}
+```
 
 ```json
 {"method": "editor.layout_apply", "params": {"open": "preferences"}}
@@ -637,6 +662,8 @@ key…).
 | Key | Kind | Default | Does |
 |---|---|---|---|
 | `keymap.physical_keys` | bool (advanced) | false | shortcuts match the key's position instead of the character the keyboard layout prints on it |
+| `radial_menu.mouse_button` | choice (`none`, `middle`, `extra1`, `extra2`, `secondary`) (basic) | `none` | mouse button held to open the radial menu (release to invoke the highlighted command; see [Editor NICE parity](editor-nice-parity.md)) |
+| `radial_menu.favorites` | text (basic) | `""` | comma-separated command ids (2 to 12) shown on the radial menu; empty uses the six defaults |
 
 With `keymap.physical_keys` on, a key press stands for the key at the same position on a US layout: the windowing
 system reports that position from the key's scan code. Recording a shortcut (Set…, F2 in the palette, Press a key…)

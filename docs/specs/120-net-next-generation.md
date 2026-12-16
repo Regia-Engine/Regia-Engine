@@ -3,8 +3,8 @@
 Status: design (ADR-7905, proposed). Written 2026-11-15 by the net-next-design change at v0.5.0 `59ff4b61d`. No engine code
 changes with this spec; the build changes of § 17 implement it, each with acceptance tests that fail on its base.
 
-Inputs (all read for this design): the netcode state-of-the-art audit (35 rows, experiments E1-E6), the DO27 netcode study
-(37-row matrix, foundation verdict, DO27 provenance classes P1-P6), the net-soak harness results at v0.5.0 (findings F1-F7),
+Inputs (all read for this design): the netcode state-of-the-art audit (35 rows, experiments E1-E6), the partner netcode study
+(37-row matrix, foundation verdict, a partner game provenance classes P1-P6), the net-soak harness results at v0.5.0 (findings F1-F7),
 the adversarial review (17 rows), and the two v0.5.1 fix changes (ADR-7892 hostile input rejection; ADR-7896 size-aware input
 bundles and the reliable input lane, wire version 3). Those reports live in the build machines' scratch reports; the facts this spec
 relies on are restated where they are used, with `crates/regia_net/src/` file:line citations at `59ff4b61d`.
@@ -12,19 +12,19 @@ relies on are restated where they are used, with `crates/regia_net/src/` file:li
 How to read the provenance marks. Every design element carries one of:
 
 - **[PUB]** cleanroom-derived from a cited public source (RFC, paper, public talk). Original code.
-- **[D27]** follows a design the owner wrote for Direct Order 27 (DO27), adopted as a requirement and test scenario, re-derived
-  in Regia (the ADR-1600 method: designs and behavior, not code). Code may be ported only from DO27 files of class P3 (written in
-  DO27's repo after 2026-10-01 under its cleanroom rule), each with a `docs/provenance.md` row naming the DO27 crate, file and
-  commit (§ 2.3). *Amended by ADR-8012 (owner 2026-11-16): [D27] code may now be copied and adapted under the DO27 copy
+- **[D27]** follows a design the owner wrote for a partner game, adopted as a requirement and test scenario, re-derived
+  in Regia (the ADR-1600 method: designs and behavior, not code). Code may be ported only from partner files of class P3 (written in
+  a partner game's repo after 2026-10-01 under its cleanroom rule), each with a `docs/provenance.md` row naming the partner crate, file and
+  commit (§ 2.3). *Amended by ADR-8012 (owner 2026-11-16): [D27] code may now be copied and adapted under the partner copy
   exception (§ 2.3).*
 - **[REG]** exists in `regia_net` today and is kept, possibly fixed.
 - **[NEW]** a Regia design decision with no single source; the reasoning is in this spec and ADR-7905.
 
 ## 1. Goal, promise and scope
 
-The owner's goal (2026-11-15): improve drastically on DO27's netcode and on Regia's own, and build the best netcode we can, with
+The owner's goal (2026-11-15): improve drastically on a partner game's netcode and on Regia's own, and build the best netcode we can, with
 the features that keep a game from lagging out or dropping players. This spec turns that into one architecture and into
-measurable promises. "Better" is defined row by row in § 16 against both today's `regia_net` and DO27's live `int/v020` path, and
+measurable promises. "Better" is defined row by row in § 16 against both today's `regia_net` and a partner game's live `int/v020` path, and
 every promise below is a soak bar (§ 15) that runs in the gate.
 
 ### 1.1 The network envelope we promise (proposed; project question Q4)
@@ -56,8 +56,8 @@ without a verdict, and the per-poll scratch left the heap: tick p99 2.0-2.7 ms a
 
 ### 1.2 Scope
 
-In: every row of § 16 (37 rows), the three DO27 adoption needs held for this design (a relay for many clients, the net core
-without the ECS/app stack, a rollback log for a game-owned step), DO27's full move onto `regia_net` (§ 14), and compatibility
+In: every row of § 16 (37 rows), the three a partner game adoption needs held for this design (a relay for many clients, the net core
+without the ECS/app stack, a rollback log for a game-owned step), a partner game's full move onto `regia_net` (§ 14), and compatibility
 with v0.5.x hosts (§ 12).
 
 Out, with the reason:
@@ -80,23 +80,23 @@ Out, with the reason:
 
 ### 2.1 Decision
 
-**The next `regia_net` is built on today's `regia_net`.** DO27's lockstep, desync, migration, timeout, version-probe,
-evidence and quantization designs and their test scenarios are merged into it as designs ([D27]). DO27's `ir-net` transport,
-server and relay code is **not** ported. Code from DO27 may be ported only from class-P3 files, file by file, where the code is
+**The next `regia_net` is built on today's `regia_net`.** A partner game's lockstep, desync, migration, timeout, version-probe,
+evidence and quantization designs and their test scenarios are merged into it as designs ([D27]). A partner game's `ir-net` transport,
+server and relay code is **not** ported. Code from a partner game may be ported only from class-P3 files, file by file, where the code is
 generic and better than a re-derivation, each with a provenance row (§ 2.3).
 
 Why (the study's evidence, re-weighed for this design):
 
 1. **The faults are of different kinds.** Regia's 15 WRONG rows are bugs in the right architecture (an ack header that cannot
-   name a burst, a timeout not wired, a dilation that skips a capture); each has a fix with a failing test. DO27's weak rows
+   name a burst, a timeout not wired, a dilation that skips a capture); each has a fix with a failing test. A partner game's weak rows
    are architectural: its live path puts every input, frame and checksum on one reliable-ordered stream with a fixed 250 ms
    resend, so one lost packet stalls every seat, and its transport runs in a mode whose token key is all zeros, so any observer
    can read and forge traffic.
-2. **Security cannot be retrofitted cheaply.** DO27's transport would need an authenticated token channel it does not have;
+2. **Security cannot be retrofitted cheaply.** A partner game's transport would need an authenticated token channel it does not have;
    Regia's Noise NX transport, stateless cookie, replay window and sealed rebind already exist and are tested under impairment.
-3. **Coupling.** DO27's protocol module imports its sim's types; its server is its game. Regia's `NetGame` traits carry no game
+3. **Coupling.** A partner game's protocol module imports its sim's types; its server is its game. Regia's `NetGame` traits carry no game
    data.
-4. **What DO27 does better is mostly design and practice**: lockstep with adaptive delay and agreed-tick changes, desync
+4. **What a partner game does better is mostly design and practice**: lockstep with adaptive delay and agreed-tick changes, desync
    detection down to the subsystem, live host migration, a timeout policy with load grace, a version probe, a real-process soak,
    measured 40-seat numbers, quantized records with distance tiers, operator telemetry. All of these are adopted below.
 
@@ -108,42 +108,42 @@ Why (the study's evidence, re-weighed for this design):
 | Noise NX record layer, replay window, stateless cookie, per-source limits, sealed rebind | Regia, kept and hardened (path validation) | [REG]+[PUB] | 3.1, 10.4, 11 |
 | Packet numbers, ack ranges with ack delay, loss detection and probe timeout | RFC 9000 § 12-13, § 19.3; RFC 9002 § 5-6 | [PUB] | 4.1 |
 | Rate controller and pacing | GCC (draft-ietf-rmcat-gcc), BBR (Cardwell et al. 2016), RFC 8085, RFC 9002 § 7, RFC 8083 | [PUB]+[NEW] | 4.2 |
-| Bounded, loss-driven back-off whose recovery is never slower than the cut; per-tick (never per-frame) I/O budgets; no duplicate datagrams; reorder is not loss; socket buffers read back | DO27 anti-pattern rules A1, A3, A4, A6, A7, A8 | [D27] | 4.2, 4.5, 15.4 |
+| Bounded, loss-driven back-off whose recovery is never slower than the cut; per-tick (never per-frame) I/O budgets; no duplicate datagrams; reorder is not loss; socket buffers read back | A partner game anti-pattern rules A1, A3, A4, A6, A7, A8 | [D27] | 4.2, 4.5, 15.4 |
 | Multiple reliable streams, a real unordered class, per-stream reassembly caps and deadlines | RFC 9000 § 2-4; Fiedler 2016 | [PUB] | 5 |
 | Size-aware input bundles, reliable input lane | Regia ADR-7896 | [REG] | 6.1 |
 | Unacked-only input redundancy with delta coding; server input-margin feedback | Ford, GDC 2017 (public talk); Fiedler 2014 | [PUB]+[REG] | 6.1, 9.2 |
-| "Never lose a press": a late input merges into the next unbuilt tick, presses and commands kept, newest analog wins | DO27 lockstep host | [D27] | 6.3 |
-| Lockstep mode: host frames, adaptive input delay (raise at once with gap fill, lower after a calm window, switch on an agreed tick), silent seat, agreed-tick leave, start grace | DO27 live lockstep; Bettner and Terrano, GDC 2001; Fiedler 2014 | [D27]+[PUB] | 7 |
-| Frames on the unreliable lane with redundancy, delay budgeted from jitter and loss (not RTT alone), equal delay for the host | Regia improvement over DO27 | [NEW] | 7.2-7.3 |
-| Desync detection: periodic hash, per-subsystem probe, first-divergence replay, injection hook | DO27 | [D27] | 7.6 |
-| Corroborated desync verdict and resync instead of match end | Regia improvement over DO27 | [NEW] | 7.6 |
+| "Never lose a press": a late input merges into the next unbuilt tick, presses and commands kept, newest analog wins | Partner lockstep host | [D27] | 6.3 |
+| Lockstep mode: host frames, adaptive input delay (raise at once with gap fill, lower after a calm window, switch on an agreed tick), silent seat, agreed-tick leave, start grace | A partner game live lockstep; Bettner and Terrano, GDC 2001; Fiedler 2014 | [D27]+[PUB] | 7 |
+| Frames on the unreliable lane with redundancy, delay budgeted from jitter and loss (not RTT alone), equal delay for the host | Regia improvement over a partner game | [NEW] | 7.2-7.3 |
+| Desync detection: periodic hash, per-subsystem probe, first-divergence replay, injection hook | A partner game | [D27] | 7.6 |
+| Corroborated desync verdict and resync instead of match end | Regia improvement over a partner game | [NEW] | 7.6 |
 | Acked-baseline deltas, priority accumulators, byte budgets, grid relevance with hysteresis | Regia, kept and fixed | [REG] | 8 |
-| Quantized transform records, error-gated deltas, distance rate tiers, combat-heat priority input | DO27 state-sync design; Fiedler 2015 | [D27]+[PUB] | 8.2-8.4 |
+| Quantized transform records, error-gated deltas, distance rate tiers, combat-heat priority input | A partner game state-sync design; Fiedler 2015 | [D27]+[PUB] | 8.2-8.4 |
 | Clock filter, adaptive lead, fractional dilation, per-frame input capture | RFC 5905 § 10; Ford 2017 | [PUB] | 9 |
 | `RollbackLog` for a game-owned step | GGPO-style rollback model (public documentation); Fiedler 2014 | [PUB] | 9.5 |
-| Timeout policy: silence only, never ping or loss, configurable, start grace; stall edges 3 s / 8 s / 12 s as tests | DO27 rule A5 and its tests | [D27] | 10.1 |
+| Timeout policy: silence only, never ping or loss, configurable, start grace; stall edges 3 s / 8 s / 12 s as tests | Partner rule A5 and its tests | [D27] | 10.1 |
 | `Interrupted` state, resume for every game kind, slot reclaim, live-token takeover | RFC 9000 § 10; RFC 8446 § 2.2; Regia session tokens | [PUB]+[REG] | 10.2-10.3 |
 | Path validation on rebind | RFC 9000 § 8.2, § 9 | [PUB] | 10.4 |
-| Host migration: deterministic election, frame cache, resume at the highest tick, readout; successor journal for replication games | DO27 re-host and journal designs | [D27] | 10.5 |
-| Authenticated election, best-connected winner | Regia improvement (DO27's own spec asks for best-connected) | [NEW]+[D27] | 10.5 |
+| Host migration: deterministic election, frame cache, resume at the highest tick, readout; successor journal for replication games | A partner game re-host and journal designs | [D27] | 10.5 |
+| Authenticated election, best-connected winner | Regia improvement (a partner game's own spec asks for best-connected) | [NEW]+[D27] | 10.5 |
 | Relay with many clients per host (one allocation per client), permissions | RFC 8656 (TURN) § 5, § 9 | [PUB] | 10.6 |
 | Candidate gathering and connectivity checks from the game socket | RFC 8445 (ICE), RFC 8489 (STUN), Ford, Srisuresh and Kegel, USENIX 2005 | [PUB] | 10.7 |
-| Port mapping wired into hosting, port-forward self-check, host-capacity estimate | DO27 hosting flow; RFC 6886, RFC 6887 | [D27]+[PUB] | 10.7 |
-| Plaintext version probe naming both versions | DO27 `IRVP` design; RFC 9000 § 6 | [D27]+[PUB] | 12.2 |
-| Per-peer quality, grade, events; operator stats line with percentiles | RFC 3550 § 6.4.1; RFC 7679/7680; DO27 netstats design | [PUB]+[D27] | 13 |
-| Real-process soak as a release check; 40-seat numbers recorded | DO27 practice | [D27] | 15.3 |
+| Port mapping wired into hosting, port-forward self-check, host-capacity estimate | A partner game hosting flow; RFC 6886, RFC 6887 | [D27]+[PUB] | 10.7 |
+| Plaintext version probe naming both versions | A partner game `IRVP` design; RFC 9000 § 6 | [D27]+[PUB] | 12.2 |
+| Per-peer quality, grade, events; operator stats line with percentiles | RFC 3550 § 6.4.1; RFC 7679/7680; a partner game netstats design | [PUB]+[D27] | 13 |
+| Real-process soak as a release check; 40-seat numbers recorded | A partner game practice | [D27] | 15.3 |
 | Impairment harness, profiles, bars | Regia net-soak (ADR-7899); Gilbert-Elliott model | [REG]+[PUB] | 15 |
 
-### 2.3 DO27 code that may be ported
+### 2.3 partner code that may be ported
 
-*Rewritten by ADR-8012 A-1 (owner exception, 2026-11-16: Regia absorbs DO27's engine-general code). The earlier text allowed
+*Rewritten by ADR-8012 A-1 (owner exception, 2026-11-16: Regia absorbs a partner game's engine-general code). The earlier text allowed
 P3 code only, each port a lane's choice.*
 
-DO27 Rust may be **copied** where (a) DO27's handover manifest or a DO27 audit names the file as engine-general, (b) the file is
-class P3 and clear of DO27's own deny check, or class P2 and cleared by the per-file review (work item D-02), and (c) Regia has
+A partner game Rust may be **copied** where (a) a partner game's handover manifest or a partner game audit names the file as engine-general, (b) the file is
+class P3 and clear of a partner game's own deny check, or class P2 and cleared by the per-file review (work item D-02), and (c) Regia has
 nothing as good. The marks bind: *as-is* (the bytes are the contract), *adapt* (changed only for a named issue),
 *requirements* (never copied). The [D27] lanes of § 17 default to **copy and adapt** where that saves labor, and still deliver
-this spec's improvements over DO27: unreliable lockstep frames with redundancy (§ 7.2), a corroborated desync verdict (§ 7.6),
+this spec's improvements over a partner game: unreliable lockstep frames with redundancy (§ 7.2), a corroborated desync verdict (§ 7.6),
 an authenticated, best-connected election (§ 10.5). Candidates: `rehost_session.rs` and `live_rehost.rs` (lockstep re-host),
 `lockstep_migration.rs` (readout states), `reconnect.rs` (catch-up from a snapshot plus a contiguous input log),
 `state_sync.rs` (quantization and tiers), `host_check.rs`, `port_check.rs` (the 40-seat constant becomes a setting),
@@ -151,10 +151,10 @@ an authenticated, best-connected election (§ 10.5). Candidates: `rehost_session
 
 Re-implemented, not copied, where Regia's design is already better: transport, relay, replication, lag compensation, voice.
 Never copied: P4 (baseline-game values), P5 (privacy: `secret.rs`, `upload.rs`, `reserved_names.*`; behavior is re-derived),
-the hub's crypto and C ABI, and DO27's renet glue (P6: nothing to gain). Never anything from a CLEANROOM-DENY path of either
-repo. Every copied file has a `[[do27]]` row in `docs/ported-sources.toml` (crate, path, line range, commit, mark, class), a
-`docs/provenance.md` row of class `do27-owner-code`, the `Portions copied from Direct Order 27` header, no DO27 identifiers,
-and DO27's caps as settings. Readers follow `docs/specs/25-sim-bridge-and-do27.md` § 2.
+the hub's crypto and C ABI, and a partner game's renet glue (P6: nothing to gain). Never anything from a CLEANROOM-DENY path of either
+repo. Every copied file has a `[[partner]]` row in `docs/ported-sources.toml` (crate, path, line range, commit, mark, class), a
+`docs/provenance.md` row of class `partner-owner-code`, the `Portions copied from a partner game` header, no partner identifiers,
+and a partner game's caps as settings. Readers follow `docs/specs/25-sim-bridge.md` § 2.
 
 ## 3. Layers and crate shape
 
@@ -173,7 +173,7 @@ game (NetGame traits, game-owned sim or ECS)
 Every layer stays sans-IO with millisecond time passed in, as today; nothing reads the wall clock or spawns a thread in the
 transport. Tests and the soak harness drive it with virtual time.
 
-### 3.2 The net core without the ECS (DO27 need "net-core-without-ecs") [NEW]
+### 3.2 The net core without the ECS (a partner game need "net-core-without-ecs") [NEW]
 
 Today `crates/regia_net/Cargo.toml:24-27` links `regia_ecs`, `regia_app`, `regia_scene` and `regia_asset` unconditionally, and
 about 30 files import `regia_ecs`, some only for a derive (`settings.rs:7` `Resource`, `model.rs:10`, `status.rs:11`) and some for
@@ -188,7 +188,7 @@ core: `wire`, `bits`, `payload` (`NetGame`, `NetCodec`), `connection`, `crypto`,
 `codec.rs:16` `Entity` codecs likewise. Reasons over a crate split: no public path breaks for hosts (a split re-exports but
 changes `regia_net_core::` paths in docs, errors and API snapshots), one API snapshot, one provenance table. Cost: every
 build change must keep `cargo check -p regia_net --no-default-features` green; a gate check enforces it (§ 15.5) together with a
-dependency assertion (no `regia_ecs` in `cargo tree -p regia_net --no-default-features -e normal`). DO27's headless server today
+dependency assertion (no `regia_ecs` in `cargo tree -p regia_net --no-default-features -e normal`). A partner game's headless server today
 can already link `regia_net` + `regia_app` without a renderer; the feature removes the ECS and asset crates from that link.
 
 **Built (net-core-no-ecs-a, ADR-8032).** As decided, with these refinements: `regia_platform` is optional too and rides `ecs`
@@ -270,7 +270,7 @@ Design:
    to `max_ack_delay`), never from a packet already declared lost or retransmitted (RFC 9002 § 5.1-5.3). `min_rtt` is kept over
    a 10 s window for § 4.2. RTTVAR starts at `rtt/2` (RFC 6298 § 2.2; kept).
 7. **Spurious-loss undo**: a packet declared lost and later acknowledged undoes the loss count and, if it was the only cause of
-   a rate cut in the last RTT, restores the rate (DO27 rule A7, "reorder is never loss" [D27]).
+   a rate cut in the last RTT, restores the rate (partner rule A7, "reorder is never loss" [D27]).
 
 Built (N101, ADR-7950; item 5 backoff only): v0.5.x fragments double consecutive timeout waits
 up to 8 s, resetting on newly acknowledged traffic. Repeated waits have a 250 ms floor; the
@@ -337,7 +337,7 @@ without it and on none of 200 with it.
 Baseline: no congestion control on any path (E1: 2x overload held for 30 s with 28.9 % loss); `CongestionNotches`
 (`congestion.rs`) is used by nothing in the engine and cuts on loss alone, so it collapses a lossy Wi-Fi link that has plenty
 of bandwidth to 8 of 140 entities (F7); a listen server's peers share one uplink with no aggregate budget and collapse past 32
-clients (F5). DO27's live path has none either; its notch rule (A4) only trims the dormant server's entity count.
+clients (F5). A partner game's live path has none either; its notch rule (A4) only trims the dormant server's entity count.
 
 Options considered (ADR-7905 lists the reasons in full): LEDBAT (RFC 6817) is a scavenger that yields to TCP and would make a
 game lag whenever the household downloads; TFRC (RFC 5348) is loss-equation driven and cuts on random wireless loss; plain BBR
@@ -373,7 +373,7 @@ Decision: **a game rate controller (`cc.rs`) in the GCC family, with a BBR-style
    whatever the controller says. If the path cannot carry even the floor for `circuit_breaker_s` (default 10 s) with loss over
    50 %, the session moves to `Interrupted` (§ 10.2) instead of flooding.
 5. **Recovery never slower than the cut** [D27 A4]: after a loss-driven cut, the rate returns to the pre-cut value within at most
-   the time the cut took plus 2 s once the loss clears (DO27's test: floor within 3 s at 10 % loss, back within 5 s of clearing).
+   the time the cut took plus 2 s once the loss clears (a partner game's test: floor within 3 s at 10 % loss, back within 5 s of clearing).
 6. **Start**: initial rate `min(project rate, 256 KiB/s)` with a 2-RTT startup that doubles while the delivery rate keeps up
    (BBR's startup, bounded), so a join does not blast the path (E2b).
 7. **Pacing**: every datagram leaves through a token bucket at `1.25 x target` with a burst of at most 2 packets after an idle
@@ -493,7 +493,7 @@ target under it lowered nothing that was sent and left the reliable stream (repa
 allowance at all; one noisy overuse cut on a 6 Mbit/s lossy link took a lockstep host's target to 4.6 kB/s under
 12-15 kB/s of frames. A congestion cut's recovery (item 5) owes its pre-cut rate only up to 97 % of the rate the path
 delivered at the episode's first cut with a standing queue; four rounds sent there with no queue show the loss was
-transient and the rest is owed at once (DO27 A4), a queue there ends the recovery at the headroom. Under a shared
+transient and the rest is owed at once (a partner game A4), a queue there ends the recovery at the headroom. Under a shared
 uplink's fair share (item 8) a connection's pacer keeps no first burst above its depth. Lockstep: a frames datagram
 that continues frames the same pass put on the stream goes in the ordinary class, behind the stream (the essential
 class leaves first, and a seat that sees frames past its chain reports a hole).
@@ -572,7 +572,7 @@ conditioned (delayed or duplicated) datagram refused later is counted at the end
 ### 4.4 Sockets [D27]
 
 `UdpTransport` sets the receive buffer to 2 MiB and the send buffer to 512 KiB, reads both back, and warns once if either is
-under half (DO27 rule A8); DSCP Expedited Forwarding (`0xB8`) on a best-effort basis where the platform allows. Windows and
+under half (partner rule A8); DSCP Expedited Forwarding (`0xB8`) on a best-effort basis where the platform allows. Windows and
 Android code stays behind `platform/<os>.rs`.
 
 **Built (N204, ADR-8407).** `socket::SocketReport::configure` sets and reads back both buffers and the DSCP mark
@@ -582,7 +582,7 @@ reports twice the stored size, so a stock `rmem_max` of 208 KiB reads back 416 K
 
 ### 4.5 Invariants as tests [D27]
 
-DO27's anti-pattern table becomes tests in `regia_net` (each a named test, § 15.4): A1 all net I/O and budgets are per sim tick
+A partner game's anti-pattern table becomes tests in `regia_net` (each a named test, § 15.4): A1 all net I/O and budgets are per sim tick
 (the same client at 30 fps and 300 fps sends the same bytes and datagrams per second within 2 %); A2 reliable messages per
 second capped per class, the counter names the class; A3 an always-changing entity costs no more than a resting one (no
 reliable dirty-object path); A4 bounded back-off, recovery never slower than the cut; A5 never removed for ping or loss; A6 no
@@ -863,7 +863,7 @@ per order send orders as commands; games with thousands of simulated units use l
 ### 6.3 Never lose a press [D27]
 
 An input or command that misses its tick (arrives after the server consumed that tick) is **merged into the next unbuilt tick**:
-button presses and commands are kept, the newest analog values win (DO27's host rule and test). This holds on the NetClient
+button presses and commands are kept, the newest analog values win (a partner game's host rule and test). This holds on the NetClient
 `TickDriver` path, the prediction path (fixing the dropped or doubled one-step presses of the audit's P2 row, § 9.3) and the
 lockstep host. A game can opt out per input field (`NetCodec::merge_late`), default merge.
 
@@ -897,7 +897,7 @@ path is not moved onto it yet.
 
 ## 7. Lockstep mode (`regia_net::lockstep`) [D27]+[NEW]
 
-For games whose whole simulation is deterministic and too large to replicate (RTS, DO27's live mode). Built on `NetServer`/
+For games whose whole simulation is deterministic and too large to replicate (RTS, a partner game's live mode). Built on `NetServer`/
 `NetClient` and `TickDriver` (with `ready_for`, ADR-7892), over the sealed transport.
 
 ### 7.1 Roles
@@ -930,7 +930,7 @@ instead of leaving the quorum for the match; a simulation that cannot load a sta
 
 ### 7.2 Frames travel unreliable, with redundancy [NEW]
 
-DO27 sends frames on its one reliable-ordered channel, so one loss stalls every seat for a fixed 250 ms. Here each frame
+A partner game sends frames on its one reliable-ordered channel, so one loss stalls every seat for a fixed 250 ms. Here each frame
 datagram (`UnreliableSequenced`) carries the newest frame plus every frame that seat has not acknowledged (seats ack the newest
 contiguous frame in their input datagrams), delta-coded per seat input against the previous tick (most inputs repeat, so a
 frame costs about one bit per unchanged seat). A frame that does not fit falls back to the lockstep stream. Membership and delay
@@ -966,7 +966,7 @@ in that frame (with a delay of 0 that is the tick 0 input).
 
 ### 7.3 Input delay control [D27]+[NEW]
 
-DO27's rule is kept: **raise at once** (every seat's gap ticks pre-filled with empty input), **lower by one tick only after
+A partner game's rule is kept: **raise at once** (every seat's gap ticks pre-filled with empty input), **lower by one tick only after
 five calm 2 s windows**, the change agreed on a tick carried in the frame so every seat switches together. Improvements:
 
 - The target delay is budgeted from the measured input arrival distribution at the host, not RTT alone:
@@ -974,8 +974,8 @@ five calm 2 s windows**, the change agreed on a tick carried in the frame so eve
   needs to repair the 99th-percentile loss burst (from the quality monitor's Gilbert-Elliott estimate), bounded by
   `max_delay_ticks` (default 15 at 60 Hz).
 - **Equal delay for the host** (`host_input = Delayed`, default for listen hosts): the player host's own input is delayed by the
-  same number of ticks, removing DO27's structural host advantage. A game may choose `Immediate`.
-- **Delay policy**: `DelayPolicy::Shared` (default; DO27's model and the fair one for competitive play): every seat uses the
+  same number of ticks, removing a partner game's structural host advantage. A game may choose `Immediate`.
+- **Delay policy**: `DelayPolicy::Shared` (default; a partner game's model and the fair one for competitive play): every seat uses the
   frame delay, which follows the seat that needs the most. `DelayPolicy::PerSeat` (opt-in, co-op and casual): the frame delay
   follows the median seat and a seat whose margin (§ 6.4) is short stamps its inputs further ahead, so only the player on the
   worse link feels it.
@@ -1056,12 +1056,12 @@ stays the removal timeout plus 2 s (ADR-8209). No framing change.
 ### 7.5 Bandwidth [NEW]
 
 Host upload is `seats x frame size`; with per-seat delta coding a 40-seat frame is about one byte per changed seat plus headers.
-Bar (§ 15): 40 seats at DO27's recorded input mix <= **4 Mbit/s host upload** (DO27 measured 11.1 Mbit/s on its live path). Games
+Bar (§ 15): 40 seats at a partner game's recorded input mix <= **4 Mbit/s host upload** (a partner game measured 11.1 Mbit/s on its live path). Games
 that need more than about 64 seats on a home uplink should use replication.
 
 **Built (v0.6, N224, ADR-8146):** `cargo test -p regia_net_soak --test lockstep`: `lockstep-mix` at 40 seats,
 3,642,776 bit/s host upload with IP and UDP headers (2,400 datagrams/s), order-driven input mix
-(`InputMix::ORDERS`, the stand-in for DO27's recorded mix; an action mix where half the seats move their aim on any
+(`InputMix::ORDERS`, the stand-in for a partner game's recorded mix; an action mix where half the seats move their aim on any
 tick is in the work report). That is the mean over the run, which is what the bar is judged on; the busiest whole
 second of the same run is 4,170,848 bit/s.
 
@@ -1071,7 +1071,7 @@ and in the busiest second at most 4.4 Mbit/s**, IP and UDP headers included. It 
 
 | Mix | Seats the bar holds for | Measured over 5 minutes (mean / 95th-percentile second / busiest second, bit/s) |
 |---|---|---|
-| order-driven (`InputMix::ORDERS`: a seat changes its input on about 13 % of its ticks; the stand-in for DO27's recorded mix) | **40** | 40 seats: 3,333,010 / 3,591,912 / 3,755,680 |
+| order-driven (`InputMix::ORDERS`: a seat changes its input on about 13 % of its ticks; the stand-in for a partner game's recorded mix) | **40** | 40 seats: 3,333,010 / 3,591,912 / 3,755,680 |
 | action (`InputMix::ACTION`: every seat moves its aim on half of its ticks) | **24** (tested and gated; on the default seed it still holds at 28 and 30 seats and not at 32) | 16 seats: 1,372,373 / 1,427,288 / 1,497,096; 24 seats: 2,524,190 / 2,641,096 / 2,733,880; 28 seats: 3,232,642 / 3,373,936 / 3,561,216; 30 seats: 3,592,113 / 3,751,032 / 3,923,368; 32 seats: 4,014,040 / 4,189,944 / 4,372,096 (over); 40 seats: 5,804,388 / 6,068,128 / 6,289,024 (over) |
 
 Before the amendment the order-driven mix at 40 seats measured 3,664,500 / 4,038,776 / 4,292,416 (19 of 297 seconds
@@ -1094,7 +1094,7 @@ pub trait DesyncHash {
 
 - Every seat sends `world_hash` every `hash_every` ticks (default 30) in its input datagrams; per-subsystem hashes are kept in a
   ring of 240 ticks and travel only on a probe [D27].
-- **Corroborated verdict** [NEW] (DO27 ends the match on one differing report, so one hostile client can end any match): a
+- **Corroborated verdict** [NEW] (a partner game ends the match on one differing report, so one hostile client can end any match): a
   verdict needs the host's own hash plus either a dedicated observer's hash or a majority of seats. A seat in the minority is
   `Diverged`: it is **resynced** through the late-join path (§ 7.4), counted, and after `max_resyncs` (default 2) in a match
   removed with `desync`; the match continues for everyone else. A host in the minority (seats agree among themselves against
@@ -1104,7 +1104,7 @@ pub trait DesyncHash {
 - **Desync bundle** [D27]: inputs since the last agreed snapshot, the snapshot, and the rows, written by the host (and the
   diverged seat when it can) as `*.desync.ron` (new format, version 1, § 12.4); `regia net desync-replay <bundle>` re-runs the
   game step headless and names the first diverging tick and subsystem; peers are walked in sorted order on both paths (the
-  study found DO27's offline replay walks a hash map while its live path sorts).
+  study found a partner game's offline replay walks a hash map while its live path sorts).
 - **Injection hook** for tests (`DesyncInject`, test builds and the agent protocol only): flips one subsystem at a chosen tick;
   a test asserts it is named by the next hash tick.
 
@@ -1258,7 +1258,7 @@ gate trusts `NetVelocity`. Table: `docs/perf/net-extrapolation-gate.md`.
 
 ### 8.3 Priority and rate tiers [D27]+[REG]
 
-Priority = accumulator x (relevance weight) with game inputs (DO27's combat-heat term is one: recent damage dealt or taken near
+Priority = accumulator x (relevance weight) with game inputs (a partner game's combat-heat term is one: recent damage dealt or taken near
 the viewer). **Distance rate tiers** per profile [D27]: near (default < 150 m) every send, mid (150-600 m) every third send, far
 (radar) at 2 Hz as a reduced record (position only, 5 bytes), hidden never.
 
@@ -1325,7 +1325,7 @@ Built (v07-net-ki-replication, ADR-10068, KI-NT-013): the resumed connection's f
 client held that are alive but no longer relevant to it (the join gather neither holds nor considers them), as an
 out-of-scope notice would.
 
-### 8.6 Replication for a sim outside the ECS (DO27 need "net-external-sim-replication") [NEW]
+### 8.6 Replication for a sim outside the ECS (a partner game need "net-external-sim-replication") [NEW]
 
 `ExternalReplication<K>` (core, no ECS): the game supplies entity keys, positions for relevance, a priority function and record
 codecs; the engine provides relevance (the same grid), priority accumulators, byte budgets from the controller, acked baselines
@@ -1420,7 +1420,7 @@ The default `max_dilation` stays 5 % (not the 2 % above). The prediction path's 
 second tick gets `on_missing`. A tick re-run under a backward resync's hold (never sent) keeps the press latched for the first
 tick that is sent. Evidence: `regia_net` tests `dilation_input_capture` (over 1,000 dilation events on bad-wifi and
 clock-drift shapes, each press once on client and server; per-frame displacement 0.5-1.5x a tick's step) and
-`late_input_merge` (the DO27 scenario).
+`late_input_merge` (the partner scenario).
 
 ### 9.4 Prediction at high RTT [PUB]
 
@@ -1442,7 +1442,7 @@ frames (the brief's per-frame budget): the re-run is bounded by the input histor
 Evidence: `crates/regia_net_soak/tests/time_harness.rs` `high_rtt_prediction_stays_on_for_five_minutes` and
 `startup_lead_on_transatlantic_is_right_within_two_seconds`.
 
-### 9.5 `RollbackLog` for a game-owned step (DO27 need "net-external-predicted-step") [PUB]
+### 9.5 `RollbackLog` for a game-owned step (a partner game need "net-external-predicted-step") [PUB]
 
 ```rust
 /// Bounded ring of game-owned snapshots and inputs for prediction and rollback without the ECS (spec 120 § 9.5).
@@ -1465,7 +1465,7 @@ pub struct VisualOffset { /* private */ }
 
 **Built (work item sprint-net-rollback-log, ADR-7953).** `RollbackLog::new`, `record`, `amend_inputs` and `reconcile` match the signatures above. `reconcile` calls `step` once per tick in `(server_tick, newest]`, which is `newest - server_tick` calls when that range is stored without a gap, and returns `rollback_too_old` without rewriting snapshots or inputs when `server_tick` is older than the oldest retained tick (the too-old counter still increments). A tick that is not older than the ring but was never stored, and a gap between the corrected tick and the newest tick, return `rollback_not_recorded` and also write nothing. The ring keeps at most `capacity_ticks` snapshots; `0` keeps none. `VisualOffset` had no methods in the signature block: `new`, `from_correction`, `value` (`start * remaining / span`, truncating), `advance`, `apply`, `span_ticks` and `is_zero`. The value is the full delta at construction and `0` after `span_ticks` advances; its magnitude never increases; it does not read a clock. A reconcile that re-simulates at least one tick counts as one replay; `max_depth` is the largest `newest - server_tick` of a successful reconcile. The host publishes those counters and `net.rollback` reports `replays`, `depth` (that maximum) and `too_old`. The module does not use the ECS.
 
-Used by the ECS-free predictor, by rollback lockstep (§ 7.7) and by DO27's own step. The agent surface reports replays, maximum
+Used by the ECS-free predictor, by rollback lockstep (§ 7.7) and by a partner game's own step. The agent surface reports replays, maximum
 depth and too-old counts (§ 13.3).
 
 ### 9.6 Lag compensation [PUB]
@@ -1542,7 +1542,7 @@ hit-where-seen at a strafe turn). Agent: `net.interpolation.loss_gap_ms`, `net.p
 One `TimeoutPolicy` reaches every layer (today `session.timeout_s` never reaches the transport configs,
 `net_session.rs:891-897`, :957-963, and `NetLink` has none, `link.rs:569-577`): `interrupt_ms` (default 1,500), `timeout_ms`
 (default **20,000**, mobile-friendly; project question Q4), `start_grace_ms` (default 30,000 for loaders), all project and server
-settable. Removal is for silence only, never ping or loss [D27 A5]. Keepalives are paced by the rate controller's floor. DO27's
+settable. Removal is for silence only, never ping or loss [D27 A5]. Keepalives are paced by the rate controller's floor. A partner game's
 stall edges are tests: 3 s and 8 s keep the seat, a silent seat is removed at `timeout_ms` +- 1 tick, a slow loader inside the
 start grace is kept, a 3,000 ms RTT 20 % loss peer is never removed.
 
@@ -1730,7 +1730,10 @@ return with the ticket (`PeerResumed`, same `PeerId`) resumes the seat in the sa
 `LockstepHost::resume_seat` (the token's rule: a member, or removed for silence within `resume_window_ms`), so the
 seat's first payload leaves right behind the accept, a round trip before the token flow's (fresh join, then the u64
 `resume_token` as a game message; kept for a restarted seat process). `tests/lockstep_seat_resume.rs` measures both on
-a 120 ms round trip. Not built: a soak row (the lockstep soak driver has no scripted reconnect).
+a 120 ms round trip. Built (v0.9, ADR-14071): the soak row `lockstep-mix+rejoin` (nightly, 8 seats, both server
+modes) drops the last seat 8 s after the frame clock starts and returns it on its ticket once the server holds its
+peer dormant; `reconnect_within_grace` judges the return (connected within the grace, the seat resumed by the host
+and back at the live edge), and the seat's `timeout` removal and its lag are not findings.
 
 ### 10.4 Address migration with path validation [PUB]
 
@@ -1790,18 +1793,18 @@ key). A full relay that carries both directions validates like a NAT (KI-NT-019,
 
 ### 10.5 Host migration (listen servers and lockstep) [D27]+[NEW]
 
-Project question Q1, answered 2026-11-16 (ADR-8012 A-6): yes, and lockstep re-host (N301) is built in **v0.6**, because DO27
+Project question Q1, answered 2026-11-16 (ADR-8012 A-6): yes, and lockstep re-host (N301) is built in **v0.6**, because a partner game
 runs live re-host today and cannot retire it without N301. Dedicated servers do not migrate (their failure is a crash; resume on restart is out of scope).
 
 **Lockstep re-host** [D27] (cheap: every seat holds the world): each seat keeps a frame cache of 600 frames (10 s at 60 Hz).
 When the host goes `Interrupted` past `migrate_after_ms` (default 3,000), every seat ranks the survivors the same way: **best
-connected** (the lowest mean RTT to the others, from an RTT matrix the host shares in frames every few seconds; DO27's own spec
+connected** (the lowest mean RTT to the others, from an RTT matrix the host shares in frames every few seconds; a partner game's own spec
 asks for it), ties by lowest seat id. The winner listens (the agreed port or the next of 16), sends `Elect`; seats reconnect,
 send the frames the winner lacks, then `Hello`; the winner waits for every `Hello` or 15 s and resumes at the **highest** next
 tick so nobody steps back. If the winner dies too, seats move to the next ranked after 3 s. Readout events for the game:
-`HostLost`, `Electing`, `Resuming { in_ticks }` (DO27's "HOST LOST -> CONNECTION ESTABLISHED -> GAME RESUMING IN 5..1").
+`HostLost`, `Electing`, `Resuming { in_ticks }` (a partner game's "HOST LOST -> CONNECTION ESTABLISHED -> GAME RESUMING IN 5..1").
 
-**Authenticated election** [NEW] (DO27's re-host links are unauthenticated): at join the host distributes each seat's Noise
+**Authenticated election** [NEW] (a partner game's re-host links are unauthenticated): at join the host distributes each seat's Noise
 static public key and a per-match migration secret to every seat over the sealed link; `Elect` and the re-host handshake are
 Noise sessions pinned to the winner's static key, so only a seat of this match can become host and only seats of this match can
 join it.
@@ -1899,10 +1902,10 @@ ECS-free core. `HandoffHost` on the host (`pump_server` next to the journal's), 
 
 **Match saves (spec 123, ADR-10109, v0.8).** The full state the journal hands to successors is also the world section of a
 server-world match save; a promoted successor may save like any host, and saving is refused during a hand-off.
-### 10.6 Relay for many clients (DO27 need "net-relay-many-clients") [PUB]
+### 10.6 Relay for many clients (a partner game need "net-relay-many-clients") [PUB]
 
 Baseline: one relayed client per host address (`relay.rs:680-705`, `RelayError::Busy`; test `a_flow_in_use_is_not_displaced`);
-DO27 needs 16 per player host and 32 (later 40) per community dedicated server, with no paid servers.
+a partner game needs 16 per player host and 32 (later 40) per community dedicated server, with no paid servers.
 
 Decision: **one relay allocation per client** (the TURN shape, RFC 8656 § 5), not a client-id header. A `Bind` from a client gives
 it its own relay-side port; the host sees each relayed client as a distinct source address (`relay_ip:port_k`), so the Noise
@@ -1919,7 +1922,7 @@ pool is 4,096 ports, `RELAY_MAX_FLOWS`), one NAT mapping per client on the host 
 - **Busy and full**: over the per-host cap, `Bind` answers `Full { cap }`; an idle allocation (5 s) may be replaced by the same
   client key; an active one is never displaced (kept).
 - **Bandwidth**: per allocation 4 MiB/s per direction (kept), per host `host_bytes_per_second` (default 64 MiB/s), global by the
-  operator. Worked cost: a 32-client match at DO27's state-sync budget (230 kbit/s down, about 40 kbit/s up per client) moves
+  operator. Worked cost: a 32-client match at a partner game's state-sync budget (230 kbit/s down, about 40 kbit/s up per client) moves
   about 7.4 Mbit/s host-to-clients and 1.3 Mbit/s clients-to-host through the relay; each byte is received once and sent once,
   so about 8.6 Mbit/s in and 8.6 Mbit/s out, about 3.9 GB in and 3.9 GB out per match hour. A small VPS with a 1 Gbit/s port and a multi-terabyte monthly allowance carries
   dozens of such matches; the community runs it for free (project question Q2).
@@ -2448,16 +2451,18 @@ run a newer input closed within 32 ticks); a client that handed the transport no
 inputs for 10 s. The reported fractions and `LinkFeedback` keep their counts. Clock-stamp gaps share the 1,024-sample
 cap. No wire change.
 
-## 14. DO27's move onto it
+**Not built (v0.9, ADR-14071):** a `LinkGrade` for a source prefix that has spent its pre-proof answer share (§ 11.4) is parked with no declared need: `LinkGrade` stays `Good` / `Fair` / `Poor` / `Interrupted`, the prefix is refused by `AnswerShare::try_admit`, and nothing (HUD, agent method, log line, stats row) asks for that grade. The sentence above, "`RateLimited` is still not built (no declared need yet)", is the controller event `RateLimited { peer }` from a declared send need; that event is unchanged. See `docs/versions.md`.
 
-DO27's own plan (N-spec) swaps the transport under today's lockstep in N1-N4, then moves to state sync (N5-N9). With this spec:
+## 14. A partner game's move onto it
 
-| DO27 step | What DO27 uses from `regia_net` | Engine lanes it needs (§ 17) |
+A partner game's own plan (N-spec) swaps the transport under today's lockstep in N1-N4, then moves to state sync (N5-N9). With this spec:
+
+| A partner game step | What a partner game uses from `regia_net` | Engine lanes it needs (§ 17) |
 |---|---|---|
 | N1-N2 transport swap under its lockstep | `NetServer`/`NetClient` sealed (`CryptoMode::Required`, known hosts), ADR-7892 rejection, ADR-7896 large inputs, `TickDriver::ready_for` | v051 fixes; N101-N107 (timeouts, resume, rebind validation, reassembly, flood, decode, acks) |
 | N3 relay | relay v2 with many clients per host | N112, N113 |
-| N4 retire DO27's socket, probe, discovery, join-code helpers | socket buffers + DSCP, the version probe, configurable LAN announce, address join codes | N109, N204 (socket buffers, DSCP), N232 |
-| Optional before N5: retire DO27's `HostLockstep` | `regia_net::lockstep` + `desync` (frames unreliable with redundancy, corroborated verdict, resync) | N224-N227 |
+| N4 retire a partner game's socket, probe, discovery, join-code helpers | socket buffers + DSCP, the version probe, configurable LAN announce, address join codes | N109, N204 (socket buffers, DSCP), N232 |
+| Optional before N5: retire a partner game's `HostLockstep` | `regia_net::lockstep` + `desync` (frames unreliable with redundancy, corroborated verdict, resync) | N224-N227 |
 | N5-N6 state sync on the external sim | `ExternalReplication` over `SnapshotEncoder` (fixed), quantized records, distance tiers | N108, N230, N213, N214 |
 | N7 late join and migration | resume for every game kind; lockstep re-host; successor journal | N216, N217, N225 (lockstep late join); N301-N303 |
 | N7 prediction of its own step | `RollbackLog` | N223 |
@@ -2465,7 +2470,7 @@ DO27's own plan (N-spec) swaps the transport under today's lockstep in N1-N4, th
 | N9 delete lockstep | - | - |
 | Headless server without the ECS | the `ecs` feature off | N221, N222 |
 
-What DO27 still fixes in its own shell while it keeps its lockstep (game rules, not engine work; for DO27's lead): the single-
+What a partner game still fixes in its own shell while it keeps its lockstep (game rules, not engine work; for a partner game's lead): the single-
 report match end, the producer pack-up team check, uncapped command blobs and axis ranges, the 400 ms refusal sleep on the player
 host's match thread, the unauthenticated relay bind while its old relay stays, and broadcasting every joiner's address.
 
@@ -2618,12 +2623,12 @@ O-STALE's 0.75 s it fails ten gate rows on their path alone (ADR-10948 (3)).
 
 A release check (not a gate row): one dedicated server and N bot client processes over real UDP between two machines through the
 harness's impairment shim on both ends, each preset for 3 minutes, plus a 30-minute RSS soak (growth <= 20 %); record server CPU,
-RSS and Mbit/s per seat at 40 seats, as DO27 did, in `docs/perf/`.
+RSS and Mbit/s per seat at 40 seats, as a partner game did, in `docs/perf/`.
 
 ### 15.4 Unit and scenario tests
 
 Every change's acceptance tests run inside `cargo test` on the crate's in-process conditioner or the harness library (seeded,
-virtual time, no sleeps, no wall-clock asserts). DO27's scenario list becomes engine tests in the work items that own each area:
+virtual time, no sleeps, no wall-clock asserts). A partner game's scenario list becomes engine tests in the work items that own each area:
 N-seat lockstep five minutes with 0 desyncs (through the relay too); 600 ticks of agreeing subsystem hashes at 4 seats; an
 injected desync named by the next hash tick; stalls 3 s / 8 s keep, 12 s ejects; silent seat never blocks; leave and GG on the
 same tick everywhere; late input under 0-300 ms with bursts, blackout and duplicates loses no press; delay raise and lower switch
@@ -2692,7 +2697,7 @@ No wire change.
 
 ## 16. Checklist: every row, better than both
 
-"Today R" is Regia v0.5.0 (the audit's verdict), "Today D" is DO27's live path (the study's), "Target" is this design, "Bar" the
+"Today R" is Regia v0.5.0 (the audit's verdict), "Today D" is a partner game's live path (the study's), "Target" is this design, "Bar" the
 test that proves it (§ 15), "Lane" the § 17 lane. Every target row is at least as good as the better of R and D, and better than
 both on the row's state-of-the-art criterion (tested under a bad network), except where marked out of scope.
 
@@ -2743,16 +2748,16 @@ base under the named profiles, and ships its agent surface, book page, provenanc
 queue (`queue/staged/net-sota/`), one file per lane, generated from one table so they agree with this spec.
 
 - **Phase 1, v0.5.x fixes** (no wire change, except N111's single bump to wire 4): N100-N114.
-- **Phase 2, v0.6** (transport v2 = wire 5; time; resume for every kind; DO27's needs: core split, rollback log, lockstep,
+- **Phase 2, v0.6** (transport v2 = wire 5; time; resume for every kind; a partner game's needs: core split, rollback log, lockstep,
   desync, external replication; NAT traversal): N201-N232.
 - **Phase 3, v0.7** (replication host migration, rollback lockstep, the full gate row; the v0.7 integrator removes the names deprecated in v0.6, § 12.3): N302-N305.
 - **Amended by ADR-8012 A-6 (owner 2026-11-16):** N301 (lockstep host migration) moves to phase 2, v0.6. New v0.6 changes from the
-  DO27-absorb plan: NL-02 (lockstep replay and audit, `.lsreplay` v1), NL-04 to NL-06 (self-hosted lobby hub), NL-07 (logging
+  partner-absorb plan: NL-02 (lockstep replay and audit, `.lsreplay` v1), NL-04 to NL-06 (self-hosted lobby hub), NL-07 (logging
   extras). N204's socket-buffer half (buffer sizes read back, DSCP) splits off to v0.5.x as Q-10; N204 keeps the scheduler.
   Rows at the end of the table.
 
 "v051 fixes" = the running v0.5.1 work item v051-net-input-rejection (ADR-7892) and v051-net-input-mtu (ADR-7896). "Replaces"
-names the net-sota-audit brief (01NN) or held DO27 lane (hold/NN) each change supersedes; the design changes 0103, 0105, 0121,
+names the net-sota-audit brief (01NN) or held partner lane (hold/NN) each change supersedes; the design changes 0103, 0105, 0121,
 0122, 0127, 0128 and hold/09, hold/13 are replaced by this spec and their build splits below. The briefs are the source of
 truth for each change's details; this table and the briefs are generated from one source so they agree.
 
@@ -2796,16 +2801,16 @@ truth for each change's details; this table and the briefs are generated from on
 | N221 | net-core-no-ecs-a | 2 / v0.6 | 4-5 | none | hold/13 | `cargo check -p regia_net --no-default-features` succeeds (fails on the base: regia_ecs is not optional); default-feature api-snapshot unchanged; every existing regia_net test passes with default features |
 | N222 | net-core-no-ecs-b | 2 / v0.6 | 4-5 | net-core-no-ecs-a | hold/13 | the dependency assertion fails on the base and passes after; the headless example builds and runs a 2-client loopback session in a test without the feature; preflight runs the check |
 | N223 | net-rollback-log | 2 / v0.6 | 4-5 | none | hold/14 | a deterministic toy step (integer position + velocity) reconciles to exactly the reference trace after a one-tick server correction; a correction older than the ring returns rollback_too_old and changes nothing; replay calls the step exactly (newest - server_tick) times; the visual offset reaches zero after N ticks and is monotonic; a late input amended for a past tick is used in the corrected run |
-| N224 | net-lockstep-core | 2 / v0.6 | 5-6 | net-input-feedback | new | 4 seats on bad-wifi for 5 min: no stall over 2 ticks from a single lost frame datagram (base: no lockstep; DO27-style reliable frames stall a full resend); delay raise and lower switch on the same tick on every seat and no tick is stepped twice; lockstep-mix 40 seats: host upload <= 4 Mbit/s; host input delayed equally when Delayed |
-| N225 | net-lockstep-sessions | 2 / v0.6 | 4-5 | net-lockstep-core | new | DO27 scenarios: a silent seat never blocks the frame; a clean leave never stalls; a killed seat keeps the match ticking; leave and GG land on the same tick for every seat; a slow loader inside the grace is kept; 3 s and 8 s stalls keep the seat, 12 s past a 10 s timeout ejects it; a seat reconnects after 15 s and is in step within 5 s with the same seat id |
+| N224 | net-lockstep-core | 2 / v0.6 | 5-6 | net-input-feedback | new | 4 seats on bad-wifi for 5 min: no stall over 2 ticks from a single lost frame datagram (base: no lockstep; partner-style reliable frames stall a full resend); delay raise and lower switch on the same tick on every seat and no tick is stepped twice; lockstep-mix 40 seats: host upload <= 4 Mbit/s; host input delayed equally when Delayed |
+| N225 | net-lockstep-sessions | 2 / v0.6 | 4-5 | net-lockstep-core | new | Partner scenarios: a silent seat never blocks the frame; a clean leave never stalls; a killed seat keeps the match ticking; leave and GG land on the same tick for every seat; a slow loader inside the grace is kept; 3 s and 8 s stalls keep the seat, 12 s past a 10 s timeout ejects it; a seat reconnects after 15 s and is in step within 5 s with the same seat id |
 | N226 | net-desync-detect | 2 / v0.6 | 4-5 | net-lockstep-core | new | 4 seats agree on every subsystem hash for 600 ticks; an injected desync on one seat at tick T is detected by the next hash tick, the probe names the subsystem, the seat is resynced and the match continues; one seat that sends forged hashes is resynced then removed, the others never stop; lockstep-mix desync_zero |
 | N227 | net-desync-diagnose | 2 / v0.6 | 4-5 | net-desync-detect | new | an injected desync's bundle replays offline to the same tick and subsystem; a bundle from a different game version is refused with a readable error; 20,000 seeded mutations of the bundle decode without a panic and a counting allocator bounds every length field; the CLI and agent coverage tests are green |
 | N228 | net-nat-candidates | 2 / v0.6 | 5-6 | net-relay-host-flow | new | every NAT type pair of SimNat joins (base: no production punch path); relay fallback nominated within 1.5 s on symmetric/symmetric; relay-path profile 5 min 0 disconnects; checks paced (no more than the spec's rate) |
 | N229 | net-nat-hosting-flow | 2 / v0.6 | 4-5 | net-nat-candidates | new | against in-process PCP/NAT-PMP/UPnP responders, the race picks the first success and renews; the self-check reports unreachable when the mapping is removed; the capacity estimate on listen-uplink is within 20 % of the true per-client budget count |
 | N230 | net-external-replication | 2 / v0.6 | 5-6 | net-snapshot-delta-fixes AND net-relevance-scale | new | a 2,000-entity external sim with 16 clients on bad-wifi: every client converges, budget held per client, far entities at their tier rate; no regia_ecs in the test's dependency closure (with net-core-no-ecs landed) |
 | N231 | net-client-capture-replay | 2 / v0.6 | 4-5 | net-time-harness | new | a seeded bad-wifi soak run's client capture replays to the same correction count and output digest; a one-byte change to a captured datagram changes the digest; capture memory bounded by its ring |
-| N232 | net-do27-retire-helpers | 2 / v0.6 | 3-4 | none | new | two announcers with different magics on one port do not see each other; an address code round trips and expires at its TTL; a join with a ticket the hook refuses is denied with `ticket_refused` |
-| N301 | net-migration-lockstep | 2 / v0.6 (moved from 3 / v0.7, ADR-8012) | 5-6 | net-lockstep-sessions AND net-link-resume-reconnect (owner answered Q1 yes, 2026-11-16) | new | DO27's migration scenarios: host drops at several ticks with 3 and 8 peers; the winner dies too; peers at unequal ticks resume at the highest; catch-up larger than the stream cap; the agreed port taken; the old host rejoins as a player; under reorder and loss; two migrations in a row; a non-member cannot win or join the election |
+| N232 | net-partner-retire-helpers | 2 / v0.6 | 3-4 | none | new | two announcers with different magics on one port do not see each other; an address code round trips and expires at its TTL; a join with a ticket the hook refuses is denied with `ticket_refused` |
+| N301 | net-migration-lockstep | 2 / v0.6 (moved from 3 / v0.7, ADR-8012) | 5-6 | net-lockstep-sessions AND net-link-resume-reconnect (owner answered Q1 yes, 2026-11-16) | new | A partner game's migration scenarios: host drops at several ticks with 3 and 8 peers; the winner dies too; peers at unequal ticks resume at the highest; catch-up larger than the stream cap; the agreed port taken; the old host rejoins as a player; under reorder and loss; two migrations in a row; a non-member cannot win or join the election |
 | N302 | net-migration-journal | 3 / v0.7 | 5-6 | net-link-resume-reconnect AND net-migration-lockstep | new | a successor's shadow world equals the host's world digest at every full-state point on bad-wifi; journal lag <= 2 ticks p99 on good-wifi; journal bandwidth within its budget share |
 | N303 | net-migration-handoff | 3 / v0.7 | 5-6 | net-migration-journal | new | a 16-player listen match continues on the successor within 5 s with the same PeerIds and every entity present; the first successor dead too: the second takes over within 8 s; good-wifi and bad-wifi |
 | N304 | net-rollback-lockstep | 3 / v0.7 | 5-6 | net-rollback-log AND net-lockstep-sessions | new | 2 seats on transatlantic: local input applied with the configured delay (1-3 ticks), rollbacks <= 8 ticks, the confirmed state equals a lockstep reference run bit for bit; 4 seats on bad-wifi: no desync over 10 min |
@@ -2818,7 +2823,7 @@ truth for each change's details; this table and the briefs are generated from on
 | NL-07 | log-extras | 2 / v0.6 | 5 | none | new | per-peer log files, `hash_trace` checkpoint lines, a tick stamp per line, a compile-time dev-env gate, an unclean-session directory; `two_peers_hash_trace_lines_diff_to_the_first_split` and `dev_env_hook_absent_in_release_build` fail first |
 
 Critical path for "players do not get dropped": N101 -> N102 -> N103 (v0.5.x), then N201 -> N202 -> N203 (v0.6). Critical
-path for DO27's flag day: the v051 fixes, N104, N105, N112 -> N113, N109 (v0.5.x); N221 -> N222, N223, N224 -> N226 (v0.6).
+path for a partner game's flag day: the v051 fixes, N104, N105, N112 -> N113, N109 (v0.5.x); N221 -> N222, N223, N224 -> N226 (v0.6).
 Roughly 52 lanes, about 230 work hours (202-254); with the build machines' usual 6-10 parallel net-safe lanes (the crate's hot files serialize
 some of them: `server.rs` work items N102/N103/N105 and `connection.rs` work items N107/N201-N204 run in RELEASE AFTER order), phase 1
 is about 2-3 calendar days, phase 2 about 6-8, phase 3 about 3.
@@ -2854,7 +2859,7 @@ is about 2-3 calendar days, phase 2 about 6-8, phase 3 about 3.
 | Port mapping | RFC 6886, RFC 6887 | N229 |
 | Interarrival jitter | RFC 3550 § 6.4.1 | N110 |
 | Burst loss model | Gilbert (1960), Elliott (1963) | N305 |
-| DO27 designs (lockstep host rules, desync probe, re-host, journal, timeout rule A5, anti-patterns A1-A11, version probe, telemetry rows, quantization and tiers) | DO27's own designs, read per spec 25 § 2; code only from P3 files with a row naming crate, file and commit | each lane that adopts one |
+| A partner game designs (lockstep host rules, desync probe, re-host, journal, timeout rule A5, anti-patterns A1-A11, version probe, telemetry rows, quantization and tiers) | the owner's a partner game designs, read per spec 25 § 2; code only from P3 files with a row naming crate, file and commit | each lane that adopts one |
 
 ## 20. Project questions (recommendations; the planning report has the reasoning)
 
@@ -2866,7 +2871,7 @@ is about 2-3 calendar days, phase 2 about 6-8, phase 3 about 3.
 | Q4 | Worst network we keep playable? | 650 ms RTT, 5 % loss, 60 ms jitter; timeout 20 s; resume grace 60 s; never removed for ping or loss |
 | Q5 | Lag-compensation fairness? | Per-shooter window, 400 ms default cap, project-settable to 1,000 ms |
 | Q6 | Platforms for the net bars? | Linux gate on virtual time; per release a two-host real-process soak (Linux and the Windows rig), one Android session on the test phone over real Wi-Fi, the maintainers' two-account Steam session; macOS is a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`) and is not one of these bar hosts |
-| Q7 | Attest DO27's class-P2 files? | Not needed: re-derive; ask only if a lane wants a specific P2 file. *Amended by ADR-8012 A-1: a P2 file may be copied once the per-file review (work item D-02) clears it; no attestation needed* |
+| Q7 | Attest a partner game's class-P2 files? | Not needed: re-derive; ask only if a lane wants a specific P2 file. *Amended by ADR-8012 A-1: a P2 file may be copied once the per-file review (work item D-02) clears it; no attestation needed* |
 | Q8 | Lockstep host fairness? | Engine default equal delay for the player host (`host_input = Delayed`); each game chooses |
 | Q9 | Lobby hub hosting (money)? | **Owner 2026-11-16** (ADR-8012): the hub ships as a community-run server binary in `regia package --server`, plus Steam lobbies on Steam builds; no paid hosting before v1.0 |
 
@@ -2909,4 +2914,4 @@ come from the existing checks and sealed handshake.
 faster than a weak host (name breaks ties), and show the concrete LAN UDP endpoint to forward
 to. No CPU measurement means unknown, not failure. This is advice, not automatic migration.
 Existing relay port-forward checks and uplink estimates remain the reachability/capacity tests.
-See `book/agents/do27-net-cache.md` for publication and error-code contracts.
+See `book/agents/net-cache-policy.md` for publication and error-code contracts.

@@ -21,7 +21,7 @@ use regia_app::prelude::*;
 use regia_platform::ButtonState;
 use regia_platform::{
     GamepadAxis, GamepadAxisChanged, GamepadButton, GamepadButtonChanged, GamepadConnected,
-    GamepadDisconnected, RumbleRequest,
+    GamepadDisconnected, GamepadMotion, RumbleRequest,
 };
 
 use crate::device::LastUsedDevice;
@@ -71,6 +71,40 @@ pub struct Pad {
     pub buttons: BTreeMap<GamepadButton, PadButton>,
     /// Axis values by standard-layout axis.
     pub axes: BTreeMap<GamepadAxis, f32>,
+    /// The latest gyroscope reading; `None` until the pad sends one (a pad without a gyroscope
+    /// never does).
+    pub gyro: Option<PadGyro>,
+}
+
+/// A pad's angular velocity, as the last frame's [`GamepadMotion`] samples left it.
+///
+/// The rates follow [`GamepadMotion`]: rad/s in the pad frame (x right, y far edge, z out of the
+/// face); `yaw` is positive turning right, `pitch` positive when the far edge rises, `roll`
+/// positive when the right side dips. A reading holds until the next sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PadGyro {
+    /// Turn rate in rad/s, positive to the right.
+    pub yaw: f32,
+    /// Tilt rate in rad/s, positive when the far edge rises.
+    pub pitch: f32,
+    /// Roll rate in rad/s, positive when the right side dips.
+    pub roll: f32,
+    /// The unit direction away from the ground in the pad frame, when the source reports gravity.
+    pub up: Option<[f32; 3]>,
+}
+
+impl PadGyro {
+    /// The turn rate about the gravity-up axis in rad/s, positive to the right: the angular
+    /// velocity `(pitch, roll, -yaw)` projected on [`PadGyro::up`] and negated, so a pad held at
+    /// any tilt turns the view about the world's vertical. Falls back to the local `yaw` when no
+    /// gravity direction is known.
+    #[must_use]
+    pub fn world_yaw(&self) -> f32 {
+        match self.up {
+            Some([x, y, z]) => -(self.pitch * x + self.roll * y - self.yaw * z),
+            None => self.yaw,
+        }
+    }
 }
 
 impl Pad {
@@ -114,6 +148,10 @@ pub struct Gamepads {
     /// The player's haptics intensity (ADR-2646): every queued strength is multiplied by it.
     /// `None` is full strength.
     rumble_scale: Option<f32>,
+    /// The per-pad gyro sums of the frame being folded (device, summed rates with the latest
+    /// `up`, sample count), kept between frames so a pad streaming motion every frame allocates
+    /// nothing in steady state.
+    motion_scratch: Vec<(u64, PadGyro, f32)>,
 }
 
 impl Gamepads {
@@ -235,14 +273,15 @@ impl Gamepads {
 
 /// `PreUpdate` (set [`crate::InputSet::Devices`]): drains the platform's raw gamepad messages
 /// (including [`RumbleRequest`]s, which are queued for the backend) into the [`Gamepads`]
-/// resource and tracks [`LastUsedDevice`].
+/// resource and tracks [`LastUsedDevice`]. The axis and motion readers share one tuple
+/// parameter: both are continuous pad samples.
 #[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
 pub fn update_gamepads(
     mut gamepads: ResMut<Gamepads>,
     mut connected: MessageReader<GamepadConnected>,
     mut disconnected: MessageReader<GamepadDisconnected>,
     mut buttons: MessageReader<GamepadButtonChanged>,
-    mut axes: MessageReader<GamepadAxisChanged>,
+    (mut axes, mut motion): (MessageReader<GamepadAxisChanged>, MessageReader<GamepadMotion>),
     mut rumble: MessageReader<RumbleRequest>,
     mut last_used: ResMut<LastUsedDevice>,
 ) {
@@ -301,6 +340,7 @@ pub fn update_gamepads(
         let sample = if event.value.is_finite() { event.value } else { 0.0 };
         pad.axes.insert(event.axis, sample.clamp(-1.0, 1.0));
     }
+    apply_motion(&mut gamepads, motion.read(), &gone);
     let scale = gamepads.rumble_scale();
     for request in rumble.read() {
         gamepads
@@ -909,6 +949,70 @@ pub use gilrs_backend::PadReader;
 #[cfg(all(feature = "devices", not(target_os = "android")))]
 pub(crate) use gilrs_backend::{GilrsContext, install_context, poll_gilrs};
 
+/// The fastest rate a gyro sample keeps, in rad/s (about 5730 deg/s, past every consumer IMU's
+/// range); a larger or non-finite rate reads as 0, so one corrupt sample cannot spin the view.
+pub const MAX_GYRO_RATE: f32 = 100.0;
+
+/// Folds this frame's [`GamepadMotion`] samples into each pad's [`Pad::gyro`]: several samples for
+/// one pad are averaged (they cover equal slices of the frame, so the mean rate integrates to the
+/// same turn), a pad with no sample this frame keeps its last reading, and ids disconnected this
+/// frame are skipped. Motion does not mark the pad as the last-used device: a pad lying on a desk
+/// still reports sensor noise.
+fn apply_motion<'a>(gamepads: &mut Gamepads, samples: impl Iterator<Item = &'a GamepadMotion>, gone: &[u64]) {
+    let rate = |v: f32| {
+        if v.is_finite() && v.abs() <= MAX_GYRO_RATE {
+            v
+        } else {
+            0.0
+        }
+    };
+    // Per pad: the summed rates and the latest usable `up`, and the sample count. A linear
+    // search over the few pads that sent motion this frame, in a buffer reused across frames.
+    let mut sums = std::mem::take(&mut gamepads.motion_scratch);
+    sums.clear();
+    for sample in samples {
+        if gone.contains(&sample.device) {
+            continue;
+        }
+        let slot = match sums.iter().position(|(device, ..)| *device == sample.device) {
+            Some(slot) => slot,
+            None => {
+                sums.push((sample.device, PadGyro::default(), 0.0));
+                sums.len() - 1
+            }
+        };
+        let Some((_, sum, count)) = sums.get_mut(slot) else {
+            continue;
+        };
+        sum.yaw += rate(sample.yaw);
+        sum.pitch += rate(sample.pitch);
+        sum.roll += rate(sample.roll);
+        if let Some(up) = sample.up.and_then(unit_up) {
+            sum.up = Some(up);
+        }
+        *count += 1.0;
+    }
+    for &(device, sum, count) in &sums {
+        let pad = gamepads.pads.entry(device).or_default();
+        if pad.name.is_empty() {
+            pad.name = "gamepad".into();
+        }
+        pad.gyro = Some(PadGyro {
+            yaw: sum.yaw / count,
+            pitch: sum.pitch / count,
+            roll: sum.roll / count,
+            up: sum.up,
+        });
+    }
+    gamepads.motion_scratch = sums;
+}
+
+/// `up` scaled to unit length; `None` when it is not finite or too short to have a direction.
+fn unit_up([x, y, z]: [f32; 3]) -> Option<[f32; 3]> {
+    let length = (x * x + y * y + z * z).sqrt();
+    (length.is_finite() && length > 1e-6).then(|| [x / length, y / length, z / length])
+}
+
 /// The desktop backend system's type (fn pointer), for scheduling in the plugin.
 #[cfg(all(feature = "devices", not(target_os = "android")))]
 pub(crate) type GilrsPoll = fn(
@@ -1322,6 +1426,7 @@ mod tests {
             .add_message::<GamepadDisconnected>()
             .add_message::<GamepadButtonChanged>()
             .add_message::<GamepadAxisChanged>()
+            .add_message::<GamepadMotion>()
             .add_message::<RumbleRequest>()
             .init_resource::<crate::device::LastUsedDevice>()
             .init_resource::<Gamepads>()

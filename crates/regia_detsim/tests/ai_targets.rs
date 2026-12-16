@@ -226,7 +226,7 @@ enum Shape {
     /// Nearest first (one subtraction pair and a product).
     Cheap,
     /// Slot rows read like a game's valuation: health, kind weight, threat, distance falloff. No strings.
-    Do27,
+    Partner,
     /// Every candidate scores the same (tie rules decide).
     Flat,
 }
@@ -256,7 +256,7 @@ impl<'w> Host<'w> {
         let t = &self.world.units[c];
         match self.shape {
             Shape::Cheap => -d2,
-            Shape::Do27 => {
+            Shape::Partner => {
                 let weak = 1.0 - t.hp;
                 let kind = KIND_WEIGHT[usize::from(t.kind)];
                 (0.5 + weak) * kind * (1.0 + t.threat) / (1.0 + d2 * 0.0005)
@@ -334,7 +334,11 @@ fn exhaustive_rule_equals_a_brute_force_scan() {
             let known = world.known_lists(&mut spatial, teams);
             let units = world.units(teams);
             // Every 11th tick scores every enemy the same, so the tie rule decides every pick.
-            let shape = if tick % 11 == 5 { Shape::Flat } else { Shape::Do27 };
+            let shape = if tick % 11 == 5 {
+                Shape::Flat
+            } else {
+                Shape::Partner
+            };
             let mut host = Host::new(&world, shape);
             // Every 7th tick runs the other tie rule: the selector must follow the caller's rule either way.
             host.ties_last = tick % 7 == 3;
@@ -423,7 +427,7 @@ fn ringed_rule_scores_at_most_n_k_over_r_per_tick() {
     let mut total_scores = 0u64;
     let mut total_forced = 0u64;
     let mut total_kept = 0u64;
-    run_ringed(2, 0xC56, Shape::Do27, |_, units, _, report| {
+    run_ringed(2, 0xC56, Shape::Partner, |_, units, _, report| {
         let due = units
             .iter()
             .filter(|u| u64::from(u.entity_id) % r == report_tick(report) % r)
@@ -471,7 +475,7 @@ fn ringed_rule_prefers_an_in_range_target() {
         run_ringed(
             teams,
             0xD78 + u64::from(teams),
-            Shape::Do27,
+            Shape::Partner,
             |world, units, picks, _| {
                 for (u, &(target, kind)) in units.iter().zip(picks) {
                     if !matches!(kind, PickKind::Scheduled | PickKind::Forced) {
@@ -945,11 +949,11 @@ fn fnv(words: impl IntoIterator<Item = u64>) -> u64 {
     h
 }
 
-/// Every pick of the seeded `Ringed` run (4 teams, DO27-shaped closure): tick, unit slot, target or `u64::MAX`,
+/// Every pick of the seeded `Ringed` run (4 teams, partner-shaped closure): tick, unit slot, target or `u64::MAX`,
 /// pick kind.
 fn ringed_run_hash(teams: u8, seed: u64) -> u64 {
     let mut words = Vec::new();
-    run_ringed(teams, seed, Shape::Do27, |world, units, picks, report| {
+    run_ringed(teams, seed, Shape::Partner, |world, units, picks, report| {
         for (u, &(target, kind)) in units.iter().zip(picks) {
             words.push(world.tick);
             words.push(u.slot as u64);

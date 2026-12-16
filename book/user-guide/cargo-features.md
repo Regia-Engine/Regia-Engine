@@ -12,8 +12,10 @@ opts back in. The optional ones a game may add:
 
 | Feature | When |
 |---|---|
-| `steam` | The game ships on Steam (`regia::steam`) |
-| `crash` | The game uploads crash reports (`regia::crash`; add `regia_crash/tls` for `https://` endpoints) |
+| `steamworks` | The game ships on Steam (`regia::steam` with the Steamworks client; the build needs `STEAM_SDK_LOCATION`, and Android builds it as a no-op) |
+| `steam` | The Steam API without the Steamworks client (`regia::steam`, every call reports Steam unavailable): engine tests and CI boxes without the SDK; `regia package --steam` refuses it unless `--allow-steam-stub` |
+| `crash` | The game uploads crash reports (`regia::crash`, with the `https://` transport) |
+| `update` | The game updates itself: `regia::update` verifies a signed update manifest ([format](../../docs/formats/update-manifest-v1.md)), decides whether to install, and unpacks the archive safely; `regia::update::Checker` fetches the manifest and archives over HTTPS from locations the game supplies (no defaults), with `regia_update/github` for a GitHub-style release list. Release tools add `regia_update/signing` to sign manifests |
 | `net` | The game uses client-server replication (`regia::net`) |
 | `voice-net` | The game carries voice chat over `regia::net` (`regia::net::voice`, implies `net`) |
 | `voice-opus` | Voice chat speaks Opus (`regia::media::voice_opus`, implies `media`) |
@@ -22,6 +24,7 @@ opts back in. The optional ones a game may add:
 | `dev-assets` | Dev runs only (`regia run --dev`): never in a shipped build |
 | `static-dxc` | Windows builds that use the DX12 fallback with the statically linked DXC |
 | `accesskit` | The game's UI talks to the player's screen reader (AT-SPI, UI Automation, NSAccessibility; [Accessibility](accessibility.md)) |
+| `upstream-wgpu-hal` | The game builds without the root `[patch.crates-io]` table and accepts the crates.io wgpu-hal and naga, losing the engine's fixes in them ([Root patch table](project-structure.md#root-patch-table)) |
 
 `regia_dylib` has the same features and forwards each to `regia`: the editor's hot-reload build links the engine
 through it ([hot reload](hot-reload.md)).

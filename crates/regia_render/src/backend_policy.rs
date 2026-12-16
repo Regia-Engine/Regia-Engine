@@ -12,6 +12,8 @@
 //! Each function takes the backend (or the backend set) and nothing else; none reads the
 //! environment, the OS or a device.
 
+use regia_app::prelude::*;
+
 /// The backends Regia Engine opens on `os` (spelled as [`std::env::consts::OS`]): Vulkan and DX12 on
 /// Windows (Vulkan is preferred, [`default_pick_rank`]), Metal on macOS and iOS, Vulkan everywhere else
 /// (Linux, Android). The explicit `"web"` target opens browser WebGPU plus WebGL2 (ADR-11302).
@@ -122,6 +124,13 @@ impl Dx12ShaderCompiler {
     }
 }
 
+/// Whether `wgpu-hal` links `mach-dxcompiler-rs` for `static-dxc` on this target
+/// (`vendor/wgpu-hal/build.rs`: Windows MSVC on non-aarch64 only).
+#[must_use]
+pub(crate) fn static_dxc_linked(feature_enabled: bool, os: &str, arch: &str, env: &str) -> bool {
+    feature_enabled && os == "windows" && arch != "aarch64" && env == "msvc"
+}
+
 /// Which compiler wgpu's default `Dx12Compiler::Auto` takes on `backend`: `None` off DX12; DXC
 /// when the build links it (`static_dxc`) or the process loaded `dxcompiler.dll`
 /// (`dynamic_dxc_loaded`: `Auto` loads it from the executable's folder or `PATH` when it creates
@@ -155,6 +164,247 @@ pub fn hdr_output_on_backend(backend: wgpu::Backend) -> bool {
         backend,
         wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal
     )
+}
+
+/// Measured cold first-load estimate (seconds) for Direct3D 12 with DXC when no warm DXIL disk
+/// cache exists (ADR-14544: desktop RTX 3080 Ti measured 17.7-26.1 s with an empty cache and
+/// 17.8-44.3 s with the cache off; warm launches took 5.3-10.2 s).
+pub const DX12_COLD_CACHE_DXC_ESTIMATE_SECS: u32 = 30;
+
+/// Measured cold first-load estimate (seconds) for Direct3D 12 with the FXC fallback when no warm
+/// shader disk cache exists (ADR-14544: desktop RTX 3080 Ti measured 93.5-125.5 s with an empty
+/// cache and 93.9-150.1 s with the cache off; warm launches took 5.6-10.5 s).
+pub const DX12_COLD_CACHE_FXC_ESTIMATE_SECS: u32 = 125;
+
+/// Categories of startup renderer notices surfaced by [`RenderNotices`] and
+/// `render.get_capabilities` (ADR-14544).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RenderNoticeKind {
+    /// Direct3D 12 is compiling shaders with the Shader Model 5.1 FXC fallback
+    /// (`d3dcompiler_47.dll`) because neither `static-dxc` nor a bundled `dxcompiler.dll` +
+    /// `dxil.dll` pair is active.
+    Dx12Fxc,
+    /// Direct3D 12 started without a warm DXIL disk cache (either upstream `wgpu-hal` lacks the
+    /// cache or the cache directory was empty at startup).
+    Dx12ColdShaderCache,
+    /// Native build is using upstream `wgpu-hal` instead of the engine's vendored copy.
+    UpstreamWgpuHal,
+}
+
+impl RenderNoticeKind {
+    /// Stable snake-case code used in `render.get_capabilities` and logs.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Dx12Fxc => "dx12_fxc",
+            Self::Dx12ColdShaderCache => "dx12_cold_shader_cache",
+            Self::UpstreamWgpuHal => "upstream_wgpu_hal",
+        }
+    }
+}
+
+/// One startup notice produced by the renderer for a game's loading screen or diagnostics
+/// (ADR-14544).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RenderNotice {
+    /// Notice category.
+    pub kind: RenderNoticeKind,
+    /// Stable snake-case code (matches [`RenderNoticeKind::code`]).
+    pub code: &'static str,
+    /// Human-readable message suitable for a loading screen or log.
+    pub message: String,
+    /// Estimated cold first-load duration in seconds when applicable (measured on desktop DX12,
+    /// ADR-14544).
+    pub estimated_first_load_secs: Option<u32>,
+}
+
+impl RenderNotice {
+    /// Builds a notice with `kind`, `message`, and optional `estimated_first_load_secs`.
+    #[must_use]
+    pub fn new(
+        kind: RenderNoticeKind,
+        message: impl Into<String>,
+        estimated_first_load_secs: Option<u32>,
+    ) -> Self {
+        Self {
+            kind,
+            code: kind.code(),
+            message: message.into(),
+            estimated_first_load_secs,
+        }
+    }
+}
+
+/// Selects the active startup renderer notices for a device configuration (ADR-14544).
+///
+/// Pure function of `(backend, compiler, hal_vendored, dxil_cache_warm)`:
+/// - `dx12_fxc`: Direct3D 12 running with [`Dx12ShaderCompiler::Fxc`].
+/// - `dx12_cold_shader_cache`: Direct3D 12 when the vendored DXIL disk cache is absent
+///   (`!hal_vendored`) or started empty (`!dxil_cache_warm`).
+/// - `upstream_wgpu_hal`: any native backend (`Vulkan`, `Dx12`, `Metal`) built without the
+///   engine's vendored `wgpu-hal`.
+#[must_use]
+pub fn select_render_notices(
+    backend: wgpu::Backend,
+    compiler: Option<Dx12ShaderCompiler>,
+    hal_vendored: bool,
+    dxil_cache_warm: bool,
+) -> Vec<RenderNotice> {
+    let mut notices = Vec::new();
+    if backend == wgpu::Backend::Dx12 {
+        if compiler == Some(Dx12ShaderCompiler::Fxc) {
+            notices.push(RenderNotice::new(
+                RenderNoticeKind::Dx12Fxc,
+                "Direct3D 12 is using the Shader Model 5.1 FXC fallback (no dxcompiler.dll + \
+                 dxil.dll pair or static-dxc); cold shader compilation is significantly slower \
+                 than DXC.",
+                None,
+            ));
+        }
+        if !hal_vendored || !dxil_cache_warm {
+            let (estimate, message) = if compiler == Some(Dx12ShaderCompiler::Fxc) {
+                (
+                    DX12_COLD_CACHE_FXC_ESTIMATE_SECS,
+                    if hal_vendored {
+                        "First launch on Direct3D 12 with the FXC fallback is compiling shaders \
+                         (about 90-150 s on a desktop GPU; later launches reuse the disk cache in \
+                         about 5-10 s)."
+                    } else {
+                        "Direct3D 12 is compiling shaders with FXC and has no vendored shader \
+                         disk cache (about 90-150 s per launch on a desktop GPU)."
+                    },
+                )
+            } else {
+                (
+                    DX12_COLD_CACHE_DXC_ESTIMATE_SECS,
+                    if hal_vendored {
+                        "First launch on Direct3D 12 is compiling shaders to the disk cache \
+                         (about 20-45 s on a desktop GPU; later launches reuse the cache in about \
+                         5-10 s)."
+                    } else {
+                        "Direct3D 12 has no vendored shader disk cache (about 20-45 s per launch \
+                         on a desktop GPU)."
+                    },
+                )
+            };
+            notices.push(RenderNotice::new(
+                RenderNoticeKind::Dx12ColdShaderCache,
+                message,
+                Some(estimate),
+            ));
+        }
+    }
+    if !hal_vendored
+        && matches!(
+            backend,
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal
+        )
+    {
+        notices.push(RenderNotice::new(
+            RenderNoticeKind::UpstreamWgpuHal,
+            "Running on upstream wgpu-hal instead of the engine's vendored copy: the Direct3D 12 \
+             shader disk cache and vendored backend fixes are unavailable (copy the engine's \
+             [patch.crates-io] entries into the root Cargo.toml).",
+            None,
+        ));
+    }
+    notices
+}
+
+/// One-shot renderer startup notices that a game or loading screen can display (ADR-14544).
+///
+/// [`crate::RenderPlugin`] initializes this resource and fills it from the created
+/// [`crate::RenderDevice`]. Active notices stay readable via [`Self::active`] (reported by
+/// `render.get_capabilities`); one-shot display helpers ([`Self::unshown`], [`Self::take_unshown`],
+/// [`Self::mark_shown`]) ensure a loading screen presents each notice once per session.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderNotices {
+    entries: Vec<RenderNotice>,
+    shown: Vec<RenderNoticeKind>,
+}
+
+impl RenderNotices {
+    /// Creates a notice resource with `entries` active and none shown yet.
+    #[must_use]
+    pub fn new(entries: Vec<RenderNotice>) -> Self {
+        Self {
+            entries,
+            shown: Vec::new(),
+        }
+    }
+
+    /// Creates a notice resource from [`select_render_notices`].
+    #[must_use]
+    pub fn from_selection(
+        backend: wgpu::Backend,
+        compiler: Option<Dx12ShaderCompiler>,
+        hal_vendored: bool,
+        dxil_cache_warm: bool,
+    ) -> Self {
+        Self::new(select_render_notices(
+            backend,
+            compiler,
+            hal_vendored,
+            dxil_cache_warm,
+        ))
+    }
+
+    /// Replaces the active notices (for example after device creation or recovery), preserving
+    /// which kinds were already shown in this session.
+    pub fn set_active(&mut self, entries: Vec<RenderNotice>) {
+        self.entries = entries;
+    }
+
+    /// All active notices for the current render device, whether or not already shown.
+    #[must_use]
+    pub fn active(&self) -> &[RenderNotice] {
+        &self.entries
+    }
+
+    /// Returns `true` when there are no active notices.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Active notices that have not yet been marked shown.
+    pub fn unshown(&self) -> impl Iterator<Item = &RenderNotice> {
+        self.entries
+            .iter()
+            .filter(|entry| !self.shown.contains(&entry.kind))
+    }
+
+    /// Marks `kind` as shown so [`Self::unshown`] and [`Self::take_unshown`] omit it afterwards.
+    pub fn mark_shown(&mut self, kind: RenderNoticeKind) {
+        if !self.shown.contains(&kind) {
+            self.shown.push(kind);
+        }
+    }
+
+    /// Returns every active notice not yet shown and marks them shown (one-shot consumption).
+    pub fn take_unshown(&mut self) -> Vec<RenderNotice> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if !self.shown.contains(&entry.kind) {
+                self.shown.push(entry.kind);
+                out.push(entry.clone());
+            }
+        }
+        out
+    }
+
+    /// Combined display text of all currently unshown notices, or `None` when none remain.
+    #[must_use]
+    pub fn unshown_display_text(&self) -> Option<String> {
+        let lines: Vec<&str> = self.unshown().map(|n| n.message.as_str()).collect();
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +559,25 @@ mod tests {
         assert_eq!(Dx12ShaderCompiler::Fxc.as_str(), "fxc");
     }
 
+    /// `wgpu-hal` only links `mach-dxcompiler-rs` on Windows MSVC (non-aarch64); a `windows-gnu`
+    /// build with `static-dxc` enabled and no `dxcompiler.dll` runs FXC.
+    #[test]
+    fn static_dxc_requires_windows_msvc_non_aarch64() {
+        assert!(static_dxc_linked(true, "windows", "x86_64", "msvc"));
+        assert!(!static_dxc_linked(false, "windows", "x86_64", "msvc"));
+        assert!(!static_dxc_linked(true, "windows", "x86_64", "gnu"));
+        assert!(!static_dxc_linked(true, "windows", "aarch64", "msvc"));
+        assert!(!static_dxc_linked(true, "linux", "x86_64", "gnu"));
+        assert_eq!(
+            dx12_compiler(Dx12, static_dxc_linked(true, "windows", "x86_64", "gnu"), false),
+            Some(Dx12ShaderCompiler::Fxc)
+        );
+        assert_eq!(
+            dx12_compiler(Dx12, static_dxc_linked(true, "windows", "x86_64", "gnu"), true),
+            Some(Dx12ShaderCompiler::Dxc)
+        );
+    }
+
     #[test]
     fn hdr_output_is_dx12_vulkan_and_metal_only() {
         for backend in [Dx12, Vulkan, Metal] {
@@ -317,5 +586,110 @@ mod tests {
         for backend in [Gl, wgpu::Backend::BrowserWebGpu, wgpu::Backend::Noop] {
             assert!(!hdr_output_on_backend(backend), "{backend:?}");
         }
+    }
+
+    /// ADR-14544: pure notice selection table over `(backend, compiler, hal_vendored, dxil_cache_warm)`.
+    #[test]
+    fn render_notices_follow_the_backend_compiler_hal_and_cache_table() {
+        let codes = |backend, compiler, vendored, warm| -> Vec<&'static str> {
+            select_render_notices(backend, compiler, vendored, warm)
+                .into_iter()
+                .map(|n| n.code)
+                .collect()
+        };
+
+        // DX12 + DXC + vendored HAL + empty cache -> dx12_cold_shader_cache with DXC estimate.
+        let cold_dxc = select_render_notices(Dx12, Some(Dx12ShaderCompiler::Dxc), true, false);
+        assert_eq!(cold_dxc.len(), 1);
+        assert_eq!(cold_dxc[0].kind, RenderNoticeKind::Dx12ColdShaderCache);
+        assert_eq!(cold_dxc[0].code, "dx12_cold_shader_cache");
+        assert_eq!(
+            cold_dxc[0].estimated_first_load_secs,
+            Some(DX12_COLD_CACHE_DXC_ESTIMATE_SECS)
+        );
+        assert!(!cold_dxc[0].message.is_empty());
+
+        // DX12 + DXC + vendored HAL + warm cache -> no notices.
+        assert!(codes(Dx12, Some(Dx12ShaderCompiler::Dxc), true, true).is_empty());
+
+        // DX12 + FXC + vendored HAL + warm cache -> dx12_fxc only.
+        assert_eq!(
+            codes(Dx12, Some(Dx12ShaderCompiler::Fxc), true, true),
+            vec!["dx12_fxc"]
+        );
+
+        // DX12 + FXC + vendored HAL + empty cache -> dx12_fxc + dx12_cold_shader_cache (FXC estimate).
+        let cold_fxc = select_render_notices(Dx12, Some(Dx12ShaderCompiler::Fxc), true, false);
+        assert_eq!(
+            cold_fxc.iter().map(|n| n.code).collect::<Vec<_>>(),
+            vec!["dx12_fxc", "dx12_cold_shader_cache"]
+        );
+        assert_eq!(cold_fxc[0].estimated_first_load_secs, None);
+        assert_eq!(
+            cold_fxc[1].estimated_first_load_secs,
+            Some(DX12_COLD_CACHE_FXC_ESTIMATE_SECS)
+        );
+
+        // DX12 + DXC + upstream HAL -> dx12_cold_shader_cache (missing cache) + upstream_wgpu_hal,
+        // regardless of dxil_cache_warm.
+        assert_eq!(
+            codes(Dx12, Some(Dx12ShaderCompiler::Dxc), false, false),
+            vec!["dx12_cold_shader_cache", "upstream_wgpu_hal"]
+        );
+        assert_eq!(
+            codes(Dx12, Some(Dx12ShaderCompiler::Dxc), false, true),
+            vec!["dx12_cold_shader_cache", "upstream_wgpu_hal"]
+        );
+
+        // DX12 + FXC + upstream HAL -> all three notices.
+        assert_eq!(
+            codes(Dx12, Some(Dx12ShaderCompiler::Fxc), false, false),
+            vec!["dx12_fxc", "dx12_cold_shader_cache", "upstream_wgpu_hal"]
+        );
+
+        // Vulkan and Metal: only upstream_wgpu_hal when !hal_vendored; never DX12 notices.
+        for backend in [Vulkan, Metal] {
+            assert!(codes(backend, None, true, false).is_empty(), "{backend:?}");
+            assert!(codes(backend, None, true, true).is_empty(), "{backend:?}");
+            assert_eq!(
+                codes(backend, None, false, false),
+                vec!["upstream_wgpu_hal"],
+                "{backend:?}"
+            );
+        }
+
+        // Web backends do not use native wgpu-hal.
+        assert!(codes(wgpu::Backend::BrowserWebGpu, None, false, false).is_empty());
+        assert!(codes(Gl, None, false, false).is_empty());
+    }
+
+    #[test]
+    fn render_notices_resource_is_one_shot_and_preserves_active_list() {
+        let mut notices = RenderNotices::from_selection(Dx12, Some(Dx12ShaderCompiler::Fxc), true, false);
+        assert_eq!(notices.active().len(), 2);
+        assert!(!notices.is_empty());
+        assert!(notices.unshown_display_text().is_some());
+
+        let first_take = notices.take_unshown();
+        assert_eq!(first_take.len(), 2);
+        assert_eq!(first_take[0].code, "dx12_fxc");
+        assert_eq!(first_take[1].code, "dx12_cold_shader_cache");
+
+        // Second take is empty (one-shot), while active() still reports them for inspection.
+        assert!(notices.take_unshown().is_empty());
+        assert_eq!(notices.unshown_display_text(), None);
+        assert_eq!(notices.active().len(), 2);
+
+        // Updating active notices after recovery keeps previously shown kinds suppressed, while
+        // surfacing any newly introduced notice kind.
+        notices.set_active(select_render_notices(
+            Dx12,
+            Some(Dx12ShaderCompiler::Fxc),
+            false,
+            false,
+        ));
+        let new_only = notices.take_unshown();
+        assert_eq!(new_only.len(), 1);
+        assert_eq!(new_only[0].kind, RenderNoticeKind::UpstreamWgpuHal);
     }
 }

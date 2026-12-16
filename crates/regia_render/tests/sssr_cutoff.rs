@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The stochastic SSR roughness cutoff knob (DO27 ask 7): the default is unchanged, the
+//! The stochastic SSR roughness cutoff knob (partner ask 7): the default is unchanged, the
 //! setter clamps and is what the renderer reads, and the environment override beats it. Its own
 //! test binary: the knob is process-wide, so it must not race the renderer's golden tests.
 

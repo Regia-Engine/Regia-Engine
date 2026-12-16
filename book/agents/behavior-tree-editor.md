@@ -133,8 +133,13 @@ method, `BehaviorTreeStatus` (see [AI](ai.md)) still holds the last status of ev
 |---|---|
 | `editor.bt_open { path?, create? }` | Opens a `.bt.ron`, or starts a new tree. Answers `{ path, nodes, valid, revision, discarded_unsaved }`. |
 | `editor.bt_state { palette?, ron? }` | The open tree: nodes with their `parent`, `issues`, `selected`, `agents`, the `live` view while playing, the palette, the canonical text. |
+| `editor.bt_canvas {}` | Reads the tree's canvas cards, traversal badges, stacked rows and key catalog. |
+| `editor.bt_key_catalog { keys }` | Replaces the active tab's declared blackboard keys. |
+| `editor.bt_set_key { node, field, key }` | Assigns a declared key to a node in one undoable edit. |
 | `editor.bt_edit { ops?, select?, label? }` | One undoable edit (the whole `ops` list is one undo step); `select` picks a node (-1 clears). A new node becomes the selection. |
 | `editor.bt_save { path? }` | Saves the canonical text, atomically. |
+| `editor.bt_history { node? }` | The watched agent's recent ticks, cursor and breakpoints; `node` adds `node_changes`, the ticks on which that node's status changed. |
+| `editor.bt_history_control { step? \| tick? \| live? \| change? \| break?, node?, on? }` | Moves the cursor through the recorded ticks or sets a breakpoint. |
 
 Paths follow the other editor panels: project-relative or absolute under the project, the temp directory or the
 working directory (`path_outside_project` otherwise), and the name must end in `.bt.ron` (`bad_path`). Reasons:
@@ -144,6 +149,33 @@ agents that have a tree, watches one (`live.entity`) and colors the outline: run
 successes and failures in theirs. If the running tree differs from the open document the statuses are not drawn
 on the outline (`live.matches_document` is false).
 
+### History: `editor.bt_history`, `editor.bt_history_control`
+
+While play runs, the panel records the watched agent's node statuses each tick. A node enters when it starts running
+and exits when it stops (with success or failure). The panel's history bar has step back and forward, a tick slider,
+previous and next change of the selected node, Live, and break on enter or exit for the selected node; a breakpoint
+pauses play on the tick that shows the edge, and the outline draws the statuses of the tick on screen.
+
+Both answer `{ frames, capacity, recorded, oldest_tick, newest_tick, cursor, live, shown_tick, changes, breakpoints,
+last_hit, shown }`: how many ticks are kept (at most `capacity`, 256) and how many were recorded since the watch began,
+the cursor (`live` follows the newest tick; otherwise `cursor` and `shown_tick` name the pinned one), the newest 64
+`changes { tick, node }`, the `breakpoints { node, edge }`, the breakpoint that last paused play (`last_hit { tick, node,
+edge }`) and `shown`, the tick on screen. The control answers `moved_to` too. Watching another agent, or a change in
+the tree's layout, clears the history. The cursor and breakpoints are view state, off the undo stack.
+
+The control takes one of `step` (move that many recorded ticks; negative is older), `tick` (show the newest recorded
+tick at or before it), `live: true`, `change: "previous" | "next"` with `node` (jump to the tick the node last or next
+changed) or `break: "enter" | "exit"` with `node` and `on` (default true; false clears). A breakpoint that fires
+also pins the cursor to its tick. Reasons: `bad_params` (no control, or two), `bad_node`, `bad_edge`.
+
+```text
+editor.bt_history {}
+editor.bt_history_control {"break": "exit", "node": 2}
+editor.bt_history_control {"step": -1}
+editor.bt_history_control {"change": "previous", "node": 2}
+editor.bt_history_control {"live": true}
+```
+
 ## Panel
 
 The toolbar has New, Open, Save, Save as, Undo and Redo. The palette adds a node under the selected node (or as
@@ -151,6 +183,22 @@ the root of an empty tree, or unconnected); each registered leaf task has its ow
 name, the blackboard key, the seconds, the repeat count, the parallel policy and the task, moves the node up or
 down among its siblings, disconnects, re-roots, removes it (with or without its children) and connects it under
 another node. Issues are listed at the bottom; clicking one selects its node.
+
+The node view draws the tree as a canvas of cards laid out as a tree, root at the top. Each row starts with
+a badge holding its execution order (the `order` of `editor.bt_canvas`); unconnected cards show a dash and
+muted text. Conditions and modifiers sit stacked above the node they guard, inside the same card, so their
+badge numbers run down the card in the order they are checked. A row also shows the live status bar while
+playing and an issue count. Each row is one keyboard stop: Tab reaches it, Down or Right moves to the next
+execution step, Up or Left to the previous one, Home and End to the first and last, and Enter (or a click)
+selects the node; Shift+click adds it to the box selection. A screen reader hears names such as
+`Step 3: cooldown_2, stacked on leaf_3, 1 issue` or `Unconnected: sequence_4`.
+
+The **Blackboard keys** section declares the tab's key names, separated by commas or new lines (the same
+list as `editor.bt_key_catalog`; it is view state and not on the undo stack). Every key field in the
+inspector (a condition's or comparison's key, a comparison's other key, a modifier's observed key) is a
+drop-down of the declared names. A pick is one undo step through `editor.bt_set_key`, so an undeclared name
+is refused. A key the tree already holds that is not declared stays shown, marked undeclared, so it can be
+repaired by picking a declared one; optional fields offer `(none)` to clear the key.
 
 <!-- depth-2:method-reference -->
 
@@ -532,3 +580,64 @@ The leaf succeeds within the radius and fails with one of those codes. A game re
 `MoveTo::new(target, radius).with_provider(name).register(registry, "game::Path")`; their keys use the leaf's progress
 key (`move_to` by default). Which provider to pick: [Choosing a navigation stack](../user-guide/choosing-navigation.md).
 To watch one, call `ai.bt_live` on the agent and read `move_to`.
+
+## Canvas and blackboard keys
+
+### `editor.bt_canvas`
+
+Read the open tree's canvas data. The method takes no parameters and uses the Read permission.
+
+```json
+{ "method": "editor.bt_canvas", "params": {} }
+```
+
+The result has `revision`, `root`, `keys`, and `cards`. The root is the ID of the card that contains
+the original root, or null for a missing root. Each card has `node`, `order`, `parent`, `row`,
+`column` and `modifiers`. The node and parent are original arena indices, with null for a card
+without a parent. A row is the card's depth, and one leaf slot spans two column units. Each entry
+in the modifier stack has its own `node` and `order`. Use these node indices to select or edit
+stacked rows through `editor.bt_edit`, or to read their status through `editor.bt_state`.
+
+Order starts at one and visits each child in the authored order, depth first. It describes traversal
+priority. A tick can skip, repeat, or run branches in parallel. Disconnected cards and their stacked
+rows have null order. The visual stack includes unary modifiers, and childless conditions or
+comparisons before the next branch in a sequence. The same nodes still run and save independently.
+
+### `editor.bt_key_catalog`
+
+Replace the tab's declared `keys` with an array of at most 4,096 nonblank strings.
+Names are exact and case-sensitive. The result returns `{ keys, applied: false }` with sorted,
+deduplicated keys. The `applied` flag records that no document edit took place.
+Use an empty array to clear the picker. Opening or creating a tree starts it with an empty list.
+The catalog is view state outside the undo history and the saved tree.
+
+```json
+{ "method": "editor.bt_key_catalog", "params": { "keys": ["alert", "limit"] } }
+```
+
+### `editor.bt_set_key`
+
+Assign a declared `key` to the original `node` index. Use `field: "key"` for a condition,
+comparison or modifier observer. Use `field: "rhs_key"` for a comparison's right-hand key.
+Set `key: ""` to clear a right-hand or modifier observer key. Choosing a right-hand key
+clears the comparison's literal in the same edit. The result is `{ revision, applied }`. A change is
+one global undo step. Repeating the same assignment returns `applied: false` and leaves the revision
+and undo history alone.
+
+```json
+{ "method": "editor.bt_set_key", "params": { "node": 1, "field": "key", "key": "alert" } }
+```
+
+Catalog replacement and key assignment use the EditScene permission. The three methods report
+`F0002` with `data.reason` for these failures.
+
+| Reason | Meaning |
+|---|---|
+| `no_tree_open` | Open or create a behavior tree before making the call. |
+| `bad_blackboard_keys` | The catalog contains a blank or non-string entry or exceeds 4,096 entries. |
+| `bad_node` | The node index is outside the arena. |
+| `bad_blackboard_field` | The field is unknown or unsupported by the node or comparison operator. |
+| `unknown_blackboard_key` | The name is absent from the catalog, or an empty name was supplied for a required key. |
+| `missing_param` | Supply a string for `key`. |
+
+Existing references and the raw `editor.bt_edit` operations still support game-defined keys.

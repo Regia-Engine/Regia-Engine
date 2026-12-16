@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Inherited cells (stage 2): an entity without [`VisCell`] takes its nearest ancestor's, as
-//! `MapLayer` does (`docs/specs/25-sim-bridge-and-do27.md` § 7.3). DO27's bake tags a building
+//! `MapLayer` does (`docs/specs/25-sim-bridge.md` § 7.3). A partner game's bake tags a building
 //! root and spawns the parts as its children; without inheritance every part drew everywhere.
 //!
 //! The resolution is cached, not walked per draw: [`InheritedCells`] maps every untagged

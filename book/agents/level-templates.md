@@ -7,7 +7,7 @@ File ▸ **New level…** opens a dialog that starts a level from a template. Th
 |---|---|
 | `empty` | Nothing. |
 | `basic_lit` | A sun (directional light), the default sky (the level's atmosphere setting), a 40 m floor and a player start. |
-| `interior` | An enclosed 8 m room (floor, ceiling, four walls, all with colliders), two point lights and a player start. |
+| `interior` | An enclosed 8 m room (floor, ceiling, four walls, all with colliders), two point lights (each with `LightLayers` at every layer) and a player start. |
 | `open_world` | A sun and a player start, on the project's terrain when it has a `*.terrain.layers.ron` under `assets/` (the level names it), else on a 400 m floor. |
 | `project:<path>` | A copy of `templates/levels/<path>.level.ron` in the project (sub-folders up to four deep; `project:arena/small`). The levels it places (placed-level instances naming a level asset by id) load from the project's `assets/`, as when a level file opens, so the instances fill (KI-ED-039). |
 

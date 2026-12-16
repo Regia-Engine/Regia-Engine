@@ -3,7 +3,7 @@
 //! cameras, save games.
 //!
 //! Specification: `docs/specs/14-scene-and-framework.md` and
-//! `docs/specs/25-sim-bridge-and-do27.md` § 3.
+//! `docs/specs/25-sim-bridge.md` § 3.
 //!
 //! # How the pieces fit
 //!
@@ -14,8 +14,8 @@
 //! by [`GameRules`](rules::GameRules) (spawning, win/lose), with any rule state kept in reflected
 //! resources so it survives a reload. [`PlayerController`](player::PlayerController) drives a
 //! [`Character`](character::Character) from a player's input and hands the
-//! [`CameraRig`](camera::CameraRig) its view target. [`timers`] and [`tween`] schedule and animate
-//! gameplay, and [`coroutine`]s sequence it over many frames; [`settings`] persists live-applied
+//! `CameraRig` its view target. [`timers`] and [`tween`] schedule and animate
+//! gameplay, and [`coroutine`]s sequence it over many frames; `settings` persists live-applied
 //! configuration; [`save_game`] snapshots
 //! [`Saveable`](save_game::Saveable) entities and [`SaveableResource`](save_game::SaveableResource)s
 //! to disk; [`sim_bridge`] mirrors an authoritative external simulation. The one rule tying them
@@ -28,8 +28,8 @@
 //!   Playing ⇄ Paused) on `regia_ecs::state`.
 //! - [`script`]: [`Script`](script::Script) behaviours, take-run-reinsert execution, messages and
 //!   events (§ B2).
-//! - [`camera`]: [`CameraRig`](camera::CameraRig) modes (chase lag/lean, overhead, first-person,
-//!   free) and the [`CameraDirector`](camera::CameraDirector) (§ B5).
+//! - `camera`: `CameraRig` modes (chase lag/lean, overhead, first-person,
+//!   free) and the `CameraDirector` (§ B5).
 //! - [`shots`]: camera paths and shot sequences (`.shots.ron`): keyed moves, cuts, fades, field of
 //!   view and depth of field, sampled deterministically from a time.
 //! - [`sequencer`]: the cinematics sequencer data model (`.seq.ron`): one master clock of named
@@ -37,9 +37,9 @@
 //!   deterministically from a time (ADR-1507).
 //! - [`timers`] and [`tween`]: gameplay utilities (§ B6).
 //! - [`coroutine`]: `async` gameplay sequences polled once per frame, owner-bound like timers (§ B6).
-//! - [`settings`]: [`GameSettings`](settings::GameSettings), persisted and applied live (§ B7).
-//! - [`calibration_screen`]: the player display calibration screen (black level, gamma, HDR).
-//! - [`feedback`]: the in-game feedback prompt, bug-report bundles and the automatic crash bundle.
+//! - `settings`: `GameSettings`, persisted and applied live (§ B7).
+//! - `calibration_screen`: the player display calibration screen (black level, gamma, HDR).
+//! - `feedback`: the in-game feedback prompt, bug-report bundles and the automatic crash bundle.
 //! - [`sim_bridge`]: external-simulation bridge (`specs/25` § 3).
 //! - [`sim_host`]: a threaded fixed-step host for an external sim that publishes its last two
 //!   frames as one pair (ADR-8083).
@@ -52,18 +52,18 @@
 //! - [`damage`]: the [`damage::Health`]/[`damage::DamageEvent`]/[`damage::Died`] helper (§ B6).
 //! - [`pool`]: [`pool::PrefabPool`] for frequent spawns such as projectiles (§ B6).
 //! - [`input_recording`]: input recording/playback for deterministic replays (`06` § 6).
-//! - [`glass_breach`]: the ground-coupled sound of a `regia_vfx` glass breach.
+//! - `glass_breach`: the ground-coupled sound of a `regia_vfx` glass breach.
 //! - [`level_assets`]: levels in either form with their layer definitions and placed levels.
 //! - [`level_switch`]: a level switch with cancel; one level read at a time, the replaced one freed on a worker.
 //! - [`start_level`]: `regia run --level L` opens `L` after the game's startup and re-opens
 //!   it when the file is saved.
-//! - [`skinning`]: [`SkinnedMeshPlugin`](skinning::SkinnedMeshPlugin) hands each
+//! - `skinning`: `SkinnedMeshPlugin` hands each
 //!   `regia_animation::SkinnedMesh` joint palette to the renderer.
-//! - [`debug_gizmos`]: physics-collider, audio-emitter and nav-mesh debug overlays drawn with
+//! - `debug_gizmos`: physics-collider, audio-emitter and nav-mesh debug overlays drawn with
 //!   `regia_render::gizmos` (disabled until toggled, e.g. by the agent's `debug.set_gizmos`).
 //! - [`tags`]: hierarchical gameplay tags (`Combat.Damage.Fire`), tag sets, queries and the
 //!   `*.tags.ron` table.
-//! - [`baked_gi_level`]: installs the open level's baked GI volume (`LevelLook::baked_gi`).
+//! - `baked_gi_level`: installs the open level's baked GI volume (`LevelLook::baked_gi`).
 //! - `lightmap_level`: installs the open level's lightmap (`LevelLook::lightmap`), attaches its
 //!   receivers for every mesh part and asks the renderer to warm the lightmap variants.
 //! - [`curve_table`]: named float curve tables (`.curves.ron`, `.curves.csv`) sampled by name
@@ -71,7 +71,7 @@
 //! - [`chooser`]: context-driven result tables (`.chooser.ron`) with gates, costs, weighted draws
 //!   and a decision trace; per-entity bindings (spec 51, ADR-1649).
 //! - [`abilities`]: attributes, effects, abilities and cues (`docs/specs/53-abilities-attributes-effects.md`).
-//! - [`demo_world`] and [`demo_scrub`]: record, replay and scrub a whole ECS world (`DemoTracked`
+//! - [`demo_world`] and `demo_scrub`: record, replay and scrub a whole ECS world (`DemoTracked`
 //!   entities, demo resources) with a runtime seek bar (ADR-1878); [`demo`] holds the file format.
 //!
 //! [`export_game!`] is re-exported at the crate root; `regia_framework::Script` names the
@@ -472,3 +472,5 @@ pub mod wind_wakes;
 // Storm breaks of plants become debris bodies through the destruction system (spec 141 § 10.3, ADR-11116).
 #[cfg(feature = "client")]
 pub mod foliage_breaks;
+// Orders that set a named effect input. The drain that applies them needs the client feature (ADR-15107).
+pub mod effect_input_drive;

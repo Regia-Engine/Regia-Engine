@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Offline desync replay (spec 120 § 7.6, a DO27 design; ADR-8455): `regia net desync-replay`.
+//! Offline desync replay (spec 120 § 7.6, a partner game design; ADR-8455): `regia net desync-replay`.
 //!
 //! A game registers a [`DesyncReplay`] hook (its deterministic step, headless) in a
 //! [`ReplayRegistry`]. [`replay`] loads the bundle's snapshot into it, steps every frame in tick
@@ -7,7 +7,7 @@
 //! peer's recorded rows with the replay's, peers in ascending voter order. The replay is the
 //! reference: the earliest tick at which a peer's rows differ from it is the first diverging tick,
 //! and the subsystem differing there is named. The live path walks seats and peers in the same
-//! order (the DO27 study found its offline replay walked a hash map while the live path sorted).
+//! order (the partner game study found its offline replay walked a hash map while the live path sorted).
 
 use std::collections::BTreeMap;
 

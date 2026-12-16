@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Data model of the `.vfx.ron` effect asset — **frozen format v8** (`docs/formats/vfx-ron.md`).
+//! Data model of the `.vfx.ron` effect asset — **frozen format v9** (`docs/formats/vfx-ron.md`).
 //!
 //! A [`VfxSystemDef`] groups emitters with timing ("core flash" first, smoke later, …). Each emitter
 //! is a stack of modules in four stages:
@@ -19,6 +19,8 @@
 //!   (v7, [`RenderMode::Ribbon`] with [`RibbonDef`]), sprite or flipbook, blend mode,
 //!   soft-particle depth fade, optional light emission. v8 adds [`RenderModule::mesh`]: a
 //!   [`RenderMode::Mesh`] emitter draws a registered mesh asset instead of the built-in cube.
+//! - **System inputs** (v9): [`SystemModule::parameters`] declares named effect inputs, and
+//!   [`SystemModule::param_bindings`] binds them to emitter properties.
 //!
 //! Everything is plain `serde` + RON. The file is *frozen*: every struct uses
 //! `#[serde(deny_unknown_fields)]` and the loader rejects a newer version, so additive changes need a
@@ -33,8 +35,9 @@ use regia_core::math::Vec3;
 use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
 
-/// Version of the `.vfx.ron` format this crate reads and writes.
-pub const VFX_FORMAT_VERSION: u32 = 8;
+/// Version of the `.vfx.ron` format this crate reads and writes (v9 adds named effect
+/// parameters and emitter bindings on [`SystemModule`], ADR-14432).
+pub const VFX_FORMAT_VERSION: u32 = 9;
 
 /// Most points one ribbon strip keeps ([`RibbonDef::max_points`], v7).
 pub const MAX_RIBBON_POINTS: u32 = 1024;
@@ -139,7 +142,46 @@ pub struct VfxSystemDef {
     pub emitters: Vec<EmitterDef>,
 }
 
-/// System-level module: budgets and distance LOD.
+/// A typed default value of a named effect parameter (`.vfx.ron` v9, FX-01).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum VfxParamValue {
+    /// A scalar float.
+    Float(f32),
+    /// Linear RGBA color `[r, g, b, a]`.
+    Color([f32; 4]),
+    /// A scalar curve over normalized particle life `[0, 1]`.
+    Curve(Vec<FloatKey>),
+}
+
+/// A named input parameter declared by a `.vfx.ron` effect (v9, FX-01): modules read it through
+/// [`VfxParamBinding`], placed instances can override it, and sequences or logic can drive it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VfxParamDef {
+    /// Unique non-empty parameter name within the effect.
+    pub name: String,
+    /// Parameter kind and default value.
+    pub default: VfxParamValue,
+    /// Optional clamping range for [`VfxParamValue::Float`] parameters (refused on other kinds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<RangeDef>,
+}
+
+/// Binds a declared effect parameter ([`SystemModule::parameters`]) to a module property on an
+/// emitter (`.vfx.ron` v9, FX-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VfxParamBinding {
+    /// Name of a parameter declared in [`SystemModule::parameters`].
+    pub param: String,
+    /// Target emitter name (empty string applies to all emitters).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub emitter: String,
+    /// Module property path (for example `"spawn.rate"`, `"init.color"`, `"update.size_over_life"`).
+    pub target: String,
+}
+
+/// System-level module: budgets, distance LOD, authored bounds, and effect parameters (v9).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemModule {
@@ -157,6 +199,12 @@ pub struct SystemModule {
     /// volume). `None` keeps the computed bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<FixedBoundsDef>,
+    /// Named effect input parameters (v9, FX-01). Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<VfxParamDef>,
+    /// Parameter-to-emitter module bindings (v9, FX-01). Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_bindings: Vec<VfxParamBinding>,
 }
 
 impl Default for SystemModule {
@@ -165,6 +213,8 @@ impl Default for SystemModule {
             budget: default_system_budget(),
             lod: None,
             bounds: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         }
     }
 }
@@ -985,6 +1035,93 @@ impl VfxSystemDef {
         {
             return invalid("system bounds must be finite with min <= max on every axis");
         }
+        let mut param_names = std::collections::BTreeSet::new();
+        if self.system.parameters.len() > crate::inputs::MAX_INPUTS {
+            return invalid(&format!(
+                "an effect declares at most {} inputs",
+                crate::inputs::MAX_INPUTS
+            ));
+        }
+        for p in &self.system.parameters {
+            if !crate::inputs::input_name_ok(&p.name) {
+                return invalid(&format!(
+                    "effect parameter '{}' must start with a letter or '_' and then use only letters, digits or '_'",
+                    p.name
+                ));
+            }
+            if !param_names.insert(p.name.as_str()) {
+                return invalid(&format!("duplicate effect parameter '{}'", p.name));
+            }
+            // A range only clamps a Float; on a color or curve it would be stored and never
+            // read, so the file is refused rather than kept with a setting that does nothing.
+            if p.range.is_some() && !matches!(p.default, VfxParamValue::Float(_)) {
+                return invalid(&format!(
+                    "effect parameter '{}' has a range but is not a Float",
+                    p.name
+                ));
+            }
+            match &p.default {
+                VfxParamValue::Float(v) => {
+                    if !v.is_finite() {
+                        return invalid(&format!("effect parameter '{}' default must be finite", p.name));
+                    }
+                    if let Some(range) = p.range {
+                        validate_range("parameter range", range)?;
+                        if *v < range.min || *v > range.max {
+                            return invalid(&format!(
+                                "effect parameter '{}' default {} is outside {}..={}",
+                                p.name, v, range.min, range.max
+                            ));
+                        }
+                    }
+                }
+                VfxParamValue::Color(rgba) => {
+                    if rgba.iter().any(|c| !c.is_finite()) {
+                        return invalid(&format!("effect parameter '{}' color must be finite", p.name));
+                    }
+                }
+                VfxParamValue::Curve(keys) => {
+                    validate_curve_keys(&p.name, "parameter curve", keys)?;
+                    if keys.len() > crate::inputs::MAX_CURVE_KEYS {
+                        return invalid(&format!(
+                            "effect parameter '{}' has more than {} curve keys",
+                            p.name,
+                            crate::inputs::MAX_CURVE_KEYS
+                        ));
+                    }
+                }
+            }
+        }
+        let emitter_names: std::collections::BTreeSet<&str> =
+            self.emitters.iter().map(|e| e.name.as_str()).collect();
+        for binding in &self.system.param_bindings {
+            if binding.param.is_empty() || !param_names.contains(binding.param.as_str()) {
+                return invalid(&format!(
+                    "parameter binding references unknown parameter '{}'",
+                    binding.param
+                ));
+            }
+            if !crate::inputs::target_known(&binding.target) {
+                return invalid(&format!(
+                    "parameter binding for '{}' names unknown target '{}'",
+                    binding.param, binding.target
+                ));
+            }
+            if let Some(param) = self.system.parameters.iter().find(|p| p.name == binding.param)
+                && !crate::inputs::target_accepts(&param.default, &binding.target)
+            {
+                return invalid(&format!(
+                    "parameter binding for '{}' cannot drive '{}'",
+                    binding.param, binding.target
+                ));
+            }
+            if !binding.emitter.is_empty() && !emitter_names.contains(binding.emitter.as_str()) {
+                return invalid(&format!(
+                    "parameter binding for '{}' references unknown emitter '{}'",
+                    binding.param, binding.emitter
+                ));
+            }
+        }
         let mut names = std::collections::BTreeSet::new();
         for e in &self.emitters {
             if !names.insert(e.name.as_str()) {
@@ -1410,6 +1547,13 @@ fn migrate_v7_to_v8(def: &mut VfxSystemDef) -> Result<(), String> {
     Ok(())
 }
 
+/// v8 bodies already deserialise. v9 adds optional `system.parameters` and `system.param_bindings`
+/// (empty by default, ADR-14432), so a v8 effect simulates bit-identically.
+fn migrate_v8_to_v9(def: &mut VfxSystemDef) -> Result<(), String> {
+    let _ = def;
+    Ok(())
+}
+
 /// v5 bodies already deserialise. v6 adds `wind_response` (default 0: the wind does not touch the
 /// particles), `wind_drag` (ignored at response 0), `events` (none) and the `Event` spawn mode,
 /// which old files do not use, so a v5 effect simulates bit-identically.
@@ -1460,6 +1604,11 @@ fn builtin_migrations() -> &'static [VersionStep<VfxSystemDef>] {
             to: 8,
             migrate: migrate_v7_to_v8,
         },
+        VersionStep {
+            from: 8,
+            to: 9,
+            migrate: migrate_v8_to_v9,
+        },
     ]
 }
 
@@ -1497,6 +1646,9 @@ pub fn vfx_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<KillVolumeDef>(),
         regia_core::schema::serde_field_names::<RibbonDef>(),
         regia_core::schema::serde_field_names::<FixedBoundsDef>(),
+        regia_core::schema::serde_field_names::<VfxParamDef>(),
+        regia_core::schema::serde_field_names::<VfxParamBinding>(),
+        regia_core::schema::serde_variant_names::<VfxParamValue>(),
         regia_core::schema::serde_variant_names::<EventTrigger>(),
         regia_core::schema::serde_variant_names::<KillShape>(),
         regia_core::schema::serde_variant_names::<KillSide>(),
@@ -1748,7 +1900,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_version() {
-        // One past the current version (8 since ADR-7210) is newer than this reader.
+        // One past the current version is newer than this reader.
         let newer = VFX_FORMAT_VERSION + 1;
         let err = VfxSystemDef::from_ron(&format!("(version: {newer}, name: \"x\", emitters: [])"))
             .expect_err("must be invalid");
@@ -1882,7 +2034,7 @@ mod tests {
         assert_eq!(update.wind_response, 0.0);
         assert!(update.events.is_empty());
         assert!(!def.has_events());
-        assert_eq!(vfx_migration_sources(), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(vfx_migration_sources(), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -2020,7 +2172,7 @@ mod tests {
         assert_eq!(def.version, VFX_FORMAT_VERSION);
         assert!(def.emitters[0].update.kill_volume.is_none());
         assert_eq!(def.emitters[0].render.ribbon, RibbonDef::default());
-        // The chain ends one step below the current version (v7 → v8 since ADR-7210).
+        // The chain ends one step below the current version.
         assert_eq!(
             *vfx_migration_sources().last().expect("steps"),
             VFX_FORMAT_VERSION - 1
@@ -2113,7 +2265,7 @@ mod tests {
     /// `.vfx.ron` v8 (ADR-7210): a v7 `Mesh` emitter keeps the built-in cube (no `mesh`), and
     /// re-saving it writes no `mesh` field.
     #[test]
-    fn v7_mesh_particles_load_as_the_cube_at_v8() {
+    fn v7_mesh_particles_load_as_the_cube() {
         let text = r#"
 (version: 7, name: "shards", emitters: [(
     name: "e", spawn: (mode: Burst(4), lifetime: (min: 1.0, max: 1.0)),
@@ -2121,7 +2273,7 @@ mod tests {
     render: (mode: Mesh),
 )])"#;
         let def = VfxSystemDef::from_ron(text).expect("v7 loads");
-        assert_eq!(def.version, 8);
+        assert_eq!(def.version, VFX_FORMAT_VERSION);
         assert_eq!(def.emitters[0].render.mode, RenderMode::Mesh);
         assert_eq!(
             def.emitters[0].render.mesh, None,
@@ -2129,7 +2281,12 @@ mod tests {
         );
         let saved = def.to_ron().expect("serialize");
         assert!(!saved.contains("mesh:"), "no mesh field for the cube: {saved}");
-        assert!(saved.contains("version: 8"), "{saved}");
+        assert_eq!(
+            version::peek_ron_version(&saved).expect("serialized version"),
+            VFX_FORMAT_VERSION
+        );
+        let saved_def: VfxSystemDef = ron::from_str(&saved).expect("saved definition");
+        assert_eq!(saved_def, def, "saving preserves the migrated definition");
     }
 
     /// v8 `render.mesh`: round-trips, belongs to `Mesh` particles, and is never empty.

@@ -8,17 +8,17 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::{Guard, Identity, LocalStream, fallback_socket_dir, start};
+pub(crate) use unix::{Guard, Identity, LocalStream, fallback_socket_dir, start_with_policy};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{Guard, Identity, LocalStream, start};
+pub(crate) use windows::{Guard, Identity, LocalStream, start_with_policy};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod other;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) use other::{Guard, Identity, LocalStream, start};
+pub(crate) use other::{Guard, Identity, LocalStream, start_with_policy};
 
 // The Windows pipe's pure rules (error-code classes, timeouts, the server-pid check, accept
 // back-off), kept apart from the FFI so their unit tests run on every host.

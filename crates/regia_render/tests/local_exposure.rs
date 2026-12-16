@@ -70,7 +70,7 @@ fn render(device: &RenderDevice, local: Option<LocalExposure>) -> Vec<u8> {
         depth_prepass: true,
         directional_shadows: true,
         // Airless-like: no sky light, a dim flat fill, so the wall's shadow sits ~5 EV under
-        // the sunlit floor (DO27's Europa plates).
+        // the sunlit floor (a partner game's Europa plates).
         ibl: false,
         exposure_ev: 14.0,
         ambient_lux: 1_500.0,

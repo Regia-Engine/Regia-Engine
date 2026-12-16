@@ -138,7 +138,7 @@ allocator's live total (`allocated_bytes`) on Vulkan and D3D12, `MTLDevice.curre
 (driver-internal resources included, no categories or labels), `null` on GL and WebGPU. It answers `F0011` before a render device
 exists.
 
-Budgets and the DO27 measurements: `docs/evidence/perf/memory-20261007.md`; the CLI version is
+Budgets and the partner game measurements: `docs/evidence/perf/memory-20261007.md`; the CLI version is
 `lookdev`'s `mem_report` (load time, bytes read, RSS, GPU by category, streaming soak).
 
 ## Photosensitivity check

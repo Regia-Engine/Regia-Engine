@@ -181,8 +181,9 @@ fn has_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
 }
 
 /// How many text runs of `shapes` equal `needle`. The workspace mode toolbar draws a button
-/// for each panel of the mode (the Inspector among them) whether or not the panel floats, so
-/// "the main window no longer draws the tab" is one run fewer than with the panel docked.
+/// for each panel of the mode (the Inspector among them) whether or not the panel floats, while
+/// the docked Inspector itself draws two runs (its dock tab and its `history_header` title), so
+/// "the main window no longer draws the panel" is two runs fewer than with the panel docked.
 fn text_count(shapes: &[egui::epaint::ClippedShape], needle: &str) -> usize {
     fn walk(shape: &egui::Shape, needle: &str) -> usize {
         match shape {
@@ -266,8 +267,8 @@ fn a_floated_inspector_is_its_own_os_window_listed_by_egui_and_docks_back() {
     );
     assert_eq!(
         text_count(&after.root.shapes, "Inspector"),
-        docked_runs - 1,
-        "the main window no longer draws its tab"
+        docked_runs - 2,
+        "the main window no longer draws its tab or panel header"
     );
     let area = shell.panel_area(Panel::Inspector).expect("drawn");
     assert!(area.floating);
@@ -441,8 +442,8 @@ fn single_window_mode_and_a_runner_without_windows_keep_floats_inside_the_main_w
     assert_eq!(os.listed().len(), 1);
     assert_eq!(
         text_count(&os.root.shapes, "Inspector"),
-        docked_runs - 1,
-        "the OS window, not the main window, draws the tab"
+        docked_runs - 2,
+        "the OS window, not the main window, draws the tab and panel header"
     );
 
     // A context whose runner embeds viewports (the headless editor): floats stay inside.

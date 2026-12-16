@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Radial wheel end to end (DO27 ask 16): stick, mouse and touch sequences through the real
+//! Radial wheel end to end (partner ask 16): stick, mouse and touch sequences through the real
 //! systems produce the right [`RadialEvent`]s, the wheel owns the controller while open, and its
 //! chips follow the sector list. Headless: no window, no GPU.
 

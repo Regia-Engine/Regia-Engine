@@ -41,7 +41,13 @@
             version: 7,
             file: "v7.seq.ron",
             origin: "the v6 fixture with version 7 and a length; also the fuzz fixture seq-events.example.ron",
-            exercises: "the current version: v7 explicit length (ADR-12509) past the last key and marker, with the v6 shapes",
+            exercises: "v7: explicit length (ADR-12509) past the last key and marker, with the v6 shapes",
+        ),
+        (
+            version: 7,
+            file: "v7-folders-effect-extrap.seq.ron",
+            origin: "handwritten for ADR-14432 (v7 additive fold, format batch 3)",
+            exercises: "v7 fold: nested TrackFolder groups, Channel::Effect with deterministic seed and param overrides, and Track pre/post CurveExtrap",
         ),
     ],
 )

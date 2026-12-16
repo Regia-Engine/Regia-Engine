@@ -418,6 +418,174 @@ pub fn packaged_depots(manifest: &Manifest, dist: &Path) -> Result<Vec<PackagedD
     Ok(found)
 }
 
+/// `regia package --steam` refusal: the game's build resolves `regia_steam` without its
+/// `steamworks` feature, so every Steam call in the shipped game would report Steam unavailable.
+pub const STEAM_WITHOUT_STEAMWORKS: &str = "steam_without_steamworks";
+
+/// `regia package --steam` refusal: `steamworks` is on but `STEAM_SDK_LOCATION` is unset, so the
+/// build cannot link the Steamworks SDK and the package would ship without its redistributable.
+pub const STEAM_SDK_LOCATION_UNSET: &str = "steam_sdk_location_unset";
+
+/// A `regia package --steam` refusal with a stable code (`regia package --json` reports it as
+/// `error.code`).
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct SteamPackageError {
+    /// [`STEAM_WITHOUT_STEAMWORKS`] or [`STEAM_SDK_LOCATION_UNSET`].
+    pub code: &'static str,
+    /// What is wrong and the fix.
+    pub message: String,
+}
+
+/// Whether the resolved package graph of `cargo metadata --format-version 1` output turns on
+/// `regia_steam`'s `steamworks` feature. `None` when no `regia_steam` is in the graph. A resolve
+/// node's `id` is its package's `id`, and its `features` are the features cargo turned on.
+pub fn steamworks_in_resolve(metadata: &serde_json::Value) -> Result<Option<bool>> {
+    let packages = metadata["packages"]
+        .as_array()
+        .context("cargo metadata output has no `packages` array")?;
+    let nodes = metadata["resolve"]["nodes"]
+        .as_array()
+        .context("cargo metadata output has no `resolve.nodes` array (was it run with --no-deps?)")?;
+    let steam_ids: Vec<&str> = packages
+        .iter()
+        .filter(|p| p["name"] == "regia_steam")
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    let mut found = None;
+    for node in nodes
+        .iter()
+        .filter(|n| n["id"].as_str().is_some_and(|id| steam_ids.contains(&id)))
+    {
+        let on = node["features"]
+            .as_array()
+            .is_some_and(|features| features.iter().any(|f| f == "steamworks"));
+        found = Some(found.unwrap_or(false) || on);
+    }
+    Ok(found)
+}
+
+/// The `regia package --steam` refusal for a resolved `steamworks` state (see
+/// [`steamworks_in_resolve`]): a build without the Steamworks client is refused unless
+/// `allow_stub`; a build with it is refused while `STEAM_SDK_LOCATION` is unset (`sdk_set`).
+pub fn steamworks_refusal(
+    steamworks: Option<bool>,
+    allow_stub: bool,
+    sdk_set: bool,
+) -> Option<SteamPackageError> {
+    match steamworks {
+        Some(true) if !sdk_set => Some(SteamPackageError {
+            code: STEAM_SDK_LOCATION_UNSET,
+            message: "the game builds with `steamworks`, which links the Steamworks SDK, but \
+                      STEAM_SDK_LOCATION is not set. Download the Steamworks SDK from \
+                      partner.steamgames.com, unpack it and set STEAM_SDK_LOCATION to its \
+                      directory (crates/regia_steam/README.md)"
+                .to_string(),
+        }),
+        Some(true) => None,
+        _ if allow_stub => None,
+        found => Some(SteamPackageError {
+            code: STEAM_WITHOUT_STEAMWORKS,
+            message: format!(
+                "the game {}, so every Steam call would report Steam unavailable. Turn on the \
+                 Steamworks client in the game's Cargo.toml: `regia = {{ ..., features = \
+                 [\"steamworks\"] }}`, or pass --allow-steam-stub to package the stub on purpose",
+                if found.is_some() {
+                    "builds regia_steam without its `steamworks` feature"
+                } else {
+                    "does not depend on regia_steam"
+                }
+            ),
+        }),
+    }
+}
+
+/// Refuses `regia package --steam` for a game whose build lacks the Steamworks client, or has it
+/// without `STEAM_SDK_LOCATION` ([`steamworks_refusal`]). Reads the resolved features with
+/// `cargo metadata` for `<project_dir>/Cargo.toml` and the profile's `cargo_args`
+/// (`--no-default-features`, `--features`), the same selection the package build uses. Cargo
+/// unifies features across the game's workspace members.
+pub fn check_steamworks(project_dir: &Path, cargo_args: &[String], allow_stub: bool) -> Result<()> {
+    let metadata = match resolved_metadata(&project_dir.join("Cargo.toml"), cargo_args) {
+        Ok(metadata) => metadata,
+        Err(err) if allow_stub => {
+            tracing::warn!(target: "regia_cli", "--allow-steam-stub: skipping the steamworks check ({err:#})");
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err.context("--steam checks the game's resolved features for `steamworks`"));
+        }
+    };
+    let steamworks = steamworks_in_resolve(&metadata)?;
+    let sdk_set = regia_core::brand::env_var_os("STEAM_SDK_LOCATION").is_some_and(|v| !v.is_empty());
+    match steamworks_refusal(steamworks, allow_stub, sdk_set) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
+    }
+}
+
+/// `cargo metadata` with the resolved graph for `manifest`: offline against the lockfile first,
+/// then letting cargo fetch or update what the following build would fetch anyway.
+fn resolved_metadata(manifest: &Path, cargo_args: &[String]) -> Result<serde_json::Value> {
+    let run = |extra: Option<&str>| {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
+            .arg(manifest)
+            .args(extra)
+            .args(cargo_args);
+        cmd.output().context("running cargo metadata")
+    };
+    let mut out = run(Some("--frozen"))?;
+    if !out.status.success() {
+        out = run(None)?;
+    }
+    if !out.status.success() {
+        bail!(
+            "cargo metadata failed for {}: {}",
+            manifest.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&out.stdout).context("parsing cargo metadata output")
+}
+
+/// The Steamworks SDK redistributable a `platform` (`linux`, `windows`) package ships next to the
+/// game binary: its path inside the SDK and its file name. `None` for other platforms.
+pub(crate) fn redistributable(platform: &str) -> Option<(&'static str, &'static str)> {
+    match platform {
+        "linux" => Some(("redistributable_bin/linux64/libsteam_api.so", "libsteam_api.so")),
+        "windows" => Some(("redistributable_bin/win64/steam_api64.dll", "steam_api64.dll")),
+        _ => None,
+    }
+}
+
+/// The text for a package without `file` because `STEAM_SDK_LOCATION` is unset.
+pub(crate) fn sdk_missing_text(file: &str) -> String {
+    format!(
+        "STEAM_SDK_LOCATION is not set: the package has no {file} — Steam builds need it \
+         next to the binary. Download the Steamworks SDK from \
+         partner.steamgames.com and set STEAM_SDK_LOCATION (see \
+         crates/regia_steam/README.md)"
+    )
+}
+
+/// Copies the `platform` redistributable from the unpacked Steamworks SDK at `sdk` into `staging`,
+/// bytes unchanged, and returns its file name. The SDK is never committed to the project (Valve
+/// Steamworks SDK Access Agreement; crates/regia_steam/README.md).
+pub(crate) fn copy_redistributable(sdk: &Path, platform: &str, staging: &Path) -> Result<&'static str> {
+    let Some((path, name)) = redistributable(platform) else {
+        bail!("no Steamworks redistributable for `{platform}`");
+    };
+    let source = sdk.join(path);
+    std::fs::copy(&source, staging.join(name)).with_context(|| {
+        format!(
+            "copying {} — is STEAM_SDK_LOCATION the unpacked Steamworks SDK?",
+            source.display()
+        )
+    })?;
+    Ok(name)
+}
+
 /// Completes a staged desktop package for Steam (specs/24 § 3): `steam_appid.txt` for dev runs,
 /// the Steamworks SDK redistributable next to the binary (when `STEAM_SDK_LOCATION` is set), the
 /// Auto-Cloud configuration doc, and `app_build_<appid>.vdf` + `depot_build_<depotid>.vdf` under
@@ -448,31 +616,16 @@ pub fn finish_package(
     // The SDK redistributable must ship next to the game binary. It is never committed to the
     // project (Valve Steamworks SDK Access Agreement); the developer points STEAM_SDK_LOCATION
     // at the unpacked SDK (crates/regia_steam/README.md).
-    let redistributable = match platform {
-        "linux" => ("redistributable_bin/linux64/libsteam_api.so", "libsteam_api.so"),
-        "windows" => ("redistributable_bin/win64/steam_api64.dll", "steam_api64.dll"),
-        other => bail!("--steam is a desktop option; no depot for `{other}`"),
+    let Some(redistributable) = redistributable(platform) else {
+        bail!("--steam is a desktop option; no depot for `{platform}`");
     };
     match regia_core::brand::env_var_os("STEAM_SDK_LOCATION") {
         Some(sdk) => {
-            let source = Path::new(&sdk).join(redistributable.0);
-            std::fs::copy(&source, staging.join(redistributable.1)).with_context(|| {
-                format!(
-                    "copying {} — is STEAM_SDK_LOCATION the unpacked Steamworks SDK?",
-                    source.display()
-                )
-            })?;
+            copy_redistributable(Path::new(&sdk), platform, staging)?;
             tracing::info!(target: "regia_cli", "Steamworks redistributable: {}", redistributable.1);
         }
         None => {
-            tracing::warn!(
-                target: "regia_cli",
-                "STEAM_SDK_LOCATION is not set: the package has no {} — Steam builds need it \
-                 next to the binary. Download the Steamworks SDK from \
-                 partner.steamgames.com and set STEAM_SDK_LOCATION (see \
-                 crates/regia_steam/README.md)",
-                redistributable.1
-            );
+            tracing::warn!(target: "regia_cli", "{}", sdk_missing_text(redistributable.1));
         }
     }
     if platform == "linux" {
@@ -708,8 +861,8 @@ mod tests {
         Manifest::parse(
             r#"
 [project]
-name = "Direct Order 27"
-id = "com.piercing.do27"
+name = "a partner game"
+id = "com.piercing.partner"
 version = "0.4.1"
 build_number = 7
 
@@ -723,6 +876,63 @@ windows = 480002
 "#,
         )
         .expect("manifest")
+    }
+
+    /// `cargo metadata` output with one `regia_steam` node resolved with `features`.
+    fn metadata_with_steam(features: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "packages": [
+                {"name": "game", "id": "path+file:///g#game@0.1.0"},
+                {"name": "regia_steam", "id": "path+file:///e/crates/regia_steam#0.9.0"},
+            ],
+            "resolve": {"nodes": [
+                {"id": "path+file:///g#game@0.1.0", "features": ["default"]},
+                {"id": "path+file:///e/crates/regia_steam#0.9.0", "features": features},
+            ]},
+        })
+    }
+
+    #[test]
+    fn resolve_reports_the_steamworks_feature_of_regia_steam() -> Result<()> {
+        assert_eq!(
+            steamworks_in_resolve(&metadata_with_steam(&["steamworks"]))?,
+            Some(true)
+        );
+        assert_eq!(
+            steamworks_in_resolve(&metadata_with_steam(&["default"]))?,
+            Some(false)
+        );
+        let without = serde_json::json!({
+            "packages": [{"name": "game", "id": "g"}],
+            "resolve": {"nodes": [{"id": "g", "features": ["steamworks"]}]},
+        });
+        assert_eq!(steamworks_in_resolve(&without)?, None);
+        let no_deps = serde_json::json!({"packages": [], "resolve": null});
+        assert!(steamworks_in_resolve(&no_deps).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stub_steam_build_is_refused_unless_allowed() {
+        for found in [Some(false), None] {
+            let refusal = steamworks_refusal(found, false, true).map(|r| r.code);
+            assert_eq!(refusal, Some(STEAM_WITHOUT_STEAMWORKS), "{found:?}");
+            assert!(steamworks_refusal(found, true, false).is_none(), "{found:?}");
+        }
+        let message = steamworks_refusal(Some(false), false, true)
+            .map(|r| r.to_string())
+            .unwrap_or_default();
+        assert!(message.contains(r#"features = ["steamworks"]"#), "{message}");
+        assert!(message.contains("--allow-steam-stub"), "{message}");
+    }
+
+    #[test]
+    fn a_steamworks_build_needs_the_sdk_location() {
+        assert!(steamworks_refusal(Some(true), false, true).is_none());
+        for allow_stub in [false, true] {
+            let refusal = steamworks_refusal(Some(true), allow_stub, false).map(|r| r.code);
+            assert_eq!(refusal, Some(STEAM_SDK_LOCATION_UNSET));
+        }
     }
 
     /// A `config/input.ron` with one gamepad-bound action in the default context.
@@ -957,7 +1167,7 @@ windows = 480002
 
     #[test]
     fn depot_path_segments_must_be_plain() {
-        assert!(ensure_single_segment("n", "Direct Order 27").is_ok());
+        assert!(ensure_single_segment("n", "a partner game").is_ok());
         for bad in ["", ".", "..", "../..", "a/b", "a\\b", "C:x", "a\nb"] {
             assert!(ensure_single_segment("n", bad).is_err(), "{bad:?}");
         }
@@ -980,9 +1190,9 @@ windows = 480002
 
     #[test]
     fn depot_build_vdf_maps_the_staged_package() {
-        let vdf = depot_build_vdf(480001, "linux/Direct Order 27");
+        let vdf = depot_build_vdf(480001, "linux/a partner game");
         assert!(vdf.contains("\"DepotID\" \"480001\""));
-        assert!(vdf.contains("\"LocalPath\" \"./linux/Direct Order 27/*\""));
+        assert!(vdf.contains("\"LocalPath\" \"./linux/a partner game/*\""));
         assert!(vdf.contains("\"DepotPath\" \".\""));
         assert!(vdf.contains("\"recursive\" \"1\""));
         assert!(vdf.contains("\"FileExclusion\" \"*.pdb\""));
@@ -993,15 +1203,15 @@ windows = 480002
         let manifest = steam_manifest();
         let vdf = app_build_vdf(
             &manifest,
-            Path::new("/games/do27/dist"),
-            Path::new("/games/do27/dist/steam-upload/buildoutput"),
+            Path::new("/games/partner/dist"),
+            Path::new("/games/partner/dist/steam-upload/buildoutput"),
             "beta",
             &[(480001, "depot_build_480001.vdf".into())],
         );
         assert!(vdf.contains("\"appid\" \"480\""));
-        assert!(vdf.contains("\"desc\" \"Direct Order 27 0.4.1 build 7\""));
+        assert!(vdf.contains("\"desc\" \"a partner game 0.4.1 build 7\""));
         assert!(vdf.contains("\"setlive\" \"beta\""));
-        assert!(vdf.contains("\"contentroot\" \"/games/do27/dist\""));
+        assert!(vdf.contains("\"contentroot\" \"/games/partner/dist\""));
         assert!(vdf.contains("\"480001\" \"depot_build_480001.vdf\""));
     }
 

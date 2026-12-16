@@ -378,6 +378,11 @@ trait ClientLink: Send {
     fn link_quality(&self) -> Option<crate::quality::PeerQuality> {
         None
     }
+
+    /// Backward steps of the client's server-tick estimate (`NetClient::clock_steps_back`).
+    fn clock_steps_back(&self) -> u64 {
+        0
+    }
 }
 
 /// What a session client's reconnect presents to the transport beside the session's reconnect
@@ -529,6 +534,8 @@ impl<S: DatagramSocket + Send> ServerLink for EndpointServer<S> {
                 ServerEvent::Rejected { .. } => {}
                 // Read through `NetSession::peer_quality` (ADR-8182).
                 ServerEvent::QualityChanged { .. } => {}
+                // Read through the server's `net.status` (ADR-14597).
+                ServerEvent::PasswordRefused { .. } => {}
             }
         }
         self.quiet.extend(core.take_quiet_closes());
@@ -826,6 +833,10 @@ impl<S: DatagramSocket + Send + 'static> ClientLink for EndpointClient<S> {
     fn link_quality(&self) -> Option<crate::quality::PeerQuality> {
         self.client.quality()
     }
+
+    fn clock_steps_back(&self) -> u64 {
+        self.client.clock_steps_back()
+    }
 }
 
 /// A client that joins by code (spec 120 § 10.7, ADR-8183): the relay's `Lookup`, then the
@@ -917,6 +928,10 @@ impl<S: DatagramSocket + Send + 'static> ClientLink for JoinLink<S> {
         self.client.as_ref().and_then(|c| c.link_stats())
     }
 
+    fn clock_steps_back(&self) -> u64 {
+        self.client.as_ref().map_or(0, |c| c.clock_steps_back())
+    }
+
     fn join_route(&self) -> Option<JoinRoute> {
         Some(self.path.route())
     }
@@ -969,9 +984,14 @@ pub struct NetSession {
     settings: SessionSettings,
     manifest: ContentManifest,
     role: Role,
-    start: std::time::Instant,
+    /// When the monotonic session clock started: `None` on a target without a monotonic clock
+    /// (`wasm32-unknown-unknown`, where `Instant::now` panics), whose session runs on the manual
+    /// clock from 0 instead.
+    start: Option<std::time::Instant>,
     /// The unix-epoch second `start` was taken at: with the monotonic session clock it gives the
-    /// wall time of any step without reading the system clock mid-step (ADR-4772).
+    /// wall time of any step without reading the system clock mid-step (ADR-4772). 0 on a target
+    /// without a monotonic clock, where `SystemTime::now` panics too: the host supplies the base
+    /// with [`NetSession::set_unix_base_s`].
     start_unix_s: u64,
     manual_ms: Option<u64>,
     rules: Arc<Mutex<Box<dyn SessionRules>>>,
@@ -1137,16 +1157,42 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether the standard library has a monotonic clock and a system clock on this target: both
+/// panic on `wasm32-unknown-unknown`, which has no clock without the browser (ADR-8891,
+/// ADR-14246).
+const STD_HAS_MONOTONIC_CLOCK: bool = !cfg!(target_arch = "wasm32");
+
 impl NetSession {
-    /// An idle session with these settings and this process's content manifest.
+    /// An idle session with these settings and this process's content manifest. On a target
+    /// without a monotonic clock (`wasm32-unknown-unknown`) it reads no clock: the session runs on
+    /// the manual clock from 0 ([`Self::advance_manual_clock`], [`Self::update_at`]) on a unix
+    /// base of 0 until [`Self::set_unix_base_s`].
     pub fn new(settings: SessionSettings, manifest: ContentManifest) -> Self {
+        Self::for_target(settings, manifest, STD_HAS_MONOTONIC_CLOCK)
+    }
+
+    /// [`Self::new`] on a target that has (or lacks) the standard monotonic and system clocks.
+    fn for_target(
+        settings: SessionSettings,
+        manifest: ContentManifest,
+        std_has_monotonic_clock: bool,
+    ) -> Self {
+        let (start, start_unix_s, manual_ms) = if std_has_monotonic_clock {
+            (
+                Some(std::time::Instant::now()),
+                crate::session::unix_now_s(),
+                None,
+            )
+        } else {
+            (None, 0, Some(0))
+        };
         Self {
             settings,
             manifest,
             role: Role::Idle,
-            start: std::time::Instant::now(),
-            start_unix_s: crate::session::unix_now_s(),
-            manual_ms: None,
+            start,
+            start_unix_s,
+            manual_ms,
             rules: Arc::new(Mutex::new(Box::new(DefaultSessionRules))),
             rules_explicit: false,
             conditioner: SessionConditioner::default(),
@@ -1366,8 +1412,9 @@ impl NetSession {
         self.manual_ms = Some(now_ms);
     }
 
-    /// Replaces the unix base [`Self::now_unix_s`] builds on (tests, replays). The default base
-    /// is the wall second at construction; a replay of a recorded session supplies the recorded
+    /// Replaces the unix base [`Self::now_unix_s`] builds on (tests, replays, a host without a
+    /// system clock). The default base is the wall second at construction (0 on a target without
+    /// a monotonic clock, see [`Self::new`]); a replay of a recorded session supplies the recorded
     /// value so its ban and join decisions land at the recorded times on any host (ADR-4772).
     /// Pair with [`Self::set_manual_clock`], which supplies the recorded session clock.
     pub fn set_unix_base_s(&mut self, unix_s: u64) {
@@ -1382,8 +1429,11 @@ impl NetSession {
 
     /// Milliseconds on the session clock (monotonic, or the simulated one).
     pub fn now_ms(&self) -> u64 {
-        self.manual_ms
-            .unwrap_or_else(|| self.start.elapsed().as_millis() as u64)
+        self.manual_ms.unwrap_or_else(|| {
+            self.start.map_or(0, |start| {
+                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+            })
+        })
     }
 
     /// Unix-epoch seconds on the session clock: the base [`Self::set_unix_base_s`] set (the wall
@@ -2395,6 +2445,16 @@ impl NetSession {
         }
     }
 
+    /// Times a datagram client's server-tick estimate stepped back to the server's tick after
+    /// the server's tick syncs fell silent ([`NetClient::clock_steps_back`]); `None` on a server,
+    /// an idle session and a client without a transport.
+    pub fn clock_steps_back(&self) -> Option<u64> {
+        match &self.role {
+            Role::Client { link: Some(l), .. } => Some(lock(l).clock_steps_back()),
+            _ => None,
+        }
+    }
+
     /// Ping and loss per remote player (server) and of the link to the server (client), from the
     /// transport's own estimates (spec 77 § 10.2, ADR-2413). Datagram peers read their connection's
     /// `LinkStats`; loopback and simulated clients read their meters.
@@ -3399,6 +3459,33 @@ impl SessionAppExt for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a target without a monotonic clock (`wasm32-unknown-unknown`, where `Instant::now` and
+    /// `SystemTime::now` panic) a new session reads no clock: it holds no instant, runs on the
+    /// manual clock from 0 on a unix base of 0, and the host drives both. Elsewhere it starts on
+    /// the monotonic clock, as before.
+    #[test]
+    fn a_session_on_a_target_without_a_clock_reads_none() {
+        let manifest = || ContentManifest::build("", "", crate::settings::NET_PROTOCOL_VERSION, 0, &[]);
+        let mut session = NetSession::for_target(SessionSettings::default(), manifest(), false);
+        assert!(session.start.is_none(), "the session read the monotonic clock");
+        assert_eq!(session.now_ms(), 0);
+        assert_eq!(session.now_unix_s(), 0, "no system clock was read");
+        session.update();
+        session.advance_manual_clock(2_500);
+        session.set_unix_base_s(1_700_000_000);
+        assert_eq!(session.now_ms(), 2_500);
+        assert_eq!(session.now_unix_s(), 1_700_000_002);
+        assert!(session.start.is_none());
+
+        let wall = NetSession::for_target(SessionSettings::default(), manifest(), true);
+        assert!(
+            wall.start.is_some(),
+            "a target with a clock starts the session clock"
+        );
+        assert!(wall.manual_ms.is_none());
+        assert!(wall.start_unix_s > 0, "the wall second at construction");
+    }
 
     /// The `session` section of an inserted `NetSettings` reaches the session (spec 77 § 12).
     #[test]

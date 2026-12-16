@@ -1648,30 +1648,30 @@ fn abs(v: f32) -> f32 {
 // `visit(z, x0, x1)` gets one span of cells `x0..=x1` in row `z`: the top and bottom
 // rows whole, each side cell alone, in the cell-by-cell order (ADR-10902).
 fn ring_spans(bounds: [i64; 4], [cx, cz]: [i64; 2], ring: i64, mut visit: impl FnMut(i64, i64, i64)) {
-    let [bx0, bx1, bz0, bz1] = bounds;
+    let [min_x, max_x, min_z, max_z] = bounds;
     let left = cx - ring;
     let right = cx + ring;
     let top = cz - ring;
     let bottom = cz + ring;
-    let x0 = left.max(bx0);
-    let x1 = right.min(bx1);
-    if top >= bz0 && x0 <= x1 {
+    let x0 = left.max(min_x);
+    let x1 = right.min(max_x);
+    if top >= min_z && x0 <= x1 {
         visit(top, x0, x1);
     }
     if ring == 0 {
         return;
     }
-    if left >= bx0 || right <= bx1 {
-        for z in (top + 1).max(bz0)..=(bottom - 1).min(bz1) {
-            if left >= bx0 {
+    if left >= min_x || right <= max_x {
+        for z in (top + 1).max(min_z)..=(bottom - 1).min(max_z) {
+            if left >= min_x {
                 visit(z, left, left);
             }
-            if right <= bx1 {
+            if right <= max_x {
                 visit(z, right, right);
             }
         }
     }
-    if bottom <= bz1 && x0 <= x1 {
+    if bottom <= max_z && x0 <= x1 {
         visit(bottom, x0, x1);
     }
 }
@@ -1718,10 +1718,10 @@ mod tests {
             [5, 5, 0, 9],
             [1, 8, 1, 8],
         ] {
-            let [bx0, bx1, bz0, bz1] = bounds;
-            for cz in bz0..=bz1 {
-                for cx in bx0..=bx1 {
-                    let rings = (cx - bx0).max(bx1 - cx).max(cz - bz0).max(bz1 - cz);
+            let [min_x, max_x, min_z, max_z] = bounds;
+            for cz in min_z..=max_z {
+                for cx in min_x..=max_x {
+                    let rings = (cx - min_x).max(max_x - cx).max(cz - min_z).max(max_z - cz);
                     let mut actual = Vec::new();
                     let mut expected = Vec::new();
                     for ring in 0..=rings + 1 {
@@ -1729,8 +1729,8 @@ mod tests {
                             assert!(x0 <= x1, "empty span {x0}..={x1}");
                             actual.extend((x0..=x1).map(|x| [x, z]));
                         });
-                        for z in bz0..=bz1 {
-                            for x in bx0..=bx1 {
+                        for z in min_z..=max_z {
+                            for x in min_x..=max_x {
                                 if (x - cx).abs().max((z - cz).abs()) == ring {
                                     expected.push([x, z]);
                                 }
@@ -1738,7 +1738,7 @@ mod tests {
                         }
                     }
                     assert_eq!(actual, expected, "bounds {bounds:?} center {cx},{cz}");
-                    assert_eq!(actual.len(), ((bx1 - bx0 + 1) * (bz1 - bz0 + 1)) as usize);
+                    assert_eq!(actual.len(), ((max_x - min_x + 1) * (max_z - min_z + 1)) as usize);
                 }
             }
         }

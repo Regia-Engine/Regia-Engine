@@ -100,6 +100,13 @@ fn entity_json(world: &World, entity: Entity) -> Value {
             crate::material_thin_film::film_json(&material),
         );
         map.insert(
+            "response".into(),
+            crate::material_thin_film::response_json(
+                &material,
+                shading.map_or("standard", |s| s.model.name()),
+            ),
+        );
+        map.insert(
             "fog_mode".into(),
             json!(if !material.fog || (material.unlit && !unlit_fog) {
                 "off"

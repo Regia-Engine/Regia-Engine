@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The heightfield-operator nodes (DO27 absorb row C-18, ADR-8465): `terrain.flatten_pad`,
+//! The heightfield-operator nodes (partner absorb row C-18, ADR-8465): `terrain.flatten_pad`,
 //! `terrain.crater`, `terrain.terrace`, `terrain.domain_warp` and `terrain.noise` as bake-only
 //! terrain edits. No GPU.
 

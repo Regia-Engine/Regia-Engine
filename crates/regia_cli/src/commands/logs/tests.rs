@@ -424,7 +424,7 @@ fn perf_gate_target_and_mark_alias_read_game_logs() {
     let thresholds = root.join("thresholds.toml");
     fs::write(
         &log,
-        r#"{"target":"do27::summary","map":"test","frames":[{"frame_ms":10.0}]}"#,
+        r#"{"target":"partner::summary","map":"test","frames":[{"frame_ms":10.0}]}"#,
     )
     .expect("log");
     fs::write(
@@ -436,7 +436,7 @@ fn perf_gate_target_and_mark_alias_read_game_logs() {
         let args = PerfParse::try_parse_from([
             "test",
             flag,
-            "do27::summary",
+            "partner::summary",
             "--thresholds",
             thresholds.to_str().expect("path"),
             log.to_str().expect("path"),

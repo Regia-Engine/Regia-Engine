@@ -559,7 +559,7 @@ fn a_report_with_a_lockstep_run_round_trips_and_an_older_result_still_loads() {
         "{md}"
     );
     assert!(
-        md.contains("| lockstep-mix/4/dedicated | pass | 4/4 | 0 | - |"),
+        md.contains("| lockstep-mix/4/dedicated | pass | 4/4 | 0 | 0 (0) |"),
         "{md}"
     );
     let replication_only = SoakReport::new("custom", "t", vec![report.results[1].clone()]);

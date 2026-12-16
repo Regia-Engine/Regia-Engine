@@ -11,10 +11,10 @@ use parking_lot::Mutex;
 use regia_app::prelude::*;
 
 use super::host::resolve_base_url;
-use super::http::{HttpClient, HttpSource, fetch_manifest_trusted};
+use super::http::{HttpClient, HttpSource, fetch_manifest_trusted, fetch_signed_chunk_entry};
 use super::manifest::{
-    BASE_CHUNK, ChunkEntry, ChunkMap, ContentManifest, ContentState, Delivery, InstalledChunk, VerifiedFile,
-    hash_file,
+    BASE_CHUNK, CONTENT_MANIFEST_FILE, ChunkEntry, ChunkMap, ContentManifest, ContentState, Delivery,
+    InstalledChunk, VerifiedFile, hash_file,
 };
 use super::source::{ChunkSource, LocalSource, SourceStatus, Transfer, TransferStep};
 use super::trust::{CONTENT_TRUST_FILE, ContentTrust, SignatureCheck};
@@ -412,16 +412,47 @@ impl std::fmt::Debug for ContentManager {
 }
 
 impl ContentManager {
-    /// Opens the manifest in `settings.content_dir`, with the DLC entries next to it
-    /// ([`ContentManifest::read_from_dir_with_dlc`]), and scans what is installed.
+    /// Opens the manifest in `settings.content_dir` and scans what is installed.
+    ///
+    /// A signed adopted manifest in the install directory replaces the packaged one only when
+    /// [`ContentManifest::prefer_adopted`] accepts it. Sidecar DLC next to the packaged manifest,
+    /// then signed chunk entries in the install directory, are applied to whichever manifest wins.
     ///
     /// # Errors
     /// [`ContentError::ManifestMissing`] without a manifest; a newer or broken manifest.
     pub fn open(settings: &ContentSettings) -> Result<Self, ContentError> {
         let _span = tracing::info_span!(target: "regia_asset", "content_mount", phase = "open").entered();
-        // DLC entries next to the manifest join it (spec 40 § 2.4), with their own chunk maps.
-        let manifest = ContentManifest::read_from_dir_with_dlc(&settings.content_dir)?
-            .ok_or(ContentError::ManifestMissing)?;
+        let packaged_bytes = match std::fs::read(settings.content_dir.join(CONTENT_MANIFEST_FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ContentError::ManifestMissing);
+            }
+            Err(e) => return Err(ContentError::Io(e.to_string())),
+        };
+        let packaged_text = std::str::from_utf8(&packaged_bytes)
+            .map_err(|e| ContentError::Format(format!("content manifest: {e}")))?;
+        let packaged = ContentManifest::from_ron_str(packaged_text)?;
+        // Fail closed: a trust record that does not read refuses every manifest update, and an
+        // adopted file cannot replace the packaged one without a key to check it.
+        let (trust, trust_error) = match ContentTrust::read_from_dir(&settings.content_dir) {
+            Ok(trust) => (trust, None),
+            Err(e) => {
+                tracing::error!(target: "regia_asset", "{CONTENT_TRUST_FILE} not read, manifest updates refused: {e}");
+                (None, Some(e.to_string()))
+            }
+        };
+        let mut manifest = if trust_error.is_some() {
+            packaged
+        } else {
+            ContentManifest::prefer_adopted(&settings.install_dir, packaged, &packaged_bytes, trust.as_ref())
+        };
+        // DLC entries next to the packaged manifest join whichever manifest won (spec 40 § 2.4).
+        for warning in manifest.add_dlc_entries(&settings.content_dir) {
+            tracing::warn!(target: "regia_asset", "DLC entry skipped: {warning}");
+        }
+        for warning in manifest.add_signed_chunk_entries(&settings.install_dir, trust.as_ref()) {
+            tracing::warn!(target: "regia_asset", "signed DLC entry skipped: {warning}");
+        }
         let chunk_map = ChunkMap::read_from_dir_with_dlc(&settings.content_dir, &manifest)?;
         let mut manager = Self::from_manifest(manifest, &settings.content_dir, &settings.install_dir)
             .with_chunk_map(chunk_map);
@@ -429,14 +460,8 @@ impl ContentManager {
         if settings.background_verify {
             manager.verify_runner = Some(io_pool_verify_runner());
         }
-        // Fail closed: a trust record that does not read refuses every manifest update.
-        match ContentTrust::read_from_dir(&settings.content_dir) {
-            Ok(trust) => manager.trust = trust,
-            Err(e) => {
-                tracing::error!(target: "regia_asset", "{CONTENT_TRUST_FILE} not read, manifest updates refused: {e}");
-                manager.trust_error = Some(e.to_string());
-            }
-        }
+        manager.trust = trust;
+        manager.trust_error = trust_error;
         Ok(manager)
     }
 
@@ -462,6 +487,9 @@ impl ContentManager {
     /// Fetches the manifest `base_url` offers, checks its signature against [`Self::trust`]
     /// before parsing it, and adopts it ([`Self::adopt_manifest`]); the `http` sources are pointed
     /// at the new build. On any error the running manifest, states and sources are unchanged.
+    /// A verified manifest is written under the install directory for the next [`Self::open`]; an
+    /// unsigned or unchecked one removes any earlier adopted files instead
+    /// ([`ContentManifest::remove_adopted`]).
     ///
     /// It waits for the host (up to its timeouts): for tools, launchers and loading screens, not
     /// for a frame.
@@ -470,7 +498,8 @@ impl ContentManager {
     /// The errors of [`fetch_manifest_trusted`] (`content_signature_invalid`,
     /// `content_signature_missing`, `source_unreachable`, `chunk_base_mismatch`, ...), a trust
     /// record that did not read (`content_signature_invalid`), and those of
-    /// [`Self::adopt_manifest`].
+    /// [`Self::adopt_manifest`]; an IO error when the packaged manifest exists but does not read,
+    /// or when the install-directory files cannot be written or removed.
     pub fn update_from_host(
         &mut self,
         client: &HttpClient,
@@ -484,8 +513,34 @@ impl ContentManager {
         let fetched = fetch_manifest_trusted(client, base_url, &self.manifest, self.trust.as_ref())?;
         let source = HttpSource::with_client(base_url, &fetched.manifest.build_id, client.clone())
             .map_err(ContentError::SourceNotSupported)?;
+        // Refuse before any write, so a chunk that is in use leaves the install directory alone.
+        self.ensure_adoptable(&fetched.manifest)?;
+        // Persist before the running manifest changes. A failed write then leaves states and
+        // sources on the previous build (a later request must not fetch the old folder against
+        // the new hashes).
+        if matches!(fetched.signature, SignatureCheck::Verified { .. }) {
+            // A manager built from an in-memory manifest has no packaged file: the hash of empty
+            // bytes then stands for it. Any other read error fails the update, because a hash
+            // that matches no manifest would drop this adoption at the next open.
+            let packaged_bytes = match std::fs::read(self.content_dir.join(CONTENT_MANIFEST_FILE)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(ContentError::Io(e.to_string())),
+            };
+            ContentManifest::write_adopted(
+                &self.install_dir,
+                &fetched.bytes,
+                &fetched.signature_bytes,
+                &packaged_bytes,
+            )?;
+        } else {
+            // An unverified manifest is not persisted. Remove an earlier signed adoption too, or
+            // the next open would run that older manifest instead of the packaged one.
+            ContentManifest::remove_adopted(&self.install_dir)?;
+        }
         let previous_build_id = self.manifest.build_id.clone();
         let build_id = fetched.manifest.build_id.clone();
+        let signature = fetched.signature.clone();
         let (changed, removed) = self.adopt_manifest(fetched.manifest)?;
         // Every source for the old build's folder now points at the new one.
         let before = self.sources.len();
@@ -493,14 +548,80 @@ impl ContentManager {
         if self.sources.len() != before {
             self.sources.push(Box::new(source));
         }
-        tracing::info!(target: "regia_asset", previous = %previous_build_id, build = %build_id, signature = fetched.signature.label(), "content manifest adopted");
+        tracing::info!(target: "regia_asset", previous = %previous_build_id, build = %build_id, signature = signature.label(), "content manifest adopted");
         Ok(ManifestUpdate {
             previous_build_id,
             build_id,
-            signature: fetched.signature,
+            signature,
             changed,
             removed,
         })
+    }
+
+    /// Fetches a signed `<chunk>.chunk.ron` for the running build, checks its signature, and adopts
+    /// it into the running manifest. The signed entry bytes and their signature are written under
+    /// the install directory before the running manifest changes, so the next [`Self::open`]
+    /// checks those bytes (ADR-14077).
+    ///
+    /// # Errors
+    /// The errors of [`fetch_signed_chunk_entry`], a trust record that did not read, an entry the
+    /// manifest already lists, and those of [`Self::adopt_manifest`].
+    pub fn adopt_signed_dlc_from_host(
+        &mut self,
+        client: &HttpClient,
+        base_url: &str,
+        chunk: &str,
+    ) -> Result<(), ContentError> {
+        if let Some(why) = &self.trust_error {
+            return Err(ContentError::SignatureInvalid(format!(
+                "{CONTENT_TRUST_FILE} did not read ({why}); no chunk entry can be trusted"
+            )));
+        }
+        if self.manifest.chunk(chunk).is_some() {
+            return Err(ContentError::BadParams(format!(
+                "chunk {chunk:?} is already listed"
+            )));
+        }
+        let fetched = fetch_signed_chunk_entry(
+            client,
+            base_url,
+            &self.manifest.build_id,
+            chunk,
+            self.trust.as_ref(),
+        )?;
+        let mut next = self.manifest.clone();
+        next.chunks.push(fetched.entry);
+        next.validate()?;
+        self.ensure_adoptable(&next)?;
+        // The signed entry bytes are what the next open checks. Write them before the running
+        // manifest gains the chunk, so a failed write leaves this manager unchanged.
+        ContentManifest::write_signed_chunk_entry(
+            &self.install_dir,
+            chunk,
+            &fetched.bytes,
+            &fetched.signature_bytes,
+        )?;
+        self.adopt_manifest(next)?;
+        Ok(())
+    }
+
+    /// [`Self::adopt_manifest`]'s refusal checks, before it changes anything.
+    fn ensure_adoptable(&self, manifest: &ContentManifest) -> Result<(), ContentError> {
+        if let Some(name) = self.transfers.keys().chain(self.verifying.keys()).next() {
+            return Err(ContentError::ChunkInUse(name.clone()));
+        }
+        for (name, state) in &self.states {
+            let same = || {
+                manifest
+                    .chunk(name)
+                    .zip(self.manifest.chunk(name))
+                    .is_some_and(|(new, old)| new.hash == old.hash && new.file == old.file)
+            };
+            if state.is_in_flight() || (*state == ChunkState::Mounted && !same()) {
+                return Err(ContentError::ChunkInUse(name.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Replaces the running manifest with `manifest` (already verified by the caller) and rescans
@@ -519,20 +640,7 @@ impl ContentManager {
         manifest: ContentManifest,
     ) -> Result<(Vec<String>, Vec<String>), ContentError> {
         let _span = tracing::info_span!(target: "regia_asset", "content_mount", phase = "adopt").entered();
-        if let Some(name) = self.transfers.keys().chain(self.verifying.keys()).next() {
-            return Err(ContentError::ChunkInUse(name.clone()));
-        }
-        for (name, state) in &self.states {
-            let same = || {
-                manifest
-                    .chunk(name)
-                    .zip(self.manifest.chunk(name))
-                    .is_some_and(|(new, old)| new.hash == old.hash && new.file == old.file)
-            };
-            if state.is_in_flight() || (*state == ChunkState::Mounted && !same()) {
-                return Err(ContentError::ChunkInUse(name.clone()));
-            }
-        }
+        self.ensure_adoptable(&manifest)?;
         let changed: Vec<String> = manifest
             .chunks
             .iter()

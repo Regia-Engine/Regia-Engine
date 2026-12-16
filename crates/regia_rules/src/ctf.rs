@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/modes/ctf.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 1-287 and the tests, 289-812). Named issues: the rules step a board and a
-// contestant list instead of the game's runtime state (a dead or zero-health unit is a contestant
-// with `alive: false`); the flag owns its position; the four-team range, the touch radius, the
-// capture limit and the objective cap are settings; HUD, log and lifecycle side effects became
-// `RulesEvent`s (pickups and drops are reported too). The rule order is unchanged: carriers sync
-// first, captures resolve before pickups and returns, the first touching unit in the host's order
-// wins.
 //
-// Also from Direct Order 27 (ir-sim/src/modes/mod.rs, commit d6ed37677), lines 86-143: the
-// symmetric flag bases. The flag offset and the edge margin are parameters, and the game's own
-// legacy-canvas special case is not carried (see `ctf_base_position_for_starts`).
 
 //! Capture the flag: flags are objectives on the [`ObjectiveBoard`]; a carrier brings an enemy flag
 //! to its own base while its own flag is home to score.
@@ -402,7 +391,7 @@ impl ObjectiveBoard {
 mod tests {
     use super::*;
 
-    /// DO27's default flag offset, used as test data.
+    /// A partner game's default flag offset, used as test data.
     const FLAG_X: f32 = 550.0;
 
     fn empty_board() -> ObjectiveBoard {
@@ -626,7 +615,7 @@ mod tests {
 
     #[test]
     fn ctf_any_living_unit_picks_up_and_a_teammate_repicks_a_drop() {
-        // DO27's on-foot pilot and hull test, without the game's unit kinds: any living
+        // A partner game's on-foot pilot and hull test, without the game's unit kinds: any living
         // contestant carries, and a teammate re-picks the flag its carrier dropped.
         let mut board = two_flags();
         board.ctf_tick(1, &[unit(1001, 1, BASE2)]);

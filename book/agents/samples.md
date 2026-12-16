@@ -4,7 +4,10 @@
 into a folder you choose. It works offline: every template is built from sources bundled in the editor, and the
 samples and extension examples come from the engine checkout the editor runs from (`REGIA_ENGINE_DIR`, or the
 checkout around the executable; ADR-10544). Without a checkout (an installed or downloaded editor) only the project
-templates are listed.
+templates are listed, and a template's copy pins the published engine: every engine dependency is the public
+repository at the tag of the editor's version (`git:<repository>#v<version>`), the source `regia new` pins outside a
+checkout, and no `Cargo.lock` is seeded (ADR-13129). The same holds for New Project in the project browser and for
+`editor.new_project`. Set `REGIA_ENGINE_DIR` to an engine checkout to list its samples and point new projects at it.
 
 A copy never edits the sample in place. **Open** copies the selected entry into `<folder>/<name>` and, when the copy
 is a project (it has a project manifest), opens the copy as the editor's project.
@@ -19,7 +22,8 @@ is a project (it has a project manifest), opens the copy as the editor's project
 | `extension_sample` | `extension_sample/<extension>/<dir>` | `<extension>/samples/<dir>/` of a loaded extension | first paragraph of `<dir>/README.md` |
 
 A picture named `preview.png` in a sample's folder is its preview; without one the row shows the name's initial.
-The `quick` template is not offered (the editor's scaffold does not make it); use `regia new --template quick`.
+The `quick` template is not offered: it is one crate with no game library, which Play in the editor needs (ADR-13129);
+use `regia new --template quick`.
 
 A copy leaves out `target/`, `.git/`, `Saved/` and the editor's per-project state folder, and skips symbolic links.
 A sample that uses the engine workspace's shared dependencies (`version.workspace = true`, `regia = { workspace = true }`,

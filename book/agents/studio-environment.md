@@ -94,8 +94,10 @@ refused by `StudioEquirect::new`.
 | `asset` | equirect | a cooked HDR texture (a cooked `.exr` or `.hdr`, BC6H, RGBA16F or ASTC HDR) by project-relative path or asset id, in place of `path` (not both). A cube map is resampled to an equirect four faces wide. |
 | `scale` | equirect | multiplies every texel, default 1; must remain finite and positive as `f32` |
 | `authority` | all | `"atmosphere"` (the default) or `"studio"`: see the environment authority above; applied before the install |
+| `yaw` | all | the lookup rotation in radians around world +Y, wrapped to `[0, 2π)`; turns the lighting without rebaking (see below), default 0 |
+| `yaw_camera_relative` | all | measure `yaw` relative to the camera, so the environment turns with the camera, default `false` |
 
-Returns `{ kind, rebuilt, key, base_width, authority, width?, height?, replaced_samples? }`. `rebuilt` is `false` when the
+Returns `{ kind, rebuilt, key, base_width, authority, yaw, yaw_camera_relative, yaw_changes, width?, height?, replaced_samples? }`. `rebuilt` is `false` when the
 installed environment already had these parameters. `key` is the cache key as 16 hex digits, `null`
 for `none`. `replaced_samples` counts non-finite or negative image samples read as 0, including
 products that overflow after scaling. A cube's resampled image is checked against the 8192 × 4096
@@ -236,6 +238,18 @@ the plane. The plane costs a few instructions per pixel and no new map.
   reflection lobe (probe specular) reads the same probes, so a metal object reflects the plane's light where it
   reflects straight down. A baked volume keeps the form-factor swap of ADR-2000.
 
+## The unlit material's color space
+
+An unlit surface (glTF `KHR_materials_unlit`, `LabMaterial::unlit`) leaves the forward shader
+early: it writes its linear base colour sRGB-encoded, with **no lighting, no exposure, no tonemap
+and no post stack**. The colour is display-referred, so two exposures and the post on or off leave
+it byte-identical; the HDR display stage (`FrameRenderer::set_display_headroom`) treats it as an
+already-encoded value, not scene radiance. A downstream model viewer that mixes an unlit
+backdrop or overlay with a lit subject must therefore not fold the unlit pixels into a
+scene-referred sum: they are in a different space from the `diffuse_ibl` / `specular_ibl` terms
+above. `crates/regia_render/tests/studio_terms.rs` pins the contract
+(`the_unlit_material_is_display_referred_and_skips_exposure_and_post`).
+
 ## Seeing what the environment lights
 
 Two debug views show this light apart from the rest of the frame. `render.set_debug_view` sets them
@@ -245,13 +259,20 @@ on the runtime (the editor's `viewport.render` takes the same names as `debug_vi
 | Mode | Shows |
 |---|---|
 | `image_light` | Only the image-based light, diffuse and specular with their occlusion, through the frame's exposure: no sun, no local lights, no emission |
+| `diffuse_ibl` | Only the image-based light's **diffuse** term (irradiance × occlusion), scene-referred: no specular reflection, no sun, no local lights, no emission |
+| `specular_ibl` | Only the image-based light's **specular** term (the prefiltered reflection and the enclosure bounce with their occlusion), scene-referred: no diffuse, no sun, no local lights, no emission |
 | `image_light_occlusion` | What occludes it: **red** diffuse visibility, **green** specular visibility, **blue** the share of the image the ground plane replaced |
 
-Both draw through the frame's exposure and tonemap, so the occlusion view's channels read as shades,
-not exact values; `FrameRenderer::request_hdr_capture` returns them over the exposure. Probe GI and
-baked GI replace the sky term where they cover, and the view shows what replaced it. `DebugViewMode`
-has both as `ImageLight` and `ImageLightOcclusion`; a host sets the `DebugView` resource, or
-`FrameRenderer::set_image_light_view` when it drives the renderer itself.
+The two term views keep their values as linear radiance (the frame's photometric units), so they
+sum to `image_light` in scene space: `diffuse_ibl + specular_ibl == image_light`, before the
+exposure, the bloom and the tonemap. Read them with `FrameRenderer::request_hdr_capture` (the
+linear HDR copy is the post stack's input, divided by the pre-exposure) rather than summing the
+tonemapped pixels, whose non-linear encode would not add back. `image_light_occlusion` draws
+through the frame's exposure so its channels read as shades, not exact values;
+`request_hdr_capture` returns them over the exposure. Probe GI and baked GI replace the sky term
+where they cover, and the view shows what replaced it. `DebugViewMode` has all four as
+`ImageLight`, `DiffuseIbl`, `SpecularIbl` and `ImageLightOcclusion`; a host sets the `DebugView`
+resource, or `FrameRenderer::set_image_light_view` when it drives the renderer itself.
 
 `render.set_debug_view { mode, tile_m?, target_px_per_m?, tolerance? }` sets every other mode of
 `render.get_debug_view` the same way. The optional numbers apply to two modes only: `tile_m` to
@@ -294,6 +315,52 @@ of the frame; auto exposure measures the whole frame, background included, so us
 frames compared with each other. It needs a frame with the image light on (`FrameScene::ibl`). On a
 frame with the physical atmosphere (Desktop High, Ultra) the atmosphere's sky covers it unless the
 environment authority is `Studio` (see above).
+
+## Turning the lighting without rebaking: the lookup yaw
+
+The environment's azimuth (the angle around world +Y) is fixed by the bake. `render.set_studio_environment`
+takes an optional `yaw` (radians) that rotates the **lookup** instead: the diffuse irradiance and the
+specular prefilter read a direction rotated by `-yaw`, so the lighting turns while the sky draw's
+background — the environment, a separate solid/gradient/image, a local capture's faces — stays exactly
+where it was. Nothing is rebaked, uploaded or allocated: the maps, their cache `key`, the `gpu_bytes` and
+the local-capture counters are all unchanged, and `yaw_changes` in the result counts the value changes.
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `yaw` | the lookup rotation in radians around world +Y, wrapped to `[0, 2π)` (so `2π` equals `0`) | 0 |
+| `yaw_camera_relative` | measure `yaw` relative to the camera: the camera's yaw adds to it each frame, so the environment turns with the camera and a highlight keeps its screen position as the camera orbits the subject | `false` |
+
+A local reflection capture is world-baked (its faces show the actual scene around its box), so the yaw
+never rotates it; only the environment image light turns. The ground plane is axisymmetric and the
+gradient background is a function of elevation, so neither depends on the yaw. `render.get_studio_environment`
+reports `yaw`, `yaw_camera_relative` and `yaw_changes`. A non-finite `yaw` is refused as `invalid_params`.
+
+```rust,wrap
+# use regia_render::{FrameRenderer, RenderDevice};
+# let renderer: &mut FrameRenderer = todo!();
+renderer.set_studio_env_yaw(std::f32::consts::FRAC_PI_2); // turn the key light a quarter turn
+renderer.set_studio_env_yaw_camera_relative(true); // ...and keep it there as the camera orbits
+```
+
+The studio's key/rim light list is already built as extra directional lights: pass it to
+[`FrameRenderer::set_lights_views`] (the sun plus up to three more directional lights), with
+`extra_shadows` off so the rim lights cast no shadow, beside a separate background under the Studio
+authority:
+
+```rust,wrap
+# use regia_render::{DirectionalLightUniform, EnvironmentAuthority, FrameRenderer, LightsViews};
+# let renderer: &mut FrameRenderer = todo!();
+renderer.set_environment_authority(EnvironmentAuthority::Studio);
+renderer.set_lights_views(&LightsViews {
+    extra_directional: vec![
+        DirectionalLightUniform::new([-0.7, -0.3, -0.6], [1.0, 0.98, 0.95], 18_000.0), // key
+        DirectionalLightUniform::new([0.8, -0.2, 0.2], [0.9, 0.92, 1.0], 9_000.0),  // rim
+        DirectionalLightUniform::new([-0.1, -0.9, 0.0], [0.85, 0.88, 0.95], 6_000.0), // fill
+    ],
+    extra_shadows: [false; 3],
+    ..LightsViews::default()
+});
+```
 
 ## Errors of the methods above
 

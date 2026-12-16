@@ -25,7 +25,7 @@ These are editor methods (registered by `regia_editor::prefab_variant_edit`); pa
 |---|---|---|
 | `editor.create_prefab_variant { base, path, from_entity? }` | edit scene | Writes a new `.variant.ron` (and its `.meta`) on `base`. With `from_entity` (an instance root of the base), the variant keeps that instance's overrides and removed children: "save this instance as a variant". |
 | `editor.prefab_variant { path }` | read | The variant's id, base, `chain` (ids from the variant down to the base prefab), its overrides and the counts of its other edits. |
-| `editor.set_variant_override { path, target, component, field?, value? }` | edit scene | Sets one override (`field` defaults to `"."`, the whole component; `value` is RON text, a JSON number or bool is used as is) or, with `value` null or left out, clears it. Writes the file and rebuilds every live instance of the variant and of the variants built on it. |
+| `editor.set_variant_override { path, target, component, field?, value?, via? }` | edit scene | Sets one override (`field` defaults to `"."`, the whole component; `value` is RON text, a JSON number or bool is used as is; optional `via` is an array of ancestor local id guids, outermost first, targeting one copy of a prefab nested more than once) or, with `value` null or left out, clears it. Writes the file and rebuilds every live instance of the variant and of the variants built on it. |
 | `editor.prefab_apply_override { entity, component, field?, target? }` | edit scene | The inspector's Apply on one override of an instance: writes the value into the instance's `.prefab.ron`, or into its `.variant.ron` for an instance of a variant (below). Answers `{ edited, undo_depth, file }` (`file`: project-relative, `null` for the session-only Apply). `target` (`nested`, `outer`, `variant`, `base`) writes into an explicit target instead of the default ([Prefab overrides](prefabs.md), ADR-7790); errors `apply_target_unknown`, `apply_target_invalid`. |
 
 In the editor (ADR-7614): the Outliner's row menu on a prefab instance has *Create variant…* (a dialog asks for the
@@ -126,18 +126,14 @@ Two instance edits work on plain prefabs too (spec 14 § A3, ADR-7203):
   restores the file bytes, the override and the values. A prefab registered only in code (no file) keeps
   the older session-only Apply.
 - Apply on an instance of a variant (ADR-7263) moves the instance's override into the variant's own
-  `.variant.ron` (its `base.overrides`, replacing an override of the same field), atomically and in the
-  current format; the base `.prefab.ron` is not touched. Every other instance of the variant, or of a
-  variant built on it, takes the value unless it (or a variant step above) overrides that field; instances
-  of the base do not change. One undo restores the variant bytes, the override and the values. An override
-  on a prefab nested inside the variant instance goes into the variant's edit list too (KI-ED-033): a variant
-  step's override reaches the nested entity of that local id, after the nested record's own overrides, and
-  `variant` is the default target for it. When the base nests that prefab more than once, the local id names
-  every copy, so `variant` is not offered for that override and the default Apply is refused
-  (`prefab_apply_failed`; apply it to the nested prefab or the base). Scene format 16 (ADR-12507) gives an
-  override a `via` path (local ids of the target's ancestors, outermost first) that picks one copy, and the
-  loader honors it in files written by hand or by an agent; the editor's Apply
-  does not write `via` yet, so this refusal stays until it does.
+  `.variant.ron` (its `base.overrides`, replacing an override of the same target, field and `via`), atomically and in the
+  current format; the base `.prefab.ron` is not touched. Every other live copy of the variant, or of a
+  variant built on it, matching the same `via` path takes the value unless it (or a variant step above) overrides that field;
+  instances of the base and non-matching nested twins do not change. One undo restores the variant bytes, the override and
+  the values. An override on a prefab nested inside the variant instance (two or more levels deep, including when the base
+  nests the same prefab more than once) goes into the variant's edit list too: `variant` is the default target, and when
+  the local id is ambiguous below the variant instance, Apply writes `via` (local ids of the target's nested-instance
+  ancestors, outermost first; scene format 16 / prefab-variant format 2, ADR-12507, ADR-14155) so only that copy changes.
 
 `editor.prefab_apply_override` answers errors with `data.reason`: `not_prefab_instance`, `override_absent`
 (`NOT_FOUND`, `F0003`: the entity is not in an instance, or that field has no override), and

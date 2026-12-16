@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! `hull_terms`: a DO27 vehicle parked on its map, seen from the side away from the sun, read
+//! `hull_terms`: a partner vehicle parked on its map, seen from the side away from the sun, read
 //! back as linear HDR and averaged over the hull's pixels (the case it was written for: the
 //! black Remora hull on Bore Twelve).
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> hull_terms --out <dir> [--asset remora_europa]
+//! REGIA_PARTNER_CONTENT=<partner-content> hull_terms --out <dir> [--asset remora_europa]
 //!     [--cam <name>:<azimuth° from the sun>:<distance m>:<eye height m>]...
 //!     [--point <dx>,<dy>,<dz>:<lumens>:<radius m>]... [--size 960x540] [--frames 14]
 //!     [--tex 2048] [--tag base]
@@ -12,7 +12,7 @@
 //!
 //! Cameras stand around the hull's bounds centre: azimuth 0 looks at the sunlit side, 180 at
 //! the side away from the sun; they aim at the centre. `--point` adds a shadowless point light
-//! at an offset from the bounds centre (a host's hull light). The default cameras are DO27's
+//! at an offset from the bounds centre (a host's hull light). The default cameras are a partner game's
 //! `cam ship 16 2 <az>` framings at 180 (shadow side), 90 and 0, plus a low one under the belly.
 //!
 //! Per camera: `<dir>/<tag>_<asset>_<cam>.png` and one line on stdout and in `<dir>/terms.csv`
@@ -228,8 +228,8 @@ fn ray_hits_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> bool {
 
 #[allow(clippy::too_many_lines)] // argument parsing, placement, then one render per camera
 fn run(args: &[String]) -> Result<(), LookdevError> {
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let out = PathBuf::from(
         value(args, "--out").ok_or_else(|| LookdevError::Config("--out <dir> is required".into()))?,
     );
@@ -261,9 +261,9 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     };
     let terrain = planets.get(asset.planet, options.terrain_resolution)?;
     let content_map = terrain
-        .do27
+        .partner
         .as_deref()
-        .ok_or_else(|| LookdevError::Config("the map has no DO27 content".into()))?;
+        .ok_or_else(|| LookdevError::Config("the map has no partner content".into()))?;
     let toward_sun = Vec3::from_array(content_map.map.sun.toward);
     let anchor = content_map
         .cameras

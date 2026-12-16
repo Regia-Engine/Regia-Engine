@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! [`HudLayer`]: screen anchors and the usual HUD element kinds as [`Draw2dList`] calls (P-06).
 //!
-//! The element set was derived from Direct Order 27's CPU HUD raster
-//! (`shell-regia/game/src/hud/raster.rs`, commit c9513623f, read as requirements only): panels,
-//! edge-fading scrims and veils, halos, strips, bars, lines, corner brackets, rings and discs,
-//! outlines, crosshairs, plus marks, pointers, text left / centre / right of its anchor, labelled
+//! Elements include panels, edge-fading scrims and veils, halos, strips, bars, lines, corner brackets, rings and discs,
+//! outlines, crosshairs, plus marks, pointers, text left / center / right of its anchor, labeled
 //! blocks and image cells. Each one is a few instances of the instanced draw list, so a full HUD
 //! is one draw call and, with dirty regions on, only the tiles of the elements that changed are
 //! redrawn. Filled marks (triangles, diamonds, arrow heads, light cones) are filled-triangle
@@ -330,7 +328,7 @@ impl<'a> HudLayer<'a> {
         self.list.push_text(fonts, run, Vec2::new(x, at.y), color);
     }
 
-    /// A labelled block: a filled box with the run centred in it.
+    /// A labeled block: a filled box with the run centred in it.
     pub fn block(
         &mut self,
         rect: PxRect,

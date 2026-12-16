@@ -202,6 +202,8 @@ mod alloc_count;
 pub mod vehicle_track;
 // The vehicle tuning proving ground: scripted accel and skid-pad runs (ADR-9760).
 pub mod vehicle_proving;
+// Feel recordings of proving and handling runs, built-in feel scenarios, the in-game recorder (ADR-14792).
+pub mod feel;
 // Physics v2 ragdoll skeleton bridge, editor-free asset, and animation blending (ADR-14307).
 pub mod ragdoll_v2;
 // The internal backend seam: the facade reaches the simulation through traits with rapier as the one implementation (ADR-14239).
@@ -212,3 +214,11 @@ pub mod prediction;
 /// The per-step capture hook for a physics recorder (spec 15 "Capture hook").
 #[cfg(feature = "capture")]
 pub mod capture;
+// Change-tracking wrappers for `PhysicsWorld::bodies`/`colliders`: every mutable path feeds the phys_v2 dirty set (ADR-15225).
+pub mod tracked_sets;
+pub use tracked_sets::{TrackedBodySet, TrackedBroadPhase, TrackedColliderSet, TrackedIslandManager};
+
+pub mod presentation;
+// The physics recorder: per-step captures for scrubbing and inspection (ADR-15296).
+pub mod recorder;
+pub use recorder::{PhysicsRecorder, PhysicsRecorderPlugin};

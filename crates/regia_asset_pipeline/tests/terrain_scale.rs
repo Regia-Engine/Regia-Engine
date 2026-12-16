@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Scale acceptance for the photoreal terrain (spec 26 § 1 + § 6).
 //!
-//! The 4096² visual heightfield covers the DO27 1280 m extent. Shading in this test is the
+//! The 4096² visual heightfield covers the partner game 1280 m extent. Shading in this test is the
 //! in-memory RGBA8 `set_material` path. The 8K mask pair is cooked by
 //! `cook_tiled_texture` (the terrain-data KTX2 path) and pulled through `TileCache`.
 //! A full 8192² BC7 cook is the same function; its wall time (~114 s, ~837 MiB RSS) is
@@ -39,11 +39,11 @@ fn device() -> &'static regia_render::RenderDevice {
     })
 }
 
-/// Analytic 4096² heightfield over the DO27 1280 m extent (~0.31 m/texel). No erosion:
+/// Analytic 4096² heightfield over the partner game 1280 m extent (~0.31 m/texel). No erosion:
 /// the crack test only needs a surface that selects more than one CDLOD level.
-fn do27_visual() -> TerrainMap {
+fn partner_visual() -> TerrainMap {
     let n = 4096u32;
-    let world = regia_terrain::DO27_WORLD_WIDTH_M;
+    let world = 1280.0;
     let mut heights = Vec::with_capacity((n * n) as usize);
     for row in 0..n {
         let z = row as f32 / (n - 1) as f32 * world - world * 0.5;
@@ -88,9 +88,9 @@ fn is_magenta(p: &[u8]) -> bool {
 /// Magenta background must not leak through a 4096² surface at a CDLOD level boundary.
 #[test]
 fn forty_ninety_six_level_boundary_leaks_no_magenta() {
-    let map = do27_visual();
+    let map = partner_visual();
     assert_eq!(map.width(), 4096);
-    assert_eq!(map.world_width(), regia_terrain::DO27_WORLD_WIDTH_M);
+    assert_eq!(map.world_width(), 1280.0);
     let layers = two_layers();
     let config = CdlodConfig::with_grid_size(16);
     let root_level = 8u32;
@@ -401,7 +401,7 @@ fn mask_pair_cooks_to_ktx2_and_the_package_fits() {
     );
     assert_eq!(budget.profiles[2].budget_bytes, 1024 * 1024 * 1024);
 
-    let frames = regia_terrain::do27_gpu_budgets();
+    let frames = regia_terrain::partner_gpu_budgets();
     assert_eq!(frames[0].gpu, "RTX 5090");
     assert!(frames[0].terrain_pass_ms <= 2.5);
     assert!(frames[1].terrain_pass_ms <= 2.5);

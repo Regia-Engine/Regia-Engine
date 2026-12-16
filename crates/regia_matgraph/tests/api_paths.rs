@@ -151,6 +151,9 @@ fn a_graph_with_switches_functions_and_shading_round_trips_through_ron() {
         FunctionSource::Inline(MaterialFunction {
             format_version: MATFUNC_FORMAT_VERSION,
             name: s("pass"),
+            category: String::new(),
+            description: String::new(),
+            expose_to_library: false,
             inputs: Vec::new(),
             nodes: BTreeMap::from([(s("one"), Node::Float(1.0))]),
             outputs: BTreeMap::from([(s("out"), s("one"))]),
@@ -242,6 +245,9 @@ fn resolving_function_files_inlines_them_and_reports_bad_ones() {
         FunctionSource::Inline(MaterialFunction {
             format_version: MATFUNC_FORMAT_VERSION,
             name: s("inline"),
+            category: String::new(),
+            description: String::new(),
+            expose_to_library: false,
             inputs: Vec::new(),
             nodes: BTreeMap::from([(s("k"), Node::Float(2.0))]),
             outputs: BTreeMap::from([(s("out"), s("k"))]),

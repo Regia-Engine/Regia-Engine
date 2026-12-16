@@ -16,7 +16,7 @@ ADR-279 and ADR-281) and how an agent checks it.
   At runtime, a lookup cell whose corners carry such a code uses only the corners on the receiver's side of
   the wall. A doorway leaves some segments open, so the two sides stay joined there and light comes in through
   the door only.
-- **Interiors.** A brick inside a DO27 interior that is not `sky_open` (the hangar, the hab) is written with the
+- **Interiors.** A brick inside a partner game interior that is not `sky_open` (the hangar, the hab) is written with the
   INTERIOR flag: inside it the terrain layer's outdoor light is skipped (ADR-281). The borehole shaft is
   `sky_open` and gets sky from above. An interior with `openings` is INTERIOR as a whole in v0.2.0.
 - **Sealed rooms see no sky** in the trace itself: their rays hit the walls.

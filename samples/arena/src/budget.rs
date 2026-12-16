@@ -84,6 +84,8 @@ fn budget_fill_def() -> VfxSystemDef {
             bounds: None,
             budget: BURST,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "fill".to_string(),

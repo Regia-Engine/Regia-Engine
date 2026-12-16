@@ -73,6 +73,7 @@ struct FragmentOutput {
 struct GraphMaterial {
     standard: array<vec4<f32>, 22>,
     graph: array<vec4<f32>, 16>,
+    shared_bases: vec4<u32>,
 }
 // `MATERIAL_SSBO`: the material record in storage (`regia_render::bindless`, ADR-316).
 #ifdef MATERIAL_SSBO
@@ -88,6 +89,7 @@ struct GraphMaterial {
 @group(2) @binding(6) var detail_tex: texture_2d<f32>;
 @group(2) @binding(7) var detail_normal: texture_2d<f32>;
 @group(2) @binding(8) var aux_tex: texture_2d<f32>;
+@group(2) @binding(9) var<uniform> shared_params: array<vec4<f32>, 1024>;
 fn graph_clock() -> vec4<f32> {
     if (frame.clock_live.x > 0.5) {
         return frame.clock;

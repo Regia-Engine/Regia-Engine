@@ -679,7 +679,7 @@ The defaults of § 6.2 work without data. Overrides need two frozen-format bumps
   an ORM map's blue channel is glTF metallic and existing maps must not be reinterpreted; terrain is never metallic,
   so the channel is otherwise unread. The migrator rewrites the version only.
 
-Both follow `12-assets.md` § 4a (DO27 content is produced in parallel: the migrators are tested on a v3 sample of each).
+Both follow `12-assets.md` § 4a (partner content is produced in parallel: the migrators are tested on a v3 sample of each).
 
 ## 8. Agent-protocol surface
 
@@ -925,7 +925,7 @@ Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or s
 
 1. **Look sign-off.** The wet, puddle and snow looks need the owner's by-eye review against the reference plates before
    their defaults freeze (phase B4).
-2. **Per-level weather.** Is the project `config/weather.ron` `start` enough for DO27-style maps, or should a level carry
+2. **Per-level weather.** Is the project `config/weather.ron` `start` enough for partner-style maps, or should a level carry
    its weather (a `.level.ron` bump)? The spec assumes the former until asked.
 3. **Fog coupling default.** On by default (rain and snow thicken the air). A game that hand-tunes its fog per weather
    turns it off in the config.

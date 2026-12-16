@@ -1,7 +1,7 @@
 #!/bin/sh
 # Determinism legs (ADR-10568): run every staged test executable of one leg. POSIX sh only, so it runs on
 # Android (mksh/toybox), SteamOS, Git-Bash and under qemu-aarch64. Layout next to this script (legs.sh build):
-#   bin/<suite>__<target>-<hash>[.exe], goldens/<suite>/, fixtures/t3-vectors/, fixtures/do27/, stage-skips.txt
+#   bin/<suite>__<target>-<hash>[.exe], goldens/<suite>/, fixtures/t3-vectors/, fixtures/partner/, stage-skips.txt
 # Usage: sh run-stage.sh [check|bless|timing] [threads] [binary glob]
 #   RUNNER=qemu-aarch64 sh run-stage.sh check   runs each binary under qemu user mode.
 # Logs go to logs/<mode>.log next to this script; logs/ is what `legs.sh summarize` reads.
@@ -50,11 +50,11 @@ for b in "$D"/bin/*; do
   # shellcheck disable=SC2086
   if [ -d "$G" ]; then
     REGIA_BLESS=$BLESS REGIA_DET_GOLDEN_DIR="$(winpath "$G")" REGIA_WORLD_GEOM_FIXTURES="$(winpath "$D/fixtures/t3-vectors")" \
-      REGIA_WORLD_GEOM_DO27_FIXTURES="$(winpath "$D/fixtures/do27")" \
+      REGIA_WORLD_GEOM_PARTNER_FIXTURES="$(winpath "$D/fixtures/partner")" \
       TMPDIR="$D/tmp" TMP="$(winpath "$D/tmp")" TEMP="$(winpath "$D/tmp")" $RUNNER "$b" --nocapture --test-threads="$THREADS" $SKIPS 2>&1
   else
     REGIA_BLESS=$BLESS REGIA_WORLD_GEOM_FIXTURES="$(winpath "$D/fixtures/t3-vectors")" \
-      REGIA_WORLD_GEOM_DO27_FIXTURES="$(winpath "$D/fixtures/do27")" \
+      REGIA_WORLD_GEOM_PARTNER_FIXTURES="$(winpath "$D/fixtures/partner")" \
       TMPDIR="$D/tmp" TMP="$(winpath "$D/tmp")" TEMP="$(winpath "$D/tmp")" $RUNNER "$b" --nocapture --test-threads="$THREADS" $SKIPS 2>&1
   fi
   echo "=== regia-leg-rc $n $?"

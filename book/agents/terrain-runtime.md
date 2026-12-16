@@ -94,7 +94,7 @@ point inside the hole.
 - `width`, `height`: the rectangle in samples (at most 2048 × 2048 per patch).
 - exactly one of `heights` (meters, row-major, X fastest), `samples` (16-bit values, the
   simulation's own numbers), `fill` (one height for every sample) or `heights_mm` (absolute
-  integer millimeters, the DO27 contract's `HeightEdit`; see below).
+  integer millimeters, the partner contract's `HeightEdit`; see below).
 - `budget`: samples written per frame from now on (default 65 536). Alone, it only sets the
   budget.
 
@@ -129,9 +129,9 @@ budget. Every band is:
 
 An idle queue costs nothing beyond one check per frame.
 
-### The DO27 contract: `heights_mm` and `TerrainHeightEdits` (ADR-7585)
+### The partner contract: `heights_mm` and `TerrainHeightEdits` (ADR-7585)
 
-`heights_mm` sends what DO27's simulation sends (spec 25 § 7.4): absolute heights in integer
+`heights_mm` sends what a partner game's simulation sends (spec 25 § 7.4): absolute heights in integer
 millimeters, row-major, row 0 at the map's -Z edge. They go through
 `regia_terrain::TerrainHeightEdits` (the Rust handle a host uses, a thin adapter over the same
 queue): each value becomes the map's 16-bit sample in `f64` (the same on every machine), at most
@@ -297,12 +297,12 @@ A `TerrainMap` is vertex-centered: sample `i` of `n` sits at
 `i / (n - 1) * world_width - world_width / 2`, plus the map's **grid origin** (ADR-8179). The
 origin is `[0, 0]` by default, which is the mapping every earlier release drew, bit for bit. A
 host whose simulation grid is **cell-spaced** (sample `i` of `n` at `(i - n / 2) * W / n`,
-sample `n / 2` on the world origin, as DO27's simulation is) matches it with:
+sample `n / 2` on the world origin, as a partner game's simulation is) matches it with:
 
 - `world_width' = W * (n - 1) / n`, so the spacing is `W / n`, and
 - `TerrainMap::with_grid_origin([-0.5 * W / n; 2])`, so sample `n / 2` lands on 0.
 
-Worked example, DO27's 1280 m map at 4096 samples: `world_width' = 1280 * 4095 / 4096 =
+Worked example, a partner game's 1280 m map at 4096 samples: `world_width' = 1280 * 4095 / 4096 =
 1279.6875` m, spacing 0.3125 m, grid origin `[-0.15625, -0.15625]`. The map then spans
 `-640 ..= 639.6875` m on X and Z. Without the origin every drawn and collided sample sits
 0.156 m toward +X and +Z of the simulation's.
@@ -323,10 +323,10 @@ The origin is not saved with the map (no frozen format changes): the host sets i
 before it builds the collider or links a draw.
 
 **Coarse grids.** A simulation that computes a crater on a coarser cell-spaced grid over the same
-world square (DO27: 256 samples, 5 m) maps it onto the render grid with
+world square (a partner game: 256 samples, 5 m) maps it onto the render grid with
 `regia_terrain::resample_cell_grid_mm(coarse_mm, coarse_side, render_side, &rect)`, in integer
 millimeters: a render sample that coincides with a coarse sample copies it (render sample `16 *
-i` is coarse sample `i` on DO27's grids), the others are the bilinear of the coarse grid at the
+i` is coarse sample `i` on a partner game's grids), the others are the bilinear of the coarse grid at the
 render sample's position (integer weights, rounded to the nearest millimeter, halves up), and the
 grid clamps past its last sample. Divide by 1000 for the `heights` of `terrain.patch_heights`.
 

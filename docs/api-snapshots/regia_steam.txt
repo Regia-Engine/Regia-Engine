@@ -335,6 +335,7 @@ MockSteam::set_input_analog	pub fn set_input_analog(&self, _: &str, _: (f32, f32
 MockSteam::set_input_controller_type	pub fn set_input_controller_type(&self, _: Option<u32>)
 MockSteam::set_input_controllers	pub fn set_input_controllers(&self, _: usize)
 MockSteam::set_input_digital	pub fn set_input_digital(&self, _: &str, _: bool)
+MockSteam::set_input_motion	pub fn set_input_motion(&self, _: Option<crate::input::SteamMotion>)
 MockSteam::set_language	pub fn set_language(&self, _: &str)
 MockSteam::set_offline	pub fn set_offline(&self, _: bool)
 MockSteam::set_restart_required	pub fn set_restart_required(&self, _: bool)
@@ -491,6 +492,7 @@ Steam::timeline_event	pub fn timeline_event(&self, _: &TimelineEvent) -> Result<
 Steam::timeline_log	pub fn timeline_log(&self) -> TimelineLog
 Steam::timeline_mode	pub fn timeline_mode(&self, _: TimelineMode) -> Result<(), SteamError>
 Steam::timeline_state	pub fn timeline_state(&self, _: &str, _: f32) -> Result<(), SteamError>
+Steam::unavailable_reason	pub fn unavailable_reason(&self) -> Option<&'static str>
 Steam::unlock	pub fn unlock(&self, _: &str) -> Result<(), SteamError>
 SteamAccept	pub enum SteamAccept { Anyone, Listed(BTreeSet<SteamId>) }
 SteamAccept impl Clone	derive(Clone)
@@ -528,6 +530,7 @@ SteamBackend::input_controller_type	fn input_controller_type(&self) -> Option<u3
 SteamBackend::input_digital	fn input_digital(&self, _: &str) -> Option<bool> { .. }
 SteamBackend::input_digital_handle	fn input_digital_handle(&self, _: &str) -> Option<u64> { .. }
 SteamBackend::input_init	fn input_init(&self) -> bool { .. }
+SteamBackend::input_motion	fn input_motion(&self) -> Option<crate::input::SteamMotion> { .. }
 SteamBackend::input_read_analog	fn input_read_analog(&self, _: u64) -> Option<(f32, f32)> { .. }
 SteamBackend::input_read_digital	fn input_read_digital(&self, _: u64) -> Option<bool> { .. }
 SteamBackend::is_app_installed	fn is_app_installed(&self, _: AppId) -> Result<bool, SteamError> { .. }
@@ -543,6 +546,7 @@ SteamBackend::restart_app_if_necessary	fn restart_app_if_necessary(&self, _: App
 SteamBackend::show_floating_keyboard	fn show_floating_keyboard(&self, _: &crate::deck_prep::KeyboardRequest) -> Result<(), SteamError> { .. }
 SteamBackend::shutdown	fn shutdown(&self) { .. }
 SteamBackend::timeline	fn timeline(&self, _: &crate::services::TimelineCall) -> Result<(), SteamError> { .. }
+SteamBackend::unavailable_reason	fn unavailable_reason(&self) -> Option<&'static str> { .. }
 SteamDeck	pub struct SteamDeck { pub detected: bool, pub profile: DeckProfile }
 SteamDeck impl Clone	derive(Clone)
 SteamDeck impl Copy	derive(Copy)
@@ -843,6 +847,9 @@ action_prompts	pub fn action_prompts(_: &InputConfig, _: &str, _: &str, _: Glyph
 autocloud_document	pub fn autocloud_document(_: &str) -> String
 backend	pub mod backend
 backend::AppId	pub use AppId
+backend::BUILT_WITHOUT_STEAMWORKS	pub const BUILT_WITHOUT_STEAMWORKS: &str
+backend::INIT_FAILED	pub const INIT_FAILED: &str
+backend::STEAM_LAUNCH_ENV	pub const STEAM_LAUNCH_ENV: [&str; 2]
 backend::SteamBackend	pub use SteamBackend
 backend::SteamError	pub use SteamError
 backend::SteamEvent	pub use SteamEvent
@@ -949,6 +956,14 @@ input::ManifestError	pub use ManifestError
 input::STEAM_INPUT_PAD_DEVICE	pub use STEAM_INPUT_PAD_DEVICE
 input::SteamInputSettings	pub use SteamInputSettings
 input::SteamInputStatus	pub use SteamInputStatus
+input::SteamMotion	pub struct SteamMotion { pub yaw: f32, pub pitch: f32, pub roll: f32, pub up: Option<[f32; 3]> }
+input::SteamMotion impl Clone	derive(Clone)
+input::SteamMotion impl Copy	derive(Copy)
+input::SteamMotion impl Debug	derive(Debug)
+input::SteamMotion impl Default	derive(Default)
+input::SteamMotion impl PartialEq	derive(PartialEq)
+input::SteamMotion::from_raw	pub fn from_raw(_: [f32; 3], _: [f32; 3]) -> Option<Self>
+input::SteamMotion::message	pub fn message(&self, _: u64) -> GamepadMotion
 input::UI_ACTIONS	pub use UI_ACTIONS
 input::action_manifest	pub use action_manifest
 input::action_manifest_file_name	pub use action_manifest_file_name

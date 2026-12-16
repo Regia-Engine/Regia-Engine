@@ -173,17 +173,17 @@ fn test_shipped_thresholds_have_pinned_start_values() {
 #[test]
 fn game_summary_target_and_mark_are_exact_and_include_baseline() {
     let frames = repeated(r#"{"frame_ms":16.0}"#, 300);
-    let game = play("map_a", &frames).replace("regia::summary", "do27::summary");
+    let game = play("map_a", &frames).replace("regia::summary", "partner::summary");
     let baseline = game.replace("16.0", "8.0");
     for key in ["target", "mark"] {
         let mut params = serde_json::json!({
             "logs": [game], "baseline": baseline, "thresholds": GATE_TOML,
         });
-        params[key] = "do27::summary".into();
+        params[key] = "partner::summary".into();
         let result = super::perf_gate(&params).expect("custom selector");
         assert_eq!(result["overall"], "FAIL", "baseline regression must be judged");
         assert!(!result["regressions"].as_array().expect("regressions").is_empty());
-        params[key] = "do27::summ".into();
+        params[key] = "partner::summ".into();
         let result = super::perf_gate(&params).expect("nonmatching selector");
         assert!(result["stats"].as_object().expect("stats").is_empty());
     }

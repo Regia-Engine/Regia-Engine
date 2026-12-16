@@ -70,11 +70,8 @@ fn authored_looks_reach_offscreen_agent_captures() {
     settings.profile.physical_atmosphere = false;
     settings.profile.volumetric_clouds = false;
     settings.profile.volumetric_fog = false;
-    app.insert_resource(settings).insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 0.0,
-        double_sided: true,
-    });
+    app.insert_resource(settings)
+        .insert_resource(Environment::new(false, 0.0).with_double_sided(true));
     app.world_mut().spawn((
         at(5.0),
         Camera {

@@ -21,7 +21,7 @@
 //!
 //! Determinism is per cell: cell `(cx, cz)` draws its randomness from a PCG32 generator seeded
 //! by a SplitMix64-style mix of the rule seed and the cell coordinates, so the placement is
-//! identical for every client, every run and every iteration order (DO27 requirement). All
+//! identical for every client, every run and every iteration order (a partner game requirement). All
 //! arithmetic is `f32` with a fixed operation order; nothing reads the GPU, the clock or the
 //! platform.
 
@@ -428,7 +428,7 @@ pub fn place_cell(
 /// Places every instance of a rule over the whole map, cell by cell (row-major).
 ///
 /// Deterministic: the same rule, map, mask and layers always produce the same vector, on every
-/// client (spec 26 § 1, DO27 requirement).
+/// client (spec 26 § 1, a partner game requirement).
 pub fn place(
     map: &TerrainMap,
     mask: Option<&HolesMask>,

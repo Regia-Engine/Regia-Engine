@@ -1,0 +1,43 @@
+// A `.seq.ron` v7 fold fixture (ADR-14432): nested track folders, particle-effect track,
+// and per-track pre/post curve extrapolation.
+(
+    version: 7,
+    name: "sparks-extrap",
+    fps: 30.0,
+    folders: [
+        (name: "lighting"),
+        (name: "fx", parent: Some("lighting"), collapsed: true),
+    ],
+    tracks: [
+        (
+            name: "lamp-pulse",
+            target: "lamp",
+            property: "intensity",
+            keys: Float([
+                (time: 1.0, value: 0.0),
+                (time: 2.0, value: 10.0),
+            ]),
+            folder: Some("lighting"),
+            pre_extrap: Linear,
+            post_extrap: LoopWithOffset,
+        ),
+        (
+            name: "sparks",
+            target: "emitter_a",
+            keys: Effect([
+                (
+                    effect: "vfx/sparks.vfx.ron",
+                    start: 0.5,
+                    end: 3.5,
+                    offset: 0.25,
+                    seed: 42,
+                    float_params: {"intensity": 2.0},
+                    color_params: {"tint": (1.0, 0.6, 0.2, 1.0)},
+                ),
+            ]),
+            folder: Some("fx"),
+        ),
+    ],
+    markers: [],
+    length: Some(4.0),
+)

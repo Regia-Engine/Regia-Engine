@@ -132,7 +132,12 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
     let names: Vec<_> = panel.file.profiles.iter().map(|p| p.name.clone()).collect();
     let previous = panel.selected.clone();
     egui::ComboBox::from_label(tr!("ed-launch-profiles-profile", "Profile"))
-        .selected_text(panel.selected.as_deref().unwrap_or("Quick launch"))
+        .selected_text(
+            panel
+                .selected
+                .clone()
+                .unwrap_or_else(|| tr!("ed-launch-profiles-quick-launch", "Quick launch")),
+        )
         .show_ui(ui, |ui| {
             ui.selectable_value(
                 &mut panel.selected,
@@ -280,6 +285,35 @@ fn controls(ui: &mut egui::Ui, panel: &mut ProfilesPanel) -> (egui::Response, bo
     (save, delete)
 }
 
+/// Profiling mode for the draft profile. Stored on the session registry, not in the profile file.
+fn profiling_choices(ui: &mut egui::Ui, world: &mut World, profile_name: &str) {
+    use crate::remote_sessions::ProfilingMode;
+    let current = world
+        .get_resource::<crate::remote_sessions::RemoteSessions>()
+        .map(|sessions| sessions.profile_profiling_mode(profile_name))
+        .unwrap_or_default();
+    ui.label(tr!("ed-launch-profiles-profiling", "Profiling"));
+    let choices = [
+        (ProfilingMode::Off, &crate::agent_parity::SESSIONS_PROFILING_OFF),
+        (
+            ProfilingMode::EditorProfiler,
+            &crate::agent_parity::SESSIONS_PROFILING_EDITOR,
+        ),
+        (
+            ProfilingMode::Tracy,
+            &crate::agent_parity::SESSIONS_PROFILING_TRACY,
+        ),
+    ];
+    for (mode, action) in choices {
+        let label = action.label_text();
+        if crate::agent_parity::action_selectable(ui, action, &label, current == mode).clicked()
+            && current != mode
+        {
+            crate::sessions_panel::set_profile_mode(world, profile_name, mode);
+        }
+    }
+}
+
 /// Draws the launch profiles window and applies each save/delete at most once per egui frame.
 #[tracing::instrument(skip_all)]
 pub fn show(ctx: &egui::Context, world: &mut World) {
@@ -295,6 +329,7 @@ pub fn show(ctx: &egui::Context, world: &mut World) {
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let (save, delete) = controls(ui, &mut panel);
+                profiling_choices(ui, world, &panel.draft.name);
                 if save.clicked() {
                     request = Some(json!({"op":"save","profile":panel.draft}));
                 } else if delete {

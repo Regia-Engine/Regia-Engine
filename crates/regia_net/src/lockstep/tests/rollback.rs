@@ -520,6 +520,85 @@ fn a_seat_whose_inputs_miss_the_window_is_not_held_for_and_the_other_seat_runs_f
     );
 }
 
+/// One run of the slow-seat rig for the rollback seat lead: seat 1's uplink is 350 ms (its
+/// round trip, about 23 ticks, is past the frame delay plus twice the window, so the host
+/// releases it). Returns, over the 8 s after an 8 s warm-up: seat 1's inputs merged late, the
+/// window stalls of both seats, and seat 1's lead and release at the end.
+struct SlowSeatRun {
+    late_merged: u64,
+    stalls: [u64; 2],
+    lead: u16,
+    released: bool,
+    common_confirmed: usize,
+}
+
+fn slow_seat_run(rollback_seat_lead: bool) -> SlowSeatRun {
+    let config = LockstepConfig {
+        rollback_seat_lead,
+        max_extra_lead_ticks: 2 + 2 * MAX_ROLLBACK_TICKS,
+        ..fixed_delay(2)
+    };
+    let mut rig = FightRig::new(config, LinkSpec::latency(30), 41);
+    rig.seats[1].up = Pipe::new(LinkSpec::latency(350), 43);
+    rig.run_ms(8_000);
+    let late_then = rig.host.status(rig.now).seats[1].inputs_late_merged;
+    let stalls_then = [rig.seats[0].stalls, rig.seats[1].stalls];
+    rig.run_ms(8_000);
+    let host = rig.host.status(rig.now);
+    let (a, b) = (&rig.seats[0].confirmed, &rig.seats[1].confirmed);
+    let common: Vec<u64> = a.keys().filter(|t| b.contains_key(t)).copied().collect();
+    assert!(
+        common.iter().all(|t| a.get(t) == b.get(t)),
+        "both seats confirm the same states (seat lead {rollback_seat_lead})"
+    );
+    SlowSeatRun {
+        late_merged: host.seats[1].inputs_late_merged - late_then,
+        stalls: [
+            rig.seats[0].stalls - stalls_then[0],
+            rig.seats[1].stalls - stalls_then[1],
+        ],
+        lead: rig.seats[1].seat.extra_lead_ticks(),
+        released: host.seats[1].hold_released,
+        common_confirmed: common.len(),
+    }
+}
+
+/// ADR-14246: a released seat with `rollback_seat_lead` stamps ahead of the frame delay once its
+/// clock sync has no room left, so its inputs reach the host before their frames again. Without
+/// the flag, the seat stays released and nearly every input it sends is merged late (the other
+/// seat mispredicts it every time); with it, the lead takes up the rest of the round trip, the
+/// host holds for the seat again and almost nothing is merged late, and neither seat waits at
+/// the window more than without it.
+#[test]
+fn a_released_rollback_seat_with_a_seat_lead_gets_its_inputs_in_before_their_frames() {
+    let off = slow_seat_run(false);
+    let on = slow_seat_run(true);
+    let frames = 8_000 / FRAME_MS;
+    println!(
+        "seat lead off: {} late merges, stalls {:?}, lead {}, released {}; on: {} late merges, stalls {:?}, lead {}, \
+         released {}",
+        off.late_merged, off.stalls, off.lead, off.released, on.late_merged, on.stalls, on.lead, on.released
+    );
+    assert!(off.released, "without the seat lead the slow seat stays released");
+    assert_eq!(off.lead, 0);
+    assert!(off.late_merged > 300, "off: {} late merges", off.late_merged);
+    assert!(on.lead > 0, "the released seat took a lead");
+    assert!(on.lead <= 2 + 2 * MAX_ROLLBACK_TICKS, "lead {}", on.lead);
+    assert!(
+        on.late_merged * 10 <= off.late_merged,
+        "late merges: {} with the seat lead, {} without",
+        on.late_merged,
+        off.late_merged
+    );
+    for (s, (on_stalls, off_stalls)) in on.stalls.iter().zip(off.stalls).enumerate() {
+        assert!(
+            *on_stalls <= off_stalls + frames / 100,
+            "seat {s} window stalls: {on_stalls} with the seat lead, {off_stalls} without"
+        );
+    }
+    assert!(off.common_confirmed > 300 && on.common_confirmed > 300);
+}
+
 /// KI-NT-038 (ADR-8855): once a seat is released, a loss burst that drops its sample count
 /// does not arm the hold again. The median never comes back inside the window (the uplink
 /// is still 450 ms), so the other seat must not wait out the two-window grace while the

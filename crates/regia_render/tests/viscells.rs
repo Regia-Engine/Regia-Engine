@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Indoor cells and portals, stage 1 (`docs/specs/25-sim-bridge-and-do27.md` § 7.7, ADR-7586),
+//! Indoor cells and portals, stage 1 (`docs/specs/25-sim-bridge.md` § 7.7, ADR-7586),
 //! on a synthetic two-room scene: room A (cell 1) around the origin, room B (cell 2) behind it at
 //! z −8, a 2 m doorway portal at z −4 between them, and (in some tests) a window portal from A to
 //! outdoors (cell 0) at z +4. No walls are modelled: only the cells say what is hidden.
@@ -525,7 +525,7 @@ fn through_the_door_the_frame_equals_the_control_without_cells() {
     );
 }
 
-/// A building root at `at` tagged with `cell` (no mesh of its own), the way DO27's bake places a
+/// A building root at `at` tagged with `cell` (no mesh of its own), the way a partner game's bake places a
 /// building: the cell on the root, the parts spawned as its children.
 fn building_root(app: &mut App, at: (f32, f32, f32), cell: u16) -> Entity {
     app.world_mut()

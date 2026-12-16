@@ -451,8 +451,9 @@ fn migrate_voxel_far(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "not an older voxel far proxy".to_string())
 }
 
-/// Cooked clips (`.fckd` with a clip payload): v1 loads with every morph track unbound, so upgrading
-/// is decode → re-encode at v2 with the cooked header kept.
+/// Cooked clips (`.fckd` with a clip payload): v1 loads with every morph track unbound, v1..v3
+/// load with default curve extrapolation (`Hold`) and point notifies (`duration: None`); upgrading
+/// decodes and re-encodes at the current version with the cooked header kept.
 fn migrate_cooked_clip(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     regia_animation::cooked::migrate_cooked_clip_file(bytes)
 }
@@ -517,9 +518,9 @@ fn migrate_patch(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     bump_ron_version(text, regia::audio::PATCH_VERSION)
 }
 
-/// `.shots.ron`: v1 → v2 only adds the optional `rotation` track and v2 → v3 only allows path and
-/// look-at keys past a shot's end (ADR-8640), so upgrading is load (the loader runs the chain) →
-/// re-save at the current version.
+/// `.shots.ron`: v1 → v2 adds optional `rotation`, v2 → v3 allows path and look-at tail control
+/// keys (ADR-8640), and v3 → v4 allows scalar/rotation tail control keys and optional `takes` /
+/// `active_take` (ADR-14432), so upgrading is load → re-save at the current version.
 fn migrate_shots(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let sequence = regia::framework::shots::ShotSequence::from_ron(text).map_err(|e| e.to_string())?;
@@ -531,9 +532,10 @@ fn migrate_shots(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
 
 /// `.meta` v1 → v2 (ADR-7819): the loader's step turns the `lossless_clips` setting off; v2 → v3
 /// (ADR-10569) drops `support_box` and `sites` from a `fracture` block that named them (a v2 importer
-/// ignored both). A file whose settings the steps leave as they were only needs its version
-/// rewritten (comments and layout kept); one whose settings changed is written back from the
-/// migrated sidecar.
+/// ignored both). v3 → v4 (ADR-14068) stores `BvhRetarget.setup` in settings a v3 file cannot already
+/// name, so that step moves only the version number. A file whose settings the steps leave as they
+/// were only needs its version rewritten (comments and layout kept); one whose settings changed is
+/// written back from the migrated sidecar.
 fn migrate_meta(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let opts = ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
@@ -548,6 +550,48 @@ fn migrate_meta(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
             .map(String::into_bytes)
             .map_err(|e| e.to_string())
     }
+}
+
+/// A functional-test report (`format_version`, `tests`, `build`, `seed`), or `Ok(None)` for other
+/// JSON. `format` and `schema` belong to match-result and the jewelry contracts, which share `.json`.
+fn probe_test_report(bytes: &[u8]) -> Result<Option<u32>, String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(None);
+    };
+    let Some(obj) = value.as_object() else {
+        return Ok(None);
+    };
+    if obj.contains_key("format") || obj.contains_key("schema") {
+        return Ok(None);
+    }
+    if !obj.get("tests").is_some_and(serde_json::Value::is_array) {
+        return Ok(None);
+    }
+    if !obj.get("build").is_some_and(serde_json::Value::is_string) {
+        return Ok(None);
+    }
+    if obj.get("seed").and_then(serde_json::Value::as_u64).is_none() {
+        return Ok(None);
+    }
+    match obj.get("format_version").and_then(serde_json::Value::as_u64) {
+        Some(version) => u32::try_from(version)
+            .map(Some)
+            .map_err(|_| "test-report format_version does not fit u32".to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Test-report v1 → v2 (ADR-7980): `notes` defaults to empty. The loader stamps the current version.
+fn migrate_test_report(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
+    if from != 1 {
+        return Err(format!("no migrator registered from v{from}"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    let report = regia_framework::functional::report::TestReport::from_json(text)?;
+    report
+        .to_json()
+        .map(String::into_bytes)
+        .map_err(|e| e.to_string())
 }
 
 /// `.soft.ron` v1 → v2 (ADR-10405): the loader stamps version 2 and leaves plasticity absent.
@@ -670,6 +714,15 @@ fn migrate_navlanes(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// `asset_collections.ron`: v1 → v2 only adds the optional `parent`, `color` and
+/// `include_children` (ADR-14936), so the step rewrites the version number.
+fn migrate_asset_collections(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    regia_asset::asset_collections::migrate_asset_collections(text)
+        .map(String::into_bytes)
+        .map_err(|e| e.to_string())
+}
+
 /// `config/net.ron`: v1 → v2 adds optional entropy settings (ADR-4854).
 fn migrate_net_settings(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
@@ -776,7 +829,7 @@ fn migrate_holes(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     Ok(out.into_bytes())
 }
 
-/// `.vfx.ron`: the loader runs the v1 → v8 chain (`VfxSystemDef::from_ron`), so upgrading is
+/// `.vfx.ron`: the loader runs the v1 → v9 chain (`VfxSystemDef::from_ron`), so upgrading is
 /// load, then re-save at the current version.
 fn migrate_vfx(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
@@ -784,9 +837,9 @@ fn migrate_vfx(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     def.to_ron().map(String::into_bytes).map_err(|e| e.to_string())
 }
 
-/// `.matgraph.ron`: v1 → v2 (every v2 field is optional), v2 → v3 (adds the `Wind` node),
-/// v3 → v4 (adds the `Noise` node) and v4 → v5 (adds the `Code` node, ADR-7852) only move the
-/// version, so upgrading is load (the loader runs the chain) → re-save at the current version.
+/// `.matgraph.ron`: the loader runs the v1 → v7 migration chain (ADR-14432 adds optional
+/// `shared_param_sets`, `layers`, `SharedParam` and named reroute nodes), so upgrading is load →
+/// re-save at the current version.
 fn migrate_matgraph(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let graph = regia_matgraph::MaterialGraph::from_ron(text).map_err(|e| e.to_string())?;
@@ -794,9 +847,9 @@ fn migrate_matgraph(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     Ok(out.into_bytes())
 }
 
-/// `.matfunc.ron`: v1 → v2 (adds the `Wind` node kind to the node set), v2 → v3 (adds the
-/// `Noise` node, ADR-2318) and v3 → v4 (adds the `Code` node, ADR-7852) only move the version,
-/// so upgrading is load (the loader runs the chain) → re-save at the current version.
+/// `.matfunc.ron`: the loader runs the v1 → v6 migration chain (ADR-14432 adds optional library
+/// metadata and optional function input defaults), so upgrading is load → re-save at the current
+/// version.
 fn migrate_matfunc(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let function = regia_matgraph::MaterialFunction::from_ron(text).map_err(|e| e.to_string())?;
@@ -820,6 +873,15 @@ fn migrate_animgraph(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let graph = regia_animation::AnimGraph::from_ron_str(text).map_err(|e| e.to_string())?;
     let out = graph.to_ron_string().map_err(|e| e.to_string())?;
+    Ok(out.into_bytes())
+}
+
+/// `.drivers.ron`: v1 → v2 adds optional `Curve::{pre, post}` extrapolation (ADR-14432), so
+/// upgrading is load → re-save at v2.
+fn migrate_drivers(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    let set = regia_animation::DriverSet::from_ron_str(text).map_err(|e| e.to_string())?;
+    let out = set.to_ron_string().map_err(|e| e.to_string())?;
     Ok(out.into_bytes())
 }
 
@@ -968,6 +1030,11 @@ fn migrate_uisettings(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     regia_ui::migrate_ui_settings_ron(text).map(String::into_bytes)
 }
 
+/// `content-manifest.ron` v1 → v2 (ADR-14077): v2 adds `sequence` (0 when the v1 file omitted it).
+fn migrate_content_manifest(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
+    regia_asset::content::migrate_content_manifest(bytes, from)
+}
+
 /// `.bake.ron` (GI bake descriptions): v0 files have no `format_version` (read as 0).
 fn read_bake_version(bytes: &[u8]) -> Result<Option<u32>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
@@ -984,9 +1051,10 @@ fn migrate_bake(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// `.logic.ron` v1 → v2 (ADR-8900): v2 only adds the optional `entity_vars` and `world_vars`, so the
-/// file is checked by the loader and only its root `format_version` number is rewritten, every
-/// other byte kept.
+/// `.logic.ron` v1 → v3: v2 adds the optional `entity_vars` and `world_vars` (ADR-8900), v3 the
+/// editor-only `comment_frames` and `reroutes` (ADR-14432). Both steps are additive, so the file is
+/// checked by the loader and only its root `format_version` number is rewritten, every other byte
+/// kept.
 fn migrate_logic(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     if !regia_ai::logic::logic_migration_sources().contains(&from) {
@@ -1020,12 +1088,12 @@ fn migrate_uianim(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
     }
 }
 
-/// `.statetree.ron` v1 → v2: v2 only adds optional fields, so upgrading rewrites the root
-/// `format_version` number and keeps the rest of the file byte for byte
-/// (`regia_ai::state_tree::migrate_ron_v1_to_v2`, spec 38).
+/// `.statetree.ron` v1/v2 → v3: v2 and v3 only add optional fields (v3 adds `enter_bind`,
+/// ADR-14432), so upgrading rewrites the root `format_version` number and keeps the rest of the
+/// file byte for byte (`regia_ai::state_tree::migrate_ron_to_latest`, spec 38).
 fn migrate_statetree(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
-    regia_ai::state_tree::migrate_ron_v1_to_v2(text)
+    regia_ai::state_tree::migrate_ron_to_latest(text)
         .map(String::into_bytes)
         .map_err(|e| e.to_string())
 }
@@ -1218,8 +1286,8 @@ fn migrate_source_lint(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     .ok_or_else(|| "no root `format_version` number".to_string())
 }
 
-/// `input_overrides.ron` v1 (no `format_version`, no `slots`) is a subset of v2: read (the reader
-/// accepts v1) and write back at v2.
+/// `input_overrides.ron` v1 (no `format_version`, no `slots`) and v2 (no gyro sources) are subsets
+/// of the current version: read (the reader accepts both) and write back at the current version.
 fn migrate_input_overrides(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let overrides = regia_input::InputOverrides::from_ron(text)?;
@@ -1252,7 +1320,8 @@ fn unmigrated(
 fn formats() -> Vec<Format> {
     let mut formats = vec![
         // v2 adds the `lossless_clips` import setting; v1 migrates with it off (ADR-7819). v3 adds the
-        // fracture block's `support_box` and `sites`; v2 migrates without them (ADR-10569).
+        // fracture block's `support_box` and `sites`; v2 migrates without them (ADR-10569). v4 adds
+        // `BvhRetarget.setup`; v3 migrates by the version number (ADR-14068).
         Format {
             name: "meta",
             suffixes: &[".meta"],
@@ -1283,7 +1352,8 @@ fn formats() -> Vec<Format> {
         },
         // Runtime UI layouts: v2 adds the menu widgets; v1 → v2 renumbers (ADR-1381). Every later step
         // renumbers too (v8: components, ADR-3147; v9: pictures named by asset path or icon, ADR-3148;
-        // v10: game widgets, ADR-2958; v11: text input options and image fit, ADR-9980).
+        // v10: game widgets, ADR-2958; v11: text input options and image fit, ADR-9980; v12: lobby
+        // widgets, ADR-10499; v13: list selection and named text filters, ADR-14598).
         Format {
             name: "ui",
             suffixes: &[".ui.ron"],
@@ -1381,6 +1451,20 @@ fn formats() -> Vec<Format> {
             migrate: migrate_matfunc,
         },
         Format {
+            name: "matparams",
+            suffixes: &[".matparams.ron"],
+            current: regia_matgraph::MATPARAMS_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: no_migration,
+        },
+        Format {
+            name: "matlayer",
+            suffixes: &[".matlayer.ron"],
+            current: regia_matgraph::MATLAYER_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: no_migration,
+        },
+        Format {
             name: "animgraph",
             suffixes: &[".animgraph.ron"],
             current: regia_animation::ANIMGRAPH_FORMAT_VERSION,
@@ -1403,13 +1487,14 @@ fn formats() -> Vec<Format> {
             regia_animation::SPRING_FORMAT_VERSION,
             VersionSource::Ron,
         ),
-        // Character rig drivers and skeleton profiles (regia_animation, v1).
-        unmigrated(
-            "drivers",
-            &[".drivers.ron"],
-            regia_animation::DRIVERS_FORMAT_VERSION,
-            VersionSource::Ron,
-        ),
+        // Character rig drivers (v2 adds Curve::{pre, post}) and skeleton profiles (v1).
+        Format {
+            name: "drivers",
+            suffixes: &[".drivers.ron"],
+            current: regia_animation::DRIVERS_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_drivers,
+        },
         unmigrated(
             "skelprofile",
             &[".skelprofile.ron"],
@@ -1719,6 +1804,13 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Ron,
             migrate: migrate_render_job,
         },
+        // Batch sequence render queues (regia_agent::render_queue, v1, format batch 4, ADR-14896).
+        unmigrated(
+            "render-queue",
+            &[".render_queue.ron"],
+            regia_agent::render_queue::RENDER_QUEUE_FORMAT_VERSION,
+            VersionSource::Ron,
+        ),
         // The look-review shot list of `seeing.capture_plate` (regia_agent::shot_list, v1, ADR-2463).
         unmigrated(
             "shot",
@@ -2169,13 +2261,22 @@ fn formats() -> Vec<Format> {
             regia_asset::registry::TAG_RULES_FORMAT_VERSION,
             VersionSource::Ron,
         ),
-        // Content Browser collections and favorites (ADR-7759; v1 so far).
+        // The asset path redirect table, `assets/.redirects.ron` (ADR-14445; v1 so far).
         unmigrated(
-            "asset-collections",
-            &["/asset_collections.ron"],
-            regia_asset::asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION,
+            "asset-redirects",
+            &["/.redirects.ron"],
+            regia_asset::redirects::REDIRECTS_FORMAT_VERSION,
             VersionSource::Ron,
         ),
+        // Content Browser collections and favorites (ADR-7759; v2 adds nested, colored
+        // collections, ADR-14936).
+        Format {
+            name: "asset-collections",
+            suffixes: &["/asset_collections.ron"],
+            current: regia_asset::asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_asset_collections,
+        },
         // Named import presets per importer (ADR-7904; v1 so far).
         unmigrated(
             "import-presets",
@@ -2286,7 +2387,7 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Probe(postcard_version),
             migrate: migrate_edit_layers,
         },
-        // The deterministic navmesh (`<map>.detnav`, `NVM2` + u32 version; DO27's cooked mesh copied
+        // The deterministic navmesh (`<map>.detnav`, `NVM2` + u32 version; a partner game's cooked mesh copied
         // whole, ADR-8174): enters at v2, no older version, no migrator.
         unmigrated(
             regia_nav::det::navmesh::NAVMESH_FORMAT,
@@ -2347,12 +2448,13 @@ fn formats() -> Vec<Format> {
             regia_configurator::CONTRACT_MAJOR,
             VersionSource::Probe(jewelry_material_library_version),
         ),
-        unmigrated(
-            regia_configurator::Interface::Build.format_name(),
-            &[".json"],
-            regia_configurator::CONTRACT_MAJOR,
-            VersionSource::Probe(jewelry_build_version),
-        ),
+        Format {
+            name: regia_configurator::Interface::Build.format_name(),
+            suffixes: &[".json"],
+            current: regia_configurator::BUILD_FORMAT_VERSION,
+            source: VersionSource::Probe(jewelry_build_version),
+            migrate: migrate_jewelry_build_file,
+        },
         unmigrated(
             regia_configurator::Interface::ProductPackage.format_name(),
             &[".json"],
@@ -2385,6 +2487,15 @@ fn formats() -> Vec<Format> {
             current: regia_framework::match_results::MATCH_RESULT_FORMAT_VERSION,
             source: VersionSource::Probe(regia_framework::match_results::probe_version),
             migrate: regia_framework::match_results::migrate_match_result,
+        },
+        // Functional-test reports (JSON). Other `.json` files probe as not this format. v1 → v2 adds
+        // optional per-test `notes` (ADR-7980); the loader stamps the version.
+        Format {
+            name: "test-report",
+            suffixes: &[".json"],
+            current: regia_framework::functional::report::TEST_REPORT_FORMAT_VERSION,
+            source: VersionSource::Probe(probe_test_report),
+            migrate: migrate_test_report,
         },
         // Cooked voxel far proxies in the dev cache (`FCKD`-wrapped `FVOX`, ADR-2445); other cooked
         // types sharing the suffix are skipped by the probe. v2 (ADR-2655) adds the sub-voxel
@@ -2752,6 +2863,15 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Ron,
             migrate: migrate_foliage_config,
         },
+        // Content manifest v1 → v2 (ADR-14077): `sequence` defaults to 0. The suffix is the whole
+        // file name, so `content-manifest.adopted.ron` is not claimed.
+        Format {
+            name: "content-manifest",
+            suffixes: &["/content-manifest.ron"],
+            current: regia_asset::content::CONTENT_MANIFEST_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_content_manifest,
+        },
     ];
     // The editor's own files (ADR-7902): their types live in the desktop-only `regia_editor`, so the
     // registry reads the descriptors of `regia_core::editor_formats`. A user-config file is never
@@ -2813,19 +2933,19 @@ fn migrate_riggraph(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
-/// `.model.ron` (spec 127, ADR-10789): v1 is the only version. A v1 file must load
-/// (`ModelingDocumentFile::from_ron`: version, unknown fields, the document rules) and is returned
-/// byte for byte; any other version is `no migrator from model.ron vN`.
+/// `.model.ron` (spec 127, ADR-10789, ADR-14893): v1 migrates to canonical v2 RON (adding empty
+/// `extra_uvs` and `uv_seams`); v2 validates and is returned byte for byte; any other version is
+/// `no migrator from model.ron vN`.
 fn migrate_modeling_document(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
     use regia_asset_pipeline::modeling_document::{
         MODELING_DOCUMENT_FORMAT_VERSION, migrate_modeling_document_ron,
     };
-    if from != MODELING_DOCUMENT_FORMAT_VERSION {
+    if from != 1 && from != MODELING_DOCUMENT_FORMAT_VERSION {
         return Err(format!("no migrator from model.ron v{from}"));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
-    migrate_modeling_document_ron(text).map_err(|e| e.to_string())?;
-    Ok(bytes.to_vec())
+    let migrated = migrate_modeling_document_ron(text).map_err(|e| e.to_string())?;
+    Ok(migrated.into_bytes())
 }
 
 /// `release-chunks.json` (ADR-8404). `Ok(None)` is unused: a file of this name that is not the
@@ -2867,6 +2987,11 @@ jewelry_probes! {
     jewelry_material_library_version => MaterialLibrary,
     jewelry_build_version => Build,
     jewelry_product_package_version => ProductPackage,
+}
+
+/// `jewelry.build` v1 → v2 (ADR-10521): schema id and the v1 cart spelling.
+fn migrate_jewelry_build_file(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
+    regia_configurator::migrate_jewelry_build(bytes)
 }
 
 /// The version of a cooked HLOD voxel table (`Ok(None)` for another cooked type, ADR-3253).
@@ -3316,6 +3441,7 @@ fn upgrade_json(
     files: &[FilePlan],
     moves: &[(PathBuf, PathBuf)],
     build_scripts: &[BuildScriptPlan],
+    root_settings: &RootSettings,
 ) -> Value {
     let ok = plan.problems.iter().all(|p| p.severity == Severity::Warning);
     json!({
@@ -3351,6 +3477,7 @@ fn upgrade_json(
             "manifest": b.manifest(),
             "status": b.status(),
         })).collect::<Vec<_>>(),
+        "root_settings": root_settings_json(root_settings),
     })
 }
 
@@ -3533,7 +3660,7 @@ fn backup_json(args: &UpgradeProjectArgs, report: Option<&BackupReport>) -> Valu
 
 /// [`run`] against an explicit format table (so tests can inject a format with a real migrator).
 fn run_with(args: &UpgradeProjectArgs, formats: &[Format]) -> anyhow::Result<()> {
-    let plan = engine_plan(args);
+    let mut plan = engine_plan(args);
     let mut files = plan_with(&args.project, formats)?;
     // Validate opt-in formats before any backup, cleanup, migration or engine-pin edit.
     // Migration callbacks alone never see current or newer files (ADR-10903).
@@ -3560,6 +3687,8 @@ fn run_with(args: &UpgradeProjectArgs, formats: &[Format]) -> anyhow::Result<()>
     let moves = brand_moves(&args.project, &brand_names());
     let gitignore = gitignore_addition(&args.project, &moves);
     let build_scripts = plan_build_scripts(&args.project);
+    let root_settings = plan_root_settings(args, &plan);
+    plan.problems.extend(root_settings_problems(&root_settings));
 
     for problem in &plan.problems {
         eprintln!(
@@ -3579,7 +3708,14 @@ fn run_with(args: &UpgradeProjectArgs, formats: &[Format]) -> anyhow::Result<()>
         if args.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&upgrade_json(args, &plan, &files, &moves, &build_scripts))?
+                serde_json::to_string_pretty(&upgrade_json(
+                    args,
+                    &plan,
+                    &files,
+                    &moves,
+                    &build_scripts,
+                    &root_settings
+                ))?
             );
         }
         anyhow::bail!("upgrade-project refused (nothing written): {}", errors.join(", "));
@@ -3620,6 +3756,7 @@ fn run_with(args: &UpgradeProjectArgs, formats: &[Format]) -> anyhow::Result<()>
             eprintln!("  .gitignore: {line} would be added (the renamed state directory stays ignored)");
         }
         print_build_script_plans(&build_scripts);
+        print_root_settings(&root_settings);
         if let Some(dir) = &args.backup {
             eprintln!(
                 "  --write would first copy the project's source files to {}/{}",
@@ -3633,7 +3770,7 @@ fn run_with(args: &UpgradeProjectArgs, formats: &[Format]) -> anyhow::Result<()>
             need
         );
         if args.json {
-            let mut doc = upgrade_json(args, &plan, &files, &moves, &build_scripts);
+            let mut doc = upgrade_json(args, &plan, &files, &moves, &build_scripts, &root_settings);
             if args.backup.is_some() {
                 doc["backup"] = backup_json(args, None);
             }
@@ -3720,11 +3857,17 @@ fn run_with(args: &UpgradeProjectArgs, formats: &[Format]) -> anyhow::Result<()>
     if scripts > 0 {
         eprintln!("  {scripts} game executable(s) got the Windows build script or its dependencies");
     }
+    // The build root settings last: they edit the root manifest the edits above may have rewritten
+    // (ADR-14451).
+    let roots = apply_root_settings(args)?;
+    if roots > 0 {
+        eprintln!("  {roots} build root file(s) got the engine's root settings");
+    }
     eprintln!(
         "upgrade-project: migrated {migrated} file(s), backed up {backed_up}, {newer} newer version(s) skipped"
     );
     if args.json {
-        let mut doc = upgrade_json(args, &plan, &files, &moves, &build_scripts);
+        let mut doc = upgrade_json(args, &plan, &files, &moves, &build_scripts, &root_settings);
         if args.backup.is_some() {
             doc["backup"] = backup_json(args, backup.as_ref());
         }
@@ -4670,6 +4813,216 @@ fn apply_build_script_plans(project: &Path, plans: &[BuildScriptPlan]) -> std::i
     Ok(changed)
 }
 
+/// The engine settings Cargo reads only from the build root (ADR-14451): the root manifest's
+/// `[patch.crates-io]` lines and the root `.cargo/config.toml` `[env]` CXXFLAGS and path remaps.
+/// `None` parts are not planned (the directory is not the root of a game that uses the engine).
+#[derive(Debug, Default)]
+struct RootSettings {
+    /// The root `Cargo.toml` patch lines (`Err`: the dependencies could not be read).
+    patch: Option<Result<distribution::PatchAddition, String>>,
+    /// The root `.cargo/config.toml`.
+    config: Option<distribution::root_config::ConfigPlan>,
+}
+
+/// The `--engine` source, when given and valid.
+fn explicit_source(args: &UpgradeProjectArgs) -> Option<EngineSource> {
+    args.engine
+        .as_deref()
+        .and_then(|text| EngineSource::parse(text, engine_version::CURRENT).ok())
+}
+
+/// True when `project` is the build root of a game on the engine: it has a root `Cargo.toml`, is
+/// not an engine tree, and names the engine (or `--engine` moves it).
+fn is_game_build_root(args: &UpgradeProjectArgs) -> bool {
+    let project = &args.project;
+    project.join("Cargo.toml").is_file()
+        && !distribution::is_engine_tree(project)
+        && (args.engine.is_some() || distribution::read_pin(project).is_ok_and(|pin| !pin.sites.is_empty()))
+}
+
+/// Plans [`RootSettings`] for the dry run and `--json`. The root manifest is taken as the engine
+/// pin edits of `plan` leave it; `--write` plans again on the files as they are then.
+fn plan_root_settings(args: &UpgradeProjectArgs, plan: &EnginePlan) -> RootSettings {
+    if !is_game_build_root(args) {
+        return RootSettings::default();
+    }
+    let project = &args.project;
+    let root = match plan.edits.iter().find(|edit| edit.file == "Cargo.toml") {
+        Some(edit) => Ok(edit.text.clone()),
+        None => std::fs::read_to_string(project.join("Cargo.toml")).map_err(|err| err.to_string()),
+    };
+    let explicit = explicit_source(args);
+    let patch = root.and_then(|text| {
+        distribution::engine_patch_addition(project, &text, explicit.as_ref()).map_err(|err| err.message)
+    });
+    let home = regia_templates::user_home_dir();
+    RootSettings {
+        patch: Some(patch),
+        config: Some(distribution::root_config::plan_cargo_config(
+            project,
+            home.as_deref(),
+        )),
+    }
+}
+
+/// The warnings of a [`RootSettings`] plan: a registry engine without patch lines, a CXXFLAGS key
+/// the game set to another value (kept), and blocks left for a hand edit.
+fn root_settings_problems(settings: &RootSettings) -> Vec<Problem> {
+    use distribution::PatchAddition;
+    use distribution::root_config::{BlockStatus, CxxflagsStatus};
+    let mut out = Vec::new();
+    match &settings.patch {
+        Some(Ok(PatchAddition::Registry)) => out.push(Problem::warning(
+            "engine_patch_registry",
+            "the engine comes from a registry, which ships no vendor/ tree: Cargo.toml gets no \
+             [patch.crates-io] lines and the game builds upstream naga and wgpu-hal (no DX12 shader disk \
+             cache, no vendored backend fixes)",
+        )),
+        Some(Ok(PatchAddition::Manual(why))) => {
+            out.push(Problem::warning("engine_patch_manual", why.clone()));
+        }
+        Some(Err(why)) => out.push(Problem::warning("engine_patch_manual", why.clone())),
+        _ => {}
+    }
+    if let Some(config) = &settings.config {
+        let file = distribution::root_config::CARGO_CONFIG;
+        for key in &config.cxxflags {
+            if let CxxflagsStatus::Differs { found } = &key.status {
+                out.push(Problem::warning(
+                    "cxxflags_differs",
+                    format!(
+                        "{file}: {} is \"{found}\", the engine's is \"{}\"; kept (C++ crates may cook \
+                         different bytes from the engine's)",
+                        key.key, key.value
+                    ),
+                ));
+            }
+        }
+        if let BlockStatus::Manual(why) = &config.cxxflags_status {
+            out.push(Problem::warning("cxxflags_manual", why.clone()));
+        }
+        if let BlockStatus::Manual(why) = &config.remap_status {
+            out.push(Problem::warning("path_remap_manual", why.clone()));
+        }
+    }
+    out
+}
+
+/// The `--json` entries of a [`RootSettings`] plan: `engine_patch_table`, `cxxflags_env` and
+/// `path_remap`.
+fn root_settings_json(settings: &RootSettings) -> Vec<Value> {
+    use distribution::PatchAddition;
+    let mut out = Vec::new();
+    if let Some(patch) = &settings.patch {
+        let (status, crates, reason): (&str, Vec<&str>, Option<&str>) = match patch {
+            Ok(PatchAddition::Current) => ("current", Vec::new(), None),
+            Ok(PatchAddition::Add { crates, .. }) => ("add", crates.clone(), None),
+            Ok(PatchAddition::Registry) => ("registry", Vec::new(), None),
+            Ok(PatchAddition::Skipped(why)) => ("skipped", Vec::new(), Some(why)),
+            Ok(PatchAddition::Manual(why)) | Err(why) => ("manual", Vec::new(), Some(why)),
+        };
+        out.push(json!({
+            "kind": "engine_patch_table",
+            "file": "Cargo.toml",
+            "status": status,
+            "crates": crates,
+            "reason": reason,
+        }));
+    }
+    if let Some(config) = &settings.config {
+        let file = distribution::root_config::CARGO_CONFIG;
+        out.push(json!({
+            "kind": "cxxflags_env",
+            "file": file,
+            "status": config.cxxflags_status.as_str(),
+            "keys": config.cxxflags.iter().map(|key| {
+                let found = match &key.status {
+                    distribution::root_config::CxxflagsStatus::Differs { found } => Some(found),
+                    _ => None,
+                };
+                json!({ "key": key.key, "value": key.value, "status": key.status.as_str(), "found": found })
+            }).collect::<Vec<_>>(),
+        }));
+        out.push(json!({
+            "kind": "path_remap",
+            "file": file,
+            "status": config.remap_status.as_str(),
+        }));
+    }
+    out
+}
+
+/// Prints what `--write` would add to the build root.
+fn print_root_settings(settings: &RootSettings) {
+    use distribution::PatchAddition;
+    use distribution::root_config::BlockStatus;
+    if let Some(Ok(PatchAddition::Add { crates, .. })) = &settings.patch {
+        eprintln!(
+            "  Cargo.toml: [patch.crates-io] would gain the engine's {} (ADR-12561)",
+            crates.join(", ")
+        );
+    }
+    if let Some(config) = &settings.config {
+        let file = distribution::root_config::CARGO_CONFIG;
+        if config.cxxflags_status == BlockStatus::Add {
+            let added = config
+                .cxxflags
+                .iter()
+                .filter(|k| k.status == distribution::root_config::CxxflagsStatus::Add)
+                .count();
+            eprintln!("  {file}: [env] would gain {added} engine CXXFLAGS line(s) (ADR-7878)");
+        }
+        if config.remap_status == BlockStatus::Add {
+            eprintln!(
+                "  {file}: the privacy path remaps would be added, this home directory last (ADR-10370)"
+            );
+        }
+    }
+}
+
+/// Writes the build root settings, planned again on the files as they are now (the engine pin
+/// and build-script edits before this may have rewritten the root manifest). The root manifest
+/// and an existing config get a `.bak`; a new config is created. Returns the files written.
+fn apply_root_settings(args: &UpgradeProjectArgs) -> std::io::Result<usize> {
+    use distribution::PatchAddition;
+    if !is_game_build_root(args) {
+        return Ok(0);
+    }
+    let project = &args.project;
+    let mut written = 0;
+    let root = std::fs::read_to_string(project.join("Cargo.toml"))?;
+    match distribution::engine_patch_addition(project, &root, explicit_source(args).as_ref()) {
+        Ok(PatchAddition::Add { text, crates }) => {
+            let backup = replace_with_backup(project, "Cargo.toml", &text)?;
+            eprintln!(
+                "  Cargo.toml: [patch.crates-io] gained the engine's {} (backup: {backup})",
+                crates.join(", ")
+            );
+            written += 1;
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("  Cargo.toml: engine patch lines not added: {}", err.message),
+    }
+    let home = regia_templates::user_home_dir();
+    let config = distribution::root_config::plan_cargo_config(project, home.as_deref());
+    if let Some(text) = &config.text {
+        let rel = distribution::root_config::CARGO_CONFIG;
+        let path = project.join(rel);
+        if path.is_file() {
+            let backup = replace_with_backup(project, rel, text)?;
+            eprintln!("  {rel}: engine root settings added (backup: {backup})");
+        } else {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_atomic(&path, text.as_bytes())?;
+            eprintln!("  {rel}: created with the engine root settings");
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5527,7 +5880,11 @@ mod tests {
         let mut found: Vec<(&str, u32, u32)> =
             before.iter().map(|p| (p.format, p.found, p.current)).collect();
         found.sort_unstable();
-        assert_eq!(found, [("logic", 1, 2), ("uianim", 1, 2), ("uianim", 1, 2)]);
+        let logic_cur = regia_ai::logic::LOGIC_FORMAT_VERSION;
+        assert_eq!(
+            found,
+            [("logic", 1, logic_cur), ("uianim", 1, 2), ("uianim", 1, 2)]
+        );
         let args = UpgradeProjectArgs {
             project: project.clone(),
             write: true,
@@ -5544,7 +5901,7 @@ mod tests {
         );
         assert_eq!(
             logic,
-            logic_v1.replacen("format_version: 1", "format_version: 2", 1),
+            logic_v1.replacen("format_version: 1", &format!("format_version: {logic_cur}"), 1),
             "only the number changed"
         );
         assert_eq!(
@@ -6014,7 +6371,7 @@ mod tests {
     #[test]
     fn every_format_with_older_versions_has_a_migrator() {
         // Theme and bake files start at v0 (no version field); the deterministic navmesh enters at
-        // DO27's v2 (no Regia v1 file exists, ADR-8174); every other format at v1.
+        // a partner game's v2 (no Regia v1 file exists, ADR-8174); every other format at v1.
         let first = |name: &str| match name {
             "theme" | "bake" | "prefab-variant" | "profile-capture" | "audio-buses" | "fog-sight" => 0,
             "nav-det-navmesh" => regia_nav::det::navmesh::NAVMESH_VERSION,
@@ -6056,6 +6413,8 @@ mod tests {
             ("matgraph", regia_matgraph::MATGRAPH_FORMAT_VERSION),
             ("matinst", regia_matgraph::MATINST_FORMAT_VERSION),
             ("matfunc", regia_matgraph::MATFUNC_FORMAT_VERSION),
+            ("matparams", regia_matgraph::MATPARAMS_FORMAT_VERSION),
+            ("matlayer", regia_matgraph::MATLAYER_FORMAT_VERSION),
             ("animgraph", regia_animation::ANIMGRAPH_FORMAT_VERSION),
             ("animedit", regia_animation::ANIMEDIT_FORMAT_VERSION),
             ("spring", regia_animation::SPRING_FORMAT_VERSION),
@@ -6094,6 +6453,10 @@ mod tests {
             ("slots", regia_animation::SLOTS_FORMAT_VERSION),
             ("montage-variant", regia_animation::MONTAGE_VARIANT_FORMAT_VERSION),
             ("render-job", regia_agent::render_job::RENDER_JOB_FORMAT_VERSION),
+            (
+                "render-queue",
+                regia_agent::render_queue::RENDER_QUEUE_FORMAT_VERSION,
+            ),
             ("shot", regia_agent::shot_list::SHOT_LIST_FORMAT_VERSION),
             ("cloth", regia::physics::cloth::asset::CLOTH_FORMAT_VERSION),
             ("soft", regia::physics::cloth::asset::SOFT_FORMAT_VERSION),
@@ -6226,6 +6589,10 @@ mod tests {
             ("data-table", regia_asset::data_table::DATA_TABLE_FORMAT_VERSION),
             ("asset-tags", regia_asset::registry::TAG_RULES_FORMAT_VERSION),
             (
+                "asset-redirects",
+                regia_asset::redirects::REDIRECTS_FORMAT_VERSION,
+            ),
+            (
                 "asset-collections",
                 regia_asset::asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION,
             ),
@@ -6276,7 +6643,7 @@ mod tests {
             ("viewer-env", regia_viewer::ENV_FORMAT_VERSION),
             ("jewelry-part-kit", regia_configurator::CONTRACT_MAJOR),
             ("jewelry-material-library", regia_configurator::CONTRACT_MAJOR),
-            ("jewelry-build", regia_configurator::CONTRACT_MAJOR),
+            ("jewelry-build", regia_configurator::BUILD_FORMAT_VERSION),
             ("jewelry-product-package", regia_configurator::CONTRACT_MAJOR),
             ("kind", regia_scene::kind::file::KIND_FORMAT_VERSION),
             ("baked-gi", regia_asset::baked_gi::BAKED_GI_VERSION),
@@ -6399,6 +6766,14 @@ mod tests {
                 regia::render::foliage_dynamics::FOLIAGE_CONFIG_FORMAT,
                 regia::render::foliage_dynamics::FOLIAGE_CONFIG_FORMAT_VERSION,
             ),
+            (
+                "test-report",
+                regia_framework::functional::report::TEST_REPORT_FORMAT_VERSION,
+            ),
+            (
+                "content-manifest",
+                regia_asset::content::CONTENT_MANIFEST_FORMAT_VERSION,
+            ),
         ];
         // The editor's own files (ADR-7902): the descriptor table is their constant here.
         let expected: Vec<(&str, u32)> = expected
@@ -6501,10 +6876,11 @@ mod tests {
     fn shots_v2_upgrade_to_v3_and_again_is_idempotent() {
         let v2 = r#"(version: 2, shots: [(name: "s", duration: 1.0,
             camera: (path: (keys: [(time: 0.0, position: (1.0, 2.0, 3.0)), (time: 2.0, position: (2.0, 2.0, 3.0))])))])"#;
+        let cur = regia::framework::shots::SHOT_SEQUENCE_FORMAT_VERSION;
         let out = migrate_shots(v2.as_bytes(), 2).expect("migrates");
         let text = String::from_utf8(out.clone()).expect("utf8");
-        assert!(text.contains("version: 3"), "{text}");
-        let again = migrate_shots(&out, 3).expect("migrates again");
+        assert!(text.contains(&format!("version: {cur}")), "{text}");
+        let again = migrate_shots(&out, cur).expect("migrates again");
         assert_eq!(again, out, "an upgraded file upgrades to the same bytes");
         let parsed = regia::framework::shots::ShotSequence::from_ron(&text).expect("re-parses");
         assert_eq!(
@@ -6806,6 +7182,27 @@ mod tests {
     }
 
     #[test]
+    fn asset_collections_v1_upgrades_to_v2_keeping_its_text() {
+        let v1 =
+            "// Kept.\n(format_version: 1, collections: [(name: \"Rocks\", assets: [\"assets/a.png\"])])";
+        let text =
+            String::from_utf8(migrate_asset_collections(v1.as_bytes(), 1).expect("migrates")).expect("utf8");
+        assert_eq!(text, v1.replace("(format_version: 1,", "(format_version: 2,"));
+        let file = regia_asset::asset_collections::AssetCollectionsFile::from_ron(&text).expect("re-parses");
+        let rocks = file.find("Rocks").expect("kept");
+        assert_eq!(
+            (
+                rocks.parent.as_deref(),
+                rocks.color.as_deref(),
+                rocks.include_children
+            ),
+            (None, None, true)
+        );
+        assert!(migrate_asset_collections(b"\xff", 1).is_err());
+        assert!(migrate_asset_collections(b"(format_version: 1, collections: [(name: \"\")])", 1).is_err());
+    }
+
+    #[test]
     fn whole_name_suffixes_own_only_that_file_name() {
         assert!(owns_name("/net.ron", "net.ron"));
         assert!(!owns_name("/net.ron", "cabinet.ron"));
@@ -6820,6 +7217,7 @@ mod tests {
             "xr-config",
             "validation",
             "asset-tags",
+            "asset-redirects",
             "permutations",
         ] {
             let format = registry.iter().find(|f| f.name == name).expect("registered");
@@ -7020,6 +7418,14 @@ mod tests {
         assert_eq!(back.contexts["gameplay"]["jump"].action, "jump", "{text}");
         assert!(back.slots.is_empty());
         assert!(migrate_input_overrides(b"(contexts: 5)", 1).is_err());
+
+        let v2 = b"(format_version: 2, contexts: {\"gameplay\": {\"jump\": (action: \"jump\", input: Key(\"KeyJ\"))}})";
+        assert_eq!(read_implicit_v1(v2), Ok(2));
+        let out = migrate_input_overrides(v2, 2).expect("migrates");
+        assert_eq!(read_implicit_v1(&out), Ok(regia_input::OVERRIDES_VERSION));
+        let text = std::str::from_utf8(&out).expect("utf8");
+        let back = regia_input::InputOverrides::from_ron(text).expect("re-parses");
+        assert_eq!(back.contexts["gameplay"]["jump"].action, "jump", "{text}");
     }
 
     #[test]
@@ -7043,14 +7449,18 @@ mod tests {
 
     #[test]
     fn statetree_v1_upgrades_by_rewriting_only_the_version() {
+        let cur = regia_ai::state_tree::STATE_TREE_FORMAT_VERSION;
         let v1 = "// guard\n(\n    format_version: 1,\n    root: \"R\",\n    states: [(name: \"R\")],\n)\n";
         let out = migrate_statetree(v1.as_bytes(), 1).expect("migrates");
         let text = String::from_utf8(out).expect("utf8");
-        assert_eq!(text, v1.replace("format_version: 1", "format_version: 2"));
+        assert_eq!(
+            text,
+            v1.replace("format_version: 1", &format!("format_version: {cur}"))
+        );
         assert!(regia_ai::state_tree::StateTreeDef::from_ron(&text).is_ok());
         // A file already at the current version is returned unchanged; garbage is an error.
         assert_eq!(
-            migrate_statetree(text.as_bytes(), 2).expect("unchanged"),
+            migrate_statetree(text.as_bytes(), cur).expect("unchanged"),
             text.as_bytes()
         );
         assert!(migrate_statetree(b"\xff", 1).is_err());
@@ -7850,7 +8260,7 @@ TerrainLayers(
 
     /// The terrain-layers row owns exactly the file names the cook (`discover_terrains`) and the live
     /// loader (`SourceKind::TerrainLayers`) take as a terrain layer file, a map's plain
-    /// `terrain.layers.ron` included (DO27 CONTENT_050, ADR-7978), and no other row claims them.
+    /// `terrain.layers.ron` included (a partner game CONTENT_050, ADR-7978), and no other row claims them.
     #[test]
     fn terrain_layers_row_owns_the_names_the_cook_and_loader_accept() {
         let registry = formats();
@@ -7887,10 +8297,10 @@ TerrainLayers(
         }
     }
 
-    /// `regia upgrade-project --write` migrates a v3 layer stack stored under DO27's per-map name
+    /// `regia upgrade-project --write` migrates a v3 layer stack stored under a partner game's per-map name
     /// `maps/<map>/textures/terrain.layers.ron` and a mixed-case `Cliff.Terrain.Layers.ron`, beside a
     /// `ground.terrain.layers.ron`: every one reaches the current version with a `.bak` of the v3
-    /// bytes (DO27 CONTENT_050, ADR-7978).
+    /// bytes (a partner game CONTENT_050, ADR-7978).
     #[test]
     fn write_upgrades_terrain_layers_under_the_plain_and_any_case_names() {
         let dir = regia_test_utils::unique_temp_dir("upgrade-terrain-plain-name");
@@ -8033,7 +8443,10 @@ TerrainLayers(
         };
         run_with(&args, &formats()).expect("--write migrates the v7 vfx");
         let migrated = std::fs::read_to_string(&old).expect("read migrated");
-        assert_eq!(read_ron_version(migrated.as_bytes()).expect("version"), 8);
+        assert_eq!(
+            read_ron_version(migrated.as_bytes()).expect("version"),
+            regia_vfx::VFX_FORMAT_VERSION
+        );
         assert!(
             !migrated.contains("mesh:"),
             "the cube needs no mesh field: {migrated}"
@@ -8071,12 +8484,109 @@ TerrainLayers(
         assert_eq!(
             found,
             vec![
-                ("a.json".to_string(), "jewelry-build", 1, 1),
+                ("a.json".to_string(), "jewelry-build", 2, 2),
                 ("kit.json".to_string(), "jewelry-part-kit", 2, 1),
             ]
         );
         assert!(!plan[0].needs_migration());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A jewelry.build/1 file is rewritten to v2 (schema id and the v1 cart spelling) and a second
+    /// `--write` leaves those bytes alone (ADR-10521).
+    #[test]
+    fn write_upgrades_jewelry_build_v1_once() {
+        let dir = regia_test_utils::unique_temp_dir("upgrade-jewelry-v1");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../regia_configurator/tests/fixtures");
+        let build = std::fs::read(fixtures.join("jewelry-build/build-house-a.json")).expect("fixture");
+        let mut doc: Value = serde_json::from_slice(&build).expect("json");
+        doc["schema"] = json!("jewelry.build/1");
+        doc["resolution"]["cart_mode"] = json!(regia_configurator::JEWELRY_BUILD_V1_CART_MODE);
+        let v1 = serde_json::to_vec_pretty(&doc).expect("json");
+        let path = dir.join("a.json");
+        std::fs::write(&path, &v1).expect("write");
+        let before = plan_with(&dir, &formats()).expect("plan");
+        let build_row = before
+            .iter()
+            .find(|f| f.format == "jewelry-build")
+            .expect("jewelry-build row");
+        assert_eq!(build_row.found, 1);
+        assert_eq!(build_row.current, 2);
+        assert!(build_row.needs_migration());
+        let args = UpgradeProjectArgs {
+            project: dir.clone(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        };
+        run_with(&args, &formats()).expect("--write migrates the v1 build");
+        let once = std::fs::read(&path).expect("read");
+        let migrated: Value = serde_json::from_slice(&once).expect("json");
+        assert_eq!(migrated["schema"], "jewelry.build/2");
+        assert_eq!(
+            migrated["resolution"]["cart_mode"],
+            regia_configurator::STOREFRONT_CART_MODE
+        );
+        run_with(&args, &formats()).expect("second --write");
+        let twice = std::fs::read(&path).expect("read");
+        assert_eq!(twice, once, "a v2 file is not rewritten");
+        let after = plan_with(&dir, &formats()).expect("plan");
+        let after_row = after
+            .iter()
+            .find(|f| f.format == "jewelry-build")
+            .expect("jewelry-build row");
+        assert!(!after_row.needs_migration());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_discovers_and_upgrades_escaped_jewelry_build_schemas() {
+        let dir = regia_test_utils::unique_temp_dir("upgrade-jewelry-escaped");
+        let old = include_str!("../../../regia_agent/tests/fixtures/format-corpus/jewelry-build/v1.json");
+        let mut paths = Vec::new();
+        for (index, schema) in [r"jewelry.build\/1", r"jewelry.\u0062uild/1"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = dir.join(format!("escaped-{index}.json"));
+            std::fs::write(&path, old.replace("jewelry.build/1", schema)).expect("write fixture");
+            paths.push(path);
+        }
+        let planned = plan_with(&dir, &formats()).expect("plan escaped documents");
+        assert_eq!(
+            planned
+                .iter()
+                .filter(|file| file.format == "jewelry-build" && file.needs_migration())
+                .count(),
+            2
+        );
+        let args = UpgradeProjectArgs {
+            project: dir.clone(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        };
+        run_with(&args, &formats()).expect("upgrade escaped documents");
+        let mut written = Vec::new();
+        for path in &paths {
+            let bytes = std::fs::read(path).expect("read upgraded document");
+            assert_eq!(
+                regia_configurator::Interface::Build.probe_file_version(&bytes),
+                Ok(Some(2))
+            );
+            assert_eq!(
+                regia_configurator::check_bytes(&bytes, None, None),
+                Ok(regia_configurator::Interface::Build)
+            );
+            written.push(bytes);
+        }
+        run_with(&args, &formats()).expect("idempotent upgrade");
+        for (path, once) in paths.iter().zip(written) {
+            assert_eq!(std::fs::read(path).expect("read unchanged document"), once);
+        }
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
     /// A v5 `.vfx.ron` is re-saved at the current version with no wind response and no events
@@ -8689,7 +9199,7 @@ TerrainLayers(
             read_ron_version(func.as_bytes()).expect("version"),
             regia_matgraph::MATFUNC_FORMAT_VERSION
         );
-        assert_eq!(regia_matgraph::MATFUNC_FORMAT_VERSION, 5);
+        assert_eq!(regia_matgraph::MATFUNC_FORMAT_VERSION, 6);
         assert_eq!(
             regia_matgraph::MaterialFunction::from_ron(&func).expect("reparse"),
             func_expected
@@ -8699,7 +9209,7 @@ TerrainLayers(
             read_ron_version(graph.as_bytes()).expect("version"),
             regia_matgraph::MATGRAPH_FORMAT_VERSION
         );
-        assert_eq!(regia_matgraph::MATGRAPH_FORMAT_VERSION, 6);
+        assert_eq!(regia_matgraph::MATGRAPH_FORMAT_VERSION, 7);
         assert_eq!(
             regia_matgraph::MaterialGraph::from_ron(&graph).expect("reparse"),
             graph_expected
@@ -8878,8 +9388,8 @@ TerrainLayers(
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// ADR-7819, ADR-10405: `.meta` v2 adds the `lossless_clips` import setting and v3 is the
-    /// current sidecar. A v1 sidecar plans as `v1 -> v3`; `--write` turns the switch off (a v1
+    /// ADR-7819, ADR-10405: `.meta` v2 adds the `lossless_clips` import setting. A v1 sidecar
+    /// plans through every step to the current version; `--write` turns the switch off (a v1
     /// importer ignored or refused the key) and keeps every other byte, comments included, of a
     /// file that never named it.
     #[test]
@@ -8895,7 +9405,7 @@ TerrainLayers(
         let metas: Vec<&FilePlan> = plan.iter().filter(|p| p.format == "meta").collect();
         assert_eq!(metas.len(), 2);
         assert!(metas.iter().all(|m| m.found == 1 && m.needs_migration()));
-        // v4 (ADR-13933, ADR-13956) is current: a v1 file walks every step.
+        // A v1 file walks every step to the current sidecar.
         assert_eq!(regia_asset::META_FORMAT_VERSION, 4);
         let args = UpgradeProjectArgs {
             project: dir.clone(),
@@ -8927,32 +9437,43 @@ TerrainLayers(
     }
 
     /// ADR-10569: `.meta` v3 adds `support_box` and `sites` to the glTF importer's `fracture` block. A
-    /// v2 sidecar plans as `v2 -> v3`; `--write` keeps every byte but the version of a file that never
-    /// named the keys (comments included) and drops them from one that did (a v2 importer ignored
-    /// them); a v3 file with a box rule is up to date.
+    /// v2 sidecar drops those keys when it named them. ADR-14068: v4 is current, so a v3 file moves
+    /// only its version number and a v4 file is left as it is.
     #[test]
-    fn a_v2_meta_upgrades_to_v3_and_a_v3_box_rule_is_current() {
+    fn a_v2_meta_upgrades_to_v4_and_a_v4_box_rule_is_current() {
         let dir = regia_test_utils::unique_temp_dir("upgrade-meta-v2-fracture");
         let plain = "// hand-written\n(\n    format_version: 2,\n    id: \"67e55044-10b1-426f-9247-bb680e5fe0c8\",\n    \
                      importer: \"gltf\",\n    settings: \"(fracture: Some((chunks: 8)))\",\n)\n";
         let named = "(\n    format_version: 2,\n    id: \"77e55044-10b1-426f-9247-bb680e5fe0c8\",\n    \
                      importer: \"gltf\",\n    settings: \"(fracture: Some((chunks: 8, support_box: Some((min: (0.0, 0.0, \
                      0.0), max: (1.0, 1.0, 1.0))))))\",\n)\n";
-        let current = "(\n    format_version: 4,\n    id: \"87e55044-10b1-426f-9247-bb680e5fe0c8\",\n    \
-                       importer: \"gltf\",\n    settings: \"(fracture: Some((chunks: 8, support_box: Some((min: (0.0, 0.0, \
-                       0.0), max: (1.0, 1.0, 1.0))), sites: Some(clusters(clusters: 2, spread: 0.2)))))\",\n)\n";
+        let v3 = "(\n    format_version: 3,\n    id: \"87e55044-10b1-426f-9247-bb680e5fe0c8\",\n    \
+                  importer: \"gltf\",\n    settings: \"(fracture: Some((chunks: 8, support_box: Some((min: (0.0, 0.0, \
+                  0.0), max: (1.0, 1.0, 1.0))), sites: Some(clusters(clusters: 2, spread: 0.2)))))\",\n)\n";
+        let current = v3.replace("format_version: 3", "format_version: 4").replace(
+            "87e55044-10b1-426f-9247-bb680e5fe0c8",
+            "97e55044-10b1-426f-9247-bb680e5fe0c8",
+        );
         std::fs::write(dir.join("wall.glb.meta"), plain).expect("fixture");
         std::fs::write(dir.join("pillar.glb.meta"), named).expect("fixture");
-        std::fs::write(dir.join("arch.glb.meta"), current).expect("fixture");
+        std::fs::write(dir.join("arch.glb.meta"), v3).expect("fixture");
+        std::fs::write(dir.join("lintel.glb.meta"), &current).expect("fixture");
         let plan = plan_with(&dir, &formats()).expect("plan");
         let metas: Vec<&FilePlan> = plan.iter().filter(|p| p.format == "meta").collect();
-        assert_eq!(metas.len(), 3);
+        assert_eq!(metas.len(), 4);
         assert_eq!(
             metas
                 .iter()
                 .filter(|m| m.found == 2 && m.needs_migration())
                 .count(),
             2
+        );
+        assert_eq!(
+            metas
+                .iter()
+                .filter(|m| m.found == 3 && m.needs_migration())
+                .count(),
+            1
         );
         assert_eq!(
             metas
@@ -8979,8 +9500,70 @@ TerrainLayers(
         assert_eq!(meta.settings.as_deref(), Some("(fracture: Some((chunks: 8)))"));
         assert_eq!(
             std::fs::read_to_string(dir.join("arch.glb.meta")).expect("read back"),
+            v3.replace("format_version: 3", "format_version: 4"),
+            "v3 → v4 rewrites only the version number"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("lintel.glb.meta")).expect("read back"),
             current,
             "an up-to-date file is untouched"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `regia upgrade-project` migrates a v1 functional-test report to v2 and leaves other JSON alone.
+    #[test]
+    fn upgrade_project_migrates_a_v1_test_report() {
+        let dir = regia_test_utils::unique_temp_dir("upgrade-test-report");
+        let v1 = r#"{ "format_version": 1, "build": "0.2.4", "seed": 7,
+  "tests": [ { "name": "door_opens", "level": "levels/arena.level.ron", "tags": ["smoke"],
+               "verdict": "Failed", "message": "expected 1, got 0",
+               "skipped": false, "passes": [], "steps": [], "frames": 12, "blessed": false } ] }"#;
+        let report = dir.join("run.json");
+        std::fs::write(&report, v1).expect("fixture");
+        std::fs::write(dir.join("notes.json"), r#"{"hello":"world"}"#).expect("other json");
+        std::fs::write(dir.join("match.json"), r#"{"format":"match-result","version":1}"#)
+            .expect("match-result");
+        let plan = plan_with(&dir, &formats()).expect("plan");
+        let reports: Vec<&FilePlan> = plan.iter().filter(|p| p.format == "test-report").collect();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].found, 1);
+        assert!(reports[0].needs_migration());
+        assert!(
+            plan.iter()
+                .any(|p| p.format == "match-result" && !p.needs_migration())
+        );
+        let args = UpgradeProjectArgs {
+            project: dir.clone(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        };
+        run_with(&args, &formats()).expect("--write");
+        let text = std::fs::read_to_string(&report).expect("read back");
+        let loaded = regia_framework::functional::report::TestReport::from_json(&text).expect("v2");
+        assert_eq!(
+            loaded.format_version,
+            regia_framework::functional::report::TEST_REPORT_FORMAT_VERSION
+        );
+        assert_eq!(loaded.build, "0.2.4");
+        assert_eq!(loaded.seed, 7);
+        assert_eq!(loaded.tests[0].name, "door_opens");
+        assert!(loaded.tests[0].notes.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("run.json.bak")).expect("bak"),
+            v1
+        );
+        let written = std::fs::read(&report).expect("bytes");
+        run_with(&args, &formats()).expect("second write");
+        assert_eq!(std::fs::read(&report).expect("unchanged"), written);
+        let again = plan_with(&dir, &formats()).expect("plan");
+        assert!(
+            again
+                .iter()
+                .filter(|p| p.format == "test-report")
+                .all(|p| !p.needs_migration())
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -9216,6 +9799,54 @@ TerrainLayers(
         assert!(options.is_default());
         let image = back.root.children[1].image.as_ref().expect("image");
         assert_eq!(image.effective_fit(), regia_ui::ImageFit::Contain);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `.ui.ron` v12 → v13 (ADR-14598): `--write` rewrites a v12 file with a two-element list and a
+    /// built-in text filter at v13 with only the version number changed (comments kept); the list
+    /// reads with no authored selection and the filter is unchanged.
+    #[test]
+    fn write_upgrades_v12_ui_list_and_filter_to_v13() {
+        let dir = regia_test_utils::unique_temp_dir("upgrade-ui-v12");
+        let file = dir.join("loadout.ui.ron");
+        let v12 = "// loadout\n(\n    version: 12, // v12\n    root: (children: [\n        \
+                   (name: \"weapons\", widget: list(20, 24.0)),\n        \
+                   (name: \"pin\", widget: text_input(\"PIN\", false, (filter: integer))),\n    ]),\n)\n";
+        std::fs::write(&file, v12).expect("fixture");
+        let plan = plan_with(&dir, &formats()).expect("plan");
+        let ui: Vec<&FilePlan> = plan.iter().filter(|p| p.format == "ui").collect();
+        assert_eq!((ui[0].found, ui[0].current), (12, regia_ui::UI_RON_VERSION));
+        assert!(ui[0].needs_migration());
+        let args = UpgradeProjectArgs {
+            project: dir.clone(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        };
+        run_with(&args, &formats()).expect("--write migrates the v12 ui");
+        let migrated = std::fs::read_to_string(&file).expect("migrated");
+        assert_eq!(
+            migrated,
+            v12.replacen(
+                "version: 12,",
+                &format!("version: {},", regia_ui::UI_RON_VERSION),
+                1
+            )
+        );
+        let back =
+            regia_ui::parse_ui_ron(&migrated, "loadout", &regia_ui::UiMigrators::default()).expect("v13");
+        let Some(regia_ui::authoring::WidgetDef::List(count, _, selection)) = &back.root.children[0].widget
+        else {
+            panic!("a list");
+        };
+        assert_eq!(*count, 20);
+        assert!(selection.is_default());
+        let Some(regia_ui::authoring::WidgetDef::TextInput(_, _, options)) = &back.root.children[1].widget
+        else {
+            panic!("a text input");
+        };
+        assert_eq!(options.filter, regia_ui::authoring::TextFilterDef::Integer);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -10647,12 +11278,14 @@ mod backup_tests {
         std::fs::remove_dir_all(&project).ok();
     }
 
-    /// Spec 127 (ADR-10789): a `.model.ron` v1 file plans as `modeling-document` and current, `--write` twice
-    /// leaves it byte for byte, a copy patched to v2 plans as newer (never rewritten), and the registry's step
-    /// refuses any other version (`no migrator from model.ron vN`) and a v1 file that breaks a document rule.
+    /// Spec 127 (ADR-10789, ADR-14893): a `.model.ron` v1 file plans as `modeling-document` needing
+    /// migration to v2, `--write` migrates it to canonical v2 and a second `--write` leaves it byte
+    /// for byte, a copy patched to v3 plans as newer (never rewritten), and the registry's step
+    /// refuses any other version (`no migrator from model.ron vN`) and a file that breaks a rule.
     #[test]
     fn modeling_document_v1_plans_as_current_and_other_versions_are_refused() {
         let v1 = include_str!("../../../regia_agent/tests/fixtures/format-corpus/modeling-document/v1.ron");
+        let v2 = include_str!("../../../regia_agent/tests/fixtures/format-corpus/modeling-document/v2.ron");
         let project = project_with_sources("upgrade-modeling-document");
         let file = project.join("assets/models/column.model.ron");
         std::fs::create_dir_all(file.parent().expect("parent")).expect("models folder");
@@ -10671,38 +11304,48 @@ mod backup_tests {
             found[0].path.display()
         );
         assert_eq!(found[0].found, 1);
-        assert!(!found[0].needs_migration(), "v1 is the current version");
-        for _ in 0..2 {
-            run_with(&args(&project, true, None), &formats()).expect("upgrade --write");
-            assert_eq!(
-                std::fs::read_to_string(&file).expect("document"),
-                v1,
-                "left byte for byte"
-            );
-        }
-        std::fs::write(&file, v1.replacen("format_version: 1", "format_version: 2", 1)).expect("v2");
+        assert!(found[0].needs_migration(), "v1 migrates to v2");
+        run_with(&args(&project, true, None), &formats()).expect("upgrade --write v1 -> v2");
+        let upgraded = std::fs::read_to_string(&file).expect("upgraded document");
+        assert!(upgraded.contains("format_version: 2"), "{upgraded}");
+        run_with(&args(&project, true, None), &formats()).expect("upgrade --write idempotent");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("document"),
+            upgraded,
+            "second write leaves v2 byte for byte"
+        );
+        std::fs::write(&file, v2.replacen("format_version: 2", "format_version: 3", 1)).expect("v3");
         let plan = plan_with(&project, &formats()).expect("plan");
         let newer = plan
             .iter()
             .find(|p| p.format == "modeling-document")
             .expect("planned");
-        assert_eq!(newer.found, 2);
+        assert_eq!(newer.found, 3);
         assert!(newer.status().contains("newer"), "{}", newer.status());
         let row = formats()
             .into_iter()
             .find(|f| f.name == "modeling-document")
             .expect("registered");
         assert_eq!(row.suffixes, &[".model.ron"]);
-        (row.migrate)(v1.as_bytes(), 1).expect("v1 checks");
-        for from in [0, 2] {
-            let err = (row.migrate)(v1.as_bytes(), from).expect_err("no other version");
+        let migrated_v1 = (row.migrate)(v1.as_bytes(), 1).expect("v1 migrates to v2");
+        assert!(
+            std::str::from_utf8(&migrated_v1)
+                .expect("utf8")
+                .contains("format_version: 2")
+        );
+        assert_eq!(
+            (row.migrate)(v2.as_bytes(), 2).expect("v2 stays byte for byte"),
+            v2.as_bytes()
+        );
+        for from in [0, 3] {
+            let err = (row.migrate)(v2.as_bytes(), from).expect_err("no other version");
             assert!(
                 err.contains(&format!("no migrator from model.ron v{from}")),
                 "{err}"
             );
         }
-        let broken = v1.replacen("(3, 4, 7)", "(3, 4, 99)", 1);
-        assert_ne!(broken, v1);
+        let broken = v2.replacen("(3, 4, 7)", "(3, 4, 99)", 1);
+        assert_ne!(broken, v2);
         assert!(
             (row.migrate)(broken.as_bytes(), 1).is_err(),
             "an index out of range is refused"
@@ -11611,6 +12254,254 @@ mod georeference_upgrade_tests {
         assert!(meta.settings.as_deref().expect("settings").contains("keep"));
         run_with(&args, &formats()).expect("idempotent upgrade");
         assert_eq!(std::fs::read(&path).expect("read again"), upgraded);
+    }
+}
+
+#[cfg(test)]
+mod root_settings_tests {
+    use super::*;
+
+    fn write_args(project: &Path) -> UpgradeProjectArgs {
+        UpgradeProjectArgs {
+            project: project.to_path_buf(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        }
+    }
+
+    /// A partner game's workspace: the root manifest `root` and one game crate whose engine
+    /// dependency line is `dep`. Returns `(temp dir, project dir)`; the project is `partner-game`
+    /// inside the temp dir so a path engine can sit beside it.
+    fn partner_game(label: &str, root: &str, dep: &str) -> (PathBuf, PathBuf) {
+        let top = regia_test_utils::unique_temp_dir(label);
+        let dir = top.join("partner-game");
+        std::fs::create_dir_all(dir.join("game/src")).expect("dirs");
+        std::fs::write(
+            dir.join("Regia.toml"),
+            "[project]\nname = \"Partner Game\"\nid = \"com.example.partner-game\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(dir.join("Cargo.toml"), root).expect("root");
+        std::fs::write(
+            dir.join("game/Cargo.toml"),
+            format!("[package]\nname = \"partner-game\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dep}\n"),
+        )
+        .expect("game");
+        std::fs::write(dir.join("game/src/lib.rs"), "").expect("lib");
+        (top, dir)
+    }
+
+    const PARTNER_ROOT: &str = "[workspace]\nmembers = [\"game\"]\nresolver = \"3\"\n";
+
+    /// The `[env]` table of the project's `.cargo/config.toml`.
+    fn config_env(dir: &Path) -> toml::Table {
+        let text = std::fs::read_to_string(dir.join(".cargo/config.toml")).expect("config");
+        let parsed: toml::Table = text.parse().expect("config TOML");
+        parsed["env"].as_table().expect("[env]").clone()
+    }
+
+    /// The `kind` and `status` of each `root_settings` JSON entry the dry run plans.
+    fn root_settings_kinds(dir: &Path) -> Vec<(String, String)> {
+        let args = UpgradeProjectArgs {
+            write: false,
+            ..write_args(dir)
+        };
+        let plan = engine_plan(&args);
+        root_settings_json(&plan_root_settings(&args, &plan))
+            .iter()
+            .map(|entry| {
+                (
+                    entry["kind"].as_str().unwrap_or_default().to_owned(),
+                    entry["status"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// ADR-14451: `--write` on a git-engine game with no `[patch]` and no `.cargo/config.toml`
+    /// adds the naga and wgpu-hal lines at the dependencies' tag, the engine's CXXFLAGS `[env]`
+    /// and the path remaps; a second run changes nothing.
+    #[test]
+    fn upgrade_project_writes_the_root_settings_of_a_git_engine_game() {
+        let dep = "regia = { git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }";
+        let (top, dir) = partner_game("upgrade-root-git", PARTNER_ROOT, dep);
+        assert_eq!(
+            root_settings_kinds(&dir),
+            [
+                ("engine_patch_table".to_owned(), "add".to_owned()),
+                ("cxxflags_env".to_owned(), "add".to_owned()),
+                ("path_remap".to_owned(), "add".to_owned()),
+            ]
+        );
+        run_with(
+            &UpgradeProjectArgs {
+                write: false,
+                ..write_args(&dir)
+            },
+            &[],
+        )
+        .expect("dry run");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Cargo.toml")).expect("root"),
+            PARTNER_ROOT,
+            "a dry run writes nothing"
+        );
+        assert!(!dir.join(".cargo").exists(), "a dry run writes nothing");
+
+        run_with(&write_args(&dir), &[]).expect("--write");
+        let root = std::fs::read_to_string(dir.join("Cargo.toml")).expect("root");
+        assert_eq!(
+            root,
+            format!(
+                "{PARTNER_ROOT}\n{}\n[patch.crates-io]\n\
+naga = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n\
+wgpu-hal = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n",
+                distribution::ENGINE_PATCH_COMMENT
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Cargo.toml.bak")).expect("backup"),
+            PARTNER_ROOT
+        );
+        let env = config_env(&dir);
+        assert_eq!(env.len(), regia_templates::ENGINE_CXXFLAGS.len());
+        for (triple, value) in regia_templates::ENGINE_CXXFLAGS {
+            assert_eq!(
+                env[&regia_templates::engine_cxxflags_key(triple)].as_str(),
+                Some(*value),
+                "{triple}"
+            );
+        }
+        let config = std::fs::read_to_string(dir.join(".cargo/config.toml")).expect("config");
+        assert!(config.contains("--remap-path-prefix"), "{config}");
+        if let Some(home) = regia_templates::user_home_dir()
+            && let Ok(flag) = regia_templates::home_remap_flag(&home)
+        {
+            assert!(config.contains(&flag), "the builder's home is remapped: {config}");
+        }
+
+        // Idempotent: everything is current and nothing is backed up again.
+        assert_eq!(
+            root_settings_kinds(&dir),
+            [
+                ("engine_patch_table".to_owned(), "current".to_owned()),
+                ("cxxflags_env".to_owned(), "current".to_owned()),
+                ("path_remap".to_owned(), "current".to_owned()),
+            ]
+        );
+        run_with(&write_args(&dir), &[]).expect("second --write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Cargo.toml")).expect("root"),
+            root
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".cargo/config.toml")).expect("config"),
+            config
+        );
+        assert!(!dir.join("Cargo.toml.bak.2").exists());
+        assert!(!dir.join(".cargo/config.toml.bak").exists());
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    /// ADR-14451: a path engine's patch lines point at its `vendor/` copies, relative to the
+    /// project like the dependency lines.
+    #[test]
+    fn upgrade_project_adds_path_patch_lines_for_a_path_engine() {
+        let dep = "regia = { path = \"../../engine/crates/regia\" }";
+        let (top, dir) = partner_game("upgrade-root-path", PARTNER_ROOT, dep);
+        for krate in ["naga", "wgpu-hal"] {
+            let vendor = top.join("engine/vendor").join(krate);
+            std::fs::create_dir_all(&vendor).expect("vendor");
+            std::fs::write(vendor.join("Cargo.toml"), "").expect("vendor manifest");
+        }
+        run_with(&write_args(&dir), &[]).expect("--write");
+        let root = std::fs::read_to_string(dir.join("Cargo.toml")).expect("root");
+        assert!(
+            root.ends_with(
+                "[patch.crates-io]\nnaga = { path = \"../engine/vendor/naga\" }\n\
+wgpu-hal = { path = \"../engine/vendor/wgpu-hal\" }\n"
+            ),
+            "{root}"
+        );
+        assert!(config_env(&dir).contains_key("CXXFLAGS_x86_64_unknown_linux_gnu"));
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    /// ADR-14451: a registry engine ships no `vendor/` tree, so the root manifest gets no patch
+    /// lines and the plan warns that the game builds upstream wgpu-hal; the config is still written.
+    #[test]
+    fn upgrade_project_adds_no_patch_lines_for_a_registry_engine() {
+        let (top, dir) = partner_game("upgrade-root-registry", PARTNER_ROOT, "regia = \"0.9\"");
+        let args = write_args(&dir);
+        let settings = plan_root_settings(&args, &engine_plan(&args));
+        let codes: Vec<&str> = root_settings_problems(&settings).iter().map(|p| p.code).collect();
+        assert_eq!(codes, ["engine_patch_registry"]);
+        assert_eq!(
+            root_settings_kinds(&dir)[0],
+            ("engine_patch_table".to_owned(), "registry".to_owned())
+        );
+        run_with(&args, &[]).expect("--write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Cargo.toml")).expect("root"),
+            PARTNER_ROOT
+        );
+        assert!(!dir.join("Cargo.toml.bak").exists());
+        assert!(config_env(&dir).contains_key("CXXFLAGS_x86_64_pc_windows_msvc"));
+        std::fs::remove_dir_all(&top).ok();
+    }
+
+    /// ADR-14451: a game's own `.cargo/config.toml` keeps its keys; a CXXFLAGS key it set to
+    /// another value is kept and reported as `cxxflags_differs`, and the missing keys are added
+    /// under its `[env]` header.
+    #[test]
+    fn upgrade_project_keeps_the_games_own_cxxflags() {
+        let dep = "regia = { git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }";
+        let (top, dir) = partner_game("upgrade-root-own-env", PARTNER_ROOT, dep);
+        let own =
+            "[build]\njobs = 4\n\n[env]\nCXXFLAGS_x86_64_unknown_linux_gnu = \"-O3\"\nGAME_KEY = \"1\"\n";
+        std::fs::create_dir_all(dir.join(".cargo")).expect("dir");
+        std::fs::write(dir.join(".cargo/config.toml"), own).expect("config");
+        let args = write_args(&dir);
+        let settings = plan_root_settings(&args, &engine_plan(&args));
+        let problems = root_settings_problems(&settings);
+        assert_eq!(
+            problems.iter().map(|p| p.code).collect::<Vec<_>>(),
+            ["cxxflags_differs"]
+        );
+        assert!(
+            problems[0].message.contains("CXXFLAGS_x86_64_unknown_linux_gnu"),
+            "{}",
+            problems[0].message
+        );
+        run_with(&args, &[]).expect("--write");
+        let env = config_env(&dir);
+        assert_eq!(env["CXXFLAGS_x86_64_unknown_linux_gnu"].as_str(), Some("-O3"));
+        assert_eq!(env["GAME_KEY"].as_str(), Some("1"));
+        assert_eq!(env.len(), regia_templates::ENGINE_CXXFLAGS.len() + 1);
+        let config = std::fs::read_to_string(dir.join(".cargo/config.toml")).expect("config");
+        assert!(config.starts_with("[build]\njobs = 4\n\n[env]\n"), "{config}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".cargo/config.toml.bak")).expect("backup"),
+            own
+        );
+        // The differing key stays reported, and nothing more is written.
+        let settings = plan_root_settings(&args, &engine_plan(&args));
+        assert_eq!(
+            root_settings_problems(&settings)
+                .iter()
+                .map(|p| p.code)
+                .collect::<Vec<_>>(),
+            ["cxxflags_differs"]
+        );
+        run_with(&args, &[]).expect("second --write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".cargo/config.toml")).expect("config"),
+            config
+        );
+        assert!(!dir.join(".cargo/config.toml.bak.2").exists());
+        std::fs::remove_dir_all(&top).ok();
     }
 }
 

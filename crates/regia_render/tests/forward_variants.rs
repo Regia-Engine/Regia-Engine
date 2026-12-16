@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Per-frame forward variants (ADR-10767), on whatever adapter runs them (lavapipe in CI).
 //!
-//! A renderer in [`ForwardVariantMode::PerFrame`] (the Adreno default) composes the forward module
+//! A renderer in [`ForwardVariantMode::PerFrame`] (the default) composes the forward module
 //! with only the per-frame blocks its frame uses. These tests hold every such frame to the full
-//! module's pixels byte for byte ([`ForwardVariantMode::Full`], what every other device draws):
+//! module's pixels byte for byte ([`ForwardVariantMode::Full`], `REGIA_FORWARD_VARIANTS=0`):
 //! a frame without any of the five features (all five blocks out), and frames with extra
 //! directional lights, ambient volumes, a shading debug view, and all three together (those blocks
 //! in, the others out). They also pin what the variants build: the blocks a frame used are the

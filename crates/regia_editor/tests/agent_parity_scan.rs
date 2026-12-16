@@ -151,6 +151,361 @@ const KNOWN_GAPS: &[KnownGap] = &[
         follow_up: FOLLOW_RIG_GRAPH,
     },
     KnownGap {
+        file: "dsp/view.rs",
+        text: "let keep = ui.button(\"Keep mine\");",
+        follow_up: FOLLOW_DSP_CANVAS,
+    },
+    KnownGap {
+        file: "dsp/view.rs",
+        text: "let take = ui.button(\"Take theirs\");",
+        follow_up: FOLLOW_DSP_CANVAS,
+    },
+    KnownGap {
+        file: "dsp/view.rs",
+        text: "let response = ui.button(\"Check graph file\");",
+        follow_up: FOLLOW_DSP_CANVAS,
+    },
+    KnownGap {
+        file: "dsp/view.rs",
+        text: "let response = ui.button(\"Check patch file\");",
+        follow_up: FOLLOW_DSP_CANVAS,
+    },
+    KnownGap {
+        file: "ai_history.rs",
+        text: "egui::Button::new(\"◀ Step back\"),",
+        follow_up: FOLLOW_AI_HISTORY,
+    },
+    KnownGap {
+        file: "ai_history.rs",
+        text: "egui::Button::new(\"Step forward ▶\"),",
+        follow_up: FOLLOW_AI_HISTORY,
+    },
+    KnownGap {
+        file: "ai_history.rs",
+        text: "egui::Button::new(\"Live\"),",
+        follow_up: FOLLOW_AI_HISTORY,
+    },
+    KnownGap {
+        file: "ai_history.rs",
+        text: ".button(\"Previous change\")",
+        follow_up: FOLLOW_AI_HISTORY,
+    },
+    KnownGap {
+        file: "ai_history.rs",
+        text: ".button(\"Next change\")",
+        follow_up: FOLLOW_AI_HISTORY,
+    },
+    KnownGap {
+        file: "ai_history.rs",
+        text: "if ui.checkbox(&mut on, text).changed() {",
+        follow_up: FOLLOW_AI_HISTORY,
+    },
+    KnownGap {
+        file: "matgraph_editor/instance_chain.rs",
+        text: "crate::a11y_audit::name(ui.small_button(file_label(path)), egui::WidgetType::Button, &name)",
+        follow_up: FOLLOW_MATGRAPH_INSTANCE,
+    },
+    KnownGap {
+        file: "matgraph_editor/params_panel.rs",
+        text: ".checkbox(&mut on, decl.name.as_str())",
+        follow_up: FOLLOW_MATGRAPH_PARAMS,
+    },
+    KnownGap {
+        file: "mode2d/tileset_editor.rs",
+        text: ".small_button(\"Browse…\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_editor.rs",
+        text: "egui::Button::new(\"Clear\").small(),",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_editor.rs",
+        text: ".small_button(\"Select\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_editor.rs",
+        text: ".small_button(\"Paint\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_editor.rs",
+        text: ".small_button(\"Remove\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "if ui.checkbox(&mut picked, label).changed() {",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "egui::Button::new(tr!(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "egui::Button::new(tr!(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: ".small_button(\"Add rule\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: ".small_button(\"Load from last merge\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: ".small_button(\"Clear rules\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: ".small_button(tr!(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: ".small_button(\"Scan project maps\")",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "if ui.checkbox(&mut checked, path).changed() {",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "egui::Button::new(tr!(",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "mode2d/tileset_maintenance.rs",
+        text: "egui::Button::new(\"Apply remap\"),",
+        follow_up: FOLLOW_TILESET,
+    },
+    KnownGap {
+        file: "prefs_panel.rs",
+        text: "&& crate::a11y_audit::glyph_button(",
+        follow_up: FOLLOW_PREFS_GLYPH,
+    },
+    KnownGap {
+        file: "project.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_PROJECT_CHECK,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "acts.refresh = ui.button(\"Refresh\").clicked();",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "acts.run = ui.add_enabled(!panel.running, egui::Button::new(label)).clicked();",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "egui::Button::new(\"Stop\"),",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "ui.checkbox(",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "ui.toggle_value(flag, status_label(status));",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "ui.toggle_value(",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: ".button(\"Select visible\")",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: ".button(\"Clear selection\")",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "egui::Button::new(\"Export CSV\"),",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "egui::Button::new(\"Copy selected\"),",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "if ui.selectable_label(false, &name).clicked() {",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "if ui.button(\"Replace\").clicked() {",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "if ui.button(\"Cancel\").clicked() {",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "egui::Button::new(\"Save preset\"),",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: ".button(\"Delete preset\")",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "ui.add(egui::Checkbox::new(&mut on, \"\").indeterminate(state == TriState::Some));",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: "if crate::a11y_audit::glyph_button(ui, glyph, &spoken).clicked() {",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "tests_panel.rs",
+        text: ".button(\"Accept as reference\")",
+        follow_up: FOLLOW_TEST_RUNNER,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: ".button(\"Set up revision control\")",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "egui::Button::new(\"Merge into current…\"),",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "egui::Button::new(\"Delete branch…\"),",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "if ui.button(button).clicked() {",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "egui::Button::new(\"Amend last commit…\"),",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "if ui.button(\"Amend\").clicked() {",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "if ui.button(\"Cancel\").clicked() {",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "if ui.button(\"Cancel\").clicked() {",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "egui::Button::new(\"Stash changes\"),",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: ".button(\"Apply\")",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: ".button(\"Drop…\")",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "if ui.button(\"Drop\").clicked() {",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "vcs/panel.rs",
+        text: "if ui.button(\"Cancel\").clicked() {",
+        follow_up: FOLLOW_VCS_PANEL,
+    },
+    KnownGap {
+        file: "viewport_badges.rs",
+        text: ".button(\"Following\")",
+        follow_up: FOLLOW_VIEWPORT_BADGES,
+    },
+    KnownGap {
+        file: "viewport_badges.rs",
+        text: ".button(tr!(",
+        follow_up: FOLLOW_VIEWPORT_BADGES,
+    },
+    KnownGap {
+        file: "viewport_badges.rs",
+        text: ".button(",
+        follow_up: FOLLOW_VIEWPORT_BADGES,
+    },
+    KnownGap {
         file: "anim/dynamics_panel.rs",
         text: ".checkbox(&mut wind.enabled, \"Enabled\")",
         follow_up: FOLLOW_DYN_WIND,
@@ -182,6 +537,11 @@ const KNOWN_GAPS: &[KnownGap] = &[
     },
 ];
 
+/// The follow-up of the DSP canvas's conflict and disk-check buttons: the mixer and patch
+/// "Keep mine" / "Take theirs" choices after an outside change and the "Check graph file" /
+/// "Check patch file" re-reads have no `editor.dsp_*` or `editor.audio_patch_*` parameter yet.
+const FOLLOW_DSP_CANVAS: &str = "editor.dsp_* / editor.audio_patch_* conflict choice and disk re-read parameters; reclassify when they land";
+
 /// Follow-up for dynamics winds that have no update method.
 const FOLLOW_DYN_WIND: &str =
     "editor.anim_dynamics_set_wind for an existing wind (enabled, strength, turbulence)";
@@ -193,6 +553,39 @@ const FOLLOW_DYN_JOINT: &str = "editor.anim_dynamics_set_joint for limits of an 
 /// The follow-up of the Rig Graph panel's `gap` rows.
 const FOLLOW_RIG_GRAPH: &str =
     "lane sprint-v08-rig-graph-agent (ADR-10790): the riggraph.* methods; reclassify when it merges";
+
+/// AI history transport has no agent method for step, live or the change list yet.
+const FOLLOW_AI_HISTORY: &str =
+    "editor AI history step, live and change navigation; reclassify when an agent method sets them";
+
+/// The instance-chain file button has no agent method that opens that file yet.
+const FOLLOW_MATGRAPH_INSTANCE: &str =
+    "material instance chain file button; reclassify when an agent method opens that file";
+
+/// The shared-parameter enable checkbox has no agent method that sets it yet.
+const FOLLOW_MATGRAPH_PARAMS: &str =
+    "shared material parameter enable checkbox; reclassify when an agent method sets it";
+
+/// Tileset editing and maintenance controls have no agent methods yet.
+const FOLLOW_TILESET: &str =
+    "tileset editor and maintenance controls; reclassify when editor.tileset_* covers them";
+
+/// One preferences glyph button has no agent method yet.
+const FOLLOW_PREFS_GLYPH: &str =
+    "preferences glyph button; reclassify when an editor preference method sets it";
+
+/// One project checkbox has no agent method yet.
+const FOLLOW_PROJECT_CHECK: &str = "project checkbox; reclassify when an editor.project method sets it";
+
+/// The test runner's buttons and filters have no agent methods yet.
+const FOLLOW_TEST_RUNNER: &str = "test runner panel controls; reclassify when editor.tests_* covers them";
+
+/// Revision-control panel buttons have no agent methods yet.
+const FOLLOW_VCS_PANEL: &str = "revision-control panel buttons; reclassify when editor.vcs_* covers them";
+
+/// Viewport badge buttons have no agent methods yet.
+const FOLLOW_VIEWPORT_BADGES: &str =
+    "viewport badge buttons; reclassify when an editor.viewport method covers them";
 
 /// The problems the button `gap` rows of `allow` raise against `known`: a `gap` row no entry names,
 /// and an entry that names no `gap` row (stale). Value-editor `gap` rows carry their follow-up in

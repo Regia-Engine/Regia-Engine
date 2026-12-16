@@ -43,6 +43,7 @@ pub(crate) enum Action {
     Cut,
     Paste { text: Option<String>, at: Point },
     Duplicate,
+    AutoArrange,
 }
 
 #[derive(Resource, Default)]
@@ -240,6 +241,10 @@ pub(crate) fn paste_label() -> String {
     tr!("ed-graph-kit-clipboard-paste", "Paste nodes")
 }
 
+pub(crate) fn arrange_label() -> String {
+    tr!("ed-graph-kit-auto-arrange", "Auto-arrange nodes")
+}
+
 pub(crate) fn duplicate_label() -> String {
     tr!("ed-graph-kit-clipboard-duplicate", "Duplicate nodes")
 }
@@ -270,6 +275,24 @@ pub(crate) trait Editor: Resource<Mutability = Mutable> {
     type Clip: Serialize + DeserializeOwned;
     const KIND: &'static str;
 
+    fn connections(&self) -> Vec<(Self::Id, Self::Id)>;
+    fn arrange_nodes(&self) -> BTreeMap<Self::Id, super::arrange::ArrangeNode> {
+        self.positions()
+            .into_iter()
+            .map(|(id, position)| {
+                (
+                    id,
+                    super::arrange::ArrangeNode {
+                        position,
+                        size: [240.0, 180.0],
+                        pinned: false,
+                    },
+                )
+            })
+            .collect()
+    }
+    fn move_nodes(world: &mut World, positions: BTreeMap<Self::Id, Point>) -> Result<(), String>;
+
     fn encode(clip: Self::Clip) -> Result<String, String> {
         encode(Self::KIND, clip)
     }
@@ -282,6 +305,11 @@ pub(crate) trait Editor: Resource<Mutability = Mutable> {
 
     fn is_open(&self) -> bool;
     fn positions(&self) -> BTreeMap<Self::Id, Point>;
+    fn primary_selection(&self) -> Option<Self::Id> {
+        None
+    }
+    fn restore_primary_selection(&mut self, _primary: Option<Self::Id>) {}
+
     fn selected(&self) -> BTreeSet<Self::Id>;
     fn select(&mut self, nodes: BTreeSet<Self::Id>);
     fn capture(&self, nodes: &BTreeSet<Self::Id>) -> Result<(Self::Clip, Point), String>;
@@ -298,6 +326,8 @@ pub(crate) trait Editor: Resource<Mutability = Mutable> {
 pub(crate) struct Outcome<K> {
     pub(crate) selected: BTreeSet<K>,
     pub(crate) text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) positions: Option<Vec<(K, Point)>>,
 }
 
 pub(crate) fn remember(world: &mut World, text: &str) {
@@ -350,6 +380,13 @@ pub(crate) fn run<E: Editor>(world: &mut World, action: Action) -> Result<Outcom
         .filter(|editor| editor.is_open())
         .ok_or_else(no_document)?;
     let mut text = None;
+    let inspect_positions = matches!(action, Action::Selection | Action::AutoArrange);
+    let arranging = matches!(action, Action::AutoArrange);
+    let primary = if arranging {
+        editor.primary_selection()
+    } else {
+        None
+    };
     let update_selection = !matches!(action, Action::Copy | Action::Selection);
     let selected = match action {
         Action::Selection => editor.selected(),
@@ -381,6 +418,26 @@ pub(crate) fn run<E: Editor>(world: &mut World, action: Action) -> Result<Outcom
             let fragment = E::decode(input)?;
             E::insert(world, &paste_label(), fragment, at)?
         }
+        Action::AutoArrange => {
+            let selected = editor.selected();
+            let positions = super::arrange::auto_arrange(
+                &editor.arrange_nodes(),
+                &editor.connections(),
+                &selected,
+                [64.0, 40.0],
+            )
+            .map_err(|_| {
+                tr!(
+                    "ed-graph-kit-arrange-refused",
+                    "The graph cannot be arranged: check its size, selection and node bounds."
+                )
+            })?;
+            let before = editor.positions();
+            if positions.iter().any(|(id, at)| before.get(id) != Some(at)) {
+                E::move_nodes(world, positions)?;
+            }
+            selected
+        }
         Action::Duplicate => {
             let (fragment, anchor) = editor.capture(&editor.selected())?;
             let at = place(anchor, [DUPLICATE_STEP, DUPLICATE_STEP])?;
@@ -388,9 +445,18 @@ pub(crate) fn run<E: Editor>(world: &mut World, action: Action) -> Result<Outcom
         }
     };
     if update_selection {
-        world.resource_mut::<E>().select(selected.clone());
+        let mut editor = world.resource_mut::<E>();
+        editor.select(selected.clone());
+        if arranging {
+            editor.restore_primary_selection(primary.filter(|id| selected.contains(id)));
+        }
     }
-    Ok(Outcome { selected, text })
+    let positions = inspect_positions.then(|| world.resource::<E>().positions().into_iter().collect());
+    Ok(Outcome {
+        selected,
+        text,
+        positions,
+    })
 }
 
 pub(crate) fn perform<E: Editor>(
@@ -406,6 +472,20 @@ pub(crate) fn perform<E: Editor>(
 }
 
 pub(crate) fn toolbar(ui: &mut egui::Ui, picked: bool, editable: bool, at: Point) -> Option<Action> {
+    toolbar_inner(ui, picked, editable, at, true)
+}
+
+pub(crate) fn fixed_toolbar(ui: &mut egui::Ui, picked: bool, editable: bool, at: Point) -> Option<Action> {
+    toolbar_inner(ui, picked, editable, at, false)
+}
+
+fn toolbar_inner(
+    ui: &mut egui::Ui,
+    picked: bool,
+    editable: bool,
+    at: Point,
+    arrange: bool,
+) -> Option<Action> {
     use agent_parity::*;
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -419,6 +499,9 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, picked: bool, editable: bool, at: Point
             if action_enabled(ui, enabled, &control, None).clicked() {
                 action = Some(request);
             }
+        }
+        if arrange && action_enabled(ui, editable, &GRAPH_AUTO_ARRANGE, None).clicked() {
+            action = Some(Action::AutoArrange);
         }
     });
     action.filter(|_| {
@@ -621,7 +704,7 @@ pub(crate) fn agent_method() -> (MethodSchema, Handler) {
         MethodSchema {
             name: "editor.graph_clipboard",
             tool: "editor_graph_clipboard",
-            description: "Select and transfer nodes in a graph document. Cut, paste and duplicate each use one global undo step.",
+            description: "Select, transfer and auto-arrange graph nodes. Each edit uses one global undo step.",
             params: const {
                 &[
                     param(
@@ -634,7 +717,7 @@ pub(crate) fn agent_method() -> (MethodSchema, Handler) {
                         "action",
                         "string",
                         true,
-                        "selection, select, select_all, box_select, copy, cut, paste, duplicate, tabs, new_tab, switch_tab, or close_tab.",
+                        "selection, select, select_all, box_select, copy, cut, paste, duplicate, auto_arrange, tabs, new_tab, switch_tab, or close_tab.",
                     ),
                     param(
                         "rect",
@@ -658,7 +741,7 @@ pub(crate) fn agent_method() -> (MethodSchema, Handler) {
                     ),
                 ]
             },
-            result: "{ selected, text } or { tabs }",
+            result: "{ selected, text, positions? } or { tabs }",
             mutating: true,
             permission: Permission::EditScene,
         },
@@ -737,6 +820,7 @@ fn agent_call(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             at: point_param(params, "at")?.unwrap_or_default(),
         },
         Some("duplicate") => Action::Duplicate,
+        Some("auto_arrange") => Action::AutoArrange,
         _ => return Err(RpcError::invalid_params("unknown graph clipboard action")),
     };
     let result = match kind {

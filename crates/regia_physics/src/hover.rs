@@ -2,7 +2,9 @@
 // Source: standard hover-vehicle control: one downward ray per thruster, a spring-damper push
 // along the ground normal that holds the craft at a target height, a drive impulse along the
 // chassis' forward axis, a yaw torque and a lateral-slip damper. Textbook rigid-body mechanics
-// (impulse = force * dt, point-velocity v + w x r); no third-party code.
+// (impulse = force * dt, point-velocity v + w x r); no third-party code. With the
+// `phys_v2` feature the following world step is the Regia Physics core, which integrates
+// those impulses (ADR-15624).
 
 //! Hover vehicles: a dynamic chassis held above the ground by ray-cast thrusters (ADR-2301).
 //!

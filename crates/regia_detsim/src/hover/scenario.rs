@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/trace_harness.rs, commit d6ed37677), ADR-8012.
-// Mark: as-is for the loop of `HoverLibm1000::step` (DO27's `run_libm_1000`, lines 80-97: one hover step at full
-// throttle on flat ground, then XZ += velocity * dt and Y = floor + altitude). The scenario wrapper and
-// `HoverRateModel` are Regia's (ADR-8046's `DetScenario` and `RateModel` traits). The position update of that loop is
-// now spelled as `host::integrate` (the same three statements, ADR-8508); `HoverFleetTerrain` is Regia's.
 
 //! The hover step as an F-02 golden scenario and as a rate-gate model (ADR-8079).
 
@@ -26,7 +21,7 @@ use super::{
 /// The libm-1000 cross-OS vector as a [`DetScenario`] (`hover_libm_1000`): the engine's default hull
 /// ([`HoverParams::DEFAULT_HULL`], or the hull given to [`HoverLibm1000::with_params`]) at full
 /// throttle from rest on flat ground at height 0, 1000 ticks at 60 Hz. The caller-side pose
-/// integrates `velocity * dt` in XZ and sets Y to `floor + altitude`, as DO27's vector of the same
+/// integrates `velocity * dt` in XZ and sets Y to `floor + altitude`, as a partner game's vector of the same
 /// name does, so with the default hull the final pose and velocity are the six words of the
 /// committed `hash=` line (`tests/fixtures/hover/libm-1000.txt`). A game runs the same vector on its
 /// own hull with [`HoverLibm1000::with_params`] and pins that hash in its own repository. The golden hashes the

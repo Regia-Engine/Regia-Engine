@@ -1,27 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/wingman.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-483 and 506-1319, plan row S-13, ADR-8554; lines 484-505 moved to `combat.rs` with S-12).
-// The formation geometry, the level-ground anchor, the command vocabulary, the plan resolution, the reports, the
-// repair and ammo runs, group routing and the plan-to-motor drive are DO27's code apart from rustfmt, doc comments and
-// these named changes:
-// - the orders-to-plans interface: DO27's `from_unit_order` matched the game's own order enum (and its formation
-//   kinds); here a host order type implements `WingmanOrder` (DO27's match body moves into DO27's impl, ported as the
-//   test fixture of `every_wingman_unit_order_maps_onto_the_vocabulary`), and DO27's team-order enum becomes the
-//   neutral `TeamDirective` (`from_team_order` -> `from_team_directive`, same mapping; the two nav-point variants
-//   carry no payload because the mapping never read it). The stance code mapping is `stance_from_code`;
-// - `CalloutId::cue_stem` named the game's voice lines (content); a callout carries a neutral `name()` and the host
-//   maps it to its own lines;
-// - the Advance shift reads DO27's order-book lead distance as `ADVANCE_LEAD_M` (12 m, `orders.rs` line 22);
-// - line of sight is any S-10 `LineOfSight` (DO27's `Option<&TerrainSampler>`; `OpenField` is DO27's `None`);
-// - `LOW_HULL_PCT`, `LOW_AMMO_PCT` and `ammo_pct` live in `combat` (S-12) and are read from there;
-// - DO27's wingman override inside its game pipeline (ir-sim/src/ai/mod.rs lines 1288-1300 and 1431-1459, step 4b)
-//   is `apply_commands` and `run_commanded` over the S-12 combat run: the commanded unit's option is committed with
-//   `commit_bias` (DO27's four field writes) and its output replaced by `drive_from`, in world order, on the same
-//   per-unit-per-tick stream;
-// - std float `max` and `clamp` go through `regia_detsim::float::det_*` (ADR-8085); `x % 2 == 0` is written
-//   `is_multiple_of(2)`; `parse` and the public items gain doc comments;
-// - DO27's game identifiers (hull, weapon and building names, the design-doc section numbers) are dropped from
-//   docs and tests.
 
 //! Wingman commands, formations, stance and callouts: the good-teammate layer over the tactics, motor and combat
 //! layers.

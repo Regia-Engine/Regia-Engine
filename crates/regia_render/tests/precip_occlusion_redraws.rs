@@ -4,7 +4,7 @@
 //! § 12 expects the view to redraw "once every several seconds for a walking camera; a car at
 //! 20 m/s snaps every 0.4 s": about once per origin snap. A vehicle driving under the eye is a
 //! caster over the square whose pose changes every frame, and keying it by its exact pose redrew
-//! the view on every frame of the DO27 chase (608 of 662). This drive moves a vehicle and the
+//! the view on every frame of the partner game chase (608 of 662). This drive moves a vehicle and the
 //! camera behind it at 20 m/s for 2 s at a fixed 60 Hz step over a 64 m view (8 m snap), then
 //! parks. Counters only (`PrecipOcclusionInfo::redraws`), no wall clock.
 

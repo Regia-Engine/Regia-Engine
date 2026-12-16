@@ -46,6 +46,9 @@ pub(crate) use android::exit_process as exit_immediately;
 /// The host directory of `user://` (`crate::paths::user_dir`); Android only.
 #[cfg(target_os = "android")]
 pub(crate) use android::internal_data_path;
+/// The launching intent's argument list (`crate::launch_args`).
+#[cfg(target_os = "android")]
+pub(crate) use android::launch_intent_args;
 /// The launching intent's string extras (ADR-8472).
 #[cfg(target_os = "android")]
 pub use android::launch_intent_string_extra;
@@ -316,6 +319,9 @@ pub(crate) fn pin_stage_allocator(policy: crate::stages::StageAllocatorPolicy) -
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::process_memory_limit_bytes;
+/// The Wayland drop listener behind `crate::os_drop::OsDropListener` (ADR-14937).
+#[cfg(all(target_os = "linux", has_window))]
+pub(crate) use linux::{WaylandDropWorker, start_wayland_drop};
 #[cfg(windows)]
 pub(crate) use windows::process_memory_limit_bytes;
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -359,3 +365,35 @@ pub use web::{
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::unix_millis;
+
+// The active keyboard layout's physical-to-logical table (`crate::keymap`, ADR-14602).
+#[cfg(target_os = "linux")]
+#[path = "linux/keymap.rs"]
+mod linux_keymap;
+#[cfg(target_os = "macos")]
+#[path = "macos/keymap.rs"]
+mod macos_keymap;
+#[cfg(windows)]
+#[path = "windows/keymap.rs"]
+mod windows_keymap;
+
+#[cfg(target_os = "android")]
+pub(crate) use android::{keymap_name, read_keymap};
+#[cfg(target_os = "linux")]
+pub(crate) use linux_keymap::{keymap_from_xkb_text, keymap_name, read_keymap};
+#[cfg(target_os = "macos")]
+pub(crate) use macos_keymap::{keymap_name, read_keymap};
+#[cfg(windows)]
+pub(crate) use windows_keymap::{keymap_name, read_keymap};
+
+/// iOS, the web and the BSDs have no keymap query; callers keep their preset.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+pub(crate) fn read_keymap() -> Option<crate::keymap::OsKeymap> {
+    None
+}
+
+/// iOS, the web and the BSDs have no keymap query.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+pub(crate) fn keymap_name() -> Option<String> {
+    None
+}

@@ -414,24 +414,28 @@ pub fn start_play_with(
     // Play renders through its own runtime renderer with the VFX layer, like the game.
     if world.contains_resource::<regia_render::RuntimeRenderer>() {
         let device = world.get_resource::<regia_render::RenderDevice>().cloned();
-        // The renderer `crate::play_warm` warmed for a game camera, when one is ready and this
-        // session looks through one (PO-323: its first possessed or split-screen frame then
-        // compiles no forward set); else a fresh one, and the warm waits for the next session.
-        let game_camera =
-            crate::play_warm::session_looks_through_game_camera(world, &options, game.is_some());
-        match device
-            .as_ref()
-            .filter(|_| game_camera)
-            .and_then(crate::play_warm::take)
-        {
-            Some(renderer) => app.insert_resource(renderer),
-            None => app.init_resource::<regia_render::RuntimeRenderer>(),
+        // The renderer `crate::play_warm` warmed, when one is ready: it has drawn both the game
+        // camera's frames and the editor-camera pane, so the session's first frame compiles no
+        // forward set on the UI thread whichever camera it looks through. Else a fresh one, and
+        // the warm waits for the next session.
+        let prewarmed_vfx = match device.as_ref().and_then(crate::play_warm::take_with_vfx) {
+            Some((renderer, vfx)) => {
+                app.insert_resource(renderer);
+                vfx
+            }
+            None => {
+                app.init_resource::<regia_render::RuntimeRenderer>();
+                None
+            }
         };
-        if let Some(device) = device {
+        if let Some(device) = device.clone() {
             app.insert_resource(device);
         }
         app.init_resource::<regia_render::ExtractedFrame>()
             .add_plugins((regia_vfx::VfxPlugin, regia_vfx::VfxRuntimePlugin));
+        if let (Some(device), Some(vfx)) = (device.as_ref(), prewarmed_vfx) {
+            regia_vfx::runtime::install_prewarmed_runtime(app.world_mut(), device, vfx);
+        }
     }
     crate::mesh_source::register_level_types(app.world_mut());
     // The physics spawn-order tracking starts before any body or collider arrives, so the level's
@@ -469,6 +473,14 @@ pub fn start_play_with(
         }
         None => false,
     };
+    // The recorder follows a physics world. A later play start resumes the open capture as a
+    // new segment when the editor session is still recording.
+    if app.world().contains_resource::<regia::physics::PhysicsWorld>() {
+        if !app.world().contains_resource::<regia::physics::PhysicsRecorder>() {
+            app.add_plugins(regia::physics::PhysicsRecorderPlugin);
+        }
+        crate::physics_recorder_panel::seed_play_recorder(app.world_mut(), world);
+    }
 
     let opts = SpawnOptions {
         level: Some(level_id),
@@ -1128,13 +1140,15 @@ pub struct LastPiePanic {
 
 /// Stops a session that panicked (`specs/19` § 7), keeping its panic and backtrace in
 /// [`LastPiePanic`] so the status still shows them. Both editor loops call this.
-pub fn stop_after_panic(world: &mut World, session: PieSession) {
+pub fn stop_after_panic(world: &mut World, mut session: PieSession) {
     if let Some(message) = session.panic.clone() {
         world.insert_resource(LastPiePanic {
             message,
             backtrace: session.panic_backtrace.clone(),
         });
     }
+    crate::physics_recorder_panel::harvest_play_recorder(world, session.app.world_mut());
+    crate::play_cameras::note_play_ended(world, session.app.world());
     stop_play(session);
 }
 
@@ -1220,8 +1234,10 @@ pub fn apply_request(
             if crate::play_target::hold_for_default(world, options) {
                 return "pick a default level to play".to_string();
             }
-            if let Some(old) = session.take() {
+            if let Some(mut old) = session.take() {
                 crate::pie_worlds::end_before_restart(world);
+                crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
+                crate::play_cameras::note_play_ended(world, old.app.world());
                 stop_play(old);
             }
             world.remove_resource::<LastPiePanic>();
@@ -1233,6 +1249,8 @@ pub fn apply_request(
                     };
                     // The Play button repeats how this session started (ADR-13366).
                     crate::play_memory::note_started(world, &options);
+                    // Every pane's camera as play begins (ADR-14929).
+                    crate::play_cameras::note_play_started(world);
                     *session = Some(new);
                     line
                 }
@@ -1257,8 +1275,10 @@ pub fn apply_request(
             _ => "play is not paused".to_string(),
         },
         PieRequest::Stop => match session.take() {
-            Some(old) => {
+            Some(mut old) => {
                 let frames = old.frames;
+                crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
+                crate::play_cameras::note_play_ended(world, old.app.world());
                 stop_play(old);
                 format!("⏹ play stopped ({frames} frames)")
             }

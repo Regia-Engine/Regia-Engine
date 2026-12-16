@@ -659,10 +659,10 @@ fn halve() -> MaterialFunction {
     MaterialFunction {
         format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
         name: s("halve"),
-        inputs: vec![FunctionInput {
-            name: s("x"),
-            ty: ValueType::Vec3,
-        }],
+        category: String::new(),
+        description: String::new(),
+        expose_to_library: false,
+        inputs: vec![FunctionInput::new("x", ValueType::Vec3)],
         nodes,
         outputs,
     }
@@ -679,10 +679,7 @@ fn call(function: &str, args: &[(&str, &str)], output: Option<&str>) -> Node {
 /// A function with two inputs where each output reads only one of them.
 fn two_inputs() -> MaterialFunction {
     let mut f = halve();
-    f.inputs.push(FunctionInput {
-        name: s("amount"),
-        ty: ValueType::Float,
-    });
+    f.inputs.push(FunctionInput::new("amount", ValueType::Float));
     f.nodes.insert(s("amount"), Node::Input(s("amount")));
     f.nodes.insert(s("k2"), Node::Float(0.5));
     f.nodes.insert(s("scaled"), Node::Mul(s("amount"), s("k2")));
@@ -951,10 +948,10 @@ fn diagnostic_stress_graph(reverse_insertions: bool) -> MaterialGraph {
         MaterialFunction {
             format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
             name: s(next),
-            inputs: vec![FunctionInput {
-                name: s("x"),
-                ty: ValueType::Vec3,
-            }],
+            category: String::new(),
+            description: String::new(),
+            expose_to_library: false,
+            inputs: vec![FunctionInput::new("x", ValueType::Vec3)],
             nodes,
             outputs,
         }

@@ -145,7 +145,7 @@ fn addr() -> SocketAddr {
     "127.0.0.1:9".parse().expect("addr")
 }
 
-/// The DO27 shape of spec 120 § 8.6 (ADR-8186 acceptance): 2,000 entities of a sim outside the ECS,
+/// The partner game shape of spec 120 § 8.6 (ADR-8186 acceptance): 2,000 entities of a sim outside the ECS,
 /// 16 clients, every link on bad-wifi both ways (seeded, virtual time). Checks: every packet within
 /// the client's byte budget and the sum within `sends × rate / send_hz` (the carry never adds
 /// bytes); far entities at their tier rate (2 Hz: at most one record per 30 ticks), mid ones every

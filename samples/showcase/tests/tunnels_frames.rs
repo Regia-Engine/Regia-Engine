@@ -112,6 +112,9 @@ struct Frame {
 struct Samples {
     seen: Option<u64>,
     frames: Vec<Frame>,
+    /// Geometry is available on submission even when GPU timestamps are unavailable.
+    rendered_index: u64,
+    visible_tube_meshes: Vec<usize>,
     /// When the last app update ended, and the wall time between updates (ms), newest last.
     last_update: Option<std::time::Instant>,
     update_ms: Vec<f32>,
@@ -400,6 +403,25 @@ fn render_view(id: u32, view: &str, frames: u64) -> Value {
         if let Some(last) = s.last_update.replace(now) {
             s.update_ms.push(now.duration_since(last).as_secs_f32() * 1000.0);
         }
+        let rendered_index = renderer.0.frame_index();
+        if rendered_index != s.rendered_index {
+            s.rendered_index = rendered_index;
+            let visible = world
+                .get_resource::<regia_render::ExtractedFrame>()
+                .map_or(0, |frame| {
+                    frame
+                        .meshes
+                        .iter()
+                        .filter(|draw| {
+                            draw.lod_key & regia_render::SHADOW_LOD_MESH_TAG == 0
+                                && world
+                                    .get::<regia_render::viscells::VisCell>(draw.entity)
+                                    .is_some()
+                        })
+                        .count()
+                });
+            s.visible_tube_meshes.push(visible);
+        }
         if timings.frame_id.is_none() || timings.frame_id == s.seen {
             return;
         }
@@ -468,6 +490,15 @@ fn render_view(id: u32, view: &str, frames: u64) -> Value {
     // The job's own frames: the last `frames` samples.
     let s = samples.lock().expect("samples");
     let job: Vec<_> = s.frames.iter().rev().take(frames as usize).collect();
+    let geometry = s.visible_tube_meshes.iter().rev().take(frames as usize);
+    let visible_tube_meshes_min = geometry.clone().copied().min();
+    if view.starts_with("tube_") {
+        assert_eq!(geometry.len() as u64, frames, "{view}: missing rendered frames");
+        assert!(
+            visible_tube_meshes_min.is_some_and(|count| count > 0),
+            "{view}: every tube frame must retain tube geometry for the color pass, not only sky"
+        );
+    }
     let mut passes: BTreeMap<&str, Vec<f32>> = BTreeMap::new();
     for frame in &job {
         for (pass, ms) in &frame.passes {
@@ -532,6 +563,7 @@ fn render_view(id: u32, view: &str, frames: u64) -> Value {
         "frames": frames,
         "gpu_frames_timed": job.len(),
         "gpu_frame_ms_p50": frame_p50,
+        "visible_tube_meshes_min": visible_tube_meshes_min,
         "view_entry": view_entry(&in_order),
         "gpu_pass_ms_p50": pass_p50,
         "terrain_nodes_p50": nodes_p50,

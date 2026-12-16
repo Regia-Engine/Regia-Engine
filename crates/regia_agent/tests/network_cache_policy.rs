@@ -74,7 +74,7 @@ fn reports_and_private_logs_are_available_through_existing_methods() {
     assert_eq!(check["hosts"][0]["advice"]["forward_to"], "192.168.1.8:7777");
     assert!(call(&mut world, "platform.paths", json!({}))["xwayland_preferred"].is_boolean());
     assert!(call(&mut world, "platform.cache_cap", json!({}))["cap_bytes"].is_u64());
-    let guide = call(&mut world, "agent.guide", json!({"topic":"do27-net-cache"}));
+    let guide = call(&mut world, "agent.guide", json!({"topic":"net-cache-policy"}));
     assert!(
         guide["text"]
             .as_str()

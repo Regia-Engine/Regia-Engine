@@ -2,7 +2,7 @@
 //! Headless Desktop High session for the alpha rows that need a device.
 //!
 //! Boot, ready, hitches, memory, look, terrain and quit go through [`lookdev::chase`]
-//! — the same drive as `do27_chase --soak minute` — on Switchbacks and Bore Twelve.
+//! — the same drive as `partner_chase --soak minute` — on Switchbacks and Bore Twelve.
 //! A tunnel-interior plate writes the mouth screenshot and draws the placed scatter.
 //! There is no lab stand-in.
 
@@ -129,7 +129,7 @@ pub(crate) struct SessionArgs<'a> {
     pub soak_seconds: f32,
     /// Directory for the PNGs.
     pub out_dir: &'a Path,
-    /// `REGIA_DO27_CONTENT`, when set. Read only.
+    /// `REGIA_PARTNER_CONTENT`, when set. Read only.
     pub content: Option<&'a Path>,
 }
 
@@ -143,15 +143,15 @@ pub(crate) fn session(args: &SessionArgs<'_>) -> Result<GpuFacts, String> {
     let _span = tracing::info_span!("smoke_gpu").entered();
     let started = Instant::now();
     let Some(content) = args.content else {
-        return Err("REGIA_DO27_CONTENT is not a directory; the chase has nothing to load".into());
+        return Err("REGIA_PARTNER_CONTENT is not a directory; the chase has nothing to load".into());
     };
     // Persistent pipeline cache: a second run of this command is a warm boot and compiles almost
     // nothing. `REGIA_PIPELINE_CACHE_DIR` overrides; otherwise the cache lives beside the smoke
-    // output. The content salt folds DO27's shader/material version into the cache key.
+    // output. The content salt folds a partner game's shader/material version into the cache key.
     if regia_render::pipeline_cache::directory().is_none() {
         regia_render::pipeline_cache::set_directory(Some(args.out_dir.join("pipeline-cache")));
     }
-    regia_render::pipeline_cache::set_content_salt("do27-smoke-v1");
+    regia_render::pipeline_cache::set_content_salt("partner-smoke-v1");
     let device = runtime_device().map_err(|err| err.to_string())?;
     let device_ms = elapsed_ms(started);
     let info = device.adapter.get_info();
@@ -242,7 +242,7 @@ fn run_session(
     // for the rest of this function, and the black-sky and many-units renderers
     // allocate their own targets; either would move this sample.
     let rss_bytes = regia_render::process_rss_bytes().unwrap_or(u64::MAX);
-    let ultra = lookdev::do27_bench::ULTRAWIDE;
+    let ultra = lookdev::partner_bench::ULTRAWIDE;
     let ultra_png = args.out_dir.join("ultrawide.png");
     let _ultrawide = chase(
         device,
@@ -397,7 +397,7 @@ pub(crate) fn scenes(args: &SessionArgs<'_>) -> Result<GpuFacts, String> {
     let device = runtime_device().map_err(|err| err.to_string())?;
     let info = device.adapter.get_info();
     let mut facts = blank_facts(info.name);
-    let ultra = lookdev::do27_bench::ULTRAWIDE;
+    let ultra = lookdev::partner_bench::ULTRAWIDE;
     if let Some(content) = args.content {
         let ultra_png = args.out_dir.join("ultrawide.png");
         let mut planets = R2Planets::default();
@@ -427,7 +427,7 @@ pub(crate) fn scenes(args: &SessionArgs<'_>) -> Result<GpuFacts, String> {
         }
     } else {
         facts.ultrawide_note =
-            "REGIA_DO27_CONTENT is not a directory; the ultrawide plate was not rendered".to_owned();
+            "REGIA_PARTNER_CONTENT is not a directory; the ultrawide plate was not rendered".to_owned();
     }
     match lookdev::black_sky::run(&device) {
         Ok(report) => {

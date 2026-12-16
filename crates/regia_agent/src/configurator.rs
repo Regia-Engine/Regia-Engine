@@ -530,10 +530,10 @@ mod tests {
                 .as_array()
                 .is_some_and(|r| r.len() == regia_configurator::REASONS.len())
         );
-        for name in ["build", "jewelry.build/1", "jewelry-build"] {
+        for name in ["build", "jewelry.build/1", "jewelry.build/2", "jewelry-build"] {
             let one = contract_schema(&mut world, &json!({ "interface": name })).expect("call");
             assert_eq!(
-                one["schema"]["properties"]["schema"]["const"], "jewelry.build/1",
+                one["schema"]["properties"]["schema"]["const"], "jewelry.build/2",
                 "{name}"
             );
             assert_eq!(one["page"], "docs/formats/jewelry-build.md");

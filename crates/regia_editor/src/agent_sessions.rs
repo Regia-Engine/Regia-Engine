@@ -6,9 +6,14 @@
 //! Stdout is bounded JSON lines (`message` or `plan`); stdin carries user messages, mode changes
 //! and plan decisions. Requests use the ordinary agent protocol and dispatcher.
 //!
-//! Propose mode stages live `editor.*` edits in a session-only queue (P-369, ADR-8375): each
-//! is held with its parameters and a preview until the owner approves (all or per item) or
-//! rejects; approved calls run in order through the dispatcher as one undo entry.
+//! Propose mode stages live `editor.*` edits in a queue (P-369, ADR-8375): each is held with its
+//! parameters and a preview until the owner approves (all or per item) or rejects; approved calls
+//! run in order through the dispatcher as one undo entry.
+//!
+//! The queue is saved next to the session's history (`<history>.staged.json`, ADR-13115) on every
+//! change, kept when the session stops, and restored as a stopped session when the project is
+//! opened again. Entity ids change between editor runs, so a saved call keeps the guid of each
+//! entity its parameters name and finds the entity again by guid at approval.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,6 +42,10 @@ const STAGE_SIGNAL: &str = "session_stage_signal";
 /// The key of a parameter placeholder for the entity an earlier staged call creates:
 /// `{"staged_ref": <staged_id>}` (KI-ED-112, ADR-10216).
 const STAGED_REF: &str = "staged_ref";
+/// The saved-queue file next to a session's `.jsonl` history.
+const STAGED_SUFFIX: &str = ".staged.json";
+/// Largest saved queue or history file a restore reads; also bounds new queue writes.
+const MAX_SAVED_BYTES: u64 = 8 * 1024 * 1024;
 /// Editor calls that manage history or replace the world: they cannot run inside the approval's
 /// undo group (`undo_agent::transaction_guard` refuses them while a transaction is open), so
 /// Propose refuses them instead of staging them.
@@ -187,12 +196,65 @@ struct Staged {
     preview: Value,
     /// The parameters as redacted display text.
     params_text: String,
+    /// `(entity id, guid)` of each entity the parameters named when the call was staged, so a
+    /// restored call finds the same entities after a restart.
+    guids: Vec<(u64, u128)>,
+    /// Restored from a saved queue: its entity ids are from an earlier run and are remapped by
+    /// guid when it is approved.
+    restored: bool,
 }
 
 impl Staged {
     fn snapshot(&self) -> Value {
-        json!({"id": self.id, "method": self.method, "params": self.params_text, "preview": self.preview})
+        json!({"id": self.id, "method": self.method, "params": self.params_text, "preview": self.preview,
+            "restored": self.restored})
     }
+    fn saved(&self) -> SavedCall {
+        SavedCall {
+            id: self.id,
+            method: self.method.clone(),
+            params: self.params.clone(),
+            entities: self
+                .guids
+                .iter()
+                .map(|(id, guid)| SavedEntity {
+                    id: *id,
+                    guid: regia_core::id::Guid(*guid).to_string(),
+                })
+                .collect(),
+            preview: self.preview.clone(),
+            state: "pending".into(),
+        }
+    }
+}
+
+/// A session's saved staged queue (`<history>.staged.json`, ADR-13115).
+#[derive(Deserialize, Serialize)]
+struct SavedQueue {
+    format_version: u32,
+    agent: String,
+    mode: Mode,
+    next_staged: u64,
+    calls: Vec<SavedCall>,
+}
+
+/// One saved staged call; `state` is `pending` (decided calls leave the queue and the file).
+#[derive(Deserialize, Serialize)]
+struct SavedCall {
+    id: u64,
+    method: String,
+    params: Value,
+    #[serde(default)]
+    entities: Vec<SavedEntity>,
+    preview: Value,
+    state: String,
+}
+
+/// An entity a saved call names: its id in the run that staged it and its guid.
+#[derive(Deserialize, Serialize)]
+struct SavedEntity {
+    id: u64,
+    guid: String,
 }
 
 #[derive(Deserialize)]
@@ -262,18 +324,21 @@ struct Session {
     /// The last drain stopped at its bound, so stdout may still hold a plan. Requests from this
     /// session wait until the backlog is read, so a plan always closes the gate before dispatch.
     output_backlog: bool,
-    /// Propose-mode editor calls awaiting the owner, oldest first (session-only, never saved).
+    /// Propose-mode editor calls awaiting the owner, oldest first; saved on every change.
     staged: Vec<Staged>,
     /// The id the next staged call gets.
     next_staged: u64,
     attention: bool,
     notification: bool,
+    /// Restored from a saved queue after a restart (never had a process in this run).
+    restored: bool,
 }
 
 impl Session {
     fn snapshot(&self) -> Value {
         json!({"id": self.id, "name": self.name, "mode": self.mode,
-            "running": self.process.is_some(), "attention": self.attention || !self.staged.is_empty(), "messages": self.messages,
+            "running": self.process.is_some(), "restored": self.restored,
+            "attention": self.attention || !self.staged.is_empty(), "messages": self.messages,
             "plan": self.plan, "history": self.history.to_string_lossy(), "history_error": self.history_error,
             "staged": self.staged.iter().map(Staged::snapshot).collect::<Vec<_>>()})
     }
@@ -289,6 +354,10 @@ impl Session {
         let mut text = text.to_string();
         for secret in &self.secrets {
             text = text.replace(secret, "[redacted]");
+        }
+        // A restored session has no token; replacing "" would insert the marker everywhere.
+        if self.token.is_empty() {
+            return text;
         }
         text.replace(&self.token, "[redacted]")
     }
@@ -342,21 +411,65 @@ impl Session {
         }
         Some(bytes)
     }
+    /// Serializes the queue, optionally including a candidate, within the restore byte budget.
+    fn staged_bytes(&self, extra: Option<&Staged>, next_staged: u64) -> std::io::Result<Vec<u8>> {
+        let _span = tracing::trace_span!(
+            "agent_sessions_staged_bytes",
+            calls = self.staged.len() + usize::from(extra.is_some())
+        )
+        .entered();
+        let queue = SavedQueue {
+            format_version: 1,
+            agent: self.name.clone(),
+            mode: self.mode,
+            next_staged,
+            calls: self.staged.iter().chain(extra).map(Staged::saved).collect(),
+        };
+        let bytes = serde_json::to_vec(&queue).map_err(std::io::Error::other)?;
+        if bytes.len() as u64 > MAX_SAVED_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "saved staged queue exceeds the restore byte limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Saves the staged queue next to the history, or removes the file once the queue is empty.
+    /// Runs only when the queue changes (a call staged, decided, or the session stopped).
+    fn save_staged(&mut self) {
+        let _span = tracing::trace_span!("agent_sessions_save_staged", calls = self.staged.len()).entered();
+        let path = staged_path(&self.history);
+        let result = if self.staged.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        } else {
+            self.staged_bytes(None, self.next_staged)
+                .and_then(|bytes| write_history(&path, &bytes))
+        };
+        if result.is_err() {
+            self.history_error = true;
+        }
+    }
     fn stop(&mut self) {
         self.attention = true;
         self.notification = true;
-        self.process.take();
+        let was_running = self.process.take().is_some();
         self.output_backlog = false;
-        // The queue is session-only: a stopped agent's staged calls never run.
-        if !self.staged.is_empty() {
+        // Staged calls outlive the agent: the owner can still approve or reject them, also
+        // after a restart (the queue file is restored with the project).
+        if was_running && !self.staged.is_empty() {
             let count = self.staged.len();
-            self.staged.clear();
-            self.record("system", &format!("Discarded {count} staged calls"));
+            self.record("system", &format!("Kept {count} staged calls for review"));
         }
+        self.history_error = false;
+        self.save_staged();
         self.history_dirty = false;
         // Workers have joined: flush the newest bounded snapshot even if their queue filled.
         if let Some(bytes) = self.history_bytes() {
-            self.history_error = write_history(&self.history, &bytes).is_err();
+            self.history_error |= write_history(&self.history, &bytes).is_err();
         } else {
             self.history_error = true;
         }
@@ -389,6 +502,9 @@ pub struct AgentSessions {
     /// A request taken from the inbox whose session still had unread stdout. It is dispatched
     /// first on a later tick, keeping the inbox order.
     held: Option<regia_agent::scope::ScopedInbound>,
+    /// The project root whose saved staged queues were last restored; restoring runs once per
+    /// opened project.
+    restored: Option<PathBuf>,
 }
 
 impl Drop for AgentSessions {
@@ -449,8 +565,12 @@ fn notify(
     }
 }
 
+/// Writes a private session file (history or saved queue) through a new temporary sibling and a
+/// rename, so a reader never sees half a file.
 fn write_history(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("jsonl.tmp");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -467,6 +587,27 @@ fn write_history(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// The saved staged queue that belongs to a `.jsonl` history file.
+fn staged_path(history: &Path) -> PathBuf {
+    history.with_extension(&STAGED_SUFFIX[1..])
+}
+
+/// Environment values that look like credentials, redacted from everything a session shows.
+fn env_secrets() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(key, value)| {
+            !value.is_empty() && {
+                let key = key.to_ascii_lowercase();
+                ["token", "secret", "password", "api_key"]
+                    .iter()
+                    .any(|part| key.contains(part))
+            }
+        })
+        .map(|(_, value)| value)
+        .collect()
 }
 
 fn spawn(
@@ -618,10 +759,12 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
         sessions.wake = wake;
     }
     if sessions.sessions.len() >= MAX_SESSIONS {
+        // Prefer a stopped session with nothing staged; an evicted queue stays saved on disk.
         let old = sessions
             .sessions
             .iter()
-            .find(|(_, s)| s.process.is_none())
+            .find(|(_, s)| s.process.is_none() && s.staged.is_empty())
+            .or_else(|| sessions.sessions.iter().find(|(_, s)| s.process.is_none()))
             .map(|(id, _)| *id);
         if let Some(id) = old {
             sessions.sessions.remove(&id);
@@ -687,18 +830,7 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
             return Err(e);
         }
     };
-    let secrets = std::env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(key, value)| {
-            !value.is_empty() && {
-                let key = key.to_ascii_lowercase();
-                ["token", "secret", "password", "api_key"]
-                    .iter()
-                    .any(|part| key.contains(part))
-            }
-        })
-        .map(|(_, value)| value)
-        .collect();
+    let secrets = env_secrets();
     let mut session = Session {
         id,
         name: command.name,
@@ -717,6 +849,7 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
         next_staged: 1,
         attention: false,
         notification: false,
+        restored: false,
     };
     if let Err(error) = session.send(json!({"kind":"mode", "mode":mode})) {
         sessions.tokens.revoke(id);
@@ -965,6 +1098,108 @@ fn collect_refs(value: &Value, out: &mut Vec<Result<u64, ()>>) {
     }
 }
 
+/// Whether a method's parameter `key` holds entity ids. Ambiguous target/source keys need a
+/// schema description naming an entity: a camera's orbit target is numeric data (see ADR-13319).
+fn entity_param(method: &MethodSchema, key: &str) -> bool {
+    if matches!(key, "target" | "targets" | "source") {
+        return method.params.iter().any(|param| {
+            param.name == key
+                && param
+                    .description
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .any(|word| word.eq_ignore_ascii_case("entity") || word.eq_ignore_ascii_case("entities"))
+        });
+    }
+    ENTITY_KEYS.contains(&key)
+        || key.ends_with("_entity")
+        || key.ends_with("_entities")
+        || method
+            .params
+            .iter()
+            .any(|param| param.name == key && param.description.to_ascii_lowercase().contains("entity id"))
+}
+
+/// Collects the integers of an entity parameter's value (a number or nested arrays of them).
+/// Objects are `staged_ref` placeholders or structured values and are left alone.
+fn collect_ids(value: &Value, out: &mut Vec<u64>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| collect_ids(item, out)),
+        other => out.extend(other.as_u64()),
+    }
+}
+
+/// `(entity id, guid)` for each entity the call's entity parameters name that exists now and
+/// has a guid: what a restored call needs to find the same entities in a later run.
+fn entity_guids(world: &World, method: &MethodSchema, params: &Value) -> Vec<(u64, u128)> {
+    let mut ids = Vec::new();
+    if let Some(object) = params.as_object() {
+        for (key, value) in object {
+            if entity_param(method, key) {
+                collect_ids(value, &mut ids);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| {
+            let entity = crate::command::resolve_entity(world, id)?;
+            let guid = world.get::<regia_scene::prelude::EntityGuid>(entity)?;
+            Some((id, guid.0.0))
+        })
+        .collect()
+}
+
+/// A restored call's parameters with each entity id from the run that staged it replaced by the
+/// id of the entity holding the same guid now. An id without a saved guid, or whose guid is no
+/// longer in the level, fails: a run's entity ids mean nothing in the next run.
+fn remap_entities(
+    method: &MethodSchema,
+    params: &Value,
+    guids: &[(u64, u128)],
+    live: &std::collections::HashMap<u128, Entity>,
+) -> Result<Value, String> {
+    fn remap(
+        value: &mut Value,
+        guids: &[(u64, u128)],
+        live: &std::collections::HashMap<u128, Entity>,
+    ) -> Result<(), String> {
+        match value {
+            Value::Array(items) => items.iter_mut().try_for_each(|item| remap(item, guids, live)),
+            Value::Number(number) => {
+                let Some(id) = number.as_u64() else {
+                    return Ok(());
+                };
+                let guid = guids
+                    .iter()
+                    .find(|(saved, _)| *saved == id)
+                    .map(|(_, guid)| *guid)
+                    .ok_or_else(|| {
+                        format!("entity {id} had no guid when staged and cannot be found after a restart")
+                    })?;
+                let entity = live.get(&guid).ok_or_else(|| {
+                    format!(
+                        "entity {id} (guid {}) is no longer in the level",
+                        regia_core::id::Guid(guid)
+                    )
+                })?;
+                *value = json!(entity.to_bits());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    let mut params = params.clone();
+    if let Some(object) = params.as_object_mut() {
+        for (key, value) in object.iter_mut() {
+            if entity_param(method, key) {
+                remap(value, guids, live)?;
+            }
+        }
+    }
+    Ok(params)
+}
+
 /// Checks a call at staging time, so a malformed call is refused to the agent that made it
 /// and not found at the owner's approval (KI-ED-112, ADR-10216): the parameters are an object,
 /// every required parameter is present, every present one fits its declared type, and every
@@ -1053,6 +1288,9 @@ fn decide_staged(world: &mut World, id: u64, params: &Value) -> Result<Value, Rp
         ),
         Some(_) => return Err(error("session_bad_staged", "items holds staged call ids")),
     };
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
     let chosen = {
         let mut sessions = world.get_resource_or_insert_with::<AgentSessions>(Default::default);
         let session = sessions
@@ -1061,6 +1299,13 @@ fn decide_staged(world: &mut World, id: u64, params: &Value) -> Result<Value, Rp
             .ok_or_else(|| error("session_not_found", "No such agent session"))?;
         if session.staged.is_empty() {
             return Err(error("session_bad_staged", "No calls are staged"));
+        }
+        // A kept queue names entities and files of the project it was staged in.
+        if approve && project.as_ref() != Some(&session.root) {
+            return Err(error(
+                "session_staged_other_project",
+                "These calls were staged in another project; open it to approve them, or reject them",
+            ));
         }
         if let Some(items) = &items
             && (items.is_empty()
@@ -1122,11 +1367,12 @@ fn decide_staged(world: &mut World, id: u64, params: &Value) -> Result<Value, Rp
         }
     };
     session.record("user", &record);
-    // The child learns the decision; a stopped child is told nothing (its queue was cleared).
+    // The child learns the decision; a stopped child cannot be told.
     if session.process.is_some() {
         let _ = session.send(json!({"kind":"staged_decision", "mode":session.mode,
             "approved": approve && outcome.is_ok(), "items": ids}));
     }
+    session.save_staged();
     session.flush_history();
     match failure {
         Some(failure) => Err(failure),
@@ -1155,8 +1401,35 @@ fn run_staged(world: &mut World, calls: &[Staged]) -> Result<(), StagedRun> {
         .map_err(|_| StagedRun::Busy)?;
     // (staged id, entity id) of each create-style call that ran, for later `staged_ref`s.
     let mut made: Vec<(u64, u64)> = Vec::new();
+    // Guid -> entity, built once when a restored call needs it (its ids are from an earlier run).
+    let mut live: Option<std::collections::HashMap<u128, Entity>> = None;
     for (index, call) in calls.iter().enumerate() {
-        let params = match substitute_refs(&call.params, &made) {
+        let remapped = if call.restored {
+            let live = live.get_or_insert_with(|| {
+                world
+                    .query::<(Entity, &regia_scene::prelude::EntityGuid)>()
+                    .iter(world)
+                    .map(|(entity, guid)| (guid.0.0, entity))
+                    .collect()
+            });
+            let schema = world
+                .get_resource::<regia_agent::extension::AgentExtension>()
+                .and_then(|ext| ext.method_schema(&call.method).cloned());
+            match schema {
+                Some(schema) => remap_entities(&schema, &call.params, &call.guids, live),
+                None => Err(format!("{} is no longer an editor method", call.method)),
+            }
+        } else {
+            Ok(call.params.clone())
+        };
+        let remapped = match remapped {
+            Ok(params) => params,
+            Err(reason) => {
+                abort_staged(world);
+                return Err(StagedRun::Failed(index, error("session_staged_failed", &reason)));
+            }
+        };
+        let params = match substitute_refs(&remapped, &made) {
             Ok(params) => params,
             Err(id) => {
                 let cause = error(
@@ -1334,6 +1607,10 @@ fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbou
         ));
         return;
     }
+    let guids = method
+        .as_ref()
+        .map(|method| entity_guids(world, method, &request.params))
+        .unwrap_or_default();
     let preview = method.map(|method| preview(world, &method, &request.params));
     let mut sessions = world.resource_mut::<AgentSessions>();
     let Some(session) = sessions.sessions.get_mut(&scope.id) else {
@@ -1353,34 +1630,45 @@ fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbou
         ));
         return;
     }
-    session.notification = true;
     let staged_id = session.next_staged;
-    session.next_staged += 1;
     let preview = preview.unwrap_or_else(|| json!({"summary":"", "touches":["editor state"]}));
     let preview: Value =
         serde_json::from_str(&session.redact(&preview.to_string())).unwrap_or_else(|_| json!({}));
     let params_text = session.redact(&request.params.to_string());
-    session.record(
-        "system",
-        &format!(
-            "Staged {}: {}",
-            request.method,
-            preview["touches"]
-                .as_array()
-                .map(|t| t.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
-                .unwrap_or_default()
-        ),
-    );
-    let answer = json!({"staged": true, "staged_id": staged_id, "preview": preview,
-        "pending": session.staged.len() + 1});
-    session.staged.push(Staged {
+    let staged = Staged {
         id: staged_id,
         method: request.method,
         params: request.params,
         scope,
         preview,
         params_text,
-    });
+        guids,
+        restored: false,
+    };
+    if session.staged_bytes(Some(&staged), staged_id + 1).is_err() {
+        let _ = reply.send(regia_agent::protocol::Response::err(
+            id,
+            denied("session_staged_full", "Saved staged calls would exceed 8 MiB; split the call or wait for the owner to decide the queue"),
+        ));
+        return;
+    }
+    session.notification = true;
+    session.next_staged += 1;
+    session.record(
+        "system",
+        &format!(
+            "Staged {}: {}",
+            staged.method,
+            staged.preview["touches"]
+                .as_array()
+                .map(|t| t.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        ),
+    );
+    let answer = json!({"staged": true, "staged_id": staged_id, "preview": staged.preview,
+        "pending": session.staged.len() + 1});
+    session.staged.push(staged);
+    session.save_staged();
     session.flush_history();
     let _ = reply.send(regia_agent::protocol::Response::ok(id, answer));
 }
@@ -1388,13 +1676,22 @@ fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbou
 /// Drains bounded child output and private protocol requests, including when the panel is closed.
 /// No file IO or repaint occurs on an idle tick.
 pub fn tick(world: &mut World) {
+    let root = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
+    // Once per opened project (method schemas must be registered to check the saved calls).
+    if let Some(root) = &root
+        && world
+            .get_resource::<AgentSessions>()
+            .is_none_or(|sessions| sessions.restored.as_ref() != Some(root))
+        && world.contains_resource::<regia_agent::extension::AgentExtension>()
+    {
+        restore_saved(world, root);
+    }
     if !world.contains_resource::<AgentSessions>() {
         return;
     }
     let _span = tracing::trace_span!("agent_sessions_tick").entered();
-    let root = world
-        .get_resource::<crate::agent_ext::EditorProject>()
-        .and_then(|p| p.root.clone());
     let mut wake_next_frame = false;
     // Read stdout before calls, so an emitted Plan closes the mutation gate before dispatch. A
     // drain that stops at its bound marks the session, and its calls wait for the rest (below).
@@ -1556,6 +1853,240 @@ pub fn tick(world: &mut World) {
     }
 }
 
+/// Reads a regular file (not a symlink) of at most [`MAX_SAVED_BYTES`].
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SAVED_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SAVED_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
+/// The newest [`MAX_MESSAGES`] transcript rows of a session's `.jsonl` history; unreadable rows
+/// and unknown roles are skipped.
+fn load_history(path: &Path) -> VecDeque<Message> {
+    let mut messages = VecDeque::new();
+    let Some(bytes) = read_bounded(path) else {
+        return messages;
+    };
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if row["format_version"] != 1 {
+            continue;
+        }
+        let message = &row["message"];
+        let role = match message["role"].as_str() {
+            Some("system") => "system",
+            Some("user") => "user",
+            Some("agent") => "agent",
+            Some("plan") => "plan",
+            _ => continue,
+        };
+        let Some(text) = message["text"].as_str() else {
+            continue;
+        };
+        messages.push_back(Message {
+            mode: serde_json::from_value(message["mode"].clone()).unwrap_or_default(),
+            role,
+            text: text.to_string(),
+        });
+        if messages.len() > MAX_MESSAGES {
+            messages.pop_front();
+        }
+    }
+    messages
+}
+
+/// Checks one saved call against the editor as it is now: still pending, in id order, a method
+/// that can still be staged, parameters that still fit its schema, and well-formed guids.
+fn restored_call(
+    world: &World,
+    earlier: &[Staged],
+    call: &SavedCall,
+    next_staged: u64,
+) -> Result<Vec<(u64, u128)>, String> {
+    if call.state != "pending" {
+        return Err("it is not pending".into());
+    }
+    if !stageable(world, &call.method) {
+        return Err("it can no longer be staged".into());
+    }
+    if call.id >= next_staged || earlier.last().is_some_and(|last| last.id >= call.id) {
+        return Err("its id is out of order".into());
+    }
+    let schema = world
+        .get_resource::<regia_agent::extension::AgentExtension>()
+        .and_then(|ext| ext.method_schema(&call.method).cloned())
+        .ok_or_else(|| "it is no longer an editor method".to_string())?;
+    validate_staged(&schema, &call.params, earlier)?;
+    call.entities
+        .iter()
+        .map(|entity| {
+            entity
+                .guid
+                .parse::<regia_core::id::Guid>()
+                .map(|guid| (entity.id, guid.0))
+                .map_err(|_| "a saved guid is malformed".to_string())
+        })
+        .collect()
+}
+
+/// A stopped session rebuilt from a saved queue, with a fresh session id (ids restart with the
+/// editor) and its transcript from the history file. `None` when the file is not a queue.
+fn restore_session(
+    world: &World,
+    tokens: &ToolTokens,
+    root: &Path,
+    history: PathBuf,
+    queue: SavedQueue,
+) -> Option<Session> {
+    if queue.format_version != 1
+        || queue.agent.trim().is_empty()
+        || queue.agent.len() > 128
+        || queue.agent.chars().any(char::is_control)
+        || queue.calls.is_empty()
+        || queue.calls.len() > MAX_STAGED
+    {
+        return None;
+    }
+    // The scope gives approved calls the agent's identity and provenance; its token is revoked
+    // at once, so nothing can connect with it.
+    let (_, scope) = tokens.issue(ToolScope::new(
+        format!("hosted-agent:{}", queue.agent),
+        [
+            Permission::Read,
+            Permission::EditScene,
+            Permission::Assets,
+            Permission::Play,
+        ],
+        vec!["*".into()],
+    ));
+    tokens.revoke(scope.id);
+    let mut session = Session {
+        id: scope.id,
+        name: queue.agent,
+        mode: queue.mode,
+        token: String::new(),
+        process: None,
+        messages: load_history(&history),
+        plan: None,
+        history,
+        root: root.to_path_buf(),
+        history_error: false,
+        history_dirty: false,
+        secrets: env_secrets(),
+        output_backlog: false,
+        staged: Vec::new(),
+        next_staged: queue.next_staged,
+        attention: true,
+        notification: true,
+        restored: true,
+    };
+    for call in queue.calls {
+        match restored_call(world, &session.staged, &call, queue.next_staged) {
+            Ok(guids) => {
+                let preview = if call.preview.is_object() {
+                    serde_json::from_str(&session.redact(&call.preview.to_string()))
+                        .unwrap_or_else(|_| json!({}))
+                } else {
+                    json!({"summary":"", "touches":["editor state"]})
+                };
+                let params_text = session.redact(&call.params.to_string());
+                session.staged.push(Staged {
+                    id: call.id,
+                    method: call.method,
+                    params: call.params,
+                    scope: Arc::clone(&scope),
+                    preview,
+                    params_text,
+                    guids,
+                    restored: true,
+                });
+            }
+            Err(reason) => {
+                let method = if call.method.len() <= 128 {
+                    call.method.as_str()
+                } else {
+                    "an unknown method"
+                };
+                session.record(
+                    "system",
+                    &format!("Dropped staged call {} ({method}): {reason}", call.id),
+                );
+            }
+        }
+    }
+    let count = session.staged.len();
+    session.record(
+        "system",
+        &format!("Restored {count} staged calls for review after a restart"),
+    );
+    Some(session)
+}
+
+/// Restores the saved staged queues under `root` as stopped sessions for review, approval or
+/// rejection. Runs once per opened project; files are bounded and checked, and a bad file or call
+/// is skipped (a dropped call is named in the transcript).
+fn restore_saved(world: &mut World, root: &Path) {
+    let _span = tracing::trace_span!("agent_sessions_restore").entered();
+    let mut found = Vec::new();
+    if let Ok(dir) = regia_core::project_path::resolve_write(root, ".regia/agent_sessions")
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        // Bounded: one history and at most one queue file per session ever started here.
+        for entry in entries.flatten().take(4096) {
+            let name = entry.file_name();
+            if let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(STAGED_SUFFIX)) {
+                found.push((stem.to_string(), entry.path()));
+            }
+        }
+    }
+    found.sort();
+    let tokens = world
+        .get_resource_or_insert_with::<AgentSessions>(Default::default)
+        .tokens
+        .clone();
+    let mut restored: Vec<Session> = Vec::new();
+    for (stem, path) in found {
+        let sessions = world.resource::<AgentSessions>();
+        if sessions.sessions.len() + restored.len() >= MAX_SESSIONS {
+            break;
+        }
+        let history = path.with_file_name(format!("{stem}.jsonl"));
+        // A session of this run that is still listed keeps its own queue.
+        if sessions
+            .sessions
+            .values()
+            .any(|session| session.history == history)
+        {
+            continue;
+        }
+        let Some(queue) =
+            read_bounded(&path).and_then(|bytes| serde_json::from_slice::<SavedQueue>(&bytes).ok())
+        else {
+            continue;
+        };
+        if let Some(session) = restore_session(world, &tokens, root, history, queue) {
+            restored.push(session);
+        }
+    }
+    let mut sessions = world.resource_mut::<AgentSessions>();
+    sessions.restored = Some(root.to_path_buf());
+    for mut session in restored {
+        // Calls dropped while restoring leave the file too.
+        session.save_staged();
+        sessions.sessions.insert(session.id, session);
+    }
+}
+
 /// Schema and handler for the panel's complete session operation surface.
 pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
     let mut methods = vec![(
@@ -1613,7 +2144,7 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                     description: "For staged: staged call ids to decide (default: all of them).",
                 },
             ],
-            result: "{commands,sessions} for list; session snapshot otherwise, with attention: bool and staged: [{id, method, params, preview}]. Tokens and command arguments are never returned.",
+            result: "{commands,sessions} for list; session snapshot otherwise, with attention: bool, restored: bool and staged: [{id, method, params, preview, restored}]. Staged calls are kept when the session stops and restored when the project reopens. Tokens and command arguments are never returned.",
             mutating: true,
             permission: Permission::Tools,
         },
@@ -1704,6 +2235,7 @@ pub(crate) mod tests {
                     let _ = tx.send(());
                 })),
                 held: None,
+                restored: None,
             });
             let mut prefs = EditorPreferences::default();
             let executable = std::env::current_exe().expect("test binary");
@@ -1752,9 +2284,11 @@ pub(crate) mod tests {
                     "agent stopped while waiting for {text}: {}",
                     session.snapshot()
                 );
-                self.events
-                    .recv_timeout(HANG_GUARD)
-                    .expect("child or socket wake (hang guard)");
+                assert!(
+                    self.events.recv_timeout(HANG_GUARD).is_ok(),
+                    "child or socket wake (hang guard) while waiting for {text}: {}",
+                    session.snapshot()
+                );
             }
         }
         fn send(&mut self, id: u64, text: Value) {
@@ -1866,9 +2400,9 @@ pub(crate) mod tests {
                 continue;
             }
             if request["fixture"] == "cwd" {
-                emit(
-                    json!({"kind":"message", "text":format!("cwd:{}", std::env::current_dir().expect("cwd").display())}),
-                );
+                let cwd = std::env::current_dir().expect("cwd");
+                let cwd = std::fs::canonicalize(cwd).expect("canonical cwd");
+                emit(json!({"kind":"message", "text":format!("cwd:{}", cwd.display())}));
                 continue;
             }
             if request["fixture"] == "oversized" {
@@ -2017,9 +2551,8 @@ pub(crate) mod tests {
         let mut h = Harness::new();
         let id = h.start(Mode::Act);
         h.send(id, json!({"fixture":"cwd"}));
-        // The child reports its physical working directory (`getcwd`): under macOS's `/var` ->
-        // `/private/var` link that is the resolved root, so the unresolved spelling never matched and
-        // the wait ran into the hang guard on the M5 (ADR-10111).
+        // Canonicalize both sides: Unix paths may resolve symlinks, and Windows canonical
+        // paths carry an extended-length prefix that a raw current directory need not have.
         let root = std::fs::canonicalize(&h.root).expect("canonical root");
         h.wait_for(id, &format!("cwd:{}", root.display()));
         h.send(id, json!({"fixture":"credential"}));
@@ -2984,5 +3517,426 @@ pub(crate) mod tests {
         let sessions = h.app.world().resource::<AgentSessions>();
         assert!(sessions.sessions[&id].process.is_none());
         assert!(!sessions.tokens.is_live(id));
+    }
+
+    /// The `.staged.json` files under the project's agent session directory.
+    fn staged_files(root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root.join(".regia/agent_sessions")) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.to_string_lossy().ends_with(".staged.json"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Ids of a session snapshot's staged calls, in order.
+    fn staged_ids(session: &Value) -> Vec<u64> {
+        session["staged"]
+            .as_array()
+            .map(|staged| staged.iter().filter_map(|s| s["id"].as_u64()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Answers an `editor.agent_sessions` call that is expected to fail with its error code.
+    fn refused_code(h: &mut Harness, params: Value) -> Option<String> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        tx.send(regia_agent::server::Inbound {
+            request: Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "editor.agent_sessions".into(),
+                params,
+            },
+            reply,
+        })
+        .expect("request");
+        h.app.world_mut().insert_resource(regia_agent::AgentInbox(rx));
+        h.app.update();
+        answer
+            .try_recv()
+            .expect("answered")
+            .error
+            .and_then(|error| error.data)
+            .and_then(|data| data["code"].as_str().map(str::to_owned))
+    }
+
+    impl Harness {
+        /// Drops the session resource the way an editor exit does (every session stops), then
+        /// installs a fresh one with new token ids, as the next editor run starts with.
+        fn restart_sessions(&mut self) {
+            self.app.world_mut().remove_resource::<AgentSessions>();
+            let (tx, events) = mpsc::channel();
+            self.events = events;
+            self.app.insert_resource(AgentSessions {
+                sessions: BTreeMap::new(),
+                tokens: ToolTokens::default(),
+                server: None,
+                wake: Some(Arc::new(move || {
+                    let _ = tx.send(());
+                })),
+                held: None,
+                restored: None,
+            });
+        }
+    }
+
+    /// AI-01 (KI-ED-112): stopping a Propose session keeps its staged calls for review; the owner
+    /// still approves them as one undo entry, and the saved queue is removed once it is empty.
+    #[test]
+    fn agent_sessions_staged_calls_survive_a_session_stop() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        let depth = undo_depth(h.app.world());
+        for name in ["Kept first", "Kept second"] {
+            let answer = h.child_call(id, "editor.spawn", json!({"name":name}));
+            assert!(answer.contains("\"staged\":true"), "{answer}");
+        }
+        let before = staged_ids(&h.call(json!({"action":"list"}))["sessions"][0]);
+        assert_eq!(before.len(), 2);
+        let stopped = h.call(json!({"action":"stop", "session":id}));
+        assert_eq!(stopped["running"], false, "{stopped}");
+        assert_eq!(
+            staged_ids(&stopped),
+            before,
+            "stopping keeps the staged calls: {stopped}"
+        );
+        assert_eq!(stopped["attention"], true, "{stopped}");
+        assert_eq!(
+            staged_files(&h.root).len(),
+            1,
+            "the queue is saved with the session"
+        );
+        let reply = h.call(json!({"action":"staged", "session":id, "approve":true}));
+        assert_eq!(staged_ids(&reply), Vec::<u64>::new(), "{reply}");
+        assert_eq!(named(h.app.world_mut(), "Kept first"), 1);
+        assert_eq!(named(h.app.world_mut(), "Kept second"), 1);
+        assert_eq!(undo_depth(h.app.world()), depth + 1, "one undo entry");
+        assert!(
+            staged_files(&h.root).is_empty(),
+            "a decided queue leaves no saved calls behind"
+        );
+    }
+
+    /// AI-01 (KI-ED-112): after an editor restart the stopped session comes back with its staged
+    /// calls pending under the same ids, so a `staged_ref` still links them. An entity a call names
+    /// is found again by its guid (entity ids change between runs), and approval is one undo entry.
+    #[test]
+    fn agent_sessions_staged_queue_restores_after_a_restart() {
+        let mut h = Harness::new();
+        let guid = regia_core::id::Guid::from_u128(0xA1_0001);
+        let spawn_box = |world: &mut World| {
+            world
+                .spawn((
+                    regia_scene::prelude::Name::new("Restored box"),
+                    regia_scene::prelude::Transform::default(),
+                    regia_scene::prelude::EntityGuid(guid),
+                ))
+                .id()
+        };
+        let old_box = spawn_box(h.app.world_mut());
+        let id = h.start(Mode::Propose);
+        let parent = h.child_call(id, "editor.spawn", json!({"name":"Restored parent"}));
+        let parent: Value = serde_json::from_str(parent.trim_start_matches("reply:")).expect("JSON");
+        let moved = h.child_call(
+            id,
+            "editor.reparent",
+            json!({"entities":[old_box.to_bits()], "parent": {"staged_ref": parent["staged_id"]}}),
+        );
+        assert!(moved.contains("\"staged\":true"), "{moved}");
+        let ids = staged_ids(&h.call(json!({"action":"list"}))["sessions"][0]);
+        h.restart_sessions();
+        // The next run loads the level again: the same guid, a different entity id.
+        h.app.world_mut().despawn(old_box);
+        let new_box = spawn_box(h.app.world_mut());
+        assert_ne!(new_box.to_bits(), old_box.to_bits());
+        tick(h.app.world_mut());
+        let list = h.call(json!({"action":"list"}));
+        let sessions = list["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1, "the stopped session is back: {list}");
+        let session = &sessions[0];
+        assert_eq!(session["running"], false, "{session}");
+        assert_eq!(session["restored"], true, "{session}");
+        assert_eq!(session["mode"], "propose", "{session}");
+        assert_eq!(session["attention"], true, "{session}");
+        assert_eq!(staged_ids(session), ids, "same calls, same ids, same order");
+        assert!(
+            session["messages"].to_string().contains("Staged editor.reparent"),
+            "the transcript comes back from the history file: {session}"
+        );
+        let restored = session["id"].as_u64().expect("session id");
+        let depth = undo_depth(h.app.world());
+        let reply = h.call(json!({"action":"staged", "session":restored, "approve":true}));
+        assert_eq!(staged_ids(&reply), Vec::<u64>::new(), "{reply}");
+        let world = h.app.world_mut();
+        let mut names = world.query::<(Entity, &regia_scene::prelude::Name)>();
+        let parent_entity = names
+            .iter(world)
+            .find(|(_, name)| name.as_str() == "Restored parent")
+            .map(|(entity, _)| entity)
+            .expect("parent spawned");
+        assert_eq!(
+            world.get::<ChildOf>(new_box).map(ChildOf::parent),
+            Some(parent_entity),
+            "the call moved the entity with the saved guid under the staged parent"
+        );
+        assert_eq!(undo_depth(world), depth + 1, "one undo entry");
+        assert!(staged_files(&h.root).is_empty());
+    }
+
+    /// AI-01: a restored call that names an entity no longer in the level fails at approval and
+    /// nothing of the approved group is applied.
+    #[test]
+    fn agent_sessions_a_restored_call_whose_entity_is_gone_applies_nothing() {
+        let mut h = Harness::new();
+        let gone = h
+            .app
+            .world_mut()
+            .spawn((
+                regia_scene::prelude::Transform::default(),
+                regia_scene::prelude::EntityGuid(regia_core::id::Guid::from_u128(0xA1_0002)),
+            ))
+            .id();
+        let id = h.start(Mode::Propose);
+        h.child_call(id, "editor.spawn", json!({"name":"Never parent"}));
+        let moved = h.child_call(id, "editor.reparent", json!({"entities":[gone.to_bits()]}));
+        assert!(moved.contains("\"staged\":true"), "{moved}");
+        h.restart_sessions();
+        h.app.world_mut().despawn(gone);
+        tick(h.app.world_mut());
+        let list = h.call(json!({"action":"list"}));
+        let restored = list["sessions"][0]["id"].as_u64().expect("restored session");
+        let before = scene(h.app.world_mut());
+        let depth = undo_depth(h.app.world());
+        assert_eq!(
+            refused_code(
+                &mut h,
+                json!({"action":"staged", "session":restored, "approve":true})
+            )
+            .as_deref(),
+            Some("session_staged_failed")
+        );
+        assert_eq!(scene(h.app.world_mut()), before, "nothing was applied");
+        assert_eq!(undo_depth(h.app.world()), depth);
+        let list = h.call(json!({"action":"list"}));
+        assert_eq!(staged_ids(&list["sessions"][0]), Vec::<u64>::new(), "{list}");
+        assert!(
+            list["sessions"][0]["messages"]
+                .to_string()
+                .contains("no longer in the level"),
+            "{list}"
+        );
+        assert!(staged_files(&h.root).is_empty());
+    }
+
+    /// AI-01: restoring never trusts the saved file: unreadable files restore nothing, and a call
+    /// to a method that is no longer stageable is dropped with a transcript line.
+    #[test]
+    fn agent_sessions_restore_skips_bad_files_and_calls() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        h.child_call(id, "editor.spawn", json!({"name":"Survivor"}));
+        h.restart_sessions();
+        let files = staged_files(&h.root);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let mut saved: Value =
+            serde_json::from_slice(&std::fs::read(&files[0]).expect("saved queue")).expect("JSON");
+        let mut extra = saved["calls"][0].clone();
+        extra["id"] = json!(9);
+        extra["method"] = json!("editor.undo");
+        saved["calls"].as_array_mut().expect("calls").push(extra);
+        std::fs::write(&files[0], saved.to_string()).expect("edit saved queue");
+        let dir = h.root.join(".regia/agent_sessions");
+        std::fs::write(dir.join("broken.staged.json"), b"{not json").expect("broken file");
+        std::fs::write(
+            dir.join("future.staged.json"),
+            json!({"format_version": 99, "calls": []}).to_string(),
+        )
+        .expect("future file");
+        tick(h.app.world_mut());
+        let list = h.call(json!({"action":"list"}));
+        let sessions = list["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1, "only the valid file restores: {list}");
+        assert_eq!(staged_ids(&sessions[0]), vec![1], "{list}");
+        assert!(
+            sessions[0]["messages"]
+                .to_string()
+                .contains("Dropped staged call 9 (editor.undo)"),
+            "{list}"
+        );
+        // Restoring happens once per project: another tick adds nothing.
+        tick(h.app.world_mut());
+        let again = h.call(json!({"action":"list"}));
+        assert_eq!(again["sessions"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// Deciding a subset persists only the remaining calls, so neither approval nor rejection
+    /// can replay a decided call when the editor opens the project again.
+    #[test]
+    fn agent_sessions_partial_decisions_survive_repeated_restarts() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        for name in ["Approved once", "Rejected once", "Still pending"] {
+            h.child_call(id, "editor.spawn", json!({"name":name}));
+        }
+        h.call(json!({"action":"stop", "session":id}));
+        h.call(json!({"action":"staged", "session":id, "approve":true, "items":[1]}));
+        h.call(json!({"action":"staged", "session":id, "approve":false, "items":[2]}));
+        for _ in 0..2 {
+            h.restart_sessions();
+            tick(h.app.world_mut());
+            let list = h.call(json!({"action":"list"}));
+            assert_eq!(list["sessions"].as_array().map(Vec::len), Some(1));
+            assert_eq!(staged_ids(&list["sessions"][0]), vec![3], "{list}");
+            let id = list["sessions"][0]["id"].as_u64().expect("restored id");
+            assert!(!h.app.world().resource::<AgentSessions>().tokens.is_live(id));
+            assert_eq!(named(h.app.world_mut(), "Approved once"), 1);
+            assert_eq!(named(h.app.world_mut(), "Rejected once"), 0);
+            assert_eq!(named(h.app.world_mut(), "Still pending"), 0);
+        }
+        let list = h.call(json!({"action":"list"}));
+        h.call(json!({"action":"staged", "session":list["sessions"][0]["id"], "approve":false}));
+        h.restart_sessions();
+        tick(h.app.world_mut());
+        assert_eq!(h.call(json!({"action":"list"}))["sessions"], json!([]));
+        assert!(staged_files(&h.root).is_empty());
+    }
+
+    /// A project switch refuses approval without consuming the queue; rejection remains possible
+    /// and removes its saved file in the original project.
+    #[test]
+    fn agent_sessions_another_project_can_only_reject_kept_calls() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        h.child_call(id, "editor.spawn", json!({"name":"Wrong project"}));
+        h.app
+            .world_mut()
+            .resource_mut::<crate::agent_ext::EditorProject>()
+            .root = None;
+        tick(h.app.world_mut());
+        assert_eq!(
+            refused_code(&mut h, json!({"action":"staged", "session":id, "approve":true})).as_deref(),
+            Some("session_staged_other_project")
+        );
+        let list = h.call(json!({"action":"list"}));
+        assert_eq!(staged_ids(&list["sessions"][0]), vec![1]);
+        assert_eq!(staged_files(&h.root).len(), 1);
+        h.call(json!({"action":"staged", "session":id, "approve":false}));
+        assert!(staged_files(&h.root).is_empty());
+        assert_eq!(named(h.app.world_mut(), "Wrong project"), 0);
+    }
+
+    /// Integer camera coordinates are numeric data, even though their parameter is named
+    /// `target`; restoring must not try to resolve them as entity ids.
+    #[test]
+    fn agent_sessions_restored_camera_target_keeps_its_coordinates() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        let staged = h.child_call(
+            id,
+            "editor.viewport_instance_set",
+            json!({"id":17, "create":true, "target":[1, 2, 3]}),
+        );
+        assert!(staged.contains("\"staged\":true"), "{staged}");
+        h.restart_sessions();
+        tick(h.app.world_mut());
+        let list = h.call(json!({"action":"list"}));
+        let id = list["sessions"][0]["id"].as_u64().expect("restored id");
+        h.call(json!({"action":"staged", "session":id, "approve":true}));
+        let registry = h
+            .app
+            .world()
+            .resource::<crate::viewport_instance::ViewportInstances>();
+        let camera = &registry.get(17).expect("created viewport").instance.camera;
+        assert_eq!(camera.target, regia_core::math::Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    /// A successful transcript write must not hide a queue write failure. Retrying after the
+    /// filesystem obstruction is removed saves the pending calls and clears the warning.
+    #[test]
+    fn agent_sessions_staged_save_failure_stays_visible_after_stop() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        let history = h.app.world().resource::<AgentSessions>().sessions[&id]
+            .history
+            .clone();
+        let queue_path = staged_path(&history);
+        let mut temporary = queue_path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        std::fs::create_dir(&temporary).expect("obstruct the queue's temporary file");
+        let answer = h.child_call(id, "editor.spawn", json!({"name":"Needs durable save"}));
+        assert!(answer.contains("\"staged\":true"), "{answer}");
+        let stopped = h.call(json!({"action":"stop", "session":id}));
+        assert_eq!(
+            stopped["history_error"], true,
+            "the queue is not saved: {stopped}"
+        );
+        assert_eq!(staged_ids(&stopped), vec![1]);
+        assert!(!queue_path.exists());
+        assert!(history.is_file(), "the transcript was saved successfully");
+
+        std::fs::remove_dir(&temporary).expect("remove the obstruction");
+        let retried = h.call(json!({"action":"stop", "session":id}));
+        assert_eq!(retried["history_error"], false, "{retried}");
+        let saved: SavedQueue =
+            serde_json::from_slice(&std::fs::read(&queue_path).expect("saved queue")).expect("queue JSON");
+        assert_eq!(saved.calls.len(), 1);
+        assert_eq!(saved.calls[0].state, "pending");
+        h.restart_sessions();
+        tick(h.app.world_mut());
+        let list = h.call(json!({"action":"list"}));
+        assert_eq!(staged_ids(&list["sessions"][0]), vec![1], "{list}");
+    }
+
+    /// A private RPC frame can exceed the restore file budget. Refuse such a proposal before
+    /// accepting it, rather than writing a queue that the next editor run silently skips.
+    #[test]
+    fn agent_sessions_oversize_saved_queue_is_refused_before_staging() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        let scope = {
+            let sessions = h.app.world().resource::<AgentSessions>();
+            sessions
+                .tokens
+                .lookup(&sessions.sessions[&id].token)
+                .expect("live scope")
+        };
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        dispatch_or_stage(
+            h.app.world_mut(),
+            regia_agent::scope::ScopedInbound {
+                request: Request {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "editor.spawn".into(),
+                    params: json!({"name":"x".repeat(usize::try_from(MAX_SAVED_BYTES).expect("limit fits usize"))}),
+                },
+                reply,
+                scope,
+            },
+            false,
+        );
+        let response = answer.try_recv().expect("answered");
+        let code = response
+            .error
+            .as_ref()
+            .and_then(|error| error.data.as_ref())
+            .and_then(|data| data["code"].as_str());
+        assert_eq!(
+            code,
+            Some("session_staged_full"),
+            "the saved queue must fit its restore budget"
+        );
+        let list = h.call(json!({"action":"list"}));
+        assert!(staged_ids(&list["sessions"][0]).is_empty());
+        assert!(staged_files(&h.root).is_empty());
+        assert_eq!(
+            h.app.world().resource::<AgentSessions>().sessions[&id].next_staged,
+            1
+        );
     }
 }

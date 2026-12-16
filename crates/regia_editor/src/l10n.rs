@@ -157,6 +157,8 @@ pub struct EditorL10n {
     args_cache: HashMap<String, String>,
     /// Scratch for the `args_cache` lookup key, reused so a cache hit allocates only its result.
     args_key: String,
+    /// Scratch for [`table_text_for`] key normalization, reused across lookups.
+    table_key_scratch: String,
     cache_generation: u64,
     fluent_formats: u64,
     unresolved: BTreeSet<String>,
@@ -216,6 +218,7 @@ impl EditorL10n {
             cache: HashMap::new(),
             args_cache: HashMap::new(),
             args_key: String::new(),
+            table_key_scratch: String::new(),
             cache_generation: 0,
             fluent_formats: 0,
             unresolved: BTreeSet::new(),
@@ -501,6 +504,41 @@ pub fn horizontal_wrapped<R>(
     mirror_scope(ui, |ui| ui.horizontal_wrapped(add))
 }
 
+/// The popup and tooltip anchor alignment for the current reading direction: anchored to the right
+/// edge (`BOTTOM_END`, extending leftward) under a right-to-left language, and to the left edge
+/// (`BOTTOM_START`, extending rightward) left to right (spec § 9.2).
+#[must_use]
+pub fn popup_align() -> egui::RectAlign {
+    if mirrored() {
+        egui::RectAlign::BOTTOM_END
+    } else {
+        egui::RectAlign::BOTTOM_START
+    }
+}
+
+/// Builds a hover tooltip for `response` anchored and laid out in the current reading direction
+/// (spec § 9.2).
+#[must_use]
+pub fn tooltip_for(response: &egui::Response) -> egui::Tooltip<'_> {
+    let mut tip = egui::Tooltip::for_enabled(response);
+    tip.popup = tip.popup.align(popup_align()).layout(panel_layout());
+    tip
+}
+
+/// Shows a hover tooltip for `response` using [`tooltip_for`], anchored to the right edge under a
+/// right-to-left language and to the left edge left to right.
+pub fn show_tooltip_ui(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+    let _ = tooltip_for(response).show(add);
+}
+
+/// Shows a plain text hover tooltip for `response` using [`show_tooltip_ui`].
+pub fn show_tooltip_text(response: &egui::Response, text: impl Into<egui::WidgetText>) {
+    let text = text.into();
+    show_tooltip_ui(response, |ui| {
+        ui.label(text);
+    });
+}
+
 /// The keys this thread drew since its language last changed that the selected catalog lacks
 /// ([`EditorL10n::fell_back`]).
 #[must_use]
@@ -527,6 +565,19 @@ pub fn table_text(key: &str, en: &'static str) -> String {
     with(|state| state.resolve_as(key, en, &[], true))
 }
 
+/// Like [`table_text`] over [`table_key`], reusing the thread-local scratch buffer to build the
+/// normalized key without allocating.
+#[must_use]
+pub(crate) fn table_text_for(prefix: &str, id: &str, en: &'static str) -> String {
+    with(|state| {
+        let mut scratch = std::mem::take(&mut state.table_key_scratch);
+        write_table_key(&mut scratch, prefix, id);
+        let text = state.resolve_as(&scratch, en, &[], true);
+        state.table_key_scratch = scratch;
+        text
+    })
+}
+
 /// `text` as a Fluent pattern that shows it literally (`{` and `}` become string placeables): how
 /// the catalog stores a table entry's plain English.
 #[must_use]
@@ -542,12 +593,10 @@ pub fn escape_pattern(text: &str) -> String {
     out
 }
 
-/// `prefix` + `-` + `id` with every character that is not `[a-z0-9]` replaced by `-` (runs of
-/// them collapse to one, the ends are trimmed) and the rest lowercased: the table key scheme of
-/// spec § 5.2 (`view.show_navigation` → `ed-panel-view-show-navigation` with prefix `ed-panel`).
-#[must_use]
-pub fn table_key(prefix: &str, id: &str) -> String {
-    let mut out = String::from(prefix);
+fn write_table_key(out: &mut String, prefix: &str, id: &str) {
+    out.clear();
+    out.reserve(prefix.len() + 1 + id.len());
+    out.push_str(prefix);
     let mut pending_dash = true;
     for c in id.chars() {
         if c.is_ascii_alphanumeric() {
@@ -560,6 +609,15 @@ pub fn table_key(prefix: &str, id: &str) -> String {
             pending_dash = true;
         }
     }
+}
+
+/// `prefix` + `-` + `id` with every character that is not `[a-z0-9]` replaced by `-` (runs of
+/// them collapse to one, the ends are trimmed) and the rest lowercased: the table key scheme of
+/// spec § 5.2 (`view.show_navigation` → `ed-panel-view-show-navigation` with prefix `ed-panel`).
+#[must_use]
+pub fn table_key(prefix: &str, id: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + id.len());
+    write_table_key(&mut out, prefix, id);
     out
 }
 

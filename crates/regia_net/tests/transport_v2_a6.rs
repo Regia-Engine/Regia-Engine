@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 rule A6 on transport v2 (spec 120 § 4.5, ADR-8184): no datagram is sent twice and no
+//! partner rule A6 on transport v2 (spec 120 § 4.5, ADR-8184): no datagram is sent twice and no
 //! packet number is reused. It reads the wire-5 layout and uses wire-5 API, so unlike
 //! `transport_v2.rs` it does not build on the wire-4 base (where every packet also carried its
 //! own sequence number; this is a guard against reuse).
@@ -69,7 +69,7 @@ fn pump(
     sent
 }
 
-/// DO27 rule A6, "no duplicated datagrams on the wire" (spec 120 § 4.5): on a lossy path with
+/// Partner rule A6, "no duplicated datagrams on the wire" (spec 120 § 4.5): on a lossy path with
 /// game traffic, small reliable messages (redundant copies), a 64-packet burst and repairs, no
 /// datagram is sent twice and every packet number is used once, in order. Repairs and copies are
 /// new packets, never repeated bytes.

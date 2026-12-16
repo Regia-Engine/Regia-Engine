@@ -491,11 +491,7 @@ fn flat_slope(_: &HeightGrid, _: f32, _: f32) -> [f32; 2] {
     [0.0, 0.0]
 }
 
-const NEAREST: CustomInterp = CustomInterp {
-    height: nearest_height,
-    gradient: flat_slope,
-    within_cell: true,
-};
+const NEAREST: CustomInterp = CustomInterp::named("test.nearest", nearest_height, flat_slope, true);
 
 #[test]
 fn a_custom_interpolation_is_called_and_its_bound_follows_its_promise() {
@@ -509,6 +505,7 @@ fn a_custom_interpolation_is_called_and_its_bound_follows_its_promise() {
     assert!(g.above_run([0.0, 50.0, 0.0], [3.0, 0.0, 3.0], 0, 4, 4));
     // A function that can leave its cell's samples gets no bound, so no run is skipped.
     let open = CustomInterp {
+        key: regia_phys_core::geom::height::custom_hook_key("test.nearest_open"),
         within_cell: false,
         ..NEAREST
     };
@@ -553,4 +550,348 @@ fn the_peak_bound_takes_its_tile_padding_and_margin() {
         ..PeakBound::REGIA
     });
     assert_eq!(one.peaks().maxima().len(), 128 * 96);
+}
+
+fn mirror_edge(k: f32, max: usize) -> Option<f32> {
+    if !k.is_finite() || max == 0 {
+        return None;
+    }
+    let m = max as f32;
+    let t = k.abs().rem_euclid(2.0 * m);
+    Some(if t <= m { t } else { 2.0 * m - t })
+}
+
+fn bounded_edge(k: f32, max: usize) -> Option<f32> {
+    if k.is_finite() && k >= -1.0 && k <= max as f32 + 1.0 {
+        Some(det_min(det_max(k, 0.0), max as f32))
+    } else {
+        None
+    }
+}
+
+fn blend_patch(grid_h: f32, patch_h: f32) -> f32 {
+    0.5 * grid_h + 0.5 * patch_h
+}
+
+fn bias_patch(grid_h: f32, patch_h: f32) -> f32 {
+    grid_h + 0.25 * patch_h
+}
+
+fn lifted_height(g: &HeightGrid, x: f32, z: f32) -> f32 {
+    nearest_height(g, x, z) + 1.5
+}
+
+fn steep_slope(_: &HeightGrid, _: f32, _: f32) -> [f32; 2] {
+    [0.5, -0.25]
+}
+
+const LIFTED: CustomInterp = CustomInterp::named("test.lifted", lifted_height, steep_slope, false);
+const MIRROR_EDGE: EdgeRuleFn = EdgeRuleFn::named("test.mirror_edge", mirror_edge);
+const BOUNDED_EDGE: EdgeRuleFn = EdgeRuleFn::new(0x0000_0000_0000_4242, bounded_edge);
+const BLEND_PATCH: PatchCombineFn = PatchCombineFn::named("test.blend_patch", blend_patch);
+const BIAS_PATCH: PatchCombineFn = PatchCombineFn::new(0x0000_0000_0000_9999, bias_patch);
+
+use regia_phys_core::geom::height::{
+    EdgeRule, EdgeRuleFn, HEIGHT_GRID_SNAPSHOT_VERSION, HeightGridHooks, HeightHookResolver, HeightPatch,
+    PatchCombineFn, PatchRule, custom_hook_key, upgrade_height_grid_snapshot,
+};
+use regia_phys_core::geom::model::fnv1a;
+use regia_phys_core::geom::terrain::LayeredTerrain;
+use regia_phys_core::geom::tri_source::{HeightField, upgrade_height_field_snapshot};
+use regia_phys_core::hash::StateHash;
+use regia_phys_core::state::{
+    self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter, SnapshotKind,
+};
+
+#[test]
+fn custom_hook_key_matches_fnv1a_and_distinguishes_names() {
+    assert_eq!(custom_hook_key("test.nearest"), fnv1a(b"test.nearest"));
+    assert_eq!(custom_hook_key(""), fnv1a(b""));
+    assert_ne!(custom_hook_key("hook_a"), custom_hook_key("hook_b"));
+}
+
+#[test]
+fn custom_hooks_round_trip_height_grid_all_three_and_combined() {
+    let hooks = HeightGridHooks::new()
+        .with_interp(NEAREST)
+        .with_interp(LIFTED)
+        .with_edge_rule(MIRROR_EDGE)
+        .with_patch_rule(BLEND_PATCH);
+    assert!(!hooks.is_empty());
+
+    let patch = HeightPatch::new([0.0, 0.0], 2.0, 2, 2, vec![10.0, 12.0, 14.0, 16.0], false);
+
+    // 1. HeightInterp::Custom alone.
+    let g_interp = small(HeightInterp::Custom(NEAREST), one_cell);
+    let bytes = state::snapshot(&g_interp, 11).expect("snapshot custom interp");
+    let (tick, restored) = HeightGrid::restore_with_hooks(&bytes, &hooks).expect("restore custom interp");
+    assert_eq!(tick, 11);
+    assert_eq!(restored, g_interp);
+    assert_eq!(restored.state_hash(), g_interp.state_hash());
+    assert_eq!(restored.base_height(1.6, 0.4), g_interp.base_height(1.6, 0.4));
+    assert_eq!(restored.base_gradient(0.7, 1.3), g_interp.base_gradient(0.7, 1.3));
+    assert_eq!(
+        restored.peak_between([0.0; 3], [3.0, 0.0, 3.0]),
+        g_interp.peak_between([0.0; 3], [3.0, 0.0, 3.0])
+    );
+
+    // 2. EdgeRule::Custom alone.
+    let g_edge = small(HeightInterp::Bilinear, one_cell).with_edge_rule(EdgeRule::Custom(MIRROR_EDGE));
+    let bytes = state::snapshot(&g_edge, 22).expect("snapshot custom edge");
+    let (tick, restored) = HeightGrid::restore_with_hooks(&bytes, &hooks).expect("restore custom edge");
+    assert_eq!(tick, 22);
+    assert_eq!(restored, g_edge);
+    assert_eq!(restored.state_hash(), g_edge.state_hash());
+    assert_eq!(
+        restored.sample_checked(-2.0, 0.5),
+        g_edge.sample_checked(-2.0, 0.5)
+    );
+
+    // 3. PatchRule::Custom alone.
+    let g_patch = small(HeightInterp::Bilinear, one_cell)
+        .with_patches(vec![patch.clone()], PatchRule::Custom(BLEND_PATCH));
+    let bytes = state::snapshot(&g_patch, 33).expect("snapshot custom patch");
+    let (tick, restored) = HeightGrid::restore_with_hooks(&bytes, &hooks).expect("restore custom patch");
+    assert_eq!(tick, 33);
+    assert_eq!(restored, g_patch);
+    assert_eq!(restored.state_hash(), g_patch.state_hash());
+    assert_eq!(restored.base_height(1.0, 1.0), g_patch.base_height(1.0, 1.0));
+
+    // 4. All three custom hooks together, via both framed restore and raw body load_with_hooks.
+    let g_all = small(HeightInterp::Custom(LIFTED), one_cell)
+        .with_edge_rule(EdgeRule::Custom(MIRROR_EDGE))
+        .with_patches(vec![patch], PatchRule::Custom(BLEND_PATCH));
+    let bytes = state::snapshot(&g_all, 44).expect("snapshot all custom");
+    let (tick, restored) = HeightGrid::restore_with_hooks(&bytes, &hooks).expect("restore all custom");
+    assert_eq!(tick, 44);
+    assert_eq!(restored, g_all);
+    assert_eq!(restored.state_hash(), g_all.state_hash());
+    assert_eq!(restored.base_height(1.0, 1.0), g_all.base_height(1.0, 1.0));
+    assert_eq!(restored.base_gradient(1.0, 1.0), g_all.base_gradient(1.0, 1.0));
+    assert!(restored.peak_between([0.0; 3], [2.0, 0.0, 2.0]).is_none());
+
+    let raw = state::to_bytes(&g_all).expect("raw body");
+    let mut reader = DetReader::new(&raw, DetReadLimits::DEFAULT).expect("reader");
+    let from_raw = HeightGrid::load_with_hooks(&mut reader, &hooks).expect("load_with_hooks");
+    reader.finish().expect("no trailing bytes");
+    assert_eq!(from_raw, g_all);
+}
+
+#[test]
+fn custom_hooks_round_trip_height_field_and_layered_terrain() {
+    let hooks = HeightGridHooks::new()
+        .with_interp(NEAREST)
+        .with_edge_rule(MIRROR_EDGE)
+        .with_patch_rule(BLEND_PATCH);
+    let patch = HeightPatch::new([0.0, 0.0], 2.0, 2, 2, vec![5.0; 4], false);
+
+    // HeightField admits CustomInterp and PatchRule::Custom (with Clamp/NoneOutside edge rules).
+    let hf_grid = small(HeightInterp::Custom(NEAREST), one_cell)
+        .with_patches(vec![patch.clone()], PatchRule::Custom(BLEND_PATCH));
+    let hf = HeightField::from_grid(hf_grid).expect("admitted height field");
+    let hf_bytes = state::snapshot(&hf, 55).expect("snapshot height field");
+    let (tick, hf_back) = HeightField::restore_with_hooks(&hf_bytes, &hooks).expect("restore height field");
+    assert_eq!(tick, 55);
+    assert_eq!(hf_back.state_hash(), hf.state_hash());
+    assert_eq!(hf_back.grid(), hf.grid());
+    assert_eq!(
+        upgrade_height_field_snapshot(&hf_bytes).expect("v3 passes through"),
+        hf_bytes
+    );
+
+    // LayeredTerrain preserves all three custom hooks through its underlying HeightGrid.
+    let lt_grid = small(HeightInterp::Custom(NEAREST), one_cell)
+        .with_edge_rule(EdgeRule::Custom(MIRROR_EDGE))
+        .with_patches(vec![patch], PatchRule::Custom(BLEND_PATCH));
+    let lt = LayeredTerrain::from_grid(lt_grid);
+    let lt_bytes = state::snapshot(&lt, 66).expect("snapshot layered terrain");
+    let (tick, lt_back) =
+        LayeredTerrain::restore_with_hooks(&lt_bytes, &hooks).expect("restore layered terrain");
+    assert_eq!(tick, 66);
+    assert_eq!(lt_back.state_hash(), lt.state_hash());
+    assert_eq!(lt_back.grid(), lt.grid());
+}
+
+#[test]
+fn custom_hooks_unknown_key_and_mismatches_fail_clearly() {
+    let empty = HeightGridHooks::new();
+    let patch = HeightPatch::new([0.0, 0.0], 2.0, 2, 2, vec![5.0; 4], false);
+
+    // Unknown CustomInterp key: both restore_with_hooks and keyless state::restore name the key.
+    let g_interp = small(HeightInterp::Custom(NEAREST), one_cell);
+    let bytes = state::snapshot(&g_interp, 1).expect("save interp");
+    let expected_key = format!("{:#018x}", NEAREST.key);
+    for err in [
+        HeightGrid::restore_with_hooks(&bytes, &empty).expect_err("unknown interp key"),
+        state::restore::<HeightGrid>(&bytes).expect_err("keyless restore rejects custom interp"),
+    ] {
+        assert_eq!(err.code(), "bad_value");
+        assert!(
+            err.to_string().contains(&expected_key),
+            "error must name missing interp key {expected_key}: {err}"
+        );
+    }
+
+    // Unknown EdgeRule::Custom key names the key.
+    let g_edge = small(HeightInterp::Bilinear, one_cell).with_edge_rule(EdgeRule::Custom(BOUNDED_EDGE));
+    let bytes = state::snapshot(&g_edge, 2).expect("save edge");
+    let expected_edge = format!("{:#018x}", BOUNDED_EDGE.key);
+    let err = HeightGrid::restore_with_hooks(&bytes, &empty).expect_err("unknown edge key");
+    assert_eq!(err.code(), "bad_value");
+    assert!(
+        err.to_string().contains(&expected_edge),
+        "error must name missing edge key {expected_edge}: {err}"
+    );
+
+    // Unknown PatchRule::Custom key names the key.
+    let g_patch =
+        small(HeightInterp::Bilinear, one_cell).with_patches(vec![patch], PatchRule::Custom(BIAS_PATCH));
+    let bytes = state::snapshot(&g_patch, 3).expect("save patch");
+    let expected_patch = format!("{:#018x}", BIAS_PATCH.key);
+    let err = HeightGrid::restore_with_hooks(&bytes, &empty).expect_err("unknown patch key");
+    assert_eq!(err.code(), "bad_value");
+    assert!(
+        err.to_string().contains(&expected_patch),
+        "error must name missing patch key {expected_patch}: {err}"
+    );
+
+    // Mismatched within_cell on the same key is rejected cleanly.
+    let flipped = CustomInterp {
+        within_cell: !NEAREST.within_cell,
+        ..NEAREST
+    };
+    let wrong_bound_hooks = HeightGridHooks::new().with_interp(flipped);
+    let bytes = state::snapshot(&g_interp, 4).expect("save interp");
+    let err = HeightGrid::restore_with_hooks(&bytes, &wrong_bound_hooks)
+        .expect_err("within_cell mismatch must fail");
+    assert_eq!(err.code(), "bad_value");
+    assert!(err.to_string().contains("within_cell"), "got: {err}");
+
+    // A faulty custom resolver returning a hook with a different key is rejected cleanly.
+    struct BadResolver;
+    impl HeightHookResolver for BadResolver {
+        fn interp(&self, _key: u64) -> Option<CustomInterp> {
+            Some(LIFTED)
+        }
+    }
+    let err = HeightGrid::restore_with_hooks(&bytes, &BadResolver)
+        .expect_err("resolver returning wrong key must fail");
+    assert_eq!(err.code(), "bad_value");
+    assert!(err.to_string().contains(&expected_key), "got: {err}");
+}
+
+#[test]
+fn custom_hooks_state_hash_differs_by_key_and_within_cell() {
+    // Distinct CustomInterp keys hash differently even when function pointers are identical.
+    let interp_a = CustomInterp::new(1, nearest_height, flat_slope, true);
+    let interp_b = CustomInterp::new(2, nearest_height, flat_slope, true);
+    let interp_a_open = CustomInterp::new(1, nearest_height, flat_slope, false);
+    let ga = small(HeightInterp::Custom(interp_a), one_cell);
+    let gb = small(HeightInterp::Custom(interp_b), one_cell);
+    let ga_open = small(HeightInterp::Custom(interp_a_open), one_cell);
+    assert_ne!(ga.state_hash(), gb.state_hash());
+    assert_ne!(ga.state_hash(), ga_open.state_hash());
+    // Same key and within_cell hashes identically.
+    let ga_dup = small(HeightInterp::Custom(interp_a), one_cell);
+    assert_eq!(ga.state_hash(), ga_dup.state_hash());
+
+    // Distinct EdgeRule::Custom keys hash differently.
+    let ea = small(HeightInterp::Bilinear, one_cell).with_edge_rule(EdgeRule::Custom(MIRROR_EDGE));
+    let eb = small(HeightInterp::Bilinear, one_cell).with_edge_rule(EdgeRule::Custom(BOUNDED_EDGE));
+    assert_ne!(ea.state_hash(), eb.state_hash());
+
+    // Distinct PatchRule::Custom keys hash differently.
+    let pa = small(HeightInterp::Bilinear, one_cell).with_patches(Vec::new(), PatchRule::Custom(BLEND_PATCH));
+    let pb = small(HeightInterp::Bilinear, one_cell).with_patches(Vec::new(), PatchRule::Custom(BIAS_PATCH));
+    assert_ne!(pa.state_hash(), pb.state_hash());
+}
+
+/// Write a legacy v2 `HeightGrid` frame with explicit tags (no key bytes after custom tags).
+fn build_v2_height_grid_frame(tick: u64, interp_tag: u8, edge_tag: u8, patch_tag: u8) -> Vec<u8> {
+    let mut w = DetWriter::new();
+    w.f32(0.0); // origin x
+    w.f32(0.0); // origin z
+    w.f32(2.0); // spacing
+    w.bool(false); // mirror_x
+    w.f32(1.0); // height_scale
+    w.u8(0); // SpanNMinus1
+    w.u8(interp_tag); // 0 = Bilinear, 2 = legacy unkeyed Custom
+    w.u8(edge_tag); // 0 = Clamp, 3 = legacy unkeyed Custom
+    w.u32(8); // tile_cells
+    w.u32(0); // pad_cells
+    w.f32(1e-5); // relative
+    w.f32(1e-6); // absolute
+    w.u32(2); // cols
+    w.u32(2); // rows
+    for s in [0.0f32, 2.0, 6.0, 4.0] {
+        w.f32(s);
+    }
+    w.length(0); // cell_holes
+    w.u8(patch_tag); // 0 = MinWithGrid, 4 = legacy unkeyed Custom
+    w.length(0); // patches
+    state::frame(SnapshotKind::State, HeightGrid::STATE_TAG, 2, tick, w).expect("v2 frame")
+}
+
+#[test]
+fn height_grid_v2_migrator_upgrades_builtin_and_rejects_unkeyed_custom_tags() {
+    assert_eq!(HeightGrid::STATE_VERSION, HEIGHT_GRID_SNAPSHOT_VERSION);
+    assert_eq!(HEIGHT_GRID_SNAPSHOT_VERSION, 3);
+
+    // 1. Legacy v2 built-in snapshot: plain state::restore rejects with bad_version, while
+    //    upgrade_height_grid_snapshot migrates it to v3 and restore_with_hooks loads it directly.
+    let v2_builtin = build_v2_height_grid_frame(77, 0, 0, 0);
+    let err = state::restore::<HeightGrid>(&v2_builtin).expect_err("strict restore rejects v2");
+    assert_eq!(
+        err,
+        DetStateError::BadVersion {
+            found: 2,
+            expected: 3,
+        }
+    );
+
+    let upgraded = upgrade_height_grid_snapshot(&v2_builtin).expect("v2 built-in upgrades to v3");
+    let (tick, back): (u64, HeightGrid) = state::restore(&upgraded).expect("upgraded v3 restores");
+    assert_eq!(tick, 77);
+    assert_eq!(back.base_height(1.0, 1.0), 3.0);
+
+    let (tick2, back2) = HeightGrid::restore_with_hooks(&v2_builtin, &HeightGridHooks::new())
+        .expect("v2 loads via restore_with_hooks");
+    assert_eq!(tick2, 77);
+    assert_eq!(back2, back);
+
+    // 2. Current v3 frame carrying Custom hooks passes through upgrade_height_grid_snapshot unchanged.
+    let g_custom = small(HeightInterp::Custom(NEAREST), one_cell);
+    let v3_custom = state::snapshot(&g_custom, 88).expect("v3 custom snapshot");
+    assert_eq!(
+        upgrade_height_grid_snapshot(&v3_custom).expect("v3 custom passes through"),
+        v3_custom
+    );
+
+    // 3. Legacy v2 frames with unkeyed custom tags (interp=2, edge=3, patch=4) are rejected clearly.
+    for (label, frame) in [
+        ("tag 2", build_v2_height_grid_frame(1, 2, 0, 0)),
+        ("tag 3", build_v2_height_grid_frame(2, 0, 3, 0)),
+        ("tag 4", build_v2_height_grid_frame(3, 0, 0, 4)),
+    ] {
+        let up_err = upgrade_height_grid_snapshot(&frame).expect_err("v2 unkeyed custom must fail upgrade");
+        assert_eq!(up_err.code(), "bad_value", "{label}: {up_err}");
+        assert!(up_err.to_string().contains(label), "{label}: {up_err}");
+
+        let load_err = HeightGrid::restore_with_hooks(&frame, &HeightGridHooks::new())
+            .expect_err("v2 unkeyed custom must fail restore_with_hooks");
+        assert_eq!(load_err.code(), "bad_value", "{label}: {load_err}");
+        assert!(load_err.to_string().contains(label), "{label}: {load_err}");
+    }
+
+    // 4. Version 1 frame is rejected with bad_version.
+    let mut w = DetWriter::new();
+    back.save(&mut w);
+    let v1_frame = state::frame(SnapshotKind::State, HeightGrid::STATE_TAG, 1, 9, w).expect("v1 frame");
+    assert_eq!(
+        upgrade_height_grid_snapshot(&v1_frame).expect_err("v1 rejected"),
+        DetStateError::BadVersion {
+            found: 1,
+            expected: 3,
+        }
+    );
 }

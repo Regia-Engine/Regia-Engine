@@ -185,7 +185,7 @@ pub fn install(app: &mut App) {
         (
             method(
                 "viewer_app.build",
-                "The current jewelry.build/1, with no client data.",
+                "The current jewelry.build/2, with no client data.",
                 "the build",
                 false,
                 read,

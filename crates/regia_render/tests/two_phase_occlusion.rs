@@ -585,7 +585,7 @@ fn view_visibility_reads_false_behind_an_occluder_and_true_one_frame_after_it_is
             MeshRenderer::new(Arc::clone(&cube), Arc::clone(&material)),
         ));
     }
-    // Straight behind the wall's centre.
+    // Straight behind the wall's center.
     let hidden = app
         .world_mut()
         .spawn((
@@ -1749,4 +1749,204 @@ fn an_undrawn_split_screen_view_gives_back_its_pyramid() {
         0,
         "the returning view draws the unculled renderer's pixels"
     );
+}
+
+/// KI-RN-006 (ADR-10182 (5)): a blended draw writes no depth, so it has no depth-prepass
+/// instance, but the two-phase cull tests its bound as a test-only entry of the same command
+/// list (never drawn), and the occlusion readback holds its key. A blended box straight behind
+/// the wall reads not view-visible once occlusion settles, a blended box in front of the wall
+/// stays visible, the depth-instance count and the phase counters leave the blended draws out,
+/// and the frame matches the unculled renderer byte for byte.
+///
+/// An entity whose opaque draw stands in front of the wall while its second, blended draw is
+/// held occluded behind it stays visible (any draw seen counts). An x-ray box behind the wall
+/// stays visible: x-ray draws through the wall, so the cull leaves it out.
+#[test]
+fn blended_draw_is_in_the_prepass_cull_readback() {
+    blended_draws_settle(false);
+}
+
+/// [`blended_draw_is_in_the_prepass_cull_readback`] with order-independent transparency on: the
+/// blended boxes draw in the accumulation pass, which takes them out of the sorted run, and the
+/// cull still tests them.
+#[test]
+fn oit_blended_draw_is_in_the_prepass_cull_readback() {
+    blended_draws_settle(true);
+}
+
+/// The object-key tag of the second, blended draw `blended_draws_settle` gives one entity.
+const TWIN_XOR: u64 = 0x7417_0000_0000_0001;
+
+fn blended_draws_settle(oit: bool) {
+    use multi_view::{World3, lens};
+    use regia_app::prelude::*;
+    use regia_render::{
+        CpuMaterial, CpuMesh, ExtractedFrame, ExtractedMesh, ExtractedRenderOverrides, MeshRenderer,
+        RenderOverride, ViewVisibilityStats, extract_frame, extract_render_overrides, update_view_visibility,
+    };
+    use regia_scene::Transform;
+    use std::sync::Arc;
+
+    let Some(device) = device() else {
+        return;
+    };
+    let mut world = World3::new([SIZE, SIZE]);
+    world.camera([0.0, 1.0, 6.0], [0.0, 1.0, 0.0], lens(1.1));
+    let glass = Arc::new(CpuMaterial {
+        alpha_mode: regia_render::ALPHA_BLEND,
+        base_color: [0.4, 0.6, 0.9, 0.5],
+        roughness: 0.3,
+        ..CpuMaterial::default()
+    });
+    let stone = Arc::new(CpuMaterial {
+        base_color: [0.5, 0.5, 0.45, 1.0],
+        roughness: 0.8,
+        ..CpuMaterial::default()
+    });
+    let (vertices, indices) = box_mesh([0.06, 0.06, 0.06]);
+    let pane = Arc::new(CpuMesh { vertices, indices });
+    let spawn = |world: &mut World3, at: [f32; 3], material: &Arc<CpuMaterial>| {
+        world
+            .app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::from_array(at)),
+                MeshRenderer::new(Arc::clone(&pane), Arc::clone(material)),
+            ))
+            .id()
+    };
+    // Straight behind the wall's center, and between the camera and the wall (the wall fills
+    // the view, so an unoccluded control stands in front of it).
+    let hidden = spawn(&mut world, [0.0, 1.0, -3.0], &glass);
+    let beside = spawn(&mut world, [1.0, 1.0, 3.5], &glass);
+    // An opaque box in front of the wall; a system below gives its entity a second, blended draw
+    // behind the wall.
+    let pair = spawn(&mut world, [-1.0, 1.0, 3.5], &stone);
+    // An opaque box behind the wall, drawn as x-ray (through the blend pass, depth test off).
+    let xray = spawn(&mut world, [0.6, 1.0, -3.0], &stone);
+    world
+        .app
+        .world_mut()
+        .entity_mut(xray)
+        .insert(RenderOverride::xray(0.6));
+    let twin_model = Mat4::from_translation(Vec3::new(-1.0, 1.0, -3.0)).to_cols_array_2d();
+    let twin_glass = Arc::clone(&glass);
+    world.app.init_resource::<ExtractedRenderOverrides>();
+    world.app.add_systems(
+        Render,
+        (
+            extract_render_overrides.after(extract_frame),
+            (move |mut extracted: ResMut<ExtractedFrame>| {
+                let Some(own) = extracted.meshes.iter().find(|m| m.entity == pair).cloned() else {
+                    return;
+                };
+                extracted.meshes.push(ExtractedMesh {
+                    model: twin_model,
+                    material: Arc::clone(&twin_glass),
+                    object_key_xor: TWIN_XOR,
+                    ..own
+                });
+            })
+            .after(extract_frame)
+            .before(update_view_visibility),
+        ),
+    );
+
+    let mut renderer = FrameRenderer::new();
+    renderer.set_two_phase_occlusion(true);
+    renderer.set_occlusion_feedback(Some(world.handle()));
+    let mut plain = FrameRenderer::new();
+    let mut quality = quality();
+    quality.order_independent_transparency = oit;
+    // The field, the wall and the pair's opaque box: blended and x-ray draws have none.
+    let depth_instances = FIELD * FIELD + 2;
+    let mut frame = |world: &mut World3, label: &str| {
+        world.app.update();
+        let overrides = world
+            .app
+            .world()
+            .resource::<ExtractedRenderOverrides>()
+            .keys
+            .clone();
+        renderer.set_render_overrides(overrides.iter().copied());
+        plain.set_render_overrides(overrides);
+        let extracted = world.app.world().resource::<ExtractedFrame>();
+        let mut scene = extracted.frame_scene(0, SIZE, SIZE);
+        scene.depth_prepass = true;
+        scene.quality = quality;
+        if !oit {
+            // The material shader tonemaps; the accumulation pass needs the post stack's linear
+            // HDR target, so the OIT case keeps it.
+            scene.post = None;
+        }
+        let got = renderer.render_offscreen(&device, &scene).expect("frame").pixels;
+        let want = plain
+            .render_offscreen(&device, &scene)
+            .expect("plain frame")
+            .pixels;
+        assert_eq!(
+            mismatched(&got, &want),
+            0,
+            "{label}: the cull's blended entries changed the frame"
+        );
+        let stats = renderer.prepass_occlusion_stats();
+        assert!(stats.active, "{label}: the two-phase cull ran: {stats:?}");
+        assert_eq!(
+            stats.instances as usize, depth_instances,
+            "{label}: depth instances only: {stats:?}"
+        );
+        let _ = device.device.poll(wgpu::PollType::wait_indefinitely());
+        let counters = renderer
+            .prepass_occlusion_counters(&device)
+            .expect("counter readback")
+            .expect("a two-phase frame");
+        assert_eq!(
+            (counters.phase1 + counters.phase2 + counters.culled) as usize,
+            depth_instances,
+            "{label}: the counters cover the depth instances, not the blended entries: {counters:?}"
+        );
+        renderer.oit_stats()
+    };
+
+    // Frame 1 has no pyramid history; frame 2 culls; frame 3 reads it.
+    frame(&mut world, "frame 1");
+    assert!(
+        world.visible(hidden),
+        "frame 1: no occlusion result yet, in the frustum"
+    );
+    frame(&mut world, "frame 2");
+    let oit_stats = frame(&mut world, "frame 3");
+    if oit {
+        assert_eq!(oit_stats.reason, None, "the accumulation pass ran: {oit_stats:?}");
+        assert!(
+            oit_stats.drawn >= 3,
+            "the three glass draws went through it: {oit_stats:?}"
+        );
+    }
+    assert!(
+        world.visible(beside),
+        "the blended box in front of the wall is seen"
+    );
+    assert!(
+        !world.visible(hidden),
+        "settled: the blended box behind the wall is not view-visible"
+    );
+    assert!(
+        world.handle().is_occluded(pair.to_bits() ^ TWIN_XOR),
+        "the pair's blended draw behind the wall is in the occlusion result"
+    );
+    assert!(
+        world.visible(pair),
+        "the pair's opaque draw in front of the wall keeps the entity visible"
+    );
+    assert!(
+        world.visible(xray),
+        "the x-ray box behind the wall is drawn through it, so it stays view-visible"
+    );
+    assert!(
+        !world.handle().is_occluded(xray.to_bits()),
+        "the x-ray draw is not in the occlusion result"
+    );
+    let stats = *world.app.world().resource::<ViewVisibilityStats>();
+    assert!(stats.occluded >= 1, "the occlusion count includes it: {stats:?}");
 }

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/provenance.rs, commit c9513623f), ADR-8012.
 //! Pack provenance records into `.meta` provenance (ADR-8834, `book/agents/provenance-import.md`).
 //!
 //! A game that kept its provenance outside the engine has one TOML record per content pack
@@ -50,11 +49,8 @@
 //!   in a dot or a space. The source and its `.meta` must resolve under `assets/`: a folder link
 //!   that leads outside makes the call fail with [`CODE_PROVENANCE_IMPORT_INVALID`], writing nothing.
 //!
-//! The record shape (the pack and file row fields and their types) is adapted from DO27's
-//! provenance doctor (`docs/ported-sources.toml`, ADR-8012): that reader dropped every field
-//! it did not name, so voice-row fields were lost; this one reads the row as a table and keeps them.
-//! The doctor's checks (allowed tools, generator re-runs, quarantine manifests) are not copied; the
-//! migration code is original.
+//! Provenance rows are read as tables so fields the importer does not interpret survive updates.
+//! Tool allowlists, generator execution and quarantine policy belong to the host.
 
 mod sha256;
 

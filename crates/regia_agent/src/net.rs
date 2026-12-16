@@ -602,6 +602,8 @@ mod tests {
                 resume_refusals: Default::default(),
                 quality: None,
                 spectators: None,
+                password_backoff: None,
+                tick_timeline: None,
             },
             peers: Vec::new(),
             rejections: Vec::new(),
@@ -739,6 +741,31 @@ mod tests {
         assert!(
             quiet.get("resume_refusals").is_none(),
             "absent while empty: {quiet}"
+        );
+    }
+
+    #[test]
+    fn status_shows_the_tick_timeline_after_a_skip() {
+        let mut world = World::new();
+        let mut state = NetAgentState::default();
+        let mut server = report("server");
+        state.publish("quiet", server.clone());
+        server.status.tick_timeline = Some(3);
+        state.publish("server", server);
+        world.insert_resource(state);
+        let out = status(&mut world, &json!({})).expect("net.status");
+        crate::contract::assert_result_named("net.status", &out);
+        let endpoints = out["endpoints"].as_array().expect("endpoints");
+        let find = |label: &str| {
+            endpoints
+                .iter()
+                .find(|e| e["label"] == label)
+                .unwrap_or_else(|| panic!("endpoint {label}: {out}"))
+        };
+        assert_eq!(find("server")["tick_timeline"], json!(3), "{out}");
+        assert!(
+            find("quiet").get("tick_timeline").is_none(),
+            "absent before a skip: {out}"
         );
     }
 

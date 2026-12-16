@@ -12,7 +12,7 @@ runtime applies it to every view's post stack; a field left `None` keeps the vie
 | `contrast`, `saturation` | The display look after AgX (engine default 1.2 / 1.4). |
 | `grade` | `white_balance_kelvin` (6500 neutral; higher warms the print), `tint`, then `lift` / `gamma` / `gain` per channel on the display image. |
 | `lut` | A project-relative `.cube` (Adobe Cube LUT, 3D) or PNG strip (N slices of N×N side by side, x = r + b·N, y = g) applied after the grade; `None` is the identity. `\` is accepted as a separator. A `.cube` the asset manifest holds loads from the paks or the cooked cache first (a packaged Android client has nothing else), then a loose file under the project root. Loaded once per path (`LevelColorLut`); a failed load warns and keeps the identity. |
-| `local_exposure` | Scene format v9, off by default. `shadow_contrast` / `highlight_contrast` (0–1, 1 = unchanged) pull dark / bright regions toward middle grey, `detail_strength` (1 = unchanged) scales the texture on top; an edge-aware bilateral grid in post, so a dark hull lifts as a whole beside sunlit snow. DO27's `local_exposure_shadows 0.75` is `{"shadow_contrast": 0.75}`. |
+| `local_exposure` | Scene format v9, off by default. `shadow_contrast` / `highlight_contrast` (0–1, 1 = unchanged) pull dark / bright regions toward middle grey, `detail_strength` (1 = unchanged) scales the texture on top; an edge-aware bilateral grid in post, so a dark hull lifts as a whole beside sunlit snow. A partner game's `local_exposure_shadows 0.75` is `{"shadow_contrast": 0.75}`. |
 
 `LevelAtmosphere.haze` gives the map a dust or mist layer near the floor (`density` 1/m,
 `scale_height_m`, `base_height_m`); on Mars it scatters like the planet's butterscotch dust.
@@ -34,7 +34,7 @@ exposure to settle, side by side with the reference plate, then save the level.
 
 ## Reference presets
 
-`samples/lookdev` (`lookdev::look_r2`) holds the DO27 presets tuned against the UE v13 plates:
+`samples/lookdev` (`lookdev::look_r2`) holds the partner game presets tuned against the UE v13 plates:
 `switchbacks_look` + `switchbacks_haze` (Mars: EV100 held at 10.25–10.75, contrast 1.8, 5800 K +
 magenta tint 0.45, a thin 1.2e-5 /m haze) and `bore_twelve_look` (Europa: EV100 held at 11.5–11.7 for
 ≈ 0.5-reflectance ice, contrast 1.15). Render them with
@@ -89,7 +89,7 @@ that cannot be created (after one retry) or stays lost for 120 frames does the s
 ## Large-mesh proxies
 
 `render.mesh_occluders` returns `{ in_use, bands: { near, far, dropped, near_max, far_max },
-occluders: [{ center, axes, half_extents, albedo, ground_y, far_band }] }`: the oriented boxes of the entities with `OcclusionProxy` (parked hulls, vehicles,
+far_backend, far_budget, occluders: [{ center, axes, half_extents, albedo, ground_y, far_band }] }`: the oriented boxes of the entities with `OcclusionProxy` (parked hulls, vehicles,
 containers). Each box's sun shadow darkens the ground that meshes beside and on it see, in both
 diffuse light and reflections. Each box also replaces the sky it hides from the ground with its
 own faces' light, and shadows the sky body's fill. `in_use` is how many the last frame shaded
@@ -98,14 +98,17 @@ like sunlit ground, or that sits on its shadow without a dark contact, is missin
 add `OcclusionProxy::default()` to the entity
 ([Host look checklist](../user-guide/host-look-checklist.md) § 9).
 
-`bands` splits the last frame's proxies (ADR-7970). `near` (at most `near_max`, 32) get the full
-shade above. `far` (at most `far_max`, 128) are the next nearest proxies with `far_band` true
+`bands` splits the last frame's proxies (ADR-7970, ADR-14739). `near` (at most `near_max`, 32) get the full
+shade above. `far` (at most `far_max`) are the next nearest proxies with `far_band` true
 (`OcclusionProxy { far_band: true, .. }`): each is a coarse ground-contact blob that darkens the sky
-and fill under its footprint, with no sun shadow. A near proxy whose distance comes within 5 m of
+and fill under its footprint, with no sun shadow. On devices with at least 16 fragment storage
+buffers, `far_backend` is `"storage"` and `far_max` is `min(far_budget, device storage limit / 32)`
+(default `far_budget` 4096); on lower-limit devices `far_backend` is `"uniform"` and `far_max` is
+capped at 128 inside the 16 KiB uniform block. A near proxy whose distance comes within 5 m of
 the nearest far one fades into its blob, so a hull crossing the boundary does not pop. `dropped`
 are the rest: past 32 without `far_band`, past both bands, or with a non-finite box. All three are 0
 until a frame lit by the planet IBL packs them. A match with hundreds of hulls and `dropped` above
-0 on hulls near the camera needs more of them opted in, or fewer proxies per hull.
+0 on hulls near the camera needs more of them opted in, a higher far budget, or fewer proxies per hull.
 
 ## Example calls
 

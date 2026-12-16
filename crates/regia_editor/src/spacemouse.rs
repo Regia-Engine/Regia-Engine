@@ -148,9 +148,10 @@ mod stub {
         }
     }
 
-    /// Android stub of the object-tool gesture tracker.
+    /// Android stub of the object-tool gesture tracker. Braced like the real tracker (which holds
+    /// state), so `ObjectGesture::default()` reads the same on every target.
     #[derive(Debug, Clone, Copy, Default)]
-    pub struct ObjectGesture;
+    pub struct ObjectGesture {}
 
     impl ObjectGesture {
         /// Whether a gesture is open.
@@ -223,7 +224,7 @@ mod stub {
 
     /// Android stub of the desktop plugin.
     #[derive(Debug, Clone, Copy, Default)]
-    pub struct SpaceMousePlugin;
+    pub struct SpaceMousePlugin {}
 
     impl Plugin for SpaceMousePlugin {
         fn build(&self, _app: &mut App) {}

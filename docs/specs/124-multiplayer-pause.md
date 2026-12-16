@@ -10,12 +10,12 @@ Owner request (2026-11-20): *"I want multiplayer pause built into v0.8."* ADR-10
 the pause, a client's key becomes a request, the server applies a per-game policy, freezes its simulation at a tick
 every client agrees on, shows who paused, and resumes with a synchronized countdown.
 
-**Direct Order 27's rules** (the DO27 session, 2026-11-20). DO27 is the first user, so every rule below is a
-configuration of the engine policy (§ 5.4 shows DO27's as a policy file), not DO27 code:
+**A partner game's rules** (the partner game session, 2026-11-20). A partner game is the first user, so every rule below is a
+configuration of the engine policy (§ 5.4 shows a partner game's as a policy file), not partner code:
 
 1. Pausing freezes everything, physics included, and shows "Paused".
 2. Unpausing runs a 3 s countdown for everyone.
-3. Who can pause in multiplayer: the host and game-defined roles (DO27: commanders). Anyone else's Pause key sends a
+3. Who can pause in multiplayer: the host and game-defined roles (a partner game: commanders). Anyone else's Pause key sends a
    pause **request** to those players, with an accept/decline UI and an event.
 4. A per-player budget in multiplayer: 3 pauses **or** 10 minutes of total pause time per match, whichever runs out
    first. The 10 minutes are a match total, not a per-pause cap.
@@ -26,7 +26,7 @@ configuration of the engine policy (§ 5.4 shows DO27's as a policy file), not D
 
 Provenance marks, as in spec 120: **[REG]** exists in Regia today and is reused; **[NEW]** a Regia design decision
 whose reasoning is here and in ADR-10154; **[PUB]** derived from a cited public source (§ 21). Nothing here comes from
-another engine's code, and nothing is copied from DO27 (its rules above are requirements, not code).
+another engine's code, and nothing is copied from a partner game (its rules above are requirements, not code).
 
 ## 1. Goal and scope
 
@@ -45,7 +45,7 @@ In scope (engine):
   anti-abuse limits; per game and per mode, from code, the rule set or the project manifest;
 - the **pause ledger** (§ 6): one deterministic state machine for every session kind, keyed by seat, on its own
   control clock, which keeps counting while the world is frozen;
-- the **server-run world first** (§ 7; DO27 Strategy moves there): the server freezes at an agreed tick, clients
+- the **server-run world first** (§ 7; a partner game Strategy moves there): the server freezes at an agreed tick, clients
   freeze and settle their proxies on it, the network keeps running, and the clients' clocks restart at the server's
   resume instant so prediction continues in step;
 - **lockstep second** (§ 8): the pause is a control record in the frame stream that every peer applies on the same
@@ -72,7 +72,7 @@ offers a pause at all.
 | **pause right** | Permission to pause directly (§ 5.1) |
 | **request** | A pause asked for by a seat without the right, routed to the players who hold it (§ 5.2) |
 | **budget** | A seat's allowance per match: pauses started and control ticks spent paused (§ 5.3) |
-| **countdown** | The control ticks between a resume decision and the first world tick stepped again. **Resume countdown** (DO27: 3 s) after a player resumes; **timeout countdown** (DO27: 10 s) after a budget, timer or orphan timeout |
+| **countdown** | The control ticks between a resume decision and the first world tick stepped again. **Resume countdown** (a partner game: 3 s) after a player resumes; **timeout countdown** (a partner game: 10 s) after a budget, timer or orphan timeout |
 | **agreed tick** `T` | The last world tick stepped before the pause. Every participant shows the world at `T` while paused, and the first tick stepped after the pause is `T + 1` |
 | **settle** | A client's move from the world it was showing to the world at `T` (§ 7.4) |
 | **authority** | The process that runs the policy: the server (dedicated or listen host) of a server-run world, the lockstep host |
@@ -140,7 +140,7 @@ pub struct PausePolicy {
 pub enum PauseRight {
     /// The host (listen server's player, or the lockstep host's seat).
     Host,
-    /// Seats the game gives this role (DO27: "commander"); opaque to the engine, at most 64 bytes.
+    /// Seats the game gives this role (a partner game: "commander"); opaque to the engine, at most 64 bytes.
     Role(String),
     /// The server's admin set (dedicated-server operators; the game marks admins).
     Admin,
@@ -272,7 +272,7 @@ no dependency on `regia_net`.
   `carry_seat_state` does today). `fresh_for_new_occupant`: a different human (by `PauseIdentity`) taking a seat starts a fresh row; the old
   row is kept under that identity, so leaving and rejoining never resets a budget.
 
-### 5.4 DO27's rules as a policy
+### 5.4 a partner game's rules as a policy
 
 ```ron
 // Regia.toml [game.pause_policy] or a .rules.ron v2 `pause:` patch; the same fields either way.
@@ -292,7 +292,7 @@ no dependency on `regia_net`.
 The `.rules.ron` reader reads and writes a newtype of a struct unwrapped (`Request(to: Holders, ...)`, the same as
 `Scored(enemy: ...)`). `Regia.toml` uses its own table shape for the same fields (spec 124 § 5.5).
 
-Single player: the local session reads `countdown.resume_s` only (DO27 sets 3.0; the engine default for a local
+Single player: the local session reads `countdown.resume_s` only (a partner game sets 3.0; the engine default for a local
 session is 0.0, which keeps v0.7's immediate resume). Budgets, rights and requests never apply locally (rule 5).
 
 ### 5.5 Per game and per mode
@@ -304,7 +304,7 @@ The policy in force for a session is resolved once, at match start, from the fir
 2. **The rule set**: the `.rules.ron` v2 `pause:` patch of the match's rule set (§ 18), applied over 3 or 4.
 3. **The project manifest**: `Regia.toml` `[game.pause_policy]`, with per-mode tables
    `[game.pause_policy.modes.<mode>]` patched over it; `<mode>` is the string the game passes to
-   `NetPause::set_mode` (DO27: `"strategy"`, `"deathmatch"`). Not a frozen format (ADR-10104 item 1); additive keys.
+   `NetPause::set_mode` (a partner game: `"strategy"`, `"deathmatch"`). Not a frozen format (ADR-10104 item 1); additive keys.
 4. **The engine default** for a networked session: host only (`rights: [Host]`), `without_right: Request` to the host,
    no budget, resume by the pauser or host, countdowns 3 s and 10 s, no auto-resume, orphan 60 s.
 
@@ -635,7 +635,7 @@ the Paused screen shows interrupted players as "reconnecting" in its player list
 
 ### 11.1 Saving
 
-Saving while paused is allowed and is the expected time to save (DO27 rule 7): the world is frozen at `T`, so the save
+Saving while paused is allowed and is the expected time to save (partner rule 7): the world is frozen at `T`, so the save
 is the world after `T` with no tick-boundary wait. A save during a countdown is a save of the paused match (the
 countdown is not stored). Every save, paused or running, records every seat's budget.
 
@@ -720,7 +720,7 @@ rows inside the method table, error codes on the page.
 | `game.pause` | `{}` | In a networked session: what the local player's key does: `{ outcome: "paused" \| "requested" \| "voted" \| "refused", request_id?, reason? }`; offline unchanged (ADR-10104) |
 | `game.resume` | `{}` | Networked: `{ outcome: "countdown" \| "requested" \| "refused", ticks?, reason? }` |
 | `game.pause_state` | `{}` | gains `network: { mode, authority, phase, at_world_tick, ctl_tick, by, kind, countdown, my_rights, requests, vote, settle: { settled, waited_ms } }` (null offline) |
-| `game.pause_budgets` | `{ seat? }` | `{ policy: { max_pauses, max_total_s, exempt }, rows: [{ seat, name, pauses_used, pauses_left, seconds_used, seconds_left, exhausted }] }`: DO27's budget read-out |
+| `game.pause_budgets` | `{ seat? }` | `{ policy: { max_pauses, max_total_s, exempt }, rows: [{ seat, name, pauses_used, pauses_left, seconds_used, seconds_left, exhausted }] }`: a partner game's budget read-out |
 | `game.pause_policy` | `{}` | the resolved policy, its `source` and `hash`, the mode name |
 | `game.pause_answer` | `{ request_id, accept }` | the ledger's verdict |
 | `game.pause_vote` | `{ yes }` | the vote's state |
@@ -735,7 +735,7 @@ Error codes (`F0002` with `data.reason`, lowercase): `pause_no_right`, `pause_bu
 (a game command sent while paused under `while_paused.commands: Refuse`, § 12; `regia_net::pause::NET_REFUSAL_CODES`
 lists the net layer's codes beside `PauseRefusal::CODES`); `networked_session` stays for apps without `NetPausePlugin`. F0018 during a render-out, as for `game.pause`.
 
-User guide: `book/user-guide/multiplayer-pause.md` (setting a policy per mode, DO27's preset as the worked example,
+User guide: `book/user-guide/multiplayer-pause.md` (setting a policy per mode, a partner game's preset as the worked example,
 custom screens with `PauseView`, chat while paused).
 
 ## 15. Net-soak scenarios (`regia_net_soak`) [NEW]
@@ -745,7 +745,7 @@ gate plan. `net.pause_inject` (or the harness's direct ledger hook) scripts the 
 
 | Scenario | Shape | Bars (functions of `result.json`) |
 |---|---|---|
-| `pause-storm` | 16 clients on `bad-wifi`; every client presses Pause/Resume/Request at 10 per second with seeded jitter for 60 s; DO27's policy | `pause_ledger_agree` (every client's ledger digest equals the server's after each `PauseState`), `pause_budget_exact` (charged pauses and ticks equal an offline replay of the accepted inputs), `pause_control_bytes_per_peer` <= 2 kB/s, the harness's six bars (no involuntary disconnects …) |
+| `pause-storm` | 16 clients on `bad-wifi`; every client presses Pause/Resume/Request at 10 per second with seeded jitter for 60 s; a partner game's policy | `pause_ledger_agree` (every client's ledger digest equals the server's after each `PauseState`), `pause_budget_exact` (charged pauses and ticks equal an offline replay of the accepted inputs), `pause_control_bytes_per_peer` <= 2 kB/s, the harness's six bars (no involuntary disconnects …) |
 | `pause-cycle` | 16 clients on `mixed`; pause for 5-40 s every 30 s for 10 minutes (direct, granted, budget time-out) | `pause_world_identical` (world digest per world tick equals a never-paused reference fed the same per-tick inputs), `pause_settle_ms` p99 <= interpolation delay + RTT p99 + 2 ticks, `pause_resume_missing_inputs` (0 on good-wifi rows; on others no worse than the never-paused run), `pause_clock_backward` = 0, `pause_resyncs` equal to the never-paused run |
 | `pause-never-resume` | the pauser goes silent while paused; then the pauser stays connected and never resumes | the orphan and budget time-outs fire at their control tick ± 0; the match resumes |
 | `pause-join` | joins and resume-ticket reconnects during pauses and countdowns on `flappy` | every joiner settles on `T`; `reconnect_within_grace`; no joiner steps a tick the others did not |
@@ -756,7 +756,7 @@ gate plan. `net.pause_inject` (or the harness's direct ledger hook) scripts the 
 
 Every row fails on the change's base and passes after. Inputs are scripted per seat and tick; no wall-clock checks.
 
-1. **Policy and ledger** (DO27's rules): with § 5.4's policy, a commander's fourth pause is refused
+1. **Policy and ledger** (a partner game's rules): with § 5.4's policy, a commander's fourth pause is refused
    (`pause_budget_count`); a commander with 9 minutes used gets a 1-minute pause, then `BudgetTimedOut` and a
    600-tick countdown at 60 Hz, while a player's resume gives 180; a wingman's press opens a request to the host and
    the commanders, the first accept pauses charged to the approver; a local session has no budget; the same control
@@ -825,10 +825,10 @@ The fuzz target is `net.pause_frames`.
 
 | # | Question | Recommendation |
 |---|---|---|
-| Q1 | A granted request: whose budget pays, the approver's or the requester's? | The approver's (`ChargeTo::Approver`): they used their right, and DO27's wingmen have no budget to spend. A game can choose `Requester` |
-| Q2 | Is the host exempt from the budget? | No (`exempt: []`): the host is a player and DO27's rule is per player. Admin pauses on a dedicated server are uncharged |
-| Q3 | Commands (RTS orders) while paused: refuse, or queue for `T + 1` (planning during a pause)? | Refuse by default; DO27 decides for Strategy (`while_paused.commands: Queue` is one line) |
-| Q4 | Does the countdown count against the budget? | No. Only paused time does, so DO27's "10 minutes" is 10 minutes of frozen game |
+| Q1 | A granted request: whose budget pays, the approver's or the requester's? | The approver's (`ChargeTo::Approver`): they used their right, and a partner game's wingmen have no budget to spend. A game can choose `Requester` |
+| Q2 | Is the host exempt from the budget? | No (`exempt: []`): the host is a player and a partner game's rule is per player. Admin pauses on a dedicated server are uncharged |
+| Q3 | Commands (RTS orders) while paused: refuse, or queue for `T + 1` (planning during a pause)? | Refuse by default; a partner game decides for Strategy (`while_paused.commands: Queue` is one line) |
+| Q4 | Does the countdown count against the budget? | No. Only paused time does, so a partner game's "10 minutes" is 10 minutes of frozen game |
 | Q5 | A loaded match: start paused for the host to resume (default), or start with the countdown? | Start paused: players arriving at different times all see the same frozen world |
 | Q6 | Can a player pause during someone else's resume countdown? | Yes for a seat with the right and budget (a new, charged pause); never the seat whose budget just timed out |
 | Q7 | Pause in competitive or ranked modes | The rule set's `pause` patch sets it (e.g. `rights: [Admin]` only, or `enabled: false`); the engine has no ranked notion |
@@ -836,7 +836,7 @@ The fuzz target is `net.pause_frames`.
 ## 20. Plan (v0.8 changes, item N)
 
 Briefs: `queue/staged/v08/30-v08-mpause-ledger.job` to `34-v08-mpause-sessions-soak.job`. 31 and 32 run in parallel;
-about 23 work hours (the plan's 15 predates DO27's requests, budgets and countdown rules).
+about 23 work hours (the plan's 15 predates a partner game's requests, budgets and countdown rules).
 
 | Lane | Hours | Depends on | Builds |
 |---|---|---|---|

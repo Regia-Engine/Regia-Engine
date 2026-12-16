@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Engine and thruster plumes, keyed to the level's air and to DO27's units.
+//! Engine and thruster plumes, keyed to the level's atmosphere.
 //!
-//! DO27's propulsion, from its content drop:
-//!
-//! | Unit | Thrusters |
-//! |---|---|
-//! | Gleaner | four lift/thrust ducts (`socket_duct_l0/l1/r0/r1`, pointing down) |
-//! | Gleaner A52 | two rear ducts (`socket_duct_l0/r0`, pointing aft) |
-//! | Kraken | ducted fans (`SM_Kraken_Fans`) |
-//! | Pilots | a jetpack (`socket_jetpack`, pointing down) |
-//!
-//! The X11/X12/X31 hulls carry only an emissive `M_Glow` and the wright's `socket_nozzle` is its
-//! construction arm, so neither has a plume. See [`DO27_THRUSTERS`].
+//! Hosts supply asset ids and sockets through [`ThrusterCatalog`]; no content catalog is built in.
 //!
 //! What a hot exhaust looks like in each air:
 //!
@@ -84,52 +74,25 @@ impl PlumeKind {
     }
 }
 
-/// One DO27 unit's thrusters.
+/// One host unit's thrusters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UnitThrusters {
-    /// The DO27 asset stem (`gleaner`, `gleaner_a52`, `kraken`, `pilot`).
+    /// Host-defined asset id.
     pub unit: &'static str,
     /// The plume kind.
     pub kind: PlumeKind,
-    /// Socket names in the unit's manifest (empty: placed by the host, e.g. the Kraken's fans).
+    /// Socket names in the host's manifest (empty: placed by the host).
     pub sockets: &'static [&'static str],
     /// Exhaust direction in the unit's glTF frame (+Y up, front +Z).
     pub exhaust: (f32, f32, f32),
 }
 
-/// DO27's thrusters (content drop `units/*/manifest_entry.json`, `vehicles/kraken`,
-/// `pilots/*`).
-pub const DO27_THRUSTERS: &[UnitThrusters] = &[
-    UnitThrusters {
-        unit: "gleaner",
-        kind: PlumeKind::Duct,
-        sockets: &[
-            "socket_duct_l0",
-            "socket_duct_l1",
-            "socket_duct_r0",
-            "socket_duct_r1",
-        ],
-        exhaust: (0.0, -1.0, 0.0),
-    },
-    UnitThrusters {
-        unit: "gleaner_a52",
-        kind: PlumeKind::Duct,
-        sockets: &["socket_duct_l0", "socket_duct_r0"],
-        exhaust: (0.0, 0.0, -1.0),
-    },
-    UnitThrusters {
-        unit: "kraken",
-        kind: PlumeKind::Duct,
-        sockets: &[],
-        exhaust: (0.0, -1.0, 0.0),
-    },
-    UnitThrusters {
-        unit: "pilot",
-        kind: PlumeKind::Jetpack,
-        sockets: &["socket_jetpack"],
-        exhaust: (0.0, -1.0, 0.0),
-    },
-];
+/// Host-supplied thruster metadata for agent inspection. Empty until the host inserts its entries.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct ThrusterCatalog(
+    /// Entries supplied by the host, in inspection order.
+    pub Vec<UnitThrusters>,
+);
 
 /// Per-kind sizes and speeds.
 struct Spec {
@@ -336,6 +299,8 @@ pub fn plume_in(kind: PlumeKind, medium: &VfxMedium) -> VfxSystemDef {
                 distances: vec![40.0, 150.0],
                 rate_scale: vec![1.0, 0.5, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters,
     }
@@ -546,21 +511,15 @@ mod tests {
     }
 
     #[test]
-    fn do27_thrusters_name_real_sockets() {
-        assert!(
-            DO27_THRUSTERS
-                .iter()
-                .any(|t| t.unit == "gleaner" && t.sockets.len() == 4)
-        );
-        assert!(
-            DO27_THRUSTERS
-                .iter()
-                .any(|t| t.unit == "pilot" && t.kind == PlumeKind::Jetpack)
-        );
-        for t in DO27_THRUSTERS {
-            let (x, y, z) = t.exhaust;
-            assert!(((x * x + y * y + z * z).sqrt() - 1.0).abs() < 1e-6);
-        }
+    fn thruster_catalog_is_host_supplied() {
+        assert!(ThrusterCatalog::default().0.is_empty());
+        let table = ThrusterCatalog(vec![UnitThrusters {
+            unit: "sample_nozzle",
+            kind: PlumeKind::Duct,
+            sockets: &["exhaust"],
+            exhaust: (0.0, -1.0, 0.0),
+        }]);
+        assert_eq!(table.0[0].sockets, &["exhaust"]);
         assert_eq!(PlumeKind::from_name("jetpack"), Some(PlumeKind::Jetpack));
     }
 

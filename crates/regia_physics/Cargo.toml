@@ -19,6 +19,9 @@ regia_scene = { workspace = true }
 # `vehicle_track` steps through the lockstep tracked model (ADR-8551). Foundation crate: no ECS, GPU or
 # platform dependency of its own.
 regia_detsim = { workspace = true }
+# `feel`: proving and handling runs as `.feelrec` recordings, the in-game feel recorder (ADR-14792).
+# Foundation crate: serde and ron only.
+regia_feel = { workspace = true }
 # Physics v2 ragdoll core (`ragdoll_v2`, ADR-14307): Foundation crate, no ECS or engine dependencies.
 regia_phys_core = { workspace = true }
 # `ragdoll_v2` maps `regia_animation::Skeleton` and `Pose` into core ragdolls on the facade side (ADR-14307).
@@ -34,6 +37,9 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 
 [features]
+# Default 3D backend is Regia Physics (`phys_v2`, ADR-15623). Select the legacy rapier3d pipeline
+# for one release with `--no-default-features --features rapier` (or `--no-default-features`).
+default = ["phys_v2"]
 # rapier2d bodies/colliders/queries mirroring the 3D wrapper (`regia_physics::physics2d`, specs/22 § T2.10).
 physics2d = ["dep:rapier2d"]
 # Cross-platform lockstep determinism (specs/15 § 5): rapier's `enhanced-determinism`
@@ -44,8 +50,13 @@ physics-cross-platform-determinism = ["rapier3d/enhanced-determinism", "rapier2d
 # Enabled by `regia_agent`; without it the hook is compiled out.
 capture = []
 # Step the 3D world on the Regia solver (`regia_phys_core`) instead of rapier's pipeline
-# (ADR-14796, alpha). Rapier stays the handle store and the query tree; see `PhysicsWorld::backend_info`.
+# (ADR-14796; default since ADR-15623). Rapier stays the handle store and the query tree;
+# see `PhysicsWorld::backend_info`.
 phys_v2 = []
+# Legacy rapier3d pipeline selection (`--no-default-features --features rapier` or
+# `--features regia_physics/rapier`, ADR-15623). Kept for one release as a migration fallback;
+# takes precedence over `phys_v2` so games and tests in a unified workspace can still select rapier.
+rapier = []
 
 [dev-dependencies]
 regia_terrain = { workspace = true }

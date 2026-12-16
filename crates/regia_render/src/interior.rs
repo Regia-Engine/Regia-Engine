@@ -78,9 +78,12 @@ pub struct EnclosureScene {
 /// An axis-aligned volume that marks an interior (tunnel, cockpit, room).
 ///
 /// While the camera eye is inside one, extraction selects the interior shade:
-/// surfaces *inside the box* drop the sky IBL and take a neutral illuminance,
-/// [`Self::ambient_lux`] (or [`INTERIOR_AMBIENT_FLOOR_LUX`] when that field is 0),
-/// plus probe bounce. Surfaces outside the box — the sunlit exterior and an open
+/// surfaces *inside any interior box* drop the sky IBL and take a neutral illuminance,
+/// the eye box's [`Self::ambient_lux`] (or [`INTERIOR_AMBIENT_FLOOR_LUX`] when that
+/// field is 0), plus probe bounce. The boxes tested per fragment are the eye box and
+/// the boxes nearest the eye, [`MAX_INTERIOR_SHADE_VOLUMES`] in all
+/// ([`interior_shade_slots`], ADR-14801), so a passage cut into several boxes shades
+/// as one interior. Surfaces outside every box — the sunlit exterior and an open
 /// trench seen through the mouth — keep the sky. (Before, the whole view lost
 /// the sky, so shadows outside the mouth printed pitch black next to sunlit
 /// ground and the frame clipped to black and white.)
@@ -502,7 +505,7 @@ pub const AERIAL_INTERIOR_SLOTS: usize = 4;
 /// before). With more, the slots hold the four usable volumes nearest `eye` (distance from the eye to
 /// the box, 0 inside it; ties to the earlier volume), in list order, so the box the camera stands in
 /// is always read. Before, the first four in list order were read: a map with one volume per storey
-/// (DO27 ask 11, stacked floors) or several buildings could leave the camera's own box out, and the
+/// (partner ask 11, stacked floors) or several buildings could leave the camera's own box out, and the
 /// air inside it took the sky's in-scatter. A non-finite `eye` keeps the first four.
 #[must_use]
 pub fn aerial_interior_slots(
@@ -565,6 +568,88 @@ fn eye_box_distance_sq(volume: &InteriorVolume, eye: [f32; 3]) -> f32 {
             d * d
         })
         .sum()
+}
+
+/// Interior volumes the forward passes test each fragment against (ADR-14801): a surface inside
+/// any of them takes the interior shade while the eye is in one. A volume left out keeps the sky on
+/// its surfaces, so a passage cut into more slices than this lights its farthest slices as outdoors.
+pub const MAX_INTERIOR_SHADE_VOLUMES: usize = 32;
+
+/// Which of `volumes` the forward passes classify fragments against, as indices into `volumes`,
+/// nearest `eye` first (ADR-14801).
+///
+/// Every usable volume (finite centre, positive finite half extents) while there are at most
+/// [`MAX_INTERIOR_SHADE_VOLUMES`] of them; with more, the ones nearest `eye` (distance from the eye
+/// to the box, 0 inside it; ties to the earlier volume), so the box the eye stands in and its
+/// neighbours along a sliced passage are always read. Unusable volumes never take a slot. A
+/// non-finite `eye` ranks every usable volume equal and keeps the first ones in list order.
+///
+/// Returns the slots and how many of them are filled. Runs every frame, so it does not allocate:
+/// one pass with a sorted insertion into the fixed slot array.
+#[must_use]
+pub fn interior_shade_slots(
+    volumes: &[InteriorVolume],
+    eye: [f32; 3],
+) -> ([usize; MAX_INTERIOR_SHADE_VOLUMES], usize) {
+    let finite_eye = eye.iter().all(|v| v.is_finite());
+    let mut slots = [(0.0_f32, 0_usize); MAX_INTERIOR_SHADE_VOLUMES];
+    let mut filled = 0;
+    for (i, volume) in volumes.iter().enumerate() {
+        let usable = volume.half_extent.iter().all(|h| h.is_finite() && *h > 0.0)
+            && volume.center.iter().all(|c| c.is_finite());
+        if !usable {
+            continue;
+        }
+        let d = if finite_eye {
+            eye_box_distance_sq(volume, eye)
+        } else {
+            0.0
+        };
+        if filled == MAX_INTERIOR_SHADE_VOLUMES && d >= slots[filled - 1].0 {
+            continue;
+        }
+        // Insert after every slot at most as far, so equal distances keep list order.
+        let at = slots[..filled].partition_point(|&(sd, _)| sd <= d);
+        let end = filled.min(MAX_INTERIOR_SHADE_VOLUMES - 1);
+        slots.copy_within(at..end, at + 1);
+        slots[at] = (d, i);
+        filled = (filled + 1).min(MAX_INTERIOR_SHADE_VOLUMES);
+    }
+    (slots.map(|(_, i)| i), filled)
+}
+
+/// How far (meters) each listed interior volume is grown on every axis before the forward passes
+/// test a fragment against it (ADR-14801): a surface fitted to a box's face, such as a tunnel wall,
+/// lies on the face and would otherwise flicker between inside and outside.
+pub const INTERIOR_FACE_MARGIN_M: f32 = 0.02;
+
+/// The rows of the forward passes' interior membership list for an eye at `eye` (ADR-14801), as
+/// indices into `volumes`: row 0 is the first volume that contains the eye, then the rest of
+/// [`interior_shade_slots`] (nearest the eye first), at most [`MAX_INTERIOR_SHADE_VOLUMES`] rows.
+///
+/// With the eye in no volume the list is empty and the forward passes test no box. Returns the rows
+/// and how many are filled. The renderer builds its uniform from this every frame and the agent
+/// protocol reports it, so it does not allocate.
+#[must_use]
+pub fn interior_shade_rows(
+    volumes: &[InteriorVolume],
+    eye: [f32; 3],
+) -> ([usize; MAX_INTERIOR_SHADE_VOLUMES], usize) {
+    let mut rows = [0_usize; MAX_INTERIOR_SHADE_VOLUMES];
+    let Some(eye_index) = volumes.iter().position(|volume| volume.contains(eye)) else {
+        return (rows, 0);
+    };
+    rows[0] = eye_index;
+    let mut count = 1;
+    let (slots, used) = interior_shade_slots(volumes, eye);
+    for &index in slots[..used].iter().filter(|&&index| index != eye_index) {
+        if count == MAX_INTERIOR_SHADE_VOLUMES {
+            break;
+        }
+        rows[count] = index;
+        count += 1;
+    }
+    (rows, count)
 }
 
 /// The list indices of the volumes the aerial composite's [`AERIAL_INTERIOR_SLOTS`] slots hold, in
@@ -1035,6 +1120,78 @@ mod tests {
             aerial_interior_slots(&mostly_broken, eye),
             [Some(4), None, None, None]
         );
+    }
+
+    #[test]
+    fn shade_slots_hold_every_usable_box_then_the_nearest_the_eye() {
+        // A straight passage sliced along z: slice k spans [4k, 4k + 4].
+        let slice = |k: usize| InteriorVolume::with_floor([0.0, 1.5, 4.0 * k as f32 + 2.0], [2.0, 1.5, 2.0]);
+        let broken = InteriorVolume::with_floor([0.0; 3], [1.0, -1.0, 1.0]);
+        // Few boxes: every usable one, nearest first; the broken box takes no slot.
+        let few = [slice(0), broken, slice(1), slice(2)];
+        let (slots, n) = interior_shade_slots(&few, [0.0, 1.5, 9.0]);
+        assert_eq!(&slots[..n], &[3, 2, 0]);
+        // More slices than slots: the eye's slice and its nearest neighbours, every one usable.
+        let many: Vec<InteriorVolume> = (0..MAX_INTERIOR_SHADE_VOLUMES + 20).map(slice).collect();
+        let eye = [0.5, 1.4, 4.0 * 30.0 + 1.0];
+        let (slots, n) = interior_shade_slots(&many, eye);
+        assert_eq!(n, MAX_INTERIOR_SHADE_VOLUMES);
+        assert_eq!(slots[0], 30, "the box the eye stands in comes first");
+        let mut chosen = slots.to_vec();
+        chosen.sort_unstable();
+        // The eye is 1 m into slice 30: slices 14..=29 lie 1 to 61 m behind it, 31..=45 3 to 59 m
+        // ahead, and slice 46 (63 m) is the first left out.
+        assert_eq!(chosen, (14..46).collect::<Vec<_>>());
+        // A non-finite eye: the first usable boxes in list order.
+        let (slots, n) = interior_shade_slots(&many, [f32::NAN, 0.0, 0.0]);
+        assert_eq!(n, MAX_INTERIOR_SHADE_VOLUMES);
+        assert_eq!(
+            slots.to_vec(),
+            (0..MAX_INTERIOR_SHADE_VOLUMES).collect::<Vec<_>>()
+        );
+        // Nothing usable: no slots.
+        assert_eq!(interior_shade_slots(&[broken, broken], eye).1, 0);
+    }
+
+    #[test]
+    fn shade_rows_put_the_eye_box_first_and_are_empty_outside() {
+        let slice = |k: usize| InteriorVolume::with_floor([0.0, 1.5, 4.0 * k as f32 + 2.0], [2.0, 1.5, 2.0]);
+        let broken = InteriorVolume::with_floor([0.0; 3], [1.0, -1.0, 1.0]);
+        // Outside every box: no rows, so the forward passes test nothing.
+        let few = [slice(0), broken, slice(1), slice(2)];
+        assert_eq!(interior_shade_rows(&few, [50.0, 1.5, 9.0]).1, 0);
+        assert_eq!(interior_shade_rows(&few, [f32::NAN, 1.5, 9.0]).1, 0);
+        assert_eq!(interior_shade_rows(&[], [0.0; 3]).1, 0);
+        // In slice 2 (list index 3): its row first, then the others nearest first, the broken box
+        // never listed, no index twice.
+        let (rows, n) = interior_shade_rows(&few, [0.0, 1.5, 9.0]);
+        assert_eq!(&rows[..n], &[3, 2, 0]);
+        // A face shared by two slices: the first that contains the eye is row 0, the other row 1.
+        let (rows, n) = interior_shade_rows(&few, [0.0, 1.5, 8.0]);
+        assert_eq!(&rows[..n], &[2, 3, 0]);
+        // More boxes holding the eye than rows (stacked copies): the list stops at the cap and the
+        // eye's box is not repeated.
+        let stacked = [slice(0); MAX_INTERIOR_SHADE_VOLUMES + 5];
+        let (rows, n) = interior_shade_rows(&stacked, [0.0, 1.5, 2.0]);
+        assert_eq!(n, MAX_INTERIOR_SHADE_VOLUMES);
+        assert_eq!(rows.to_vec(), (0..MAX_INTERIOR_SHADE_VOLUMES).collect::<Vec<_>>());
+        // A long passage: the eye's slice, then its 31 nearest neighbours.
+        let many: Vec<InteriorVolume> = (0..MAX_INTERIOR_SHADE_VOLUMES + 20).map(slice).collect();
+        let (rows, n) = interior_shade_rows(&many, [0.5, 1.4, 4.0 * 30.0 + 1.0]);
+        assert_eq!(n, MAX_INTERIOR_SHADE_VOLUMES);
+        assert_eq!(rows[0], 30);
+        let mut chosen = rows.to_vec();
+        chosen.sort_unstable();
+        assert_eq!(chosen, (14..46).collect::<Vec<_>>());
+    }
+
+    /// The forward shaders read boxes the CPU already grew by the margin; their copy of the value
+    /// documents the faces' tolerance and must name the same number.
+    #[test]
+    fn the_face_margin_matches_the_forward_shader() {
+        let source = include_str!("../shaders/lab_forward.wgsl");
+        let line = format!("const INTERIOR_FACE_MARGIN_M: f32 = {INTERIOR_FACE_MARGIN_M:?};");
+        assert!(source.contains(&line), "lab_forward.wgsl lacks `{line}`");
     }
 
     #[test]

@@ -1274,6 +1274,9 @@ fn enter_rendering(world: &mut World, job: &mut Job) {
         }
     }
     job.replay_from = crate::replay::start_armed_replay(world, std::time::Duration::from_nanos(pre));
+    if let Some(out) = job.audio.as_ref() {
+        out.release_ambience(world);
+    }
     let step = job.request.step_ns();
     if let Some(run) = job.takes.as_mut() {
         takes::set_origin(world, run, step);

@@ -52,6 +52,44 @@ impl kit::Editor for StEditor {
             .collect()
     }
 
+    fn connections(&self) -> Vec<(String, String)> {
+        self.doc
+            .states
+            .iter()
+            .flat_map(|state| {
+                state
+                    .children
+                    .iter()
+                    .cloned()
+                    .chain(state.transitions.iter().filter_map(|transition| {
+                        if let Target::State(name) = &transition.target {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    }))
+                    .map(move |target| (state.name.clone(), target))
+            })
+            .collect()
+    }
+
+    fn move_nodes(world: &mut World, positions: BTreeMap<String, kit::Point>) -> Result<(), String> {
+        let editor = world.resource::<Self>();
+        let mut layout = editor.ui.clipboard_layout.clone();
+        layout.extend(positions);
+        let after = editor.doc.clone();
+        super::commit_clipboard(world, &kit::arrange_label(), after, layout);
+        Ok(())
+    }
+
+    fn primary_selection(&self) -> Option<String> {
+        self.selected.clone()
+    }
+
+    fn restore_primary_selection(&mut self, primary: Option<String>) {
+        self.selected = primary;
+    }
+
     fn selected(&self) -> BTreeSet<String> {
         kit::choose(&self.ui.clipboard_selection, self.selected.as_ref())
     }

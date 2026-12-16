@@ -5,10 +5,12 @@
 //!
 //! The round trip `file -> dir -> file` is byte-identical after normalization (entities in guid
 //! order, canonical RON). Converting a host level does not convert the levels it references.
+//! The `<level>.<layer>.layer.ron` files beside the level are folded into the output; when the
+//! source form is removed (the default), they are removed with it, so the level keeps loading.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use regia_scene::level_dir::{self, LevelForm, level_paths};
 
@@ -95,6 +97,8 @@ fn split(args: &SplitArgs) -> Result<()> {
         bail!("level_not_found: {}", args.file.display());
     }
     let out = args.out.clone().unwrap_or_else(|| level_paths(&args.file).1);
+    // Listed before the conversion: these are the files it folds into `out`.
+    let layer_files = folded_layer_files(&args.file)?;
     let report = level_dir::split_level_file(&args.file, &out)?;
     eprintln!(
         "level split: {} -> {} ({} written, {} deleted, {} unchanged)",
@@ -104,7 +108,7 @@ fn split(args: &SplitArgs) -> Result<()> {
         report.deleted.len(),
         report.unchanged
     );
-    remove_source_if_sibling(&args.file, &out, args.keep, LevelForm::File)
+    remove_source_if_sibling(&args.file, &out, args.keep, LevelForm::File, &layer_files)
 }
 
 fn merge(args: &MergeArgs) -> Result<()> {
@@ -112,14 +116,34 @@ fn merge(args: &MergeArgs) -> Result<()> {
         bail!("level_not_found: {}", args.dir.display());
     }
     let out = args.out.clone().unwrap_or_else(|| level_paths(&args.dir).0);
+    let layer_files = folded_layer_files(&args.dir)?;
     level_dir::merge_level_dir(&args.dir, &out)?;
     eprintln!("level merge: {} -> {}", args.dir.display(), out.display());
-    remove_source_if_sibling(&args.dir, &out, args.keep, LevelForm::Dir)
+    remove_source_if_sibling(&args.dir, &out, args.keep, LevelForm::Dir, &layer_files)
+}
+
+/// The layer files (`<level>.<layer>.layer.ron`) beside the level at `source`, either form: the
+/// records a conversion of that level folds into its output.
+fn folded_layer_files(source: &Path) -> Result<Vec<PathBuf>> {
+    Ok(regia_scene::layer_file::list_layer_files(source)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
 }
 
 /// A level may exist in only one form (`ambiguous_level_form`): when the output is the sibling of
-/// the source, the source is removed unless `--keep`.
-fn remove_source_if_sibling(source: &Path, out: &Path, keep: bool, form: LevelForm) -> Result<()> {
+/// the source, the source is removed unless `--keep`. The layer files the conversion folded in
+/// belong to the level's stem, which the output then occupies, so they go with the source form;
+/// left beside it, the next read would fold their records in a second time (`duplicate_entity`).
+/// A kept source, or an output under another stem, leaves them beside the level they were read
+/// from, which stays whole.
+fn remove_source_if_sibling(
+    source: &Path,
+    out: &Path,
+    keep: bool,
+    form: LevelForm,
+    layer_files: &[PathBuf],
+) -> Result<()> {
     let (file, dir) = level_paths(source);
     let sibling = match form {
         LevelForm::File => dir,
@@ -132,9 +156,22 @@ fn remove_source_if_sibling(source: &Path, out: &Path, keep: bool, form: LevelFo
         LevelForm::File => std::fs::remove_file(source)?,
         LevelForm::Dir => std::fs::remove_dir_all(source)?,
     }
+    for layer_file in layer_files {
+        std::fs::remove_file(layer_file).with_context(|| {
+            format!(
+                "its records are in {} but the folded layer file could not be removed",
+                out.display()
+            )
+        })?;
+    }
     eprintln!(
-        "removed {} (a level exists in one form; --keep keeps it)",
-        source.display()
+        "removed {} (a level exists in one form; --keep keeps it){}",
+        source.display(),
+        if layer_files.is_empty() {
+            String::new()
+        } else {
+            format!(" and {} folded layer file(s)", layer_files.len())
+        }
     );
     Ok(())
 }
@@ -226,5 +263,182 @@ mod tests {
         }))
         .expect_err("missing");
         assert!(err.to_string().starts_with("level_not_found"), "{err}");
+    }
+
+    /// A level whose third record is a member of the `props` layer.
+    const LAYERED: &str = r#"SceneFile(
+    format_version: 10,
+    entities: [
+        (guid: "00000000-0000-0000-0000-0000000000b2", name: "B", components: {}),
+        (guid: "00000000-0000-0000-0000-0000000000a1", name: "A", parent: Some("00000000-0000-0000-0000-0000000000b2"), components: {}),
+        (guid: "00000000-0000-0000-0000-0000000000c3", name: "Barrel", components: { "regia_scene::layers::LayerMembership": (layers: ["props"]) }),
+    ],
+)
+"#;
+
+    /// The guids of every record of [`LAYERED`], sorted.
+    fn layered_guids() -> Vec<regia_core::id::Guid> {
+        let mut guids: Vec<regia_core::id::Guid> = SceneFile::from_ron_str(LAYERED)
+            .expect("parse")
+            .entities
+            .iter()
+            .map(|entity| entity.guid)
+            .collect();
+        guids.sort();
+        guids
+    }
+
+    /// The guids of the level at `path` as its loader reads it (either form, layer files folded
+    /// in), sorted; `Err` when the level cannot be read.
+    fn loaded_guids(path: &Path) -> Result<Vec<regia_core::id::Guid>> {
+        let mut guids: Vec<regia_core::id::Guid> = level_dir::read_level_as_stored(path)?
+            .entities
+            .iter()
+            .map(|entity| entity.guid)
+            .collect();
+        guids.sort();
+        Ok(guids)
+    }
+
+    fn separated() -> std::collections::BTreeSet<String> {
+        std::collections::BTreeSet::from(["props".to_string()])
+    }
+
+    /// Writes [`LAYERED`] the way the editor stores separated layers: the level's own records in
+    /// `yard.level.ron` and the `props` member in `yard.props.layer.ron`. Returns both paths.
+    fn write_layered_file(tmp: &Path) -> (PathBuf, PathBuf) {
+        let file = tmp.join("yard.level.ron");
+        regia_scene::layer_file::write_split_level(
+            &file,
+            LAYERED,
+            &separated(),
+            &regia_scene::layer_file::SplitTarget::All,
+            false,
+        )
+        .expect("write the split level");
+        let layer = regia_scene::layer_file::layer_file_path(&file, "props");
+        assert!(file.is_file() && layer.is_file(), "the level and its layer file");
+        (file, layer)
+    }
+
+    /// The directory form of the level's own two records under `base`, with the `props` member
+    /// left in a layer file beside the directory. Returns both paths.
+    fn write_layered_dir(base: &Path) -> (PathBuf, PathBuf) {
+        let dir = base.join("yard.level.d");
+        let scene = SceneFile::from_ron_str(LAYERED).expect("parse");
+        let (rest, files) = regia_scene::layer_file::split_layers(&scene, &separated());
+        assert_eq!(rest.entities.len(), 2);
+        level_dir::write_level_dir(&dir, &rest).expect("write the directory form");
+        let layer = regia_scene::layer_file::layer_file_path(&dir, "props");
+        std::fs::write(&layer, files["props"].to_ron_string().expect("ron")).expect("layer file");
+        (dir, layer)
+    }
+
+    /// A layer file beside the level is folded into the conversion and goes with the removed
+    /// source form, so the converted level is the one form that loads. Left beside a directory
+    /// (or file) that already holds its records, the next read folded it in a second time and
+    /// failed with `duplicate_entity`.
+    #[test]
+    fn split_and_merge_of_a_level_with_a_layer_file_leave_one_loadable_form() {
+        let tmp = regia_test_utils::unique_temp_dir("cli-level-layer");
+        let expected = layered_guids();
+        let (file, layer) = write_layered_file(&tmp);
+        let dir = tmp.join("yard.level.d");
+        run(&LevelCommand::Split(SplitArgs {
+            file: file.clone(),
+            out: None,
+            keep: false,
+        }))
+        .expect("split");
+        assert!(dir.join("level.ron").is_file(), "the directory form exists");
+        assert!(!file.exists(), "source removed: one form only");
+        assert!(!layer.exists(), "the folded layer file goes with the source form");
+        assert_eq!(loaded_guids(&dir).expect("the directory form loads"), expected);
+
+        run(&LevelCommand::Merge(MergeArgs {
+            dir: dir.clone(),
+            out: None,
+            keep: false,
+        }))
+        .expect("merge");
+        assert!(!dir.exists(), "source removed: one form only");
+        assert!(!layer.exists(), "the folded layer file is gone");
+        assert_eq!(loaded_guids(&file).expect("the file form loads"), expected);
+
+        // A directory with a layer file beside it: the same, starting from the directory form.
+        let (dir, layer) = write_layered_dir(&tmp.join("from-dir"));
+        assert_eq!(
+            loaded_guids(&dir).expect("the directory loads with its layer file"),
+            expected
+        );
+        let merged = tmp.join("from-dir/yard.level.ron");
+        run(&LevelCommand::Merge(MergeArgs {
+            dir: dir.clone(),
+            out: None,
+            keep: false,
+        }))
+        .expect("merge");
+        assert!(
+            !dir.exists() && !layer.exists(),
+            "one form, and no layer file beside it"
+        );
+        assert_eq!(loaded_guids(&merged).expect("the file form loads"), expected);
+        std::fs::remove_dir_all(tmp).expect("cleanup");
+    }
+
+    /// `--keep` and an output under another stem leave the source level together with its layer
+    /// files: the records were copied into the output, not taken from the source. The output
+    /// holds the whole level whatever stem it has.
+    #[test]
+    fn keep_and_other_stems_leave_the_layer_files_with_their_level() {
+        let tmp = regia_test_utils::unique_temp_dir("cli-level-layer-keep");
+        let expected = layered_guids();
+        let (file, layer) = write_layered_file(&tmp);
+        let dir = tmp.join("yard.level.d");
+        run(&LevelCommand::Split(SplitArgs {
+            file: file.clone(),
+            out: None,
+            keep: true,
+        }))
+        .expect("split, keep");
+        assert!(
+            file.is_file() && layer.is_file() && dir.is_dir(),
+            "--keep leaves the source and its layer file"
+        );
+        // Both forms exist now (`ambiguous_level_form`); drop the copy to go on.
+        std::fs::remove_dir_all(&dir).expect("remove the copy");
+        assert_eq!(
+            loaded_guids(&file).expect("the kept level loads with its layer file"),
+            expected
+        );
+
+        let copy = tmp.join("copy.level.d");
+        run(&LevelCommand::Split(SplitArgs {
+            file: file.clone(),
+            out: Some(copy.clone()),
+            keep: false,
+        }))
+        .expect("split under another stem");
+        assert!(
+            file.is_file() && layer.is_file(),
+            "the source and its layer file stay"
+        );
+        assert_eq!(loaded_guids(&copy).expect("the copy loads"), expected);
+        assert_eq!(loaded_guids(&file).expect("the source loads"), expected);
+
+        // A directory with a layer file beside it, merged under another stem: the layer's record
+        // is in the output, and the source keeps its layer file.
+        let (dir, layer) = write_layered_dir(&tmp.join("from-dir"));
+        let merged = tmp.join("merged.level.ron");
+        run(&LevelCommand::Merge(MergeArgs {
+            dir: dir.clone(),
+            out: Some(merged.clone()),
+            keep: false,
+        }))
+        .expect("merge under another stem");
+        assert!(dir.is_dir() && layer.is_file(), "the source stays whole");
+        assert_eq!(loaded_guids(&merged).expect("the merged copy loads"), expected);
+        assert_eq!(loaded_guids(&dir).expect("the source loads"), expected);
+        std::fs::remove_dir_all(tmp).expect("cleanup");
     }
 }

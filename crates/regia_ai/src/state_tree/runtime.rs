@@ -171,6 +171,7 @@ struct CState {
     weight: f32,
     utility: Option<UtilityDef>,
     enter_set: Vec<(String, BbValue)>,
+    enter_bind: Vec<(String, super::ContextBinding)>,
     fallback: Fallback,
     /// Debug: skipped by selection and entry.
     disabled: bool,
@@ -389,6 +390,19 @@ impl StateTree {
                 }
                 enter_set.push((key.clone(), literal.to_value()));
             }
+            let mut enter_bind = Vec::with_capacity(s.enter_bind.len());
+            for (key, binding) in &s.enter_bind {
+                let bad_binding = match binding {
+                    super::ContextBinding::Blackboard(src) => src.is_empty(),
+                    super::ContextBinding::OwnerField { component, field } => {
+                        component.is_empty() || field.is_empty()
+                    }
+                };
+                if key.is_empty() || bad_binding {
+                    return Err(StateTreeError::BadValue(s.name.clone()));
+                }
+                enter_bind.push((key.clone(), binding.clone()));
+            }
             let next_sibling = || {
                 parents[i]
                     .map(|p| &children[p])
@@ -448,6 +462,7 @@ impl StateTree {
                 weight: s.weight,
                 utility: s.utility.clone(),
                 enter_set,
+                enter_bind,
                 fallback: s.fallback,
                 disabled: false,
                 pause_on_enter: false,
@@ -1235,12 +1250,19 @@ impl StateTree {
             self.active.push(si);
             let name = self.states[si].name.clone();
             self.record(TraceKind::Entered(name));
-            // `enter_set` lands before the state's tasks first tick, in key order.
-            if !self.states[si].enter_set.is_empty()
+            // `enter_set` and `enter_bind` land before the state's tasks first tick, in key order.
+            if (!self.states[si].enter_set.is_empty() || !self.states[si].enter_bind.is_empty())
                 && let Some(mut bb) = ctx.blackboard_mut()
             {
                 for (key, value) in &self.states[si].enter_set {
                     bb.insert(key.clone(), value.clone());
+                }
+                for (key, binding) in &self.states[si].enter_bind {
+                    if let super::ContextBinding::Blackboard(src) = binding
+                        && let Some(val) = bb.get(src).cloned()
+                    {
+                        bb.insert(key.clone(), val);
+                    }
                 }
             }
             if self.states[si].pause_on_enter {

@@ -39,12 +39,16 @@ use regia_core::math::{IVec2, Vec2, Vec3};
 use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
 use regia_render::LabVertex;
+use regia_terrain::brush::erosion::{
+    DEFAULT_EROSION_ITERATIONS, DEFAULT_HYDRAULIC_RAIN, DEFAULT_HYDRAULIC_SEDIMENT, DEFAULT_THERMAL_TALUS,
+};
 use regia_terrain::brush::source::{
     BrushSource, BrushSourceKind, FlattenOptions, FlattenPlane, MaskChannel, PressureResponse, StampMask,
 };
 use regia_terrain::brush::{
-    BrushFalloff, BrushSender, BrushThread, BrushThreadEvent, BrushValue, GridSnapshot, StrokeBatch,
-    StrokeRecord, StrokeSample, StrokeSource, TileCoord, map_scale, world_to_sample,
+    BrushFalloff, BrushPixelMessage, BrushSender, BrushStroke, BrushThread, BrushThreadEvent, BrushValue,
+    GridSnapshot, RegionMask, RegionMaskUndo, StrokeBatch, StrokeRecord, StrokeSample, StrokeSource,
+    TerrainRegionMask, TileCoord, map_scale, world_to_sample,
 };
 use regia_terrain::{
     Brush, BrushMode, BrushShape, BrushTarget, DEFAULT_TILE_SIZE, EDIT_CELL_SIZE, HoleEllipse, HoleShape,
@@ -120,6 +124,22 @@ pub struct TerrainTool {
     shaping: Option<StrokeShaping>,
     /// `pen_pressure` came from a device's touch force (a press without one then clears it).
     pen_from_device: bool,
+    /// Region mask paint mode: drags paint the terrain region mask (Shift subtracts).
+    pub paint_mask: bool,
+    /// Whether the painted region mask overlay is shown in the viewport (view state, off undo).
+    pub mask_visible: bool,
+    /// Saved thermal erosion talus threshold (metres per cell).
+    pub thermal_talus: f32,
+    /// Saved thermal erosion iteration count.
+    pub thermal_iterations: u32,
+    /// Saved hydraulic erosion iteration count.
+    pub hydraulic_iterations: u32,
+    /// Saved hydraulic erosion rain intensity multiplier.
+    pub hydraulic_rain: f32,
+    /// Saved hydraulic erosion sediment capacity multiplier.
+    pub hydraulic_sediment: f32,
+    /// An active viewport region-mask paint drag.
+    mask_drag: Option<MaskDrag>,
 }
 
 impl Default for TerrainTool {
@@ -161,6 +181,14 @@ impl Default for TerrainTool {
             flatten: FlattenOptions::default(),
             shaping: None,
             pen_from_device: false,
+            paint_mask: false,
+            mask_visible: true,
+            thermal_talus: DEFAULT_THERMAL_TALUS,
+            thermal_iterations: DEFAULT_EROSION_ITERATIONS,
+            hydraulic_iterations: DEFAULT_EROSION_ITERATIONS,
+            hydraulic_rain: DEFAULT_HYDRAULIC_RAIN,
+            hydraulic_sediment: DEFAULT_HYDRAULIC_SEDIMENT,
+            mask_drag: None,
         }
     }
 }
@@ -191,6 +219,17 @@ struct DensityDrag {
     stroke: regia_terrain::GrassDensityStroke,
     last: Vec2,
     pieces: Vec<regia_terrain::GrassDensityUndo>,
+}
+
+/// A Region mask paint/subtract drag: flushed live onto `TerrainRegionMask`, committed as one
+/// undo entry on release.
+struct MaskDrag {
+    entity: Entity,
+    brush: Brush,
+    stroke: BrushStroke<u8>,
+    last: Vec2,
+    subtract: bool,
+    shaping: Option<StrokeShaping>,
 }
 
 /// What a press-drag-release does when the button is released.
@@ -529,6 +568,7 @@ impl TerrainTool {
             || self.drag.is_some()
             || self.scatter_drag.is_some()
             || self.density_drag.is_some()
+            || self.mask_drag.is_some()
     }
 
     /// One-line status for the viewport ("Raise · r 8.0 m · 1.00").
@@ -537,6 +577,12 @@ impl TerrainTool {
             BrushShape::Circle { radius } => format!("r {radius:.1} m"),
             BrushShape::Rectangle { width, length } => format!("{width:.1} × {length:.1} m"),
         };
+        if self.paint_mask {
+            return format!(
+                "Terrain mask · {size} · {:.2}   [ ] size  - = strength  Shift subtract",
+                self.brush.alpha
+            );
+        }
         if self.paint_density {
             return format!(
                 "Terrain grass density · {size} · target {:.2}   [ ] size  - = target  Shift restore",
@@ -577,6 +623,10 @@ impl TerrainTool {
     /// Scales the strength: metres for Raise/Lower/Noise, the density for Scatter, opacity (0..1)
     /// otherwise.
     pub fn scale_strength(&mut self, factor: f32) {
+        if self.paint_mask {
+            self.brush.alpha = (self.brush.alpha * factor).clamp(0.01, 1.0);
+            return;
+        }
         if self.paint_density {
             // `=` raises the target, `-` lowers it, in steps of 0.1 (factor > 1 is up).
             let step = if factor > 1.0 { 0.1 } else { -0.1 };
@@ -602,6 +652,7 @@ impl TerrainTool {
             self.cut_holes = n == 8;
             self.paint_scatter = n == 9;
             self.paint_density = n == 0;
+            self.paint_mask = false;
             return;
         }
         let amount = match self.brush.mode {
@@ -646,8 +697,45 @@ impl TerrainTool {
         self.cut_holes = false;
         self.paint_scatter = false;
         self.paint_density = false;
+        self.paint_mask = false;
         self.brush.mode = mode;
         self.brush.target = target;
+    }
+
+    /// Enters region mask paint mode (Shift subtracts).
+    pub fn select_mask_mode(&mut self) {
+        self.cut_holes = false;
+        self.paint_scatter = false;
+        self.paint_density = false;
+        self.paint_mask = true;
+    }
+
+    /// Selects the thermal (slope talus) erosion sculpt brush mode.
+    pub fn select_thermal_erosion(&mut self) {
+        self.cut_holes = false;
+        self.paint_scatter = false;
+        self.paint_density = false;
+        self.paint_mask = false;
+        self.brush.mode = BrushMode::ThermalErosion {
+            talus: self.thermal_talus,
+            iterations: self.thermal_iterations,
+        };
+        self.brush.target = BrushTarget::Height;
+    }
+
+    /// Selects the hydraulic (rain/sediment) erosion sculpt brush mode.
+    pub fn select_hydraulic_erosion(&mut self) {
+        self.cut_holes = false;
+        self.paint_scatter = false;
+        self.paint_density = false;
+        self.paint_mask = false;
+        self.brush.mode = BrushMode::HydraulicErosion {
+            iterations: self.hydraulic_iterations,
+            rain: self.hydraulic_rain,
+            sediment: self.hydraulic_sediment,
+            seed: 0,
+        };
+        self.brush.target = BrushTarget::Height;
     }
 
     /// Moves the painted layer (the Scatter mode: class) by `delta`.
@@ -972,11 +1060,18 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
         e.insert(TerrainEdits::default());
     }
     world.resource_scope::<TerrainTool, bool>(|world, mut tool| {
-        if tool.stroke.is_some() || tool.scatter_drag.is_some() || tool.density_drag.is_some() {
+        if tool.stroke.is_some()
+            || tool.scatter_drag.is_some()
+            || tool.density_drag.is_some()
+            || tool.mask_drag.is_some()
+        {
             return false;
         }
         if world.get::<Terrain>(entity).is_none() {
             return false;
+        }
+        if tool.paint_mask {
+            return begin_mask(world, &mut tool, entity, at, invert);
         }
         if tool.paint_density {
             return begin_density(world, &mut tool, entity, at, invert);
@@ -1018,9 +1113,13 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
             });
             return true;
         }
-        // Each noise stroke draws a new field, so repeated strokes do not stack one pattern.
-        if let BrushMode::Noise { seed, .. } = &mut tool.brush.mode {
-            *seed = seed.wrapping_add(1);
+        // Each noise or hydraulic erosion stroke draws a new seed so repeated strokes do not
+        // stack the exact same field or droplet pattern.
+        match &mut tool.brush.mode {
+            BrushMode::Noise { seed, .. } | BrushMode::HydraulicErosion { seed, .. } => {
+                *seed = seed.wrapping_add(1);
+            }
+            _ => {}
         }
         let Some(terrain) = world.get::<Terrain>(entity) else {
             return false;
@@ -1030,6 +1129,10 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
             brush.mode = brush.mode.inverted();
         }
         let map = &terrain.map;
+        let region_mask = world
+            .get::<TerrainRegionMask>(entity)
+            .filter(|m| m.0.is_active() && m.0.width() == map.width() && m.0.height() == map.height())
+            .map(|m| Arc::new(m.0.clone()));
         let scale = map_scale(map);
         let s = world_to_sample(map, at.x, at.y);
         let value = map.sample_bilinear(at.x, at.y);
@@ -1064,10 +1167,12 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
                     return false;
                 };
                 let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-                if !t
-                    .sender()
-                    .start_stroke(worker_brush, Arc::clone(&snapshot), EDIT_CELL_SIZE)
-                {
+                if !t.sender().start_stroke_masked(
+                    worker_brush,
+                    Arc::clone(&snapshot),
+                    EDIT_CELL_SIZE,
+                    region_mask,
+                ) {
                     return false;
                 }
                 if shaped {
@@ -1095,10 +1200,12 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
                     return false;
                 };
                 let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-                if !t
-                    .sender()
-                    .start_stroke(worker_brush, Arc::clone(&snapshot), EDIT_CELL_SIZE)
-                {
+                if !t.sender().start_stroke_masked(
+                    worker_brush,
+                    Arc::clone(&snapshot),
+                    EDIT_CELL_SIZE,
+                    region_mask,
+                ) {
                     return false;
                 }
                 if shaped {
@@ -1126,6 +1233,105 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
         });
         true
     })
+}
+
+/// Starts a Region mask paint/subtract drag (`invert == true` subtracts).
+fn begin_mask(world: &mut World, tool: &mut TerrainTool, entity: Entity, at: Vec2, invert: bool) -> bool {
+    if crate::terrain_mask::ensure_mask(world, entity).is_none() {
+        return false;
+    }
+    let Some((scale, s)) = world
+        .get::<Terrain>(entity)
+        .map(|t| (map_scale(&t.map), world_to_sample(&t.map, at.x, at.y)))
+    else {
+        return false;
+    };
+    let mut brush = tool.brush;
+    brush.mode = BrushMode::Assign {
+        value: if invert { 0.0 } else { 1.0 },
+    };
+    let shaped = tool.source.is_masked() || tool.pressure.is_active();
+    let shaping = shaped.then(|| StrokeShaping {
+        falloff: brush.falloff,
+        source: tool.source.clone(),
+        pressure: tool.pressure,
+        flatten: None,
+    });
+    if shaped {
+        brush.falloff = BrushFalloff::Linear;
+    }
+    let mut drag = MaskDrag {
+        entity,
+        brush,
+        stroke: BrushStroke::<u8>::new(brush, EDIT_CELL_SIZE),
+        last: s,
+        subtract: invert,
+        shaping,
+    };
+    let pen = tool.pen_pressure;
+    paint_mask_piece(world, &mut drag, None, s, scale, pen);
+    tool.mask_drag = Some(drag);
+    true
+}
+
+/// Applies one stamp or smear of a [`MaskDrag`] and flushes live into [`TerrainRegionMask`].
+fn paint_mask_piece(
+    world: &mut World,
+    drag: &mut MaskDrag,
+    prev: Option<Vec2>,
+    at: Vec2,
+    scale: Vec2,
+    pressure: Option<f32>,
+) {
+    let Some(mut mask) = world.get_mut::<TerrainRegionMask>(drag.entity) else {
+        return;
+    };
+    if let Some(shaping) = &drag.shaping {
+        let mut brush = drag.brush;
+        brush.shape.scale(shaping.pressure.size_factor(pressure));
+        let strength = shaping.pressure.strength_factor(pressure);
+        let half = half_extent(&brush.shape);
+        let mut stamp_at = |center: Vec2, from: Option<Vec2>| {
+            let placement = shaping.source.placement(center, half, scale);
+            let mut draw = |p: IVec2, a: f32| {
+                let mut weight = shaping.falloff.evaluate(a) * strength;
+                if let Some(placement) = &placement {
+                    weight *= placement.weight(p);
+                }
+                if weight > 0.0 {
+                    drag.stroke.draw_pixel(
+                        &mask.0,
+                        BrushPixelMessage {
+                            position: p,
+                            alpha: weight,
+                            value: 0.0,
+                        },
+                    );
+                }
+            };
+            match from {
+                None => brush.stamp(center, scale, &mut draw),
+                Some(start) => brush.smear(start, center, scale, &mut draw),
+            }
+        };
+        match prev {
+            Some(start) if shaping.source.is_masked() && shaping.source.kind == BrushSourceKind::Image => {
+                let step = (half * 0.5 / scale.y.max(f32::EPSILON)).max(1.0);
+                let length = start.distance(at);
+                let count = ((length / step).ceil() as u32).clamp(1, length.ceil().max(1.0) as u32);
+                for k in 1..=count {
+                    stamp_at(start.lerp(at, k as f32 / count as f32), None);
+                }
+            }
+            other => stamp_at(at, other),
+        }
+    } else {
+        match prev {
+            None => drag.stroke.stamp(&mask.0, at, scale, 0.0),
+            Some(start) => drag.stroke.smear(&mask.0, start, at, scale, 0.0),
+        }
+    }
+    drag.stroke.flush(&mut mask.0);
 }
 
 /// Starts a Scatter drag: the class's brush at the tool's size and density, an eraser with Shift.
@@ -1217,6 +1423,24 @@ fn paint_scatter_piece(world: &mut World, drag: &mut ScatterDrag, path: &[Vec2])
 
 /// Drags the active stroke to world XZ `at`.
 pub fn continue_stroke(world: &mut World, at: Vec2) {
+    let mask_drag = world
+        .get_resource_mut::<TerrainTool>()
+        .and_then(|mut t| t.mask_drag.take());
+    if let Some(mut drag) = mask_drag {
+        let info = world
+            .get::<Terrain>(drag.entity)
+            .map(|t| (map_scale(&t.map), world_to_sample(&t.map, at.x, at.y)));
+        let pen = world.get_resource::<TerrainTool>().and_then(|t| t.pen_pressure);
+        if let Some((scale, s)) = info
+            && s.distance_squared(drag.last) >= 0.01
+        {
+            let last = drag.last;
+            paint_mask_piece(world, &mut drag, Some(last), s, scale, pen);
+            drag.last = s;
+        }
+        world.resource_mut::<TerrainTool>().mask_drag = Some(drag);
+        return;
+    }
     let density = world
         .get_resource_mut::<TerrainTool>()
         .and_then(|mut t| t.density_drag.take());
@@ -1315,6 +1539,29 @@ pub fn continue_stroke(world: &mut World, at: Vec2) {
 /// Ends the active stroke (its undo entry arrives with a later [`pump`]; a Ramp or a Hole is
 /// applied here, as one undo entry).
 pub fn end_stroke(world: &mut World) {
+    let mask_drag = world
+        .get_resource_mut::<TerrainTool>()
+        .and_then(|mut t| t.mask_drag.take());
+    if let Some(drag) = mask_drag {
+        if let Some(mut mask) = world.get_mut::<TerrainRegionMask>(drag.entity) {
+            let record = drag.stroke.finish_into(&mut mask.0);
+            if !record.is_empty() {
+                let label = if drag.subtract {
+                    "Terrain mask subtract"
+                } else {
+                    "Terrain mask paint"
+                };
+                world
+                    .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+                    .push(Box::new(crate::terrain_mask::TerrainMaskCommand::new(
+                        drag.entity,
+                        RegionMaskUndo::Samples(record.samples),
+                        label,
+                    )));
+            }
+        }
+        return;
+    }
     let density = world
         .get_resource_mut::<TerrainTool>()
         .and_then(|mut t| t.density_drag.take());
@@ -1394,20 +1641,27 @@ fn apply_ramp(world: &mut World, ramp: Drag, mut brush: Brush) {
     {
         e.insert(TerrainEdits::default());
     }
+    let region_mask = world
+        .get::<TerrainRegionMask>(ramp.entity)
+        .filter(|m| m.0.is_active())
+        .map(|m| Arc::new(m.0.clone()));
     let mut query = world.query::<(&mut Terrain, Option<&mut TerrainPaint>, &mut TerrainEdits)>();
     let Ok((mut terrain, paint, mut edits)) = query.get_mut(world, ramp.entity) else {
         return;
     };
+    let region_mask =
+        region_mask.filter(|m| m.width() == terrain.map.width() && m.height() == terrain.map.height());
     brush.mode = regia_terrain::ramp_mode(&terrain.map, ramp.from, ramp.to, None, None);
     if ramp.invert {
         brush.mode = brush.mode.inverted();
     }
-    let undo = match regia_terrain::apply_stroke(
+    let undo = match regia_terrain::apply_stroke_masked(
         &mut terrain,
         paint.map(Mut::into_inner),
         &mut edits,
         &brush,
         &[ramp.from, ramp.to],
+        region_mask,
     ) {
         Ok(undo) => undo,
         Err(err) => {
@@ -2391,7 +2645,9 @@ pub fn frame_effects(world: &mut World) {
 /// Outline colour by mode (linear).
 /// The outline color of the tool's current mode.
 fn tool_color(tool: &TerrainTool) -> regia_core::math::Color {
-    if tool.cut_holes {
+    if tool.paint_mask {
+        regia_core::math::Color::rgb(0.95, 0.35, 0.65)
+    } else if tool.cut_holes {
         regia_core::math::Color::rgb(1.0, 0.25, 0.1)
     } else if tool.paint_density {
         regia_core::math::Color::rgb(0.35, 0.8, 0.95)
@@ -2413,6 +2669,8 @@ fn outline_color(brush: &Brush) -> regia_core::math::Color {
         (_, BrushMode::Assign { .. }) => Color::rgb(1.0, 0.4, 0.4),
         (_, BrushMode::Noise { .. }) => Color::rgb(0.95, 0.55, 0.85),
         (_, BrushMode::Ramp { .. }) => Color::rgb(0.4, 0.95, 0.95),
+        (_, BrushMode::ThermalErosion { .. }) => Color::rgb(0.95, 0.55, 0.25),
+        (_, BrushMode::HydraulicErosion { .. }) => Color::rgb(0.25, 0.75, 0.95),
     }
 }
 
@@ -2590,21 +2848,39 @@ pub fn paint_overlay(ui: &egui::Ui, world: &World, camera: &crate::viewport::Edi
         egui::FontId::proportional(12.0),
         egui::Color32::from_rgb(240, 220, 160),
     );
-    let Some(center) = tool.hover else { return };
     let selected = world
         .get_resource::<crate::selection::Selection>()
         .and_then(crate::selection::Selection::primary);
-    let terrain = selected
-        .and_then(|e| world.get::<Terrain>(e))
-        .or_else(|| world.iter_entities().find_map(|e| e.get::<Terrain>()));
-    let Some(terrain) = terrain else { return };
-    let ring = regia_terrain::brush_outline(&terrain.map, center, &tool.brush.shape, 64);
+    let target_entity = selected
+        .filter(|e| world.get::<Terrain>(*e).is_some())
+        .or_else(|| {
+            world
+                .iter_entities()
+                .find(|e| e.get::<Terrain>().is_some())
+                .map(|e| e.id())
+        });
+    let Some(terrain_entity) = target_entity else {
+        return;
+    };
+    let Some(terrain) = world.get::<Terrain>(terrain_entity) else {
+        return;
+    };
     let size = Vec2::new(rect.width(), rect.height());
-    let c = tool_color(tool).to_srgb_u8();
-    let colour = egui::Color32::from_rgb(c[0], c[1], c[2]);
     let to_screen = |p: Vec3| {
         crate::viewport::project_to_screen(camera, p, size).map(|s| rect.left_top() + egui::vec2(s.x, s.y))
     };
+    if tool.mask_visible
+        && let Some(mask) = world.get::<TerrainRegionMask>(terrain_entity)
+        && mask.0.is_active()
+        && mask.0.width() == terrain.map.width()
+        && mask.0.height() == terrain.map.height()
+    {
+        paint_mask_overlay(ui, &painter, world, &terrain.map, &mask.0, &to_screen);
+    }
+    let Some(center) = tool.hover else { return };
+    let ring = regia_terrain::brush_outline(&terrain.map, center, &tool.brush.shape, 64);
+    let c = tool_color(tool).to_srgb_u8();
+    let colour = egui::Color32::from_rgb(c[0], c[1], c[2]);
     for pair in ring.windows(2) {
         if let (Some(a), Some(b)) = (to_screen(pair[0]), to_screen(pair[1])) {
             painter.line_segment([a, b], egui::Stroke::new(2.0, colour));
@@ -2663,6 +2939,42 @@ pub fn paint_overlay(ui: &egui::Ui, world: &World, camera: &crate::viewport::Edi
     }
 }
 
+/// Draws a bounded-cost overlay of the active [`RegionMask`] over the terrain surface using theme
+/// tokens. Caps sampled points to at most 48×48 so per-frame cost stays bounded on large maps.
+fn paint_mask_overlay(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    world: &World,
+    map: &regia_terrain::TerrainMap,
+    mask: &RegionMask,
+    to_screen: &impl Fn(Vec3) -> Option<egui::Pos2>,
+) {
+    let _span = tracing::trace_span!(target: "regia_editor", "terrain.mask_overlay").entered();
+    let Some(bounds) = mask.bounds() else {
+        return;
+    };
+    let span_c = bounds.col_end.saturating_sub(bounds.col_start);
+    let span_r = bounds.row_end.saturating_sub(bounds.row_start);
+    let step = span_c.max(span_r).div_ceil(48).max(1);
+    let base = crate::theme::tokens(world).overlay.selection_outline;
+    let radius = (2.5 * ui.ctx().pixels_per_point().max(1.0)).clamp(2.0, 6.0);
+    for r in (bounds.row_start..bounds.row_end).step_by(step as usize) {
+        for c in (bounds.col_start..bounds.col_end).step_by(step as usize) {
+            let v = mask.get(c, r);
+            if v == 0 {
+                continue;
+            }
+            let [x, z] = map.sample_to_world(c, r);
+            let y = map.height_at_sample(i64::from(c), i64::from(r));
+            if let Some(pos) = to_screen(Vec3::new(x, y, z)) {
+                let alpha = ((u16::from(v) * 180) / 255).max(36) as u8;
+                let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+                painter.circle_filled(pos, radius, color);
+            }
+        }
+    }
+}
+
 /// The Flatten target plane a stroke at world XZ `at` uses (the active stroke's own plane while
 /// one is running), in `map`'s sample coordinates. `None` unless the brush flattens heights.
 #[must_use]
@@ -2683,6 +2995,7 @@ pub fn flatten_preview_plane(
     if tool.cut_holes
         || tool.paint_scatter
         || tool.paint_density
+        || tool.paint_mask
         || tool.brush.mode != BrushMode::Flatten
         || tool.brush.target != BrushTarget::Height
     {
@@ -4259,26 +4572,32 @@ mod tests {
         assert!(v.iter().all(|x| x.color[3] == 1.0 && x.color[0] > 0.0));
     }
 
-    /// Blocks deterministically on the weight worker's next `Batch` event (before `end_stroke`)
-    /// and lands it through the exact batch path `pump` runs during a live drag.
-    fn drain_one_mid_stroke_weight_batch(world: &mut World) {
+    /// Lands worker batches through the sample inspected by the test, before `end_stroke`.
+    /// A worker can flush a partial dab before the producer sends the inspected sample.
+    fn drain_mid_stroke_weight_batches_through(world: &mut World, sample: IVec2) {
         world.resource_scope::<TerrainTool, ()>(|world, mut tool| {
             let stroke = tool.stroke.expect("active stroke");
             let BrushTarget::LayerWeight { layer } = stroke.brush.target else {
                 panic!("expected weight stroke");
             };
-            let event = tool
-                .weights
-                .as_ref()
-                .expect("weight worker")
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .wait()
-                .expect("mid-stroke weight batch");
-            let BrushThreadEvent::Batch(batch) = event else {
-                panic!("expected mid-stroke Batch before end_stroke");
-            };
-            land_weight_batch(world, stroke.entity, layer, tool.partial.as_mut(), batch);
+            loop {
+                let event = tool
+                    .weights
+                    .as_ref()
+                    .expect("weight worker")
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .wait()
+                    .expect("mid-stroke weight batch");
+                let BrushThreadEvent::Batch(batch) = event else {
+                    panic!("expected mid-stroke Batch before end_stroke");
+                };
+                let reached_sample = batch.values.iter().any(|(position, _)| *position == sample);
+                land_weight_batch(world, stroke.entity, layer, tool.partial.as_mut(), batch);
+                if reached_sample {
+                    break;
+                }
+            }
         });
     }
 
@@ -4363,7 +4682,7 @@ mod tests {
                 begin_stroke(&mut world, e, Vec2::ZERO, false),
                 "{label}: stroke starts"
             );
-            drain_one_mid_stroke_weight_batch(&mut world);
+            drain_mid_stroke_weight_batches_through(&mut world, IVec2::new(64, 64));
 
             let mid_bytes = {
                 let paint = world.get::<TerrainPaint>(e).expect("paint mid-stroke");
@@ -4493,14 +4812,14 @@ mod tests {
 
         // Multi-dab drag: dab 1 at (0, 0), drag to (4, 0), verify both centers match fold on release.
         assert!(begin_stroke(&mut world, e, Vec2::ZERO, false));
-        drain_one_mid_stroke_weight_batch(&mut world);
+        drain_mid_stroke_weight_batches_through(&mut world, IVec2::new(64, 64));
         let mid_a = {
             let paint = world.get::<TerrainPaint>(e).expect("paint");
             (paint.0.get(0, 64, 64), paint.0.get(1, 64, 64))
         };
         assert_eq!(mid_a, (128, 128));
         continue_stroke(&mut world, Vec2::new(4.0, 0.0));
-        drain_one_mid_stroke_weight_batch(&mut world);
+        drain_mid_stroke_weight_batches_through(&mut world, IVec2::new(68, 64));
         let mid_b = {
             let paint = world.get::<TerrainPaint>(e).expect("paint");
             (paint.0.get(0, 68, 64), paint.0.get(1, 68, 64))
@@ -4515,7 +4834,7 @@ mod tests {
         // Locking the active layer mid-stroke rolls back every channel cleanly on mouse-up.
         let before_refused = world.get::<TerrainPaint>(e).expect("paint").0.clone();
         assert!(begin_stroke(&mut world, e, Vec2::new(20.0, 0.0), false));
-        drain_one_mid_stroke_weight_batch(&mut world);
+        drain_mid_stroke_weight_batches_through(&mut world, IVec2::new(84, 64));
         assert_eq!(
             (
                 world.get::<TerrainPaint>(e).expect("paint").0.get(0, 84, 64),
@@ -4644,7 +4963,7 @@ mod tests {
         }
         let pre = paint_bytes_at(&world, e, 64, 64);
         assert!(begin_stroke(&mut world, e, Vec2::new(3.0, 0.0), false));
-        drain_one_mid_stroke_weight_batch(&mut world);
+        drain_mid_stroke_weight_batches_through(&mut world, IVec2::new(64, 64));
         assert_ne!(
             paint_bytes_at(&world, e, 64, 64),
             pre,
@@ -4654,7 +4973,7 @@ mod tests {
             foreign(&mut world);
         }
         continue_stroke(&mut world, Vec2::ZERO);
-        drain_one_mid_stroke_weight_batch(&mut world);
+        drain_mid_stroke_weight_batches_through(&mut world, IVec2::new(64, 64));
         if when == ForeignWrite::BeforeRelease {
             foreign(&mut world);
         }

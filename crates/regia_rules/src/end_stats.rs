@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/end_stats.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. Named issues: match length is formatted at the ledger's tick_hz (default 60), not a
-// constant 60; the first-kill field is first_kill and the kind is FirstKill; a primary structure
-// loss is STRUCTURE LOST and a producer loss is PRODUCER LOST plus the stem, with no unit name in
-// the API; gathered and spent replace the scrap columns; is_ai replaces the AI-seat flag; teams
-// outside 1..=max_teams (default 4) never open the ledger; the sim's begin_end_stats is not copied.
 
 //! End-of-match stats the match-end screen shows.
 //!

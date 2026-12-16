@@ -115,6 +115,12 @@ pub struct FunctionMeta {
     pub inputs: Vec<FunctionInput>,
     /// Outputs: output name → node name (`""` while unwired).
     pub outputs: BTreeMap<String, String>,
+    /// Library category preserved from `.matfunc.ron` v6.
+    pub category: String,
+    /// Library description preserved from `.matfunc.ron` v6.
+    pub description: String,
+    /// Library exposure flag preserved from `.matfunc.ron` v6.
+    pub expose_to_library: bool,
 }
 
 impl FunctionMeta {
@@ -124,6 +130,9 @@ impl FunctionMeta {
         MaterialFunction {
             format_version: MATFUNC_FORMAT_VERSION,
             name: self.name.clone(),
+            category: self.category.clone(),
+            description: self.description.clone(),
+            expose_to_library: self.expose_to_library,
             inputs: self.inputs.clone(),
             nodes: nodes.clone(),
             outputs: self.outputs.clone(),
@@ -190,6 +199,9 @@ impl MatGraphDoc {
     pub fn function(function: MaterialFunction, layout: BTreeMap<String, [f32; 2]>) -> Self {
         let MaterialFunction {
             name,
+            category,
+            description,
+            expose_to_library,
             inputs,
             nodes,
             outputs,
@@ -204,6 +216,9 @@ impl MatGraphDoc {
                 name,
                 inputs,
                 outputs,
+                category,
+                description,
+                expose_to_library,
             }),
             notes: LayoutNotes::default(),
         }
@@ -307,6 +322,7 @@ impl MatGraphDoc {
                     || a.textures != b.textures
                     || a.switches != b.switches
                     || a.functions != b.functions
+                    || a.layers != b.layers
                 {
                     return Err("a material function has no declarations: parameters, textures, switches and other functions belong to the graph that calls it".into());
                 }
@@ -583,20 +599,88 @@ impl MatGraphDoc {
         text: Option<&str>,
         rect: ([f32; 2], [f32; 2]),
     ) -> Result<Vec<String>, String> {
+        let parent = self.notes.comments.get(index).ok_or_else(|| {
+            tr!(
+                "ed-matgraph-editor-frame-missing",
+                "No comment frame { $index }.",
+                index = index
+            )
+        })?;
+        let before = parent.min;
+        let min = [rect.0[0].min(rect.1[0]), rect.0[1].min(rect.1[1])];
+        let delta = [min[0] - before[0], min[1] - before[1]];
         let inside = self.nodes_in_comment(index);
-        let before = self.notes.comments.get(index).map(|c| c.min);
-        self.set_comment(index, text, Some(rect))?;
-        let (Some(before), Some(after)) = (before, self.notes.comments.get(index).map(|c| c.min)) else {
-            return Ok(Vec::new());
-        };
-        let delta = [after[0] - before[0], after[1] - before[1]];
+        let nested: Vec<_> = self
+            .nested_comments(index)
+            .into_iter()
+            .map(|child| {
+                let frame = &self.notes.comments[child];
+                (
+                    child,
+                    [frame.min[0] + delta[0], frame.min[1] + delta[1]],
+                    [frame.max[0] + delta[0], frame.max[1] + delta[1]],
+                )
+            })
+            .collect();
         let positions = self.positions();
-        for name in &inside {
-            if let Some(p) = positions.get(name) {
-                self.move_node(name, [p[0] + delta[0], p[1] + delta[1]])?;
-            }
+        let moved: Vec<_> = inside
+            .iter()
+            .map(|name| {
+                let at = positions[name];
+                (name.clone(), [at[0] + delta[0], at[1] + delta[1]])
+            })
+            .collect();
+        if nested.iter().any(|(_, lo, hi)| !finite2(*lo) || !finite2(*hi))
+            || moved.iter().any(|(_, at)| !finite2(*at))
+        {
+            return Err(tr!(
+                "ed-matgraph-editor-frame-move-nonfinite",
+                "Frame movement must remain finite."
+            ));
         }
+        self.set_comment(index, text, Some(rect))?;
+        for (child, min, max) in nested {
+            self.set_comment(child, None, Some((min, max)))?;
+        }
+        for (name, at) in moved {
+            self.move_node(&name, at)?;
+        }
+
         Ok(inside)
+    }
+
+    /// The strictly contained frames, in drawing order, determined before a move.
+    #[must_use]
+    pub fn nested_comments(&self, index: usize) -> Vec<usize> {
+        let Some(parent) = self.notes.comments.get(index) else {
+            return Vec::new();
+        };
+        self.notes
+            .comments
+            .iter()
+            .enumerate()
+            .filter_map(|(child, frame)| {
+                crate::graph_kit::frames::contains_frame((parent.min, parent.max), (frame.min, frame.max))
+                    .then_some(child)
+            })
+            .collect()
+    }
+
+    /// Sets an existing frame's sRGB tint, saved in the layout sidecar.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index does not name a frame.
+    pub fn set_comment_color(&mut self, index: usize, color: [u8; 3]) -> Result<(), String> {
+        let frame = self.notes.comments.get_mut(index).ok_or_else(|| {
+            tr!(
+                "ed-matgraph-editor-frame-missing",
+                "No comment frame { $index }.",
+                index = index
+            )
+        })?;
+        frame.color = color;
+        Ok(())
     }
 
     /// Removes comment `index`.
@@ -654,7 +738,9 @@ impl MatGraphDoc {
     ///
     /// # Errors
     ///
-    /// Either node is missing, `from == to`, or `to` has no such slot.
+    /// Either node is missing, `from == to`, `to` has no such slot, or the wire would make a
+    /// named reroute read one of its own usages (a loop no wire on the canvas shows; plain
+    /// loops stay compile errors).
     pub fn connect(&mut self, from: &str, to: &str, slot: &str) -> Result<(), String> {
         if !self.graph.nodes.contains_key(from) {
             return Err(format!("no node `{from}`"));
@@ -662,7 +748,15 @@ impl MatGraphDoc {
         if from == to {
             return Err(format!("`{from}` cannot read itself"));
         }
-        self.node_mut(to)?.set_input(slot, Some(from.to_string()))
+        let before = self.node_mut(to)?.clone();
+        self.node_mut(to)?.set_input(slot, Some(from.to_string()))?;
+        if let Some(name) = super::named_reroutes::reroute_cycle(self) {
+            *self.node_mut(to)? = before;
+            return Err(format!(
+                "wiring `{from}` into `{to}`.{slot} would make the named reroute `{name}` read its own value"
+            ));
+        }
+        Ok(())
     }
 
     /// Unwires input `slot` of node `to`.
@@ -751,14 +845,18 @@ impl MatGraphDoc {
     }
 
     /// Sets (`Some`) or clears (`None`) an instance's override of parameter `name`, checked
-    /// against the parent (`MaterialInstance::validate`). A value equal in type to the
-    /// declaration is stored as `MaterialInstance::set` stores it.
+    /// Sets or clears an instance's parameter override, validated against `parent` (the parent
+    /// graph, or its composed layer stack when `layers` is non-empty).
     ///
     /// # Errors
     ///
-    /// Not an instance, or the override does not fit the parent.
-    pub fn set_param_override(&mut self, name: &str, value: Option<ParamValue>) -> Result<(), String> {
-        let graph = &self.graph;
+    /// Not an instance, or the override does not fit `parent`.
+    pub fn set_param_override_against(
+        &mut self,
+        parent: &MaterialGraph,
+        name: &str,
+        value: Option<ParamValue>,
+    ) -> Result<(), String> {
         let DocMode::Instance(instance) = &mut self.mode else {
             return Err("only a material instance has overrides".into());
         };
@@ -766,7 +864,7 @@ impl MatGraphDoc {
         match value {
             Some(value) => {
                 // An override stays inside the parent's range (ADR-8105 (b)).
-                let value = graph
+                let value = parent
                     .params
                     .iter()
                     .find(|p| p.name == name)
@@ -777,18 +875,32 @@ impl MatGraphDoc {
                 next.params.remove(name);
             }
         }
-        next.validate(graph).map_err(|e| e.to_string())?;
+        next.validate(parent).map_err(|e| e.to_string())?;
         *instance = next;
         Ok(())
     }
 
-    /// Sets or clears an instance's texture override (a project-relative image path).
+    /// Sets or clears an instance's parameter override, validated against the parent graph.
+    ///
+    /// # Errors
+    ///
+    /// Not an instance, or the override does not fit the parent.
+    pub fn set_param_override(&mut self, name: &str, value: Option<ParamValue>) -> Result<(), String> {
+        let parent = self.graph.clone();
+        self.set_param_override_against(&parent, name, value)
+    }
+
+    /// Sets or clears an instance's texture override, validated against `parent`.
     ///
     /// # Errors
     ///
     /// Not an instance, an undeclared texture, or a path outside the project.
-    pub fn set_texture_override(&mut self, name: &str, path: Option<&str>) -> Result<(), String> {
-        let graph = &self.graph;
+    pub fn set_texture_override_against(
+        &mut self,
+        parent: &MaterialGraph,
+        name: &str,
+        path: Option<&str>,
+    ) -> Result<(), String> {
         let DocMode::Instance(instance) = &mut self.mode else {
             return Err("only a material instance has overrides".into());
         };
@@ -802,18 +914,32 @@ impl MatGraphDoc {
                 next.textures.remove(name);
             }
         }
-        next.validate(graph).map_err(|e| e.to_string())?;
+        next.validate(parent).map_err(|e| e.to_string())?;
         *instance = next;
         Ok(())
     }
 
-    /// Sets or clears an instance's static switch override.
+    /// Sets or clears an instance's texture override (a project-relative image path).
+    ///
+    /// # Errors
+    ///
+    /// Not an instance, an undeclared texture, or a path outside the project.
+    pub fn set_texture_override(&mut self, name: &str, path: Option<&str>) -> Result<(), String> {
+        let parent = self.graph.clone();
+        self.set_texture_override_against(&parent, name, path)
+    }
+
+    /// Sets or clears an instance's static switch override, validated against `parent`.
     ///
     /// # Errors
     ///
     /// Not an instance, or an undeclared switch.
-    pub fn set_switch_override(&mut self, name: &str, on: Option<bool>) -> Result<(), String> {
-        let graph = &self.graph;
+    pub fn set_switch_override_against(
+        &mut self,
+        parent: &MaterialGraph,
+        name: &str,
+        on: Option<bool>,
+    ) -> Result<(), String> {
         let DocMode::Instance(instance) = &mut self.mode else {
             return Err("only a material instance has overrides".into());
         };
@@ -826,9 +952,19 @@ impl MatGraphDoc {
                 next.switches.remove(name);
             }
         }
-        next.validate(graph).map_err(|e| e.to_string())?;
+        next.validate(parent).map_err(|e| e.to_string())?;
         *instance = next;
         Ok(())
+    }
+
+    /// Sets or clears an instance's static switch override.
+    ///
+    /// # Errors
+    ///
+    /// Not an instance, or an undeclared switch.
+    pub fn set_switch_override(&mut self, name: &str, on: Option<bool>) -> Result<(), String> {
+        let parent = self.graph.clone();
+        self.set_switch_override_against(&parent, name, on)
     }
 
     /// Moves node `name` on the canvas.
@@ -1056,18 +1192,20 @@ pub fn graph_file_path(dir: Option<&Path>, root: Option<&Path>, path: &str) -> R
     Ok(sibling.unwrap_or_else(|| crate::mesh_source::resolve_asset_path(root, &normalized)))
 }
 
-/// A copy of `graph` with its `.matfunc.ron` files read (relative to `dir`, then to the
-/// project's `assets/`), ready to compile. The document keeps the file references.
+/// A copy of `graph` with its `.matfunc.ron` files, `.matlayer.ron` stack, and `#include`s
+/// resolved (relative to `dir`, then to the project's `assets/`), ready to compile. Also returns
+/// the [`regia_matgraph::LayerStackReport`] when `graph.layers` is non-empty.
 ///
 /// # Errors
 ///
-/// A function file cannot be read or parsed.
-pub fn resolved(
+/// A function file or layer asset cannot be read, parsed, or composed.
+pub fn resolved_with_report(
     graph: &MaterialGraph,
     dir: Option<&Path>,
     root: Option<&Path>,
-) -> Result<MaterialGraph, String> {
-    let mut graph = graph.clone();
+    live: &LiveFunctions,
+) -> Result<(MaterialGraph, Option<regia_matgraph::LayerStackReport>), String> {
+    let mut graph = with_live_functions(graph, dir, root, live);
     let mut read = |path: &str| -> Result<String, String> {
         let full = graph_file_path(dir, root, path)?;
         std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))
@@ -1075,12 +1213,44 @@ pub fn resolved(
     graph
         .resolve_function_files(&mut read)
         .map_err(|e| e.to_string())?;
+    let report = if graph.layers.is_empty() {
+        None
+    } else {
+        let options = regia_matgraph::LayerComposeOptions {
+            preview: regia_matgraph::LayerPreviewMode::Full,
+            missing_policy: regia_matgraph::MissingLayerPolicy::SkipUpperWithWarning,
+        };
+        let composed =
+            super::layer_stack::compose_editor_layers(&graph, dir, root, live, &options).map_err(|errs| {
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
+        graph = composed.graph;
+        Some(composed.report)
+    };
     // Code nodes' `#include` files from the project's shaders/include/ (ADR-7852): only this
     // compile copy holds their text; a missing one is reported on its line.
     if let Some(root) = root {
         graph.resolve_code_includes(&mut regia_matgraph::code::project_include_reader(root));
     }
-    Ok(graph)
+    Ok((graph, report))
+}
+
+/// A copy of `graph` with its `.matfunc.ron` files and `.matlayer.ron` stack read (relative to
+/// `dir`, then to the project's `assets/`), ready to compile. The document keeps the file
+/// references.
+///
+/// # Errors
+///
+/// A function file or layer stack cannot be read or parsed.
+pub fn resolved(
+    graph: &MaterialGraph,
+    dir: Option<&Path>,
+    root: Option<&Path>,
+) -> Result<MaterialGraph, String> {
+    resolved_with_report(graph, dir, root, &LiveFunctions::new()).map(|(g, _)| g)
 }
 
 /// Function definitions open in the editor's function tabs, by the file each tab saves to
@@ -1136,11 +1306,11 @@ pub fn resolved_live(
     root: Option<&Path>,
     live: &LiveFunctions,
 ) -> Result<MaterialGraph, String> {
-    resolved(&with_live_functions(graph, dir, root, live), dir, root)
+    resolved_with_report(graph, dir, root, live).map(|(g, _)| g)
 }
 
 /// Compiles `graph` (default switches, fast path) and maps the errors to canvas targets.
-/// `dir` / `root` locate `.matfunc.ron` files.
+/// `dir` / `root` locate `.matfunc.ron` and `.matlayer.ron` files.
 #[must_use]
 pub fn diagnose(graph: &MaterialGraph, dir: Option<&Path>, root: Option<&Path>) -> Diagnostics {
     let mut warnings = Vec::new();
@@ -1152,8 +1322,8 @@ pub fn diagnose(graph: &MaterialGraph, dir: Option<&Path>, root: Option<&Path>) 
             PERMUTATION_WARN_SWITCHES
         ));
     }
-    let graph = match resolved(graph, dir, root) {
-        Ok(g) => g,
+    let (graph, layer_report) = match resolved_with_report(graph, dir, root, &LiveFunctions::new()) {
+        Ok(pair) => pair,
         Err(message) => {
             return Diagnostics {
                 ok: false,
@@ -1167,6 +1337,9 @@ pub fn diagnose(graph: &MaterialGraph, dir: Option<&Path>, root: Option<&Path>) 
             };
         }
     };
+    if let Some(report) = layer_report {
+        warnings.extend(report.warnings);
+    }
     match regia_matgraph::compile_unvalidated(&graph) {
         Ok(compiled) => Diagnostics {
             ok: true,
@@ -1222,10 +1395,39 @@ pub fn diagnose_doc(
     match &doc.mode {
         DocMode::Function(_) => diagnose_function(doc, context),
         DocMode::Graph | DocMode::Instance(_) => {
-            let graph = doc.view_graph();
-            let mut d = diagnose(&graph, dir, root);
+            let (mut d, validation_parent) = match &doc.mode {
+                DocMode::Instance(instance) if !doc.graph.layers.is_empty() => {
+                    match resolved_with_report(&doc.graph, dir, root, &LiveFunctions::new()) {
+                        Ok((composed, report)) => {
+                            let view = instance_view(&composed, instance);
+                            let mut diag = diagnose(&view, dir, root);
+                            if let Some(report) = report {
+                                diag.warnings.extend(report.warnings);
+                            }
+                            (diag, Some(composed))
+                        }
+                        Err(message) => (
+                            Diagnostics {
+                                ok: false,
+                                errors: vec![Diagnostic {
+                                    target: Target::Graph,
+                                    source: None,
+                                    message,
+                                }],
+                                ..Diagnostics::default()
+                            },
+                            None,
+                        ),
+                    }
+                }
+                _ => {
+                    let graph = doc.view_graph();
+                    (diagnose(&graph, dir, root), None)
+                }
+            };
+            let parent_for_validate = validation_parent.as_ref().unwrap_or(&doc.graph);
             if let DocMode::Instance(instance) = &doc.mode
-                && let Err(e) = instance.validate(&doc.graph)
+                && let Err(e) = instance.validate(parent_for_validate)
             {
                 use regia_matgraph::InstanceError as E;
                 let target = match &e {
@@ -1644,14 +1846,8 @@ mod tests {
         assert_eq!(d.sink_slots(), ["gone", "o"]);
         d.set_signature(
             vec![
-                FunctionInput {
-                    name: "a".into(),
-                    ty: regia_matgraph::ValueType::Float,
-                },
-                FunctionInput {
-                    name: "b".into(),
-                    ty: regia_matgraph::ValueType::Vec2,
-                },
+                FunctionInput::new("a", regia_matgraph::ValueType::Float),
+                FunctionInput::new("b", regia_matgraph::ValueType::Vec2),
             ],
             vec!["o".into(), "extra".into()],
         )
@@ -1712,6 +1908,9 @@ mod tests {
             regia_matgraph::MaterialFunction {
                 format_version: MATFUNC_FORMAT_VERSION,
                 name: "f".into(),
+                category: String::new(),
+                description: String::new(),
+                expose_to_library: false,
                 inputs: Vec::new(),
                 nodes: BTreeMap::new(),
                 outputs: BTreeMap::from([("o".to_string(), String::new())]),

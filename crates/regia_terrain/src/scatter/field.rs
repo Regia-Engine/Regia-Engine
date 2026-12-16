@@ -1060,7 +1060,7 @@ struct Record {
 /// Grid (metres) the eye snaps to for shadow decisions. Which rocks cast, how large their
 /// shadows are and which sun cascades they go to change only when the snapped eye moves to
 /// the next grid point, so a moving camera redraws shadow pages in a batch every grid step
-/// instead of a page or two every frame, and a held camera never does. (16 m: on DO27's
+/// instead of a page or two every frame, and a held camera never does. (16 m: on a partner game's
 /// Switchbacks chase rocks redraw 0.31 cascade-1 pages per frame, 8 m gives 0.52, 24 m 0.24.)
 const SHADOW_SNAP_M: f32 = 16.0;
 /// A fading rock's shadow keeps one of this many sizes (the snapped eye's fade rounded up), so

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The carving and analysis half of the terrain operators (DO27 absorb row C-19, ADR-8515,
+//! The carving and analysis half of the terrain operators (partner absorb row C-19, ADR-8515,
 //! `book/agents/terrain-ops.md`):
 //!
 //! * `terrain.apply_operator` ops `carve_channel`, `carve_fjord`, `grooves` and `open_pit`

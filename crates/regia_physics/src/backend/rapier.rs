@@ -9,6 +9,7 @@ use rapier3d::dynamics::{
     IntegrationParameters, MassProperties, RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
 };
 use rapier3d::geometry::{ColliderHandle, Ray, SolverFlags};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::pipeline::{
     ActiveEvents, ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, QueryFilterFlags,
@@ -23,9 +24,9 @@ use super::{
 use crate::components::{
     BodyKind, Collider as ColliderComp, ColliderRole, ColliderShape, Mass, RigidBody as BodyComp,
 };
-use crate::convert::{
-    from_rapier_pose, from_rapier_vec3, to_rapier_pose, to_rapier_rotation, to_rapier_vec3,
-};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use crate::convert::to_rapier_rotation;
+use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
 use crate::events::{EventBuffer, RawEvent};
 use crate::layers::PhysicsLayers;
 use crate::step::{shape_axis_rotation, shape_to_shared_shape};
@@ -251,9 +252,18 @@ impl PhysicsWorld {
             let PhysicsWorld {
                 bodies, colliders, ..
             } = self;
-            colliders.insert_with_parent(collider, body, bodies)
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            {
+                colliders.insert_with_parent_for_facade(collider, body, bodies)
+            }
+            #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+            {
+                colliders.insert_with_parent(collider, body, bodies)
+            }
         };
         self.register_collider(handle, entity);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        super::phys_v2::enqueue_attach_collider(self, body, handle);
         ColliderId::from_rapier(handle)
     }
 }
@@ -283,25 +293,32 @@ impl WorldBackend for PhysicsWorld {
     }
 
     fn wake_sleeping_dynamic_bodies(&mut self) {
-        let sleepers: Vec<_> = self
-            .bodies
-            .iter()
-            .filter(|(_, rb)| rb.is_dynamic() && rb.is_sleeping())
-            .map(|(handle, _)| handle)
-            .collect();
-        for handle in sleepers {
-            if let Some(rb) = self.bodies.get_mut(handle) {
-                rb.wake_up(true);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2::enqueue_wake_sleeping_dynamic(self);
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let sleepers: Vec<_> = self
+                .bodies
+                .iter()
+                .filter(|(_, rb)| rb.is_dynamic() && rb.is_sleeping())
+                .map(|(handle, _)| handle)
+                .collect();
+            for handle in sleepers {
+                if let Some(rb) = self.bodies.get_mut(handle) {
+                    rb.wake_up(true);
+                }
             }
         }
     }
 
     fn step_world(&mut self, gravity: Vec3, params: StepParams) -> StepOutcome {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             super::phys_v2::step_world(self, gravity, params)
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             self.step_rapier(gravity, params)
         }
@@ -309,8 +326,8 @@ impl WorldBackend for PhysicsWorld {
 }
 
 impl PhysicsWorld {
-    /// One step of rapier's own pipeline (the default backend).
-    #[cfg_attr(feature = "phys_v2", allow(dead_code))]
+    /// One step of rapier's own pipeline, used when `phys_v2` is off or `rapier` is selected.
+    #[cfg_attr(all(feature = "phys_v2", not(feature = "rapier")), allow(dead_code))]
     fn step_rapier(&mut self, gravity: Vec3, params: StepParams) -> StepOutcome {
         let integration = IntegrationParameters {
             dt: params.dt,
@@ -377,8 +394,17 @@ impl PhysicsWorld {
     /// changes them; a collider built later gets the same flags in `insert_collider_for`).
     pub(crate) fn sync_collider_hooks(&mut self) {
         let flags = self.collider_hook_flags();
-        for (_, collider) in self.colliders.iter_mut() {
-            collider.set_active_hooks(flags);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            for (_, collider) in self.colliders.untracked_mut().iter_mut() {
+                collider.set_active_hooks(flags);
+            }
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            for (_, collider) in self.colliders.iter_mut() {
+                collider.set_active_hooks(flags);
+            }
         }
     }
 }
@@ -442,10 +468,21 @@ impl BodyOps for PhysicsWorld {
                 0,
             ),
         };
-        let handle = self.bodies.insert(rb);
-        // Registers the entity maps, and lists a body created asleep for the sleep scan and
-        // the first-step settle.
-        self.register_body(handle, entity);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let handle = {
+            let h = self.bodies.insert_for_facade(rb);
+            self.register_body(h, entity);
+            super::phys_v2::enqueue_insert_body(self, h);
+            h
+        };
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let handle = {
+            let h = self.bodies.insert(rb);
+            // Registers the entity maps, and lists a body created asleep for the sleep scan and
+            // the first-step settle.
+            self.register_body(h, entity);
+            h
+        };
         (BodyId::from_rapier(handle), substituted)
     }
 
@@ -454,26 +491,79 @@ impl BodyOps for PhysicsWorld {
     }
 
     fn body_is_dynamic(&self, body: BodyId) -> bool {
-        self.bodies.get(body.to_handle()).is_some_and(|b| b.is_dynamic())
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let state = self.backend.v2.read();
+            state.is_body_dynamic_or_untracked(self, body.to_handle())
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            self.bodies.get(body.to_handle()).is_some_and(|b| b.is_dynamic())
+        }
     }
 
     fn body_state(&self, body: BodyId) -> Option<BodyState> {
-        let rb = self.bodies.get(body.to_handle())?;
-        let (translation, rotation) = from_rapier_pose(rb.position());
-        Some(BodyState {
-            is_dynamic: rb.is_dynamic(),
-            is_kinematic: rb.is_kinematic(),
-            translation,
-            rotation,
-            linear: from_rapier_vec3(rb.linvel()),
-            angular: from_rapier_vec3(rb.angvel()),
-        })
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let handle = body.to_handle();
+            let v2 = self.backend.v2.read();
+            let has_raw = self.bodies.has_pending_change_for(handle);
+            if !has_raw && let Some(state) = v2.body_state_with_raw(body, None) {
+                return Some(state);
+            }
+            self.bodies.with_untracked(|store| {
+                let rb = store.set.get(handle)?;
+                if let Some(state) =
+                    v2.body_state_with_raw(body, has_raw.then_some((rb, store.get_written(handle))))
+                {
+                    return Some(state);
+                }
+                let ov = v2.pending_overlay(handle);
+                let (translation, rotation) = ov
+                    .and_then(|o| o.pose)
+                    .unwrap_or_else(|| from_rapier_pose(rb.position()));
+                let linear = ov
+                    .and_then(|o| o.linear)
+                    .unwrap_or_else(|| from_rapier_vec3(rb.linvel()));
+                let angular = ov
+                    .and_then(|o| o.angular)
+                    .unwrap_or_else(|| from_rapier_vec3(rb.angvel()));
+                Some(BodyState {
+                    is_dynamic: rb.is_dynamic(),
+                    is_kinematic: rb.is_kinematic(),
+                    translation,
+                    rotation,
+                    linear,
+                    angular,
+                })
+            })
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let rb = self.bodies.get(body.to_handle())?;
+            let (translation, rotation) = from_rapier_pose(rb.position());
+            Some(BodyState {
+                is_dynamic: rb.is_dynamic(),
+                is_kinematic: rb.is_kinematic(),
+                translation,
+                rotation,
+                linear: from_rapier_vec3(rb.linvel()),
+                angular: from_rapier_vec3(rb.angvel()),
+            })
+        }
     }
 
     fn set_next_kinematic_pose(&mut self, body: BodyId, translation: Vec3, rotation: Quat) {
-        if let Some(rb) = self.bodies.get_mut(body.to_handle()) {
-            rb.set_next_kinematic_translation(to_rapier_vec3(translation));
-            rb.set_next_kinematic_rotation(to_rapier_rotation(rotation));
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2::enqueue_set_kinematic_target(self, body.to_handle(), translation, rotation);
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            if let Some(rb) = self.bodies.get_mut(body.to_handle()) {
+                rb.set_next_kinematic_translation(to_rapier_vec3(translation));
+                rb.set_next_kinematic_rotation(to_rapier_rotation(rotation));
+            }
         }
     }
 
@@ -481,9 +571,16 @@ impl BodyOps for PhysicsWorld {
         if linear != Vec3::ZERO || angular != Vec3::ZERO {
             self.launch_start_asleep(body.to_handle());
         }
-        if let Some(rb) = self.bodies.get_mut(body.to_handle()) {
-            rb.set_linvel(to_rapier_vec3(linear), true);
-            rb.set_angvel(to_rapier_vec3(angular), true);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2::enqueue_set_velocity(self, body.to_handle(), linear, angular);
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            if let Some(rb) = self.bodies.get_mut(body.to_handle()) {
+                rb.set_linvel(to_rapier_vec3(linear), true);
+                rb.set_angvel(to_rapier_vec3(angular), true);
+            }
         }
     }
 
@@ -491,28 +588,47 @@ impl BodyOps for PhysicsWorld {
         if force != Vec3::ZERO || torque != Vec3::ZERO {
             self.launch_start_asleep(body.to_handle());
         }
-        if let Some(rb) = self.bodies.get_mut(body.to_handle()) {
-            rb.reset_forces(true);
-            rb.reset_torques(true);
-            rb.add_force(to_rapier_vec3(force), true);
-            rb.add_torque(to_rapier_vec3(torque), true);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2::enqueue_set_force(self, body.to_handle(), force, torque);
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            if let Some(rb) = self.bodies.get_mut(body.to_handle()) {
+                rb.reset_forces(true);
+                rb.reset_torques(true);
+                rb.add_force(to_rapier_vec3(force), true);
+                rb.add_torque(to_rapier_vec3(torque), true);
+            }
         }
     }
 
     fn apply_body_impulse(&mut self, body: BodyId, impulse: Vec3, torque_impulse: Vec3) -> ImpulseOutcome {
-        let Some(rb) = self.bodies.get_mut(body.to_handle()) else {
-            return ImpulseOutcome::NoBody;
-        };
-        if !rb.is_dynamic() {
-            return ImpulseOutcome::NotDynamic;
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let outcome =
+                super::phys_v2::enqueue_apply_impulse(self, body.to_handle(), impulse, torque_impulse);
+            if outcome == ImpulseOutcome::Applied && (impulse != Vec3::ZERO || torque_impulse != Vec3::ZERO) {
+                self.launch_start_asleep(body.to_handle());
+            }
+            outcome
         }
-        let launched = impulse != Vec3::ZERO || torque_impulse != Vec3::ZERO;
-        rb.apply_impulse(to_rapier_vec3(impulse), true);
-        rb.apply_torque_impulse(to_rapier_vec3(torque_impulse), true);
-        if launched {
-            self.launch_start_asleep(body.to_handle());
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let Some(rb) = self.bodies.get_mut(body.to_handle()) else {
+                return ImpulseOutcome::NoBody;
+            };
+            if !rb.is_dynamic() {
+                return ImpulseOutcome::NotDynamic;
+            }
+            let launched = impulse != Vec3::ZERO || torque_impulse != Vec3::ZERO;
+            rb.apply_impulse(to_rapier_vec3(impulse), true);
+            rb.apply_torque_impulse(to_rapier_vec3(torque_impulse), true);
+            if launched {
+                self.launch_start_asleep(body.to_handle());
+            }
+            ImpulseOutcome::Applied
         }
-        ImpulseOutcome::Applied
     }
 }
 
@@ -546,16 +662,27 @@ impl ShapeOps for PhysicsWorld {
         if collider.effective_role() == Some(ColliderRole::QueryOnly) {
             let category = layers.interaction_groups(&collider.layer).memberships.bits();
             self.query_only.insert(handle, category);
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            self.backend.v2.write().mark_colliders_meta_dirty();
         }
         if let Some(twin) = twin {
             let twin_handle = {
                 let PhysicsWorld {
                     bodies, colliders, ..
                 } = self;
-                colliders.insert_with_parent(twin, body.to_handle(), bodies)
+                #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+                {
+                    colliders.insert_with_parent_for_facade(twin, body.to_handle(), bodies)
+                }
+                #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+                {
+                    colliders.insert_with_parent(twin, body.to_handle(), bodies)
+                }
             };
             self.query_twins.insert(twin_handle, handle);
             self.twin_of.insert(handle, twin_handle);
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            super::phys_v2::enqueue_attach_collider(self, body.to_handle(), twin_handle);
         }
         Some((id, substituted))
     }
@@ -579,10 +706,22 @@ impl ShapeOps for PhysicsWorld {
     }
 
     fn collider_parent(&self, collider: ColliderId) -> Option<BodyId> {
-        self.colliders
-            .get(collider.to_handle())
-            .and_then(|c| c.parent())
-            .map(BodyId::from_rapier)
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            self.colliders.with_untracked(|colliders| {
+                colliders
+                    .get(collider.to_handle())
+                    .and_then(|c| c.parent())
+                    .map(BodyId::from_rapier)
+            })
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            self.colliders
+                .get(collider.to_handle())
+                .and_then(|c| c.parent())
+                .map(BodyId::from_rapier)
+        }
     }
 }
 
@@ -708,9 +847,14 @@ const ON_SURFACE: f32 = 1e-6;
 /// normal of the feature the point lies on (on a triangle mesh, of the triangle the projection
 /// landed on); shapes that report no feature normal fall back to
 /// the direction from the collider's center, then +Y.
-fn surface_normal_and_distance(collider: &rapier3d::geometry::Collider, point: Vec3) -> (Vec3, f32) {
+/// The outward normal and signed distance from `point` to a shape placed at `pose` (ADR-7233).
+pub(crate) fn surface_normal_and_distance_at(
+    shape: &dyn rapier3d::parry::shape::Shape,
+    pose: &rapier3d::math::Pose,
+    point: Vec3,
+) -> (Vec3, f32) {
     let q = to_rapier_vec3(point);
-    let surface = collider.shape().project_point(collider.position(), q, false);
+    let surface = shape.project_point(pose, q, false);
     let delta = point - from_rapier_vec3(surface.point);
     let length = delta.length();
     if length.is_finite() && length > ON_SURFACE {
@@ -720,13 +864,11 @@ fn surface_normal_and_distance(collider: &rapier3d::geometry::Collider, point: V
             (delta / length, length)
         };
     }
-    let pose = collider.position();
     // The projection names the sub-shape the feature belongs to (a mesh's triangle); a mesh picks
     // its face normal by it, so passing 0 would answer triangle 0's normal anywhere on the mesh.
-    let (projection, feature) = collider.shape().project_point_and_get_feature(pose, q);
+    let (projection, feature) = shape.project_point_and_get_feature(pose, q);
     let local = pose.inverse_transform_point(q);
-    let feature_normal = collider
-        .shape()
+    let feature_normal = shape
         .feature_normal_at_point(projection.subshape, feature, local)
         .map(|n| from_rapier_vec3(pose.rotation * n))
         .filter(|n| n.is_finite() && n.length_squared() > 0.0);
@@ -739,10 +881,25 @@ fn surface_normal_and_distance(collider: &rapier3d::geometry::Collider, point: V
     (normal, distance)
 }
 
+fn surface_normal_and_distance(collider: &rapier3d::geometry::Collider, point: Vec3) -> (Vec3, f32) {
+    surface_normal_and_distance_at(collider.shape(), collider.position(), point)
+}
+
 /// A ray origin deeper than this inside a shape started inside it (meters). An origin on the
 /// surface (within this) keeps its time-of-impact-0 hit: a ray cast from a contact point still
 /// touches that surface.
 pub(crate) const INSIDE_START: f32 = 1.0e-3;
+
+/// Whether `origin` lies deeper than [`INSIDE_START`] inside a shape placed at `pose`.
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+pub(crate) fn starts_inside_at(
+    shape: &dyn rapier3d::parry::shape::Shape,
+    pose: &rapier3d::math::Pose,
+    origin: Vec3,
+) -> bool {
+    let (_, distance) = surface_normal_and_distance_at(shape, pose, origin);
+    distance.is_finite() && distance < -INSIDE_START
+}
 
 /// Whether `origin` lies deeper than [`INSIDE_START`] inside `collider`.
 pub(crate) fn starts_inside(collider: &rapier3d::geometry::Collider, origin: Vec3) -> bool {
@@ -753,7 +910,7 @@ pub(crate) fn starts_inside(collider: &rapier3d::geometry::Collider, origin: Vec
 /// The outward normal of a face a ray leaves a shape by: the side of `normal` that points along
 /// `dir`. Parry's hollow cast from inside reports that face with the normal turned back into the
 /// shape (against the ray), which a ground probe would read as a floor under it (ADR-8801).
-fn exit_normal(normal: Vec3, dir: Vec3) -> Vec3 {
+pub(crate) fn exit_normal(normal: Vec3, dir: Vec3) -> Vec3 {
     if normal.dot(dir) < 0.0 { -normal } else { normal }
 }
 
@@ -765,6 +922,7 @@ impl PhysicsWorld {
     /// never a candidate: every query reports entities, so such a collider closest to the query
     /// used to turn a single-hit query into a miss instead of letting the next collider answer
     /// (ADR-7417). The multi-hit queries already skipped it.
+    #[cfg_attr(all(feature = "phys_v2", not(feature = "rapier")), allow(dead_code))]
     fn with_scope<T>(
         &self,
         scope: &QueryScope<'_>,
@@ -825,8 +983,10 @@ impl PhysicsWorld {
     /// With `exclude_sensors`, a collider whose owner is a sensor is skipped; a query-only
     /// collider and a twin carry rapier's sensor flag only to hide them from sensor-skipping
     /// sweeps, so the test reads the owner's role, not the flag of the collider hit.
-    fn query_role_test(
+    /// Same as [`Self::query_role_test`], reading owner metadata from `colliders` directly.
+    pub(crate) fn query_role_test_in(
         &self,
+        colliders: &rapier3d::geometry::ColliderSet,
         handle: ColliderHandle,
         collider: &rapier3d::geometry::Collider,
         groups: rapier3d::geometry::InteractionGroups,
@@ -849,19 +1009,37 @@ impl PhysicsWorld {
         };
         if exclude_sensors
             && !self.query_only.contains_key(&owner)
-            && self.colliders.get(owner).is_some_and(|c| c.is_sensor())
+            && colliders.get(owner).is_some_and(|c| c.is_sensor())
         {
             return None;
         }
         let passes = match self.query_only.get(&owner) {
             Some(&category) => category & groups.filter.bits() != 0,
             None if owner == handle => collider.collision_groups().test(groups),
-            None => self
-                .colliders
+            None => colliders
                 .get(owner)
                 .is_some_and(|c| c.collision_groups().test(groups)),
         };
         passes.then_some(owner)
+    }
+
+    #[cfg_attr(all(feature = "phys_v2", not(feature = "rapier")), allow(dead_code))]
+    fn query_role_test(
+        &self,
+        handle: ColliderHandle,
+        collider: &rapier3d::geometry::Collider,
+        groups: rapier3d::geometry::InteractionGroups,
+        complex: bool,
+        exclude_sensors: bool,
+    ) -> Option<ColliderHandle> {
+        self.query_role_test_in(
+            &self.colliders,
+            handle,
+            collider,
+            groups,
+            complex,
+            exclude_sensors,
+        )
     }
 }
 
@@ -873,57 +1051,56 @@ impl QueryOps for PhysicsWorld {
         dir: Vec3,
         max_distance: f32,
     ) -> Option<RayHitRecord> {
-        let ray = Ray::new(to_rapier_vec3(origin), to_rapier_vec3(dir));
-        self.with_scope(scope, |pipeline| {
-            let inside = |handle: ColliderHandle| {
-                pipeline
-                    .colliders
-                    .get(handle)
-                    .is_some_and(|collider| starts_inside(collider, origin))
-            };
-            let mut best = pipeline.cast_ray_and_get_normal(&ray, max_distance, true);
-            // Whether `best` is the face the ray leaves its starting shape by.
-            let mut exit = false;
-            // A solid cast that starts inside a shape stops at once (time of impact 0 at the
-            // origin). Cast on, hollow, to the first surface the ray crosses.
-            if best
-                .as_ref()
-                .is_some_and(|(handle, hit)| hit.time_of_impact <= INSIDE_START && inside(*handle))
-            {
-                best = pipeline.cast_ray_and_get_normal(&ray, max_distance, false);
-                // The hollow cast reports the face the ray leaves by with a normal that points
-                // back into the shape. A nearer hit on another shape is an entry and keeps its
-                // outward normal.
-                exit = best.as_ref().is_some_and(|(handle, _)| inside(*handle));
-            }
-            // ADR-8715: a vertical ray exactly on a heightfield cell line can miss in parry;
-            // a nearer rescued heightfield hit (an entry) replaces the pipeline's answer.
-            for (handle, toi, normal) in heightfield_line_hits(pipeline, &ray, max_distance) {
-                if best.as_ref().is_none_or(|(_, hit)| toi < hit.time_of_impact) {
-                    best = Some((
-                        handle,
-                        rapier3d::parry::query::RayIntersection::new(
-                            toi,
-                            normal,
-                            rapier3d::parry::shape::FeatureId::Unknown,
-                        ),
-                    ));
-                    exit = false;
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2_query::ray_closest(self, scope, origin, dir, max_distance)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let ray = Ray::new(to_rapier_vec3(origin), to_rapier_vec3(dir));
+            self.with_scope(scope, |pipeline| {
+                let inside = |handle: ColliderHandle| {
+                    pipeline
+                        .colliders
+                        .get(handle)
+                        .is_some_and(|collider| starts_inside(collider, origin))
+                };
+                let mut best = pipeline.cast_ray_and_get_normal(&ray, max_distance, true);
+                let mut exit = false;
+                if best
+                    .as_ref()
+                    .is_some_and(|(handle, hit)| hit.time_of_impact <= INSIDE_START && inside(*handle))
+                {
+                    best = pipeline.cast_ray_and_get_normal(&ray, max_distance, false);
+                    exit = best.as_ref().is_some_and(|(handle, _)| inside(*handle));
                 }
-            }
-            let (handle, hit) = best?;
-            let mut normal = from_rapier_vec3(hit.normal);
-            if exit {
-                normal = exit_normal(normal, dir);
-            }
-            let entity = self.entity_of_collider(self.query_owner(handle))?;
-            Some(RayHitRecord {
-                collider: ColliderId::from_rapier(self.query_owner(handle)),
-                entity,
-                toi: hit.time_of_impact,
-                normal,
+                for (handle, toi, normal) in heightfield_line_hits(pipeline, &ray, max_distance) {
+                    if best.as_ref().is_none_or(|(_, hit)| toi < hit.time_of_impact) {
+                        best = Some((
+                            handle,
+                            rapier3d::parry::query::RayIntersection::new(
+                                toi,
+                                normal,
+                                rapier3d::parry::shape::FeatureId::Unknown,
+                            ),
+                        ));
+                        exit = false;
+                    }
+                }
+                let (handle, hit) = best?;
+                let mut normal = from_rapier_vec3(hit.normal);
+                if exit {
+                    normal = exit_normal(normal, dir);
+                }
+                let entity = self.entity_of_collider(self.query_owner(handle))?;
+                Some(RayHitRecord {
+                    collider: ColliderId::from_rapier(self.query_owner(handle)),
+                    entity,
+                    toi: hit.time_of_impact,
+                    normal,
+                })
             })
-        })
+        }
     }
 
     fn ray_all(
@@ -933,54 +1110,60 @@ impl QueryOps for PhysicsWorld {
         dir: Vec3,
         max_distance: f32,
     ) -> Vec<RayHitRecord> {
-        let ray = Ray::new(to_rapier_vec3(origin), to_rapier_vec3(dir));
-        self.with_scope(scope, |pipeline| {
-            let rescued = heightfield_line_hits(pipeline, &ray, max_distance)
-                .into_iter()
-                .map(|(handle, toi, normal)| {
-                    (
-                        handle,
-                        rapier3d::parry::query::RayIntersection::new(
-                            toi,
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2_query::ray_all(self, scope, origin, dir, max_distance)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let ray = Ray::new(to_rapier_vec3(origin), to_rapier_vec3(dir));
+            self.with_scope(scope, |pipeline| {
+                let rescued = heightfield_line_hits(pipeline, &ray, max_distance)
+                    .into_iter()
+                    .map(|(handle, toi, normal)| {
+                        (
+                            handle,
+                            rapier3d::parry::query::RayIntersection::new(
+                                toi,
+                                normal,
+                                rapier3d::parry::shape::FeatureId::Unknown,
+                            ),
+                        )
+                    });
+                pipeline
+                    .intersect_ray(ray, max_distance, true)
+                    .map(|(handle, _collider, hit)| (handle, hit))
+                    .chain(rescued)
+                    .filter_map(|(handle, hit)| {
+                        let entity = self.entity_of_collider(self.query_owner(handle))?;
+                        let (hit, normal) = if hit.time_of_impact <= INSIDE_START
+                            && let Some(collider) = pipeline.colliders.get(handle)
+                            && starts_inside(collider, origin)
+                        {
+                            let exit = collider.shape().cast_ray_and_get_normal(
+                                collider.position(),
+                                &ray,
+                                max_distance,
+                                false,
+                            )?;
+                            (exit, exit_normal(from_rapier_vec3(exit.normal), dir))
+                        } else {
+                            (hit, from_rapier_vec3(hit.normal))
+                        };
+                        let point = origin + dir * hit.time_of_impact;
+                        if !hit.time_of_impact.is_finite() || !normal.is_finite() || !point.is_finite() {
+                            return None;
+                        }
+                        Some(RayHitRecord {
+                            collider: ColliderId::from_rapier(self.query_owner(handle)),
+                            entity,
+                            toi: hit.time_of_impact,
                             normal,
-                            rapier3d::parry::shape::FeatureId::Unknown,
-                        ),
-                    )
-                });
-            pipeline
-                .intersect_ray(ray, max_distance, true)
-                .map(|(handle, _collider, hit)| (handle, hit))
-                .chain(rescued)
-                .filter_map(|(handle, hit)| {
-                    let entity = self.entity_of_collider(self.query_owner(handle))?;
-                    let (hit, normal) = if hit.time_of_impact <= INSIDE_START
-                        && let Some(collider) = pipeline.colliders.get(handle)
-                        && starts_inside(collider, origin)
-                    {
-                        // The face this shape is left by; its normal points out, along the ray.
-                        let exit = collider.shape().cast_ray_and_get_normal(
-                            collider.position(),
-                            &ray,
-                            max_distance,
-                            false,
-                        )?;
-                        (exit, exit_normal(from_rapier_vec3(exit.normal), dir))
-                    } else {
-                        (hit, from_rapier_vec3(hit.normal))
-                    };
-                    let point = origin + dir * hit.time_of_impact;
-                    if !hit.time_of_impact.is_finite() || !normal.is_finite() || !point.is_finite() {
-                        return None;
-                    }
-                    Some(RayHitRecord {
-                        collider: ColliderId::from_rapier(self.query_owner(handle)),
-                        entity,
-                        toi: hit.time_of_impact,
-                        normal,
+                        })
                     })
-                })
-                .collect()
-        })
+                    .collect()
+            })
+        }
     }
 
     fn shape_cast(
@@ -991,28 +1174,35 @@ impl QueryOps for PhysicsWorld {
         dir: Vec3,
         max_distance: f32,
     ) -> ShapeQuery<Option<ShapeHitRecord>> {
-        let Some(shared) = shape_to_shared_shape(shape) else {
-            return ShapeQuery::InvalidShape;
-        };
-        let axis_rot = shape_axis_rotation(shape);
-        let rapier_pose = to_rapier_pose(pose.0, pose.1 * axis_rot);
-        let velocity = to_rapier_vec3(dir);
-        let options = ShapeCastOptions {
-            max_time_of_impact: max_distance,
-            target_distance: 0.0,
-            stop_at_penetration: true,
-            compute_impact_geometry_on_penetration: true,
-        };
-        ShapeQuery::Done(self.with_scope(scope, |pipeline| {
-            let (handle, hit) = pipeline.cast_shape(&rapier_pose, velocity, &*shared, options)?;
-            let entity = self.entity_of_collider(self.query_owner(handle))?;
-            Some(ShapeHitRecord {
-                entity,
-                point: from_rapier_vec3(hit.witness1),
-                normal: from_rapier_vec3(hit.normal1),
-                toi: hit.time_of_impact,
-            })
-        }))
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2_query::shape_cast(self, scope, shape, pose, dir, max_distance)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let Some(shared) = shape_to_shared_shape(shape) else {
+                return ShapeQuery::InvalidShape;
+            };
+            let axis_rot = shape_axis_rotation(shape);
+            let rapier_pose = to_rapier_pose(pose.0, pose.1 * axis_rot);
+            let velocity = to_rapier_vec3(dir);
+            let options = ShapeCastOptions {
+                max_time_of_impact: max_distance,
+                target_distance: 0.0,
+                stop_at_penetration: true,
+                compute_impact_geometry_on_penetration: true,
+            };
+            ShapeQuery::Done(self.with_scope(scope, |pipeline| {
+                let (handle, hit) = pipeline.cast_shape(&rapier_pose, velocity, &*shared, options)?;
+                let entity = self.entity_of_collider(self.query_owner(handle))?;
+                Some(ShapeHitRecord {
+                    entity,
+                    point: from_rapier_vec3(hit.witness1),
+                    normal: from_rapier_vec3(hit.normal1),
+                    toi: hit.time_of_impact,
+                })
+            }))
+        }
     }
 
     fn overlap_shape(
@@ -1021,33 +1211,47 @@ impl QueryOps for PhysicsWorld {
         shape: &ColliderShape,
         pose: (Vec3, Quat),
     ) -> ShapeQuery<Vec<(ColliderId, Entity)>> {
-        let Some(shared) = shape_to_shared_shape(shape) else {
-            return ShapeQuery::InvalidShape;
-        };
-        let axis_rot = shape_axis_rotation(shape);
-        let rapier_pose = to_rapier_pose(pose.0, pose.1 * axis_rot);
-        ShapeQuery::Done(self.with_scope(scope, |pipeline| {
-            pipeline
-                .intersect_shape(rapier_pose, &*shared)
-                .filter_map(|(handle, _collider)| {
-                    self.entity_of_collider(self.query_owner(handle))
-                        .map(|e| (ColliderId::from_rapier(self.query_owner(handle)), e))
-                })
-                .collect()
-        }))
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2_query::overlap_shape(self, scope, shape, pose)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let Some(shared) = shape_to_shared_shape(shape) else {
+                return ShapeQuery::InvalidShape;
+            };
+            let axis_rot = shape_axis_rotation(shape);
+            let rapier_pose = to_rapier_pose(pose.0, pose.1 * axis_rot);
+            ShapeQuery::Done(self.with_scope(scope, |pipeline| {
+                pipeline
+                    .intersect_shape(rapier_pose, &*shared)
+                    .filter_map(|(handle, _collider)| {
+                        self.entity_of_collider(self.query_owner(handle))
+                            .map(|e| (ColliderId::from_rapier(self.query_owner(handle)), e))
+                    })
+                    .collect()
+            }))
+        }
     }
 
     fn overlap_box(&self, scope: &QueryScope<'_>, min: Vec3, max: Vec3) -> Vec<(ColliderId, Entity)> {
-        let aabb = rapier3d::parry::bounding_volume::Aabb::new(to_rapier_vec3(min), to_rapier_vec3(max));
-        self.with_scope(scope, |pipeline| {
-            pipeline
-                .intersect_aabb_conservative(aabb)
-                .filter_map(|(handle, _collider)| {
-                    self.entity_of_collider(self.query_owner(handle))
-                        .map(|e| (ColliderId::from_rapier(self.query_owner(handle)), e))
-                })
-                .collect()
-        })
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2_query::overlap_box(self, scope, min, max)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let aabb = rapier3d::parry::bounding_volume::Aabb::new(to_rapier_vec3(min), to_rapier_vec3(max));
+            self.with_scope(scope, |pipeline| {
+                pipeline
+                    .intersect_aabb_conservative(aabb)
+                    .filter_map(|(handle, _collider)| {
+                        self.entity_of_collider(self.query_owner(handle))
+                            .map(|e| (ColliderId::from_rapier(self.query_owner(handle)), e))
+                    })
+                    .collect()
+            })
+        }
     }
 
     fn closest_point(
@@ -1056,22 +1260,30 @@ impl QueryOps for PhysicsWorld {
         point: Vec3,
         max_distance: f32,
     ) -> Option<PointHitRecord> {
-        self.with_scope(scope, |pipeline| {
-            let (handle, projection) = pipeline.project_point(to_rapier_vec3(point), max_distance, true)?;
-            let entity = self.entity_of_collider(self.query_owner(handle))?;
-            let collider = self.colliders.get(handle)?;
-            let (normal, distance) = surface_normal_and_distance(collider, point);
-            if !distance.is_finite() {
-                return None;
-            }
-            Some(PointHitRecord {
-                entity,
-                point: from_rapier_vec3(projection.point),
-                is_inside: projection.is_inside,
-                normal,
-                distance,
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            super::phys_v2_query::closest_point(self, scope, point, max_distance)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            self.with_scope(scope, |pipeline| {
+                let (handle, projection) =
+                    pipeline.project_point(to_rapier_vec3(point), max_distance, true)?;
+                let entity = self.entity_of_collider(self.query_owner(handle))?;
+                let collider = self.colliders.get(handle)?;
+                let (normal, distance) = surface_normal_and_distance(collider, point);
+                if !distance.is_finite() {
+                    return None;
+                }
+                Some(PointHitRecord {
+                    entity,
+                    point: from_rapier_vec3(projection.point),
+                    is_inside: projection.is_inside,
+                    normal,
+                    distance,
+                })
             })
-        })
+        }
     }
 }
 
@@ -1084,6 +1296,7 @@ const HEIGHTFIELD_EDGE_SLACK: f32 = 1.0e-5;
 /// whose `cast_ray` reports nothing, [`heightfield_vertical_hit`]'s answer, as
 /// `(collider, time of impact, world normal)`. Empty for a ray that is not exactly vertical, so
 /// every other query is the pipeline's, bit for bit.
+#[cfg_attr(all(feature = "phys_v2", not(feature = "rapier")), allow(dead_code))]
 fn heightfield_line_hits(
     pipeline: &rapier3d::pipeline::QueryPipeline<'_>,
     ray: &Ray,

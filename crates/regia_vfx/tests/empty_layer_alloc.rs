@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Heap allocations of a frame with an empty VFX layer (ADR-2585): once the layer's warm frames
 //! are done, a steady frame with the layer and nothing in it allocates what the same frame
-//! without the layer does. The DO27 chase measured +181 allocations per frame for the empty
+//! without the layer does. The partner game chase measured +181 allocations per frame for the empty
 //! layer (`docs/perf-log.md`, `vfx-layer`): its simulate pass, the HDR copy for it and its decal
 //! and HDR passes ran every frame.
 //!

@@ -5,7 +5,7 @@
 //! scenes (cold first launch, a replay, a clean quit) once per quality profile on the card the
 //! caller already selected, and writes one summary row per profile and scene to `sweep.csv` and
 //! `sweep.json` under `--out`. `maintainer-scripts/nightly-sweep.sh` wraps it with the build machines'
-//! card lock convention. Each scene is a child `do27_chase`, so a crash fails one row only.
+//! card lock convention. Each scene is a child `partner_chase`, so a crash fails one row only.
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -32,10 +32,10 @@ pub struct NightlyArgs {
     /// Write the planned rows without building or launching anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// `do27_chase` binary. When omitted, this builds `-p lookdev --bin do27_chase --release`.
+    /// `partner_chase` binary. When omitted, this builds `-p lookdev --bin partner_chase --release`.
     #[arg(long)]
     pub bin: Option<PathBuf>,
-    /// DO27 content directory. When omitted, `REGIA_DO27_CONTENT` is used.
+    /// Partner content directory. When omitted, `REGIA_PARTNER_CONTENT` is used.
     #[arg(long)]
     pub content: Option<PathBuf>,
     /// Per-launch ceiling in seconds (`timeout`).
@@ -43,7 +43,7 @@ pub struct NightlyArgs {
     pub timeout_seconds: u64,
 }
 
-/// One standard quality profile: a name and the extra `do27_chase` arguments it adds.
+/// One standard quality profile: a name and the extra `partner_chase` arguments it adds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     /// Name in the CSV (`high`).
@@ -96,7 +96,7 @@ pub const PROFILES_1080P: &[Profile] = &[
     },
 ];
 
-/// Metres of the Switchbacks chase route (`do27_chase` measures it from the map; this is the
+/// Metres of the Switchbacks chase route (`partner_chase` measures it from the map; this is the
 /// shipped map's length, 1728 m).
 pub const SWITCHBACKS_ROUTE_M: f64 = 1728.0;
 
@@ -450,21 +450,21 @@ fn ensure_bin(workspace: &Path, bin: Option<&Path>) -> Result<PathBuf> {
         if bin.is_file() {
             return Ok(bin.to_path_buf());
         }
-        bail!("{} is not a do27_chase binary", bin.display());
+        bail!("{} is not a partner_chase binary", bin.display());
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(workspace)
-        .args(["build", "--release", "-p", "lookdev", "--bin", "do27_chase"])
+        .args(["build", "--release", "-p", "lookdev", "--bin", "partner_chase"])
         .status()
-        .context("building do27_chase")?;
+        .context("building partner_chase")?;
     if !status.success() {
-        bail!("building do27_chase failed");
+        bail!("building partner_chase failed");
     }
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"));
-    let path = target.join("release/do27_chase");
+    let path = target.join("release/partner_chase");
     if !path.is_file() {
         bail!("{} was not produced", path.display());
     }
@@ -508,10 +508,10 @@ pub fn run(args: &NightlyArgs, workspace: &Path) -> Result<ExitCode> {
         let content = args
             .content
             .clone()
-            .or_else(|| std::env::var_os("REGIA_DO27_CONTENT").map(PathBuf::from))
+            .or_else(|| std::env::var_os("REGIA_PARTNER_CONTENT").map(PathBuf::from))
             .filter(|path| path.is_dir());
         let Some(content) = content else {
-            bail!("no DO27 content directory: pass --content or set REGIA_DO27_CONTENT");
+            bail!("no partner content directory: pass --content or set REGIA_PARTNER_CONTENT");
         };
         let bin = ensure_bin(workspace, args.bin.as_deref())?;
         rows = execute(args, workspace, &bin, &content, &jobs)?;
@@ -540,7 +540,7 @@ fn join_note(note: &str, extra: &str) -> String {
     }
 }
 
-/// The directory each child `do27_chase` runs in: the workspace, or `out` when the workspace is
+/// The directory each child `partner_chase` runs in: the workspace, or `out` when the workspace is
 /// not on this machine (a copied `xtask` binary on a test box without the source tree, whose
 /// compile-time workspace path does not exist there).
 #[must_use]
@@ -592,7 +592,7 @@ fn execute(
             .arg(bin)
             .args(&job.args)
             .current_dir(cwd)
-            .env("REGIA_DO27_CONTENT", content)
+            .env("REGIA_PARTNER_CONTENT", content)
             .env("REGIA_PIPELINE_CACHE_DIR", &cache_dir)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))

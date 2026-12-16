@@ -27,11 +27,14 @@ pub use host::{
     CONTENT_BASE_URL_ENV, CONTENT_HOST_FILE, CONTENT_HOST_FORMAT_VERSION, ContentHost,
     content_host_schema_fingerprint, pick_base_url, resolve_base_url,
 };
+#[cfg(feature = "content-signing")]
+pub use http::DownloadError;
 pub use http::{
-    CONTENT_ALLOW_HTTP_ENV, FetchedManifest, HttpClient, HttpSource, HttpUrl, ServeStats, fetch_manifest,
-    fetch_manifest_trusted, fetch_manifest_with, plain_http_allowed_by_env, serve_connection, serve_dir,
-    serve_dir_loopback,
+    CONTENT_ALLOW_HTTP_ENV, FetchedChunkEntry, FetchedManifest, HttpClient, HttpSource, HttpUrl, ServeStats,
+    fetch_manifest, fetch_manifest_trusted, fetch_manifest_with, fetch_signed_chunk_entry,
+    plain_http_allowed_by_env, serve_connection, serve_dir, serve_dir_loopback,
 };
+pub use http::{GetOptions, HttpResponse, MAX_REDIRECTS};
 pub use manager::{
     ChunkStateChanged, ContentFault, ContentManager, ContentPlugin, ContentScanCounts, ContentSettings,
     METERED_POLL_TICKS, ManifestUpdate, MeteredProbe, NetworkCost, RequestId, RequestOptions,
@@ -40,13 +43,14 @@ pub use manager::{
     reset_content_state_key_allocs,
 };
 pub use manifest::{
-    BASE_CHUNK, CHUNK_ENTRY_SUFFIX, CHUNK_FILE_EXTENSION, CHUNK_MAP_FILE, CHUNK_MAP_FORMAT_VERSION,
-    CHUNK_MAP_MAGIC, CONTENT_MANIFEST_FILE, CONTENT_MANIFEST_FORMAT_VERSION, CONTENT_STATE_FILE,
-    CONTENT_STATE_FORMAT_VERSION, ChunkEntry, ChunkMap, ContentManifest, ContentState, DLC_CHUNK_MAP_SUFFIX,
-    Delivery, InstalledChunk, MAX_BUILD_ID_LEN, MAX_CHUNK_NAME_LEN, chunk_entry_clones,
+    ADOPTED_MANIFEST_FILE, ADOPTED_PACKAGED_HASH_FILE, ADOPTED_SIGNATURE_FILE, BASE_CHUNK,
+    CHUNK_ENTRY_SUFFIX, CHUNK_FILE_EXTENSION, CHUNK_MAP_FILE, CHUNK_MAP_FORMAT_VERSION, CHUNK_MAP_MAGIC,
+    CONTENT_MANIFEST_FILE, CONTENT_MANIFEST_FORMAT_VERSION, CONTENT_STATE_FILE, CONTENT_STATE_FORMAT_VERSION,
+    ChunkEntry, ChunkMap, ContentManifest, ContentState, DLC_CHUNK_MAP_SUFFIX, Delivery, InstalledChunk,
+    MAX_BUILD_ID_LEN, MAX_CHUNK_NAME_LEN, MAX_MANIFEST_FILE_BYTES, chunk_entry_clones,
     chunk_map_schema_fingerprint, content_manifest_migration_sources, content_manifest_schema_fingerprint,
-    content_state_migration_sources, content_state_schema_fingerprint, hash_file, mount_order, pack_name,
-    reset_chunk_entry_clones, validate_build_id, validate_chunk_name,
+    content_state_migration_sources, content_state_schema_fingerprint, hash_file, migrate_content_manifest,
+    mount_order, pack_name, reset_chunk_entry_clones, validate_build_id, validate_chunk_name,
 };
 pub use source::{
     ChunkSource, DirSource, LocalSource, RESUME_BLOCK, SourceStatus, Transfer, TransferStep, block_hashes,
@@ -55,11 +59,12 @@ pub use store::{PackStore, PlatformPackStore, STORE_UNKNOWN_STATUS, StorePackSou
 #[cfg(feature = "content-signing")]
 pub use trust::SigningKey;
 pub use trust::{
-    CONTENT_SIGNATURE_FILE, CONTENT_SIGNATURE_FORMAT_VERSION, CONTENT_TRUST_FILE,
-    CONTENT_TRUST_FORMAT_VERSION, ContentSignature, ContentTrust, MAX_SIGNATURE_BYTES, MAX_TRUSTED_KEYS,
-    PUBLIC_KEY_PREFIX, SIGNATURE_ALGORITHM, SIGNATURE_DOMAIN, SIGNING_KEY_HEADER, SignatureCheck,
-    SignaturePolicy, check_manifest_signature, content_signature_schema_fingerprint,
-    content_trust_schema_fingerprint, format_public_key, key_id, parse_public_key, signed_message,
+    CHUNK_ENTRY_SIGNATURE_DOMAIN, CONTENT_SIGNATURE_FILE, CONTENT_SIGNATURE_FORMAT_VERSION,
+    CONTENT_TRUST_FILE, CONTENT_TRUST_FORMAT_VERSION, ContentSignature, ContentTrust, MAX_SIGNATURE_BYTES,
+    MAX_TRUSTED_KEYS, PUBLIC_KEY_PREFIX, SIGNATURE_ALGORITHM, SIGNATURE_DOMAIN, SIGNING_KEY_HEADER,
+    SignatureCheck, SignaturePolicy, check_chunk_entry_signature, check_manifest_signature,
+    content_signature_schema_fingerprint, content_trust_schema_fingerprint, format_public_key, key_id,
+    parse_public_key, signed_message,
 };
 pub use why::{
     CHUNK_WHY_FILE, CHUNK_WHY_FORMAT_VERSION, CHUNK_WHY_MAGIC, ChunkWhy, WhyAnswer, WhyReason, WhyRecord,
@@ -189,6 +194,14 @@ pub enum ContentError {
         /// Newest version this build reads.
         supported: u32,
     },
+    /// A verified manifest's `sequence` is below the one already running (ADR-14077).
+    #[error("content manifest sequence {found} is older than the running sequence {running}")]
+    ManifestRollback {
+        /// Sequence of the running manifest.
+        running: u64,
+        /// Sequence of the fetched manifest.
+        found: u64,
+    },
     /// Unknown chunk name.
     #[error("chunk {0:?} not found")]
     ChunkNotFound(String),
@@ -268,6 +281,7 @@ impl ContentError {
         match self {
             Self::ManifestMissing => "manifest_missing",
             Self::ManifestVersion { .. } => "manifest_version",
+            Self::ManifestRollback { .. } => "content_manifest_rollback",
             Self::ChunkNotFound(_) => "chunk_not_found",
             Self::AssetNotFound(_) => "asset_not_found",
             Self::ChunkNotInstalled(_) => "chunk_not_installed",

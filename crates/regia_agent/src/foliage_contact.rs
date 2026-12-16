@@ -164,20 +164,18 @@ pub(crate) fn push(world: &mut World, params: &Value) -> Result<Value, RpcError>
             _ => return Err(RpcError::wrong_type("ticks", "an integer in 1..=3600")),
         },
     };
-    let drive = match crate::params::opt_str(map, "drive")
-        .map_err(|_| RpcError::wrong_type("drive", "driven or passive"))?
-    {
+    let bad_drive = || RpcError::wrong_type("drive", "driven or passive");
+    let drive = match crate::params::opt_str(map, "drive").map_err(|_| bad_drive())? {
         None | Some("driven") => PusherDrive::Driven,
         Some("passive") => PusherDrive::Passive,
-        _ => return Err(RpcError::wrong_type("drive", "driven or passive")),
+        Some(_) => return Err(bad_drive()),
     };
-    let rank = match crate::params::opt_str(map, "rank")
-        .map_err(|_| RpcError::wrong_type("rank", "player, character or body"))?
-    {
+    let bad_rank = || RpcError::wrong_type("rank", "player, character or body");
+    let rank = match crate::params::opt_str(map, "rank").map_err(|_| bad_rank())? {
         None | Some("player") => PusherRank::Player,
         Some("character") => PusherRank::Character,
         Some("body") => PusherRank::Body,
-        _ => return Err(RpcError::wrong_type("rank", "player, character or body")),
+        Some(_) => return Err(bad_rank()),
     };
     let strength = number(map, "strength", 1.0, 0.0, 10.0)? as f32;
     if !world.contains_resource::<FoliageContactState>() {

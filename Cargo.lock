@@ -282,7 +282,7 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "anim_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "png 0.18.1",
  "regia_agent",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "arena"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "png 0.18.1",
  "regia",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "arena_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "arena",
  "regia",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "audio_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crossbeam-channel",
  "regia",
@@ -993,7 +993,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "000bc467d1b344b6609fcf217a9b08d349d49c8e85dc4179fb7656f2b6e3db47"
 dependencies = [
  "critical-section",
- "foldhash",
+ "foldhash 0.2.0",
  "futures-channel",
  "futures-lite",
  "hashbrown 0.16.1",
@@ -1029,7 +1029,7 @@ dependencies = [
  "disqualified",
  "downcast-rs 2.0.2",
  "erased-serde",
- "foldhash",
+ "foldhash 0.2.0",
  "glam 0.33.12",
  "indexmap",
  "serde",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "bike_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_physics",
 ]
@@ -1130,7 +1130,6 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -1251,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "boot_probe"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "postcard",
  "regia",
@@ -1948,7 +1947,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crowd_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_animation",
  "regia_asset",
@@ -1969,6 +1968,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "csv"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52cd9d68cf7efc6ddfaaee42e7288d3a99d613d4b50f76ce9827ae0c6e14f938"
+dependencies = [
+ "csv-core",
+ "itoa",
+ "ryu",
+ "serde_core",
+]
+
+[[package]]
+name = "csv-core"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704a3c26996a80471189265814dbc2c257598b96b8a7feae2d31ace646bb9782"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -2140,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "dedicated_server"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_scene",
@@ -2191,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "destruction_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "png 0.18.1",
  "regia",
@@ -2431,6 +2451,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_extras"
+version = "0.36.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05cbdc785020861553f230f23d330ba1fb72613b9d8e0e457f3bdc8ba6db6dcf"
+dependencies = [
+ "ahash",
+ "egui",
+ "enum-map",
+ "itertools 0.15.0",
+ "log",
+ "profiling",
+]
+
+[[package]]
+name = "egui_kittest"
+version = "0.36.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb3f3effb2726fee23449293e67acbf6cc6ce35525b1722bd5743bb348114d5"
+dependencies = [
+ "egui",
+ "kittest",
+ "log",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2485,6 +2532,26 @@ name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
+
+[[package]]
+name = "enum-map"
+version = "2.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6866f3bfdf8207509a033af1a75a7b08abda06bbaaeae6669323fd5a097df2e9"
+dependencies = [
+ "enum-map-derive",
+]
+
+[[package]]
+name = "enum-map-derive"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f282cfdfe92516eb26c2af8589c274c7c17681f5ecc03c18255fe741c6aa64eb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "enum_dispatch"
@@ -2690,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "ext_fixture"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_app",
  "regia_dylib",
@@ -2745,6 +2812,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "filetime"
+version = "0.2.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2769,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "flight_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_agent",
@@ -2844,6 +2921,12 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
+name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "foldhash"
@@ -3202,7 +3285,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed4a1bb24121291d27230c1b1b44e07d6a9b28cefdb32fe1581dfb84e14f940a"
 dependencies = [
  "bytemuck",
- "foldhash",
+ "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "log",
  "peniko",
@@ -3370,13 +3453,22 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "foldhash 0.1.5",
+]
+
+[[package]]
+name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash",
+ "foldhash 0.2.0",
  "serde",
  "serde_core",
 ]
@@ -3387,7 +3479,7 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "foldhash",
+ "foldhash 0.2.0",
  "serde",
  "serde_core",
 ]
@@ -3435,7 +3527,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello_window"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "js-sys",
  "regia",
@@ -3448,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "hello_window_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "hello_window",
  "regia",
@@ -3468,7 +3560,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hot_fixture"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_app",
  "regia_dylib",
@@ -3501,7 +3593,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hud_draw2d"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_app",
@@ -3840,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "input_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_app",
  "regia_core",
@@ -4064,6 +4156,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kittest"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90ceaa75eb0036a32b6b9833962eb18137449e9817e2e586006471925b727fd5"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer 0.35.0",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4216,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "lightmap_device"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_core",
@@ -4228,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "lightmap_device_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "lightmap_device",
  "regia",
@@ -4275,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "lockstep_toy"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_test_utils",
@@ -4323,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "lookdev"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "libc",
@@ -4745,7 +4847,7 @@ dependencies = [
 
 [[package]]
 name = "mm_locomotion"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_agent",
  "regia_animation",
@@ -4879,7 +4981,7 @@ dependencies = [
 
 [[package]]
 name = "nav_world_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_agent",
@@ -4926,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "net_game"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crossbeam-channel",
  "png 0.18.1",
@@ -5002,6 +5104,15 @@ name = "noop_proc_macro"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
+
+[[package]]
+name = "normpath"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b11ce00d2594068e8a27c9146fdc5cf9f3ac38eb42c7cd34d05fea618873ac9f"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "notify"
@@ -5587,6 +5698,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "opener"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c826edd923022c3907477383fc77708fa68807170754fe7be1fd3496c57a1f1c"
+dependencies = [
+ "normpath",
+ "url",
+ "windows-sys 0.61.2",
+ "zbus",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5727,7 +5850,7 @@ dependencies = [
  "downcast-rs 2.0.2",
  "either",
  "ena",
- "foldhash",
+ "foldhash 0.2.0",
  "glamx",
  "hashbrown 0.17.1",
  "indexmap",
@@ -5756,7 +5879,7 @@ dependencies = [
  "downcast-rs 2.0.2",
  "either",
  "ena",
- "foldhash",
+ "foldhash 0.2.0",
  "glamx",
  "hashbrown 0.17.1",
  "indexmap",
@@ -5833,6 +5956,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "petgraph"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
+dependencies = [
+ "fixedbitset",
+ "hashbrown 0.15.5",
+ "indexmap",
+ "serde",
+]
+
+[[package]]
 name = "phf"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5877,7 +6012,7 @@ dependencies = [
 
 [[package]]
 name = "physics_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_agent",
@@ -6111,16 +6246,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
-name = "prettyplease"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
-dependencies = [
- "proc-macro2",
- "syn 3.0.6",
-]
-
-[[package]]
 name = "primal-check"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6209,7 +6334,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_biomes"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "procgen_common",
  "regia_agent",
@@ -6224,7 +6349,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_common"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_agent",
@@ -6239,7 +6364,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_open_world"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "procgen_common",
  "regia_app",
@@ -6254,7 +6379,7 @@ dependencies = [
 
 [[package]]
 name = "procgen_roads"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "procgen_common",
  "regia_app",
@@ -6268,7 +6393,7 @@ dependencies = [
 
 [[package]]
 name = "product_viewer"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "egui",
@@ -6297,7 +6422,7 @@ dependencies = [
 
 [[package]]
 name = "product_viewer_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "product_viewer",
 ]
@@ -6842,7 +6967,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "regia"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crossbeam-channel",
  "regia_2d",
@@ -6872,6 +6997,7 @@ dependencies = [
  "regia_telemetry",
  "regia_test_utils",
  "regia_ui",
+ "regia_update",
  "regia_world",
  "regia_xr",
  "ron",
@@ -6882,7 +7008,7 @@ dependencies = [
 
 [[package]]
 name = "regia_2d"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "png 0.18.1",
@@ -6903,7 +7029,7 @@ dependencies = [
 
 [[package]]
 name = "regia_agent"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "cosmic-text",
@@ -6925,6 +7051,7 @@ dependencies = [
  "regia_crash",
  "regia_detsim",
  "regia_ecs",
+ "regia_feel",
  "regia_fluid",
  "regia_framework",
  "regia_gen",
@@ -6948,15 +7075,18 @@ dependencies = [
  "regia_terrain",
  "regia_test_utils",
  "regia_ui",
+ "regia_update",
  "regia_vfx",
  "regia_viewer",
  "regia_viewer_pack",
  "regia_viewer_view",
  "regia_web",
+ "regia_web_bridge",
  "regia_world",
  "regia_world_geom",
  "regia_xr",
  "ron",
+ "semver",
  "serde",
  "serde_json",
  "sim_bridge",
@@ -6972,7 +7102,7 @@ dependencies = [
 
 [[package]]
 name = "regia_ai"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_app",
  "regia_asset",
@@ -6995,7 +7125,7 @@ dependencies = [
 
 [[package]]
 name = "regia_animation"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "postcard",
  "regia_app",
@@ -7013,7 +7143,7 @@ dependencies = [
 
 [[package]]
 name = "regia_app"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "criterion",
  "regia_core",
@@ -7026,7 +7156,7 @@ dependencies = [
 
 [[package]]
 name = "regia_asset"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -7058,7 +7188,7 @@ dependencies = [
 
 [[package]]
 name = "regia_asset_pipeline"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7131,7 +7261,7 @@ dependencies = [
 
 [[package]]
 name = "regia_audio"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "audio_thread_priority",
  "block2 0.6.2",
@@ -7166,7 +7296,7 @@ dependencies = [
 
 [[package]]
 name = "regia_cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7187,6 +7317,7 @@ dependencies = [
  "regia_core",
  "regia_crash",
  "regia_ecs",
+ "regia_feel",
  "regia_fluid",
  "regia_framework",
  "regia_input",
@@ -7194,6 +7325,8 @@ dependencies = [
  "regia_media",
  "regia_nav",
  "regia_net",
+ "regia_physics",
+ "regia_platform",
  "regia_procgen",
  "regia_project_upgrade",
  "regia_pt",
@@ -7207,6 +7340,7 @@ dependencies = [
  "regia_terrain",
  "regia_test_utils",
  "regia_ui",
+ "regia_update",
  "regia_vfx",
  "regia_viewer",
  "regia_viewer_pack",
@@ -7231,7 +7365,7 @@ dependencies = [
 
 [[package]]
 name = "regia_configurator"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "regex",
@@ -7241,7 +7375,7 @@ dependencies = [
 
 [[package]]
 name = "regia_core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "android_logger",
  "bevy_tasks",
@@ -7268,7 +7402,7 @@ dependencies = [
 
 [[package]]
 name = "regia_crash"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "rcgen",
  "regia_app",
@@ -7286,7 +7420,7 @@ dependencies = [
 
 [[package]]
 name = "regia_detsim"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "libc",
@@ -7302,7 +7436,7 @@ dependencies = [
 
 [[package]]
 name = "regia_dlss"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ash",
  "bindgen",
@@ -7316,14 +7450,14 @@ dependencies = [
 
 [[package]]
 name = "regia_dylib"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
 ]
 
 [[package]]
 name = "regia_ecs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bevy_ecs",
  "bevy_reflect",
@@ -7339,7 +7473,7 @@ dependencies = [
 
 [[package]]
 name = "regia_editor"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -7348,6 +7482,8 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "egui_dock",
+ "egui_extras",
+ "egui_kittest",
  "glam 0.33.12",
  "gltf",
  "image",
@@ -7357,6 +7493,8 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "opener",
+ "petgraph",
  "png 0.18.1",
  "regex",
  "regia",
@@ -7412,8 +7550,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "regia_feel"
+version = "0.9.1"
+dependencies = [
+ "ron",
+ "serde",
+]
+
+[[package]]
 name = "regia_fluid"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -7430,7 +7576,7 @@ dependencies = [
 
 [[package]]
 name = "regia_framework"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "criterion",
@@ -7478,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "regia_gen"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "regia_asset",
@@ -7491,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "regia_input"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "gilrs",
  "js-sys",
@@ -7514,7 +7660,7 @@ dependencies = [
 
 [[package]]
 name = "regia_looks"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -7529,7 +7675,7 @@ dependencies = [
 
 [[package]]
 name = "regia_macros"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7538,7 +7684,7 @@ dependencies = [
 
 [[package]]
 name = "regia_matgraph"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "naga",
  "png 0.18.1",
@@ -7559,7 +7705,7 @@ dependencies = [
 
 [[package]]
 name = "regia_media"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crossbeam-channel",
  "lewton",
@@ -7585,7 +7731,7 @@ dependencies = [
 
 [[package]]
 name = "regia_nav"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_app",
  "regia_core",
@@ -7603,7 +7749,7 @@ dependencies = [
 
 [[package]]
 name = "regia_nav_det"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_detsim",
  "regia_world_geom",
@@ -7615,7 +7761,7 @@ dependencies = [
 
 [[package]]
 name = "regia_net"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "criterion",
@@ -7660,7 +7806,7 @@ dependencies = [
 
 [[package]]
 name = "regia_net_soak"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "regia_core",
@@ -7676,7 +7822,7 @@ dependencies = [
 
 [[package]]
 name = "regia_phys_core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bevy_tasks",
  "libm",
@@ -7686,7 +7832,7 @@ dependencies = [
 
 [[package]]
 name = "regia_physics"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "rapier2d",
@@ -7697,6 +7843,7 @@ dependencies = [
  "regia_core",
  "regia_detsim",
  "regia_ecs",
+ "regia_feel",
  "regia_phys_core",
  "regia_scene",
  "regia_terrain",
@@ -7709,7 +7856,7 @@ dependencies = [
 
 [[package]]
 name = "regia_pick"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_asset",
  "regia_core",
@@ -7722,7 +7869,7 @@ dependencies = [
 
 [[package]]
 name = "regia_platform"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -7742,10 +7889,12 @@ dependencies = [
  "regia_ecs",
  "regia_test_utils",
  "serde",
+ "smithay-client-toolkit 0.19.2",
  "thiserror 2.0.21",
  "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wayland-client",
  "web-sys",
  "windows-sys 0.61.2",
  "winit",
@@ -7753,7 +7902,7 @@ dependencies = [
 
 [[package]]
 name = "regia_procgen"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bevy_tasks",
  "blake3",
@@ -7779,7 +7928,7 @@ dependencies = [
 
 [[package]]
 name = "regia_project_upgrade"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -7832,7 +7981,7 @@ dependencies = [
 
 [[package]]
 name = "regia_pt"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "naga",
@@ -7858,7 +8007,7 @@ dependencies = [
 
 [[package]]
 name = "regia_quick"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -7880,7 +8029,7 @@ dependencies = [
 
 [[package]]
 name = "regia_release_chunks"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "regia_core",
@@ -7896,7 +8045,7 @@ dependencies = [
 
 [[package]]
 name = "regia_render"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ash",
  "bevy_mikktspace",
@@ -7942,7 +8091,7 @@ dependencies = [
 
 [[package]]
 name = "regia_rules"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "postcard",
  "regia_detsim",
@@ -7954,7 +8103,7 @@ dependencies = [
 
 [[package]]
 name = "regia_scene"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "postcard",
@@ -7974,7 +8123,7 @@ dependencies = [
 
 [[package]]
 name = "regia_script_lua"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "libc",
  "mlua",
@@ -7997,7 +8146,7 @@ dependencies = [
 
 [[package]]
 name = "regia_steam"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia_agent",
  "regia_app",
@@ -8022,8 +8171,9 @@ dependencies = [
 
 [[package]]
 name = "regia_telemetry"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
+ "csv",
  "lz4_flex",
  "regia_app",
  "regia_core",
@@ -8042,7 +8192,7 @@ dependencies = [
 
 [[package]]
 name = "regia_templates"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -8060,7 +8210,7 @@ dependencies = [
 
 [[package]]
 name = "regia_terrain"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -8090,7 +8240,7 @@ dependencies = [
 
 [[package]]
 name = "regia_test_utils"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "glam 0.33.12",
@@ -8120,7 +8270,7 @@ dependencies = [
 
 [[package]]
 name = "regia_ui"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "accesskit",
  "accesskit_consumer 0.36.0",
@@ -8155,8 +8305,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "regia_update"
+version = "0.9.1"
+dependencies = [
+ "flate2",
+ "regia_app",
+ "regia_asset",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "tar",
+ "tracing",
+]
+
+[[package]]
 name = "regia_vfx"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "png 0.18.1",
@@ -8178,7 +8343,7 @@ dependencies = [
 
 [[package]]
 name = "regia_viewer"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -8191,7 +8356,7 @@ dependencies = [
 
 [[package]]
 name = "regia_viewer_pack"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "flate2",
@@ -8207,7 +8372,7 @@ dependencies = [
 
 [[package]]
 name = "regia_viewer_view"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "serde",
@@ -8215,8 +8380,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "regia_voxel_core"
+version = "0.9.1"
+dependencies = [
+ "blake3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "regia_web"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "js-sys",
@@ -8235,8 +8408,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "regia_web_bridge"
+version = "0.9.1"
+dependencies = [
+ "js-sys",
+ "png 0.18.1",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tungstenite",
+ "uuid",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "regia_web_game"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "js-sys",
  "regia_app",
@@ -8251,7 +8439,7 @@ dependencies = [
 
 [[package]]
 name = "regia_web_jobs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "js-sys",
  "serde",
@@ -8262,7 +8450,7 @@ dependencies = [
 
 [[package]]
 name = "regia_world"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -8284,7 +8472,7 @@ dependencies = [
 
 [[package]]
 name = "regia_world_geom"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "libm",
@@ -8301,7 +8489,7 @@ dependencies = [
 
 [[package]]
 name = "regia_xess"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ash",
  "bindgen",
@@ -8314,7 +8502,7 @@ dependencies = [
 
 [[package]]
 name = "regia_xr"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "openxr",
@@ -8333,7 +8521,7 @@ dependencies = [
 
 [[package]]
 name = "render_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "image",
@@ -8625,6 +8813,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
 name = "safe_arch"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8905,7 +9099,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "showcase"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "image",
  "png 0.18.1",
@@ -8956,7 +9150,7 @@ dependencies = [
 
 [[package]]
 name = "sim_bridge"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "regia_agent",
@@ -8978,7 +9172,7 @@ dependencies = [
 
 [[package]]
 name = "sim_bridge_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "sim_bridge",
@@ -9065,7 +9259,7 @@ dependencies = [
 
 [[package]]
 name = "sky_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "png 0.18.1",
  "regia_render",
@@ -9300,7 +9494,7 @@ checksum = "ae139f051204a4af015d4f0ed3a1f7a51020d03a44c7cf249168c543d88131e9"
 
 [[package]]
 name = "stream_world"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "image",
  "regia",
@@ -9597,6 +9791,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9620,7 +9824,7 @@ dependencies = [
 
 [[package]]
 name = "terrain_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "png 0.18.1",
  "regia_asset",
@@ -9642,7 +9846,7 @@ dependencies = [
 
 [[package]]
 name = "third_person"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "gltf",
  "png 0.18.1",
@@ -10164,7 +10368,7 @@ dependencies = [
 
 [[package]]
 name = "ui_gallery"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -10182,7 +10386,7 @@ dependencies = [
 
 [[package]]
 name = "ui_gallery_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "ui_gallery",
@@ -10317,6 +10521,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -10406,7 +10611,7 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "vehicle_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "png 0.18.1",
  "regia",
@@ -10456,7 +10661,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfx_lab"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "glam 0.33.12",
  "png 0.18.1",
@@ -10476,7 +10681,7 @@ dependencies = [
 
 [[package]]
 name = "vfx_lab_android"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regia",
  "vfx_lab",
@@ -11564,7 +11769,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "bevy_ecs",
@@ -11593,6 +11798,7 @@ dependencies = [
  "regia_cli",
  "regia_configurator",
  "regia_core",
+ "regia_feel",
  "regia_fluid",
  "regia_framework",
  "regia_input",
@@ -11613,6 +11819,7 @@ dependencies = [
  "regia_terrain",
  "regia_test_utils",
  "regia_ui",
+ "regia_update",
  "regia_vfx",
  "regia_viewer",
  "regia_viewer_pack",
@@ -11962,6 +12169,7 @@ dependencies = [
  "endi",
  "enumflags2",
  "serde",
+ "url",
  "winnow",
  "zcheapstr",
  "zvariant_derive",

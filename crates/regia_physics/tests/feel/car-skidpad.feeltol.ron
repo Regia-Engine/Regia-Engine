@@ -1,0 +1,14 @@
+// car-skidpad: the proving skid-pad circle. Drivers notice the grip the car holds in the steady
+// turn. Limits: ADR-14792.
+(
+    format_version: 1,
+    alignment: SameTicks,
+    channels: {
+        "lateral_g": (abs: 0.01, rel: 0.01),
+    },
+    metrics: [
+        (name: "peak_lateral_g", kind: Peak, channel: "lateral_g", abs: 0.0, rel: 0.02),
+        (name: "steady_lateral_g", kind: MeanOver(from_s: 5.0, to_s: 15.0), channel: "lateral_g", abs: 0.0, rel: 0.02),
+        (name: "steady_speed", kind: MeanOver(from_s: 5.0, to_s: 15.0), channel: "speed", abs: 0.0, rel: 0.02),
+    ],
+)

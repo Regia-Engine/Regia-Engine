@@ -53,6 +53,24 @@ fn display() -> Result<PrivateDisplay, &'static str> {
     PrivateDisplay::start().ok_or("no Xvfb")
 }
 
+/// The `WM_CLASS` value (`"instance", "class"`) of the top-level window titled `title` on
+/// `display`, read with `xprop`; `None` when `xprop` is not installed.
+fn window_class(display: &PrivateDisplay, title: &str) -> Option<String> {
+    let output = Command::new("xprop")
+        .arg("-display")
+        .arg(display.display())
+        .arg("-name")
+        .arg(title)
+        .arg("WM_CLASS")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let value = text
+        .split_once(" = ")
+        .map_or_else(|| text.trim().to_owned(), |(_, value)| value.trim().to_owned());
+    Some(value)
+}
+
 /// The editor on `display`, with `scratch` as its project and home: nothing it saves is shared
 /// with another run, and its agent endpoint is not in the source tree.
 fn editor(display: &PrivateDisplay, scratch: &Path) -> Command {
@@ -221,6 +239,15 @@ fn the_play_window_opens_presents_and_closes_on_a_real_window_system() {
     assert_eq!(state["play_window"]["open"], true, "{state}");
     assert_eq!(state["play_window"]["error"], serde_json::Value::Null, "{state}");
     assert_eq!(state["play_window"]["title"], "Regia Engine Play", "{state}");
+    // The window's identity as the window system sees it: the Wayland app_id and the X11
+    // `WM_CLASS` come from one name, so the X server's copy checks both.
+    match window_class(&display, "Regia Engine Play") {
+        Some(class) => assert_eq!(
+            class, "\"regia.editor-play\", \"regia.editor-play\"",
+            "the play window's WM_CLASS (instance, class)"
+        ),
+        None => eprintln!("skip the play window's WM_CLASS check: no xprop"),
+    }
 
     call(
         &mut client,

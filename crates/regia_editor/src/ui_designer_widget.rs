@@ -34,6 +34,8 @@ pub enum FieldType {
     Char,
     /// One of a fixed list of words (a text input's filter, `.ui.ron` v11).
     Choice(&'static [&'static str]),
+    /// A list of whole numbers `>= 0` (a list's authored selection, `.ui.ron` v13).
+    IndexList,
     /// Any value as JSON (menu entries, scoreboard columns).
     Json,
 }
@@ -50,6 +52,10 @@ enum Slot {
     /// One field of the optional struct at a tuple index (`text_input("", false, (max_chars: 4))`,
     /// v11): absent reads as the field's default, and an all-default struct is not written.
     IndexKey(usize, &'static str),
+    /// The name of a `named` text-input filter in the options struct at a tuple index (`.ui.ron`
+    /// v13): reads the name or none, a name writes `filter: named("…")` and none clears the
+    /// filter back to `any`.
+    NamedFilter(usize),
 }
 
 /// One typed field of a widget kind.
@@ -67,12 +73,16 @@ const fn f(key: &'static str, ty: FieldType, slot: Slot) -> WidgetField {
 }
 
 use FieldType::{
-    Bool, Char, Choice, Integer, Json, Number, OptionalIndex, OptionalText, Rect4, Text, TextList,
+    Bool, Char, Choice, IndexList, Integer, Json, Number, OptionalIndex, OptionalText, Rect4, Text, TextList,
 };
-use Slot::{Index, IndexKey, Key, Whole};
+use Slot::{Index, IndexKey, Key, NamedFilter, Whole};
 
-/// The `.ui.ron` names of a text input's filter (`regia_ui::authoring::TextFilterDef`).
+/// The `.ui.ron` names of a text input's built-in filters (`regia_ui::authoring::TextFilterDef`);
+/// a registered rule is set by name through the `filter_name` field (v13).
 pub const TEXT_FILTERS: &[&str] = &["any", "integer", "numeric"];
+
+/// The `.ui.ron` names of a list's selection mode (`regia_ui::authoring::ListSelectModeDef`, v13).
+pub const LIST_SELECTION_MODES: &[&str] = &["none", "single", "multi"];
 
 const TOGGLE: &[WidgetField] = &[f("checked", Bool, Whole)];
 const SLIDER: &[WidgetField] = &[
@@ -89,6 +99,7 @@ const TEXT_INPUT: &[WidgetField] = &[
     f("secret", Char, IndexKey(2, "secret")),
     f("read_only", Bool, IndexKey(2, "read_only")),
     f("filter", Choice(TEXT_FILTERS), IndexKey(2, "filter")),
+    f("filter_name", OptionalText, NamedFilter(2)),
 ];
 const DROPDOWN: &[WidgetField] = &[
     f("options", TextList, Index(0)),
@@ -98,7 +109,16 @@ const TAB_BAR: &[WidgetField] = &[f("tabs", TextList, Index(0)), f("active", Int
 const MODAL: &[WidgetField] = &[f("open", Bool, Index(0)), f("close_on_cancel", Bool, Index(1))];
 const TOOLTIP: &[WidgetField] = &[f("text", Text, Index(0)), f("delay", Number, Index(1))];
 const SCROLL: &[WidgetField] = &[f("inertia", Number, Index(0)), f("scrollbar", Bool, Index(1))];
-const LIST: &[WidgetField] = &[f("items", Integer, Index(0)), f("row_height", Number, Index(1))];
+const LIST: &[WidgetField] = &[
+    f("items", Integer, Index(0)),
+    f("row_height", Number, Index(1)),
+    f(
+        "selection_mode",
+        Choice(LIST_SELECTION_MODES),
+        IndexKey(2, "mode"),
+    ),
+    f("selected", IndexList, IndexKey(2, "selected")),
+];
 const STICK: &[WidgetField] = &[f("action", Text, Index(0)), f("radius", Number, Index(1))];
 const V_BUTTON: &[WidgetField] = &[f("action", Text, Whole)];
 const MENU: &[WidgetField] = &[f("entries", Json, Whole)];
@@ -288,6 +308,12 @@ pub fn widget_field(widget: &WidgetDef, key: &str) -> Result<Value, DesignerErro
             .and_then(|options| options.get(k))
             .cloned()
             .unwrap_or_else(|| default_of(field.ty)),
+        NamedFilter(i) => payload
+            .get(i)
+            .and_then(|options| options.get("filter"))
+            .and_then(|filter| filter.get("named"))
+            .cloned()
+            .unwrap_or(Value::Null),
     })
 }
 
@@ -299,7 +325,7 @@ fn default_of(ty: FieldType) -> Value {
         Choice(words) => words.first().map_or(Value::Null, |w| Value::from(*w)),
         Number => Value::from(0.0),
         Text => Value::from(""),
-        TextList => Value::Array(Vec::new()),
+        TextList | IndexList => Value::Array(Vec::new()),
         OptionalIndex | OptionalText | Rect4 | Char | Json => Value::Null,
     }
 }
@@ -338,41 +364,75 @@ pub fn set_widget_field(widget: &WidgetDef, key: &str, value: Value) -> Result<W
                 ));
             }
         },
-        IndexKey(i, k) => {
-            let Some(items) = payload.as_array_mut() else {
-                return Err(DesignerError::new(
-                    "bad_value",
-                    format!("{name}.{key}: not a tuple"),
-                ));
-            };
-            if items.len() < i {
-                return Err(DesignerError::new(
-                    "bad_value",
-                    format!("{name}.{key}: no slot {i}"),
-                ));
-            }
-            if items.len() == i {
-                items.push(Value::Object(Default::default()));
-            }
-            match items.get_mut(i).and_then(Value::as_object_mut) {
-                // `null` resets the option to its default.
-                Some(map) if value.is_null() => {
-                    map.remove(k);
-                }
-                Some(map) => {
-                    map.insert(k.to_owned(), value);
-                }
-                None => {
+        IndexKey(i, k) => set_option(payload, name, key, i, k, value)?,
+        NamedFilter(i) => {
+            // A name is `named("…")`; none or an empty name clears a named filter back to the
+            // default (`any`) and leaves a built-in one (`integer`, `numeric`) as it is.
+            let named_now = payload
+                .get(i)
+                .and_then(|options| options.get("filter"))
+                .is_some_and(|filter| filter.get("named").is_some());
+            let filter = match value {
+                Value::Null if !named_now => return Ok(widget.clone()),
+                Value::String(n) if n.trim().is_empty() && !named_now => return Ok(widget.clone()),
+                Value::Null => Value::Null,
+                Value::String(n) if n.trim().is_empty() => Value::Null,
+                Value::String(n) => serde_json::json!({ "named": n.trim() }),
+                other => {
                     return Err(DesignerError::new(
                         "bad_value",
-                        format!("{name}.{key}: slot {i} is not a struct"),
+                        format!("{name}.{key}: a filter name is text or null, not {other}"),
                     ));
                 }
-            }
+            };
+            set_option(payload, name, key, i, "filter", filter)?;
         }
     }
     serde_json::from_value::<WidgetDef>(json)
         .map_err(|e| DesignerError::new("bad_value", format!("widget.{key}: {e}")))
+}
+
+/// Sets field `k` of the optional options struct at tuple index `i` of `payload` (`null` removes
+/// it, so the field reads as its default); the struct is appended when the tuple stops before it.
+fn set_option(
+    payload: &mut Value,
+    name: &str,
+    key: &str,
+    i: usize,
+    k: &str,
+    value: Value,
+) -> Result<(), DesignerError> {
+    let Some(items) = payload.as_array_mut() else {
+        return Err(DesignerError::new(
+            "bad_value",
+            format!("{name}.{key}: not a tuple"),
+        ));
+    };
+    if items.len() < i {
+        return Err(DesignerError::new(
+            "bad_value",
+            format!("{name}.{key}: no slot {i}"),
+        ));
+    }
+    if items.len() == i {
+        items.push(Value::Object(Default::default()));
+    }
+    match items.get_mut(i).and_then(Value::as_object_mut) {
+        // `null` resets the option to its default.
+        Some(map) if value.is_null() => {
+            map.remove(k);
+        }
+        Some(map) => {
+            map.insert(k.to_owned(), value);
+        }
+        None => {
+            return Err(DesignerError::new(
+                "bad_value",
+                format!("{name}.{key}: slot {i} is not a struct"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every widget kind the format has, with a sample of each (the typed rows' test matrix and the
@@ -392,7 +452,7 @@ pub fn sample_widgets() -> Vec<WidgetDef> {
         WidgetDef::Modal(false, true),
         WidgetDef::Tooltip("Tip".into(), 0.5),
         WidgetDef::Scroll(0.3, true),
-        WidgetDef::List(0, 32.0),
+        WidgetDef::List(0, 32.0, Default::default()),
         WidgetDef::Focusable,
         WidgetDef::Stick("move".into(), 60.0),
         WidgetDef::VButton("jump".into()),
@@ -445,6 +505,10 @@ pub fn changed_value(ty: FieldType, current: &Value) -> Value {
             _ => Value::Null,
         },
         TextList => json!(["Red", "Green", "Blue"]),
+        IndexList => match current {
+            Value::Array(a) if !a.is_empty() => json!([]),
+            _ => json!([1, 3]),
+        },
         Rect4 => match current {
             Value::Null => json!([-10.0, -20.0, 10.0, 20.0]),
             _ => Value::Null,
@@ -538,6 +602,13 @@ mod tests {
                         }
                         items[i][k] = value.clone();
                     }
+                    NamedFilter(i) => {
+                        let items = payload.as_array_mut().expect("a tuple");
+                        if items.len() == i {
+                            items.push(json!({}));
+                        }
+                        items[i]["filter"] = json!({ "named": value.clone() });
+                    }
                 }
                 let by_json = save(DesignOp::Set {
                     node: vec![0],
@@ -560,7 +631,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 65, "every typed field of every kind");
+        assert_eq!(checked, 68, "every typed field of every kind");
     }
 
     /// A value of the wrong shape is refused and an unknown field names the kind's fields.
@@ -604,8 +675,75 @@ mod tests {
             ("secret", json!("ab")),
             ("filter", json!("hex")),
             ("max_chars", json!(-1)),
+            ("filter_name", json!(7)),
         ] {
             let e = set_widget_field(&input, key, bad).expect_err("bad value");
+            assert_eq!(e.code, "bad_value", "{key}");
+        }
+    }
+
+    #[test]
+    fn text_input_filter_name_writes_named_and_clears_back_to_any() {
+        let input = WidgetDef::TextInput("PIN".into(), false, Default::default());
+        assert_eq!(widget_field(&input, "filter_name").expect("read"), Value::Null);
+        let pin = set_widget_field(&input, "filter_name", json!(" pin ")).expect("set");
+        assert_eq!(
+            serde_json::to_value(&pin).expect("json"),
+            json!({ "text_input": ["PIN", false, { "filter": { "named": "pin" } }] }),
+            "the name is trimmed and written as named(\"pin\")"
+        );
+        assert_eq!(widget_field(&pin, "filter_name").expect("read"), json!("pin"));
+        assert_eq!(
+            widget_field(&pin, "filter").expect("read"),
+            json!({ "named": "pin" })
+        );
+        let back = set_widget_field(&pin, "filter_name", json!("")).expect("clear");
+        assert_eq!(back, input, "an empty name clears the named filter");
+        let back = set_widget_field(&pin, "filter_name", Value::Null).expect("clear");
+        assert_eq!(back, input, "null clears the named filter");
+        // Clearing the name leaves a built-in filter alone.
+        let digits = set_widget_field(&input, "filter", json!("integer")).expect("set");
+        assert_eq!(
+            set_widget_field(&digits, "filter_name", Value::Null).expect("noop"),
+            digits
+        );
+        // Choosing a built-in filter replaces the name.
+        let any = set_widget_field(&pin, "filter", json!("numeric")).expect("set");
+        assert_eq!(widget_field(&any, "filter_name").expect("read"), Value::Null);
+    }
+
+    #[test]
+    fn list_selection_fields_read_defaults_and_write_back_short() {
+        let list = WidgetDef::List(20, 32.0, Default::default());
+        assert_eq!(
+            widget_field(&list, "selection_mode").expect("read"),
+            json!("none")
+        );
+        assert_eq!(widget_field(&list, "selected").expect("read"), json!([]));
+        let picked = set_widget_field(&list, "selection_mode", json!("multi")).expect("set");
+        let picked = set_widget_field(&picked, "selected", json!([1, 3])).expect("set");
+        assert_eq!(
+            serde_json::to_value(&picked).expect("json"),
+            json!({ "list": [20, 32.0, { "mode": "multi", "selected": [1, 3] }] })
+        );
+        let WidgetDef::List(_, _, def) = &picked else {
+            panic!("a list");
+        };
+        assert_eq!(def.mode, regia_ui::authoring::ListSelectModeDef::Multi);
+        assert_eq!(def.selected, vec![1, 3]);
+        let back = set_widget_field(&picked, "selection_mode", Value::Null).expect("clear");
+        let back = set_widget_field(&back, "selected", Value::Null).expect("clear");
+        assert_eq!(back, list, "every selection field default again");
+        assert_eq!(
+            serde_json::to_value(&back).expect("json"),
+            json!({ "list": [20, 32.0] })
+        );
+        for (key, bad) in [
+            ("selection_mode", json!("many")),
+            ("selected", json!([-1])),
+            ("selected", json!("1")),
+        ] {
+            let e = set_widget_field(&list, key, bad).expect_err("bad value");
             assert_eq!(e.code, "bad_value", "{key}");
         }
     }

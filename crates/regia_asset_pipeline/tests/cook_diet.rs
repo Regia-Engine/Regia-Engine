@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cook diet rules (DO27-absorb row C-04, ADR-8461): per-glob texture edge caps (the first match
+//! Cook diet rules (partner-absorb row C-04, ADR-8461): per-glob texture edge caps (the first match
 //! wins), a triangle ceiling that drops the finest LODs of the largest meshes and never a mesh's
 //! last LOD, deterministic variant picks, and the catalog-path rule.
 //!
-//! Requirements source: DO27's release diet tool (`shell-regia/tools/pack_diet.py` and its tests
-//! `tools/ops/test_pack_diet_paths.py`, regia-absorb-4 `c9513623f`, requirements only, not copied).
-//! The three DO27 path tests are ported at the end with their assertions kept; DO27's folder and
-//! tree names are replaced by neutral ones.
+//! Neutral path fixtures cover folder caps and deterministic variant selection.
 
 use std::path::{Path, PathBuf};
 
@@ -42,7 +39,7 @@ fn lod_dropped_over_1_5m_triangles() {
     let rules = diet("[content.diet]\n");
     assert_eq!(
         rules.max_triangles, DEFAULT_MAX_TRIANGLES,
-        "the default ceiling is DO27's"
+        "the default ceiling is a partner game's"
     );
     assert_eq!(rules.max_triangles, 1_500_000);
     let meshes = vec![
@@ -312,7 +309,7 @@ fn variant_paths() -> Vec<String> {
 }
 
 /// The same rules, seed and paths give the same picks, whatever order the paths come in; `first`
-/// keeps the first path in byte order; `seeded` with seed 0 is DO27's FNV-1a pick, and a different
+/// keeps the first path in byte order; `seeded` with seed 0 is a partner game's FNV-1a pick, and a different
 /// seed is still deterministic.
 #[test]
 fn variant_pick_is_deterministic() {
@@ -625,12 +622,12 @@ fn plan_diet_missing_cooked_file_is_an_error() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// DO27's three path tests (`tools/ops/test_pack_diet_paths.py`), ported.
+// Path cases exercise neutral source and output layouts.
 
-/// DO27 `CapFor.test_damage_and_wreck_are_2k_intact_building_is_4k`: with DO27's caps written as
+/// A partner game `CapFor.test_damage_and_wreck_are_2k_intact_building_is_4k`: with a partner game's caps written as
 /// diet rules, damage stages, wrecks and props are 2048 and an intact building is 4096.
 #[test]
-fn do27_damage_and_wreck_are_2k_intact_building_is_4k() {
+fn partner_damage_and_wreck_are_2k_intact_building_is_4k() {
     let rules = diet(
         r#"
 [content.diet]
@@ -658,11 +655,11 @@ texture_caps = [
     );
 }
 
-/// DO27 `CatalogPaths.test_legacy_catalog_and_dressing_are_collected_without_legacy_tree`: catalog
+/// A partner game `CatalogPaths.test_legacy_catalog_and_dressing_are_collected_without_legacy_tree`: catalog
 /// rows and dressing sources that name the pre-rename tree are collected from the current tree
 /// (which alone exists), and none is reported stale.
 #[test]
-fn do27_legacy_catalog_and_dressing_are_collected_without_legacy_tree() {
+fn partner_legacy_catalog_and_dressing_are_collected_without_legacy_tree() {
     let tmp = regia_test_utils::unique_temp_dir("cook-diet-catalog");
     let repo = tmp.join("repo");
     let current = repo.join("current_tree");
@@ -704,10 +701,10 @@ fn do27_legacy_catalog_and_dressing_are_collected_without_legacy_tree() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// DO27 `CatalogPaths.test_current_and_unrelated_paths_are_unchanged`: only a leading legacy prefix
+/// A partner game `CatalogPaths.test_current_and_unrelated_paths_are_unchanged`: only a leading legacy prefix
 /// is rewritten; a current path and a nested folder of the legacy name are left alone.
 #[test]
-fn do27_current_and_unrelated_paths_are_unchanged() {
+fn partner_current_and_unrelated_paths_are_unchanged() {
     let root = PathBuf::from("/example");
     let aliases = vec![PathAlias {
         from: "legacy_tree/".into(),

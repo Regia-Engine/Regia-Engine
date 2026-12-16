@@ -29,6 +29,8 @@ fn stats_json(
     let d = renderer.draw_stats();
     let cache = renderer.cache_stats();
     let budgets = renderer.cache_budgets();
+    let screen = renderer.screen_pass_report();
+    let reuse = renderer.screen_reuse_report();
     json!({
         "draws": {
             "drawn": d.drawn,
@@ -49,6 +51,19 @@ fn stats_json(
             "per_object": d.skinned_draws.saturating_sub(d.skinned_instanced),
             "batches": d.skinned_batches,
             "batches_possible": d.skinned_batches_possible,
+        },
+        "screen": {
+            "frame": renderer.frame_index(),
+            "skin_content_key": format!("{:016x}", reuse.skin_content_key),
+            "held_frames": reuse.held_frames,
+            "gather_reuse": reuse.gather_reuse,
+            "resolve_frozen": reuse.resolve_frozen,
+            "screen_cache_hit": screen.screen_cache_hit,
+            "ssao": screen.ssao,
+            "ssgi_gather": screen.ssgi_gather,
+            "ssgi_composite": screen.ssgi_composite,
+            "ssr": screen.ssr,
+            "sssr": screen.sssr,
         },
         // The mesh cache as of the last eviction sweep (ADR-7330): its own entries against the
         // mesh budget, and the counted meshes it adopted from the asset server apart.
@@ -126,6 +141,8 @@ fn stats_json(
 /// portal_culled } | null, water: { restricted, bodies_drawn, bodies_culled, ring_chunks_culled } |
 /// null } }`
 /// of the runtime renderer's last main-view frame (the mesh cache as of its last eviction sweep).
+/// `screen` adds the frame counter, palette content identity, held-frame count and the
+/// screen-pass reuse decisions documented in `book/agents/held-skin-cache.md`.
 pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
     let counted = world.get_resource::<regia_render::CountedAssetUploads>();
     let cells = world.get_resource::<regia_render::VisCellStats>();

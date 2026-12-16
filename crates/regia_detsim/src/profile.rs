@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions of `run` follow Direct Order 27 (ir-sim/src/profile_alpha.rs, commit d6ed37677), ADR-8012.
-// Adapt: host scenario instead of game maps; explicit warmup; reject zero samples;
-// integer nearest-rank percentiles, nanoseconds, full F-02 state hash (ADR-8151).
-// The ring, the per-system rows and the thread clock are original (ADR-8498). Nearest rank
-// is the NIST/SEMATECH definition, not copied arithmetic.
+// Host-provided scenarios run with explicit warmup and nonzero samples. Percentiles use integer
+// nearest ranks (NIST/SEMATECH), nanosecond measurements and the complete state hash (ADR-8151).
 
 //! Per-system tick profiler, kept outside deterministic state (ADR-8498).
 //!

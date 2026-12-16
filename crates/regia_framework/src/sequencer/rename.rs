@@ -104,7 +104,8 @@ pub fn rename_binding(
             | Channel::Vec3(_)
             | Channel::Bool(_)
             | Channel::Clip(_)
-            | Channel::Event(_) => {
+            | Channel::Event(_)
+            | Channel::Effect(_) => {
                 if track.target == from {
                     track.target = to.to_string();
                     done.tracks += 1;
@@ -198,6 +199,9 @@ mod tests {
             keys: Channel::Audio(vec![s, AudioSection::new("theme", 0.0, 2.0)]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }
     }
 
@@ -209,6 +213,9 @@ mod tests {
             keys: Channel::Sub(sections),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }
     }
 
@@ -307,6 +314,9 @@ mod tests {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             vec![],
         );

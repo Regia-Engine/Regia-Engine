@@ -318,7 +318,7 @@ impl VirtualTextureSettings {
     }
 
     /// Smaller atlas and fewer bakes per frame for the Deck / mobile tiers (3072² atlas,
-    /// 377 MB with map E; the 2048² one overflowed on DO27's wide plates at the Deck's render size).
+    /// 377 MB with map E; the 2048² one overflowed on a partner game's wide plates at the Deck's render size).
     #[must_use]
     pub fn compact() -> Self {
         Self {

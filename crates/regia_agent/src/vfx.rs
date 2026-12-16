@@ -502,7 +502,7 @@ pub fn set_hover_wash(world: &mut World, params: &Value) -> Result<Value, RpcErr
 
 /// `vfx.hit`: plays one round landing (`regia_vfx::WeaponHit`): the surface's hit effect in the
 /// level's medium, its decals (on `target` when given) and, on glass, an impact on the target's
-/// `GlassDamage`. The calibre comes from `calibre` or a DO27 `weapon` id.
+/// `GlassDamage`. The caliber comes from `calibre` or a host-registered `weapon` id.
 pub fn hit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if world.get_resource::<regia_vfx::VfxScene>().is_none() {
         return Err(RpcError::new(
@@ -527,9 +527,14 @@ pub fn hit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     ) {
         (Some(c), _) => regia_vfx::Calibre::from_name(c)
             .ok_or_else(|| RpcError::invalid_params(format!("`calibre` {c}: light, medium or heavy")))?,
-        (None, Some(w)) => regia_vfx::combat::weapon_calibre(w).ok_or_else(|| {
-            RpcError::invalid_params(format!("`weapon` {w} is not a DO27 weapon (see vfx.weapons)"))
-        })?,
+        (None, Some(w)) => world
+            .get_resource::<regia_vfx::combat::WeaponCatalog>()
+            .and_then(|catalog| catalog.calibre(w))
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "`weapon` {w} is not a registered weapon (see vfx.weapons)"
+                ))
+            })?,
         (None, None) => regia_vfx::Calibre::Medium,
     };
     let target = match params.get("target") {
@@ -580,12 +585,14 @@ fn plume_json(entity: Entity, plume: &regia_vfx::ThrusterPlume) -> Value {
 }
 
 /// `vfx.plumes`: every thruster plume (kind, throttle, exhaust direction, the effect playing,
-/// e.g. `plume_duct@airless`), plus DO27's thruster table.
+/// e.g. `plume_duct@airless`), plus host-supplied thruster metadata.
 pub fn plumes(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     let mut query = world.query::<(Entity, &regia_vfx::ThrusterPlume)>();
     let list: Vec<Value> = query.iter(world).map(|(e, p)| plume_json(e, p)).collect();
-    let units: Vec<Value> = regia_vfx::plume::DO27_THRUSTERS
-        .iter()
+    let units: Vec<Value> = world
+        .get_resource::<regia_vfx::plume::ThrusterCatalog>()
+        .into_iter()
+        .flat_map(|catalog| &catalog.0)
         .map(|t| {
             json!({
                 "unit": t.unit,
@@ -595,7 +602,7 @@ pub fn plumes(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
             })
         })
         .collect();
-    Ok(json!({ "count": list.len(), "plumes": list, "do27_units": units }))
+    Ok(json!({ "count": list.len(), "plumes": list, "partner_units": units }))
 }
 
 /// `vfx.set_plume`: adds or changes the thruster plume on `entity` (a nozzle entity); omitted
@@ -634,11 +641,13 @@ pub fn set_plume(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-/// `vfx.weapons`: DO27's weapons and the muzzle, tracer and hit each plays.
-pub fn weapons(_world: &mut World, _params: &Value) -> Result<Value, RpcError> {
-    use regia_vfx::combat::{DO27_WEAPONS, HitKind};
-    let list: Vec<Value> = DO27_WEAPONS
-        .iter()
+/// `vfx.weapons`: host-registered weapons and the muzzle, tracer and hit each plays.
+pub fn weapons(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    use regia_vfx::combat::{HitKind, WeaponCatalog};
+    let list: Vec<Value> = world
+        .get_resource::<WeaponCatalog>()
+        .into_iter()
+        .flat_map(|catalog| &catalog.0)
         .map(|w| {
             let hit = match w.hit {
                 HitKind::Bullet(c) => json!({ "kind": "bullet", "calibre": c.name() }),
@@ -952,9 +961,17 @@ mod tests {
             )
             .is_err()
         );
+        app.insert_resource(regia_vfx::combat::WeaponCatalog(vec![
+            regia_vfx::combat::WeaponFx {
+                weapon: "sample_cannon",
+                muzzle: Some("muzzle_cannon"),
+                tracer: None,
+                hit: regia_vfx::combat::HitKind::Bullet(regia_vfx::Calibre::Heavy),
+            },
+        ]));
         let out = hit(
             app.world_mut(),
-            &json!({ "position": [0.0, 1.0, 0.0], "normal": [0.0, 0.0, 1.0], "surface": "metal", "weapon": "guntower" }),
+            &json!({ "position": [0.0, 1.0, 0.0], "normal": [0.0, 0.0, 1.0], "surface": "metal", "weapon": "sample_cannon" }),
         )
         .expect("hit");
         assert_eq!(out["effect"], "hit_metal@airless");
@@ -972,7 +989,43 @@ mod tests {
             .as_array()
             .map(|a| a.iter().filter_map(|x| x["weapon"].as_str()).collect())
             .unwrap_or_default();
-        assert!(names.contains(&"chaincannon") && names.contains(&"cutterbeam"));
+        assert_eq!(names, ["sample_cannon"]);
+    }
+
+    #[test]
+    fn catalogs_expose_only_host_registered_content() {
+        use regia_vfx::{
+            combat::{Calibre, HitKind, WeaponCatalog, WeaponFx},
+            plume::{PlumeKind, ThrusterCatalog, UnitThrusters},
+        };
+        let mut world = World::new();
+        assert_eq!(
+            weapons(&mut world, &json!({})).expect("empty")["weapons"],
+            json!([])
+        );
+        assert_eq!(
+            plumes(&mut world, &json!({})).expect("empty")["partner_units"],
+            json!([])
+        );
+        world.insert_resource(WeaponCatalog(vec![WeaponFx {
+            weapon: "sample_round",
+            muzzle: Some("muzzle_flash"),
+            tracer: None,
+            hit: HitKind::Bullet(Calibre::Light),
+        }]));
+        world.insert_resource(ThrusterCatalog(vec![UnitThrusters {
+            unit: "sample_unit",
+            kind: PlumeKind::Duct,
+            sockets: &["outlet"],
+            exhaust: (0.0, -1.0, 0.0),
+        }]));
+        let registered = weapons(&mut world, &json!({})).expect("weapons");
+        assert_eq!(registered["weapons"].as_array().expect("array").len(), 1);
+        assert_eq!(registered["weapons"][0]["weapon"], "sample_round");
+        assert_eq!(registered["weapons"][0]["hit"]["calibre"], "light");
+        let registered = plumes(&mut world, &json!({})).expect("plumes");
+        assert_eq!(registered["partner_units"].as_array().expect("array").len(), 1);
+        assert_eq!(registered["partner_units"][0]["sockets"], json!(["outlet"]));
     }
 
     #[test]
@@ -995,7 +1048,7 @@ mod tests {
         let list = plumes(app.world_mut(), &json!({})).expect("list");
         assert_eq!(list["count"], 1);
         assert_eq!(list["plumes"][0]["playing"], "plume_jetpack@mars");
-        assert!(list["do27_units"].as_array().is_some_and(|a| a.len() >= 3));
+        assert_eq!(list["partner_units"], json!([]));
         assert!(
             set_plume(
                 app.world_mut(),

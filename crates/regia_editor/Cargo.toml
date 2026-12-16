@@ -122,6 +122,7 @@ meshopt = { workspace = true }
 # Leaf widgets for every reflected glam type (regia_core::math re-exports only a subset).
 glam = { workspace = true }
 egui = { workspace = true }
+egui_extras = { workspace = true }
 egui-wgpu = { workspace = true }
 egui-winit = { workspace = true }
 egui_dock = { workspace = true }
@@ -142,6 +143,8 @@ toml = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# Longest path on the task-graph DAG (ADR-15118). Workspace pin; MIT OR Apache-2.0.
+petgraph = { workspace = true }
 png = { workspace = true }
 # Source-asset decoding for the viewport and the asset viewers (the pipeline's own glTF and image
 # decoders; desktop tool only, like the pipeline).
@@ -164,6 +167,9 @@ windows-sys = { workspace = true }
 # aarch64-linux-android), and the Android workspace check compiles this crate: the dependency is
 # desktop-only and `file_dialog.rs` gives Android a no-op `FileDialog` (ADR-10356).
 rfd = { workspace = true }
+# Reveal a capture in the file manager. Desktop only: the Android check compiles this crate,
+# and `profiler_captures::reveal_path` returns an error there (ADR-15117).
+opener = { workspace = true }
 
 [dev-dependencies]
 # The undo smoke test drives the real dispatcher through an in-process inbox (no socket, no
@@ -174,6 +180,9 @@ regia_test_utils = { workspace = true }
 regia_physics = { workspace = true }
 # The Profiler model tests record injected spans through a frame-profiler layer (ADR-9740).
 tracing-subscriber = { workspace = true }
+# Panel tests that find widgets through AccessKit and click them (ADR-14639,
+# book/agents/editor-ui-tests.md).
+egui_kittest = { workspace = true }
 
 # The editor monkey test (ADR-3290) takes `--seed`/`--steps`, so it runs without libtest.
 [[test]]

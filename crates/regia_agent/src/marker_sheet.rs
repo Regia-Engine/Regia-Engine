@@ -200,6 +200,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "bell".into(),
@@ -208,6 +211,9 @@ mod tests {
                     keys: Channel::Audio(vec![AudioSection::new("bell", 0.5, 1.5)]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "show".into(),
@@ -219,6 +225,9 @@ mod tests {
                     }]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
             ],
             markers: vec![

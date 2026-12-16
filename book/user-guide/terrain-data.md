@@ -190,8 +190,8 @@ shared draw the frame records into one encoder and submits once.
 Depth, color and velocity passes draw only nodes in the camera frustum. Each sun cascade
 draws only nodes inside its box, at a level no finer than about two shadow texels per grid
 cell. Every pass is one instanced draw (nodes with holes add one draw each). Uploads go
-through the renderer's staging belt (`SharedUpload`). To measure a DO27-style chase on the
-stand-in maps: `cargo run -p terrain_lab -- --do27-chase` (see `docs/evidence/terrain-perf/`).
+through the renderer's staging belt (`SharedUpload`). To measure a partner-style chase on the
+stand-in maps: `cargo run -p terrain_lab -- --partner-chase` (see `docs/evidence/terrain-perf/`).
 
 ### Heightfield sizes and the drawn quadtree
 

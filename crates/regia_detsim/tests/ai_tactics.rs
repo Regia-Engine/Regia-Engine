@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/ai_core.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 186-197, plan row S-11, ADR-8462). `option_repertoire_matches_level` keeps DO27's assertions
-// (S-09 left it for this row: it needs the difficulty profiles). The other tests are new: the hysteresis loop as
-// the AI core's decision policy, scoring filtered and biased by a profile, aim error ordered by level through the
-// fire gate, and the bit pins.
 
 //! Tactics, difficulty and aim (plan row S-11, ADR-8462): the hysteresis decision loop, difficulty as decision
 //! quality, lead targeting and aim error.

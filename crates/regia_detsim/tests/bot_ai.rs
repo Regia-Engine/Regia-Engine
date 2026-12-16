@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/bot_ai.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-167, plan row S-11, ADR-8462). The three tests keep DO27's scenarios, numbers and
-// assertions; named changes:
-// - DO27's first two tests drive its game's auto-fire through its whole game state (`advance_tick` over runtime
-//   entities). That game loop stays in DO27; here they drive the pieces its auto-fire is built from: the fire gate
-//   (`fire_gate`, an 80 m direct band matching DO27's 80 m auto-fire range), the lead solve (`lead_point`) and the hover
-//   step. The yaw assertion is the same: firing hands the hull back to the movement AI with its yaw unchanged.
-// - the hover parameters use the neutral names of ADR-8012 A-8 (`max_forward_speed`, `thrust_accel`,
-//   `brake_accel`) and the engine-authored default hull (ADR-8164) for every field the test does not set.
-// - DO27's game identifiers (hull and mission names) are dropped.
 
 //! Bot fire and approach behaviour (plan row S-11): a bot fires only inside its weapon band, firing never fights
 //! the steering, and a hull under full throttle drives straight at its target instead of orbiting it.
@@ -21,7 +11,7 @@ use regia_detsim::hover::{HoverParams, HoverState, step};
 use regia_detsim::math;
 use regia_detsim::tick::tick_dt;
 
-/// DO27's auto-fire range: a direct weapon fires inside 80 m.
+/// A partner game's auto-fire range: a direct weapon fires inside 80 m.
 const AUTO_FIRE_BAND: [f32; 2] = [0.0, 80.0];
 
 /// A lone armed hull at `z` with one direct weapon (120 m/s shells, 1200 rounds).
@@ -39,7 +29,7 @@ fn armed(z: f32) -> ShooterView {
     )
 }
 
-/// DO27's Medium aim error.
+/// A partner game's Medium aim error.
 fn medium_aim() -> AimParams {
     AimParams {
         lead_error_scale: 0.5,

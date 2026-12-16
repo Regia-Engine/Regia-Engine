@@ -646,7 +646,94 @@ impl Plugin for SaveFlowPlugin {
             .add_message::<SaveOutcome>()
             .add_systems(Update, (quick_save_input, tick_play_time))
             .add_systems(Last, process_save_requests);
+        #[cfg(feature = "client")]
+        app.world_mut()
+            .get_resource_or_init::<regia_platform::ExitHooks>()
+            .add_flush("save", pending_saves_flush);
     }
+}
+
+/// The fast exit's save flush (`ExitMode::Fast`, ADR-8833). A [`SaveRequest`] written after the
+/// frame's `Last` drain (by a quit handler, a hide hook or a system in the quit frame) would be
+/// lost when the process ends without another frame. This hook drains the pending requests on the
+/// frame thread, encodes each save there (the world is needed; [`SaveInfo::save_count`] is
+/// bumped as [`save_to_store`] does), and returns one job that writes the bytes and runs the
+/// deletes in arrival order. Loads are dropped: the world is not used again. `None` when
+/// nothing is pending, so an idle quit adds no job.
+#[cfg(feature = "client")]
+fn pending_saves_flush(world: &mut World) -> Option<regia_platform::FlushJob> {
+    enum Write {
+        Save(String, Vec<u8>),
+        Delete(String),
+    }
+    let requests: Vec<SaveRequest> = world
+        .get_resource_mut::<Messages<SaveRequest>>()?
+        .drain()
+        .collect();
+    if requests.is_empty() {
+        return None;
+    }
+    let quick_slot = world
+        .get_resource::<QuickSaveConfig>()
+        .map_or_else(|| QuickSaveConfig::default().slot, |config| config.slot.clone());
+    let mut writes = Vec::new();
+    for request in requests {
+        let (slot, save) = match request {
+            SaveRequest::Save { slot } => (slot, true),
+            SaveRequest::QuickSave => (quick_slot.clone(), true),
+            SaveRequest::Delete { slot } => (slot, false),
+            SaveRequest::Load { slot } => {
+                tracing::debug!(target: "regia_framework", "fast exit: load of slot {slot} dropped");
+                continue;
+            }
+            SaveRequest::QuickLoad => continue,
+        };
+        let slot = match checked_slot(&slot) {
+            Ok(slot) => slot,
+            Err(err) => {
+                tracing::warn!(target: "regia_framework", "fast exit: save request skipped: {err}");
+                continue;
+            }
+        };
+        if !save {
+            writes.push(Write::Delete(slot));
+            continue;
+        }
+        if let Some(mut info) = world.get_resource_mut::<SaveInfo>() {
+            info.save_count = info.save_count.saturating_add(1);
+        }
+        match SaveGame::encode_counted(world, &SaveSpec::default()) {
+            Ok((bytes, _)) => writes.push(Write::Save(slot, bytes)),
+            Err(err) => {
+                if let Some(mut info) = world.get_resource_mut::<SaveInfo>() {
+                    info.save_count = info.save_count.saturating_sub(1);
+                }
+                tracing::warn!(target: "regia_framework", "fast exit: save to slot {slot} failed to encode: {err}");
+            }
+        }
+    }
+    if writes.is_empty() {
+        return None;
+    }
+    let storage = active_storage(world);
+    Some(Box::new(move || {
+        for write in writes {
+            let (slot, result) = match write {
+                Write::Save(slot, bytes) => {
+                    let result = storage.write(&slot, &bytes);
+                    (slot, result)
+                }
+                Write::Delete(slot) => {
+                    let result = storage.delete(&slot).map(|_existed| ());
+                    (slot, result)
+                }
+            };
+            match result {
+                Ok(()) => tracing::info!(target: "regia_framework", "fast exit: slot {slot} written"),
+                Err(err) => tracing::warn!(target: "regia_framework", "fast exit: slot {slot}: {err}"),
+            }
+        }
+    }))
 }
 
 #[cfg(test)]

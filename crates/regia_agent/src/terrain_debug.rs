@@ -135,8 +135,36 @@ mod tests {
             assert_eq!(code(&err), Some(json!("F0002")), "{bad}");
         }
         assert_eq!(handle.get(), 9);
-        // A view number the table does not name (a host's own) still reads back.
-        handle.set(98);
-        assert_eq!(get(&mut world).expect("get")["view"]["id"], 98);
+        // A view number no table names (a host's own) still reads back.
+        handle.set(200);
+        let listed = get(&mut world).expect("get");
+        assert_eq!(listed["view"]["id"], 200);
+        assert_eq!(listed["view"]["name"], Value::Null);
+    }
+
+    #[test]
+    fn cost_views_are_accepted_by_number_and_name() {
+        let mut world = World::new();
+        let control = TerrainDebugViewControl::default();
+        let handle = control.0.clone();
+        world.insert_resource(control);
+
+        let reply = set(&mut world, &json!({ "view": 93 })).expect("cost view by number");
+        assert_eq!(reply["after"]["name"], "cost_cascade_shadow");
+        assert_eq!(handle.get(), 93);
+
+        let reply = set(&mut world, &json!({ "view": "cost_baseline" })).expect("by name");
+        assert_eq!(reply["before"]["id"], 93);
+        assert_eq!(reply["after"]["id"], 70);
+        assert_eq!(handle.get(), 70);
+
+        set(&mut world, &json!({ "view": 98 })).expect("surface probe");
+        let listed = get(&mut world).expect("get");
+        assert_eq!(listed["view"]["name"], "cost_surface_probe");
+        assert_eq!(
+            listed["views"].as_array().map(Vec::len),
+            Some(TERRAIN_DEBUG_VIEWS.len()),
+            "the views list keeps the debug views only"
+        );
     }
 }

@@ -1,15 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mod.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 1389-1413 of `AiPipeline::run_world_inner`, plan row S-09). DO27's decision step (skip units
-// not due, score the catalogue filtered by the repertoire and scaled by the option bias and clamped, commit
-// through the decision loop into a `BTreeMap` by entity id) is kept; named changes: the unit type, the
-// catalogue, the filter and the bias are the host's (`AiAgent`, the scoring closure, `score_options`), the
-// decision loop is a `DecisionPolicy` (DO27's hysteresis is plan row S-11's), the units are visited in entity-id
-// order whatever order the host passes them in, the scorer gets the unit's `AiRng::tick_stream`, and the step
-// reports its work as counters.
-// Rechecked at regia-absorb-4 (commit c9513623f): the only change to lines 1389-1429 since d6ed37677 is a profiling
-// span around this step (DO27's `tick_prof` feature, off by default), which the `tracing` span in `decide` already
-// is; the team-target build DO27 added after the step is the general `TeamRosters` in `roster.rs`.
 
 //! [`AiCore`]: the time-sliced decision step.
 
@@ -48,7 +37,7 @@ impl AiAgent for u32 {
 /// [`ArgMax`] commits the best score each time. A policy that keeps a decision for a while (the hysteresis loop
 /// of plan row S-11) keeps that state in its `Decision`.
 ///
-/// `K` is the option key the scores carry: [`OptionId`] (DO27's closed set, the default) or [`OptionIdx`] (an
+/// `K` is the option key the scores carry: [`OptionId`] (a partner game's closed set, the default) or [`OptionIdx`] (an
 /// option of a [`UtilityCatalogue`]; [`ArgMaxIdx`]).
 pub trait DecisionPolicy<K = OptionId> {
     /// The per-unit decision state, kept by [`AiCore`] per entity id.
@@ -62,7 +51,7 @@ pub trait DecisionPolicy<K = OptionId> {
 }
 
 /// Commit the highest score; of equal best scores the last one wins (`max_by` with `total_cmp`), and no scores
-/// commit [`OptionId::Hold`]. This is the choice DO27's hysteresis loop makes for a unit with no decision yet.
+/// commit [`OptionId::Hold`]. This is the choice a partner game's hysteresis loop makes for a unit with no decision yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArgMax;
 
@@ -126,8 +115,8 @@ pub fn score_options(
 }
 
 /// [`score_options`] over a [`UtilityCatalogue`]: each option (in index order) that `allowed` passes is scored
-/// ([`score_idx`] on `inputs`), scaled by `bias` and clamped to 0..1, and pushed to `out`. With the DO27 preset
-/// ([`UtilityCatalogue::do27_preset`]) with `inputs` = [`Inputs::values`] and the same filter and bias, the
+/// ([`score_idx`] on `inputs`), scaled by `bias` and clamped to 0..1, and pushed to `out`. With the partner preset
+/// ([`UtilityCatalogue::partner_preset`]) with `inputs` = [`Inputs::values`] and the same filter and bias, the
 /// scores are [`score_options`]'s, bit for bit, with [`OptionId::idx`] keys.
 pub fn score_options_idx(
     catalogue: &UtilityCatalogue,

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use regia_asset::content::{
-    BASE_CHUNK, ChunkEntry, ChunkMap, ChunkState, ContentError, ContentFault, ContentManager,
-    ContentManifest, ContentState, Delivery, DirSource, FailReason, InstalledChunk, RequestOptions, Tier,
-    hash_file, mount_order, pack_name, validate_chunk_name,
+    BASE_CHUNK, CONTENT_MANIFEST_FORMAT_VERSION, ChunkEntry, ChunkMap, ChunkState, ContentError,
+    ContentFault, ContentManager, ContentManifest, ContentState, Delivery, DirSource, FailReason,
+    InstalledChunk, RequestOptions, Tier, hash_file, mount_order, pack_name, validate_chunk_name,
 };
 use regia_asset::{
     AssetId, AssetServer, AssetServerSettings, AssetTypeTag, COOKED_FORMAT_VERSION, CookedHeader, CpuMesh,
@@ -221,7 +221,10 @@ fn manifest_round_trips_and_refuses_newer_versions() {
     let text = manifest.to_ron_string().expect("ron");
     assert!(text.starts_with("ContentManifest("), "{text}");
     assert_eq!(ContentManifest::from_ron_str(&text).expect("parse"), manifest);
-    let newer = text.replace("format_version: 1", "format_version: 2");
+    let newer = text.replace(
+        &format!("format_version: {CONTENT_MANIFEST_FORMAT_VERSION}"),
+        &format!("format_version: {}", CONTENT_MANIFEST_FORMAT_VERSION + 1),
+    );
     let err = ContentManifest::from_ron_str(&newer).expect_err("newer");
     assert_eq!(err.reason(), "manifest_version");
     let bad_file = text.replace("file: \"arena.fpak\"", "file: \"../arena.fpak\"");
@@ -1830,6 +1833,7 @@ fn every_content_reason_is_documented_on_the_book_page() {
             found: 2,
             supported: 1,
         },
+        ContentError::ManifestRollback { running: 2, found: 1 },
         ContentError::ChunkNotFound("x".into()),
         ContentError::AssetNotFound("x".into()),
         ContentError::ChunkNotInstalled("x".into()),

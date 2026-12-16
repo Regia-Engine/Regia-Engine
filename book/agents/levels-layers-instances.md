@@ -46,7 +46,10 @@ levels/forest.level.d/
 `<reason> <detail>` line per finding, exit 1 on any.
 
 From a shell: `regia level split levels/forest.level.ron` and `regia level merge levels/forest.level.d`
-(`--out` to choose the target, `--keep` to keep the source). `regia upgrade-project --write`
+(`--out` to choose the target, `--keep` to keep the source). The level's `<level>.<layer>.layer.ron` files are
+folded into the output and removed with the removed source form, so the converted level keeps loading; `--keep`,
+or an output under another name, leaves them beside the level they were read from (ADR-14386).
+`regia upgrade-project --write`
 rewrites every level directory at the latest versions and keeps its form (a `<name>.level.d.bak`
 copy is made first). Format reference: `docs/formats/level-dir.md`.
 
@@ -174,7 +177,8 @@ The editor tracks which entities of the open level changed (spec 37 § 3.4, ADR-
 history changed (an edit, an undo, a redo), the entities whose components changed since the last check, and those
 added or removed, join the level's dirty set; a change to the level's settings or layer binding dirties `level.ron`.
 `level.storage` shows it as `dirty_entities` / `header_dirty`, and `level.convert` refuses a dirty level
-(`level_dirty`). Saving a `.level.d` the editor opened (or last saved) writes only the dirty entity files; other
+(`level_dirty`). When a level has separated `<level>.<layer>.layer.ron` files, `level.convert` folds them into the
+converted level, removes the folded layer files, and lists them in `deleted` (ADR-14155). Saving a `.level.d` the editor opened (or last saved) writes only the dirty entity files; other
 files keep their bytes. A first save, or a save to another directory, writes the whole level.
 
 ## Deleting a layer

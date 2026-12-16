@@ -1236,10 +1236,10 @@ pub(crate) fn add_portal(polys: &mut [NavPoly], a: u32, b: u32, pa: Vec3, pb: Ve
     }
 }
 
-/// The point on segment `(ax, az) - (bx, bz)` closest to `(x, z)`.
-fn seg_closest(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> (f32, f32) {
+/// The point on segment `(ax, az) - (bx, b_z)` closest to `(x, z)`.
+fn seg_closest(x: f32, z: f32, ax: f32, az: f32, bx: f32, b_z: f32) -> (f32, f32) {
     let dx = bx - ax;
-    let dz = bz - az;
+    let dz = b_z - az;
     let len_sq = dx * dx + dz * dz;
     if len_sq <= f32::EPSILON {
         return (ax, az);
@@ -1248,10 +1248,10 @@ fn seg_closest(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> (f32, f32)
     (ax + t * dx, az + t * dz)
 }
 
-/// Squared distance from `(x, z)` to the segment `(ax, az) - (bx, bz)`.
-fn seg_dist_sq(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+/// Squared distance from `(x, z)` to the segment `(ax, az) - (bx, b_z)`.
+fn seg_dist_sq(x: f32, z: f32, ax: f32, az: f32, bx: f32, b_z: f32) -> f32 {
     let dx = bx - ax;
-    let dz = bz - az;
+    let dz = b_z - az;
     let len_sq = dx * dx + dz * dz;
     if len_sq <= f32::EPSILON {
         let ddx = x - ax;

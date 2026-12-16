@@ -30,3 +30,13 @@ bevy_tasks = { workspace = true, optional = true }
 fp-test-hooks = []
 # Multi-threaded `Mode::Fast` execution using scoped `bevy_tasks::TaskPool` tasks (off by default).
 parallel = ["dep:bevy_tasks"]
+# Offline geometry baking; no runtime crate enables this feature.
+tools = []
+
+[[test]]
+name = "cave_carve"
+required-features = ["tools"]
+
+[[test]]
+name = "oracle_partner_cave_carve"
+required-features = ["tools"]

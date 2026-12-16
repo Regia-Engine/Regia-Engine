@@ -8,7 +8,10 @@ use std::sync::Arc;
 use regia_app::prelude::*;
 
 use crate::achievements::{AchievementsConfig, Thresholds};
-use crate::backend::{AppId, EventQueue, SteamBackend, SteamState, default_backend};
+use crate::backend::{
+    AppId, BUILT_WITHOUT_STEAMWORKS, EventQueue, INIT_FAILED, STEAM_LAUNCH_ENV, SteamBackend, SteamState,
+    default_backend,
+};
 use crate::deck::{self, SteamDeck};
 use crate::overlay::{OverlayActive, SuspendedContexts};
 use crate::resource::Steam;
@@ -97,6 +100,9 @@ pub struct SteamPlugin {
     pub(crate) backend: Option<Arc<dyn SteamBackend>>,
     /// An explicit achievements config; `None` loads [`SteamSettings::achievements_path`].
     pub(crate) achievements: Option<AchievementsConfig>,
+    /// The Steam launch id in place of the process environment (`Some(None)`: not launched by
+    /// Steam), so tests need not mutate the environment; `None` reads [`STEAM_LAUNCH_ENV`].
+    pub(crate) launch_env: Option<Option<String>>,
 }
 
 impl SteamPlugin {
@@ -123,6 +129,15 @@ impl SteamPlugin {
     pub fn with_achievements(mut self, config: AchievementsConfig) -> Self {
         self.achievements = Some(config);
         self
+    }
+
+    /// The id Steam put in this process's environment when it launched the game
+    /// ([`STEAM_LAUNCH_ENV`]), or the injected one.
+    fn steam_launch_id(&self) -> Option<String> {
+        match &self.launch_env {
+            Some(injected) => injected.clone(),
+            None => steam_launch_id(STEAM_LAUNCH_ENV.map(|name| std::env::var(name).ok())),
+        }
     }
 
     /// The app id this plugin will initialize with, given the settings resources and the
@@ -154,6 +169,30 @@ impl SteamPlugin {
                 tracing::warn!(target: "regia_steam", "app id {} comes from {STEAM_APPID_FILE} in the working directory", id.0);
                 Some(id)
             })
+    }
+}
+
+/// The first non-empty value of the [`STEAM_LAUNCH_ENV`] variables (`SteamAppId`, then
+/// `SteamGameId`): Steam launched this process when either is set.
+fn steam_launch_id(values: [Option<String>; 2]) -> Option<String> {
+    values
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_owned())
+        .find(|value| !value.is_empty())
+}
+
+/// The one start-up warning of an unavailable Steam. A game Steam launched whose build has no
+/// Steamworks client gets the fix (the facade's `steamworks` feature) instead of the generic line,
+/// because there Steam is running and only the build is wrong.
+fn unavailable_warning(err: &str, reason: &str, launch_id: Option<&str>) -> String {
+    match launch_id {
+        Some(id) if reason == BUILT_WITHOUT_STEAMWORKS => format!(
+            "Steam launched this game (app {id}) but the build has no Steamworks client \
+             ({BUILT_WITHOUT_STEAMWORKS}): Steam features are off. Build with \
+             `regia = {{ ..., features = [\"steamworks\"] }}`"
+        ),
+        _ => format!("Steam unavailable ({err}); Steam features are off, the game continues"),
     }
 }
 
@@ -244,6 +283,7 @@ impl Plugin for SteamPlugin {
             .init_resource::<crate::SteamInputStatus>()
             .init_resource::<crate::input::SteamInputRuntime>()
             .add_message::<regia_platform::GamepadButtonChanged>()
+            .add_message::<regia_platform::GamepadMotion>()
             .add_systems(PreUpdate, crate::pump::pump_steam)
             // The cursor hand-over to the overlay (ADR-7349).
             .init_resource::<regia_platform::CursorRelease>()
@@ -306,6 +346,7 @@ impl Plugin for SteamPlugin {
             announced: Arc::default(),
             known_unlocked: Arc::default(),
             timeline: Arc::default(),
+            unavailable_reason: None,
         });
     }
 
@@ -335,22 +376,21 @@ impl Plugin for SteamPlugin {
         }
 
         // The one place availability is logged; afterwards every call degrades silently.
-        let state = match backend.initialize(app_id) {
+        let (state, reason) = match backend.initialize(app_id) {
             Ok(SteamState::Ready) => {
                 if let Some(id) = app_id {
                     tracing::info!(target: "regia_steam", "Steam ready (app {id})");
                 } else {
                     tracing::info!(target: "regia_steam", "Steam ready");
                 }
-                SteamState::Ready
+                (SteamState::Ready, None)
             }
-            Ok(state) => state,
+            Ok(state) => (state, None),
             Err(err) => {
-                tracing::warn!(
-                    target: "regia_steam",
-                    "Steam unavailable ({err}); Steam features are off, the game continues"
-                );
-                SteamState::Unavailable
+                let reason = backend.unavailable_reason().unwrap_or(INIT_FAILED);
+                let warning = unavailable_warning(&err, reason, self.steam_launch_id().as_deref());
+                tracing::warn!(target: "regia_steam", "{warning}");
+                (SteamState::Unavailable, Some(reason))
             }
         };
 
@@ -363,6 +403,7 @@ impl Plugin for SteamPlugin {
         {
             let mut steam = app.world_mut().resource_mut::<Steam>();
             steam.state = state;
+            steam.unavailable_reason = reason;
             steam.deck = deck.detected;
         }
         let status = {
@@ -510,6 +551,84 @@ mod tests {
         std::fs::write(base.join("Regia.toml"), utf16).expect("utf16 manifest");
         assert_eq!(app_id_from_manifest(&base), Some(AppId(555)));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn steam_launch_id_reads_either_launch_variable() {
+        assert_eq!(
+            steam_launch_id([Some("480".into()), None]).as_deref(),
+            Some("480")
+        );
+        assert_eq!(
+            steam_launch_id([None, Some("480".into())]).as_deref(),
+            Some("480")
+        );
+        assert_eq!(
+            steam_launch_id([Some(" ".into()), Some("7".into())]).as_deref(),
+            Some("7")
+        );
+        assert_eq!(steam_launch_id([None, None]), None);
+    }
+
+    #[test]
+    fn a_steam_launched_build_without_steamworks_warns_with_the_fix() {
+        let warning = unavailable_warning("no backend", BUILT_WITHOUT_STEAMWORKS, Some("480"));
+        assert!(warning.contains("app 480"), "{warning}");
+        assert!(warning.contains(BUILT_WITHOUT_STEAMWORKS), "{warning}");
+        assert!(warning.contains(r#"features = ["steamworks"]"#), "{warning}");
+        // Not launched by Steam, or a run-time failure: the generic line.
+        for (reason, launch) in [(BUILT_WITHOUT_STEAMWORKS, None), (INIT_FAILED, Some("480"))] {
+            let warning = unavailable_warning("no backend", reason, launch);
+            assert!(warning.starts_with("Steam unavailable (no backend)"), "{warning}");
+        }
+    }
+
+    /// `steam.status` of an app whose plugin finished with `plugin`.
+    fn status_after_finish(plugin: SteamPlugin) -> serde_json::Value {
+        let mut app = App::new();
+        app.add_plugins(plugin);
+        app.finish_plugins();
+        let extension = app
+            .world()
+            .resource::<regia_agent::extension::AgentExtension>()
+            .clone();
+        let (_, handler) = extension.method("steam.status").expect("registered");
+        handler(app.world_mut(), &serde_json::json!({})).expect("status")
+    }
+
+    /// Steam launched the game (`SteamAppId=480`) but the build's backend is the stand-in of a
+    /// build without the Steamworks client: unavailable, with the reason in `steam.status`.
+    #[test]
+    fn a_steam_launch_without_steamworks_reports_the_reason() {
+        let mut plugin =
+            SteamPlugin::new(AppId(480)).with_backend(Arc::new(crate::backend::UnavailableBackend));
+        plugin.launch_env = Some(Some("480".into()));
+        let status = status_after_finish(plugin);
+        assert_eq!(status["state"], "Unavailable", "{status}");
+        assert_eq!(status["reason"], BUILT_WITHOUT_STEAMWORKS, "{status}");
+        assert_eq!(status["running"], false, "{status}");
+    }
+
+    /// The same with the backend the build picks itself: without the `steamworks` feature that is
+    /// the stand-in, so a plain `steam` build reports `built_without_steamworks`.
+    #[cfg(not(all(feature = "steamworks", not(target_os = "android"))))]
+    #[test]
+    fn the_default_backend_without_steamworks_reports_the_reason() {
+        let mut plugin = SteamPlugin::new(AppId(480));
+        plugin.launch_env = Some(Some("480".into()));
+        let status = status_after_finish(plugin);
+        assert_eq!(status["reason"], BUILT_WITHOUT_STEAMWORKS, "{status}");
+    }
+
+    /// A ready Steam has no unavailable reason.
+    #[test]
+    fn a_ready_steam_reports_no_reason() {
+        let mock = crate::MockSteam::shared();
+        let ready = status_after_finish(
+            SteamPlugin::new(AppId(480)).with_backend(Arc::clone(&mock) as Arc<dyn SteamBackend>),
+        );
+        assert_eq!(ready["state"], "Ready", "{ready}");
+        assert!(ready["reason"].is_null(), "{ready}");
     }
 
     fn hint_after(game_language: &str, state: SteamState) -> Option<String> {

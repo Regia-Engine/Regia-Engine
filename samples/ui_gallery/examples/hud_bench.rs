@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! UI cost bench for the dense DO27-style HUD (budget: UI CPU + GPU ≤ 0.3 ms).
+//! UI cost bench for the dense partner-style HUD (budget: UI CPU + GPU ≤ 0.3 ms).
 //!
 //! ```text
 //! cargo run --release -p ui_gallery --example hud_bench -- [width height frames]

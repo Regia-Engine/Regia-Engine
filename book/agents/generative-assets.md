@@ -17,20 +17,69 @@ The first slice generates static PNG textures; mesh/audio creation is not built.
    120-second timeout. Prompt limit is 4096 bytes. There is one outstanding
    request or staged image at a time; the seed defaults to 0. The editor does
    not promise the external model is deterministic for a seed.
-3. `editor.generative_asset {}` reads `idle`, `pending`, `staged` or `failed`.
-   A staged result reports width, height, canonical PNG bytes, BLAKE3 digest,
-   license label, model and seed. It does not return or persist the prompt.
-   Windowed and headless editor loops poll provider replies without waiting.
-4. Inspect the PNG in Tools → Generative assets and review its rights. Then
+3. `editor.generative_asset {}` reads `idle`, `pending`, `staged` or `failed`,
+   plus `phase` (`idle`, `provider`, `validating`, `staged`, `failed`),
+   optional validation `progress` (`0.0`–`1.0`), `window_open` and
+   `history_count`. A staged result reports width, height, bounded preview
+   dimensions (`preview_width`, `preview_height`, at most 512 pixels per side),
+   canonical PNG bytes, BLAKE3 digest, license label, model and seed. It does
+   not return or persist the prompt. Windowed and headless editor loops poll
+   provider replies and background PNG validation without blocking.
+4. Inspect the PNG in Tools → Generative assets (also reachable via the Command
+   Palette command `window.generative_assets` or
+   `{"action":"open"}` / `{"action":"close"}`) and review its rights. Then
    `{"action":"accept","name":"stone","confirm":true}` publishes
-   `assets/generated/stone/stone.png` and its sidecar as a new directory.
-   Acceptance also checks the `assets` permission. Existing content is retained.
-   Normal content discovery/cook imports the new source. Provenance records
-   provider/model/seed/license and prompt digest with reviewer `pending`;
-   generation acceptance does not approve it for shipping provenance policy.
-5. `{"action":"discard"}` drops the request/reviewed bytes. It does not stop
-   a provider's external service job or delete the tool's own staging files.
-   A late reply is ignored. A project change drops configuration and the stage.
+   `assets/generated/stone/stone.png` and its sidecar as a new directory,
+   pushes one command onto the global undo stack, invalidates the Content
+   Browser index, emits `EditorEvent::AssetImported` and posts a Notification
+   Center notice. `editor.undo` removes the published PNG and sidecar
+   (preserving unrelated files in the folder) and emits
+   `EditorEvent::AssetDeleted`; `editor.redo` restores the exact bytes and
+   `AssetId`. Acceptance also checks the `assets` permission. Existing content
+   is retained. Normal content discovery/cook imports the new source.
+   Provenance records provider/model/seed/license and prompt digest with
+   reviewer `pending`; generation acceptance does not approve it for shipping
+   provenance policy.
+5. `{"action":"discard"}` drops the request, cancels any in-flight validation
+   worker, and clears reviewed bytes. It does not stop a provider's external
+   service job or delete the tool's own staging files. A late reply is ignored.
+   A project change drops configuration, the stage and in-session history.
+6. `{"action":"history"}` returns up to 64 in-session generation outcomes
+   (`accepted`, `discarded`, `failed`) with prompt digests and never prompt
+   text. `{"action":"providers"}` lists discovered external tools from the
+   Tools host that declare callable methods, with their running status. Session
+   and view actions stay off the global undo stack.
+7. `{"action":"reveal","seq":3}` selects the asset that history entry 3 published
+   in the Content Browser and returns `{"revealed":"assets/generated/stone/stone.png","seq":3}`.
+   Only accepted entries of the current session can be revealed; any other `seq`
+   fails with `generative_not_found`. Reveal is view state and never touches the
+   undo stack.
+
+## The Generative assets window
+
+The window mirrors the actions above, so a person and an agent see the same state:
+
+- **Discovered provider** lists every tool in `.regia/tools/` with a callable
+  method, as `title — method (running|stopped)`. Picking a row fills the provider
+  tool and method fields; press **Configure** to apply them with the model. A
+  stopped tool shows **Open Tools panel**, which selects that tool in the Tools
+  panel (`editor.tool_panel {"tool":"my-provider"}`).
+- **Review** shows the provider, method, model, seed, pixel size, PNG bytes,
+  license label and the first 16 characters of the digest. **Copy digest** copies
+  the full digest. **1:1 pixels** shows one image pixel per physical screen pixel
+  in a scroll area instead of the fitted preview.
+- **Accept as new asset** stays disabled until the asset name is set and **I
+  reviewed this image and its rights** is checked. The check resets whenever a
+  new image is staged. Agents give the same confirmation with `confirm:true`.
+- Errors show a localized recovery line (the right column of the table below)
+  and the machine code, for example `Error: generative_provider_failed`.
+- **History** lists outcomes newest first; only visible rows are drawn.
+  Accepted rows have **Reveal in Content Browser**, the same as the `reveal`
+  action.
+
+Every control is reachable with Tab, has an accessible name, follows the theme
+colors and scales with `ui_scale`. Picker, review check, 1:1 view, digest copy
+and reveal are view state; only **Accept as new asset** adds an undo entry.
 
 The tool must return exactly `{"path":".regia/generative/result.png","license":"CC0-1.0"}`.
 It writes that file before replying. The path must be a project-relative regular
@@ -56,10 +105,20 @@ Errors and recovery:
 | `generative_not_staged` | Wait for a stage, or start a new request after project change/discard. |
 | `generative_exists` | Pick a new asset name. |
 | `generative_io` | Check project write access; staged bytes remain available for retry. |
+| `generative_not_found` | Reveal only accepted entries from the current session's history. |
 
 `cargo test -p regia_editor --lib generative` drives a deferred test provider
 through the normal dispatcher, reviews and publishes its PNG, checks provenance,
-and checks cancellation, project changes, path/output errors and existing files.
+and checks cancellation, project changes, path/output errors, preview downsampling,
+history capping and existing files.
+`cargo test -p regia_editor --test generative_assets` verifies global undo/redo,
+`ContentIndex` invalidation, `EditorEvent` emission, `NotificationCenter` notices,
+off-thread worker validation and cancellation, bounded preview dimensions, session
+history, provider discovery, and Tools menu / Command Palette / agent window open.
+The same target drives the window headlessly at `ui_scale` 1.0, 1.5 and 2.0: every
+state has named, unclipped, Tab-reachable controls; the picker, review gate, digest
+copy and reveal stay off the undo stack; and error recovery text is localized in
+English and German.
 `cargo test -p regia_editor --test parity_nice_b generative` checks discoverability
 and the opt-in default. No real service, key, GPU or golden is needed.
 

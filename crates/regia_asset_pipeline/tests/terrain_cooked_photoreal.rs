@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 CP_TERRAIN (ADR-8024): a host-built photoreal terrain cooked by
+//! A partner game CP_TERRAIN (ADR-8024): a host-built photoreal terrain cooked by
 //! `write_photoreal_terrain`, packed into an uncompressed pak and drawn through
 //! `TerrainSharedDraw::from_cooked` + `set_material_cooked` with the pak-backed blobs, against
 //! the same terrain built at play (exact heights, holes, RGBA8 material).
@@ -38,7 +38,7 @@ fn device() -> &'static regia_render::RenderDevice {
     })
 }
 
-/// A host's final ground: a hill, mirrored across X (DO27 mirrors its visual map), with a
+/// A host's final ground: a hill, mirrored across X (a partner game mirrors its visual map), with a
 /// sunk shell pad and fractional heights R16 cannot hold.
 fn host_heights() -> Vec<f32> {
     let mut heights = Vec::with_capacity((N * N) as usize);

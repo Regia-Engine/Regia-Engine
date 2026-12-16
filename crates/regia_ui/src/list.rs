@@ -838,6 +838,22 @@ pub(crate) fn abs_style(rect: [f32; 4]) -> Style {
     }
 }
 
+/// Absolute row style whose height is left to content measurement (`height: Auto`) while its
+/// vertical top and width follow the list geometry (ADR-10239 § 7c, ADR-14479).
+pub(crate) fn abs_style_auto_height(rect: [f32; 4]) -> Style {
+    Style {
+        position: PositionType::Absolute,
+        inset: Edges {
+            left: Dimension::Points(rect[0]),
+            top: Dimension::Points(rect[1]),
+            right: Dimension::Auto,
+            bottom: Dimension::Auto,
+        },
+        size: [Dimension::Points(rect[2]), Dimension::Auto],
+        ..Default::default()
+    }
+}
+
 /// The style of a row that shows nothing.
 pub(crate) fn hidden_style() -> Style {
     Style {

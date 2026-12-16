@@ -104,9 +104,9 @@ pub struct LightmapFields {
 /// The CLI's `--encoding` value of `encoding`.
 fn encoding_arg(encoding: LightmapTexelEncoding) -> &'static str {
     match encoding {
-        LightmapTexelEncoding::Rgb9e5 => "rgb9e5",
-        LightmapTexelEncoding::Bc6h => "bc6h",
-        LightmapTexelEncoding::AstcHdr => "astc-hdr",
+        LightmapTexelEncoding::Rgb9e5 => "rgb9e5",    // l10n: verbatim
+        LightmapTexelEncoding::Bc6h => "bc6h",        // l10n: verbatim
+        LightmapTexelEncoding::AstcHdr => "astc-hdr", // l10n: verbatim
     }
 }
 
@@ -1073,7 +1073,7 @@ fn draw_settings(
         .show(ui, |ui| {
             ui.label(tr!("ed-lightmap-panel-source", "Source"));
             let shown = if panel.source.is_empty() {
-                "the open level".to_string()
+                tr!("ed-lightmap-panel-the-open-level", "the open level")
             } else {
                 panel.source.clone()
             };

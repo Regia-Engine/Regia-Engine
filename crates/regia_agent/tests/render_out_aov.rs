@@ -174,11 +174,7 @@ fn run_with(
     time.paused = true;
     app.insert_resource(time);
     app.insert_resource(settings());
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.add_systems(Update, slide);
     let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, QUAD_DEPTH));
     app.world_mut().spawn((

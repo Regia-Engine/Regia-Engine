@@ -1,0 +1,9 @@
+[project]
+name = "Partner Game"
+id = "com.example.partner"
+
+[steam]
+app_id = 480
+
+[steam.depots]
+linux = 481

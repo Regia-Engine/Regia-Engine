@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT-0
 //! Dense-scatter stress scene for the visibility-buffer path (`docs/specs/27` § 4.2 stage 3).
 //!
-//! Tens to hundreds of thousands of DO27 stand-in rocks (the scatter library's procedural
+//! Tens to hundreds of thousands of a partner game stand-in rocks (the scatter library's procedural
 //! rocks, LOD 0, shared meshes like the scatter field draws them) on a ground slab around a
-//! low chase-height camera, plus DO27's hero buildings at LOD 0 when the content drop is
+//! low chase-height camera, plus a partner game's hero buildings at LOD 0 when the content drop is
 //! present. The same frames are drawn forward (Desktop High: GPU-driven instanced batches with
 //! Hi-Z) and through the visibility buffer, so the two can be timed and compared pixel for
 //! pixel. Rocks cast shadows like the scatter field (two local cascades within 190 m, none
@@ -147,7 +147,7 @@ impl Rng {
     }
 }
 
-/// DO27's hero building glTFs (LOD 0 files under `<content>/hero/buildings`), sorted.
+/// A partner game's hero building glTFs (LOD 0 files under `<content>/hero/buildings`), sorted.
 fn hero_files(content: Option<&Path>) -> Vec<std::path::PathBuf> {
     let Some(content) = content else {
         return Vec::new();
@@ -167,7 +167,7 @@ fn hero_files(content: Option<&Path>) -> Vec<std::path::PathBuf> {
 
 /// Builds the scene: generates the rocks, writes and cooks the project under `project`
 /// (`regia cook`, [`crate::vis_cooked`]) and loads the cooked meshes and meshlets back.
-/// `content` is DO27's drop (for the hero buildings), if any.
+/// `content` is a partner game's drop (for the hero buildings), if any.
 ///
 /// # Errors
 ///
@@ -230,7 +230,7 @@ pub fn build_scene(
         }
         let a = rng.next() * std::f32::consts::TAU;
         let variant = (rng.next() * rocks.len() as f32) as usize % rocks.len();
-        // Many small rocks, a few boulders (DO27's scatter classes span 0.2–4 m).
+        // Many small rocks, a few boulders (a partner game's scatter classes span 0.2–4 m).
         let size = 0.25 + 3.5 * rng.next().powi(4);
         let yaw = rng.next() * std::f32::consts::TAU;
         let model = Mat4::from_scale_rotation_translation(
@@ -261,7 +261,7 @@ pub fn build_scene(
     for (i, file) in heroes_src.iter().enumerate() {
         let base = hero_materials.len();
         let mut discard = Vec::new();
-        crate::do27::load_gltf(file, true, 0, &mut discard, &mut hero_materials)?;
+        crate::partner::load_gltf(file, true, 0, &mut discard, &mut hero_materials)?;
         let by_primitive = crate::vis_cooked::primitive_materials(file)?;
         let angle = i as f32 / count_files * std::f32::consts::TAU + 0.3;
         let distance = 70.0 + 90.0 * (i % 3) as f32 / 2.0;
@@ -393,7 +393,7 @@ impl StressScene {
             height: size.1,
             eye,
             target,
-            // 90° horizontal, as the DO27 chase camera.
+            // 90° horizontal, as the partner game chase camera.
             fov_y: 2.0 * ((90.0f32.to_radians() * 0.5).tan() / aspect).atan(),
             near: 0.1,
             far: 4_000.0,

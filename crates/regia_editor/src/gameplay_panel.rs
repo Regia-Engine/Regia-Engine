@@ -34,10 +34,10 @@ impl LiveSource {
 
     /// The panel's header text.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Edit => "Edit world",
-            Self::Play => "Play world (live)",
+            Self::Edit => tr!("ed-gameplay-panel-edit-world", "Edit world"),
+            Self::Play => tr!("ed-gameplay-panel-play-world-live", "Play world (live)"),
         }
     }
 }

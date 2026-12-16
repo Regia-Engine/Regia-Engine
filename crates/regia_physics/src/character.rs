@@ -274,9 +274,11 @@ fn sweep_character(
     // 1b. The snap below leaves the capsule a fraction of a millimetre inside its skin width. On
     //     other ground the controller's normal nudge frees it; its kinematic-platform friction
     //     removes that nudge, so every cast hits at distance zero and the character stands stuck
-    //     on the platform. Sweep from just outside the skin width instead (ADR-1905).
+    //     on the platform. Sweep from just outside the skin width instead (ADR-1905). Anchored
+    //     sweeps also lift over non-kinematic bases so a server riding a dynamic body takes the
+    //     same clean sweep as a client whose proxy copy is kinematic (ADR-5972).
     let lift = probe
-        .filter(|(handle, _)| collider_is_kinematic(world, *handle))
+        .filter(|(handle, _)| !carried_by_ground || collider_is_kinematic(world, *handle))
         .map_or(0.0, |(_, hit)| {
             (settings.offset.max(1.0e-4) + KINEMATIC_SKIN_MARGIN - hit.time_of_impact).max(0.0)
         });
@@ -769,34 +771,82 @@ pub(crate) fn ground_point_velocity(
     collider: rapier3d::geometry::ColliderHandle,
     point: Vec3,
 ) -> Vec3 {
-    let Some(collider) = world.colliders.get(collider) else {
-        return Vec3::ZERO;
-    };
-    let Some(parent) = collider.parent() else {
-        return Vec3::ZERO;
-    };
-    let Some(body) = world.bodies.get(parent) else {
-        return Vec3::ZERO;
-    };
-    let linvel = from_rapier_vec3(body.linvel());
-    let angvel = from_rapier_vec3(body.angvel());
-    let com = from_rapier_vec3(body.center_of_mass());
-    linvel + angvel.cross(point - com)
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        let parent = world
+            .colliders
+            .with_untracked(|colliders| colliders.get(collider).and_then(|c| c.parent()));
+        let Some(parent) = parent else {
+            return Vec3::ZERO;
+        };
+        if !world.bodies.has_pending_change_for(parent) {
+            let v2 = world.backend.v2.read();
+            if let Some(vel) = v2.body_point_velocity(parent, point) {
+                return vel;
+            }
+        }
+        world.bodies.with_untracked(|store| {
+            let Some(body) = store.set.get(parent) else {
+                return Vec3::ZERO;
+            };
+            let linvel = from_rapier_vec3(body.linvel());
+            let angvel = from_rapier_vec3(body.angvel());
+            let com = from_rapier_vec3(body.center_of_mass());
+            linvel + angvel.cross(point - com)
+        })
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let Some(collider) = world.colliders.get(collider) else {
+            return Vec3::ZERO;
+        };
+        let Some(parent) = collider.parent() else {
+            return Vec3::ZERO;
+        };
+        let Some(body) = world.bodies.get(parent) else {
+            return Vec3::ZERO;
+        };
+        let linvel = from_rapier_vec3(body.linvel());
+        let angvel = from_rapier_vec3(body.angvel());
+        let com = from_rapier_vec3(body.center_of_mass());
+        linvel + angvel.cross(point - com)
+    }
 }
 
 /// The yaw rate of a collider's parent body (rad/s around world up).
 pub(crate) fn ground_yaw(world: &PhysicsWorld, collider: rapier3d::geometry::ColliderHandle) -> f32 {
-    let Some(collider) = world.colliders.get(collider) else {
-        return 0.0;
-    };
-    let Some(parent) = collider.parent() else {
-        return 0.0;
-    };
-    world
-        .bodies
-        .get(parent)
-        .map(|body| body.angvel().y)
-        .unwrap_or(0.0)
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        let parent = world
+            .colliders
+            .with_untracked(|colliders| colliders.get(collider).and_then(|c| c.parent()));
+        let Some(parent) = parent else {
+            return 0.0;
+        };
+        if !world.bodies.has_pending_change_for(parent) {
+            let v2 = world.backend.v2.read();
+            if let Some(yaw) = v2.body_yaw_rate(parent) {
+                return yaw;
+            }
+        }
+        world
+            .bodies
+            .with_untracked(|store| store.set.get(parent).map(|body| body.angvel().y).unwrap_or(0.0))
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let Some(collider) = world.colliders.get(collider) else {
+            return 0.0;
+        };
+        let Some(parent) = collider.parent() else {
+            return 0.0;
+        };
+        world
+            .bodies
+            .get(parent)
+            .map(|body| body.angvel().y)
+            .unwrap_or(0.0)
+    }
 }
 
 #[cfg(test)]

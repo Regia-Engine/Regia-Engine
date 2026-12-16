@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The per-frame load budget (ADR-7884, DO27 tester item first-frame-stall part 2): with
+//! The per-frame load budget (ADR-7884, a partner game tester item first-frame-stall part 2): with
 //! `LateDraw::Defer`, a burst of late meshes is uploaded over several frames (at most the byte cap
 //! plus one mesh per frame) and a burst of new material-graph pipeline keys is built off the frame
 //! thread, the draws waiting meanwhile; the default budget changes nothing.

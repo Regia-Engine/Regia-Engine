@@ -37,9 +37,15 @@ mod probe;
 pub mod profile_capture;
 /// Comparing two profile captures (ADR-9740).
 pub mod profile_compare;
+// Multi-frame profiler range table and span search (ADR-14888).
+/// RFC 4180 CSV for profiler table export (ADR-15116).
+pub mod csv_table;
+pub mod range_analysis;
 mod rate;
 mod summary;
 pub mod trace;
+// Caller and callee trees for one span on a timeline strip (ADR-15117).
+pub mod call_tree;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;

@@ -16,7 +16,7 @@
 //!
 //! Built-ins: [`SkeletonProfile::generic_humanoid`] (the 22 retarget roles) and
 //! [`SkeletonProfile::vrm_humanoid`] (adds eyes, jaw and fingers with VRM names). A project
-//! profile (such as DO27's 67-joint rig) is a `.skelprofile.ron` file owned by that project.
+//! profile (such as a partner game's 67-joint rig) is a `.skelprofile.ron` file owned by that project.
 //!
 //! Provenance (`docs/provenance.md`): role names and the required/optional split follow the
 //! VRM 1.0 humanoid specification (vrm-c/vrm-specification, public); the rest-pose
@@ -98,7 +98,7 @@ pub struct ProfileJoint {
 pub struct SkeletonProfile {
     /// Format version of this file.
     pub format_version: u32,
-    /// Profile name (`"generic-humanoid"`, `"vrm"`, `"do27-67"`).
+    /// Profile name (`"generic-humanoid"`, `"vrm"`, `"partner-67"`).
     pub name: String,
     /// The expected joints; parents come before children.
     pub joints: Vec<ProfileJoint>,

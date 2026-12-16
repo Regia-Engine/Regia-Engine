@@ -538,9 +538,8 @@ fn wagon_strict_fast_parity_and_snapshot_restore() {
         strict, restored,
         "DetState snapshot/restore mid-run must match straight run bit for bit"
     );
-    // ADR-15063. The previous pin named the packed hull hash, the old inertia
-    // association, and the pre-sensor static fat box.
-    const GOLDEN: u64 = 0xe9f1_a328_adc9_92b2;
+    // The world and wagon digest includes supported contact and suspension state.
+    const GOLDEN: u64 = 0xa6ed_6987_81d1_4a03;
     assert_eq!(
         strict[239], GOLDEN,
         "wagon strict golden changed: got 0x{:016x}, expected 0x{GOLDEN:016x}",

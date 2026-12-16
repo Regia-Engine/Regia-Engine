@@ -1544,15 +1544,20 @@ fn bake_probes_core<T: ProbeTracer + ?Sized>(
             nominal[i][2] + offsets[i][2],
         ]
     };
-    let under = |p: [f32; 3]| {
-        scene
-            .terrain
-            .as_ref()
-            .and_then(|t| t.height_at(p[0], p[2]))
-            .is_some_and(|h| p[1] < h)
+    // Probes inside an `INTERIOR` brick (such as an underground tunnel or bunker) sit below the
+    // terrain heightfield by design and are relocated against the interior walls instead of being
+    // culled as `UNDER_TERRAIN` (ADR-13708).
+    let in_interior = in_interior_brick(layout);
+    let under = |i: usize, p: [f32; 3]| {
+        !in_interior[indices[i]]
+            && scene
+                .terrain
+                .as_ref()
+                .and_then(|t| t.height_at(p[0], p[2]))
+                .is_some_and(|h| p[1] < h)
     };
     for (i, f) in flags.iter_mut().enumerate() {
-        if under(nominal[i]) {
+        if under(i, nominal[i]) {
             *f = ProbeFlags::UNDER_TERRAIN;
         }
     }
@@ -1630,7 +1635,7 @@ fn bake_probes_core<T: ProbeTracer + ?Sized>(
                 let o = Vec3::from_array(offsets[i]) + step;
                 let limit = Vec3::from_array(h) * 0.9;
                 let clamped = o.clamp(-limit, limit);
-                if under((Vec3::from_array(nominal[i]) + clamped).to_array()) {
+                if under(i, (Vec3::from_array(nominal[i]) + clamped).to_array()) {
                     continue;
                 }
                 if offsets[i] != clamped.to_array() {
@@ -1910,6 +1915,19 @@ pub fn finish_bake(
         positions,
         report,
     })
+}
+
+/// Probe `i` belongs to a brick flagged [`regia_asset::baked_gi::BrickFlags::INTERIOR`] (including
+/// its boundary probes): used to let underground interiors trace below the terrain heightfield
+/// (ADR-13708).
+pub(crate) fn in_interior_brick(layout: &VolumeLayout) -> Vec<bool> {
+    let mut out = vec![false; layout.probe_count()];
+    for b in layout.bricks.iter().filter(|b| b.is_interior()) {
+        let first = b.first_probe as usize;
+        let end = (first + b.probe_count()).min(out.len());
+        out[first..end].fill(true);
+    }
+    out
 }
 
 /// Probe `i` lies inside a brick with [`regia_asset::baked_gi::BrickFlags::INTERIOR`], off

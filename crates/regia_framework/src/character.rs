@@ -584,6 +584,30 @@ impl Default for CharacterCollisionQuery {
 /// override them.
 pub struct RapierCharacterQuery;
 
+/// Queues the move when the recorder's character channel is armed.
+fn note_character_move(
+    world: &World,
+    entity: Entity,
+    desired: Vec3,
+    applied: Vec3,
+    grounded: bool,
+    translation: Vec3,
+) {
+    let Some(inbox) = world.get_resource::<regia_physics::recorder::CaptureInbox>() else {
+        return;
+    };
+    if !inbox.characters_armed() {
+        return;
+    }
+    inbox.push_character(regia_physics::recorder::CharacterRecord {
+        entity,
+        desired,
+        applied,
+        grounded,
+        translation,
+    });
+}
+
 /// The physics settings for `entity`'s sweep: its `CharacterBody` when attached, else the body
 /// default with the push mass taken from [`CharacterMovement::mass`].
 fn sweep_body_settings(world: &World, entity: Entity) -> regia_physics::CharacterBody {
@@ -628,42 +652,45 @@ impl CollisionQuery for RapierCharacterQuery {
             .get::<regia_physics::RigidBodyHandle>(entity)
             .map(|handle| handle.to_handle());
         let anchored = is_anchored(world, entity);
-        let Some(mut physics) = world.get_resource_mut::<regia_physics::PhysicsWorld>() else {
-            tracing::warn!(
-                target: "regia_framework",
-                "RapierCharacterQuery needs PhysicsPlugin's PhysicsWorld; the character did not move"
-            );
-            return MoveResult {
-                position,
-                grounded: false,
-                ground_normal: Vec3::Y,
-                ground_angle: std::f32::consts::FRAC_PI_2,
-                hits: Vec::new(),
-                ceiling_hit: false,
-                ground_velocity: Vec3::ZERO,
-                ground_entity: None,
+        // The physics borrow ends with this block, before the character body and the recorder
+        // inbox are touched. `Mut` does not implement `Drop`, so the scope is what ends it.
+        let result = {
+            let Some(mut physics) = world.get_resource_mut::<regia_physics::PhysicsWorld>() else {
+                tracing::warn!(
+                    target: "regia_framework",
+                    "RapierCharacterQuery needs PhysicsPlugin's PhysicsWorld; the character did not move"
+                );
+                return MoveResult {
+                    position,
+                    grounded: false,
+                    ground_normal: Vec3::Y,
+                    ground_angle: std::f32::consts::FRAC_PI_2,
+                    hits: Vec::new(),
+                    ceiling_hit: false,
+                    ground_velocity: Vec3::ZERO,
+                    ground_entity: None,
+                };
             };
+            let sweep = if anchored {
+                regia_physics::character::move_anchored_character
+            } else {
+                regia_physics::character::move_character
+            };
+            sweep(
+                &mut physics,
+                &settings,
+                radius,
+                half_height,
+                (position, Quat::IDENTITY),
+                delta,
+                max_slope_angle,
+                step_height,
+                snap_to_ground,
+                own_body,
+                dt,
+                carry_dt,
+            )
         };
-
-        let sweep = if anchored {
-            regia_physics::character::move_anchored_character
-        } else {
-            regia_physics::character::move_character
-        };
-        let result = sweep(
-            &mut physics,
-            &settings,
-            radius,
-            half_height,
-            (position, Quat::IDENTITY),
-            delta,
-            max_slope_angle,
-            step_height,
-            snap_to_ground,
-            own_body,
-            dt,
-            carry_dt,
-        );
 
         // Write the ground state back so gameplay and scripts can read it (specs/15 § 4).
         if let Some(mut body) = world.get_mut::<regia_physics::CharacterBody>(entity) {
@@ -677,6 +704,16 @@ impl CollisionQuery for RapierCharacterQuery {
                 sliding: result.sliding,
             };
         }
+        // The body borrow has ended. Record the move only when that channel is armed, so an
+        // idle recorder does not build a record.
+        note_character_move(
+            world,
+            entity,
+            delta,
+            result.translation,
+            result.grounded,
+            position + result.translation,
+        );
 
         MoveResult {
             position: position + result.translation,
@@ -1219,7 +1256,7 @@ pub fn step_character(
         state.jumps_used = 1;
     }
     let has_extra_jumps = state.jumps_used > 0 && state.jumps_used < movement.max_jumps;
-    let wants_jump = state.jump_buffer_time_left > 0.0;
+    let wants_jump = input.jump || state.jump_buffer_time_left > 0.0;
     if movement.mode.has_gravity()
         && movement.max_jumps > 0
         && wants_jump
@@ -2342,6 +2379,69 @@ mod tests {
         assert!(rebounded, "the buffered jump fires on touchdown");
     }
 
+    /// With `jump_buffer_time == 0.0`, a grounded jump fires on the press tick, does not
+    /// double-fire on the next tick, and an airborne press does not buffer into touchdown.
+    #[test]
+    fn zero_jump_buffer_fires_on_press_tick_without_buffering() {
+        let (mut app, e) = character_app(Box::new(FlatPlaneQuery), Vec3::new(0.0, REST_Y, 0.0));
+        if let Some(mut movement) = app.world_mut().get_mut::<CharacterMovement>(e) {
+            movement.jump_buffer_time = 0.0;
+            movement.max_jumps = 2;
+        }
+        app.update(); // settle onto the plane
+        assert!(state(&app, e).grounded, "resting on the plane");
+
+        // Grounded press fires immediately on the press tick.
+        set_input(&mut app, e, Vec3::ZERO, true);
+        app.update();
+        let after_press = state(&app, e);
+        assert!(!after_press.grounded, "launched into the air");
+        assert_eq!(after_press.jumps_used, 1, "jump fired on press tick");
+        assert_eq!(after_press.jump_buffer_time_left, 0.0, "buffer stays cleared");
+        let expected_vy = CharacterMovement::default().jump_velocity + GRAVITY * DT;
+        assert!(
+            (after_press.velocity.y - expected_vy).abs() < 1e-4,
+            "full jump velocity applied on press tick: {}",
+            after_press.velocity.y
+        );
+
+        // Next tick with jump released does not double-fire even when an extra jump is available.
+        set_input(&mut app, e, Vec3::ZERO, false);
+        app.update();
+        assert_eq!(state(&app, e).jumps_used, 1, "must not double-fire");
+
+        // Falling toward the ground with max_jumps = 1 and jump_buffer_time = 0.0: pressing jump
+        // while airborne must not buffer into touchdown.
+        let (mut app2, e2) = character_app(Box::new(FlatPlaneQuery), Vec3::new(0.0, 1.3, 0.0));
+        if let Some(mut movement) = app2.world_mut().get_mut::<CharacterMovement>(e2) {
+            movement.jump_buffer_time = 0.0;
+            movement.max_jumps = 1;
+        }
+        set_input(&mut app2, e2, Vec3::ZERO, false);
+        for _ in 0..2 {
+            app2.update();
+        }
+        set_input(&mut app2, e2, Vec3::ZERO, true);
+        app2.update();
+        assert_eq!(state(&app2, e2).jump_buffer_time_left, 0.0);
+        set_input(&mut app2, e2, Vec3::ZERO, false);
+        let mut landed = false;
+        for _ in 0..40 {
+            app2.update();
+            let s = state(&app2, e2);
+            if s.grounded {
+                landed = true;
+                assert!(
+                    s.velocity.y <= 0.0,
+                    "airborne press with zero buffer must not jump on touchdown: {}",
+                    s.velocity.y
+                );
+                break;
+            }
+        }
+        assert!(landed, "character lands without jumping");
+    }
+
     /// Double jump: with `max_jumps = 2` a second jump works mid-air; a third does not.
     #[test]
     fn max_jumps_allows_a_double_jump_but_not_a_triple() {
@@ -2625,5 +2725,99 @@ mod tests {
             return;
         }
         movement_span::run();
+    }
+
+    /// A character sweep is stored when the characters channel is armed, and skipped when it is not.
+    #[test]
+    fn character_move_is_recorded_when_the_channel_is_armed() {
+        use std::time::Duration;
+
+        use regia_app::{FixedTime, TimeUpdateStrategy};
+
+        let mut app = App::new();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1.0 / 60.0,
+        )));
+        let mut fixed = FixedTime::default();
+        fixed.hz = 60.0;
+        app.insert_resource(fixed).add_plugins((
+            MinimalPlugins,
+            regia_physics::PhysicsPlugin,
+            regia_physics::PhysicsRecorderPlugin,
+        ));
+        let channels = regia_physics::recorder::RecordChannels {
+            characters: true,
+            ..regia_physics::recorder::RecordChannels::default()
+        };
+        app.world_mut()
+            .resource_mut::<regia_physics::PhysicsRecorder>()
+            .start(channels, "character");
+        let armed = app
+            .world()
+            .resource::<regia_physics::PhysicsRecorder>()
+            .capture()
+            .expect("capture")
+            .channels;
+        app.world()
+            .resource::<regia_physics::recorder::CaptureInbox>()
+            .sync_armed_flags(true, armed);
+        let entity = app.world_mut().spawn_empty().id();
+        let _ = RapierCharacterQuery.move_shape(
+            app.world_mut(),
+            entity,
+            Vec3::ZERO,
+            0.3,
+            0.9,
+            Vec3::new(0.2, 0.0, 0.0),
+            1.0 / 60.0,
+            1.0 / 60.0,
+            0.785,
+            0.3,
+            0.5,
+        );
+        app.update();
+        let capture = app
+            .world()
+            .resource::<regia_physics::PhysicsRecorder>()
+            .capture()
+            .expect("capture");
+        assert!(
+            capture
+                .frames
+                .iter()
+                .any(|frame| frame.characters.iter().any(|record| record.entity == entity)),
+            "the armed channel keeps the move"
+        );
+
+        app.world()
+            .resource::<regia_physics::recorder::CaptureInbox>()
+            .sync_armed_flags(false, armed);
+        let other = app.world_mut().spawn_empty().id();
+        let _ = RapierCharacterQuery.move_shape(
+            app.world_mut(),
+            other,
+            Vec3::ZERO,
+            0.3,
+            0.9,
+            Vec3::X,
+            1.0 / 60.0,
+            1.0 / 60.0,
+            0.785,
+            0.3,
+            0.5,
+        );
+        regia_physics::recorder::drain_capture_inbox(app.world_mut());
+        let capture = app
+            .world()
+            .resource::<regia_physics::PhysicsRecorder>()
+            .capture()
+            .expect("capture");
+        assert!(
+            capture
+                .frames
+                .iter()
+                .all(|frame| frame.characters.iter().all(|record| record.entity != other)),
+            "a disarmed channel drops the move"
+        );
     }
 }

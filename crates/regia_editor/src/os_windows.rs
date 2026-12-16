@@ -495,6 +495,7 @@ impl OsWindows {
     /// (nothing allocates on an unchanged frame).
     pub fn publish(&mut self, world: &mut World, dock: &DockState<Panel>, supported: bool) {
         let key = crate::editor_layout::dock_fingerprint(dock)
+            ^ crate::editor_layout::dock_extras_fingerprint(dock)
             ^ u64::from(self.active)
             ^ (u64::from(supported) << 1)
             ^ (self.slots.len() as u64).rotate_left(7);

@@ -38,6 +38,7 @@ fn notify(time: f32, name: &str, payload: Option<&str>) -> Notify {
         time,
         name: name.into(),
         payload: payload.map(String::from),
+        duration: None,
     }
 }
 

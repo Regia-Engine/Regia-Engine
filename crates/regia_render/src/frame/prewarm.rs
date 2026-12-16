@@ -28,24 +28,37 @@ impl FrameRenderer {
     /// Takes the device-level pipeline state `warmed` built on a warm worker (the forward/shadow
     /// pipeline sets and their layouts, the post chain's per-format pipelines, the high-end
     /// passes' pipelines), so this renderer's frames do not create them again
-    /// (`pipeline_warm`). Each part moves only where this renderer has none yet (pipeline sets
-    /// are bound to the layouts built with them, so they move together); frame state (targets,
-    /// exposure, histories, caches) never moves, so frames are unchanged. Returns whether
-    /// anything moved.
+    /// (`pipeline_warm`). Each part moves whole where this renderer has none yet; frame state
+    /// (targets, exposure, histories, caches) never moves, so frames are unchanged. Returns
+    /// whether anything moved.
+    ///
+    /// A renderer that already draws (a target registered after the warm, ADR-10181 (6))
+    /// adopts by key: the forward pipeline sets, lite color pipelines, GPU-driven color
+    /// variants and post output pipelines `warmed` has and this renderer lacks (a new color
+    /// format or sample count a copy renderer drew into). That needs the same forward layout
+    /// descriptors on both (same device switches, material anisotropy and shader epoch): wgpu
+    /// deduplicates equal bind group layouts, so the moved pipelines draw with this renderer's
+    /// bind groups. Keys this renderer already has stay its own.
     pub fn adopt_warm_pipelines(&mut self, warmed: &mut FrameRenderer) -> bool {
         let mut moved = false;
-        if self.pipes.is_none()
-            && warmed.pipes.is_some()
-            && warmed.material_anisotropy() == self.material_anisotropy()
-        {
+        let same_anisotropy = warmed.material_anisotropy() == self.material_anisotropy();
+        let same_epoch = self.shader_epoch == warmed.shader_epoch;
+        if self.pipes.is_none() && warmed.pipes.is_some() && same_anisotropy {
             self.pipes = warmed.pipes.take();
             moved = true;
+        } else if same_anisotropy
+            && same_epoch
+            && let (Some(own), Some(copy)) = (self.pipes.as_mut(), warmed.pipes.as_mut())
+            && own.same_layouts(copy)
+        {
+            moved |= own.adopt_keyed_sets(copy);
+            moved |= self.culler.adopt_color_pipelines(&mut warmed.culler);
         }
         if let Some(post) = warmed.post.as_mut() {
             moved |= self
                 .post
                 .get_or_insert_with(crate::post_pass::PostChain::default)
-                .adopt_pipelines(post);
+                .adopt_pipelines(post, same_epoch);
         }
         moved |= self.highend.adopt_pipelines(&mut warmed.highend);
         moved |= self.visbuffer.adopt_pipelines(&mut warmed.visbuffer);
@@ -309,7 +322,7 @@ impl FrameRenderer {
             let face = probe_face_scene(scene, center, target, crate::reflections::PROBE_FACE_SIZE);
             this.render_offscreen(device, &face).map(drop)
         })?;
-        // The GPU-driven colour variants a capture's opaque batches bind (plain and alpha-masked)
+        // The GPU-driven color variants a capture's opaque batches bind (plain and alpha-masked)
         // whatever this face saw: what a capture sees depends on where the host captures.
         if crate::gpu_driven::IndirectStrategy::select(&device.capabilities).uses_gpu_objects()
             && let Some(pipes) = self.pipes.as_ref()
@@ -341,7 +354,7 @@ impl FrameRenderer {
     /// colour, depth-prepass and shadow variants). A
     /// frame without a double-sided material builds only the culled set; the first
     /// double-sided mesh mid-play (a wreck, foliage, a spawned unit's decal card) then compiled
-    /// a whole set on the frame path (DO27 INTEGRATE_005 § 3). Returns the sets built.
+    /// a whole set on the frame path (a partner game INTEGRATE_005 § 3). Returns the sets built.
     pub(crate) fn prewarm_double_sided_sets(&mut self, device: &RenderDevice) -> Result<usize, RenderError> {
         let Some(pipes) = self.pipes.as_ref() else {
             return Ok(0);
@@ -573,7 +586,8 @@ impl FrameRenderer {
     /// resident: the idle-frame eviction skips them. Sizes the per-instance buffers (GPU cull,
     /// instanced shadow/depth objects, motion vectors, decal receivers) for `max_instances`
     /// meshes per frame, and the staging belt for their uploads (640 B each, at most 32 MiB,
-    /// plus the rest of its ring and its spill).
+    /// plus the rest of its ring and its spill). Count blended meshes too: the prepass cull's
+    /// test entries for them share the reserve ([`Self::reserve_instances`]).
     /// Material graphs among `meshes` start their pipeline builds
     /// ([`Self::prewarm_material_graphs`]) for every target drawn so far plus
     /// [`crate::GraphTarget::HDR`]. A double-sided graph is also built for that target with
@@ -617,6 +631,11 @@ impl FrameRenderer {
             self.ensure_material(d, &q, mesh.material_key, mesh.material, now)?;
             self.pinned.insert(mesh.mesh_key);
             self.pinned.insert(mesh.material_key);
+            #[cfg(debug_assertions)]
+            {
+                self.watch_pinned_key(mesh.mesh_key);
+                self.watch_pinned_key(mesh.material_key);
+            }
         }
         self.reserve_instances(max_instances);
         // The frame's uploads (instance lists, motion vectors, objects) for that many meshes:
@@ -638,6 +657,7 @@ impl FrameRenderer {
         }
         self.decal_receiver.share_pipelines(device.shared_pipelines());
         if let Some(skin) = self.skin_buf.clone() {
+            self.decal_receiver.share_pipelines(device.shared_pipelines());
             self.decal_receiver.prewarm(d, &skin)?;
         }
         // Both velocity pipelines, so a later double-sided draw compiles none.
@@ -803,41 +823,59 @@ impl FrameRenderer {
                 self.material_anisotropy(),
             )?);
         }
-        // The per-frame forward blocks the next frame composes (ADR-10767).
-        let extras = self.forward_extras_next();
-        self.culler.set_forward_extras(extras);
-        self.visbuffer.set_forward_extras(extras);
-        let pipes = self
-            .pipes
-            .as_mut()
-            .ok_or_else(|| RenderError::Shader("double-sided prewarm: pipelines missing".into()))?;
+        // The per-frame forward blocks the next frame may compose (ADR-10767, ADR-10861): before
+        // the first frame, reflection occlusion is unknown so both pane-trace keys are warmed
+        // (sharing the 11 pane-trace-invariant pipelines of the set).
+        let extras_list = self.prewarm_forward_extras();
+        let next_extras = self.forward_extras_next();
+        self.culler.set_forward_extras(next_extras);
+        self.visbuffer.set_forward_extras(next_extras);
         let samples = if target.samples >= 4 { 4 } else { 1 };
         let sun_rt = self.culler.forward_sun_rt();
         // The studio axis the next frame composes (ADR-2308); the culler's colour pipelines
         // below follow it.
         let studio_off = forward_studio::studio_off_of(&self.studio, self.ibl.as_ref());
         self.culler.set_forward_studio_off(studio_off);
-        let key = PipelineKey {
-            format: target.format,
-            encode: target.encode,
-            double_sided: true,
-            samples,
-            sun_rt,
-            studio_off,
-            restir_di: false,
-            extras,
-        };
-        if !pipes.sets.contains_key(&key) {
-            let built = build_pipeline_set(d, pipes, key);
-            pipes.sets.insert(key, built);
+        {
+            let pipes = self
+                .pipes
+                .as_mut()
+                .ok_or_else(|| RenderError::Shader("double-sided prewarm: pipelines missing".into()))?;
+            for &extras in &extras_list {
+                let key = PipelineKey {
+                    format: target.format,
+                    encode: target.encode,
+                    double_sided: true,
+                    samples,
+                    sun_rt,
+                    studio_off,
+                    restir_di: false,
+                    extras,
+                };
+                if !pipes.sets.contains_key(&key) {
+                    let built = build_pipeline_set(d, pipes, key);
+                    pipes.sets.insert(key, built);
+                }
+            }
         }
         if !crate::gpu_driven::IndirectStrategy::select(&device.capabilities).uses_gpu_objects() {
             return Ok(());
         }
         // A frame warm stops between these compiles when its queue shuts down.
         crate::pipeline_warm::warm_checkpoint()?;
-        let (shadow_bgl, mat_bgl) = (pipes.shadow_bgl.clone(), pipes.mat_bgl.clone());
-        self.instanced_cull_none_variants(device, target)?;
+        let (shadow_bgl, mat_bgl) = {
+            let pipes = self
+                .pipes
+                .as_ref()
+                .ok_or_else(|| RenderError::Shader("double-sided prewarm: pipelines missing".into()))?;
+            (pipes.shadow_bgl.clone(), pipes.mat_bgl.clone())
+        };
+        for &extras in &extras_list {
+            self.culler.set_forward_extras(extras);
+            let built = self.instanced_cull_none_variants(device, target);
+            self.culler.set_forward_extras(next_extras);
+            built?;
+        }
         self.culler.instanced_shadow_pipeline(d, &shadow_bgl, true)?;
         // Alpha-tested casters (`set_alpha_tested_shadows`): both cull modes, so the first frame
         // with a masked caster compiles nothing.
@@ -1008,6 +1046,7 @@ impl FrameRenderer {
         crate::pipeline_warm::warm_checkpoint()?;
         self.decal_receiver.share_pipelines(device.shared_pipelines());
         let d = &device.device;
+        self.decal_receiver.share_pipelines(device.shared_pipelines());
         match self.skin_buf.clone() {
             Some(skin) => self.decal_receiver.prewarm(d, &skin),
             None => self.decal_receiver.prewarm_pipelines(d),
@@ -1207,7 +1246,7 @@ impl FrameRenderer {
     /// `lab transmit front layer`, `lab transmit refract`) variants of every forward set this
     /// renderer has, side by side ([`crate::pipeline_warm::join_all`]), on the warm worker
     /// (ADR-7885). A warm frame builds only the variants it draws; the rest used to build on a
-    /// warm worker after warm-up (DO27 tester A2: seven of them on the first gameplay frame)
+    /// warm worker after warm-up (a partner game tester A2: seven of them on the first gameplay frame)
     /// while the first draw that needed one was skipped. The x-ray variant stays on demand.
     /// Returns the variants built now.
     pub(crate) fn prewarm_deferred_variants(&mut self) -> Result<usize, RenderError> {

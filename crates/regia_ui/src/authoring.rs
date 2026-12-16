@@ -61,8 +61,12 @@ use crate::widgets::{
 /// reads with the same meaning. v12 (ADR-10499) adds
 /// the lobby widgets `lobby_room` ([`LobbyRoomDef`]: words, teams), `lobby_chat` ([`LobbyChatDef`]:
 /// words, `max_lines`) and `join_status` ([`JoinStatusDef`]: words) of ADR-10308; their rows stay
-/// runtime data. A v11 file means the same, so the v11 → v12 step only renumbers.
-pub const UI_RON_VERSION: u32 = 12;
+/// runtime data. A v11 file means the same, so the v11 → v12 step only renumbers. v13 (ADR-14598,
+/// ADR-10239 § 7a and § 7b) gives `list` an optional third element, the authored selection
+/// ([`ListSelectionDef`]: `mode` and `selected`), and adds the text-input filter
+/// [`TextFilterDef::Named`], a rule a game registers in [`crate::UiInputFilters`]. Both are
+/// optional and a v12 file can name neither, so the v12 → v13 step only renumbers.
+pub const UI_RON_VERSION: u32 = 13;
 
 /// One parsed `.ui.ron` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -166,6 +170,9 @@ pub fn ui_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<JoinStatusDef>(),
         regia_core::schema::serde_field_names::<JoinStatusLabelsDef>(),
         regia_core::schema::serde_field_names::<JoinStageWordsDef>(),
+        // The authored list selection (v13, ADR-14598).
+        regia_core::schema::serde_field_names::<ListSelectionDef>(),
+        regia_core::schema::serde_variant_names::<ListSelectModeDef>(),
         regia_core::schema::serde_field_names::<Style>(),
         regia_core::schema::serde_field_names::<TextStyle>(),
         regia_core::schema::serde_field_names::<crate::text_effects::TextEffect>(),
@@ -211,6 +218,7 @@ const BUILTIN_UI_STEPS: &[(u32, fn(&mut String) -> Result<u32, String>)] = &[
     (9, ui_v9_to_v10),
     (10, ui_v10_to_v11),
     (11, ui_v11_to_v12),
+    (12, ui_v12_to_v13),
 ];
 
 /// v1 → v2 (ADR-1381): v2 is v1 plus the menu widget variants and `MenuEntryDef`, so a v1 file
@@ -322,6 +330,13 @@ fn ui_v10_to_v11(text: &mut String) -> Result<u32, String> {
 /// variants, which no v11 file can name, so a v11 file keeps its meaning; only the number changes.
 fn ui_v11_to_v12(text: &mut String) -> Result<u32, String> {
     renumber_root_version(text, 12)
+}
+
+/// v12 → v13 (ADR-14598): v13 is v12 plus the optional `list` selection element and the
+/// `named` text-input filter, which no v12 file can name, so a v12 file keeps its meaning; only
+/// the number changes.
+fn ui_v12_to_v13(text: &mut String) -> Result<u32, String> {
+    renumber_root_version(text, 13)
 }
 
 /// Rewrites the root `version` number to `to`, keeping every other byte.
@@ -936,8 +951,15 @@ pub enum WidgetDef {
     Tooltip(String, f32),
     /// Scroll view (inertia seconds, scrollbar).
     Scroll(f32, bool),
-    /// Virtualised list (item count, row height).
-    List(usize, f32),
+    /// Virtualised list (item count, row height, authored selection). The selection element is
+    /// v13 (ADR-14598) and optional: `list(100, 30.0)` selects nothing and leaves selection to
+    /// game code, `list(100, 30.0, (mode: multi, selected: [1, 3]))` spawns a
+    /// [`crate::ListSelection`] with those items selected.
+    List(
+        usize,
+        f32,
+        #[serde(default, skip_serializing_if = "ListSelectionDef::is_default")] ListSelectionDef,
+    ),
     /// Focusable for keyboard/gamepad navigation.
     Focusable,
     /// Virtual thumbstick (action, radius).
@@ -1173,9 +1195,9 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-/// A text input's named filter in `.ui.ron` (v11): [`crate::InputFilter`] without the code-only
-/// custom function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// A text input's filter in `.ui.ron` (v11): [`crate::InputFilter`] by name. The code-only
+/// custom function is reached through [`Self::Named`] (v13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TextFilterDef {
     /// Any text.
@@ -1185,16 +1207,109 @@ pub enum TextFilterDef {
     Integer,
     /// An optionally signed decimal number.
     Numeric,
+    /// A rule game code registers under this name in [`crate::UiInputFilters`] (v13,
+    /// ADR-14598): `filter: named("pin")`. The spawned field carries a
+    /// [`crate::NamedInputFilter`]; a name nothing registered accepts any text until it is
+    /// registered (the designer lint `text_input_filter_unknown` reports it).
+    Named(String),
 }
 
 impl TextFilterDef {
-    /// The runtime filter.
+    /// The runtime filter, with no registry: a [`Self::Named`] filter is [`crate::InputFilter::Any`]
+    /// here (see [`Self::resolve`]).
     #[must_use]
-    pub fn to_filter(self) -> crate::InputFilter {
+    pub fn to_filter(&self) -> crate::InputFilter {
+        self.resolve(None)
+    }
+
+    /// The runtime filter, a [`Self::Named`] one looked up in `filters`; an unregistered name, or
+    /// no registry, is [`crate::InputFilter::Any`].
+    #[must_use]
+    pub fn resolve(&self, filters: Option<&crate::UiInputFilters>) -> crate::InputFilter {
         match self {
             Self::Any => crate::InputFilter::Any,
             Self::Integer => crate::InputFilter::Integer,
             Self::Numeric => crate::InputFilter::Numeric,
+            Self::Named(name) => filters
+                .and_then(|f| f.filter(name))
+                .unwrap_or(crate::InputFilter::Any),
+        }
+    }
+
+    /// The registered name of a [`Self::Named`] filter.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// The authored selection of a `list` in `.ui.ron` (v13, ADR-14598, ADR-10239 § 7a): the third
+/// element, `list(100, 30.0, (mode: single, selected: [4]))`. Every field is optional; with the
+/// default mode `none` the list spawns without a [`crate::ListSelection`], as before v13.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ListSelectionDef {
+    /// What the user may select.
+    #[serde(skip_serializing_if = "is_default_value")]
+    pub mode: ListSelectModeDef,
+    /// The items selected when the list spawns, by index (single mode keeps the last one;
+    /// indices past the item count are dropped when the count is known).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<usize>,
+}
+
+impl ListSelectionDef {
+    /// Whether every field is at its default (the writer then leaves the element out).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The runtime selection this element spawns: `None` for mode `none`.
+    #[must_use]
+    pub fn to_selection(&self) -> Option<crate::ListSelection> {
+        let mode = self.mode.to_mode()?;
+        let mut selection = crate::ListSelection::new(mode);
+        selection.set(&self.selected);
+        Some(selection)
+    }
+}
+
+/// A list's selection mode in `.ui.ron` (v13): [`crate::SelectionMode`] by name, defaulting to
+/// `none` so a list without the element keeps its pre-v13 meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ListSelectModeDef {
+    /// No authored selection: no [`crate::ListSelection`] is spawned.
+    #[default]
+    None,
+    /// At most one item.
+    Single,
+    /// Any number of items.
+    Multi,
+}
+
+impl ListSelectModeDef {
+    /// The runtime mode, or `None` for [`Self::None`] (nothing is spawned).
+    #[must_use]
+    pub const fn to_mode(self) -> Option<crate::SelectionMode> {
+        match self {
+            Self::None => None,
+            Self::Single => Some(crate::SelectionMode::Single),
+            Self::Multi => Some(crate::SelectionMode::Multi),
+        }
+    }
+
+    /// The lowercase `.ui.ron` name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Single => "single",
+            Self::Multi => "multi",
         }
     }
 }
@@ -2609,7 +2724,7 @@ pub fn spawn_node(world: &mut World, parent: Entity, def: &UiNodeDef) -> Entity 
     let mut extra_text: Option<Text> = None;
     let mut extra_bind: Option<Bind> = None;
     let mut extra_scroll: Option<(ScrollView, crate::scroll::ScrollOffset)> = None;
-    let mut extra_list: Option<(ListView, ItemCount)> = None;
+    let mut extra_list: Option<(ListView, ItemCount, Option<crate::ListSelection>)> = None;
     let mut extra_classes = def.classes.clone();
     let mut extra_interactable = def.interactable.then_some(Interactable::default());
     let mut extra_misc: Vec<Box<dyn BundleLike>> = Vec::new();
@@ -2736,6 +2851,14 @@ pub fn spawn_node(world: &mut World, parent: Entity, def: &UiNodeDef) -> Entity 
                 },)));
             }
             WidgetDef::TextInput(placeholder, multiline, options) => {
+                // A named filter resolves now when it is registered; `NamedInputFilter` keeps the
+                // name so a rule registered later still applies (`apply_named_input_filters`).
+                let filter = options
+                    .filter
+                    .resolve(world.get_resource::<crate::UiInputFilters>());
+                if let Some(name) = options.filter.name() {
+                    extra_misc.push(Box::new((crate::text_input::NamedInputFilter::new(name),)));
+                }
                 extra_misc.push(Box::new((
                     TextInput {
                         placeholder: placeholder.clone(),
@@ -2743,7 +2866,7 @@ pub fn spawn_node(world: &mut World, parent: Entity, def: &UiNodeDef) -> Entity 
                         max_chars: options.max_chars,
                         secret: options.secret,
                         read_only: options.read_only,
-                        filter: options.filter.to_filter(),
+                        filter,
                         ..Default::default()
                     },
                     crate::focus::Focusable::default(),
@@ -2786,7 +2909,7 @@ pub fn spawn_node(world: &mut World, parent: Entity, def: &UiNodeDef) -> Entity 
                     crate::scroll::ScrollOffset::default(),
                 ));
             }
-            WidgetDef::List(count, item_height) => {
+            WidgetDef::List(count, item_height, selection) => {
                 extra_list = Some((
                     ListView {
                         item_height: *item_height,
@@ -2796,6 +2919,7 @@ pub fn spawn_node(world: &mut World, parent: Entity, def: &UiNodeDef) -> Entity 
                         dirty: true,
                     },
                     ItemCount(*count),
+                    selection.to_selection(),
                 ));
             }
             WidgetDef::Tooltip(text, delay) => {
@@ -2987,8 +3111,11 @@ pub fn spawn_node(world: &mut World, parent: Entity, def: &UiNodeDef) -> Entity 
     if let Some((s, o)) = extra_scroll {
         entity.insert((s, o));
     }
-    if let Some((l, c)) = extra_list {
+    if let Some((l, c, selection)) = extra_list {
         entity.insert((l, c));
+        if let Some(selection) = selection {
+            entity.insert(selection);
+        }
     }
     if def.clip {
         entity.insert(ClipChildren);
@@ -3382,6 +3509,7 @@ bundle_like! {
     (crate::game_widgets::LobbyRoom,),
     (crate::game_widgets::LobbyChat,),
     (crate::game_widgets::JoinStatus,),
+    (crate::text_input::NamedInputFilter,),
 }
 
 /// One menu entry in `.ui.ron` (`popup_menu`, `context_menu`, `menu_bar`): an item, or a
@@ -3802,11 +3930,15 @@ mod tests {
     /// ADR-1381 made the format v2 (menus), ADR-1811 v3 (view-model bindings), ADR-2045 v4
     /// (text effects), ADR-2129 v5 (`backdrop_blur`) and ADR-2489 v6 (`repeat`, `converter`);
     /// ADR-2866 v7 (group layers), ADR-3147 v8 (components), ADR-3148 v9 (named pictures), ADR-2958 v10 (game widgets) and
-    /// ADR-9980 v11 (text input options, image fit); built-in steps cover v1 to v10, and `check-formats` sees them.
+    /// ADR-9980 v11 (text input options, image fit), ADR-10499 v12 (lobby widgets) and ADR-14598 v13 (list
+    /// selection, named filters); built-in steps cover v1 to v12, and `check-formats` sees them.
     #[test]
-    fn v12_is_current_and_older_versions_have_builtin_steps() {
-        assert_eq!(UI_RON_VERSION, 12);
-        assert_eq!(ui_migration_sources(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    fn v13_is_current_and_older_versions_have_builtin_steps() {
+        assert_eq!(UI_RON_VERSION, 13);
+        assert_eq!(
+            ui_migration_sources(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
         for from in 1..UI_RON_VERSION {
             assert!(
                 ui_migration_sources().contains(&from),
@@ -3832,7 +3964,7 @@ UiFile( /* (version: 1) */
         let v6 = upgrade_ui_ron(v1, "test").unwrap();
         assert_eq!(
             v6,
-            v1.replacen(": 1, // trailing", ": 12, // trailing", 1),
+            v1.replacen(": 1, // trailing", &format!(": {UI_RON_VERSION}, // trailing"), 1),
             "{v6}"
         );
         let file = parse_ui_ron(&v6, "test", &UiMigrators::default()).unwrap();
@@ -3845,7 +3977,7 @@ UiFile( /* (version: 1) */
     #[test]
     fn upgrade_round_trips_the_v1_example() {
         let v6 = upgrade_ui_ron(EXAMPLE, "test").unwrap();
-        assert_eq!(v6, EXAMPLE.replacen("version: 1", "version: 12", 1));
+        assert_eq!(v6, EXAMPLE.replacen("version: 1", "version: 13", 1));
         let from_v1 = parse_ui_ron(EXAMPLE, "test", &UiMigrators::default()).unwrap();
         let from_v6 = parse_ui_ron(&v6, "test", &UiMigrators::default()).unwrap();
         assert_eq!(from_v1, from_v6);
@@ -3906,8 +4038,8 @@ UiFile( /* (version: 1) */
             }),
         );
         let mut text = "(version: 0, root: ())".to_owned();
-        assert_eq!(migrators.migrate(&mut text, 0), Ok(12));
-        assert_eq!(text, "(version: 12, root: ())");
+        assert_eq!(migrators.migrate(&mut text, 0), Ok(13));
+        assert_eq!(text, "(version: 13, root: ())");
 
         let mut stuck = UiMigrators::default();
         stuck.register(0, "stuck", Arc::new(|_: &mut String| Ok(0)));
@@ -4047,7 +4179,7 @@ UiFile( /* (version: 1) */
         let v11 = upgrade_ui_ron(V10_FIELDS, "test").unwrap();
         assert_eq!(
             v11,
-            V10_FIELDS.replacen("version: 10, //", "version: 12, //", 1),
+            V10_FIELDS.replacen("version: 10, //", "version: 13, //", 1),
             "{v11}"
         );
         let file = parse_ui_ron(&v11, "test", &UiMigrators::default()).unwrap();

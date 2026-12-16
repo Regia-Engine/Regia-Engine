@@ -15,8 +15,11 @@
 //! document changed; a graph with any issue writes nothing.
 
 pub mod agent;
+pub(crate) mod canvas;
 pub mod doc;
 pub mod panel;
+pub(crate) mod reload;
+mod view;
 
 pub use agent::methods;
 pub use doc::{DspDoc, DspGraphPanel, DspOp, editor_codes};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Glass damage effects (`docs/formats/glass-crack.md`, DO27 `spec/glass.md` "Glass types"):
+//! Glass damage effects (`docs/formats/glass-crack.md`, a partner game `spec/glass.md` "Glass types"):
 //!
 //! - A **pressure pane** (building glazing) reaching D3 fails into chunky angular fragments
 //!   ([`glass_chunks`], mesh debris, not glitter) and, when its crack set allows it, breaches:
@@ -353,6 +353,8 @@ pub fn glass_chunks() -> VfxSystemDef {
             bounds: None,
             budget: 96,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -449,6 +451,8 @@ pub fn breach_airless() -> VfxSystemDef {
             bounds: None,
             budget: 640,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -587,6 +591,8 @@ pub fn breach_mars() -> VfxSystemDef {
             bounds: None,
             budget: 256,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "dust_puff".into(),
@@ -644,6 +650,8 @@ pub fn breach_earth() -> VfxSystemDef {
             bounds: None,
             budget: 32,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "gust".into(),

@@ -32,6 +32,9 @@ struct Cli {
 enum AgentCommand {
     /// Call one protocol method and print its result (specs/21 § 1: `regia agent call <method> [json]`).
     Call(commands::agent::AgentCallArgs),
+    /// Serve a browser game's development page behind this project's agent endpoint, through Chromium
+    /// DevTools (`--cdp`) or WebDriver (`--webdriver`) (spec 141 § 10, ADR-11328).
+    WebBridge(commands::agent::AgentWebBridgeArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -42,6 +45,13 @@ enum CliCommand {
     /// Build a distributable package (Linux tar.gz, Windows zip, Android APK/AAB with release signing);
     /// `--server` builds the dedicated server (spec 76).
     Package(commands::package::PackageArgs),
+    /// Print the variables (`REGIA_GIT_HASH`, `REGIA_BUILD_VERSION`, `REGIA_BUILD_PROFILE`, the Apple
+    /// deployment target) and `--config` values `regia package` adds to the game's cargo build, for
+    /// a game that builds with its own scripts (`--format kv|sh|ps1|github|json|args`).
+    BuildEnv(commands::package::build_env::BuildEnvArgs),
+    /// Copy the third-party runtime files `regia package` puts next to the executable (the DXC pair,
+    /// the Steamworks redistributable, DLSS/XeSS runtimes) into `--out`, from the user's SDK folders.
+    RuntimeFiles(commands::package::runtime_files::RuntimeFilesArgs),
     /// Package, install with adb, launch, and stream the app's logcat.
     InstallAndroid(commands::install_android::InstallAndroidArgs),
     /// Package (unless `--app`/`--no-build`), install and launch on the iOS Simulator or an iPhone
@@ -112,7 +122,12 @@ enum CliCommand {
     /// resolves each file and prints every error with its code and field path.
     #[command(subcommand)]
     Rules(commands::rules::RulesCommand),
-    /// Terrain tools: `terrain passages import <tunnels.json>` converts DO27's `do27-tunnels/1` passage
+    /// Vehicle feel: `feel compare BEFORE.feelrec AFTER.feelrec --tol T.feeltol.ron` checks a run
+    /// against a baseline (exit 1 when a metric moved); `feel record --scenario <name> --out FILE`
+    /// runs a built-in feel scenario (ADR-14792).
+    #[command(subcommand)]
+    Feel(commands::feel::FeelCommand),
+    /// Terrain tools: `terrain passages import <tunnels.json>` converts a partner game's `partner-tunnels/1` passage
     /// description to `<map>.passages.ron`; `terrain passages export` writes it back (spec 121 § 9.1);
     /// `terrain cook <map.meshlayers.ron>` cooks the canonical and render halves (spec 121 § 9.2);
     /// `terrain check-layers <map>` runs the spec 121 § 10 checks (`terrain.bake_report`).
@@ -129,6 +144,10 @@ enum CliCommand {
     /// path, dependencies or referencers; `assets tags` lists tag keys and values.
     #[command(subcommand)]
     Assets(commands::assets_query::AssetsCommand),
+    /// Signed self-update manifests: `update keygen` makes a signing key, `update manifest` writes and signs a
+    /// release's manifest, `update verify` checks one against the game's public keys.
+    #[command(subcommand)]
+    Update(commands::update_sign::UpdateCommand),
     /// Content chunks: cook a DLC or patch chunk against a frozen base (specs/40).
     #[command(subcommand)]
     Content(commands::content::ContentCommand),
@@ -255,6 +274,12 @@ Exit codes:
     /// (ADR-8552).
     #[command(subcommand)]
     Log(commands::log_retention::LogCommand),
+    /// Check input binding files: `input lint` and `input diff` (ADR-14449).
+    #[command(subcommand)]
+    Input(commands::input_lint::InputCommand),
+    /// Measure audio files: `audio levels` (ADR-14449).
+    #[command(subcommand)]
+    Audio(commands::audio_levels::AudioCommand),
 }
 
 /// True for `regia package --server --platform macos`. macOS is no package platform (ADR-264), so
@@ -320,16 +345,27 @@ fn main() -> ExitCode {
     if let CliCommand::Release(command) = &cli.command {
         return commands::release::run(command);
     }
+    // `input` and `audio` return 0 (clean), 1 (findings) or 2 (usage or an unreadable file).
+    if let CliCommand::Input(command) = &cli.command {
+        return commands::input_lint::run(command);
+    }
+    if let CliCommand::Audio(command) = &cli.command {
+        return commands::audio_levels::run(command);
+    }
     // `bake-gi --from-scene --check` returns 0 (current), 2 (stale) or 1.
     if let CliCommand::BakeGi(args) = &cli.command
         && args.from_scene.check
     {
         return commands::bake_gi::from_scene::check(args);
     }
-    // `render --job` returns 0 (done), 2 (refused), 3 (failed), 4 (cancelled) or 1 (ADR-1616).
+    // `render --job`, `render --queue` and `render --sequence` return 0 (done), 2 (refused),
+    // 3 (failed), 4 (cancelled) or 1 (ADR-1616, ADR-14896).
     if let CliCommand::Render(args) = &cli.command
-        && args.job.is_some()
+        && (args.job.is_some() || args.queue.is_some() || args.sequence.is_some())
     {
+        if args.queue.is_some() || args.sequence.is_some() {
+            return commands::render::run_headless_batch(args);
+        }
         return commands::render::run_job(args);
     }
     // `net desync-replay` returns 0 (replayed) or 1 (refused or failed; ADR-8455); `net replay-audit`
@@ -398,7 +434,10 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         CliCommand::Logs(command) => return commands::logs::run(command),
         CliCommand::Agent(AgentCommand::Call(args)) => commands::agent::call(args).map(drop),
+        CliCommand::Agent(AgentCommand::WebBridge(args)) => commands::agent::web_bridge(args),
         CliCommand::Package(args) => commands::package::run(args).map(drop),
+        CliCommand::BuildEnv(args) => commands::package::build_env::run(args),
+        CliCommand::RuntimeFiles(args) => commands::package::runtime_files::run(args),
         CliCommand::InstallAndroid(args) => commands::install_android::run(args),
         CliCommand::InstallIos(args) => commands::install_ios::run(args),
         CliCommand::Steam(commands::steam::SteamCommand::Upload(args)) => {
@@ -433,11 +472,13 @@ fn main() -> ExitCode {
         CliCommand::ApkSize(args) => commands::apk_size::run(args),
         CliCommand::Table(command) => commands::table::run(command),
         CliCommand::Rules(command) => commands::rules::run(command),
+        CliCommand::Feel(command) => commands::feel::run(command),
         CliCommand::Terrain(_) => unreachable!(),
         CliCommand::DccFeed(command) => commands::dcc_feed::run(command),
         CliCommand::Procgen(command) => commands::procgen::run(command),
         CliCommand::Viewer(command) => commands::viewer::run(command),
         CliCommand::Assets(command) => commands::assets_query::run(command),
+        CliCommand::Update(command) => commands::update_sign::run(command),
         CliCommand::Content(command) => commands::content::run(command),
         CliCommand::Loc(command) => commands::loc::run(command).and_then(|ok| {
             if ok {
@@ -490,6 +531,8 @@ fn main() -> ExitCode {
         CliCommand::Test(_) => unreachable!(),
         CliCommand::ContactSheet(_) => unreachable!(),
         CliCommand::Match(command) => commands::match_save::run(command),
+        CliCommand::Input(_) => unreachable!(),
+        CliCommand::Audio(_) => unreachable!(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -508,10 +551,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `regia package --json`, `regia run --json` and a plain `regia cook --json` in the one-object
-/// mode ([`json_out`]); `None` for every other command. A failure prints `ok: false` with an `error`
-/// code (`package_failed`, `run_failed`, `cook_failed`, or `server_platform_unsupported` with exit
-/// code 2) after the usual `error:` line on stderr.
+/// Runs `regia package --json`, `regia run --json`, a plain `regia cook --json`, `regia build-env
+/// --json` and `regia runtime-files --json` in the one-object mode ([`json_out`]); `None` for every
+/// other command. A failure prints `ok: false` with an `error` code (`package_failed`, `run_failed`,
+/// `cook_failed`, `build_env_failed`, `runtime_files_failed` or a documented specific code, or
+/// `server_platform_unsupported` with exit code 2) after the usual `error:` line on stderr.
 fn run_json_command(command: &CliCommand) -> Option<ExitCode> {
     let (outcome, code) = match command {
         CliCommand::Package(args) if args.json => {
@@ -529,6 +573,20 @@ fn run_json_command(command: &CliCommand) -> Option<ExitCode> {
         CliCommand::Run(args) if args.json => {
             json_out::set(true);
             (commands::run::run_json(args).map(Some), "run_failed")
+        }
+        CliCommand::BuildEnv(args) if args.json => {
+            json_out::set(true);
+            (
+                commands::package::build_env::run_json(args).map(Some),
+                "build_env_failed",
+            )
+        }
+        CliCommand::RuntimeFiles(args) if args.json => {
+            json_out::set(true);
+            (
+                commands::package::runtime_files::stage(args).map(Some),
+                "runtime_files_failed",
+            )
         }
         CliCommand::Cook(args) if args.plain_json() => {
             json_out::set(true);
@@ -560,6 +618,13 @@ fn run_json_command(command: &CliCommand) -> Option<ExitCode> {
             } else {
                 code
             };
+            // `build-env` and `runtime-files` name their documented code at the start of the message.
+            let code = if matches!(command, CliCommand::BuildEnv(_) | CliCommand::RuntimeFiles(_)) {
+                commands::package::runtime_files::error_code(&err, code)
+            } else {
+                code.to_string()
+            };
+            let code = code.as_str();
             if let Some(stop) = err.downcast_ref::<commands::assets_validate::LintStop>() {
                 json_out::emit(&serde_json::json!({
                     "ok": false,

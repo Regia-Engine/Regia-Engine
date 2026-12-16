@@ -14,7 +14,14 @@ procedure is [Steam real run](steam-real-run.md). Hosting over raw UDP, which do
 
 ## Runtime integration
 
-Enable the `steam` feature and use `regia::steam`:
+A Steam game turns on one feature, `steamworks`, and uses `regia::steam`:
+
+```toml
+regia = { path = "...", features = ["steamworks"] }
+```
+
+The build needs `STEAM_SDK_LOCATION` pointing at the unpacked Steamworks SDK (Valve's
+partner.steamgames.com download); on Android `steamworks` builds and does nothing.
 
 ```rust
 use regia::prelude::*;
@@ -24,10 +31,14 @@ fn configure(app: &mut App) {
 }
 ```
 
-Without the `steamworks` feature (or on Android), the plugin compiles to a graceful no-op:
-`SteamState::Unavailable` and every call degrades to `SteamError::Unavailable`, so the game keeps
-running. The real `steamworks` backend links Valve's Steamworks SDK at build time
-(`STEAM_SDK_LOCATION`), and only on desktop. The SDK and its redistributable are never committed to
+The `steam` feature alone (used by engine tests and CI boxes without the SDK) is the stub: the plugin
+compiles to a graceful no-op, `SteamState::Unavailable` with reason `built_without_steamworks`, and
+every call degrades to `SteamError::Unavailable`, so the game keeps running. A stub build that Steam
+launches (`SteamAppId` or `SteamGameId` set) logs one warning naming the fix, and `steam.status`
+reports the reason. `regia package --steam` refuses a stub build (`steam_without_steamworks`) unless
+`--allow-steam-stub` is passed, and refuses a `steamworks` build while `STEAM_SDK_LOCATION` is unset
+(`steam_sdk_location_unset`). The real `steamworks` backend links Valve's Steamworks SDK at build
+time, and only on desktop. The SDK and its redistributable are never committed to
 this repository (`docs/specs/24-steam.md`, `docs/03` § 5).
 
 ## One shared Steam client

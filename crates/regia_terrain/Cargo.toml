@@ -52,7 +52,7 @@ regia_pt = { workspace = true }
 # The hot-reload test drives the dev source watcher.
 regia_asset = { workspace = true, features = ["dev-assets"] }
 regia_test_utils = { workspace = true }
-# Offscreen shading tests encode/decode a DO27-style 16-bit grayscale PNG heightfield.
+# Offscreen shading tests encode/decode a partner-style 16-bit grayscale PNG heightfield.
 png = { workspace = true }
 # Terrain streaming round-trip tests build a minimal valid KTX2 `CookedTexture` to read back
 # through `PakTileSource::load` (the same container the cooker writes).

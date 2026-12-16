@@ -9,7 +9,9 @@
 
 use std::time::Duration;
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::RigidBodyBuilder;
 use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
@@ -29,40 +31,51 @@ const DT: f32 = 1.0 / 60.0;
 /// Gravity used by the bare-world helper (the engine default).
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 
-/// Steps the rapier world once, the way `step_physics` does (gravity, fixed dt).
+/// Steps the selected backend once (gravity, fixed dt).
+///
+/// The rapier build keeps the direct pipeline step, so the historical digest pins stay on
+/// rapier's own integration. The `phys_v2` build steps the core through
+/// [`PhysicsWorld::step_simulation`].
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(GRAVITY),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(GRAVITY, DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(GRAVITY),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// Adds a fixed box whose top face is at y = 0, centred on (`x`, `z`) with the given
@@ -998,7 +1011,8 @@ fn the_same_inputs_give_a_bit_identical_run_over_300_steps() {
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 const SLIP_RUN_DIGEST: u64 = 14_357_029_193_857_743_748;
 /// `wheel_states()[0]` after the scripted run below: `(slip_angle, local_rotation.xyzw)`.
@@ -1006,7 +1020,8 @@ const SLIP_RUN_DIGEST: u64 = 14_357_029_193_857_743_748;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 const SLIP_RUN_WHEEL0_BITS: [u32; 5] = [
     3_166_716_703,
@@ -1044,10 +1059,12 @@ fn slip_tire_run_pins_digest_and_wheel_readout_bits() {
         "the run must load the tires for the digest to cover them"
     );
     // The bit pins cross 120 rapier steps, so they hold on Linux x86_64 only (spec 15 § 5).
+    // The phys_v2 step does not compile those rapier constants.
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
-        not(feature = "physics-cross-platform-determinism")
+        not(feature = "physics-cross-platform-determinism"),
+        any(not(feature = "phys_v2"), feature = "rapier")
     ))]
     {
         let w = &wheels[0];
@@ -1070,7 +1087,10 @@ fn slip_tire_run_pins_digest_and_wheel_readout_bits() {
     }
     // With `physics-cross-platform-determinism` on, rapier's float path is the same on every
     // target, so the run is pinned with no target gate (ADR-10139).
-    #[cfg(feature = "physics-cross-platform-determinism")]
+    #[cfg(all(
+        feature = "physics-cross-platform-determinism",
+        any(not(feature = "phys_v2"), feature = "rapier")
+    ))]
     {
         let w = &wheels[0];
         let digest = vehicle.state_digest();
@@ -1090,10 +1110,16 @@ fn slip_tire_run_pins_digest_and_wheel_readout_bits() {
 }
 
 /// `SLIP_RUN_DIGEST` with `physics-cross-platform-determinism` on, for every target (ADR-10139).
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 const SLIP_RUN_DIGEST_ENHANCED: u64 = 3_068_736_096_497_136_083;
 /// `SLIP_RUN_WHEEL0_BITS` with `physics-cross-platform-determinism` on, for every target.
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 const SLIP_RUN_WHEEL0_BITS_ENHANCED: [u32; 5] = [
     3_166_716_706,
     1_063_709_619,

@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mode_bots.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1086-1096): `mode_kind_mapping_covers_all_lobby_modes` is `bot_mode_covers_every_match_mode`
-// over Regia's `MatchMode` (DO27's commander mode is `Custom`, which has no bot set). The other tests are new.
 
 //! Plan row S-13 acceptance (ADR-8554): the mode-bot hooks read the S-14 match core. A capture-the-flag carrier
 //! picked up by the rules is routed home by the bot orders and scores through the rules; a king-of-the-hill team is

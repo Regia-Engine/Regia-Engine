@@ -902,6 +902,12 @@ impl JointHarness {
         Ok(j.reaction(inv_h))
     }
 
+    /// World-space linear and angular impulses of the last substep, with `axis` the distance
+    /// joint direction.
+    pub fn joint_reaction_impulses(&self, id: JointId, axis: Vec3) -> Result<(Vec3, Vec3), JointError> {
+        Ok(self.joints.get(id)?.reaction_impulses(axis))
+    }
+
     /// World-space angular-motor torque (`N·m`) after the last step. Joints that are not six-dof
     /// report zero. The vector is the three rotation-motor impulses divided by the substep
     /// duration. Limit and lock rows are not included.

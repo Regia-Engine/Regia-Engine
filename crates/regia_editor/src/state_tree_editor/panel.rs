@@ -192,6 +192,7 @@ enum Action {
     ToggleNode(String),
     Clipboard(clip::Action),
     Watch(u64),
+    History(crate::ai_history::HistoryAction),
     /// List the root of the include `prefix` (read from `path`) under state `parent`, before its child
     /// `index` (`None` = at the end).
     ListInclude {
@@ -325,6 +326,10 @@ fn perform(world: &mut World, action: Action) {
         Action::Clipboard(_) => Ok(()),
         Action::Watch(entity) => {
             world.resource_mut::<StEditor>().watch = Some(entity);
+            Ok(())
+        }
+        Action::History(action) => {
+            world.resource_mut::<StEditor>().history.apply(action);
             Ok(())
         }
         Action::ListInclude {
@@ -502,10 +507,10 @@ fn toolbar(
             actions.push(Action::Redo);
         }
         ui.separator();
-        let file = editor
-            .path
-            .as_ref()
-            .map_or_else(|| "unsaved".to_string(), |p| p.display().to_string());
+        let file = editor.path.as_ref().map_or_else(
+            || tr!("ed-state-tree-editor-unsaved", "unsaved"),
+            |p| p.display().to_string(),
+        );
         let mark = if editor.dirty() { " *" } else { "" };
         ui.label(format!("{file}{mark}"));
         if errors == 0 {
@@ -567,11 +572,7 @@ fn node_view(
     let (response, painter, rects, transform) = clip::tree_canvas(ui, &positions, node_size);
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let picked = editor.selected();
-    let active: BTreeSet<&str> = editor
-        .live
-        .as_ref()
-        .map(|l| l.active_path.iter().map(String::as_str).collect())
-        .unwrap_or_default();
+    let active: BTreeSet<&str> = super::shown_active_states(editor);
     let link = egui::Stroke::new(ui.visuals().widgets.noninteractive.bg_stroke.width, tokens.line);
     for s in &def.states {
         let Some(from) = rects.get(&s.name) else {
@@ -1477,6 +1478,15 @@ fn play_view(ui: &mut egui::Ui, editor: &StEditor, actions: &mut Vec<Action>) {
                 "ed-state-tree-editor-the-running-tree-differs-from",
                 "the running tree differs from the document (save to apply)"
             ));
+        }
+    }
+    if editor.live.is_some() || !editor.history.is_empty() {
+        let selected = editor.selected.as_ref().and_then(|name| {
+            let index = editor.history_states.iter().position(|s| s == name)?;
+            Some((index, name.clone()))
+        });
+        if let Some(action) = crate::ai_history::history_bar(ui, &editor.history, selected) {
+            actions.push(Action::History(action));
         }
     }
     if let Some(reload) = &editor.reload {

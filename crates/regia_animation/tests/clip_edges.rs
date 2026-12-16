@@ -229,6 +229,7 @@ fn notify_clip() -> AnimationClip {
             time,
             name: name.into(),
             payload: None,
+            duration: None,
         });
     }
     clip

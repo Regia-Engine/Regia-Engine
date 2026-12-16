@@ -1,11 +1,11 @@
 # Host look checklist
 
-The look-dev harness renders DO27's content the way the parity sheets show it
-(`docs/evidence/parity/2026-10-07/ferrite-do27-sheet.png`, made before the rename). This page lists every setting a host
+The look-dev harness renders a partner game's content the way the parity sheets show it
+(`docs/evidence/parity/2026-10-07/ferrite-partner-sheet.png`, made before the rename). This page lists every setting a host
 (a game shell driving `FrameRenderer` directly) must make to get the same frame. It was written
-from the harness's code: `samples/lookdev/src/look_r2.rs` (`render_shot`, `do27_level`), its
-content loader `samples/lookdev/src/do27.rs` and the chase bench `samples/lookdev/src/chase.rs`
-(`do27_chase`).
+from the harness's code: `samples/lookdev/src/look_r2.rs` (`render_shot`, `partner_level`), its
+content loader `samples/lookdev/src/partner.rs` and the chase bench `samples/lookdev/src/chase.rs`
+(`partner_chase`).
 
 **Check a running host in one call.** `FrameRenderer::host_checklist_report(&frame_scene)`
 returns a `HostChecklist`. Hosts that load a level call
@@ -18,7 +18,7 @@ It also carries the device's **capability fallbacks** (`fallback_*` codes, one p
 the adapter lacks — no timestamps, no BC decompression, RGBA16F HDR, CPU indirect counts, …): those
 are informational (the frame is correct, a named fast path is off) and appear in the checklist as
 the `device capability fallbacks` item, never as `ERROR`. The harness prints its
-own report with `LOOK_R2_CHECKLIST=1` (`look_r2` and `do27_chase`), so a shell can diff the two
+own report with `LOOK_R2_CHECKLIST=1` (`look_r2` and `partner_chase`), so a shell can diff the two
 texts.
 
 ## 1. Profile and frame quality
@@ -52,7 +52,7 @@ texts.
   exposure, bloom, AgX (`post.tonemap = AgX`), the grade and the LUT once, at the end.
 - Target: `render_into(device, &frame, FrameTarget::full(&view, Rgba8UnormSrgb, w, h))`, or
   `render_offscreen` (`Rgba8Unorm`).
-- DO27 content exposure bands (`do27_level`) are EV100 11.1–11.3 for the Switchbacks and 11.9–12.1
+- Partner content exposure bands (`partner_level`) are EV100 11.1–11.3 for the Switchbacks and 11.9–12.1
   for Bore Twelve. Put them in the level's `look.min_ev100` / `look.max_ev100`
   ([Map look](../agents/look.md)).
 
@@ -65,7 +65,7 @@ texts.
 | `directional_shadows` | `true` |
 | `ibl` | `true` |
 | `fog` | `FogSettings::default()` (**disabled**; the planet sky and the froxel haze do the aerial perspective) |
-| `directional` | `DirectionalLightUniform::new(travel, color, lux)` with physical lux (DO27: 45 000 Mars, 18 000 Europa) |
+| `directional` | `DirectionalLightUniform::new(travel, color, lux)` with physical lux (a partner game: 45 000 Mars, 18 000 Europa) |
 | `ambient_lux` | `Environment::default().ambient_lux` (only used without a planet sky) |
 | `double_sided` | `false` |
 | `meshes` | set pieces, scatter rocks (section 6) and vehicles, as `FrameMesh`es |
@@ -161,7 +161,7 @@ See [Terrain scatter](../agents/terrain-scatter.md).
 
 ## 7. Materials and shadows
 
-- **Set pieces (glTF).** Map them as follows (`do27::load_gltf`):
+- **Set pieces (glTF).** Map them as follows (`partner::load_gltf`):
   - `baseColorTexture` → `LabMaterial::albedo`, uploaded as sRGB bytes, not linearised.
   - `normalTexture` → `normal_map`.
   - `occlusionTexture` (ORM R) → `occlusion_map`.
@@ -191,7 +191,7 @@ See [Terrain scatter](../agents/terrain-scatter.md).
 - **Do not set a level clock** (`time_of_day`) if the map authors its sun. The clock replaces the
   authored light.
 - **Do not hash texture bytes every frame.** Build the frame scene once and update only the camera
-  and meshes (`do27_chase` does this).
+  and meshes (`partner_chase` does this).
 
 ## 9. Characters, vehicles and other dynamic meshes
 
@@ -214,7 +214,7 @@ The lighting holds only when the host frame has all of the following:
   ground bounce onto a mesh's shaded side and underside, exists only on single-sample linear-HDR
   frames. With MSAA the terrain and the sky are not drawn at all (`ERROR`, `render.problems`
   `msaa_skips_terrain`).
-- **The sky body on airless maps.** DO27's exported Bore Twelve `level.ron` has
+- **The sky body on airless maps.** A partner game's exported Bore Twelve `level.ron` has
   `sky_body: None`. Set `atmosphere.sky_body = Some(SkyBody { direction, fill_lux: Some(1600.0),
   ..SkyBody::jupiter_from_europa() })` before `outdoor.apply_level`. Without it, a mesh's shaded
   side gets only the ice's bounce: 2.4 klx instead of 3.8 klx. The gray mannequin then prints at
@@ -222,7 +222,7 @@ The lighting holds only when the host frame has all of the following:
 - **One sun.** `directional.illuminance` must equal `outdoor.planet.sun_illuminance` (the level's
   `sun_illuminance_lux`: 18 000 Europa, 45 000 Mars). The sky and ground light on the shaded side
   come from the planet's value, and the sunlit side from the directional light.
-- **The level's exposure band** (`apply_level_look`). DO27's raw look prints the same frame darker
+- **The level's exposure band** (`apply_level_look`). A partner game's raw look prints the same frame darker
   than the harness's band.
 - **Skinned palettes in world space with an identity model matrix**, or a model matrix with
   palettes in model space, never both. The renderer skins normals with the same palette.

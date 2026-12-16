@@ -135,9 +135,11 @@ impl<S: DatagramSocket> HubHost<S> {
 
     /// Installs the request policy in the core (ADR-11065;
     /// [`HubServer::set_request_policy`]): it checks `Create`, `SetData`, `SetServer`,
-    /// `SetMemberData`, `Join`, `List`, `ListOnce`, `Offer` and `AskReach` inside the update, after
-    /// the address and identity gate and the core's own checks, and before any mutation, reply or
-    /// publication. Returns the existing lobbies it refuses.
+    /// `SetMemberData`, `Join`, `List`, `ListOnce`, `Offer`, `AskReach`, the handle of every
+    /// `Hello` (a refusal answers the `Hello` with `Refused` and the policy's code) and every chat
+    /// line (which it may rewrite) inside the update, after the address and identity gate and the
+    /// core's own checks, and before any mutation, reply or publication. Returns the existing
+    /// lobbies it refuses.
     pub fn set_request_policy(
         &mut self,
         policy: impl HubRequestPolicy + 'static,

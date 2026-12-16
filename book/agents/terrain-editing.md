@@ -681,6 +681,106 @@ return `terrain_georeference_bad_params`; malformed create parameters retain the
 existing `terrain_create_bad_params` error.
 
 <!-- example-calls (ADR-12468) -->
+## Terrain region mask (`editor.terrain_mask`)
+
+A terrain can hold a session-only per-sample **region mask** (`TerrainRegionMask`, ADR-14465) that
+limits later sculpt and paint strokes (both viewport drags and `terrain.stroke`). When no sample is
+masked (`active: false`), strokes affect the whole terrain freely. Once any sample is non-zero, each
+sample's brush coverage is multiplied by `mask / 255.0`, leaving samples outside the mask untouched
+bit for bit.
+
+In the Terrain panel's **Region mask** section:
+
+- **Paint mask** enters mask paint mode (Shift subtracts from the mask). Dragging in the viewport
+  paints or subtracts using the current brush shape, size, hardness, falloff, source and pen
+  pressure, as one undo entry per drag.
+- **Show mask** toggles the viewport mask overlay (view state; stays off the undo stack).
+- **Invert mask** flips every mask sample (`255 - v`) as one undo entry.
+- **Clear mask** zeroes every mask sample as one undo entry.
+
+```json
+{ "method": "editor.terrain_mask",
+  "params": { "op": "paint", "center": [-10.0, 0.0], "radius": 8.0, "hardness": 1.0, "strength": 1.0 } }
+```
+
+<!-- not-a-request -->
+```json
+{ "entity": 4294967297, "width": 65, "height": 65, "active": true, "masked_samples": 197,
+  "changed": 197, "visible": true, "paint_mode": false, "bounds": [14, 24, 31, 41] }
+```
+
+| Parameter | Meaning |
+|---|---|
+| `op` | `state` (default, read only), `paint`, `subtract`, `rect`, `invert`, `clear`, `show`, `hide` or `mode` |
+| `entity` | Terrain entity id (default: selected terrain, else first terrain) |
+| `center` | `paint` / `subtract`: stroke start `[x, z]` in world meters |
+| `to` | `paint` / `subtract`: drag end `[x, z]` in world meters |
+| `path` | `paint` / `subtract`: additional `[x, z]` points in world meters (up to 4096) |
+| `radius` | `paint` / `subtract`: brush radius in meters, 0.01 to 4096 (default: current brush) |
+| `hardness` | `paint` / `subtract`: brush hardness 0 to 1 (default: current brush) |
+| `falloff` | `paint` / `subtract`: `smooth`, `linear`, `sphere` or `tip` (default: current brush) |
+| `strength` | `paint` / `subtract`: mask brush strength 0 to 1 (default: current brush) |
+| `rect` | `rect`: sample rectangle `[col, row, width, height]` |
+| `value` | `rect`: target mask weight 0 to 1 (default 1) |
+| `enabled` | `mode`: enable or disable mask paint mode (default `true`) |
+
+| Error `reason` (code `F0002`) | Meaning |
+|---|---|
+| `terrain_mask_no_terrain` | No terrain in the level, or `entity` is not a terrain |
+| `terrain_mask_bad_op` | `op` is not one of the nine operation names |
+| `terrain_mask_bad_params` | A parameter is missing, out of range, non-finite or out of grid bounds |
+| `terrain_mask_stroke_active` | A viewport terrain stroke is still in progress |
+
+## Erosion sculpt brushes (thermal and hydraulic)
+
+Two localized erosion sculpt modes run in the background brush thread (`BrushThread`) and record one
+undo step per stroke (ADR-14465), honoring any active region mask:
+
+- **Thermal erosion** (`thermal_erosion`): slides material from cells steeper than `talus` (meters
+  per cell, `0..=100`, default `0.25`) toward lower 8-connected neighbors over `iterations` passes
+  (`1..=64`, default `8`), scaled by brush coverage and `strength` (`0..=1`).
+- **Hydraulic erosion** (`hydraulic_erosion`): runs deterministic rainfall droplet erosion over the
+  stroked footprint for `iterations` passes (`1..=64`, default `8`), with `rain` (`0.01..=10`,
+  default `1.0`), `sediment` carrying capacity (`0.01..=10`, default `1.0`), `seed` (default `0`;
+  each viewport stroke increments the seed), and `strength` (`0..=1`).
+
+One erosion stroke solves over the bounding box of the samples it covers, capped at 262,144 samples
+(512 × 512, `MAX_EROSION_SOLVE_SAMPLES`). Coverage that would grow the box past the cap is ignored,
+so a very large brush or a long diagonal drag erodes only the part reached first; split such work
+into several strokes. The result's `samples` and `dirty` show what the stroke changed.
+
+Both modes work via `terrain.stroke` (height strokes only; passing `layer` is refused) and in the
+Terrain panel's **Mode** selector. `editor.terrain_brush_set` also accepts and returns `mode`,
+`talus`, `iterations`, `rain` and `sediment`:
+
+```json
+{ "method": "terrain.stroke",
+  "params": { "mode": "thermal_erosion", "center": [0.0, 0.0], "radius": 10.0,
+              "strength": 0.85, "talus": 0.15, "iterations": 12 } }
+```
+
+```json
+{ "method": "editor.terrain_brush_set",
+  "params": { "mode": "hydraulic_erosion", "size": 12.0, "strength": 0.8,
+              "iterations": 10, "rain": 1.5, "sediment": 1.2 } }
+```
+
+| `editor.terrain_brush_set` parameter | Meaning |
+|---|---|
+| `mode` | `raise`, `lower`, `flatten`, `assign`, `smooth`, `noise`, `ramp`, `paint`, `thermal_erosion`, `hydraulic_erosion` or `mask` |
+| `talus` | Thermal erosion talus slope threshold in meters per cell, 0 to 100 |
+| `iterations` | Thermal or hydraulic erosion passes per stroke, 1 to 64 |
+| `rain` | Hydraulic erosion rain intensity multiplier, 0.01 to 10 |
+| `sediment` | Hydraulic erosion sediment capacity multiplier, 0.01 to 10 |
+
+| Error `reason` (code `F0002`) | Meaning |
+|---|---|
+| `terrain_brush_bad_mode` | `mode` is not one of the allowed brush mode names |
+| `terrain_brush_bad_talus` | `talus` is not a number from 0 to 100 |
+| `terrain_brush_bad_iterations` | `iterations` is not an integer from 1 to 64 |
+| `terrain_brush_bad_rain` | `rain` is not a number from 0.01 to 10 |
+| `terrain_brush_bad_sediment` | `sediment` is not a number from 0.01 to 10 |
+
 ## Example calls
 
 One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
@@ -692,4 +792,5 @@ terrain.load_paint {"path": "maps/arena.weights.bin"}
 terrain.save_paint {"path": "maps/arena.level.ron"}
 editor.terrain_paint_layer_select {"layer": 1}
 editor.terrain_paint_layers
+editor.terrain_mask {"op": "paint", "center": [0.0, 0.0], "radius": 8.0, "strength": 1.0}
 ```

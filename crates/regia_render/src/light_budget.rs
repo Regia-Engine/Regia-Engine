@@ -7,7 +7,7 @@
 //! discarded. A froxel that was already full (`max_lights_per_cluster`) dropped
 //! lights the same way. Both caps now warn.
 //!
-//! DO27's tunnels authored 165 lights and a look pass reported 48 reaching the
+//! A partner game's tunnels authored 165 lights and a look pass reported 48 reaching the
 //! image. This crate has no constant 48. The hard upload cap was 64. The lab
 //! harness also stops a cluster at 32, and Desktop Low / Deck stop at 64, so a
 //! view whose lights piled into a few froxels could show fewer than the upload

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The Behavior Tree panel: toolbar (new/open/save, undo/redo, validity), a node palette, the tree
-//! as an indented outline with the live status per node while the game plays, and an inspector
-//! for the selected node (name, parameters, reorder, connect, remove) with the validation issues.
+//! as a numbered node canvas with stacked modifiers and an indented outline (with live status per
+//! node while the game plays), a blackboard key declaration catalog, and an inspector for the
+//! selected node (name, key pickers, parameters, reorder, connect, remove) with validation issues.
 //! Edits are collected while drawing and applied through [`super::edit`] afterwards.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +13,8 @@ use regia_ai::{
 };
 use regia_ecs::prelude::*;
 
+use super::canvas::Projection;
+use super::keys::KeyField;
 use super::{BtEditor, diagnose, edit, palette_tasks, resolve_path};
 use crate::graph_kit::{clipboard as clip, tabs};
 use clip::Editor as _;
@@ -46,6 +49,24 @@ pub struct PanelState {
     name_text: Option<(usize, u64, String)>,
     /// Scroll the outline to the selected node on the next draw (a Find usages hit).
     pub(crate) reveal: bool,
+    /// The canvas row (by node) that takes the keyboard focus on the next draw.
+    canvas_focus: Option<usize>,
+    /// Text buffer of the blackboard key declaration field.
+    keys_text: String,
+    /// The catalog `keys_text` was last filled from; a change elsewhere refills the field.
+    keys_seen: Vec<String>,
+}
+
+impl PanelState {
+    /// Clears per-document UI state when a tab opens or starts a new tree.
+    pub(super) fn reset_document_state(&mut self) {
+        self.clipboard_selection.clear();
+        self.clipboard_layout.clear();
+        self.clipboard_at = [0.0, 0.0];
+        self.canvas_focus = None;
+        self.keys_text.clear();
+        self.keys_seen.clear();
+    }
 }
 
 /// What the panel asks for after drawing.
@@ -66,6 +87,15 @@ enum Action {
     ToggleNode(usize),
     Clipboard(clip::Action),
     Watch(u64),
+    /// Replace the tab's declared blackboard keys (view state, not undone).
+    DeclareKeys(Vec<String>),
+    /// Point a node's key field at a declared key, or clear an optional one, as one undo step.
+    SetKey {
+        node: usize,
+        field: KeyField,
+        key: String,
+    },
+    History(crate::ai_history::HistoryAction),
 }
 
 /// The kind's name as the file spells it.
@@ -74,7 +104,8 @@ pub fn kind_name(kind: DefKind) -> String {
     ron::ser::to_string(&kind).unwrap_or_default()
 }
 
-fn status_text(status: BtStatus) -> &'static str {
+/// A status as the protocol and the panel spell it.
+pub(crate) fn status_text(status: BtStatus) -> &'static str {
     match status {
         BtStatus::Success => "success",
         BtStatus::Failure => "failure",
@@ -202,6 +233,18 @@ fn perform(world: &mut World, action: Action) {
             world.resource_mut::<BtEditor>().watch = Some(entity);
             Ok(())
         }
+        Action::DeclareKeys(names) => world
+            .resource_mut::<BtEditor>()
+            .key_catalog
+            .replace(names)
+            .map_err(|err| err.to_string()),
+        Action::SetKey { node, field, key } => {
+            super::keys::set_key(world, node, field, &key).map_err(|err| err.to_string())
+        }
+        Action::History(action) => {
+            world.resource_mut::<BtEditor>().history.apply(action);
+            Ok(())
+        }
     };
     if let Err(err) = result {
         world.resource_mut::<BtEditor>().toast = err;
@@ -264,10 +307,10 @@ fn draw(
             actions.push(Action::Redo);
         }
         ui.separator();
-        let name = editor
-            .path
-            .as_ref()
-            .map_or_else(|| "(unsaved tree)".to_string(), |p| p.display().to_string());
+        let name = editor.path.as_ref().map_or_else(
+            || tr!("ed-bt-editor-unsaved-tree", "(unsaved tree)"),
+            |p| p.display().to_string(),
+        );
         ui.weak(if editor.dirty() { format!("{name} *") } else { name });
         if errors == 0 {
             ui.colored_label(accents.ok, tr!("ed-bt-editor-compiles", "compiles"));
@@ -296,18 +339,24 @@ fn draw(
     if let Some(action) = clip::toolbar(ui, editor.selected.is_some(), true, editor.ui.clipboard_at) {
         actions.push(Action::Clipboard(action));
     }
+    let marks = issue_marks(issues);
     egui::CollapsingHeader::new(tr!("ed-bt-editor-clipboard-node-view", "Node view"))
         .default_open(true)
         .show(ui, |ui| {
+            ui.weak(tr!(
+                "ed-bt-editor-canvas-help",
+                "Numbers give the execution order. Conditions and modifiers stack above the node they guard. Tab reaches a card; arrows walk the steps; Enter selects."
+            ));
             egui::ScrollArea::both()
                 .id_salt(("behavior-tree-canvas", editor.session))
-                .max_height(ui.spacing().interact_size.y * 10.0)
-                .show(ui, |ui| node_view(ui, editor, actions));
+                .max_height(ui.spacing().interact_size.y * 16.0)
+                .show(ui, |ui| node_view(ui, editor, &marks, actions));
         });
     let mut reveal = editor.ui.reveal;
-    outline_ui(ui, editor, &mut reveal, issues, actions);
+    outline_ui(ui, editor, &mut reveal, &marks, actions);
     editor.ui.reveal = reveal;
     ui.separator();
+    key_catalog_ui(ui, editor, actions);
     inspector_ui(ui, editor, tasks, actions);
     ui.separator();
     issues_ui(ui, issues, actions);
@@ -442,6 +491,12 @@ fn live_header(ui: &mut egui::Ui, editor: &BtEditor, actions: &mut Vec<Action>) 
             ));
         }
     });
+    let selected = editor
+        .selected
+        .and_then(|i| editor.doc.nodes.get(i).map(|n| (i, format!("#{i} {}", n.name))));
+    if let Some(action) = crate::ai_history::history_bar(ui, &editor.history, selected) {
+        actions.push(Action::History(action));
+    }
 }
 
 fn outline_rows(def: &BehaviorTreeDef) -> (Vec<(usize, usize)>, Vec<usize>) {
@@ -465,92 +520,376 @@ fn outline_rows(def: &BehaviorTreeDef) -> (Vec<(usize, usize)>, Vec<usize>) {
     (rows, orphans)
 }
 
-pub(super) fn node_positions(editor: &BtEditor) -> BTreeMap<usize, clip::Point> {
-    let (rows, orphans) = outline_rows(&editor.doc);
-    rows.into_iter()
-        .chain(orphans.into_iter().map(|id| (id, 0)))
-        .enumerate()
-        .map(|(row, (id, depth))| {
-            (
-                id,
-                editor
-                    .ui
-                    .clipboard_layout
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_else(|| clip::tree_position(row, depth)),
-            )
-        })
-        .collect()
+/// Width of a card on the canvas, in graph units.
+const CARD_WIDTH: f32 = 160.0;
+/// Horizontal distance between neighboring projected columns (half a leaf card's pitch).
+const SLOT_WIDTH: f32 = 88.0;
+/// Height of one card row (the base node or one stacked modifier), in graph units.
+const ROW_HEIGHT: f32 = 24.0;
+/// Vertical room between tree levels for the wires.
+const LEVEL_GAP: f32 = 32.0;
+/// Width of the order badge at the left of a card row.
+const BADGE_WIDTH: f32 = 34.0;
+/// Width of the live status bar at the right of a card row.
+const STATUS_WIDTH: f32 = 4.0;
+
+/// Graph positions of every node row: cards sit at their projected column and tree level, with
+/// the stacked modifiers directly above their base row. Each level is as tall as its tallest
+/// stack so base rows of one level line up.
+fn projected_positions(projection: &Projection) -> BTreeMap<usize, clip::Point> {
+    let levels = projection
+        .cards
+        .iter()
+        .map(|card| card.row + 1)
+        .max()
+        .unwrap_or(0);
+    let mut stacked = vec![0usize; levels];
+    for card in &projection.cards {
+        stacked[card.row] = stacked[card.row].max(card.modifiers.len());
+    }
+    let mut tops = Vec::with_capacity(levels);
+    let mut y = 0.0;
+    for &rows in &stacked {
+        tops.push(y);
+        y += (rows + 1) as f32 * ROW_HEIGHT + LEVEL_GAP;
+    }
+    let mut positions = BTreeMap::new();
+    for card in &projection.cards {
+        let x = card.column as f32 * SLOT_WIDTH;
+        let base = tops[card.row] + stacked[card.row] as f32 * ROW_HEIGHT;
+        let above = card.modifiers.len();
+        for (at, modifier) in card.modifiers.iter().enumerate() {
+            positions.insert(modifier.node, [x, base - (above - at) as f32 * ROW_HEIGHT]);
+        }
+        positions.insert(card.node, [x, base]);
+    }
+    positions
 }
 
-fn node_view(ui: &mut egui::Ui, editor: &mut BtEditor, actions: &mut Vec<Action>) {
+/// Canvas positions of every node: the projected layout, with nodes placed by a paste kept where
+/// they were dropped.
+pub(super) fn node_positions(editor: &BtEditor) -> BTreeMap<usize, clip::Point> {
+    let built;
+    let projection = if let Some(projection) = editor.canvas.peek(editor.revision) {
+        projection
+    } else {
+        built = Projection::new(&editor.doc);
+        &built
+    };
+    let mut positions = projected_positions(projection);
+    for (id, at) in &editor.ui.clipboard_layout {
+        if let Some(position) = positions.get_mut(id) {
+            *position = *at;
+        }
+    }
+    positions
+}
+
+/// The text a node shows on its card row and in its accessible name.
+fn node_label(node: &regia_ai::DefNode) -> String {
+    if !node.name.is_empty() {
+        return node.name.clone();
+    }
+    let kind = kind_name(node.kind);
+    if matches!(node.kind, DefKind::Leaf | DefKind::Service | DefKind::StateTree) && !node.task.is_empty() {
+        format!("{kind} {}", node.task)
+    } else {
+        kind
+    }
+}
+
+/// The text of an order badge: the one-based execution step, or a dash for an unconnected node.
+fn order_text(order: Option<usize>) -> String {
+    order.map_or_else(|| "\u{2013}".to_string(), |order| order.to_string())
+}
+
+/// One drawn row of the canvas: a card's base node or one of its stacked modifiers.
+struct CanvasRow {
+    node: usize,
+    order: Option<usize>,
+    /// The card's base node, for a stacked modifier row.
+    base: Option<usize>,
+}
+
+/// Every row in execution order (unconnected cards last), as keyboard focus walks them.
+fn canvas_rows(projection: &Projection) -> Vec<CanvasRow> {
+    let total = projection.cards.iter().map(|card| 1 + card.modifiers.len()).sum();
+    let mut rows = Vec::with_capacity(total);
+    for card in &projection.cards {
+        rows.extend(card.modifiers.iter().map(|modifier| CanvasRow {
+            node: modifier.node,
+            order: modifier.order,
+            base: Some(card.node),
+        }));
+        rows.push(CanvasRow {
+            node: card.node,
+            order: card.order,
+            base: None,
+        });
+    }
+    rows
+}
+
+/// The accessible name of a canvas row.
+fn row_name(def: &BehaviorTreeDef, row: &CanvasRow, node: &str, issues: usize) -> String {
+    let mut name = match (row.order, row.base) {
+        (Some(order), None) => tr!(
+            "ed-bt-editor-canvas-step",
+            "Step { $order }: { $node }",
+            order = order,
+            node = node
+        ),
+        (Some(order), Some(base)) => tr!(
+            "ed-bt-editor-canvas-stacked-step",
+            "Step { $order }: { $node }, stacked on { $base }",
+            order = order,
+            node = node,
+            base = node_label(&def.nodes[base])
+        ),
+        (None, _) => tr!(
+            "ed-bt-editor-canvas-unconnected",
+            "Unconnected: { $node }",
+            node = node
+        ),
+    };
+    if issues > 0 {
+        name.push_str(", ");
+        name.push_str(&tr!(
+            "ed-bt-editor-canvas-issues",
+            "{ $count ->\n    [one] { $count } issue\n   *[other] { $count } issues\n}",
+            count = issues
+        ));
+    }
+    name
+}
+
+/// Issue counts per node, with whether any of them is an error.
+fn issue_marks(issues: &[BtIssue]) -> BTreeMap<usize, (usize, bool)> {
+    let mut marks = BTreeMap::new();
+    for issue in issues {
+        if let Some(node) = issue.node {
+            let mark: &mut (usize, bool) = marks.entry(node).or_default();
+            mark.0 += 1;
+            mark.1 |= issue.severity == BtSeverity::Error;
+        }
+    }
+    marks
+}
+
+/// Moves the keyboard focus along the canvas rows: Down or Right to the next execution step, Up
+/// or Left to the previous one. Returns the row to focus next.
+fn canvas_arrow(ui: &egui::Ui, at: usize, len: usize) -> Option<usize> {
+    use egui::{Key, Modifiers};
+    let target = ui.input_mut(|input| {
+        let next = input.consume_key(Modifiers::NONE, Key::ArrowDown)
+            | input.consume_key(Modifiers::NONE, Key::ArrowRight);
+        let previous = input.consume_key(Modifiers::NONE, Key::ArrowUp)
+            | input.consume_key(Modifiers::NONE, Key::ArrowLeft);
+        let home = input.consume_key(Modifiers::NONE, Key::Home);
+        let end = input.consume_key(Modifiers::NONE, Key::End);
+        if home {
+            Some(0)
+        } else if end {
+            len.checked_sub(1)
+        } else if next {
+            Some((at + 1).min(len.saturating_sub(1)))
+        } else if previous {
+            Some(at.saturating_sub(1))
+        } else {
+            None
+        }
+    });
+    if target.is_some() {
+        // egui moves the focus with the arrows too; the canvas has already picked the next row.
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    target
+}
+
+#[tracing::instrument(target = "regia_editor", skip_all, name = "bt_canvas_draw")]
+fn node_view(
+    ui: &mut egui::Ui,
+    editor: &mut BtEditor,
+    marks: &BTreeMap<usize, (usize, bool)>,
+    actions: &mut Vec<Action>,
+) {
+    let picked = editor.selected();
+    let pending = editor.ui.canvas_focus.take();
+    editor.canvas.get(&editor.doc, editor.revision);
     let positions = node_positions(editor);
-    let node_size = egui::vec2(ui.spacing().interact_size.x * 3.0, ui.spacing().interact_size.y);
+    let node_size = egui::vec2(CARD_WIDTH, ROW_HEIGHT);
     let (response, painter, rects, transform) = clip::tree_canvas(ui, &positions, node_size);
+    let projection = editor.canvas.get(&editor.doc, editor.revision);
+    let rows = canvas_rows(projection);
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let widgets = &ui.visuals().widgets;
+    let radius = widgets.inactive.corner_radius;
     let line = egui::Stroke::new(widgets.noninteractive.bg_stroke.width, tokens.line);
-    let picked = editor.selected();
-    for (&id, from) in &rects {
-        let node = &editor.doc.nodes[*id];
-        for to in node.children.iter().filter_map(|child| rects.get(child)) {
-            let a = from.right_center();
-            let b = to.left_center();
-            let bend = egui::pos2((a.x + b.x) * 0.5, a.y);
-            let points = [a, bend, egui::pos2(bend.x, b.y), b];
-            if ui.is_rect_visible(egui::Rect::from_two_pos(a, b)) {
-                painter.add(egui::Shape::line(points.to_vec(), line));
+    // The live statuses, or the recorded frame the AI history is scrubbed to.
+    let shown = super::statuses_shown(editor.live.as_ref(), &editor.history);
+    let focused_at_start = ui.memory(|memory| memory.focused());
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+
+    // Wires run from a parent card's base row to the top row of each child card.
+    for card in &projection.cards {
+        let top = card.modifiers.first().map_or(card.node, |modifier| modifier.node);
+        let (Some(from), Some(to)) = (card.parent.and_then(|parent| rects.get(&parent)), rects.get(&top))
+        else {
+            continue;
+        };
+        let a = from.center_bottom();
+        let b = to.center_top();
+        if !ui.is_rect_visible(egui::Rect::from_two_pos(a, b)) {
+            continue;
+        }
+        let bend = (a.y + b.y) * 0.5;
+        let points = vec![a, egui::pos2(a.x, bend), egui::pos2(b.x, bend), b];
+        painter.add(egui::Shape::line(points, line));
+    }
+    // Card frames enclose the base row and its stack.
+    for card in &projection.cards {
+        let frame = card
+            .modifiers
+            .iter()
+            .filter_map(|modifier| rects.get(&modifier.node))
+            .fold(rects.get(&card.node).copied(), |frame, rect| {
+                Some(frame.map_or(*rect, |frame| frame.union(*rect)))
+            });
+        if let Some(frame) = frame.filter(|frame| ui.is_rect_visible(*frame)) {
+            painter.rect_filled(frame, radius, tokens.ground);
+            painter.rect_stroke(frame, radius, line, egui::StrokeKind::Inside);
+        }
+    }
+    let mut focus_next = None;
+    for (at, row) in rows.iter().enumerate() {
+        let Some(rect) = rects.get(&row.node).copied() else {
+            continue;
+        };
+        let id = egui::Id::new(("behavior-tree-node", editor.session, row.node));
+        let wanted = pending == Some(row.node);
+        let keep_focused = focused_at_start == Some(id);
+        // Rows outside the view are skipped; a focused row or one about to take the focus is laid
+        // out anyway so keyboard navigation stays active when clipped offscreen.
+        if !wanted && !keep_focused && !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let node = &editor.doc.nodes[row.node];
+        let label = node_label(node);
+        let (issues, error) = marks.get(&row.node).copied().unwrap_or_default();
+        let row_response = ui.interact(rect, id, egui::Sense::click());
+        let row_response = crate::a11y_audit::name(
+            row_response,
+            egui::WidgetType::Button,
+            &row_name(&editor.doc, row, &label, issues),
+        );
+        if row.base.is_some() {
+            painter.rect_filled(rect.shrink(1.0), radius, tokens.raised);
+        } else if at > 0 && rows[at - 1].base == Some(row.node) {
+            // The base row of a stacked card starts below its modifiers.
+            painter.line_segment([rect.left_top(), rect.right_top()], line);
+        }
+        if picked.contains(&row.node) {
+            painter.rect_stroke(
+                rect,
+                radius,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let inset = ui.spacing().item_spacing.x * 0.5;
+        let badge = egui::Rect::from_min_size(
+            rect.min + egui::vec2(inset, 3.0),
+            egui::vec2(BADGE_WIDTH, rect.height() - 6.0),
+        );
+        let (badge_fill, badge_text) = if row.order.is_some() {
+            (tokens.signal, tokens.on_signal)
+        } else {
+            (tokens.muted, tokens.text)
+        };
+        painter.rect_filled(badge, radius, badge_fill);
+        painter.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            order_text(row.order),
+            small.clone(),
+            badge_text,
+        );
+        let mut right = rect.right() - inset;
+        if let Some(status) = shown.and_then(|shown| shown.get(row.node)) {
+            let color = match status {
+                BtStatus::Running => tokens.accents.active,
+                BtStatus::Success => tokens.accents.ok,
+                BtStatus::Failure => tokens.accents.alert,
+            };
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.right() - STATUS_WIDTH - 1.0, rect.top() + 2.0),
+                egui::pos2(rect.right() - 1.0, rect.bottom() - 2.0),
+            );
+            painter.rect_filled(bar, 0.0, color);
+            right -= STATUS_WIDTH;
+        }
+        if issues > 0 {
+            let color = if error { tokens.error } else { tokens.warn };
+            let mark = painter.text(
+                egui::pos2(right, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                crate::graph_kit::badges::count_text(issues),
+                small.clone(),
+                color,
+            );
+            right = mark.left() - inset;
+        }
+        let text_left = badge.right() + inset;
+        let text_clip = egui::Rect::from_min_max(
+            egui::pos2(text_left, rect.top()),
+            egui::pos2(right.max(text_left), rect.bottom()),
+        );
+        painter
+            .with_clip_rect(text_clip.intersect(painter.clip_rect()))
+            .text(
+                egui::pos2(text_left, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                body.clone(),
+                if row.order.is_some() {
+                    tokens.text
+                } else {
+                    tokens.muted
+                },
+            );
+        if row_response.clicked() {
+            actions.push(if ui.input(|input| input.modifiers.shift) {
+                Action::ToggleNode(row.node)
+            } else {
+                Action::Select(Some(row.node))
+            });
+        }
+        if wanted {
+            row_response.request_focus();
+            row_response.scroll_to_me(None);
+        }
+        if row_response.has_focus() {
+            crate::canvas_keys::focus_ring(&painter, rect);
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    row_response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            if keep_focused {
+                focus_next = canvas_arrow(ui, at, rows.len()).map(|next| rows[next].node);
             }
         }
     }
-    for (&id, rect) in &rects {
-        if !ui.is_rect_visible(*rect) {
-            continue;
-        }
-        let node = &editor.doc.nodes[*id];
-        let label = if node.name.is_empty() {
-            kind_name(node.kind)
-        } else {
-            node.name.clone()
-        };
-        let selected = picked.contains(id);
-        let response = ui.interact(
-            *rect,
-            ui.id().with(("behavior-tree-node", id)),
-            egui::Sense::click(),
-        );
-        let response = crate::a11y_audit::name(response, egui::WidgetType::Button, &label);
-        let stroke = if selected {
-            ui.visuals().selection.stroke
-        } else {
-            widgets.inactive.bg_stroke
-        };
-        painter.rect_filled(*rect, widgets.inactive.corner_radius, tokens.ground);
-        painter.rect_stroke(
-            *rect,
-            widgets.inactive.corner_radius,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-        painter.with_clip_rect(*rect).text(
-            rect.left_center() + egui::vec2(ui.spacing().button_padding.x, 0.0),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::TextStyle::Body.resolve(ui.style()),
-            tokens.text,
-        );
-        if response.clicked() {
-            actions.push(if ui.input(|input| input.modifiers.shift) {
-                Action::ToggleNode(*id)
-            } else {
-                Action::Select(Some(*id))
-            });
-        }
-        if response.has_focus() {
-            crate::canvas_keys::focus_ring(&painter, *rect);
-        }
+    if focus_next.is_some() {
+        ui.ctx().request_repaint();
     }
+    editor.ui.canvas_focus = focus_next;
     if let Some(nodes) = clip::marquee(ui, &response, &painter, &rects) {
         actions.push(Action::SelectNodes(nodes));
     }
@@ -572,20 +911,16 @@ fn outline_ui(
     ui: &mut egui::Ui,
     editor: &BtEditor,
     reveal: &mut bool,
-    issues: &[BtIssue],
+    marks: &BTreeMap<usize, (usize, bool)>,
     actions: &mut Vec<Action>,
 ) {
     let accents = crate::theme::ui_tokens(ui.ctx()).accents;
     let (rows, orphans) = outline_rows(&editor.doc);
-    let mut marks = BTreeMap::new();
-    for index in issues.iter().filter_map(|issue| issue.node) {
-        *marks.entry(index).or_insert(0usize) += 1;
-    }
-    let live = editor.live.as_ref().filter(|l| l.matches_document);
+    let shown = super::shown_statuses(editor);
     let picked = editor.selected();
     let mut row_ui = |ui: &mut egui::Ui, index: usize, depth: usize| {
         let node = &editor.doc.nodes[index];
-        let marks = marks.get(&index).copied().unwrap_or_default();
+        let marks = marks.get(&index).map_or(0, |(count, _)| *count);
         let mut text = format!(
             "{}{} {}{}",
             "    ".repeat(depth),
@@ -601,7 +936,7 @@ fn outline_ui(
             text.push_str(&format!("  [{}]", node.task));
         }
         let mut label = egui::RichText::new(text);
-        if let Some(status) = live.and_then(|l| l.node_status.get(index)) {
+        if let Some(status) = shown.and_then(|l| l.get(index)) {
             let color = match status {
                 BtStatus::Running => accents.active,
                 BtStatus::Success => accents.ok,
@@ -621,7 +956,7 @@ fn outline_ui(
                 Action::Select(Some(index))
             });
         }
-        if let Some(status) = live.and_then(|l| l.node_status.get(index)) {
+        if let Some(status) = shown.and_then(|l| l.get(index)) {
             response.on_hover_text(status_text(*status));
         }
     };
@@ -653,6 +988,138 @@ fn outline_ui(
                 }
             },
         );
+}
+
+/// Splits the declaration field into key names (commas or new lines between them).
+fn parse_keys(text: &str) -> Vec<String> {
+    text.split([',', '\n'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The tab's blackboard key declarations: a field of names and a button that replaces the
+/// catalog the key pickers list.
+fn key_catalog_ui(ui: &mut egui::Ui, editor: &mut BtEditor, actions: &mut Vec<Action>) {
+    let names = editor.key_catalog.names();
+    if editor.ui.keys_seen.as_slice() != names {
+        editor.ui.keys_seen = names.to_vec();
+        editor.ui.keys_text = names.join(", ");
+    }
+    let title = tr!(
+        "ed-bt-editor-keys-heading",
+        "Blackboard keys ({ $count })",
+        count = names.len()
+    );
+    egui::CollapsingHeader::new(title)
+        .id_salt("bt-key-catalog")
+        .show(ui, |ui| {
+            ui.weak(tr!(
+                "ed-bt-editor-keys-help",
+                "Declare the keys this tree reads, separated by commas or new lines. Key fields pick from this list."
+            ));
+            let field = ui.add(
+                egui::TextEdit::multiline(&mut editor.ui.keys_text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tr!("ed-bt-editor-keys-hint", "health, target, …")),
+            );
+            crate::a11y_audit::name(
+                field,
+                egui::WidgetType::TextEdit,
+                &tr!("ed-bt-editor-keys-field", "Blackboard key names"),
+            );
+            if ui
+                .button(tr!("ed-bt-editor-keys-declare", "Declare keys"))
+                .clicked()
+            {
+                actions.push(Action::DeclareKeys(parse_keys(&editor.ui.keys_text)));
+            }
+        });
+}
+
+/// A drop-down of the declared blackboard keys for one key field of node `index`. Only declared
+/// names (and, for an optional field, none) can be picked; a current value that is not declared
+/// is shown with a warning so it can be repaired. `optional` fields offer "(none)" to clear.
+fn key_picker(
+    ui: &mut egui::Ui,
+    names: &[String],
+    (index, field, optional): (usize, KeyField, bool),
+    current: &str,
+    label: &str,
+    actions: &mut Vec<Action>,
+) {
+    let declared = current.is_empty() || names.binary_search_by(|name| name.as_str().cmp(current)).is_ok();
+    let none = tr!("ed-bt-editor-keys-none", "(none)");
+    let shown = if current.is_empty() {
+        none.clone()
+    } else {
+        current.to_owned()
+    };
+    let spoken = if declared {
+        tr!(
+            "ed-bt-editor-keys-picker",
+            "{ $field }: { $key }",
+            field = label,
+            key = shown.as_str()
+        )
+    } else {
+        tr!(
+            "ed-bt-editor-keys-picker-undeclared",
+            "{ $field }: { $key } (undeclared)",
+            field = label,
+            key = shown.as_str()
+        )
+    };
+    let salt = matches!(field, KeyField::RhsKey);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let pick = |key: &str| Action::SetKey {
+            node: index,
+            field,
+            key: key.to_owned(),
+        };
+        let combo = egui::ComboBox::from_id_salt(("bt-key-pick", index, salt))
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                if optional
+                    && ui.selectable_label(current.is_empty(), none.as_str()).clicked()
+                    && !current.is_empty()
+                {
+                    actions.push(pick(""));
+                }
+                if names.is_empty() {
+                    ui.weak(tr!(
+                        "ed-bt-editor-keys-declare-first",
+                        "Declare blackboard keys first."
+                    ));
+                }
+                crate::virtual_list::rows(
+                    ui,
+                    ("bt-key-rows", index, salt),
+                    names.len(),
+                    crate::virtual_list::DROP_DOWN_HEIGHT,
+                    |ui, i| {
+                        let name = names[i].as_str();
+                        if ui.selectable_label(name == current, name).clicked() && name != current {
+                            actions.push(pick(name));
+                        }
+                    },
+                );
+            });
+        crate::a11y_audit::name(combo.response, egui::WidgetType::ComboBox, &spoken);
+        if !declared {
+            let tokens = crate::theme::ui_tokens(ui.ctx());
+            ui.colored_label(
+                tokens.warn,
+                tr!(
+                    "ed-bt-editor-keys-undeclared",
+                    "undeclared: pick a declared key to repair"
+                ),
+            );
+        }
+    });
 }
 
 /// The fields of a `set_node` op a panel edit changes; the rest stay.
@@ -745,23 +1212,21 @@ fn abort_row(ui: &mut egui::Ui, index: usize, current: AbortMode, actions: &mut 
     });
 }
 
-fn compare_fields(ui: &mut egui::Ui, index: usize, node: &regia_ai::DefNode, actions: &mut Vec<Action>) {
-    let mut key = node.key.clone();
-    ui.horizontal(|ui| {
-        ui.label(tr!("ed-bt-editor-blackboard-key", "blackboard key"));
-        if ui.text_edit_singleline(&mut key).changed() {
-            push_field(
-                actions,
-                index,
-                "set key",
-                "key",
-                Patch {
-                    key: Some(key.clone()),
-                    ..Patch::default()
-                },
-            );
-        }
-    });
+fn compare_fields(
+    ui: &mut egui::Ui,
+    index: usize,
+    node: &regia_ai::DefNode,
+    names: &[String],
+    actions: &mut Vec<Action>,
+) {
+    key_picker(
+        ui,
+        names,
+        (index, KeyField::Key, false),
+        &node.key,
+        &tr!("ed-bt-editor-blackboard-key", "blackboard key"),
+        actions,
+    );
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-bt-editor-op", "op"));
         for op in [
@@ -833,22 +1298,18 @@ fn compare_fields(ui: &mut egui::Ui, index: usize, node: &regia_ai::DefNode, act
             actions,
         );
     }
-    let mut rhs = node.rhs_key.clone();
-    ui.horizontal(|ui| {
-        ui.label(tr!("ed-bt-editor-other-key", "other key"));
-        if ui.text_edit_singleline(&mut rhs).changed() {
-            push_field(
-                actions,
-                index,
-                "set other key",
-                "rhs",
-                Patch {
-                    rhs_key: Some(rhs.clone()),
-                    ..Patch::default()
-                },
-            );
-        }
-    });
+    // A right-hand key compares against another key instead of the literal; ranges and presence
+    // checks take none, but a stale one stays visible so it can be cleared.
+    if !matches!(node.op, BtCompareOp::InRange | BtCompareOp::IsSet) || !node.rhs_key.is_empty() {
+        key_picker(
+            ui,
+            names,
+            (index, KeyField::RhsKey, true),
+            &node.rhs_key,
+            &tr!("ed-bt-editor-other-key", "other key"),
+            actions,
+        );
+    }
 }
 
 fn literal_row(
@@ -987,26 +1448,14 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut BtEditor, tasks: &[String], acti
     }
     // Parameters by kind.
     match node.kind {
-        DefKind::Condition => {
-            let mut key = node.key.clone();
-            ui.horizontal(|ui| {
-                ui.label(tr!("ed-bt-editor-blackboard-key", "blackboard key"));
-                if ui.text_edit_singleline(&mut key).changed() {
-                    actions.push(Action::Edit {
-                        label: "set key".into(),
-                        merge_key: Some(format!("key:{index}")),
-                        ops: vec![patch(
-                            index,
-                            Patch {
-                                key: Some(key.clone()),
-                                ..Patch::default()
-                            },
-                        )],
-                        select_created: false,
-                    });
-                }
-            });
-        }
+        DefKind::Condition => key_picker(
+            ui,
+            editor.key_catalog.names(),
+            (index, KeyField::Key, false),
+            &node.key,
+            &tr!("ed-bt-editor-blackboard-key", "blackboard key"),
+            actions,
+        ),
         DefKind::Cooldown | DefKind::Timeout => {
             let mut seconds = node.seconds;
             ui.horizontal(|ui| {
@@ -1172,7 +1621,7 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut BtEditor, tasks: &[String], acti
                 });
             }
         }
-        DefKind::Compare => compare_fields(ui, index, &node, actions),
+        DefKind::Compare => compare_fields(ui, index, &node, editor.key_catalog.names(), actions),
         DefKind::StateTree => {
             let mut task = node.task.clone();
             ui.horizontal(|ui| {
@@ -1192,6 +1641,16 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut BtEditor, tasks: &[String], acti
             });
         }
         DefKind::Selector | DefKind::Sequence | DefKind::Inverter => {}
+    }
+    if is_decorator(node.kind) {
+        key_picker(
+            ui,
+            editor.key_catalog.names(),
+            (index, KeyField::Key, true),
+            &node.key,
+            &tr!("ed-bt-editor-keys-observed", "observed key"),
+            actions,
+        );
     }
     if allows_abort(node.kind) {
         abort_row(ui, index, node.abort, actions);
@@ -1500,3 +1959,7 @@ mod tests {
         assert!(world.resource::<BtEditor>().doc.nodes.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "panel_canvas_tests.rs"]
+mod canvas_tests;

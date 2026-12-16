@@ -25,6 +25,14 @@ fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(phi * (0.5 / regia::utils::PI) + 0.5, theta / regia::utils::PI);
 }
 
+// Rotates an environment-lookup direction by -yaw around world +Y (equivalently, rotates the
+// environment's azimuth by +yaw). `cos_y` / `sin_y` are cos/sin of the yaw (frame.env_yaw.xy);
+// [1, 0] is the identity. Used for the studio image light's diffuse and specular lookups only:
+// the sky background and the world-baked local captures never go through it.
+fn yaw_rotate(dir: vec3<f32>, cos_y: f32, sin_y: f32) -> vec3<f32> {
+    return vec3<f32>(dir.x * cos_y - dir.z * sin_y, dir.y, dir.x * sin_y + dir.z * cos_y);
+}
+
 fn cube_face(dir: vec3<f32>) -> u32 {
     let a = abs(dir);
     if (a.x >= a.y && a.x >= a.z) {

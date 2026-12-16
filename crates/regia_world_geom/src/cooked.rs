@@ -31,7 +31,7 @@
 //! constant, the ground mode, a tile level, a ring pin, an override, a cut bit, a triangle or a
 //! count never pass the match handshake. The header's settings and ground-mode copies are
 //! informational (tools read the header alone); the loader refuses a file whose copies differ from
-//! the canonical section (`geom_corrupt`). A DO27 headless server reads the header and the
+//! the canonical section (`geom_corrupt`). A partner game headless server reads the header and the
 //! canonical section only and never decodes the presentation or chunk bytes.
 //!
 //! Version 1 (v0.6.0) stored the canonical section as one `postcard(WorldGeomCooked)` (every count

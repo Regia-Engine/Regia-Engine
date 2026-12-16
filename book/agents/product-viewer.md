@@ -70,7 +70,7 @@ links the whole engine. A sideloaded APK has none of them. Reach a device throug
 |---|---|---|
 | `viewer_app.options` | | `{product, open, groups, status, status_is_error, showing_products}` |
 | `viewer_app.set_pick` | `group`, `value` (a label, or a list for a multi group) | `{ok, build}`; a refusal changes nothing |
-| `viewer_app.build` | | the current `jewelry.build/1`, with no client data |
+| `viewer_app.build` | | the current `jewelry.build/2`, with no client data |
 | `viewer_app.view` | | `{view, moving}` |
 | `viewer_app.set_view` | `tilt`, `spin`, `pan`, `zoom`, `animate` | `{view, clamped}`; values are clamped to the recipe's limits, never refused |
 | `viewer_app.reset_view` | | `{ok}` |

@@ -14,14 +14,21 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const NAMES: [&str; 6] = ["collider", "trigger", "nav", "path", "contact", "sleeping_body"];
-const LABELS: [&str; 6] = [
-    "Collider",
-    "Trigger",
-    "Navigation",
-    "Path",
-    "Contact",
-    "Sleeping body",
-];
+/// The channel symbols of a color's drag values.
+const CHANNELS: [&str; 3] = ["R", "G", "B"]; // l10n: verbatim
+
+/// The row label of debug color `name` in the editor's language.
+fn row_label(name: &str) -> String {
+    match name {
+        "collider" => tr!("ed-debug-colors-collider", "Collider"),
+        "trigger" => tr!("ed-debug-colors-trigger", "Trigger"),
+        "nav" => tr!("ed-debug-colors-navigation", "Navigation"),
+        "path" => tr!("ed-debug-colors-path", "Path"),
+        "contact" => tr!("ed-debug-colors-contact", "Contact"),
+        "sleeping_body" => tr!("ed-debug-colors-sleeping-body", "Sleeping body"),
+        other => other.to_owned(),
+    }
+}
 const HINT: &str = "see book/agents/viewport-flags.md";
 
 #[derive(Resource, Default, Clone)]
@@ -374,13 +381,14 @@ pub(crate) fn panel(ui: &mut egui::Ui, world: &mut World) {
                 "Linear RGB · saved per project · Ctrl+Z undoes"
             ));
             let mut edits = serde_json::Map::new();
-            for ((name, label), color) in NAMES.iter().zip(LABELS).zip(entries(colors)) {
+            for (name, color) in NAMES.iter().zip(entries(colors)) {
+                let label = row_label(name);
                 ui.push_id(name, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(label);
+                        ui.label(label.as_str());
                         let mut rgb = [color.r, color.g, color.b];
                         let mut changed = false;
-                        for (channel, value) in ["R", "G", "B"].into_iter().zip(&mut rgb) {
+                        for (channel, value) in CHANNELS.into_iter().zip(&mut rgb) {
                             let r = ui.add(
                                 egui::DragValue::new(value)
                                     .speed(0.01)
@@ -538,7 +546,7 @@ mod tests {
             &crate::viewport::EditorCamera::default(),
         );
         let mut layout = crate::views::ViewportLayout::default();
-        layout.show.colliders = true;
+        layout.active_display_mut().show.colliders = true;
         let colors = |world: &World| {
             crate::overlays::play_debug_shapes(
                 world,
@@ -651,6 +659,7 @@ mod tests {
                 .app
                 .world()
                 .resource::<crate::views::ViewportLayout>()
+                .active_display()
                 .show
                 .colliders
         );
@@ -659,6 +668,7 @@ mod tests {
             .app
             .world_mut()
             .resource_mut::<crate::views::ViewportLayout>()
+            .active_display_mut()
             .show
             .paths = false;
         crate::pie_worlds::pump(app.world_mut(), Some(&mut session));
@@ -671,6 +681,7 @@ mod tests {
                 .app
                 .world()
                 .resource::<crate::views::ViewportLayout>()
+                .active_display()
                 .show
                 .paths
         );

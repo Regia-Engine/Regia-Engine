@@ -201,6 +201,58 @@ fn upright_capsule(half_height: f32, radius: f32, density: f32) -> Collider {
     }
 }
 
+/// Two representable crossings of the sensor surface must each deliver an enter and an exit.
+#[test]
+fn a_sensor_reports_each_shallow_reentry() {
+    let mut app = physics_app_with(zero_gravity());
+    let sensor = app
+        .world_mut()
+        .spawn((
+            Transform::IDENTITY,
+            RigidBody::static_body(),
+            Collider {
+                sensor: true,
+                active_events: ActiveEvents::ALL,
+                ..sphere_collider(1.0, 1.0)
+            },
+        ))
+        .id();
+    let visitor = dynamic(
+        &mut app,
+        Vec3::X * 2.0,
+        RigidBody::dynamic(),
+        sphere_collider(0.25, 1.0),
+    );
+    settle(&mut app);
+    let mut enters = MessageCursor::<TriggerEnter>::default();
+    let mut exits = MessageCursor::<regia_physics::TriggerExit>::default();
+    let tangent = 1.25_f32;
+    let inside = tangent.next_down();
+    let outside = tangent.next_up();
+    for (x, enter, exit) in [
+        (inside, 1, 0),
+        (inside, 0, 0),
+        (outside, 0, 1),
+        (inside, 1, 0),
+        (outside, 0, 1),
+    ] {
+        app.world_mut()
+            .entity_mut(visitor)
+            .insert((Transform::from_translation(Vec3::X * x), regia_physics::Teleport));
+        app.update();
+        let started = read_new(&app, &mut enters);
+        let ended = read_new(&app, &mut exits);
+        assert_eq!((started.len(), ended.len()), (enter, exit), "x={x:?}");
+        for (trigger, other) in started
+            .iter()
+            .map(|e| (e.trigger, e.other))
+            .chain(ended.iter().map(|e| (e.trigger, e.other)))
+        {
+            assert_eq!((trigger, other), (sensor, visitor));
+        }
+    }
+}
+
 /// Kinetic energy of a body from its velocity and mass (rotational energy left out: every
 /// body this is used on starts without spin and the check is about the linear exchange).
 fn linear_ke(mass: f32, velocity: Vec3) -> f32 {
@@ -1259,7 +1311,7 @@ fn partner_a_p9_walker_pushing_a_hull_never_pumps_speed() {
 /// restitution 1; at no tick is the pair's kinetic energy above the starting energy.
 #[test]
 #[cfg_attr(
-    not(feature = "phys_v2"),
+    any(not(feature = "phys_v2"), feature = "rapier"),
     ignore = "fails on the current engine: a restitution-1 walker/hull hit leaves the pair with 7 % more linear kinetic energy than it started with; phys2 D10 adds energy-safe contact"
 )]
 fn partner_a_p9_elastic_walker_hull_collision_never_raises_energy() {
@@ -1912,7 +1964,7 @@ fn same_tick_events(order: [usize; 3]) -> Vec<(u32, u32, u32)> {
 /// the pairs were spawned in.
 #[test]
 #[cfg_attr(
-    not(feature = "phys_v2"),
+    any(not(feature = "phys_v2"), feature = "rapier"),
     ignore = "fails on the current engine: same-tick contact events come in spatial order, not entity order (spawn order [2, 0, 1] reports indices 54, 56, 52); phys2 D6 orders contact events by entity"
 )]
 fn partner_b_8_same_tick_contact_events_come_in_entity_order() {
@@ -2025,12 +2077,8 @@ fn partner_b_12_debris_heap_settles_without_jitter() {
 /// sinks less than 5 cm and tilts less than 2°.
 #[test]
 #[cfg_attr(
-    not(feature = "phys_v2"),
+    any(not(feature = "phys_v2"), feature = "rapier"),
     ignore = "fails on the current engine: the stack compresses and the top box sinks 10.6 cm in the first minute (drift and tilt hold); phys2 S1 replaces the solver core"
-)]
-#[cfg_attr(
-    feature = "phys_v2",
-    ignore = "phys_v2: the top box sinks 10.6 cm in the first minute (drift 2.2 mm, tilt 0); stack settling is phys2 S1 tuning"
 )]
 fn rb1_twenty_box_stack_rests_for_ten_minutes() {
     let mut app = physics_app();
@@ -2085,7 +2133,7 @@ fn hinge_angles(parent: Quat, child: Quat) -> (f32, f32) {
 /// stay within 5 cm.
 #[test]
 #[cfg_attr(
-    not(feature = "phys_v2"),
+    any(not(feature = "phys_v2"), feature = "rapier"),
     ignore = "fails on the current engine: the shoulder anchors open 8 cm on the impact tick; phys2 S5 replaces the joint solver"
 )]
 fn rb2_ragdoll_joints_hold_limits_under_a_50_m_s_impact() {
@@ -2227,12 +2275,8 @@ fn rb3_bullet_at_500_m_s_does_not_tunnel_a_thin_wall() {
 /// speed cap that a v2 solver must not have.
 #[test]
 #[cfg_attr(
-    not(feature = "phys_v2"),
+    any(not(feature = "phys_v2"), feature = "rapier"),
     ignore = "fails on the current engine: rapier caps a body's speed at 400 m/s; phys2 S3 (speculative contacts + TOI) carries full-speed bodies"
-)]
-#[cfg_attr(
-    feature = "phys_v2",
-    ignore = "phys_v2: the core clamps linear speed to WorldDef::max_linear_speed (400 m/s by default); phys2 S3"
 )]
 fn rb3_bullet_keeps_500_m_s_in_flight() {
     let mut app = physics_app_with(zero_gravity());

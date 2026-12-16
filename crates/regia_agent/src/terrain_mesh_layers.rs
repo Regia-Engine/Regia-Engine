@@ -517,6 +517,7 @@ fn stream_json(world: &World) -> Value {
                 "visible_radius": s.visible_radius,
                 "fade_frames": s.fade_frames,
                 "fading": s.fading(),
+                "cell_tagged": s.cell_tagged(),
             })
         })
 }

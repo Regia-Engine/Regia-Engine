@@ -50,6 +50,12 @@ pub(crate) mod package_ios;
 #[path = "package_web.rs"]
 mod package_web;
 
+#[path = "package_build_env.rs"]
+pub mod build_env;
+
+#[path = "package_runtime_files.rs"]
+pub mod runtime_files;
+
 /// Target platform of a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Platform {
@@ -143,6 +149,11 @@ pub struct PackageArgs {
     /// `regia steam upload`.
     #[arg(long, default_value_t = false)]
     pub steam: bool,
+    /// With `--steam`: package a game built without the Steamworks client (`regia` feature
+    /// `steamworks`), whose Steam calls all report Steam unavailable. Without it `--steam` refuses
+    /// such a build (`steam_without_steamworks`).
+    #[arg(long, default_value_t = false, requires = "steam")]
+    pub allow_steam_stub: bool,
     /// Android only: build just these ABIs (repeatable; each must be listed in
     /// `[platforms.android] abis`). Default: every ABI in the manifest. `install-android` passes the
     /// attached device's ABI so a device build does not also compile the emulator ABI.
@@ -538,6 +549,15 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
 
     if args.steam && !matches!(args.platform, Platform::Linux | Platform::Windows) {
         bail!("--steam is a desktop option (specs/24 § 3): package for `linux` or `windows`");
+    }
+    if args.steam {
+        // A Steam package of a build without the Steamworks client runs with Steam permanently
+        // unavailable: refused before the (long) cook and build.
+        crate::commands::steam::check_steamworks(
+            &project_dir,
+            &build_profile::cargo_extra_args(&resolved),
+            args.allow_steam_stub,
+        )?;
     }
     if args.glibc.is_some() && args.platform != Platform::Linux {
         bail!("--glibc applies to Linux packages only");
@@ -2878,6 +2898,9 @@ fn ensure_paks(project_dir: &std::path::Path, _manifest: &Manifest, args: &Packa
     // `[provenance] require_review_for_shipping` (specs/23 § 5, ADR-2346): a package refuses
     // unreviewed agent- and generator-made assets, fresh paks or not.
     super::review_gate::check(project_dir)?;
+    // A package is a ship cook: C++ compiled other than the engine's stops it, fresh paks or not,
+    // since a plain cook by this binary only warned (ADR-14773).
+    super::cook::cxx_canary_gate(true)?;
 
     let options = PackOptions::for_package(project_dir, platform);
     if base_pak_is_fresh(&base_pak, project_dir)
@@ -3346,14 +3369,19 @@ fn vendor_binding_features(project_dir: &Path, vendors: &[&str]) -> Vec<String> 
     if vendors.is_empty() {
         return Vec::new();
     }
-    let manifest = [
+    package_vendor_sdk::binding_features(game_cargo_manifest(project_dir).as_deref(), vendors)
+}
+
+/// The text of the game package's `Cargo.toml`: the project's own, else `launcher/Cargo.toml`, the
+/// first that names a package ([`cargo_package_name`]'s file).
+pub(crate) fn game_cargo_manifest(project_dir: &Path) -> Option<String> {
+    [
         project_dir.join("Cargo.toml"),
         project_dir.join("launcher").join("Cargo.toml"),
     ]
     .into_iter()
     .filter_map(|path| std::fs::read_to_string(path).ok())
-    .find(|text| parse_cargo_target(text).is_some());
-    package_vendor_sdk::binding_features(manifest.as_deref(), vendors)
+    .find(|text| parse_cargo_target(text).is_some())
 }
 
 /// Stages the opted-in vendor runtimes beside the executable with their licence texts and returns
@@ -3383,6 +3411,82 @@ pub(crate) struct CargoBuild {
     pub(crate) args: Vec<String>,
     /// Variables added to the inherited environment.
     pub(crate) env: Vec<(&'static str, String)>,
+}
+
+/// What a package build adds to the game's `cargo build` beside its arguments: the variables it
+/// sets and the `--config` values it passes. `regia build-env` prints this same value, so a game
+/// that runs cargo from its own scripts builds the binary `regia package` would (ADR-14831).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildEnv {
+    /// Variables added to the inherited environment, in the order the package build sets them.
+    pub(crate) env: Vec<(&'static str, String)>,
+    /// The `target.<triple>.rustflags` value that remaps the build machine's paths (shipping only;
+    /// `None` when the host triple is unknown).
+    pub(crate) remap: Option<String>,
+    /// The engine's `profile.shipping.<key>` values, when the workspace defines no
+    /// `[profile.shipping]` ([`shipping_profile_config`]).
+    pub(crate) profile_config: Vec<String>,
+}
+
+/// The build identity a shipping build bakes into the binary, read by
+/// `regia_platform::crash::BuildInfo`: `REGIA_GIT_HASH`, `REGIA_BUILD_VERSION` (Regia.toml
+/// `[project] version`) and `REGIA_BUILD_PROFILE` = `profile_label`.
+pub(crate) fn identity_env(project_dir: &Path, profile_label: &str) -> Result<Vec<(&'static str, String)>> {
+    let manifest = Manifest::load(project_dir)?;
+    Ok(vec![
+        ("REGIA_GIT_HASH", git_revision(project_dir)),
+        ("REGIA_BUILD_VERSION", manifest.project.version.clone()),
+        ("REGIA_BUILD_PROFILE", profile_label.to_string()),
+    ])
+}
+
+/// The [`BuildEnv`] of a package build of `project_dir` (cargo workspace `workspace`) with the
+/// cargo `profile` for `target` (`None`: the host).
+///
+/// Shipping builds remap the build machine's paths ([`remap_config`]), pass the engine's shipping
+/// profile when the workspace defines none, and set the build identity ([`identity_env`]). Apple
+/// targets set the oldest OS version the binary loads on, for this call only: a root
+/// `.cargo/config.toml` entry would change every workspace build.
+pub(crate) fn package_build_env(
+    project_dir: &Path,
+    workspace: &Path,
+    profile: Profile,
+    target: Option<&str>,
+) -> Result<BuildEnv> {
+    let mut env = Vec::new();
+    let mut remap = None;
+    let mut profile_config = Vec::new();
+    if profile == Profile::Shipping {
+        let triple = match target {
+            Some(t) => Some(cargo_target_dir_name(t).to_string()),
+            None => host_triple(),
+        };
+        let target_dir = match regia_core::brand::env_var_os("CARGO_TARGET_DIR").filter(|d| !d.is_empty()) {
+            Some(dir) => workspace.join(dir),
+            None => workspace.join("target"),
+        };
+        match triple {
+            Some(triple) => remap = Some(remap_config(&triple, workspace, &target_dir)),
+            None => tracing::warn!(
+                "cannot determine the host triple (`rustc -vV`); shipping paths are not remapped"
+            ),
+        }
+        profile_config = shipping_profile_config(workspace);
+        env.extend(identity_env(project_dir, "shipping")?);
+    }
+    if target.is_some_and(|t| t.ends_with("-apple-darwin")) {
+        // ADR-8821 item 2.
+        env.push(("MACOSX_DEPLOYMENT_TARGET", package_macos::MIN_MACOS.to_string()));
+    }
+    if target.is_some_and(|t| t.contains("-apple-ios")) {
+        // Spec 140 § 2.
+        env.push(("IPHONEOS_DEPLOYMENT_TARGET", package_ios::MIN_IOS.to_string()));
+    }
+    Ok(BuildEnv {
+        env,
+        remap,
+        profile_config,
+    })
 }
 
 /// The cargo call [`build_cargo`] makes for the target platform.
@@ -3420,38 +3524,12 @@ fn cargo_build_call_with_features(
 ) -> Result<CargoBuild> {
     let profile = resolved.cargo;
     let workspace = cargo_workspace_root(project_dir)?;
-    let mut config = Vec::new();
-    let mut env = Vec::new();
-    if profile == Profile::Shipping {
-        let triple = match target {
-            Some(t) => Some(cargo_target_dir_name(t).to_string()),
-            None => host_triple(),
-        };
-        let target_dir = match regia_core::brand::env_var_os("CARGO_TARGET_DIR").filter(|d| !d.is_empty()) {
-            Some(dir) => workspace.join(dir),
-            None => workspace.join("target"),
-        };
-        match triple {
-            Some(triple) => config.push(remap_config(&triple, &workspace, &target_dir)),
-            None => tracing::warn!(
-                "cannot determine the host triple (`rustc -vV`); shipping paths are not remapped"
-            ),
-        }
-        config.extend(shipping_profile_config(&workspace));
-        let manifest = Manifest::load(project_dir)?;
-        env.push(("REGIA_GIT_HASH", git_revision(project_dir)));
-        env.push(("REGIA_BUILD_VERSION", manifest.project.version.clone()));
-        env.push(("REGIA_BUILD_PROFILE", "shipping".to_string()));
-    }
-    if target.is_some_and(|t| t.ends_with("-apple-darwin")) {
-        // The oldest macOS the binary loads on (ADR-8821 item 2), set for this call only: a root
-        // `.cargo/config.toml` entry would change every workspace build.
-        env.push(("MACOSX_DEPLOYMENT_TARGET", package_macos::MIN_MACOS.to_string()));
-    }
-    if target.is_some_and(|t| t.contains("-apple-ios")) {
-        // The oldest iOS the binary loads on (spec 140 § 2), for this call only.
-        env.push(("IPHONEOS_DEPLOYMENT_TARGET", package_ios::MIN_IOS.to_string()));
-    }
+    let BuildEnv {
+        env,
+        remap,
+        profile_config,
+    } = package_build_env(project_dir, &workspace, profile, target)?;
+    let config: Vec<String> = remap.into_iter().chain(profile_config).collect();
     let mut args = cargo_build_args(package, profile, target, build_tool(target), &config);
     args.extend(build_profile::cargo_extra_args(resolved));
     if !features.is_empty() {
@@ -3479,6 +3557,14 @@ fn build_cargo_with_features(
     target: Option<&str>,
     features: &[String],
 ) -> Result<()> {
+    let tool = check_build_tool(target)?;
+    let call = cargo_build_call_with_features(project_dir, package, resolved, target, features)?;
+    let content_key = build_profile::profile_content_key(project_dir, resolved)?;
+    run_cargo_build(&call, tool, content_key.as_ref())
+}
+
+/// The [`BuildTool`] for `target`, after checking that its cargo subcommand (and zig) are on PATH.
+fn check_build_tool(target: Option<&str>) -> Result<BuildTool> {
     let tool = build_tool(target);
     if tool == BuildTool::Xwin && !cargo_xwin_installed() {
         bail!(
@@ -3498,20 +3584,125 @@ fn build_cargo_with_features(
                 .map_or("?", |(_, v)| v)
         );
     }
-    let call = cargo_build_call_with_features(project_dir, package, resolved, target, features)?;
+    Ok(tool)
+}
+
+/// Outer-crate variables Cargo injects into binaries, tests and build scripts it spawns. They
+/// belong to the caller that launched `regia`, not to the game build `regia package` starts: if
+/// left in the child Cargo's environment, any dependency whose `build.rs` emits
+/// `cargo:rerun-if-env-changed` for Cargo's package variables (such as `ring` for
+/// `CARGO_MANIFEST_DIR` and `CARGO_PKG_*`) hashes a different value than a plain shell build or
+/// `tools/gaterig/package-prebuild.sh` and invalidates the cached build.
+fn is_outer_cargo_pkg_env(name: &str) -> bool {
+    matches!(
+        name,
+        "CARGO_MANIFEST_DIR"
+            | "CARGO_MANIFEST_PATH"
+            | "CARGO_MANIFEST_LINKS"
+            | "CARGO_CRATE_NAME"
+            | "CARGO_BIN_NAME"
+            | "CARGO_PRIMARY_PACKAGE"
+            | "CARGO_TARGET_TMPDIR"
+            | "OUT_DIR"
+    ) || name.starts_with("CARGO_PKG_")
+        || name.starts_with("CARGO_BIN_EXE_")
+        || name.starts_with("CARGO_CFG_")
+        || name.starts_with("CARGO_FEATURE_")
+}
+
+/// Removes outer-crate Cargo variables from `cmd`'s environment while keeping every Cargo
+/// configuration variable (`CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_*`, `CARGO_PROFILE_*`,
+/// `CARGO_INCREMENTAL`, `CARGO_TARGET_<TRIPLE>_*`, etc.).
+fn scrub_outer_cargo_pkg_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && is_outer_cargo_pkg_env(name)
+        {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Runs a [`CargoBuild`] made for `tool`, with that tool's install hint on failure. `content_key`
+/// is built into the binary ([`build_profile::embed_content_key`]); `None` clears a key left in the
+/// shell so it never reaches a build that does not encrypt.
+fn run_cargo_build(
+    call: &CargoBuild,
+    tool: BuildTool,
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
+) -> Result<()> {
     let hint = match tool {
         BuildTool::Xwin => "Install cargo-xwin (`cargo install cargo-xwin`) and Rust from https://rustup.rs",
         BuildTool::Zigbuild => "Install cargo-zigbuild (`cargo install --locked cargo-zigbuild`) and zig",
         BuildTool::Cargo => "Install Rust from https://rustup.rs",
     };
     let mut cmd = Command::new("cargo");
+    scrub_outer_cargo_pkg_env(&mut cmd);
     cmd.envs(call.env.iter().map(|(name, value)| (*name, value.as_str())));
-    build_profile::embed_content_key(
-        &mut cmd,
-        build_profile::profile_content_key(project_dir, resolved)?.as_ref(),
-    );
+    build_profile::embed_content_key(&mut cmd, content_key);
     process::run(cmd.args(&call.args).current_dir(&call.workspace), hint).context("building the binary")?;
     Ok(())
+}
+
+/// The cargo call that builds one binary of an engine checkout's package: `bin` of `package`, in
+/// the workspace at `checkout`, with the profile, build tool and `target` a project package uses
+/// (`cargo zigbuild --target <arch>-unknown-linux-gnu.<glibc>` at a glibc floor). A shipping call
+/// remaps the build machine's paths as [`cargo_build_call_with_features`] does; the checkout's own
+/// `[profile.shipping]` applies.
+///
+/// # Errors
+///
+/// `checkout` is not inside a cargo workspace.
+pub(crate) fn engine_binary_call(
+    checkout: &Path,
+    package: &str,
+    bin: &str,
+    profile: Profile,
+    target: Option<&str>,
+) -> Result<CargoBuild> {
+    let workspace = cargo_workspace_root(checkout)?;
+    let mut config = Vec::new();
+    if profile == Profile::Shipping {
+        let triple = match target {
+            Some(t) => Some(cargo_target_dir_name(t).to_string()),
+            None => host_triple(),
+        };
+        let target_dir = match regia_core::brand::env_var_os("CARGO_TARGET_DIR").filter(|d| !d.is_empty()) {
+            Some(dir) => workspace.join(dir),
+            None => workspace.join("target"),
+        };
+        if let Some(triple) = triple {
+            config.push(remap_config(&triple, &workspace, &target_dir));
+        }
+    }
+    let mut args = cargo_build_args(package, profile, target, build_tool(target), &config);
+    args.push("--bin".to_string());
+    args.push(bin.to_string());
+    Ok(CargoBuild {
+        workspace,
+        args,
+        env: Vec::new(),
+    })
+}
+
+/// Builds [`engine_binary_call`] and returns the binary's path.
+///
+/// # Errors
+///
+/// The build tool is missing, the build failed, or the binary is not where cargo puts it.
+pub(crate) fn build_engine_binary(
+    checkout: &Path,
+    package: &str,
+    bin: &str,
+    profile: Profile,
+    target: Option<&str>,
+) -> Result<PathBuf> {
+    let tool = check_build_tool(target)?;
+    let call = engine_binary_call(checkout, package, bin, profile, target)?;
+    // An engine binary carries no project content key.
+    run_cargo_build(&call, tool, None)?;
+    let is_windows = target.is_some_and(|t| t.contains("-windows-"));
+    find_binary(checkout, bin, profile, is_windows, target)
 }
 
 /// The host side of a `--container` build: the call [`cargo_build_call_with_features`] would make for the host
@@ -3542,10 +3733,7 @@ fn container_host_call(
             &dirs.target,
         ));
         config.extend(shipping_profile_config(&workspace));
-        let manifest = Manifest::load(project_dir)?;
-        identity.push(("REGIA_GIT_HASH", git_revision(project_dir)));
-        identity.push(("REGIA_BUILD_VERSION", manifest.project.version.clone()));
-        identity.push(("REGIA_BUILD_PROFILE", "shipping".to_string()));
+        identity = identity_env(project_dir, "shipping")?;
     }
     let mut args = cargo_build_args(package, resolved.cargo, None, BuildTool::Cargo, &config);
     args.extend(build_profile::cargo_extra_args(resolved));
@@ -5203,6 +5391,7 @@ pub fn package_android_debug_apk(
         project: project_dir.clone(),
         out: out_dir.map(Path::to_path_buf),
         steam: false,
+        allow_steam_stub: false,
         abis: abis.to_vec(),
         glibc: None,
         pipeline_caches: None,
@@ -5965,6 +6154,64 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// Nested cargo builds must drop Cargo's outer-crate package variables so build scripts that
+    /// emit `cargo:rerun-if-env-changed` for them (notably `ring` for `CARGO_MANIFEST_DIR` and
+    /// `CARGO_PKG_*`) match a shell build (`tools/gaterig/package-prebuild.sh`) without losing
+    /// Cargo's configuration variables.
+    #[test]
+    fn run_cargo_build_scrubs_outer_cargo_pkg_env() {
+        for scrubbed in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION",
+            "CARGO_PKG_VERSION_MAJOR",
+            "CARGO_PKG_VERSION_MINOR",
+            "CARGO_PKG_VERSION_PATCH",
+            "CARGO_PKG_VERSION_PRE",
+            "CARGO_CRATE_NAME",
+            "CARGO_BIN_NAME",
+            "CARGO_BIN_EXE_regia",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_TARGET_TMPDIR",
+            "OUT_DIR",
+            "CARGO_CFG_TARGET_OS",
+            "CARGO_FEATURE_DEFAULT",
+        ] {
+            assert!(is_outer_cargo_pkg_env(scrubbed), "must scrub `{scrubbed}`");
+        }
+        for kept in [
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_JOBS",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_INCREMENTAL",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO",
+            "REGIA_GIT_HASH",
+            "PATH",
+        ] {
+            assert!(!is_outer_cargo_pkg_env(kept), "must keep `{kept}`");
+        }
+
+        let mut cmd = Command::new("cargo");
+        scrub_outer_cargo_pkg_env(&mut cmd);
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        for present in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"] {
+            if std::env::var_os(present).is_some() {
+                assert!(
+                    removed.contains(&std::ffi::OsStr::new(present)),
+                    "expected `{present}` to be removed from nested cargo env: {removed:?}"
+                );
+            }
+        }
     }
 
     /// `package-prebuild.sh` bakes in the `[project]` version the CLI parses from the same
@@ -7745,6 +7992,7 @@ id = "com.test.proj"
             project: project.to_path_buf(),
             out: None,
             steam: false,
+            allow_steam_stub: false,
             abis: Vec::new(),
             glibc: None,
             pipeline_caches: None,
@@ -8604,6 +8852,7 @@ id = "com.test.proj"
             project: project.path().to_path_buf(),
             out: None,
             steam: false,
+            allow_steam_stub: false,
             abis: Vec::new(),
             glibc: None,
             pipeline_caches: None,

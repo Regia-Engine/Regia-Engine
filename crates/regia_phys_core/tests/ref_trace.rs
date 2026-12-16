@@ -763,7 +763,7 @@ fn spheres_set1_contact_order_is_observable() {
 }
 
 #[test]
-#[ignore = "set 2 compares once S4 lands (graph-colored wide contact solver)"]
+#[ignore = "known one-ulp divergence: scalar-canonical expression order differs from upstream wide; ADR-15358"]
 fn spheres_set2_default() {
     run_scene(Set::Default, "spheres", &mut spheres_scene(Set::Default));
 }

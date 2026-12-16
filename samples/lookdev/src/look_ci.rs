@@ -4,7 +4,7 @@
 //!
 //! A tag's render set is a directory with one sub-directory per tier ([`TIERS`]) holding the
 //! twelve parity plates ([`R2Shot::PARITY`], `look_r2 --set parity` framing) as `<shot>.png`, and
-//! the `do27_chase --plates` per-frame CSV as [`TIMING_CSV`]. Comparing a tag against the previous
+//! the `partner_chase --plates` per-frame CSV as [`TIMING_CSV`]. Comparing a tag against the previous
 //! one flags three things:
 //!
 //! - **Frame change:** FLIP (Andersson et al., HPG 2020, `regia_render::compare`) of the plate
@@ -30,7 +30,7 @@ use crate::look_r2::R2Shot;
 /// Tier sub-directories of a render set and the `LOOK_R2_TIER` value each renders with.
 pub const TIERS: [&str; 2] = ["desktop-high", "deck"];
 
-/// File name of the `do27_chase --plates --csv` timing run inside a render set.
+/// File name of the `partner_chase --plates --csv` timing run inside a render set.
 pub const TIMING_CSV: &str = "timing.csv";
 
 /// The FLIP threshold is this multiple of the noise floor between two identical runs.
@@ -201,7 +201,7 @@ pub fn ue_drift(prev: &UeGap, this: &UeGap) -> Vec<String> {
     notes
 }
 
-/// GPU frame p50 (ms) per plate from a `do27_chase --csv` file (columns found by header name,
+/// GPU frame p50 (ms) per plate from a `partner_chase --csv` file (columns found by header name,
 /// so older and newer CSV layouts both parse). Rows with a zero GPU time (no timestamps) are
 /// skipped.
 #[must_use]
@@ -330,7 +330,7 @@ impl PlateComparison {
 /// GPU frame p50 of one plate in both tags.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuComparison {
-    /// Plate name (`do27_chase` map column).
+    /// Plate name (`partner_chase` map column).
     pub plate: String,
     /// Previous tag p50, ms.
     pub prev_ms: Option<f32>,
@@ -369,7 +369,7 @@ pub struct CompareSummary {
     pub prev: Option<String>,
     /// Where the renders, sheets and heat maps live.
     pub location: String,
-    /// Fingerprint of the DO27 content snapshot both sets were rendered on. DO27's content changes
+    /// Fingerprint of the partner content snapshot both sets were rendered on. A partner game's content changes
     /// between tags too; comparing sets rendered on different content would blame the engine for it.
     #[serde(default)]
     pub content: Option<String>,
@@ -401,7 +401,7 @@ impl CompareSummary {
         if let Some(content) = &self.content {
             let _ = writeln!(
                 md,
-                "DO27 content snapshot `{content}`: both sets are rendered on it, so a flag is an engine change.\n"
+                "partner content snapshot `{content}`: both sets are rendered on it, so a flag is an engine change.\n"
             );
         }
         let _ = writeln!(md, "**Flags: {}**\n", self.flag_count());
@@ -451,7 +451,7 @@ impl CompareSummary {
         if !self.gpu.is_empty() {
             let _ = writeln!(
                 md,
-                "\n## GPU frame p50 (`do27_chase --plates`, bench 5090)\n\n| plate | prev ms | this ms | Δ | flag |\n|---|---|---|---|---|"
+                "\n## GPU frame p50 (`partner_chase --plates`, bench 5090)\n\n| plate | prev ms | this ms | Δ | flag |\n|---|---|---|---|---|"
             );
             for g in &self.gpu {
                 let delta = match (g.prev_ms, g.this_ms) {

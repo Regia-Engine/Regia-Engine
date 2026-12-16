@@ -34,7 +34,7 @@ use crate::viewport_agent::{Handler, str_param};
 
 /// The CLI's built-in bake scenes. The editor does not link the path tracer, so this repeats
 /// `regia_pt::bake_desc::BUILTIN_SCENES`.
-pub const BUILTIN_SCENES: [&str; 3] = ["cornell", "furnace", "rolling-hills"];
+pub const BUILTIN_SCENES: [&str; 3] = ["cornell", "furnace", "rolling-hills"]; // l10n: verbatim
 
 /// The environment variable naming the `regia` CLI the panel runs.
 pub const CLI_ENV: &str = "REGIA_CLI";

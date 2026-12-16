@@ -4,17 +4,15 @@
 //! frame's keeps the retained UI target's pixels: no redraw and no upload. Changed tiles are
 //! merged into runs per tile row (one scissored redraw per run).
 //!
-//! Behaviour derived from Direct Order 27's HUD overlay (`shell-regia/game/src/hud/overlay.rs`,
-//! commit c9513623f, read as requirements only: tile hashes mark only painted tiles, an unchanged
-//! paint uploads nothing, a change uploads only its tile, dirty runs merge per tile row). DO27
-//! hashed painted pixels; this hashes the instances that will paint them, so an unchanged frame
+//! Tile hashes cover painted instances. An unchanged paint uploads nothing; changes upload only dirty runs.
+//! Hashing instances avoids rasterization, so an unchanged frame
 //! costs one pass over the list and no raster at all.
 
 use super::{Draw2dInstance, kind};
 
-/// Default tile width in pixels (DO27's HUD overlay used 256).
+/// Default tile width in pixels (a partner game's HUD overlay used 256).
 pub const TILE_W: u32 = 256;
-/// Default tile height in pixels (DO27's HUD overlay used 64).
+/// Default tile height in pixels (a partner game's HUD overlay used 64).
 pub const TILE_H: u32 = 64;
 /// The hash of a tile no instance touches. A painted tile's hash is never this.
 pub const EMPTY_TILE: u64 = 0;

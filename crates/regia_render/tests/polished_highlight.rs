@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The GGX α floor (`pbr_lighting.wgsl` `MIN_ALPHA` = perceptual 0.045 squared).
 //!
-//! A black polished dielectric (perceptual roughness 0.03, DO27's smoked glass) under the sun,
+//! A black polished dielectric (perceptual roughness 0.03, a partner game's smoked glass) under the sun,
 //! seen 3° (half-vector) off the sun's mirror direction: the forward pixel is the GGX lobe at
 //! α = 0.002025 within a factor of two. The old floor (α ≥ 0.045, perceptual 0.21) shaded it
 //! ~160× brighter there: the highlight smeared across the whole pane.

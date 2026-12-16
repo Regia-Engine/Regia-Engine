@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! `match_levers`: the match bench (`do27_chase --match`, `lookdev::match_scene`) under the
-//! forward-pass levers of DO27 tester item gpu-cost-midhigh, interleaved on one device, with a
+//! `match_levers`: the match bench (`partner_chase --match`, `lookdev::match_scene`) under the
+//! forward-pass levers of a partner game tester item gpu-cost-midhigh, interleaved on one device, with a
 //! plate per run and its PSNR against the first base run.
 //!
 //! ```text
-//! cargo run --release -p lookdev --example match_levers -- --content <do27-content>
+//! cargo run --release -p lookdev --example match_levers -- --content <partner-content>
 //!     [--size 2560x1440] [--scale 0.87] [--upscaler tsr|taau] [--frames 300] [--warmup 120]
 //!     [--rounds 2] [--levers base,vis,noprepass,nolights,noshadowlights,flat,novfx] [--png-dir DIR]
 //! ```
@@ -89,8 +89,8 @@ fn main() -> ExitCode {
 fn main_inner(args: &[String]) -> Result<(), LookdevError> {
     let content = value(args, "--content")
         .map(std::path::PathBuf::from)
-        .or_else(lookdev::do27::content_dir)
-        .ok_or_else(|| LookdevError::Config("pass --content <dir> or set REGIA_DO27_CONTENT".into()))?;
+        .or_else(lookdev::partner::content_dir)
+        .ok_or_else(|| LookdevError::Config("pass --content <dir> or set REGIA_PARTNER_CONTENT".into()))?;
     let mut base = ChaseOptions {
         frames: value(args, "--frames")
             .and_then(|v| v.parse().ok())

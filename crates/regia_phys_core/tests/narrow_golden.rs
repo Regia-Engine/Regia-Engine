@@ -14,7 +14,7 @@ use regia_phys_core::{Material, Shape};
 const TAG: u64 = u64::from_le_bytes(*b"RGNARGLD");
 
 /// Locked: the manifold word, touching pairs and total points over the 200 pairs.
-const GOLDEN: (u64, usize, usize) = (0x23c3_d10d_f11a_4ae9, 87, 132);
+const GOLDEN: (u64, usize, usize) = (0x1cd5_b758_3d6e_feef, 87, 132);
 
 /// Xorshift32: integer only, so the inputs are the same bits everywhere.
 struct Rng(u32);

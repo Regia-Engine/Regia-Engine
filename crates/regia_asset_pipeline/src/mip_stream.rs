@@ -23,7 +23,7 @@ pub const MIN_DETAIL_PX: u32 = 16;
 
 /// Level data starts on this alignment: the largest block size in the KTX2 rule
 /// `lcm(texel block size, 4)` (BC7).
-const LEVEL_ALIGN: usize = 16;
+pub(crate) const LEVEL_ALIGN: usize = 16;
 
 fn adds_detail(fine: &(u32, u32, Vec<u8>), coarse: &(u32, u32, Vec<u8>)) -> bool {
     let (fw, fh, fine) = (fine.0 as usize, fine.1 as usize, &fine.2);

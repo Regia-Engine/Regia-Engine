@@ -28,6 +28,9 @@ focus; a user shortcut for `outliner.delete`, `outliner.duplicate` or `outliner.
 | Select a subtree or the children | Right-click ▸ **Select subtree**, **Select children** | `editor.select_hierarchy` |
 | Delete | Right-click ▸ **Delete**, Delete | `editor.delete` |
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y | `editor.undo`, `editor.redo` |
+| Paste next to an entity | Right-click ▸ **Paste as sibling**, or Edit ▸ **Paste as sibling** | `editor.paste` with `sibling_of` ([Outliner tree](../../agents/outliner.md)) |
+| Swap entities for the copied ones | Right-click ▸ **Paste replacing**, or Edit ▸ **Paste replacing selection**; each copy keeps the replaced entity's parent and transform | `editor.paste` with `replace` |
+| Copy a reference for a script or agent | Right-click ▸ **Copy reference (guid)** or **Copy reference (path)**; an entity field's **Paste reference** button in the [Inspector](inspector.md) then sets it | `editor.entity_reference_copy`, `editor.entity_reference_paste` |
 
 The row's ▾ / ▸ button folds a subtree. With the selection made here, the
 [Viewport](viewport.md)'s F frames it and the [Inspector](inspector.md) edits it, so the whole
@@ -56,3 +59,19 @@ same depth follow it.
 
 While you drag an entity or an asset, hold it over a closed row or folder for a moment to open it.
 If you move on without dropping inside it, the row closes again.
+
+## Folders and keyboard menus
+
+Folders organize top-level entities without adding entities to the level. Empty folders are saved
+with the level and reopen in the Outliner; creation-order sort also survives save and reload.
+Tab reaches both a folder row's expand/collapse arrow and its label, Enter opens or closes it,
+Shift+F10 opens its context menu from either control, F2 renames it, and Delete removes the folder
+while keeping its entities.
+
+## Pin rows to the top
+
+Choose **Pin to top** from any entity row's context menu (right-click or Shift+F10) to keep that
+row at the top of the Outliner regardless of the active sort order or search filter. Click (or
+Tab to and press Enter on) the pin button on a pinned row to unpin it, or choose **Unpin all rows**
+from the **Columns** menu. Pins are saved per user in `.regia/outliner_view.ron` and never touch
+the level file or the undo stack.

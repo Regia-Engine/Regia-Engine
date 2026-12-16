@@ -217,23 +217,37 @@ pub const FIELD_LABELS: &[(&str, &str)] = &[
 /// (EV)`): its last named segment looked up in [`FIELD_LABELS`].
 #[must_use]
 pub fn field_label(path: &str) -> Option<&'static str> {
+    field_entry(path).map(|(_, label)| *label)
+}
+
+/// The [`FIELD_LABELS`] entry of the last named segment of reflect `path`.
+fn field_entry(path: &str) -> Option<&'static (&'static str, &'static str)> {
     let name = path
         .rsplit('.')
         .map(|segment| segment.split('[').next().unwrap_or(segment))
         .find(|segment| !segment.is_empty() && !segment.bytes().all(|b| b.is_ascii_digit()))?;
-    FIELD_LABELS
-        .iter()
-        .find(|(id, _)| *id == name)
-        .map(|(_, label)| *label)
+    FIELD_LABELS.iter().find(|(id, _)| *id == name)
+}
+
+/// [`field_label`] in the editor's language: the row text the panel draws. The catalog key is the
+/// field id under `ed-world-settings-field` (a table key, spec § 5.2).
+#[must_use]
+pub fn field_label_text(path: &str) -> Option<String> {
+    let (id, label) = field_entry(path)?;
+    Some(crate::l10n::table_text(
+        &crate::l10n::table_key("ed-world-settings-field", id),
+        label,
+    ))
 }
 
 /// Draws the World Settings panel.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "world_settings_panel")]
 pub fn world_settings_panel(ui: &mut egui::Ui, world: &mut World) {
     let level = world.get_resource::<OpenLevel>().map(|open| {
-        open.path
-            .as_ref()
-            .map_or_else(|| "(unsaved level)".to_owned(), |p| p.display().to_string())
+        open.path.as_ref().map_or_else(
+            || tr!("ed-world-settings-unsaved-level", "(unsaved level)"),
+            |p| p.display().to_string(),
+        )
     });
     ui.horizontal(|ui| {
         ui.strong(tr!("ed-world-settings-world-settings", "World Settings"));
@@ -270,6 +284,9 @@ pub fn world_settings_panel(ui: &mut egui::Ui, world: &mut World) {
     // reflected text row below keeps a custom name.
     crate::match_rules_panel::game_rules_row(ui, world);
     ui.separator();
+    // On-disk level storage layout switcher (ADR-14901, ADR-15014).
+    crate::level_storage::level_storage_row(ui, world);
+    ui.separator();
     let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
         ui.weak(tr!(
             "ed-world-settings-the-type-registry-is-not",
@@ -278,7 +295,7 @@ pub fn world_settings_panel(ui: &mut egui::Ui, world: &mut World) {
         return;
     };
     let mut edited = current.clone();
-    let mut context = InspectorContext::new(LEVEL_SETTINGS_PATH).with_field_labels(field_label);
+    let mut context = InspectorContext::new(LEVEL_SETTINGS_PATH).with_field_labels(field_label_text);
     egui::ScrollArea::vertical().show(ui, |ui| {
         let registry = registry.read();
         InspectorUi::new(&registry, &mut context).ui_for_reflect_with_options(

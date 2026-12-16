@@ -1,28 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/mod.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Lines 72-131 (the agent constants), 134-182 (`NavSteer`), 221-323 (`PathStats`), 325-407 (`Agent`), 421-456
-// (the neighbour hash), 522-568 (helpers), 606-664 (`SteerInput`, `route_reaches`, `debug_paths`, counts),
-// 714-765 (`crowd_refresh`, `crowd_slot`, `crowd_bent_slot`), 832-1361
-// (`ensure_grid`, `sync_obstacles`, `ensure_neighbours`, the FIFO queue, `pump`, `service`, `goal_ring`,
-// `clear_line`), 1362-2511 (`steer`, `steer_inner`, `pit_refusal`, `slot_taken`, `traffic_ahead`, `escape_cell`,
-// `escape_step`, `escape_reserved`, `clearance_cm`, `cell_clear`, `ridge_hide`, `avoidance`, the hold and back-off
-// helpers, `follow`) and 2513-3149 (`nav_steer`, `nav_line_clear`, `nav_move_kinematic`, `kinematic_speed`,
-// `nav_prepare`, `nav_commit_escapes`, `nav_service`, `nav_note_moved`). Mark: adapt, for these named issues
-// (ADR-8405). ir-sim/src/state.rs lines 20-66 (the kill volume) were read as requirements only: `DetKillVolume`
-// is written here from that behavior (a radius test below the kill plane plus a 5 m margin, a radial rim exit).
-// 1. The game state is not in Regia: `GameplayRuntimeState`/`RuntimeEntity` reads become the `DetAgentWorld`
-//    trait (ascending ids, position, radius, movement profile, team, `obstacle()`), the writes `DetAgentWorldMut`.
-// 2. `nav_move_kinematic` becomes the `DetMover` trait; the source's kinematic step is `KinematicMover`, the
-//    default implementation.
-// 3. `std::time::Instant` leaves the step path: the wall-clock fields of `PathStats` are dropped (a host times
-//    the calls itself); `cargo xtask det-scan` holds the module to the lockstep rules.
-// 4. Float `min`/`max`/`clamp` become `regia_detsim::float::det_*` (ADR-8085); transcendentals come from
-//    `regia_detsim::math`; ORCA is `regia_detsim::avoid`; terrain comes through S-01's grid (`GridGround`).
-// 5. The source's caps become `DetAgentSettings` fields whose defaults are the source's values.
-// 6. The crowd methods (lines 714-765) are wired here (plan row S-05, ADR-8448). Still left out (requirements
-//    only, see docs/do27-port-review.md and the S-03 report): the tunnel layer and crawlway setters (W-04,
-//    W-20), the navmesh arm (S-06), the hover drive requests, the hover escape drive, jetpack steering, and
-//    the hull-name profile and mesh-agent tables.
 
 //! Deterministic agents: path following, stuck recovery and re-planning for lockstep movers
 //! (plan row S-03, ADR-8405).
@@ -1351,7 +1327,8 @@ impl DetAgents {
 
     /// Straight line clear for this profile. Cells near a blocked start pass when only an
     /// inflated disc (not a core or a cliff) covers them, so a mover can drive out of its own
-    /// yard; cells near a blocked goal pass (the target stands in its own disc).
+    /// yard; cells near a blocked goal pass only through the target's own disc, never a
+    /// neighboring obstacle.
     fn clear_line(
         grid: &NavGrid,
         profile: Profile,
@@ -1363,6 +1340,9 @@ impl DetAgents {
         let (x0, z0) = grid.xz(from);
         let (x1, z1) = grid.xz(to);
         let (x0, z0, x1, z1) = (x0 as i32, z0 as i32, x1 as i32, z1 as i32);
+        let size = usize::from(grid.settings().profile(profile).size_class);
+        let inflate = grid.settings().size_classes[size].inflate_m;
+        let stamps = grid.stamps();
         // No steeper than open ground, or than where the line starts or ends.
         let max_cost = grid::COST_STEEP
             .max(grid.cost(profile, from))
@@ -1375,7 +1355,23 @@ impl DetAgents {
                 return true;
             }
             if goal_ring > 0 && (x - x1).abs() <= goal_ring && (z - z1).abs() <= goal_ring {
-                return true;
+                let goal = grid.center(to);
+                let point = grid.center(cell);
+                let covers = |s: &Stamp, p: [f32; 2], inflate: f32| {
+                    let dx = p[0] - s.x_cm as f32 / 100.0;
+                    let dz = p[1] - s.z_cm as f32 / 100.0;
+                    let radius = s.r_cm as f32 / 100.0 + inflate;
+                    dx * dx + dz * dz <= radius * radius
+                };
+                let own = stamps
+                    .iter()
+                    .filter(|(_, s)| covers(s, goal, 0.0) && covers(s, point, inflate))
+                    .count();
+                return own > 0
+                    && usize::from(grid.blockers[size][cell as usize]) == own
+                    && !grid.terrain_blocked(profile, cell)
+                    && !grid.excluded(cell)
+                    && step;
             }
             if start_ring > 0 && (x - x0).abs() <= start_ring && (z - z0).abs() <= start_ring {
                 let core_free = grid.blockers.first().is_some_and(|b| b[cell as usize] == 0);
@@ -1554,7 +1550,7 @@ impl DetAgents {
                 if moved <= 60.0
                     && agent.idx < n
                     && grid.passable(inp.profile, end_cell)
-                    && grid.los(inp.profile, end_cell, goal_cell, grid::COST_STEEP, goal_ring)
+                    && Self::clear_line(grid, inp.profile, end_cell, goal_cell, 0, goal_ring)
                 {
                     agent.path[n - 1] = goal2;
                     agent.suffix[n - 2] = dist2(prev, goal2);

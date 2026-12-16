@@ -101,6 +101,9 @@ The closed form is held to a brute-force spectral integral
 as the same pane with the film off, and the frame counts that draw in `unsupported`
 (`a_transmissive_film_is_counted_and_draws_without_the_film`).
 
+`material.thin_film` and `material.shading` also return a `response` object with the authored specular and
+sheen and the dielectric F0 and F90 the draw uses; see [glTF specular and sheen response](gltf-material-response.md).
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 

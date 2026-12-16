@@ -733,11 +733,9 @@ fn preset_label(name: &str) -> String {
 /// A key field: a drag value (arrow keys step it; typing sets it) with an accessible name.
 fn number(ui: &mut egui::Ui, value: &mut f32, label: &str, row: &str) -> bool {
     let before = *value;
-    let response = ui.add(
-        egui::DragValue::new(value)
-            .speed(0.01)
-            .prefix(format!("{label} ")),
-    );
+    let response = super::number_steps::drag(ui, value, 0.01, |ui, v| {
+        ui.add(egui::DragValue::new(v).speed(0.01).prefix(format!("{label} ")))
+    });
     crate::a11y_audit::name(response, egui::WidgetType::DragValue, &format!("{row} {label}"));
     if !value.is_finite() {
         *value = before;

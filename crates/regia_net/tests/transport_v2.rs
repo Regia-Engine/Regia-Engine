@@ -220,7 +220,7 @@ fn a_64_packet_burst_is_fully_acknowledged_by_one_reply() {
     assert_eq!(a.stats().reliable_resends, 0);
 }
 
-/// DO27 rule A7, "reorder is never loss" (spec 120 § 4.5): on a bad-wifi path with 15 %
+/// Partner rule A7, "reorder is never loss" (spec 120 § 4.5): on a bad-wifi path with 15 %
 /// reordering, a 60 Hz game with a 256 KiB join snapshot counts no delivered packet as lost. At the end, each sender's lost
 /// count is at most the packets its link really dropped.
 #[test]

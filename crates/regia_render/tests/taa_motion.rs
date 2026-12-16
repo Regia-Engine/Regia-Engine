@@ -10,7 +10,7 @@
 //! - **held detail**: gradient energy of the converged still over native ≥ 0.85. The
 //!   previous frame's matrix was stored jittered, so a held camera reprojected its
 //!   history by the last jitter (up to ½ px) every frame: a bilinear random walk that
-//!   left ~30 % of the native detail on DO27's ground.
+//!   left ~30 % of the native detail on a partner game's ground.
 //! - **pan detail** (2.5 px/frame, ending pixel-aligned): MTF50 of the moving chart over
 //!   the native still's (spec 27 § 2.3 motion clarity), the 4 px pairs' modulation and
 //!   the 1 px bars (a bilinear history fetch at a fractional offset blurred every frame).

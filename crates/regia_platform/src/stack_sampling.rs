@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/stack_dump.rs,
-// commit d6ed37677, regia-absorb-1), ADR-8012; adapted under ADR-8156.
 //! Best-effort, on-demand thread stacks for hang diagnostics (ADR-8156).
 //!
-//! The Linux GNU backend is adapted from DO27 `stack_dump.rs`, d6ed37677
-//! (`regia-absorb-1`).
 //! Install on a normal thread at startup. Capture on a watchdog, never in a panic
 //! hook or fatal-signal handler. The unwinder is not guaranteed async-signal-safe;
 //! a stuck walk keeps its buffer reserved until it completes. Android (bionic) runs the same

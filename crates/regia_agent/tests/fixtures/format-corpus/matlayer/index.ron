@@ -1,0 +1,11 @@
+(
+    format: "matlayer",
+    entries: [
+        (
+            version: 1,
+            file: "v1.matlayer.ron",
+            origin: "handwritten for ADR-14432 (format batch 4)",
+            exercises: "v1 baseline: reusable material layer referencing a base material graph and default blend factor",
+        ),
+    ],
+)

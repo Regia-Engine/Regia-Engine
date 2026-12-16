@@ -1642,29 +1642,160 @@ fn field_info(info: &'static TypeInfo, step: &str) -> Option<&'static TypeInfo> 
     }
 }
 
+/// One variant an enum value can be switched to in the remote Inspector: its name and the value a
+/// switch writes (the name for a unit variant, `{ name: payload }` for a data-carrying one).
+#[derive(Debug, Clone, PartialEq)]
+struct VariantChoice {
+    name: String,
+    value: Value,
+}
+
+impl VariantChoice {
+    fn unit(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            value: Value::String(name.to_owned()),
+        }
+    }
+}
+
 /// The unit variants of `info` when it is an enum (`None` otherwise).
-fn unit_variants(info: Option<&'static TypeInfo>) -> Option<Vec<&'static str>> {
+fn unit_variants(info: Option<&'static TypeInfo>) -> Option<Vec<VariantChoice>> {
     let TypeInfo::Enum(e) = info? else {
         return None;
     };
-    let names: Vec<&'static str> = e
+    let names: Vec<VariantChoice> = e
         .iter()
         .filter(|v| matches!(v, VariantInfo::Unit(_)))
-        .map(VariantInfo::name)
+        .map(|v| VariantChoice::unit(v.name()))
         .collect();
     (!names.is_empty()).then_some(names)
 }
 
-/// The unit variants named by a runtime's JSON Schema of an enum (`oneOf` entries that are a
-/// `const` name), `None` when `schema` is not such an enum or has no unit variant.
-fn schema_unit_variants(schema: Option<&Value>) -> Option<Vec<String>> {
-    let names: Vec<String> = schema?
+/// Every variant of the enum a runtime's JSON Schema describes (`oneOf`): a `const` entry is a
+/// unit variant; an object entry with one property is a data-carrying variant, written as
+/// `{ name: payload }` with the payload at [`schema_default`]. `None` when `schema` is not such an
+/// enum.
+fn schema_variants(schema: Option<&Value>) -> Option<Vec<VariantChoice>> {
+    let _span = tracing::trace_span!(target: "regia_editor", "remote_enum_defaults").entered();
+    schema_variants_at_depth(schema, SCHEMA_DEFAULT_DEPTH)
+}
+
+fn schema_variants_at_depth(schema: Option<&Value>, depth: usize) -> Option<Vec<VariantChoice>> {
+    let choices: Vec<VariantChoice> = schema?
         .get("oneOf")?
         .as_array()?
         .iter()
-        .filter_map(|variant| variant.get("const")?.as_str().map(str::to_owned))
+        .filter_map(|variant| {
+            if let Some(name) = variant.get("const").and_then(Value::as_str) {
+                return Some(VariantChoice::unit(name));
+            }
+            let properties = variant.get("properties")?.as_object()?;
+            if properties.len() != 1 {
+                return None;
+            }
+            let (name, payload) = properties.iter().next()?;
+            let mut tagged = Map::new();
+            tagged.insert(name.clone(), schema_default(payload, depth));
+            Some(VariantChoice {
+                name: name.clone(),
+                value: Value::Object(tagged),
+            })
+        })
         .collect();
-    (!names.is_empty()).then_some(names)
+    (!choices.is_empty()).then_some(choices)
+}
+
+/// How deep [`schema_default`] follows nested objects, arrays and variants (a runtime's schema
+/// is depth-limited too; this bounds a self-similar one).
+const SCHEMA_DEFAULT_DEPTH: usize = 8;
+
+/// The value a field described by `schema` starts at when a variant switch creates it: its
+/// `const`, `null` for a nullable, the first variant of an enum, every property of an object, the
+/// fixed items of a tuple or a fixed-length array, an empty list or map, `0` (or the minimum when
+/// above zero) for a number, `false`, and `""`.
+fn schema_default(schema: &Value, depth: usize) -> Value {
+    if let Some(value) = schema.get("const") {
+        return value.clone();
+    }
+    if schema.get("nullable").and_then(Value::as_bool) == Some(true) || depth == 0 {
+        return Value::Null;
+    }
+    if let Some(first) = schema_variants_at_depth(Some(schema), depth - 1).and_then(|v| v.into_iter().next())
+    {
+        return first.value;
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        return Value::Object(
+            properties
+                .iter()
+                .map(|(key, field)| (key.clone(), schema_default(field, depth - 1)))
+                .collect(),
+        );
+    }
+    if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+        return Value::Array(
+            prefix
+                .iter()
+                .map(|item| schema_default(item, depth - 1))
+                .collect(),
+        );
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("array") => {
+            let len = schema.get("minItems").and_then(Value::as_u64).unwrap_or(0);
+            let item = schema
+                .get("items")
+                .map_or(Value::Null, |item| schema_default(item, depth - 1));
+            Value::Array(std::iter::repeat_n(item, usize::try_from(len).unwrap_or(0)).collect())
+        }
+        Some("object") => json!({}),
+        Some("number" | "integer") => {
+            let minimum = schema.get("minimum").and_then(Value::as_f64).unwrap_or(0.0);
+            if minimum > 0.0 {
+                schema["minimum"].clone()
+            } else if schema["type"] == "integer" {
+                json!(0)
+            } else {
+                json!(0.0)
+            }
+        }
+        Some("boolean") => Value::Bool(false),
+        Some("string") => Value::String(String::new()),
+        _ => Value::Null,
+    }
+}
+
+/// The value variant `picked` of `choices` starts at.
+fn variant_value(choices: &[VariantChoice], picked: &str) -> Option<Value> {
+    choices.iter().find(|c| c.name == picked).map(|c| c.value.clone())
+}
+
+/// A choice of `choices` named `label`, showing `held`; answers the variant picked when it differs
+/// from the one held (the held one keeps its payload as edited).
+fn variant_combo(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    held: &str,
+    choices: &[VariantChoice],
+) -> Option<String> {
+    let mut chosen = held.to_owned();
+    let response = egui::ComboBox::new(id, label)
+        .selected_text(held)
+        .show_ui(ui, |ui| {
+            for choice in choices {
+                ui.selectable_value(&mut chosen, choice.name.clone(), choice.name.as_str());
+            }
+        })
+        .response;
+    if choices.iter().any(|c| c.value.is_object()) {
+        response.on_hover_text(tr!(
+            "ed-remote-world-variant-hover",
+            "Choosing another variant starts its fields at their defaults"
+        ));
+    }
+    (chosen != held).then_some(chosen)
 }
 
 /// The schema of the child `key` of a value described by `schema`: a struct property, the payload
@@ -1747,11 +1878,10 @@ impl<'a> FieldType<'a> {
         }
     }
 
-    /// The unit variants when the value is an enum: the editor's own type first, else the runtime's.
-    fn variants(&self) -> Option<Vec<String>> {
-        unit_variants(self.info)
-            .map(|names| names.into_iter().map(str::to_owned).collect())
-            .or_else(|| schema_unit_variants(self.schema))
+    /// The variants when the value is an enum: every variant the runtime's schema names (it says
+    /// how to build a data-carrying one), else the unit variants of the editor's own type.
+    fn variants(&self) -> Option<Vec<VariantChoice>> {
+        schema_variants(self.schema).or_else(|| unit_variants(self.info))
     }
 }
 
@@ -1859,19 +1989,13 @@ fn field_ui(
             }
         }
         Value::String(text) => match ty.variants() {
-            // An enum (the editor's type or the runtime's schema): a choice of its unit variants.
+            // An enum (the runtime's schema or the editor's type): a choice of its variants.
             Some(variants) => {
-                let mut chosen = text.clone();
-                egui::ComboBox::new(id, &label)
-                    .selected_text(chosen.clone())
-                    .show_ui(ui, |ui| {
-                        for variant in &variants {
-                            ui.selectable_value(&mut chosen, variant.clone(), variant.as_str());
-                        }
-                    });
-                if chosen != *text {
-                    *text = chosen.clone();
-                    pass.changed = Some((path.to_owned(), Value::String(chosen)));
+                if let Some(picked) = variant_combo(ui, id, &label, text, &variants)
+                    && let Some(next) = variant_value(&variants, &picked)
+                {
+                    *value = next.clone();
+                    pass.changed = Some((path.to_owned(), next));
                 }
             }
             // Text (an asset path is a project-relative path): sent when the field is left.
@@ -1915,10 +2039,24 @@ fn field_ui(
             });
         }
         Value::Object(map) => {
-            if !path.is_empty() {
+            // A data-carrying enum variant (`{ "Variant": ... }`): a choice of the variant, then
+            // its fields.
+            let variants = ty.variants();
+            let held = variants.as_deref().and_then(|choices| {
+                let key = map.keys().next().filter(|_| map.len() == 1)?;
+                choices.iter().any(|c| &c.name == key).then(|| key.clone())
+            });
+            if let (Some(choices), Some(held)) = (variants.as_deref(), held.as_deref()) {
+                if let Some(picked) = variant_combo(ui, id, &label, held, choices)
+                    && let Some(next) = variant_value(choices, &picked)
+                {
+                    *value = next.clone();
+                    pass.changed = Some((path.to_owned(), next));
+                    return;
+                }
+            } else if !path.is_empty() {
                 ui.label(&label);
             }
-            // A data-carrying enum variant (`{ "Variant": ... }`) is drawn with its fields.
             ui.indent(("remote-object", component, path), |ui| {
                 for (key, item) in map.iter_mut() {
                     let item_ty = ty.child(key);
@@ -2255,7 +2393,11 @@ pub(crate) mod tests {
                 "scene.apply_edits" => {
                     for edit in params["edits"].as_array().cloned().unwrap_or_default() {
                         let id = edit["entity"].as_u64().unwrap_or(0);
-                        if let Some(row) = rt.entities.iter_mut().find(|(e, _, _)| *e == id) {
+                        if edit["component"] == "game::Gear" {
+                            if let Some((gear, _)) = rt.gear.as_mut() {
+                                *gear = edit["value"].clone();
+                            }
+                        } else if let Some(row) = rt.entities.iter_mut().find(|(e, _, _)| *e == id) {
                             row.2 = edit["value"].clone();
                         }
                     }
@@ -2313,8 +2455,15 @@ pub(crate) mod tests {
         };
         assert_eq!(
             root.child("mode").variants(),
-            Some(vec!["Idle".to_owned(), "Run".to_owned()]),
-            "the unit variants; the data-carrying Burst is edited with editor.remote_set"
+            Some(vec![
+                VariantChoice::unit("Idle"),
+                VariantChoice::unit("Run"),
+                VariantChoice {
+                    name: "Burst".to_owned(),
+                    value: json!({ "Burst": { "power": 0.0 } }),
+                },
+            ]),
+            "every variant; the data-carrying Burst starts with its fields at their defaults"
         );
         assert_eq!(root.child("clip").asset_filter, Some("*.ogg"));
         assert_eq!(
@@ -2409,6 +2558,148 @@ pub(crate) mod tests {
                 .iter()
                 .map(|(_, n)| (n.role(), n.label().map(str::to_owned)))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// KI-ED-007: a data-carrying variant's starting value follows the runtime's schema, field
+    /// by field (numbers with a positive minimum start there, a nullable is `null`, a fixed tuple
+    /// and a fixed-length array keep their length).
+    #[test]
+    fn a_data_carrying_variant_starts_at_its_schema_defaults() {
+        let schema = json!({ "oneOf": [
+            { "type": "object", "required": ["Aim"], "properties": { "Aim": { "type": "object", "properties": {
+                "at": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                "speed": { "type": "number", "minimum": 0.5 },
+                "shots": { "type": "integer" },
+                "armed": { "type": "boolean" },
+                "tag": { "type": "string" },
+                "target": { "type": "integer", "nullable": true },
+                "pair": { "type": "array", "prefixItems": [{ "type": "number" }, { "type": "string" }] },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "kind": { "oneOf": [{ "const": "Soft" }, { "const": "Hard" }] },
+            } } } },
+            { "type": "object", "required": ["Wait"], "properties": { "Wait": { "type": "number" } } },
+            { "const": "Off" },
+        ] });
+        let choices = schema_variants(Some(&schema)).expect("an enum");
+        assert_eq!(
+            choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["Aim", "Wait", "Off"]
+        );
+        assert_eq!(
+            choices[0].value,
+            json!({ "Aim": {
+                "at": [0.0, 0.0, 0.0], "speed": 0.5, "shots": 0, "armed": false, "tag": "",
+                "target": null, "pair": [0.0, ""], "tags": [], "kind": "Soft",
+            } })
+        );
+        assert_eq!(choices[1].value, json!({ "Wait": 0.0 }));
+        assert_eq!(choices[2].value, json!("Off"));
+        assert_eq!(variant_value(&choices, "Wait"), Some(json!({ "Wait": 0.0 })));
+        assert_eq!(variant_value(&choices, "Gone"), None);
+        assert!(schema_variants(Some(&json!({ "type": "string" }))).is_none());
+    }
+
+    #[test]
+    fn a_data_carrying_variant_default_keeps_the_depth_limit_through_nested_enums() {
+        let mut schema = json!({ "type": "integer" });
+        for _ in 0..12 {
+            schema = json!({ "oneOf": [{ "properties": { "Nested": schema } }] });
+        }
+        let value = schema_default(&schema, 2);
+        assert_eq!(value, json!({ "Nested": { "Nested": null } }));
+    }
+
+    /// KI-ED-007: the remote Inspector switches an enum field between unit and data-carrying
+    /// variants: a data-carrying value shows its variant as a choice above its fields, and picking
+    /// another variant (here through AccessKit clicks, as a screen reader or a pointer does) sends
+    /// one edit of the whole field with the new variant's starting value.
+    #[test]
+    fn a_data_carrying_variant_is_chosen_in_the_remote_inspector() {
+        use crate::canvas_keys::test_input::frame;
+        use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+        let (mut world, rt, _id) = world_with_fake();
+        world.insert_resource(crate::theme::ThemeTokens::regia_default());
+        rt.lock().expect("lock").gear = Some((
+            json!({ "mode": { "Burst": { "power": 2.0 } }, "clip": "", "clips": [] }),
+            gear_schema(),
+        ));
+        select_entities(&mut world, &[5], false);
+        refresh(&mut world, true);
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let size = [600.0, 900.0];
+        let mut draw = |ui: &mut egui::Ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                source_switch(ui, &mut world, Pane::Inspector);
+            });
+        };
+        frame(&ctx, size, vec![], &mut draw);
+        let update = frame(&ctx, size, vec![], &mut draw);
+        let node = |update: &egui::accesskit::TreeUpdate, role: Role, text: &str| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == role && (n.value() == Some(text) || n.label() == Some(text)))
+                .map(|(id, _)| *id)
+        };
+        let combo = node(&update, Role::ComboBox, "Burst").unwrap_or_else(|| {
+            panic!(
+                "`mode` holds Burst: a choice showing it; nodes: {:?}",
+                update
+                    .nodes
+                    .iter()
+                    .map(|(_, n)| (
+                        n.role(),
+                        n.label().map(str::to_owned),
+                        n.value().map(str::to_owned)
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            update.nodes.iter().any(|(_, n)| n.label() == Some("power")),
+            "Burst's fields stay under the choice"
+        );
+        let click = |target| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: target,
+                data: None,
+            })
+        };
+        frame(&ctx, size, vec![click(combo)], &mut draw);
+        let open = frame(&ctx, size, vec![], &mut draw);
+        let run = node(&open, Role::Button, "Run")
+            .or_else(|| {
+                open.nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("Run"))
+                    .map(|(id, _)| *id)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "the open choice lists Run; nodes: {:?}",
+                    open.nodes
+                        .iter()
+                        .map(|(_, n)| (n.role(), n.label().map(str::to_owned)))
+                        .collect::<Vec<_>>()
+                )
+            });
+        frame(&ctx, size, vec![click(run)], &mut draw);
+        frame(&ctx, size, vec![], &mut draw);
+        frame(&ctx, size, vec![], &mut draw);
+        drop(draw);
+        refresh(&mut world, true);
+        let rt = rt.lock().expect("lock");
+        let edits = rt.calls.iter().filter(|c| *c == "scene.apply_edits").count();
+        assert_eq!(edits, 1, "one transaction for the pick: {:?}", rt.calls);
+        assert_eq!(
+            rt.gear.as_ref().map(|(value, _)| value["mode"].clone()),
+            Some(json!("Run")),
+            "the whole `mode` field became the unit variant Run"
         );
     }
 

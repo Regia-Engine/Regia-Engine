@@ -6,7 +6,7 @@
 //! tens of times per pixel. `aniso_grads` runs once per projection of a layer. ADR-5459 scaled
 //! both gradients in `layer_tap` by a factor of the frame uniform alone (`aniso_sampler_scale`:
 //! a negation, `exp2`, a compare and a `select`, then two vector multiplies). With the factor
-//! exactly 1 that cost an RTX 5090 1.5 % of `terrain_forward` on DO27's switchbacks: the
+//! exactly 1 that cost an RTX 5090 1.5 % of `terrain_forward` on a partner game's switchbacks: the
 //! driver's compiler inlines every tap site and derives the factor from the uniform again at each
 //! one. The same offset derived from the uniform in `aniso_grads` still cost 0.4 %; stored once
 //! per pixel by `pixel_footprint` in a private and added in `aniso_grads` it costs nothing that

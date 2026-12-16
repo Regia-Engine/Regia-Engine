@@ -15,7 +15,7 @@ and the agent method `assets.texture_memory`.
 
 A cooked KTX2 texture carries a full mip chain, level 0 first. A target that never samples level 0
 (a lower texture tier, a phone, a memory-capped CI box) still pays for it: level 0 is about 75 % of
-the bytes of a full chain. DO27's cooked textures (about 20 GB, in `.bct` and `.ktx.postcard`
+the bytes of a full chain. A partner game's cooked textures (about 20 GB, in `.bct` and `.ktx.postcard`
 files) are the motivating case. The authored sources are not always at hand, and a recook
 from them is slow (BC7 encode) and needs the recipe format Tincal has not frozen yet.
 
@@ -35,7 +35,7 @@ Inputs, one of:
 - a cooked-asset container whose payload holds a KTX2 blob (`specs/12` § 4: `CookedHeader` + postcard
   payload);
 - a directory or pak, walked recursively, selecting the above by extension and header magic;
-- DO27's `.bct` and `.ktx.postcard` wrappers, **only once their layout is documented** (§ 11, Q1).
+- A partner game's `.bct` and `.ktx.postcard` wrappers, **only once their layout is documented** (§ 11, Q1).
   Until then the tool refuses them with `KDROP_UNKNOWN_WRAPPER` and never guesses.
 
 Outputs:
@@ -94,21 +94,21 @@ Let the KTX2 header give `levelCount` L, `pixelWidth` W, `pixelHeight` H, `vkFor
 5. **Preserve everything else.** `vkFormat`, DFD (colour model, primaries, transfer function,
    channel layout), `supercompressionScheme` (none today, `ktx2_write.rs`), `layerCount`,
    `faceCount`, `pixelDepth`, and all key/value data are copied unchanged. A sRGB texture stays sRGB,
-   a BC5 normal map stays BC5. `KTXorientation`, `KTXwriter` and any DO27 key stay. A single added
+   a BC5 normal map stays BC5. `KTXorientation`, `KTXwriter` and any partner game key stay. A single added
    key, `RegiaLevelDrop` = `{dropped: N, source_blake3: <hex>}`, records provenance (§ 6 on why
    it is in the hash).
 6. **Arrays and cubes.** Layers and faces drop together; every layer of a given level is cut at
    once. Per-layer different counts are never produced.
 7. **Supercompressed or format-less inputs** (`vkFormat == 0`, zstd/zlib/BasisLZ) are refused with
    `KDROP_SUPERCOMPRESSED` in v1: dropping a level of a supercompressed stream means a decode,
-   which this tool does not do. Revisit if DO27's blobs turn out to use it (Q2).
+   which this tool does not do. Revisit if a partner game's blobs turn out to use it (Q2).
 8. **ASTC.** Same rules; the block extent from F (4×4, 6×6, 8×8). The floor is the block extent.
 9. **Idempotence.** Dropping N then M equals dropping N+M, byte for byte except the provenance key
    (which keeps the chain's first `source_blake3`, adds the sum).
 10. **Metadata that names the size.** A cooked container may carry a recorded extent or VRAM estimate
     (`LoadKind::Texture`'s estimate in `cooked-pack-guide.md`, the `assets.texture_memory` figures).
     The tool updates the ones it understands and fails the file with `KDROP_STALE_METADATA` for any
-    it cannot. Which fields exist in DO27's wrappers is Q1.
+    it cannot. Which fields exist in a partner game's wrappers is Q1.
 
 ## 5. Streaming and virtual-texture interplay
 
@@ -214,7 +214,7 @@ Tests:
   real run, `expect` that the total fell by the reported amount.
 - **Platforms:** pure Rust, no platform code; tests run on Linux and Windows; compile-check on
   Android (`cargo ndk -t arm64-v8a check`). The tool itself is desktop CLI.
-- **Corpus smoke (owner-run, not CI):** run `--dry-run` over DO27's cooked textures on a bulk disk
+- **Corpus smoke (owner-run, not CI):** run `--dry-run` over a partner game's cooked textures on a bulk disk
   host and record the file counts, outcome-code histogram and the byte saving per selector in
   `docs/progress.md`. This answers Q3.
 
@@ -224,27 +224,27 @@ I/O bound. Reads each file once, writes the surviving range once, no decode. Bud
 1 GB/s on NVMe per run at `--jobs 8`; a `tracing` span per file. Memory: stream the level payloads,
 never load a whole 20 GB set.
 
-## 11. Open questions (need DO27 / Tincal)
+## 11. Open questions (need a partner game / Tincal)
 
 Q1. **Wrapper layouts.** What exactly are `.bct` and `.ktx.postcard`? The repo defines neither. We
     need the byte layout (header, where the KTX2 blob sits, any recorded extents/estimates, any
     checksum). Until then only raw KTX2 and Regia Engine `FCKD` containers are supported.
-    *Owner: DO27.*
-Q2. **Supercompression.** Are DO27's blobs plain (scheme none, as `ktx2_write.rs` writes) or zstd/Basis?
-    This decides whether v1 covers them.  *Owner: DO27.*
+    *Owner: a partner game.*
+Q2. **Supercompression.** Are a partner game's blobs plain (scheme none, as `ktx2_write.rs` writes) or zstd/Basis?
+    This decides whether v1 covers them.  *Owner: a partner game.*
 Q3. **Regenerable share.** How much of the 20 GB has sources (and a recipe) at hand, and how much
-    only exists cooked? The corpus smoke (§ 9) gives sizes; the split is DO27's knowledge. It decides
-    how much of the work is the drop tool versus recipe recook.  *Owner: DO27.*
-Q4. **Which tiers.** The `--max-size` values DO27 wants (for example 2048 / 1024 for tiers), and
-    whether terrain layer sets, UI images and HDR env maps are in scope or excluded.  *Owner: DO27.*
+    only exists cooked? The corpus smoke (§ 9) gives sizes; the split is a partner game's knowledge. It decides
+    how much of the work is the drop tool versus recipe recook.  *Owner: a partner game.*
+Q4. **Which tiers.** The `--max-size` values a partner game wants (for example 2048 / 1024 for tiers), and
+    whether terrain layer sets, UI images and HDR env maps are in scope or excluded.  *Owner: a partner game.*
 Q5. **Recipe expansion.** A later `--recook` mode (regenerate from sources when a recipe exists,
     drop otherwise) waits for Tincal to freeze the recipe format. Questions for Tincal: recipe file
     location, whether the recipe names the source, usage and `max_size`, and whether the recipe
     hash will be recorded in the cooked file so the tool can match them.  *Owner: Tincal.*
-Q6. **Hash policy.** Whether DO27's pipeline pins cooked-file hashes in its own manifests; if so a
-    drop changes them and the manifest needs a rewrite step or a "derived" marker.  *Owner: DO27.*
+Q6. **Hash policy.** Whether a partner game's pipeline pins cooked-file hashes in its own manifests; if so a
+    drop changes them and the manifest needs a rewrite step or a "derived" marker.  *Owner: a partner game.*
 Q7. **Where it runs.** In place on the shipping content tree, or always to a separate output
-    (the safer default here)?  *Owner: DO27.*
+    (the safer default here)?  *Owner: a partner game.*
 
 ## 12. Rollout
 

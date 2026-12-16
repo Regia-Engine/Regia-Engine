@@ -227,14 +227,16 @@ pub(crate) fn set_dynamics(world: &mut World, params: &Value) -> Result<Value, R
 pub(crate) fn break_bone(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let empty = Map::new();
     let map = object(params, &empty)?;
+    let bad_entity = || bad("entity", "an entity id");
     let entity = crate::params::opt_u64(map, "entity")
-        .map_err(|_| bad("entity", "an entity id"))?
+        .map_err(|_| bad_entity())?
         .and_then(Entity::try_from_bits)
-        .ok_or_else(|| bad("entity", "an entity id"))?;
+        .ok_or_else(bad_entity)?;
+    let bad_bone = || bad("bone", "a bone index in 0..=255");
     let bone = crate::params::opt_u64(map, "bone")
-        .map_err(|_| bad("bone", "a bone index in 0..=255"))?
+        .map_err(|_| bad_bone())?
         .filter(|b| *b < 256)
-        .ok_or_else(|| bad("bone", "a bone index in 0..=255"))? as u16;
+        .ok_or_else(bad_bone)? as u16;
     let pose = world
         .get::<GlobalTransform>(entity)
         .map_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0]), |gt| {

@@ -262,8 +262,9 @@ fn install_reload(world: &mut World) {
 }
 
 /// Runs importers extensions registered over `sources`, writing their output under
-/// `assets/<folder>/`. Returns the sources no importer took, for the built-in import, and the
-/// outcome of the rest. Built-in file types never reach an extension.
+/// `assets/<folder>/`, then the extensions' drop handlers over the files no importer took.
+/// Returns the sources nothing took, for the built-in import, and the outcome of the rest.
+/// Built-in file types never reach an extension.
 #[must_use]
 pub fn run_importers(
     world: &World,
@@ -313,13 +314,18 @@ pub fn run_importers(
             }
         }
     }
+    // Files no importer takes go to the extensions' drop handlers (ADR-14939).
+    let drops = super::browser::run_drop_handlers(world, project, folder, &rest);
+    report.imported.extend(drops.created);
+    report.errors.extend(drops.errors);
+    let rest = drops.rest;
     // Every caller (Content Browser, OS drop, agent imports) gets the event from here.
     super::events::note_imported(world, &report.imported);
     (rest, report)
 }
 
 /// Every file extension the Content panel's import offers: the built-in ones and those extension
-/// importers registered.
+/// importers and drop handlers registered.
 #[must_use]
 pub fn import_file_types(world: &World) -> Vec<String> {
     let mut types: Vec<String> = crate::content::importable_extensions()
@@ -329,6 +335,7 @@ pub fn import_file_types(world: &World) -> Vec<String> {
     if let Some(editor) = world.get_resource::<EditorExtensions>() {
         types.extend(editor.importers.file_extensions().map(str::to_owned));
     }
+    types.extend(super::browser::drop_file_types(world));
     types.sort();
     types.dedup();
     types

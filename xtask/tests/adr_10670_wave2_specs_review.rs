@@ -7,6 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "support/provenance_urls.rs"]
+mod provenance_urls;
+use provenance_urls::without_cited_urls;
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -75,6 +79,7 @@ fn scan_collapsed(dir: &Path, hits: &mut Vec<String>, root: &Path, decisions_wit
             decisions_without_rename_adr.to_owned()
         } else {
             match std::fs::read_to_string(&path) {
+                Ok(t) if rel == "docs/provenance.md" => without_cited_urls(&t),
                 Ok(t) => t,
                 Err(_) => continue,
             }
@@ -104,7 +109,8 @@ fn old_draft_name_hidden_by_a_line_break() {
     hits.sort();
     assert!(
         hits.is_empty(),
-        "ADR-10625 is the only text that may cite the draft name, including across a line break. \
+        "The draft name is allowed only in ADR-10625 and cited provenance URLs (ADR-14059), \
+         including when scanning across a line break. \
          xtask/tests/adr_10517_burndown.rs matches the contiguous spelling, so a wrap hides it. \
          These files still use it once whitespace is collapsed: {hits:?}. \
          Reword them to Rig Graph. Do not weaken the scanner."
@@ -162,6 +168,32 @@ fn set_filter_cutoffs_body(bus_rs: &str) -> &str {
     let rest = &bus_rs[start..];
     let end = rest[1..].find("\n    pub fn ").map_or(rest.len(), |i| i + 1);
     &rest[..end]
+}
+
+/// URL removal precedes whitespace folding so wrapped prose remains visible to the scan.
+#[test]
+fn cited_url_filter_keeps_wrapped_prose_visible() {
+    let has_old_name = |text: &str| {
+        let flat = collapse_ws_lower(&without_cited_urls(text));
+        OLD_NAME_SPELLINGS.iter().any(|name| flat.contains(name))
+    };
+    let url = "https://docs.example.com/control-rig";
+    assert!(!has_old_name(&format!("| Area | Posing | {url} | Original |\n")));
+    for prose in ["control\nrig", "CONTROL\tRIG", "control \r\n rig"] {
+        assert!(has_old_name(&format!(
+            "| Area | Posing | {url} | Original |\n{prose}\n"
+        )));
+    }
+    assert!(has_old_name(&format!(
+        "| Area | Posing | {url} control rig | Original |\n"
+    )));
+    assert!(has_old_name(&format!(
+        "| Area | {url} | Public documentation | Original |\n"
+    )));
+    assert!(has_old_name(&format!("See {url}\n")));
+    assert!(has_old_name(&format!(
+        "| Area | Posing | {url} control\nrig | Original |\n"
+    )));
 }
 
 /// RF-033 pinned bus and send clamps to the runtime range, then said every base is already inside

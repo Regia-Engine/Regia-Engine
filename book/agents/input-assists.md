@@ -46,8 +46,11 @@ assists survive a player who never opened the menu). Older settings files load w
   `clear: true` removes the chosen set first (the default set when neither key is set; a player's or a pad's map
   when one is). Everything is checked before anything changes. A change writes `GameSettings` (persisted like
   `settings.set`) and the live resource.
-  Returns `{ assists, players, gamepads, toggled_on, live, persisted }`. Each assist object is
+  Returns `{ assists, players, gamepads, toggled_on, triggered_this_frame, live, persisted }`. Each assist object is
   `{ mode, min_hold_secs, repeat, cooldown_steps }`. `toggled_on` lists the actions a toggle holds on for player 0.
+  `triggered_this_frame` lists player 0's actions whose trigger fired on any evaluation of the frame just run
+  (`ActionState::triggered_this_frame`, ADR-14497), so a `Hold` that fires on the first of a frame's two fixed steps is
+  listed although its phase reads `Ongoing` by the end of the frame. Read it after each stepped frame.
   Mutating; permission `edit_scene`.
 
 ```json

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A game's own utility catalogue as data (audit gap AI-7): `UtilityCatalogue`, the `.detutility.ron` format and
-//! DO27's catalogue as its preset with the same bits.
+//! A partner game's catalogue as its preset with the same bits.
 
 use regia_detsim::ai::{
     AiCadence, AiCore, AiLevel, AiRng, ArgMax, ArgMaxIdx, DetUtilityError, DifficultyProfile, Inputs,
@@ -45,7 +45,7 @@ fn preset_scores_equal_the_enum_scores_bit_for_bit() {
     for level in [AiLevel::Easy, AiLevel::Medium, AiLevel::Hard] {
         let profile = DifficultyProfile::for_level(level);
         let enum_catalogue = catalogue(&profile.thresholds);
-        let preset = UtilityCatalogue::do27_preset(&profile.thresholds);
+        let preset = UtilityCatalogue::partner_preset(&profile.thresholds);
         assert_eq!(preset.options().len(), 12);
         let mut rng = AiRng::new(0xA17_CA7A_1060 ^ level as u64);
         let (mut by_enum, mut by_idx) = (Vec::new(), Vec::new());
@@ -84,7 +84,7 @@ fn preset_scores_equal_the_enum_scores_bit_for_bit() {
 fn the_index_core_commits_the_enum_cores_decisions() {
     let profile = DifficultyProfile::hard();
     let enum_catalogue = catalogue(&profile.thresholds);
-    let preset = UtilityCatalogue::do27_preset(&profile.thresholds);
+    let preset = UtilityCatalogue::partner_preset(&profile.thresholds);
     let mut by_enum = AiCore::new(0xD027_A1C0, AiCadence::default(), ArgMax);
     let mut by_idx = AiCore::new(0xD027_A1C0, AiCadence::default(), ArgMaxIdx);
     let units: Vec<u32> = (1..=40).collect();
@@ -352,10 +352,10 @@ fn catalogue_ron_round_trips() {
     assert_eq!(again, cat);
     assert_eq!(again.to_ron(), text, "the canonical text is a fixed point");
 
-    // The DO27 preset survives the file form bit for bit, at every level.
+    // The partner preset survives the file form bit for bit, at every level.
     for level in [AiLevel::Easy, AiLevel::Medium, AiLevel::Hard] {
         let t = DifficultyProfile::for_level(level).thresholds;
-        let preset = UtilityCatalogue::do27_preset(&t);
+        let preset = UtilityCatalogue::partner_preset(&t);
         let loaded = UtilityCatalogue::from_ron_str(&preset.to_ron()).expect("preset text loads");
         assert_eq!(loaded, preset, "{level:?}");
         let mut rng = AiRng::new(99);

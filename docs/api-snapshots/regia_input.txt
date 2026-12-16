@@ -38,6 +38,7 @@ ActionState::actuated	pub fn actuated(&self) -> bool
 ActionState::just_pressed	pub fn just_pressed(&self) -> bool
 ActionState::just_pressed_this_frame	pub fn just_pressed_this_frame(&self) -> bool
 ActionState::toggled_on	pub fn toggled_on(&self) -> bool
+ActionState::triggered_this_frame	pub fn triggered_this_frame(&self) -> bool
 Actions	pub struct Actions { .. }
 Actions impl Debug	derive(Debug)
 Actions impl Default	derive(Default)
@@ -54,12 +55,14 @@ Actions::just_pressed_this_frame	pub fn just_pressed_this_frame(&self, _: &str) 
 Actions::just_pressed_this_frame_action	pub fn just_pressed_this_frame_action<A: InputAction>(&self, _: A) -> bool
 Actions::kind	pub fn kind(&self, _: &str) -> Option<ActionKind>
 Actions::phase	pub fn phase(&self, _: &str) -> ActionPhase
+Actions::phase_action	pub fn phase_action<A: InputAction>(&self, _: A) -> crate::actions::ActionPhase
 Actions::player	pub fn player(&self, _: u8) -> &PlayerActions
 Actions::pressed	pub fn pressed(&self, _: &str) -> bool
 Actions::pressed_action	pub fn pressed_action<A: InputAction>(&self, _: A) -> bool
 Actions::release_all_toggles	pub fn release_all_toggles(&mut self)
 Actions::release_toggle	pub fn release_toggle(&mut self, _: u8, _: &str) -> bool
 Actions::triggered	pub fn triggered(&self, _: &str) -> bool
+Actions::triggered_this_frame	pub fn triggered_this_frame(&self, _: &str) -> bool
 Actions::value	pub fn value(&self, _: &str) -> Vec3
 AxisTuning	pub struct AxisTuning { pub dead_zone: Option<f32>, pub invert_x: bool, pub invert_y: bool }
 AxisTuning impl Clone	derive(Clone)
@@ -102,6 +105,10 @@ Binding impl Serialize	derive(Serialize)
 Binding::new	pub fn new(_: impl Into<String>, _: InputSource) -> Self
 Binding::with_modifier	pub fn with_modifier(mut self, _: impl Into<Modifier>) -> Self
 Binding::with_trigger	pub fn with_trigger(mut self, _: Trigger) -> Self
+BindingClash	pub struct BindingClash { pub first: String, pub second: String, pub first_input: InputSource, pub second_input: InputSource }
+BindingClash impl Clone	derive(Clone)
+BindingClash impl Debug	derive(Debug)
+BindingClash impl PartialEq	derive(PartialEq)
 BindingKey	pub struct BindingKey { pub player: u8, pub context: String, pub index: usize }
 BindingKey impl Clone	derive(Clone)
 BindingKey impl Debug	derive(Debug)
@@ -168,6 +175,7 @@ Devices impl Clone	derive(Clone)
 Devices impl Copy	derive(Copy)
 Devices impl Debug	derive(Debug)
 Devices::axis	pub fn axis(&self, _: regia_platform::GamepadAxis) -> f32
+Devices::gyro	pub fn gyro(&self, _: crate::GyroSpace) -> regia_core::math::Vec2
 Devices::max_button_value	pub fn max_button_value(&self, _: regia_platform::GamepadButton) -> f32
 Devices::new	pub fn new<'a>(_: &'a Keyboard, _: &'a Mouse, _: &'a crate::gamepad::Gamepads) -> Devices<'a>
 ExtendedGamepadState	pub struct ExtendedGamepadState { pub left_stick: (f32, f32), pub right_stick: (f32, f32), pub dpad: (f32, f32), pub button_a: f32, pub button_b: f32, pub button_x: f32, pub button_y: f32, pub left_shoulder: f32, pub right_shoulder: f32, pub left_trigger: f32, pub right_trigger: f32, pub left_stick_button: Option<f32>, pub right_stick_button: Option<f32>, pub button_menu: f32, pub button_options: Option<f32>, pub button_home: Option<f32> }
@@ -256,6 +264,16 @@ GuardOutcome impl Debug	derive(Debug)
 GuardOutcome impl Default	derive(Default)
 GuardOutcome impl Eq	derive(Eq)
 GuardOutcome impl PartialEq	derive(PartialEq)
+GyroSpace	pub enum GyroSpace { Local, World }
+GyroSpace impl Clone	derive(Clone)
+GyroSpace impl Copy	derive(Copy)
+GyroSpace impl Debug	derive(Debug)
+GyroSpace impl Default	derive(Default)
+GyroSpace impl Deserialize	derive(Deserialize)
+GyroSpace impl Eq	derive(Eq)
+GyroSpace impl Hash	derive(Hash)
+GyroSpace impl PartialEq	derive(PartialEq)
+GyroSpace impl Serialize	derive(Serialize)
 InputAction	pub trait InputAction: Copy + 'static { const ALL: &'static[Self]; fn name(self) -> &'static str; fn kind(self) -> ActionKind; .. }
 InputAction	pub use regia_macros::InputAction
 InputAction::from_name	fn from_name(_: &str) -> Option<Self> { .. }
@@ -275,7 +293,7 @@ InputAssists::replace_players	pub fn replace_players(&mut self, _: &BTreeMap<u8,
 InputAssists::set	pub fn set(&mut self, _: impl Into<String>, _: ActionAssist)
 InputAssists::set_gamepad	pub fn set_gamepad(&mut self, _: u64, _: impl Into<String>, _: ActionAssist)
 InputAssists::set_player	pub fn set_player(&mut self, _: u8, _: impl Into<String>, _: ActionAssist)
-InputConfig	pub struct InputConfig { pub actions: BTreeMap<String, ActionKind>, pub contexts: BTreeMap<String, InputContext>, pub spacemouse: SpaceMouseConfig, pub look_actions: Vec<String> }
+InputConfig	pub struct InputConfig { pub actions: BTreeMap<String, ActionKind>, pub contexts: BTreeMap<String, InputContext>, pub spacemouse: SpaceMouseConfig, pub look_actions: Vec<String>, pub action_aliases: BTreeMap<String, String> }
 InputConfig impl Clone	derive(Clone)
 InputConfig impl Debug	derive(Debug)
 InputConfig impl Default	derive(Default)
@@ -294,8 +312,10 @@ InputConfig::kind	pub fn kind(&self, _: &str) -> Option<ActionKind>
 InputConfig::look_action	pub fn look_action(mut self, _: impl Into<String>) -> Self
 InputConfig::merge_overrides	pub fn merge_overrides(&mut self, _: &crate::rebind::InputOverrides) -> usize
 InputConfig::new	pub fn new() -> Self
+InputConfig::resolve_action_alias	pub fn resolve_action_alias<'a>(&'a self, _: &'a str) -> &'a str
 InputConfig::to_ron	pub fn to_ron(&self) -> String
 InputConfig::try_to_ron	pub fn try_to_ron(&self) -> Result<String, ron::Error>
+InputConfig::validate_action_aliases	pub fn validate_action_aliases(&self) -> Result<(), String>
 InputConfig::with_menu_context	pub fn with_menu_context(mut self) -> Self
 InputConfig::with_skip_video_default	pub fn with_skip_video_default(mut self) -> Self
 InputContext	pub struct InputContext { pub priority: i32, pub consume_lower: bool, pub bindings: Vec<Binding> }
@@ -348,8 +368,10 @@ InputOverrides impl Deserialize	derive(Deserialize)
 InputOverrides impl PartialEq	derive(PartialEq)
 InputOverrides impl Resource	derive(Resource)
 InputOverrides impl Serialize	derive(Serialize)
+InputOverrides::apply_action_aliases	pub fn apply_action_aliases(&mut self, _: &BTreeMap<String, String>) -> usize
 InputOverrides::clear	pub fn clear(&mut self, _: &str, _: &str) -> bool
 InputOverrides::from_ron	pub fn from_ron(_: &str) -> Result<Self, String>
+InputOverrides::from_ron_with_aliases	pub fn from_ron_with_aliases(_: &str, _: &BTreeMap<String, String>) -> Result<Self, String>
 InputOverrides::load	pub fn load(_: &Vfs, _: &VfsPath) -> Result<Self, String>
 InputOverrides::load_or_recover	pub fn load_or_recover(_: &Vfs, _: &VfsPath) -> Result<Self, String>
 InputOverrides::save	pub fn save(&self, _: &Vfs, _: &VfsPath) -> Result<(), String>
@@ -361,6 +383,7 @@ InputPlugin	pub struct InputPlugin { .. }
 InputPlugin impl Default	impl Default for InputPlugin
 InputPlugin impl Plugin	impl Plugin for InputPlugin
 InputPlugin::new	pub fn new(_: InputConfig) -> Self
+InputPlugin::without_os_keymap	pub fn without_os_keymap(mut self) -> Self
 InputRebinder	pub struct InputRebinder { .. }
 InputRebinder impl Debug	derive(Debug)
 InputRebinder impl Default	derive(Default)
@@ -393,7 +416,7 @@ InputSet impl Eq	derive(Eq)
 InputSet impl Hash	derive(Hash)
 InputSet impl PartialEq	derive(PartialEq)
 InputSet impl SystemSet	derive(SystemSet)
-InputSource	pub enum InputSource { Key(KeyCode), Keys2D { up: KeyCode, down: KeyCode, left: KeyCode, right: KeyCode }, MouseDelta, MouseButton(MouseButton), GamepadButton(regia_platform::GamepadButton), GamepadStick(Stick), GamepadAxis(regia_platform::GamepadAxis) }
+InputSource	pub enum InputSource { Key(KeyCode), Keys2D { up: KeyCode, down: KeyCode, left: KeyCode, right: KeyCode }, MouseDelta, MouseButton(MouseButton), GamepadButton(regia_platform::GamepadButton), GamepadStick(Stick), GamepadAxis(regia_platform::GamepadAxis), GamepadGyro { space: GyroSpace } }
 InputSource impl Clone	derive(Clone)
 InputSource impl Debug	derive(Debug)
 InputSource impl Deserialize	derive(Deserialize)
@@ -404,6 +427,7 @@ InputSource impl Serialize	derive(Serialize)
 InputSource::class	pub fn class(&self) -> DeviceClass
 InputSource::gamepad_axis	pub fn gamepad_axis(_: regia_platform::GamepadAxis) -> Self
 InputSource::gamepad_button	pub fn gamepad_button(_: regia_platform::GamepadButton) -> Self
+InputSource::gamepad_gyro	pub fn gamepad_gyro(_: GyroSpace) -> Self
 InputSource::gamepad_stick	pub fn gamepad_stick(_: Stick) -> Self
 InputSource::key	pub fn key(_: impl Into<KeyCode>) -> Self
 InputSource::keys2d	pub fn keys2d(_: impl Into<KeyCode>, _: impl Into<KeyCode>, _: impl Into<KeyCode>, _: impl Into<KeyCode>) -> Self
@@ -443,9 +467,20 @@ Keyboard impl Clone	derive(Clone)
 Keyboard impl Debug	derive(Debug)
 Keyboard impl Default	derive(Default)
 Keyboard impl Resource	derive(Resource)
+Keyboard::clear_keymap	pub fn clear_keymap(&mut self) -> bool
 Keyboard::just_pressed	pub fn just_pressed(&self, _: &str) -> bool
 Keyboard::just_released	pub fn just_released(&self, _: &str) -> bool
+Keyboard::keymap	pub fn keymap(&self) -> Option<&OsKeymap>
+Keyboard::label_of	pub fn label_of(&self, _: &KeyCode) -> Option<String>
+Keyboard::layout_generation	pub fn layout_generation(&self) -> u64
+Keyboard::layout_name	pub fn layout_name(&self) -> Option<&str>
+Keyboard::layout_source	pub fn layout_source(&self) -> KeymapSource
+Keyboard::logical_key	pub fn logical_key(&self, _: &KeyCode) -> Option<&str>
+Keyboard::physical_keys	pub fn physical_keys(&self, _: &str) -> Vec<KeyCode>
+Keyboard::preset	pub fn preset(&self) -> KeyboardLayout
 Keyboard::pressed	pub fn pressed(&self, _: &str) -> bool
+Keyboard::set_keymap	pub fn set_keymap(&mut self, _: OsKeymap) -> bool
+Keyboard::set_preset	pub fn set_preset(&mut self, _: KeyboardLayout) -> bool
 KeyboardLayout	pub enum KeyboardLayout { Qwerty, Colemak, Azerty, ColemakDh, AzertyBelgian, AzertyAfnor }
 KeyboardLayout impl Clone	derive(Clone)
 KeyboardLayout impl Copy	derive(Copy)
@@ -463,6 +498,22 @@ KeyboardLayout::movement_keys	pub fn movement_keys(self) -> InputSource
 KeyboardLayout::name	pub const fn name(self) -> &'static str
 KeyboardLayout::parse	pub fn parse(_: &str) -> Option<Self>
 KeyboardLayout::physical_key	pub fn physical_key(self, _: &str) -> Option<KeyCode>
+KeyboardLayout::physical_keys	pub fn physical_keys(self, _: &str) -> Vec<KeyCode>
+KeyboardLayoutChanged	pub struct KeyboardLayoutChanged { pub generation: u64, pub name: Option<String>, pub source: KeymapSource }
+KeyboardLayoutChanged impl Clone	derive(Clone)
+KeyboardLayoutChanged impl Debug	derive(Debug)
+KeyboardLayoutChanged impl Eq	derive(Eq)
+KeyboardLayoutChanged impl Message	derive(Message)
+KeyboardLayoutChanged impl PartialEq	derive(PartialEq)
+KeymapSource	pub enum KeymapSource { Preset, Os, Learned }
+KeymapSource impl Clone	derive(Clone)
+KeymapSource impl Copy	derive(Copy)
+KeymapSource impl Debug	derive(Debug)
+KeymapSource impl Default	derive(Default)
+KeymapSource impl Eq	derive(Eq)
+KeymapSource impl Hash	derive(Hash)
+KeymapSource impl PartialEq	derive(PartialEq)
+KeymapSource::name	pub const fn name(self) -> &'static str
 LONG_PRESS_SECS	pub const LONG_PRESS_SECS: f32
 LONG_PRESS_SLOP_PX	pub const LONG_PRESS_SLOP_PX: f32
 LastUsedDevice	pub struct LastUsedDevice(pub Option<InputDevice>);
@@ -485,6 +536,7 @@ LookSettings::apply	pub fn apply(self, _: Vec3) -> Vec3
 LookSettings::sanitized	pub fn sanitized(self) -> Self
 MAX_BAD_OVERRIDE_COPIES	pub const MAX_BAD_OVERRIDE_COPIES: u32
 MAX_DEAD_ZONE	pub const MAX_DEAD_ZONE: f32
+MAX_GYRO_RATE	pub const MAX_GYRO_RATE: f32
 MAX_QUEUED_RUMBLE	pub const MAX_QUEUED_RUMBLE: usize
 MENU_BUTTON_ACTIONS	pub const MENU_BUTTON_ACTIONS: [&str; 8]
 MENU_CANCEL	pub const MENU_CANCEL: &str
@@ -527,7 +579,7 @@ PAN_MIN_DELTA_PX	pub const PAN_MIN_DELTA_PX: f32
 PINCH_MIN_CHANGE	pub const PINCH_MIN_CHANGE: f32
 PIXELS_PER_WHEEL_LINE	pub const PIXELS_PER_WHEEL_LINE: f32
 PROFILES_DIR	pub const PROFILES_DIR: &str
-Pad	pub struct Pad { pub name: String, pub buttons: BTreeMap<GamepadButton, PadButton>, pub axes: BTreeMap<GamepadAxis, f32> }
+Pad	pub struct Pad { pub name: String, pub buttons: BTreeMap<GamepadButton, PadButton>, pub axes: BTreeMap<GamepadAxis, f32>, pub gyro: Option<PadGyro> }
 Pad impl Clone	derive(Clone)
 Pad impl Debug	derive(Debug)
 Pad impl Default	derive(Default)
@@ -547,6 +599,13 @@ PadEvent	pub enum PadEvent { Connected(GamepadConnected), Disconnected(GamepadDi
 PadEvent impl Clone	derive(Clone)
 PadEvent impl Debug	derive(Debug)
 PadEvent impl PartialEq	derive(PartialEq)
+PadGyro	pub struct PadGyro { pub yaw: f32, pub pitch: f32, pub roll: f32, pub up: Option<[f32; 3]> }
+PadGyro impl Clone	derive(Clone)
+PadGyro impl Copy	derive(Copy)
+PadGyro impl Debug	derive(Debug)
+PadGyro impl Default	derive(Default)
+PadGyro impl PartialEq	derive(PartialEq)
+PadGyro::world_yaw	pub fn world_yaw(&self) -> f32
 PadReader	#[cfg(all(feature = "devices", not(target_os = "android")))] pub struct PadReader { .. }
 PadReader impl Debug	#[cfg(all(feature = "devices", not(target_os = "android")))] impl Debug for PadReader
 PadReader impl Default	#[cfg(all(feature = "devices", not(target_os = "android")))] impl Default for PadReader
@@ -914,6 +973,7 @@ WebSignal impl Debug	derive(Debug)
 WebSignal impl Eq	derive(Eq)
 WebSignal impl PartialEq	derive(PartialEq)
 android_keycode	#[cfg(target_os = "android")] #[cfg(any(target_os = "android", test))] pub fn android_keycode(_: &str) -> Option<u32>
+announce_keyboard_layout	pub fn announce_keyboard_layout(_: Res<Keyboard>, _: Local<u64>, _: MessageWriter<KeyboardLayoutChanged>)
 apply_modifiers	pub fn apply_modifiers(_: &[Modifier], _: Vec3, _: &mut ModifierFrame<'_>) -> Vec3
 apply_planned_bind	pub fn apply_planned_bind(_: &mut InputConfig, _: &mut InputOverrides, _: &BindPlan, _: ConflictChoice) -> Result<(), BindPlanError>
 apply_rebinding	pub fn apply_rebinding(_: ResMut<InputRebinder>, _: ResMut<InputOverrides>, _: ResMut<InputConfig>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: Option<Res<Vfs>>)
@@ -928,6 +988,7 @@ chord_helper	pub fn chord_helper(_: &str) -> String
 chord_helper_in	pub fn chord_helper_in(_: &str, _: RebindSlot) -> String
 clear_frame_edges	pub fn clear_frame_edges(_: ResMut<Actions>)
 clear_mouse_delta	pub fn clear_mouse_delta(_: ResMut<Mouse>)
+context_clashes	pub fn context_clashes(_: &InputConfig, _: &str, _: &BindPolicy) -> Result<Vec<BindingClash>, BindPlanError>
 evaluate_actions	pub fn evaluate_actions(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>)
 evaluate_actions_unless_stepped	pub fn evaluate_actions_unless_stepped(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: Option<Res<FixedTime>>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>)
 gamepads_off	pub fn gamepads_off(_: Option<&str>) -> bool
@@ -986,6 +1047,7 @@ prelude::Touches	pub use Touches
 prelude::Trigger	pub use Trigger
 prelude::UiPointerGate	pub use UiPointerGate
 profile_path	pub fn profile_path(_: Option<&str>) -> Result<VfsPath, RebindError>
+refresh_os_keymap	pub fn refresh_os_keymap(_: NonSendMarker, _: ResMut<Keyboard>, _: MessageReader<WindowFocused>, _: Local<bool>)
 reset_action	pub fn reset_action(_: &mut World, _: &str, _: &str) -> Result<bool, RebindError>
 reset_all	pub fn reset_all(_: &mut World) -> Result<usize, RebindError>
 reset_group	pub fn reset_group(_: &mut World, _: &str, _: &[String]) -> Result<usize, BindPlanError>
@@ -1236,7 +1298,7 @@ spacemouse::update_spacemouse	#[cfg(all(feature = "devices", not(target_os = "an
 standard_layout	pub fn standard_layout(_: &RawWebGamepad) -> ExtendedGamepadState
 start_rebind	pub fn start_rebind(_: &mut World, _: &str, _: &str, _: RebindMode) -> Result<(), RebindError>
 start_rebind_slot	pub fn start_rebind_slot(_: &mut World, _: &str, _: &str, _: RebindMode, _: RebindSlot) -> Result<(), RebindError>
-update_gamepads	pub fn update_gamepads(_: ResMut<Gamepads>, _: MessageReader<GamepadConnected>, _: MessageReader<GamepadDisconnected>, _: MessageReader<GamepadButtonChanged>, _: MessageReader<GamepadAxisChanged>, _: MessageReader<RumbleRequest>, _: ResMut<LastUsedDevice>)
+update_gamepads	pub fn update_gamepads(_: ResMut<Gamepads>, _: MessageReader<GamepadConnected>, _: MessageReader<GamepadDisconnected>, _: MessageReader<GamepadButtonChanged>, _: (MessageReader<GamepadAxisChanged>, MessageReader<GamepadMotion>), _: MessageReader<RumbleRequest>, _: ResMut<LastUsedDevice>)
 update_keyboard	pub fn update_keyboard(_: ResMut<Keyboard>, _: MessageReader<KeyboardInput>, _: MessageReader<regia_platform::WindowFocused>, _: ResMut<LastUsedDevice>)
 update_mouse	pub fn update_mouse(_: ResMut<Mouse>, _: MessageReader<MouseButtonInput>, _: MessageReader<MouseMotion>, _: MessageReader<MouseWheel>, _: MessageReader<CursorMoved>, _: MessageReader<regia_platform::WindowFocused>, _: ResMut<LastUsedDevice>)
 update_touches	pub fn update_touches(_: ResMut<Touches>, _: MessageReader<TouchInput>, _: MessageReader<regia_platform::WindowFocused>, _: Res<Time>, _: MessageWriter<GestureEvent>, _: ResMut<LastUsedDevice>, _: ResMut<crate::Mouse>, _: Option<Res<TouchMouseEmulation>>, _: Option<Res<crate::UiPointerGate>>, _: MessageReader<TouchForce>)

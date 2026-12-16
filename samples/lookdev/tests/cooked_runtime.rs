@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT-0
 //! A shipped game renders its cooked pak like the editor's glTF path.
 //!
-//! An own DO27-like project (outpost building glTF with textured walls, tinted double-sided
+//! An own partner-like project (outpost building glTF with textured walls, tinted double-sided
 //! glass, an emissive lamp and a double-sided fin; a terrain; a rock scatter file; a level) goes
 //! through `regia cook`. The paks are mounted by the runtime asset server from a directory with
 //! no source files and no cooked cache, the outpost is rebuilt from them

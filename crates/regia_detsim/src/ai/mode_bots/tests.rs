@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mode_bots.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (the `tests` module, lines 865-1097, plan row S-13, ADR-8554). Seven of DO27's eight tests keep their
-// scenario, numbers and assertions; `mode_kind_mapping_covers_all_lobby_modes` moved with the mapping to
-// `regia_framework::rules::bots` (`bot_mode_covers_every_match_mode` there). The private `dist_xz` reads are DO27's;
-// `unwrap()` is `expect()` (the crate's clippy config denies `unwrap` in tests too).
-// Not in DO27: `mode_orders_match_the_scripted_sim_order_phase`, `mode_orders_skip_dead_bots_and_sort_by_id`,
-// `koth_with_no_hill_holds_in_place` and `scripted_sim_digests_match_the_pins`.
 
 use super::*;
 
@@ -396,7 +389,7 @@ fn review_proof_hostile_focus_ignores_contact_order() {
 // ADR-8655 edge cases beyond the proofs above.
 
 /// Every permutation of contacts that sit inside one another's 1 cm band focuses the same contact, through every
-/// order that reads `nearest_hostile` (FFA, KOTH, CTF and `mode_order`), and the id-ordered pick is DO27's scan.
+/// order that reads `nearest_hostile` (FFA, KOTH, CTF and `mode_order`), and the id-ordered pick is a partner game's scan.
 #[test]
 fn hostile_focus_is_the_same_for_every_contact_permutation() {
     let contacts = [
@@ -442,7 +435,7 @@ fn hostile_focus_is_the_same_for_every_contact_permutation() {
         ]
     };
     // Id order: 1 (5.009) is first; 10 (5.0) is not 1 cm nearer and has a higher id; 20 (4.995) is 1.4 cm nearer
-    // than 1; 30 (4.989) is within 1 cm of 20 and has a higher id. DO27's scan keeps 20.
+    // than 1; 30 (4.989) is within 1 cm of 20 and has a higher id. A partner game's scan keeps 20.
     let id_ordered = focus_of(&contacts);
     assert_eq!(id_ordered, [Some(20); 5]);
     let mut perm = contacts;

@@ -44,6 +44,8 @@ mod config;
 mod drivers;
 mod model;
 mod surface;
+// Local weather volumes the camera blends toward (ADR-14625).
+mod volumes;
 // Gust fronts and blast sources of the wind field (spec 141 § 5.4, ADR-11450).
 mod wind_gusts;
 
@@ -62,6 +64,10 @@ pub use model::{
 };
 pub use surface::{
     SurfaceInputs, gust_factor, gust_turn_rad, step_surface_weather, surface_wind, surface_wind_factor,
+};
+pub use volumes::{
+    WeatherVolume, WeatherVolumeProbe, WeatherVolumeShape, WeatherVolumeShare, blend_weather_rates,
+    blend_weather_states, blend_weather_volumes, inner_blend_weight,
 };
 pub use wind_gusts::{
     GUST_BASE_RATE_PER_S, GUST_MIN_MEAN_M_PER_S, GUST_SPAWN_UPWIND_M, WindFieldWeatherPlugin,
@@ -524,6 +530,9 @@ pub struct Weather {
     /// default. Set by `sky.ron`'s `cloud_look` block and by agent `render.set_clouds`. Without a
     /// genus layer clearing it leaves the last written values in the cloud layer.
     pub look_override: CloudLookOverride,
+    /// The weather volumes at the camera ([`Self::set_volume_shares`]), normalized; empty
+    /// without volumes, and then every reading is the global weather's.
+    volumes: Vec<WeatherVolumeShare>,
 }
 
 /// Where a [`Weather`]'s clock and wind drift stand (see [`Weather::restart_clock`]).
@@ -554,6 +563,7 @@ impl Weather {
             origin: WeatherClock::default(),
             paused: false,
             look_override: CloudLookOverride::default(),
+            volumes: Vec::new(),
         }
     }
 
@@ -596,10 +606,21 @@ impl Weather {
         }
     }
 
-    /// The weather now: the transition's eased blend (exact, not stepped; the target itself once
-    /// settled).
+    /// The weather now at the camera: [`Self::global_current`] with the weather volumes the
+    /// camera stands in blended over it ([`blend_weather_states`]); the global weather itself
+    /// without volumes.
     #[must_use]
     pub fn current(&self) -> WeatherState {
+        if self.volumes.is_empty() {
+            return self.global_current();
+        }
+        volumes::blend_normalized_states(self.global_current(), &self.volumes)
+    }
+
+    /// The weather now outside every weather volume: the transition's eased blend (exact, not
+    /// stepped; the target itself once settled).
+    #[must_use]
+    pub fn global_current(&self) -> WeatherState {
         let t = self.progress();
         if t >= 1.0 {
             return self.to;
@@ -607,18 +628,46 @@ impl Weather {
         WeatherState::lerp(self.from, self.to, t * t * (3.0 - 2.0 * t))
     }
 
-    /// The weather the transition ends in (the current one when settled).
+    /// The weather volumes the camera stands in, normalized (weights in `0..=1`, sorted by
+    /// priority); empty without volumes.
+    #[must_use]
+    pub fn volume_shares(&self) -> &[WeatherVolumeShare] {
+        &self.volumes
+    }
+
+    /// Sets the weather volumes the camera stands in ([`blend_weather_volumes`] calls this every
+    /// update). Shares whose weight is not finite or not above 0 are dropped, weights above 1
+    /// count as 1, and the rest are stably sorted by priority. An empty list returns every
+    /// reading to the global weather. The transition, the clock and the drift are unchanged.
+    /// The list's storage is reused, so a steady number of shares does not allocate.
+    pub fn set_volume_shares(&mut self, shares: impl IntoIterator<Item = WeatherVolumeShare>) {
+        volumes::normalize_shares_into(&mut self.volumes, shares);
+    }
+
+    /// The weather the transition ends in (the current one when settled), outside every weather
+    /// volume.
     #[must_use]
     pub fn target(&self) -> WeatherState {
         self.to
     }
 
-    /// What falls now. While a transition runs, the rates of the two end states blended by the
-    /// eased progress, field by field, with the slope and the visibility recomputed from the
-    /// blend: a change of kind moves every rate continuously and settles exactly on the target's.
-    /// Every consumer reads this, not `current().rates()`.
+    /// What falls now at the camera: [`Self::global_rates`] with the rates of the weather volumes
+    /// the camera stands in blended over them ([`blend_weather_rates`]). Every consumer reads
+    /// this, not `current().rates()`.
     #[must_use]
     pub fn rates(&self, config: &WeatherConfig) -> PrecipitationRates {
+        if self.volumes.is_empty() {
+            return self.global_rates(config);
+        }
+        volumes::blend_normalized_rates(self.global_rates(config), &self.volumes, config)
+    }
+
+    /// What falls now outside every weather volume. While a transition runs, the rates of the
+    /// two end states blended by the eased progress, field by field, with the slope and the
+    /// visibility recomputed from the blend: a change of kind moves every rate continuously and
+    /// settles exactly on the target's.
+    #[must_use]
+    pub fn global_rates(&self, config: &WeatherConfig) -> PrecipitationRates {
         let t = self.progress();
         let to = self.to.rates(config);
         if t >= 1.0 {
@@ -660,11 +709,12 @@ impl Weather {
         self.drift_m
     }
 
-    /// Starts an eased transition from the weather now to `target` over `seconds` of game time.
-    /// `seconds` of 0 or less (or not finite) switches at once ([`Self::set_now`]).
+    /// Starts an eased transition of the global weather from where it is now
+    /// ([`Self::global_current`]) to `target` over `seconds` of game time. `seconds` of 0 or less
+    /// (or not finite) switches at once ([`Self::set_now`]). Weather volumes keep their states.
     pub fn transition_to(&mut self, target: WeatherState, seconds: f32) {
         let target = target.sanitized();
-        self.from = self.current();
+        self.from = self.global_current();
         self.to = target;
         self.elapsed_s = 0.0;
         self.duration_s = if seconds.is_finite() {
@@ -684,12 +734,13 @@ impl Weather {
     }
 
     /// Advances the transition, the clock and the wind drift by `dt` seconds (nothing while
-    /// [`Self::paused`], or for a negative or non-finite `dt`).
+    /// [`Self::paused`], or for a negative or non-finite `dt`). The drift follows the global
+    /// wind, so where the camera stands never moves the cloud field.
     pub fn step(&mut self, dt: f32) {
         if self.paused || !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        let before = self.current().wind_m_per_s;
+        let before = self.global_current().wind_m_per_s;
         let duration = self.duration_s.max(0.0);
         self.elapsed_s = (self.elapsed_s + dt).min(duration);
         // Steps that add up to the duration land on it (120 steps of 1/60 s sum to 2 s less a
@@ -697,7 +748,7 @@ impl Weather {
         if duration - self.elapsed_s <= duration * 8.0 * f32::EPSILON {
             self.elapsed_s = duration;
         }
-        let after = self.current().wind_m_per_s;
+        let after = self.global_current().wind_m_per_s;
         let dt = f64::from(dt);
         // Trapezoid over the step: a steady wind drifts exactly `wind × dt`.
         for (axis, drift) in self.drift_m.iter_mut().enumerate() {
@@ -710,9 +761,21 @@ impl Weather {
     /// ([`WeatherState::quantized`]) while a transition runs. A stepped value never lies past the
     /// transition's start or target (ADR-5667): near an end that is not on the step grid, it is
     /// that end, so the first value the renderer sees in the target's step is the target itself.
+    /// In weather volumes the camera-local [`Self::current`] is stepped the same way while a
+    /// transition runs or a volume is only partly in (the camera in a blend band), and is exact
+    /// once every volume is fully in and the global weather settled.
     #[must_use]
     pub fn cloud_values(&self) -> WeatherState {
-        let now = self.current();
+        if !self.volumes.is_empty() {
+            let now = self.current();
+            let partial = self.volumes.iter().any(|share| share.weight < 1.0);
+            return if partial || self.transitioning() {
+                now.quantized()
+            } else {
+                now
+            };
+        }
+        let now = self.global_current();
         if self.transitioning() {
             let stepped = now.quantized();
             WeatherState {
@@ -728,9 +791,13 @@ impl Weather {
 
     /// The genus layer the cloud layer takes now (ADR-1408): between two genera their layers
     /// blended by the eased progress, else the one genus's layer, else `None` (keep the
-    /// renderer's heights, tiles and look).
+    /// renderer's heights, tiles and look). In weather volumes, the layer of the camera-local
+    /// genus ([`Self::current`]).
     #[must_use]
     pub fn genus_layer(&self) -> Option<CloudGenusLayer> {
+        if !self.volumes.is_empty() {
+            return self.current().genus.map(CloudGenus::layer);
+        }
         let to = self.to.genus.map(CloudGenus::layer);
         if !self.transitioning() {
             return to;
@@ -828,16 +895,19 @@ pub fn drive_cloud_weather(
     }
 }
 
-/// Installs [`drive_cloud_weather`] and the three weather effect drivers, and reads the project's
-/// [`WeatherConfig`] at `Startup` (added by [`crate::VfxPlugin`]).
+/// Installs [`blend_weather_volumes`], [`drive_cloud_weather`] and the three weather effect drivers,
+/// inserts a default [`WeatherVolumeProbe`] (the camera's eye; one already inserted is kept), and
+/// reads the project's [`WeatherConfig`] at `Startup` (added by [`crate::VfxPlugin`]).
 pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<WeatherVolumeProbe>();
         app.add_systems(Startup, load_weather_config).add_systems(
             Update,
             (
                 start_level_weather,
+                blend_weather_volumes,
                 drive_cloud_weather,
                 drive_scene_wind,
                 drive_surface_weather,

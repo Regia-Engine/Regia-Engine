@@ -171,6 +171,33 @@ fn default_speed_cap_clamps_500_mps_to_400_and_raised_cap_preserves_500() {
     );
 }
 
+#[test]
+fn full_speed_ccd_leaves_the_world_cap_on_other_bodies() {
+    for mode in [Mode::Strict, Mode::Fast] {
+        let mut world = World::new(WorldDef {
+            gravity: Vec3::ZERO,
+            mode,
+            ..WorldDef::default()
+        });
+        let mut def = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::ZERO,
+            ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.1)),
+        );
+        def.linear_velocity = Vec3::new(500.0, 0.0, 0.0);
+        let ordinary = world.create_body(&def).unwrap();
+        def.position.y = 10.0;
+        def.is_bullet = true;
+        let bullet = world.create_body(&def).unwrap();
+
+        world.step_without_bullet_speed_cap(DT);
+        assert!((world.linear_velocity(ordinary).x - 400.0).abs() < 1e-3);
+        assert_eq!(world.linear_velocity(bullet).x, 500.0);
+        world.step(DT);
+        assert!((world.linear_velocity(bullet).x - 400.0).abs() < 1e-3);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Acceptance 1 (addendum items 2 and 4): 500 m/s through 0.1 m static walls
 // ---------------------------------------------------------------------------
@@ -1025,10 +1052,8 @@ fn bullet_golden_scene(mode: Mode) -> World {
     world
 }
 
-/// Strict/Fast golden hash of the 300-step bullet scene. Inertia uses `(R * I) * Rᵀ` (ADR-14732,
-/// re-pinned in ADR-14795). The cuboid backstop is a finite convex static, so ADR-15060's extra soft
-/// visits move this hash off the one-visit shortfall.
-const GOLDEN_BULLET_300: u64 = 0x094d_d3f3_e28b_1c7e;
+/// The 300-step bullet scene includes CCD and subsequent support from the cuboid backstop.
+const GOLDEN_BULLET_300: u64 = 0xe655_f5d0_290e_82d5;
 
 #[test]
 fn strict_golden_hash_of_bullet_scene() {

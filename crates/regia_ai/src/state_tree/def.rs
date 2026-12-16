@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The authored state-tree definition (`.statetree.ron`, format version 2): states, enter
+//! The authored state-tree definition (`.statetree.ron`, format version 3): states, enter
 //! conditions, blackboard writes on entry, tasks, prioritized (and optionally held) transitions,
-//! child selection, ambient tasks and inclusion of other trees, plus its RON form. Version 1
-//! files still load (v2 is a superset).
+//! child selection, ambient tasks, context bindings and inclusion of other trees, plus its RON
+//! form. Version 1 and 2 files still load through the additive field defaults.
 //!
 //! The definition refers to states by name (children, transition targets, the root), so hand
 //! authored files stay readable; [`crate::state_tree::StateTree::compile`] resolves the names to
@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::blackboard::{BbValue, Blackboard};
 
-/// Current `.statetree.ron` format version (spec 38, ADR-1639: v2 adds `enter_set`, `hold`, `fallback`,
-/// `ambient`, `includes` and the `Parent` / `Stay` / `NextEnterable` targets).
-pub const STATE_TREE_FORMAT_VERSION: u32 = 2;
+/// Current `.statetree.ron` format version (v2: `enter_set`, `hold`, `fallback`, `ambient`,
+/// `includes` and `Parent` / `Stay` / `NextEnterable` targets; v3: `enter_bind` context value
+/// bindings on [`StateDef`], ADR-14432).
+pub const STATE_TREE_FORMAT_VERSION: u32 = 3;
 
 /// The oldest `.statetree.ron` version this build still reads (through the in-memory migration).
 pub const STATE_TREE_MIN_FORMAT_VERSION: u32 = 1;
@@ -48,6 +49,20 @@ impl Literal {
             Self::String(v) => BbValue::String(v.clone()),
         }
     }
+}
+
+/// A context value source a state parameter can bind to on entry (`.statetree.ron` v3, LOG-14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextBinding {
+    /// Copy the current value of another blackboard key.
+    Blackboard(String),
+    /// Read a reflected field on the owner entity (component type name and field path).
+    OwnerField {
+        /// Component type name or path on the owner entity.
+        component: String,
+        /// Field path inside that component (for example `"translation.y"`).
+        field: String,
+    },
 }
 
 /// What a state does when a transition into it finds nothing to enter below it.
@@ -289,6 +304,10 @@ pub struct StateDef {
     /// `enter` passes, before its tasks tick).
     #[serde(default)]
     pub enter_set: BTreeMap<String, Literal>,
+    /// Context value bindings resolved and written to the blackboard when the state becomes active
+    /// (v3, LOG-14; left out of the file when empty).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enter_bind: BTreeMap<String, ContextBinding>,
     /// What to do when a transition into this state finds nothing to enter below it.
     #[serde(default)]
     pub fallback: Fallback,
@@ -307,6 +326,7 @@ impl StateDef {
             weight: 1.0,
             utility: None,
             enter_set: BTreeMap::new(),
+            enter_bind: BTreeMap::new(),
             fallback: Fallback::Stay,
         }
     }
@@ -511,7 +531,8 @@ impl StateTreeDef {
 
     /// Parses RON text. The `format_version` is read first: a version this build does not read is
     /// [`StateTreeError::UnsupportedVersion`] even if the rest of the file has a newer shape. A
-    /// version 1 file is migrated in memory (v2 is a superset, so only the version changes).
+    /// supported older file is migrated in memory: only the version changes, and newer fields
+    /// keep their defaults when absent.
     pub fn from_ron(text: &str) -> Result<Self, StateTreeError> {
         let header: VersionHeader = ron::from_str(text).map_err(|e| StateTreeError::Parse(e.to_string()))?;
         if !(STATE_TREE_MIN_FORMAT_VERSION..=STATE_TREE_FORMAT_VERSION).contains(&header.format_version) {
@@ -525,6 +546,48 @@ impl StateTreeDef {
         Ok(def)
     }
 
+    /// The `format_version` number written in `text`, before a load stamps the in-memory copy
+    /// to [`STATE_TREE_FORMAT_VERSION`].
+    ///
+    /// # Errors
+    ///
+    /// `text` is not RON, or it has no `format_version` field.
+    pub fn declared_format_version(text: &str) -> Result<u32, String> {
+        let header: VersionHeader = ron::from_str(text).map_err(|e| e.to_string())?;
+        Ok(header.format_version)
+    }
+
+    /// The oldest format that represents every non-default field in this definition.
+    ///
+    /// Entry bindings require v3. Entry literals, ambient tasks, includes, fallback, held
+    /// transitions and the `Parent`, `Stay` and `NextEnterable` targets require v2. Other
+    /// definitions can be written as v1. This inspects the authored fields without allocating;
+    /// it does not validate the tree or change its in-memory `format_version`.
+    #[must_use]
+    pub fn minimum_format_version(&self) -> u32 {
+        if self.states.iter().any(|state| !state.enter_bind.is_empty()) {
+            return 3;
+        }
+        if !self.ambient.is_empty()
+            || !self.includes.is_empty()
+            || self.states.iter().any(|state| {
+                !state.enter_set.is_empty()
+                    || state.fallback != Fallback::Stay
+                    || state.transitions.iter().any(|transition| {
+                        transition.hold != 0.0
+                            || matches!(
+                                transition.target,
+                                Target::Parent | Target::Stay | Target::NextEnterable
+                            )
+                    })
+            })
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Writes the definition as pretty RON.
     pub fn to_ron(&self) -> Result<String, StateTreeError> {
         ron::ser::to_string_pretty(self, regia_core::ron_pretty())
@@ -532,15 +595,16 @@ impl StateTreeDef {
     }
 }
 
-/// Rewrites the root `format_version: 1` of a `.statetree.ron` to 2 and keeps every other byte
-/// (comments included): v2 only adds optional fields, so a v1 file means the same thing at v2
-/// (`regia upgrade-project`, spec 38 § 4). A file already at v2 is returned unchanged; any other
-/// version is [`StateTreeError::UnsupportedVersion`].
-pub fn migrate_ron_v1_to_v2(text: &str) -> Result<String, StateTreeError> {
+/// Rewrites the root `format_version` of an older `.statetree.ron` (v1 or v2) to
+/// [`STATE_TREE_FORMAT_VERSION`] and keeps every other byte (comments included): v2 and v3 only
+/// add optional fields, so older files mean the same thing at v3 (`regia upgrade-project`). A
+/// file already at the current version is returned unchanged; any other version is
+/// [`StateTreeError::UnsupportedVersion`].
+pub fn migrate_ron_to_latest(text: &str) -> Result<String, StateTreeError> {
     let header: VersionHeader = ron::from_str(text).map_err(|e| StateTreeError::Parse(e.to_string()))?;
     match header.format_version {
         STATE_TREE_FORMAT_VERSION => return Ok(text.to_string()),
-        1 => {}
+        1 | 2 => {}
         found => {
             return Err(StateTreeError::UnsupportedVersion {
                 found,
@@ -555,6 +619,11 @@ pub fn migrate_ron_v1_to_v2(text: &str) -> Result<String, StateTreeError> {
     out.push_str(&STATE_TREE_FORMAT_VERSION.to_string());
     out.push_str(&text[end..]);
     Ok(out)
+}
+
+/// Alias of [`migrate_ron_to_latest`] retained for callers written against the v2 upgrade path.
+pub fn migrate_ron_v1_to_v2(text: &str) -> Result<String, StateTreeError> {
+    migrate_ron_to_latest(text)
 }
 
 /// The byte range of the number after the root struct's `format_version:` key, skipping strings
@@ -690,15 +759,17 @@ impl StateTreeDef {
     }
 }
 
-/// The `.statetree.ron` migration chain: the steps leave version 1 (to 2).
+/// The `.statetree.ron` migration chain: v1 and v2 migrate to v3.
 pub fn state_tree_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 /// The serde shape fingerprint of `.statetree.ron` (hashed by `cargo xtask check-formats`): the field
 /// list of every struct reachable from [`StateTreeDef`], then the spellings of its enums.
 pub fn state_tree_schema_fingerprint() -> String {
-    use regia_core::schema::{join_field_lists, serde_field_names, serde_variant_names};
+    use regia_core::schema::{
+        join_field_lists, serde_field_names, serde_variant_names, serde_variant_shapes,
+    };
     join_field_lists(&[
         serde_field_names::<StateTreeDef>(),
         serde_field_names::<StateDef>(),
@@ -712,5 +783,7 @@ pub fn state_tree_schema_fingerprint() -> String {
         serde_variant_names::<Target>(),
         serde_variant_names::<Literal>(),
         serde_variant_names::<Fallback>(),
+        serde_variant_names::<ContextBinding>(),
+        serde_variant_shapes::<ContextBinding>(),
     ])
 }

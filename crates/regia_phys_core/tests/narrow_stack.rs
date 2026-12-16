@@ -219,7 +219,6 @@ fn stack_of_twenty_stays_slow_from_step_600() {
 }
 
 #[test]
-#[ignore = "owed by the solver core: with sleeping off the column sways (top drift about 1.5 cm, period about 18 s) and the deepest overlap oscillates about 0.03 mm around its step-600 value"]
 fn stack_of_twenty_rests_for_36000_steps() {
     let run = rest_run();
     assert!(run.first_fast_step.is_none(), "peak speed {} m/s", run.peak_speed);
@@ -257,10 +256,8 @@ fn stack_of_twenty_sleeps_by_step_300_and_stays_asleep() {
     println!("stack: asleep at step {}", asleep_at.unwrap_or(0));
 }
 
-/// The Strict state hash of the stack after 600 steps with sleeping off (ADR-14304: includes
-/// WorldDef physics settings and sorted pair keys), under the `(R * I) * Rᵀ` inertia rotation order
-/// (ADR-14732, re-pinned in ADR-14795).
-const GOLDEN_600: u64 = 0x26a3_e07e_cc7d_0603;
+/// State of the supported stack after 600 Strict steps with sleeping disabled.
+const GOLDEN_600: u64 = 0x27ba_0bac_6e3b_216f;
 
 #[test]
 fn strict_golden_hash_of_stack_at_step_600() {

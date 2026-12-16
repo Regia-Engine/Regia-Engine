@@ -8,8 +8,10 @@
 //! (50 km) behind the target with the field of view that shows the ortho zoom's half-height.
 //! Parallax is depth ÷ standoff: 0.2 % of the half-height for geometry within ±100 m of the
 //! target plane (under a pixel on a 500 px pane), 4 % at the edge of the ±[`ORTHO_DEPTH`]
-//! slab. The overlays and picking use the same matrix, so grid, gizmo and clicks land exactly
-//! on the picture. At that standoff the sun cascades (≤ 4 km, ADR-061) do not reach the
+//! slab. An editor pane widens that slab to the level's or the selection's depth
+//! ([`ViewCamera::fit_ortho_depth`], `ortho_panes::pane_view`), standing the eye farther back
+//! so the parallax at the range's edge stays 4 %. The overlays and picking use the same matrix,
+//! so grid, gizmo and clicks land exactly on the picture. At that standoff the sun cascades (≤ 4 km, ADR-061) do not reach the
 //! geometry, so orthographic panes are unshadowed; they also skip fog and atmosphere.
 
 use regia_core::math::{Mat4, Vec2, Vec3, Vec4};
@@ -73,6 +75,20 @@ impl ViewKind {
         Self::EVERY.into_iter().find(|kind| kind.name() == name)
     }
 
+    /// The view's name as the pane title chip shows it, in the editor's language.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Perspective => tr!("ed-views-kind-perspective", "perspective"),
+            Self::Top => tr!("ed-views-kind-top", "top"),
+            Self::Front => tr!("ed-views-kind-front", "front"),
+            Self::Side => tr!("ed-views-kind-side", "side"),
+            Self::Bottom => tr!("ed-views-kind-bottom", "bottom"),
+            Self::Back => tr!("ed-views-kind-back", "back"),
+            Self::OppositeSide => tr!("ed-views-kind-opposite-side", "opposite side"),
+        }
+    }
+
     /// The world directions of screen right and screen up in an orthographic view (`None` for
     /// perspective): orthographic pans and the SpaceMouse move along them.
     #[must_use]
@@ -113,8 +129,19 @@ impl ViewKind {
 
 /// Distance from the eye to the target in orthographic (telephoto) views, metres.
 pub const ORTHO_STANDOFF: f32 = 50_000.0;
-/// Half-depth of the slab around the target an orthographic view shows, metres.
+/// Half-depth of the slab around the target an orthographic view shows at least, metres. A pane
+/// fitted to the level or the selection ([`ViewCamera::fit_ortho_depth`]) widens it to hold them.
 pub const ORTHO_DEPTH: f32 = 2000.0;
+/// The standoff a fitted orthographic view keeps per metre of depth it shows: the
+/// [`ORTHO_STANDOFF`] ÷ [`ORTHO_DEPTH`] ratio, so the parallax at the edge of a wider range stays
+/// what it is at the edge of the default slab (4 % of the half-height).
+pub const ORTHO_STANDOFF_PER_DEPTH: f32 = ORTHO_STANDOFF / ORTHO_DEPTH;
+/// The farthest a fitted orthographic eye stands off its target, metres. Past it the eye's f32
+/// position would lose centimetres; a deeper range keeps this standoff and its parallax grows.
+pub const ORTHO_MAX_STANDOFF: f32 = 200_000.0;
+/// The share of a fitted depth range added in front of and behind it, so geometry on the bounds
+/// does not sit exactly on a clip plane.
+pub const ORTHO_DEPTH_MARGIN: f32 = 0.02;
 /// Far plane of perspective views, metres (levels are kilometres across).
 pub const PERSPECTIVE_FAR: f32 = 4000.0;
 
@@ -177,6 +204,74 @@ impl ViewCamera {
                     ortho: true,
                 }
             }
+        }
+    }
+
+    /// The depth range `(front, back)` of the world box `min`..`max` along [`Self::forward`],
+    /// measured from the target plane (negative toward the eye). `None` for a box with a
+    /// non-finite corner or a view with no direction.
+    #[must_use]
+    pub fn depth_range(&self, min: Vec3, max: Vec3) -> Option<(f32, f32)> {
+        let forward = self.forward();
+        if forward == Vec3::ZERO || !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        let mut front = f32::MAX;
+        let mut back = f32::MIN;
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { min.x } else { max.x },
+                if i & 2 == 0 { min.y } else { max.y },
+                if i & 4 == 0 { min.z } else { max.z },
+            );
+            let depth = (corner - self.target).dot(forward);
+            front = front.min(depth);
+            back = back.max(depth);
+        }
+        Some((front, back))
+    }
+
+    /// An orthographic view whose clip range holds the world box `min`..`max` as well as the
+    /// default ±[`ORTHO_DEPTH`] slab; a perspective view, or a box inside the slab, comes back
+    /// unchanged.
+    ///
+    /// The target plane keeps its scale: the eye moves back along the view axis to
+    /// [`ORTHO_STANDOFF_PER_DEPTH`] times the deeper side of the range (capped at
+    /// [`ORTHO_MAX_STANDOFF`]) and the field of view narrows by the same ratio, so a target-plane
+    /// point keeps its pixel, [`Self::units_per_pixel`] is unchanged and the parallax of the range
+    /// edge stays that of the default slab's edge. Rendering, overlays and picking all read the
+    /// returned planes, so geometry anywhere in the box draws and picks.
+    #[must_use]
+    pub fn fit_ortho_depth(self, min: Vec3, max: Vec3) -> Self {
+        if !self.ortho {
+            return self;
+        }
+        let Some((front, back)) = self.depth_range(min, max) else {
+            return self;
+        };
+        let margin = (back - front) * ORTHO_DEPTH_MARGIN;
+        let front = (front - margin).min(-ORTHO_DEPTH);
+        let back = (back + margin).max(ORTHO_DEPTH);
+        if front >= -ORTHO_DEPTH && back <= ORTHO_DEPTH {
+            return self;
+        }
+        let standoff = (self.target - self.eye).length();
+        if !(standoff.is_finite() && standoff > 0.0) {
+            return self;
+        }
+        let reach = (-front).max(back);
+        let fitted = (reach * ORTHO_STANDOFF_PER_DEPTH).clamp(standoff, ORTHO_MAX_STANDOFF.max(standoff));
+        // Geometry closer to the eye than this is past even the capped standoff: clipped.
+        let front = front.max(-fitted * 0.99);
+        let half_height = standoff * (self.fov_y * 0.5).tan();
+        let forward = self.forward();
+        Self {
+            eye: self.target - forward * fitted,
+            target: self.target,
+            fov_y: 2.0 * (half_height / fitted).atan(),
+            near: fitted + front,
+            far: fitted + back,
+            ortho: true,
         }
     }
 
@@ -285,6 +380,30 @@ impl ViewportQuality {
         }
     }
 
+    /// The preset's name as the pane title chip shows it, in the editor's language.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Editor => tr!("ed-views-quality-editor", "editor"),
+            Self::Game => tr!("ed-views-quality-game", "game"),
+            Self::Profile(RenderProfilePreset::MobileLow) => tr!("ed-views-quality-mobile-low", "mobile low"),
+            Self::Profile(RenderProfilePreset::MobileHigh) => {
+                tr!("ed-views-quality-mobile-high", "mobile high")
+            }
+            Self::Profile(RenderProfilePreset::DesktopLow) => {
+                tr!("ed-views-quality-desktop-low", "desktop low")
+            }
+            Self::Profile(RenderProfilePreset::DesktopHigh) => {
+                tr!("ed-views-quality-desktop-high", "desktop high")
+            }
+            Self::Profile(RenderProfilePreset::DesktopUltra) => {
+                tr!("ed-views-quality-desktop-ultra", "desktop ultra")
+            }
+            Self::Profile(RenderProfilePreset::Deck) => tr!("ed-views-quality-deck", "Deck"),
+            Self::Profile(RenderProfilePreset::Cinematic) => tr!("ed-views-quality-cinematic", "cinematic"),
+        }
+    }
+
     /// Parses [`Self::name`].
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -333,6 +452,10 @@ pub struct ShowFlags {
     pub proxies: bool,
     /// Frame statistics overlay (fps, GPU per pass, draws, hitches).
     pub stats: bool,
+    /// The pane information overlay (VPD-08, ADR-14912): the editor camera's position and
+    /// rotation, the render resolution and the pane's view mode, as selectable text
+    /// ([`crate::pane_info`]); off by default. Game view leaves it as set.
+    pub info: bool,
     /// A neutral preview sun when the level has no directional light (editor quality only).
     pub preview_light: bool,
     /// Audio gizmos: emitter markers, and for the selection their range spheres, cones and
@@ -379,6 +502,132 @@ pub struct ShowFlags {
     pub ai_move_to: bool,
     /// In-world blackboard watch keys (ADR-8463). Game view leaves this as set.
     pub ai_blackboard: bool,
+    /// The selected meshes' vertex normals as short lines ([`crate::mesh_data_overlay`]); off by
+    /// default, hidden in game view.
+    pub mesh_normals: bool,
+    /// The selected meshes' vertex tangents as short lines; off by default, hidden in game view.
+    pub mesh_tangents: bool,
+    /// A small cross on each of the selected meshes' vertices; off by default, hidden in game view.
+    pub mesh_vertices: bool,
+    /// The selected entities' pivot axes (local X, Y and Z from the entity origin); off by default,
+    /// hidden in game view.
+    pub mesh_pivots: bool,
+}
+
+impl ShowFlags {
+    /// Every boolean show flag's stable protocol and persistence name, in display order.
+    pub const NAMES: [&'static str; 29] = [
+        "grid",
+        "origin",
+        "icons",
+        "bounds",
+        "outline",
+        "proxies",
+        "stats",
+        "info",
+        "preview_light",
+        "audio",
+        "colliders",
+        "colliders_selected",
+        "light_radii",
+        "navigation",
+        "paths",
+        "post_volumes",
+        "fog",
+        "lockstep",
+        "ai_bt",
+        "ai_state_tree",
+        "ai_goap",
+        "ai_squad",
+        "ai_formation",
+        "ai_move_to",
+        "ai_blackboard",
+        "mesh_normals",
+        "mesh_tangents",
+        "mesh_vertices",
+        "mesh_pivots",
+    ];
+
+    /// The boolean switch named `name` ([`Self::NAMES`]).
+    pub fn flag_mut(&mut self, name: &str) -> Option<&mut bool> {
+        Some(match name {
+            "grid" => &mut self.grid,
+            "origin" => &mut self.origin,
+            "icons" => &mut self.icons,
+            "bounds" => &mut self.bounds,
+            "outline" => &mut self.outline,
+            "proxies" => &mut self.proxies,
+            "stats" => &mut self.stats,
+            "info" => &mut self.info,
+            "preview_light" => &mut self.preview_light,
+            "audio" => &mut self.audio,
+            "colliders" => &mut self.colliders,
+            "colliders_selected" => &mut self.colliders_selected,
+            "light_radii" => &mut self.light_radii,
+            "navigation" => &mut self.navigation,
+            "paths" => &mut self.paths,
+            "post_volumes" => &mut self.post_volumes,
+            "fog" => &mut self.fog,
+            "lockstep" => &mut self.lockstep,
+            "ai_bt" => &mut self.ai_bt,
+            "ai_state_tree" => &mut self.ai_state_tree,
+            "ai_goap" => &mut self.ai_goap,
+            "ai_squad" => &mut self.ai_squad,
+            "ai_formation" => &mut self.ai_formation,
+            "ai_move_to" => &mut self.ai_move_to,
+            "ai_blackboard" => &mut self.ai_blackboard,
+            "mesh_normals" => &mut self.mesh_normals,
+            "mesh_tangents" => &mut self.mesh_tangents,
+            "mesh_vertices" => &mut self.mesh_vertices,
+            "mesh_pivots" => &mut self.mesh_pivots,
+            _ => return None,
+        })
+    }
+
+    /// The value of the boolean switch named `name` (`None` for an unknown name).
+    #[must_use]
+    pub fn flag(&self, name: &str) -> Option<bool> {
+        let mut copy = *self;
+        copy.flag_mut(name).map(|on| *on)
+    }
+
+    /// Returns a copy with [`Self::icon_filter`] reset to default so raw show flags can be
+    /// compared without per-kind icon filter differences.
+    #[must_use]
+    pub fn without_icon_filter(self) -> Self {
+        Self {
+            icon_filter: IconFilters::default(),
+            ..self
+        }
+    }
+
+    /// The show flags that differ from [`Self::default`], keyed by [`Self::NAMES`].
+    #[must_use]
+    pub fn diff_from_default(&self) -> std::collections::BTreeMap<String, bool> {
+        let defaults = Self::default();
+        let mut out = std::collections::BTreeMap::new();
+        for name in Self::NAMES {
+            if let (Some(value), Some(default_value)) = (self.flag(name), defaults.flag(name))
+                && value != default_value
+            {
+                out.insert(name.to_owned(), value);
+            }
+        }
+        out
+    }
+
+    /// Builds flags from [`Self::default`] with each known `(name, value)` override applied.
+    /// Unknown flag names are ignored so older editors tolerate future additions.
+    #[must_use]
+    pub fn from_overrides(overrides: &std::collections::BTreeMap<String, bool>) -> Self {
+        let mut flags = Self::default();
+        for (name, &value) in overrides {
+            if let Some(slot) = flags.flag_mut(name) {
+                *slot = value;
+            }
+        }
+        flags
+    }
 }
 
 impl Default for ShowFlags {
@@ -391,6 +640,7 @@ impl Default for ShowFlags {
             outline: true,
             proxies: true,
             stats: false,
+            info: false,
             preview_light: true,
             audio: true,
             colliders: false,
@@ -409,6 +659,10 @@ impl Default for ShowFlags {
             ai_formation: false,
             ai_move_to: false,
             ai_blackboard: false,
+            mesh_normals: false,
+            mesh_tangents: false,
+            mesh_vertices: false,
+            mesh_pivots: false,
         }
     }
 }
@@ -610,9 +864,43 @@ impl ViewMode {
     }
 }
 
+/// How one helper kind draws in a pane (Show ▸ Icons by kind, VPD-05, ADR-14912).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IconState {
+    /// The kind's helpers do not draw.
+    Hidden,
+    /// The kind's helpers draw where no nearer scene surface covers them (tested against the
+    /// pane's entity-id buffer distances), under the x-ray helpers.
+    Shown,
+    /// The kind's helpers draw through geometry, on top of the shown helpers.
+    XRay,
+}
+
+impl IconState {
+    /// Every state in menu order.
+    pub const ALL: [Self; 3] = [Self::Shown, Self::XRay, Self::Hidden];
+
+    /// Stable protocol name (`shown`, `xray`, `hidden`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Shown => "shown",
+            Self::XRay => "xray",
+        }
+    }
+
+    /// The state named `name` ([`Self::name`]).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.name() == name)
+    }
+}
+
 /// Per-kind icon filters and the icons' size and opacity (Show ▸ Icons, ADR-7770). A kind that
 /// is off hides its icons and its always-on helpers in the pane; the selection's own helpers
-/// (bounds, ranges) stay.
+/// (bounds, ranges) stay. A kind that is on draws through geometry (x-ray) unless its bit in
+/// [`Self::depth_tested`] is set ([`IconState`], ADR-14912).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IconFilters {
     /// Light icons and light radii.
@@ -636,6 +924,13 @@ pub struct IconFilters {
     pub volumes: bool,
     /// The navigation mesh.
     pub nav: bool,
+    /// Spline curves, and the selected spline's point and tangent handles (VPD-06); the icon
+    /// size scales the handles.
+    pub splines: bool,
+    /// Bits by [`Self::KINDS`] index of the kinds drawn in the [`IconState::Shown`] state (hidden
+    /// behind nearer geometry); a clear bit draws through geometry ([`IconState::XRay`]).
+    /// Default [`Self::DEFAULT_DEPTH_TESTED`].
+    pub depth_tested: u16,
     /// Icon size, percent of the default (50..=200).
     pub size_percent: u16,
     /// Icon opacity, percent (10..=100).
@@ -655,6 +950,8 @@ impl Default for IconFilters {
             captures: true,
             volumes: true,
             nav: true,
+            splines: true,
+            depth_tested: Self::DEFAULT_DEPTH_TESTED,
             size_percent: 100,
             opacity_percent: 100,
         }
@@ -663,7 +960,7 @@ impl Default for IconFilters {
 
 impl IconFilters {
     /// Every kind by stable name and menu label.
-    pub const KINDS: [(&'static str, &'static str); 10] = [
+    pub const KINDS: [(&'static str, &'static str); 11] = [
         ("lights", "Lights"),
         ("cameras", "Cameras"),
         ("audio", "Audio"),
@@ -674,7 +971,11 @@ impl IconFilters {
         ("captures", "Reflection captures"),
         ("volumes", "Volumes"),
         ("nav", "Navigation"),
+        ("splines", "Splines"),
     ];
+    /// The default [`Self::depth_tested`]: splines (index 10) keep the depth-tested look of their
+    /// earlier debug lines; every other kind draws through geometry, as its icons always did.
+    pub const DEFAULT_DEPTH_TESTED: u16 = 1 << 10;
     /// Icon size range, percent.
     pub const SIZE_RANGE: std::ops::RangeInclusive<u16> = 50..=200;
     /// Icon opacity range, percent.
@@ -693,6 +994,7 @@ impl IconFilters {
             "captures" => &mut self.captures,
             "volumes" => &mut self.volumes,
             "nav" => &mut self.nav,
+            "splines" => &mut self.splines,
             _ => return None,
         })
     }
@@ -702,6 +1004,49 @@ impl IconFilters {
     pub fn kind(&self, name: &str) -> bool {
         let mut copy = *self;
         copy.kind_mut(name).is_some_and(|on| *on)
+    }
+
+    /// The [`Self::KINDS`] index of kind `name`.
+    #[must_use]
+    pub fn kind_index(name: &str) -> Option<usize> {
+        Self::KINDS.iter().position(|(kind, _)| *kind == name)
+    }
+
+    /// The state of kind `name` (`None` for an unknown name).
+    #[must_use]
+    pub fn state(&self, name: &str) -> Option<IconState> {
+        let index = Self::kind_index(name)?;
+        Some(if !self.kind(name) {
+            IconState::Hidden
+        } else if self.depth_tested & (1 << index) != 0 {
+            IconState::Shown
+        } else {
+            IconState::XRay
+        })
+    }
+
+    /// Sets the state of kind `name`. Returns false (and changes nothing) for an unknown name.
+    pub fn set_state(&mut self, name: &str, state: IconState) -> bool {
+        let Some(index) = Self::kind_index(name) else {
+            return false;
+        };
+        let Some(on) = self.kind_mut(name) else {
+            return false;
+        };
+        *on = state != IconState::Hidden;
+        match state {
+            IconState::Shown => self.depth_tested |= 1 << index,
+            IconState::XRay => self.depth_tested &= !(1 << index),
+            // A hidden kind keeps its depth bit, so showing it again restores its last look.
+            IconState::Hidden => {}
+        }
+        true
+    }
+
+    /// Whether kind `name` draws and is tested against scene depth ([`IconState::Shown`]).
+    #[must_use]
+    pub fn is_depth_tested(&self, name: &str) -> bool {
+        self.state(name) == Some(IconState::Shown)
     }
 
     /// The icon scale factor (1 = default size).
@@ -765,13 +1110,17 @@ impl ViewportExposure {
     }
 }
 
-/// One pane's display settings (view mode, icons, exposure, screen percentage, ADR-7770; level
-/// audio, ADR-12904). Every field's default is the pane's default look;
-/// [`crate::viewport_badges`] lists the ones that differ.
+/// One pane's display settings (view mode, quality preset, show flags, icons, exposure, screen
+/// percentage, level audio; ADR-7770, ADR-12904, ADR-14089). Every field's default is the pane's
+/// default look; [`crate::viewport_badges`] lists the ones that differ.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaneDisplay {
     /// What the picture shows.
     pub view_mode: ViewMode,
+    /// Render-quality preset for this pane.
+    pub quality: ViewportQuality,
+    /// Editor helper show flags for this pane.
+    pub show: ShowFlags,
     /// Per-kind icon filters, icon size and opacity.
     pub icons: IconFilters,
     /// How the exposure is set.
@@ -789,18 +1138,77 @@ pub struct PaneDisplay {
     /// The pane draws no transform gizmo (`gizmo.toggle_pane`); the pane shows a badge while it is
     /// hidden. View state: off by default and not saved. Keyboard transforms still run.
     pub gizmo_hidden: bool,
+    /// The pane's camera modes: follow selection, rotation lock and the framing count
+    /// (`crate::pane_nav_modes`, ADR-14911). View state: off by default and not saved.
+    pub nav: crate::pane_nav_modes::PaneNavMode,
+    /// Which level of detail the pane draws chained meshes at ([`PaneLod`]); a pane badge warns
+    /// while it is not [`PaneLod::Auto`]. View state: automatic by default and not saved.
+    pub lod: PaneLod,
+}
+
+/// A pane's level-of-detail setting: the renderer's own choice, or one fixed level for every
+/// mesh that has a level-of-detail chain (clamped to each chain's last level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaneLod {
+    /// The level the frame would use without a pane override (the default).
+    #[default]
+    Auto,
+    /// Every chained mesh draws at this level index (0 = full detail), or its chain's last level
+    /// when the chain is shorter.
+    Fixed(u8),
+}
+
+impl PaneLod {
+    /// Highest level index the pane menu and the agent accept (the LOD coloring view colors
+    /// levels 3 and coarser alike).
+    pub const MAX_LEVEL: u8 = 7;
+
+    /// Stable name: `auto`, or the fixed level as a decimal (`"0"`, `"1"`, ...).
+    #[must_use]
+    pub fn name(self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Fixed(level) => level.to_string(),
+        }
+    }
+
+    /// Parses a [`Self::name`] (`auto`, or `0..=MAX_LEVEL`); `None` for anything else.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name == "auto" {
+            return Some(Self::Auto);
+        }
+        name.parse::<u8>()
+            .ok()
+            .filter(|level| *level <= Self::MAX_LEVEL)
+            .map(Self::Fixed)
+    }
+
+    /// The level a chain of `levels` levels draws at under this setting; `None` for
+    /// [`Self::Auto`] or a chain with fewer than two levels (nothing to choose between).
+    #[must_use]
+    pub fn level_for(self, levels: usize) -> Option<usize> {
+        match self {
+            Self::Fixed(level) if levels >= 2 => Some(usize::from(level).min(levels - 1)),
+            _ => None,
+        }
+    }
 }
 
 impl Default for PaneDisplay {
     fn default() -> Self {
         Self {
             view_mode: ViewMode::Lit,
+            quality: ViewportQuality::Editor,
+            show: ShowFlags::default(),
             icons: IconFilters::default(),
             exposure: ViewportExposure::Auto,
             screen_percentage: 100,
             level_audio: false,
             level_doppler: false,
             gizmo_hidden: false,
+            nav: crate::pane_nav_modes::PaneNavMode::default(),
+            lod: PaneLod::Auto,
         }
     }
 }
@@ -819,13 +1227,13 @@ impl PaneDisplay {
     }
 }
 
-/// One viewport pane: its kind and (for orthographic panes) its own camera.
+/// One viewport pane: its view kind, camera and per-pane display settings (ADR-14089).
 #[derive(Debug, Clone)]
 pub struct ViewportPane {
     /// Which way the pane looks.
     pub kind: ViewKind,
-    /// The pane's camera. The perspective pane uses the [`EditorCamera`] resource instead, so
-    /// the agent protocol and play-in-editor share it.
+    /// The pane's camera. Pane 0 (when perspective) uses the [`EditorCamera`] resource so the
+    /// agent protocol and play-in-editor share it; every other pane keeps its own camera.
     pub camera: EditorCamera,
     /// The pane's display settings (ADR-7770).
     pub display: PaneDisplay,
@@ -913,8 +1321,9 @@ impl PaneSplit {
     }
 }
 
-/// The viewport layout: one pane or several (2, 3 or 4, [`PaneSplit`]), the active pane, the
-/// quality preset, show flags, game view and play-mode possession.
+/// The viewport layout: one pane or several (2, 3 or 4, [`PaneSplit`]), the active pane, game
+/// view and play-mode possession. Each pane owns its view kind, camera, view mode, render-quality
+/// preset and show flags ([`ViewportPane::display`], ADR-14089).
 #[derive(Resource, Debug, Clone)]
 pub struct ViewportLayout {
     /// Four panes; [`Self::quad`] shows the first [`PaneSplit::pane_count`] of them, otherwise
@@ -924,12 +1333,8 @@ pub struct ViewportLayout {
     pub quad: bool,
     /// How several panes split the viewport while [`Self::quad`] is on (ADR-7755).
     pub split: PaneSplit,
-    /// The pane hotkeys apply to (the last one hovered or clicked).
+    /// The pane hotkeys and toolbar edits apply to (the last one hovered, clicked or focused).
     pub active: usize,
-    /// Render-quality preset.
-    pub quality: ViewportQuality,
-    /// Editor helpers.
-    pub show: ShowFlags,
     /// Game view (`G`): hide every editor helper (grid, icons, bounds, outline, proxies).
     pub game_view: bool,
     /// Play mode: look through the game's camera (`F8` ejects to the editor camera).
@@ -961,8 +1366,6 @@ impl Default for ViewportLayout {
             quad: false,
             split: PaneSplit::Four,
             active: 0,
-            quality: ViewportQuality::Editor,
-            show: ShowFlags::default(),
             game_view: false,
             possessed: true,
         }
@@ -970,6 +1373,66 @@ impl Default for ViewportLayout {
 }
 
 impl ViewportLayout {
+    /// The active pane index, clamped to `0..=3`.
+    #[must_use]
+    pub fn active_pane(&self) -> usize {
+        self.active.min(3)
+    }
+
+    /// The active pane's display settings.
+    #[must_use]
+    pub fn active_display(&self) -> &PaneDisplay {
+        self.display(self.active)
+    }
+
+    /// The active pane's display settings, to change.
+    pub fn active_display_mut(&mut self) -> &mut PaneDisplay {
+        let active = self.active;
+        self.display_mut(active)
+    }
+
+    /// The render-quality preset of pane `index`.
+    #[must_use]
+    pub fn pane_quality(&self, index: usize) -> ViewportQuality {
+        self.display(index).quality
+    }
+
+    /// Sets the render-quality preset of pane `index`.
+    pub fn set_pane_quality(&mut self, index: usize, quality: ViewportQuality) {
+        self.display_mut(index).quality = quality;
+    }
+
+    /// The indices of the currently visible panes (1 when single, `0..split.pane_count()` when
+    /// multi-pane).
+    #[must_use]
+    pub fn visible_pane_indices(&self) -> Vec<usize> {
+        if self.quad {
+            (0..self.split.pane_count()).collect()
+        } else {
+            vec![self.active.min(3)]
+        }
+    }
+
+    /// The first pane whose view kind equals `kind`, else pane `0`.
+    #[must_use]
+    pub fn pane_index_for_kind(&self, kind: ViewKind) -> usize {
+        self.panes.iter().position(|p| p.kind == kind).unwrap_or(0)
+    }
+
+    /// Whether any pane (shown or hidden) satisfies `predicate` on its raw show flags.
+    #[must_use]
+    pub fn any_pane_show(&self, predicate: impl Fn(&ShowFlags) -> bool) -> bool {
+        self.panes.iter().any(|p| predicate(&p.display.show))
+    }
+
+    /// Whether any currently visible pane satisfies `predicate` on its raw show flags.
+    #[must_use]
+    pub fn any_visible_pane_show(&self, predicate: impl Fn(&ShowFlags) -> bool) -> bool {
+        self.visible_pane_indices()
+            .into_iter()
+            .any(|index| predicate(&self.display(index).show))
+    }
+
     /// The layout's protocol name: `single`, or the [`PaneSplit::name`] while several panes show.
     #[must_use]
     pub fn layout_name(&self) -> &'static str {
@@ -1009,9 +1472,10 @@ impl ViewportLayout {
         }
     }
 
-    /// The show flags in effect (game view hides every helper).
+    /// The show flags in effect for pane `index` (game view hides every helper).
     #[must_use]
-    pub fn effective_show(&self) -> ShowFlags {
+    pub fn effective_show_for(&self, index: usize) -> ShowFlags {
+        let show = self.display(index).show;
         if self.game_view {
             ShowFlags {
                 grid: false,
@@ -1028,19 +1492,29 @@ impl ViewportLayout {
                 post_volumes: false,
                 fog: false,
                 lockstep: false,
-                ..self.show
+                mesh_normals: false,
+                mesh_tangents: false,
+                mesh_vertices: false,
+                mesh_pivots: false,
+                ..show
             }
         } else {
-            self.show
+            show
         }
     }
 
-    /// The show flags pane `index` draws with: [`Self::effective_show`] with the pane's icon
+    /// The show flags in effect for the active pane (game view hides every helper).
+    #[must_use]
+    pub fn effective_show(&self) -> ShowFlags {
+        self.effective_show_for(self.active)
+    }
+
+    /// The show flags pane `index` draws with: [`Self::effective_show_for`] with the pane's icon
     /// filters ([`PaneDisplay::icons`]); a kind that is off also turns its always-on helpers off
     /// (light radii, audio ranges, colliders, the navigation mesh, post volumes).
     #[must_use]
     pub fn pane_show(&self, index: usize) -> ShowFlags {
-        let mut show = self.effective_show();
+        let mut show = self.effective_show_for(index);
         let icons = self.panes[index.min(3)].display.icons;
         show.icon_filter = icons;
         show.light_radii &= icons.lights;
@@ -1062,11 +1536,13 @@ impl ViewportLayout {
         &mut self.panes[index.min(3)].display
     }
 
-    /// The camera of pane `index` (the perspective pane reads the [`EditorCamera`] resource).
+    /// The camera of pane `index` (pane 0 when perspective reads the [`EditorCamera`] resource;
+    /// every other pane keeps its own camera).
     #[must_use]
     pub fn pane_camera(&self, world: &World, index: usize) -> (ViewKind, EditorCamera) {
-        let pane = &self.panes[index.min(3)];
-        if pane.kind == ViewKind::Perspective {
+        let index = index.min(3);
+        let pane = &self.panes[index];
+        if index == 0 && pane.kind == ViewKind::Perspective {
             (
                 pane.kind,
                 world.get_resource::<EditorCamera>().cloned().unwrap_or_default(),
@@ -1076,10 +1552,13 @@ impl ViewportLayout {
         }
     }
 
-    /// Stores a camera back into pane `index` (the perspective pane writes the resource).
+    /// Stores a camera back into pane `index` (pane 0 when perspective writes the [`EditorCamera`]
+    /// resource and mirrors it into the pane; every other pane writes its own camera).
     pub fn set_pane_camera(&mut self, world: &mut World, index: usize, camera: EditorCamera) {
-        let pane = &mut self.panes[index.min(3)];
-        if pane.kind == ViewKind::Perspective {
+        let index = index.min(3);
+        let pane = &mut self.panes[index];
+        if index == 0 && pane.kind == ViewKind::Perspective {
+            pane.camera = camera.clone();
             world.insert_resource(camera);
         } else {
             pane.camera = camera;
@@ -1343,13 +1822,15 @@ mod tests {
         );
     }
 
-    /// ADR-7770: a pane's icon filters reach its show flags and gate the kind's helpers; the
-    /// other panes keep theirs.
+    /// ADR-7770, ADR-14089: a pane's icon filters reach its show flags and gate the kind's
+    /// helpers; the other panes keep theirs independently.
     #[test]
     fn pane_show_applies_the_pane_icon_filters() {
         let mut layout = ViewportLayout::default();
-        layout.show.light_radii = true;
-        layout.show.navigation = true;
+        for i in 0..4 {
+            layout.display_mut(i).show.light_radii = true;
+            layout.display_mut(i).show.navigation = true;
+        }
         let icons = &mut layout.display_mut(1).icons;
         *icons.kind_mut("lights").expect("kind") = false;
         *icons.kind_mut("nav").expect("kind") = false;
@@ -1362,7 +1843,8 @@ mod tests {
         for (name, _) in IconFilters::KINDS {
             assert!(IconFilters::default().kind(name), "{name}");
         }
-        assert!(!IconFilters::default().kind("splines"));
+        // Splines are a kind (VPD-06); an unknown name is never on.
+        assert!(!IconFilters::default().kind("unknown_kind"));
         assert_eq!(ViewportExposure::Fixed(99.0).fixed_ev(), Some(20.0));
         assert_eq!(ViewportExposure::Auto.fixed_ev(), None);
         let display = PaneDisplay {
@@ -1370,6 +1852,83 @@ mod tests {
             ..PaneDisplay::default()
         };
         assert_eq!(display.screen_percentage(), 25);
+    }
+
+    /// VPD-05 (ADR-14912): every kind stores shown, x-ray or hidden; hiding keeps the depth bit,
+    /// so showing the kind again restores its last look; splines default to shown, the rest to
+    /// x-ray.
+    #[test]
+    fn vpd_05_icon_filters_store_three_states_per_kind() {
+        let defaults = IconFilters::default();
+        for (name, _) in IconFilters::KINDS {
+            let expected = if name == "splines" {
+                IconState::Shown
+            } else {
+                IconState::XRay
+            };
+            assert_eq!(defaults.state(name), Some(expected), "{name}");
+        }
+        for (name, _) in IconFilters::KINDS {
+            for state in IconState::ALL {
+                let mut icons = IconFilters::default();
+                assert!(icons.set_state(name, state));
+                assert_eq!(icons.state(name), Some(state), "{name} {state:?}");
+                assert_eq!(IconState::from_name(state.name()), Some(state));
+                for (other, _) in IconFilters::KINDS {
+                    if other != name {
+                        assert_eq!(icons.state(other), defaults.state(other), "{other} untouched");
+                    }
+                }
+            }
+        }
+        let mut icons = IconFilters::default();
+        assert!(icons.set_state("lights", IconState::Shown));
+        assert!(icons.set_state("lights", IconState::Hidden));
+        assert!(!icons.lights);
+        *icons.kind_mut("lights").expect("kind") = true;
+        assert_eq!(icons.state("lights"), Some(IconState::Shown));
+        assert!(!icons.set_state("unknown_kind", IconState::Shown));
+        assert_eq!(icons.state("unknown_kind"), None);
+        assert_eq!(IconState::from_name("through"), None);
+    }
+
+    /// VPD-06: splines are an icon-filter kind like the others: hidden per pane, and the pane's
+    /// size reaches their handles.
+    #[test]
+    fn vpd_06_splines_are_an_icon_filter_kind() {
+        assert!(IconFilters::KINDS.iter().any(|(name, _)| *name == "splines"));
+        let mut layout = ViewportLayout::default();
+        assert!(
+            layout
+                .display_mut(2)
+                .icons
+                .set_state("splines", IconState::Hidden)
+        );
+        layout.display_mut(2).icons.size_percent = 200;
+        assert!(!layout.pane_show(2).icon_filter.splines);
+        assert!((layout.pane_show(2).icon_filter.scale() - 2.0).abs() < 1e-6);
+        assert!(layout.pane_show(0).icon_filter.splines);
+    }
+
+    /// ADR-14089: every boolean field of `ShowFlags` is covered by `NAMES`, diffs cleanly against
+    /// defaults, round-trips through `from_overrides`, and ignores unknown names.
+    #[test]
+    fn show_flags_diff_and_overrides_round_trip_every_flag() {
+        let mut flipped = ShowFlags::default();
+        for name in ShowFlags::NAMES {
+            let slot = flipped.flag_mut(name).expect("known name");
+            *slot = !*slot;
+        }
+        let diff = flipped.diff_from_default();
+        assert_eq!(diff.len(), ShowFlags::NAMES.len());
+        let restored = ShowFlags::from_overrides(&diff);
+        assert_eq!(restored, flipped);
+        assert!(ShowFlags::default().diff_from_default().is_empty());
+
+        let mut with_unknown = diff;
+        with_unknown.insert("future_flag".into(), true);
+        assert_eq!(ShowFlags::from_overrides(&with_unknown), flipped);
+        assert_eq!(flipped.flag("unknown"), None);
     }
 
     /// ADR-7770: the new keys are free: each parses, and no other command's built-in shortcut
@@ -1405,6 +1964,56 @@ mod tests {
                 assert_ne!(KeyChord::parse(keys), Some(chord), "{} and {what}", def.id);
             }
             assert_ne!(KeyChord::parse("Alt+P"), Some(chord), "{} and play", def.id);
+        }
+    }
+
+    /// VPD-10: a pane's level of detail is automatic by default; a fixed level parses from its
+    /// name and clamps to each chain's last level.
+    #[test]
+    fn pane_lod_names_and_levels() {
+        assert_eq!(PaneDisplay::default().lod, PaneLod::Auto);
+        assert_eq!(PaneLod::from_name("auto"), Some(PaneLod::Auto));
+        assert_eq!(PaneLod::from_name("2"), Some(PaneLod::Fixed(2)));
+        assert_eq!(PaneLod::from_name("8"), None, "past MAX_LEVEL");
+        assert_eq!(PaneLod::from_name("-1"), None);
+        assert_eq!(PaneLod::from_name("lod1"), None);
+        for lod in [
+            PaneLod::Auto,
+            PaneLod::Fixed(0),
+            PaneLod::Fixed(PaneLod::MAX_LEVEL),
+        ] {
+            assert_eq!(PaneLod::from_name(&lod.name()), Some(lod));
+        }
+        assert_eq!(PaneLod::Auto.level_for(4), None);
+        assert_eq!(PaneLod::Fixed(1).level_for(4), Some(1));
+        assert_eq!(
+            PaneLod::Fixed(6).level_for(3),
+            Some(2),
+            "clamped to the last level"
+        );
+        assert_eq!(
+            PaneLod::Fixed(1).level_for(1),
+            None,
+            "a single level has nothing to force"
+        );
+    }
+
+    /// VPD-09: the mesh-data flags are off by default, named, and game view hides them.
+    #[test]
+    fn mesh_data_flags_default_off_and_hide_in_game_view() {
+        let names = ["mesh_normals", "mesh_tangents", "mesh_vertices", "mesh_pivots"];
+        let mut layout = ViewportLayout::default();
+        for name in names {
+            assert!(ShowFlags::NAMES.contains(&name), "{name}");
+            assert_eq!(ShowFlags::default().flag(name), Some(false), "{name}");
+            *layout.display_mut(0).show.flag_mut(name).expect("known") = true;
+        }
+        let shown = layout.effective_show_for(0);
+        assert!(shown.mesh_normals && shown.mesh_tangents && shown.mesh_vertices && shown.mesh_pivots);
+        layout.game_view = true;
+        let hidden = layout.effective_show_for(0);
+        for name in names {
+            assert_eq!(hidden.flag(name), Some(false), "{name} in game view");
         }
     }
 }

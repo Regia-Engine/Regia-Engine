@@ -237,6 +237,30 @@ pub trait TranslucentLayer: Send + Sync {
     fn is_water_pass(&self) -> bool {
         false
     }
+
+    /// Binds the planar reflection the frame renderer drew this frame for the camera the layer
+    /// is about to simulate with ([`LayerPlanarReflection`], ADR-14835), before [`Self::simulate`]
+    /// on a main view; `None` when no reflection was drawn for this camera this frame. A layer
+    /// with a flat mirror surface (the water) samples it where the surface lies on the plane.
+    /// Kept until the next call. The default ignores it.
+    fn bind_planar_reflection(&self, _reflection: Option<&LayerPlanarReflection<'_>>) {}
+}
+
+/// A planar reflection a layer may sample ([`TranslucentLayer::bind_planar_reflection`],
+/// ADR-14835): the mirrored view's color and the matrix that projects a world point onto it.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerPlanarReflection<'a> {
+    /// The reflection's color, `Rgba8UnormSrgb` (display-referred, tonemapped as the main view
+    /// would be). Sample it filtered; the view is valid until the next frame.
+    pub view: &'a wgpu::TextureView,
+    /// Clip space of the mirrored view from the frame's world space (column-major), the
+    /// left-right flip included: `uv = (ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)`.
+    pub clip_from_world: [[f32; 4]; 4],
+    /// The mirror plane in the frame's world space, as [`crate::ReflectionPlane`] holds it: unit
+    /// normal (toward the reflected side) in `xyz`, and `w == dot(normal, p)` on the plane.
+    pub plane: [f32; 4],
+    /// The reflection target's size in pixels.
+    pub size: [u32; 2],
 }
 
 #[cfg(test)]

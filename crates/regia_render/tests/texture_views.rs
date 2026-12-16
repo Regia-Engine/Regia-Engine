@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Render-to-texture views (ADR-184 "Texture views keep their own view state").
 //!
-//! DO27's cockpit screens, target feed and map rendered through the window's own view state:
+//! A partner game's cockpit screens, target feed and map rendered through the window's own view state:
 //! every frame flipped the renderer between the window camera and a 512² camera, so targets
 //! were reallocated, history and paged shadows invalidated, and the host read the images back
 //! with a blocking poll. These tests pin the fix:

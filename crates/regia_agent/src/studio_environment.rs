@@ -254,6 +254,22 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 .ok_or_else(|| RpcError::invalid_params("`budget` must be a width in texels"))?,
         ),
     };
+    let yaw = match params.get("yaw").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f as f32)
+                .ok_or_else(|| RpcError::invalid_params("`yaw` must be a finite number of radians"))?,
+        ),
+    };
+    let yaw_camera_relative = match params.get("yaw_camera_relative").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| RpcError::invalid_params("`yaw_camera_relative` must be a boolean"))?,
+        ),
+    };
     if world.get_resource::<RenderDevice>().is_none() {
         return Err(RpcError::not_found(
             "no RenderDevice resource in this app",
@@ -277,6 +293,14 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         }
         if let Some(budget) = budget {
             renderer.set_studio_env_budget(budget);
+        }
+        // The lookup yaw and its camera-relative mode apply from this call on; a yaw change never
+        // rebuilds the environment, only rotates the direction the frames sample it at.
+        if let Some(yaw) = yaw {
+            renderer.set_studio_env_yaw(yaw);
+        }
+        if let Some(relative) = yaw_camera_relative {
+            renderer.set_studio_env_yaw_camera_relative(relative);
         }
         // Before the install: a switch to the studio authority rebuilds maps the atmosphere
         // wrote into (ADR-2016).
@@ -312,6 +336,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         out["base_width"] = renderer
             .studio_env_info()
             .map_or(Value::Null, |info| json!(info.base_width));
+        out["yaw"] = json!(renderer.studio_env_yaw());
+        out["yaw_camera_relative"] = json!(renderer.studio_env_yaw_camera_relative());
+        out["yaw_changes"] = json!(renderer.studio_env_yaw_changes());
         Ok(out)
     })
 }
@@ -398,6 +425,37 @@ mod tests {
             let mut p = gradient_params();
             p[key] = value.clone();
             assert!(parse(&mut world, &p).is_err(), "{key} {value}");
+        }
+    }
+
+    #[test]
+    fn bad_yaw_parameters_are_refused_before_the_renderer_lookup() {
+        // The yaw and yaw_camera_relative parameters (ADR-15174) are validated before the
+        // renderer is looked up, so an app with no RenderDevice still gets the invalid-param
+        // error and not the "no RenderDevice" one.
+        let mut world = World::new();
+        for bad in [
+            json!({ "kind": "none", "yaw": "quarter" }),
+            json!({ "kind": "none", "yaw": true }),
+            json!({ "kind": "none", "yaw": [1.0, 2.0] }),
+        ] {
+            let err = set(&mut world, &bad).expect_err("bad yaw");
+            assert!(
+                err.message.contains("must be a finite number of radians"),
+                "{bad}: {}",
+                err.message
+            );
+        }
+        let err = set(&mut world, &json!({ "kind": "none", "yaw_camera_relative": 1 }))
+            .expect_err("bad yaw_camera_relative");
+        assert!(err.message.contains("must be a boolean"), "{}", err.message);
+        // A valid yaw/camera-relative passes parsing and falls through to the renderer lookup.
+        for good in [
+            json!({ "kind": "none", "yaw": 1.2 }),
+            json!({ "kind": "none", "yaw": -0.5, "yaw_camera_relative": true }),
+        ] {
+            let err = set(&mut world, &good).expect_err("no renderer");
+            assert!(err.message.contains("RenderDevice"), "{good}: {}", err.message);
         }
     }
 

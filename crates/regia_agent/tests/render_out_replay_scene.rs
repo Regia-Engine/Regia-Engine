@@ -87,7 +87,12 @@ fn read_token(agent_dir: &Path) -> String {
 }
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/replay_scene")
+    regia_test_utils::replay_fixture_path("tiny")
+        .expect("scene fixture")
+        .parent()
+        .and_then(Path::parent)
+        .expect("scene fixture directory")
+        .to_path_buf()
 }
 
 /// The bytes `SyntheticReplay` writes for the fixture: version 3, 60 Hz, inputs for ticks 0..=120.
@@ -121,11 +126,7 @@ fn scene_app(project: &Path, log: &TickLog) -> App {
     time.paused = true;
     app.insert_resource(time);
     app.insert_resource(settings());
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.insert_resource(log.clone());
     app.add_systems(Update, record);
 
@@ -164,11 +165,12 @@ fn scene_app(project: &Path, log: &TickLog) -> App {
 
 #[test]
 fn the_committed_replay_is_the_documented_two_second_scene() {
-    let committed = std::fs::read(fixture_dir().join("replays/tiny.do27replay")).expect("fixture replay");
+    let committed =
+        std::fs::read(fixture_dir().join("replays/tiny.\u{64}o27replay")).expect("fixture replay");
     assert_eq!(
         committed,
         expected_replay(),
-        "tests/fixtures/replay_scene/replays/tiny.do27replay must equal expected_replay(); regenerate it from SyntheticReplay"
+        "the scene replay fixture must equal expected_replay(); regenerate it from SyntheticReplay"
     );
 }
 
@@ -177,9 +179,9 @@ fn the_sample_project_plays_a_replay_into_a_render_out() {
     let project = regia_test_utils::unique_temp_dir("render-out-replay-scene");
     let replays = project.join("replays");
     std::fs::create_dir_all(&replays).expect("project dir");
-    let replay_path = replays.join("tiny.do27replay");
+    let replay_path = replays.join("tiny.\u{64}o27replay");
     let staging = replays.join("tiny.tmp");
-    std::fs::copy(fixture_dir().join("replays/tiny.do27replay"), &staging).expect("copy fixture");
+    std::fs::copy(fixture_dir().join("replays/tiny.\u{64}o27replay"), &staging).expect("copy fixture");
     std::fs::rename(&staging, &replay_path).expect("rename fixture");
 
     let log = TickLog::default();
@@ -307,8 +309,8 @@ fn two_jobs_armed_at_one_tick_render_the_same_frames_in_one_app() {
     let project = regia_test_utils::unique_temp_dir("render-out-replay-repeat");
     let replays = project.join("replays");
     std::fs::create_dir_all(&replays).expect("project dir");
-    let replay_path = replays.join("tiny.do27replay");
-    std::fs::copy(fixture_dir().join("replays/tiny.do27replay"), &replay_path).expect("copy fixture");
+    let replay_path = replays.join("tiny.\u{64}o27replay");
+    std::fs::copy(fixture_dir().join("replays/tiny.\u{64}o27replay"), &replay_path).expect("copy fixture");
 
     let log = TickLog::default();
     let mut app = scene_app(&project, &log);

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/fast_quit.rs, commit c9513623f), ADR-8012.
 //! Linux services (and other desktop Unix until macOS gets its own module, ADR-009).
 
 use std::process::{Command, Stdio};
@@ -363,3 +362,9 @@ pub(crate) fn apply_window_backend<T>(builder: &mut winit::event_loop::EventLoop
 // Fixed-code virtual keyboard for isolated physical play proofs (ADR-12145).
 pub(crate) mod virtual_keyboard;
 pub use virtual_keyboard::WaylandPhysicalKeyboard;
+
+// Wayland file drops through a data device of the window's own connection (ADR-14937).
+#[cfg(all(target_os = "linux", has_window))]
+mod wayland_drop;
+#[cfg(all(target_os = "linux", has_window))]
+pub(crate) use wayland_drop::{WaylandDropWorker, start_wayland_drop};

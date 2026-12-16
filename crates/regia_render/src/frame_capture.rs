@@ -211,6 +211,24 @@ pub(crate) struct Boundary<'a> {
     pub(crate) scale: f32,
 }
 
+/// One scratch target a single-draw replay copies into the capture.
+///
+/// Grouped so `PassCopies::stage_replay` stays within the argument-count lint.
+pub(crate) struct ReplayCopy<'a> {
+    /// The scratch target the replay rendered into.
+    pub(crate) scratch: &'a wgpu::Texture,
+    /// Graph pass name stored on the partial image.
+    pub(crate) pass: &'static str,
+    /// Draw-log index of the replayed draw.
+    pub(crate) record: usize,
+    /// Resource name stored on the partial image.
+    pub(crate) resource: &'static str,
+    /// Encoding name stored on the partial image.
+    pub(crate) encoding: &'static str,
+    /// Multiplier applied to linear color before encoding the preview; undoes pre-exposure.
+    pub(crate) scale: f32,
+}
+
 /// An armed pass-boundary request on one renderer (ADR-7860): the copies of its frame.
 pub(crate) struct PassCopies {
     filter: Vec<&'static str>,
@@ -269,22 +287,27 @@ impl PassCopies {
             .filter(|_| self.replayed.is_none() && self.draws.is_none() && self.copies_frame(frame))
     }
 
-    /// Stages the copy of `scratch`, the replay of draw-log index `record` in graph pass `pass`
-    /// of frame `frame`, within what is left of the budget.
+    /// Stages `copy`, the replay in frame `frame`, within what is left of the budget.
     pub(crate) fn stage_replay(
         &mut self,
         device: &TrackedDevice,
         encoder: &mut wgpu::CommandEncoder,
-        scratch: &wgpu::Texture,
-        pass: &'static str,
-        record: usize,
         frame: u64,
+        copy: ReplayCopy<'_>,
     ) {
+        let ReplayCopy {
+            scratch,
+            pass,
+            record,
+            resource,
+            encoding,
+            scale,
+        } = copy;
         let staged = stage(
             device,
             encoder,
             scratch,
-            "depth",
+            resource,
             self.budget.saturating_sub(self.bytes),
         );
         if staged.unavailable.is_none() {
@@ -301,17 +324,17 @@ impl PassCopies {
                     checkpoint: pass,
                     after_pass: Some(pass.to_string()),
                     version: None,
-                    resource: "depth",
+                    resource,
                     frame,
                     size: staged.size,
                     format: staged.format,
-                    encoding: "depth_ramp",
+                    encoding,
                     pixels: None,
                     unavailable: staged.unavailable,
                 },
                 buffer: staged.buffer,
                 padded: staged.padded,
-                scale: 1.0,
+                scale,
             },
         ));
     }
@@ -494,8 +517,8 @@ pub struct DrawReplay {
     pub identity: u64,
     /// The draw's index in [`CapturedFrame::draws`], when the frame has a draw of that identity.
     pub draw: Option<usize>,
-    /// The partial image (a depth target, `depth_ramp` encoded), when the replay ran. Its own
-    /// `unavailable` is set when the copy did not fit (`capture_budget`).
+    /// The partial image (the pass target after the draws up to and including this one), when
+    /// the replay ran. Its own `unavailable` is set when the copy did not fit (`capture_budget`).
     pub image: Option<CapturedTarget>,
     /// Why there are no partial-image pixels: `draw_replay_not_found` (no draw of the identity
     /// in the frame), `draw_replay_unsupported` (the draw's pass cannot replay a draw), or the

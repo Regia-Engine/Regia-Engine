@@ -12,7 +12,7 @@
 //!   first sold combination. A pick no sold combination contains at all is refused in both modes.
 //! - [`Configurator::look`] turns the picks into what to draw: each material zone's material, each
 //!   part (after swaps), each gem slot's cut and stone, and the recipe's named values.
-//! - [`Configurator::build`] writes the `jewelry.build/1` JSON (no cost, no client data), checked
+//! - [`Configurator::build`] writes the `jewelry.build/2` JSON (no cost, no client data), checked
 //!   against the build contract before it is returned; [`Configurator::load_build`] reopens a saved
 //!   build and re-resolves it against the current snapshot.
 //!
@@ -126,11 +126,11 @@ pub const RUNTIME_REASONS: &[(&str, &str)] = &[
     ),
     (
         "configurator_build_invalid",
-        "The build did not pass the jewelry.build/1 contract (an engine bug; report it).",
+        "The build did not pass the jewelry.build/2 contract (an engine bug; report it).",
     ),
     (
         "configurator_bad_options",
-        "A build option or tenant field the caller passed (studio_id, content_build_id, build_id, tenant_id) breaks the jewelry.build/1 contract; fix the caller's value.",
+        "A build option or tenant field the caller passed (studio_id, content_build_id, build_id, tenant_id) breaks the jewelry.build/2 contract; fix the caller's value.",
     ),
 ];
 
@@ -231,7 +231,7 @@ pub struct Wear {
 
 impl Wear {
     /// The wear as a build stores it: each rotation within ±360° (a larger turn wraps, a
-    /// non-finite one is 0), the `jewelry.build/1` bound. A recipe preset or a saved build with a
+    /// non-finite one is 0), the `jewelry.build/2` bound. A recipe preset or a saved build with a
     /// turn of 400° used to fail every later build's contract check.
     pub fn normalized(&self) -> Self {
         let mut w = self.clone();
@@ -267,7 +267,7 @@ impl Default for Wear {
     }
 }
 
-/// The view state of a build (`jewelry.build/1` `camera`).
+/// The view state of a build (`jewelry.build/2` `camera`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
     /// `front`, `pan`, `tilt` or `spin`.
@@ -319,7 +319,7 @@ impl Camera {
     /// for `none`, within `rock_max_deg` for `rock`, any turn otherwise; pan within its bounds;
     /// zoom within 0.1..=100. A non-finite tilt, spin, pan, zoom, focal length, sensor width,
     /// focus distance or f-stop resets to the front view. Pan and the lens also stay inside the
-    /// `jewelry.build/1` camera bounds (pan within ±1000 mm, focal length up to 2000 mm, sensor up to
+    /// `jewelry.build/2` camera bounds (pan within ±1000 mm, focal length up to 2000 mm, sensor up to
     /// 200 mm, f-stop up to 256): a lens number that is not above zero resets to the default, a
     /// larger one clamps.
     pub fn clamped(&self, range: &ViewRange) -> Self {
@@ -614,7 +614,7 @@ fn check_build_options(options: &BuildOptions, tenant_id: &str) -> Result<(), Co
     let bad = |field: &str, value: &str, rule: &str| {
         ConfigError::new(
             "configurator_bad_options",
-            format!("{field} `{value}` breaks the jewelry.build/1 contract ({rule})"),
+            format!("{field} `{value}` breaks the jewelry.build/2 contract ({rule})"),
         )
     };
     if !is_studio_id(&options.studio_id) {
@@ -1400,7 +1400,7 @@ impl Configurator {
         look
     }
 
-    /// Write the `jewelry.build/1` JSON of the current picks (module docs).
+    /// Write the `jewelry.build/2` JSON of the current picks (module docs).
     pub fn build(&self, options: &BuildOptions) -> Result<Value, ConfigError> {
         check_build_options(options, &self.tenant.tenant_id)?;
         let product = &self.content.product;
@@ -1447,7 +1447,7 @@ impl Configurator {
         // orderable.
         let resolution = self.resolve().to_build_json();
         let build = json!({
-            "schema": "jewelry.build/1",
+            "schema": Interface::Build.schema_id(),
             "build_id": build_id,
             "build_hash": build_hash,
             "tenant_id": self.tenant.tenant_id,
@@ -1470,7 +1470,7 @@ impl Configurator {
         });
         let mut build = build;
         if build_schema_has_top_level_sku() {
-            // The v2 build schema repeats the resolution's SKU and variant at the top level.
+            // The build schema repeats the resolution's SKU and variant at the top level.
             let r = &build["resolution"];
             let (sku, variant) = (r["sku"].clone(), r["variant_key"].clone());
             build["sku"] = sku;
@@ -1495,8 +1495,16 @@ impl Configurator {
     /// longer orderable", not repaired).
     pub fn load_build(&mut self, build: &Value) -> Result<ReopenReport, ConfigError> {
         let bad = |m: String| ConfigError::new("configurator_bad_document", m);
-        if build.get("schema").and_then(Value::as_str) != Some("jewelry.build/1") {
-            return Err(bad("not a jewelry.build/1 document".to_owned()));
+        let schema_ok = build
+            .get("schema")
+            .and_then(Value::as_str)
+            .and_then(crate::parse_schema_id)
+            .is_some_and(|(name, major)| name == "build" && Interface::Build.accepts_major(major));
+        if !schema_ok {
+            let found = build.get("schema").unwrap_or(&Value::Null);
+            return Err(bad(format!(
+                "unsupported build schema {found}; expected jewelry.build/1 or jewelry.build/2"
+            )));
         }
         let product_key = build
             .get("product_key")
@@ -1552,7 +1560,7 @@ impl Configurator {
     }
 }
 
-/// Whether the compiled-in `jewelry.build/1` schema declares the optional top-level `sku` and
+/// Whether the compiled-in `jewelry.build/2` schema declares the optional top-level `sku` and
 /// `house_variant_id` (the v2 contract drop does; ADR-2480's first draft did not).
 fn build_schema_has_top_level_sku() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1689,7 +1697,7 @@ mod tests {
         let doc = json!({
             "schema": "jewelry.option_graph/1", "snapshot_id": "2026-11-04-000000000000",
             "product_key": "house-a/big", "title": "Big", "status": "orderable",
-            "cart": {"platform": "test", "mode": "shopify_lines"},
+            "cart": {"platform": "test", "mode": "storefront_lines"},
             "axes": [{"group": "Size", "kind": "gem_size", "values": values}],
             "variants": variants, "addons": [],
         });
@@ -1750,7 +1758,7 @@ mod tests {
         let doc = json!({
             "schema": "jewelry.option_graph/1", "snapshot_id": "2026-11-04-000000000000",
             "product_key": "house-a/big", "title": "Big", "status": "orderable",
-            "cart": {"platform": "test", "mode": "shopify_lines"},
+            "cart": {"platform": "test", "mode": "storefront_lines"},
             "axes": [{"group": "Size", "kind": "gem_size", "values": [
                 {"value_key": "Size=S0", "label": "S0", "available": true},
                 {"value_key": "Size=S1", "label": "S1", "available": true}
@@ -1777,6 +1785,7 @@ mod tests {
 
     fn saved_build(picks: Value) -> Value {
         json!({
+            // A jewelry.build/1 file: load_build still opens it (ADR-10521).
             "schema": "jewelry.build/1",
             "product_key": "house-a/big",
             "picks": picks,
@@ -1877,7 +1886,7 @@ mod tests {
             "title": "Pin",
             "status": "orderable",
             "snapshot_id": "2026-11-29-000000000000",
-            "cart": {"platform": "test", "mode": "shopify_lines"},
+            "cart": {"platform": "test", "mode": "storefront_lines"},
             "axes": [{
                 "group": "Length",
                 "kind": "size",

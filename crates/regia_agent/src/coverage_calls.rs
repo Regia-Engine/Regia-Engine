@@ -35,6 +35,9 @@ const CALLED: &[&str] = &[
     "agent.hello",
     "agent.toolsets",
     "agent.find_methods",
+    "agent.find_tool",
+    "agent.describe_tool",
+    "agent.call_tool",
     "agent.guide",
     "agent.schema",
     "agent.changes",
@@ -114,6 +117,7 @@ const CALLED: &[&str] = &[
     "fuzz.run",
     "feedback.capture",
     "feedback.list",
+    "privacy.scrub_preview",
     "telemetry.get_last_summary",
     "telemetry.live",
     "ui.nav_graph",
@@ -155,6 +159,7 @@ const CALLED: &[&str] = &[
     "render.set_valley_mist",
     "render.get_weather",
     "render.set_weather",
+    "render.weather_volumes",
     "render.scene_wind",
     "render.set_scene_wind",
     "render.precipitation",
@@ -297,6 +302,8 @@ const CALLED: &[&str] = &[
     "physics.sleep_events",
     "physics.body_mass",
     "physics.convex_decompose",
+    "feel.compare",
+    "feel.record",
     "physics.vehicles",
     "physics.vehicle_input",
     "physics.vehicle_reset",
@@ -306,6 +313,14 @@ const CALLED: &[&str] = &[
     "physics.vehicle_config_check",
     "physics.vehicle_tire_curve",
     "physics.debug_draw",
+    "physics.record_start",
+    "physics.record_stop",
+    "physics.recorder_status",
+    "physics.capture_seek",
+    "physics.capture_query",
+    "physics.capture_list_queries",
+    "physics.capture_open",
+    "physics.capture_save",
     "physics.material_check",
     "physics.material_register",
     "physics.teleport",
@@ -479,6 +494,15 @@ const CALLED: &[&str] = &[
     "terrain.tile_atlas",
     "render.get_sun_shadow_range",
     "render.set_sun_shadow_range",
+    "render.get_csm_splits",
+    "render.set_csm_splits",
+    "render.get_ambient_tint",
+    "render.set_ambient_tint",
+    "render.get_ambient_color",
+    "render.set_ambient_color",
+    "render.material_quality",
+    "render.set_material_quality",
+    "render.prewarm_material_quality",
     "render.get_gi_mode",
     "level.get_baked_gi",
     "level.export_bake",
@@ -503,6 +527,7 @@ const CALLED: &[&str] = &[
     "terrain.stroke",
     "terrain.holes",
     "terrain.set_holes",
+    "terrain.set_underside",
     "terrain.load_holes",
     "terrain.raycast",
     "terrain.vt",
@@ -584,6 +609,7 @@ const CALLED: &[&str] = &[
     "camera.photographic_walk",
     "scene.season",
     "render.foliage_shadow",
+    "render.capture_frame",
     "render.capture_plan",
     "camera.assets",
     "camera.validate",
@@ -619,6 +645,7 @@ const CALLED: &[&str] = &[
     "render.set_skinned_bounds",
     "render.texture_sets",
     "render.set_texture_set_census",
+    "render.set_anisotropy",
     "audio.medium",
     "audio.propagation",
     "audio.loopgen_render",
@@ -840,6 +867,8 @@ const CALLED: &[&str] = &[
     "assets.pak_diff",
     "assets.ids_export",
     "assets.ids_import",
+    "assets.redirects",
+    "assets.remove_redirect",
     "terrain.set_hole",
     "terrain.patch_heights",
     "terrain.apply_operator",
@@ -1143,6 +1172,10 @@ const CALLED: &[&str] = &[
     "profiler.compare",
     "profiler.timeline",
     "profiler.counters",
+    "profiler.range_table",
+    "profiler.find",
+    "profiler.call_trees",
+    "profiler.export",
     "world.hlod_proxy",
     "render.set_light_profile",
     "seeing.temporal_chart",
@@ -1252,6 +1285,7 @@ const CALLED: &[&str] = &[
     "render.set_baked_gi_brick_probe",
     "ui.format_preview",
     "content.update",
+    "content.adopt_dlc",
     "render.frame_work",
     "physics.trailers",
     "physics.trailer_couple",
@@ -1419,6 +1453,7 @@ const CALLED: &[&str] = &[
     "app.pacing",
     "app.set_pacing_state",
     "render.dynres",
+    "render.present_times",
     "render.load_budget",
     "render.set_load_budget",
     "net.socket_buffers",
@@ -1450,6 +1485,7 @@ const CALLED: &[&str] = &[
     "detsim.aim_solve",
     "net.host_check",
     "input.keyboard_layout",
+    "input.keyboard_keymap",
     "photo.enter",
     "photo.set",
     "photo.capture",
@@ -1570,6 +1606,21 @@ const CALLED: &[&str] = &[
     "foliage.trample",
     "foliage.clear_trample",
     "foliage.break",
+    "net.conversation_state",
+    "render.pipeline_manifest",
+    "render.pipeline_manifest_record",
+    "render.pipeline_manifest_stop",
+    "render.planar_reflections",
+    "render.pipeline_manifest_replay",
+    "audio.state",
+    "audio.set_focus_policy",
+    "destruction.box_cut_stats",
+    "material.tint_preview",
+    "render.shared_value_get",
+    "render.shared_value_set",
+    "render.shared_value_reset",
+    "terrain.build_report",
+    "terrain.estimate",
     "physics.debris_replay",
     "physics.capture_probe",
     "physics.det_debris_step",
@@ -1580,6 +1631,24 @@ const CALLED: &[&str] = &[
     "ragdoll.set_strength",
     "ragdoll.part_poses",
     "physics.v2_vehicle_simulate",
+    "detsim.hover_hull_seam",
+    "detsim.hover_spec_step",
+    "detsim.seats_step",
+    "physics.wreck_simulate",
+    "detsim.hover_fleet_disc_collide",
+    "physics.hull_model_import",
+    "physics.hull_sat_step",
+    "physics.v2_walker_gait_simulate",
+    "detsim.hover_contact_inspect",
+    "detsim.hover_contact_step",
+    "detsim.hover_contact_assert",
+    "detsim.projectile_hull_cast",
+    "detsim.hover_layered",
+    "physics.presentation_state",
+    "physics.presentation_preview",
+    "detsim.hover_tow_attach",
+    "detsim.hover_tow_detach",
+    "detsim.hover_tow_state",
 ];
 
 /// Parameters that keep a call on the immediate path.
@@ -1614,14 +1683,64 @@ fn params_for(method: &str) -> Value {
         }
         "physics.track_state" => json!({ "left_speed": 4.0, "right_speed": 0.0 }),
         "detsim.hover_step" => json!({ "input": { "throttle": 1.0 }, "steps": 1 }),
+        "detsim.hover_spec_step" => json!({ "input": { "throttle": 1.0 }, "steps": 1 }),
         "detsim.hover_probe" => json!({ "script": "hop" }),
         "detsim.ground_vehicle_simulate" => json!({ "model": "wheeled", "steps": 10 }),
         "physics.v2_vehicle_simulate" => json!({ "kind": "wheeled", "maneuver": "launch", "steps": 10 }),
+        "physics.hull_model_import" => json!({
+            "parts": [{
+                "name": "box",
+                "points": [[-1.0,-1.0,-1.0],[1.0,-1.0,-1.0],[-1.0,1.0,-1.0],[1.0,1.0,-1.0],[-1.0,-1.0,1.0],[1.0,-1.0,1.0],[-1.0,1.0,1.0],[1.0,1.0,1.0]]
+            }]
+        }),
+        "physics.hull_sat_step" => json!({
+            "preset": "hover_legacy",
+            "bodies": [{ "id": 1, "position": [0.0, 1.0, 0.0], "shape": { "kind": "sphere", "radius": 1.5 } }],
+            "steps": 1
+        }),
+        "physics.v2_walker_gait_simulate" => json!({ "scenario": "flat_walk", "steps": 10 }),
         "detsim.projectile_penetrate" => json!({ "launch": { "vel": [300.0, 0.0, 0.0] }, "steps": 10 }),
         "detsim.mount_step" => json!({ "aim": { "yaw": 0.5, "pitch": 0.2 }, "steps": 10 }),
+        "detsim.seats_step" => {
+            json!({ "config": { "passenger_count": 2 }, "script": [{ "at_tick": 0, "action": "board", "occupant": 1 }], "steps": 10 })
+        }
         "detsim.hover_fleet_collide" => json!({ "hulls": [{ "pos": [0.0, 0.0] }], "steps": 2 }),
+        "detsim.hover_hull_seam" => json!({ "hulls": [{ "pos": [0.0, 0.0] }], "steps": 2 }),
+        "detsim.hover_fleet_disc_collide" => {
+            json!({ "preset": "compat", "hulls": [{ "pos": [0.0, 0.0] }], "steps": 2 })
+        }
+        "detsim.hover_contact_inspect" => json!({}),
+        "detsim.hover_contact_step" => json!({ "hulls": [{ "pos": [0.0, 0.0] }], "steps": 1 }),
+        "detsim.hover_contact_assert" => {
+            json!({ "hulls": [{ "pos": [0.0, 0.0] }], "steps": 1, "expect": { "max_events": 10 } })
+        }
+        "detsim.projectile_hull_cast" => json!({
+            "from": [0.0, 0.0, 5.0],
+            "to": [0.0, 0.0, -5.0],
+            "radius": 0.05,
+            "hulls": [{ "body": 1, "parts": [{ "center": [0.0, 0.0, 0.0], "half": [1.0, 1.0, 1.0] }] }]
+        }),
+        "detsim.hover_layered" => json!({ "kind": "ramp", "steps": 1 }),
+        "detsim.hover_tow_attach" => json!({
+            "hulls": [{"pos": [0, 0], "mass_kg": 1000}, {"pos": [0, -6], "mass_kg": 500}],
+            "tow": {"tug": 0, "target": 1, "mass_limit_kg": 2000, "offset": [0, 0, -4]},
+            "steps": 2
+        }),
+        "detsim.hover_tow_detach" => json!({
+            "hulls": [{"pos": [0, 0], "mass_kg": 1000}, {"pos": [0, -6], "mass_kg": 500}],
+            "tow": {"tug": 0, "target": 1, "mass_limit_kg": 2000, "offset": [0, 0, -4]},
+            "hold_steps": 0,
+            "release_steps": 0,
+            "detach_what": "tow"
+        }),
+        "detsim.hover_tow_state" => json!({ "hulls": [{ "pos": [0, 0], "mass_kg": 1000 }], "steps": 1 }),
         "anim.gait_simulate" | "anim.foot_plant_simulate" => json!({ "steps": 10 }),
         "camera.blend_to" => json!({ "translation": [0.0, 0.0, 0.0], "duration": 0.0 }),
+        // The manifest session is process-wide: a wrong-typed parameter is refused before the
+        // handler ends a session another test of this process records.
+        "render.pipeline_manifest_stop" => json!({ "entries": "no" }),
+        // A wrong-typed path is refused before any GPU work.
+        "render.pipeline_manifest_replay" => json!({ "path": 0 }),
         _ => json!({}),
     }
 }
@@ -1934,7 +2053,7 @@ fn configurator_path_params_answer_inside_the_contract() {
     for path in &paths {
         let mut calls = vec![(
             "configurator.contract_check",
-            json!({ "document": { "schema": "jewelry.build/1" }, "package_dir": path }),
+            json!({ "document": { "schema": "jewelry.build/2" }, "package_dir": path }),
         )];
         calls.push((
             "configurator.open_product",
@@ -2158,6 +2277,11 @@ const FUZZ_SKIP: &[&str] = &[
     // One extra frame on the GPU with the HDR copy (ADR-10908).
     "seeing.hdr_check",
     "audio.offline_tools",
+    // Write `.rpman` files and start or end the process-wide manifest session (ADR-14654).
+    "render.pipeline_manifest_record",
+    "render.pipeline_manifest_stop",
+    // Draws a manifest's frames on the GPU and queues a renderer for the window (ADR-14836).
+    "render.pipeline_manifest_replay",
 ];
 
 /// A small deterministic generator (xorshift64*, Vigna 2016), so the fuzz needs no dependency and
@@ -2289,7 +2413,8 @@ fn seeded_fuzz_answers_inside_the_contract() {
             let shown = example.to_string();
             let response = catch_unwind(AssertUnwindSafe(|| call_nowait(&mut app, schema.name, example)));
             let Ok(response) = response else {
-                panic!("{} panicked on its contract example {shown}", schema.name); // invariant: test-only (cfg(test)); names the method whose example aborted
+                panic!("{} panicked on its contract example {shown}", schema.name);
+                // invariant: test-only (cfg(test)); names the method whose example aborted
             };
             if let Some(error) = response.and_then(|r| r.error) {
                 if error.data.as_ref().is_some_and(|d| d.get("limit").is_some()) {
@@ -2316,7 +2441,8 @@ fn seeded_fuzz_answers_inside_the_contract() {
             app.world_mut().insert_resource(RateLimit::default());
             let response = catch_unwind(AssertUnwindSafe(|| call_nowait(&mut app, schema.name, params)));
             let Ok(response) = response else {
-                panic!("{} case {case} panicked on params {shown}", schema.name); // invariant: test-only (cfg(test)); names the reproducible case
+                panic!("{} case {case} panicked on params {shown}", schema.name);
+                // invariant: test-only (cfg(test)); names the reproducible case
             };
             let Some(response) = response else {
                 continue; // deferred: answered on a later frame
@@ -2493,7 +2619,7 @@ fn profiler_timeline_frames_answer_through_the_dispatcher() {
         "{held:#}"
     );
     // The dispatcher's limit gate refuses an out-of-range strip before the handler runs.
-    let refused = call(&mut app, "profiler.timeline", json!({ "frames": 9 }))
+    let refused = call(&mut app, "profiler.timeline", json!({ "frames": 301 }))
         .unwrap_or_else(|e| panic!("{e}"))
         .error
         .expect("refused");

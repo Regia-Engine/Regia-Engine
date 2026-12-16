@@ -61,7 +61,10 @@ use serde::{Deserialize, Serialize};
 /// ADR-2405; v4: video sections, ADR-2862; v5: spawnable bindings and `restore_on_stop`,
 /// ADR-2948, and Doppler, occlusion and pitch-preserving sound sections, ADR-3197; v6: event
 /// tracks ([`Channel::Event`]) and the track lock ([`Track::locked`]), ADR-8105 row (c); v7: the
-/// explicit sequence length ([`Sequence::length`]), ADR-12509).
+/// explicit sequence length ([`Sequence::length`], ADR-12509), track folders ([`TrackFolder`],
+/// [`Sequence::folders`], [`Track::folder`]), particle-effect tracks ([`Channel::Effect`],
+/// [`EffectSection`]) and per-track curve extrapolation ([`CurveExtrap`], [`Track::pre_extrap`],
+/// [`Track::post_extrap`], ADR-14432)).
 pub const SEQUENCE_FORMAT_VERSION: u32 = 7;
 
 /// Most spawnable bindings one sequence may declare (v5).
@@ -770,6 +773,174 @@ impl VideoSection {
     }
 }
 
+/// How a keyed float or vec3 track behaves outside its keyed time span (v7, ADR-14432).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CurveExtrap {
+    /// Holds the first key's value before the first key, or the last key's value after the last.
+    #[default]
+    Hold,
+    /// Continues the end segment's slope linearly outside the keyed span.
+    Linear,
+    /// Repeats the keyed span periodically with absolute values.
+    Loop,
+    /// Repeats the keyed span and shifts each cycle by `(last - first) * cycle`.
+    LoopWithOffset,
+    /// Repeats the keyed span mirrored on alternating cycles.
+    PingPong,
+}
+
+impl CurveExtrap {
+    /// `true` for [`CurveExtrap::Hold`] (the default, left out of a saved file).
+    #[must_use]
+    pub fn is_hold(&self) -> bool {
+        *self == Self::Hold
+    }
+
+    /// The lowercase spelling agents use (`hold`, `linear`, `loop`, `loop_with_offset`,
+    /// `ping_pong`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Linear => "linear",
+            Self::Loop => "loop",
+            Self::LoopWithOffset => "loop_with_offset",
+            Self::PingPong => "ping_pong",
+        }
+    }
+
+    /// Parses a lowercase or RON mode spelling.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "hold" | "Hold" => Some(Self::Hold),
+            "linear" | "Linear" => Some(Self::Linear),
+            "loop" | "Loop" => Some(Self::Loop),
+            "loop_with_offset" | "LoopWithOffset" => Some(Self::LoopWithOffset),
+            "ping_pong" | "PingPong" => Some(Self::PingPong),
+            _ => None,
+        }
+    }
+
+    /// The same mode in the animation crate's spelling, which the shared extrapolation takes.
+    #[must_use]
+    pub fn to_curve_extrapolation(self) -> regia_animation::curve::CurveExtrapolation {
+        use regia_animation::curve::CurveExtrapolation as Mode;
+        match self {
+            Self::Hold => Mode::Hold,
+            Self::Linear => Mode::Linear,
+            Self::Loop => Mode::Loop,
+            Self::LoopWithOffset => Mode::LoopWithOffset,
+            Self::PingPong => Mode::PingPong,
+        }
+    }
+
+    /// The sequencer spelling of an animation-crate mode.
+    #[must_use]
+    pub fn from_curve_extrapolation(mode: regia_animation::curve::CurveExtrapolation) -> Self {
+        use regia_animation::curve::CurveExtrapolation as Mode;
+        match mode {
+            Mode::Hold => Self::Hold,
+            Mode::Linear => Self::Linear,
+            Mode::Loop => Self::Loop,
+            Mode::LoopWithOffset => Self::LoopWithOffset,
+            Mode::PingPong => Self::PingPong,
+        }
+    }
+}
+
+fn is_zero_f32(x: &f32) -> bool {
+    *x == 0.0
+}
+
+fn is_zero_u64(x: &u64) -> bool {
+    *x == 0
+}
+
+/// One particle-effect section on a [`Channel::Effect`] track (v7, ADR-14432).
+///
+/// Plays a `.vfx.ron` effect over `[start, end)` with a deterministic [`seed`](Self::seed) so
+/// scrubbing to any time `t` reproduces the simulation state at `offset + (t - start)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectSection {
+    /// Project-relative path or library name of the `.vfx.ron` effect (non-empty).
+    pub effect: String,
+    /// Start time on the master clock, seconds (zero or more).
+    pub start: f32,
+    /// End time on the master clock, seconds (strictly after `start`).
+    pub end: f32,
+    /// Start offset into the effect simulation, seconds (zero or more). Left out when zero.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub offset: f32,
+    /// Deterministic simulation seed. Left out when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub seed: u64,
+    /// Optional per-section scalar parameter overrides keyed by effect parameter name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub float_params: std::collections::BTreeMap<String, f32>,
+    /// Optional per-section RGBA color parameter overrides keyed by effect parameter name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub color_params: std::collections::BTreeMap<String, [f32; 4]>,
+}
+
+impl EffectSection {
+    /// An effect section over `[start, end)` with default offset, seed 0 and no overrides.
+    #[must_use]
+    pub fn new(effect: impl Into<String>, start: f32, end: f32) -> Self {
+        Self {
+            effect: effect.into(),
+            start,
+            end,
+            offset: 0.0,
+            seed: 0,
+            float_params: std::collections::BTreeMap::new(),
+            color_params: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Deterministic simulation time at sequence time `time`, seconds.
+    #[must_use]
+    pub fn sim_time(&self, time: f64) -> f64 {
+        f64::from(self.offset) + (time - f64::from(self.start))
+    }
+}
+
+/// A collapsible folder grouping tracks in the timeline (v7, ADR-14432).
+///
+/// Folders may nest via [`parent`](Self::parent). Muting or soloing a folder applies to every
+/// track inside it and its descendant folders.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackFolder {
+    /// Unique, non-empty folder name.
+    pub name: String,
+    /// Optional parent folder name (`None`: top-level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Whether the folder is collapsed in the timeline UI.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+    /// `true` mutes every track in this folder and its descendants.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted: bool,
+    /// `true` solos this folder's tracks when playback evaluates solo groups.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub solo: bool,
+}
+
+impl TrackFolder {
+    /// A top-level, expanded, unmuted, non-solo folder named `name`.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            parent: None,
+            collapsed: false,
+            muted: false,
+            solo: false,
+        }
+    }
+}
+
 /// The keys of a [`Track`]: one kind of value, keyed over the master clock. A track cannot mix
 /// kinds; two properties need two tracks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -793,6 +964,10 @@ pub enum Channel {
     /// its time (`SequenceEventFired`, like markers). `target` is optional (the binding the event
     /// is about; empty for a sequence-wide event); `property` is unused.
     Event(Vec<EventKey>),
+    /// Particle-effect sections (v7, ADR-14432): start, stop and deterministically scrub a
+    /// `.vfx.ron` effect on the master clock. `target` is optional (entity binding for attachment;
+    /// empty plays unbound); `property` is unused.
+    Effect(Vec<EffectSection>),
 }
 
 /// One key of an event track (v6, ADR-8105): playback crossing `time` fires `event` with
@@ -822,7 +997,7 @@ impl EventKey {
 
 impl Channel {
     /// The channel's kind as written in the file (`Float`, `Vec3`, `Bool`, `Clip`, `Audio`,
-    /// `Sub`, `Video`, `Event`).
+    /// `Sub`, `Video`, `Event`, `Effect`).
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -834,6 +1009,7 @@ impl Channel {
             Self::Sub(_) => "Sub",
             Self::Video(_) => "Video",
             Self::Event(_) => "Event",
+            Self::Effect(_) => "Effect",
         }
     }
 
@@ -855,6 +1031,7 @@ impl Channel {
             Self::Sub(s) => s.len(),
             Self::Video(s) => s.len(),
             Self::Event(k) => k.len(),
+            Self::Effect(s) => s.len(),
         }
     }
 
@@ -889,6 +1066,18 @@ pub struct Track {
     /// `seq_track_locked`). Playback ignores it. Left out of the file when `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// Optional folder name in [`Sequence::folders`] that groups this track (v7, ADR-14432).
+    /// Left out of the file when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// How a keyed float or vec3 track behaves before its first key (v7, ADR-14432). Left out
+    /// when [`CurveExtrap::Hold`].
+    #[serde(default, skip_serializing_if = "CurveExtrap::is_hold")]
+    pub pre_extrap: CurveExtrap,
+    /// How a keyed float or vec3 track behaves after its last key (v7, ADR-14432). Left out
+    /// when [`CurveExtrap::Hold`].
+    #[serde(default, skip_serializing_if = "CurveExtrap::is_hold")]
+    pub post_extrap: CurveExtrap,
 }
 
 /// A named instant on the master clock, fired when playback crosses its time.
@@ -992,6 +1181,10 @@ pub struct Sequence {
     /// of a saved file) keeps the derived length of v6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<f32>,
+    /// Optional track folders grouping tracks for collapse, mute and solo (v7, ADR-14432). Left
+    /// out of a saved file when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<TrackFolder>,
 }
 
 /// `true` for `false` (a serde skip helper).
@@ -1081,6 +1274,7 @@ impl Default for Sequence {
             spawnables: Vec::new(),
             restore_on_stop: false,
             length: None,
+            folders: Vec::new(),
         }
     }
 }
@@ -1136,6 +1330,39 @@ impl Sequence {
         if !(self.fps.is_finite() && self.fps > 0.0 && self.fps <= 1000.0) {
             return invalid(format!("fps {} must be in (0, 1000]", self.fps));
         }
+        let mut folder_parents: std::collections::BTreeMap<&str, Option<&str>> =
+            std::collections::BTreeMap::new();
+        for folder in &self.folders {
+            if folder.name.is_empty() {
+                return invalid("a track folder has an empty name".into());
+            }
+            if folder_parents
+                .insert(folder.name.as_str(), folder.parent.as_deref())
+                .is_some()
+            {
+                return invalid(format!("duplicate track folder name `{}`", folder.name));
+            }
+        }
+        for folder in &self.folders {
+            let mut cursor = folder.parent.as_deref();
+            let mut visited = std::collections::BTreeSet::new();
+            visited.insert(folder.name.as_str());
+            while let Some(parent) = cursor {
+                if !folder_parents.contains_key(parent) {
+                    return invalid(format!(
+                        "track folder `{}`: unknown parent folder `{parent}`",
+                        folder.name
+                    ));
+                }
+                if !visited.insert(parent) {
+                    return invalid(format!(
+                        "track folder `{}`: parent chain contains a cycle",
+                        folder.name
+                    ));
+                }
+                cursor = folder_parents[parent];
+            }
+        }
         let mut names = std::collections::BTreeSet::new();
         for track in &self.tracks {
             if track.name.is_empty() {
@@ -1143,6 +1370,11 @@ impl Sequence {
             }
             if !names.insert(track.name.as_str()) {
                 return invalid(format!("duplicate track name `{}`", track.name));
+            }
+            if let Some(folder) = &track.folder
+                && !folder_parents.contains_key(folder.as_str())
+            {
+                return invalid(format!("track `{}`: unknown folder `{folder}`", track.name));
             }
             track.validate()?;
         }
@@ -1393,6 +1625,47 @@ impl Track {
                 Ok(())
             }
             Channel::Event(keys) => check_event_keys(name, keys),
+            Channel::Effect(sections) => {
+                check_sections(name, "Effect", sections.len())?;
+                for s in sections {
+                    let at = format!("track `{name}`: Effect section `{}` at {}", s.effect, s.start);
+                    check_span(&at, s.start, s.end)?;
+                    if s.effect.is_empty() {
+                        return Err(SequenceError::Invalid(format!("{at}: effect path is empty")));
+                    }
+                    if !(s.offset.is_finite() && s.offset >= 0.0) {
+                        return Err(SequenceError::Invalid(format!(
+                            "{at}: offset {} must be zero or more",
+                            s.offset
+                        )));
+                    }
+                    for (param, value) in &s.float_params {
+                        if param.is_empty() {
+                            return Err(SequenceError::Invalid(format!(
+                                "{at}: float parameter override has an empty name"
+                            )));
+                        }
+                        if !value.is_finite() {
+                            return Err(SequenceError::Invalid(format!(
+                                "{at}: float parameter `{param}` value {value} must be finite"
+                            )));
+                        }
+                    }
+                    for (param, value) in &s.color_params {
+                        if param.is_empty() {
+                            return Err(SequenceError::Invalid(format!(
+                                "{at}: color parameter override has an empty name"
+                            )));
+                        }
+                        if !value.iter().all(|c| c.is_finite()) {
+                            return Err(SequenceError::Invalid(format!(
+                                "{at}: color parameter `{param}` has a non-finite component"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1680,6 +1953,9 @@ pub fn sequence_schema_fingerprint() -> String {
         serde_variant_names::<VideoScreenSlot>(),
         serde_field_names::<Spawnable>(),
         serde_variant_names::<TimeScaleMode>(),
+        serde_field_names::<TrackFolder>(),
+        serde_field_names::<EffectSection>(),
+        serde_variant_names::<CurveExtrap>(),
     ])
 }
 
@@ -1700,6 +1976,9 @@ pub(crate) mod fixtures {
             ]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }
     }
 
@@ -1850,6 +2129,9 @@ mod tests {
             ]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         });
         seq.markers[0].payload = "cue:ambient".into();
         seq.validate().expect("valid");
@@ -2157,6 +2439,9 @@ mod tests {
                     keys,
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 }],
                 vec![],
             )
@@ -2345,6 +2630,9 @@ mod tests {
                     keys: Channel::Audio(vec![s]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 }],
                 vec![],
             )
@@ -2403,6 +2691,9 @@ mod tests {
                     keys: Channel::Sub(vec![s]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 }],
                 vec![],
             )
@@ -2508,6 +2799,9 @@ mod tests {
                 keys: Channel::Video(vec![s]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };

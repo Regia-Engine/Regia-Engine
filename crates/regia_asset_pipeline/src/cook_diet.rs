@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cook diet rules (DO27-absorb row C-04, ADR-8461): per-glob texture edge caps, a triangle ceiling
+//! Cook diet rules (partner-absorb row C-04, ADR-8461): per-glob texture edge caps, a triangle ceiling
 //! that drops the finest LODs of the largest meshes, and deterministic picks among asset variants.
 //! Read from `Regia.toml`:
 //!
@@ -40,14 +40,11 @@
 //!
 //! A variant group is the set of files a `variants` glob matches inside one folder (a sub-asset
 //! goes with its file). `first` keeps the first path in byte order; `seeded` keeps
-//! `fnv1a32(folder) % members` with `seed = 0` (the rule DO27's release diet used for scatter
+//! `fnv1a32(folder) % members` with `seed = 0` (the rule a partner game's release diet used for scatter
 //! props), and mixes a non-zero seed into the hash first
 //! ([`variant_index`](crate::cook_diet::variant_index)). A left-out variant that a shipped asset
 //! depends on is kept and reported (`diet_variant_referenced`).
 //!
-//! Requirements source: DO27's release diet tool (`shell-regia/tools/pack_diet.py`, regia-absorb-4
-//! `c9513623f`, requirements only, not copied): the 2048/4096 edge caps by folder, the
-//! 1 500 000-triangle LOD ceiling, the hashed prop pick, and the pre-rename catalog path rule.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,10 +55,10 @@ use regia_asset::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The default triangle ceiling of a `[content.diet]` table: DO27's LOD ceiling.
+/// The default triangle ceiling of a `[content.diet]` table: a partner game's LOD ceiling.
 pub const DEFAULT_MAX_TRIANGLES: u64 = 1_500_000;
 
-/// The default edge cap of a `[content.diet]` table for textures no glob matches: DO27's hero cap.
+/// The default edge cap of a `[content.diet]` table for textures no glob matches: a partner game's hero cap.
 pub const DEFAULT_MAX_EDGE: u32 = 4096;
 
 /// The report [`plan_diet`]'s caller writes beside a profile's pak.

@@ -150,6 +150,10 @@ pub(crate) struct GpuMaterial {
     pub sss: [f32; 4],
     /// Subsurface: scattered share per channel, 0.
     pub sss_tint: [f32; 4],
+    /// `KHR_materials_specular`: colour rgb, factor (`[1.0; 4]` is the plain IOR dielectric).
+    pub specular: [f32; 4],
+    /// `KHR_materials_sheen`: colour rgb and the clamped perceptual roughness (rgb 0 = off).
+    pub sheen: [f32; 4],
 }
 
 /// `Light` in `pt.wgsl`.
@@ -931,6 +935,15 @@ pub(crate) fn pack_with(scene: &PtScene, mut cache: Option<&mut PtCache>) -> Res
             graph: [NONE, 0, 0, 0],
             sss: [0.0; 4],
             sss_tint: [0.0; 4],
+            specular: m.specular.lanes(),
+            sheen: m.sheen.fabric().map_or([0.0; 4], |f| {
+                [
+                    f.color[0].clamp(0.0, 1.0),
+                    f.color[1].clamp(0.0, 1.0),
+                    f.color[2].clamp(0.0, 1.0),
+                    f.roughness.min(1.0),
+                ]
+            }),
         })
         .collect();
     let mut textures: Vec<u32> = vec![0; tex_count * 4];
@@ -1460,7 +1473,7 @@ fn pack_media(media: &crate::scene::PtMedia, env: &mut Vec<f32>) -> Result<(u32,
 }
 
 /// `env` words of the cloud field (`CLOUD_*` word indices in the shader).
-const CLOUD_WORDS: usize = 28;
+const CLOUD_WORDS: usize = 29;
 
 /// The cloud field into `env` and its texels into `textures` (appended after the scene's own, so
 /// no texture moves). Returns (1 when present, `env` offset).
@@ -1468,8 +1481,8 @@ const CLOUD_WORDS: usize = 28;
 /// Words: base y, top y, extinction, coverage; drift x, z, weather tile, weather texels; shape
 /// tile, detail tile, erosion, breakup; breakup tile, curl swirl (m), curl tile, planet radius;
 /// albedo, first g, second g, first weight; majorant, uniform density (< 0: noise), then the
-/// `textures` offsets of the weather map, shape, detail and curl volumes as raw bits, and the two
-/// noise edge sizes.
+/// `textures` offsets of the weather map, shape, detail and curl volumes as raw bits, the two
+/// noise edge sizes, and the wave density's band period (0: none, ADR-3252).
 fn pack_clouds(
     field: Option<&crate::scene::PtCloudField>,
     env: &mut Vec<f32>,
@@ -1517,6 +1530,19 @@ fn pack_clouds(
             let d = d.clamp(0.0, 1.0);
             (d, d)
         }
+        PtCloudDensity::Waves { peak, period_m } => {
+            if !peak.is_finite() || !period_m.is_finite() || period_m <= 0.0 {
+                return Err(PtError::Scene(
+                    "cloud field waves need a finite peak and a period above 0".into(),
+                ));
+            }
+            let d = peak.clamp(0.0, 1.0);
+            (d, d)
+        }
+    };
+    let wave_period = match field.density {
+        PtCloudDensity::Waves { period_m, .. } => period_m,
+        _ => 0.0,
     };
     let mut volume = |rgba: &[u8]| -> f32 {
         let at = textures.len() as u32;
@@ -1570,6 +1596,7 @@ fn pack_clouds(
         curl_at,
         regia_render::SHAPE_NOISE_SIZE as f32,
         regia_render::CURL_SIZE as f32,
+        wave_period,
     ];
     let offset = env.len() as u32;
     env.extend_from_slice(&words);
@@ -1763,7 +1790,9 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 film,
                 graph,
                 sss,
-                sss_tint
+                sss_tint,
+                specular,
+                sheen
             }
         ),
         contract_row!(
@@ -1944,6 +1973,8 @@ mod tests {
             ("graph", offset_of!(GpuMaterial, graph)),
             ("sss", offset_of!(GpuMaterial, sss)),
             ("sss_tint", offset_of!(GpuMaterial, sss_tint)),
+            ("specular", offset_of!(GpuMaterial, specular)),
+            ("sheen", offset_of!(GpuMaterial, sheen)),
         ] {
             assert_eq!(
                 row.members.iter().find(|(m, _)| *m == name).map(|(_, o)| *o),
@@ -1956,7 +1987,7 @@ mod tests {
     #[test]
     fn struct_sizes_match_the_shader() {
         assert_eq!(std::mem::size_of::<GpuInstance>(), 128);
-        assert_eq!(std::mem::size_of::<GpuMaterial>(), 240);
+        assert_eq!(std::mem::size_of::<GpuMaterial>(), 272);
         assert_eq!(std::mem::size_of::<GpuLight>(), 80);
         // + `probe`, `probe_f` (probe mode), + the six `extra_sun` rows (ADR-7254).
         assert_eq!(std::mem::size_of::<Globals>(), 38 * 16);

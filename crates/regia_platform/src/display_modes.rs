@@ -4,7 +4,8 @@
 //! [`WindowMode`] into the winit fullscreen call through [`plan_fullscreen`].
 //!
 //! Three fullscreen kinds exist. Borderless ([`WindowMode::BorderlessFullscreen`], the default
-//! fullscreen) covers the current monitor at its desktop mode. Exclusive
+//! fullscreen) covers a monitor at its desktop mode: the one [`Window::monitor`](crate::Window)
+//! selects ([`MonitorSelector`], resolved by [`resolve_monitor`]), else the current one. Exclusive
 //! ([`WindowMode::ExclusiveFullscreen`]) switches a monitor to a chosen [`VideoModeInfo`]
 //! ([`choose_video_mode`] picks the closest one the monitor offers). Where exclusive is not
 //! available (Wayland, which has no protocol for a client to change the output mode; Android,
@@ -23,7 +24,9 @@ pub const EXCLUSIVE_UNAVAILABLE_WAYLAND: &str = "exclusive_unavailable_wayland";
 /// Fallback code: exclusive fullscreen was asked for on a platform whose window is always the
 /// whole screen (Android); the window stays fullscreen as it is.
 pub const EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW: &str = "exclusive_unavailable_fixed_window";
-/// Fallback code: the OS reported no monitor, so there is no mode to switch to; applied as borderless.
+/// Fallback code: the OS reported no monitor. [`plan_fullscreen`] no longer produces it: with no
+/// monitor listed every fullscreen request is refused with [`FULLSCREEN_NO_MONITOR`], because a
+/// borderless window needs an output. Kept so a host that matches on it still builds.
 pub const EXCLUSIVE_NO_MONITOR: &str = "exclusive_no_monitor";
 /// Fallback code: the monitor reported no video modes; applied as borderless.
 pub const EXCLUSIVE_NO_VIDEO_MODES: &str = "exclusive_no_video_modes";
@@ -32,8 +35,70 @@ pub const EXCLUSIVE_NO_VIDEO_MODES: &str = "exclusive_no_video_modes";
 /// applied as borderless instead of letting winit's asserting switch fail.
 pub const EXCLUSIVE_MODE_REFUSED: &str = "exclusive_mode_refused";
 /// Note code: the requested monitor is not in the list (unplugged, renamed); the window's
-/// current monitor is used instead.
+/// current monitor is used instead, else the primary, else the first listed.
 pub const MONITOR_NOT_FOUND: &str = "monitor_not_found";
+/// Refusal code: fullscreen was asked for while the OS listed no monitor. The window keeps its
+/// mode (a fullscreen request without an output lets the compositor pick any monitor), and the
+/// request is planned again when the mode or the monitor selection changes.
+pub const FULLSCREEN_NO_MONITOR: &str = "fullscreen_no_monitor";
+
+/// Which monitor a fullscreen window covers ([`Window::monitor`](crate::Window)). A selection
+/// that matches no listed monitor falls back to the window's current monitor, then the primary,
+/// then the first listed, with [`MONITOR_NOT_FOUND`] ([`resolve_monitor`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Reflect)]
+#[reflect(Default)]
+pub enum MonitorSelector {
+    /// The monitor the window is on (before it opens: the primary, else the first listed).
+    #[default]
+    Current,
+    /// The OS's primary monitor. Wayland names no primary output, so there it is the current
+    /// monitor (`monitor_not_found` is noted).
+    Primary,
+    /// The first monitor with this OS name, as [`MonitorInfo::name`] and `display.list_monitors`
+    /// report it (`DP-1` on Wayland and X11, `\\.\DISPLAY1` on Windows).
+    ByName(String),
+    /// An index into [`Monitors::monitors`], in the OS's order. Indices can change when a monitor
+    /// is plugged in or out; a name is stable across that.
+    ByIndex(u32),
+}
+
+impl MonitorSelector {
+    /// The selector's kind as a protocol name: `current`, `primary`, `name` or `index`.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Primary => "primary",
+            Self::ByName(_) => "name",
+            Self::ByIndex(_) => "index",
+        }
+    }
+}
+
+/// The index in `monitors` a fullscreen window covers for `selector` (`None` is
+/// [`MonitorSelector::Current`]), and [`MONITOR_NOT_FOUND`] when the selection matched no monitor
+/// and the fallback was used. `current` is the index of the window's monitor, when known. The
+/// fallback is the current monitor, then the primary, then the first listed. `None` only when
+/// `monitors` is empty.
+#[must_use]
+pub fn resolve_monitor(
+    selector: Option<&MonitorSelector>,
+    monitors: &[MonitorInfo],
+    current: Option<usize>,
+) -> Option<(usize, Option<&'static str>)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let primary = monitors.iter().position(|m| m.primary);
+    let fallback = current.filter(|&i| i < monitors.len()).or(primary).unwrap_or(0);
+    let found = match selector.unwrap_or(&MonitorSelector::Current) {
+        MonitorSelector::Current => return Some((fallback, None)),
+        MonitorSelector::Primary => primary,
+        MonitorSelector::ByName(name) => monitors.iter().position(|m| m.name.as_deref() == Some(name)),
+        MonitorSelector::ByIndex(index) => usize::try_from(*index).ok().filter(|&i| i < monitors.len()),
+    };
+    Some(found.map_or((fallback, Some(MONITOR_NOT_FOUND)), |index| (index, None)))
+}
 
 /// One video mode a monitor offers, as the OS reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -109,6 +174,18 @@ impl Monitors {
     pub fn current_refresh_hz(&self) -> Option<f32> {
         let mhz = self.monitors.get(self.current()?)?.refresh_millihertz?;
         (mhz > 0).then(|| mhz as f32 / 1000.0)
+    }
+
+    /// The refresh period of the monitor the primary window is on, from its current mode
+    /// (ADR-14604): the time between two scanouts, which a frame pacer schedules against. Computed
+    /// from the reported millihertz rate in nanoseconds (rounded), so a 59.94 Hz mode gives
+    /// 16 683 350 ns rather than a rounded 60 Hz period. `None` when [`Self::current_refresh_hz`] is.
+    /// The renderer's present timing (`regia_render::present_timing`) prefers the display driver's
+    /// own period when it reports one.
+    #[must_use]
+    pub fn current_refresh_period(&self) -> Option<std::time::Duration> {
+        let mhz = self.monitors.get(self.current()?)?.refresh_millihertz?;
+        refresh_period_from_millihertz(mhz)
     }
 
     /// The index of the first monitor named `name`.
@@ -210,10 +287,13 @@ pub fn choose_video_mode_on(
 pub enum FullscreenPlan {
     /// A normal window.
     Windowed,
-    /// Borderless fullscreen on the current monitor. `fallback` says why an exclusive request
-    /// was applied this way (an `EXCLUSIVE_*` code), `None` when borderless was asked for.
+    /// Borderless fullscreen on `monitor` at its desktop mode. `fallback` says why an exclusive
+    /// request was applied this way (an `EXCLUSIVE_*` code) or that the selected monitor was not
+    /// found ([`MONITOR_NOT_FOUND`]); `None` when borderless was asked for and planned as asked.
     Borderless {
-        /// Why exclusive became borderless.
+        /// Index into the monitor list.
+        monitor: usize,
+        /// Why exclusive became borderless, or [`MONITOR_NOT_FOUND`].
         fallback: Option<&'static str>,
     },
     /// Exclusive fullscreen on `monitor` in its video mode `mode`.
@@ -229,13 +309,20 @@ pub enum FullscreenPlan {
     },
 }
 
-/// Plans a mode request (ADR-10274): `fixed` is a platform whose window is always the whole
-/// screen, `exclusive_unavailable` why the display connection has no exclusive mode
-/// ([`Monitors::exclusive_unavailable`]), `monitors` the monitor list and `current` the index of
-/// the window's monitor. The error is a refusal code ([`WINDOW_MODE_FIXED`]); an exclusive request
-/// that cannot be met falls back to borderless with its code, never an error.
+/// Plans a mode request (ADR-10274): `selector` is [`Window::monitor`](crate::Window), `fixed`
+/// a platform whose window is always the whole screen, `exclusive_unavailable` why the display
+/// connection has no exclusive mode ([`Monitors::exclusive_unavailable`]), `monitors` the monitor
+/// list and `current` the index of the window's monitor.
+///
+/// Every fullscreen plan names a monitor in `monitors`, so the window layer always passes the OS
+/// an output: a borderless request without one lets a Wayland compositor pick any monitor. The
+/// monitor is [`VideoModeRequest::monitor`] for an exclusive request that names one, else
+/// `selector` ([`resolve_monitor`]). The error is a refusal code: [`WINDOW_MODE_FIXED`], or
+/// [`FULLSCREEN_NO_MONITOR`] when the list is empty. An exclusive request that cannot be met falls
+/// back to borderless on the same monitor with its code.
 pub fn plan_fullscreen(
     mode: WindowMode,
+    selector: Option<&MonitorSelector>,
     fixed: bool,
     exclusive_unavailable: Option<&'static str>,
     monitors: &[MonitorInfo],
@@ -244,30 +331,32 @@ pub fn plan_fullscreen(
     let request = match mode {
         WindowMode::Windowed if fixed => return Err(WINDOW_MODE_FIXED),
         WindowMode::Windowed => return Ok(FullscreenPlan::Windowed),
-        WindowMode::BorderlessFullscreen => return Ok(FullscreenPlan::Borderless { fallback: None }),
-        WindowMode::ExclusiveFullscreen(request) => request,
+        WindowMode::BorderlessFullscreen => None,
+        WindowMode::ExclusiveFullscreen(request) => Some(request),
     };
-    let borderless = |code| Ok(FullscreenPlan::Borderless { fallback: Some(code) });
+    let by_index = request.and_then(|r| r.monitor).map(MonitorSelector::ByIndex);
+    let selector = by_index.as_ref().or(selector);
+    let Some((monitor, note)) = resolve_monitor(selector, monitors, current) else {
+        return Err(FULLSCREEN_NO_MONITOR);
+    };
+    let borderless = |code| {
+        Ok(FullscreenPlan::Borderless {
+            monitor,
+            fallback: Some(code),
+        })
+    };
+    let Some(request) = request else {
+        return Ok(FullscreenPlan::Borderless {
+            monitor,
+            fallback: note,
+        });
+    };
     if fixed {
         return borderless(EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW);
     }
     if let Some(code) = exclusive_unavailable {
         return borderless(code);
     }
-    if monitors.is_empty() {
-        return borderless(EXCLUSIVE_NO_MONITOR);
-    }
-    let fallback_monitor = current
-        .filter(|&i| i < monitors.len())
-        .or_else(|| monitors.iter().position(|m| m.primary))
-        .unwrap_or(0);
-    let (monitor, note) = match request.monitor {
-        None => (fallback_monitor, None),
-        Some(i) => match usize::try_from(i).ok().filter(|&i| i < monitors.len()) {
-            Some(i) => (i, None),
-            None => (fallback_monitor, Some(MONITOR_NOT_FOUND)),
-        },
-    };
     let modes = &monitors[monitor].video_modes;
     let desktop = monitors[monitor].physical_size;
     let Some(index) = choose_video_mode_on(modes, desktop, request.size, request.refresh_millihertz) else {
@@ -290,6 +379,20 @@ pub fn plan_fullscreen(
 #[must_use]
 pub fn exclusive_yields_on_focus_loss(windows: bool) -> bool {
     windows
+}
+
+/// The period of a refresh rate given in millihertz, rounded to the nanosecond (ADR-14604).
+/// `None` for a zero rate, which winit reports when the OS gives none.
+#[must_use]
+pub fn refresh_period_from_millihertz(millihertz: u32) -> Option<std::time::Duration> {
+    if millihertz == 0 {
+        return None;
+    }
+    // One period is 1e12 / mHz nanoseconds; half the divisor rounds to nearest in integer math.
+    let mhz = u64::from(millihertz);
+    Some(std::time::Duration::from_nanos(
+        (1_000_000_000_000 + mhz / 2) / mhz,
+    ))
 }
 
 #[cfg(test)]
@@ -439,7 +542,7 @@ mod tests {
             ..VideoModeRequest::default()
         });
         assert!(matches!(
-            plan_fullscreen(request, false, None, &monitors, Some(0)),
+            plan_fullscreen(request, None, false, None, &monitors, Some(0)),
             Ok(FullscreenPlan::Exclusive { mode: 0, .. })
         ));
     }
@@ -459,7 +562,14 @@ mod tests {
         };
         // No monitor named: the current one.
         assert_eq!(
-            plan_fullscreen(request(Some((1920, 1080)), None), false, None, &monitors, Some(1)),
+            plan_fullscreen(
+                request(Some((1920, 1080)), None),
+                None,
+                false,
+                None,
+                &monitors,
+                Some(1)
+            ),
             Ok(FullscreenPlan::Exclusive {
                 monitor: 1,
                 mode: 1,
@@ -469,7 +579,7 @@ mod tests {
         );
         // A named monitor.
         assert_eq!(
-            plan_fullscreen(request(None, Some(0)), false, None, &monitors, Some(1)),
+            plan_fullscreen(request(None, Some(0)), None, false, None, &monitors, Some(1)),
             Ok(FullscreenPlan::Exclusive {
                 monitor: 0,
                 mode: 1,
@@ -479,7 +589,7 @@ mod tests {
         );
         // A monitor that is gone: the current one, with the note.
         assert_eq!(
-            plan_fullscreen(request(None, Some(7)), false, None, &monitors, Some(1)),
+            plan_fullscreen(request(None, Some(7)), None, false, None, &monitors, Some(1)),
             Ok(FullscreenPlan::Exclusive {
                 monitor: 1,
                 mode: 0,
@@ -491,11 +601,11 @@ mod tests {
         let mut with_primary = monitors.clone();
         with_primary[1].primary = true;
         assert!(matches!(
-            plan_fullscreen(request(None, None), false, None, &with_primary, None),
+            plan_fullscreen(request(None, None), None, false, None, &with_primary, None),
             Ok(FullscreenPlan::Exclusive { monitor: 1, .. })
         ));
         assert!(matches!(
-            plan_fullscreen(request(None, None), false, None, &monitors, None),
+            plan_fullscreen(request(None, None), None, false, None, &monitors, None),
             Ok(FullscreenPlan::Exclusive { monitor: 0, .. })
         ));
     }
@@ -508,47 +618,60 @@ mod tests {
         assert_eq!(
             plan_fullscreen(
                 exclusive,
+                None,
                 false,
                 Some(EXCLUSIVE_UNAVAILABLE_WAYLAND),
                 &monitors,
                 Some(0)
             ),
             Ok(FullscreenPlan::Borderless {
+                monitor: 0,
                 fallback: Some(EXCLUSIVE_UNAVAILABLE_WAYLAND)
             })
         );
         // Android: the window is the screen already.
         assert_eq!(
-            plan_fullscreen(exclusive, true, None, &monitors, Some(0)),
+            plan_fullscreen(exclusive, None, true, None, &monitors, Some(0)),
             Ok(FullscreenPlan::Borderless {
+                monitor: 0,
                 fallback: Some(EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW)
             })
         );
-        // No monitor, or a monitor without modes.
+        // No monitor: refused, since a borderless window needs an output; a monitor without
+        // modes: borderless on it.
         assert_eq!(
-            plan_fullscreen(exclusive, false, None, &[], None),
-            Ok(FullscreenPlan::Borderless {
-                fallback: Some(EXCLUSIVE_NO_MONITOR)
-            })
+            plan_fullscreen(exclusive, None, false, None, &[], None),
+            Err(FULLSCREEN_NO_MONITOR)
         );
         assert_eq!(
-            plan_fullscreen(exclusive, false, None, &[monitor("X", vec![])], Some(0)),
+            plan_fullscreen(exclusive, None, false, None, &[monitor("X", vec![])], Some(0)),
             Ok(FullscreenPlan::Borderless {
+                monitor: 0,
                 fallback: Some(EXCLUSIVE_NO_VIDEO_MODES)
             })
         );
         // Windowed and borderless plan as before; windowed is refused where the window is fixed.
         assert_eq!(
-            plan_fullscreen(WindowMode::Windowed, true, None, &monitors, Some(0)),
+            plan_fullscreen(WindowMode::Windowed, None, true, None, &monitors, Some(0)),
             Err(WINDOW_MODE_FIXED)
         );
         assert_eq!(
-            plan_fullscreen(WindowMode::Windowed, false, None, &monitors, Some(0)),
+            plan_fullscreen(WindowMode::Windowed, None, false, None, &monitors, Some(0)),
             Ok(FullscreenPlan::Windowed)
         );
         assert_eq!(
-            plan_fullscreen(WindowMode::BorderlessFullscreen, true, None, &monitors, Some(0)),
-            Ok(FullscreenPlan::Borderless { fallback: None })
+            plan_fullscreen(
+                WindowMode::BorderlessFullscreen,
+                None,
+                true,
+                None,
+                &monitors,
+                Some(0)
+            ),
+            Ok(FullscreenPlan::Borderless {
+                monitor: 0,
+                fallback: None
+            })
         );
     }
 
@@ -571,6 +694,38 @@ mod tests {
         );
         list.monitors[1].refresh_millihertz = Some(0);
         assert_eq!(list.current_refresh_hz(), None, "zero is no rate");
+    }
+
+    /// ADR-14604: the refresh period of the primary window's monitor, from its current mode.
+    #[test]
+    fn the_current_monitors_refresh_period_comes_from_its_mode() {
+        use std::time::Duration;
+        let mut list = Monitors {
+            monitors: vec![monitor("DP-1", vec![]), monitor("eDP-1", vec![])],
+            ..Monitors::default()
+        };
+        assert_eq!(list.current_refresh_period(), None, "no current monitor yet");
+        list.monitors[0].refresh_millihertz = Some(144_000);
+        list.monitors[1].current = true;
+        assert_eq!(list.current_refresh_period(), None, "the OS gave no rate for it");
+        list.monitors[1].refresh_millihertz = Some(59_940);
+        assert_eq!(
+            list.current_refresh_period(),
+            Some(Duration::from_nanos(16_683_350)),
+            "an NTSC-rate mode keeps its fractional period"
+        );
+        list.monitors[1].refresh_millihertz = Some(90_000);
+        assert_eq!(
+            list.current_refresh_period(),
+            Some(Duration::from_nanos(11_111_111))
+        );
+        list.monitors[1].refresh_millihertz = Some(0);
+        assert_eq!(list.current_refresh_period(), None, "zero is no rate");
+        assert_eq!(
+            refresh_period_from_millihertz(60_000),
+            Some(Duration::from_nanos(16_666_667)),
+            "rounded to the nearest nanosecond"
+        );
     }
 
     #[test]
@@ -598,6 +753,7 @@ mod tests {
             EXCLUSIVE_NO_VIDEO_MODES,
             EXCLUSIVE_MODE_REFUSED,
             MONITOR_NOT_FOUND,
+            FULLSCREEN_NO_MONITOR,
         ] {
             assert!(
                 code.bytes()
@@ -605,6 +761,137 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// Borderless fullscreen with `MonitorSelector::ByName("B")` resolves to monitor B, and every
+    /// fullscreen plan names a monitor, so the window layer never sends a fullscreen request
+    /// without an output.
+    #[test]
+    fn borderless_on_a_named_monitor_resolves_to_it() {
+        let monitors = [
+            monitor("A", vec![mode(1920, 1080, 60_000)]),
+            monitor("B", vec![mode(2560, 1440, 144_000)]),
+        ];
+        let by_name = MonitorSelector::ByName("B".into());
+        assert_eq!(
+            plan_fullscreen(
+                WindowMode::BorderlessFullscreen,
+                Some(&by_name),
+                false,
+                None,
+                &monitors,
+                Some(0)
+            ),
+            Ok(FullscreenPlan::Borderless {
+                monitor: 1,
+                fallback: None
+            })
+        );
+        assert_eq!(
+            resolve_monitor(Some(&by_name), &monitors, Some(0)),
+            Some((1, None))
+        );
+        // By index, primary and current.
+        let mut with_primary = monitors.clone();
+        with_primary[1].primary = true;
+        assert_eq!(
+            resolve_monitor(Some(&MonitorSelector::ByIndex(0)), &with_primary, Some(1)),
+            Some((0, None))
+        );
+        assert_eq!(
+            resolve_monitor(Some(&MonitorSelector::Primary), &with_primary, Some(0)),
+            Some((1, None))
+        );
+        assert_eq!(
+            resolve_monitor(Some(&MonitorSelector::Current), &with_primary, Some(0)),
+            Some((0, None))
+        );
+        assert_eq!(resolve_monitor(None, &with_primary, None), Some((1, None)));
+        // A selector that matches nothing: the current monitor, then the primary, then the first,
+        // with the note.
+        let gone = MonitorSelector::ByName("C".into());
+        assert_eq!(
+            resolve_monitor(Some(&gone), &monitors, Some(1)),
+            Some((1, Some(MONITOR_NOT_FOUND)))
+        );
+        assert_eq!(
+            resolve_monitor(Some(&MonitorSelector::ByIndex(9)), &with_primary, None),
+            Some((1, Some(MONITOR_NOT_FOUND)))
+        );
+        assert_eq!(
+            resolve_monitor(Some(&MonitorSelector::Primary), &monitors, None),
+            Some((0, Some(MONITOR_NOT_FOUND)))
+        );
+        assert_eq!(resolve_monitor(None, &[], None), None);
+
+        // Every plan path that goes fullscreen carries a monitor index into the list it was given;
+        // with no monitor listed, fullscreen is refused rather than sent without an output.
+        let exclusive = |monitor| {
+            WindowMode::ExclusiveFullscreen(VideoModeRequest {
+                size: None,
+                refresh_millihertz: None,
+                monitor,
+            })
+        };
+        let selectors = [
+            None,
+            Some(MonitorSelector::Current),
+            Some(MonitorSelector::Primary),
+            Some(by_name.clone()),
+            Some(gone.clone()),
+            Some(MonitorSelector::ByIndex(7)),
+        ];
+        let lists: [&[MonitorInfo]; 3] = [&monitors, &with_primary, &[monitor("X", vec![])]];
+        for mode in [
+            WindowMode::BorderlessFullscreen,
+            exclusive(None),
+            exclusive(Some(1)),
+            exclusive(Some(5)),
+        ] {
+            for selector in &selectors {
+                for fixed in [false, true] {
+                    for unavailable in [None, Some(EXCLUSIVE_UNAVAILABLE_WAYLAND)] {
+                        for list in lists {
+                            for current in [None, Some(0), Some(1)] {
+                                let plan = plan_fullscreen(
+                                    mode,
+                                    selector.as_ref(),
+                                    fixed,
+                                    unavailable,
+                                    list,
+                                    current,
+                                );
+                                let monitor = match plan {
+                                    Ok(FullscreenPlan::Borderless { monitor, .. })
+                                    | Ok(FullscreenPlan::Exclusive { monitor, .. }) => monitor,
+                                    other => panic!("{mode:?} {selector:?}: {other:?}"),
+                                };
+                                assert!(monitor < list.len(), "{mode:?} {selector:?} {monitor}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                plan_fullscreen(mode, None, false, None, &[], None),
+                Err(FULLSCREEN_NO_MONITOR)
+            );
+        }
+        // A Wayland exclusive request falls back to borderless on the selected monitor.
+        assert_eq!(
+            plan_fullscreen(
+                exclusive(None),
+                Some(&by_name),
+                false,
+                Some(EXCLUSIVE_UNAVAILABLE_WAYLAND),
+                &monitors,
+                Some(0)
+            ),
+            Ok(FullscreenPlan::Borderless {
+                monitor: 1,
+                fallback: Some(EXCLUSIVE_UNAVAILABLE_WAYLAND)
+            })
+        );
     }
 
     #[test]

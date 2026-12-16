@@ -636,7 +636,7 @@ fn write_glb(name: &str, glb: &[u8]) -> PathBuf {
 }
 
 #[test]
-fn hero_class_has_the_do27_hull_budget() {
+fn hero_class_has_the_partner_hull_budget() {
     assert_eq!(ModelClass::from_name("hero"), Some(ModelClass::Hero));
     assert_eq!(ModelClass::Hero.name(), "hero");
     let limits = ModelClass::Hero.limits();

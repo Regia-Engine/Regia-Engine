@@ -29,6 +29,9 @@ fn float_track(name: &str, keys: &[(f32, f32)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -44,6 +47,9 @@ fn vec3_track(name: &str, keys: &[(f32, [f32; 3])]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -907,6 +913,9 @@ fn sections_world() -> (World, Entity) {
         }]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world_with(sequence)
 }
@@ -1483,6 +1492,9 @@ fn audio_track(name: &str, spans: &[(f32, f32)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -1649,6 +1661,9 @@ fn event_track(name: &str, keys: &[(f32, &str)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -2493,6 +2508,9 @@ fn the_waveform_cache_decodes_each_sound_once_and_follows_the_zoom() {
         keys: Channel::Audio(vec![spatial_section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     assert_eq!(
         track_kind(&seq.tracks[4]),

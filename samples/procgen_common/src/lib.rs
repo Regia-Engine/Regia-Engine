@@ -259,11 +259,7 @@ pub fn spawn_view(world: &mut World, eye: Vec3, target: Vec3, far: f32) -> Entit
             static_shadow: false,
         },
     ));
-    world.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    world.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     e
 }
 

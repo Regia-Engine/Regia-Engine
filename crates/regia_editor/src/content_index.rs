@@ -53,7 +53,17 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// One indexed asset: its project-relative path and kind.
 pub type IndexedAsset = (String, ContentKind);
 
-type ViewKey = (String, String, u64, u64);
+type ViewKey = (String, String, bool, u64, u64);
+
+/// Whether `rel` lies inside `folder` or any subfolder beneath it (`""` or `"assets"` matches
+/// everything under `assets/`).
+fn in_folder_subtree(rel: &str, folder: &str) -> bool {
+    let folder = folder.trim().trim_end_matches('/');
+    if folder.is_empty() || folder == "assets" {
+        return rel.starts_with("assets/");
+    }
+    rel.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// The last search: its query, the index generation and world-state revision it ran on, and its
 /// hits (asset indices).
@@ -969,9 +979,16 @@ impl ContentIndex {
     /// only the folder's direct children are listed (the same rules as
     /// `ContentBrowserState::visible_assets`). Cached until the folder, search or index changes.
     pub fn visible(&mut self, folder: &str, search: &str) -> Arc<[IndexedAsset]> {
+        self.visible_in(folder, search, false)
+    }
+
+    /// As [`Self::visible`], with an optional flat recursive mode (`flat = true` lists every asset
+    /// in `folder` and all its subfolders, and narrows search/filter hits to that folder subtree).
+    pub fn visible_in(&mut self, folder: &str, search: &str, flat: bool) -> Arc<[IndexedAsset]> {
         let key = (
             folder.to_string(),
             search.to_string(),
+            flat,
             self.generation,
             self.world_rev,
         );
@@ -983,17 +1000,29 @@ impl ContentIndex {
         self.views_built += 1;
         let view: Arc<[IndexedAsset]> = if search.trim().is_empty() {
             self.query_error = None;
-            let prefix = if folder.is_empty() { "assets" } else { folder };
-            match self.children.get(prefix) {
-                Some(ids) => ids.iter().map(|&id| self.assets[id as usize].clone()).collect(),
-                None => Arc::from(Vec::new()),
+            if flat {
+                self.assets
+                    .iter()
+                    .filter(|(rel, _)| in_folder_subtree(rel, folder))
+                    .cloned()
+                    .collect()
+            } else {
+                let prefix = if folder.is_empty() { "assets" } else { folder };
+                match self.children.get(prefix) {
+                    Some(ids) => ids.iter().map(|&id| self.assets[id as usize].clone()).collect(),
+                    None => Arc::from(Vec::new()),
+                }
             }
         } else {
             match AssetQuery::parse(search) {
                 Ok(query) => {
                     self.query_error = None;
                     let hits = self.search(&query);
-                    hits.iter().map(|&id| self.assets[id as usize].clone()).collect()
+                    hits.iter()
+                        .map(|&id| &self.assets[id as usize])
+                        .filter(|(rel, _)| !flat || in_folder_subtree(rel, folder))
+                        .cloned()
+                        .collect()
                 }
                 Err(err) => {
                     self.query_error = Some(err);
@@ -1382,6 +1411,15 @@ pub fn note_changed(world: &mut World, paths: &[PathBuf]) -> usize {
 /// The folder list and the visible assets for the panel this frame: scans when needed and
 /// checks the directory times at most once per [`CHECK_EVERY`].
 pub fn panel_view(world: &mut World, state: &ContentBrowserState) -> (Arc<[String]>, Arc<[IndexedAsset]>) {
+    panel_view_with_flat(world, state, false)
+}
+
+/// As [`panel_view`], listing `state.folder` recursively when `flat` is true.
+pub fn panel_view_with_flat(
+    world: &mut World,
+    state: &ContentBrowserState,
+    flat: bool,
+) -> (Arc<[String]>, Arc<[IndexedAsset]>) {
     // An `engine://` folder lists the read-only engine mount while its chip is on (ADR-10497).
     if let Some(view) = engine_panel_view(world, state) {
         return view;
@@ -1402,7 +1440,7 @@ pub fn panel_view(world: &mut World, state: &ContentBrowserState) -> (Arc<[Strin
     // The panel never reads `.meta` or `.ron` files itself: a worker does (KI-ED-041, ADR-10190).
     index.defer_reads = true;
     index.poll_facts();
-    let visible = index.visible(&state.folder, &search);
+    let visible = index.visible_in(&state.folder, &search, flat);
     index.defer_reads = false;
     (index.folders(), visible)
 }

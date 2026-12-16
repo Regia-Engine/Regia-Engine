@@ -7,8 +7,9 @@
   → `RedrawRequested`).
 - `Window` component on an entity (primary window entity created at startup from `WindowSettings`):
   title, logical size, `WindowMode { Windowed, BorderlessFullscreen, ExclusiveFullscreen(VideoModeRequest) }`
-  (borderless uses the current monitor at its desktop mode; exclusive switches the requested or
-  current monitor to the closest video mode it offers, `choose_video_mode`, and falls back to
+  (borderless uses the monitor `monitor: Option<MonitorSelector>` resolves to, `Current` by default, at its
+  desktop mode, and always names that monitor's handle, never `Borderless(None)`; ADR-14603; exclusive switches
+  the requested or current monitor to the closest video mode it offers, `choose_video_mode`, and falls back to
   borderless with a recorded reason on Wayland and Android, ADR-10274; `Monitors` lists the
   monitors and their modes), `present_mode` (`Vsync`
   default, `VsyncRelaxed`, `Immediate`), resizable, decorations, `cursor_visible`,
@@ -19,16 +20,29 @@
   Changes to the component apply to the OS window in `PostUpdate` (`apply_window_changes`), which is
   pinned to the main thread with `NonSendMarker`: winit's window setters post to the event-loop
   thread and block off it, so a task-pool thread would deadlock the frame loop on Windows.
-  `CursorGrab::Locked` is not supported by winit 0.30.13 on X11 (including Xwayland) and is applied as `Confined` there. On Windows (winit clips the cursor to a 1×1 rect) and Wayland, `Locked` is tried first and the plan steps to `Confined` only when `Locked` returns `NotSupported`; a transient refusal (`Os`, `Ignored`, for example an unfocused window) is returned as-is and the original mode is retried. winit 0.30.13 answers `Locked` and `Confined` alike on Wayland (both `NotSupported` without `zwp_pointer_constraints_v1`, both `Ok` with it) and returns before the compositor accepts the lock, so a compositor refusal of the lock alone is not reported: `cursor_grab_effective=locked` means the lock was requested from the compositor. `CursorGrab::Confined` is not supported on macOS and is applied as `Locked` there. The fallback seam lives behind `platform/<os>.rs` (`plan_cursor_grab`, `resolve_cursor_grab`, `apply_cursor_grab`; ADR-11565). Every grab request ends in a working mode or a typed `CursorGrabError` (`cursor_grab_not_supported`, `cursor_grab_os_error`, `cursor_grab_ignored`), never a silent no-op. `CursorGrabState` on the window entity (and `window.get` / `window.set` in the agent protocol) exposes the effective mode (`cursor_grab_effective`), backend (`cursor_grab_backend`), fallback code (`locked_fallback_confined` / `confined_fallback_locked`), typed error (`cursor_grab_error`) and release-hold flag (`cursor_grab_held`). Transient OS refusals stay pending and are retried on a later frame; final `NotSupported` refusals (such as Android) record the error without retrying every frame.
+  `CursorGrab::Locked` is not supported by winit 0.30.13 on X11 (including Xwayland) and is applied as `Confined` there. On Windows (winit clips the cursor to a 1×1 rect) and Wayland, `Locked` is tried first and the plan steps to `Confined` only when `Locked` returns `NotSupported`; a transient refusal (`Os`, `Ignored`, for example an unfocused window) is returned as-is and the original mode is retried. winit 0.30.13 answers `Locked` and `Confined` alike on Wayland (both `NotSupported` without `zwp_pointer_constraints_v1`, both `Ok` with it) and returns before the compositor accepts the lock, so a compositor refusal of the lock alone is not reported: `cursor_grab_effective=locked` means the lock was requested from the compositor. `CursorGrab::Confined` is not supported on macOS and is applied as `Locked` there. The fallback seam lives behind `platform/<os>.rs` (`plan_cursor_grab`, `resolve_cursor_grab`, `apply_cursor_grab`; ADR-11565). Every grab request ends in a working mode or a typed `CursorGrabError` (`cursor_grab_not_supported`, `cursor_grab_os_error`, `cursor_grab_ignored`), never a silent no-op. `CursorGrabState` on the window entity (and `window.get` / `window.set` in the agent protocol) exposes the effective mode (`cursor_grab_effective`), backend (`cursor_grab_backend`), fallback code (`locked_fallback_confined` / `confined_fallback_locked`), typed error (`cursor_grab_error`) and release-hold flag (`cursor_grab_held`). Transient OS refusals stay pending and are retried on a later frame; final `NotSupported` refusals (such as Android) record the error without retrying every frame. These fallbacks (`locked_fallback_confined` on X11, including Xwayland, and `confined_fallback_locked` on macOS) are the limit of winit 0.30.13, not a missing engine path: X11 has no separate locked grab, and macOS has no confine. The seam's fallback table is the shipping behavior.
 - `CursorRelease` (resource, ADR-7349): while true, `apply_window_changes` asks the OS for a free,
   visible cursor on every window whatever its `Window` component says — the hold is applied once and
   a game that re-writes its grab (every frame, or on focus churn) makes no OS call while it is on.
   The components keep the game's own `cursor_grab` and `cursor_visible`; when the resource turns
   false, the components' current values are re-applied on the next `PostUpdate`. The Steam overlay
   holds it while open (`SteamSettings::release_cursor_on_overlay`, spec 24 § 2).
-- Multiple windows: only the primary window becomes an OS window today (a `Window` entity with no handle is
-  skipped by `apply_window_changes`, ADR-2252); the editor's detached panels need the same.
-  Runtime games normally use one.
+- Multiple windows: every `Window` entity becomes an OS window on desktop (ADR-14074). The primary
+  window is still the one created at startup from `WindowSettings` and marked `PrimaryWindow`. Any other
+  `Window` entity is given its own visible OS window and window id on the next frame, before `PostUpdate`, so
+  `apply_window_changes` and `WindowHandles` see it; `WindowReveal` applies to the primary only. A `Window`
+  that does not yet have a handle is skipped by `apply_window_changes` until that frame. The renderer
+  creates a surface for each new handle and drops the surface of each removed one in `PreUpdate`, so a
+  window opened or closed during play, before or after a suspend and resume, is painted or released on the
+  next frame. Removing the component or despawning the entity closes that OS window. A platform with one
+  fixed window (Android, iOS) keeps the primary OS window only: a further `Window` gets `ExtraWindowRefused`
+  (`window_extra_fixed_platform`) and one warning, and is not created. A failed desktop create gets
+  `window_extra_create_failed` the same way. Neither is retried until the game removes the component.
+  `window.get` lists the extra windows with their refusal (`extra_windows`). Closing a non-primary window
+  does not exit (`ClosePolicy::exit_on_primary_close` applies only to the primary), and nothing closes it by
+  default: the game despawns the entity on that window's `WindowCloseRequested`. Input, focus loss and
+  `pause_on_focus_loss` treat the app as one window, the screen-reader adapter stays on the primary, and a
+  stage change carries the primary only (ADR-14074 Consequences). Runtime games normally use one.
 - Window events become ECS events: `WindowResized`, `WindowScaleFactorChanged`, `WindowFocused`,
   `WindowCloseRequested` (default handler exits app when primary window closes; games can intercept
   to show "quit?" dialog), `FileDropped` (desktop), `ImeEvent`.
@@ -308,7 +322,14 @@ InputConfig(
   frame-level view for once-per-frame readers (UI, quicksave, agents) — on a multi-step frame the step-level
   phase is consumed by the first step, but the frame-level flag survives until the end of the frame. Each edge
   marks one frame only: an edge the zero-step fallback reported is not reported again by the fixed step that
-  later sees the same press (ADR-11183).
+  later sees the same press (ADR-11183). A device press edge (key, mouse button, pad button crossing the press
+  threshold; not OS auto-repeat) on a Button binding whose triggers are `Down`/`Pressed` is a press for the next
+  fixed step even when the key was also down at the previous step's sample (released and pressed again between two
+  steps, or inside one frame's batch); timed triggers (`Hold`, `Tap`, `Released`, `Pulse`, `Chord`) keep reading the
+  level, so such a re-press never restarts their timers. A pad button that crossed the threshold and settled back
+  under it inside one frame reads fully pressed for that frame. `triggered_this_frame` is true when any evaluation of
+  the frame reported `Triggered` (a `Hold` firing on the first of two fixed steps), one frame per firing
+  (ADR-14497).
 - Rebinding: `InputRebinder` helper (listen for next input, conflict detection), persisted to
   `user://input_overrides.ron`, merged over the project config. A capture can be limited to one
   device slot, axes take a dead zone and invert, and named profiles live in

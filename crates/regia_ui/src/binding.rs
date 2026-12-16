@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Data binding (`specs/18` § 5, Tier 1): `Bind` components poll a reflected resource field each
 //! frame (change-detected by formatting) and push the formatted value into a target property of
-//! the same entity's UI components. DO27 HUDs bind score/health/waypoint data this way.
+//! the same entity's UI components. A partner game HUDs bind score/health/waypoint data this way.
 //!
 //! View-model binding (ADR-1811, `docs/specs/81-ui-designer.md`) extends it: a [`BindMode`]
 //! (one way, two way, one time), `invert` for booleans, the targets `Value`, `Input`, `Selected`,

@@ -410,16 +410,28 @@ fn rotation_threshold_resolves_small_angles() {
         },
         ..settings()
     };
-    let (mut predictor, mut world, ids) = predicted_scene(exact_only.clone());
-    run_predicted(&mut predictor, &mut world, &ids, 60);
-    let tick = 55;
-    // A body whose recorded orientation has `|q|^2 < 1` in `f32`: its self dot product is not 1.
-    let (body, recorded) = ids
-        .iter()
-        .find_map(|id| {
-            let r = predictor.recorded(tick, *id).unwrap();
+    let mut world = World::new(WorldDef {
+        gravity: Vec3::ZERO,
+        ..WorldDef::default()
+    });
+    let mut tumbler = BodyDef::new(
+        BodyType::Dynamic,
+        Vec3::ZERO,
+        ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.5)),
+    );
+    tumbler.angular_velocity = Vec3::new(1.3, 2.7, -0.9);
+    let body = world.create_body(&tumbler).unwrap();
+    let mut predictor = Predictor::new(exact_only.clone()).unwrap();
+    predictor.track_all(&world);
+    for tick in 0..60 {
+        predictor.step(&mut world, tick, &[]).unwrap();
+    }
+    // Search the retained free rotation for the required roundoff, independently of collision response.
+    let (tick, recorded) = (predictor.oldest().unwrap()..60)
+        .find_map(|tick| {
+            let r = predictor.recorded(tick, body).unwrap();
             let q = r.rotation;
-            (q.v.dot(q.v) + q.s * q.s < 1.0).then_some((*id, r))
+            (q.v.dot(q.v) + q.s * q.s < 1.0).then_some((tick, r))
         })
         .expect("a tumbling body whose orientation rounds below unit length");
 
@@ -582,7 +594,5 @@ fn prediction_golden_hash() {
     assert_eq!(hash, PREDICTION_GOLDEN, "got {hash:#018x}");
 }
 
-/// `World::state_hash` after 600 Strict ticks of the 10-authority prediction scene; a change here means the
-/// prediction driver or the step moved the simulation bits. Recorded under the `(R * I) * Rᵀ` inertia rotation
-/// order (ADR-14732); the earlier `R * (I * Rᵀ)` order gives `0x9309_7182_cc40_3cac`.
-const PREDICTION_GOLDEN: u64 = 0xdd52_69a1_d83d_d9c1;
+/// State after 600 Strict ticks of the ten-authority prediction scene, including restored contact loads.
+const PREDICTION_GOLDEN: u64 = 0x1b51_6dc8_1eeb_323c;

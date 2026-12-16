@@ -320,8 +320,76 @@ fn standalone_tree_impl(copy: &Path, source: Option<&Path>, engine: &Path) -> Re
             }
         }
     }
+    // Cargo reads `[patch.crates-io]` only from the root manifest, and the copy is its own root: the
+    // engine's patch table (vendored wgpu-hal, naga and others) is copied to it, or regia_render's
+    // build script stops the copy's native build.
+    if changed.iter().any(|name| name == "Cargo.toml") {
+        let path = copy.join("Cargo.toml");
+        let text = std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if let Some(patched) = with_engine_patches(&text, &workspace, engine)
+            .map_err(|err| format!("{}: {err}", path.display()))?
+        {
+            std::fs::write(&path, patched).map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+    }
     changed.sort();
     Ok(changed)
+}
+
+/// `manifest` with the engine's `[patch.crates-io]` entries added, each pointing into `engine` by
+/// absolute path. Entries the manifest already patches are kept as written; an engine patch whose
+/// path a `[workspace.dependencies]` entry also names is skipped, since the path dependency itself
+/// carries that crate. `Ok(None)` when nothing is added.
+fn with_engine_patches(manifest: &str, workspace: &str, engine: &Path) -> Result<Option<String>, String> {
+    let root: Table = workspace
+        .parse()
+        .map_err(|err| format!("the workspace Cargo.toml: {err}"))?;
+    let Some(patches) = root
+        .get("patch")
+        .and_then(|p| p.get("crates-io"))
+        .and_then(Value::as_table)
+    else {
+        return Ok(None);
+    };
+    let path_of = |value: &Value| value.get("path").and_then(Value::as_str).map(str::to_owned);
+    let shared = root
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(Value::as_table);
+    let mut table: Table = manifest
+        .parse()
+        .map_err(|err| format!("the sample's Cargo.toml: {err}"))?;
+    let patch = table
+        .entry("patch")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .ok_or("`patch` is not a table")?
+        .entry("crates-io")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .ok_or("`patch.crates-io` is not a table")?;
+    let mut added = false;
+    for (name, value) in patches {
+        let Some(path) = path_of(value) else { continue };
+        if shared.and_then(|d| d.get(name)).and_then(path_of).as_deref() == Some(path.as_str())
+            || patch.contains_key(name)
+        {
+            continue;
+        }
+        let mut entry = Table::new();
+        entry.insert(
+            "path".into(),
+            Value::String(cargo_checkout_path(&engine.join(&path))),
+        );
+        patch.insert(name.clone(), Value::Table(entry));
+        added = true;
+    }
+    if !added {
+        return Ok(None);
+    }
+    toml::to_string_pretty(&table)
+        .map(Some)
+        .map_err(|err| format!("the patched Cargo.toml: {err}"))
 }
 
 #[cfg(test)]
@@ -595,5 +663,40 @@ demo = { path = ".." }
             "{out}"
         );
         assert!(!out.contains("//?/"), "{out}");
+    }
+
+    #[test]
+    fn the_copy_root_gets_the_engine_patch_table_and_sub_crates_do_not() {
+        let workspace = format!(
+            "{WORKSPACE}\n[patch.crates-io]\nnaga = {{ path = \"vendor/naga\" }}\n\
+             wgpu-hal = {{ path = \"vendor/wgpu-hal\" }}\nregia = {{ path = \"crates/regia\" }}\n"
+        );
+        let dir = regia_test_utils::unique_temp_dir("sample-patch");
+        let (engine, copy) = (dir.join("engine"), dir.join("copy"));
+        std::fs::create_dir_all(&engine).expect("engine dir");
+        std::fs::create_dir_all(copy.join("local")).expect("copy dir");
+        std::fs::write(engine.join("Cargo.toml"), &workspace).expect("engine manifest");
+        std::fs::write(copy.join("Cargo.toml"), SAMPLE).expect("sample manifest");
+        let sub = "[package]\nname = \"local\"\nversion.workspace = true\n";
+        std::fs::write(copy.join("local/Cargo.toml"), sub).expect("sub manifest");
+
+        let changed = standalone_tree(&copy, &engine).expect("resolves");
+        assert_eq!(changed, ["Cargo.toml", "local/Cargo.toml"]);
+        let root: Table = std::fs::read_to_string(copy.join("Cargo.toml"))
+            .expect("read root")
+            .parse()
+            .expect("valid toml");
+        let patch = root["patch"]["crates-io"].as_table().expect("[patch.crates-io]");
+        let naga = patch["naga"]["path"].as_str().expect("naga path");
+        assert!(
+            naga.ends_with("engine/vendor/naga") && Path::new(naga).is_absolute(),
+            "{naga}"
+        );
+        assert!(patch.contains_key("wgpu-hal"), "{patch:?}");
+        // `regia` reaches the copy through its path dependency, not a patch.
+        assert!(!patch.contains_key("regia"), "{patch:?}");
+        let sub = std::fs::read_to_string(copy.join("local/Cargo.toml")).expect("read sub");
+        assert!(!sub.contains("patch"), "{sub}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

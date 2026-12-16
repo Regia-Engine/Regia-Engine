@@ -981,6 +981,16 @@ MaskShape impl Clone	derive(Clone)
 MaskShape impl Copy	derive(Copy)
 MaskShape impl Debug	derive(Debug)
 MaskShape impl PartialEq	derive(PartialEq)
+MeasuredRowHeights	pub struct MeasuredRowHeights { .. }
+MeasuredRowHeights impl Clone	derive(Clone)
+MeasuredRowHeights impl Component	derive(Component)
+MeasuredRowHeights impl Debug	derive(Debug)
+MeasuredRowHeights impl Default	derive(Default)
+MeasuredRowHeights.estimated_height	pub estimated_height: Option<f32>
+MeasuredRowHeights::clear	pub fn clear(&mut self)
+MeasuredRowHeights::height_of	pub fn height_of(&self, _: &str) -> Option<f32>
+MeasuredRowHeights::measured_count	pub fn measured_count(&self) -> usize
+MeasuredRowHeights::new	pub fn new(_: f32) -> Self
 MemoryClipboard	pub struct MemoryClipboard { .. }
 MemoryClipboard impl ClipboardProvider	impl ClipboardProvider for MemoryClipboard
 MemoryClipboard impl Clone	derive(Clone)
@@ -1056,6 +1066,14 @@ MotionTrigger impl PartialEq	derive(PartialEq)
 MotionTrigger::ALL	pub const ALL: [MotionTrigger; 4]
 MotionTrigger::name	pub fn name(self) -> &'static str
 MotionTrigger::parse	pub fn parse(_: &str) -> Option<Self>
+NamedInputFilter	pub struct NamedInputFilter { .. }
+NamedInputFilter impl Clone	derive(Clone)
+NamedInputFilter impl Component	derive(Component)
+NamedInputFilter impl Debug	derive(Debug)
+NamedInputFilter impl Eq	derive(Eq)
+NamedInputFilter impl PartialEq	derive(PartialEq)
+NamedInputFilter.name	pub name: String
+NamedInputFilter::new	pub fn new(_: impl Into<String>) -> Self
 NavDirection	pub enum NavDirection { Up, Down, Left, Right, Next, Prev }
 NavDirection impl Clone	derive(Clone)
 NavDirection impl Copy	derive(Copy)
@@ -2055,7 +2073,7 @@ ThemeStats impl Debug	derive(Debug)
 ThemeStats impl Default	derive(Default)
 ThemeStats impl Eq	derive(Eq)
 ThemeStats impl PartialEq	derive(PartialEq)
-Themed	pub struct Themed { pub background: Option<UiColor>, pub border_color: Option<UiColor>, pub border_width: Option<f32>, pub radius: Option<f32>, pub text_color: Option<UiColor>, pub focus_ring: Option<UiColor>, pub opacity: Option<f32>, pub height: Option<f32>, pub padding_x: Option<f32>, pub layout_height: Option<f32>, pub layout_padding_x: Option<f32>, pub translate: Option<[f32; 2]>, pub scale: Option<f32>, pub focus_ring_width: Option<f32>, pub focus_ring_offset: Option<f32>, pub min_width: Option<f32>, pub padding: Option<[f32; 4]>, pub min_height: Option<f32>, pub max_width: Option<f32>, pub max_height: Option<f32>, pub gap: Option<f32>, pub text_px: Option<f32>, pub icon_color: Option<UiColor>, pub elevation: Option<u8>, pub anim_background: UiColor, pub anim_target: UiColor, pub anim_total: f32, pub anim_remaining: f32, pub anim_ease: Option<[f32; 4]>, pub focused: bool, pub focus_visible: bool, pub accent: Option<UiColor>, pub generation: u64, pub anim_from: [UiColor; 3], pub anim_to: [Option<UiColor>; 3] }
+Themed	pub struct Themed { pub background: Option<UiColor>, pub border_color: Option<UiColor>, pub border_width: Option<f32>, pub radius: Option<f32>, pub text_color: Option<UiColor>, pub focus_ring: Option<UiColor>, pub opacity: Option<f32>, pub height: Option<f32>, pub padding_x: Option<f32>, pub layout_height: Option<f32>, pub layout_padding_x: Option<f32>, pub translate: Option<[f32; 2]>, pub scale: Option<f32>, pub focus_ring_width: Option<f32>, pub focus_ring_offset: Option<f32>, pub min_width: Option<f32>, pub padding: Option<[f32; 4]>, pub min_height: Option<f32>, pub max_width: Option<f32>, pub max_height: Option<f32>, pub gap: Option<f32>, pub text_px: Option<f32>, pub icon_color: Option<UiColor>, pub elevation: Option<u8>, pub elevation_shadow: Option<crate::node::Shadow>, pub anim_background: UiColor, pub anim_target: UiColor, pub anim_total: f32, pub anim_remaining: f32, pub anim_ease: Option<[f32; 4]>, pub focused: bool, pub focus_visible: bool, pub accent: Option<UiColor>, pub generation: u64, pub anim_from: [UiColor; 3], pub anim_to: [Option<UiColor>; 3] }
 Themed impl Clone	derive(Clone)
 Themed impl Component	derive(Component)
 Themed impl Copy	derive(Copy)
@@ -2442,6 +2460,20 @@ UiInputConfig impl Debug	derive(Debug)
 UiInputConfig impl Default	impl Default for UiInputConfig
 UiInputConfig impl PartialEq	derive(PartialEq)
 UiInputConfig impl Resource	derive(Resource)
+UiInputFilters	pub struct UiInputFilters { .. }
+UiInputFilters impl Clone	derive(Clone)
+UiInputFilters impl Debug	impl Debug for UiInputFilters
+UiInputFilters impl Default	derive(Default)
+UiInputFilters impl Resource	derive(Resource)
+UiInputFilters::contains	pub fn contains(&self, _: &str) -> bool
+UiInputFilters::filter	pub fn filter(&self, _: &str) -> Option<InputFilter>
+UiInputFilters::get	pub fn get(&self, _: &str) -> Option<fn(&str) -> bool>
+UiInputFilters::is_empty	pub fn is_empty(&self) -> bool
+UiInputFilters::len	pub fn len(&self) -> usize
+UiInputFilters::names	pub fn names(&self) -> Vec<&str>
+UiInputFilters::new	pub fn new() -> Self
+UiInputFilters::register	pub fn register(&mut self, _: impl Into<String>, _: fn(&str) -> bool) -> Option<fn(&str) -> bool>
+UiInputFilters::unregister	pub fn unregister(&mut self, _: &str) -> bool
 UiInputState	pub struct UiInputState { pub pointer_consumed: bool, pub layer_mode: crate::layers::LayerInputMode }
 UiInputState impl Debug	derive(Debug)
 UiInputState impl Default	derive(Default)
@@ -3342,6 +3374,7 @@ anim_timeline::UiAnimLibrary::from_ron	pub fn from_ron(_: &str) -> Result<Self, 
 anim_timeline::UiAnimLibrary::to_ron_string	pub fn to_ron_string(&self) -> Result<String, ron::Error>
 anim_timeline::uianim_migration_sources	pub fn uianim_migration_sources() -> Vec<u32>
 anim_timeline::uianim_schema_fingerprint	pub fn uianim_schema_fingerprint() -> String
+apply_named_input_filters	pub fn apply_named_input_filters(_: &mut World)
 atlas	pub mod atlas
 atlas::GlyphAtlases	pub use GlyphAtlases
 atlas::GlyphPlace	pub struct GlyphPlace { pub kind: u8, pub page: u32, pub rect: [u32; 4] }
@@ -3466,6 +3499,27 @@ authoring::KeptUiState impl Clone	derive(Clone)
 authoring::KeptUiState impl Debug	derive(Debug)
 authoring::KeptUiState impl Default	derive(Default)
 authoring::KeptUiState impl PartialEq	derive(PartialEq)
+authoring::ListSelectModeDef	pub enum ListSelectModeDef { None, Single, Multi }
+authoring::ListSelectModeDef impl Clone	derive(Clone)
+authoring::ListSelectModeDef impl Copy	derive(Copy)
+authoring::ListSelectModeDef impl Debug	derive(Debug)
+authoring::ListSelectModeDef impl Default	derive(Default)
+authoring::ListSelectModeDef impl Deserialize	derive(Deserialize)
+authoring::ListSelectModeDef impl Eq	derive(Eq)
+authoring::ListSelectModeDef impl PartialEq	derive(PartialEq)
+authoring::ListSelectModeDef impl Serialize	derive(Serialize)
+authoring::ListSelectModeDef::name	pub const fn name(self) -> &'static str
+authoring::ListSelectModeDef::to_mode	pub const fn to_mode(self) -> Option<crate::SelectionMode>
+authoring::ListSelectionDef	pub struct ListSelectionDef { pub mode: ListSelectModeDef, pub selected: Vec<usize> }
+authoring::ListSelectionDef impl Clone	derive(Clone)
+authoring::ListSelectionDef impl Debug	derive(Debug)
+authoring::ListSelectionDef impl Default	derive(Default)
+authoring::ListSelectionDef impl Deserialize	derive(Deserialize)
+authoring::ListSelectionDef impl Eq	derive(Eq)
+authoring::ListSelectionDef impl PartialEq	derive(PartialEq)
+authoring::ListSelectionDef impl Serialize	derive(Serialize)
+authoring::ListSelectionDef::is_default	pub fn is_default(&self) -> bool
+authoring::ListSelectionDef::to_selection	pub fn to_selection(&self) -> Option<crate::ListSelection>
 authoring::LobbyChatDef	pub struct LobbyChatDef { pub max_lines: usize, pub labels: LobbyChatLabelsDef, pub localized: bool, pub manual: bool }
 authoring::LobbyChatDef impl Clone	derive(Clone)
 authoring::LobbyChatDef impl Debug	derive(Debug)
@@ -3652,16 +3706,17 @@ authoring::TextDef impl Deserialize	derive(Deserialize)
 authoring::TextDef impl PartialEq	derive(PartialEq)
 authoring::TextDef impl Serialize	derive(Serialize)
 authoring::TextDef::literal	pub fn literal(_: impl Into<String>) -> Self
-authoring::TextFilterDef	pub enum TextFilterDef { Any, Integer, Numeric }
+authoring::TextFilterDef	pub enum TextFilterDef { Any, Integer, Numeric, Named(String) }
 authoring::TextFilterDef impl Clone	derive(Clone)
-authoring::TextFilterDef impl Copy	derive(Copy)
 authoring::TextFilterDef impl Debug	derive(Debug)
 authoring::TextFilterDef impl Default	derive(Default)
 authoring::TextFilterDef impl Deserialize	derive(Deserialize)
 authoring::TextFilterDef impl Eq	derive(Eq)
 authoring::TextFilterDef impl PartialEq	derive(PartialEq)
 authoring::TextFilterDef impl Serialize	derive(Serialize)
-authoring::TextFilterDef::to_filter	pub fn to_filter(self) -> crate::InputFilter
+authoring::TextFilterDef::name	pub fn name(&self) -> Option<&str>
+authoring::TextFilterDef::resolve	pub fn resolve(&self, _: Option<&crate::UiInputFilters>) -> crate::InputFilter
+authoring::TextFilterDef::to_filter	pub fn to_filter(&self) -> crate::InputFilter
 authoring::TextInputOptions	pub struct TextInputOptions { pub max_chars: usize, pub secret: Option<char>, pub read_only: bool, pub filter: TextFilterDef }
 authoring::TextInputOptions impl Clone	derive(Clone)
 authoring::TextInputOptions impl Debug	derive(Debug)
@@ -3690,7 +3745,7 @@ authoring::UiNodeDef impl Deserialize	derive(Deserialize)
 authoring::UiNodeDef impl PartialEq	derive(PartialEq)
 authoring::UiNodeDef impl Serialize	derive(Serialize)
 authoring::UiTemplate	pub use UiTemplate
-authoring::WidgetDef	pub enum WidgetDef { Button, Toggle(bool), Slider(f32, f32, f32, f32), Progress(f32), TextInput(String, bool, TextInputOptions), Dropdown(Vec<String>, Option<usize>), TabBar(Vec<String>, usize), Modal(bool, bool), Tooltip(String, f32), Scroll(f32, bool), List(usize, f32), Focusable, Stick(String, f32), VButton(String), PopupMenu(Vec<MenuEntryDef>), ContextMenu(Vec<MenuEntryDef>), MenuBar(Vec<MenuEntryDef>), LobbyList(LobbyListDef), Scoreboard(ScoreboardDef), Radar(RadarDef), MarkerLayer(MarkerLayerDef), Split(SplitDef), Foldable(FoldableDef), Tabs(TabsDef), LobbyRoom(LobbyRoomDef), LobbyChat(LobbyChatDef), JoinStatus(JoinStatusDef) }
+authoring::WidgetDef	pub enum WidgetDef { Button, Toggle(bool), Slider(f32, f32, f32, f32), Progress(f32), TextInput(String, bool, TextInputOptions), Dropdown(Vec<String>, Option<usize>), TabBar(Vec<String>, usize), Modal(bool, bool), Tooltip(String, f32), Scroll(f32, bool), List(usize, f32, ListSelectionDef), Focusable, Stick(String, f32), VButton(String), PopupMenu(Vec<MenuEntryDef>), ContextMenu(Vec<MenuEntryDef>), MenuBar(Vec<MenuEntryDef>), LobbyList(LobbyListDef), Scoreboard(ScoreboardDef), Radar(RadarDef), MarkerLayer(MarkerLayerDef), Split(SplitDef), Foldable(FoldableDef), Tabs(TabsDef), LobbyRoom(LobbyRoomDef), LobbyChat(LobbyChatDef), JoinStatus(JoinStatusDef) }
 authoring::WidgetDef impl Clone	derive(Clone)
 authoring::WidgetDef impl Debug	derive(Debug)
 authoring::WidgetDef impl Deserialize	derive(Deserialize)
@@ -7087,6 +7142,7 @@ repeat::KeyedPlan impl Default	derive(Default)
 repeat::KeyedPlan impl Eq	derive(Eq)
 repeat::KeyedPlan impl PartialEq	derive(PartialEq)
 repeat::MAX_REPEAT_ITEMS	pub const MAX_REPEAT_ITEMS: usize
+repeat::MeasuredRowHeights	pub use MeasuredRowHeights
 repeat::RepeatBound	pub use RepeatBound
 repeat::RepeatHost	pub use RepeatHost
 repeat::RepeatHosts	pub struct RepeatHosts(_);
@@ -7096,6 +7152,7 @@ repeat::RepeatHosts impl Resource	derive(Resource)
 repeat::RepeatStats	pub use RepeatStats
 repeat::agent_collection_state	pub fn agent_collection_state(_: &World, _: &Value) -> Value
 repeat::item_key_of	pub fn item_key_of(_: &World, _: Entity) -> Option<&str>
+repeat::measure_repeat_row_heights	pub fn measure_repeat_row_heights(_: &mut World)
 repeat::plan_keyed_diff	pub fn plan_keyed_diff(_: &[&str], _: &[&str]) -> KeyedPlan
 repeat::unique_keys	pub fn unique_keys(_: &mut[String]) -> usize
 resolve_markup_icons	pub fn resolve_markup_icons(_: &[TextSpan], _: &IconAtlas) -> Vec<ResolvedMarkupIcon>
@@ -7472,6 +7529,7 @@ text::sync_font_locale	pub fn sync_font_locale(_: Option<ResMut<TextSystem>>, _:
 text::text_paragraphs	pub fn text_paragraphs(_: &str) -> Vec<&str>
 text_edit	pub mod text_edit
 text_edit::InputFilter	pub use InputFilter
+text_edit::UiInputFilters	pub use UiInputFilters
 text_edit::line_bounds	pub fn line_bounds(_: &str, _: usize) -> (usize, usize)
 text_edit::next_grapheme	pub fn next_grapheme(_: &str, _: usize) -> usize
 text_edit::next_word	pub fn next_word(_: &str, _: usize) -> usize
@@ -7508,9 +7566,11 @@ text_effects::parse_features	pub fn parse_features(_: &[String]) -> ct::FontFeat
 text_effects::push_effect_layers	pub fn push_effect_layers(_: &[Vec<TextEffect>], _: &[(usize, UiQuad)], _: &[u16], _: f32, _: &mut Vec<UiQuad>, _: impl Fn(UiQuad) -> Option<UiQuad>)
 text_effects::span_effects	pub fn span_effects(_: Option<&crate::text::Text>, _: f32) -> Vec<Vec<TextEffect>>
 text_input	pub mod text_input
+text_input::NamedInputFilter	pub use NamedInputFilter
 text_input::TextInput	pub use TextInput
 text_input::TextInputKeys	pub use TextInputKeys
 text_input::TextInputPart	pub use TextInputPart
+text_input::apply_named_input_filters	pub use apply_named_input_filters
 text_input::focus_node	pub use focus_node
 text_input::ui_text_inputs	pub fn ui_text_inputs(_: &mut World)
 theme	pub mod theme

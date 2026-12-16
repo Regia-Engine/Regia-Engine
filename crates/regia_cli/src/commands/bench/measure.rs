@@ -40,7 +40,7 @@ pub struct MeasureOptions {
 }
 
 /// The opt-in renderer features `regia bench --on` takes, each off in every shipped preset; the
-/// first six are `do27_chase --on`'s (`xtask gpu-bench --suite features` toggles both). The last
+/// first six are `partner_chase --on`'s (`xtask gpu-bench --suite features` toggles both). The last
 /// three are material probes ([`super::scene::MaterialProbes`]): the loader films or reads the
 /// transmission of the scene's materials, so the feature has work to cost.
 pub const FEATURE_NAMES: [&str; 9] = [

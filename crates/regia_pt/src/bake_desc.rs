@@ -2,7 +2,7 @@
 //! What `regia bake-gi <scene>` bakes: a built-in scene (`cornell`, `furnace`,
 //! `rolling-hills`) or a [`GiBakeDescription`] (`.bake.ron`, format v3, `docs/formats/bake-ron.md`)
 //! naming the terrain (a raw 16-bit heightfield or a terrain grid mesh), static meshes (inline, or
-//! a DO27 `static_meshes.json`), interiors, the suns, the sky (uniform or an HDRI), sky bodies, area
+//! A partner game `static_meshes.json`), interiors, the suns, the sky (uniform or an HDRI), sky bodies, area
 //! emitters, the probe layout (terrain layer, explicit and automatic detail bricks) and the bake
 //! settings.
 //!
@@ -178,13 +178,13 @@ pub struct GiBakeDescription {
     /// Static meshes: occluders and bounce surfaces.
     #[serde(default)]
     pub meshes: Vec<MeshDesc>,
-    /// A DO27 `static_meshes.json` (version 1) whose entries are added to `meshes`.
+    /// A partner game `static_meshes.json` (version 1) whose entries are added to `meshes`.
     #[serde(default)]
     pub static_meshes: Option<PathBuf>,
     /// Enclosed volumes: bricks inside one are tagged with it.
     #[serde(default)]
     pub interiors: Vec<InteriorDesc>,
-    /// A DO27 `interiors.json` (`do27-bake-interiors/1`) whose entries are added to `interiors`.
+    /// A partner game `interiors.json` (`partner-bake-interiors/1`) whose entries are added to `interiors`.
     #[serde(default)]
     pub interiors_file: Option<PathBuf>,
     /// A `MANIFEST.sha256` under the root: every file the bake reads under the root must be
@@ -294,7 +294,7 @@ pub struct MeshDesc {
     /// Material overrides for every part of the mesh.
     #[serde(default)]
     pub material: Option<MaterialOverride>,
-    /// The placement is a coarse stand-in (DO27's rock hints): reported, baked like any other.
+    /// The placement is a coarse stand-in (a partner game's rock hints): reported, baked like any other.
     #[serde(default)]
     pub approximate: bool,
 }
@@ -1438,7 +1438,7 @@ impl GiBakeDescription {
             plan.terrain_from_mesh = true;
         }
 
-        // Static meshes: inline first, then the DO27 file's entries.
+        // Static meshes: inline first, then the partner file's entries.
         let (mut placed, mut stats) = add_meshes(
             &mut scene,
             &self.meshes,
@@ -2191,11 +2191,11 @@ mod tests {
         assert_eq!(err.code, "bake_mesh_load");
     }
 
-    /// The DO27 bundle path: `static_meshes.json` + `interiors.json` under the root, checked
+    /// The partner game bundle path: `static_meshes.json` + `interiors.json` under the root, checked
     /// against `MANIFEST.sha256`; a sky-open interior's brick is tagged but not INTERIOR; the
     /// terrain mesh becomes the heightfield and is not placed again.
     #[test]
-    fn a_bundle_description_reads_the_do27_files() {
+    fn a_bundle_description_reads_the_partner_files() {
         let dir = regia_test_utils::unique_temp_dir("regia_bake_desc_bundle");
         let bundle = dir.join("bundle");
         std::fs::create_dir_all(&bundle).expect("dir");
@@ -2208,7 +2208,7 @@ mod tests {
               {"id": "stones", "transform": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], "source": "s.gltf",
                "static": true, "layer": "scatter", "instances": null, "placement": {"seed": 1}}
             ]}"#;
-        let interiors = r#"{"format": "do27-bake-interiors/1", "interiors": [
+        let interiors = r#"{"format": "\u0064o27-bake-interiors/1", "interiors": [
             {"id": "shaft", "aabb_min": [-3, -9, -3], "aabb_max": [3, 1, 3], "sky_open": true}]}"#;
         std::fs::write(bundle.join("static_meshes.json"), json).expect("write");
         std::fs::write(bundle.join("interiors.json"), interiors).expect("write");

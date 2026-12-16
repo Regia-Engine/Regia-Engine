@@ -207,7 +207,7 @@
         },
         "cart_mode": {
           "enum": [
-            "shopify_lines",
+            "storefront_lines",
             "manual_line"
           ],
           "type": "string"
@@ -416,7 +416,7 @@
       "$ref": "#/$defs/resolution"
     },
     "schema": {
-      "const": "jewelry.build/1"
+      "const": "jewelry.build/2"
     },
     "sku": {
       "description": "When present, equals `resolution.sku`.",

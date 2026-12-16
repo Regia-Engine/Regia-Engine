@@ -46,6 +46,19 @@ pub enum SteamError {
     UnknownAchievement(String),
 }
 
+/// `steam.status` `reason` (and [`crate::Steam::unavailable_reason`]) of a build without the
+/// Steamworks client: the facade's `steam` feature without `steamworks`, or an Android build. Every
+/// Steam call is a stand-in that reports Steam unavailable.
+pub const BUILT_WITHOUT_STEAMWORKS: &str = "built_without_steamworks";
+
+/// `steam.status` `reason` when the backend failed to initialize at run time: Steam is not running,
+/// the app id is unknown to it, or the user does not own the app.
+pub const INIT_FAILED: &str = "init_failed";
+
+/// The variables Steam sets in the environment of a game it launches (the app id, and the game id
+/// that carries it for non-Steam shortcuts). Either one present means Steam started this process.
+pub const STEAM_LAUNCH_ENV: [&str; 2] = ["SteamAppId", "SteamGameId"];
+
 /// Live connection state of the Steam backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SteamState {
@@ -73,7 +86,7 @@ pub enum SteamEvent {
     JoinRequested {
         /// The friend that joined; [`SteamId::INVALID`] when not coming from a friend.
         friend: SteamId,
-        /// The game-defined connect string (DO27 maps it to its own connect flow).
+        /// The game-defined connect string (partner maps it to its own connect flow).
         connect: String,
     },
     /// An achievement was stored to Steam's servers (following [`crate::Steam::unlock`] +
@@ -225,6 +238,13 @@ pub trait SteamBackend: Send + Sync {
         let _ = app_id;
         false
     }
+    /// Why [`SteamBackend::initialize`] cannot succeed with this backend whatever the session, as a
+    /// stable lowercase code ([`BUILT_WITHOUT_STEAMWORKS`] for the stand-in of a build without the
+    /// Steamworks client). `None` (the default) when a failure depends on the session, which the
+    /// plugin reports as [`INIT_FAILED`].
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        None
+    }
     /// The live state of this backend.
     fn state(&self) -> SteamState;
     /// Runs pending Steamworks callbacks and returns the events they produced. Called once per
@@ -364,6 +384,13 @@ pub trait SteamBackend: Send + Sync {
     fn input_controller_type(&self) -> Option<u32> {
         None
     }
+    /// The latest motion-sensor reading of the first controller Steam Input reports, already in
+    /// rad/s and in the pad frame of `regia_platform::GamepadMotion` (see
+    /// [`crate::input::SteamMotion::from_raw`]). `None` when no controller is connected or the
+    /// controller has no motion sensor. Defaults to `None`.
+    fn input_motion(&self) -> Option<crate::input::SteamMotion> {
+        None
+    }
     /// Shows the Deck's floating on-screen keyboard over a text field. Defaults to
     /// [`SteamError::Unavailable`]; the real backend overrides it.
     fn show_floating_keyboard(&self, request: &crate::deck_prep::KeyboardRequest) -> Result<(), SteamError> {
@@ -435,6 +462,9 @@ pub(crate) struct UnavailableBackend;
 impl SteamBackend for UnavailableBackend {
     fn initialize(&self, _app_id: Option<AppId>) -> Result<SteamState, String> {
         Err("no Steamworks backend in this build (steam feature off or not desktop)".into())
+    }
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        Some(BUILT_WITHOUT_STEAMWORKS)
     }
     fn state(&self) -> SteamState {
         SteamState::Unavailable

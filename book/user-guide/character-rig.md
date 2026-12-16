@@ -86,7 +86,7 @@ let t_pose = profile.rest_pose_normalization(&skeleton, regia_animation::RestPos
 ```
 
 Built-ins: `generic-humanoid` (22 roles, Mixamo aliases) and `vrm` (adds eyes, jaw and finger bones, T-pose within 10
-degrees). DO27's 67-joint profile is a `.skelprofile.ron` the DO27 repo owns.
+degrees). A partner game's 67-joint profile is a `.skelprofile.ron` the partner repo owns.
 
 ## Agent surface
 

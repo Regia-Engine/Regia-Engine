@@ -44,7 +44,9 @@ user shortcut bound to the same command (Preferences ▸ Keymap) replaces the bu
 | Move gizmo | W | `editor.set_gizmo {"mode":"translate"}` |
 | Rotate gizmo | E | `editor.set_gizmo {"mode":"rotate"}` |
 | Scale gizmo | R | `editor.set_gizmo {"mode":"scale"}` |
+| Move, rotate and scale together | Viewport toolbar **Tools ▸ Transform tool ▸ Move, rotate and scale**, or the palette command **Combined move, rotate and scale tool** (no default key; bind it in the keymap) | `editor.set_tool {"tool":"combined"}` |
 | Cycle transform tool | Space | `editor.set_tool {"cycle":true}` |
+| Drag a marked vector field | Select the entity, then drag the point at the end of a guide line from the entity: a target, offset or spawn point field | `editor.vector_handle_drag` |
 | Keyboard move / rotate / scale | Shift+W / Shift+E / Shift+R (Enter or click confirms, Esc cancels) | `editor.modal_transform` |
 | Show or hide pane transform gizmo | Palette: **Show or hide the transform gizmo in the active pane** (click the **Gizmo hidden** badge to show) | `editor.set_viewport {"gizmo_hidden":true}`, `editor.viewport_badges {"show_gizmo":true}` |
 | Snap while dragging | Hold Ctrl | `editor.set_gizmo {"snap":true}` |
@@ -64,6 +66,12 @@ Type a number for an exact distance in meters, angle in degrees, or positive sca
 **Backspace** edits the number. Press **Enter** or release the primary button to commit one undo
 step. **Escape** or the secondary mouse button restores the starting poses. Cancel also removes
 copies created by **Alt**-drag. [Transform drag sessions (agents)](../../agents/gizmo-drag-session.md)
+
+While a move drag runs you can also type coordinates: `1,2,3` places the selection at that
+absolute position, `@1,2,3` moves it by that offset from where the drag started, and `5@45` moves
+it 5 meters at 45 degrees in the view plane. `90deg` or `3cm` add a unit, and `<45` turns by 45
+degrees during a rotate drag. **Tab** cycles the fields of a multi-field entry. Snap and axis
+constraints still apply to the changed components.
 
 While you drag, a label beside the gizmo shows the step so far: the distance moved, the angle
 turned, or the scale factor. Distances use the project's length unit. A step that snapping set ends

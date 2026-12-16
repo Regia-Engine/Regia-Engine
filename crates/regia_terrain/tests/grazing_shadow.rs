@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sun cascades at a grazing sun (terrain-look round 9).
 //!
-//! On DO27's bore_twelve_close the slope beyond the crest printed in cascade shadow below a
+//! On a partner game's bore_twelve_close the slope beyond the crest printed in cascade shadow below a
 //! ~30° sun while the heightfield and a CPU raycast say it is lit. Here a slope falls away from
 //! a 25° sun at 17° (N·L = sin 8° ≈ 0.14: grazing, but lit) just beyond the crest the camera
 //! stands on; the cascade shadow alone (terrain debug view 11) must call it lit.

@@ -104,11 +104,7 @@ fn game_app(device: &regia_render::RenderDevice, game_root: &Path, id: AssetId) 
         project_dir: Some(game_root.to_path_buf()),
     })
     .insert_resource(settings())
-    .insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    .insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.finish_plugins();
     app.update(); // wires the uploaders
     let textures = app

@@ -22,6 +22,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+csv = { workspace = true }
 # `.regiatrace` chunks (spec 54): LZ4 block payloads, as the pak format does.
 lz4_flex = { workspace = true }
 thiserror = { workspace = true }

@@ -737,7 +737,7 @@ impl ViewController {
         self.pose_of(&self.shown)
     }
 
-    /// The `camera` block of a `jewelry.build/1` for the target view (interfaces.md § 7):
+    /// The `camera` block of a `jewelry.build/2` for the target view (interfaces.md § 7):
     /// `rig_preset`, `pan_mm`, `tilt_deg` (the cone angle), `spin_deg`, `zoom`, the lens, plus the
     /// optional `tilt_xy_deg` that keeps the tilt's direction.
     pub fn build_camera(&self) -> serde_json::Value {

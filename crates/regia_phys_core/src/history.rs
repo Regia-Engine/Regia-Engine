@@ -18,7 +18,10 @@
 //!   next frame holds its pose; one only in the next frame is absent (it did not exist yet).
 //! - **Queries.** Ray against sphere, capsule and oriented box from the closed forms in Ericson,
 //!   *Real-Time Collision Detection* (2005), §§ 5.3.2, 5.3.3 and 5.3.7. The nearest hit wins; equal
-//!   distances go to the lower entity id, then the lower part index.
+//!   distances go to the lower entity id, then the lower part index. Convex hulls are not a saved
+//!   volume: [`HitWindow::cast_hulls`] tests caller-supplied plane slabs at the rewound pose, with
+//!   the same entry rule as a projectile swept sphere. The saved part kinds stay sphere, capsule
+//!   and box.
 //! - **Saved only on request.** [`HitHistory`] implements [`DetState`] and [`StateHash`], but nothing
 //!   saves it unless the game writes it into its container ([`crate::container`]): it is part of the
 //!   simulation state only for a game whose hit results feed back into the simulation.
@@ -49,6 +52,7 @@ use std::fmt;
 use crate::float::{det_max, det_min};
 use crate::hash::{Mix, StateHash};
 use crate::linalg::sqrt;
+use crate::query::sphere_entry::{swept_sphere_misses_bound, swept_sphere_planes_posed};
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
 /// The pose and vector types a [`HitSample`] and a [`HitRay`] are built from.
@@ -564,6 +568,69 @@ impl HitHistory {
         let _span = tracing::trace_span!("hit_history_raycast", tick = time.tick).entered();
         Ok(self.window_for(time)?.raycast(ray, filter))
     }
+
+    /// Swept-sphere cast of `hulls` at `time`. See [`HitWindow::cast_hulls`].
+    pub fn cast_hulls(
+        &self,
+        time: HitTime,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        hulls: &[HistoryHull<'_>],
+        filter: impl FnMut(u64) -> bool,
+    ) -> Result<Option<HitResult>, HitHistoryError> {
+        let _span = tracing::trace_span!("hit_history_cast_hulls", tick = time.tick).entered();
+        Ok(self.window_for(time)?.cast_hulls(from, to, radius, hulls, filter))
+    }
+
+    /// Radius-0 cast of `hulls` along `ray` at `time`. See [`HitWindow::raycast_hulls`].
+    pub fn raycast_hulls(
+        &self,
+        time: HitTime,
+        ray: HitRay,
+        hulls: &[HistoryHull<'_>],
+        filter: impl FnMut(u64) -> bool,
+    ) -> Result<Option<HitResult>, HitHistoryError> {
+        let _span = tracing::trace_span!("hit_history_raycast_hulls", tick = time.tick).entered();
+        Ok(self.window_for(time)?.raycast_hulls(ray, hulls, filter))
+    }
+
+    /// [`HitHistory::raycast`] for ids with no hull, and [`HitWindow::raycast_hulls`] for ids that
+    /// have one. See [`HitWindow::raycast_consistent`].
+    pub fn raycast_consistent(
+        &self,
+        time: HitTime,
+        ray: HitRay,
+        hulls: &[HistoryHull<'_>],
+        filter: impl FnMut(u64) -> bool,
+    ) -> Result<Option<HitResult>, HitHistoryError> {
+        let _span = tracing::trace_span!("hit_history_raycast_consistent", tick = time.tick).entered();
+        Ok(self.window_for(time)?.raycast_consistent(ray, hulls, filter))
+    }
+}
+
+/// One convex part supplied beside a [`HitHistory`], not stored in the ring.
+///
+/// `planes` are in the frame of `offset`, which is local to the entity pose. `bound_centre` is in
+/// that same frame. A negative `bound_radius` disables the bounding-sphere reject. The saved
+/// history does not grow a hull volume kind: a game that recorded only a bounding sphere for a
+/// hull still hits that sphere from [`HitHistory::raycast`], and uses this slab for the hull.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryHull<'a> {
+    /// Entity id, matched against the recorded frame.
+    pub id: u64,
+    /// Part index reported on the hit. Not an index into the recorded [`HitPart`] list.
+    pub part: u32,
+    /// Tag reported on the hit.
+    pub tag: u32,
+    /// Local pose of the planes relative to the entity pose at the query time.
+    pub offset: Transform,
+    /// Outward planes `[nx, ny, nz, w]`, unit normals, solid `n · p <= w`.
+    pub planes: &'a [[f32; 4]],
+    /// Bounding-sphere centre in the plane frame. Used only to reject a definite miss.
+    pub bound_centre: Vec3,
+    /// Bounding-sphere radius. Negative skips the reject.
+    pub bound_radius: f32,
 }
 
 /// The poses at one [`HitTime`], borrowed from the ring.
@@ -658,6 +725,171 @@ impl<'a> HitWindow<'a> {
         }
         best
     }
+
+    /// Swept sphere of radius `radius` from `from` to `to` against `hulls`.
+    ///
+    /// `filter` runs once per entity in this window. A hull whose id is absent is skipped.
+    /// Distance is `t * |to - from|` metres and the point is the sphere centre at contact. Equal
+    /// distances keep the lower entity id, then the earlier hull of that id in `hulls`. A sphere
+    /// that already overlaps reports distance 0 and the nearest face only when the motion goes
+    /// into that face; moving out, or not moving, is a miss. Non-finite inputs or a negative
+    /// radius return `None`.
+    pub fn cast_hulls(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        hulls: &[HistoryHull<'_>],
+        mut filter: impl FnMut(u64) -> bool,
+    ) -> Option<HitResult> {
+        let _span =
+            tracing::trace_span!("hit_window_cast_hulls", tick = self.a.tick, hulls = hulls.len()).entered();
+        if !vec_is_valid(from) || !vec_is_valid(to) || !radius.is_finite() || radius < 0.0 {
+            return None;
+        }
+        let translation = to - from;
+        let span = translation.length();
+        let mut best: Option<HitResult> = None;
+        for e in &self.a.entries {
+            if !filter(e.id) {
+                continue;
+            }
+            let pose = self.posed(e);
+            for hull in hulls.iter().filter(|h| h.id == e.id) {
+                let Some((t, normal)) = hull_contact(pose, hull, from, translation, radius) else {
+                    continue;
+                };
+                let distance = t * span;
+                if !distance.is_finite() || best.is_some_and(|b| distance >= b.distance) {
+                    continue;
+                }
+                best = Some(HitResult {
+                    id: hull.id,
+                    part: hull.part,
+                    tag: hull.tag,
+                    distance,
+                    point: from + translation.scale(t),
+                    normal,
+                });
+            }
+        }
+        best
+    }
+
+    /// Radius-0 cast of `hulls` along `ray`.
+    ///
+    /// Uses the same validity checks as [`Self::raycast`]. Distance is `t * ray.max_distance`.
+    /// A start inside the solid uses the nearest-face rule of [`Self::cast_hulls`], not the
+    /// reversed ray direction [`Self::raycast`] reports for a recorded sphere, capsule or box.
+    pub fn raycast_hulls(
+        &self,
+        ray: HitRay,
+        hulls: &[HistoryHull<'_>],
+        filter: impl FnMut(u64) -> bool,
+    ) -> Option<HitResult> {
+        let _span = tracing::trace_span!(
+            "hit_window_raycast_hulls",
+            tick = self.a.tick,
+            hulls = hulls.len()
+        )
+        .entered();
+        self.cast_ray_hulls(ray, hulls, filter, false)
+    }
+
+    /// [`Self::raycast`] for entities with no entry in `hulls`, and the hull slab for the rest.
+    ///
+    /// An empty `hulls` calls [`Self::raycast`] and matches it. When an id appears in `hulls`,
+    /// that id's recorded parts are not tested, so a saved bounding sphere cannot fill a gap
+    /// between the planes. `filter` still runs once per window entity. Equal distance keeps the
+    /// lower id, then the earlier part.
+    pub fn raycast_consistent(
+        &self,
+        ray: HitRay,
+        hulls: &[HistoryHull<'_>],
+        mut filter: impl FnMut(u64) -> bool,
+    ) -> Option<HitResult> {
+        let _span = tracing::trace_span!(
+            "hit_window_raycast_consistent",
+            tick = self.a.tick,
+            hulls = hulls.len()
+        )
+        .entered();
+        if hulls.is_empty() {
+            return self.raycast(ray, filter);
+        }
+        self.cast_ray_hulls(ray, hulls, &mut filter, true)
+    }
+
+    /// Shared ray path. `recorded` also tests saved parts of ids that have no hull.
+    fn cast_ray_hulls(
+        &self,
+        ray: HitRay,
+        hulls: &[HistoryHull<'_>],
+        mut filter: impl FnMut(u64) -> bool,
+        recorded: bool,
+    ) -> Option<HitResult> {
+        let unit = ray.dir.length_squared();
+        if !vec_is_valid(ray.origin)
+            || !ray.dir.is_finite()
+            || (unit - 1.0).abs() > UNIT_TOLERANCE
+            || !unit.is_finite()
+            || !ray.max_distance.is_finite()
+            || ray.max_distance < 0.0
+        {
+            return None;
+        }
+        let translation = ray.dir.scale(ray.max_distance);
+        let mut best: Option<HitResult> = None;
+        for e in &self.a.entries {
+            if !filter(e.id) {
+                continue;
+            }
+            let pose = self.posed(e);
+            let mut saw_hull = false;
+            for hull in hulls.iter().filter(|h| h.id == e.id) {
+                saw_hull = true;
+                let Some((t, normal)) = hull_contact(pose, hull, ray.origin, translation, 0.0) else {
+                    continue;
+                };
+                let distance = t * ray.max_distance;
+                if distance > ray.max_distance
+                    || !distance.is_finite()
+                    || best.is_some_and(|b| distance >= b.distance)
+                {
+                    continue;
+                }
+                best = Some(HitResult {
+                    id: hull.id,
+                    part: hull.part,
+                    tag: hull.tag,
+                    distance,
+                    point: ray.origin + ray.dir.scale(distance),
+                    normal,
+                });
+            }
+            if saw_hull || !recorded {
+                continue;
+            }
+            for (i, part) in self.a.parts_of(e).iter().enumerate() {
+                let world = compose(pose, part.offset);
+                let Some((t, normal)) = ray_part(world, part.volume, ray) else {
+                    continue;
+                };
+                if t > ray.max_distance || best.is_some_and(|b| t >= b.distance) {
+                    continue;
+                }
+                best = Some(HitResult {
+                    id: e.id,
+                    part: i as u32,
+                    tag: part.tag,
+                    distance: t,
+                    point: ray.origin + ray.dir.scale(t),
+                    normal,
+                });
+            }
+        }
+        best
+    }
 }
 
 fn transform_is_valid(t: Transform) -> bool {
@@ -686,6 +918,23 @@ fn blend(a: Transform, b: Transform, t: f32) -> Transform {
     let k = 1.0 - t;
     let q = Quaternion::new(Vec3::blend2(k, a.q.v, t, bq.v), k * a.q.s + t * bq.s).normalize();
     Transform { p, q }
+}
+
+/// Entry fraction and world normal of one hull, or `None` on a definite miss.
+fn hull_contact(
+    entity_pose: Transform,
+    hull: &HistoryHull<'_>,
+    origin: Vec3,
+    translation: Vec3,
+    radius: f32,
+) -> Option<(f32, Vec3)> {
+    let pose = compose(entity_pose, hull.offset);
+    let centre = pose.apply(hull.bound_centre);
+    if swept_sphere_misses_bound(origin, translation, radius, centre, hull.bound_radius) {
+        return None;
+    }
+    let hit = swept_sphere_planes_posed(pose, origin, translation, radius, hull.planes)?;
+    Some((hit.t, hit.normal))
 }
 
 /// The ray's entry distance and outward normal against `volume` posed at `at`.

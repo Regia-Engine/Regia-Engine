@@ -15,8 +15,9 @@
 //!     deploy/regia-hub.service
 //! ```
 //!
-//! Every unit under `deploy/` starts a binary the package ships (KI-NT-043, ADR-8891). Regia has
-//! no standalone relay binary yet, so no relay unit is written.
+//! Every unit under `deploy/` starts a binary the package ships (KI-NT-043, ADR-8891). The relay
+//! runs inside the lobby hub process when `hub.toml` sets `relay.enabled` (NL-11, ADR-10397), so
+//! the hub unit starts it and there is no separate relay unit.
 //!
 //! and archived as `<slug>-server-linux.tar.gz` or `<slug>-server-windows.zip`.
 
@@ -32,7 +33,7 @@ use crate::commands::build_profile::{self, ResolvedProfile};
 use crate::commands::package::{
     self, Format, PackageArgs, Platform, Profile, SymbolFormat, cargo_workspace_root, default_out_dir,
 };
-use crate::commands::ship_check;
+use crate::commands::ship_check::{self, GlibcVersion};
 use crate::manifest::Manifest;
 use crate::process;
 
@@ -300,7 +301,8 @@ pub(crate) fn lobby_hub_file_name(windows: bool) -> &'static str {
 ///
 /// # Errors
 ///
-/// The binary is not there. `regia package --server` does not build it.
+/// The binary is not there. `regia package --server` builds it only for a Linux package at a glibc
+/// floor with an engine checkout ([`lobby_hub_for_package`]).
 fn lobby_hub_binary_beside_regia(windows: bool) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("the running regia binary")?;
     let dir = exe.parent().context("regia has no directory")?;
@@ -315,6 +317,63 @@ fn lobby_hub_binary_beside_regia(windows: bool) -> Result<PathBuf> {
              regia-lobby-hub`, with `--target` for a cross package) and place it beside regia",
             path = path.display()
         )
+    }
+}
+
+/// The `regia-lobby-hub` binary a server package stages. A Linux package at a glibc floor builds it
+/// in the engine checkout for the game binary's `target` and `profile`
+/// ([`package::build_engine_binary`]), so the hub loads wherever the server does. Without a
+/// checkout (a downloaded `regia`), and for a Windows or host-glibc package, it is the build beside
+/// `regia`; [`check_staged_lobby_hub`] then holds it to the floor.
+///
+/// # Errors
+///
+/// The floor build failed, or there is no checkout and no hub beside `regia`.
+fn lobby_hub_for_package(
+    windows: bool,
+    at_glibc_floor: bool,
+    profile: Profile,
+    target: Option<&str>,
+) -> Result<PathBuf> {
+    if !windows && at_glibc_floor {
+        if let Some(checkout) = regia_cli::new_project::engine_checkout() {
+            let name = lobby_hub_file_name(false);
+            return package::build_engine_binary(&checkout, "regia_cli", name, profile, target).with_context(
+                || {
+                    format!(
+                        "building {name} at the package's glibc floor in {}",
+                        checkout.display()
+                    )
+                },
+            );
+        }
+        tracing::warn!(
+            "no engine checkout (set REGIA_ENGINE_DIR to build regia-lobby-hub at the package's glibc \
+             floor); staging the hub beside regia"
+        );
+    }
+    lobby_hub_binary_beside_regia(windows)
+}
+
+/// Holds the staged Linux hub to the package's glibc floor ([`ship_check::check_linux_binary`]). A
+/// newer requirement fails a Shipping package: the hub would not start where the game server does
+/// (ADR-8891, ADR-14246). A dev package logs it and goes on.
+///
+/// # Errors
+///
+/// The hub needs a newer glibc than `floor` and `profile` is Shipping, or its ELF tables cannot be
+/// read.
+fn check_staged_lobby_hub(hub: &Path, floor: GlibcVersion, profile: Profile) -> Result<()> {
+    match ship_check::check_linux_binary(hub, floor) {
+        Ok(_) => Ok(()),
+        Err(err) if profile == Profile::Shipping => Err(err.context(
+            "regia-lobby-hub does not meet the server package's glibc floor; build it at the floor \
+             (REGIA_ENGINE_DIR names an engine checkout) or package with `--glibc host`",
+        )),
+        Err(err) => {
+            tracing::warn!("regia-lobby-hub: {err:#}");
+            Ok(())
+        }
     }
 }
 
@@ -654,14 +713,10 @@ pub fn package(
         readme_text(&manifest.project.name, &bin_name),
     )?;
     // The lobby hub ships with every server package, and its unit starts it (KI-NT-043).
-    let hub = lobby_hub_binary_beside_regia(windows)?;
+    let hub = lobby_hub_for_package(windows, glibc.is_some(), args.profile, target)?;
     stage_lobby_hub_into(&staging, &hub)?;
     if let Some(floor) = glibc {
-        // The hub is the build beside `regia`, not a build at the package's floor: say so when it
-        // needs a newer glibc than the game binary may (ADR-8891).
-        if let Err(err) = ship_check::check_linux_binary(&staging.join(lobby_hub_file_name(false)), floor) {
-            tracing::warn!("regia-lobby-hub: {err:#}");
-        }
+        check_staged_lobby_hub(&staging.join(lobby_hub_file_name(false)), floor, args.profile)?;
     }
     let mut units = UnitSettings::for_server_binary(&bin_name);
     units.hub_binary = lobby_hub_file_name(windows).to_owned();
@@ -714,6 +769,66 @@ pub fn package(
 mod tests {
     use super::*;
     use regia_net::server_host::config::{CliOverrides, resolve_config};
+
+    #[test]
+    fn a_shipping_server_package_refuses_a_lobby_hub_past_the_glibc_floor() {
+        use crate::commands::elf_versions::fixture::elf_with_needs;
+        let dir = regia_test_utils::unique_temp_dir("server-hub-glibc");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let newer = dir.join("regia-lobby-hub-newer");
+        std::fs::write(
+            &newer,
+            elf_with_needs(&[("libc.so.6", &["GLIBC_2.2.5", "GLIBC_2.34"])]),
+        )
+        .expect("write fixture");
+        let at_floor = dir.join("regia-lobby-hub-at-floor");
+        std::fs::write(
+            &at_floor,
+            elf_with_needs(&[("libc.so.6", &["GLIBC_2.2.5", "GLIBC_2.31"])]),
+        )
+        .expect("write fixture");
+        let floor = ship_check::STEAM_RUNTIME_GLIBC;
+        let err = check_staged_lobby_hub(&newer, floor, Profile::Shipping)
+            .expect_err("a shipping package refuses a hub that needs glibc 2.34");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("GLIBC_2.34") && text.contains("glibc floor"),
+            "{text}"
+        );
+        check_staged_lobby_hub(&newer, floor, Profile::Dev).expect("a dev package logs the newer need");
+        check_staged_lobby_hub(&at_floor, floor, Profile::Shipping).expect("a hub at the floor ships");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lobby_hub_builds_in_the_engine_checkout_at_the_packages_glibc_floor() {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let floor_target = package::linux_glibc_target(ship_check::STEAM_RUNTIME_GLIBC);
+        let call = package::engine_binary_call(
+            &checkout,
+            "regia_cli",
+            lobby_hub_file_name(false),
+            Profile::Shipping,
+            Some(&floor_target),
+        )
+        .expect("the engine checkout is a cargo workspace");
+        let args = call.args.join(" ");
+        assert!(args.starts_with("zigbuild --profile shipping"), "{args}");
+        assert!(
+            args.contains(&format!("--target {floor_target} -p regia_cli")),
+            "{args}"
+        );
+        assert!(args.ends_with("--bin regia-lobby-hub"), "{args}");
+        assert!(
+            call.args.iter().any(|a| a.contains("--remap-path-prefix")),
+            "a shipping hub keeps build paths out: {args}"
+        );
+        let workspace = regia_core::project_path::canonicalize_plain(&checkout).expect("checkout");
+        assert_eq!(
+            regia_core::project_path::canonicalize_plain(&call.workspace).expect("workspace"),
+            workspace
+        );
+    }
 
     #[test]
     fn the_graph_check_names_forbidden_crates_only() {

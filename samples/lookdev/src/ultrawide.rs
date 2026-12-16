@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT-0
 //! A 3840×1600 ultrawide frame beside the 1440p and 4K benches.
 //!
-//! The bench's default sizes include [`crate::do27_bench::ULTRAWIDE`]. This renders one
-//! lit frame at that size so a lavapipe run can check the resolution without DO27 content.
+//! The bench's default sizes include [`crate::partner_bench::ULTRAWIDE`]. This renders one
+//! lit frame at that size so a lavapipe run can check the resolution without partner content.
 //! The smoke list judges the same size with the existing color check on a tunnel plate.
 
 use regia_render::{DirectionalLightUniform, FrameRenderer, LabMaterial, LabMesh, LabScene, RenderDevice};
 
 use crate::LookdevError;
-use crate::do27_bench::ULTRAWIDE;
+use crate::partner_bench::ULTRAWIDE;
 
 /// One ultrawide frame.
 #[derive(Clone, Debug, PartialEq)]

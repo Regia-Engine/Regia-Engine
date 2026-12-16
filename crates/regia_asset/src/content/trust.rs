@@ -13,8 +13,9 @@
 //! The signed message is [`SIGNATURE_DOMAIN`] followed by the manifest file's exact bytes (domain
 //! separation: a signature over a manifest can never be replayed as a signature over anything
 //! else). Ed25519 per RFC 8032, through `ring` (behind the `content-signing` feature; the
-//! `content-http` feature turns it on). No manifest format changes: the signature is a separate
-//! file, so `content-manifest` stays at its frozen v1.
+//! `content-http` feature turns it on). The signature stays a separate file. `content-manifest` v2
+//! adds `sequence` inside the signed bytes (v1 files still parse). A chunk entry is signed under
+//! [`CHUNK_ENTRY_SIGNATURE_DOMAIN`], so a manifest signature cannot be replayed as an entry.
 
 use std::path::Path;
 
@@ -35,6 +36,8 @@ pub const CONTENT_SIGNATURE_FILE: &str = "content-manifest.ron.sig";
 pub const MAX_TRUSTED_KEYS: usize = 2;
 /// Prefix of the signed message; the manifest's bytes follow it.
 pub const SIGNATURE_DOMAIN: &[u8] = b"regia-content-manifest-v1\0";
+/// Prefix of a signed `<chunk>.chunk.ron`. Distinct from [`SIGNATURE_DOMAIN`].
+pub const CHUNK_ENTRY_SIGNATURE_DOMAIN: &[u8] = b"regia-content-chunk-entry-v1\0";
 /// The only signature algorithm.
 pub const SIGNATURE_ALGORITHM: &str = "ed25519";
 /// Prefix of a public key in `Regia.toml` and `content-trust.ron`: `ed25519:<64 hex digits>`.
@@ -299,9 +302,19 @@ impl SignatureCheck {
 /// The message a signature covers: [`SIGNATURE_DOMAIN`] then `manifest`.
 #[must_use]
 pub fn signed_message(manifest: &[u8]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(SIGNATURE_DOMAIN.len() + manifest.len());
-    message.extend_from_slice(SIGNATURE_DOMAIN);
-    message.extend_from_slice(manifest);
+    domain_message(SIGNATURE_DOMAIN, manifest)
+}
+
+/// The message a chunk-entry signature covers: [`CHUNK_ENTRY_SIGNATURE_DOMAIN`] then `entry`.
+#[must_use]
+pub fn signed_chunk_entry_message(entry: &[u8]) -> Vec<u8> {
+    domain_message(CHUNK_ENTRY_SIGNATURE_DOMAIN, entry)
+}
+
+fn domain_message(domain: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(domain.len() + payload.len());
+    message.extend_from_slice(domain);
+    message.extend_from_slice(payload);
     message
 }
 
@@ -365,6 +378,38 @@ pub fn check_manifest_signature(
             }
         };
     };
+    verify_detached(trust, &signed_message(manifest), signature)
+}
+
+/// Checks a `<chunk>.chunk.ron` the way [`check_manifest_signature`] checks a manifest, under
+/// [`CHUNK_ENTRY_SIGNATURE_DOMAIN`]. A game with no trust record cannot adopt a host DLC entry.
+///
+/// # Errors
+/// [`ContentError::SignatureMissing`] when there is no trust record or no signature;
+/// [`ContentError::SignatureInvalid`] for a bad signature.
+pub fn check_chunk_entry_signature(
+    trust: Option<&ContentTrust>,
+    entry: &[u8],
+    signature: Option<&[u8]>,
+) -> Result<SignatureCheck, ContentError> {
+    let Some(trust) = trust else {
+        return Err(ContentError::SignatureMissing(
+            "a signed DLC entry needs content-trust.ron".into(),
+        ));
+    };
+    let Some(signature) = signature else {
+        return Err(ContentError::SignatureMissing(
+            "the host has no signature for this chunk entry".into(),
+        ));
+    };
+    verify_detached(trust, &signed_chunk_entry_message(entry), signature)
+}
+
+fn verify_detached(
+    trust: &ContentTrust,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<SignatureCheck, ContentError> {
     let sig = ContentSignature::from_bytes(signature)?;
     let key = trust
         .keys
@@ -381,7 +426,7 @@ pub fn check_manifest_signature(
     let bytes = sig
         .signature_bytes()
         .ok_or_else(|| ContentError::SignatureInvalid("signature is not hex".into()))?;
-    verify_ed25519(&key, &signed_message(manifest), &bytes)?;
+    verify_ed25519(&key, message, &bytes)?;
     Ok(SignatureCheck::Verified { key_id: sig.key_id })
 }
 
@@ -481,7 +526,17 @@ impl SigningKey {
     /// The detached signature of `manifest` (the file's exact bytes).
     #[must_use]
     pub fn sign_manifest(&self, manifest: &[u8]) -> ContentSignature {
-        let sig = self.pair.sign(&signed_message(manifest));
+        self.sign_message(&signed_message(manifest))
+    }
+
+    /// The detached signature of a `<chunk>.chunk.ron` (the file's exact bytes).
+    #[must_use]
+    pub fn sign_chunk_entry(&self, entry: &[u8]) -> ContentSignature {
+        self.sign_message(&signed_chunk_entry_message(entry))
+    }
+
+    fn sign_message(&self, message: &[u8]) -> ContentSignature {
+        let sig = self.pair.sign(message);
         ContentSignature {
             format_version: CONTENT_SIGNATURE_FORMAT_VERSION,
             algorithm: SIGNATURE_ALGORITHM.into(),

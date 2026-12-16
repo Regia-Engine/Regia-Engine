@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Per-frame cost of the effects upload stays flat over thousands of frames (DO27 v0.1.10 known
+//! Per-frame cost of the effects upload stays flat over thousands of frames (a partner game v0.1.10 known
 //! issue: `upload_runtime_frame` crept from 0.05 to 11.4 ms over 30 minutes, hidden or not).
 //!
 //! The upload re-sent the unchanged curve LUT every frame (two `queue.write_buffer` staging
@@ -52,7 +52,7 @@ fn device() -> RenderDevice {
 
 /// Probe: what `queue.write_buffer` costs per frame over many frames, with and without a submit
 /// between frames (a hidden window renders and submits nothing). The 32 KiB write is the size
-/// of a game's curve LUT; run it on the driver under suspicion (DO27's creep was on RADV).
+/// of a game's curve LUT; run it on the driver under suspicion (a partner game's creep was on RADV).
 #[test]
 #[ignore = "diagnostic probe (prints a table)"]
 fn probe_queue_writes() {
@@ -272,7 +272,7 @@ fn probe_rendered_updates() {
     }
 }
 
-/// A short ribbon the host hands the effects every frame (DO27 tracers).
+/// A short ribbon the host hands the effects every frame (a partner game tracers).
 fn ribbon() -> Vec<TrailVertex> {
     let v = |x: f32, side: f32| TrailVertex {
         position: [x, 1.0 + 0.1 * side, 0.0],

@@ -242,6 +242,10 @@ pub enum MontageEventKind {
     WindowEnd {
         /// Window name.
         name: String,
+        /// `false` when playback passed the window's far edge; `true` when it closed any other
+        /// way (a jump out of it, the montage stopped or interrupted, or its blend-out ending
+        /// inside it), the same pairing rule as clip windows (ADR-14932).
+        interrupted: bool,
     },
     /// Playback reached a branching point (an armed action has just been applied).
     BranchPoint {
@@ -514,7 +518,10 @@ impl Instance {
                 records.push(MontageRecord {
                     id: self.id,
                     montage: montage.name.clone(),
-                    kind: MontageEventKind::WindowEnd { name: n.name.clone() },
+                    kind: MontageEventKind::WindowEnd {
+                        name: n.name.clone(),
+                        interrupted: true,
+                    },
                 });
             }
             inside
@@ -524,7 +531,10 @@ impl Instance {
     fn close_all_windows(&mut self, records: &mut Vec<MontageRecord>) {
         for i in std::mem::take(&mut self.open_windows) {
             if let Some(n) = self.montage.notifies.get(i) {
-                records.push(self.record(MontageEventKind::WindowEnd { name: n.name.clone() }));
+                records.push(self.record(MontageEventKind::WindowEnd {
+                    name: n.name.clone(),
+                    interrupted: true,
+                }));
             }
         }
     }
@@ -2687,6 +2697,7 @@ fn play_piece_reverse(
                 time: notify.time,
                 kind: MontageEventKind::WindowEnd {
                     name: notify.name.clone(),
+                    interrupted: false,
                 },
                 window: Some((index, false)),
             });
@@ -2801,6 +2812,7 @@ fn play_piece(
                 time: end,
                 kind: MontageEventKind::WindowEnd {
                     name: notify.name.clone(),
+                    interrupted: false,
                 },
                 window: Some((index, false)),
             });

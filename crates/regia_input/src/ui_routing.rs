@@ -236,6 +236,11 @@ impl Actions {
     pub fn axis2d_action<A: InputAction>(&self, action: A) -> regia_core::math::Vec2 {
         self.axis2d(action.name())
     }
+
+    /// [`Actions::phase`] for a typed action.
+    pub fn phase_action<A: InputAction>(&self, action: A) -> crate::actions::ActionPhase {
+        self.phase(action.name())
+    }
 }
 
 #[cfg(test)]

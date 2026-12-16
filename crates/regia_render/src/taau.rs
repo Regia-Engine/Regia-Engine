@@ -67,7 +67,7 @@ pub fn jitter_projection(mut proj: regia_core::glam::Mat4, jitter: [f32; 2]) -> 
 /// Smallest velocity joint buffer: 64 KiB, about 680 joints of current and previous palettes,
 /// so a scene's first characters do not grow it on the frame.
 /// Floor of the velocity joint buffer: 128 KiB holds nine 80-joint or three 256-joint moving
-/// instances (96 B per joint, current and previous palette), so ordinary DO27 crowds never
+/// instances (96 B per joint, current and previous palette), so ordinary a partner game crowds never
 /// grow it mid-play.
 const VELOCITY_JOINTS_MIN_BYTES: u64 = 128 * 1024;
 

@@ -9,11 +9,35 @@ credentials: git's own configuration (identity, hooks, signing) applies as it do
 program is `git` from `PATH`, or the preference `vcs.git_command` (a path or a name; only the owner sets
 it: `editor.prefs_set` refuses it with `pref_owner_only`). Other systems are out of scope for v0.6; the
 `RevisionControl` trait leaves room for them. A project that is not in a git work tree shows
-**No revision control**: no badges, and every method below except `editor.vcs_status` answers
-`no_revision_control`.
+**No revision control**: no badges, and every method below except `editor.vcs_status` and
+`editor.vcs_setup` answers `no_revision_control`. Setup, below, gives it revision control in one step.
 
 Paths in and out are **project-relative**, `/`-separated (`assets/props/crate.mesh.ron`). A project that
 is a subdirectory of a larger repository sees only its own files, with its own paths.
+
+## Setting up revision control
+
+ADR-13415. A project without revision control gets it in one step: **Set up revision control** in the
+Revision Control window's no-repository state, the **Set up revision control (git)** option of the project
+browser's New project, `editor.vcs_setup`, or `editor.new_project { revision_control: true }`. Setup:
+
+1. runs `git init` in the project directory (refused with `already_set_up` when the project is already
+   inside a git work tree, including a larger repository);
+2. writes the author name and email, when given, into the new repository's own configuration (the window's
+   optional **Author name** and **Author email** fields; both or neither);
+3. appends the missing ignore rules to `.gitignore`: `/target`, `/.regia` (per-user editor state),
+   `/build` and `/dist`;
+4. appends a git LFS line for each binary source and cooked format to `.gitattributes`, for example
+   `*.png filter=lfs diff=lfs merge=lfs -text lockable`: images, models, audio, video, fonts and the
+   engine's binary cooked, baked and recorded formats, all of them **lockable** (File locks, below);
+5. enables git LFS for the repository when it is installed (`lfs` in the answer; without it the files are
+   ordinary blobs, still marked binary and lockable);
+6. stages everything that is not ignored and makes the first commit, "Set up revision control".
+
+Existing `.gitignore` and `.gitattributes` lines are kept; only the missing ones are added (`ignore_added`,
+`attributes_added`). When the first commit fails (most often `no_identity`: git has no user name and email
+and none was given), the new repository is removed again so setup can run once more. The status is clean
+afterwards. From New project, a setup failure is a line in the project's warning and the project stays open.
 
 ## Where the state shows
 
@@ -47,6 +71,13 @@ View ▸ Revision Control, the palette command `view.toggle_revision_control`, o
 - **Branch** picker: choosing another branch switches to it; refused with `dirty_tree` while tracked files
   have staged or unstaged changes (untracked files travel with the switch). **New branch** + **Create
   branch** creates one at `HEAD` and switches to it.
+- **Other branch** picker with **Merge into current…** and **Delete branch…**; each asks first.
+  Merge brings the other branch into the current one (a fast-forward when the current branch has no
+  commits of its own, else a merge commit); it is refused with `dirty_tree` while tracked files have
+  changes, and a merge that stops on conflicts is undone (`merge --abort`) and answers `merge_conflicts`
+  with the conflicted paths, leaving the branch as it was. Delete refuses the current branch; a branch
+  whose commits are not in the current one asks again (**Delete anyway**, `force: true`) because its
+  commits are lost. The open level reloads when a merge changed its file.
 - **Changes** tab: the **Staged** list (index against `HEAD`) with **Unstage**, and the **Changes** list
   (working tree: changed, deleted, untracked and conflicted files) with **Stage** and **Discard…**. Each row
   has a checkbox named by its path (the buttons act on the checked rows), its letter, and **Diff**.
@@ -66,8 +97,19 @@ View ▸ Revision Control, the palette command `view.toggle_revision_control`, o
   control) and the Outliner's Revision column.
 - **Commit message** and **Commit**: the staged assets are validated first (below); then git commits the
   staged changes with the message (through stdin, so any length and any characters).
+- **Amend last commit…** asks first, then replaces the last commit with one holding its changes plus the
+  staged ones, validated as a commit is. A message in the field replaces the old message; an empty field
+  keeps it. Amending rewrites history: do not amend a commit others already have.
 - **History** tab: the project's log, or one file's (following renames) after Show history; **All
   history** goes back to the project's. Columns: short id, date, author, summary.
+- **Stashes** tab: **Stash message** (optional) and **Stash changes** set the project's uncommitted
+  changes aside, new (untracked) files included, and return its files to the last commit. Each entry (0 is
+  the newest) has **Apply**, which brings its changes back and keeps it listed (refused with `dirty_tree`
+  while tracked files have changes; conflicts answer `merge_conflicts`), and **Drop…**, which asks first
+  and deletes it. After a stash or an apply the open level reloads when its file changed; a level with
+  unsaved edits asks first (the asset watcher's reload prompt). Git can restore tracked files before an
+  untracked-file collision makes an apply fail with `git_failed`; this partial apply also refreshes the
+  editor and asks before replacing unsaved level edits. The colliding file and stash entry stay.
 
 Keyboard: every control is a focusable widget (Tab / Shift+Tab, Space or Enter presses, the picker opens
 with Space); the text fields are named by their labels. The window scales with `appearance.ui_scale`.
@@ -94,16 +136,27 @@ git's own hooks still run after that, as configured.
 | `editor.vcs_commit` | `message`, `paths?` (staged first), `allow_warnings?` | `{ commit, validated, warnings }` |
 | `editor.vcs_diff` | `path`, `staged?` | `{ path, staged, kind, text, old_size, new_size, truncated }`; `kind` is `text`, `binary` or `unchanged`; an untracked file is all `+` lines; text over 512 KiB is cut (`truncated`) |
 | `editor.vcs_log` | `path?`, `limit?` (default 100, at most 500), `open?` | `{ path, entries: [{ id, author, email, date, summary }] }`, newest first; `open: true` also shows it in the window's History tab |
-| `editor.vcs_branch` | `action` (`list`, `switch`, `create`), `name?`, `switch?` (create; default true) | `{ current, branches }` |
+| `editor.vcs_branch` | `action` (`list`, `switch`, `create`, `delete`, `merge`), `name?`, `switch?` (create; default true), `confirm?` (delete and merge need `true`), `force?` (delete an unmerged branch) | `{ current, branches, merge? }`; `merge: { head, up_to_date, fast_forward }` after a merge |
+| `editor.vcs_setup` | `author_name?`, `author_email?` (both or neither) | `{ root, ignore_added, attributes_added, lfs, commit, committed }` |
+| `editor.vcs_amend` | `message?` (default: keep the old one), `paths?` (staged first), `allow_warnings?`, `confirm: true` | `{ commit, validated, warnings }` |
+| `editor.vcs_stash` | `action` (`list`, `push`, `apply`, `drop`), `message?` (push), `index?` (apply, drop), `confirm?` (drop needs `true`) | `{ stashes: [{ index, id, message, date }], entry? }`; `entry` is the new entry after a push and the applied or dropped one |
 
 `editor.vcs_status`, `editor.vcs_diff` and `editor.vcs_log` are read-only; the others need the `assets`
-permission.
+permission. `editor.new_project` takes `revision_control: true` to run setup on the new project; its answer
+then has `revision_control` (the setup answer, or `null` when setup failed and `warning` says why).
 
 ```json
 {"method": "editor.vcs_stage", "params": {"paths": ["assets/a.txt", "assets/new.txt"]}}
 {"method": "editor.vcs_commit", "params": {"message": "Tune the crate material"}}
 {"method": "editor.vcs_log", "params": {"path": "assets/a.txt"}}
 {"method": "editor.vcs_branch", "params": {"action": "create", "name": "feature/lighting"}}
+{"method": "editor.vcs_setup", "params": {"author_name": "Sam Doe", "author_email": "sam@example.com"}}
+{"method": "editor.vcs_branch", "params": {"action": "merge", "name": "feature/lighting", "confirm": true}}
+{"method": "editor.vcs_branch", "params": {"action": "delete", "name": "feature/lighting", "confirm": true}}
+{"method": "editor.vcs_amend", "params": {"message": "Tune the crate material and its roughness", "confirm": true}}
+{"method": "editor.vcs_stash", "params": {"action": "push", "message": "lighting experiment"}}
+{"method": "editor.vcs_stash", "params": {"action": "apply", "index": 0}}
+{"method": "editor.vcs_stash", "params": {"action": "drop", "index": 0, "confirm": true}}
 ```
 
 ## Error codes
@@ -116,16 +169,25 @@ permission.
 | `git_failed` | git exited with an error (its first lines are in the message) |
 | `invalid_path` | a path is empty, absolute, contains `..`, starts with `-`, or `paths` is missing |
 | `nothing_staged` | a commit with an empty index |
-| `empty_message` | a commit without a message |
-| `conflicts` | a commit, or a discard of a conflicted path, while a merge conflict is open |
-| `confirm_required` | `editor.vcs_discard` without `confirm: true` |
+| `empty_message` | a commit without a message, or an amend with a blank one |
+| `conflicts` | a commit, amend, stash push, merge while another merge is already in progress, or a discard of a conflicted path |
+| `confirm_required` | `editor.vcs_discard`, `editor.vcs_amend`, a branch delete or merge, or a stash drop without `confirm: true` |
 | `validation_failed` | a staged asset failed validation; the commit was not made |
 | `validation_warnings` | validation reported warnings and `allow_warnings` was not set |
 | `invalid_branch` | a branch name git refuses (or one starting with `-`), or a missing `name` |
-| `unknown_branch` | switch to a branch that does not exist |
+| `unknown_branch` | switch to, delete or merge a branch that does not exist |
 | `branch_exists` | create a branch that exists |
-| `dirty_tree` | switch while tracked files have changes |
-| `invalid_action` | `editor.vcs_branch` with an action other than `list`, `switch`, `create` |
+| `dirty_tree` | switch, merge or stash apply while tracked files have changes |
+| `invalid_action` | `editor.vcs_branch` with an action other than `list`, `switch`, `create`, `delete`, `merge`, or `editor.vcs_stash` with one other than `list`, `push`, `apply`, `drop` |
+| `already_set_up` | `editor.vcs_setup` on a project already inside a git work tree |
+| `invalid_identity` | only one of `author_name` and `author_email`, or one that is blank or spans lines |
+| `no_identity` | setup's first commit failed because git has no user name and email (the new repository is removed) |
+| `branch_current` | delete or merge the current branch |
+| `not_merged` | delete a branch whose commits are not in the current branch, without `force: true` |
+| `merge_conflicts` | a merge or stash apply stopped on conflicts (the conflicted paths are in the message); a merge is undone |
+| `no_commits` | merge, amend or stash push on a repository without commits |
+| `nothing_to_stash` | stash push with no uncommitted changes in the project |
+| `stash_not_found` | stash apply or drop of an index that is not listed, or without `index` |
 
 ## Not in v0.6
 

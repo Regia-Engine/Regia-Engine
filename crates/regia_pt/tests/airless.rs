@@ -4,7 +4,7 @@
 //!
 //! A Bore-Twelve-like fixture: an icy heightfield drawn through the terrain's shared draw, a
 //! building and a vehicle hull as meshes, an 18 klx sun at 24° and Jupiter 14° across with
-//! DO27's 1600 lx planet-shine fill, black sky with stars. The raster frame runs with the
+//! A partner game's 1600 lx planet-shine fill, black sky with stars. The raster frame runs with the
 //! scene export on; the tracer is fed the export and the shared draw's heightfield
 //! (`extract::from_export`). The trace must not be black, its luminance must sit in the raster
 //! frame's range, and both the building and the hull must be in the traced image (mask test on

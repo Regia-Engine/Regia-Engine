@@ -33,14 +33,24 @@ impl FrameRenderer {
     ) -> FrameOpen {
         self.last_submission = None;
         self.screen_report = ScreenPassReport::default();
+        self.screen_reuse_report = ScreenReuseReport::default();
         self.begin_cut_frame(scene, target);
         // A texture view is part of the host's frame, not a frame of its own: the frame clock
         // (temporal jitter and noise, cache ages, sweeps) counts the main view only.
         let view_pass = self.view_pass.is_some();
         if !view_pass {
             self.frame_index += 1;
+            self.encode_probe = crate::encode_counters::EncodeProbe::start();
         }
         let now = self.frame_index;
+        if !view_pass {
+            // Pipeline manifest entry stats use the main view's clock (ADR-14654).
+            crate::pipeline_manifest::note_frame(now, &device.adapter);
+            // The frame's recipe, for a later launch to draw before its window (ADR-14836).
+            if !self.capturing_probe {
+                crate::pipeline_replay::note_frame_recipe(self, scene, target.format);
+            }
+        }
         // The frame-debugger draw log (ADR-8224): on only for the main-view frame an armed pass
         // capture copies; every other frame opens it off (a flag; no allocation).
         crate::frame_stats::open_draw_log(

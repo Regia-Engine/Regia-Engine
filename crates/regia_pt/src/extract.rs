@@ -282,6 +282,8 @@ fn material<'a>(m: &'a LabMaterial, textures: &mut Textures<'a>) -> PtMaterial {
         transmission_tint: m.transmission_tint,
         transmission_roughness: regia_render::rough_transmission::effective_roughness(m),
         ior: m.ior,
+        specular: m.specular,
+        sheen: m.sheen,
         // The forward pass draws no film on a transmissive surface or a material graph.
         thin_film: (m.thin_film.is_on() && m.transmission <= 0.0 && m.surface_graph.is_none()).then(|| {
             crate::scene::PtThinFilm {

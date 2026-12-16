@@ -11,6 +11,7 @@ use regia_framework::abilities::{
 use regia_framework::conversation::asset as conversation;
 use regia_framework::curve_table::CurveTable;
 use regia_framework::functional::expected::ExpectedStore;
+use regia_framework::functional::presets::TestPresetsFile;
 use regia_framework::functional::script::FuncTestScript;
 use regia_framework::functional::{FunctionalTest, TestBodyRef, TestReport, Verdict};
 
@@ -343,6 +344,17 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             true,
             || include_str!("fixtures/test-report.json").into(),
             |s| TestReport::from_json(s).and_then(|r| r.to_json().map_err(e)),
+        ),
+        text(
+            "test-presets",
+            Some("test-presets"),
+            regia_framework::functional::formats::TEST_PRESETS_VERSION,
+            true,
+            || include_str!("fixtures/test-presets.ron").into(),
+            |s| {
+                let file = TestPresetsFile::from_ron(s).map_err(e)?;
+                file.to_ron_string().map_err(e)
+            },
         ),
         // Ragdolls (spec 93) and spatial queries (spec 33).
         text(

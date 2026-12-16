@@ -11,15 +11,27 @@
 //! walks the cached parent up from each changed entity and stops at the first ancestor already
 //! flagged, so the marking cost is proportional to the changed paths, not the tree.
 //!
-//! Change detection is a per-entity snapshot diff (the cache's `tracked` map): each run
-//! reads every tracked entity's `Transform`, `Visibility` and `ChildOf` from the cached queries
-//! and compares them with the previous run. The tracked set is every entity with a `Transform`, every entity that only
-//! links the hierarchy (`ChildOf` without a `Transform` — grouping nodes; reparenting one silently
-//! changes its whole subtree's world transforms) and every unparented entity with a `Visibility`
-//! (its visibility is inherited by its children). This works identically inside App schedules and
-//! when the system is called directly (tests, tools) — bevy's tick-based `Changed` filters only
-//! advance their run tick inside a real `System::run`. The comparison is a handful of float ops
-//! per entity (≪ the propagation walk itself).
+//! The tracked set is every entity with a `Transform`, every entity that only links the
+//! hierarchy (`ChildOf` without a `Transform` — grouping nodes; reparenting one silently changes
+//! its whole subtree's world transforms) and every unparented entity with a `Visibility` (its
+//! visibility is inherited by its children). The cache keeps a per-entity snapshot of each tracked
+//! entity's `Transform`, `Visibility` and `ChildOf`; an entity is dirty when its current values
+//! differ from that snapshot. [`PropagationMode`] chooses which entities are compared:
+//!
+//! - [`PropagationMode::Snapshot`] (the default) compares every tracked entity that is not
+//!   [`Static`] each run, read from cached queries. Writes that move no change tick
+//!   (`Mut::bypass_change_detection`) are still seen. The comparison is a handful of float ops
+//!   per entity, but it touches the whole non-static world every frame.
+//! - [`PropagationMode::ChangeTicks`] compares only the entities whose `Transform`, `Visibility`,
+//!   `ChildOf` or `Static` change tick moved since the previous run, plus the entities that lost
+//!   one of those components. The cost of the diff follows what changed, not the world; a write
+//!   through `bypass_change_detection` is not seen in this mode.
+//!
+//! In both modes a [`Static`] entity is compared only when one of its change ticks moved, so an
+//! immobile subtree costs no per-frame reads. It is still recomputed when an ancestor moves.
+//! Change ticks come from a cached `SystemState`, which advances its own run tick on every call,
+//! so they behave the same inside App schedules and when the system is called directly (tests,
+//! tools).
 //!
 //! A *propagation root* is a tracked entity whose parent is absent or untracked (a bare entity
 //! with neither `Transform`, `ChildOf` nor `Visibility`); everything else is reached by descending
@@ -37,9 +49,10 @@
 use std::collections::HashMap;
 
 use regia_core::math::Affine3A;
+use regia_ecs::ecs::system::SystemState;
 use regia_ecs::prelude::*;
 
-use crate::components::{InheritedVisibility, Visibility};
+use crate::components::{InheritedVisibility, Static, Visibility};
 use crate::transform::{GlobalTransform, PreviousGlobalTransform, Transform};
 
 /// Flag: the entity's own transform, visibility or parent link changed this run.
@@ -48,6 +61,23 @@ const SELF_DIRTY: u8 = 0b001;
 const SUBTREE_DIRTY: u8 = 0b010;
 /// Flag: the entity's global transform was recomputed during this run's walk.
 const RECOMPUTED: u8 = 0b100;
+
+/// How [`propagate_transforms`] finds the entities whose transform, visibility or parent link
+/// changed. Insert it as a resource to choose; without one the system uses
+/// [`PropagationMode::Snapshot`]. Both modes produce the same `GlobalTransform`,
+/// `InheritedVisibility` and `PreviousGlobalTransform` values for the same edits.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PropagationMode {
+    /// Compare every non-[`Static`] tracked entity with its snapshot each run. Sees every write,
+    /// including ones made through `Mut::bypass_change_detection`.
+    #[default]
+    Snapshot,
+    /// Compare only entities whose change ticks moved since the previous run (and entities that
+    /// lost a tracked component). The per-run cost follows the number of changed entities. Every
+    /// writer of `Transform`, `Visibility` or `ChildOf` must go through change detection: a write
+    /// through `Mut::bypass_change_detection` is not propagated in this mode.
+    ChangeTicks,
+}
 
 /// What a tracked entity looked like in the previous run. `transform` is `None` for
 /// transform-less hierarchy links and visibility-only entities.
@@ -58,6 +88,22 @@ struct Tracked {
     parent: Option<Entity>,
 }
 
+/// One tracked entity in the cache.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// The values the previous comparison saw.
+    snapshot: Tracked,
+    /// The run that last compared this entity.
+    seen: u32,
+    /// A walk has already produced its global (or its inherited visibility, for a
+    /// visibility-only root). Not part of the change comparison.
+    resolved: bool,
+    /// The entity carried [`Static`] when last compared, so the snapshot scan skips it and only
+    /// its change ticks or a removal bring it back. Not part of the change comparison: adding the
+    /// marker does not move the entity.
+    is_static: bool,
+}
+
 /// The parent frame a child inherits during the walk.
 #[derive(Clone, Copy)]
 struct Frame {
@@ -66,14 +112,41 @@ struct Frame {
     visible: bool,
 }
 
-type TransformState = QueryState<(
-    Entity,
-    &'static Transform,
-    Option<&'static Visibility>,
-    Option<&'static ChildOf>,
+type TransformState = QueryState<
+    (
+        Entity,
+        &'static Transform,
+        Option<&'static Visibility>,
+        Option<&'static ChildOf>,
+    ),
+    Without<Static>,
+>;
+type LinkState = QueryState<
+    (Entity, &'static ChildOf, Option<&'static Visibility>),
+    (Without<Transform>, Without<Static>),
+>;
+type VisibilityRootState =
+    QueryState<(Entity, &'static Visibility), (Without<Transform>, Without<ChildOf>, Without<Static>)>;
+
+/// The edits the tick-based comparison looks for. `Changed<Static>` also matches an added marker,
+/// which takes the entity out of the snapshot scan.
+type ChangeFilter = Or<(
+    Changed<Transform>,
+    Changed<Visibility>,
+    Changed<ChildOf>,
+    Changed<Static>,
 )>;
-type LinkState = QueryState<(Entity, &'static ChildOf, Option<&'static Visibility>), Without<Transform>>;
-type VisibilityRootState = QueryState<(Entity, &'static Visibility), (Without<Transform>, Without<ChildOf>)>;
+
+/// Tick-based change sources: every changed entity (ChangeTicks mode), changed `Static` entities
+/// (Snapshot mode), and the removals that can take an entity out of the tracked set.
+type ChangeParams = (
+    Query<'static, 'static, Entity, ChangeFilter>,
+    Query<'static, 'static, Entity, (With<Static>, ChangeFilter)>,
+    RemovedComponents<'static, 'static, Transform>,
+    RemovedComponents<'static, 'static, Visibility>,
+    RemovedComponents<'static, 'static, ChildOf>,
+    RemovedComponents<'static, 'static, Static>,
+);
 
 impl Frame {
     const ROOT: Self = Self {
@@ -83,15 +156,48 @@ impl Frame {
     };
 }
 
+/// Per-entity walk flags of one run, with the order in which entities were first flagged. The
+/// order makes the roots the walk starts from independent of hash-map iteration.
+#[derive(Default)]
+struct DirtySet {
+    flags: HashMap<Entity, u8>,
+    order: Vec<Entity>,
+}
+
+impl DirtySet {
+    fn clear(&mut self) {
+        self.flags.clear();
+        self.order.clear();
+    }
+
+    fn bits(&self, entity: Entity) -> u8 {
+        self.flags.get(&entity).copied().unwrap_or(0)
+    }
+
+    fn entry(&mut self, entity: Entity) -> &mut u8 {
+        let order = &mut self.order;
+        self.flags.entry(entity).or_insert_with(|| {
+            order.push(entity);
+            0
+        })
+    }
+
+    fn mark(&mut self, entity: Entity, bits: u8) {
+        *self.entry(entity) |= bits;
+    }
+}
+
 /// Counters of the last propagation run, for perf tests and diagnostics: how much of the world
 /// the dirty-subtree walk touched. Deterministic (no timing), so tests can assert on them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PropagationStats {
-    /// Entities in the tracked set (diffed this run).
+    /// Entities compared with their snapshot this run: the snapshot scan plus the entities read
+    /// for a moved change tick or a removal.
     pub tracked: usize,
     /// Entities whose transform, visibility or parent link changed since the previous run.
     pub changed: usize,
-    /// Propagation roots the walk started from.
+    /// Propagation roots: in Snapshot mode every root of the scanned set plus each dirty
+    /// [`Static`] root, in ChangeTicks mode the dirty roots the walk started from.
     pub roots: usize,
     /// Entities the walk visited (roots plus every descent into a dirty subtree).
     pub visited: usize,
@@ -99,8 +205,9 @@ pub struct PropagationStats {
     pub recomputed: usize,
     /// Entities whose `PreviousGlobalTransform` caught up after they stopped moving.
     pub settled: usize,
-    /// `World::get` calls that read the per-entity snapshot in `mark_dirty`. The cached queries
-    /// do not increment this; a clean run stays at 0.
+    /// `World::get` reads of one entity's components to compare it with its snapshot: the
+    /// entities a change tick or a removal pointed at. The snapshot scan's cached queries do not
+    /// increment this; a clean run stays at 0.
     pub snapshot_gets: usize,
     /// `Transform::compute_affine` calls during the walk. A clean root that already has a global
     /// does not build one.
@@ -114,15 +221,16 @@ pub struct PropagationCache {
     all_transforms: Option<TransformState>,
     all_links: Option<LinkState>,
     all_visibility_roots: Option<VisibilityRootState>,
-    /// Previous-run snapshot per tracked entity: the values, the run that last saw it, and
-    /// whether a walk has already produced its global (or its inherited visibility, for a
-    /// visibility-only root). The resolved flag is not part of the change comparison.
-    tracked: HashMap<Entity, (Tracked, u32, bool)>,
+    changes: Option<SystemState<ChangeParams>>,
+    /// Previous-run snapshot per tracked entity.
+    tracked: HashMap<Entity, Entry>,
     run: u32,
-    flags: HashMap<Entity, u8>,
+    dirty: DirtySet,
     recomputed_last_run: Vec<Entity>,
     recomputed_this_run: Vec<Entity>,
     scratch_entities: Vec<Entity>,
+    scratch_candidates: Vec<Entity>,
+    scratch_left: Vec<Entity>,
     scratch_dirty: Vec<Entity>,
     scratch_stack: Vec<(Entity, Frame)>,
     scratch_children: Vec<Entity>,
@@ -140,23 +248,89 @@ impl PropagationCache {
 ///
 /// Exclusive system, registered by [`crate::ScenePlugin`] in `PostUpdate/TransformPropagate`.
 /// Also callable directly (tests, tools): `propagate_transforms(&mut world)`. The counters of the
-/// run are readable afterwards through [`PropagationCache::last_run`].
+/// run are readable afterwards through [`PropagationCache::last_run`]. The [`PropagationMode`]
+/// resource, when present, chooses how changes are found.
 #[tracing::instrument(target = "regia_scene", level = "trace", skip_all)]
 pub fn propagate_transforms(world: &mut World) {
     let _span = tracing::debug_span!("propagate_transforms").entered();
+    let mode = world
+        .get_resource::<PropagationMode>()
+        .copied()
+        .unwrap_or_default();
     world.init_resource::<PropagationCache>();
     let mut cache = std::mem::take(&mut *world.resource_mut::<PropagationCache>());
     cache.stats = PropagationStats::default();
-    mark_dirty(world, &mut cache);
-    propagate_from_roots(world, &mut cache);
+    mark_dirty(world, &mut cache, mode);
+    propagate_from_roots(world, &mut cache, mode);
     settle_previous(world, &mut cache);
     *world.resource_mut::<PropagationCache>() = cache;
 }
 
+/// Compares `current` with the entity's snapshot, stores it, and flags the entity when it
+/// differs (or is new).
+fn record(
+    tracked: &mut HashMap<Entity, Entry>,
+    dirty: &mut DirtySet,
+    changed: &mut usize,
+    entity: Entity,
+    current: Tracked,
+    run: u32,
+    is_static: bool,
+) {
+    let (entry, differs) = match tracked.entry(entity) {
+        std::collections::hash_map::Entry::Occupied(occupied) => {
+            let entry = occupied.into_mut();
+            let differs = entry.snapshot != current;
+            (entry, differs)
+        }
+        std::collections::hash_map::Entry::Vacant(vacant) => (
+            vacant.insert(Entry {
+                snapshot: current,
+                seen: run,
+                resolved: false,
+                is_static,
+            }),
+            true,
+        ),
+    };
+    // Equal floats can have different bits (+0/-0). Keep the actual snapshot even when that
+    // equality does not trigger a propagation walk.
+    entry.snapshot = current;
+    entry.seen = run;
+    entry.is_static = is_static;
+    if differs {
+        entry.resolved = false;
+        dirty.mark(entity, SELF_DIRTY | SUBTREE_DIRTY);
+        *changed += 1;
+    }
+}
+
+/// Reads the components the snapshot compares, or `None` when the entity is not in the tracked
+/// set (despawned, or none of `Transform`, `ChildOf` and `Visibility`). The flag is whether the
+/// entity carries [`Static`].
+fn read_tracked(world: &World, entity: Entity) -> Option<(Tracked, bool)> {
+    let entity_ref = world.get_entity(entity).ok()?;
+    let visibility = entity_ref.get::<Visibility>().copied();
+    let parent = entity_ref.get::<ChildOf>().map(|link| link.parent());
+    let transform = entity_ref.get::<Transform>().copied();
+    if transform.is_none() && parent.is_none() && visibility.is_none() {
+        return None;
+    }
+    Some((
+        Tracked {
+            transform,
+            visibility,
+            parent,
+        },
+        entity_ref.contains::<Static>(),
+    ))
+}
+
 /// Flags edited/reparented entities and their ancestors as dirty.
-fn mark_dirty(world: &mut World, cache: &mut PropagationCache) {
-    cache.flags.clear();
+fn mark_dirty(world: &mut World, cache: &mut PropagationCache, mode: PropagationMode) {
+    cache.dirty.clear();
     cache.scratch_entities.clear();
+    let tick_mode = mode == PropagationMode::ChangeTicks;
 
     if cache.all_transforms.is_none() {
         cache.all_transforms = Some(QueryState::new(world));
@@ -167,107 +341,143 @@ fn mark_dirty(world: &mut World, cache: &mut PropagationCache) {
     if cache.all_visibility_roots.is_none() {
         cache.all_visibility_roots = Some(QueryState::new(world));
     }
+    if cache.changes.is_none() {
+        cache.changes = Some(SystemState::new(world));
+    }
 
-    // Stream the three disjoint queries into the snapshot map. Keep value comparisons:
-    // direct callers and physics's bypassed writes cannot rely on Changed<Transform>.
     cache.run = cache.run.wrapping_add(1);
     let run = cache.run;
-    let mut snapshot = |entity: Entity, current: Tracked| {
-        cache.scratch_entities.push(entity);
-        let (entry, changed) = match cache.tracked.entry(entity) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let entry = entry.into_mut();
-                let changed = entry.0 != current;
-                (entry, changed)
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => (entry.insert((current, run, false)), true),
-        };
-        // Equal floats can have different bits (+0/-0). Keep the actual snapshot,
-        // as before, even when that equality does not trigger a propagation walk.
-        entry.0 = current;
-        entry.1 = run;
-        if changed {
-            entry.2 = false;
-            *cache.flags.entry(entity).or_insert(0) |= SELF_DIRTY | SUBTREE_DIRTY;
-            cache.stats.changed += 1;
-        }
-    };
-    if let Some(state) = cache.all_transforms.as_mut() {
-        for (entity, transform, visibility, parent) in state.iter(world) {
-            snapshot(
-                entity,
-                Tracked {
-                    transform: Some(*transform),
-                    visibility: visibility.copied(),
-                    parent: parent.map(|link| link.parent()),
-                },
-            );
-        }
-    }
-    if let Some(state) = cache.all_links.as_mut() {
-        for (entity, parent, visibility) in state.iter(world) {
-            snapshot(
-                entity,
-                Tracked {
-                    transform: None,
-                    visibility: visibility.copied(),
-                    parent: Some(parent.parent()),
-                },
-            );
-        }
-    }
-    if let Some(state) = cache.all_visibility_roots.as_mut() {
-        for (entity, visibility) in state.iter(world) {
-            snapshot(
-                entity,
-                Tracked {
-                    transform: None,
-                    visibility: Some(*visibility),
-                    parent: None,
-                },
-            );
-        }
-    }
-    cache.stats.tracked = cache.scratch_entities.len();
 
-    // A `GlobalTransform` removed by hand from a tracked entity (it is required by `Transform`,
-    // but can still be removed): the walk inserts it again, so the entity must be visited even
-    // when nothing else about it changed (the clean-root skip would leave it without one). The
-    // removal list is usually empty; an entity that already has
-    // its global back is skipped, so a direct caller that never clears the world's trackers does
-    // not re-flag it every run.
-    for entity in world.removed::<GlobalTransform>() {
-        if world.get::<GlobalTransform>(entity).is_some() {
+    // Snapshot mode: stream the three disjoint non-static queries into the snapshot map. Value
+    // comparisons see writes that move no change tick.
+    if !tick_mode {
+        let mut snapshot = |entity: Entity, current: Tracked| {
+            cache.scratch_entities.push(entity);
+            record(
+                &mut cache.tracked,
+                &mut cache.dirty,
+                &mut cache.stats.changed,
+                entity,
+                current,
+                run,
+                false,
+            );
+        };
+        if let Some(state) = cache.all_transforms.as_mut() {
+            for (entity, transform, visibility, parent) in state.iter(world) {
+                snapshot(
+                    entity,
+                    Tracked {
+                        transform: Some(*transform),
+                        visibility: visibility.copied(),
+                        parent: parent.map(|link| link.parent()),
+                    },
+                );
+            }
+        }
+        if let Some(state) = cache.all_links.as_mut() {
+            for (entity, parent, visibility) in state.iter(world) {
+                snapshot(
+                    entity,
+                    Tracked {
+                        transform: None,
+                        visibility: visibility.copied(),
+                        parent: Some(parent.parent()),
+                    },
+                );
+            }
+        }
+        if let Some(state) = cache.all_visibility_roots.as_mut() {
+            for (entity, visibility) in state.iter(world) {
+                snapshot(
+                    entity,
+                    Tracked {
+                        transform: None,
+                        visibility: Some(*visibility),
+                        parent: None,
+                    },
+                );
+            }
+        }
+        cache.stats.tracked = cache.scratch_entities.len();
+    }
+
+    // Tick-based candidates. The system state is read in both modes so its run tick and removal
+    // cursors stay current when the mode changes. Snapshot mode takes only the `Static` side:
+    // changed `Static` entities and removals on entities the cache holds as static (the scan
+    // already sees every other entity).
+    cache.scratch_candidates.clear();
+    if let Some(state) = cache.changes.as_mut()
+        && let Ok((all, statics, mut transforms, mut visibilities, mut links, mut markers)) =
+            state.get_mut(world)
+    {
+        let candidates = &mut cache.scratch_candidates;
+        if tick_mode {
+            candidates.extend(all.iter());
+        } else {
+            candidates.extend(statics.iter());
+        }
+        let tracked = &cache.tracked;
+        let removed = transforms
+            .read()
+            .chain(visibilities.read())
+            .chain(links.read())
+            .chain(markers.read());
+        candidates
+            .extend(removed.filter(|entity| tick_mode || tracked.get(entity).is_some_and(|e| e.is_static)));
+    }
+    cache.scratch_left.clear();
+    for index in 0..cache.scratch_candidates.len() {
+        let entity = cache.scratch_candidates[index];
+        // Read each entity once per run (the scan, or an earlier candidate, already compared it).
+        if cache.tracked.get(&entity).is_some_and(|entry| entry.seen == run) {
             continue;
         }
-        if let Some((_, seen, resolved)) = cache.tracked.get_mut(&entity)
-            && *seen == run
-        {
-            *resolved = false;
-            *cache.flags.entry(entity).or_insert(0) |= SELF_DIRTY | SUBTREE_DIRTY;
+        cache.stats.snapshot_gets += 1;
+        match read_tracked(world, entity) {
+            Some((current, is_static)) => {
+                cache.stats.tracked += 1;
+                record(
+                    &mut cache.tracked,
+                    &mut cache.dirty,
+                    &mut cache.stats.changed,
+                    entity,
+                    current,
+                    run,
+                    is_static,
+                );
+            }
+            None => {
+                if cache.tracked.remove(&entity).is_some() {
+                    cache.scratch_left.push(entity);
+                }
+            }
         }
     }
 
     // Entities that left the tracked set (despawned, or a grouping node that lost its last
-    // `ChildOf`/`Transform`/`Visibility`) are forgotten. A live one no longer passes its parent's
-    // frame or visibility down, so its children start walks of their own and must recompute.
-    // A live one is a bare root now (no `Transform`, `ChildOf` or `Visibility`), so it is
-    // visible: it must not keep the flag a hidden parent gave it (a transform-less light taken out
-    // of a hidden group, ADR-7549). Empty, and allocation-free, on a steady run.
+    // `ChildOf`/`Transform`/`Visibility`) are forgotten. Snapshot mode finds the non-static ones
+    // by their absence from the scan; the candidate pass above already took out the rest. A live
+    // one no longer passes its parent's frame or visibility down, so its children start walks of
+    // their own and must recompute. A live one is a bare root now (no `Transform`, `ChildOf` or
+    // `Visibility`), so it is visible: it must not keep the flag a hidden parent gave it (a
+    // transform-less light taken out of a hidden group, ADR-7549). Empty, and allocation-free, on
+    // a steady run.
+    if !tick_mode {
+        let left = &mut cache.scratch_left;
+        cache.tracked.retain(|entity, entry| {
+            if entry.seen == run || entry.is_static {
+                return true;
+            }
+            left.push(*entity);
+            false
+        });
+    }
     cache.scratch_dirty.clear();
-    let left_children = &mut cache.scratch_dirty;
-    let mut left: Vec<Entity> = Vec::new();
-    cache.tracked.retain(|entity, (_, seen, _)| {
-        if *seen == run {
-            return true;
+    for entity in cache.scratch_left.drain(..) {
+        if let Some(children) = world.get::<Children>(entity) {
+            cache.scratch_dirty.extend_from_slice(children);
         }
-        if let Some(children) = world.get::<Children>(*entity) {
-            left_children.extend_from_slice(children);
-        }
-        left.push(*entity);
-        false
-    });
-    for entity in left {
         if let Some(mut inherited) = world.get_mut::<InheritedVisibility>(entity)
             && !inherited.0
         {
@@ -275,28 +485,40 @@ fn mark_dirty(world: &mut World, cache: &mut PropagationCache) {
         }
     }
     while let Some(child) = cache.scratch_dirty.pop() {
-        *cache.flags.entry(child).or_insert(0) |= SELF_DIRTY | SUBTREE_DIRTY;
-        if let Some((_, _, resolved)) = cache.tracked.get_mut(&child) {
-            *resolved = false;
+        cache.dirty.mark(child, SELF_DIRTY | SUBTREE_DIRTY);
+        if let Some(entry) = cache.tracked.get_mut(&child) {
+            entry.resolved = false;
+        }
+    }
+
+    // A `GlobalTransform` removed by hand from a tracked entity (it is required by `Transform`,
+    // but can still be removed): the walk inserts it again, so the entity must be visited even
+    // when nothing else about it changed (the clean-root skip would leave it without one). The
+    // removal list is usually empty; an entity that already has its global back is skipped, so a
+    // direct caller that never clears the world's trackers does not re-flag it every run.
+    for entity in world.removed::<GlobalTransform>() {
+        if world.get::<GlobalTransform>(entity).is_some() {
+            continue;
+        }
+        if let Some(entry) = cache.tracked.get_mut(&entity) {
+            entry.resolved = false;
+            cache.dirty.mark(entity, SELF_DIRTY | SUBTREE_DIRTY);
         }
     }
 
     // Mark ancestors subtree-dirty so the descent from the roots reaches the dirty paths. Stop at
     // the first ancestor already flagged — everything above it is already reachable. The parent
-    // is the one just snapshotted. (On a `ChildOf` cycle the walk meets its own flag and stops,
+    // is the one in the snapshot. (On a `ChildOf` cycle the walk meets its own flag and stops,
     // so it is bounded too.)
     cache.scratch_dirty.clear();
-    cache.scratch_dirty.extend(cache.flags.keys().copied());
+    cache
+        .scratch_dirty
+        .extend(cache.dirty.order.iter().rev().copied());
     while let Some(mut entity) = cache.scratch_dirty.pop() {
         loop {
-            // Copy the parent out before touching `flags`: a `while let` on the map borrow
-            // would still be live in the loop body.
-            let parent = cache
-                .tracked
-                .get(&entity)
-                .and_then(|(tracked, _, _)| tracked.parent);
+            let parent = cache.tracked.get(&entity).and_then(|entry| entry.snapshot.parent);
             let Some(parent) = parent else { break };
-            let flags = cache.flags.entry(parent).or_insert(0);
+            let flags = cache.dirty.entry(parent);
             if *flags & SUBTREE_DIRTY != 0 {
                 break;
             }
@@ -306,39 +528,44 @@ fn mark_dirty(world: &mut World, cache: &mut PropagationCache) {
     }
 }
 
-/// True when `entity` starts a walk: it has no parent, or its parent is absent from this run's
-/// tracked set (a bare entity that carries no frame or visibility to inherit). A tracked parent's
+/// True when `entity` starts a walk: it is tracked and has no parent, or its parent is not
+/// tracked (a bare entity that carries no frame or visibility to inherit). A tracked parent's
 /// descent reaches it instead, so every tracked entity outside a `ChildOf` cycle is visited at
 /// most once.
-fn is_propagation_root(tracked: &HashMap<Entity, (Tracked, u32, bool)>, run: u32, entity: Entity) -> bool {
-    match tracked.get(&entity).and_then(|(snapshot, _, _)| snapshot.parent) {
-        None => true,
-        Some(parent) => match tracked.get(&parent) {
-            Some((_, seen, _)) => *seen != run,
-            None => true,
-        },
+fn is_propagation_root(tracked: &HashMap<Entity, Entry>, entity: Entity) -> bool {
+    match tracked.get(&entity) {
+        None => false,
+        Some(entry) => entry
+            .snapshot
+            .parent
+            .is_none_or(|parent| !tracked.contains_key(&parent)),
     }
 }
 
 /// Walks every dirty subtree from its root, recomputing only what changed.
-fn propagate_from_roots(world: &mut World, cache: &mut PropagationCache) {
+fn propagate_from_roots(world: &mut World, cache: &mut PropagationCache, mode: PropagationMode) {
+    let tick_mode = mode == PropagationMode::ChangeTicks;
     cache.scratch_children.clear();
-    for entity in &cache.scratch_entities {
-        if is_propagation_root(&cache.tracked, cache.run, *entity) {
+    if !tick_mode {
+        for entity in &cache.scratch_entities {
+            if is_propagation_root(&cache.tracked, *entity) {
+                cache.scratch_children.push(*entity);
+            }
+        }
+    }
+    // Roots the scan does not list: dirty `Static` roots in Snapshot mode, every dirty root in
+    // ChangeTicks mode. Each dirty entity's top ancestor is itself dirty, so this finds them all.
+    for entity in &cache.dirty.order {
+        let listed = !tick_mode && cache.tracked.get(entity).is_none_or(|entry| !entry.is_static);
+        if !listed && is_propagation_root(&cache.tracked, *entity) {
             cache.scratch_children.push(*entity);
         }
     }
     cache.stats.roots = cache.scratch_children.len();
     cache.scratch_stack.clear();
     for entity in cache.scratch_children.drain(..) {
-        let resolved = cache
-            .tracked
-            .get(&entity)
-            .is_some_and(|(_, _, resolved)| *resolved);
-        let subtree_dirty = cache
-            .flags
-            .get(&entity)
-            .is_some_and(|flags| flags & SUBTREE_DIRTY != 0);
+        let resolved = cache.tracked.get(&entity).is_some_and(|entry| entry.resolved);
+        let subtree_dirty = cache.dirty.bits(entity) & SUBTREE_DIRTY != 0;
         // A resolved root with a clean subtree already has the globals its children inherit.
         if resolved && !subtree_dirty {
             continue;
@@ -353,7 +580,7 @@ fn propagate_from_roots(world: &mut World, cache: &mut PropagationCache) {
         };
         cache.stats.visited += 1;
 
-        let flag_bits = cache.flags.get(&entity).copied().unwrap_or(0);
+        let flag_bits = cache.dirty.bits(entity);
         let recompute = flag_bits & SELF_DIRTY != 0 || frame.recomputed;
         let subtree_dirty = flag_bits & SUBTREE_DIRTY != 0;
         let has_transform = entity_mut.get::<Transform>().is_some();
@@ -378,7 +605,7 @@ fn propagate_from_roots(world: &mut World, cache: &mut PropagationCache) {
         };
 
         if recompute {
-            *cache.flags.entry(entity).or_insert(0) |= RECOMPUTED;
+            cache.dirty.mark(entity, RECOMPUTED);
             cache.recomputed_this_run.push(entity);
             cache.stats.recomputed += 1;
             let previous = entity_mut
@@ -424,8 +651,8 @@ fn propagate_from_roots(world: &mut World, cache: &mut PropagationCache) {
                 cache.scratch_stack.push((child, child_frame));
             }
         }
-        if let Some((_, _, resolved)) = cache.tracked.get_mut(&entity) {
-            *resolved = true;
+        if let Some(entry) = cache.tracked.get_mut(&entity) {
+            entry.resolved = true;
         }
     }
 }
@@ -435,7 +662,7 @@ fn propagate_from_roots(world: &mut World, cache: &mut PropagationCache) {
 /// the current one. Cost is proportional to what moved, not to the world.
 fn settle_previous(world: &mut World, cache: &mut PropagationCache) {
     for entity in &cache.recomputed_last_run {
-        if cache.flags.get(entity).is_some_and(|f| f & RECOMPUTED != 0) {
+        if cache.dirty.bits(*entity) & RECOMPUTED != 0 {
             continue;
         }
         let Ok(mut entity_mut) = world.get_entity_mut(*entity) else {
@@ -1145,7 +1372,191 @@ mod tests {
         propagate_transforms(&mut world);
         let cache = world.resource::<PropagationCache>();
         assert_eq!(cache.last_run().changed, 0, "PartialEq still controls dirtiness");
-        let transform = cache.tracked[&entity].0.transform.expect("snapshot");
+        let transform = cache.tracked[&entity].snapshot.transform.expect("snapshot");
         assert_eq!(transform.translation.x.to_bits(), (-0.0f32).to_bits());
+    }
+
+    fn change_ticks_world(mode: PropagationMode) -> (World, Vec<Entity>, Vec<Vec<Entity>>) {
+        let mut world = World::new();
+        world.insert_resource(mode);
+        let mut parents = Vec::new();
+        let mut children = Vec::new();
+        for i in 0..100 {
+            let parent = world
+                .spawn(Transform::from_translation(Vec3::new(i as f32, 0.0, 0.0)))
+                .id();
+            let mut row = Vec::new();
+            for j in 0..100 {
+                row.push(
+                    world
+                        .spawn((
+                            Transform::from_translation(Vec3::new(0.0, j as f32, 0.0)),
+                            Static,
+                            ChildOf(parent),
+                        ))
+                        .id(),
+                );
+            }
+            parents.push(parent);
+            children.push(row);
+        }
+        (world, parents, children)
+    }
+
+    /// ChangeTicks mode over 10 000 static children: moving one parent reads only that parent
+    /// and walks only its subtree.
+    #[test]
+    fn change_ticks_mode_reads_only_the_moved_subtree() {
+        let (mut world, parents, children) = change_ticks_world(PropagationMode::ChangeTicks);
+        propagate_transforms(&mut world);
+        let stats = world.resource::<PropagationCache>().last_run();
+        assert_eq!((stats.changed, stats.recomputed), (10_100, 10_100), "{stats:?}");
+        propagate_transforms(&mut world); // settle
+        propagate_transforms(&mut world);
+        let stats = world.resource::<PropagationCache>().last_run();
+        assert_eq!(
+            (
+                stats.snapshot_gets,
+                stats.tracked,
+                stats.visited,
+                stats.recomputed
+            ),
+            (0, 0, 0, 0),
+            "clean run: {stats:?}"
+        );
+
+        world.get_mut::<Transform>(parents[42]).expect("t").translation.z = 5.0;
+        propagate_transforms(&mut world);
+        let stats = world.resource::<PropagationCache>().last_run();
+        let subtree = 1 + children[42].len();
+        assert!(stats.snapshot_gets <= subtree, "{stats:?}");
+        assert_eq!(stats.snapshot_gets, 1, "only the moved parent is read: {stats:?}");
+        assert_eq!(
+            (stats.changed, stats.roots, stats.visited, stats.recomputed),
+            (1, 1, subtree, subtree),
+            "{stats:?}"
+        );
+        assert_eq!(translation_of(&world, children[42][7]), Vec3::new(42.0, 7.0, 5.0));
+        assert_eq!(translation_of(&world, children[43][7]), Vec3::new(43.0, 7.0, 0.0));
+    }
+
+    /// Snapshot mode skips `Static` entities in its per-run scan, yet a moved static entity and
+    /// the children of a moved parent still propagate.
+    #[test]
+    fn snapshot_mode_skips_static_entities_in_the_scan() {
+        let (mut world, parents, children) = change_ticks_world(PropagationMode::Snapshot);
+        propagate_transforms(&mut world);
+        propagate_transforms(&mut world);
+        propagate_transforms(&mut world);
+        let stats = world.resource::<PropagationCache>().last_run();
+        assert_eq!(
+            (stats.tracked, stats.snapshot_gets, stats.visited),
+            (100, 0, 0),
+            "only the parents are scanned: {stats:?}"
+        );
+
+        world.get_mut::<Transform>(parents[3]).expect("t").translation.z = 2.0;
+        world
+            .get_mut::<Transform>(children[9][4])
+            .expect("t")
+            .translation
+            .x = 1.0;
+        propagate_transforms(&mut world);
+        let stats = world.resource::<PropagationCache>().last_run();
+        assert_eq!((stats.changed, stats.snapshot_gets), (2, 1), "{stats:?}");
+        assert_eq!(stats.recomputed, 1 + 100 + 1, "{stats:?}");
+        assert_eq!(translation_of(&world, children[3][5]), Vec3::new(3.0, 5.0, 2.0));
+        assert_eq!(translation_of(&world, children[9][4]), Vec3::new(10.0, 4.0, 0.0));
+    }
+
+    /// Both modes give the same results for the same edits, including entities that gain or
+    /// lose `Static`, leave the tracked set, or lose their `GlobalTransform`.
+    #[test]
+    fn both_modes_agree_on_a_scripted_edit_sequence() {
+        fn build(mode: PropagationMode) -> (World, Vec<Entity>) {
+            let mut world = World::new();
+            world.insert_resource(mode);
+            let root = world
+                .spawn(Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)))
+                .id();
+            let group = world.spawn(ChildOf(root)).id();
+            let a = world
+                .spawn((
+                    Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                    ChildOf(group),
+                ))
+                .id();
+            let b = world
+                .spawn((
+                    Transform::from_translation(Vec3::new(0.0, 0.0, 1.0)),
+                    Static,
+                    ChildOf(a),
+                ))
+                .id();
+            let c = world
+                .spawn((Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)), Static))
+                .id();
+            let d = world
+                .spawn((Transform::from_translation(Vec3::new(0.0, 3.0, 0.0)), ChildOf(c)))
+                .id();
+            let hider = world.spawn(Visibility::Hidden).id();
+            let e = world
+                .spawn((
+                    Transform::from_translation(Vec3::new(0.0, 0.0, 4.0)),
+                    ChildOf(hider),
+                ))
+                .id();
+            (world, vec![root, group, a, b, c, d, hider, e])
+        }
+        type Step = fn(&mut World, &[Entity]);
+        let steps: [Step; 11] = [
+            |_, _| {},
+            |w, e| w.get_mut::<Transform>(e[0]).expect("t").translation.y = 2.0,
+            |w, e| w.get_mut::<Transform>(e[4]).expect("t").translation.x = 5.0,
+            |w, e| {
+                w.entity_mut(e[3]).remove::<Static>();
+                w.entity_mut(e[2]).insert(Static);
+            },
+            |w, e| {
+                w.entity_mut(e[5]).insert(ChildOf(e[3]));
+            },
+            |w, e| {
+                w.entity_mut(e[1]).remove::<ChildOf>();
+            },
+            |w, e| {
+                w.entity_mut(e[6]).insert(Visibility::Visible);
+            },
+            |w, e| {
+                w.entity_mut(e[6]).remove::<Visibility>();
+            },
+            |w, e| {
+                w.entity_mut(e[4]).remove::<GlobalTransform>();
+            },
+            |w, e| {
+                w.entity_mut(e[2]).despawn();
+            },
+            |w, e| w.get_mut::<Transform>(e[4]).expect("t").translation.z = -1.0,
+        ];
+        let (mut snapshot, ids) = build(PropagationMode::Snapshot);
+        let (mut ticks, tick_ids) = build(PropagationMode::ChangeTicks);
+        assert_eq!(ids, tick_ids);
+        for (index, step) in steps.iter().enumerate() {
+            step(&mut snapshot, &ids);
+            step(&mut ticks, &ids);
+            propagate_transforms(&mut snapshot);
+            propagate_transforms(&mut ticks);
+            for entity in &ids {
+                let state = |world: &World| {
+                    world.get_entity(*entity).ok().map(|e| {
+                        (
+                            e.get::<GlobalTransform>().map(|g| g.0),
+                            e.get::<PreviousGlobalTransform>().map(|g| g.0),
+                            e.get::<InheritedVisibility>().map(|v| v.0),
+                        )
+                    })
+                };
+                assert_eq!(state(&snapshot), state(&ticks), "step {index}, entity {entity:?}");
+            }
+        }
     }
 }

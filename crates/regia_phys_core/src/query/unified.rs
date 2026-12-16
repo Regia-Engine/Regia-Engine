@@ -60,6 +60,7 @@ use crate::narrow::vec_math::{
     Plane, inv_mul_transforms, inv_rotate_vector, inv_transform_point, invert_transform, mul_transforms,
     rotate_vector, transform_point,
 };
+use crate::query::floor::FloorMotion;
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 use crate::world::World;
 
@@ -644,6 +645,16 @@ pub trait BodyQueryBackend: Sync {
     fn capture_tap(&self) -> Option<&dyn QueryTap> {
         None
     }
+
+    /// Centre-of-mass linear velocity and host tag of body `stable_id` when that body is a floor.
+    ///
+    /// The default is zero velocity and untagged ground. Hover rise reads `linear[1]` only. A
+    /// rotating platform's rim speed is not derived here; a host that needs it overrides this
+    /// method. The engine does not read `user_data` for the tag.
+    fn floor_motion(&self, stable_id: u64) -> FloorMotion {
+        let _ = stable_id;
+        FloorMotion::stationary()
+    }
 }
 
 /// Answer of [`BodyQueryBackend::column_extent`].
@@ -964,6 +975,20 @@ impl BodyQueryBackend for BruteForceBodyBackend<'_> {
             acc = fold_column_extent(acc, body.shape.query_aabb(body.transform, filter.geometry), xz);
         }
         acc
+    }
+
+    fn floor_motion(&self, stable_id: u64) -> FloorMotion {
+        let Ok(idx) = usize::try_from(stable_id) else {
+            return FloorMotion::stationary();
+        };
+        let Some(body) = self.world.bodies.get(idx) else {
+            return FloorMotion::stationary();
+        };
+        if !body.alive {
+            return FloorMotion::stationary();
+        }
+        let v = body.linear_velocity;
+        FloorMotion::from_linear([v.x, v.y, v.z])
     }
 }
 

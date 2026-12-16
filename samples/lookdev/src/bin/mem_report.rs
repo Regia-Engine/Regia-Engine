@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! `mem_report`: level load, RSS and GPU memory by category for one DO27 map at the tier
+//! `mem_report`: level load, RSS and GPU memory by category for one partner map at the tier
 //! `LOOK_R2_TIER` selects, then the chase from a cold start as a streaming soak
 //! (`lookdev::mem_budget`).
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> [LOOK_R2_TIER=deck] mem_report --map switchbacks|bore_twelve
+//! REGIA_PARTNER_CONTENT=<partner-content> [LOOK_R2_TIER=deck] mem_report --map switchbacks|bore_twelve
 //!     [--cold] (drop the map's files from the page cache first) [--frames 600] [--warmup 30]
 //!     [--size 2560x1440] [--csv <categories.csv>] [--frames-csv <per-frame.csv>] [--png <last frame.png>]
 //! ```
@@ -34,8 +34,8 @@ fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn main_inner(args: &[String]) -> Result<(), LookdevError> {
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let planet = match value(args, "--map") {
         Some("switchbacks") => Planet::Mars,
         Some("bore_twelve") => Planet::Europa,
@@ -58,7 +58,7 @@ fn main_inner(args: &[String]) -> Result<(), LookdevError> {
     }
     options.png = value(args, "--png").map(std::path::PathBuf::from);
     if args.iter().any(|a| a == "--cold") {
-        let map_dir = content.join("maps").join(lookdev::do27::map_name(planet));
+        let map_dir = content.join("maps").join(lookdev::partner::map_name(planet));
         let evicted = lookdev::mem_budget::evict_page_cache(&map_dir)?;
         println!(
             "evicted {:.1} MiB from the page cache",

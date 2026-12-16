@@ -409,7 +409,7 @@ fn what_a_player_would_refuse_is_refused_before_a_frame_with_its_code() {
         "render_job_build_refused",
         "bad.build.json",
     );
-    let other = json!({"schema": "jewelry.build/1", "product_key": "elsewhere/p"});
+    let other = json!({"schema": "jewelry.build/2", "product_key": "elsewhere/p"});
     std::fs::write(root.join("capture").join("other.build.json"), other.to_string()).expect("file");
     refused(
         r#"build: Some("capture/other.build.json"),"#,

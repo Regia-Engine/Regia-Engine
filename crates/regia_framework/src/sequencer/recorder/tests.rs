@@ -419,6 +419,9 @@ fn hero_sequence() -> Sequence {
             ]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }],
         ..Sequence::default()
     }
@@ -737,6 +740,9 @@ fn takes_are_numbered_next_to_the_source_and_added_as_sections() {
             ]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }],
         ..Sequence::default()
     };
@@ -818,6 +824,9 @@ fn a_reflected_property_applies_through_the_player_fallback() {
             ]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }],
         ..Sequence::default()
     };
@@ -837,6 +846,9 @@ fn a_reflected_property_applies_through_the_player_fallback() {
             )]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }],
         ..Sequence::default()
     };

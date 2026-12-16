@@ -183,10 +183,10 @@ fn create(rig: &mut Rig, owner: &mut Peer, pairs: &[(&str, &str)]) -> Result<Lob
     created(owner).expect("answered")
 }
 
-fn bz_policy() -> GameProtocolPolicy {
+fn partner_policy() -> GameProtocolPolicy {
     GameProtocolPolicy {
         game_key: "regia.game".into(),
-        game: "partner".into(),
+        game: "partner-game".into(),
         protocol_key: "regia.protocol".into(),
         allowed: vec!["17".into()],
         other_games: false,
@@ -198,7 +198,7 @@ fn bz_policy() -> GameProtocolPolicy {
 }
 
 const GOOD: &[(&str, &str)] = &[
-    ("regia.game", "partner"),
+    ("regia.game", "partner-game"),
     ("regia.protocol", "17"),
     ("name", "Ice Station"),
 ];
@@ -1312,7 +1312,7 @@ fn measure_fanout_with_500_browsers() {
 #[test]
 fn an_old_protocol_listing_is_refused_before_publication() {
     let mut rig = Rig::new(HubSettings::default());
-    assert!(rig.host.set_request_policy(bz_policy()).is_empty());
+    assert!(rig.host.set_request_policy(partner_policy()).is_empty());
     let mut owner = rig.client("owner");
     let mut browser = rig.client("browser");
     rig.steps(&mut [&mut owner, &mut browser], 5);
@@ -1320,11 +1320,11 @@ fn an_old_protocol_listing_is_refused_before_publication() {
     let old = create(
         &mut rig,
         &mut owner,
-        &[("regia.game", "partner"), ("regia.protocol", "16")],
+        &[("regia.game", "partner-game"), ("regia.protocol", "16")],
     );
     assert_eq!(old, Err(LobbyError::Platform("protocol_mismatch".into())));
     assert_eq!(owner.backend.last_error().as_deref(), Some("protocol_mismatch"));
-    let missing = create(&mut rig, &mut owner, &[("regia.game", "partner")]);
+    let missing = create(&mut rig, &mut owner, &[("regia.game", "partner-game")]);
     assert_eq!(missing, Err(LobbyError::Platform("protocol_mismatch".into())));
     let other = create(&mut rig, &mut owner, &[("regia.game", "chess")]);
     assert_eq!(other, Err(LobbyError::Platform("game_not_allowed".into())));
@@ -1332,7 +1332,7 @@ fn an_old_protocol_listing_is_refused_before_publication() {
         &mut rig,
         &mut owner,
         &[
-            ("regia.game", "partner"),
+            ("regia.game", "partner-game"),
             ("regia.protocol", "17"),
             ("name", "a\u{202e}b"),
         ],
@@ -1363,7 +1363,7 @@ fn an_old_protocol_listing_is_refused_before_publication() {
 #[test]
 fn a_downgrade_or_deletion_is_refused_and_the_room_is_intact() {
     let mut rig = Rig::new(HubSettings::default());
-    rig.host.set_request_policy(bz_policy());
+    rig.host.set_request_policy(partner_policy());
     let mut owner = rig.client("owner");
     let mut browser = rig.client("browser");
     let lobby = create(&mut rig, &mut owner, GOOD).expect("lobby");
@@ -1426,7 +1426,7 @@ fn joins_to_a_noncompliant_lobby_are_refused_without_revealing_private_ones() {
     let old = create(
         &mut rig,
         &mut owner,
-        &[("regia.game", "partner"), ("regia.protocol", "16")],
+        &[("regia.game", "partner-game"), ("regia.protocol", "16")],
     )
     .expect("before the policy");
     hidden_owner.events.clear();
@@ -1434,12 +1434,12 @@ fn joins_to_a_noncompliant_lobby_are_refused_without_revealing_private_ones() {
         .backend
         .create(&LobbySpec {
             visibility: LobbyVisibility::Private,
-            ..spec(&[("regia.game", "partner"), ("regia.protocol", "16")])
+            ..spec(&[("regia.game", "partner-game"), ("regia.protocol", "16")])
         })
         .expect("sent");
     rig.run(&mut [&mut hidden_owner], |p| created(p[0]).is_some());
     let private = created(&hidden_owner).expect("answered").expect("private");
-    let flagged = rig.host.set_request_policy(bz_policy());
+    let flagged = rig.host.set_request_policy(partner_policy());
     assert_eq!(flagged, vec![old, private]);
     let join = |rig: &mut Rig, joiner: &mut Peer, lobby| {
         joiner.events.clear();
@@ -1598,7 +1598,7 @@ fn the_policy_never_sees_tickets_tokens_or_addresses() {
 /// and a refused request changed no generation and no room.
 #[test]
 fn hostile_sequences_never_publish_a_refused_state() {
-    let policy = bz_policy();
+    let policy = partner_policy();
     let mut core = HubServer::with_secret(
         HubSettings {
             data_per_sec: 1_000,
@@ -1607,7 +1607,7 @@ fn hostile_sequences_never_publish_a_refused_state() {
         },
         [6; 32],
     );
-    core.set_request_policy(bz_policy());
+    core.set_request_policy(partner_policy());
     let members: Vec<MemberId> = (0..8)
         .map(|i| core.connect(&format!("s{i}"), 0).expect("session"))
         .collect();
@@ -1623,7 +1623,7 @@ fn hostile_sequences_never_publish_a_refused_state() {
         "16",
         "",
         "a\u{202e}b",
-        "partner",
+        "partner-game",
         "chess",
         "Ice Station",
         "\u{0}",

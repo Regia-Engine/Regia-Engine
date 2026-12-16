@@ -8,7 +8,7 @@ use crossbeam_channel::Sender;
 use regia_app::prelude::*;
 use regia_platform::{
     BackPressed, ButtonState, CursorMoved, GamepadAxis, GamepadAxisChanged, GamepadButton,
-    GamepadButtonChanged, GamepadConnected, GamepadDisconnected, KeyboardInput, MouseButton,
+    GamepadButtonChanged, GamepadConnected, GamepadDisconnected, GamepadMotion, KeyboardInput, MouseButton,
     MouseButtonInput, MouseWheel, PrimaryWindow, TouchInput, TouchPhase, WheelUnit,
 };
 use serde_json::{Value, json};
@@ -374,9 +374,10 @@ fn check_event_fields(event: &Value) -> Result<(), RpcError> {
     crate::params::opt_u64(event, "id")?;
     crate::params::opt_u64(event, "pad")?;
     let scancode = crate::params::opt_u64(event, "scancode")?;
-    for key in ["x", "y", "dx", "dy", "value"] {
+    for key in ["x", "y", "dx", "dy", "value", "yaw", "pitch", "roll"] {
         crate::params::opt_f64(event, key)?;
     }
+    crate::params::opt_array(event, "up")?;
     // A physical key is a scancode. Text on that event is refused before the batch writes
     // anything (ADR-8452). A key that omits `scancode` is unchanged.
     if scancode.is_some() && crate::params::opt_str(event, "text")?.is_some_and(|text| !text.is_empty()) {
@@ -451,18 +452,59 @@ enum PadMessage {
     Disconnected(GamepadDisconnected),
     Button(GamepadButtonChanged),
     Axis(GamepadAxisChanged),
+    Motion(GamepadMotion),
 }
 
 /// Whether `kind` is one of the gamepad event types (they need no window).
 fn is_pad_event(kind: Option<&str>) -> bool {
     matches!(
         kind,
-        Some("gamepad_button" | "gamepad_axis" | "gamepad_connect" | "gamepad_disconnect")
+        Some("gamepad_button" | "gamepad_axis" | "gamepad_connect" | "gamepad_disconnect" | "gamepad_gyro")
     )
 }
 
+/// Parses the `yaw`, `pitch`, `roll` (rad/s, default 0) and optional `up` (`[x, y, z]`, the
+/// direction away from the ground in the pad frame) of a `gamepad_gyro` event.
+fn gyro_message(i: usize, event: &Value, device: u64) -> Result<GamepadMotion, RpcError> {
+    let limit = f64::from(regia_input::MAX_GYRO_RATE);
+    let mut rates = [0.0f32; 3];
+    for (rate, key) in rates.iter_mut().zip(["yaw", "pitch", "roll"]) {
+        let value = crate::params::opt_f64(event, key)?.unwrap_or(0.0);
+        if !value.is_finite() || value.abs() > limit {
+            return Err(RpcError::invalid_params(format!(
+                "event {i}: gamepad_gyro `{key}` must be a finite rate in rad/s within -{limit}..={limit}"
+            )));
+        }
+        *rate = value as f32;
+    }
+    let up = match crate::params::opt_array(event, "up")? {
+        None => None,
+        Some(items) => {
+            let parsed: Option<Vec<f32>> = items
+                .iter()
+                .map(|v| v.as_f64().filter(|n| n.is_finite()).map(|n| n as f32))
+                .collect();
+            match parsed.as_deref() {
+                Some(&[x, y, z]) if x != 0.0 || y != 0.0 || z != 0.0 => Some([x, y, z]),
+                _ => {
+                    return Err(RpcError::invalid_params(format!(
+                        "event {i}: gamepad_gyro `up` must be three finite numbers, not all zero"
+                    )));
+                }
+            }
+        }
+    };
+    Ok(GamepadMotion {
+        device,
+        yaw: rates[0],
+        pitch: rates[1],
+        roll: rates[2],
+        up,
+    })
+}
+
 /// Parses event `i`, a `gamepad_*` event: `pad` (default 0), and `button`/`state`/`value`,
-/// `axis`/`value` or `name`.
+/// `axis`/`value`, `name` or `yaw`/`pitch`/`roll`/`up`.
 fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
     let pad = crate::params::opt_u64(event, "pad")?.unwrap_or(0);
     if pad >= INJECTED_PADS {
@@ -485,6 +527,7 @@ fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
                 .to_owned(),
         }),
         Some("gamepad_disconnect") => PadMessage::Disconnected(GamepadDisconnected { device }),
+        Some("gamepad_gyro") => PadMessage::Motion(gyro_message(i, event, device)?),
         Some("gamepad_button") => {
             let name = crate::params::opt_str(event, "button")?.ok_or_else(|| {
                 RpcError::invalid_params(format!(
@@ -575,6 +618,9 @@ fn write_pad_message(world: &mut World, message: PadMessage) {
         PadMessage::Axis(m) => {
             world.write_message(m);
         }
+        PadMessage::Motion(m) => {
+            world.write_message(m);
+        }
     }
 }
 
@@ -628,12 +674,14 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
     // Validate the whole batch before writing anything, so a rejected call injects nothing.
     let mut window_events = false;
     let mut pad_events = false;
+    let mut gyro_events = false;
     for (i, e) in events.iter().enumerate() {
         check_event_fields(e)?;
         let kind = crate::params::opt_str(e, "type")?;
         if is_pad_event(kind) {
             pad_message(i, e)?;
             pad_events = true;
+            gyro_events |= kind == Some("gamepad_gyro");
             continue;
         }
         if !matches!(
@@ -646,7 +694,9 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
         }
         window_events = true;
     }
-    if pad_events && world.get_resource::<Messages<GamepadButtonChanged>>().is_none() {
+    if (pad_events && world.get_resource::<Messages<GamepadButtonChanged>>().is_none())
+        || (gyro_events && world.get_resource::<Messages<GamepadMotion>>().is_none())
+    {
         return Err(RpcError::new(
             crate::protocol::UNSUPPORTED,
             "play_inject_no_gamepads",
@@ -809,7 +859,7 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
 
 /// The raw event types `play.inject_input` accepts, as its errors list them.
 const EVENT_TYPES: &str = "key, mouse_button, cursor, wheel, touch, back, gamepad_button, gamepad_axis, \
-                           gamepad_connect, gamepad_disconnect";
+                           gamepad_connect, gamepad_disconnect, gamepad_gyro";
 
 /// Furthest ahead `play.inject_input` schedules an action (about 46 hours at 60 Hz).
 const MAX_SCHEDULE_AHEAD_FRAMES: u64 = 10_000_000;
@@ -915,10 +965,12 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
         "Stage" => crate::stage::current(world, &json!({})).map_err(|e| e.message),
         "Diagnostics" => Ok(diagnostics_value(world)),
         "StreamStats" => Ok(crate::stream::stats_snapshot(world)),
+        "BoxCutCache" => Ok(crate::destruction_draw::box_cut_snapshot(world)),
         "QuickDraw" => crate::quick::snapshot(world),
         "QuickDraw2d" => crate::quick::draw2d_snapshot(world),
         "QuickModel" => crate::quick_app::model_snapshot(world),
         "QuickLoop" => crate::quick_app::loop_snapshot(world),
+        "RenderStats" => crate::skinned_stats::get(world).map_err(|e| e.message),
         "InputRebind" => crate::input_rebind::state(world, &json!({})).map_err(|e| e.message),
         "Announcer" => {
             let audio = world
@@ -971,9 +1023,25 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
                 "requests": requests,
             }))
         }
+        "Weather" => Ok(crate::weather::predicate_snapshot(world)),
+        "Clouds" => crate::clouds::get(world).map_err(|e| e.message),
+        "PhysicsRecorder" => {
+            let recorder = world
+                .get_resource::<regia_physics::PhysicsRecorder>()
+                .ok_or_else(|| "no PhysicsRecorder in this app".to_owned())?;
+            let status = recorder.status();
+            Ok(json!({
+                "state": status.state.as_str(),
+                "frames": status.frames,
+                "segments": status.segments,
+                "capture_id": status.capture_id,
+                "first_step": status.step_range.map(|range| range.0),
+                "last_step": status.step_range.map(|range| range.1),
+            }))
+        }
         other => Err(format!(
             "resource {other:?} has no predicate snapshot — supported: GameSettings, StreamStats, \
-             SimCounters, Diagnostics, Time, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer"
+             BoxCutCache, SimCounters, Diagnostics, Time, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer, Weather, Clouds, RenderStats, PhysicsRecorder"
         )),
     }
 }
@@ -987,7 +1055,41 @@ fn diagnostics_value(world: &World) -> Value {
         map.insert("injected_events".into(), json!(control.injected_events));
         map.insert("injected_keys".into(), json!(control.injected_keys));
     }
+    if let Value::Object(map) = &mut out
+        && let Some(propagation) = propagation_value(world)
+    {
+        map.insert("propagation".into(), propagation);
+    }
     out
+}
+
+/// The last transform propagation run as JSON: the [`PropagationMode`] in force and the
+/// deterministic counters of [`PropagationStats`]. `None` before the scene plugin's cache exists.
+///
+/// [`PropagationMode`]: regia_scene::propagate::PropagationMode
+/// [`PropagationStats`]: regia_scene::propagate::PropagationStats
+fn propagation_value(world: &World) -> Option<Value> {
+    use regia_scene::propagate::{PropagationCache, PropagationMode};
+    let stats = world.get_resource::<PropagationCache>()?.last_run();
+    let mode = match world
+        .get_resource::<PropagationMode>()
+        .copied()
+        .unwrap_or_default()
+    {
+        PropagationMode::Snapshot => "snapshot",
+        PropagationMode::ChangeTicks => "change_ticks",
+    };
+    Some(json!({
+        "mode": mode,
+        "tracked": stats.tracked,
+        "changed": stats.changed,
+        "roots": stats.roots,
+        "visited": stats.visited,
+        "recomputed": stats.recomputed,
+        "settled": stats.settled,
+        "snapshot_gets": stats.snapshot_gets,
+        "affines": stats.affines,
+    }))
 }
 
 /// The Diagnostics fields of [`diagnostics_value`].
@@ -1464,6 +1566,36 @@ mod tests {
         app.init_resource::<AgentTimeControl>()
             .add_systems(Last, (advance_step, advance_waiters));
         app
+    }
+
+    #[test]
+    fn physics_recorder_resource_snapshot_reports_the_capture() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            regia_physics::PhysicsPlugin,
+            regia_physics::PhysicsRecorderPlugin,
+        ));
+        app.world_mut()
+            .resource_mut::<regia_physics::PhysicsRecorder>()
+            .start(regia_physics::recorder::RecordChannels::default(), "snap");
+        let snap = resource_snapshot(app.world_mut(), "PhysicsRecorder").expect("snapshot");
+        assert_eq!(snap["state"], "recording");
+        assert_eq!(snap["frames"], 0);
+    }
+
+    #[test]
+    fn weather_and_cloud_predicates_expose_transition_and_renderer_state() {
+        let mut world = World::new();
+        world.insert_resource(regia_vfx::Weather::default());
+        let weather = resource_snapshot(&mut world, "Weather").expect("weather snapshot");
+        assert_eq!(weather["transitioning"], false);
+        assert!(weather.get("aerial_tables").is_none());
+        world.insert_resource(regia_render::CloudSettings::coverage_layer(1.0));
+        let clouds = resource_snapshot(&mut world, "Clouds").expect("cloud snapshot");
+        assert_eq!(clouds["coverage"], 1.0);
+        assert_eq!(clouds["direct_sun"]["renderer_frame"], 0);
+        assert_eq!(clouds["direct_sun"]["renderer_settled"], false);
     }
 
     fn spawn_at(world: &mut World, name: &str, translation: [f32; 3]) -> Entity {
@@ -2367,6 +2499,82 @@ mod tests {
         assert_eq!(app.world().resource::<AgentTimeControl>().injected_events, 6);
     }
 
+    /// `gamepad_gyro` events feed an injected pad's gyro: one second of 1 rad/s yaw moves a gyro
+    /// binding by its `Scale` sensitivity, and a bad rate or `up` refuses the whole batch.
+    #[test]
+    fn gamepad_gyro_events_drive_a_gyro_binding() {
+        use regia_core::math::{Vec2, Vec3};
+        use regia_input::{ActionKind, Binding, GyroSpace, InputConfig, InputSource, Modifier};
+        const DT: f32 = 1.0 / 60.0;
+        let sensitivity = 0.75;
+        let config = InputConfig::new().action("Look", ActionKind::Axis2D).binding(
+            Binding::new(
+                "Look",
+                InputSource::GamepadGyro {
+                    space: GyroSpace::Local,
+                },
+            )
+            .with_modifier(Modifier::Scale(Vec3::new(sensitivity, sensitivity, 0.0))),
+        );
+        let mut app = app();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(DT)));
+        app.add_plugins(regia_input::InputPlugin::new(config));
+        app.update();
+
+        for bad in [
+            json!({ "type": "gamepad_gyro", "yaw": "fast" }),
+            json!({ "type": "gamepad_gyro", "yaw": 1000.0 }),
+            json!({ "type": "gamepad_gyro", "pitch": -101.0 }),
+            json!({ "type": "gamepad_gyro", "yaw": 1.0, "up": [0.0, 0.0] }),
+            json!({ "type": "gamepad_gyro", "yaw": 1.0, "up": [0.0, 0.0, 0.0] }),
+            json!({ "type": "gamepad_gyro", "yaw": 1.0, "up": [0.0, "sky", 1.0] }),
+            json!({ "type": "gamepad_gyro", "yaw": 1.0, "pad": 16 }),
+        ] {
+            let err = inject_input(
+                app.world_mut(),
+                &json!({ "events": [{ "type": "gamepad_gyro", "yaw": 1.0 }, bad] }),
+            )
+            .expect_err("refused");
+            assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{bad}");
+        }
+        assert!(
+            app.world().resource::<Messages<GamepadMotion>>().is_empty(),
+            "a refused batch writes nothing"
+        );
+
+        let mut turned = Vec2::ZERO;
+        for _ in 0..60 {
+            inject_input(
+                app.world_mut(),
+                &json!({ "events": [{ "type": "gamepad_gyro", "pad": 2, "yaw": 1.0, "up": [0.0, 0.0, 1.0] }] }),
+            )
+            .expect("injects");
+            app.update();
+            turned += app.world().resource::<regia_input::Actions>().axis2d("Look") * DT;
+        }
+        assert!(
+            (turned.x - sensitivity).abs() < 1e-3 && turned.y.abs() < 1e-6,
+            "1 rad/s for 1 s at sensitivity {sensitivity} turns {turned:?}"
+        );
+        let pads = app.world().resource::<regia_input::Gamepads>();
+        let gyro = pads
+            .pad(INJECTED_PAD_DEVICE + 2)
+            .and_then(|pad| pad.gyro)
+            .expect("the injected pad has a gyro reading");
+        assert_eq!((gyro.yaw, gyro.up), (1.0, Some([0.0, 0.0, 1.0])));
+
+        inject_input(
+            app.world_mut(),
+            &json!({ "events": [{ "type": "gamepad_gyro", "pad": 2 }] }),
+        )
+        .expect("a still pad");
+        app.update();
+        assert_eq!(
+            app.world().resource::<regia_input::Actions>().axis2d("Look"),
+            Vec2::ZERO
+        );
+    }
+
     #[test]
     fn rejected_inject_batches_commit_nothing() {
         let mut app = app();
@@ -2486,6 +2694,32 @@ mod tests {
         assert_eq!(
             (d["injected_events"].as_u64(), d["injected_keys"].as_u64()),
             (Some(3), Some(2))
+        );
+    }
+
+    /// `play.get_diagnostics` reports the last transform propagation run and the mode in force,
+    /// and omits the key when no propagation cache exists.
+    #[test]
+    fn diagnostics_report_the_last_propagation_run() {
+        use regia_scene::propagate::{PropagationCache, PropagationMode, propagate_transforms};
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        assert!(get_diagnostics(&mut world).get("propagation").is_none());
+        world.init_resource::<PropagationCache>();
+        let parent = world.spawn(Transform::default()).id();
+        world.spawn((Transform::default(), ChildOf(parent)));
+        propagate_transforms(&mut world);
+        let first = get_diagnostics(&mut world)["propagation"].clone();
+        assert_eq!(first["mode"], "snapshot", "{first}");
+        assert_eq!(first["recomputed"], 2, "{first}");
+        world.insert_resource(PropagationMode::ChangeTicks);
+        propagate_transforms(&mut world);
+        let clean = get_diagnostics(&mut world)["propagation"].clone();
+        assert_eq!(clean["mode"], "change_ticks", "{clean}");
+        assert_eq!(
+            (clean["snapshot_gets"].as_u64(), clean["recomputed"].as_u64()),
+            (Some(0), Some(0)),
+            "{clean}"
         );
     }
 

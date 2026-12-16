@@ -36,6 +36,9 @@ pub(crate) mod gizmo_drag;
 /// The live distance, angle or factor readout beside a transform drag.
 pub mod drag_readout;
 
+/// The typed coordinate and distance grammar a transform drag accepts (ADR-15263).
+pub mod typed_entry;
+
 /// The editor camera. Orbit is Alt+LMB drag, and RMB drag without Alt (half scale).
 /// Scroll with no button dollies ([`Self::zoom`]); RMB+scroll changes fly speed. Fly is
 /// RMB plus the fly chords (default WASD and E up / Q down). The camera is also the
@@ -308,7 +311,8 @@ pub fn ray_sphere(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> O
 #[derive(Resource, Debug, Default)]
 struct EaseFrame(Vec<((u64, usize), u64)>);
 
-/// Viewport tools (`Q` select, `W` translate, `E` rotate, `R` scale).
+/// Viewport tools (`Q` select, `W` translate, `E` rotate, `R` scale; the combined tool has no
+/// default key and runs as the bindable `gizmo.combined` command).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GizmoMode {
     /// Translate.
@@ -320,11 +324,20 @@ pub enum GizmoMode {
     Scale,
     /// Select only: no gizmo; a click picks and a drag box-selects (ADR-7756).
     Select,
+    /// Move, rotate and scale handles drawn together; the grabbed handle picks the operation
+    /// (ADR-14914).
+    Combined,
 }
 
 impl GizmoMode {
-    /// Every tool, in key order (Q, W, E, R).
-    pub const ALL: [Self; 4] = [Self::Select, Self::Translate, Self::Rotate, Self::Scale];
+    /// Every tool: the keyed tools in key order (Q, W, E, R), then the combined tool.
+    pub const ALL: [Self; 5] = [
+        Self::Select,
+        Self::Translate,
+        Self::Rotate,
+        Self::Scale,
+        Self::Combined,
+    ];
 
     /// The protocol name.
     #[must_use]
@@ -334,6 +347,32 @@ impl GizmoMode {
             Self::Rotate => "rotate",
             Self::Scale => "scale",
             Self::Select => "select",
+            Self::Combined => "combined",
+        }
+    }
+
+    /// The transform-gizmo handle families this tool draws: one family per single tool, all three
+    /// for [`GizmoMode::Combined`], and the move family for the select tool (whose gizmo is
+    /// hidden; the set only matters while a pivot edit borrows it).
+    ///
+    /// The combined set leaves out the view-axis rotate ring: the gizmo skips the uniform-scale
+    /// handle whenever that ring is enabled (both sit on the same screen circle), and uniform
+    /// scale is the more common of the two. Where move and scale share an axis the gizmo splits
+    /// the arrow, and the plane-scale squares give way to the plane-move squares.
+    #[must_use]
+    pub fn handle_modes(self) -> transform_gizmo_egui::EnumSet<transform_gizmo_egui::GizmoMode> {
+        use transform_gizmo_egui::GizmoMode as Handle;
+        match self {
+            Self::Translate | Self::Select => Handle::all_translate(),
+            Self::Rotate => Handle::all_rotate(),
+            Self::Scale => Handle::all_scale(),
+            Self::Combined => {
+                Handle::all_translate()
+                    | Handle::RotateX
+                    | Handle::RotateY
+                    | Handle::RotateZ
+                    | Handle::all_scale()
+            }
         }
     }
 
@@ -344,15 +383,46 @@ impl GizmoMode {
     }
 
     /// The next transform tool of the cycle key (`gizmo.cycle_tool`): translate, rotate, scale,
-    /// then translate again. The select tool steps to translate, so the cycle always ends on a
-    /// tool with a gizmo.
+    /// then translate again. The select and combined tools step to translate, so the cycle always
+    /// ends on a single-family tool with a gizmo.
     #[must_use]
     pub fn next(self) -> Self {
         match self {
             Self::Translate => Self::Rotate,
             Self::Rotate => Self::Scale,
-            Self::Scale | Self::Select => Self::Translate,
+            Self::Scale | Self::Select | Self::Combined => Self::Translate,
         }
+    }
+}
+
+/// The tool's name in the viewport's Tools menu.
+fn tool_label(mode: GizmoMode) -> String {
+    match mode {
+        GizmoMode::Select => tr!("ed-viewport-tool-select", "Select"),
+        GizmoMode::Translate => tr!("ed-viewport-tool-translate", "Move"),
+        GizmoMode::Rotate => tr!("ed-viewport-tool-rotate", "Rotate"),
+        GizmoMode::Scale => tr!("ed-viewport-tool-scale", "Scale"),
+        GizmoMode::Combined => tr!("ed-viewport-tool-combined", "Move, rotate and scale"),
+    }
+}
+
+/// The transform tool picker at the top of the viewport's Tools menu: one radio per tool, the
+/// same choice as `editor.set_tool` and the `gizmo.*` tool commands.
+fn tool_picker(ui: &mut egui::Ui, world: &mut World) {
+    ui.label(tr!("ed-viewport-transform-tool", "Transform tool"));
+    let current = world.get_resource_or_insert_with(GizmoState::default).mode;
+    let mut picked = current;
+    for mode in GizmoMode::ALL {
+        let response = ui.radio_value(&mut picked, mode, tool_label(mode));
+        if mode == GizmoMode::Combined {
+            response.on_hover_text(tr!(
+                "ed-viewport-tool-combined-hint",
+                "Move, rotate and scale handles at once; the grabbed handle picks the edit. Bind a key to the command in the keymap."
+            ));
+        }
+    }
+    if picked != current {
+        world.get_resource_or_insert_with(GizmoState::default).mode = picked;
     }
 }
 
@@ -443,13 +513,15 @@ pub struct GizmoState {
 
 impl GizmoState {
     /// Whether a drag in `mode` snaps: the master switch (inverted while Ctrl is held) and that
-    /// tool's own switch. Select drags move like Translate drags.
+    /// tool's own switch. Select drags move like Translate drags; before a combined-tool drag
+    /// names its operation, it snaps only when every family's switch is on.
     #[must_use]
     pub fn snaps(&self, mode: GizmoMode, ctrl_held: bool) -> bool {
         let kind = match mode {
             GizmoMode::Translate | GizmoMode::Select => self.grid_snap,
             GizmoMode::Rotate => self.angle_snap,
             GizmoMode::Scale => self.scale_snap,
+            GizmoMode::Combined => self.grid_snap && self.angle_snap && self.scale_snap,
         };
         crate::viewport_ops::effective_snap(self.snap, ctrl_held) && kind
     }
@@ -1249,7 +1321,7 @@ fn pane_ease_key(
     instance: u64,
     index: usize,
 ) -> (u64, usize) {
-    if panel == PanelKind::Main && kind == crate::views::ViewKind::Perspective {
+    if panel == PanelKind::Main && index == 0 && kind == crate::views::ViewKind::Perspective {
         crate::viewport_ops::MAIN_CAMERA
     } else {
         (instance, index)
@@ -1298,7 +1370,7 @@ fn panel_body(
     panel: PanelKind,
 ) -> Vec<InstancePane> {
     world.get_resource_or_insert_with::<Selection>(Selection::default);
-    if view.layout.show.stats {
+    if view.layout.any_visible_pane_show(|show| show.stats) {
         let lines = stats.lines();
         let stats_id = ui.id().with("viewport-stats-lines");
         let previous = ui.ctx().data_mut(|data| {
@@ -1331,6 +1403,9 @@ fn panel_body(
         );
         if camera != before {
             view.set_pane_camera(active, camera);
+            if active_kind.is_ortho() && crate::ortho_panes::linked(world) {
+                crate::ortho_panes::link_panes(&mut view.layout, active);
+            }
         }
     }
     // SpaceMouse buttons (specs/29 § 2.5) act in the panel that has the hotkeys; the others
@@ -1509,8 +1584,13 @@ fn viewport_toolbar(
         .find(|(index, _, _)| *index == layout.active)
         .map(|(_, min, size)| egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.x, size.y)))
         .unwrap_or(full);
+    let active_pane = layout.active_pane();
     // Once per egui frame: a second pass in the same frame must not write the overlay again.
-    sync_ai_debug_from_show(world, &layout.show, Some(ui.ctx().cumulative_frame_nr()));
+    sync_ai_debug_from_show(
+        world,
+        &layout.display(active_pane).show,
+        Some(ui.ctx().cumulative_frame_nr()),
+    );
     let game_view = layout.game_view;
     crate::viewport_overlays::show(
         ui,
@@ -1533,15 +1613,16 @@ fn viewport_toolbar(
                         None => egui::ComboBox::from_id_salt("viewport-quality"),
                         Some(id) => egui::ComboBox::from_id_salt(("viewport-quality", id)),
                     };
+                    let pane_quality = &mut layout.display_mut(active_pane).quality;
                     let quality = combo
                         .selected_text(tr!(
                             "ed-viewport-quality",
                             "Quality: { $name }",
-                            name = layout.quality.name()
+                            name = pane_quality.name()
                         ))
                         .show_ui(ui, |ui| {
                             for quality in crate::views::ViewportQuality::ALL {
-                                ui.selectable_value(&mut layout.quality, quality, quality.name());
+                                ui.selectable_value(pane_quality, quality, quality.name());
                             }
                         });
                     // A combo box shows only its value: give it a spoken name (ADR-7746).
@@ -1557,74 +1638,91 @@ fn viewport_toolbar(
                     // Theme, language and text picker for the viewed world's runtime UI (ADR-13377).
                     crate::ui_theme_preview::ui_preview_menu(ui, world);
                     ui.menu_button(tr!("ed-viewport-show", "Show"), |ui| {
-            ui.checkbox(&mut layout.show.grid, tr!("ed-viewport-grid", "Grid"));
-            // The adaptive grid's plane and major interval, and the origin marker (VPD-01).
-            crate::grid_display::grid_settings_menu(ui, world);
-            ui.checkbox(&mut layout.show.origin, tr!("ed-viewport-world-origin", "World origin"));
-            ui.checkbox(&mut layout.show.icons, tr!("ed-viewport-icons", "Icons"));
-            ui.checkbox(&mut layout.show.bounds, tr!("ed-viewport-bounds-and-ranges", "Bounds and ranges"));
-            ui.checkbox(&mut layout.show.outline, tr!("ed-viewport-selection-outline", "Selection outline"));
-            ui.checkbox(&mut layout.show.proxies, tr!("ed-viewport-proxies-for-empty-entities", "Proxies for empty entities"));
-            ui.checkbox(&mut layout.show.audio, tr!("ed-viewport-audio-ranges", "Audio ranges"));
-            ui.checkbox(
-                &mut layout.show.preview_light,
-                tr!("ed-viewport-preview-sun-when-the-level", "Preview sun when the level has none"),
-            );
-            ui.checkbox(&mut layout.show.stats, tr!("ed-viewport-stats", "Stats"));
+            {
+                let show = &mut layout.display_mut(active_pane).show;
+                ui.checkbox(&mut show.grid, tr!("ed-viewport-grid", "Grid"));
+                // The adaptive grid's plane and major interval, and the origin marker (VPD-01).
+                crate::grid_display::grid_settings_menu(ui, world);
+                ui.checkbox(&mut show.origin, tr!("ed-viewport-world-origin", "World origin"));
+                ui.checkbox(&mut show.icons, tr!("ed-viewport-icons", "Icons"));
+                ui.checkbox(&mut show.bounds, tr!("ed-viewport-bounds-and-ranges", "Bounds and ranges"));
+                ui.checkbox(&mut show.outline, tr!("ed-viewport-selection-outline", "Selection outline"));
+                ui.checkbox(&mut show.proxies, tr!("ed-viewport-proxies-for-empty-entities", "Proxies for empty entities"));
+                ui.checkbox(&mut show.audio, tr!("ed-viewport-audio-ranges", "Audio ranges"));
+                ui.checkbox(
+                    &mut show.preview_light,
+                    tr!("ed-viewport-preview-sun-when-the-level", "Preview sun when the level has none"),
+                );
+                // Aim the preview sun, or add it to the level (ADR-13270): `editor.preview_sun`.
+                crate::preview_sun::open_button(ui, world);
+                ui.checkbox(&mut show.stats, tr!("ed-viewport-stats", "Stats"));
+                // Camera, resolution and view mode as selectable text (VPD-08):
+                // `editor.set_viewport { info }`, read by `editor.viewport_info`.
+                ui.checkbox(&mut show.info, tr!("ed-viewport-pane-info", "Pane information"));
+            }
             // Per-kind icon filters, size and opacity of the active pane (ADR-7770):
             // `editor.set_viewport { icon_filters, icon_size, icon_opacity }`.
             icon_filter_menu(ui, layout);
-            // The baked nav mesh (ADR-7468): `editor.set_viewport { navigation }`.
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_NAVIGATION, &mut layout.show.navigation);
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_PATHS, &mut layout.show.paths);
-            // The det-sim indexes of play (ADR-8562): `editor.set_viewport { lockstep }`.
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_LOCKSTEP, &mut layout.show.lockstep);
-            // Every collider, every light's reach, every post volume (ADR-7217, ADR-7593):
-            // `editor.set_viewport { colliders, light_radii, post_volumes }`.
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_COLLIDERS, &mut layout.show.colliders);
-            // Collider outlines of the selection only (ADR-13310): `editor.set_viewport { colliders_selected }`.
-            // Disabled (still drawn and named) while Colliders is off, where it changes nothing.
-            ui.indent("colliders_selected", |ui| {
-                ui.add_enabled_ui(layout.show.colliders, |ui| {
-                    crate::agent_parity::action_toggle(
-                        ui,
-                        &crate::agent_parity::VIEW_SHOW_COLLIDERS_SELECTED,
-                        &mut layout.show.colliders_selected,
-                    );
+            {
+                let show = &mut layout.display_mut(active_pane).show;
+                // The baked nav mesh (ADR-7468): `editor.set_viewport { navigation }`.
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_NAVIGATION, &mut show.navigation);
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_PATHS, &mut show.paths);
+                // The det-sim indexes of play (ADR-8562): `editor.set_viewport { lockstep }`.
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_LOCKSTEP, &mut show.lockstep);
+                // Every collider, every light's reach, every post volume (ADR-7217, ADR-7593):
+                // `editor.set_viewport { colliders, light_radii, post_volumes }`.
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_COLLIDERS, &mut show.colliders);
+                // Collider outlines of the selection only (ADR-13310): `editor.set_viewport { colliders_selected }`.
+                // Disabled (still drawn and named) while Colliders is off, where it changes nothing.
+                ui.indent("colliders_selected", |ui| {
+                    ui.add_enabled_ui(show.colliders, |ui| {
+                        crate::agent_parity::action_toggle(
+                            ui,
+                            &crate::agent_parity::VIEW_SHOW_COLLIDERS_SELECTED,
+                            &mut show.colliders_selected,
+                        );
+                    });
                 });
-            });
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_LIGHT_RADII, &mut layout.show.light_radii);
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_POST_VOLUMES, &mut layout.show.post_volumes);
-            // The fog of war debug view: `editor.set_viewport { fog }`.
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_FOG, &mut layout.show.fog);
-            if layout.show.fog {
-                ui.indent("fog_debug", |ui| crate::fog_debug::fog_menu(ui, world));
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_LIGHT_RADII, &mut show.light_radii);
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_POST_VOLUMES, &mut show.post_volumes);
+                // The fog of war debug view: `editor.set_viewport { fog }`.
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_FOG, &mut show.fog);
+                if show.fog {
+                    ui.indent("fog_debug", |ui| crate::fog_debug::fog_menu(ui, world));
+                }
+                // The selection's mesh data: `editor.set_viewport { mesh_normals, mesh_tangents,
+                // mesh_vertices, mesh_pivots }`.
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_MESH_NORMALS, &mut show.mesh_normals);
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_MESH_TANGENTS, &mut show.mesh_tangents);
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_MESH_VERTICES, &mut show.mesh_vertices);
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_MESH_PIVOTS, &mut show.mesh_pivots);
+                // In-world AI layers (ADR-8463): `editor.set_viewport { ai_bt, ai_state_tree, ... }`.
+                // Game view keeps these; they are not helper overlays.
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_AI_BT, &mut show.ai_bt);
+                crate::agent_parity::action_toggle(
+                    ui,
+                    &crate::agent_parity::VIEW_SHOW_AI_STATE_TREE,
+                    &mut show.ai_state_tree,
+                );
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_AI_GOAP, &mut show.ai_goap);
+                crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_AI_SQUAD, &mut show.ai_squad);
+                crate::agent_parity::action_toggle(
+                    ui,
+                    &crate::agent_parity::VIEW_SHOW_AI_FORMATION,
+                    &mut show.ai_formation,
+                );
+                crate::agent_parity::action_toggle(
+                    ui,
+                    &crate::agent_parity::VIEW_SHOW_AI_MOVE_TO,
+                    &mut show.ai_move_to,
+                );
+                crate::agent_parity::action_toggle(
+                    ui,
+                    &crate::agent_parity::VIEW_SHOW_AI_BLACKBOARD,
+                    &mut show.ai_blackboard,
+                );
             }
-            // In-world AI layers (ADR-8463): `editor.set_viewport { ai_bt, ai_state_tree, ... }`.
-            // Game view keeps these; they are not helper overlays.
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_AI_BT, &mut layout.show.ai_bt);
-            crate::agent_parity::action_toggle(
-                ui,
-                &crate::agent_parity::VIEW_SHOW_AI_STATE_TREE,
-                &mut layout.show.ai_state_tree,
-            );
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_AI_GOAP, &mut layout.show.ai_goap);
-            crate::agent_parity::action_toggle(ui, &crate::agent_parity::VIEW_SHOW_AI_SQUAD, &mut layout.show.ai_squad);
-            crate::agent_parity::action_toggle(
-                ui,
-                &crate::agent_parity::VIEW_SHOW_AI_FORMATION,
-                &mut layout.show.ai_formation,
-            );
-            crate::agent_parity::action_toggle(
-                ui,
-                &crate::agent_parity::VIEW_SHOW_AI_MOVE_TO,
-                &mut layout.show.ai_move_to,
-            );
-            crate::agent_parity::action_toggle(
-                ui,
-                &crate::agent_parity::VIEW_SHOW_AI_BLACKBOARD,
-                &mut layout.show.ai_blackboard,
-            );
             ui.separator();
             // The editor's own nav mesh from the level's static collision (ADR-7593):
             // `editor.nav_preview { action }`. Building also turns Show ▸ Navigation on.
@@ -1653,6 +1751,8 @@ fn viewport_toolbar(
                 }
                 Group::Tools => {
                     ui.menu_button(tr!("ed-viewport-tools", "Tools"), |ui| {
+            tool_picker(ui, world);
+            ui.separator();
             let mut options =
                 world.get_resource_or_insert_with(crate::surface_tools::PlacementOptions::default);
             ui.checkbox(&mut options.align_to_normal, tr!("ed-viewport-align-to-surface", "Align to surface"))
@@ -1749,6 +1849,7 @@ fn viewport_toolbar(
                     };
                     let mut space = gizmo_now.space;
                     let space_response = space_combo
+                        .truncate()
                         .selected_text(tr!(
                             "ed-viewport-space",
                             "Space: { $label }",
@@ -1774,10 +1875,17 @@ fn viewport_toolbar(
                 }
                 Group::Snap => snap_group(ui, world, instance),
                 Group::Camera => {
-                    // The camera menu (ADR-7768): scene cameras, pilot, the preview size, composition guides.
-                    if instance.is_none() {
-                        crate::viewport_pilot::camera_menu(ui, world);
-                    }
+                    // The camera menu of the active pane (ADR-7768, ADR-14929): scene cameras,
+                    // pilot, the preview size, composition guides.
+                    crate::viewport_pilot::camera_menu(
+                        ui,
+                        world,
+                        crate::viewport_pilot::PaneKey {
+                            instance,
+                            pane: layout.active.min(3),
+                        },
+                        active_kind == crate::views::ViewKind::Perspective,
+                    );
                     if world.contains_resource::<crate::render::PlayWorld>() {
                         ui.toggle_value(
                             &mut layout.possessed,
@@ -1810,7 +1918,14 @@ fn viewport_toolbar(
                     );
                     }
                     // Speed slider, orbit-selection toggle and the Camera menu (ADR-7755).
-                    crate::camera_nav::toolbar(ui, world, camera, !active_kind.is_ortho(), ease_key);
+                    crate::camera_nav::toolbar(
+                        ui,
+                        world,
+                        camera,
+                        !active_kind.is_ortho(),
+                        ease_key,
+                        &mut layout.display_mut(active_pane).nav,
+                    );
                 }
                 Group::Select => {} // The overlay module owns the shared Box/Lasso operation.
             }
@@ -1825,10 +1940,12 @@ fn snap_group(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) {
         let mut snap = gizmo.snap;
         if ui
             .toggle_value(&mut snap, tr!("ed-viewport-snap", "Snap"))
-            .on_hover_text(tr!(
-                "ed-viewport-snap-gizmo-drags-to-the",
-                "Snap gizmo drags to the grid, angle and scale steps; hold Ctrl to invert"
-            ))
+            .on_hover_ui(|ui| {
+                ui.label(tr!(
+                    "ed-viewport-snap-gizmo-drags-to-the",
+                    "Snap gizmo drags to the grid, angle and scale steps; hold Ctrl to invert"
+                ));
+            })
             .changed()
         {
             gizmo.snap = snap;
@@ -1846,29 +1963,36 @@ const SNAP_STEP_MENU_MIN_WIDTH: f32 = 72.0;
 /// custom value, each a focusable widget; a change goes through `viewport_ops::set_snap_steps`,
 /// which saves the steps to the project.
 fn snap_step_menus(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) {
+    struct SnapStepRow {
+        salt: &'static str,
+        name_fn: fn() -> String,
+        presets: &'static [f32],
+        value: f32,
+        unit: &'static str,
+    }
     let gizmo = world.get_resource::<GizmoState>().cloned().unwrap_or_default();
-    let rows: [(&str, &str, &[f32], f32, &str); 3] = [
-        (
-            "viewport-snap-grid",
-            "Grid",
-            crate::viewport_ops::GRID_STEP_PRESETS,
-            gizmo.snap_distance,
-            " m",
-        ),
-        (
-            "viewport-snap-angle",
-            "Angle",
-            crate::viewport_ops::ANGLE_STEP_PRESETS,
-            gizmo.snap_angle_deg,
-            "°",
-        ),
-        (
-            "viewport-snap-scale",
-            "Scale",
-            crate::viewport_ops::SCALE_STEP_PRESETS,
-            gizmo.snap_scale,
-            "",
-        ),
+    let rows = [
+        SnapStepRow {
+            salt: "viewport-snap-grid",
+            name_fn: || tr!("ed-viewport-snap-grid", "Grid"),
+            presets: crate::viewport_ops::GRID_STEP_PRESETS,
+            value: gizmo.snap_distance,
+            unit: " m", // l10n: verbatim
+        },
+        SnapStepRow {
+            salt: "viewport-snap-angle",
+            name_fn: || tr!("ed-viewport-snap-angle", "Angle"),
+            presets: crate::viewport_ops::ANGLE_STEP_PRESETS,
+            value: gizmo.snap_angle_deg,
+            unit: "°",
+        },
+        SnapStepRow {
+            salt: "viewport-snap-scale",
+            name_fn: || tr!("ed-viewport-snap-scale", "Scale"),
+            presets: crate::viewport_ops::SCALE_STEP_PRESETS,
+            value: gizmo.snap_scale,
+            unit: "",
+        },
     ];
     let mut changed = [None; 3];
     // The per-tool snap switches (session state, off the undo stack) and the grid ladder actions.
@@ -1877,7 +2001,17 @@ fn snap_step_menus(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) 
     let mut ladder: Option<bool> = None;
     // A custom value being dragged applies each frame and is saved when the drag ends.
     let (mut dragging, mut released) = (false, false);
-    for (slot, (salt, name, presets, value, unit)) in rows.into_iter().enumerate() {
+    for (
+        slot,
+        SnapStepRow {
+            salt,
+            name_fn,
+            presets,
+            value,
+            unit,
+        },
+    ) in rows.into_iter().enumerate()
+    {
         let combo = match instance {
             None => egui::ComboBox::from_id_salt(salt),
             Some(id) => egui::ComboBox::from_id_salt((salt, id)),
@@ -1887,11 +2021,10 @@ fn snap_step_menus(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) 
         // A menu shows its step and unit only, sized to that text above a small minimum, so the
         // toggle, the three menus and the options button fit the Snap group's row (ADR-14059); the
         // hover text and the accessible name say which step it is. A scale step reads as a factor.
-        let step = format!("{}{unit}", step_text(value));
         let text = if unit.is_empty() {
-            format!("\u{d7}{step}")
+            format!("\u{d7}{}", step_text(value))
         } else {
-            step.clone()
+            format!("{}{unit}", step_text(value))
         };
         // An off step reads dimmed at the width of an on one, so switching snap never widens the
         // Snap group; its hover text carries the word "off".
@@ -1920,6 +2053,7 @@ fn snap_step_menus(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) 
                         .labelled_by(label.id);
                     dragging |= response.dragged();
                     released |= response.drag_stopped();
+                    let name = name_fn();
                     crate::a11y_audit::named_drag_value(
                         response,
                         &tr!(
@@ -1932,23 +2066,30 @@ fn snap_step_menus(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) 
                 });
             })
             .response;
-        let response = if on {
-            response.on_hover_text(tr!(
-                "ed-viewport-snap-step-on",
-                "{ $name }: { $step }",
-                name = name,
-                step = step
-            ))
-        } else {
-            response.on_hover_text(tr!(
-                "ed-viewport-snap-step-off",
-                "{ $name }: { $step } (off)",
-                name = name,
-                step = step
-            ))
-        };
-        let spoken = format!("{name} snap step");
-        crate::a11y_audit::name(response, egui::WidgetType::ComboBox, &spoken);
+        let response = response.on_hover_ui(|ui| {
+            let name = name_fn();
+            let step = format!("{}{unit}", step_text(value));
+            let tip = if on {
+                tr!(
+                    "ed-viewport-snap-step-on",
+                    "{ $name }: { $step }",
+                    name = name,
+                    step = step
+                )
+            } else {
+                tr!(
+                    "ed-viewport-snap-step-off",
+                    "{ $name }: { $step } (off)",
+                    name = name,
+                    step = step
+                )
+            };
+            ui.label(tip);
+        });
+        crate::a11y_audit::name_lazy(response, egui::WidgetType::ComboBox, move || {
+            let name = name_fn();
+            tr!("ed-viewport-snap-step-spoken", "{ $name } snap step", name = name)
+        });
         if chosen != value && chosen.is_finite() && chosen > 0.0 {
             changed[slot] = Some(chosen);
         }
@@ -1999,15 +2140,15 @@ fn snap_step_menus(ui: &mut egui::Ui, world: &mut World, instance: Option<u64>) 
             );
         });
     });
-    let options = options.response.on_hover_text(tr!(
-        "ed-viewport-snap-options-hint",
-        "Per-tool snap switches and the grid step ladder"
-    ));
-    crate::a11y_audit::name(
-        options,
-        egui::WidgetType::Button,
-        &tr!("ed-viewport-snap-options", "Snap options"),
-    );
+    let options = options.response.on_hover_ui(|ui| {
+        ui.label(tr!(
+            "ed-viewport-snap-options-hint",
+            "Per-tool snap switches and the grid step ladder"
+        ));
+    });
+    crate::a11y_audit::name_lazy(options, egui::WidgetType::Button, || {
+        tr!("ed-viewport-snap-options", "Snap options")
+    });
     if let Some(mut state) = world.get_resource_mut::<GizmoState>() {
         let [grid, angle, scale] = kinds;
         if (state.grid_snap, state.angle_snap, state.scale_snap) != (grid, angle, scale) {
@@ -2095,13 +2236,23 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
         },
     )
     .response
-    .on_hover_text(tr!(
-        "ed-viewport-what-the-active-pane-shows",
-        "What the active pane shows (Alt+1 to Alt+8)"
-    ));
+    .on_hover_ui(|ui| {
+        ui.label(tr!(
+            "ed-viewport-what-the-active-pane-shows",
+            "What the active pane shows (Alt+1 to Alt+8)"
+        ));
+    });
     let exposure_text = match display.exposure.fixed_ev() {
-        Some(ev) => format!("Exposure: EV {ev:.1}"),
-        None => format!("Exposure: {}", exposure_label(display.exposure)),
+        Some(ev) => tr!(
+            "ed-viewport-exposure-ev",
+            "Exposure: EV { $ev }",
+            ev = format!("{ev:.1}")
+        ),
+        None => tr!(
+            "ed-viewport-exposure-mode",
+            "Exposure: { $mode }",
+            mode = exposure_label(display.exposure)
+        ),
     };
     ui.menu_button(exposure_text, |ui| {
         ui.selectable_value(
@@ -2135,10 +2286,12 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
         }
     })
     .response
-    .on_hover_text(tr!(
-        "ed-viewport-how-the-active-pane-sets",
-        "How the active pane sets its exposure"
-    ));
+    .on_hover_ui(|ui| {
+        ui.label(tr!(
+            "ed-viewport-how-the-active-pane-sets",
+            "How the active pane sets its exposure"
+        ));
+    });
     ui.menu_button(
         tr!(
             "ed-viewport-scale",
@@ -2160,10 +2313,39 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
         },
     )
     .response
-    .on_hover_text(tr!(
-        "ed-viewport-the-active-pane-s-internal",
-        "The active pane's internal render scale; the upscaler brings it to the pane size"
-    ));
+    .on_hover_ui(|ui| {
+        ui.label(tr!(
+            "ed-viewport-the-active-pane-s-internal",
+            "The active pane's internal render scale; the upscaler brings it to the pane size"
+        ));
+    });
+    // The pane's forced level of detail (`editor.set_viewport { lod }`); not automatic shows a
+    // badge on the pane.
+    let lod_label = match display.lod {
+        crate::views::PaneLod::Auto => tr!("ed-viewport-lod-auto", "LOD: auto"),
+        crate::views::PaneLod::Fixed(level) => tr!("ed-viewport-lod-fixed", "LOD: { $level }", level = level),
+    };
+    ui.menu_button(lod_label, |ui| {
+        ui.selectable_value(
+            &mut display.lod,
+            crate::views::PaneLod::Auto,
+            tr!("ed-viewport-lod-automatic", "Automatic"),
+        );
+        for level in 0..=crate::views::PaneLod::MAX_LEVEL {
+            ui.selectable_value(
+                &mut display.lod,
+                crate::views::PaneLod::Fixed(level),
+                tr!("ed-viewport-lod-level", "Level { $level }", level = level),
+            );
+        }
+    })
+    .response
+    .on_hover_ui(|ui| {
+        ui.label(tr!(
+            "ed-viewport-lod-hint",
+            "Draw every mesh with levels of detail at one level in the active pane, or let distance choose"
+        ));
+    });
     let audio_label = if display.level_audio {
         tr!("ed-viewport-audio-on", "Audio: on")
     } else {
@@ -2190,31 +2372,80 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
         });
     })
     .response
-    .on_hover_text(tr!(
-        "ed-viewport-audio-hint",
-        "Hear the level's sounds from the active pane's camera"
-    ));
+    .on_hover_ui(|ui| {
+        ui.label(tr!(
+            "ed-viewport-audio-hint",
+            "Hear the level's sounds from the active pane's camera"
+        ));
+    });
 }
 
 /// The menu label of an exposure mode.
-fn exposure_label(exposure: crate::views::ViewportExposure) -> &'static str {
+fn exposure_label(exposure: crate::views::ViewportExposure) -> String {
     match exposure {
-        crate::views::ViewportExposure::Auto => "Auto",
-        crate::views::ViewportExposure::Fixed(_) => "Fixed EV",
-        crate::views::ViewportExposure::LevelBand => "Level band",
+        crate::views::ViewportExposure::Auto => tr!("ed-viewport-auto", "Auto"),
+        crate::views::ViewportExposure::Fixed(_) => tr!("ed-viewport-fixed-ev", "Fixed EV"),
+        crate::views::ViewportExposure::LevelBand => tr!("ed-viewport-level-band", "Level band"),
     }
 }
 
-/// Show ▸ Icons of the active pane: a switch per kind, icon size and opacity (ADR-7770).
+/// The translated name of icon kind `name` (an [`crate::views::IconFilters::KINDS`] entry).
+fn icon_kind_label(name: &str) -> String {
+    match name {
+        "lights" => tr!("ed-viewport-icon-kind-lights", "Lights"),
+        "cameras" => tr!("ed-viewport-icon-kind-cameras", "Cameras"),
+        "audio" => tr!("ed-viewport-icon-kind-audio", "Audio"),
+        "decals" => tr!("ed-viewport-icon-kind-decals", "Decals"),
+        "player_starts" => tr!("ed-viewport-icon-kind-player-starts", "Player starts"),
+        "match_rules" => tr!("ed-viewport-icon-kind-match-rules", "Match rules"),
+        "colliders" => tr!("ed-viewport-icon-kind-colliders", "Colliders and triggers"),
+        "captures" => tr!("ed-viewport-icon-kind-captures", "Reflection captures"),
+        "volumes" => tr!("ed-viewport-icon-kind-volumes", "Volumes"),
+        "nav" => tr!("ed-viewport-icon-kind-navigation", "Navigation"),
+        "splines" => tr!("ed-viewport-icon-kind-splines", "Splines"),
+        other => other.to_string(),
+    }
+}
+
+/// The translated name of an icon state.
+fn icon_state_label(state: crate::views::IconState) -> String {
+    match state {
+        crate::views::IconState::Shown => tr!("ed-viewport-icon-state-shown", "Shown"),
+        crate::views::IconState::XRay => tr!("ed-viewport-icon-state-xray", "Through geometry"),
+        crate::views::IconState::Hidden => tr!("ed-viewport-icon-state-hidden", "Hidden"),
+    }
+}
+
+/// Show ▸ Icons of the active pane: shown, through geometry or hidden per kind (VPD-05), icon
+/// size and opacity (ADR-7770). Every option is a radio button whose accessible name carries the
+/// kind ("Lights: Hidden").
 fn icon_filter_menu(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
     let pane = layout.active.min(3);
     let icons = &mut layout.display_mut(pane).icons;
     ui.menu_button(tr!("ed-viewport-icons-by-kind", "Icons by kind"), |ui| {
-        for (name, label) in crate::views::IconFilters::KINDS {
-            if let Some(on) = icons.kind_mut(name) {
-                ui.checkbox(on, label);
+        egui::Grid::new("icon_states").num_columns(4).show(ui, |ui| {
+            for (name, _) in crate::views::IconFilters::KINDS {
+                let Some(mut state) = icons.state(name) else {
+                    continue;
+                };
+                let before = state;
+                let kind = icon_kind_label(name);
+                ui.label(&kind);
+                for option in crate::views::IconState::ALL {
+                    let text = icon_state_label(option);
+                    let response = ui.radio_value(&mut state, option, &text);
+                    let spoken = format!("{kind}: {text}");
+                    let selected = state == option;
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, &spoken)
+                    });
+                }
+                ui.end_row();
+                if state != before {
+                    icons.set_state(name, state);
+                }
             }
-        }
+        });
         ui.separator();
         ui.add(
             egui::Slider::new(&mut icons.size_percent, crate::views::IconFilters::SIZE_RANGE)
@@ -2370,6 +2601,34 @@ fn paint_gizmo(ui: &egui::Ui, gizmo: &transform_gizmo_egui::Gizmo) {
     });
 }
 
+/// Applies view changes (the axis widget's, the camera step keys') to pane `index` of
+/// `instance`, and stops the pane's running eased moves so they do not undo them.
+fn apply_view_ops(
+    world: &mut World,
+    instance: &mut ViewportInstance,
+    panel: PanelKind,
+    index: usize,
+    ops: &[crate::pane_view::ViewOp],
+) {
+    let kind = instance.layout.panes[index.min(3)].kind;
+    let mut perspective = instance.camera.clone();
+    for op in ops {
+        crate::pane_view::apply(&mut instance.layout, &mut perspective, index, *op);
+    }
+    instance.camera = perspective;
+    if let Some(mut eases) = world.get_resource_mut::<crate::viewport_ops::CameraEases>() {
+        eases
+            .moves
+            .remove(&pane_ease_key(panel, kind, instance.id, index));
+        eases.moves.remove(&pane_ease_key(
+            panel,
+            crate::views::ViewKind::Perspective,
+            instance.id,
+            index,
+        ));
+    }
+}
+
 /// One pane of `instance`: render, overlays, input. Returns what it drew.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one pane's draw + input in order
 fn viewport_pane(
@@ -2387,6 +2646,9 @@ fn viewport_pane(
         PanelKind::Main => ui.id().with(("viewport-pane", index)),
         PanelKind::Instance => ui.id().with(("viewport-pane", instance.id, index)),
     };
+    // Who holds the keyboard before the pane's `interact` can hand it on: the gate of the Rig
+    // Graph's Tab in the pane (`rig_graph_panel::gesture::PaneKeyboard`).
+    let pane_keyboard = crate::rig_graph_panel::gesture::PaneKeyboard::before_layout(ui, id);
     let response = ui.interact(rect, id, egui::Sense::click_and_drag());
     // FU-9 (`docs/evidence/editor-a11y-2026-11.md`): the pane is a focusable widget named for
     // screen readers. Keyboard focus on it makes it the active pane below, so Tab reaches the
@@ -2414,9 +2676,23 @@ fn viewport_pane(
         crate::loc_panel::text_pick::PickWorld::Edit
     };
     crate::loc_panel::text_pick::pane_hover(world, &response, rect, picked_world);
+    crate::ortho_panes::ensure_cache(world);
     let layout = instance.layout.clone();
     let settings = instance.settings.clone();
     let (kind, mut camera) = instance.pane_camera(index);
+    let camera_before = camera.clone();
+    // The axis orientation widget registers over the pane so its clicks and drags are its own;
+    // it is drawn later, above the picture. None in game view or on the possessed play view.
+    let axis_widget = (!instance.layout.game_view
+        && !(instance.layout.possessed && world.contains_resource::<crate::render::PlayWorld>()))
+    .then(|| crate::axis_widget::interact(ui, id, rect, index, kind, &camera))
+    .flatten();
+    let over_axis_widget = axis_widget
+        .as_ref()
+        .is_some_and(crate::axis_widget::AxisWidget::owns_pointer);
+    let axis_widget_active = axis_widget
+        .as_ref()
+        .is_some_and(|w| w.response.hovered() || w.response.has_focus());
     let selection = world.resource::<Selection>().clone();
     // The pane's own icon filters (ADR-7770).
     let show = layout.pane_show(index);
@@ -2425,10 +2701,20 @@ fn viewport_pane(
     // Hotkeys go to the panel the pointer was last over (ctx-wide, so several instance panels
     // never all react); the main viewport keeps them until an instance panel is hovered.
     // Keyboard focus on the pane activates it the same way (FU-9).
-    if response.hovered() || response.clicked() || response.has_focus() {
+    if response.hovered() || response.clicked() || response.has_focus() || axis_widget_active {
         instance.layout.active = index;
         let keys = keys_id(ui, panel, instance.id);
         ui.ctx().data_mut(|data| data.insert_temp(key_focus_id(), keys));
+    }
+    // The pane pilot commands and the camera preview act on (ADR-14929): the active pane of the
+    // panel that holds the keys.
+    let pane_key = crate::viewport_pilot::PaneKey {
+        instance: (panel == PanelKind::Instance).then_some(instance.id),
+        pane: index,
+    };
+    let focused = instance.layout.active == index && panel_has_keys(ui, panel, instance.id);
+    if focused {
+        crate::viewport_pilot::note_focus(world, pane_key);
     }
     // The keyboard box select's keys are read before the id buffer is requested, so the frame
     // that confirms it draws the ids it selects from.
@@ -2452,7 +2738,9 @@ fn viewport_pane(
     // (ADR-8870): `response.clicked()` is also true for Enter or Space on the focused pane
     // (egui's fake click). The gizmo's own handles keep the click from picking through
     // `gizmo_active` below (ADR-7674).
-    let pointer_clicked = ui.input(|i| i.pointer.primary_clicked()) && response.contains_pointer();
+    // A click on the axis widget is the widget's, not a pick.
+    let pointer_clicked =
+        ui.input(|i| i.pointer.primary_clicked()) && response.contains_pointer() && !over_axis_widget;
     let wants_ids = pointer_clicked
         || response.drag_stopped()
         || matches!(
@@ -2519,9 +2807,10 @@ fn viewport_pane(
     {
         crate::last_viewport_frame::note(world, device, &frame.target);
     }
-    let view = drawn
-        .as_ref()
-        .map_or_else(|| crate::views::ViewCamera::of(kind, &camera), PaneDrawn::view);
+    let view = drawn.as_ref().map_or_else(
+        || crate::ortho_panes::pane_view(world, kind, &camera),
+        PaneDrawn::view,
+    );
     // Content drops run after this UI, so keep the pointer ray while the cursor is over the pane.
     if response.hovered()
         && let Some(pointer) = response.hover_pos()
@@ -2537,6 +2826,8 @@ fn viewport_pane(
         });
         // The ghost of an asset dragged from the Content Browser (P-067, ADR-7769).
         crate::content::update_drop_preview(ui.ctx(), world);
+        // What a release does with the held modifiers (ADR-14938).
+        crate::content_place::hint_ui(ui, world, rect);
     }
     let drawn_size = drawn.as_ref().map_or([0, 0], PaneDrawn::size);
     let drawn_pane = InstancePane {
@@ -2575,9 +2866,9 @@ fn viewport_pane(
     }
     let mut drawn = drawn;
     let view_label = if possessed {
-        "game camera (F8 ejects)".to_string()
+        tr!("ed-viewport-game-camera-f8-ejects", "game camera (F8 ejects)")
     } else {
-        format!("{} · {}", kind.name(), layout.quality.name())
+        format!("{} · {}", kind.label(), layout.pane_quality(index).label())
     };
     let overlay_blur = settings.overlay_blur;
     if let Some(drawn) = drawn.as_mut() {
@@ -2586,7 +2877,7 @@ fn viewport_pane(
         // The chips go behind the text below; the picture under them is blurred before egui reads it.
         if overlay_blur > 0.0 {
             let mut chips = vec![view_label_chip(rect, &view_label_galley(ui, view_label.clone()))];
-            if layout.show.stats {
+            if layout.display(index).show.stats {
                 chips.push(stats_chip(ui, rect, stats).1);
             }
             match &mut *drawn {
@@ -2718,11 +3009,34 @@ fn viewport_pane(
     if !possessed {
         let mut flags = show;
         flags.grid = frame.is_none() && grid_on; // stamped into the picture when there is one
-        let mut shapes =
-            crate::overlays::build_overlays_for(world, &view, kind, size_vec, flags, settings.audio);
-        // Show ▸ Post volumes (ADR-7593).
+        // Shown helper kinds are tested against the pane's id buffer (VPD-05, ADR-14912).
+        let depth = frame
+            .as_ref()
+            .and_then(PaneDrawn::ids)
+            .and_then(|ids| crate::overlays::OverlayDepth::new(ids, size_vec));
+        let mut shapes = crate::overlays::build_overlays_with_depth(
+            world,
+            &view,
+            kind,
+            size_vec,
+            flags,
+            settings.audio,
+            depth.as_ref(),
+        );
+        // Show ▸ Post volumes (ADR-7593); in the shown state under the x-ray helpers.
         if flags.post_volumes {
-            shapes.extend(crate::volume_overlay::post_volume_shapes(world, &view, size_vec));
+            if flags.icon_filter.is_depth_tested("volumes") {
+                let mut behind = crate::volume_overlay::post_volume_shapes_with_depth(
+                    world,
+                    &view,
+                    size_vec,
+                    depth.as_ref(),
+                );
+                behind.append(&mut shapes);
+                shapes = behind;
+            } else {
+                shapes.extend(crate::volume_overlay::post_volume_shapes(world, &view, size_vec));
+            }
         }
         if settings.labels && !layout.game_view {
             for entity in selection.entities() {
@@ -2746,7 +3060,7 @@ fn viewport_pane(
         }
     }
     if possessed {
-        let shapes = crate::overlays::play_debug_shapes(world, &view, size_vec, &layout);
+        let shapes = crate::overlays::play_debug_shapes_for_pane(world, &view, size_vec, &layout, index);
         crate::overlays::paint_shapes_egui(ui.painter(), rect, &shapes);
     } else {
         // The selected entity's debug overlays and the visual log's shapes are part of
@@ -2771,6 +3085,9 @@ fn viewport_pane(
         egui::FontId::proportional(crate::brand_motion::MIN_TEXT_POINTS),
         egui::Color32::from_gray(200),
     );
+    if let Some(widget) = axis_widget.as_ref().filter(|_| !possessed) {
+        crate::axis_widget::paint(ui, crate::theme::tokens(world), widget);
+    }
     // Pane badges (ADR-7770): Realtime off, and the settings that differ from their defaults.
     let warn = crate::theme::tokens(world).warn;
     let actions = crate::viewport_badges::draw_badges(
@@ -2780,7 +3097,12 @@ fn viewport_pane(
         instance.settings.realtime,
         index,
         warn,
+        crate::viewport_badges::fov_badge(kind, camera.fov_deg),
     );
+    // The field-of-view badge's click: the camera is this function's (ADR-14911).
+    if actions.reset_fov {
+        camera.fov_deg = crate::pane_nav_modes::default_fov();
+    }
     if crate::viewport_badges::apply_actions(&actions, &mut instance.layout, &mut instance.settings, index)
         && panel == PanelKind::Main
     {
@@ -2807,7 +3129,7 @@ fn viewport_pane(
             );
         }
     }
-    if layout.show.stats {
+    if layout.display(index).show.stats {
         let (galley, bg) = stats_chip(ui, rect, stats);
         let alpha = if overlay_blur > 0.0 {
             crate::viewport_blur::FROSTED_CHIP_ALPHA
@@ -2818,6 +3140,30 @@ fn viewport_pane(
             .rect_filled(bg, 3.0, egui::Color32::from_black_alpha(alpha));
         ui.painter()
             .galley(bg.left_top() + egui::vec2(4.0, 3.0), galley, egui::Color32::WHITE);
+    }
+    // The information overlay (VPD-08): the drawn frame's camera, resolution and view mode.
+    if matches!(panel, PanelKind::Main)
+        && let Some(frame) = frame.as_ref()
+    {
+        world
+            .get_resource_or_insert_with(crate::pane_info::PaneRenderSizes::default)
+            .panes[index.min(3)] = Some(frame.info().render_size);
+    }
+    if layout.display(index).show.info {
+        let pane_info = match frame.as_ref() {
+            Some(frame) => {
+                let info = frame.info();
+                crate::pane_info::PaneInfoText::new(
+                    kind,
+                    &view,
+                    Some(info.render_size),
+                    info.screen_percentage,
+                    info.view_mode,
+                )
+            }
+            None => crate::pane_info::pane_info_text(world, &layout, index),
+        };
+        crate::pane_info::paint(ui, world, rect, index, &pane_info);
     }
 
     let kit_painting = kind == crate::views::ViewKind::Perspective
@@ -2903,6 +3249,48 @@ fn viewport_pane(
         && !spline_grip
         && !collider_grip
         && crate::capture_helper::viewport_input(ui, world, &view, rect, index);
+    // Shared volume box face grips (post, fog, decal, audio, exposure; GIZ-07, ADR-14141).
+    let volume_grip = !possessed
+        && !instance.layout.game_view
+        && !mode2d_pane
+        && !sculpting
+        && !cloth_painting
+        && !proc_tool
+        && !spline_grip
+        && !collider_grip
+        && !capture_grip
+        && crate::volume_handles::viewport_input(ui, world, &view, rect, index);
+    // Water spline width, depth and flow handles (WLD-13, ADR-14915).
+    let water_grip = !possessed
+        && !instance.layout.game_view
+        && !mode2d_pane
+        && !sculpting
+        && !cloth_painting
+        && !proc_tool
+        && !spline_grip
+        && !collider_grip
+        && !capture_grip
+        && !volume_grip
+        && crate::water_spline::viewport_input(ui, world, &view, rect, index);
+    // Grab points of the selection's vector fields marked for a handle (GIZ-19, ADR-14914). They
+    // draw next to the transform gizmo, so a focused gizmo keeps the pointer unless a handle drag
+    // is already running.
+    let vector_dragging = world
+        .get_resource::<crate::handles::vector_field::VectorHandleDrag>()
+        .is_some_and(crate::handles::vector_field::VectorHandleDrag::dragging);
+    let vector_grip = !possessed
+        && !instance.layout.game_view
+        && !mode2d_pane
+        && !sculpting
+        && !cloth_painting
+        && !proc_tool
+        && !spline_grip
+        && !collider_grip
+        && !capture_grip
+        && !volume_grip
+        && !water_grip
+        && (!gizmo_active || vector_dragging)
+        && crate::handles::vector_field::viewport_input(ui, world, &view, rect, index);
     // Smart-object slot and entrance handles of the open definition (ADR-7736), which replace the
     // gizmo on that object as the collider grips do.
     let slot_grip = !possessed
@@ -2914,6 +3302,8 @@ fn viewport_pane(
         && !spline_grip
         && !collider_grip
         && !capture_grip
+        && !volume_grip
+        && !vector_grip
         && crate::smart_object_handles::viewport_input(ui, world, &view, rect, index);
     // The open VFX effect's emission-shape handles at the selection (FX-03, ADR-13331), which
     // replace the gizmo there while the VFX editor's switch is on.
@@ -2926,8 +3316,34 @@ fn viewport_pane(
         && !spline_grip
         && !collider_grip
         && !capture_grip
+        && !volume_grip
+        && !vector_grip
         && !slot_grip
         && crate::vfx_shape_handles::viewport_input(ui, world, &view, rect, index);
+    // The Rig Graph's control gizmos while its viewport posing is on (spec 104 § 7, ADR-13591):
+    // they draw over the pane and own the pointer on a control or during a drag.
+    let rig_grip = !possessed
+        && !instance.layout.game_view
+        && !mode2d_pane
+        && !sculpting
+        && !cloth_painting
+        && !proc_tool
+        && !spline_grip
+        && !collider_grip
+        && !capture_grip
+        && !vector_grip
+        && !slot_grip
+        && !vfx_shape_grip
+        && !gizmo_active
+        && crate::rig_graph_panel::gesture::viewport_input(
+            ui,
+            world,
+            &view,
+            rect,
+            index,
+            response.has_focus(),
+            pane_keyboard,
+        );
     // The active extension viewport tool's handles (ADR-7791), after every built-in owner.
     let extension_grip = !possessed
         && !instance.layout.game_view
@@ -2938,8 +3354,11 @@ fn viewport_pane(
         && !spline_grip
         && !collider_grip
         && !capture_grip
+        && !volume_grip
+        && !vector_grip
         && !slot_grip
         && !vfx_shape_grip
+        && !rig_grip
         && !gizmo_active
         && crate::extension::viewport_tools::viewport_input(ui, world, &view, rect, index);
     if !instance.layout.game_view {
@@ -2972,8 +3391,12 @@ fn viewport_pane(
         || mode2d_pane
         || collider_grip
         || capture_grip
+        || volume_grip
+        || vector_grip
+        || water_grip
         || slot_grip
         || vfx_shape_grip
+        || rig_grip
         || extension_grip
         || sculpting
         || cloth_painting
@@ -3106,6 +3529,9 @@ fn viewport_pane(
         !possessed && !kit_painting && !gizmo_modal,
     );
 
+    // The camera before this frame's navigation input: any change below is navigation input,
+    // which ends follow selection (ADR-14911).
+    let camera_before_input = camera.clone();
     // Camera input. A primary drag that began on a gizmo handle stays the gizmo's (ADR-7674).
     // The navigation preset's chord table picks the gesture and `camera_nav` applies the invert
     // options, the orbit pivot, zoom toward the cursor and the fly speed (ADR-7755).
@@ -3139,14 +3565,22 @@ fn viewport_pane(
     } else {
         None
     };
-    let gesture = held_button.and_then(|button| nav.preset.gesture(button, alt_held, shift_held));
+    // A pane with its rotation locked ignores orbit and look gestures (ADR-14911).
+    let gesture = held_button
+        .and_then(|button| nav.preset.gesture(button, alt_held, shift_held))
+        .filter(|gesture| crate::pane_nav_modes::gesture_allowed(&instance.layout, index, *gesture));
     if hovered && let Some(gesture) = gesture {
-        if let Some((right, up)) = kind.screen_axes() {
-            // Orthographic panes pan with every gesture but orbit.
-            if gesture != crate::camera_nav::NavGesture::Orbit {
-                let per_point = view.units_per_pixel(size.y);
+        if kind.is_ortho() {
+            // Orthographic panes pan with every gesture but orbit: a grab pan, the target-plane
+            // point under the pointer when the drag step began stays under it (the invert options
+            // flip the step first, so an inverted axis moves the other way).
+            if gesture != crate::camera_nav::NavGesture::Orbit
+                && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
+            {
                 let d = nav.drag_delta(crate::camera_nav::NavGesture::Pan, drag);
-                camera.target += (right * -d.x + up * d.y) * per_point;
+                let now = pointer - rect.left_top();
+                let to = Vec2::new(now.x, now.y);
+                crate::ortho_panes::grab_pan(&mut camera, &view, to - d, to, pane);
             }
         } else {
             let pivot = if gesture == crate::camera_nav::NavGesture::Orbit {
@@ -3248,7 +3682,8 @@ fn viewport_pane(
     // having focus does not count as egui wanting the keyboard (FU-9): egui reports it whenever
     // any widget has focus.
     let has_keys = panel_has_keys(ui, panel, instance.id);
-    let keys_free = !ui.ctx().egui_wants_keyboard_input() || response.has_focus();
+    let keys_free = (!ui.ctx().egui_wants_keyboard_input() || response.has_focus())
+        && !crate::uv_editor::is_canvas_focused(world);
     if !gizmo_modal && instance.layout.active == index && has_keys && keys_free {
         let dt = ui.input(|i| i.stable_dt);
         let deflected = world
@@ -3288,6 +3723,12 @@ fn viewport_pane(
             }
             ui.ctx().request_repaint();
         }
+    }
+    // The trackpad twist and the SpaceMouse orbit turn the view too: a locked pane keeps its
+    // rotation. Whatever input moved the camera ends follow selection (ADR-14911).
+    crate::pane_nav_modes::hold_rotation(&instance.layout, index, &camera_before_input, &mut camera);
+    if camera != camera_before_input {
+        crate::pane_nav_modes::note_nav_input(&mut instance.layout, index);
     }
 
     // Click picking (GPU id buffer + terrain; the CPU mesh ray without a GPU). A pointer click
@@ -3369,6 +3810,24 @@ fn viewport_pane(
             }
         }
     }
+    // A right click without a drag opens the place menu at the clicked point (ADR-14938); a right
+    // drag stays the camera's.
+    if response.secondary_clicked()
+        && !gizmo_active
+        && !possessed
+        && !tool_active
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let delta = pointer - rect.left_top();
+        let local = pane_pointer_px(Vec2::new(delta.x, delta.y), pane, buffer);
+        let (origin, direction) = view.ray(local, render_size);
+        let aim = crate::content::ViewportDropAim {
+            origin,
+            direction,
+            target_depth: (view.target - origin).dot(direction),
+        };
+        crate::content_place::open_place_menu(world, pointer, aim);
+    }
     crate::pick_stack::popup_ui(ui, world, response.id);
     // Measure mode keys (P-069): M (the `viewport.measure` command's built-in key) toggles it in
     // the active pane, Escape leaves it.
@@ -3399,6 +3858,12 @@ fn viewport_pane(
     // The key of this pane's eased camera moves: the main viewport's perspective pane moves the
     // world's camera, which the agent's `editor.view_preset` eases too.
     let ease_key = pane_ease_key(panel, kind, instance.id, index);
+    // The digits the physical keypad sent this frame follow the keypad layout's tables.
+    let keypad = world
+        .get_resource::<crate::camera_nav::KeypadDigits>()
+        .copied()
+        .unwrap_or_default();
+    let mut view_ops: Vec<crate::pane_view::ViewOp> = Vec::new();
     if !gizmo_modal && active && keys_free {
         let pressed = |k: egui::Key| ui.input(|i| i.key_pressed(k));
         // A user shortcut for a gizmo or framing command replaces its built-in key (ADR-2321).
@@ -3519,6 +3984,12 @@ fn viewport_pane(
             world
                 .get_resource_or_insert_with::<crate::viewport_ops::CameraEases>(Default::default)
                 .start(ease_key, camera.clone(), to);
+            // Framing twice in a row turns follow selection on (ADR-14911); once per egui frame.
+            let mut stamps = world.get_resource::<StepKeyFrame>().copied().unwrap_or_default();
+            if first_in_frame(&mut stamps.frame, key_frame) {
+                world.insert_resource(stamps);
+                crate::pane_nav_modes::note_framing(world, &mut instance.layout, index, &selected);
+            }
         }
         // Placement keys (ADR-2696); edits go to the edit world, so not while playing.
         if !possessed && !world.contains_resource::<crate::render::PlayWorld>() {
@@ -3566,11 +4037,12 @@ fn viewport_pane(
         for (slot, key) in mode_keys.into_iter().enumerate() {
             // The navigation preset's own Alt view keys come first (ADR-7755: the default preset's
             // Alt+2/3/4 turn to the bottom, back and opposite side): such a digit is not consumed
-            // here and reaches the view keys below (ADR-8039).
-            let preset_view_key = u8::try_from(slot + 1)
-                .ok()
-                .and_then(|digit| nav.preset.view_key(digit, true))
-                .is_some();
+            // here and reaches the view keys below (ADR-8039). So do the keypad layout's Alt step
+            // keys when the digit follows it.
+            let preset_view_key = u8::try_from(slot + 1).ok().is_some_and(|digit| {
+                let table = nav.digit_preset(keypad.has(digit));
+                table.view_key(digit, true).is_some() || table.step_key(digit, true).is_some()
+            });
             if !preset_view_key
                 && !crate::command_palette::user_bound(world, &format!("view.mode_{}", slot + 1))
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, key))
@@ -3606,9 +4078,9 @@ fn viewport_pane(
         if pressed(egui::Key::F8) {
             instance.layout.possessed = !instance.layout.possessed;
         }
-        // Pilot the selection, again to eject (ADR-7768); a user shortcut for `view.pilot` replaces it.
-        if panel == PanelKind::Main
-            && !crate::command_palette::user_bound(world, "view.pilot")
+        // Pilot the selection from this pane, again to eject (ADR-7768, ADR-14929); a user
+        // shortcut for `view.pilot` replaces it.
+        if !crate::command_palette::user_bound(world, "view.pilot")
             && ui
                 .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::L))
         {
@@ -3647,16 +4119,24 @@ fn viewport_pane(
                     if ctrl {
                         marks.set(slot, camera.clone());
                     } else if let Some(stored) = marks.get(slot) {
+                        crate::pane_nav_modes::note_nav_input(&mut instance.layout, index);
                         let to = stored.clone();
                         world
                             .get_resource_or_insert_with::<crate::viewport_ops::CameraEases>(Default::default)
                             .start(ease_key, camera.clone(), to);
                     }
                     world.insert_resource(marks);
-                } else if let Some(preset) = u8::try_from(slot)
-                    .ok()
-                    .and_then(|digit| nav.preset.view_key(digit, ui.input(|i| i.modifiers.alt)))
-                {
+                } else if let Some(step) = u8::try_from(slot).ok().and_then(|digit| {
+                    nav.digit_preset(keypad.has(digit))
+                        .step_key(digit, ui.input(|i| i.modifiers.alt))
+                }) {
+                    // The keypad layout's camera steps (orbit, turn around, projection), applied
+                    // with the widget's changes below.
+                    view_ops.push(crate::pane_view::ViewOp::Step(step));
+                } else if let Some(preset) = u8::try_from(slot).ok().and_then(|digit| {
+                    nav.digit_preset(keypad.has(digit))
+                        .view_key(digit, ui.input(|i| i.modifiers.alt))
+                }) {
                     // The navigation preset's view keys (bare 1-4, Alt for the opposite views;
                     // ADR-7755): eased in a perspective pane (specs/19 § 3); an orthographic pane
                     // turns to that view and keeps its camera.
@@ -3664,7 +4144,9 @@ fn viewport_pane(
                         if let Some(ortho) = preset.ortho_kind() {
                             instance.layout.panes[index.min(3)].kind = ortho;
                         }
-                    } else {
+                    } else if !instance.layout.display(index).nav.rotation_locked {
+                        // A preset turns the view: not in a pane with its rotation locked.
+                        crate::pane_nav_modes::note_nav_input(&mut instance.layout, index);
                         let to = preset.pose(&camera);
                         world
                             .get_resource_or_insert_with::<crate::viewport_ops::CameraEases>(Default::default)
@@ -3709,14 +4191,52 @@ fn viewport_pane(
         active,
         response.has_focus(),
     );
-    // Pilot and look-through follow, the camera preview, composition guides (ADR-7768).
-    if panel == PanelKind::Main && kind == crate::views::ViewKind::Perspective && !possessed {
-        crate::screenshot::note_pane_size(world, buffer);
-        crate::viewport_pilot::pane_hook(ui, world, device, rect, &mut camera);
+    // Pilot and look-through follow and composition guides in every perspective pane, the camera
+    // preview in the focused pane (ADR-7768, ADR-14929).
+    if !possessed {
+        let perspective = instance.layout.panes[index.min(3)].kind == crate::views::ViewKind::Perspective;
+        if panel == PanelKind::Main && index == 0 && perspective {
+            crate::screenshot::note_pane_size(world, buffer);
+        }
+        crate::viewport_pilot::pane_hook(ui, world, rect, pane_key, perspective, &mut camera);
+        if focused {
+            crate::camera_preview::draw(ui, world, device, rect, pane_key);
+        }
+    }
+    // Follow selection (ADR-14911): the target moves with the selection's center, in the edit
+    // world and in a play world alike; it waits while a framing ease still runs.
+    let easing = world
+        .get_resource::<crate::viewport_ops::CameraEases>()
+        .is_some_and(|eases| eases.moves.contains_key(&ease_key));
+    if crate::pane_nav_modes::step_follow(world, &mut instance.layout, index, &mut camera, easing)
+        != Vec3::ZERO
+    {
+        ui.ctx().request_repaint();
     }
     // A piloted entity sits at the eye: no gizmo on it while it is piloted (ADR-7768).
     let tool_active = tool_active || crate::viewport_pilot::hides_gizmo(world);
+    // Linked orthographic panes (`camera.link_ortho`): the others follow this pane's pan and zoom.
+    if kind.is_ortho() && camera != camera_before && crate::ortho_panes::linked(world) {
+        instance.set_pane_camera(index, camera.clone());
+        crate::ortho_panes::link_panes(&mut instance.layout, index);
+    }
     instance.set_pane_camera(index, camera.clone());
+    // The axis widget's and the step keys' view changes, after the write-back above so the
+    // pane's camera of this frame does not overwrite them; once per egui frame.
+    view_ops.extend(axis_widget.map(|w| w.ops).unwrap_or_default());
+    if !view_ops.is_empty() {
+        let ops_frame = id.with("view-ops-frame");
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let fresh = ui.ctx().data_mut(|d| {
+            let fresh = d.get_temp::<u64>(ops_frame) != Some(frame_nr);
+            d.insert_temp(ops_frame, frame_nr);
+            fresh
+        });
+        if fresh {
+            apply_view_ops(world, instance, panel, index, &view_ops);
+            ui.ctx().request_repaint();
+        }
+    }
 
     state.gizmo_shown[index] = false;
     // A temporary pivot offset lapses once the selection changes (ADR-7756), also to an empty
@@ -3742,6 +4262,7 @@ fn viewport_pane(
                 || crate::blockout::handles_show(world, entity)
                 || crate::collider_handles::tool_shows(world, entity)
                 || crate::capture_helper::handles_show(world, entity)
+                || crate::volume_handles::handles_show(world, entity)
                 || crate::smart_object_handles::handles_show(world, entity)
                 || crate::vfx_shape_handles::handles_show(world, entity)
         })
@@ -3764,7 +4285,7 @@ fn viewport_pane(
                 id: drag_pane,
                 handle,
                 active,
-                view: crate::views::ViewCamera::of(kind, &camera),
+                view: crate::ortho_panes::pane_view(world, kind, &camera),
                 aspect: pane_gizmo_aspect(buffer),
                 settings: &gizmo_state,
                 selected: &selected,
@@ -3793,6 +4314,8 @@ struct StepKeyFrame {
     modal: Option<u64>,
     /// The Space tool cycle.
     cycle: Option<u64>,
+    /// The F framing key's count toward follow selection.
+    frame: Option<u64>,
 }
 
 /// Whether a once-per-frame action stamped in `slot` may act in egui frame `frame` (it then stamps
@@ -3940,6 +4463,24 @@ pub const GIZMO_Y: egui::Color32 = egui::Color32::from_rgb(40, 200, 60);
 pub const GIZMO_Z: egui::Color32 = egui::Color32::from_rgb(50, 90, 230);
 /// Rotate-mode ring.
 pub const GIZMO_RING: egui::Color32 = egui::Color32::from_rgb(230, 190, 60);
+
+/// The interactive transform gizmo's look from the theme's overlay tokens: the axis colors, the
+/// size in points, the opacity of handles the pointer is not on, and the hovered handle's color (a
+/// fully transparent token keeps the handle's own axis color).
+#[must_use]
+pub fn gizmo_visuals(overlay: &crate::theme::OverlayTokens) -> transform_gizmo_egui::GizmoVisuals {
+    let defaults = transform_gizmo_egui::GizmoVisuals::default();
+    transform_gizmo_egui::GizmoVisuals {
+        x_color: overlay.gizmo_x,
+        y_color: overlay.gizmo_y,
+        z_color: overlay.gizmo_z,
+        inactive_alpha: overlay.gizmo_opacity,
+        highlight_alpha: 1.0,
+        highlight_color: (overlay.gizmo_hover.a() > 0).then_some(overlay.gizmo_hover),
+        gizmo_size: overlay.gizmo_size,
+        ..defaults
+    }
+}
 
 /// Measurements of one viewport capture (`specs/19` § 3, the M11 recheck).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4124,6 +4665,27 @@ fn luma(p: egui::Color32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VPD-07: the interactive gizmo reads its size, opacity, axis and hover colors from the
+    /// theme; a transparent hover token keeps each handle's own color.
+    #[test]
+    fn vpd07_gizmo_visuals_read_the_theme_tokens() {
+        let mut overlay = crate::theme::OverlayTokens::regia_default();
+        let visuals = gizmo_visuals(&overlay);
+        assert_eq!(visuals.gizmo_size, crate::theme::DEFAULT_GIZMO_SIZE);
+        assert_eq!(visuals.inactive_alpha, crate::theme::DEFAULT_GIZMO_OPACITY);
+        assert_eq!(visuals.x_color, GIZMO_X);
+        assert_eq!(visuals.highlight_color, None);
+        overlay.gizmo_size = 140.0;
+        overlay.gizmo_opacity = 0.3;
+        overlay.gizmo_hover = egui::Color32::from_rgb(1, 2, 3);
+        overlay.gizmo_z = egui::Color32::from_rgb(4, 5, 6);
+        let visuals = gizmo_visuals(&overlay);
+        assert_eq!(visuals.gizmo_size, 140.0);
+        assert_eq!(visuals.inactive_alpha, 0.3);
+        assert_eq!(visuals.highlight_color, Some(egui::Color32::from_rgb(1, 2, 3)));
+        assert_eq!(visuals.z_color, egui::Color32::from_rgb(4, 5, 6));
+    }
 
     /// The measure toggle and the pick click act once per egui
     /// frame, so the second pass neither turns measure mode back off nor toggles a Ctrl+click back.
@@ -5240,15 +5802,30 @@ mod tests {
                 });
             });
             let colors = crate::theme::tokens(world).overlay;
+            // The orientation widget draws the same axis colors in each pane's corner.
+            // Those segments are not the gizmo's constraint guides.
+            let geo = crate::axis_widget::Geometry::default();
+            let widget_centers: Vec<egui::Pos2> = rects
+                .iter()
+                .copied()
+                .filter_map(|rect| crate::axis_widget::center_in(rect, &geo))
+                .collect();
             *axis_guides = [colors.gizmo_x, colors.gizmo_y, colors.gizmo_z].map(|color| {
                 output
                     .shapes
                     .iter()
-                    .filter(|shape| {
-                        matches!(
-                            shape.shape,
-                            egui::Shape::LineSegment { stroke, .. } if stroke.color == color
-                        )
+                    .filter(|shape| match &shape.shape {
+                        egui::Shape::LineSegment { points, stroke } if stroke.color == color => {
+                            let mid = egui::pos2(
+                                (points[0].x + points[1].x) * 0.5,
+                                (points[0].y + points[1].y) * 0.5,
+                            );
+                            !widget_centers.iter().any(|center| {
+                                let d = *center - mid;
+                                d.x * d.x + d.y * d.y <= geo.radius * geo.radius
+                            })
+                        }
+                        _ => false,
                     })
                     .count()
             });
@@ -5652,7 +6229,7 @@ mod tests {
                     scale: Vec3::ONE + (start.rotation.inverse() * axis).abs(),
                     ..start
                 },
-                GizmoMode::Select => unreachable!("transform tool"),
+                GizmoMode::Select | GizmoMode::Combined => unreachable!("transform tool"),
             };
             let verify = |actual: Transform, expected: Transform| {
                 assert!(
@@ -6273,6 +6850,323 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// ADR-15263: the typed-entry grammar drives the keyboard transform. Each entry names a final
+    /// destination computed from the drag's start (an absolute position, or an offset from the
+    /// start), so it is independent of the pointer. Escape restores the start pose with nothing
+    /// on the undo stack.
+    #[test]
+    fn giz_09_typed_coordinates_set_position_relative_offset_and_units() {
+        use serde_json::json;
+
+        let (world, entity, start) = transform_world(GizmoMode::Select);
+        let mut rig = FocusRig::new(world, false);
+        let pose = |rig: &FocusRig| *rig.world.get::<Transform>(entity).expect("pose");
+        let close = |a: Vec3, b: Vec3| (a - b).length() < 1e-4;
+
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "start": "translate" }),
+        )
+        .expect("start");
+        rig.frame(Vec::new());
+
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "5,2,0" }),
+        )
+        .expect("absolute");
+        assert!(
+            close(pose(&rig).translation, Vec3::new(5.0, 2.0, 0.0)),
+            "absolute x,y,z places the selection: {:?}",
+            pose(&rig).translation
+        );
+
+        // A relative offset is measured from the drag's start, not the last typed value.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "@1,2,0" }),
+        )
+        .expect("relative");
+        assert!(
+            close(
+                pose(&rig).translation,
+                start.translation + Vec3::new(1.0, 2.0, 0.0)
+            ),
+            "relative @dx,dy,dz moves from the start: {:?}",
+            pose(&rig).translation
+        );
+
+        // A length unit on a relative component converts to meters.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "@300cm,0,0" }),
+        )
+        .expect("unit");
+        assert!(
+            close(
+                pose(&rig).translation,
+                start.translation + Vec3::new(3.0, 0.0, 0.0)
+            ),
+            "300 cm converts to 3 m along x: {:?}",
+            pose(&rig).translation
+        );
+
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "cancel": true }),
+        )
+        .expect("cancel");
+        assert!(
+            close(pose(&rig).translation, start.translation),
+            "Esc restores the start pose: {:?}",
+            pose(&rig).translation
+        );
+        assert_eq!(rig.world.resource::<UndoStack>().undo_depth(), 0);
+    }
+
+    /// Regression coverage for polar up direction, axis-masked coordinates, mode/unit validation,
+    /// structured error codes, keyboard Tab/Shift+Tab/Backspace field cycling, stray-letter
+    /// filtering, byte-cap safety, partial-entry preview retention, and single-step undo/redo.
+    #[test]
+    fn giz_09_typed_entry_polar_constraints_keyboard_tab_undo_and_mode_validation() {
+        use crate::viewport::gizmo_drag::LevelGizmoDrag;
+        use crate::viewport_ops::view_rotation;
+        use serde_json::json;
+
+        let (world, entity, start) = transform_world(GizmoMode::Select);
+        let mut rig = FocusRig::new(world, false);
+        let pose = |rig: &FocusRig| *rig.world.get::<Transform>(entity).expect("pose");
+        let close = |a: Vec3, b: Vec3| (a - b).length() < 1e-3;
+        let view = crate::views::ViewCamera::of(crate::views::ViewKind::Perspective, &rig.instance.camera);
+        let view_axes = view_rotation(&view);
+        let view_right = view_axes * Vec3::X;
+        let view_up = view_axes * Vec3::Y;
+
+        // Polar `5@90` moves upward along view +Y, `5@0` moves right along view +X, and axis
+        // constraints mask the coordinate components.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "start": "translate" }),
+        )
+        .expect("start translate");
+        rig.frame(Vec::new());
+
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "5@90" }),
+        )
+        .expect("polar 90");
+        assert!(
+            close(pose(&rig).translation, start.translation + view_up * 5.0),
+            "5@90 must move upward along view +Y: got {:?}, expected {:?}",
+            pose(&rig).translation,
+            start.translation + view_up * 5.0
+        );
+
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "5@0" }),
+        )
+        .expect("polar 0");
+        assert!(
+            close(pose(&rig).translation, start.translation + view_right * 5.0),
+            "5@0 must move right along view +X: got {:?}",
+            pose(&rig).translation
+        );
+
+        // Constrain to X: polar and absolute entries only change the X component.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "constraints": [{ "axis": "x" }], "amount": "5@45" }),
+        )
+        .expect("polar masked to X");
+        assert!(
+            (pose(&rig).translation.y - start.translation.y).abs() < 1e-4
+                && (pose(&rig).translation.z - start.translation.z).abs() < 1e-4,
+            "X constraint masks polar Y and Z: {:?}",
+            pose(&rig).translation
+        );
+
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "9,4,7" }),
+        )
+        .expect("absolute masked to X");
+        assert!(
+            close(
+                pose(&rig).translation,
+                Vec3::new(9.0, start.translation.y, start.translation.z)
+            ),
+            "X constraint keeps Y and Z from start: {:?}",
+            pose(&rig).translation
+        );
+
+        // Whitespace unit converts cleanly along the active constraint.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "3 ft" }),
+        )
+        .expect("3 ft");
+        assert!(
+            close(
+                pose(&rig).translation,
+                start.translation + Vec3::X * (3.0 * 0.3048)
+            ),
+            "3 ft moves along X in meters: {:?}",
+            pose(&rig).translation
+        );
+
+        // Translate rejects angle forms/units and propagates structured typed_* error codes.
+        for (bad, code) in [
+            ("<45", "typed_unit_mismatch"),
+            ("90deg", "typed_unit_mismatch"),
+            ("1e40", "typed_not_finite"),
+            ("1,,2", "typed_syntax"),
+            ("123456789012345678901234567890123", "typed_too_long"),
+        ] {
+            assert_eq!(
+                tool_call(&mut rig.world, "editor.modal_transform", json!({ "amount": bad })),
+                Err(code.to_owned()),
+                "translate must reject `{bad}` with `{code}`"
+            );
+        }
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "cancel": true }),
+        )
+        .expect("cancel translate");
+
+        // Rotate accepts `<angle` and `deg`, rejects coordinates, polar and length units.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "start": "rotate" }),
+        )
+        .expect("start rotate");
+        rig.frame(Vec::new());
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "constraints": [{ "axis": "y" }], "amount": "<90" }),
+        )
+        .expect("angle-only rotate");
+        let expected_rot = Quat::from_rotation_y(90.0_f32.to_radians()) * start.rotation;
+        assert!(
+            pose(&rig).rotation.dot(expected_rot).abs() > 0.999,
+            "rotate <90 turns 90 deg about Y: {:?}",
+            pose(&rig).rotation
+        );
+        for bad in ["1,2,3", "@1,2,3", "5@45", "3cm"] {
+            assert_eq!(
+                tool_call(&mut rig.world, "editor.modal_transform", json!({ "amount": bad })),
+                Err("typed_unit_mismatch".to_owned()),
+                "rotate must reject `{bad}`"
+            );
+        }
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "cancel": true }),
+        )
+        .expect("cancel rotate");
+
+        // Scale rejects units and coordinate forms with typed_unit_mismatch.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "start": "scale" }),
+        )
+        .expect("start scale");
+        rig.frame(Vec::new());
+        for bad in ["3cm", "90deg", "1,2,3", "<45"] {
+            assert_eq!(
+                tool_call(&mut rig.world, "editor.modal_transform", json!({ "amount": bad })),
+                Err("typed_unit_mismatch".to_owned()),
+                "scale must reject `{bad}`"
+            );
+        }
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "cancel": true }),
+        )
+        .expect("cancel scale");
+
+        // Keyboard flow: stray letter never hijacks an untyped drag; Tab / Shift+Tab cycle fields;
+        // partial entry keeps the last valid preview; Backspace and modal_step clamp `field`;
+        // Enter commits one undo step and Undo/Redo round-trip cleanly.
+        rig.tap(egui::Key::W, egui::Modifiers::SHIFT);
+        assert!(LevelGizmoDrag::previewing(&rig.world));
+        rig.frame(vec![egui::Event::Text("w".to_owned())]);
+        assert_eq!(
+            LevelGizmoDrag::modal_status(&rig.world).typed,
+            "",
+            "stray letter on empty buffer must not enter typed mode"
+        );
+        rig.frame(vec![egui::Event::Text("5,2,0".to_owned())]);
+        assert!(close(pose(&rig).translation, Vec3::new(5.0, 2.0, 0.0)));
+        assert_eq!(LevelGizmoDrag::modal_status(&rig.world).field, 0);
+        rig.tap(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(LevelGizmoDrag::modal_status(&rig.world).field, 1);
+        rig.tap(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(LevelGizmoDrag::modal_status(&rig.world).field, 2);
+        rig.tap(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(LevelGizmoDrag::modal_status(&rig.world).field, 0);
+        rig.tap(egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert_eq!(LevelGizmoDrag::modal_status(&rig.world).field, 2);
+
+        // Partial/invalid suffix keeps last valid preview at (5, 2, 0).
+        rig.frame(vec![egui::Event::Text(",".to_owned())]);
+        assert!(
+            close(pose(&rig).translation, Vec3::new(5.0, 2.0, 0.0)),
+            "partial `5,2,0,` keeps last valid preview: {:?}",
+            pose(&rig).translation
+        );
+
+        // Agent amount replacement clamps `field` to the new entry's field count.
+        let shrunk = tool_call(&mut rig.world, "editor.modal_transform", json!({ "amount": "5" }))
+            .expect("shrink amount");
+        assert_eq!(shrunk["field"], 0);
+
+        // Byte-length cap keeps multi-byte `°` within MAX_ENTRY_LEN bytes.
+        tool_call(&mut rig.world, "editor.modal_transform", json!({ "amount": "" })).expect("clear amount");
+        let chunk = format!("{}°", "1".repeat(31));
+        rig.frame(vec![egui::Event::Text(chunk)]);
+        assert!(
+            LevelGizmoDrag::modal_status(&rig.world).typed.len()
+                <= crate::viewport::typed_entry::MAX_ENTRY_LEN,
+            "typed buffer must stay within MAX_ENTRY_LEN bytes"
+        );
+
+        // Reset to `5,2,0` and commit with Enter -> one undo step, clean undo & redo.
+        tool_call(
+            &mut rig.world,
+            "editor.modal_transform",
+            json!({ "amount": "5,2,0" }),
+        )
+        .expect("set 5,2,0");
+        rig.tap(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(!LevelGizmoDrag::previewing(&rig.world));
+        assert!(close(pose(&rig).translation, Vec3::new(5.0, 2.0, 0.0)));
+        assert_eq!(rig.world.resource::<UndoStack>().undo_depth(), 1);
+        assert!(crate::command::undo_world(&mut rig.world));
+        assert!(close(pose(&rig).translation, start.translation));
+        assert!(crate::command::redo_world(&mut rig.world));
+        assert!(close(pose(&rig).translation, Vec3::new(5.0, 2.0, 0.0)));
     }
 
     /// GIZ-09, GIZ-14: the keyboard transform, tool cycle and pane gizmo commands are bindable
@@ -7398,6 +8292,258 @@ mod tests {
             rig.world.resource::<ModelingDocument>().selection.faces,
             [top as u32].into(),
             "the earlier unhovered pane must not consume the second pane's release"
+        );
+    }
+
+    /// Drags with `button` across the middle of pane 0, clear of its badges and gizmo.
+    fn nav_drag(rig: &mut FocusRig, button: egui::PointerButton) {
+        let from = rig.rects[0].center() + egui::vec2(-40.0, 30.0);
+        rig.drag(button, from, from + egui::vec2(50.0, 20.0), |_| {});
+    }
+
+    /// Runs frames until any eased camera move (`EASE_SECONDS`) has finished.
+    fn settle(rig: &mut FocusRig) {
+        for _ in 0..40 {
+            rig.frame(Vec::new());
+        }
+    }
+
+    fn badge_shown(rig: &FocusRig, text: &str) -> bool {
+        rig.texts.iter().any(|t| t == text)
+    }
+
+    /// NAV-09: framing the selection twice in a row keeps pane 0's camera on the selection as it
+    /// moves, in edit mode and in play, with a Following badge; camera input (a pan drag, the
+    /// wheel) ends it.
+    #[test]
+    fn nav_09_framing_twice_follows_the_selection_until_camera_input() {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (play, end_with_wheel) in [(false, false), (true, false), (false, true)] {
+            let (mut world, entity, _) = transform_world(GizmoMode::Select);
+            // The editor propagates transforms every frame; framing and follow read the world
+            // transform.
+            regia_scene::prelude::propagate_transforms(&mut world);
+            if play {
+                world.insert_resource(crate::render::PlayWorld);
+            }
+            let mut rig = FocusRig::new(world, false);
+            let pane = rig.pane_id(0);
+            rig.tab_to(pane);
+            rig.type_key(egui::Key::F, None);
+            settle(&mut rig);
+            assert!(
+                !rig.instance.layout.display(0).nav.follow_selection,
+                "one framing does not follow (play {play})"
+            );
+            rig.type_key(egui::Key::F, None);
+            settle(&mut rig);
+            assert!(
+                rig.instance.layout.display(0).nav.follow_selection,
+                "the second framing in a row follows (play {play})"
+            );
+            assert!(
+                badge_shown(&rig, "Following"),
+                "the Following badge shows (play {play})"
+            );
+
+            let step = Vec3::new(4.0, 0.0, -2.0);
+            for _ in 0..3 {
+                let target = rig.instance.camera.target;
+                if let Some(mut transform) = rig.world.get_mut::<Transform>(entity) {
+                    transform.translation += step;
+                }
+                regia_scene::prelude::propagate_transforms(&mut rig.world);
+                rig.frame(Vec::new());
+                assert!(
+                    (rig.instance.camera.target - (target + step)).length() < 1e-3,
+                    "the camera keeps its offset to the moving selection (play {play}): {target:?} -> {:?}",
+                    rig.instance.camera.target
+                );
+            }
+
+            if end_with_wheel {
+                rig.frame(vec![egui::Event::PointerMoved(rig.rects[0].center())]);
+                rig.frame(vec![wheel.clone()]);
+            } else {
+                nav_drag(&mut rig, egui::PointerButton::Middle);
+            }
+            rig.frame(Vec::new());
+            let mode = rig.instance.layout.display(0).nav;
+            assert!(
+                !mode.follow_selection,
+                "camera input ends follow (play {play}, wheel {end_with_wheel})"
+            );
+            assert_eq!(mode.framings, 0, "camera input starts the framing count over");
+            assert!(!badge_shown(&rig, "Following"), "the badge goes with it");
+            settle(&mut rig);
+            let target = rig.instance.camera.target;
+            if let Some(mut transform) = rig.world.get_mut::<Transform>(entity) {
+                transform.translation += step;
+            }
+            regia_scene::prelude::propagate_transforms(&mut rig.world);
+            rig.frame(Vec::new());
+            assert_eq!(rig.instance.camera.target, target, "no follow after camera input");
+        }
+    }
+
+    /// NAV-10: with its rotation locked (the command, the Camera menu's toggle) a pane ignores
+    /// orbit and look drags while pan, zoom and framing still move it; the warning badge shows
+    /// while the lock is on and `editor.viewport_badges` reports it.
+    #[test]
+    fn nav_10_rotation_lock_blocks_orbit_and_look_keeps_pan_zoom_and_framing() {
+        let (mut world, _, start) = transform_world(GizmoMode::Select);
+        regia_scene::prelude::propagate_transforms(&mut world);
+        let mut rig = FocusRig::new(world, false);
+        // The palette command acts on the main viewport's layout, which the main panel's panes
+        // read every frame.
+        rig.world.insert_resource(ViewportLayout::default());
+        assert_eq!(
+            crate::command_palette::run(&mut rig.world, "view.toggle_rotation_lock").as_deref(),
+            Some("View rotation locked in this pane")
+        );
+        rig.instance.layout.display_mut(0).nav = rig.world.resource::<ViewportLayout>().display(0).nav;
+        assert!(rig.instance.layout.display(0).nav.rotation_locked);
+        rig.frame(Vec::new());
+        assert!(badge_shown(&rig, "Rotation locked"), "the warning badge shows");
+        assert_eq!(
+            crate::viewport_badges::badges_json(&rig.instance.layout, &ViewportSettings::default(), 0)["rotation_locked"],
+            true
+        );
+
+        // The right-button look drag (Alt+left orbit is filtered the same way:
+        // `pane_nav_modes::gesture_allowed`, unit tested there).
+        let before = rig.instance.camera.clone();
+        nav_drag(&mut rig, egui::PointerButton::Secondary);
+        assert_eq!(
+            rig.instance.camera, before,
+            "a look drag does not move a locked pane"
+        );
+        let before = rig.instance.camera.clone();
+        nav_drag(&mut rig, egui::PointerButton::Middle);
+        assert_ne!(
+            rig.instance.camera.target, before.target,
+            "pan still moves a locked pane"
+        );
+        assert_eq!(
+            (rig.instance.camera.yaw, rig.instance.camera.pitch),
+            (before.yaw, before.pitch)
+        );
+        let distance = rig.instance.camera.distance;
+        rig.frame(vec![egui::Event::PointerMoved(rig.rects[0].center())]);
+        rig.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        settle(&mut rig);
+        assert!(rig.instance.camera.distance < distance, "zoom still works");
+        let pane = rig.pane_id(0);
+        rig.tab_to(pane);
+        rig.type_key(egui::Key::F, None);
+        settle(&mut rig);
+        assert!(
+            (rig.instance.camera.target - start.translation).length() < 1e-3,
+            "framing still works: {:?}",
+            rig.instance.camera.target
+        );
+
+        assert_eq!(
+            crate::command_palette::run(&mut rig.world, "view.toggle_rotation_lock").as_deref(),
+            Some("View rotation unlocked in this pane")
+        );
+        rig.instance.layout.display_mut(0).nav = rig.world.resource::<ViewportLayout>().display(0).nav;
+        let before = rig.instance.camera.clone();
+        nav_drag(&mut rig, egui::PointerButton::Secondary);
+        assert_ne!(
+            (rig.instance.camera.yaw, rig.instance.camera.pitch),
+            (before.yaw, before.pitch),
+            "unlocked, the drag turns the view again"
+        );
+        assert!(!badge_shown(&rig, "Rotation locked"));
+    }
+
+    /// NAV-11: the field-of-view commands narrow, widen and reset the focused pane's field of
+    /// view within its range, can be bound to keys, refuse an orthographic pane, and the pane's
+    /// badge shows the value while it differs from the default.
+    #[test]
+    fn nav_11_fov_commands_step_the_focused_pane_and_badge_the_value() {
+        use crate::command_palette::{COMMANDS, CommandKeymap, KeyChord, run};
+        let mut world = World::new();
+        world.insert_resource(Selection::default());
+        world.insert_resource(EditorCamera::default());
+        world.insert_resource(ViewportLayout::default());
+        let fov = |world: &World| world.resource::<EditorCamera>().fov_deg;
+        assert_eq!(
+            run(&mut world, "view.fov_narrow").as_deref(),
+            Some("Field of view 55° in this pane")
+        );
+        assert_eq!(fov(&world), 55.0);
+        run(&mut world, "view.fov_widen");
+        run(&mut world, "view.fov_widen");
+        assert_eq!(fov(&world), 65.0);
+        for _ in 0..30 {
+            run(&mut world, "view.fov_narrow");
+        }
+        assert_eq!(fov(&world), 20.0, "narrow stops at the range's end");
+        run(&mut world, "view.fov_reset");
+        assert_eq!(fov(&world), crate::pane_nav_modes::default_fov());
+
+        // The focused pane: an orthographic active pane has no field of view to change.
+        world.resource_mut::<ViewportLayout>().quad = true;
+        world.resource_mut::<ViewportLayout>().active = 1;
+        let top_before = world.resource::<ViewportLayout>().panes[1].camera.clone();
+        assert_eq!(
+            run(&mut world, "view.fov_widen").as_deref(),
+            Some("Field of view: an orthographic pane has no field of view")
+        );
+        assert_eq!(world.resource::<ViewportLayout>().panes[1].camera, top_before);
+        assert_eq!(
+            fov(&world),
+            crate::pane_nav_modes::default_fov(),
+            "pane 0 is untouched"
+        );
+
+        // Bindable: every command is in the palette and takes a user chord.
+        let mut keymap = CommandKeymap::default();
+        for (id, chord) in crate::pane_nav_modes::COMMAND_IDS.iter().zip([
+            "Alt+F6",
+            "Alt+F7",
+            "Alt+Minus",
+            "Alt+Equals",
+            "Alt+0",
+        ]) {
+            assert!(COMMANDS.iter().any(|c| c.id == *id), "{id} is a palette command");
+            let chord = KeyChord::parse(chord).unwrap_or_else(|| panic!("{chord} parses"));
+            assert!(keymap.bind(id, chord).is_ok(), "{id} takes a key");
+        }
+
+        // The badge shows a pane's field of view while it is not the default.
+        let mut rig = FocusRig::new(World::new(), false);
+        rig.frame(Vec::new());
+        assert!(
+            !rig.texts.iter().any(|t| t.starts_with("FOV ")),
+            "no badge at the default"
+        );
+        rig.instance.camera.fov_deg = 45.0;
+        rig.frame(Vec::new());
+        assert!(
+            badge_shown(&rig, "FOV 45°"),
+            "the badge shows the value: {:?}",
+            rig.texts
+        );
+        assert_eq!(
+            crate::viewport_badges::fov_badge(crate::views::ViewKind::Perspective, 45.0),
+            Some(45.0)
+        );
+        assert_eq!(
+            crate::viewport_badges::fov_badge(crate::views::ViewKind::Top, 45.0),
+            None
         );
     }
 }

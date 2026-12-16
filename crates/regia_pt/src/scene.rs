@@ -116,6 +116,10 @@ pub struct PtMaterial {
     /// Rough transmission (ADR-2075, `regia_render::rough_transmission`): the perceptual roughness
     /// that spreads the transmitted direction, `0..=1`. 0 goes straight through.
     pub transmission_roughness: f32,
+    /// `KHR_materials_specular`: dielectric strength and tint ([`regia_render::SpecularFactors`]).
+    pub specular: regia_render::SpecularFactors,
+    /// `KHR_materials_sheen`: fabric sheen colour and roughness ([`regia_render::SheenFactors`]).
+    pub sheen: regia_render::SheenFactors,
 }
 
 /// A thin film as the forward pass shades it (`regia_render::thin_film`).
@@ -184,6 +188,8 @@ impl Default for PtMaterial {
             ior: 1.5,
             thin_film: None,
             transmission_roughness: 0.0,
+            specular: regia_render::SpecularFactors::DEFAULT,
+            sheen: regia_render::SheenFactors::OFF,
         }
     }
 }
@@ -602,6 +608,16 @@ pub enum PtCloudDensity {
     /// A constant normalised density `0..=1` everywhere between the base and the top: a
     /// horizontally uniform layer with a known answer, for checking the tracking itself.
     Uniform(f32),
+    /// Parallel bands of cloud along world Z with clear gaps between them (ADR-3252):
+    /// `peak · ½ (1 + cos(2π x / period_m))` everywhere between the base and the top, so a
+    /// slanted ray's optical depth has a closed form ([`crate::cloud::wave_optical_depth`]) and
+    /// the tracker's broken-cloud transmittance can be checked against it.
+    Waves {
+        /// Normalised density on a band's centre line, `0..=1`.
+        peak: f32,
+        /// Distance between band centres along world X, metres (> 0).
+        period_m: f32,
+    },
 }
 
 /// Phase function of a [`PtCloudField`]: a mix of two Henyey–Greenstein lobes,

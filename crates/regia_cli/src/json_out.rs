@@ -86,7 +86,15 @@ pub fn failure(code: &str, err: &anyhow::Error) -> serde_json::Value {
                 "problems": integrity.problems },
         });
     }
-    let code = ios_code(err).unwrap_or_else(|| code.to_owned());
+    if let Some(steam) = err.downcast_ref::<crate::commands::steam::SteamPackageError>() {
+        return serde_json::json!({
+            "ok": false,
+            "error": { "code": steam.code, "message": format!("{err:#}") },
+        });
+    }
+    let code = ios_code(err)
+        .or_else(|| cxx_code(err))
+        .unwrap_or_else(|| code.to_owned());
     serde_json::json!({
         "ok": false,
         "error": { "code": code, "message": format!("{err:#}") },
@@ -110,6 +118,20 @@ fn ios_code(err: &anyhow::Error) -> Option<String> {
     })
 }
 
+/// `cxx_codegen_differs` when a message in the error's chain starts with it: the cook's C++
+/// canary gate stopped a ship cook or a package (ADR-14773, `book/agents/cook-package.md`).
+fn cxx_code(err: &anyhow::Error) -> Option<String> {
+    let code = regia_asset_pipeline::determinism::CXX_CODEGEN_DIFFERS;
+    err.chain()
+        .any(|cause| {
+            cause
+                .to_string()
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
+        .then(|| code.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +145,17 @@ mod tests {
         assert_eq!(value["error"]["message"], "package: no Regia.toml");
         // One line: a tool can take the last stdout line as the object.
         assert!(!value.to_string().contains('\n'));
+    }
+
+    #[test]
+    fn a_canary_refusal_is_the_failure_code() {
+        let err =
+            anyhow::anyhow!("cxx_codegen_differs: this binary's C++ cook code differs").context("package");
+        let value = failure("package_failed", &err);
+        assert_eq!(value["error"]["code"], "cxx_codegen_differs");
+        // Another message keeps the command's code.
+        let err = anyhow::anyhow!("cxx_codegen_differs_not: something else");
+        assert_eq!(failure("cook_failed", &err)["error"]["code"], "cook_failed");
     }
 
     #[test]

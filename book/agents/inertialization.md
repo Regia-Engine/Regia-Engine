@@ -51,5 +51,5 @@ transition is inertialized, the source state's node is inactive and has weight 0
 The numeric proof lives in `crates/regia_animation/tests/inertialize.rs`. The test checks that
 the velocity jump at the switch, including on interruption, shrinks with the frame time, while a
 0.05 s cross-fade's does not. `regia_asset_pipeline`'s `inertialize_capture` example plots a
-joint's angle and angular speed through walk → aim, run → land and run → death on DO27's pilot
+joint's angle and angular speed through walk → aim, run → land and run → death on a partner game's pilot
 rig, and times many characters with each mode.

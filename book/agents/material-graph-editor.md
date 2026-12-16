@@ -61,6 +61,7 @@ not compile is still a valid document: fix it with the next edit.
 | `output` | `slot`, `from` (required; `null` clears) | Drives a surface output |
 | `move` | `name`, `pos` | Moves a node on the canvas (each call is one undo step; a canvas drag is one) |
 | `params`, `textures`, `switches`, `shading` | the block | Replaces that declaration block |
+| `shared_sets` | `shared_param_sets` (object: alias -> `.matparams.ron` path) | Replaces the graph's declared shared material parameter sets (`MAT-07`; see [Shared material values](shared-material-values.md)) |
 
 A `node` is RON text (`"Lerp(a: \"x\", b: \"y\", t: \"k\")"`) or the JSON form
 (`{ "Lerp": { "a": "x", "b": "y", "t": "k" } }`, `"TexCoord"`). Slot names are the field names of
@@ -164,7 +165,8 @@ format.
 
 answers `{ tabs: [{ kind, path, label, dirty, active }], active }` (`kind` is `graph`, `function` or
 `instance`). Undo follows its tab: `editor.undo` of a step made in another tab changes that tab, not the
-active one; a step of a closed tab does nothing. `editor.matgraph_state` answers `kind` and, for a function,
+active one. Closing a tab (or replacing the active one with `new`, `open` or a new function) removes its
+steps from the undo stack at the next request boundary; a parked tab keeps its steps. `editor.matgraph_state` answers `kind` and, for a function,
 `function: { name, inputs, outputs }` and `context`; for an instance, `instance: { parent, parent_path,
 params, textures, switches }`.
 
@@ -310,7 +312,9 @@ mesh, the orbit, the light turn or the image size changed, not on every repaint 
 
 **Typed rows.** `editor.matgraph_node_fields { name }` lists the inspector's rows of a node: `{ name, kind, value,
 options? }` with kinds `float`, `vec2`..`vec4`, `int`, `param`, `texture`, `switch`, `input`, `function`,
-`call_output`, `channel`, `normal_blend`, `channels`; pickers list their `options`, and a `Param` node also answers
+`call_output`, `channel`, `normal_blend`, `channels`, `name` (typed text), `value_type`, `shared_set` (the graph's
+`shared_param_sets` aliases; a `.matparams.ron` path is also accepted) and `reroute` (a usage's declared name; a
+declaration is renamed with `editor.matgraph_named_reroute`); pickers list their `options`, and a `Param` node also answers
 its declared `default`. `editor.matgraph_node_set { name, field, value }` sets one row (one undo step; repeated sets
 of a row coalesce like a drag): a number, an array of numbers, a whole number, a name, or `null` for a `Call`'s
 output. `field: "default"` on a `Param` sets the declared default. `Noise` octaves clamp to 1..8; a bad enum name or
@@ -664,6 +668,43 @@ Tests: `cargo test -p regia_matgraph --lib a_v4_graph_upgrades_with_default_para
   as it is now. A function tab opened from a graph that was never saved previews that graph with the tab's
   definition. An error inside a function body shared by several calls with the same arguments is reported on
   every call.
+## Instance chains (ADR-13194)
+
+An instance whose parent is another instance draws the graph at the end of the chain with every parent level's
+overrides as its defaults: the nearest level wins, so a value the open instance does not override shows what it
+inherits, in the rows, the preview and the compile. Turning a row's override on starts from that inherited value
+(one undo step), and turning it off goes back to it.
+
+**Chain strip.** Under the instance's parent line, **Chain:** names the open instance and then each parent level up
+to the graph. Every level is a button (keyboard reachable, with an accessible name) that opens it in a tab of its
+own; the instance tab stays open. A chain that cannot be walked (a missing file, a cycle, more than eight instances)
+shows its error there instead.
+
+**Which level sets each value.** Each parameter, texture and switch row ends with where its value comes from:
+`set here` (the open instance overrides it), `from <file>` (the nearest parent instance that sets it) or
+`graph default`. The override checkbox's tooltip says the same. The chain is read when the tab opens or reparents;
+a parent level saved in another tab shows here once this tab is reopened.
+
+```json
+{ "method": "editor.matgraph_instance_chain", "params": {} }
+{ "method": "editor.matgraph_instance_chain_open", "params": { "level": 1 } }
+```
+
+`editor.matgraph_instance_chain` answers `levels: [{ level, kind, path, parent }]` (level 0 is the open instance,
+then each parent instance, then the graph with `kind: "graph"`) and `values: [{ kind, name, value, origin, level,
+from }]`: every parameter, texture and switch with the value the instance draws with, `origin` `here`, `parent` or
+`graph`, the level that sets it and that level's file. `editor.matgraph_instance_chain_open { level }` opens one
+level in a tab and answers `{ level, kind, path, tab }`. Reparenting onto an instance
+(`editor.matgraph_instance_reparent`) takes the new chain's inherited values the same way, and a recovered
+autosave of an instance of an instance opens with them too.
+
+### Errors of the chain methods
+
+| Code | When |
+|---|---|
+| `matgraph_chain_invalid` | No instance open, a chain that cannot be walked, or a `level` that is 0 (the open instance) or past the graph |
+
+Tests: `cargo test -p regia_editor --lib matgraph_editor::instance_chain`.
 
 ## Cleanup, ignored outputs and texture defaults (ADR-13418)
 
@@ -710,6 +751,166 @@ Errors (`data.code`): `invalid_params` (a present `dry_run` is not a boolean), `
 
 Tests: `cargo test -p regia_editor --lib matgraph_editor::tidy_tests`.
 
+## Named reroutes and the function library (ADR-14967)
+
+**Named reroutes.** A declaration node carries one value under a name; any number of usage nodes read it by that
+name anywhere on the canvas, so a long wire becomes a short one at each end. A usage binds by name: a graph with a
+declaration and three usages compiles to the same shader as the directly wired graph. Names are 1-64 characters of
+letters, digits and `_`, unique ignoring case; the default name comes from the source node (`tint`, then `tint_2`).
+Declaration and usages share a tint derived from the name. A declaration with no usages is fine; a usage whose name
+no declaration has is unbound, and compiling fails with an error naming it. A wire that would make a declaration read
+its own usage is refused.
+
+```json
+{ "method": "editor.matgraph_named_reroute", "params": { "op": "convert", "to": "lit", "slot": "a" } }
+→ { "op": "convert", "name": "tint", "declaration": "named_reroute_decl_1", "declared": true, "usage": "named_reroute_use_1", "revision": 3, "ok": true, "errors": [] }
+{ "method": "editor.matgraph_named_reroute", "params": { "op": "rename", "name": "tint", "new_name": "albedo_tint" } }
+→ { "op": "rename", "name": "albedo_tint", "renamed": 3, ... }
+{ "method": "editor.matgraph_named_reroutes", "params": {} }
+→ { "declarations": [{ "name": "albedo_tint", "node": "named_reroute_decl_1", "input": "tint", "usages": ["named_reroute_use_1", "..."] }], "unbound": [] }
+```
+
+`convert` turns the wire into `to.slot` (or into the surface or function output `output`) into a usage, reusing a
+declaration that already carries the same source. `rename` rewrites the declaration and every usage as one undo step.
+`go_to_declaration { node }` selects and frames a usage's declaration; `select_usages { name }` selects exactly its
+usages. `to_wires { name }` wires every consumer straight to the source, leaves a plain reroute point where each
+usage sat, and removes the named reroute. `delete { name, mode }` removes the declaration with its usages
+(`with_usages`), back to wires (`to_wires`) or leaving the usages unbound (`keep_usages`). Pasting usages without
+their declaration leaves them unbound; `create_declaration { name, from? }` declares the name again. A pasted
+declaration whose name the graph already has gets a free name, and the usages pasted with it follow.
+
+**Function library.** A material function carries library metadata: whether it is exposed in the add-node search,
+its categories (each trimmed, empty ones dropped, `/` nests: `Texturing/Noise`) and a description shown as the
+search tooltip. Each input can be optional with a preview default: a call that leaves an optional input unwired
+compiles with the default; a required input left unwired fails with an error naming it. The add-node search lists
+exposed functions grouped by category (a function in two categories is in both groups) next to the built-in nodes,
+with a filter for all, nodes or functions.
+
+```json
+{ "method": "editor.matgraph_function_meta", "params": { "expose": true, "categories": ["Texturing/Noise", "Utility"], "description": "Cellular noise of a position.", "inputs": [{ "name": "scale", "optional": true, "default": 4.0 }] } }
+→ { "name": "cell_noise", "expose": true, "categories": ["Texturing/Noise", "Utility"], "description": "Cellular noise of a position.", "inputs": [{ "name": "p", "ty": "Vec3", "optional": false, "default": null }, { "name": "scale", "ty": "Float", "optional": true, "default": { "Float": 4.0 } }], "changed": true, ... }
+{ "method": "editor.matgraph_library", "params": { "query": "noise", "filter": "functions" } }
+→ { "filter": "functions", "groups": [{ "category": "Texturing/Noise", "functions": [{ "name": "cell_noise", "path": "assets/fx/cell_noise.matfunc.ron", ... }] }, { "category": "Utility", ... }], "nodes": [] }
+{ "method": "editor.matgraph_library_add", "params": { "path": "assets/fx/cell_noise.matfunc.ron", "pos": [200, 80] } }
+→ { "node": "call_1", "function": "cell_noise", "path": "assets/fx/cell_noise.matfunc.ron", ... }
+```
+
+The library is the project's `.matfunc.ron` files, rescanned when files change or with `refresh: true`.
+
+Errors (`data.code`): `invalid_params` (a missing or mistyped param, an unknown `op`, `mode` or `filter`),
+`matgraph_edit_refused` (an unknown reroute or node, a source that is already a reroute, a wire that would loop, a
+default of the wrong type), `matgraph_read_only` (an instance), `matgraph_reroute_name` (a bad or taken name in
+`rename` or `create_declaration`), `matgraph_reroute_unbound` (`go_to_declaration` from an unbound usage),
+`matgraph_not_function` (`editor.matgraph_function_meta` without a function open), `matgraph_library_unknown` (a
+`path` the library does not list).
+
+Tests: `cargo test -p regia_editor --lib matgraph_editor::library_tests`.
+
+## Material layer stacks (ADR-14904)
+
+A `.matgraph.ron` v7 material can stack up to 8 reusable `.matlayer.ron` surface layers in bottom-to-top order,
+with optional blend functions (`.matfunc.ron` or inline graph functions), owning-graph scalar mask nodes, weights,
+and per-entry parameter/texture overrides.
+
+**Evaluation rules.**
+- Entry `0` is the anchored base layer: it stays enabled at index `0`, cannot be moved or displaced, and cannot be
+  removed while upper entries exist.
+- Disabled upper entries (`enabled: false`) are omitted during composition without losing their stored overrides or
+  blend settings.
+- Active entries fold bottom-to-top from entry `0`. When an active upper entry has neither `blend` nor `mask_node`
+  and `weight == 1.0`, it overwrites the accumulated surface channels completely (unwired channels reset to surface
+  contract defaults). Otherwise its effective scalar alpha (combining `blend`, `mask_node`, and `weight`, clamped to
+  `[0, 1]`) linearly mixes each active surface channel, with `normal` renormalized after interpolation.
+- Each active layer's parameters are promoted under `layer_<slot>__<param>` (textures under
+  `layer_<slot>__<texture>`), keeping overrides isolated across entries that reuse the same `.matlayer.ron` asset
+  and allowing `.matinst.ron` instances to override per-layer parameters without generating a new shader key.
+- Shared surface inputs wired on the owning graph's `output` are delivered to any layer reading `Node::Input("<slot>")`.
+
+**Inspecting the stack (`editor.matgraph_stack_get`).** Returns `layers` (with `index`, `is_base`, `name`, `layer`,
+`blend`, `mask_node`, `weight`, `enabled`, `param_overrides`, `texture_overrides`, `missing`, `param_names`,
+`texture_names`, `texture_count`, `output_slots`), `count`, `max_layers` (8), `active_count`, `texture_bindings` /
+`texture_binding_limit` (7), `param_slots` / `param_slot_limit` (15), `ok`, `key`, `graph_hash`, `warnings`,
+`errors`, `kind`, and (on an instance tab) `instance_overrides`.
+
+```json
+{ "method": "editor.matgraph_stack_get", "params": {} }
+→ { "layers": [{ "index": 0, "is_base": true, "name": "base", "layer": "assets/materials/red.matlayer.ron", "enabled": true, "weight": 1.0, "param_names": { "tint": "layer_base__tint" } }], "count": 1, "max_layers": 8, "active_count": 1, "texture_bindings": 0, "texture_binding_limit": 7, "param_slots": 1, "param_slot_limit": 15, "ok": true, "key": "...", "graph_hash": "...", "warnings": [], "errors": [], "kind": "graph" }
+```
+
+**Editing the stack (`editor.matgraph_stack_edit`).** Every call is one command on the editor's global undo stack
+and reports `permutation_changed` (false for value-only parameter overrides, true for structural changes):
+
+- `op: "add"`: requires `layer`; optional `name`, `blend`, `mask_node`, `weight`, `enabled`, `at`,
+  `param_overrides`, `texture_overrides`. Refused past 8 entries or when `at: 0` on a non-empty stack.
+- `op: "remove"`: requires `entry` (0-based index). Refused on entry `0` while upper entries exist.
+- `op: "move"`: requires `entry` and `to`. Refused if `entry == 0` or `to == 0`.
+- `op: "set"`: requires `entry`; optional `name`, `layer`, `blend` (string or `null`), `mask_node` (string or
+  `null`), `weight`, `enabled`, `param_overrides`, `set_param` (`{ name, value }`), `clear_param`,
+  `texture_overrides`, `set_texture` (`{ name, path }`), `clear_texture`.
+
+```json
+{ "method": "editor.matgraph_stack_edit", "params": { "op": "add", "name": "moss", "layer": "assets/materials/moss.matlayer.ron", "blend": "assets/materials/up_blend.matfunc.ron", "weight": 1.0, "enabled": true } }
+{ "method": "editor.matgraph_stack_edit", "params": { "op": "move", "entry": 2, "to": 1 } }
+{ "method": "editor.matgraph_stack_edit", "params": { "op": "set", "entry": 1, "set_param": { "name": "tint", "value": { "Color": [0.1, 0.4, 0.1] } } } }
+{ "method": "editor.matgraph_stack_edit", "params": { "op": "remove", "entry": 1 } }
+```
+
+**Solo and mask previews (`editor.matgraph_preview`).** Pass `solo` (0-based entry index) to preview only that
+layer's surface outputs, or `mask` (0-based entry index) to preview that entry's clamped blend alpha as unlit
+grayscale. Neither may be combined with the other or with `node`.
+
+```json
+{ "method": "editor.matgraph_preview", "params": { "shape": "cube", "solo": 1 } }
+{ "method": "editor.matgraph_preview", "params": { "shape": "cube", "mask": 1 } }
+```
+
+Errors (`data.code`): `matgraph_layer_refused` (8-entry cap reached, base entry move/disable/remove refused,
+out-of-range index, duplicate name, invalid weight/override), `matgraph_layer_preview_invalid` (both `solo` and
+`mask` set, combined with `node`, out-of-range index, or empty stack), `matgraph_read_only` (structural stack edit
+on an instance; use `editor.matgraph_instance_set` to override `layer_<slot>__<param>`).
+
+Tests: `cargo test -p regia_matgraph --test layer_stack`, `cargo test -p regia_editor --test matgraph_layer_stack`,
+`cargo test -p regia_asset_pipeline --test matgraph_cook`.
+
+### The stack section of the details column (ADR-15152)
+
+A graph tab, and an instance tab whose parent has a stack, shows a **Layer stack** section under the preview. Each
+control has a method twin, so an agent and a person reach the same edits:
+
+| Control | Agent method |
+|---|---|
+| The rows, top entry first (name, "missing layer", "hidden") | `editor.matgraph_stack_get` (`layers`, bottom to top) |
+| Drag a row onto another; Up / Down | `editor.matgraph_stack_edit { op: "move", entry, to }` |
+| Visibility checkbox | `editor.matgraph_stack_edit { op: "set", entry, enabled }` |
+| Remove | `editor.matgraph_stack_edit { op: "remove", entry }` |
+| Add layer (above the selected entry; on top when none is selected) | `editor.matgraph_stack_edit { op: "add", layer, at }` |
+| Name, Layer asset, Blend, Mask node, Weight of the selected entry | `editor.matgraph_stack_edit { op: "set", entry, name / layer / blend / mask_node / weight }` |
+| A parameter's override toggle and value (graph tab) | `editor.matgraph_stack_edit { op: "set", entry, set_param / clear_param }` |
+| A parameter's override toggle and value (instance tab) | `editor.matgraph_instance_set { param: "layer_<slot>__<param>", value }` |
+| Reset layer / Reset stack to parent (instance tab) | `editor.matgraph_stack_reset { entry? }` |
+| Full stack / Solo / Show mask | `editor.matgraph_preview { solo }` / `{ mask }` (the panel's mode is view state) |
+| "New shader" badge | `permutation_changed` of `editor.matgraph_stack_edit` |
+
+Rules the section keeps: the base entry (drawn last) has no drag handle and its visibility, Up, Down and Remove are
+disabled while other entries sit above it; a drop onto the base, or a drag of the base, does nothing and reports
+nothing; Add is disabled at 8 entries. Every change is one undo step (weight and value drags coalesce per field);
+selection and the preview mode never touch the undo stack.
+
+**Reset instance overrides (`editor.matgraph_stack_reset`).** On an instance tab of a stacked material, clears the
+instance's overrides of entry `entry`'s parameters and textures (their `layer_<slot>__<name>` names), or of every
+entry when `entry` is omitted, as one command on the global undo stack. Returns `{ revision, entry, cleared }`
+(`cleared` lists the names it removed; empty when nothing was overridden, and then no undo step is added).
+Refused with `matgraph_layer_refused` on a graph or function tab, when the parent has no stack, when `entry` is
+past the stack, or when the stack does not compose.
+
+```json
+{ "method": "editor.matgraph_stack_reset", "params": { "entry": 1 } }
+→ { "revision": 12, "entry": 1, "cleared": ["layer_coat__tint"] }
+```
+
+Tests: `cargo test -p regia_editor --lib layer_panel`, `cargo test -p regia_editor --test matgraph_layer_stack
+mat10_stack_reset_clears_instance_layer_overrides_in_one_step`.
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -725,7 +926,21 @@ editor.matgraph_find
 editor.matgraph_node_fields {"name": "<name>"}
 editor.matgraph_node_preview {"node": "<node>"}
 editor.matgraph_node_set {"name": "<name>", "field": "<field>", "value": "<value>"}
+editor.matgraph_preview {"shape": "cube", "solo": 1}
 editor.matgraph_search
+editor.matgraph_stack_edit {"op": "add", "layer": "assets/materials/red.matlayer.ron"}
+editor.matgraph_stack_get
+editor.matgraph_stack_reset {"entry": 1}
 editor.matgraph_state
 editor.preview_scene {"editor": "<editor>"}
 ```
+
+Frame tint and pin parameters: `editor.matgraph_annotate` accepts `color: [r, g, b]` on
+`comment_set` (sRGB integer channels 0..255), and `op: "comment_pin"` with `index` and
+`pinned: boolean` for a session pin. `move_nodes: true` carries all geometrically nested
+frames as well as nodes, once each. See [Graph arrangement and frames](graph-arrangement-frames.md).
+
+Typed `name` rows keep their draft across repaint frames and commit on focus loss or Enter,
+through the same edit as `editor.matgraph_node_set`. `SharedParam` exposes `set`, `name` and
+`ty` (`Float`, `Vec2`, `Vec3`, `Vec4`); `NamedRerouteDecl` and `NamedRerouteUse` expose `name`.
+A refused type edit resets the draft to the stored value. The protocol kind remains `name`.

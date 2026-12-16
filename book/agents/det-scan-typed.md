@@ -87,7 +87,8 @@ macro in lockstep code, or to ask its owner.
     "targets": 5,
     "bodies": 4210,
     "expressions": 61033,
-    "calls": 18744
+    "calls": 18744,
+    "carried_targets": 5
   }
 }
 ```
@@ -106,7 +107,23 @@ det-scan: 4 crate(s), 3 module(s), 61 file(s), 0 finding(s), 0 closure problem(s
 The pass needs the pinned toolchain (`rust-toolchain.toml`) and a build of the closure crates'
 dependencies; in a built tree each target is one check-level compile.
 
-`proc-macro2` tracks `RUSTC_BOOTSTRAP` in its build-script fingerprint. Switching between ordinary Cargo commands and typed scans can rebuild proc macros and their dependents. Batch typed scans after ordinary checks to avoid repeating that work.
+### Target isolation and sealed carry (ADR-15561)
+
+The typed pass invokes `cargo rustc` with `RUSTC_BOOTSTRAP=1` inside an isolated target directory,
+`<target>/det-scan-typed` (where `<target>` is Cargo's resolved target directory). Keeping
+`RUSTC_BOOTSTRAP=1` out of the main workspace target directory prevents build scripts that watch
+`RUSTC_BOOTSTRAP` (such as `proc-macro2` and `thiserror`) from invalidating ordinary builds,
+tests, and doctests.
+
+Clean per-target results are stored in a BLAKE3-sealed cache (`<target>/det-scan-typed/carry-v1.json`)
+keyed on the schema version, the running `xtask` executable, `rustc -vV`, `cargo --version`,
+compiler-affecting environment variables, workspace manifests/lockfile/config/wrapper/closure files,
+every file in the target crate and its transitive local dependencies, and dynamic inputs recorded
+during the clean run (workspace THIR span files and transitive build-script `rerun-if-changed` /
+`rerun-if-env-changed` directives). Any missing, corrupt, tampered, or mismatched input fails closed
+and re-runs `cargo rustc`; failing runs are never cached. When one or more targets carry over,
+`carried_targets` reports the count in `--json` and the summary appends `(N carried)`. Pass
+`--no-carry` (or set `REGIA_DET_SCAN_NO_CARRY=1`) to force a fresh compiler pass for every target.
 
 ## Tests
 
@@ -116,6 +133,10 @@ dependencies; in a built tree each target is one check-level compile.
   integer and iterator cases, the waivers, a broken crate as a closure problem, host rules through a
   dependency's aliases and the once-per-file type rules, and the repository closure clean on the typed
   tree). The suite also checks implicit binaries, default-enabled and disabled binary features, and multiple module rows in one package.
+- `cargo test -p xtask --test det_scan_carry`: verifies `RUSTC_BOOTSTRAP=1` isolation from the main
+  target directory, clean carry reuse and `--no-carry` bypass, invalidation on crate source edits,
+  transitive dependency edits, external `#[path]` edits, build-script input edits, `.cargo/config.toml`
+  changes, and fail-closed behavior on corrupt/tampered caches and failing runs.
 - `cargo test -p xtask --lib det_scan::typed`: the reader on a recorded dump and the rule matching.
 - `cargo test -p regia_detsim --test math_bits`: `ki_gp_002_negative_sqrt_bits` pins the other half
   of ADR-11128: `regia_detsim::math::sqrt` of a negative number is the canonical NaN

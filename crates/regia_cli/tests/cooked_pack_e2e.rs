@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cooked packs end to end (ADR-1594, DO27 request DO-3): `regia cook --ship` turns a textured
+//! Cooked packs end to end (ADR-1594, partner request DO-3): `regia cook --ship` turns a textured
 //! glTF into a pak with a GPU-ready mesh and BC textures, the sources and the cooked cache are
 //! deleted, and the model loads from the pak alone (no glTF or PNG left to parse) and draws in a
 //! headless frame. A plain cook of the same project keeps the mesh compact: the counters tell the
@@ -403,7 +403,7 @@ fn add_morph_target(root: &Path, deltas: [[f32; 3]; 4]) {
     std::fs::write(assets.join("crate.gltf"), gltf.to_string()).expect("gltf");
 }
 
-/// DO27 request `20261115-1926-COOKED_PACKS_DESIGN-gpu-ready-color-skin-morph`, the morph part
+/// Partner request `20261115-1926-COOKED_PACKS_DESIGN-gpu-ready-color-skin-morph`, the morph part
 /// (ADR-10080, GPU mesh v3): `regia cook --platform linux --ship` on a glTF with a morph target
 /// stores the primitive GPU-ready (no `compact_meshes` finding; with layout v2 it stayed compact),
 /// and `AssetServer::load_mesh` returns the target from the pak alone.
@@ -457,7 +457,7 @@ fn ship_cook_stores_a_morphing_mesh_gpu_ready_and_keeps_its_target() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// DO27 request `20261115-1926-COOKED_PACKS_DESIGN-gpu-ready-color-skin-morph` (ADR-7919):
+/// Partner request `20261115-1926-COOKED_PACKS_DESIGN-gpu-ready-color-skin-morph` (ADR-7919):
 /// `regia cook --platform linux --ship` on a glTF with `COLOR_0` stores the primitive GPU-ready
 /// (no `compact_meshes` finding), `AssetServer::load_mesh` returns the cooked colors from the pak
 /// alone, and `load_cooked_model` loads it with no compact decode.

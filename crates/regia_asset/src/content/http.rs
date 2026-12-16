@@ -162,6 +162,8 @@ pub struct HttpClient {
     agent: Option<ureq::Agent>,
     /// Plain `http://` to a non-loopback host is allowed (developer override).
     allow_http: bool,
+    /// [`HttpClient::get_with`] sends `https://` through the proxy named by the environment.
+    proxy_from_env: bool,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -169,6 +171,7 @@ impl std::fmt::Debug for HttpClient {
         f.debug_struct("HttpClient")
             .field("https", &Self::supports_https())
             .field("allow_plain_http", &self.allow_http)
+            .field("proxy_from_env", &self.proxy_from_env)
             .finish()
     }
 }
@@ -190,6 +193,17 @@ impl HttpClient {
         self
     }
 
+    /// This client, sending (or not) the `https://` requests of [`HttpClient::get_with`] and
+    /// [`HttpClient::download_to`] through the proxy the environment names (`ALL_PROXY`, `HTTPS_PROXY` and
+    /// their lower-case forms, read once per process). Off by default: a game opts in. Plain `http://` (this
+    /// machine only) never uses a proxy, nor does a client built with [`HttpClient::with_agent`], whose agent
+    /// carries its own proxy setting.
+    #[must_use]
+    pub fn proxy_from_env(mut self, proxy: bool) -> Self {
+        self.proxy_from_env = proxy;
+        self
+    }
+
     /// Whether this build can fetch `https://` URLs (the `content-http` feature).
     #[must_use]
     pub fn supports_https() -> bool {
@@ -204,6 +218,7 @@ impl HttpClient {
         Self {
             agent: Some(agent),
             allow_http: plain_http_allowed_by_env(),
+            proxy_from_env: false,
         }
     }
 
@@ -250,34 +265,7 @@ impl HttpClient {
                     .build()
             })
         });
-        let mut req = agent.get(&format!("{}{path}", url.origin()));
-        if start > 0 {
-            req = req.set("Range", &format!("bytes={start}-"));
-        }
-        let response = match req.call() {
-            Ok(response) => response,
-            // 4xx/5xx: the caller maps the status.
-            Err(ureq::Error::Status(code, _)) => {
-                return Ok(Reply {
-                    status: code,
-                    body: Box::new(std::io::empty()),
-                    length: Some(0),
-                    range_start: None,
-                });
-            }
-            Err(ureq::Error::Transport(t)) => return Err(format!("{}: {t}", url.host)),
-        };
-        let status = response.status();
-        let length = response
-            .header("Content-Length")
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        let range_start = response.header("Content-Range").and_then(content_range_start);
-        Ok(Reply {
-            status,
-            body: Box::new(response.into_reader()),
-            length,
-            range_start,
-        })
+        tls_request(agent, url, path, start, &[])
     }
 
     #[cfg(not(feature = "content-http"))]
@@ -481,6 +469,7 @@ impl Job {
             mut body,
             length,
             range_start,
+            ..
         } = reply;
         let offset = match status {
             206 if range_start == Some(from) => from,
@@ -544,6 +533,64 @@ struct Reply {
     length: Option<u64>,
     /// First byte of the `Content-Range`.
     range_start: Option<u64>,
+    /// Complete length after the `/` of the `Content-Range`.
+    range_total: Option<u64>,
+    /// `Content-Type`.
+    content_type: Option<String>,
+    /// `Location` (a redirect).
+    location: Option<String>,
+}
+
+/// Sends `GET path` over TLS through `agent`, with `Range: bytes=<start>-` when `start > 0` and `headers`.
+/// A 4xx or 5xx answer is a reply with an empty body; the caller maps the status.
+#[cfg(feature = "content-http")]
+fn tls_request(
+    agent: &ureq::Agent,
+    url: &HttpUrl,
+    path: &str,
+    start: u64,
+    headers: &[(&str, &str)],
+) -> Result<Reply, String> {
+    let mut req = agent.get(&format!("{}{path}", url.origin()));
+    if start > 0 {
+        req = req.set("Range", &format!("bytes={start}-"));
+    }
+    for (name, value) in headers {
+        req = req.set(name, value);
+    }
+    let response = match req.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) => {
+            return Ok(Reply {
+                status: code,
+                body: Box::new(std::io::empty()),
+                length: Some(0),
+                range_start: None,
+                range_total: None,
+                content_type: None,
+                location: None,
+            });
+        }
+        Err(ureq::Error::Transport(t)) => return Err(format!("{}: {t}", url.host)),
+    };
+    let status = response.status();
+    let length = response
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let range = response.header("Content-Range");
+    let range_start = range.and_then(content_range_start);
+    let range_total = range.and_then(content_range_total);
+    let content_type = response.header("Content-Type").map(str::to_owned);
+    let location = response.header("Location").map(str::to_owned);
+    Ok(Reply {
+        status,
+        body: Box::new(response.into_reader()),
+        length,
+        range_start,
+        range_total,
+        content_type,
+        location,
+    })
 }
 
 /// Reads one line of a header block into `line`, never more than `left + 1` bytes of it and never
@@ -588,11 +635,38 @@ fn content_range_start(value: &str) -> Option<u64> {
         .ok()
 }
 
+/// The complete length of a `Content-Range: bytes <first>-<last>/<size>` value (`None` for `*`).
+fn content_range_total(value: &str) -> Option<u64> {
+    value.rsplit_once('/')?.1.trim().parse().ok()
+}
+
 /// Sends `GET path` with `Range: bytes=<start>-` (when `start > 0`) and returns the reply.
 fn request(url: &HttpUrl, path: &str, start: u64) -> Result<Reply, String> {
+    request_with(url, path, start, &[], CONTENT_USER_AGENT)
+}
+
+/// The `User-Agent` of chunk and manifest requests, and of [`HttpClient::get_with`] when none is set.
+const CONTENT_USER_AGENT: &str = "regia-content";
+
+/// [`request`] with extra header lines and a `User-Agent`, both checked by [`check_header`] first.
+fn request_with(
+    url: &HttpUrl,
+    path: &str,
+    start: u64,
+    headers: &[(&str, &str)],
+    user_agent: &str,
+) -> Result<Reply, String> {
     // Last line of defence for the request line: no caller may smuggle a header or a second request.
     if path.contains(|c: char| c.is_ascii_control() || c == ' ') {
         return Err(format!("bad request path {path:?}"));
+    }
+    check_header("User-Agent", user_agent)?;
+    let mut extra = String::new();
+    for (name, value) in headers {
+        check_header(name, value)?;
+        for part in [name, ": ", value, "\r\n"] {
+            extra.push_str(part);
+        }
     }
     let addr = (url.host.as_str(), url.port)
         .to_socket_addrs()
@@ -613,7 +687,7 @@ fn request(url: &HttpUrl, path: &str, start: u64) -> Result<Reply, String> {
         String::new()
     };
     let head = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\n{range}Connection: close\r\nUser-Agent: regia-content\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\n{range}Connection: close\r\nUser-Agent: {user_agent}\r\n{extra}\r\n",
         url.host_for_url(),
         url.port
     );
@@ -634,6 +708,9 @@ fn request(url: &HttpUrl, path: &str, start: u64) -> Result<Reply, String> {
         .ok_or_else(|| format!("bad HTTP status line {line:?}"))?;
     let mut length = None;
     let mut range_start = None;
+    let mut range_total = None;
+    let mut content_type = None;
+    let mut location = None;
     let mut header_bytes = line.len();
     loop {
         line.clear();
@@ -656,6 +733,11 @@ fn request(url: &HttpUrl, path: &str, start: u64) -> Result<Reply, String> {
                 length = value.trim().parse::<u64>().ok();
             } else if name == "content-range" {
                 range_start = content_range_start(value.trim());
+                range_total = content_range_total(value.trim());
+            } else if name == "content-type" {
+                content_type = Some(value.trim().to_owned());
+            } else if name == "location" {
+                location = Some(value.trim().to_owned());
             } else if name == "transfer-encoding" && !value.trim().eq_ignore_ascii_case("identity") {
                 return Err(
                     "chunked transfer encoding is not supported; serve files with Content-Length".into(),
@@ -668,11 +750,552 @@ fn request(url: &HttpUrl, path: &str, start: u64) -> Result<Reply, String> {
         body: Box::new(reader),
         length,
         range_start,
+        range_total,
+        content_type,
+        location,
     })
 }
 
-/// Largest manifest or `latest.ron` accepted from a host.
-const MAX_MANIFEST_BYTES: u64 = 16 << 20;
+/// Refuses a request header that could break the request: a name outside the token characters, a value with a
+/// control character, or a name the client writes itself (`Host`, `Range`, `Connection`, the body framing).
+fn check_header(name: &str, value: &str) -> Result<(), String> {
+    let name_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !name_ok {
+        return Err(format!("bad request header name {name:?}"));
+    }
+    if value.bytes().any(|b| b.is_ascii_control() || !b.is_ascii()) {
+        // The value may be a credential: never echo it.
+        return Err(format!("bad value for request header {name}"));
+    }
+    let reserved = [
+        "host",
+        "range",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+    ];
+    if reserved.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+        return Err(format!("request header {name} is set by the client"));
+    }
+    Ok(())
+}
+
+/// How many redirects [`HttpClient::get_with`] follows at most, whatever [`GetOptions::max_redirects`] asks.
+pub const MAX_REDIRECTS: u8 = 8;
+
+/// Request settings for [`HttpClient::get_with`] and [`HttpClient::download_to`].
+#[derive(Clone, Default)]
+pub struct GetOptions {
+    /// Headers sent on every request of a redirect chain (`Accept`, an API version).
+    pub headers: Vec<(String, String)>,
+    /// Headers sent only to the origin (scheme, host and port) of the first URL: a redirect to another origin
+    /// drops them, so a credential for an API never reaches the storage host it redirects to. `Debug` prints
+    /// their names, never their values.
+    pub origin_headers: Vec<(String, String)>,
+    /// `User-Agent`; `regia-content` when `None`.
+    pub user_agent: Option<String>,
+    /// How many `301`, `302`, `303`, `307` and `308` answers to follow (at most [`MAX_REDIRECTS`]); past that
+    /// the redirect itself is the answer. A redirect from `https://` to `http://` is refused.
+    pub max_redirects: u8,
+}
+
+impl std::fmt::Debug for GetOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let origin_names: Vec<&str> = self.origin_headers.iter().map(|(n, _)| n.as_str()).collect();
+        f.debug_struct("GetOptions")
+            .field("headers", &self.headers)
+            .field("origin_headers", &origin_names)
+            .field("user_agent", &self.user_agent)
+            .field("max_redirects", &self.max_redirects)
+            .finish()
+    }
+}
+
+/// The answer to [`HttpClient::get_with`]: status, the headers a download decides on, and the body (read it
+/// through [`Read`]). A `4xx` or `5xx` answer over `https://` has an empty body.
+pub struct HttpResponse {
+    /// HTTP status.
+    pub status: u16,
+    /// `Content-Type`, as sent.
+    pub content_type: Option<String>,
+    /// `Content-Length`.
+    pub content_length: Option<u64>,
+    /// First byte of the `Content-Range` (a `206` answer).
+    pub range_start: Option<u64>,
+    /// Complete length named by the `Content-Range`.
+    pub range_total: Option<u64>,
+    /// The URL that answered, after redirects.
+    pub url: String,
+    body: Box<dyn Read + Send>,
+}
+
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("content_length", &self.content_length)
+            .field("range_start", &self.range_start)
+            .field("range_total", &self.range_total)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Read for HttpResponse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.body.read(buf)
+    }
+}
+
+impl HttpResponse {
+    /// Whether the answer is a web page (`text/html`, `application/xhtml+xml`): what a captive portal or a
+    /// login page sends instead of a file.
+    #[must_use]
+    pub fn is_web_page(&self) -> bool {
+        self.content_type.as_deref().is_some_and(is_web_page_type)
+    }
+
+    /// The body, refused when it is longer than `cap` bytes (by `Content-Length` before reading, or while
+    /// reading when the length is not sent).
+    ///
+    /// # Errors
+    /// The body is longer than `cap`, or the connection failed while reading it.
+    pub fn read_capped(mut self, cap: u64) -> Result<Vec<u8>, String> {
+        if self.content_length.is_some_and(|len| len > cap) {
+            return Err(format!("the answer is longer than {cap} bytes"));
+        }
+        let mut bytes = Vec::new();
+        (&mut self.body)
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > cap {
+            return Err(format!("the answer is longer than {cap} bytes"));
+        }
+        Ok(bytes)
+    }
+}
+
+/// `text/html` or `application/xhtml+xml`, parameters and case ignored.
+fn is_web_page_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("text/html") || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// The absolute URL a `Location` value names from `current`: an absolute `http(s)://` URL, or an absolute path
+/// on the same origin. Relative paths and scheme-relative `//host` forms are refused (no update or content host
+/// needs them, and resolving them invites mistakes).
+fn redirect_target(current: &HttpUrl, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Ok(location.to_owned());
+    }
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Ok(format!("{}{location}", current.origin()));
+    }
+    Err("a redirect names a location this client does not follow".into())
+}
+
+impl HttpClient {
+    /// Sends `GET url` with `options`, from byte `start` (a `Range: bytes=<start>-` when `start > 0`), following
+    /// redirects as [`GetOptions::max_redirects`] allows. Every hop passes the same checks as the first URL
+    /// (`https://` needs the `content-http` feature; plain `http://` is for this machine unless the client
+    /// allows it). The fragment is not sent. `https://` goes through a `ureq` agent that follows no redirects
+    /// itself, so this function sees each one and drops [`GetOptions::origin_headers`] when the origin changes;
+    /// a client built with [`HttpClient::with_agent`] uses its agent, which should be built with
+    /// `.redirects(0)` for the same guarantee.
+    ///
+    /// # Errors
+    /// A refused URL or header, a redirect to `http://` from `https://`, or a network failure. A `4xx` or `5xx`
+    /// answer is not an error: read [`HttpResponse::status`].
+    pub fn get_with(&self, url: &str, start: u64, options: &GetOptions) -> Result<HttpResponse, String> {
+        let user_agent = options.user_agent.as_deref().unwrap_or(CONTENT_USER_AGENT);
+        check_header("User-Agent", user_agent)?;
+        for (name, value) in options.headers.iter().chain(&options.origin_headers) {
+            check_header(name, value)?;
+        }
+        let first = HttpUrl::parse(url.split('#').next().unwrap_or(""))?;
+        let origin = first.origin();
+        let mut current = first;
+        let mut hops = 0u8;
+        loop {
+            self.check(&current)?;
+            let mut headers: Vec<(&str, &str)> = options
+                .headers
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .collect();
+            if current.origin() == origin {
+                headers.extend(
+                    options
+                        .origin_headers
+                        .iter()
+                        .map(|(n, v)| (n.as_str(), v.as_str())),
+                );
+            }
+            let path = if current.path.is_empty() {
+                "/"
+            } else {
+                current.path.as_str()
+            };
+            let reply = if current.https {
+                self.get_tls_with(&current, path, start, &headers, user_agent)?
+            } else {
+                request_with(&current, path, start, &headers, user_agent)?
+            };
+            let redirect = matches!(reply.status, 301 | 302 | 303 | 307 | 308);
+            if redirect
+                && hops < options.max_redirects.min(MAX_REDIRECTS)
+                && let Some(location) = reply.location.as_deref()
+            {
+                let next = HttpUrl::parse(&redirect_target(&current, location)?)?;
+                if current.https && !next.https {
+                    return Err("a redirect from https:// to http:// is refused".into());
+                }
+                hops += 1;
+                current = next;
+                continue;
+            }
+            let url = format!("{}{}", current.origin(), current.path);
+            return Ok(HttpResponse {
+                status: reply.status,
+                content_type: reply.content_type,
+                content_length: reply.length,
+                range_start: reply.range_start,
+                range_total: reply.range_total,
+                url,
+                body: reply.body,
+            });
+        }
+    }
+
+    #[cfg(feature = "content-http")]
+    fn get_tls_with(
+        &self,
+        url: &HttpUrl,
+        path: &str,
+        start: u64,
+        headers: &[(&str, &str)],
+        user_agent: &str,
+    ) -> Result<Reply, String> {
+        static DIRECT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        static PROXIED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let build = |proxy: bool| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(IO_TIMEOUT)
+                .timeout_read(IO_TIMEOUT)
+                .timeout_write(IO_TIMEOUT)
+                .https_only(true)
+                // Redirects are followed by `get_with`, which decides which headers each hop gets.
+                .redirects(0)
+                .try_proxy_from_env(proxy)
+                .build()
+        };
+        let agent = match &self.agent {
+            Some(agent) => agent,
+            None if self.proxy_from_env => PROXIED.get_or_init(|| build(true)),
+            None => DIRECT.get_or_init(|| build(false)),
+        };
+        let mut all = headers.to_vec();
+        all.push(("User-Agent", user_agent));
+        tls_request(agent, url, path, start, &all)
+    }
+
+    #[cfg(not(feature = "content-http"))]
+    fn get_tls_with(
+        &self,
+        _url: &HttpUrl,
+        _path: &str,
+        _start: u64,
+        _headers: &[(&str, &str)],
+        _user_agent: &str,
+    ) -> Result<Reply, String> {
+        Err("https:// needs the content-http feature".into())
+    }
+}
+
+/// Why [`HttpClient::download_to`] stopped. The text of each variant is for logs; a game shows its own words.
+#[cfg(feature = "content-signing")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DownloadError {
+    /// The partial file path does not end in `.part`.
+    BadPartPath,
+    /// The URL was refused or the host could not be reached, or the connection closed early (the partial file
+    /// is kept for a resume).
+    Offline(String),
+    /// The host answered with this status.
+    Status(u16),
+    /// The host answered with a web page (a captive portal or a login page); the partial file is untouched.
+    WebPage,
+    /// The host's file is not the expected size; the partial file is removed.
+    Size,
+    /// The file's SHA-256 is not the expected one; the partial file is removed and no final file appears.
+    Hash,
+    /// Writing the file failed; the partial file is removed.
+    Disk(String),
+    /// The progress callback asked to stop; the partial file is kept for a resume.
+    Cancelled,
+}
+
+#[cfg(feature = "content-signing")]
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadPartPath => f.write_str("the partial download path must end in .part"),
+            Self::Offline(why) => write!(f, "the download host could not be reached: {why}"),
+            Self::Status(code) => write!(f, "the download host answered HTTP {code}"),
+            Self::WebPage => f.write_str("the download host answered with a web page instead of the file"),
+            Self::Size => f.write_str("the downloaded file is not the expected size"),
+            Self::Hash => f.write_str("the downloaded file does not match its SHA-256"),
+            Self::Disk(why) => write!(f, "the download could not be written: {why}"),
+            Self::Cancelled => f.write_str("the download was cancelled"),
+        }
+    }
+}
+
+#[cfg(feature = "content-signing")]
+impl std::error::Error for DownloadError {}
+
+/// One [`HttpClient::download_to`] call's fixed inputs.
+#[cfg(feature = "content-signing")]
+struct Download<'a> {
+    url: &'a str,
+    options: &'a GetOptions,
+    part_path: &'a Path,
+    final_path: &'a Path,
+    expected_len: u64,
+    expected_sha256: &'a [u8; 32],
+}
+
+/// What one request of a download did.
+#[cfg(feature = "content-signing")]
+enum Attempt {
+    /// The final file is in place.
+    Done,
+    /// The partial file was dropped; ask again from byte 0.
+    Restart,
+}
+
+/// How many requests [`HttpClient::download_to`] makes when the host keeps restarting the file.
+#[cfg(feature = "content-signing")]
+const DOWNLOAD_ATTEMPTS: usize = 3;
+
+#[cfg(feature = "content-signing")]
+impl HttpClient {
+    /// Downloads `url` into `part_path` (which must end in `.part`) and renames it to the same path without
+    /// `.part` once its length is `expected_len` and its SHA-256 (`ring::digest`) is `expected_sha256`.
+    ///
+    /// - A final file that already matches is reused without a request.
+    /// - An existing partial file resumes with `Range: bytes=<len>-`; a `206` must start at that byte. A `200`
+    ///   (the host ignored the range) restarts from byte 0 with that answer; a `206` for other bytes or a `416`
+    ///   drops the partial file and asks again.
+    /// - A `200` or `206` web page (`text/html`, `application/xhtml+xml`) is refused before the partial file is
+    ///   touched.
+    /// - `expected_len` caps the body: a longer body, or a `Content-Length` or `Content-Range` that disagrees
+    ///   with it, is [`DownloadError::Size`].
+    /// - `progress(done, expected_len)` runs after every write; `false` stops with [`DownloadError::Cancelled`].
+    ///
+    /// A cut connection or a cancel keeps the partial file for the next call; a size or hash mismatch and a
+    /// write failure remove it. This blocks: run it on a thread of its own, never on a frame thread.
+    ///
+    /// # Errors
+    /// [`DownloadError`].
+    pub fn download_to(
+        &self,
+        url: &str,
+        options: &GetOptions,
+        part_path: &Path,
+        expected_len: u64,
+        expected_sha256: &[u8; 32],
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<PathBuf, DownloadError> {
+        if part_path.extension().is_none_or(|ext| ext != "part") {
+            return Err(DownloadError::BadPartPath);
+        }
+        let final_path = part_path.with_extension("");
+        if file_matches(&final_path, expected_len, expected_sha256) {
+            return Ok(final_path);
+        }
+        let job = Download {
+            url,
+            options,
+            part_path,
+            final_path: &final_path,
+            expected_len,
+            expected_sha256,
+        };
+        for _ in 0..DOWNLOAD_ATTEMPTS {
+            match self.download_once(&job, progress)? {
+                Attempt::Done => return Ok(final_path),
+                Attempt::Restart => {}
+            }
+        }
+        Err(DownloadError::Offline(
+            "the host restarted the download too many times".into(),
+        ))
+    }
+
+    fn download_once(
+        &self,
+        job: &Download<'_>,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<Attempt, DownloadError> {
+        let Download {
+            url,
+            options,
+            part_path,
+            final_path,
+            expected_len,
+            expected_sha256,
+        } = *job;
+        let mut have = std::fs::metadata(part_path).map_or(0, |m| m.len());
+        if have > expected_len {
+            remove_part(part_path)?;
+            have = 0;
+        }
+        if have == expected_len && have > 0 {
+            return finish(part_path, final_path, expected_len, expected_sha256).map(|()| Attempt::Done);
+        }
+        let mut response = self
+            .get_with(url, have, options)
+            .map_err(DownloadError::Offline)?;
+        // A captive portal or login page answers 200 with HTML; an error page keeps its status.
+        if matches!(response.status, 200 | 206) && response.is_web_page() {
+            return Err(DownloadError::WebPage);
+        }
+        let start = match response.status {
+            206 if have > 0 && response.range_start == Some(have) => have,
+            // The host ignored the range: this answer is the whole file.
+            200 => 0,
+            206 | 416 => {
+                remove_part(part_path)?;
+                return Ok(Attempt::Restart);
+            }
+            code => return Err(DownloadError::Status(code)),
+        };
+        let remaining = expected_len - start;
+        let length_wrong = response.content_length.is_some_and(|len| len != remaining);
+        let total_wrong = start > 0 && response.range_total.is_some_and(|total| total != expected_len);
+        if length_wrong || total_wrong {
+            remove_part(part_path)?;
+            return Err(DownloadError::Size);
+        }
+        let opened = if start == 0 {
+            std::fs::File::create(part_path)
+        } else {
+            std::fs::OpenOptions::new().append(true).open(part_path)
+        };
+        let mut file = opened.map_err(|e| DownloadError::Disk(e.to_string()))?;
+        let mut written = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match response.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // Keep what arrived for a resume.
+                    let _ = file.sync_all();
+                    return Err(DownloadError::Offline(e.to_string()));
+                }
+            };
+            if written + n as u64 > remaining {
+                drop(file);
+                remove_part(part_path)?;
+                return Err(DownloadError::Size);
+            }
+            if let Err(e) = file.write_all(&buf[..n]) {
+                drop(file);
+                remove_part(part_path)?;
+                return Err(DownloadError::Disk(e.to_string()));
+            }
+            written += n as u64;
+            if !progress(start + written, expected_len) {
+                let _ = file.sync_all();
+                return Err(DownloadError::Cancelled);
+            }
+        }
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            remove_part(part_path)?;
+            return Err(DownloadError::Disk(e.to_string()));
+        }
+        drop(file);
+        if written < remaining {
+            return Err(DownloadError::Offline(
+                "the connection closed before the end of the file".into(),
+            ));
+        }
+        finish(part_path, final_path, expected_len, expected_sha256).map(|()| Attempt::Done)
+    }
+}
+
+/// Removes a partial download; a file that is already gone is fine.
+#[cfg(feature = "content-signing")]
+fn remove_part(part_path: &Path) -> Result<(), DownloadError> {
+    match std::fs::remove_file(part_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DownloadError::Disk(e.to_string())),
+    }
+}
+
+/// SHA-256 and length of a file, streamed.
+#[cfg(feature = "content-signing")]
+fn sha256_file(path: &Path) -> std::io::Result<([u8; 32], u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        context.update(&buf[..n]);
+        len += n as u64;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(context.finish().as_ref());
+    Ok((out, len))
+}
+
+/// Whether `path` exists with this length and SHA-256.
+#[cfg(feature = "content-signing")]
+fn file_matches(path: &Path, expected_len: u64, expected_sha256: &[u8; 32]) -> bool {
+    let len_ok = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected_len);
+    len_ok && sha256_file(path).is_ok_and(|(hash, len)| len == expected_len && hash == *expected_sha256)
+}
+
+/// Checks the complete partial file and renames it into place; a mismatch removes it.
+#[cfg(feature = "content-signing")]
+fn finish(
+    part_path: &Path,
+    final_path: &Path,
+    expected_len: u64,
+    expected_sha256: &[u8; 32],
+) -> Result<(), DownloadError> {
+    let (hash, len) = sha256_file(part_path).map_err(|e| DownloadError::Disk(e.to_string()))?;
+    if len != expected_len {
+        remove_part(part_path)?;
+        return Err(DownloadError::Size);
+    }
+    if hash != *expected_sha256 {
+        remove_part(part_path)?;
+        return Err(DownloadError::Hash);
+    }
+    std::fs::rename(part_path, final_path).map_err(|e| DownloadError::Disk(e.to_string()))
+}
+
+/// Largest manifest or `latest.ron` accepted from a host (the same cap as install-directory files).
+const MAX_MANIFEST_BYTES: u64 = super::manifest::MAX_MANIFEST_FILE_BYTES;
 
 /// GETs a small text file (`latest.ron`, a manifest).
 fn get_text(client: &HttpClient, url: &HttpUrl, path: &str) -> Result<String, String> {
@@ -729,6 +1352,10 @@ pub struct FetchedManifest {
     pub manifest: super::manifest::ContentManifest,
     /// What the signature check found ([`super::SignatureCheck::NotConfigured`] without `trust`).
     pub signature: super::SignatureCheck,
+    /// The manifest file's exact bytes. The signature covers these bytes, not a later re-serialization.
+    pub bytes: Vec<u8>,
+    /// The detached signature file's exact bytes. Empty when the host sent none.
+    pub signature_bytes: Vec<u8>,
 }
 
 /// [`fetch_manifest_with`] with signature checks (ADR-2710): with `trust`, the detached
@@ -778,8 +1405,8 @@ pub fn fetch_manifest_trusted(
     )
     .map_err(scrub)?;
     // The signature is checked over the bytes as served, before anything parses them.
-    let signature = match trust {
-        None => super::SignatureCheck::NotConfigured,
+    let (signature, signature_bytes) = match trust {
+        None => (super::SignatureCheck::NotConfigured, Vec::new()),
         Some(trust) => {
             let sig = get_optional_bytes(
                 client,
@@ -788,7 +1415,8 @@ pub fn fetch_manifest_trusted(
                 super::MAX_SIGNATURE_BYTES as u64,
             )
             .map_err(scrub)?;
-            super::check_manifest_signature(Some(trust), text.as_bytes(), sig.as_deref())?
+            let check = super::check_manifest_signature(Some(trust), text.as_bytes(), sig.as_deref())?;
+            (check, sig.unwrap_or_default())
         }
     };
     let manifest = super::manifest::ContentManifest::from_ron_str(&text)?;
@@ -799,7 +1427,88 @@ pub fn fetch_manifest_trusted(
             running: format!("{} ({})", running.build_id, running.platform),
         });
     }
-    Ok(FetchedManifest { manifest, signature })
+    // Only a verified signature carries a sequence the publisher committed to. Equal sequences
+    // still adopt (a republish of the same counter, including two v1 files that both read as 0).
+    if matches!(signature, super::SignatureCheck::Verified { .. }) && manifest.sequence < running.sequence {
+        return Err(ContentError::ManifestRollback {
+            running: running.sequence,
+            found: manifest.sequence,
+        });
+    }
+    Ok(FetchedManifest {
+        manifest,
+        signature,
+        bytes: text.into_bytes(),
+        signature_bytes,
+    })
+}
+
+/// A signed `<chunk>.chunk.ron` and the bytes the signature covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedChunkEntry {
+    /// The parsed entry.
+    pub entry: super::manifest::ChunkEntry,
+    /// The entry file's exact bytes.
+    pub bytes: Vec<u8>,
+    /// The detached signature file's exact bytes.
+    pub signature_bytes: Vec<u8>,
+}
+
+/// Fetches `<base_url>/<build_id>/<chunk>.chunk.ron` and its `.sig`, checks the signature under
+/// [`super::CHUNK_ENTRY_SIGNATURE_DOMAIN`], and parses the entry. The entry's name must be `chunk`
+/// and it must record `base@<build id>`.
+///
+/// # Errors
+/// [`super::ContentError::SignatureMissing`], [`super::ContentError::SignatureInvalid`],
+/// [`super::ContentError::BadParams`] for a chunk name or an entry that does not match, and the
+/// source errors of [`fetch_manifest_trusted`].
+pub fn fetch_signed_chunk_entry(
+    client: &HttpClient,
+    base_url: &str,
+    build_id: &str,
+    chunk: &str,
+    trust: Option<&super::ContentTrust>,
+) -> Result<FetchedChunkEntry, super::ContentError> {
+    use super::ContentError;
+    if super::manifest::validate_chunk_name(chunk).is_err()
+        || super::manifest::validate_build_id(build_id).is_err()
+    {
+        return Err(ContentError::BadParams(format!(
+            "chunk {chunk:?} or build id {build_id:?} cannot be fetched"
+        )));
+    }
+    let url = HttpUrl::parse(base_url).map_err(ContentError::SourceNotSupported)?;
+    client.check(&url).map_err(ContentError::SourceNotSupported)?;
+    let entry_name = format!("{chunk}{}", super::manifest::CHUNK_ENTRY_SUFFIX);
+    let path = format!("{}/{build_id}/{entry_name}", url.path);
+    let text = get_text(client, &url, &path).map_err(ContentError::SourceUnreachable)?;
+    let sig = get_optional_bytes(
+        client,
+        &url,
+        &format!("{path}.sig"),
+        super::MAX_SIGNATURE_BYTES as u64,
+    )
+    .map_err(ContentError::SourceUnreachable)?;
+    super::check_chunk_entry_signature(trust, text.as_bytes(), sig.as_deref())?;
+    let entry: super::manifest::ChunkEntry =
+        ron::from_str(&text).map_err(|e| ContentError::Format(format!("chunk entry {chunk:?}: {e}")))?;
+    if entry.name != chunk {
+        return Err(ContentError::BadParams(format!(
+            "chunk entry names {:?}, not {chunk:?}",
+            entry.name
+        )));
+    }
+    if entry.base_build().is_none() {
+        return Err(ContentError::BadParams(format!(
+            "chunk entry {chunk:?} records no `{}@<build id>`",
+            super::manifest::BASE_CHUNK
+        )));
+    }
+    Ok(FetchedChunkEntry {
+        entry,
+        bytes: text.into_bytes(),
+        signature_bytes: sig.unwrap_or_default(),
+    })
 }
 
 /// GETs a small file that may be absent: `Ok(None)` for 404 and 410, at most `cap` bytes (a

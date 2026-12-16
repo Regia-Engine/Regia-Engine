@@ -704,7 +704,7 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
             .add(
                 egui::DragValue::new(&mut hz)
                     .range(REFRESH_HZ_RANGE.0..=REFRESH_HZ_RANGE.1)
-                    .suffix(" Hz"),
+                    .suffix(" Hz"), // l10n: verbatim
             )
             .on_hover_text(tr!("ed-ui-inspector-live-refresh-rate", "live refresh rate"))
             .changed()

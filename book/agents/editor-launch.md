@@ -63,7 +63,9 @@ Mutating, permission `build`. Params: `target` (`"standalone"`, the default, `"a
 device" below), `device` (Android: an adb serial from `editor.launch_devices`; default the only
 usable device. iOS: a UDID from `editor.launch_devices` with the same `target`),
 `wait` (wait up to 1 s for the launch to run or fail; default false), `timeout_ms` (with `wait`:
-at most this long; default and maximum 1000, larger values are clamped), `debug_overlays` (an
+at most this long; default and maximum 1000, larger values are clamped), `profiling` (`"off"`,
+`"editor_profiler"`, or `"tracy"` — builds with the `tracy` feature and assigns a unique
+`TRACY_PORT`; see [Remote profiling](remote-profiling.md)), `debug_overlays` (an
 array of `"colliders"`, `"nav_paths"`, `"avoidance"` and `"redraw_regions"`: replaces the launch bar's overlay choice
 before the launch, an empty array clears it, absent keeps it; see "Debug overlays" below). Returns
 the status plus `pending`.
@@ -501,7 +503,7 @@ running, in this order:
 On Windows cargo cannot replace a running `.exe`, so the save and the stop run before the build;
 a failed build starts the previous binary again and restores the slot into it.
 
-`editor.launch_status` gains `code_reload: { phase, reloads, failed, carried, ms, error }`:
+`editor.launch_status` gains `code_reload: { phase, reloads, failed, carried, ms, error, diagnostics, log_tail }`:
 
 Before any launch starts, `code_reload` is `null`.
 
@@ -512,6 +514,12 @@ Before any launch starts, `code_reload` is `null`.
   reinstall or restart failure).
 - `ms`: the last reload's wall time, from the worker starting the rebuild to the end of the restore.
 - `error`: the last reload's error message, else `null`.
+- `diagnostics`: bounded array (cap 32) of `{ level, code, message, file, line, column }` parsed
+  from cargo `--message-format=json-render-diagnostics` compiler messages (or fallback stderr lines
+  for packaging tools). Compiler errors and reload failure summaries are also logged at `ERROR`
+  level to `regia_editor::launch` with `file:line:col` paths so Output Log links open the failing
+  line in the IDE.
+- `log_tail`: last lines of the failed reload step's output (empty after a clean reload).
 
 A failed restore increments `failed` and sets `error` while the new game keeps running. The saved
 slot is retained when `save.load` fails, so it can be inspected or loaded again.
@@ -530,6 +538,7 @@ time.
 | `launch_reload_not_running` | No launched game is running (none started, it exited, it failed, or Stop was asked). |
 | `launch_reload_busy` | A code reload of this launch is already queued or running (`code_reload.phase`). |
 | `launch_reload_unsupported` | An iOS launch, or an Android launch with `package: false` (no APK to rebuild). |
+| `launch_device_claimed` | The target device is currently claimed by another user (`editor.device_claim`); the message names the holder. |
 
 Tests: `cargo test -p regia_editor --test editor_launch code_reload` drives the method through the
 dispatcher against fake cargo, `regia` and adb tools and a fake game agent (standalone save, stop,
@@ -548,6 +557,54 @@ including dev launches that use the packaged content instead of remote asset str
 Saveable state uses collision-safe component identifiers (ADR-13106), including when the platform
 and scene both register a type named `Name`. See [colliding component names](save-entity-refs.md#colliding-component-names).
 
+### IDE code watch (`editor.launch_code_watch`, COD-01, ADR-14453)
+
+Mutating, permission `build`. Reads or configures automatic launched-game code reloading when Rust
+sources (`*.rs`, `Cargo.toml`) are saved in an external IDE or when an IDE build task creates
+`<project>/.regia/launch/reload-trigger` (spec 20 § 7.1).
+
+| Param | Type | Required | What it does |
+|---|---|---|---|
+| `enabled` | boolean | no | Enable or disable automatic code reload on IDE saves and triggers. |
+| `debounce_ms` | integer | no | Quiet period in milliseconds (`0..=30000`, default `500`) after the last source save before queuing a reload. |
+| `watch_trigger` | boolean | no | Enable or disable polling `<project>/.regia/launch/reload-trigger` (default `true`). |
+| `check_now` | boolean | no | `true` pumps pending source and trigger events immediately before returning. |
+
+Returns `{ enabled, watching, debounce_ms, watch_trigger, trigger_path, pending_changes, reload_owed, triggered_reloads, last_changed, watch_error, diagnostics }`:
+
+- `watching`: `true` when an OS file watcher is attached to the running launch's project root.
+- `reload_owed`: `true` when an edit or trigger arrived while `code_reload.phase != idle`; one
+  follow-up reload queues automatically as soon as `phase` returns to `idle`.
+- `last_changed`: the last saved source path relative to the project root, `"reload-trigger"`, or
+  `"(watch rescan)"` when the OS reported lost file events (a save may have been missed, so a
+  reload is queued). Files under `target/`, `.git/`, `.regia/`, `assets/` and `build/` at any depth
+  never count, so a rebuild's own output does not queue another reload.
+- `watch_error`: why the OS watcher could not start, or why trigger polling stopped: a
+  `reload-trigger` that cannot be removed queues one reload, then `watch_trigger` turns `false`
+  so it does not queue one every frame.
+- `diagnostics`: the current launch's latest `code_reload.diagnostics`.
+
+| Code | When |
+|---|---|
+| `launch_watch_bad_debounce` | `debounce_ms` exceeded `30000`. |
+| `launch_watch_bad_params` | A parameter had the wrong JSON type. |
+
+#### Launch bar UI, preferences, palette command and notifications (ADR-14892)
+
+- **Launch bar toggle:** **Auto-reload code** (`LAUNCH_AUTO_RELOAD_CODE`, backed by `editor.launch_code_watch`) sits beside **Reload code** in the Output Log launch bar. It is reachable by Tab + Space, carries its accessible label, respects theme tokens and `ui_scale`, and syncs `launch.auto_reload_code` in `EditorPreferences` (off the undo stack).
+- **Diagnostic error badge:** When a code reload finishes with an error (`code_reload.phase == idle` and `code_reload.error != null`), the launch bar renders a theme-colored **Code reload failed** badge (with the compiler error count when parsed diagnostics are present) and shows the first diagnostic in its hover tooltip. When that diagnostic has `file:line`, the badge is a keyboard-reachable button (`LAUNCH_OPEN_RELOAD_ERROR`, backed by `editor.log_open_link`) that opens the failing line in the configured code editor. Watcher startup or trigger-removal errors show an accessible warning glyph.
+- **Command palette:** `launch.toggle_auto_reload_code` (category `Launch`) toggles automatic launched-game code reloading. When invoked by an agent via `editor.command { "run": "launch.toggle_auto_reload_code" }`, it forwards through `editor.launch_code_watch`, preserving `Permission::Build`, `ToolScope`, rate limits, and audit.
+- **Editor preferences:** `launch.auto_reload_code` (bool, default `false`, Basic tier) and `launch.code_reload_debounce_ms` (integer `0..=30000`, default `500`, Advanced tier) live under the **Code** category in `editor_prefs.ron` and apply live into `LaunchCodeWatch` without touching the undo stack.
+- **Notifications:** Each completed or failed launched-game code reload posts once to the Notification Center (`editor.notifications`, `source: "launch"`): `info` with reload timing on success, or `error` with the first diagnostic (or error text) on failure.
+
+Tests: `cargo test -p regia_editor --test launch_code_watch` covers path filtering, cargo JSON
+diagnostic parsing and clickable Output Log links, debounced IDE saves, error-level failure
+logging, mid-reload `reload_owed` coalescing, `.regia/launch/reload-trigger`,
+`editor.launch_code_watch` refusals, notification posting per outcome, and clicking the launch bar
+diagnostic badge. `cargo test -p regia_editor --test launch_code_watch_ui` covers cross-platform
+preference sync and persistence, keyboard reachability and AccessKit audit of the launch bar toggle
+under `ui_scale`, and command palette `Permission::Build` / `ToolScope` parity.
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -561,4 +618,5 @@ editor.launch_stop
 editor.package_size_report
 editor.platform_check
 editor.launch_reload_code
+editor.launch_code_watch {"enabled": true, "debounce_ms": 500}
 ```

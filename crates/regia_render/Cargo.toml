@@ -90,6 +90,12 @@ frame-gen = []
 dlss = ["dep:regia_dlss", "regia_dlss/sdk"]
 # Intel XeSS SR, external Windows SDK; other builds retain a stub (ADR-4656).
 xess = ["dep:regia_xess", "regia_xess/sdk"]
+# Build on the crates.io wgpu-hal and naga when the root Cargo.toml lacks the engine's
+# `[patch.crates-io]` table (ADR-14772). Without it such a native build stops with
+# `engine_patch_table_missing` (build_vendored.rs); with it the build goes on without the vendored
+# fixes, `pipeline_cache::WGPU_HAL_SOURCE` and `NAGA_SOURCE` say `upstream`, and the renderer logs a
+# warning at device creation. Has no effect where the vendored copies are in the build.
+upstream-wgpu-hal = []
 
 [dev-dependencies]
 regia_test_utils = { workspace = true }

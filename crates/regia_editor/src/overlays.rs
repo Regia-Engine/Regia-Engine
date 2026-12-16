@@ -10,6 +10,11 @@
 //! pixels ([`paint_shapes`]); the live panel draws the same shapes with egui
 //! ([`paint_shapes_egui`]). The grid ([`paint_grid`], depth-tested so geometry hides it) and
 //! the outline come from the entity-id buffer and are stamped into the image in both cases.
+//!
+//! Each helper kind of the pane's icon filters is shown, x-ray or hidden
+//! ([`crate::views::IconState`], VPD-05). [`build_overlays_with_depth`] tests shown kinds against
+//! the id buffer's eye distances ([`OverlayDepth`]) and puts their shapes first, so x-ray helpers
+//! draw on top.
 
 use regia_core::math::{Quat, Vec2, Vec3};
 use regia_ecs::ecs::entity::Entity;
@@ -210,6 +215,144 @@ fn segment(view: &ViewCamera, size: Vec2, a: Vec3, b: Vec3) -> Option<(Vec2, Vec
     };
     let (a, b) = crate::viewport::clip_segment_to_near(view.eye, view.forward(), near, a, b)?;
     Some((view.project(a, size)?, view.project(b, size)?))
+}
+
+/// Overlay units between depth samples along a shown helper's line ([`push_line_depth`]).
+const DEPTH_SAMPLE_PX: f32 = 3.0;
+/// Most depth samples along one line.
+const DEPTH_SAMPLES_MAX: f32 = 256.0;
+
+/// The picture's per-pixel eye distances (the pane's entity-id buffer), for helpers drawn in the
+/// shown state (VPD-05, ADR-14912): a nearer surface hides the helper where it covers it.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayDepth<'a> {
+    ids: &'a crate::picking::IdBuffer,
+    /// Id-buffer pixels per overlay unit (overlays are built at the pane's logical size).
+    scale: Vec2,
+}
+
+impl<'a> OverlayDepth<'a> {
+    /// The depth of `ids` for overlays built at `size`; `None` when either is empty or the
+    /// buffer's distances do not cover its pixels.
+    #[must_use]
+    pub fn new(ids: &'a crate::picking::IdBuffer, size: Vec2) -> Option<Self> {
+        let pixels = ids.width as usize * ids.height as usize;
+        let usable = pixels > 0 && ids.distance.len() == pixels && size.x > 0.0 && size.y > 0.0;
+        usable.then(|| Self {
+            ids,
+            scale: Vec2::new(ids.width as f32 / size.x, ids.height as f32 / size.y),
+        })
+    }
+
+    /// Whether a nearer surface covers world point `point` drawn at overlay position `at`. The
+    /// background and points outside the buffer are never covered; neither is a surface of
+    /// `own` (a helper's entity does not hide its own icon). The tolerance matches the grid's.
+    #[must_use]
+    pub fn covers(&self, view: &ViewCamera, size: Vec2, point: Vec3, at: Vec2, own: Option<Entity>) -> bool {
+        let px = at * self.scale;
+        if !(px.x >= 0.0 && px.y >= 0.0) {
+            return false;
+        }
+        let (x, y) = (px.x as u32, px.y as u32);
+        if x >= self.ids.width || y >= self.ids.height {
+            return false;
+        }
+        let index = y as usize * self.ids.width as usize + x as usize;
+        let occluder = self.ids.distance.get(index).copied().unwrap_or(f32::INFINITY);
+        if !occluder.is_finite() {
+            return false;
+        }
+        if let Some(own) = own {
+            let hit = self
+                .ids
+                .ids
+                .get(index)
+                .and_then(|id| id.checked_sub(1))
+                .and_then(|n| self.ids.entities.get(n as usize));
+            if hit == Some(&own) {
+                return false;
+            }
+        }
+        let distance = (point - view.eye).length();
+        let tolerance = if view.ortho {
+            view.units_per_pixel(size.y) * 4.0 + 0.02
+        } else {
+            distance * 0.02 + 0.02
+        };
+        distance > occluder + tolerance
+    }
+
+    /// Whether a nearer surface covers the world point `point` (its projection), as
+    /// [`Self::covers`]; `false` when it does not project.
+    #[must_use]
+    pub fn covers_point(&self, view: &ViewCamera, size: Vec2, point: Vec3, own: Option<Entity>) -> bool {
+        view.project(point, size)
+            .is_some_and(|at| self.covers(view, size, point, at, own))
+    }
+}
+
+/// [`push_line`] for a helper in the shown state: with `depth`, only the runs of the segment no
+/// nearer surface covers, sampled every [`DEPTH_SAMPLE_PX`] along the screen segment with
+/// perspective-correct interpolation. Without `depth` it is [`push_line`].
+pub(crate) fn push_line_depth(
+    out: &mut Vec<OverlayShape>,
+    view: &ViewCamera,
+    size: Vec2,
+    (a, b): (Vec3, Vec3),
+    color: egui::Color32,
+    depth: Option<&OverlayDepth>,
+) {
+    let Some(depth) = depth else {
+        push_line(out, view, size, a, b, color);
+        return;
+    };
+    let near = if view.ortho {
+        view.near * 0.5
+    } else {
+        view.near * 2.5
+    };
+    let forward = view.forward();
+    let Some((a, b)) = crate::viewport::clip_segment_to_near(view.eye, forward, near, a, b) else {
+        return;
+    };
+    let (Some(pa), Some(pb)) = (view.project(a, size), view.project(b, size)) else {
+        return;
+    };
+    let wa = (a - view.eye).dot(forward).max(1e-4);
+    let wb = (b - view.eye).dot(forward).max(1e-4);
+    let steps = ((pb - pa).length() / DEPTH_SAMPLE_PX)
+        .ceil()
+        .clamp(1.0, DEPTH_SAMPLES_MAX) as u32;
+    let flush = |out: &mut Vec<OverlayShape>, (from, to): (Vec2, Vec2)| {
+        if from != to {
+            out.push(OverlayShape::Line {
+                a: from,
+                b: to,
+                color,
+                thickness: 0,
+            });
+        }
+    };
+    let mut run: Option<(Vec2, Vec2)> = None;
+    for i in 0..=steps {
+        let s = i as f32 / steps as f32;
+        let at = pa + (pb - pa) * s;
+        let t = if view.ortho {
+            s
+        } else {
+            (s / wb) / ((1.0 - s) / wa + s / wb)
+        };
+        if depth.covers(view, size, a + (b - a) * t, at, None) {
+            if let Some(done) = run.take() {
+                flush(out, done);
+            }
+        } else {
+            run = Some(run.map_or((at, at), |(from, _)| (from, at)));
+        }
+    }
+    if let Some(done) = run {
+        flush(out, done);
+    }
 }
 
 pub(crate) fn push_line(
@@ -770,6 +913,7 @@ pub fn build_overlays(
 
 /// [`build_overlays`] with the viewport's audio switch given (a
 /// [`crate::viewport_instance::ViewportInstance`]'s own settings) instead of read from the world.
+/// Shown helper kinds are not depth tested ([`build_overlays_with_depth`]).
 #[must_use]
 pub fn build_overlays_for(
     world: &World,
@@ -779,7 +923,29 @@ pub fn build_overlays_for(
     show: ShowFlags,
     audio_on: bool,
 ) -> Vec<OverlayShape> {
+    build_overlays_with_depth(world, view, kind, size, show, audio_on, None)
+}
+
+/// [`build_overlays_for`] with the picture's depth (VPD-05, ADR-14912): helpers of the kinds in
+/// the shown state ([`crate::views::IconState::Shown`]) leave out what a nearer surface covers,
+/// and every shown helper comes before the other shapes, so x-ray helpers draw on top. Without
+/// `depth` shown helpers draw whole, still under the x-ray ones.
+#[must_use]
+pub fn build_overlays_with_depth(
+    world: &World,
+    view: &ViewCamera,
+    kind: ViewKind,
+    size: Vec2,
+    show: ShowFlags,
+    audio_on: bool,
+    depth: Option<&OverlayDepth>,
+) -> Vec<OverlayShape> {
     let colors = &crate::theme::tokens(world).overlay;
+    let filter = show.icon_filter;
+    // Shapes of shown (depth-tested) kinds; painted first, under everything else.
+    let mut behind = Vec::new();
+    let tested = |name: &str| filter.is_depth_tested(name);
+    let depth_of = |name: &str| if tested(name) { depth } else { None };
     let mut out = Vec::new();
     out.extend(crate::debug_overlay_selected::overlays(world, view, size));
     out.extend(crate::visual_log_panel::overlays(world, view, size));
@@ -792,10 +958,15 @@ pub fn build_overlays_for(
     }
     if show.icons {
         // Show ▸ Icons by kind, size and opacity (ADR-7770).
-        let filter = show.icon_filter;
         // Flag bases, hill and zone boxes, capture progress and spawn heat (ADR-8738).
         if filter.match_rules {
-            out.extend(crate::match_rules_play::overlays(world, view, size));
+            let shapes =
+                crate::match_rules_play::overlays_with_depth(world, view, size, depth_of("match_rules"));
+            if tested("match_rules") {
+                behind.extend(shapes);
+            } else {
+                out.extend(shapes);
+            }
         }
         for entity in icon_pass_entities(world) {
             if crate::visibility::is_hidden(world, entity) || crate::view_state::is_view_hidden(world, entity)
@@ -814,22 +985,33 @@ pub fn build_overlays_for(
                     color: colors.icon_light,
                 });
             }
-            // A player start: its flag and floor arrow (ADR-7468).
+            // A player start: its flag and floor arrow (ADR-7468); in the shown state a nearer
+            // surface over its position hides it whole.
+            let start_position = crate::viewport::world_position(world, entity);
             if filter.player_starts
                 && world
                     .get::<regia_framework::player::PlayerStart>(entity)
                     .is_some()
+                && !start_position.is_some_and(|position| {
+                    depth_of("player_starts")
+                        .is_some_and(|d| d.covers_point(view, size, position, Some(entity)))
+                })
             {
+                let out = if tested("player_starts") {
+                    &mut behind
+                } else {
+                    &mut out
+                };
                 let first = out.len();
                 let mut label_at = None;
                 if let Some(position) = crate::viewport::world_position(world, entity)
                     && let Some(p) = view.project(position, size)
                     && (view.eye - position).dot(view.forward()) < 0.0
                 {
-                    player_start_icon(&mut out, p);
+                    player_start_icon(out, p);
                     label_at = Some(p);
                 }
-                player_start_helper(&mut out, world, view, size, entity);
+                player_start_helper(out, world, view, size, entity);
                 // Show ▸ Icons ▸ Match rules: the start in its team's color, with its label (ADR-8738).
                 if filter.match_rules
                     && let Some((tint, label)) = crate::match_rules_play::player_start_tint(world, entity)
@@ -851,36 +1033,42 @@ pub fn build_overlays_for(
             let Some(kind) = icon_of(world, entity) else {
                 continue;
             };
-            let shown = match kind {
-                IconKind::Sun | IconKind::Point | IconKind::Spot => filter.lights,
-                IconKind::Camera => filter.cameras,
-                IconKind::Decal => filter.decals,
-                IconKind::Audio => filter.audio,
+            let name = match kind {
+                IconKind::Sun | IconKind::Point | IconKind::Spot => "lights",
+                IconKind::Camera => "cameras",
+                IconKind::Decal => "decals",
+                IconKind::Audio => "audio",
             };
-            if shown
+            if filter.kind(name)
                 && let Some(position) = crate::viewport::world_position(world, entity)
                 && let Some(p) = view.project(position, size)
                 && (view.eye - position).dot(view.forward()) < 0.0
+                && !depth_of(name).is_some_and(|d| d.covers(view, size, position, p, Some(entity)))
             {
+                let out = if tested(name) { &mut behind } else { &mut out };
                 let first = out.len();
-                icon(&mut out, kind, p, colors);
+                icon(out, kind, p, colors);
                 restyle_icon(&mut out[first..], p, filter.scale(), filter.opacity());
             }
         }
         // Trigger volumes, dashed (the Colliders flag draws them solid instead).
         if !show.colliders && filter.colliders {
-            for (a, b) in trigger_volume_segments(world) {
-                push_line(
-                    &mut out,
-                    view,
-                    size,
-                    a,
-                    b,
-                    crate::debug_colors::override_color(world, "trigger")
-                        .map(color32)
-                        .unwrap_or(TRIGGER_VOLUME),
-                );
+            let color = crate::debug_colors::override_color(world, "trigger")
+                .map(color32)
+                .unwrap_or(TRIGGER_VOLUME);
+            let target = if tested("colliders") {
+                &mut behind
+            } else {
+                &mut out
+            };
+            for segment in trigger_volume_segments(world) {
+                push_line_depth(target, view, size, segment, color, depth_of("colliders"));
             }
+        }
+        // Splines and the selected splines' handles (VPD-06), scaled and faded like the icons.
+        if filter.splines {
+            let target = if tested("splines") { &mut behind } else { &mut out };
+            spline_helper_shapes(target, world, view, size, filter, depth_of("splines"));
         }
     }
     let selection = world.get_resource::<Selection>().cloned().unwrap_or_default();
@@ -890,34 +1078,44 @@ pub fn build_overlays_for(
         }
     }
     if show.audio && audio_on {
+        let target = if tested("audio") { &mut behind } else { &mut out };
         for (a, b, color) in crate::audio_gizmo::audio_gizmo_segments(world, selection.entities()) {
-            push_line(&mut out, view, size, a, b, color);
+            push_line_depth(target, view, size, (a, b), color, depth_of("audio"));
         }
     }
-    // Every collider and every light's reach (ADR-7217; the runtime screenshot's overlays).
+    // Every collider and every light's reach (ADR-7217; the runtime screenshot's overlays), each
+    // under its kind's state. The collision-from-mesh preview (ADR-13310) draws whatever the
+    // Colliders flag says: it is what the user asked to see before applying.
     let mut shared = Vec::new();
     if show.colliders {
-        shared.extend(project_collider_segments(world, show.colliders_selected));
+        shared.push((
+            "colliders",
+            project_collider_segments(world, show.colliders_selected),
+        ));
     }
     if show.light_radii {
-        shared.extend(regia_agent::seeing_overlays::light_radius_segments(world));
+        shared.push((
+            "lights",
+            regia_agent::seeing_overlays::light_radius_segments(world),
+        ));
     }
-    // The collision-from-mesh preview (ADR-13310) draws whatever the Colliders flag says: it is
-    // what the user asked to see before applying.
-    shared.extend(crate::mesh_collision::preview_segments(
-        world,
-        colors.selection_outline.to_array(),
+    shared.push((
+        "",
+        crate::mesh_collision::preview_segments(world, colors.selection_outline.to_array()),
     ));
-    for segment in shared {
-        let [r, g, b, a] = segment.color;
-        push_line(
-            &mut out,
-            view,
-            size,
-            Vec3::from_array(segment.a),
-            Vec3::from_array(segment.b),
-            egui::Color32::from_rgba_unmultiplied(r, g, b, a),
-        );
+    for (name, segments) in shared {
+        let target = if tested(name) { &mut behind } else { &mut out };
+        for segment in segments {
+            let [r, g, b, a] = segment.color;
+            push_line_depth(
+                target,
+                view,
+                size,
+                (Vec3::from_array(segment.a), Vec3::from_array(segment.b)),
+                egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+                depth_of(name),
+            );
+        }
     }
     if show.paths {
         let color = world
@@ -930,12 +1128,19 @@ pub fn build_overlays_for(
         }
     }
     if show.navigation {
+        let target = if tested("nav") { &mut behind } else { &mut out };
         for (a, b, color) in navigation_segments(world) {
-            push_line(&mut out, view, size, a, b, color);
+            push_line_depth(target, view, size, (a, b), color, depth_of("nav"));
         }
     }
     if show.fog {
         for (a, b, color) in crate::fog_debug::fog_segments(world) {
+            push_line(&mut out, view, size, a, b, color);
+        }
+    }
+    // Show ▸ Mesh data: normals, tangents, vertices and pivots of the selection.
+    if crate::mesh_data_overlay::any(&show) {
+        for (a, b, color) in crate::mesh_data_overlay::mesh_data_segments(world, &show, colors).segments {
             push_line(&mut out, view, size, a, b, color);
         }
     }
@@ -1001,12 +1206,50 @@ pub fn build_overlays_for(
         }
     }
     // Selected reflection captures: influence box and dashed blend margin (ADR-7592).
-    if show.bounds && show.icon_filter.captures {
+    if show.bounds && filter.captures {
+        let target = if tested("captures") { &mut behind } else { &mut out };
         for (a, b, color) in crate::capture_helper::capture_helper_segments(world) {
-            push_line(&mut out, view, size, a, b, color);
+            push_line_depth(target, view, size, (a, b), color, depth_of("captures"));
         }
     }
-    out
+    if behind.is_empty() {
+        return out;
+    }
+    behind.extend(out);
+    behind
+}
+
+/// The pane's spline helpers ([`crate::procgen::view::spline_helpers`], VPD-06): curves, and the
+/// selected splines' point and tangent handles at the pane's icon size and opacity.
+fn spline_helper_shapes(
+    out: &mut Vec<OverlayShape>,
+    world: &World,
+    view: &ViewCamera,
+    size: Vec2,
+    filter: crate::views::IconFilters,
+    depth: Option<&OverlayDepth>,
+) {
+    let helpers = crate::procgen::view::spline_helpers(world);
+    if helpers.is_empty() {
+        return;
+    }
+    let _span = tracing::trace_span!(target: "regia_editor", "overlay_spline_helpers").entered();
+    let mut lines = Vec::new();
+    for (_, gizmo, selected) in &helpers {
+        crate::procgen::view::spline_helper_lines(gizmo, *selected, filter.scale(), &mut lines);
+    }
+    let opacity = filter.opacity();
+    for (a, b, [r, g, bl, alpha]) in lines {
+        let color: egui::Color32 = egui::Rgba::from_rgba_unmultiplied(r, g, bl, alpha * opacity).into();
+        push_line_depth(
+            out,
+            view,
+            size,
+            (Vec3::from_array(a), Vec3::from_array(b)),
+            color,
+            depth,
+        );
+    }
 }
 
 /// Stamps the selection outline from the id buffer into the picture.
@@ -1019,11 +1262,27 @@ pub fn paint_outline(frame: &mut PaneFrame, world: &World) {
     if selection.entities().is_empty() {
         return;
     }
-    let outline_color = crate::theme::tokens(world).overlay.selection_outline;
+    let overlay = &crate::theme::tokens(world).overlay;
     let mask = ids.outline_mask(&|entity| selection.contains(entity), 1);
     for (pixel, outline) in frame.image.pixels.iter_mut().zip(mask) {
         if outline {
-            *pixel = outline_color;
+            *pixel = overlay.selection_outline;
+        }
+    }
+    // Locked entities get their own outline color, painted over their part of the ring.
+    let locked: Vec<Entity> = selection
+        .entities()
+        .iter()
+        .copied()
+        .filter(|&entity| crate::viewport_ops::is_locked(world, entity))
+        .collect();
+    if locked.is_empty() {
+        return;
+    }
+    let mask = ids.outline_mask(&|entity| locked.contains(&entity), 1);
+    for (pixel, outline) in frame.image.pixels.iter_mut().zip(mask) {
+        if outline {
+            *pixel = overlay.selection_locked;
         }
     }
 }
@@ -1041,7 +1300,8 @@ pub fn paint_capture_overlays(frame: &mut PaneFrame, world: &World, kind: ViewKi
 }
 
 /// [`paint_capture_overlays`] under a given layout and audio switch (a
-/// [`crate::viewport_instance::ViewportInstance`]'s) instead of the world's singletons.
+/// [`crate::viewport_instance::ViewportInstance`]'s) instead of the world's singletons. Uses the
+/// first pane in `layout` matching `kind` (else pane 0).
 pub fn paint_capture_overlays_for(
     frame: &mut PaneFrame,
     world: &World,
@@ -1049,10 +1309,42 @@ pub fn paint_capture_overlays_for(
     layout: &ViewportLayout,
     audio_on: bool,
 ) {
+    let pane = layout.pane_index_for_kind(kind);
+    paint_capture_overlays_for_pane(frame, world, kind, layout, pane, audio_on);
+}
+
+/// [`paint_capture_overlays_for`] for an explicit `pane` index (0-3), using that pane's own show
+/// flags and icon filters (ADR-14089), gated by the world's [`crate::viewport::ViewportSettings`]
+/// grid switch.
+pub fn paint_capture_overlays_for_pane(
+    frame: &mut PaneFrame,
+    world: &World,
+    kind: ViewKind,
+    layout: &ViewportLayout,
+    pane: usize,
+    audio_on: bool,
+) {
+    let grid_on = world
+        .get_resource::<crate::viewport::ViewportSettings>()
+        .is_none_or(|settings| settings.grid);
+    paint_capture_overlays_with_switches(frame, world, kind, layout, pane, grid_on, audio_on);
+}
+
+/// [`paint_capture_overlays_for_pane`] with explicit master `grid_on` and `audio_on` switches
+/// (matching the live viewport's `show.grid && settings.grid` and `show.audio && settings.audio`).
+pub(crate) fn paint_capture_overlays_with_switches(
+    frame: &mut PaneFrame,
+    world: &World,
+    kind: ViewKind,
+    layout: &ViewportLayout,
+    pane: usize,
+    grid_on: bool,
+    audio_on: bool,
+) {
     if frame.info.possessed {
         // Gameplay debug views are explicit opt-ins, also available in the possessed picture.
         let size = Vec2::new(frame.image.width() as f32, frame.image.height() as f32);
-        let mut shapes = play_debug_shapes(world, &frame.view, size, layout);
+        let mut shapes = play_debug_shapes_for_pane(world, &frame.view, size, layout, pane);
         shapes.extend(crate::debug_overlay_selected::overlays(world, &frame.view, size));
         let log = crate::visual_log_panel::overlays(world, &frame.view, size);
         shapes.extend(log.iter().cloned());
@@ -1061,26 +1353,43 @@ pub fn paint_capture_overlays_for(
         paint_shape_texts(&mut frame.image, &log);
         return;
     }
-    let mut show = layout.effective_show();
-    if show.grid {
+    let mut show = layout.pane_show(pane);
+    if show.grid && grid_on {
         let spec = crate::grid_display::GridSpec::of(world);
         paint_grid_spec(frame, kind, &crate::theme::tokens(world).overlay, &spec);
-        show.grid = false;
     }
+    show.grid = false;
     if show.outline {
         paint_outline(frame, world);
     }
     let size = Vec2::new(frame.image.width() as f32, frame.image.height() as f32);
-    let mut shapes = build_overlays_for(world, &frame.view, kind, size, show, audio_on);
-    // The capture handle tool's grips (KI-ED-021, ADR-10173): the live viewport draws them with
-    // egui in place of the gizmo, so a capture paints them and leaves the gizmo out too.
+    let depth = frame.ids.as_ref().and_then(|ids| OverlayDepth::new(ids, size));
+    let mut shapes =
+        build_overlays_with_depth(world, &frame.view, kind, size, show, audio_on, depth.as_ref());
+    // The capture and volume handle tool's grips (KI-ED-021, ADR-10173, ADR-14141): the live
+    // viewport draws them with egui in place of the gizmo, so a capture paints them and leaves
+    // the gizmo out too.
     let grips = if layout.game_view {
         Vec::new()
     } else {
-        crate::capture_helper::capture_grip_shapes(world, &frame.view, size)
+        let mut out = crate::capture_helper::capture_grip_shapes(world, &frame.view, size);
+        out.extend(crate::volume_handles::volume_grip_shapes(
+            world,
+            &frame.view,
+            size,
+        ));
+        out
     };
     let grips_shown = !grips.is_empty();
     shapes.extend(grips);
+    // Vector-field grab points draw beside the gizmo, so they do not count as replacing it.
+    if !layout.game_view {
+        shapes.extend(crate::handles::vector_field::grip_shapes(
+            world,
+            &frame.view,
+            size,
+        ));
+    }
     paint_shapes(&mut frame.image, &shapes);
     // Visual Log text entries are drawn into captures too (KI-ED-105); other labels stay
     // live-panel only, as before.
@@ -1256,15 +1565,20 @@ fn paint_gizmo(image: &mut egui::ColorImage, world: &World, view: &ViewCamera, s
         crate::viewport_ops::view_rotation(view),
     );
     let basis = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
-    // Constant on-screen length: 80 px.
+    // Constant on-screen length: 80 px at the default gizmo size, scaled with the size token.
+    let scale = colors.gizmo_size / crate::theme::DEFAULT_GIZMO_SIZE;
     let length = view.units_per_pixel(size.y)
-        * 80.0
+        * (80.0 * scale)
         * ((origin - view.eye).length() / (view.target - view.eye).length().max(1e-3));
     let Some(center) = view.project(origin, size) else {
         return;
     };
+    // The combined tool shows the rotate ring and the axis lines together, as its live gizmo does.
+    // The ring radius follows the theme's gizmo size (ADR-13270).
+    if matches!(gizmo.mode, GizmoMode::Rotate | GizmoMode::Combined) {
+        paint_circle(image, center.x, center.y, 28.0 * scale, colors.gizmo_ring, 2);
+    }
     if gizmo.mode == GizmoMode::Rotate {
-        paint_circle(image, center.x, center.y, 28.0, colors.gizmo_ring, 2);
         return;
     }
     for (axis, color) in [
@@ -1758,6 +2072,19 @@ fn selected_debug_segments(
                 }),
         );
     }
+    if crate::mesh_data_overlay::any(&show) {
+        let colors = &crate::theme::tokens(world).overlay;
+        out.extend(
+            crate::mesh_data_overlay::mesh_data_segments(world, &show, colors)
+                .segments
+                .into_iter()
+                .map(|(a, b, c)| regia_agent::seeing_overlays::OverlaySegment {
+                    a: a.to_array(),
+                    b: b.to_array(),
+                    color: c.to_array(),
+                }),
+        );
+    }
     if show.lockstep {
         out.extend(det_debug_segments(world));
     }
@@ -1869,12 +2196,24 @@ pub fn play_debug_shapes(
     size: Vec2,
     layout: &ViewportLayout,
 ) -> Vec<OverlayShape> {
+    play_debug_shapes_for_pane(world, view, size, layout, layout.active_pane())
+}
+
+/// Play-mode debug shapes for pane `pane` (using that pane's own show flags, ADR-14089).
+#[must_use]
+pub fn play_debug_shapes_for_pane(
+    world: &World,
+    view: &ViewCamera,
+    size: Vec2,
+    layout: &ViewportLayout,
+    pane: usize,
+) -> Vec<OverlayShape> {
     let _span = tracing::trace_span!("play_debug_shapes").entered();
     if layout.game_view {
         return Vec::new();
     }
     let mut shapes = Vec::new();
-    for line in selected_debug_segments(world, layout.show) {
+    for line in selected_debug_segments(world, layout.display(pane).show) {
         let [r, g, b, a] = line.color;
         push_line(
             &mut shapes,
@@ -1897,7 +2236,7 @@ pub(crate) fn play_window_debug_frame(world: &World) -> regia_render::gizmos::Gi
         return GizmoFrame::default();
     };
     let mut buffer = GizmoBuffer::<DefaultGizmoConfigGroup>::new();
-    for line in selected_debug_segments(world, layout.show) {
+    for line in selected_debug_segments(world, layout.active_display().show) {
         let [r, g, b, a] = line.color;
         buffer.line(
             Vec3::from_array(line.a),
@@ -1979,11 +2318,11 @@ mod tests {
             3,
             "independent of the grid flag"
         );
-        let layout = ViewportLayout {
-            show: on,
+        let mut layout = ViewportLayout {
             game_view: true,
             ..ViewportLayout::default()
         };
+        layout.active_display_mut().show = on;
         assert!(!layout.effective_show().origin, "game view hides it");
     }
 
@@ -2073,6 +2412,99 @@ mod tests {
         );
     }
 
+    /// VPD-07: the hover ring reads the theme's hover token (half strength), not the selection
+    /// outline; by default the two are the same color.
+    #[test]
+    fn vpd07_hover_ring_reads_the_hover_token() {
+        let mut world = World::new();
+        let mut tokens = crate::theme::ThemeTokens::regia_default();
+        assert_eq!(
+            hover_outline_color(&world),
+            tokens.overlay.selection_outline.gamma_multiply(0.5)
+        );
+        tokens.overlay.selection_hover = egui::Color32::from_rgb(20, 200, 240);
+        world.insert_resource(tokens);
+        assert_eq!(
+            hover_outline_color(&world),
+            egui::Color32::from_rgb(20, 200, 240).gamma_multiply(0.5)
+        );
+    }
+
+    /// VPD-07: a locked entity in the selection is outlined in the locked color, the others in
+    /// the selection color.
+    #[test]
+    fn vpd07_locked_selection_uses_the_locked_outline_color() {
+        let mut world = World::new();
+        let locked = world
+            .spawn((Transform::default(), crate::viewport_ops::EditorLocked))
+            .id();
+        let free = world.spawn(Transform::default()).id();
+        let mut selection = Selection::default();
+        selection.select_only(&[locked, free]);
+        world.insert_resource(selection);
+        let (w, h) = (12_usize, 6_usize);
+        let mut ids = vec![0_u32; w * h];
+        for y in 2..4 {
+            for x in 2..4 {
+                ids[y * w + x] = 1;
+                ids[y * w + x + 6] = 2;
+            }
+        }
+        let mut frame = PaneFrame {
+            image: egui::ColorImage::new([w, h], vec![egui::Color32::BLACK; w * h]),
+            view: ViewCamera::of(ViewKind::Perspective, &EditorCamera::default()),
+            ids: Some(crate::picking::IdBuffer {
+                width: w as u32,
+                height: h as u32,
+                ids,
+                distance: vec![1.0; w * h],
+                entities: vec![locked, free],
+            }),
+            info: crate::render::PaneInfo::default(),
+        };
+        paint_outline(&mut frame, &world);
+        let overlay = OverlayTokens::regia_default();
+        assert_ne!(overlay.selection_locked, overlay.selection_outline);
+        let count = |x0: usize, x1: usize, color: egui::Color32| {
+            (0..h)
+                .flat_map(|y| (x0..x1).map(move |x| y * w + x))
+                .filter(|&i| frame.image.pixels[i] == color)
+                .count()
+        };
+        assert_eq!(count(0, 6, overlay.selection_locked), 12, "the locked ring");
+        assert_eq!(count(0, 6, overlay.selection_outline), 0);
+        assert_eq!(count(6, 12, overlay.selection_outline), 12, "the free ring");
+        assert_eq!(count(6, 12, overlay.selection_locked), 0);
+    }
+
+    /// VPD-07: the captured gizmo follows the theme's gizmo size.
+    #[test]
+    fn vpd07_captured_gizmo_follows_the_size_token() {
+        let mut world = World::new();
+        let entity = world.spawn(Transform::default()).id();
+        let mut selection = Selection::default();
+        selection.select_only(&[entity]);
+        world.insert_resource(selection);
+        world.insert_resource(GizmoState::default());
+        let view = ViewCamera::of(ViewKind::Front, &EditorCamera::default());
+        let size = Vec2::new(400.0, 400.0);
+        let mut axis_pixels = |gizmo_size: f32| {
+            let mut tokens = crate::theme::ThemeTokens::regia_default();
+            tokens.overlay.gizmo_size = gizmo_size;
+            world.insert_resource(tokens);
+            let mut image = egui::ColorImage::new([400, 400], vec![egui::Color32::BLACK; 400 * 400]);
+            paint_gizmo(&mut image, &world, &view, size);
+            image.pixels.iter().filter(|p| **p == GIZMO_X).count()
+        };
+        let default = axis_pixels(crate::theme::DEFAULT_GIZMO_SIZE);
+        let double = axis_pixels(crate::theme::DEFAULT_GIZMO_SIZE * 2.0);
+        assert!(default > 100, "the X axis is drawn: {default}");
+        assert!(
+            double > default * 3 / 2,
+            "twice the size draws a longer axis: {default} -> {double}"
+        );
+    }
+
     /// ADR-10809: the icon pass visits only archetypes that can carry an icon, in the order a full
     /// `iter_entities` walk met them, so 10,000 plain transforms cost nothing and the shapes keep
     /// their order.
@@ -2144,6 +2576,191 @@ mod tests {
                 .any(|s| matches!(s, OverlayShape::Line { color, .. } if *color == BOUNDS))
         );
         assert_eq!(icon_of(&world, light), Some(IconKind::Point));
+    }
+
+    /// A uniform id buffer of `size` whose every pixel is `entity` at eye distance `distance`.
+    fn wall_ids(size: Vec2, entity: Entity, distance: f32) -> crate::picking::IdBuffer {
+        let pixels = size.x as usize * size.y as usize;
+        crate::picking::IdBuffer {
+            width: size.x as u32,
+            height: size.y as u32,
+            ids: vec![1; pixels],
+            distance: vec![distance; pixels],
+            entities: vec![entity],
+        }
+    }
+
+    /// VPD-05: a shown kind is hidden behind nearer geometry and drawn under x-ray kinds; an
+    /// x-ray kind draws through the same geometry; a hidden kind draws nothing.
+    #[test]
+    fn vpd_05_shown_icons_are_depth_tested_and_xray_draws_on_top() {
+        let mut world = World::new();
+        let light = world
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                regia_render::PointLight::default(),
+            ))
+            .id();
+        world.spawn((
+            Transform::from_translation(Vec3::new(0.5, 1.0, 0.0)),
+            regia_render::Camera::default(),
+        ));
+        let wall = world.spawn(Transform::default()).id();
+        let view = ViewCamera::of(ViewKind::Perspective, &EditorCamera::default());
+        let size = Vec2::new(64.0, 48.0);
+        let near_wall = wall_ids(size, wall, 1.0);
+        let far_wall = wall_ids(size, wall, 1000.0);
+        let near = OverlayDepth::new(&near_wall, size).expect("depth");
+        let far = OverlayDepth::new(&far_wall, size).expect("depth");
+        let build = |icons: crate::views::IconFilters, depth: Option<&OverlayDepth>| {
+            let show = ShowFlags {
+                grid: false,
+                origin: false,
+                icon_filter: icons,
+                ..ShowFlags::default()
+            };
+            build_overlays_with_depth(&world, &view, ViewKind::Perspective, size, show, true, depth)
+        };
+        let first_of = |shapes: &[OverlayShape], color: egui::Color32| {
+            shapes.iter().position(
+                |s| matches!(s, OverlayShape::Circle { color: c, .. } | OverlayShape::Line { color: c, .. } if *c == color),
+            )
+        };
+        let mut icons = crate::views::IconFilters::default();
+        // X-ray (the default): the light draws through the near wall.
+        assert!(
+            first_of(&build(icons, Some(&near)), ICON_LIGHT).is_some(),
+            "x-ray draws through"
+        );
+        // Shown: the near wall hides the light, the x-ray camera still draws.
+        assert!(icons.set_state("lights", crate::views::IconState::Shown));
+        let covered = build(icons, Some(&near));
+        assert!(
+            first_of(&covered, ICON_LIGHT).is_none(),
+            "shown light behind the wall"
+        );
+        assert!(first_of(&covered, ICON_CAMERA).is_some(), "x-ray camera draws");
+        // Shown with nothing in front: drawn, and before (under) the x-ray camera.
+        let clear = build(icons, Some(&far));
+        let (light_at, camera_at) = (first_of(&clear, ICON_LIGHT), first_of(&clear, ICON_CAMERA));
+        assert!(light_at.is_some() && camera_at.is_some());
+        assert!(light_at < camera_at, "x-ray helpers draw on top of shown ones");
+        // No depth buffer: shown helpers draw whole.
+        assert!(first_of(&build(icons, None), ICON_LIGHT).is_some());
+        // Hidden: nothing, through geometry or not.
+        assert!(icons.set_state("lights", crate::views::IconState::Hidden));
+        assert!(first_of(&build(icons, Some(&far)), ICON_LIGHT).is_none());
+        // The helper's own surface never hides it.
+        assert!(icons.set_state("lights", crate::views::IconState::Shown));
+        let own = wall_ids(size, light, 1.0);
+        let own = OverlayDepth::new(&own, size).expect("depth");
+        assert!(first_of(&build(icons, Some(&own)), ICON_LIGHT).is_some());
+    }
+
+    /// VPD-05: a shown line helper keeps only the runs no nearer surface covers.
+    #[test]
+    fn vpd_05_shown_lines_are_clipped_to_their_visible_runs() {
+        // Eye at (0, 1, 8) looking down -Z: world X runs left to right across the middle row.
+        let camera = EditorCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..EditorCamera::default()
+        };
+        let view = ViewCamera::of(ViewKind::Perspective, &camera);
+        let size = Vec2::new(64.0, 48.0);
+        let mut ids = wall_ids(size, Entity::PLACEHOLDER, f32::INFINITY);
+        // The left half of the picture is a wall one meter from the eye.
+        for y in 0..ids.height as usize {
+            for x in 0..(ids.width as usize / 2) {
+                ids.distance[y * ids.width as usize + x] = 1.0;
+            }
+        }
+        let depth = OverlayDepth::new(&ids, size).expect("depth");
+        let segment = (Vec3::new(-3.0, 1.0, 0.0), Vec3::new(3.0, 1.0, 0.0));
+        let mut whole = Vec::new();
+        push_line_depth(&mut whole, &view, size, segment, ICON_LIGHT, None);
+        let mut clipped = Vec::new();
+        push_line_depth(&mut clipped, &view, size, segment, ICON_LIGHT, Some(&depth));
+        let span = |shapes: &[OverlayShape]| {
+            shapes
+                .iter()
+                .filter_map(|s| match s {
+                    OverlayShape::Line { a, b, .. } => Some((a.x.min(b.x), a.x.max(b.x))),
+                    _ => None,
+                })
+                .fold((f32::MAX, f32::MIN), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        };
+        let (whole_lo, whole_hi) = span(&whole);
+        let (clip_lo, clip_hi) = span(&clipped);
+        assert!(!clipped.is_empty(), "the right half stays");
+        assert!(clip_lo >= size.x / 2.0 - DEPTH_SAMPLE_PX * 2.0, "{clip_lo}");
+        assert!(whole_lo < clip_lo && (clip_hi - whole_hi).abs() < DEPTH_SAMPLE_PX * 2.0);
+    }
+
+    /// VPD-06: splines are an icon-filter kind: hiding the kind removes their lines, and the icon
+    /// size scales the selected spline's handles.
+    #[test]
+    fn vpd_06_spline_helpers_follow_their_icon_filter() {
+        let mut world = World::new();
+        let spline = world
+            .spawn((
+                regia_scene::spline::Spline::through([
+                    Vec3::new(-2.0, 1.0, 0.0),
+                    Vec3::new(0.0, 1.0, -1.0),
+                    Vec3::new(2.0, 1.0, 0.0),
+                ]),
+                Transform::default(),
+            ))
+            .id();
+        let mut selection = Selection::default();
+        selection.select(spline, crate::selection::SelectMode::Replace);
+        world.insert_resource(selection);
+        let view = ViewCamera::of(ViewKind::Perspective, &EditorCamera::default());
+        let size = Vec2::new(320.0, 240.0);
+        let spline_lines = |icons: crate::views::IconFilters| {
+            let show = ShowFlags {
+                grid: false,
+                origin: false,
+                bounds: false,
+                icon_filter: icons,
+                ..ShowFlags::default()
+            };
+            let mut out = Vec::new();
+            spline_helper_shapes(&mut out, &world, &view, size, icons, None);
+            let all = build_overlays_with_depth(&world, &view, ViewKind::Perspective, size, show, true, None);
+            (out, all.len())
+        };
+        let mut icons = crate::views::IconFilters::default();
+        let (lines, with_splines) = spline_lines(icons);
+        assert!(!lines.is_empty(), "the selected spline draws");
+        assert!(icons.set_state("splines", crate::views::IconState::Hidden));
+        let (_, without) = spline_lines(icons);
+        assert_eq!(
+            with_splines - without,
+            lines.len(),
+            "hiding the kind removes every spline line"
+        );
+        // Icon size 200 % doubles the handle crosses (the curve itself keeps its length).
+        let total = |shapes: &[OverlayShape]| {
+            shapes
+                .iter()
+                .filter_map(|s| match s {
+                    OverlayShape::Line { a, b, .. } => Some((*a - *b).length()),
+                    _ => None,
+                })
+                .sum::<f32>()
+        };
+        let big = crate::views::IconFilters {
+            size_percent: 200,
+            ..Default::default()
+        };
+        let mut big_lines = Vec::new();
+        spline_helper_shapes(&mut big_lines, &world, &view, size, big, None);
+        assert_eq!(big_lines.len(), lines.len(), "scaling keeps the line count");
+        assert!(
+            total(&big_lines) > total(&lines) + 1.0,
+            "larger icons give larger handles"
+        );
     }
 
     /// A trigger volume's helper is the sensor's outline dashed: a box's 12 edges in 3 pieces each,
@@ -2288,11 +2905,11 @@ mod tests {
             ..off
         };
         assert!(painted(on) > 40, "the floor's polygon outlines");
-        let layout = ViewportLayout {
-            show: on,
+        let mut layout = ViewportLayout {
             game_view: true,
             ..ViewportLayout::default()
         };
+        layout.active_display_mut().show = on;
         assert!(!layout.effective_show().navigation, "game view hides it");
     }
 
@@ -2348,11 +2965,11 @@ mod tests {
         };
         assert!(painted(on, COLLIDER_COLOR) > 40, "the box outline");
         assert!(painted(on, LIGHT_COLOR) > 40, "the light's reach");
-        let layout = ViewportLayout {
-            show: on,
+        let mut layout = ViewportLayout {
             game_view: true,
             ..ViewportLayout::default()
         };
+        layout.active_display_mut().show = on;
         let hidden = layout.effective_show();
         assert!(!hidden.colliders && !hidden.light_radii, "game view hides them");
     }
@@ -2439,12 +3056,12 @@ mod tests {
 // ---------------------------------------------------------------------------------------------
 // Hover pre-highlight and the drop ghost (P-071, P-067; ADR-7769)
 
-/// The hover pre-highlight's color: the theme's selection outline at half strength.
+/// The hover pre-highlight's color: the theme's hover token at half strength.
 #[must_use]
 pub fn hover_outline_color(world: &World) -> egui::Color32 {
     crate::theme::tokens(world)
         .overlay
-        .selection_outline
+        .selection_hover
         .gamma_multiply(0.5)
 }
 
@@ -2694,7 +3311,11 @@ mod w12_play_window_tests {
             },
         ));
         assert!(play_window_debug_frame(&world).is_empty());
-        world.resource_mut::<ViewportLayout>().show.paths = true;
+        world
+            .resource_mut::<ViewportLayout>()
+            .active_display_mut()
+            .show
+            .paths = true;
         assert_eq!(play_window_debug_frame(&world).segment_count(), 2);
         world.resource_mut::<ViewportLayout>().game_view = true;
         assert!(play_window_debug_frame(&world).is_empty());

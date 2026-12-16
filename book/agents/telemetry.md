@@ -83,7 +83,7 @@ ships in player builds.
 
 ## Hitch truth (v0.5.1, ADR-7898)
 
-A DO27 tester round showed three ways the hitch log misled triage. Since v0.5.1:
+A partner game tester round showed three ways the hitch log misled triage. Since v0.5.1:
 
 - **Swapchain waits are not hitches.** A frame that passes the hitch tests but spent at least half
   of its excess over the median in this frame's acquire + present wait (and is at most

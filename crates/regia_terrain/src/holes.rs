@@ -1142,8 +1142,8 @@ impl HolesMask {
     /// `true` when the world rectangle could touch any hole (conservative).
     pub fn intersects_rect(&self, min_x: f32, min_z: f32, size: f32) -> bool {
         self.shapes_ref().any(|h| {
-            let ([bx0, bz0], [bx1, bz1]) = h.world_bounds();
-            bx0 <= min_x + size && min_x <= bx1 && bz0 <= min_z + size && min_z <= bz1
+            let ([bx0, bz0], [bx1, b_z1]) = h.world_bounds();
+            bx0 <= min_x + size && min_x <= bx1 && bz0 <= min_z + size && min_z <= b_z1
         })
     }
 
@@ -1938,6 +1938,10 @@ struct SharedHoles {
     lattice_request: Option<Option<LatticeHoleCut>>,
     /// Mouth bands waiting for the draw's next prepare (ADR-8569); `Some(None)` removes them.
     bands_request: Option<Option<std::sync::Arc<crate::mesh_layer::MouthBands>>>,
+    /// An underside mask waiting for the draw's next prepare; `Some(None)` turns it off.
+    underside_request: Option<Option<HolesMask>>,
+    /// Shapes in the underside mask the draw applied; `None` while the underside is off.
+    underside_shapes: Option<usize>,
 }
 
 /// Refuses a shape change of a hole a mesh layer fills (ADR-8291).
@@ -2037,6 +2041,34 @@ impl TerrainHoles {
     /// The bands a host requested since the last call (`Some(None)`: remove them).
     pub(crate) fn take_bands_request(&self) -> Option<Option<std::sync::Arc<crate::mesh_layer::MouthBands>>> {
         self.lock().bands_request.take()
+    }
+
+    /// Asks the draw to draw the underside of the cells `mask` covers from its next prepare
+    /// ([`crate::TerrainSharedDraw::set_underside`]); `None` turns the underside off.
+    pub fn request_underside(&self, mask: Option<HolesMask>) {
+        self.lock().underside_request = Some(mask);
+    }
+
+    /// The underside mask a host requested since the last call (`Some(None)`: turn it off).
+    pub(crate) fn take_underside_request(&self) -> Option<Option<HolesMask>> {
+        self.lock().underside_request.take()
+    }
+
+    /// True while an underside request waits for the draw's next prepare.
+    #[must_use]
+    pub fn underside_pending(&self) -> bool {
+        self.lock().underside_request.is_some()
+    }
+
+    /// The shape count of the underside mask the draw applied; `None` while the underside is off.
+    #[must_use]
+    pub fn underside_shapes(&self) -> Option<usize> {
+        self.lock().underside_shapes
+    }
+
+    /// Records the underside mask the draw now uses, for [`Self::underside_shapes`].
+    pub(crate) fn underside_applied(&self, mask: Option<&HolesMask>) {
+        self.lock().underside_shapes = mask.map(|m| m.all_shapes().count());
     }
 
     /// Hole ids whose footprint a mesh layer fills (ADR-8291). The next [`Self::edit`] refuses a

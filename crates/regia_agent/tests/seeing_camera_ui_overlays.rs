@@ -136,11 +136,7 @@ fn camera_ui_targets_and_collider_light_overlays_render() {
         ..Default::default()
     })
     .insert_resource(deterministic_settings())
-    .insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    })
+    .insert_resource(Environment::new(false, 18_000.0).with_double_sided(true))
     .add_systems(Update, hud);
 
     // The main camera looks down −Z at the origin; "SideCam" looks at it from +X (order 1, so

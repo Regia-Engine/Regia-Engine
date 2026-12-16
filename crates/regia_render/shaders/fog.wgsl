@@ -19,11 +19,11 @@ fn fog_is_linear(params: vec4<f32>) -> bool {
 }
 
 fn fog_factor(distance: f32, world_y: f32, params: vec4<f32>) -> f32 {
+#ifdef FORWARD_TRIM
+#ifdef FORWARD_LITE_LOW
     if (params.w < 0.5 || params.x <= 0.0 || distance <= 0.0) {
         return 0.0;
     }
-#ifdef FORWARD_TRIM
-#ifdef FORWARD_LITE_LOW
     if (fog_is_linear(params)) {
         return linear_fog_amount(distance, params);
     }
@@ -32,6 +32,9 @@ fn fog_factor(distance: f32, world_y: f32, params: vec4<f32>) -> f32 {
     return 1.0 - exp(-optical);
 #else
 #ifdef FORWARD_LITE_HIGH
+    if (params.w < 0.5 || params.x <= 0.0 || distance <= 0.0) {
+        return 0.0;
+    }
     if (fog_is_linear(params)) {
         return linear_fog_amount(distance, params);
     }
@@ -41,13 +44,21 @@ fn fog_factor(distance: f32, world_y: f32, params: vec4<f32>) -> f32 {
 #else
     // Adreno full forward shader (`FORWARD_TRIM`, not the lite tiers; ADR-12073): exponential fog as
     // before ADR-11442; a linear band draws no fog there (its terms keep the forward sets that
-    // link without them from linking).
+    // link without them from linking). `w` is exactly 0 (off), 1 (exponential) or 2 (linear)
+    // (`FogSettings::params_vec4`), so `w != 1` leaves both off and linear unfogged at the cost of
+    // the off test alone.
+    if (params.w != 1.0 || params.x <= 0.0 || distance <= 0.0) {
+        return 0.0;
+    }
     let height_density = params.x * exp(-params.y * (world_y - params.z));
     let optical = max(distance, 0.0) * max(height_density, 0.0);
-    return select(1.0 - exp(-optical), 0.0, params.w > 1.5);
+    return 1.0 - exp(-optical);
 #endif
 #endif
 #else
+    if (params.w < 0.5 || params.x <= 0.0 || distance <= 0.0) {
+        return 0.0;
+    }
     if (fog_is_linear(params)) {
         return linear_fog_amount(distance, params);
     }

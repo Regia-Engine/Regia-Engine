@@ -5,8 +5,8 @@
 //! look_r2 --out <dir> [--shot <name>] [--width 960] [--height 540] [--frames 14] [--res 1025]
 //!         [--eye x,z] [--above m] [--yaw deg-from-sun] [--pitch deg] [--set parity] [--perf]
 //!
-//! With `REGIA_DO27_CONTENT=<do27-content dir>` the shots render DO27's own maps, set
-//! pieces and plate cameras (see `lookdev::do27`); without it, the stand-ins.
+//! With `REGIA_PARTNER_CONTENT=<partner-content dir>` the shots render a partner game's own maps, set
+//! pieces and plate cameras (see `lookdev::partner`); without it, the stand-ins.
 //! look_r2 --side-by-side <before_dir> <after_dir> <out_dir>
 //! ```
 
@@ -160,8 +160,8 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     {
         return Err(LookdevError::Config(format!("unknown shot {name}")));
     }
-    // DO27's cooked terrain is BC7/BC5/BC4: ask for block compression when rendering it.
-    let device = if lookdev::do27::content_dir().is_some() {
+    // A partner game's cooked terrain is BC7/BC5/BC4: ask for block compression when rendering it.
+    let device = if lookdev::partner::content_dir().is_some() {
         regia_terrain::gpu::headless_bcn_device()?
     } else {
         regia_render::RenderDevice::headless()?
@@ -219,7 +219,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
                 }
                 for &(px, py) in &probes {
                     let at = |h: &regia_render::HdrCapture| {
-                        // The image is mirrored after rendering (DO27's left-handed frame).
+                        // The image is mirrored after rendering (a partner game's left-handed frame).
                         let cx = ((width - 1.0 - px) / width * h.width as f32) as i32;
                         let cy = (py / height * h.height as f32) as i32;
                         let mut sum = [0.0f32; 3];

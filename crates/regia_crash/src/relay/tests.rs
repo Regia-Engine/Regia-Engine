@@ -1044,3 +1044,33 @@ fn trimming_a_multibyte_crash_report_keeps_its_end() {
         assert!(!kept.starts_with('a'), "pad {pad}: the top went");
     }
 }
+
+/// The relay scrubber hides what the game registered with `regia_core::privacy::add_secret`.
+#[test]
+fn detect_hides_the_secrets_the_game_registered() {
+    const SECRET: &str = "relay-seeded-secret-41";
+    regia_core::privacy::add_secret(SECRET);
+    let scrubber = Scrubber::detect();
+    assert!(scrubber.secrets.iter().any(|s| s == SECRET));
+    let out = scrubber.scrub(&format!("sent {SECRET} ok"));
+    assert!(!out.contains(SECRET), "{out}");
+}
+
+/// Two secrets that overlap, and a secret that spans a line break, are hidden whole, and the
+/// scrubber's `Debug` output counts its secrets and machine facts without printing them.
+#[test]
+fn overlapping_and_multi_line_secrets_hide_whole_and_debug_never_prints_one() {
+    let mut scrubber = scrubber();
+    scrubber.add_secret("relay-tok-abcd");
+    scrubber.add_secret("abcd-relay-key");
+    scrubber.add_secret("line-one-x\nline-two-y");
+    assert_eq!(
+        scrubber.scrub("sent relay-tok-abcd-relay-key ok"),
+        "sent <token> ok"
+    );
+    assert_eq!(scrubber.scrub("a line-one-x\nline-two-y b"), "a <token> b");
+    let debug = format!("{scrubber:?}");
+    for fact in ["relay-tok-abcd", "agentsecret-7f3a91c2d4", "alice", "workbox"] {
+        assert!(!debug.contains(fact), "{debug}");
+    }
+}

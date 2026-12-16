@@ -296,7 +296,7 @@ impl PatchTarget {
 /// [`HeightPatch`] needs so a crater the simulation computed on its coarse grid lands on the
 /// drawn map with the simulation's heights kept exactly at the coarse samples.
 ///
-/// Both grids place sample `i` of `n` at `(i − ⌊n / 2⌋) · world_width / n` (DO27's simulation
+/// Both grids place sample `i` of `n` at `(i − ⌊n / 2⌋) · world_width / n` (a partner game's simulation
 /// grid; a render map matched to it with [`TerrainMap::with_grid_origin`]). Render sample `j`
 /// then sits at coarse coordinate `u = ((j − ⌊n_r / 2⌋) · n_c + ⌊n_c / 2⌋ · n_r) / n_r`, an
 /// exact fraction. The rule:
@@ -310,7 +310,7 @@ impl PatchTarget {
 ///
 /// `coarse_mm` is row-major (row 0 at −Z, X fastest), `coarse_side²` values; the result is
 /// row-major over `rect`, X fastest, as [`HeightPatch::heights`] wants (divide by 1000 for
-/// metres). DO27's 256-sample, 5 m simulation grid on its 4096-sample render map: render
+/// metres). A partner game's 256-sample, 5 m simulation grid on its 4096-sample render map: render
 /// sample `16 · i` is coarse sample `i`.
 ///
 /// # Errors
@@ -806,7 +806,7 @@ impl TerrainHeightPatches {
     }
 }
 
-/// Most samples along either side of one [`HeightEdit`] (DO27 contract, spec 25 § 7.4).
+/// Most samples along either side of one [`HeightEdit`] (partner contract, spec 25 § 7.4).
 pub const MAX_EDIT_SIDE: u32 = 128;
 
 /// Most [`HeightEdit`]s [`TerrainHeightEdits::push`] accepts between two applied frames
@@ -833,7 +833,7 @@ impl PatchTarget {
     }
 }
 
-/// One rectangle of the DO27 contract (spec 25 § 7.4, ADR-7585): `width × height` render-grid
+/// One rectangle of the partner contract (spec 25 § 7.4, ADR-7585): `width × height` render-grid
 /// samples from sample `(col, row)` (row 0 is the map's −Z edge, column 0 its −X edge),
 /// absolute heights in integer millimetres, row-major with X fastest. An absolute replace:
 /// a lost or repeated edit cannot drift the surface.
@@ -896,7 +896,7 @@ impl HeightEditError {
     }
 }
 
-/// The DO27 contract's handle for runtime terrain edits (spec 25 § 7.4, ADR-7585): a thin
+/// The partner contract's handle for runtime terrain edits (spec 25 § 7.4, ADR-7585): a thin
 /// adapter over [`TerrainHeightPatches`] that takes [`HeightEdit`]s in integer millimetres,
 /// converts them to the map's 16-bit grid and enforces the contract's limits. Edits share the
 /// patch queue: they apply in push order (a later edit wins on overlap), every edit pushed

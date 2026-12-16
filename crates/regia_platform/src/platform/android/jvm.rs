@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use jni::errors::Error as JniError;
-use jni::objects::{JObject, JString};
+use jni::objects::{JObject, JObjectArray, JString};
 use jni::strings::JNIStr;
 use jni::{Env, JValue, JavaVM, jni_sig, jni_str};
 
@@ -902,6 +902,45 @@ pub(super) fn battery_power() -> Result<crate::services::PowerState, ServiceErro
     })
 }
 
+/// `getIntent().getStringArrayExtra(key)` of the activity: the string-array extra the launching
+/// intent carried under `key` (`am start --esa <key> a,b,c`), `None` when it has none. A null
+/// element reads as an empty string.
+pub(super) fn intent_string_array_extra(key: &str) -> Result<Option<Vec<String>>, ServiceError> {
+    with_activity("getIntent", |env, activity| {
+        let intent = env
+            .call_method(
+                activity,
+                jni_str!("getIntent"),
+                jni_sig!("()Landroid/content/Intent;"),
+                &[],
+            )?
+            .l()?;
+        if intent.is_null() {
+            return Ok(None);
+        }
+        let jkey = env.new_string(key)?;
+        let value = env
+            .call_method(
+                &intent,
+                jni_str!("getStringArrayExtra"),
+                jni_sig!("(Ljava/lang/String;)[Ljava/lang/String;"),
+                &[JValue::Object(&jkey)],
+            )?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let array = env.cast_local::<JObjectArray>(value)?;
+        let len = array.len(env)?;
+        let mut out = Vec::with_capacity(len);
+        for index in 0..len {
+            let item = array.get_element(env, index)?;
+            out.push(to_string(env, item)?);
+        }
+        Ok(Some(out))
+    })
+}
+
 /// `getIntent().getStringExtra(key)` of the activity: the string extra the launching intent
 /// carried under `key` (`am start --es <key> <value>`), `None` when it has none (ADR-8472).
 pub(super) fn intent_string_extra(key: &str) -> Result<Option<String>, ServiceError> {
@@ -932,3 +971,7 @@ pub(super) fn intent_string_extra(key: &str) -> Result<Option<String>, ServiceEr
         to_string(env, value).map(Some)
     })
 }
+
+// The keymap reader uses the JNI helpers above (ADR-14602).
+#[path = "keymap.rs"]
+pub(super) mod keymap;

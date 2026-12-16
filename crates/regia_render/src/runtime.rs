@@ -848,6 +848,10 @@ pub struct SkinJoints {
 
 /// Scene environment: ambient light, IBL and winding behaviour for the frame.
 ///
+/// The struct is `#[non_exhaustive]`: build it with [`Environment::new`] (or
+/// [`Environment::default`]) and the `with_*` methods, or set its public fields on a value you
+/// already have.
+///
 /// # Example
 ///
 /// ```
@@ -856,8 +860,16 @@ pub struct SkinJoints {
 /// let env = Environment::default();
 /// assert!(env.ibl); // procedural sky IBL on by default
 /// assert_eq!(env.ambient_lux, 12_000.0); // flat ambient when IBL is off
+/// assert_eq!(env.ambient_color, None); // the flat ambient takes the procedural sky's colors
+///
+/// // A blue flat ambient of 18 000 lux, both faces drawn.
+/// let blue = Environment::new(false, 18_000.0)
+///     .with_double_sided(true)
+///     .with_ambient_color(Some([0.0, 0.0, 1.0]));
+/// assert_eq!(blue.ambient_color, Some([0.0, 0.0, 1.0]));
 /// ```
 #[derive(Resource, Debug, Clone)]
+#[non_exhaustive]
 pub struct Environment {
     /// Image-based lighting from the procedural sky.
     pub ibl: bool,
@@ -867,6 +879,12 @@ pub struct Environment {
     pub ambient_lux: f32,
     /// Render both triangle faces (glTF doubleSided).
     pub double_sided: bool,
+    /// The flat ambient's own linear RGB color (used only when `ibl` is off). `None` (the default)
+    /// shades the flat ambient with the procedural sky's colors: blue from above, warm grey from
+    /// below. `Some(c)` lights every surface direction with `c` instead, at `ambient_lux / π` times
+    /// `c`, so `Some([0, 0, 1])` gives a blue-only ambient. A
+    /// [`crate::FrameRenderer::set_ambient_tint`] tint still multiplies it.
+    pub ambient_color: Option<[f32; 3]>,
 }
 
 impl Default for Environment {
@@ -875,7 +893,35 @@ impl Default for Environment {
             ibl: true,
             ambient_lux: 12_000.0,
             double_sided: false,
+            ambient_color: None,
         }
+    }
+}
+
+impl Environment {
+    /// An environment with image lighting on or off and a flat ambient of `ambient_lux` lux; the
+    /// other fields keep their defaults (one-sided faces, the sky's ambient colors).
+    #[must_use]
+    pub fn new(ibl: bool, ambient_lux: f32) -> Self {
+        Self {
+            ibl,
+            ambient_lux,
+            ..Self::default()
+        }
+    }
+
+    /// Sets [`Self::double_sided`].
+    #[must_use]
+    pub fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
+    }
+
+    /// Sets [`Self::ambient_color`].
+    #[must_use]
+    pub fn with_ambient_color(mut self, ambient_color: Option<[f32; 3]>) -> Self {
+        self.ambient_color = ambient_color;
+        self
     }
 }
 
@@ -2839,6 +2885,7 @@ pub struct ViewTables<'a> {
 /// skinning, the outdoor state, glass, decals, occluders, the interior shell, the IES / LTC /
 /// area-light extras): what a view's frame reads and the window frame sets for itself. A host that renders views of its own (XR eyes) calls this first.
 pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame, tables: ViewTables<'_>) {
+    renderer.set_ambient_color(extracted.environment.ambient_color);
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
     renderer.release_meshes(&extracted.released_mesh_keys);
@@ -3160,11 +3207,9 @@ pub fn spawn_lab_scene(world: &mut World, scene: &crate::LabScene) -> Entity {
     }
 
     if !world.contains_resource::<Environment>() {
-        world.insert_resource(Environment {
-            ibl: scene.ibl,
-            ambient_lux: scene.ambient_lux,
-            double_sided: scene.double_sided,
-        });
+        world.insert_resource(
+            Environment::new(scene.ibl, scene.ambient_lux).with_double_sided(scene.double_sided),
+        );
     }
     if !world.contains_resource::<RenderSettings>() {
         let post = scene.post.clone().unwrap_or_default();

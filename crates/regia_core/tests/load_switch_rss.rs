@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! A level switch mid-load holds one map, not two (ADR-8027; DO27's MAP_SWITCH_MEM).
+//! A level switch mid-load holds one map, not two (ADR-8027; a partner game's MAP_SWITCH_MEM).
 //!
-//! DO27's rehearsal: a map switch dropped only the receiving end of the preload worker's channel,
+//! A partner game's rehearsal: a map switch dropped only the receiving end of the preload worker's channel,
 //! so the old load ran to its end beside the new one and RSS went 4.7 -> 11.3 GB in 3 s. This test
 //! plays the same switch twice with 512 MiB fake maps (64 MiB chunks, each written so its pages are
 //! resident; above glibc's largest mmap threshold, so a freed chunk leaves the process):

@@ -48,6 +48,16 @@ The tab is part of the default layout (the group under the viewport). If you clo
 | Save | **Save** | `editor.vfx_edit` with `op: "save"` |
 | Undo and redo | **Undo**, **Redo** on the tab; Ctrl+Z, Ctrl+Shift+Z | `editor.vfx_edit` (`undo`, `redo`), `editor.undo`, `editor.redo` |
 | Render the preview | the **Preview** image | `editor.vfx_preview` (works without a window; `png: true` writes the frame) |
+| Override one input | **Override** plus the name, the placed number, **Reset** plus the name, **Reset all overrides** | `editor.vfx_input_set` and `editor.vfx_input_clear` with `layer: placed` |
+| Drive the preview | **Preview inputs**, **Reset preview inputs** | `editor.vfx_input_set` and `editor.vfx_input_clear` with `layer: runtime` |
+
+## Effect inputs
+
+**Effect inputs** lists each named input. **Override** plus the name stores a per-copy value. The number or color beside it is greyed until Override is on, and greyed while a runtime value is driving the input (the row then reads **Runtime value**). **Reset** plus the name drops that one override. **Reset all overrides** drops every placed override. Each of those is one step on the shared undo stack, and two edits of the same input in a row count as one step. A change is saved with the level and marks the level dirty until you save it. Reopening the effect restores the placed value.
+
+**Preview inputs**, above the preview, writes the runtime layer for this preview only. **Reset preview inputs** clears those runtime values. Neither is an undo step, and neither is saved.
+
+A spawn or init input reads **Applies to new particles**. An update or render input reads **Applies to every live particle**. A curve input shows how many keys it has; the override replaces the whole curve. An override whose input is gone shows a warning and **Remove override** plus the name.
 
 ## Keyboard
 
@@ -56,6 +66,8 @@ The tab handles no keys of its own. Ctrl+Z and Ctrl+Shift+Z work through the sha
 with Tab. The curve widgets and the gradient bar are drawn shapes that respond to the mouse only;
 the selected gradient key also has a time field and a color field you can type into. An agent edits
 any key with `editor.vfx_edit` ([Editor accessibility](accessibility.md)).
+
+Tab reaches every effect-input control. Space toggles Override and presses Reset. Arrow keys change a focused number.
 
 ## Known limits
 

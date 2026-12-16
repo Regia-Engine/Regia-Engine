@@ -757,7 +757,7 @@ LogicGraph::trace_id	pub fn trace_id(&self) -> u64
 LogicGraph::trace_len	pub fn trace_len(&self) -> usize
 LogicGraph::trace_total	pub fn trace_total(&self) -> u64
 LogicGraph::write_trace_line	pub fn write_trace_line(&self, _: usize, _: &mut String)
-LogicGraphDef	pub struct LogicGraphDef { pub format_version: u32, pub description: String, pub seed: u64, pub locals: Vec<LocalDef>, pub world: Vec<String>, pub entity_vars: Vec<EntityVarDef>, pub world_vars: Vec<WorldVarDef>, pub rules: Vec<RuleDef> }
+LogicGraphDef	pub struct LogicGraphDef { pub format_version: u32, pub description: String, pub seed: u64, pub locals: Vec<LocalDef>, pub world: Vec<String>, pub entity_vars: Vec<EntityVarDef>, pub world_vars: Vec<WorldVarDef>, pub rules: Vec<RuleDef>, pub comment_frames: Vec<LogicCommentFrame>, pub reroutes: Vec<LogicReroute> }
 LogicGraphDef impl Clone	derive(Clone)
 LogicGraphDef impl Debug	derive(Debug)
 LogicGraphDef impl Default	impl Default for LogicGraphDef
@@ -1324,6 +1324,7 @@ StateTreeDef impl Debug	derive(Debug)
 StateTreeDef impl Deserialize	derive(Deserialize)
 StateTreeDef impl PartialEq	derive(PartialEq)
 StateTreeDef impl Serialize	derive(Serialize)
+StateTreeDef::declared_format_version	pub fn declared_format_version(_: &str) -> Result<u32, String>
 StateTreeDef::expand_includes	pub fn expand_includes(&self, _: &dyn Fn(&str) -> Option<String>) -> Result<Self, StateTreeError>
 StateTreeDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, StateTreeError>
 StateTreeDef::has_includes	pub fn has_includes(&self) -> bool
@@ -1970,7 +1971,7 @@ logic::Binding impl Debug	derive(Debug)
 logic::Binding impl Deserialize	derive(Deserialize)
 logic::Binding impl PartialEq	derive(PartialEq)
 logic::Binding impl Serialize	derive(Serialize)
-logic::ENGINE_TASKS	pub const ENGINE_TASKS: [(&str, &[&str]); 7]
+logic::ENGINE_TASKS	pub const ENGINE_TASKS: [(&str, &[&str]); 10]
 logic::EntityVarDef	pub struct EntityVarDef { pub name: String, pub default: Literal }
 logic::EntityVarDef impl Clone	derive(Clone)
 logic::EntityVarDef impl Debug	derive(Debug)
@@ -1994,6 +1995,12 @@ logic::LogicActionTemplate impl Eq	derive(Eq)
 logic::LogicActionTemplate impl PartialEq	derive(PartialEq)
 logic::LogicActionTemplate::set	pub fn set(&self) -> BTreeMap<String, Binding>
 logic::LogicAuthority	pub use LogicAuthority
+logic::LogicCommentFrame	pub struct LogicCommentFrame { pub id: u32, pub title: String, pub pos: [f32; 2], pub size: [f32; 2], pub color: Option<[f32; 4]> }
+logic::LogicCommentFrame impl Clone	derive(Clone)
+logic::LogicCommentFrame impl Debug	derive(Debug)
+logic::LogicCommentFrame impl Deserialize	derive(Deserialize)
+logic::LogicCommentFrame impl PartialEq	derive(PartialEq)
+logic::LogicCommentFrame impl Serialize	derive(Serialize)
 logic::LogicEvent	pub enum LogicEvent { Start, Timer { every_ticks: u32, jitter_ticks: u32 }, BlackboardChanged { key: String }, EntityEvent(String), OnSequenceMarker { sequence: String, marker: String }, OnNetMessage { message: String }, InputAction { action: String } }
 logic::LogicEvent impl Clone	derive(Clone)
 logic::LogicEvent impl Debug	derive(Debug)
@@ -2098,6 +2105,12 @@ logic::LogicReloads::pending	pub fn pending(&self) -> usize
 logic::LogicReloads::push_record	pub fn push_record(&mut self, _: LogicReloadRecord)
 logic::LogicReloads::queue	pub fn queue(&mut self, _: Entity, _: impl Into<String>, _: LogicGraph)
 logic::LogicReloads::reject	pub fn reject(&mut self, _: Entity, _: impl Into<String>, _: impl Into<String>)
+logic::LogicReroute	pub struct LogicReroute { pub from_key: String, pub to_key: String, pub points: Vec<[f32; 2]> }
+logic::LogicReroute impl Clone	derive(Clone)
+logic::LogicReroute impl Debug	derive(Debug)
+logic::LogicReroute impl Deserialize	derive(Deserialize)
+logic::LogicReroute impl PartialEq	derive(PartialEq)
+logic::LogicReroute impl Serialize	derive(Serialize)
 logic::LogicRuleStatus	pub struct LogicRuleStatus { pub name: String, pub fires: u64, pub matches: u64, pub last_fired_tick: Option<u64>, pub cooldown_remaining: u64, pub chain_busy: bool }
 logic::LogicRuleStatus impl Clone	derive(Clone)
 logic::LogicRuleStatus impl Debug	derive(Debug)
@@ -2129,11 +2142,22 @@ logic::MAX_LOCALS	pub const MAX_LOCALS: usize
 logic::MAX_LOGIC_GRAPH_REF_LOG	pub const MAX_LOGIC_GRAPH_REF_LOG: usize
 logic::MAX_LOGIC_RELOAD_LOG	pub const MAX_LOGIC_RELOAD_LOG: usize
 logic::MAX_PENDING_EVENTS	pub const MAX_PENDING_EVENTS: usize
+logic::MAX_RESOLVE_WARNINGS	pub const MAX_RESOLVE_WARNINGS: usize
 logic::MAX_RULES	pub const MAX_RULES: usize
 logic::MAX_SET_ENTRIES	pub const MAX_SET_ENTRIES: usize
 logic::MAX_STATUS_LOCALS	pub const MAX_STATUS_LOCALS: usize
 logic::MAX_TRACE_ENTRIES	pub const MAX_TRACE_ENTRIES: usize
 logic::MAX_WORLD_BOARDS	pub const MAX_WORLD_BOARDS: usize
+logic::RESOLVE_ENTITY_TASK	pub const RESOLVE_ENTITY_TASK: &str
+logic::ResolveEntity	pub struct ResolveEntity { .. }
+logic::ResolveEntity impl BtTask	impl BtTask for ResolveEntity
+logic::ResolveEntity impl Debug	derive(Debug)
+logic::ResolveEntity impl Default	derive(Default)
+logic::ResolveEntityWarnings	pub struct ResolveEntityWarnings { .. }
+logic::ResolveEntityWarnings impl Debug	derive(Debug)
+logic::ResolveEntityWarnings impl Default	derive(Default)
+logic::ResolveEntityWarnings impl Resource	derive(Resource)
+logic::ResolveEntityWarnings::logged	pub fn logged(&self) -> u64
 logic::RuleDef	pub struct RuleDef { pub name: String, pub event: LogicEvent, pub priority: i32, pub cooldown_ticks: u32, pub condition: Condition, pub actions: Vec<ActionDef> }
 logic::RuleDef impl Clone	derive(Clone)
 logic::RuleDef impl Debug	derive(Debug)
@@ -2146,6 +2170,7 @@ logic::WorldVarDef impl Debug	derive(Debug)
 logic::WorldVarDef impl Deserialize	derive(Deserialize)
 logic::WorldVarDef impl PartialEq	derive(PartialEq)
 logic::WorldVarDef impl Serialize	derive(Serialize)
+logic::entity_by_guid	pub fn entity_by_guid(_: &mut World, _: Guid) -> Option<Entity>
 logic::input_action_event	pub fn input_action_event(_: &str) -> String
 logic::integration_action	pub fn integration_action(_: &str) -> Option<&'static LogicActionTemplate>
 logic::logic_graph_ref_migration_sources	pub fn logic_graph_ref_migration_sources() -> Vec<u32>
@@ -2153,6 +2178,7 @@ logic::logic_graph_ref_schema_fingerprint	pub fn logic_graph_ref_schema_fingerpr
 logic::logic_migration_sources	pub fn logic_migration_sources() -> Vec<u32>
 logic::logic_schema_fingerprint	pub fn logic_schema_fingerprint() -> String
 logic::net_message_event	pub fn net_message_event(_: &str) -> String
+logic::register_resolve_entity	pub fn register_resolve_entity(_: &mut BtTaskRegistry)
 logic::sequence_marker_event	pub fn sequence_marker_event(_: &str, _: &str) -> String
 logic_edit	pub mod logic_edit
 logic_edit::COLUMN_WIDTH	pub const COLUMN_WIDTH: f32
@@ -2171,7 +2197,7 @@ logic_edit::LogicBatchError impl Clone	derive(Clone)
 logic_edit::LogicBatchError impl Debug	derive(Debug)
 logic_edit::LogicBatchError impl Eq	derive(Eq)
 logic_edit::LogicBatchError impl PartialEq	derive(PartialEq)
-logic_edit::LogicGraphDoc	pub struct LogicGraphDoc { pub description: String, pub seed: u64, pub locals: Vec<LocalDef>, pub world: Vec<String>, pub entity_vars: Vec<EntityVarDef>, pub world_vars: Vec<WorldVarDef>, pub nodes: BTreeMap<NodeId, LogicNode>, pub wires: BTreeMap<NodeId, NodeId>, pub rules: Vec<NodeId>, pub next_id: NodeId }
+logic_edit::LogicGraphDoc	pub struct LogicGraphDoc { pub description: String, pub seed: u64, pub locals: Vec<LocalDef>, pub world: Vec<String>, pub entity_vars: Vec<EntityVarDef>, pub world_vars: Vec<WorldVarDef>, pub nodes: BTreeMap<NodeId, LogicNode>, pub wires: BTreeMap<NodeId, NodeId>, pub rules: Vec<NodeId>, pub next_id: NodeId, pub comment_frames: Vec<LogicCommentFrame>, pub reroutes: Vec<LogicReroute> }
 logic_edit::LogicGraphDoc impl Clone	derive(Clone)
 logic_edit::LogicGraphDoc impl Debug	derive(Debug)
 logic_edit::LogicGraphDoc impl Default	impl Default for LogicGraphDoc
@@ -2982,6 +3008,13 @@ state_tree::Condition impl PartialEq	derive(PartialEq)
 state_tree::Condition impl Serialize	derive(Serialize)
 state_tree::Condition::depth	pub fn depth(&self) -> usize
 state_tree::Condition::eval	pub fn eval(&self, _: &Blackboard) -> bool
+state_tree::ContextBinding	pub enum ContextBinding { Blackboard(String), OwnerField { component: String, field: String } }
+state_tree::ContextBinding impl Clone	derive(Clone)
+state_tree::ContextBinding impl Debug	derive(Debug)
+state_tree::ContextBinding impl Deserialize	derive(Deserialize)
+state_tree::ContextBinding impl Eq	derive(Eq)
+state_tree::ContextBinding impl PartialEq	derive(PartialEq)
+state_tree::ContextBinding impl Serialize	derive(Serialize)
 state_tree::Fallback	pub enum Fallback { Stay, NextEnterable }
 state_tree::Fallback impl Clone	derive(Clone)
 state_tree::Fallback impl Copy	derive(Copy)
@@ -3028,7 +3061,7 @@ state_tree::Selection impl Deserialize	derive(Deserialize)
 state_tree::Selection impl Eq	derive(Eq)
 state_tree::Selection impl PartialEq	derive(PartialEq)
 state_tree::Selection impl Serialize	derive(Serialize)
-state_tree::StateDef	pub struct StateDef { pub name: String, pub children: Vec<String>, pub selection: Selection, pub enter: Condition, pub tasks: Vec<String>, pub transitions: Vec<TransitionDef>, pub weight: f32, pub utility: Option<UtilityDef>, pub enter_set: BTreeMap<String, Literal>, pub fallback: Fallback }
+state_tree::StateDef	pub struct StateDef { pub name: String, pub children: Vec<String>, pub selection: Selection, pub enter: Condition, pub tasks: Vec<String>, pub transitions: Vec<TransitionDef>, pub weight: f32, pub utility: Option<UtilityDef>, pub enter_set: BTreeMap<String, Literal>, pub enter_bind: BTreeMap<String, ContextBinding>, pub fallback: Fallback }
 state_tree::StateDef impl Clone	derive(Clone)
 state_tree::StateDef impl Debug	derive(Debug)
 state_tree::StateDef impl Deserialize	derive(Deserialize)
@@ -3106,6 +3139,7 @@ state_tree::UtilityDef impl Debug	derive(Debug)
 state_tree::UtilityDef impl Deserialize	derive(Deserialize)
 state_tree::UtilityDef impl PartialEq	derive(PartialEq)
 state_tree::UtilityDef impl Serialize	derive(Serialize)
+state_tree::migrate_ron_to_latest	pub fn migrate_ron_to_latest(_: &str) -> Result<String, StateTreeError>
 state_tree::migrate_ron_v1_to_v2	pub fn migrate_ron_v1_to_v2(_: &str) -> Result<String, StateTreeError>
 state_tree::read_state_tree_include	pub fn read_state_tree_include(_: &Path, _: &str) -> Option<String>
 state_tree::state_tree_migration_sources	pub fn state_tree_migration_sources() -> Vec<u32>
@@ -3154,6 +3188,7 @@ state_tree_edit::is_valid	pub fn is_valid(_: &[StIssue]) -> bool
 state_tree_edit::parents	pub fn parents(_: &StateTreeDef) -> BTreeMap<String, Option<String>>
 state_tree_edit::parse_statetree_ron	pub fn parse_statetree_ron(_: &str) -> Result<StateTreeDef, String>
 state_tree_edit::to_canonical_ron	pub fn to_canonical_ron(_: &StateTreeDef) -> Result<String, StEditError>
+state_tree_edit::to_canonical_ron_version	pub fn to_canonical_ron_version(_: &StateTreeDef, _: u32) -> Result<String, StEditError>
 state_tree_edit::validate	pub fn validate(_: &StateTreeDef, _: ValidateOptions<'_>) -> Vec<StIssue>
 task	pub mod task
 task::BtContext	pub use BtContext

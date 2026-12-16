@@ -2158,3 +2158,80 @@ fn coedit_guest_level_switch_then_routed_spawn_before_pump_reverts_to_host_level
     );
     host.call("editor.collab_leave", json!({})).expect("leave");
 }
+
+#[test]
+fn rv2_port_zero_reserves_both_protocols_before_first_tick() {
+    let mut editor = Dispatcher::new();
+    let hosted = editor
+        .call(
+            "editor.collab_host",
+            serde_json::json!({
+                "address": "127.0.0.1:0", "name": "Host"
+            }),
+        )
+        .expect("host");
+    let address: std::net::SocketAddr = hosted["address"]
+        .as_str()
+        .expect("address")
+        .parse()
+        .expect("socket");
+    assert!(
+        std::net::TcpListener::bind(address).is_err(),
+        "TCP reserved before publishing address"
+    );
+    assert!(
+        std::net::UdpSocket::bind(address).is_err(),
+        "UDP reserved before publishing address"
+    );
+    editor
+        .call("editor.collab_leave", serde_json::json!({}))
+        .expect("leave");
+}
+
+#[test]
+fn rv2_leave_before_first_tick_releases_edit_listener() {
+    let mut editor = Dispatcher::new();
+    let hosted = editor
+        .call(
+            "editor.collab_host",
+            serde_json::json!({
+                "address": "127.0.0.1:0", "name": "Host"
+            }),
+        )
+        .expect("host");
+    let address: std::net::SocketAddr = hosted["address"]
+        .as_str()
+        .expect("address")
+        .parse()
+        .expect("socket");
+    editor
+        .call("editor.collab_leave", serde_json::json!({}))
+        .expect("leave");
+    let _tcp = std::net::TcpListener::bind(address).expect("leave releases reserved TCP listener");
+    let _udp = std::net::UdpSocket::bind(address).expect("leave releases presence socket");
+}
+
+#[test]
+fn rv2_ephemeral_presence_address_keeps_ipv6_scope_and_flow() {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+    let requested = SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        0,
+        17,
+        9,
+    ));
+    assert_eq!(
+        agent::ephemeral_presence_address(requested, 34567),
+        SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            34567,
+            17,
+            9,
+        )),
+        "changing the port retains IPv6 routing information"
+    );
+    assert_eq!(
+        agent::ephemeral_presence_address("127.0.0.1:0".parse().expect("IPv4"), 34567),
+        "127.0.0.1:34567".parse().expect("IPv4 with port")
+    );
+}

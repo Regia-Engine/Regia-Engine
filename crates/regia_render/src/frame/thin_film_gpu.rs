@@ -126,10 +126,19 @@ impl FilmPipes {
         // studio axis (ADR-2308), so both `studio_off` values build the same pipelines: cache them
         // under one key, or a frame whose studio is dormant misses the set `prewarm_thin_film`
         // built. The blocks are the frame's as the film family fits them (ADR-10861; idempotent).
+        let family_extras = crate::family_extras(key.extras, crate::ForwardFamily::ThinFilm).0;
+        // Thin film compiles only `fs_main` and never reads `FORWARD_NO_PANE_TRACE` (ADR-10861),
+        // so in per-frame mode both reflection-occlusion states share one cache key (keeping
+        // `ForwardExtras::ALL` untouched in full mode).
+        let extras = if family_extras == crate::ForwardExtras::ALL {
+            family_extras
+        } else {
+            family_extras.without(crate::ForwardExtras::PANE_TRACE)
+        };
         let key = PipelineKey {
             studio_off: false,
             restir_di: false,
-            extras: crate::family_extras(key.extras, crate::ForwardFamily::ThinFilm).0,
+            extras,
             ..key
         };
         if let Some(set) = self.sets.get(&key) {

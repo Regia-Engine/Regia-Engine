@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! The hitch gate (`specs/27` § 2.4) on DO27's own content: the scripted 60 s soak drive
+//! The hitch gate (`specs/27` § 2.4) on a partner game's own content: the scripted 60 s soak drive
 //! (`lookdev::soak::SoakOptions::MINUTE` — road and boustrophedon, camera cuts, time-of-day
 //! jumps, VFX and decals) through the full runtime frame on both maps, measured after warm-up.
 //!
@@ -10,7 +10,7 @@
 //! floor is quiet (`lookdev::soak::cpu_floor`); on a shared build machine they are printed, not gated.
 //! The same drive on the bare frame path (`bare`: no prewarm, sky in the frame) must fail.
 //!
-//! Needs `REGIA_DO27_CONTENT` and a hardware GPU; skips otherwise.
+//! Needs `REGIA_PARTNER_CONTENT` and a hardware GPU; skips otherwise.
 //! `vfarm.sh --gpu bench --content -- cargo test --release -p lookdev --test hitch_soak -- --nocapture`
 
 use lookdev::Planet;
@@ -19,7 +19,7 @@ use lookdev::look_r2::R2Planets;
 use lookdev::soak::SoakOptions;
 
 fn soak(device: &regia_render::RenderDevice, planet: Planet, bare: bool) -> ChaseRun {
-    let content = lookdev::do27::content_dir().expect("checked by the caller");
+    let content = lookdev::partner::content_dir().expect("checked by the caller");
     let options = ChaseOptions {
         soak: Some(SoakOptions::MINUTE),
         // The spec's 2 s warm-up at the 60 Hz drive step.
@@ -68,9 +68,9 @@ fn robust_failures(run: &ChaseRun) -> Vec<String> {
 }
 
 #[test]
-fn the_do27_soak_drive_does_not_hitch() {
-    if lookdev::do27::content_dir().is_none() {
-        eprintln!("skip: REGIA_DO27_CONTENT is not set");
+fn the_partner_soak_drive_does_not_hitch() {
+    if lookdev::partner::content_dir().is_none() {
+        eprintln!("skip: REGIA_PARTNER_CONTENT is not set");
         return;
     }
     let device = runtime_device().unwrap_or_else(|err| panic!("{err}"));

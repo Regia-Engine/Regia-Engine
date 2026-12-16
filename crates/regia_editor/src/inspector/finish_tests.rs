@@ -734,6 +734,111 @@ fn camera_layer_mask_draws_as_a_layer_grid() {
     assert_eq!(world.get::<Camera>(camera).map(|c| c.layer_mask), Some(0b11));
 }
 
+/// INS-04 / P-132: a new point light and a new spot light carry `LightLayers` (every layer), the
+/// Inspector draws that mask as the project's named render-layer grid, Space on a focused cell
+/// is one undo step, and a directional light stays without the component.
+#[test]
+fn light_layer_mask_draws_named_bits_and_undoes() {
+    let root = regia_test_utils::unique_temp_dir("light-layer-grid");
+    let file = root.join("config/render_layers.ron");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+    std::fs::write(
+        &file,
+        "(format_version: 1, layers: [(bit: 0, name: \"World\"), (bit: 3, name: \"Interior\")])",
+    )
+    .expect("file");
+
+    let mut app = app();
+    let world = app.world_mut();
+    world.insert_resource(crate::agent_ext::EditorProject {
+        root: Some(root.clone()),
+    });
+    let point = crate::shapes::create_kind(world, "point_light", None).expect("point light");
+    assert_eq!(
+        world
+            .get::<regia_render::LightLayers>(point)
+            .map(|layers| layers.mask),
+        Some(u32::MAX),
+        "a new point light carries the render-layer mask, every layer on"
+    );
+    let spot = crate::shapes::create_kind(world, "spot_light", None).expect("spot light");
+    assert_eq!(
+        world
+            .get::<regia_render::LightLayers>(spot)
+            .map(|layers| layers.mask),
+        Some(u32::MAX)
+    );
+    let sun = crate::shapes::create_kind(world, "directional_light", None).expect("sun");
+    assert!(
+        world.get::<regia_render::LightLayers>(sun).is_none(),
+        "a directional light has no layer mask"
+    );
+    // Leave only the point light on the undo stack so the next steps are the mask, then its create.
+    assert!(crate::command::undo_world(world));
+    assert!(crate::command::undo_world(world));
+    assert!(world.get::<PointLight>(point).is_some());
+    assert!(
+        world.get_entity(spot).is_err(),
+        "undoing the spot's create despawns it"
+    );
+
+    let mut selection = Selection::default();
+    selection.select(point, crate::selection::SelectMode::Replace);
+    world.insert_resource(selection);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let ctx = egui::Context::default();
+    let tree = open(&ctx, world, "LightLayers", "mask: World");
+    for cell in ["mask: World", "mask: Interior", "mask: Layer 1", "mask: Layer 31"] {
+        assert!(has(&tree, cell), "{cell} in {:?}", texts(&tree));
+    }
+    assert!(
+        tab_to(&ctx, world, "mask: Layer 1"),
+        "a light-mask cell takes keyboard focus"
+    );
+    frame(&ctx, world, vec![key(egui::Key::Space, egui::Modifiers::NONE)]);
+    frame(&ctx, world, Vec::new());
+    let cleared = !(1u32 << 1);
+    assert_eq!(
+        world
+            .get::<regia_render::LightLayers>(point)
+            .map(|layers| layers.mask),
+        Some(cleared)
+    );
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth + 1,
+        "the mask edit is one undo step"
+    );
+    assert!(crate::command::undo_world(world));
+    assert_eq!(
+        world
+            .get::<regia_render::LightLayers>(point)
+            .map(|layers| layers.mask),
+        Some(u32::MAX)
+    );
+    assert!(
+        world.get::<PointLight>(point).is_some(),
+        "undo of the mask keeps the light"
+    );
+    assert!(crate::command::undo_world(world));
+    assert!(
+        world.get::<PointLight>(point).is_none(),
+        "the older undo removes the created light and its mask together"
+    );
+    assert!(crate::command::redo_world(world));
+    let masks: Vec<u32> = world
+        .query::<&regia_render::LightLayers>()
+        .iter(world)
+        .map(|layers| layers.mask)
+        .collect();
+    assert_eq!(
+        masks,
+        vec![u32::MAX],
+        "redo restores the light with every layer on"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `editor.color_eyedropper`: arms and asks for the pixel, reports pending until the read-back
 /// arrives, then `last` holds the color written; refusals for a non-color field and bad params.
 #[test]

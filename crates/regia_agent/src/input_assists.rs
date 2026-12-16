@@ -166,11 +166,26 @@ fn snapshot(world: &World) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // Frame-level: the actions whose trigger fired on any evaluation of the frame just run,
+    // including a fire that a later fixed step of the same frame has already moved past.
+    let triggered_this_frame: Vec<&str> = world
+        .get_resource::<Actions>()
+        .map(|actions| {
+            actions
+                .player(0)
+                .states
+                .iter()
+                .filter(|(_, s)| s.triggered_this_frame())
+                .map(|(name, _)| name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     json!({
         "assists": assists,
         "players": live.map(|l| keyed_json(&l.players)).unwrap_or(json!({})),
         "gamepads": live.map(|l| keyed_json(&l.gamepads)).unwrap_or(json!({})),
         "toggled_on": toggled_on,
+        "triggered_this_frame": triggered_this_frame,
         "live": live.is_some(),
         "persisted": world.contains_resource::<GameSettings>(),
     })
@@ -285,7 +300,54 @@ mod tests {
         assert_eq!(out["assists"], json!({}));
         assert_eq!(out["live"], json!(false));
         assert_eq!(out["persisted"], json!(false));
+        assert_eq!(out["triggered_this_frame"], json!([]));
         assert!(world.get_resource::<InputAssists>().is_none());
+    }
+
+    /// A `Hold` that fires on the first of a frame's two fixed steps (30 Hz frames, 60 Hz steps)
+    /// reads `Ongoing` by the end of the frame; `triggered_this_frame` lists it on that frame only.
+    #[test]
+    fn dispatched_assists_lists_a_hold_fired_mid_frame_once() {
+        use regia_app::prelude::*;
+        use regia_input::{ActionKind, Binding, InputConfig, InputPlugin, InputSource, Trigger};
+
+        let mut listed_frames = 0;
+        for steps_to_fire in 10..14u32 {
+            let threshold = steps_to_fire as f32 / 60.0 - 0.001;
+            let config = InputConfig::new().action("Charge", ActionKind::Button).binding(
+                Binding::new("Charge", InputSource::key("KeyH")).with_trigger(Trigger::Hold(threshold)),
+            );
+            let mut app = App::new();
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f64(1.0 / 30.0),
+            ));
+            let mut fixed = FixedTime::default();
+            fixed.hz = 60.0;
+            app.insert_resource(fixed);
+            app.add_plugins(InputPlugin::new(config));
+            app.insert_resource(crate::safety::AgentPermissions::default());
+            app.world_mut().write_message(regia_platform::KeyboardInput {
+                window: Entity::PLACEHOLDER,
+                physical_key: "KeyH".into(),
+                logical_key: "KeyH".into(),
+                state: regia_platform::ButtonState::Pressed,
+                repeat: false,
+                timestamp: regia_platform::InputTimestamp::ZERO,
+            });
+            let mut frames = 0;
+            for _ in 0..20 {
+                app.update();
+                let out = crate::dispatch::call_in_process(app.world_mut(), "input.assists", json!({}))
+                    .expect("dispatch")
+                    .expect("read");
+                if out["triggered_this_frame"] == json!(["Charge"]) {
+                    frames += 1;
+                }
+            }
+            assert_eq!(frames, 1, "Hold({threshold}) is listed on one frame");
+            listed_frames += frames;
+        }
+        assert_eq!(listed_frames, 4);
     }
 
     #[test]

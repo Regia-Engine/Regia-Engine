@@ -897,3 +897,9 @@ editor.logic_hover
 editor.logic_new_handler {"node": 1.0, "name": "<name>"}
 logic.list
 ```
+
+## Effect input actions
+
+`logic::SetEffectInput` and `logic::ClearEffectInput` are engine tasks, not presentation actions. They push an order onto the target entity (the graph's entity when `target` is omitted). The client drain writes that order onto the effect copy's runtime layer. They do not edit the effect asset.
+
+`logic::SetEffectInput` takes `input` (name), `value` (a finite float, an integer whose magnitude is at most 2^24, or a Vec3 stored as RGB with alpha 1) and optional `blend_s` (seconds, finite and >= 0, default 0; a float blend). `logic::ClearEffectInput` takes `input` and optional `target`. A bad value, a non-finite number, an integer past 2^24, or a target that is not a live entity fails the task and pushes no order.

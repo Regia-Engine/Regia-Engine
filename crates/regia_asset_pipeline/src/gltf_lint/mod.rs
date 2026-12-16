@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Read-only glTF geometry and rig diagnostics (ADR-8068).
 //!
-//! The coincident predicate is rewritten from DO27 `tools/coincident_tris.py`,
-//! lines 1–123, d6ed37677 (regia-absorb-1).
-//! Generic inspection requirements: `art/generators/regia_validate_glb.py`, lines
-//! 96–155, same pin. No asset-kind thresholds or game identifiers are used.
+//! Geometry and rig inspection use caller-provided thresholds and policy.
 //! See `docs/provenance.md` and `book/agents/gltf-lint.md`.
 //!
 //! Diagnostics use source-local meters, before import scale or axis conversion.

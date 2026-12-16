@@ -286,7 +286,7 @@ fn sample(world: &mut World, parent: Entity, kind: &str, checked: bool) -> Resul
     def.interactable = true;
     match kind {
         "Toggle" => def.widget = Some(WidgetDef::Toggle(checked)),
-        "List" => def.widget = Some(WidgetDef::List(3, 32.0)),
+        "List" => def.widget = Some(WidgetDef::List(3, 32.0, Default::default())),
         "Tabs" => {
             def.widget = Some(WidgetDef::TabBar(
                 vec!["First".into(), "Second".into()],

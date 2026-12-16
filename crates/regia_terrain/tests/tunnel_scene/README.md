@@ -1,7 +1,7 @@
 # Tunnel acceptance scene
 
 One synthetic scene that exercises the tunnel features together, so "a tunnel is one tested set" can be
-shown with saved frames and numbers. It runs on lavapipe with no DO27 content.
+shown with saved frames and numbers. It runs on lavapipe with no partner content.
 
 ```
 cargo test -p regia_terrain --test tunnel_scene                      # the asserted properties

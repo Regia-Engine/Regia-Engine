@@ -126,6 +126,150 @@ fn interpolate(left: &CurveKey, right: &CurveKey, t: f32, span: f32) -> f32 {
     }
 }
 
+/// What a curve evaluates to before its first key or after its last key (ANI-02, ADR-14432).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash, Reflect)]
+#[reflect(Default)]
+pub enum CurveExtrapolation {
+    /// Hold the first or last key's value.
+    #[default]
+    Hold,
+    /// Continue along the boundary segment's tangent/slope.
+    Linear,
+    /// Repeat the keyed span `[t0, t1]` periodically.
+    Loop,
+    /// Repeat the keyed span periodically, offsetting each cycle by `v_last - v_first`.
+    LoopWithOffset,
+    /// Mirror the keyed span on alternating cycles.
+    PingPong,
+}
+
+impl CurveExtrapolation {
+    /// `true` for [`CurveExtrapolation::Hold`] (the default, omitted on serialization).
+    #[must_use]
+    pub fn is_hold(&self) -> bool {
+        matches!(self, Self::Hold)
+    }
+
+    /// Stable lowercase spelling (`hold`, `linear`, `loop`, `loop_with_offset`, `ping_pong`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Linear => "linear",
+            Self::Loop => "loop",
+            Self::LoopWithOffset => "loop_with_offset",
+            Self::PingPong => "ping_pong",
+        }
+    }
+
+    /// Parses either lowercase or PascalCase spelling.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "hold" | "Hold" => Some(Self::Hold),
+            "linear" | "Linear" => Some(Self::Linear),
+            "loop" | "Loop" => Some(Self::Loop),
+            "loop_with_offset" | "LoopWithOffset" => Some(Self::LoopWithOffset),
+            "ping_pong" | "PingPong" => Some(Self::PingPong),
+            _ => None,
+        }
+    }
+}
+
+/// The boundary of a keyed curve, as [`extrapolate`] needs it: first and last key times and
+/// values, and the slope the curve leaves each end with (0 after a step segment, the secant
+/// after a linear one, the key's tangent after a cubic one).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CurveEnds {
+    /// Time of the first key.
+    pub first_time: f32,
+    /// Time of the last key.
+    pub last_time: f32,
+    /// Value of the first key.
+    pub first_value: f32,
+    /// Value of the last key.
+    pub last_value: f32,
+    /// Slope (value per second) the curve has at its first key, used by `Linear` before it.
+    pub first_slope: f32,
+    /// Slope (value per second) the curve has at its last key, used by `Linear` after it.
+    pub last_slope: f32,
+}
+
+/// Value of a keyed curve at `t` outside `[ends.first_time, ends.last_time]` under `mode`.
+///
+/// This is the one extrapolation function every curve kind samples through (curve tables, clip
+/// curves and property tracks, sequencer channels and editor curves). `inside` samples the
+/// curve at a time inside its keyed range; the repeating modes fold `t` into that range and call
+/// it once.
+///
+/// - `Hold` returns the boundary key's value.
+/// - `Linear` continues from the boundary key along its slope.
+/// - `Loop` repeats the keyed span; `LoopWithOffset` also adds `n * (last - first)` on the
+///   `n`-th repetition (negative before the first key); `PingPong` plays every odd repetition
+///   backwards.
+///
+/// The repetition count and the folded time are computed in f64: an f32 quotient far from the
+/// keys rounds to the wrong repetition, and every f32 at or above 2^24 is even, which would
+/// freeze ping-pong on one direction. A curve whose span is zero (one key) is constant, as is
+/// every mode for a non-finite `t` (the nearer boundary value; NaN gives the first value).
+///
+/// ```
+/// use regia_animation::curve::{CurveEnds, CurveExtrapolation, extrapolate};
+///
+/// // A ramp from 0 at t = 1 to 2 at t = 3, sampled 0.5 s past its end.
+/// let ends = CurveEnds { first_time: 1.0, last_time: 3.0, first_value: 0.0, last_value: 2.0, first_slope: 1.0, last_slope: 1.0 };
+/// let ramp = |t: f32| t - 1.0;
+/// assert_eq!(extrapolate(3.5, ends, CurveExtrapolation::Hold, ramp), 2.0);
+/// assert_eq!(extrapolate(3.5, ends, CurveExtrapolation::Linear, ramp), 2.5);
+/// assert_eq!(extrapolate(3.5, ends, CurveExtrapolation::Loop, ramp), 0.5);
+/// assert_eq!(extrapolate(3.5, ends, CurveExtrapolation::LoopWithOffset, ramp), 2.5);
+/// assert_eq!(extrapolate(3.5, ends, CurveExtrapolation::PingPong, ramp), 1.5);
+/// ```
+pub fn extrapolate(
+    t: f32,
+    ends: CurveEnds,
+    mode: CurveExtrapolation,
+    inside: impl FnOnce(f32) -> f32,
+) -> f32 {
+    let CurveEnds {
+        first_time: t0,
+        last_time: t1,
+        first_value: v0,
+        last_value: v1,
+        first_slope,
+        last_slope,
+    } = ends;
+    let before = t.is_nan() || t < t0;
+    let boundary = if before { v0 } else { v1 };
+    let span = t1 - t0;
+    if !t.is_finite() || !span.is_finite() || span <= 0.0 {
+        return boundary;
+    }
+    match mode {
+        CurveExtrapolation::Hold => boundary,
+        CurveExtrapolation::Linear => {
+            if before {
+                v0 + first_slope * (t - t0)
+            } else {
+                v1 + last_slope * (t - t1)
+            }
+        }
+        CurveExtrapolation::Loop | CurveExtrapolation::LoopWithOffset | CurveExtrapolation::PingPong => {
+            let offset = f64::from(t) - f64::from(t0);
+            let span64 = f64::from(span);
+            let loops = (offset / span64).floor();
+            let local = (offset - loops * span64).clamp(0.0, span64) as f32;
+            match mode {
+                CurveExtrapolation::LoopWithOffset => {
+                    (f64::from(inside(t0 + local)) + loops * (f64::from(v1) - f64::from(v0))) as f32
+                }
+                CurveExtrapolation::PingPong if loops.rem_euclid(2.0) == 1.0 => inside(t1 - local),
+                _ => inside(t0 + local),
+            }
+        }
+    }
+}
+
 /// A named float curve: keys sorted by location.
 ///
 /// Reflected (KI-ED-026): a component field of this type shows the Inspector's curve editor.
@@ -134,6 +278,12 @@ fn interpolate(left: &CurveKey, right: &CurveKey, t: f32, span: f32) -> f32 {
 pub struct Curve {
     /// Keys, sorted by `location`.
     pub keys: Vec<CurveKey>,
+    /// Behavior before the first key (ANI-02; default [`CurveExtrapolation::Hold`]).
+    #[serde(default, skip_serializing_if = "CurveExtrapolation::is_hold")]
+    pub pre: CurveExtrapolation,
+    /// Behavior after the last key (ANI-02; default [`CurveExtrapolation::Hold`]).
+    #[serde(default, skip_serializing_if = "CurveExtrapolation::is_hold")]
+    pub post: CurveExtrapolation,
 }
 
 impl From<Vec<CurveKey>> for Curve {
@@ -142,7 +292,11 @@ impl From<Vec<CurveKey>> for Curve {
             key.location = finite_location(key.location);
         }
         sort_keys(&mut keys);
-        Self { keys }
+        Self {
+            keys,
+            pre: CurveExtrapolation::Hold,
+            post: CurveExtrapolation::Hold,
+        }
     }
 }
 
@@ -200,9 +354,8 @@ impl Curve {
         self.keys.last().map_or(0.0, |k| k.location)
     }
 
-    /// Value at `location`: clamps to the first/last key outside the key range; 0 when empty.
-    #[must_use]
-    pub fn value_at(&self, location: f32) -> f32 {
+    /// Value inside `[first.location, last.location]`.
+    fn sample_in_range(&self, location: f32) -> f32 {
         let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
             return 0.0;
         };
@@ -221,6 +374,86 @@ impl Curve {
             return right.value;
         }
         interpolate(left, right, (location - left.location) / span, span)
+    }
+
+    fn boundary_slopes(&self) -> (f32, f32) {
+        if self.keys.len() < 2 {
+            return (0.0, 0.0);
+        }
+        let s0 = {
+            let a = &self.keys[0];
+            let b = &self.keys[1];
+            let span = b.location - a.location;
+            match a.kind {
+                CurveKeyKind::Constant => 0.0,
+                CurveKeyKind::Linear => {
+                    if span > 0.0 {
+                        (b.value - a.value) / span
+                    } else {
+                        0.0
+                    }
+                }
+                CurveKeyKind::Cubic { right_tangent, .. } => right_tangent,
+            }
+        };
+        let n = self.keys.len();
+        let s1 = {
+            let a = &self.keys[n - 2];
+            let b = &self.keys[n - 1];
+            let span = b.location - a.location;
+            match (a.kind, b.kind) {
+                (CurveKeyKind::Constant, _) => 0.0,
+                (CurveKeyKind::Linear, _) => {
+                    if span > 0.0 {
+                        (b.value - a.value) / span
+                    } else {
+                        0.0
+                    }
+                }
+                (CurveKeyKind::Cubic { .. }, CurveKeyKind::Cubic { left_tangent, .. }) => left_tangent,
+                (CurveKeyKind::Cubic { .. }, _) => 0.0,
+            }
+        };
+        (s0, s1)
+    }
+
+    /// Value at `location`, applying [`Self::pre`] before the first key and [`Self::post`] after
+    /// the last key (default `Hold` clamps to the boundary keys); 0 when empty.
+    #[must_use]
+    pub fn value_at(&self, location: f32) -> f32 {
+        let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
+            return 0.0;
+        };
+        if location.is_nan() {
+            return first.value;
+        }
+        if location < first.location || location > last.location {
+            let mode = if location < first.location {
+                self.pre
+            } else {
+                self.post
+            };
+            return extrapolate(location, self.ends(), mode, |t| self.sample_in_range(t));
+        }
+        self.sample_in_range(location)
+    }
+
+    /// The boundary keys and slopes [`extrapolate`] continues this curve from (all zero when
+    /// empty).
+    #[must_use]
+    pub fn ends(&self) -> CurveEnds {
+        let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
+            return CurveEnds::default();
+        };
+        let (first_slope, last_slope) = self.boundary_slopes();
+        CurveEnds {
+            first_time: first.location,
+            last_time: last.location,
+            first_value: first.value,
+            last_value: last.value,
+            first_slope,
+            last_slope,
+        }
     }
 
     /// `[min_location, min_value, max_location, max_value]`, measured by sampling each segment
@@ -288,6 +521,8 @@ impl Curve {
         match track {
             TrackCurve::Static(v) => Self {
                 keys: vec![CurveKey::new(0.0, *v, CurveKeyKind::Linear)],
+                pre: CurveExtrapolation::Hold,
+                post: CurveExtrapolation::Hold,
             },
             TrackCurve::Animated { times, values, .. } => Self {
                 keys: times
@@ -295,6 +530,8 @@ impl Curve {
                     .zip(values)
                     .map(|(&t, &v)| CurveKey::new(t, v, CurveKeyKind::Linear))
                     .collect(),
+                pre: CurveExtrapolation::Hold,
+                post: CurveExtrapolation::Hold,
             },
         }
     }

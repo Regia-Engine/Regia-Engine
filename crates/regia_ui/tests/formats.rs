@@ -77,7 +77,7 @@ fn ui_schema_fingerprint_hashes_nested_fields() {
 fn ui_v1_fixture_upgrades_and_round_trips() {
     let v1 = include_str!("fixtures/ui.example.ui.ron");
     let v6 = upgrade_ui_ron(v1, "ui.example.ui.ron").expect("upgrade v1");
-    assert_eq!(v6, v1.replacen("version: 1", "version: 12", 1));
+    assert_eq!(v6, v1.replacen("version: 1", "version: 13", 1));
     let from_v1 = parse_ui_ron(v1, "v1", &UiMigrators::default()).expect("v1 loads");
     let from_v6 = parse_ui_ron(&v6, "v6", &UiMigrators::default()).expect("v6 loads");
     assert_eq!(from_v6.version, UI_RON_VERSION);
@@ -93,7 +93,7 @@ fn ui_v2_fixture_loads_menus() {
     let src = include_str!("fixtures/ui.v2.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v2").expect("upgrade v2"),
-        src.replacen("version: 2", "version: 12", 1),
+        src.replacen("version: 2", "version: 13", 1),
         "v2 -> v3 -> v4 -> v5 -> v6 -> v7 -> v8 -> v9 -> v10 renumbers only"
     );
     let file = parse_ui_ron(src, "ui.v2.example.ui.ron", &UiMigrators::default()).expect("v2 ui");
@@ -130,7 +130,7 @@ fn ui_v5_fixture_loads_backdrop_blur() {
     let src = include_str!("fixtures/ui.v5.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v5").expect("upgrade v5"),
-        src.replacen("version: 5", "version: 12", 1),
+        src.replacen("version: 5", "version: 13", 1),
         "v5 -> v6 -> v7 -> v8 -> v9 -> v10 renumbers only"
     );
     let file = parse_ui_ron(src, "ui.v5.example.ui.ron", &UiMigrators::default()).expect("v5 ui");
@@ -158,7 +158,7 @@ fn ui_v10_fixture_loads_game_widgets() {
     let src = include_str!("fixtures/ui.v10.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v10").expect("upgrade v10"),
-        src.replacen("version: 10", "version: 12", 1),
+        src.replacen("version: 10", "version: 13", 1),
         "only the version number changes"
     );
     let file = parse_ui_ron(src, "ui.v10.example.ui.ron", &UiMigrators::default()).expect("v10 ui");
@@ -207,7 +207,7 @@ fn ui_v11_fixture_loads_text_input_options_and_image_fit() {
     let src = include_str!("fixtures/ui.v11.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v11").expect("upgrade v11"),
-        src.replacen("version: 11", "version: 12", 1),
+        src.replacen("version: 11", "version: 13", 1),
         "v11 -> v12 renumbers only"
     );
     let file = parse_ui_ron(src, "ui.v11.example.ui.ron", &UiMigrators::default()).expect("v11 ui");
@@ -242,17 +242,17 @@ fn ui_v11_fixture_loads_text_input_options_and_image_fit() {
     );
 }
 
-/// The checked-in v12 fixture (the lobby widgets, ADR-10499) loads without migration, keeps the
-/// teams, words and `max_lines`, reads back from the writer's text unchanged, and a version word of
-/// 13 is refused.
+/// The checked-in v12 fixture (the lobby widgets, ADR-10499) loads with only its version number
+/// renumbered to 13 (ADR-14598), keeps the teams, words and `max_lines`, reads back from the
+/// writer's text unchanged, and a version word of 14 is refused.
 #[test]
 fn ui_v12_fixture_loads_lobby_widgets() {
     use regia_ui::authoring::{LobbyRoomDef, LobbyTeamDef};
     let src = include_str!("fixtures/ui.v12.example.ui.ron");
     assert_eq!(
-        upgrade_ui_ron(src, "v12").expect("current"),
-        src,
-        "nothing to migrate"
+        upgrade_ui_ron(src, "v12").expect("upgrade"),
+        src.replacen("version: 12", "version: 13", 1),
+        "the v12 -> v13 step only renumbers"
     );
     let file = parse_ui_ron(src, "ui.v12.example.ui.ron", &UiMigrators::default()).expect("v12 ui");
     assert_eq!(file.version, UI_RON_VERSION);
@@ -299,19 +299,89 @@ fn ui_v12_fixture_loads_lobby_widgets() {
         file,
         "{written}"
     );
-    let v13 = src.replacen("version: 12", "version: 13", 1);
+    let v14 = src.replacen("version: 12", "version: 14", 1);
     assert!(
-        upgrade_ui_ron(&v13, "v13").is_err(),
-        "a v13 file is from the future"
+        upgrade_ui_ron(&v14, "v14").is_err(),
+        "a v14 file is from the future"
     );
-    assert!(parse_ui_ron(&v13, "v13", &UiMigrators::default()).is_err());
+    assert!(parse_ui_ron(&v14, "v14", &UiMigrators::default()).is_err());
     // The v11 → v12 step renumbers: the same file stamped v11 without the v12 widgets upgrades
     // with only its version changed.
     let v11 = "(\n    version: 11, // kept\n    root: (children: [(name: \"go\", widget: button)]),\n)\n";
     assert_eq!(
         upgrade_ui_ron(v11, "v11").expect("upgrade"),
-        v11.replacen("version: 11", "version: 12", 1)
+        v11.replacen("version: 11", "version: 13", 1)
     );
+}
+
+/// The checked-in v13 fixture (ADR-14598) reads a list's authored selection and a text input's
+/// named filter, the two-element `list` keeps no selection, the writer leaves a default selection
+/// out and writes `named(..)` back, and the writer's text reads back to an equal tree.
+#[test]
+fn ui_v13_fixture_loads_list_selection_and_named_filters() {
+    use regia_ui::authoring::{ListSelectModeDef, ListSelectionDef, TextFilterDef};
+    let src = include_str!("fixtures/ui.v13.example.ui.ron");
+    assert_eq!(UI_RON_VERSION, 13);
+    assert_eq!(
+        upgrade_ui_ron(src, "v13").expect("current"),
+        src,
+        "a current file is unchanged"
+    );
+    let file = parse_ui_ron(src, "ui.v13.example.ui.ron", &UiMigrators::default()).expect("v13 ui");
+    let kids = &file.root.children;
+    let list = |i: usize| match &kids[i].widget {
+        Some(WidgetDef::List(count, height, selection)) => (*count, *height, selection.clone()),
+        other => panic!("child {i}: {other:?}"),
+    };
+    assert_eq!(list(0), (20, 24.0, ListSelectionDef::default()));
+    assert_eq!(
+        list(1).2,
+        ListSelectionDef {
+            mode: ListSelectModeDef::Single,
+            selected: vec![4]
+        }
+    );
+    assert_eq!(list(2).2.mode, ListSelectModeDef::Multi);
+    assert_eq!(list(2).2.selected, [0, 2, 5]);
+    assert!(
+        list(0).2.to_selection().is_none(),
+        "no element, no runtime selection"
+    );
+    let filter = |i: usize| match &kids[i].widget {
+        Some(WidgetDef::TextInput(_, _, options)) => options.filter.clone(),
+        other => panic!("child {i}: {other:?}"),
+    };
+    assert_eq!(filter(3), TextFilterDef::Named("hex".to_owned()));
+    assert_eq!(filter(4).name(), Some("clan_tag"));
+    assert_eq!(
+        filter(3).to_filter(),
+        regia_ui::InputFilter::Any,
+        "no registry: any text"
+    );
+
+    let written = write_ui_ron(&file).expect("writes");
+    assert!(
+        written.contains("list(20, 24.0)"),
+        "a default selection is left out: {written}"
+    );
+    // The pretty writer puts one index per line; compare without whitespace.
+    let compact: String = written.split_whitespace().collect();
+    assert!(compact.contains("selected:[0,2,5,]"), "{written}");
+    assert!(written.contains("named(\"hex\")"), "{written}");
+    assert_eq!(
+        parse_ui_ron(&written, "written", &UiMigrators::default()).expect("back"),
+        file,
+        "{written}"
+    );
+    // A selection element with a field the format does not have is refused, not ignored.
+    let typo = src.replacen("selected: [4]", "chosen: [4]", 1);
+    assert!(parse_ui_ron(&typo, "typo", &UiMigrators::default()).is_err());
+    // The same document stamped v12 (whose readers refuse version 13) migrates by renumbering.
+    let v12 = src.replacen("version: 13", "version: 12", 1);
+    assert_eq!(upgrade_ui_ron(&v12, "v12").expect("upgrade"), src);
+    let v14 = src.replacen("version: 13", "version: 14", 1);
+    let err = parse_ui_ron(&v14, "v14", &UiMigrators::default()).expect_err("from the future");
+    assert!(err.to_string().contains("version 14"), "{err}");
 }
 
 /// The checked-in v3 fixture (view-model bindings, two-way mode, invert, commands) upgrades by
@@ -321,7 +391,7 @@ fn ui_v3_fixture_loads_bindings_and_commands() {
     let src = include_str!("fixtures/ui.v3.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v3").expect("upgrade v3"),
-        src.replacen("version: 3", "version: 12", 1),
+        src.replacen("version: 3", "version: 13", 1),
         "v3 -> v9 -> v10 renumbers only"
     );
     let file = parse_ui_ron(src, "ui.v3.example.ui.ron", &UiMigrators::default()).expect("v3 ui");
@@ -354,7 +424,7 @@ fn ui_v4_fixture_loads_text_effects() {
     let src = include_str!("fixtures/ui.v4.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v4").expect("upgrade v4"),
-        src.replacen("version: 4", "version: 12", 1),
+        src.replacen("version: 4", "version: 13", 1),
         "v4 -> v5 -> v6 -> v7 -> v8 -> v9 -> v10 renumbers only"
     );
     let file = parse_ui_ron(src, "ui.v4.example.ui.ron", &UiMigrators::default()).expect("v4 ui");
@@ -400,7 +470,7 @@ fn ui_v6_fixture_loads_repeat_and_converters() {
     let src = include_str!("fixtures/ui.v6.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v6").expect("upgrade v6"),
-        src.replacen("version: 6", "version: 12", 1),
+        src.replacen("version: 6", "version: 13", 1),
         "v6 -> v7 -> v8 -> v9 -> v10 renumbers only"
     );
     let file = parse_ui_ron(src, "ui.v6.example.ui.ron", &UiMigrators::default()).expect("v6 ui");
@@ -513,7 +583,7 @@ fn write_ui_ron_round_trips_every_fixture() {
             text,
             "fixture {i}: stable bytes"
         );
-        assert!(text.contains("version: 12"), "{text}");
+        assert!(text.contains("version: 13"), "{text}");
     }
 }
 
@@ -525,7 +595,7 @@ fn ui_v7_fixture_loads_group_opacity_clips_and_masks() {
     let src = include_str!("fixtures/ui.v7.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v7").expect("upgrade v7"),
-        src.replacen("version: 7", "version: 12", 1),
+        src.replacen("version: 7", "version: 13", 1),
         "v7 -> v8 -> v9 -> v10 renumbers only (ADR-3147, ADR-3148, ADR-2958)"
     );
     let file = parse_ui_ron(src, "ui.v7.example.ui.ron", &UiMigrators::default()).expect("v7 ui");
@@ -623,7 +693,7 @@ fn ui_v9_fixture_names_pictures_by_asset_and_icon() {
     let src = include_str!("fixtures/ui.v9.example.ui.ron");
     assert_eq!(
         upgrade_ui_ron(src, "v9").expect("upgrade v9"),
-        src.replacen("version: 9", "version: 12", 1),
+        src.replacen("version: 9", "version: 13", 1),
         "v9 -> v10 renumbers only (ADR-2958)"
     );
     let file = parse_ui_ron(src, "ui.v9.example.ui.ron", &UiMigrators::default()).expect("v9 ui");
@@ -688,7 +758,7 @@ fn ui_v9_fixture_names_pictures_by_asset_and_icon() {
     // An old file migrates and round-trips; its raw-id mask stays a raw id.
     let v7 = include_str!("fixtures/ui.v7.example.ui.ron");
     let upgraded = upgrade_ui_ron(v7, "v7").expect("upgrade");
-    assert_eq!(upgraded, v7.replacen("version: 7", "version: 12", 1));
+    assert_eq!(upgraded, v7.replacen("version: 7", "version: 13", 1));
     let old = parse_ui_ron(&upgraded, "v7", &UiMigrators::default()).expect("v7 as v9");
     assert_eq!(old.root.children[1].mask.as_ref().and_then(|m| m.image), Some(7));
     assert!(regia_ui::ui_asset_dependencies(&old).is_empty());

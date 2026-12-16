@@ -331,13 +331,13 @@ impl WheelJoint {
         let arm_a = d + r_a;
         let (s_ax, s_bx) = (arm_a.cross(m_a.cx), r_b.cross(m_a.cx));
         let (s_ay, s_by) = (arm_a.cross(m_a.cy), r_b.cross(m_a.cy));
-        let (s_az, s_bz) = (arm_a.cross(m_a.cz), r_b.cross(m_a.cz));
+        let (s_az, s_b_z) = (arm_a.cross(m_a.cz), r_b.cross(m_a.cz));
 
         let susp = self.suspension_impulse();
         let (ly, lz) = (self.linear_impulse.x, self.linear_impulse.y);
         let linear = blend3(susp, m_a.cx, ly, m_a.cy, lz, m_a.cz);
         let angular_a = blend3(susp, s_ax, ly, s_ay, lz, s_az);
-        let angular_b = blend3(susp, s_bx, ly, s_by, lz, s_bz);
+        let angular_b = blend3(susp, s_bx, ly, s_by, lz, s_b_z);
         let angular = self.angular_total(quat_a, quat_b, &m_a, &m_b);
 
         a.v = mul_sub(a.v, p.inv_mass_a, linear);
@@ -371,7 +371,7 @@ impl WheelJoint {
         let arm_a = d + r_a;
         let (s_ax, s_bx) = (arm_a.cross(m_a.cx), r_b.cross(m_a.cx));
         let (s_ay, s_by) = (arm_a.cross(m_a.cy), r_b.cross(m_a.cy));
-        let (s_az, s_bz) = (arm_a.cross(m_a.cz), r_b.cross(m_a.cz));
+        let (s_az, s_b_z) = (arm_a.cross(m_a.cz), r_b.cross(m_a.cz));
 
         let translation = m_a.cx.dot(d);
         let (cs, ss, steering_axis) = steering(&m_a, &m_b);
@@ -523,8 +523,8 @@ impl WheelJoint {
             let v_rel = ((vel.v_b + vel.w_b.cross(r_b)) - vel.v_a) - vel.w_a.cross(r_a + d);
             let (m_sum, i_a, i_b) = (p.inv_mass_a + p.inv_mass_b, p.inv_i_a, p.inv_i_b);
             let kyy = m_sum + s_ay.dot(i_a.mul_v(s_ay)) + s_by.dot(i_b.mul_v(s_by));
-            let kyz = s_ay.dot(i_a.mul_v(s_az)) + s_by.dot(i_b.mul_v(s_bz));
-            let kzz = m_sum + s_az.dot(i_a.mul_v(s_az)) + s_bz.dot(i_b.mul_v(s_bz));
+            let kyz = s_ay.dot(i_a.mul_v(s_az)) + s_by.dot(i_b.mul_v(s_b_z));
+            let kzz = m_sum + s_az.dot(i_a.mul_v(s_az)) + s_b_z.dot(i_b.mul_v(s_b_z));
             let k = Matrix2 {
                 cx: Vec2::new(kyy, kyz),
                 cy: Vec2::new(kyz, kzz),
@@ -538,7 +538,7 @@ impl WheelJoint {
             vel.v_a = mul_sub(vel.v_a, p.inv_mass_a, linear);
             vel.w_a -= i_a.mul_v(s_ay.scale(delta.x) + s_az.scale(delta.y));
             vel.v_b = mul_add(vel.v_b, p.inv_mass_b, linear);
-            vel.w_b += i_b.mul_v(s_by.scale(delta.x) + s_bz.scale(delta.y));
+            vel.w_b += i_b.mul_v(s_by.scale(delta.x) + s_b_z.scale(delta.y));
         }
 
         a.v = vel.v_a;
@@ -548,6 +548,14 @@ impl WheelJoint {
     }
 
     /// The linear impulse magnitude (Box3D's `b3GetWheelJointForce` before the `inv_h` scale).
+    /// World-space linear impulse (`N*s`): suspension along frame A's x axis and the two
+    /// side rows along its y and z axes, from the frames prepared at the start of the last step.
+    pub(crate) fn linear_impulse_vec(&self, p: &Prep) -> Vec3 {
+        let m_a = p.frame_a.q.to_matrix();
+        let (ly, lz) = (self.linear_impulse.x, self.linear_impulse.y);
+        super::blend3(self.suspension_impulse(), m_a.cx, ly, m_a.cy, lz, m_a.cz)
+    }
+
     pub(crate) fn linear_impulse(&self) -> f32 {
         let s = self.suspension_impulse();
         crate::linalg::sqrt(

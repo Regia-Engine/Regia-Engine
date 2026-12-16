@@ -569,6 +569,27 @@ pub fn for_asset_kind(kind: &str) -> IconId {
         .map_or(IconId::File, |(_, id)| *id)
 }
 
+/// The icon of a project-relative asset path: the specific authoring open kind
+/// (`crate::asset_open::kind_of`) when it is not the generic `"viewer"` catch-all, else the
+/// search asset type (`crate::asset_search::asset_type`), else `"viewer"`, else [`IconId::File`].
+#[must_use]
+pub fn for_asset_path(path: &str) -> IconId {
+    let open = crate::asset_open::kind_of(path);
+    if let Some(kind) = open
+        && kind.name != "viewer"
+    {
+        return for_asset_kind(kind.name);
+    }
+    let ty = crate::asset_search::asset_type(path);
+    if ty != "other" {
+        return for_asset_kind(ty);
+    }
+    if let Some(kind) = open {
+        return for_asset_kind(kind.name);
+    }
+    IconId::File
+}
+
 /// The asset kinds [`for_asset_kind`] maps, and their icons.
 pub const ASSET_KIND_ICONS: &[(&str, IconId)] = &[
     // `asset_search::asset_type`.
@@ -583,6 +604,7 @@ pub const ASSET_KIND_ICONS: &[(&str, IconId)] = &[
     ("material_graph", IconId::Material),
     ("material_function", IconId::Material),
     ("material_instance", IconId::Material),
+    ("shared_material_values", IconId::Material),
     ("anim_graph", IconId::Anim),
     ("procgen_graph", IconId::Graph),
     ("ability", IconId::Star),
@@ -591,6 +613,7 @@ pub const ASSET_KIND_ICONS: &[(&str, IconId)] = &[
     ("montage", IconId::Sequence),
     ("sequence", IconId::Sequence),
     ("shot_list", IconId::Sequence),
+    ("render_queue", IconId::Sequence),
     ("ui_layout", IconId::UiLayout),
     ("ui_animation", IconId::UiMotion),
     ("sound_cue", IconId::AudioGraph),
@@ -651,6 +674,73 @@ pub fn family_color(
             readable_on(saturate(authored, saturation), panel, over(tokens.text, panel))
         }
     }
+}
+
+/// High-contrast fallback foreground for a background `bg` (opaque).
+fn fallback_text(bg: Color32) -> Color32 {
+    if relative_luminance(bg) >= 0.5 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Resolves an authored icon or kind color against an actual surface fill `bg` and its foreground
+/// `text`: swaps dark-authored colors to their light partner when `bg` is light, scales saturation
+/// by `saturation`, and enforces [`crate::icon_colors::MIN_ICON_CONTRAST`] against `bg`.
+#[must_use]
+pub fn resolve_color_on(color: Color32, saturation: f32, bg: Color32, text: Color32) -> Color32 {
+    let bg = over(bg, Color32::BLACK);
+    let text = over(text, bg);
+    let fallback = if contrast_ratio(text, bg) >= MIN_ICON_CONTRAST {
+        text
+    } else {
+        fallback_text(bg)
+    };
+    let authored = if relative_luminance(bg) >= 0.5 {
+        light_variant(color)
+    } else {
+        color
+    };
+    readable_on(saturate(authored, saturation), bg, fallback)
+}
+
+/// The color of `family` on a panel surface whose fill is `bg` (composited over `panel`, the
+/// theme's [`ThemeTokens::panel`]) and whose foreground text is `text` (for example, a selected tile
+/// on `selection.bg_fill` with `selection.stroke.color`, or a tinted Outliner row). It takes the
+/// panel color rather than the tokens so a panel can read it once and then borrow the world
+/// mutably while it lays out rows.
+#[must_use]
+pub fn family_color_on(
+    family: IconFamily,
+    panel: Color32,
+    saturation: f32,
+    bg: Color32,
+    text: Color32,
+) -> Color32 {
+    let panel = over(panel, Color32::BLACK);
+    let bg = over(bg, panel);
+    let text = over(text, bg);
+    let Some(dark) = family.dark_color() else {
+        return readable_on(text, bg, fallback_text(bg));
+    };
+    resolve_color_on(dark, saturation, bg, text)
+}
+
+/// The color of `id` on a panel surface with fill `bg` and foreground `text` (see
+/// [`family_color_on`]).
+#[must_use]
+pub fn icon_color_on(id: IconId, panel: Color32, saturation: f32, bg: Color32, text: Color32) -> Color32 {
+    family_color_on(id.family(), panel, saturation, bg, text)
+}
+
+/// The square edge (points) for an icon inside a list or tree row of `row_height`, scaled with
+/// the current text style so it tracks `appearance.ui_scale`.
+#[must_use]
+pub fn row_icon_side(ui: &egui::Ui, row_height: f32) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body)
+        .min(row_height)
+        .max(12.0)
 }
 
 /// The icon saturation the preferences hold ([`SATURATION_PREF`]; 1 without preferences).

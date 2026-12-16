@@ -15,6 +15,11 @@ use crate::protocol::RpcError;
 const UNTRACKED_HINT: &str = "heap bytes per subsystem need regia_core::memory::TaggingAllocator \
                               as the host's #[global_allocator] (dev builds, tests, soaks)";
 
+/// The hint a report carries when the tagging allocator is installed with counting off
+/// (ADR-14509).
+const COUNTING_OFF_HINT: &str = "the TaggingAllocator is installed with counting off; \
+                                 regia_core::memory::enable_counting() turns it on";
+
 /// The baseline `memory.mark` recorded.
 #[derive(Resource, Clone, Copy, Debug)]
 pub(crate) struct MemoryMark {
@@ -98,6 +103,7 @@ pub(crate) fn report(world: &mut World, params: &Value) -> Result<Value, RpcErro
         assets: world
             .get_resource::<regia_asset::AssetServer>()
             .map(regia_asset::AssetServer::memory_by_type),
+        allocator_present: memory::tagging_allocator_present(),
     };
     let mut out = report_json(&inputs);
     add_footprint(&mut out, regia_platform::memory_footprint());
@@ -130,6 +136,8 @@ struct ReportInputs<'a> {
     top: usize,
     /// Loaded count and bytes per asset type (ADR-9740); `None` without an asset server.
     assets: Option<Vec<regia_asset::AssetTypeMemory>>,
+    /// Whether a tagging allocator is installed, counting or not (ADR-14509).
+    allocator_present: bool,
 }
 
 fn report_json(inputs: &ReportInputs<'_>) -> Value {
@@ -235,7 +243,12 @@ fn report_json(inputs: &ReportInputs<'_>) -> Value {
             "tracked": tracked,
             "live_bytes": tracked.then_some(heap.live_bytes),
             "peak_bytes": tracked.then_some(heap.peak_bytes),
-            "hint": (!tracked).then_some(UNTRACKED_HINT),
+            "allocator_present": inputs.allocator_present || tracked,
+            "hint": (!tracked).then_some(if inputs.allocator_present {
+                COUNTING_OFF_HINT
+            } else {
+                UNTRACKED_HINT
+            }),
         },
         "gpu": inputs.gpu.map(|r| json!({
             "available": r.available,
@@ -300,6 +313,7 @@ mod tests {
             mark: None,
             top: 2,
             assets: None,
+            allocator_present: false,
         });
         assert_eq!(v["heap"]["tracked"], true);
         assert_eq!(v["heap"]["live_bytes"], 14_000);
@@ -357,8 +371,10 @@ mod tests {
             mark: None,
             top: 10,
             assets: None,
+            allocator_present: false,
         });
         assert_eq!(v["heap"]["tracked"], false);
+        assert_eq!(v["heap"]["allocator_present"], false);
         assert!(v["heap"]["live_bytes"].is_null());
         assert!(
             v["heap"]["hint"]
@@ -368,6 +384,30 @@ mod tests {
         assert!(v["gpu"].is_null());
         assert!(v["subsystems"][0]["heap_bytes"].is_null());
         assert!(v["subsystems"][0]["gpu_bytes"].is_null());
+    }
+
+    #[test]
+    fn an_allocator_with_counting_off_reports_it_and_how_to_turn_it_on() {
+        let heap = MemorySnapshot::default();
+        let v = report_json(&ReportInputs {
+            heap: &heap,
+            owners: &OwnerSnapshot::default(),
+            gpu: None,
+            ecs: (0, 1, 0),
+            rss: (None, None),
+            mark: None,
+            top: 10,
+            assets: None,
+            allocator_present: true,
+        });
+        assert_eq!(v["heap"]["tracked"], false);
+        assert_eq!(v["heap"]["allocator_present"], true);
+        assert!(v["heap"]["live_bytes"].is_null());
+        assert!(
+            v["heap"]["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("enable_counting"))
+        );
     }
 
     #[test]
@@ -389,6 +429,7 @@ mod tests {
             mark: Some(&mark),
             top: 10,
             assets: None,
+            allocator_present: false,
         });
         assert_eq!(v["since_mark"]["heap_bytes"], 8_000);
         assert_eq!(v["since_mark"]["largest"], "scene");
@@ -431,6 +472,7 @@ mod tests {
             mark: Some(&mark),
             top: 10,
             assets: None,
+            allocator_present: false,
         });
         assert_eq!(v["owners"][0]["name"], "render.shader_modules");
         assert_eq!(v["owners"][0]["subsystem"], "render");
@@ -455,6 +497,7 @@ mod tests {
             mark: None,
             top: 10,
             assets: None,
+            allocator_present: false,
         });
         assert_eq!(v["owners"].as_array().map(Vec::len), Some(0));
     }
@@ -518,6 +561,7 @@ mod tests {
             mark: None,
             top: 0,
             assets: None,
+            allocator_present: false,
         });
         assert_eq!(v["gpu"]["available"], false);
         assert_eq!(v["gpu"]["backend"], "Metal");

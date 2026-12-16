@@ -1,6 +1,6 @@
 # Unit triangle budgets (agents)
 
-DO27 has a frozen triangle table for each unit class. The bench that measures it is a test, not a protocol method:
+A partner game has a frozen triangle table for each unit class. The bench that measures it is a test, not a protocol method:
 `cargo test -p regia_render --test unit_budget --release -- --ignored --nocapture --test-threads=1` (book page
 [Performance & benches](../user-guide/perf-benches.md#the-unit-budget-bench)). It prints one markdown row per case
 and a fitted cost per 100k visible triangles for each path.

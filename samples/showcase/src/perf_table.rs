@@ -361,8 +361,14 @@ fn cell(row: Option<&ViewStats>, pick: impl Fn(&ViewStats) -> String) -> String 
     row.map_or_else(|| "not run".to_owned(), pick)
 }
 
-fn gpu_cell(gpu: Option<&ViewStats>, pick: impl Fn(&ViewStats) -> f64) -> String {
-    gpu.map_or_else(|| "not recorded".to_owned(), |s| format!("{:.2}", pick(s)))
+/// A GPU column: `not run` when the view was not measured, `not recorded` when it was measured
+/// without GPU timestamps.
+fn gpu_cell(stats: Option<&ViewStats>, gpu: Option<&ViewStats>, pick: impl Fn(&ViewStats) -> f64) -> String {
+    match (stats, gpu) {
+        (None, _) => "not run".to_owned(),
+        (Some(_), None) => "not recorded".to_owned(),
+        (Some(_), Some(s)) => format!("{:.2}", pick(s)),
+    }
 }
 
 /// The Markdown table.
@@ -439,8 +445,8 @@ pub fn markdown(stamp: &Stamp, tiers: &[Tier], views: &[View], rows: &[Row]) -> 
                 cell(stats, |s| format!("{:.1}", s.max_fps)),
                 cell(stats, |s| format!("{:.2}", s.p50_ms)),
                 cell(stats, |s| format!("{:.2}", s.p99_ms)),
-                gpu_cell(gpu, |s| s.p50_ms),
-                gpu_cell(gpu, |s| s.p99_ms),
+                gpu_cell(stats, gpu, |s| s.p50_ms),
+                gpu_cell(stats, gpu, |s| s.p99_ms),
                 note
             );
         }
@@ -679,7 +685,7 @@ mod tests {
         let md = markdown(&stamp(), &tiers, &views, &rows);
         assert!(
             md.contains(
-                "| canopy | not run | not run | not run | not run | not run | not run | not recorded | not recorded | dry / run now |"
+                "| canopy | not run | not run | not run | not run | not run | not run | not run | not run | dry / run now |"
             ),
             "{md}"
         );
@@ -724,6 +730,15 @@ mod tests {
         let doc: Value = serde_json::from_str(&json(&s, &tiers, &views, &rows)).unwrap_or_default();
         assert_eq!(doc["rows"][0]["gpu_p99_ms"], 5.5);
         assert_eq!(doc["rows"][1]["gpu_p99_ms"], Value::Null);
+        let untimed = vec![Row {
+            gpu: None,
+            ..rows[0].clone()
+        }];
+        let md = markdown(&s, &tiers, &views, &untimed);
+        assert!(
+            md.contains("| 12.50 | not recorded | not recorded |"),
+            "a measured view without GPU timestamps: {md}"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Planet-shine (look-r2 round 6): a level sky body throws a shadowless directional fill
-//! (Jupiter-shine on Europa, DO27's `fill_lux` 1600). A face in the sun's shadow that
+//! (Jupiter-shine on Europa, a partner game's `fill_lux` 1600). A face in the sun's shadow that
 //! faces the body brightens by exactly the Lambert term `albedo / π · E_fill`; a sun-lit
 //! face turned away from the body does not change.
 

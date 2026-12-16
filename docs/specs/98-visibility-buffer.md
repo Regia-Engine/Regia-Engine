@@ -157,7 +157,7 @@ Unit tests: the uniform and instance layouts against the shader, and the protoco
 reasons (`prepass_occlusion.rs`). Agent tests: get/set, null clears, bad parameters, and the
 missing renderer (`regia_agent/src/occlusion.rs`).
 
-Acceptance on hardware (the maintainers run it; § 9): on a dense DO27 or showcase view, the prepass GPU
+Acceptance on hardware (the maintainers run it; § 9): on a dense a partner game or showcase view, the prepass GPU
 time with the switch on is lower than with it off, and the frames are identical.
 
 ## 8. Visibility buffer by default: what it needs (not built here)

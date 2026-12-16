@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/spectator.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. Named issues: only the vision rules are copied (sees_team, out of lives); the
-// camera half (orbit, tactical clamps, follow, menu keys) belongs to spectator modes and is not
-// duplicated; lives replace the source's clone count; a finished match and a host grant feed
-// regia_framework::fog_view through reveals_every_team without changing that filter's default.
 
 //! Spectator vision.
 //!

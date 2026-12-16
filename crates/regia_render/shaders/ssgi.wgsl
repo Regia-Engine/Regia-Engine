@@ -55,7 +55,7 @@ struct VsOut {
 @group(0) @binding(3) var base_tex: texture_2d<f32>;
 // The glass front layer's transmittance (`lab_forward.wgsl` `front_layer_weight`; 1×1 white
 // without glass): the bounce lights the opaque surface behind a pane, so it is seen through it.
-// Added over the composited frame, it used to show at full strength through dark glass (DO27's
+// Added over the composited frame, it used to show at full strength through dark glass (a partner game's
 // X12 canopy: the cockpit's bounce over the canopy pixels, 2-4x of the glass's own light).
 @group(0) @binding(4) var front_tex: texture_2d<f32>;
 

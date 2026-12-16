@@ -1,7 +1,7 @@
 # Spec 28: Log contract between Regia Engine and its host games
 
-Status: **agreed, 2026-10-14** (Regia Engine draft, DO27 review with amendments (a)–(f) folded in below). Implementation: Regia Engine in a lane after v0.1.8 (target v0.1.9, before the 10-17 alpha),
-DO27 in its own lane. Purpose: tester logs that both sides' tools (Regia Engine `xtask alpha-triage`, DO27's triage)
+Status: **agreed, 2026-10-14** (Regia Engine draft, a partner game review with amendments (a)–(f) folded in below). Implementation: Regia Engine in a lane after v0.1.8 (target v0.1.9, before the 10-17 alpha),
+a partner game in its own lane. Purpose: tester logs that both sides' tools (Regia Engine `xtask alpha-triage`, a partner game's triage)
 read without guessing, and that answer "what went wrong on this PC" in minutes.
 
 Ground truth used for this draft: the first Windows tester logs (v0.0.4 on v0.1.6), the owner's 10-hour session,
@@ -30,7 +30,7 @@ Unchanged split, one addition:
 - Engine targets stay stable: `regia::session`, `regia::boot`, `regia::frame_summary`, `regia::hitch`,
   `regia::gpu_error`, `regia::device_lost`, `regia::surface`, `regia::problems`, `regia::stream`, plus the
   new `regia::phase` (§ 3) and `regia::exit` (§ 5).
-- Game targets stay under the game's prefix (`do27::…`).
+- Game targets stay under the game's prefix (`partner::…`).
 
 ## 3. Phase markers (new, shared target `regia::phase`)
 One event per transition, `data`: `{phase, name?, ms?, …}`. Engine-emitted (it knows them) and host-emitted
@@ -65,7 +65,7 @@ Example:
 {
   "schema": 1,
   "regia": {"version": "0.1.9", "git": "…", "profile": "release"},
-  "host": {"app": "do27", "version": "0.0.5", "git": "…", "build": "high"},
+  "host": {"app": "partner", "version": "0.0.5", "git": "…", "build": "high"},
   "system": {"os": "Windows 11 25H2", "cpu": "AMD Ryzen 7 7800X3D", "cpu_threads": 16, "ram_gb": 32,
              "gpu": "NVIDIA GeForce RTX 4080", "vendor": "0x10de", "driver": "617.42", "backend": "vulkan", "vram_gb": 16},
   "display": {"width": 3440, "height": 1440, "refresh_hz": 144, "mode": "fullscreen", "present": "immediate", "hdr": true},
@@ -90,13 +90,13 @@ Example:
 4. `summary.json` writer (§ 4), called from the clean exit (ADR-188) after the last frame summary; path from
    `TelemetryOptions` (default: same folder and stem as the JSONL sink).
 5. The frame profiler (per-system and host spans) on by default in `DefaultPlugins`; a host that installs its own
-   subscriber gets a one-line warning if the layer is missing. Default host-span prefix: the executable's file stem (lower-cased, non-alphanumerics become `_`) followed by `::`, plus `do27::`; a stem that starts with `regia` or a well-known dependency's name (`wgpu`, `tracing`, …) gives none (ADR-194, ADR-5630); a launcher whose binary name differs from the game crate calls `regia_core::profiling::set_host_span_prefixes` with the crate path.
+   subscriber gets a one-line warning if the layer is missing. Default host-span prefix: the executable's file stem (lower-cased, non-alphanumerics become `_`) followed by `::`, plus `partner::`; a stem that starts with `regia` or a well-known dependency's name (`wgpu`, `tracing`, …) gives none (ADR-194, ADR-5630); a launcher whose binary name differs from the game crate calls `regia_core::profiling::set_host_span_prefixes` with the crate path.
 6. `regia::exit` event with the clean-exit step timings (ADR-188).
 7. Already in v0.1.8: stall and hitch durations are real (no longer clamped at 250 ms); shader summary line.
 8. Privacy: user home paths in engine messages are written as `~` (e.g. `C:\Users\<name>\…` → `~\…`).
 9. `alpha-triage`: reads `summary.json`, nested `data`, and `regia::phase`.
 
-## 6. DO27 changes (accepted by DO27; lane LOG_LAYOUT_1014)
+## 6. A partner game changes (accepted by a partner game; lane LOG_LAYOUT_1014)
 1. Stall-watchdog stack samples go **only** into the stall bundle (`stall-*/`), not the main `.log`/`.jsonl`
    (the owner's 10-hour session had thousands of "stack … repeated Nx" lines).
 2. Emit `menu_ready`, `match_start`/`match_end` (with map `name`) and the map name for `scene_load_start` through
@@ -104,9 +104,9 @@ Example:
 3. Fill `summary.json`'s `host` section through `TelemetryHost` (app, version, git, build tier).
 4. Include `summary.json` in the log-upload zip and name the zip with its stem.
 5. Repeated warnings (e.g. the texture-budget warning) once per change, not every few seconds.
-6. Keep `do27::header` and `regia::session` consistent; drop fields that duplicate the engine's.
+6. Keep `partner::header` and `regia::session` consistent; drop fields that duplicate the engine's.
 
-DO27 also keeps one JSONL (its own targets `do27::net`, `audio`, `sim_audit`, `match` next to the engine's), makes the
+A partner game also keeps one JSONL (its own targets `partner::net`, `audio`, `sim_audit`, `match` next to the engine's), makes the
 human `.log` a concise events view, scrubs home paths in its own messages, and writes the `regia::phase` shape itself
 behind one function until v0.1.9's `regia_telemetry::phase` exists.
 

@@ -480,6 +480,18 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     /// The server stamped a tick sync (ADR-8889): only then does this client send its own clock
     /// stamps, so a server without the clock lane never sees one.
     server_stamps: bool,
+    /// The newest tick timeline a tick sync carried (ADR-14597); `None` until a server that
+    /// skipped ticks sends one.
+    tick_timeline: Option<u8>,
+    /// The tick of the sync that moved this client onto `tick_timeline`. Server ticks
+    /// never move backward, so a sync of an earlier tick is from before that timeline began.
+    tick_timeline_from: u64,
+    /// Tick syncs that moved the estimate to a new timeline at once.
+    clock_reanchors: u64,
+    /// Test hook: parse tick syncs as a client built before the timeline byte, which ignores
+    /// the trailing byte.
+    #[cfg(test)]
+    pub(crate) legacy_tick_sync: bool,
     server_input_buffer_ticks: usize,
     last_heard_ms: u64,
     /// When this end's startup grace began (ADR-11739): the first send of this attempt's
@@ -626,6 +638,11 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             next_clock_ms: None,
             pending_clock: None,
             server_stamps: false,
+            tick_timeline: None,
+            tick_timeline_from: 0,
+            clock_reanchors: 0,
+            #[cfg(test)]
+            legacy_tick_sync: false,
             server_input_buffer_ticks: 64,
             last_heard_ms: 0,
             joined_ms: 0,
@@ -873,10 +890,12 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// Estimated server tick at `now_ms`: the tick the server will be on when a packet sent now
     /// arrives, from an NTP-style filter over the last eight tick syncs (spec 120 § 9.1,
     /// ADR-8077): the least delayed sync sets the offset, plus half the round-trip time bounded to
-    /// the server input horizon with room for two lead ticks. The estimate never moves backward:
-    /// it slews by at most 5 % toward a new offset and steps forward only over 8 ticks
-    /// ([`NetClient::clock_resyncs`]). Stamp inputs [`NetClient::input_lead_ticks`] ahead of it,
-    /// or use [`NetClient::due_input_ticks`].
+    /// the server input horizon with room for two lead ticks. It slews by at most 5 % toward a
+    /// new offset and steps forward only over 8 ticks ([`NetClient::clock_resyncs`]). It moves
+    /// backward only after the server's tick syncs fell silent and the server came back more
+    /// than 8 ticks behind it (a server that stopped ticking for a while): then it steps back to
+    /// the server once ([`NetClient::clock_steps_back`]). Stamp inputs
+    /// [`NetClient::input_lead_ticks`] ahead of it, or use [`NetClient::due_input_ticks`].
     ///
     /// On a symmetric path this is the tick the server is on now: the way to the server is the
     /// lead's to cover, and the server's feedback sets it. Right after the accept, before the
@@ -896,10 +915,76 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         }
     }
 
+    /// Tick syncs that re-anchored the tick estimate because the server skipped ticks
+    /// (`NetServer::skip_ticks`, ADR-14597). Not counted in [`NetClient::clock_resyncs`].
+    pub fn clock_reanchors(&self) -> u64 {
+        self.clock_reanchors
+    }
+
+    /// One tick sync of `tick` on `timeline` (`None` for a sync without one), arrived at `now`.
+    ///
+    /// A sync on a newer timeline than the last one seen re-anchors the estimate at once (in
+    /// either direction) instead of slewing: the server skipped ticks. A sync on an older timeline,
+    /// or without one after one was seen, describes the server before the skip, a reordered or
+    /// delayed copy, and is dropped. On one timeline the filter takes the sync as before.
+    ///
+    /// The one-byte timeline wraps, so its difference alone cannot order two timelines 128 or
+    /// more skips apart (a client that heard no sync across that many). The tick settles it: a
+    /// different timeline whose tick is past the one that began the current timeline is newer,
+    /// and one whose tick is before it is older.
+    pub(crate) fn on_tick_sync(&mut self, tick: u64, timeline: Option<u8>, now: u64) {
+        let newer = match (timeline, self.tick_timeline) {
+            (None, None) => false,
+            (Some(_), None) => true,
+            (None, Some(_)) => return,
+            (Some(t), Some(seen)) => match t.wrapping_sub(seen) {
+                0 => false,
+                _ if tick < self.tick_timeline_from => return,
+                1..=127 => true,
+                _ if tick > self.tick_timeline_from => true,
+                _ => return,
+            },
+        };
+        // Never far ahead of the clock: one forged sync of `u64::MAX` would freeze the estimate,
+        // and the server would drop every later input as far-future. A skip may lead further on
+        // a sealed link, where only the server can send a sync. A reordered (older) sync is only a
+        // more delayed sample, which the filter passes over; on one timeline the estimate moves
+        // backward only after a silence of the syncs (`ClockFilter`).
+        let guarded = !(newer && self.is_sealed());
+        if guarded && sync_too_far(tick, self.estimated_server_tick(now), self.tick_rate_hz) {
+            self.totals.malformed += 1;
+            return;
+        }
+        if newer {
+            self.tick_timeline = timeline;
+            self.tick_timeline_from = tick;
+            if self.clock.is_some() {
+                self.clock_reanchors += 1;
+            }
+            self.reanchor_clock(tick, now);
+        }
+        let one_way = self.clock_one_way_ms();
+        let poll_gap_ms = self.prev_poll_ms.map_or(0, |prev| now.saturating_sub(prev));
+        if let Some(clock) = self.clock.as_mut() {
+            clock.on_sync_with_poll_gap(tick, now, one_way, poll_gap_ms);
+        }
+    }
+
     /// Times the tick estimate stepped forward over 8 ticks instead of slewing (a resync, spec
     /// 120 § 9.1). The first eight syncs after connecting anchor the clock and are not counted.
     pub fn clock_resyncs(&self) -> u64 {
         self.clock.as_ref().map_or(0, ClockFilter::resyncs)
+    }
+
+    /// Times the tick estimate stepped back to the server's tick instead of slewing (spec 120
+    /// § 9.1): the server's tick syncs fell silent while the client was polling for longer than
+    /// their usual spacing plus 8 ticks, and once the clock filter's eight steady post-silence
+    /// syncs replaced the window the server was more than 8 ticks behind the estimate (it stopped
+    /// ticking and carried on from the tick it stopped at). Slewing back at 5 % took twenty times
+    /// the silence. Syncs queued while the client was not polling coalesce in one poll and do not
+    /// trigger a backward step (ADR-15913).
+    pub fn clock_steps_back(&self) -> u64 {
+        self.clock.as_ref().map_or(0, ClockFilter::steps_back)
     }
 
     /// Ticks ahead of [`NetClient::estimated_server_tick`] to stamp inputs (spec 120 § 9.2,
@@ -923,7 +1008,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// Ticks to sample and send inputs for now: every tick after the last one this returned, up
     /// to `estimated_server_tick(now_ms) + input_lead_ticks()`, so a raised lead or a clock step
     /// leaves no gap and no tick is stamped twice. Empty when no new tick is due (the server
-    /// clock has not moved a tick, or the lead dropped). Call once per frame and
+    /// clock has not moved a tick, the lead dropped, or the estimate stepped back: the ticks up to
+    /// the last one returned were sent already and are not stamped again). Call once per frame and
     /// [`NetClient::send_input`] each tick:
     /// `for tick in client.due_input_ticks(now_ms) { client.send_input(tick, sample())?; }`.
     pub fn due_input_ticks(&mut self, now_ms: u64) -> std::ops::Range<u64> {
@@ -954,6 +1040,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             unacked_inputs: u32::try_from(self.inputs.len()).unwrap_or(u32::MAX),
             input_copies: self.input_copies,
             input_send_interval: self.input_cadence.interval,
+            clock_reanchors: self.clock_reanchors,
         })
     }
 
@@ -2528,22 +2615,19 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                     Ok(tick) => {
                         // The server's clock stamp after the tick (ADR-8182). A server that sends
                         // none (an older build) gets no clock stamps back (ADR-8889).
+                        let mut timeline = None;
                         if let Ok(sent_ms) = r.u32() {
                             self.quality.on_stamp(sent_ms, now);
                             self.server_stamps = true;
-                        }
-                        // Never far ahead of the clock: one forged sync of `u64::MAX` would freeze
-                        // the estimate, and the server would drop every later input as
-                        // far-future. A reordered (older) sync is only a more delayed sample,
-                        // which the filter passes over; the estimate never moves backward.
-                        if sync_too_far(tick, self.estimated_server_tick(now), self.tick_rate_hz) {
-                            self.totals.malformed += 1;
-                        } else {
-                            let one_way = self.clock_one_way_ms();
-                            if let Some(clock) = self.clock.as_mut() {
-                                clock.on_sync(tick, now, one_way);
+                            // The tick timeline, sent once the server has skipped ticks
+                            // (ADR-14597).
+                            timeline = r.u8().ok();
+                            #[cfg(test)]
+                            if self.legacy_tick_sync {
+                                timeline = None;
                             }
                         }
+                        self.on_tick_sync(tick, timeline, now);
                         None
                     }
                     Err(e) => Some(e),
@@ -2963,6 +3047,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             resume_refusals: std::collections::BTreeMap::new(),
             quality: self.quality(),
             spectators: None,
+            password_backoff: None,
+            tick_timeline: self.tick_timeline,
         }
     }
 

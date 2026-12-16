@@ -76,13 +76,76 @@ wgpu-hal = { path = "/abs/regia-engine-0.8.1/vendor/wgpu-hal" }
 (relative to the manifest, as above), a `git:` engine gives the same `git = "…", tag = "…"` as the dependencies (Cargo
 finds the crate by name in the repository), and a `registry:` engine, or a `path:` engine without that `vendor/`
 directory, removes the line. Only `naga` and `wgpu-hal` lines whose path ends in `vendor/<crate>`, or that name any
-git source, are touched: a path patch to a copy of your own elsewhere stays, a git patch to a fork does not. `upgrade-project` does not add the table to a project that lacks it.
+git source, are touched: a path patch to a copy of your own elsewhere stays, a git patch to a fork does not.
 
-Without the table the game still builds and runs on upstream wgpu-hal: the DX12 shader disk cache is off
+`upgrade-project --write` adds the table, or its missing `naga` and `wgpu-hal` lines, to a game's root `Cargo.toml`
+that lacks them (ADR-14451). The source is `--engine` when given, else the project's own engine dependencies: a path
+engine gets `path = "<engine>/vendor/<crate>"` (relative to the project, and only for a `vendor/` copy that exists),
+a git engine gets `git = "…"` with the same `tag`, `branch` or `rev` as the dependencies, and a registry engine gets
+nothing and the warning `engine_patch_registry`. Engine dependencies that name more than one source add nothing. A
+crate the table already patches, from any source (a fork) or under another name (`package = "naga"`), keeps its line. The plan entry is `engine_patch_table`.
+
+Without the table a native build of the game stops in `regia_render`'s build script (ADR-14772): the vendored
+`wgpu-hal` and `naga` each carry a Cargo `links` key, so the script sees when either came from crates.io, and Cargo
+shows a build-script panic even for a git or registry dependency, where it hides warnings. The error starts with
+`engine_patch_table_missing`, lists what the game would lose (the DX12 shader disk cache, the Metal and Vulkan backend
+fixes, the pipeline observer of packaging capture, the naga ray-query SPIR-V fix), and gives the fix: run
+`regia upgrade-project --write`, or paste the table in its path or git form (the git form uses the same tag or rev as
+the game's `regia` dependency). wasm32 builds never stop (no wgpu-hal there).
+
+A game that must build on the crates.io copies turns on `regia`'s `upstream-wgpu-hal` feature
+(`regia_render/upstream-wgpu-hal`). The build then goes on as before: the DX12 shader disk cache is off
 (`dxil_cache_report()` and the agent's `dx12_shader_cache` are null), the vendored backend fixes are missing, and the
-renderer logs a warning at device creation. `regia_render::pipeline_cache::vendored_wgpu_hal()` reports which one the
-build has. `cargo xtask downstream-check [--target T] [--build]` builds a game outside the engine checkout without
-and with the table, to catch a build that only works inside the engine workspace.
+renderer logs a warning at device creation. `regia_render::pipeline_cache::WGPU_HAL_SOURCE` and `NAGA_SOURCE`
+(`"vendored"` or `"upstream"`) report which copies the build has, and so do the `wgpu_hal` and `naga` fields of
+`render.get_capabilities` and `editor.system_info`:
+
+```json
+{"method": "render.get_capabilities", "params": {}}
+```
+
+answers, among its other fields, `"wgpu_hal": "vendored", "naga": "vendored"`.
+
+`cargo xtask downstream-check [--target T] [--keep]` checks the engine the way a user's game consumes it (ADR-14840).
+It runs `regia new` (`--template`, `blank` by default) into a scratch directory outside the checkout, then:
+
+| Step | Passes when |
+|---|---|
+| `generate` | `regia new` succeeds. A probe binary is added to the game crate (`src/bin/regia_vendored_probe.rs`) whose constant assertion compiles only when `vendored_wgpu_hal()` is true. |
+| `check` | `cargo check -p <game>` succeeds in its own target directory (`cargo xwin check` for a `*-windows-msvc` `--target`). A build on upstream wgpu-hal fails here, also on cross targets, and the line says `vendored_wgpu_hal_missing`. |
+| `doctor` | `regia doctor --platform project --json` lists no failed check. |
+| `upgrade` | On a copy without the root `[patch.crates-io]` and without the `.cargo/config.toml` `[env]` table, `regia upgrade-project --write` puts both back and `check` passes again. |
+
+A failed run ends with `downstream_check_failed: <steps>`; `downstream_disk_low` when the scratch file system has less
+than `--min-free-gib` (20) free, `downstream_engine_invalid` for a `git:` engine. The scratch directory (project, copy
+and target) is deleted unless `--keep`. `--seed DIR` starts the target as a reflink copy
+of `DIR` (or moves `DIR` in on a file system without reflinks) and moves the target back there at the end, so the
+next run is warm. `--regia EXE` picks the `regia` binary
+(default: this checkout's debug build, built when missing). `--scratch-games [--mode plain|opt-out|patched|all] [--build]
+[--engine git:<url>#<rev>]` builds the three hand-written scratch games instead: without the table cargo must fail
+with `engine_patch_table_missing` and the fix, with the opt-out it must build (and with `--build` report both crates
+`false`), and with the table it must build (both `true`).
+
+### The root `.cargo/config.toml`
+
+Cargo also reads `.cargo/config.toml` `[env]` only from the directory a build starts in, so the engine's own config
+never reaches a game either. Every template's `.cargo/config.toml` ends with the engine's per-target `CXXFLAGS_<target>`
+lines (`regia_templates::ENGINE_CXXFLAGS`, ADR-7878; Linux, Windows, Android, macOS, iOS and the iOS Simulator): the C++ crates the engine builds (`astcenc` among them) then
+cook the same bytes on every host as the engine. The same file carries the privacy path remaps
+(`--remap-path-prefix`, the builder's home directory last, ADR-10370).
+
+`upgrade-project --write` brings a game's root config up to that (ADR-14451). It creates the file when it is missing;
+otherwise it keeps every key of the game's and adds only what is missing:
+
+| Plan entry (`kind`) | Added | Left alone |
+|---|---|---|
+| `cxxflags_env` | the missing `CXXFLAGS_<target>` lines, under the game's `[env]` header or as a new `[env]` table | a `CXXFLAGS_<target>` the game set to another value, in the underscore or the hyphen form (`cc` reads the hyphen form first): kept, and reported as `cxxflags_differs`; a config with a plain `CXXFLAGS`, `TARGET_CXXFLAGS` or `HOST_CXXFLAGS` in `[env]`, which `cc` stops reading for a target once `CXXFLAGS_<target>` is set: `cxxflags_manual` |
+| `path_remap` | the template's remap block with this home directory, when the config has no `--remap-path-prefix` | a config with `[build] rustflags` or its own `rustflags` for a target (Cargo would ignore one or the other): `path_remap_manual` |
+
+A legacy `.cargo/config` (no `.toml`, which Cargo reads first) or a config that cannot be read as UTF-8 text or does not parse is not edited
+(`cxxflags_manual`, `path_remap_manual`). The root `Cargo.toml` and an existing config get a `.bak`; a second run
+changes nothing. Games made with `regia new` already have all of this, and their dependencies build at `opt-level = 2`
+in dev builds (`[profile.dev.package."*"]`), which Cargo also reads only from the root manifest.
 
 ## Cargo.lock
 
@@ -139,6 +202,11 @@ Every document has `schema`, `kind`, `ok` and `problems` (`[{ code, severity, me
   (the table cannot be extended by a text edit; add `winresource`, `png` and `toml` by hand). A dry
   run describes the plan; `--write` prints the same document after writing. A refusal prints it with `ok: false`
   and writes nothing.
+  `root_settings` (ADR-14451, empty outside a game's build root): `{ kind: "engine_patch_table", file: "Cargo.toml",
+  status, crates, reason }` (`add`, `current`, `registry`, `skipped` with the `reason`, `manual`), `{ kind:
+  "cxxflags_env", file: ".cargo/config.toml", status, keys: [{ key, value, status, found }] }` (block `add`,
+  `current` or `manual`; each key `add`, `current` or `cxxflags_differs` with the game's value in `found`) and `{ kind:
+  "path_remap", file, status }` (`add`, `current`, `manual`).
 
 ## Codes
 
@@ -161,6 +229,10 @@ Lowercase ASCII, digits and `_`; stable.
 | `engine_pin_empty` | warning | `--engine` was given, but the project has no engine dependency. |
 | `engine_lock_differs` | warning | The project's `Cargo.lock` locks third-party packages to versions the `--engine` path's lock does not have. |
 | `engine_sources_mixed` | warning | Engine crates come from more than one source. |
+| `engine_patch_registry` | warning | The engine comes from a registry, which ships no `vendor/` tree: the root `Cargo.toml` gets no `naga`/`wgpu-hal` patch lines and the game builds upstream wgpu-hal. |
+| `engine_patch_manual` | warning | The root `[patch.crates-io]` is written as dotted keys or an inline table, or the root `Cargo.toml` does not parse: add the lines by hand. |
+| `cxxflags_differs` | warning | The game's `.cargo/config.toml` sets a `CXXFLAGS_<target>` to another value than the engine's; it is kept. |
+| `cxxflags_manual`, `path_remap_manual` | warning | The root `.cargo/config.toml` block cannot be added by a text edit (the message says why). |
 | `engine_root_invalid` | error | `--engine` for `package` has no `[workspace.package] version`. |
 | `release_dirty` | error | The checkout has uncommitted changes to tracked files. |
 | `release_exists` | error | The release directory already exists. |

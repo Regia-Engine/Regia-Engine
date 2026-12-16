@@ -934,8 +934,10 @@ impl OceanGpu {
         self.sim.as_ref().map_or(0, |s| s.size)
     }
 
-    /// Picks the frame's ocean and sets its simulation up. `tier_size` is the tier's map size (0:
-    /// none); the ocean's own [`FftOcean::grid`] goes first where the device can run it.
+    /// Picks the frame's ocean and sets its simulation up. `tier_size` is the frame tier's map
+    /// size (0: none); the ocean's own [`FftOcean::grid`] goes first where the device can run it.
+    /// A body whose drawn tier under `plugin_tier` draws no ocean ([`WaterBody::drawn_tier`]) is
+    /// left to its swell.
     pub fn select(
         &mut self,
         device: &wgpu::Device,
@@ -943,6 +945,7 @@ impl OceanGpu {
         bodies: &[WaterBody],
         slots: &[Option<u32>],
         tier_size: u32,
+        plugin_tier: WaterTier,
     ) {
         let mut selection = OceanSelection::default();
         let mut chosen: Option<FftOcean> = None;
@@ -952,6 +955,10 @@ impl OceanGpu {
                 let (Some(slot), Some(ocean)) = (slot, body.active_ocean()) else {
                     continue;
                 };
+                if body.drawn_tier(plugin_tier).ocean_size() == 0 {
+                    selection.dropped += 1;
+                    continue;
+                }
                 if chosen.is_none()
                     && let Err(error) =
                         check_ocean_grid(&limits, ocean.size_on(tier_size), has_history(ocean))

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Classify package files from strace text.
 //!
-//! Requirements: DO27's open-trace classifier (regia-absorb-4, commit c9513623f),
-//! rewritten in Rust from its requirements. The tool only reads.
+//! The tool only reads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

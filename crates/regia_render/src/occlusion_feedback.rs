@@ -3,7 +3,7 @@
 //! (`docs/specs/14-scene-and-framework.md` § A1, ADR-7255; per view and clusters, ADR-7286).
 //!
 //! The depth prepass's two-phase cull (`crate::prepass_occlusion`, ADR-1887) writes one indirect
-//! command per depth instance and phase; an instance count of 0 in both phases means the GPU
+//! command per cull entry and phase; an instance count of 0 in both phases means the GPU
 //! drew it in neither: outside the frustum or behind what the frame already drew. When a
 //! renderer holds an [`OcclusionFeedback`] ([`crate::FrameRenderer::set_occlusion_feedback`]),
 //! each main-view frame that culls in two phases copies the command words into one of three
@@ -27,8 +27,16 @@
 //! completed when frame N's culling ran: frame N − 1 when the GPU kept up, older under a deeper
 //! queue (never newer). A mesh uncovered on frame N reads true from frame N + 1 at the earliest;
 //! one that just went behind an occluder stays true for the same lag. Keys of objects neither
-//! cull holds (blended draws, persistent instance sets, CPU-path frames) are never in the result,
-//! so those stay frustum-only (conservative).
+//! cull holds (persistent instance sets, CPU-path frames, a blended draw without a safe bound)
+//! are never in the result, so those stay frustum-only (conservative).
+//!
+//! **Blended draws (ADR-10182 (5)).** A blended draw writes no depth and has no prepass
+//! instance; the two-phase cull tests its bound as an entry after the depth instances that no
+//! depth pass draws, so its key is in the result when both phases find it hidden. Draws of the
+//! order-independent transparency pass are tested the same way. Not tested, so frustum-only: an
+//! x-ray draw (it draws with its depth test off, through whatever hides it), a sky-layer draw
+//! (drawn at the far plane, so its world bound does not predict its pixels) and a blended draw
+//! without a safe bound. A renderer without a feedback handle adds no such entries.
 //!
 //! **Views (ADR-7286).** Each window view the renderer culls has its own ring of slots and its
 //! own result, keyed by the view's index in `ExtractedFrame::views`: the host names the view
@@ -91,8 +99,9 @@ struct Slot {
     staging: Option<wgpu::Buffer>,
     /// Bytes the copy filled (phase 1, then phase 2 when it ran; or the cluster bit words).
     filled: u64,
-    /// Forward: per depth instance, in cull-list order, its object key and whether its bound
-    /// passed the CPU frustum test (only those can be occluded).
+    /// Forward: per cull entry (the depth instances, then the blended draws' test entries), in
+    /// cull-list order, its object key and whether its bound passed the CPU frustum test (only
+    /// those can be occluded).
     keys: Vec<(u64, bool)>,
     /// Clusters: per instance, its object key, first visibility bit and bit count.
     ranges: Vec<(u64, u32, u32)>,

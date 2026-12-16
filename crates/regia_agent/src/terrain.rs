@@ -23,7 +23,7 @@ use regia_framework::season::{FoliageKind, SeasonLook, SeasonState};
 use regia_terrain::{
     Brush, BrushMode, BrushShape, BrushTarget, HoleShape, HolesMask, ScatterCasterHint, ScatterControl,
     ScatterSeason, Terrain, TerrainEdits, TerrainHoles, TerrainPaint, TerrainStrokeLog, TerrainVtHandle,
-    VirtualTextureSettings, WaterPlane, apply_stroke, holes_ron_path, load_holes_ron,
+    VirtualTextureSettings, WaterPlane, apply_stroke_masked, holes_ron_path, load_holes_ron,
 };
 use serde_json::{Value, json};
 
@@ -367,7 +367,7 @@ fn number(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
 fn stroke_brush(params: &Value) -> Result<Brush, RpcError> {
     let mode = params.get("mode").and_then(Value::as_str).ok_or_else(|| {
         RpcError::invalid_params(
-            "`mode` is required: raise | lower | flatten | assign | smooth | noise | ramp | paint",
+            "`mode` is required: raise | lower | flatten | assign | smooth | noise | ramp | paint | thermal_erosion | hydraulic_erosion",
         )
     })?;
     let strength = number(params, "strength")?.unwrap_or(1.0);
@@ -456,9 +456,50 @@ fn stroke_brush(params: &Value) -> Result<Brush, RpcError> {
             };
             brush.alpha = opacity(strength);
         }
+        "thermal_erosion" => {
+            use regia_terrain::brush::erosion::{
+                DEFAULT_EROSION_ITERATIONS, DEFAULT_THERMAL_TALUS, MAX_EROSION_ITERATIONS,
+            };
+            let talus = number(params, "talus")?.unwrap_or(DEFAULT_THERMAL_TALUS);
+            let iterations = crate::params::opt_u64(params, "iterations")?
+                .unwrap_or(u64::from(DEFAULT_EROSION_ITERATIONS));
+            if iterations == 0 || iterations > u64::from(MAX_EROSION_ITERATIONS) {
+                return Err(RpcError::invalid_params(format!(
+                    "`iterations` must be 1..={MAX_EROSION_ITERATIONS}"
+                )));
+            }
+            brush.mode = BrushMode::ThermalErosion {
+                talus,
+                iterations: iterations as u32,
+            };
+            brush.alpha = opacity(strength);
+        }
+        "hydraulic_erosion" => {
+            use regia_terrain::brush::erosion::{
+                DEFAULT_EROSION_ITERATIONS, DEFAULT_HYDRAULIC_RAIN, DEFAULT_HYDRAULIC_SEDIMENT,
+                MAX_EROSION_ITERATIONS,
+            };
+            let iterations = crate::params::opt_u64(params, "iterations")?
+                .unwrap_or(u64::from(DEFAULT_EROSION_ITERATIONS));
+            if iterations == 0 || iterations > u64::from(MAX_EROSION_ITERATIONS) {
+                return Err(RpcError::invalid_params(format!(
+                    "`iterations` must be 1..={MAX_EROSION_ITERATIONS}"
+                )));
+            }
+            let rain = number(params, "rain")?.unwrap_or(DEFAULT_HYDRAULIC_RAIN);
+            let sediment = number(params, "sediment")?.unwrap_or(DEFAULT_HYDRAULIC_SEDIMENT);
+            let seed = crate::params::opt_u64(params, "seed")?.unwrap_or(0);
+            brush.mode = BrushMode::HydraulicErosion {
+                iterations: iterations as u32,
+                rain,
+                sediment,
+                seed: seed as u32,
+            };
+            brush.alpha = opacity(strength);
+        }
         other => {
             return Err(RpcError::invalid_params(format!(
-                "unknown mode `{other}`: raise | lower | flatten | assign | smooth | noise | ramp | paint"
+                "unknown mode `{other}`: raise | lower | flatten | assign | smooth | noise | ramp | paint | thermal_erosion | hydraulic_erosion"
             )));
         }
     }
@@ -605,20 +646,27 @@ pub fn stroke(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         regia_terrain::edit_layers::prepare_weight_stroke(world, entity, layer)
             .map_err(|e| crate::terrain_edit_layers::layer_error(&e))?;
     }
+    let region_mask = world
+        .get::<regia_terrain::TerrainRegionMask>(entity)
+        .filter(|m| m.0.is_active())
+        .map(|m| std::sync::Arc::new(m.0.clone()));
     let mut query = world.query::<(&mut Terrain, Option<&mut TerrainPaint>, &mut TerrainEdits)>();
     let Ok((mut terrain, paint, mut edits)) = query.get_mut(world, entity) else {
         return Err(RpcError::internal("terrain components vanished mid-call"));
     };
+    let region_mask =
+        region_mask.filter(|m| m.width() == terrain.map.width() && m.height() == terrain.map.height());
     let mut brush = brush;
     brush.mode = map_dependent_mode(brush.mode, &terrain.map, &path, params)?;
     let probe = |t: &Terrain| t.map.sample_bilinear(center.x, center.y);
     let before = probe(&terrain);
-    let undo = apply_stroke(
+    let undo = apply_stroke_masked(
         &mut terrain,
         paint.map(Mut::into_inner),
         &mut edits,
         &brush,
         &path,
+        region_mask,
     )
     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let dirty = undo.dirty();
@@ -739,6 +787,41 @@ pub fn set_holes(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let before = holes_report(&handle)?;
     handle.request(mask);
     Ok(json!({ "before": before, "requested": holes_report(&handle)?["pending"] }))
+}
+
+/// The terrain underside's state: the applied mask's shape count (`null` while off) and
+/// whether a request waits for the next frame.
+fn underside_report(handle: &TerrainHoles) -> Value {
+    json!({ "shapes": handle.underside_shapes(), "pending": handle.underside_pending() })
+}
+
+/// `terrain.set_underside`: `shapes` (footprints, as in `terrain.set_holes`) mark the cells whose
+/// underside draws (a cave roof seen from below); `clear: true` turns it off. Applied on the next
+/// frame.
+pub fn set_underside(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let shapes: Vec<HoleShape> = match params.get("shapes") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            RpcError::invalid_params(format!(
+                "`shapes` must be an array of {{rect|polygon|ellipse|raster: {{...}}}}: {e}"
+            ))
+        })?,
+        None => Vec::new(),
+    };
+    let clear = crate::params::opt_bool(params, "clear")?.unwrap_or(false);
+    if shapes.is_empty() != clear {
+        return Err(RpcError::invalid_params(
+            "pass `shapes` (a non-empty array) to draw the underside, or `clear: true` to turn it off",
+        ));
+    }
+    let mask = if clear {
+        None
+    } else {
+        Some(HolesMask::from_shapes(shapes).map_err(|e| RpcError::invalid_params(e.to_string()))?)
+    };
+    let handle = holes_handle(world)?;
+    let before = underside_report(&handle);
+    handle.request_underside(mask);
+    Ok(json!({ "before": before, "requested": handle.underside_pending() }))
 }
 
 /// True when `path` already names a holes document (`.holes.ron`, any ASCII case).
@@ -1364,6 +1447,37 @@ mod tests {
             .is_err()
         );
         assert!(set_holes(&mut world, &json!({ "shapes": [{ "blob": {} }] })).is_err());
+    }
+
+    #[test]
+    fn set_underside_requests_a_mask_or_clears_it() {
+        let mut world = World::new();
+        let roof = json!({ "shapes": [{ "rect": { "center": [0.0, 0.0], "half_extents": [14.0, 14.0], "rotation_radians": 0.0 } }] });
+        assert!(set_underside(&mut world, &roof).is_err(), "no handle");
+        world.insert_resource(TerrainHoles::default());
+        assert!(
+            set_underside(&mut world, &roof).is_err(),
+            "an unlinked handle is not a draw"
+        );
+        world.insert_resource(TerrainHoles::new_linked());
+        assert!(set_underside(&mut world, &json!({})).is_err(), "nothing asked");
+        assert!(
+            set_underside(&mut world, &json!({ "shapes": [] })).is_err(),
+            "an empty mask"
+        );
+        assert!(
+            set_underside(&mut world, &json!({ "shapes": roof["shapes"], "clear": true })).is_err(),
+            "shapes and clear together"
+        );
+        assert!(set_underside(&mut world, &json!({ "shapes": [{ "blob": {} }] })).is_err());
+        let out = set_underside(&mut world, &roof).expect("request");
+        assert_eq!(out["before"]["shapes"], Value::Null);
+        assert_eq!(out["requested"], json!(true));
+        let handle = world.resource::<TerrainHoles>().clone();
+        assert!(handle.underside_pending());
+        let out = set_underside(&mut world, &json!({ "clear": true })).expect("clear");
+        assert_eq!(out["before"]["pending"], json!(true));
+        assert_eq!(out["requested"], json!(true));
     }
 
     fn world() -> World {

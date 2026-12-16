@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use regia_app::prelude::*;
-use regia_render::RenderOverride;
+use regia_render::{MeshRenderer, MeshUv1, RenderOverride};
 use regia_scene::Transform;
 use serde::{Deserialize, Serialize};
 
+use super::box_cut::{HeatSteps, tick_box_cut_cache};
 use super::{DestructionDrawSet, DestructionMeshSet, DestructionMeshes, clamp_lod, despawn_all};
 
 /// Draws one cooked piece at the entity's transform. Its local coordinates are the cooked asset's
@@ -56,7 +57,7 @@ pub(super) fn install(app: &mut App) {
         .init_resource::<HostChunkHeat>()
         .add_systems(
             Update,
-            (sync_host_chunks, cool_cut_faces)
+            (tick_box_cut_cache, sync_host_chunks, cool_cut_faces)
                 .chain()
                 .in_set(DestructionDrawSet),
         );
@@ -102,19 +103,50 @@ fn sync_host_chunks(
         let Some(lod) = clamp_lod(Some(chunk), host.lod) else {
             continue;
         };
-        let parts = chunk.lods[usize::from(lod)]
-            .parts(set)
-            .map(|(renderer, cut)| {
-                commands
-                    .spawn((
-                        ChildOf(entity),
-                        Transform::default(),
-                        renderer,
-                        HostChunkDraw { lod, cut },
-                    ))
-                    .id()
-            })
-            .collect();
+        let parts = if let Some(box_cut) = meshes.get_box_cut(&host.asset)
+            && let Some(piece) = box_cut.pieces.get(host.chunk as usize)
+        {
+            let mut spawned = Vec::with_capacity(piece.surface_parts.len() + 1);
+            for surface in &piece.surface_parts {
+                let mut cmd = commands.spawn((
+                    ChildOf(entity),
+                    Transform::default(),
+                    MeshRenderer::new(Arc::clone(&surface.mesh), Arc::clone(&surface.material)),
+                    HostChunkDraw { lod, cut: false },
+                ));
+                if let Some(uv1) = &surface.uv1 {
+                    cmd.insert(MeshUv1(Arc::clone(uv1)));
+                }
+                spawned.push(cmd.id());
+            }
+            if let Some(inner) = &piece.inner_shell {
+                spawned.push(
+                    commands
+                        .spawn((
+                            ChildOf(entity),
+                            Transform::default(),
+                            MeshRenderer::new(Arc::clone(inner), Arc::clone(&box_cut.cut_material)),
+                            HostChunkDraw { lod, cut: true },
+                        ))
+                        .id(),
+                );
+            }
+            spawned
+        } else {
+            chunk.lods[usize::from(lod)]
+                .parts(set)
+                .map(|(renderer, cut)| {
+                    commands
+                        .spawn((
+                            ChildOf(entity),
+                            Transform::default(),
+                            renderer,
+                            HostChunkDraw { lod, cut },
+                        ))
+                        .id()
+                })
+                .collect()
+        };
         entry.insert(DrawnChunk {
             set: Arc::clone(set),
             chunk: host.chunk,
@@ -134,18 +166,53 @@ pub(crate) fn remaining_fraction(now: Duration, start: Duration, seconds: f32) -
 fn cool_cut_faces(
     mut commands: Commands,
     time: Res<Time>,
+    meshes: Res<DestructionMeshes>,
     heat: Res<HostChunkHeat>,
+    heat_steps: Option<Res<HeatSteps>>,
     hosts: Query<&HostChunk>,
-    draws: Query<(Entity, &ChildOf, &HostChunkDraw, Option<&RenderOverride>)>,
+    mut draws: Query<(
+        Entity,
+        &ChildOf,
+        &HostChunkDraw,
+        &mut MeshRenderer,
+        Option<&RenderOverride>,
+    )>,
 ) {
     let _span = tracing::debug_span!("cool_host_cut_faces").entered();
-    for (entity, parent, draw, previous) in &draws {
+    let stepped = heat_steps.as_deref().copied().filter(|s| s.levels > 0);
+    for (entity, parent, draw, mut renderer, previous) in &mut draws {
         if !draw.cut {
             continue;
         }
         let Ok(host) = hosts.get(parent.parent()) else {
             continue;
         };
+        if let Some(steps) = stepped {
+            if let Some(set) = meshes.get(&host.asset) {
+                let desired = match heat.0.get(&host.asset) {
+                    Some(row) => {
+                        let k = remaining_fraction(time.elapsed(), host.broken_at, row.heat_seconds);
+                        steps.material(&set.cut_material, row, k)
+                    }
+                    None => Arc::clone(&set.cut_material),
+                };
+                if !Arc::ptr_eq(&renderer.material, &desired) {
+                    renderer.material = desired;
+                }
+            }
+            if previous.and_then(|p| p.emissive).is_some() {
+                let next = RenderOverride {
+                    emissive: None,
+                    ..previous.copied().unwrap_or_default()
+                };
+                if next == RenderOverride::default() {
+                    commands.entity(entity).remove::<RenderOverride>();
+                } else {
+                    commands.entity(entity).insert(next);
+                }
+            }
+            continue;
+        }
         let emissive = heat.0.get(&host.asset).and_then(|row| {
             let k = remaining_fraction(time.elapsed(), host.broken_at, row.heat_seconds);
             let rgb = row

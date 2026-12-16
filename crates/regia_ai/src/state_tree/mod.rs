@@ -23,10 +23,10 @@ mod tests;
 
 pub(crate) use def::version_number_span;
 pub use def::{
-    CompareOp, Condition, Fallback, IncludeDef, Literal, MAX_CONDITION_DEPTH, MAX_INCLUDE_DEPTH, MAX_STATES,
-    STATE_TREE_FORMAT_VERSION, STATE_TREE_MIN_FORMAT_VERSION, Selection, StateDef, StateTreeDef,
-    StateTreeError, Target, TransitionDef, Trigger, UtilityDef, migrate_ron_v1_to_v2,
-    state_tree_migration_sources, state_tree_schema_fingerprint,
+    CompareOp, Condition, ContextBinding, Fallback, IncludeDef, Literal, MAX_CONDITION_DEPTH,
+    MAX_INCLUDE_DEPTH, MAX_STATES, STATE_TREE_FORMAT_VERSION, STATE_TREE_MIN_FORMAT_VERSION, Selection,
+    StateDef, StateTreeDef, StateTreeError, Target, TransitionDef, Trigger, UtilityDef,
+    migrate_ron_to_latest, migrate_ron_v1_to_v2, state_tree_migration_sources, state_tree_schema_fingerprint,
 };
 pub(crate) use reload::watch_state_tree_sources;
 pub use reload::{

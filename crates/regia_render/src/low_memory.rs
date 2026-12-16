@@ -2,7 +2,7 @@
 //! Defaults for integrated (shared-memory) GPUs on desktop, ADR-223.
 //!
 //! An integrated GPU's "VRAM" is system RAM: every byte the renderer holds is a byte the game,
-//! the OS and the other apps do not have. A DO27 tester's Radeon 610M (5.7 GB of RAM, a 3.15 GB
+//! the OS and the other apps do not have. A partner game tester's Radeon 610M (5.7 GB of RAM, a 3.15 GB
 //! device-local heap) ran out of GPU memory and lost its device with the Desktop Low texture
 //! streaming budget (1 GiB, eager first use) and a scene warm that uploaded 400 MB of meshes in
 //! five frames. So on an integrated GPU, unless `REGIA_INTEGRATED_LIMITS=0` ([`ENV_INTEGRATED_LIMITS`]):
@@ -169,7 +169,7 @@ mod tests {
     fn only_desktop_integrated_gpus_that_are_not_a_deck() {
         let apply =
             |class, vendor, device| integrated_limits_apply_with(class, vendor, device, false, false, None);
-        // The DO27 tester's Radeon 610M.
+        // The partner game tester's Radeon 610M.
         assert!(apply(DeviceClass::Integrated, AMD, 0x1506));
         assert!(apply(DeviceClass::Integrated, 0x8086, 0x46a6), "Intel Iris Xe");
         assert!(

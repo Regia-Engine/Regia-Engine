@@ -61,7 +61,14 @@ pub(crate) struct EvaluationOutput {
     states: Vec<AnimStateEvent>,
     montages: Vec<MontageEvent>,
     warps: Vec<ScriptedWarpEvent>,
+    /// Ranged-notify window events, published by [`publish_notify_windows`].
+    windows: Vec<crate::events::AnimNotifyWindow>,
 }
+
+/// Interrupted window ends of animators replaced, removed or despawned since the last
+/// [`publish_notify_windows`] (filled by the `Animator` discard hook).
+#[derive(Resource, Debug, Default)]
+pub struct PendingWindowEnds(pub(crate) Vec<crate::events::AnimNotifyWindow>);
 
 /// The rate an animator's update gate runs it at this frame (`Always`, `WhenVisible`, `Lod`);
 /// `None` when the gate holds it entirely. `world` is the rig's world position, read only for
@@ -197,6 +204,10 @@ pub fn evaluate_animators(
             return;
         };
         let mut effects = mem::take(&mut animator.evaluation_output);
+        // Unpublished window events of an earlier frame (a schedule without the publish system)
+        // are dropped so the buffer stays bounded.
+        effects.windows.clear();
+        let notify_windows = mem::take(&mut animator.notify_windows);
         let scratch = mem::take(&mut animator.scratch);
         let mut out = mem::take(&mut animator.pose);
         if out.len() != binding.skeleton.len() {
@@ -289,7 +300,8 @@ pub fn evaluate_animators(
         ctx.install_reuse(reuse);
         let mut ctx = ctx
             .with_sync(sync_setup.as_deref(), sync_state)
-            .with_slots(montage_begun.then_some(&slot_layers));
+            .with_slots(montage_begun.then_some(&slot_layers))
+            .with_notify_windows(notify_windows);
         let result = match &animator.source {
             AnimatorSource::Graph { graph, .. } => evaluate_graph(graph, &mut instance, &mut ctx, &mut out),
             AnimatorSource::SingleClip { clip, looping } => {
@@ -300,6 +312,8 @@ pub fn evaluate_animators(
             warn!(target: "regia_animation", "animator on {entity:?}: {error}");
         }
         let mut fired_notifies: Vec<Notify> = mem::take(&mut ctx.notifies);
+        let notify_windows = ctx.take_notify_windows();
+        let fired_windows = mem::take(&mut ctx.window_events);
         let fired_states: Vec<StateEvent> = mem::take(&mut ctx.state_events);
         let consumed: Vec<String> = mem::take(&mut ctx.consumed_triggers);
         let consumed_slots: Vec<String> = mem::take(&mut ctx.consumed_slots);
@@ -317,6 +331,12 @@ pub fn evaluate_animators(
         animator.reuse = reuse;
         animator.sync_state = sync_state;
         animator.slot_layers = slot_layers;
+        animator.notify_windows = notify_windows;
+        effects.windows.extend(
+            fired_windows
+                .into_iter()
+                .map(|fired| crate::events::AnimNotifyWindow::from_fired(entity, fired)),
+        );
         // Montages play over the graph's output (spec 17 § 4b); slots a graph `Slot` node
         // consumed are not blended again (spec 34 M9).
         let mut fired_montage = Vec::new();
@@ -463,6 +483,34 @@ pub fn evaluate_animators(
         if !effects.states.is_empty() {
             state_events.write_batch(effects.states.drain(..));
         }
+    }
+}
+
+/// Publish the ranged-notify window events staged by [`evaluate_animators`] as
+/// [`crate::events::AnimNotifyWindow`] messages: the interrupted ends of removed animators first,
+/// then each rig's events in query order.
+#[tracing::instrument(skip_all)]
+pub fn publish_notify_windows(
+    mut windows: MessageWriter<crate::events::AnimNotifyWindow>,
+    pending: Option<ResMut<PendingWindowEnds>>,
+    mut animators: Query<&mut Animator>,
+) {
+    if let Some(mut pending) = pending
+        && !pending.0.is_empty()
+    {
+        windows.write_batch(pending.0.drain(..));
+    }
+    for mut animator in &mut animators {
+        if animator.evaluation_output.windows.is_empty() {
+            continue;
+        }
+        windows.write_batch(
+            animator
+                .bypass_change_detection()
+                .evaluation_output
+                .windows
+                .drain(..),
+        );
     }
 }
 
@@ -1068,6 +1116,8 @@ pub(crate) fn register(app: &mut regia_app::App) {
         .register_type::<crate::foot_ik::FootShapeSettings>()
         .register_type::<Option<crate::foot_ik::FootShapeSettings>>()
         .add_message::<AnimNotify>()
+        .add_message::<crate::events::AnimNotifyWindow>()
+        .init_resource::<PendingWindowEnds>()
         .add_message::<AnimStateEvent>()
         .add_message::<MontageEvent>()
         .add_message::<ScriptedWarpEvent>()
@@ -1080,6 +1130,7 @@ pub(crate) fn register(app: &mut regia_app::App) {
                 crate::montage_command::apply_montage_commands,
                 prepare_foot_placement,
                 evaluate_animators,
+                publish_notify_windows,
                 crate::montage_command::publish_montage_commands,
             )
                 .chain(),

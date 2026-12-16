@@ -58,8 +58,8 @@ inputs is a sim-version change even when no curve changes.
 
 `score = clamp(Σ wᵢ·curveᵢ(xᵢ) / Σ |wᵢ| · Π multiplier curves, 0, 1)` over the additive and multiplier
 considerations, every curve clamping its input and output to 0..1. The float operations and their order
-are those of the closed-enum scorer (`regia_detsim::ai::score`), so the DO27 preset
-(`UtilityCatalogue::do27_preset`) gives the same bits.
+are those of the closed-enum scorer (`regia_detsim::ai::score`), so the partner preset
+(`UtilityCatalogue::partner_preset`) gives the same bits.
 
 ## Errors
 

@@ -219,9 +219,10 @@ same rule and show the refusal in the panel's status line.
 ## Limits
 
 - `editor.retarget_write_bvh` writes only the joint pairs: the BVH import's `bone_map` cannot carry chain rest
-  offsets, alignment or IK goals. A `setup` field naming a `.retarget.ron` is listed for the next format step.
-  For a map that needs those, bake clips with the batch, or load the `.retarget.ron` at runtime with
-  `RetargetSetup::from_ron_str` and `RetargetSetup::build`.
+  offsets, alignment or IK goals. `BvhRetarget.setup` (`Option<String>`, naming a `.retarget.ron` file; `.meta` v4,
+  ADR-14068) exists in the format and is preserved across panel writes, but the panel does not write it and the cook
+  does not read it yet. For a map that needs those, bake clips with the batch, or load the `.retarget.ron` at runtime
+  with `RetargetSetup::from_ron_str` and `RetargetSetup::build`.
 - Crowds are out of scope for the panel (see spec 85 § 3).
 
 ## IK goals

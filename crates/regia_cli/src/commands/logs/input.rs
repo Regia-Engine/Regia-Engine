@@ -64,6 +64,28 @@ impl Budget {
     }
 }
 
+/// One read budget shared by several single-file reads: the multi-seat tools read one plain
+/// file per seat under the same byte, file and symlink rules as the triage loader.
+pub(super) struct FileBudget(Budget);
+
+impl FileBudget {
+    pub(super) fn new(max_bytes: usize, max_files: usize) -> Self {
+        Self(Budget {
+            bytes: max_bytes,
+            files: max_files,
+            entries: max_files,
+        })
+    }
+
+    /// Reads one regular file against the budget. Error codes are `logs_input_*`.
+    pub(super) fn read(&mut self, path: &Path) -> Result<Vec<u8>> {
+        self.0.path(path).map_err(|e| {
+            let code = e.code.replace("logs_triage_", "logs_input_");
+            fail(&code, e.message)
+        })
+    }
+}
+
 fn safe_member(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')

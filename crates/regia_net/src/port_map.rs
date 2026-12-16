@@ -556,7 +556,7 @@ enum RaceOutcome {
     Failed(&'static str, PortMapError),
 }
 
-/// Races `mappers` for a mapping of `internal_port` (spec 120 § 10.7, the DO27 hosting flow): each
+/// Races `mappers` for a mapping of `internal_port` (spec 120 § 10.7, the partner game hosting flow): each
 /// asks its gateway at once on its own thread, the first grant wins and becomes the lease, and a
 /// racer that is granted a mapping after another won deletes it again, so a router that speaks two
 /// protocols is not left with a stray mapping. Blocks until a racer wins or every racer failed

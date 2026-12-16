@@ -5,7 +5,7 @@
 //! agent's `editor.matgraph_node_fields` / `editor.matgraph_node_set` read and write the same
 //! rows. Wires are not rows: they stay on the canvas (and `editor.matgraph_edit` connect).
 
-use regia_matgraph::{Channel, Node, NormalBlend};
+use regia_matgraph::{Channel, Node, NormalBlend, ValueType};
 use serde_json::{Value, json};
 
 /// `Noise` octaves are clamped to this range (the format's 1–8).
@@ -43,6 +43,15 @@ pub enum FieldKind {
     NormalBlend,
     /// Swizzle letters (1–4 of one alphabet: `xyzw` or `rgba`).
     Channels,
+    /// A free-form name typed in (a `SharedParam`'s parameter).
+    Name,
+    /// A value type (`Float`, `Vec2`, `Vec3`, `Vec4`).
+    ValueType,
+    /// A shared parameter set: an alias the graph declares in `shared_param_sets` (a dropdown) or a
+    /// project-relative `.matparams.ron` path.
+    SharedSet,
+    /// The name of a `NamedRerouteDecl` in the same graph (a dropdown).
+    Reroute,
 }
 
 /// A row's value.
@@ -144,6 +153,10 @@ pub fn kind_name(kind: FieldKind) -> &'static str {
         FieldKind::Channel => "channel",
         FieldKind::NormalBlend => "normal_blend",
         FieldKind::Channels => "channels",
+        FieldKind::Name => "name",
+        FieldKind::ValueType => "value_type",
+        FieldKind::SharedSet => "shared_set",
+        FieldKind::Reroute => "reroute",
     }
 }
 
@@ -160,6 +173,18 @@ fn channel_name(c: Channel) -> &'static str {
 pub const CHANNELS: [&str; 4] = ["R", "G", "B", "A"];
 /// The blend names a [`FieldKind::NormalBlend`] row offers.
 pub const NORMAL_BLENDS: [&str; 3] = ["Rnm", "Udn", "Whiteout"];
+
+/// The type names a [`FieldKind::ValueType`] row offers.
+pub const VALUE_TYPES: [&str; 4] = ["Float", "Vec2", "Vec3", "Vec4"];
+
+fn value_type_name(t: ValueType) -> &'static str {
+    match t {
+        ValueType::Float => "Float",
+        ValueType::Vec2 => "Vec2",
+        ValueType::Vec3 => "Vec3",
+        ValueType::Vec4 => "Vec4",
+    }
+}
 
 fn blend_name(b: NormalBlend) -> &'static str {
     match b {
@@ -234,6 +259,14 @@ pub fn fields(node: &Node) -> Vec<Field> {
             Field::new("function", K::Function, V::Text(function.clone())),
             Field::new("output", K::CallOutput, V::OptText(output.clone())),
         ],
+        Node::SharedParam { set, name, ty } => vec![
+            Field::new("set", K::SharedSet, V::Text(set.clone())),
+            Field::new("name", K::Name, V::Text(name.clone())),
+            Field::new("ty", K::ValueType, V::Text(value_type_name(*ty).into())),
+        ],
+        // A declaration's name has no typed row: it changes through `named_reroutes::rename`, which
+        // rewrites the declaration and every usage together. A usage rebinds to a declared name.
+        Node::NamedRerouteUse(name) => vec![Field::new("name", K::Reroute, V::Text(name.clone()))],
         _ => Vec::new(),
     }
 }
@@ -346,7 +379,21 @@ pub fn set_field(node: &Node, field: &str, value: FieldValue) -> Result<Node, St
                 _ => return Err("expected an output name or none".into()),
             };
         }
+        (Node::SharedParam { set, .. }, "set") => *set = text(&value)?,
+        (Node::SharedParam { name, .. } | Node::NamedRerouteUse(name), "name") => *name = text(&value)?,
+        (Node::SharedParam { ty, .. }, "ty") => *ty = parse_value_type(&text(&value)?)?,
         _ => return Err(bad()),
     }
     Ok(out)
+}
+
+/// `Float`, `Vec2`, `Vec3`, or `Vec4`, as the inspector's type row stores them.
+fn parse_value_type(name: &str) -> Result<ValueType, String> {
+    match name {
+        "Float" => Ok(ValueType::Float),
+        "Vec2" => Ok(ValueType::Vec2),
+        "Vec3" => Ok(ValueType::Vec3),
+        "Vec4" => Ok(ValueType::Vec4),
+        other => Err(format!("unknown value type `{other}` (Float, Vec2, Vec3, Vec4)")),
+    }
 }

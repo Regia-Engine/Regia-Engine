@@ -33,6 +33,61 @@ pub(crate) fn shared_pipes_key(name: &str) -> u64 {
     crate::device_pipelines::pipeline_key(&(name, crate::shader_reload::shader_epoch()))
 }
 
+/// The anisotropic-blend LOD offset of `anisotropy` on this device (ADR-5670), measured once
+/// per device and clamp: the probe submits on the raw queue, so no frame counter moves.
+pub(super) fn material_lod_offset(
+    d: &wgpu::Device,
+    q: &crate::device::TrackedQueue,
+    shared: &crate::device_pipelines::DevicePipelines,
+    anisotropy: u16,
+) -> f32 {
+    shared.get_or_create(
+        crate::device_pipelines::pipeline_key(&("material aniso lod offset", anisotropy)),
+        || crate::material_aniso_calibration::material_anisotropy_lod_offset(d, q.untracked(), anisotropy),
+    )
+}
+
+impl Pipes {
+    /// The switches that change the forward bind group layouts' descriptors on one device: the
+    /// view group's optional bindings 37 to 40, the texture-table group and the material
+    /// constants' buffer type. Two `Pipes` of one device with equal answers built equal layouts.
+    fn layout_switches(&self) -> [bool; 6] {
+        [
+            self.many_light_binding,
+            self.blue_noise_binding,
+            self.forward_decals.is_some(),
+            self.far_occluder_storage,
+            self.table_bgl.is_some(),
+            self.material_ssbo,
+        ]
+    }
+
+    /// Whether `other`'s pipelines draw with this cache's bind groups (equal layout
+    /// descriptors, which wgpu deduplicates into one layout per device).
+    pub(super) fn same_layouts(&self, other: &Pipes) -> bool {
+        self.layout_switches() == other.layout_switches()
+    }
+
+    /// Moves the forward pipeline sets and lite color pipelines `warmed` has and this cache
+    /// lacks ([`FrameRenderer::adopt_warm_pipelines`] by key; callers check
+    /// [`Self::same_layouts`]). Returns whether any moved.
+    pub(super) fn adopt_keyed_sets(&mut self, warmed: &mut Pipes) -> bool {
+        let missing: Vec<PipelineKey> = warmed
+            .sets
+            .keys()
+            .filter(|key| !self.sets.contains_key(key))
+            .copied()
+            .collect();
+        for key in &missing {
+            if let Some(set) = warmed.sets.remove(key) {
+                self.sets.insert(*key, set);
+            }
+        }
+        let lite = self.lite.adopt_colors(&mut warmed.lite);
+        !missing.is_empty() || lite
+    }
+}
+
 pub(super) fn build_pipes(
     d: &wgpu::Device,
     q: &crate::device::TrackedQueue,
@@ -161,6 +216,15 @@ pub(super) fn build_pipes(
     if forward_decal_binding {
         view_entries.push(crate::forward_decals::layout_entry());
     }
+    // The far-band occluders' storage buffer (ADR-14739): room on the device.
+    let far_occluder_storage = crate::mesh_occluders::far_occluder_storage_supported(&d.limits());
+    if far_occluder_storage {
+        view_entries.push(storage_entry(
+            crate::mesh_occluders::FAR_OCCLUDER_STORAGE_BINDING,
+            wgpu::ShaderStages::FRAGMENT,
+            true,
+        ));
+    }
     let view_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("lab view bgl"),
         entries: &view_entries,
@@ -199,7 +263,14 @@ pub(super) fn build_pipes(
             material_stage(tex_entry(6)),
             material_stage(tex_entry(7)),
             material_stage(tex_entry(8)),
+            storage_uniform(9, wgpu::ShaderStages::VERTEX_FRAGMENT),
         ],
+    });
+    let shared_params_buf = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shared material params"),
+        size: crate::surface_graph::SHARED_PARAM_TABLE_BYTES as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
     // Texture table path (ADR-863): the standard material group is the arena record at a dynamic
     // offset (the texture indices ride in the record), one group for every standard material,
@@ -302,22 +373,8 @@ pub(super) fn build_pipes(
             }))
         })
         .map_err(RenderError::Shader)?;
-    let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("lab sampler"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        // Trilinear and anisotropic over the material mip chains (`upload_material_texture`).
-        mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        anisotropy_clamp: anisotropy,
-        ..Default::default()
-    });
-    // Once per device and clamp: the probe submits on the raw queue, so no frame counter moves.
-    let material_lod_offset = shared.get_or_create(
-        crate::device_pipelines::pipeline_key(&("material aniso lod offset", anisotropy)),
-        || crate::material_aniso_calibration::material_anisotropy_lod_offset(d, q.untracked(), anisotropy),
-    );
+    let samplers = crate::texture_table::MaterialSamplerSet::new(d, anisotropy);
+    let material_lod_offset = material_lod_offset(d, q, shared, samplers.anisotropy());
     let (white_tex, white_view) = solid_rgba(d, q, [255, 255, 255, 255]);
     let white_array_view = white_tex.create_view(&wgpu::TextureViewDescriptor {
         label: Some("white array"),
@@ -380,10 +437,12 @@ pub(super) fn build_pipes(
         many_light_stand_in,
         blue_noise_binding,
         forward_decals: forward_decal_binding.then(|| crate::forward_decals::ForwardDecalBindings::new(d)),
+        far_occluder_storage,
         cluster_bgl,
         object_bgl,
         mat_bgl,
         graph_mat_bgl,
+        shared_params_buf,
         table_bgl,
         graph_forward_layout,
         material_ssbo,
@@ -401,7 +460,7 @@ pub(super) fn build_pipes(
         shadow_layout,
         cluster_pipeline,
         morph: morph_gpu::MorphPipes::default(),
-        sampler,
+        samplers,
         material_lod_offset,
         white_view,
         white_array_view,
@@ -442,6 +501,8 @@ pub(super) fn build_pipeline_set_for(
 ) -> PipelineSet {
     // The after-warm-up report names which key axis this renderer had no set for (ADR-7885).
     let _axes = crate::frame_stats::key_axes_scope(new_key_axes(pipes, key));
+    let _manifest =
+        crate::pipeline_manifest::scope(crate::pipeline_manifest::kinds::FORWARD_SET, || manifest_key(key));
     let PipelineKey {
         format,
         encode,
@@ -475,6 +536,79 @@ pub(super) fn build_pipeline_set_for(
         mask: u64::MAX,
         alpha_to_coverage_enabled: false,
     };
+    let keep_alpha = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    let add_keep_alpha = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: keep_alpha,
+    };
+    let mut defs = HashMap::new();
+    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+    if !encode {
+        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+    }
+    add_sun_rt_def(&mut defs, sun_rt);
+    crate::forward_permutations::add_studio_off_def(&mut defs, studio_off);
+    // The set's defines before its blocks: a transmit-add fit composes its own blocks on them.
+    let transmit_defs = defs.clone();
+    // Only `fs_transmit_add` (`lab transmit add (depth)`) reads `FORWARD_NO_PANE_TRACE`
+    // (ADR-10861): when the twin differing only in `PANE_TRACE` is already cached, reuse its 11
+    // identical pipelines and compile only `transmit_add_depth` if its fit differs.
+    let pane_twin = PipelineKey {
+        extras: crate::ForwardExtras::from_bits(extras.bits() ^ crate::ForwardExtras::PANE_TRACE.bits()),
+        ..key
+    };
+    if let Some(twin) = pipes.sets.get(&pane_twin).cloned() {
+        if !lite {
+            twin.color.get();
+        }
+        let (transmit_blocks, _) = super::forward_extras::transmit_extras(extras);
+        let (twin_transmit_blocks, _) = super::forward_extras::transmit_extras(pane_twin.extras);
+        let transmit_add_depth = if transmit_blocks == twin_transmit_blocks {
+            twin.transmit_add_depth
+        } else {
+            let mut defs = transmit_defs;
+            crate::forward_variants::add_extras_defs(&mut defs, transmit_blocks);
+            let (device, layout) = (wgpu::Device::clone(d), pipes.refract_layout.clone());
+            let axes = crate::frame_stats::current_key_axes();
+            let manifest = crate::pipeline_manifest::current_scope();
+            crate::pipeline_warm::DeferredPipeline::new("lab transmit add (depth)", move || {
+                let _axes = crate::frame_stats::key_axes_scope(axes);
+                let _manifest = crate::pipeline_manifest::enter(manifest.clone());
+                let module = shader_module(
+                    &device,
+                    "lab_forward_transmit_fit",
+                    include_str!("../../shaders/lab_forward.wgsl"),
+                    "lab_forward.wgsl",
+                    defs.clone(),
+                )
+                .expect("forward transmit-add variant");
+                lab_color_pipeline_entry(
+                    &device,
+                    &layout,
+                    &module,
+                    "lab transmit add (depth)",
+                    "fs_transmit_add",
+                    Some(add_keep_alpha),
+                    false,
+                    format,
+                    double_sided,
+                    multisample,
+                )
+            })
+        };
+        return PipelineSet {
+            transmit_add_depth,
+            ..twin
+        };
+    }
     let depth_state = |write: bool| wgpu::DepthStencilState {
         format: wgpu::TextureFormat::Depth32Float,
         depth_write_enabled: Some(write),
@@ -491,15 +625,6 @@ pub(super) fn build_pipeline_set_for(
         },
         ..Default::default()
     };
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    if !encode {
-        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    }
-    add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_permutations::add_studio_off_def(&mut defs, studio_off);
-    // The set's defines before its blocks: a transmit-add fit composes its own blocks on them.
-    let transmit_defs = defs.clone();
     crate::forward_variants::add_extras_defs(&mut defs, extras);
     // `forward_mod` is the process's unkeyed module: the full one unless the process composes
     // per-frame variants (ADR-10767).
@@ -534,8 +659,10 @@ pub(super) fn build_pipeline_set_for(
                         target: wgpu::TextureFormat| {
         let (device, layout, module) = (wgpu::Device::clone(d), layout.clone(), module.clone());
         let axes = crate::frame_stats::current_key_axes();
+        let manifest = crate::pipeline_manifest::current_scope();
         batch.deferred(label, move || {
             let _axes = crate::frame_stats::key_axes_scope(axes);
+            let _manifest = crate::pipeline_manifest::enter(manifest.clone());
             lab_color_pipeline_entry(
                 &device,
                 &layout,
@@ -602,19 +729,6 @@ pub(super) fn build_pipeline_set_for(
     // Tinted transmission is two blends of the same draw (no dual-source blending needed):
     // `dst ×= transmittance`, then `dst += reflection + remaining diffuse`. Both keep the
     // target's alpha (the HDR target carries the SSR roughness there).
-    let keep_alpha = wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::Zero,
-        dst_factor: wgpu::BlendFactor::One,
-        operation: wgpu::BlendOperation::Add,
-    };
-    let add_keep_alpha = wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: keep_alpha,
-    };
     let transmit_mul_pipeline = deferred(
         "lab transmit multiply",
         fl,
@@ -696,8 +810,10 @@ pub(super) fn build_pipeline_set_for(
     let color = {
         let (device, layout, module) = (wgpu::Device::clone(d), fl.clone(), module.clone());
         let axes = crate::frame_stats::current_key_axes();
+        let manifest = crate::pipeline_manifest::current_scope();
         let build = move || {
             let _axes = crate::frame_stats::key_axes_scope(axes);
+            let _manifest = crate::pipeline_manifest::enter(manifest.clone());
             lab_color_pipeline(
                 &device,
                 &layout,
@@ -827,6 +943,25 @@ pub(super) fn build_pipeline_set_for(
         shadow: shadow_pipeline,
         sky: sky_pipeline,
     }
+}
+
+/// Canonical text of a forward set key in a pipeline manifest entry (ADR-14654): every key
+/// field by name, so a later build can rebuild the set it names. The key is destructured in full,
+/// so a new key field does not compile until it is named here.
+fn manifest_key(key: PipelineKey) -> String {
+    let PipelineKey {
+        format,
+        encode,
+        double_sided,
+        samples,
+        sun_rt,
+        studio_off,
+        restir_di,
+        extras,
+    } = key;
+    format!(
+        "format={format:?};encode={encode};double_sided={double_sided};samples={samples};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?}"
+    )
 }
 
 /// The axes of `key` that no set in `pipes` has yet ([`crate::KeyAxes`]; ADR-7885): a new

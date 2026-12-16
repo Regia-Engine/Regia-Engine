@@ -4,7 +4,8 @@
 //! An extension's `build` receives the runtime `ExtensionContext`. Editor code wraps it in
 //! [`ToolExtensionContext`], which adds importers, panels, actions, asset tools, viewport tools,
 //! overlays, typed settings, build hooks, localization gather sources, editor event handlers,
-//! startup entries and inspector customizations; it derefs to the runtime context. Outside the
+//! startup entries, Content Browser columns, badges, drop handlers and source roots, document
+//! lifecycle hooks and inspector customizations; it derefs to the runtime context. Outside the
 //! editor host the wrapper answers `not_supported`, so a crate that registers panels fails
 //! loudly when it is listed for the wrong audience.
 
@@ -21,6 +22,10 @@ use regia_framework::extension::{ExtensionContext, ExtensionError};
 use regia_ecs::reflect::PartialReflect;
 
 use super::actions::{ActionDesc, AssetToolDesc};
+use super::browser::{
+    BrowserBadgeDesc, BrowserColumnDesc, BrowserDropHandlerDesc, BrowserRegistrations, BrowserSourceRootDesc,
+};
+use super::document_hooks::DocumentHookDesc;
 use super::events::{EventHandlerDesc, StartupDesc};
 use super::hooks::BuildHookDesc;
 use super::loc_sources::LocGatherSourceDesc;
@@ -103,6 +108,11 @@ pub struct EditorExtensions {
     pub(crate) startup: BTreeMap<String, (String, StartupDesc)>,
     pub(crate) loc_sources: BTreeMap<String, (String, LocGatherSourceDesc)>,
     pub(crate) validators: BTreeMap<String, (String, Arc<dyn Validator>)>,
+    pub(crate) browser: BrowserRegistrations,
+    pub(crate) document_hooks: BTreeMap<String, (String, DocumentHookDesc)>,
+    /// The reflect paths of the fields an extension's inspector draws, by type path
+    /// ([`ToolExtensionContext::register_field_labels`]).
+    pub(crate) field_labels: BTreeMap<String, (String, Vec<String>)>,
 }
 
 /// One extension's editor registrations, set aside while a reload runs.
@@ -121,6 +131,9 @@ pub struct EditorSnapshot {
     startup: BTreeMap<String, (String, StartupDesc)>,
     loc_sources: BTreeMap<String, (String, LocGatherSourceDesc)>,
     validators: BTreeMap<String, (String, Arc<dyn Validator>)>,
+    browser: BrowserRegistrations,
+    document_hooks: BTreeMap<String, (String, DocumentHookDesc)>,
+    field_labels: BTreeMap<String, (String, Vec<String>)>,
 }
 
 /// Moves `owner`'s entries of `map` out.
@@ -166,6 +179,9 @@ impl EditorExtensions {
             startup: take(&mut self.startup, owner),
             loc_sources: take(&mut self.loc_sources, owner),
             validators: take(&mut self.validators, owner),
+            browser: self.browser.take_owner(owner),
+            document_hooks: take(&mut self.document_hooks, owner),
+            field_labels: take(&mut self.field_labels, owner),
         }
     }
 
@@ -183,9 +199,14 @@ impl EditorExtensions {
         self.event_handlers.retain(|_, (o, _)| o != owner);
         self.startup.retain(|_, (o, _)| o != owner);
         self.loc_sources.retain(|_, (o, _)| o != owner);
+        self.document_hooks.retain(|_, (o, _)| o != owner);
+        self.document_hooks.extend(snapshot.document_hooks);
+        self.browser.restore(owner, snapshot.browser);
         self.event_handlers.extend(snapshot.event_handlers);
         self.startup.extend(snapshot.startup);
         self.validators.retain(|_, (o, _)| o != owner);
+        self.field_labels.retain(|_, (o, _)| o != owner);
+        self.field_labels.extend(snapshot.field_labels);
         self.tools.extend(snapshot.tools);
         self.overlays.extend(snapshot.overlays);
         self.settings.extend(snapshot.settings);
@@ -218,7 +239,19 @@ impl EditorExtensions {
             .get(type_path)
             .map(|(owner, desc)| (owner.as_str(), desc))
     }
+
+    /// The field paths registered for `type_path`'s inspector and the extension that registered
+    /// them.
+    #[must_use]
+    pub fn field_labels(&self, type_path: &str) -> Option<(&str, &[String])> {
+        self.field_labels
+            .get(type_path)
+            .map(|(owner, paths)| (owner.as_str(), paths.as_slice()))
+    }
 }
+
+/// The most field paths one [`ToolExtensionContext::register_field_labels`] call takes.
+pub const MAX_FIELD_LABELS: usize = 256;
 
 /// [`ExtensionContext`] plus the editor's registries.
 pub struct ToolExtensionContext<'c, 'a> {
@@ -620,6 +653,189 @@ impl<'c, 'a> ToolExtensionContext<'c, 'a> {
         )
     }
 
+    /// Registers a Content Browser list column (needs `editor_panel`; ADR-14939,
+    /// [`super::browser`]). Its id must start with `<extension id>.`. The value function runs
+    /// for the rows on screen only, its answers are kept until the asset index changes, and a
+    /// panic shows `!` in the cell.
+    ///
+    /// # Errors
+    ///
+    /// `capability_not_granted`; `registration_conflict` for a taken id or a foreign prefix;
+    /// `manifest_invalid` for an empty title.
+    pub fn register_browser_column(&mut self, column: BrowserColumnDesc) -> Result<(), ExtensionError> {
+        if column.title.trim().is_empty() {
+            return Err(ExtensionError::Invalid(format!(
+                "browser column `{}`: the title must not be empty",
+                column.id
+            )));
+        }
+        let name = column.id.clone();
+        self.register_owned(
+            RegistrationKind::BrowserColumn,
+            &name,
+            |e| &mut e.browser.columns,
+            column,
+        )?;
+        self.note_browser_order(&name);
+        Ok(())
+    }
+
+    /// Registers a Content Browser tile badge (needs `editor_panel`; ADR-14939,
+    /// [`super::browser`]). Its id must start with `<extension id>.`. Built-in tile marks keep
+    /// their corners; extension badges share one corner, at most two per asset.
+    ///
+    /// # Errors
+    ///
+    /// `capability_not_granted`; `registration_conflict` for a taken id or a foreign prefix;
+    /// `manifest_invalid` for an empty title.
+    pub fn register_browser_badge(&mut self, badge: BrowserBadgeDesc) -> Result<(), ExtensionError> {
+        if badge.title.trim().is_empty() {
+            return Err(ExtensionError::Invalid(format!(
+                "browser badge `{}`: the title must not be empty",
+                badge.id
+            )));
+        }
+        let name = badge.id.clone();
+        self.register_owned(
+            RegistrationKind::BrowserBadge,
+            &name,
+            |e| &mut e.browser.badges,
+            badge,
+        )?;
+        self.note_browser_order(&name);
+        Ok(())
+    }
+
+    /// Registers a Content Browser drop handler for OS file kinds the editor does not import
+    /// itself (needs `asset_importer`; ADR-14939, [`super::browser`]). Its id must start with
+    /// `<extension id>.`. Files an importer takes never reach it; a file extension another
+    /// handler already names stays with that handler (a warning is logged).
+    ///
+    /// # Errors
+    ///
+    /// `capability_not_granted`; `registration_conflict` for a taken id or a foreign prefix;
+    /// `manifest_invalid` for an empty title, no file extension, or one the editor imports.
+    pub fn register_browser_drop_handler(
+        &mut self,
+        mut handler: BrowserDropHandlerDesc,
+    ) -> Result<(), ExtensionError> {
+        self.cx
+            .require("asset_importer", format!("browser drop handler `{}`", handler.id))?;
+        self.own_name(RegistrationKind::BrowserDropHandler, &handler.id)?;
+        if handler.title.trim().is_empty() {
+            return Err(ExtensionError::Invalid(format!(
+                "browser drop handler `{}`: the title must not be empty",
+                handler.id
+            )));
+        }
+        if handler.suffixes.is_empty() {
+            return Err(ExtensionError::Invalid(format!(
+                "browser drop handler `{}` names no file extension",
+                handler.id
+            )));
+        }
+        let mut suffixes = Vec::with_capacity(handler.suffixes.len());
+        for suffix in &handler.suffixes {
+            let suffix = super::browser::check_drop_suffix(suffix).map_err(|why| {
+                ExtensionError::Invalid(format!("browser drop handler `{}`: {why}", handler.id))
+            })?;
+            if !suffixes.contains(&suffix) {
+                suffixes.push(suffix);
+            }
+        }
+        handler.suffixes = suffixes;
+        for suffix in &handler.suffixes {
+            if let Some(holder) = super::browser::suffix_holder(self.cx.world_mut(), &handler.id, suffix) {
+                tracing::warn!(
+                    target: "regia_editor",
+                    "browser drop handler {} names `.{suffix}`, which {holder} registered first; {holder} keeps it",
+                    handler.id
+                );
+            }
+        }
+        self.cx.claim(RegistrationKind::BrowserDropHandler, &handler.id)?;
+        let id = self.cx.id().to_owned();
+        let name = handler.id.clone();
+        self.cx
+            .world_mut()
+            .resource_mut::<EditorExtensions>()
+            .browser
+            .drop_handlers
+            .insert(name.clone(), (id, handler));
+        self.note_browser_order(&name);
+        Ok(())
+    }
+
+    /// Registers a folder outside the project that the Content Browser lists read-only (needs
+    /// `editor_panel`; ADR-14939). Its id must start with `<extension id>.`; the path must be
+    /// absolute.
+    ///
+    /// # Errors
+    ///
+    /// `capability_not_granted`; `registration_conflict` for a taken id or a foreign prefix;
+    /// `manifest_invalid` for an empty title or a relative path.
+    pub fn register_browser_source_root(
+        &mut self,
+        root: BrowserSourceRootDesc,
+    ) -> Result<(), ExtensionError> {
+        if root.title.trim().is_empty() || !root.path.is_absolute() {
+            return Err(ExtensionError::Invalid(format!(
+                "browser source root `{}`: it needs a title and an absolute path",
+                root.id
+            )));
+        }
+        let name = root.id.clone();
+        self.register_owned(
+            RegistrationKind::BrowserSourceRoot,
+            &name,
+            |e| &mut e.browser.source_roots,
+            root,
+        )
+    }
+
+    /// Registers document lifecycle hooks: flush pending edits before every level save, report
+    /// unsaved state to the Save All dialog and the close prompt, keep state per level (needs
+    /// `editor_panel`; ADR-14939, [`super::document_hooks`]). Its id must start with
+    /// `<extension id>.`.
+    ///
+    /// # Errors
+    ///
+    /// `capability_not_granted`; `registration_conflict` for a taken id or a foreign prefix;
+    /// `manifest_invalid` for an empty title or a hook with no callback.
+    pub fn register_document_hook(&mut self, hook: DocumentHookDesc) -> Result<(), ExtensionError> {
+        if hook.title.trim().is_empty() {
+            return Err(ExtensionError::Invalid(format!(
+                "document hook `{}`: the title must not be empty",
+                hook.id
+            )));
+        }
+        if hook.flush.is_none()
+            && hook.unsaved.is_none()
+            && hook.save_state.is_none()
+            && hook.restore_state.is_none()
+        {
+            return Err(ExtensionError::Invalid(format!(
+                "document hook `{}` has no callback",
+                hook.id
+            )));
+        }
+        let name = hook.id.clone();
+        self.register_owned(
+            RegistrationKind::DocumentHook,
+            &name,
+            |e| &mut e.document_hooks,
+            hook,
+        )
+    }
+
+    fn note_browser_order(&mut self, id: &str) {
+        self.cx
+            .world_mut()
+            .resource_mut::<EditorExtensions>()
+            .browser
+            .note_order(id);
+    }
+
     /// Replaces the inspector's widget for one reflected type (needs `editor_panel`).
     ///
     /// # Errors
@@ -646,6 +862,64 @@ impl<'c, 'a> ToolExtensionContext<'c, 'a> {
 }
 
 impl ToolExtensionContext<'_, '_> {
+    /// Names the fields this extension's inspector for `component` (a type path it registered with
+    /// [`Self::register_inspector`]) draws, as reflect paths (`intensity`, `light.color`), so the
+    /// Inspector's search, **Modified only** and differs-only filters and field pins reach them:
+    /// while a filter is on, or for pinned fields, those fields are drawn as reflected rows. Needs
+    /// `editor_panel`. Registering again replaces the list; the list goes with the customization.
+    ///
+    /// # Errors
+    ///
+    /// `capability_not_granted`; `registration_conflict` when this extension does not own the
+    /// type's customization; `manifest_invalid` for an empty list, an empty path or more than
+    /// [`MAX_FIELD_LABELS`] paths.
+    pub fn register_field_labels(
+        &mut self,
+        component: &str,
+        paths: Vec<String>,
+    ) -> Result<(), ExtensionError> {
+        self.cx
+            .require("editor_panel", format!("field labels for `{component}`"))?;
+        let id = self.cx.id().to_owned();
+        let owner = self
+            .cx
+            .world_mut()
+            .resource::<EditorExtensions>()
+            .inspector(component)
+            .map(|(owner, _)| owner.to_owned());
+        if owner.as_deref() != Some(id.as_str()) {
+            return Err(ExtensionError::RegistrationConflict {
+                kind: "field_labels",
+                name: component.to_owned(),
+                owner: owner.unwrap_or_else(|| "no inspector registered".to_owned()),
+            });
+        }
+        if paths.is_empty() || paths.len() > MAX_FIELD_LABELS {
+            return Err(ExtensionError::Invalid(format!(
+                "field labels for `{component}`: 1 to {MAX_FIELD_LABELS} paths, got {}",
+                paths.len()
+            )));
+        }
+        let mut cleaned: Vec<String> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let path = path.trim().trim_start_matches('.').to_owned();
+            if path.is_empty() {
+                return Err(ExtensionError::Invalid(format!(
+                    "field labels for `{component}`: a path is empty"
+                )));
+            }
+            if !cleaned.contains(&path) {
+                cleaned.push(path);
+            }
+        }
+        self.cx
+            .world_mut()
+            .resource_mut::<EditorExtensions>()
+            .field_labels
+            .insert(component.to_owned(), (id, cleaned));
+        Ok(())
+    }
+
     /// Registers a component action: an Inspector button (and `editor.run_component_action`)
     /// that runs on one entity's component as one undo step (needs `editor_panel`; ADR-7785,
     /// [`crate::inspector::actions`]). Registering the same action again replaces it.

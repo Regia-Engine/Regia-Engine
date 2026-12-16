@@ -619,6 +619,9 @@ fn a_live_reachable_cycle_does_not_rescan_on_steady_updates() {
     server.wait_for_loads();
     assert_eq!(server.reference_cycles().len(), 1);
 
+    // A second live dispatcher makes callsite interest a union re-checked per span, so a parallel
+    // test that reached `asset_cycle_check` first with no subscriber cannot cache it as disabled.
+    let _union = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (subscriber, scans) = CycleScanCounter::new();
     tracing::subscriber::with_default(subscriber, || {
         // First update after the load settles: at most one scan (never two).

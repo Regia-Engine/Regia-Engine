@@ -117,6 +117,34 @@ pub struct GamepadAxisChanged {
     pub value: f32,
 }
 
+/// One motion-sensor sample from a pad with a gyroscope: its angular velocity in rad/s, in the
+/// pad's own frame.
+///
+/// The pad frame: x points to the pad's right, y to its far edge (away from the player when the pad
+/// lies flat), z out of its face. The rates are named for a pad held flat:
+///
+/// - `yaw` is positive when the pad turns to the right (clockwise seen from above, so it is the
+///   negated angular velocity about +z),
+/// - `pitch` is positive when the far edge tilts up (the angular velocity about +x),
+/// - `roll` is positive when the right side dips (the angular velocity about +y).
+///
+/// `up` is the accelerometer reading in the same frame, pointing away from the ground (any unit;
+/// only its direction is used). `None` when the source has no accelerometer. A pad with no gyroscope
+/// never sends this message.
+#[derive(Message, Debug, Clone, Copy, PartialEq)]
+pub struct GamepadMotion {
+    /// Backend device id.
+    pub device: u64,
+    /// Turn rate in rad/s, positive to the right.
+    pub yaw: f32,
+    /// Tilt rate in rad/s, positive when the far edge rises.
+    pub pitch: f32,
+    /// Roll rate in rad/s, positive when the right side dips.
+    pub roll: f32,
+    /// The direction away from the ground in the pad frame, from the accelerometer.
+    pub up: Option<[f32; 3]>,
+}
+
 /// A request to rumble a pad, queued on the `Gamepads` resource in `regia_input` and
 /// applied by the active backend (fire and forget).
 #[derive(Message, Debug, Clone, Copy, PartialEq)]
@@ -134,5 +162,6 @@ pub(crate) fn register(app: &mut App) {
         .add_message::<GamepadDisconnected>()
         .add_message::<GamepadButtonChanged>()
         .add_message::<GamepadAxisChanged>()
+        .add_message::<GamepadMotion>()
         .add_message::<RumbleRequest>();
 }

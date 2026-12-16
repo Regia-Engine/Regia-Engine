@@ -11,7 +11,7 @@
 //! every particle passes through the alpha sort.
 //!
 //! `vfx_lab --sort-bench` ([`run_shot`]) compares the alpha sorts ([`SortAlgorithm`]) on the
-//! smoke stress and on a DO27 barrage (the showcase explosion and dust trail, re-fired).
+//! smoke stress and on a partner game barrage (the showcase explosion and dust trail, re-fired).
 
 use regia_core::math::Vec3;
 use regia_render::RenderDevice;
@@ -45,13 +45,13 @@ pub struct BenchRow {
 pub enum BenchShot {
     /// One alpha smoke column sized to keep the pool at its cap.
     SmokeStress,
-    /// DO27's showcase explosion (fireball, smoke, debris) re-fired across a 30 m strip every
+    /// a partner game's showcase explosion (fireball, smoke, debris) re-fired across a 30 m strip every
     /// 0.4 s, plus four dust trails: a convoy under fire.
-    Do27Barrage,
+    PartnerBarrage,
     /// Three showcase smoke columns (lit puffs) filling the frame, after 7 s: the lit-puff
     /// shading cost (`vfx_lab --smoke-bench`).
     ShowcaseSmoke,
-    /// A DO27 firefight on Europa (airless): six hover washes on ice with two duct plumes each,
+    /// A partner game firefight on Europa (airless): six hover washes on ice with two duct plumes each,
     /// two jetpack pilots, a chaincannon and two rifles firing with muzzles and tracers, and 30
     /// hits a second on metal, concrete and glass (`vfx_lab --combat-bench`).
     CombatAirless,
@@ -109,7 +109,7 @@ pub fn run_shot(
                 .ok_or_else(|| VfxError::Shader("spawn failed".into()))?;
             (scene, profile.particle_capacity as f32 * 0.995)
         }
-        BenchShot::Do27Barrage => {
+        BenchShot::PartnerBarrage => {
             for def in [
                 regia_vfx::showcase::explosion(),
                 regia_vfx::showcase::dust_trail(),
@@ -220,7 +220,7 @@ pub fn run_shot(
     };
     let mut fired = 0u64;
     let mut fire = |scene: &mut VfxScene, tick: u32| {
-        if shot == BenchShot::Do27Barrage && tick.is_multiple_of(24) {
+        if shot == BenchShot::PartnerBarrage && tick.is_multiple_of(24) {
             let x = -12.0 + (fired % 7) as f32 * 4.0;
             let z = -4.0 + (fired % 3) as f32 * 3.0;
             let _ = scene.spawn("explosion", Vec3::new(x, 0.2, z), Vec3::Y, 100 + fired);
@@ -268,7 +268,7 @@ pub fn run_shot(
     // Warm up until the pool is saturated (or 12 s of sim time; the barrage runs 4 s).
     let warmup_ticks = match shot {
         BenchShot::SmokeStress => (12.0 / dt) as u32,
-        BenchShot::Do27Barrage => (4.0 / dt) as u32,
+        BenchShot::PartnerBarrage => (4.0 / dt) as u32,
         BenchShot::ShowcaseSmoke => (7.0 / dt) as u32,
         // Mars dust washes linger 3.5–6 s: reach the steady state.
         BenchShot::CombatAirless | BenchShot::CombatMars => (7.0 / dt) as u32,
@@ -368,6 +368,8 @@ fn smoke_stress(budget: u32) -> regia_vfx::VfxSystemDef {
             bounds: None,
             budget,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "smoke".into(),

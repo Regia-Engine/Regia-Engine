@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT-0
-//! `hero_r1`: DO27's hero buildings and the X12 on DO27's own ground, three cameras each
+//! `hero_r1`: a partner game's hero buildings and the X12 on a partner game's own ground, three cameras each
 //! See [`lookdev::hero`].
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> hero_r1 --out <dir> [--asset <name>|all] [--list]
+//! REGIA_PARTNER_CONTENT=<partner-content> hero_r1 --out <dir> [--asset <name>|all] [--list]
 //!     [--size 1920x1080] [--tex 2048] [--frames 14] [--occluder]
 //! ```
 //!
@@ -76,8 +76,8 @@ fn horiz(azimuth: f32) -> Vec3 {
 }
 
 fn run(args: &[String]) -> Result<(), LookdevError> {
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let assets = hero::catalog(&content);
     if args.iter().any(|a| a == "--list") {
         for a in &assets {
@@ -124,9 +124,9 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
         };
         let terrain = planets.get(asset.planet, options.terrain_resolution)?;
         let content_map = terrain
-            .do27
+            .partner
             .as_deref()
-            .ok_or_else(|| LookdevError::Config("the map has no DO27 content".into()))?;
+            .ok_or_else(|| LookdevError::Config("the map has no partner content".into()))?;
         let toward_sun = Vec3::from_array(content_map.map.sun.toward);
         let anchor = content_map
             .cameras

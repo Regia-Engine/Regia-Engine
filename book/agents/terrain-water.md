@@ -5,7 +5,7 @@ surface at a fixed `level` with small ripples, colored by its depth over the ter
 no simulation. ADR-1237 describes the shading model.
 
 **Where it is drawn.** The offscreen terrain renderer draws the plane when it is given one:
-`render_offscreen`, `samples/terrain_lab` and its DO27 evidence shots. The look-dev harness
+`render_offscreen`, `samples/terrain_lab` and its partner game evidence shots. The look-dev harness
 builds its terrain without water. In the runtime frame (`TerrainSharedDraw`), an app with
 `WaterPlugin` draws the plane as a water body over the whole map at the plane's level
 (ADR-1620): it shows in `water.state` with `terrain` set to this terrain, and

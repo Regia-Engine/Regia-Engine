@@ -66,9 +66,9 @@ why = "the deterministic physics core: Strict/Fast modes, the DetMath providers,
 
 [[crate]]
 path = "crates/regia_world_geom"
-why = "the world-geometry query DO27's lockstep sim calls every tick: floor, ceiling, wall push, segments (spec 121 § 2 item 3; Stage A compat from W-01, ADR-8050)"
+why = "the world-geometry query a partner game's lockstep sim calls every tick: floor, ceiling, wall push, segments (spec 121 § 2 item 3; Stage A compat from W-01, ADR-8050)"
 
-# Plan row W-01 (ADR-8050): the one HashMap of DO27's as-is tunnel code. ADR-8166 (review rev-b L1, L2) moved
+# Plan row W-01 (ADR-8050): the one HashMap of a partner game's as-is tunnel code. ADR-8166 (review rev-b L1, L2) moved
 # its std trig, sqrt and float min/max/clamp onto `regia_detsim::math` and `regia_detsim::float::det_*`, so those
 # pins are gone.
 
@@ -76,13 +76,13 @@ why = "the world-geometry query DO27's lockstep sim calls every tick: floor, cei
 path = "crates/regia_world_geom/src/compat/pack.rs"
 text = "use std::collections::HashMap;"
 rule = "hash_iteration"
-why = "as-is DO27 copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; validation only, never sim state, but the issue order varies per process. Stage B issue: the bake checks of work item W-09 replace it"
+why = "as-is partner copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; validation only, never sim state, but the issue order varies per process. Stage B issue: the bake checks of work item W-09 replace it"
 
 [[pin]]
 path = "crates/regia_world_geom/src/compat/pack.rs"
 text = "let mut seen: HashMap<&str, usize> = HashMap::new();"
 rule = "hash_iteration"
-why = "as-is DO27 copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; validation only, never sim state, but the issue order varies per process. Stage B issue: the bake checks of work item W-09 replace it"
+why = "as-is partner copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; validation only, never sim state, but the issue order varies per process. Stage B issue: the bake checks of work item W-09 replace it"
 
 # ADR-8877 (review sprint-v06-absorb-rev-b R3): the deterministic navigation left `regia_nav` (it was the
 # `[[module]]` row `crates/regia_nav/src/det`) for its own crate, so it now gets the crate checks too: its
@@ -91,6 +91,12 @@ why = "as-is DO27 copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; val
 [[crate]]
 path = "crates/regia_nav_det"
 why = "the deterministic navigation: grid, two-level search, flow fields, navmesh, layered tunnels, agents and crowds (plan rows S-01..S-06, W-20, ADR-8049, ADR-8174, ADR-8877); regia_nav's ECS navigation is not lockstep code"
+
+# ADR-8116, ADR-12517 (spec 122 V-01): the integer voxel field. No float type or literal in the crate
+# (`tests/no_floats.rs` scans it), no hash map, time, randomness or thread id in any result.
+[[crate]]
+path = "crates/regia_voxel_core"
+why = "the integer voxel field: bricks, fixed-point CSG ops, threaded apply, the VXOL op log and replay, field_hash and the per-voxel state term (spec 122 § 3 to § 9, ADR-8116); a lockstep sim applies digs through it"
 
 # ADR-8246: regia_world_geom's existing crate entry also covers query.rs, query_index.rs,
 # query_walls.rs and query_segment.rs (native Stage B). No query-path trig or libm.

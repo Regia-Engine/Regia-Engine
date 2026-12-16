@@ -184,20 +184,13 @@ impl TaskExecutor for BevyTaskExecutor<'_> {
     }
 }
 
-/// Run `f` with the default executor for `Mode::Fast` when the caller called [`crate::World::step`]
-/// without an explicit executor.
-///
-/// When `worker_count <= 1` or the `parallel` feature is off, this uses [`SerialExecutor`] without
-/// touching or initializing any task pool. When `parallel` is enabled and `worker_count > 1`, it
-/// reuses `bevy_tasks::ComputeTaskPool` (initializing it once with the hardware thread count if no
-/// engine pool was initialized yet).
-#[inline]
-pub(crate) fn with_fast_executor<R>(worker_count: usize, f: impl FnOnce(&dyn TaskExecutor) -> R) -> R {
-    if worker_count <= 1 {
-        return f(&SerialExecutor);
-    }
-    #[cfg(feature = "parallel")]
-    {
+/// Resolves the global pool only when a stage asks for concurrent work.
+#[cfg(feature = "parallel")]
+struct DefaultPool;
+
+#[cfg(feature = "parallel")]
+impl DefaultPool {
+    fn executor() -> BevyTaskExecutor<'static> {
         let pool = bevy_tasks::ComputeTaskPool::get_or_init(|| {
             let threads = std::thread::available_parallelism()
                 .map_or(1, usize::from)
@@ -207,8 +200,36 @@ pub(crate) fn with_fast_executor<R>(worker_count: usize, f: impl FnOnce(&dyn Tas
                 .thread_name("regia-phys-compute".to_owned())
                 .build()
         });
-        let exec = BevyTaskExecutor::new(pool);
-        f(&exec)
+        BevyTaskExecutor::new(pool)
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl TaskExecutor for DefaultPool {
+    fn max_concurrency(&self) -> usize {
+        Self::executor().max_concurrency()
+    }
+
+    fn run_workers(&self, worker_count: usize, f: &(dyn Fn(usize) + Sync)) {
+        Self::executor().run_workers(worker_count, f);
+    }
+}
+
+/// Run `f` with the default executor for `Mode::Fast` when the caller called [`crate::World::step`]
+/// without an explicit executor.
+///
+/// When `worker_count <= 1` or the `parallel` feature is off, this uses [`SerialExecutor`] without
+/// touching or initializing any task pool. When `parallel` is enabled and `worker_count > 1`, it
+/// resolves `bevy_tasks::ComputeTaskPool` on the first parallel stage, initializing it once with
+/// the hardware thread count if the engine has not initialized it yet.
+#[inline]
+pub(crate) fn with_fast_executor<R>(worker_count: usize, f: impl FnOnce(&dyn TaskExecutor) -> R) -> R {
+    if worker_count <= 1 {
+        return f(&SerialExecutor);
+    }
+    #[cfg(feature = "parallel")]
+    {
+        f(&DefaultPool)
     }
     #[cfg(not(feature = "parallel"))]
     {

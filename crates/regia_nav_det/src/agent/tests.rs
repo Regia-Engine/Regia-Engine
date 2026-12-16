@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/tests.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Lines 284-583 (the agent proofs: round a cliff, round a building, the choke, ten hulls through a gap, head-on
-// avoidance, a structure on the route, two runs give the same hash, a cloned state, the tick budget, turned-off
-// pathing, large-hull clearance, group slots) and 1239-1427 (the pit and reachability proofs), mark: as-is
-// for every assertion. Adapt (named issue: the game state is not in Regia, ADR-8405): the fixtures `world_with`,
-// `hull`, `building`, `step`, `pos`, `d2`, `pit_world`, `pit_step` and `ground_pass` drive a small test world that
-// implements `DetAgentWorld` and `DetMover` instead of DO27's game state, with Regia's own orders (go to, patrol,
-// group slots), disc separation and position hash; the unit and map names are neutral. The terrain fixtures at
-// lines 13-42 come as S-02 ported them (`search/tests.rs`). Not ported: `the_bore_twelve_shaft_...` (it reads a
-// game map file) and the tunnel tests (W-04). The crowd proofs live in `det/crowd.rs` (S-05).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1282,4 +1272,414 @@ fn the_kill_volume_claims_inside_the_radius_below_the_margin_plane() {
     let disc = vol.exclusion();
     assert_eq!(disc.below_y, -25.0);
     assert_eq!(disc.radius, 25.0);
+}
+
+#[test]
+fn goal_ring_does_not_hide_neighboring_obstacle() {
+    let stat = Arc::new(NavStatic::build(None, Arc::new(GridSettings::three_class())).expect("flat grid"));
+    let mut grid = NavGrid::new(stat).expect("grid");
+    let target = Stamp {
+        x_cm: 0,
+        z_cm: 0,
+        r_cm: 600,
+    };
+    let neighbor = Stamp {
+        x_cm: -1000,
+        z_cm: 0,
+        r_cm: 600,
+    };
+    grid.sync_stamps(vec![(1, target)]);
+    let from = grid.cell_at(-15.0, 0.0);
+    let to = grid.cell_at(0.0, 0.0);
+    let ring = DetAgents::goal_ring(&grid, Profile::HOVER, to);
+    assert!(
+        DetAgents::clear_line(&grid, Profile::HOVER, from, to, 0, ring),
+        "a target alone in its own disc has a clear approach"
+    );
+    grid.sync_stamps(vec![(1, target), (2, neighbor)]);
+    let ring = DetAgents::goal_ring(&grid, Profile::HOVER, to);
+    assert!(
+        !DetAgents::clear_line(&grid, Profile::HOVER, from, to, 0, ring),
+        "the target's goal ring must not hide a neighboring obstacle"
+    );
+}
+
+#[test]
+fn path_end_shortcut_respects_neighboring_obstacle() {
+    let make_world = |with_neighbor: bool| {
+        let mut world = World {
+            agents: DetAgents::new(DetAgentSettings {
+                direct_m: 10.0,
+                ..DetAgentSettings::default()
+            }),
+            ..World::default()
+        };
+        hull(&mut world, 10, 1, "hull", [-20.0, 0.0, -20.0]);
+        world.bodies.map.insert(
+            50,
+            Body {
+                pos: [0.0, 0.0, 0.0],
+                radius: 12.0,
+                team: 0,
+                building: true,
+                cruise: 0.0,
+                yaw: 0.0,
+            },
+        );
+        if with_neighbor {
+            world.bodies.map.insert(
+                51,
+                Body {
+                    pos: [-10.0, 0.0, -10.0],
+                    radius: 6.0,
+                    team: 0,
+                    building: true,
+                    cruise: 0.0,
+                    yaw: 0.0,
+                },
+            );
+        }
+        world.nav_prepare();
+        world
+    };
+
+    // With only the target stamped, moving the goal onto the target's disc extends the route.
+    let mut clear_world = make_world(false);
+    clear_world.tick = 1;
+    let first = clear_world.nav_steer(10, [-20.0, 0.0, -40.0], GOTO_PARK_M);
+    assert!(first.routed, "initial route planned");
+    clear_world.tick = 1 + REPATH_MIN_TICKS;
+    clear_world.nav_steer(10, [0.0, 0.0, 0.0], GOTO_PARK_M);
+    assert_eq!(
+        clear_world.agents.stats.route_extended, 1,
+        "target alone in goal ring extends the route"
+    );
+    assert_eq!(clear_world.agents.stats.repath_goal, 0);
+
+    // With a neighboring obstacle on the final leg inside the goal ring, the shortcut is refused.
+    let mut blocked_world = make_world(true);
+    blocked_world.tick = 1;
+    let first = blocked_world.nav_steer(10, [-20.0, 0.0, -40.0], GOTO_PARK_M);
+    assert!(first.routed, "initial route planned");
+    blocked_world.tick = 1 + REPATH_MIN_TICKS;
+    blocked_world.nav_steer(10, [0.0, 0.0, 0.0], GOTO_PARK_M);
+    assert_eq!(
+        blocked_world.agents.stats.route_extended, 0,
+        "path-end shortcut must not cut through a neighboring obstacle inside the goal ring"
+    );
+    assert_eq!(
+        blocked_world.agents.stats.repath_goal, 1,
+        "blocked shortcut queues a re-plan around the neighbor"
+    );
+}
+
+#[test]
+fn goal_inside_own_disc_still_reachable() {
+    let mut state = world_with(None);
+    state.bodies.map.insert(
+        50,
+        Body {
+            pos: [0.0, 0.0, 0.0],
+            radius: 6.0,
+            team: 0,
+            building: true,
+            cruise: 0.0,
+            yaw: 0.0,
+        },
+    );
+    hull(&mut state, 10, 1, "hull", [-30.0, 0.0, 0.0]);
+    state.nav_prepare();
+
+    assert!(
+        state.agents.line_clear(10, [0.0, 0.0, 0.0], &state.bodies),
+        "straight line into the target's own disc stays clear"
+    );
+
+    let steer = state.nav_steer(10, [0.0, 0.0, 0.0], 11.0);
+    assert!(!steer.routed, "close target inside its own disc steers directly");
+    assert_eq!(state.agents.stats.direct_calls, 1);
+
+    // Drive the hull to the target's perimeter; it arrives without sticking.
+    state.issue_unit_order(1, &[10], Order::GoTo { x: 0.0, z: 0.0 });
+    for _ in 0..60 * 10 {
+        step(&mut state);
+        if d2(pos(&state, 10), [0.0, 0.0, 0.0]) <= 11.0 {
+            break;
+        }
+    }
+    let final_dist = d2(pos(&state, 10), [0.0, 0.0, 0.0]);
+    assert!(
+        final_dist <= 11.0,
+        "hull reached the target standing in its own disc (distance {final_dist} m)"
+    );
+    assert_eq!(state.agents.stats.stuck_events, 0);
+}
+
+#[test]
+fn goal_ring_rejects_cliff_and_pit_cells() {
+    // A cliff strip at x in [-15.5, -9.5] puts a cliff cell at x = -5 inside the target's goal
+    // ring while keeping the goal center at (0, 0) and the +X side flat.
+    let cliff_ground = terrain(|x, z| {
+        if (-15.5..=-9.5).contains(&x) && z.abs() <= 20.0 {
+            60.0
+        } else {
+            0.0
+        }
+    });
+    let cliff_stat = Arc::new(
+        NavStatic::build(Some(&cliff_ground), Arc::new(GridSettings::three_class())).expect("cliff grid"),
+    );
+    let mut cliff_grid = NavGrid::new(cliff_stat).expect("grid");
+    let target = Stamp {
+        x_cm: 0,
+        z_cm: 0,
+        r_cm: 1000,
+    };
+    cliff_grid.sync_stamps(vec![(1, target)]);
+    let to = cliff_grid.cell_at(0.0, 0.0);
+    assert!(
+        !cliff_grid.terrain_blocked(Profile::HOVER, to),
+        "goal cell itself sits on flat ground"
+    );
+    assert!(
+        cliff_grid.terrain_blocked(Profile::HOVER, cliff_grid.cell_at(-5.0, 0.0)),
+        "neighboring cell at (-5, 0) inside the target's goal ring is terrain-blocked"
+    );
+    let ring = DetAgents::goal_ring(&cliff_grid, Profile::HOVER, to);
+    assert!(
+        !DetAgents::clear_line(
+            &cliff_grid,
+            Profile::HOVER,
+            cliff_grid.cell_at(-25.0, 0.0),
+            to,
+            0,
+            ring,
+        ),
+        "cliff inside the goal ring must not pass"
+    );
+    assert!(
+        DetAgents::clear_line(
+            &cliff_grid,
+            Profile::HOVER,
+            cliff_grid.cell_at(20.0, 0.0),
+            to,
+            0,
+            ring,
+        ),
+        "open side of the target disc stays clear"
+    );
+
+    // Flat floor below the exclusion plane isolates pit exclusion without any cliff slope.
+    let flat_low = terrain(|_, _| -40.0);
+    let pit_stat =
+        Arc::new(NavStatic::build(Some(&flat_low), Arc::new(GridSettings::three_class())).expect("pit grid"));
+    let mut pit_grid = NavGrid::new(pit_stat).expect("grid");
+    let pit_target = Stamp {
+        x_cm: 0,
+        z_cm: 0,
+        r_cm: 800,
+    };
+    pit_grid.sync_stamps(vec![(1, pit_target)]);
+    pit_grid.set_exclusions(&[ExclusionDisc {
+        center_x: -5.0,
+        center_z: 0.0,
+        radius: 3.0,
+        below_y: -25.0,
+    }]);
+    let pit_cell = pit_grid.cell_at(-5.0, 0.0);
+    assert!(pit_grid.excluded(pit_cell));
+    assert!(!pit_grid.terrain_blocked(Profile::HOVER, pit_cell));
+    let to = pit_grid.cell_at(0.0, 0.0);
+    let ring = DetAgents::goal_ring(&pit_grid, Profile::HOVER, to);
+    assert!(
+        !DetAgents::clear_line(
+            &pit_grid,
+            Profile::HOVER,
+            pit_grid.cell_at(-20.0, 0.0),
+            to,
+            0,
+            ring,
+        ),
+        "excluded pit cell inside the goal ring must not pass"
+    );
+    assert!(
+        DetAgents::clear_line(
+            &pit_grid,
+            Profile::HOVER,
+            pit_grid.cell_at(20.0, 0.0),
+            to,
+            0,
+            ring,
+        ),
+        "clear side away from the pit still passes"
+    );
+    pit_grid.set_exclusions(&[]);
+    let ring = DetAgents::goal_ring(&pit_grid, Profile::HOVER, to);
+    assert!(
+        DetAgents::clear_line(
+            &pit_grid,
+            Profile::HOVER,
+            pit_grid.cell_at(-20.0, 0.0),
+            to,
+            0,
+            ring,
+        ),
+        "removing the exclusion restores the clear approach"
+    );
+}
+
+#[test]
+fn goal_ring_handles_multiple_overlapping_goal_stamps() {
+    let stat = Arc::new(NavStatic::build(None, Arc::new(GridSettings::three_class())).expect("flat grid"));
+    let mut grid = NavGrid::new(stat).expect("grid");
+    let target_a = Stamp {
+        x_cm: 0,
+        z_cm: 0,
+        r_cm: 600,
+    };
+    let target_b = Stamp {
+        x_cm: 200,
+        z_cm: 0,
+        r_cm: 600,
+    };
+    let neighbor = Stamp {
+        x_cm: -1000,
+        z_cm: 0,
+        r_cm: 600,
+    };
+    grid.sync_stamps(vec![(1, target_a), (2, target_b)]);
+    let from = grid.cell_at(-15.0, 0.0);
+    let to = grid.cell_at(0.0, 0.0);
+    let ring = DetAgents::goal_ring(&grid, Profile::HOVER, to);
+    assert!(
+        DetAgents::clear_line(&grid, Profile::HOVER, from, to, 0, ring),
+        "two stamps both covering the goal center stay clear"
+    );
+    grid.sync_stamps(vec![(1, target_a), (2, target_b), (3, neighbor)]);
+    let ring = DetAgents::goal_ring(&grid, Profile::HOVER, to);
+    assert!(
+        !DetAgents::clear_line(&grid, Profile::HOVER, from, to, 0, ring),
+        "a third non-goal stamp on the approach blocks the line"
+    );
+}
+
+#[test]
+fn goal_ring_clear_line_determinism_cold_warm_and_cross_isa() {
+    let stamps = vec![
+        (
+            10,
+            Stamp {
+                x_cm: 0,
+                z_cm: 0,
+                r_cm: 601,
+            },
+        ),
+        (
+            20,
+            Stamp {
+                x_cm: -999,
+                z_cm: 17,
+                r_cm: 599,
+            },
+        ),
+        (
+            30,
+            Stamp {
+                x_cm: 733,
+                z_cm: -412,
+                r_cm: 333,
+            },
+        ),
+        (
+            40,
+            Stamp {
+                x_cm: -450,
+                z_cm: 811,
+                r_cm: 777,
+            },
+        ),
+    ];
+    let sweep = |grid: &NavGrid| -> (u64, u32, u32) {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut pass_count = 0u32;
+        let mut block_count = 0u32;
+        let profiles = [
+            Profile::HOVER,
+            Profile::HOVER_LARGE,
+            Profile::FOOT,
+            Profile::WALKER,
+            Profile::JET,
+        ];
+        let goals = [[0.0f32, 0.0], [-10.0, 0.0], [7.5, -4.0], [-4.5, 8.0]];
+        for profile in profiles {
+            for goal in goals {
+                let to = grid.cell_at(goal[0], goal[1]);
+                let ring = if grid.passable(profile, to) {
+                    0
+                } else {
+                    DetAgents::goal_ring(grid, profile, to)
+                };
+                for dz in -4i32..=4 {
+                    for dx in -4i32..=4 {
+                        let from = grid.cell_at(goal[0] + dx as f32 * 5.0, goal[1] + dz as f32 * 5.0);
+                        let ok = DetAgents::clear_line(grid, profile, from, to, 0, ring);
+                        if ok {
+                            pass_count += 1;
+                        } else {
+                            block_count += 1;
+                        }
+                        h ^= u64::from(ok);
+                        h = h.wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+            }
+        }
+        (h, pass_count, block_count)
+    };
+
+    let stat = Arc::new(NavStatic::build(None, Arc::new(GridSettings::three_class())).expect("flat grid"));
+    let mut cold = NavGrid::new(stat.clone()).expect("cold");
+    cold.sync_stamps(stamps.clone());
+
+    let mut reversed = NavGrid::new(stat.clone()).expect("reversed");
+    let mut rev_stamps = stamps.clone();
+    rev_stamps.reverse();
+    reversed.sync_stamps(rev_stamps);
+
+    let mut warm = NavGrid::new(stat).expect("warm");
+    warm.sync_stamps(vec![
+        (
+            99,
+            Stamp {
+                x_cm: 300,
+                z_cm: 300,
+                r_cm: 1200,
+            },
+        ),
+        (
+            100,
+            Stamp {
+                x_cm: -1200,
+                z_cm: -500,
+                r_cm: 900,
+            },
+        ),
+    ]);
+    warm.sync_stamps(stamps);
+
+    let a = sweep(&cold);
+    let b = sweep(&reversed);
+    let c = sweep(&warm);
+    assert_eq!(a, b, "stamp input order must not affect clear_line");
+    assert_eq!(a, c, "warm grid after stamp churn must equal cold grid");
+    assert!(
+        a.1 > 0 && a.2 > 0,
+        "sweep exercised both clear and blocked lines: {a:?}"
+    );
+    const PINNED_GOAL_RING_SWEEP: (u64, u32, u32) = (0x3e5f_f95a_65e4_b011, 440, 1180);
+    assert_eq!(
+        a, PINNED_GOAL_RING_SWEEP,
+        "goal-ring clear_line sweep moved: (0x{:016x}, {}, {})",
+        a.0, a.1, a.2
+    );
 }

@@ -722,7 +722,7 @@ impl SurfaceCamera {
 #[tracing::instrument(target = "regia_editor", skip_all, name = "anim_skinned_render")]
 fn render_surface(
     device: &RenderDevice,
-    mesh: &PreviewMesh,
+    (mesh, morph_weights): (&PreviewMesh, &[f32]),
     globals: &[Mat4],
     camera: SurfaceCamera,
     size: [u32; 2],
@@ -742,7 +742,8 @@ fn render_surface(
         .collect();
     let sky = crate::render::sky_sphere();
     let sky_mat = crate::render::sky_material();
-    let mut meshes = Vec::with_capacity(mesh.parts.len() * (ghost_draws.len() + 1) + 1);
+    let parts = mesh.posed_parts(morph_weights);
+    let mut meshes = Vec::with_capacity(parts.len() * (ghost_draws.len() + 1) + 1);
     crate::render::push_sky(
         &mut meshes,
         &sky.0,
@@ -751,7 +752,7 @@ fn render_surface(
         camera.eye,
         camera.radius * 30.0,
     );
-    for (index, part) in mesh.parts.iter().enumerate() {
+    for (index, part) in parts.iter().enumerate() {
         meshes.push(FrameMesh {
             mesh_key: regia_render::runtime::mesh_key(part),
             object_key: index as u64 + 2,
@@ -769,7 +770,7 @@ fn render_surface(
         });
     }
     for (ghost, (ghost_material, ghost_palette)) in ghost_draws.iter().enumerate() {
-        for (index, part) in mesh.parts.iter().enumerate() {
+        for (index, part) in parts.iter().enumerate() {
             meshes.push(FrameMesh {
                 mesh_key: regia_render::runtime::mesh_key(part),
                 object_key: ((ghost as u64 + 1) << 32) | (index as u64 + 2),
@@ -825,7 +826,7 @@ fn surface_texture(
     ui: &egui::Ui,
     id: &str,
     device: &RenderDevice,
-    mesh: &Arc<PreviewMesh>,
+    (mesh, morph_weights): (&Arc<PreviewMesh>, &Arc<[f32]>),
     (globals, ghosts): (&[Mat4], &[Ghost]),
     orbit: [f32; 3],
     rect: egui::Rect,
@@ -845,6 +846,7 @@ fn surface_texture(
     tokens.muted.to_array().hash(&mut hash);
     for value in orbit
         .into_iter()
+        .chain(morph_weights.iter().copied())
         .chain(globals.iter().flat_map(|m| m.to_cols_array()))
     {
         value.to_bits().hash(&mut hash);
@@ -882,12 +884,21 @@ fn surface_texture(
     if slot.requested() != Some(key) {
         let device = device.clone();
         let mesh = mesh.clone();
+        let morph_weights = morph_weights.clone();
         let globals = Arc::<[Mat4]>::from(globals);
         let ghosts = ghosts.to_vec();
         let color = tokens.muted;
         slot.request(key, Some(ctx), move || {
             let camera = SurfaceCamera::new(&globals, Some(&mesh), orbit, size[0] as f32 / size[1] as f32);
-            let image = render_surface(&device, &mesh, &globals, camera, size, color, &ghosts)?;
+            let image = render_surface(
+                &device,
+                (&mesh, &morph_weights),
+                &globals,
+                camera,
+                size,
+                color,
+                &ghosts,
+            )?;
             let frame = SurfaceFrame {
                 source,
                 projection: camera.projection(),
@@ -963,7 +974,15 @@ pub(crate) fn skinned_widget(
     let painter = ui.painter_at(rect);
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let surface = appearance.mesh.as_ref().zip(device).and_then(|(mesh, device)| {
-        surface_texture(ui, id, device, mesh, (globals, &appearance.ghosts), *orbit, rect)
+        surface_texture(
+            ui,
+            id,
+            device,
+            (mesh, &appearance.morph_weights),
+            (globals, &appearance.ghosts),
+            *orbit,
+            rect,
+        )
     });
     let (projection, overlay_globals) = if let Some((frame, texture)) = &surface {
         painter.image(
@@ -1171,7 +1190,7 @@ mod tests {
         let camera = SurfaceCamera::new(&rest, Some(&mesh), [0.7, 0.35, 1.0], 1.0);
         let color = crate::theme::ThemeTokens::default().text;
         let render = |pose| {
-            render_surface(&device, &mesh, pose, camera, [160, 160], color, &[])
+            render_surface(&device, (&mesh, &[]), pose, camera, [160, 160], color, &[])
                 .expect("render the weighted geometry")
         };
         let rest_image = render(&rest);
@@ -1223,7 +1242,7 @@ mod tests {
         let camera = SurfaceCamera::new(&rest, Some(&mesh), [0.0, 0.1, 1.6], 1.0);
         let color = tokens.text;
         let render = |ghosts: &[Ghost]| {
-            render_surface(&device, &mesh, &rest, camera, [192, 192], color, ghosts)
+            render_surface(&device, (&mesh, &[]), &rest, camera, [192, 192], color, ghosts)
                 .expect("render the preview surface")
         };
         let plain = render(&[]);
@@ -1273,5 +1292,35 @@ mod tests {
             .filter(|(a, b)| a != b)
             .count();
         assert!(covered > 200, "both ghosts draw together: {covered} pixels");
+    }
+
+    #[test]
+    fn ani_13_morph_weight_changes_the_gpu_preview() {
+        let device = match crate::render::headless_device() {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipped morph preview rendering: {error}");
+                return;
+            }
+        };
+        let rig = PreviewRig::demo();
+        let mesh = super::super::preview_mesh::tests::demo_with_morph(&rig.skeleton);
+        assert_eq!(mesh.morph_names(), ["bulge".to_string()]);
+        let rest = rig.skeleton.globals(&rig.skeleton.bind_pose_pose(), None);
+        let camera = SurfaceCamera::new(&rest, Some(&mesh), [0.7, 0.35, 1.0], 1.0);
+        let color = crate::theme::ThemeTokens::default().text;
+        let render = |weights: &[f32]| {
+            render_surface(&device, (&mesh, weights), &rest, camera, [160, 160], color, &[])
+                .expect("render the morphed geometry")
+        };
+        let neutral = render(&[0.0]);
+        let morphed = render(&[1.0]);
+        let changed = neutral
+            .pixels
+            .iter()
+            .zip(&morphed.pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 96, "the morph weight changed {changed} pixels");
     }
 }

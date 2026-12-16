@@ -468,10 +468,11 @@ fn log_01_behavior_tree_remaps_children_and_cut_undo() {
         { "op": "add_node", "kind": "leaf", "name": "idle", "parent": 0, "task": "game::Idle" },
     ] }),
     );
+    // Projected layout: the branch and its child are at x = 0; the root and the idle sibling are not.
     let selected = client.call(
         "editor.graph_clipboard",
         json!({
-            "kind": "behavior_tree", "action": "box_select", "rect": [160, 30, 400, 80],
+            "kind": "behavior_tree", "action": "box_select", "rect": [-1.0, 50.0, 40.0, 130.0],
         }),
     );
     assert_eq!(selected["selected"], json!([1, 2]));
@@ -578,4 +579,675 @@ fn log_01_clipboard_refusal_leaves_the_document_and_stack_intact() {
     let nodes = client.call("editor.logic_state", json!({}))["nodes"].clone();
     assert_eq!(nodes.as_array().map(Vec::len), Some(2));
     std::fs::remove_dir_all(project).expect("remove fixture");
+}
+
+#[test]
+fn mat17_editable_key_click_places_at_cursor_and_undoes() {
+    let project = regia_test_utils::unique_temp_dir("mat17_key_click");
+    let mut c = Client::new(&project);
+    c.call("editor.matgraph_open", json!({"create":true}));
+    let depth = c.app.world().resource::<UndoStack>().undo_depth();
+    c.call("editor.matgraph_key_click", json!({"key":"Q", "kind":"Add"}));
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth);
+    let placed = c.call(
+        "editor.matgraph_key_click",
+        json!({"key":"Q", "at":[123.0,-45.0]}),
+    );
+    let name = placed["node"].as_str().expect("placed node");
+    let e = c
+        .app
+        .world()
+        .resource::<regia_editor::matgraph_editor::MatGraphEditor>();
+    assert_eq!(e.doc.positions().get(name), Some(&[123.0, -45.0]));
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    c.call("editor.undo", json!({}));
+    assert!(
+        !c.app
+            .world()
+            .resource::<regia_editor::matgraph_editor::MatGraphEditor>()
+            .doc
+            .graph
+            .nodes
+            .contains_key(name)
+    );
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log12_variable_read_write_placement_and_input_promotion_are_single_undo_steps() {
+    let project = regia_test_utils::unique_temp_dir("log12_variables");
+    let mut c = Client::new(&project);
+    c.call("editor.logic_open", json!({"create":true}));
+    c.call(
+        "editor.logic_variable_set",
+        json!({"scope":"local", "name":"count", "default":7}),
+    );
+    let before = c.app.world().resource::<UndoStack>().undo_depth();
+    let read = c.call(
+        "editor.logic_variable_node",
+        json!({"scope":"local","name":"count","mode":"read","at":[11.0,22.0]}),
+    );
+    let write = c.call(
+        "editor.logic_variable_node",
+        json!({"scope":"local","name":"count","mode":"write","at":[33.0,44.0]}),
+    );
+    assert_ne!(read["node"], write["node"]);
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), before + 2);
+    let node = write["node"].as_u64().expect("write id");
+    let promoted = c.call(
+        "editor.logic_promote_input",
+        json!({"node":node,"input":"value","name":"amount"}),
+    );
+    assert_eq!(promoted["key"], "local/amount");
+    let e = c
+        .app
+        .world()
+        .resource::<regia_editor::logic_graph_editor::LogicEditor>();
+    assert_eq!(
+        e.doc
+            .locals
+            .iter()
+            .find(|v| v.name == "amount")
+            .expect("local")
+            .default,
+        regia_ai::state_tree::Literal::Int(7)
+    );
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), before + 3);
+    c.call("editor.undo", json!({}));
+    assert!(
+        !c.app
+            .world()
+            .resource::<regia_editor::logic_graph_editor::LogicEditor>()
+            .doc
+            .locals
+            .iter()
+            .any(|v| v.name == "amount")
+    );
+    c.call("editor.undo", json!({}));
+    c.call("editor.undo", json!({}));
+    assert!(
+        c.app
+            .world()
+            .resource::<regia_editor::logic_graph_editor::LogicEditor>()
+            .doc
+            .nodes
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log13_new_graph_hints_disappear_on_save_and_used_event_survives() {
+    let project = regia_test_utils::unique_temp_dir("log13_starters");
+    let mut c = Client::new(&project);
+    c.call(
+        "editor.logic_open",
+        json!({"create":true,"path":"hints.logic.ron"}),
+    );
+    let state = c.call("editor.logic_state", json!({}));
+    assert_eq!(state["starters"].as_array().expect("starter hints").len(), 2);
+    assert!(state["nodes"].as_array().expect("authored nodes").is_empty());
+    c.call("editor.logic_starter", json!({"event":"start"}));
+    c.call("editor.logic_save", json!({}));
+    let state = c.call("editor.logic_state", json!({}));
+    assert!(state["starters"].as_array().expect("hints hidden").is_empty());
+    let def =
+        LogicGraphDef::from_ron(&std::fs::read_to_string(project.join("hints.logic.ron")).expect("saved"))
+            .expect("parse");
+    assert_eq!(def.rules.len(), 1);
+    assert_eq!(def.rules[0].event, regia_ai::logic::LogicEvent::Start);
+    c.call("editor.logic_open", json!({"path":"hints.logic.ron"}));
+    assert!(
+        c.call("editor.logic_state", json!({}))["starters"]
+            .as_array()
+            .expect("no new hints")
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log12_promotion_preserves_each_literal_type_and_rejects_atomically() {
+    use regia_ai::logic::{Binding, LocalDef};
+    use regia_ai::logic_edit::{LogicNodeKind, LogicOp};
+    use regia_ai::state_tree::Literal;
+    use regia_editor::logic_graph_editor::LogicEditor;
+    let project = regia_test_utils::unique_temp_dir("log12_promote_types");
+    let mut c = Client::new(&project);
+    c.call("editor.logic_open", json!({"create":true}));
+    for (index, value) in [
+        Literal::Bool(true),
+        Literal::Int(-9),
+        Literal::Float(2.5),
+        Literal::String("open".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let add = LogicOp::AddAction {
+            task: "logic::SetBlackboard".into(),
+            set: std::collections::BTreeMap::from([("value".into(), Binding::Literal(value.clone()))]),
+            id: None,
+            at: None,
+        };
+        let added = c.call(
+            "editor.logic_edit",
+            json!({"ops":[serde_json::to_value(add).expect("op")]}),
+        );
+        let node = added["created"][0].as_u64().expect("node") as u32;
+        let name = format!("value_{index}");
+        let depth = c.app.world().resource::<UndoStack>().undo_depth();
+        c.call(
+            "editor.logic_promote_input",
+            json!({"node":node,"input":"value","name":name}),
+        );
+        let e = c.app.world().resource::<LogicEditor>();
+        assert!(e.doc.locals.contains(&LocalDef {
+            name: name.clone(),
+            default: value.clone()
+        }));
+        assert!(
+            matches!(&e.doc.nodes[&node].kind,LogicNodeKind::Action{set,..} if set["value"]==Binding::BbRef(format!("local/{name}")))
+        );
+        assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+        let before = c.app.world().resource::<LogicEditor>().doc.clone();
+        assert_eq!(
+            reason(
+                &c.try_call(
+                    "editor.logic_promote_input",
+                    json!({"node":node,"input":"value","name":name})
+                )
+                .expect_err("collision")
+            ),
+            "duplicate_name"
+        );
+        assert_eq!(c.app.world().resource::<LogicEditor>().doc, before);
+        assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+        c.call("editor.undo", json!({}));
+        assert!(
+            matches!(&c.app.world().resource::<LogicEditor>().doc.nodes[&node].kind,LogicNodeKind::Action{set,..} if set["value"]==Binding::Literal(value))
+        );
+    }
+    let before = c.app.world().resource::<LogicEditor>().doc.clone();
+    let depth = c.app.world().resource::<UndoStack>().undo_depth();
+    for params in [
+        json!({"node":999999,"input":"value"}),
+        json!({"node":1,"input":"flow"}),
+        json!({"node":1,"input":"value","name":"bad/name"}),
+    ] {
+        assert!(c.try_call("editor.logic_promote_input", params).is_err());
+        assert_eq!(c.app.world().resource::<LogicEditor>().doc, before);
+        assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth);
+    }
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn mat17_invalid_bindings_and_positions_leave_map_and_history_unchanged() {
+    let project = regia_test_utils::unique_temp_dir("mat17_refusals");
+    let mut c = Client::new(&project);
+    c.call("editor.matgraph_open", json!({"create":true}));
+    let before = c.call("editor.matgraph_key_click", json!({}));
+    let depth = c.app.world().resource::<UndoStack>().undo_depth();
+    for (params, code) in [
+        (json!({"key":"Ctrl+A","kind":"Add"}), "bad_key"),
+        (json!({"key":"Q","kind":"NoSuchKind"}), "bad_kind"),
+        (json!({"key":"Q","at":[1.0,2.0]}), "unbound_key"),
+        (json!({"key":"A","at":[1e100,0.0]}), "bad_position"),
+        (json!({"key":"A","kind":"Add","at":[0.0,0.0]}), "bad_params"),
+    ] {
+        assert_eq!(
+            reason(
+                &c.try_call("editor.matgraph_key_click", params)
+                    .expect_err("refused")
+            ),
+            code
+        );
+        assert_eq!(c.call("editor.matgraph_key_click", json!({})), before);
+        assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth);
+    }
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log13_unused_hints_never_serialize_and_failed_saves_keep_them() {
+    let project = regia_test_utils::unique_temp_dir("log13_unused");
+    let mut c = Client::new(&project);
+    c.call("editor.logic_open", json!({"create":true}));
+    assert!(c.try_call("editor.logic_save", json!({})).is_err());
+    assert_eq!(
+        c.call("editor.logic_state", json!({}))["starters"]
+            .as_array()
+            .expect("hints")
+            .len(),
+        2
+    );
+    let depth = c.app.world().resource::<UndoStack>().undo_depth();
+    c.call("editor.logic_save", json!({"path":"unused.logic.ron"}));
+    assert_eq!(
+        c.app.world().resource::<UndoStack>().undo_depth(),
+        depth,
+        "hiding hints is view state"
+    );
+    let saved =
+        LogicGraphDef::from_ron(&std::fs::read_to_string(project.join("unused.logic.ron")).expect("saved"))
+            .expect("parse");
+    assert!(saved.rules.is_empty());
+    assert!(
+        c.call("editor.logic_state", json!({}))["starters"]
+            .as_array()
+            .expect("no hints")
+            .is_empty()
+    );
+    assert_eq!(
+        reason(
+            &c.try_call("editor.logic_starter", json!({"event":"tick"}))
+                .expect_err("no hint")
+        ),
+        "hint_unavailable"
+    );
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log12_variable_gestures_save_reopen_and_execute_the_authored_rule() {
+    let project = regia_test_utils::unique_temp_dir("log12_runtime");
+    let mut c = Client::new(&project);
+    c.call(
+        "editor.logic_open",
+        json!({"create":true,"path":"variables.logic.ron"}),
+    );
+    c.call(
+        "editor.logic_variable_set",
+        json!({"scope":"local","name":"count","default":7}),
+    );
+    let read = c.call(
+        "editor.logic_variable_node",
+        json!({"scope":"local","name":"count","mode":"read","at":[240.0,0.0]}),
+    )["node"]
+        .clone();
+    let write = c.call(
+        "editor.logic_variable_node",
+        json!({"scope":"local","name":"count","mode":"write","at":[480.0,0.0]}),
+    )["node"]
+        .clone();
+    c.call(
+        "editor.logic_promote_input",
+        json!({"node":write,"input":"value","name":"amount"}),
+    );
+    c.call(
+        "editor.logic_variable_set",
+        json!({"scope":"local","name":"amount","default":9}),
+    );
+    let start = c.call("editor.logic_starter", json!({"event":"start"}))["node"].clone();
+    c.call(
+        "editor.logic_edit",
+        json!({"ops":[{"op":"connect","from":start,"to":read},{"op":"connect","from":read,"to":write}]}),
+    );
+    assert_eq!(c.call("editor.logic_validate", json!({}))["valid"], true);
+    c.call("editor.logic_save", json!({}));
+    c.call("editor.logic_open", json!({"path":"variables.logic.ron"}));
+    let def = LogicGraphDef::from_ron(
+        &std::fs::read_to_string(project.join("variables.logic.ron")).expect("saved"),
+    )
+    .expect("parse");
+    assert_eq!(def.rules.len(), 1);
+    let graph = LogicGraph::compile(&def, &BtTaskRegistry::default()).expect("compile");
+    let entity = c
+        .app
+        .world_mut()
+        .spawn((graph, Blackboard::new(), LogicInbox::default()))
+        .id();
+    c.app.world_mut().run_schedule(FixedUpdate);
+    let status = c.call("logic.status", json!({"entity":entity.to_bits()}));
+    assert_eq!(status["locals"]["count"], 9, "{status}");
+    assert_eq!(status["rules"][0]["fires"], 1, "{status}");
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log12_promotes_referenced_entity_defaults_and_sanitizes_automatic_names() {
+    use regia_ai::logic::Binding;
+    use regia_ai::logic_edit::LogicOp;
+    let project = regia_test_utils::unique_temp_dir("log12_reference");
+    let mut c = Client::new(&project);
+    c.call("editor.logic_open", json!({"create":true}));
+    c.call(
+        "editor.logic_variable_set",
+        json!({"scope":"entity","name":"speed","type":"float","default":2.5}),
+    );
+    let op = LogicOp::AddAction {
+        task: "custom::Task".into(),
+        set: std::collections::BTreeMap::from([("move/speed".into(), Binding::BbRef("entity/speed".into()))]),
+        id: None,
+        at: None,
+    };
+    let node = c.call(
+        "editor.logic_edit",
+        json!({"ops":[serde_json::to_value(op).expect("op")]}),
+    )["created"][0]
+        .clone();
+    let promoted = c.call(
+        "editor.logic_promote_input",
+        json!({"node":node,"input":"move/speed"}),
+    );
+    assert_eq!(promoted["key"], "local/move_speed");
+    let vars = c.call("editor.logic_variables", json!({}));
+    assert!(
+        vars["variables"]
+            .as_array()
+            .expect("variables")
+            .iter()
+            .any(|v| v["name"] == "move_speed" && v["type"] == "float" && v["default"] == 2.5)
+    );
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log13_agent_hint_connections_and_palette_targets_are_single_undo_steps() {
+    use regia_editor::logic_graph_editor::LogicEditor;
+    let project = regia_test_utils::unique_temp_dir("log13_connections");
+    let mut c = Client::new(&project);
+    c.call("editor.logic_open", json!({"create":true}));
+    let target = c.call("editor.logic_edit", json!({"ops":[{"op":"add_condition"}]}))["created"][0].clone();
+    let depth = c.app.world().resource::<UndoStack>().undo_depth();
+    let linked = c.call("editor.logic_starter", json!({"event":"tick","to":target}));
+    assert_eq!(linked["target"], target);
+    assert_eq!(c.app.world().resource::<LogicEditor>().doc.wires.len(), 1);
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    c.call("editor.undo", json!({}));
+    assert_eq!(c.app.world().resource::<LogicEditor>().doc.nodes.len(), 1);
+    assert!(c.app.world().resource::<LogicEditor>().doc.wires.is_empty());
+    let added = c.call(
+        "editor.logic_starter",
+        json!({"event":"tick","add":{"op":"add_action","task":"logic::SetBlackboard"},"at":[480.0,160.0]}),
+    );
+    assert_ne!(added["node"], added["target"]);
+    assert_eq!(c.app.world().resource::<LogicEditor>().doc.nodes.len(), 3);
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    c.call("editor.undo", json!({}));
+    assert_eq!(c.app.world().resource::<LogicEditor>().doc.nodes.len(), 1);
+    let before = c.app.world().resource::<LogicEditor>().doc.clone();
+    assert_eq!(
+        reason(
+            &c.try_call(
+                "editor.logic_starter",
+                json!({"event":"tick","to":target,"add":{"op":"add_condition"},"at":[0.0,0.0]})
+            )
+            .expect_err("exclusive targets")
+        ),
+        "bad_params"
+    );
+    assert_eq!(c.app.world().resource::<LogicEditor>().doc, before);
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn log12_variable_drops_resolve_each_scope_and_refuse_world_containers() {
+    use regia_ai::logic::Binding;
+    use regia_ai::logic_edit::LogicNodeKind;
+    use regia_ai::state_tree::{Condition, Literal};
+    use regia_editor::logic_graph_editor::LogicEditor;
+    let project = regia_test_utils::unique_temp_dir("log12_drop_scopes");
+    let mut c = Client::new(&project);
+    c.call("editor.logic_open", json!({"create":true}));
+    for (scope, name, key) in [
+        ("local", "count", "local/count"),
+        ("entity", "count", "count"),
+        ("world", "shared/count", "world/shared/count"),
+    ] {
+        c.call(
+            "editor.logic_variable_set",
+            json!({"scope":scope,"name":name,"type":"int","default":11}),
+        );
+        for mode in ["read", "write"] {
+            let before = c.app.world().resource::<LogicEditor>().doc.clone();
+            let depth = c.app.world().resource::<UndoStack>().undo_depth();
+            let added = c.call(
+                "editor.logic_variable_node",
+                json!({"scope":scope,"name":name,"mode":mode,"at":[15.0,25.0]}),
+            );
+            let id = added["node"].as_u64().expect("node") as u32;
+            let node = &c.app.world().resource::<LogicEditor>().doc.nodes[&id];
+            assert_eq!(node.pos, [15.0, 25.0]);
+            if mode == "read" {
+                assert_eq!(
+                    node.kind,
+                    LogicNodeKind::Condition {
+                        condition: Condition::Has(key.into())
+                    }
+                );
+            } else {
+                assert!(matches!(&node.kind, LogicNodeKind::Action {set,..}
+                    if set["key"] == Binding::Literal(Literal::String(key.into()))
+                    && set["value"] == Binding::Literal(Literal::Int(11))));
+            }
+            assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+            c.call("editor.undo", json!({}));
+            assert_eq!(c.app.world().resource::<LogicEditor>().doc, before);
+        }
+    }
+    let before = c.app.world().resource::<LogicEditor>().doc.clone();
+    let depth = c.app.world().resource::<UndoStack>().undo_depth();
+    let error = c
+        .try_call(
+            "editor.logic_variable_node",
+            json!({
+                "scope":"world","name":"shared","mode":"read","at":[0.0,0.0]
+            }),
+        )
+        .expect_err("board is not a variable");
+    assert_eq!(reason(&error), "bad_variable");
+    assert_eq!(c.app.world().resource::<LogicEditor>().doc, before);
+    assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), depth);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn mat17_default_keys_place_each_common_kind_with_global_undo_and_redo() {
+    use regia_editor::matgraph_editor::MatGraphEditor;
+    let project = regia_test_utils::unique_temp_dir("mat17_default_kinds");
+    let mut c = Client::new(&project);
+    c.call("editor.matgraph_open", json!({"create":true}));
+    for (key, kind) in [("V", "Float"), ("A", "Add"), ("M", "Mul"), ("T", "Sample")] {
+        let before = c.app.world().resource::<UndoStack>().undo_depth();
+        let added = c.call("editor.matgraph_key_click", json!({"key":key,"at":[64.0,-32.0]}));
+        let name = added["node"].as_str().expect("node");
+        let e = c.app.world().resource::<MatGraphEditor>();
+        assert_eq!(e.doc.graph.nodes[name].kind(), kind);
+        assert_eq!(e.doc.positions().get(name), Some(&[64.0, -32.0]));
+        assert_eq!(c.app.world().resource::<UndoStack>().undo_depth(), before + 1);
+        c.call("editor.undo", json!({}));
+        assert!(
+            !c.app
+                .world()
+                .resource::<MatGraphEditor>()
+                .doc
+                .graph
+                .nodes
+                .contains_key(name)
+        );
+        c.call("editor.redo", json!({}));
+        assert_eq!(
+            c.app.world().resource::<MatGraphEditor>().doc.graph.nodes[name].kind(),
+            kind
+        );
+        c.call("editor.undo", json!({}));
+    }
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn behavior_tree_canvas_projects_ordered_cards_and_modifier_stacks() {
+    let dir = regia_test_utils::TempDir::new("regia-bt-canvas");
+    let mut client = Client::new(&dir);
+    client.call("editor.bt_open", json!({ "create": true }));
+    client.call(
+        "editor.bt_edit",
+        json!({ "ops": [
+            { "op": "add_node", "kind": "sequence" },
+            { "op": "add_node", "kind": "timeout", "parent": 0 },
+            { "op": "add_node", "kind": "repeat", "parent": 1 },
+            { "op": "add_node", "kind": "condition", "parent": 0, "index": 0, "key": "ready" },
+            { "op": "add_node", "kind": "compare", "parent": 0, "index": 1, "key": "health" },
+            { "op": "add_node", "kind": "leaf", "parent": 2 },
+            { "op": "add_node", "kind": "condition", "parent": 0, "key": "finished" },
+            { "op": "add_node", "kind": "selector" },
+            { "op": "add_node", "kind": "leaf", "parent": 7 }
+        ] }),
+    );
+
+    let before = client.call("editor.bt_state", json!({ "ron": true }));
+    let canvas = client.call("editor.bt_canvas", json!({}));
+    assert_eq!(canvas["revision"], before["revision"]);
+    assert_eq!(canvas["root"], 0);
+    assert_eq!(
+        canvas["cards"],
+        json!([
+            { "node": 0, "order": 1, "parent": null, "row": 0, "column": 1, "modifiers": [] },
+            { "node": 5, "order": 6, "parent": 0, "row": 1, "column": 0, "modifiers": [
+                { "node": 3, "order": 2 }, { "node": 4, "order": 3 },
+                { "node": 1, "order": 4 }, { "node": 2, "order": 5 }
+            ] },
+            { "node": 6, "order": 7, "parent": 0, "row": 1, "column": 2, "modifiers": [] },
+            { "node": 7, "order": null, "parent": null, "row": 0, "column": 4, "modifiers": [] },
+            { "node": 8, "order": null, "parent": 7, "row": 1, "column": 4, "modifiers": [] }
+        ])
+    );
+    assert_eq!(client.call("editor.bt_state", json!({ "ron": true })), before);
+
+    client.call(
+        "editor.bt_edit",
+        json!({ "ops": [{ "op": "reorder", "parent": 0, "from": 1, "to": 0 }] }),
+    );
+    let reordered = client.call("editor.bt_canvas", json!({}));
+    assert_eq!(
+        reordered["cards"][1]["modifiers"][0],
+        json!({ "node": 4, "order": 2 })
+    );
+    client.call("editor.undo", json!({}));
+    assert_eq!(
+        client.call("editor.bt_canvas", json!({}))["cards"],
+        canvas["cards"]
+    );
+}
+
+#[test]
+fn behavior_tree_canvas_declared_key_pick_rejects_unknown_keys_and_undoes() {
+    let dir = regia_test_utils::TempDir::new("regia-bt-keys");
+    let mut client = Client::new(&dir);
+    client.call("editor.bt_open", json!({ "create": true }));
+    client.call(
+        "editor.bt_edit",
+        json!({ "ops": [
+            { "op": "add_node", "kind": "condition", "key": "legacy" },
+            { "op": "add_node", "kind": "compare", "key": "health", "literal": { "bool": true } }
+        ] }),
+    );
+
+    let params = json!({ "node": 0, "field": "key", "key": "ready" });
+    let before = client.call("editor.bt_state", json!({ "ron": true }));
+    let depth = client.app.world().resource::<UndoStack>().undo_depth();
+    let err = client
+        .try_call("editor.bt_set_key", params.clone())
+        .expect_err("undeclared key");
+    assert_eq!(reason(&err), "unknown_blackboard_key");
+
+    let catalog = client.call(
+        "editor.bt_key_catalog",
+        json!({ "keys": ["ready", "minimum", "ready"] }),
+    );
+    assert_eq!(catalog, json!({ "keys": ["minimum", "ready"], "applied": false }));
+    assert_eq!(
+        client.call("editor.bt_canvas", json!({}))["keys"],
+        catalog["keys"]
+    );
+    assert_eq!(client.call("editor.bt_state", json!({ "ron": true })), before);
+    assert_eq!(client.app.world().resource::<UndoStack>().undo_depth(), depth);
+    let err = client
+        .try_call("editor.bt_key_catalog", json!({ "keys": [""] }))
+        .expect_err("empty declaration");
+    assert_eq!(reason(&err), "bad_blackboard_keys");
+    assert_eq!(
+        client.call("editor.bt_canvas", json!({}))["keys"],
+        catalog["keys"]
+    );
+
+    let changed = client.call("editor.bt_set_key", params.clone());
+    let repeated = client.call("editor.bt_set_key", params);
+    assert_eq!(changed["applied"], true);
+    assert_eq!(repeated["applied"], false);
+    assert_eq!(repeated["revision"], changed["revision"]);
+    assert_eq!(client.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    assert_eq!(
+        client.call("editor.bt_state", json!({}))["nodes"][0]["key"],
+        "ready"
+    );
+    let err = client
+        .try_call(
+            "editor.bt_set_key",
+            json!({ "node": 0, "field": "key", "key": "Ready" }),
+        )
+        .expect_err("key names are case sensitive");
+    assert_eq!(reason(&err), "unknown_blackboard_key");
+    assert_eq!(client.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+
+    client.call("editor.undo", json!({}));
+    assert_eq!(
+        client.call("editor.bt_state", json!({ "ron": true }))["ron"],
+        before["ron"]
+    );
+    assert_eq!(
+        client.call("editor.bt_canvas", json!({}))["keys"],
+        catalog["keys"]
+    );
+    client.call("editor.redo", json!({}));
+    assert_eq!(
+        client.call("editor.bt_state", json!({}))["nodes"][0]["key"],
+        "ready"
+    );
+
+    let rhs = |key| json!({ "node": 1, "field": "rhs_key", "key": key });
+    client.call("editor.bt_set_key", rhs("minimum"));
+    let assigned = client.call("editor.bt_state", json!({}));
+    assert_eq!(assigned["nodes"][1]["rhs_key"], "minimum");
+    assert!(assigned["nodes"][1]["literal"].is_null());
+    client.call("editor.undo", json!({}));
+    let restored = client.call("editor.bt_state", json!({}));
+    assert_eq!(restored["nodes"][1]["rhs_key"], "");
+    assert_eq!(restored["nodes"][1]["literal"], json!({ "bool": true }));
+    client.call("editor.redo", json!({}));
+    client.call("editor.bt_set_key", rhs(""));
+    assert_eq!(
+        client.call("editor.bt_state", json!({}))["nodes"][1]["rhs_key"],
+        ""
+    );
+
+    let schema = client.call("agent.schema", json!({ "method": "editor.bt_set_key" }));
+    let params = &schema["methods"][0]["params"];
+    assert_eq!(params["required"], json!(["node", "field", "key"]));
+    assert_eq!(params["properties"]["field"]["enum"], json!(["key", "rhs_key"]));
+    let schema = client.call("agent.schema", json!({ "method": "editor.bt_key_catalog" }));
+    assert_eq!(
+        schema["methods"][0]["params"]["properties"]["keys"]["items"]["type"],
+        "string"
+    );
+    let guide = client.call("agent.guide", json!({ "topic": "behavior-tree-editor" }));
+    let text = guide["text"].as_str().expect("guide text");
+    for method in ["editor.bt_canvas", "editor.bt_key_catalog", "editor.bt_set_key"] {
+        assert!(
+            text.contains(method),
+            "{method} must be discoverable in the guide"
+        );
+    }
+
+    let path = "keys.bt.ron";
+    client.call("editor.bt_save", json!({ "path": path }));
+    client.call("editor.bt_open", json!({ "path": path }));
+    assert_eq!(
+        client.call("editor.bt_state", json!({}))["nodes"][0]["key"],
+        "ready"
+    );
+    assert_eq!(client.call("editor.bt_canvas", json!({}))["keys"], json!([]));
 }

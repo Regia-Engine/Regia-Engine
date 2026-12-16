@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MPL-2.0
+//! `regia`'s `crash` feature alone gives a game a working `https://` crash endpoint (ADR-14452):
+//! the facade turns on `regia_crash/tls`, so an https upload goes through the TLS client instead of
+//! being refused with `TlsUnavailable`.
+
+use std::time::Duration;
+
+use regia::crash::transport::{TransportError, TransportTimeouts, post};
+
+/// Port 1 on loopback has no listener, so the TLS client fails at connect without any network
+/// access; the point is which path answers, not whether the upload succeeds.
+#[test]
+fn https_through_the_facade_reaches_the_tls_client() {
+    let timeouts = TransportTimeouts {
+        connect: Duration::from_secs(2),
+        read: Duration::from_secs(2),
+        write: Duration::from_secs(2),
+    };
+    let result = post("https://127.0.0.1:1/crash", b"body", "text/plain", None, timeouts);
+    assert!(
+        !matches!(result, Err(TransportError::TlsUnavailable { .. })),
+        "the `crash` feature must bring the https transport: {result:?}"
+    );
+    assert!(
+        matches!(result, Err(TransportError::Request { .. })),
+        "an https upload to a closed loopback port fails in the TLS client: {result:?}"
+    );
+}
+
+/// The facade's feature table: `crash` carries `regia_crash/tls` and `steamworks` carries
+/// `regia_steam/steamworks`, so each integration is one feature in a game's `Cargo.toml`.
+#[test]
+fn facade_features_forward_the_integrations() {
+    let manifest = include_str!("../Cargo.toml");
+    let crash = feature_members(manifest, "crash");
+    assert!(crash.contains(&"dep:regia_crash".to_owned()), "{crash:?}");
+    assert!(crash.contains(&"regia_crash/tls".to_owned()), "{crash:?}");
+    let steamworks = feature_members(manifest, "steamworks");
+    assert!(steamworks.contains(&"steam".to_owned()), "{steamworks:?}");
+    assert!(
+        steamworks.contains(&"regia_steam/steamworks".to_owned()),
+        "{steamworks:?}"
+    );
+}
+
+/// The quoted members of `name = [ ... ]` in the manifest's `[features]` table (one array, which
+/// may span lines); empty when the feature is absent.
+fn feature_members(manifest: &str, name: &str) -> Vec<String> {
+    let Some(features) = manifest.split("\n[features]\n").nth(1) else {
+        return Vec::new();
+    };
+    let features = features.split("\n[").next().unwrap_or(features);
+    let prefix = format!("{name} = [");
+    let Some(start) = features.lines().position(|line| line.starts_with(&prefix)) else {
+        return Vec::new();
+    };
+    let mut array = String::new();
+    for line in features.lines().skip(start) {
+        array.push_str(line);
+        if line.contains(']') {
+            break;
+        }
+    }
+    array.split('"').skip(1).step_by(2).map(str::to_owned).collect()
+}

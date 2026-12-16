@@ -32,6 +32,9 @@ ed-abilities-panel-abilities = Abilities
 ed-abilities-panel-abilities-start-while-playing = Abilities start while playing
 
 # abilities_panel.rs
+ed-abilities-panel-ability-placeholder = ability…
+
+# abilities_panel.rs
 ed-abilities-panel-add-attributes = Add attributes
 
 # abilities_panel.rs
@@ -65,6 +68,9 @@ ed-abilities-panel-current = current
 ed-abilities-panel-debug-overlay-group-abilities = Debug overlay group `abilities`
 
 # abilities_panel.rs
+ed-abilities-panel-effect-placeholder = effect…
+
+# abilities_panel.rs
 ed-abilities-panel-effects-burn-effect-ron = effects/burn.effect.ron
 
 # abilities_panel.rs
@@ -87,6 +93,9 @@ ed-abilities-panel-name = name
 
 # abilities_panel.rs
 ed-abilities-panel-no-ability-plugin-in-this = no ability plugin in this world
+
+# abilities_panel.rs
+ed-abilities-panel-no-entity = no entity
 
 # abilities_panel.rs
 ed-abilities-panel-none = none
@@ -120,6 +129,12 @@ ed-abilities-panel-save = Save
 
 # abilities_panel.rs
 ed-abilities-panel-select-an-entity-with-attributes = Select an entity with Attributes or an AbilityBook.
+
+# abilities_panel.rs
+ed-abilities-panel-source-edit = edit world
+
+# abilities_panel.rs
+ed-abilities-panel-source-play = play world (live)
 
 # abilities_panel.rs
 ed-abilities-panel-start = Start
@@ -248,6 +263,9 @@ ed-action-asset-panels-find-similar = Find similar
 ed-action-asset-panels-retarget = Retarget…
 
 # agent_parity.rs
+ed-action-asset-panels-show-field = Show field
+
+# agent_parity.rs
 ed-action-asset-viewer-add-collision = Add simple collision
 
 # agent_parity.rs
@@ -270,6 +288,75 @@ ed-action-asset-viewer-overlay-uv1 = UV1
 
 # agent_parity.rs
 ed-action-blockout-bake = Bake to mesh
+
+# agent_parity.rs
+ed-action-blockout-grid-cell-back = Cell back
+
+# agent_parity.rs
+ed-action-blockout-grid-cell-down = Cell down
+
+# agent_parity.rs
+ed-action-blockout-grid-cell-forward = Cell forward
+
+# agent_parity.rs
+ed-action-blockout-grid-cell-left = Cell left
+
+# agent_parity.rs
+ed-action-blockout-grid-cell-right = Cell right
+
+# agent_parity.rs
+ed-action-blockout-grid-cell-up = Cell up
+
+# agent_parity.rs
+ed-action-blockout-grid-coarser = Coarser cells
+
+# agent_parity.rs
+ed-action-blockout-grid-face-neg-i = Face minus I
+
+# agent_parity.rs
+ed-action-blockout-grid-face-neg-j = Face minus J
+
+# agent_parity.rs
+ed-action-blockout-grid-face-neg-k = Face minus K
+
+# agent_parity.rs
+ed-action-blockout-grid-face-pos-i = Face plus I
+
+# agent_parity.rs
+ed-action-blockout-grid-face-pos-j = Face plus J
+
+# agent_parity.rs
+ed-action-blockout-grid-face-pos-k = Face plus K
+
+# agent_parity.rs
+ed-action-blockout-grid-fewer = Fewer blocks
+
+# agent_parity.rs
+ed-action-blockout-grid-finer = Finer cells
+
+# agent_parity.rs
+ed-action-blockout-grid-front = Front plane
+
+# agent_parity.rs
+ed-action-blockout-grid-ground = Ground plane
+
+# agent_parity.rs
+ed-action-blockout-grid-more = More blocks
+
+# agent_parity.rs
+ed-action-blockout-grid-plane-back = Plane back
+
+# agent_parity.rs
+ed-action-blockout-grid-plane-forward = Plane forward
+
+# agent_parity.rs
+ed-action-blockout-grid-pull = Pull blocks
+
+# agent_parity.rs
+ed-action-blockout-grid-push = Push blocks
+
+# agent_parity.rs
+ed-action-blockout-grid-side = Side plane
 
 # agent_parity.rs
 ed-action-close-cancel = Cancel
@@ -353,6 +440,12 @@ ed-action-content-clash-replace = Replace
 ed-action-content-clash-skip = Skip
 
 # agent_parity.rs
+ed-action-content-columns = Columns
+
+# agent_parity.rs
+ed-action-content-convert-level-dir = Convert to one file per entity
+
+# agent_parity.rs
 ed-action-content-create-variant = Create variant…
 
 # agent_parity.rs
@@ -377,6 +470,18 @@ ed-action-content-duplicate = Duplicate
 ed-action-content-edit-in-grid = Edit in grid
 
 # agent_parity.rs
+ed-action-content-edit-uv-layout = Edit UV layout
+
+# agent_parity.rs
+ed-action-content-export-csv = Export CSV…
+
+# agent_parity.rs
+ed-action-content-extension-columns = Extension columns
+
+# agent_parity.rs
+ed-action-content-flat-view = Flat view
+
+# agent_parity.rs
 ed-action-content-folder-audit = Audit to CSV
 
 # agent_parity.rs
@@ -395,16 +500,40 @@ ed-action-content-import-settings = Import settings…
 ed-action-content-lightmap-uv = Generate lightmap UV
 
 # agent_parity.rs
+ed-action-content-lock-folder = Lock folder
+
+# agent_parity.rs
+ed-action-content-make-material = Make material
+
+# agent_parity.rs
+ed-action-content-make-material-cancel = Cancel
+
+# agent_parity.rs
 ed-action-content-nav-preview = Build nav preview here
 
 # agent_parity.rs
+ed-action-content-new-browser = New Content Browser
+
+# agent_parity.rs
 ed-action-content-open-model-prefab = Open generated prefab
+
+# agent_parity.rs
+ed-action-content-place-at-click = Place here
 
 # agent_parity.rs
 ed-action-content-prefab-from-model = Create prefab from model
 
 # agent_parity.rs
 ed-action-content-reimport-with-options = Re-import with options…
+
+# agent_parity.rs
+ed-action-content-replace-selected = Replace selected
+
+# agent_parity.rs
+ed-action-content-sort = Sort
+
+# agent_parity.rs
+ed-action-content-sort-direction = Sort direction
 
 # agent_parity.rs
 ed-action-create-audio-emitter = Audio emitter
@@ -425,7 +554,13 @@ ed-action-create-directional-light = Directional light
 ed-action-create-fog-volume = Fog volume
 
 # agent_parity.rs
+ed-action-create-lake = Lake
+
+# agent_parity.rs
 ed-action-create-nav-link = Nav link
+
+# agent_parity.rs
+ed-action-create-ocean-edge = Ocean edge
 
 # agent_parity.rs
 ed-action-create-player-start = Player start
@@ -441,6 +576,9 @@ ed-action-create-rect-light = Rect light
 
 # agent_parity.rs
 ed-action-create-reflection-capture = Reflection capture
+
+# agent_parity.rs
+ed-action-create-river = River
 
 # agent_parity.rs
 ed-action-create-shape = Shape
@@ -488,7 +626,13 @@ ed-action-edit-paste = Paste
 ed-action-edit-paste-as-child = Paste as child
 
 # agent_parity.rs
+ed-action-edit-paste-as-sibling = Paste as sibling
+
+# agent_parity.rs
 ed-action-edit-paste-at-original = Paste at original position
+
+# agent_parity.rs
+ed-action-edit-paste-replacing = Paste replacing selection
 
 # agent_parity.rs
 ed-action-edit-prefab-in-place = Edit prefab in place
@@ -611,6 +755,9 @@ ed-action-frame-debugger-next-draw = Next draw
 ed-action-frame-debugger-previous-draw = Previous draw
 
 # agent_parity.rs
+ed-action-frame-debugger-replay-draw = Replay this draw
+
+# agent_parity.rs
 ed-action-frame-debugger-resume = Resume
 
 # agent_parity.rs
@@ -626,10 +773,37 @@ ed-action-game-pick-cancel = Cancel
 ed-action-game-pick-choice = Pick entity
 
 # agent_parity.rs
+ed-action-generative-accept = Accept as new asset
+
+# agent_parity.rs
+ed-action-generative-clear-provider = Clear provider
+
+# agent_parity.rs
+ed-action-generative-configure = Configure
+
+# agent_parity.rs
+ed-action-generative-copy-digest = Copy digest
+
+# agent_parity.rs
+ed-action-generative-discard = Discard request/result
+
+# agent_parity.rs
+ed-action-generative-open-tools = Open Tools panel
+
+# agent_parity.rs
+ed-action-generative-reveal = Reveal in Content Browser
+
+# agent_parity.rs
+ed-action-generative-start = Generate texture
+
+# agent_parity.rs
 ed-action-go-to-position-cancel = Cancel
 
 # agent_parity.rs
 ed-action-go-to-position-go = Go
+
+# agent_parity.rs
+ed-action-graph-auto-arrange = Auto-arrange nodes
 
 # agent_parity.rs
 ed-action-graph-close-tab = Close graph tab
@@ -755,7 +929,16 @@ ed-action-inspector-advanced-fields = Advanced fields
 ed-action-inspector-api-reference = API reference
 
 # agent_parity.rs
+ed-action-inspector-asset-open = Open
+
+# agent_parity.rs
+ed-action-inspector-asset-show = Show in Content Browser
+
+# agent_parity.rs
 ed-action-inspector-clear-variant-override = Clear override
+
+# agent_parity.rs
+ed-action-inspector-collapse-all = Collapse all
 
 # agent_parity.rs
 ed-action-inspector-copy-agent-path = Copy agent path
@@ -768,6 +951,24 @@ ed-action-inspector-copy-ron = Copy as RON
 
 # agent_parity.rs
 ed-action-inspector-copy-value = Copy value
+
+# agent_parity.rs
+ed-action-inspector-differs-only = Differs only
+
+# agent_parity.rs
+ed-action-inspector-expand-all = Expand all
+
+# agent_parity.rs
+ed-action-inspector-history-back = Back
+
+# agent_parity.rs
+ed-action-inspector-history-entry = History entry
+
+# agent_parity.rs
+ed-action-inspector-history-forward = Forward
+
+# agent_parity.rs
+ed-action-inspector-history-list = History
 
 # agent_parity.rs
 ed-action-inspector-list-clear = Clear
@@ -786,6 +987,9 @@ ed-action-inspector-modified-only = Modified only
 
 # agent_parity.rs
 ed-action-inspector-open-manual = Open the manual
+
+# agent_parity.rs
+ed-action-inspector-open-modified = Open modified
 
 # agent_parity.rs
 ed-action-inspector-open-overrides = Overrides…
@@ -824,6 +1028,9 @@ ed-action-inspector-raw-view = Raw
 ed-action-inspector-remove-component = Remove component
 
 # agent_parity.rs
+ed-action-inspector-rename = Name
+
+# agent_parity.rs
 ed-action-inspector-reset-component = Reset component
 
 # agent_parity.rs
@@ -857,6 +1064,9 @@ ed-action-kit-paint-refresh = Refresh pieces
 ed-action-launch-android = Launch on device
 
 # agent_parity.rs
+ed-action-launch-auto-reload-code = Auto-reload code
+
+# agent_parity.rs
 ed-action-launch-mirror-start = Start mirror
 
 # agent_parity.rs
@@ -864,6 +1074,9 @@ ed-action-launch-mirror-stop = Stop mirror
 
 # agent_parity.rs
 ed-action-launch-mirror-tap = Send tap
+
+# agent_parity.rs
+ed-action-launch-open-reload-error = Open reload error
 
 # agent_parity.rs
 ed-action-launch-overlay-avoidance = Avoidance
@@ -947,6 +1160,12 @@ ed-action-layers-refresh-defs = Refresh
 ed-action-layers-unbind = Unbind
 
 # agent_parity.rs
+ed-action-level-storage-cancel-convert = Cancel
+
+# agent_parity.rs
+ed-action-level-storage-save-and-convert = Save and convert
+
+# agent_parity.rs
 ed-action-levels-active = Active
 
 # agent_parity.rs
@@ -968,6 +1187,21 @@ ed-action-library-list = Refresh library
 ed-action-library-use = Use in project
 
 # agent_parity.rs
+ed-action-log-clear = Clear
+
+# agent_parity.rs
+ed-action-material-analyze = Analyze materials…
+
+# agent_parity.rs
+ed-action-material-analyzer-open-member = Open material
+
+# agent_parity.rs
+ed-action-material-analyzer-run = Analyze
+
+# agent_parity.rs
+ed-action-material-convert-to-graph = Convert to graph
+
+# agent_parity.rs
 ed-action-material-redo = Redo
 
 # agent_parity.rs
@@ -975,6 +1209,12 @@ ed-action-material-reload = Reload from disk
 
 # agent_parity.rs
 ed-action-material-undo = Undo
+
+# agent_parity.rs
+ed-action-matgraph-add-shared = Shared value
+
+# agent_parity.rs
+ed-action-matgraph-open-shared = Open set
 
 # agent_parity.rs
 ed-action-mesh-collision-apply = Apply
@@ -1049,7 +1289,16 @@ ed-action-notifications-dismiss = Dismiss
 ed-action-notifications-silence = Silence
 
 # agent_parity.rs
+ed-action-object-enable-virtual-geometry = Enable Virtual Geometry
+
+# agent_parity.rs
 ed-action-outliner-break-placed = Break placed level
+
+# agent_parity.rs
+ed-action-outliner-copy-reference-guid = Copy reference (guid)
+
+# agent_parity.rs
+ed-action-outliner-copy-reference-path = Copy reference (path)
 
 # agent_parity.rs
 ed-action-outliner-create-prefab = Create prefab from selection…
@@ -1091,6 +1340,15 @@ ed-action-outliner-move-up = Move up
 ed-action-outliner-open-overrides = Overrides
 
 # agent_parity.rs
+ed-action-outliner-paste-as-sibling = Paste as sibling
+
+# agent_parity.rs
+ed-action-outliner-paste-replacing = Paste replacing
+
+# agent_parity.rs
+ed-action-outliner-pin-row = Pin to top
+
+# agent_parity.rs
 ed-action-outliner-rename-many = Rename selected…
 
 # agent_parity.rs
@@ -1115,6 +1373,12 @@ ed-action-outliner-select-similar-layer = All in the same layer
 ed-action-outliner-selection-root = Selection root (clicks on children select it)
 
 # agent_parity.rs
+ed-action-outliner-unpin-all = Unpin all rows
+
+# agent_parity.rs
+ed-action-outliner-unpin-row = Unpin from top
+
+# agent_parity.rs
 ed-action-outliner-use-selected-asset = Use selected asset
 
 # agent_parity.rs
@@ -1125,6 +1389,54 @@ ed-action-package-show-output = Show in folder
 
 # agent_parity.rs
 ed-action-package-start = Package
+
+# agent_parity.rs
+ed-action-physics-recorder-compare = Compare
+
+# agent_parity.rs
+ed-action-physics-recorder-draw-bodies = Bodies
+
+# agent_parity.rs
+ed-action-physics-recorder-draw-contacts = Contacts
+
+# agent_parity.rs
+ed-action-physics-recorder-draw-joints = Joints
+
+# agent_parity.rs
+ed-action-physics-recorder-draw-queries = Queries
+
+# agent_parity.rs
+ed-action-physics-recorder-draw-user = User draws
+
+# agent_parity.rs
+ed-action-physics-recorder-live = Live
+
+# agent_parity.rs
+ed-action-physics-recorder-open = Open
+
+# agent_parity.rs
+ed-action-physics-recorder-playback = Playback
+
+# agent_parity.rs
+ed-action-physics-recorder-record = Record
+
+# agent_parity.rs
+ed-action-physics-recorder-save = Save
+
+# agent_parity.rs
+ed-action-physics-recorder-scrub = Scrub
+
+# agent_parity.rs
+ed-action-physics-recorder-select-body = Select body
+
+# agent_parity.rs
+ed-action-physics-recorder-step-back = Step back
+
+# agent_parity.rs
+ed-action-physics-recorder-step-forward = Step forward
+
+# agent_parity.rs
+ed-action-physics-recorder-stop = Stop
 
 # agent_parity.rs
 ed-action-platforms-open = Platforms
@@ -1283,6 +1595,78 @@ ed-action-preview-scene-floor = Floor
 ed-action-preview-scene-rotate = Rotate
 
 # agent_parity.rs
+ed-action-preview-sun-add = Add to level
+
+# agent_parity.rs
+ed-action-preview-sun-open = Preview sun and sky…
+
+# agent_parity.rs
+ed-action-preview-sun-reset = Reset
+
+# agent_parity.rs
+ed-action-profiler-callees = Callees
+
+# agent_parity.rs
+ed-action-profiler-callers = Callers
+
+# agent_parity.rs
+ed-action-profiler-capture-bookmark = Bookmark
+
+# agent_parity.rs
+ed-action-profiler-capture-delete = Delete capture
+
+# agent_parity.rs
+ed-action-profiler-capture-list = Recent captures
+
+# agent_parity.rs
+ed-action-profiler-capture-open = Open capture
+
+# agent_parity.rs
+ed-action-profiler-capture-rename = Rename capture
+
+# agent_parity.rs
+ed-action-profiler-capture-reveal = Reveal capture
+
+# agent_parity.rs
+ed-action-profiler-capture-screenshot = Screenshot
+
+# agent_parity.rs
+ed-action-profiler-capture-snapshot = Snapshot
+
+# agent_parity.rs
+ed-action-profiler-clip-range = Clip to range
+
+# agent_parity.rs
+ed-action-profiler-color-duration = Color by duration
+
+# agent_parity.rs
+ed-action-profiler-color-name = Color by name
+
+# agent_parity.rs
+ed-action-profiler-copy-row = Copy row
+
+# agent_parity.rs
+ed-action-profiler-copy-tsv = Copy table
+
+# agent_parity.rs
+ed-action-profiler-depth-compact = Depth 2
+
+# agent_parity.rs
+ed-action-profiler-depth-full = All depths
+
+# agent_parity.rs
+ed-action-profiler-depth-normal = Depth 8
+
+# agent_parity.rs
+ed-action-profiler-export-confirm = Export anyway
+
+# agent_parity.rs
+ed-action-profiler-export-csv = Export CSV
+
+# agent_parity.rs
+ed-action-profiler-export-spans = Export span CSV
+
+# agent_parity.rs
 ed-action-profiler-gpu-channel = Channel
 
 # agent_parity.rs
@@ -1296,6 +1680,30 @@ ed-action-profiler-gpu-mip-up = Next mip
 
 # agent_parity.rs
 ed-action-profiler-gpu-refresh = Refresh preview
+
+# agent_parity.rs
+ed-action-profiler-group-category = Group by category
+
+# agent_parity.rs
+ed-action-profiler-group-decade = Group by count
+
+# agent_parity.rs
+ed-action-profiler-group-flat = Group flat
+
+# agent_parity.rs
+ed-action-profiler-group-thread = Group by thread
+
+# agent_parity.rs
+ed-action-profiler-include-empty = Include empty frames
+
+# agent_parity.rs
+ed-action-profiler-isolate = Isolate span
+
+# agent_parity.rs
+ed-action-profiler-jump-longest = Jump to longest
+
+# agent_parity.rs
+ed-action-profiler-jump-shortest = Jump to shortest
 
 # agent_parity.rs
 ed-action-profiler-lockstep-candidates = Candidates
@@ -1356,6 +1764,72 @@ ed-action-profiler-memory-trace = Trace allocations
 
 # agent_parity.rs
 ed-action-profiler-memory-view = Memory view
+
+# agent_parity.rs
+ed-action-profiler-mode-frame = Per frame
+
+# agent_parity.rs
+ed-action-profiler-mode-instance = Per instance
+
+# agent_parity.rs
+ed-action-profiler-plot-span = Plot on strip
+
+# agent_parity.rs
+ed-action-profiler-range-auto-fit = Auto fit
+
+# agent_parity.rs
+ed-action-profiler-range-clear = Clear range
+
+# agent_parity.rs
+ed-action-profiler-range-clear-isolation = Clear isolation
+
+# agent_parity.rs
+ed-action-profiler-range-follow = Follow selection
+
+# agent_parity.rs
+ed-action-profiler-search = Find spans
+
+# agent_parity.rs
+ed-action-profiler-search-case = Match case
+
+# agent_parity.rs
+ed-action-profiler-search-exact = Exact name
+
+# agent_parity.rs
+ed-action-profiler-search-in-range = Inside range
+
+# agent_parity.rs
+ed-action-profiler-search-next = Next match
+
+# agent_parity.rs
+ed-action-profiler-search-prev = Previous match
+
+# agent_parity.rs
+ed-action-profiler-search-wrap = Wrap search
+
+# agent_parity.rs
+ed-action-profiler-sort-count = Sort by count
+
+# agent_parity.rs
+ed-action-profiler-sort-exclusive = Sort by exclusive
+
+# agent_parity.rs
+ed-action-profiler-sort-inclusive = Sort by inclusive
+
+# agent_parity.rs
+ed-action-profiler-sort-max = Sort by maximum
+
+# agent_parity.rs
+ed-action-profiler-sort-mean = Sort by mean
+
+# agent_parity.rs
+ed-action-profiler-sort-median = Sort by median
+
+# agent_parity.rs
+ed-action-profiler-sort-min = Sort by minimum
+
+# agent_parity.rs
+ed-action-profiler-sort-name = Sort by name
 
 # agent_parity.rs
 ed-action-project-settings-icon-choose = Choose icon…
@@ -1424,6 +1898,36 @@ ed-action-render-movie-cancel = Cancel
 ed-action-render-movie-start = Render
 
 # agent_parity.rs
+ed-action-render-queue-add-job = Add job
+
+# agent_parity.rs
+ed-action-render-queue-add-sequence = Add sequence
+
+# agent_parity.rs
+ed-action-render-queue-cancel = Cancel
+
+# agent_parity.rs
+ed-action-render-queue-duplicate = Duplicate
+
+# agent_parity.rs
+ed-action-render-queue-load = Load
+
+# agent_parity.rs
+ed-action-render-queue-move-down = Down
+
+# agent_parity.rs
+ed-action-render-queue-move-up = Up
+
+# agent_parity.rs
+ed-action-render-queue-remove = Remove
+
+# agent_parity.rs
+ed-action-render-queue-save = Save
+
+# agent_parity.rs
+ed-action-render-queue-start = Render all
+
+# agent_parity.rs
 ed-action-retarget-apply = Apply
 
 # agent_parity.rs
@@ -1475,13 +1979,130 @@ ed-action-screenshot-take = Take screenshot
 ed-action-seq-restore-on-stop = Restore on stop
 
 # agent_parity.rs
+ed-action-seq-shot-thumbs-pin-frame = Pin playhead frame
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-refresh-all = Refresh thumbnails
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-refresh-one = Refresh thumbnail
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-refresh-playhead = Refresh at playhead
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-reset-frame = Reset thumbnail frame
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-size-large = Large
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-size-medium = Medium
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-size-small = Small
+
+# agent_parity.rs
+ed-action-seq-shot-thumbs-toggle = Shot thumbnails
+
+# agent_parity.rs
 ed-action-sequence-render-movie = Render movie…
+
+# agent_parity.rs
+ed-action-sequence-render-queue = Render Queue
 
 # agent_parity.rs
 ed-action-session-reopen = Reopen
 
 # agent_parity.rs
 ed-action-session-skip = Skip
+
+# agent_parity.rs
+ed-action-sessions-add = Add
+
+# agent_parity.rs
+ed-action-sessions-claim = Claim
+
+# agent_parity.rs
+ed-action-sessions-discovery = LAN discovery
+
+# agent_parity.rs
+ed-action-sessions-open-tracy = Open in Tracy
+
+# agent_parity.rs
+ed-action-sessions-pick-profiler = Session source
+
+# agent_parity.rs
+ed-action-sessions-pin-console = Pin console
+
+# agent_parity.rs
+ed-action-sessions-pin-log = Pin log
+
+# agent_parity.rs
+ed-action-sessions-pin-profiler = Pin profiler
+
+# agent_parity.rs
+ed-action-sessions-pin-tests = Pin tests
+
+# agent_parity.rs
+ed-action-sessions-profiling-editor = Editor profiler
+
+# agent_parity.rs
+ed-action-sessions-profiling-off = Off
+
+# agent_parity.rs
+ed-action-sessions-profiling-tracy = Tracy
+
+# agent_parity.rs
+ed-action-sessions-release = Release
+
+# agent_parity.rs
+ed-action-sessions-select = Select instance
+
+# agent_parity.rs
+ed-action-shared-add-color = Add color
+
+# agent_parity.rs
+ed-action-shared-add-scalar = Add scalar
+
+# agent_parity.rs
+ed-action-shared-add-vec2 = Add vec2
+
+# agent_parity.rs
+ed-action-shared-add-vec3 = Add vec3
+
+# agent_parity.rs
+ed-action-shared-add-vec4 = Add vec4
+
+# agent_parity.rs
+ed-action-shared-confirm-delete = Convert to constants
+
+# agent_parity.rs
+ed-action-shared-delete-cancel = Cancel
+
+# agent_parity.rs
+ed-action-shared-delete-entry = Delete entry
+
+# agent_parity.rs
+ed-action-shared-move-down = Move down
+
+# agent_parity.rs
+ed-action-shared-move-up = Move up
+
+# agent_parity.rs
+ed-action-shared-refresh-refs = Refresh uses
+
+# agent_parity.rs
+ed-action-shared-save = Save
+
+# agent_parity.rs
+ed-action-shared-scope-level = Level
+
+# agent_parity.rs
+ed-action-shared-scope-project = Project
+
+# agent_parity.rs
+ed-action-shared-select-entry = Select entry
 
 # agent_parity.rs
 ed-action-shots-adopt = Edit player's shots
@@ -1569,6 +2190,18 @@ ed-action-terrain-edit-layer-up = Move up
 
 # agent_parity.rs
 ed-action-terrain-edit-layer-visible = Hide
+
+# agent_parity.rs
+ed-action-terrain-mask-clear = Clear mask
+
+# agent_parity.rs
+ed-action-terrain-mask-invert = Invert mask
+
+# agent_parity.rs
+ed-action-terrain-mask-mode = Paint mask
+
+# agent_parity.rs
+ed-action-terrain-mask-visible = Show mask
 
 # agent_parity.rs
 ed-action-terrain-paint-layer-fill = Fill
@@ -1670,6 +2303,9 @@ ed-action-tools-clear-caches-cancel = Cancel
 ed-action-tools-clear-caches-confirm = Clear caches
 
 # agent_parity.rs
+ed-action-tools-convert-scene-virtual-geometry = Convert Scene to Virtual Geometry
+
+# agent_parity.rs
 ed-action-tools-open-code-editor = Open code editor
 
 # agent_parity.rs
@@ -1677,6 +2313,87 @@ ed-action-tools-project-health = Project Health
 
 # agent_parity.rs
 ed-action-tools-rebuild-asset-db = Rebuild asset database
+
+# agent_parity.rs
+ed-action-universal-search-apply = Apply while browsing
+
+# agent_parity.rs
+ed-action-universal-search-grid = Grid
+
+# agent_parity.rs
+ed-action-universal-search-grid-cell = Asset
+
+# agent_parity.rs
+ed-action-universal-search-recent = Recent pick
+
+# agent_parity.rs
+ed-action-uv-align = Align UVs
+
+# agent_parity.rs
+ed-action-uv-auto-unwrap = Auto unwrap
+
+# agent_parity.rs
+ed-action-uv-channel-add = Add channel
+
+# agent_parity.rs
+ed-action-uv-channel-copy = Copy channel
+
+# agent_parity.rs
+ed-action-uv-channel-delete = Delete channel
+
+# agent_parity.rs
+ed-action-uv-channel-select = Select UV channel
+
+# agent_parity.rs
+ed-action-uv-channel-set-render = Set render
+
+# agent_parity.rs
+ed-action-uv-convert-model = Convert to model document
+
+# agent_parity.rs
+ed-action-uv-distribute = Distribute UVs
+
+# agent_parity.rs
+ed-action-uv-pack = Pack islands
+
+# agent_parity.rs
+ed-action-uv-preview-clear = Clear previews
+
+# agent_parity.rs
+ed-action-uv-project = Project UVs
+
+# agent_parity.rs
+ed-action-uv-save = Save .model.ron
+
+# agent_parity.rs
+ed-action-uv-seam-clear = Clear seams
+
+# agent_parity.rs
+ed-action-uv-seam-cut = Cut seams
+
+# agent_parity.rs
+ed-action-uv-seam-from-islands = Seams from islands
+
+# agent_parity.rs
+ed-action-uv-seam-mark = Mark seams
+
+# agent_parity.rs
+ed-action-uv-seam-sew = Sew seams
+
+# agent_parity.rs
+ed-action-uv-split-bowties = Split bowties
+
+# agent_parity.rs
+ed-action-uv-split-triangles = Split triangles
+
+# agent_parity.rs
+ed-action-uv-transform-apply = Apply transform
+
+# agent_parity.rs
+ed-action-uv-unwrap-islands = Unwrap islands
+
+# agent_parity.rs
+ed-action-uv-view-toggle = UV view option
 
 # agent_parity.rs
 ed-action-versions-preview = Preview
@@ -1716,6 +2433,12 @@ ed-action-view-grid = Grid
 
 # agent_parity.rs
 ed-action-view-labels = Selection labels
+
+# agent_parity.rs
+ed-action-view-layout-export = Export…
+
+# agent_parity.rs
+ed-action-view-layout-import = Import…
 
 # agent_parity.rs
 ed-action-view-layout-reset = Reset layout
@@ -1775,6 +2498,9 @@ ed-action-view2d-zoom-out = Zoom out
 ed-action-view2d-zoom-reset = Reset zoom
 
 # agent_parity.rs
+ed-action-viewport-axis-widget = Axis orientation widget
+
+# agent_parity.rs
 ed-action-viewport-camera-preview = Camera preview size
 
 # agent_parity.rs
@@ -1785,6 +2511,9 @@ ed-action-viewport-editor-camera = Editor camera
 
 # agent_parity.rs
 ed-action-viewport-eject = Eject
+
+# agent_parity.rs
+ed-action-viewport-follow-selection = Follow selection
 
 # agent_parity.rs
 ed-action-viewport-guide-center = Center cross
@@ -1850,6 +2579,9 @@ ed-action-viewport-play-from-here = Play from here
 ed-action-viewport-resolution-preview = Resolution
 
 # agent_parity.rs
+ed-action-viewport-rotation-lock = Lock view rotation
+
+# agent_parity.rs
 ed-action-viewport-selection-to-camera = Move selection to camera
 
 # agent_parity.rs
@@ -1889,6 +2621,18 @@ ed-action-viewport-show-light-radii = Light radii
 ed-action-viewport-show-lockstep = Lockstep
 
 # agent_parity.rs
+ed-action-viewport-show-mesh-normals = Mesh normals
+
+# agent_parity.rs
+ed-action-viewport-show-mesh-pivots = Pivots
+
+# agent_parity.rs
+ed-action-viewport-show-mesh-tangents = Mesh tangents
+
+# agent_parity.rs
+ed-action-viewport-show-mesh-vertices = Mesh vertices
+
+# agent_parity.rs
 ed-action-viewport-show-navigation = Navigation
 
 # agent_parity.rs
@@ -1913,10 +2657,22 @@ ed-action-viewport-surface-snap = Surface snap while dragging
 ed-action-viewport-zoom-to-cursor = Zoom toward cursor
 
 # agent_parity.rs
+ed-action-water-spline-carve = Apply carve
+
+# agent_parity.rs
+ed-action-water-spline-reverse = Reverse flow
+
+# agent_parity.rs
+ed-action-water-spline-set-point = Apply point
+
+# agent_parity.rs
 ed-action-window-activity = Activity
 
 # agent_parity.rs
 ed-action-window-agent = Agent
+
+# agent_parity.rs
+ed-action-window-generative-assets = Generative assets…
 
 # agent_parity.rs
 ed-action-window-nav-bake = Navigation bake
@@ -1941,6 +2697,9 @@ ed-action-window-utility-panel = Utility panel
 
 # agent_parity.rs
 ed-action-workspace-join = Join with neighbor
+
+# agent_parity.rs
+ed-action-workspace-move = Move to
 
 # agent_parity.rs
 ed-action-workspace-swap = Swap with
@@ -1993,6 +2752,15 @@ ed-activity-panel-method-or-command = Method or command
 # activity_panel.rs
 ed-activity-panel-source = Source
 
+# activity_panel.rs
+ed-activity-panel-source-agent = agent
+
+# activity_panel.rs
+ed-activity-panel-source-all = all
+
+# activity_panel.rs
+ed-activity-panel-source-user = user
+
 # agent_changes.rs
 ed-agent-changes-accept = Accept
 
@@ -2039,7 +2807,7 @@ ed-agent-panel-configure-agent-commands-in-preferences = Configure Agent command
 ed-agent-panel-file-proposals-appear-in-agent = File proposals appear in Agent Changes. Live editor calls are staged below for approval.
 
 # agent_panel.rs
-ed-agent-panel-history-could-not-be-saved = History could not be saved completely.
+ed-agent-panel-history-could-not-be-saved = History or staged calls could not be saved completely.
 
 # agent_panel.rs
 ed-agent-panel-message-to-agent = Message to agent
@@ -2057,10 +2825,52 @@ ed-agent-panel-session-row = { $name } · { $id }
 ed-agent-panel-staged-editor-calls = Staged editor calls ({ $len })
 
 # agent_panel.rs
+ed-agent-panel-staged-restored = Restored after a restart: review, then approve or reject
+
+# agent_panel.rs
 ed-agent-panel-touches = { $call_id }. { $unwrap_or_default } { $params }: { $unwrap_or_default2 }. Touches { $touches }
 
 # agent_sessions.rs
 ed-agent-sessions-attention = Agent { $name } needs attention (session { $id })
+
+# ai_history.rs
+ed-ai-history-break-hit = paused on { $edge } at tick { $tick }
+
+# ai_history.rs
+ed-ai-history-break-on-enter = Break on enter
+
+# ai_history.rs
+ed-ai-history-break-on-exit = Break on exit
+
+# ai_history.rs
+ed-ai-history-live = Live
+
+# ai_history.rs
+ed-ai-history-next-change = Next change
+
+# ai_history.rs
+ed-ai-history-previous-change = Previous change
+
+# ai_history.rs
+ed-ai-history-selected = { $node }:
+
+# ai_history.rs
+ed-ai-history-showing-live = showing live, tick { $tick } ({ $frames } of { $capacity } ticks kept)
+
+# ai_history.rs
+ed-ai-history-showing-tick = showing tick { $tick } from history ({ $frames } of { $capacity } ticks kept)
+
+# ai_history.rs
+ed-ai-history-step-back = ◀ Step back
+
+# ai_history.rs
+ed-ai-history-step-forward = Step forward ▶
+
+# ai_history.rs
+ed-ai-history-timeline = Tick history timeline, { $frames } ticks
+
+# ai_history.rs
+ed-ai-history-timeline-hint = Click a tick to show it; marks are the selected node's changes
 
 # anim/graph_inspector.rs
 ed-anim-add = Add
@@ -2229,6 +3039,15 @@ ed-anim-clear-wire-guides-spoken = Clear the guide points of the node's wires
 
 # anim/clip_panel.rs
 ed-anim-clip = Clip
+
+# anim/clip_preview.rs
+ed-anim-clip-loop-loop = Loop
+
+# anim/clip_preview.rs
+ed-anim-clip-loop-once = Once
+
+# anim/clip_preview.rs
+ed-anim-clip-loop-ping-pong = Ping-pong
 
 # anim/graph_panel.rs
 ed-anim-clipboard-anim-canvas = Animation graph canvas, { $count } nodes
@@ -2483,6 +3302,9 @@ ed-anim-ghosts-before = Ghosts before
 ed-anim-gizmos = Gizmos
 
 # anim/graph_panel.rs
+ed-anim-graph-no-output-node = the graph has no output node (connect a node to Output)
+
+# anim/graph_panel.rs
 ed-anim-graphs-x-animgraph-ron = graphs/x.animgraph.ron
 
 # anim/locomotion_panel.rs
@@ -2686,6 +3508,9 @@ ed-anim-no-matching-nodes = No matching nodes
 # anim/locomotion_panel.rs
 ed-anim-no-skeleton-on-this-entity = No skeleton on this entity: joint names are typed in the fields above.
 
+# anim/graph_panel.rs
+ed-anim-nodes = Nodes
+
 # anim/clip_panel.rs
 ed-anim-none-the-clip-plays-in = none (the clip plays in place)
 
@@ -2721,6 +3546,12 @@ ed-anim-notify-default = Use as project default
 
 # anim/notify_bindings_panel.rs
 ed-anim-notify-distance = Max distance (m)
+
+# anim/clip_panel.rs
+ed-anim-notify-duration = Duration
+
+# anim/clip_panel.rs
+ed-anim-notify-duration-name = Notify window duration in seconds, 0 for an instant notify
 
 # anim/notify_bindings_panel.rs
 ed-anim-notify-event = Gameplay event
@@ -2843,6 +3674,9 @@ ed-anim-path-retarget-ron = path.retarget.ron
 ed-anim-pattern-preset = Pattern preset
 
 # anim/clip_panel.rs
+ed-anim-pause = Pause
+
+# anim/clip_panel.rs
 ed-anim-payload-ron = Payload (RON)
 
 # anim/graph_panel.rs
@@ -2851,11 +3685,104 @@ ed-anim-pie-debugging = PIE: debugging { $n }
 # anim/locomotion_panel.rs
 ed-anim-planter-settings-documented-ranges = Planter settings (documented ranges)
 
+# anim/clip_panel.rs
+ed-anim-play = Play
+
 # anim/skeleton_panel.rs
 ed-anim-pole-param = Pole param
 
 # anim/graph_panel.rs
 ed-anim-pose = pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-action-failed = Could not use the pose ({ $reason }).
+
+# anim/pose_library/panel.rs
+ed-anim-pose-all-joints = All joints
+
+# anim/pose_library.rs
+ed-anim-pose-applied = Applied pose { $name }
+
+# anim/pose_library/panel.rs
+ed-anim-pose-apply = Apply pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-bad-mirror = The mirror setup does not match the preview rig.
+
+# anim/pose_library/panel.rs
+ed-anim-pose-blend = Blend amount
+
+# anim/pose_library.rs
+ed-anim-pose-copied = Copied pose from { $clip } at { $time } s
+
+# anim/pose_library/panel.rs
+ed-anim-pose-copy = Copy pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-duplicate = A saved pose already has that name.
+
+# anim/pose_library/panel.rs
+ed-anim-pose-empty-clipboard = Copy a pose to enable pasting.
+
+# anim/pose_library/panel.rs
+ed-anim-pose-library = Pose library
+
+# anim/pose_library/panel.rs
+ed-anim-pose-mirror = Mirror pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-mirror-paste = Mirror pasted pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-mirror-setup-needed = Configure mirroring in the Rig Graph.
+
+# anim/pose_library.rs
+ed-anim-pose-mirrored = Mirrored pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-name = Pose name
+
+# anim/pose_library/panel.rs
+ed-anim-pose-no-match = The pose has no matches for the target joints.
+
+# anim/pose_library/panel.rs
+ed-anim-pose-open-rig-graph = Open a Rig Graph document to use saved poses.
+
+# anim/pose_library/panel.rs
+ed-anim-pose-paste = Paste pose
+
+# anim/pose_library.rs
+ed-anim-pose-pasted = Pasted pose
+
+# anim/pose_library/panel.rs
+ed-anim-pose-save = Save pose
+
+# anim/pose_library.rs
+ed-anim-pose-saved = Saved pose { $name } in the Rig Graph
+
+# anim/pose_library/panel.rs
+ed-anim-pose-saved-list = Saved poses
+
+# anim/pose_library/panel.rs
+ed-anim-pose-saved-row = Pose { $row } { $name }
+
+# anim/pose_library/panel.rs
+ed-anim-pose-selected-joint = Selected joint { $joint }
+
+# anim/pose_library/panel.rs
+ed-anim-pose-selection-set = Selection set
+
+# anim/pose_library.rs
+ed-anim-pose-unmatched-summary = { $summary } · { $count ->
+        [one] { $count } joint
+       *[other] { $count } joints
+    } without a match
+
+# anim/pose_library.rs
+ed-anim-pose-write-summary = { $action } · { $count ->
+        [one] { $count } joint
+       *[other] { $count } joints
+    } keyed in { $clip } at { $time } s
 
 # anim/graph_panel.rs
 ed-anim-preview = Preview
@@ -2907,6 +3834,15 @@ ed-anim-preview-mesh-unweighted = The preview mesh has no weighted triangles.
 
 # anim/preview_mesh.rs
 ed-anim-preview-mesh-weights = The preview mesh has invalid positions or weights.
+
+# anim/preview_mesh.rs
+ed-anim-preview-morph-weight = Morph target { $name } weight
+
+# anim/preview_mesh.rs
+ed-anim-preview-morphs = Morph targets ({ $count })
+
+# anim/preview_mesh.rs
+ed-anim-preview-morphs-reset = Reset morph weights
 
 # anim/preview_mesh.rs
 ed-anim-preview-orbit = Character preview. Arrow keys orbit, plus and minus zoom.
@@ -2972,6 +3908,9 @@ ed-anim-recorder = Recorder
 ed-anim-recorder-capacity = Recorder capacity
 
 # anim/recorder.rs
+ed-anim-recorder-frames-suffix = {" "}frames
+
+# anim/recorder.rs
 ed-anim-recording = Recording
 
 # anim/graph_panel.rs
@@ -3027,6 +3966,12 @@ ed-anim-root-motion = Root motion
 
 # anim/clip_panel.rs
 ed-anim-root-motion-floor = Root-motion floor
+
+# anim/clip_panel.rs
+ed-anim-root-motion-none = None
+
+# anim/clip_panel.rs
+ed-anim-root-motion-yaw = Yaw
 
 # anim/skeleton_panel.rs
 ed-anim-rotation = Rotation°
@@ -3368,13 +4313,94 @@ ed-asset-jobs-panel-stop-this-job = Stop this job
 ed-asset-jobs-panel-up-down-move-delete-cancel = Up/Down: move · Delete: cancel · Enter: show the error in the Output Log
 
 # asset_package.rs
+ed-asset-package-archive-filter = Package archive
+
+# asset_package/preview.rs
+ed-asset-package-cancel = Cancel
+
+# asset_package/preview.rs
+ed-asset-package-choice-overwrite = Overwrite
+
+# asset_package/preview.rs
+ed-asset-package-choice-rename = Rename
+
+# asset_package/preview.rs
+ed-asset-package-choice-skip = Skip
+
+# asset_package/preview.rs
+ed-asset-package-collecting-dependencies = Collecting the assets the selection uses…
+
+# asset_package/preview.rs
+ed-asset-package-damaged = damaged
+
+# asset_package/preview.rs
+ed-asset-package-export-counts = { $files } files, { $included } included
+
+# asset_package/preview.rs
+ed-asset-package-export-into = Export package into
+
+# asset_package/preview.rs
+ed-asset-package-export-to-archive = Export to archive…
+
+# asset_package/preview.rs
+ed-asset-package-export-to-archive-hover = Write the included files and their .meta files into one .fpak archive file
+
+# asset_package/preview.rs
+ed-asset-package-export-to-folder = Export to folder…
+
+# asset_package/preview.rs
+ed-asset-package-export-to-folder-hover = Write the included files and their .meta files into a new or empty folder
+
+# asset_package/preview.rs
+ed-asset-package-export-window-title = Export package
+
+# asset_package.rs
 ed-asset-package-export-with-dependencies = Export with dependencies…
+
+# asset_package/preview.rs
+ed-asset-package-id-clash = id used by { $owner }
 
 # asset_package.rs
 ed-asset-package-import-a-package-folder-exported = Import a package folder exported from another Regia project
 
 # asset_package.rs
+ed-asset-package-import-an-archive-exported = Import a .fpak package archive exported from another Regia project
+
+# asset_package.rs
+ed-asset-package-import-archive = Package archive…
+
+# asset_package/preview.rs
+ed-asset-package-import-confirm = Import
+
+# asset_package/preview.rs
+ed-asset-package-import-counts = { $files } files, { $included } included, { $clashes } clash with the project
+
+# asset_package.rs
+ed-asset-package-import-folder = Package folder…
+
+# asset_package.rs
 ed-asset-package-import-package = Import package…
+
+# asset_package.rs
+ed-asset-package-import-title = Import package
+
+# asset_package/preview.rs
+ed-asset-package-import-window-title = Import package
+
+# asset_package/preview.rs
+ed-asset-package-include-hover = Include this file; lands at { $dest }
+
+# asset_package/preview.rs
+ed-asset-package-path-clash = path exists
+
+# asset_package/preview.rs
+ed-asset-package-picked = picked
+
+# asset_package/preview.rs
+ed-asset-package-reading-the-package = Reading the package and checking the project for clashes…
+
+# asset_package/preview.rs
+ed-asset-package-save-archive = Save package archive
 
 # asset_package.rs
 ed-asset-package-write-the-selected-assets-everything = Write the selected assets, everything they use and their .meta files into one package folder
@@ -3401,6 +4427,12 @@ ed-asset-panels-copy-selected = Copy selected
 ed-asset-panels-dependencies = dependencies
 
 # asset_panels.rs
+ed-asset-panels-dim-filtered = Dim filtered
+
+# asset_panels.rs
+ed-asset-panels-dim-filtered-tip = Show the nodes the filters hide, dimmed
+
+# asset_panels.rs
 ed-asset-panels-entity = entity { $n }
 
 # asset_panels.rs
@@ -3425,6 +4457,36 @@ ed-asset-panels-material-graphs-error-s = Material graphs ({ $len ->
         [one] { $len } error
        *[other] { $len } errors
     })
+
+# asset_panels.rs
+ed-asset-panels-menu-collection-dependencies = New collection from dependencies
+
+# asset_panels.rs
+ed-asset-panels-menu-collection-referrers = New collection from referrers
+
+# asset_panels.rs
+ed-asset-panels-menu-copy-dependencies = Copy dependencies
+
+# asset_panels.rs
+ed-asset-panels-menu-copy-referrers = Copy referrers
+
+# asset_panels.rs
+ed-asset-panels-menu-dim = Dim filtered nodes
+
+# asset_panels.rs
+ed-asset-panels-menu-pick = Pick for shared references
+
+# asset_panels.rs
+ed-asset-panels-menu-re-center = Re-center here
+
+# asset_panels.rs
+ed-asset-panels-menu-shared = Show shared references of { $count } assets
+
+# asset_panels.rs
+ed-asset-panels-menu-shared-tip = Pick another node first (Ctrl-click or Pick for shared references)
+
+# asset_panels.rs
+ed-asset-panels-menu-unpick = Unpick for shared references
 
 # asset_panels.rs
 ed-asset-panels-missing = missing:
@@ -3454,6 +4516,9 @@ ed-asset-panels-re-center-here = re-center here
 ed-asset-panels-re-run = Re-run
 
 # asset_panels.rs
+ed-asset-panels-reference-graph-empty = No asset chosen yet. Right-click an asset in the Content Browser and choose Reference graph.
+
+# asset_panels.rs
 ed-asset-panels-referrers = referrers
 
 # asset_panels.rs
@@ -3461,6 +4526,21 @@ ed-asset-panels-select-and-frame-entity = Select and frame entity { $guid }
 
 # asset_panels.rs
 ed-asset-panels-selection = selection
+
+# asset_panels.rs
+ed-asset-panels-severity-error = error
+
+# asset_panels.rs
+ed-asset-panels-severity-info = info
+
+# asset_panels.rs
+ed-asset-panels-severity-warning = warning
+
+# asset_panels.rs
+ed-asset-panels-show-field = { $label }: { $path } of { $entity }
+
+# asset_panels.rs
+ed-asset-panels-size-map-empty = No asset chosen yet. Right-click an asset in the Content Browser and choose Size map.
 
 # asset_panels.rs
 ed-asset-panels-types = types:
@@ -3491,6 +4571,15 @@ ed-asset-viewer-joints-clip-s = { $len } joints · { $len2 ->
         [one] { $len2 } clip
        *[other] { $len2 } clips
     }
+
+# asset_viewer.rs
+ed-asset-viewer-lod-compare = Compare LODs
+
+# asset_viewer.rs
+ed-asset-viewer-lod-thumb = LOD{ $index } · { $triangles } tris
+
+# asset_viewer.rs
+ed-asset-viewer-lod-thumb-name = Show LOD { $index }, { $triangles } triangles
 
 # asset_viewer.rs
 ed-asset-viewer-lod-tris = LOD{ $index } ({ $triangles } tris, { $n }%)
@@ -3688,6 +4777,9 @@ ed-audio-mixer-panel-move-down = Move down
 ed-audio-mixer-panel-move-earlier-in-the-chain = Move { $name } earlier in the chain
 
 # audio_mixer_panel/chain.rs
+ed-audio-mixer-panel-move-effect-between-buses = Move effect from { $from } to { $to }
+
+# audio_mixer_panel/chain.rs
 ed-audio-mixer-panel-move-later-in-the-chain = Move { $name } later in the chain
 
 # audio_mixer_panel/chain.rs
@@ -3780,6 +4872,39 @@ ed-audio-patch-panel-audio-patch = Audio Patch
 # audio_patch_panel.rs
 ed-audio-patch-panel-no-audio-patch-is-open = No audio patch is open.
 
+# axis_widget.rs
+ed-axis-widget-end = { $end } axis: { $view } view
+
+# axis_widget.rs
+ed-axis-widget-name = Axis widget, pane { $pane }: { $part }
+
+# axis_widget.rs
+ed-axis-widget-to-orthographic = center: switch to orthographic
+
+# axis_widget.rs
+ed-axis-widget-to-perspective = center: switch to perspective
+
+# axis_widget.rs
+ed-axis-widget-view-back = back
+
+# axis_widget.rs
+ed-axis-widget-view-bottom = bottom
+
+# axis_widget.rs
+ed-axis-widget-view-front = front
+
+# axis_widget.rs
+ed-axis-widget-view-opposite-side = opposite side
+
+# axis_widget.rs
+ed-axis-widget-view-perspective = perspective
+
+# axis_widget.rs
+ed-axis-widget-view-side = side
+
+# axis_widget.rs
+ed-axis-widget-view-top = top
+
 # bake_estimate.rs
 ed-bake-estimate-gi-total = Estimate: { $probes } probes, { $mib } MiB of { $budget } MiB
 
@@ -3850,6 +4975,15 @@ ed-bake-panel-probe-spacing = Probe spacing
 ed-bake-panel-quality = Quality
 
 # bake_panel.rs
+ed-bake-panel-quality-draft = draft
+
+# bake_panel.rs
+ed-bake-panel-quality-high = high
+
+# bake_panel.rs
+ed-bake-panel-quality-normal = normal
+
+# bake_panel.rs
 ed-bake-panel-rays = Rays
 
 # bake_panel.rs
@@ -3866,6 +5000,12 @@ ed-bake-panel-the-level-now-names-this = The level now names this volume. Save t
 
 # bake_panel.rs
 ed-bake-panel-volume = Volume
+
+# bake_panel.rs
+ed-bake-panel-volume-center = Center
+
+# bake_panel.rs
+ed-bake-panel-volume-size = Size
 
 # bake_panel.rs
 ed-bake-panel-x-x-probes = { $n } x { $n2 } x { $n3 } = { $probes } probes
@@ -3946,6 +5086,9 @@ ed-biome-panel-auto = (auto)
 ed-biome-panel-back-to-the-default = Back to the default
 
 # biome_panel.rs
+ed-biome-panel-biome = Biome
+
+# biome_panel.rs
 ed-biome-panel-channels = channels
 
 # biome_panel.rs
@@ -3956,6 +5099,9 @@ ed-biome-panel-discard-edits-and = Discard edits and { $verb } { $path }
 
 # biome_panel.rs
 ed-biome-panel-entry = entry
+
+# biome_panel.rs
+ed-biome-panel-header-detail = layers · entries · filters · grass (.biome.ron)
 
 # biome_panel.rs
 ed-biome-panel-keep-editing = Keep editing
@@ -3989,6 +5135,9 @@ ed-biome-panel-open = Open
 
 # biome_panel.rs
 ed-biome-panel-open-a-biome-ron-or = Open a .biome.ron or start a new one.
+
+# biome_panel.rs
+ed-biome-panel-pick-a-biome-file = pick a .biome.ron
 
 # biome_panel.rs
 ed-biome-panel-redo = Redo
@@ -4051,6 +5200,24 @@ ed-bt-editor-assets-ai-bt-ron = assets/ai/….bt.ron
 ed-bt-editor-blackboard-key = blackboard key
 
 # bt_editor/panel.rs
+ed-bt-editor-canvas-help = Numbers give the execution order. Conditions and modifiers stack above the node they guard. Tab reaches a card; arrows walk the steps; Enter selects.
+
+# bt_editor/panel.rs
+ed-bt-editor-canvas-issues = { $count ->
+        [one] { $count } issue
+       *[other] { $count } issues
+    }
+
+# bt_editor/panel.rs
+ed-bt-editor-canvas-stacked-step = Step { $order }: { $node }, stacked on { $base }
+
+# bt_editor/panel.rs
+ed-bt-editor-canvas-step = Step { $order }: { $node }
+
+# bt_editor/panel.rs
+ed-bt-editor-canvas-unconnected = Unconnected: { $node }
+
+# bt_editor/panel.rs
 ed-bt-editor-choose-a-node = choose a node
 
 # bt_editor/panel.rs
@@ -4079,6 +5246,57 @@ ed-bt-editor-error-s = { $errors ->
 
 # bt_editor/panel.rs
 ed-bt-editor-find-usages = Find usages
+
+# bt_editor/keys.rs
+ed-bt-editor-keys-bad-field = This node does not use that blackboard field.
+
+# bt_editor/keys.rs
+ed-bt-editor-keys-bad-node = Node { $index } does not exist.
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-declare = Declare keys
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-declare-first = Declare blackboard keys first.
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-field = Blackboard key names
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-heading = Blackboard keys ({ $count })
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-help = Declare the keys this tree reads, separated by commas or new lines. Key fields pick from this list.
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-hint = health, target, …
+
+# bt_editor/keys.rs
+ed-bt-editor-keys-invalid-catalog = Supply up to { $limit } nonblank blackboard key names.
+
+# bt_editor/keys.rs
+ed-bt-editor-keys-no-tree = Open a behavior tree before choosing a key.
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-none = (none)
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-observed = observed key
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-picker = { $field }: { $key }
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-picker-undeclared = { $field }: { $key } (undeclared)
+
+# bt_editor/keys.rs
+ed-bt-editor-keys-set-key = Choose blackboard key
+
+# bt_editor/panel.rs
+ed-bt-editor-keys-undeclared = undeclared: pick a declared key to repair
+
+# bt_editor/keys.rs
+ed-bt-editor-keys-unknown = Blackboard key { $key } is undeclared.
 
 # bt_editor/panel.rs
 ed-bt-editor-leaf = Leaf:
@@ -4182,6 +5400,9 @@ ed-bt-editor-unconnected-nodes = Unconnected nodes
 # bt_editor/panel.rs
 ed-bt-editor-undo = Undo
 
+# bt_editor/panel.rs
+ed-bt-editor-unsaved-tree = (unsaved tree)
+
 # budget.rs
 ed-budget-budget = Budget { $summary_line }
 
@@ -4282,6 +5503,9 @@ ed-camera-nav-field-of-view-and-clip = Field of view and clip planes apply to pe
 ed-camera-nav-fly-speed-secondary-drag-with = Fly speed (secondary drag with the fly keys); the wheel while flying changes it too
 
 # camera_nav.rs
+ed-camera-nav-follow-selection-hint = Keep this pane's camera on the selection as it moves; framing the selection twice turns it on and any camera input turns it off
+
+# camera_nav.rs
 ed-camera-nav-invert = Invert
 
 # camera_nav.rs
@@ -4292,6 +5516,9 @@ ed-camera-nav-navigation-preset = Navigation preset
 
 # camera_nav.rs
 ed-camera-nav-orbit-around-the-selection-s = Orbit around the selection's center without framing it first
+
+# camera_nav.rs
+ed-camera-nav-rotation-lock-hint = Turn off orbit and look in this pane; pan, zoom and framing still work
 
 # camera_nav.rs
 ed-camera-nav-speed-m-s = Speed { $speed } m/s
@@ -4327,19 +5554,292 @@ ed-camera-panel-apply = Apply
 ed-camera-panel-asset = Asset
 
 # camera_panel.rs
+ed-camera-panel-asset-driver-counts = { $assets } assets, { $drivers } drivers
+
+# camera_panel.rs
 ed-camera-panel-at = { $rig_name }: { $kind }  at { $path }
 
 # camera_panel.rs
 ed-camera-panel-blend-of-s = blend { $n } -> { $n2 }: { $n3 } of { $n4 } s
 
 # camera_panel.rs
+ed-camera-panel-cameras = Cameras
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-accessible = Camera rig node canvas
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-add = Add camera node…
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-after = Insert after
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-before = Insert before
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-card-title = { $kind } · { $index }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-children = Children
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-collapse = Collapse / expand
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-disabled = This group is disabled.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-a-live-driver-entity-is-required = A live driver entity is required.
+
+# camera_panel/canvas_model.rs
+ed-camera-panel-canvas-error-a-node-path-is-required = A node path is required.
+
+# camera_panel/canvas_model.rs
+ed-camera-panel-canvas-error-a-subtree-cannot-contain-itself = A subtree cannot contain itself.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-asset-name = asset must be a nonempty name of at most 256 bytes.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-collapsed-must-be-boolean = collapsed must be boolean.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-edit-must-be-an-object = edit must be an object.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-expected-an-object = Expected an object.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-get-fields = camera_canvas_get accepts only asset.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-index-must-be-a-nonnegative-integer = index must be a nonnegative integer.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-input-requires-two-numbers = Input requires two numbers.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-invalid-parameter-value = Invalid parameter value.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-invalid-preview-mode = Invalid preview mode.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-invalid-variable-value = Invalid variable value.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-live-driver = A matching play-world camera driver is required.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-name = { $field } must be a nonempty name of at most 256 bytes.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-nested-asset-is-forbidden = Nested asset is forbidden.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-only-a-container-can-collapse = Only a container can collapse.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-op-is-required = op is required.
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-error-overrides-unbound = Reset a valid Preview before setting overrides.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-parent-path = Parent path must contain comma-separated indices.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-path-index = Path indices must be bounded nonnegative integers.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-position-bounds = position needs two bounded finite coordinates.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-position-finite = position needs bounded finite coordinates.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-position-needs-two-coordinates = position needs two coordinates.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-position-pair = position needs two finite coordinates.
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-error-preview-inactive = Preview is stale or in Live driver mode.
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-error-reset-the-preview-before-stepping = Reset the preview before stepping.
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-error-reset-the-preview-first = Reset the preview first.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-rig-must-be-a-string = rig must be a string.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-seed-must-be-an-unsigned-integer = seed must be an unsigned integer.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-stale-revision = Refresh the canvas session and revision before retrying.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-steps-must-be-in-1-600 = steps must be in 1..=600.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-switch-to-preview-to-reset = Switch to Preview to reset.
+
+# camera_panel/canvas_model.rs
+ed-camera-panel-canvas-error-the-insertion-slot-is-past-the-list = The insertion slot is past the list.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-the-node-path-does-not-exist = The node path does not exist.
+
+# camera_panel/canvas_model.rs
+ed-camera-panel-canvas-error-the-source-node-does-not-exist = The source node does not exist.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-unknown-canvas-edit-op = Unknown canvas edit op.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-unknown-preview-op = Unknown preview op.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-error-visible-preview = A visible Preview canvas is required.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-evaluated = Evaluated
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-frame-all = Frame all
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-hook-unavailable = Unresolved preview hook: { $hook }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-incompatible-socket = Use the subtree handle to connect to an insertion socket.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-inside = Insert inside
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-list-row = { $kind } at { $path }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-live-driver = Live driver
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-live-missing = The selected live driver has no matching snapshot.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-live-pose = Live camera: { $pose }
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-missing-rail = Preview rail is absent from the captured scene: { $name }
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-missing-target = Preview target is absent from the captured scene: { $name }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-move = Move camera subtree
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-move-to-slot = Move to slot
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-no-physics = Preview has no physics snapshot; collision uses the camera framework's no-physics behavior.
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-no-target = Select a scene target and Reset to capture its pose.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-node = node
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-nodes = Camera nodes
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-override-axis = { $name }, axis { $axis }
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-overrides = Preview overrides
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-parent = Parent path (empty for root)
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-path-limit = { $field } must be a path of at most 64 indices.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-pause = Pause
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-pose = Tick { $tick }, position { $position }, field of view { $fov }°
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-preview = Preview
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-preview-mode = Preview mode
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-preview-no-picture = A preview picture requires a render device and a bound Preview.
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-redo = Redo
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-refresh = Refresh scene
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-reset = Reset
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-reset-layout = Reset layout
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-rig = Rig
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-run = Run
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-save = Save
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-search = Search camera node kinds
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-settings = Settings · { $path }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-skipped = Skipped
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-slot = Insertion slot
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-step = Step
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-subtree = Move subtree
+
+# camera_panel/canvas_overview.rs
+ed-camera-panel-canvas-transition-row = { $from } to { $to }, { $blend }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-undo = Undo
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-unknown-edit-field = Unknown edit field: { $field }
+
+# camera_panel/canvas.rs
+ed-camera-panel-canvas-unknown-field = Unknown field: { $field }
+
+# camera_panel/canvas_preview.rs
+ed-camera-panel-canvas-warming = Preparing preview renderer…
+
+# camera_panel.rs
 ed-camera-panel-click-a-node-for-its = Click a node for its settings.
-
-# camera_panel.rs
-ed-camera-panel-clipboard-action = Graph clipboard
-
-# camera_panel.rs
-ed-camera-panel-clipboard-camera-canvas = Camera rig graph canvas, { $count } nodes
 
 # camera_panel/clipboard.rs
 ed-camera-panel-clipboard-no-rig = Add a camera rig before pasting nodes.
@@ -4352,6 +5852,9 @@ ed-camera-panel-down = Down
 
 # camera_panel.rs
 ed-camera-panel-duplicate = Duplicate
+
+# camera_panel/clipboard.rs
+ed-camera-panel-fixed-layout = The camera diagram uses a fixed layout from pipeline order.
 
 # camera_panel.rs
 ed-camera-panel-group-on = Group on
@@ -4374,7 +5877,7 @@ ed-camera-panel-load = Load
 # camera_panel.rs
 ed-camera-panel-no-camera-asset-is-loaded = No camera asset is loaded. Load a .camera.ron, scan the project, or make one with Content > New > Camera rig.
 
-# camera_panel.rs
+# camera_panel/canvas.rs
 ed-camera-panel-no-camera-asset-is-loaded-2 = No camera asset is loaded.
 
 # camera_panel.rs
@@ -4477,6 +5980,24 @@ ed-canvas-keys-delete = Delete { $noun }
 ed-canvas-keys-filter-node-kinds-enter-adds = filter node kinds, Enter adds the first
 
 # canvas_keys.rs
+ed-canvas-keys-placement-add = Add
+
+# canvas_keys.rs
+ed-canvas-keys-placement-constant = Constant
+
+# canvas_keys.rs
+ed-canvas-keys-placement-keys = Placement keys
+
+# canvas_keys.rs
+ed-canvas-keys-placement-multiply = Multiply
+
+# canvas_keys.rs
+ed-canvas-keys-placement-texture = Texture sample
+
+# canvas_keys.rs
+ed-canvas-keys-placement-unbound = Unbound
+
+# canvas_keys.rs
 ed-canvas-keys-remove-the-focused-delete = Remove the focused { $noun } (Delete)
 
 # canvas_keys.rs
@@ -4535,6 +6056,12 @@ ed-chunks-panel-is-in-chunk = { $path } is in chunk { $chunk } ({ $reason })
 
 # chunks_panel.rs
 ed-chunks-panel-next = Next
+
+# chunks_panel.rs
+ed-chunks-panel-no-limit = no limit
+
+# chunks_panel.rs
+ed-chunks-panel-no-project = no project is open
 
 # chunks_panel.rs
 ed-chunks-panel-of-match-page = { $matched } of { $total } match; page { $n }
@@ -4647,6 +6174,18 @@ ed-cloth-panel-stroke-point-limit = A stroke has at most { $limit } points. Rele
 # cloth_panel.rs
 ed-cloth-panel-stroke-stale = Cloth changed while the stroke was being prepared.
 
+# code_reload.rs
+ed-code-reload-code-compiling = code: compiling { $seconds } s
+
+# code_reload.rs
+ed-code-reload-code-error = code: error — { $message }
+
+# code_reload.rs
+ed-code-reload-code-idle = code: idle
+
+# code_reload.rs
+ed-code-reload-code-reloaded = code: { $toast }
+
 # collab/ui.rs
 ed-collab-accept = Accept { $id }
 
@@ -4753,6 +6292,9 @@ ed-command-category-gizmo = Gizmo
 ed-command-category-help = Help
 
 # command_palette.rs
+ed-command-category-inspector = Inspector
+
+# command_palette.rs
 ed-command-category-launch = Launch
 
 # command_palette.rs
@@ -4766,6 +6308,9 @@ ed-command-category-logic-graph = Logic Graph
 
 # command_palette.rs
 ed-command-category-material = Material
+
+# command_palette.rs
+ed-command-category-object = Object
 
 # command_palette.rs
 ed-command-category-outliner = Outliner
@@ -4831,6 +6376,15 @@ ed-command-create-cuboid = Cuboid shape
 ed-command-create-cylinder = Cylinder shape
 
 # command_palette.rs
+ed-command-create-fog-volume = Fog volume
+
+# command_palette.rs
+ed-command-create-lake = Lake
+
+# command_palette.rs
+ed-command-create-ocean-edge = Ocean edge
+
+# command_palette.rs
 ed-command-create-plane = Plane shape
 
 # command_palette.rs
@@ -4840,6 +6394,9 @@ ed-command-create-prism = Prism shape
 ed-command-create-ramp = Ramp shape
 
 # command_palette.rs
+ed-command-create-river = River
+
+# command_palette.rs
 ed-command-create-sphere = Sphere shape
 
 # command_palette.rs
@@ -4847,6 +6404,9 @@ ed-command-create-tetrahedron = Tetrahedron shape
 
 # command_palette.rs
 ed-command-create-torus = Torus shape
+
+# command_palette.rs
+ed-command-create-water-plane = Water plane
 
 # command_palette.rs
 ed-command-edit-redo = Redo
@@ -4862,6 +6422,9 @@ ed-command-file-new-level-discard = New level, discarding unsaved changes
 
 # command_palette.rs
 ed-command-file-screenshot = Screenshot…
+
+# command_palette.rs
+ed-command-gizmo-combined = Combined move, rotate and scale tool
 
 # command_palette.rs
 ed-command-gizmo-cycle-tool = Next transform tool (translate, rotate, scale)
@@ -4945,10 +6508,25 @@ ed-command-help-first-hour = Guided walk-through…
 ed-command-help-samples = Samples…
 
 # command_palette.rs
+ed-command-inspector-collapse-all = Collapse all Inspector sections
+
+# command_palette.rs
+ed-command-inspector-expand-all = Expand all Inspector sections
+
+# command_palette.rs
+ed-command-inspector-open-modified = Open only the Inspector sections holding changed values
+
+# command_palette.rs
+ed-command-inspector-rename = Rename the inspected entity (F2 in the Inspector)
+
+# command_palette.rs
 ed-command-launch-fast-iterate-push = Fast iterate: push changed assets to the launched game
 
 # command_palette.rs
 ed-command-launch-reload-code = Reload code into the launched game
+
+# command_palette.rs
+ed-command-launch-toggle-auto-reload-code = Toggle auto-reload code for launched game
 
 # command_palette.rs
 ed-command-layout-reset = Reset layout
@@ -4984,7 +6562,76 @@ ed-command-menu-create-blockout-bake-to-mesh = Blockout ▸ Bake to mesh
 ed-command-menu-create-blockout-box = Blockout ▸ Box
 
 # command_palette.rs
+ed-command-menu-create-blockout-cell-back = Blockout ▸ Cell back
+
+# command_palette.rs
+ed-command-menu-create-blockout-cell-down = Blockout ▸ Cell down
+
+# command_palette.rs
+ed-command-menu-create-blockout-cell-forward = Blockout ▸ Cell forward
+
+# command_palette.rs
+ed-command-menu-create-blockout-cell-left = Blockout ▸ Cell left
+
+# command_palette.rs
+ed-command-menu-create-blockout-cell-right = Blockout ▸ Cell right
+
+# command_palette.rs
+ed-command-menu-create-blockout-cell-up = Blockout ▸ Cell up
+
+# command_palette.rs
+ed-command-menu-create-blockout-coarser-cells = Blockout ▸ Coarser cells
+
+# command_palette.rs
 ed-command-menu-create-blockout-cylinder = Blockout ▸ Cylinder
+
+# command_palette.rs
+ed-command-menu-create-blockout-face-minus-i = Blockout ▸ Face minus I
+
+# command_palette.rs
+ed-command-menu-create-blockout-face-minus-j = Blockout ▸ Face minus J
+
+# command_palette.rs
+ed-command-menu-create-blockout-face-minus-k = Blockout ▸ Face minus K
+
+# command_palette.rs
+ed-command-menu-create-blockout-face-plus-i = Blockout ▸ Face plus I
+
+# command_palette.rs
+ed-command-menu-create-blockout-face-plus-j = Blockout ▸ Face plus J
+
+# command_palette.rs
+ed-command-menu-create-blockout-face-plus-k = Blockout ▸ Face plus K
+
+# command_palette.rs
+ed-command-menu-create-blockout-fewer-blocks = Blockout ▸ Fewer blocks
+
+# command_palette.rs
+ed-command-menu-create-blockout-finer-cells = Blockout ▸ Finer cells
+
+# command_palette.rs
+ed-command-menu-create-blockout-front-plane = Blockout ▸ Front plane
+
+# command_palette.rs
+ed-command-menu-create-blockout-ground-plane = Blockout ▸ Ground plane
+
+# command_palette.rs
+ed-command-menu-create-blockout-more-blocks = Blockout ▸ More blocks
+
+# command_palette.rs
+ed-command-menu-create-blockout-plane-back = Blockout ▸ Plane back
+
+# command_palette.rs
+ed-command-menu-create-blockout-plane-forward = Blockout ▸ Plane forward
+
+# command_palette.rs
+ed-command-menu-create-blockout-pull-blocks = Blockout ▸ Pull blocks
+
+# command_palette.rs
+ed-command-menu-create-blockout-push-blocks = Blockout ▸ Push blocks
+
+# command_palette.rs
+ed-command-menu-create-blockout-side-plane = Blockout ▸ Side plane
 
 # command_palette.rs
 ed-command-menu-create-blockout-sphere = Blockout ▸ Sphere
@@ -5003,9 +6650,6 @@ ed-command-menu-create-decal = Decal
 
 # command_palette.rs
 ed-command-menu-create-directional-light = Directional light
-
-# command_palette.rs
-ed-command-menu-create-fog-volume = Fog volume
 
 # command_palette.rs
 ed-command-menu-create-nav-link = Nav link
@@ -5041,9 +6685,6 @@ ed-command-menu-create-trigger-volume = Trigger volume
 ed-command-menu-create-tube-light = Tube light
 
 # command_palette.rs
-ed-command-menu-create-water-plane = Water plane
-
-# command_palette.rs
 ed-command-menu-edit-copy = Copy
 
 # command_palette.rs
@@ -5062,7 +6703,13 @@ ed-command-menu-edit-paste = Paste
 ed-command-menu-edit-paste-as-child = Paste as child
 
 # command_palette.rs
+ed-command-menu-edit-paste-as-sibling = Paste as sibling
+
+# command_palette.rs
 ed-command-menu-edit-paste-at-original-position = Paste at original position
+
+# command_palette.rs
+ed-command-menu-edit-paste-replacing-selection = Paste replacing selection
 
 # command_palette.rs
 ed-command-menu-edit-select-all = Select all
@@ -5128,6 +6775,9 @@ ed-command-menu-help-glossary = Glossary
 ed-command-menu-help-report-a-bug = Report a bug…
 
 # command_palette.rs
+ed-command-menu-object-enable-virtual-geometry = Enable Virtual Geometry
+
+# command_palette.rs
 ed-command-menu-play-compile = ⚙ Compile
 
 # command_palette.rs
@@ -5164,6 +6814,9 @@ ed-command-menu-play-stop = ⏹ Stop
 ed-command-menu-sequence-render-movie = Render movie…
 
 # command_palette.rs
+ed-command-menu-sequence-render-queue = Render Queue
+
+# command_palette.rs
 ed-command-menu-tools-bake-reflection-captures = Bake reflection captures
 
 # command_palette.rs
@@ -5174,6 +6827,9 @@ ed-command-menu-tools-open-code-editor = Open code editor
 
 # command_palette.rs
 ed-command-menu-tools-rebuild-asset-database = Rebuild asset database
+
+# command_palette.rs
+ed-command-menu-tools-rendering-convert-scene-to-virtual-38d30a = Rendering ▸ Convert Scene to Virtual Geometry
 
 # command_palette.rs
 ed-command-menu-view-bulk-edit = Bulk Edit
@@ -5204,6 +6860,12 @@ ed-command-menu-view-feature-profile-full = Feature profile ▸ Full
 
 # command_palette.rs
 ed-command-menu-view-feature-profile-ui-only = Feature profile ▸ UI only
+
+# command_palette.rs
+ed-command-menu-view-layouts-export = Layouts ▸ Export…
+
+# command_palette.rs
+ed-command-menu-view-layouts-import = Layouts ▸ Import…
 
 # command_palette.rs
 ed-command-menu-view-layouts-save = Layouts ▸ Save
@@ -5341,6 +7003,9 @@ ed-command-menu-view-panels-outliner = Panels ▸ Outliner
 ed-command-menu-view-panels-output-log = Panels ▸ Output Log
 
 # command_palette.rs
+ed-command-menu-view-panels-physics-recorder = Panels ▸ Physics Recorder
+
+# command_palette.rs
 ed-command-menu-view-panels-preferences = Panels ▸ Preferences
 
 # command_palette.rs
@@ -5362,6 +7027,9 @@ ed-command-menu-view-panels-ragdoll = Panels ▸ Ragdoll
 ed-command-menu-view-panels-reference-graph = Panels ▸ Reference Graph
 
 # command_palette.rs
+ed-command-menu-view-panels-render-queue = Panels ▸ Render Queue
+
+# command_palette.rs
 ed-command-menu-view-panels-retarget = Panels ▸ Retarget
 
 # command_palette.rs
@@ -5372,6 +7040,12 @@ ed-command-menu-view-panels-selected-object-debug = Panels ▸ Selected Object D
 
 # command_palette.rs
 ed-command-menu-view-panels-sequence-curves = Panels ▸ Sequence Curves
+
+# command_palette.rs
+ed-command-menu-view-panels-sessions = Panels ▸ Sessions
+
+# command_palette.rs
+ed-command-menu-view-panels-shared-material-values = Panels ▸ Shared Material Values
 
 # command_palette.rs
 ed-command-menu-view-panels-shots = Panels ▸ Shots
@@ -5401,6 +7075,9 @@ ed-command-menu-view-panels-state-trees = Panels ▸ State Trees
 ed-command-menu-view-panels-tables = Panels ▸ Tables
 
 # command_palette.rs
+ed-command-menu-view-panels-tag-manager = Panels ▸ Tag Manager
+
+# command_palette.rs
 ed-command-menu-view-panels-terrain = Panels ▸ Terrain
 
 # command_palette.rs
@@ -5426,6 +7103,9 @@ ed-command-menu-view-panels-undo-history = Panels ▸ Undo History
 
 # command_palette.rs
 ed-command-menu-view-panels-utility-ai = Panels ▸ Utility AI
+
+# command_palette.rs
+ed-command-menu-view-panels-uv-editor = Panels ▸ UV Editor
 
 # command_palette.rs
 ed-command-menu-view-panels-vehicle-tuning = Panels ▸ Vehicle Tuning
@@ -5539,9 +7219,6 @@ ed-command-palette-no-command-matches = No command matches
 ed-command-palette-no-favorites-press-f4-on = No favorites: press F4 on a palette row (Ctrl+Shift+P) to pin it
 
 # command_palette.rs
-ed-command-palette-selection-history = Selection history
-
-# command_palette.rs
 ed-command-palette-type-a-command = Type a command
 
 # command_palette.rs
@@ -5608,7 +7285,7 @@ ed-command-selection-drop-to-floor = Drop to floor
 ed-command-selection-forward = Forward to the next selection
 
 # command_palette.rs
-ed-command-selection-history = Selection history…
+ed-command-selection-history = Inspector history
 
 # command_palette.rs
 ed-command-selection-invert = Invert selection
@@ -5689,6 +7366,15 @@ ed-command-view-favorites = Favorites…
 ed-command-view-float-panel = Float the focused panel in its own window
 
 # command_palette.rs
+ed-command-view-fov-narrow = Narrow the field of view in this pane
+
+# command_palette.rs
+ed-command-view-fov-reset = Reset the field of view in this pane
+
+# command_palette.rs
+ed-command-view-fov-widen = Widen the field of view in this pane
+
+# command_palette.rs
 ed-command-view-frame-selection = Frame selection
 
 # command_palette.rs
@@ -5737,10 +7423,25 @@ ed-command-view-mode-7 = View mode: Overdraw
 ed-command-view-mode-8 = View mode: Base color buffer
 
 # command_palette.rs
+ed-command-view-orbit-down = Orbit camera down 15° (keypad 9)
+
+# command_palette.rs
+ed-command-view-orbit-left = Orbit camera left 15° (keypad 1)
+
+# command_palette.rs
+ed-command-view-orbit-right = Orbit camera right 15° (keypad 3)
+
+# command_palette.rs
+ed-command-view-orbit-up = Orbit camera up 15° (keypad 7)
+
+# command_palette.rs
 ed-command-view-pilot = Pilot the selection (again to eject)
 
 # command_palette.rs
 ed-command-view-pinned-inspectors-into-editor = Move every pinned Inspector into the editor window
+
+# command_palette.rs
+ed-command-view-radial-menu = Radial menu (hold to pick and release; the palette opens it in keyboard mode)
 
 # command_palette.rs
 ed-command-view-reset-zoom = Reset zoom (interface)
@@ -5756,6 +7457,9 @@ ed-command-view-toggle-diagnostics = Toggle the Diagnostics window
 
 # command_palette.rs
 ed-command-view-toggle-file-locks = Toggle the File Locks window
+
+# command_palette.rs
+ed-command-view-toggle-follow-selection = Toggle follow selection in this pane
 
 # command_palette.rs
 ed-command-view-toggle-frame-debugger = Toggle the Frame Debugger window
@@ -5776,6 +7480,9 @@ ed-command-view-toggle-orbit-selection = Toggle orbit around selection
 ed-command-view-toggle-profiler = Toggle the Profiler window
 
 # command_palette.rs
+ed-command-view-toggle-projection = Toggle perspective / orthographic (keypad Alt+0)
+
+# command_palette.rs
 ed-command-view-toggle-realtime = Toggle realtime viewport
 
 # command_palette.rs
@@ -5785,7 +7492,13 @@ ed-command-view-toggle-rendering-debug = Toggle the Rendering Debug window
 ed-command-view-toggle-revision-control = Toggle the Revision Control window
 
 # command_palette.rs
+ed-command-view-toggle-rotation-lock = Toggle view rotation lock in this pane
+
+# command_palette.rs
 ed-command-view-toggle-zoom-to-cursor = Toggle zoom toward cursor
+
+# command_palette.rs
+ed-command-view-turn-around = Turn camera around 180° (keypad Alt+1)
 
 # command_palette.rs
 ed-command-view-unhide-all = Show everything hidden in the editor
@@ -5825,6 +7538,9 @@ ed-command-window-asset-jobs = Toggle the Asset Jobs window
 
 # command_palette.rs
 ed-command-window-collaboration = Collaboration
+
+# command_palette.rs
+ed-command-window-generative-assets = Generative assets
 
 # command_palette.rs
 ed-command-window-nav-bake = Navigation bake
@@ -5974,6 +7690,9 @@ ed-command-window-open-outliner = Open the Outliner tab
 ed-command-window-open-output-log = Open the Output Log tab
 
 # command_palette.rs
+ed-command-window-open-physics-recorder = Open the Physics Recorder tab
+
+# command_palette.rs
 ed-command-window-open-preferences = Open the Preferences tab
 
 # command_palette.rs
@@ -5995,6 +7714,9 @@ ed-command-window-open-ragdoll = Open the Ragdoll tab
 ed-command-window-open-reference-graph = Open the Reference Graph tab
 
 # command_palette.rs
+ed-command-window-open-render-queue = Open the Render Queue tab
+
+# command_palette.rs
 ed-command-window-open-retarget = Open the Retarget tab
 
 # command_palette.rs
@@ -6005,6 +7727,12 @@ ed-command-window-open-selected-debug = Open the Selected Object Debug tab
 
 # command_palette.rs
 ed-command-window-open-seq-curves = Open the Sequence Curves tab
+
+# command_palette.rs
+ed-command-window-open-sessions = Open the Sessions tab
+
+# command_palette.rs
+ed-command-window-open-shared-material-values = Open the Shared Material Values tab
 
 # command_palette.rs
 ed-command-window-open-shots = Open the Shots tab
@@ -6029,6 +7757,9 @@ ed-command-window-open-state-trees = Open the State Trees tab
 
 # command_palette.rs
 ed-command-window-open-tables = Open the Tables tab
+
+# command_palette.rs
+ed-command-window-open-tag-manager = Open the Tag Manager tab
 
 # command_palette.rs
 ed-command-window-open-terrain = Open the Terrain tab
@@ -6056,6 +7787,9 @@ ed-command-window-open-undo-history = Open the Undo History tab
 
 # command_palette.rs
 ed-command-window-open-utility-ai = Open the Utility AI tab
+
+# command_palette.rs
+ed-command-window-open-uv-editor = Open the UV Editor tab
 
 # command_palette.rs
 ed-command-window-open-vehicle-tuning = Open the Vehicle Tuning tab
@@ -6225,11 +7959,95 @@ ed-content-chips-toggle-name = Filter chip { $name }
 # content.rs
 ed-content-clear-filters = Clear filters
 
+# content_columns.rs
+ed-content-columns-col-kind = Kind
+
+# content_columns.rs
+ed-content-columns-col-modified = Modified
+
+# content_columns.rs
+ed-content-columns-col-name = Name
+
+# content_columns.rs
+ed-content-columns-col-revision = Revision
+
+# content_columns.rs
+ed-content-columns-col-size = Size
+
+# content_columns.rs
+ed-content-columns-col-texture-size = Texture size
+
+# content_columns.rs
+ed-content-columns-col-triangles = Triangles
+
+# content_columns.rs
+ed-content-columns-csv-exported = { $count ->
+        [one] Exported { $count } asset to { $path }
+       *[other] Exported { $count } assets to { $path }
+    }
+
+# content_columns.rs
+ed-content-columns-flat-view-a11y = Toggle flat recursive asset list
+
+# content_columns.rs
+ed-content-columns-flat-view-tip = Show all assets in the current folder and its subfolders as one flat list (hides folders)
+
+# content_columns.rs
+ed-content-columns-header-sort-a11y = Sort by { $col }
+
+# content_columns.rs
+ed-content-columns-header-sorted-a11y = Sort by { $col } ({ $dir })
+
+# content_columns.rs
+ed-content-columns-lock = 🔓 Lock
+
+# content_columns.rs
+ed-content-columns-lock-folder-a11y = Lock Content Browser to current folder
+
+# content_columns.rs
+ed-content-columns-lock-folder-tip = Lock this Content Browser to its current folder so selecting an asset elsewhere does not move it
+
+# content_columns.rs
+ed-content-columns-locked = 🔒 Locked
+
+# content_columns.rs
+ed-content-columns-sort-ascending = Ascending
+
+# content_columns.rs
+ed-content-columns-sort-descending = Descending
+
+# content_columns.rs
+ed-content-columns-unlock-folder-a11y = Unlock Content Browser folder
+
 # content.rs
 ed-content-content = Content
 
+# content.rs
+ed-content-converted-level-storage = Converted { $from } to { $to }
+
+# content.rs
+ed-content-copied-lines = Copied { $count ->
+        [one] { $count } line
+       *[other] { $count } lines
+    }
+
+# content.rs
+ed-content-copy = Copy
+
 # content_copy.rs
 ed-content-copy-and-more = and { $count } more
+
+# content_copy_forms.rs
+ed-content-copy-forms-asset-id = Copy asset id
+
+# content_copy_forms.rs
+ed-content-copy-forms-disk-path = Copy disk path
+
+# content_copy_forms.rs
+ed-content-copy-forms-project-path = Copy project path
+
+# content_copy_forms.rs
+ed-content-copy-forms-reference = Copy reference
 
 # content_copy.rs
 ed-content-copy-into-folder = { $count ->
@@ -6268,7 +8086,115 @@ ed-content-delete-assets = Delete { $len } assets?
 ed-content-encryption-disable-profile = Disable content encryption for profile { $profile }
 
 # content_encryption.rs
+ed-content-encryption-disabled-toast = Content encryption disabled for profile { $profile }.
+
+# content_encryption.rs
 ed-content-encryption-enable-profile = Enable content encryption for profile { $profile }
+
+# content_encryption.rs
+ed-content-encryption-enabled-toast = Content encryption enabled for profile { $profile }.
+
+# content_encryption.rs
+ed-content-encryption-error-bad-manifest = Regia.toml could not be validated or saved.
+
+# content_encryption.rs
+ed-content-encryption-error-generic = Could not update content encryption settings.
+
+# content_encryption.rs
+ed-content-encryption-error-unknown-profile = That build profile is no longer defined in Regia.toml.
+
+# content_encryption.rs
+ed-content-encryption-generate-key = Generate key
+
+# content_encryption.rs
+ed-content-encryption-generate-key-exists = A per-user key file already exists for this project. Existing keys are never overwritten.
+
+# content_encryption.rs
+ed-content-encryption-generate-key-hint = Create a new random key file outside the repository. Existing keys are never replaced.
+
+# content_encryption.rs
+ed-content-encryption-generate-needs-id = Set a non-empty [project] id in Regia.toml first.
+
+# content_encryption.rs
+ed-content-encryption-generated-toast = Generated per-user key (id: { $key_id }). Back it up outside the project.
+
+# content_encryption.rs
+ed-content-encryption-heading = Content encryption
+
+# content_encryption.rs
+ed-content-encryption-key-path = Key file: { $path }
+
+# content_encryption.rs
+ed-content-encryption-key-ready = Key ready — { $source } (id: { $key_id })
+
+# content_encryption.rs
+ed-content-encryption-limit-note = A key built into a game deters casual extraction of its paks; it is not copy protection or DRM. Keep the key outside the repository.
+
+# content_encryption.rs
+ed-content-encryption-load-failed = Could not load Regia.toml: { $error }
+
+# content_encryption.rs
+ed-content-encryption-missing-project-id = Set a non-empty [project] id in Regia.toml before configuring content encryption.
+
+# content_encryption.rs
+ed-content-encryption-no-profiles = No named build profiles in Regia.toml. Add a [profiles.<name>] table to opt in per profile.
+
+# content_encryption.rs
+ed-content-encryption-profile-checkbox = Encrypt paks for profile { $profile }
+
+# content_encryption.rs
+ed-content-encryption-profile-needs-key = Key required before packaging
+
+# content_encryption.rs
+ed-content-encryption-profiles-heading = Build profiles
+
+# content_encryption.rs
+ed-content-encryption-refresh-key = Refresh key status
+
+# content_encryption.rs
+ed-content-encryption-refresh-key-hint = Re-check environment variables and the per-user key file.
+
+# content_encryption.rs
+ed-content-encryption-refreshed-toast = Key status refreshed.
+
+# content_encryption.rs
+ed-content-encryption-server-badge = Server profile (plain)
+
+# content_encryption.rs
+ed-content-encryption-server-ignored-warn = Server profile ignores this flag and ships plaintext paks.
+
+# content_encryption.rs
+ed-content-encryption-server-note = Server profiles ship plaintext paks and ignore content encryption.
+
+# content_encryption.rs
+ed-content-encryption-source-env = Environment variable (REGIA_CONTENT_KEY)
+
+# content_encryption.rs
+ed-content-encryption-source-env-file = Key file variable (REGIA_CONTENT_KEY_FILE)
+
+# content_encryption.rs
+ed-content-encryption-source-user-file = Per-user key file
+
+# content_encryption.rs
+ed-content-encryption-status-bad-key = The configured content key is invalid. Provide 64 hexadecimal digits.
+
+# content_encryption.rs
+ed-content-encryption-status-key-error = The content key could not be loaded.
+
+# content_encryption.rs
+ed-content-encryption-status-key-exists = A per-user key file already exists for this project and was left untouched.
+
+# content_encryption.rs
+ed-content-encryption-status-key-in-project = The content key file must live outside the project and outside any Git repository.
+
+# content_encryption.rs
+ed-content-encryption-status-key-unreadable = The content key file could not be read or written.
+
+# content_encryption.rs
+ed-content-encryption-status-no-key = No content key configured. Generate a per-user key or supply one through the environment.
+
+# content_encryption.rs
+ed-content-encryption-user-key-path = Per-user key path: { $path }
 
 # content_favorites.rs
 ed-content-favorites-back-alt-left = Back (Alt+Left)
@@ -6286,10 +8212,16 @@ ed-content-favorites-cancel = Cancel
 ed-content-favorites-collection = Collection: { $name }
 
 # content_favorites.rs
+ed-content-favorites-collection-color = Color
+
+# content_favorites.rs
 ed-content-favorites-collections = Collections
 
 # content_favorites.rs
 ed-content-favorites-color-of = Color of { $folder }
+
+# content_favorites.rs
+ed-content-favorites-create-at-top-level = Create at the top level instead
 
 # content_favorites.rs
 ed-content-favorites-create-the-collection = Create the collection
@@ -6302,6 +8234,12 @@ ed-content-favorites-delete-collection = Delete collection
 
 # content_favorites.rs
 ed-content-favorites-delete-the-collection = Delete the collection { $name }
+
+# content_favorites.rs
+ed-content-favorites-delete-with-children = Delete with child collections
+
+# content_favorites.rs
+ed-content-favorites-drop-for-top-level = Drop here for the top level
 
 # content_favorites.rs
 ed-content-favorites-favorites = Favorites
@@ -6317,6 +8255,18 @@ ed-content-favorites-forward-alt-right = Forward (Alt+Right)
 
 # content_favorites.rs
 ed-content-favorites-hide-empty-folders = Hide empty folders
+
+# content_favorites.rs
+ed-content-favorites-include-child-collections = Include child collections
+
+# content_favorites.rs
+ed-content-favorites-move-to-top-level = Move to the top level
+
+# content_favorites.rs
+ed-content-favorites-new-child-collection = New child collection
+
+# content_favorites.rs
+ed-content-favorites-new-child-under = Under { $parent }
 
 # content_favorites.rs
 ed-content-favorites-new-collection = New collection
@@ -6418,10 +8368,115 @@ ed-content-one-row-per-asset = One row per asset
 ed-content-open-a-project-directory-to = Open a project directory to browse assets/
 
 # content.rs
+ed-content-open-in-external-program = Open in external program
+
+# content.rs
+ed-content-open-in-terminal = Open folder in terminal
+
+# content_place.rs
+ed-content-place-asset-not-found = The asset { $path } is unavailable.
+
+# content_place.rs
+ed-content-place-assign-failed = Could not set the material. { $detail }
+
+# content_place.rs
+ed-content-place-here = Place { $name } here
+
+# content_place.rs
+ed-content-place-here-none = Place here (select a mesh, prefab or sound)
+
+# content_place.rs
+ed-content-place-hint-level = Release to open this level
+
+# content_place.rs
+ed-content-place-hint-material-one = Set this material on this mesh · Alt: every mesh of the object
+
+# content_place.rs
+ed-content-place-hint-material-whole = Set this material on every mesh of the object
+
+# content_place.rs
+ed-content-place-hint-root = Place at the level root · Shift: under the selected entity
+
+# content_place.rs
+ed-content-place-hint-texture = Release to make a material from this texture
+
+# content_place.rs
+ed-content-place-hint-under = Place under the selected entity
+
+# content_place.rs
+ed-content-place-hint-under-none = Place at the level root: nothing is selected to parent under
+
+# content_place.rs
+ed-content-place-material-failed = Could not make the material. { $detail }
+
+# content_place.rs
+ed-content-place-material-made = Made { $path }
+
+# content_place.rs
+ed-content-place-material-set = Set { $path } on the object's meshes ({ $count })
+
+# content_place.rs
+ed-content-place-no-asset = Select one asset in the Content Browser, or pass path.
+
+# content_place.rs
+ed-content-place-no-level = Open a level to drop assets into.
+
+# content_place.rs
+ed-content-place-no-mesh = No mesh is under the cursor for { $path }.
+
+# content_place.rs
+ed-content-place-no-project = Open a project to place assets.
+
+# content_place.rs
+ed-content-place-not-placeable = { $path } is not a mesh, prefab or sound, so it cannot be placed.
+
+# content_place.rs
+ed-content-place-placed = Placed { $name }
+
+# content_place.rs
+ed-content-place-placed-under = Placed { $name } under { $parent }
+
+# content_place.rs
+ed-content-place-replace-done = Replaced { $count } entities
+
+# content_place.rs
+ed-content-place-replace-done-broken = Replaced { $count } entities; { $broken } references now name removed entities
+
+# content_place.rs
+ed-content-place-replace-group = Replace with { $name }
+
+# content_place.rs
+ed-content-place-replace-no-selection = Select the entities to replace first.
+
+# content_place.rs
+ed-content-place-replace-prefab-member = { $name } belongs to a prefab instance; replace the instance instead.
+
+# content_place.rs
+ed-content-place-replace-selected = Replace selected with { $name }
+
+# content_place.rs
+ed-content-place-replace-selected-none = Replace selected
+
+# content_place.rs
+ed-content-place-set-material-group = Set material
+
+# content_place.rs
+ed-content-place-spawn-failed = Could not create the entity. { $detail }
+
+# content_place.rs
+ed-content-place-texture-offer = Make a material from { $path }?
+
+# content.rs
 ed-content-reading-asset-details = Reading asset details…
 
 # content.rs
 ed-content-reimport-forget-cache = Reimport (forget cache)
+
+# content.rs
+ed-content-reimport-pending-hint = The Import settings panel holds edits for this source that are not applied. This re-import starts from them and writes them.
+
+# content.rs
+ed-content-reimport-pending-mark = (settings pending)
 
 # content.rs
 ed-content-remove-the-filter = Remove the filter { $text }
@@ -6619,6 +8674,9 @@ ed-conversation-panel-node-s = { $len ->
     }
 
 # conversation_panel/panel.rs
+ed-conversation-panel-nodes = Nodes
+
+# conversation_panel/panel.rs
 ed-conversation-panel-not-running-start-or-double = Not running. Start, or double-click a node.
 
 # conversation_panel/panel.rs
@@ -6713,6 +8771,51 @@ ed-crash-reports-the-editor-closed-unexpectedly = The editor closed unexpectedly
 
 # crash_reports.rs
 ed-crash-reports-view-report = View report
+
+# create_picks.rs
+ed-create-picks-add-favorite = Add favorite
+
+# create_picks.rs
+ed-create-picks-asset-description = Asset { $path }
+
+# create_picks.rs
+ed-create-picks-description-hint = Hover an entry to read what it makes.
+
+# create_picks.rs
+ed-create-picks-favorites = Favorites
+
+# create_picks.rs
+ed-create-picks-favorites-full = At most { $max } favorites
+
+# create_picks.rs
+ed-create-picks-move-down = Move { $label } down
+
+# create_picks.rs
+ed-create-picks-move-up = Move { $label } up
+
+# create_picks.rs
+ed-create-picks-no-favorites = No favorites yet
+
+# create_picks.rs
+ed-create-picks-not-favorite = That kind is not a favorite
+
+# create_picks.rs
+ed-create-picks-nothing-placed = Nothing placed yet
+
+# create_picks.rs
+ed-create-picks-place-failed = Create failed: { $error }
+
+# create_picks.rs
+ed-create-picks-placed = { $label } placed
+
+# create_picks.rs
+ed-create-picks-recently-placed = Recently placed
+
+# create_picks.rs
+ed-create-picks-remove-favorite = Remove { $label } from favorites
+
+# create_picks.rs
+ed-create-picks-unknown-kind = That kind cannot be a favorite
 
 # creators.rs
 ed-creators-abis = ABIs: { $n }
@@ -6979,6 +9082,33 @@ ed-curve-widget-delete-key = Delete key
 ed-curve-widget-ease = Ease to the next key
 
 # curve_widget.rs
+ed-curve-widget-extrap-after = After
+
+# curve_widget.rs
+ed-curve-widget-extrap-after-name = Extrapolation after the last key
+
+# curve_widget.rs
+ed-curve-widget-extrap-before = Before
+
+# curve_widget.rs
+ed-curve-widget-extrap-before-name = Extrapolation before the first key
+
+# curve_widget.rs
+ed-curve-widget-extrap-hold = Hold
+
+# curve_widget.rs
+ed-curve-widget-extrap-linear = Linear
+
+# curve_widget.rs
+ed-curve-widget-extrap-loop = Loop
+
+# curve_widget.rs
+ed-curve-widget-extrap-loop-offset = Loop with offset
+
+# curve_widget.rs
+ed-curve-widget-extrap-ping-pong = Ping-pong
+
+# curve_widget.rs
 ed-curve-widget-flat = Flat
 
 # curve_widget.rs
@@ -7077,6 +9207,9 @@ ed-data-asset-the-type-registry-is-not = The type registry is not available.
 # data_panels.rs
 ed-data-panels-agent-error-code = Agent error code: { $code }
 
+# data_panels.rs
+ed-data-panels-no-project = No project is open; open one first.
+
 # dcc_feed.rs
 ed-dcc-feed-accept = Accept
 
@@ -7156,10 +9289,28 @@ ed-dcc-feed-the-dcc-feed-is-not = The DCC feed is not in this build.
 ed-dcc-feed-wants-to-stream-into-this = { $client } ({ $dcc }) wants to stream into this scene.
 
 # debug_colors.rs
+ed-debug-colors-collider = Collider
+
+# debug_colors.rs
+ed-debug-colors-contact = Contact
+
+# debug_colors.rs
 ed-debug-colors-debug-colors = Debug colors
 
 # debug_colors.rs
 ed-debug-colors-linear-rgb-saved-per-project = Linear RGB · saved per project · Ctrl+Z undoes
+
+# debug_colors.rs
+ed-debug-colors-navigation = Navigation
+
+# debug_colors.rs
+ed-debug-colors-path = Path
+
+# debug_colors.rs
+ed-debug-colors-sleeping-body = Sleeping body
+
+# debug_colors.rs
+ed-debug-colors-trigger = Trigger
 
 # debug_overlay_selected.rs
 ed-debug-overlay-selected-agent-reason = Agent reason: { $reason }
@@ -7314,6 +9465,36 @@ ed-doc-autosave-restore = Restore
 # doc_autosave.rs
 ed-doc-autosave-restore-all = Restore all
 
+# dock_targets.rs
+ed-dock-targets-dimmed-areas-refuse = Dimmed areas do not take this panel
+
+# dock_targets.rs
+ed-dock-targets-move-to-area = Move to the { $zone } area of { $panel }
+
+# dock_targets.rs
+ed-dock-targets-new-window = New window
+
+# dock_targets.rs
+ed-dock-targets-no-layout = The layout has not been drawn yet
+
+# dock_targets.rs
+ed-dock-targets-this-panel-is-here = This panel is here
+
+# dock_targets.rs
+ed-dock-targets-zone-center = Center
+
+# dock_targets.rs
+ed-dock-targets-zone-column = Column
+
+# dock_targets.rs
+ed-dock-targets-zone-refused = This panel does not dock in a { $zone } area
+
+# dock_targets.rs
+ed-dock-targets-zone-row = Row
+
+# dock_targets.rs
+ed-dock-targets-zone-window = Window
+
 # drawers.rs
 ed-drawers-close-the-drawer-esc = Close the drawer (Esc)
 
@@ -7401,8 +9582,68 @@ ed-dsp-panel-view = View
 # dsp/panel.rs
 ed-dsp-panel-write-targets = Write targets
 
+# dsp/view.rs
+ed-dsp-view-audio-patch-canvas = Audio patch canvas, { $count } nodes
+
+# dsp/view.rs
+ed-dsp-view-check-graph = Check graph file
+
+# dsp/view.rs
+ed-dsp-view-check-patch = Check patch file
+
+# dsp/view.rs
+ed-dsp-view-dsp-mixer-canvas = DSP mixer canvas, { $count } nodes
+
+# dsp/view.rs
+ed-dsp-view-keep-mine = Keep mine
+
+# dsp/view.rs
+ed-dsp-view-mix-output = Mix output
+
+# dsp/view.rs
+ed-dsp-view-next-nodes = Next nodes
+
+# dsp/view.rs
+ed-dsp-view-notes = Notes ({ $count })
+
+# dsp/view.rs
+ed-dsp-view-parameter-max = max
+
+# dsp/view.rs
+ed-dsp-view-position-x = x
+
+# dsp/view.rs
+ed-dsp-view-position-y = y
+
+# dsp/view.rs
+ed-dsp-view-previous-nodes = Previous nodes
+
+# dsp/view.rs
+ed-dsp-view-problem = Problem
+
+# dsp/view.rs
+ed-dsp-view-reroute = Reroute { $from } to { $to }
+
+# dsp/view.rs
+ed-dsp-view-take-theirs = Take theirs
+
+# dsp/view.rs
+ed-dsp-view-upgrade-patch = Upgrade patch
+
+# dsp/view.rs
+ed-dsp-view-zoom-in = Zoom in
+
+# dsp/view.rs
+ed-dsp-view-zoom-out = Zoom out
+
 # extension/actions.rs
 ed-extension-bind-the-typed-chord = Bind the typed chord
+
+# extension/browser.rs
+ed-extension-browser-cell-disabled = This column failed { $n } times and is off for this session: { $error }
+
+# extension/browser.rs
+ed-extension-browser-column-header-a11y = { $col } (from { $ext })
 
 # extension/panel.rs
 ed-extension-capabilities = Capabilities
@@ -7601,6 +9842,9 @@ ed-extension-the-extension-s-own-shortcut = The extension's own shortcut
 
 # extension/panel.rs
 ed-extension-this-extension-is-not-loaded = (this extension is not loaded)
+
+# extension/panel.rs
+ed-extension-trust-banner = In-process extensions are trusted native code with the editor's full privileges. Capabilities are a review aid, not a sandbox. Install extensions only from a source you trust.
 
 # extension/ui_kit.rs
 ed-extension-ui-kit-cancel = Cancel
@@ -7987,10 +10231,22 @@ ed-frame-debugger-not-copied = { $resource }: not copied
 ed-frame-debugger-outputs = Outputs: { $n }
 
 # frame_debugger.rs
+ed-frame-debugger-partial-image = Partial image ({ $resource }, { $encoding })
+
+# frame_debugger.rs
+ed-frame-debugger-partial-image-preview = Partial image of this draw
+
+# frame_debugger.rs
+ed-frame-debugger-partial-image-unavailable = Partial image unavailable: { $reason }
+
+# frame_debugger.rs
 ed-frame-debugger-pass = Pass: { $n } ({ $n2 })
 
 # frame_debugger.rs
 ed-frame-debugger-pipeline = Pipeline: { $n }
+
+# frame_debugger.rs
+ed-frame-debugger-replay-this-draw-explains = Replay this draw alone. The next capture shows the pass up to and including it.
 
 # frame_debugger.rs
 ed-frame-debugger-select-a-draw-to-see = Select a draw to see its record and its entity.
@@ -8014,23 +10270,38 @@ ed-frame-debugger-waiting-for-the-next-viewport = Waiting for the next viewport 
 ed-gameplay-panel-agent-agent-error-code = Agent: { $method }
     Agent error code: { $reason }
 
-# generative_asset.rs
-ed-generative-asset-accept = Accept as new asset
+# gameplay_panel.rs
+ed-gameplay-panel-edit-world = Edit world
+
+# gameplay_panel.rs
+ed-gameplay-panel-play-world-live = Play world (live)
 
 # generative_asset.rs
-ed-generative-asset-clear-provider = Clear provider
+ed-generative-asset-actual-pixels = 1:1 pixels
 
 # generative_asset.rs
-ed-generative-asset-configure = Configure
+ed-generative-asset-digest = Digest { $digest }…
 
 # generative_asset.rs
 ed-generative-asset-dimensions = { $width } × { $height } pixels; { $bytes } bytes
 
 # generative_asset.rs
-ed-generative-asset-discard = Discard request/result
+ed-generative-asset-error-code = Error: { $code }
 
 # generative_asset.rs
-ed-generative-asset-generate = Generate texture
+ed-generative-asset-history = History (newest first)
+
+# generative_asset.rs
+ed-generative-asset-history-failed = seed { $seed }; { $code }
+
+# generative_asset.rs
+ed-generative-asset-history-image = seed { $seed }; { $width } × { $height }
+
+# generative_asset.rs
+ed-generative-asset-history-row = #{ $seq } · { $model }
+
+# generative_asset.rs
+ed-generative-asset-history-seed = seed { $seed }
 
 # generative_asset.rs
 ed-generative-asset-license = Provider license: { $license }
@@ -8045,16 +10316,112 @@ ed-generative-asset-model = Model
 ed-generative-asset-new-name = New asset name
 
 # generative_asset.rs
-ed-generative-asset-open = Generative assets…
+ed-generative-asset-notice-accepted = Published generated texture { $path }.
+
+# generative_asset.rs
+ed-generative-asset-notice-failed = Generative asset request failed ({ $code }).
+
+# generative_asset.rs
+ed-generative-asset-notice-redo-blocked = Could not restore generated texture { $path }: destination already exists.
+
+# generative_asset.rs
+ed-generative-asset-notice-redone = Restored generated texture { $path } (redo).
+
+# generative_asset.rs
+ed-generative-asset-notice-staged = Generated texture ready for review ({ $width } × { $height }).
+
+# generative_asset.rs
+ed-generative-asset-notice-undone = Removed generated texture { $path } (undo).
+
+# generative_asset.rs
+ed-generative-asset-outcome-accepted = Accepted
+
+# generative_asset.rs
+ed-generative-asset-outcome-discarded = Discarded
+
+# generative_asset.rs
+ed-generative-asset-outcome-failed = Failed
+
+# generative_asset.rs
+ed-generative-asset-phase-failed = Failed
+
+# generative_asset.rs
+ed-generative-asset-phase-idle = Idle
+
+# generative_asset.rs
+ed-generative-asset-phase-provider = Waiting for provider
+
+# generative_asset.rs
+ed-generative-asset-phase-staged = Staged for review
+
+# generative_asset.rs
+ed-generative-asset-phase-validating = Validating PNG
+
+# generative_asset.rs
+ed-generative-asset-picker = Discovered provider
+
+# generative_asset.rs
+ed-generative-asset-picker-empty = No tool in .regia/tools/ declares a provider method.
+
+# generative_asset.rs
+ed-generative-asset-picker-none = Choose a provider tool…
 
 # generative_asset.rs
 ed-generative-asset-prompt = Prompt (sent to the configured provider)
 
 # generative_asset.rs
+ed-generative-asset-provider-item = { $title } — { $method } ({ $state })
+
+# generative_asset.rs
 ed-generative-asset-provider-trust = Use a trusted model-provider tool. Credentials stay with that tool.
 
 # generative_asset.rs
+ed-generative-asset-recover-bad-output = The provider output is not a static PNG within the size limits. Try again, or check the provider tool.
+
+# generative_asset.rs
+ed-generative-asset-recover-bad-params = Check the fields: tool, method and model need 1–128 printable bytes, the prompt 1–4096 bytes, and the name a portable folder name.
+
+# generative_asset.rs
+ed-generative-asset-recover-bad-path = The provider wrote outside .regia/generative/ or used a link. Fix the provider tool, then try again.
+
+# generative_asset.rs
+ed-generative-asset-recover-busy = A request or staged result is still active. Accept or discard it first.
+
+# generative_asset.rs
+ed-generative-asset-recover-confirm = Review the image and its rights, then accept it.
+
+# generative_asset.rs
+ed-generative-asset-recover-exists = An asset folder with that name already exists. Choose another name.
+
+# generative_asset.rs
+ed-generative-asset-recover-io = The project files could not be read or written. Check free space and permissions, then try again.
+
+# generative_asset.rs
+ed-generative-asset-recover-no-project = Open a project first; generated assets are written into it.
+
+# generative_asset.rs
+ed-generative-asset-recover-no-provider = Choose a provider tool and method, then press Configure.
+
+# generative_asset.rs
+ed-generative-asset-recover-not-found = That history entry is gone or was not accepted.
+
+# generative_asset.rs
+ed-generative-asset-recover-not-staged = There is no staged result. Generate a texture first.
+
+# generative_asset.rs
+ed-generative-asset-recover-provider = The provider tool reported an error or did not answer in time. Check the tool in the Tools panel, then try again.
+
+# generative_asset.rs
 ed-generative-asset-review = Review the image and its rights before accepting. Provenance stays pending.
+
+# generative_asset.rs
+ed-generative-asset-review-heading = Review
+
+# generative_asset.rs
+ed-generative-asset-review-source = { $tool } — { $method }; model { $model }; seed { $seed }
+
+# generative_asset.rs
+ed-generative-asset-reviewed = I reviewed this image and its rights
 
 # generative_asset.rs
 ed-generative-asset-seed = Seed
@@ -8067,6 +10434,21 @@ ed-generative-asset-title = Generative assets
 
 # generative_asset.rs
 ed-generative-asset-tool = Provider tool
+
+# generative_asset.rs
+ed-generative-asset-tool-badge-running = Tool running
+
+# generative_asset.rs
+ed-generative-asset-tool-badge-stopped = Tool stopped
+
+# generative_asset.rs
+ed-generative-asset-tool-running = running
+
+# generative_asset.rs
+ed-generative-asset-tool-stopped = stopped
+
+# generative_asset.rs
+ed-generative-asset-validating = Validating PNG ({ $percent }%)…
 
 # go_to_position.rs
 ed-go-to-position-distance = Distance (optional)
@@ -8207,6 +10589,51 @@ ed-gpu-browser-usage-owner = { $label } · { $n } · usage { $n2 } · owner { $o
 ed-gpu-browser-x-shown-of-x-mip = { $width }x{ $height } shown of { $source_width }x{ $source_height } (mip { $n }, { $label })
 
 # graph_kit/clipboard.rs
+ed-graph-kit-arrange-refused = The graph cannot be arranged: check its size, selection and node bounds.
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-board = Choose a variable within a world board
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-data-only = Only action data inputs can become variables
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-duplicate-local = A local named { $name } exists
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-local-limit = The graph has reached its local variable limit
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-no-default = The referenced variable has no declared default
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-no-logic = No logic graph is open
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-no-name = Cannot choose a fresh variable name
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-not-created = The variable node was not created
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-place-variable = Place variable node
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-promote-input = Promote input to variable
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-unknown-input = No data input { $input }
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-unknown-node = No node { $node }
+
+# graph_kit/authoring.rs
+ed-graph-kit-authoring-unknown-variable = No { $scope } variable { $name }
+
+# graph_kit/clipboard.rs
+ed-graph-kit-auto-arrange = Auto-arrange nodes
+
+# graph_kit/clipboard.rs
 ed-graph-kit-clipboard-bad-selection = The node IDs do not match the graph kind.
 
 # graph_kit/clipboard.rs
@@ -8248,6 +10675,57 @@ ed-graph-kit-clipboard-too-large = The graph clipboard exceeds 4 MiB.
 # graph_kit/clipboard.rs
 ed-graph-kit-clipboard-wrong-kind = The clipboard holds an incompatible graph fragment.
 
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-cycle = This wire would make a cycle
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-pin-busy = This pin already has a wire
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-read-only = This graph is read-only
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-refused = This wire cannot connect here
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-same-node = A node cannot connect to itself
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-same-node-detail = Wire an output to an input of another node.
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-type-mismatch = Type mismatch
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-wrong-direction = Wrong direction: connect an output to an input
+
+# graph_kit/connect_feedback.rs
+ed-graph-kit-connect-wrong-direction-detail = Both ends are the same kind of pin.
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-blue = Blue
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-error = Error
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-green = Green
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-neutral = Neutral
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-ok = Success
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-red = Red
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-signal = Accent
+
+# graph_kit/frames.rs
+ed-graph-kit-frame-tint-warn = Warning
+
 # graph_kit/preview.rs
 ed-graph-kit-no-preview = no preview
 
@@ -8287,6 +10765,21 @@ ed-graph-usages-none = No file of this kind uses it.
 # graph_usages.rs
 ed-graph-usages-open-hint = Open it at the node
 
+# grid_block.rs
+ed-grid-block-cursor = Cell { $i }, { $j }, { $k } · { $count } · { $step } m
+
+# grid_block.rs
+ed-grid-block-group = Group { $group }
+
+# grid_block.rs
+ed-grid-block-heading = Grid blocks
+
+# grid_block.rs
+ed-grid-block-pulled = Pulled grid blocks
+
+# grid_block.rs
+ed-grid-block-pushed = Pushed grid blocks
+
 # grid_display.rs
 ed-grid-display-cells-suffix = {" "}cells
 
@@ -8316,6 +10809,9 @@ ed-history-panel-applied-available-to-redo = { $current } applied · { $n } avai
 
 # history_panel.rs
 ed-history-panel-asset = Asset: { $asset }
+
+# history_panel.rs
+ed-history-panel-before-retained-history = 0 · Before retained history
 
 # history_panel.rs
 ed-history-panel-change-details = Change details
@@ -8447,6 +10943,48 @@ ed-import-dialog-preset = Preset
 ed-import-dialog-skipped = { $text } (skipped)
 
 # import_dialog.rs
+ed-import-dialog-structure-added = new
+
+# import_dialog.rs
+ed-import-dialog-structure-after = After
+
+# import_dialog.rs
+ed-import-dialog-structure-apply = Apply changes
+
+# import_dialog.rs
+ed-import-dialog-structure-apply-hint = Re-import with the parts listed above
+
+# import_dialog.rs
+ed-import-dialog-structure-before = Before
+
+# import_dialog.rs
+ed-import-dialog-structure-cancel = Cancel re-import
+
+# import_dialog.rs
+ed-import-dialog-structure-cancel-hint = Write nothing: the model and its settings stay as they are
+
+# import_dialog.rs
+ed-import-dialog-structure-clip = Clip
+
+# import_dialog.rs
+ed-import-dialog-structure-heading = This re-import changes the model's parts
+
+# import_dialog.rs
+ed-import-dialog-structure-hint = Compared with the last import. Apply re-imports with these changes; Cancel keeps the model as it is.
+
+# import_dialog.rs
+ed-import-dialog-structure-material = Material
+
+# import_dialog.rs
+ed-import-dialog-structure-mesh = Mesh
+
+# import_dialog.rs
+ed-import-dialog-structure-part = Part
+
+# import_dialog.rs
+ed-import-dialog-structure-removed = removed
+
+# import_dialog.rs
 ed-import-dialog-to = to
 
 # import_dialog.rs
@@ -8545,6 +11083,15 @@ ed-inspector-apply-to-the-prefab-writes = Apply to the prefab: writes its .prefa
 # inspector/impls.rs
 ed-inspector-asset-drop-one-from-the = Asset ({ $filter }); drop one from the Content Browser
 
+# inspector/mod.rs
+ed-inspector-asset-missing = The file is not on disk
+
+# inspector/mod.rs
+ed-inspector-asset-size = Size
+
+# inspector/mod.rs
+ed-inspector-asset-type = Type
+
 # inspector/impls.rs
 ed-inspector-axis = Axis
 
@@ -8574,6 +11121,9 @@ ed-inspector-clear-all = Clear all
 
 # inspector/impls.rs
 ed-inspector-click-an-entity-in-the = Click an entity in the viewport or Outliner (Esc cancels)
+
+# inspector/mod.rs
+ed-inspector-collapse-all = Collapse all sections
 
 # inspector/compare.rs
 ed-inspector-compare-all-equal = All compared properties match.
@@ -8707,8 +11257,14 @@ ed-inspector-entity = Entity: { $name }
 # inspector/mod.rs
 ed-inspector-entity-gone = (entity gone)
 
+# inspector/rename.rs
+ed-inspector-entity-name = Entity name
+
 # inspector/multi.rs
 ed-inspector-every-override-of-this-instance = Every override of this instance, prefab and instance values side by side, and where Apply writes
+
+# inspector/mod.rs
+ed-inspector-expand-all = Expand all sections
 
 # inspector/color_eyedropper.rs
 ed-inspector-eyedropper-click-a-pixel-or = Eyedropper: click a pixel, or move with the arrow keys and press Enter. Esc cancels.
@@ -8732,10 +11288,13 @@ ed-inspector-fill-down-done = Fields filled
 ed-inspector-fill-down-from = From: { $field }
 
 # inspector/fill_down.rs
+ed-inspector-fill-down-from-spoken = Fill source field: { $field }
+
+# inspector/fill_down.rs
 ed-inspector-fill-down-handle = Fill handle: { $field }
 
 # inspector/fill_down.rs
-ed-inspector-fill-down-help = Shift-drag a numeric label down, drag a handle, or choose a range and Apply.
+ed-inspector-fill-down-help = Shift-drag a numeric label across stacked fields, drag a handle, or choose a range and Apply.
 
 # inspector/fill_down.rs
 ed-inspector-fill-down-needs-fields = This component needs at least two numeric fields.
@@ -8744,10 +11303,13 @@ ed-inspector-fill-down-needs-fields = This component needs at least two numeric 
 ed-inspector-fill-down-through = Through: { $field }
 
 # inspector/fill_down.rs
+ed-inspector-fill-down-through-spoken = Fill end field: { $field }
+
+# inspector/fill_down.rs
 ed-inspector-fill-down-title = Fill down numeric fields
 
 # inspector/fill_down.rs
-ed-inspector-fill-down-unavailable = Choose a visible source and a later visible target.
+ed-inspector-fill-down-unavailable = Choose a visible source and a different visible target.
 
 # inspector/mod.rs
 ed-inspector-filter-components = Filter components
@@ -8869,6 +11431,9 @@ ed-inspector-move-into-the-editor-window = Move into the editor window
 # inspector/compare.rs
 ed-inspector-move-to-own-window = Move to own window
 
+# inspector/rename.rs
+ed-inspector-name = Name
+
 # inspector/reflect_ui.rs
 ed-inspector-new-element = New element
 
@@ -8880,6 +11445,15 @@ ed-inspector-no-assets = no { $filter } assets
 
 # inspector/categories.rs
 ed-inspector-no-component-matches = No component matches
+
+# inspector/search.rs
+ed-inspector-no-field-differs-across-the-selection = No field differs across the selection
+
+# inspector/search.rs
+ed-inspector-no-field-differs-from-its-default = No field differs from its default
+
+# inspector/search.rs
+ed-inspector-no-field-matches = No field matches
 
 # inspector/dropdown.rs
 ed-inspector-no-items-found = No items found
@@ -8915,7 +11489,13 @@ ed-inspector-open-manual-menu = Open the manual for { $short }
 ed-inspector-open-manual-spoken = Open the manual for { $short }
 
 # inspector/mod.rs
+ed-inspector-open-modified = Open only the sections holding changed values
+
+# inspector/mod.rs
 ed-inspector-open-pinned-inspector = Open pinned inspector
+
+# inspector/mod.rs
+ed-inspector-open-the-asset-in-its-editor = Open the asset in its editor
 
 # inspector/inline_asset.rs
 ed-inspector-opening = Opening { $rel }...
@@ -8933,12 +11513,21 @@ ed-inspector-parent-0-root = Parent 0 = root
 ed-inspector-paste-as-new-component = Paste { $short } as new component
 
 # inspector/impls.rs
+ed-inspector-paste-reference = Paste reference
+
+# inspector/impls.rs
+ed-inspector-paste-reference-for = Paste the copied entity reference into { $name }
+
+# inspector/impls.rs
+ed-inspector-paste-reference-hint = Sets this field to the entity of the last Outliner Copy reference
+
+# inspector/impls.rs
 ed-inspector-pick = 💧 Pick
 
 # inspector/impls.rs
 ed-inspector-pick-a-asset = Pick a { $filter } asset
 
-# inspector/reflect_ui.rs
+# inspector/pinned.rs
 ed-inspector-pin-to-top = Pin to top
 
 # inspector/pinned.rs
@@ -8983,6 +11572,12 @@ ed-inspector-remove-component = Remove component
 # inspector/color.rs
 ed-inspector-remove-swatch = Remove swatch
 
+# inspector/rename.rs
+ed-inspector-rename-agent-error-code = Agent: error code { $code }
+
+# inspector/rename.rs
+ed-inspector-rename-refused = Not renamed: { $message }
+
 # inspector/clipboard.rs
 ed-inspector-reset-to-default = Reset { $short } to default
 
@@ -9019,6 +11614,12 @@ ed-inspector-search-properties = Search properties
 # inspector/mod.rs
 ed-inspector-search-properties-ctrl-f = Search properties (Ctrl+F)
 
+# inspector/search.rs
+ed-inspector-select-several-entities-to-compare = Select several entities to compare their fields
+
+# inspector/mod.rs
+ed-inspector-select-the-asset-in-the-content = Select the asset in the Content Browser
+
 # inspector/mod.rs
 ed-inspector-selected = { $selected } selected
 
@@ -9031,6 +11632,9 @@ ed-inspector-show-hidden-fields-and-structural = Show hidden fields and structur
 
 # inspector/mod.rs
 ed-inspector-show-only-fields-that-differ = Show only fields that differ from their default (or the prefab's value)
+
+# inspector/mod.rs
+ed-inspector-show-only-fields-whose-values-differ = With several entities selected, show only fields whose values differ across the selection
 
 # inspector/reflect_ui.rs
 ed-inspector-show-the-page-holding-this = Show the page holding this index
@@ -9171,7 +11775,29 @@ ed-kit-view-warnings = Warnings ({ $len })
 ed-launch-android-device = Android device
 
 # launch.rs
+ed-launch-auto-reload-code-hint = Automatically rebuild and reload code into the running launched game when Rust sources or the IDE reload trigger change
+
+# launch.rs
 ed-launch-code-reload = code reload: { $phase }
+
+# launch.rs
+ed-launch-code-reload-failed = Code reload failed
+
+# launch.rs
+ed-launch-code-reload-failed-count = Code reload failed ({ $count })
+
+# launch.rs
+ed-launch-code-reload-open-error-tip = { $detail }
+    Click to open in code editor
+
+# launch.rs
+ed-launch-code-reload-queued = Code reload queued
+
+# launch_code_watch.rs
+ed-launch-code-watch-auto-reload-off = Auto-reload launched game code: off
+
+# launch_code_watch.rs
+ed-launch-code-watch-auto-reload-on = Auto-reload launched game code: on
 
 # launch.rs
 ed-launch-ios-auto-device = (auto)
@@ -9234,6 +11860,9 @@ ed-launch-profiles-packaging-may-cook-content-required = Packaging may cook cont
 ed-launch-profiles-profile = Profile
 
 # launch_profiles.rs
+ed-launch-profiles-profiling = Profiling
+
+# launch_profiles.rs
 ed-launch-profiles-quick-launch = Quick launch
 
 # launch_profiles.rs
@@ -9288,6 +11917,9 @@ ed-layers-panel-discard = Discard
 ed-layers-panel-editing-placed-level = Editing placed level { $display }
 
 # layers_panel.rs
+ed-layers-panel-empty = This level binds no layers yet. Bind a layer file under Layer definitions to add some.
+
+# layers_panel.rs
 ed-layers-panel-file-assets = file assets/
 
 # layers_panel.rs
@@ -9316,6 +11948,34 @@ ed-layers-panel-placed-level = Placed level { $level }
 
 # layers_panel.rs
 ed-layers-panel-remove-selection = remove selection
+
+# level_storage.rs
+ed-level-storage-converted = Level storage set to { $mode }
+
+# level_storage.rs
+ed-level-storage-dirty-prompt = This level has unsaved changes. Save before converting to { $mode }?
+
+# level_storage.rs
+ed-level-storage-label = Level storage
+
+# level_storage.rs
+ed-level-storage-mode-dir-guid = One file per entity (GUID names)
+
+# level_storage.rs
+ed-level-storage-mode-dir-readable = One file per entity (readable names)
+
+# level_storage.rs
+ed-level-storage-mode-file = Single file (.level.ron)
+
+# level_storage.rs
+ed-level-storage-save-first = Save the level first to change its storage layout (new levels default to { $mode }).
+
+# level_storage.rs
+ed-level-storage-vcs-entity-tooltip = { $name } [{ $guid }]
+    { $path }
+
+# level_storage.rs
+ed-level-storage-vcs-header-row = Level header ({ $level })
 
 # level_templates.rs
 ed-level-templates-cancel = Cancel
@@ -9581,6 +12241,21 @@ ed-loc-panel-exported-entr-ies-of-to = exported { $entries ->
 # loc_panel/mod.rs
 ed-loc-panel-filter = Filter
 
+# loc_panel/exchange.rs
+ed-loc-panel-filter-all = all
+
+# loc_panel/mod.rs
+ed-loc-panel-filter-long = long
+
+# loc_panel/mod.rs
+ed-loc-panel-filter-missing = missing
+
+# loc_panel/exchange.rs
+ed-loc-panel-filter-stale = stale
+
+# loc_panel/exchange.rs
+ed-loc-panel-filter-untranslated = untranslated
+
 # loc_panel/mod.rs
 ed-loc-panel-find-the-keys-content-and = Find the keys content and code use and add the missing ones to each locale's gathered.ftl (regia loc gather)
 
@@ -9606,6 +12281,15 @@ ed-loc-panel-gather-key-s-in-file = gather: { $keys ->
     }; { $len2 ->
         [one] { $len2 } bad key
        *[other] { $len2 } bad keys
+    }
+
+# loc_panel/mod.rs
+ed-loc-panel-header-detail = source { $source } · { $locales ->
+        [one] { $locales } locale
+       *[other] { $locales } locales
+    } · { $keys ->
+        [one] { $keys } key
+       *[other] { $keys } keys
     }
 
 # loc_panel/mod.rs
@@ -9654,6 +12338,9 @@ ed-loc-panel-key-search = Search keys
 ed-loc-panel-key-unknown = No key { $key } in the project
 
 # loc_panel/mod.rs
+ed-loc-panel-localization = Localization
+
+# loc_panel/mod.rs
 ed-loc-panel-localized-asset-variants = Localized asset variants
 
 # loc_panel/mod.rs
@@ -9664,6 +12351,15 @@ ed-loc-panel-make-variant-hint = Copy the asset to assets/localized/{ $locale }/
 
 # loc_panel/mod.rs
 ed-loc-panel-missing = missing ({ $len }): { $n }
+
+# loc_panel/mod.rs
+ed-loc-panel-no-localization-read = no localization read
+
+# loc_panel/mod.rs
+ed-loc-panel-no-project = No project is open; open one first.
+
+# loc_panel/mod.rs
+ed-loc-panel-no-target-locale = no target locale
 
 # loc_panel/mod.rs
 ed-loc-panel-no-variants = No asset has a localized variant. Make one from an asset's menu in the Content Browser.
@@ -9685,6 +12381,12 @@ ed-loc-panel-pick-where-export-writes-the = Pick where Export writes the PO or X
 
 # loc_panel/preview.rs
 ed-loc-panel-preview-language = Preview language
+
+# loc_panel/mod.rs
+ed-loc-panel-pseudo-viewport = Pseudo (viewport)
+
+# loc_panel/mod.rs
+ed-loc-panel-pseudo-viewport-no-runtime = Pseudo (viewport: no runtime localization)
 
 # loc_panel/mod.rs
 ed-loc-panel-read-a-returned-po-or = Read a returned PO or XLIFF file: shows what changes, then Apply writes it (regia loc import)
@@ -9829,6 +12531,21 @@ ed-log-panel-copy-all = Copy all
 
 # log_panel.rs
 ed-log-panel-copy-selected = Copy selected
+
+# log_panel.rs
+ed-log-panel-count-errors = { $n } errors
+
+# log_panel.rs
+ed-log-panel-count-none = 0 warnings, 0 errors
+
+# log_panel.rs
+ed-log-panel-count-one-error = 1 error
+
+# log_panel.rs
+ed-log-panel-count-one-warning = 1 warning
+
+# log_panel.rs
+ed-log-panel-count-warnings = { $n } warnings
 
 # log_panel.rs
 ed-log-panel-group-by-source = Group by source
@@ -10032,6 +12749,9 @@ ed-logic-graph-editor-cooldown-ticks = Cooldown ticks
 ed-logic-graph-editor-create = Create
 
 # logic_graph_editor/panel.rs
+ed-logic-graph-editor-data-input = Input: { $name }
+
+# logic_graph_editor/panel.rs
 ed-logic-graph-editor-debug-attached = Attached to the launched game ({ $graphs } graphs)
 
 # logic_graph_editor/panel.rs
@@ -10056,7 +12776,13 @@ ed-logic-graph-editor-delete = Delete
 ed-logic-graph-editor-delete-node = Delete node
 
 # logic_graph_editor/panel.rs
+ed-logic-graph-editor-drop-refused = Drop refused: { $message } ({ $code })
+
+# logic_graph_editor/panel.rs
 ed-logic-graph-editor-entity = entity { $bits }
+
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-entity-unresolved = No entity with GUID { $guid } in the open scene; the action fails until one exists.
 
 # logic_graph_editor/panel.rs
 ed-logic-graph-editor-entity-variable = entity variable ({ $name })
@@ -10143,6 +12869,9 @@ ed-logic-graph-editor-play-the-game-to-see = Play the game to see running graphs
 ed-logic-graph-editor-priority = Priority
 
 # logic_graph_editor/panel.rs
+ed-logic-graph-editor-promote-input = Promote input { $name }
+
+# logic_graph_editor/panel.rs
 ed-logic-graph-editor-refresh-every-frame-while-playing = Refresh every frame while playing (off: only when the graph pauses)
 
 # logic_graph_editor/panel/condition_ui.rs
@@ -10190,6 +12919,33 @@ ed-logic-graph-editor-select-a-node = Select a node.
 # logic_graph_editor/panel.rs
 ed-logic-graph-editor-select-and-frame-node = Select and frame node #{ $node }
 
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-id-limit = Node identifiers are exhausted
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-no-graph = No logic graph is open
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-no-name = Cannot choose a fresh rule name
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-start = On start
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-target = A starter output connects to a condition or action
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-tick = Each tick
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-unavailable = This graph has no unused hint for that event
+
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-starter-use = Use event
+
+# logic_graph_editor/starters.rs
+ed-logic-graph-editor-starter-use-label = Use starter event
+
 # logic_graph_editor/panel.rs
 ed-logic-graph-editor-step = Step
 
@@ -10220,6 +12976,9 @@ ed-logic-graph-editor-type-of = Type of { $name }
 # logic_graph_editor/panel.rs
 ed-logic-graph-editor-unsaved = ● unsaved
 
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-unsaved-graph = (unsaved graph)
+
 # logic_graph_editor/usages.rs
 ed-logic-graph-editor-use-s-of = { $len ->
         [one] { $len } use
@@ -10228,6 +12987,18 @@ ed-logic-graph-editor-use-s-of = { $len ->
 
 # logic_graph_editor/panel.rs
 ed-logic-graph-editor-uses = { $uses } uses
+
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-variable-next = Next variable
+
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-variable-previous = Previous variable
+
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-variable-read = Read { $name }
+
+# logic_graph_editor/panel.rs
+ed-logic-graph-editor-variable-write = Write { $name }
 
 # logic_graph_editor/panel.rs
 ed-logic-graph-editor-watch = Watch
@@ -10314,7 +13085,16 @@ ed-lua-inspector-entity = entity { $bits }
 ed-lua-inspector-none = none
 
 # lua_inspector.rs
+ed-lua-inspector-pin-to-top = Pin to top
+
+# lua_inspector.rs
+ed-lua-inspector-pinned = Pinned
+
+# lua_inspector.rs
 ed-lua-inspector-script-component-its-mod-is = script component `{ $decl }` — its mod is not loaded; values cannot be edited
+
+# lua_inspector.rs
+ed-lua-inspector-unpin-from-top = Unpin from top
 
 # match_rules_panel.rs
 ed-match-rules-panel-add-row = Add row
@@ -10445,6 +13225,54 @@ ed-match-rules-play-step = Step
 # match_rules_play.rs
 ed-match-rules-play-tick-scores = tick { $tick } · { $mode } · { $phase }{ $n } · scores { $n2 }
 
+# material_analyzer.rs
+ed-material-analyzer-differs = Instance parameters: { $fields }
+
+# material_analyzer.rs
+ed-material-analyzer-duplicate = exact duplicate
+
+# material_analyzer.rs
+ed-material-analyzer-finding = Finding materials ({ $n })
+
+# material_analyzer.rs
+ed-material-analyzer-group = { $n } materials · { $base } · { $set }
+
+# material_analyzer.rs
+ed-material-analyzer-identical = Every member draws the same: keep one and point the rest at it
+
+# material_analyzer.rs
+ed-material-analyzer-no-groups = No two materials share a base and parameter set.
+
+# material_analyzer.rs
+ed-material-analyzer-reading = Reading materials ({ $i }/{ $n })
+
+# material_analyzer.rs
+ed-material-analyzer-run-to-see = Analyze to group the project's materials.
+
+# material_analyzer.rs
+ed-material-analyzer-summary = { $scanned } materials read; { $grouped } in { $groups } groups that could share one material
+
+# material_analyzer.rs
+ed-material-analyzer-title = Material analyzer
+
+# material_analyzer.rs
+ed-material-analyzer-truncated = Stopped at { $max } materials.
+
+# material_analyzer.rs
+ed-material-analyzer-unreadable = { $path }: { $error }
+
+# material_analyzer.rs
+ed-material-analyzer-working = Analyzing materials
+
+# material_convert.rs
+ed-material-convert-converted = Converted to { $path }
+
+# material_convert.rs
+ed-material-convert-converted-lossy = Converted to { $path }; { $n } unsupported parts were omitted
+
+# material_convert.rs
+ed-material-convert-failed = Convert to graph failed: { $message }
+
 # material_editor.rs
 ed-material-editor-base = Base
 
@@ -10539,6 +13367,18 @@ ed-matgraph-editor-category = Category
 # matgraph_editor/params_panel.rs
 ed-matgraph-editor-category-of = Category of { $name }
 
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-chain = Chain:
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-chain-arrow = <
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-chain-error = Parent chain: { $error }
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-chain-unsaved = (unsaved)
+
 # matgraph_editor/panel.rs
 ed-matgraph-editor-checked-against = Checked against { $n }
 
@@ -10602,6 +13442,12 @@ ed-matgraph-editor-compiled-wgsl = Compiled WGSL
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-compiles = compiles
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-connect-cycle = This wire would close a cycle.
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-connect-read-only = An instance cannot rewire its parent's graph.
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-copy = Copy
@@ -10670,6 +13516,24 @@ ed-matgraph-editor-find-usages = Find usages
 # matgraph_editor/panel.rs
 ed-matgraph-editor-fix-signature = Fix signature
 
+# matgraph_editor/model.rs
+ed-matgraph-editor-frame-missing = No comment frame { $index }.
+
+# matgraph_editor/model.rs
+ed-matgraph-editor-frame-move-nonfinite = Frame movement must remain finite.
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-frame-pin = Pin frame
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-frame-properties = Frame properties
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-frame-set-tint = Change frame tint
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-frame-tint = Frame tint: { $title }
+
 # matgraph_editor/panel.rs
 ed-matgraph-editor-function = Function
 
@@ -10729,6 +13593,231 @@ ed-matgraph-editor-is-not-declared-textures-below = `{ $texture }` is not declar
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-its-only-output = (its only output)
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-add = Add layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-add-full = A stack holds at most { $max } layers.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-add-hint = assets/…/name.matlayer.ron
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-add-needs-path = Type the path of a layer asset first.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-add-path = New layer asset path
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-base-name = { $name } (base)
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-bindings = Texture bindings: { $used } of { $limit }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-down = Down
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-drag-hint = Drag onto another layer to reorder; the base layer stays at the bottom.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-empty = No layers. Add a base layer to build this material from layer assets.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-asset = Layer asset
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-asset-named = Layer asset path
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-blend = Blend
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-blend-named = Blend function or asset path (empty: replace below)
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-mask = Mask node
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-mask-named = Mask node of this material (empty: none)
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-name = Name
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-name-named = Layer entry name
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-weight = Weight
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-field-weight-named = Weight of layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-hidden = hidden
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-inherited = inherited
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-instance-note = Entries come from the parent; open it to add, remove or reorder layers.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-mask = Show mask
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-mask-named = Preview the mask of layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-missing = missing layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-move-down = Move layer { $name } down
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-move-up = Move layer { $name } up
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-new-shader = New shader
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-new-shader-hint = The last change compiles a new shader permutation.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-no-params = This layer declares no parameters or textures.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-override = Override { $param } on layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-param-value = { $param } of layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-params = Parameters of { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-preview = Preview
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-preview-full = Full stack
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-preview-full-named = Preview the full stack
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-remove = Remove
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-remove-base-hint = The base layer stays while other layers are above it.
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-remove-named = Remove layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-reset-entry = Reset layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-reset-entry-named = Reset layer { $name } to the parent
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-reset-stack = Reset stack to parent
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-reset-stack-named = Reset every layer override to the parent
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-select = Select layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-solo = Solo
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-solo-named = Preview layer { $name } alone
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-stack-heading = Layer stack ({ $count } of { $max })
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-texture = Texture { $texture } of layer { $name }
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-undo-add = add material layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-undo-edit = edit material layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-undo-instance = instance layer override
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-undo-remove = remove material layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-undo-reorder = reorder material layer
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-undo-visibility = layer visibility
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-up = Up
+
+# matgraph_editor/layer_panel.rs
+ed-matgraph-editor-layer-visible = Show layer { $name }
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-apply = Apply library fields
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-categories = Categories
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-categories-hint = Texturing/Noise; Utility
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-description = Description
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-expose = List in the add-node search
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-filter-all = All
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-filter-functions = Functions
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-filter-nodes = Nodes
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-heading = Library
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-nodes-header = Nodes
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-nothing-matches = nothing matches
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-optional = { $name } optional
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-optional-default = { $name } optional (preview { $value })
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-reroutes-header = Named reroutes
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-search-hint = search nodes and functions…
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-search-name = Search nodes and functions
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-uncategorized = Uncategorized
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-library-use-reroute = Use { $name }
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-light = light
@@ -10797,6 +13886,9 @@ ed-matgraph-editor-node-name = Node name
 ed-matgraph-editor-node-previews = Node previews
 
 # matgraph_editor/panel.rs
+ed-matgraph-editor-nodes = Nodes
+
+# matgraph_editor/panel.rs
 ed-matgraph-editor-nodes-picked = { $len } nodes picked
 
 # matgraph_editor/panel.rs
@@ -10808,11 +13900,26 @@ ed-matgraph-editor-on = on
 # matgraph_editor/panel.rs
 ed-matgraph-editor-open = Open
 
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-open-chain-graph = Open the graph { $path }
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-open-chain-level = Open parent level { $level }: { $path }
+
 # matgraph_editor/panel.rs
 ed-matgraph-editor-open-function = Open function
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-open-it-it-names-the = Open it; it names the function `{ $function }`
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-origin-graph = graph default
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-origin-here = set here
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-origin-level = from { $file }
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-out = out
@@ -10822,6 +13929,9 @@ ed-matgraph-editor-outputs = Outputs
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-override = Override
+
+# matgraph_editor/instance_chain.rs
+ed-matgraph-editor-override-hint = Override this value here (now: { $origin })
 
 # matgraph_editor/hierarchy.rs
 ed-matgraph-editor-parent = { $display } (parent `{ $parent }`)
@@ -10846,6 +13956,9 @@ ed-matgraph-editor-point-s = { $to }.{ $slot }: { $len ->
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-preview = Preview
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-preview-compiling = compiling…
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-preview-on-this-project-mesh = Preview on this project mesh (its first part)
@@ -10898,6 +14011,48 @@ ed-matgraph-editor-reparent = Reparent
 # matgraph_editor/panel.rs
 ed-matgraph-editor-reroute = reroute:
 
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-add-usage = Add usage
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-convert-input = Convert input to named reroute
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-create-declaration = Create declaration
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-declare = Declare named reroute
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-delete = Delete declaration
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-delete-keep-usages = Keep the usages (unbound)
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-delete-to-wires = Convert the usages to wires
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-delete-with-usages = Delete its usages too
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-go-to-declaration = Go to declaration
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-rename = Rename
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-rename-label = Name
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-select-usages = Select usages
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-to-wires = Convert to wires
+
+# matgraph_editor/library_ui.rs
+ed-matgraph-editor-reroute-unbound = No declaration has this name
+
 # matgraph_editor/panel.rs
 ed-matgraph-editor-reset-view = reset view
 
@@ -10922,6 +14077,108 @@ ed-matgraph-editor-scan-project = Scan project
 # matgraph_editor/hierarchy.rs
 ed-matgraph-editor-scan-the-project-s-graphs = Scan the project's graphs and instances
 
+# matgraph_editor/search.rs
+ed-matgraph-editor-shared-value = Shared value
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-category = Category
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-component = Default { $name } { $index }
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-default = Default { $name }
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-delete-title = Delete { $name }? { $count } materials read it. They become constants at the current default.
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-description = Description
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-entry = Entry
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-full = This set has { $count } entries, the maximum.
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-heading = Shared material values
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-level-note = Level scope resets when a level loads. The file does not store scope.
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-live-value = Live value
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-max = Maximum
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-max-value = Maximum { $name }
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-min = Minimum
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-min-value = Minimum { $name }
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-missing-set = This shared value set is not loaded.
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-name = Set name
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-none-open = No shared material values set is open.
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-open-set = Open set
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-over-budget = This material reads more than { $count } shared value sets.
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-path = Shared value path
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-pick = (pick)
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-rename = Rename
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-rename-entry = Rename entry
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-scope = Scope
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-scope-level = Level
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-scope-project = Project
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-select-entry = Entry { $name }
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-set = Set
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-step = Step
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-step-value = Step { $name }
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-tooltip = Tooltip
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-used-by = Used by { $count } materials
+
+# matgraph_editor/shared_values_panel.rs
+ed-matgraph-editor-shared-values-used-heading = Shared values used
+
 # matgraph_editor/panel.rs
 ed-matgraph-editor-show-the-material-again = Show the material again
 
@@ -10944,7 +14201,16 @@ ed-matgraph-editor-stats-3 = Stats: { $e }
 ed-matgraph-editor-stats-fix-the-errors-to = Stats: fix the errors to count the shader.
 
 # matgraph_editor/panel.rs
+ed-matgraph-editor-surface = Surface
+
+# matgraph_editor/panel.rs
 ed-matgraph-editor-switch = switch { $name }
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-switch-off = off
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-text = Text
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-texture = texture { $name }
@@ -10997,6 +14263,15 @@ ed-matgraph-editor-unpin = Unpin
 
 # matgraph_editor/panel.rs
 ed-matgraph-editor-unpin-preview = Unpin preview
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-unsaved-function = (unsaved function)
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-unsaved-graph = (unsaved graph)
+
+# matgraph_editor/panel.rs
+ed-matgraph-editor-unsaved-instance = (unsaved instance)
 
 # matgraph_editor/params_panel.rs
 ed-matgraph-editor-unused = unused
@@ -11188,10 +14463,16 @@ ed-menu-file = File
 ed-menu-help = Help
 
 # menus.rs
+ed-menu-object = Object
+
+# menus.rs
 ed-menu-play = Play
 
 # menus.rs
 ed-menu-prefab = Prefab
+
+# menus.rs
+ed-menu-rendering = Rendering
 
 # menus.rs
 ed-menu-replace-with = Replace with
@@ -11575,10 +14856,19 @@ ed-mm-panel-frames = { $n } · { $n2 } frames { $n3 } · { $n4 }
 ed-mm-panel-frames-dims = { $n } · { $n2 } frames · { $n3 } dims
 
 # mm_panel.rs
+ed-mm-panel-freeze = Freeze
+
+# mm_panel.rs
+ed-mm-panel-frozen = Frozen
+
+# mm_panel.rs
 ed-mm-panel-gizmo = Gizmo
 
 # mm_panel.rs
 ed-mm-panel-mark-the-trajectories-and-feet = Mark the trajectories and feet in the viewport
+
+# mm_panel.rs
+ed-mm-panel-no-character = no entity has a MotionMatching component
 
 # mm_panel.rs
 ed-mm-panel-no-search-yet = no search yet
@@ -11591,6 +14881,9 @@ ed-mm-panel-sort = Sort
 
 # mm_panel.rs
 ed-mm-panel-tags = tags: { $n }
+
+# mm_panel.rs
+ed-mm-panel-top-prefix = top{" "}
 
 # mode2d/panel.rs
 ed-mode2d-2d-mode = 2D mode
@@ -11717,6 +15010,105 @@ ed-mode2d-layout = { $name }: { $name2 } layout
 
 # mode2d/panel.rs
 ed-mode2d-lower = Lower
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-add-rule = Add rule
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-apply-merge = Merge atlases
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-apply-remap = Apply remap
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-by-tileset = By tileset
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-clear-rules = Clear rules
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-columns = Columns (0 = auto)
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-erase = Erase
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-from = From
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-from-gid = From GID
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-from-merge = Load from last merge
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-merge = Merge atlases
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-merge-applied-summary = Merged: { $tiles } tiles ({ $w }x{ $h } px, { $cols } cols), { $cells } cells / { $objects } objects remapped
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-merge-name = Merged name
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-merge-need-two = Add at least two tilesets to the map to merge them into one atlas.
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-merge-preview-summary = Preview: { $tiles } tiles ({ $w }x{ $h } px, { $cols } cols), { $cells } cells / { $objects } objects remapped
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-merge-set = { $name } ({ $count } tiles, { $w }x{ $h })
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-open-map = Current open map
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-output-png = Output PNG
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-overwrite = Overwrite PNG
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-preview-merge = Preview merge
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-preview-remap = Preview remap
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-remap = Tile ID remap table
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-remap-applied-summary = Remapped: { $cells } cells, { $objects } objects across { $maps ->
+        [one] { $maps } map
+       *[other] { $maps } maps
+    }
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-remap-preview-summary = Preview: { $cells } cells, { $objects } objects across { $maps ->
+        [one] { $maps } map
+       *[other] { $maps } maps
+    }
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-remove-rule = Remove
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-remove-sources = Replace source tilesets
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-scan-maps = Scan project maps
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-skip-empty = Skip empty tiles
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-title = Tileset maintenance
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-to = To
+
+# mode2d/tileset_maintenance.rs
+ed-mode2d-maintenance-to-gid = To GID (0=erase)
 
 # mode2d/autotile_editor.rs
 ed-mode2d-move-down = Move down
@@ -11860,6 +15252,9 @@ ed-mode2d-tile-2 = Tile { $gid }
 ed-mode2d-tile-gid = { $name } tile { $local }, gid { $n }
 
 # mode2d/panel.rs
+ed-mode2d-tile-gid-scene = { $name } tile { $local }, gid { $n } — scene { $scene }
+
+# mode2d/panel.rs
 ed-mode2d-tiles = { $name }{ $n }: { $width } × { $height } tiles
 
 # mode2d/tilemap_new.rs
@@ -11936,6 +15331,12 @@ ed-mode2d-tileset-editor-cell-height = height
 
 # mode2d/tileset_editor.rs
 ed-mode2d-tileset-editor-cell-hover = { $name } tile { $local }, gid { $gid }
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-cell-hover-scene = { $name } tile { $local }, gid { $gid } — scene { $scene }
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-cell-scene = Atlas tile { $local } (scene)
 
 # mode2d/tileset_editor.rs
 ed-mode2d-tileset-editor-cell-width = Cell width
@@ -12080,6 +15481,51 @@ ed-mode2d-tileset-editor-remove-property-hint = Remove this property
 
 # mode2d/tileset_editor.rs
 ed-mode2d-tileset-editor-replace-named = replace { $name }
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene = Scene / prefab
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-browse = Browse…
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-browse-hint = Pick a prefab or scene file placed at each painted cell
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-browse-title = Scene or prefab tile
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-clear = Clear
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-paint = Paint
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-paint-hint = Pick tile { $local } (gid { $gid }) as the active brush
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-remove = Remove
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-remove-hint = Clear the scene path from tile { $local } (one undo step)
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-select = Select
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-select-hint = Inspect tile { $local } in the tileset editor
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-tile-row = Tile { $local }: { $scene }
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-tiles = Scene / prefab tiles
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-tiles-empty = Select a tile above and assign a Scene / prefab path to create a scene tile.
+
+# mode2d/tileset_editor.rs
+ed-mode2d-tileset-editor-scene-tiles-summary = { $defined } scene tiles in tileset, { $painted } painted in map
 
 # mode2d/tileset_editor.rs
 ed-mode2d-tileset-editor-select-hint = Select a tile in the atlas (click, or focus it and press Enter) to edit its data.
@@ -12271,6 +15717,9 @@ ed-montage-panel-force-delete = force delete
 ed-montage-panel-group = group
 
 # montage_panel.rs
+ed-montage-panel-header-detail = slot tracks · sections · notifies · warps
+
+# montage_panel.rs
 ed-montage-panel-items = Items ({ $len })
 
 # montage_panel.rs
@@ -12287,6 +15736,9 @@ ed-montage-panel-load-slots = Load slots
 
 # montage_panel.rs
 ed-montage-panel-loops = loops
+
+# montage_panel.rs
+ed-montage-panel-montage = Montage
 
 # montage_panel.rs
 ed-montage-panel-new-slot = new slot
@@ -12496,6 +15948,21 @@ ed-notifications-history-empty = No notifications yet
 ed-notifications-history-title = Notifications
 
 # notifications.rs
+ed-notifications-launch-code-reload-done = Launched code reloaded
+
+# notifications.rs
+ed-notifications-launch-code-reload-failed = Launched code reload failed: { $error }
+
+# notifications.rs
+ed-notifications-launch-code-reload-failed-diag = Launched code reload failed: { $diagnostic }
+
+# notifications.rs
+ed-notifications-launch-code-reload-ok = Launched code reloaded in { $ms } ms
+
+# notifications.rs
+ed-notifications-launch-code-reload-ok-carried = Launched code reloaded in { $ms } ms (state carried)
+
+# notifications.rs
 ed-notifications-level-error = Error
 
 # notifications.rs
@@ -12562,6 +16029,15 @@ ed-outliner-columns-columns = Columns
 ed-outliner-columns-configuration-warning = Configuration warning: { $text }
 
 # outliner_columns.rs
+ed-outliner-columns-favorite-down = Move { $label } down
+
+# outliner_columns.rs
+ed-outliner-columns-favorite-kind = Add { $label } to favorites
+
+# outliner_columns.rs
+ed-outliner-columns-favorite-up = Move { $label } up
+
+# outliner_columns.rs
 ed-outliner-columns-new-tag = New tag
 
 # outliner_columns.rs
@@ -12584,6 +16060,9 @@ ed-outliner-columns-sort-by-name = Sort by name
 
 # outliner_columns.rs
 ed-outliner-columns-tag = tag
+
+# outliner_columns.rs
+ed-outliner-columns-unfavorite-kind = Remove { $label } from favorites
 
 # outliner_columns.rs
 ed-outliner-columns-unique-name = Unique name
@@ -12679,10 +16158,19 @@ ed-outliner-overrides = Overrides
 ed-outliner-paste-as-child = Paste as child
 
 # outliner.rs
+ed-outliner-paste-replacing = Paste replacing{ $suffix }
+
+# outliner.rs
+ed-outliner-pinned-to-top-click-to-unpin = Pinned to top; click to unpin
+
+# outliner.rs
 ed-outliner-prefab-instance = Prefab instance
 
 # outliner_prefab_source.rs
 ed-outliner-prefab-source-clean = unchanged
+
+# outliner_prefab_source.rs
+ed-outliner-prefab-source-entity-file-and-prefab = Saved in entity file: { $state }; { $prefab }
 
 # outliner_prefab_source.rs
 ed-outliner-prefab-source-level-and-prefab = Saved in the level: { $state }; { $prefab }
@@ -12700,7 +16188,13 @@ ed-outliner-prefab-source-prefab-asset-unknown = prefab id { $id }: no file
 ed-outliner-prefab-source-prefab-path-id = Prefab { $path } (id { $id })
 
 # outliner_prefab_source.rs
+ed-outliner-prefab-source-saved-in-entity-file = Saved in entity file: { $state }
+
+# outliner_prefab_source.rs
 ed-outliner-prefab-source-saved-in-state = Saved in the level: { $state }
+
+# outliner.rs
+ed-outliner-quick-create = Quick create:
 
 # outliner.rs
 ed-outliner-rename = Rename
@@ -12738,6 +16232,9 @@ ed-outliner-undoable = · { $undoable } undoable
 # outliner.rs
 ed-outliner-unparent = Unparent{ $suffix }
 
+# outliner.rs
+ed-outliner-unpin-row-accessible = Unpin { $label } from top
+
 # overlays.rs
 ed-overlays-composition-guides = Composition guides
 
@@ -12764,6 +16261,24 @@ ed-package-job-profile = Profile
 
 # package_job.rs
 ed-package-job-target = Target
+
+# pane_info.rs
+ed-pane-info-copy = Copy
+
+# pane_info.rs
+ed-pane-info-copy-hint = Copy the pane information to the clipboard
+
+# pane_info.rs
+ed-pane-info-position = Position { $x }, { $y }, { $z } m
+
+# pane_info.rs
+ed-pane-info-resolution = Resolution { $size }
+
+# pane_info.rs
+ed-pane-info-rotation = Yaw { $yaw }°  Pitch { $pitch }°
+
+# pane_info.rs
+ed-pane-info-view-mode = View { $view } · { $mode }
 
 # shell.rs
 ed-panel-abilities = Abilities
@@ -12964,6 +16479,9 @@ ed-panel-outliner-7 = Outliner 8
 ed-panel-output-log = Output Log
 
 # shell.rs
+ed-panel-physics-recorder = Physics Recorder
+
+# shell.rs
 ed-panel-preferences = Preferences
 
 # shell.rs
@@ -12985,6 +16503,9 @@ ed-panel-ragdoll = Ragdoll
 ed-panel-reference-graph = Reference Graph
 
 # shell.rs
+ed-panel-render-queue = Render Queue
+
+# shell.rs
 ed-panel-retarget = Retarget
 
 # shell.rs
@@ -12995,6 +16516,12 @@ ed-panel-selected-debug = Selected Object Debug
 
 # shell.rs
 ed-panel-seq-curves = Sequence Curves
+
+# shell.rs
+ed-panel-sessions = Sessions
+
+# shell.rs
+ed-panel-shared-material-values = Shared Material Values
 
 # shell.rs
 ed-panel-shots = Shots
@@ -13019,6 +16546,9 @@ ed-panel-state-trees = State Trees
 
 # shell.rs
 ed-panel-tables = Tables
+
+# shell.rs
+ed-panel-tag-manager = Tag Manager
 
 # shell.rs
 ed-panel-terrain = Terrain
@@ -13046,6 +16576,9 @@ ed-panel-undo-history = Undo History
 
 # shell.rs
 ed-panel-utility-ai = Utility AI
+
+# shell.rs
+ed-panel-uv-editor = UV Editor
 
 # shell.rs
 ed-panel-vehicle-tuning = Vehicle Tuning
@@ -13095,6 +16628,75 @@ ed-physics-matrix-remove = Remove { $last }
 # physics_matrix.rs
 ed-physics-matrix-remove-this-layer-the-others = Remove this layer; the others keep their ids. Refused while a collider in the project names it
 
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-body = Body
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-compare-path = Compare file
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-compared = Compare capture opened.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-corrupt = The capture file is not valid.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-empty = The capture has no recorded steps.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-magic = The capture file is not a capture.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-other = The capture file could not be used.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-path = Choose a capture file path.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-read = The capture file could not be read.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-truncated = The capture file ended early.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-version = The capture file version is not supported.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-err-write = The capture file could not be written.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-idle = Recording starts during play.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-not-in-step = Not in this step.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-opened = Capture opened.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-other-pose = Other { $x } { $y } { $z }
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-path = Capture file
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-pose = Pose { $x } { $y } { $z }
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-recording = Recording
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-saved = Capture saved.
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-step = Step { $step }
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-tag = Tag prefix
+
+# physics_recorder_panel.rs
+ed-physics-recorder-panel-tag-label = Tag
+
 # pick_stack.rs
 ed-pick-stack-objects-under-the-cursor = Objects under the cursor
 
@@ -13123,7 +16725,19 @@ ed-pie-controls-play-speed-0-1-to = Play speed (0.1× to 4×; Pause stops time).
 ed-pie-controls-speed = Speed
 
 # pie_controls.rs
+ed-pie-controls-start-editor-camera = From editor camera
+
+# pie_controls.rs
+ed-pie-controls-start-entity = From { $name }
+
+# pie_controls.rs
 ed-pie-controls-start-pause-step-and-end = Start, pause, step and end the match; bot seats; the next playlist row
+
+# pie_controls.rs
+ed-pie-controls-start-player-start = From player start
+
+# pie_controls.rs
+ed-pie-controls-start-player-start-gone = From player start (gone)
 
 # pie_controls.rs
 ed-pie-controls-the-game-s-spawn-rules = The game's spawn rules pick the level's player start
@@ -13225,10 +16839,22 @@ ed-pie-instances-window-size = Window size
 ed-pie-net-bandwidth-by-message-kind = Bandwidth by message kind
 
 # pie_net.rs
+ed-pie-net-clients-prefix = clients{" "}
+
+# pie_net.rs
 ed-pie-net-conditions = Conditions
 
 # pie_net.rs
 ed-pie-net-mode = Mode
+
+# pie_net.rs
+ed-pie-net-mode-dedicated = dedicated
+
+# pie_net.rs
+ed-pie-net-mode-listen = listen
+
+# pie_net.rs
+ed-pie-net-mode-offline = offline
 
 # pie_net.rs
 ed-pie-net-no-pie-net-session-pick = No PIE net session. Pick a mode and press Start, or Play with a mode set.
@@ -13459,6 +17085,9 @@ ed-pie-worlds-entities-replicated-owned-tick-step = { $label }: { $n } · { $ent
 ed-pie-worlds-focus-input-on-this-client = Focus input on this client
 
 # pie_worlds.rs
+ed-pie-worlds-press-play = Press Play with a mode and clients set: each client gets its own world and view.
+
+# pie_worlds.rs
 ed-pie-worlds-server = { $mark }Server
 
 # pie_worlds.rs
@@ -13582,10 +17211,34 @@ ed-pref-appearance-color-error-description = Color of errors in the Output Log, 
 ed-pref-appearance-color-error-label = Error color
 
 # editor_prefs.rs
+ed-pref-appearance-color-gizmo-hover-description = Color of the transform gizmo handle under the pointer or being dragged, as #rrggbb; empty uses the theme's (the handle's own axis color).
+
+# editor_prefs.rs
+ed-pref-appearance-color-gizmo-hover-label = Gizmo hover color
+
+# editor_prefs.rs
 ed-pref-appearance-color-info-description = Color of information lines in the Output Log and the Problems panel, as #rrggbb; empty uses the theme's.
 
 # editor_prefs.rs
 ed-pref-appearance-color-info-label = Info color
+
+# editor_prefs.rs
+ed-pref-appearance-color-selection-description = Color of the selection outline in the viewport, as #rrggbb; empty uses the theme's.
+
+# editor_prefs.rs
+ed-pref-appearance-color-selection-hover-description = Color of the ring around the entity under the pointer in the viewport (drawn at half strength), as #rrggbb; empty uses the theme's.
+
+# editor_prefs.rs
+ed-pref-appearance-color-selection-hover-label = Hover color
+
+# editor_prefs.rs
+ed-pref-appearance-color-selection-label = Selection color
+
+# editor_prefs.rs
+ed-pref-appearance-color-selection-locked-description = Color of the selection outline of a locked entity, as #rrggbb; empty uses the theme's.
+
+# editor_prefs.rs
+ed-pref-appearance-color-selection-locked-label = Locked selection color
 
 # editor_prefs.rs
 ed-pref-appearance-color-success-description = Color of passing checks and valid items, as #rrggbb; empty uses the theme's.
@@ -13616,6 +17269,18 @@ ed-pref-appearance-density-description = compact (the desktop default: controls 
 
 # editor_prefs.rs
 ed-pref-appearance-density-label = Density
+
+# editor_prefs.rs
+ed-pref-appearance-gizmo-opacity-description = Opacity of the transform gizmo handles the pointer is not on (0.1 to 1); 0 uses the theme's.
+
+# editor_prefs.rs
+ed-pref-appearance-gizmo-opacity-label = Gizmo opacity
+
+# editor_prefs.rs
+ed-pref-appearance-gizmo-size-description = Size of the transform gizmo in points (20 to 300); 0 uses the theme's.
+
+# editor_prefs.rs
+ed-pref-appearance-gizmo-size-label = Gizmo size
 
 # editor_prefs.rs
 ed-pref-appearance-icon-saturation-description = How vivid the editor's colored icons are: 0 gray, 1 as designed, 2 twice as vivid. Icons stay readable on light themes at every value.
@@ -13744,6 +17409,12 @@ ed-pref-camera-invert-wheel-description = The wheel zooms (and changes the fly s
 ed-pref-camera-invert-wheel-label = Invert wheel
 
 # editor_prefs.rs
+ed-pref-camera-link-ortho-description = Panning or zooming one orthographic view moves the others, so a point keeps the same column or row in every view.
+
+# editor_prefs.rs
+ed-pref-camera-link-ortho-label = Link orthographic views
+
+# editor_prefs.rs
 ed-pref-camera-navigation-preset-description = Mouse chords and view keys: Regia default, three-button mouse emulation (Alt+Shift+left pans), or numpad emulation (the number row as a keypad for views).
 
 # editor_prefs.rs
@@ -13762,10 +17433,22 @@ ed-pref-camera-orbit-selection-description = Orbit drags turn around the selecti
 ed-pref-camera-orbit-selection-label = Orbit around selection
 
 # editor_prefs.rs
+ed-pref-camera-ortho-depth-description = What orthographic views show in depth: the whole level, or the selection (the level when nothing is selected). Both include at least 2 km on each side of the view center.
+
+# editor_prefs.rs
+ed-pref-camera-ortho-depth-label = Orthographic view depth
+
+# editor_prefs.rs
 ed-pref-camera-speed-with-distance-description = The fly speed grows with the distance to the orbit target (the set speed at 8 m).
 
 # editor_prefs.rs
 ed-pref-camera-speed-with-distance-label = Speed scales with distance
+
+# editor_prefs.rs
+ed-pref-camera-top-row-as-keypad-description = The number-row digits act as numeric keypad keys in the viewport whatever the navigation preset: 5 front, 8 top, 2 bottom, 6 and 4 the sides, 0 perspective, 1 and 3 orbit left and right, 7 and 9 orbit up and down, Alt for the opposite view, Alt+1 or Alt+3 turns around, Alt+0 switches projection.
+
+# editor_prefs.rs
+ed-pref-camera-top-row-as-keypad-label = Number row as keypad
 
 # editor_prefs.rs
 ed-pref-camera-trackpad-scroll-description = What two-finger trackpad scrolling does in the viewport: auto (pans on macOS, zooms like a wheel elsewhere), pan (pinch zooms), or zoom. A mouse wheel always zooms.
@@ -13822,6 +17505,9 @@ ed-pref-category-play = Play
 ed-pref-category-procedural-tools = Procedural tools
 
 # editor_prefs.rs
+ed-pref-category-profiling = Profiling
+
+# editor_prefs.rs
 ed-pref-category-review = Review
 
 # editor_prefs.rs
@@ -13831,7 +17517,214 @@ ed-pref-category-revision-control = Revision control
 ed-pref-category-search = Search
 
 # editor_prefs.rs
+ed-pref-category-sequence = Sequence
+
+# editor_prefs.rs
 ed-pref-category-viewport = Viewport
+
+# window_session.rs
+ed-pref-choice-accept-first = accept_first
+
+# window_session.rs
+ed-pref-choice-accept-last = accept_last
+
+# window_session.rs
+ed-pref-choice-active = active
+
+# window_session.rs
+ed-pref-choice-always = always
+
+# window_session.rs
+ed-pref-choice-amoled-night = amoled-night
+
+# window_session.rs
+ed-pref-choice-ask = ask
+
+# window_session.rs
+ed-pref-choice-auto = auto
+
+# window_session.rs
+ed-pref-choice-both = both
+
+# window_session.rs
+ed-pref-choice-comfortable = comfortable
+
+# window_session.rs
+ed-pref-choice-command = command
+
+# window_session.rs
+ed-pref-choice-compact = compact
+
+# window_session.rs
+ed-pref-choice-compensate-deuteranopia = compensate-deuteranopia
+
+# window_session.rs
+ed-pref-choice-compensate-protanopia = compensate-protanopia
+
+# window_session.rs
+ed-pref-choice-compensate-tritanopia = compensate-tritanopia
+
+# window_session.rs
+ed-pref-choice-custom = custom
+
+# window_session.rs
+ed-pref-choice-default = default
+
+# window_session.rs
+ed-pref-choice-deuteranopia = deuteranopia
+
+# window_session.rs
+ed-pref-choice-dir-guid = dir_guid
+
+# window_session.rs
+ed-pref-choice-dir-readable = dir_readable
+
+# window_session.rs
+ed-pref-choice-direction = direction
+
+# window_session.rs
+ed-pref-choice-enclosed = enclosed
+
+# window_session.rs
+ed-pref-choice-extra1 = extra1
+
+# window_session.rs
+ed-pref-choice-extra2 = extra2
+
+# window_session.rs
+ed-pref-choice-file = file
+
+# window_session.rs
+ed-pref-choice-fixed = fixed
+
+# window_session.rs
+ed-pref-choice-hd-1080 = hd_1080
+
+# window_session.rs
+ed-pref-choice-hd-720 = hd_720
+
+# window_session.rs
+ed-pref-choice-high-contrast = high-contrast
+
+# window_session.rs
+ed-pref-choice-icon = icon
+
+# window_session.rs
+ed-pref-choice-in-window = in_window
+
+# window_session.rs
+ed-pref-choice-large = large
+
+# window_session.rs
+ed-pref-choice-last-used = last_used
+
+# window_session.rs
+ed-pref-choice-level = level
+
+# window_session.rs
+ed-pref-choice-local = local
+
+# window_session.rs
+ed-pref-choice-long = long
+
+# window_session.rs
+ed-pref-choice-medium = medium
+
+# window_session.rs
+ed-pref-choice-middle = middle
+
+# window_session.rs
+ed-pref-choice-never = never
+
+# window_session.rs
+ed-pref-choice-none = none
+
+# window_session.rs
+ed-pref-choice-normal = normal
+
+# window_session.rs
+ed-pref-choice-numpad = numpad
+
+# window_session.rs
+ed-pref-choice-off = off
+
+# window_session.rs
+ed-pref-choice-os = os
+
+# window_session.rs
+ed-pref-choice-pan = pan
+
+# window_session.rs
+ed-pref-choice-paper = paper
+
+# window_session.rs
+ed-pref-choice-phone-9-16-portrait = phone_9_16_portrait
+
+# window_session.rs
+ed-pref-choice-phone-9-19-5-landscape = phone_9_19_5_landscape
+
+# window_session.rs
+ed-pref-choice-phone-9-19-5-portrait = phone_9_19_5_portrait
+
+# window_session.rs
+ed-pref-choice-platform = platform
+
+# window_session.rs
+ed-pref-choice-primary = primary
+
+# window_session.rs
+ed-pref-choice-protanopia = protanopia
+
+# window_session.rs
+ed-pref-choice-regia-dark = regia-dark
+
+# window_session.rs
+ed-pref-choice-regia-default = regia_default
+
+# window_session.rs
+ed-pref-choice-regia-light = regia-light
+
+# window_session.rs
+ed-pref-choice-secondary = secondary
+
+# window_session.rs
+ed-pref-choice-selection = selection
+
+# window_session.rs
+ed-pref-choice-short = short
+
+# window_session.rs
+ed-pref-choice-simulate = simulate
+
+# window_session.rs
+ed-pref-choice-small = small
+
+# window_session.rs
+ed-pref-choice-tablet-3-4-landscape = tablet_3_4_landscape
+
+# window_session.rs
+ed-pref-choice-tablet-3-4-portrait = tablet_3_4_portrait
+
+# window_session.rs
+ed-pref-choice-text = text
+
+# window_session.rs
+ed-pref-choice-three-button = three_button
+
+# window_session.rs
+ed-pref-choice-touching = touching
+
+# window_session.rs
+ed-pref-choice-tritanopia = tritanopia
+
+# window_session.rs
+ed-pref-choice-viewport = viewport
+
+# window_session.rs
+ed-pref-choice-window = window
+
+# window_session.rs
+ed-pref-choice-zoom = zoom
 
 # editor_prefs.rs
 ed-pref-code-editor-command-description = What a click on file:line in the Output Log runs: code, zed, $EDITOR, or a command with {"{"}file{"}"}, {"{"}line{"}"} and {"{"}col{"}"}. Empty uses [editor] code_editor of .regia/agent.toml, then $VISUAL and $EDITOR. Agents cannot change it.
@@ -13852,10 +17745,22 @@ ed-pref-color-swatches-description = The color picker's saved swatches: #rrggbba
 ed-pref-color-swatches-label = Saved swatches
 
 # editor_prefs.rs
+ed-pref-content-external-programs-description = What Open in external program runs, by file extension: entries like png,jpg=gimp {"{"}file{"}"} separated by semicolons ({"{"}file{"}"} stands for the file, else it is appended). Other extensions open with the system's default program. Agents cannot change it.
+
+# editor_prefs.rs
+ed-pref-content-external-programs-label = External programs
+
+# editor_prefs.rs
 ed-pref-content-filter-chips-description = The Content Browser's own filter chips: a JSON list of {"{"} name, query, color {"}"} (Filter > Save search as chip adds one; color is signal, warn, error, strong or muted).
 
 # editor_prefs.rs
 ed-pref-content-filter-chips-label = Filter chips
+
+# editor_prefs.rs
+ed-pref-content-terminal-command-description = What Open in terminal runs for a folder: a command where {"{"}dir{"}"} stands for the folder (the folder is also the working directory). Empty uses $TERMINAL or a terminal found on PATH on Linux, Windows Terminal or a console on Windows, Terminal on macOS. Agents cannot change it.
+
+# editor_prefs.rs
+ed-pref-content-terminal-command-label = Terminal command
 
 # editor_prefs.rs
 ed-pref-history-keep-autosaves-description = How many autosave versions File ▸ Version History keeps per level and document; 0 keeps none.
@@ -13894,6 +17799,18 @@ ed-pref-keymap-physical-keys-description = Record and match shortcuts by where a
 ed-pref-keymap-physical-keys-label = Match shortcuts by key position
 
 # editor_prefs.rs
+ed-pref-launch-auto-reload-code-description = Automatically rebuild and reload Rust code into a running launched game when source files are saved or the IDE reload trigger file is created.
+
+# editor_prefs.rs
+ed-pref-launch-auto-reload-code-label = Auto-reload launched game code
+
+# editor_prefs.rs
+ed-pref-launch-code-reload-debounce-ms-description = Quiet delay in milliseconds after the last Rust source save before automatically rebuilding and reloading a running launched game.
+
+# editor_prefs.rs
+ed-pref-launch-code-reload-debounce-ms-label = Launched code reload delay (ms)
+
+# editor_prefs.rs
 ed-pref-layout-restore-description = Open a project with its saved dock layout (or your default layout) instead of the built-in one.
 
 # editor_prefs.rs
@@ -13922,6 +17839,12 @@ ed-pref-layout-tab-tint-by-kind-description = Color each editor tab by the kind 
 
 # editor_prefs.rs
 ed-pref-layout-tab-tint-by-kind-label = Tint tabs by asset kind
+
+# editor_prefs.rs
+ed-pref-layout-workspace-modes-description = Persisted editor mode overrides per workspace as a JSON map of workspace id to mode id (world, terrain, tiles2d, animation, ui_design, modeling).
+
+# editor_prefs.rs
+ed-pref-layout-workspace-modes-label = Workspace mode overrides
 
 # editor_prefs.rs
 ed-pref-nav-auto-rebuild-description = While the navigation preview is shown, moving, adding or deleting static collision, terrain or a nav area volume marks the nav tiles it covers dirty and rebuilds the preview after the delay below, without pressing Bake.
@@ -14092,6 +18015,30 @@ ed-pref-procgen-hit-path-terrain-description = Whether the procedural Path tool'
 ed-pref-procgen-hit-path-terrain-label = Path tool lands on terrain
 
 # editor_prefs.rs
+ed-pref-profiling-lan-discovery-description = Allow the Sessions browser to ping and discover running Regia instances on private local networks (off by default; never active on public networks).
+
+# editor_prefs.rs
+ed-pref-profiling-lan-discovery-label = LAN instance discovery
+
+# editor_prefs.rs
+ed-pref-profiling-tracy-path-description = Path to the external Tracy Profiler GUI executable (v0.14.1, matching tracy-client-sys 0.30.0) launched by Open in Tracy.
+
+# editor_prefs.rs
+ed-pref-profiling-tracy-path-label = Tracy profiler executable
+
+# editor_prefs.rs
+ed-pref-radial-menu-favorites-description = Comma-separated command ids (2 to 12) shown on the radial menu; empty uses the default six commands.
+
+# editor_prefs.rs
+ed-pref-radial-menu-favorites-label = Radial menu favorites
+
+# editor_prefs.rs
+ed-pref-radial-menu-mouse-button-description = Mouse button held to open the radial menu (release to run the highlighted command): none, middle, extra1, extra2 or secondary.
+
+# editor_prefs.rs
+ed-pref-radial-menu-mouse-button-label = Radial menu mouse button
+
+# editor_prefs.rs
 ed-pref-review-author-description = Review note author when git user.name is unavailable.
 
 # editor_prefs.rs
@@ -14116,6 +18063,18 @@ ed-pref-search-meaning-provider-description = What turns descriptions and asset 
 ed-pref-search-meaning-provider-label = Meaning search provider
 
 # editor_prefs.rs
+ed-pref-seq-shot-thumb-size-description = Height and resolution of shot thumbnails drawn on the sequence timeline cut row (small, medium or large).
+
+# editor_prefs.rs
+ed-pref-seq-shot-thumb-size-label = Shot thumbnail size
+
+# editor_prefs.rs
+ed-pref-seq-shot-thumbs-description = Show rendered camera thumbnails on shot sections in the sequence timeline. Turning this off shrinks the cut row.
+
+# editor_prefs.rs
+ed-pref-seq-shot-thumbs-label = Shot thumbnails
+
+# editor_prefs.rs
 ed-pref-ui-dialog-button-order-description = Use the platform order, or put the accepting action before or after the other confirmation buttons. Applies to the next editor confirmation.
 
 # editor_prefs.rs
@@ -14132,6 +18091,12 @@ ed-pref-vcs-git-command-description = The git program the Revision Control windo
 
 # editor_prefs.rs
 ed-pref-vcs-git-command-label = Git program
+
+# editor_prefs.rs
+ed-pref-vcs-level-entity-files-description = Default storage layout for new levels: file (.level.ron), dir_readable (.level.d/ with readable <name>-<guid>.entity.ron files), or dir_guid (.level.d/ with bare guid filenames).
+
+# editor_prefs.rs
+ed-pref-vcs-level-entity-files-label = Default level storage
 
 # editor_prefs.rs
 ed-pref-vcs-lock-on-edit-description = What the first edit of a lockable file (git LFS) does: ask whether to lock it, always lock it, or never lock it.
@@ -14174,6 +18139,12 @@ ed-pref-viewport-realtime-description = Whether the viewport redraws every frame
 
 # editor_prefs.rs
 ed-pref-viewport-realtime-label = Realtime viewport
+
+# editor_prefs.rs
+ed-pref-viewport-restore-cameras-after-play-description = When play stops, put every viewport pane's camera back where it was when play began; off keeps the view where play left it.
+
+# editor_prefs.rs
+ed-pref-viewport-restore-cameras-after-play-label = Restore cameras after play
 
 # editor_prefs.rs
 ed-pref-window-fixed-monitor-description = Exact OS display name used by the fixed startup display choice. A missing display falls back to the primary display.
@@ -14290,7 +18261,19 @@ ed-prefs-panel-find-every-command-a-key = Find every command a key chord runs, i
 ed-prefs-panel-fixed = { $n }: { $f } (fixed)
 
 # prefs_panel.rs
+ed-prefs-panel-gizmo-hover-color = Gizmo hover color
+
+# prefs_panel.rs
+ed-prefs-panel-gizmo-opacity = Gizmo opacity
+
+# prefs_panel.rs
+ed-prefs-panel-gizmo-size = Gizmo size
+
+# prefs_panel.rs
 ed-prefs-panel-hex = { $name } hex
+
+# prefs_panel.rs
+ed-prefs-panel-hover-color = Hover color
 
 # prefs_panel.rs
 ed-prefs-panel-identity-confirm = Reset { $key }? It names the project to stores, saves and connected players.
@@ -14318,6 +18301,9 @@ ed-prefs-panel-language-system = System ({ $language })
 
 # prefs_panel.rs
 ed-prefs-panel-listening-for-a-shortcut = Listening for a shortcut. Press Escape to leave without changing the binding.
+
+# prefs_panel.rs
+ed-prefs-panel-locked-selection-color = Locked selection color
 
 # prefs_panel.rs
 ed-prefs-panel-matching-preferences = { $prefs } matching preferences
@@ -14404,6 +18390,12 @@ ed-prefs-panel-search-preferences = Search preferences
 ed-prefs-panel-search-preferences-shortcuts-and-project = Search preferences, shortcuts and project settings
 
 # prefs_panel.rs
+ed-prefs-panel-selection-and-gizmo = Selection and gizmo
+
+# prefs_panel.rs
+ed-prefs-panel-selection-color = Selection color
+
+# prefs_panel.rs
 ed-prefs-panel-set = Set…
 
 # prefs_panel.rs
@@ -14417,6 +18409,18 @@ ed-prefs-panel-show-project-settings = Show project settings
 
 # prefs_panel.rs
 ed-prefs-panel-showing = Showing { $n }
+
+# prefs_panel.rs
+ed-prefs-panel-tab-keymap = Keymap
+
+# prefs_panel.rs
+ed-prefs-panel-tab-preferences = Preferences
+
+# prefs_panel.rs
+ed-prefs-panel-tab-project-settings = Project Settings
+
+# prefs_panel.rs
+ed-prefs-panel-tab-theme = Theme
 
 # prefs_panel.rs
 ed-prefs-panel-theme = Theme
@@ -14434,10 +18438,52 @@ ed-prefs-panel-unexpected-value = (unexpected value)
 ed-prefs-panel-use-the-theme-s = { $label }: use the theme's
 
 # preview_scene.rs
+ed-preview-scene-env-prefix = env{" "}
+
+# preview_scene.rs
 ed-preview-scene-environment-intensity = Environment intensity
 
 # preview_scene.rs
+ed-preview-scene-level-lighting = Level lighting
+
+# preview_scene.rs
+ed-preview-scene-neutral-gray = Neutral gray
+
+# preview_scene.rs
+ed-preview-scene-outdoor-sun = Outdoor sun
+
+# preview_scene.rs
 ed-preview-scene-preview-lighting = Preview lighting
+
+# preview_scene.rs
+ed-preview-scene-studio = Studio (three-point)
+
+# preview_sun.rs
+ed-preview-sun-add-a-sun-entity-aimed-like = Add a sun entity aimed like the preview; a sky clock is cleared so the sky follows it. One undo step.
+
+# preview_sun.rs
+ed-preview-sun-aim-the-preview-sun-or-add-it = Aim the preview sun, or add it and its sky to the level
+
+# preview_sun.rs
+ed-preview-sun-altitude = Altitude
+
+# preview_sun.rs
+ed-preview-sun-azimuth = Azimuth
+
+# preview_sun.rs
+ed-preview-sun-preview-sun-and-sky = Preview sun and sky
+
+# preview_sun.rs
+ed-preview-sun-sun-direction = Sun direction
+
+# preview_sun.rs
+ed-preview-sun-the-level-has-its-own-sun = The level has its own sun, so the preview is off.
+
+# preview_sun.rs
+ed-preview-sun-the-preview-is-turned-off = The preview is turned off (Show ▸ Preview sun).
+
+# preview_sun.rs
+ed-preview-sun-the-viewport-shows-the-preview = The viewport shows the preview sun.
 
 # procgen/params_tab.rs
 ed-procgen-add = Add
@@ -14492,6 +18538,15 @@ ed-procgen-compile-error-s = { $len ->
         [one] { $len } compile error
        *[other] { $len } compile errors
     }
+
+# procgen/panel.rs
+ed-procgen-connect-cycle = This wire would close a cycle.
+
+# procgen/panel.rs
+ed-procgen-connect-kind-mismatch = The output produces { $produced } but the input accepts { $accepted }.
+
+# procgen/panel.rs
+ed-procgen-connect-read-only = A variant is open: the parent graph is read-only.
 
 # procgen/panel.rs
 ed-procgen-create = Create
@@ -14608,6 +18663,9 @@ ed-procgen-new-parameter-name = New parameter name
 ed-procgen-new-seed = New seed
 
 # procgen/panel.rs
+ed-procgen-no-graph = (no graph)
+
+# procgen/panel.rs
 ed-procgen-no-preview-target-pick-a = No preview target: pick a generator.
 
 # procgen/inspector.rs
@@ -14615,6 +18673,9 @@ ed-procgen-node = node { $node }: { $code }: { $msg }
 
 # procgen/panel.rs
 ed-procgen-node-2 = Node
+
+# procgen/panel.rs
+ed-procgen-nodes = Nodes
 
 # procgen/panel.rs
 ed-procgen-none = None
@@ -14790,8 +18851,26 @@ ed-procgen-tier-spec-66 = tier { $index } (spec 66)
 # procgen/panel.rs
 ed-procgen-tiles = Tiles
 
+# procgen/tools.rs
+ed-procgen-tool-area = area
+
+# procgen/panel.rs
+ed-procgen-tool-arm = Arm
+
+# procgen/tools.rs
+ed-procgen-tool-box = box
+
+# procgen/tools.rs
+ed-procgen-tool-paint = paint
+
+# procgen/tools.rs
+ed-procgen-tool-path = path
+
 # procgen/panel.rs
 ed-procgen-tool-preset = Tool preset
+
+# procgen/panel.rs
+ed-procgen-tool-update = Update
 
 # procgen/panel.rs
 ed-procgen-unbind = unbind
@@ -14820,8 +18899,59 @@ ed-procgen-visualize-v = Visualize (V)
 # procgen/panel.rs
 ed-procgen-visualized-in-the-viewport-v = visualized in the viewport (V)
 
+# profiler_captures.rs
+ed-profiler-captures-menu = Captures
+
+# profiler_captures.rs
+ed-profiler-captures-stopped = Stopped at { $path }
+
+# profiler_csv.rs
+ed-profiler-csv-estimate = { $rows } rows, about { $kib } KiB. Export this file?
+
+# profiler_csv.rs
+ed-profiler-csv-failed = Export failed: { $message }
+
+# profiler_csv.rs
+ed-profiler-csv-hover = Export this table as CSV
+
+# profiler_csv.rs
+ed-profiler-csv-no-project = Open a project before exporting CSV.
+
+# profiler_csv.rs
+ed-profiler-csv-spans-hover = Export timeline spans in the selected range as CSV
+
+# profiler_csv.rs
+ed-profiler-csv-wrote = Wrote { $path }
+
 # profiler_modules.rs
 ed-profiler-modules-chart = Chart
+
+# profiler_modules.rs
+ed-profiler-modules-clear-sample = Clear point
+
+# profiler_modules.rs
+ed-profiler-modules-click-graph-hint = Click the graph to inspect a sample.
+
+# profiler_modules.rs
+ed-profiler-modules-col-avg = Avg
+
+# profiler_modules.rs
+ed-profiler-modules-col-counter = Counter
+
+# profiler_modules.rs
+ed-profiler-modules-col-last = Last
+
+# profiler_modules.rs
+ed-profiler-modules-col-max = Max
+
+# profiler_modules.rs
+ed-profiler-modules-col-metric = Metric
+
+# profiler_modules.rs
+ed-profiler-modules-col-min = Min
+
+# profiler_modules.rs
+ed-profiler-modules-col-selected = Point
 
 # profiler_modules.rs
 ed-profiler-modules-counters = { $len } counters
@@ -14854,6 +18984,9 @@ ed-profiler-modules-marks = Marks ({ $len })
 ed-profiler-modules-n-a = n/a
 
 # profiler_modules.rs
+ed-profiler-modules-next-sample = Next sample
+
+# profiler_modules.rs
 ed-profiler-modules-no-asset-server-in-this = No asset server in this world.
 
 # profiler_modules.rs
@@ -14863,10 +18996,25 @@ ed-profiler-modules-no-counters-in-this-world = No { $label } counters in this w
 ed-profiler-modules-of-frame = % of frame
 
 # profiler_modules.rs
+ed-profiler-modules-pick-counter-hint = Pick one or more counters above to plot them; click the graph to inspect values.
+
+# profiler_modules.rs
+ed-profiler-modules-prev-sample = Prev sample
+
+# profiler_modules.rs
 ed-profiler-modules-process-counters-refused = This process does not answer profiler.counters: { $error }
 
 # profiler_modules.rs
 ed-profiler-modules-process-modules-sampled = Sampled from the { $source } source once a second ({ $len } samples).
+
+# profiler_modules.rs
+ed-profiler-modules-sample-frame = frame { $frame }
+
+# profiler_modules.rs
+ed-profiler-modules-selected-sample = Sample { $sample } / { $total }
+
+# profiler_modules.rs
+ed-profiler-modules-selected-sample-detail = Sample { $sample } / { $total } · { $detail }
 
 # profiler_modules.rs
 ed-profiler-modules-show-span-times-as-a = Show span times as a share of the frame instead of ms
@@ -15014,6 +19162,9 @@ ed-profiler-panel-spans = Spans ({ $len })
 ed-profiler-panel-tick-ms-slowest-ms = tick { $tick }: { $total_ms } ms, slowest { $n } { $n2 } ms
 
 # profiler_panel.rs
+ed-profiler-panel-timeline-canvas = Timeline, { $frames } frames
+
+# profiler_panel.rs
 ed-profiler-panel-to-ms = { $what }
     { $frame_of }{ $thread } · { $duration } · { $n } to { $n2 } ms
 
@@ -15025,6 +19176,147 @@ ed-profiler-panel-unfreeze = Unfreeze
 
 # profiler_panel.rs
 ed-profiler-panel-ws-127-0-0-1 = ws://127.0.0.1:<port>
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-canvas = Task link graph, { $links } links
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-core = core { $core }
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-cores = Per-core schedule
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-critical-mark = , critical path
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-critical-only = Critical path only
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-cycle = A wait cycle has no critical path
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-kind-contains = contains
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-kind-follows = follows
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-kind-waits = waits
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-link = { $kind } { $from } to { $to }{ $mark }
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-no-schedule = No core schedule for this frame
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-none = No task links in this frame
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-show-contains = Show contains
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-show-follows = Show follows
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-show-waits = Show waits
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-summary = Task links, frame { $frame }, { $links } links
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-switch = context switch on core { $core }, thread { $from } to thread { $to }
+
+# profiler_task_graph_ui.rs
+ed-profiler-task-graph-ui-truncated = The frame was cut at the node cap
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-bookmark = Bookmark { $label }
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-busy = Updating the range table
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-callee-path = Callee path
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-callee-row = { $pad }Callee { $name }, count { $count }, inclusive { $ms } ms
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-caller-path = Caller path
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-caller-row = { $pad }Caller { $name }, count { $count }, inclusive { $ms } ms
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-clipped = The range was clipped to retained history
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-count = Count
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-exclusive = Exclusive
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-inclusive = Inclusive
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-max = Max
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-mean = Mean
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-median = Median
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-min = Min
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-col-name = Name
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-empty = No spans in the range
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-filter = Filter rows
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-frame-hover = Frame { $frame }, { $ms } ms
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-grouped-row = { $group }, { $name }, count { $count }
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-match-count = { $k } of { $n }
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-max-ms = Maximum ms
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-min-ms = Minimum ms
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-none = No span selected
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-row = { $name }, count { $count }
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-screenshot = Screenshot { $label }
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-search-hint = Find spans
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-selected = Selected { $name }, { $ms } ms
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-strip = Frame strip, { $frames } frames
+
+# profiler_timeline_ui.rs
+ed-profiler-timeline-ui-thread = Thread
 
 # project.rs
 ed-project-browse = Browse…
@@ -15125,11 +19417,26 @@ ed-project-project-name = Project name
 # project.rs
 ed-project-projects = Projects
 
+# project.rs
+ed-project-revision-control-hover = Create a git repository with ignore rules for build output and per-user editor state, store binary assets with git LFS (lockable), and commit the new project
+
+# project.rs
+ed-project-revision-control-was-not-set-up = Revision control was not set up: { $reason }
+
+# project.rs
+ed-project-set-up-revision-control = Set up revision control (git)
+
 # project_settings.rs
 ed-project-settings-a-platform-tag-android-linux = a platform tag (android, linux, ...) or empty for every target
 
 # project_settings.rs
 ed-project-settings-add-chunk = Add chunk
+
+# project_settings.rs
+ed-project-settings-budget-measure-disk = disk
+
+# project_settings.rs
+ed-project-settings-budget-no-limit = no limit
 
 # project_settings.rs
 ed-project-settings-chunk-host-base-url = Chunk host (base_url):
@@ -15318,6 +19625,9 @@ ed-project-settings-ext-use-dpi-curve = Use DPI curve
 ed-project-settings-https-cdn-example-com-game = https://cdn.example.com/game
 
 # project_settings.rs
+ed-project-settings-loaded = loaded { $path }
+
+# project_settings.rs
 ed-project-settings-matches-nothing = { $text } (matches nothing)
 
 # project_settings.rs
@@ -15432,6 +19742,9 @@ ed-quick-settings-theme-choice = Theme { $name }
 ed-quick-settings-ui-scale = UI scale
 
 # radial_menu.rs
+ed-radial-menu-cancel-center = Cancel
+
+# radial_menu.rs
 ed-radial-menu-copy = Copy
 
 # radial_menu.rs
@@ -15445,6 +19758,12 @@ ed-radial-menu-frame = Frame selection
 
 # radial_menu.rs
 ed-radial-menu-redo = Redo
+
+# radial_menu.rs
+ed-radial-menu-sector-disabled = Radial menu: { $command } (unavailable)
+
+# radial_menu.rs
+ed-radial-menu-sector-spoken = Radial menu: { $command }
 
 # radial_menu.rs
 ed-radial-menu-undo = Undo
@@ -15466,6 +19785,9 @@ ed-ragdoll-panel-flexes-backward-knee = flexes backward (knee)
 
 # ragdoll_panel.rs
 ed-ragdoll-panel-gizmo = Gizmo
+
+# ragdoll_panel.rs
+ed-ragdoll-panel-header-detail = physics asset: bodies · joints · limits
 
 # ragdoll_panel.rs
 ed-ragdoll-panel-humanoid-from-rig = Humanoid from rig
@@ -15490,6 +19812,9 @@ ed-ragdoll-panel-open = Open
 
 # ragdoll_panel.rs
 ed-ragdoll-panel-open-a-ragdoll-ron-or = Open a .ragdoll.ron or start a new one.
+
+# ragdoll_panel.rs
+ed-ragdoll-panel-ragdoll = Ragdoll
 
 # ragdoll_panel.rs
 ed-ragdoll-panel-redo = Redo
@@ -15653,8 +19978,11 @@ ed-remote-world-select-an-entity-in-the = Select an entity in the Outliner.
 # remote_world.rs
 ed-remote-world-source = Source
 
+# remote_world.rs
+ed-remote-world-variant-hover = Choosing another variant starts its fields at their defaults
+
 # rename_many.rs
-ed-rename-many-agent-error = Agent: error code { $code }
+ed-rename-many-agent-error-code = Agent error code: { $code }
 
 # rename_many.rs
 ed-rename-many-case = Case
@@ -15812,8 +20140,98 @@ ed-render-out-job-size = Size
 # render_out_job.rs
 ed-render-out-job-to-the-end = to the end
 
+# render_queue_panel.rs
+ed-render-queue-panel-add-hint = assets/cine/intro.seq.ron or .render_job.ron
+
+# render_queue_panel.rs
+ed-render-queue-panel-add-path = Sequence or render job path
+
+# render_queue_panel.rs
+ed-render-queue-panel-empty-hint = Queue is empty. Add a .seq.ron or .render_job.ron above, or drag sequence assets here.
+
+# render_queue_panel.rs
+ed-render-queue-panel-enable-job = Enable job { $name }
+
+# render_queue_panel.rs
+ed-render-queue-panel-file-hint = assets/cine/batch.render_queue.ron
+
+# render_queue_panel.rs
+ed-render-queue-panel-file-path = Render queue file path
+
+# render_queue_panel.rs
+ed-render-queue-panel-format = Format
+
+# render_queue_panel.rs
+ed-render-queue-panel-frames = Frames
+
+# render_queue_panel.rs
+ed-render-queue-panel-job-name = Name
+
+# render_queue_panel.rs
+ed-render-queue-panel-job-name-a11y = Job name
+
+# render_queue_panel.rs
+ed-render-queue-panel-level = Level (optional)
+
+# render_queue_panel.rs
+ed-render-queue-panel-level-a11y = Optional level path for headless run
+
+# render_queue_panel.rs
+ed-render-queue-panel-level-hint = assets/levels/main.level.ron
+
+# render_queue_panel.rs
+ed-render-queue-panel-open-tip = Open the Render Queue panel to queue and batch-render multiple sequences
+
+# render_queue_panel.rs
+ed-render-queue-panel-out-folder = Output folder
+
+# render_queue_panel.rs
+ed-render-queue-panel-out-folder-a11y = Job output folder
+
+# render_queue_panel.rs
+ed-render-queue-panel-overrides-heading = Job #{ $num } overrides
+
+# render_queue_panel.rs
+ed-render-queue-panel-pattern = File pattern
+
+# render_queue_panel.rs
+ed-render-queue-panel-pattern-a11y = Output file name pattern
+
+# render_queue_panel.rs
+ed-render-queue-panel-separate-process = Separate process
+
+# render_queue_panel.rs
+ed-render-queue-panel-separate-process-a11y = Run render queue in separate process
+
+# render_queue_panel.rs
+ed-render-queue-panel-size = Size
+
+# render_queue_panel.rs
+ed-render-queue-panel-summary-line = Queue { $state }: { $done } done, { $failed } failed, { $cancelled } cancelled
+
+# render_queue_panel.rs
+ed-render-queue-panel-title = Render Queue
+
+# render_queue_panel.rs
+ed-render-queue-panel-unsaved-badge = (unsaved)
+
+# render_queue_panel.rs
+ed-render-queue-panel-whole = to the end
+
 # review_notes.rs
 ed-review-notes-author = Author: { $mine }
+
+# review_notes.rs
+ed-review-notes-filter-all = all
+
+# review_notes.rs
+ed-review-notes-filter-mine = mine
+
+# review_notes.rs
+ed-review-notes-filter-open = open
+
+# review_notes.rs
+ed-review-notes-filter-resolved = resolved
 
 # review_notes.rs
 ed-review-notes-new-note = New note
@@ -15864,6 +20282,18 @@ ed-rig-graph-panel-file = File
 ed-rig-graph-panel-follows-weight = { $name }: { $on } follows { $target } (weight { $weight }, { $state })
 
 # rig_graph_panel/panel.rs
+ed-rig-graph-panel-key-pose = Key pose
+
+# rig_graph_panel/panel.rs
+ed-rig-graph-panel-key-pose-hint = Key the joints the pose changed into the clip at its time (K)
+
+# rig_graph_panel/gesture.rs
+ed-rig-graph-panel-key-unchanged = Nothing to key: the pose matches { $clip } at { $time } s
+
+# rig_graph_panel/gesture.rs
+ed-rig-graph-panel-keyed = Keyed { $count } joints on { $clip } at { $time } s
+
+# rig_graph_panel/panel.rs
 ed-rig-graph-panel-last-chain-residual-m = last chain residual { $residual } m
 
 # rig_graph_panel/panel.rs
@@ -15898,6 +20328,12 @@ ed-rig-graph-panel-open-a-riggraph-ron-or = Open a .riggraph.ron or start a new 
 
 # rig_graph_panel/panel.rs
 ed-rig-graph-panel-pose = pose { $hash }
+
+# rig_graph_panel/panel.rs
+ed-rig-graph-panel-pose-in-viewport = Pose in level viewport
+
+# rig_graph_panel/panel.rs
+ed-rig-graph-panel-pose-in-viewport-hint = Draw the controls in the level viewport: drag to move or turn, Shift-drag turns a root, Alt-click picks the control behind, double-click a bone for its chain's effector, Esc cancels a drag, Tab switches FK and IK, K keys the pose
 
 # rig_graph_panel/panel.rs
 ed-rig-graph-panel-preset-name = preset name
@@ -15973,6 +20409,9 @@ ed-samples-browser-name = Name
 
 # samples_browser.rs
 ed-samples-browser-name-of-the-copy = Name of the copy
+
+# samples_browser.rs
+ed-samples-browser-new-projects-use-the-published-engine = A new project uses the published engine release at this editor's version.
 
 # samples_browser.rs
 ed-samples-browser-no-engine-checkout-was-found = No engine checkout was found: only the project templates are listed.
@@ -16126,6 +20565,9 @@ ed-selection-forward-alt-right = Forward (Alt+Right)
 
 # selection.rs
 ed-selection-no-selection-recorded-yet = No selection recorded yet
+
+# selection.rs
+ed-selection-show-the-inspector-history-list = Show the list of what the Inspector showed
 
 # seq_curve_panel.rs
 ed-seq-curve-panel-a-take-could-not-be = A take could not be saved.
@@ -16407,6 +20849,9 @@ ed-seq-timeline-delete-marker = Delete marker
 ed-seq-timeline-drop = Drop
 
 # seq_timeline.rs
+ed-seq-timeline-effect-capped = Cap
+
+# seq_timeline.rs
 ed-seq-timeline-end = Section end
 
 # seq_timeline.rs
@@ -16435,6 +20880,9 @@ ed-seq-timeline-filter-kind-bool = Bool
 
 # seq_timeline/filter.rs
 ed-seq-timeline-filter-kind-clip = Clip
+
+# seq_timeline/filter.rs
+ed-seq-timeline-filter-kind-effect = Effect
 
 # seq_timeline/filter.rs
 ed-seq-timeline-filter-kind-event = Event
@@ -16573,6 +21021,9 @@ ed-seq-timeline-set-the-play-range-s = Set the play range's start at the playhea
 
 # seq_timeline.rs
 ed-seq-timeline-set-the-play-range-s-2 = Set the play range's end at the playhead
+
+# seq_timeline.rs
+ed-seq-timeline-shot-thumb-stale = Stale
 
 # seq_timeline.rs
 ed-seq-timeline-snap = Snap
@@ -16786,6 +21237,24 @@ ed-seq-tracks-up = Up
 
 # seq_tracks/restore.rs
 ed-seq-tracks-when-the-sequence-stops-put = When the sequence stops, put back the values its tracks overwrote (the file's restore_on_stop)
+
+# sessions_panel.rs
+ed-sessions-panel-group-my-other-launches = My other launches
+
+# sessions_panel.rs
+ed-sessions-panel-group-other-users = Other users
+
+# sessions_panel.rs
+ed-sessions-panel-group-standalone = Standalone
+
+# sessions_panel.rs
+ed-sessions-panel-group-this-editor = This editor
+
+# sessions_panel.rs
+ed-sessions-panel-host-port = host:port
+
+# sessions_panel.rs
+ed-sessions-panel-tracy-missing = build without Tracy; relaunch with Profiling: Tracy
 
 # shell.rs
 ed-shell-agent-attention = Agent attention: { $count }
@@ -17259,6 +21728,12 @@ ed-smart-object-panel-recent-messages = Recent messages
 
 # smart_object_panel.rs
 ed-smart-object-panel-release = Release
+
+# smart_object_panel.rs
+ed-smart-object-panel-slot-counts = { $total } slots: { $free } free, { $claimed } claimed, { $in_use } in use, { $off } off
+
+# smart_object_panel.rs
+ed-smart-object-panel-smart-objects = Smart Objects
 
 # sprite_clip_editor/panel.rs
 ed-sprite-clip-editor-add-row-btn = Add row
@@ -17756,6 +22231,9 @@ ed-state-tree-editor-tree-fields-ambient-tasks-includes = Tree: fields, ambient 
 ed-state-tree-editor-undo = Undo
 
 # state_tree_editor/panel.rs
+ed-state-tree-editor-unsaved = unsaved
+
+# state_tree_editor/panel.rs
 ed-state-tree-editor-up = up
 
 # state_tree_editor/panel.rs
@@ -17795,6 +22273,9 @@ ed-state-tree-panel-send-event = Send event
 ed-state-tree-panel-skip = skip
 
 # state_tree_panel.rs
+ed-state-tree-panel-state-trees = State Trees
+
+# state_tree_panel.rs
 ed-state-tree-panel-states-and-transitions = States and transitions
 
 # state_tree_panel.rs
@@ -17802,6 +22283,9 @@ ed-state-tree-panel-this-entity-has-no-blackboard = This entity has no Blackboar
 
 # state_tree_panel.rs
 ed-state-tree-panel-trace = Trace
+
+# state_tree_panel.rs
+ed-state-tree-panel-trees-count = { $count } trees
 
 # system_info.rs
 ed-system-info-bug-report-failed = Bug report not written: { $error }
@@ -17910,6 +22394,9 @@ ed-tables-panel-file-to-import-or-export = file to import or export
 
 # tables_panel.rs
 ed-tables-panel-grid = Grid
+
+# tables_panel.rs
+ed-tables-panel-header-detail = curve tables · choosers · data tables
 
 # tables_panel/exchange.rs
 ed-tables-panel-import = Import…
@@ -18041,6 +22528,9 @@ ed-tables-panel-source-file = Source: { $file }
 ed-tables-panel-source-missing = The source file is missing
 
 # tables_panel.rs
+ed-tables-panel-tables = Tables
+
+# tables_panel.rs
 ed-tables-panel-tables-falloff-curves-ron = tables/falloff.curves.ron
 
 # tables_panel.rs
@@ -18078,6 +22568,141 @@ ed-tables-panel-wrap = wrap
 
 # tables_panel/exchange.rs
 ed-tables-panel-write-the-open-table-to = Write the open table to the file (regia table to-csv, to-json, to-ron)
+
+# tag_manager/panel.rs
+ed-tag-manager-add = Add tag
+
+# tag_manager/panel.rs
+ed-tag-manager-add-child = Add child
+
+# tag_manager/panel.rs
+ed-tag-manager-add-tag = Add tag
+
+# tag_manager/panel.rs
+ed-tag-manager-added = Added { $name }.
+
+# tag_manager/panel.rs
+ed-tag-manager-child = New child name
+
+# tag_manager/panel.rs
+ed-tag-manager-child-hint = Child
+
+# tag_manager/panel.rs
+ed-tag-manager-cleaned = Cleaned the tags of { $count } entities.
+
+# tag_manager/panel.rs
+ed-tag-manager-cleanup = Clean up
+
+# tag_manager/panel.rs
+ed-tag-manager-collapse = Collapse { $name }
+
+# tag_manager/panel.rs
+ed-tag-manager-comment = Tag comment
+
+# tag_manager/panel.rs
+ed-tag-manager-comment-hint = What the tag means
+
+# tag_manager/panel.rs
+ed-tag-manager-commented = Saved the comment of { $name }.
+
+# tag_manager/panel.rs
+ed-tag-manager-delete = Delete
+
+# tag_manager/panel.rs
+ed-tag-manager-delete-anyway = Delete anyway
+
+# tag_manager/panel.rs
+ed-tag-manager-delete-anyway-tip = Level entities lose the tag; data files keep it and load it as an unknown tag.
+
+# tag_manager/panel.rs
+ed-tag-manager-delete-needs-usages = Find the usages first.
+
+# tag_manager/panel.rs
+ed-tag-manager-deleted = Deleted { $name }.
+
+# tag_manager/panel.rs
+ed-tag-manager-duplicate = Declared in more than one table: { $files }
+
+# tag_manager/panel.rs
+ed-tag-manager-expand = Expand { $name }
+
+# tag_manager/panel.rs
+ed-tag-manager-find-unknown = Find unknown tags
+
+# tag_manager/panel.rs
+ed-tag-manager-find-usages = Find usages
+
+# tag_manager/panel.rs
+ed-tag-manager-fix-references = Fix references in data files
+
+# tag_manager/panel.rs
+ed-tag-manager-implicit = (parent)
+
+# tag_manager/panel.rs
+ed-tag-manager-job-failed = The background search stopped.
+
+# tag_manager/panel.rs
+ed-tag-manager-keep-redirect = Keep the old name as a redirect
+
+# tag_manager/panel.rs
+ed-tag-manager-loading = Loading tags…
+
+# tag_manager/panel.rs
+ed-tag-manager-new-tag = New tag name
+
+# tag_manager/panel.rs
+ed-tag-manager-new-tag-hint = New.Tag.Name
+
+# tag_manager/panel.rs
+ed-tag-manager-no-project = Open a project to manage its tags.
+
+# tag_manager/panel.rs
+ed-tag-manager-no-unknown = The level holds no unknown tags.
+
+# tag_manager/panel.rs
+ed-tag-manager-pick = Select a tag to edit it.
+
+# tag_manager/panel.rs
+ed-tag-manager-redirected-from = Renamed from { $old }
+
+# tag_manager/panel.rs
+ed-tag-manager-remove-tag = Remove { $name }
+
+# tag_manager/panel.rs
+ed-tag-manager-rename = Rename
+
+# tag_manager/panel.rs
+ed-tag-manager-rename-to = New name
+
+# tag_manager/panel.rs
+ed-tag-manager-renamed = Renamed { $old } to { $new }.
+
+# tag_manager/panel.rs
+ed-tag-manager-rescan = Rescan
+
+# tag_manager/panel.rs
+ed-tag-manager-save-comment = Save comment
+
+# tag_manager/panel.rs
+ed-tag-manager-search = Search tags
+
+# tag_manager/panel.rs
+ed-tag-manager-search-hint = Search tags
+
+# tag_manager/panel.rs
+ed-tag-manager-summary = { $tags } tags in { $tables } tables
+
+# tag_manager/panel.rs
+ed-tag-manager-title = Gameplay tags
+
+# tag_manager/panel.rs
+ed-tag-manager-unknown-row = Entity { $entity }: { $tags }
+
+# tag_manager/panel.rs
+ed-tag-manager-unknown-tag = { $name } is not declared
+
+# tag_manager/panel.rs
+ed-tag-manager-usage-count = { $files } uses in data files, { $entities } level entities
 
 # tasks.rs
 ed-tasks-cancel = Cancel
@@ -18220,6 +22845,15 @@ ed-terrain-layers-strokes-write-this-layer = Strokes write this layer
 # terrain_layers.rs
 ed-terrain-layers-weights-at-0-0-sum = Weights at (0, 0): { $n } { $n2 } { $n3 } (sum { $n4 })
 
+# terrain_mask.rs
+ed-terrain-mask-active-count = Active mask: { $masked } / { $total } samples (Shift subtracts).
+
+# terrain_mask.rs
+ed-terrain-mask-heading = Region mask
+
+# terrain_mask.rs
+ed-terrain-mask-inactive = No mask active: sculpt and paint affect the whole terrain.
+
 # terrain_overview_job.rs
 ed-terrain-overview-job-bake-overview = Bake overview
 
@@ -18311,6 +22945,9 @@ ed-terrain-panel-brush-image-filter = Image
 ed-terrain-panel-brush-image-none = No image: strokes use the plain shape until one is loaded.
 
 # terrain_panel.rs
+ed-terrain-panel-brush-mode = Mode
+
+# terrain_panel.rs
 ed-terrain-panel-brush-pattern-scale = Pattern size
 
 # terrain_panel.rs
@@ -18347,6 +22984,30 @@ ed-terrain-panel-channel-luminance = Luminance
 ed-terrain-panel-channel-red = Red
 
 # terrain_panel.rs
+ed-terrain-panel-erosion-iterations = Iterations
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-iterations-hint = Number of erosion passes run per stroke.
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-rain = Rain
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-rain-hint = Initial water volume per droplet.
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-sediment = Sediment
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-sediment-hint = Sediment carrying capacity multiplier.
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-talus = Talus slope
+
+# terrain_panel.rs
+ed-terrain-panel-erosion-talus-hint = Height difference per cell above which material slides downhill.
+
+# terrain_panel.rs
 ed-terrain-panel-export = Export
 
 # terrain_panel.rs
@@ -18354,6 +23015,18 @@ ed-terrain-panel-falloff = Falloff
 
 # terrain_panel.rs
 ed-terrain-panel-falloff-curve = Falloff curve
+
+# terrain_panel.rs
+ed-terrain-panel-falloff-linear = Linear
+
+# terrain_panel.rs
+ed-terrain-panel-falloff-smooth = Smooth
+
+# terrain_panel.rs
+ed-terrain-panel-falloff-sphere = Sphere
+
+# terrain_panel.rs
+ed-terrain-panel-falloff-tip = Tip
 
 # terrain_panel.rs
 ed-terrain-panel-file = File
@@ -18393,6 +23066,51 @@ ed-terrain-panel-length = Length
 
 # terrain_panel.rs
 ed-terrain-panel-level-terrain = Level terrain
+
+# terrain_panel.rs
+ed-terrain-panel-mask-strength-hint = Region mask brush opacity; hold Shift to subtract from the mask.
+
+# terrain_panel.rs
+ed-terrain-panel-mode-assign = Assign
+
+# terrain_panel.rs
+ed-terrain-panel-mode-flatten = Flatten
+
+# terrain_panel.rs
+ed-terrain-panel-mode-grass-density = Grass density
+
+# terrain_panel.rs
+ed-terrain-panel-mode-hole = Hole
+
+# terrain_panel.rs
+ed-terrain-panel-mode-hydraulic-erosion = Hydraulic erosion
+
+# terrain_panel.rs
+ed-terrain-panel-mode-lower = Lower
+
+# terrain_panel.rs
+ed-terrain-panel-mode-mask = Region mask
+
+# terrain_panel.rs
+ed-terrain-panel-mode-noise = Noise
+
+# terrain_panel.rs
+ed-terrain-panel-mode-paint = Paint layer
+
+# terrain_panel.rs
+ed-terrain-panel-mode-raise = Raise
+
+# terrain_panel.rs
+ed-terrain-panel-mode-ramp = Ramp
+
+# terrain_panel.rs
+ed-terrain-panel-mode-scatter = Scatter
+
+# terrain_panel.rs
+ed-terrain-panel-mode-smooth = Smooth
+
+# terrain_panel.rs
+ed-terrain-panel-mode-thermal-erosion = Thermal erosion
 
 # terrain_panel.rs
 ed-terrain-panel-new-terrain = New terrain…
@@ -18560,10 +23278,181 @@ ed-terrain-spline-select-a-spline = Select a spline entity to use it as a road o
 ed-terrain-spline-width = Width
 
 # tests_panel.rs
+ed-tests-panel-accept = Accept as reference
+
+# tests_panel.rs
+ed-tests-panel-cancel = Cancel
+
+# tests_panel.rs
+ed-tests-panel-check = Select { $name }
+
+# tests_panel.rs
+ed-tests-panel-clear-selection = Clear selection
+
+# tests_panel.rs
+ed-tests-panel-collapse = Collapse { $name }
+
+# tests_panel.rs
+ed-tests-panel-copy = Copy selected
+
+# tests_panel.rs
+ed-tests-panel-counts = { $warnings } warnings, { $errors } errors
+
+# tests_panel.rs
+ed-tests-panel-current = Running { $test }: { $step }
+
+# tests_panel.rs
+ed-tests-panel-delete-preset = Delete preset
+
+# tests_panel.rs
+ed-tests-panel-duration-ms = { $ms } ms
+
+# tests_panel.rs
+ed-tests-panel-expand = Expand { $name }
+
+# tests_panel.rs
+ed-tests-panel-export-csv = Export CSV
+
+# tests_panel.rs
+ed-tests-panel-export-disabled = Run the tests and show at least one to export
+
+# tests_panel.rs
+ed-tests-panel-filter = Filter tests
+
+# tests_panel.rs
+ed-tests-panel-filter-hint = name, tag:smoke, -excluded
+
+# tests_panel.rs
 ed-tests-panel-frames = { $name } { $verdict } ({ $frames } frames)
 
 # tests_panel.rs
+ed-tests-panel-group-by = Group: { $group }
+
+# tests_panel.rs
+ed-tests-panel-group-level = Level
+
+# tests_panel.rs
+ed-tests-panel-group-path = Path
+
+# tests_panel.rs
+ed-tests-panel-group-result = Result
+
+# tests_panel.rs
+ed-tests-panel-group-tag = Tag
+
+# tests_panel.rs
+ed-tests-panel-has-warnings = Has warnings
+
+# tests_panel.rs
+ed-tests-panel-isolated = Reload level per test
+
+# tests_panel.rs
+ed-tests-panel-missing = Missing tests: { $names }
+
+# tests_panel.rs
+ed-tests-panel-no-tests-listed = No tests listed. Press Refresh to look for the project's tests.
+
+# tests_panel.rs
+ed-tests-panel-overwrite = Replace
+
+# tests_panel.rs
+ed-tests-panel-overwrite-ask = Replace preset { $name }?
+
+# tests_panel.rs
+ed-tests-panel-preset-name = Preset name
+
+# tests_panel.rs
+ed-tests-panel-preset-saved = Preset { $name } saved
+
+# tests_panel.rs
+ed-tests-panel-presets = Presets
+
+# tests_panel.rs
+ed-tests-panel-progress = { $done } / { $total } · { $elapsed } s of ~{ $estimate } s · repetition { $repetition }
+
+# tests_panel.rs
 ed-tests-panel-refresh = Refresh
+
+# tests_panel.rs
+ed-tests-panel-repeat = Repeat
+
+# tests_panel.rs
+ed-tests-panel-run-all = Run all
+
+# tests_panel.rs
+ed-tests-panel-run-selected = Run selected
+
+# tests_panel.rs
+ed-tests-panel-save-preset = Save preset
+
+# tests_panel.rs
+ed-tests-panel-screenshots = Screenshots
+
+# tests_panel.rs
+ed-tests-panel-select-visible = Select visible
+
+# tests_panel.rs
+ed-tests-panel-shot-failed = Differs from the reference
+
+# tests_panel.rs
+ed-tests-panel-shot-numbers = { $global } % of pixels differ; worst block { $local } %
+
+# tests_panel.rs
+ed-tests-panel-shot-passed = Matches the reference
+
+# tests_panel.rs
+ed-tests-panel-shot-review = Needs review: no reference yet
+
+# tests_panel.rs
+ed-tests-panel-status-errored = Errored
+
+# tests_panel.rs
+ed-tests-panel-status-failed = Failed
+
+# tests_panel.rs
+ed-tests-panel-status-not-run = Not run
+
+# tests_panel.rs
+ed-tests-panel-status-passed = Passed
+
+# tests_panel.rs
+ed-tests-panel-status-skipped = Skipped
+
+# tests_panel.rs
+ed-tests-panel-stop = Stop
+
+# tests_panel.rs
+ed-tests-panel-stop-hint = Finish the current test, then stop; the rest stay not run
+
+# tests_panel.rs
+ed-tests-panel-stop-on-failure = Stop on first failure
+
+# texture_targets.rs
+ed-texture-targets-dims = { $width }×{ $height } · { $mips } mips
+
+# texture_targets.rs
+ed-texture-targets-disk = On disk
+
+# texture_targets.rs
+ed-texture-targets-format = Format
+
+# texture_targets.rs
+ed-texture-targets-heading = Size per platform target
+
+# texture_targets.rs
+ed-texture-targets-memory = In memory
+
+# texture_targets.rs
+ed-texture-targets-none = No platform targets are enabled (Project settings ▸ Platforms).
+
+# texture_targets.rs
+ed-texture-targets-row = { $target }: { $format }, { $width }×{ $height }, { $memory } in memory, { $disk } on disk
+
+# texture_targets.rs
+ed-texture-targets-size = Size
+
+# texture_targets.rs
+ed-texture-targets-target = Target
 
 # theme_gallery.rs
 ed-theme-gallery-live-widget-gallery = Live widget gallery
@@ -18636,6 +23525,9 @@ ed-theme-panel-open-a-built-in-theme = Open a built-in theme, or start a child o
 
 # theme_panel.rs
 ed-theme-panel-open-file = Open file
+
+# theme_panel.rs
+ed-theme-panel-open-theme = Open theme…
 
 # theme_panel.rs
 ed-theme-panel-path-to-my-theme-ron = path/to/my.theme.ron
@@ -19112,6 +24004,12 @@ ed-ui-designer-panel-match-width = Match width
 ed-ui-designer-panel-matching-rules = Matching rules
 
 # ui_designer_panel.rs
+ed-ui-designer-panel-measure-repeat-rows-hint = Measure each auto-height list repeat row from its sample content (preview only)
+
+# ui_designer_panel.rs
+ed-ui-designer-panel-measure-rows = Measure rows
+
+# ui_designer_panel.rs
 ed-ui-designer-panel-mixed-the-first-node-s = mixed (the first node's value shown): { $n }
 
 # ui_designer_panel.rs
@@ -19553,6 +24451,9 @@ ed-ui-theme-preview-theme = Theme
 ed-ui-theme-preview-theme-game = Game's own
 
 # universal_search.rs
+ed-universal-search-apply-while-browsing-alt-a = Apply while browsing (Alt+A): select entities and show assets in the Inspector as the highlight moves
+
+# universal_search.rs
 ed-universal-search-assets-title = Assets
 
 # universal_search.rs
@@ -19569,6 +24470,9 @@ ed-universal-search-describe-asset = Describe the asset in words
 
 # universal_search.rs
 ed-universal-search-entities-title = Entities
+
+# universal_search.rs
+ed-universal-search-grid-view-alt-g = Grid view (Alt+G): asset results as thumbnails
 
 # universal_search.rs
 ed-universal-search-meaning-computing = Computing meaning: { $done } of { $total } assets
@@ -19610,6 +24514,9 @@ ed-universal-search-none-yet = None yet
 ed-universal-search-prefix-searches-only-these = Prefix { $prefix } searches only these
 
 # universal_search.rs
+ed-universal-search-recent = Recent
+
+# universal_search.rs
 ed-universal-search-save-search = Save search
 
 # universal_search.rs
@@ -19631,7 +24538,7 @@ ed-universal-search-share-with-the-project = Share with the project
 ed-universal-search-type-to-search-or-start = Type to search, or start with a: e: c: s: m: d: to list one provider
 
 # universal_search.rs
-ed-universal-search-up-down-preview-enter-open = Up/Down: preview   Enter: open   Esc: close and restore   Tab: complete
+ed-universal-search-up-down-preview-enter-open-alt = Up/Down: preview   Enter: open   Esc: close and restore   Tab: complete   Alt+A: apply while browsing   Alt+G: grid
 
 # utility_editor/panel.rs
 ed-utility-editor-a-detutility-ron-catalogue-runs = A .detutility.ron catalogue runs inside the host's lockstep sim; its live view comes from the sim's explain call. Use the preview to score typed-in inputs.
@@ -19780,14 +24687,326 @@ ed-utility-panel-agent-error-code = Agent error code: { $n }
 # utility_panel.rs
 ed-utility-panel-click-the-panel-or-press = Click the panel or press Tab to reach it; Escape returns to the editor.
 
+# uv_editor/panel.rs
+ed-uv-editor-align-bottom = Bottom
+
+# uv_editor/panel.rs
+ed-uv-editor-align-ch = Ctr H
+
+# uv_editor/panel.rs
+ed-uv-editor-align-cv = Ctr V
+
+# uv_editor/panel.rs
+ed-uv-editor-align-left = Left
+
+# uv_editor/panel.rs
+ed-uv-editor-align-right = Right
+
+# uv_editor/panel.rs
+ed-uv-editor-align-top = Top
+
+# uv_editor/panel.rs
+ed-uv-editor-anchor-last = Anchor: Last
+
+# uv_editor/panel.rs
+ed-uv-editor-anchor-sel = Anchor: Selection
+
+# uv_editor/panel.rs
+ed-uv-editor-anchor-tile = Anchor: Tile
+
+# uv_editor/panel.rs
+ed-uv-editor-angle-label = Angle°:
+
+# uv_editor/panel.rs
+ed-uv-editor-auto-unwrap = Auto Unwrap
+
+# uv_editor/panel.rs
+ed-uv-editor-auto-unwrap-bg = Auto Unwrap (Async)
+
+# uv_editor/panel.rs
+ed-uv-editor-cancel-unwrap = Cancel
+
+# uv_editor/panel.rs
+ed-uv-editor-canvas-name = 2D UV Layout Canvas
+
+# uv_editor/panel.rs
+ed-uv-editor-channel-add = Add
+
+# uv_editor/panel.rs
+ed-uv-editor-channel-copy = Copy
+
+# uv_editor/panel.rs
+ed-uv-editor-channel-delete = Delete
+
+# uv_editor/panel.rs
+ed-uv-editor-channel-nth = UV{ $idx }
+
+# uv_editor/panel.rs
+ed-uv-editor-channel-render = UV0 (Render)
+
+# uv_editor/panel.rs
+ed-uv-editor-channel-set-render = Set Render
+
+# uv_editor/panel.rs
+ed-uv-editor-channels-heading = Channels:
+
+# uv_editor/panel.rs
+ed-uv-editor-checker-density = Density:
+
+# uv_editor/panel.rs
+ed-uv-editor-checker-preview = 3D Checker
+
+# uv_editor/panel.rs
+ed-uv-editor-clear-previews = Clear Previews
+
+# uv_editor/panel.rs
+ed-uv-editor-clear-seams = Clear
+
+# uv_editor/panel.rs
+ed-uv-editor-convert-model = Convert to model document
+
+# uv_editor/panel.rs
+ed-uv-editor-cut = Cut
+
+# uv_editor/panel.rs
+ed-uv-editor-dist-h = Dist H
+
+# uv_editor/panel.rs
+ed-uv-editor-dist-hc = Ctr H
+
+# uv_editor/panel.rs
+ed-uv-editor-dist-v = Dist V
+
+# uv_editor/panel.rs
+ed-uv-editor-dist-vc = Ctr V
+
+# uv_editor/panel.rs
+ed-uv-editor-empty-hint = Open a .model.ron or mesh asset via Edit UV layout in the Content Browser, or create a model in Modeling mode.
+
+# uv_editor/panel.rs
+ed-uv-editor-empty-title = No model document is open in the UV Editor.
+
+# uv_editor/panel.rs
+ed-uv-editor-frame-all = Frame All (A)
+
+# uv_editor/panel.rs
+ed-uv-editor-frame-sel = Frame Sel (F)
+
+# uv_editor/panel.rs
+ed-uv-editor-lightmap-note = (Lightmap UV2 is baker-owned and not edited here)
+
+# uv_editor/panel.rs
+ed-uv-editor-margin-label = Margin:
+
+# uv_editor/panel.rs
+ed-uv-editor-mark-seams = Mark
+
+# uv_editor/panel.rs
+ed-uv-editor-mode-edge = Edge
+
+# uv_editor/panel.rs
+ed-uv-editor-mode-island = Island
+
+# uv_editor/panel.rs
+ed-uv-editor-mode-mesh = Mesh
+
+# uv_editor/panel.rs
+ed-uv-editor-mode-triangle = Tri
+
+# uv_editor/panel.rs
+ed-uv-editor-mode-vertex = Vertex
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-apply = Pack Islands
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-fit = Fit
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-keep-tile = Keep Tile
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-mirror = Mirror
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-repack = Repack
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-rescale = Rescale
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-rotate = Rotate
+
+# uv_editor/panel.rs
+ed-uv-editor-pack-stack = Stack
+
+# uv_editor/panel.rs
+ed-uv-editor-pivot-custom = Pivot: Custom
+
+# uv_editor/panel.rs
+ed-uv-editor-pivot-island = Pivot: Islands
+
+# uv_editor/panel.rs
+ed-uv-editor-pivot-origin = Pivot: Origin
+
+# uv_editor/panel.rs
+ed-uv-editor-pivot-sel = Pivot: Sel
+
+# uv_editor/panel.rs
+ed-uv-editor-proj-box = Box
+
+# uv_editor/panel.rs
+ed-uv-editor-proj-cylinder = Cylinder
+
+# uv_editor/panel.rs
+ed-uv-editor-proj-fit = Fit
+
+# uv_editor/panel.rs
+ed-uv-editor-proj-planar = Planar
+
+# uv_editor/panel.rs
+ed-uv-editor-project-apply = Project
+
+# uv_editor/panel.rs
+ed-uv-editor-readonly-banner = Read-only imported mesh preview. Convert to a model document to edit and save UVs.
+
+# uv_editor/panel.rs
+ed-uv-editor-save = Save
+
+# uv_editor/panel.rs
+ed-uv-editor-save-dirty = Save *
+
+# uv_editor/panel.rs
+ed-uv-editor-save-path-label = Model path:
+
+# uv_editor/panel.rs
+ed-uv-editor-seams-from-islands = From Islands
+
+# uv_editor/panel.rs
+ed-uv-editor-section-align = Align & Distribute
+
+# uv_editor/panel.rs
+ed-uv-editor-section-pack = Pack
+
+# uv_editor/panel.rs
+ed-uv-editor-section-seams = Seams & Split
+
+# uv_editor/panel.rs
+ed-uv-editor-section-transform = Transform
+
+# uv_editor/panel.rs
+ed-uv-editor-section-unwrap = Unwrap & Project
+
+# uv_editor/panel.rs
+ed-uv-editor-select-label = Select:
+
+# uv_editor/panel.rs
+ed-uv-editor-sew = Sew
+
+# uv_editor/panel.rs
+ed-uv-editor-split-bowties = Split Bowties
+
+# uv_editor/panel.rs
+ed-uv-editor-split-tris = Split Tris
+
+# uv_editor/panel.rs
+ed-uv-editor-stats-line = Islands: { $islands } | Seams: { $seams } | Stretch: { $stretch } | Overlap: { $overlap } | Bowties: { $bowties }
+
+# uv_editor/panel.rs
+ed-uv-editor-tiles-line = Tiles: { $tiles }
+
+# uv_editor/panel.rs
+ed-uv-editor-toggle-grid = Grid
+
+# uv_editor/panel.rs
+ed-uv-editor-toggle-overlap = Overlap
+
+# uv_editor/panel.rs
+ed-uv-editor-toggle-rulers = Rulers
+
+# uv_editor/panel.rs
+ed-uv-editor-toggle-seams = Seams
+
+# uv_editor/panel.rs
+ed-uv-editor-toggle-snap = Snap
+
+# uv_editor/panel.rs
+ed-uv-editor-toggle-stretch = Stretch
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-abs = Abs
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-apply = Apply
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-du = U:
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-dv = V:
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-rot = Rot°:
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-su = sU:
+
+# uv_editor/panel.rs
+ed-uv-editor-tx-sv = sV:
+
+# uv_editor/panel.rs
+ed-uv-editor-unwrap-angle = Angle
+
+# uv_editor/panel.rs
+ed-uv-editor-unwrap-conformal = Conformal
+
+# uv_editor/panel.rs
+ed-uv-editor-unwrap-fast = Fast
+
+# uv_editor/panel.rs
+ed-uv-editor-unwrap-keep-seams = Unwrap (Keep Seams)
+
 # vcs/panel.rs
 ed-vcs-all-history = All history
+
+# vcs/panel.rs
+ed-vcs-already-up-to-date-with = Already up to date with { $branch }
+
+# vcs/panel.rs
+ed-vcs-amend = Amend
+
+# vcs/panel.rs
+ed-vcs-amend-keeping-its-message = Replace the last commit with its changes plus the staged ones, keeping its message?
+
+# vcs/panel.rs
+ed-vcs-amend-last-commit = Amend last commit…
+
+# vcs/panel.rs
+ed-vcs-amend-with-the-message-above = Replace the last commit with its changes plus the staged ones, with the message above?
+
+# vcs/panel.rs
+ed-vcs-amended-the-last-commit = Amended the last commit: { $id }
+
+# vcs/panel.rs
+ed-vcs-applied-stash-entry = Applied stash entry { $index }
+
+# vcs/panel.rs
+ed-vcs-apply = Apply
+
+# vcs/panel.rs
+ed-vcs-author-email = Author email
+
+# vcs/panel.rs
+ed-vcs-author-name = Author name
 
 # vcs/panel.rs
 ed-vcs-binary-file-changed-before-after = Binary file changed: { $n } before, { $n2 } after.
 
 # vcs/panel.rs
 ed-vcs-branch = Branch
+
+# vcs/panel.rs
+ed-vcs-bring-back-stash-entry = Bring back stash entry { $index }; it stays in the list
 
 # vcs/locks.rs
 ed-vcs-cancel = Cancel
@@ -19817,6 +25036,24 @@ ed-vcs-committed-and-still-locked-by = Committed and still locked by you: { $n }
 ed-vcs-create-branch = Create branch
 
 # vcs/panel.rs
+ed-vcs-delete = Delete
+
+# vcs/panel.rs
+ed-vcs-delete-anyway = Delete anyway
+
+# vcs/panel.rs
+ed-vcs-delete-branch = Delete branch…
+
+# vcs/panel.rs
+ed-vcs-delete-branch-this-cannot-be = Delete branch { $branch }? This cannot be undone.
+
+# vcs/panel.rs
+ed-vcs-delete-stash-entry = Delete stash entry { $index }
+
+# vcs/panel.rs
+ed-vcs-deleted-branch = Deleted branch { $branch }
+
+# vcs/panel.rs
 ed-vcs-diff = Diff
 
 # vcs/panel.rs
@@ -19834,11 +25071,32 @@ ed-vcs-discard-the-unstaged-changes-to = Discard the unstaged changes to { $len 
        *[other] { $len } files
     }? Untracked files are deleted. This cannot be undone.
 
+# vcs/panel.rs
+ed-vcs-drop = Drop…
+
+# vcs/panel.rs
+ed-vcs-drop-confirm = Drop
+
+# vcs/panel.rs
+ed-vcs-drop-stash-entry-this-cannot = Drop stash entry { $index }? Its changes are lost. This cannot be undone.
+
+# vcs/panel.rs
+ed-vcs-dropped-stash-entry = Dropped stash entry { $index }
+
+# vcs/panel.rs
+ed-vcs-fast-forwarded-to = Fast-forwarded to { $branch }
+
 # vcs/locks.rs
 ed-vcs-file-lock = File lock
 
 # vcs/locks.rs
 ed-vcs-file-locks = File Locks
+
+# vcs/panel.rs
+ed-vcs-give-both-the-author-name = Give both the author name and email, or neither.
+
+# vcs/panel.rs
+ed-vcs-has-commits-that-are-not = { $branch } has commits that are not in { $current }. Delete it anyway and lose them?
 
 # vcs/panel.rs
 ed-vcs-history = History
@@ -19874,6 +25132,18 @@ ed-vcs-locked-by = { $path }: locked by { $who }
 ed-vcs-locked-by-someone-else = Locked by someone else
 
 # vcs/panel.rs
+ed-vcs-merge = Merge
+
+# vcs/panel.rs
+ed-vcs-merge-into-conflicts-undo-the = Merge { $branch } into { $current }? A merge with conflicts is undone and changes nothing.
+
+# vcs/panel.rs
+ed-vcs-merge-into-current = Merge into current…
+
+# vcs/panel.rs
+ed-vcs-merged = Merged { $branch }
+
+# vcs/panel.rs
 ed-vcs-new-branch = New branch
 
 # vcs/panel.rs
@@ -19885,6 +25155,12 @@ ed-vcs-no-commits = No commits.
 # vcs/locks.rs
 ed-vcs-no-file-is-locked = No file is locked.
 
+# vcs/panel.rs
+ed-vcs-no-stashed-changes = No stashed changes.
+
+# vcs/panel.rs
+ed-vcs-none = (none)
+
 # vcs/locks.rs
 ed-vcs-not-now = Not now
 
@@ -19894,6 +25170,12 @@ ed-vcs-ok = OK
 # vcs/panel.rs
 ed-vcs-open-problems = Open Problems
 
+# vcs/panel.rs
+ed-vcs-optional = Optional
+
+# vcs/panel.rs
+ed-vcs-other-branch = Other branch
+
 # vcs/locks.rs
 ed-vcs-reading-the-file-locks = Reading the file locks…
 
@@ -19901,7 +25183,13 @@ ed-vcs-reading-the-file-locks = Reading the file locks…
 ed-vcs-refresh = Refresh
 
 # vcs/panel.rs
+ed-vcs-replace-the-last-commit-with = Replace the last commit with its changes plus the staged ones
+
+# vcs/panel.rs
 ed-vcs-revision-control = Revision Control
+
+# vcs/panel.rs
+ed-vcs-revision-control-is-set-up = Revision control is set up: { $count } files in the first commit
 
 # vcs/mod.rs
 ed-vcs-revision-control-no-changes = Revision control: no changes
@@ -19911,6 +25199,15 @@ ed-vcs-revision-control-view-revision-control = Revision Control (View ▸ Revis
 
 # vcs/locks.rs
 ed-vcs-save-anyway-as-a-copy = Save anyway as a copy
+
+# vcs/panel.rs
+ed-vcs-set-the-uncommitted-changes-aside = Set the project's uncommitted changes aside, new files included; the files return to the last commit
+
+# vcs/panel.rs
+ed-vcs-set-up-revision-control = Set up revision control
+
+# vcs/panel.rs
+ed-vcs-setup-creates-a-git-repository = Set up creates a git repository in the project folder, ignores build output and per-user editor state, stores binary assets with git LFS (lockable), and commits the project.
 
 # vcs/panel.rs
 ed-vcs-show-the-diff-of = Show the diff of { $path }
@@ -19925,10 +25222,25 @@ ed-vcs-stage = Stage
 ed-vcs-staged = Staged ({ $len })
 
 # vcs/panel.rs
+ed-vcs-stash-changes = Stash changes
+
+# vcs/panel.rs
+ed-vcs-stash-message = Stash message
+
+# vcs/panel.rs
+ed-vcs-stashed-the-changes-as = Stashed the changes as entry { $index }
+
+# vcs/panel.rs
+ed-vcs-stashes = Stashes
+
+# vcs/panel.rs
 ed-vcs-structural = Structural
 
 # vcs/panel.rs
 ed-vcs-text = Text
+
+# vcs/panel.rs
+ed-vcs-the-author-is-needed-only = The author is needed only when git has no user name and email configured
 
 # vcs/panel.rs
 ed-vcs-the-unified-text-diff = The unified text diff
@@ -20434,6 +25746,54 @@ ed-vfx-editor-gpu-waiting-for-a-preview = GPU: waiting for a preview frame
 # vfx_editor/panel.rs
 ed-vfx-editor-gradients-click-a-marker-to = Gradients (click a marker to select it; double-click the bar adds)
 
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-all-particles = Applies to every live particle
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-channel = { $name } { $channel }
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-curve = Curve, { $n } keys
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-heading = Effect inputs
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-new-particles = Applies to new particles
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-none = No effect inputs
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-orphan = Override { $name } no longer matches an input
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-override = Override { $name }
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-placed = Placed { $name }
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-preview = Preview inputs
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-preview-reset = Reset preview inputs
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-preview-value = Preview { $name }
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-remove-orphan = Remove override { $name }
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-reset = Reset { $name }
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-reset-all = Reset all overrides
+
+# vfx_editor/input_ui.rs
+ed-vfx-editor-input-runtime = Runtime value
+
 # vfx_editor/panel.rs
 ed-vfx-editor-key = key { $k }
 
@@ -20630,6 +25990,24 @@ ed-viewport-audio-ranges = Audio ranges
 ed-viewport-auto = Auto
 
 # viewport_badges.rs
+ed-viewport-badges-following = Following
+
+# viewport_badges.rs
+ed-viewport-badges-following-hint = The camera follows the selection; any camera input or a click stops it
+
+# viewport_badges.rs
+ed-viewport-badges-forced-lod = LOD { $level } forced
+
+# viewport_badges.rs
+ed-viewport-badges-forced-lod-hint = Every mesh with levels of detail draws at this level here; click to return to automatic
+
+# viewport_badges.rs
+ed-viewport-badges-fov = FOV { $degrees }°
+
+# viewport_badges.rs
+ed-viewport-badges-fov-hint = This pane's field of view differs from the default; click to reset it
+
+# viewport_badges.rs
 ed-viewport-badges-gizmo-hidden = Gizmo hidden
 
 # viewport_badges.rs
@@ -20649,6 +26027,12 @@ ed-viewport-badges-reset-all = Reset all
 
 # viewport_badges.rs
 ed-viewport-badges-reset-to-its-default = Reset { $to_lowercase } to its default
+
+# viewport_badges.rs
+ed-viewport-badges-rotation-locked = Rotation locked
+
+# viewport_badges.rs
+ed-viewport-badges-rotation-locked-hint = Orbit and look are off in this pane; pan, zoom and framing still work. Click to unlock
 
 # viewport_badges.rs
 ed-viewport-badges-the-viewport-renders-every-frame = The viewport renders every frame; click to render only on change
@@ -20690,10 +26074,19 @@ ed-viewport-drop-to-floor-end-also = Drop to floor (End) also turns the selectio
 ed-viewport-ev100 = EV100
 
 # viewport.rs
+ed-viewport-exposure-ev = Exposure: EV { $ev }
+
+# viewport.rs
+ed-viewport-exposure-mode = Exposure: { $mode }
+
+# viewport.rs
 ed-viewport-fixed-ev = Fixed EV
 
 # viewport.rs
 ed-viewport-frame-the-picture-the-play = Frame the picture the play window would have at a chosen resolution, with safe-area guides
+
+# viewport.rs
+ed-viewport-game-camera-f8-ejects = game camera (F8 ejects)
 
 # viewport.rs
 ed-viewport-game-view-g = Game view (G)
@@ -20750,10 +26143,52 @@ ed-viewport-hear-level-audio-hint = This pane's camera is the listener of the le
 ed-viewport-how-the-active-pane-sets = How the active pane sets its exposure
 
 # viewport.rs
+ed-viewport-icon-kind-audio = Audio
+
+# viewport.rs
+ed-viewport-icon-kind-cameras = Cameras
+
+# viewport.rs
+ed-viewport-icon-kind-captures = Reflection captures
+
+# viewport.rs
+ed-viewport-icon-kind-colliders = Colliders and triggers
+
+# viewport.rs
+ed-viewport-icon-kind-decals = Decals
+
+# viewport.rs
+ed-viewport-icon-kind-lights = Lights
+
+# viewport.rs
+ed-viewport-icon-kind-match-rules = Match rules
+
+# viewport.rs
+ed-viewport-icon-kind-navigation = Navigation
+
+# viewport.rs
+ed-viewport-icon-kind-player-starts = Player starts
+
+# viewport.rs
+ed-viewport-icon-kind-splines = Splines
+
+# viewport.rs
+ed-viewport-icon-kind-volumes = Volumes
+
+# viewport.rs
 ed-viewport-icon-opacity = Icon opacity
 
 # viewport.rs
 ed-viewport-icon-size = Icon size
+
+# viewport.rs
+ed-viewport-icon-state-hidden = Hidden
+
+# viewport.rs
+ed-viewport-icon-state-shown = Shown
+
+# viewport.rs
+ed-viewport-icon-state-xray = Through geometry
 
 # viewport.rs
 ed-viewport-icons = Icons
@@ -20769,6 +26204,21 @@ ed-viewport-level-doppler = Doppler
 
 # viewport.rs
 ed-viewport-level-doppler-hint = Pitch shifts with camera and emitter motion (each emitter's Doppler factor)
+
+# viewport.rs
+ed-viewport-lod-auto = LOD: auto
+
+# viewport.rs
+ed-viewport-lod-automatic = Automatic
+
+# viewport.rs
+ed-viewport-lod-fixed = LOD: { $level }
+
+# viewport.rs
+ed-viewport-lod-hint = Draw every mesh with levels of detail at one level in the active pane, or let distance choose
+
+# viewport.rs
+ed-viewport-lod-level = Level { $level }
 
 # viewport.rs
 ed-viewport-offset-along-the-normal = Offset along the normal
@@ -20798,6 +26248,24 @@ ed-viewport-overlays-dock = Dock: { $name }
 ed-viewport-overlays-drag-overlay-keyboard-overlays-layout = Drag { $label } overlay; keyboard: Overlays → { $label } → Layout
 
 # viewport_overlays.rs
+ed-viewport-overlays-group-camera = Camera
+
+# viewport_overlays.rs
+ed-viewport-overlays-group-select = Select
+
+# viewport_overlays.rs
+ed-viewport-overlays-group-snap = Snap
+
+# viewport_overlays.rs
+ed-viewport-overlays-group-tools = Tools
+
+# viewport_overlays.rs
+ed-viewport-overlays-group-transform = Transform
+
+# viewport_overlays.rs
+ed-viewport-overlays-group-view = View / Show
+
+# viewport_overlays.rs
 ed-viewport-overlays-lasso = Lasso
 
 # viewport_overlays.rs
@@ -20822,10 +26290,22 @@ ed-viewport-overlays-save-overlay-preset = Save overlay preset
 ed-viewport-overlays-vertical = Vertical
 
 # viewport.rs
+ed-viewport-pane-info = Pane information
+
+# viewport.rs
 ed-viewport-pane-name = Viewport pane { $index }
 
 # viewport_pilot.rs
+ed-viewport-pilot-camera-editor = Camera: Editor
+
+# viewport_pilot.rs
+ed-viewport-pilot-camera-named = Camera: { $name }
+
+# viewport_pilot.rs
 ed-viewport-pilot-no-scene-cameras-match = No scene cameras match
+
+# viewport_pilot.rs
+ed-viewport-pilot-perspective-only = Pilot and look through work in a perspective pane
 
 # viewport_pilot.rs
 ed-viewport-pilot-pilot = Pilot { $name }
@@ -20897,7 +26377,13 @@ ed-viewport-slide-to-contact-hint = Move the selection along the last move, or t
 ed-viewport-snap = Snap
 
 # viewport.rs
+ed-viewport-snap-angle = Angle
+
+# viewport.rs
 ed-viewport-snap-gizmo-drags-to-the = Snap gizmo drags to the grid, angle and scale steps; hold Ctrl to invert
+
+# viewport.rs
+ed-viewport-snap-grid = Grid
 
 # viewport.rs
 ed-viewport-snap-options = Snap options
@@ -20906,10 +26392,16 @@ ed-viewport-snap-options = Snap options
 ed-viewport-snap-options-hint = Per-tool snap switches and the grid step ladder
 
 # viewport.rs
+ed-viewport-snap-scale = Scale
+
+# viewport.rs
 ed-viewport-snap-step-off = { $name }: { $step } (off)
 
 # viewport.rs
 ed-viewport-snap-step-on = { $name }: { $step }
+
+# viewport.rs
+ed-viewport-snap-step-spoken = { $name } snap step
 
 # viewport.rs
 ed-viewport-snap-to-the-step = Snap to the { $to_lowercase } step
@@ -20939,7 +26431,28 @@ ed-viewport-the-active-pane-s-internal = The active pane's internal render scale
 ed-viewport-the-cap-flies-the-perspective = The cap flies the perspective camera (it also flies while the right mouse button is held)
 
 # viewport.rs
+ed-viewport-tool-combined = Move, rotate and scale
+
+# viewport.rs
+ed-viewport-tool-combined-hint = Move, rotate and scale handles at once; the grabbed handle picks the edit. Bind a key to the command in the keymap.
+
+# viewport.rs
+ed-viewport-tool-rotate = Rotate
+
+# viewport.rs
+ed-viewport-tool-scale = Scale
+
+# viewport.rs
+ed-viewport-tool-select = Select
+
+# viewport.rs
+ed-viewport-tool-translate = Move
+
+# viewport.rs
 ed-viewport-tools = Tools
+
+# viewport.rs
+ed-viewport-transform-tool = Transform tool
 
 # viewport.rs
 ed-viewport-vertex-snap-colliders = Vertex snap on collision shapes
@@ -20964,6 +26477,54 @@ ed-viewport-while-translating-the-selection-slides = While translating, the sele
 
 # viewport.rs
 ed-viewport-world-origin = World origin
+
+# views.rs
+ed-views-kind-back = back
+
+# views.rs
+ed-views-kind-bottom = bottom
+
+# views.rs
+ed-views-kind-front = front
+
+# views.rs
+ed-views-kind-opposite-side = opposite side
+
+# views.rs
+ed-views-kind-perspective = perspective
+
+# views.rs
+ed-views-kind-side = side
+
+# views.rs
+ed-views-kind-top = top
+
+# views.rs
+ed-views-quality-cinematic = cinematic
+
+# views.rs
+ed-views-quality-deck = Deck
+
+# views.rs
+ed-views-quality-desktop-high = desktop high
+
+# views.rs
+ed-views-quality-desktop-low = desktop low
+
+# views.rs
+ed-views-quality-desktop-ultra = desktop ultra
+
+# views.rs
+ed-views-quality-editor = editor
+
+# views.rs
+ed-views-quality-game = game
+
+# views.rs
+ed-views-quality-mobile-high = mobile high
+
+# views.rs
+ed-views-quality-mobile-low = mobile low
 
 # visual_log_panel.rs
 ed-visual-log-panel-back-to-live-log = Back to live log
@@ -20991,6 +26552,69 @@ ed-visual-log-panel-this-frame-is-not-retained = This frame is not retained; no 
 
 # visual_log_panel.rs
 ed-visual-log-panel-visual-log = Visual Log
+
+# water_spline.rs
+ed-water-spline-blend-lower = Lower only
+
+# water_spline.rs
+ed-water-spline-blend-off = No carve
+
+# water_spline.rs
+ed-water-spline-blend-raise = Raise only
+
+# water_spline.rs
+ed-water-spline-blend-set = Set
+
+# water_spline.rs
+ed-water-spline-carve-applied = Carve: applied
+
+# water_spline.rs
+ed-water-spline-carve-off = Carve: off
+
+# water_spline.rs
+ed-water-spline-carve-previewing = Carve: follows on release
+
+# water_spline.rs
+ed-water-spline-carve-refused = Carve refused: { $reason }
+
+# water_spline.rs
+ed-water-spline-carve-stale = Carve: waiting for the shape to settle
+
+# water_spline.rs
+ed-water-spline-depth = Depth
+
+# water_spline.rs
+ed-water-spline-edge = Edge
+
+# water_spline.rs
+ed-water-spline-error = No water: { $reason }
+
+# water_spline.rs
+ed-water-spline-falloff = Falloff
+
+# water_spline.rs
+ed-water-spline-heading = Water spline
+
+# water_spline.rs
+ed-water-spline-kind-lake = Lake
+
+# water_spline.rs
+ed-water-spline-kind-ocean-edge = Ocean edge
+
+# water_spline.rs
+ed-water-spline-kind-river = River
+
+# water_spline.rs
+ed-water-spline-point = Point
+
+# water_spline.rs
+ed-water-spline-speed = Speed
+
+# water_spline.rs
+ed-water-spline-summary = { $kind }, { $points } points
+
+# water_spline.rs
+ed-water-spline-width = Width
 
 # window_session.rs
 ed-window-session-accept-after = Accepting action after other actions
@@ -21113,7 +26737,16 @@ ed-workspaces-areas-swapped = Areas swapped
 ed-workspaces-delete = Delete
 
 # workspaces.rs
+ed-workspaces-editor-layout-files = Editor layout files
+
+# workspaces.rs
 ed-workspaces-every-tab-is-shown = Every tab is shown
+
+# workspaces.rs
+ed-workspaces-export-layout = Export layout
+
+# workspaces.rs
+ed-workspaces-export-this-layout = Write this layout to a file to use on another machine
 
 # workspaces.rs
 ed-workspaces-extension-workspace = { $title } (extension)
@@ -21128,10 +26761,25 @@ ed-workspaces-fullscreen-entered = Full-screen viewport (F11 or Escape leaves)
 ed-workspaces-hidden-tabs = Hidden tabs
 
 # workspaces.rs
+ed-workspaces-hide-panel = Hide panel
+
+# workspaces.rs
+ed-workspaces-import-a-layout-file = Save a layout file from another machine as a named layout
+
+# workspaces.rs
+ed-workspaces-import-layout = Import layout
+
+# workspaces.rs
 ed-workspaces-layout-applied = Layout { $name }
 
 # workspaces.rs
 ed-workspaces-layout-deleted = Deleted layout { $name }
+
+# workspaces.rs
+ed-workspaces-layout-exported = Layout { $name } exported
+
+# workspaces.rs
+ed-workspaces-layout-imported = Layout imported as { $name }
 
 # workspaces.rs
 ed-workspaces-layout-name = Layout name
@@ -21141,6 +26789,12 @@ ed-workspaces-layout-not-applied = Layout not applied: { $error }
 
 # workspaces.rs
 ed-workspaces-layout-not-deleted = Not deleted: { $error }
+
+# workspaces.rs
+ed-workspaces-layout-not-exported = Layout not exported: { $error }
+
+# workspaces.rs
+ed-workspaces-layout-not-imported = Layout not imported: { $error }
 
 # workspaces.rs
 ed-workspaces-layout-not-renamed = Not renamed: { $error }
@@ -21183,6 +26837,9 @@ ed-workspaces-no-workspace-named = No workspace named { $name }
 
 # workspaces.rs
 ed-workspaces-panel-maximized = { $panel } maximized (Ctrl+Space restores)
+
+# workspaces.rs
+ed-workspaces-panel-moved = { $panel } moved
 
 # workspaces.rs
 ed-workspaces-panel-replaced = { $from } replaced by { $to }
@@ -21263,6 +26920,231 @@ ed-world-panel-world-level-d = world.level.d
 ed-world-settings-every-setting-of-this-level = Every setting of this level back to the engine default (undoable)
 
 # world_settings.rs
+ed-world-settings-field-absorption-db-per-m-khz2 = Absorption (dB/m/kHz²)
+
+# world_settings.rs
+ed-world-settings-field-aerosol-turbidity = Aerosol Turbidity
+
+# world_settings.rs
+ed-world-settings-field-airborne = Airborne
+
+# world_settings.rs
+ed-world-settings-field-ambient-audio = Ambient Audio
+
+# world_settings.rs
+ed-world-settings-field-angular-diameter-deg = Angular Diameter (°)
+
+# world_settings.rs
+ed-world-settings-field-atmosphere = Atmosphere
+
+# world_settings.rs
+ed-world-settings-field-audio-medium = Audio Medium
+
+# world_settings.rs
+ed-world-settings-field-baked-gi = Baked GI
+
+# world_settings.rs
+ed-world-settings-field-band-bounds-final-exposure = Band Bounds Final Exposure
+
+# world_settings.rs
+ed-world-settings-field-bands = Bands
+
+# world_settings.rs
+ed-world-settings-field-base-height-m = Base Height (m)
+
+# world_settings.rs
+ed-world-settings-field-bright-bias-ev = Bright Bias (EV)
+
+# world_settings.rs
+ed-world-settings-field-bright-threshold-cd-m2 = Bright Threshold (cd/m²)
+
+# world_settings.rs
+ed-world-settings-field-captures = Captures
+
+# world_settings.rs
+ed-world-settings-field-center-weight = Center Weight
+
+# world_settings.rs
+ed-world-settings-field-cloud-coverage = Cloud Coverage
+
+# world_settings.rs
+ed-world-settings-field-cloud-type = Cloud Type
+
+# world_settings.rs
+ed-world-settings-field-contrast = Contrast
+
+# world_settings.rs
+ed-world-settings-field-day-of-year = Day of Year
+
+# world_settings.rs
+ed-world-settings-field-density = Density
+
+# world_settings.rs
+ed-world-settings-field-detail-strength = Detail Strength
+
+# world_settings.rs
+ed-world-settings-field-direction = Direction
+
+# world_settings.rs
+ed-world-settings-field-emissive-scale = Emissive Scale
+
+# world_settings.rs
+ed-world-settings-field-enabled = Enabled
+
+# world_settings.rs
+ed-world-settings-field-environment = Environment
+
+# world_settings.rs
+ed-world-settings-field-exposure-bias-ev = Exposure Bias (EV)
+
+# world_settings.rs
+ed-world-settings-field-file = File
+
+# world_settings.rs
+ed-world-settings-field-fill-lux = Fill (lux)
+
+# world_settings.rs
+ed-world-settings-field-gain = Gain
+
+# world_settings.rs
+ed-world-settings-field-game-rules = Game Rules
+
+# world_settings.rs
+ed-world-settings-field-gamma = Gamma
+
+# world_settings.rs
+ed-world-settings-field-grade = Grade
+
+# world_settings.rs
+ed-world-settings-field-gravity = Gravity
+
+# world_settings.rs
+ed-world-settings-field-grid-origin-m = Grid Origin (m)
+
+# world_settings.rs
+ed-world-settings-field-ground = Ground
+
+# world_settings.rs
+ed-world-settings-field-haze = Haze
+
+# world_settings.rs
+ed-world-settings-field-height-offset-m = Height Offset (m)
+
+# world_settings.rs
+ed-world-settings-field-height-scale-m = Height Scale (m)
+
+# world_settings.rs
+ed-world-settings-field-high-percentile = High Percentile
+
+# world_settings.rs
+ed-world-settings-field-highlight-contrast = Highlight Contrast
+
+# world_settings.rs
+ed-world-settings-field-hour = Hour
+
+# world_settings.rs
+ed-world-settings-field-intensity = Intensity
+
+# world_settings.rs
+ed-world-settings-field-latitude-deg = Latitude (°)
+
+# world_settings.rs
+ed-world-settings-field-layers = Layers
+
+# world_settings.rs
+ed-world-settings-field-level-offset-db = Level Offset (dB)
+
+# world_settings.rs
+ed-world-settings-field-lift = Lift
+
+# world_settings.rs
+ed-world-settings-field-lightmap = Lightmap
+
+# world_settings.rs
+ed-world-settings-field-local-exposure = Local Exposure
+
+# world_settings.rs
+ed-world-settings-field-look = Look
+
+# world_settings.rs
+ed-world-settings-field-low-percentile = Low Percentile
+
+# world_settings.rs
+ed-world-settings-field-lut = LUT
+
+# world_settings.rs
+ed-world-settings-field-map = Map
+
+# world_settings.rs
+ed-world-settings-field-max-ev100 = Max EV100
+
+# world_settings.rs
+ed-world-settings-field-meter = Meter
+
+# world_settings.rs
+ed-world-settings-field-min-ev100 = Min EV100
+
+# world_settings.rs
+ed-world-settings-field-moons = Moons
+
+# world_settings.rs
+ed-world-settings-field-preset = Preset
+
+# world_settings.rs
+ed-world-settings-field-replace-live-fill = Replace Live Fill
+
+# world_settings.rs
+ed-world-settings-field-sample-layout = Sample Layout
+
+# world_settings.rs
+ed-world-settings-field-saturation = Saturation
+
+# world_settings.rs
+ed-world-settings-field-scale-height-m = Scale Height (m)
+
+# world_settings.rs
+ed-world-settings-field-settings = Settings
+
+# world_settings.rs
+ed-world-settings-field-shadow-contrast = Shadow Contrast
+
+# world_settings.rs
+ed-world-settings-field-sky-body = Sky Body
+
+# world_settings.rs
+ed-world-settings-field-sky-scale = Sky Scale
+
+# world_settings.rs
+ed-world-settings-field-speed-of-sound-mps = Speed of Sound (m/s)
+
+# world_settings.rs
+ed-world-settings-field-streaming-enabled = Streaming
+
+# world_settings.rs
+ed-world-settings-field-sun-illuminance-lux = Sun Illuminance (lux)
+
+# world_settings.rs
+ed-world-settings-field-terrain = Terrain
+
+# world_settings.rs
+ed-world-settings-field-time-of-day = Time of Day
+
+# world_settings.rs
+ed-world-settings-field-tint = Tint
+
+# world_settings.rs
+ed-world-settings-field-volume = Volume
+
+# world_settings.rs
+ed-world-settings-field-white-balance-kelvin = White Balance (K)
+
+# world_settings.rs
+ed-world-settings-field-world-depth-m = World Depth (m)
+
+# world_settings.rs
+ed-world-settings-field-world-width-m = World Width (m)
+
+# world_settings.rs
 ed-world-settings-open-a-level-to-edit = Open a level to edit its settings.
 
 # world_settings.rs
@@ -21270,6 +27152,9 @@ ed-world-settings-reset-to-defaults = Reset to defaults
 
 # world_settings.rs
 ed-world-settings-the-type-registry-is-not = The type registry is not available.
+
+# world_settings.rs
+ed-world-settings-unsaved-level = (unsaved level)
 
 # world_settings.rs
 ed-world-settings-world-settings = World Settings

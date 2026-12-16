@@ -36,6 +36,15 @@ false`, `used: true`; a node over budget is a `flags[]` entry with `kind: "node_
 node name as `subject`. With `root`, a missing or extra entity is an `orphans[]` entry; a
 `gltf_index` of null means the entity is not in the file.
 
+`ModelReport::maps` reports **source** glTF JSON slot assignments and source image dimensions: a
+slot with a JSON texture reference has `bound: true` here even if the viewer loader cannot bind its
+pixel format (for example, a 16-bit PNG skipped by the 8-bit viewer path) or drops it during ORM
+packing or base-color fallback. To inspect what the viewer loader actually decoded and bound onto
+runtime materials, read `loaded_maps[]` from `editor.model_preview` ([Model preview](model-preview.md)),
+or compose a `ModelReport` with `LoadedModelNodes::loaded_maps` / `load_gltf_model_with_report` in
+Rust using `ModelReport::compose_loaded_maps` (`ModelMapResolution`, where `mismatched()` flags any
+used source slot that failed to bind).
+
 For the `hero` class, `flags[]` also carries `lod_triangles` (subject `LOD2` or `LOD3` over its hard
 ceiling), `lod_ratio` (a level above its expected share of LOD0) and `glass_materials` (subject `model`).
 See [Model map and node report](../user-guide/model-report.md) for the numbers.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! `default_look`: renders the DO27-like default-look shot set (`lookdev::default_look`).
+//! `default_look`: renders the partner-like default-look shot set (`lookdev::default_look`).
 //!
 //! ```text
 //! default_look --out <dir> [--width 1280] [--height 720] [--fixed-ev <ev100>] [--frames 12]

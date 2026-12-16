@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A host's frame set-up against the reference the look-dev harness renders with
-//! (`lookdev::look_r2` and `do27_chase`; `book/user-guide/host-look-checklist.md`).
+//! (`lookdev::look_r2` and `partner_chase`; `book/user-guide/host-look-checklist.md`).
 //!
 //! [`crate::FrameRenderer::host_checklist_report`] compares the frame a host submits, and the
 //! renderer state it set, with the harness: Desktop High quality, the HDR post stack with auto
@@ -390,7 +390,7 @@ impl crate::FrameRenderer {
             );
         }
         // An airless map's shaded sides get only the ground bounce unless the sky body fills
-        // them: DO27's Bore Twelve authors Jupiter-shine (`fill_lux` 1600) that its exported
+        // them: a partner game's Bore Twelve authors Jupiter-shine (`fill_lux` 1600) that its exported
         // level.ron does not carry (`lookdev dyn_light`: the shaded side 3.8 → 2.4 klx).
         let fill = params.sky_body.and_then(|b| b.fill_lux);
         out.push(
@@ -415,7 +415,7 @@ impl crate::FrameRenderer {
     /// [`Self::host_checklist_report`] plus the map's own settings (`level`, the
     /// `LevelSettings` the host loaded): the post stack's auto-exposure band is the level
     /// look's (`apply_level_look`), the outdoor sun strength is the level's, and the sky body
-    /// the level authors is the one set. Hosts that load DO27's content call this one.
+    /// the level authors is the one set. Hosts that load a partner game's content call this one.
     #[must_use]
     pub fn host_checklist_report_for_level(
         &self,

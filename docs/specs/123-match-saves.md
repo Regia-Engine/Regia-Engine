@@ -4,13 +4,13 @@ Status: design (ADR-10109, proposed). Written 2026-11-20 by the spec-match-saves
 No engine code changes with this spec; the v0.8 build changes of § 16 implement it, each with acceptance tests that fail on
 its base. Plan row: `plan-v07-to-v10.md` § 2.3 item **M** (v0.8, format batch 3).
 
-Owner request (2026-11-20, for Direct Order 27): *"you can save multiplayer games and load them later, too. you don't need
+Owner request (2026-11-20, for a partner game): *"you can save multiplayer games and load them later, too. you don't need
 the same players, either. and you can take multiplayer game saves into single player, so you can cut up a game into as
 many sessions as you need."*
 
-DO27's answers (2026-11-20), which this design follows:
+A partner game's answers (2026-11-20), which this design follows:
 
-1. Real-time modes do need saving. Only Strategy runs lockstep today, and DO27's netcode plan moves Strategy to the
+1. Real-time modes do need saving. Only Strategy runs lockstep today, and a partner game's netcode plan moves Strategy to the
    server-run world as well, with lockstep retired. Host migration already needs a snapshot of the server's world to
    hand to the next host, so **the save Regia builds is that server-world snapshot**, persisted with the seat table and
    the checks. A lockstep save only covers the period before the switch. Order: Strategy first (skirmish, best-of,
@@ -18,12 +18,12 @@ DO27's answers (2026-11-20), which this design follows:
 2. **AI must be able to take any seat, commander seats included**; otherwise a multiplayer save cannot continue in single
    player. The host chooses per game; the default is that AI holds each empty seat and hands it to a human who joins
    mid-game, so a match can pick up players across sessions. On load the lobby must also let the host reassign
-   game-defined roles (DO27: who has the Reclaimers, and redoing the wingman tree): **the engine provides the seat-claim
-   lobby plus a game hook for role reassignment; the roles themselves are DO27's**.
+   game-defined roles (a partner game: who has the Reclaimers, and redoing the wingman tree): **the engine provides the seat-claim
+   lobby plus a game hook for role reassignment; the roles themselves are a partner game's**.
 
 Provenance marks, as in spec 120: **[REG]** exists in Regia today and is reused; **[NEW]** a Regia design decision whose
 reasoning is here and in ADR-10109; **[PUB]** derived from a cited public source (§ 17). Nothing here comes from another
-engine's code, and nothing is copied from DO27 (its answers above are requirements, not code).
+engine's code, and nothing is copied from a partner game (its answers above are requirements, not code).
 
 ## 1. Goal and scope
 
@@ -39,7 +39,7 @@ In scope (engine):
 - the **server-world save**: the full state the host-migration journal already produces (spec 120 § 10.5, N302/N303),
   persisted with the seat table and checks; a loaded replication match gives every client a fresh full state (§ 5);
 - **lockstep start-from-save**: every seat loads the same state, votes its hash, and the match continues from the saved
-  tick (§ 6). For DO27 this covers the period before Strategy moves to the server-run world;
+  tick (§ 6). For a partner game this covers the period before Strategy moves to the server-run world;
 - the **load-saved-game lobby**: seat claims, returning players rebound to their seats, AI on any seat including
   commander seats (host's choice per game), AI holding an empty seat and handing it to a human who joins mid-game, the
   game hook that reassigns game-defined roles, scores kept with the seat (§ 7, § 8);
@@ -76,7 +76,7 @@ and the rules crate's `SeatId { team: u8, slot: u8 }` (`regia_rules::match_flow`
 
 | Part | Crate and module | Layer |
 |---|---|---|
-| Container, header, seat table, reader, writer, version policy, chain records | `regia_net::match_save` | ECS-free core (`--no-default-features`), so a headless server and DO27's sim host link it |
+| Container, header, seat table, reader, writer, version policy, chain records | `regia_net::match_save` | ECS-free core (`--no-default-features`), so a headless server and a partner game's sim host link it |
 | Server-world save and load on a `NetServer` | `regia_net::match_save::server` (over `migration::JournalHost`/`ShadowWorld`, `handoff`, `NetServer::start_at_tick`) | core |
 | Lockstep start-from-save | `regia_net::lockstep` (`LockstepHost::start_from_save`, `LockstepSeat` loading) | core |
 | Seat claims, empty-seat policy, mid-game handover | `regia_net::match_save::seats` (sans-IO state machine) plus lobby keys in `regia_net::lobby` | core |
@@ -84,7 +84,7 @@ and the rules crate's `SeatId { team: u8, slot: u8 }` (`regia_rules::match_flow`
 | ECS adapter: the save directory, Steam Cloud storage, the default lobby screen, autosave, agent methods | `regia_net` `ecs` feature (`MatchSavePlugin`), `regia_framework::save_flow` storage, `regia_agent` | ECS |
 | CLI | `regia match info`, `verify`, `upgrade`, `chain` (`regia_cli`) | tools |
 
-`regia_detsim` changes only additively: the `.detlog` v2 header fields of § 11.2. DO27 signs off on every API change
+`regia_detsim` changes only additively: the `.detlog` v2 header fields of § 11.2. A partner game signs off on every API change
 there (spec 25 § 7.12), so the format change lists it for the lead to forward. Otherwise the match-save code calls
 `DetState::save`/`load` and the input log through their public functions.
 
@@ -210,7 +210,7 @@ pub struct PauseRecord {
 | 1 | `world` | yes | The game's full-state bytes at `tick`. For a server world, the bytes `ShadowWorld::load_full` reads and `JournalHost::record_full` takes; for lockstep, the state `LockstepHost::catch_up` sends (a `DetState` world writes its `RGDS` snapshot frame here; a world run by `SimHarness` may write `SimHarness::save`'s frame, which adds the seed and tick budget) |
 | 2 | `seats` | yes | The seat table, postcard of `Vec<SeatRecord>` sorted by seat |
 | 3 | `rules` | when the game uses `regia_rules` | `regia_rules::save_state`: postcard of the `MatchSession` serde value tree (field names kept; stock postcard refuses `deserialize_any`, so an internally tagged enum would not round-trip). The rules-state version is the section version |
-| 4 | `game:<name>` | no | A game section: opaque bytes with the game's own version (DO27: its roles, the wingman tree, campaign progress). At most 62 |
+| 4 | `game:<name>` | no | A game section: opaque bytes with the game's own version (a partner game: its roles, the wingman tree, campaign progress). At most 62 |
 | 5 | `thumbnail` | no | A PNG the game rendered |
 | 6 | `pending` | no | Inputs and commands already accepted for ticks after `tick` (lockstep: the frames the host built past the save tick; server world: queued commands). Kept for diagnostics and desync replays; a v1 loader never replays them into a new session (§ 6.2) |
 | 7 | `pause` | no | Opaque pause body, section version 1. Read back verbatim and rewritten byte-identically. The body (`regia_rules::pause::PauseSave`) is filled by work item v08-mpause-sessions-soak; this change only reserves the section |
@@ -223,7 +223,7 @@ pub struct SeatRecord {
     pub rules_seat: Option<(u8, u8)>,
     /// The team.
     pub team: u8,
-    /// Game-defined role keys of this seat (DO27: "commander"; opaque to the engine, at most 8 of 64 bytes).
+    /// Game-defined role keys of this seat (a partner game: "commander"; opaque to the engine, at most 8 of 64 bytes).
     pub roles: Vec<String>,
     /// Who held the seat when the save was taken.
     pub occupant: Occupant,
@@ -251,7 +251,7 @@ sessions is a game policy (§ 14 Q4).
 
 ## 5. Server-world save (first) [NEW over REG]
 
-The server-run world is the main path (DO27's Strategy after its netcode move; every replication game).
+The server-run world is the main path (a partner game's Strategy after its netcode move; every replication game).
 
 ### 5.1 Taking a save
 
@@ -285,7 +285,7 @@ verdict (`match_save_desync`), and before the match's first tick (`match_save_no
    network ids are the server's own allocation in the new session; nothing on the wire refers to the old session.
 4. A player who joins later is a normal mid-game join (§ 8).
 
-For a deterministic server world (DO27's sim), the loaded world steps bit-identically to one that never stopped,
+For a deterministic server world (a partner game's sim), the loaded world steps bit-identically to one that never stopped,
 given the same per-seat inputs from `T + 1` on; the acceptance test pins it (§ 15). For a non-deterministic world the
 promise is the state at `T`, nothing more.
 
@@ -297,7 +297,7 @@ and an autosave taken just before a host loss lets a match survive a migration t
 
 ## 6. Lockstep start-from-save (second) [NEW over REG]
 
-Only for matches that run lockstep (DO27's Strategy until its move; any lockstep game). Every seat steps the world, so
+Only for matches that run lockstep (a partner game's Strategy until its move; any lockstep game). Every seat steps the world, so
 every seat must start from the same bytes.
 
 ### 6.1 Taking a save
@@ -393,7 +393,7 @@ pub trait MatchSaveHooks {
     }
     /// The AI profile to run on `seat`.
     fn ai_profile(&self, seat: &SeatRecord) -> String;
-    /// A seat's controller changes (load, handover, a leave); the game moves what it must (DO27: wingmen).
+    /// A seat's controller changes (load, handover, a leave); the game moves what it must (a partner game: wingmen).
     fn on_occupant_change(&mut self, seat: MatchSeat, from: &Occupant, to: &Occupant, tick: u64) {}
     /// Whether a save of one kind may load into a session of another (§ 9): only when the game's world bytes are the
     /// same in both modes. Default: false (the same kind always loads).
@@ -405,7 +405,7 @@ pub trait MatchSaveHooks {
 
 `RolePatch` is game-encoded bytes. It is part of the start record, so in lockstep every seat applies the same bytes on
 the same tick and the patch is inside the start vote; in a server world only the server applies it and the clients see
-the result in their full state. The roles themselves (DO27's Reclaimers, the wingman tree) are entirely the game's.
+the result in their full state. The roles themselves (a partner game's Reclaimers, the wingman tree) are entirely the game's.
 
 ### 7.5 Identity rebinding
 
@@ -454,7 +454,7 @@ a lockstep world). Concretely:
 - a `Lockstep` save runs a lockstep host with every seat on an in-process link (the local player's seat at delay 0, AI
   seats per § 6.3); the frames are logged as in multiplayer, so the session chains and replays the same way;
 - the local session writes saves of the kind it ran, with flag bit 2 set; they load into a multiplayer lobby like any
-  other. Crossing kinds (a lockstep save into a server-world session, as DO27's Strategy move needs for its older saves,
+  other. Crossing kinds (a lockstep save into a server-world session, as a partner game's Strategy move needs for its older saves,
   or the reverse) loads only when the game says its world bytes are the same in both modes
   (`MatchSaveHooks::accepts_kind`; refused otherwise with `match_save_kind`).
 
@@ -477,7 +477,7 @@ A `DetState` snapshot is today "not saved content: it lives as long as a match, 
    own check replaces it and the header records `migrated_from: (sim_version, SaveId)` in `ChainLink`.
 
 Every refusal shows the player one sentence with both versions, and the agent error carries both as fields. A
-**sim-version bump** (DO27's Stage B, spec 25 § 7.12) therefore costs the game one migrator step or a clear refusal of old
+**sim-version bump** (a partner game's Stage B, spec 25 § 7.12) therefore costs the game one migrator step or a clear refusal of old
 saves; the engine never loads an unmigrated world into a newer step function. Replays across a migration boundary need
 the old build for the earlier sessions (§ 11.3).
 
@@ -570,13 +570,13 @@ CLI: `regia match info <file>`, `regia match verify <file>`, `regia match upgrad
 
 | # | Question | Recommendation |
 |---|---|---|
-| Q1 | Do DO27's real-time replicated modes (Deathmatch and the like) need the server-world save path? | The engine path is mode-agnostic, so they get it at no extra engine cost; DO27 decides per mode whether its menus offer "Save" (its answer: Strategy first, Deathmatch later or never). Nothing to build for them beyond § 5 |
+| Q1 | Do a partner game's real-time replicated modes (Deathmatch and the like) need the server-world save path? | The engine path is mode-agnostic, so they get it at no extra engine cost; a partner game decides per mode whether its menus offer "Save" (its answer: Strategy first, Deathmatch later or never). Nothing to build for them beyond § 5 |
 | Q2 | Should the host send the save to every human player, so anyone can host the next session? | Yes for co-op and campaign (default on), off for competitive modes; the file goes over the journal's bulk budget share. Without it "you don't need the same players" still holds, but only the old host can resume |
 | Q3 | Returning players: reserved seats by default (`ReturningFirst`)? | Yes, with the host able to override and a 120 s hold |
 | Q4 | Saves in competitive or ranked play | Off by default for ranked rule sets (`allow_save: false`); unranked allowed. Saves are not signed (§ 4.5) |
 | Q5 | Who may save in multiplayer | The host, plus autosave; a vote to save is a game feature |
 | Q6 | Account ids in save files | A per-match salted hash only (§ 7.5); no raw Steam id, no address. Someone holding the file and a candidate Steam id can test that one id: acceptable for a game save? Recommendation: yes |
-| Q7 | Saves across a DO27 sim-version bump | DO27 writes one migrator step per bump for Strategy saves (campaigns span weeks); old replays need the old build |
+| Q7 | Saves across a partner sim-version bump | A partner game writes one migrator step per bump for Strategy saves (campaigns span weeks); old replays need the old build |
 
 ## 15. Acceptance (what the build changes prove)
 

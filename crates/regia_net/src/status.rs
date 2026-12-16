@@ -270,6 +270,16 @@ pub struct NetStatus {
     /// Clients: absent. Absent from the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectators: Option<crate::spectator::SpectatorStatus>,
+    /// Servers: the wrong-password backoff (ADR-14597): its policy, the address blocks it
+    /// remembers, how many wait now, and its totals. Clients: absent. Absent from the JSON when
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_backoff: Option<crate::password_backoff::PasswordBackoffStatus>,
+    /// The tick timeline (ADR-14597): on a server, the number its last `NetServer::skip_ticks`
+    /// set; on a client, the one the last tick sync it took carried. `None` before the first
+    /// skip. Absent from the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_timeline: Option<u8>,
 }
 
 /// A client's automatic reconnect after a timeout, as `net.status` reports it (ADR-8352).
@@ -849,6 +859,8 @@ mod tests {
             resume_refusals: BTreeMap::new(),
             quality: None,
             spectators: None,
+            password_backoff: None,
+            tick_timeline: None,
         }
     }
 

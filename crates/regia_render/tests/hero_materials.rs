@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Hero-asset material channels: DO27's buildings and vehicles are glTF
+//! Hero-asset material channels: a partner game's buildings and vehicles are glTF
 //! metal-roughness materials with a packed ORM image, transmissive glass and blended parts.
 //!
 //! - A packed ORM's G and B scale the roughness and metallic factors exactly as the glTF

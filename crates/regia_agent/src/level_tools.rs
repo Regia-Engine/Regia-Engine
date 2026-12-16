@@ -141,6 +141,14 @@ pub(crate) fn convert(world: &mut World, params: &Value) -> Result<Value, RpcErr
     if form == to {
         return Ok(json!({ "written": [], "deleted": [], "unchanged": 0, "form": to.as_str() }));
     }
+    let layer_files: Vec<PathBuf> = regia_scene::layer_file::list_layer_files(&file)
+        .map_err(|e| dir_error(&e))?
+        .into_iter()
+        .map(|(_, layer_path)| layer_path)
+        .collect();
+    for layer_path in &layer_files {
+        crate::req_path::check_derived(&root, "path", layer_path)?;
+    }
     match to {
         LevelForm::Dir => {
             let report = level_dir::split_level_file(&file, &dir).map_err(|e| dir_error(&e))?;
@@ -148,6 +156,11 @@ pub(crate) fn convert(world: &mut World, params: &Value) -> Result<Value, RpcErr
                 .map_err(|e| RpcError::internal(format!("{}: {e}", file.display())))?;
             let mut deleted = report.deleted.clone();
             deleted.push(file);
+            for layer_path in layer_files {
+                std::fs::remove_file(&layer_path)
+                    .map_err(|e| RpcError::internal(format!("{}: {e}", layer_path.display())))?;
+                deleted.push(layer_path);
+            }
             Ok(json!({
                 "written": paths_json(&root, &report.written),
                 "deleted": paths_json(&root, &deleted),
@@ -159,9 +172,15 @@ pub(crate) fn convert(world: &mut World, params: &Value) -> Result<Value, RpcErr
             level_dir::merge_level_dir(&dir, &file).map_err(|e| dir_error(&e))?;
             std::fs::remove_dir_all(&dir)
                 .map_err(|e| RpcError::internal(format!("{}: {e}", dir.display())))?;
+            let mut deleted = vec![dir];
+            for layer_path in layer_files {
+                std::fs::remove_file(&layer_path)
+                    .map_err(|e| RpcError::internal(format!("{}: {e}", layer_path.display())))?;
+                deleted.push(layer_path);
+            }
             Ok(json!({
                 "written": paths_json(&root, std::slice::from_ref(&file)),
-                "deleted": paths_json(&root, std::slice::from_ref(&dir)),
+                "deleted": paths_json(&root, &deleted),
                 "unchanged": 0,
                 "form": "file",
             }))
@@ -1167,6 +1186,79 @@ mod tests {
         world.remove_resource::<LevelSwitch>();
         let err = switch_status(world).expect_err("no plugin");
         assert_eq!(code(&err).as_deref(), Some("F0003"));
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// `level.convert` folds external `<level>.<layer>.layer.ron` files into the directory form
+    /// and removes the folded layer files, keeping every entity across the conversion.
+    #[test]
+    fn level_convert_folds_layer_files_into_dir_and_removes_them() {
+        let project = regia_test_utils::unique_temp_dir("agent-level-convert-layers");
+        std::fs::create_dir_all(project.join("levels")).expect("mkdir");
+        let level_file = project.join("levels/town.level.ron");
+        let base_guid = Guid::from_u128(0x1100_0000_0000_4000_8000_0000_0000_0001);
+        let layer_guid = Guid::from_u128(0x1100_0000_0000_4000_8000_0000_0000_0002);
+        let mut full = regia_scene::format::SceneFile::new();
+        full.entities.push(regia_scene::format::SceneEntity {
+            guid: base_guid,
+            name: Some("Ground".into()),
+            parent: None,
+            components: std::collections::BTreeMap::new(),
+            prefab_instance: None,
+        });
+        let mut layer_components = std::collections::BTreeMap::new();
+        layer_components.insert(
+            "regia_scene::layers::LayerMembership".to_string(),
+            ron::value::RawValue::from_ron(r#"(layers: ["props"])"#)
+                .expect("raw")
+                .to_owned(),
+        );
+        full.entities.push(regia_scene::format::SceneEntity {
+            guid: layer_guid,
+            name: Some("Barrel".into()),
+            parent: None,
+            components: layer_components,
+            prefab_instance: None,
+        });
+        let separated = std::collections::BTreeSet::from(["props".to_string()]);
+        let text = full.to_ron_string().expect("ron");
+        regia_scene::layer_file::write_split_level(
+            &level_file,
+            &text,
+            &separated,
+            &regia_scene::layer_file::SplitTarget::All,
+            false,
+        )
+        .expect("write split");
+        let layer_path = regia_scene::layer_file::layer_file_path(&level_file, "props");
+        assert!(layer_path.is_file(), "layer file exists before convert");
+
+        let mut world = world_in(&project);
+        let reply = convert(
+            &mut world,
+            &json!({ "path": "levels/town.level.ron", "to": "dir" }),
+        )
+        .expect("convert to dir");
+        assert_eq!(reply["form"], "dir");
+        assert!(!level_file.exists(), "source level file removed");
+        assert!(!layer_path.exists(), "folded layer file removed");
+        let deleted: Vec<String> = reply["deleted"]
+            .as_array()
+            .expect("deleted array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            deleted.iter().any(|p| p.ends_with("town.props.layer.ron")),
+            "layer file reported in deleted: {deleted:?}"
+        );
+        let reloaded = level_dir::read_level_source(&level_file).expect("read dir");
+        let guids: Vec<Guid> = reloaded.entities.iter().map(|e| e.guid).collect();
+        assert_eq!(
+            guids,
+            vec![base_guid, layer_guid],
+            "both entities survive convert"
+        );
         let _ = std::fs::remove_dir_all(&project);
     }
 }

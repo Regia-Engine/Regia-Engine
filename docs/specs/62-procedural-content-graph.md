@@ -19,7 +19,7 @@ and a seed, and runs it over its own bounds. Output is deterministic: the same g
 same bytes on Linux, Windows, Android aarch64 and macOS.
 
 It generalizes what Regia already has for one case: the terrain scatter (`regia_terrain::scatter`, `.scatter.ron` v2,
-spec 26 § 1) is a fixed pipeline of exactly the stages a content graph composes freely. The scatter stays as it is (DO27
+spec 26 § 1) is a fixed pipeline of exactly the stages a content graph composes freely. The scatter stays as it is (a partner game
 depends on it); spec 65 adds a node that runs a scatter set inside a graph and a converter.
 
 What already exists and is reused (baseline):

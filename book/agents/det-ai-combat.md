@@ -6,7 +6,7 @@ steering primitives and the hover energy manager), the combat composition (targe
 seam, the Re-up rule and the escort V) and the read view they share (ADR-8516). All of it is lockstep
 code: the same inputs give the same bits on every peer, and `cargo xtask det-scan` checks it.
 
-The motor and the composition have the same bits as Direct Order 27's sim (copied under ADR-8012), so a
+The motor and the composition have the same bits as a partner game's sim (copied under ADR-8012), so a
 game moving its AI onto Regia keeps its checksums.
 
 ## The read view
@@ -116,7 +116,7 @@ outputs through your own agent method or debug overlay.
 
 ## Tests
 
-`cargo test -p regia_detsim --test ai_combat` runs Direct Order 27's combat tests (band discipline,
+`cargo test -p regia_detsim --test ai_combat` runs a partner game's combat tests (band discipline,
 Hard hits twice Easy, the hover duel, push and retreat, the group push, the escort V, target priority,
 the Re-up rule, fighting withdrawals, the reaction gate) and four more: the mortar arc at a far
 structure, the energy manager, the default table row for a contact out of view, and

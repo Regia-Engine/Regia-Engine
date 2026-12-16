@@ -18,6 +18,8 @@
 //! [`segment_distance`]) so it is tested on its own. Specification: `book/user-guide/handles.md`,
 //! `book/agents/handles.md`.
 
+pub mod vector_field;
+
 use std::collections::HashMap;
 
 use regia_core::math::{Mat4, Vec2, Vec3};

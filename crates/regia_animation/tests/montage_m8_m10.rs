@@ -100,6 +100,7 @@ fn library() -> ClipLibrary {
         time: 0.5,
         name: "whoosh".into(),
         payload: None,
+        duration: None,
     });
     clips.insert(tagged);
     clips
@@ -183,7 +184,7 @@ impl Rig {
                 MontageEventKind::Section { from, to } => format!("section {from}->{to}"),
                 MontageEventKind::Notify { name, .. } => format!("notify {name}"),
                 MontageEventKind::WindowBegin { name, .. } => format!("begin {name}"),
-                MontageEventKind::WindowEnd { name } => format!("end {name}"),
+                MontageEventKind::WindowEnd { name, .. } => format!("end {name}"),
                 MontageEventKind::BranchPoint { name } => format!("branch {name}"),
                 MontageEventKind::BlendingOut { interrupted } => format!("blend_out {interrupted}"),
                 MontageEventKind::Ended { interrupted } => format!("ended {interrupted}"),

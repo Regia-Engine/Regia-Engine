@@ -158,6 +158,9 @@ would not bring most of its inputs in, and every other seat would wait at the
 window's edge. That seat's inputs are merged late. Its host row shows
 `hold_released: true`. Set `release_slow_seat_hold` to false when every seat
 should wait for the slowest. With the default, the other seats keep stepping.
+Set `rollback_seat_lead` to true when a released seat should stamp its inputs
+ahead (up to `max_extra_lead_ticks`) so they reach the host before their
+frames: that player gets more input latency instead of late merges.
 
 `net.lockstep` on a rollback seat reports `rollbacks`, `rollback_ticks_max`,
 and `rollback_ticks_replayed`. Finished when `rollback_ticks_max` stays inside
@@ -259,7 +262,7 @@ Two recordings, for two jobs:
 | File | Job |
 |---|---|
 | `.lsreplay` | A lockstep match. `regia net replay-audit <file>` re-runs it from its full snapshots and compares every recorded hash. Set `hash_every_ticks: 1` to name the exact tick. Agents use `net.replays` and `net.replay_audit`. |
-| `.do27replay` | Presentation playback through `ReplaySim`. Playback does not re-simulate. Between full snapshots the entity set stays the last full's, unless sub-tick blending is on. No Direct Order 27 data ships in this repository. |
+| `.matchreplay` | Presentation playback through `ReplaySim`. Playback does not re-simulate. Between full snapshots the entity set stays the last full's, unless sub-tick blending is on. No partner data ships in this repository. |
 
 `.lsreplay` recording is opt-in (`LsReplaySettings { record: true, .. }`).
 The library keeps the newest 20 after `rotate`. A capture of one client's

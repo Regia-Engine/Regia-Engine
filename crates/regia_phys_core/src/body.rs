@@ -37,7 +37,7 @@
 
 use crate::constants::{HUGE, SPECULATIVE_DISTANCE};
 use crate::float::det_min;
-use crate::geom::shape::{MassData, Shape};
+use crate::geom::shape::{MassData, Shape, ShapeKind};
 use crate::hash::{Mix, StateHash};
 use crate::linalg::{Aabb, Mat3, Quaternion, Transform, Vec3, mul_add, steiner};
 use crate::state::{DetReader, DetStateError, DetWriter};
@@ -100,6 +100,16 @@ impl MotionLocks {
         angular_z: true,
     };
 
+    /// All six axes locked (no linear or angular motion).
+    pub const ALL: Self = Self {
+        linear_x: true,
+        linear_y: true,
+        linear_z: true,
+        angular_x: true,
+        angular_y: true,
+        angular_z: true,
+    };
+
     /// True if no axis is locked.
     #[inline]
     pub const fn is_empty(self) -> bool {
@@ -115,6 +125,12 @@ impl MotionLocks {
     #[inline]
     pub const fn any_linear(self) -> bool {
         self.linear_x || self.linear_y || self.linear_z
+    }
+
+    /// True if all three linear axes are locked.
+    #[inline]
+    pub const fn all_linear(self) -> bool {
+        self.linear_x && self.linear_y && self.linear_z
     }
 
     /// True if any angular axis is locked.
@@ -542,13 +558,82 @@ impl BodyDef {
     }
 }
 
+/// Compact local-space bounds cached inline on [`BodyShape`] so per-step AABB updates avoid
+/// dereferencing the boxed [`Shape`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LocalBounds {
+    /// Precomputed center and half-extent of a [`Shape::Hull`]'s local box.
+    Hull { center: Vec3, extent: Vec3 },
+    /// Local center and radius of a [`Shape::Sphere`].
+    Sphere { center: Vec3, radius: f32 },
+    /// Local endpoints and radius of a [`Shape::Capsule`].
+    Capsule {
+        center1: Vec3,
+        center2: Vec3,
+        radius: f32,
+    },
+    /// General shape (half-space, mesh, height field, compound) delegating to [`Shape::compute_aabb`].
+    General,
+}
+
+impl LocalBounds {
+    #[inline]
+    pub fn from_shape(shape: &Shape) -> Self {
+        match shape {
+            Shape::Hull(h) => Self::Hull {
+                center: 0.5 * (h.aabb.lower + h.aabb.upper),
+                extent: 0.5 * (h.aabb.upper - h.aabb.lower),
+            },
+            Shape::Sphere(s) => Self::Sphere {
+                center: s.center,
+                radius: s.radius,
+            },
+            Shape::Capsule(c) => Self::Capsule {
+                center1: c.center1,
+                center2: c.center2,
+                radius: c.radius,
+            },
+            Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_) | Shape::Compound(_) => {
+                Self::General
+            }
+        }
+    }
+}
+
+#[inline]
+fn shape_is_finite_convex(shape: &Shape) -> bool {
+    match shape {
+        Shape::Sphere(_) | Shape::Capsule(_) | Shape::Hull(_) => true,
+        Shape::Compound(compound) => compound
+            .children()
+            .iter()
+            .all(|child| shape_is_finite_convex(&child.shape)),
+        Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_) => false,
+    }
+}
+
 /// A body's shape and its broadphase boxes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BodyShape {
-    pub geometry: Shape,
-    pub density: f32,
+    /// The broadphase box; regrown only when `aabb` leaves it.
+    pub fat_aabb: Aabb,
+    /// The tight box inflated by the speculative distance.
+    pub aabb: Aabb,
+    /// Inline local bounds for AABB updates without chasing `geometry`.
+    pub local_bounds: LocalBounds,
     pub material: Material,
+    pub geometry: Box<Shape>,
+    /// Complex query geometry. Saved and hashed in the optional world query-geometry section.
+    pub query_geometry: Option<Box<Shape>>,
     pub filter: Filter,
+    pub user_data: u64,
+    pub density: f32,
+    pub aabb_margin: f32,
+    /// Index into the world's sensor list, or `NULL` when the shape is not a live sensor.
+    pub sensor_index: i32,
+    pub generation: u16,
+    pub shape_kind: ShapeKind,
+    pub is_finite_convex: bool,
     pub is_sensor: bool,
     pub enable_sensor_events: bool,
     pub enable_pre_solve_events: bool,
@@ -556,19 +641,8 @@ pub(crate) struct BodyShape {
     /// Kept out of the pair search, mass and events; seen by queries only. Saved and hashed in the
     /// optional world query-geometry section.
     pub query_only: bool,
-    /// Complex query geometry. Saved and hashed in the optional world query-geometry section.
-    pub query_geometry: Option<Shape>,
-    /// The tight box inflated by the speculative distance.
-    pub aabb: Aabb,
-    /// The broadphase box; regrown only when `aabb` leaves it.
-    pub fat_aabb: Aabb,
-    pub aabb_margin: f32,
-    /// Index into the world's sensor list, or `NULL` when the shape is not a live sensor.
-    pub sensor_index: i32,
     pub enable_contact_events: bool,
     pub enable_hit_events: bool,
-    pub user_data: u64,
-    pub generation: u16,
 }
 
 impl BodyShape {
@@ -586,25 +660,86 @@ impl BodyShape {
         } else {
             aabb_margin
         };
+        let local_bounds = LocalBounds::from_shape(&def.geometry);
+        let shape_kind = def.geometry.kind();
+        let is_finite_convex = shape_is_finite_convex(&def.geometry);
         Self {
-            geometry: def.geometry.clone(),
-            density: def.density,
+            fat_aabb: aabb.inflate(margin),
+            aabb,
+            local_bounds,
             material: def.material,
+            geometry: Box::new(def.geometry.clone()),
+            query_geometry: def.query_geometry.as_ref().map(|s| Box::new(s.clone())),
             filter: def.filter,
+            user_data: def.user_data.unwrap_or(body_user_data),
+            density: def.density,
+            aabb_margin,
+            sensor_index: NULL,
+            generation,
+            shape_kind,
+            is_finite_convex,
             is_sensor: def.effective_role() == ShapeRole::Sensor,
             enable_sensor_events: def.enable_sensor_events,
             enable_pre_solve_events: def.enable_pre_solve_events,
             enable_custom_filtering: def.enable_custom_filtering,
             query_only: def.role == ShapeRole::QueryOnly,
-            query_geometry: def.query_geometry.clone(),
-            aabb,
-            fat_aabb: aabb.inflate(margin),
-            aabb_margin,
-            sensor_index: NULL,
             enable_contact_events: !def.is_sensor && def.enable_contact_events,
             enable_hit_events: !def.is_sensor && def.enable_hit_events,
-            user_data: def.user_data.unwrap_or(body_user_data),
-            generation,
+        }
+    }
+
+    /// Replace the shape geometry and refresh its inline bounds and kind cache.
+    pub fn set_geometry(&mut self, geometry: Shape) {
+        self.local_bounds = LocalBounds::from_shape(&geometry);
+        self.shape_kind = geometry.kind();
+        self.is_finite_convex = shape_is_finite_convex(&geometry);
+        *self.geometry = geometry;
+    }
+
+    /// World AABB at `xf`, reusing the already-computed rotation matrix `rot = xf.q.to_matrix()`.
+    /// Bit-identical to `self.geometry.compute_aabb(xf)`.
+    #[inline]
+    pub fn compute_aabb_with_rot(&self, xf: Transform, rot: Mat3) -> Aabb {
+        match self.local_bounds {
+            LocalBounds::Hull { center, extent } => {
+                let m = Mat3 {
+                    cx: rot.cx.abs(),
+                    cy: rot.cy.abs(),
+                    cz: rot.cz.abs(),
+                };
+                let c = if center == Vec3::ZERO && xf.p.x != 0.0 && xf.p.y != 0.0 && xf.p.z != 0.0 {
+                    xf.p
+                } else {
+                    xf.apply(center)
+                };
+                let e = m.mul_v(extent);
+                Aabb {
+                    lower: c - e,
+                    upper: c + e,
+                }
+            }
+            LocalBounds::Sphere { center, radius } => {
+                let c = xf.apply(center);
+                let e = Vec3::new(radius, radius, radius);
+                Aabb {
+                    lower: c - e,
+                    upper: c + e,
+                }
+            }
+            LocalBounds::Capsule {
+                center1,
+                center2,
+                radius,
+            } => {
+                let a = xf.apply(center1);
+                let b = xf.apply(center2);
+                let e = Vec3::new(radius, radius, radius);
+                Aabb {
+                    lower: a.min(b) - e,
+                    upper: a.max(b) + e,
+                }
+            }
+            LocalBounds::General => self.geometry.compute_aabb(xf),
         }
     }
 
@@ -625,7 +760,7 @@ impl BodyShape {
 
     /// The geometry a query of `mode` tests, and whether it is the complex query geometry.
     pub fn query_shape(&self, mode: QueryGeometry) -> (&Shape, bool) {
-        match (mode, &self.query_geometry) {
+        match (mode, self.query_geometry.as_deref()) {
             (QueryGeometry::Complex, Some(complex)) => (complex, true),
             _ => (&self.geometry, false),
         }
@@ -635,7 +770,7 @@ impl BodyShape {
     /// the simple and query geometry boxes.
     pub fn query_aabb(&self, xf: Transform, mode: QueryGeometry) -> Aabb {
         let simple = self.geometry.compute_aabb(xf);
-        match (mode, &self.query_geometry) {
+        match (mode, self.query_geometry.as_deref()) {
             (QueryGeometry::Complex, Some(complex)) => simple.union(complex.compute_aabb(xf)),
             _ => simple,
         }
@@ -650,7 +785,7 @@ impl BodyShape {
     /// Mix the query-only flag and query geometry into `mix`.
     pub fn hash_query_state(&self, mix: &mut Mix) {
         mix.u64(u64::from(self.query_only));
-        match &self.query_geometry {
+        match self.query_geometry.as_deref() {
             Some(shape) => {
                 mix.u64(1);
                 shape.hash_into(mix);
@@ -662,7 +797,7 @@ impl BodyShape {
     /// Write the fields of [`BodyShape::hash_query_state`] in the same order.
     pub fn save_query_state(&self, w: &mut DetWriter) {
         w.bool(self.query_only);
-        match &self.query_geometry {
+        match self.query_geometry.as_deref() {
             Some(shape) => {
                 w.bool(true);
                 shape.save(w);
@@ -674,13 +809,20 @@ impl BodyShape {
     /// Read the fields written by [`BodyShape::save_query_state`].
     pub fn load_query_state(&mut self, r: &mut DetReader<'_>) -> Result<(), DetStateError> {
         self.query_only = r.bool()?;
-        self.query_geometry = if r.bool()? { Some(Shape::load(r)?) } else { None };
+        self.query_geometry = if r.bool()? {
+            Some(Box::new(Shape::load(r)?))
+        } else {
+            None
+        };
         Ok(())
     }
 
     fn save(&self, w: &mut DetWriter) {
         let Self {
             geometry,
+            local_bounds: _,
+            shape_kind: _,
+            is_finite_convex: _,
             density,
             material,
             // Written by `Body::save_ccd_state` into the optional world CCD section.
@@ -712,8 +854,15 @@ impl BodyShape {
     }
 
     fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        let geometry = Shape::load(r)?;
+        let local_bounds = LocalBounds::from_shape(&geometry);
+        let shape_kind = geometry.kind();
+        let is_finite_convex = shape_is_finite_convex(&geometry);
         Ok(Self {
-            geometry: Shape::load(r)?,
+            geometry: Box::new(geometry),
+            local_bounds,
+            shape_kind,
+            is_finite_convex,
             density: r.f32()?,
             material: Material::load(r)?,
             filter: Filter::DEFAULT,
@@ -740,6 +889,9 @@ impl StateHash for BodyShape {
     fn hash_into(&self, mix: &mut Mix) {
         let Self {
             geometry,
+            local_bounds: _,
+            shape_kind: _,
+            is_finite_convex: _,
             density,
             material,
             // Filter and event flags are folded by `Body::hash_ccd_state`, which the world hash
@@ -776,80 +928,87 @@ impl StateHash for BodyShape {
 pub(crate) const DEFAULT_SAFETY_FACTOR: f32 = 0.5;
 
 /// One body: Box3D's `b3Body`, `b3BodySim` and `b3BodyState` in one record, indexed by body id.
+///
+/// Fields accessed on every contact/body lookup (`prepare`, `support`, `collide`, `finalize`,
+/// facade pose read-back) sit at the front of the struct so random per-body reads touch 2-3 cache
+/// lines instead of striding across cold metadata and shape geometry.
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Body {
-    /// False once destroyed (the id is on the free list).
-    pub alive: bool,
-    pub body_type: BodyType,
+    // --- Hot cache line 0 (64 B): pose, mass, set/local index, solver flags ---
+    pub transform: Transform,
+    pub center: Vec3,
+    pub inv_mass: f32,
     /// The solver set: 0 static, 1 disabled, 2 awake, 3 and up sleeping.
     pub set_index: i32,
     /// Position in the set's body list.
     pub local_index: i32,
-    pub island_id: i32,
-    /// Position in the island's body list.
-    pub island_index: i32,
-    /// Head of the contact edge list: `(contact_id << 1) | edge`.
-    pub head_contact_key: i32,
-    pub contact_count: i32,
-    pub sleep_threshold: f32,
-    pub sleep_time: f32,
-    pub enable_sleep: bool,
-    pub allow_fast_rotation: bool,
-    pub continuous: bool,
-    pub is_bullet: bool,
-    pub had_time_of_impact: bool,
-    pub safety_factor: f32,
-    pub gyroscopic: bool,
-    /// True when the last finalize handed this body to the CCD stage.
-    pub is_fast: bool,
-    /// Collision group: `0` allows normal pair tests; equal negative values suppress a pair.
-    /// Stored on the body until collision filters are attached to individual shapes.
-    pub collision_group: i32,
-    /// Per-axis world motion locks; [`MotionLocks::NONE`] keeps the scalar solver path.
-    pub motion_locks: MotionLocks,
-
-    // Sim.
-    pub transform: Transform,
-    pub center: Vec3,
-    pub center0: Vec3,
-    pub rotation0: Quaternion,
-    pub local_center: Vec3,
-    pub force: Vec3,
-    pub torque: Vec3,
-    pub mass: f32,
-    pub inv_mass: f32,
-    pub inertia: Mat3,
-    pub inv_inertia_local: Mat3,
-    pub inv_inertia_world: Mat3,
-    pub min_extent: f32,
-    pub max_extent: Vec3,
-    pub linear_damping: f32,
-    pub angular_damping: f32,
-    pub gravity_scale: f32,
+    pub body_type: BodyType,
     /// Contact dominance group. A strictly higher dynamic group is not moved by a contact against
     /// a lower one. A static or kinematic body outranks every dynamic group. Zero is the default
     /// and is stored only in the optional dominance section.
     pub dominance: i8,
+    pub had_time_of_impact: bool,
+    /// True when the last finalize handed this body to the CCD stage.
+    pub is_fast: bool,
+    /// Per-axis world motion locks; [`MotionLocks::NONE`] keeps the scalar solver path.
+    pub motion_locks: MotionLocks,
+    /// False once destroyed (the id is on the free list).
+    pub alive: bool,
+    pub enable_sleep: bool,
 
-    // State.
+    // --- Hot cache line 1 (64 B): world inertia, velocities, island index ---
+    pub inv_inertia_world: Mat3,
     pub linear_velocity: Vec3,
     pub angular_velocity: Vec3,
+    /// Position in the island's body list (read on every contact in support gather).
+    pub island_index: i32,
+
+    // --- Cache line 2 (64 B): extents, step deltas, island id, gravity scale, remaining flags ---
+    pub local_center: Vec3,
+    pub max_extent: Vec3,
     pub delta_position: Vec3,
     pub delta_rotation: Quaternion,
+    pub island_id: i32,
+    pub gravity_scale: f32,
+    pub allow_fast_rotation: bool,
+    pub continuous: bool,
+    pub is_bullet: bool,
+    pub gyroscopic: bool,
 
-    pub user_data: u64,
-    pub generation: u16,
-    /// Transient index into the current step's `body_move` buffer so sleep can mark `fell_asleep`.
-    pub body_move_index: i32,
-
+    // --- Shape (starts with fat_aabb / aabb / local_bounds) ---
     pub shape: BodyShape,
 
-    /// Where the mass comes from; saved in the world's optional mass-and-scale section.
-    pub mass_source: MassSource,
+    // --- Warm/cold sim & bookkeeping ---
+    pub center0: Vec3,
+    pub rotation0: Quaternion,
+    pub inv_inertia_local: Mat3,
+    pub force: Vec3,
+    pub torque: Vec3,
+    pub mass: f32,
+    pub min_extent: f32,
+    pub safety_factor: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub sleep_threshold: f32,
+    pub sleep_time: f32,
+    /// Head of the contact edge list: `(contact_id << 1) | edge`.
+    pub head_contact_key: i32,
+    pub contact_count: i32,
+    /// Collision group: `0` allows normal pair tests; equal negative values suppress a pair.
+    /// Stored on the body until collision filters are attached to individual shapes.
+    pub collision_group: i32,
+    /// Transient index into the current step's `body_move` buffer so sleep can mark `fell_asleep`.
+    pub body_move_index: i32,
+    pub inertia: Mat3,
     /// Per-axis scale applied to `base_geometry`.
     pub scale: Vec3,
+    pub user_data: u64,
+    /// Where the mass comes from when overridden (`None` = [`MassSource::Derived`]).
+    pub mass_override: Option<Box<(MassData, bool)>>,
     /// The unscaled geometry while `scale` is not one; `None` at unit scale.
-    pub base_geometry: Option<Shape>,
+    pub base_geometry: Option<Box<Shape>>,
+    pub generation: u16,
 }
 
 impl Body {
@@ -905,7 +1064,7 @@ impl Body {
             generation,
             body_move_index: NULL,
             shape: BodyShape::new(&def.shape, transform, def.body_type, def.user_data, generation),
-            mass_source: MassSource::Derived,
+            mass_override: None,
             scale: UNIT_SCALE,
             base_geometry: None,
         };
@@ -1022,12 +1181,19 @@ impl Body {
             self.local_center = derived.center;
             self.inertia = derived.inertia;
         }
-        if self.inertia.determinant() > 0.0 {
-            self.inv_inertia_local = self.inertia.inverse_t();
-            let r = self.transform.q.to_matrix();
-            self.inv_inertia_world = self
-                .motion_locks
-                .mask_inv_inertia(r.mul_m(self.inv_inertia_local).mul_m(r.transpose()));
+        let det = self.inertia.determinant();
+        if det.is_finite() && det > 0.0 {
+            let inv_local = self.inertia.inverse_t();
+            if inv_local.cx.is_finite() && inv_local.cy.is_finite() && inv_local.cz.is_finite() {
+                let r = self.transform.q.to_matrix();
+                let inv_world = self
+                    .motion_locks
+                    .mask_inv_inertia(r.mul_m(inv_local).mul_m(r.transpose()));
+                if inv_world.cx.is_finite() && inv_world.cy.is_finite() && inv_world.cz.is_finite() {
+                    self.inv_inertia_local = inv_local;
+                    self.inv_inertia_world = inv_world;
+                }
+            }
         }
         let (min_extent, max_extent) = self.shape.geometry.extent(self.local_center);
         self.min_extent = det_min(self.min_extent, min_extent);
@@ -1043,7 +1209,17 @@ impl Body {
     fn derived_mass(&self) -> Option<MassData> {
         let md = self.shape.mass_data();
         let density = self.shape.density;
-        if self.shape.query_only || !(density > 0.0 && md.mass > 0.0) {
+        if self.shape.query_only
+            || !(density.is_finite()
+                && density > 0.0
+                && md.mass.is_finite()
+                && md.mass > 0.0
+                && (1.0 / md.mass).is_finite()
+                && md.center.is_finite()
+                && md.inertia.cx.is_finite()
+                && md.inertia.cy.is_finite()
+                && md.inertia.cz.is_finite())
+        {
             return None;
         }
         let local_center = mul_add(Vec3::ZERO, md.mass, md.center);
@@ -1052,6 +1228,10 @@ impl Body {
         let center = local_center.scale(inv_mass);
         // Shift the origin inertia back to the centre of mass.
         let inertia = rotational_inertia.add_m(steiner(md.mass, center).scale(-1.0));
+        if !(center.is_finite() && inertia.cx.is_finite() && inertia.cy.is_finite() && inertia.cz.is_finite())
+        {
+            return None;
+        }
         Some(MassData {
             mass: md.mass,
             center,
@@ -1059,9 +1239,27 @@ impl Body {
         })
     }
 
+    /// Current mass source (`Derived` when `mass_override` is `None`).
+    #[inline]
+    pub(crate) fn mass_source(&self) -> MassSource {
+        match self.mass_override.as_deref() {
+            None => MassSource::Derived,
+            Some(&(data, rescale)) => MassSource::Override { data, rescale },
+        }
+    }
+
+    /// Set the mass source, boxing only when an explicit override is installed.
+    #[inline]
+    pub(crate) fn set_mass_source(&mut self, source: MassSource) {
+        self.mass_override = match source {
+            MassSource::Derived => None,
+            MassSource::Override { data, rescale } => Some(Box::new((data, rescale))),
+        };
+    }
+
     /// Recompute a [`MassSource::Derived`] body's mass from its shape. Override bodies keep theirs.
     pub(crate) fn refresh_derived_mass(&mut self) {
-        if self.mass_source == MassSource::Derived {
+        if self.mass_override.is_none() {
             self.update_mass_data();
         }
     }
@@ -1069,10 +1267,10 @@ impl Body {
     /// The mass data the body's override asks for at its current scale, or `None` for a derived
     /// body.
     pub(crate) fn override_mass(&self) -> Option<MassData> {
-        match self.mass_source {
-            MassSource::Derived => None,
-            MassSource::Override { data, rescale: false } => Some(data),
-            MassSource::Override { data, rescale: true } => Some(scale_mass_data(data, self.scale)),
+        match self.mass_override.as_deref() {
+            None => None,
+            Some(&(data, false)) => Some(data),
+            Some(&(data, true)) => Some(scale_mass_data(data, self.scale)),
         }
     }
 
@@ -1114,16 +1312,17 @@ impl Body {
     /// Whether the body's mass source or scale must be stored in the world's optional
     /// mass-and-scale section: [`Body::implied_mass_source`] cannot rebuild it from the main record.
     pub(crate) fn has_mass_scale_state(&self) -> bool {
+        let src = self.mass_source();
         !vec_bits_eq(self.scale, UNIT_SCALE)
             || self.base_geometry.is_some()
-            || matches!(self.mass_source, MassSource::Override { rescale: true, .. })
-            || self.mass_source != self.implied_mass_source()
+            || matches!(src, MassSource::Override { rescale: true, .. })
+            || src != self.implied_mass_source()
     }
 
     /// Fold the mass source, scale and base geometry into `mix`, in
     /// [`Body::save_mass_scale_state`] order.
     pub(crate) fn hash_mass_scale_state(&self, mix: &mut Mix) {
-        match self.mass_source {
+        match self.mass_source() {
             MassSource::Derived => mix.u64(0),
             MassSource::Override { data, rescale } => {
                 mix.u64(1);
@@ -1134,7 +1333,7 @@ impl Body {
             }
         }
         self.scale.hash_into(mix);
-        match &self.base_geometry {
+        match self.base_geometry.as_deref() {
             None => mix.u64(0),
             Some(base) => {
                 mix.u64(1);
@@ -1145,7 +1344,7 @@ impl Body {
 
     /// Write the mass source, scale and base geometry, in [`Body::hash_mass_scale_state`] order.
     pub(crate) fn save_mass_scale_state(&self, w: &mut DetWriter) {
-        match self.mass_source {
+        match self.mass_source() {
             MassSource::Derived => w.u32(0),
             MassSource::Override { data, rescale } => {
                 w.u32(1);
@@ -1156,7 +1355,7 @@ impl Body {
             }
         }
         self.scale.save(w);
-        match &self.base_geometry {
+        match self.base_geometry.as_deref() {
             None => w.bool(false),
             Some(base) => {
                 w.bool(true);
@@ -1167,7 +1366,7 @@ impl Body {
 
     /// Read the fields written by [`Body::save_mass_scale_state`] into this body.
     pub(crate) fn load_mass_scale_state(&mut self, r: &mut DetReader<'_>) -> Result<(), DetStateError> {
-        self.mass_source = match r.u32()? {
+        let source = match r.u32()? {
             0 => MassSource::Derived,
             1 => {
                 let data = MassData {
@@ -1185,6 +1384,7 @@ impl Body {
             }
             k => return Err(DetStateError::bad_value(format_args!("mass source {k}"))),
         };
+        self.set_mass_source(source);
         let scale = Vec3::load(r)?;
         if !scale_is_valid(scale) {
             return Err(DetStateError::bad_value("body scale"));
@@ -1195,7 +1395,7 @@ impl Body {
             if !base.is_valid() {
                 return Err(DetStateError::bad_value("body base geometry"));
             }
-            Some(base)
+            Some(Box::new(base))
         } else {
             None
         };
@@ -1262,11 +1462,18 @@ impl Body {
         true
     }
 
+    /// Rotate `inv_inertia_local` into world axes using `rot = q.to_matrix()` and zero locked
+    /// angular axes. Bit-identical to [`Self::world_inv_inertia_at`].
+    #[inline]
+    pub(crate) fn world_inv_inertia_with_rot(&self, rot: Mat3) -> Mat3 {
+        self.motion_locks
+            .mask_inv_inertia(self.inv_inertia_local.rotate_tensor(rot))
+    }
+
     /// Rotate `inv_inertia_local` into world axes at `q` and zero the rows and columns of locked
     /// angular axes. With no angular lock the result is the plain rotated tensor, bit for bit.
     pub(crate) fn world_inv_inertia_at(&self, q: Quaternion) -> Mat3 {
-        self.motion_locks
-            .mask_inv_inertia(self.inv_inertia_local.rotate_tensor(q.to_matrix()))
+        self.world_inv_inertia_with_rot(q.to_matrix())
     }
 
     /// Box3D's `b3UpdateIsotropicInertia` with the default tolerance 0.2: the gyroscopic solve runs only
@@ -1417,7 +1624,7 @@ impl Body {
             // Written by the world's optional dominance section when a live body is non-zero.
             dominance: _,
             // Written by `Body::save_mass_scale_state` into the optional mass-and-scale section.
-            mass_source: _,
+            mass_override: _,
             scale: _,
             base_geometry: _,
             transform: Transform { p, q },
@@ -1551,7 +1758,7 @@ impl Body {
             body_move_index: NULL,
             shape: BodyShape::load(r)?,
             // Implied from the main record after load, or filled from the mass-and-scale section.
-            mass_source: MassSource::Derived,
+            mass_override: None,
             scale: UNIT_SCALE,
             base_geometry: None,
         })
@@ -1592,7 +1799,7 @@ impl StateHash for Body {
             // Folded by the world's dominance section only when a live body is non-zero.
             dominance: _,
             // Folded by `Body::hash_mass_scale_state` only when the main record cannot imply it.
-            mass_source: _,
+            mass_override: _,
             scale: _,
             base_geometry: _,
             transform,
@@ -1721,5 +1928,20 @@ pub fn scale_mass_data(data: MassData, scale: Vec3) -> MassData {
             cy: column(1),
             cz: column(2),
         },
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn body_record_stays_compact_for_20k_cache_residency() {
+        let body_size = core::mem::size_of::<Body>();
+        let shape_size = core::mem::size_of::<BodyShape>();
+        assert!(
+            body_size <= 640,
+            "Body grew to {body_size} bytes (BodyShape={shape_size}); keep cold geometry boxed"
+        );
     }
 }

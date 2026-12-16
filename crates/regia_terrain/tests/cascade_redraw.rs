@@ -31,7 +31,7 @@ fn smooth(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Stepped mesas over a valley floor (the shape of DO27's Switchbacks).
+/// Stepped mesas over a valley floor (the shape of a partner game's Switchbacks).
 fn canyon_map() -> TerrainMap {
     let n = 1025u32;
     let mut heights = Vec::with_capacity((n * n) as usize);
@@ -232,7 +232,7 @@ fn a_strafe_through_volumetric_fog_keeps_the_near_cascade() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Volumetric fog reads one cascade at every froxel. Cascade 0 used to keep the fresh
-    // fit whenever fog ran, so on DO27's hazy Switchbacks chase it was re-placed and the
+    // fit whenever fog ran, so on a partner game's hazy Switchbacks chase it was re-placed and the
     // terrain redrawn into it on nearly every frame (157 of 180 frames). Fog now reads the
     // first cascade that reaches 150 m and fades its shadow toward the cascade edge, and
     // every cascade keeps its placement.

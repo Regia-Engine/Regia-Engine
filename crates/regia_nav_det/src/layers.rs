@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions adapted from Direct Order 27 (ir-sim/src/pathing/navmesh.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1176-1355, mark: adapt (Stage B, ADR-8486 / A-10: a new runtime with its own pin).
-// Edits: the polygon A* of `find_path` / `find_path_scaled` (the `(f, h, index)` heap order, ascending neighbor
-// order, the tunnel cost share applied to the step out of a tunnel polygon and to the heuristic while it is under
-// 100) carried over to integer millimeters and integer costs on the layered bake; the greedy pull replaced by a
-// funnel over the portals; the lane rule, the closed set, the dirty tiles, the flank share and the layer index are
-// Regia's. The file is byte-identical between regia-absorb-2 (e6c84ba6d), regia-absorb-3 and regia-absorb-4.
 
 //! The deterministic runtime path query over the layered bake (plan row W-20, ADR-8486).
 //!

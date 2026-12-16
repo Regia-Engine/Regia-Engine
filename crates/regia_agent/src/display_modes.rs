@@ -7,7 +7,9 @@
 
 use regia_ecs::prelude::*;
 use regia_framework::settings::{ExclusiveVideoMode, GameSettings};
-use regia_platform::{FullscreenPlan, MonitorInfo, Monitors, VideoModeInfo, WindowStatus, plan_fullscreen};
+use regia_platform::{
+    FullscreenPlan, MonitorInfo, MonitorSelector, Monitors, VideoModeInfo, WindowStatus, plan_fullscreen,
+};
 use serde_json::{Value, json};
 
 use crate::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError, UNSUPPORTED};
@@ -87,6 +89,8 @@ fn window_json(world: &mut World) -> Value {
         "exclusive_yielded": status.is_some_and(|s| s.exclusive_yielded),
         "exclusive_yields": status.map_or(0, |s| s.exclusive_yields),
         "mode_requests": status.map_or(0, |s| s.mode_requests),
+        "fullscreen_monitor": status.and_then(|s| s.fullscreen_monitor),
+        "fullscreen_monitor_name": status.and_then(|s| s.fullscreen_monitor_name.clone()),
         "physical_size": [window.physical_size.0, window.physical_size.1],
     })
 }
@@ -224,8 +228,14 @@ fn exclusive_choice(
     })
 }
 
-/// What the window layer would do with the choice on the current monitor list.
-fn planned_json(world: &World, fullscreen: Option<bool>, exclusive: Option<&ExclusiveVideoMode>) -> Value {
+/// What the window layer would do with the choice on the current monitor list, with the primary
+/// window's monitor selector (`selector`, [`regia_platform::Window::monitor`]).
+fn planned_json(
+    world: &World,
+    fullscreen: Option<bool>,
+    exclusive: Option<&ExclusiveVideoMode>,
+    selector: Option<&MonitorSelector>,
+) -> Value {
     let monitors = world.get_resource::<Monitors>();
     let Some(mode) = regia_framework::settings::display_window_mode(fullscreen, exclusive, monitors) else {
         return json!({ "kind": "host" });
@@ -233,6 +243,7 @@ fn planned_json(world: &World, fullscreen: Option<bool>, exclusive: Option<&Excl
     let list = monitors.map_or(&[][..], |m| &m.monitors[..]);
     let plan = plan_fullscreen(
         mode,
+        selector,
         cfg!(target_os = "android"),
         monitors.and_then(|m| m.exclusive_unavailable),
         list,
@@ -241,7 +252,12 @@ fn planned_json(world: &World, fullscreen: Option<bool>, exclusive: Option<&Excl
     match plan {
         Err(code) => json!({ "kind": "refused", "code": code }),
         Ok(FullscreenPlan::Windowed) => json!({ "kind": "windowed" }),
-        Ok(FullscreenPlan::Borderless { fallback }) => json!({ "kind": "borderless", "fallback": fallback }),
+        Ok(FullscreenPlan::Borderless { monitor, fallback }) => json!({
+            "kind": "borderless",
+            "monitor": monitor,
+            "monitor_name": list.get(monitor).and_then(|m| m.name.clone()),
+            "fallback": fallback,
+        }),
         Ok(FullscreenPlan::Exclusive {
             monitor,
             chosen,
@@ -307,7 +323,10 @@ pub(crate) fn set_fullscreen(world: &mut World, params: &Value) -> Result<Value,
             "add the settings plugin to persist the choice, or open a window",
         ));
     }
-    let planned = planned_json(world, fullscreen, exclusive.as_ref());
+    let selector = primary_window(world)
+        .and_then(|entity| world.get::<regia_platform::Window>(entity))
+        .and_then(|window| window.monitor.clone());
+    let planned = planned_json(world, fullscreen, exclusive.as_ref(), selector.as_ref());
     // `host` (None) without the settings layer: no host mode is recorded, so the window keeps its mode.
     let window_mode = primary.and_then(|entity| {
         regia_framework::settings::display_window_mode(
@@ -571,5 +590,45 @@ mod tests {
         world.insert_resource(GameSettings::default());
         let out = set_fullscreen(&mut world, &json!({ "mode": "borderless" })).expect("settings");
         assert_eq!(out["persisted"], true);
+    }
+
+    /// The borderless plan names the monitor the primary window's selector resolves to, and
+    /// reports a missing one with `monitor_not_found` on the current monitor.
+    #[test]
+    fn the_borderless_plan_follows_the_window_monitor_selector() {
+        let mut world = world_with_monitors();
+        let entity = world
+            .spawn((regia_platform::Window::default(), regia_platform::PrimaryWindow))
+            .id();
+        let plan = |world: &mut World| {
+            set_fullscreen(world, &json!({ "mode": "borderless", "dry_run": true })).expect("plan")["planned"]
+                .clone()
+        };
+        let out = plan(&mut world);
+        assert_eq!(out["kind"], "borderless");
+        assert_eq!(
+            (out["monitor"].clone(), out["monitor_name"].clone()),
+            (json!(0), json!("DP-1"))
+        );
+        assert_eq!(out["fallback"], Value::Null);
+        let select = |world: &mut World, selector| {
+            world
+                .get_mut::<regia_platform::Window>(entity)
+                .expect("window")
+                .monitor = Some(selector);
+        };
+        select(&mut world, MonitorSelector::ByName("HDMI-1".into()));
+        let out = plan(&mut world);
+        assert_eq!(
+            (out["monitor"].clone(), out["monitor_name"].clone()),
+            (json!(1), json!("HDMI-1"))
+        );
+        assert_eq!(out["fallback"], Value::Null);
+        select(&mut world, MonitorSelector::ByName("DP-9".into()));
+        let out = plan(&mut world);
+        assert_eq!(out["monitor"], 0);
+        assert_eq!(out["fallback"], regia_platform::MONITOR_NOT_FOUND);
+        let listed = list_monitors(&mut world, &Value::Null).expect("list");
+        assert_eq!(listed["window"]["fullscreen_monitor"], Value::Null);
     }
 }

@@ -14,6 +14,7 @@ fn every_agent_crate_extension_method_has_a_book_page() {
     regia_agent::curve_tables::install_curve_table_methods(&mut world);
     regia_agent::breadcrumbs::install_breadcrumb_methods(&mut world);
     regia_agent::trace::install_trace_methods(&mut world);
+    regia_agent::update::install_update_methods(&mut world);
     let names = world.resource::<AgentExtension>().method_names();
     let cloth: Vec<&str> = names
         .iter()
@@ -43,6 +44,7 @@ fn every_agent_crate_extension_method_has_a_book_page() {
         "curves.",
         "render.breadcrumbs",
         "telemetry.",
+        "update.",
     ] {
         assert!(
             names.iter().any(|n| n.starts_with(prefix)),

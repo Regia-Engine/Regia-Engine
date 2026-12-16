@@ -17,6 +17,10 @@
 //! project's `assets/` is not copied a second time: it is used where it is (a viewport drop places
 //! it). Files whose type no importer reads are collected into one toast line.
 //!
+//! On Wayland winit 0.30 delivers no drops at all; the platform's drop listener
+//! (`regia_platform::os_drop`, ADR-14937) does, and [`apply_listener_events`] turns its drag
+//! positions and dropped paths into the same egui input, so the routing below is shared.
+//!
 //! winit 0.30 gives no position with a dropped file, so the target is decided by the pointer's
 //! last known position. The import runs as the background `import:<n>` job (the Asset Jobs panel
 //! lists it); a placement waits for that job and uses the aim captured at the drop.
@@ -349,6 +353,115 @@ pub struct PendingDrop {
 #[derive(Resource, Debug, Clone, Default)]
 pub struct PendingDrops(pub Vec<PendingDrop>);
 
+/// What delivers OS file drops to the main window, and what it delivered (ADR-14937).
+///
+/// The shell writes it when the window opens and as the drop listener's events arrive;
+/// `editor.os_drop_status` reads it. A headless editor has none.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OsDropStatus {
+    /// `windowing` (winit delivers drops: X11, Windows, macOS), `wayland_data_device` (the
+    /// listener's own data device) or `unavailable` (Wayland without a data device).
+    pub backend: String,
+    /// Why drops are unavailable (`backend == "unavailable"`).
+    pub reason: Option<String>,
+    /// A drag carrying files is over the window now (listener backends only).
+    pub hovering: bool,
+    /// Drops the listener delivered since the window opened.
+    pub drops: u64,
+    /// Files in the latest of those drops.
+    pub last_files: usize,
+}
+
+impl OsDropStatus {
+    /// The status for a window whose drops come through `backend`.
+    pub fn new(backend: &regia_platform::os_drop::OsDropBackend) -> Self {
+        let reason = match backend {
+            regia_platform::os_drop::OsDropBackend::Unavailable { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        Self {
+            backend: backend.name().to_string(),
+            reason,
+            ..Self::default()
+        }
+    }
+}
+
+/// A file the platform drop listener delivered, handed to egui as a native drop is.
+#[derive(Debug)]
+struct ListenerFile(PathBuf);
+
+impl egui::DroppedFile for ListenerFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+/// Feeds the platform drop listener's events into a frame's raw input, as egui-winit does for a
+/// windowing-layer drop: a hover moves egui's pointer and marks a file hover, a leave ends both,
+/// a drop moves the pointer to the drop point and adds the files to `dropped_files`.
+///
+/// Moving the pointer matters because the compositor sends no pointer motion to the window while
+/// a drag runs, so egui's pointer would otherwise still sit where the drag entered.
+/// `points_per_logical` converts the listener's logical surface pixels to egui points
+/// (`scale_factor / pixels_per_point`). `status` counts the delivered drops.
+pub fn apply_listener_events(
+    raw: &mut egui::RawInput,
+    events: &[regia_platform::os_drop::OsDropEvent],
+    points_per_logical: f32,
+    status: Option<&mut OsDropStatus>,
+) {
+    use regia_platform::os_drop::{OsDropEvent, URI_LIST_MIME};
+    let point = |x: f64, y: f64| egui::pos2(x as f32 * points_per_logical, y as f32 * points_per_logical);
+    let mut hovering = None;
+    let mut drops = 0u64;
+    let mut last_files = None;
+    for event in events {
+        match event {
+            OsDropEvent::Hover { x, y } => {
+                raw.events.push(egui::Event::PointerMoved(point(*x, *y)));
+                if raw.hovered_files.is_empty() {
+                    raw.hovered_files.push(egui::HoveredFile {
+                        path: None,
+                        mime: URI_LIST_MIME.to_string(),
+                    });
+                }
+                hovering = Some(true);
+            }
+            OsDropEvent::Leave => {
+                raw.hovered_files.clear();
+                raw.events.push(egui::Event::PointerGone);
+                hovering = Some(false);
+            }
+            OsDropEvent::Drop { x, y, paths } => {
+                raw.hovered_files.clear();
+                raw.events.push(egui::Event::PointerMoved(point(*x, *y)));
+                raw.dropped_files.extend(
+                    paths.iter().map(|path| {
+                        std::sync::Arc::new(ListenerFile(path.clone())) as egui::DroppedFileHandle
+                    }),
+                );
+                hovering = Some(false);
+                drops += 1;
+                last_files = Some(paths.len());
+            }
+        }
+    }
+    if let Some(status) = status {
+        if let Some(hovering) = hovering {
+            status.hovering = hovering;
+        }
+        status.drops += drops;
+        if let Some(files) = last_files {
+            status.last_files = files;
+        }
+    }
+}
+
 /// The shell's hook: takes this frame's OS file drops from egui and imports (and places) them.
 /// Also finishes background drops whose import ended. Returns a toast line for the status bar.
 ///
@@ -554,40 +667,80 @@ fn drop_error(mut error: RpcError, code: &str) -> RpcError {
 /// The OS-drop agent surface.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
-    vec![(
-        MethodSchema {
-            name: "editor.import_files",
-            tool: "import_files",
-            description: "Import files as an OS drop does (spec addendum § 8.7): sources outside the project are \
+    vec![
+        (
+            MethodSchema {
+                name: "editor.import_files",
+                tool: "import_files",
+                description: "Import files as an OS drop does (spec addendum § 8.7): sources outside the project are \
                 copied into `folder` (default: the Content Browser's shown folder) and cooked; files already under \
                 assets/ are used where they are. With `place: true` every mesh, prefab and sound is placed at the \
                 viewport's drop aim (the origin without one) as one undo step. Unsupported files are listed.",
-            params: &[
-                ParamSchema {
-                    name: "paths",
-                    kind: "array",
-                    required: true,
-                    description: "Absolute paths of the dropped files.",
-                },
-                ParamSchema {
-                    name: "folder",
-                    kind: "string",
-                    required: false,
-                    description: "Destination folder under assets/ (default: the browser's shown folder).",
-                },
-                ParamSchema {
-                    name: "place",
-                    kind: "boolean",
-                    required: false,
-                    description: "Place the results in the viewport as a viewport drop does (default false).",
-                },
-            ],
-            result: "{ imported: [paths], placed: [paths], unsupported: [names], errors: [{ path, error }], folder }",
-            mutating: true,
-            permission: Permission::Assets,
-        },
-        import_files_method as Handler,
-    )]
+                params: &[
+                    ParamSchema {
+                        name: "paths",
+                        kind: "array",
+                        required: true,
+                        description: "Absolute paths of the dropped files.",
+                    },
+                    ParamSchema {
+                        name: "folder",
+                        kind: "string",
+                        required: false,
+                        description: "Destination folder under assets/ (default: the browser's shown folder).",
+                    },
+                    ParamSchema {
+                        name: "place",
+                        kind: "boolean",
+                        required: false,
+                        description: "Place the results in the viewport as a viewport drop does (default false).",
+                    },
+                ],
+                result: "{ imported: [paths], placed: [paths], unsupported: [names], errors: [{ path, error }], folder }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            import_files_method as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.os_drop_status",
+                tool: "os_drop_status",
+                description: "What delivers OS file drops to the editor window (ADR-14937): `windowing` (the \
+                windowing layer: X11, Windows, macOS), `wayland_data_device` (the editor's own Wayland data \
+                device, since winit delivers no Wayland drops) or `unavailable` (Wayland without a data device; \
+                `reason` says why). Also whether a drag is over the window now and how many drops arrived. A \
+                headless editor answers `none`.",
+                params: &[],
+                result: "{ backend, reason, delivers_drops, hovering, drops, last_files }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            os_drop_status_method as Handler,
+        ),
+    ]
+}
+
+/// `editor.os_drop_status {}`.
+fn os_drop_status_method(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let Some(status) = world.get_resource::<OsDropStatus>() else {
+        return Ok(json!({
+            "backend": "none",
+            "reason": "no window (headless)",
+            "delivers_drops": false,
+            "hovering": false,
+            "drops": 0,
+            "last_files": 0,
+        }));
+    };
+    Ok(json!({
+        "backend": status.backend,
+        "reason": status.reason,
+        "delivers_drops": status.backend != "unavailable",
+        "hovering": status.hovering,
+        "drops": status.drops,
+        "last_files": status.last_files,
+    }))
 }
 
 #[cfg(test)]

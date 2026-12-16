@@ -13,7 +13,7 @@
 //!
 //! | Schedule | Set | Work |
 //! |---|---|---|
-//! | `FixedUpdate` | [`DetHoverSet::Step`] | [`step_det_hover_hulls`]: every hull one tick, by sim id |
+//! | `FixedUpdate` | [`DetHoverSet::Step`] | [`step_det_hover_hulls`], then [`step_det_hover_contacts`] for hulls with [`DetHoverContact`] |
 //! | `FixedUpdate` | [`DetHoverSet::Present`] | [`present_det_hover_hulls`]: [`Transform`] and [`DetHoverLean`] from the state |
 //! | `PostUpdate` (client) | | the `det_hover` gizmo group (off by default; its system does not run while off) |
 //!
@@ -261,7 +261,7 @@ pub struct DetHoverLean {
 /// agent.
 ///
 /// The bits a hull steps with are only as repeatable as the sampler: a `HeightGrid`, a `FlatFloor`
-/// or a `FloorFn` over `regia_detsim::math` are lockstep code; [`DetHoverFloor::from_terrain`]
+/// or a `FloorFn` over `regia_detsim::math` are lockstep code; `DetHoverFloor::from_terrain`
 /// (client builds) reads the terrain's own bilinear sampler, which is plain IEEE arithmetic over the
 /// heightfield's `f32` mirror (repeatable on one build and across x86-64 and aarch64 for the
 /// cooked `u16` grid or an `f32` grid, but not on the det-scan closure).
@@ -362,6 +362,10 @@ pub struct DetHoverStats {
     pub unordered: u32,
     /// Ticks not stepped because [`DetHoverConfig::dt`] was not finite and above 0.
     pub skipped: u64,
+    /// Hulls stepped through the contact seam on the last tick ([`DetHoverContact`]).
+    pub contact_hulls: u32,
+    /// Contact events published on the last tick.
+    pub contact_events: u32,
 }
 
 /// What one [`tick_hull`] did besides stepping.
@@ -500,7 +504,7 @@ pub fn hull_rotation(state: &HoverState, lean: &DetHoverLean) -> Quat {
 /// The system sets of the hover in `FixedUpdate`, run in this order.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DetHoverSet {
-    /// [`step_det_hover_hulls`]. Write [`DetHoverInput`] before it.
+    /// [`step_det_hover_hulls`], then [`step_det_hover_contacts`]. Write [`DetHoverInput`] before it.
     Step,
     /// [`present_det_hover_hulls`]: [`Transform`] and [`DetHoverLean`].
     Present,
@@ -515,9 +519,15 @@ impl Plugin for DetHoverPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DetHoverConfig>()
             .init_resource::<DetHoverFloor>()
-            .init_resource::<DetHoverStats>();
+            .init_resource::<DetHoverStats>()
+            .init_resource::<DetHoverContacts>();
         app.configure_sets(FixedUpdate, (DetHoverSet::Step, DetHoverSet::Present).chain());
-        app.add_systems(FixedUpdate, step_det_hover_hulls.in_set(DetHoverSet::Step));
+        app.add_systems(
+            FixedUpdate,
+            (step_det_hover_hulls, step_det_hover_contacts)
+                .chain()
+                .in_set(DetHoverSet::Step),
+        );
         app.add_systems(FixedUpdate, present_det_hover_hulls.in_set(DetHoverSet::Present));
         #[cfg(feature = "client")]
         app.add_systems(FixedUpdate, follow_terrain_floor.before(DetHoverSet::Step));
@@ -593,7 +603,7 @@ pub fn step_det_hover_hulls(
     mut order: Local<Vec<(u64, u64, Entity)>>,
     ids: Query<(Entity, &DetHoverId), OwnHull>,
     unordered: Query<(), (OwnHull, Without<DetHoverId>)>,
-    mut hulls: Query<(&DetHoverHull, &mut DetHoverState, &DetHoverInput)>,
+    mut hulls: Query<(&DetHoverHull, &mut DetHoverState, &DetHoverInput), Without<DetHoverContact>>,
 ) {
     let _span = tracing::trace_span!("det_hover_step").entered();
     stats.ticks += 1;
@@ -740,6 +750,12 @@ fn follow_terrain_floor(
         *floor = DetHoverFloor::from_terrain(&terrain.map);
     }
 }
+
+pub mod contacts;
+pub use contacts::{
+    ContactParticipant, ContactSim, ContactSimRequest, DetHoverContact, DetHoverContacts, DetHoverObstacle,
+    simulate_hover_contacts, step_det_hover_contacts,
+};
 
 pub mod probe;
 

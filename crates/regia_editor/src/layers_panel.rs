@@ -617,8 +617,10 @@ fn initial_states(
 }
 
 /// What the Layers panel shows when the open level binds no layers (ADR-8586).
-pub const LAYERS_EMPTY: &str =
-    "This level binds no layers yet. Bind a layer file under Layer definitions to add some.";
+pub const LAYERS_EMPTY: crate::l10n::EdStr = ed_str!(
+    "ed-layers-panel-empty",
+    "This level binds no layers yet. Bind a layer file under Layer definitions to add some."
+);
 
 /// The Layers panel.
 pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
@@ -809,7 +811,7 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
     let rows = rows(world);
     let separated = separated_of_host(world);
     if rows.is_empty() {
-        ui.weak(LAYERS_EMPTY);
+        ui.weak(LAYERS_EMPTY.text());
     }
     let warnings: Vec<String> = world
         .get_resource::<LayerTable>()

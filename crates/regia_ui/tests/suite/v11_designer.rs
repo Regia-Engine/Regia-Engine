@@ -108,8 +108,8 @@ fn the_frozen_v11_file_and_the_designer_fixture_both_load() {
     )
     .expect("v11-designer");
     assert_eq!(
-        designer.version, 12,
-        "the fold kept v11; the v11 file loads as v12 (ADR-10499)"
+        designer.version, 13,
+        "the fold kept v11; the v11 file loads as v13 (ADR-10499, ADR-14598)"
     );
     let children = &designer.root.children;
     assert_eq!(children[0].bindings[0].theme.as_deref(), Some("color.accent"));

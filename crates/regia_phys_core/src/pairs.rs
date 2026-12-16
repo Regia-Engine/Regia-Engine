@@ -184,6 +184,14 @@ struct Record {
     pending: bool,
 }
 
+/// Reusable traversal stacks for [`BroadPhasePairs::update_pairs`] (derived, never saved or hashed).
+#[derive(Clone, Debug, Default)]
+struct WalkScratch {
+    pair_stack: Vec<(usize, usize)>,
+    proxy_stack: Vec<usize>,
+    subtree_stack: Vec<usize>,
+}
+
 /// The tree broadphase. See the module docs.
 #[derive(Clone, Debug, Default)]
 pub struct BroadPhasePairs {
@@ -195,6 +203,11 @@ pub struct BroadPhasePairs {
     reverse: BTreeSet<u64>,
     pending: Vec<u32>,
     candidates: Vec<u64>,
+    walk: WalkScratch,
+    /// Proxy ids whose fat box moved since the last `end_disjoint_pairs` call (derived).
+    dirty_disjoint: Vec<u32>,
+    /// Force a full pair-set scan on the next `end_disjoint_pairs` call (e.g. after `DetState::load`).
+    dirty_disjoint_full: bool,
 }
 
 impl BroadPhasePairs {
@@ -296,6 +309,9 @@ impl BroadPhasePairs {
             record.pending = true;
             self.pending.push(id);
         }
+        if !self.dirty_disjoint_full {
+            self.dirty_disjoint.push(id);
+        }
         Ok(())
     }
 
@@ -343,6 +359,7 @@ impl BroadPhasePairs {
         self.refit_trees();
 
         let mut candidates = core::mem::take(&mut self.candidates);
+        let mut walk = core::mem::take(&mut self.walk);
         candidates.clear();
         {
             let dynamic = &self.trees[ProxyKind::Dynamic as usize];
@@ -350,14 +367,25 @@ impl BroadPhasePairs {
             let mut push = |a: u32, b: u32| candidates.push(pair_key(a, b));
             for kind in [ProxyKind::Static, ProxyKind::Kinematic] {
                 let on = self.trees[kind as usize].nodes();
-                collide_cross_pairs(dn, on, dn[0], on[0], &mut push);
+                collide_cross_pairs(dn, on, dn[0], on[0], &mut walk, &mut push);
             }
-            for pair in (2..dynamic.node_end()).step_by(2) {
-                if dn[pair].is_moved() || dn[pair + 1].is_moved() {
-                    collide_cross_pairs(dn, dn, dn[pair], dn[pair + 1], &mut push);
+            if dn[0].is_moved() && !dn[0].is_leaf() {
+                walk.subtree_stack.clear();
+                walk.subtree_stack.push(dn[0].index());
+                while let Some(pair) = walk.subtree_stack.pop() {
+                    let left = dn[pair];
+                    let right = dn[pair + 1];
+                    collide_cross_pairs(dn, dn, left, right, &mut walk, &mut push);
+                    if left.is_moved() && !left.is_leaf() {
+                        walk.subtree_stack.push(left.index());
+                    }
+                    if right.is_moved() && !right.is_leaf() {
+                        walk.subtree_stack.push(right.index());
+                    }
                 }
             }
         }
+        self.walk = walk;
         candidates.sort_unstable();
         candidates.dedup();
         let start = begun.len();
@@ -395,16 +423,58 @@ impl BroadPhasePairs {
     /// in key order.
     pub fn end_disjoint_pairs(&mut self, ended: &mut Vec<u64>) {
         let _span = tracing::trace_span!("phys_broadphase_end_pairs").entered();
+        if !self.dirty_disjoint_full && self.dirty_disjoint.is_empty() {
+            return;
+        }
         let start = ended.len();
-        for &key in &self.pairs {
-            let (a, b) = pair_ids(key);
-            let apart = match (self.record(a), self.record(b)) {
-                (Some(ra), Some(rb)) => !ra.fat.overlaps(rb.fat),
-                _ => true,
-            };
-            if apart {
-                ended.push(key);
+        if !self.dirty_disjoint_full && self.dirty_disjoint.len().saturating_mul(8) < self.pairs.len() {
+            self.dirty_disjoint.sort_unstable();
+            self.dirty_disjoint.dedup();
+            for &id in &self.dirty_disjoint {
+                let Some(rid) = self.record(id) else {
+                    continue;
+                };
+                let fat = rid.fat;
+                let lo = (id as u64) << 32;
+                let hi = lo | u32::MAX as u64;
+                for &key in self.pairs.range(lo..=hi) {
+                    let (_, b) = pair_ids(key);
+                    let apart = self.record(b).is_none_or(|rb| !fat.overlaps(rb.fat));
+                    if apart {
+                        ended.push(key);
+                    }
+                }
+                for &rev in self.reverse.range(lo..=hi) {
+                    let a = rev as u32;
+                    let apart = self.record(a).is_none_or(|ra| !fat.overlaps(ra.fat));
+                    if apart {
+                        ended.push(pair_key(a, id));
+                    }
+                }
             }
+            ended[start..].sort_unstable();
+            let mut write = start;
+            for read in start..ended.len() {
+                if write == start || ended[read] != ended[write - 1] {
+                    ended[write] = ended[read];
+                    write += 1;
+                }
+            }
+            ended.truncate(write);
+            self.dirty_disjoint.clear();
+        } else {
+            for &key in &self.pairs {
+                let (a, b) = pair_ids(key);
+                let apart = match (self.record(a), self.record(b)) {
+                    (Some(ra), Some(rb)) => !ra.fat.overlaps(rb.fat),
+                    _ => true,
+                };
+                if apart {
+                    ended.push(key);
+                }
+            }
+            self.dirty_disjoint.clear();
+            self.dirty_disjoint_full = false;
         }
         for &key in &ended[start..] {
             let (a, b) = pair_ids(key);
@@ -431,9 +501,16 @@ fn test_pair(a: &Node, b: &Node) -> bool {
 }
 
 /// Every moved-or-against-moved leaf under `pair`'s two nodes that overlaps `proxy`.
-fn collide_proxy_and_subtree(proxy: &Node, nodes: &[Node], pair: usize, push: &mut impl FnMut(u32, u32)) {
+fn collide_proxy_and_subtree(
+    proxy: &Node,
+    nodes: &[Node],
+    pair: usize,
+    stack: &mut Vec<usize>,
+    push: &mut impl FnMut(u32, u32),
+) {
     let proxy_moved = proxy.is_moved();
-    let mut stack = vec![pair];
+    stack.clear();
+    stack.push(pair);
     while let Some(pair) = stack.pop() {
         for node in &nodes[pair..pair + 2] {
             if !(node.is_moved() || proxy_moved) || !node.aabb.overlaps(proxy.aabb) {
@@ -453,7 +530,7 @@ fn visit_pair(
     nodes_b: &[Node],
     a: &Node,
     b: &Node,
-    stack: &mut Vec<(usize, usize)>,
+    walk: &mut WalkScratch,
     push: &mut impl FnMut(u32, u32),
 ) {
     if !test_pair(a, b) {
@@ -461,9 +538,9 @@ fn visit_pair(
     }
     match (a.is_leaf(), b.is_leaf()) {
         (true, true) => push(a.data, b.data),
-        (true, false) => collide_proxy_and_subtree(a, nodes_b, b.index(), push),
-        (false, true) => collide_proxy_and_subtree(b, nodes_a, a.index(), push),
-        (false, false) => stack.push((a.index(), b.index())),
+        (true, false) => collide_proxy_and_subtree(a, nodes_b, b.index(), &mut walk.proxy_stack, push),
+        (false, true) => collide_proxy_and_subtree(b, nodes_a, a.index(), &mut walk.proxy_stack, push),
+        (false, false) => walk.pair_stack.push((a.index(), b.index())),
     }
 }
 
@@ -474,21 +551,15 @@ fn collide_cross_pairs(
     nodes_b: &[Node],
     subtree_a: Node,
     subtree_b: Node,
+    walk: &mut WalkScratch,
     push: &mut impl FnMut(u32, u32),
 ) {
-    let mut stack = Vec::new();
-    visit_pair(nodes_a, nodes_b, &subtree_a, &subtree_b, &mut stack, push);
-    while let Some((pa, pb)) = stack.pop() {
+    walk.pair_stack.clear();
+    visit_pair(nodes_a, nodes_b, &subtree_a, &subtree_b, walk, push);
+    while let Some((pa, pb)) = walk.pair_stack.pop() {
         for i in 0..2 {
             for j in 0..2 {
-                visit_pair(
-                    nodes_a,
-                    nodes_b,
-                    &nodes_a[pa + i],
-                    &nodes_b[pb + j],
-                    &mut stack,
-                    push,
-                );
+                visit_pair(nodes_a, nodes_b, &nodes_a[pa + i], &nodes_b[pb + j], walk, push);
             }
         }
     }
@@ -613,6 +684,7 @@ impl DetState for BroadPhasePairs {
             out.pairs.insert(key);
             out.reverse.insert(reverse_key(a, b));
         }
+        out.dirty_disjoint_full = true;
         Ok(out)
     }
 }
@@ -626,6 +698,8 @@ pub struct TreeBroadPhase {
     inner: BroadPhasePairs,
     known: Vec<Proxy>,
     scratch: Vec<u64>,
+    ended_scratch: Vec<u64>,
+    woke_scratch: Vec<u32>,
 }
 
 impl TreeBroadPhase {
@@ -666,11 +740,95 @@ impl TreeBroadPhase {
             debug_assert!(false, "adapter proxy {id} does not exist");
         }
     }
-}
+    fn sync_proxy(&mut self, i: usize, p: Proxy, full_scan: bool) {
+        let id = i as u32;
+        match self.known.get(i).copied() {
+            None => {
+                if !p.query_only {
+                    self.add(id, &p);
+                }
+                self.known.push(p);
+            }
+            Some(old) if old.dynamic != p.dynamic || old.query_only != p.query_only => {
+                if !old.query_only {
+                    self.remove(id);
+                }
+                if !p.query_only {
+                    self.add(id, &p);
+                }
+                self.known[i] = p;
+            }
+            Some(old) => {
+                if !p.query_only {
+                    if old.fat_aabb != p.fat_aabb && self.inner.move_proxy(id, p.fat_aabb).is_err() {
+                        debug_assert!(false, "adapter proxy {id} does not exist");
+                    }
+                    if !full_scan && !old.awake && p.awake {
+                        self.woke_scratch.push(id);
+                    }
+                }
+                self.known[i] = p;
+            }
+        }
+    }
 
-impl BroadPhase for TreeBroadPhase {
-    fn find_pairs(&mut self, proxies: &[Proxy], out: &mut Vec<(i32, i32)>) {
+    fn finish_find_pairs(&mut self, proxies: &[Proxy], full_scan: bool, out: &mut Vec<(i32, i32)>) {
+        self.scratch.clear();
+        self.inner.update_pairs(&mut self.scratch);
+        self.ended_scratch.clear();
+        self.inner.end_disjoint_pairs(&mut self.ended_scratch);
+        out.clear();
+        if full_scan {
+            for key in self.inner.pairs() {
+                let (a, b) = pair_ids(key);
+                if can_pair(&proxies[a as usize], &proxies[b as usize]) {
+                    out.push((a as i32, b as i32));
+                }
+            }
+        } else {
+            for &key in &self.scratch {
+                let (a, b) = pair_ids(key);
+                if can_pair(&proxies[a as usize], &proxies[b as usize]) {
+                    out.push((a as i32, b as i32));
+                }
+            }
+            if !self.woke_scratch.is_empty() {
+                for &id in &self.woke_scratch {
+                    let lo = (id as u64) << 32;
+                    let hi = lo | u32::MAX as u64;
+                    for &key in self.inner.pairs.range(lo..=hi) {
+                        let (a, b) = pair_ids(key);
+                        if can_pair(&proxies[a as usize], &proxies[b as usize]) {
+                            out.push((a as i32, b as i32));
+                        }
+                    }
+                    for &rev in self.inner.reverse.range(lo..=hi) {
+                        let a = rev as u32;
+                        let b = id;
+                        if can_pair(&proxies[a as usize], &proxies[b as usize]) {
+                            out.push((a as i32, b as i32));
+                        }
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+            }
+        }
+    }
+
+    /// Synchronize the broadphase with `proxies` and populate `out` in ascending `(i, j)` order.
+    ///
+    /// When `full_scan` is `true`, `out` receives every live pair matching [`can_pair`] (identical to
+    /// [`BroadPhase::find_pairs`]). When `full_scan` is `false`, `out` receives every newly begun
+    /// pair plus every live pair touching a proxy that transitioned from asleep to awake.
+    pub(crate) fn update_and_find_pairs(
+        &mut self,
+        proxies: &[Proxy],
+        full_scan: bool,
+        out: &mut Vec<(i32, i32)>,
+    ) {
         let _span = tracing::trace_span!("phys_tree_broadphase_find_pairs", n = proxies.len()).entered();
+        self.woke_scratch.clear();
         // Query-only proxies never pair, so they stay out of the trees: they cost the tree walk nothing.
         for id in (proxies.len()..self.known.len()).rev() {
             if !self.known[id].query_only {
@@ -678,46 +836,42 @@ impl BroadPhase for TreeBroadPhase {
             }
         }
         self.known.truncate(proxies.len());
-        for (i, p) in proxies.iter().enumerate() {
-            let id = i as u32;
-            match self.known.get(i).copied() {
-                None => {
-                    if !p.query_only {
-                        self.add(id, p);
-                    }
-                    self.known.push(*p);
-                }
-                Some(old) if old.dynamic != p.dynamic || old.query_only != p.query_only => {
-                    if !old.query_only {
-                        self.remove(id);
-                    }
-                    if !p.query_only {
-                        self.add(id, p);
-                    }
-                    self.known[i] = *p;
-                }
-                Some(old) => {
-                    if !p.query_only
-                        && old.fat_aabb != p.fat_aabb
-                        && self.inner.move_proxy(id, p.fat_aabb).is_err()
-                    {
-                        debug_assert!(false, "adapter proxy {id} does not exist");
-                    }
-                    self.known[i] = *p;
-                }
+        for (i, &p) in proxies.iter().enumerate() {
+            self.sync_proxy(i, p, full_scan);
+        }
+        self.finish_find_pairs(proxies, full_scan, out);
+    }
+
+    /// Synchronize only the `dirty` proxy indices when `self.known` already matches `proxies` length,
+    /// then populate `out` identically to [`Self::update_and_find_pairs`].
+    pub(crate) fn update_dirty_and_find_pairs(
+        &mut self,
+        proxies: &[Proxy],
+        dirty: &[i32],
+        full_scan: bool,
+        out: &mut Vec<(i32, i32)>,
+    ) {
+        let _span = tracing::trace_span!(
+            "phys_tree_broadphase_find_pairs_dirty",
+            n = proxies.len(),
+            dirty = dirty.len()
+        )
+        .entered();
+        debug_assert_eq!(self.known.len(), proxies.len());
+        self.woke_scratch.clear();
+        for &raw in dirty {
+            let i = raw as usize;
+            if let Some(&p) = proxies.get(i) {
+                self.sync_proxy(i, p, full_scan);
             }
         }
-        self.scratch.clear();
-        self.inner.update_pairs(&mut self.scratch);
-        self.scratch.clear();
-        self.inner.end_disjoint_pairs(&mut self.scratch);
-        out.clear();
-        for key in self.inner.pairs() {
-            let (a, b) = pair_ids(key);
-            if can_pair(&proxies[a as usize], &proxies[b as usize]) {
-                out.push((a as i32, b as i32));
-            }
-        }
+        self.finish_find_pairs(proxies, full_scan, out);
+    }
+}
+
+impl BroadPhase for TreeBroadPhase {
+    fn find_pairs(&mut self, proxies: &[Proxy], out: &mut Vec<(i32, i32)>) {
+        self.update_and_find_pairs(proxies, true, out);
     }
 }
 

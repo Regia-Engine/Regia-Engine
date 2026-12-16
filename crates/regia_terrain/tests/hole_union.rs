@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A node cut away by several hole shapes together (inside their union, inside none of them
 //! alone) draws nothing, like a node one shape covers, and its empty cut is not rebuilt every
-//! frame. DO27's tunnel mouths are a chain of 42 overlapping ellipses: before, such nodes drew
+//! frame. A partner game's tunnel mouths are a chain of 42 overlapping ellipses: before, such nodes drew
 //! the uncut grid over the trench and rebuilt their hole indices every frame in every cascade
 //! selection (most of Switchbacks' sun-shadow CPU cost).
 

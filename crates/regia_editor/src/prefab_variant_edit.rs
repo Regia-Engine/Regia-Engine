@@ -571,6 +571,24 @@ pub fn set_variant_override(
     path: &str,
     value: Option<&str>,
 ) -> Result<usize, VariantEditError> {
+    set_variant_override_via(world, variant, target, component, path, &[], value)
+}
+
+/// As [`set_variant_override`], scoped to one copy of a prefab nested more than once via
+/// ancestor local ids `via` (outermost first; empty matches every copy).
+///
+/// # Errors
+///
+/// As [`set_variant_override`].
+pub fn set_variant_override_via(
+    world: &mut World,
+    variant: &Path,
+    target: Guid,
+    component: &str,
+    path: &str,
+    via: &[Guid],
+    value: Option<&str>,
+) -> Result<usize, VariantEditError> {
     if target.is_nil() || component.trim().is_empty() {
         return Err(VariantEditError::new(
             "bad_value",
@@ -585,9 +603,9 @@ pub fn set_variant_override(
     })?;
     let mut file = read_variant_file(variant)?;
     let path = if path.is_empty() { "." } else { path };
-    file.base
-        .overrides
-        .retain(|entry| !(entry.target == target && entry.component == component && entry.path == path));
+    file.base.overrides.retain(|entry| {
+        !(entry.target == target && entry.component == component && entry.path == path && entry.via == via)
+    });
     if let Some(value) = value {
         let raw = ron::value::RawValue::from_ron(value)
             .map_err(|e| VariantEditError::new("bad_value", format!("value is not RON: {e}")))?;
@@ -596,9 +614,10 @@ pub fn set_variant_override(
             component: component.to_string(),
             path: path.to_string(),
             value: raw.to_owned(),
-            via: Vec::new(),
+            via: via.to_vec(),
         });
     }
+    file.format_version = regia_scene::prefab_variant::PREFAB_VARIANT_FORMAT_VERSION;
     let text = file
         .to_ron_string()
         .map_err(|e| VariantEditError::new("io_failed", e.to_string()))?;
@@ -704,12 +723,18 @@ pub fn describe_variant(world: &mut World, path: &Path) -> Result<Value, Variant
         "base": file.base_guid().to_string(),
         "format_version": file.format_version,
         "chain": chain,
-        "overrides": edits.overrides.iter().map(|o| json!({
-            "target": o.target.to_string(),
-            "component": o.component,
-            "path": o.path,
-            "value": o.value.get_ron(),
-        })).collect::<Vec<_>>(),
+        "overrides": edits.overrides.iter().map(|o| {
+            let mut row = json!({
+                "target": o.target.to_string(),
+                "component": o.component,
+                "path": o.path,
+                "value": o.value.get_ron(),
+            });
+            if !o.via.is_empty() {
+                row["via"] = json!(o.via.iter().map(ToString::to_string).collect::<Vec<_>>());
+            }
+            row
+        }).collect::<Vec<_>>(),
         "added_components": edits.added_components.len(),
         "removed_components": edits.removed_components.len(),
         "added_children": edits.added_children.len(),
@@ -825,8 +850,31 @@ fn editor_set_variant_override(world: &mut World, params: &Value) -> Result<Valu
         Some(Value::String(text)) => Some(text.clone()),
         Some(other) => Some(other.to_string()),
     };
-    let updated =
-        set_variant_override(world, &path, target, component, field, value.as_deref()).map_err(rpc)?;
+    let via: Vec<Guid> = match params.get("via") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .and_then(|s| s.parse::<Guid>().ok())
+                    .filter(|g| !g.is_nil())
+                    .ok_or_else(|| {
+                        rpc(VariantEditError::new(
+                            "bad_value",
+                            "`via` entries must be non-nil local id guids",
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(rpc(VariantEditError::new(
+                "bad_value",
+                "`via` must be an array of local id guids",
+            )));
+        }
+    };
+    let updated = set_variant_override_via(world, &path, target, component, field, &via, value.as_deref())
+        .map_err(rpc)?;
     let overrides = read_variant_file(&path)
         .map(|f| f.base.overrides.len())
         .unwrap_or(0);
@@ -927,6 +975,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "string",
                         required: false,
                         description: "RON value (a JSON number or bool is used as is); null or omitted clears.",
+                    },
+                    ParamSchema {
+                        name: "via",
+                        kind: "array",
+                        required: false,
+                        description: "Optional ancestor local ids (guids, outermost first) to target one copy of a prefab nested more than once.",
                     },
                 ],
                 result: "{ path, overrides, instances_updated }",

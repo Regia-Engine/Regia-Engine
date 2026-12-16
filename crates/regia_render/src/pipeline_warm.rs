@@ -693,6 +693,7 @@ fn join_at<A: Send, B: Send>(
     let cancel = WARM_CANCEL.with(|c| c.borrow().clone());
     let stop = JOB_STOP.with(|s| s.borrow().clone());
     let axes = crate::frame_stats::current_key_axes();
+    let manifest = crate::pipeline_manifest::current_scope();
     // A traced frame path (`frame_stats::trace`) keeps the helper's creations too (ADR-10800).
     let traced = crate::frame_stats::tracing();
     let (ra, (rb, job, creates, created, events)) = std::thread::scope(|s| {
@@ -703,6 +704,7 @@ fn join_at<A: Send, B: Send>(
             CURRENT_TIER.with(|c| c.set(tier));
             // The helper's pipelines belong to the same forward set (ADR-7885).
             let _axes = crate::frame_stats::key_axes_scope(axes);
+            let _manifest = crate::pipeline_manifest::enter(manifest);
             WARM_CANCEL.with(|c| *c.borrow_mut() = cancel);
             JOB_STOP.with(|s| *s.borrow_mut() = stop);
             let _others = JoinOthersScope::enter(others);
@@ -1246,8 +1248,37 @@ fn run_deferred(shared: &Arc<Shared>, build: &dyn DeferredBuild) {
     }
     drop(state);
     shared.done.notify_all();
-    if save && let Some(Err(err)) = crate::pipeline_cache::save_installed() {
-        tracing::warn!(target: "regia_render", "pipeline cache save failed: {err}");
+    if save {
+        if let Some(Err(err)) = crate::pipeline_cache::save_installed() {
+            tracing::warn!(target: "regia_render", "pipeline cache save failed: {err}");
+        }
+        release_compile_heap();
+    }
+}
+
+/// Returns the heap the drained compiles freed to the OS ([`regia_platform::release_free_heap`]).
+///
+/// A driver's shader compiler allocates its working memory with the C allocator on the creating
+/// threads and frees it when each pipeline is done, but the allocator keeps those pages mapped
+/// while live blocks sit between them. With an empty driver shader cache (a first launch) that
+/// is most of a gigabyte: the Steam Deck's showcase held 1.6-1.8 GB RSS for the whole session,
+/// 0.36 GB after a warm start (ADR-12485). Runs on the warm worker after the queue drained and
+/// the cache was saved, keeping the trim call off the frame thread. Allocations on other
+/// threads can still contend for the allocator's arena locks during the trim.
+fn release_compile_heap() {
+    let _span = tracing::info_span!("pipeline_warm_heap_release").entered();
+    let before = regia_platform::process_memory();
+    let start = Instant::now();
+    let released = regia_platform::release_free_heap();
+    let took = start.elapsed();
+    if let (true, Some(before), Some(after)) = (released, before, regia_platform::process_memory()) {
+        tracing::info!(
+            target: "regia_render",
+            "heap released after pipeline warm: RSS {} MB -> {} MB in {:.1} ms",
+            before.resident_bytes / 1_000_000,
+            after.resident_bytes / 1_000_000,
+            took.as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -1306,6 +1337,9 @@ struct State {
     /// Renderers [`frame_job_handoff`] jobs warmed, for [`crate::RuntimeRenderer`] to adopt
     /// their pipelines ([`PipelineWarmQueue::take_warmed_renderer`]).
     warmed_renderers: VecDeque<crate::FrameRenderer>,
+    /// Renderers a pipeline manifest replay drew, with the id of the device their pipelines
+    /// belong to ([`PipelineWarmQueue::take_replayed_renderer`]).
+    replayed_renderers: VecDeque<(crate::FrameRenderer, u64)>,
     /// Id of the next queued job.
     next_id: u64,
     /// Jobs running on a worker (or inline) now.
@@ -1791,6 +1825,33 @@ impl PipelineWarmQueue {
         self.lock().warmed_renderers.pop_front()
     }
 
+    /// Queues `renderer`, whose pipelines were built on the device `device_id`, for the runtime
+    /// renderer to adopt before its first frame: a pipeline manifest replay's
+    /// ([`crate::pipeline_replay::PipelineReplay::hand_to`]). Returns whether it was queued
+    /// (`false` once the queue shut down).
+    pub fn push_replayed_renderer(&self, renderer: crate::FrameRenderer, device_id: u64) -> bool {
+        let mut state = self.lock();
+        if state.shutdown {
+            return false;
+        }
+        state.replayed_renderers.push_back((renderer, device_id));
+        true
+    }
+
+    /// The next renderer [`Self::push_replayed_renderer`] queued for the device `device_id`, each
+    /// once. Renderers of another device (the window host replaced the device they were drawn on)
+    /// are dropped on the way: their pipelines cannot be used on this one.
+    pub fn take_replayed_renderer(&self, device_id: u64) -> Option<crate::FrameRenderer> {
+        let mut state = self.lock();
+        while let Some((renderer, id)) = state.replayed_renderers.pop_front() {
+            if id == device_id {
+                return Some(renderer);
+            }
+            tracing::warn!(target: "regia_render", "replayed renderer from another device dropped");
+        }
+        None
+    }
+
     /// Marks each finished job's label resident as a [`regia_asset::LoadKind::Pipeline`] item
     /// of `sets` (a load set lists its warm jobs by label).
     pub fn attach_load_sets(&self, sets: regia_asset::LoadSets) {
@@ -2049,6 +2110,7 @@ fn shutdown_shared(shared: &Arc<Shared>, wait: Duration, log: bool) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.device = None;
     state.warmed_renderers.clear();
+    state.replayed_renderers.clear();
 }
 
 /// The non-blocking half of [`shutdown_shared`]: sets the shutdown and cancel flags, drops the
@@ -2611,8 +2673,11 @@ fn run_job(shared: &Arc<Shared>, device: &RenderDevice, tier: WarmTier, queued: 
         }
     }
     shared.done.notify_all();
-    if save && let Some(Err(err)) = crate::pipeline_cache::save_installed() {
-        tracing::warn!(target: "regia_render", "pipeline cache save failed: {err}");
+    if save {
+        if let Some(Err(err)) = crate::pipeline_cache::save_installed() {
+            tracing::warn!(target: "regia_render", "pipeline cache save failed: {err}");
+        }
+        release_compile_heap();
     }
 }
 
@@ -2692,9 +2757,11 @@ pub fn boot_warm_split() -> bool {
 /// single-sided frame does not draw). When those frames are done, the job queues the full warm
 /// of the same frame as [`BOOT_WARM_LATER_LABEL`] in [`WarmTier::Optional`]. A free boot worker
 /// picks it up at once. That job finishes the renderer the boot job handed off (ADR-10649): the
-/// later sets stay on it, which is what the game adopts. A second handoff would not merge them
-/// ([`crate::FrameRenderer::adopt_warm_pipelines`] moves pipelines only while the destination has
-/// none), and a device with no pipeline cache does not replay a renderer that was dropped. Its
+/// later sets stay on it, which is what the game adopts. A second handoff would merge them only
+/// in part ([`crate::FrameRenderer::adopt_warm_pipelines`] moves the whole cache only while the
+/// destination has none; into a renderer that has pipelines it moves the keyed forward sets it
+/// lacks, not the variant caches such as the glass-instance sets), and a device with no pipeline
+/// cache does not replay a renderer that was dropped. Its
 /// first-scene pipelines are already on that renderer. A first scene held for the boot tier
 /// ([`crate::first_start`]) then waits for the first-scene set only.
 pub fn push_boot_warm(
@@ -3270,6 +3337,21 @@ impl crate::FrameRenderer {
     }
 }
 
+/// The target a pipeline manifest replay draws a frame recipe into (`pipeline_replay`): the
+/// recipe's format and size, never read back.
+pub(crate) struct ReplayTarget(WarmTarget);
+
+impl ReplayTarget {
+    pub(crate) fn new(device: &RenderDevice, format: wgpu::TextureFormat, size: (u32, u32)) -> Self {
+        Self(WarmTarget::sized(device, format, false, size))
+    }
+
+    pub(crate) fn frame_target(&self) -> crate::FrameTarget<'_> {
+        let size = self.0.texture.size();
+        self.0.rect_target([0, 0, size.width, size.height], false)
+    }
+}
+
 /// What a frame warm builds besides the frame itself (`warm_extracted_with`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WarmScope {
@@ -3324,7 +3406,7 @@ pub(crate) fn optional_warm_step(
 /// material-graph builds, counted from the warm's start: 2 s, `REGIA_WARM_GRAPH_BUDGET_MS`
 /// overrides (`0`: install what has landed, never wait).
 /// A big level's graphs take longer than that to build even on many workers; waiting for all
-/// of them held a DO27 map's game-frame warm for ~50 s while its own pipelines took ~2 s.
+/// of them held a partner map's game-frame warm for ~50 s while its own pipelines took ~2 s.
 #[must_use]
 pub fn warm_graph_budget() -> Duration {
     static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
@@ -3955,7 +4037,7 @@ fn stand_ins_dropped_off_thread() -> u64 {
     STAND_INS_DROPPED_OFF_THREAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn drop_off_thread(renderer: crate::FrameRenderer) {
+pub(crate) fn drop_off_thread(renderer: crate::FrameRenderer) {
     let slot = Arc::new(Mutex::new(Some(renderer)));
     let theirs = slot.clone();
     // Registered (ADR-287): the end of the process waits for the renderer's frees.
@@ -4136,8 +4218,9 @@ impl GameFrameWarm {
         if let Some(late) = self.abandoned.as_ref().and_then(RendererWarm::take) {
             self.abandoned = None;
             if let Some(mut renderer) = late.renderer {
-                // The pipeline sets the stand-in has not built yet (a stand-in that drew no
-                // scene meanwhile) are taken instead of compiled on the frame thread.
+                // The pipeline sets the stand-in has not built yet (all of them for a stand-in
+                // that drew no scene meanwhile, else the keys it lacks) are taken instead of
+                // compiled on the frame thread.
                 let adopted = runtime.adopt_warm_pipelines(&mut renderer);
                 let salvaged = runtime.salvage_shared_draw(&mut renderer);
                 tracing::info!(
@@ -4719,7 +4802,7 @@ impl GameFrameWarm {
         }
         if let Some(flight) = self.in_flight.as_ref() {
             // Another warm covers this stretch (a level-load request, the splash's), if it warmed
-            // a large scene itself. One that started with nothing to upload (DO27 tester A2: a
+            // a large scene itself. One that started with nothing to upload (a partner game tester A2: a
             // backdrop already resident) does not: the map arriving meanwhile is warmed after it.
             let (bytes, meshes) = flight.uploads;
             if bytes >= self.new_scene_min_bytes || meshes >= self.new_scene_min_meshes {
@@ -4729,7 +4812,7 @@ impl GameFrameWarm {
         }
         if self.requested {
             // A pending request warms the frame itself once it is renderable; one that expires
-            // instead (the splash's, dropped when the splash is gone: DO27's order) must not
+            // instead (the splash's, dropped when the splash is gone: a partner game's order) must not
             // use up the stretch.
             return;
         }
@@ -5154,6 +5237,24 @@ impl GameFrameWarm {
         }
         false
     }
+}
+
+/// Builds the decal receiver's pass variants into `device`'s shared pipelines
+/// ([`RenderDevice::shared_pipelines`]), so every renderer on the device draws its first
+/// projected decal without compiling them. Run it off the frame thread before the first decal
+/// draws (an effects runtime's layer install job, an editor's play warm); a renderer whose own
+/// warm already built them finds them stored. A failed build is stored too: the descriptors are
+/// fixed, so building again would fail the same way.
+///
+/// # Errors
+///
+/// A receiver pipeline failed to build, or the warm queue running this shut down
+/// ([`crate::warm_cancelled`]).
+#[tracing::instrument(skip_all)]
+pub fn warm_decal_receiver(device: &RenderDevice) -> Result<(), crate::RenderError> {
+    let mut receiver = crate::decal_receiver::DecalReceiver::default();
+    receiver.share_pipelines(device.shared_pipelines());
+    receiver.prewarm_pipelines(&device.device)
 }
 
 /// The engine's canonical frame: one lit quad with the default material, the sun with
@@ -6435,7 +6536,7 @@ mod tests {
         queue.shutdown();
     }
 
-    /// (c) of the DO27 first-frame-stall brief (ADR-7883): the watchdog abandons a running round
+    /// (c) of the partner game first-frame-stall brief (ADR-7883): the watchdog abandons a running round
     /// of the host's scene prepare; the prepare still ends in `presented` (late) with `timed_out`
     /// once the stand-in's first scene frame is presented, and sends its `SceneReady` once.
     #[test]
@@ -7424,7 +7525,7 @@ mod tests {
         // A covering splash: its own rules apply, no new-scene request.
         gw.note_scene(Some(&queue), &runtime, Some(&map), false);
         assert!(!gw.is_pending());
-        // DO27's order: the splash finishes with no scene (its request waits), then fades and
+        // a partner game's order: the splash finishes with no scene (its request waits), then fades and
         // the request is dropped. That pending request must not use up the scene-less stretch.
         gw.note_splash(true, false);
         assert!(gw.is_pending());
@@ -7500,7 +7601,7 @@ mod tests {
         queue.shutdown();
     }
 
-    /// DO27's order: `finish()` at sim boot, the splash fades, the scene arrives 30+ s later.
+    /// A partner game's order: `finish()` at sim boot, the splash fades, the scene arrives 30+ s later.
     /// The late scene is never blanked: the splash request expired with the splash, nothing
     /// moves the runtime renderer, and the scene draws on its first tick.
     #[test]

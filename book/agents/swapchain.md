@@ -23,7 +23,7 @@ surface, ordered by window entity. A headless app has no window surfaces and ans
 | `alpha_mode` | `Opaque` whenever the surface lists it. |
 | `frame_latency` | Frames the CPU may queue ahead of the display (2; `REGIA_FRAME_LATENCY` sets 1 to 3 for an A/B run, see below). |
 | `copy_src` | The swapchain can be read back (screenshots). |
-| `requested` | `{ present: vsync / uncapped / vrr / mailbox, window_present: vsync / vsync_relaxed / immediate, hdr: sdr / hdr10 / scrgb }`. |
+| `requested` | `{ present: vsync / uncapped / vrr / mailbox / fifo, window_present: vsync / vsync_relaxed / immediate, hdr: sdr / hdr10 / scrgb }`. |
 | `hdr_active` | The configured color space is HDR. |
 | `hdr_fallback` | Why an HDR request was configured as SDR: `not_offered` (the surface does not list the format and color space pair), `display_sdr` (the display is not in an HDR mode, for example Windows HDR is off) or `hdr_unsupported_on_backend` (the backend cannot express an HDR swapchain in wgpu 30: GL, the browser backend; ADR-10221). `null` otherwise. |
 | `offered` | `{ present_modes, hdr }`: what the surface lists. |
@@ -52,6 +52,15 @@ surface, ordered by window entity. A headless app has no window surfaces and ans
   it with a frame cap, or the GPU renders frames the display never shows. Check it with
   `render.swapchain`: `requested.present` is `mailbox` and `present_mode_effective` `Mailbox` (or `Fifo`
   where the surface has no mailbox).
+- **Strict FIFO** (`PresentPolicy::Fifo`, ADR-14603): always `Fifo`, whatever the window's
+  `present_mode` asks for and whatever else the surface offers. The plain vsync policy resolves to
+  `FifoRelaxed` where the surface lists it, which tears a frame that misses the vertical blank; a game
+  that must never tear (or that compares frame pacing across machines) asks for `Fifo`. Every surface
+  supports `Fifo`. Check it with `render.swapchain`: `requested.present` is `fifo` and
+  `present_mode_effective` `Fifo`; `settings.get` reports `vsync_note: "host_fifo_policy"` when the vsync
+  setting is off. Frame generation is the one exception: while it runs, a FIFO window presents with
+  `Mailbox` where the surface lists it (two presents per tick on FIFO would halve the rendered rate), which
+  does not tear either; `present_mode_effective` reports `Mailbox` until generation stops.
 - **Display luminance.** When the platform reports no display luminance (desktop), the display's
   peak and minimum nits from this report fill `DisplayLuminance`, and a calibration still at its
   platform default takes them (see [Display calibration](display-calibration.md)).
@@ -101,6 +110,7 @@ No parameters. Read-only. Returns the app's host directories (`null` when not co
 | Field | Meaning |
 |---|---|
 | `os` | `std::env::consts::OS` (`linux`, `windows`, `android`, `macos`). |
+| `data_dir` | The data root from `REGIA_DATA_DIR` or `regia_platform::paths::set_data_dir`, `null` when neither is set (and always on Android). With a root, `user`, `cache` and `logs` are its `user`, `cache` and `logs` folders. |
 | `user`, `cache`, `logs` | Host paths of `user://`, `cache://`, `logs://`. On Windows `user://` is `%APPDATA%\RegiaEngine\<exe>` and `cache://` is `%LOCALAPPDATA%\RegiaEngine\<exe>`. |
 | `crash_reports` | Where panic text reports go (`logs://`, read them with `diagnostics.crash_reports`). |
 | `feedback` | The feedback folder: feedback bundles, crash bundles and native-crash minidumps. On Windows, with the standard `user://`, it is the non-roaming `%LOCALAPPDATA%\RegiaEngine\<exe>\feedback`, so dumps never sync with a roaming profile. |

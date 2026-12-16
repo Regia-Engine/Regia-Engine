@@ -762,7 +762,7 @@ fn morph_target_and_bone_scale_change_rendered_pixels_without_new_pipelines() {
             "title": "Morph Demo",
             "status": "orderable",
             "snapshot_id": "2026-11-29-000000000000",
-            "cart": {"platform": "test", "mode": "shopify_lines"},
+            "cart": {"platform": "test", "mode": "storefront_lines"},
             "axes": [
                 {
                     "group": "Material",

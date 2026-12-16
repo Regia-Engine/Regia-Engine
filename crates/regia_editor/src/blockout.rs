@@ -893,6 +893,10 @@ pub fn menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
             Err(e) => e.message,
         });
     }
+    let (grid_toast, _push_id) = crate::grid_block::controls(ui, world);
+    if let Some(message) = grid_toast {
+        toast = Some(message);
+    }
 
     toast
 }

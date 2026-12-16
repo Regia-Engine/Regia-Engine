@@ -28,7 +28,7 @@ frame times and `render.problems`. Without the renderer those parts say why they
 
 ## Open the prompt
 
-**No key is bound by default.** DO27 uses the F-keys. Use one of these instead:
+**No key is bound by default.** A partner game uses the F-keys. Use one of these instead:
 
 - **A menu entry.** Put `FEEDBACK_MENU_ITEM` ("Send feedback") in the pause or settings menu and
   call `regia_framework::feedback::open_prompt(world)` when the player picks it. Or spawn the
@@ -38,7 +38,7 @@ frame times and `render.problems`. Without the renderer those parts say why they
   binding. A game that wants a key binds the action in its `InputConfig`, and players can rebind
   it like any other action (`InputRebinder`).
 - **A raw key.** Set `FeedbackConfig::hotkey` to a physical key name such as `"KeyB"`. Leave it
-  `None` for DO27.
+  `None` for a partner game.
 
 The screenshot is taken before the panel appears, so the panel is never in it.
 `Feedback::is_prompt_open()` is true while the prompt shows. Skip gameplay input during that
@@ -64,6 +64,7 @@ with a roaming profile; ADR-525):
 | `build_info.json` | version, git hash, profile, and the packaged `build_info.json` |
 | `host.json` | the game's own fields |
 | `crash.txt` | crash bundles only: the panic message, location and backtrace |
+| `README.txt`, `logs/*`, `crashes/*`, `replay/*`, `content.txt` | the game's own files, when it attaches them ([below](#attach-logs-crashes-a-replay-and-the-content-list)) |
 
 The folder keeps the newest 50 bundles (`FeedbackConfig::keep`). The PNG encode and the file
 write run on a worker thread, so sending never causes a hitch.
@@ -87,6 +88,52 @@ host.set_provider(|_| vec![("position".into(), "0, 0, 0".into())]);
 
 `set` fields go into crash bundles too. Provider fields go only into prompt and agent captures,
 because a panic hook cannot reach the world.
+
+## Attach logs, crashes, a replay and the content list
+
+A game that writes its own log files, crash files or replays can have every bundle carry them,
+and can list the content and mod files the player has, each with its SHA-256:
+
+```rust,wrap
+# use regia_ecs::prelude::World;
+# use regia_framework::feedback::{BundleFiles, ContentFolder, FeedbackHost, LogPattern};
+# let mut world = World::new();
+# world.insert_resource(FeedbackHost::default());
+# let game_dir = std::path::PathBuf::from("game");
+# let user_dir = std::path::PathBuf::from("user");
+world.resource_mut::<FeedbackHost>().set_files(BundleFiles {
+    // The newest 3 `.log` files (`keep_logs`).
+    log_dirs: vec![(user_dir.join("logs"), LogPattern::ending(".log"))],
+    // The newest 5 crash files (`keep_crashes`); by default `crash-*.txt` and `*.dmp`.
+    crash_dirs: vec![user_dir.join("crashes")],
+    // The newest replay only.
+    replay_dirs: vec![user_dir.join("replays")],
+    replay_ext: vec!["rpl".into()],
+    content: vec![
+        ContentFolder::new("base", game_dir.join("data")),
+        ContentFolder::new("mods", user_dir.join("mods")),
+    ],
+    ..BundleFiles::default()
+});
+```
+
+The bundle then holds `logs/<name>`, `crashes/<name>`, `replay/<name>`, `content.txt` and a
+`README.txt` that names every part, the folder it came from (the home folder shown as `~`) and
+anything left out: a missing or unreadable folder, a file too large, a cap reached.
+`feedback.json` sums it up under `parts`. The limits:
+
+| Part | Limit |
+|---|---|
+| a log or a text crash file | the last 8 MiB, cut at the start of a line |
+| a replay or a minidump | 48 MiB; a larger one is left out and named |
+| `content.txt` | 4000 files across all folders, 8 folder levels deep; symbolic links are not followed; a file over 256 MiB is listed as `(too large to hash)` |
+| the whole bundle | 256 MiB: the replay is dropped first, then the oldest logs, then the oldest crash files |
+
+Logs and text crash files go through the same scrub as `log_tail.txt`, so a value registered with
+`regia::privacy::add_secret` never reaches the bundle. Replays and minidumps are copied byte for
+byte: do not write secrets into them. Crash bundles written by the panic hook do not carry these
+parts. The files are read and hashed on the bundle writer thread, never on the frame thread. The
+entries are described in `docs/formats/feedback-bundle-v1.md`.
 
 ## Upload later (the game's choice)
 

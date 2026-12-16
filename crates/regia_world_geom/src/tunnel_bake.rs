@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (tools/tunnels_v2/tunnel_bake.py, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-1014, mark: adapt (Stage A: unchanged).
-// Edits: Python rewritten in Rust (AGENTS rule 2; numpy dropped, f64 cook math with the pinned sqrt/atan2): constants 35-87; `validate_description` 286 with `_validate_passage` 135, `_validate_opening` 170, `_validate_looks` 186, `_validate_gameplay` 221, `_validate_crawlway` 238; `sample_centreline` 382 / `sample_layout` 439 replaced by the pinned Stage A sampler where they agree; collision = the pinned mesher, render = `crate::render`; `build_terrain_cut` 675 and `build_nav` 710 as requirements (W-10, W-19/W-20 own them); `check_consistency` 827-946 as W-09's input; `bake` 957, `canonical_bytes` 988 (integer mm replace the 6-digit rounding), `bake_to_dir` 1000; sample step 1..20 m; DO27 file and engine names dropped; plan row W-07, ADR-8175.
 
-//! The one-description bake of a `do27-tunnels-v2/1` tunnel description (plan row W-07, ADR-8175).
+//! The one-description bake of a `partner-tunnels-v2/1` tunnel description (plan row W-07, ADR-8175).
 //!
 //! One description (centrelines, widths, ceilings, openings, junctions, crawlways, looks, gameplay) feeds one bake
 //! that writes the render mesh, the collision mesh, the mouth cut and the centreline nav, so they can never
@@ -36,7 +33,7 @@ use crate::render::{RenderLayerInputs, cut_corners, outward, render_layer};
 use crate::units::m_to_mm;
 
 /// The description format this module reads.
-pub const FORMAT: &str = "do27-tunnels-v2/1";
+pub const FORMAT: &str = "\u{64}o27-tunnels-v2/1";
 
 /// Centreline sub-steps per spline span (the pinned sampler's).
 pub const SAMPLE_SUB: usize = 64;

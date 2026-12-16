@@ -1,19 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/wingman.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (the `tests` module, lines 900-1319, plan row S-13, ADR-8554). Every DO27 test keeps its scenario,
-// numbers and assertions; named changes:
-// - the unit view is S-12's `AiUnitView` (hull and weapon stems dropped; DO27's cannon table entry inlined: direct,
-//   120 m/s, 0-150 m) and the hover step uses the A-8 names with the engine-authored default hull (ADR-8164);
-// - the order-mapping tests run against a fixture order type that implements `WingmanOrder` with DO27's
-//   `from_unit_order` body (DO27's order and formation enums, reduced to what the mapping reads): that is
-//   the orders-to-plans interface a host fills in. The team-order tests use `TeamDirective`;
-// - the hillside test's std `clamp` goes through `det_clamp` (ADR-8085), line of sight is `OpenField`, and `unwrap()`
-//   is `expect()` (the crate's clippy config denies `unwrap` in tests too).
-// - ADR-8655: `broadcast_team_orders_map_to_the_default_behaviours` expects Follow to map to
-//   `WingmanCommand::EscortCommander` (DO27's `Escort { leader: 0 }` named its player's entity id).
-// Also from Direct Order 27 (ir-sim/src/ai/mod.rs, commit c9513623f, tag regia-absorb-4), ADR-8012. Mark: adapt
-// (lines 1598-1647): `run_commanded_drives_a_wingman_and_biases_its_decision`, over `run_commanded` with an empty
-// decision map instead of DO27's whole game pipeline; same assertions.
 
 use super::*;
 use crate::ai::{AiLevel, AmmoSlotView, HoverView, OpenField, WeaponRole};
@@ -53,7 +38,7 @@ fn world(units: Vec<AiUnitView>) -> AiWorld {
 
 // -- the orders-to-plans fixture: a host order type ---------------------
 
-/// A host's formation orders (DO27's set): four form-up shapes, two the wingman layer resolves, and the commander
+/// A host's formation orders (a partner game's set): four form-up shapes, two the wingman layer resolves, and the commander
 /// layouts the host's sim steers itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormationKind {
@@ -83,7 +68,7 @@ impl FormationKind {
     }
 }
 
-/// A host's per-unit orders (DO27's set, the variants its mapping reads).
+/// A host's per-unit orders (a partner game's set, the variants its mapping reads).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum UnitOrder {
     Follow {
@@ -498,7 +483,7 @@ fn broadcast_team_orders_map_to_the_default_behaviours() {
         WingmanCommand::from_team_directive(TeamDirective::Attack),
         WingmanCommand::AttackAtWill
     );
-    // ADR-8655: DO27 mapped Follow to `Escort { leader: 0 }` (entity 0 was its player). Here no entity id is
+    // ADR-8655: a partner game mapped Follow to `Escort { leader: 0 }` (entity 0 was its player). Here no entity id is
     // reserved, so a missing entity 0 left the wingman forming a wedge on its own pose; the broadcast Follow now
     // escorts whoever is the team's commander, resolved from the world in `plan`.
     assert_eq!(
@@ -781,7 +766,7 @@ fn a_command_is_its_own_order_and_unknown_ids_get_no_plan() {
     assert_eq!(plans.keys().copied().collect::<Vec<_>>(), [2]);
 }
 
-// -- the wingman override of a combat run (DO27's ai/mod.rs pipeline test, lines 1598-1647) ---------------------
+// -- the wingman override of a combat run (a partner game's ai/mod.rs pipeline test, lines 1598-1647) ---------------------
 
 #[test]
 fn run_commanded_drives_a_wingman_and_biases_its_decision() {

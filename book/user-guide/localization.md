@@ -508,3 +508,60 @@ attributes and comments stay), the file is written atomically, and Edit ▸ Undo
 what `regia loc gather` does, **Find usages** lists the UI files, scenes, conversations and code that name the selected
 key, and **Pseudo (viewport)** shows the game's text pseudo-localized while you work. Agents use the same functions
 through `editor.loc_*` ([agents](../agents/editor-localization.md)).
+
+## Checking player text: spelling, emoji and case
+
+`regia loc lint-text` reads the project's `.ftl` files for the source locale (or each `--locale TAG`) and checks every
+message and attribute value that a player reads:
+
+| Check | Finding |
+|---|---|
+| `spelling` | A UK spelling, with its US form (`colour` → `color`, `organise` → `organize`, `centre` → `center`). The table ships with the tool and covers the common word endings and their inflections (`colours`, `organised`, `cancelled`). `--spelling none` turns it off. |
+| `emoji` | An emoji or pictograph in the text. Three symbols are accepted by default (✓ ✗ ⚠); `--allow ★` accepts another one. |
+| `case` | Text that starts with a lowercase letter, or a capitalized word in the middle of a sentence that is not a proper noun. Text without spaces (keys, labels such as `OK`) and text with no lowercase letters are not checked. Weekdays, months and language names are proper nouns by default. |
+
+Fluent placeables (`{ $count }`, `{ -brand }`) are treated as words that cannot be wrong. Key hints in brackets
+(`Press [E] to open`) are ignored by the case check.
+
+```console
+$ regia loc lint-text --project mygame
+assets/localization/en/main.ftl:12 [menu-options]: spelling: UK spelling "colour"; US "color"
+assets/localization/en/main.ftl:19 [hud-ammo]: case: "Ammo" is capitalized mid-sentence (add it as a proper noun if it is a name)
+loc lint-text: 84 strings, 2 findings
+```
+
+`--source PATH` (a file or a directory, repeatable) also checks the string literals in a game crate's Rust code. Only
+literals that read as player text are checked: identifiers, paths, keys, format strings (`{}`), and literals on a line
+that logs, panics, asserts or builds an error (`println!`, `tracing::`, `.expect(`, `bail!`, `loc!(` and so on) are
+skipped. Directories named `target`, `tests` and `benches`, and hidden directories, are not read. The scan is line
+based: a literal whose call starts on an earlier line is checked.
+
+Project words go in `loc-lint.txt` at the project root, one directive per line (`#` starts a comment):
+
+```text
+# loc-lint.txt: a comment line
+# a word every check accepts
+allow armour
+# a name that stays capitalized mid-sentence (one or more words)
+proper-noun North Ridge
+# an abbreviation, accepted the same way as a proper noun
+acronym HUD
+# an extra UK → US pair for the spelling check
+spelling learnt learned
+```
+
+A comment is a whole line; text after a directive is part of its value.
+
+The same words can be given for one run with `--allow WORD` and `--proper-noun NAME`; `--skip spelling|emoji|case`
+turns a check off. `--json` prints one document:
+
+```json
+{"command": "loc lint-text", "ok": false, "locales": ["en"], "source_files": 0, "strings": 84,
+ "findings": [{"file": "assets/localization/en/main.ftl", "line": 12, "id": "menu-options",
+   "check": "spelling", "word": "colour", "suggestion": "color", "message": "...", "text": "Colour settings"}]}
+```
+
+For a Rust literal, `id` is null and `file` is the source path. Exit 0 means no findings. Exit 1 means findings, or an
+error: `loc_lint_text_usage` (an unknown `--spelling`, `--skip` or `--locale`, or a `loc-lint.txt` line that is not a
+directive, reported with its line number) or `loc_lint_text_read` (an unreadable `loc-lint.txt` or source file, or a
+`--source` path that does not exist). The tool only reads files.

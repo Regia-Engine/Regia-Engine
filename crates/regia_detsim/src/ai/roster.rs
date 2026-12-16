@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/combat.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 77-144, `TeamTargets::build_for` and `allies`, plan row S-09 re-copy). Kept: the team lists are
-// built once per tick and hold each team's rows in world (slot) order, the same list a filter over the whole world
-// gives. Named changes: the lists hold slots of any host array, not resolved game targets; a team is a host
-// closure's answer (`None` keeps a row off every roster); the lists are one counting-sort table reused across
-// ticks instead of a map of vectors; the team cap is a setting (`RosterSettings`).
 //
-// Portions copied from Direct Order 27 (ir-sim/src/state.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 2523-2529 and 20932-20993, the entity id -> slot cache, plan row S-09 re-copy). Kept: the index
-// is rebuilt once per tick, the first slot of an id wins (what a forward scan returns), a lookup checks that the
-// slot still holds the id and falls back to the forward scan when it does not, a row pushed at the end is noted
-// without a rebuild. Named changes: a sorted `(id, slot)` table instead of a hash map (no hash containers in
-// lockstep code), every `(id, slot)` pair is kept so a reported remove never loses a later duplicate, removes are
-// reported (`SlotIndex::remove`), and the lookup counts its fallbacks.
 
 //! [`TeamRosters`] and [`SlotIndex`]: per-tick team lists and an id -> slot index, so AI queries read one
 //! team's rows instead of filtering the whole world once per unit.

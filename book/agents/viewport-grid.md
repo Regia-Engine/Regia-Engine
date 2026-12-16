@@ -51,12 +51,17 @@ These are view state: they are not saved with the level or the project and are n
 
 Every parameter is optional; no parameters reads the state. Every value is checked before anything changes.
 
+`origin` is a per-pane show flag ([Viewport Show flags and the navigation preview](viewport-flags.md), ADR-14089). It edits
+the active pane, the pane Show ▸ World origin edits, when `view` is omitted, and the first pane of that view kind
+otherwise; the reply's `origin` and `grid` are that pane's. The flag is saved per level in `.regia/editor_view.ron`;
+`plane` and `major_every` last for the session only.
+
 Result: `{ plane, major_every, origin, grid, snap_step, view, minor_step, major_step, levels }`.
 
 | Key | Meaning |
 |---|---|
 | `plane`, `major_every`, `origin` | The settings after the call. |
-| `grid` | The Show ▸ Grid flag (set it with `editor.set_viewport { grid }`). |
+| `grid` | The pane's Show ▸ Grid flag and the View ▸ Grid switch together (set the flag with `editor.set_viewport { grid }`). |
 | `snap_step` | The base step the grid uses (the translation snap step, or 1). |
 | `view` | The pane kind the levels were computed for. |
 | `minor_step` | The finest drawn cell at the pane's current camera, world units. |

@@ -790,3 +790,287 @@ fn tiny_off_axis_sphere_normals_remain_unit_length() {
     let hit = h.raycast(HitTime::at(1), ray, |_| true).unwrap().unwrap();
     assert!((hit.normal.length_squared() - 1.0).abs() < 1.0e-5);
 }
+
+/// Axis-aligned box planes, outward, solid `n · p <= w`. Order is +X, -X, +Y, -Y, +Z, -Z.
+fn box_planes(centre: [f32; 3], half: [f32; 3]) -> [[f32; 4]; 6] {
+    let [cx, cy, cz] = centre;
+    let [hx, hy, hz] = half;
+    [
+        [1.0, 0.0, 0.0, cx + hx],
+        [-1.0, 0.0, 0.0, -cx + hx],
+        [0.0, 1.0, 0.0, cy + hy],
+        [0.0, -1.0, 0.0, -cy + hy],
+        [0.0, 0.0, 1.0, cz + hz],
+        [0.0, 0.0, -1.0, -cz + hz],
+    ]
+}
+
+fn hull_of(id: u64, part: u32, planes: &[[f32; 4]], centre: Vec3, radius: f32) -> HistoryHull<'_> {
+    HistoryHull {
+        id,
+        part,
+        tag: part + 1,
+        offset: Transform::IDENTITY,
+        planes,
+        bound_centre: centre,
+        bound_radius: radius,
+    }
+}
+
+/// Chassis, turret and fin of a notched body. The point (1.3, 1.4, 0) sits in none of them.
+fn notch_parts() -> ([[[f32; 4]; 6]; 3], [Vec3; 3], [f32; 3]) {
+    let specs = [
+        ([0.0, -0.15, 0.0], [2.0, 0.35, 2.0]),
+        ([0.0, 1.2, 0.0], [0.4, 1.0, 0.5]),
+        ([-1.8, 1.1, 0.0], [0.2, 0.9, 0.5]),
+    ];
+    let mut planes = [[[0.0; 4]; 6]; 3];
+    let mut centres = [Vec3::ZERO; 3];
+    let mut radii = [0.0; 3];
+    for (i, (c, h)) in specs.iter().enumerate() {
+        planes[i] = box_planes(*c, *h);
+        centres[i] = Vec3::new(c[0], c[1], c[2]);
+        radii[i] = Vec3::new(h[0], h[1], h[2]).length();
+    }
+    (planes, centres, radii)
+}
+
+#[test]
+fn cast_hulls_misses_a_notch_that_a_recorded_sphere_hits() {
+    let mut h = history(4);
+    h.record(
+        1,
+        &[HitSample {
+            id: 3,
+            pose: Transform::IDENTITY,
+            parts: &[HitPart::new(HitVolume::Sphere { radius: 20.0 }, 9)],
+        }],
+    )
+    .unwrap();
+    let time = HitTime::at(1);
+    let origin = Vec3::new(1.3, 1.4, 0.0);
+    let ray = HitRay::new(origin, -Vec3::Z, 100.0).unwrap();
+    let stand_in = h.raycast(time, ray, |_| true).unwrap().unwrap();
+    assert_eq!(stand_in.distance.to_bits(), 0.0f32.to_bits());
+    assert_eq!(stand_in.id, 3);
+
+    let (planes, centres, radii) = notch_parts();
+    let hulls = [
+        hull_of(3, 0, &planes[0], centres[0], radii[0]),
+        hull_of(3, 1, &planes[1], centres[1], radii[1]),
+        hull_of(3, 2, &planes[2], centres[2], radii[2]),
+    ];
+    let through = h
+        .cast_hulls(
+            time,
+            Vec3::new(1.3, 1.4, 5.0),
+            Vec3::new(1.3, 1.4, -5.0),
+            0.0,
+            &hulls,
+            |_| true,
+        )
+        .unwrap();
+    assert!(through.is_none());
+
+    let turret = h
+        .cast_hulls(
+            time,
+            Vec3::new(0.0, 1.2, 5.0),
+            Vec3::new(0.0, 1.2, -5.0),
+            0.0,
+            &hulls,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(turret.id, 3);
+    assert_eq!(turret.part, 1);
+    assert_eq!(turret.distance.to_bits(), 4.5f32.to_bits());
+    assert_eq!(turret.point.z.to_bits(), 0.5f32.to_bits());
+    assert_eq!(turret.normal, Vec3::Z);
+}
+
+#[test]
+fn cast_hulls_uses_the_blended_pose() {
+    let mut h = history(4);
+    h.record(
+        0,
+        &[HitSample {
+            id: 7,
+            pose: at(0.0, 0.0, 0.0),
+            parts: &[SPHERE],
+        }],
+    )
+    .unwrap();
+    h.record(
+        1,
+        &[HitSample {
+            id: 7,
+            pose: at(4.0, 0.0, 0.0),
+            parts: &[SPHERE],
+        }],
+    )
+    .unwrap();
+    let time = HitTime::new(0, 0.5).unwrap();
+    let (pose, _) = h.window_for(time).unwrap().entity(7).unwrap();
+    let turret = box_planes([0.0, 1.2, 0.0], [0.4, 1.0, 0.5]);
+    let hulls = [hull_of(
+        7,
+        0,
+        &turret,
+        Vec3::new(0.0, 1.2, 0.0),
+        Vec3::new(0.4, 1.0, 0.5).length(),
+    )];
+    let x = pose.p.x;
+    let hit = h
+        .cast_hulls(
+            time,
+            Vec3::new(x, 1.2, 5.0),
+            Vec3::new(x, 1.2, -5.0),
+            0.0,
+            &hulls,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.distance.to_bits(), 4.5f32.to_bits());
+    assert_eq!(hit.point.x.to_bits(), x.to_bits());
+    assert_eq!(hit.point.z.to_bits(), 0.5f32.to_bits());
+    assert_eq!(hit.normal, Vec3::Z);
+    assert!(
+        h.cast_hulls(
+            time,
+            Vec3::new(0.0, 1.2, 5.0),
+            Vec3::new(0.0, 1.2, -5.0),
+            0.0,
+            &hulls,
+            |_| true,
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn cast_hulls_inside_reports_only_when_moving_deeper() {
+    let mut h = history(4);
+    h.record(
+        1,
+        &[HitSample {
+            id: 1,
+            pose: Transform::IDENTITY,
+            parts: &[SPHERE],
+        }],
+    )
+    .unwrap();
+    let time = HitTime::at(1);
+    let unit = box_planes([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let hulls = [hull_of(1, 0, &unit, Vec3::ZERO, sqrt(3.0))];
+    let inside = Vec3::new(0.0, 0.0, 0.5);
+    assert!(
+        h.cast_hulls(time, inside, inside, 0.0, &hulls, |_| true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.cast_hulls(time, inside, Vec3::new(0.0, 0.0, 1.5), 0.0, &hulls, |_| true,)
+            .unwrap()
+            .is_none()
+    );
+    let deeper = h
+        .cast_hulls(time, inside, Vec3::new(0.0, 0.0, -0.5), 0.0, &hulls, |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deeper.distance.to_bits(), 0.0f32.to_bits());
+    assert_eq!(deeper.point, inside);
+    assert_eq!(deeper.normal, Vec3::Z);
+
+    let ray_out = HitRay::new(inside, Vec3::Z, 10.0).unwrap();
+    let ray_in = HitRay::new(inside, -Vec3::Z, 10.0).unwrap();
+    assert!(
+        h.raycast_hulls(time, ray_out, &hulls, |_| true)
+            .unwrap()
+            .is_none()
+    );
+    let hit = h.raycast_hulls(time, ray_in, &hulls, |_| true).unwrap().unwrap();
+    assert_eq!(hit.distance.to_bits(), 0.0f32.to_bits());
+    assert_eq!(hit.normal, Vec3::Z);
+    assert_eq!(hit.point, inside);
+}
+
+#[test]
+fn empty_hull_list_matches_raycast_bit_for_bit() {
+    let mut h = history(4);
+    h.record(
+        1,
+        &[HitSample {
+            id: 4,
+            pose: at(0.0, 0.0, 3.0),
+            parts: &[SPHERE],
+        }],
+    )
+    .unwrap();
+    let time = HitTime::at(1);
+    let ray = ray_z(0.0, 0.0);
+    let plain = h.raycast(time, ray, |_| true).unwrap().unwrap();
+    let same = h.raycast_consistent(time, ray, &[], |_| true).unwrap().unwrap();
+    assert_eq!(plain.id, same.id);
+    assert_eq!(plain.part, same.part);
+    assert_eq!(plain.tag, same.tag);
+    assert_eq!(plain.distance.to_bits(), same.distance.to_bits());
+    assert_eq!(plain.point.x.to_bits(), same.point.x.to_bits());
+    assert_eq!(plain.point.y.to_bits(), same.point.y.to_bits());
+    assert_eq!(plain.point.z.to_bits(), same.point.z.to_bits());
+    assert_eq!(plain.normal.x.to_bits(), same.normal.x.to_bits());
+    assert_eq!(plain.normal.y.to_bits(), same.normal.y.to_bits());
+    assert_eq!(plain.normal.z.to_bits(), same.normal.z.to_bits());
+}
+
+#[test]
+fn consistent_ray_ignores_a_sphere_stand_in_for_a_hulled_id() {
+    let mut h = history(4);
+    let far = HitPart::new(HitVolume::Sphere { radius: 0.5 }, 2);
+    h.record(
+        1,
+        &[
+            HitSample {
+                id: 1,
+                pose: Transform::IDENTITY,
+                parts: &[HitPart::new(HitVolume::Sphere { radius: 50.0 }, 1)],
+            },
+            HitSample {
+                id: 2,
+                pose: at(1.3, 1.4, -8.0),
+                parts: &[far],
+            },
+        ],
+    )
+    .unwrap();
+    let time = HitTime::at(1);
+    let ray = HitRay::new(Vec3::new(1.3, 1.4, 0.0), -Vec3::Z, 100.0).unwrap();
+    let stand_in = h.raycast(time, ray, |_| true).unwrap().unwrap();
+    assert_eq!(stand_in.id, 1);
+    assert_eq!(stand_in.distance.to_bits(), 0.0f32.to_bits());
+
+    let (planes, centres, radii) = notch_parts();
+    // This box lies on the ray. Its id is not in the window, so the cast must skip it.
+    let decoy = box_planes([1.3, 1.4, -2.0], [0.5, 0.5, 0.5]);
+    let hulls = [
+        hull_of(1, 0, &planes[0], centres[0], radii[0]),
+        hull_of(1, 1, &planes[1], centres[1], radii[1]),
+        hull_of(1, 2, &planes[2], centres[2], radii[2]),
+        hull_of(99, 0, &decoy, Vec3::new(1.3, 1.4, -2.0), 0.5 * sqrt(3.0)),
+    ];
+    let hit = h
+        .raycast_consistent(time, ray, &hulls, |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.id, 2);
+    assert_eq!(hit.distance.to_bits(), 7.5f32.to_bits());
+    assert_eq!(hit.normal, Vec3::Z);
+    assert!(
+        h.raycast_consistent(time, ray, &hulls, |id| id != 2)
+            .unwrap()
+            .is_none()
+    );
+}

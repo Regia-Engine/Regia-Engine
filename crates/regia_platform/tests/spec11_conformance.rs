@@ -51,6 +51,7 @@ fn window_fields_are_the_spec_list() {
         title,
         logical_size,
         mode,
+        monitor,
         present_mode,
         resizable,
         decorations,
@@ -64,6 +65,7 @@ fn window_fields_are_the_spec_list() {
     assert!(!title.is_empty());
     assert!(logical_size.0 > 0.0 && logical_size.1 > 0.0);
     assert_eq!(mode, WindowMode::Windowed);
+    assert_eq!(monitor, None, "None means the current monitor");
     assert_eq!(present_mode, PresentMode::Vsync);
     assert!(resizable && decorations && cursor_visible);
     assert_eq!(cursor_grab, CursorGrab::None);

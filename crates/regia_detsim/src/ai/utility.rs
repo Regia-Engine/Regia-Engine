@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/utility.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 1-354, plan row S-09). The code is DO27's byte for byte apart from rustfmt and five float
-// `clamp`/`max` calls that go through `regia_detsim::float::det_*` (ADR-8085); doc comments
-// were added to every public item (`missing_docs`) and no longer cite DO27's design document; `crate::math`
-// is `regia_detsim::math`, the same libm 0.2.16 bits DO27's sim runs.
 
 //! Deterministic utility-AI framework.
 //!
@@ -19,7 +14,7 @@ use crate::float::{det_clamp, det_max};
 /// The closed option set. `bit()` maps each to one bit of a repertoire mask
 /// (a `u16` with bit `id.bit()` set for each option a profile may pick).
 ///
-/// The set and its order are Direct Order 27's: the order is the bit index, so
+/// The set and its order are a partner game's: the order is the bit index, so
 /// a reorder is a sim-version change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OptionId {

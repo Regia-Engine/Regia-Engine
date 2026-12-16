@@ -85,9 +85,9 @@ ADR-10468. While a level variant is open and dirty, the level autosave is
 (`LevelVariant(…)`, the same base link and the unsaved differences), not a resolved `SceneFile`.
 Restore opens that variant (the edit is in the world, the open path is the original file, and
 `editor.level_variant_state`'s `base` is the same id). A plain level's autosave is unchanged
-(`<stem>.level.ron`). Outliner and Inspector marks still refresh at most every 15 frames while
-edits keep coming. The version kept beside that autosave is the resolved level text, because
-`editor.version_restore` parses a level version as a `.level.ron`.
+(`<stem>.level.ron`). Outliner and Inspector marks refresh immediately after any edit, undo, or
+redo (idle frames do no diff work; ADR-14155). The version kept beside that autosave is the resolved
+level text, because `editor.version_restore` parses a level version as a `.level.ron`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

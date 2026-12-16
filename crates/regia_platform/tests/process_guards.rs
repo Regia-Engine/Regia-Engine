@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/fast_quit.rs, commit c9513623f), ADR-8012.
-// Portions copied from Direct Order 27 (shell-regia/game/src/single_instance.rs, commit c9513623f), ADR-8012.
 //! Process guards (ADR-8833, absorb plan P-07): the fast exit and the single-instance lock.
 //!
 //! - `fast_quit_hides_within_one_frame`: a fast exit requested in frame N hides the window in

@@ -66,7 +66,7 @@ impl HostMemoryBudget {
     };
 
     /// The value of `preset`'s [`crate::RenderProfile::host_memory`] (ADR-7891). The process RSS
-    /// floors these sit under: DO27's lowest tier must run in 2.5 GB of process RSS, so the 2.5 GB
+    /// floors these sit under: a partner game's lowest tier must run in 2.5 GB of process RSS, so the 2.5 GB
     /// tiers (Mobile High, Deck, Desktop Low) keep at most 768 MiB of mesh and texture copies and
     /// leave 1.7 GB for everything else; Mobile Low (2-3 GB phones, about 1 GB for the app) keeps
     /// 192 MiB. Desktop High and Ultra (16 GB and 32 GB machines) keep 2 GiB and 4 GiB; Cinematic

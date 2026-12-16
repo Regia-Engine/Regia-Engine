@@ -96,6 +96,10 @@ pub struct McpArgs {
     /// Refuse initialize requests newer than this ISO-date protocol version.
     #[arg(long)]
     pub max_protocol_version: Option<String>,
+    /// Compact tool list (ADR-15305): answer `tools/list` with only find_tool, describe_tool,
+    /// call_tool and the always-on essentials.
+    #[arg(long)]
+    pub compact: bool,
 }
 
 /// The helpers of `regia mcp`.
@@ -156,6 +160,9 @@ async fn serve(args: &McpArgs, project_dir: PathBuf) -> Result<()> {
     }
     if let Some(version) = &args.max_protocol_version {
         settings.max_protocol_version = Some(version.clone());
+    }
+    if args.compact {
+        settings.compact = true;
     }
     validate_settings(&settings)?;
     if let Some(bind) = args.http {
@@ -824,6 +831,10 @@ impl ServerHandler for McpServer {
                     });
                 method.is_some_and(|name| selected.allows(&name))
             });
+            if self.settings.compact {
+                // Compact mode (ADR-15305): keep only the three tools plus the always-on essentials.
+                tools.retain(|tool| regia_agent::toolsets::compact_keeps(&tool.name));
+            }
             for tool in &mut tools {
                 tool.name = format!("{prefix}{}", tool.name).into();
             }

@@ -24,6 +24,7 @@ impl FrameRenderer {
     #[doc(hidden)]
     pub fn set_material_anisotropy_for_tests(&mut self, clamp: u16) {
         self.material_anisotropy = Some(clamp.max(1));
+        self.material_anisotropy_setting = None;
     }
 
     /// Replaces the device's material anisotropic-blend LOD offset (ADR-5670) for this renderer

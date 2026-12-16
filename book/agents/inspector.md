@@ -109,12 +109,22 @@ the undo stack or marks a document dirty, except adding a component.
   for an entity in a prefab instance, otherwise the component type's reflected `Default` (one helper,
   `regia_editor::inspector::defaults`, which the per-field reset marker shares). A component with no changed field is
   hidden. Agent path: `editor.inspect_selection { modified_only: true }` (a field changed on any of the entities
-  counts).
+  counts). A Lua script component's properties compare with the prefab's value or else the declaration's defaults
+  (`regia.component { props = { speed = { default = 1 } } }`); a type drawn by an editor extension takes part when the
+  extension lists its fields (`register_field_labels`, [Editor extensions](editor-extensions.md)), and is hidden by
+  the filter otherwise. On a multi-selection those listed fields are the rows the filter and the pins show; while a
+  filter is on, the extension's own widget is not drawn.
+- **Differs only.** The toggle beside Modified only keeps, with several entities selected, only the fields whose
+  values differ across the selection; it combines with Modified only and the search (a field must pass every filter
+  that is on). With one entity selected no field differs, and the Inspector says to select several. Agent path:
+  `editor.inspect_selection { differs_only: true }`.
 - **Pinned fields.** Right-click a field's label ▸ **Pin to top** (keyboard: Shift+F10 on a focused label opens the same
   menu under it, Tab walks its items): the field shows in a **Pinned** section at the top
   of that component, for every entity with the component (▸ **Unpin from top** there or in place removes it). Pins
   are per user, in `inspector_pins.ron` in the user config directory (`format_version: 1`; a file from a newer
-  editor is left untouched). Agent path: `editor.inspector_pin`.
+  editor is left untouched). Agent path: `editor.inspector_pin`. A Lua script component's property pins under the
+  script component type with the path `<component>.<property>` (`{ type: "LuaComponent", path: "mover.speed" }`), so
+  it shows for every entity with that script component.
 - **Lock.** The 🔒 **Lock** toggle (spoken name `Lock the Inspector to this entity`) keeps the Inspector on its
   entity while the selection changes; the lock drops when the entity is despawned. Agent path:
   `editor.inspector_lock`.
@@ -154,7 +164,7 @@ the undo stack or marks a document dirty, except adding a component.
 ### Methods
 
 ```json
-{"method": "editor.inspect_selection", "params": {"search": "lgtclr", "modified_only": false}}
+{"method": "editor.inspect_selection", "params": {"search": "lgtclr", "modified_only": false, "differs_only": false}}
 {"method": "editor.inspector_pin", "params": {"type": "PointLight", "path": "intensity", "on": true}}
 {"method": "editor.inspector_lock", "params": {"on": true, "entity": 4294967296}}
 {"method": "editor.inspector_open_pinned", "params": {"entity": 4294967296}}
@@ -166,8 +176,8 @@ the undo stack or marks a document dirty, except adding a component.
 {"method": "editor.component_types", "params": {"query": "collid"}}
 ```
 
-- `editor.inspect_selection` gains `search` (string) and `modified_only` (boolean); with either, the answer carries
-  `filter: { search, modified_only }`.
+- `editor.inspect_selection` gains `search` (string), `modified_only` and `differs_only` (booleans); with any of
+  them, the answer carries `filter: { search, modified_only, differs_only }`.
 - `editor.inspector_pin` answers `{ type, path, pinned, changed, pins: [path] }` (`type` is the full type path).
 - `editor.inspector_lock` answers `{ locked, entity }`; without `entity` it locks on the selection's primary.
 - `editor.inspector_open_pinned` answers `{ entity, open, opened, os_window, os_mode, windows: [entity],
@@ -211,7 +221,7 @@ Errors carry a lowercase `data.reason`:
 | `bad_param` | `editor.inspector_compare` with a non-boolean `on` or `diffs_only` (`invalid_params`). |
 
 Agent-parity rows: `inspector.lock`, `inspector.open_pinned`, `inspector.pinned_os_window`, `inspector.pinned_compare`,
-`inspector.modified_only`, `inspector.pin_field`, `inspector.add_component`.
+`inspector.modified_only`, `inspector.differs_only`, `inspector.pin_field`, `inspector.add_component`.
 
 ### Tests
 
@@ -221,7 +231,11 @@ Agent-parity rows: `inspector.lock`, `inspector.open_pinned`, `inspector.pinned_
   search, grayed reason and Enter; the component filter.
 - `regia_editor --lib inspector::search`, `inspector::defaults`, `inspector::categories`, `inspector::pinned`: the
   matcher, the path sets, the baseline comparison, the grouping and the pins file.
-- `regia_editor --test inspector_panel_agent`: every method through the agent inbox.
+- `regia_editor --test inspector_panel_agent`: every method through the agent inbox
+  (`inspect_selection_differs_only_keeps_fields_that_differ`).
+- `regia_editor --test lua_components`: Modified only, search and a Pinned section on a script component's
+  properties. `regia_editor --test extension_points`
+  (`registered_field_labels_bring_an_extension_drawn_type_under_the_filters`): an extension's field list.
 - `regia_editor --test inspector_pinned_os_windows`: a pinned Inspector as its own OS window through the headless
   shell and egui's viewport output (title, app id, its own pass, moved inside and out, closed from its window and by
   the runner, closed with its entity), one OS window each for several, and single-window mode keeping them inside
@@ -356,7 +370,19 @@ says why.
 
 While dragging a number, Shift drags a tenth as fast, Alt ten times as fast, and Ctrl (Cmd on macOS) snaps to the
 field's step (`@Step`, else 1 for whole numbers and 0.1 otherwise). A drag over the field's label scrubs the number
-the same way. From the keyboard, a focused number field takes typed text and the Up and Down arrows.
+the same way. From the keyboard, a focused number field takes typed text and the Up and Down arrows. Up and Down step
+by the field's step, or by 1 when the step divides 1 exactly (a drag speed of 0.01 or 0.05 steps by 1); Shift steps a
+tenth as far, Alt ten times as far and Ctrl (Cmd) a hundred times as far, and a whole-number field steps by at least
+1. The wheel steps a field that is focused and under the pointer (one notch, or 48 points of touchpad scroll, per
+step; Ctrl/Cmd plus the wheel is left to zoom), and the panel does not scroll meanwhile. While a number is dragged
+the pointer is hidden and wraps at the window edge, so a long drag is not cut short; on release the pointer goes back
+to where the drag started. A slider's rail hides the pointer while it is dragged and does not wrap it, because the
+value follows the pointer's position on the rail; the number beside the rail follows the key, wheel and wrap rules.
+Platforms that do not let an application move the pointer (Wayland) keep it at the edge.
+This holds for every number field the Inspector draws: reflected numbers, vector lanes, Euler and quaternion lanes,
+color channels, curve keys, inline asset numbers and Lua script properties (`inspector::number_steps`; tests in
+`regia_editor --lib inspector::number_steps`). Agents set numbers with `editor.set_property` (below); the keys are a
+pointer-and-keyboard affordance only.
 
 `editor.set_property` takes `expr` (a string) instead of `value` on a number field of one entity, evaluated the same
 way against the current value; `after` in the answer is the number written:
@@ -660,6 +686,97 @@ Tests (`regia_editor --lib inspector::inline_asset`): the material field expande
 undo step, level clean, Save all row, saved by Save all, undo dirty again, inline Save); make unique repointing in one
 undo step with undo and redo; both methods through the editor's method table with every refusal, saved by
 `editor.save_all`; path and field-path rules.
+
+## Name field, section commands and revealing a field (ADR-12781)
+
+- **Name field.** The top of the Inspector shows the entity's name in an editable field (spoken name `Entity name`).
+  **Enter** or leaving the field renames the entity with the Outliner's rules (one undo step); **Esc** restores the
+  name. A blank name is refused, and an entity marked unique cannot take a name another entity already has; the
+  refusal shows under the field with its code. **F2** puts the cursor in the field with the name selected while the
+  pointer is over the Inspector or the keyboard focus is inside it (over the Outliner, F2 renames the Outliner row).
+  Command Palette: **Rename the inspected entity**. Agent path: `editor.inspector_rename`.
+- **Expand all, Collapse all, Open modified.** Three buttons in the Inspector header (spoken names `Expand all
+  sections`, `Collapse all sections`, `Open only the sections holding changed values`) set every component section
+  and every `@Category` sub-section of the inspected entity. **Open modified** opens exactly the sections holding a
+  field that differs from its baseline (the same baseline as Modified only) and closes the rest. The same three
+  commands are in the Command Palette under **Inspector**. Agent path: `editor.inspector_sections`.
+- **Remembered sections.** Opening or closing a component header or a category sub-header is stored per component
+  kind (and per category of that kind), so every entity with the component opens the same way. The state is per
+  user, in `inspector_sections.ron` in the user config directory (`format_version: 1`); a file that does not read
+  (malformed, or written by a newer editor) is left untouched and the session starts from the defaults (only
+  Transform open). It is view state: nothing goes on the undo stack. While a search or a component filter is on,
+  the sections it opens are not stored.
+- **Reveal a field.** Selects the entity, clears the Inspector search, opens the field's component and categories,
+  scrolls the row into view once and highlights it for 90 drawn frames. The Problems panel shows **Show field** on
+  each configuration warning whose fix hint names a field (`light_zero_intensity` → `intensity`); it reveals that
+  field. Agent path: `editor.inspector_reveal`, fed by the `field` key of `editor.config_warnings`
+  ([Outliner](outliner.md)).
+
+### Methods
+
+```json
+{"method": "editor.inspector_rename", "params": {"name": "Porch light"}}
+{"method": "editor.inspector_sections", "params": {"mode": "modified"}}
+{"method": "editor.inspector_reveal", "params": {"type": "regia_render::lights::PointLight", "path": "intensity", "entity": 4294967296}}
+```
+
+- `editor.inspector_rename` (mutating, one undo step): `name` (required), `entity` (default: the entity the
+  Inspector shows). Answers `{ entity, name, changed }`; an unchanged name answers `changed: false` and pushes
+  nothing.
+- `editor.inspector_sections` (view state): `mode` is `read` (default), `expand`, `collapse` or `modified`; `entity`
+  defaults to the entity the Inspector shows. Answers `{ entity, mode, changed, saved, sections: [{ type, category,
+  open, modified }] }`: `changed` counts the sections whose stored state changed, `saved` says whether
+  `inspector_sections.ron` was written, and each row is a component (`category: null`) or one of its categories.
+- `editor.inspector_reveal` (view state): `type` (type path or short name) and `path` (the field's reflect path) are
+  required; `entity` defaults to the entity the Inspector shows. Answers `{ entity, type, path, category }`
+  (`category`: the field's innermost `@Category`, or null).
+
+Errors carry a lowercase `data.reason`:
+
+| Code | When |
+|---|---|
+| `name_required` | `editor.inspector_rename` without a `name` string. |
+| `rename_empty` | The name is blank. |
+| `unique_name_taken` | The entity is marked unique and another entity already has the name. |
+| `rename_unnamed` | The entity has no name to change. |
+| `rename_failed` | The rename could not be applied. |
+| `mode_unknown` | `editor.inspector_sections` with a `mode` other than `read`, `expand`, `collapse` or `modified`. |
+| `type_required` | `editor.inspector_reveal` without a `type` string. |
+| `path_required` | `editor.inspector_reveal` without a `path` string, or a blank one. |
+| `type_unknown` | No registered component type of that name. |
+| `component_missing` | The entity has no such component. |
+| `path_unknown` | The component has no field at `path`. |
+| `inspector_locked` | The Inspector is locked to another entity (unlock it with `editor.inspector_lock`). |
+| `nothing_selected` | No `entity` and nothing is selected. |
+| `entity_required` | `entity` is not an entity id. |
+| `entity_gone` | The entity does not exist (`not_found`). |
+
+Agent-parity rows: `inspector.rename`, `inspector.expand_all`, `inspector.collapse_all`, `inspector.open_modified`,
+`asset_panels.show_field`.
+
+### Tests
+
+- `regia_editor --lib inspector::header_tests`: `ins01_name_field_renames_with_undo_and_f2_focuses_it` (F2 only with
+  the pointer over the Inspector, typed rename with one undo step, blank and unique refusals, Esc, the palette's
+  Rename); `ins02_section_commands_set_and_keep_the_open_state` (the three header buttons, header and category clicks
+  stored, the palette commands, the file read back in a new session);
+  `ins08_reveal_opens_scrolls_and_highlights_a_field` (category opened, row on screen and highlighted, the highlight
+  ending, the refusals, and **Show field** in the Problems panel).
+- `regia_editor --lib inspector::sections`: the file round trip, the unreadable file left untouched.
+- `regia_editor --test inspector_header_agent`: every method through the agent inbox, including
+  `editor.config_warnings` `field` feeding `editor.inspector_reveal`.
+
+### Name edits when selection changes
+
+A pending name edit stays attached to the entity on which typing began (ADR-13347). Changing the inspected entity,
+or making an unlocked selection empty or multiple, finishes that edit on the original entity. A valid name change
+adds one undo step; the draft never applies to the next selection. A locked Inspector continues editing its locked
+entity. Escape still cancels the edit. Rename refusals stay associated with their entity and are not shown under a different
+entity's name field.
+
+`inspector::header_tests::changing_selection_during_a_name_edit_does_not_rename_the_new_entity` checks both names
+and undo after switching selection. `clearing_selection_during_a_name_edit_commits_the_original_entity` checks that
+hiding the name field by clearing selection commits once and can be undone.
 
 ## Entity metadata (ADR-13349)
 

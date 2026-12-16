@@ -35,17 +35,22 @@ pub mod egui_utils;
 pub mod expr;
 mod field_doc;
 pub mod flags;
+pub mod header_agent;
 pub mod impls;
 pub mod inline_asset;
 pub mod make_unique;
 pub mod metadata;
 pub mod multi;
+pub mod number_steps;
 pub mod options;
 pub mod picker_agent;
 pub mod picker_links;
 pub mod pinned;
 pub mod reflect_ui;
+pub mod rename;
+pub mod reveal;
 pub mod search;
+pub mod sections;
 pub mod status;
 pub mod tooltip;
 
@@ -294,9 +299,14 @@ pub fn inspector_panel(ui: &mut egui::Ui, world: &mut World) {
     if ui.ctx().cumulative_frame_nr().is_multiple_of(16) {
         let _ = inline_asset::poll_disk(world);
     }
+    reveal::retain(world);
     // The localization keys text fields pick from (cached; ADR-13389).
     crate::loc_panel::keys::publish(ui.ctx(), world);
     draw_inspector(ui, world);
+    // A revealed field stays highlighted for a fixed number of drawn frames.
+    if reveal::active(world) {
+        ui.ctx().request_repaint();
+    }
     // New keys a text field made this pass join that field's undo step.
     crate::loc_panel::keys::drain(ui.ctx(), world);
     // The pinned windows once per pass, however many Inspector instances draw (P-003).
@@ -338,13 +348,20 @@ fn draw_inspector(ui: &mut egui::Ui, world: &mut World) {
         None if selection.len() > 1 => None,
         None => selection.primary(),
     };
+    rename::finish_pending(ui, world, single);
     retain_cached_values(world, single);
     prepare_thumbnails(world);
     if locked.is_none() && selection.len() > 1 {
+        history_header(ui, world);
         inspector_panel_multi(ui, world, &selection);
         return;
     }
     let Some(entity) = single else {
+        history_header(ui, world);
+        if let Some(path) = crate::selection::inspected_asset(world).map(str::to_owned) {
+            asset_card(ui, world, &path);
+            return;
+        }
         ui.centered_and_justified(|ui| {
             ui.weak(tr!("ed-inspector-nothing-selected", "(nothing selected)"));
         });
@@ -358,10 +375,106 @@ fn draw_inspector(ui: &mut egui::Ui, world: &mut World) {
     draw_entity(ui, world, entity, false);
 }
 
+/// Back, Forward and History over what the Inspector showed (entities and assets), with the
+/// history list docked under them while History is on.
+fn history_controls(ui: &mut egui::Ui, world: &mut World) {
+    let mut open = world
+        .get_resource::<crate::command_palette::PaletteFavorites>()
+        .is_some_and(|f| f.history_open);
+    let was = open;
+    crate::selection::history_controls(ui, world, &mut open);
+    if open != was {
+        world
+            .get_resource_or_insert_with(crate::command_palette::PaletteFavorites::default)
+            .history_open = open;
+    }
+}
+
+/// The docked history list, drawn under the header row while History is on.
+fn history_dock(ui: &mut egui::Ui, world: &mut World) {
+    if world
+        .get_resource::<crate::command_palette::PaletteFavorites>()
+        .is_some_and(|f| f.history_open)
+    {
+        egui::Frame::group(ui.style()).show(ui, |ui| crate::selection::history_list(ui, world));
+    }
+}
+
+/// The header row with nothing (or several entities) selected: the title and the history controls.
+fn history_header(ui: &mut egui::Ui, world: &mut World) {
+    ui.horizontal(|ui| {
+        ui.strong(tr!("ed-inspector-inspector", "Inspector"));
+        history_controls(ui, world);
+    });
+    history_dock(ui, world);
+}
+
+/// The side of the asset card's thumbnail, in points.
+pub const ASSET_CARD_THUMB: f32 = 128.0;
+
+/// What the Inspector shows for an asset picked in universal search or reached through the
+/// history: its thumbnail, path, type and size, Open (its editor) and Show in Content Browser.
+fn asset_card(ui: &mut egui::Ui, world: &mut World, path: &str) {
+    let texture = crate::universal_search::asset_preview_texture(world, ui.ctx(), path);
+    let size = crate::mesh_source::project_root(world)
+        .and_then(|root| std::fs::metadata(root.join(path)).ok())
+        .map(|meta| meta.len());
+    ui.separator();
+    if let Some(texture) = texture {
+        let side = ASSET_CARD_THUMB;
+        ui.image((texture, egui::vec2(side, side)));
+    }
+    ui.strong(path);
+    ui.label(format!(
+        "{}: {}",
+        tr!("ed-inspector-asset-type", "Type"),
+        crate::asset_search::asset_type(path)
+    ));
+    match size {
+        Some(bytes) => ui.label(format!(
+            "{}: {}",
+            tr!("ed-inspector-asset-size", "Size"),
+            crate::asset_panels::format_bytes(bytes)
+        )),
+        None => ui.weak(tr!("ed-inspector-asset-missing", "The file is not on disk")),
+    };
+    ui.horizontal(|ui| {
+        let open = crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_ASSET_OPEN);
+        if crate::a11y_audit::name(
+            open,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-inspector-open-the-asset-in-its-editor",
+                "Open the asset in its editor"
+            ),
+        )
+        .clicked()
+        {
+            let line = crate::universal_search::open_asset(world, path);
+            clipboard::notify(world, line, false);
+        }
+        let show = crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_ASSET_SHOW);
+        if crate::a11y_audit::name(
+            show,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-inspector-select-the-asset-in-the-content",
+                "Select the asset in the Content Browser"
+            ),
+        )
+        .clicked()
+        {
+            crate::universal_search::show_in_content_browser(world, path);
+        }
+    });
+    clipboard::draw_notice(ui, world);
+}
+
 /// The header: title, lock, Open pinned inspector, the property search and Modified only.
 fn inspector_header(ui: &mut egui::Ui, world: &mut World, entity: Entity, locked: bool) {
     ui.horizontal(|ui| {
         ui.strong(tr!("ed-inspector-inspector", "Inspector"));
+        history_controls(ui, world);
         let mut lock = locked;
         let response =
             crate::agent_parity::action_toggle(ui, &crate::agent_parity::INSPECTOR_LOCK, &mut lock);
@@ -402,13 +515,56 @@ fn inspector_header(ui: &mut egui::Ui, world: &mut World, entity: Entity, locked
         {
             world.insert_resource(clipboard::InspectorRawView(raw));
         }
+        section_buttons(ui, world, entity);
     });
+    history_dock(ui, world);
     clipboard::draw_notice(ui, world);
     search_controls(ui, world);
 }
 
-/// The property search box (Ctrl+F, Esc clears) and **Modified only**, for one entity or a
-/// multi-selection (P-110, P-116).
+/// **Expand all**, **Collapse all** and **Open modified** (`inspector::sections`).
+fn section_buttons(ui: &mut egui::Ui, world: &mut World, entity: Entity) {
+    let buttons = [
+        (
+            &crate::agent_parity::INSPECTOR_EXPAND_ALL,
+            "\u{229e}",
+            tr!("ed-inspector-expand-all", "Expand all sections"),
+            sections::SectionsMode::Expand,
+        ),
+        (
+            &crate::agent_parity::INSPECTOR_COLLAPSE_ALL,
+            "\u{229f}",
+            tr!("ed-inspector-collapse-all", "Collapse all sections"),
+            sections::SectionsMode::Collapse,
+        ),
+        (
+            &crate::agent_parity::INSPECTOR_OPEN_MODIFIED,
+            "\u{229b}",
+            tr!(
+                "ed-inspector-open-modified",
+                "Open only the sections holding changed values"
+            ),
+            sections::SectionsMode::Modified,
+        ),
+    ];
+    let mut picked = None;
+    for (action, glyph, spoken, mode) in buttons {
+        let response = crate::agent_parity::action_button_text(ui, action, glyph);
+        if crate::a11y_audit::name(response, egui::WidgetType::Button, &spoken)
+            .on_hover_text(&spoken)
+            .clicked()
+        {
+            picked = Some(mode);
+        }
+    }
+    // A click is an input event of one pass; setting every section is idempotent.
+    if let Some(mode) = picked {
+        sections::set_all(world, entity, mode);
+    }
+}
+
+/// The property search box (Ctrl+F, Esc clears), **Modified only** and **Differs only**, for one
+/// entity or a multi-selection (P-110, P-116).
 fn search_controls(ui: &mut egui::Ui, world: &mut World) {
     let mut search = world
         .get_resource_or_insert_with(search::InspectorSearch::default)
@@ -446,7 +602,7 @@ fn search_controls(ui: &mut egui::Ui, world: &mut World) {
                     "Search properties (Ctrl+F)"
                 ))
                 .desired_width(
-                    (ui.available_width() - ui.spacing().interact_size.x * 4.0)
+                    (ui.available_width() - ui.spacing().interact_size.x * 7.0)
                         .max(ui.spacing().interact_size.x * 2.0),
                 ),
         );
@@ -466,6 +622,15 @@ fn search_controls(ui: &mut egui::Ui, world: &mut World) {
         .on_hover_text(tr!(
             "ed-inspector-show-only-fields-that-differ",
             "Show only fields that differ from their default (or the prefab's value)"
+        ));
+        crate::agent_parity::action_toggle(
+            ui,
+            &crate::agent_parity::INSPECTOR_DIFFERS_ONLY,
+            &mut search.differs_only,
+        )
+        .on_hover_text(tr!(
+            "ed-inspector-show-only-fields-whose-values-differ",
+            "With several entities selected, show only fields whose values differ across the selection"
         ));
     });
     ui.separator();
@@ -490,6 +655,8 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         return;
     }
     pinned::ensure_pins_loaded(world);
+    sections::ensure_loaded(world);
+    rename::name_field(ui, world, entity, window);
     let name = entity_label(world, entity);
     ui.label(tr!("ed-inspector-entity", "Entity: { $name }", name = name));
     let parent = world.get::<ChildOf>(entity).map(|c| c.parent().to_bits());
@@ -599,15 +766,14 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         drawn += 1;
         let removable = component_removable(short, full);
         // Salted by the full path: two components may share a short name.
-        let header = egui::CollapsingHeader::new(short.clone())
-            .id_salt(full)
-            .default_open(*full == "regia_scene::transform::Transform");
-        // A search or Modified only expands every component with a matching row.
-        let header = if filter.is_some() {
-            header.open(Some(true))
-        } else {
-            header
-        };
+        let header = egui::CollapsingHeader::new(short.clone()).id_salt(full);
+        // A search or Modified only expands every component with a matching row; otherwise the
+        // header follows the user's stored state for the component kind (inspector::sections).
+        let open = world
+            .resource::<sections::InspectorSections>()
+            .component_open(full);
+        let header = header.open(Some(filter.is_some() || open));
+        let filtered = filter.is_some();
         let shown = header.show(ui, |ui| {
             if let Some(status) = statuses.get(full) {
                 status::status_banner(ui, *status, short);
@@ -649,6 +815,10 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
                 crate::anim::locomotion_panel::foot_placement_section(ui, world, entity);
             }
         });
+        // A header click flips the stored state (idempotent across egui's passes of one frame).
+        if !filtered && shown.header_response.clicked() {
+            sections::apply_ui_toggles(ui, world, &[(full.clone(), !open)]);
+        }
         reflect_ui::field_context_menu(&shown.header_response, |ui| {
             if clipboard::component_menu_items(ui, world, entity, full) {
                 ui.close();
@@ -664,11 +834,7 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         });
     }
     if drawn == 0 && (search.filtering() || !component_filter.is_empty()) {
-        ui.weak(if search.modified_only && !search.searching() {
-            "No field differs from its default"
-        } else {
-            "No field matches"
-        });
+        ui.weak(search::empty_message(&search, false));
     }
     if let Some(full) = remove {
         remove_single_component(world, entity, &full);
@@ -914,11 +1080,7 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
     }
 
     if drawn == 0 && search.filtering() {
-        ui.weak(if search.modified_only && !search.searching() {
-            "No field differs from its default"
-        } else {
-            "No field matches"
-        });
+        ui.weak(search::empty_message(&search, true));
     }
     ui.separator();
     // The searchable add-component picker: a type on every selected entity is grayed.
@@ -1248,17 +1410,72 @@ fn component_ui_with(
         }
     };
     // An extension's customization replaces the drawer; a badge names it (specs/57 § 3.3.3, § 6).
+    // The fields it registered (`register_field_labels`) are drawn as reflected rows when pinned
+    // (a Pinned section on top) and, while a filter is on, in place of its widget, which cannot
+    // be filtered.
     if let Some((owner, draw)) = crate::extension::panel::inspector_for(world, component) {
-        drop(registry);
         ui.small(tr!("ed-inspector-drawn-by", "drawn by { $owner }", owner = owner));
-        if !draw(ui, value.as_mut()) {
+        let fields = crate::extension::panel::inspector_fields(world, component).unwrap_or_default();
+        let filter = if fields.is_empty() { None } else { filter };
+        let pins: Vec<String> = world
+            .get_resource::<pinned::InspectorPins>()
+            .map(|pins| {
+                pins.paths(full)
+                    .iter()
+                    .filter(|path| fields.contains(path))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut changes = Vec::new();
+        let mut pin_requests = Vec::new();
+        if !pins.is_empty() || filter.is_some() {
+            let mut context = InspectorContext::new(component)
+                .with_assets(std::sync::Arc::clone(&assets))
+                .with_filter(filter.clone())
+                .with_pinned(pins.clone());
+            if !pins.is_empty() {
+                pinned::pinned_section(ui, &registry, &mut context, value.as_mut(), component, &pins);
+            }
+            if let Some(filter) = &filter {
+                let shown: Vec<String> = fields
+                    .iter()
+                    .filter(|path| filter.row_visible(path))
+                    .cloned()
+                    .collect();
+                pinned::field_rows(
+                    ui,
+                    &registry,
+                    &mut context,
+                    value.as_mut(),
+                    pinned::ExtensionRows {
+                        component,
+                        paths: &shown,
+                        pinned: &pins,
+                    },
+                    Some(filter),
+                );
+            }
+            changes = context.take_changes();
+            pin_requests = context.take_pin_requests();
+        }
+        drop(registry);
+        // A pin pick is an input event (one pass only) and setting a pin is idempotent.
+        for (path, on) in pin_requests {
+            if let Err(err) = pinned::set_pin(world, full, &path, on) {
+                tracing::warn!(target: "regia_editor", "pin field: {err}");
+            }
+        }
+        if filter.is_none() && draw(ui, value.as_mut()) {
+            changes = vec![Change {
+                path: String::new(),
+                discrete: true,
+            }];
+        }
+        if changes.is_empty() {
             keep(world, value, &[]);
             return (Vec::new(), unmarked());
         }
-        let changes = vec![Change {
-            path: String::new(),
-            discrete: true,
-        }];
         apply_changes(world, entity, component, value.as_ref(), &changes);
         return (changes, unmarked());
     }
@@ -1266,7 +1483,7 @@ fn component_ui_with(
     // reflection: typed widgets need the declaring mod's schema (ADR-3356).
     if component == crate::lua_inspector::TYPE_PATH {
         drop(registry);
-        let changes = crate::lua_inspector::component_ui(ui, world, value.as_mut(), &assets);
+        let changes = crate::lua_inspector::component_ui(ui, world, value.as_mut(), &assets, filter.as_ref());
         apply_changes(world, entity, component, value.as_ref(), &changes);
         keep(world, value, &changes);
         return (changes, unmarked());
@@ -1299,8 +1516,16 @@ fn component_ui_with(
         .with_pinned(pins.clone())
         .with_linked(linked_vectors(world))
         .with_pickers(picker_links::links(world, Some(entity), component))
-        .with_field_tools(field_tools);
+        .with_field_tools(field_tools)
+        .with_categories(
+            world
+                .get_resource::<sections::InspectorSections>()
+                .map(|state| state.categories_of(full))
+                .unwrap_or_default(),
+        )
+        .with_reveal(reveal::row_for(world, entity, full));
     context.enable_fill_down();
+    fill_down::update_drag_order(ui.ctx(), world, entity, component);
     context.project_root = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone());
@@ -1314,6 +1539,16 @@ fn component_ui_with(
         &(),
     );
     drop(registry);
+    // Category header clicks (idempotent across egui's passes) and the revealed row's frame count.
+    let toggles: Vec<(String, bool)> = context
+        .take_category_toggles()
+        .into_iter()
+        .map(|(category, open)| (sections::category_key(full, &category), open))
+        .collect();
+    sections::apply_ui_toggles(ui, world, &toggles);
+    if context.revealed() {
+        reveal::drawn(world, ui.ctx().cumulative_frame_nr());
+    }
     // A pin pick is an input event (one pass only) and setting a pin is idempotent.
     for (path, on) in context.take_pin_requests() {
         if let Err(err) = pinned::set_pin(world, full, &path, on) {
@@ -2069,6 +2304,10 @@ mod field_tools_tests;
 
 #[cfg(test)]
 mod finish_tests;
+#[cfg(test)]
+mod header_tests;
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod values_tests;
 

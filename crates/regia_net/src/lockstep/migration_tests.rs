@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host migration end to end (spec 120 § 10.5; ADR-8809): processes with a seat each, one of them
-//! hosting, on seeded virtual-time links (no wall clock, no sleeps). DO27's migration scenarios.
+//! hosting, on seeded virtual-time links (no wall clock, no sleeps). A partner game's migration scenarios.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};

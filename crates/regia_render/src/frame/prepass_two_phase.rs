@@ -27,6 +27,11 @@ pub(super) struct TwoPhaseInputs<'a> {
     pub(super) scene: &'a FrameScene<'a>,
     pub(super) draws: &'a [Draw],
     pub(super) opaque_ix: &'a [usize],
+    /// Visible blended draws: tested by the cull after the depth instances, never drawn.
+    pub(super) blend_ix: &'a [usize],
+    /// Visible draws of the order-independent transparency pass (moved out of `blend_ix`):
+    /// tested like `blend_ix`.
+    pub(super) oit_ix: &'a [usize],
     pub(super) instanced: &'a Option<InstancedPasses>,
     pub(super) depth_view: &'a wgpu::TextureView,
     pub(super) attach_w: u32,
@@ -58,6 +63,8 @@ pub(super) fn record_phase1(
         scene,
         draws,
         opaque_ix,
+        blend_ix,
+        oit_ix,
         instanced,
         depth_view,
         attach_w,
@@ -121,6 +128,7 @@ pub(super) fn record_phase1(
         keys.resize(order.len(), (0, false));
     }
     let mut unbounded = 0u32;
+    let depth_count = instances.len() as u32;
     for batch in depth_batches {
         let mesh = fields.meshes.get(&batch.mesh);
         for slot in batch.start..batch.start + batch.count {
@@ -167,6 +175,40 @@ pub(super) fn record_phase1(
             };
         }
     }
+    // Blended draws write no depth and have no depth instance, but their bounds are tested in
+    // both phases as further entries after the depth instances (ADR-10182 (5)), so the occlusion
+    // readback holds their keys (ADR-7255). The depth passes' multi-draws cover only the depth
+    // batches' ranges, so these commands are never drawn; their index count is 0 as well. The
+    // entries exist only for the readback, so a renderer without a feedback handle adds none. The
+    // order-independent transparency pass's draws left `blend_ix` and are tested the same way.
+    // Left out, so frustum-only: a blended draw without a safe bound; an x-ray draw, which draws
+    // with its depth test off and so shows through whatever hides its bound; and the sky layer's
+    // draws (`sky_ix`), drawn at the far plane, where no world bound predicts their pixels.
+    let (blend_ix, oit_ix): (&[usize], &[usize]) = if want_keys { (blend_ix, oit_ix) } else { (&[], &[]) };
+    for &ix in blend_ix.iter().chain(oit_ix) {
+        let Some(draw) = draws.get(ix) else {
+            continue;
+        };
+        if draw.xray
+            || (draw.graph_vertex && !draw.vertex_offset_bounded)
+            || !(draw.rigid || draw.skin_sphere.is_some())
+        {
+            continue;
+        }
+        let Some((center, radius)) = fields
+            .meshes
+            .get(&draw.mesh)
+            .and_then(|entry| gpu_cull::draw_sphere(draw, entry))
+        else {
+            continue;
+        };
+        let radius = radius.max(0.0);
+        keys.push((draw.object, frustum.intersects_sphere(center, radius)));
+        instances.push(OcclusionInstance {
+            center_radius: [center[0], center[1], center[2], radius],
+            ..OcclusionInstance::default()
+        });
+    }
     fields.culler.prepare_hiz(d, depth_view, attach_w, attach_h)?;
     let Some(hiz) = fields.culler.hiz_view().cloned() else {
         occlusion.skip(PrepassOcclusionSkip::NoGpuObjects);
@@ -195,13 +237,14 @@ pub(super) fn record_phase1(
             },
         )?
     };
+    occlusion.tested_only = instances.len() as u32 - depth_count;
     occlusion.record_phase1(encoder);
     occlusion.stats = PrepassOcclusionStats {
         enabled: true,
         active: true,
         skipped: None,
         history: phase2,
-        instances: instances.len() as u32,
+        instances: depth_count,
         unbounded,
         batches: depth_batches.len() as u32,
         frames: occlusion.stats.frames + 1,

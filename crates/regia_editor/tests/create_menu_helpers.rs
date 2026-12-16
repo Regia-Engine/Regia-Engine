@@ -66,6 +66,9 @@ fn every_create_actor_entry_is_create_entity_and_makes_what_it_names() {
         ("smart_object", "Smart object"),
         ("water_plane", "Water plane"),
         ("fog_volume", "Fog volume"),
+        ("river", "River"),
+        ("lake", "Lake"),
+        ("ocean_edge", "Ocean edge"),
     ];
     for (kind, label) in entries {
         let action = regia_editor::agent_parity::find(&format!("create.{kind}"))
@@ -117,6 +120,16 @@ fn every_create_actor_entry_is_create_entity_and_makes_what_it_names() {
                 .get::<regia_terrain::water_body::WaterBody>(entity)
                 .is_some(),
             "fog_volume" => world.get::<regia_render::FogVolumeComponent>(entity).is_some(),
+            "river" | "lake" | "ocean_edge" => {
+                world
+                    .get::<regia_scene::spline::Spline>(entity)
+                    .and_then(regia_editor::water_spline::water_kind)
+                    .map(regia_editor::water_spline::WaterKind::name)
+                    == Some(kind)
+                    && world
+                        .get::<regia_terrain::water_body::WaterBody>(entity)
+                        .is_some()
+            }
             other => panic!("no component check for {other}"),
         };
         assert!(has, "{kind}: the component");
@@ -230,4 +243,120 @@ fn set_viewport_reports_and_sets_the_navigation_flag() {
         action.path,
         regia_editor::agent_parity::ActionPath::Method("editor.set_viewport")
     );
+}
+
+/// GIZ-08: Create ▸ Water plane and Create ▸ Fog volume appear in the Create menu, place on the
+/// surface point under the pointer like the other shapes, and expose `create.water_plane` and
+/// `create.fog_volume` commands.
+#[test]
+fn water_plane_and_fog_volume_create_commands_and_surface_placement() {
+    use regia_render::{CpuMesh, LabMaterial, MeshRenderer};
+    use regia_scene::GlobalTransform;
+    use std::sync::Arc;
+
+    let mut app = edit_app();
+    // 1. Both appear in the Create menu tree.
+    let create_labels: Vec<String> = regia_editor::menus::menu_tree()
+        .into_iter()
+        .filter(|item| item.menu == "Create")
+        .map(|item| item.label)
+        .collect();
+    assert!(
+        create_labels.iter().any(|l| l == "Water plane"),
+        "Create menu lists Water plane"
+    );
+    assert!(
+        create_labels.iter().any(|l| l == "Fog volume"),
+        "Create menu lists Fog volume"
+    );
+
+    // 2. Place on the surface under the pointer, as the other shapes do.
+    let (vertices, indices) = regia_render::box_mesh([50.0, 0.5, 50.0]);
+    let slab = Transform::from_translation(Vec3::new(0.0, -0.5, 0.0));
+    app.world_mut().spawn((
+        slab,
+        GlobalTransform(slab.compute_affine()),
+        MeshRenderer::new(
+            Arc::new(CpuMesh { vertices, indices }),
+            Arc::new(LabMaterial::default()),
+        ),
+    ));
+    let camera = regia_editor::viewport::EditorCamera::default();
+    let view = ViewCamera::of(ViewKind::Perspective, &camera);
+    let size = Vec2::new(320.0, 240.0);
+    let hit = regia_editor::surface_tools::surface_at(app.world(), &view, size, size * 0.5, &[])
+        .expect("ground surface under pointer");
+
+    let cuboid = regia_editor::shapes::create_kind(app.world_mut(), "cuboid", Some(hit.position))
+        .expect("cuboid on surface");
+    let water = regia_editor::shapes::create_kind(app.world_mut(), "water_plane", Some(hit.position))
+        .expect("water_plane on surface");
+    let fog = regia_editor::shapes::create_kind(app.world_mut(), "fog_volume", Some(hit.position))
+        .expect("fog_volume on surface");
+    let cuboid_pos = app
+        .world()
+        .get::<Transform>(cuboid)
+        .expect("cuboid transform")
+        .translation;
+    let water_pos = app
+        .world()
+        .get::<Transform>(water)
+        .expect("water transform")
+        .translation;
+    let fog_pos = app
+        .world()
+        .get::<Transform>(fog)
+        .expect("fog transform")
+        .translation;
+    assert_eq!(
+        water_pos, cuboid_pos,
+        "water plane places at the same surface point as shapes"
+    );
+    assert_eq!(
+        fog_pos, cuboid_pos,
+        "fog volume places at the same surface point as shapes"
+    );
+
+    // 3. `create.water_plane` and `create.fog_volume` exist as palette commands and run via
+    // `editor.command`.
+    for (id, menu) in [
+        ("create.water_plane", "Create ▸ Water plane"),
+        ("create.fog_volume", "Create ▸ Fog volume"),
+    ] {
+        let def = regia_editor::command_palette::find(id)
+            .unwrap_or_else(|| panic!("command palette is missing `{id}`"));
+        assert_eq!(def.category, "Create");
+        assert_eq!(regia_editor::command_palette::menu_path(id), Some(menu));
+    }
+    let (_, cmd_handler) = app
+        .world()
+        .resource::<regia_agent::extension::AgentExtension>()
+        .method("editor.command")
+        .expect("editor.command is registered");
+    let depth_before = app.world().resource::<UndoStack>().undo_depth();
+    let water_reply = cmd_handler(app.world_mut(), &json!({ "run": "create.water_plane" }))
+        .expect("create.water_plane runs");
+    assert_eq!(water_reply["ran"]["id"], "create.water_plane");
+    let water_cmd_entity = app.world().resource::<Selection>().primary().expect("selected");
+    assert!(
+        app.world()
+            .get::<regia_terrain::water_body::WaterBody>(water_cmd_entity)
+            .is_some(),
+        "create.water_plane spawns a WaterBody"
+    );
+    assert_eq!(app.world().resource::<UndoStack>().undo_depth(), depth_before + 1);
+
+    let fog_reply =
+        cmd_handler(app.world_mut(), &json!({ "run": "create.fog_volume" })).expect("create.fog_volume runs");
+    assert_eq!(fog_reply["ran"]["id"], "create.fog_volume");
+    let fog_cmd_entity = app.world().resource::<Selection>().primary().expect("selected");
+    assert!(
+        app.world()
+            .get::<regia_render::FogVolumeComponent>(fog_cmd_entity)
+            .is_some(),
+        "create.fog_volume spawns a FogVolumeComponent"
+    );
+    assert_eq!(app.world().resource::<UndoStack>().undo_depth(), depth_before + 2);
+    assert!(regia_editor::command::undo_world(app.world_mut()));
+    assert!(app.world().get_entity(fog_cmd_entity).is_err());
 }

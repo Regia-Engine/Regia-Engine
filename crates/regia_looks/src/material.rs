@@ -136,13 +136,10 @@ impl FacetFamily {
         }
     }
 
-    /// The family a cut's name shows: square and rectangular step outlines are [`FacetFamily::Step`], and
-    /// everything else, including a cut this crate has no stand-in for, is [`FacetFamily::Brilliant`].
-    pub fn of_cut(cut_type: &str) -> FacetFamily {
-        match cut_type {
-            "princess" | "square" | "emerald" | "asscher" | "baguette" => FacetFamily::Step,
-            _ => FacetFamily::Brilliant,
-        }
+    /// The family a cut's name shows, or `None` when `cut_type` is not in the part kit contract
+    /// ([`crate::CutType::parse`]). No unknown cut falls back to a brilliant.
+    pub fn of_cut(cut_type: &str) -> Option<FacetFamily> {
+        crate::cuts::CutType::parse(cut_type).map(crate::cuts::CutType::facet_family)
     }
 }
 
@@ -326,6 +323,14 @@ pub enum LookError {
     /// The entry's kind has no look (a `finish` alone is a modifier, not a material).
     #[error("material_not_drawable: {0} ({1})")]
     NotDrawable(String, String),
+    /// The cut type is not one the part kit contract lists.
+    #[error("material_unknown_cut: {material}: {cut_type}")]
+    UnknownCut {
+        /// The entry's `cut_id` (or material/slot id).
+        material: String,
+        /// The unrecognized `cut_type` string.
+        cut_type: String,
+    },
 }
 
 impl LookError {
@@ -337,6 +342,7 @@ impl LookError {
             LookError::MissingField { .. } => "material_missing_field",
             LookError::Unknown(_) => "material_unknown",
             LookError::NotDrawable(..) => "material_not_drawable",
+            LookError::UnknownCut { .. } => "material_unknown_cut",
         }
     }
 }
@@ -741,6 +747,13 @@ mod tests {
                 .map_or("ok", |e| e.code()),
             "material_missing_field"
         );
+        let unknown_cut = LookError::UnknownCut {
+            material: "cut-1".into(),
+            cut_type: "ovl".into(),
+        };
+        assert_eq!(unknown_cut.code(), "material_unknown_cut");
+        assert!(unknown_cut.to_string().contains("cut-1"));
+        assert!(unknown_cut.to_string().contains("ovl"));
     }
 
     #[test]
@@ -761,11 +774,33 @@ mod tests {
 
     #[test]
     fn step_outlines_show_the_step_pavilion() {
-        for cut in ["princess", "square", "emerald", "asscher", "baguette"] {
-            assert_eq!(FacetFamily::of_cut(cut), FacetFamily::Step, "{cut}");
+        for cut in [
+            "princess",
+            "emerald",
+            "asscher",
+            "baguette",
+            "tapered_baguette",
+            "radiant",
+        ] {
+            assert_eq!(FacetFamily::of_cut(cut), Some(FacetFamily::Step), "{cut}");
         }
-        for cut in ["round_brilliant", "marquise", "pear", "heart", "oval", "unknown"] {
-            assert_eq!(FacetFamily::of_cut(cut), FacetFamily::Brilliant, "{cut}");
+        for cut in [
+            "round_brilliant",
+            "round",
+            "marquise",
+            "pear",
+            "heart",
+            "oval",
+            "trillion",
+            "cushion",
+            "rose",
+            "cabochon",
+            "other",
+        ] {
+            assert_eq!(FacetFamily::of_cut(cut), Some(FacetFamily::Brilliant), "{cut}");
+        }
+        for cut in ["square", "unknown", "ovl", "Princess", ""] {
+            assert_eq!(FacetFamily::of_cut(cut), None, "{cut}");
         }
     }
 

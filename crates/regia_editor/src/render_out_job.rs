@@ -254,7 +254,11 @@ fn root(world: &World) -> Result<std::path::PathBuf, MovieError> {
 /// The binding table of the job: the Sequence Curves panel's table of the player that has
 /// `sequence` open (each entry by its entity's scene guid, else its `Name`), then every other
 /// track target some entity is named after.
-fn bindings_for(world: &mut World, path: &str, sequence: &Sequence) -> BTreeMap<String, JobBinding> {
+pub(crate) fn bindings_for(
+    world: &mut World,
+    path: &str,
+    sequence: &Sequence,
+) -> BTreeMap<String, JobBinding> {
     use regia_scene::components::{EntityGuid, Name};
     let mut out = BTreeMap::new();
     let player = world
@@ -299,7 +303,7 @@ fn bindings_for(world: &mut World, path: &str, sequence: &Sequence) -> BTreeMap<
 
 /// The live sequence of the panel player that has `path` open when it differs from the saved file
 /// (`saved`): what Render movie renders instead of the file (KI-AU-016).
-fn live_unsaved(world: &World, path: &str, saved: &Sequence) -> Option<Sequence> {
+pub(crate) fn live_unsaved(world: &World, path: &str, saved: &Sequence) -> Option<Sequence> {
     let player = world
         .get_resource::<crate::seq_curve_panel::SeqCurvePanel>()?
         .paths

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Detached Ed25519 signatures for a release manifest (ADR-8687).
 //!
-//! Requirements at pin `c9513623f` (`regia-absorb-4`): dated evidence, a SHA-256 of the
-//! manifest, signed, with the date. The shell script was not copied. There is no git tag,
+//! The manifest hash and date form the signed payload. There is no git tag,
 //! no timestamp calendar, and no network. The private key is the file `regia assets keygen`
 //! writes. The signed payload is the manifest file name, its SHA-256, and the date. A
 //! detached `.sig` sits next to the manifest. The domain prefix is release-specific, so a

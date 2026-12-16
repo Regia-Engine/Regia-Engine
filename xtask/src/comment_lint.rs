@@ -162,12 +162,19 @@ pub const RULES: &[Rule] = &[
         line_exempt: None,
     },
     Rule {
+        id: "sibling_source",
+        what: "sibling source attribution or snapshot history",
+        pattern: r"(?i)(?:adapted|copied|ported|derived|rewritten|moved|taken) from (?:a )?(?:partner game|sibling project)|(?:partner game|sibling project)'s [A-Za-z -]*code (?:copied|ported|adapted)|(?:partner|sibling) snapshot|(?:partner game|sibling project).*?(?:`(?:ir-|tools/|shell-)|commit [0-9a-f]|source pin)",
+        code_sense: None,
+        line_exempt: None,
+    },
+    Rule {
         id: "sha",
         what: "a commit SHA",
         pattern: r"(?i)\b(?:commit|sha|at|since|from|before|after|in|on|merged|rev|head|fixed|base|reverted|introduced)\s+`?[0-9a-f]{7,40}\b`?",
         code_sense: None,
         line_exempt: Some(
-            r"(?i)\bDirect Order 27\b|\bDO27\b|\bregia-absorb|\bshell-regia\b|\bir-(?:sim|content)\b|read as requirements|\bupstream\b|\brepository\b|\btag v\d|\bGPL|\bApache\b|\bBSD\b|\bMIT\b|\blicen[cs]e",
+            r"(?i)\bupstream\b|\brepository\b|\btag v\d|\bGPL|\bApache\b|\bBSD\b|\bMIT\b|\blicen[cs]e",
         ),
     },
     Rule {
@@ -180,7 +187,7 @@ pub const RULES: &[Rule] = &[
     Rule {
         id: "people",
         what: "a partner, game, agent or machine name (process context, not code)",
-        pattern: r"(?i)\b(?:asked by|requested by) (?:the )?DO27\b|\bDO27 (?:asked|asks|wanted|wants|requested|requests|reported|needs it|ruling|team)\b",
+        pattern: r"(?i)\b(?:asked by|requested by) (?:the )?A partner game\b|\bPartner (?:asked|asks|wanted|wants|requested|requests|reported|needs it|ruling|team)\b",
         code_sense: None,
         line_exempt: None,
     },
@@ -193,8 +200,8 @@ struct Compiled {
     line_exempt: Option<Regex>,
 }
 
-/// A copy-attribution line of a ported file ("Portions copied from …", "Adapted from …"): its source
-/// path and commit are the attribution `do27-ports` and the notices check, so no rule reads it.
+/// Third-party port notices retain their required attribution. Sibling source history is checked
+/// separately and receives no attribution exemption.
 static ATTRIBUTION: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:portions )?(?:copied|adapted|ported|derived) from\b").ok());
 
@@ -254,7 +261,12 @@ pub fn match_line(text: &str) -> Vec<(&'static str, String)> {
 /// [`match_line`] with the extra `terms` added to their rules.
 pub fn match_line_with(text: &str, terms: &Terms) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    if ATTRIBUTION.as_ref().is_some_and(|a| a.is_match(text)) {
+    if ATTRIBUTION.as_ref().is_some_and(|a| a.is_match(text))
+        && !COMPILED
+            .iter()
+            .find(|r| r.id == "sibling_source")
+            .is_some_and(|r| r.pattern.is_match(text))
+    {
         return out;
     }
     for rule in COMPILED.iter() {
@@ -386,6 +398,51 @@ fn comments(src: &str, rust: bool) -> Vec<CommentLine> {
             }
             if i < b.len() && is_prefixed_string(b, i) {
                 i = skip_string(b, i, &mut line);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Byte ranges of complete Unicode identifiers outside comments and literals.
+/// Literal skipping shares the comment scanner's Rust prefix and escape handling.
+pub(crate) fn code_identifiers(src: &str, rust: bool) -> Vec<std::ops::Range<usize>> {
+    static IDENTIFIER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A[_\p{XID_Start}][_\p{XID_Continue}]*").expect("identifier pattern"));
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut line = 1;
+    while i < b.len() {
+        if b[i..].starts_with(b"//") {
+            i = src[i..].find('\n').map_or(b.len(), |n| i + n);
+        } else if b[i..].starts_with(b"/*") {
+            let mut depth = 1;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'"' || (rust && is_prefixed_string(b, i)) {
+            i = skip_string(b, i, &mut line);
+        } else if rust && b[i] == b'\'' {
+            i = skip_char_or_lifetime(b, i);
+        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' || !b[i].is_ascii() {
+            if let Some(identifier) = IDENTIFIER.find(&src[i..]) {
+                let end = i + identifier.end();
+                out.push(i..end);
+                i = end;
+            } else {
+                i += src[i..].chars().next().map_or(1, char::len_utf8);
             }
         } else {
             i += 1;
@@ -722,7 +779,7 @@ mod tests {
             ("Broke at commit 9fd179f422b9; fixed here.", "sha"),
             ("A main-loop stall since v0.5.1 keeps its length.", "release"),
             ("Added for the v0.8.0 gate.", "release"),
-            ("Requested by DO27 for the alpha.", "people"),
+            ("Requested by a partner game for the alpha.", "people"),
             ("(corr-input-world): the cursor is clamped.", "review"),
             ("the merge resolution of integ-v048b kept both.", "review"),
             ("Tests named `finding_*` fail at the reviewed head.", "review"),
@@ -741,12 +798,17 @@ mod tests {
     }
 
     #[test]
+    fn sibling_history_is_not_third_party_attribution() {
+        assert!(rules_of("Adapted from a sibling project, commit a123bcdef.").contains(&"sibling_source"));
+        assert!(rules_of("Requirements: partner snapshot 1.").contains(&"sibling_source"));
+        assert!(rules_of("Portions ported from Jolt Physics, MIT license.").is_empty());
+    }
+
+    #[test]
     fn code_senses_are_not_hits() {
         for line in [
             "`SKIP_PREDICTING_OWNER` broadcasts skip the owner of a predicted target only.",
             "SAFETY: `params` is live and only `Ngx::new` calls this, as its sole owner.",
-            "Adapted from DO27 winplat.rs:340-367, d6ed37677 (regia-absorb-1), P3/adapt.",
-            "Portions copied from Direct Order 27 (ir-sim/src/match_flow.rs, commit d6ed37677), ADR-8012.",
             "FidelityFX SSSR (tag v1.1.4, commit c6efa6bf7f), ffx_sssr_classify_tiles.h, MIT.",
             "Needs `REGIA_STEAM_RUN_COMMIT=$(git rev-parse HEAD)`.",
             "How the adapter was chosen (`REGIA_GPU_INDEX`).",
@@ -790,12 +852,12 @@ mod tests {
             "Read the user's `.claude/skills/` folder.",
             "the v2 format moves the table.",
             "Format version 3 adds the field.",
-            "DO27's maps stream from this cache.",
-            "offscreen PNG evidence per DO27 effect + contact sheet + metrics.",
+            "a partner game's maps stream from this cache.",
+            "offscreen PNG evidence per partner game effect + contact sheet + metrics.",
             "let leap = UNIX_EPOCH + secs; 2000-02-29",
             "`docs/evidence/xess/2026-11-14/windows-rtx3080ti/vulkan-memory-properties.txt`).",
             "The parity plates (`docs/evidence/parity/2026-10-07/`):",
-            "Matches the DO27 sim's libm bits.",
+            "Matches the partner sim's libm bits.",
             "The gate closes when the trigger leaves.",
         ] {
             assert!(rules_of(line).is_empty(), "`{line}` hit {:?}", match_line(line));
@@ -931,5 +993,15 @@ reason = "unused"
         ids.dedup();
         assert_eq!(ids.len(), RULES.len());
         assert!(RULES.iter().all(|r| !r.what.is_empty()));
+    }
+    #[test]
+    fn reversed_and_rewritten_sibling_attribution_is_rejected() {
+        for text in [
+            "A partner game's geometry code copied with unchanged arithmetic.",
+            "Rewritten from a sibling project's offline tool.",
+        ] {
+            assert!(rules_of(text).contains(&"sibling_source"));
+        }
+        assert!(rules_of("Portions ported from Jolt Physics, MIT license.").is_empty());
     }
 }

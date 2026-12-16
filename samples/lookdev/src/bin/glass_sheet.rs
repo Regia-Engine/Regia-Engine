@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT-0
-//! `glass_sheet`: DO27 glass damage evidence. A unit canopy (laminate) and a
+//! `glass_sheet`: a partner game glass damage evidence. A unit canopy (laminate) and a
 //! building window (pressure pane) at D0, D1, D2 and D3 from outside, plus the canopy from the
-//! pilot's seat (`GlassView::viewer_inside`) intact and at D2, on DO27's own maps.
+//! pilot's seat (`GlassView::viewer_inside`) intact and at D2, on a partner game's own maps.
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> glass_sheet --out <dir> [--size 960x540] [--frames 10]
+//! REGIA_PARTNER_CONTENT=<partner-content> glass_sheet --out <dir> [--size 960x540] [--frames 10]
 //!     [--vehicle x12] [--building commtower_rem]
 //! ```
 //!
-//! DO27's buildings have no glazing in the content drop, so the window is a framed pane in the
+//! A partner game's buildings have no glazing in the content drop, so the window is a framed pane in the
 //! building's glass material standing beside it on the map.
 //!
 //! Writes `<dir>/{canopy,window}_d{0..3}.png`, `<dir>/inside_d{0,2}.png` and `<dir>/sheet.png`.
@@ -119,7 +119,7 @@ fn load_subject(
     };
     let terrain = planets.get(asset.planet, options.terrain_resolution)?;
     let anchor = terrain
-        .do27
+        .partner
         .as_deref()
         .and_then(|m| m.cameras.get(shot.name()))
         .map_or(Vec3::ZERO, |c| Vec3::from_array(c.target));
@@ -170,8 +170,8 @@ fn bounds(mesh: &LabMesh) -> (Vec3, Vec3) {
 }
 
 fn run(args: &[String]) -> Result<(), LookdevError> {
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let out = PathBuf::from(
         value(args, "--out").ok_or_else(|| LookdevError::Config("--out <dir> is required".into()))?,
     );
@@ -274,7 +274,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     }
 
     // ---- Building window (pressure pane) ----
-    // DO27's buildings carry no glazing in the content drop (the commtower's glass is a 10 cm
+    // a partner game's buildings carry no glazing in the content drop (the commtower's glass is a 10 cm
     // decorative hoop), so the window is a framed 1.6 × 1.2 m pane in the building's own glass
     // material, standing on the map beside the building.
     let mut building = load_subject(&find(building_name)?, &mut planets, options, 0.0)?;
@@ -308,7 +308,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     let window = building.insert.meshes[building.glass].clone();
     let (wlo, whi) = bounds(&window);
     let wc = (wlo + whi) * 0.5;
-    // The glass faces along its thinnest extent, away from the building's centre (DO27's
+    // The glass faces along its thinnest extent, away from the building's centre (a partner game's
     // commtower glass is a horizontal disc at the top, so this looks down onto it).
     let (blo, bhi) = building.insert.meshes.iter().map(bounds).fold(
         (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),

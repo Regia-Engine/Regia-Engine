@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! `tsr_plates`: scores upscaled DO27 plate renders against the native ones and builds
+//! `tsr_plates`: scores upscaled a partner game plate renders against the native ones and builds
 //! side-by-side sheets for judging by eye.
 //!
 //! ```text
@@ -7,7 +7,7 @@
 //!     --out <dir> [--crop x,y,w,h]   (crop in fractions of the frame; default the centre third)
 //! ```
 //!
-//! For every `<plate>.png` in the native directory (as `do27_chase --plates --png-dir`
+//! For every `<plate>.png` in the native directory (as `partner_chase --plates --png-dir`
 //! writes them) it prints the luma SSIM (`regia_render::compare::ssim`) of each test
 //! render against native, writes `<plate>_sheet.png` (UE | native | tests, half size)
 //! and `<plate>_crop.png` (the same order, 1:1 crop of the region), and `ssim.json`.

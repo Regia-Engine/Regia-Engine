@@ -7,7 +7,7 @@ Every merge to `main` passes one gate: `cargo fmt`, `clippy -D warnings`, every 
 every method registered in `regia_agent`'s dispatcher has a schema entry, a bundled `agent.guide` topic
 that names it, a `book/COVERAGE.md` row, a mention on that guide page (and of each of its parameters, ADR-5866),
 and a test that calls it. A gated `main` commit is tagged `green-YYYYMMDD-HHMM` (and `green`); consumers such
-as DO27 pin those tags.
+as a partner game pin those tags.
 
 The gate runs on two kinds of host:
 
@@ -19,7 +19,7 @@ The gate runs on two kinds of host:
   - a merge is in progress;
   - a `.rs`, `.toml`, `.md` or `.wgsl` file has a line that starts with a conflict marker (seven `<` or `>` and a
     space);
-  - the commit's manifests do not parse as a git dependency from a throwaway host crate (what DO27 does).
+  - the commit's manifests do not parse as a git dependency from a throwaway host crate (what a partner game does).
 
   The commit is then exported with `git archive` and built in its own tree and target dir. Two passes run at the
   same time:

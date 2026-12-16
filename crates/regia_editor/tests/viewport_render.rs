@@ -343,11 +343,12 @@ fn game_quality_renders_the_atmosphere_and_game_view_hides_helpers() {
     let mut selection = Selection::default();
     selection.select(sphere, SelectMode::Replace);
     world.insert_resource(selection);
-    world.insert_resource(ViewportLayout {
-        quality: ViewportQuality::Profile(RenderProfilePreset::DesktopHigh),
+    let mut layout = ViewportLayout {
         game_view: true,
         ..ViewportLayout::default()
-    });
+    };
+    layout.set_pane_quality(0, ViewportQuality::Profile(RenderProfilePreset::DesktopHigh));
+    world.insert_resource(layout);
     let camera = EditorCamera {
         target: Vec3::new(0.0, 1.0, 0.0),
         distance: 7.0,

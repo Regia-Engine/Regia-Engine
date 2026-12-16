@@ -2,8 +2,8 @@
 //! The terrain cost debug views compile out of the shared colour pass while none is on (ADR-1491).
 //!
 //! `terrain.wgsl`'s `cost_off` and `ab_off` read the frame's debug view in every pixel's layer
-//! loop; on the RTX 5090 that test cost the terrain forward pass 0.026 ms (DO27 switchbacks
-//! census) although it is false for every view but 78-92. Their bodies sit between
+//! loop; on the RTX 5090 that test cost the terrain forward pass 0.026 ms (a partner game switchbacks
+//! census) although it is false for every view but 70-95. Their bodies sit between
 //! `// @cost-views-begin` / `-end` markers with a `// @cost-views-off return false;` line, and the
 //! shared pipelines compile `without_cost_views` of the source unless
 //! `cost_view_needs_full_shader` says the frame's view needs the full one.
@@ -153,17 +153,41 @@ fn every_call_site_is_false_outside_the_full_shader_range() {
             );
         }
     }
-    // The range is not wider than it needs to be at its ends.
-    for v in [78, 92] {
+    // The range is not wider than it needs to be: every view in it but the baseline (70, the
+    // full shader with nothing switched off) switches some call site.
+    for v in 71..=95u32 {
         let any = cost.iter().any(|&view| cost_off(v as f32, view))
             || ab.iter().any(|&view| ab_off(v as f32, view));
         assert!(any && cost_view_needs_full_shader(v), "view {v}");
     }
+    let baseline = cost.iter().any(|&view| cost_off(70.0, view)) || ab.iter().any(|&view| ab_off(70.0, view));
+    assert!(
+        !baseline && cost_view_needs_full_shader(70),
+        "view 70 is the baseline"
+    );
     assert!(
         !cost_view_needs_full_shader(0)
-            && !cost_view_needs_full_shader(77)
-            && !cost_view_needs_full_shader(93)
+            && !cost_view_needs_full_shader(69)
+            && !cost_view_needs_full_shader(96)
+            && !cost_view_needs_full_shader(98)
     );
+}
+
+/// The agent's cost-view table names exactly the full-shader range, plus the surface probe (98),
+/// which the shipped shader keeps.
+#[test]
+fn the_cost_view_table_matches_the_full_shader_range() {
+    for v in regia_terrain::TERRAIN_COST_VIEWS {
+        assert_eq!(cost_view_needs_full_shader(v.id), v.id != 98, "{v:?}");
+    }
+    for id in 0..=200u32 {
+        if cost_view_needs_full_shader(id) {
+            assert!(
+                regia_terrain::TERRAIN_COST_VIEWS.iter().any(|v| v.id == id),
+                "view {id} needs the full shader but the agent cannot select it"
+            );
+        }
+    }
 }
 
 #[test]

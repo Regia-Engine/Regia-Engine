@@ -6,7 +6,7 @@
 //! like any layer's.
 //!
 //! Fixture: a spherical hollow (a cave) under flat synthetic ground, breaking the surface in one
-//! round mouth. No DO27 data.
+//! round mouth. No partner data.
 
 // Test fixtures panic on a broken fixture.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

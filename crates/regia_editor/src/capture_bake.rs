@@ -2030,4 +2030,256 @@ mod tests {
         assert_eq!(job.state, BakeState::Done, "{}", job.message);
         std::fs::remove_dir_all(&root).ok();
     }
+
+    /// KI-ED-035: a prefab that nests a capture prefab twice (including two levels deep) gives
+    /// every spawned copy and every duplicated copy a distinct capture id via `via`-addressed
+    /// `.id` overrides; the level bakes cleanly, and saving and reloading keeps every distinct id.
+    #[test]
+    fn nested_twin_captures_two_levels_deep_get_distinct_ids_and_round_trip() {
+        let (mut app, root) = project_world("capture_nested_twins");
+        let world = app.world_mut();
+        world
+            .resource::<AppTypeRegistry>()
+            .write()
+            .register::<LocalCapture>();
+        let post = write_capture_prefab(&root);
+        let post_id = crate::content::prefab_asset_id(&post).expect("post meta").0;
+        let bay = root.join("assets/props/bay.prefab.ron");
+        let bay_text = format!(
+            r#"( format_version: 16, entities: [
+            ( guid: "91000000-0000-4000-8000-000000000001", name: "Bay",
+              components: {{ "regia_scene::transform::Transform": () }} ),
+            ( guid: "91000000-0000-4000-8000-000000000002", name: "PostA", parent: Some("91000000-0000-4000-8000-000000000001"),
+              components: {{ "regia_scene::transform::Transform": () }},
+              prefab_instance: ( prefab: "asset:{post_id}" ) ),
+            ( guid: "91000000-0000-4000-8000-000000000003", name: "PostB", parent: Some("91000000-0000-4000-8000-000000000001"),
+              components: {{ "regia_scene::transform::Transform": ( translation: (4.0, 0.0, 0.0) ) }},
+              prefab_instance: ( prefab: "asset:{post_id}" ) ),
+        ] )"#
+        );
+        std::fs::write(&bay, bay_text).expect("bay");
+        let bay_id = crate::content::prefab_asset_id(&bay).expect("bay meta").0;
+        let hall = root.join("assets/props/hall.prefab.ron");
+        let hall_text = format!(
+            r#"( format_version: 16, entities: [
+            ( guid: "92000000-0000-4000-8000-000000000001", name: "Hall",
+              components: {{ "regia_scene::transform::Transform": () }} ),
+            ( guid: "92000000-0000-4000-8000-000000000002", name: "BayA", parent: Some("92000000-0000-4000-8000-000000000001"),
+              components: {{ "regia_scene::transform::Transform": () }},
+              prefab_instance: ( prefab: "asset:{bay_id}" ) ),
+            ( guid: "92000000-0000-4000-8000-000000000003", name: "BayB", parent: Some("92000000-0000-4000-8000-000000000001"),
+              components: {{ "regia_scene::transform::Transform": ( translation: (0.0, 0.0, 8.0) ) }},
+              prefab_instance: ( prefab: "asset:{bay_id}" ) ),
+        ] )"#
+        );
+        std::fs::write(&hall, hall_text).expect("hall");
+        crate::prefab_variant_edit::register_prefab_file(world, &post).expect("register post");
+        crate::prefab_variant_edit::register_prefab_file(world, &bay).expect("register bay");
+        crate::prefab_variant_edit::register_prefab_file(world, &hall).expect("register hall");
+
+        let spawn = |world: &mut World, x: f32| -> Entity {
+            let out = agent_call(
+                world,
+                "editor.spawn_prefab",
+                serde_json::json!({ "path": "assets/props/hall.prefab.ron", "translation": [x, 1.0, 0.0] }),
+            );
+            Entity::from_bits(out["entity"].as_u64().expect("entity"))
+        };
+        // Baseline world has captures [3, 5]. Each Hall has 4 nested captures (2 bays x 2 posts).
+        let first = spawn(world, 10.0);
+        let _second = spawn(world, 30.0);
+        let ids_after_spawn = capture_ids(world);
+        assert_eq!(ids_after_spawn.len(), 2 + 4 + 4, "{ids_after_spawn:?}");
+        let unique_spawn: std::collections::BTreeSet<u64> = ids_after_spawn.iter().copied().collect();
+        assert_eq!(
+            unique_spawn.len(),
+            ids_after_spawn.len(),
+            "every spawned twin capture id is distinct: {ids_after_spawn:?}"
+        );
+
+        // Duplicate the first Hall: 4 more distinct capture ids.
+        agent_call(
+            world,
+            "editor.duplicate",
+            serde_json::json!({ "entity": first.to_bits() }),
+        );
+        let ids_after_dup = capture_ids(world);
+        assert_eq!(ids_after_dup.len(), 2 + 4 + 4 + 4, "{ids_after_dup:?}");
+        let unique_dup: std::collections::BTreeSet<u64> = ids_after_dup.iter().copied().collect();
+        assert_eq!(
+            unique_dup.len(),
+            ids_after_dup.len(),
+            "every duplicated twin capture id is distinct: {ids_after_dup:?}"
+        );
+
+        // The level bakes cleanly with no duplicate capture id.
+        start(world, Some("maps/nested_twins.fcap")).expect("the level bakes");
+        for _ in 0..24 {
+            tick(world);
+        }
+        let job = world.resource::<CaptureBakeJob>().clone();
+        assert_eq!(job.state, BakeState::Done, "{}", job.message);
+
+        // Save and reload in a fresh world: every distinct capture id survives round-trip.
+        crate::visibility::ensure_snapshot_identity(world);
+        let snap =
+            regia_scene::prelude::snapshot_scene(world, &regia_scene::spawn::SnapshotFilter::default())
+                .expect("snapshot");
+        let ron = snap.to_ron_string().expect("ron");
+        let mut fresh = App::new();
+        fresh.add_plugins(regia_scene::ScenePlugin);
+        fresh
+            .world_mut()
+            .resource::<AppTypeRegistry>()
+            .write()
+            .register::<LocalCapture>();
+        *fresh
+            .world_mut()
+            .resource_mut::<regia_scene::prelude::PrefabLibrary>() =
+            world.resource::<regia_scene::prelude::PrefabLibrary>().clone();
+        let parsed = regia_scene::prelude::SceneFile::from_ron_str(&ron).expect("parse");
+        regia_scene::prelude::spawn_scene(
+            fresh.world_mut(),
+            &parsed,
+            &regia_scene::prelude::SpawnOptions::default(),
+        )
+        .expect("respawn");
+        assert_eq!(
+            capture_ids(fresh.world_mut()),
+            ids_after_dup,
+            "saved and reloaded twin capture ids match"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A chain `depth` prefabs deep: the capture prefab under `depth` wrappers, each nesting
+    /// the one below it as its own record. The capture sits `depth` nesting levels below the
+    /// outermost wrapper. Returns the files from the capture prefab out to that wrapper.
+    fn write_capture_chain(root: &std::path::Path, depth: usize) -> Vec<PathBuf> {
+        let mut files = vec![write_capture_prefab(root)];
+        for level in 0..depth {
+            let inner_id = crate::content::prefab_asset_id(&files[level]).expect("meta").0;
+            let path = root.join(format!("assets/props/link{level:02}.prefab.ron"));
+            let local =
+                regia_core::id::Guid::from_u128(0x9300_0000_0000_4000_8000_0000_0000_0001 + level as u128);
+            let text = format!(
+                r#"( format_version: 16, entities: [
+                ( guid: "{local}", name: "Link{level}", components: {{ "regia_scene::transform::Transform": () }},
+                  prefab_instance: ( prefab: "asset:{inner_id}" ) ),
+            ] )"#
+            );
+            std::fs::write(&path, text).expect("wrapper");
+            files.push(path);
+        }
+        files
+    }
+
+    /// A capture nested deeper than a copy's renumbering used to look (it stopped 16 levels
+    /// down, the loader instantiates 64) with no `.id` override of its own: a duplicate and a
+    /// paste of the outer instance still give their copy a fresh id, the level bakes, and the id
+    /// round-trips. Before, the copy kept the template's id and the bake refused with
+    /// `capture_duplicate_id`.
+    #[test]
+    fn copies_of_a_deeply_nested_capture_get_their_own_ids_to_the_loader_limit() {
+        for depth in [17_usize, 64] {
+            let tag = format!("capture_deep_{depth}");
+            let (mut app, root) = project_world(&tag);
+            let world = app.world_mut();
+            world
+                .resource::<AppTypeRegistry>()
+                .write()
+                .register::<LocalCapture>();
+            let files = write_capture_chain(&root, depth);
+            for path in &files {
+                crate::prefab_variant_edit::register_prefab_file(world, path)
+                    .unwrap_or_else(|err| panic!("register {}: {err:?}", path.display()));
+            }
+            let outer = files[depth]
+                .strip_prefix(&root)
+                .expect("inside the project")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let out = agent_call(
+                world,
+                "editor.spawn_prefab",
+                serde_json::json!({ "path": outer, "translation": [10.0, 1.0, 0.0] }),
+            );
+            let first = Entity::from_bits(out["entity"].as_u64().expect("entity"));
+            // The level's own captures hold 3 and 7; the template's 5 is free, so the first
+            // instance keeps it (no `.id` override is written for it).
+            assert_eq!(capture_ids(world), [3, 5, 7], "depth {depth}: as spawned");
+
+            agent_call(
+                world,
+                "editor.duplicate",
+                serde_json::json!({ "entity": first.to_bits() }),
+            );
+            assert_eq!(
+                capture_ids(world),
+                [3, 5, 7, 8],
+                "depth {depth}: the duplicate's capture takes a fresh id"
+            );
+            let mut selection = crate::selection::Selection::default();
+            selection.select(first, crate::selection::SelectMode::Replace);
+            world.insert_resource(selection);
+            agent_call(
+                world,
+                "editor.menu_invoke",
+                serde_json::json!({ "path": "Edit/Copy" }),
+            );
+            agent_call(
+                world,
+                "editor.menu_invoke",
+                serde_json::json!({ "path": "Edit/Paste" }),
+            );
+            let ids = capture_ids(world);
+            assert_eq!(
+                ids,
+                [3, 5, 7, 8, 9],
+                "depth {depth}: the paste's capture takes a fresh id"
+            );
+
+            start(world, Some("maps/deep.fcap")).expect("the level bakes");
+            for _ in 0..16 {
+                tick(world);
+            }
+            let job = world.resource::<CaptureBakeJob>().clone();
+            assert_eq!(job.state, BakeState::Done, "depth {depth}: {}", job.message);
+
+            // The new ids are `.id` overrides on the copies' records: a reload keeps them.
+            crate::visibility::ensure_snapshot_identity(world);
+            let snap =
+                regia_scene::prelude::snapshot_scene(world, &regia_scene::spawn::SnapshotFilter::default())
+                    .expect("snapshot");
+            let ron = snap.to_ron_string().expect("ron");
+            assert!(
+                ron.matches(".id").count() >= 2,
+                "depth {depth}: two `.id` overrides are saved: {ron}"
+            );
+            let mut fresh = App::new();
+            fresh.add_plugins(regia_scene::ScenePlugin);
+            fresh
+                .world_mut()
+                .resource::<AppTypeRegistry>()
+                .write()
+                .register::<LocalCapture>();
+            *fresh
+                .world_mut()
+                .resource_mut::<regia_scene::prelude::PrefabLibrary>() =
+                world.resource::<regia_scene::prelude::PrefabLibrary>().clone();
+            let parsed = regia_scene::prelude::SceneFile::from_ron_str(&ron).expect("parse");
+            regia_scene::prelude::spawn_scene(
+                fresh.world_mut(),
+                &parsed,
+                &regia_scene::prelude::SpawnOptions::default(),
+            )
+            .expect("respawn");
+            assert_eq!(
+                capture_ids(fresh.world_mut()),
+                ids,
+                "depth {depth}: after a reload"
+            );
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
 }

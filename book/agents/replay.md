@@ -1,7 +1,7 @@
-# DO27 replay and Moments
+# Partner replay and Moments
 
-`regia_framework::replay_sim::ReplaySim` plays a Direct Order 27 `.do27replay` (version 2, 3 or 4,
-`spec/replay/do27-replay-v3.md` in the DO27 repo) for rendering and camera work. It is an
+`regia_framework::replay_sim::ReplaySim` plays a partner game `.matchreplay` (version 2, 3 or 4,
+`spec/replay/partner-replay-v3.md` in the partner repo) for rendering and camera work. It is an
 `ExternalSim`, so `SimBridgePlugin::<ReplaySim>` turns a replay into entities, and it is also a plain
 resource the protocol drives without a window. These methods work on the world's `ReplaySim`;
 `replay.load` creates one (with the opaque codec) when the app has none.
@@ -25,7 +25,7 @@ with `data.allowed_roots` listing those kinds. List a replay store outside the p
 `moments.list` and `moments.get` are read-only.
 
 ```json
-{ "method": "replay.load", "params": { "path": "saved/replays/1760000000000-ironreach-tdm.do27replay" } }
+{ "method": "replay.load", "params": { "path": "saved/replays/1760000000000-ironreach-tdm.matchreplay" } }
 ```
 
 Returns `path`, `bytes` (the file size), `header` (`version`, `protocol`, `tick_rate`, `lobby_preset`, `seed` as a string, `bootstrap`,
@@ -52,7 +52,7 @@ later record would then be read as garbage. So the default player refuses such a
 (ADR-1519). A game that links the writing build can load them: its `FullCodec` implements
 `v2_full_len(body)` (how many bytes of `body` are the snapshot), and `replay.load` reads the file with the
 codec of the world's `ReplaySim`. Those fulls have no hash, so `verify` counts them in `hash_unchecked`.
-Otherwise convert the file to version 3 with DO27's own tools. Version 2 files without fulls load as before.
+Otherwise convert the file to version 3 with a partner game's own tools. Version 2 files without fulls load as before.
 
 **Version 4 files.** Load the original file directly (ADR-8191); no v4-to-v3 rewrite is
 needed. Extra player/team label strings are validated and discarded. Map-extent (`0x08`,
@@ -168,7 +168,7 @@ No params. Stops frame-clock playback where it is and drops a `start: "render_ou
 ## `moments.list` and `moments.get`
 
 Moments are the sim's derived combat observations (kind `hit`, `down`, `kill`), in emission order. The
-index is the Moment's id. Positions are Regia Engine metres: the replay stores sim metres and DO27's frame is
+index is the Moment's id. Positions are Regia Engine metres: the replay stores sim metres and a partner game's frame is
 metres, +Y up, forward −Z, so the conversion (`replay_sim::sim_to_regia`) is the identity on axes.
 
 `moments.list` params, all optional: `kind` (`"hit"`, `"down"`, `"kill"`, or a wire number as a string such as `"7"`), `from_tick`/`to_tick` (the stored tick), `entity` (attacker,
@@ -226,18 +226,18 @@ and at most 36000 ticks.
 
 ## Format compatibility
 
-Files DO27 has already written keep loading. `crates/regia_framework/tests/fixtures/replay/` holds
+Files a partner game has already written keep loading. `crates/regia_framework/tests/fixtures/replay/` holds
 frozen files written from the byte layout by an encoder that shares no code with the reader
 (ADR-1378), and `tests/replay_format_compat.rs` pins every field they parse to:
 
 | Fixture | What it pins |
 |---|---|
-| `v3_every_record.do27replay` | a version 3 file with every record tag, a non-ASCII callsign, input extremes, an empty full, an unnamed Moment kind (reported as `other`) and a 32-byte weapon stem |
-| `v2_no_fulls.do27replay` | a version 2 file: the short header loads with the version 3 fields empty, and `verify` reports `no full record` |
-| `v4_future.do27replay` | historical v3 layout stamped v4 remains malformed: `truncated`; a separate v6 mutation pins `unsupported_version` (v5 before KI-TL-025) |
-| `v3_unknown_tag.do27replay` | a record tag this reader does not know is refused where it starts: `unknown_tag` |
-| `v4_extensions.do27replay` | non-empty player/team labels and bounded extension records preserve the known records and playback; misleading tag bytes inside skipped payloads are ignored |
-| `v5_extension.do27replay` | `v4_extensions` as version 5 with three length-enveloped extensions no reader knows (`0x0a`, an empty `0xf0`, `0x7e`): the known records and playback match the v4 file |
+| `v3_every_record.matchreplay` | a version 3 file with every record tag, a non-ASCII callsign, input extremes, an empty full, an unnamed Moment kind (reported as `other`) and a 32-byte weapon stem |
+| `v2_no_fulls.matchreplay` | a version 2 file: the short header loads with the version 3 fields empty, and `verify` reports `no full record` |
+| `v4_future.matchreplay` | historical v3 layout stamped v4 remains malformed: `truncated`; a separate v6 mutation pins `unsupported_version` (v5 before KI-TL-025) |
+| `v3_unknown_tag.matchreplay` | a record tag this reader does not know is refused where it starts: `unknown_tag` |
+| `v4_extensions.matchreplay` | non-empty player/team labels and bounded extension records preserve the known records and playback; misleading tag bytes inside skipped payloads are ignored |
+| `v5_extension.matchreplay` | `v4_extensions` as version 5 with three length-enveloped extensions no reader knows (`0x0a`, an empty `0xf0`, `0x7e`): the known records and playback match the v4 file |
 
 A test checks each file's length and hash, so an edited fixture fails first. A new layout adds a fixture; the old ones keep passing. Any prefix of a fixture loads as a shorter
 file or is a structured error, never a crash.

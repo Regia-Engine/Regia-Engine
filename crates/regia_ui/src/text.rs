@@ -986,7 +986,7 @@ impl TextSystem {
         max_width: Option<f32>,
         loc: &Localization,
         ellipsize: bool,
-    ) -> (ct::Buffer, f32, LayoutMap, Vec<u32>) {
+    ) -> (ct::Buffer, f32, LayoutMap, Vec<u32>, f32) {
         let first_px = (text.spans.first().map_or(18.0, |s| s.style.font_px) * scale).max(self.min_font_px);
         let line_h = first_px * text.line_height.max(0.1);
         let mut buffer = ct::Buffer::new_empty(ct::Metrics::new(first_px, line_h));
@@ -1073,58 +1073,83 @@ impl TextSystem {
             },
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
+        let mut overflow_excess = 0.0_f32;
         if text.wrap == WrapMode::None && !ellipsize && no_wrap_drops_a_leading_run(&buffer) {
             // cosmic-text 0.19's no-wrap layout drops the first word of a paragraph whose first
             // bidi run goes against the paragraph (a number opening a right-to-left paragraph:
             // `123 مرحبا` lays out as ` مرحبا`, ADR-9340). Such a text takes the wrapping layout
-            // at a width it cannot wrap at: its natural width, or the box when that is wider, so
-            // a text that fits is aligned in the box exactly as the no-wrap layout aligns it.
+            // at a width it cannot wrap at: its natural width, or the box when that is wider. When
+            // natural exceeds `box_w`, callers shift each run by `overflow_shift_x` so RTL Start
+            // keeps its start edge at `box_w` and overflows left instead of right.
             buffer.set_wrap(ct::Wrap::WordOrGlyph);
             buffer.set_size(None, None);
             buffer.shape_until_scroll(&mut self.font_system, false);
             if let Some(box_w) = max_width {
                 let natural = buffer.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
-                buffer.set_size(Some(box_w.max(natural)), None);
+                let layout_w = box_w.max(natural);
+                overflow_excess = (layout_w - box_w).max(0.0);
+                buffer.set_size(Some(layout_w), None);
                 buffer.shape_until_scroll(&mut self.font_system, false);
             }
         }
-        (buffer, first_px, map, par_starts)
+        (buffer, first_px, map, par_starts, overflow_excess)
     }
 
-    /// For an ellipsized no-wrap text hit by cosmic-text 0.19's leading-run bug (ADR-10238; the
-    /// caller checked its layout): `None` when the text holds a line break (each paragraph would
-    /// need its own cut), [`LeadingRunEllipsis::Fits`] when its natural width fits `box_w`, else the longest
-    /// logical prefix (whole grapheme clusters, spans and styles kept) that fits with "…"
-    /// appended, and the prefix's byte length.
+    /// For an ellipsized no-wrap text whose first paragraph hits cosmic-text 0.19's leading-run bug
+    /// (ADR-9340, ADR-10238, ADR-14479): [`LeadingRunEllipsis::Fits`] when a single paragraph fits
+    /// `box_w`, else the longest logical prefix of the first paragraph (whole grapheme clusters,
+    /// spans and styles kept, original paragraph direction preserved via RLM/LRM even when all
+    /// strong characters are elided) that fits with `"…"` appended.
     fn leading_run_ellipsis(
         &mut self,
         text: &Text,
         scale: f32,
         box_w: f32,
         loc: &Localization,
-    ) -> Option<LeadingRunEllipsis> {
-        let resolved: Vec<String> = text.spans.iter().map(|s| s.content.resolve(loc)).collect();
-        if resolved.iter().any(|s| s.contains(['\n', '\r'])) {
-            return None;
+        para_rtl: bool,
+    ) -> LeadingRunEllipsis {
+        // Slice spans to the first paragraph (single-line ellipsis shows at most one line).
+        let mut first_spans: Vec<(TextStyle, String)> = Vec::new();
+        let mut has_more_paragraphs = false;
+        for span in &text.spans {
+            let raw = span.content.resolve(loc);
+            if let Some(pos) = raw.find(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']) {
+                if pos > 0 {
+                    first_spans.push((span.style.clone(), raw[..pos].to_owned()));
+                }
+                has_more_paragraphs = true;
+                break;
+            }
+            first_spans.push((span.style.clone(), raw));
         }
-        // The caller saw the bug in its own layout; this one (no ellipsis: the workaround applies)
-        // measures the whole text.
-        let (buffer, ..) = self.layout_buffer(text, scale, None, loc, false);
         let natural = |b: &ct::Buffer| b.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
-        if natural(&buffer) <= box_w {
-            return Some(LeadingRunEllipsis::Fits);
+        if !has_more_paragraphs {
+            // Single paragraph: measure naturally (without ellipsis so the leading-run workaround
+            // runs); if it fits `box_w`, no ellipsis is needed.
+            let (buffer, ..) = self.layout_buffer(text, scale, None, loc, false);
+            if natural(&buffer) <= box_w {
+                return LeadingRunEllipsis::Fits;
+            }
         }
-        let full: String = resolved.concat();
+        let full: String = first_spans.iter().map(|(_, s)| s.as_str()).collect();
         let mut bounds: Vec<usize> = full.grapheme_indices(true).map(|(i, _)| i).collect();
         bounds.push(full.len());
+        let dir_mark = if para_rtl { '\u{200F}' } else { '\u{200E}' };
+        let mark_len = dir_mark.len_utf8();
+        let first_style = text.spans.first().map(|s| s.style.clone()).unwrap_or_default();
         let prefix = |kept: usize| -> Text {
             let mut spans = Vec::new();
             let mut at = 0;
-            for (span, raw) in text.spans.iter().zip(&resolved) {
+            for (style, raw) in &first_spans {
                 let take = kept.saturating_sub(at).min(raw.len());
                 at += raw.len();
                 if take > 0 {
-                    spans.push(TextSpan::lit(&raw[..take]).with_style(span.style.clone()));
+                    let mut piece = String::with_capacity(if spans.is_empty() { mark_len } else { 0 } + take);
+                    if spans.is_empty() {
+                        piece.push(dir_mark);
+                    }
+                    piece.push_str(&raw[..take]);
+                    spans.push(TextSpan::lit(piece).with_style(style.clone()));
                 }
                 if at >= kept {
                     break;
@@ -1135,10 +1160,12 @@ impl TextSystem {
                     content: TextContent::Lit(s),
                     ..
                 }) => s.push('\u{2026}'),
-                _ => spans.push(
-                    TextSpan::lit("\u{2026}")
-                        .with_style(text.spans.first().map(|s| s.style.clone()).unwrap_or_default()),
-                ),
+                _ => {
+                    let mut only = String::with_capacity(mark_len + '\u{2026}'.len_utf8());
+                    only.push(dir_mark);
+                    only.push('\u{2026}');
+                    spans.push(TextSpan::lit(only).with_style(first_style.clone()));
+                }
             }
             Text {
                 spans,
@@ -1158,7 +1185,11 @@ impl TextSystem {
             }
         }
         let kept = full[..bounds[lo]].trim_end().len();
-        Some(LeadingRunEllipsis::Cut(prefix(kept), kept))
+        LeadingRunEllipsis::Cut {
+            text: prefix(kept),
+            kept,
+            mark_len,
+        }
     }
 
     fn shape_once(
@@ -1169,25 +1200,49 @@ impl TextSystem {
         loc: &Localization,
         ellipsize: bool,
     ) -> ShapedText {
-        let (buffer, _, map, par_starts) = self.layout_buffer(text, scale, max_width, loc, ellipsize);
+        self.shape_once_inner(text, scale, max_width, loc, ellipsize, 0)
+    }
+
+    fn shape_once_inner(
+        &mut self,
+        text: &Text,
+        scale: f32,
+        max_width: Option<f32>,
+        loc: &Localization,
+        ellipsize: bool,
+        skip_leading_bytes: usize,
+    ) -> ShapedText {
+        let (buffer, _, map, par_starts, overflow_excess) =
+            self.layout_buffer(text, scale, max_width, loc, ellipsize);
         if ellipsize
             && text.wrap == WrapMode::None
             && let Some(box_w) = max_width
-            && no_wrap_drops_a_leading_run(&buffer)
-            && let Some(lead) = self.leading_run_ellipsis(text, scale, box_w, loc)
+            && first_paragraph_drops_leading_run(&buffer)
         {
             // cosmic-text 0.19's no-wrap layout, its ellipsis included, drops a leading run against
-            // the paragraph direction (ADR-9340 (7), ADR-10238): such a text is shaped without the
-            // ellipsis through the workaround, as is or as its longest logical prefix plus "…".
-            return match lead {
-                LeadingRunEllipsis::Fits => self.shape_once(text, scale, max_width, loc, false),
-                LeadingRunEllipsis::Cut(cut, kept) => {
-                    let mut shaped = self.shape_once(&cut, scale, max_width, loc, false);
+            // the paragraph direction (ADR-9340 (7), ADR-10238, ADR-14479): shape through the
+            // workaround, as is or as the first paragraph's longest logical prefix plus "…".
+            let para_rtl = buffer
+                .lines
+                .first()
+                .and_then(|l| l.shape_opt())
+                .is_some_and(|s| s.rtl);
+            return match self.leading_run_ellipsis(text, scale, box_w, loc, para_rtl) {
+                LeadingRunEllipsis::Fits => self.shape_once_inner(text, scale, max_width, loc, false, 0),
+                LeadingRunEllipsis::Cut {
+                    text: cut,
+                    kept,
+                    mark_len,
+                } => {
+                    let mut shaped = self.shape_once_inner(&cut, scale, max_width, loc, false, mark_len);
                     shaped.truncated = true;
                     shaped.size[0] = shaped.size[0].min(box_w);
                     if let Some(line) = shaped.lines.first_mut() {
                         line.ellipsized = true;
-                        line.range[1] = line.range[1].min(u32::try_from(kept).unwrap_or(u32::MAX));
+                        line.rtl = para_rtl;
+                        let kept_u32 = u32::try_from(kept).unwrap_or(u32::MAX);
+                        line.range[0] = line.range[0].min(kept_u32);
+                        line.range[1] = line.range[1].min(kept_u32);
                     }
                     shaped
                 }
@@ -1196,11 +1251,17 @@ impl TextSystem {
         // Line ranges index the normalized (shaped) string; glyphs come back in marked buffer
         // coordinates when an SA span carried break markers (ADR-3323).
         let translate = |rel: usize, line_i: usize| -> u32 {
-            if !map.has_sa() {
-                return u32::try_from(rel).unwrap_or(u32::MAX);
+            let norm = if !map.has_sa() {
+                u32::try_from(rel).unwrap_or(u32::MAX)
+            } else {
+                let par = par_starts.get(line_i).copied().unwrap_or(0);
+                map.to_norm_rel(par, u32::try_from(rel).unwrap_or(u32::MAX))
+            };
+            if line_i == 0 {
+                norm.saturating_sub(u32::try_from(skip_leading_bytes).unwrap_or(u32::MAX))
+            } else {
+                norm
             }
-            let par = par_starts.get(line_i).copied().unwrap_or(0);
-            map.to_norm_rel(par, u32::try_from(rel).unwrap_or(u32::MAX))
         };
 
         let mut glyphs: Vec<PlacedGlyph> = Vec::new();
@@ -1214,8 +1275,10 @@ impl TextSystem {
         let snap = !self.subpixel_positioning; // sub-pixel positioning off on mobile
         let fallback_color = text.spans.first().map(|s| s.style.color).unwrap_or_default();
         for run in buffer.layout_runs() {
+            let shift_x = overflow_shift_x(text.align, run.rtl, overflow_excess);
             if !run.decorations.is_empty() {
                 let line_y = if snap { run.line_y.round() } else { run.line_y };
+                let dec_start = decorations.len();
                 crate::text_effects::decoration_rects(
                     &run,
                     line_y,
@@ -1223,6 +1286,11 @@ impl TextSystem {
                     decoded_color,
                     &mut decorations,
                 );
+                if shift_x != 0.0 {
+                    for d in &mut decorations[dec_start..] {
+                        d.rect[0] += shift_x;
+                    }
+                }
             }
             size[0] = size[0].max(run.line_w);
             size[1] = run.line_top + run.line_height;
@@ -1240,6 +1308,9 @@ impl TextSystem {
                 ellipsized: false,
             };
             for glyph in run.glyphs {
+                if skip_leading_bytes > 0 && run.line_i == 0 && glyph.end <= skip_leading_bytes {
+                    continue;
+                }
                 // cosmic-text points the ellipsis glyph's cluster at the elision boundary
                 // (start == end); every other cluster covers at least one character.
                 let ellipsis = ellipsize && glyph.start == glyph.end;
@@ -1260,9 +1331,9 @@ impl TextSystem {
                 // Baseline is `run.line_y` (cosmic-text Buffer::draw); omitting it places ink at y≈0
                 // and clips glyphs against the top of the layout box.
                 let offset = if snap {
-                    (0.0_f32, run.line_y.round())
+                    (shift_x, run.line_y.round())
                 } else {
-                    (0.0, run.line_y)
+                    (shift_x, run.line_y)
                 };
                 let physical = if snap {
                     snap_physical_glyph(glyph.physical(offset, 1.0))
@@ -1993,7 +2064,8 @@ impl TextSystem {
     ) -> CaretMap {
         let expanded = markup_expanded(text, loc);
         let text = &*expanded;
-        let (buffer, first_px, map, marked_pars) = self.layout_buffer(text, scale, max_width, loc, false);
+        let (buffer, first_px, map, marked_pars, overflow_excess) =
+            self.layout_buffer(text, scale, max_width, loc, false);
         let full: String = text.spans.iter().map(|s| s.content.resolve(loc)).collect();
         // Paragraph starts in raw coordinates: the buffer's paragraphs follow the *normalized*
         // breaks, so a raw `'\n'` scan alone missed CR/NEL/U+2028/U+2029 breaks.
@@ -2003,6 +2075,7 @@ impl TextSystem {
         let mut seen_last = false;
         let has_sa = map.has_sa();
         for run in buffer.layout_runs() {
+            let shift_x = overflow_shift_x(text.align, run.rtl, overflow_excess);
             let base = line_starts.get(run.line_i).copied().unwrap_or(full.len());
             let marked_par = marked_pars.get(run.line_i).copied().unwrap_or(0);
             seen_last |= run.line_i + 1 == line_starts.len();
@@ -2024,7 +2097,7 @@ impl TextSystem {
                     }
                 };
                 let (start, end) = (base + raw_rel(g.start), base + raw_rel(g.end));
-                let (x0, x1) = (g.x, g.x + g.w);
+                let (x0, x1) = (g.x + shift_x, g.x + g.w + shift_x);
                 // A cluster drawn with several glyphs (base plus marks) is one caret span.
                 let same = clusters.last().is_some_and(|c| c.start == start && c.end == end);
                 if same && let Some(c) = clusters.last_mut() {
@@ -2071,15 +2144,18 @@ impl TextSystem {
     }
 }
 
-/// Whether a shaped paragraph of `buffer` starts with a bidi run against the paragraph's
-/// direction, the case cosmic-text 0.19's no-wrap layout loses the first word of (ADR-9340).
 /// What [`TextSystem::shape`] does with an ellipsized text that cosmic-text 0.19's no-wrap layout
-/// would lay out without its leading run (ADR-10238).
+/// would lay out without its leading run (ADR-10238, ADR-14479).
 enum LeadingRunEllipsis {
     /// The whole text fits: shape it without the ellipsis.
     Fits,
-    /// Shape this prefix with "…" appended; the prefix's byte length.
-    Cut(Text, usize),
+    /// Shape this prefix with `"…"` appended; `kept` is the kept prefix length in the original
+    /// paragraph, and `mark_len` is the byte length of the synthetic leading directional mark.
+    Cut {
+        text: Text,
+        kept: usize,
+        mark_len: usize,
+    },
 }
 
 fn no_wrap_drops_a_leading_run(buffer: &ct::Buffer) -> bool {
@@ -2087,6 +2163,38 @@ fn no_wrap_drops_a_leading_run(buffer: &ct::Buffer) -> bool {
         line.shape_opt()
             .is_some_and(|s| s.spans.first().is_some_and(|span| span.level.is_rtl() != s.rtl))
     })
+}
+
+fn first_paragraph_drops_leading_run(buffer: &ct::Buffer) -> bool {
+    buffer.lines.first().is_some_and(|line| {
+        line.shape_opt()
+            .is_some_and(|s| s.spans.first().is_some_and(|span| span.level.is_rtl() != s.rtl))
+    })
+}
+
+/// Horizontal shift applied when the leading-run workaround had to widen cosmic-text's layout
+/// width past `box_w` by `excess` px, so each alignment matches native no-wrap overflow direction.
+fn overflow_shift_x(align: TextAlign, rtl: bool, excess: f32) -> f32 {
+    if excess <= 0.0 {
+        return 0.0;
+    }
+    match align {
+        TextAlign::Start => {
+            if rtl {
+                -excess
+            } else {
+                0.0
+            }
+        }
+        TextAlign::End => {
+            if rtl {
+                0.0
+            } else {
+                -excess
+            }
+        }
+        TextAlign::Center => -0.5 * excess,
+    }
 }
 
 /// Bundled-first per-script font fallback.
@@ -3415,7 +3523,7 @@ mod tests {
         assert_eq!(app.world().resource::<TextSystem>().font_system.locale(), "ja");
     }
 
-    /// v0.5.1 (DO27 tester B): the font database's per-file warnings during a scan are counted,
+    /// v0.5.1 (a partner game tester B): the font database's per-file warnings during a scan are counted,
     /// not logged (they name a user's font paths); the scan's own result comes back.
     #[test]
     fn font_scan_warnings_are_counted_not_logged() {

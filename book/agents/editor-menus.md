@@ -35,7 +35,7 @@ listed ones, in order (ADR-7496). Create ▸ Shape has one item per primitive ki
 | View | Grid, Selection labels, Realtime viewport, Profiler, Diagnostics, Frame selection, layouts (`editor.command`) |
 | Tools | Rebuild asset database (`editor.rebuild_asset_db`), Clear caches… (`editor.clear_caches { confirm: true }`), Open code editor (`editor.open_code_editor`), Bake reflection captures (`editor.bake_captures`) |
 | Prefab | Create prefab from selection…, Open prefab, Apply all overrides, Revert all overrides, Break prefab link, Create variant… (`editor.command { run: "prefab.create" \| "prefab.open" \| "prefab.apply_all" \| "prefab.revert_all" \| "prefab.break_link" \| "prefab.create_variant" }`, ADR-13419; [Prefab menu](prefabs.md#prefab-menu)) |
-| Sequence | Render movie… (`editor.render_movie { sequence }`, ADR-7726; the dialog and its job: [Render movie](render-movie.md)) |
+| Sequence | Render movie… (`editor.render_movie { sequence }`, ADR-7726; the dialog and its job: [Render movie](render-movie.md)), Render Queue (`editor.render_queue_state`, ADR-14896; [Render queue](render-queue.md)) |
 | Play | Play, Simulate (`editor.play { mode: "simulate" }`), Pause, Resume, Stop, Step, Compile (`agent.hot_reload`), Players ▸ 1–4 (`editor.play { players }`) |
 | Help | Documentation, Agent guide, Glossary (`editor.help_open { topic }`), Copy system information (`editor.system_info`), Report a bug… (`editor.bug_report`), About Regia Engine (`editor.about { open: true }`) |
 
@@ -193,8 +193,11 @@ block, field by field, comes from `editor.system_info`:
 {"method": "editor.system_info", "params": {}}
 ```
 
-Answers `{ editor_version, git_revision, profile, gpu, os, os_version, arch, display_scale, ui_scale, text }`.
-`gpu` is `{ name, backend, driver, driver_info }`, or `null` when the editor has no render device (a headless run);
+Answers `{ editor_version, git_revision, profile, gpu, os, os_version, arch, display_scale, ui_scale, wgpu_hal, naga,
+text }`. `gpu` is `{ name, backend, driver, driver_info }`, or `null` when the editor has no render device (a headless run);
+`wgpu_hal` and `naga` are `"vendored"` (the engine's copies, always so in an engine checkout) or `"upstream"` (a build
+with the `upstream-wgpu-hal` feature and without the engine's root patch table, ADR-14772; the text block's
+`Graphics crates:` line says the same);
 `display_scale` is `null` until the editor has drawn a frame; `text` is the block the menu item copies. The method reads
 only and needs the `read` permission. It has no error codes.
 

@@ -27,12 +27,13 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-//! The scalar contact solver: prepare, warm start, push, relax, restitution and store.
+//! Scalar-canonical contact rows, including per-axis inverse mass and hit-event sampling.
 //!
-//! Every contact carries one manifold. The normal is solved per point; friction, twist friction and
-//! rolling resistance act once per manifold at the friction centre, the separation-weighted mean of the
-//! anchors, with friction bounded by the normal impulse of the current relax pass.
+//! The lane kernel reproduces these expressions without regrouping. Contacts sharing a dynamic
+//! body retain their graph color order; multiple manifolds retain their manifold order.
 
+use super::wide::contact::excess_impulse;
+use super::wide::lanes::ScalarW4;
 use super::{BodyState, Softness, StepContext};
 use crate::body::{Body, BodyType, NULL};
 use crate::constants::{
@@ -41,7 +42,7 @@ use crate::constants::{
 use crate::contact::Contact;
 use crate::contact::sim::SIM_ENABLE_HIT_EVENT;
 use crate::float::{det_max, det_min};
-use crate::geom::Shape;
+use crate::island::AWAKE_SET;
 use crate::linalg::sqrt;
 use crate::linalg::{Mat3, Matrix2, Vec2, Vec3, clamp, mul_add, mul_sub};
 
@@ -55,6 +56,7 @@ pub(crate) struct ConstraintPoint {
     /// Pre-solve normal velocity stored for hit-event reporting when `SIM_ENABLE_HIT_EVENT` is set.
     pub normal_velocity: f32,
     pub normal_impulse: f32,
+    pub support_impulse: f32,
     pub total_normal_impulse: f32,
     pub restitution_impulse: f32,
     pub normal_mass: f32,
@@ -62,7 +64,25 @@ pub(crate) struct ConstraintPoint {
     pub lever_arm: f32,
 }
 
-/// A contact constraint (Box3D's `b3ContactConstraint`).
+impl ConstraintPoint {
+    #[inline]
+    fn excess_impulse(&self) -> f32 {
+        excess_impulse::<ScalarW4>([self.normal_impulse; 4], [self.support_impulse; 4])[0]
+    }
+
+    #[inline]
+    fn supported_overlap(&self, s: f32, h: f32) -> f32 {
+        super::wide::contact::supported_overlap::<ScalarW4>(
+            [s; 4],
+            [self.support_impulse; 4],
+            [self.normal_mass; 4],
+            h,
+        )[0]
+    }
+}
+
+/// A contact row with one inverse mass per world axis and body (Box3D's `b3ContactConstraint` with
+/// the mass vector of a linear motion lock).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ContactConstraint {
     pub contact_id: i32,
@@ -148,8 +168,8 @@ pub(crate) fn contact_inverse_mass(body: &Body, other: &Body, awake: bool) -> (f
     }
 }
 
-/// Prepare one scalar overflow contact constraint from split world slices
-/// (Box3D's `b3PrepareOverflowContacts` for one contact).
+/// Prepare one masked row from split world slices (Box3D's `b3PrepareOverflowContacts` for one
+/// manifold).
 pub(crate) fn prepare_from(
     bodies: &[Body],
     contacts: &[Contact],
@@ -162,8 +182,8 @@ pub(crate) fn prepare_from(
     let manifold = &contact.sim.manifolds()[manifold_index];
     let body_a = &bodies[contact.body_a() as usize];
     let body_b = &bodies[contact.body_b() as usize];
-    let awake_a = body_a.set_index == crate::island::AWAKE_SET;
-    let awake_b = body_b.set_index == crate::island::AWAKE_SET;
+    let awake_a = body_a.set_index == AWAKE_SET;
+    let awake_b = body_b.set_index == AWAKE_SET;
     let index_a = if awake_a { body_a.local_index } else { NULL };
     let index_b = if awake_b { body_b.local_index } else { NULL };
     let (m_a, i_a) = contact_inverse_mass(body_a, body_b, awake_a);
@@ -227,7 +247,12 @@ pub(crate) fn prepare_from(
             warm * manifold.friction_impulse.dot(tangent2),
         ),
         twist_impulse: warm * manifold.twist_impulse,
-        rolling_impulse: manifold.rolling_impulse.scale(warm),
+        // Inactive rolling resistance has no warm-start impulse.
+        rolling_impulse: if contact.sim.rolling_resistance > 0.0 {
+            manifold.rolling_impulse.scale(warm)
+        } else {
+            Vec3::ZERO
+        },
         softness,
         points: [ConstraintPoint::default(); MAX_MANIFOLD_POINTS],
         point_count: manifold.point_count,
@@ -245,7 +270,7 @@ pub(crate) fn prepare_from(
     for (j, mp) in manifold.points().iter().enumerate() {
         let r_a = mp.anchor_a;
         let r_b = mp.anchor_b;
-        let mut s = mp.separation;
+        let mut s = super::support::resolved_gap(mp.separation, mp.support_impulse, m_a + m_b, ctx.h);
         if s > TOI_RIGID_SEPARATION_LIMIT {
             s = det_max(s, separation_floor);
         }
@@ -254,6 +279,7 @@ pub(crate) fn prepare_from(
         cp.anchor_b = r_b;
         cp.base_separation = s - (r_b - r_a).dot(normal);
         cp.normal_impulse = warm * mp.normal_impulse;
+        cp.support_impulse = warm * mp.support_impulse;
         cp.total_normal_impulse = 0.0;
         cp.restitution_impulse = 0.0;
 
@@ -325,7 +351,11 @@ pub(crate) fn prepare_from(
     let i_sum = i_a.add_m(i_b);
     let k_twist = normal.dot(i_sum.mul_v(normal));
     c.twist_mass = if k_twist > 0.0 { 1.0 / k_twist } else { 0.0 };
-    c.rolling_mass = i_sum.inverse();
+    c.rolling_mass = if c.rolling_resistance > 0.0 {
+        i_sum.inverse()
+    } else {
+        Mat3::ZERO
+    };
     c
 }
 
@@ -359,9 +389,10 @@ pub(crate) fn warm_start(c: &ContactConstraint, states: &mut [BodyState]) {
     let mut moment_a = Vec3::ZERO;
     let mut moment_b = Vec3::ZERO;
     for cp in c.points.iter().take(c.point_count) {
-        total += cp.normal_impulse;
-        moment_a = mul_add(moment_a, cp.normal_impulse, cp.anchor_a);
-        moment_b = mul_add(moment_b, cp.normal_impulse, cp.anchor_b);
+        let residual = cp.normal_impulse - cp.support_impulse;
+        total += residual;
+        moment_a = mul_add(moment_a, residual, cp.anchor_a);
+        moment_b = mul_add(moment_b, residual, cp.anchor_b);
     }
     let friction = mul_add(
         c.tangent1.scale(c.friction_impulse.x),
@@ -419,7 +450,10 @@ pub(crate) fn push(c: &mut ContactConstraint, states: &mut [BodyState], ctx: &St
             (s * ctx.inv_h, 1.0, 0.0)
         } else {
             (
-                det_max(softness.mass_scale * softness.bias_rate * s, -ctx.contact_speed),
+                det_max(
+                    softness.mass_scale * softness.bias_rate * cp.supported_overlap(s, ctx.h),
+                    -ctx.contact_speed,
+                ),
                 softness.mass_scale,
                 softness.impulse_scale,
             )
@@ -427,7 +461,7 @@ pub(crate) fn push(c: &mut ContactConstraint, states: &mut [BodyState], ctx: &St
         let vr_a = a.v + a.w.cross(cp.anchor_a);
         let vr_b = b.v + b.w.cross(cp.anchor_b);
         let vn = (vr_b - vr_a).dot(normal);
-        let impulse = -cp.normal_mass * (mass_scale * vn + bias) - impulse_scale * cp.normal_impulse;
+        let impulse = -cp.normal_mass * (mass_scale * vn + bias) - impulse_scale * cp.excess_impulse();
         let new_impulse = det_max(cp.normal_impulse + impulse, 0.0);
         let impulse = new_impulse - cp.normal_impulse;
         c.points[j].normal_impulse = new_impulse;
@@ -442,24 +476,13 @@ pub(crate) fn push(c: &mut ContactConstraint, states: &mut [BodyState], ctx: &St
 /// past `LINEAR_SLOP`. Passes stop early once every such point is on track to enter the slop.
 pub(crate) const STATIC_SLOP_RECOVERY_PASSES: usize = 4;
 
-/// True when `shape` is a sphere, capsule, hull, or a compound made only of those.
-fn finite_convex(shape: &Shape) -> bool {
-    match shape {
-        Shape::Sphere(_) | Shape::Capsule(_) | Shape::Hull(_) => true,
-        Shape::Compound(compound) => compound
-            .children()
-            .iter()
-            .all(|child| finite_convex(&child.shape)),
-        Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_) => false,
-    }
-}
-
 /// The static side of a finite-convex pair. A sensor or a query-only shape is not a resting face.
-fn static_side_is_finite_convex(body: &Body) -> bool {
+#[inline]
+pub(crate) fn static_side_is_finite_convex(body: &Body) -> bool {
     body.body_type == BodyType::Static
         && !body.shape.is_sensor
         && !body.shape.query_only
-        && finite_convex(&body.shape.geometry)
+        && body.shape.is_finite_convex
 }
 
 /// One more soft push for a multi-point contact against a finite convex static that one push left
@@ -496,7 +519,7 @@ pub(crate) fn recover_static_slop(
         }
         // A saturated spring is already targeting `contact_speed`. Another visit would push a deep
         // start out faster than that cap allows.
-        let raw_bias = softness.mass_scale * softness.bias_rate * s;
+        let raw_bias = softness.mass_scale * softness.bias_rate * cp.supported_overlap(s, ctx.h);
         if raw_bias <= -ctx.contact_speed {
             continue;
         }
@@ -508,7 +531,7 @@ pub(crate) fn recover_static_slop(
             continue;
         }
         let impulse = -cp.normal_mass * (softness.mass_scale * vn + raw_bias)
-            - softness.impulse_scale * cp.normal_impulse;
+            - softness.impulse_scale * cp.excess_impulse();
         let new_impulse = det_max(cp.normal_impulse + impulse, 0.0);
         let applied = new_impulse - cp.normal_impulse;
         if applied == 0.0 {
@@ -671,6 +694,7 @@ pub(crate) fn store(c: &ContactConstraint, contacts: &mut [Contact], neg_hit_thr
         .take(c.point_count)
     {
         mp.normal_impulse = cp.normal_impulse;
+        mp.support_impulse = cp.support_impulse;
         mp.total_normal_impulse = cp.total_normal_impulse;
         mp.normal_velocity = cp.normal_velocity;
         if check_hit_events && !hit && mp.normal_velocity < neg_hit_threshold && mp.total_normal_impulse > 0.0
@@ -679,4 +703,11 @@ pub(crate) fn store(c: &ContactConstraint, contacts: &mut [Contact], neg_hit_thr
         }
     }
     hit
+}
+
+impl ContactConstraint {
+    /// Whether the restitution stage has work for this row.
+    pub(crate) fn has_restitution(&self) -> bool {
+        self.restitution > 0.0
+    }
 }

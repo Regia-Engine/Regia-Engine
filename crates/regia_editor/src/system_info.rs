@@ -149,6 +149,13 @@ impl SystemInfo {
                 let _ = writeln!(out, "GPU: none (no render device)");
             }
         }
+        // ADR-14772: a build with the `upstream-wgpu-hal` opt-out lacks the vendored fixes.
+        let _ = writeln!(
+            out,
+            "Graphics crates: wgpu-hal {}, naga {}",
+            regia_render::pipeline_cache::WGPU_HAL_SOURCE,
+            regia_render::pipeline_cache::NAGA_SOURCE
+        );
         let version = if self.os_version.is_empty() {
             "unknown version"
         } else {
@@ -184,6 +191,9 @@ impl SystemInfo {
             "arch": self.arch,
             "display_scale": self.native_pixels_per_point,
             "ui_scale": self.ui_scale,
+            // ADR-14772: `vendored` or `upstream` (the `upstream-wgpu-hal` opt-out).
+            "wgpu_hal": regia_render::pipeline_cache::WGPU_HAL_SOURCE,
+            "naga": regia_render::pipeline_cache::NAGA_SOURCE,
             "text": self.text(),
         })
     }
@@ -431,10 +441,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 description: "Help ▸ Copy system information: the editor version, git revision, build profile, GPU \
                     adapter (name, backend, driver; null without a render device), OS and version, CPU architecture \
                     and display scale (the display's native pixels per point, null before the first UI pass; the \
-                    UI-scale preference), and `text`, the block the menu item copies.",
+                    UI-scale preference), `wgpu_hal` and `naga` (vendored: the engine's copies; upstream: the \
+                    crates.io ones, a build with the upstream-wgpu-hal feature, ADR-14772), and `text`, the block \
+                    the menu item copies.",
                 params: &[],
                 result: "{ editor_version, git_revision, profile, gpu: { name, backend, driver, driver_info } | null, \
-                    os, os_version, arch, display_scale, ui_scale, text }",
+                    os, os_version, arch, display_scale, ui_scale, wgpu_hal: vendored|upstream, \
+                    naga: vendored|upstream, text }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -518,6 +531,7 @@ mod tests {
             "GPU: none",
             "OS: ",
             "Display scale: ",
+            "Graphics crates: wgpu-hal vendored, naga vendored",
         ] {
             assert!(copied.contains(line), "{line}: {copied}");
         }
@@ -537,6 +551,9 @@ mod tests {
             "{info}"
         );
         assert_eq!(info["editor_version"], env!("CARGO_PKG_VERSION"));
+        // ADR-14772: the engine workspace's root patch table gives both vendored copies.
+        assert_eq!(info["wgpu_hal"], "vendored", "{info}");
+        assert_eq!(info["naga"], "vendored", "{info}");
 
         // The bug report: local file, the block and the newest log lines, nothing sent.
         regia_core::log::ring::push("WARN", "hlp01", "hlp01 marker line".to_owned());

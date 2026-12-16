@@ -119,7 +119,7 @@ pub fn body(ui: &mut egui::Ui, world: &mut World) {
     ui.separator();
     ui.heading(tr!("ed-render-debug-panel-pass-timings", "Pass timings"));
     ui.checkbox(
-        &mut layout.show.stats,
+        &mut layout.display_mut(pane).show.stats,
         tr!(
             "ed-render-debug-panel-measure-gpu-passes-stats",
             "Measure GPU passes (Stats)"
@@ -179,7 +179,7 @@ pub fn body(ui: &mut egui::Ui, world: &mut World) {
             ));
         }
     }
-    if layout.show != before.show || layout.panes[pane].display != before.panes[pane].display {
+    if layout.panes[pane].display != before.panes[pane].display {
         world.insert_resource(layout);
     }
 }

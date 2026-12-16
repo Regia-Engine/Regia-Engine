@@ -448,6 +448,7 @@ impl Loop {
                 crate::pie::stop_after_panic(self.app.world_mut(), session);
             }
         }
+        crate::physics_recorder_panel::apply_to_play(self.app.world_mut(), self.pie.as_mut());
         crate::pie::sync_status(self.app.world_mut(), self.pie.as_ref());
         // Live link: last frame's edit-world edits into the session (ADR-7833).
         crate::live_link::pump(
@@ -556,7 +557,11 @@ impl Loop {
         if cause == ExitCause::Shutdown {
             std::thread::sleep(SHUTDOWN_REPLY_GRACE);
         }
-        if let Some(session) = self.pie.take() {
+        if let Some(mut session) = self.pie.take() {
+            crate::physics_recorder_panel::harvest_play_recorder(
+                self.app.world_mut(),
+                session.app.world_mut(),
+            );
             crate::pie::stop_play(session);
         }
         let world = self.app.world_mut();

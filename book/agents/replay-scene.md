@@ -6,7 +6,7 @@ game data. It lives at `crates/regia_agent/tests/fixtures/replay_scene/`:
 
 ```text
 replay_scene/
-  replays/tiny.do27replay    60 ticks per second, ticks 0..=120 (two seconds), no game state
+  replays/tiny.matchreplay    60 ticks per second, ticks 0..=120 (two seconds), no game state
 ```
 
 The replay has applied-input records only: no fulls, no moments, so `replay.load` reports
@@ -26,7 +26,7 @@ writer and runs the steps below against a headless app on lavapipe.
    project goes in `replay_roots`. Here the replay is in the project, so either form works:
 
    ```json
-   { "method": "replay.load", "params": { "path": "/abs/path/to/replay_scene/replays/tiny.do27replay" } }
+   { "method": "replay.load", "params": { "path": "/abs/path/to/replay_scene/replays/tiny.matchreplay" } }
    ```
 
    The answer has `end_tick: 120` and `header.tick_rate: 60`. The player is paused at tick 0.

@@ -16,6 +16,7 @@ use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
 use crate::asset_panels::{AssetPanels, PanelSource, SEVERITIES, registry_set, severity_name};
+use crate::content_collections::{CollectionError, CollectionScope};
 use crate::viewport_agent::Handler;
 
 const P_SET: ParamSchema = ParamSchema {
@@ -157,6 +158,9 @@ fn graph_json(panels: &AssetPanels) -> Value {
         "result": graph.result,
         "can_back": graph.can_back(),
         "can_forward": graph.can_forward(),
+        "picked": graph.picked,
+        "dim_filtered": graph.dim_filtered,
+        "dimmed": graph.dimmed,
     })
 }
 
@@ -401,6 +405,50 @@ enum GraphStep {
     OpenSizeMap,
     /// Open on every asset under a folder (ADR-7725).
     OpenFolder(String),
+    /// Re-center on several assets together, keeping their shared references.
+    Shared(Vec<String>),
+    /// Dim filtered nodes instead of hiding them, or stop.
+    Dim(bool),
+}
+
+/// `side` when given, else `None` (both sides).
+fn opt_side_param(params: &Value) -> Result<Option<Side>, RpcError> {
+    match params.get("side") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => side_param(params).map(Some),
+    }
+}
+
+/// The panel's view-only actions (no asset set needed): `pick` and `copy`. `None` for any other
+/// action.
+fn graph_view_action(world: &mut World, action: &str, params: &Value) -> Result<Option<Value>, RpcError> {
+    match action {
+        "pick" => {
+            let asset = params
+                .get("asset")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("`asset` is required"))?
+                .to_owned();
+            let mut panels = panels_mut(world);
+            panels.graph.toggle_pick(&asset);
+            let mut answer = graph_json(&panels);
+            if let Some(object) = answer.as_object_mut() {
+                object.insert("moved".into(), json!(false));
+            }
+            Ok(Some(answer))
+        }
+        "copy" => {
+            let side = opt_side_param(params)?;
+            let panels = panels_mut(world);
+            let mut answer = graph_json(&panels);
+            if let Some(object) = answer.as_object_mut() {
+                object.insert("moved".into(), json!(false));
+                object.insert("copied".into(), json!(panels.graph.copy_text(side)));
+            }
+            Ok(Some(answer))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The `folder` param (a Content Browser folder, `assets/props`), when given (ADR-7725).
@@ -439,6 +487,9 @@ fn reference_graph_panel(world: &mut World, params: &Value) -> Result<Value, Rpc
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("`action` is required"))?;
+    if let Some(answer) = graph_view_action(world, action, params)? {
+        return Ok(answer);
+    }
     let step = match action {
         "open" if params.get("asset").is_none() && params.get("folder").is_some() => {
             GraphStep::OpenFolder(folder_param(params)?.unwrap_or_default())
@@ -471,9 +522,28 @@ fn reference_graph_panel(world: &mut World, params: &Value) -> Result<Value, Rpc
             hop: u32_param(params, "hop")?,
         },
         "open_size_map" => GraphStep::OpenSizeMap,
+        "shared" => {
+            let assets = params
+                .get("assets")
+                .ok_or_else(|| RpcError::invalid_params("`assets` (two or more asset paths) is required"))
+                .and_then(|value| str_list(value, "assets"))?;
+            if assets.len() < 2 {
+                return Err(RpcError::invalid_params(
+                    "`assets` needs two or more asset paths: shared references are what they all reach",
+                ));
+            }
+            GraphStep::Shared(assets)
+        }
+        "dim" => GraphStep::Dim(
+            params
+                .get("on")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| RpcError::invalid_params("`on` (true or false) is required"))?,
+        ),
         other => {
             return Err(RpcError::invalid_params(format!(
-                "`{other}` is not open, recenter, back, forward, depth, width, kind, more or open_size_map"
+                "`{other}` is not open, recenter, back, forward, depth, width, kind, more, open_size_map, \
+                 pick, shared, copy or dim"
             )));
         }
     };
@@ -484,6 +554,7 @@ fn reference_graph_panel(world: &mut World, params: &Value) -> Result<Value, Rpc
             let roots = folder_roots(&set, &folder)?;
             let query = GraphQuery {
                 roots,
+                combine: regia_asset_pipeline::asset_audit::Combine::Union,
                 folder_expanded: true,
                 pages: Vec::new(),
                 ..panels.graph.query.clone()
@@ -493,6 +564,8 @@ fn reference_graph_panel(world: &mut World, params: &Value) -> Result<Value, Rpc
         GraphStep::Open(asset) => {
             let query = GraphQuery {
                 roots: vec![asset],
+                combine: regia_asset_pipeline::asset_audit::Combine::Union,
+                folder_expanded: false,
                 pages: Vec::new(),
                 ..panels.graph.query.clone()
             };
@@ -517,6 +590,8 @@ fn reference_graph_panel(world: &mut World, params: &Value) -> Result<Value, Rpc
         GraphStep::Kind(kind) => panels.graph.toggle_kind(&set, kind).map(|()| true),
         GraphStep::More { side, hop } => panels.graph.more(&set, side, hop).map(|()| true),
         GraphStep::OpenSizeMap => panels.open_size_map(&set).map(|()| true),
+        GraphStep::Shared(assets) => panels.graph.shared(&set, &assets).map(|()| true),
+        GraphStep::Dim(on) => panels.graph.set_dim_filtered(&set, on).map(|()| false),
     }
     .map_err(|e| audit_error(&e))?;
     panels.source = source;
@@ -525,6 +600,50 @@ fn reference_graph_panel(world: &mut World, params: &Value) -> Result<Value, Rpc
         object.insert("moved".into(), json!(moved));
     }
     Ok(answer)
+}
+
+/// `editor.reference_graph_collection`: a static collection of the nodes the Reference graph
+/// shows on one side (the node menu's "New collection from referrers/dependencies").
+fn reference_graph_collection(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let side = side_param(params)?;
+    let name = match params.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(RpcError::invalid_params("`name` must be a string")),
+    };
+    let scope = match params.get("scope") {
+        None | Some(Value::Null) => CollectionScope::Personal,
+        Some(Value::String(text)) => CollectionScope::from_name(text).ok_or_else(|| {
+            crate::content_collections::rpc(CollectionError::new(
+                "collection_bad_params",
+                "`scope` is personal or shared",
+            ))
+        })?,
+        Some(_) => {
+            return Err(crate::content_collections::rpc(CollectionError::new(
+                "collection_bad_params",
+                "`scope` is personal or shared",
+            )));
+        }
+    };
+    let graph = panels_mut(world).graph.clone();
+    if graph.side_nodes(side).is_empty() {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            "graph_side_empty",
+            format!("the Reference graph shows no {}", side.label()),
+            "open the graph on an asset with editor.reference_graph_panel, or raise the side's depth",
+        ));
+    }
+    let (name, added) =
+        crate::asset_panels::collection_from_side(world, &graph, side, name.as_deref(), scope)
+            .map_err(crate::content_collections::rpc)?;
+    Ok(json!({
+        "name": name,
+        "scope": scope.name(),
+        "side": side.label(),
+        "added": added,
+    }))
 }
 
 /// `editor.size_map_panel`: show a closure, lay it out and read a point of it.
@@ -604,7 +723,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "Most problem rows returned (default 500); rows_total has the full count.",
                 }],
-                result: "{ source, error, problems: { ran, summary, rows, rows_total, visible, hidden_severities, validator, validators }, graph: { query, result, can_back, can_forward }, size_map: { query, result, cells } }",
+                result: "{ source, error, problems: { ran, summary, rows, rows_total, visible, hidden_severities, validator, validators }, graph: { query, result, can_back, can_forward, picked, dim_filtered, dimmed }, size_map: { query, result, cells } }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -714,20 +833,32 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.reference_graph_panel",
                 tool: "reference_graph_panel",
-                description: "One action of the Reference graph panel: open or recenter on an asset, back, forward, depth, width, toggle a kind of the type filter, page a column (more), open_size_map.",
+                description: "One action of the Reference graph panel: open or recenter on an asset, back, forward, depth, width, toggle a kind of the type filter, page a column (more), open_size_map, pick a node, show the shared references of several assets, copy the shown lists as text, or dim the nodes the filters hide.",
                 params: &[
                     P_SET,
                     ParamSchema {
                         name: "action",
                         kind: "string",
                         required: true,
-                        description: "open, recenter, back, forward, depth, width, kind, more or open_size_map.",
+                        description: "open, recenter, back, forward, depth, width, kind, more, open_size_map, pick, shared, copy or dim.",
                     },
                     ParamSchema {
                         name: "asset",
                         kind: "string",
                         required: false,
-                        description: "open, recenter: the asset path or id.",
+                        description: "open, recenter: the asset path or id. pick: the node to pick or unpick for shared references.",
+                    },
+                    ParamSchema {
+                        name: "assets",
+                        kind: "array",
+                        required: false,
+                        description: "shared: two or more asset paths; the graph keeps only what every one of them reaches on each side.",
+                    },
+                    ParamSchema {
+                        name: "on",
+                        kind: "boolean",
+                        required: false,
+                        description: "dim: true keeps the nodes the type, path and tag filters reject in the graph, listed in `dimmed`; false leaves them out.",
                     },
                     ParamSchema {
                         name: "folder",
@@ -739,7 +870,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "side",
                         kind: "string",
                         required: false,
-                        description: "depth, more: referrers or dependencies.",
+                        description: "depth, more: referrers or dependencies. copy: that side's list alone (omit for the roots and both sides under `# <list>` lines).",
                     },
                     ParamSchema {
                         name: "depth",
@@ -766,11 +897,42 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "more: the column's hop.",
                     },
                 ],
-                result: "{ query, result, can_back, can_forward, moved }",
+                result: "{ query, result, can_back, can_forward, picked, dim_filtered, dimmed, moved, copied? }",
                 mutating: false,
                 permission: Permission::Read,
             },
             reference_graph_panel as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.reference_graph_collection",
+                tool: "reference_graph_collection",
+                description: "Make a static collection of the nodes the Reference graph shows on one side (the node menu's New collection from referrers or dependencies). Collections are project files, not undoable edits.",
+                params: &[
+                    ParamSchema {
+                        name: "side",
+                        kind: "string",
+                        required: true,
+                        description: "referrers or dependencies (graph_side_empty when the graph shows none).",
+                    },
+                    ParamSchema {
+                        name: "name",
+                        kind: "string",
+                        required: false,
+                        description: "The collection's name. Default: `<first root's stem> <side>`, numbered when taken.",
+                    },
+                    ParamSchema {
+                        name: "scope",
+                        kind: "string",
+                        required: false,
+                        description: "personal (default) or shared.",
+                    },
+                ],
+                result: "{ name, scope, side, added }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            reference_graph_collection as Handler,
         ),
         (
             MethodSchema {
@@ -997,6 +1159,204 @@ mod tests {
             (recentered, sized)
         };
         assert_eq!(walk(), walk());
+    }
+
+    /// AST-12: every node-menu action has an agent call: pick, shared, copy and dim on the panel
+    /// method (view state, `moved` false except shared), and a collection from one side.
+    #[test]
+    fn graph_node_menu_actions_have_agent_calls() {
+        let mut world = World::new();
+        let graph = |world: &mut World, params: Value| {
+            let mut params = params;
+            params["set"] = json!(SET);
+            call(world, "editor.reference_graph_panel", &params)
+        };
+        graph(
+            &mut world,
+            json!({ "action": "open", "asset": "meshes/rock.mesh" }),
+        )
+        .expect("open");
+
+        let out = graph(
+            &mut world,
+            json!({ "action": "pick", "asset": "meshes/rock.mesh" }),
+        )
+        .expect("pick");
+        assert_eq!(out["picked"], json!(["meshes/rock.mesh"]));
+        assert_eq!(out["moved"], false);
+        let err = graph(&mut world, json!({ "action": "pick" })).expect_err("no asset");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS);
+
+        let out = graph(&mut world, json!({ "action": "copy", "side": "dependencies" })).expect("copy");
+        assert_eq!(out["copied"], "textures/rock.png\n");
+        let out = graph(&mut world, json!({ "action": "copy" })).expect("copy all");
+        assert_eq!(
+            out["copied"],
+            "# roots\nmeshes/rock.mesh\n# referrers\nscenes/main.scene\n# dependencies\ntextures/rock.png\n"
+        );
+
+        let out = graph(&mut world, json!({ "action": "kind", "kind": "scene" })).expect("kind");
+        assert!(out["dimmed"].as_array().expect("dimmed").is_empty());
+        let out = graph(&mut world, json!({ "action": "dim", "on": true })).expect("dim");
+        assert_eq!(out["dim_filtered"], true);
+        assert_eq!(out["dimmed"], json!(["textures/rock.png"]));
+        assert_eq!(out["moved"], false);
+        let err = graph(&mut world, json!({ "action": "dim" })).expect_err("no on");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS);
+
+        let err = graph(
+            &mut world,
+            json!({ "action": "shared", "assets": ["meshes/rock.mesh"] }),
+        )
+        .expect_err("one asset");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS);
+        let out = graph(
+            &mut world,
+            json!({ "action": "shared", "assets": ["scenes/main.scene", "meshes/rock.mesh"] }),
+        )
+        .expect("shared");
+        assert_eq!(out["moved"], true);
+        assert_eq!(
+            out["query"]["roots"],
+            json!(["scenes/main.scene", "meshes/rock.mesh"])
+        );
+        assert!(out["picked"].as_array().expect("picked").is_empty());
+    }
+
+    /// AST-12: `editor.reference_graph_collection` stores one side's nodes as a static collection
+    /// and names the errors.
+    #[test]
+    fn graph_collection_from_a_side() {
+        let root = regia_test_utils::unique_temp_dir("graph_collection_agent");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        call(
+            &mut world,
+            "editor.reference_graph_panel",
+            &json!({ "action": "open", "asset": "meshes/rock.mesh", "set": SET }),
+        )
+        .expect("open");
+        let out = call(
+            &mut world,
+            "editor.reference_graph_collection",
+            &json!({ "side": "dependencies" }),
+        )
+        .expect("collection");
+        assert_eq!(out["name"], "rock dependencies");
+        assert_eq!(out["scope"], "personal");
+        assert_eq!(out["added"], 1);
+        let out = call(
+            &mut world,
+            "editor.reference_graph_collection",
+            &json!({ "side": "referrers", "name": "Users", "scope": "shared" }),
+        )
+        .expect("named");
+        assert_eq!(
+            (out["name"].as_str(), out["scope"].as_str()),
+            (Some("Users"), Some("shared"))
+        );
+
+        let err = call(
+            &mut world,
+            "editor.reference_graph_collection",
+            &json!({ "side": "referrers", "name": "Users" }),
+        )
+        .expect_err("taken");
+        assert!(err.data.is_some(), "{err:?}");
+        let err = call(
+            &mut world,
+            "editor.reference_graph_collection",
+            &json!({ "side": "sideways" }),
+        )
+        .expect_err("bad side");
+        assert_eq!(err.code, regia_agent::protocol::INVALID_PARAMS);
+
+        call(
+            &mut world,
+            "editor.reference_graph_panel",
+            &json!({ "action": "depth", "side": "referrers", "depth": 0, "set": SET }),
+        )
+        .expect("no referrers");
+        let err = call(
+            &mut world,
+            "editor.reference_graph_collection",
+            &json!({ "side": "referrers" }),
+        )
+        .expect_err("empty");
+        assert_eq!(code(&err), "graph_side_empty");
+    }
+
+    /// Opening a folder or asset after `shared` resets `combine` back to `union`, non-string
+    /// `scope` is refused with `collection_bad_params`, and `asset_panels_state` documents the
+    /// graph view fields it returns.
+    #[test]
+    fn graph_open_resets_intersect_and_collection_rejects_non_string_scope() {
+        let two_mesh_set = r##"#![enable(implicit_some)]
+        (
+            format_version: 2,
+            assets: [
+                (path: "meshes/rock.mesh", kind: mesh, references: ["textures/shared.png", "textures/rock.png"]),
+                (path: "meshes/tree.mesh", kind: mesh, references: ["textures/shared.png", "textures/tree.png"]),
+                (path: "textures/shared.png", kind: texture),
+                (path: "textures/rock.png", kind: texture),
+                (path: "textures/tree.png", kind: texture),
+            ],
+        )"##;
+        let root = regia_test_utils::unique_temp_dir("graph_shared_reset_scope");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let shared = call(
+            &mut world,
+            "editor.reference_graph_panel",
+            &json!({
+                "action": "shared",
+                "assets": ["meshes/rock.mesh", "meshes/tree.mesh"],
+                "set": two_mesh_set,
+            }),
+        )
+        .expect("shared");
+        assert_eq!(shared["query"]["combine"], "intersect");
+
+        let opened = call(
+            &mut world,
+            "editor.reference_graph_panel",
+            &json!({ "action": "open", "folder": "meshes", "set": two_mesh_set }),
+        )
+        .expect("open folder");
+        assert_eq!(opened["query"]["combine"], "union", "{opened}");
+        let deps = &opened["result"]["columns"][0]["nodes"];
+        assert_eq!(
+            deps,
+            &json!(["textures/rock.png", "textures/shared.png", "textures/tree.png"])
+        );
+
+        let err = call(
+            &mut world,
+            "editor.reference_graph_collection",
+            &json!({ "side": "dependencies", "scope": 123 }),
+        )
+        .expect_err("non-string scope must be refused");
+        assert_eq!(
+            err.data
+                .as_ref()
+                .and_then(|d| d.get("collection_error"))
+                .and_then(Value::as_str),
+            Some("collection_bad_params"),
+            "{err:?}"
+        );
+
+        let (schema, _) = methods()
+            .into_iter()
+            .find(|(m, _)| m.name == "editor.asset_panels_state")
+            .expect("registered");
+        assert!(schema.result.contains("picked"), "{}", schema.result);
+        assert!(schema.result.contains("dim_filtered"), "{}", schema.result);
+        assert!(schema.result.contains("dimmed"), "{}", schema.result);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

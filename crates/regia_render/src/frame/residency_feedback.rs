@@ -408,13 +408,12 @@ mod gpu_tests {
             solid(device, "mid"),
             solid(device, "aux"),
         ];
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let samplers = crate::texture_table::MaterialSamplerSet::new(device, 1);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut table = TextureTable::new(
             device,
             [&reserved[0], &reserved[1], &reserved[2], &reserved[3]],
-            &sampler,
-            1,
+            &samplers,
         )
         .expect("table path");
         assert!(table.stats().partially_bound);
@@ -483,13 +482,12 @@ mod gpu_tests {
             solid(device, "mid"),
             solid(device, "aux"),
         ];
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let samplers = crate::texture_table::MaterialSamplerSet::new(device, 1);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut table = TextureTable::new(
             device,
             [&reserved[0], &reserved[1], &reserved[2], &reserved[3]],
-            &sampler,
-            1,
+            &samplers,
         )
         .expect("table path");
         let set = |albedo: &wgpu::TextureView, orm: &wgpu::TextureView| {
@@ -714,12 +712,11 @@ mod gpu_tests {
                     solid(device, "mid"),
                     solid(device, "aux"),
                 ];
-                let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+                let samplers = crate::texture_table::MaterialSamplerSet::new(device, 1);
                 let Some(mut table) = TextureTable::new(
                     device,
                     [&reserved[0], &reserved[1], &reserved[2], &reserved[3]],
-                    &sampler,
-                    1,
+                    &samplers,
                 ) else {
                     continue;
                 };

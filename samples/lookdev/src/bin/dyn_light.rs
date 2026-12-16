@@ -2,7 +2,7 @@
 //! `dyn_light`: the dynamic-light test plate (see [`lookdev::dyn_light`]).
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> dyn_light --out <dir> [--maps europa,mars]
+//! REGIA_PARTNER_CONTENT=<partner-content> dyn_light --out <dir> [--maps europa,mars]
 //!     [--objects grey,charcoal,hull] [--distances 1,3,5] [--spp 256] [--bounces 6]
 //!     [--size 960x540] [--frames 14] [--tag <label>]
 //! ```
@@ -134,7 +134,7 @@ fn bench(
         };
         let (eye, target, meshes, occluders) = {
             let terrain = planets.get(planet, options.terrain_resolution)?;
-            let (anchor, toward_sun) = match terrain.do27.as_deref() {
+            let (anchor, toward_sun) = match terrain.partner.as_deref() {
                 Some(c) => (
                     c.cameras
                         .get(shot.name())
@@ -190,7 +190,7 @@ fn bench(
             };
             println!(
                 "{} {}×{} {hulls} hulls, proxies {}:",
-                lookdev::do27::map_name(planet),
+                lookdev::partner::map_name(planet),
                 options.width,
                 options.height,
                 if on { "on" } else { "off" }
@@ -258,7 +258,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
         seed: value(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(1),
     };
     let tag = value(args, "--tag").unwrap_or("run").to_string();
-    let content = lookdev::do27::content_dir().is_some();
+    let content = lookdev::partner::content_dir().is_some();
     let device = if content {
         regia_terrain::gpu::headless_bcn_device()?
     } else {
@@ -266,7 +266,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     };
     let info = device.adapter.get_info();
     println!(
-        "dyn_light [{tag}]: device {} ({:?}), DO27 content: {content}, {}×{}, {} spp",
+        "dyn_light [{tag}]: device {} ({:?}), partner content: {content}, {}×{}, {} spp",
         info.name, info.backend, options.width, options.height, trace.spp
     );
     let tracer = regia_pt::PathTracer::new(&device).map_err(|e| LookdevError::Config(e.to_string()))?;
@@ -281,10 +281,10 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
             Planet::Mars => R2Shot::SwitchbacksMid,
             Planet::Europa => R2Shot::BoreTwelveMid,
         };
-        let map_name = lookdev::do27::map_name(planet);
+        let map_name = lookdev::partner::map_name(planet);
         let (spot, toward_sun) = {
             let terrain = planets.get(planet, options.terrain_resolution)?;
-            let (anchor, toward_sun) = match terrain.do27.as_deref() {
+            let (anchor, toward_sun) = match terrain.partner.as_deref() {
                 Some(c) => (
                     c.cameras
                         .get(shot.name())
@@ -304,7 +304,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
         {
             // The sky irradiance map's integral per face direction (what meshes get as IBL).
             let terrain = planets.get(planet, options.terrain_resolution)?;
-            let level = terrain.do27.as_deref().map(|c| c.map.level.atmosphere.clone());
+            let level = terrain.partner.as_deref().map(|c| c.map.level.atmosphere.clone());
             let mut params = regia_render::AtmosphereParameters::from_preset(
                 level
                     .as_ref()
@@ -410,9 +410,9 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
                 }
                 let window = object.depth_window(d);
                 let stats = dyn_light::measure(&input, object.albedo(), window, toward_sun);
-                // DO27 content's final frame is mirrored (handedness): measure it unmirrored.
+                // partner content's final frame is mirrored (handedness): measure it unmirrored.
                 if content {
-                    lookdev::do27::mirror_columns(&mut ldr, w);
+                    lookdev::partner::mirror_columns(&mut ldr, w);
                 }
                 let mut obj_luma = (0.0f64, 0usize);
                 let mut ground_luma = (0.0f64, 0usize);
@@ -451,9 +451,9 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
                 let mut rt_prev = regia_pt::output::preview_rgba8(&rt_full, ev);
                 let mut pt_prev = regia_pt::output::preview_rgba8(&img.beauty, ev);
                 if content {
-                    lookdev::do27::mirror_columns(&mut ldr, w);
-                    lookdev::do27::mirror_columns(&mut rt_prev, w);
-                    lookdev::do27::mirror_columns(&mut pt_prev, w);
+                    lookdev::partner::mirror_columns(&mut ldr, w);
+                    lookdev::partner::mirror_columns(&mut rt_prev, w);
+                    lookdev::partner::mirror_columns(&mut pt_prev, w);
                 }
                 for (suffix, px) in [("ldr", &ldr), ("rt", &rt_prev), ("pt", &pt_prev)] {
                     let path = out.join(format!("{label}_{suffix}.png"));

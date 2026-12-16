@@ -96,12 +96,13 @@ use crate::world::{BodyId, PairKey, World, WorldDef, pair_key};
 /// Version word written at the start of every [`World`] snapshot body (ADR-14304). Version 3 adds
 /// compound child indices to contacts and pair keys, multi-manifold contacts and mesh contact
 /// caches (ADR-14549). Version 4 adds the source pose to mesh contact caches and the height-grid
-/// collision layout of version-2 height grids (ADR-14729); older snapshots are rejected.
-pub const WORLD_SNAPSHOT_VERSION: u32 = 4;
+/// collision layout of version-2 height grids (ADR-14729). Version 5 adds the per-feature
+/// support impulse used by the resting contact row (ADR-15554).
+pub const WORLD_SNAPSHOT_VERSION: u32 = 5;
 
-/// The oldest [`World`] snapshot body version the loader accepts. Version 4 changed the mesh contact
-/// cache and height-grid layouts (ADR-14729), so a version-3 body cannot be read as a version-4 one.
-pub const MIN_WORLD_SNAPSHOT_VERSION: u32 = 4;
+/// The oldest [`World`] snapshot body version the loader accepts. Earlier frames omit the
+/// contact load reference needed for exact continuation.
+pub const MIN_WORLD_SNAPSHOT_VERSION: u32 = 5;
 
 /// Section tag for world physics settings.
 pub const TAG_WORLD_DEF: [u8; 4] = *b"WDEF";
@@ -756,7 +757,7 @@ fn shape_vertex_count(shape: &Shape) -> usize {
 /// The shape a contact side runs on: the compound child named by `child`, or the body's shape.
 /// `None` when `child` does not name a child of a compound body, or names one on a non-compound.
 fn contact_side_shape(body: &Body, child: i32) -> Option<&Shape> {
-    match (&body.shape.geometry, child) {
+    match (body.shape.geometry.as_ref(), child) {
         (Shape::Compound(_), NULL) => None,
         (Shape::Compound(c), i) if i >= 0 => c.child(i as usize).map(|ch| &ch.shape),
         (Shape::Compound(_), _) => None,
@@ -859,7 +860,7 @@ fn validate_body(
         delta_position,
         delta_rotation,
         // Checked when the optional SLMS section loads (`load_sleep_mass`).
-        mass_source: _,
+        mass_override: _,
         scale: _,
         base_geometry: _,
         // Event metadata is checked when the optional EVTS section loads (`Body::load_event_state`);
@@ -873,6 +874,9 @@ fn validate_body(
         shape:
             BodyShape {
                 geometry,
+                local_bounds: _,
+                shape_kind: _,
+                is_finite_convex: _,
                 density,
                 material:
                     Material {
@@ -905,7 +909,7 @@ fn validate_body(
             "body {idx} is both a sensor and query-only"
         )));
     }
-    if let Some(complex) = query_geometry
+    if let Some(complex) = query_geometry.as_deref()
         && (matches!(complex, Shape::HalfSpace(_)) || !shape_is_safe(complex))
     {
         return Err(DetStateError::bad_value(format_args!(
@@ -930,9 +934,9 @@ fn validate_body(
     }
     if *body_type == BodyType::Dynamic
         && (matches!(
-            geometry,
+            geometry.as_ref(),
             Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_)
-        ) || matches!(geometry, Shape::Compound(c) if c.has_static_only_child()))
+        ) || matches!(geometry.as_ref(), Shape::Compound(c) if c.has_static_only_child()))
     {
         return Err(DetStateError::bad_value(format_args!(
             "dynamic body {idx} carries a static-only shape"
@@ -1167,6 +1171,7 @@ fn validate_manifold(m: &Manifold, cid: usize) -> Result<(), DetStateError> {
             anchor_b,
             separation: pt_sep,
             normal_impulse,
+            support_impulse,
             total_normal_impulse,
             normal_velocity,
             base_separation,
@@ -1180,6 +1185,8 @@ fn validate_manifold(m: &Manifold, cid: usize) -> Result<(), DetStateError> {
             || !vec3_ok(anchor_b)
             || !scalar_ok(pt_sep)
             || !scalar_ok(normal_impulse)
+            || !scalar_ok(support_impulse)
+            || support_impulse < 0.0
             || !scalar_ok(total_normal_impulse)
             || !scalar_ok(normal_velocity)
             || !scalar_ok(base_separation)
@@ -1740,7 +1747,7 @@ fn validate_displacement(world: &World) -> Result<(), DetStateError> {
         usize::try_from(index)
             .ok()
             .and_then(|i| world.bodies.get(i))
-            .is_some_and(|b| matches!(b.shape.geometry, Shape::HeightField(_)))
+            .is_some_and(|b| matches!(b.shape.geometry.as_ref(), Shape::HeightField(_)))
     };
     if world
         .pending_displacement_edits
@@ -1846,6 +1853,7 @@ impl StateHash for World {
             // Local execution settings and solver scratch: never state (ADR-14730).
             exec: _,
             solver_scratch: _,
+            step_scratch: _,
             // Local output across a host frame's steps.
             frame: _,
             // The capture observer is a local tap, not simulation state.
@@ -2287,6 +2295,7 @@ impl DetState for World {
             // Local execution settings and solver scratch: never state (ADR-14730).
             exec: _,
             solver_scratch: _,
+            step_scratch: _,
             // Local output across a host frame's steps.
             frame: _,
             // The capture observer is a local tap, not simulation state.
@@ -2626,7 +2635,8 @@ impl DetState for World {
         }
         // Bodies without a sleep-and-mass entry take the mass source their live mass implies.
         for b in &mut bodies {
-            b.mass_source = b.implied_mass_source();
+            let implied = b.implied_mass_source();
+            b.set_mass_source(implied);
         }
         let pending_asleep = if optional.contains(&TAG_SLEEP_MASS) {
             let pending_asleep = read_section(r, TAG_SLEEP_MASS, |r| {
@@ -2650,6 +2660,7 @@ impl DetState for World {
 
         // Recompute derived fast-body count in index order; broadphase and solve stats start fresh.
         let fast_bodies = bodies.iter().filter(|b| b.alive && b.is_fast).count();
+        let step_scratch = crate::world::StepScratch::from_bodies(&bodies);
         let world = Self {
             def,
             bodies,
@@ -2681,6 +2692,7 @@ impl DetState for World {
             broad: crate::pairs::TreeBroadPhase::new(),
             exec: crate::world::ExecConfig::default(),
             solver_scratch: crate::solver::wide::dispatch::SolverScratch::default(),
+            step_scratch,
             body_ids,
             sensors,
             events,
@@ -2766,11 +2778,10 @@ impl World {
     }
 }
 
-/// Rewrite a framed [`World`] snapshot of any accepted version as a [`WORLD_SNAPSHOT_VERSION`]
-/// frame at the same tick (ADR-14728). A current frame is returned unchanged; a frame between
-/// [`MIN_WORLD_SNAPSHOT_VERSION`] and the current version is loaded and saved again. Versions below
-/// [`MIN_WORLD_SNAPSHOT_VERSION`] (version 3 changed layout in ADR-14729), a damaged frame and a
-/// frame of another state type are refused with the same errors [`state::restore`] gives.
+/// Rewrite a framed [`World`] snapshot at the same tick (ADR-14728). A current-version
+/// envelope passes through after its length, tag and checksum are verified. A frame below
+/// [`MIN_WORLD_SNAPSHOT_VERSION`] returns [`DetStateError::BadVersion`]. In particular, version 4
+/// lacks the per-feature support impulses required to continue the recorded trajectory.
 pub fn upgrade_world_snapshot(bytes: &[u8]) -> Result<Vec<u8>, DetStateError> {
     let _span = tracing::trace_span!("world_snapshot.upgrade", len = bytes.len()).entered();
     let (tick, version, mut body) = state::open_frame_upto(
@@ -4109,7 +4120,7 @@ mod mesh_cache_tests {
         fresh
             .restore_snapshot(&bytes)
             .expect("box-on-mesh snapshot restores");
-        let edges = match &world.bodies[1].shape.geometry {
+        let edges = match world.bodies[1].shape.geometry.as_ref() {
             Shape::Hull(h) => h.edges.len(),
             _ => unreachable!("the dynamic body is a cuboid hull"),
         };

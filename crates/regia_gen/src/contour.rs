@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/holo.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (D-02 class P3). Regia reimplemented the behavior; see the docs/provenance.md row (ADR-8044).
 //! Marching-squares contours of a scalar grid on the XZ plane (ADR-8044).
 //!
 //! Each cell is the bilinear patch of its four corners. An edge contributes a point when the

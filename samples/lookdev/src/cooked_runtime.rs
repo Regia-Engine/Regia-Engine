@@ -5,8 +5,8 @@
 //! ([`crate::hero::load`]) renders.
 //!
 //! The pieces are shared by the test (`tests/cooked_runtime.rs`, an own fixture project written by
-//! [`fixture::write_project`]) and the `cooked_runtime` bin (DO27's hero buildings through
-//! `REGIA_DO27_CONTENT`):
+//! [`fixture::write_project`]) and the `cooked_runtime` bin (a partner game's hero buildings through
+//! `REGIA_PARTNER_CONTENT`):
 //!
 //! - [`regia_cli`] finds the `regia` binary for this target dir and profile, building it once
 //!   when it is not already beside the executable;
@@ -14,7 +14,7 @@
 //! - [`mount_paks`] opens an [`AssetServer`] on the paks alone (an empty project root, so there is
 //!   neither source nor cooked cache to fall back to);
 //! - [`to_harness_frame`] puts the cooked model in the harness's frame (the cook turns glTF +Z to
-//!   −Z with a 180° yaw; the harness mirrors X into DO27's left-handed content frame; the two differ
+//!   −Z with a 180° yaw; the harness mirrors X into a partner game's left-handed content frame; the two differ
 //!   by a Z mirror);
 //! - [`render_model`] draws one three-quarter frame, [`diff`] compares frames, [`texture_vram`]
 //!   counts the material-texture bytes the device holds.
@@ -473,7 +473,7 @@ pub fn diff_image(a: &Frame, b: &Frame, gain: u8) -> Frame {
 }
 
 pub mod fixture {
-    //! An own DO27-like project (no third-party content): a small outpost building glTF with
+    //! An own partner-like project (no third-party content): a small outpost building glTF with
     //! textured walls (albedo, normal, packed ORM), a tinted double-sided glass pane
     //! (`KHR_materials_transmission` / `_volume` / `_ior`), an emissive lamp
     //! (`KHR_materials_emissive_strength`) and a double-sided fin; a terrain (tiled heightfield +

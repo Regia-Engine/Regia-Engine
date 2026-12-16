@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! ADR-7585 (DO27 contract § 7.4 stage 2): a runtime height patch redraws only the terrain sun
+//! ADR-7585 (partner contract § 7.4 stage 2): a runtime height patch redraws only the terrain sun
 //! cascades it can reach. Uses only the stage-1 API (`height_patches_handle`, `HeightPatch`) and
 //! the renderer's own counter, so it runs unchanged against the code before the narrowing,
 //! where every applied band re-keyed all four cascades.

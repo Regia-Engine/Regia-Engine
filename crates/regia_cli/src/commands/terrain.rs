@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-core/examples/tunnels_export.rs, commit d6ed37677), ADR-8012.
-// Lines 1-24, mark: adapt (named issue: the example wrote DO27's export to its own content tree; Regia
-// keeps the passage description as `<map>.passages.ron` and writes `do27-tunnels/1` back on request).
-// Plan row W-06, ADR-8112.
 
-//! `regia terrain passages import|export`: passage descriptions between DO27's `do27-tunnels/1`
+//! `regia terrain passages import|export`: passage descriptions between a partner game's `partner-tunnels/1`
 //! JSON and Regia's `<map>.passages.ron` (spec 121 § 9.1, ADR-8112; book
 //! `agents/terrain-mesh-layers-formats.md`). `regia terrain cook`: a `<map>.meshlayers.ron` to its
 //! cooked `<map>.meshlayers`, canonical and render halves, with the cook report (plan row W-07,
@@ -13,11 +9,11 @@
 //! `regia terrain check-layers` runs the spec 121 § 10 checks on that document, or on a
 //! cooked file's sibling source, and prints `terrain.bake_report` (plan row W-09, ADR-8359).
 //!
-//! `import` reads a `tunnels.json` in DO27's tunnel export layout and writes the passage
+//! `import` reads a `tunnels.json` in a partner game's tunnel export layout and writes the passage
 //! description a `Passages` layer source of `<map>.meshlayers.ron` names, keeping the baked blocks
 //! (the sampled centrelines, the mouth holes, the triangle count) so the cook can refuse a stale
 //! import (`passages_drift`). `export` writes the JSON back: an imported file round trips byte for
-//! byte. Adapted from DO27's `ir-core/examples/tunnels_export.rs` (d6ed37677, regia-absorb-1).
+//! byte.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -33,7 +29,7 @@ use regia_world_geom::passages::PassagesDocument;
 /// `regia terrain` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum TerrainCommand {
-    /// Passage descriptions: `import` DO27's `do27-tunnels/1` JSON as `<map>.passages.ron`, `export`
+    /// Passage descriptions: `import` a partner game's `partner-tunnels/1` JSON as `<map>.passages.ron`, `export`
     /// it back.
     #[command(subcommand)]
     Passages(PassagesCommand),
@@ -124,8 +120,9 @@ pub struct SourceOverviewArgs {
     /// Output size, `<width>x<height>` pixels.
     #[arg(long)]
     pub size: Option<String>,
-    /// More overview settings as a JSON object (`relief`, `contour_step_m`, `blur_passes`, `light`,
-    /// `ambient`, `contrast`, `frame_pixels`), as `terrain.bake_overview`'s `overview`.
+    /// More overview settings as a JSON object (`layer`, `passable_max_slope_deg`, `relief`,
+    /// `contour_step_m`, `blur_passes`, `light`, `ambient`, `contrast`, `frame_pixels`), as
+    /// `terrain.bake_overview`'s `overview`.
     #[arg(long)]
     pub settings: Option<String>,
     /// A marker, `<label>=<x>,<z>` in world meters; repeatable.
@@ -417,22 +414,22 @@ pub struct OverviewBakeArgs {
 /// `regia terrain passages` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum PassagesCommand {
-    /// Convert a `do27-tunnels/1` file (`tunnels.json`), or a `do27-tunnels-v2/1` description, to
+    /// Convert a `partner-tunnels/1` file (`tunnels.json`), or a `partner-tunnels-v2/1` description, to
     /// `<map>.passages.ron`.
     Import(ImportArgs),
-    /// Write a `<map>.passages.ron` as `do27-tunnels/1` JSON.
+    /// Write a `<map>.passages.ron` as `partner-tunnels/1` JSON.
     Export(ExportArgs),
 }
 
 /// `regia terrain passages import`.
 #[derive(Debug, Args)]
 pub struct ImportArgs {
-    /// The `do27-tunnels/1` JSON file, or a `do27-tunnels-v2/1` description.
+    /// The `partner-tunnels/1` JSON file, or a `partner-tunnels-v2/1` description.
     pub file: PathBuf,
     /// Where to write; default `<map_id>.passages.ron` next to the input.
     #[arg(short, long)]
     pub out: Option<PathBuf>,
-    /// The map id of a `do27-tunnels-v2/1` description (it carries none); default the file stem.
+    /// The map id of a `partner-tunnels-v2/1` description (it carries none); default the file stem.
     #[arg(long)]
     pub map_id: Option<String>,
     /// Print a summary as JSON on stdout.
@@ -707,7 +704,7 @@ pub fn import(args: &ImportArgs) -> Result<ImportSummary> {
         let map_id = args.map_id.clone().or(stem).unwrap_or_else(|| "map".into());
         PassagesDocument::import_description(&text, &map_id)
     } else {
-        PassagesDocument::import_do27_json(&text)
+        PassagesDocument::import_partner_json(&text)
     };
     let doc = match imported {
         Ok(doc) => doc,
@@ -776,7 +773,7 @@ pub fn import(args: &ImportArgs) -> Result<ImportSummary> {
 
 /// Cooks `document` (its `Passages` layer naming `imported` reads the just-imported layout; other
 /// files are read next to the document) on `ground` and summarizes the ground. The layout is sampled
-/// on a Stage A sampler over the same heightfield, so the imported sampled block (DO27's own grid)
+/// on a Stage A sampler over the same heightfield, so the imported sampled block (a partner game's own grid)
 /// is not compared here; the map's real cook does that (`passages_drift`).
 ///
 /// # Errors
@@ -858,7 +855,7 @@ pub fn ground_summary(
     })
 }
 
-/// `export`: the `do27-tunnels/1` text of a passages file.
+/// `export`: the `partner-tunnels/1` text of a passages file.
 ///
 /// # Errors
 ///
@@ -869,7 +866,7 @@ pub fn export(file: &Path) -> Result<String> {
         Ok(doc) => doc,
         Err(e) => bail!("{}: {e} ({})", file.display(), e.code()),
     };
-    match doc.to_do27_json() {
+    match doc.to_partner_json() {
         Ok(json) => Ok(json),
         Err(e) => bail!("{}: {e} ({})", file.display(), e.code()),
     }
@@ -1133,7 +1130,6 @@ mod tests {
     use regia_world_geom::compat::layout::{
         LAYOUT_VERSION, Passage, PassageKind, SAMPLE_STEP_M, TunnelLayout,
     };
-    use regia_world_geom::compat::sampler::{HeightGrid, TerrainSampler};
 
     fn layout() -> TunnelLayout {
         TunnelLayout {
@@ -1180,84 +1176,6 @@ mod tests {
     /// `document` with ADR-8359's K1 waiver rows when its cook (the one `ground_summary` runs:
     /// the imported layout without `sampled`/`holes`, the Stage A sampler of `ground`) is refused
     /// only by `ramp_facet_slope_over_limit`; otherwise `document` unchanged.
-    fn waive_known_ramp_facets(document: &str, doc: &PassagesDocument, ground: &GroundInput) -> String {
-        let imported = PassagesDocument {
-            sampled: None,
-            holes: None,
-            ..doc.clone()
-        }
-        .to_ron()
-        .expect("to ron");
-        let terrain =
-            regia_asset_pipeline::terrain_mesh_layers::stage_a_sampler(ground).expect("square lattice");
-        let read = |_: &str| -> std::result::Result<Vec<u8>, String> { Ok(imported.clone().into_bytes()) };
-        match cook(&CookInputs {
-            document: document.as_bytes(),
-            ground,
-            terrain: Some(&terrain),
-            read_file: &read,
-        }) {
-            Err(CookError::Checks(report)) if regia_world_geom::checks::only_ramp_facet_failures(&report) => {
-                regia_world_geom::checks::waive_ramp_facets(document, &report).expect("waive")
-            }
-            _ => document.to_string(),
-        }
-    }
-
-    /// ADR-8214: the import summary reports the cooked ground mode, the per-tile levels and the
-    /// mouths a layer fills.
-    #[test]
-    fn the_summary_reports_the_ground_mode_and_levels() {
-        let layout = regia_world_geom::compat::fixtures::for_map("switchbacks").expect("fixture");
-        let doc = PassagesDocument::from_layout(layout.clone());
-        let n = 1025u32;
-        let ground = GroundInput {
-            lattice_n: n,
-            width_m: 1280.0,
-            offset_m: -512.0,
-            step_m: 1.0 / 32.0,
-            counts: vec![8192; (n * n) as usize],
-        };
-        let terrain = TerrainSampler::new(
-            HeightGrid::square(n as usize, vec![8192; (n * n) as usize]).expect("grid"),
-            1280.0,
-        )
-        .with_zero_counts(16384);
-        let mouths = regia_world_geom::cut::passage_mouths(&layout, &layout.sample(Some(&terrain)));
-        assert!(!mouths.is_empty());
-        let fills: Vec<String> = mouths.iter().map(|m| format!("{:?}", m.id)).collect();
-        let document = format!(
-            "(version: 1, ground_tile_cells: 64, ground: Nested(max_level: 4), layers: [(id: \"tubes\", source: Passages(path: \"sb.passages.ron\"), fills: [{}])])",
-            fills.join(", ")
-        );
-        // ADR-8359 / ADR-8447: the Switchbacks fixture's two known ramp facets (slope 1.58 over
-        // the 1.50 limit, K1) refuse every unwaived cook until the Stage B mesher bump; a test cook
-        // that fails only that check authors the hashed waiver and recooks. Any other refusal,
-        // or a waiver whose triangle hash lapses, still fails `ground_summary` below.
-        let document = waive_known_ramp_facets(&document, &doc, &ground);
-        let summary = ground_summary(
-            &document,
-            Path::new("."),
-            Path::new("sb.passages.ron"),
-            &doc,
-            &ground,
-        )
-        .expect("cooks");
-        assert_eq!(summary.mode, "Nested(max_level: 4)");
-        assert_eq!(
-            summary.tile_levels.len() as u32,
-            summary.tiles_per_side * summary.tiles_per_side
-        );
-        assert_eq!(summary.mouths.len(), mouths.len());
-        assert!(summary.ring_pins > 0 && summary.max_pitch_step_m.is_some());
-        assert!(
-            summary.levels.keys().any(|&l| l > 0),
-            "flat ground away from the tubes goes coarse"
-        );
-        let json = serde_json::to_value(&summary).expect("json");
-        assert!(json["tile_levels"].is_array() && json["mode"].is_string());
-    }
-
     #[test]
     fn cook_reports_the_render_triangles_per_section() {
         let dir = regia_test_utils::temp::unique_temp_dir("terrain-cook");

@@ -49,11 +49,11 @@ impl ClipLoop {
 
     /// The panel label.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            ClipLoop::Once => "Once",
-            ClipLoop::Loop => "Loop",
-            ClipLoop::PingPong => "Ping-pong",
+            ClipLoop::Once => tr!("ed-anim-clip-loop-once", "Once"),
+            ClipLoop::Loop => tr!("ed-anim-clip-loop-loop", "Loop"),
+            ClipLoop::PingPong => tr!("ed-anim-clip-loop-ping-pong", "Ping-pong"),
         }
     }
 

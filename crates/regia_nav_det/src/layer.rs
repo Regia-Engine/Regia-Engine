@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/layer.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-379, mark: as-is (Stage A: unchanged).
-// Edits: module paths (the tunnel description is `regia_world_geom::compat::state::MapTunnels`, the passage
-// kind `compat::layout::PassageKind`, sqrt `regia_detsim::math::sqrt`), std float min/max/clamp through
-// `regia_detsim::float::det_*` (the lockstep float policy, ADR-8085), the ramp-funnel mask read from S-01's
-// renamed `NavStatic::lowered`, doc comments (game, unit and map names dropped, missing docs added), and
-// `layer_for` (the source's `NavGrid::tunnel_for`, which read a size class the grid no longer names).
 
 //! The tunnel nav layer: a graph on the sampled tunnel centerlines, joined to the surface grid at
 //! the openings (portals).

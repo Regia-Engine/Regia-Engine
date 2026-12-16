@@ -92,6 +92,30 @@ pub struct RenderArgs {
     /// With `--job`: cancel the job after this many seconds (0, the default: wait until it ends).
     #[arg(long, default_value_t = 0)]
     pub job_timeout_s: u64,
+    /// Run a saved `.render_queue.ron` batch headless (no editor, no window) in job order.
+    #[arg(long)]
+    pub queue: Option<PathBuf>,
+    /// Render a single project-relative `.seq.ron` headless (no editor, no window).
+    #[arg(long)]
+    pub sequence: Option<String>,
+    /// Optional project-relative `.level.ron` or `.level.d` loaded by headless `--sequence`/`--queue` runs.
+    #[arg(long)]
+    pub level: Option<String>,
+    /// Output format for headless `--sequence` (`png`, `exr`, `raw`, `webm`, `ffv1`, `prores`, `dnxhr`).
+    #[arg(long, default_value = "png")]
+    pub format: String,
+    /// First timeline frame for headless `--sequence` (default 0).
+    #[arg(long, default_value_t = 0)]
+    pub start: u64,
+    /// Exclusive end timeline frame for headless `--sequence` (default: whole sequence).
+    #[arg(long)]
+    pub end: Option<u64>,
+    /// Frame rate in frames per second for headless `--sequence` (default 30).
+    #[arg(long, default_value_t = 30)]
+    pub fps: u32,
+    /// Output file path pattern for headless `--sequence` (default `{take}/{take}`).
+    #[arg(long)]
+    pub pattern: Option<String>,
 }
 
 /// `regia render --job` exit status: the job is done.
@@ -154,6 +178,12 @@ pub fn run_job(args: &RenderArgs) -> ExitCode {
             ExitCode::from(EXIT_ERROR)
         }
     }
+}
+
+/// Runs `regia render --queue` or `regia render --sequence` headless (no editor, no window).
+#[must_use]
+pub fn run_headless_batch(args: &RenderArgs) -> ExitCode {
+    crate::commands::render_queue::run_headless_batch(args)
 }
 
 fn job(args: &RenderArgs) -> Result<u8> {
@@ -474,6 +504,14 @@ mod tests {
             date: None,
             dry_run: false,
             job_timeout_s: 0,
+            queue: None,
+            sequence: None,
+            level: None,
+            format: "png".into(),
+            start: 0,
+            end: None,
+            fps: 30,
+            pattern: None,
         };
         let p = reference_params(&args, std::path::Path::new("/tmp/pt"));
         assert_eq!(p["scene"], "cornell");
@@ -537,6 +575,14 @@ mod tests {
             date: None,
             dry_run: false,
             job_timeout_s: 0,
+            queue: None,
+            sequence: None,
+            level: None,
+            format: "png".into(),
+            start: 0,
+            end: None,
+            fps: 30,
+            pattern: None,
         };
         let plain = reference_params(&base, std::path::Path::new("/tmp/pt"));
         assert_eq!(
@@ -593,6 +639,14 @@ mod tests {
             date: None,
             dry_run: false,
             job_timeout_s: 0,
+            queue: None,
+            sequence: None,
+            level: None,
+            format: "png".into(),
+            start: 0,
+            end: None,
+            fps: 30,
+            pattern: None,
         };
         assert_eq!(
             job(&args).expect("no error path"),

@@ -421,9 +421,195 @@ impl Verdict {
 
 const PASSING: [&str; 2] = ["ok", "unrecorded_target"];
 
+/// Committed reference hashes for single-target verification: scenario name to 16-hex hash.
+pub type ReferenceHashes = BTreeMap<String, String>;
+
+/// Seed of the `det_math_golden` run-hash mix (`RGDMGOLD` little-endian).
+const DET_MATH_GOLDEN_TAG: u64 = u64::from_le_bytes(*b"RGDMGOLD");
+
+fn parse_hex_u64_array(source: &str, decl: &str, expected_len: usize) -> Result<Vec<u64>> {
+    let (_, tail) = source
+        .split_once(decl)
+        .with_context(|| format!("missing `{decl}`"))?;
+    let (body, _) = tail
+        .split_once("];")
+        .with_context(|| format!("unterminated `{decl}`"))?;
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for token in line.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let hex = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))
+                .with_context(|| format!("expected 0x hex literal in `{decl}`, got `{token}`"))?;
+            let clean = hex.replace('_', "");
+            let word = u64::from_str_radix(&clean, 16)
+                .with_context(|| format!("invalid hex word `{token}` in `{decl}`"))?;
+            out.push(word);
+        }
+    }
+    if out.len() != expected_len {
+        bail!("`{decl}` has {} word(s), expected {expected_len}", out.len());
+    }
+    Ok(out)
+}
+
+fn parse_str_array(source: &str, decl: &str, expected_len: usize) -> Result<Vec<String>> {
+    let (_, tail) = source
+        .split_once(decl)
+        .with_context(|| format!("missing `{decl}`"))?;
+    let (body, _) = tail
+        .split_once("];")
+        .with_context(|| format!("unterminated `{decl}`"))?;
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for token in line.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let inner = token
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .with_context(|| format!("expected string literal in `{decl}`, got `{token}`"))?;
+            out.push(inner.to_string());
+        }
+    }
+    if out.len() != expected_len {
+        bail!(
+            "`{decl}` has {} entry/entries, expected {expected_len}",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+fn det_math_run_hash(words: &[u64]) -> String {
+    let mut mix = regia_phys_core::hash::Mix::new_raw(DET_MATH_GOLDEN_TAG);
+    for &word in words {
+        mix.u64(word);
+    }
+    format!("{:016x}", mix.finish())
+}
+
+/// Load the repository's committed reference hash for every registered scenario:
+///
+/// - `crates/regia_detsim/goldens/*.detgold` (`hash.<trace_target>`, defaulting to `x86_64-linux`)
+///   for [`CLEAN_SCENARIOS`] and [`PLANTED_SCENARIO`];
+/// - `crates/regia_phys_core/tests/det_math_golden.rs` locked provider sweeps for
+///   [`PHYS_CORE_SCENARIOS`];
+/// - `crates/regia_phys_core/tests/phys_geom_golden.rs` locked geometry words for
+///   [`PHYS_GEOM_SCENARIOS`].
+///
+/// Fails closed if any required scenario is missing its committed reference hash.
+pub fn load_committed_references(root: &Path) -> Result<ReferenceHashes> {
+    let mut refs = ReferenceHashes::new();
+    let goldens_dir = root.join("crates").join(PACKAGE).join("goldens");
+    let entries = fs::read_dir(&goldens_dir).with_context(|| format!("read {}", goldens_dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("detgold"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let mut scenario: Option<String> = None;
+        let mut trace_target = "x86_64-linux".to_string();
+        let mut target_hashes: BTreeMap<String, String> = BTreeMap::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix("scenario=") {
+                scenario = Some(name.trim().to_string());
+            } else if let Some(target) = line.strip_prefix("trace_target=") {
+                trace_target = target.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("hash.")
+                && let Some((target, hash)) = rest.split_once('=')
+            {
+                let parsed = u64::from_str_radix(hash.trim(), 16)
+                    .with_context(|| format!("invalid hash `{hash}` for `{target}` in {}", path.display()))?;
+                target_hashes.insert(target.trim().to_string(), format!("{parsed:016x}"));
+            }
+        }
+        let scenario = scenario.with_context(|| format!("no `scenario=` line in {}", path.display()))?;
+        let hash = target_hashes
+            .get(&trace_target)
+            .cloned()
+            .with_context(|| format!("no `hash.{trace_target}=` line in {}", path.display()))?;
+        if refs.insert(scenario.clone(), hash).is_some() {
+            bail!("duplicate committed golden for `{scenario}`");
+        }
+    }
+
+    let phys_tests = root.join("crates").join(PHYS_CORE_PACKAGE).join("tests");
+    let det_math_path = phys_tests.join(format!("{}.rs", PHYS_CORE_TESTS[0]));
+    let det_math_src =
+        fs::read_to_string(&det_math_path).with_context(|| format!("read {}", det_math_path.display()))?;
+    let pinned_libm = parse_hex_u64_array(&det_math_src, "const PINNED_LIBM: [u64; 7] = [", 7)
+        .with_context(|| format!("parse {}", det_math_path.display()))?;
+    let portable_trig = parse_hex_u64_array(&det_math_src, "const PORTABLE_TRIG: [u64; 7] = [", 7)
+        .with_context(|| format!("parse {}", det_math_path.display()))?;
+    refs.insert(
+        PHYS_CORE_SCENARIOS[0].to_string(),
+        det_math_run_hash(&pinned_libm),
+    );
+    refs.insert(
+        PHYS_CORE_SCENARIOS[1].to_string(),
+        det_math_run_hash(&portable_trig),
+    );
+
+    let phys_geom_path = phys_tests.join(format!("{}.rs", PHYS_CORE_TESTS[1]));
+    let phys_geom_src =
+        fs::read_to_string(&phys_geom_path).with_context(|| format!("read {}", phys_geom_path.display()))?;
+    let names = parse_str_array(
+        &phys_geom_src,
+        "const NAMES: [&str; 12] = [",
+        PHYS_GEOM_SCENARIOS.len(),
+    )
+    .with_context(|| format!("parse {}", phys_geom_path.display()))?;
+    let locked = parse_hex_u64_array(
+        &phys_geom_src,
+        "const LOCKED: [u64; 12] = [",
+        PHYS_GEOM_SCENARIOS.len(),
+    )
+    .with_context(|| format!("parse {}", phys_geom_path.display()))?;
+    for (name, word) in names.into_iter().zip(locked) {
+        refs.insert(format!("phys_geom_{name}"), format!("{word:016x}"));
+    }
+
+    for scenario in CLEAN_SCENARIOS
+        .iter()
+        .copied()
+        .chain(phys_core_scenarios())
+        .chain([PLANTED_SCENARIO])
+    {
+        if !refs.contains_key(scenario) {
+            bail!("missing committed reference hash for `{scenario}`");
+        }
+    }
+    Ok(refs)
+}
+
 /// Compare the legs' logs (see the module docs for the rules). `require` lists legs that must have
-/// reported.
+/// reported. Requires at least one x86-64 leg and one aarch64 leg (unless owed).
 pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
+    verify_inner(logs, require, None)
+}
+
+/// Verify a single-target run (such as the Mac gate's aarch64 leg alone) against the repository's
+/// committed reference hashes instead of demanding both architectures. Every registered scenario is
+/// still required on every reporting leg, and cross-leg comparison still runs whenever multiple legs
+/// report (ADR-15920).
+pub fn verify_single_target(logs: &[LegLog], require: &[Leg], references: &ReferenceHashes) -> Verdict {
+    verify_inner(logs, require, Some(references))
+}
+
+fn verify_inner(logs: &[LegLog], require: &[Leg], references: Option<&ReferenceHashes>) -> Verdict {
     let mut problems = Vec::new();
     let mut owed = Vec::new();
     // A log with an owed line and nothing else is an owed leg, not an empty one.
@@ -454,25 +640,33 @@ pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
         }
     }
     let reporting: Vec<&LegLog> = logs.iter().filter(|l| !l.reports.is_empty()).collect();
-    if !reporting.iter().any(|l| l.leg.arch() == "aarch64") && owed_arch("aarch64") {
-        owed.push(Problem {
-            code: "leg_owed",
-            leg: None,
-            detail: "no aarch64 leg reported: cross-architecture identity stays owed until the owed aarch64 leg runs"
-                .into(),
-        });
-    } else if !reporting.iter().any(|l| l.leg.arch() == "aarch64") {
+    if references.is_none() {
+        if !reporting.iter().any(|l| l.leg.arch() == "aarch64") && owed_arch("aarch64") {
+            owed.push(Problem {
+                code: "leg_owed",
+                leg: None,
+                detail: "no aarch64 leg reported: cross-architecture identity stays owed until the owed aarch64 leg runs"
+                    .into(),
+            });
+        } else if !reporting.iter().any(|l| l.leg.arch() == "aarch64") {
+            push(
+                "no_aarch64_leg",
+                None,
+                "no aarch64 leg reported: cross-architecture identity is unproven".into(),
+            );
+        }
+        if !reporting.iter().any(|l| l.leg.arch() == "x86_64") {
+            push(
+                "no_x86_64_leg",
+                None,
+                "no x86-64 leg reported: there is nothing to compare the aarch64 bits with".into(),
+            );
+        }
+    } else if logs.is_empty() {
         push(
-            "no_aarch64_leg",
+            "no_reports",
             None,
-            "no aarch64 leg reported: cross-architecture identity is unproven".into(),
-        );
-    }
-    if !reporting.iter().any(|l| l.leg.arch() == "x86_64") {
-        push(
-            "no_x86_64_leg",
-            None,
-            "no x86-64 leg reported: there is nothing to compare the aarch64 bits with".into(),
+            format!("no leg logs with `{}` lines", REPORT_PREFIX.trim()),
         );
     }
     for log in logs {
@@ -539,6 +733,14 @@ pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
     let required_scenarios = || CLEAN_SCENARIOS.iter().copied().chain(phys_core_scenarios());
     for scenario in required_scenarios().chain(extra) {
         let required = required_scenarios().any(|s| s == scenario);
+        let expected_ref = references.and_then(|refs| refs.get(scenario));
+        if required && references.is_some() && expected_ref.is_none() {
+            push(
+                "golden_missing",
+                None,
+                format!("no committed reference hash for `{scenario}`"),
+            );
+        }
         let mut hashes: BTreeMap<&str, Vec<Leg>> = BTreeMap::new();
         for log in &reporting {
             let leg = Some(log.leg);
@@ -565,6 +767,29 @@ pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
                     leg,
                     format!("{}: `{scenario}` is {}{tick}", log.leg.name(), r.status),
                 );
+            } else if references.is_some() && r.agrees_with_reference != Some(true) {
+                push(
+                    "scenario_failed",
+                    leg,
+                    format!(
+                        "{}: `{scenario}` did not report agreement with the committed reference",
+                        log.leg.name()
+                    ),
+                );
+            }
+            if let Some(expected) = expected_ref
+                && r.hash != *expected
+            {
+                push(
+                    "clean_differs",
+                    leg,
+                    format!(
+                        "{}: `{scenario}` hash {} differs from committed golden {}",
+                        log.leg.name(),
+                        short(&r.hash),
+                        short(expected)
+                    ),
+                );
             }
             hashes.entry(r.hash.as_str()).or_default().push(log.leg);
         }
@@ -584,6 +809,14 @@ pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
         }
     }
 
+    let planted_ref = references.and_then(|refs| refs.get(PLANTED_SCENARIO));
+    if references.is_some() && planted_ref.is_none() {
+        push(
+            "golden_missing",
+            None,
+            format!("no committed reference hash for `{PLANTED_SCENARIO}`"),
+        );
+    }
     for log in &reporting {
         let leg = Some(log.leg);
         let Some(r) = log.report(PLANTED_SCENARIO) else {
@@ -620,8 +853,24 @@ pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
                         r.status
                     ),
                 );
+            } else if let Some(expected) = planted_ref
+                && r.hash == *expected
+            {
+                push(
+                    "plant_not_caught",
+                    leg,
+                    format!(
+                        "{}: `{PLANTED_SCENARIO}` hash {} equals the committed x86-64 reference {}",
+                        log.leg.name(),
+                        short(&r.hash),
+                        short(expected)
+                    ),
+                );
             }
-        } else if !PASSING.contains(&r.status.as_str()) || r.agrees_with_reference != Some(true) {
+        } else if !PASSING.contains(&r.status.as_str())
+            || r.agrees_with_reference != Some(true)
+            || planted_ref.is_some_and(|expected| r.hash != *expected)
+        {
             push(
                 "plant_moved_on_x86_64",
                 leg,
@@ -1262,7 +1511,8 @@ pub fn phys_core_vendor_manifest(lock: &str) -> Result<String> {
          \n\
          [features]\n\
          fp-test-hooks = []\n\
-         parallel = [\"dep:bevy_tasks\"]\n"
+         parallel = [\"dep:bevy_tasks\"]\n\
+         tools = []\n"
     ))
 }
 
@@ -1599,8 +1849,7 @@ fn stage_run_verify(
     Ok(finish(&verdict, &md))
 }
 
-/// Read `out/logs/*.log` (each named after its leg) and write `summary.json` and `summary.md`.
-pub fn verify_dir(out: &Path, require: &[Leg]) -> Result<(Verdict, String)> {
+fn read_logs(out: &Path) -> Result<Vec<LegLog>> {
     let mut logs = Vec::new();
     let logs_dir = out.join("logs");
     let entries = fs::read_dir(&logs_dir).with_context(|| format!("read {}", logs_dir.display()))?;
@@ -1621,13 +1870,34 @@ pub fn verify_dir(out: &Path, require: &[Leg]) -> Result<(Verdict, String)> {
         logs.push(parse_log(leg, &text));
     }
     logs.sort_by_key(|l| l.leg);
-    let verdict = verify(&logs, require);
-    let md = summary_markdown(&verdict, &logs);
+    Ok(logs)
+}
+
+fn write_verdict(out: &Path, verdict: &Verdict, logs: &[LegLog]) -> Result<String> {
+    let md = summary_markdown(verdict, logs);
     fs::write(out.join("summary.md"), &md)?;
     fs::write(
         out.join("summary.json"),
-        serde_json::to_string_pretty(&summary_json(&verdict, &logs))?,
+        serde_json::to_string_pretty(&summary_json(verdict, logs))?,
     )?;
+    Ok(md)
+}
+
+/// Read `out/logs/*.log` (each named after its leg) and write `summary.json` and `summary.md`.
+pub fn verify_dir(out: &Path, require: &[Leg]) -> Result<(Verdict, String)> {
+    let logs = read_logs(out)?;
+    let verdict = verify(&logs, require);
+    let md = write_verdict(out, &verdict, &logs)?;
+    Ok((verdict, md))
+}
+
+/// Read `out/logs/*.log` and verify against the committed reference hashes under `root`
+/// (single-target mode; see [`verify_single_target`]), writing `summary.json` and `summary.md`.
+pub fn verify_dir_single_target(out: &Path, require: &[Leg], root: &Path) -> Result<(Verdict, String)> {
+    let references = load_committed_references(root)?;
+    let logs = read_logs(out)?;
+    let verdict = verify_single_target(&logs, require, &references);
+    let md = write_verdict(out, &verdict, &logs)?;
     Ok((verdict, md))
 }
 
@@ -1689,6 +1959,11 @@ pub enum DetGoldenCmd {
         /// Legs that must have reported, comma separated.
         #[arg(long, default_value = "")]
         require: String,
+        /// Verify a single-architecture run against the repository's committed goldens instead of
+        /// requiring both x86-64 and aarch64 legs (ADR-15920). Cross-leg comparison stays active
+        /// wherever multiple legs are present.
+        #[arg(long)]
+        single_target: bool,
     },
 }
 
@@ -1742,8 +2017,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             let legs = [Leg::Host, Leg::Qemu];
             stage_run_verify(root, &legs, &out, &Hosts::default(), *qemu_when_present)
         }
-        DetGoldenCmd::Verify { dir, require } => {
-            let (verdict, md) = verify_dir(dir, &parse_legs(require)?)?;
+        DetGoldenCmd::Verify {
+            dir,
+            require,
+            single_target,
+        } => {
+            let required = parse_legs(require)?;
+            let (verdict, md) = if *single_target {
+                verify_dir_single_target(dir, &required, root)?
+            } else {
+                verify_dir(dir, &required)?
+            };
             Ok(finish(&verdict, &md))
         }
     }
@@ -3536,5 +3820,226 @@ windows-sys = { workspace = true }
         );
         assert_eq!(rc, 1, "{out}");
         assert!(out.contains("REJECT crates/fix/goldens/fix_a.detgold"), "{out}");
+    }
+
+    /// Build a log for `leg` using the repository's committed reference hashes from `refs`.
+    fn committed_leg_log(leg: Leg, target: &str, refs: &ReferenceHashes) -> String {
+        let mut s = String::new();
+        for scenario in CLEAN_SCENARIOS {
+            let hash = refs.get(scenario).expect("committed clean hash");
+            let status = if scenario == "spatial_queries" && target != "x86_64-linux" {
+                "unrecorded_target"
+            } else {
+                "ok"
+            };
+            s.push_str(&line(scenario, target, status, hash, None, true));
+            s.push('\n');
+        }
+        for scenario in phys_core_scenarios() {
+            let hash = refs.get(scenario).expect("committed phys_core hash");
+            s.push_str(&line(scenario, target, "ok", hash, None, true));
+            s.push('\n');
+        }
+        let planted_ref = refs.get(PLANTED_SCENARIO).expect("committed planted hash");
+        if leg.arch() == "aarch64" {
+            s.push_str(&line(
+                PLANTED_SCENARIO,
+                target,
+                "diverged",
+                "5d95f9adf25bd5a6",
+                Some(0),
+                false,
+            ));
+        } else {
+            s.push_str(&line(PLANTED_SCENARIO, target, "ok", planted_ref, None, true));
+        }
+        s.push_str(
+            "\ntest result: ok. 16 passed; 0 failed\nregia-det-exit=0\nregia-det-exit=0\nregia-det-exit=0\n",
+        );
+        s
+    }
+
+    #[test]
+    fn committed_references_cover_every_required_scenario() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let refs = load_committed_references(root).expect("committed references");
+        let expected_count =
+            CLEAN_SCENARIOS.len() + PHYS_CORE_SCENARIOS.len() + PHYS_GEOM_SCENARIOS.len() + 1;
+        assert_eq!(refs.len(), expected_count, "{refs:?}");
+        for scenario in CLEAN_SCENARIOS
+            .iter()
+            .copied()
+            .chain(phys_core_scenarios())
+            .chain([PLANTED_SCENARIO])
+        {
+            let hash = refs
+                .get(scenario)
+                .unwrap_or_else(|| panic!("missing committed reference for `{scenario}`"));
+            assert_eq!(hash.len(), 16, "{scenario}: {hash}");
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{scenario}: {hash}");
+        }
+    }
+
+    /// Single-target verification compares a lone aarch64 Mac leg against the committed goldens
+    /// without failing on `no_x86_64_leg`, while remaining strict on every scenario, missing
+    /// reports, hash mismatches, planted divergence and cross-leg disagreement (ADR-15920).
+    #[test]
+    fn single_target_mac_verifies_against_committed_goldens() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let refs = load_committed_references(root).expect("committed references");
+        let mac_text = committed_leg_log(Leg::Mac, "aarch64-macos", &refs);
+        let mac = parse_log(Leg::Mac, &mac_text);
+
+        // Cross-leg verify still fails without an x86-64 leg.
+        let cross = verify(std::slice::from_ref(&mac), &[Leg::Mac]);
+        assert_eq!(codes(&cross), ["no_x86_64_leg"], "{:?}", cross.problems);
+
+        // Single-target verify passes cleanly against the committed goldens.
+        let single = verify_single_target(std::slice::from_ref(&mac), &[Leg::Mac], &refs);
+        assert!(single.ok(), "{:?}", single.problems);
+        assert_eq!(single.status(), "PASS");
+        assert!(single.problems.is_empty());
+
+        // Missing any required scenario report (engine, DetMath provider, geometry or plant) fails.
+        for dropped in [
+            "steer_slalom",
+            "det_math_portable_trig",
+            "phys_geom_rise_rate",
+            PLANTED_SCENARIO,
+        ] {
+            let trimmed: String = mac_text
+                .lines()
+                .filter(|l| !l.contains(&format!("\"scenario\":\"{dropped}\"")))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let v = verify_single_target(&[parse_log(Leg::Mac, &trimmed)], &[Leg::Mac], &refs);
+            assert_eq!(codes(&v), ["scenario_missing"], "{dropped}: {:?}", v.problems);
+            assert!(v.problems[0].detail.contains(dropped), "{:?}", v.problems);
+        }
+
+        // A hash that disagrees with the committed golden fails even if the log reports status `ok`.
+        for drifted in ["steer_slalom", "det_math_pinned_libm", "phys_geom_base_height"] {
+            let mut bad = mac.clone();
+            let report = bad
+                .reports
+                .iter_mut()
+                .find(|r| r.scenario == drifted)
+                .expect("scenario report");
+            report.hash = "0000000000000000".into();
+            let v = verify_single_target(&[bad], &[Leg::Mac], &refs);
+            assert_eq!(codes(&v), ["clean_differs"], "{drifted}: {:?}", v.problems);
+            assert!(
+                v.problems[0].detail.contains("committed golden"),
+                "{:?}",
+                v.problems
+            );
+        }
+
+        // The planted scenario matching the committed x86-64 reference hash fails even if marked diverged.
+        let mut bad_plant = mac.clone();
+        let plant = bad_plant
+            .reports
+            .iter_mut()
+            .find(|r| r.scenario == PLANTED_SCENARIO)
+            .expect("plant report");
+        plant.hash = refs[PLANTED_SCENARIO].clone();
+        let v = verify_single_target(&[bad_plant], &[Leg::Mac], &refs);
+        assert_eq!(codes(&v), ["plant_not_caught"], "{:?}", v.problems);
+
+        // An empty run never passes single-target verification.
+        let empty = verify_single_target(&[], &[], &refs);
+        assert_eq!(codes(&empty), ["no_reports"], "{:?}", empty.problems);
+
+        // Cross-leg comparison stays active when both architectures are present.
+        let host = parse_log(Leg::Host, &committed_leg_log(Leg::Host, "x86_64-linux", &refs));
+        let mut mac_extra = mac.clone();
+        mac_extra.reports.push(ReportLine {
+            scenario: "game_custom".into(),
+            target: "aarch64-macos".into(),
+            status: "ok".into(),
+            hash: "1111111111111111".into(),
+            first_diverging_tick: None,
+            agrees_with_reference: Some(true),
+        });
+        let mut host_extra = host;
+        host_extra.reports.push(ReportLine {
+            scenario: "game_custom".into(),
+            target: "x86_64-linux".into(),
+            status: "ok".into(),
+            hash: "2222222222222222".into(),
+            first_diverging_tick: None,
+            agrees_with_reference: Some(true),
+        });
+        let both = verify_single_target(&[host_extra, mac_extra], &[Leg::Host, Leg::Mac], &refs);
+        assert_eq!(codes(&both), ["clean_differs"], "{:?}", both.problems);
+        assert!(
+            both.problems[0].detail.contains("game_custom"),
+            "{:?}",
+            both.problems
+        );
+    }
+
+    #[test]
+    fn verify_dir_single_target_writes_passing_summary_for_mac_only_run() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let refs = load_committed_references(root).expect("committed references");
+        let dir = regia_test_utils::TempDir::new("det-golden-single-target-dir");
+        fs::create_dir_all(dir.join("logs")).expect("logs dir");
+        fs::write(
+            dir.join("logs/mac.log"),
+            committed_leg_log(Leg::Mac, "aarch64-macos", &refs),
+        )
+        .expect("mac log");
+        let (verdict, md) =
+            verify_dir_single_target(dir.path(), &[Leg::Mac], root).expect("verify_dir_single_target");
+        assert!(verdict.ok(), "{:?}", verdict.problems);
+        assert!(
+            md.starts_with("# Determinism goldens across targets: PASS"),
+            "{md}"
+        );
+        let summary: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("summary.json")).expect("summary"))
+                .expect("json");
+        assert_eq!(summary["ok"], true);
+        assert_eq!(summary["problems"].as_array().map(Vec::len), Some(0));
+    }
+
+    /// `tools/gaterig/mac-remote.sh` runs every golden test binary in [`TEST_BINARIES`] in order
+    /// with a `regia-det-exit=` line after each, then verifies with `--require mac --single-target`.
+    #[test]
+    fn mac_remote_detgolden_runs_every_test_binary_and_single_target_verify() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let script = fs::read_to_string(root.join("tools/gaterig/mac-remote.sh")).expect("mac-remote.sh");
+        let (_, after) = script.split_once("    detgolden)\n").expect("detgolden case");
+        let (block, _) = after.split_once("    smoke)\n").expect("end of detgolden");
+        let mut last = 0;
+        for (package, test) in TEST_BINARIES {
+            let needle = format!("-p {package} --test {test}");
+            let at = block
+                .find(&needle)
+                .unwrap_or_else(|| panic!("mac-remote.sh detgolden missing `{needle}`:\n{block}"));
+            assert!(
+                at >= last,
+                "mac-remote.sh detgolden runs `{needle}` out of order:\n{block}"
+            );
+            last = at;
+        }
+        assert_eq!(
+            block.matches(EXIT_PREFIX).count(),
+            TEST_BINARIES.len(),
+            "mac-remote.sh detgolden needs one exit line per binary:\n{block}"
+        );
+        assert!(
+            block.contains("det-golden verify \"$G\" --require mac --single-target"),
+            "mac-remote.sh detgolden must verify single-target against committed goldens:\n{block}"
+        );
     }
 }

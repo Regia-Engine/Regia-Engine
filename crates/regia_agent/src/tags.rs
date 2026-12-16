@@ -80,9 +80,11 @@ pub fn list(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 fn container_json(entity: Entity, container: &TagContainer, registry: &TagRegistry) -> Value {
+    // `resolve` follows a redirect, so a renamed tag still held under its old name is not
+    // undeclared. `contains` is false for that old name because it is not itself declared.
     let undeclared: Vec<&str> = container
         .iter()
-        .filter(|tag| !registry.contains(*tag))
+        .filter(|tag| registry.resolve(tag.name()).is_err())
         .map(|tag| tag.name())
         .collect();
     json!({
@@ -496,5 +498,22 @@ mod tests {
         assert_eq!(report["errors"].as_array().map(Vec::len), Some(1));
         assert_eq!(report["errors"][0]["entity"], bad);
         assert_eq!(report["errors"][0]["tag"], "Ag.Status.Frozen");
+    }
+
+    #[test]
+    fn get_does_not_call_a_redirected_name_undeclared() {
+        let mut app = app();
+        app.world_mut()
+            .resource_mut::<TagRegistry>()
+            .declare_redirect("Ag.Combat.Burn", "Ag.Status.Burning")
+            .expect("redirect");
+        // No update: the container still holds the old name. `resolve` accepts it; `contains` does not.
+        let entity = spawn(&mut app, &["Ag.Combat.Burn"]);
+        let got = get(app.world_mut(), &json!({ "entity": entity })).expect("get");
+        assert_eq!(got["tags"], json!(["Ag.Combat.Burn"]));
+        assert_eq!(got["undeclared"], json!([]));
+        let validated = validate(app.world_mut(), &json!({})).expect("validate");
+        assert_eq!(validated["ok"], true);
+        assert_eq!(validated["errors"], json!([]));
     }
 }

@@ -284,7 +284,9 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             true,
             || include_str!("fixtures/level-dir-header.ron").into(),
             |s| {
-                let header = regia_scene::level_dir::parse_header(Path::new("level.ron"), s).map_err(e)?;
+                let mut header =
+                    regia_scene::level_dir::parse_header(Path::new("level.ron"), s).map_err(e)?;
+                header.format_version = regia_scene::level_dir::LEVEL_DIR_FORMAT_VERSION;
                 pretty(&header)
             },
         ),
@@ -295,8 +297,9 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             true,
             || include_str!("fixtures/level-dir-entity.ron").into(),
             |s| {
-                let file =
+                let mut file =
                     regia_scene::level_dir::parse_entity_file(Path::new("a.entity.ron"), s).map_err(e)?;
+                file.format_version = regia_scene::level_dir::LEVEL_DIR_FORMAT_VERSION;
                 pretty(&file)
             },
         ),
@@ -356,8 +359,14 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             regia_asset::content::CONTENT_MANIFEST_FORMAT_VERSION,
             true,
             || include_str!("fixtures/content-manifest.ron").into(),
+            // The canonical form is the current version: an older file goes through the
+            // migrator, which writes it at CONTENT_MANIFEST_FORMAT_VERSION.
             |s| {
-                regia_asset::content::ContentManifest::from_ron_str(s)
+                let from = regia_asset::content::ContentManifest::from_ron_str(s)
+                    .map_err(e)?
+                    .format_version;
+                let out = regia_asset::content::migrate_content_manifest(s.as_bytes(), from)?;
+                regia_asset::content::ContentManifest::from_ron_str(&String::from_utf8(out).map_err(e)?)
                     .and_then(|m| m.to_ron_string())
                     .map_err(e)
             },

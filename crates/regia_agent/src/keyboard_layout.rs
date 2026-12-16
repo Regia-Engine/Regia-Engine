@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Read-only physical keyboard preset discovery (ADR-8034).
+//! Read-only physical keyboard preset discovery (ADR-8034) and the live keyboard's OS layout
+//! lookups (`input.keyboard_keymap`, ADR-14602).
 
-use regia_input::KeyboardLayout;
+use regia_ecs::prelude::World;
+use regia_input::{KeyCode, Keyboard, KeyboardLayout};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{INVALID_PARAMS, RpcError};
+use crate::protocol::{INVALID_PARAMS, RpcError, UNSUPPORTED};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,10 +46,85 @@ pub(crate) fn preset(params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeymapParams {
+    #[serde(default)]
+    logical: Option<String>,
+    #[serde(default)]
+    physical: Option<String>,
+}
+
+fn keymap_bad_params(detail: impl std::fmt::Display) -> RpcError {
+    RpcError::new(
+        INVALID_PARAMS,
+        "keyboard_keymap_bad_params",
+        format!("invalid keyboard keymap parameters: {detail}"),
+        "pass {}, {\"logical\":\"a\"} or {\"physical\":\"KeyQ\"}",
+    )
+}
+
+/// `input.keyboard_keymap {logical?, physical?}`: the live [`Keyboard`]'s layout answers.
+pub(crate) fn keymap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let params: KeymapParams = serde_json::from_value(params.clone()).map_err(keymap_bad_params)?;
+    let keyboard = world.get_resource::<Keyboard>().ok_or_else(|| {
+        RpcError::new(
+            UNSUPPORTED,
+            "F0013",
+            "the app has no input layer (no Keyboard resource)",
+            "add regia_input::InputPlugin to the app",
+        )
+    })?;
+    let entries: Vec<Value> = match keyboard.keymap() {
+        Some(keymap) => keymap
+            .entries()
+            .iter()
+            .map(|entry| {
+                json!({
+                    "physical_key": entry.physical(),
+                    "logical_key": entry.logical(),
+                    "label": entry.label(),
+                })
+            })
+            .collect(),
+        None => {
+            let preset = keyboard.preset();
+            preset
+                .keys()
+                .chain(preset.extended_keys())
+                .map(|(label, physical)| {
+                    json!({
+                        "physical_key": physical,
+                        "logical_key": label.to_lowercase(),
+                        "label": label.to_lowercase(),
+                    })
+                })
+                .collect()
+        }
+    };
+    let mut out = json!({
+        "generation": keyboard.layout_generation(),
+        "name": keyboard.layout_name(),
+        "source": keyboard.layout_source().name(),
+        "preset": keyboard.preset().name(),
+        "entries": entries,
+    });
+    if let Some(logical) = &params.logical {
+        let keys: Vec<String> = keyboard
+            .physical_keys(logical)
+            .into_iter()
+            .map(|key| key.as_str().to_owned())
+            .collect();
+        out["physical_keys"] = json!(keys);
+    }
+    if let Some(physical) = &params.physical {
+        out["label"] = json!(keyboard.label_of(&KeyCode::new(physical.as_str())));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use regia_ecs::prelude::*;
-
     use super::*;
 
     #[test]
@@ -108,5 +185,58 @@ mod tests {
             preset(&json!({ "layout": "COLEMAK" })).expect("case")["layout"],
             "colemak"
         );
+    }
+
+    #[test]
+    fn keyboard_keymap_answers_from_the_live_keyboard() {
+        let mut world = World::new();
+        let missing = crate::dispatch::call_in_process(&mut world, "input.keyboard_keymap", json!({}))
+            .expect("immediate")
+            .expect_err("no input layer");
+        assert_eq!(missing.data.expect("data")["code"], "F0013");
+
+        let mut keyboard = Keyboard::default();
+        keyboard.set_keymap(regia_platform::OsKeymap::new(
+            Some("French".into()),
+            vec![
+                regia_platform::KeymapEntry::new("KeyQ", "a"),
+                regia_platform::KeymapEntry::new("KeyA", "q"),
+                regia_platform::KeymapEntry::new("BracketLeft", "Dead(Some('^'))"),
+            ],
+        ));
+        world.insert_resource(keyboard);
+        let out = crate::dispatch::call_in_process(
+            &mut world,
+            "input.keyboard_keymap",
+            json!({ "logical": "a", "physical": "BracketLeft" }),
+        )
+        .expect("immediate")
+        .expect("keymap");
+        assert_eq!(out["source"], "os");
+        assert_eq!(out["name"], "French");
+        assert_eq!(out["generation"], 1);
+        assert_eq!(out["physical_keys"], json!(["KeyQ"]));
+        assert_eq!(out["label"], "^");
+        assert_eq!(out["entries"].as_array().map(Vec::len), Some(3));
+        assert_eq!(out["entries"][2]["logical_key"], "Dead(Some('^'))");
+
+        world.insert_resource(Keyboard::default());
+        let preset = crate::dispatch::call_in_process(
+            &mut world,
+            "input.keyboard_keymap",
+            json!({ "physical": "F1" }),
+        )
+        .expect("immediate")
+        .expect("preset");
+        assert_eq!(preset["source"], "preset");
+        assert_eq!(preset["name"], "qwerty");
+        assert_eq!(preset["label"], Value::Null);
+        assert!(preset.get("physical_keys").is_none());
+
+        for params in [json!({ "logical": 1 }), json!({ "apply": true })] {
+            let error = keymap(&mut world, &params).expect_err("invalid parameters");
+            assert_eq!(error.code, INVALID_PARAMS);
+            assert_eq!(error.data.expect("data")["code"], "keyboard_keymap_bad_params");
+        }
     }
 }

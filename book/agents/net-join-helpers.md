@@ -1,7 +1,7 @@
 # Join helpers (agents)
 
-LAN announce filtering, address join codes and the store-ticket hook (spec 120 § 14, ADR-7954, ADR-7989,
-ADR-8502). No new
+LAN announce filtering, address join codes, the store-ticket hook and the display-name hook (spec 120 § 14,
+ADR-7954, ADR-7989, ADR-8502, ADR-14494). No new
 agent method. A host sees a refused ticket on the existing `net.status` client state. A late store refusal is
 `disconnected:kicked`.
 
@@ -114,3 +114,19 @@ refusal still does. A ticket-cancelled answer (`SteamAuthSessions::on_validate_a
 `SteamAuthAnswer::Cancelled`; the live callback passes it) that arrives after a restart replaced, or a leave ended, a
 session whose first answer was already in, while the new session waits for its own, is the old ticket's cancel and is
 dropped. The rule assumes Steam answers every begun session once, in begin order.
+
+## Display name
+
+`NetServer::set_display_name_check` installs a closure that gets the joining player's name (the `name` of the
+join token) and returns `Ok(())` or `Err(text)`. It runs right after `NetGame::validate_join` passes, before
+the live-peer, per-address, capacity and store-ticket checks. A refusal denies the join with
+`DenyReason::InvalidJoin` and the closure's text as the detail, exactly like a `validate_join` refusal: no new
+deny byte, and the client's `net.status` state is the same as for any invalid join. A name `validate_join`
+already refused never reaches the hook. A resume whose name the hook refuses is answered `Malformed`, so the
+client falls back to a full join and receives the deny. `clear_display_name_check` removes the hook; without
+one every name is admitted. On a `NetLink`, `set_display_name_check(Arc<DisplayNameCheck>)` installs it on a hosting link's
+server and returns false on a client or idle link.
+
+`cargo test -p regia_net --test display_name_hook`: a refused name is denied as `InvalidJoin` with the hook's
+text while other names connect, a server without the hook admits the same name, `validate_join` runs first,
+clearing the hook admits again, and a hosting `NetLink` installs the hook while an idle one does not.

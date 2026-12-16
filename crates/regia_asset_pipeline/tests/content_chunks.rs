@@ -941,7 +941,7 @@ compress = false
 include = ["units/**"]
 "#;
 
-/// DO27 CP_COOK per-chunk-compress (ADR-7971): `compress = false` on `[cook.chunks.textures]`
+/// A partner game CP_COOK per-chunk-compress (ADR-7971): `compress = false` on `[cook.chunks.textures]`
 /// parses without a warning and writes that chunk raw while `units` and `base` stay lz4; turning
 /// the key back on rewrites only that chunk (the choice is in its input hash); a non-bool value is
 /// a rule error, and an unknown key still warns.
@@ -985,7 +985,7 @@ fn a_chunk_with_compress_false_is_written_raw() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// DO27 COOKED_PACKS_DESIGN pak-min-ratio (ADR-7971): `ChunkWriteOptions::min_ratio` reaches the
+/// A partner game COOKED_PACKS_DESIGN pak-min-ratio (ADR-7971): `ChunkWriteOptions::min_ratio` reaches the
 /// chunk paks: at 0.15 a blob lz4 saves about 8 % of is stored raw and one it saves about 33 % of
 /// stays lz4; changing the ratio rewrites the compressed paks.
 #[test]

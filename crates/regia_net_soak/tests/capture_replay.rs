@@ -61,13 +61,15 @@ fn captured_run(s: &Scenario, ring: usize, tag: &str) -> (workload::RunRecord, V
 /// receive and flush times; and the run is the same with captures on as off.
 #[test]
 fn a_bad_wifi_capture_replays_to_the_same_corrections_and_digest() {
-    let s = bad_wifi(4, 20, 0x5EED_0042);
+    let mut s = bad_wifi(4, 20, 0x5EED_0042);
+    // Redundant inputs can recover every random drop. A one-second outage for the fourth
+    // client leaves a gap in the server's input history while that client keeps predicting.
+    s.profile.long_outage_ms = Some(1_000);
     let plain = workload::run(&s).expect("run without captures");
     let (record, files) = captured_run(&s, 16 << 20, "accept1");
     for (a, b) in plain.clients.iter().zip(&record.clients) {
         assert_eq!(a, b, "a capture does not change the run");
     }
-    let mut corrections = 0;
     for (i, file) in files.iter().enumerate() {
         let (scenario, client) = workload::capture_scenario(file).expect("label");
         assert_eq!((&scenario, client), (&s, i));
@@ -92,11 +94,10 @@ fn a_bad_wifi_capture_replays_to_the_same_corrections_and_digest() {
         assert_eq!(r.record.inputs_sent, live.inputs_sent, "client {i} input stamps");
         assert_eq!(r.record.snapshot_parts, live.snapshot_parts);
         assert!(r.frames > 1_000, "client {i} replayed its whole run");
-        corrections += live.corrections;
     }
     assert!(
-        corrections > 0,
-        "bad-wifi makes the clients correct (the replay has something to match)"
+        record.clients[3].corrections > 0,
+        "the client with the outage must reconcile at least once"
     );
 }
 

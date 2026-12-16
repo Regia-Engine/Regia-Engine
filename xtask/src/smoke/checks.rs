@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Engine-side rows of the DO27 alpha smoke list. CPU rows stand alone;
+//! Engine-side rows of the partner game alpha smoke list. CPU rows stand alone;
 //! [`apply_gpu`] fills the rows the headless session measures.
 
 use std::path::Path;
@@ -45,7 +45,7 @@ use regia_terrain::{
     HoleShape, HolesMask, PlacementInputs, RockStyle, ScatterSet, TerrainMap, place_set, procedural_rock,
 };
 use regia_vfx::atmos_presets::explosion_in;
-use regia_vfx::combat::{DO27_WEAPONS, HitKind, combat_effect_in};
+use regia_vfx::combat::{COMBAT_EFFECTS, combat_effect_in};
 use regia_vfx::format::VfxSystemDef;
 use regia_vfx::glass::{BreachAtmosphere, GlassEffectSettings, breach_airless, breach_earth, breach_mars};
 use regia_vfx::hover::{HoverSurface, hover_wash_in};
@@ -58,7 +58,7 @@ use super::report::{Check, RSS_BUDGET_BYTES, Status, hitch_failures, rss_within_
 
 /// Rows 1–18 are the alpha list (eighteen areas, unchanged). Rows 19–21 are the
 /// v0.1.5 scene rows: ultrawide, black sky, and many units. The many-units row
-/// reports its timings; it does not fail the run. `content` is `REGIA_DO27_CONTENT`
+/// reports its timings; it does not fail the run. `content` is `REGIA_PARTNER_CONTENT`
 /// when that directory exists; the checks only read it.
 #[must_use]
 pub fn engine_checks(workspace: &Path, content: Option<&Path>) -> Vec<Check> {
@@ -593,7 +593,7 @@ fn look() -> Check {
             6,
             "Look",
             evidence,
-            "Desktop High is MSAA 1 with contact shadows; nasa_dark is the NASA grade minus 0.35 EV. The host checklist runs on the DO27 frames",
+            "Desktop High is MSAA 1 with contact shadows; nasa_dark is the NASA grade minus 0.35 EV. The host checklist runs on the partner game frames",
         ),
         Err(err) => fail(6, "Look", err.clone(), err),
     }
@@ -788,7 +788,7 @@ fn combat() -> Check {
             8,
             "Combat",
             evidence,
-            "every DO27 weapon resolves a muzzle, tracer or hit in Mars and airless air, plus hover washes and thruster plumes",
+            "every generic combat effect resolves in Mars and airless air, plus hover washes and thruster plumes",
         ),
         Err(err) => fail(8, "Combat", err.clone(), err),
     }
@@ -796,27 +796,12 @@ fn combat() -> Check {
 
 fn combat_inner() -> Result<String, String> {
     let media = [VfxMedium::mars(), VfxMedium::airless(EUROPA_GRAVITY)];
-    for weapon in DO27_WEAPONS {
-        for medium in &media {
-            if let Some(name) = weapon.muzzle {
-                expect_effect(name, medium)?;
-            }
-            if let Some(name) = weapon.tracer {
-                expect_effect(name, medium)?;
-            }
-            match weapon.hit {
-                HitKind::Bullet(_) | HitKind::Beam => {
-                    for surface in ["hit_metal", "hit_concrete", "hit_glass"] {
-                        expect_effect(surface, medium)?;
-                    }
-                }
-                HitKind::Explosive(_) => {
-                    let boom = explosion_in(medium);
-                    if boom.emitters.is_empty() {
-                        return Err(format!("{} explosion has no emitters", weapon.weapon));
-                    }
-                }
-            }
+    for medium in &media {
+        for effect in COMBAT_EFFECTS {
+            expect_effect(effect, medium)?;
+        }
+        if explosion_in(medium).emitters.is_empty() {
+            return Err("explosion has no emitters".into());
         }
     }
     for surface in HoverSurface::ALL {
@@ -840,8 +825,8 @@ fn combat_inner() -> Result<String, String> {
         }
     }
     Ok(format!(
-        "{} weapons, {} hover surfaces, {} plume kinds, Mars and airless",
-        DO27_WEAPONS.len(),
+        "{} combat effects, {} hover surfaces, {} plume kinds, Mars and airless",
+        COMBAT_EFFECTS.len(),
         HoverSurface::ALL.len(),
         PlumeKind::ALL.len()
     ))
@@ -1448,6 +1433,13 @@ fn translation(world: &(PhysicsWorld, rapier3d::dynamics::RigidBodyHandle)) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combat_smoke_covers_generic_effects_without_host_content() {
+        let evidence = combat_inner().expect("generic combat effects");
+        assert!(evidence.starts_with("8 combat effects,"));
+        assert_eq!(combat().status, Status::Pass);
+    }
 
     fn workspace() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

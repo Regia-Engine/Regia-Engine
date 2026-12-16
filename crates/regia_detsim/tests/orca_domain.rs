@@ -724,8 +724,7 @@ fn domain_edge_inputs_compute_without_overflow() {
 // ---------------------------------------------------------------------------
 // Acceptance: the scratch form equals the pinned corpus and allocates nothing.
 
-/// The 2048-case corpus of `orca_bits.rs` (pin generated from the unmodified
-/// d6ed37677 source), here through the scratch form.
+/// The 2048-case corpus of `orca_bits.rs`, exercised through reusable scratch storage.
 fn corpus() -> Vec<(OrcaBody, [i64; 2], Vec<OrcaBody>)> {
     let mut state = 0x2545_f491_u32;
     let mut next = |span: i64| {
@@ -789,7 +788,10 @@ fn scratch_form_is_bit_identical_and_allocates_nothing() {
         assert_eq!(*got, orca_velocity(me, *pref, others));
         fold(&mut hash, *got);
     }
-    assert_eq!(hash, 0xf1a1_97b3_f232_f005, "DO27 d6ed37677 corpus bits moved");
+    assert_eq!(
+        hash, 0xf1a1_97b3_f232_f005,
+        "a partner game d6ed37677 corpus bits moved"
+    );
     let stats = scratch.stats();
     assert_eq!(stats.calls, 2048);
     assert_eq!(stats.out_of_domain, 0, "the corpus is inside the domain");

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Airless-sky motion check (`do27_chase --motion pan` on Bore Twelve is the same failure).
+//! Airless-sky motion check (`partner_chase --motion pan` on Bore Twelve is the same failure).
 //!
 //! v0.1.3's TAAU motion sharpen widened its deringing clamp by a quarter of the log range.
 //! A black neighbor sits at the log floor, so a lit edge pixel against an airless sky was

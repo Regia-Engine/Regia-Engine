@@ -1295,7 +1295,9 @@ fn open_key_block(bytes: &[u8]) -> Option<usize> {
         let begin = at + found;
         let rest = &bytes[begin..];
         let header = &rest[..rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len())];
-        if find(header, b"PRIVATE KEY").is_some() {
+        // Lower-case needle matched ignoring case: an upper-case `PRIVATE KEY` literal can land
+        // next to the marker literals in read-only data and trip the package secret scan.
+        if header.windows(11).any(|w| w.eq_ignore_ascii_case(b"private key")) {
             match key_block_end(rest) {
                 Some(end) => at = begin + end,
                 None => return Some(begin),

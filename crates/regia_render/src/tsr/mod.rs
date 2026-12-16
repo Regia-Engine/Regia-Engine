@@ -91,7 +91,7 @@ impl TsrSettings {
             // MTF50, 3 → 91 %, 4 → 100 %.
             kernel_sharpness: if scale < 0.99 { 4.0 } else { 3.0 },
             texture_bias_offset: -0.1,
-            // DO27 pan (0.25°/frame, 1080p, 0.67): gradient energy of the moving frame over
+            // a partner game pan (0.25°/frame, 1080p, 0.67): gradient energy of the moving frame over
             // the native un-jittered frame 0.64–0.67 at 0, 0.69–0.73 at 0.5, 0.73–0.79 at 1;
             // the chart's MTF50, lattice and ghost are unchanged. Native scale: not measured.
             motion_sharpness: if scale < 0.99 { 1.0 } else { 0.0 },

@@ -6,7 +6,7 @@ the plugin registers it on the `AgentExtension`.
 
 | Method | Params | Result |
 |---|---|---|
-| `steam.status` | — | `{ plugin, state, running, offline, user_id, app_id, overlay_open, steam_deck }` |
+| `steam.status` | — | `{ plugin, state, reason, running, offline, user_id, app_id, overlay_open, steam_deck }` |
 | `steam.input` | — | `{ plugin, enabled, active, controllers, action_set, driven_actions, ui_down }` |
 | `steam.input_manifest` | — | `{ plugin, ok, manifest?, error? }` |
 | `steam.deck` | — | `{ plugin, detected, cap_fps, power_cap_fps, power_reason, render_scale_factor, controller, glyph_family, keyboard_open, keyboard_failures }` |
@@ -259,13 +259,24 @@ Elided: `data.hint` (string 19099 chars).
 
 ### `steam.status`
 
-The shared Steam connection: running, offline, user id, app id, overlay state, Deck flag.
+The shared Steam connection: running, offline, user id, app id, overlay state, Deck flag, and the reason it is unavailable (built_without_steamworks, init_failed, or null).
 
 *Read, does not mutate.*
 
 No parameters.
 
-Result: `{ plugin, state, running, offline, user_id, app_id, overlay_open, steam_deck }`.
+Result: `{ plugin, state, reason, running, offline, user_id, app_id, overlay_open, steam_deck }`.
+
+`reason` is null while Steam is `Ready`. When `state` is `Unavailable` it says why:
+`built_without_steamworks` when the game was built without the Steamworks client (the `regia` feature
+`steamworks` is off), `init_failed` when the client is built in but Steam did not start it (Steam not running,
+no app id). A game Steam launched (`SteamAppId` or `SteamGameId` set) that reports `built_without_steamworks`
+needs `regia = { ..., features = ["steamworks"] }`; the log has one warning saying so.
+
+```json,ignore
+steam.status {}
+→ { "plugin": true, "state": "Unavailable", "reason": "built_without_steamworks", "running": false, "offline": false, "user_id": null, "app_id": null, "overlay_open": false, "steam_deck": false }
+```
 
 No error codes beyond the universal set.
 
@@ -283,7 +294,7 @@ Elided: `data.hint` (string 19127 chars).
 
 ## Workflow: see whether Steam input and the Deck preset are live
 
-1. `steam.status`. `F0008` means this host did not register the Steam extension. If its handler is registered but the Steam resource is absent, it succeeds with plugin false. A present resource with running false means Steam is unavailable; offline mode is reported separately by offline.
+1. `steam.status`. `F0008` means this host did not register the Steam extension. If its handler is registered but the Steam resource is absent, it succeeds with plugin false. A present resource with running false means Steam is unavailable, and `reason` says why (`built_without_steamworks`: rebuild with the `steamworks` feature); offline mode is reported separately by offline.
 2. When `plugin` is true, `steam.input` for the actions the manifest bound, and `steam.glyphs` with `family` and an `action` for the prompt labels.
 3. `steam.deck` says whether the process is on a Deck. `steam.deck_perf` is the preset in force.
 4. `steam.set_deck_preset` with `battery`, `balanced`, `performance` or `fsr1`. Off a Deck only the stored preset changes. An unknown name is `F0002`.

@@ -383,7 +383,7 @@ fn the_hw_height_variant_reads_the_filtered_view() {
 
 /// Terrain modules reach the GPU through `regia_render::wgsl_source`, which specialises
 /// texture parameters away: Mali's compiler (Pixel 6, r54p3) segfaults on `textureLoad`
-/// through one (`tex_height_at`). A raw `include_wgsl!` took the DO27 map down on the phone.
+/// through one (`tex_height_at`). A raw `include_wgsl!` took the partner map down on the phone.
 #[test]
 fn terrain_modules_are_mali_safe() {
     let gpu = include_str!("../src/gpu/mod.rs");

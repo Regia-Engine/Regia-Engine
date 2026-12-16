@@ -1,0 +1,68 @@
+[package]
+name = "regia_web_bridge"
+description = "Development-only agent bridge for browser games (spec 141 § 10, ADR-11328): the native devtools adapter (Chromium CDP, WebDriver) and the browser facade core behind window.regiaAgent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The browser facade's JavaScript export (`window.regiaAgent`, wasm32 only). Development packages turn it on
+# through the browser game host; a shipping package never does, and `audit_shipping_wasm` refuses a module
+# that carries it (ADR-11328).
+facade-js = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
+# Tests that need a real browser and its devtools endpoint (`REGIA_WEB_AGENT_CDP` / `REGIA_WEB_AGENT_WEBDRIVER`).
+# With this feature on, a missing runner FAILS the test; it never skips (spec 141 § 12).
+browser-tests = []
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# `seeing.screenshot` answers `png_base64` like the native method; pure Rust, already a runtime dependency.
+png = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The CDP client (a loopback WebSocket to the browser's devtools port); already the agent server's transport.
+tungstenite = { workspace = true }
+# The per-run bridge token: 256 bits from two v4 UUIDs (getrandom underneath); already a workspace dependency.
+uuid = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Window", "Location"] }
+
+# The browser probes (examples) only.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = [
+    "CanvasRenderingContext2d",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "ImageData",
+    "Location",
+    "Navigator",
+    "Window",
+] }
+
+# A development page with the facade, for the real-browser tests.
+[[example]]
+name = "bridge_probe"
+crate-type = ["cdylib"]
+required-features = ["facade-js"]
+
+# A shipping-profile page without it, for the shipping audit on a real module.
+[[example]]
+name = "ship_probe"
+crate-type = ["cdylib"]
+
+[[test]]
+name = "web_agent_browser"
+required-features = ["browser-tests"]

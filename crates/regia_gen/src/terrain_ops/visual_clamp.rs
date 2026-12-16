@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{OpGrid, TerrainOpError, gaussian_1d, require, widen};
 
-/// Settings of [`clamp_visual_to_sim`]. The defaults are DO27's values.
+/// Settings of [`clamp_visual_to_sim`]. The defaults are a partner game's values.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]

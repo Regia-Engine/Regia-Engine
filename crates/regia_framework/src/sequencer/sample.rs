@@ -7,7 +7,7 @@
 //! (ADR-268). [`Sequence::duration`] remembers its result in an atomic cache that is not part of
 //! the frame or of `.seq.ron`; a cache hit returns the same length the key fold would. A player
 //! advances a clock and feeds it here; applying the values to whatever the tracks' `target`s
-//! resolve to is the host's (the engine's is [`super::SequencePlayer`]).
+//! resolve to is the host's (the engine's is `super::SequencePlayer`).
 //!
 //! Version 2 (ADR-1880) adds three section channels. [`Sequence::sample_with`] follows
 //! sub-sequences through a [`SequenceLibrary`] and reports, besides the keyed values, the clip
@@ -36,9 +36,10 @@ use std::sync::Arc;
 use regia_app::prelude::{Resource, bevy_ecs};
 
 use super::asset::{
-    AudioSection, AudioSpatial, BoolKey, Channel, ClipSection, DEFAULT_WEIGHT, Ease, MAX_LOOP_DEPTH,
-    MAX_SUB_DEPTH, MAX_TREE_SECTIONS, MAX_TREE_SEQUENCES, MIN_LOOP_LENGTH, Marker, ScalarKey, Sequence,
-    SequenceError, SoundSource, SubRepeat, SubSection, Tangent, TimeScaleMode, Vec3Key, VideoTarget,
+    AudioSection, AudioSpatial, BoolKey, Channel, ClipSection, CurveExtrap, DEFAULT_WEIGHT, Ease,
+    MAX_LOOP_DEPTH, MAX_SUB_DEPTH, MAX_TREE_SECTIONS, MAX_TREE_SEQUENCES, MIN_LOOP_LENGTH, Marker, ScalarKey,
+    Sequence, SequenceError, SoundSource, SubRepeat, SubSection, Tangent, TimeScaleMode, Track, Vec3Key,
+    VideoTarget,
 };
 
 /// Most markers [`Sequence::flat_markers`] lists: looping sub-sequences repeat their markers once
@@ -180,6 +181,29 @@ pub struct SequenceFrame<'a> {
     pub sounds: Vec<SoundSample<'a>>,
     /// Every video section in effect (v4).
     pub videos: Vec<VideoSample<'a>>,
+    /// Every particle-effect section in effect (v7, ADR-14432).
+    pub effects: Vec<EffectSample<'a>>,
+}
+
+/// One particle-effect section in effect at an instant (v7, ADR-14432).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectSample<'a> {
+    /// The section's place in the tree: a `[track, section]` pair per level.
+    pub path: Vec<usize>,
+    /// The name of the track it is on.
+    pub track: &'a str,
+    /// Optional entity binding name, after sub-sequence renames (`None` when unbound).
+    pub target: Option<&'a str>,
+    /// The `.vfx.ron` asset path or library name.
+    pub effect: &'a str,
+    /// Deterministic simulation time in seconds (`offset + (time - start)`).
+    pub sim_time: f64,
+    /// Deterministic random seed for the simulation.
+    pub seed: u64,
+    /// Per-section scalar parameter overrides.
+    pub float_params: &'a BTreeMap<String, f32>,
+    /// Per-section RGBA color parameter overrides.
+    pub color_params: &'a BTreeMap<String, [f32; 4]>,
 }
 
 /// One video section in effect at an instant (v4).
@@ -666,12 +690,114 @@ fn sample_curve(keys: &(impl CurveKeys + ?Sized), c: usize, time: f32) -> Option
     })
 }
 
+/// Component `c` of a float or vec3 channel at `time` with pre/post extrapolation (v7, ADR-14432).
+fn sample_curve_extrap(
+    keys: &(impl CurveKeys + ?Sized),
+    c: usize,
+    time: f32,
+    pre: CurveExtrap,
+    post: CurveExtrap,
+) -> Option<f32> {
+    let n = keys.count();
+    if n == 0 {
+        return None;
+    }
+    if time.is_nan() {
+        return Some(keys.value(0, c));
+    }
+    let t0 = keys.time(0);
+    let t1 = keys.time(n - 1);
+    if time >= t0 && time <= t1 {
+        return sample_curve(keys, c, time);
+    }
+    let mode = if time < t0 { pre } else { post };
+    let first_slope = if n < 2 {
+        0.0
+    } else {
+        match keys.ease(0) {
+            Ease::Step => 0.0,
+            Ease::Bezier => resolved_slopes(keys, 0, c).1,
+            Ease::Linear | Ease::Smooth => secant(keys, 0, 1, c),
+        }
+    };
+    let last_slope = if n < 2 {
+        0.0
+    } else {
+        match keys.ease(n - 2) {
+            Ease::Step => 0.0,
+            Ease::Bezier => resolved_slopes(keys, n - 1, c).0,
+            Ease::Linear | Ease::Smooth => secant(keys, n - 2, n - 1, c),
+        }
+    };
+    let ends = regia_animation::curve::CurveEnds {
+        first_time: t0,
+        last_time: t1,
+        first_value: keys.value(0, c),
+        last_value: keys.value(n - 1, c),
+        first_slope,
+        last_slope,
+    };
+    let fallback = ends.first_value;
+    Some(regia_animation::curve::extrapolate(
+        time,
+        ends,
+        mode.to_curve_extrapolation(),
+        |t| sample_curve(keys, c, t).unwrap_or(fallback),
+    ))
+}
+
+impl Track {
+    /// Samples this track's channel at `time`, honoring [`pre_extrap`](Self::pre_extrap) and
+    /// [`post_extrap`](Self::post_extrap) on keyed float and vec3 channels (v7, ADR-14432).
+    #[must_use]
+    pub fn sample(&self, time: f32) -> ChannelValue {
+        if self.pre_extrap == CurveExtrap::Hold && self.post_extrap == CurveExtrap::Hold {
+            return self.keys.sample(time);
+        }
+        match &self.keys {
+            Channel::Float(keys) => ChannelValue::Float(
+                sample_curve_extrap(keys.as_slice(), 0, time, self.pre_extrap, self.post_extrap)
+                    .unwrap_or(0.0),
+            ),
+            Channel::Vec3(keys) => {
+                let mut out = [0.0; 3];
+                for (c, slot) in out.iter_mut().enumerate() {
+                    *slot = sample_curve_extrap(keys.as_slice(), c, time, self.pre_extrap, self.post_extrap)
+                        .unwrap_or(0.0);
+                }
+                ChannelValue::Vec3(out)
+            }
+            _ => self.keys.sample(time),
+        }
+    }
+
+    /// Samples component `component` (0 for float, 0..3 for vec3) at `time` with this track's
+    /// pre/post extrapolation (v7, ADR-14432).
+    #[must_use]
+    pub fn sample_component(&self, time: f32, component: usize) -> Option<f32> {
+        match &self.keys {
+            Channel::Float(keys) if component == 0 => {
+                sample_curve_extrap(keys.as_slice(), 0, time, self.pre_extrap, self.post_extrap)
+            }
+            Channel::Vec3(keys) if component < 3 => sample_curve_extrap(
+                keys.as_slice(),
+                component,
+                time,
+                self.pre_extrap,
+                self.post_extrap,
+            ),
+            _ => None,
+        }
+    }
+}
+
 impl Channel {
     /// The channel's value at `time`. Holds the first value before the first key and the last
     /// value after the last; `ease` on a key shapes the segment that starts at it (`Step` holds
     /// that key's value, `Bezier` follows the two keys' tangents). An empty channel (validation
-    /// rejects one) samples its kind's zero. Section channels (`Clip`, `Audio`, `Sub`) have no
-    /// value and sample as `Float(0.0)`; [`Sequence::sample_with`] reports them.
+    /// rejects one) samples its kind's zero. Section channels (`Clip`, `Audio`, `Sub`, `Video`,
+    /// `Event`, `Effect`) have no value and sample as `Float(0.0)`; [`Sequence::sample_with`]
+    /// reports them.
     #[must_use]
     pub fn sample(&self, time: f32) -> ChannelValue {
         match self {
@@ -690,7 +816,8 @@ impl Channel {
             | Channel::Audio(_)
             | Channel::Sub(_)
             | Channel::Video(_)
-            | Channel::Event(_) => ChannelValue::Float(0.0),
+            | Channel::Event(_)
+            | Channel::Effect(_) => ChannelValue::Float(0.0),
         }
     }
 
@@ -739,6 +866,7 @@ impl Channel {
             Channel::Sub(s) => latest(&mut s.iter().map(|s| s.end)),
             Channel::Video(s) => latest(&mut s.iter().map(|s| s.end)),
             Channel::Event(k) => latest(&mut k.iter().map(|k| k.time)),
+            Channel::Effect(s) => latest(&mut s.iter().map(|s| s.end)),
         }
     }
 }
@@ -1026,6 +1154,11 @@ fn duration_stamp(sequence: &Sequence) -> u64 {
                 keys.first().map(|k| k.time),
                 keys.last().map(|k| k.time),
             ),
+            Channel::Effect(sections) => pack(
+                sections.len(),
+                sections.first().map(|s| s.end),
+                latest_end(sections.iter().map(|s| s.end)),
+            ),
         };
         hash = mix_stamp(hash, count);
         hash = mix_stamp(hash, first);
@@ -1128,6 +1261,7 @@ impl Sequence {
             clips: Vec::new(),
             sounds: Vec::new(),
             videos: Vec::new(),
+            effects: Vec::new(),
         };
         let mut level = Level {
             renames: Vec::new(),
@@ -1143,6 +1277,40 @@ impl Sequence {
         frame
     }
 
+    /// `true` when `track` is active for sampling: `track.enabled` is true, none of its ancestor
+    /// [`super::asset::TrackFolder`]s are muted, and if any folder in [`Sequence::folders`] is
+    /// soloed, this track belongs to a soloed folder or descendant (v7, ADR-14432).
+    #[must_use]
+    pub fn track_is_active(&self, track: &Track) -> bool {
+        if !track.enabled {
+            return false;
+        }
+        if self.folders.is_empty() {
+            return true;
+        }
+        let any_solo = self.folders.iter().any(|f| f.solo);
+        let mut in_solo = false;
+        let mut cursor = track.folder.as_deref();
+        let mut steps = 0usize;
+        while let Some(name) = cursor {
+            if steps >= self.folders.len() {
+                break;
+            }
+            steps += 1;
+            let Some(folder) = self.folders.iter().find(|f| f.name == name) else {
+                break;
+            };
+            if folder.muted {
+                return false;
+            }
+            if folder.solo {
+                in_solo = true;
+            }
+            cursor = folder.parent.as_deref();
+        }
+        !any_solo || in_solo
+    }
+
     fn sample_level<'a>(
         &'a self,
         time: f64,
@@ -1153,7 +1321,7 @@ impl Sequence {
     ) {
         let local = time as f32;
         for (index, track) in self.tracks.iter().enumerate() {
-            if !track.enabled {
+            if !self.track_is_active(track) {
                 continue;
             }
             match &track.keys {
@@ -1162,7 +1330,7 @@ impl Sequence {
                     name: &track.name,
                     target: renamed(&track.target, &level.renames),
                     property: &track.property,
-                    value: track.keys.sample(local),
+                    value: track.sample(local),
                     depth: level.depth,
                 }),
                 Channel::Clip(sections) => {
@@ -1249,6 +1417,33 @@ impl Sequence {
                 }
                 // Event keys fire from the player's clock (`SequenceEventFired`); they sample nothing.
                 Channel::Event(_) => {}
+                Channel::Effect(sections) => {
+                    for (i, s) in sections.iter().enumerate() {
+                        let (start, end) = (f64::from(s.start), f64::from(s.end));
+                        let holds = frame.finished
+                            && in_effect(s.start, s.end, time, sections.iter().map(|o| o.start));
+                        if !(time >= start && time < end) && !holds {
+                            continue;
+                        }
+                        let mut path = level.path.clone();
+                        path.extend([index, i]);
+                        let target = if track.target.is_empty() {
+                            None
+                        } else {
+                            Some(renamed(&track.target, &level.renames))
+                        };
+                        frame.effects.push(EffectSample {
+                            path,
+                            track: &track.name,
+                            target,
+                            effect: &s.effect,
+                            sim_time: s.sim_time(time),
+                            seed: s.seed,
+                            float_params: &s.float_params,
+                            color_params: &s.color_params,
+                        });
+                    }
+                }
                 Channel::Sub(sections) => {
                     let Some(library) = library else { continue };
                     if level.depth >= MAX_SUB_DEPTH {
@@ -1661,6 +1856,42 @@ impl Sequence {
                     *budget -= 1;
                     stack.push(&s.sequence);
                     let found = sub.video_in_tree(library, stack, budget);
+                    stack.pop();
+                    found
+                }),
+                _ => false,
+            })
+    }
+
+    /// `true` when an enabled track holds particle-effect sections (v7), through the sub-sequences
+    /// `library` holds.
+    #[must_use]
+    pub fn has_effect_sections(&self, library: Option<&SequenceLibrary>) -> bool {
+        let mut budget = MAX_TREE_SECTIONS;
+        self.effect_in_tree(library, &mut Vec::new(), &mut budget)
+    }
+
+    fn effect_in_tree<'a>(
+        &'a self,
+        library: Option<&'a SequenceLibrary>,
+        stack: &mut Vec<&'a str>,
+        budget: &mut usize,
+    ) -> bool {
+        self.tracks
+            .iter()
+            .filter(|t| t.enabled)
+            .any(|track| match &track.keys {
+                Channel::Effect(_) => true,
+                Channel::Sub(sections) if stack.len() < MAX_SUB_DEPTH => sections.iter().any(|s| {
+                    let Some(sub) = library.and_then(|l| l.get(&s.sequence)) else {
+                        return false;
+                    };
+                    if *budget == 0 || stack.contains(&s.sequence.as_str()) {
+                        return false;
+                    }
+                    *budget -= 1;
+                    stack.push(&s.sequence);
+                    let found = sub.effect_in_tree(library, stack, budget);
                     stack.pop();
                     found
                 }),
@@ -2377,6 +2608,9 @@ mod tests {
             keys,
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }
     }
 
@@ -2463,6 +2697,9 @@ mod tests {
                 keys: Channel::Video(vec![screen, VideoSection::new("movies/b.webm", 3.0, 4.0)]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };
@@ -2491,6 +2728,9 @@ mod tests {
                 keys: Channel::Sub(vec![section]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };
@@ -3119,6 +3359,9 @@ mod tests {
                 keys: Channel::Float(keys),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             vec![],
         );

@@ -3,7 +3,7 @@
 //!
 //! A probe face is an LDR frame (no post stack), and the LUT sky only draws into the HDR
 //! target, so before the fix a capture on Mars drew the analytic Earth sky (blue zenith) and
-//! swapped the shared IBL for the procedural Earth one: every probe DO27 captured on
+//! swapped the shared IBL for the procedural Earth one: every probe a partner game captured on
 //! Switchbacks held a blue sky, which the stochastic SSR's probe fallback then put on Mars
 //! rock and armor.
 

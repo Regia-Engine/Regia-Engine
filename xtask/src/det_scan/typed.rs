@@ -38,10 +38,34 @@ use std::thread;
 
 use anyhow::{Context, Result};
 
+use super::carry::{CarryContext, CarryEntry, TargetKeyInput, WorkspaceGraph, collect_recorded_inputs};
 use super::{
     Allow, Closure, FAST_MATH, FORBIDDEN_METHODS, Finding, GLAM_TRIG, Report, allow_for, blank_source,
     math_bypass_scope, package_name, rel_path,
 };
+
+/// Subdirectory inside the workspace target directory reserved for the typed pass's
+/// `RUSTC_BOOTSTRAP=1` artifacts and carry store (ADR-15561).
+pub(super) const TYPED_TARGET_SUBDIR: &str = "det-scan-typed";
+
+/// Controls for [`scan_typed_with_options`] (ADR-15561).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedOptions {
+    /// Reuse sealed clean target passes when all static and recorded inputs are unchanged.
+    pub carry: bool,
+    /// Optional base cargo target directory override (defaults to cargo's resolved target dir).
+    /// The typed pass compiles into `<base>/det-scan-typed`.
+    pub target_dir: Option<PathBuf>,
+}
+
+impl Default for TypedOptions {
+    fn default() -> Self {
+        Self {
+            carry: true,
+            target_dir: None,
+        }
+    }
+}
 
 /// What the typed pass linted (the `typed` object of the JSON report).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -57,6 +81,8 @@ pub struct TypedStats {
     pub expressions: usize,
     /// The function uses the rules looked at: calls, and functions passed as values.
     pub calls: usize,
+    /// How many of `targets` were satisfied from the sealed carry store without invoking `cargo rustc`.
+    pub carried_targets: usize,
 }
 
 impl TypedStats {
@@ -69,6 +95,7 @@ impl TypedStats {
             "bodies": self.bodies,
             "expressions": self.expressions,
             "calls": self.calls,
+            "carried_targets": self.carried_targets,
         })
     }
 }
@@ -132,12 +159,43 @@ const HASH_ITERATOR_TYPES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Returns the isolated target directory used by the typed pass (`<target>/det-scan-typed`,
+/// ADR-15561). Isolating `RUSTC_BOOTSTRAP=1` invocations keeps build-script fingerprints in the
+/// workspace's main target directory (`proc-macro2`, `thiserror`) untouched.
+#[must_use]
+pub fn typed_target_directory(root: &Path) -> Option<PathBuf> {
+    target_directory(root).map(|dir| isolated_typed_target(&dir))
+}
+
+fn isolated_typed_target(base: &Path) -> PathBuf {
+    if base.file_name().is_some_and(|n| n == TYPED_TARGET_SUBDIR) {
+        base.to_path_buf()
+    } else {
+        base.join(TYPED_TARGET_SUBDIR)
+    }
+}
+
 /// Adds the typed pass over `closure` to `report`, which already holds the lexical findings.
 ///
 /// A finding the lexical pass has at the same file, line and rule is not repeated, a line a `[[pin]]`
 /// row names is left to the lexical pass, and every other finding takes a reasoned waiver on its
 /// line or the line above. A crate that does not compile is a closure problem.
 pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result<()> {
+    let env_no_carry = std::env::var_os("REGIA_DET_SCAN_NO_CARRY").is_some_and(|v| v == "1");
+    let options = TypedOptions {
+        carry: !env_no_carry,
+        ..TypedOptions::default()
+    };
+    scan_typed_with_options(root, closure, report, &options)
+}
+
+/// Runs [`scan_typed`] with explicit [`TypedOptions`] (carry control and optional base target dir).
+pub fn scan_typed_with_options(
+    root: &Path,
+    closure: &Closure,
+    report: &mut Report,
+    options: &TypedOptions,
+) -> Result<()> {
     // (crate directory, the module row's path when the crate is not lockstep as a whole)
     let mut units: Vec<(String, Option<Vec<String>>)> = closure
         .crates
@@ -168,12 +226,29 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
     // The compiler prints a build script's output under the resolved root (`/private/var/..` on
     // macOS when the root was given as `/var/..`), so both spellings map to the same relative path.
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+
+    let graph = WorkspaceGraph::load(root, options.target_dir.as_deref());
+    let base_target = options
+        .target_dir
+        .clone()
+        .or_else(|| graph.as_ref().map(|g| g.target_directory.clone()))
+        .or_else(|| target_directory(root));
+    let typed_target = base_target.as_deref().map(isolated_typed_target);
+
     // `CARGO_TARGET_DIR` or `build.target-dir` can put build-script output outside the root; such a
     // file keeps its absolute name, and its source (and waivers) are read from the target directory.
-    let build_dirs = target_directory(root).map_or_else(Vec::new, |dir| {
+    let mut build_dirs = Vec::new();
+    for dir in base_target.iter().chain(typed_target.iter()) {
+        build_dirs.push(dir.clone());
         let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        vec![dir, canonical]
-    });
+        if !build_dirs.contains(&canonical) {
+            build_dirs.push(canonical);
+        }
+    }
+
+    let mut carry_ctx = typed_target
+        .as_deref()
+        .and_then(|tt| CarryContext::load(root, tt, closure));
 
     for (dir, under) in &units {
         let Some(name) = package_name(&root.join(dir)) else {
@@ -182,11 +257,16 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
             ));
             continue;
         };
-        let targets = match targets(&root.join(dir)) {
-            Ok(targets) => targets,
-            Err(error) => {
-                report.problems.push(format!("typed pass: `{dir}`: {error:#}"));
-                continue;
+        let pkg_dir = root.join(dir);
+        let targets = if let Some(pkg) = graph.as_ref().and_then(|g| g.package_at(&pkg_dir)) {
+            pkg.targets.clone()
+        } else {
+            match targets(&pkg_dir) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    report.problems.push(format!("typed pass: `{dir}`: {error:#}"));
+                    continue;
+                }
             }
         };
         if targets.is_empty() {
@@ -195,18 +275,55 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
             ));
             continue;
         }
+        let transitive_pkgs = graph.as_ref().and_then(|g| g.transitive_local_packages(&pkg_dir));
         let mut first = true;
         for target in &targets {
+            let entry_id = format!("{dir}::{}", target.label());
+            let carry_key = match (
+                carry_ctx.as_mut(),
+                base_target.as_deref(),
+                transitive_pkgs.as_deref(),
+            ) {
+                (Some(ctx), Some(base), Some(pkgs)) => ctx.target_key(&TargetKeyInput {
+                    root,
+                    base_target: base,
+                    dir,
+                    package_name: &name,
+                    target,
+                    under: under.as_deref(),
+                    transitive_pkgs: pkgs,
+                }),
+                _ => None,
+            };
+
+            if options.carry
+                && let (Some(ctx), Some(key)) = (carry_ctx.as_ref(), carry_key.as_deref())
+                && let Some(cached) = ctx.lookup(root, &entry_id, key)
+            {
+                report.typed.targets += 1;
+                report.typed.carried_targets += 1;
+                report.typed.bodies += cached.bodies;
+                report.typed.expressions += cached.expressions;
+                report.typed.calls += cached.calls;
+                if first {
+                    report.typed.packages.push(dir.clone());
+                    first = false;
+                }
+                continue;
+            }
+
             let mut reader = Reader::new(under.clone(), math_module);
             reader.bypass = bypass.clone();
-            if let Err(error) = dump(root, &name, target, &mut |line| reader.line(line)) {
+            if let Err(error) = dump(root, &name, target, typed_target.as_deref(), &mut |line| {
+                reader.line(line)
+            }) {
                 report.problems.push(format!(
                     "typed pass: `{dir}` {} did not lint: {error}",
                     target.label()
                 ));
                 continue;
             }
-            let (hits, stats) = reader.finish();
+            let (hits, stats, span_files) = reader.finish_with_files();
             if stats.bodies == 0 {
                 report.problems.push(format!(
                     "typed pass: `{dir}` {} printed no typed tree (is the pinned toolchain installed?)",
@@ -231,6 +348,7 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
                 report.typed.packages.push(dir.clone());
                 first = false;
             }
+            let mut target_had_finding = false;
             for hit in hits {
                 let Hit {
                     file,
@@ -241,6 +359,7 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
                 } = hit;
                 let file = rooted(root, &canonical_root, &file);
                 if seen.contains(&(file.clone(), line, rule)) {
+                    target_had_finding = true;
                     continue;
                 }
                 let source = sources
@@ -277,6 +396,7 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
                     continue; // the lexical pass matched the pin once already
                 }
                 if matches!(allow, Allow::NoReason) {
+                    target_had_finding = true;
                     let key = (file.clone(), line, "allow_without_reason");
                     if seen.insert(key.clone()) {
                         report.findings.push(Finding {
@@ -289,17 +409,47 @@ pub fn scan_typed(root: &Path, closure: &Closure, report: &mut Report) -> Result
                     }
                 }
                 // A second target that compiles the same file reports the same line once.
-                if !matches!(allow, Allow::Waived) && seen.insert((file.clone(), line, rule)) {
-                    report.findings.push(Finding {
-                        file,
-                        line,
-                        rule,
-                        what,
-                        text,
-                    });
+                if !matches!(allow, Allow::Waived) {
+                    target_had_finding = true;
+                    if seen.insert((file.clone(), line, rule)) {
+                        report.findings.push(Finding {
+                            file,
+                            line,
+                            rule,
+                            what,
+                            text,
+                        });
+                    }
                 }
             }
+
+            if !target_had_finding
+                && let (Some(ctx), Some(key), Some(tt), Some(pkgs)) = (
+                    carry_ctx.as_mut(),
+                    carry_key,
+                    typed_target.as_deref(),
+                    transitive_pkgs.as_deref(),
+                )
+                && let Some(recorded) = collect_recorded_inputs(root, &canonical_root, tt, &span_files, pkgs)
+            {
+                ctx.record(
+                    entry_id,
+                    CarryEntry {
+                        key,
+                        bodies: stats.bodies,
+                        expressions: stats.expressions,
+                        calls: stats.calls,
+                        recorded_files: recorded.files,
+                        recorded_dirs: recorded.dirs,
+                        recorded_env_vars: recorded.env_vars,
+                    },
+                );
+            }
         }
+    }
+
+    if let Some(ctx) = carry_ctx.as_mut() {
+        ctx.save();
     }
     Ok(())
 }
@@ -385,7 +535,7 @@ fn crate_dir(root: &Path, path: &Path) -> Option<PathBuf> {
 
 /// A crate target the typed pass lints.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
+pub(super) enum Target {
     /// The library.
     Lib,
     /// One binary, by name.
@@ -402,7 +552,7 @@ impl Target {
     }
 
     /// The target's name in a report line.
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         match self {
             Target::Lib => "lib".to_owned(),
             Target::Bin(name) => format!("bin `{name}`"),
@@ -496,12 +646,18 @@ fn dump(
     root: &Path,
     package: &str,
     target: &Target,
+    typed_target: Option<&Path>,
     line: &mut dyn FnMut(&str),
 ) -> std::result::Result<(), String> {
-    let mut command = Command::new("cargo");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
     command.arg("rustc").arg("--offline").current_dir(root);
     if root.join("Cargo.lock").is_file() {
         command.arg("--locked");
+    }
+    if let Some(dir) = typed_target {
+        command.arg("--target-dir").arg(dir);
+        command.env("CARGO_TARGET_DIR", dir);
     }
     command.arg("-p").arg(package).args(target.args());
     // No `--color`: cargo hands rustc `--error-format=json`, and rustc refuses both. The dump is plain text.
@@ -697,6 +853,8 @@ struct Reader {
     pending_sorts: Vec<PendingSort>,
     /// The closure bodies whose comparator calls `partial_cmp`.
     partial_cmp: BTreeSet<String>,
+    /// All source files observed in expression spans during the dump.
+    span_files: BTreeSet<String>,
     stats: TypedStats,
 }
 
@@ -711,6 +869,7 @@ impl Reader {
             hits: Vec::new(),
             pending_sorts: Vec::new(),
             partial_cmp: BTreeSet::new(),
+            span_files: BTreeSet::new(),
             stats: TypedStats::default(),
         }
     }
@@ -834,6 +993,7 @@ impl Reader {
         let Some(span) = span else {
             return;
         };
+        self.span_files.insert(normalize_path(&span.file));
         let expr = Expr {
             kind: st.kind,
             def: st.ty_def.or(st.kind_def),
@@ -1015,14 +1175,25 @@ impl Reader {
     }
 
     /// Ends the last body, resolves the deferred sorts and hands over the hits and the stats.
-    fn finish(mut self) -> (Vec<Hit>, TypedStats) {
+    #[cfg(test)]
+    fn finish(self) -> (Vec<Hit>, TypedStats) {
+        let (hits, stats, _) = self.finish_with_files();
+        (hits, stats)
+    }
+
+    /// Ends the last body, resolves deferred sorts, and returns hits, stats, and all observed span files.
+    fn finish_with_files(mut self) -> (Vec<Hit>, TypedStats, BTreeSet<String>) {
         self.end_body();
         for sort in std::mem::take(&mut self.pending_sorts) {
             if self.partial_cmp.contains(&sort.closure) {
                 self.push("float_sort", "partial_cmp sort comparator".to_owned(), &sort.span);
             }
         }
-        (std::mem::take(&mut self.hits), self.stats)
+        (
+            std::mem::take(&mut self.hits),
+            self.stats,
+            std::mem::take(&mut self.span_files),
+        )
     }
 }
 

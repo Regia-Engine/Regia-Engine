@@ -7,8 +7,8 @@
 //!
 //! The state-tree editor panel (`regia_editor::state_tree_editor`) and the `ai.statetree_*` file
 //! methods both use this module, so a tree edited in the panel and one edited over the protocol go
-//! through the same code. The `.statetree.ron` shape is unchanged (format version 2): this module
-//! only reads and writes the existing [`StateTreeDef`].
+//! through the same code. [`to_canonical_ron`] writes the current version number;
+//! [`to_canonical_ron_version`] preserves an opened file's version when its contents fit it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -544,7 +544,7 @@ fn structure_issues(
     }
 }
 
-/// Parses `.statetree.ron` text (a version 1 file reads as version 2).
+/// Parses `.statetree.ron` text, migrating supported older files to the current version in memory.
 ///
 /// # Errors
 ///
@@ -579,8 +579,29 @@ fn finite(value: f32, what: &str) -> Result<f32, StEditError> {
 ///
 /// A number is not finite (RON cannot hold it): code `bad_value`.
 pub fn to_canonical_ron(def: &StateTreeDef) -> Result<String, StEditError> {
+    to_canonical_ron_version(def, STATE_TREE_FORMAT_VERSION)
+}
+
+/// Writes `def` like [`to_canonical_ron`], at least at `format_version`.
+///
+/// A save of a file opened at an older version passes that version to preserve it. If newer
+/// fields are present, the written version is promoted to [`StateTreeDef::minimum_format_version`].
+/// A version outside [`STATE_TREE_MIN_FORMAT_VERSION`]..=[`STATE_TREE_FORMAT_VERSION`] is
+/// refused (`bad_value`).
+///
+/// # Errors
+///
+/// A number is not finite, or `format_version` is not a version this build writes.
+pub fn to_canonical_ron_version(def: &StateTreeDef, format_version: u32) -> Result<String, StEditError> {
+    if !(STATE_TREE_MIN_FORMAT_VERSION..=STATE_TREE_FORMAT_VERSION).contains(&format_version) {
+        return Err(StEditError::new(
+            "bad_value",
+            format!("format version {format_version} is not written by this build"),
+        ));
+    }
+    let format_version = format_version.max(def.minimum_format_version());
     let mut out = String::new();
-    let _ = writeln!(out, "(\n    format_version: {STATE_TREE_FORMAT_VERSION},");
+    let _ = writeln!(out, "(\n    format_version: {format_version},");
     if !def.description.is_empty() {
         let _ = writeln!(out, "    description: {},", ron_of(&def.description)?);
     }
@@ -644,6 +665,13 @@ fn write_state(out: &mut String, s: &StateDef) -> Result<(), StEditError> {
             parts.push(format!("{}: {}", ron_of(key)?, ron_of(literal)?));
         }
         let _ = writeln!(out, "            enter_set: {{{}}},", parts.join(", "));
+    }
+    if !s.enter_bind.is_empty() {
+        let mut parts = Vec::with_capacity(s.enter_bind.len());
+        for (key, binding) in &s.enter_bind {
+            parts.push(format!("{}: {}", ron_of(key)?, ron_of(binding)?));
+        }
+        let _ = writeln!(out, "            enter_bind: {{{}}},", parts.join(", "));
     }
     if s.weight != 1.0 {
         let _ = writeln!(

@@ -38,8 +38,10 @@ pub use broad::{CellBounds, OrderedPairs, SortedCellBroadphase};
 pub use pair::PairContact;
 pub use pool::{Apart, Ball, Geom, GeomPool, Skips, WorldPart};
 pub use response::{
-    ContactHooks, ContactPolicy, ContactRecord, ContactSolver, NoHooks, PairFilter, ResponseParams,
-    ResponseRule, StepParams,
+    ContactHooks, ContactPolicy, ContactRecord, ContactSolver, GroundImpactKind, HeadOnCone, HullSatAllow,
+    HullSatBody, HullSatDamage, HullSatMeta, HullSatParams, HullSatSolver, HullSatStats, HullSatWorld,
+    ImpactDamageCurve, ImpactDamageKind, ImpactDamageParams, ImpactStats, NoHooks, PairFilter, PairMaterial,
+    RecentRelief, ResponseParams, ResponseRule, StepParams,
 };
 pub use sat::{
     DEFAULT_MAX_SEPARATORS, DEFAULT_MAX_SUPPORT_PAIRS, OverlapMemo, PairMemo, SeparatingAxis, Separator,

@@ -17,7 +17,7 @@
 //! 3. Each cooked mouth becomes an open named hole of the terrain's [`HolesMask`] (its lattice rings) and a
 //!    [`LayerMouth`] of a [`TerrainMeshLayers`], whose [`TerrainMeshLayers::lattice_hole_cut`] is the
 //!    lattice cut the terrain draw discards (ADR-8470): the same cut the sim's ground has.
-//! 4. The presentation triangles become one mesh per passage (flat normals, box-projected UVs); the
+//! 4. The presentation triangles become one mesh per cooked section (flat normals, box-projected UVs); the
 //!    tube and gallery centrelines get a point light every `lights.spacing_m`.
 //!
 //! The host ([`crate::app`]) puts the holes and the lattice cut on the terrain draw, keeps the scatter out
@@ -25,6 +25,7 @@
 //! portal cull drops the outdoor terrain and scatter seen from inside a sealed tube) and spawns the
 //! [`TerrainMeshLayers`] for the agent's `terrain.*` cooked-geometry methods.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,7 +52,7 @@ pub const TUNNELS_DIR: &str = "tunnels";
 pub const TUNNELS_FILE_VERSION: u32 = 1;
 /// Largest tunnel input file read (the document, the passages file, `tunnels.ron`), bytes.
 pub const MAX_TUNNEL_FILE_BYTES: u64 = 16 << 20;
-/// Samples a side of the Stage A sampler the layout's opening heights are read from (DO27's 5 m sim grid
+/// Samples a side of the Stage A sampler the layout's opening heights are read from (a partner game's 5 m sim grid
 /// over a 1280 m map).
 pub const SAMPLER_SIDE: usize = 256;
 /// The Stage A sampler's raw count of height zero (`TerrainSampler::with_zero_counts`).
@@ -178,13 +179,16 @@ pub struct MouthSummary {
     pub centre: [f32; 3],
 }
 
-/// One tube mesh: the presentation triangles of one passage of one layer.
+/// One tube mesh: the presentation triangles of one cooked section of one layer.
 #[derive(Clone)]
 pub struct TubeMesh {
-    /// `<layer>/<passage>`.
+    /// `<layer>/<passage>`; several section meshes can share this name.
     pub name: String,
     /// Flat-shaded triangles, world metres.
     pub mesh: Arc<CpuMesh>,
+    /// The cooked section's visibility-cell ID. A passage can span several sections, so each mesh
+    /// contains only triangles from this cell. `None` for unassigned geometry, which draws in every cell.
+    pub cell: Option<u16>,
 }
 
 /// What [`load_tunnels`] built.
@@ -285,7 +289,7 @@ pub fn ground_input(map: &TerrainMap, file: &TunnelsFile, path: &Path) -> Result
 }
 
 /// The Stage A sampler the layout reads its opening heights from: [`SAMPLER_SIDE`]² samples of the scene
-/// heightfield at DO27's `i / n` grid, `HEIGHT_METERS_PER_COUNT` a count.
+/// heightfield at a partner game's `i / n` grid, `HEIGHT_METERS_PER_COUNT` a count.
 #[must_use]
 pub fn stage_a_sampler(map: &TerrainMap) -> TerrainSampler {
     let width = map.world_width();
@@ -427,12 +431,9 @@ pub fn load_tunnels(dir: &Path, map: &TerrainMap) -> Result<Option<TunnelsPlan>,
     let mut meshes = Vec::new();
     let mut triangles = 0;
     for layer in &presentation.layers {
-        for (name, mesh) in passage_meshes(layer) {
-            triangles += mesh.indices.len() / 3;
-            meshes.push(TubeMesh {
-                name,
-                mesh: Arc::new(mesh),
-            });
+        for mesh in section_meshes(layer, &out.file.canonical, &viscells) {
+            triangles += mesh.mesh.indices.len() / 3;
+            meshes.push(mesh);
         }
     }
     let mut lights = Vec::new();
@@ -543,12 +544,76 @@ fn hash01(p: [i32; 3]) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
+/// Groups render triangles by their canonical source face's section, whose visibility cell is `id + 1`.
+/// Passage names are not cell identities: several sections of a long passage share the same name.
+fn section_meshes(
+    layer: &LayerRender,
+    canonical: &regia_world_geom::cooked::WorldGeomCooked,
+    viscells: &VisCells,
+) -> Vec<TubeMesh> {
+    // Sealing compacts canonical indices after presentation generation. Match integer geometry,
+    // subdivided with the same rounding, rather than joining the two different face index spaces.
+    let mut cells_by_triangle = BTreeMap::new();
+    for tile in &canonical.tiles {
+        for triangle in tile
+            .triangles
+            .iter()
+            .filter(|triangle| triangle.layer == layer.layer)
+        {
+            let cell = triangle
+                .section
+                .and_then(|section| section.checked_add(1))
+                .filter(|cell| viscells.index_of(*cell).is_some());
+            let world = triangle
+                .v
+                .map(|[x, y, z]| [x + tile.origin_mm[0], y, z + tile.origin_mm[1]]);
+            for piece in regia_world_geom::render::subdivide_face(&world, layer.subdivision) {
+                cells_by_triangle
+                    .entry(triangle_key(piece))
+                    .and_modify(|existing| {
+                        if *existing != cell {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(cell);
+            }
+        }
+    }
+    let triangles = layer.triangles_mm();
+    let mut groups: BTreeMap<Option<u16>, Vec<usize>> = BTreeMap::new();
+    for (index, triangle) in triangles.iter().enumerate() {
+        let cell = cells_by_triangle.get(&triangle_key(*triangle)).copied().flatten();
+        groups.entry(cell).or_default().push(index);
+    }
+    groups
+        .into_iter()
+        .map(|(cell, indices)| {
+            let name = cell.and_then(|cell| viscells.index_of(cell)).map_or_else(
+                || format!("{}/rest", layer.id),
+                |index| viscells.cells[index].name.clone(),
+            );
+            TubeMesh {
+                name,
+                mesh: Arc::new(tube_mesh(
+                    layer,
+                    indices.into_iter().map(|index| triangles[index]),
+                )),
+                cell,
+            }
+        })
+        .collect()
+}
+
+/// Exact triangle identity independent of winding and starting vertex.
+fn triangle_key(mut vertices: [[i32; 3]; 3]) -> [[i32; 3]; 3] {
+    vertices.sort_unstable();
+    vertices
+}
+
 /// One flat-shaded mesh per passage range of `layer` (`<layer>/<passage>`); triangles outside every range
 /// (none in a valid section) go to `<layer>/rest`.
 #[must_use]
 pub fn passage_meshes(layer: &LayerRender) -> Vec<(String, CpuMesh)> {
-    let tile = f32::from_bits(layer.uv_tile_m_bits);
-    let tile = if tile.is_finite() && tile > 0.0 { tile } else { 4.0 };
     let triangles = layer.triangles_mm();
     let mut covered = vec![false; triangles.len()];
     let mut ranges: Vec<(String, std::ops::Range<usize>)> = Vec::new();
@@ -561,23 +626,9 @@ pub fn passage_meshes(layer: &LayerRender) -> Vec<(String, CpuMesh)> {
     let rest: Vec<usize> = (0..triangles.len()).filter(|i| !covered[*i]).collect();
     let mut out = Vec::new();
     let mut build = |name: String, indices: &mut dyn Iterator<Item = usize>| {
-        let mut vertices = Vec::new();
-        for i in indices {
-            let t = triangles[i];
-            let p = t.map(m);
-            let a = regia_core::math::Vec3::from_array(p[1]) - regia_core::math::Vec3::from_array(p[0]);
-            let b = regia_core::math::Vec3::from_array(p[2]) - regia_core::math::Vec3::from_array(p[0]);
-            let n = a.cross(b).normalize_or_zero().to_array();
-            for (k, q) in p.iter().enumerate() {
-                let mut v = LabVertex::from_pos_normal_uv(*q, n, box_uv(*q, n, tile));
-                let s = 0.8 + 0.2 * hash01(t[k]);
-                v.color = [s, s, s, 1.0];
-                vertices.push(v);
-            }
-        }
-        if !vertices.is_empty() {
-            let indices = (0..vertices.len() as u32).collect();
-            out.push((name, CpuMesh { vertices, indices }));
+        let mesh = tube_mesh(layer, indices.map(|i| triangles[i]));
+        if !mesh.vertices.is_empty() {
+            out.push((name, mesh));
         }
     };
     for (name, mut range) in ranges {
@@ -585,4 +636,86 @@ pub fn passage_meshes(layer: &LayerRender) -> Vec<(String, CpuMesh)> {
     }
     build(format!("{}/rest", layer.id), &mut rest.into_iter());
     out
+}
+
+/// Flat normals, box UVs and position-based color for any partition of a layer's triangles.
+fn tube_mesh(layer: &LayerRender, triangles: impl Iterator<Item = [[i32; 3]; 3]>) -> CpuMesh {
+    let tile = f32::from_bits(layer.uv_tile_m_bits);
+    let tile = if tile.is_finite() && tile > 0.0 { tile } else { 4.0 };
+    let mut vertices = Vec::new();
+    for t in triangles {
+        let p = t.map(m);
+        let a = regia_core::math::Vec3::from_array(p[1]) - regia_core::math::Vec3::from_array(p[0]);
+        let b = regia_core::math::Vec3::from_array(p[2]) - regia_core::math::Vec3::from_array(p[0]);
+        let n = a.cross(b).normalize_or_zero().to_array();
+        for (k, q) in p.iter().enumerate() {
+            let mut v = LabVertex::from_pos_normal_uv(*q, n, box_uv(*q, n, tile));
+            let s = 0.8 + 0.2 * hash01(t[k]);
+            v.color = [s, s, s, 1.0];
+            vertices.push(v);
+        }
+    }
+    let indices = (0..vertices.len() as u32).collect();
+    CpuMesh { vertices, indices }
+}
+
+/// The interior shading volumes of the indoor cells: every non-outdoor cell box becomes axis-aligned
+/// [`regia_render::InteriorVolume`]s at the exposure-safe floor (ADR-034). While the eye is in one, the
+/// renderer shades every surface inside any of the slices nearest the eye as interior (up to
+/// [`regia_render::MAX_INTERIOR_SHADE_VOLUMES`], ADR-14801), so a passage seen down its length takes no
+/// sky light past the eye's own slice; slices further away than that keep the sky.
+/// [`regia_render::InteriorVolume`] is axis-aligned and a cell box is oriented, so a box is cut into
+/// slices along its longer horizontal axis, each no longer than the box is wide, and each slice becomes
+/// the bounds of its corners: a diagonal tube's volumes then overhang it by at most about its width
+/// instead of covering its whole bounding rectangle.
+#[must_use]
+pub fn interior_volumes(viscells: &VisCells) -> Vec<regia_render::InteriorVolume> {
+    /// Slices per box at most, so a degenerate (zero-width) box cannot ask for an unbounded count.
+    const MAX_SLICES: usize = 64;
+    let mut volumes = Vec::new();
+    for cell in viscells
+        .cells
+        .iter()
+        .filter(|cell| cell.id != regia_render::viscells::OUTDOOR_CELL)
+    {
+        for bounds in &cell.bounds {
+            let [hx, hy, hz] = bounds.half_extents;
+            if !(hx > 0.0 && hy > 0.0 && hz > 0.0) {
+                continue;
+            }
+            let (long_x, long, short) = if hx >= hz { (true, hx, hz) } else { (false, hz, hx) };
+            let slices = ((long / short).ceil() as usize).clamp(1, MAX_SLICES);
+            let step = 2.0 * long / slices as f32;
+            let (s, c) = bounds.rotation_radians.sin_cos();
+            for k in 0..slices {
+                let offset = -long + step * (k as f32 + 0.5);
+                let (lx, lz) = if long_x { (offset, 0.0) } else { (0.0, offset) };
+                let slice = regia_render::viscells::CellBox {
+                    center: [
+                        bounds.center[0] + c * lx + s * lz,
+                        bounds.center[1],
+                        bounds.center[2] - s * lx + c * lz,
+                    ],
+                    half_extents: if long_x {
+                        [step * 0.5, hy, hz]
+                    } else {
+                        [hx, hy, step * 0.5]
+                    },
+                    rotation_radians: bounds.rotation_radians,
+                };
+                let corners = slice.corners();
+                let mut lo = corners[0];
+                let mut hi = corners[0];
+                for p in &corners[1..] {
+                    lo = lo.min(*p);
+                    hi = hi.max(*p);
+                }
+                volumes.push(regia_render::InteriorVolume::with_floor(
+                    ((lo + hi) * 0.5).to_array(),
+                    ((hi - lo) * 0.5).to_array(),
+                ));
+            }
+        }
+    }
+    volumes
 }

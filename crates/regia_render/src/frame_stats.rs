@@ -881,17 +881,20 @@ static UPLOAD_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Bytes the staging belt wrote this frame (per-frame instance, uniform and draw data).
 pub(crate) fn note_belt_upload(bytes: u64) {
     UPLOAD_SPLIT[0].fetch_add(bytes, Ordering::Relaxed);
+    crate::encode_counters::note_belt(bytes);
 }
 
 /// Bytes written to textures (streaming levels, bakes).
 pub(crate) fn note_texture_upload(bytes: u64) {
     UPLOAD_SPLIT[1].fetch_add(bytes, Ordering::Relaxed);
+    crate::encode_counters::note_texture(bytes);
 }
 
 /// A mesh uploaded to the renderer's cache: its vertex + index bytes and the buffers created.
 pub(crate) fn note_mesh_upload(bytes: u64, buffers: u64) {
     UPLOAD_SPLIT[2].fetch_add(bytes, Ordering::Relaxed);
     UPLOAD_SPLIT[3].fetch_add(buffers, Ordering::Relaxed);
+    crate::encode_counters::note_mesh(bytes);
 }
 
 /// Uploads by source since start (process-wide; telemetry reports per-window deltas).
@@ -1434,6 +1437,20 @@ impl DrawTally {
         if let Some(replay) = self.replay.as_mut() {
             replay.vertex(0, vertices);
             replay.index(indices);
+        }
+    }
+
+    /// Logs `set_viewport` (near 0, far 1) for a replaying loop.
+    pub(crate) fn replay_viewport(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if let Some(replay) = self.replay.as_mut() {
+            replay.viewport(x, y, w, h);
+        }
+    }
+
+    /// Logs `set_scissor_rect` for a replaying loop.
+    pub(crate) fn replay_scissor(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if let Some(replay) = self.replay.as_mut() {
+            replay.scissor(x, y, w, h);
         }
     }
 
@@ -2054,6 +2071,179 @@ mod draw_record_tests {
         let before = draw_log_counters();
         renderer.render_offscreen(&device, &scene).expect("next frame");
         assert_eq!(draw_log_counters().since(before), DrawLogCounters::default());
+    }
+
+    fn forward_color_copy(
+        capture: &crate::frame_capture::CapturedFrame,
+    ) -> &crate::frame_capture::CapturedTarget {
+        let pass = capture
+            .graph
+            .dispatch
+            .recorded
+            .iter()
+            .rev()
+            .find(|name| ["forward", "oit_composite"].contains(name))
+            .expect("forward recorded");
+        capture
+            .targets
+            .iter()
+            .find(|image| {
+                image.checkpoint == *pass
+                    && image.after_pass.as_deref() == Some(*pass)
+                    && image.resource == "color"
+            })
+            .unwrap_or_else(|| panic!("forward color copy: {:#?}", capture.targets))
+    }
+
+    /// With no sky or later opaque work, the last replay has the same pixels as the
+    /// forward pass copy, including the solid background and HDR preview conversion.
+    fn check_forward_replay_preview(hdr: bool) {
+        let _complete = crate::pipeline_warm::blocking_scope();
+        let device = crate::device::test_device();
+        let mut lab = three_meshes();
+        lab.post = Some(crate::PostSettings {
+            enabled: hdr,
+            exposure_ev: 3.0,
+            clear_color: Some([0.15, 0.35, 0.65]),
+            ..crate::PostSettings::golden_deterministic()
+        });
+        let scene = lab.as_frame_scene();
+        let mut renderer = FrameRenderer::new();
+        for _ in 0..2 {
+            renderer.render_offscreen(&device, &scene).expect("warm");
+        }
+        let session =
+            CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm");
+        renderer.render_offscreen(&device, &scene).expect("capture");
+        let capture = session.finish(&mut renderer, &device).expect("finish");
+        let identity = capture
+            .draws
+            .iter()
+            .rev()
+            .find(|draw| draw.pass == "forward" && draw.counted == "opaque")
+            .expect("opaque draw")
+            .identity;
+        let session = CaptureSession::arm_with_passes(
+            &mut renderer,
+            &PassCaptureRequest {
+                replay: Some(identity),
+                ..PassCaptureRequest::all()
+            },
+        )
+        .expect("arm replay");
+        renderer.render_offscreen(&device, &scene).expect("replay");
+        let capture = session.finish(&mut renderer, &device).expect("finish replay");
+        let replay = capture.replay.as_ref().expect("replay");
+        assert_eq!(replay.unavailable, None);
+        let partial = replay.image.as_ref().expect("partial image");
+        assert_eq!(partial.resource, if hdr { "hdr_color" } else { "output" });
+        let output = forward_color_copy(&capture);
+        assert_eq!(partial.encoding, output.encoding);
+        let actual = partial.pixels.as_ref().expect("replay pixels");
+        let expected = output.pixels.as_ref().expect("forward pixels");
+        let differences: Vec<_> = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .enumerate()
+            .filter(|(_, (left, right))| left != right)
+            .take(8)
+            .collect();
+        assert_eq!(partial.size, output.size);
+        assert!(
+            actual == expected,
+            "HDR: {hdr}; formats {:?}/{:?}; writer {:?}; first pixels {:?}/{:?}; differences {differences:?}",
+            partial.format,
+            output.format,
+            output.after_pass,
+            &actual[..4],
+            &expected[..4],
+        );
+    }
+
+    #[test]
+    fn forward_replay_matches_solid_background() {
+        check_forward_replay_preview(false);
+    }
+
+    #[test]
+    fn forward_replay_matches_hdr_preview() {
+        check_forward_replay_preview(true);
+    }
+
+    /// A color attachment can reinterpret an unorm texture through its sRGB view. Replay
+    /// must use that attachment format so the logged pipelines remain compatible.
+    fn check_forward_replay_view_format(attach_color: bool) {
+        let _complete = crate::pipeline_warm::blocking_scope();
+        let device = crate::device::test_device();
+        let lab = three_meshes();
+        let scene = lab.as_frame_scene();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("replay attachment view format"),
+            size: wgpu::Extent3d {
+                width: lab.width,
+                height: lab.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[format],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(format),
+            ..Default::default()
+        });
+        let target = crate::FrameTarget::full(&view, format, lab.width, lab.height)
+            .with_color(attach_color.then_some(&texture));
+        let mut renderer = FrameRenderer::new();
+        for _ in 0..2 {
+            renderer.render_into(&device, &scene, target).expect("warm");
+        }
+        let session =
+            CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm");
+        renderer.render_into(&device, &scene, target).expect("capture");
+        let capture = session.finish(&mut renderer, &device).expect("finish");
+        let identity = capture
+            .draws
+            .iter()
+            .rev()
+            .find(|draw| draw.pass == "forward" && draw.counted == "opaque")
+            .expect("opaque draw")
+            .identity;
+        let session = CaptureSession::arm_with_passes(
+            &mut renderer,
+            &PassCaptureRequest {
+                replay: Some(identity),
+                ..PassCaptureRequest::all()
+            },
+        )
+        .expect("arm replay");
+        renderer.render_into(&device, &scene, target).expect("replay");
+        let capture = session.finish(&mut renderer, &device).expect("finish replay");
+        let replay = capture.replay.as_ref().expect("replay");
+        assert_eq!(replay.unavailable, None);
+        let partial = replay.image.as_ref().expect("partial image");
+        assert_eq!(partial.format, format);
+        let output = forward_color_copy(&capture);
+        assert!(
+            partial.pixels.as_ref().expect("replay pixels")
+                == output.pixels.as_ref().expect("forward pixels")
+        );
+    }
+
+    #[test]
+    fn forward_replay_uses_the_attachment_view_format_optional_color_is_absent() {
+        check_forward_replay_view_format(false);
+    }
+
+    #[test]
+    fn forward_replay_uses_the_attachment_view_format_when_color_texture_is_present() {
+        check_forward_replay_view_format(true);
     }
 
     /// The off path (ADR-8224's counter rule): with no capture armed, or with one armed

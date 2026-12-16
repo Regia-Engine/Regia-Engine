@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/crowd.rs, commit c9513623f, tag
-// regia-absorb-4), ADR-8012. Plan mark as-is; the row is adapt for named issues (ADR-8448):
-// `super::grid` is `crate::grid` and `crate::math` is `regia_detsim::math`; `math::total_cmp`
-// is `f32::total_cmp` (`regia_detsim::math` wraps only transcendentals); `f32::min` / `f32::max` /
-// `.clamp` are `det_min` / `det_max` / `det_clamp` (det-scan, ADR-8085); the caps below are
-// `CrowdSettings` whose defaults are the source values; tunnel mouths and junctions are not scanned
-// (W-04/W-08: `NavGrid` has no tunnel layer, `register_choke` is the seam). New code, not from the
-// source (KI-WD-030, ADR-10070): `Crowd::register_tunnel_chokes` registers them from a `TunnelLayer`.
-// Tests from ir-sim/src/pathing/tests.rs lines 1059-1194, asserts as-is. Named issue: no game state,
-// so the cliff grid and the march use `DetAgents` (ADR-8448).
 
 //! Formation slots, choke lanes and slots that bend back to reachable ground (plan row S-05,
 //! ADR-8448).

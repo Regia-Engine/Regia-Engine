@@ -145,6 +145,124 @@ impl FrameRenderer {
     /// Longest sun shadow range [`Self::set_sun_shadow_range`] accepts, metres (the cascades' own cap).
     pub const SUN_SHADOW_RANGE_MAX_M: f32 = 4000.0;
 
+    /// Sets the sun cascades' far planes, view-space meters from the camera (ADR-14592); `None` keeps the
+    /// automatic layout (the practical split scheme on the 16-300 m ladder, [`crate::csm_boundaries`]).
+    ///
+    /// Entry `i` is where cascade `i` ends with four cascades, so the last entry is the reach of the sun's
+    /// shadows. With fewer cascades the last entry stays the reach and the first ones are the inner splits:
+    /// one cascade ends at `splits[3]`, two at `splits[0]` and `splits[3]`, three at `splits[0]`,
+    /// `splits[1]` and `splits[3]`. Each frame clamps the planes to its own shadow range (the view's far
+    /// plane, [`Self::set_sun_shadow_range`], the lite tier's reach, the 4 km cap), so a short view collapses
+    /// the outer cascades onto its far plane instead of reaching past it. The first cascade starts at the
+    /// near plane. [`Self::csm_far_planes`] reads back the planes a frame drew with.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::CsmSplitsError`] when an entry is not finite, not above zero, not above the one before
+    /// it, or past [`Self::SUN_SHADOW_RANGE_MAX_M`]; the current setting stays. The agent's
+    /// `render.set_csm_splits`.
+    pub fn set_csm_splits(&mut self, splits: Option<[f32; 4]>) -> Result<(), crate::CsmSplitsError> {
+        if let Some(splits) = splits {
+            crate::sun_cascades::validate_csm_splits(splits, Self::SUN_SHADOW_RANGE_MAX_M)?;
+        }
+        if self.csm_splits != splits {
+            self.csm_splits = splits;
+            // Stored cascades and kept placements belong to the old layout; a held static
+            // screen was shaded with the old shadows.
+            self.csm_valid = false;
+            self.cascade_anchors = [None; 4];
+            self.screen_cache_key = None;
+        }
+        Ok(())
+    }
+
+    /// The far planes [`Self::set_csm_splits`] set (`None`: automatic).
+    #[must_use]
+    pub fn csm_splits(&self) -> Option<[f32; 4]> {
+        self.csm_splits
+    }
+
+    /// The sun cascades' far planes the last frame drew with, view-space meters, nearest first: one entry
+    /// per cascade, empty when that frame had no sun shadows (or before the first frame).
+    #[must_use]
+    pub fn csm_far_planes(&self) -> &[f32] {
+        let (planes, count) = &self.last_csm_far_planes;
+        &planes[..(*count).min(planes.len())]
+    }
+
+    /// Multiplies the flat ambient by a linear RGB tint (ADR-14592): the light the scene's
+    /// `ambient_lux` gives when no image light does (IBL off), its interior floor, the GI probes' flat
+    /// sky, the traced reflections' sky, the shared outdoor passes' flat sky and ground (terrain) and the
+    /// lite forward shader. `[1, 1, 1]` (the default) leaves every frame unchanged; `[1, 0, 0]` leaves
+    /// only the red channel of that light. An image-lit (IBL) or atmosphere-lit frame keeps its sky as it
+    /// is. A negative channel is 0, a non-finite one 1, and channels clamp to [`Self::AMBIENT_TINT_MAX`].
+    /// The agent's `render.set_ambient_tint`.
+    pub fn set_ambient_tint(&mut self, rgb: [f32; 3]) {
+        let tint = rgb.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, Self::AMBIENT_TINT_MAX)
+            } else {
+                1.0
+            }
+        });
+        let tint = (tint != [1.0; 3]).then_some(tint);
+        if self.ambient_tint != tint {
+            self.ambient_tint = tint;
+            // The static-screen key reads the ambient's level, not its tint.
+            self.screen_cache_key = None;
+        }
+    }
+
+    /// The tint [`Self::set_ambient_tint`] set, after clamping (`[1, 1, 1]` by default).
+    #[must_use]
+    pub fn ambient_tint(&self) -> [f32; 3] {
+        self.ambient_tint.unwrap_or([1.0; 3])
+    }
+
+    /// Largest channel [`Self::set_ambient_tint`] accepts.
+    pub const AMBIENT_TINT_MAX: f32 = 16.0;
+
+    /// Gives the flat ambient a linear RGB color of its own, in place of the procedural sky's colors
+    /// (blue from above, warm grey from below): the light `ambient_lux` gives when no image light does
+    /// (IBL off), its interior floor, the GI probes' flat sky, the traced reflections' sky and the shared
+    /// outdoor passes' sky and ground. `Some([0, 0, 1])` lights every normal with blue only, at
+    /// `ambient_lux / π` times the color. [`Self::set_ambient_tint`] still multiplies it. `None` (the
+    /// default) keeps the sky's colors and leaves every frame unchanged. An image-lit (IBL) frame keeps
+    /// its sky. A negative channel is 0, a non-finite one 1, and channels clamp to
+    /// [`Self::AMBIENT_TINT_MAX`]. The runtime sets it each frame from `Environment::ambient_color`.
+    pub fn set_ambient_color(&mut self, rgb: Option<[f32; 3]>) {
+        let color = rgb.map(|rgb| {
+            rgb.map(|c| {
+                if c.is_finite() {
+                    c.clamp(0.0, Self::AMBIENT_TINT_MAX)
+                } else {
+                    1.0
+                }
+            })
+        });
+        if self.ambient_color != color {
+            self.ambient_color = color;
+            // The static-screen key reads the ambient's level, not its color.
+            self.screen_cache_key = None;
+        }
+    }
+
+    /// The color [`Self::set_ambient_color`] set, after clamping (`None` by default).
+    #[must_use]
+    pub fn ambient_color(&self) -> Option<[f32; 3]> {
+        self.ambient_color
+    }
+
+    /// The flat ambient row the shaders read (`LabFrame::ambient_tint`): rgb is the tint times the
+    /// ambient color, `w` is 1 when the sky's colors shade it and 0 when the ambient color replaces them.
+    pub(crate) fn flat_ambient_row(&self) -> [f32; 4] {
+        let tint = self.ambient_tint();
+        match self.ambient_color {
+            Some(color) => [tint[0] * color[0], tint[1] * color[1], tint[2] * color[2], 0.0],
+            None => [tint[0], tint[1], tint[2], 1.0],
+        }
+    }
+
     /// Selects the temporal upscaler for TAA frames (the render profile's
     /// [`crate::RenderProfile::temporal_upscaler`]). Switching drops the new
     /// upscaler's history.
@@ -435,6 +553,45 @@ impl FrameRenderer {
         self.material_time
     }
 
+    /// Registers or replaces the packed `vec4<f32>` values of a project-wide shared material
+    /// parameter set (`MAT-07`, ADR-14897). Only modified slots are uploaded on the next frame;
+    /// steady frames perform zero uploads and rebuild no pipelines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SharedParamTableError::TableFull`] if the shared table has no space left.
+    pub fn set_shared_param_set(
+        &mut self,
+        key: &str,
+        values: &[[f32; 4]],
+    ) -> Result<u32, crate::SharedParamTableError> {
+        self.shared_params.register_set(key, values)
+    }
+
+    /// Updates one `vec4<f32>` slot of an already-registered shared material parameter set.
+    /// Returns `true` when the slot existed and its value changed (scheduling a dirty upload).
+    pub fn set_shared_param_slot(&mut self, key: &str, slot: usize, value: [f32; 4]) -> bool {
+        self.shared_params.write_slot(key, slot, value)
+    }
+
+    /// Removes a shared material parameter set from the GPU table. Returns `true` if present.
+    pub fn remove_shared_param_set(&mut self, key: &str) -> bool {
+        self.shared_params.remove_set(key)
+    }
+
+    /// Total GPU buffer uploads performed for the shared material parameter table. Stays flat
+    /// across frames when no shared values change.
+    #[must_use]
+    pub fn shared_param_upload_count(&self) -> u64 {
+        self.shared_params.upload_count()
+    }
+
+    /// GPU table base slot offset of a registered shared parameter set, or `None` if absent.
+    #[must_use]
+    pub fn shared_param_base(&self, key: &str) -> Option<u32> {
+        self.shared_params.base_of(key)
+    }
+
     /// Sets the scene wind, metres per second on world X and Z, that time-reading graphs read
     /// from parameter slot 0 `zw` beside the material clock (`specs/88`, ADR-2028;
     /// [`crate::FoliageSway`] bends along it). Non-finite components count as zero and a vector
@@ -491,6 +648,10 @@ impl FrameRenderer {
     /// that many never reallocates them and rebuilds their bind groups (`specs/27` § 2.4). Cheap:
     /// the buffers are sized when next allocated, about 0.3 KiB per instance. The next frame also
     /// makes the staging belt's room for that many instances' uploads, at most 32 MiB.
+    ///
+    /// Count every draw, blended ones included: with an occlusion feedback handle
+    /// ([`Self::set_occlusion_feedback`]) the prepass's two-phase cull list holds one test entry
+    /// per visible blended draw after the depth instances, and both come out of this reserve.
     pub fn reserve_instances(&mut self, max_instances: u32) {
         self.installed_since.reserved = self.installed_since.reserved.max(max_instances);
         self.culler.reserve(max_instances);
@@ -504,7 +665,11 @@ impl FrameRenderer {
     /// [`Self::prewarm`] does) and then stays. Cheap enough to call with a match's whole unit
     /// set; key `0` is ignored.
     pub fn pin_keys(&mut self, keys: impl IntoIterator<Item = u64>) {
-        self.pinned.extend(keys.into_iter().filter(|key| *key != 0));
+        for key in keys.into_iter().filter(|key| *key != 0) {
+            self.pinned.insert(key);
+            #[cfg(debug_assertions)]
+            self.watch_pinned_key(key);
+        }
     }
 
     /// Releases keys [`Self::pin_keys`] or [`Self::prewarm`] pinned: the sweep may evict them
@@ -512,12 +677,94 @@ impl FrameRenderer {
     pub fn unpin_keys(&mut self, keys: impl IntoIterator<Item = u64>) {
         for key in keys {
             self.pinned.remove(&key);
+            #[cfg(debug_assertions)]
+            self.unwatch_pinned_key(key);
         }
     }
 
     /// Releases every pinned key.
     pub fn clear_pinned_keys(&mut self) {
         self.pinned.clear();
+        #[cfg(debug_assertions)]
+        self.clear_watched_pins();
+    }
+
+    /// Sets how many frames a pinned key may go undrawn before the debug-only diagnostic logs a
+    /// warning on target `regia::render` (default [`UNUSED_PIN_WARN_FRAMES`]; `0` disables the
+    /// warning). A no-op in release builds.
+    pub fn set_unused_pin_warn_frames(&mut self, frames: u64) {
+        #[cfg(debug_assertions)]
+        {
+            self.unused_pin_watch.threshold_frames = frames;
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = frames;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn watch_pinned_key(&mut self, key: u64) {
+        if key == 0 {
+            return;
+        }
+        self.unused_pin_watch
+            .entries
+            .entry(key)
+            .or_insert(super::PinWatchEntry {
+                pinned_at: self.frame_index,
+                warned: false,
+            });
+    }
+
+    #[cfg(debug_assertions)]
+    fn unwatch_pinned_key(&mut self, key: u64) {
+        self.unused_pin_watch.entries.remove(&key);
+    }
+
+    #[cfg(debug_assertions)]
+    fn clear_watched_pins(&mut self) {
+        self.unused_pin_watch.entries.clear();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn note_pin_drawn(&mut self, key: u64) {
+        if key == 0 {
+            return;
+        }
+        self.unused_pin_watch.entries.remove(&key);
+        self.unused_pin_watch
+            .entries
+            .remove(&(key ^ super::LOD_DITHER_MESH_TAG));
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn check_unused_pins(&mut self) {
+        let threshold = self.unused_pin_watch.threshold_frames;
+        if threshold == 0 || self.unused_pin_watch.entries.is_empty() {
+            return;
+        }
+        let now = self.frame_index;
+        let mut due: Vec<(u64, u64)> = Vec::new();
+        for (&key, entry) in &mut self.unused_pin_watch.entries {
+            if !entry.warned {
+                let age = now.saturating_sub(entry.pinned_at);
+                if age >= threshold {
+                    entry.warned = true;
+                    due.push((key, age));
+                }
+            }
+        }
+        due.sort_unstable_by_key(|(key, _)| *key);
+        for (key, frames) in due {
+            self.unused_pin_watch.warned_count += 1;
+            tracing::warn!(
+                target: "regia::render",
+                key = format_args!("0x{key:016x}"),
+                frames,
+                "pinned cache key 0x{key:016x} was never drawn after {frames} frames"
+            );
+        }
     }
 
     /// Sets when idle meshes and materials are evicted ([`CacheResidency`]).
@@ -569,11 +816,16 @@ impl FrameRenderer {
     /// resident bytes against the budget as of the last sweep.
     #[must_use]
     pub fn cache_stats(&self) -> CacheStats {
+        #[cfg(debug_assertions)]
+        let unused_pinned_keys = self.unused_pin_watch.warned_count;
+        #[cfg(not(debug_assertions))]
+        let unused_pinned_keys = 0;
         CacheStats {
             meshes: self.meshes.len(),
             materials: self.materials.len(),
             pinned: self.pinned.len(),
             budget_bytes: self.cache_budget_bytes(),
+            unused_pinned_keys,
             ..self.cache_stats
         }
     }
@@ -634,6 +886,14 @@ impl FrameRenderer {
     #[must_use]
     pub fn cloud_air_frames(&self) -> u64 {
         self.outdoor.cloud_air_frames()
+    }
+
+    /// Whether the most recently prepared view supplied the spatial cloud transmittance map
+    /// to its direct-sun shading. Unlike the requested cloud switch, this is false on a
+    /// plain-sky tier, an empty layer, an airless world or a view that did not build the map.
+    #[must_use]
+    pub fn cloud_sun_map_active(&self) -> bool {
+        self.outdoor.cloud_sun_params()[3] > 0.5
     }
 
     /// Installs a draw that records into this frame's depth, cascades, HDR colour
@@ -965,6 +1225,36 @@ impl FrameRenderer {
     #[must_use]
     pub fn mesh_occluder_bands(&self) -> crate::OccluderBands {
         self.mesh_occluder_block.bands()
+    }
+
+    /// Sets the host budget for far-band contact blobs on the storage backend (ADR-14739).
+    /// Clamped by the device's storage binding limit (and by [`crate::MAX_FAR_MESH_OCCLUDERS`] on
+    /// devices using the uniform fallback).
+    pub fn set_far_occluder_budget(&mut self, budget: usize) {
+        self.mesh_occluder_far_budget = Some(budget);
+        self.mesh_occluder_far_diag.host_budget = budget;
+        if self.mesh_occluder_far_diag.backend == crate::OccluderFarBackend::Uniform {
+            self.mesh_occluder_far_diag.capacity = budget.min(crate::MAX_FAR_MESH_OCCLUDERS);
+        }
+    }
+
+    /// Configured host budget for far-band contact blobs (default [`crate::DEFAULT_FAR_OCCLUDER_BUDGET`]).
+    #[must_use]
+    pub fn far_occluder_budget(&self) -> usize {
+        self.mesh_occluder_far_budget
+            .unwrap_or(crate::DEFAULT_FAR_OCCLUDER_BUDGET)
+    }
+
+    /// Active far-band backend, effective capacity and host budget from the last frame (ADR-14739).
+    #[must_use]
+    pub fn mesh_occluder_far_diagnostics(&self) -> crate::OccluderFarDiagnostics {
+        self.mesh_occluder_far_diag
+    }
+
+    /// Far-band contact blobs packed for the last frame (non-empty when far proxies were packed).
+    #[must_use]
+    pub fn mesh_occluder_far_band(&self) -> &crate::FarOccluderBand {
+        &self.mesh_occluder_far_band
     }
 
     /// Replaces the characters whose body capsules darken the indirect light around them
@@ -1590,7 +1880,7 @@ impl FrameRenderer {
     }
 
     /// The material sampler's anisotropy clamp.
-    pub(super) fn material_anisotropy(&self) -> u16 {
+    pub(crate) fn material_anisotropy(&self) -> u16 {
         // A test's override, else the process's A/B override (ADR-10866), else the default.
         self.material_anisotropy
             .or_else(crate::material_aniso_calibration::material_anisotropy_override)
@@ -1598,12 +1888,60 @@ impl FrameRenderer {
     }
 
     /// Overrides the material sampler's anisotropy clamp; must be called before the first frame
-    /// (the sampler is built with the renderer's pipelines). For tests that compare paths on a
-    /// driver whose anisotropic filter ignores explicit gradients (see `visbuffer::tests`).
-    #[cfg(test)]
-    pub(crate) fn set_material_anisotropy(&mut self, clamp: u16) {
+    /// (the sampler is built with the renderer's pipelines). Used by copy-renderer warms and
+    /// tests that compare paths on drivers whose anisotropic filter ignores explicit gradients.
+    pub(crate) fn force_material_anisotropy(&mut self, clamp: u16) {
         debug_assert!(self.pipes.is_none(), "set before the first frame");
         self.material_anisotropy = Some(clamp.max(1));
+    }
+
+    /// Sets the material samplers' anisotropic filtering (ADR-14590), a graphics menu's
+    /// "Anisotropic filtering" row. Before the first frame it only records the setting; after
+    /// it, the repeat and clamp samplers are rebuilt at the new clamp, every material group
+    /// and the texture table group are rebound to them, and the anisotropic-blend LOD offset
+    /// ([`Self::material_anisotropy_lod_offset`]) is measured for the new clamp (once per device
+    /// and clamp). The next frame draws with it; a change back draws the earlier frames again.
+    /// It overrides `REGIA_MATERIAL_ANISOTROPY`. The point-clamp sampler stays nearest.
+    pub fn set_material_anisotropy(&mut self, device: &RenderDevice, anisotropy: crate::MaterialAnisotropy) {
+        self.material_anisotropy_setting = Some(anisotropy);
+        self.material_anisotropy = Some(anisotropy.clamp());
+        let clamp = self.material_anisotropy();
+        let Some(pipes) = self.pipes.as_mut() else {
+            return;
+        };
+        if pipes.samplers.anisotropy() == clamp {
+            return;
+        }
+        let _span = tracing::info_span!("material_anisotropy_change", clamp).entered();
+        let d = &device.device;
+        pipes.samplers = crate::texture_table::MaterialSamplerSet::new(d, clamp);
+        pipes.material_lod_offset = super::pipelines::material_lod_offset(
+            d,
+            &device.tracked_queue(),
+            device.shared_pipelines(),
+            clamp,
+        );
+        let pipes = &*pipes;
+        let arena = self.material_arena.as_ref();
+        for entry in self.materials.values_mut() {
+            let sampler = entry.sampler;
+            super::materials::rebind_material(d, pipes, arena, entry, sampler);
+        }
+        if let Some(table) = self.texture_table.as_mut() {
+            table.set_samplers(&pipes.samplers);
+        }
+        self.material_epoch = self.material_epoch.wrapping_add(1);
+    }
+
+    /// The material samplers' anisotropic filtering: the last [`Self::set_material_anisotropy`],
+    /// else the setting of the clamp in force (`REGIA_MATERIAL_ANISOTROPY`, else
+    /// [`crate::MaterialAnisotropy::X8`]).
+    #[must_use]
+    pub fn material_anisotropy_setting(&self) -> crate::MaterialAnisotropy {
+        let clamp = self.material_anisotropy();
+        self.material_anisotropy_setting
+            .filter(|setting| setting.clamp() == clamp)
+            .unwrap_or_else(|| crate::MaterialAnisotropy::from_clamp(clamp))
     }
 
     /// How many meshes the last frame drew vs frustum-culled (`specs/13` § 5 step 3).
@@ -1618,6 +1956,15 @@ impl FrameRenderer {
     #[must_use]
     pub fn draw_counts(&self) -> crate::frame_stats::FrameDrawCounts {
         self.draw_counts
+    }
+
+    /// CPU encode counters of the last main-view frame: draws, distinct meshes and materials,
+    /// material batches and changes, the bytes uploaded (texture, mesh and staging belt) and
+    /// the instances per [`crate::RenderOverride`] category ([`crate::EncodeCounters`];
+    /// `render.get_frame_stats` `encode`). All zero before the first frame.
+    #[must_use]
+    pub fn encode_counters(&self) -> crate::EncodeCounters {
+        self.encode_counters
     }
 
     /// The material constants storage buffer (`None` on the uniform path, or before the first

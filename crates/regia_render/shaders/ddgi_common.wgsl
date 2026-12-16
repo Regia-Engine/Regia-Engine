@@ -175,7 +175,8 @@ fn ddgi_pack_rgb9e5(c: vec3<f32>) -> u32 {
 }
 
 fn ddgi_unpack_rgb9e5(v: u32) -> vec3<f32> {
-    let s = exp2(f32(i32(v >> 27u) - 24));
+    // `e` in 0..=31 maps to IEEE-754 exponent `e - 24` (biased `e + 103`, strictly normal).
+    let s = bitcast<f32>(((v >> 27u) + 103u) << 23u);
     return vec3<f32>(f32(v & 511u), f32((v >> 9u) & 511u), f32((v >> 18u) & 511u)) * s;
 }
 

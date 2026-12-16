@@ -574,3 +574,47 @@ fn cook_preserves_morph_targets_and_kit_params() {
     );
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn cook_refuses_unknown_or_missing_cut_types_in_kit_and_recipe() {
+    let root = unique_temp_dir("strict-cuts");
+    let set = standin::write(&root.join("in")).expect("stand-ins");
+    let out = root.join("out");
+    let opts = CookOptions {
+        option_graph: Some(set.option_graphs[0].clone()),
+        materials: Some(set.library.clone()),
+        ..CookOptions::default()
+    };
+
+    // Unknown cut in a recipe slot is refused with `pack_bad_recipe`.
+    let mut bad_recipe = read_json(&set.recipes[0]);
+    bad_recipe["gem_slots"][0]["cut"] = json!("ovl");
+    let bad_recipe_path = root.join("bad_recipe.json");
+    std::fs::write(&bad_recipe_path, serde_json::to_vec(&bad_recipe).expect("json")).expect("write recipe");
+    let err = cook::pack(&set.kit_dir, &bad_recipe_path, &out, &opts).expect_err("unknown slot cut");
+    assert_eq!(err.code, "pack_bad_recipe", "{err}");
+    assert!(err.message.contains("ovl"), "{err}");
+
+    // Unknown cut_type in kit.json is refused with `pack_bad_kit`.
+    let kit_path = set.kit_dir.join("kit.json");
+    let orig_kit = std::fs::read(&kit_path).expect("read kit");
+    let mut bad_kit = read_json(&kit_path);
+    bad_kit["gem_cuts"][0]["cut_type"] = json!("ovl");
+    std::fs::write(&kit_path, serde_json::to_vec(&bad_kit).expect("json")).expect("write kit");
+    let err = cook::pack(&set.kit_dir, &set.recipes[0], &out, &opts).expect_err("unknown kit cut");
+    assert_eq!(err.code, "pack_bad_kit", "{err}");
+    assert!(err.message.contains("ovl"), "{err}");
+
+    // Missing cut_type in kit.json is refused with `pack_bad_kit`.
+    bad_kit["gem_cuts"][0]
+        .as_object_mut()
+        .expect("obj")
+        .remove("cut_type");
+    std::fs::write(&kit_path, serde_json::to_vec(&bad_kit).expect("json")).expect("write kit");
+    let err = cook::pack(&set.kit_dir, &set.recipes[0], &out, &opts).expect_err("missing kit cut");
+    assert_eq!(err.code, "pack_bad_kit", "{err}");
+    assert!(err.message.contains("missing cut_type"), "{err}");
+
+    std::fs::write(&kit_path, orig_kit).expect("restore kit");
+    std::fs::remove_dir_all(&root).ok();
+}

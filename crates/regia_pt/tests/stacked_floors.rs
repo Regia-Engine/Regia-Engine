@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Stacked floors (DO27 ask 11, `specs/25` § 7.11 "Stacked floors"): light on one storey of a closed
+//! Stacked floors (partner ask 11, `specs/25` § 7.11 "Stacked floors"): light on one storey of a closed
 //! building must not reach the storeys under it, on any light path the engine ships.
 //!
 //! The scene, built in code like the thin-wall tests: a three-storey block on open ground, 6 × 6 m
@@ -57,7 +57,7 @@ use regia_render::{
 
 const W: u32 = 128;
 const H: u32 = 80;
-/// Floor slab and roof thickness (DO27 ask 11).
+/// Floor slab and roof thickness (partner ask 11).
 const SLAB: f32 = 0.3;
 /// Storey pitch: slab top to slab top.
 const STOREY: f32 = 3.0;
@@ -647,7 +647,7 @@ fn the_sun_cascades_leave_every_storey_dark() {
     assert!(failures.is_empty(), "{}", failures_report(&failures));
 }
 
-/// The interior brick a DO27-style bake places over the whole block: one brick for all three
+/// The interior brick a partner-style bake places over the whole block: one brick for all three
 /// storeys at 1 m (the default interior spacing), so probes stand above and below every slab and the
 /// lookup has to keep a storey's taps on its own side.
 fn layout() -> VolumeLayout {

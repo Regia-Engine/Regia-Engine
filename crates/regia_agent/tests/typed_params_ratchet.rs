@@ -83,8 +83,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "server.rs",
-        1,
-        "the `timeout_ms` hint is read before dispatch, where no error can be answered; a wrong type means the default",
+        2,
+        "the `timeout_ms` hint and the fast-quit `mode` check are read before dispatch, where no error can be answered; a wrong `timeout_ms` type means the default, and a wrong `mode` type is not a fast quit, so `quit.request`'s own reader answers it",
     ),
     (
         "spatial_query.rs",
@@ -245,6 +245,16 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "ragdoll_v2.rs",
         2,
         "`bones[].name` and `id` are required: a miss, a wrong type, an empty name or a zero id is refused through `ok_or_else` after the filter, with `ragdoll_v2_bad_skeleton` or `ragdoll_v2_not_found`",
+    ),
+    (
+        "det_hover/hull_seam.rs",
+        1,
+        "`stand_in.driven` is read inside the `stand_in` object match: a wrong-typed `driven` falls to the `wrong_type` refusal naming the field, never to a default",
+    ),
+    (
+        "detsim_character_family.rs",
+        2,
+        "a wrong-typed `family.mode` falls to the `character_bad_params` refusal (only an absent key means strict), and `steps` is required, refused with `character_bad_dt` through `ok_or_else` after the range filter",
     ),
 ];
 

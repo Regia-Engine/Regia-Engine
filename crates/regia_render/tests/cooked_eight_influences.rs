@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Cooked opt-in eight skin influences on the GPU (ADR-1622, DO27 request DO-6).
+//! Cooked opt-in eight skin influences on the GPU (ADR-1622, partner request DO-6).
 //!
 //! A cooked skin with two influence sets goes through `CpuMesh::from_cooked` (the vertex-shader
 //! path's four strongest) and `SkinningOptions::for_cooked_skin`. With the opt-in off there are

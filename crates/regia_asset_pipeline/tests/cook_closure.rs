@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Closure chunks (DO27-absorb row C-03, ADR-8092): with `[cook.chunk_options] content = "closure"`
+//! Closure chunks (ADR-8092): with `[cook.chunk_options] content = "closure"`
 //! the cook ships only what the declared entry points (`entry` in a chunk rule, and the startup
 //! level) reach through the dependency lists. `include` and `tags` then only place shipped assets;
 //! an asset reached from no entry point is in no pak and no chunk map.
 //!
-//! Requirements source: DO27's release diet tool (`shell-regia/tools/pack_diet.py` at d6ed37677,
-//! requirements only, not copied) shipped "the catalog heroes and what those loaders open", and
-//! DO27's `Regia.toml:70` listed every directory in `include` because the profile closure was a
-//! heuristic.
+//! Explicit entry points define the dependency closure independently of include patterns.
 
 use std::path::{Path, PathBuf};
 

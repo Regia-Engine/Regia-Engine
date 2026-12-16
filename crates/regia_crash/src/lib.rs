@@ -12,7 +12,8 @@
 //! they leave the machine.
 //!
 //! Production endpoints must be `https://`; sending over TLS needs the crate's `tls` feature
-//! (ureq + rustls). Without it, `https://` is refused. Plain `http://` is sent only when the host
+//! (ureq + rustls), which is built on every target except wasm32. Without it, and on wasm32,
+//! `https://` is refused. Plain `http://` is sent only when the host
 //! string is `localhost` or a literal loopback IP (names are not resolved), or when
 //! [`CrashReporter::allow_cleartext`] is set. Any other `http://` host turns uploads off.
 //!
@@ -33,7 +34,7 @@
 pub mod outbox;
 pub mod relay;
 mod reporter;
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub mod tls_guard;
 pub mod transport;
 

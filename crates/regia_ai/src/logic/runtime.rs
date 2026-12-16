@@ -798,7 +798,9 @@ impl LogicGraph {
     /// rule (name, event arm, condition depth and keys, action count, each action's task and `set`).
     pub fn compile(def: &LogicGraphDef, registry: &BtTaskRegistry) -> Result<Self, LogicGraphError> {
         // A v1 definition built in code is a valid v2 one (v2 only adds the declaration lists).
-        if def.format_version != LOGIC_FORMAT_VERSION && def.format_version != 1 {
+        if def.format_version != LOGIC_FORMAT_VERSION
+            && !super::logic_migration_sources().contains(&def.format_version)
+        {
             return Err(LogicGraphError::UnsupportedVersion {
                 found: def.format_version,
                 supported: LOGIC_FORMAT_VERSION,

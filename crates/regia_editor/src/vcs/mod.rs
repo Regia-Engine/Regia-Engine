@@ -14,8 +14,11 @@
 //! - [`panel`]: the Revision Control window (View ▸ Revision Control, palette
 //!   `view.toggle_revision_control`, the status bar's revision slot).
 //! - [`agent`]: `editor.vcs_status`, `editor.vcs_stage`, `editor.vcs_unstage`, `editor.vcs_discard`,
-//!   `editor.vcs_commit`, `editor.vcs_diff`, `editor.vcs_log`, `editor.vcs_branch`
+//!   `editor.vcs_commit`, `editor.vcs_diff`, `editor.vcs_log`, `editor.vcs_branch`,
+//!   `editor.vcs_setup`, `editor.vcs_amend`, `editor.vcs_stash`
 //!   (`book/agents/revision-control.md`).
+//! - [`setup`]: sets up revision control for a project that has none (repository, ignore and LFS
+//!   attribute files, first commit).
 //!
 //! - [`locks`]: git LFS file locks (lock on edit, lock badges, the save guard, unlock after commit;
 //!   `editor.vcs_locks`, `editor.vcs_lock`, `editor.vcs_unlock`; ADR-7864).
@@ -26,6 +29,7 @@ pub mod agent;
 pub mod git;
 pub mod locks;
 pub mod panel;
+pub mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -364,6 +368,43 @@ pub struct Branches {
     pub list: Vec<String>,
 }
 
+/// One stash entry: uncommitted changes set aside, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashEntry {
+    /// Position in the stash list (0 is the newest).
+    pub index: usize,
+    /// The stash commit's full id.
+    pub id: String,
+    /// The message given when stashing (or the branch and commit git names).
+    pub message: String,
+    /// When it was stashed, ISO 8601.
+    pub date: String,
+}
+
+impl StashEntry {
+    /// The protocol form.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "index": self.index,
+            "id": self.id,
+            "message": self.message,
+            "date": self.date,
+        })
+    }
+}
+
+/// What a merge did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// `HEAD` after the merge.
+    pub head: String,
+    /// The branch was already contained in the current one: nothing changed.
+    pub up_to_date: bool,
+    /// The current branch only moved forward (no merge commit).
+    pub fast_forward: bool,
+}
+
 /// The diff of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
@@ -492,6 +533,46 @@ pub trait RevisionControl: Send + Sync {
     /// # Errors
     /// `invalid_path` or a system failure.
     fn diff(&self, path: &str, staged: bool) -> Result<FileDiff, VcsError>;
+    /// Deletes a local branch other than the current one. Without `force` a branch whose commits
+    /// are not in the current branch is refused.
+    ///
+    /// # Errors
+    /// `invalid_branch`, `unknown_branch`, `branch_current`, `not_merged` or a system failure.
+    fn delete_branch(&self, name: &str, force: bool) -> Result<(), VcsError>;
+    /// Merges a local branch into the current one. A merge that stops on conflicts is undone and
+    /// answers `merge_conflicts`: the tree is left as it was.
+    ///
+    /// # Errors
+    /// `invalid_branch`, `unknown_branch`, `branch_current`, `dirty_tree`, `merge_conflicts` or
+    /// a system failure.
+    fn merge_branch(&self, name: &str) -> Result<MergeOutcome, VcsError>;
+    /// Replaces the last commit with one holding its changes plus the staged ones, with `message`
+    /// (`None` keeps the old message). Answers the new commit id.
+    ///
+    /// # Errors
+    /// `no_commits`, `empty_message`, `conflicts` or a system failure.
+    fn amend(&self, message: Option<&str>) -> Result<String, VcsError>;
+    /// The stash list, newest first.
+    ///
+    /// # Errors
+    /// A system failure.
+    fn stash_list(&self) -> Result<Vec<StashEntry>, VcsError>;
+    /// Sets the project's uncommitted changes (untracked files included) aside; the tree returns
+    /// to `HEAD`. Answers the new entry.
+    ///
+    /// # Errors
+    /// `nothing_to_stash`, `no_commits`, `conflicts` or a system failure.
+    fn stash_push(&self, message: &str) -> Result<StashEntry, VcsError>;
+    /// Brings a stash entry's changes back; the entry stays in the list.
+    ///
+    /// # Errors
+    /// `stash_not_found`, `dirty_tree`, `merge_conflicts` or a system failure.
+    fn stash_apply(&self, index: usize) -> Result<(), VcsError>;
+    /// Deletes a stash entry.
+    ///
+    /// # Errors
+    /// `stash_not_found` or a system failure.
+    fn stash_drop(&self, index: usize) -> Result<(), VcsError>;
 }
 
 /// What the badges and the status bar show.
@@ -839,6 +920,26 @@ fn slot_texts(state: &VcsState) -> Option<(String, String)> {
     }
 }
 
+/// Per-entity revision states and live names for an open `.level.d` directory, rebuilt once per
+/// VCS poll.
+#[derive(Resource, Debug, Clone, Default)]
+struct EntityRevisionStates {
+    level: Option<String>,
+    entities: std::collections::BTreeMap<regia_core::id::Guid, String>,
+    entity_names: Arc<std::collections::BTreeMap<regia_core::id::Guid, String>>,
+}
+
+/// Cached live entity names for changed `.entity.ron` files in the open level directory, rebuilt
+/// once per VCS poll (zero per-frame entity queries).
+pub(super) fn entity_names_cache(
+    world: &World,
+) -> Arc<std::collections::BTreeMap<regia_core::id::Guid, String>> {
+    world
+        .get_resource::<EntityRevisionStates>()
+        .map(|s| Arc::clone(&s.entity_names))
+        .unwrap_or_default()
+}
+
 /// Fills the revision hooks from the status cache, once per answer ([`VcsStatus::generation`]):
 /// [`crate::shell_status::RevisionSlot`] (what `editor.status_bar` reports),
 /// [`crate::content_actions::AssetRevisionStates`] (the asset tooltip) and
@@ -863,33 +964,96 @@ fn publish(world: &mut World) {
         });
     world.insert_resource(slot);
     let mut states = std::collections::BTreeMap::new();
+    let mut entity_states = EntityRevisionStates::default();
     if let VcsState::Ready(status) = &state {
         for file in &status.files {
             states.insert(file.path.clone(), file.state().name().to_string());
         }
-        // A level directory takes the state of any changed file inside it: the column reads the
-        // level's own path.
-        if let (Some(rel), Some(level)) = (level_path(world), level_state(world)) {
-            states.entry(rel).or_insert_with(|| level.name().to_string());
+        // A level directory takes the state of any changed file inside it: the level row reads
+        // the level's own path, while individual entity rows read their own `.entity.ron` state.
+        if let Some(rel) = level_path(world) {
+            if let Some(level) = level_state(world) {
+                states
+                    .entry(rel.clone())
+                    .or_insert_with(|| level.name().to_string());
+            }
+            if crate::level_storage::is_level_dir_rel(&rel) {
+                let entities = crate::level_storage::entity_revision_states_for_level(status, &rel);
+                let mut names = std::collections::BTreeMap::new();
+                if !entities.is_empty()
+                    && let Some(open_id) = world
+                        .get_resource::<crate::level_io::OpenLevel>()
+                        .map(|open| open.id)
+                {
+                    let mut query = world.query::<(
+                        &regia_scene::components::EntityGuid,
+                        &regia_scene::components::Name,
+                        &regia_scene::level::LevelMember,
+                    )>();
+                    for (guid, name, member) in query.iter(world) {
+                        if member.level() == open_id
+                            && entities.contains_key(&guid.0)
+                            && !name.as_str().is_empty()
+                        {
+                            names.insert(guid.0, name.as_str().to_string());
+                        }
+                    }
+                }
+                entity_states = EntityRevisionStates {
+                    level: Some(rel.clone()),
+                    entities,
+                    entity_names: Arc::new(names),
+                };
+            }
         }
     }
+    world.insert_resource(entity_states);
     world.insert_resource(crate::content_actions::AssetRevisionStates(states));
     world.insert_resource(crate::outliner_columns::RevisionColumn(Some(revision_cell)));
 }
 
+/// The saved record's [`regia_core::id::Guid`] for `entity`: its own `EntityGuid`, or, for a
+/// prefab-internal child, the guid of the scene-root holder that the child's `PrefabLink` subtree
+/// hangs from. Walking up through ancestors that carry a `PrefabLink` stops at the first ancestor
+/// without one, whose guid is what the level-directory entity file is named with.
+fn entity_record_guid(world: &World, entity: Entity) -> Option<regia_core::id::Guid> {
+    let mut cursor = entity;
+    for _ in 0..256 {
+        if world.get::<regia_scene::prefab::PrefabLink>(cursor).is_none() {
+            return world
+                .get::<regia_scene::components::EntityGuid>(cursor)
+                .map(|guid| guid.0);
+        }
+        cursor = world.get::<ChildOf>(cursor)?.parent();
+    }
+    None
+}
+
 /// The Outliner's Revision cell of `entity`: the state of the file the entity comes from, the open
-/// level, or the prefab being edited (an entity of the level drawn around an Edit in place session
-/// still reads the level). Empty for a clean file and without revision control.
+/// level (or the entity's own `.entity.ron` file for a `.level.d` directory level), or the prefab
+/// being edited (an entity of the level drawn around an Edit in place session still reads the
+/// level). Empty for a clean file and without revision control.
 #[must_use]
 pub fn revision_cell(world: &World, entity: Entity) -> Option<String> {
     let prefab = world
         .get_resource::<crate::prefab_edit::PrefabEditMode>()
         .and_then(|mode| mode.path.as_deref())
         .filter(|_| world.get::<crate::prefab_edit::PrefabContext>(entity).is_none());
-    let rel = match prefab {
-        Some(path) => project_rel(world, path)?,
-        None => level_path(world)?,
-    };
+    if let Some(path) = prefab {
+        let rel = project_rel(world, path)?;
+        return world
+            .get_resource::<crate::content_actions::AssetRevisionStates>()?
+            .state_of(&rel)
+            .map(str::to_string);
+    }
+    let rel = level_path(world)?;
+    if crate::level_storage::is_level_dir_rel(&rel) {
+        let per_entity = world.get_resource::<EntityRevisionStates>()?;
+        if per_entity.level.as_deref() == Some(rel.as_str()) {
+            let guid = entity_record_guid(world, entity)?;
+            return per_entity.entities.get(&guid).cloned();
+        }
+    }
     world
         .get_resource::<crate::content_actions::AssetRevisionStates>()?
         .state_of(&rel)

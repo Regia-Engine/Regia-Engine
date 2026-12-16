@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/desync_hash.rs lines 1-343 and
-// ir-sim/src/state/desync_fold.rs lines 1-350, commit d6ed37677, tag regia-absorb-1), ADR-8012.
-// Mark: adapt (ADR-8047). Named changes: (1) the system list is a parameter (`Systems<N>`, folded by a
-// game's `SystemFold<N>`) instead of DO27's thirteen names and its game-state fold, which stays in the
-// game; (2) the canonical float rule (`mix.rs`); (3) the process-wide environment hooks (sample period,
-// injection plan, armed log tick) became values a host owns (`should_sample`'s period, `parse_inject`,
-// `SystemLogArm`). The ring, the join, the report order and the log line shapes are DO27's.
-// ADR-8547 (Regia's own code, no DO27 text): the checked fold (`fold_system_hashes`, `Folded`), the
-// ring's opt-in raw-bits rows and partial flags (`SystemRing::with_raw`, `RingRow`) and the
-// diagnosis over them (`diagnose`, `Diagnosis`, `diagnosis_lines`).
 
 //! Per-system lockstep hashes: the desync diagnosis (spec 120 § 7.6, ADR-8047).
 //!
@@ -33,7 +23,7 @@
 //! added to a folded struct is covered without touching the fold when it serializes a value. Only
 //! values are mixed, in order, with no field names, type names or field counts: a unit field, a
 //! `#[serde(skip)]` field and a skipped `skip_serializing_if` field write nothing, and two structs
-//! whose written values line up fold to the same word (Direct Order 27's encoding, kept as is,
+//! whose written values line up fold to the same word (a partner game's encoding, kept as is,
 //! ADR-8621). Fold only stable-order collections (`Vec`, arrays, `BTreeMap`), and entity rows in id
 //! order.
 //!
@@ -81,7 +71,7 @@
 #[cfg(test)]
 mod test_sim;
 #[cfg(test)]
-// The as-is DO27 test bodies stay as copied; the ignored perf probe `desync_hash_cost` times its loop.
+// The as-is partner test bodies stay as copied; the ignored perf probe `desync_hash_cost` times its loop.
 #[expect(
     clippy::disallowed_methods,
     reason = "Instant::now in the #[ignore]d desync_hash_cost probe: prints a cost, never steps a sim (ADR-8367)"
@@ -244,7 +234,7 @@ impl<const N: usize> Systems<N> {
 /// One `u64` per system, in [`Systems`] order.
 ///
 /// Serializes as a struct with one field `words` holding an `N`-tuple of `u64` (the shape a derive
-/// gives a `[u64; N]` field, so a 13-system vector is wire-compatible with DO27's).
+/// gives a `[u64; N]` field, so a 13-system vector is wire-compatible with a partner game's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SystemHashes<const N: usize> {
     /// The words, in [`Systems`] order.

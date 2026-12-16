@@ -3,13 +3,13 @@
 <!-- index: Replay -->
 <!-- index: ReplaySim -->
 
-`regia_framework::replay_sim::ReplaySim` plays a Direct Order 27 `.do27replay` (version 2, 3 or 4)
+`regia_framework::replay_sim::ReplaySim` plays a partner game `.matchreplay` (version 2, 3 or 4)
 for rendering, camera and VFX work. Playback never re-simulates: between two recorded full
 snapshots the entity set is the last full's, unless sub-tick blending is on (below). It is an `ExternalSim`, so the
 [sim bridge](../agents/framework.md) turns a replay into entities, and it is also a plain resource
 that the agent protocol drives without a window ([agent page](../agents/replay.md)).
 
-No DO27 data is in this repository. The test helper `replay_sim::SyntheticReplay` builds replay bytes
+No partner data is in this repository. The test helper `replay_sim::SyntheticReplay` builds replay bytes
 record by record for tests and tools.
 
 This file is presentation playback. It does not re-simulate a match. A lockstep match recorded for
@@ -31,7 +31,7 @@ use regia_framework::replay_sim::ReplaySim;
 use regia_framework::sim_bridge::SimBridgePlugin;
 
 let mut sim = ReplaySim::new();
-sim.load_path(std::path::Path::new("saved/replays/match.do27replay"))?;
+sim.load_path(std::path::Path::new("saved/replays/match.matchreplay"))?;
 sim.set_playing(true);
 app.add_plugins(SimBridgePlugin::<ReplaySim>::new(sim));
 ```
@@ -141,7 +141,7 @@ for index in file.moments_matching(&query) { let moment = &file.moments[index]; 
 ```
 
 Fields: `kind`, `from_tick`, `to_tick`, `entity` (attacker, victim or either slot), `attacker`,
-`victim`, `fight`, `round`, `weapon` and `min_importance`. Positions are Regia Engine metres (DO27's frame
+`victim`, `fight`, `round`, `weapon` and `min_importance`. Positions are Regia Engine metres (a partner game's frame
 is metres, +Y up, forward -Z, so `sim_to_regia` is the identity on axes).
 
 ## Putting a camera on a kill

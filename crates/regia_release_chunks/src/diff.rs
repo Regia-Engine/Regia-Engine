@@ -6,8 +6,7 @@
 //! (that string is used even when the asset name is empty). Malformed input is
 //! `release_input`. The byte formatting is display only; it is not lockstep math.
 //!
-//! Behavior follows the release-diff requirements at pin `c9513623f` (`regia-absorb-4`).
-//! Python was not copied. A consumer that still says `glibc_required` maps onto `libc_required`.
+//! A consumer that still says `glibc_required` maps onto `libc_required`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

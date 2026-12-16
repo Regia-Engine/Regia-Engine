@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The ECS effects context is built on a warm worker (ADR-195 "Warm coverage"; DO27
+//! The ECS effects context is built on a warm worker (ADR-195 "Warm coverage"; a partner game
 //! INTEGRATE_005 § 3 logged `regia_vfx/src/gpu/{mod.rs, radix_sort.rs}` pipelines "created
 //! outside the warm queue"). With a started `PipelineWarmQueue`, `VfxRuntimePlugin` builds the
 //! `VfxGpu` (simulation, sort and radix-sort compute pipelines) and its render sets for the HDR

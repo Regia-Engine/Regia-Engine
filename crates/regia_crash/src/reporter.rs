@@ -494,11 +494,12 @@ impl CrashReporter {
 }
 
 /// What leaves the machine of an uploaded report or match log: its text (invalid UTF-8 becomes
-/// U+FFFD; the upload is `text/plain`) through `regia_platform::crash::scrub_field`, the function a
-/// report's fields are written through. The home folder becomes `~`, secrets `[redacted]` and email
-/// addresses `[email]` (ADR-3285).
+/// U+FFFD; the upload is `text/plain`) through `regia_core::privacy::scrub_log`, the pipeline a
+/// report's fields are written through. The home folder becomes `~`, secrets and the game's
+/// registered secrets `[redacted]` and email addresses `[email]` (ADR-3285, ADR-14441). An upload
+/// never runs inside a panic hook, so it waits for the secret registry rather than failing closed.
 pub fn scrub_upload(bytes: &[u8]) -> Vec<u8> {
-    regia_platform::crash::scrub_field(&String::from_utf8_lossy(bytes)).into_bytes()
+    regia_core::privacy::scrub_log(&String::from_utf8_lossy(bytes)).into_bytes()
 }
 
 /// The `Startup` system set holding the next-start upload. A game that loads its endpoint and

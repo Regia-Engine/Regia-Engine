@@ -243,6 +243,7 @@ fn parallel_rigs_publish_notifies_in_query_order() {
             time: 0.001,
             name: "pulse".into(),
             payload: None,
+            duration: None,
         });
         *app.world_mut().get_mut::<Animator>(rig).expect("animator") = Animator::single(clip, true);
     }

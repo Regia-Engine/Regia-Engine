@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/front/gpu.rs, commit c9513623f), ADR-8012.
-// Adapted (docs/ported-sources.toml): rounded boxes and outlines by signed distance, glyphs from
-// paged texture arrays, colour glyphs, four image slots, and the sRGB encode moved from the
-// composite pass into this one (the list draws straight into the frame).
 //
 // The 2D draw list (`regia_quick::draw2d`): one instanced quad per instance, coverage per pixel.
 // Coordinates are physical pixels, origin top-left, +Y down. Colours are premultiplied linear;

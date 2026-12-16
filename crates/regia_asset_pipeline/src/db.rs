@@ -106,8 +106,9 @@ impl AssetDatabase {
         Ok(())
     }
 
-    /// Scan `assets/` for sources (skips `.meta` sidecars, macOS AppleDouble `._*` files and the
-    /// staging directories of `regia upgrade-project --write`, ADR-8861).
+    /// Scan `assets/` for sources (skips `.meta` sidecars, macOS AppleDouble `._*` files, the
+    /// staging directories of `regia upgrade-project --write`, ADR-8861, and the redirect table
+    /// `assets/.redirects.ron`, ADR-14445).
     pub fn discover_sources(assets_root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if !assets_root.is_dir() {
@@ -124,6 +125,10 @@ impl AssetDatabase {
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_sidecar_or_scratch_name(name) {
+                continue;
+            }
+            // The redirect table is project metadata, not an asset (a RON source would cook).
+            if name == regia_asset::redirects::REDIRECTS_FILE && entry.depth() == 1 {
                 continue;
             }
             out.push(p.to_path_buf());
@@ -786,6 +791,7 @@ mod tests {
             "hero.glb.META",
             "._hero.glb",
             "Rock.PNG",
+            ".redirects.ron",
         ] {
             std::fs::write(assets.join(name), b"x").expect("write");
         }

@@ -290,6 +290,9 @@ pub struct ModelingDocument {
     preview_token: u64,
     file: ModelingDocumentFile,
     mesh: Arc<EditMesh>,
+    uv_data: Arc<crate::uv_editor::ModelUvData>,
+    /// Project-relative `.model.ron` path when opened from or saved to disk.
+    document_path: Option<String>,
     /// The selection.
     pub selection: ModelSelection,
     revision: u64,
@@ -298,19 +301,54 @@ pub struct ModelingDocument {
 }
 
 impl ModelingDocument {
-    /// A document from a saved `.model.ron` value (its mesh validated by the kernel's rules).
+    /// A document from a saved `.model.ron` value (its mesh, extra UV channels and seam edges
+    /// validated by the document rules).
     ///
     /// # Errors
     ///
-    /// [`codes::INVALID_INPUT`] or [`codes::LIMIT_REACHED`] when the mesh breaks the document rules.
+    /// [`codes::INVALID_INPUT`] or [`codes::LIMIT_REACHED`] when the mesh or UV data breaks the
+    /// document rules.
     pub fn from_file(file: ModelingDocumentFile) -> Result<Self, ModelingError> {
+        let extra = file.extra_uvs.clone();
+        Self::from_file_with_uv(file, extra)
+    }
+
+    /// A document from a saved `.model.ron` value plus extra UV channels (`TEXCOORD_1..`).
+    ///
+    /// # Errors
+    ///
+    /// [`codes::INVALID_INPUT`] or [`codes::LIMIT_REACHED`] when the mesh or extra UV channels
+    /// break the document rules.
+    pub fn from_file_with_uv(
+        file: ModelingDocumentFile,
+        extra_uv_channels: Vec<Vec<[f32; 2]>>,
+    ) -> Result<Self, ModelingError> {
         let mesh = file.edit_mesh();
         mesh.validate()?;
+        let seams: BTreeSet<(u32, u32)> = file
+            .uv_seams
+            .iter()
+            .filter_map(|&[a, b]| (a != b).then_some((a.min(b), a.max(b))))
+            .collect();
+        let uv_data = crate::uv_editor::ModelUvData {
+            extra_channels: extra_uv_channels,
+            seams,
+        };
+        uv_data.validate(&mesh).map_err(|e| {
+            let code = if e.code == crate::uv_editor::codes::LIMIT_REACHED {
+                codes::LIMIT_REACHED
+            } else {
+                codes::INVALID_INPUT
+            };
+            ModelingError::new(code, e.message)
+        })?;
         Ok(Self {
             identity: next_token(),
             preview_token: next_token(),
             file,
             mesh: Arc::new(mesh),
+            uv_data: Arc::new(uv_data),
+            document_path: None,
             selection: ModelSelection::default(),
             revision: 1,
             dirty: false,
@@ -378,6 +416,42 @@ impl ModelingDocument {
         Arc::clone(&self.mesh)
     }
 
+    /// The document's extra UV channels (`TEXCOORD_1..`) and marked seam edges.
+    #[must_use]
+    pub fn uv_data(&self) -> &crate::uv_editor::ModelUvData {
+        &self.uv_data
+    }
+
+    /// The document's UV side data snapshot (shared with undo entries and export jobs).
+    #[must_use]
+    pub fn uv_data_arc(&self) -> Arc<crate::uv_editor::ModelUvData> {
+        Arc::clone(&self.uv_data)
+    }
+
+    /// Total UV channels on this document (`0` when `mesh.uvs` is empty).
+    #[must_use]
+    pub fn uv_channel_count(&self) -> usize {
+        self.uv_data.channel_count(&self.mesh)
+    }
+
+    /// Returns UV channel `index` (`0` is `EditMesh::uvs`; `1..` are extra channels).
+    #[must_use]
+    pub fn uv_channel(&self, index: usize) -> Option<&[[f32; 2]]> {
+        self.uv_data.channel(&self.mesh, index)
+    }
+
+    /// Extra UV channels beyond UV0 (`TEXCOORD_1..`).
+    #[must_use]
+    pub fn extra_uv_channels(&self) -> &[Vec<[f32; 2]>] {
+        &self.uv_data.extra_channels
+    }
+
+    /// Marked UV seam edges as canonical `(a, b)` vertex index pairs.
+    #[must_use]
+    pub fn uv_seams(&self) -> &BTreeSet<(u32, u32)> {
+        &self.uv_data.seams
+    }
+
     /// The revision: it grows on every change of the mesh (edit, undo, redo, drag preview).
     #[must_use]
     pub fn revision(&self) -> u64 {
@@ -395,13 +469,28 @@ impl ModelingDocument {
         self.dirty = false;
     }
 
-    /// The saved form of the current state (seed provenance and export path kept).
+    /// The project-relative `.model.ron` path this document was opened from or saved to.
+    #[must_use]
+    pub fn document_path(&self) -> Option<&str> {
+        self.document_path.as_deref()
+    }
+
+    /// Records the project-relative `.model.ron` path for Save and Save all.
+    pub fn set_document_path(&mut self, path: Option<String>) {
+        self.document_path = path;
+    }
+
+    /// The saved form of the current state (seed provenance, export path, extra UV channels and
+    /// canonical seam edges kept).
     #[must_use]
     pub fn to_file(&self) -> ModelingDocumentFile {
-        ModelingDocumentFile::new(
+        let seams: Vec<[u32; 2]> = self.uv_data.seams.iter().map(|&(a, b)| [a, b]).collect();
+        ModelingDocumentFile::new_with_uv(
             self.file.seed.clone(),
             self.file.export.clone(),
             (*self.mesh).clone(),
+            self.uv_data.extra_channels.clone(),
+            seams,
         )
     }
 
@@ -422,9 +511,15 @@ impl ModelingDocument {
         Ok(conn)
     }
 
-    /// Replaces the mesh and selection (an edit, an undo or a drag preview).
-    fn set_state(&mut self, mesh: Arc<EditMesh>, selection: ModelSelection) {
+    /// Replaces the mesh, UV side data and selection (an edit, an undo or a drag preview).
+    fn set_state_with_uv(
+        &mut self,
+        mesh: Arc<EditMesh>,
+        uv_data: Arc<crate::uv_editor::ModelUvData>,
+        selection: ModelSelection,
+    ) {
         self.mesh = mesh;
+        self.uv_data = uv_data;
         self.selection = selection;
         self.selection.retain_valid(&self.mesh);
         self.revision += 1;
@@ -432,12 +527,25 @@ impl ModelingDocument {
         self.dirty = true;
         self.connectivity = None;
     }
+
+    /// Replaces the mesh and selection, reconciling extra UV channels and seams with the new mesh.
+    fn set_state(&mut self, mesh: Arc<EditMesh>, selection: ModelSelection) {
+        let mut uv_next = (*self.uv_data).clone();
+        uv_next.reconcile_with_mesh(&mesh);
+        let uv_arc = if uv_next == *self.uv_data {
+            Arc::clone(&self.uv_data)
+        } else {
+            Arc::new(uv_next)
+        };
+        self.set_state_with_uv(mesh, uv_arc, selection);
+    }
 }
 
 /// Opens `document` as the world's modeling document, replacing any open one.
 pub fn open_document(world: &mut World, mut document: ModelingDocument) {
     document.identity = next_token();
     document.preview_token = next_token();
+    let uv_count = document.uv_channel_count();
     world.insert_resource(document);
     let mut mode = world.get_resource_or_insert_with(ModelingMode::default);
     mode.drag = None;
@@ -446,6 +554,15 @@ pub fn open_document(world: &mut World, mut document: ModelingDocument) {
     mode.press = None;
     mode.press_pane = None;
     mode.preview = None;
+    if let Some(mut uv) = world.get_resource_mut::<crate::uv_editor::UvEditorState>() {
+        uv.active_channel = if uv_count == 0 {
+            0
+        } else {
+            uv.active_channel.min(uv_count - 1)
+        };
+        uv.selection.clear();
+        uv.last_error = None;
+    }
 }
 
 /// Closes the open modeling document: a running drag is cancelled and the document is removed.
@@ -462,18 +579,25 @@ pub fn close_document(world: &mut World) {
         mode.preview = None;
         mode.last_error = None;
     }
+    if let Some(mut uv) = world.get_resource_mut::<crate::uv_editor::UvEditorState>() {
+        uv.active_channel = 0;
+        uv.selection.clear();
+        uv.last_error = None;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Undo
 
-/// One modeling edit on the shared undo stack (spec 127 § 6): before/after mesh snapshots shared
-/// through `Arc`, and the selection before and after.
+/// One modeling edit on the shared undo stack (spec 127 § 6): before/after mesh and UV side-data
+/// snapshots shared through `Arc`, and the selection before and after.
 #[derive(Debug, Clone)]
 pub struct ModelEdit {
     document: u64,
     before: Arc<EditMesh>,
     after: Arc<EditMesh>,
+    uv_before: Arc<crate::uv_editor::ModelUvData>,
+    uv_after: Arc<crate::uv_editor::ModelUvData>,
     selection_before: ModelSelection,
     selection_after: ModelSelection,
     label: String,
@@ -500,7 +624,11 @@ impl EditorCommand for ModelEdit {
         if let Some(mut doc) = world.get_resource_mut::<ModelingDocument>()
             && doc.identity == self.document
         {
-            doc.set_state(Arc::clone(&self.after), self.selection_after.clone());
+            doc.set_state_with_uv(
+                Arc::clone(&self.after),
+                Arc::clone(&self.uv_after),
+                self.selection_after.clone(),
+            );
             invalidate_hover(world);
         }
     }
@@ -509,7 +637,11 @@ impl EditorCommand for ModelEdit {
         if let Some(mut doc) = world.get_resource_mut::<ModelingDocument>()
             && doc.identity == self.document
         {
-            doc.set_state(Arc::clone(&self.before), self.selection_before.clone());
+            doc.set_state_with_uv(
+                Arc::clone(&self.before),
+                Arc::clone(&self.uv_before),
+                self.selection_before.clone(),
+            );
             invalidate_hover(world);
         }
     }
@@ -522,10 +654,12 @@ impl EditorCommand for ModelEdit {
             || self.drag.is_none()
             || self.drag != next.drag
             || !Arc::ptr_eq(&self.after, &next.before)
+            || !Arc::ptr_eq(&self.uv_after, &next.uv_before)
         {
             return false;
         }
         self.after = Arc::clone(&next.after);
+        self.uv_after = Arc::clone(&next.uv_after);
         self.selection_after = next.selection_after.clone();
         true
     }
@@ -547,9 +681,11 @@ pub(crate) fn commit(world: &mut World, label: String, after: EditMesh, selectio
     };
     let document = doc.identity;
     let before = doc.mesh_arc();
+    let uv_before = doc.uv_data_arc();
     let selection_before = doc.selection.clone();
     let after = Arc::new(after);
     doc.set_state(Arc::clone(&after), selection_after);
+    let uv_after = doc.uv_data_arc();
     let selection_after = doc.selection.clone();
     invalidate_hover(world);
     push_edit(
@@ -558,12 +694,56 @@ pub(crate) fn commit(world: &mut World, label: String, after: EditMesh, selectio
             document,
             before,
             after,
+            uv_before,
+            uv_after,
             selection_before,
             selection_after,
             label,
             drag: None,
         },
     );
+}
+
+/// Records an applied edit with explicit UV side data (extra channels and seams). When `drag` is
+/// `Some(id)`, consecutive edits with the same id coalesce on the global undo stack; when `None`,
+/// the entry is sealed as a discrete undo step.
+pub(crate) fn commit_with_uv(
+    world: &mut World,
+    label: String,
+    after: EditMesh,
+    uv_after: crate::uv_editor::ModelUvData,
+    selection_after: ModelSelection,
+    drag: Option<u64>,
+) {
+    let Some(mut doc) = world.get_resource_mut::<ModelingDocument>() else {
+        return;
+    };
+    let document = doc.identity;
+    let before = doc.mesh_arc();
+    let uv_before = doc.uv_data_arc();
+    let selection_before = doc.selection.clone();
+    let after = Arc::new(after);
+    let uv_after = Arc::new(uv_after);
+    doc.set_state_with_uv(Arc::clone(&after), Arc::clone(&uv_after), selection_after);
+    let selection_after = doc.selection.clone();
+    invalidate_hover(world);
+    let edit = ModelEdit {
+        document,
+        before,
+        after,
+        uv_before,
+        uv_after,
+        selection_before,
+        selection_after,
+        label,
+        drag,
+    };
+    if drag.is_some() {
+        let mut undo = world.get_resource_or_insert_with(UndoStack::new);
+        undo.push(Box::new(edit));
+    } else {
+        push_edit(world, edit);
+    }
 }
 
 fn push_edit(world: &mut World, edit: ModelEdit) {
@@ -744,6 +924,7 @@ struct DragState {
     dirty: bool,
     tool: ModelTool,
     start: Arc<EditMesh>,
+    uv_start: Arc<crate::uv_editor::ModelUvData>,
     selection: ModelSelection,
     vertices: Vec<u32>,
     pivot: [f32; 3],
@@ -777,7 +958,7 @@ pub struct ModelingMode {
     last_pointer: Option<Vec2>,
     press: Option<Vec2>,
     press_pane: Option<egui::Id>,
-    preview: Option<(u64, PreviewMesh)>,
+    preview: Option<((u64, usize, u32), PreviewMesh)>,
     key_frame: Option<u64>,
     action_frame: Option<u64>,
 }
@@ -1478,6 +1659,7 @@ pub fn begin_drag(world: &mut World) -> Result<(), ModelingError> {
         dirty: doc.dirty,
         tool,
         start: doc.mesh_arc(),
+        uv_start: doc.uv_data_arc(),
         selection: doc.selection.clone(),
         pivot: selection_pivot(doc.mesh(), &vertices),
         vertices,
@@ -1534,6 +1716,8 @@ pub fn end_drag(world: &mut World) {
         document: doc.identity,
         before: drag.start,
         after: doc.mesh_arc(),
+        uv_before: drag.uv_start,
+        uv_after: doc.uv_data_arc(),
         selection_before: drag.selection,
         selection_after: doc.selection.clone(),
         label: format!("{} ×{}", drag.tool.title().to_lowercase(), drag.vertices.len()),
@@ -1553,7 +1737,7 @@ pub fn cancel_drag(world: &mut World) {
     if drag.moved
         && let Some(mut doc) = world.get_resource_mut::<ModelingDocument>()
     {
-        doc.set_state(drag.start, drag.selection);
+        doc.set_state_with_uv(drag.start, drag.uv_start, drag.selection);
         doc.dirty = drag.dirty;
     }
     invalidate_hover(world);
@@ -2051,37 +2235,49 @@ fn tick(world: &mut World) -> bool {
 // Preview
 
 /// The flat-shaded preview mesh of the open document (spec 127 § 9): rebuilt only when the
-/// document mesh changed, else the cached one. `None` while the mode is off or no document
-/// is open. Returns `(mesh key, mesh)`; the key changes on edits and document replacement.
+/// document mesh, active UV channel or checker tile scale changed, else the cached one. `None`
+/// while the mode is off or no document is open. Returns `(mesh key, mesh)`; the key changes on
+/// edits, UV channel switches and document replacement.
 pub fn preview_mesh(world: &mut World) -> Option<(u64, PreviewMesh)> {
     if !is_live(world) {
         return None;
     }
     let revision = world.resource::<ModelingDocument>().preview_token;
-    if let Some((rev, mesh)) = &world.resource::<ModelingMode>().preview
-        && *rev == revision
+    let (uv_channel, uv_scale) = crate::uv_editor::preview_uv_settings(world);
+    let cache_key = (revision, uv_channel, uv_scale.to_bits());
+    let mesh_key = MODEL_PREVIEW_MESH_KEY
+        ^ revision
+        ^ ((uv_channel as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ u64::from(uv_scale.to_bits()).rotate_left(17);
+    if let Some((cached, mesh)) = &world.resource::<ModelingMode>().preview
+        && *cached == cache_key
     {
-        return Some((MODEL_PREVIEW_MESH_KEY ^ revision, Arc::clone(mesh)));
+        return Some((mesh_key, Arc::clone(mesh)));
     }
     let _span = tracing::debug_span!("regia_editor::model_preview").entered();
-    let mesh = build_preview(world.resource::<ModelingDocument>().mesh());
+    let doc = world.resource::<ModelingDocument>();
+    let uvs = doc.uv_channel(uv_channel).unwrap_or(&[]);
+    let mesh = build_preview(doc.mesh(), uvs, uv_scale);
     let mut mode = world.resource_mut::<ModelingMode>();
     mode.preview_rebuilds += 1;
-    mode.preview = Some((revision, Arc::clone(&mesh)));
-    Some((MODEL_PREVIEW_MESH_KEY ^ revision, mesh))
+    mode.preview = Some((cache_key, Arc::clone(&mesh)));
+    Some((mesh_key, mesh))
 }
 
-/// Flat normals, one vertex per triangle corner, UV0 when the document has it.
-fn build_preview(mesh: &EditMesh) -> PreviewMesh {
+/// Flat normals, one vertex per triangle corner, using `uvs` (the active UV channel) scaled by
+/// `uv_scale`.
+fn build_preview(mesh: &EditMesh, uvs: &[[f32; 2]], uv_scale: f32) -> PreviewMesh {
     let mut vertices = Vec::with_capacity(mesh.triangles.len() * 3);
     for tri in &mesh.triangles {
         let [a, b, c] = tri.map(|i| v3(mesh.positions[i as usize]));
         let n = (b - a).cross(c - a).normalize_or_zero();
         for &i in tri {
+            let raw = uvs.get(i as usize).copied().unwrap_or([0.0; 2]);
+            let uv = [raw[0] * uv_scale, raw[1] * uv_scale];
             vertices.push(LabVertex::from_pos_normal_uv(
                 mesh.positions[i as usize],
                 [n.x, n.y, n.z],
-                mesh.uvs.get(i as usize).copied().unwrap_or([0.0; 2]),
+                uv,
             ));
         }
     }
@@ -2431,6 +2627,17 @@ pub fn paint_overlay(ui: &egui::Ui, world: &World, camera: &EditorCamera, rect: 
             }
         }
     }
+    if world
+        .get_resource::<crate::uv_editor::UvEditorState>()
+        .is_some_and(|uv| uv.view.show_seams)
+    {
+        let seam_stroke = egui::Stroke::new(2.5, tokens.accents.unsaved);
+        for &(a, b) in doc.uv_seams() {
+            if let (Some(pa), Some(pb)) = (to_screen(a), to_screen(b)) {
+                painter.line_segment([pa, pb], seam_stroke);
+            }
+        }
+    }
     if let Some(ModelPick::Edge(a, b)) = mode.hover
         && let (Some(pa), Some(pb)) = (to_screen(a), to_screen(b))
     {
@@ -2466,6 +2673,7 @@ pub fn paint_overlay(ui: &egui::Ui, world: &World, camera: &EditorCamera, rect: 
 /// Frame bookkeeping for the shell (no egui): counts the frame's work while the mode is live and
 /// keeps the preview current. Does nothing while the mode is off or no document is open.
 pub fn frame_effects(world: &mut World) {
+    crate::uv_editor::poll_async_unwrap(world);
     if !tick(world) {
         return;
     }
@@ -2788,7 +2996,7 @@ mod tests {
         let old_content_revision = regia_render::runtime::mesh_content_revision(old_key);
         let replacement =
             ModelingDocument::seed(PrimitiveShape::Box, [6.0, 4.0, 2.0]).expect("replacement box");
-        let expected = build_preview(replacement.mesh());
+        let expected = build_preview(replacement.mesh(), &replacement.mesh().uvs, 1.0);
         open_document(&mut world, replacement);
         let (new_key, actual) = preview_mesh(&mut world).expect("replacement preview");
         assert_eq!(

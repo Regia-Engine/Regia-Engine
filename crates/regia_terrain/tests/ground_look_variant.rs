@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The ground look compiles out of the shared colour pass while it is off (ADR-1452).
 //!
-//! v0.2.0 drew DO27's switchbacks 9-10 % slower than v0.1.29 on the RTX 5090: the ground look's
+//! v0.2.0 drew a partner game's switchbacks 9-10 % slower than v0.1.29 on the RTX 5090: the ground look's
 //! code (ADR-1408), compiled into the terrain forward fragment shader but never taken (every
 //! row zero), cost the pass 0.3-0.45 ms, most of it from one `max` with its local wetness.
 //! `terrain.wgsl` marks every line of the look (`// @ground-look-begin` / `-end`, with

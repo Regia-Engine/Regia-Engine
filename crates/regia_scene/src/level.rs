@@ -812,7 +812,7 @@ impl Default for SkyBody {
 }
 
 impl SkyBody {
-    /// Jupiter from Europa as the DO27 reference frames show it: 14° across (300 of 1080
+    /// Jupiter from Europa as the partner game reference frames show it: 14° across (300 of 1080
     /// rows through a 90° horizontal lens, a third of the way to the corner; the physical
     /// size is 12.2°, [`Self::physical_diameter_deg`]), banded, warm albedo.
     #[must_use]

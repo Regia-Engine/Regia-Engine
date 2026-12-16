@@ -44,6 +44,9 @@ pub const PREFS_FILE: &str = "editor_prefs.ron";
 pub const KEYMAP_FILE: &str = "editor_keymap.ron";
 /// The user's default dock layout inside the user config directory (`crate::editor_layout`).
 pub const USER_LAYOUT_FILE: &str = "editor_layout.ron";
+/// Preference key storing persisted per-workspace editor mode overrides as a JSON object
+/// (`{ "<workspace id>": "<mode id>" }`, ADR-14111).
+pub const WORKSPACE_MODES_PREF: &str = "layout.workspace_modes";
 
 pub(crate) const SHOW_ADVANCED_PREF: &str = "inspector.show_advanced";
 
@@ -313,15 +316,37 @@ pub const DIAGNOSTIC_COLOR_PREFS: [&str; 4] = [
     "appearance.color_success",
 ];
 
+/// The selection and gizmo color preferences, `#rrggbb` or empty for the theme's: selection
+/// outline, hover ring, locked selection outline, hovered gizmo handle.
+pub const OVERLAY_COLOR_PREFS: [&str; 4] = [
+    "appearance.color_selection",
+    "appearance.color_selection_hover",
+    "appearance.color_selection_locked",
+    "appearance.color_gizmo_hover",
+];
+/// The transform gizmo size preference in points (0 keeps the theme's).
+pub const GIZMO_SIZE_PREF: &str = "appearance.gizmo_size";
+/// The transform gizmo opacity preference for handles the pointer is not on (0 keeps the theme's).
+pub const GIZMO_OPACITY_PREF: &str = "appearance.gizmo_opacity";
+
+/// Whether `key` is an override laid over the loaded theme (diagnostic, selection and gizmo look),
+/// reapplied without reloading the theme file.
+fn is_theme_override_key(key: &str) -> bool {
+    DIAGNOSTIC_COLOR_PREFS.contains(&key)
+        || OVERLAY_COLOR_PREFS.contains(&key)
+        || key == GIZMO_SIZE_PREF
+        || key == GIZMO_OPACITY_PREF
+}
+
 /// Whether a change of `key` recomposes the editor theme ([`apply_appearance`]).
 fn is_appearance_color_key(key: &str) -> bool {
-    key == "appearance.theme" || key == CUSTOM_THEME_PREF || DIAGNOSTIC_COLOR_PREFS.contains(&key)
+    key == "appearance.theme" || key == CUSTOM_THEME_PREF || is_theme_override_key(key)
 }
 
 /// Extra checks of text preferences whose kind alone is too loose: a diagnostic color is empty or
 /// `#rrggbb`, a custom theme is empty or a valid theme name.
 fn check_text_value(key: &str, text: &str) -> Result<(), String> {
-    if DIAGNOSTIC_COLOR_PREFS.contains(&key) {
+    if DIAGNOSTIC_COLOR_PREFS.contains(&key) || OVERLAY_COLOR_PREFS.contains(&key) {
         let ok = text.is_empty()
             || (text.len() == 7 && text.starts_with('#') && text[1..].chars().all(|c| c.is_ascii_hexdigit()));
         if !ok {
@@ -338,6 +363,14 @@ fn check_text_value(key: &str, text: &str) -> Result<(), String> {
     if key == CUSTOM_THEME_PREF && !text.is_empty() && !crate::theme::valid_theme_name(text) {
         return Err(format!(
             "{key} takes a saved theme name (letters, digits, spaces, - and _), or \"\" for none"
+        ));
+    }
+    if key == WORKSPACE_MODES_PREF
+        && !text.is_empty()
+        && crate::workspaces::validate_workspace_modes_json(text).is_err()
+    {
+        return Err(format!(
+            "{key} takes a JSON object mapping workspace ids to mode ids (world, terrain, tiles2d, animation, ui_design, modeling), or \"\" for none"
         ));
     }
     Ok(())
@@ -504,6 +537,60 @@ pub const PREFS: &[PrefDef] = &[
         tier: PrefTier::Advanced,
     },
     PrefDef {
+        key: "appearance.color_selection",
+        category: "Appearance",
+        label: "Selection color",
+        description: "Color of the selection outline in the viewport, as #rrggbb; empty uses the theme's.",
+        kind: PrefKind::Text { max: 7 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "appearance.color_selection_hover",
+        category: "Appearance",
+        label: "Hover color",
+        description: "Color of the ring around the entity under the pointer in the viewport (drawn at half strength), as #rrggbb; empty uses the theme's.",
+        kind: PrefKind::Text { max: 7 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "appearance.color_selection_locked",
+        category: "Appearance",
+        label: "Locked selection color",
+        description: "Color of the selection outline of a locked entity, as #rrggbb; empty uses the theme's.",
+        kind: PrefKind::Text { max: 7 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "appearance.color_gizmo_hover",
+        category: "Appearance",
+        label: "Gizmo hover color",
+        description: "Color of the transform gizmo handle under the pointer or being dragged, as #rrggbb; empty uses the theme's (the handle's own axis color).",
+        kind: PrefKind::Text { max: 7 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: GIZMO_SIZE_PREF,
+        category: "Appearance",
+        label: "Gizmo size",
+        description: "Size of the transform gizmo in points (20 to 300); 0 uses the theme's.",
+        kind: PrefKind::Float { min: 0.0, max: 300.0 },
+        default: PrefDefault::Float(0.0),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: GIZMO_OPACITY_PREF,
+        category: "Appearance",
+        label: "Gizmo opacity",
+        description: "Opacity of the transform gizmo handles the pointer is not on (0.1 to 1); 0 uses the theme's.",
+        kind: PrefKind::Float { min: 0.0, max: 1.0 },
+        default: PrefDefault::Float(0.0),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
         key: crate::chrome_color_vision::PREF_KEY,
         category: "Appearance",
         label: "Color vision",
@@ -618,6 +705,15 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Bool(true),
         tier: PrefTier::Basic,
     },
+    PrefDef {
+        key: WORKSPACE_MODES_PREF,
+        category: "Layout",
+        label: "Workspace mode overrides",
+        description: "Persisted editor mode overrides per workspace as a JSON map of workspace id to mode id (world, terrain, tiles2d, animation, ui_design, modeling).",
+        kind: PrefKind::Text { max: 8192 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
     // Tab appearance (`crate::tab_appearance`, ADR-13317): read every frame, so a change applies live.
     PrefDef {
         key: crate::tab_appearance::TINT_PREF,
@@ -654,6 +750,27 @@ pub const PREFS: &[PrefDef] = &[
         kind: PrefKind::Text { max: 1024 },
         default: PrefDefault::Text(""),
         tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::launch_code_watch::AUTO_RELOAD_PREF,
+        category: "Code",
+        label: "Auto-reload launched game code",
+        description: "Automatically rebuild and reload Rust code into a running launched game when source files are saved or the IDE reload trigger file is created.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::launch_code_watch::DEBOUNCE_MS_PREF,
+        category: "Code",
+        label: "Launched code reload delay (ms)",
+        description: "Quiet delay in milliseconds after the last Rust source save before automatically rebuilding and reloading a running launched game.",
+        kind: PrefKind::Int {
+            min: 0,
+            max: crate::launch_code_watch::MAX_DEBOUNCE_MS as i64,
+        },
+        default: PrefDefault::Int(crate::launch_code_watch::DEFAULT_DEBOUNCE_MS as i64),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.path.terrain",
@@ -1002,6 +1119,33 @@ pub const PREFS: &[PrefDef] = &[
         tier: PrefTier::Basic,
     },
     PrefDef {
+        key: "camera.link_ortho",
+        category: "Camera",
+        label: "Link orthographic views",
+        description: "Panning or zooming one orthographic view moves the others, so a point keeps the same column or row in every view.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: "camera.ortho_depth",
+        category: "Camera",
+        label: "Orthographic view depth",
+        description: "What orthographic views show in depth: the whole level, or the selection (the level when nothing is selected). Both include at least 2 km on each side of the view center.",
+        kind: PrefKind::Choice(crate::ortho_panes::ORTHO_DEPTH_FIT_NAMES),
+        default: PrefDefault::Text("level"),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "camera.top_row_as_keypad",
+        category: "Camera",
+        label: "Number row as keypad",
+        description: "The number-row digits act as numeric keypad keys in the viewport whatever the navigation preset: 5 front, 8 top, 2 bottom, 6 and 4 the sides, 0 perspective, 1 and 3 orbit left and right, 7 and 9 orbit up and down, Alt for the opposite view, Alt+1 or Alt+3 turns around, Alt+0 switches projection.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
         key: "camera.near_clip",
         category: "Camera",
         label: "Near clip plane",
@@ -1033,6 +1177,17 @@ pub const PREFS: &[PrefDef] = &[
         description: "Size of the selected scene camera's picture-in-picture preview in the viewport: off, small, medium or large.",
         kind: PrefKind::Choice(crate::camera_preview::SIZE_CHOICES),
         default: PrefDefault::Text("medium"),
+        tier: PrefTier::Basic,
+    },
+    // Every pane's editor camera back to its pre-play pose when play ends
+    // (`crate::play_cameras`, ADR-14929).
+    PrefDef {
+        key: crate::play_cameras::RESTORE_PREF,
+        category: "Viewport",
+        label: "Restore cameras after play",
+        description: "When play stops, put every viewport pane's camera back where it was when play began; off keeps the view where play left it.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(true),
         tier: PrefTier::Basic,
     },
     PrefDef {
@@ -1100,6 +1255,24 @@ pub const PREFS: &[PrefDef] = &[
         kind: PrefKind::Text { max: 16384 },
         default: PrefDefault::Text(""),
         tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: crate::content_external::TERMINAL_PREF,
+        category: "Content Browser",
+        label: "Terminal command",
+        description: "What Open in terminal runs for a folder: a command where {dir} stands for the folder (the folder is also the working directory). Empty uses $TERMINAL or a terminal found on PATH on Linux, Windows Terminal or a console on Windows, Terminal on macOS. Agents cannot change it.",
+        kind: PrefKind::Text { max: 1024 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::content_external::PROGRAMS_PREF,
+        category: "Content Browser",
+        label: "External programs",
+        description: "What Open in external program runs, by file extension: entries like png,jpg=gimp {file} separated by semicolons ({file} stands for the file, else it is appended). Other extensions open with the system's default program. Agents cannot change it.",
+        kind: PrefKind::Text { max: 4096 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "vcs.git_command",
@@ -1176,6 +1349,25 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Bool(false),
         tier: PrefTier::Advanced,
     },
+    // Radial menu hold mouse trigger and favorite commands (P-031, ADR-14139).
+    PrefDef {
+        key: crate::radial_menu::MOUSE_BUTTON_PREF,
+        category: "Keyboard",
+        label: "Radial menu mouse button",
+        description: "Mouse button held to open the radial menu (release to run the highlighted command): none, middle, extra1, extra2 or secondary.",
+        kind: PrefKind::Choice(crate::radial_menu::MOUSE_BUTTON_CHOICES),
+        default: PrefDefault::Text("none"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::radial_menu::FAVORITES_PREF,
+        category: "Keyboard",
+        label: "Radial menu favorites",
+        description: "Comma-separated command ids (2 to 12) shown on the radial menu; empty uses the default six commands.",
+        kind: PrefKind::Text { max: 512 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Basic,
+    },
     PrefDef {
         key: "nav.auto_rebuild",
         category: "Navigation",
@@ -1239,6 +1431,52 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Text(""),
         tier: PrefTier::Advanced,
     },
+    // Per-entity level directory storage default (`vcs.level_entity_files`, ADR-14901).
+    PrefDef {
+        key: crate::level_storage::LEVEL_ENTITY_FILES_PREF,
+        category: "Revision control",
+        label: "Default level storage",
+        description: "Default storage layout for new levels: file (.level.ron), dir_readable (.level.d/ with readable <name>-<guid>.entity.ron files), or dir_guid (.level.d/ with bare guid filenames).",
+        kind: PrefKind::Choice(crate::level_storage::LEVEL_STORAGE_MODE_CHOICES),
+        default: PrefDefault::Text(crate::level_storage::DEFAULT_LEVEL_STORAGE_MODE),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::seq_timeline::shot_thumbs::SHOT_THUMBS_PREF,
+        category: "Sequence",
+        label: "Shot thumbnails",
+        description: "Show rendered camera thumbnails on shot sections in the sequence timeline. Turning this off shrinks the cut row.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::seq_timeline::shot_thumbs::SHOT_THUMB_SIZE_PREF,
+        category: "Sequence",
+        label: "Shot thumbnail size",
+        description: "Height and resolution of shot thumbnails drawn on the sequence timeline cut row (small, medium or large).",
+        kind: PrefKind::Choice(crate::seq_timeline::shot_thumbs::SHOT_THUMB_SIZES),
+        default: PrefDefault::Text("medium"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::remote_sessions::TRACY_PATH_PREF,
+        category: "Profiling",
+        label: "Tracy profiler executable",
+        description: "Path to the external Tracy Profiler GUI executable (v0.14.1, matching tracy-client-sys 0.30.0) launched by Open in Tracy.",
+        kind: PrefKind::Text { max: 4096 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: crate::remote_sessions::LAN_DISCOVERY_PREF,
+        category: "Profiling",
+        label: "LAN instance discovery",
+        description: "Allow the Sessions browser to ping and discover running Regia instances on private local networks (off by default; never active on public networks).",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
 ];
 
 /// Preferences only the owner sets: `editor.prefs_set` refuses them. The code editor command names a
@@ -1250,6 +1488,9 @@ pub const OWNER_ONLY_PREFS: &[&str] = &[
     "agents.commands",
     crate::meaning_search::PROVIDER_PREF,
     crate::meaning_search::COMMAND_PREF,
+    crate::content_external::TERMINAL_PREF,
+    crate::content_external::PROGRAMS_PREF,
+    crate::remote_sessions::TRACY_PATH_PREF,
 ];
 
 /// The setting called `key`.
@@ -2016,7 +2257,7 @@ pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'stat
         if differs {
             if is_appearance_color_key(def.key) {
                 appearance = true;
-                theme_reload |= !DIAGNOSTIC_COLOR_PREFS.contains(&def.key);
+                theme_reload |= !is_theme_override_key(def.key);
             } else {
                 apply_one(ctx, world, def.key, &value);
             }
@@ -2041,8 +2282,9 @@ pub fn apply_prefs(ctx: Option<&egui::Context>, world: &mut World) -> Vec<&'stat
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct AppearanceBase(pub crate::theme::ThemeTokens);
 
-/// Reapplies the diagnostic color preferences over the world's tokens: their slots go back to the
-/// loaded theme ([`AppearanceBase`]), then the overrides apply; every other token is left alone.
+/// Reapplies the diagnostic color and the selection and gizmo look preferences over the world's
+/// tokens: their slots go back to the loaded theme ([`AppearanceBase`]), then the overrides apply;
+/// every other token is left alone.
 pub fn reapply_diagnostic_colors(world: &mut World) {
     let Some(base) = world.get_resource::<AppearanceBase>().cloned() else {
         apply_appearance(world);
@@ -2057,7 +2299,9 @@ pub fn reapply_diagnostic_colors(world: &mut World) {
         .cloned()
         .unwrap_or_else(|| base.0.clone());
     crate::theme::DiagnosticColors::restore_slots(&base.0, &mut tokens);
+    crate::theme::OverlayOverrides::restore_slots(&base.0, &mut tokens);
     diagnostic_colors(&prefs).apply_to(&mut tokens);
+    overlay_overrides(&prefs).apply_to(&mut tokens);
     world.insert_resource(tokens);
 }
 
@@ -2125,6 +2369,28 @@ pub fn diagnostic_colors(prefs: &EditorPreferences) -> crate::theme::DiagnosticC
     }
 }
 
+/// The selection and gizmo look overrides of `prefs` (empty colors and zero numbers keep the
+/// theme's).
+#[must_use]
+pub fn overlay_overrides(prefs: &EditorPreferences) -> crate::theme::OverlayOverrides {
+    let color = |key: &str| {
+        let text = prefs.text(key);
+        crate::theme::parse_color(&serde_json::Value::String(text)).ok()
+    };
+    let number = |key: &str| {
+        let value = prefs.float(key);
+        (value > 0.0).then_some(value as f32)
+    };
+    crate::theme::OverlayOverrides {
+        selection: color(OVERLAY_COLOR_PREFS[0]),
+        selection_hover: color(OVERLAY_COLOR_PREFS[1]),
+        selection_locked: color(OVERLAY_COLOR_PREFS[2]),
+        gizmo_hover: color(OVERLAY_COLOR_PREFS[3]),
+        gizmo_size: number(GIZMO_SIZE_PREF),
+        gizmo_opacity: number(GIZMO_OPACITY_PREF),
+    }
+}
+
 /// Composes the editor theme from the preferences and installs it (tokens and source): the Theme
 /// choice, replaced by the saved custom theme when `appearance.custom_theme` names one that loads
 /// (from [`EditorConfigPaths`]), then the diagnostic color overrides. A custom theme that does not
@@ -2166,6 +2432,7 @@ pub fn apply_appearance(world: &mut World) {
     }
     world.insert_resource(AppearanceBase(tokens.clone()));
     diagnostic_colors(&prefs).apply_to(&mut tokens);
+    overlay_overrides(&prefs).apply_to(&mut tokens);
     world.insert_resource(tokens);
     world.insert_resource(source);
     world.insert_resource(status);
@@ -2262,6 +2529,15 @@ fn apply_one(ctx: Option<&egui::Context>, world: &mut World, key: &str, value: &
                     .size = size;
             }
         }
+        // Launched-game IDE code watch (spec 20 § 7.1, ADR-14892).
+        (crate::launch_code_watch::AUTO_RELOAD_PREF, PrefValue::Bool(enabled)) => {
+            crate::launch_code_watch::apply_auto_reload_pref(world, *enabled);
+        }
+        (crate::launch_code_watch::DEBOUNCE_MS_PREF, PrefValue::Int(ms)) => {
+            if let Ok(ms) = u64::try_from(*ms) {
+                crate::launch_code_watch::apply_debounce_pref(world, ms);
+            }
+        }
         // Autosave and layout settings are read where they act (the shell).
         _ => {}
     }
@@ -2341,6 +2617,63 @@ mod tests {
         let tokens = world.resource::<crate::theme::ThemeTokens>().clone();
         assert_eq!(tokens.error, base.error, "cleared: the theme's color again");
         assert_eq!(tokens.signal, edited);
+    }
+
+    /// VPD-07: the selection and gizmo look preferences override the theme's overlay tokens
+    /// without reloading it, are checked as colors and ranges, and clearing them restores the
+    /// theme's values.
+    #[test]
+    fn vpd07_gizmo_look_prefs_override_the_theme_and_clear_back() {
+        let mut world = World::new();
+        world.insert_resource(EditorPreferences::default());
+        apply_appearance(&mut world);
+        apply_prefs(None, &mut world);
+        let base = world.resource::<crate::theme::ThemeTokens>().clone();
+        let edited = egui::Color32::from_rgb(1, 2, 3);
+        world.resource_mut::<crate::theme::ThemeTokens>().signal = edited;
+        {
+            let mut prefs = world.resource_mut::<EditorPreferences>();
+            prefs
+                .set(
+                    "appearance.color_selection_locked",
+                    &PrefValue::Text("#102030".into()),
+                )
+                .unwrap();
+            prefs
+                .set("appearance.color_gizmo_hover", &PrefValue::Text("#ffffff".into()))
+                .unwrap();
+            prefs.set(GIZMO_SIZE_PREF, &PrefValue::Float(150.0)).unwrap();
+            prefs.set(GIZMO_OPACITY_PREF, &PrefValue::Float(0.25)).unwrap();
+            assert!(
+                prefs
+                    .set("appearance.color_selection", &PrefValue::Text("orange".into()))
+                    .is_err()
+            );
+            assert!(prefs.set(GIZMO_OPACITY_PREF, &PrefValue::Float(2.0)).is_err());
+        }
+        apply_prefs(None, &mut world);
+        let tokens = world.resource::<crate::theme::ThemeTokens>().clone();
+        assert_eq!(tokens.signal, edited, "no theme reload");
+        assert_eq!(
+            tokens.overlay.selection_locked,
+            egui::Color32::from_rgb(16, 32, 48)
+        );
+        assert_eq!(tokens.overlay.gizmo_hover, egui::Color32::WHITE);
+        assert_eq!(tokens.overlay.gizmo_size, 150.0);
+        assert_eq!(tokens.overlay.gizmo_opacity, 0.25);
+        assert_eq!(tokens.overlay.selection_outline, base.overlay.selection_outline);
+        {
+            let mut prefs = world.resource_mut::<EditorPreferences>();
+            for key in OVERLAY_COLOR_PREFS
+                .into_iter()
+                .chain([GIZMO_SIZE_PREF, GIZMO_OPACITY_PREF])
+            {
+                prefs.reset(key).unwrap();
+            }
+        }
+        apply_prefs(None, &mut world);
+        let tokens = world.resource::<crate::theme::ThemeTokens>().clone();
+        assert_eq!(tokens.overlay, base.overlay, "cleared: the theme's look again");
     }
 
     /// FU-4 (ADR-7733): Ctrl+Plus / Ctrl+= / Ctrl+Minus step `appearance.ui_scale`, the zoom

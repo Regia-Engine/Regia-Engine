@@ -293,13 +293,16 @@ fn ron_example_in_the_docs_parses_and_compiles() {
 
 #[test]
 fn a_newer_version_is_rejected_before_the_body_is_read() {
-    let err = StateTreeDef::from_ron("(format_version: 3, root: 5, states: \"future shape\")")
-        .expect_err("future version");
+    let next = STATE_TREE_FORMAT_VERSION + 1;
+    let err = StateTreeDef::from_ron(&format!(
+        "(format_version: {next}, root: 5, states: \"future shape\")"
+    ))
+    .expect_err("future version");
     assert_eq!(
         err,
         StateTreeError::UnsupportedVersion {
-            found: 3,
-            supported: 2
+            found: next,
+            supported: STATE_TREE_FORMAT_VERSION
         }
     );
 }
@@ -1890,23 +1893,62 @@ fn v1_files_load_and_migrate_to_v2_keeping_every_other_byte() {
     let migrated = migrate_ron_v1_to_v2(v1_text()).expect("migrates");
     assert_eq!(
         migrated,
-        v1_text().replace("format_version: 1", "format_version: 2")
+        v1_text().replace(
+            "format_version: 1",
+            &format!("format_version: {STATE_TREE_FORMAT_VERSION}")
+        )
     );
     // The migrated text and the v1 text mean the same thing.
     assert_eq!(
-        StateTreeDef::from_ron(&migrated).expect("v2"),
+        StateTreeDef::from_ron(&migrated).expect("current"),
         StateTreeDef::from_ron(v1_text()).expect("v1")
     );
-    assert_eq!(StateTreeDef::from_ron(v1_text()).expect("v1").format_version, 2);
-    // Already v2: unchanged. A newer file is refused.
-    assert_eq!(migrate_ron_v1_to_v2(&migrated).expect("same"), migrated);
     assert_eq!(
-        migrate_ron_v1_to_v2("(format_version: 3, root: \"R\", states: [])"),
+        StateTreeDef::from_ron(v1_text()).expect("v1").format_version,
+        STATE_TREE_FORMAT_VERSION
+    );
+    // Already current: unchanged. A newer file is refused.
+    assert_eq!(migrate_ron_v1_to_v2(&migrated).expect("same"), migrated);
+    let newer = STATE_TREE_FORMAT_VERSION + 1;
+    assert_eq!(
+        migrate_ron_v1_to_v2(&format!("(format_version: {newer}, root: \"R\", states: [])")),
         Err(StateTreeError::UnsupportedVersion {
-            found: 3,
-            supported: 2
+            found: newer,
+            supported: STATE_TREE_FORMAT_VERSION
         })
     );
+}
+
+#[test]
+fn statetree_v3_enter_bind_round_trips_and_validates() {
+    let mut def = StateTreeDef::new("Root");
+    let mut root = StateDef::new("Root");
+    root.enter_bind.insert(
+        "target_speed".into(),
+        ContextBinding::Blackboard("base_speed".into()),
+    );
+    root.enter_bind.insert(
+        "elevation".into(),
+        ContextBinding::OwnerField {
+            component: "Transform".into(),
+            field: "translation.y".into(),
+        },
+    );
+    def.states.push(root);
+    let ron = def.to_ron().expect("serialize v3");
+    let parsed = StateTreeDef::from_ron(&ron).expect("parse v3");
+    assert_eq!(parsed, def);
+    assert!(StateTree::compile(&parsed, &BtTaskRegistry::default()).is_ok());
+
+    // Invalid empty source key is rejected at compile time.
+    let mut bad = def.clone();
+    bad.states[0]
+        .enter_bind
+        .insert("bad".into(), ContextBinding::Blackboard(String::new()));
+    assert!(matches!(
+        StateTree::compile(&bad, &BtTaskRegistry::default()),
+        Err(StateTreeError::BadValue(_))
+    ));
 }
 
 #[test]
@@ -1932,7 +1974,7 @@ fn the_version_number_is_found_only_at_the_top_level() {
     let out = migrate_ron_v1_to_v2(text).expect("migrates");
     assert!(out.contains("description: \"format_version: 1\""));
     assert!(out.contains("/* format_version: 1 */"));
-    assert!(out.contains("*/ format_version: 2,"));
+    assert!(out.contains(&format!("*/ format_version: {STATE_TREE_FORMAT_VERSION},")));
 }
 
 #[test]
@@ -2573,13 +2615,14 @@ fn includes_nest_four_deep_but_not_five() {
 
 #[test]
 fn an_include_with_a_newer_version_is_refused() {
+    let next = STATE_TREE_FORMAT_VERSION + 1;
     let files = [(
         "a.ron",
-        "(format_version: 3, root: \"R\", states: [])".to_string(),
+        format!("(format_version: {next}, root: \"R\", states: [])"),
     )];
     assert!(matches!(
         include_main("a.ron").expand_includes(&loader(&files)),
-        Err(StateTreeError::UnsupportedVersion { found: 3, .. })
+        Err(StateTreeError::UnsupportedVersion { found, .. }) if found == next
     ));
 }
 

@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use crate::ui_designer::{
     BindSourceEdit, DesignOp, DesignerError, LintFinding, NodePath, PRESETS, UiDesign, UiDesigner,
-    bind_source_op, converter_op, enclosing_repeats, lint, node_at, node_json, node_kind, path_string,
-    preset, repeat_op_with, resolve_node, walk,
+    bind_source_op, converter_op, enclosing_repeats, lint_with_filters, node_at, node_json, node_kind,
+    path_string, preset, repeat_op_with, resolve_node, walk,
 };
 use crate::ui_designer_canvas::{
     AlignKind, Axis, Guide, SnapSettings, TransformMode, TransformRequest, plan_group_move,
@@ -796,13 +796,39 @@ fn ui_designer_images(world: &mut World, _params: &Value) -> Result<Value, RpcEr
     Ok(out)
 }
 
-/// `editor.ui_designer_lint`.
-fn ui_designer_lint(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+/// `editor.ui_designer_lint`: `filters` (optional string array) names the registered text-input
+/// filters; without it the world's `UiInputFilters` registry is used when present.
+fn ui_designer_lint(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let models = world.get_resource::<ViewModels>().cloned();
+    let filters: Option<Vec<String>> = match params.get("filters") {
+        None | Some(Value::Null) => world
+            .get_resource::<regia_ui::UiInputFilters>()
+            .map(|r| r.names().into_iter().map(str::to_owned).collect()),
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        rpc(DesignerError::new(
+                            "bad_value",
+                            "filters must be an array of names",
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        Some(_) => {
+            return Err(rpc(DesignerError::new(
+                "bad_value",
+                "filters must be an array of names",
+            )));
+        }
+    };
     let doc = doc(world)?;
-    let findings = lint(doc.file(), models.as_ref());
+    let findings = lint_with_filters(doc.file(), models.as_ref(), filters.as_deref());
     Ok(json!({
         "schema": models.is_some(),
+        "filters": filters.is_some(),
         "errors": findings.iter().filter(|f| f.severity == "error").count(),
         "findings": findings.iter().map(finding_json).collect::<Vec<_>>(),
     }))
@@ -838,6 +864,14 @@ fn apply_preview_params(doc: &mut UiDesign, params: &Value) -> Result<(), RpcErr
         settings.box_model = value
             .as_bool()
             .ok_or_else(|| rpc(DesignerError::new("bad_value", "box_model must be a boolean")))?;
+    }
+    if let Some(value) = params.get("measure_repeat_rows") {
+        settings.measure_repeat_rows = value.as_bool().ok_or_else(|| {
+            rpc(DesignerError::new(
+                "bad_value",
+                "measure_repeat_rows must be a boolean",
+            ))
+        })?;
     }
     match params.get("size") {
         None | Some(Value::Null) => {}
@@ -937,6 +971,7 @@ fn frame_json(frame: &PreviewFrame, only_visible: bool) -> Value {
                 "text": n.text,
                 "box_model_bands": n.box_model_bands,
                 "outside_safe_area": n.outside_safe_area,
+                "selected": n.selected,
             })
         })
         .collect();
@@ -956,6 +991,8 @@ fn frame_json(frame: &PreviewFrame, only_visible: bool) -> Value {
                 "row_height": l.row_height,
                 "materialized": l.materialized,
                 "first_visible_key": l.first_visible_key,
+                "selected": l.selected,
+                "row_heights": l.row_heights,
             })
         })
         .collect();
@@ -1043,6 +1080,7 @@ fn ui_designer_preview(world: &mut World, params: &Value) -> Result<Value, RpcEr
         out["scale_mode"] = json!(doc.preview.scale_mode.unwrap_or_default());
         out["dpi"] = json!(doc.preview.dpi);
         out["box_model"] = json!(doc.preview.box_model);
+        out["measure_repeat_rows"] = json!(doc.preview.measure_repeat_rows);
         out["locale"] = json!(doc.preview.locale);
         out["pseudo"] = json!(doc.preview.pseudo);
         out["theme"] = json!(doc.preview.theme);
@@ -1490,9 +1528,17 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     Model.field, targets that do not fit the node, two_way on read-only targets, commands on \
                     nodes that get no clicks, root fields spawn_ui ignores, repeat sources, keys and templates \
                     (repeat_*), item bindings outside a repeat, converter settings and targets (converter_*), \
-                    and (when the game registered view models) unknown models and fields.",
-                params: &[],
-                result: "{ schema, errors, findings: [{ code, severity, node, message }] }",
+                    authored list selections the runtime drops (list_selection_invalid), named text-input \
+                    filters with no registered rule (text_input_filter_unknown), and (when the game registered \
+                    view models) unknown models and fields.",
+                params: &[ParamSchema {
+                    name: "filters",
+                    kind: "array",
+                    required: false,
+                    description: "Names of the registered text-input filters; default: the world's UiInputFilters \
+                        registry when present, else only empty names are reported.",
+                }],
+                result: "{ schema, filters, errors, findings: [{ code, severity, node, message }] }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1567,7 +1613,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "samples",
                         kind: "object",
                         required: false,
-                        description: "Binding source -> sample value, e.g. {\"HudVm.health\": 0.4}. Under a repeat: \"Vm.items[].name\" (every item), \"Vm.items[1].name\" (one item), \"Vm.items[]#count\" (that repeat's item count).",
+                        description: "Binding source -> sample value, e.g. {\"HudVm.health\": 0.4}. Under a repeat: \"Vm.items[].name\" (every item), \"Vm.items[1].name\" (one item), \"Vm.items[]#count\" (that repeat's item count), \"Vm.items[]#selected\" (comma-separated selected sample row indices).",
                     },
                     ParamSchema {
                         name: "repeat_count",
@@ -1617,8 +1663,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Toggle the UI Designer panel's Themed (GPU runtime) preview mode (ADR-13681).",
                     },
+                    ParamSchema {
+                        name: "measure_repeat_rows",
+                        kind: "boolean",
+                        required: false,
+                        description: "Measure auto-height list repeat rows from their sample content in preview (view state only; ADR-10239 § 7c, ADR-14479).",
+                    },
                 ],
-                result: "{ size, safe_area, scale, outside_safe_area: [path], truncated, nodes: [{ path, item, name, kind, rect, clip, visible, layout_dir, text, box_model_bands, outside_safe_area }], lists: [{ path, items, row_height, materialized, first_visible_key }], scale_override, scale_mode, dpi, box_model, locale, pseudo, theme, themed, revision }",
+                result: "{ size, safe_area, scale, outside_safe_area: [path], truncated, nodes: [{ path, item, name, kind, rect, clip, visible, layout_dir, text, box_model_bands, outside_safe_area, selected }], lists: [{ path, items, row_height, materialized, first_visible_key, selected, row_heights }], scale_override, scale_mode, dpi, box_model, measure_repeat_rows, locale, pseudo, theme, themed, revision }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2431,7 +2483,7 @@ mod tests {
 
     /// A document with two absolutely placed panels (`#a`, `#b`) and a column of three.
     const CANVAS_DOC: &str = r#"(
-    version: 12,
+    version: 13,
     root: (
         style: (size: (Percent(100), Percent(100))),
         children: [
@@ -3384,8 +3436,8 @@ mod tests {
         .expect("save");
         assert_eq!(
             std::fs::read_to_string(&same).expect("read"),
-            PARITY.replacen("version: 11,", "version: 12,", 1),
-            "byte for byte apart from the v11 -> v12 number (ADR-10499)"
+            PARITY.replacen("version: 11,", "version: 13,", 1),
+            "byte for byte apart from the v11 -> v13 number (ADR-10499, ADR-14598)"
         );
 
         let mut steps = 0;
@@ -3489,5 +3541,228 @@ mod tests {
             regia_ui::parse_ui_ron(PARITY, "original", &migrators).expect("parse"),
             "every edit undone"
         );
+    }
+
+    /// UID-04 (ADR-10239 § 7a, § 7c): `editor.ui_designer_preview` supports previewing measured
+    /// per-row heights on variable-height repeat lists (`measure_repeat_rows: true`) and marking
+    /// selected sample rows (`samples: { "<source>[]#selected": "0, 2" }`), as view state only
+    /// without touching the document or the undo stack.
+    #[test]
+    fn preview_measures_variable_repeat_rows_and_marks_selected_list_rows() {
+        let mut app = regia_app::App::new();
+        let w = app.world_mut();
+        const LIST_DOC: &str = r#"(version: 13, root: (
+            style: (direction: column, size: (Percent(100), Percent(100))),
+            children: [
+                (name: "feed", widget: list(0, 32.0), style: (size: (200, 400)), clip: true,
+                    repeat: (source: "FeedVm.items", key: "id"),
+                    children: [
+                        (name: "row", style: (direction: column, size: (Percent(100), Auto)), children: [
+                            (name: "body", text: (spans: ["-"], wrap: word), bindings: [(source: ".body")]),
+                        ]),
+                    ]),
+            ],
+        ))"#;
+        let dir = regia_test_utils::unique_temp_dir("uid04-preview-measured-selected");
+        let path = dir.join("feed.ui.ron");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, LIST_DOC).expect("write");
+        call(
+            w,
+            "editor.ui_designer_open",
+            json!({ "path": path.display().to_string() }),
+        )
+        .expect("open");
+        let rev_before = call(w, "editor.ui_designer_state", json!({})).expect("state")["revision"]
+            .as_u64()
+            .expect("rev");
+
+        let out = call(
+            w,
+            "editor.ui_designer_preview",
+            json!({
+                "size": [400, 500],
+                "scale": 1.0,
+                "repeat_count": 3,
+                "measure_repeat_rows": true,
+                "samples": {
+                    "FeedVm.items[0].body": "Short",
+                    "FeedVm.items[1].body": "A much longer paragraph of text that wraps across several lines inside a 200 pixel column so row one is taller than row zero.",
+                    "FeedVm.items[2].body": "Also short",
+                    "FeedVm.items[]#selected": "0, 2",
+                }
+            }),
+        )
+        .expect("preview");
+        assert_eq!(out["measure_repeat_rows"], json!(true), "{out}");
+        let list = &out["lists"][0];
+        let heights: Vec<f64> = list["row_heights"]
+            .as_array()
+            .expect("measured row_heights array")
+            .iter()
+            .filter_map(Value::as_f64)
+            .collect();
+        assert_eq!(heights.len(), 3, "three measured rows: {list}");
+        assert!(
+            heights[1] > heights[0] + 10.0,
+            "wrapped row 1 must measure taller than short row 0: {heights:?}"
+        );
+        assert_eq!(list["selected"], json!([0, 2]), "selected sample rows: {list}");
+        let rows: Vec<&Value> = out["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .filter(|n| n["name"] == "row")
+            .collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0]["selected"], json!(true));
+        assert_eq!(rows[1]["selected"], json!(false));
+        assert_eq!(rows[2]["selected"], json!(true));
+        // Row 2 starts below row 0 + row 1 (cumulative measured top, not uniform 2 * 32).
+        let y0 = rows[0]["rect"][1].as_f64().expect("y0");
+        let h0 = rows[0]["rect"][3].as_f64().expect("h0");
+        let y1 = rows[1]["rect"][1].as_f64().expect("y1");
+        let h1 = rows[1]["rect"][3].as_f64().expect("h1");
+        let y2 = rows[2]["rect"][1].as_f64().expect("y2");
+        assert!(
+            (y1 - (y0 + h0)).abs() <= 2.0,
+            "row 1 follows row 0: {y0}+{h0} vs {y1}"
+        );
+        assert!(
+            (y2 - (y1 + h1)).abs() <= 2.0,
+            "row 2 follows row 1: {y1}+{h1} vs {y2}"
+        );
+        // View state only: document revision did not move.
+        let rev_after = call(w, "editor.ui_designer_state", json!({})).expect("state")["revision"]
+            .as_u64()
+            .expect("rev");
+        assert_eq!(rev_after, rev_before, "preview settings stay off the undo stack");
+    }
+
+    /// `.ui.ron` v13 (ADR-14598): a list's authored selection is set through `set widget.<field>`,
+    /// saved in the file and shown by the preview when no `#selected` sample overrides it.
+    #[test]
+    fn preview_shows_the_authored_list_selection_until_a_sample_overrides_it() {
+        let mut app = regia_app::App::new();
+        let w = app.world_mut();
+        const LIST_DOC: &str = r#"(version: 12, root: (
+            style: (direction: column, size: (Percent(100), Percent(100))),
+            children: [
+                (name: "feed", widget: list(0, 32.0), style: (size: (200, 400)), clip: true,
+                    repeat: (source: "FeedVm.items", key: "id"),
+                    children: [(name: "row", style: (size: (Percent(100), 32)))]),
+            ],
+        ))"#;
+        let dir = regia_test_utils::unique_temp_dir("v13-list-selection-preview");
+        let path = dir.join("feed.ui.ron");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, LIST_DOC).expect("write");
+        call(
+            w,
+            "editor.ui_designer_open",
+            json!({ "path": path.display().to_string() }),
+        )
+        .expect("open");
+        for (key, value) in [
+            ("widget.selection_mode", json!("multi")),
+            ("widget.selected", json!([1, 2, 7])),
+        ] {
+            call(
+                w,
+                "editor.ui_designer_edit",
+                json!({ "op": "set", "node": "#feed", "key": key, "value": value }),
+            )
+            .unwrap_or_else(|e| panic!("{key}: {e:?}"));
+        }
+        let selected_rows = |out: &Value| -> Vec<bool> {
+            out["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .filter(|n| n["name"] == "row")
+                .map(|n| n["selected"] == json!(true))
+                .collect()
+        };
+        let out = call(
+            w,
+            "editor.ui_designer_preview",
+            json!({ "size": [400, 500], "repeat_count": 3 }),
+        )
+        .expect("preview");
+        assert_eq!(
+            out["lists"][0]["selected"],
+            json!([1, 2]),
+            "authored, past the 3 rows dropped: {out}"
+        );
+        assert_eq!(selected_rows(&out), [false, true, true]);
+        let out = call(
+            w,
+            "editor.ui_designer_preview",
+            json!({ "repeat_count": 3, "samples": { "FeedVm.items[]#selected": "0" } }),
+        )
+        .expect("preview");
+        assert_eq!(out["lists"][0]["selected"], json!([0]), "the sample wins: {out}");
+        assert_eq!(selected_rows(&out), [true, false, false]);
+        call(w, "editor.ui_designer_save", json!({})).expect("save");
+        let saved = std::fs::read_to_string(&path).expect("read");
+        assert!(saved.contains("version: 13"), "{saved}");
+        assert!(
+            saved.contains("list(0, 32.0, (mode: multi, selected: [1, 2, 7]))"),
+            "{saved}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.ui.ron` v13 (ADR-14598): a named text-input filter is authored by `filter_name`, and
+    /// `editor.ui_designer_lint` checks it against `filters` or the world's `UiInputFilters`.
+    #[test]
+    fn lint_checks_named_filters_against_the_registry_or_the_given_names() {
+        let mut app = regia_app::App::new();
+        let w = app.world_mut();
+        call(w, "editor.ui_designer_open", json!({ "new": true })).expect("new");
+        call(
+            w,
+            "editor.ui_designer_edit",
+            json!({ "op": "add", "parent": "/", "preset": "text_input" }),
+        )
+        .expect("add");
+        call(
+            w,
+            "editor.ui_designer_edit",
+            json!({ "op": "set", "node": "/0", "key": "widget.filter_name", "value": "pin" }),
+        )
+        .expect("set");
+        let state = call(w, "editor.ui_designer_state", json!({ "node": "/0" })).expect("state");
+        assert!(state.to_string().contains("\"named\":\"pin\""), "{state}");
+        let codes = |out: &Value| -> Vec<String> {
+            out["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .filter(|f| f["code"] == "text_input_filter_unknown")
+                .map(|f| f["node"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        // No registry and no names: the name cannot be checked.
+        let out = call(w, "editor.ui_designer_lint", json!({})).expect("lint");
+        assert_eq!(out["filters"], json!(false));
+        assert!(codes(&out).is_empty(), "{out}");
+        // Names given by the caller.
+        let out = call(w, "editor.ui_designer_lint", json!({ "filters": ["zip"] })).expect("lint");
+        assert_eq!(out["filters"], json!(true));
+        assert_eq!(codes(&out), ["/0"], "{out}");
+        assert_eq!(out["errors"], json!(0), "a warning only");
+        let e = call(w, "editor.ui_designer_lint", json!({ "filters": "pin" })).expect_err("not an array");
+        assert_eq!(code(&e), "ui_designer_bad_value");
+        // The world's registry.
+        let mut filters = regia_ui::UiInputFilters::new();
+        filters.register("zip", |t| t.chars().all(|c| c.is_ascii_digit()));
+        w.insert_resource(filters);
+        let out = call(w, "editor.ui_designer_lint", json!({})).expect("lint");
+        assert_eq!(codes(&out), ["/0"], "{out}");
+        w.resource_mut::<regia_ui::UiInputFilters>()
+            .register("pin", |t| t.len() <= 4);
+        let out = call(w, "editor.ui_designer_lint", json!({})).expect("lint");
+        assert!(codes(&out).is_empty(), "registered now: {out}");
     }
 }

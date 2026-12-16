@@ -467,7 +467,7 @@ Acceptance: `cargo test -p regia_editor --test zoom_goto_reset nav13`; dispatche
 | `editor.tileset_from_image` | `image`, `tile_size?`, `margin?`, `spacing?`, `alpha_threshold?`, `trim?`, `name?`, `replace?`, `preview?` | `{ done, tileset: { name, image, tile_size, columns, tile_count }, margin, spacing, cells, empty, undo_depth }` |
 
 A `tile` object is `{ tileset, tile, gid, rect, class, collision, shapes: { collision, navigation,
-occlusion }, properties, animation: [{ tile, duration_ms }], alternatives: [{ flip, gid }] }`.
+occlusion }, properties, animation: [{ tile, duration_ms }], alternatives: [{ flip, gid }], scene }`.
 `tileset` is a name or an index; `tile` is the local id (`gid - first_gid`).
 
 `editor.tileset_tile_edit` ops (each is one entry on the editor's undo stack; `done` names it):
@@ -482,6 +482,7 @@ occlusion }, properties, animation: [{ tile, duration_ms }], alternatives: [{ fl
 | `animation` | `value`: `[{ tile, duration_ms }]` | The animation frames (`[]` clears; at most 4096). |
 | `animation_grid` | `count`, `duration_ms`, `columns?` | `count` frames starting at the tile, `columns` cells per row (default: one row), reading across then down the atlas; `count: 0` clears. |
 | `alternatives` | `value`: flip tokens (`x`, `y`, `d`, `xy`, `xd`, `yd`, `xyd`) | The tile's alternative tiles: each places the same tile with those flip bits (`gid` in the result). `[]` clears. |
+| `scene` | `value`: relative scene/prefab path string, or `null` / `""` | Sets or clears `TileDef.scene` (relative to the map file). Painted cells place an oriented prefab instance at runtime (`regia_2d::sync_scene_tiles`). |
 | `clear` | | Removes every field of the tile. |
 
 - `tile` in the `editor.tileset_tile_edit` result is `null` when a reserved key in the file does not decode.
@@ -534,7 +535,13 @@ are view state.
   it and press Enter or Space, to select it; the arrow keys move the selection by a cell or a row,
   Home and End go to the first and last tile. Only the cells in view are drawn.
 - **Tile.** Class (a text field that commits when the focus leaves it), collision kind (Empty,
-  Solid, One way), and **Clear tile**.
+  Solid, One way), **Scene / prefab** (map-relative prefab/scene path with **Browse…** and **Clear**),
+  and **Clear tile**. A **Scene / prefab tiles** list under the inspector shows every tile in the
+  tileset that names a scene with **Select**, **Paint** and **Remove** buttons; scene tiles also
+  carry a diamond marker in the atlas, the 2D palette and the front viewport overlay (with heading
+  and mirror ticks). At runtime `regia_2d::Sprite2dPlugin` (`sync_scene_tiles`) spawns registered
+  prefabs from `PrefabLibrary` (looked up via `SceneTilePrefabs` or `AssetServer`) as oriented
+  children of the `TileMap` entity and reconciles them when the map changes.
 - **Shapes.** Pick Collision, Navigation or Occlusion, then a polygon. **Add polygon** adds one
   covering the tile. On the shape canvas (the tile enlarged), drag a point to move it (snapped to
   whole pixels, one undo entry for the whole drag), click an edge to add a point, right-click a
@@ -572,6 +579,63 @@ after the preview. Nothing reaches the undo stack.
 | `mode2d_bad_params` | An unknown tileset name or index, a `tile` past the tileset or not an integer, an unknown `shape`, a `polygon` that is not an index. Nothing changes. |
 | `path_outside_project` | `cut_image` leaves the project (`..`, a drive letter, a symlink out). |
 
+## Tileset maintenance (ADR-14153)
+
+The 2D tab's **Tileset maintenance** subsection (nested inside **Tileset editor**) merges several
+tileset atlases into one PNG and runs a tile ID remap table across the open map and selected project
+.tilemap.ron` files. Both operations validate every input before writing and push one command onto
+the editor's global undo stack. A cross-map remap replaces its external files as one step: every
+file is read first, then every replacement and a copy of the bytes it replaces are written, before
+the first file is renamed into place. A failed read or write changes no file and pushes nothing; a
+rename that fails midway puts back the files replaced before it. Undo and redo replace the files
+before they touch the open map: when a file cannot be read or replaced, the step does not run
+(nothing changes and the history does not move; `editor.undo` / `editor.redo` answer
+`refused: "step_failed"` with the reason in `error`, see [undo and redo](undo-redo.md)). A file is
+left alone, logged and named in the section's error line when its bytes are no longer what the
+remap wrote (a save made after the remap is kept), or when it is the open document with unsaved
+edits or no longer showing its file. A file the step rewrites that is the open document, clean and
+showing its file, is what the document shows afterwards; the document stays clean.
+
+| Method | Params | Result |
+|---|---|---|
+| `editor.tileset_merge` | `tilesets`, `output_image`, `name?`, `columns?`, `skip_empty?`, `remove_sources?`, `overwrite?`, `preview?` | `{ done, preview, tileset: { name, image, tile_size, columns, tile_count, first_gid }, image_size, sources, remapped_cells, remapped_objects, mappings, undo_depth }` |
+| `editor.tileset_remap` | `entries`, `maps?`, `include_open_map?`, `preview?` | `{ done, preview, total_cells, total_objects, maps: [{ path, open, cells_changed, objects_changed }], undo_depth }` |
+
+- **`editor.tileset_merge`**: `tilesets` lists two or more distinct tilesets (by name or index) in
+  merge order; `output_image` is the project-relative `.png` written atomically (refused if it
+  already exists unless `overwrite: true`, and refused when it is the image of a tileset of the
+  open map whatever `overwrite` says). `columns` defaults to a near-square grid; `skip_empty`
+  drops transparent cells that carry no `TileDef` data and are neither referenced by any layer or
+  object nor a frame of an animation. `remove_sources` (default `true`) replaces the merged tilesets and remaps every tile
+  layer cell and tile object while preserving flip bits and per-tile metadata (shapes, properties,
+  alternatives, remapped animation frames, and `scene`). `preview: true` computes the layout and
+  `mappings` (`{ from_tileset, from_tile, from_gid, to_tile, to_gid }`) without writing or editing.
+- **`editor.tileset_remap`**: each entry in `entries` is `{ from_gid, to_gid }` (with `to_gid: 0`
+  or `null` erasing) or `{ from_tileset, from_tile, to_tileset?, to_tile?, erase? }`. All rules
+  apply simultaneously in a single pass so swaps (`1 -> 2` and `2 -> 1`) do not chain, and non-zero
+  targets preserve existing cell flip bits. `maps` lists project-relative `.tilemap.ron` paths;
+  omitting `maps` targets the currently open map (`include_open_map` defaults to `true` when `maps`
+  is omitted). `preview: true` reports per-map change counts without writing. `done` is `null` for
+  a preview and when no cell or tile object matched (nothing is pushed then). Undoing a remap
+  gives the brush and the stamp back as they were before it (and redoing remaps them again), unless
+  another pick or copy changed them since. The 2D tab's **Load from last merge** copies the last
+  merge's rules into the table as numeric GID rules. They are checked against GID numbers only: a
+  map is refused with `mode2d_bad_params` ("target GID ... does not exist in the map") when a
+  source GID it carries has no target GID, but a map whose tilesets are laid out differently and
+  still cover the target numbers accepts the rules and silently selects whatever tiles those GIDs
+  name there. Load them into a map that carries the merged tileset.
+
+### Tileset maintenance error codes
+
+| Code | When |
+|---|---|
+| `mode2d_no_map` | `maps` is omitted or empty and the open map is not a target: no map is open, or `include_open_map` is `false`. |
+| `mode2d_bad_params` | Fewer than 2 tilesets, duplicate or unknown tileset, non-`.png` or existing `output_image` without `overwrite: true`, an `output_image` that is the image of a tileset of the open map, colliding merged name, oversized output image, empty `entries`, duplicate remap source, or a target tile ID that does not exist in a matched map. |
+| `mode2d_not_tilemap_ron` | A path in `maps` does not end with `.tilemap.ron`. |
+| `mode2d_load_failed` | A source tileset image or target `.tilemap.ron` cannot be read or decoded, or an external map changed on disk while the remap was applied. |
+| `mode2d_save_failed` | The merged PNG cannot be written, or an external `.tilemap.ron` cannot be staged or replaced. No file is replaced then, or the files replaced before a failed rename are put back; when a file could not be put back, the message names it and the staged `.tmp-` copy that holds its previous bytes. |
+| `path_outside_project` | `output_image` or a `maps` entry escapes the project directory. |
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -588,6 +652,8 @@ editor.tile_pattern_list
 editor.tile_pattern_save {"name": "<name>"}
 editor.tile_pattern_use {"name": "<name>"}
 editor.tileset_candidates
+editor.tileset_merge {"tilesets": ["ground", "props"], "output_image": "assets/tiles/merged.png", "preview": true}
+editor.tileset_remap {"entries": [{"from_gid": 2, "to_gid": 1}], "preview": true}
 editor.tile_stamp {"action": "copy"}
 editor.tile_scene_tiles
 editor.tileset_editor

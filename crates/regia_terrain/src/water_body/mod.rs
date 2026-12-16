@@ -12,9 +12,10 @@
 //!
 //! # Pieces
 //!
-//! - [`WaterBody`] (a component): the shape ([`WaterShape::Plane`] or [`WaterShape::Ribbon`]), the
-//!   look ([`WaterLook`]), obstacles that raise standing waves ([`WaterObstacle`]) and an optional
-//!   thin ice shelf ([`IceShelf`]).
+//! - [`WaterBody`] (a component): the shape ([`WaterShape::Plane`], [`WaterShape::Ribbon`],
+//!   [`WaterShape::Outline`] or an imported triangle mesh, [`WaterShape::Mesh`]), the look
+//!   ([`WaterLook`]), obstacles that raise standing waves ([`WaterObstacle`]) and an optional thin
+//!   ice shelf ([`IceShelf`]).
 //! - [`mesh`]: the CPU mesh the GPU draws (a ribbon of seven columns per centerline point, or a plane
 //!   grid), with the flow velocity per vertex. A ribbon's speed is authored or comes from Manning's
 //!   equation ([`manning_speed`]).
@@ -34,6 +35,8 @@
 //! - [`query`]: the world surface query over every body kind ([`WaterQuery`], [`surface_at`]).
 //! - [`ocean`]: the FFT ocean of a plane ([`FftOcean`], ADR-1969): a wind sea from a directional
 //!   spectrum, the compute pass's CPU mirror, and the blend into the swell near a shore.
+//! - [`mesh_shape`]: water shaped by an imported triangle mesh ([`WaterMeshVertex`], ADR-14610):
+//!   the plan-projection point test, interpolation and validation its queries use.
 //!
 //! # Surface and ray queries
 //!
@@ -47,9 +50,18 @@
 //! [`WaterTier::Low`] (Steam Deck, mobile, Desktop Low) blends the surface over the frame with
 //! fixed-function alpha: Beer–Lambert opacity from the depth buffer, sky and sun reflection, wet
 //! banks, one ripple scale, no screen-space refraction or reflection, no standing waves. It needs no
-//! scene copy. [`WaterTier::High`] and [`WaterTier::Ultra`] composite over a copy of the frame:
-//! refraction, screen-space reflection with a sky fallback, standing waves, a screen-space sun
-//! shadow test and two ripple scales.
+//! scene copy. A Low body whose look sets [`WaterLook::low_refraction`] takes a cheap refraction
+//! instead (ADR-14609): one tap of the scene copy at the pixel offset by the surface normal's
+//! screen-space projection, scaled by [`WaterLook::refraction`], kept only where the scene there
+//! lies behind the surface (one depth load), so nothing in front of the water is pulled into it;
+//! no ray march, reflection rays, caustics or shadow test. [`WaterTier::High`] and
+//! [`WaterTier::Ultra`] composite over a copy of the frame: refraction, screen-space reflection
+//! with a sky fallback, standing waves, a screen-space sun shadow test and two ripple scales.
+//!
+//! The renderer's tier is set once ([`WaterRenderer::set_tier`]); a body's [`WaterBody::tier`]
+//! pins that body to another (ADR-14609). Per pixel everything follows the body's own tier; what
+//! the frame shares (the ring grid's cells, the ocean's grid, the obstacle list, the shore field
+//! array) is sized for the highest tier a body draws at ([`WaterFrameStats::drawn_tier`]).
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -216,6 +228,7 @@ pub mod clock;
 pub mod cull;
 pub mod float;
 pub mod gpu;
+pub mod lava;
 pub mod mesh;
 pub mod normal_map;
 pub mod ocean;
@@ -229,6 +242,8 @@ pub mod shore;
 pub mod swell;
 // ADR-10495: the extra directional lights and their shadows on the water.
 pub mod receive;
+// ADR-14610: water shaped by an imported triangle mesh.
+pub mod mesh_shape;
 
 pub use caustics::WaterCaustics;
 pub use caustics_gpu::{
@@ -237,7 +252,9 @@ pub use caustics_gpu::{
 pub use clock::{WaterClock, flow_phases};
 pub use float::{FloatForces, FloatPoint, FloatPose, Floater, FloaterState, float_forces};
 pub use gpu::{WaterDebug, WaterFrameStats, WaterRenderer, WaterSky};
+pub use lava::{LAVA_CYCLE_SECS, LavaLook, LavaPhases, lava_phases};
 pub use mesh::{WaterMesh, WaterVertex, build_mesh};
+pub use mesh_shape::{MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MeshSample, WaterMeshVertex, validate_mesh};
 pub use ocean::{FftOcean, OceanFrame, OceanSpectrum, OceanTables, WaveMode};
 pub use ocean_gpu::{
     OCEAN_PASS_NAME, OceanCost, OceanGridError, OceanMaps, check_ocean_grid, ocean_binding_bytes,
@@ -373,6 +390,23 @@ pub enum WaterBodyError {
         /// Why it was refused.
         reason: &'static str,
     },
+    /// A mesh water body's index list is malformed (ADR-14610).
+    #[error("water mesh indices are invalid: {0}")]
+    MeshIndices(&'static str),
+    /// A mesh water body has nothing to hold water (ADR-14610).
+    #[error("degenerate water mesh: {0}")]
+    MeshDegenerate(&'static str),
+    /// A mesh water body exceeds [`mesh_shape::MAX_MESH_VERTICES`] or
+    /// [`mesh_shape::MAX_MESH_TRIANGLES`] (ADR-14610).
+    #[error("water mesh has {got} {what} (at most {max})")]
+    MeshTooLarge {
+        /// `vertices` or `triangles`.
+        what: &'static str,
+        /// Count given.
+        got: usize,
+        /// Most allowed.
+        max: usize,
+    },
 }
 
 /// One centerline point of a ribbon water body.
@@ -423,6 +457,16 @@ pub enum WaterShape {
         #[serde(default)]
         flow: [f32; 2],
     },
+    /// Any surface given as triangles in world space (ADR-14610): a modeled river, a cave pool,
+    /// disconnected pieces, a surface with holes, a displaced surface. A point is on the water
+    /// when its plan `(x, z)` lies in a triangle's plan projection; where triangles overlap the
+    /// highest answers. Drawn from both sides.
+    Mesh {
+        /// Surface vertices in world space, with optional per-vertex flow and depth.
+        vertices: Vec<WaterMeshVertex>,
+        /// Triangle list: three indices into `vertices` per triangle, either winding.
+        indices: Vec<u32>,
+    },
 }
 
 /// How a body of water looks. Absorption and scattering are per meter of water crossed.
@@ -441,8 +485,15 @@ pub struct WaterLook {
     pub normal_strength: f32,
     /// Ripple tile length (m): the wavelength of the finest ripple scale is about 1/8 of it.
     pub ripple_scale: f32,
-    /// Screen-space refraction strength (High and Ultra), 0..=1.
+    /// Screen-space refraction strength, 0..=1: High and Ultra always, Low with
+    /// [`Self::low_refraction`] on.
     pub refraction: f32,
+    /// Low tier: refract what lies under the surface with one screen-space offset tap of the
+    /// scene copy, the offset the surface normal scaled by [`Self::refraction`] (ADR-14609). Off
+    /// by default (Low blends without a scene copy) and left out of a save while it is; High and
+    /// Ultra refract regardless.
+    #[serde(skip_serializing_if = "is_false")]
+    pub low_refraction: bool,
     /// Height above the water a bank stays wet (m).
     pub wet_height: f32,
     /// Width of the wet band beside a ribbon (m).
@@ -457,6 +508,15 @@ pub struct WaterLook {
     /// default and left out of a save while it is.
     #[serde(skip_serializing_if = "WaterCaustics::is_default")]
     pub caustics: WaterCaustics,
+    /// Draw the body as lava (ADR-14606): opaque, self-lit molten rock with drifting crust, and
+    /// none of the water's optics. `None` (the default, left out of a save) is water.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lava: Option<LavaLook>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for WaterLook {
@@ -484,7 +544,9 @@ impl WaterLook {
             wet_darkening: 0.45,
             foam: 1.0,
             glint: 1.0,
+            low_refraction: false,
             caustics: WaterCaustics::default(),
+            lava: None,
         }
     }
 
@@ -504,7 +566,9 @@ impl WaterLook {
             wet_darkening: 0.4,
             foam: 0.5,
             glint: 1.0,
+            low_refraction: false,
             caustics: WaterCaustics::default(),
+            lava: None,
         }
     }
 
@@ -524,8 +588,26 @@ impl WaterLook {
             wet_darkening: 0.4,
             foam: 0.5,
             glint: 1.0,
+            low_refraction: false,
             caustics: WaterCaustics::default(),
+            lava: None,
         }
+    }
+
+    /// A lava body with `lava`'s molten look (ADR-14606). The water fields keep their
+    /// [`Self::clear_stream`] values; the lava draw does not read them.
+    #[must_use]
+    pub fn lava(lava: LavaLook) -> Self {
+        Self {
+            lava: Some(lava),
+            ..Self::clear_stream()
+        }
+    }
+
+    /// `true` when the body draws as lava.
+    #[must_use]
+    pub fn is_lava(&self) -> bool {
+        self.lava.is_some()
     }
 
     /// Checks every field is finite and inside its range.
@@ -553,6 +635,9 @@ impl WaterLook {
         range("look.foam", self.foam, 0.0, 4.0)?;
         range("look.glint", self.glint, 0.0, 8.0)?;
         self.caustics.validate()?;
+        if let Some(lava) = &self.lava {
+            lava.validate()?;
+        }
         Ok(())
     }
 }
@@ -622,7 +707,7 @@ impl IceShelf {
 #[derive(Component, Debug, Clone, PartialEq, Serialize, Deserialize, Reflect)]
 #[reflect(Component, Default, Clone)]
 pub struct WaterBody {
-    /// Plane or ribbon.
+    /// Plane, ribbon, outline or mesh.
     pub shape: WaterShape,
     /// Optics and surface.
     #[serde(default)]
@@ -648,6 +733,11 @@ pub struct WaterBody {
     /// not asked by queries, brought back by [`WaveMode::Fft`] (ADR-2126).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_ocean: Option<FftOcean>,
+    /// Pins this body's tier (ADR-14609): `None` (the default) follows the renderer's tier, a tier
+    /// draws this body at that tier whatever the renderer's is ([`Self::drawn_tier`]). Left out
+    /// of a save while `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<WaterTier>,
 }
 
 fn default_manning() -> f32 {
@@ -673,6 +763,27 @@ thread_local! {
 }
 
 impl WaterBody {
+    /// The tier this body draws at while the renderer runs `tier`: its pin ([`Self::tier`]),
+    /// else `tier`.
+    #[must_use]
+    pub fn drawn_tier(&self, tier: WaterTier) -> WaterTier {
+        self.tier.unwrap_or(tier)
+    }
+
+    /// Whether this body takes the Low tier's one-tap refraction while the renderer runs `tier`:
+    /// it draws at Low and its look asks for a refraction above 0.
+    #[must_use]
+    pub fn low_refraction_at(&self, tier: WaterTier) -> bool {
+        self.drawn_tier(tier) == WaterTier::Low && self.look.low_refraction && self.look.refraction > 0.0
+    }
+
+    /// Whether this body reads the frame's scene copy while the renderer runs `tier`: it
+    /// composites (High, Ultra) or takes the Low one-tap refraction.
+    #[must_use]
+    pub fn reads_scene_at(&self, tier: WaterTier) -> bool {
+        self.drawn_tier(tier).composites() || self.low_refraction_at(tier)
+    }
+
     /// A still lake or the sea: a level rectangle.
     #[must_use]
     pub fn plane(center: [f32; 3], half_extent: [f32; 2], look: WaterLook) -> Self {
@@ -689,6 +800,7 @@ impl WaterBody {
             swell: None,
             ocean: None,
             parked_ocean: None,
+            tier: None,
         }
     }
 
@@ -704,6 +816,7 @@ impl WaterBody {
             swell: None,
             ocean: None,
             parked_ocean: None,
+            tier: None,
         }
     }
 
@@ -736,7 +849,65 @@ impl WaterBody {
             swell: None,
             ocean: None,
             parked_ocean: None,
+            tier: None,
         }
+    }
+
+    /// A body shaped by a triangle mesh (ADR-14610): `vertices` in the mesh's own space, moved to
+    /// world space by `transform` ([`WaterMeshVertex::transformed`]), and a triangle list of
+    /// `indices`. Holes, disconnected pieces and either winding are kept as given.
+    ///
+    /// # Errors
+    ///
+    /// The first problem [`Self::validate`] finds in the moved mesh or the look.
+    pub fn mesh(
+        vertices: Vec<WaterMeshVertex>,
+        indices: Vec<u32>,
+        transform: regia_core::glam::Mat4,
+        look: WaterLook,
+    ) -> Result<Self, WaterBodyError> {
+        let vertices = if transform == regia_core::glam::Mat4::IDENTITY {
+            vertices
+        } else {
+            vertices.into_iter().map(|v| v.transformed(&transform)).collect()
+        };
+        let body = Self {
+            shape: WaterShape::Mesh { vertices, indices },
+            look,
+            obstacles: Vec::new(),
+            ice: None,
+            manning_n: default_manning(),
+            swell: None,
+            ocean: None,
+            parked_ocean: None,
+            tier: None,
+        };
+        body.validate()?;
+        Ok(body)
+    }
+
+    /// Replaces the shape with the world-space triangle mesh `vertices` and `indices`, for a
+    /// surface displaced each tick; queries and the next upload follow it (ADR-14610). The look,
+    /// obstacles and ice are kept. On an error the body is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The first problem in the mesh, or [`WaterBodyError::SwellNeedsPlane`] /
+    /// [`WaterBodyError::OceanNeedsPlane`] when the body carries a swell or an ocean.
+    pub fn set_surface_mesh(
+        &mut self,
+        vertices: Vec<WaterMeshVertex>,
+        indices: Vec<u32>,
+    ) -> Result<(), WaterBodyError> {
+        mesh_shape::validate_mesh(&vertices, &indices)?;
+        if self.swell.is_some() {
+            return Err(WaterBodyError::SwellNeedsPlane);
+        }
+        if self.ocean.is_some() {
+            return Err(WaterBodyError::OceanNeedsPlane);
+        }
+        self.shape = WaterShape::Mesh { vertices, indices };
+        Ok(())
     }
 
     /// Checks the shape, the look, the obstacles and the ice.
@@ -799,6 +970,9 @@ impl WaterBody {
                 }
                 outline::validate_outline(outline, holes)?;
             }
+            WaterShape::Mesh { vertices, indices } => {
+                mesh_shape::validate_mesh(vertices, indices)?;
+            }
         }
         self.look.validate()?;
         for o in &self.obstacles {
@@ -848,7 +1022,9 @@ impl WaterBody {
     /// [`Self::surface`] over a baked bed (spec 87 § 3): with `shore`, a plane's swell is shoaled
     /// and capped by the depth at each rest point, a point whose bed is above the level misses
     /// (dry land), and the answer carries the depth, the shoreline distance, the breaker foam
-    /// and the shore foam. A ribbon ignores `shore` (its banks are its width).
+    /// and the shore foam. A ribbon ignores `shore` (its banks are its width), and so does a mesh
+    /// (its triangles are its banks; its depth is the per-vertex depth and its shoreline distance
+    /// is `None`).
     #[must_use]
     pub fn surface_on(
         &self,
@@ -939,6 +1115,21 @@ impl WaterBody {
                 shore_foam: 0.0,
             });
         }
+        if let WaterShape::Mesh { vertices, indices } = &self.shape {
+            let m = mesh_shape::sample(vertices, indices, x, z)?;
+            return Some(WaterSurface {
+                height: m.height,
+                normal: m.normal,
+                velocity: [m.flow[0], 0.0, m.flow[1]],
+                crest_foam: 0.0,
+                rest: [x, z],
+                miss: 0.0,
+                depth: m.depth,
+                shore_distance: None,
+                breaking: 0.0,
+                shore_foam: 0.0,
+            });
+        }
         let p = self.probe(x, z)?;
         let under = bed([x, z]);
         if under.is_some_and(|b| b.depth <= 0.0) {
@@ -982,7 +1173,8 @@ impl WaterBody {
     /// lowest trough and the highest crest), marched in [`swell::RAY_MARCH_STEPS`] equal steps on
     /// the height above the surface, and the first sign change is bisected
     /// [`swell::RAY_BISECTIONS`] times. A crest thinner than one step can be stepped over on a
-    /// long grazing ray; [`WaterHit::step`] says how long the step was.
+    /// long grazing ray; [`WaterHit::step`] says how long the step was. A mesh body is not
+    /// marched: the ray meets the top sheet of its triangles exactly, and `step` is 0.
     #[must_use]
     pub fn raycast(
         &self,
@@ -1015,6 +1207,17 @@ impl WaterBody {
         } else {
             swell::MAX_RAY_DISTANCE
         };
+        // A mesh is piecewise planar: intersect its triangles exactly instead of marching, which
+        // would scan every triangle per sample and report a step between two pieces as a hit.
+        if let WaterShape::Mesh { vertices, indices } = &self.shape {
+            let (t, from_below) = mesh_shape::raycast(vertices, indices, origin, dir, max_distance)?;
+            let point = [
+                origin[0] + dir[0] * t,
+                origin[1] + dir[1] * t,
+                origin[2] + dir[2] * t,
+            ];
+            return self.hit_at(point, t, from_below, 0.0, clock, shore);
+        }
         let (lo, hi) = self.bounds_at(shore.is_some(), clock);
         // Slab clip against the box.
         let mut t0 = 0.0f32;
@@ -1131,6 +1334,11 @@ impl WaterBody {
                     x >= lo_x - pad && x <= hi_x + pad && z >= lo_z - pad && z <= hi_z + pad
                 })
             }
+            WaterShape::Mesh { vertices, indices } => {
+                mesh_shape::mesh_bounds(vertices, indices).is_some_and(|(lo, hi)| {
+                    x >= lo[0] - pad && x <= hi[0] + pad && z >= lo[2] - pad && z <= hi[2] + pad
+                })
+            }
         }
     }
 
@@ -1210,6 +1418,13 @@ impl WaterBody {
                     None => ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
                 }
             }
+            WaterShape::Mesh { vertices, indices } => {
+                let pad = 1.0e-3;
+                match mesh_shape::mesh_bounds(vertices, indices) {
+                    Some((lo, hi)) => (lo.map(|c| c - pad), hi.map(|c| c + pad)),
+                    None => ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+                }
+            }
         }
     }
 
@@ -1273,6 +1488,16 @@ impl WaterBody {
                 depth: None,
                 distance_along: 0.0,
             }),
+            WaterShape::Mesh { vertices, indices } => {
+                mesh_shape::sample(vertices, indices, x, z).map(|m| WaterPoint {
+                    surface_height: m.height,
+                    flow: m.flow,
+                    lateral: 0.0,
+                    half_width: f32::INFINITY,
+                    depth: m.depth,
+                    distance_along: 0.0,
+                })
+            }
         }
     }
 
@@ -1372,7 +1597,8 @@ pub struct WaterHit {
     pub normal: [f32; 3],
     /// The ray started under the surface and crossed it going up.
     pub from_below: bool,
-    /// Length of one march step (m): crests thinner than this may be stepped over.
+    /// Length of one march step (m): crests thinner than this may be stepped over. 0 for a mesh
+    /// body, whose triangles are intersected exactly.
     pub step: f32,
     /// The full surface answer at the hit.
     pub surface: WaterSurface,
@@ -1460,12 +1686,15 @@ pub fn tier_for_preset(preset: regia_render::RenderProfilePreset) -> WaterTier {
     }
 }
 
-/// How much work the water does per pixel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Reflect)]
+/// How much work the water does per pixel. Ordered by cost: `Low < High < Ultra`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, Reflect,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WaterTier {
     /// Alpha-blended over the frame: absorption from depth, sky and sun reflection, wet banks, one
-    /// ripple scale. No scene copy, no screen-space rays. Deck, mobile, Desktop Low.
+    /// ripple scale. No scene copy, no screen-space rays, unless a body's look asks for the one-tap
+    /// refraction ([`WaterLook::low_refraction`]). Deck, mobile, Desktop Low.
     Low,
     /// Composited over a scene copy: refraction, screen-space reflection (24 steps), standing
     /// waves (32 obstacles), screen-space sun shadow, two ripple scales.
@@ -1950,5 +2179,29 @@ mod tests {
         assert_eq!(caps(WaterTier::High), (16, 32, 128));
         assert_eq!(caps(WaterTier::Ultra), (32, 48, 256));
         assert_eq!(WaterTier::default(), WaterTier::High);
+    }
+
+    /// A body with no tier pin and no Low refraction serializes without either field, so saves
+    /// written before them load and re-save unchanged; set, both survive a round trip.
+    #[test]
+    fn an_unpinned_body_serializes_as_before() {
+        let body = WaterBody::plane([0.0; 3], [4.0; 2], WaterLook::default());
+        let text = ron::to_string(&body).expect("serialize");
+        assert!(!text.contains("tier:"), "{text}");
+        assert!(!text.contains("low_refraction:"), "{text}");
+        let back: WaterBody = ron::from_str(&text).expect("parse");
+        assert_eq!(back, body);
+
+        let mut pinned = body.clone();
+        pinned.tier = Some(WaterTier::Ultra);
+        pinned.look.low_refraction = true;
+        let text = ron::to_string(&pinned).expect("serialize");
+        assert!(text.contains("tier:"), "{text}");
+        assert!(text.contains("low_refraction:"), "{text}");
+        let back: WaterBody = ron::from_str(&text).expect("parse");
+        assert_eq!(back, pinned);
+        assert_eq!(back.drawn_tier(WaterTier::Low), WaterTier::Ultra);
+        assert!(!back.low_refraction_at(WaterTier::Low));
+        assert!(back.reads_scene_at(WaterTier::Low));
     }
 }

@@ -70,7 +70,7 @@ const MAX_MISSED_PER_SEAT: usize = 256;
 const MAX_LATE_PER_SEAT: usize = MAX_MISSED_PER_SEAT;
 /// Arrivals in the feedback window before a rollback seat's median margin can release the hold
 /// for it (half a second of inputs at 60 Hz).
-const HOLD_RELEASE_SAMPLES: usize = 30;
+pub(super) const HOLD_RELEASE_SAMPLES: usize = 30;
 /// Seats removed for silence remembered for a resume, at most.
 const MAX_RETIRED: usize = 4096;
 
@@ -477,6 +477,8 @@ pub struct LockstepHost<G: NetGame> {
     next_tick: u64,
     quorum: Quorum,
     hash_ring: VecDeque<(u64, u64)>,
+    /// Writes a [`super::TICK_HASH_LOG_TARGET`] line per live hashed tick; log only.
+    tick_hash_log: bool,
     events: VecDeque<HostEvent>,
     probe: Option<ProbeJob>,
     /// Subsystem rows of the host's own simulation (spec 120 § 7.6).
@@ -673,6 +675,7 @@ impl<G: NetGame> LockstepHost<G> {
             next_tick: 0,
             quorum,
             hash_ring: VecDeque::with_capacity(HASH_RING_TICKS),
+            tick_hash_log: false,
             events: VecDeque::new(),
             probe: None,
             rows: SubsystemRing::new(),
@@ -1420,11 +1423,13 @@ impl<G: NetGame> LockstepHost<G> {
         };
         let window_ms = self.config.delay_window_ms;
         let buffer = self.config.input_buffer_ticks as u64;
-        // A seat stamps ahead of the frame delay only under `PerSeat`; under `Shared` a reported
-        // lead is not a lead the seat may run, and counting it would inflate the seat's measured
-        // lateness, the term that raises every seat's delay (ADR-8656).
+        // A seat stamps ahead of the frame delay only under `PerSeat` or a rollback seat lead
+        // (ADR-14246); otherwise under `Shared` a reported lead is not a lead the seat may run, and
+        // counting it would inflate the seat's measured lateness, the term that raises every seat's
+        // delay (ADR-8656).
         let max_lead = match self.config.delay_policy {
             DelayPolicy::PerSeat => self.config.max_extra_lead_ticks,
+            DelayPolicy::Shared if self.config.rollback_seat_lead_on() => self.config.max_extra_lead_ticks,
             DelayPolicy::Shared => 0,
         };
         let voter = Voter::Seat(seat);
@@ -2049,11 +2054,14 @@ impl<G: NetGame> LockstepHost<G> {
         }
 
         let mut taken = self.driver.advance(|_, _| {});
-        // A gap tick's frame carries no input. Under `PerSeat` a seat that stamps with its own
-        // lead can have an input on a tick the shared schedule leaves empty (it was stamped
-        // before the raise): the frame then lists inputs like any other, and only the seats
-        // without one are absent. Under `Shared` no honest seat can stamp a gap tick.
-        let carries = !gap || (self.config.delay_policy == DelayPolicy::PerSeat && !taken.is_empty());
+        // A gap tick's frame carries no input. Under `PerSeat`, or with a rollback seat lead, a
+        // seat that stamps with its own lead can have an input on a tick the shared schedule
+        // leaves empty (it was stamped before the raise): the frame then lists inputs like any
+        // other, and only the seats without one are absent. Otherwise no honest seat can stamp a
+        // gap tick.
+        let seat_leads =
+            self.config.delay_policy == DelayPolicy::PerSeat || self.config.rollback_seat_lead_on();
+        let carries = !gap || (seat_leads && !taken.is_empty());
         let rules = self.rules;
         let max_input = self.config.max_input_bytes;
         let mut entries = Vec::with_capacity(self.members.len());
@@ -2063,8 +2071,8 @@ impl<G: NetGame> LockstepHost<G> {
             if let Some(hs) = self.seats.get_mut(seat) {
                 // The seat's own input for this tick is not here: when it arrives, it merges into
                 // a later frame, even if this one carries other late inputs of the seat.
-                // Under `PerSeat` a seat with its own lead may have stamped even a gap tick.
-                if held.is_none() && (carries || self.config.delay_policy == DelayPolicy::PerSeat) {
+                // A seat with its own lead may have stamped even a gap tick.
+                if held.is_none() && (carries || seat_leads) {
                     if hs.missed.len() >= MAX_MISSED_PER_SEAT {
                         hs.missed.pop_first();
                     }
@@ -2339,8 +2347,31 @@ impl<G: NetGame> LockstepHost<G> {
         self.cast_hash(tick, hash);
     }
 
+    /// Desync diagnostics: when `on`, every live hashed tick ([`Self::report_hash`],
+    /// [`Self::record_state`]) writes one [`super::TICK_HASH_LOG_TARGET`] INFO line with the tick,
+    /// the vote hash and the host's own seat when it plays one (`regia net desync-bisect`). Off by
+    /// default. Log only: hashes, votes, the ring and the wire bytes are the same either way.
+    /// Not part of [`LockstepConfig`], so it is never serialized or sent.
+    pub fn set_tick_hash_log(&mut self, on: bool) {
+        self.tick_hash_log = on;
+    }
+
+    /// Whether [`Self::set_tick_hash_log`] is on.
+    pub fn tick_hash_log(&self) -> bool {
+        self.tick_hash_log
+    }
+
     /// Puts a vote hash (already mixed) in the ring and votes it at a checkpoint.
     fn cast_hash(&mut self, tick: u64, hash: u64) {
+        if self.tick_hash_log {
+            tracing::info!(
+                target: super::TICK_HASH_LOG_TARGET,
+                seat = self.role.local_seat().map(|s| s.0),
+                tick,
+                hash = %format!("{hash:016x}"),
+                "tick hash"
+            );
+        }
         put_ring_hash(&mut self.hash_ring, tick, hash);
         if let Some(voter) = self.role.voter()
             && self.config.hash_every > 0

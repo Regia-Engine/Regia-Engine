@@ -63,7 +63,7 @@ impl JointLimit {
     /// Project a local rotation into this limit. `bind` is the joint's bind local rotation and
     /// `bone_axis` the bone direction in the joint's own frame (the twist axis).
     pub fn constrain(&self, local: Quat, bind: Quat, bone_axis: Vec3) -> Quat {
-        let offset = (bind.inverse() * local).normalize();
+        let offset = det::quat_normalize(bind.inverse() * local);
         let constrained = match *self {
             JointLimit::Free => return local,
             JointLimit::Cone {
@@ -88,7 +88,7 @@ impl JointLimit {
                 det::quat_from_axis_angle(axis, angle)
             }
         };
-        (bind * constrained).normalize()
+        det::quat_normalize(bind * constrained)
     }
 }
 
@@ -102,9 +102,9 @@ pub fn swing_twist(q: Quat, axis: Vec3) -> (Quat, Quat) {
         // 180° swing: twist is undefined; pick identity.
         Quat::IDENTITY
     } else {
-        twist.normalize()
+        det::quat_normalize(twist)
     };
-    let swing = (q * twist.inverse()).normalize();
+    let swing = det::quat_normalize(q * twist.inverse());
     (swing, twist)
 }
 
@@ -328,7 +328,7 @@ fn base_of(skeleton: &Skeleton, pose: &Pose, chain: &JointChain, fk: &mut Vec<Ma
 }
 
 fn rotation_of(m: Mat4) -> Quat {
-    m.to_scale_rotation_translation().1.normalize()
+    det::quat_normalize(m.to_scale_rotation_translation().1)
 }
 
 /// Bone axis of chain joint `i` in its own frame: the bind translation of the next joint.
@@ -350,7 +350,7 @@ fn set_global_rotation(
     new_global: Quat,
 ) {
     let j = chain.joints[i] as usize;
-    let local = (parent_rotation.inverse() * new_global).normalize();
+    let local = det::quat_normalize(parent_rotation.inverse() * new_global);
     let bind = skeleton.bind_pose[j].rotation;
     pose.rotations[j] = chain
         .limit(i)
@@ -383,7 +383,8 @@ fn apply_positions_into(
             let from = (child - position).normalize_or_zero();
             let to = (desired[i + 1] - position).normalize_or_zero();
             if from.length_squared() > 0.5 && to.length_squared() > 0.5 {
-                let new_global = (Quat::from_rotation_arc(from, to) * rotation_of(global)).normalize();
+                let new_global =
+                    det::quat_normalize(det::quat_from_rotation_arc(from, to) * rotation_of(global));
                 set_global_rotation(skeleton, pose, chain, i, rotation_of(parent), new_global);
                 global = parent
                     * Mat4::from_scale_rotation_translation(
@@ -406,7 +407,7 @@ fn blend_back(pose: &mut Pose, chain: &JointChain, original: &[Quat], weight: f3
     for (k, &j) in chain.joints.iter().enumerate() {
         let j = j as usize;
         // Deterministic kernel, not glam's libm slerp.
-        pose.rotations[j] = det::quat_slerp(original[k], pose.rotations[j], w).normalize();
+        pose.rotations[j] = det::quat_normalize(det::quat_slerp(original[k], pose.rotations[j], w));
     }
 }
 
@@ -448,7 +449,8 @@ fn ccd_sweep(
         } else {
             rotation_of(globals[i - 1])
         };
-        let new_global = (Quat::from_rotation_arc(to_tip, to_target) * rotation_of(globals[i])).normalize();
+        let new_global =
+            det::quat_normalize(det::quat_from_rotation_arc(to_tip, to_target) * rotation_of(globals[i]));
         set_global_rotation(skeleton, pose, chain, i, parent_rotation, new_global);
     }
 }
@@ -709,7 +711,7 @@ fn turn_towards_pole(
     // the triple product), and the tip on the axis stays put.
     let angle = det::atan2(from.cross(to).dot(axis), from.dot(to));
     let turn = det::quat_from_axis_angle(axis, angle);
-    let new_global = (turn * rotation_of(globals[0])).normalize();
+    let new_global = det::quat_normalize(turn * rotation_of(globals[0]));
     set_global_rotation(skeleton, pose, chain, 0, rotation_of(base), new_global);
 }
 

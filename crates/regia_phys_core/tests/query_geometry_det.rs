@@ -17,12 +17,8 @@ use regia_phys_core::{BodyDef, BodyType, Mode, Shape, ShapeDef, Vec3, World, Wor
 const DT: f32 = 1.0 / 60.0;
 const STEPS: usize = 600;
 
-/// Pinned hash of [`run`] over [`STEPS`] steps (x86_64 Linux and aarch64 under qemu-user).
-///
-/// ADR-15062. The previous constant was recorded on a revision that does not compile, so that
-/// run cannot be replayed. This value is the featured scene under the `(R * I) * Rᵀ` world
-/// inertia order.
-const GOLDEN_RUN_HASH: u64 = 0x1783_3b00_55a9_cfa8;
+/// Folded state of the featured query-geometry world over [`STEPS`] steps of [`run`].
+const GOLDEN_RUN_HASH: u64 = 0xb225_6f5f_ff56_017b;
 
 fn frame(outer: f32, inner: f32) -> Shape {
     let vertices = [

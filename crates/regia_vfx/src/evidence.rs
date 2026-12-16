@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The M14 evidence suite: one mid-effect shot for each DO27 effect, plus decals, trails and
+//! The M14 evidence suite: one mid-effect shot for each partner game effect, plus decals, trails and
 //! camera shake (spec `26` § 6).
 //!
 //! [`render_shot`] drives the full stack offscreen — CPU scheduling ([`crate::scene`]),
@@ -156,7 +156,7 @@ impl ShotResult {
     }
 }
 
-/// The M14 evidence shots (one for each DO27 effect + decal, trail, shake).
+/// The M14 evidence shots (one for each partner game effect + decal, trail, shake).
 pub fn effect_shots() -> Vec<EffectShot> {
     let deg = |d: f32| d.to_radians();
     vec![

@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (tools/tunnels_v2/tunnel_bake.py, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 578-707, mark: adapt (Stage A: unchanged).
-// Edits: Python rewritten in Rust (AGENTS rule 2): `build_meshes`' render half (`_across`, `_wall_row`, `_runs`, the `detail` subdivision) subdivides the pinned mesher's canonical faces instead of a second builder; `build_terrain_cut`'s quad in integer mm; DO27 file and engine names dropped; plan row W-07, ADR-8175.
 
 //! The render half of the mesh layers cook (spec 121 § 9.2 item 3, spec 26 § 2a.3; plan row W-07, ADR-8175).
 //!
@@ -9,7 +6,7 @@
 //! conditioned canonical triangles the sim stands on, so it shares their section planes (flat floor, vertical walls,
 //! flat ceiling, the lips, risers and headers of the pinned mesher), but every canonical face is subdivided
 //! `subdivision` times along each edge into its own render triangles: lights and looks get vertices to work with,
-//! and no canonical triangle is drawn as it is (DO27's "flat collision-tube material" known issue). The collision
+//! and no canonical triangle is drawn as it is (a partner game's "flat collision-tube material" known issue). The collision
 //! displacement is 0: every render vertex lies on its face's plane up to the millimetre rounding.
 //!
 //! The subdivision is integer arithmetic on the face's millimetre corners (barycentric grid, rounded half away from

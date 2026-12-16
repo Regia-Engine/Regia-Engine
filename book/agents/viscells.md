@@ -17,7 +17,7 @@ every view and leaves out of the colour pass the draws of cells no portal chain 
   loaded with `regia_render::viscells::VisCells::from_ron` or `load_viscells_ron` (no file: no
   cells, nothing is culled). Insert the result as a resource to turn culling on; remove it to
   turn it off. A worked example is in the
-  [DO27 interface contract](../user-guide/do27-interface-contract.md#6-viscell-and-portals-for-indoor-occlusion).
+  partner interface contract.
 
 ```ron
 (

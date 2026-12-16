@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Stochastic SSR on wet ground (ADR-2557; card-costs flag 4: wet surfaces cost +0.40 ms on the
-//! DO27 chase, of which SSR is +0.30): the cost probe's counters, the wet ground scene that shows
+//! partner game chase, of which SSR is +0.30): the cost probe's counters, the wet ground scene that shows
 //! the trace blow up on the base, the opt-in cost bound that caps it, and the look before and after.
 //!
 //! Counts, not times: the probe counts on the GPU, so lavapipe reads the numbers a card would for
@@ -138,7 +138,7 @@ fn desktop_high() -> FrameQuality {
     q
 }
 
-/// The DO27 wet probe's surface state: a full film with the hollows half full.
+/// The partner game wet probe's surface state: a full film with the hollows half full.
 const WET: SurfaceWeatherFrame = SurfaceWeatherFrame {
     wetness: 1.0,
     puddles: 0.5,

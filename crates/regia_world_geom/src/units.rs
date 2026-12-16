@@ -15,7 +15,7 @@
 //! `|v| < 2^23` mm.
 
 /// The side of a cooked tile, millimetres (1024 m; spec 121 § 3). Storage only: no answer depends on
-/// it (DO27 sign-off E3).
+/// it (partner sign-off E3).
 pub const TILE_MM: i32 = 1_024_000;
 
 /// The largest world coordinate a cooked map may use, millimetres: below this every local and world

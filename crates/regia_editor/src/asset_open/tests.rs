@@ -25,6 +25,7 @@ const FIXTURES: &[(&str, &str)] = &[
     ("material_graph", "assets/mat/rock.matgraph.ron"),
     ("material_function", "assets/mat/pass.matfunc.ron"),
     ("material_instance", "assets/mat/rock_wet.matinst.ron"),
+    ("shared_material_values", "assets/mat/weather.matparams.ron"),
     ("anim_graph", "assets/anim/hero.animgraph.ron"),
     ("procgen_graph", "assets/pcg/forest.pgraph.ron"),
     ("ability", "assets/abilities/dash.ability.ron"),
@@ -33,6 +34,7 @@ const FIXTURES: &[(&str, &str)] = &[
     ("montage", "assets/anim/wave.montage.ron"),
     ("sequence", "assets/cine/intro.seq.ron"),
     ("shot_list", "assets/cine/intro.shots.ron"),
+    ("render_queue", "assets/cine/intro.render_queue.ron"),
     ("ui_layout", "assets/ui/hud.ui.ron"),
     ("ui_animation", "assets/ui/hud.uianim.ron"),
     ("sound_cue", "assets/sfx/step.cue.ron"),
@@ -76,6 +78,7 @@ fn write_fixture(root: &Path, kind: &str, rel: &str, registry: &regia_ecs::refle
             create_asset(root, NewAssetKind::MaterialGraph, parent).expect("parent");
             crate::content::create_material_instance(root, rel, parent).expect("instance");
         }
+        "shared_material_values" => new(NewAssetKind::SharedMaterialValues),
         "anim_graph" => new(NewAssetKind::AnimGraph),
         "procgen_graph" => new(NewAssetKind::ProcgenGraph),
         "ability" => new(NewAssetKind::Ability),
@@ -86,6 +89,7 @@ fn write_fixture(root: &Path, kind: &str, rel: &str, registry: &regia_ecs::refle
         }
         "sequence" => new(NewAssetKind::Sequence),
         "shot_list" => new(NewAssetKind::ShotList),
+        "render_queue" => text("(version: 1, name: \"batch\", entries: [])\n"),
         "ui_layout" => new(NewAssetKind::UiLayout),
         "ui_animation" => text("(format_version: 1, animations: {})"),
         "sound_cue" => new(NewAssetKind::SoundCue),

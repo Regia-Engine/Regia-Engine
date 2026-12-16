@@ -9,6 +9,17 @@ entity with a `regia_terrain::WaterBody`:
   bounded by a closed horizontal outline (at least 3 non-self-intersecting `[x, z]` vertices) and
   optional island `holes` strictly inside the outer ring. Its rendered mesh, surface/ray queries
   and buoyancy match the outline and exclude concave bays and islands.
+- `WaterShape::Mesh { vertices, indices }` (ADR-14610) is an imported triangle mesh in world
+  space: three `indices` per triangle into `vertices`, each a `WaterMeshVertex` with a
+  `position`, an optional `flow` `[fx, fz]` and an optional `depth`. Build one with
+  `WaterBody::mesh(vertices, indices, transform, look)?` (the `Mat4` moves the positions and turns
+  the flow) and move its surface with `body.set_surface_mesh(vertices, indices)?` (a displaced or
+  animated surface; the body is unchanged when the new mesh is refused). The surface may slope,
+  have holes and come in separate pieces; queries, buoyancy and the draw follow the triangles
+  exactly on every tier. Where triangles overlap seen from above, the highest one answers. A ray
+  meets the top triangle exactly (ADR-14673): it passes under a sheet that a higher one covers,
+  and the step between two pieces at different heights is not a wall. The draw is two-sided, so
+  the winding does not matter.
 - `WaterShape::Ribbon { points }` follows a centerline, source first. Each `RibbonPoint` has the
   surface position (its `y` is the water surface, so the ribbon slopes where the points fall), the
   width bank to bank, the centerline depth and an optional speed. Without a speed the flow comes
@@ -67,6 +78,50 @@ The tier follows the render preset unless `water.set { tier }` forces one.
 
 A frame without an HDR target (MSAA, or no post stack) always blends, in display space.
 
+### Low-tier refraction and per-body tiers
+
+Two opt-ins (ADR-14609) let a game spend more on one body without raising the whole tier:
+
+- **One-tap refraction on Low.** `look.low_refraction: true` (with `refraction` above 0) makes a
+  Low body read a copy of the frame once, at an offset: the surface normal's share of the Snell
+  bend to a flat bed at the pixel's depth, scaled by `refraction`. It is one sample, with no ray
+  march and no fix-up of the bed's depth. One depth load masks the offset out where it lands on
+  something in front of the surface, so objects in front never refract. The water still blends as
+  Low does (absorption, sky reflection, one ripple scale); only the bed seen through it moves. A
+  flat surface draws exactly what Low draws without it. Seen from below, the body draws as Low.
+  High and Ultra refract regardless of the switch.
+- **A body's own tier.** `water.set { body_tier: "high", entity }` (in Rust,
+  `WaterBody::tier = Some(WaterTier::High)`) draws that body at High while the others draw at the
+  plugin's tier; `auto` (`None`) follows the plugin. The body's path, reflection march, sun shadow,
+  obstacle budget, ripple scales, caustics, shore field, swell waves and ocean all follow its own
+  tier. Work the frame shares (the scene copy, the ring grid's cells, the ocean maps' size, the
+  obstacle list) follows the costliest tier any drawn body uses, reported as
+  `last_frame.drawn_tier`. A body pinned to Low in a High frame draws Low.
+
+| Per-tier work | Low | Low + one tap | High | Ultra |
+|---|---|---|---|---|
+| Scene copy (frame) | no | yes | yes | yes |
+| Scene reads per pixel | 0 | 2 color + 1 depth | refraction + 10-tap reflection blur + march | as High |
+| Reflection march | 0 | 0 | 24 steps, 3 refinements | 48 steps, 6 refinements |
+| Sun shadow march | 0 | 0 | 10 steps | 16 steps |
+| Obstacles | 0 | 0 | 32 | 64 |
+
+Budgets per tier on the Steam Deck (RDNA2, 1280x800) are not measured yet: `gpu_timing` and
+`frame_gpu_ms` in `water.state` give the water's time on a given device.
+
+Example: on Low, give the first body the one-tap refraction and pin the second to High.
+
+```json
+{ "method": "water.set", "params": { "tier": "low", "look": { "low_refraction": true, "refraction": 0.8 } } }
+{ "method": "water.set", "params": { "entity": 4294967302, "body_tier": "high" } }
+{ "method": "play.step", "params": { "frames": 2 } }
+{ "method": "water.state", "params": {} }
+```
+
+`last_frame` answers `tier: "low"`, `drawn_tier: "high"`, `pinned_bodies: 1`,
+`low_refraction_bodies: 1` and `composite: true` (the scene copy was read); the second body's
+`tier` is `"high"` and the first's `look.low_refraction` is `true`.
+
 ## Methods
 
 - `water.state` reads everything:
@@ -74,7 +129,9 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
   - `enabled`, `tier` (in effect), `forced_tier` (`null`: follows the preset), `debug`.
   - `clock`: `tick`, `step_seconds`, `seconds`, `running`.
   - `renderer`: whether the GPU side exists yet. `last_frame`: what it drew (`bodies`,
-    `vertices`, `triangles`, `obstacles` evaluated, `frames_drawn`, `composite`, `hdr`, `tier`,
+    `vertices`, `triangles`, `obstacles` evaluated, `frames_drawn`, `composite` (a scene copy was
+    read), `hdr`, `tier`, `drawn_tier` (the costliest tier a body drew at), `pinned_bodies` (bodies
+    with their own tier), `low_refraction_bodies` (bodies on Low with the one-tap refraction),
     `tick`, `gpu_ms` (the standalone `gpu_timing` draw) and `frame_gpu_ms` (the frame's own
     water pass, ADR-11579; 0 without frame GPU timing)).
   - `renderer_building`: whether a warm job is building the GPU side now (ADR-11028). In an app
@@ -87,8 +144,11 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
   - `bodies`: per body, `entity`, `shape` (a plane's `center`, `half_extent` and `flow`; a
     ribbon's `points`, `length_m`, `drop_m`, `width_m` and `speed_m_s` as [min, max]; an outline
     lake's `kind: "outline"`, `level`, `points`, `holes`, `area_m2`, `bounds: [min_x, min_z,
-    max_x, max_z]` and `flow`),
-    `obstacles` (count), `ice`, `manning_n`, `look`, `swell` (below; `null` without one) and
+    max_x, max_z]` and `flow`; a mesh's `kind: "mesh"`, `vertices`, `triangles`, `area_m2` (seen
+    from above), `bounds: [min_x, min_z, max_x, max_z]`, `height_m: [min_y, max_y]`, `has_flow`
+    and `has_depth`),
+    `obstacles` (count), `ice`, `manning_n`, `look`, `tier` (the body's own tier, `null`: follows
+    the plugin's), `swell` (below; `null` without one) and
     `terrain` (the terrain entity of a shoreline plane's runtime body, else `null`), and
     `shore` (its baked shore field's summary, else `null`; see "Shore").
   - `terrain_planes`: whether each terrain's shoreline plane gets a runtime body; `shore`: whether
@@ -96,7 +156,10 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
   - In `last_frame`, the swell's draw: `swell_bodies`, `swell_waves` (drawn, all bodies),
     `swell_waves_dropped` (the 128-wave frame table was full), `ring_cell_m`, `ring_half_cells`,
     `rings`, `ring_vertices`, `ring_triangles` and `ring_origin`; the shore fields bound:
-    `shore_fields`, `shore_fields_dropped`, `shore_texels`.
+    `shore_fields`, `shore_fields_dropped`, `shore_texels`; the planar reflection (ADR-14835):
+    `planar_reflection` (a reflection drawn for this camera was bound and at least one body lies on
+    its plane) and `planar_reflection_bodies` (bodies sampling it; see
+    [Planar reflections](../systems/planar-reflections.md)).
 - `water.probe { at }` takes up to 64 points `[[x, z], ...]`. Each answer names the first body
   (entity order) that holds the point, or `body: null`, and gives `surface_height`, `flow`
   (m/s along x and z), `speed`, `lateral` (meters from a ribbon's centerline, positive to the right
@@ -104,6 +167,8 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
   `null` on a plane), `distance_along`, `froude` (`v / √(g·depth)`) and `standing_wavelength_m`.
 - `water.set` takes any of:
   - `enabled` (boolean), `tier` (`auto | low | high | ultra`), `debug` (below);
+  - `body_tier` (`auto | low | high | ultra`): one body's own tier (`entity`, or the first body;
+    see "Low-tier refraction and per-body tiers");
   - `running` (boolean, holds the clock) and `tick` (sets it);
   - `terrain_planes` (boolean): runtime bodies for the terrains' shoreline planes (default on);
   - `shore` (boolean): use the baked shore fields (default on; see "Shore");
@@ -113,8 +178,10 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
     `clarity` over the current or default shelf, or `false` to remove it), `swell` (a patch of
     `waves`, `crest_foam`, `foam_onset` over the current or default swell, or `false` to remove
     it), and `outline` (`{ level?, points: [[x, z], ...], holes?: [[[x, z], ...]], flow?: [fx,
-    fz] }` to reshape the body into an outline lake, ADR-11579) for one body: `entity`, or the
-    first body.
+    fz] }` to reshape the body into an outline lake, ADR-11579) or `mesh` (`{ vertices: [[x, y,
+    z], ...], indices: [i, ...], flow?: [[fx, fz], ...], depth?: [meters or null, ...] }` in
+    world space, one `flow` and `depth` entry per vertex, to reshape the body into a triangle
+    mesh, ADR-14610; not together with `outline`) for one body: `entity`, or the first body.
   Everything is validated before anything changes; a refusal changes nothing. Returns `before`
   and `after` (both `water.state`).
 - `water.floaters { entity? }` lists the floating bodies (see "Floating bodies").
@@ -128,11 +195,45 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
 | `normal_strength` | Ripple slope scale; 0 is a mirror | 1 |
 | `ripple_scale` | Ripple tile length, m | 1.5 |
 | `refraction` | Screen-space refraction strength, 0..1 | 0.6 |
+| `low_refraction` | The one-tap refraction on Low (High and Ultra refract regardless) | false |
 | `wet_height`, `wet_width`, `wet_darkening` | Wet band height (m), width beside a ribbon (m), darkening | 0.12, 0.6, 0.45 |
 | `foam` | Whitewater at obstacles, 0..4 | 1 |
 | `glint` | Sun glint scale | 1 |
 
 `WaterLook::lake()` and `WaterLook::ocean()` are the other presets.
+
+### Lava
+
+`look.lava` (ADR-14606) draws the body as lava: an opaque, self-lit molten surface under a
+cellular crust that drifts with the flow (a plane's `flow`, a ribbon's speed). It has no
+reflection, refraction, caustics or underwater view, and draws the same way on every tier, Low
+included. The melt is hottest in the cracks between crust plates; `ramp` cools it from yellow
+toward red as the heat falls, and the plates take the sun and ambient light like rock plus a
+faint `crust_glow`. With no light in the scene the cracks still read their emission.
+
+`water.set { look: { lava: { ... } } }` patches the body's lava look (over the default when the
+body is water); `lava: false` or `null` turns it back into water. `water.state` reports it as
+`bodies[].look.lava` (absent on water).
+
+| Lava field | Meaning | Default |
+|---|---|---|
+| `emissive` | Melt color at full heat (linear, 0..64 per channel) | 1, 0.36, 0.06 |
+| `luminance` | Melt luminance at full heat, cd/m² (0..1 000 000) | 2500 |
+| `ramp` | Cooling exponent per channel: radiance × heat^ramp (0.25..16) | 1, 2, 4 |
+| `crust_color` | Crust albedo (linear, 0..1) | 0.05, 0.045, 0.04 |
+| `crust_coverage` | How closed the crust is, 0..1: 0 wide melt channels (about 2 % crust), 0.5 about a quarter crust, 1 hairline cracks (about four fifths crust) | 0.5 |
+| `crust_scale` | Crust plate size, m (0.05..1000) | 2 |
+| `crust_glow` | Residual heat of the plates, 0..1 | 0.04 |
+
+```json
+{ "method": "water.set", "params": { "look": { "lava": { "luminance": 4000, "crust_coverage": 0.7 } } } }
+```
+
+Far away, where the plates are smaller than a pixel, the surface draws the pattern's average
+radiance and crust cover instead (worked out on the CPU from the look), so distant lava keeps the
+brightness and color of the near surface.
+
+Light cast by the lava onto its surroundings and heat haze are not part of the look.
 
 ### Debug views
 
@@ -184,7 +285,8 @@ the shader, so the same tick renders the same image and answers the same queries
   nearest crossing with any body: `hit`, `body`, `distance`, `point`, `normal`, `from_below`
   (the ray started under the water), `step_m` (the march step: the ray is clipped to the body's
   box and marched in 128 equal steps, then bisected 24 times, so a crest thinner than one step can
-  be missed on a long grazing ray), `velocity` and `crest_foam`. `hit: false` when there is none.
+  be missed on a long grazing ray; a mesh body is not marched, its triangles are met exactly and
+  `step_m` is 0), `velocity` and `crest_foam`. `hit: false` when there is none.
 
 **Drawing.** A swell plane is drawn on a camera-centered ring grid instead of the 8 × 8 plane
 grid: an inner square whose cells span about 6 pixels straight below the camera (a power of two in
@@ -267,14 +369,16 @@ Spec `docs/specs/100-water-extras.md`, ADR-2342. Five additions, **all off by de
 that sets nothing draws what it drew before); each has a switch in `water.set` and a field in
 `water.state`.
 
-**Underwater view.** `water.set { underwater: true }`. When the eye is under a plane body's
-surface (the swell included; an ocean plane answers its FFT surface), `last_frame.underwater` is
-true and `last_frame.underwater_depth_m` says how far under. The scene is fogged by the water
-column (Beer-Lambert along the ray to the scene or to the surface above, plus the column's
-scattered light) and the surface is drawn from below: a window shows the sky or the scene above,
-refracted, and beyond the critical angle the surface mirrors the water. Caustics and sun shafts are
-an opt-in pass (`water.set_caustics`, [terrain water](terrain-water.md)); ribbons are not fogged. Off (the default) draws nothing from below. The top-level `underwater` in
-`water.state` is the switch.
+**Underwater view.** `water.set { underwater: true }`. When the eye is under a body's surface
+(the swell included; an ocean plane answers its FFT surface; a ribbon answers its sloped surface),
+`last_frame.underwater` is true and `last_frame.underwater_depth_m` says how far under. Overlapping
+bodies answer the one whose surface lies highest, as `water.surface` does, and a dry bank (the bed
+above the water level, shore switch on) or an outline lake's island hole is not wet. The scene is
+fogged by the water column (Beer-Lambert along the ray to the scene or to the surface above, plus
+the column's scattered light) and the surface is drawn from below: a window shows the sky or the
+scene above, refracted, and beyond the critical angle the surface mirrors the water. Caustics and
+sun shafts are an opt-in pass (`water.set_caustics`, [terrain water](terrain-water.md)). Off (the
+default) draws nothing from below. The top-level `underwater` in `water.state` is the switch.
 
 **Ring culling.** `water.set { ring_culling: true }`. The swell ring grid is drawn as index ranges;
 the ranges outside the camera's frustum are left out. The picture does not change (over an FFT
@@ -325,6 +429,22 @@ the device can time passes at all.
 hits the wet arm at `[9, 3]` and returns `body: null` in the concave bay `[9, 9]` and on the island
 `[3, 3]`. Invalid outlines (fewer than 3 points, self-intersecting rings, holes touching or leaving
 the outer ring) fail with `F0002` and leave the body unchanged.
+
+**Mesh bodies.** Reshape a body into an L of six triangles at `y = 1.5` (the square with `x` and
+`z` both in `0..6` is the gap) and query it:
+
+```json
+{ "method": "water.set", "params": { "mesh": { "vertices": [[-6, 1.5, -6], [0, 1.5, -6], [6, 1.5, -6], [6, 1.5, 0], [0, 1.5, 0], [-6, 1.5, 0], [0, 1.5, 6], [-6, 1.5, 6]], "indices": [0, 1, 4, 0, 4, 5, 1, 2, 3, 1, 3, 4, 5, 4, 6, 5, 6, 7] } } }
+{ "method": "water.state", "params": {} }
+{ "method": "water.surface", "params": { "at": [[-3, 3], [3, -3], [-3, -3], [3, 3]] } }
+```
+
+`water.state` answers `shape.kind: "mesh"`, `vertices: 8`, `triangles: 6`, `area_m2: 108`;
+`water.surface` hits all three arms at height 1.5 and returns `body: null` in the gap `[3, 3]`.
+Out-of-range indices, a count of indices that is not a multiple of 3, non-finite positions, flow
+faster than the water limit, depths outside 0..1000 m, more than 65536 vertices or triangles, a
+mesh with no triangle that has area seen from above, or a swell, ocean or sea on the body fail
+with `F0002` and leave the body unchanged.
 
 Example: with the camera under a sea, turn the extras on, let a few frames run, read the state
 and a screenshot, then switch everything back off.
@@ -402,24 +522,32 @@ is the crest spacing the obstacle will raise, and `froude` above 1 marks fast, s
 
 ## Known limits
 
-- Underwater: caustics and shafts are off unless `water.set_caustics` turns them on, ribbons are not fogged, and the fog ends at the body's rectangle.
+- Lava: the crust is not shadowed by the sun and extra lights do not light it; `water.surface`,
+  `water.probe` and floaters treat a lava body like water. Like water, its surface is not drawn
+  where the camera is below it (looking up a steep ribbon), and it writes no depth.
+
+- Underwater: caustics and shafts are off unless `water.set_caustics` turns them on. The fog ends at
+  a plane's or an outline lake's rectangle; a ribbon is fogged through the surface height at the
+  eye treated as a local level (a stream's banks do not clip the fog).
 - Height fog and aerial perspective are not applied to the water's own reflection and glint (what
   it refracts and reflects from the frame is already fogged).
 - Effects particles draw over the water, also where they are under it.
 - Screen-space reflection and refraction only know what is on screen; off-screen reflections fall
-  back to the sky.
+  back to the sky, unless the body lies on a `PlanarReflector`'s plane that drew a view this frame.
 - A sharp bend in a ribbon can overlap the inner bank's triangles; keep the point spacing well
   under the radius of the bend.
 - Swell: without a shore field the waves are deep-water waves everywhere; with one they shoal and
   cap but do not turn toward the shore (no refraction over the bed) and do not run up the beach.
   Swell and FFT ocean waves remain plane-only (`WaterShape::Plane`); outline lakes are level
   surfaces.
+- Mesh bodies (ADR-14610) are shaded with an upward normal plus the ripples, like a ribbon, so a
+  steep triangle shades as level water; queries report the triangle's true normal. They ignore
+  baked shore fields and sound (water audio) as a loop around their bounding box.
 - Floaters do not disturb the water (no wakes or ripples from them), and each sphere is judged by
   the surface over its center.
-- Extra directional lights (ADR-10495) light the surface and the water below it, not the
-  underwater view, the shafts or the caustics, and their glint is not cut by the screen-space sun
-  march (only by their shadow cascades). They reach the water only when the frame renderer calls
-  `TranslucentLayer::bind_light_shadows`.
+- Extra directional lights (ADR-10495) light the surface, the water below it and the underwater column's in-scatter,
+  but not the shafts or the caustics, and their glint is not cut by the screen-space sun march (only by their shadow
+  cascades). They reach the water only when the frame renderer calls `TranslucentLayer::bind_light_shadows`.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

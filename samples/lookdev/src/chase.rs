@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
-//! DO27's chase bench on DO27's own content, through the full runtime frame (`do27_chase`).
+//! A partner game's chase bench on a partner game's own content, through the full runtime frame (`partner_chase`).
 //!
 //! A vehicle drives the map at 15 m/s (60 Hz steps) — The Switchbacks along its road
 //! centreline (`setpieces/placement.json road_xz`) from the team-1 start, Bore Twelve from
 //! the team-1 start toward the team-2 start — with a chase camera 9 m behind and 3.5 m up
-//! (90° horizontal field of view). The frame is what the DO27 shell draws: the cooked
+//! (90° horizontal field of view). The frame is what the partner shell draws: the cooked
 //! terrain through [`TerrainSharedDraw`], the `.scatter.ron` rocks with their contact map,
 //! the map's set pieces, the map level (atmosphere, look, LUT), Desktop High native with
 //! post, TAA, auto exposure and the froxel/aerial path. Two frames stay in flight, like a
@@ -32,12 +32,12 @@ use crate::look_r2::{R2Planets, R2Shot, materials, shot_fog};
 use crate::soak::{along, polyline_length};
 use crate::{LookdevError, Planet};
 
-/// Vehicle speed, m/s (DO27's chase bench).
+/// Vehicle speed, m/s (a partner game's chase bench).
 pub const SPEED: f32 = 15.0;
 /// Simulation step, seconds.
 pub const DT: f32 = 1.0 / 60.0;
 
-/// The runtime's headless device plus block compression (DO27's cooked terrain is
+/// The runtime's headless device plus block compression (a partner game's cooked terrain is
 /// BC7/BC5/BC4). `headless_bcn_device` requests BC alone and drops the features the
 /// runtime asks for (timestamps, indirect first instance, RG11B10), so the frame would
 /// take other paths than the shell's and GPU timing would read zero.
@@ -58,7 +58,7 @@ pub fn runtime_device() -> Result<RenderDevice, LookdevError> {
     }
     let features = base.device.features() | bc;
     let (device, queue) = regia_core::tasks::block_on(base.adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("do27 chase device"),
+        label: Some("partner chase device"),
         required_limits: base.device.limits(),
         required_features: features,
         ..Default::default()
@@ -179,7 +179,7 @@ pub struct ChaseOptions {
     /// Switchbacks frame is graded without mutating process environment variables.
     pub mars_grade: Option<crate::look_r2::MarsGrade>,
     /// Light the frame with this baked GI volume (a `.fgiv`) instead of the live probes: the
-    /// "baked" side of the live-vs-baked bench (`do27_chase --baked-gi FILE`). `None` is the
+    /// "baked" side of the live-vs-baked bench (`partner_chase --baked-gi FILE`). `None` is the
     /// live frame (DDGI and SSGI as the tier says).
     pub baked_gi: Option<std::path::PathBuf>,
     /// From this frame (loop index, warm-up included) the scene hold is on (ADR-7890): that frame
@@ -187,7 +187,7 @@ pub struct ChaseOptions {
     /// target only (not with a present host or a recorder). A held sample's `gpu.frame_ms` is the
     /// held GPU time and its CPU times are 0.
     pub hold_after: Option<u32>,
-    /// The match-like scene (`do27_chase --match`, [`crate::match_scene`]): DO27's units,
+    /// The match-like scene (`partner_chase --match`, [`crate::match_scene`]): a partner game's units,
     /// parked vehicles, buildings and props at a live match's counts, with local lights, VFX
     /// emitters and a decal grid, along the chase route. `None` is the census frame.
     pub match_scene: Option<crate::match_scene::MatchOptions>,
@@ -200,7 +200,7 @@ pub struct ChaseOptions {
 /// material that uses them is on screen. Then the weather probes (spec 99, ADR-2309): `rain`
 /// (the `storm` precipitation at the tier's budget), `snow` (`blizzard`), `vfx-layer` (the same
 /// VFX layer under clear weather: nothing falls, so `rain` minus `vfx-layer` is the precipitation's
-/// own cost) and `wet` (the surface response, [`crate::feature_cost::WET_SURFACE`]); DO27's maps
+/// own cost) and `wet` (the surface response, [`crate::feature_cost::WET_SURFACE`]); a partner game's maps
 /// have none of them.
 pub const ON_FEATURES: [&str; 10] = [
     "radiance-cache",
@@ -287,10 +287,10 @@ impl std::fmt::Debug for MeshletSource {
     }
 }
 
-/// Per-instance buffer reserve of the chase: DO27's busiest view draws ~1 600 rocks and set
+/// Per-instance buffer reserve of the chase: a partner game's busiest view draws ~1 600 rocks and set
 /// pieces; the buffers are sized for ten times that.
 pub const RESERVE_INSTANCES: u32 = 16_384;
-/// Scatter tiles placed per frame at most (nearest first). A DO27 rock tile is ~0.06 ms of
+/// Scatter tiles placed per frame at most (nearest first). A partner game rock tile is ~0.06 ms of
 /// CPU (measured on a 128-thread x86-64 build host), so 12 is ~0.7 ms; a cut's backlog drains
 /// in ~0.3–0.5 s.
 pub const TILE_BUDGET: usize = 12;
@@ -782,7 +782,7 @@ fn chase_camera(map: &regia_terrain::TerrainMap, p: [f32; 2], dir: [f32; 2]) -> 
 ///
 /// The content's `placement.json` or `layout.json` is missing or malformed.
 pub fn route(content: &Path, planet: Planet) -> Result<Vec<[f32; 2]>, LookdevError> {
-    let map_dir = content.join("maps").join(crate::do27::map_name(planet));
+    let map_dir = content.join("maps").join(crate::partner::map_name(planet));
     let read = |path: &Path| -> Result<serde_json::Value, LookdevError> {
         let text = std::fs::read_to_string(path).map_err(|source| LookdevError::Io {
             path: path.display().to_string(),
@@ -1084,30 +1084,31 @@ pub fn run_with_present(
     // The set-piece materials move into the frame's scene (and back at the end): cloning them
     // held every decoded image twice, which memory measurements counted as the host's.
     let prop_materials = scene
-        .do27
+        .partner
         .as_mut()
         .map(|d| std::mem::take(&mut d.map.prop_materials))
         .unwrap_or_default();
-    let Some(do27) = scene.do27.as_deref() else {
-        return Err(LookdevError::Config("set REGIA_DO27_CONTENT".into()));
+    let Some(partner) = scene.partner.as_deref() else {
+        return Err(LookdevError::Config("set REGIA_PARTNER_CONTENT".into()));
     };
-    let level = crate::look_r2::do27_level_with(shot, do27, options.mars_grade);
+    let level = crate::look_r2::partner_level_with(shot, partner, options.mars_grade);
     let pan_plate = match options.motion {
         crate::motion::Motion::Pan { plate, .. } => Some(plate),
         _ => None,
     };
     let plate_camera = match options.plate.or(pan_plate) {
         Some(plate) => Some(
-            do27.cameras
+            partner
+                .cameras
                 .get(plate.name())
                 .copied()
                 .ok_or_else(|| LookdevError::Config(format!("no plate camera {}", plate.name())))?,
         ),
         None => None,
     };
-    let mut sun = do27.map.sun;
-    let (el, az) = crate::do27::plate_sun(planet);
-    sun.toward = crate::do27::sun_toward(el, az);
+    let mut sun = partner.map.sun;
+    let (el, az) = crate::partner::plate_sun(planet);
+    sun.toward = crate::partner::sun_toward(el, az);
     let toward_sun = Vec3::from_array(sun.toward);
 
     // The runtime frame: Desktop High native, its post stack (TAA, auto exposure, bloom),
@@ -1233,7 +1234,12 @@ pub fn run_with_present(
     if crate::look_r2::memory_tier() {
         draw.set_layer_mip_skip(regia_terrain::layer_mip_skip_for(crate::look_r2::tier_preset()));
     }
-    draw.set_material_cooked(&do27.map.cooked, do27.map.params, do27.map.macro_tiles, &[])?;
+    draw.set_material_cooked(
+        &partner.map.cooked,
+        partner.map.params,
+        partner.map.macro_tiles,
+        &[],
+    )?;
     // CHASE_NO_CLIFF_RELIEF=1: the bench without cliff relief (its cost A/B).
     draw.set_relief(TerrainRelief {
         cliff_relief: if std::env::var_os("CHASE_NO_CLIFF_RELIEF").is_some() {
@@ -1270,13 +1276,13 @@ pub fn run_with_present(
     draw.set_impostors(impostors.as_ref());
     draw.set_virtual_texture(options.vt)?;
     // CHASE_HOLES=mouths|shell: the terrain cut as the game makes it (diagnosis; the bench
-    // draws the uncut terrain by default): DO27's four tunnel-mouth trenches
-    // (`do27::tunnel_mouths`), or the shell's 42-ellipse chain over them (`do27::shell_holes`).
+    // draws the uncut terrain by default): a partner game's four tunnel-mouth trenches
+    // (`partner::tunnel_mouths`), or the shell's 42-ellipse chain over them (`partner::shell_holes`).
     match std::env::var("CHASE_HOLES").as_deref() {
-        Ok("mouths") => draw.set_holes(Some(&do27.map.holes)),
+        Ok("mouths") => draw.set_holes(Some(&partner.map.holes)),
         Ok("shell") => {
-            let map_dir = content.join("maps").join(crate::do27::map_name(planet));
-            draw.set_holes(crate::do27::shell_holes(&map_dir)?.as_ref());
+            let map_dir = content.join("maps").join(crate::partner::map_name(planet));
+            draw.set_holes(crate::partner::shell_holes(&map_dir)?.as_ref());
         }
         _ => {}
     }
@@ -1314,7 +1320,7 @@ pub fn run_with_present(
     }
 
     // Set pieces, then the vehicle built at the origin facing +X (moved by its model matrix).
-    let mut meshes = do27.map.props.clone();
+    let mut meshes = partner.map.props.clone();
     let vehicle_first = meshes.len();
     // A 4.2 × 1.6 × 2.0 m hull (long axis +X), resting on the ground.
     let (hull_v, hull_i) = regia_render::box_mesh([2.1, 0.8, 1.0]);
@@ -1324,7 +1330,7 @@ pub fn run_with_present(
         material: 0,
         ..regia_render::LabMesh::unskinned()
     });
-    // Diagnostic: CHASE_VEHICLE=x11 drives DO27's X-11 (hull, glass canopy, cockpit) instead of
+    // Diagnostic: CHASE_VEHICLE=x11 drives a partner game's X-11 (hull, glass canopy, cockpit) instead of
     // the box, so the near sun tile and the glass passes are timed on a real hull (ADR-164/165).
     let mut hero_materials = Vec::new();
     if std::env::var("CHASE_VEHICLE").is_ok_and(|v| v == "x11") {
@@ -1387,7 +1393,7 @@ pub fn run_with_present(
         }
     }
     // Diagnostic: CHASE_CASTERS=N adds N static props beside the route, so the sun-shadow
-    // encode sees a game's caster mix (DO27's Switchbacks: ~770 casters, most of them set
+    // encode sees a game's caster mix (a partner game's Switchbacks: ~770 casters, most of them set
     // pieces and unit parts with their own mesh). Every lab mesh slot is its own mesh key, so
     // each prop is its own shadow batch, the worst case of that mix.
     if let Some(count) = std::env::var("CHASE_CASTERS")
@@ -1565,7 +1571,7 @@ pub fn run_with_present(
         let cams: Vec<([f32; 3], [f32; 3], f32)> = R2Shot::PARITY
             .iter()
             .filter(|shot| shot.planet() == planet)
-            .filter_map(|shot| do27.cameras.get(shot.name()))
+            .filter_map(|shot| partner.cameras.get(shot.name()))
             .map(|cam| (cam.eye, cam.target, cam.fov_h_deg))
             .collect();
         let cams = match options.camera_path {
@@ -1583,7 +1589,7 @@ pub fn run_with_present(
             &path,
             scene.map.world_width(),
             &cams,
-            crate::do27::plate_sun(planet),
+            crate::partner::plate_sun(planet),
             soak,
         )
     });
@@ -1786,7 +1792,7 @@ pub fn run_with_present(
             }
         };
         if let (None, Ok(mode)) = (plate_camera, std::env::var("CHASE_ONFOOT")) {
-            // Diagnosis: DO27's on-foot camera, 1.7 m over the ground. `front`: 9 m ahead of the
+            // Diagnosis: a partner game's on-foot camera, 1.7 m over the ground. `front`: 9 m ahead of the
             // vehicle and 2 m aside, looking back at it; otherwise 3 m behind it, along the route.
             if mode == "front" {
                 let at = [
@@ -1977,7 +1983,7 @@ pub fn run_with_present(
             m.instance(&mut frame, i, eye);
         }
         if i == 2 && std::env::var_os("CHASE_PROBES").is_some() {
-            // DO27's reflection probes (diagnosis): one probe captured once at the first view,
+            // a partner game's reflection probes (diagnosis): one probe captured once at the first view,
             // half a metre over the eye, as the shell captures its sites at map load.
             let centre = [eye[0], eye[1] + 0.5, eye[2]];
             let probe = renderer
@@ -2303,7 +2309,7 @@ pub fn run_with_present(
             }
         }
     }
-    if let Some(d) = scene.do27.as_mut() {
+    if let Some(d) = scene.partner.as_mut() {
         lab.materials.truncate(prop_end);
         d.map.prop_materials = lab.materials.split_off(prop_base);
     }
@@ -2316,7 +2322,7 @@ pub fn run_with_present(
         exit_timing(device, renderer);
     }
     Ok(ChaseRun {
-        map: crate::do27::map_name(planet),
+        map: crate::partner::map_name(planet),
         samples,
         counters,
         submits,
@@ -2511,7 +2517,7 @@ pub fn columns(run: &ChaseRun) -> Vec<(&'static str, Vec<f32>)> {
         col(&|s| s.gpu.forward_ms - s.gpu.shared_forward_ms),
     );
     // The translucent section of the forward pass (glass and other blended draws), and what
-    // is left: opaque meshes, plus the sky only where the frame has no LUT sky pass (DO27's
+    // is left: opaque meshes, plus the sky only where the frame has no LUT sky pass (a partner game's
     // planets draw their sky in the atmosphere pass, so on their maps this is the meshes).
     push("  glass (in forward)", col(&|s| s.gpu.forward_glass_ms));
     // Before the translucent section, inside forward (ADR-7986): the refraction copy and the

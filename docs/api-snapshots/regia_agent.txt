@@ -123,6 +123,11 @@ PlantExportHook	pub struct PlantExportHook { pub write: fn(&regia_procgen::plant
 PlantExportHook impl Clone	derive(Clone)
 PlantExportHook impl Copy	derive(Copy)
 PlantExportHook impl Resource	derive(Resource)
+PreparedFrameSummary	pub struct PreparedFrameSummary { pub passes: Vec<String>, pub draws: u32, pub width: u32, pub height: u32 }
+PreparedFrameSummary impl Clone	derive(Clone)
+PreparedFrameSummary impl Debug	derive(Debug)
+PreparedFrameSummary impl Default	derive(Default)
+PreparedFrameSummary impl Resource	derive(Resource)
 ProcGraphDocRoute	pub struct ProcGraphDocRoute { pub open: fn(&World, &str) -> Result<Option<ProcGraph>, ProcGraphRouteDeny>, pub commit: fn(&mut World, &str, ProcGraph, bool) -> Result<bool, String> }
 ProcGraphDocRoute impl Clone	derive(Clone)
 ProcGraphDocRoute impl Copy	derive(Copy)
@@ -135,6 +140,11 @@ ProcGraphRouteDeny impl Eq	derive(Eq)
 ProcGraphRouteDeny impl PartialEq	derive(PartialEq)
 ProjectSource	pub struct ProjectSource { pub source: TerrainSource, pub limits: ImportLimits, pub digest: String }
 ProjectSource impl Debug	derive(Debug)
+ProvidedMethods	pub struct ProvidedMethods(pub Vec<Value>);
+ProvidedMethods impl Clone	derive(Clone)
+ProvidedMethods impl Debug	derive(Debug)
+ProvidedMethods impl Default	derive(Default)
+ProvidedMethods impl Resource	derive(Resource)
 RenderOutBoard	pub struct RenderOutBoard(_);
 RenderOutBoard impl Clone	derive(Clone)
 RenderOutBoard impl Default	derive(Default)
@@ -280,7 +290,7 @@ bake_export::MeshInfo impl Copy	derive(Copy)
 bake_export::MeshInfo impl Debug	derive(Debug)
 bake_export::MeshInfo impl PartialEq	derive(PartialEq)
 bake_export::MeshInfoSource	pub trait MeshInfoSource { fn info(&mut self, _: &Path) -> Result<Option<MeshInfo>, String>; .. }
-bake_export::MeshLayerStatics	pub struct MeshLayerStatics { pub id: String, pub chunks: Vec<regia_terrain::LayerBakeChunk>, pub pieces: Vec<regia_terrain::LayerReferencePiece> }
+bake_export::MeshLayerStatics	pub struct MeshLayerStatics { pub id: String, pub chunks: Vec<regia_terrain::LayerBakeChunk>, pub pieces: Vec<regia_terrain::LayerReferencePiece>, pub shell_layers: Vec<String> }
 bake_export::MeshLayerStatics impl Clone	derive(Clone)
 bake_export::MeshLayerStatics impl Debug	derive(Debug)
 bake_export::MeshLayerStatics impl PartialEq	derive(PartialEq)
@@ -291,7 +301,7 @@ bake_export::NoMeshInfo impl Debug	derive(Debug)
 bake_export::NoMeshInfo impl Default	derive(Default)
 bake_export::NoMeshInfo impl MeshInfoSource	impl MeshInfoSource for NoMeshInfo
 bake_export::STAMP_FORMAT	pub const STAMP_FORMAT: &str
-bake_export::SceneStatics	pub struct SceneStatics { pub meshes: Vec<StaticMesh>, pub terrain: Option<StaticMesh>, pub skipped: Vec<(String, &'static str)>, pub sun: Option<AuthoredSun>, pub extra_suns: Vec<AuthoredSun>, pub mesh_layers: Vec<MeshLayerStatics> }
+bake_export::SceneStatics	pub struct SceneStatics { pub meshes: Vec<StaticMesh>, pub terrain: Option<StaticMesh>, pub skipped: Vec<(String, &'static str)>, pub sun: Option<AuthoredSun>, pub extra_suns: Vec<AuthoredSun>, pub mesh_layers: Vec<MeshLayerStatics>, pub terrain_heightfield: Option<TerrainHeightfield> }
 bake_export::SceneStatics impl Clone	derive(Clone)
 bake_export::SceneStatics impl Debug	derive(Debug)
 bake_export::SceneStatics impl Default	derive(Default)
@@ -328,6 +338,11 @@ bake_export::SunOverride impl Serialize	derive(Serialize)
 bake_export::SunOverride::toward	pub fn toward(&self) -> [f32; 3]
 bake_export::TERRAIN_COLUMN_SPACING_M	pub const TERRAIN_COLUMN_SPACING_M: f32
 bake_export::TERRAIN_TAG	pub const TERRAIN_TAG: &str
+bake_export::TerrainHeightfield	pub struct TerrainHeightfield { pub label: String, pub width: u32, pub depth: u32, pub world_width: f32, pub height_scale: f32, pub height_offset: f32, pub samples: Vec<u16> }
+bake_export::TerrainHeightfield impl Clone	derive(Clone)
+bake_export::TerrainHeightfield impl Debug	derive(Debug)
+bake_export::TerrainHeightfield impl PartialEq	derive(PartialEq)
+bake_export::TerrainHeightfield::from_terrain_map	pub fn from_terrain_map(_: impl Into<String>, _: &regia_terrain::TerrainMap) -> Self
 bake_export::VOLUME_MAX_PROBES_PER_AXIS	pub const VOLUME_MAX_PROBES_PER_AXIS: f32
 bake_export::VOLUME_SPACING_M	pub const VOLUME_SPACING_M: f32
 bake_export::bake_input_status	pub fn bake_input_status(_: &mut World) -> Option<Value>
@@ -344,6 +359,7 @@ bake_export::relative_path	pub fn relative_path(_: &Path, _: &Path) -> Option<Pa
 bake_export::slash	pub fn slash(_: &Path) -> String
 bake_export::staleness	pub fn staleness(_: &Export, _: &Path) -> Option<&'static str>
 bake_export::stamp_path	pub fn stamp_path(_: &Path) -> PathBuf
+bake_export::terrain_heightfield_file	pub fn terrain_heightfield_file(_: &Path) -> PathBuf
 bake_export::write_atomic	pub fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()>
 bake_export::write_export	pub fn write_export(_: &Export, _: &Path, _: &ExportOptions) -> Result<bool, ExportError>
 base64_encode	pub fn base64(_: &[u8]) -> String
@@ -1851,6 +1867,78 @@ render_out_host::cancel	pub fn cancel(_: &mut World, _: &Value) -> Result<Value,
 render_out_host::job_running	pub fn job_running(_: &World) -> bool
 render_out_host::out_job	pub fn out_job(_: &mut World, _: &Value) -> Result<Value, RpcError>
 render_out_host::progress	pub fn progress(_: &mut World, _: &Value) -> Result<Value, RpcError>
+render_queue	pub mod render_queue
+render_queue::DEFAULT_QUEUE_FPS	pub const DEFAULT_QUEUE_FPS: u32
+render_queue::DEFAULT_QUEUE_HEIGHT	pub const DEFAULT_QUEUE_HEIGHT: u32
+render_queue::DEFAULT_QUEUE_TAKE	pub const DEFAULT_QUEUE_TAKE: &str
+render_queue::DEFAULT_QUEUE_WIDTH	pub const DEFAULT_QUEUE_WIDTH: u32
+render_queue::EntryResolveContext	pub struct EntryResolveContext { pub sequence_override: Option<String>, pub live_sequence: Option<Sequence>, pub host_bindings: BTreeMap<String, JobBinding> }
+render_queue::EntryResolveContext impl Clone	derive(Clone)
+render_queue::EntryResolveContext impl Debug	derive(Debug)
+render_queue::EntryResolveContext impl Default	derive(Default)
+render_queue::MAX_QUEUE_BINDINGS	pub const MAX_QUEUE_BINDINGS: usize
+render_queue::MAX_QUEUE_ENTRIES	pub const MAX_QUEUE_ENTRIES: usize
+render_queue::MAX_QUEUE_SIZE	pub const MAX_QUEUE_SIZE: u32
+render_queue::OutputConflict	pub struct OutputConflict { pub first_index: usize, pub first_name: String, pub second_index: usize, pub second_name: String, pub out: String, pub path: String, pub format: String }
+render_queue::OutputConflict impl Clone	derive(Clone)
+render_queue::OutputConflict impl Debug	derive(Debug)
+render_queue::OutputConflict impl Display	impl Display for OutputConflict
+render_queue::OutputConflict impl Eq	derive(Eq)
+render_queue::OutputConflict impl PartialEq	derive(PartialEq)
+render_queue::QUEUE_FORMATS	pub const QUEUE_FORMATS: &[&str]
+render_queue::QueueResolveError	pub struct QueueResolveError { pub code: &'static str, pub message: String }
+render_queue::QueueResolveError impl Clone	derive(Clone)
+render_queue::QueueResolveError impl Debug	derive(Debug)
+render_queue::QueueResolveError impl Eq	derive(Eq)
+render_queue::QueueResolveError impl Error	derive(Error)
+render_queue::QueueResolveError impl PartialEq	derive(PartialEq)
+render_queue::QueueResolveError::new	pub fn new(_: &'static str, _: impl Into<String>) -> Self
+render_queue::RENDER_QUEUE_FORMAT_VERSION	pub const RENDER_QUEUE_FORMAT_VERSION: u32
+render_queue::RenderQueue	pub struct RenderQueue { pub version: u32, pub name: String, pub entries: Vec<RenderQueueEntry> }
+render_queue::RenderQueue impl Clone	derive(Clone)
+render_queue::RenderQueue impl Debug	derive(Debug)
+render_queue::RenderQueue impl Default	impl Default for RenderQueue
+render_queue::RenderQueue impl Deserialize	derive(Deserialize)
+render_queue::RenderQueue impl PartialEq	derive(PartialEq)
+render_queue::RenderQueue impl Serialize	derive(Serialize)
+render_queue::RenderQueue::detect_output_conflicts	pub fn detect_output_conflicts(&self, _: Option<&Path>) -> Vec<OutputConflict>
+render_queue::RenderQueue::enabled_count	pub fn enabled_count(&self) -> usize
+render_queue::RenderQueue::from_ron	pub fn from_ron(_: &str) -> Result<Self, RenderQueueError>
+render_queue::RenderQueue::to_ron	pub fn to_ron(&self) -> Result<String, RenderQueueError>
+render_queue::RenderQueue::validate	pub fn validate(&self) -> Result<(), RenderQueueError>
+render_queue::RenderQueueEntry	pub struct RenderQueueEntry { pub name: String, pub enabled: bool, pub source: RenderQueueSource, pub level: Option<String>, pub overrides: RenderQueueOverrides }
+render_queue::RenderQueueEntry impl Clone	derive(Clone)
+render_queue::RenderQueueEntry impl Debug	derive(Debug)
+render_queue::RenderQueueEntry impl Deserialize	derive(Deserialize)
+render_queue::RenderQueueEntry impl PartialEq	derive(PartialEq)
+render_queue::RenderQueueEntry impl Serialize	derive(Serialize)
+render_queue::RenderQueueEntry::display_name	pub fn display_name(&self) -> String
+render_queue::RenderQueueEntry::from_job_file	pub fn from_job_file(_: impl Into<String>) -> Self
+render_queue::RenderQueueEntry::from_sequence	pub fn from_sequence(_: impl Into<String>) -> Self
+render_queue::RenderQueueError	pub enum RenderQueueError { Version { found: u32, expected: u32 }, Parse(String), Invalid(String), Migration(String) }
+render_queue::RenderQueueError impl Debug	derive(Debug)
+render_queue::RenderQueueError impl Error	derive(Error)
+render_queue::RenderQueueError::code	pub fn code(&self) -> &'static str
+render_queue::RenderQueueOverrides	pub struct RenderQueueOverrides { pub out: Option<String>, pub path: Option<String>, pub format: Option<String>, pub start: Option<u64>, pub end: Option<u64>, pub width: Option<u32>, pub height: Option<u32>, pub fps: Option<u32>, pub bindings: BTreeMap<String, JobBinding> }
+render_queue::RenderQueueOverrides impl Clone	derive(Clone)
+render_queue::RenderQueueOverrides impl Debug	derive(Debug)
+render_queue::RenderQueueOverrides impl Default	derive(Default)
+render_queue::RenderQueueOverrides impl Deserialize	derive(Deserialize)
+render_queue::RenderQueueOverrides impl PartialEq	derive(PartialEq)
+render_queue::RenderQueueOverrides impl Serialize	derive(Serialize)
+render_queue::RenderQueueSource	pub enum RenderQueueSource { Sequence(String), JobFile(String) }
+render_queue::RenderQueueSource impl Clone	derive(Clone)
+render_queue::RenderQueueSource impl Debug	derive(Debug)
+render_queue::RenderQueueSource impl Deserialize	derive(Deserialize)
+render_queue::RenderQueueSource impl Eq	derive(Eq)
+render_queue::RenderQueueSource impl PartialEq	derive(PartialEq)
+render_queue::RenderQueueSource impl Serialize	derive(Serialize)
+render_queue::RenderQueueSource::kind_name	pub fn kind_name(&self) -> &'static str
+render_queue::RenderQueueSource::path	pub fn path(&self) -> &str
+render_queue::render_queue_migration_sources	pub fn render_queue_migration_sources() -> Vec<u32>
+render_queue::render_queue_schema_fingerprint	pub fn render_queue_schema_fingerprint() -> String
+render_queue::resolve_entry_job	pub fn resolve_entry_job(_: &RenderQueueEntry, _: &Path, _: &EntryResolveContext) -> Result<RenderJob, QueueResolveError>
+render_queue::stem_name	pub fn stem_name(_: &str) -> String
 req_path	pub mod req_path
 req_path::MAX_READ_BYTES	pub const MAX_READ_BYTES: u64
 req_path::allowed_path	pub fn allowed_path(_: &World, _: &str, _: &str) -> Result<PathBuf, RpcError>
@@ -2293,7 +2381,9 @@ terrain_mesh_layers::shell_settings	pub fn shell_settings(_: &mut World, _: &Val
 terrain_offline	pub mod terrain_offline
 terrain_offline::run	pub fn run(_: &mut World, _: &Value) -> Result<Value, RpcError>
 toolsets	pub mod toolsets
-toolsets::McpSettings	pub struct McpSettings { pub enabled: Option<BTreeSet<String>>, pub tool_prefix: String, pub max_protocol_version: Option<String> }
+toolsets::COMPACT_ESSENTIALS	pub const COMPACT_ESSENTIALS: &[&str]
+toolsets::COMPACT_TOOLS	pub const COMPACT_TOOLS: &[&str]
+toolsets::McpSettings	pub struct McpSettings { pub enabled: Option<BTreeSet<String>>, pub tool_prefix: String, pub max_protocol_version: Option<String>, pub compact: bool }
 toolsets::McpSettings impl Clone	derive(Clone)
 toolsets::McpSettings impl Debug	derive(Debug)
 toolsets::McpSettings impl Default	derive(Default)
@@ -2307,6 +2397,7 @@ toolsets::Selection impl Default	derive(Default)
 toolsets::Selection impl Resource	derive(Resource)
 toolsets::Selection::allows	pub fn allows(&self, _: &str) -> bool
 toolsets::Selection::apply	pub fn apply(&mut self, _: &Value, _: &Value) -> Result<(Value, bool), RpcError>
+toolsets::compact_keeps	pub fn compact_keeps(_: &str) -> bool
 toolsets::find_methods	pub fn find_methods(_: &Value, _: &str, _: usize) -> Vec<Value>
 toolsets::memberships	pub fn memberships(_: &str) -> Vec<String>
 toolsets::names	pub fn names(_: &Value) -> BTreeSet<String>
@@ -2316,6 +2407,8 @@ trace::MAX_NAME_CHARS	pub const MAX_NAME_CHARS: usize
 trace::MAX_SHOT_SIDE	pub const MAX_SHOT_SIDE: u32
 trace::install_trace_methods	pub fn install_trace_methods(_: &mut World)
 unix_ms_now	pub fn unix_ms_now() -> u64
+update	pub mod update
+update::install_update_methods	pub fn install_update_methods(_: &mut World)
 voxel_far	pub mod voxel_far
 voxel_far::stats	pub fn stats(_: &mut World) -> Result<Value, RpcError>
 voxel_far::voxel_far	pub fn voxel_far(_: &mut World, _: &Value) -> Result<Value, RpcError>

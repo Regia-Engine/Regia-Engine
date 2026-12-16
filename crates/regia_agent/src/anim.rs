@@ -1573,6 +1573,7 @@ mod tests {
             time: 5.0,
             name: "never".into(),
             payload: None,
+            duration: None,
         });
         let mut clips = ClipLibrary::new();
         clips.insert(walk);
@@ -1671,10 +1672,14 @@ mod tests {
         walk.curves.push(NamedCurve {
             name: "contact.foot_l".into(),
             curve: contact_curve(&times, &labels),
+            pre: Default::default(),
+            post: Default::default(),
         });
         walk.curves.push(NamedCurve {
             name: "FootPlant_L".into(),
             curve: regia_animation::clip::TrackCurve::Static(1.0),
+            pre: Default::default(),
+            post: Default::default(),
         });
         let mut app = App::new();
         let e = app.world_mut().spawn(Animator::single(walk, true)).id();

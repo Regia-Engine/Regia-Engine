@@ -222,7 +222,11 @@ fn spawns_do_not_hitch_through_the_runtime_frame() {
         Ok(device) => device,
         Err(err) => panic!("no GPU adapter (install Mesa lavapipe): {err}"),
     };
-    let hardware = device.adapter.get_info().device_type != wgpu::DeviceType::Cpu;
+    let info = device.adapter.get_info();
+    let hardware = info.device_type != wgpu::DeviceType::Cpu;
+    let metal_stage_boundaries = info.backend == wgpu::Backend::Metal
+        && regia_render::GpuTimestampMode::from_features(device.adapter.features())
+            == regia_render::GpuTimestampMode::PassBoundaries;
     let span_times = Arc::new(SpanTimes::default());
     if std::env::var_os("SPAWN_SOAK_SPANS").is_some_and(|v| v != "0") {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -342,7 +346,7 @@ fn spawns_do_not_hitch_through_the_runtime_frame() {
     report["intervals_are_synthetic"] = json!(!wallclock);
     report["test_render_frames"] = json!(rendered_frames);
     report["test_gpu_work"] = json!({
-        "source": "live_runtime_frame_timestamps",
+        "source": if metal_stage_boundaries { "fallback_no_timestamps" } else { "live_runtime_frame_timestamps" },
         "samples": gpu_work.ms.len(),
         "max_ms": gpu_work.ms.iter().copied().reduce(f32::max),
         "budget_ms": 50.0,
@@ -435,7 +439,17 @@ fn spawns_do_not_hitch_through_the_runtime_frame() {
         "fresh measured GPU frame ms ({} samples): {gpu_samples:?}",
         gpu_samples.len()
     );
-    if hardware {
+    if metal_stage_boundaries {
+        // ADR-10943: stage-boundary samples cannot bound the frame on this adapter.
+        let problems = app.world().resource::<RuntimeRenderer>().0.frame_problems();
+        assert!(problems.iter().any(|p| p.code == "fallback_no_timestamps"));
+        assert!(gpu_samples.is_empty(), "{gpu_samples:?}");
+        assert_eq!(report.get("gpu"), Some(&serde_json::Value::Null));
+        assert_eq!(report.get("gpu_passes"), Some(&serde_json::Value::Null));
+        assert_eq!(report["fresh_samples"]["gpu"], 0);
+        assert_eq!(report["fresh_samples"]["cpu"], report["frames"]);
+        assert_eq!(report["bound"]["unknown_frames"], report["frames"]);
+    } else if hardware {
         assert!(
             gpu_work_within_budget(gpu_samples),
             "hardware GPU frames over 50 ms, invalid, or missing: {gpu_samples:?}; {report}"

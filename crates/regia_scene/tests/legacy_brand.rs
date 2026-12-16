@@ -89,7 +89,7 @@ fn level_settings_written_before_the_rename_are_read() {
 
 #[test]
 fn an_old_format_level_with_legacy_settings_migrates_them() {
-    // DO27's exported maps are format v3 with the settings under the legacy key.
+    // A partner game's exported maps are format v3 with the settings under the legacy key.
     let legacy = regia_core::brand::LEGACY_CRATE_PREFIX;
     let text = format!(
         r#"(

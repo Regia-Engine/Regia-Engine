@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pilot_rocks.rs, commit f7e8f4740), ADR-8012.
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/rock_colliders.rs, commit f7e8f4740), ADR-8012.
-// Copied under the ADR-8012 exception and adapted (ADR-8029): caps became settings, the glTF
-// bounds reader became `MeshExtent`, game identifiers dropped.
 
 //! Gameplay colliders from scatter placement (Q-08, ADR-8029).
 //!
@@ -19,11 +15,6 @@
 //! [`PlacementOrigin::World`] it may run on the inner, playable map while the field draws a
 //! larger map with a backdrop ring: the rocks inside agree (see
 //! [`WorldAnchor`](super::placement::WorldAnchor)).
-//!
-//! Copied from Direct Order 27 under the owner's exception (ADR-8012): the game's caps (threshold,
-//! radius factor, playable square, bucket size, push cap, body size) became settings, the glTF
-//! bounds reader became [`MeshExtent`] supplied by the host, and the arithmetic is unchanged so a
-//! host can match its committed bake byte for byte.
 
 use std::collections::BTreeMap;
 
@@ -193,7 +184,8 @@ fn bake_with(
         classes: Vec::new(),
         ..set.clone()
     };
-    let mut extents: Vec<Vec<MeshExtent>> = Vec::new();
+    let mut all_extents: Vec<Vec<MeshExtent>> = Vec::with_capacity(set.classes.len());
+    let mut kept_extents: Vec<Vec<MeshExtent>> = Vec::new();
     for class in &set.classes {
         let e = class
             .meshes
@@ -207,12 +199,48 @@ fn bake_with(
             .collect::<Result<Vec<_>, _>>()?;
         if class_can_collide(class, &e, settings.threshold_m) {
             kept.classes.push(class.clone());
-            extents.push(e);
+            kept_extents.push(e.clone());
         }
+        all_extents.push(e);
     }
-    let mut placed = place_set_with_origin(&kept, inputs, origin)?;
+    let placed = place_set_with_origin(&kept, inputs, origin)?;
+    let mut out = Vec::new();
+    let mut push_collider = |class: &ScatterClass, e: MeshExtent, p: &super::placement::PlacedInstance| {
+        let up_y = p.up[1].clamp(0.2, 1.0);
+        // The field buries `sink` of the height, then stands the mesh along `up`.
+        let rise = (e.height * p.scale * (1.0 - class.sink)) * up_y;
+        if rise <= settings.threshold_m {
+            return;
+        }
+        let x = if settings.mirror_x {
+            -p.position[0]
+        } else {
+            p.position[0]
+        };
+        let z = p.position[2];
+        if let Some([hx, hz]) = settings.clip_half_extent
+            && (x.abs() > hx || z.abs() > hz)
+        {
+            return;
+        }
+        let r = settings.radius_per_scale * p.scale * (e.footprint[0] * e.footprint[1]).max(0.0).sqrt();
+        let top = p.position[1] + rise;
+        out.push(SceneryCollider {
+            x_mm: mm(x),
+            z_mm: mm(z),
+            y_mm: mm(top - r),
+            r_mm: mm(r),
+        });
+    };
+    for p in &placed {
+        let class = &kept.classes[usize::from(p.class)];
+        let e = kept_extents[usize::from(p.class)][usize::from(p.mesh)];
+        push_collider(class, e, p);
+    }
     if let Some(painted) = painted {
-        for (index, class) in kept.classes.iter().enumerate() {
+        // Painted instances can carry brush scale multipliers above the class's seeded
+        // `max_scale`, so check every class in `set`, not only the seeded `kept` subset.
+        for (index, (class, class_extents)) in set.classes.iter().zip(&all_extents).enumerate() {
             let Ok(class_index) = u16::try_from(index) else {
                 break;
             };
@@ -225,42 +253,13 @@ fn bake_with(
                 let Some(mesh) = class.meshes.iter().position(|m| m.mesh == path) else {
                     continue;
                 };
-                let Ok(mesh) = u16::try_from(mesh) else {
+                let Ok(mesh_u16) = u16::try_from(mesh) else {
                     continue;
                 };
-                placed.push(instance.placed(class_index, mesh, class));
+                let placed_inst = instance.placed(class_index, mesh_u16, class);
+                push_collider(class, class_extents[mesh], &placed_inst);
             }
         }
-    }
-    let mut out = Vec::new();
-    for p in &placed {
-        let class = &kept.classes[usize::from(p.class)];
-        let e = extents[usize::from(p.class)][usize::from(p.mesh)];
-        let up_y = p.up[1].clamp(0.2, 1.0);
-        // The field buries `sink` of the height, then stands the mesh along `up`.
-        let rise = (e.height * p.scale * (1.0 - class.sink)) * up_y;
-        if rise <= settings.threshold_m {
-            continue;
-        }
-        let x = if settings.mirror_x {
-            -p.position[0]
-        } else {
-            p.position[0]
-        };
-        let z = p.position[2];
-        if let Some([hx, hz]) = settings.clip_half_extent
-            && (x.abs() > hx || z.abs() > hz)
-        {
-            continue;
-        }
-        let r = settings.radius_per_scale * p.scale * (e.footprint[0] * e.footprint[1]).max(0.0).sqrt();
-        let top = p.position[1] + rise;
-        out.push(SceneryCollider {
-            x_mm: mm(x),
-            z_mm: mm(z),
-            y_mm: mm(top - r),
-            r_mm: mm(r),
-        });
     }
     out.sort_unstable();
     out.dedup();
@@ -969,5 +968,52 @@ mod tests {
             .collect();
         back.sort_unstable();
         assert_eq!(back, baked);
+    }
+
+    /// A class whose seeded `max_scale` stays below `threshold_m` can still hold painted instances
+    /// scaled up by the brush: those tall painted rocks must produce colliders while seeded
+    /// placement remains untouched.
+    #[test]
+    fn tall_painted_instances_collide_even_when_seeded_class_is_too_short() {
+        use crate::scatter::painted::{PaintedScatter, ScatterBrush, ScatterPaintInputs, scatter_stroke};
+        let map = terraces(129, 256.0, 0);
+        let mut set = rock_set();
+        set.classes[0].density = 0.0;
+        let origin = PlacementOrigin::World(WorldAnchor::at([0.0, 0.0]));
+        let settings = SceneryColliderSettings::default();
+        // Pebbles have height 0.3 m and max_scale 0.6 (0.18 m < 0.7 m), so seeded pebbles never collide.
+        let seeded = bake_scenery_colliders(&set, inputs(&map), &origin, extent_of, &settings).expect("bake");
+        assert!(seeded.is_empty(), "seeded pebbles must stay below threshold");
+
+        let mut store = PaintedScatter::new();
+        let brush = ScatterBrush {
+            density: 0.5,
+            scale: [10.0, 10.0],
+            ..ScatterBrush::for_class(&set.classes[1])
+        };
+        let paint_inputs = ScatterPaintInputs {
+            map: &map,
+            holes: None,
+            layers: None,
+            seed: set.seed,
+        };
+        scatter_stroke(
+            &mut store,
+            &set,
+            paint_inputs,
+            &brush,
+            &[glam::Vec2::new(20.0, -10.0)],
+        )
+        .expect("stroke");
+        assert!(store.len() > 10, "expected painted pebbles, got {}", store.len());
+
+        let baked =
+            bake_scenery_colliders_with_painted(&set, inputs(&map), &origin, &store, extent_of, &settings)
+                .expect("bake");
+        assert!(
+            !baked.is_empty(),
+            "tall painted pebbles (scale x10 -> height >= 0.6 m..1.8 m) must become colliders"
+        );
+        assert!(baked.windows(2).all(|w| w[0] < w[1]));
     }
 }

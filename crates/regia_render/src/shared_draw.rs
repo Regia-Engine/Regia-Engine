@@ -78,7 +78,10 @@ pub struct SharedFrameInfo {
     /// The hemisphere ambient meshes take from the planet's atmosphere this frame, as
     /// radiance (`E / π`, cd/m²): `[sky, ground]` — the cosine-weighted sky table and the
     /// Lambertian ground bounce of the IBL bake (ADR-040 § 3; an airless planet has a black
-    /// sky and ground bounce only). `None` when meshes use the flat or procedural ambient.
+    /// sky and ground bounce only). Without the bake, a frame whose flat ambient is tinted
+    /// (`FrameRenderer::set_ambient_tint`) passes that ambient here in the procedural sky's
+    /// zenith and ground colors, tinted. `None` when meshes use the untinted flat or procedural
+    /// ambient.
     pub sky_ambient: Option<[[f32; 3]; 2]>,
     /// Planet-shine from the level's sky body (Jupiter-shine on Europa): `[toward the body,
     /// linear colour · lux]`, a shadowless directional fill meshes take as well. `None`
@@ -240,6 +243,12 @@ pub trait SharedPassDraw: Send + Sync {
     /// so the frame still submits once.
     fn prepare(&mut self, info: &SharedFrameInfo, upload: &mut SharedUpload<'_>);
 
+    /// Hands the frame's storage-backed far-band contact blobs ([`crate::FarOccluderBand`],
+    /// ADR-14739) to the shared draw before [`Self::prepare`], when the active device supports
+    /// the far-band storage binding. `None` when the device uses the inline uniform arrays of
+    /// [`SharedFrameInfo::mesh_occluders`]. The default ignores it.
+    fn set_mesh_occluder_far_band(&mut self, _far_band: Option<&crate::FarOccluderBand>) {}
+
     /// Draw into the pass the renderer has already begun.
     fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, kind: SharedPass);
 
@@ -292,7 +301,8 @@ pub trait SharedPassDraw: Send + Sync {
     fn set_engine_cloud_shadow(&mut self, _map: Option<(&wgpu::TextureView, [f32; 4])>) {}
 
     /// Binds the sky light meshes are lit with this frame, exactly when
-    /// [`SharedFrameInfo::sky_ambient`] is `Some` (`None` otherwise): `.0` the irradiance map
+    /// [`SharedFrameInfo::sky_ambient`] carries the atmosphere bake (`None` otherwise, including a
+    /// frame whose `sky_ambient` is the tinted flat ambient): `.0` the irradiance map
     /// (equirectangular `Rgba16Float`, irradiance / π per direction over `SKY_IBL_SCALE`),
     /// `.1` the split-sum BRDF table (`Rgba8Unorm`, u = N·V, v = perceptual roughness;
     /// R = F0 scale, G = bias). A shared draw that shades with them gets the same

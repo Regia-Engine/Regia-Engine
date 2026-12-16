@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/match_flow.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 78-81, 285-295 and 323-331: setting the playlist and taking the next row on a
-// launch). Named issues: the playlist is its own value instead of a field of the game's campaign
-// book, a row's game-specific plan (the sky) became free-form options, and looping is a setting.
-// The game's own map list and its alpha rows are not carried.
 
 //! The host's playlist: the maps and modes a session plays, one row per match.
 //!

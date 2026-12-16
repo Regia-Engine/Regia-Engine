@@ -29,10 +29,10 @@ use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
-use super::tilemap_new::{BindingOp, MAX_NEW_TILE_SIDE, edit_binding};
+use super::tilemap_new::{BindingOp, MAX_NEW_TILE_SIDE, edit_binding, relative_path};
 use super::tiles::{self, TileTextures};
 use super::tileset_edit::{ImageSlice, ImageTileset, TileOp, edit_tile, load_rgba, tileset_from_image};
-use super::{Mode2d, Mode2dError, bad, mode2d_error, param, resolve_path};
+use super::{Brush2d, Mode2d, Mode2dError, bad, mode2d_error, param, resolve_path};
 use crate::command::UndoStack;
 use crate::theme::{self, ThemeTokens, Tone};
 use crate::viewport_agent::Handler;
@@ -304,6 +304,17 @@ pub enum EditorAction {
     Preview,
     /// Bind the previewed tileset (add or replace).
     ApplyCut,
+    /// Assign a picked scene/prefab file path (converted relative to the map folder) to a tile.
+    SceneFile {
+        /// The tileset index.
+        tileset: usize,
+        /// The local tile id.
+        tile: u32,
+        /// The picked file path.
+        path: PathBuf,
+    },
+    /// Select raw GID `.0` as the active 2D tile brush (view state, off the undo stack).
+    PaintTile(u32),
 }
 
 impl EditorAction {
@@ -565,6 +576,27 @@ pub fn apply(
             state.preview = None;
             Ok(Some(done))
         }
+        EditorAction::SceneFile { tileset, tile, path } => {
+            let map_path = world
+                .get_resource::<Mode2d>()
+                .and_then(|m| m.doc.as_ref())
+                .map(|d| d.path.clone())
+                .ok_or_else(|| Mode2dError::NoMap.to_string())?;
+            let map_dir = map_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let rel = relative_path(map_dir, &path);
+            edit_tile(world, tileset, tile, &TileOp::Scene(Some(rel)), false)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        EditorAction::PaintTile(gid) => {
+            if let Some(mut mode) = world.get_resource_mut::<Mode2d>() {
+                mode.brush = Brush2d::Tile(gid);
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -616,6 +648,37 @@ fn run(ctx: &egui::Context, world: &mut World, state: &mut TilesetEditor, action
 
 // ---- Drawing --------------------------------------------------------------------------------
 
+/// Count of the open map's painted scene tiles, kept from frame to frame by `SceneCountRevision`.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct SceneTileCount {
+    revision: Option<SceneCountRevision>,
+    count: usize,
+}
+
+/// What moves when an edit can have changed the painted scene tiles: the open document, its
+/// image generation (a reload of the same path moves it) and the undo history's revision (every
+/// map edit is an undo entry, and undo and redo move it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SceneCountRevision {
+    path: PathBuf,
+    images: u64,
+    history: u64,
+}
+
+/// The count for `revision`, computing it with `compute` only when the revision moved since the
+/// last call. A stroke still being dragged is counted when it is pushed.
+fn cached_scene_count(
+    cache: &mut SceneTileCount,
+    revision: SceneCountRevision,
+    compute: impl FnOnce() -> usize,
+) -> usize {
+    if cache.revision.as_ref() != Some(&revision) {
+        cache.count = compute();
+        cache.revision = Some(revision);
+    }
+    cache.count
+}
+
 /// Draws the **Tileset editor** section of the 2D tab (collapsed by default, with the nested
 /// **Tileset from image** cutter) and applies its edits.
 pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
@@ -625,14 +688,16 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
         return;
     }
     let mut state = world.remove_resource::<TilesetEditor>().unwrap_or_default();
+    let mut scene_count = world.remove_resource::<SceneTileCount>().unwrap_or_default();
+    let mut maint_state = world
+        .remove_resource::<super::tileset_maintenance::MaintenanceState>()
+        .unwrap_or_default();
     let mut actions = Vec::new();
+    let mut maint_actions = Vec::new();
     {
         let world_ref: &World = world;
-        if let Some(tilesets) = world_ref
-            .get_resource::<Mode2d>()
-            .and_then(|m| m.doc.as_ref())
-            .map(|d| d.map.tilesets.as_slice())
-        {
+        if let Some(doc) = world_ref.get_resource::<Mode2d>().and_then(|m| m.doc.as_ref()) {
+            let tilesets = doc.map.tilesets.as_slice();
             if state.tileset >= tilesets.len() {
                 state.tileset = 0;
                 state.select(None);
@@ -643,6 +708,7 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
             {
                 state.select(None);
             }
+            let root = project_root(world_ref);
             egui::CollapsingHeader::new(tr!("ed-mode2d-tileset-editor-title", "Tileset editor"))
                 .id_salt("mode2d-tileset-editor")
                 .show(ui, |ui| {
@@ -660,13 +726,34 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                         atlas(ui, view, &state, &mut actions);
                         if let Some(tile) = state.tile {
                             ui.separator();
-                            inspector(ui, view, tile, &mut state, &mut actions);
+                            inspector(ui, view, &root, tile, &mut state, &mut actions);
                         } else {
                             ui.weak(tr!(
                                 "ed-mode2d-tileset-editor-select-hint",
                                 "Select a tile in the atlas (click, or focus it and press Enter) to edit its data."
                             ));
                         }
+                        egui::CollapsingHeader::new(tr!(
+                            "ed-mode2d-tileset-editor-scene-tiles",
+                            "Scene / prefab tiles"
+                        ))
+                        .id_salt("mode2d-tileset-scene-tiles")
+                        .show(ui, |ui| {
+                            let painted_scene_count = cached_scene_count(
+                                &mut scene_count,
+                                SceneCountRevision {
+                                    path: doc.path.clone(),
+                                    images: world_ref
+                                        .get_resource::<Mode2d>()
+                                        .map_or(0, |mode| mode.image_generation),
+                                    history: world_ref
+                                        .get_resource::<UndoStack>()
+                                        .map_or(0, UndoStack::revision),
+                                },
+                                || doc.map.scene_tiles().len(),
+                            );
+                            scene_tiles_section(ui, set, state.tileset, painted_scene_count, &mut actions);
+                        });
                     } else {
                         ui.weak(tr!(
                             "ed-mode2d-tileset-editor-no-tilesets",
@@ -676,9 +763,18 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                     egui::CollapsingHeader::new(tr!("ed-mode2d-tileset-editor-from-image", "Tileset from image"))
                         .id_salt("mode2d-tileset-from-image")
                         .show(ui, |ui| {
-                            let root = project_root(world_ref);
                             cutter(ui, &root, tilesets, &mut state, &tokens, &mut actions);
                         });
+                    let maint_sets: Vec<(String, u32, u32, u32)> = tilesets
+                        .iter()
+                        .map(|s| (s.name.clone(), s.tile_count, s.tile_width, s.tile_height))
+                        .collect();
+                    super::tileset_maintenance::draw_section(
+                        ui,
+                        &maint_sets,
+                        &mut maint_state,
+                        &mut maint_actions,
+                    );
                     if let Some(error) = &state.error {
                         ui.colored_label(
                             theme::tone(ui.ctx(), Tone::Error, ui.visuals().error_fg_color),
@@ -691,6 +787,9 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
         }
     }
     run(ui.ctx(), world, &mut state, actions);
+    super::tileset_maintenance::apply_actions(ui.ctx(), world, &mut maint_state, maint_actions);
+    world.insert_resource(maint_state);
+    world.insert_resource(scene_count);
     world.insert_resource(state);
 }
 
@@ -797,8 +896,16 @@ fn atlas_cell(
     let id = ui.id().with(("tileset-atlas-cell", state.tileset, local));
     let response = ui.interact(rect, id, egui::Sense::click());
     let selected = state.tile == Some(local);
-    let has_data = set.tile(local).is_some();
-    let name = if has_data {
+    let tile_data = set.tile(local);
+    let has_data = tile_data.is_some();
+    let scene_path = tile_data.and_then(|d| d.scene.as_deref());
+    let name = if scene_path.is_some() {
+        tr!(
+            "ed-mode2d-tileset-editor-cell-scene",
+            "Atlas tile { $local } (scene)",
+            local = local
+        )
+    } else if has_data {
         tr!(
             "ed-mode2d-tileset-editor-cell-data",
             "Atlas tile { $local } (has data)",
@@ -851,6 +958,20 @@ fn atlas_cell(
             tokens.accents.active,
         );
     }
+    if scene_path.is_some() {
+        let r = ATLAS_CELL * 0.14;
+        let c = rect.right_bottom() + egui::vec2(-r - 2.0, -r - 2.0);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x, c.y - r),
+                egui::pos2(c.x + r, c.y),
+                egui::pos2(c.x, c.y + r),
+                egui::pos2(c.x - r, c.y),
+            ],
+            tokens.accents.unsaved,
+            egui::Stroke::NONE,
+        ));
+    }
     if selected {
         painter.rect_stroke(
             rect,
@@ -900,13 +1021,24 @@ fn atlas_cell(
     if response.clicked() {
         actions.push(EditorAction::Select(local));
     }
-    response.on_hover_text(tr!(
-        "ed-mode2d-tileset-editor-cell-hover",
-        "{ $name } tile { $local }, gid { $gid }",
-        name = set.name,
-        local = local,
-        gid = set.first_gid.saturating_add(local)
-    ));
+    if let Some(scene) = scene_path {
+        response.on_hover_text(tr!(
+            "ed-mode2d-tileset-editor-cell-hover-scene",
+            "{ $name } tile { $local }, gid { $gid } — scene { $scene }",
+            name = set.name,
+            local = local,
+            gid = set.first_gid.saturating_add(local),
+            scene = scene
+        ));
+    } else {
+        response.on_hover_text(tr!(
+            "ed-mode2d-tileset-editor-cell-hover",
+            "{ $name } tile { $local }, gid { $gid }",
+            name = set.name,
+            local = local,
+            gid = set.first_gid.saturating_add(local)
+        ));
+    }
 }
 
 /// A labelled number field; returns its response.
@@ -926,6 +1058,10 @@ fn number<N: egui::emath::Numeric>(
 /// moves to another tile).
 fn class_field_id(tileset: usize, tile: u32) -> egui::Id {
     egui::Id::new(("mode2d-tileset-class", tileset, tile))
+}
+
+fn scene_field_id(tileset: usize, tile: u32) -> egui::Id {
+    egui::Id::new(("mode2d-tileset-scene", tileset, tile))
 }
 
 /// A one-line text field that keeps its own buffer while focused and commits when focus leaves
@@ -968,6 +1104,7 @@ fn committed_text(
 fn inspector(
     ui: &mut egui::Ui,
     view: View<'_>,
+    root: &Path,
     tile: u32,
     state: &mut TilesetEditor,
     actions: &mut Vec<EditorAction>,
@@ -1026,6 +1163,43 @@ fn inspector(
             }
         }
     });
+    ui.horizontal(|ui| {
+        let label = ui.label(tr!("ed-mode2d-tileset-editor-scene", "Scene / prefab"));
+        let current_scene = def.scene.as_deref().unwrap_or("");
+        if let Some(next_scene) =
+            committed_text(ui, scene_field_id(tileset, tile), current_scene, label.id, 160.0)
+        {
+            let value = (!next_scene.trim().is_empty()).then_some(next_scene);
+            actions.push(edit(TileOp::Scene(value), false));
+        }
+        if ui
+            .small_button(tr!("ed-mode2d-tileset-editor-scene-browse", "Browse…"))
+            .on_hover_text(tr!(
+                "ed-mode2d-tileset-editor-scene-browse-hint",
+                "Pick a prefab or scene file placed at each painted cell"
+            ))
+            .clicked()
+            && let Some(path) = crate::file_dialog::FileDialog::new()
+                .set_title(tr!(
+                    "ed-mode2d-tileset-editor-scene-browse-title",
+                    "Scene or prefab tile"
+                ))
+                .add_filter("Prefab / Scene", &["ron"])
+                .set_directory(root)
+                .pick_file()
+        {
+            actions.push(EditorAction::SceneFile { tileset, tile, path });
+        }
+        if ui
+            .add_enabled(
+                def.scene.is_some(),
+                egui::Button::new(tr!("ed-mode2d-tileset-editor-scene-clear", "Clear")).small(),
+            )
+            .clicked()
+        {
+            actions.push(edit(TileOp::Scene(None), false));
+        }
+    });
     egui::CollapsingHeader::new(tr!("ed-mode2d-tileset-editor-shapes", "Shapes"))
         .id_salt("mode2d-tileset-shapes")
         .default_open(true)
@@ -1039,6 +1213,91 @@ fn inspector(
     egui::CollapsingHeader::new(tr!("ed-mode2d-tileset-editor-alternatives", "Alternatives"))
         .id_salt("mode2d-tileset-alternatives")
         .show(ui, |ui| alternatives(ui, tileset, tile, &def, actions));
+}
+
+/// Lists every tile of `set` that assigns a prefab/scene (`TileDef::scene`), with Select, Paint
+/// and Clear controls and the count of painted scene tiles in the map.
+fn scene_tiles_section(
+    ui: &mut egui::Ui,
+    set: &TilesetDef,
+    tileset: usize,
+    painted_count: usize,
+    actions: &mut Vec<EditorAction>,
+) {
+    let entries: Vec<(u32, &str)> = set
+        .tiles
+        .iter()
+        .filter_map(|def| def.scene.as_deref().map(|scene| (def.id, scene)))
+        .collect();
+    ui.weak(tr!(
+        "ed-mode2d-tileset-editor-scene-tiles-summary",
+        "{ $defined } scene tiles in tileset, { $painted } painted in map",
+        defined = entries.len(),
+        painted = painted_count
+    ));
+    if entries.is_empty() {
+        ui.weak(tr!(
+            "ed-mode2d-tileset-editor-scene-tiles-empty",
+            "Select a tile above and assign a Scene / prefab path to create a scene tile."
+        ));
+        return;
+    }
+    let row_height = ui.spacing().interact_size.y + 4.0;
+    egui::ScrollArea::vertical()
+        .id_salt(("mode2d-tileset-scene-tiles-list", tileset))
+        .max_height(160.0)
+        .show_rows(ui, row_height, entries.len(), |ui, range| {
+            for &(local, scene) in &entries[range] {
+                let gid = set.first_gid.saturating_add(local);
+                ui.horizontal(|ui| {
+                    ui.label(tr!(
+                        "ed-mode2d-tileset-editor-scene-tile-row",
+                        "Tile { $local }: { $scene }",
+                        local = local,
+                        scene = scene
+                    ));
+                    if ui
+                        .small_button(tr!("ed-mode2d-tileset-editor-scene-select", "Select"))
+                        .on_hover_text(tr!(
+                            "ed-mode2d-tileset-editor-scene-select-hint",
+                            "Inspect tile { $local } in the tileset editor",
+                            local = local
+                        ))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Select(local));
+                    }
+                    if ui
+                        .small_button(tr!("ed-mode2d-tileset-editor-scene-paint", "Paint"))
+                        .on_hover_text(tr!(
+                            "ed-mode2d-tileset-editor-scene-paint-hint",
+                            "Pick tile { $local } (gid { $gid }) as the active brush",
+                            local = local,
+                            gid = gid
+                        ))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::PaintTile(gid));
+                    }
+                    if ui
+                        .small_button(tr!("ed-mode2d-tileset-editor-scene-remove", "Remove"))
+                        .on_hover_text(tr!(
+                            "ed-mode2d-tileset-editor-scene-remove-hint",
+                            "Clear the scene path from tile { $local } (one undo step)",
+                            local = local
+                        ))
+                        .clicked()
+                    {
+                        actions.push(EditorAction::Edit {
+                            tileset,
+                            tile: local,
+                            op: TileOp::Scene(None),
+                            coalesce: false,
+                        });
+                    }
+                });
+            }
+        });
 }
 
 /// The shape kind picker, the polygon list, the canvas and the point rows.

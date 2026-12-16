@@ -552,7 +552,7 @@ fn w12_possessed_capture_obeys_paths_and_colliders_without_goldens() {
     let mut control = make();
     paint_capture_overlays_for(&mut control, app.world(), ViewKind::Perspective, &layout, false);
     let mut on = make();
-    layout.show.paths = true;
+    layout.active_display_mut().show.paths = true;
     paint_capture_overlays_for(&mut on, app.world(), ViewKind::Perspective, &layout, false);
     assert!(
         on.image
@@ -562,8 +562,8 @@ fn w12_possessed_capture_obeys_paths_and_colliders_without_goldens() {
             .any(|(a, b)| a != b),
         "paths draw while possessed"
     );
-    layout.show.paths = false;
-    layout.show.colliders = true;
+    layout.active_display_mut().show.paths = false;
+    layout.active_display_mut().show.colliders = true;
     let mut collider = make();
     paint_capture_overlays_for(&mut collider, app.world(), ViewKind::Perspective, &layout, false);
     assert!(

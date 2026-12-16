@@ -3,7 +3,7 @@
 //! `book/agents/baked-gi-export.md`).
 //!
 //! The level is spawned headless through `regia_scene` (no renderer, no window) and exported by
-//! `regia_agent::bake_export`, the same code the agent's `level.export_bake` runs. A DO27 bake
+//! `regia_agent::bake_export`, the same code the agent's `level.export_bake` runs. A partner bake
 //! bundle (`--from-static-meshes`) is checked here with the bake's own readers
 //! (`regia_pt::bake_meshes`) and named in the description; the bake reads it.
 //!
@@ -15,8 +15,10 @@
 //! - `--write-level`: name the volume in the level's `look.baked_gi.volume` (scene writer,
 //!   atomic rewrite).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
@@ -44,7 +46,7 @@ pub struct FromSceneArgs {
     /// sky and sky bodies, and a probe layout.
     #[arg(long, value_name = "LEVEL")]
     pub from_scene: Option<PathBuf>,
-    /// Also (or only) bake a DO27 bundle's `static_meshes.json` (v1). Its directory is the
+    /// Also (or only) bake a partner game bundle's `static_meshes.json` (v1). Its directory is the
     /// bundle root; `interiors.json` and `MANIFEST.sha256` there are used when present.
     #[arg(long, value_name = "FILE")]
     pub from_static_meshes: Option<PathBuf>,
@@ -58,14 +60,14 @@ pub struct FromSceneArgs {
     /// Where to write the description (default `<project>/bake/<volume stem>.bake.ron`).
     #[arg(long, value_name = "FILE")]
     pub desc: Option<PathBuf>,
-    /// Terrain mesh rasterization spacing, metres (DO27's terrain grid is 1.25).
+    /// Terrain mesh rasterization spacing, metres (a partner game's terrain grid is 1.25).
     #[arg(long, default_value_t = 1.0)]
     pub terrain_spacing: f32,
     /// Volume bounds `minx,miny,minz,maxx,maxy,maxz` instead of the statics' bounds + 4 m.
     #[arg(long, value_parser = parse_bounds, allow_hyphen_values = true)]
     pub bounds: Option<Bounds>,
     /// A sun `elevation_deg,azimuth_deg,lux` replacing the level's clock and directional light
-    /// (azimuth clockwise from north = +Z, +X east; for a DO27 `map_look.json` sun, which is in
+    /// (azimuth clockwise from north = +Z, +X east; for a partner `map_look.json` sun, which is in
     /// the sim frame, use 360 − azimuth).
     #[arg(long, value_parser = parse_sun, allow_hyphen_values = true)]
     pub sun: Option<SunOverride>,
@@ -293,8 +295,9 @@ pub fn find_project(start: &Path) -> PathBuf {
 /// `<map>.meshlayers` of the terrain the level names (else of the level itself), its chunks read
 /// from this platform's cooked cache, as the level loader reads them. A level outside the
 /// project's `assets/` adds no layers; an invalid terrain block or an authored/cooked layers
-/// file that needs a recook is an error. A level with neither file adds nothing. Mouths are
-/// host-built (the loader builds none), so the headless export carries the chunks only.
+/// file that needs a recook is an error. A level with neither file adds nothing. The headless
+/// export carries the chunks only: the loaded mouths have no band, collar, throat or body
+/// geometry of their own (the cooked sections hold it).
 fn spawn_level_mesh_layers(
     world: &mut regia_app::prelude::World,
     project: &Path,
@@ -322,6 +325,65 @@ fn spawn_level_mesh_layers(
         ));
     }
     Ok(())
+}
+
+/// Loads the cooked ground heightfield of a `LevelTerrain` level (ADR-13708) from this
+/// platform's cooked cache, using the same `LevelGround` loader the runtime and mesh-layer cook
+/// use so the baked ground matches the drawn terrain.
+fn load_level_terrain_heightfield(
+    project: &Path,
+    level: &Path,
+    settings: &LevelSettings,
+    warnings: &mut Vec<String>,
+) -> Option<bake_export::TerrainHeightfield> {
+    let block = settings.terrain.as_ref()?;
+    let assets = project.join("assets");
+    let Ok(rel) = absolute(level).strip_prefix(&assets).map(slash) else {
+        return None;
+    };
+    let cooked = regia_asset::cooked_cache_dir(project, &regia_asset::current_platform());
+    let ground = match regia_terrain::load_level_ground(&assets, &cooked, &rel, Some(block)) {
+        Ok(Some(ground)) => ground,
+        Ok(None) => return None,
+        Err(e) => {
+            warnings.push(format!("terrain heightfield not exported: {e}"));
+            return None;
+        }
+    };
+    let label = if block.layers.trim().is_empty() {
+        slash(&ground.cooked_heightfield)
+    } else {
+        block.layers.clone()
+    };
+    if ground.source_mapping.is_some() {
+        match ground.mapped_map(block) {
+            Ok(Some(map)) => {
+                if map.grid_origin() != [0.0, 0.0]
+                    || map.world_depth().to_bits() != map.world_width().to_bits()
+                {
+                    warnings.push(format!(
+                        "terrain heightfield `{label}` uses an off-origin or non-square mapping; \
+                         .bake.ron v1 centers the heightfield at the origin with square extent"
+                    ));
+                }
+                return Some(bake_export::TerrainHeightfield::from_terrain_map(label, &map));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warnings.push(format!("terrain heightfield not exported: {e}"));
+                return None;
+            }
+        }
+    }
+    Some(bake_export::TerrainHeightfield {
+        label,
+        width: ground.heightfield.width,
+        depth: ground.heightfield.height,
+        world_width: ground.sample_span_m(),
+        height_scale: ground.height_scale_m,
+        height_offset: ground.height_offset_m,
+        samples: ground.heightfield.samples,
+    })
 }
 
 /// Reads and parses the level at `path`, a `.level.ron` or a `.level.d` directory.
@@ -352,7 +414,7 @@ pub fn read_level(path: &Path) -> Result<LevelFile, FromSceneError> {
     })
 }
 
-/// Checks a DO27 bundle with the bake's readers (header, required fields, the manifest hash of
+/// Checks a partner game bundle with the bake's readers (header, required fields, the manifest hash of
 /// the files read here) and returns what the description names. The terrain is the `terrain`
 /// layer entry whose source file is `terrain.*` (else the first `terrain` entry).
 fn read_bundle(
@@ -444,7 +506,11 @@ pub fn prepare(args: &BakeGiArgs, mesh_info: &mut dyn MeshInfoSource) -> Result<
             .map_err(|e| FromSceneError::new("export_level_parse", Some(slash(&l.path)), e.to_string()))?;
             warnings.append(&mut headless.warnings);
             spawn_level_mesh_layers(&mut headless.world, &project, &l.path, &l.level.settings)?;
-            let statics = bake_export::collect_statics(&mut headless.world)?;
+            let mut statics = bake_export::collect_statics(&mut headless.world)?;
+            if statics.terrain.is_none() && statics.terrain_heightfield.is_none() {
+                statics.terrain_heightfield =
+                    load_level_terrain_heightfield(&project, &l.path, &l.level.settings, &mut warnings);
+            }
             (statics, l.level.settings.clone())
         }
         None => {
@@ -460,7 +526,21 @@ pub fn prepare(args: &BakeGiArgs, mesh_info: &mut dyn MeshInfoSource) -> Result<
         None => None,
     };
     let terrain_holes = level.as_ref().and_then(|l| {
-        let holes = regia_terrain::holes_ron_path(&absolute(&l.path));
+        let assets = project.join("assets");
+        let resolved = absolute(&l.path)
+            .strip_prefix(&assets)
+            .ok()
+            .and_then(|rel| {
+                regia_terrain::LevelTerrainFiles::resolve(
+                    &assets,
+                    &slash(rel),
+                    l.level.settings.terrain.as_ref(),
+                )
+                .ok()
+            })
+            .map(|f| f.holes)
+            .filter(|p| p.is_file());
+        let holes = resolved.unwrap_or_else(|| regia_terrain::holes_ron_path(&absolute(&l.path)));
         holes
             .is_file()
             .then(|| holes.strip_prefix(&project).map_or_else(|_| slash(&holes), slash))
@@ -794,9 +874,11 @@ fn build_job(
     args: &BakeGiArgs,
     prepared: &Prepared,
 ) -> Result<regia_pt::bake_desc::GiBakeJob, FromSceneError> {
-    let (desc, _) = GiBakeDescription::parse_versioned(&prepared.export.text)?;
+    let (mut desc, _) = GiBakeDescription::parse_versioned(&prepared.export.text)?;
     let base = prepared.desc.parent().unwrap_or(Path::new("."));
-    let mut job = if base.exists() {
+    let mut job = if args.dry_run && !prepared.export.files.is_empty() {
+        build_dry_run_job(&mut desc, base, &prepared.export.files)?
+    } else if base.exists() {
         desc.build_with(base, &mut GltfBakeLoader)?
     } else {
         // `--dry-run` writes nothing, so the description's directory may not exist yet, and the
@@ -805,6 +887,65 @@ fn build_job(
     };
     apply_overrides(&mut job, args);
     Ok(job)
+}
+
+/// Removes a temporary directory when dropped.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds a `--dry-run` job whose sidecar export files (`<stem>.bake.terrain.r16`, mesh-layer
+/// pieces) have not been written to the project yet: materializes them into a scratch directory,
+/// resolves project-relative `root` and `terrain.holes` against the real description directory,
+/// and deletes the scratch directory on return.
+fn build_dry_run_job(
+    desc: &mut GiBakeDescription,
+    base: &Path,
+    files: &[bake_export::ExportFile],
+) -> Result<regia_pt::bake_desc::GiBakeJob, FromSceneError> {
+    static NEXT_DRY_RUN: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_DRY_RUN.fetch_add(1, Ordering::Relaxed);
+    let tmp =
+        TempDirGuard(std::env::temp_dir().join(format!("regia-bake-dryrun-{}-{seq}", std::process::id())));
+    std::fs::create_dir_all(&tmp.0)
+        .map_err(|e| FromSceneError::new("export_write_failed", Some(slash(&tmp.0)), e.to_string()))?;
+    let mut materialized: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (idx, file) in files.iter().enumerate() {
+        let dst = match file.path.strip_prefix(base) {
+            Ok(rel) => tmp.0.join(rel),
+            Err(_) => tmp.0.join(format!("sidecar_{idx}")),
+        };
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                FromSceneError::new("export_write_failed", Some(slash(parent)), e.to_string())
+            })?;
+        }
+        std::fs::write(&dst, &file.bytes)
+            .map_err(|e| FromSceneError::new("export_write_failed", Some(slash(&dst)), e.to_string()))?;
+        materialized.insert(lexical(&file.path), dst);
+    }
+    let root_abs = lexical(&base.join(desc.root.as_deref().unwrap_or(Path::new(""))));
+    desc.root = Some(root_abs.clone());
+    if let Some(terrain) = desc.terrain.as_mut() {
+        let heights_abs = lexical(&base.join(&terrain.heights));
+        if let Some(mat) = materialized.get(&heights_abs) {
+            terrain.heights = mat.clone();
+        }
+        if let Some(holes) = &terrain.holes {
+            terrain.holes = Some(lexical(&base.join(holes)));
+        }
+    }
+    for mesh in &mut desc.meshes {
+        let mesh_abs = lexical(&root_abs.join(&mesh.source));
+        if let Some(mat) = materialized.get(&mesh_abs) {
+            mesh.source = mat.clone();
+        }
+    }
+    Ok(desc.build_with(&tmp.0, &mut Lexical(GltfBakeLoader))?)
 }
 
 /// A mesh loader that removes `.` and `..` from a path lexically before loading.
@@ -1204,7 +1345,7 @@ mod tests {
         write(&root.join("static_meshes.json"), json.as_bytes());
         write(
             &root.join("interiors.json"),
-            br#"{ "format": "do27-bake-interiors/1", "interiors": [
+            br#"{ "format": "\u0064o27-bake-interiors/1", "interiors": [
                 { "id": "hab", "aabb_min": [-13.6, 2.7, 142.0], "aabb_max": [14.0, 16.8, 157.5] } ] }"#,
         );
         write(&root.join("terrain/terrain.gltf"), b"terrain");
@@ -1213,11 +1354,11 @@ mod tests {
         root.join("static_meshes.json")
     }
 
-    /// A DO27 bundle alone: the description names its files (root = the bundle), the terrain
+    /// A partner game bundle alone: the description names its files (root = the bundle), the terrain
     /// entry becomes `terrain_mesh`, the counts come from the bake's own reader, and the export
     /// is current until a bundle file changes.
     #[test]
-    fn a_do27_static_meshes_file_is_named_and_hashed() {
+    fn a_partner_static_meshes_file_is_named_and_hashed() {
         let dir = regia_test_utils::unique_temp_dir("bake_export_bundle");
         write(&dir.join("Regia.toml"), b"");
         let file = bundle(&dir, 1);

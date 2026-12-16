@@ -1,0 +1,11 @@
+(
+    format: "render-queue",
+    entries: [
+        (
+            version: 1,
+            file: "v1.render_queue.ron",
+            origin: "handwritten for ADR-14896 (format batch 4)",
+            exercises: "v1 baseline: ordered render queue with Sequence and JobFile entries, per-entry overrides, optional level, and binding override",
+        ),
+    ],
+)

@@ -139,6 +139,15 @@ AV1, Opus and Vorbis decoders), `codec_features`, `default` (always `"off"`) and
 `"media-codecs"`). Read `report.codecs.media_codecs` from `agent.job_status` to confirm a package
 carries no codec it did not opt into. See [Video codecs](video-codecs.md#off-by-default-in-packages).
 
+Before cooking, the command runs a small C++ cook canary (mesh simplification and ASTC
+compression on fixed input) and compares its hash with the engine's pinned value. A mismatch
+means the binary was built without the engine's `CXXFLAGS_<target>` settings, so its cooked
+output can differ from the engine's builds. `regia cook --ship` and `regia package` stop with
+`report.error.code` `cxx_codegen_differs`; the message carries the `[env]` lines to add. A plain
+`regia cook` prints the same text as a `warning:` line and goes on. The canary is best effort;
+the primary check is `regia doctor`'s `cxxflags_env` row (see
+[`regia doctor`](doctor.md#the-project-section)).
+
 ## Reasons
 
 | Reason | Code | When |

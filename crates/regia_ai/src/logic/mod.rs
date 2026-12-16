@@ -32,10 +32,10 @@ mod trace_tests;
 mod v2_tests;
 
 pub use def::{
-    ActionDef, Binding, EntityVarDef, LOGIC_FORMAT_VERSION, LocalDef, LogicEvent, LogicGraphDef,
-    LogicGraphError, MAX_ACTIONS_PER_RULE, MAX_LOCALS, MAX_RULES, MAX_SET_ENTRIES, MAX_WORLD_BOARDS, RuleDef,
-    WorldVarDef, input_action_event, logic_migration_sources, logic_schema_fingerprint, net_message_event,
-    sequence_marker_event,
+    ActionDef, Binding, EntityVarDef, LOGIC_FORMAT_VERSION, LocalDef, LogicCommentFrame, LogicEvent,
+    LogicGraphDef, LogicGraphError, LogicReroute, MAX_ACTIONS_PER_RULE, MAX_LOCALS, MAX_RULES,
+    MAX_SET_ENTRIES, MAX_WORLD_BOARDS, RuleDef, WorldVarDef, input_action_event, logic_migration_sources,
+    logic_schema_fingerprint, net_message_event, sequence_marker_event,
 };
 pub use reload::{LogicReloadRecord, LogicReloads, MAX_LOGIC_RELOAD_LOG};
 pub use runtime::{
@@ -55,6 +55,12 @@ mod integrations;
 pub(crate) use graph_ref::{attach_logic_graph_refs, reload_changed_logic_files};
 pub use integrations::{ENGINE_TASKS, INTEGRATION_ACTIONS, LogicActionTemplate, integration_action};
 pub(crate) use integrations::{integration_stub_registry, known_task_registry};
+// The scene entity reference action (ADR-14363).
+mod resolve_entity;
+pub use resolve_entity::{
+    MAX_RESOLVE_WARNINGS, RESOLVE_ENTITY_TASK, ResolveEntity, ResolveEntityWarnings, entity_by_guid,
+    register_resolve_entity,
+};
 
 use regia_app::prelude::*;
 use regia_scene::layers::LayerParked;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Memory budgets on DO27's content (`mem_report`): level load time (cold and warm cache),
+//! Memory budgets on a partner game's content (`mem_report`): level load time (cold and warm cache),
 //! bytes read, process RSS and the renderer's GPU memory by category
 //! ([`regia_render::memory_report`]) for one map at the tier `LOOK_R2_TIER` selects, then a
 //! streaming soak (the chase from a cold start) that counts frames over 2× p50.
@@ -376,7 +376,7 @@ pub fn measure(
     planet: Planet,
     options: &ChaseOptions,
 ) -> Result<MemoryRun, LookdevError> {
-    let map = crate::do27::map_name(planet);
+    let map = crate::partner::map_name(planet);
     let map_dir = content.join("maps").join(map);
     let io_start = IoCounters::now();
     let started = Instant::now();
@@ -432,7 +432,7 @@ pub fn measure(
     let (host_texture_bytes, host_uncompressed) = planets
         .get(planet, 1025)
         .ok()
-        .and_then(|t| t.do27.as_ref())
+        .and_then(|t| t.partner.as_ref())
         .map_or((0, 0), |c| {
             let images = c.map.prop_materials.iter().flat_map(|m| {
                 [&m.albedo, &m.normal_map, &m.occlusion_map, &m.emissive_map]
@@ -464,8 +464,8 @@ pub fn measure(
     })
 }
 
-/// The runtime's headless device plus block compression (DO27's cooked terrain is
-/// BC7/BC5/BC4), as `do27_chase` requests it.
+/// The runtime's headless device plus block compression (a partner game's cooked terrain is
+/// BC7/BC5/BC4), as `partner_chase` requests it.
 ///
 /// # Errors
 ///

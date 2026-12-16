@@ -10,8 +10,8 @@
 //!
 //! [`RowFilter`] is what the reflection drawer asks per row ([`RowFilter::row_visible`]): a row is
 //! shown when it is a hit, an ancestor of a hit (so a struct holding a matching field stays) or a
-//! descendant of a hit (a matching struct shows all its fields). The search and the
-//! modified-only sets are combined: a row has to pass both.
+//! descendant of a hit (a matching struct shows all its fields). The search, the modified-only and
+//! the differs-only sets are combined: a row has to pass every active one.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -32,6 +32,9 @@ pub struct InspectorSearch {
     pub modified_only: bool,
     /// The component filter's text (over the component list, entities with many components).
     pub component_filter: String,
+    /// With several entities selected, hide fields whose value is the same on every selected
+    /// holder of the component (combines with [`Self::modified_only`] and the search).
+    pub differs_only: bool,
 }
 
 impl InspectorSearch {
@@ -44,7 +47,32 @@ impl InspectorSearch {
     /// Whether any field filter is on.
     #[must_use]
     pub fn filtering(&self) -> bool {
-        self.searching() || self.modified_only
+        self.searching() || self.modified_only || self.differs_only
+    }
+}
+
+/// The Inspector's line when the filters leave no field: `several` is a multi-selection.
+#[must_use]
+pub fn empty_message(search: &InspectorSearch, several: bool) -> String {
+    if search.differs_only && !several {
+        tr!(
+            "ed-inspector-select-several-entities-to-compare",
+            "Select several entities to compare their fields"
+        )
+    } else if search.searching() {
+        tr!("ed-inspector-no-field-matches", "No field matches")
+    } else if search.differs_only {
+        tr!(
+            "ed-inspector-no-field-differs-across-the-selection",
+            "No field differs across the selection"
+        )
+    } else if search.modified_only {
+        tr!(
+            "ed-inspector-no-field-differs-from-its-default",
+            "No field differs from its default"
+        )
+    } else {
+        tr!("ed-inspector-no-field-matches", "No field matches")
     }
 }
 
@@ -120,6 +148,9 @@ pub struct RowFilter {
     pub search: Option<PathSet>,
     /// Rows differing from the baseline, when **Modified only** is on.
     pub modified: Option<PathSet>,
+    /// Rows whose value differs across the selected holders, when the differs-only filter is on
+    /// (empty for a single entity: nothing differs).
+    pub differs: Option<PathSet>,
     /// Highlight positions of a matching row's label, by reflect path.
     pub highlights: HashMap<String, Vec<usize>>,
 }
@@ -128,8 +159,28 @@ impl RowFilter {
     /// Whether the row at reflect `path` is drawn.
     #[must_use]
     pub fn row_visible(&self, path: &str) -> bool {
-        self.search.as_ref().is_none_or(|set| set.allows(path))
-            && self.modified.as_ref().is_none_or(|set| set.allows(path))
+        self.sets().all(|set| set.allows(path))
+    }
+
+    /// The active path sets.
+    fn sets(&self) -> impl Iterator<Item = &PathSet> {
+        [&self.search, &self.modified, &self.differs]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The filter narrowed to the rows at `paths` (the fields an extension's inspector registered,
+    /// [`crate::extension::panel::inspector_fields`]): each active set keeps the paths of `paths`
+    /// it allows, so [`Self::has_rows`] is false when none of them passes.
+    #[must_use]
+    pub fn restricted_to(mut self, paths: &[String]) -> Self {
+        for set in [&mut self.search, &mut self.modified, &mut self.differs]
+            .into_iter()
+            .flatten()
+        {
+            *set = PathSet::new(paths.iter().filter(|path| set.allows(path)).cloned().collect());
+        }
+        self
     }
 
     /// The label characters to highlight on the row at `path`.
@@ -138,18 +189,22 @@ impl RowFilter {
         self.highlights.get(path).map(Vec::as_slice)
     }
 
-    /// Whether the component has any row to show: both active sets are non-empty and some hit of
-    /// one is allowed by the other.
+    /// Whether the component has any row to show: every active set is non-empty and some hit of
+    /// one active set is allowed by all the others.
     #[must_use]
     pub fn has_rows(&self) -> bool {
-        match (&self.search, &self.modified) {
-            (None, None) => true,
-            (Some(set), None) | (None, Some(set)) => !set.is_empty(),
-            (Some(search), Some(modified)) => {
-                search.hits.iter().any(|hit| modified.allows(hit))
-                    || modified.hits.iter().any(|hit| search.allows(hit))
-            }
+        let sets: Vec<&PathSet> = self.sets().collect();
+        if sets.iter().any(|set| set.is_empty()) {
+            return false;
         }
+        sets.len() < 2
+            || sets.iter().enumerate().any(|(index, set)| {
+                set.hits.iter().any(|hit| {
+                    sets.iter()
+                        .enumerate()
+                        .all(|(other, others)| other == index || others.allows(hit))
+                })
+            })
     }
 }
 
@@ -226,6 +281,12 @@ pub fn row_filter(
     if !search.filtering() {
         return None;
     }
+    // A script component's rows are its declared properties, compared with the declaration.
+    if component == crate::lua_inspector::TYPE_PATH
+        && let Some(filter) = crate::lua_inspector::row_filter(world, entity, value, search)
+    {
+        return Some(filter);
+    }
     let short = component.rsplit("::").next().unwrap_or(component);
     let mut filter = RowFilter::default();
     if search.searching() {
@@ -241,7 +302,21 @@ pub fn row_filter(
         );
         filter.modified = Some(PathSet::new(modified));
     }
-    Some(filter)
+    if search.differs_only {
+        // One holder: no field differs across the selection.
+        filter.differs = Some(PathSet::default());
+    }
+    Some(restrict_to_extension_fields(world, component, filter))
+}
+
+/// `filter` narrowed to the fields the active extension inspector of `component` registered, when
+/// it registered any (see [`RowFilter::restricted_to`]); unchanged otherwise.
+#[must_use]
+pub fn restrict_to_extension_fields(world: &World, component: &str, filter: RowFilter) -> RowFilter {
+    match crate::extension::panel::inspector_fields(world, component) {
+        Some(paths) => filter.restricted_to(&paths),
+        None => filter,
+    }
 }
 
 /// `text` with the characters at `positions` drawn in the theme's selection accent and strong
@@ -276,15 +351,17 @@ pub fn highlighted(ui: &egui::Ui, text: &str, positions: &[usize]) -> egui::Widg
     job.into()
 }
 
-/// Filters one `editor.inspect_selection` component's `fields` (each `{ path, ... }`) by the
-/// search `query` and the modified-only set, in place. Returns whether any field is left.
+/// Filters one `editor.inspect_selection` component's `fields` (each `{ path, mixed, ... }`) by
+/// the search `query`, the modified-only set and, with `differs_only`, the field's `mixed` flag
+/// (its value differs across the selected holders), in place. Returns whether any field is left.
 pub fn filter_inspected_fields(
     component: &str,
     fields: &mut Vec<serde_json::Value>,
     query: Option<&str>,
     modified: Option<&BTreeSet<String>>,
+    differs_only: bool,
 ) -> bool {
-    filter_inspected_fields_with_labels(component, fields, query, modified, None)
+    filter_inspected_fields_with_labels(component, fields, query, modified, differs_only, None)
 }
 
 fn filter_inspected_fields_with_labels(
@@ -292,6 +369,7 @@ fn filter_inspected_fields_with_labels(
     fields: &mut Vec<serde_json::Value>,
     query: Option<&str>,
     modified: Option<&BTreeSet<String>>,
+    differs_only: bool,
     reflected: Option<&PathSet>,
 ) -> bool {
     let query = query.map(str::trim).filter(|q| !q.is_empty());
@@ -317,16 +395,19 @@ fn filter_inspected_fields_with_labels(
             }
             false
         });
-        searched && modified.as_ref().is_none_or(|set| set.allows(path))
+        let differs = !differs_only || field.get("mixed").and_then(serde_json::Value::as_bool) == Some(true);
+        searched && differs && modified.as_ref().is_none_or(|set| set.allows(path))
     });
     !fields.is_empty()
 }
 
-/// `editor.inspect_selection`'s `search` and `modified_only` parameters applied to its answer:
-/// each component keeps the fields matching `search` (as the Inspector's search box) and, with
-/// `modified_only`, differing from the baseline on at least one holder; a component left with no
-/// field is dropped. For an unfiltered inspection, `show_advanced` defaults to the preference
-/// and controls whether advanced rows are included. A raw inspection includes advanced rows.
+/// `editor.inspect_selection`'s `search`, `modified_only` and `differs_only` parameters applied to
+/// its answer: each component keeps the fields matching `search` (as the Inspector's search box),
+/// with `modified_only` differing from the baseline on at least one holder, and with
+/// `differs_only` whose value differs across the selected holders (`mixed`); a component left with
+/// no field is dropped. Without any of them the answer is unchanged. For an unfiltered inspection,
+/// `show_advanced` defaults to the preference and controls whether advanced rows are included. A
+/// raw inspection includes advanced rows.
 ///
 /// # Errors
 /// `invalid_params` for a malformed filter parameter.
@@ -342,9 +423,10 @@ pub fn filter_inspection(
         Some(_) => return Err(RpcError::invalid_params("`search` must be a string")),
     };
     let modified_only = crate::data_panels::opt_bool(params, "modified_only")?.unwrap_or(false);
+    let differs_only = crate::data_panels::opt_bool(params, "differs_only")?.unwrap_or(false);
     let show_advanced = crate::data_panels::opt_bool(params, "show_advanced")?
         .unwrap_or_else(|| super::show_advanced_by_default(world));
-    if query.is_none() && !modified_only {
+    if query.is_none() && !modified_only && !differs_only {
         if !show_advanced
             && params.get("raw").and_then(serde_json::Value::as_bool) != Some(true)
             && let Some(components) = inspected
@@ -424,6 +506,7 @@ pub fn filter_inspection(
                 fields,
                 query.as_deref(),
                 modified.as_ref(),
+                differs_only,
                 reflected.as_ref(),
             )
         });
@@ -431,7 +514,11 @@ pub fn filter_inspection(
     if let Some(object) = inspected.as_object_mut() {
         object.insert(
             "filter".into(),
-            serde_json::json!({ "search": query, "modified_only": modified_only }),
+            serde_json::json!({
+                "search": query,
+                "modified_only": modified_only,
+                "differs_only": differs_only,
+            }),
         );
     }
     Ok(inspected)
@@ -476,6 +563,7 @@ mod tests {
             modified: Some(PathSet::new(
                 ["translation.x".to_string(), "scale.y".to_string()].into(),
             )),
+            differs: None,
             highlights: HashMap::new(),
         };
         assert!(filter.row_visible("translation"));
@@ -486,6 +574,7 @@ mod tests {
         let none = RowFilter {
             search: Some(PathSet::new(["rotation".to_string()].into())),
             modified: Some(PathSet::new(["scale.y".to_string()].into())),
+            differs: None,
             highlights: HashMap::new(),
         };
         assert!(!none.has_rows());
@@ -502,7 +591,8 @@ mod tests {
             "PointLight",
             &mut fields,
             Some("int"),
-            None
+            None,
+            false
         ));
         assert_eq!(fields, [serde_json::json!({"path": "intensity"})]);
         let mut fields = vec![
@@ -514,8 +604,70 @@ mod tests {
             "PointLight",
             &mut fields,
             None,
-            Some(&modified)
+            Some(&modified),
+            false
         ));
         assert_eq!(fields, [serde_json::json!({"path": "radius"})]);
+    }
+
+    /// INS-14: the differs-only set combines with Modified only and the search; a row has to pass
+    /// all three, and a single entity (empty differs set) has no row.
+    #[test]
+    fn differs_only_combines_with_modified_only() {
+        let filter = RowFilter {
+            search: None,
+            modified: Some(PathSet::new(
+                ["translation.x".to_string(), "scale.y".to_string()].into(),
+            )),
+            differs: Some(PathSet::new(
+                ["translation".to_string(), "rotation".to_string()].into(),
+            )),
+            highlights: HashMap::new(),
+        };
+        assert!(filter.row_visible("translation.x"));
+        assert!(
+            !filter.row_visible("scale.y"),
+            "modified but the same on every holder"
+        );
+        assert!(!filter.row_visible("rotation"), "differs but not modified");
+        assert!(filter.has_rows());
+        let single = RowFilter {
+            differs: Some(PathSet::default()),
+            ..RowFilter::default()
+        };
+        assert!(!single.has_rows());
+        let search = InspectorSearch {
+            differs_only: true,
+            ..InspectorSearch::default()
+        };
+        assert!(search.filtering());
+    }
+
+    /// INS-14 (agent): `differs_only` keeps the fields flagged `mixed` and combines with the
+    /// modified-only set.
+    #[test]
+    fn inspected_fields_filter_by_differs_only() {
+        let mut fields = vec![
+            serde_json::json!({"path": "color", "mixed": true}),
+            serde_json::json!({"path": "intensity", "mixed": false}),
+            serde_json::json!({"path": "radius", "mixed": true}),
+        ];
+        let modified: BTreeSet<String> = ["radius".to_string(), "intensity".to_string()].into();
+        assert!(filter_inspected_fields(
+            "PointLight",
+            &mut fields,
+            None,
+            Some(&modified),
+            true
+        ));
+        assert_eq!(fields, [serde_json::json!({"path": "radius", "mixed": true})]);
+        let mut same = vec![serde_json::json!({"path": "color", "mixed": false})];
+        assert!(!filter_inspected_fields(
+            "PointLight",
+            &mut same,
+            None,
+            None,
+            true
+        ));
     }
 }

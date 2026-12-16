@@ -561,12 +561,36 @@ pub fn instance_backends() -> wgpu::Backends {
 }
 
 /// [`crate::backend_policy::dx12_compiler`] for this build and process: wgpu-hal links DXC with
-/// `static-dxc` on Windows except aarch64; otherwise DXC is in use when `dxcompiler.dll` is loaded.
+/// `static-dxc` on Windows MSVC except aarch64 (`vendor/wgpu-hal/build.rs`); otherwise DXC is
+/// active only when `dxcompiler.dll` is loaded.
 fn dx12_compiler_in_use(backend: wgpu::Backend) -> Option<crate::backend_policy::Dx12ShaderCompiler> {
     if backend != wgpu::Backend::Dx12 {
         return None;
     }
-    let static_dxc = cfg!(all(feature = "static-dxc", windows, not(target_arch = "aarch64")));
+    const STATIC_DXC_LINKED: bool = cfg!(all(
+        feature = "static-dxc",
+        windows,
+        not(target_arch = "aarch64"),
+        target_env = "msvc"
+    ));
+    #[cfg(all(windows, target_env = "gnu", feature = "static-dxc"))]
+    const _: () = assert!(
+        !STATIC_DXC_LINKED,
+        "wgpu-hal only links static-dxc on Windows MSVC, not windows-gnu"
+    );
+    let static_dxc = crate::backend_policy::static_dxc_linked(
+        cfg!(feature = "static-dxc"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if cfg!(target_env = "msvc") {
+            "msvc"
+        } else if cfg!(target_env = "gnu") {
+            "gnu"
+        } else {
+            ""
+        },
+    );
+    debug_assert_eq!(static_dxc, STATIC_DXC_LINKED);
     crate::backend_policy::dx12_compiler(backend, static_dxc, crate::platform::dynamic_dxc_loaded())
 }
 
@@ -615,6 +639,10 @@ pub struct RenderDevice {
     staging_last_flush: StagingFlushSlot,
     /// Pipelines shared by every user of this device ([`Self::shared_pipelines`]).
     shared_pipelines: std::sync::Arc<crate::device_pipelines::DevicePipelines>,
+    /// Startup renderer notices captured when this device was created (ADR-14544).
+    notices: Vec<crate::backend_policy::RenderNotice>,
+    /// Created by [`Self::early`] for a window that does not exist yet.
+    early: bool,
 }
 
 /// Bytes of the device-lifetime upload keep-alive buffer ([`upload_keepalive`]).
@@ -660,6 +688,9 @@ pub fn baseline_optional_features(adapter_features: wgpu::Features) -> wgpu::Fea
         wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
         // Filtered 32-bit float reads (the terrain budget's hardware-filtered height pyramid).
         wgpu::Features::FLOAT32_FILTERABLE,
+        // 16-bit float shader types (ReSTIR GI's packed reservoir stores its normals and radiance
+        // as f16, ADR-15173). Universally offered on desktop GPUs and harmless elsewhere.
+        wgpu::Features::SHADER_F16,
         // Blended 32-bit float targets: the moments of moment-based order-independent transparency
         // (`oit_moments`, ADR-10993). Without it that mode runs weighted blended.
         wgpu::Features::FLOAT32_BLENDABLE,
@@ -712,6 +743,13 @@ impl RenderDevice {
     #[must_use]
     pub fn dx12_compiler(&self) -> Option<crate::backend_policy::Dx12ShaderCompiler> {
         dx12_compiler_in_use(self.capabilities.backend)
+    }
+
+    /// Startup notices active for this device (ADR-14544): `dx12_fxc`, `dx12_cold_shader_cache`,
+    /// and `upstream_wgpu_hal`.
+    #[must_use]
+    pub fn notices(&self) -> &[crate::backend_policy::RenderNotice] {
+        &self.notices
     }
 
     /// Pipelines (and other GPU objects) shared by every user of this device for its lifetime
@@ -800,6 +838,7 @@ impl RenderDevice {
             crate::hwrt::device_request(),
             wgpu::Features::empty(),
             0,
+            surface.is_some(),
         )
     }
 
@@ -836,6 +875,7 @@ impl RenderDevice {
             } else {
                 0
             },
+            false,
         )
     }
 
@@ -853,7 +893,15 @@ impl RenderDevice {
         descriptor.flags = instance_flags();
         let instance = create_instance(descriptor);
         crate::boot::mark_named("instance");
-        Self::new_with_request(instance, None, None, crate::hwrt::device_request(), withheld, 0)
+        Self::new_with_request(
+            instance,
+            None,
+            None,
+            crate::hwrt::device_request(),
+            withheld,
+            0,
+            false,
+        )
     }
 
     fn new_with_request(
@@ -863,6 +911,7 @@ impl RenderDevice {
         hwrt_request: crate::hwrt::HwrtRequest,
         withheld: wgpu::Features,
         minimum_bindless_level: u32,
+        windowed: bool,
     ) -> Result<Self, RenderError> {
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::DEVICE);
         // `REGIA_GPU_*` applies to windowed devices too (shared machines must never land on
@@ -910,9 +959,9 @@ impl RenderDevice {
         ) {
             tracing::info!(target: "regia_render", "DX12 resource binding: {tier}");
         }
-        // Which shader compiler DX12 took (ADR-10121): a tester log of an FXC run explains a
-        // pipeline failure on its own (ADR-1583).
-        match dx12_compiler_in_use(info.backend) {
+        // Which shader compiler DX12 took (ADR-10121).
+        let compiler = dx12_compiler_in_use(info.backend);
+        match compiler {
             Some(crate::backend_policy::Dx12ShaderCompiler::Dxc) => {
                 tracing::info!(target: "regia_render", "DX12 shader compiler: dxc (Shader Model 6)");
             }
@@ -923,16 +972,27 @@ impl RenderDevice {
             ),
             None => {}
         }
-        // Upstream wgpu-hal lacks the fixes in vendor/wgpu-hal/REGIA-PATCHES.md (ADR-12561).
-        if cfg!(not(target_arch = "wasm32")) && !crate::pipeline_cache::vendored_wgpu_hal() {
+        let hal_vendored = crate::pipeline_cache::vendored_wgpu_hal();
+        // Upstream wgpu-hal and naga lack the fixes in vendor/*/REGIA-PATCHES.md (ADR-12561). A native
+        // build gets here without them only with the `upstream-wgpu-hal` feature (ADR-14772).
+        if cfg!(not(target_arch = "wasm32")) && !(hal_vendored && crate::pipeline_cache::vendored_naga()) {
             tracing::warn!(
                 target: "regia_render",
-                "wgpu-hal: upstream build, not the engine's vendored copy: copy the engine's [patch.crates-io] \
-                 entries into the game's root Cargo.toml (ADR-12561; `regia new` projects have them)"
+                "wgpu-hal {}, naga {}: not the engine's vendored copies (feature upstream-wgpu-hal): run \
+                 `regia upgrade-project --write` or copy the engine's [patch.crates-io] entries into the \
+                 game's root Cargo.toml (ADR-12561, ADR-14772)",
+                crate::pipeline_cache::WGPU_HAL_SOURCE,
+                crate::pipeline_cache::NAGA_SOURCE
             );
         }
         // DX12 keeps the compiler's output on disk beside the pipeline cache (ADR-10973).
-        let _ = crate::pipeline_cache::configure_dxil_cache(info.backend);
+        let dxil_cache = crate::pipeline_cache::configure_dxil_cache(info.backend);
+        let notices = crate::backend_policy::select_render_notices(
+            info.backend,
+            compiler,
+            hal_vendored,
+            dxil_cache.warm_at_start,
+        );
         // Validation or shader debug info in a shipped build slows every pipeline compile;
         // tester logs show which flags the build ran with.
         tracing::info!(target: "regia_render", "wgpu instance flags: {:?}", instance_flags());
@@ -982,13 +1042,18 @@ impl RenderDevice {
         // device leaves the cache with that one (ADR-2073); a window's device takes it over.
         // Intel's Windows Vulkan driver gets none (`driver_skips_cache`, ADR-3288).
         // The same rule embedders that create their own device apply (`device_cache_dir`, ADR-8886).
-        let cache_dir = crate::pipeline_cache::device_cache_dir(&info, adapter_features, surface.is_some());
+        let cache_dir = crate::pipeline_cache::device_cache_dir(&info, adapter_features, windowed);
         if cache_dir.is_some() {
             features |= wgpu::Features::PIPELINE_CACHE;
         }
         // A min-spec profile carries only what that tier of GPU exposes.
         if let Some(profile) = profile {
             features &= profile.feature_mask();
+        }
+        // Driver present times for a window's presents (`present_timing`, ADR-14604).
+        if surface.is_some() {
+            features |= crate::present_timing::display_timing_feature(adapter_features);
+            crate::present_timing::want_present_wait();
         }
         features &= !withheld;
         // Hardware ray queries (ADR-515, ADR-2035): only when the render profile asks and the
@@ -1075,6 +1140,8 @@ impl RenderDevice {
             _upload_keepalive: upload_keepalive(&device),
             staging_last_flush: StagingFlushSlot::default(),
             shared_pipelines: std::sync::Arc::default(),
+            notices,
+            early: false,
             device,
         };
         #[cfg(regia_prepare_capture)]
@@ -1088,6 +1155,60 @@ impl RenderDevice {
     #[must_use]
     pub fn adapter_selection(&self) -> &crate::AdapterSelection {
         &self.selection
+    }
+
+    /// The device for a window that does not exist yet (ADR-14836): what the window host
+    /// would open for `settings` (the same adapter choice, `REGIA_GPU_*` included, the same
+    /// features and limits, the ray-query and texture-table requests of `settings`' profile),
+    /// opened before the window so pipelines can be built ([`crate::replay_pipeline_manifest`])
+    /// while the game loads. Insert it as the app's [`RenderDevice`] resource before the window
+    /// opens: the window host draws on it instead of opening its own. An adapter that cannot
+    /// present to the window's surface is replaced by the host's own device (logged); the
+    /// pipelines built here are then built again on the first frames.
+    ///
+    /// The device takes over the persistent pipeline cache like a window's device: set the
+    /// cache directory first ([`crate::pipeline_cache::set_directory`]). Nothing here needs a
+    /// window, so on Android it can be created before the first `resumed`; it survives
+    /// suspends like any device.
+    ///
+    /// # Errors
+    ///
+    /// No adapter, or the request cannot be satisfied (see [`Self::new`]).
+    pub fn early(settings: &crate::RenderSettings) -> Result<Self, RenderError> {
+        crate::hwrt::set_device_request(if settings.profile.restir_gi {
+            crate::hwrt::HwrtRequest::On
+        } else {
+            settings.profile.sun_shadow_trace.device_request()
+        });
+        if settings.profile.visibility_path.single_pass_resolve {
+            crate::texture_table::set_device_level_request(crate::texture_table::TEXTURE_TABLE_LEVEL);
+        }
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = instance_backends();
+        descriptor.flags = instance_flags();
+        crate::boot::mark_named("instance_start");
+        // A window instance: never the instance the headless devices share (ADR-7557), so the
+        // window's surface is created from an instance only this device uses.
+        let instance = create_window_instance(descriptor);
+        crate::boot::mark_named("instance");
+        let mut device = Self::new_with_request(
+            instance,
+            None,
+            None,
+            crate::hwrt::device_request(),
+            wgpu::Features::empty(),
+            0,
+            true,
+        )?;
+        device.early = true;
+        crate::gpu_health::install_device_hooks(&device.device);
+        Ok(device)
+    }
+
+    /// Whether [`Self::early`] created this device.
+    #[must_use]
+    pub fn is_early(&self) -> bool {
+        self.early
     }
 
     /// A device assembled from parts an embedder already created (the editor
@@ -1104,6 +1225,14 @@ impl RenderDevice {
         queue: wgpu::Queue,
         capabilities: RenderCapabilities,
     ) -> Self {
+        let compiler = dx12_compiler_in_use(capabilities.backend);
+        let dxil_cache_warm = crate::pipeline_cache::dxil_cache_warm_on_start(capabilities.backend);
+        let notices = crate::backend_policy::select_render_notices(
+            capabilities.backend,
+            compiler,
+            crate::pipeline_cache::vendored_wgpu_hal(),
+            dxil_cache_warm,
+        );
         let render_device = Self {
             instance,
             adapter,
@@ -1115,6 +1244,8 @@ impl RenderDevice {
             _upload_keepalive: upload_keepalive(&device),
             staging_last_flush: StagingFlushSlot::default(),
             shared_pipelines: std::sync::Arc::default(),
+            notices,
+            early: false,
             device,
         };
         #[cfg(regia_prepare_capture)]
@@ -1205,6 +1336,7 @@ impl RenderDevice {
             crate::hwrt::HwrtRequest::On,
             wgpu::Features::empty(),
             0,
+            false,
         )
     }
 
@@ -2332,7 +2464,8 @@ mod baseline_feature_tests {
             | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | wgpu::Features::FLOAT32_FILTERABLE
             | wgpu::Features::FLOAT32_BLENDABLE
-            | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
+            | wgpu::Features::SHADER_EARLY_DEPTH_TEST
+            | wgpu::Features::SHADER_F16;
         assert_eq!(
             baseline_optional_features(offered | wgpu::Features::PIPELINE_CACHE),
             offered

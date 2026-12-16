@@ -130,10 +130,8 @@ pub(super) struct ForwardInputs<'a> {
     pub(super) internal_w: u32,
     pub(super) internal_h: u32,
     pub(super) samples: u32,
-    /// The color attachment's clear value (`FrameModes::clear_color`).
-    pub(super) clear_color: wgpu::Color,
-    /// The view clears to a solid color: no sky draws behind the geometry.
-    pub(super) solid_clear: bool,
+    /// How the color attachment clears (`FrameModes::clear`).
+    pub(super) clear: FrameClear,
     pub(super) airless: bool,
     pub(super) canopy_cheap: bool,
     pub(super) in_pass_stamps: bool,
@@ -159,7 +157,7 @@ pub(super) struct ForwardState<'a> {
 
 /// The colour an uncovered pixel clears to. A linear HDR clear is radiance too: pre-exposed like the
 /// draws.
-fn forward_clear(pre_exposure: f32) -> wgpu::Color {
+pub(super) fn forward_clear(pre_exposure: f32) -> wgpu::Color {
     let k = f64::from(pre_exposure);
     wgpu::Color {
         r: 0.02 * k,
@@ -174,6 +172,17 @@ fn forward_clear(pre_exposure: f32) -> wgpu::Color {
 /// land on the same sRGB target value.
 fn decode_srgb(encoded: f32) -> f32 {
     encoded.max(0.0).powf(2.2)
+}
+
+/// How the view's color attachment clears: one value so a pass that skips the sky behind a
+/// solid background reads both together.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::frame) struct FrameClear {
+    /// The attachment's clear value (the background where no sky draws).
+    pub(in crate::frame) color: wgpu::Color,
+    /// The view clears to a solid color (`PostSettings::clear_color`): no sky draws behind the
+    /// geometry.
+    pub(in crate::frame) solid: bool,
 }
 
 /// The frame's color clear value: [`forward_clear`] when the sky fills the background, else the
@@ -229,7 +238,7 @@ pub(super) fn record_forward(
     pipes: &ForwardPipes<'_>,
     inputs: &ForwardInputs<'_>,
     state: ForwardState<'_>,
-) -> Result<(), RenderError> {
+) -> Result<Option<crate::draw_replay::ReplayLog>, RenderError> {
     let ForwardFields {
         entries,
         meshes,
@@ -294,8 +303,10 @@ pub(super) fn record_forward(
         internal_w,
         internal_h,
         samples,
-        clear_color,
-        solid_clear,
+        clear: FrameClear {
+            color: clear_color,
+            solid: solid_clear,
+        },
         airless,
         canopy_cheap,
         in_pass_stamps,
@@ -399,9 +410,15 @@ pub(super) fn record_forward(
     };
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
         .recording_targets("forward", "opaque", target_name, opaque_targets);
+    // The replay scratch is single-sample. An MSAA frame's pipelines cannot target it.
+    if samples == 1 && msaa_color.is_none() && msaa_depth.is_none() {
+        tally = tally.replaying();
+    }
     tally.set_bind_group(&mut pass, 0, view_bg, &[]);
     pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
     pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
+    tally.replay_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3]);
+    tally.replay_scissor(sc_x, sc_y, sc_w, sc_h);
     let mut mesh_binds = crate::submission::PassBinds::new(trims);
     if let Some((color_pipes, obj_bg, batch_cmds, batches)) = gpu_color {
         tally.set_bind_group(&mut pass, 1, obj_bg, &[]);
@@ -472,11 +489,15 @@ pub(super) fn record_forward(
                     continue;
                 };
                 mesh_binds.vertex(&mut pass, 1, uv1);
+                tally.replay_vertex(1, uv1);
             }
             if trims || bound_mesh != Some(batch.mesh) {
                 mesh_binds.mesh(&mut pass, &mesh.vb, &mesh.ib);
                 bound_mesh = Some(batch.mesh);
             }
+            // The live bind is skipped when this mesh is already bound. The replay log still
+            // needs the buffers, because a later draw is replayed without the earlier live pass.
+            tally.replay_mesh(&mesh.vb, &mesh.ib);
             if let Some(cmds) = batch_cmds.as_ref() {
                 tally.identify(|| crate::frame_stats::DrawIdentity {
                     mesh: Some(batch.mesh),
@@ -569,10 +590,12 @@ pub(super) fn record_forward(
                 continue;
             };
             mesh_binds.vertex(&mut pass, 1, uv1);
+            tally.replay_vertex(1, uv1);
         }
         tally.set_bind_group(&mut pass, 1, &object.bg, &[]);
         tally.set_bind_group(&mut pass, 2, &material.bg, material.offsets());
         mesh_binds.mesh(&mut pass, &mesh.vb, &mesh.ib);
+        tally.replay_mesh(&mesh.vb, &mesh.ib);
         tally.identify(|| draw_identity(draw));
         if strategy == crate::gpu_driven::IndirectStrategy::SingleIndirect
             && draw.rigid
@@ -584,6 +607,7 @@ pub(super) fn record_forward(
             tally.draw_indexed(&mut pass, mesh.indices(), mesh.base_vertex, 0..1);
         }
     }
+    let opaque_replay = tally.take_replay();
     draw_counts.opaque = tally.finish();
     if samples == 1
         && let Some(draw) = shared_draw.as_ref()
@@ -1063,7 +1087,7 @@ pub(super) fn record_forward(
         *glass_stamped = true;
     }
     binds.add(mesh_binds.counts());
-    Ok(())
+    Ok(opaque_replay)
 }
 
 /// What [`record_sky_layer`] draws with.
@@ -1486,6 +1510,103 @@ impl FrameRenderer {
             refract,
             glass_bgs,
             canopy_cheap,
+        }
+    }
+}
+
+/// Capture and finalization inputs retained until the forward pass has finished recording.
+pub(super) struct ForwardFinish<'a> {
+    /// The opaque loop's captured encoder calls, when a draw replay was armed.
+    pub(super) opaque_replay: Option<&'a crate::draw_replay::ReplayLog>,
+    /// The HDR color attachment's backing texture, on an HDR frame.
+    pub(super) hdr_texture: Option<&'a wgpu::Texture>,
+    /// The host's output attachment.
+    pub(super) target: FrameTarget<'a>,
+    /// The format used by the opaque pipelines' color attachment.
+    pub(super) color_format: wgpu::TextureFormat,
+    /// The forward depth attachment.
+    pub(super) depth_view: &'a wgpu::TextureView,
+    /// Draw counts produced by the subsurface pass.
+    pub(super) subsurface_counts: Option<crate::frame_stats::PassDrawCounts>,
+    /// Transparency targets to release after their composite has been dispatched.
+    pub(super) oit_pass: Option<oit_gpu::OitPass>,
+    /// Effective sample count of the forward attachments.
+    pub(super) samples: u32,
+}
+
+impl FrameRenderer {
+    /// Records any opaque draw replay, then finishes transparency, counts and timestamps.
+    pub(super) fn finish_forward(
+        &mut self,
+        d: &crate::TrackedDevice,
+        rec: &mut steps::recording::PassRecording,
+        cx: &steps::recording::FrameRecording,
+        finish: ForwardFinish<'_>,
+    ) {
+        let ForwardFinish {
+            opaque_replay,
+            hdr_texture,
+            target,
+            color_format,
+            depth_view,
+            subsurface_counts,
+            oit_pass,
+            samples,
+        } = finish;
+        // Single-draw replay of the opaque loop, before later passes rewrite buffers
+        // the replayed draws read (ADR-12474, ADR-14117).
+        if let (Some(log), Some(copies)) = (opaque_replay, self.extension_passes.pass_copies.as_deref_mut()) {
+            let color = if cx.modes.linear_hdr {
+                hdr_texture
+            } else {
+                Some(target.view.texture())
+            };
+            if let Some(color) = color {
+                let (resource, encoding) = if cx.modes.linear_hdr {
+                    ("hdr_color", "linear_clamp")
+                } else {
+                    ("output", "display")
+                };
+                let frame_index = self.frame_index;
+                crate::draw_replay::replay_color_draw(
+                    copies,
+                    d,
+                    &mut rec.encoder,
+                    crate::draw_replay::ColorReplay {
+                        log,
+                        color,
+                        format: color_format,
+                        depth: depth_view.texture(),
+                        clear: cx.modes.clear.color,
+                        pass: "forward",
+                        frame: frame_index,
+                        resource,
+                        encoding,
+                        scale: cx.modes.post_exposure / cx.modes.pre_exposure.max(f32::MIN_POSITIVE),
+                    },
+                );
+            }
+        }
+        if let Some(counts) = subsurface_counts {
+            rec.draw_counts.opaque = rec.draw_counts.opaque.plus(counts);
+        }
+        if self.dispatch_node(BuiltinNode::OitComposite, oit_pass.is_some())
+            && let Some(pass) = oit_pass
+        {
+            self.oit.finish(pass);
+        }
+        // A texture view's draws are part of the host's frame, not the frame's own counts.
+        if !cx.open.view_pass {
+            self.draw_counts = rec.draw_counts;
+        }
+        rec.finish_forward_timestamps();
+        // After the forward stamp, so the forward time is the colour pass alone (the terrain
+        // virtual texture's feedback reduction lands in the next bucket).
+        if samples == 1
+            && !cx.open.view_pass
+            && let Some(draw) = self.shared_draw.as_ref()
+        {
+            draw.encode_after_color(&mut rec.encoder);
         }
     }
 }

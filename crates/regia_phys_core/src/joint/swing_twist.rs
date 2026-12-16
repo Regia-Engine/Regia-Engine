@@ -116,6 +116,9 @@ pub(crate) struct SwingTwistJoint {
     pub motor_x: AnglePart,
     pub motor_y: AnglePart,
     pub motor_z: AnglePart,
+    // Position motor error captured in the biased pass and reused in the relax pass so
+    // coupled joints converge without double-stepping the spring across position integration.
+    motor_rot_error: Vec3,
 }
 
 saved_fields!(SwingTwistJoint {
@@ -186,6 +189,7 @@ impl SwingTwistJoint {
             motor_x: AnglePart::default(),
             motor_y: AnglePart::default(),
             motor_z: AnglePart::default(),
+            motor_rot_error: Vec3::ZERO,
         })
     }
 
@@ -274,9 +278,15 @@ impl SwingTwistJoint {
                     } else {
                         0
                     };
-                let rot_err = if pos_mask != 0 && use_bias {
-                    let rel_q = quat_a.inv_mul(quat_b);
-                    relative_rotation_error(rel_q, self.target_orientation, pos_mask, ctx.math)
+                let rot_err = if pos_mask != 0 {
+                    if use_bias {
+                        let rel_q = quat_a.inv_mul(quat_b);
+                        let err = relative_rotation_error(rel_q, self.target_orientation, pos_mask, ctx.math);
+                        self.motor_rot_error = err;
+                        err
+                    } else {
+                        self.motor_rot_error
+                    }
                 } else {
                     Vec3::ZERO
                 };
@@ -293,7 +303,6 @@ impl SwingTwistJoint {
                         max_friction: self.max_friction_torque,
                     },
                     ctx.h,
-                    use_bias,
                 );
                 self.motor_y.solve_motor(
                     &sp,
@@ -307,7 +316,6 @@ impl SwingTwistJoint {
                         max_friction: self.max_friction_torque,
                     },
                     ctx.h,
-                    use_bias,
                 );
                 self.motor_z.solve_motor(
                     &sp,
@@ -321,7 +329,6 @@ impl SwingTwistJoint {
                         max_friction: self.max_friction_torque,
                     },
                     ctx.h,
-                    use_bias,
                 );
             } else {
                 self.motor_x.reset();

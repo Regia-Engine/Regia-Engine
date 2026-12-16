@@ -1284,6 +1284,7 @@ pub fn cache_for(device: &impl PipelineDevice) -> Option<PipelineCacheRef> {
     CREATED.fetch_add(1, Ordering::Relaxed);
     THREAD_CREATED.with(|n| n.set(n.get() + 1));
     crate::pipeline_warm::note_pipeline(std::panic::Location::caller());
+    crate::pipeline_manifest::note_create(std::panic::Location::caller());
     let slot = INSTALLED.read().ok()?;
     let (owner, cache) = slot.as_ref()?;
     (device.features().contains(wgpu::Features::PIPELINE_CACHE) && same_device(owner, device))
@@ -1419,14 +1420,35 @@ pub struct DxilCacheReport {
 /// Whether this build's wgpu-hal is the engine's vendored copy (`vendor/wgpu-hal`, ADR-12561).
 ///
 /// Cargo applies only the root manifest's `[patch.crates-io]`, so a game that depends on the
-/// engine by git or path without copying the engine's patch entries builds upstream wgpu-hal:
-/// `false` then, and the DX12 shader-compiler disk cache and the other fixes listed in
-/// `vendor/wgpu-hal/REGIA-PATCHES.md` are absent. Always `true` in the engine workspace on native
-/// targets; `false` on wasm32, where the renderer does not name wgpu-hal.
+/// engine by git or path without copying the engine's patch entries gets upstream wgpu-hal. On a
+/// native target that build stops with `engine_patch_table_missing` unless the `upstream-wgpu-hal`
+/// feature is on (ADR-14772); with it this is `false`, and the DX12 shader-compiler disk cache and
+/// the other fixes listed in `vendor/wgpu-hal/REGIA-PATCHES.md` are absent. Always `true` in the
+/// engine workspace on native targets; `false` on wasm32, where the renderer does not name wgpu-hal.
 #[must_use]
 pub const fn vendored_wgpu_hal() -> bool {
     cfg!(regia_vendored_wgpu_hal)
 }
+
+/// Whether this build's naga is the engine's vendored copy (`vendor/naga`, ADR-10117, ADR-14772).
+///
+/// Like [`vendored_wgpu_hal`]: `false` only in a build with the `upstream-wgpu-hal` feature, or on
+/// wasm32 without the engine's patch table.
+#[must_use]
+pub const fn vendored_naga() -> bool {
+    cfg!(regia_vendored_naga)
+}
+
+/// `"vendored"` or `"upstream"`: where this build's wgpu-hal comes from ([`vendored_wgpu_hal`]),
+/// as the agent results `editor.system_info` and `render.get_capabilities` report it.
+pub const WGPU_HAL_SOURCE: &str = if vendored_wgpu_hal() {
+    "vendored"
+} else {
+    "upstream"
+};
+
+/// `"vendored"` or `"upstream"`: where this build's naga comes from ([`vendored_naga`]).
+pub const NAGA_SOURCE: &str = if vendored_naga() { "vendored" } else { "upstream" };
 
 /// The DX12 shader-compiler disk cache's directory and counts; `None` when it is off (every
 /// backend but DX12, no cache directory, [`DXIL_CACHE_ENV`]` = 0`, or upstream wgpu-hal, see
@@ -1452,11 +1474,47 @@ pub fn dxil_cache_report() -> Option<DxilCacheReport> {
     }
 }
 
+/// Returns whether `dir` already contains at least one committed `.dxil` cache file (ignoring
+/// temporary `.tmp` writes and unrelated files, matching `vendor/wgpu-hal` `regia_dxil_cache`).
+pub(crate) fn dir_has_cached_entries(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let is_dxil = entry
+            .path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dxil"));
+        is_dxil && entry.file_type().is_ok_and(|ft| ft.is_file())
+    })
+}
+
+/// Returns whether the configured DX12 shader disk cache directory already has cached entries
+/// before a device builds pipelines on `backend`.
+pub(crate) fn dxil_cache_warm_on_start(backend: wgpu::Backend) -> bool {
+    if backend != wgpu::Backend::Dx12 || !vendored_wgpu_hal() {
+        return false;
+    }
+    let env = regia_core::brand::env_var(DXIL_CACHE_ENV).ok();
+    let Some(dir) = dxil_cache_dir_from(backend, env.as_deref(), directory()) else {
+        return false;
+    };
+    dir_has_cached_entries(&dir)
+}
+
+/// Outcome of configuring the DX12 shader-compiler disk cache at device creation.
+pub(crate) struct DxilCacheStart {
+    /// `true` when the vendored DXIL cache directory already held cached files at startup.
+    pub(crate) warm_at_start: bool,
+}
+
 /// Points the DX12 shader-compiler disk cache at [`dxil_cache_dir_from`]'s directory for a device
-/// on `backend` being created now (no change for other backends). Returns the directory.
-pub(crate) fn configure_dxil_cache(backend: wgpu::Backend) -> Option<PathBuf> {
+/// on `backend` being created now (no change for other backends). Returns whether the cache
+/// directory was already populated before this device compiled any pipelines.
+pub(crate) fn configure_dxil_cache(backend: wgpu::Backend) -> DxilCacheStart {
     if backend != wgpu::Backend::Dx12 {
-        return None;
+        return DxilCacheStart { warm_at_start: false };
     }
     if !vendored_wgpu_hal() {
         tracing::warn!(
@@ -1464,10 +1522,11 @@ pub(crate) fn configure_dxil_cache(backend: wgpu::Backend) -> Option<PathBuf> {
             "DX12 shader cache: unavailable: upstream wgpu-hal (the game's root Cargo.toml lacks the engine's \
              [patch.crates-io] entries, ADR-12561); every pipeline compiles"
         );
-        return None;
+        return DxilCacheStart { warm_at_start: false };
     }
     let env = regia_core::brand::env_var(DXIL_CACHE_ENV).ok();
     let dir = dxil_cache_dir_from(backend, env.as_deref(), directory());
+    let warm_at_start = dir.as_deref().is_some_and(dir_has_cached_entries);
     #[cfg(all(windows, regia_vendored_wgpu_hal))]
     {
         wgpu::hal::dx12::set_dxil_disk_cache_dir(dir.clone());
@@ -1482,7 +1541,7 @@ pub(crate) fn configure_dxil_cache(backend: wgpu::Backend) -> Option<PathBuf> {
             "DX12 shader cache: off (no pipeline cache directory, or {DXIL_CACHE_ENV}=0); every pipeline compiles"
         ),
     }
-    dir
+    DxilCacheStart { warm_at_start }
 }
 
 #[cfg(test)]
@@ -1520,6 +1579,31 @@ mod dxil_cache_tests {
             None,
             "no pipeline cache directory"
         );
+    }
+
+    #[test]
+    fn dir_has_cached_entries_detects_missing_empty_tmp_only_and_populated_dirs() {
+        let root = regia_test_utils::unique_temp_dir("dxil_cache_warm_probe");
+        let missing = root.join("missing");
+        assert!(!dir_has_cached_entries(&missing));
+
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).expect("mkdir empty");
+        assert!(!dir_has_cached_entries(&empty));
+
+        // A stray temporary file does not count as a warm cache.
+        std::fs::write(empty.join("in_flight.tmp"), b"x").expect("write tmp");
+        assert!(!dir_has_cached_entries(&empty));
+
+        // A stray non-.dxil file does not count as a warm cache.
+        std::fs::write(empty.join("README.txt"), b"note").expect("write readme");
+        assert!(!dir_has_cached_entries(&empty));
+
+        // A committed shader cache entry marks the directory warm.
+        std::fs::write(empty.join("entry.dxil"), b"dxil").expect("write entry");
+        assert!(dir_has_cached_entries(&empty));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -1675,7 +1759,7 @@ mod tests {
             limit_bucket: None,
         };
         let plain = PipelineCacheKey::for_adapter(&info).expect("vulkan key");
-        set_content_salt("do27-shaders-7");
+        set_content_salt("partner-shaders-7");
         let salted = PipelineCacheKey::for_adapter(&info).expect("vulkan key");
         set_content_salt("");
         assert_ne!(plain.shader_hash, salted.shader_hash);

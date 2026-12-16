@@ -273,7 +273,7 @@ fn kind(kind: &MontageEventKind) -> String {
         MontageEventKind::Section { from, to } => format!("section {from}->{to}"),
         MontageEventKind::Notify { name, .. } => format!("notify {name}"),
         MontageEventKind::WindowBegin { name, .. } => format!("begin {name}"),
-        MontageEventKind::WindowEnd { name } => format!("end {name}"),
+        MontageEventKind::WindowEnd { name, .. } => format!("end {name}"),
         MontageEventKind::BranchPoint { name } => format!("branch {name}"),
         MontageEventKind::BlendingOut { interrupted } => format!("blend_out {interrupted}"),
         MontageEventKind::Ended { interrupted } => format!("ended {interrupted}"),

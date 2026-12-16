@@ -12,7 +12,7 @@
 //! (`target/net-soak/<UTC time>/` by default); this command exits 1 when any bar failed, 2 when
 //! the harness itself failed.
 //!
-//! Plans: `--plan gate` (the merge-gate set, 60 runs of 60 virtual seconds or longer where a
+//! Plans: `--plan gate` (the merge-gate set, 62 runs of 60 virtual seconds or longer where a
 //! profile's schedule needs it; six of them are lockstep matches of 300 virtual seconds, ADR-8209),
 //! `--plan nightly` (every profile at 8, 32, 64 and 128 clients in both server modes, 300 virtual
 //! seconds; the lockstep profiles at up to 40 seats), `--plan scale` / `--plan scale-gate` (spec 120 § 1.1
@@ -31,7 +31,7 @@
 //! `interrupted_once` and `resume_same_peer` (ADR-10093), `staleness_p99` (ADR-10948).
 //!
 //! The gate row ([`GATE_ROW_ENABLED`], `cargo xtask preflight`) is on (ADR-10265): the plan has no
-//! known blocker left and `cargo xtask net-soak --plan gate --release` reads `61 runs, PASS (0 failed
+//! known blocker left and `cargo xtask net-soak --plan gate --release` reads `62 runs, PASS (0 failed
 //! bars are known blockers, 0 are new)`. `REGIA_NET_SOAK_GATE=0 cargo xtask preflight` skips it for one run.
 
 use std::path::{Path, PathBuf};

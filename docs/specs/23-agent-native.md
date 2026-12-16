@@ -4,7 +4,7 @@
 through a typed, documented, testable API — and every agent action is observable, undoable, attributable,
 and reviewable. Agents are first-class users, not a plugin bolted onto a human tool.
 
-Context: Direct Order 27 already drives the legacy engine through third-party MCP plugins and editor-Python
+Context: a partner game already drives the legacy engine through third-party MCP plugins and editor-Python
 generators that emit opaque binary `.uasset` files. Regia Engine removes that friction: native protocol,
 text assets, self-describing types, deterministic capture.
 
@@ -196,12 +196,12 @@ level's changed-on-disk prompt is `editor.level_reload_resolve`.
 - **Staged review mode** (project setting, default on for asset edits): agent edits land in a staging
   layer shown in the editor's **Agent Changes** panel — per change: RON diff, before/after screenshot,
   agent's stated reason, accept/reject (single or batch). Accepted changes become normal undo entries.
-  Mirrors the DO27 rule that the owner reviews every file before it enters a pack.
+  Mirrors the partner rule that the owner reviews every file before it enters a pack.
 - **Provenance:** every asset created or modified through the protocol records in its `.meta`:
   `{ tool: "agent", client, session, model (if the client reports it), generator?, seed?, created_utc,
   reviewer: "pending" | "owner" }`. Policy in `Regia.toml`: `[provenance] require_review_for_shipping =
   true` makes `cook --quality final` refuse unreviewed assets. Projects can extend the record schema
-  (DO27 needs `origin`, `foreign_game_file`, `third_party_mod_file`). The extension schema and the shipping policy live in
+  (a partner game needs `origin`, `foreign_game_file`, `third_party_mod_file`). The extension schema and the shipping policy live in
   `config/provenance.ron` (ADR-2428); `editor.asset_provenance` reads an asset's record and its policy findings.
 - **Audit log:** `.regia/agent/audit.jsonl` — one JSON object per call with `seq`, `frame`,
   `unix_ms`, `method`, `params_hash`, `outcome`, `error_code`, `duration_us` and `client`.
@@ -229,7 +229,7 @@ level's changed-on-disk prompt is `editor.level_reload_resolve`.
 - A **generator** is any executable (Rust bin in the project, a Python/Blender script, etc.) declared in
   `generators/<name>.toml`: command, inputs, seed, declared outputs. `regia gen run <name>` runs it;
   outputs are imported with provenance `generator + seed`; `regia gen verify` re-runs all generators and
-  fails if bytes differ (DO27's pack-doctor rule, built in).
+  fails if bytes differ (a partner game's pack-doctor rule, built in).
 - Because materials, VFX, UI, audio patches and levels are RON, generators can emit engine-native assets
   directly — no editor in the loop. Meshes come in as glTF (Blender exports glTF natively).
 - `regia_gen` helper crate (Tier 1.5): procedural mesh building (extrude, lathe, bevel, boolean-lite,
@@ -340,3 +340,28 @@ and stable audit undo ids are in `book/agents/agent-panel.md`.
 ### Input and announcer predicate snapshots (ADR-11295)
 
 `play.wait_until` and `play.expect` accept the built-in `InputRebind` snapshot (the same proposal, outcome, override labels and allowed pairs as `input.rebind_state`) and `Announcer` (playing bank/index, queued bank, configured gap and remaining gap). The synthetic protocol test `input_audio_protocol` injects a physical key, waits for a conflict proposal, resolves it and checks the announcer setting through these methods; no screenshot/golden is needed for its state assertions. UI captures remain a separate visual check.
+
+### Compact tool list (ADR-15305)
+
+`regia mcp` and the agent protocol expose the full method table. A small client that wants a
+few tools opts into a compact surface: `regia mcp --compact` (or `[mcp] compact = true` in
+`.regia/agent.toml`) makes `tools/list` answer only three tools plus the always-on essentials, and
+the client drives the rest through them. The full list stays the default for existing clients.
+
+- `agent.find_tool { query, limit? }` ranks the whole surface — built-in, host and provided
+  methods — by method name, MCP tool name, one-line summary, then guide-topic keywords, deterministically
+  and offline (no model calls). It answers `{ tools: [{ name, tool, summary, permission, toolsets }] }`.
+- `agent.describe_tool { name }` returns one method's full schema entry plus a guide excerpt
+  (`{ topic, summary }` — the guide topic that names the method). `name` is a method name, an MCP
+  tool name, or a provided `tool.<id>.<name>`.
+- `agent.call_tool { name, params? }` calls the named method through the target's own scope,
+  permission, contract, rate-limit, audit and provenance checks, exactly as a direct call; a
+  provided `tool.<id>.<name>` becomes `editor.tool_call { tool, method, params }`.
+- The always-on essentials kept visible are `screenshot` (`seeing.screenshot`), `wait_until`
+  (`play.wait_until`), `expect` (`play.expect`) and `hello` (`agent.hello`, the connection status
+  handshake — the "status" of a compact session).
+
+Provided methods of running out-of-process editor tools (ADR-1523, ADR-1554) appear in
+`agent.schema` and in `find_tool`/`find_methods` under their qualified `tool.<id>.<name>`, with
+description and declared permission, and drop when the tool stops (`regia_agent::ProvidedMethods`,
+refreshed by the editor's `tick_tools`). Page: `book/agents/agent-tools.md`.

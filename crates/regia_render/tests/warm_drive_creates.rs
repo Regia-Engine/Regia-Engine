@@ -2,7 +2,7 @@
 //! A warm scene creates no bind group on the frame path for the rest of its drive
 //! (`specs/27` § 2.4, ADR-2303).
 //!
-//! The DO27 hitch soak found bind groups created long after warm-up, each the first time a
+//! The partner game hitch soak found bind groups created long after warm-up, each the first time a
 //! configuration occurred: the receiver group of the first projected decal, the froxel fog
 //! groups of the first camera cut (no fog history), and the histogram and post groups of the
 //! first converged held frame (the TAAU history handed to post as it is). This drive does the
@@ -281,7 +281,7 @@ fn a_warm_drive_with_decals_cuts_and_a_held_view_creates_no_bind_group() {
 }
 
 /// The soak's plate cameras, in turn: a cut to a held camera until it freezes, a cut back to
-/// moving frames, then a cut to another held camera. The DO27 soak created `hist bg` ×3 and
+/// moving frames, then a cut to another held camera. The partner game soak created `hist bg` ×3 and
 /// `post bg` on the first frozen frame of its second plate camera (ADR-2585); the first freeze
 /// of a session created nothing, so the drive above did not see it.
 #[test]

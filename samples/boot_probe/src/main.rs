@@ -5,12 +5,12 @@
 //! the splash is gone and the scene has drawn, and exits; `--no-splash` measures the path without a splash;
 //! `--exit-on-first-present` prints the report at the first swapchain submission;
 //! `--swapchain-splash` measures the same artwork presented only after device creation;
-//! `--timeout-s N` gives up after N seconds (default 60); `--game` draws the DO27-like frame
+//! `--timeout-s N` gives up after N seconds (default 60); `--game` draws the partner-like frame
 //! configuration (Desktop Ultra, sky, clouds, volumetric fog); `--profile high|low|deck` picks
 //! another render profile for it; `--quality-probe` also runs the first-launch quality probe
 //! behind the scene and reports it (ADR-173); `--fullscreen` opens the window borderless
 //! fullscreen (the quit then leaves fullscreen first, ADR-188); `--late-scene-s S [--map-mb MB]` is
-//! DO27's order (splash finished with no scene, a UI-only window, a `MB`-sized map spawned at `S`
+//! A partner game's order (splash finished with no scene, a UI-only window, a `MB`-sized map spawned at `S`
 //! seconds; default 1024 MB) and reports the main-loop intervals after the spawn;
 //! `--warm-threads N` runs the shader warm queue with N workers (default: the Boot budget) until
 //! the first game frame, for A/B timing. With a late scene, `--scene-prepare` waits for its

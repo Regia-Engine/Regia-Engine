@@ -26,16 +26,41 @@ pub mod preview;
 pub mod search;
 pub mod wire_hit;
 // Parity (ADR-7851): parameters panel, reparent and hierarchy, per-profile stats, usages.
+/// Material layer stack agent methods (MAT-10, ADR-14904).
+pub mod agent_layers;
+/// The agent methods of [`named_reroutes`] and [`function_library`] (ADR-14967).
+pub mod agent_library;
+/// Agent methods for [`shared_values`] (MAT-07, ADR-14897).
+pub mod agent_shared_values;
 pub mod agent_w12;
 pub mod cost;
+/// The material function library and function metadata (MAT-14, ADR-14967).
+pub mod function_library;
 pub mod hierarchy;
+pub mod instance_chain;
+/// The layer stack section of the details column (MAT-10, ADR-15152).
+pub mod layer_panel;
+/// Material layer stack editing, resolution, and undo helpers (MAT-10, ADR-14904).
+pub mod layer_stack;
+/// The panel side of named reroutes and the function library (ADR-14967).
+mod library_ui;
+/// Named reroutes: declarations, usages, rename and convert to wires (MAT-11, ADR-14967).
+pub mod named_reroutes;
 pub mod params_panel;
 /// Compile errors of the open documents as a Problems panel source (P-185).
 pub mod problems;
+/// Project-wide shared material values model, undo commands and reference finder (MAT-07, ADR-14897).
+pub mod shared_values;
+/// Shared material values panel and the shared-value node body on the material graph canvas.
+pub mod shared_values_panel;
 /// Graph cleanup, ignored surface outputs and texture-slot defaults (ADR-13418).
 pub mod tidy;
 pub mod usages;
 
+#[cfg(test)]
+mod layer_panel_tests;
+#[cfg(test)]
+mod library_tests;
 #[cfg(test)]
 mod s2_tests;
 #[cfg(test)]
@@ -47,7 +72,7 @@ mod w12_tests;
 #[cfg(test)]
 mod w13_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -245,6 +270,9 @@ pub struct MatGraphEditor {
     pub preview_scene: crate::preview_scene::PreviewContext,
     /// The parked tabs' diagnostics for the Problems panel ([`problems`]).
     problems_cache: problems::ProblemsCache,
+    /// The function library scan: (files epoch, project root, entries), rescanned when either
+    /// changes ([`MatGraphEditor::library`]).
+    library: Option<(u64, Option<PathBuf>, Vec<function_library::LibraryEntry>)>,
 }
 
 type DiagKey = (u64, Option<PathBuf>, u64, u64);
@@ -366,6 +394,21 @@ impl MatGraphEditor {
     #[must_use]
     pub fn dir(&self) -> Option<PathBuf> {
         self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf)
+    }
+
+    /// The function library under the project `root` (or, without a project, the graph's
+    /// folder), scanned again when files were written since, the root changed, or `refresh`.
+    pub fn library(&mut self, root: Option<PathBuf>, refresh: bool) -> &[function_library::LibraryEntry] {
+        let root = root.or_else(|| self.graph_dir());
+        let stale = refresh
+            || !matches!(&self.library, Some((epoch, at, _)) if *epoch == self.files_epoch && *at == root);
+        if stale {
+            let entries = root.as_deref().map(function_library::scan).unwrap_or_default();
+            self.library = Some((self.files_epoch, root, entries));
+        }
+        self.library
+            .as_ref()
+            .map_or(&[], |(_, _, entries)| entries.as_slice())
     }
 
     /// The directory the graph's own files (textures, function files) resolve against: the
@@ -497,6 +540,15 @@ impl MatGraphEditor {
                     self.function_context_graph().as_ref(),
                 ))
             }
+            DocMode::Instance(instance) if !self.doc.graph.layers.is_empty() => {
+                let composed = model::resolved_live(
+                    &self.doc.graph,
+                    self.graph_dir().as_deref(),
+                    self.root.as_deref(),
+                    &self.live_functions(),
+                )?;
+                Ok(model::instance_view(&composed, instance))
+            }
             _ => model::resolved_live(
                 &self.doc.view_graph(),
                 self.graph_dir().as_deref(),
@@ -590,7 +642,13 @@ impl MatGraphEditor {
         let root = self.root.as_deref();
         let DocMode::Function(meta) = &self.doc.mode else {
             let dir = self.graph_dir();
-            let graph = model::resolved_live(&self.doc.view_graph(), dir.as_deref(), root, &live)?;
+            let graph = match &self.doc.mode {
+                DocMode::Instance(instance) if !self.doc.graph.layers.is_empty() => {
+                    let composed = model::resolved_live(&self.doc.graph, dir.as_deref(), root, &live)?;
+                    model::instance_view(&composed, instance)
+                }
+                _ => model::resolved_live(&self.doc.view_graph(), dir.as_deref(), root, &live)?,
+            };
             return Ok(PreviewSource { graph, dir });
         };
         if let Some((graph, dir)) = self.live_caller() {
@@ -626,6 +684,84 @@ impl MatGraphEditor {
             .ok_or_else(|| "the function has no wired output to preview".to_string())?;
         let graph = node_preview::derived_graph(&harness, &first)?;
         Ok(PreviewSource { graph, dir: None })
+    }
+
+    /// Preview source for a specific [`regia_matgraph::LayerPreviewMode`] (`Full`, `Solo(index)`,
+    /// or `Mask(index)`). In `Full` mode, falls back to the base layer when an upper entry fails
+    /// to compose so the viewport keeps showing the base surface.
+    ///
+    /// # Errors
+    ///
+    /// Refused for function tabs, out-of-range layer indices, or when composition fails.
+    pub fn preview_source_for_layer(
+        &self,
+        mode: regia_matgraph::LayerPreviewMode,
+    ) -> Result<PreviewSource, String> {
+        if matches!(mode, regia_matgraph::LayerPreviewMode::Full) {
+            if self.doc.graph.layers.is_empty() || matches!(self.doc.mode, DocMode::Function(_)) {
+                return self.preview_source();
+            }
+            let live = self.live_functions();
+            let dir = self.graph_dir();
+            let root = self.root.as_deref();
+            let mut base_graph = model::with_live_functions(&self.doc.graph, dir.as_deref(), root, &live);
+            let mut read = |path: &str| -> Result<String, String> {
+                let full = model::graph_file_path(dir.as_deref(), root, path)?;
+                std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))
+            };
+            base_graph
+                .resolve_function_files(&mut read)
+                .map_err(|e| e.to_string())?;
+            let (composed, _fallback_errs) =
+                layer_stack::compose_editor_layers_preview(&base_graph, dir.as_deref(), root, &live, mode)
+                    .map_err(|errs| {
+                        errs.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })?;
+            let mut graph = match &self.doc.mode {
+                DocMode::Instance(instance) => model::instance_view(&composed.graph, instance),
+                _ => composed.graph,
+            };
+            if let Some(root) = root {
+                graph.resolve_code_includes(&mut regia_matgraph::code::project_include_reader(root));
+            }
+            return Ok(PreviewSource { graph, dir });
+        }
+        if matches!(self.doc.mode, DocMode::Function(_)) {
+            return Err("layer solo/mask preview is only available on material graphs and instances".into());
+        }
+        let live = self.live_functions();
+        let dir = self.graph_dir();
+        let root = self.root.as_deref();
+        let mut base_graph = model::with_live_functions(&self.doc.graph, dir.as_deref(), root, &live);
+        let mut read = |path: &str| -> Result<String, String> {
+            let full = model::graph_file_path(dir.as_deref(), root, path)?;
+            std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))
+        };
+        base_graph
+            .resolve_function_files(&mut read)
+            .map_err(|e| e.to_string())?;
+        let options = regia_matgraph::LayerComposeOptions {
+            preview: mode,
+            missing_policy: regia_matgraph::MissingLayerPolicy::Error,
+        };
+        let composed = layer_stack::compose_editor_layers(&base_graph, dir.as_deref(), root, &live, &options)
+            .map_err(|errs| {
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
+        let mut graph = match &self.doc.mode {
+            DocMode::Instance(instance) => model::instance_view(&composed.graph, instance),
+            _ => composed.graph,
+        };
+        if let Some(root) = root {
+            graph.resolve_code_includes(&mut regia_matgraph::code::project_include_reader(root));
+        }
+        Ok(PreviewSource { graph, dir })
     }
 
     /// Compile diagnostics of the current document (compiled once per graph change, and again
@@ -723,10 +859,13 @@ impl MatGraphEditor {
         let function = MaterialFunction {
             format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
             name,
-            inputs: vec![regia_matgraph::FunctionInput {
-                name: "x".into(),
-                ty: regia_matgraph::ValueType::Vec3,
-            }],
+            category: String::new(),
+            description: String::new(),
+            expose_to_library: false,
+            inputs: vec![regia_matgraph::FunctionInput::new(
+                "x",
+                regia_matgraph::ValueType::Vec3,
+            )],
             nodes: BTreeMap::from([("x".to_string(), regia_matgraph::Node::Input("x".into()))]),
             outputs: BTreeMap::from([("out".to_string(), "x".to_string())]),
         };
@@ -796,12 +935,10 @@ impl MatGraphEditor {
         parent: &Path,
         saved: bool,
     ) -> Result<(), String> {
-        // A parent that is an instance stands for the graph at the end of its chain (RF-024).
-        let graph_file = hierarchy::chain_graph_file(parent, self.root.as_deref())?.graph;
-        let text = std::fs::read_to_string(&graph_file)
-            .map_err(|e| format!("cannot read the parent {}: {e}", graph_file.display()))?;
-        let graph = MaterialGraph::from_ron(&text)
-            .map_err(|e| format!("cannot load the parent {}: {e}", graph_file.display()))?;
+        // A parent that is an instance stands for the graph at the end of its chain (RF-024),
+        // with the parent instances' overrides as the graph's defaults (ADR-13194).
+        let (chain, graph) = hierarchy::chain_parent_graph(parent, self.root.as_deref())?;
+        let graph_file = chain.graph;
         self.reset_document(
             with_layout(
                 MatGraphDoc::instance(graph, BTreeMap::new(), instance),
@@ -947,7 +1084,8 @@ impl MatGraphEditor {
     }
 
     /// Closes the active document (unsaved edits are dropped: check [`Self::dirty`] first);
-    /// the next tab becomes active. Its undo steps stay on the stack and do nothing.
+    /// the next tab becomes active. Its undo steps leave the shared stack when closed through
+    /// the panel, agent or history flush.
     pub fn close_tab(&mut self) {
         let _ = self.take_active();
         self.revision += 1;
@@ -960,6 +1098,20 @@ impl MatGraphEditor {
         let tab = self.parked.remove(at);
         self.active_tab = at;
         self.put_active(tab);
+    }
+
+    /// Session ids of every currently open document (active and parked tabs).
+    fn live_sessions(&self) -> Vec<u64> {
+        let mut live = Vec::with_capacity(self.parked.len() + usize::from(self.session > 0));
+        if self.session > 0 {
+            live.push(self.session);
+        }
+        for tab in &self.parked {
+            if tab.session > 0 {
+                live.push(tab.session);
+            }
+        }
+        live
     }
 
     /// The document of session `session`: the active one or a parked tab.
@@ -976,6 +1128,11 @@ impl MatGraphEditor {
             _ => None,
         };
         if self.session == session && session > 0 {
+            remap_comment_pins(
+                &mut self.ui.pinned_comments,
+                &self.doc.notes.comments,
+                &doc.notes.comments,
+            );
             self.doc = doc.clone();
             if let Some(parent) = parent_of(self.path.as_deref()) {
                 self.parent_path = Some(parent);
@@ -988,6 +1145,11 @@ impl MatGraphEditor {
             .find(|t| t.session == session && session > 0)
         {
             Some(tab) => {
+                remap_comment_pins(
+                    &mut tab.ui.pinned_comments,
+                    &tab.doc.notes.comments,
+                    &doc.notes.comments,
+                );
                 tab.doc = doc.clone();
                 if let Some(parent) = parent_of(tab.path.as_deref()) {
                     tab.parent_path = Some(parent);
@@ -996,6 +1158,43 @@ impl MatGraphEditor {
             }
             None => false,
         }
+    }
+
+    /// Snapshots every open material-graph tab `(session, path, doc)` (active tab plus parked
+    /// tabs) for cross-file shared-parameter reference scans and undoable refactors.
+    pub(crate) fn open_graph_tabs(&self) -> Vec<(u64, Option<PathBuf>, MatGraphDoc)> {
+        let mut out = Vec::new();
+        if self.session > 0 && matches!(self.doc.mode, DocMode::Graph) {
+            out.push((self.session, self.path.clone(), self.doc.clone()));
+        }
+        for tab in &self.parked {
+            if tab.session > 0 && matches!(tab.doc.mode, DocMode::Graph) {
+                out.push((tab.session, tab.path.clone(), tab.doc.clone()));
+            }
+        }
+        out
+    }
+
+    /// Applies an updated document to the tab matching `session` and bumps `revision` if found.
+    pub(crate) fn apply_tab_doc(&mut self, session: u64, doc: &MatGraphDoc) -> bool {
+        if self.restore_doc_of_session(session, doc) {
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn remap_comment_pins(pins: &mut BTreeSet<usize>, before: &[CommentFrame], after: &[CommentFrame]) {
+    if before.len() != after.len() {
+        *pins = pins
+            .iter()
+            .filter_map(|&index| {
+                let frame = before.get(index)?;
+                after.iter().position(|candidate| candidate == frame)
+            })
+            .collect();
     }
 }
 
@@ -1113,6 +1312,23 @@ impl EditorCommand for MatGraphEdit {
         // the level cannot clear a graph edit the level file does not contain.
         false
     }
+}
+
+/// Drops [`MatGraphEdit`] entries whose session is no longer open in any tab from the shared
+/// [`UndoStack`].
+pub(crate) fn prune_closed(world: &mut World) {
+    let live = world
+        .get_resource::<MatGraphEditor>()
+        .map(MatGraphEditor::live_sessions)
+        .unwrap_or_default();
+    let Some(mut stack) = world.get_resource_mut::<UndoStack>() else {
+        return;
+    };
+    stack.prune(|command| {
+        (command as &dyn std::any::Any)
+            .downcast_ref::<MatGraphEdit>()
+            .is_some_and(|edit| !live.contains(&edit.session))
+    });
 }
 
 /// Applies `change` to a copy of the document; on success the copy becomes current and an
@@ -1895,6 +2111,107 @@ mod tests {
         world.resource_mut::<MatGraphEditor>().save(None).expect("save b");
         let text = std::fs::read_to_string(&b).expect("read b");
         assert!(text.contains("from_b") && !text.contains("from_a"), "{text}");
+    }
+
+    /// Closing or replacing a material graph session drops its undo and redo steps from the shared
+    /// history while keeping steps of tabs that remain open.
+    #[test]
+    fn closed_session_steps_leave_the_shared_history() {
+        let dir = temp_dir("prune-closed-session");
+        let a = dir.join("a.matgraph.ron");
+        let b = dir.join("b.matgraph.ron");
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world.resource_mut::<UndoStack>().mark_saved();
+        for (path, name, value) in [(&a, "from_a", 0.25), (&b, "from_b", 0.75)] {
+            let mut editor = world.get_resource_or_insert_with(MatGraphEditor::default);
+            editor.new_graph(Some(path.clone()));
+            editor
+                .doc
+                .add_node(Some(name), regia_matgraph::Node::Float(value), None)
+                .expect("add");
+            editor.save(None).expect("save");
+        }
+        // Replacing a graph drops both its undo and redo steps on flush.
+        world.resource_mut::<MatGraphEditor>().open(&a).expect("open a");
+        edit(&mut world, "add 1", None, |d| {
+            d.add_node(Some("a1"), regia_matgraph::Node::Time, None)
+                .map(|_| ())
+        })
+        .expect("a1");
+        edit(&mut world, "add 2", None, |d| {
+            d.add_node(Some("a2"), regia_matgraph::Node::Time, None)
+                .map(|_| ())
+        })
+        .expect("a2");
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(
+            (
+                world.resource::<UndoStack>().undo_depth(),
+                world.resource::<UndoStack>().redo_depth(),
+            ),
+            (1, 1)
+        );
+        world.resource_mut::<MatGraphEditor>().open(&b).expect("open b");
+        crate::shared_panel_history::flush(&mut world);
+        let stack = world.resource::<UndoStack>();
+        assert_eq!(
+            (stack.undo_depth(), stack.redo_depth()),
+            (0, 0),
+            "replaced session's undo and redo steps are gone"
+        );
+        assert!(!stack.is_dirty(), "level stays clean");
+
+        // Multi-tab: closing one tab drops only that tab's steps; parked tabs' steps stay.
+        edit(&mut world, "edit b", None, |d| {
+            d.add_node(Some("b1"), regia_matgraph::Node::Time, None)
+                .map(|_| ())
+        })
+        .expect("b1");
+        {
+            let mut editor = world.resource_mut::<MatGraphEditor>();
+            editor.open_tab();
+            editor.new_graph(None);
+        }
+        edit(&mut world, "edit c1", None, |d| {
+            d.add_node(Some("c1"), regia_matgraph::Node::Time, None)
+                .map(|_| ())
+        })
+        .expect("c1");
+        edit(&mut world, "edit c2", None, |d| {
+            d.add_node(Some("c2"), regia_matgraph::Node::Time, None)
+                .map(|_| ())
+        })
+        .expect("c2");
+        assert!(crate::command::undo_world(&mut world));
+        crate::shared_panel_history::flush(&mut world);
+        assert_eq!(
+            (
+                world.resource::<UndoStack>().undo_depth(),
+                world.resource::<UndoStack>().redo_depth(),
+            ),
+            (2, 1),
+            "both open tabs keep their steps"
+        );
+        world.resource_mut::<MatGraphEditor>().close_tab();
+        crate::shared_panel_history::flush(&mut world);
+        let stack = world.resource::<UndoStack>();
+        assert_eq!(
+            (stack.undo_depth(), stack.redo_depth()),
+            (1, 0),
+            "closed tab's steps leave while the remaining tab's step stays"
+        );
+        assert!(crate::command::undo_world(&mut world));
+        assert!(
+            !world
+                .resource::<MatGraphEditor>()
+                .doc
+                .graph
+                .nodes
+                .contains_key("b1"),
+            "undo reverts the remaining tab's edit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,9 +1,7 @@
 # Integer local avoidance
 
 `regia_detsim::avoid` chooses an XZ velocity from integer disc snapshots. Positions
-and radii are millimeters; velocities are millimeters per second. The Stage A
-kernel and seven source tests come from the owner's `ir-sim/src/pathing/avoid.rs`,
-commit `d6ed37677` (`regia-absorb-1`, ADR-8012 and ADR-8150).
+and radii are millimeters; velocities are millimeters per second.
 
 ## Host integration
 
@@ -195,20 +193,20 @@ The acceptance test compares exact head-on velocities and a 2048-case corpus
 hash computed from the unmodified source. A mismatch is a sim compatibility
 failure. Do not update the expected hash to accommodate a numerical change.
 
-DO27 replaces its avoidance module imports with `regia_detsim::avoid` on its own
+A partner game replaces its avoidance module imports with `regia_detsim::avoid` on its own
 branch, retaining its meter-to-millimeter conversion points and candidate query.
-Use the defaults first. Before deleting its copy, DO27 runs the original seven
+Use the defaults first. Before deleting its copy, a partner game runs the original seven
 avoidance tests and its full simulation pins: the Switchbacks tunnel checksum
 `0xbd96_cd18_09dc_958d`, prediction without a vertical jump, short determinism fuzz
-fixtures, and the 3600-tick two-seat replay hash. Only DO27 can run those pins;
+fixtures, and the 3600-tick two-seat replay hash. Only a partner game can run those pins;
 they are not implied by the isolated kernel test. Numeric repairs belong to the
 Stage B re-pin process.
 
-DO27 switch to the scratch form (ADR-8377): replace per-call
+Partner switch to the scratch form (ADR-8377): replace per-call
 `orca_velocity`/`orca_velocity_with_settings` calls in its avoidance callers with
 one `OrcaScratch` per crowd step and `orca_velocity_into`; optionally gather
 neighbors with `orca_velocity_indexed` from the shared spatial index using the
-same look distance. DO27's inputs are inside the domain (world extent well under
+same look distance. A partner game's inputs are inside the domain (world extent well under
 ±2,147 km, hull speeds under 1,048 m/s, radii under 65 m, default settings, cap
 8), so its pins must not move. Confirm with a debug soak asserting
 `OrcaInput::validate` is `Ok` for every call (or `stats().out_of_domain == 0`),

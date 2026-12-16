@@ -19,7 +19,7 @@ only (ADR-009); there are no hosted Windows runners.
 
 Vulkan is the default adapter. DX12 is in the same adapter list after the Vulkan entries. `REGIA_GPU_INDEX` or `REGIA_GPU_NAME` selects a DX12 adapter when the machine has one. A pass on a machine with no DX12 hardware adapter still records that run as `unreachable` (`BLOCKED`). The sections below are the acceptance history and the checks that do not need the Windows machine.
 
-`CursorGrab::Locked` is requested as Confined on Windows, because that is the grab winit applies there. Confined stays Confined. Spec 11: only the primary window becomes an operating-system window (ADR-2252).
+`CursorGrab::Locked` is requested as Confined on Windows, because that is the grab winit applies there. Confined stays Confined. Spec 11: every `Window` entity becomes an operating-system window, the same as on Linux (ADR-14074).
 
 ## What is checked without a Windows machine
 

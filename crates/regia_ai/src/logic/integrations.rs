@@ -66,17 +66,21 @@ pub const INTEGRATION_ACTIONS: [LogicActionTemplate; 3] = [
 
 /// The other task paths the engine's plugins register, `(path, parameters)`: the blackboard-driven
 /// move leaf `crate::AiPlugin` registers ([`crate::MOVE_TO_TASK`], ADR-8293; its inputs are
-/// blackboard keys, not parameters), and from `regia::logic_bridge::register_tasks` the Lua call
+/// blackboard keys, not parameters), its scene entity reference action
+/// ([`super::RESOLVE_ENTITY_TASK`], ADR-14363), and from `regia::logic_bridge::register_tasks` the Lua call
 /// action (feature `lua`) and the match-rules tasks. An editor that does not run those plugins knows
 /// them by this list; a test in the umbrella crate checks it against a registry they filled.
-pub const ENGINE_TASKS: [(&str, &[&str]); 7] = [
+pub const ENGINE_TASKS: [(&str, &[&str]); 10] = [
     (crate::MOVE_TO_TASK, &[]),
+    (super::RESOLVE_ENTITY_TASK, &["guid", "into"]),
     ("logic::CallLua", &["mod", "function"]),
     ("rules::AddScore", &["points", "team", "seat", "entity"]),
     ("rules::EndMatch", &["team", "reason"]),
     ("rules::SetTeam", &["team", "entity"]),
     ("rules::SetSpawnEnabled", &["entity", "on"]),
     ("rules::LockObjective", &["id", "on"]),
+    ("logic::SetEffectInput", &["input", "value", "blend_s", "target"]),
+    ("logic::ClearEffectInput", &["input", "target"]),
 ];
 
 /// The integration template for `task`, if it is one.

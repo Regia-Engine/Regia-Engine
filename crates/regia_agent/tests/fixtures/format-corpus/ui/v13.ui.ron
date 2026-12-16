@@ -1,0 +1,28 @@
+// `.ui.ron` v13 (ADR-14598): a list's authored selection and a text input's named filter.
+(
+    version: 13,
+    root: (
+        name: "loadout",
+        style: (direction: column, gap: (8, 8)),
+        children: [
+            // The two-element list still reads: no selection is spawned.
+            (name: "plain", style: (size: (240, 120)), widget: list(20, 24.0)),
+            (
+                name: "weapons",
+                style: (size: (240, 120)),
+                widget: list(20, 24.0, (mode: single, selected: [4])),
+            ),
+            (
+                name: "perks",
+                style: (size: (240, 120)),
+                widget: list(8, 24.0, (mode: multi, selected: [0, 2, 5])),
+            ),
+            (
+                name: "code",
+                style: (size: (120, 32)),
+                widget: text_input("Code", false, (max_chars: 6, filter: named("hex"))),
+            ),
+            (name: "tag", style: (size: (120, 32)), widget: text_input("Tag", false, (filter: named("clan_tag")))),
+        ],
+    ),
+)

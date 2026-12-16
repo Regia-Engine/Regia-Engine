@@ -336,7 +336,7 @@ mod tests {
     use super::*;
     use crate::cdlod::{MinMaxPyramid, select_nodes};
 
-    /// 1025² over 320 m (0.31 m texels): rolling ground with decimetre crust, like the DO27
+    /// 1025² over 320 m (0.31 m texels): rolling ground with decimetre crust, like the partner game
     /// plains scatter sits on.
     fn plain() -> TerrainMap {
         let n = 1025u32;

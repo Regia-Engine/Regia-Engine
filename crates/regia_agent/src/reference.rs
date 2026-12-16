@@ -218,7 +218,7 @@ mod enabled {
     /// on (it is incremental: mesh data is copied once per key), so later traces see the
     /// host's latest frame. When nothing was exported yet, the extracted frame is drawn once
     /// offscreen to record it.
-    fn current_export(
+    pub(crate) fn current_export(
         world: &mut World,
         width: u32,
         height: u32,
@@ -243,12 +243,19 @@ mod enabled {
                     ) {
                         (Some(device), Some(extracted)) if extracted.is_renderable() => {
                             let view = extracted.window_views().first().map_or(0, |(i, _)| *i);
-                            runtime.0.set_outdoor(extracted.outdoor.clone());
-                            runtime.0.set_valley_mist(extracted.valley_mist.clone());
-                            runtime
-                                .0
-                                .set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
-                            runtime.0.set_interior_scene(extracted.enclosure.clone());
+                            // Every side table the window frame hands over, the outdoor portals
+                            // among them, so the export records the frame the window would draw.
+                            regia_render::runtime::sync_view_tables(
+                                &mut runtime.0,
+                                extracted,
+                                regia_render::runtime::ViewTables {
+                                    overrides: world.get_resource::<regia_render::ExtractedRenderOverrides>(),
+                                    scalar_overlays: world
+                                        .get_resource::<regia_render::ExtractedScalarOverlays>(),
+                                    shading: world.get_resource::<regia_render::ExtractedMaterialShading>(),
+                                    skinning: world.get_resource::<regia_render::ExtractedSkinning>(),
+                                },
+                            );
                             let frame = extracted.frame_scene(view, width, height);
                             runtime.0.render_offscreen(device, &frame).map_err(|e| {
                                 RpcError::internal(format!("offscreen render for the export failed: {e}"))
@@ -1417,7 +1424,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// DO27's Bore Twelve report: an airless level traced black and without its meshes. An ECS
+    /// A partner game's Bore Twelve report: an airless level traced black and without its meshes. An ECS
     /// world on an airless planet with Jupiter in the sky and two boxes on a slab: the
     /// `current` trace goes through the renderer's export (both boxes and the ground are in
     /// it), takes the level's sun, sky body and stars, and is lit.
@@ -1435,11 +1442,7 @@ mod tests {
             regia_app::MinimalPlugins,
             regia_render::RenderPlugin { headless: true },
         ));
-        app.insert_resource(Environment {
-            ibl: true,
-            ambient_lux: 0.0,
-            double_sided: false,
-        });
+        app.insert_resource(Environment::new(true, 0.0));
         app.insert_resource(LevelSettings {
             atmosphere: LevelAtmosphere {
                 preset: AtmospherePreset::Airless,
@@ -1757,5 +1760,22 @@ mod denoise_tests {
             "{cmp}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "reference-trace"))]
+mod export_portal_tests {
+    /// ADR-14135: the offscreen draw that records the first export hands the shared draw (the
+    /// terrain) the frame's outdoor portal list, as the window frame does: with the eye in a tube
+    /// sealed behind its only mouth, every prepare holds a list that restricts the eye and has no
+    /// frustum. Without the list the export would draw the outdoors the window frame culls.
+    #[test]
+    fn the_export_draw_hands_the_shared_draw_the_outdoor_portals() {
+        let Some((mut app, seen)) = crate::portal_probe::sealed_tube_app() else {
+            return;
+        };
+        let export = super::enabled::current_export(app.world_mut(), 64, 48, true).expect("export");
+        assert!(export.is_some(), "the draw recorded an export");
+        crate::portal_probe::assert_sealed_list_held(&seen);
     }
 }

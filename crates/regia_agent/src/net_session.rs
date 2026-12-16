@@ -415,7 +415,9 @@ pub fn sim_clients(world: &mut World, params: &Value) -> Result<Value, RpcError>
 }
 
 /// The `net.stats` result for a session: one row per loopback or simulated client plus the
-/// overlay text lines (spec 77 § 10.2). Shared with the editor's play-in-editor methods.
+/// overlay text lines (spec 77 § 10.2), and on a datagram client the backward steps of its
+/// server-tick estimate (`clock_steps_back`, `null` elsewhere). Shared with the editor's
+/// play-in-editor methods.
 #[must_use]
 pub fn stats_value(session: &NetSession) -> Value {
     let rows = session.connection_stats();
@@ -425,6 +427,7 @@ pub fn stats_value(session: &NetSession) -> Value {
         "now_ms": session.now_ms(),
         "connections": rows,
         "lines": lines,
+        "clock_steps_back": session.clock_steps_back(),
     })
 }
 
@@ -440,7 +443,8 @@ pub fn traffic_value(session: &NetSession) -> Value {
     })
 }
 
-/// `net.stats`: the stats overlay rows (server sessions; a client or idle session has none).
+/// `net.stats`: the stats overlay rows (server sessions; a client or idle session has none) and a
+/// datagram client's `clock_steps_back`.
 pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(stats_value(session(world)?))
 }

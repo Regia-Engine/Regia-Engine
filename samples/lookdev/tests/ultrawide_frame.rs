@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT-0
 //! One frame at the 3840×1600 ultrawide resolution.
 
-use lookdev::do27_bench::ULTRAWIDE;
+use lookdev::partner_bench::ULTRAWIDE;
 use lookdev::ultrawide;
 
 #[test]

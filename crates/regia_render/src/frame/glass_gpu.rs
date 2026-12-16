@@ -121,11 +121,20 @@ impl GlassPipes {
         // under either forward module, so both keys share one set. It keeps the full module under
         // either studio key too (ADR-2308), and composes the frame's per-frame blocks as the glass
         // family fits them (ADR-10861; idempotent on a key [`PipelineKey::for_family`] made).
+        let family_extras = crate::family_extras(key.extras, crate::ForwardFamily::Glass).0;
+        // Glass never compiles `fs_transmit_add` (`FORWARD_NO_PANE_TRACE`, ADR-10861), so in
+        // per-frame mode both reflection-occlusion states build identical pipelines and share one
+        // key (keeping `ForwardExtras::ALL` untouched in full mode).
+        let extras = if family_extras == crate::ForwardExtras::ALL {
+            family_extras
+        } else {
+            family_extras.without(crate::ForwardExtras::PANE_TRACE)
+        };
         let key = PipelineKey {
             sun_rt: false,
             studio_off: false,
             restir_di: false,
-            extras: crate::family_extras(key.extras, crate::ForwardFamily::Glass).0,
+            extras,
             ..key
         };
         if let (Some(set), Some(bgl)) = (self.sets.get(&key), self.bgl.as_ref()) {

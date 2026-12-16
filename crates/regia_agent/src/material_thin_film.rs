@@ -56,6 +56,64 @@ pub(crate) fn film_json(material: &CpuMaterial) -> Value {
     })
 }
 
+/// Why the forward pass leaves this material's authored dielectric specular out of the draw
+/// (`null` when it applies): the skin and eye models derive their own specular, an emissive-only
+/// draw evaluates no light, and the transmission and material-graph paths keep the IOR-derived
+/// reflectance. `forward_trim` is whether the process composes the Adreno forward trim
+/// (`FORWARD_TRIM`, ADR-14924), which leaves the authored block out of every draw.
+fn specular_unsupported(material: &CpuMaterial, model: &str, forward_trim: bool) -> Value {
+    if material.surface_graph.is_some() {
+        json!("material_graph")
+    } else if material.transmission > 0.0 {
+        json!("transmissive")
+    } else if model != "standard" {
+        json!(model)
+    } else if forward_trim {
+        json!("adreno_forward_trim")
+    } else {
+        Value::Null
+    }
+}
+
+/// The authored `KHR_materials_specular` and `KHR_materials_sheen` of one material and whether
+/// the draw uses them (`model` is the shading model's name, `standard` without a component).
+/// `dielectric_f0` / `dielectric_f90` are the Khronos reflectance the factors resolve to at the
+/// material's IOR; a map is reported through `map_unsampled`, as the factors are what is drawn.
+pub(crate) fn response_json(material: &CpuMaterial, model: &str) -> Value {
+    response_json_for(
+        material,
+        model,
+        regia_render::shader_workarounds::sun_shadow_pcf_only(),
+    )
+}
+
+/// [`response_json`] for a process that does (`forward_trim`) or does not compose the Adreno
+/// forward trim; the trim always comes with the sun-shadow workaround.
+fn response_json_for(material: &CpuMaterial, model: &str, forward_trim: bool) -> Value {
+    let specular = material.specular;
+    let reason = specular_unsupported(material, model, forward_trim);
+    let sheen = material.sheen;
+    json!({
+        "specular": {
+            "authored": !specular.is_default(),
+            "active": !specular.is_default() && reason.is_null(),
+            "unsupported": reason,
+            "factor": specular.factor,
+            "color": specular.color,
+            "dielectric_f0": regia_render::dielectric_response::dielectric_f0(material.ior, &specular),
+            "dielectric_f90": regia_render::dielectric_response::dielectric_f90(&specular),
+            "map_unsampled": specular.map_unsampled,
+        },
+        "sheen": {
+            "authored": sheen.is_on(),
+            "active": sheen.is_on() && model != "eye",
+            "color": sheen.color,
+            "roughness": sheen.roughness,
+            "map_unsampled": sheen.map_unsampled,
+        },
+    })
+}
+
 /// `material.thin_film { entity }`: the entity's film, plus the last frame's `renderer` counts
 /// (`null` without a renderer).
 pub fn get(world: &World, params: &Value) -> Result<Value, RpcError> {
@@ -66,6 +124,10 @@ pub fn get(world: &World, params: &Value) -> Result<Value, RpcError> {
     let mut out = film_json(&renderer.material);
     if let Value::Object(map) = &mut out {
         map.insert("entity".into(), json!(entity.to_bits()));
+        let model = world
+            .get::<regia_render::shading_model::MaterialShading>(entity)
+            .map_or("standard", |s| s.model.name());
+        map.insert("response".into(), response_json(&renderer.material, model));
         let stats = world
             .get_resource::<regia_render::RuntimeRenderer>()
             .map_or(Value::Null, |r| {
@@ -162,6 +224,64 @@ mod tests {
                 before
             );
         }
+    }
+
+    #[test]
+    fn the_response_reports_the_authored_specular_and_sheen_in_use() {
+        let material = CpuMaterial {
+            specular: regia_render::SpecularFactors {
+                factor: 0.4,
+                color: [1.0, 0.5, 0.25],
+                map_unsampled: true,
+            },
+            sheen: regia_render::SheenFactors {
+                color: [0.8, 0.7, 0.6],
+                roughness: 0.3,
+                map_unsampled: false,
+            },
+            ..CpuMaterial::default()
+        };
+        let (world, entity, _) = world_with_mesh(material);
+        let out = get(&world, &json!({ "entity": entity.to_bits() })).expect("get");
+        let response = &out["response"];
+        assert_eq!(response["specular"]["authored"], json!(true));
+        assert_eq!(response["specular"]["active"], json!(true));
+        assert_eq!(response["specular"]["map_unsampled"], json!(true));
+        assert!((response["specular"]["dielectric_f90"].as_f64().expect("f90") - 0.4).abs() < 1e-6);
+        let f0 = response["specular"]["dielectric_f0"][0].as_f64().expect("f0");
+        assert!((f0 - 0.016).abs() < 1e-6, "{f0}");
+        assert_eq!(response["sheen"]["authored"], json!(true));
+        assert_eq!(response["sheen"]["active"], json!(true));
+    }
+
+    #[test]
+    fn the_adreno_forward_trim_reports_the_authored_specular_unsupported() {
+        let material = CpuMaterial {
+            specular: regia_render::SpecularFactors {
+                factor: 0.4,
+                color: [1.0, 0.5, 0.25],
+                map_unsampled: false,
+            },
+            ..CpuMaterial::default()
+        };
+        let trimmed = response_json_for(&material, "standard", true);
+        assert_eq!(trimmed["specular"]["active"], json!(false));
+        assert_eq!(trimmed["specular"]["unsupported"], json!("adreno_forward_trim"));
+        let full = response_json_for(&material, "standard", false);
+        assert_eq!(full["specular"]["active"], json!(true));
+        assert_eq!(full["specular"]["unsupported"], Value::Null);
+        // A reason of the material's own comes first.
+        let skin = response_json_for(&material, "skin", true);
+        assert_eq!(skin["specular"]["unsupported"], json!("skin"));
+    }
+
+    #[test]
+    fn a_plain_material_reports_no_authored_response() {
+        let (world, entity, _) = world_with_mesh(CpuMaterial::default());
+        let out = get(&world, &json!({ "entity": entity.to_bits() })).expect("get");
+        assert_eq!(out["response"]["specular"]["authored"], json!(false));
+        assert_eq!(out["response"]["specular"]["active"], json!(false));
+        assert_eq!(out["response"]["sheen"]["authored"], json!(false));
     }
 
     fn world_with_mesh(material: CpuMaterial) -> (World, Entity, Arc<CpuMaterial>) {

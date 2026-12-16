@@ -1,0 +1,14 @@
+// car-bump-strip: the proving launch over the bump strip. Drivers notice how hard the suspension
+// compresses and how the bumps cost speed. Limits: ADR-14792.
+(
+    format_version: 1,
+    alignment: SameTicks,
+    channels: {
+        "speed": (abs: 0.1, rel: 0.01),
+    },
+    metrics: [
+        (name: "peak_compression", kind: Peak, channel: "wheel0.compression", abs: 0.0005, rel: 0.02),
+        (name: "peak_wheel_load", kind: Peak, channel: "wheel0.load", abs: 0.0, rel: 0.02),
+        (name: "final_speed", kind: Final, channel: "speed", abs: 0.0, rel: 0.01),
+    ],
+)

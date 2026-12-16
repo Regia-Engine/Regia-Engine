@@ -37,6 +37,8 @@ fn labeled(name: &str, from: usize, to: usize) -> AnimationClip {
     clip.curves.push(NamedCurve {
         name: contact_curve_name("foot_l"),
         curve: contact_curve(&times, &labels),
+        pre: Default::default(),
+        post: Default::default(),
     });
     clip
 }

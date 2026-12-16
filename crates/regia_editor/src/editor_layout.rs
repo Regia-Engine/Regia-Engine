@@ -154,6 +154,12 @@ pub const BUILT_IN_PANELS: &[Panel] = &[
     Panel::ConsoleVars,
     Panel::ApiReference,
     Panel::SpriteClip,
+    Panel::SharedMaterialValues,
+    Panel::UvEditor,
+    Panel::Sessions,
+    Panel::RenderQueue,
+    Panel::TagManager,
+    Panel::PhysicsRecorder,
 ];
 
 impl Panel {
@@ -245,6 +251,12 @@ impl Panel {
             Self::ConsoleVars => "console_vars",
             Self::ApiReference => "api_reference",
             Self::SpriteClip => "sprite_clip",
+            Self::SharedMaterialValues => "shared_material_values",
+            Self::UvEditor => "uv_editor",
+            Self::Sessions => "sessions",
+            Self::RenderQueue => "render_queue",
+            Self::TagManager => "tag_manager",
+            Self::PhysicsRecorder => "physics_recorder",
         }
     }
 
@@ -491,22 +503,42 @@ fn clamp_axis(pos: f32, size: f32, screen: f32, min: f32, default: f32) -> (f32,
     (at.clamp(0.0, avail - size), size)
 }
 
-/// A restored floating window's first panel and its saved rectangle `(x, y, width, height)`.
+/// A restored floating window's panel identity and its saved rectangle `(x, y, width, height)`.
 type RestoredRect = (Panel, (f32, f32, f32, f32));
 
 std::thread_local! {
-    /// Saved rectangles of the floating windows the last restores made, by the window's first
-    /// panel (ADR-7821; at most one per panel).
+    /// Saved rectangles of restored windows by each tab identity, retained until placement
+    /// consumes that tab's entry (ADR-7821; at most one per panel).
     static RESTORED_RECTS: std::cell::RefCell<Vec<RestoredRect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn remember_restored_rect(first: Panel, rect: (f32, f32, f32, f32)) {
+/// Matches two panels by stable identity (for utility panels, by definition id so a placeholder
+/// placed during layout restore matches the loaded tab after its title resolves).
+fn same_panel_identity(a: Panel, b: Panel) -> bool {
+    match (a, b) {
+        (Panel::UtilityPanel(id_a, _), Panel::UtilityPanel(id_b, _)) => id_a == id_b,
+        _ => a == b,
+    }
+}
+
+pub(crate) fn remember_restored_rect(first: Panel, rect: (f32, f32, f32, f32)) {
     RESTORED_RECTS.with(|rects| {
         let mut rects = rects.borrow_mut();
-        rects.retain(|(panel, _)| *panel != first);
+        rects.retain(|(panel, _)| !same_panel_identity(*panel, first));
         rects.push((first, rect));
     });
+}
+
+/// A restored rectangle remains available for a panel hidden before its first draw.
+pub(crate) fn restored_rect(first: Panel) -> Option<(f32, f32, f32, f32)> {
+    RESTORED_RECTS.with(|rects| {
+        rects
+            .borrow()
+            .iter()
+            .find(|(panel, _)| same_panel_identity(*panel, first))
+            .map(|(_, rect)| *rect)
+    })
 }
 
 /// The saved rectangle `(x, y, width, height)` (points, relative to the main window) of the
@@ -516,7 +548,9 @@ fn remember_restored_rect(first: Panel, rect: (f32, f32, f32, f32)) {
 pub fn take_restored_rect(first: Panel) -> Option<(f32, f32, f32, f32)> {
     RESTORED_RECTS.with(|rects| {
         let mut rects = rects.borrow_mut();
-        let at = rects.iter().position(|(panel, _)| *panel == first)?;
+        let at = rects
+            .iter()
+            .position(|(panel, _)| same_panel_identity(*panel, first))?;
         Some(rects.swap_remove(at).1)
     })
 }
@@ -968,25 +1002,27 @@ impl LayoutDoc {
                 .and_then(|id| panel_of_tab(id))
                 .and_then(|p| panels.iter().position(|q| *q == p))
                 .unwrap_or(0);
-            let first = panels.first().copied();
+            let rect = window.rect.map(|(x, y, w, h)| {
+                let (pos, size) = clamp_window([x, y], [w, h], [f32::MAX, f32::MAX]);
+                (pos[0], pos[1], size[0], size[1])
+            });
+            if let Some(rect) = rect {
+                // A profile can hide every tab before this window draws. Each tab retains the
+                // pending rectangle so the last hidden tab can recreate the same window.
+                for panel in &panels {
+                    remember_restored_rect(*panel, rect);
+                }
+            }
             let index = dock.add_window(panels);
             if let Some(egui_dock::Surface::Window(tree, _)) = dock.get_surface_mut(index)
                 && let Node::Leaf(leaf) = &mut tree[NodeIndex::root()]
             {
                 leaf.active = TabIndex(shown);
             }
-            if let Some((x, y, w, h)) = window.rect
+            if let Some((x, y, w, h)) = rect
                 && let Some(state) = dock.get_window_state_mut(index)
             {
-                let (pos, size) = clamp_window([x, y], [w, h], [f32::MAX, f32::MAX]);
-                // An OS window (ADR-7821) opens where it was: egui_dock keeps the queued position
-                // private, so the window's first panel keys it for `take_restored_rect`.
-                if let Some(first) = first {
-                    remember_restored_rect(first, (pos[0], pos[1], size[0], size[1]));
-                }
-                state
-                    .set_position(egui::pos2(pos[0], pos[1]))
-                    .set_size(egui::vec2(size[0], size[1]));
+                state.set_position(egui::pos2(x, y)).set_size(egui::vec2(w, h));
             }
         }
         report.utility = seen
@@ -1071,33 +1107,180 @@ fn node_at(tree: &egui_dock::Tree<Panel>, index: NodeIndex, depth: usize) -> Opt
     }
 }
 
-/// A cheap fingerprint of the dock (main surface node kinds, fractions, tabs, shown tabs, and the
-/// floating windows' tabs; their rectangles are [`rects_fingerprint`]) that
-/// allocates nothing, so the shell can tell each frame whether the layout changed.
+/// Hashes `panel` as a layout names it, by tab id: a utility panel by its definition id, without
+/// the title that resolves after the restore.
+fn hash_tab_id(panel: &Panel, hasher: &mut impl std::hash::Hasher) {
+    match panel {
+        Panel::UtilityPanel(id, _) => (0u8, id).hash(hasher),
+        other => (1u8, other.id()).hash(hasher),
+    }
+}
+
+/// The tab groups of `tree`, in tree order.
+fn tree_leaves(tree: &egui_dock::Tree<Panel>) -> impl Iterator<Item = &[Panel]> {
+    tree.iter().filter_map(|node| match node {
+        Node::Leaf(leaf) => Some(leaf.tabs.as_slice()),
+        _ => None,
+    })
+}
+
+/// Hashes the tabs a layout saves among `tabs`, in order behind their count. Returns whether there
+/// are any.
+fn hash_saved_list<'a>(
+    tabs: impl Iterator<Item = &'a Panel> + Clone,
+    hasher: &mut impl std::hash::Hasher,
+) -> bool {
+    let count = tabs.clone().filter(|tab| saved_tab(tab)).count();
+    if count == 0 {
+        return false;
+    }
+    (0u8, count).hash(hasher);
+    for tab in tabs.filter(|tab| saved_tab(tab)) {
+        hash_tab_id(tab, hasher);
+    }
+    true
+}
+
+/// Hashes the tabs a layout saves in the groups of `tree` as one flat list, as a layout saves a
+/// floating window. Returns whether there are any.
+fn hash_saved_window(tree: &egui_dock::Tree<Panel>, hasher: &mut impl std::hash::Hasher) -> bool {
+    let count: usize = tree_leaves(tree)
+        .map(|tabs| tabs.iter().filter(|tab| saved_tab(tab)).count())
+        .sum();
+    if count == 0 {
+        return false;
+    }
+    (0u8, count).hash(hasher);
+    for tabs in tree_leaves(tree) {
+        for tab in tabs {
+            if saved_tab(tab) {
+                hash_tab_id(tab, hasher);
+            }
+        }
+    }
+    true
+}
+
+/// Whether a layout keeps anything of the node at `index`: a saved tab in its group or below it.
+fn keeps_saved(tree: &egui_dock::Tree<Panel>, index: NodeIndex) -> bool {
+    if index.0 >= tree.len() {
+        return false;
+    }
+    match &tree[index] {
+        Node::Empty => false,
+        Node::Leaf(leaf) => leaf.tabs.iter().any(saved_tab),
+        Node::Horizontal(_) | Node::Vertical(_) => {
+            keeps_saved(tree, index.left()) || keeps_saved(tree, index.right())
+        }
+    }
+}
+
+/// Hashes what a layout keeps of the split at `index`: both children under the split's axis and
+/// fraction, or the one child that keeps something, hashed as if the split was not there (a layout
+/// drops a one-child split). Returns whether it kept anything.
+fn hash_saved_split(
+    tree: &egui_dock::Tree<Panel>,
+    index: NodeIndex,
+    axis: u8,
+    fraction: f32,
+    hasher: &mut impl std::hash::Hasher,
+) -> bool {
+    let (left, right) = (index.left(), index.right());
+    let has_left = keeps_saved(tree, left);
+    let has_right = keeps_saved(tree, right);
+    match (has_left, has_right) {
+        (true, true) => {
+            (axis, fraction.to_bits()).hash(hasher);
+            hash_saved_node(tree, left, hasher);
+            hash_saved_node(tree, right, hasher);
+            true
+        }
+        (true, false) => hash_saved_node(tree, left, hasher),
+        (false, true) => hash_saved_node(tree, right, hasher),
+        (false, false) => false,
+    }
+}
+
+/// Hashes what a layout keeps of the node at `index` (the tree [`LayoutDoc::from_dock_with`]
+/// writes). Returns whether it kept anything: an empty node and a group without a saved tab keep
+/// nothing.
+fn hash_saved_node(
+    tree: &egui_dock::Tree<Panel>,
+    index: NodeIndex,
+    hasher: &mut impl std::hash::Hasher,
+) -> bool {
+    if index.0 >= tree.len() {
+        return false;
+    }
+    match &tree[index] {
+        Node::Empty => false,
+        Node::Leaf(leaf) => hash_saved_list(leaf.tabs.iter(), hasher),
+        Node::Horizontal(split) => hash_saved_split(tree, index, 1u8, split.fraction, hasher),
+        Node::Vertical(split) => hash_saved_split(tree, index, 2u8, split.fraction, hasher),
+    }
+}
+
+/// A cheap fingerprint of what a saved layout keeps of `dock` ([`LayoutDoc::from_dock_with`] minus
+/// the shown tabs and the window rectangles, which are [`rects_fingerprint`]): the main surface's
+/// tree of saved tabs and the floating windows' saved tabs. A tab a layout never saves (an
+/// extension panel, a game view) and the tab a group shows do not count, so neither a play session
+/// nor a clicked tab is a layout edit; use [`dock_extras_fingerprint`] for those. Allocates nothing.
 #[must_use]
 pub fn dock_fingerprint(dock: &DockState<Panel>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for (i, node) in dock.main_surface().iter().enumerate() {
-        match node {
-            Node::Empty => continue,
-            Node::Leaf(leaf) => {
-                (i, 0u8, leaf.active.0).hash(&mut hasher);
-                for tab in &leaf.tabs {
-                    tab.hash(&mut hasher);
-                }
-            }
-            Node::Horizontal(split) => (i, 1u8, split.fraction.to_bits()).hash(&mut hasher),
-            Node::Vertical(split) => (i, 2u8, split.fraction.to_bits()).hash(&mut hasher),
-        }
-    }
+    hash_saved_node(dock.main_surface(), NodeIndex::root(), &mut hasher);
     for surface in dock.iter_surfaces() {
         if let egui_dock::Surface::Window(tree, _) = surface {
-            for node in tree.iter() {
-                if let Node::Leaf(leaf) = node {
-                    (3u8, leaf.active.0).hash(&mut hasher);
-                    for tab in &leaf.tabs {
-                        tab.hash(&mut hasher);
-                    }
+            let mut window = std::collections::hash_map::DefaultHasher::new();
+            if hash_saved_window(tree, &mut window) {
+                (3u8, window.finish()).hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Hashes what a layout does not keep of one tab group: the tab it shows, and where the tabs a
+/// layout never saves sit among the saved ones. Saved tabs use placeholders because
+/// [`dock_fingerprint`] has their ids; utility titles remain here for dock cache refreshes.
+fn hash_group_extras(node: usize, tabs: &[Panel], active: usize, hasher: &mut impl std::hash::Hasher) {
+    (node, active, tabs.len()).hash(hasher);
+    for tab in tabs {
+        if let Panel::UtilityPanel(_, title) = tab {
+            (2u8, title).hash(hasher);
+        } else if saved_tab(tab) {
+            0u8.hash(hasher);
+        } else {
+            (1u8, tab).hash(hasher);
+        }
+    }
+}
+
+/// A cheap fingerprint of what the dock shows beyond what a saved layout keeps: every group's shown
+/// tab and the place of its unsaved tabs (extension panels, game views), on the main surface and in
+/// the floating windows, including split kinds and fractions. Combined with [`dock_fingerprint`]
+/// it tracks saved and transient tab membership, selection and split structure; window positions
+/// are tracked separately by [`rects_fingerprint`]. Allocates nothing.
+#[must_use]
+pub fn dock_extras_fingerprint(dock: &DockState<Panel>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (node, leaf) in dock.main_surface().iter().enumerate() {
+        match leaf {
+            Node::Leaf(leaf) => hash_group_extras(node, &leaf.tabs, leaf.active.0, &mut hasher),
+            Node::Horizontal(split) => (node, 4u8, split.fraction.to_bits()).hash(&mut hasher),
+            Node::Vertical(split) => (node, 5u8, split.fraction.to_bits()).hash(&mut hasher),
+            Node::Empty => {}
+        }
+    }
+    for (index, surface) in dock.iter_surfaces_indexed() {
+        if let egui_dock::Surface::Window(tree, _) = surface {
+            for (node, leaf) in tree.iter().enumerate() {
+                (3u8, index.0).hash(&mut hasher);
+                match leaf {
+                    Node::Leaf(leaf) => hash_group_extras(node, &leaf.tabs, leaf.active.0, &mut hasher),
+                    Node::Horizontal(split) => (node, 4u8, split.fraction.to_bits()).hash(&mut hasher),
+                    Node::Vertical(split) => (node, 5u8, split.fraction.to_bits()).hash(&mut hasher),
+                    Node::Empty => {}
                 }
             }
         }
@@ -1137,7 +1320,8 @@ impl LayoutSource {
 pub struct LayoutSnapshot {
     /// The current layout.
     pub doc: LayoutDoc,
-    /// [`dock_fingerprint`] of it.
+    /// [`dock_fingerprint`] of the dock, its [`dock_extras_fingerprint`], its window rectangles
+    /// ([`rects_fingerprint`]) and the panel instance states, combined.
     pub fingerprint: u64,
     /// Where it came from.
     pub source: LayoutSource,
@@ -1192,8 +1376,12 @@ pub enum LayoutRequest {
     Apply(LayoutDoc),
     /// Re-read the project's (or the user's) saved layout.
     Reload,
-    /// Bring a panel's tab forward (adding it when closed).
+    /// Bring a panel's tab forward (adding it when closed, restoring its last hidden slot when one
+    /// is remembered).
     Open(Panel),
+    /// Hide (close) a panel's tab while remembering its exact dock slot so opening it again puts it
+    /// back there (ADR-14111).
+    Hide(Panel),
     /// Save the shown layout into the project.
     SaveProject,
     /// Save the shown layout as the user's default.
@@ -1310,6 +1498,118 @@ mod tests {
         assert_eq!(dock_fingerprint(&back), dock_fingerprint(&dock));
         let text = doc.to_text();
         assert_eq!(LayoutDoc::from_text(&text).unwrap(), doc);
+    }
+
+    /// `[viewport, outliner | content]`, the dock the fingerprint cases start from.
+    fn three_panes() -> DockState<Panel> {
+        let mut dock = DockState::new(vec![Panel::Viewport, Panel::Outliner]);
+        dock.main_surface_mut()
+            .split_right(NodeIndex::root(), 0.3, vec![Panel::Content]);
+        dock
+    }
+
+    /// Whether any change to the dock shows in one of the two fingerprints.
+    fn changed(a: &DockState<Panel>, b: &DockState<Panel>) -> bool {
+        dock_fingerprint(a) != dock_fingerprint(b) || dock_extras_fingerprint(a) != dock_extras_fingerprint(b)
+    }
+
+    /// A layout edit is a change to the tabs a layout saves or to their tree. The tab a group
+    /// shows and the tabs a layout never saves change the dock (the extras fingerprint) without
+    /// being an edit (the layout fingerprint).
+    #[test]
+    fn dock_fingerprint_sees_only_what_a_layout_saves() {
+        let plain = three_panes();
+        let doc = LayoutDoc::from_dock(&plain);
+
+        // The shown tab.
+        let mut shown = three_panes();
+        let _ = shown.set_active_tab(shown.find_tab(&Panel::Outliner).expect("tab"));
+        assert_eq!(dock_fingerprint(&shown), dock_fingerprint(&plain));
+        assert!(changed(&shown, &plain), "a clicked tab is a dock change");
+
+        // An extension panel and a game view among saved tabs.
+        let mut unsaved = three_panes();
+        unsaved
+            .main_surface_mut()
+            .push_to_focused_leaf(Panel::ExtensionPanel("test.tools", "Tools"));
+        unsaved
+            .main_surface_mut()
+            .push_to_focused_leaf(Panel::GameView(crate::pie_process::ProcessRole::Server));
+        assert_eq!(dock_fingerprint(&unsaved), dock_fingerprint(&plain));
+        assert!(changed(&unsaved, &plain), "a new game tab is a dock change");
+
+        // A group that holds only unsaved tabs is left out, as the layout leaves it out.
+        let mut split = three_panes();
+        let content = split.find_tab(&Panel::Content).expect("tab").node_path().node;
+        split.main_surface_mut().split_below(
+            content,
+            0.5,
+            vec![Panel::ExtensionPanel("test.tools", "Tools")],
+        );
+        assert_eq!(LayoutDoc::from_dock(&split).root, doc.root);
+        assert_eq!(dock_fingerprint(&split), dock_fingerprint(&plain));
+        assert!(changed(&split, &plain));
+
+        // A floating window counts when it holds a saved tab, not when it holds only unsaved ones.
+        let mut window = three_panes();
+        let _problems = window.add_window(vec![Panel::Problems, Panel::Outliner]);
+        assert_ne!(dock_fingerprint(&window), dock_fingerprint(&plain));
+        let mut unsaved_window = three_panes();
+        let _game =
+            unsaved_window.add_window(vec![Panel::GameView(crate::pie_process::ProcessRole::Client(0))]);
+        assert_eq!(dock_fingerprint(&unsaved_window), dock_fingerprint(&plain));
+        assert!(changed(&unsaved_window, &plain));
+
+        // A utility panel counts by definition id, never by the title resolved after a restore.
+        let utility = |title: &'static str| {
+            let mut dock = three_panes();
+            dock.main_surface_mut()
+                .push_to_focused_leaf(Panel::UtilityPanel("starter/tool", title));
+            dock
+        };
+        assert_eq!(
+            dock_fingerprint(&utility("Tool")),
+            dock_fingerprint(&utility("Renamed"))
+        );
+        assert_ne!(dock_fingerprint(&utility("Tool")), dock_fingerprint(&plain));
+    }
+
+    /// Tabs moved, a tab closed and a split resized are layout edits.
+    #[test]
+    fn dock_fingerprint_sees_every_layout_edit() {
+        let plain = three_panes();
+        let doc = LayoutDoc::from_dock(&plain);
+
+        // Tab order inside a group.
+        let reordered = DockState::new(vec![Panel::Outliner, Panel::Viewport]);
+        assert_ne!(
+            dock_fingerprint(&reordered),
+            dock_fingerprint(&DockState::new(vec![Panel::Viewport, Panel::Outliner]))
+        );
+
+        // A tab closed.
+        let mut closed = three_panes();
+        let _ = closed.remove_tab(closed.find_tab(&Panel::Content).expect("tab"));
+        assert_ne!(dock_fingerprint(&closed), dock_fingerprint(&plain));
+
+        // A split resized.
+        let mut resized = DockState::new(vec![Panel::Viewport, Panel::Outliner]);
+        resized
+            .main_surface_mut()
+            .split_right(NodeIndex::root(), 0.31, vec![Panel::Content]);
+        assert_ne!(dock_fingerprint(&resized), dock_fingerprint(&plain));
+
+        // A group moved into its own split, then back: the layout round-trips through the file.
+        let mut moved = three_panes();
+        let _ = moved.remove_tab(moved.find_tab(&Panel::Outliner).expect("tab"));
+        let viewport = moved.find_tab(&Panel::Viewport).expect("tab").node_path().node;
+        moved
+            .main_surface_mut()
+            .split_above(viewport, 0.2, vec![Panel::Outliner]);
+        assert_ne!(dock_fingerprint(&moved), dock_fingerprint(&plain));
+        let (back, _) = doc.to_dock().unwrap();
+        assert_eq!(dock_fingerprint(&back), dock_fingerprint(&plain));
+        assert_ne!(dock_fingerprint(&back), dock_fingerprint(&moved));
     }
 
     /// The right-to-left default layout is the left-to-right one mirrored: every side-by-side

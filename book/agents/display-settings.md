@@ -51,6 +51,7 @@ window then keeps its old size and mode, `Window::logical_size` keeps the reques
 | `window_size_too_small` | The size is below `MIN_WINDOW_LOGICAL_SIZE` (320 × 180 logical pixels) on either axis. |
 | `window_size_fixed` | The platform's window is the whole screen (Android). |
 | `window_mode_fixed` | The platform's window is always fullscreen, so windowed mode cannot apply (Android). |
+| `fullscreen_no_monitor` | Fullscreen was asked for while the OS listed no monitor; the window keeps its mode (ADR-14603). |
 
 The next request that applies clears the refusal.
 
@@ -77,13 +78,13 @@ settings.get { "path": "display.vsync" }
 | Field | Meaning |
 |---|---|
 | `window` | The primary window entity; `null` without one (headless, before the first resume). |
-| `logical_size`, `applied_logical_size` | What the window asks for, and what the window layer passed to the OS after the monitor clamp. |
+| `logical_size`, `applied_logical_size` | What the window asks for, and what the window layer passed to the OS after the monitor clamp. A windowed desktop window reports `applied_logical_size` from its first frame: a creation size larger than the monitor is clamped then and logged once (ADR-14499). |
 | `physical_size`, `monitor_logical_size` | What the platform reports. |
 | `mode` | `windowed` or `borderless_fullscreen`. |
 | `refused` | `{ code, requested_size }` with a code from the table above, or `null`. |
 | `present_mode` | The window's mode: `vsync`, `vsync_relaxed` or `immediate`. |
 | `swapchain` | The live swapchain: `planned` (the mode handed to wgpu), `effective` (what wgpu runs), `vsync` (the effective mode waits for vertical blank) and the modes offered. `null` without a surface. |
-| `vsync_note` | Why vsync differs from the setting: `android_display_paced`, `no_unsynced_mode_offered` (vsync is off but the surface has only FIFO) or `host_vrr_policy` (the host's VRR policy picks its own mode). `null` otherwise. |
+| `vsync_note` | Why vsync differs from the setting: `android_display_paced`, `no_unsynced_mode_offered` (vsync is off but the surface has only FIFO) `host_vrr_policy` (the host's VRR policy picks its own mode) or `host_fifo_policy` (the host's strict FIFO policy presents with `Fifo` whatever the setting). `null` otherwise. |
 
 `render.swapchain` ([swapchain](swapchain.md)) still lists every window's full plan.
 

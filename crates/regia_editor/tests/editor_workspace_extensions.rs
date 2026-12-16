@@ -324,3 +324,67 @@ fn add_panel_and_area_menus_are_keyboard_operable() {
         );
     }
 }
+
+#[test]
+fn dock_map_move_from_keyboard() {
+    struct Viewer;
+    impl egui_dock::TabViewer for Viewer {
+        type Tab = Panel;
+        fn id(&mut self, tab: &mut Panel) -> egui::Id {
+            egui::Id::new(tab.id())
+        }
+        fn title(&mut self, tab: &mut Panel) -> egui::WidgetText {
+            tab.title().into()
+        }
+        fn ui(&mut self, _ui: &mut egui::Ui, _tab: &mut Panel) {}
+    }
+    use regia_editor::dock_targets::MoveTarget;
+    // Content's group is the center area; the viewport's half is a column, which Content takes.
+    for (pick, to) in [
+        (Panel::Viewport.title(), MoveTarget::Area(Panel::Viewport)),
+        ("New window", MoveTarget::Window),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_zoom_factor(1.25);
+        let mut world = World::new();
+        let mut dock = egui_dock::DockState::new(vec![Panel::Content]);
+        dock.main_surface_mut()
+            .split_right(egui_dock::NodeIndex::root(), 0.5, vec![Panel::Viewport]);
+        regia_editor::workspaces::DockGroups::refresh(&mut world, &dock);
+        let mut draw = |ui: &mut egui::Ui| {
+            let mut style = egui_dock::Style::from_egui(ui.style());
+            regia_editor::workspaces::reserve_tab_buttons(&mut style);
+            let height = style.tab_bar.height;
+            egui_dock::DockArea::new(&mut dock)
+                .style(style)
+                .show_inside(ui, &mut Viewer);
+            regia_editor::workspaces::tab_overflow_buttons(ui, &mut world, &dock, height);
+        };
+        ui_frame(&ctx, Vec::new(), &mut draw);
+        focus_named(&ctx, "Add panel", &mut draw);
+        ui_frame(&ctx, keyboard(egui::Key::Space), &mut draw);
+        focus_named(&ctx, "Move to ⏵", &mut draw);
+        ui_frame(&ctx, keyboard(egui::Key::Space), &mut draw);
+        focus_named(&ctx, pick, &mut draw);
+        let update = ui_frame(&ctx, keyboard(egui::Key::Enter), &mut draw);
+        assert!(regia_editor::a11y_audit::unnamed_widgets(&update).is_empty());
+        assert_eq!(
+            world.resource::<regia_editor::workspaces::ViewRequests>().pending,
+            vec![ViewRequest::Move {
+                panel: Panel::Content,
+                to
+            }]
+        );
+        // The queued move applies: Content joins the viewport's column or its own window.
+        let mut views = DockViews::default();
+        views.apply_requests(&mut dock, &mut world);
+        let path = dock.find_tab(&Panel::Content).map(|p| p.node_path());
+        match to {
+            MoveTarget::Window => assert!(path.is_some_and(|p| !p.surface.is_main())),
+            MoveTarget::Area(anchor) => {
+                assert_eq!(path, dock.find_tab(&anchor).map(|p| p.node_path()));
+            }
+        }
+    }
+}

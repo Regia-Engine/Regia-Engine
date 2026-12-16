@@ -93,6 +93,13 @@ pub fn hierarchy_tree(world: &World) -> Vec<HierarchyNode> {
     build_tree(world, true)
 }
 
+/// [`hierarchy_tree`] without the search terms: the same rows in the same order, for walks that
+/// only need entities and order (entity reference paths, ADR-13232).
+#[must_use]
+pub(crate) fn hierarchy_order(world: &World) -> Vec<HierarchyNode> {
+    build_tree(world, false)
+}
+
 /// [`hierarchy_tree`], with the search terms (`components`, `tags`) only when `terms` is set: the
 /// Outliner's cache builds without them and fills them on demand ([`fill_terms`]).
 fn build_tree(world: &World, terms: bool) -> Vec<HierarchyNode> {
@@ -502,6 +509,24 @@ enum OutlinerAction {
         /// The new parent.
         entity: Entity,
     },
+    /// Paste the clipboard beside `entity`, under its parent.
+    PasteAsSibling {
+        /// The entity whose parent receives the paste.
+        entity: Entity,
+    },
+    /// Paste the clipboard in place of each entity, keeping its transform and parent.
+    PasteReplacing {
+        /// The entities to replace.
+        entities: Vec<Entity>,
+    },
+    /// Make `entity`'s reference in `form` the copied reference (the menu click has already put
+    /// its text on the system clipboard).
+    CopyReference {
+        /// The entity.
+        entity: Entity,
+        /// Guid or hierarchy path.
+        form: crate::entity_reference::ReferenceForm,
+    },
     /// A Content Browser asset applied to a row.
     DropAsset(asset_drop::Request),
     /// A row click.
@@ -700,6 +725,17 @@ fn perform(
                 at_original: false,
             };
             report(crate::viewport_ops::paste_with(world, options).map(drop));
+        }
+        OutlinerAction::PasteAsSibling { entity } => {
+            report(crate::viewport_ops::paste_as_sibling(world, entity).map(drop));
+        }
+        OutlinerAction::PasteReplacing { entities } => {
+            report(crate::viewport_ops::paste_replacing(world, &entities).map(drop));
+        }
+        OutlinerAction::CopyReference { entity, form } => {
+            if let Err(err) = crate::entity_reference::copy_reference(world, entity, form) {
+                tracing::warn!(target: "regia_editor", "outliner: {err} ({})", err.code());
+            }
         }
         OutlinerAction::Click { entity, mode } => {
             let mut selection = selection_of(world);
@@ -1080,6 +1116,65 @@ pub fn flatten_with_folders(
     out
 }
 
+/// Maps each live entity in `nodes` whose [`regia_scene::prelude::EntityGuid`] is pinned in
+/// per-user view state to its 0-based pin order index (OUT-10, ADR-14151).
+fn pinned_entity_order(world: &World, nodes: &[HierarchyNode]) -> std::collections::HashMap<Entity, usize> {
+    let mut order = std::collections::HashMap::new();
+    let Some(state) = crate::outliner_columns::current_view_state(world) else {
+        return order;
+    };
+    if state.pinned.is_empty() {
+        return order;
+    }
+    let by_guid: std::collections::HashMap<&str, usize> = state
+        .pinned
+        .iter()
+        .enumerate()
+        .map(|(i, guid)| (guid.as_str(), i))
+        .collect();
+    fn walk(
+        world: &World,
+        nodes: &[HierarchyNode],
+        by_guid: &std::collections::HashMap<&str, usize>,
+        out: &mut std::collections::HashMap<Entity, usize>,
+    ) {
+        for node in nodes {
+            if let Some(guid) = world.get::<regia_scene::prelude::EntityGuid>(node.entity)
+                && let Some(&idx) = by_guid.get(guid.to_string().as_str())
+            {
+                out.insert(node.entity, idx);
+            }
+            walk(world, &node.children, by_guid, out);
+        }
+    }
+    walk(world, nodes, &by_guid, &mut order);
+    order
+}
+
+/// Lifts every entity in `pin_order` out of `nodes` into `pinned_out` (with its pin index) so
+/// each pinned row appears once at depth 0 at the top of the tree while unpinned descendants stay
+/// attached to their parent (OUT-10, ADR-14151).
+fn split_pinned(
+    nodes: &[HierarchyNode],
+    pin_order: &std::collections::HashMap<Entity, usize>,
+    pinned_out: &mut Vec<(usize, HierarchyNode)>,
+) -> Vec<HierarchyNode> {
+    let mut kept = Vec::new();
+    for node in nodes {
+        let children = split_pinned(&node.children, pin_order, pinned_out);
+        if let Some(&order) = pin_order.get(&node.entity) {
+            let mut lifted = node.clone();
+            lifted.children = children;
+            pinned_out.push((order, lifted));
+        } else {
+            let mut copy = node.clone();
+            copy.children = children;
+            kept.push(copy);
+        }
+    }
+    kept
+}
+
 /// Flattens `tree` into its listed rows, pre-order: a node's children follow it when it is open.
 /// A node is open unless it is in `collapsed`; while `filtering`, every kept node is open (the
 /// stored state is left alone for when the search clears).
@@ -1225,6 +1320,7 @@ struct RowValueQueries {
     kinds: Option<QueryState<Ref<'static, regia_scene::kind::KindTag>>>,
     tags: Option<QueryState<Ref<'static, regia_scene::components::Tags>>>,
     folders: Option<QueryState<Ref<'static, regia_scene::components::EditorFolder>>>,
+    ordinals: Option<QueryState<Ref<'static, regia_scene::components::CreationOrdinal>>>,
 }
 
 impl std::fmt::Debug for RowValueQueries {
@@ -1274,13 +1370,18 @@ fn row_values_changed(
         || any_changed(&mut queries.kinds, world, since)
         // The rows bake each entity's tags for `tag:` (an in-place edit keeps the archetype).
         || any_changed(&mut queries.tags, world, since)
-        // A folder rename edits `EditorFolder` in place; New Folder edits the session's set.
+        // A folder rename edits `EditorFolder` in place; New Folder edits the session's set;
+        // opening a level may insert `LevelFolders` directly; saving stamps `CreationOrdinal`.
         || any_changed(&mut queries.folders, world, since)
+        || any_changed(&mut queries.ordinals, world, since)
         || {
             let now = world.change_tick();
             world
                 .get_resource_ref::<crate::outliner_folders::OutlinerFolders>()
                 .is_some_and(|folders| folders.last_changed().is_newer_than(since, now))
+                || world
+                    .get_resource_ref::<regia_scene::level_folders::LevelFolders>()
+                    .is_some_and(|folders| folders.last_changed().is_newer_than(since, now))
         }
 }
 
@@ -1430,6 +1531,10 @@ pub struct OutlinerView {
     row_queries: RowValueQueries,
     /// Rows a live drag opened by resting on them (ADR-13586).
     hover_open: crate::outliner_reorder::HoverOpen,
+    /// Last seen revision of [`crate::outliner_columns::OutlinerViewState`] (pins, columns, sort).
+    view_revision: u64,
+    /// Leading flat rows that belong to the pinned section at the top of the tree (OUT-10, ADR-14151).
+    pinned_rows: usize,
 }
 
 impl OutlinerView {
@@ -1638,6 +1743,7 @@ impl OutlinerView {
 
     /// Brings the tree and the rows up to date with `world`, the search and the grouping.
     fn update(&mut self, world: &mut World, filter: &str, grouped: bool) {
+        let view_revision = crate::outliner_columns::view_state(world).revision;
         let signature = structure_signature(world);
         let row_sort = crate::outliner_columns::row_sort(world);
         // A direct write to a component the property search reads (not through the undo stack).
@@ -1690,10 +1796,13 @@ impl OutlinerView {
             self.view_key = None;
         }
         let values = self.values_revision(world, filter);
-        if self.view_key.as_ref().is_none_or(|(f, g, r, v)| {
-            f != filter || *g != grouped || *r != self.open_revision || *v != values
-        }) {
+        if self.view_revision != view_revision
+            || self.view_key.as_ref().is_none_or(|(f, g, r, v)| {
+                f != filter || *g != grouped || *r != self.open_revision || *v != values
+            })
+        {
             self.flatten(world, filter, grouped);
+            self.view_revision = view_revision;
         }
     }
 
@@ -1720,48 +1829,89 @@ impl OutlinerView {
             self.term_evaluations += fill_terms(world, &mut self.tree);
             self.terms_filled = true;
         }
-        let filtered;
-        let tree = if filtering {
-            let (kept, matched) = filter_tree_marked(&self.tree, &query, world);
-            filtered = kept;
-            self.matched = Some(matched);
-            &filtered
-        } else {
-            self.matched = None;
-            &self.tree
-        };
-        let empty = world
-            .get_resource::<crate::outliner_folders::OutlinerFolders>()
-            .map(|f| f.empty.clone())
-            .unwrap_or_default();
-        self.rows = if grouped {
-            flatten_groups(
-                &group_by_category(tree),
-                &self.collapsed_categories,
-                &self.collapsed,
-                filtering,
-            )
-        } else if let Some(levels) = &self.levels {
-            flatten_level_groups(tree, levels, &self.collapsed_levels, &|nodes| {
+        let pin_order = pinned_entity_order(world, &self.tree);
+        let empty = crate::outliner_folders::empty_folders(world);
+        let flatten_rest = |tree: &[HierarchyNode]| -> Vec<FlatRow> {
+            if grouped {
+                flatten_groups(
+                    &group_by_category(tree),
+                    &self.collapsed_categories,
+                    &self.collapsed,
+                    filtering,
+                )
+            } else if let Some(levels) = &self.levels {
+                flatten_level_groups(tree, levels, &self.collapsed_levels, &|nodes| {
+                    flatten_with_folders(
+                        nodes,
+                        &|entity| crate::outliner_folders::folder_of(world, entity),
+                        &empty,
+                        &self.collapsed,
+                        &self.collapsed_folders,
+                        filtering,
+                    )
+                })
+            } else {
                 flatten_with_folders(
-                    nodes,
+                    tree,
                     &|entity| crate::outliner_folders::folder_of(world, entity),
                     &empty,
                     &self.collapsed,
                     &self.collapsed_folders,
                     filtering,
                 )
-            })
-        } else {
-            flatten_with_folders(
-                tree,
-                &|entity| crate::outliner_folders::folder_of(world, entity),
-                &empty,
-                &self.collapsed,
-                &self.collapsed_folders,
-                filtering,
-            )
+            }
         };
+        if pin_order.is_empty() {
+            let filtered;
+            let tree = if filtering {
+                let (kept, matched) = filter_tree_marked(&self.tree, &query, world);
+                filtered = kept;
+                self.matched = Some(matched);
+                &filtered
+            } else {
+                self.matched = None;
+                &self.tree
+            };
+            self.pinned_rows = 0;
+            self.rows = flatten_rest(tree);
+        } else {
+            // Compute search match set on the full tree so `under:` / `parent:` reflect the real
+            // hierarchy before pinned rows are lifted to the top (OUT-10, ADR-14151).
+            if filtering {
+                let (_, matched) = filter_tree_marked(&self.tree, &query, world);
+                self.matched = Some(matched);
+            } else {
+                self.matched = None;
+            }
+            let mut lifted = Vec::new();
+            let unpinned = split_pinned(&self.tree, &pin_order, &mut lifted);
+            lifted.sort_by_key(|(order, _)| *order);
+            let pinned_nodes: Vec<HierarchyNode> = lifted
+                .into_iter()
+                .map(|(_, node)| {
+                    if filtering {
+                        // A pinned row stays at the top whatever the filter; its unpinned children
+                        // still obey the active query.
+                        let mut kept = filter_tree_query(std::slice::from_ref(&node), &query, world);
+                        kept.pop().unwrap_or(HierarchyNode {
+                            children: Vec::new(),
+                            ..node
+                        })
+                    } else {
+                        node
+                    }
+                })
+                .collect();
+            let mut rows = flatten_tree(&pinned_nodes, &self.collapsed, filtering);
+            self.pinned_rows = rows.len();
+            let rest_tree = if filtering {
+                filter_tree_query(&unpinned, &query, world)
+            } else {
+                unpinned
+            };
+            rows.extend(flatten_rest(&rest_tree));
+            self.rows = rows;
+        }
         self.folders = self
             .rows
             .iter()
@@ -2060,6 +2210,8 @@ fn side_step(rows: &[FlatRow], primary: Option<Entity>, right: bool) -> Option<S
 pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     // The open level variant's marks (ADR-7823): refreshed after edits, read by each row.
     crate::level_variant::refresh_marks(world, ui.ctx().cumulative_frame_nr());
+    // The project's recent picks and favorites (ADR-13268): the row menus read them through `&World`.
+    crate::create_picks::ensure_loaded(world);
     let mut actions: Vec<OutlinerAction> = Vec::new();
     let mut toggles: Vec<RowToggle> = Vec::new();
     let mut rows = OutlinerRows::default();
@@ -2175,14 +2327,12 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             ))
             .desired_width(f32::INFINITY),
     );
-    let search = crate::a11y_audit::name(
-        search,
-        egui::WidgetType::TextEdit,
-        &tr!(
+    let search = crate::a11y_audit::name_lazy(search, egui::WidgetType::TextEdit, || {
+        tr!(
             "ed-outliner-search-the-outliner-ctrl-f",
             "Search the Outliner (Ctrl+F)"
-        ),
-    );
+        )
+    });
     // The hint text is no name: a screen reader speaks this (ADR-7746).
     crate::a11y_bridge::name_node(&search, "Search the Outliner (Ctrl+F)");
     if search.lost_focus() {
@@ -2191,14 +2341,12 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
     // The full syntax as the field's name and hover text: a long hint ran past a narrow panel.
-    let search = crate::a11y_audit::name(
-        search,
-        egui::WidgetType::TextEdit,
-        &tr!(
+    let search = crate::a11y_audit::name_lazy(search, egui::WidgetType::TextEdit, || {
+        tr!(
             "ed-outliner-search-by-name-kind-name",
             "Search by name (kind:<name>, kind:none, kind:?)"
-        ),
-    );
+        )
+    });
     rows.search = Some(search.rect);
     // The open level's revision badge (ADR-7837).
     crate::vcs::outliner_level_row(ui, world);
@@ -2254,8 +2402,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         // on empty space. It takes no keyboard focus: the band is a pointer gesture, and the
         // keyboard selects through the rows.
         band = Some(ui.interact(ui.clip_rect(), band_id, egui::Sense::DRAG));
-        for row in &view.rows[range] {
-            draw_row(
+        let _rows_span = tracing::debug_span!(target: "regia_editor", "outliner_rows").entered();
+        for index in range {
+            let row = &view.rows[index];
+            let rect = draw_row(
                 ui,
                 world,
                 row,
@@ -2265,6 +2415,11 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
                 &mut actions,
                 &mut toggles,
             );
+            if view.pinned_rows > 0 && index + 1 == view.pinned_rows && view.pinned_rows < listed {
+                let tokens = crate::theme::ui_tokens(ui.ctx());
+                ui.painter()
+                    .hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, tokens.line));
+            }
         }
     });
     view.viewport = (output.state.offset.y, output.inner_rect.height());
@@ -2280,11 +2435,15 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     if let Some(band) = band {
         rubber_band(ui, &band, &rows, view.matched.as_ref(), &mut actions);
     }
+    // A quick-create button clicked on the empty level (ADR-13268): created after the view and
+    // rows are back in the world, so the new selection is not overwritten by this frame's state.
+    let mut quick_create: Option<String> = None;
     if view.tree.is_empty() && view.folders.is_empty() {
         ui.weak(tr!(
             "ed-outliner-empty-level-create-an-entity",
             "(empty level — create an entity)"
         ));
+        quick_create = quick_create_buttons(ui, world);
     } else if !view.rows.iter().any(|row| row.entity().is_some()) && state.filtering {
         ui.weak(tr!(
             "ed-outliner-no-entity-matches-the-search",
@@ -2579,6 +2738,12 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     rows.filter = filter;
     let order = rows.order();
     world.insert_resource(rows);
+    if let Some(kind) = quick_create {
+        // The same command as the Create menu's entry: one undo step, the new entity selected.
+        if let Err(err) = crate::shapes::create_kind(world, &kind, None) {
+            tracing::warn!(target: "regia_editor", kind = %kind, %err, "quick create failed");
+        }
+    }
     let acted = !actions.is_empty();
     let mut rename_next: Option<RenameTarget> = None;
     for action in actions {
@@ -2603,6 +2768,36 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     crate::mesh_collision::outliner_frame(ui.ctx(), world);
     // Row menu actions, unique names and configuration warnings (on change only, ADR-7772).
     crate::outliner_columns::apply_row_menu_actions(ui.ctx(), world);
+}
+
+/// The empty level's quick-create row (ADR-13268): one button per common starting kind and per
+/// favorite Create kind ([`crate::create_picks::quick_create_kinds`]), each described by its
+/// kind's docs on hover. Returns the clicked kind.
+fn quick_create_buttons(ui: &mut egui::Ui, world: &World) -> Option<String> {
+    let mut any = false;
+    crate::create_picks::for_each_quick_create_kind(world, |_| any = true);
+    if !any {
+        return None;
+    }
+    let mut clicked = None;
+    ui.label(tr!("ed-outliner-quick-create", "Quick create:"));
+    ui.horizontal_wrapped(|ui| {
+        crate::create_picks::for_each_quick_create_kind(world, |kind| {
+            // The button's text is its accessible name.
+            let mut response = ui.button(crate::create_picks::kind_label(kind));
+            if crate::create_picks::has_kind_description(kind) {
+                response = response.on_hover_ui(|ui| {
+                    if let Some(description) = crate::create_picks::kind_description(kind) {
+                        ui.label(description);
+                    }
+                });
+            }
+            if response.clicked() {
+                clicked = Some(kind.to_owned());
+            }
+        });
+    });
+    clicked
 }
 
 /// egui memory key of the Create prefab dialog's state ([`CreatePrefabDialog`]).
@@ -2851,9 +3046,11 @@ fn draw_folder_row(
             path: Some(path.to_string()),
         });
     }
-    // A right click opens the menu at the pointer; Shift+F10 on the focused folder row opens it
-    // under the row (KI-ED-023).
-    crate::inspector::reflect_ui::field_context_menu(&label, |ui| {
+    // A right click opens the menu at the pointer; Shift+F10 while either the folder label or
+    // its expand/collapse arrow has keyboard focus opens the menu under the row (KI-ED-023).
+    let by_key = (label.has_focus() || toggle.has_focus())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    crate::inspector::reflect_ui::context_menu_with_key(&label, by_key, |ui| {
         if ui
             .button(tr!("ed-outliner-rename-folder", "Rename folder"))
             .clicked()
@@ -2920,25 +3117,35 @@ fn arrow_target(rows: &[FlatRow], primary: Option<Entity>, down: bool) -> Option
     }
 }
 
-/// The row's kind or role glyph (tinted with the kind's color), its hover text, and the orange
-/// `?` of an unclassified entity (spec 101 § 4.1).
-fn draw_row_icon(ui: &mut egui::Ui, icon: &crate::kind_icons::RowIcon) {
-    if icon.glyph.is_empty() {
+/// The row's kind or role icon (painted as vector shapes from `crate::icon_set`, keeping kind
+/// colors and the unclassified `?` marker readable on light themes), and its hover text
+/// (spec 101 § 4.1). `tint` is the row color fill painted behind the row, if any.
+fn draw_row_icon(
+    ui: &mut egui::Ui,
+    world: &World,
+    icon: &crate::kind_icons::RowIcon,
+    row_height: f32,
+    tint: Option<egui::Color32>,
+) {
+    if !icon.has_icon() {
         return;
     }
-    let color = icon.color.map_or_else(
-        || ui.visuals().text_color(),
-        |[r, g, b]| egui::Color32::from_rgb(r, g, b),
-    );
-    let response = ui.label(egui::RichText::new(icon.glyph).color(color));
+    let tokens = crate::theme::tokens(world);
+    let panel = crate::a11y_audit::over(tokens.panel, egui::Color32::BLACK);
+    let bg = tint.map_or(panel, |fill| crate::a11y_audit::over(fill, panel));
+    let sat = crate::icon_set::saturation(world);
+    let color = match icon.color {
+        Some([r, g, b]) => {
+            crate::icon_set::resolve_color_on(egui::Color32::from_rgb(r, g, b), sat, bg, tokens.text)
+        }
+        None => crate::icon_set::icon_color_on(icon.icon, tokens.panel, sat, bg, tokens.text),
+    };
+    let side = crate::icon_set::row_icon_side(ui, row_height);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    crate::icon_set::paint(ui.painter(), rect, icon.icon, color);
     let response = if icon.unclassified {
-        response.union(
-            ui.label(
-                egui::RichText::new("?")
-                    .strong()
-                    .color(egui::Color32::from_rgb(0xff, 0x9a, 0x2e)),
-            ),
-        )
+        let warn = crate::icon_colors::readable_on(tokens.warn, bg, crate::a11y_audit::over(tokens.text, bg));
+        response.union(ui.label(egui::RichText::new("?").strong().color(warn)))
     } else {
         response
     };
@@ -2973,7 +3180,7 @@ fn draw_row(
     rows: &mut OutlinerRows,
     actions: &mut Vec<OutlinerAction>,
     toggles: &mut Vec<RowToggle>,
-) {
+) -> egui::Rect {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), egui::Sense::hover());
     let salt = match row {
@@ -3067,6 +3274,7 @@ fn draw_row(
             toggles,
         ),
     }
+    rect
 }
 /// Hover-open during an entity or asset drag (ADR-13586): feeds the drag's place over the drawn
 /// rows to the view's [`crate::outliner_reorder::HoverOpen`] and queues the open-state changes it
@@ -3158,7 +3366,7 @@ fn draw_entity_row(
     let entity = row.entity;
     let selected = state.selection.contains(entity);
     // The row's user color (ADR-7772).
-    crate::outliner_columns::paint_row_tint(ui, world, entity, ui.max_rect());
+    let tint = crate::outliner_columns::paint_row_tint(ui, world, entity, ui.max_rect());
     let shows_visible_locked = crate::outliner_columns::shows_visible_locked(world);
     ui.add_space(row.depth as f32 * ui.spacing().indent);
     // The disclosure toggle (disabled without children or while searching), the eye and the lock
@@ -3249,7 +3457,31 @@ fn draw_entity_row(
             locked: !locked,
         });
     }
-    draw_row_icon(ui, row.icon);
+    draw_row_icon(ui, world, row.icon, ui.max_rect().height(), tint);
+    if crate::outliner_columns::is_row_pinned(world, entity) {
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        let pin = crate::agent_parity::action_button_text(
+            ui,
+            &crate::agent_parity::OUTLINER_UNPIN_ROW,
+            egui::RichText::new("\u{1f4cc}").color(tokens.signal),
+        );
+        let pin = crate::a11y_audit::name(
+            pin,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-outliner-unpin-row-accessible",
+                "Unpin { $label } from top",
+                label = row.label
+            ),
+        )
+        .on_hover_text(tr!(
+            "ed-outliner-pinned-to-top-click-to-unpin",
+            "Pinned to top; click to unpin"
+        ));
+        if pin.clicked() {
+            crate::outliner_columns::queue_unpin(ui, entity);
+        }
+    }
     crate::collab::outliner_indicator(ui, world, entity);
     let (prefab, overridden) = crate::viewport_ops::prefab_marks(world, entity);
     if prefab {
@@ -3462,6 +3694,63 @@ fn draw_entity_row(
         {
             actions.push(OutlinerAction::PasteAsChild { entity });
             ui.close();
+        }
+        // Paste as sibling / Paste replacing (ADR-13232): beside the row under its parent, or in
+        // place of each target, keeping its transform and parent.
+        if !many
+            && crate::agent_parity::action_enabled(
+                ui,
+                clip,
+                &crate::agent_parity::OUTLINER_PASTE_AS_SIBLING,
+                None,
+            )
+            .clicked()
+        {
+            actions.push(OutlinerAction::PasteAsSibling { entity });
+            ui.close();
+        }
+        if crate::agent_parity::action_enabled(
+            ui,
+            clip,
+            &crate::agent_parity::OUTLINER_PASTE_REPLACING,
+            Some(tr!(
+                "ed-outliner-paste-replacing",
+                "Paste replacing{ $suffix }",
+                suffix = suffix
+            )),
+        )
+        .clicked()
+        {
+            actions.push(OutlinerAction::PasteReplacing {
+                entities: targets.clone(),
+            });
+            ui.close();
+        }
+        // Copy reference (ADR-13232): the row's guid or hierarchy path, onto the system clipboard
+        // and as the copied reference an entity field's Paste reference takes.
+        if !many {
+            for (action, form) in [
+                (
+                    &crate::agent_parity::OUTLINER_COPY_REFERENCE_GUID,
+                    crate::entity_reference::ReferenceForm::Guid,
+                ),
+                (
+                    &crate::agent_parity::OUTLINER_COPY_REFERENCE_PATH,
+                    crate::entity_reference::ReferenceForm::Path,
+                ),
+            ] {
+                let available = crate::entity_reference::reference_available(world, entity, form);
+                if crate::agent_parity::action_enabled(ui, available, action, None).clicked() {
+                    match crate::entity_reference::entity_reference(world, entity, form) {
+                        Ok(text) => ui.ctx().copy_text(text),
+                        Err(err) => {
+                            tracing::warn!(target: "regia_editor", "outliner: {err} ({})", err.code())
+                        }
+                    }
+                    actions.push(OutlinerAction::CopyReference { entity, form });
+                    ui.close();
+                }
+            }
         }
         if let Some(path) = asset_drop::selected_asset(world)
             && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::OUTLINER_USE_SELECTED_ASSET)
@@ -3783,6 +4072,7 @@ fn outliner_rows_method(
                 "depth": depth,
                 "has_children": has_children,
                 "open": open,
+                "pinned": crate::outliner_columns::is_row_pinned(world, *entity),
             }),
         })
         .collect();
@@ -3975,37 +4265,99 @@ fn find_in(nodes: &[HierarchyNode], entity: Entity) -> bool {
 }
 
 /// `editor.paste`: paste the clipboard, optionally as children of `into` and at the original
-/// world position.
+/// world position, beside `sibling_of`, or in place of each entity in `replace` (ADR-13232).
 fn paste_method(
     world: &mut World,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, regia_agent::protocol::RpcError> {
-    let into = match params.get("into") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(_) => {
-            let bits = params.get("into").and_then(serde_json::Value::as_u64);
-            let entity = entity_param(params, "into")?;
-            Some(
-                bits.and_then(|bits| crate::command::resolve_entity(world, bits))
-                    .unwrap_or(entity),
-            )
+    let given = |name: &str| !matches!(params.get(name), None | Some(serde_json::Value::Null));
+    let live = |world: &World, name: &str| -> Result<Entity, regia_agent::protocol::RpcError> {
+        let entity = entity_param(params, name)?;
+        let bits = params.get(name).and_then(serde_json::Value::as_u64);
+        Ok(bits
+            .and_then(|bits| crate::command::resolve_entity(world, bits))
+            .unwrap_or(entity))
+    };
+    let modes = [
+        given("into") || given("at_original"),
+        given("sibling_of"),
+        given("replace"),
+    ];
+    if modes.iter().filter(|given| **given).count() > 1 {
+        return Err(outliner_error(
+            true,
+            "paste_bad_params",
+            "give at most one of into/at_original, sibling_of and replace".to_string(),
+        ));
+    }
+    let clipboard_error = |err: HierarchyError| match err {
+        HierarchyError::NoEntities => outliner_error(
+            true,
+            "paste_clipboard_empty",
+            "the clipboard is empty".to_string(),
+        ),
+        other => crate::hierarchy_agent::hierarchy_rpc_error(&other),
+    };
+    let undoable = |world: &World| world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth);
+    let bits = |entities: &[Entity]| entities.iter().map(|e| e.to_bits()).collect::<Vec<_>>();
+    if given("sibling_of") {
+        let sibling = live(world, "sibling_of")?;
+        let parent = world.get::<ChildOf>(sibling).map(ChildOf::parent);
+        let pasted = crate::viewport_ops::paste_as_sibling(world, sibling).map_err(clipboard_error)?;
+        return Ok(serde_json::json!({
+            "pasted": bits(&pasted),
+            "parent": parent.map(Entity::to_bits),
+            "undoable": undoable(world),
+        }));
+    }
+    if given("replace") {
+        let list = params
+            .get("replace")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                regia_agent::protocol::RpcError::wrong_type("replace", "an array of entity ids")
+            })?;
+        let mut targets = Vec::with_capacity(list.len());
+        for value in list {
+            let entity = value
+                .as_u64()
+                .and_then(|bits| {
+                    crate::command::resolve_entity(world, bits)
+                        .or_else(|| crate::command::entity_from_bits(bits))
+                })
+                .ok_or_else(|| {
+                    regia_agent::protocol::RpcError::wrong_type("replace", "an array of entity ids")
+                })?;
+            targets.push(entity);
         }
+        if targets.is_empty() {
+            return Err(outliner_error(
+                true,
+                "paste_bad_params",
+                "replace names no entity".to_string(),
+            ));
+        }
+        let done = crate::viewport_ops::paste_replacing(world, &targets).map_err(clipboard_error)?;
+        return Ok(serde_json::json!({
+            "pasted": bits(&done.pasted),
+            "parent": serde_json::Value::Null,
+            "replaced": bits(&done.replaced),
+            "undoable": undoable(world),
+        }));
+    }
+    let into = if given("into") {
+        Some(live(world, "into")?)
+    } else {
+        None
     };
     let at_original = bool_param(params, "at_original", false)?;
     let pasted =
         crate::viewport_ops::paste_with(world, crate::viewport_ops::PasteOptions { into, at_original })
-            .map_err(|err| match err {
-                HierarchyError::NoEntities => outliner_error(
-                    true,
-                    "paste_clipboard_empty",
-                    "the clipboard is empty".to_string(),
-                ),
-                other => crate::hierarchy_agent::hierarchy_rpc_error(&other),
-            })?;
+            .map_err(clipboard_error)?;
     Ok(serde_json::json!({
-        "pasted": pasted.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        "pasted": bits(&pasted),
         "parent": into.map(Entity::to_bits),
-        "undoable": world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth),
+        "undoable": undoable(world),
     }))
 }
 
@@ -4094,7 +4446,9 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 description: "Paste the editor clipboard (Edit > Copy or Cut) with fresh ids as one undo step: at the \
                     level's top level, or as children of `into` (Edit > Paste as child); with at_original each \
                     pasted root keeps the world position it had when copied (Edit > Paste at original position). \
-                    The pasted roots become the selection.",
+                    With sibling_of the paste goes under that entity's parent (Edit > Paste as sibling); with \
+                    replace each listed entity is deleted and a copy pasted in its place, keeping its local \
+                    transform and parent (Edit > Paste replacing selection). The pasted roots become the selection.",
                 params: &[
                     ParamSchema {
                         name: "into",
@@ -4108,8 +4462,22 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                         required: false,
                         description: "Keep each root's world position from copy time (default false).",
                     },
+                    ParamSchema {
+                        name: "sibling_of",
+                        kind: "integer",
+                        required: false,
+                        description: "Paste under this entity's parent (the top level when it has none); not with \
+                            into, at_original or replace.",
+                    },
+                    ParamSchema {
+                        name: "replace",
+                        kind: "array",
+                        required: false,
+                        description: "Entity ids to replace: each is deleted and the clipboard pasted at its local \
+                            transform under its parent; not with into, at_original or sibling_of.",
+                    },
                 ],
-                result: "{ pasted, parent, undoable }",
+                result: "{ pasted, parent, replaced?, undoable }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -4208,6 +4576,49 @@ mod tests {
         let mut app = regia_app::App::new();
         app.add_plugins(regia_scene::ScenePlugin);
         app
+    }
+
+    /// OUT-12 (ADR-13268): the empty level's quick-create buttons are named, keyboard reachable,
+    /// and create through the Create menu's command (one undo step, the new entity selected).
+    #[test]
+    fn empty_outliner_quick_create_spawns_through_create_kind_as_one_undo_step() {
+        use crate::canvas_keys::test_input::{frame, key, labels_of, tab_to};
+        let mut app = scene_app();
+        crate::visibility::mark_internal_entities(app.world_mut());
+        let ctx = egui::Context::default();
+        let size = [360.0, 480.0];
+        let world = app.world_mut();
+        let mut draw = |ui: &mut egui::Ui| {
+            egui::CentralPanel::default().show(ui, |ui| outliner_panel(ui, world));
+        };
+        let update = frame(&ctx, size, vec![], &mut draw);
+        let buttons = labels_of(&update, egui::accesskit::Role::Button);
+        for label in ["Directional light", "Player start", "Plane", "Camera"] {
+            assert!(
+                buttons.iter().any(|b| b == label),
+                "no {label} button in {buttons:?}"
+            );
+        }
+        tab_to(&ctx, size, "Plane", false, 40, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        frame(&ctx, size, vec![], &mut draw);
+        let planes: Vec<Entity> = app
+            .world_mut()
+            .query::<(Entity, &Name)>()
+            .iter(app.world())
+            .filter(|(_, n)| n.as_str() == "Plane")
+            .map(|(e, _)| e)
+            .collect();
+        assert_eq!(planes.len(), 1, "one plane created");
+        assert_eq!(app.world().resource::<UndoStack>().undo_depth(), 1);
+        assert_eq!(selection_of(app.world()).primary(), Some(planes[0]));
+        let recent = crate::create_picks::placed_kinds(app.world());
+        assert_eq!(recent, ["plane"], "the quick create is a recent placement");
     }
 
     #[test]

@@ -158,6 +158,10 @@ pub struct ThemePanel {
     serial: u64,
     /// The draft's edits on their way to the editor's shared history.
     shared_history: SharedHistory<ThemeFile>,
+    /// Active pointer gesture for the current edit call (continuous drag coalescing).
+    active_gesture: Option<u64>,
+    /// Gesture of the most recently recorded edit; edits with the same gesture coalesce into one step.
+    recorded_gesture: Option<u64>,
     selection: StyleSelection,
     type_name: String,
     variation_name: String,
@@ -219,6 +223,8 @@ impl Default for ThemePanel {
             redo: Vec::new(),
             serial: next_serial(),
             shared_history: SharedHistory::default(),
+            active_gesture: None,
+            recorded_gesture: None,
             selection: StyleSelection::default(),
             type_name: String::new(),
             variation_name: String::new(),
@@ -510,18 +516,37 @@ impl ThemePanel {
         self.commit(file)
     }
 
+    /// Runs `f` with `gesture` active so continuous pointer drags coalesce into one undo step.
+    fn with_gesture<R>(&mut self, gesture: Option<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.active_gesture.replace(gesture.unwrap_or(0));
+        if gesture.is_none() {
+            self.active_gesture = None;
+        }
+        let out = f(self);
+        self.active_gesture = prev;
+        out
+    }
+
     /// Validates `file` against the whole set and, on success, makes it the draft.
     fn commit(&mut self, file: ThemeFile) -> Result<(), PanelError> {
         let before = self.draft.clone().map(|draft| (self.set.clone(), draft));
         if let Err(e) = self.set.insert(file.clone()) {
             return Err(self.fail(PanelError::new("invalid_token", e.to_string())));
         }
+        let gesture = self.active_gesture;
+        let joins = gesture.is_some() && gesture == self.recorded_gesture;
+        self.recorded_gesture = gesture;
+        let kind = match (gesture.is_some(), joins) {
+            (false, _) => StepKind::Discrete,
+            (true, false) => StepKind::Start,
+            (true, true) => StepKind::Continue,
+        };
         if let Some((_, draft)) = &before {
             let path = self.history_path();
             self.shared_history
-                .record(self.serial, &path, draft, &file, StepKind::Discrete, "theme");
+                .record(self.serial, &path, draft, &file, kind, "theme");
         }
-        if let Some(before) = before.filter(|_| !self.shared_history.is_shared()) {
+        if let Some(before) = before.filter(|_| !self.shared_history.is_shared() && !joins) {
             self.undo.push(before);
             if self.undo.len() > 100 {
                 self.undo.remove(0);
@@ -870,9 +895,9 @@ fn draw(ui: &mut egui::Ui, panel: &mut ThemePanel) {
         let current = panel.draft().map(|d| d.name.clone()).unwrap_or_default();
         egui::ComboBox::from_id_salt("theme_panel_open")
             .selected_text(if current.is_empty() {
-                "Open theme…"
+                tr!("ed-theme-panel-open-theme", "Open theme…")
             } else {
-                current.as_str()
+                current.clone()
             })
             .show_ui(ui, |ui| {
                 for name in panel.theme_names() {
@@ -965,7 +990,22 @@ fn draw(ui: &mut egui::Ui, panel: &mut ThemePanel) {
     draw_lint(ui, panel);
 }
 
+fn pointer_gesture(ui: &egui::Ui) -> Option<u64> {
+    ui.input(|input| {
+        input
+            .pointer
+            .primary_down()
+            .then(|| input.pointer.press_start_time())
+            .flatten()
+            .map(f64::to_bits)
+    })
+}
+
 fn draw_row(ui: &mut egui::Ui, panel: &mut ThemePanel, row: &TokenRow) {
+    let gesture = pointer_gesture(ui);
+    if gesture.is_none() {
+        panel.recorded_gesture = None;
+    }
     ui.horizontal(|ui| {
         let label = ui.label(&row.key);
         if let Some(raw) = &row.raw {
@@ -976,13 +1016,13 @@ fn draw_row(ui: &mut egui::Ui, panel: &mut ThemePanel, row: &TokenRow) {
         if let Some(rgba) = row.rgba {
             let mut c = rgba;
             if ui.color_edit_button_srgba_unmultiplied(&mut c).changed() {
-                let _ = panel.set_color(&row.key, c);
+                let _ = panel.with_gesture(gesture, |p| p.set_color(&row.key, c));
             }
             ui.monospace(&row.value);
         } else if let (Some(n), "number") = (row.number, row.kind) {
             let mut v = n;
             if ui.add(egui::DragValue::new(&mut v).speed(0.25)).changed() {
-                let _ = panel.set_token(&row.key, &format!("{v}"));
+                let _ = panel.with_gesture(gesture, |p| p.set_token(&row.key, &format!("{v}")));
             }
         } else {
             let mut text = row.raw.clone().unwrap_or_else(|| row.value.clone());
@@ -1191,6 +1231,15 @@ impl SharedDoc for ThemeHistory {
             .get_resource::<ThemePanel>()
             .filter(|panel| panel.draft.is_some())
             .map(|panel| (panel.serial, panel.history_path()))
+    }
+
+    fn live_docs(world: &World) -> Option<Vec<u64>> {
+        Some(
+            world
+                .get_resource::<ThemePanel>()
+                .map(|panel| vec![panel.serial])
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -2620,7 +2669,12 @@ fn draw_styles(ui: &mut egui::Ui, panel: &mut ThemePanel, editor_source: &ThemeF
                                 ui.label(&key);
                             }
                             ui.weak(property_kind(&key, &value, &theme));
+                            let gesture = pointer_gesture(ui);
+                            if gesture.is_none() {
+                                panel.recorded_gesture = None;
+                            }
                             let mut edit = None;
+                            let mut continuous = false;
                             if let PropValue::Number(mut n) = value {
                                 let response = ui.add(egui::DragValue::new(&mut n).speed(0.25));
                                 response.widget_info(|| {
@@ -2632,6 +2686,7 @@ fn draw_styles(ui: &mut egui::Ui, panel: &mut ThemePanel, editor_source: &ThemeF
                                 });
                                 if response.changed() {
                                     edit = Some(serde_json::json!(n));
+                                    continuous = true;
                                 }
                             } else {
                                 let initial = match &value {
@@ -2690,13 +2745,18 @@ fn draw_styles(ui: &mut egui::Ui, panel: &mut ThemePanel, editor_source: &ThemeF
                                     });
                                     if response.changed() {
                                         edit = Some(serde_json::json!(to_hex(rgba)));
+                                        continuous = true;
                                     }
                                 }
                             }
                             if let Some(value) = edit
                                 && apply
                             {
-                                let result = set_property(panel, &key, value);
+                                let result = if continuous {
+                                    panel.with_gesture(gesture, |p| set_property(p, &key, value))
+                                } else {
+                                    set_property(panel, &key, value)
+                                };
                                 show_result(panel, result);
                             }
                             if own.contains_key(&key)
@@ -3085,6 +3145,173 @@ mod parity_tests {
         )
         .expect("runtime look");
         assert_eq!(look.background, Some(UiColor::from_srgb8(0xca, 0x12, 0x34, 255)));
+    }
+
+    /// A draft's steps leave the shared history once another draft replaces it: undoing them would
+    /// restore nothing and still use up an undo.
+    #[test]
+    fn a_closed_drafts_steps_leave_the_shared_history() {
+        let mut world = World::new();
+        world.insert_resource(crate::command::UndoStack::new());
+        let mut panel = ThemePanel::default();
+        panel.open("regia-dark").expect("open regia-dark");
+        world.insert_resource(panel);
+        crate::shared_panel_history::flush(&mut world);
+        for value in ["3", "5"] {
+            world
+                .resource_mut::<ThemePanel>()
+                .set_token("radius.md", value)
+                .expect("set");
+            crate::shared_panel_history::flush(&mut world);
+        }
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 2);
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(world.resource::<crate::command::UndoStack>().redo_depth(), 1);
+        world
+            .resource_mut::<ThemePanel>()
+            .open("regia-light")
+            .expect("open regia-light");
+        crate::shared_panel_history::flush(&mut world);
+        let stack = world.resource::<crate::command::UndoStack>();
+        assert_eq!(
+            (stack.undo_depth(), stack.redo_depth()),
+            (0, 0),
+            "the closed draft's steps are gone"
+        );
+        world
+            .resource_mut::<ThemePanel>()
+            .set_token("radius.md", "7")
+            .expect("set");
+        crate::shared_panel_history::flush(&mut world);
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            1,
+            "the open draft's steps stay"
+        );
+    }
+
+    #[test]
+    fn a_token_drag_is_one_undo_entry() {
+        let mut world = World::new();
+        world.insert_resource(crate::command::UndoStack::new());
+        let mut panel = ThemePanel::default();
+        panel.open("regia-dark").expect("open regia-dark");
+        world.insert_resource(panel);
+        crate::shared_panel_history::flush(&mut world);
+
+        let ctx = egui::Context::default();
+        let run_row = |ctx: &egui::Context, world: &mut World, events: Vec<egui::Event>| -> egui::Rect {
+            let mut drag_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let mut panel = world.resource_mut::<ThemePanel>();
+                let row = panel
+                    .rows("radius.md")
+                    .expect("rows")
+                    .into_iter()
+                    .find(|r| r.key == "radius.md")
+                    .expect("radius.md");
+                draw_row(ui, &mut panel, &row);
+            });
+            output.textures_delta.clear();
+            crate::shared_panel_history::flush(world);
+            let mut key_right = 0.0f32;
+            for clipped in &output.shapes {
+                fn find_key(shape: &egui::Shape, out: &mut f32) {
+                    match shape {
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| find_key(s, out)),
+                        egui::Shape::Text(t) if t.galley.text() == "radius.md" => {
+                            *out = t.visual_bounding_rect().right();
+                        }
+                        _ => {}
+                    }
+                }
+                find_key(&clipped.shape, &mut key_right);
+            }
+            for clipped in &output.shapes {
+                fn find_val(shape: &egui::Shape, key_right: f32, out: &mut egui::Rect) {
+                    match shape {
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| find_val(s, key_right, out)),
+                        egui::Shape::Text(t) => {
+                            let r = t.visual_bounding_rect();
+                            if r.left() > key_right + 1.0 && (out.width() <= 0.0 || r.left() < out.left()) {
+                                *out = r;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                find_val(&clipped.shape, key_right, &mut drag_rect);
+            }
+            drag_rect
+        };
+
+        let mut drag_rect = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            drag_rect = run_row(&ctx, &mut world, Vec::new());
+        }
+        assert!(
+            drag_rect.width() > 2.0,
+            "radius.md DragValue laid out: {drag_rect:?}"
+        );
+
+        let current_val = |world: &World| -> String {
+            world
+                .resource::<ThemePanel>()
+                .rows("radius.md")
+                .expect("rows")
+                .into_iter()
+                .find(|r| r.key == "radius.md")
+                .expect("row")
+                .value
+        };
+        let before = current_val(&world);
+
+        let drag_once = |ctx: &egui::Context, world: &mut World| {
+            let btn = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let start = drag_rect.center();
+            run_row(ctx, world, vec![egui::Event::PointerMoved(start)]);
+            run_row(ctx, world, vec![btn(start, true)]);
+            let mut at = start;
+            for _ in 0..5 {
+                at.x += 12.0;
+                run_row(ctx, world, vec![egui::Event::PointerMoved(at)]);
+            }
+            run_row(ctx, world, vec![btn(at, false)]);
+            run_row(ctx, world, Vec::new());
+        };
+
+        drag_once(&ctx, &mut world);
+        let after_first = current_val(&world);
+        assert_ne!(after_first, before, "the drag changed radius.md");
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            1,
+            "one token DragValue drag must be one undo entry"
+        );
+
+        drag_once(&ctx, &mut world);
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_depth(),
+            2,
+            "a second drag after release must be a second undo entry"
+        );
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(current_val(&world), after_first);
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(current_val(&world), before);
     }
 }
 

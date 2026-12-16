@@ -21,6 +21,9 @@
 //! - [`step_armored`] is [`step`] with penetration and ricochet rules ([`PenetrationParams`]) and
 //!   the [`Armor`] of the surface hit ([`ArmoredHits`]; [`ArmoredScan`] is the reference): a shot
 //!   glances off a shallow hit and passes through a plate it can defeat (ADR-10747).
+//! - [`HullScanHits`] tests the same swept sphere against seam and physics-core hull parts (face
+//!   planes, not the part's bounding sphere) and keeps a 16 m segment grid as a reject-only
+//!   broadphase (ADR-15628).
 //! - [`ProjectilePool`] keeps up to a fixed number of projectiles in slots issued by
 //!   [`crate::ids::DetIdAllocator`], steps them in ascending slot order and appends their impacts
 //!   in that order, with no heap allocation after construction.
@@ -59,6 +62,7 @@ use crate::site_physics::WorldPhysics;
 
 mod armor;
 mod hits;
+mod hull_scan;
 mod pool;
 mod scenario;
 
@@ -69,6 +73,7 @@ pub use armor::{
     Solid, step_armored,
 };
 pub use hits::{HitBox, HitPlane, HitSphere, LinearScanHits, NoHits};
+pub use hull_scan::{HullContact, HullScanHits};
 pub use pool::{ArmoredOutput, PoolEntry, ProjectilePool};
 pub use scenario::ProjectileMix;
 

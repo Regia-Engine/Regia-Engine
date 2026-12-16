@@ -440,3 +440,354 @@ fn the_estimate_is_on_the_server_tick_from_the_accept_at_64_and_128_hz() {
         }
     }
 }
+
+/// A server that stops ticking for a second (30 ticks at 30 Hz: a hitch, a debugger, a host
+/// suspended) and then carries on from the tick it stopped at, while the client keeps polling.
+/// The client's estimate ran on through the silence and is now 30 ticks ahead of the server.
+/// It used to come back at the filter's 5 % slew, 20 s for a second; once the filter's window
+/// holds only syncs from after the silence, it steps back to the server's tick (counted in
+/// `NetClient::clock_steps_back`), and a forward resync never happens.
+#[test]
+fn a_server_that_skips_30_ticks_is_met_by_one_step_back() {
+    const SKIP_TICKS: u64 = 30;
+    let path = (20, 0, 0.0);
+    let net = LoopbackNet::new();
+    let mut server = host(&net, TICK_HZ, path, CryptoMode::Required, 3);
+    let mut client = connect(&net, path, CryptoMode::Required, 3, |_| {});
+    let (o, start) = drive(&mut server, &mut client, TICK_HZ, 0, path, None, 4_000);
+    assert!(o.connected_ms.is_some(), "connects: {o:?}");
+    assert!(o.settled <= 1, "settled before the silence: {o:?}");
+    let off = |client: &Client, server: &Server, now: u64| {
+        client.estimated_server_tick(now) as i64 - server.driver().tick() as i64
+    };
+    let tick_ms = 1_000 / u64::from(TICK_HZ);
+    let silence = (start, start + SKIP_TICKS * tick_ms + 1);
+    // Eight syncs at the server's 250 ms interval fill the window after the silence.
+    let end = silence.1 + 8 * 250 + 500;
+    let mut ticker = TickClock::new(TICK_HZ, 8);
+    let mut worst_late = 0i64;
+    let mut most_ahead = 0i64;
+    for now in start..end {
+        if now.is_multiple_of(FRAME_MS) {
+            client.receive(now);
+            while client.poll_event().is_some() {}
+            for tick in client.due_input_ticks(now) {
+                let _ = client.send_input(tick, tick as i32);
+            }
+            client.flush(now);
+            let o = off(&client, &server, now);
+            most_ahead = most_ahead.max(o);
+            if now >= end - 300 {
+                worst_late = worst_late.max(o.abs());
+            }
+        }
+        let ticks = ticker.advance(1);
+        // The silent server reads nothing, runs no tick and sends nothing; the ticks it skipped
+        // are not caught up afterward.
+        if ticks > 0 && !(silence.0..silence.1).contains(&now) {
+            server.receive(now);
+            while server.poll_event().is_some() {}
+            for _ in 0..ticks {
+                server.advance_tick(|_, _| {});
+            }
+            server.flush(now);
+        }
+    }
+    println!(
+        "connect-clock skip: most ahead {most_ahead}, last 300 ms off {worst_late}, steps back {}, resyncs {}",
+        client.clock_steps_back(),
+        client.clock_resyncs()
+    );
+    assert!(
+        most_ahead >= SKIP_TICKS as i64 - 2,
+        "the silence put the estimate ahead: {most_ahead}"
+    );
+    assert!(
+        worst_late <= regia_net::feedback::CLOCK_STEP_TICKS as i64,
+        "the estimate is back on the server's tick: {worst_late} ticks off"
+    );
+    assert_eq!(client.clock_steps_back(), 1, "one step back");
+    assert_eq!(client.clock_resyncs(), 0, "no forward resync");
+}
+
+type InFlightQueue = std::collections::VecDeque<(u64, SocketAddr, Vec<u8>)>;
+
+/// Client socket wrapper that models outbound wire propagation delay independently of whether the
+/// client is currently polling: a datagram sent before a client stall still crosses the wire and
+/// reaches the server on time.
+struct WireDelaySocket {
+    inner: std::rc::Rc<std::cell::RefCell<LoopbackSocket>>,
+    delay_ms: u64,
+    clock: std::rc::Rc<std::cell::Cell<u64>>,
+    in_flight: std::rc::Rc<std::cell::RefCell<InFlightQueue>>,
+}
+
+impl WireDelaySocket {
+    fn pump(
+        inner: &std::cell::RefCell<LoopbackSocket>,
+        now_ms: u64,
+        in_flight: &std::cell::RefCell<InFlightQueue>,
+    ) {
+        let mut q = in_flight.borrow_mut();
+        while q.front().is_some_and(|(at, _, _)| *at <= now_ms) {
+            if let Some((_, dest, bytes)) = q.pop_front() {
+                let _ = inner.borrow_mut().send_to(&bytes, dest);
+            }
+        }
+    }
+}
+
+impl DatagramSocket for WireDelaySocket {
+    fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> std::io::Result<()> {
+        if self.delay_ms == 0 {
+            self.inner.borrow_mut().send_to(bytes, dest)
+        } else {
+            self.in_flight
+                .borrow_mut()
+                .push_back((self.clock.get() + self.delay_ms, dest, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+        self.inner.borrow_mut().recv_from(buf)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.borrow().local_addr()
+    }
+}
+
+/// Runs one 60 Hz client-stall scenario: connect and reach steady state, stop polling the client
+/// for `stall_ms` while the server keeps polling every 5 ms and advancing at 60 Hz, then resume
+/// the client, send one command at `estimated_server_tick + input_lead_ticks`, and keep polling
+/// for 6 s. Returns `(steady_lead, resume_lead, lead_at_1s, lead_end, apply_delay_ms,
+/// steps_back, resyncs)`.
+fn run_client_stall(path: Path, warmup_ms: u64, stall_ms: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
+    const HZ: u32 = 60;
+    const POLL_MS: u64 = 5;
+    const CMD_MARKER: i32 = 0x5A5A;
+    let net = LoopbackNet::new();
+    let mut server = host(&net, HZ, path, CryptoMode::Required, 11);
+    let clock = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let inner = std::rc::Rc::new(std::cell::RefCell::new(net.bind(addr(0)).expect("bind")));
+    let in_flight = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    let socket = WireDelaySocket {
+        inner: inner.clone(),
+        delay_ms: path.0,
+        clock: clock.clone(),
+        in_flight: in_flight.clone(),
+    };
+    let mut client: NetClient<Game, WireDelaySocket> = NetClient::connect(
+        socket,
+        addr(SERVER),
+        ClientConfig {
+            crypto: CryptoMode::Required,
+            connect_timeout_ms: 60_000,
+            ..ClientConfig::default()
+        },
+        &(),
+    )
+    .expect("connect");
+    let mut ticker = TickClock::new(HZ, 8);
+    let mut peer = None;
+    let mut connected_at = None;
+    let mut now = 0u64;
+    let mut last_sent_tick: Option<u64> = None;
+
+    // Connect and run steady state for `warmup_ms` so inputs are active and feedback has settled.
+    while connected_at.is_none_or(|at| now < at + warmup_ms) {
+        clock.set(now);
+        WireDelaySocket::pump(&inner, now, &in_flight);
+        if now.is_multiple_of(POLL_MS) {
+            client.receive(now);
+            while let Some(ev) = client.poll_event() {
+                if let ClientEvent::Connected { peer: p, .. } = ev {
+                    peer = Some(p);
+                    connected_at = Some(now);
+                }
+            }
+            if client.is_connected() {
+                let target = client.estimated_server_tick(now) + client.input_lead_ticks();
+                let from = last_sent_tick.map_or(target, |t| t + 1);
+                for tick in from..=target {
+                    let _ = client.send_input(tick, tick as i32);
+                }
+                if from <= target {
+                    last_sent_tick = Some(target);
+                }
+            }
+            client.flush(now);
+            WireDelaySocket::pump(&inner, now, &in_flight);
+
+            server.receive(now);
+            while server.poll_event().is_some() {}
+            for _ in 0..ticker.advance(POLL_MS) {
+                server.advance_tick(|_, _| {});
+            }
+            server.flush(now);
+        }
+        now += 1;
+        assert!(now < 20_000, "connected and warmed up");
+    }
+    let peer = peer.expect("peer connected");
+    let steady_lead = client.input_lead_ticks();
+
+    // Client stops polling for `stall_ms`; the wire keeps delivering already-sent packets and the
+    // server keeps polling every 5 ms and ticking at 60 Hz.
+    let stall_end = now + stall_ms;
+    while now < stall_end {
+        clock.set(now);
+        WireDelaySocket::pump(&inner, now, &in_flight);
+        if now.is_multiple_of(POLL_MS) {
+            server.receive(now);
+            while server.poll_event().is_some() {}
+            for _ in 0..ticker.advance(POLL_MS) {
+                server.advance_tick(|_, _| {});
+            }
+            server.flush(now);
+        }
+        now += 1;
+    }
+
+    // Resume the client on one update and send a single command stamped with its estimate and lead.
+    let resume_ms = now;
+    clock.set(resume_ms);
+    WireDelaySocket::pump(&inner, resume_ms, &in_flight);
+    client.receive(resume_ms);
+    while client.poll_event().is_some() {}
+    assert!(client.is_connected(), "still connected after {stall_ms} ms stall");
+    let server_tick_at_resume = server.driver().tick();
+    let resume_lead = client.input_lead_ticks();
+    let cmd_tick = client.estimated_server_tick(resume_ms) + resume_lead;
+    client
+        .send_input(cmd_tick, CMD_MARKER)
+        .expect("send command after stall");
+    client.flush(resume_ms);
+    WireDelaySocket::pump(&inner, resume_ms, &in_flight);
+    last_sent_tick = Some(cmd_tick);
+
+    // Resume regular polling on both ends for 6 s and record when the server applies the command.
+    let mut applied_ms = None;
+    let mut lead_at_1s = None;
+    let post_end = resume_ms + 6_000;
+    while now <= post_end {
+        clock.set(now);
+        WireDelaySocket::pump(&inner, now, &in_flight);
+        if now > resume_ms && now.is_multiple_of(POLL_MS) {
+            client.receive(now);
+            while client.poll_event().is_some() {}
+            let target = client.estimated_server_tick(now) + client.input_lead_ticks();
+            let from = last_sent_tick.map_or(target, |t| t + 1);
+            for tick in from..=target {
+                let _ = client.send_input(tick, tick as i32);
+            }
+            if from <= target {
+                last_sent_tick = Some(target);
+            }
+            client.flush(now);
+            WireDelaySocket::pump(&inner, now, &in_flight);
+        }
+        if now.is_multiple_of(POLL_MS) {
+            server.receive(now);
+            while server.poll_event().is_some() {}
+            for _ in 0..ticker.advance(POLL_MS) {
+                let inputs = server.advance_tick(|_, _| {});
+                if applied_ms.is_none() && inputs.get(&peer) == Some(&CMD_MARKER) {
+                    applied_ms = Some(now);
+                }
+            }
+            server.flush(now);
+        }
+        if lead_at_1s.is_none() && now >= resume_ms + 1_000 {
+            lead_at_1s = Some(client.input_lead_ticks());
+        }
+        now += 1;
+    }
+    let apply_delay_ms = applied_ms
+        .expect("server applied post-stall command")
+        .saturating_sub(resume_ms);
+    let lead_at_1s = lead_at_1s.expect("sampled at +1 s");
+    let lead_end = client.input_lead_ticks();
+    println!(
+        "client-stall path={path:?} warmup={warmup_ms}ms stall={stall_ms}ms: steady_lead={steady_lead} resume_lead={resume_lead} lead@1s={lead_at_1s} lead@6s={lead_end} server_tick={server_tick_at_resume} cmd_tick={cmd_tick} apply_delay={apply_delay_ms}ms steps_back={} resyncs={}",
+        client.clock_steps_back(),
+        client.clock_resyncs()
+    );
+    assert!(client.is_connected(), "remained connected after resume");
+    (
+        steady_lead,
+        resume_lead,
+        lead_at_1s,
+        lead_end,
+        apply_delay_ms,
+        client.clock_steps_back(),
+        client.clock_resyncs(),
+    )
+}
+
+/// A client that stops polling for several seconds while the server keeps ticking receives the
+/// server's queued tick syncs and feedback in a burst when it wakes. That is a client stall, not a
+/// silent server: the clock filter must not step back onto a stale mid-stall sync and drive the
+/// input lead to the server's input-buffer ceiling.
+#[test]
+fn a_client_poll_stall_does_not_step_clock_back_or_spike_input_lead() {
+    let loopback = (0, 0, 0.0);
+    // Test both warm-up (< 8 pre-stall syncs, ~550 ms) and full-window (2500 ms) pre-stall runs
+    // across the threshold from 2000 ms to 5000 ms.
+    let mut rows = Vec::new();
+    for warmup_ms in [550, 2_500] {
+        for stall_ms in [2_000, 2_250, 3_000, 5_000] {
+            rows.push((
+                warmup_ms,
+                stall_ms,
+                run_client_stall(loopback, warmup_ms, stall_ms),
+            ));
+        }
+    }
+    let wan = (20, 0, 0.0);
+    let wan_row = run_client_stall(wan, 2_500, 5_000);
+
+    for (warmup_ms, stall_ms, (steady, resume, at_1s, end, apply_ms, steps_back, resyncs)) in rows {
+        assert_eq!(
+            steps_back, 0,
+            "warmup={warmup_ms}ms stall={stall_ms}ms: client stall must not step clock back"
+        );
+        assert_eq!(
+            resyncs, 0,
+            "warmup={warmup_ms}ms stall={stall_ms}ms: client stall must not trigger resyncs"
+        );
+        assert!(
+            resume <= steady + 2,
+            "warmup={warmup_ms}ms stall={stall_ms}ms: resume lead {resume} exceeded steady {steady} + 2"
+        );
+        assert!(
+            at_1s <= steady + 2,
+            "warmup={warmup_ms}ms stall={stall_ms}ms: lead at +1s {at_1s} exceeded steady {steady} + 2"
+        );
+        assert!(
+            end <= steady + 2,
+            "warmup={warmup_ms}ms stall={stall_ms}ms: lasting lead {end} exceeded steady {steady} + 2"
+        );
+        // Loopback (0 ms RTT): steady lead (~2 ticks = 33 ms) plus poll grid.
+        let max_apply_ms = ((steady + 2) * 1_000).div_ceil(60) + 15;
+        assert!(
+            apply_ms <= max_apply_ms,
+            "warmup={warmup_ms}ms stall={stall_ms}ms: command took {apply_ms} ms to apply (max {max_apply_ms} ms)"
+        );
+    }
+    // Non-zero RTT (20 ms one-way = 40 ms RTT): command still applies within ~2 ticks + RTT and
+    // lead stays within a small bound of steady state.
+    let (steady, resume, at_1s, end, apply_ms, steps_back, resyncs) = wan_row;
+    assert_eq!(steps_back, 0, "40ms RTT 5000ms stall: no clock step back");
+    assert_eq!(resyncs, 0, "40ms RTT 5000ms stall: no resyncs");
+    assert!(
+        resume <= steady + 2 && at_1s <= steady + 2 && end <= steady + 2,
+        "40ms RTT 5000ms stall: steady={steady} resume={resume} at_1s={at_1s} end={end}"
+    );
+    let max_apply_ms = ((steady + 2) * 1_000).div_ceil(60) + 40 + 20;
+    assert!(
+        apply_ms <= max_apply_ms,
+        "40ms RTT 5000ms stall: command took {apply_ms} ms to apply (max {max_apply_ms} ms)"
+    );
+}

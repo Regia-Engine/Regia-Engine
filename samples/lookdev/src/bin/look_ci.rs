@@ -5,18 +5,18 @@
 //! ```text
 //! look_ci render  --out <dir> [--ue <ue plates dir>] [--width 960] [--height 540] [--frames 14]
 //!                 (the twelve parity plates at the LOOK_R2_TIER tier, plus metrics.json;
-//!                  REGIA_DO27_CONTENT=<do27-content> renders DO27's maps and plate cameras)
+//!                  REGIA_PARTNER_CONTENT=<partner-content> renders a partner game's maps and plate cameras)
 //! look_ci metrics --dir <dir> [--ue <ue plates dir>]          (metrics.json for an existing set)
 //! look_ci compare --this <set> [--prev <set>] [--ue <dir>] [--noise <noise.json>]
 //!                 [--this-label <tag>] [--prev-label <tag>] [--location <text>] [--md <path>]
-//!                 [--content <DO27 content fingerprint both sets were rendered on>]
+//!                 [--content <partner content fingerprint both sets were rendered on>]
 //!                 (sheets, heat maps, compare.json and the markdown summary into <set>)
 //! look_ci noise   --a <set> --b <set> --out <noise.json> [--label <tag>]
 //!                 (FLIP and GPU p50 spread between two renders of the same tree)
 //! ```
 //!
 //! A render *set* holds one directory per tier (`desktop-high/`, `deck/`) of `<shot>.png` and the
-//! `do27_chase --plates --csv` run as `timing.csv`. UE plates are `<shot>_ue.png` (or
+//! `partner_chase --plates --csv` run as `timing.csv`. UE plates are `<shot>_ue.png` (or
 //! `<shot>.png`) at any multiple of the render size.
 
 use std::path::{Path, PathBuf};
@@ -118,8 +118,8 @@ fn render(args: &[String]) -> Result<(), LookdevError> {
     options.width = parse("--width", options.width);
     options.height = parse("--height", options.height);
     options.frames = parse("--frames", options.frames);
-    // DO27's cooked terrain is BC7/BC5/BC4: ask for block compression when rendering it.
-    let device = if lookdev::do27::content_dir().is_some() {
+    // a partner game's cooked terrain is BC7/BC5/BC4: ask for block compression when rendering it.
+    let device = if lookdev::partner::content_dir().is_some() {
         regia_terrain::gpu::headless_bcn_device()?
     } else {
         regia_render::RenderDevice::headless()?

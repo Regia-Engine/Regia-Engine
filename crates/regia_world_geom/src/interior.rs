@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/cam_clip.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 23-84, 47-55, 88-189, 195-480, 545-713, 732-847, mark: adapt (Stage A: presentation).
-// Edits: tuning is CameraInteriorParams; [f32; 3]; det_* and regia_detsim::math; probe logs, drawn-wall grid and product names dropped; swept clip is segment plus push_disc.
-// Portions copied from Direct Order 27 (ir-sim/src/tunnels.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 89-96, 291-334, mark: adapt (Stage A: compat keeps its copies; this module is the presentation replacement).
-// Edits: camera_floor keeps the highest Floor span inside the caller's reach; mesh_spans and the ray clip call the native queries.
-// Requirements only (no source text): shell-regia/game/src/window_play.rs lines 7630-7679 and 11340-11377 (open-cut hole at the feet, world build).
 
 //! Interior chase camera (presentation).
 //!

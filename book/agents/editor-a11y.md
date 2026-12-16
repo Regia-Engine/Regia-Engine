@@ -81,7 +81,11 @@ assert!(regia_editor::a11y_audit::unnamed_widgets(&update).is_empty());
 
 ## Tests
 
+To drive a panel through these names in a test (find a widget by label, click it, assert, at 100 %
+and 200 % scale), see [Writing editor UI tests with egui_kittest](editor-ui-tests.md).
+
 ```sh
+cargo test -p regia_editor --test kittest_play_toolbar   # the play toolbar driven by AccessKit name, 100 % and 200 %
 cargo test -p regia_editor --lib a11y_audit                 # contrast math, the themes' failing pairs, names, the method
 cargo test -p regia_editor --lib a_paused_session_resumes   # the play toolbar: Resume, names, Tab + Enter
 cargo test -p regia_editor --lib keyboard_focus_activates_a_pane_and_its_hotkey   # FU-9: Tab into a viewport pane
@@ -150,7 +154,7 @@ column gives the same document.
 | VFX curves | one key list per curve ("size_over_life key 1 of 2: time 0.00, value 1.00") | Left / Right: time ±0.01 (Shift ±0.1); Alt+Up / Alt+Down: value ±5 % of the plot range (Shift ×4); presses on one key coalesce into one undo step, as a drag does | `editor.vfx_edit` `curve_move_key`, `curve_delete_key`, `curve_add_key` |
 | Conversation | **Nodes** (label or id, first step) | Alt+arrow moves the node; Enter on the selected node previews from it; Ctrl+Shift+C retargets one of its jumps (`goto`, `then`, `else`, `option <n>`) to a labelled node | `editor.conversation_edit` `move`, the `retarget` op |
 | UI animation | key list of the shown track ("opacity key at 0.50 s, value 0.50") | Left / Right: time ±0.01 s (Shift ±0.1), snapped to 10 ms; Alt+Up / Alt+Down: value ±0.01 (Shift ±0.1); Ctrl+Shift+A adds a copy 0.1 s later | `editor.ui_anim_set_key`, `editor.ui_anim_remove_key` |
-| Camera rig graph | **Nodes** ("walk node 2: boom, length param len") | Enter selects the node (its fields show below); the graph lays itself out, so there is no move | `editor.camera_rig_graph` (read) |
+| Camera rig graph | **Camera nodes** list and named card headers | Enter selects and frames a node; named parent/slot controls edit the tree, and card dragging changes session layout | `editor.camera_canvas_get`, `editor.camera_canvas_edit` |
 | Blend space | sample list ("Sample 2: Run at 1.00, 1.00") | Enter puts the preview input on the sample; Alt+arrow moves it one snap step (a 1D space also takes Left / Right; Shift: four steps) | the graph inspector's blend-space edits (`editor.anim_set_node` `data`) |
 | Animation timeline | key and marker list ("hips key 2 at 1.00 s") | Left / Right: one snap step (else 1/30 s; Shift ×10), one finished move per press | the timeline's events, applied by its panel |
 | Curve editor (clips, shots) | key list ("Key 2 of 3: 1.00 s, value 0.50, linear") | Left / Right: 1/30 s (Shift ×10); Alt+Up / Alt+Down: 5 % of the value span (Shift ×4); the interpolation kind stays on the right-click menu | `editor.anim_clip` `set_curve`, `editor.shot_panel_edit` |

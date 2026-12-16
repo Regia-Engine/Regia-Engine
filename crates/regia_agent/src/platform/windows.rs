@@ -332,10 +332,11 @@ impl io::Write for LocalStream {
 /// Creates the pipe and accepts connections in the background. There is no clean shutdown
 /// (the listener threads live for the process, as the WebSocket accept thread does); the
 /// handles close at process exit.
-pub(crate) fn start(
+pub(crate) fn start_with_policy(
     token: String,
     _dir: &Path,
     board: Option<RenderOutBoard>,
+    allow_fast_quit: bool,
 ) -> io::Result<Option<LocalServer>> {
     let address = pipe_address();
     // The first instance must create the name: if another process already holds it, fail
@@ -347,7 +348,7 @@ pub(crate) fn start(
         .name("regia-agent-local-accept".into())
         .spawn({
             let address = address.clone();
-            move || accept_loop(first, token, address, tx, live, board)
+            move || accept_loop(first, token, address, tx, live, board, allow_fast_quit)
         })?;
     Ok(Some(LocalServer {
         address: address.clone(),
@@ -369,6 +370,7 @@ fn accept_loop(
     tx: crossbeam_channel::Sender<Inbound>,
     live: Arc<AtomicUsize>,
     board: Option<RenderOutBoard>,
+    allow_fast_quit: bool,
 ) {
     let mut pending = Some(first);
     let mut failures = 0u32;
@@ -430,8 +432,8 @@ fn accept_loop(
             .name("regia-agent-local-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                // serve_connection owns the instance; its Drop closes the handle.
-                local::serve_connection(instance, &token, &tx, board.as_ref());
+                // serve_connection_with_policy owns the instance; its Drop closes the handle.
+                local::serve_connection_with_policy(instance, &token, &tx, board.as_ref(), allow_fast_quit);
             });
         if let Err(err) = spawned {
             tracing::warn!(target: "regia_agent", "cannot start local connection thread: {err}");

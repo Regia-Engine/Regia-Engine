@@ -388,6 +388,41 @@ pub struct MapReport {
     pub used: bool,
 }
 
+/// Compatible composition of a source [`MapReport`] (glTF JSON slot assignment) with the viewer
+/// loader's actual binding outcome ([`crate::mesh_source::LoadedMapReport`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMapResolution {
+    /// The material's name.
+    pub material: String,
+    /// The glTF material index.
+    pub material_index: usize,
+    /// The texture slot.
+    pub slot: MapSlot,
+    /// Whether the glTF JSON assigned a texture to this slot.
+    pub source_bound: bool,
+    /// Source image dimensions reported from the glTF document, if any.
+    pub source_size: Option<(u32, u32)>,
+    /// Whether the viewer loader actually decoded and bound a texture onto the runtime material.
+    pub loader_bound: bool,
+    /// Decoded dimensions of the bound runtime texture (`None` when not bound).
+    pub loader_size: Option<(u32, u32)>,
+    /// Detailed loader binding status.
+    pub status: crate::mesh_source::LoadedMapStatus,
+    /// Whether visible geometry draws with this material.
+    pub used: bool,
+    /// Lowercase ASCII reason code when the loader did not bind a requested slot.
+    pub reason: Option<String>,
+}
+
+impl ModelMapResolution {
+    /// Whether a used material assigned a texture in the glTF JSON that the viewer loader failed
+    /// to bind onto the runtime material.
+    #[must_use]
+    pub const fn mismatched(&self) -> bool {
+        self.used && self.source_bound && !self.loader_bound
+    }
+}
+
 /// Which budget a [`BudgetFlag`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1077,6 +1112,56 @@ impl ModelReport {
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.flags.is_empty() && self.duplicate_names.is_empty() && self.orphans.is_empty()
+    }
+
+    /// Composes source slot assignments ([`Self::maps`]) with loader-side binding outcomes
+    /// ([`crate::mesh_source::LoadedMapReport`]) without altering [`ModelReport`] or
+    /// [`MapReport`]. Slots missing from `loaded` are reported as unbound when `source.bound` is
+    /// true.
+    #[must_use]
+    pub fn compose_loaded_maps(
+        &self,
+        loaded: &[crate::mesh_source::LoadedMapReport],
+    ) -> Vec<ModelMapResolution> {
+        use crate::mesh_source::{LoadedMapStatus, MAP_REASON_NOT_BOUND};
+        self.maps
+            .iter()
+            .map(|src| {
+                let matched = loaded
+                    .iter()
+                    .find(|row| row.material_index == src.material_index && row.slot == src.slot);
+                match matched {
+                    Some(row) => ModelMapResolution {
+                        material: src.material.clone(),
+                        material_index: src.material_index,
+                        slot: src.slot,
+                        source_bound: src.bound,
+                        source_size: src.size,
+                        loader_bound: row.bound,
+                        loader_size: row.size,
+                        status: row.status,
+                        used: row.used,
+                        reason: row.reason.clone(),
+                    },
+                    None => ModelMapResolution {
+                        material: src.material.clone(),
+                        material_index: src.material_index,
+                        slot: src.slot,
+                        source_bound: src.bound,
+                        source_size: src.size,
+                        loader_bound: false,
+                        loader_size: None,
+                        status: if src.bound {
+                            LoadedMapStatus::Failed
+                        } else {
+                            LoadedMapStatus::Unassigned
+                        },
+                        used: src.used,
+                        reason: src.bound.then(|| MAP_REASON_NOT_BOUND.to_string()),
+                    },
+                }
+            })
+            .collect()
     }
 
     /// The report as JSON (the shape `editor.model_report` returns under `report`).

@@ -697,3 +697,138 @@ fn a_repeat_with_template_row_height_virtualizes_at_the_template_height() {
     let list = feed(&mut app);
     assert_eq!(app.world().get::<ListView>(list).expect("list").item_height, 40.0);
 }
+
+/// UID-04 (ADR-10239 § 7c): `ui.collection_state` exposes whether a virtualized repeat measures
+/// per-row heights (`measured_heights`, `measured_count`).
+#[test]
+fn collection_state_reports_measured_heights_fields() {
+    let mut app = app(5);
+    let _list = feed(&mut app);
+    let state = call(app.world_mut(), "ui.collection_state", &json!({})).expect("state");
+    assert_eq!(
+        state["hosts"][0]["measured_heights"],
+        json!(false),
+        "virtualized host reports measured_heights: {state}"
+    );
+    assert_eq!(
+        state["hosts"][0]["measured_count"],
+        json!(0),
+        "virtualized host reports measured_count: {state}"
+    );
+}
+
+/// UID-04 (ADR-10239 § 7c, ADR-14479): a virtualized repeat list with `MeasuredRowHeights`
+/// measures each materialized row's content height automatically into `ListHeights`, stacks rows
+/// without overlap, tracks content edits, and reports measured state through `ui.collection_state`.
+#[test]
+fn a_repeat_with_measured_row_heights_measures_variable_rows_and_tracks_edits() {
+    const VARIABLE: &str = r#"(version: 12, root: (
+        style: (direction: column),
+        children: [
+            (name: "feed", widget: list(0, 32.0), style: (size: (180, 400)), clip: true,
+                repeat: (source: "FeedVm.items", key: "id"),
+                children: [
+                    (name: "row", style: (direction: column, size: (Percent(100), Auto)), children: [
+                        (name: "label", text: (spans: ["-"], wrap: word), bindings: [(source: ".name")]),
+                    ]),
+                ]),
+        ],
+    ))"#;
+    let mut app = app_with(VARIABLE, 30);
+    let list = feed(&mut app);
+    {
+        let mut vm = app.world_mut().resource_mut::<FeedVm>();
+        vm.items[0].name = "Short".to_owned();
+        vm.items[1].name = "A long wrapping paragraph that spans multiple lines inside a 180 px column so this row measures much taller than row zero.".to_owned();
+        vm.items[2].name = "End".to_owned();
+    }
+    app.world_mut()
+        .entity_mut(list)
+        .insert(regia_ui::MeasuredRowHeights::new(32.0));
+    for _ in 0..4 {
+        app.update();
+    }
+    let s = scale(&app, list);
+    let r0 = app
+        .world()
+        .get::<ComputedNode>(row_of(&app, list, 0))
+        .expect("r0")
+        .rect;
+    let r1 = app
+        .world()
+        .get::<ComputedNode>(row_of(&app, list, 1))
+        .expect("r1")
+        .rect;
+    let r2 = app
+        .world()
+        .get::<ComputedNode>(row_of(&app, list, 2))
+        .expect("r2")
+        .rect;
+    let (h0, h1) = (r0[3] / s, r1[3] / s);
+    assert!(
+        h1 > h0 + 15.0,
+        "wrapped row 1 must measure taller than short row 0: h0={h0}, h1={h1}"
+    );
+    assert!(
+        (r1[1] - (r0[1] + r0[3])).abs() <= 2.0,
+        "row 1 starts below row 0: r0={r0:?}, r1={r1:?}"
+    );
+    assert!(
+        (r2[1] - (r1[1] + r1[3])).abs() <= 2.0,
+        "row 2 starts below tall row 1 without overlap: r1={r1:?}, r2={r2:?}"
+    );
+    let heights = app
+        .world()
+        .get::<regia_ui::ListHeights>(list)
+        .expect("ListHeights");
+    assert_eq!(heights.0.len(), 30);
+    assert!(
+        heights.0[1] > heights.0[0] + 15.0,
+        "ListHeights prefix source reflects measured rows: {:?}",
+        &heights.0[..4]
+    );
+    // Unmaterialized row far down still holds the estimated fallback height.
+    assert!(
+        (heights.0[29] - 32.0).abs() < 0.5,
+        "unmeasured off-screen row keeps estimate: {}",
+        heights.0[29]
+    );
+
+    let state = call(app.world_mut(), "ui.collection_state", &json!({})).expect("state");
+    assert_eq!(state["hosts"][0]["measured_heights"], json!(true), "{state}");
+    assert!(
+        state["hosts"][0]["measured_count"].as_u64().unwrap_or(0) >= 3,
+        "measured_count reflects materialized rows: {state}"
+    );
+
+    // Content edit on row 0 grows its height and shifts row 1 down on subsequent frames.
+    let y1_before = r1[1];
+    app.world_mut().resource_mut::<FeedVm>().items[0].name =
+        "Row zero now wraps across several lines inside the 180 px list column to test dynamic height updates."
+            .to_owned();
+    for _ in 0..4 {
+        app.update();
+    }
+    let r0_after = app
+        .world()
+        .get::<ComputedNode>(row_of(&app, list, 0))
+        .expect("r0")
+        .rect;
+    let r1_after = app
+        .world()
+        .get::<ComputedNode>(row_of(&app, list, 1))
+        .expect("r1")
+        .rect;
+    assert!(
+        r0_after[3] > r0[3] + 10.0,
+        "row 0 grew after content edit: {} -> {}",
+        r0[3],
+        r0_after[3]
+    );
+    assert!(
+        r1_after[1] > y1_before + 10.0,
+        "row 1 shifted down when row 0 grew: {} -> {}",
+        y1_before,
+        r1_after[1]
+    );
+}

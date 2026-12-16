@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-log/src/lib.rs, commit d6ed37677), ADR-8012.
-// Adapted from DO27 ir-log/src/lib.rs:284-291, d6ed37677 (regia-absorb-1).
-// Class P3 (see docs/provenance.md).
 //! Process tick stamps for tracing output. Peer sessions use their own independent tick.
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Offscreen GPU evidence tests for the M14 VFX suite (lavapipe in CI, any adapter locally).
 //!
-//! Every shot of the DO27 event set + decals + trail + camera shake is rendered mid-effect
+//! Every shot of the partner game event set + decals + trail + camera shake is rendered mid-effect
 //! through the full stack (CPU scheduling → GPU simulation → transparent draw over the
 //! harness's lit ground + sky) and judged with the with/without diff metrics: an empty,
 //! black or blown-out effect fails the test (see `regia_vfx::measure`). Warm/cool colour
@@ -50,7 +50,7 @@ fn backdrop_baseline_is_exposed_correctly() {
 }
 
 #[test]
-fn every_do27_effect_shot_is_plausible() {
+fn every_partner_effect_shot_is_plausible() {
     let mut failures: Vec<String> = Vec::new();
     for shot in effect_shots() {
         let result = match render_shot(device(), &shot, W, H) {

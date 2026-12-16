@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Read-only Audio Patch inspector (ADR-10464, KI-ED-042).
+//! Audio Patch inspector and patch-file edits (ADR-10464, ADR-15103).
 //!
 //! Opening a `.audiopatch.ron` file shows its layers, its parameter bindings and the version
-//! stored in the file. The inspector reads the RON itself. It does not call
-//! `AudioPatchDef::from_ron`, `migrate_to_latest` or `to_ron`, and it never writes the file.
-//! A newer file (work item 8213 may raise the patch version) is displayed as stored. A version this
-//! engine's loader would migrate stays at the version the file names.
+//! stored in the file. Open reads the RON without calling `AudioPatchDef::from_ron`,
+//! `migrate_to_latest` or `to_ron`, and it does not write the file. A newer file is displayed
+//! as stored. A version this engine's loader would migrate stays at the version the file names.
 //!
-//! The dock tab is not wired: `panel` on the asset-open row is `None`. [`audio_patch_panel`]
-//! draws the view when a later shell calls it. Live edits of a playing patch stay on
-//! `editor.set_property` for the entity that carries `AudioPatchSource`.
+//! Opening focuses the DSP Graph dock. [`audio_patch_panel`] still draws the inspector lines.
+//! `editor.audio_patch_edit` writes through the current serializer after an explicit upgrade
+//! when the stored version is older. Each write is one entry on the editor undo stack.
+//! Live edits of a playing patch stay on `editor.set_property` for the entity that carries
+//! `AudioPatchSource`.
 
-use std::path::Path;
+use std::{io::Read as _, path::Path};
 
 use regia_agent::protocol::{self, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -21,6 +22,7 @@ use regia_audio::{
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
+use crate::command::{CommandTouch, EditorCommand, UndoStack};
 use crate::viewport_agent::Handler;
 
 /// The most bytes the inspector reads from one patch file.
@@ -170,12 +172,27 @@ pub struct AudioPatchView {
 pub struct AudioPatchPanel {
     view: Option<AudioPatchView>,
     error: Option<InspectError>,
+    canvas: Option<crate::dsp::canvas::CanvasGraph>,
+    /// Decoded body when the stored version is one this editor can edit.
+    source: Option<AudioPatchDef>,
+    /// Exact file bytes last loaded or written.
+    saved: Vec<u8>,
+    /// True when memory holds an edit that has not been written.
+    dirty: bool,
+    reload: crate::dsp::reload::ReloadPrompt,
+    /// Disk bytes captured when a conflict was raised.
+    last_disk: Vec<u8>,
 }
 
 impl AudioPatchPanel {
     /// The open view, when a file was read.
     pub fn view(&self) -> Option<&AudioPatchView> {
         self.view.as_ref()
+    }
+
+    /// The graph projected from the supported patch body during open.
+    pub(crate) fn canvas(&self) -> Option<&crate::dsp::canvas::CanvasGraph> {
+        self.canvas.as_ref()
     }
 }
 
@@ -188,21 +205,31 @@ impl AudioPatchPanel {
 /// `audio_patch_parse` when the text has no readable version. The open method maps this
 /// string into that agent code.
 pub fn inspect_ron(path: &str, text: &str) -> Result<AudioPatchView, String> {
+    inspect_body(path, text).map(|(view, _)| view)
+}
+
+fn inspect_body(path: &str, text: &str) -> Result<(AudioPatchView, Option<AudioPatchDef>), String> {
     let peeked = regia_core::version::peek_ron_version(text)
         .map_err(|err| format!("cannot read the patch version: {err}"))?;
     match ron::from_str::<AudioPatchDef>(text) {
-        Ok(def) => Ok(view_from_def(path, &def)),
-        Err(err) => Ok(AudioPatchView {
-            path: path.to_owned(),
-            version: peeked,
-            engine_version: PATCH_VERSION,
-            name: String::new(),
-            bus: None,
-            parameters: Vec::new(),
-            layers: Vec::new(),
-            bindings: Vec::new(),
-            body_error: Some(err.to_string()),
-        }),
+        Ok(def) => Ok((
+            view_from_def(path, &def),
+            (1..=PATCH_VERSION).contains(&peeked).then_some(def),
+        )),
+        Err(err) => Ok((
+            AudioPatchView {
+                path: path.to_owned(),
+                version: peeked,
+                engine_version: PATCH_VERSION,
+                name: String::new(),
+                bus: None,
+                parameters: Vec::new(),
+                layers: Vec::new(),
+                bindings: Vec::new(),
+                body_error: Some(err.to_string()),
+            },
+            None,
+        )),
     }
 }
 
@@ -477,11 +504,18 @@ fn state_json(panel: &AudioPatchPanel) -> Value {
     }
 }
 
-fn store_view(world: &mut World, view: AudioPatchView) -> Value {
+fn install_loaded(world: &mut World, view: AudioPatchView, def: Option<AudioPatchDef>, text: &str) -> Value {
     let json = view_json(&view);
+    let canvas = def.as_ref().map(crate::dsp::canvas::patch_graph);
     world.insert_resource(AudioPatchPanel {
         view: Some(view),
         error: None,
+        canvas,
+        source: def,
+        saved: text.as_bytes().to_vec(),
+        dirty: false,
+        reload: crate::dsp::reload::ReloadPrompt::default(),
+        last_disk: Vec::new(),
     });
     json
 }
@@ -491,6 +525,7 @@ fn store_error(world: &mut World, err: InspectError) -> RpcError {
     world.insert_resource(AudioPatchPanel {
         view: None,
         error: Some(err),
+        ..AudioPatchPanel::default()
     });
     rpc
 }
@@ -505,6 +540,7 @@ fn clear_with_rpc(world: &mut World, err: RpcError) -> RpcError {
     world.insert_resource(AudioPatchPanel {
         view: None,
         error: Some(InspectError::new(code, err.message.clone())),
+        ..AudioPatchPanel::default()
     });
     err
 }
@@ -558,12 +594,21 @@ fn read_patch(full: &Path) -> Result<String, InspectError> {
             ),
         ));
     }
-    let bytes = std::fs::read(full).map_err(|err| {
-        InspectError::new(
-            "audio_patch_unreadable",
-            format!("cannot read {}: {err}", full.display()),
-        )
-    })?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(full)
+        .and_then(|file| file.take(AUDIO_PATCH_READ_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|err| {
+            InspectError::new(
+                "audio_patch_unreadable",
+                format!("cannot read {}: {err}", full.display()),
+            )
+        })?;
+    if bytes.len() as u64 > AUDIO_PATCH_READ_LIMIT {
+        return Err(InspectError::new(
+            "audio_patch_too_large",
+            format!("{} exceeds {AUDIO_PATCH_READ_LIMIT} bytes", full.display()),
+        ));
+    }
     String::from_utf8(bytes).map_err(|_| {
         InspectError::new(
             "audio_patch_unreadable",
@@ -572,7 +617,7 @@ fn read_patch(full: &Path) -> Result<String, InspectError> {
     })
 }
 
-fn open_patch(world: &mut World, params: &Value) -> Result<AudioPatchView, RpcError> {
+fn audio_patch_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let _span = tracing::debug_span!(target: "regia_editor", "audio_patch_open").entered();
     let root = match crate::agent_ext::project_root(world) {
         Ok(root) => root,
@@ -602,13 +647,9 @@ fn open_patch(world: &mut World, params: &Value) -> Result<AudioPatchView, RpcEr
     let full = regia_agent::req_path::project_path_in(&root, "path", &rel)
         .map_err(|err| clear_with_rpc(world, err))?;
     let text = read_patch(&full).map_err(|err| store_error(world, err))?;
-    inspect_ron(&rel, &text)
-        .map_err(|message| store_error(world, InspectError::new("audio_patch_parse", message)))
-}
-
-fn audio_patch_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let view = open_patch(world, params)?;
-    Ok(store_view(world, view))
+    let (view, def) = inspect_body(&rel, &text)
+        .map_err(|message| store_error(world, InspectError::new("audio_patch_parse", message)))?;
+    Ok(install_loaded(world, view, def, &text))
 }
 
 fn audio_patch_state(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
@@ -619,7 +660,454 @@ fn audio_patch_state(world: &mut World, _params: &Value) -> Result<Value, RpcErr
     })
 }
 
-/// `editor.audio_patch_open` and `editor.audio_patch_state`.
+fn edit_code(code: &str, message: impl Into<String>) -> InspectError {
+    InspectError::new(code, message)
+}
+
+struct ParamEdit {
+    index: i64,
+    min: Option<f64>,
+    max: Option<f64>,
+    smoothing_secs: Option<f64>,
+}
+
+struct LayerEdit {
+    index: i64,
+    volume_db: Option<f64>,
+    name: Option<String>,
+}
+
+enum PatchEdit {
+    Param(ParamEdit),
+    Layer(LayerEdit),
+}
+
+fn opt_f64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<f64>, InspectError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| edit_code("audio_patch_bad_op", format!("{key} must be a number"))),
+        Some(_) => Err(edit_code("audio_patch_bad_op", format!("{key} must be a number"))),
+    }
+}
+
+fn index_field(obj: &serde_json::Map<String, Value>) -> Result<i64, InspectError> {
+    match obj.get("index") {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| edit_code("audio_patch_bad_op", "index must be an integer")),
+        _ => Err(edit_code("audio_patch_bad_op", "index must be an integer")),
+    }
+}
+
+fn parse_param(obj: &serde_json::Map<String, Value>) -> Result<ParamEdit, InspectError> {
+    let edit = ParamEdit {
+        index: index_field(obj)?,
+        min: opt_f64(obj, "min")?,
+        max: opt_f64(obj, "max")?,
+        smoothing_secs: opt_f64(obj, "smoothing_secs")?,
+    };
+    if edit.min.is_none() && edit.max.is_none() && edit.smoothing_secs.is_none() {
+        return Err(edit_code(
+            "audio_patch_bad_op",
+            "set_parameter needs min, max or smoothing_secs",
+        ));
+    }
+    Ok(edit)
+}
+
+fn parse_layer(obj: &serde_json::Map<String, Value>) -> Result<LayerEdit, InspectError> {
+    let name = match obj.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(edit_code("audio_patch_bad_op", "name must be a string")),
+    };
+    let edit = LayerEdit {
+        index: index_field(obj)?,
+        volume_db: opt_f64(obj, "volume_db")?,
+        name,
+    };
+    if edit.volume_db.is_none() && edit.name.is_none() {
+        return Err(edit_code(
+            "audio_patch_bad_op",
+            "set_layer needs volume_db or name",
+        ));
+    }
+    Ok(edit)
+}
+
+fn parse_edit(params: &Value) -> Result<(bool, Vec<PatchEdit>), InspectError> {
+    let upgrade = match params.get("upgrade") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(edit_code("audio_patch_bad_op", "upgrade must be a boolean")),
+    };
+    let ops = match params.get("ops") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(ops)) => ops.clone(),
+        Some(_) => return Err(edit_code("audio_patch_bad_op", "ops must be an array")),
+    };
+    if ops.len() > 32 {
+        return Err(edit_code("audio_patch_bad_op", "ops holds at most 32 edits"));
+    }
+    let mut parsed = Vec::with_capacity(ops.len());
+    for op in ops {
+        let Some(obj) = op.as_object() else {
+            return Err(edit_code("audio_patch_bad_op", "each op must be an object"));
+        };
+        let Some(name) = obj.get("op").and_then(Value::as_str) else {
+            return Err(edit_code("audio_patch_bad_op", "op is required"));
+        };
+        match name {
+            "set_parameter" => parsed.push(PatchEdit::Param(parse_param(obj)?)),
+            "set_layer" => parsed.push(PatchEdit::Layer(parse_layer(obj)?)),
+            _ => return Err(edit_code("audio_patch_bad_op", "unknown op")),
+        }
+    }
+    Ok((upgrade, parsed))
+}
+
+fn finite_f32(value: f64) -> Result<f32, InspectError> {
+    let number = value as f32;
+    if number.is_finite() {
+        Ok(number)
+    } else {
+        Err(edit_code("audio_patch_bad_value", "a number must be finite"))
+    }
+}
+
+fn range_index(index: i64, len: usize) -> Result<usize, InspectError> {
+    let Ok(index) = usize::try_from(index) else {
+        return Err(edit_code("audio_patch_bad_index", "index is out of range"));
+    };
+    if index >= len {
+        return Err(edit_code("audio_patch_bad_index", "index is out of range"));
+    }
+    Ok(index)
+}
+
+fn apply_patch_ops(def: &mut AudioPatchDef, ops: &[PatchEdit]) -> Result<(), InspectError> {
+    for op in ops {
+        match op {
+            PatchEdit::Param(edit) => {
+                let index = range_index(edit.index, def.parameters.len())?;
+                let param = &mut def.parameters[index];
+                if let Some(min) = edit.min {
+                    param.min = finite_f32(min)?;
+                }
+                if let Some(max) = edit.max {
+                    param.max = finite_f32(max)?;
+                }
+                if let Some(smoothing) = edit.smoothing_secs {
+                    param.smoothing_secs = finite_f32(smoothing)?;
+                }
+            }
+            PatchEdit::Layer(edit) => {
+                let index = range_index(edit.index, def.layers.len())?;
+                let layer = &mut def.layers[index];
+                if let Some(volume) = edit.volume_db {
+                    layer.volume_db = finite_f32(volume)?;
+                }
+                if let Some(name) = &edit.name {
+                    if name.is_empty() {
+                        return Err(edit_code(
+                            "audio_patch_bad_value",
+                            "a layer name must not be empty",
+                        ));
+                    }
+                    layer.name.clone_from(name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn coalesce_key(upgrade: bool, ops: &[PatchEdit]) -> Option<String> {
+    match (upgrade, ops) {
+        (true, []) => Some("upgrade".to_owned()),
+        (false, [PatchEdit::Param(edit)]) => Some(format!("param:{}", edit.index)),
+        (false, [PatchEdit::Layer(edit)]) => Some(format!("layer:{}", edit.index)),
+        _ => None,
+    }
+}
+
+fn write_patch_bytes(world: &World, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let root = crate::agent_ext::project_root(world).map_err(|err| err.message.clone())?;
+    let full =
+        regia_agent::req_path::project_path_in(&root, "path", rel).map_err(|err| err.message.clone())?;
+    crate::atomic_write::write_atomic(&full, bytes)
+}
+
+fn reload_saved(world: &mut World, path: &str, text: &str) {
+    match inspect_body(path, text) {
+        Ok((view, def)) => {
+            let _ = install_loaded(world, view, def, text);
+        }
+        Err(message) => tracing::warn!("audio patch reload failed: {message}"),
+    }
+}
+
+struct AudioPatchFileEdit {
+    path: String,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    key: Option<String>,
+}
+
+impl AudioPatchFileEdit {
+    fn write_reload(&self, world: &mut World, bytes: &[u8]) {
+        if let Err(message) = write_patch_bytes(world, &self.path, bytes) {
+            tracing::warn!("audio patch undo write failed: {message}");
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            tracing::warn!("audio patch undo bytes are not UTF-8");
+            return;
+        };
+        reload_saved(world, &self.path, text);
+    }
+}
+
+impl EditorCommand for AudioPatchFileEdit {
+    fn apply(&mut self, world: &mut World) {
+        let after = self.after.clone();
+        self.write_reload(world, &after);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        let before = self.before.clone();
+        self.write_reload(world, &before);
+    }
+
+    fn merge(&mut self, next: &dyn EditorCommand) -> bool {
+        let Some(next) = (next as &dyn std::any::Any).downcast_ref::<AudioPatchFileEdit>() else {
+            return false;
+        };
+        if self.path == next.path && self.key.is_some() && self.key == next.key && self.after == next.before {
+            self.after.clone_from(&next.after);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn changes_level_state(&self) -> bool {
+        false
+    }
+
+    fn touched(&self) -> Vec<CommandTouch> {
+        vec![CommandTouch::asset(self.path.clone(), self.key.clone())]
+    }
+
+    fn description(&self) -> String {
+        let path = &self.path;
+        format!("Audio patch: {path}")
+    }
+}
+
+/// Applies `upgrade` and `ops` to the open patch. Shape errors are reported before the open check.
+/// A write is one global undo entry. The open view stays unread and unmigrated.
+pub(crate) fn edit_open_patch(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let (upgrade, ops) = parse_edit(params).map_err(|err| err.rpc())?;
+    let Some(panel) = world.get_resource::<AudioPatchPanel>() else {
+        return Err(edit_code("audio_patch_not_open", "no audio patch is open").rpc());
+    };
+    if panel.view.is_none() {
+        return Err(edit_code("audio_patch_not_open", "no audio patch is open").rpc());
+    }
+    let Some(source) = panel.source.clone() else {
+        return Err(edit_code("audio_patch_not_editable", "the open patch cannot be edited").rpc());
+    };
+    let path = panel
+        .view
+        .as_ref()
+        .map(|view| view.path.clone())
+        .unwrap_or_default();
+    let saved = panel.saved.clone();
+    if source.version < PATCH_VERSION && !upgrade {
+        return Err(edit_code(
+            "audio_patch_needs_upgrade",
+            "pass upgrade true to write the current patch serializer",
+        )
+        .rpc());
+    }
+    let mut next = source.clone();
+    if upgrade {
+        next.migrate_to_latest()
+            .map_err(|err| edit_code("audio_patch_not_editable", err.to_string()).rpc())?;
+    }
+    apply_patch_ops(&mut next, &ops).map_err(|err| err.rpc())?;
+    if next == source {
+        return Err(edit_code("audio_patch_unchanged", "the patch is unchanged").rpc());
+    }
+    let text = next
+        .to_ron()
+        .map_err(|err| edit_code("audio_patch_io_failed", err.to_string()).rpc())?;
+    write_patch_bytes(world, &path, text.as_bytes())
+        .map_err(|message| edit_code("audio_patch_io_failed", message).rpc())?;
+    reload_saved(world, &path, &text);
+    let command = AudioPatchFileEdit {
+        path,
+        before: saved,
+        after: text.into_bytes(),
+        key: coalesce_key(upgrade, &ops),
+    };
+    world
+        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+        .push(Box::new(command));
+    let depth = world.resource::<UndoStack>().undo_depth();
+    Ok(json!({ "wrote": true, "version": next.version, "undo_depth": depth }))
+}
+
+fn audio_patch_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    edit_open_patch(world, params)
+}
+
+/// Whether the open patch is waiting on a disk conflict.
+#[must_use]
+pub(crate) fn patch_conflict(world: &World) -> bool {
+    world
+        .get_resource::<AudioPatchPanel>()
+        .is_some_and(|panel| panel.reload.conflict())
+}
+
+/// Clears a patch conflict and keeps the editor copy. Does not write.
+pub(crate) fn keep_patch_mine(world: &mut World) {
+    if let Some(mut panel) = world.get_resource_mut::<AudioPatchPanel>() {
+        panel.reload.keep_mine();
+    }
+}
+
+/// Compares `disk` with the open patch. A clean change replaces memory. An unsaved edit raises
+/// the conflict prompt. A body that does not decode leaves the open patch as it is.
+pub(crate) fn note_patch_disk(world: &mut World, disk: &[u8]) {
+    let Some(panel) = world.get_resource::<AudioPatchPanel>() else {
+        return;
+    };
+    let Some(view) = panel.view.as_ref() else {
+        return;
+    };
+    let path = view.path.clone();
+    let dirty = panel.dirty;
+    let changed = disk != panel.saved.as_slice();
+    match crate::dsp::reload::classify(dirty, changed) {
+        crate::dsp::reload::ReloadClass::Unchanged => {}
+        crate::dsp::reload::ReloadClass::Silent => {
+            let Ok(text) = std::str::from_utf8(disk) else {
+                return;
+            };
+            let Ok((view, Some(def))) = inspect_body(&path, text) else {
+                return;
+            };
+            if view.body_error.is_some() {
+                return;
+            }
+            let _ = install_loaded(world, view, Some(def), text);
+        }
+        crate::dsp::reload::ReloadClass::Conflict => {
+            if let Some(mut panel) = world.get_resource_mut::<AudioPatchPanel>() {
+                panel.reload.observe(crate::dsp::reload::ReloadClass::Conflict);
+                panel.last_disk = disk.to_vec();
+            }
+        }
+    }
+}
+
+/// Installs the stored disk copy of a patch conflict as one undoable file write.
+/// A body that does not decode leaves the prompt in place.
+pub(crate) fn take_patch_theirs(world: &mut World) {
+    let Some(panel) = world.get_resource::<AudioPatchPanel>() else {
+        return;
+    };
+    if !panel.reload.conflict() {
+        return;
+    }
+    let disk = panel.last_disk.clone();
+    let path = panel
+        .view
+        .as_ref()
+        .map(|view| view.path.clone())
+        .unwrap_or_default();
+    let Some(source) = panel.source.clone() else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(&disk) else {
+        return;
+    };
+    let Ok((view, Some(def))) = inspect_body(&path, text) else {
+        return;
+    };
+    if view.body_error.is_some() {
+        return;
+    }
+    let Ok(before) = source.to_ron() else {
+        return;
+    };
+    if let Err(message) = write_patch_bytes(world, &path, &disk) {
+        tracing::warn!("audio patch take-theirs write failed: {message}");
+        return;
+    }
+    let _ = install_loaded(world, view, Some(def), text);
+    world
+        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+        .push(Box::new(AudioPatchFileEdit {
+            path,
+            before: before.into_bytes(),
+            after: disk,
+            key: Some("reload".to_owned()),
+        }));
+}
+
+/// Reads the open patch file once and classifies it against the editor copy.
+pub(crate) fn read_open_patch_disk(world: &mut World) {
+    let Some(panel) = world.get_resource::<AudioPatchPanel>() else {
+        return;
+    };
+    let Some(view) = panel.view.as_ref() else {
+        return;
+    };
+    let path = view.path.clone();
+    let Ok(root) = crate::agent_ext::project_root(world) else {
+        return;
+    };
+    let Ok(full) = regia_agent::req_path::project_path_in(&root, "path", &path) else {
+        return;
+    };
+    let Ok(text) = read_patch(&full) else {
+        return;
+    };
+    note_patch_disk(world, text.as_bytes());
+}
+
+/// Changes one layer name in memory and marks the patch dirty. Does not write.
+#[cfg(test)]
+pub(crate) fn set_layer_name_unwritten(world: &mut World, index: usize, name: &str) {
+    let Some(mut panel) = world.get_resource_mut::<AudioPatchPanel>() else {
+        return;
+    };
+    let canvas = {
+        let Some(source) = panel.source.as_mut() else {
+            return;
+        };
+        let Some(layer) = source.layers.get_mut(index) else {
+            return;
+        };
+        layer.name = name.to_owned();
+        crate::dsp::canvas::patch_graph(source)
+    };
+    panel.canvas = Some(canvas);
+    if let Some(view) = panel.view.as_mut()
+        && let Some(layer) = view.layers.get_mut(index)
+    {
+        layer.name = name.to_owned();
+    }
+    panel.dirty = true;
+}
+
+/// `editor.audio_patch_open`, `editor.audio_patch_state` and `editor.audio_patch_edit`.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
     vec![
@@ -657,6 +1145,31 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::Read,
             },
             audio_patch_state as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.audio_patch_edit",
+                tool: "audio_patch_edit",
+                description: "Edit the open .audiopatch.ron file. upgrade true writes the current serializer when the stored version is older. ops is a list of set_parameter (index, and at least one of min, max, smoothing_secs) and set_layer (index, and at least one of volume_db, name), at most 32, applied all or nothing. One global undo entry. Open still does not write. Errors (data.reason): audio_patch_not_open, audio_patch_not_editable, audio_patch_needs_upgrade, audio_patch_unchanged, audio_patch_bad_op, audio_patch_bad_index, audio_patch_bad_value, audio_patch_io_failed.",
+                params: &[
+                    ParamSchema {
+                        name: "upgrade",
+                        kind: "boolean",
+                        required: false,
+                        description: "Write the current patch serializer when the stored version is older.",
+                    },
+                    ParamSchema {
+                        name: "ops",
+                        kind: "array",
+                        required: false,
+                        description: "set_parameter and set_layer edits, at most 32, applied all or nothing.",
+                    },
+                ],
+                result: "{ wrote, version, undo_depth }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            audio_patch_edit as Handler,
         ),
     ]
 }
@@ -748,7 +1261,7 @@ mod tests {
         assert_eq!(opened["kind"], json!("audio_patch"));
         assert_eq!(opened["state"]["method"], json!("editor.audio_patch_state"));
         assert_eq!(opened["state"]["field"], json!("path"));
-        assert!(opened["panel"].is_null());
+        assert_eq!(opened["panel"], json!("DSP Graph"));
         let state = call(&mut world, "editor.audio_patch_state", json!({})).expect("state");
         assert_eq!(state["open"], json!(true));
         assert_eq!(state["path"], json!(rel));
@@ -925,7 +1438,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "one row owns .audiopatch.ron");
         let kind = rows[0];
         assert_eq!(kind.name, "audio_patch");
-        assert!(kind.panel.is_none());
+        assert_eq!(kind.panel, Some(crate::shell::Panel::DspGraph));
         match kind.route {
             crate::asset_open::OpenRoute::Method {
                 method,
@@ -967,7 +1480,7 @@ mod tests {
             .collect();
         assert_eq!(owned.len(), 1);
         assert_eq!(owned[0]["kind"], json!("audio_patch"));
-        assert!(owned[0]["panel"].is_null());
+        assert_eq!(owned[0]["panel"], json!("DSP Graph"));
         assert_eq!(owned[0]["state"]["method"], json!("editor.audio_patch_state"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1008,7 +1521,11 @@ mod tests {
     fn the_inspector_tools_are_not_built_in_tool_names() {
         let registered = methods();
         let mut problems = Vec::new();
-        for name in ["editor.audio_patch_open", "editor.audio_patch_state"] {
+        for name in [
+            "editor.audio_patch_open",
+            "editor.audio_patch_state",
+            "editor.audio_patch_edit",
+        ] {
             let Some((schema, _)) = registered.iter().find(|(schema, _)| schema.name == name) else {
                 problems.push(format!("{name} is not registered"));
                 continue;
@@ -1047,5 +1564,83 @@ mod tests {
             problems.is_empty(),
             "docs/specs/19-editor.md disagrees with the audio patch dispatcher: {problems:?}"
         );
+    }
+
+    #[test]
+    fn audio_patch_edit_refuses_an_older_file_until_upgrade_and_then_undoes() {
+        let root = test_root("audio-patch-upgrade");
+        let rel = "assets/audio/rover.audiopatch.ron";
+        let full = write_patch(&root, rel, V2);
+        let before = std::fs::read(&full).expect("read");
+        let mut world = test_world(&root);
+        call(&mut world, "editor.audio_patch_open", json!({ "path": rel })).expect("open");
+        let err = call(&mut world, "editor.audio_patch_edit", json!({})).expect_err("needs upgrade");
+        assert_eq!(reason(&err), "audio_patch_needs_upgrade");
+        assert_eq!(regia_code(&err), "F0002");
+        assert_eq!(std::fs::read(&full).expect("untouched"), before);
+        assert!(world.get_resource::<UndoStack>().is_none());
+        let edited =
+            call(&mut world, "editor.audio_patch_edit", json!({ "upgrade": true })).expect("upgrade");
+        assert_eq!(edited["wrote"], json!(true));
+        assert_eq!(edited["version"], json!(PATCH_VERSION));
+        assert_eq!(edited["undo_depth"], json!(1));
+        let written = std::fs::read_to_string(&full).expect("written");
+        assert_ne!(written.as_bytes(), before.as_slice());
+        let def = AudioPatchDef::from_ron(&written).expect("current serializer");
+        assert_eq!(def.version, PATCH_VERSION);
+        let mut stack = world.remove_resource::<UndoStack>().expect("stack");
+        assert!(stack.undo(&mut world));
+        world.insert_resource(stack);
+        assert_eq!(std::fs::read(&full).expect("restored"), before);
+        let state = call(&mut world, "editor.audio_patch_state", json!({})).expect("state");
+        assert_eq!(state["version"], json!(2));
+        assert_eq!(state["wrote"], json!(false));
+        assert_eq!(state["migrated"], json!(false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audio_patch_edit_coalesces_one_parameter_and_reports_unchanged() {
+        let root = test_root("audio-patch-coalesce");
+        let rel = "assets/audio/rover.audiopatch.ron";
+        let current = AudioPatchDef::from_ron(V2)
+            .expect("migrate")
+            .to_ron()
+            .expect("serialize");
+        let full = write_patch(&root, rel, &current);
+        let mut world = test_world(&root);
+        let shape =
+            call(&mut world, "editor.audio_patch_edit", json!({ "upgrade": "no" })).expect_err("shape");
+        assert_eq!(reason(&shape), "audio_patch_bad_op");
+        call(&mut world, "editor.audio_patch_open", json!({ "path": rel })).expect("open");
+        let same = call(&mut world, "editor.audio_patch_edit", json!({})).expect_err("unchanged");
+        assert_eq!(reason(&same), "audio_patch_unchanged");
+        assert!(world.get_resource::<UndoStack>().is_none());
+        let first = call(
+            &mut world,
+            "editor.audio_patch_edit",
+            json!({ "ops": [{ "op": "set_parameter", "index": 0, "max": 2.0 }] }),
+        )
+        .expect("max 2");
+        assert_eq!(first["undo_depth"], json!(1));
+        let second = call(
+            &mut world,
+            "editor.audio_patch_edit",
+            json!({ "ops": [{ "op": "set_parameter", "index": 0, "max": 3.0 }] }),
+        )
+        .expect("max 3");
+        assert_eq!(second["undo_depth"], json!(1), "the same parameter coalesces");
+        let mut stack = world.remove_resource::<UndoStack>().expect("stack");
+        assert!(stack.undo(&mut world));
+        world.insert_resource(stack);
+        assert_eq!(std::fs::read_to_string(&full).expect("restored"), current);
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+        assert!(regia_agent::guide_mentions("editor.audio_patch_edit"));
+        assert!(
+            regia_agent::toolsets::memberships("editor.audio_patch_edit")
+                .iter()
+                .any(|group| group == "audio")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -489,7 +489,10 @@ fn command_output_stops_descendants_on_timeout_and_failed_exit() {
         let pid: u32 = pid.parse().expect("a process id");
         let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => Some(stat),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // Linux procfs returns ENOENT on open or ESRCH (3) if the task exits during read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) => {
+                None
+            }
             Err(error) => {
                 let _cleanup = Descendant(pid);
                 panic!("cannot inspect descendant {pid}: {error}");

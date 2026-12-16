@@ -12,6 +12,11 @@ pub(in crate::frame) struct DepthPassInputs<'a> {
     pub(in crate::frame) scene: &'a FrameScene<'a>,
     /// Visible opaque draws.
     pub(in crate::frame) opaque_ix: &'a [usize],
+    /// Visible blended draws (tested, never drawn, by the prepass's two-phase cull).
+    pub(in crate::frame) blend_ix: &'a [usize],
+    /// Visible draws of the order-independent transparency pass, which left `blend_ix`
+    /// (tested, never drawn, like `blend_ix`).
+    pub(in crate::frame) oit_ix: &'a [usize],
     /// Material-graph pipeline sets of the frame's draws.
     pub(in crate::frame) graph_sets: &'a shadow_passes::GraphSets,
     /// The instanced depth and shadow lists.
@@ -71,6 +76,8 @@ impl FrameRenderer {
         let &DepthPassInputs {
             scene,
             opaque_ix,
+            blend_ix,
+            oit_ix,
             graph_sets,
             instanced,
             frame_pipes,
@@ -139,6 +146,8 @@ impl FrameRenderer {
                     scene,
                     draws,
                     opaque_ix,
+                    blend_ix,
+                    oit_ix,
                     instanced,
                     depth_view,
                     attach_w,

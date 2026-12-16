@@ -241,3 +241,62 @@ fn the_icon_set_method_reports_families_icons_and_maps() {
         }
     }
 }
+
+#[test]
+fn for_asset_path_maps_specific_open_kinds_and_search_types() {
+    for (path, expected) in [
+        ("assets/main.level.ron", IconId::Level),
+        ("assets/props/crate.prefab.ron", IconId::Prefab),
+        ("assets/hero.glb", IconId::Cube),
+        ("assets/tex/albedo.png", IconId::Texture),
+        ("assets/audio/jump.ogg", IconId::Sound),
+        ("assets/audio/gun.cue.ron", IconId::AudioGraph),
+        ("assets/audio/patch.audiopatch.ron", IconId::AudioGraph),
+        ("assets/ui/hud.ui.ron", IconId::UiLayout),
+        ("assets/ui/fade.uianim.ron", IconId::UiMotion),
+        ("assets/data/items.table.ron", IconId::Table),
+        ("assets/data/falloff.curves.ron", IconId::Curve),
+        ("assets/ai/guard.bt.ron", IconId::DecisionTree),
+        ("assets/logic/door.logic.ron", IconId::Graph),
+        ("assets/mat/red.material.ron", IconId::Material),
+        ("assets/anim/hero.animgraph.ron", IconId::Anim),
+        ("assets/anim/hero.riggraph.ron", IconId::Rig),
+        ("assets/cine/intro.seq.ron", IconId::Sequence),
+        ("assets/notes.txt", IconId::File),
+    ] {
+        assert_eq!(for_asset_path(path), expected, "{path}");
+    }
+}
+
+#[test]
+fn icon_color_on_keeps_selected_tiles_and_custom_kinds_readable_on_every_theme() {
+    let bright_yellow = Color32::from_rgb(0xff, 0xc8, 0x00);
+    for name in THEME_CHOICES {
+        let tokens = theme(name);
+        let panel = over(tokens.panel, Color32::BLACK);
+        let surfaces = [
+            ("panel", panel, tokens.text),
+            ("shade", over(tokens.shade, panel), tokens.text),
+            ("selection", over(tokens.signal, panel), tokens.on_signal),
+        ];
+        for (label, bg, fg) in surfaces {
+            for sat in [0.0, 1.0, 2.0] {
+                for family in IconFamily::ALL {
+                    let color = family_color_on(family, tokens.panel, sat, bg, fg);
+                    let ratio = contrast_ratio(color, bg);
+                    assert!(
+                        ratio >= MIN_ICON_CONTRAST,
+                        "{name} / {label} / {} at sat={sat}: {color:?} on {bg:?} contrast {ratio:.2}",
+                        family.name()
+                    );
+                }
+                let kind_col = resolve_color_on(bright_yellow, sat, bg, fg);
+                let ratio = contrast_ratio(kind_col, bg);
+                assert!(
+                    ratio >= MIN_ICON_CONTRAST,
+                    "{name} / {label} / custom kind at sat={sat}: {kind_col:?} on {bg:?} contrast {ratio:.2}"
+                );
+            }
+        }
+    }
+}

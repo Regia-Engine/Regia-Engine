@@ -494,6 +494,187 @@ pub fn renderer_log2_gap(layer: &PtCloudLayer, sun_y: f32) -> f32 {
     (r / t).log2()
 }
 
+// ---- Broken clouds with a closed form (ADR-3252) ----
+
+/// Normalised density of [`PtCloudDensity::Waves`](crate::PtCloudDensity::Waves) at world `x`:
+/// `peak · ½ (1 + cos(2π x / period_m))`, the same expression as `cloud_density_at` in `pt.wgsl`.
+#[must_use]
+pub fn wave_density(x: f64, peak: f64, period_m: f64) -> f64 {
+    if period_m <= 0.0 {
+        return peak;
+    }
+    peak * 0.5 * (1.0 + (std::f64::consts::TAU * x / period_m).cos())
+}
+
+/// The parameter ranges `[t0, t1]` (t ≥ 0) of the ray `o + t·d` (`d` a unit vector) that lie
+/// between the two shells of a cloud layer: inside the sphere of radius `planet + top_m` about
+/// `(0, −planet, 0)` and outside the one of radius `planet + base_m`. The same spans the tracer
+/// walks (`cloud_span` in `pt.wgsl`), in `f64`.
+#[must_use]
+pub fn shell_layer_spans(o: [f64; 3], d: [f64; 3], planet_m: f64, base_m: f64, top_m: f64) -> Vec<[f64; 2]> {
+    let chord = |r: f64| -> Option<(f64, f64)> {
+        let oc = [o[0], o[1] + planet_m, o[2]];
+        let b = oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2];
+        let c = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - r * r;
+        let disc = b * b - c;
+        if disc <= 0.0 {
+            return None;
+        }
+        let q = disc.sqrt();
+        Some((-b - q, -b + q))
+    };
+    let Some((a, b)) = chord(planet_m + top_m) else {
+        return Vec::new();
+    };
+    let (a, b) = (a.max(0.0), b);
+    if b <= a {
+        return Vec::new();
+    }
+    match chord(planet_m + base_m) {
+        Some((h0, h1)) if h1 > a && h0 < b => {
+            let mut out = Vec::new();
+            if h0 > a {
+                out.push([a, h0]);
+            }
+            if h1 < b {
+                out.push([h1.max(a), b]);
+            }
+            out
+        }
+        _ => vec![[a, b]],
+    }
+}
+
+/// Closed-form optical depth of a [`PtCloudDensity::Waves`](crate::PtCloudDensity::Waves) field
+/// along the whole ray `o + t·d` (`d` a unit vector; no ground stops it, so a ray down through the
+/// planet meets the layer again on the far side): the extinction `settings.density` times
+/// `∫ peak · ½ (1 + cos(k (x₀ + t dₓ))) dt = peak · ½ [Δt + (sin(k x₁) − sin(k x₀)) / (k dₓ)]` over
+/// each span between the shells. A `period_m` of 0 or less is the uniform field of the peak density,
+/// as [`wave_density`] reads it. `None` for any other density.
+#[must_use]
+pub fn wave_optical_depth(field: &crate::PtCloudField, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let crate::PtCloudDensity::Waves { peak, period_m } = field.density else {
+        return None;
+    };
+    let s = &field.settings;
+    let peak = f64::from(peak.clamp(0.0, 1.0));
+    let period = f64::from(period_m);
+    let sigma = f64::from(s.density.max(0.0));
+    // Wave number 0 makes the integrand the constant peak, matching `wave_density`.
+    let k = if period <= 0.0 {
+        0.0
+    } else {
+        std::f64::consts::TAU / period
+    };
+    let mut tau = 0.0;
+    for [t0, t1] in shell_layer_spans(
+        o,
+        d,
+        f64::from(field.planet_radius_m),
+        f64::from(s.altitude_bottom),
+        f64::from(s.altitude_top),
+    ) {
+        let (x0, x1) = (o[0] + t0 * d[0], o[0] + t1 * d[0]);
+        let wave = if (k * d[0]).abs() < 1.0e-12 {
+            (t1 - t0) * (k * x0).cos()
+        } else {
+            ((k * x1).sin() - (k * x0).sin()) / (k * d[0])
+        };
+        tau += sigma * peak * 0.5 * ((t1 - t0) + wave);
+    }
+    Some(tau)
+}
+
+/// The two CPU estimates of a ray's transmittance through a wave field ([`cpu_wave_tracking`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuTracking {
+    /// Ratio tracking's mean (the estimator the tracer's shadow rays use).
+    pub ratio: f64,
+    /// The share of delta-tracking walks that leave without a real collision (the tracer's free
+    /// flights).
+    pub delta: f64,
+}
+
+/// Ratio and delta tracking of a wave field on the CPU, `walks` walks each, against the majorant
+/// `settings.density · peak` (Woodcock et al. 1965; Novák, Selle & Jarosz 2014): the same
+/// estimators as `cloud_transmittance` and `cloud_flight` in `pt.wgsl`, without the Russian
+/// roulette. Deterministic per `seed` (SplitMix64). `None` for any other density.
+#[must_use]
+pub fn cpu_wave_tracking(
+    field: &crate::PtCloudField,
+    o: [f64; 3],
+    d: [f64; 3],
+    walks: u32,
+    seed: u64,
+) -> Option<CpuTracking> {
+    let crate::PtCloudDensity::Waves { peak, period_m } = field.density else {
+        return None;
+    };
+    let s = &field.settings;
+    let peak = f64::from(peak.clamp(0.0, 1.0));
+    let period = f64::from(period_m);
+    let majorant = f64::from(s.density.max(0.0)) * peak;
+    let spans = shell_layer_spans(
+        o,
+        d,
+        f64::from(field.planet_radius_m),
+        f64::from(s.altitude_bottom),
+        f64::from(s.altitude_top),
+    );
+    if majorant <= 0.0 || spans.is_empty() || walks == 0 {
+        return Some(CpuTracking {
+            ratio: 1.0,
+            delta: 1.0,
+        });
+    }
+    let mut rng = seed ^ 0x3252_9E37_79B9_7F4A;
+    let mut next = move || {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut ratio_sum, mut escaped) = (0.0_f64, 0u32);
+    for _ in 0..walks {
+        let mut tr = 1.0_f64;
+        let mut collided = false;
+        for &[t0, t1] in &spans {
+            // Ratio tracking.
+            let mut t = t0;
+            loop {
+                t -= (1.0 - next()).ln() / majorant;
+                if t >= t1 {
+                    break;
+                }
+                tr *= 1.0 - wave_density(o[0] + t * d[0], peak, period) / peak;
+            }
+            // Delta tracking.
+            if !collided {
+                let mut t = t0;
+                loop {
+                    t -= (1.0 - next()).ln() / majorant;
+                    if t >= t1 {
+                        break;
+                    }
+                    if next() * peak < wave_density(o[0] + t * d[0], peak, period) {
+                        collided = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ratio_sum += tr;
+        if !collided {
+            escaped += 1;
+        }
+    }
+    Some(CpuTracking {
+        ratio: ratio_sum / f64::from(walks),
+        delta: f64::from(escaped) / f64::from(walks),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +939,139 @@ mod tests {
             assert!(r <= last + 1.0e-6, "tau {tau}: {r} after {last}");
             last = r;
         }
+    }
+}
+
+/// Broken clouds with a closed form (ADR-3252): the wave field's optical depth against
+/// quadrature, and the CPU trackers against it.
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    use crate::{PtCloudDensity, PtCloudField};
+
+    const FLAT: f32 = 6.36e7;
+
+    fn waves(tau_peak: f32, period_m: f32) -> PtCloudField {
+        let settings = CloudSettings {
+            altitude_bottom: 1500.0,
+            altitude_top: 4000.0,
+            density: tau_peak / 2500.0,
+            ..CloudSettings::coverage_layer(1.0)
+        };
+        PtCloudField {
+            density: PtCloudDensity::Waves { peak: 1.0, period_m },
+            ..PtCloudField::from_settings(settings, FLAT)
+        }
+    }
+
+    fn unit(v: [f64; 3]) -> [f64; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        v.map(|c| c / l)
+    }
+
+    /// Midpoint quadrature of the density along the spans, for checking the closed form.
+    fn quadrature(field: &PtCloudField, o: [f64; 3], d: [f64; 3]) -> f64 {
+        let PtCloudDensity::Waves { peak, period_m } = field.density else {
+            return 0.0;
+        };
+        let s = &field.settings;
+        let mut tau = 0.0;
+        for [t0, t1] in shell_layer_spans(
+            o,
+            d,
+            f64::from(FLAT),
+            f64::from(s.altitude_bottom),
+            f64::from(s.altitude_top),
+        ) {
+            let n = 200_000;
+            let dt = (t1 - t0) / f64::from(n);
+            for i in 0..n {
+                let t = t0 + (f64::from(i) + 0.5) * dt;
+                tau += wave_density(o[0] + t * d[0], f64::from(peak), f64::from(period_m)) * dt;
+            }
+        }
+        tau * f64::from(s.density)
+    }
+
+    #[test]
+    fn the_wave_optical_depth_is_its_integral() {
+        let field = waves(2.0, 5000.0);
+        for (o, d) in [
+            ([0.0, 0.0, 0.0], unit([0.5, 0.866, 0.0])),
+            ([1234.0, 0.0, -50.0], unit([-0.9, 0.3, 0.2])),
+            ([300.0, 2.0, 0.0], [0.0, 1.0, 0.0]),
+            // From inside the layer, and from above it looking down.
+            ([0.0, 2500.0, 0.0], unit([0.2, -1.0, 0.1])),
+            ([7000.0, 6000.0, 0.0], unit([0.6, -0.5, 0.0])),
+        ] {
+            let closed = wave_optical_depth(&field, o, d).expect("waves");
+            let numeric = quadrature(&field, o, d);
+            assert!(
+                (closed - numeric).abs() < 1.0e-5 * numeric.max(1.0),
+                "{o:?} {d:?}: closed {closed}, quadrature {numeric}"
+            );
+        }
+        // Straight up at a band centre and in a gap: peak τ and 0.
+        let centre = wave_optical_depth(&field, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("waves");
+        assert!((centre - 2.0).abs() < 1.0e-4, "{centre}");
+        let gap = wave_optical_depth(&field, [2500.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("waves");
+        assert!(gap.abs() < 1.0e-4, "{gap}");
+        // A ray from above the layer going up never meets it; one going down through the planet
+        // meets the layer again on the far side (the whole ray counts).
+        assert_eq!(
+            wave_optical_depth(&field, [0.0, 5000.0, 0.0], [0.0, 1.0, 0.0]),
+            Some(0.0)
+        );
+        let through = wave_optical_depth(&field, [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]).expect("waves");
+        assert!((through - 2.0).abs() < 1.0e-4, "{through}");
+        let noise = PtCloudField::from_settings(CloudSettings::coverage_layer(0.5), FLAT);
+        assert_eq!(wave_optical_depth(&noise, [0.0; 3], [0.0, 1.0, 0.0]), None);
+    }
+
+    /// A period of 0 or less is the uniform field of the peak density, as [`wave_density`] reads
+    /// it: the depth stays finite and the trackers agree with it.
+    #[test]
+    fn a_period_of_zero_or_less_integrates_the_uniform_peak() {
+        let d = unit([0.5, 0.866, 0.0]);
+        let o = [600.0, 0.0, 0.0];
+        for period_m in [0.0, -1.0, -5000.0] {
+            let field = waves(2.0, period_m);
+            let tau = wave_optical_depth(&field, o, d).expect("waves");
+            let numeric = quadrature(&field, o, d);
+            assert!(
+                (tau - numeric).abs() < 1.0e-5 * numeric,
+                "period {period_m}: closed {tau}, quadrature {numeric}"
+            );
+            let est = cpu_wave_tracking(&field, o, d, 40_000, 7).expect("waves");
+            assert!(
+                (est.delta - (-tau).exp()).abs() < 0.01,
+                "period {period_m}: delta {} vs τ {tau}",
+                est.delta
+            );
+        }
+    }
+
+    /// Both trackers converge to `exp(−τ)` of the closed form, and repeat per seed.
+    #[test]
+    fn the_cpu_trackers_converge_to_the_closed_form_and_repeat_per_seed() {
+        let field = waves(2.0, 5000.0);
+        let d = unit([0.5, 0.866, 0.0]);
+        for x in [0.0, 600.0, 1250.0, 2500.0, 3700.0] {
+            let o = [x, 0.0, 0.0];
+            let t = (-wave_optical_depth(&field, o, d).expect("waves")).exp();
+            let est = cpu_wave_tracking(&field, o, d, 40_000, 7).expect("waves");
+            // Binomial σ of the delta estimate is under 0.0025 at 40 000 walks.
+            assert!((est.delta - t).abs() < 0.01, "x {x}: delta {} vs {t}", est.delta);
+            assert!((est.ratio - t).abs() < 0.01, "x {x}: ratio {} vs {t}", est.ratio);
+        }
+        let o = [600.0, 0.0, 0.0];
+        assert_eq!(
+            cpu_wave_tracking(&field, o, d, 500, 3),
+            cpu_wave_tracking(&field, o, d, 500, 3)
+        );
+        assert_ne!(
+            cpu_wave_tracking(&field, o, d, 500, 3),
+            cpu_wave_tracking(&field, o, d, 500, 4)
+        );
     }
 }

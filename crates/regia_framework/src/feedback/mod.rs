@@ -4,7 +4,7 @@
 //!
 //! The player opens a small prompt from the game's menu (a "Send feedback" entry the host adds,
 //! [`spawn_feedback_button`] or [`open_prompt`]), or from a key the game binds to the
-//! [`FEEDBACK_ACTION`] input action (no default binding: DO27 uses the F-keys). The prompt has
+//! [`FEEDBACK_ACTION`] input action (no default binding: a partner game uses the F-keys). The prompt has
 //! one text field and a category (bug / performance / visual / other). On Send, one bundle file
 //! (a `.zip`, see [`bundle`]) is written to the feedback folder (`user://feedback`): the
 //! screenshot taken when the prompt opened, the note, the last 30 s of frame times and the hitch
@@ -39,9 +39,11 @@
 
 pub mod bundle;
 pub mod crash;
+pub mod files;
 pub mod native;
 pub mod pipeline_cache;
 pub mod prompt;
+mod sha256;
 pub mod zip;
 
 use std::collections::BTreeMap;
@@ -66,6 +68,7 @@ pub use crash::{
     install_crash_hook, mark_announced, set_summary_source, unannounced_crashes, write_crash_bundle,
     write_device_lost_bundle, write_validation_breadcrumb_bundle,
 };
+pub use files::{BundleFiles, BundleParts, ContentFolder, FilePart, LogPattern, SkippedPart};
 pub use native::{NativeCrashStatus, native_crash_status, run_crash_monitor_if_requested};
 pub use pipeline_cache::PipelineCacheAttachment;
 pub use prompt::{FeedbackMenuButton, PromptButton, PromptNote};
@@ -162,11 +165,14 @@ pub type HostProvider = Arc<dyn Fn(&World) -> Vec<(String, String)> + Send + Syn
 
 /// The game's hook into bundles: fields it sets when they change (match id, map, player count;
 /// crash bundles carry these too) and an optional [`HostProvider`] evaluated only when a bundle
-/// is captured. Keys `map` and `position` are also copied into `feedback.json`.
+/// is captured. Keys `map` and `position` are also copied into `feedback.json`. The game's log,
+/// crash, replay and content folders ([`BundleFiles`], [`Self::set_files`]) go into prompt, agent
+/// and API bundles, not crash bundles.
 #[derive(Resource, Default, Clone)]
 pub struct FeedbackHost {
     fields: BTreeMap<String, String>,
     provider: Option<HostProvider>,
+    files: BundleFiles,
 }
 
 impl std::fmt::Debug for FeedbackHost {
@@ -174,6 +180,7 @@ impl std::fmt::Debug for FeedbackHost {
         f.debug_struct("FeedbackHost")
             .field("fields", &self.fields)
             .field("provider", &self.provider.is_some())
+            .field("files", &self.files)
             .finish()
     }
 }
@@ -207,6 +214,18 @@ impl FeedbackHost {
     ) {
         self.provider = Some(Arc::new(provider));
     }
+
+    /// Sets the files bundles attach: log, crash and replay folders and content folders
+    /// ([`files`]). Replays and minidumps are copied as they are, so they must not hold secrets.
+    pub fn set_files(&mut self, files: BundleFiles) {
+        self.files = files;
+    }
+
+    /// The files bundles attach.
+    #[must_use]
+    pub fn files(&self) -> &BundleFiles {
+        &self.files
+    }
 }
 
 /// Sent when a bundle was written (prompt, agent or API capture; not crash bundles).
@@ -230,6 +249,9 @@ pub struct CaptureOptions {
     pub note: String,
     /// Include a screenshot of the next presented frame.
     pub screenshot: bool,
+    /// Which of the game's files ([`FeedbackHost::set_files`]) go in: `None` takes every part the
+    /// game configured; `Some(vec![])` none of them.
+    pub include: Option<Vec<FilePart>>,
 }
 
 impl Default for CaptureOptions {
@@ -238,6 +260,7 @@ impl Default for CaptureOptions {
             category: FeedbackCategory::Other,
             note: String::new(),
             screenshot: true,
+            include: None,
         }
     }
 }
@@ -756,8 +779,7 @@ pub fn feedback_update(world: &mut World) {
             Request::Prompt => (
                 CaptureOptions {
                     category: FeedbackCategory::Bug,
-                    note: String::new(),
-                    screenshot: true,
+                    ..CaptureOptions::default()
                 },
                 Destination::Prompt,
             ),
@@ -850,6 +872,10 @@ fn capture_moment(world: &mut World, options: &CaptureOptions, destination: Dest
     input.log_tail = crash::log_tail(config.log_lines);
     if let Some(host) = world.get_resource::<FeedbackHost>().cloned() {
         input.host = host.fields.into_iter().collect();
+        input.files = match &options.include {
+            Some(parts) => host.files.only(parts),
+            None => host.files,
+        };
         if let Some(provider) = host.provider {
             for (k, v) in provider(world) {
                 input.host.retain(|(key, _)| *key != k);

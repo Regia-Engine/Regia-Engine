@@ -35,6 +35,7 @@ pub use stream::{
     chunk_lod_asset_id, chunk_lod_asset_path, layer_mesh_resident_bytes, load_layer_chunk_mesh,
     reference_chunks_lod0, upgrade_cooked_mesh_layers,
 };
+pub use stream::{LayerChunkCells, layer_chunk_cells};
 pub use zipper::{ZipperInput, ZipperOutput, zipper};
 
 use crate::Terrain;

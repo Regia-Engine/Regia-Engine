@@ -195,8 +195,10 @@ fn anchor_baseline_errors(book: &Path, anchor_misses: &[String]) -> Result<Vec<S
     Ok(errors)
 }
 
-fn heading_anchors(text: &str) -> BTreeMap<String, usize> {
-    let mut anchors = BTreeMap::new();
+/// Heading slugs in document order, duplicates included. Fenced code is skipped. The slug is
+/// [`crate::manual::slug`] of the heading title, which is what a `#fragment` must match.
+pub(crate) fn markdown_heading_slugs(text: &str) -> Vec<String> {
+    let mut slugs = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for line in text.lines() {
         let heading = line.trim_start();
@@ -235,10 +237,34 @@ fn heading_anchors(text: &str) -> BTreeMap<String, usize> {
         if title.is_empty() {
             continue;
         }
-        let slug = crate::manual::slug(title);
+        slugs.push(crate::manual::slug(title));
+    }
+    slugs
+}
+
+fn heading_anchors(text: &str) -> BTreeMap<String, usize> {
+    let mut anchors = BTreeMap::new();
+    for slug in markdown_heading_slugs(text) {
         *anchors.entry(slug).or_insert(0) += 1;
     }
     anchors
+}
+
+/// Dead links and anchor misses for every `.md` file under `root`.
+///
+/// An anchor miss reads `page: unresolved or ambiguous anchor in \`target\``. A fragment is
+/// valid when the target page has that heading slug exactly once. `anchor-baseline.json` is not
+/// consulted: this is the check an export fixture can run without the full book schema.
+#[cfg(test)]
+pub(crate) fn markdown_link_errors(root: &Path) -> Result<Vec<String>> {
+    let files = book_markdown(root)?;
+    Ok(dead_link_errors(root, &files)
+        .into_iter()
+        .map(|err| match err.split_once('\0') {
+            Some((page, target)) => format!("{page}: unresolved or ambiguous anchor in `{target}`"),
+            None => err,
+        })
+        .collect())
 }
 
 /// One index hit on a page `SUMMARY.md` reaches.
@@ -867,6 +893,8 @@ fn snippet_manifest(root: &Path) -> String {
         "regia_ai",
         "regia_core",
         "regia_detsim",
+        // hover-tow-carry.md names the grapple params and the solver types beside the seam.
+        "regia_phys_core",
         "regia_ecs",
         "regia_platform",
         "regia_ui",
@@ -881,6 +909,8 @@ fn snippet_manifest(root: &Path) -> String {
         "regia_world_geom",
         // det-navmesh.md's host example names the deterministic navigation crate (ADR-8877).
         "regia_nav_det",
+        // agents/feel.md records and compares runs with the feel-regression crate (ADR-14443).
+        "regia_feel",
         "serde",
     ] {
         if name == "serde" {
@@ -896,6 +926,19 @@ fn snippet_manifest(root: &Path) -> String {
     // Sample crates a book page's examples name: the capture-the-flag tutorial's examples build the
     // arena's match (GR-8.3; `samples/arena` also runs them as its doctests).
     manifest.push_str(&format!("arena = {{ path = \"{root}/samples/arena\" }}\n"));
+    // The snippet crate is its own workspace, so the engine's root `[patch.crates-io]` does not reach
+    // it; without the vendored wgpu-hal and naga, regia_render's build script stops a native build.
+    // A root with no readable engine manifest (a test fixture) gets no patch table.
+    let patches = std::fs::read_to_string(Path::new(&root).join("Cargo.toml"))
+        .ok()
+        .and_then(|text| crate::downstream_check::engine_patches(&text).ok())
+        .unwrap_or_default();
+    if !patches.is_empty() {
+        manifest.push_str("\n[patch.crates-io]\n");
+        for (name, path) in patches {
+            manifest.push_str(&format!("{name} = {{ path = \"{root}/{path}\" }}\n"));
+        }
+    }
     manifest
 }
 
@@ -915,6 +958,54 @@ fn lib_rs_error_lines(stderr: &str) -> Vec<usize> {
                 .and_then(|n| n.trim().parse::<usize>().ok())
         })
         .collect()
+}
+
+/// Returns `(snippet_crate_dir, snippet_target_dir)` under `CARGO_TARGET_DIR` when set (or
+/// `<root>/target` otherwise), so archive-based source replacements preserve compiled snippet
+/// dependencies across runs without touching the workspace's main build directory (ADR-15561).
+fn book_check_dirs(root: &Path, target_dir_env: Option<&std::ffi::OsStr>) -> (PathBuf, PathBuf) {
+    let base = match target_dir_env {
+        Some(dir) if !dir.is_empty() => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() { path } else { root.join(path) }
+        }
+        _ => root.join("target"),
+    };
+    (base.join("book-check"), base.join("book-check-target"))
+}
+
+/// Writes `bytes` to `path` only when the file is missing or its contents differ, preserving its
+/// mtime on unchanged runs so Cargo keeps the snippet crate warm.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = std::fs::read(path)
+        && existing == bytes
+    {
+        return Ok(false);
+    }
+    std::fs::write(path, bytes)?;
+    Ok(true)
+}
+
+/// Copies the workspace lockfile into `snippet_dir/Cargo.lock` only when the workspace lockfile's
+/// digest changed since the last sync (or `snippet_dir/Cargo.lock` is missing). Cargo rewrites the
+/// snippet crate's lockfile to prune unused workspace crates, so comparing against the stamp avoids
+/// overwriting it on unchanged runs.
+fn sync_workspace_lockfile(workspace_lock: &Path, snippet_dir: &Path) -> std::io::Result<bool> {
+    let Ok(lock_bytes) = std::fs::read(workspace_lock) else {
+        return Ok(false);
+    };
+    let digest = blake3::hash(&lock_bytes).to_hex().to_string();
+    let stamp = snippet_dir.join(".workspace-lock.blake3");
+    let dst = snippet_dir.join("Cargo.lock");
+    if dst.is_file()
+        && let Ok(existing_stamp) = std::fs::read_to_string(&stamp)
+        && existing_stamp.trim() == digest
+    {
+        return Ok(false);
+    }
+    std::fs::write(&dst, &lock_bytes)?;
+    std::fs::write(&stamp, digest.as_bytes())?;
+    Ok(true)
 }
 
 /// Compiles every `rust` block as a throwaway crate; returns one error per non-compiling block.
@@ -947,23 +1038,24 @@ fn rust_block_errors(root: &Path, blocks: &[RustBlock]) -> Result<Vec<String>> {
         ranges.push((start, end));
     }
 
-    let dir = root.join("target").join("book-check");
+    let (dir, target_dir) = book_check_dirs(root, std::env::var_os("CARGO_TARGET_DIR").as_deref());
     std::fs::create_dir_all(dir.join("src"))?;
-    std::fs::write(dir.join("Cargo.toml"), snippet_manifest(root))?;
-    std::fs::write(dir.join("src").join("lib.rs"), &source)?;
+    write_if_changed(&dir.join("Cargo.toml"), snippet_manifest(root).as_bytes())?;
+    write_if_changed(&dir.join("src").join("lib.rs"), source.as_bytes())?;
 
     // Reuse the workspace lockfile so the snippet crate resolves the exact same versions.
     let lock = root.join("Cargo.lock");
-    if lock.is_file() {
-        let _ = std::fs::copy(&lock, dir.join("Cargo.lock"));
-    }
+    let _ = sync_workspace_lockfile(&lock, &dir);
 
-    let output = std::process::Command::new("cargo")
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = std::process::Command::new(cargo)
+        .current_dir(root)
         .arg("check")
         .arg("--manifest-path")
         .arg(dir.join("Cargo.toml"))
         .arg("--target-dir")
-        .arg(root.join("target"))
+        .arg(&target_dir)
+        .env("CARGO_TARGET_DIR", &target_dir)
         .arg("--quiet")
         .output()
         .map_err(|e| anyhow::anyhow!("failed to run `cargo check` for book snippets: {e}"))?;
@@ -1329,6 +1421,23 @@ mod tests {
             .filter(|error| error.contains("times from SUMMARY.md"))
             .collect::<Vec<_>>();
         assert!(duplicates.is_empty(), "{duplicates:#?}");
+    }
+
+    #[test]
+    fn snippet_crate_carries_the_engine_patch_table() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let engine = std::fs::read_to_string(root.join("Cargo.toml")).expect("engine manifest");
+        let patches = crate::downstream_check::engine_patches(&engine).expect("engine patch table");
+        assert!(patches.iter().any(|(name, _)| name == "naga"), "{patches:?}");
+        let manifest = snippet_manifest(&root);
+        let table: toml::Table = toml::from_str(&manifest).expect("snippet manifest parses");
+        let patched = table["patch"]["crates-io"].as_table().expect("[patch.crates-io]");
+        for (name, path) in &patches {
+            let written = patched[name]["path"].as_str().expect("patch path");
+            assert!(written.ends_with(path.as_str()), "{name}: {written}");
+        }
+        let fixture = std::env::temp_dir().join("regia-book-snippet-no-manifest");
+        assert!(!snippet_manifest(&fixture).contains("[patch.crates-io]"));
     }
 
     #[test]
@@ -1718,5 +1827,67 @@ not a named format
             .parse("(format_version: 1, nodes: { \"c\": Float(0.5) }, output: (base_color: Some(\"c\")))")
             .expect_err("a Float base colour must not compile");
         assert!(err.contains("output:base_color"), "{err}");
+    }
+
+    #[test]
+    fn book_check_dirs_follow_cargo_target_dir() {
+        #[cfg(windows)]
+        let (root_str, abs_str) = (r"C:\workspace\root", r"C:\ext\target");
+        #[cfg(not(windows))]
+        let (root_str, abs_str) = ("/workspace/root", "/ext/target");
+
+        let root = Path::new(root_str);
+        let (crate_dir, target_dir) = book_check_dirs(root, None);
+        assert_eq!(crate_dir, root.join("target").join("book-check"));
+        assert_eq!(target_dir, root.join("target").join("book-check-target"));
+
+        let (abs_crate, abs_target) = book_check_dirs(root, Some(std::ffi::OsStr::new(abs_str)));
+        assert_eq!(abs_crate, PathBuf::from(abs_str).join("book-check"));
+        assert_eq!(abs_target, PathBuf::from(abs_str).join("book-check-target"));
+
+        let (rel_crate, rel_target) = book_check_dirs(root, Some(std::ffi::OsStr::new("custom-target")));
+        assert_eq!(rel_crate, root.join("custom-target").join("book-check"));
+        assert_eq!(rel_target, root.join("custom-target").join("book-check-target"));
+    }
+
+    #[test]
+    fn write_if_changed_preserves_file_when_bytes_match() {
+        let dir = regia_test_utils::TempDir::new("book-check-write-if-changed");
+        let path = dir.join("snippet.rs");
+        assert!(write_if_changed(&path, b"fn a() {}\n").expect("initial write"));
+        assert!(!write_if_changed(&path, b"fn a() {}\n").expect("unchanged write"));
+        assert!(write_if_changed(&path, b"fn b() {}\n").expect("changed write"));
+        assert_eq!(std::fs::read(&path).expect("read"), b"fn b() {}\n");
+    }
+
+    #[test]
+    fn sync_workspace_lockfile_keeps_pruned_lock_until_root_lock_changes() {
+        let dir = regia_test_utils::TempDir::new("book-check-lock-sync");
+        let root_lock = dir.join("root-Cargo.lock");
+        let snippet_dir = dir.join("snippet");
+        std::fs::create_dir_all(&snippet_dir).expect("create snippet dir");
+        std::fs::write(&root_lock, b"version = 4\n# v1\n").expect("write root lock");
+
+        assert!(sync_workspace_lockfile(&root_lock, &snippet_dir).expect("initial sync"));
+        assert_eq!(
+            std::fs::read(snippet_dir.join("Cargo.lock")).expect("read copied lock"),
+            b"version = 4\n# v1\n"
+        );
+
+        // Simulate Cargo pruning the throwaway crate's lockfile; unchanged root lock must not overwrite it.
+        std::fs::write(snippet_dir.join("Cargo.lock"), b"version = 4\n# pruned\n").expect("prune");
+        assert!(!sync_workspace_lockfile(&root_lock, &snippet_dir).expect("unchanged sync"));
+        assert_eq!(
+            std::fs::read(snippet_dir.join("Cargo.lock")).expect("read pruned lock"),
+            b"version = 4\n# pruned\n"
+        );
+
+        // Changing the workspace lockfile must refresh the snippet lockfile.
+        std::fs::write(&root_lock, b"version = 4\n# v2\n").expect("update root lock");
+        assert!(sync_workspace_lockfile(&root_lock, &snippet_dir).expect("updated sync"));
+        assert_eq!(
+            std::fs::read(snippet_dir.join("Cargo.lock")).expect("read refreshed lock"),
+            b"version = 4\n# v2\n"
+        );
     }
 }

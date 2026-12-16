@@ -13,7 +13,9 @@ workspace = true
 [features]
 # `tls` enables `https://` upload endpoints via ureq + rustls (`ring` provider). Off by default so the
 # default build stays free of a TLS stack; production crash-report endpoints must use `https://`, so
-# games that opt into uploading enable this (docs/03 § 7, specs/21 § 5).
+# games that opt into uploading enable this (docs/03 § 7, specs/21 § 5). On wasm32 the feature builds
+# nothing: ureq needs sockets and `ring` does not build for wasm32-unknown-unknown, so the deps below
+# are target-gated and `https://` stays refused there.
 default = []
 tls = ["dep:ureq", "dep:webpki-roots"]
 
@@ -28,6 +30,8 @@ ron = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { workspace = true, optional = true }
 # The Mozilla root list ureq itself uses (same 0.26 line, already in the lock); needed here to build the
 # guarded TLS connector (src/tls_guard.rs, ADR-2151).

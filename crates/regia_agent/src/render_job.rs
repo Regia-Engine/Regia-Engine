@@ -306,7 +306,7 @@ pub struct ProductViewKey {
 pub struct ProductCapture {
     /// The product package folder (`regia.viewer_package/1`), confined like `out`.
     pub package: String,
-    /// A `jewelry.build/1` file of this product, confined like `out`: the picks and the view at frame 0
+    /// A `jewelry.build/2` file of this product, confined like `out`: the picks and the view at frame 0
     /// (absent: the product's first sold picks and its default view).
     #[serde(default)]
     pub build: Option<String>,

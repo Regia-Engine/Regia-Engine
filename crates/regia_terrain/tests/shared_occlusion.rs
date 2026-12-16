@@ -196,7 +196,7 @@ fn render_shot_with(
 /// for its whole body (declared first, so the device drops while it is held).
 static SERIAL_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// DO27's hull canopies: an alpha-blended mesh over native terrain with the
+/// A partner game's hull canopies: an alpha-blended mesh over native terrain with the
 /// sky pass off. The translucent loop runs right after the shared terrain
 /// draw and must see the frame's own view group at slot 0 again, or the first
 /// such frame fails wgpu validation (terrain frame layout vs the blend pipeline).

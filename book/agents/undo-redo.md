@@ -15,7 +15,7 @@ for the history panel, touched details, jump-to navigation and transaction metho
 | `editor.duplicate { entity }` | Copies the subtree with fresh guids, 1 m along +x, under the same parent. Returns the copy's root as `entity`. `entities` (or the selection) and `offset` duplicate several at once ([Outliner hierarchy edits](hierarchy.md)); the copies become the selection. |
 | `editor.add_component { entity, component, value? }` | Adds a reflected component: its default, or `value` in the JSON form `scene.get_entity` returns, with every field. If the entity already has it, the call is an error: use `editor.set_property`. |
 | `editor.remove_component { entity, component }` | Removes a component; undo restores its value. |
-| `editor.undo {}` / `editor.redo {}` | Step the stack: `{ undone \| redone, remaining, description, dirty, refused }`. `description` is what was undone or redone. `refused` is `null`, or `"pointer_held"` when the step was refused because a mouse button is held in the editor window (see below); then `undone` / `redone` is false and the stack is unchanged. |
+| `editor.undo {}` / `editor.redo {}` | Step the stack: `{ undone \| redone, remaining, description, dirty, refused, error }`. `description` is what was undone or redone. `refused` is `null`, `"pointer_held"` when the step was refused because a mouse button is held in the editor window (see below), or `"step_failed"` when the entry's step could not run (today: a cross-map tile remap whose external map files cannot be read or replaced); then `undone` / `redone` is false and the stack is unchanged, and `error` carries the reason for `"step_failed"` (else `null`). |
 
 `editor.set_transform` and `editor.set_property` (on the [editor surface](editor.md) page) are
 one entry per call too.
@@ -72,9 +72,13 @@ the same text the Edit menu showed, and writes an `INFO` log line (`undo: <entry
 Edit ▸ Redo rows report the same text. `editor.menu_invoke` with `Edit/Undo` or `Edit/Redo`
 answers `{ undone | redone, refused }` with the same `refused` values.
 
+A step that cannot run (`step_failed`) changes nothing, leaves the history as it is and shows a
+toast naming the reason ("Undo failed: …"); the entry can be stepped again once the cause is gone.
+
 | Refusal | When |
 |---|---|
 | `pointer_held` | A mouse button is held in the editor window; release it and step again. Not an error: the call succeeds with `undone` / `redone` false. |
+| `step_failed` | The entry's step could not run: it replaces files on disk (a cross-map tile remap) and a file could not be read or replaced. Nothing changed, the entry stays where it was, and `error` names the file. Not an error: the call succeeds with `undone` / `redone` false. |
 
 ## Asset panels on the shared stack
 
@@ -94,9 +98,10 @@ a drag is one entry however many frames it runs (the UI designer's drag of a fie
 selected nodes included). The panels' `undo` / `undo_depth` counts are the shared stack's.
 
 A panel edit joins the stack at the next request boundary (before the next agent request, and at
-the start of every frame), so the next `editor.history` lists it. An entry for a theme draft, UI
-animation library or UI document that is no longer open changes nothing when stepped (the entry
-stays); a table, car, trailer or aircraft entry opens its file again as it was left.
+the start of every frame), so the next `editor.history` lists it. The entries of a theme draft, UI
+animation library, UI document, material graph tab or VFX effect that is no longer open leave the
+stack at the next request boundary, so `editor.undo` never spends a step on a closed document; a
+table, car, trailer or aircraft entry opens its file again as it was left.
 
 
 <!-- example-calls (ADR-12468) -->

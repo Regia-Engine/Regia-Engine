@@ -37,6 +37,7 @@ mod audio_meters;
 mod audio_mix;
 mod audio_session;
 // The live program-loudness meter (ADR-7227).
+mod ambient_tint;
 mod audio_music;
 mod audio_program_loudness;
 mod audio_zones;
@@ -53,6 +54,7 @@ mod convex_decomposition;
 #[cfg(test)]
 mod coverage_calls;
 mod crash;
+mod csm_splits;
 mod demo;
 mod discovery;
 mod dispatch;
@@ -64,12 +66,18 @@ mod exposure;
 mod exposure_settings;
 pub mod extension;
 mod feedback;
+// The compact agent tool list (ADR-15305): find_tool / describe_tool / call_tool.
+mod agent_tools;
+// `privacy.scrub_preview`: the crash, log and settings redaction pipelines (ADR-14441).
 mod fire_shock;
 mod forward_lite;
 mod frame_gen;
 mod framework;
 mod functest;
+// Material quality levels and the flat ambient's own color (ADR-14655).
+mod material_quality;
 mod output_dither;
+mod privacy;
 mod sun_shadow_range;
 /// The services the functional-test runner needs from the agent: a play session installs them too.
 pub use functest::hooks as functional_test_hooks;
@@ -157,9 +165,13 @@ mod temporal_quality;
 mod terrain;
 mod terrain_parity;
 mod texture_sets;
+// `render.set_anisotropy`: run-time material anisotropic filtering (ADR-14590).
+mod material_anisotropy;
 // Bindless step 5 (ADR-1110): texture table growth and GPU residency feedback.
 mod debris;
 mod texture_residency;
+// Planar reflection views (ADR-14607).
+mod planar_reflections;
 mod ui;
 mod ui_a11y;
 mod ui_a11y_audit;
@@ -244,6 +256,8 @@ pub mod cloth;
 // `abilities.*`: attributes, effects and abilities (book/agents/abilities.md, spec 53).
 pub mod abilities;
 pub mod trace;
+// `update.status` / `update.check`: a game's self-update state (book/agents/update.md).
+pub mod update;
 // Ray-cast vehicles (book/agents/vehicles.md).
 mod vehicles;
 // Hover craft and `.vehicle.ron` (book/agents/vehicles.md, ADR-2301).
@@ -422,12 +436,16 @@ mod package_parity;
 mod photo;
 // In-world AI debug layers (book/agents/ai.md, ADR-8463).
 mod debug_layers;
+// Bounded frame summary for a separate process (book/agents/remote-profiling.md, ADR-15242).
+mod frame_capture_remote;
+pub use frame_capture_remote::PreparedFrameSummary;
 
 use std::path::PathBuf;
 
 use regia_app::prelude::*;
 
 // The stats overlay and bandwidth view JSON, shared with the editor's play-in-editor methods.
+pub use agent_tools::ProvidedMethods;
 pub use discovery::{GUIDE_TOPICS, GuideTopic, guide_mentions, mentions_token};
 pub use dispatch::AgentInbox;
 pub use dispatch::{LocalReply, call_local};
@@ -474,7 +492,7 @@ pub struct AgentEndpoint {
 /// [`AgentExtension`](extension::AgentExtension) (ADR-1809): `curves.*` (spec 51 curve tables),
 /// `chooser.*` (spec 51 choosers), `abilities.*` (spec 53), `physics.cloth_stats`, and (ADR-2307)
 /// `render.breadcrumbs` plus the `telemetry.mark`/`range_open`/`range_close`/`trace`/
-/// `screenshot_mark` trace methods (spec 54). They live on
+/// `screenshot_mark` trace methods (spec 54), and `update.status`/`update.check` (ADR-14850). They live on
 /// the extension (ADR-1649) rather than the runtime schema table, and answer
 /// `{ available: false }` (`{ plugin: false }` for cloth) in an app without their plugin.
 /// [`AgentPlugin`] calls this; calling it again (or a module's own installer) replaces the rows
@@ -488,6 +506,8 @@ pub fn install_builtin_extensions(world: &mut World) {
     // frame; the fault injector stays with test hosts (`breadcrumbs::install_breadcrumb_methods`).
     breadcrumbs::install_breadcrumb_read_methods(world);
     trace::install_trace_methods(world);
+    // Self-update state and a background check (ADR-14850); neither downloads nor installs.
+    update::install_update_methods(world);
 }
 
 /// The names of the methods [`install_builtin_extensions`] registers, in registration order
@@ -648,6 +668,7 @@ impl Plugin for AgentPlugin {
             Some(project) => safety::AgentPermissions::load(project),
             None => safety::AgentPermissions::default(),
         };
+        let allow_fast_quit = permissions.allows(schema::Permission::Play);
         if permissions.config.read_only {
             tracing::info!(
                 target: "regia_agent",
@@ -713,8 +734,8 @@ impl Plugin for AgentPlugin {
         // A dev launch that names its host (iOS, no port forward; spec 140 § 6.5) gets the LAN
         // listener that admits only that host; everything else keeps loopback.
         let started = match lan_host {
-            Some(host) => server::start_lan(token.clone(), port, host),
-            None => server::start_at(token.clone(), port),
+            Some(host) => server::start_lan_with_policy(token.clone(), port, host, allow_fast_quit),
+            None => server::start_at_with_policy(token.clone(), port, allow_fast_quit),
         };
         let server = match started {
             Ok(s) => s,
@@ -733,7 +754,12 @@ impl Plugin for AgentPlugin {
         // The local transport (spec 23 § 2): a Unix domain socket or a Windows named pipe in
         // the agent directory, same messages, no TCP port. Failure never takes the WebSocket
         // listener down; an unwritable advertisement just leaves the transport undiscoverable.
-        let local = local::start(token.clone(), &dir, Some(server.progress.clone()));
+        let local = local::start_with_policy(
+            token.clone(),
+            &dir,
+            Some(server.progress.clone()),
+            allow_fast_quit,
+        );
         let url = format!("ws://{}", server.addr);
         let advertised = protocol::Endpoint {
             url: url.clone(),
@@ -1373,6 +1399,9 @@ mod pause_freeze;
 // Frame caps per app state and the dynamic-resolution hold: app.pacing, app.set_pacing_state,
 // render.dynres (book/agents/frame-pacing.md, ADR-7889).
 mod app_pacing;
+// render.present_times: present timestamps, refresh period, next-present estimate
+// (book/agents/present-timing.md, ADR-14604).
+mod present_times;
 // The runtime renderer's per-frame load budget (book/agents/instant-load.md, ADR-7884).
 mod load_budget;
 // `net.socket_buffers`: UDP buffer read-back and DSCP EF (book/agents/net-socket-buffers.md, ADR-7998).
@@ -1387,6 +1416,8 @@ mod net_relay;
 mod nav_det_agents;
 // `assets.ids_export` / `assets.ids_import`: the `.assetids.ron` asset id manifest (ADR-8460).
 mod asset_ids;
+// `assets.redirects` / `assets.remove_redirect`: the asset path redirect table (ADR-14445).
+mod asset_redirects;
 // Plain-node hinges, spins and slews (ADR-8410, book/agents/node-drivers.md).
 mod node_drivers;
 
@@ -1410,6 +1441,8 @@ mod terrain_scatter_colliders;
 // Lockstep projectiles and the aim solver: detsim.projectile_simulate, detsim.aim_solve
 // (book/agents/det-projectiles.md, ADR-8509).
 mod det_projectiles;
+// Swept-sphere hull hits: detsim.projectile_hull_cast (book/agents/projectile-hulls.md, ADR-15628).
+mod det_projectile_hull;
 // The deterministic articulated mount: detsim.mount_step (book/agents/phys-mount.md, ADR-14257).
 mod det_mount;
 // `net.host_check`: port mapping, port-forward self-check, capacity (book/agents/net-host-check.md,
@@ -1584,6 +1617,33 @@ pub use foliage_auto_rig::{FoliageAdoptFn, FoliageHookAnswer, FoliageRigHook};
 mod foliage_contact;
 // `foliage.trample`, `foliage.clear_trample`: the grass trample field (spec 141 § 12, ADR-11174).
 mod foliage_trample;
+// `net.conversation_state`: conversations over the network (book/agents/net-conversations.md, ADR-3243).
+mod net_conversation;
+// Recorded broken-cloud rows of `cloud_compare --broken` for `render.get_clouds` (ADR-3252).
+mod clouds_pt_rows;
+// `render.pipeline_manifest`, `render.pipeline_manifest_record`, `render.pipeline_manifest_stop`: the
+// pipeline manifest recorder (ADR-14654); `render.pipeline_manifest_replay` (ADR-14836).
+mod pipeline_manifest_agent;
+// Test fixture: an eye in a sealed tube and a shared draw that records the outdoor portal list (ADR-14135).
+#[cfg(test)]
+mod portal_probe;
+// `render.weather_volumes`: the weather volumes at the camera or a point (ADR-14625).
+mod weather_volumes;
+// `feel.compare`, `feel.record`: feel recordings against tolerances, the in-game feel recorder
+// (book/agents/feel.md, ADR-14792).
+mod feel;
+
+// Focus-loss audio policy: audio.state and audio.set_focus_policy (book/agents/audio-focus.md).
+mod audio_focus;
+mod material_tint;
+// Project-wide shared material values runtime methods (MAT-07, ADR-14897).
+mod shared_material_values;
+// terrain.build_report and terrain.estimate (book/agents/terrain-build-report.md, ADR-15252).
+mod terrain_bake;
+// Batch sequence render queues (`.render_queue.ron` v1, ADR-14896).
+pub mod render_queue;
+// Browser games behind the agent endpoint: `web_bridge::serve` routes through `regia_web_bridge` (book/agents/web-games.md, ADR-11328).
+pub mod web_bridge;
 
 mod debris_replay;
 // `physics.capture_probe`: the per-step capture hook over a fixed Strict scene (book/agents/physics-capture.md, ADR-14718).
@@ -1599,3 +1659,17 @@ mod ragdoll_v2;
 pub mod anim_dynamics;
 // Physics backend selection: physics.backend (book/agents/physics-backend.md, ADR-14796).
 mod physics_backend;
+// Deterministic vehicle seats, APC boarding/unloading and pilot ejection: detsim.seats_step (book/agents/phys-seats.md, ADR-15582).
+mod det_seats;
+mod vehicle_wreck;
+// Face-only convex-hull SAT solver and per-part hull importer: physics.hull_model_import,
+// physics.hull_sat_step (book/agents/phys-hull-sat.md, ADR-15577).
+mod hull_sat;
+// `physics.v2_walker_gait_simulate`: deterministic legged walker gait (book/agents/phys-core-walker-gait.md, ADR-15581).
+mod phys_core_walker_gait;
+
+mod detsim_character_family;
+
+mod presentation_world;
+// Physics recorder: record, seek and inspect captured steps (book/agents/physics-recorder.md, ADR-15296).
+mod physics_recorder;

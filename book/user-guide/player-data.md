@@ -11,6 +11,27 @@ settings or input file is moved aside.
 `$XDG_DATA_HOME/RegiaEngine/<exe>/` on Linux, and the app's internal data directory on Android
 (`regia_platform::paths::user_dir`). `cache://` is the matching cache directory.
 
+### One root for every folder (`REGIA_DATA_DIR`)
+
+A portable install, a test run or a second copy of the game can keep all of its files in one place
+(ADR-14499). Set `REGIA_DATA_DIR` before launch, or call `regia_platform::paths::set_data_dir`
+before the app starts (a value set in code wins over the variable):
+
+| Folder | Without a root | With `REGIA_DATA_DIR=<root>` |
+|---|---|---|
+| `user://` (saves, settings, input, `user_dir`, `local_data_dir`) | The OS folders above | `<root>/user` |
+| `cache://` (pipeline cache, pak records, `cache_dir`) | The OS cache folder | `<root>/cache` |
+| `logs://`, crash reports (`default_log_dir`) | `user://logs` | `<root>/logs` |
+| Feedback bundles and minidumps | Next to `user://` (`%LOCALAPPDATA%` on Windows) | `<root>/user/feedback` |
+| Windows `Saved Games` (`saved_games_dir`) | `%USERPROFILE%\Saved Games` | `<root>/saved-games` |
+| Screenshots (`pictures_dir`) | The OS pictures folder | `<root>/pictures` |
+| Log relay spool | The OS data folder | `<root>/log-relay` |
+
+A relative root is taken against the working directory at the time of the call; an empty value is
+the same as no value. The root holds one app: two games given the same root share their files.
+Android ignores the root, since its app storage is private to the package. Agents read the root
+back as `data_dir` in [`platform.paths`](../agents/swapchain.md).
+
 ## What the runtime writes
 
 | File | Written by | Read back by | Format | If it is damaged today |
@@ -96,6 +117,15 @@ A settings write that fails (disk full, permission denied) keeps the old file an
 and at most once per `SettingsPersistence::min_interval`, so nothing retries every frame. The
 first failure of a streak logs one warn line. A failed rebind save is in
 `InputRebinder::persist_error`.
+
+A renamed settings field keeps its old name as a `#[serde(alias = "...")]`, so a player's file
+written before the rename still loads and the next write uses the new name (the recipe is in
+`docs/formats/save-format.md`, "Renamed fields in RON files"). A renamed input action goes in
+`InputConfig::action_aliases` (old name to new name): saved rebinds under the old name apply to
+the new one and are re-saved under it. A chain of renames resolves to its last name; aliases that
+loop back on themselves make `InputConfig::from_ron` fail (`InputPlugin` logs a warning and
+renames nothing on the loop). An override naming an action the config neither declares nor
+aliases logs one warn line and still loads as saved.
 
 ## Trusted servers (`known_hosts.ron`)
 

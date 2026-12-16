@@ -213,7 +213,7 @@ fn meta_new_is_valid_and_round_trips() {
 /// one step) and v4 (ADR-13933, ADR-13956, the `lossless_clip_names` setting) each register one
 /// step.
 #[test]
-fn meta_migrates_from_v1_and_v2() {
+fn meta_migrates_from_v1_through_v3() {
     assert_eq!(meta_migration_sources(), vec![1, 2, 3]);
 }
 

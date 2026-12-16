@@ -3,7 +3,7 @@
 ## Picking the GPU
 
 Every headless or offscreen device goes through `RenderDevice::headless`. That covers tests,
-`render_lab`, `lookdev` (`look_r2`, `do27_chase`), `vfx_lab`, `terrain_lab`, and the terrain's
+`render_lab`, `lookdev` (`look_r2`, `partner_chase`), `vfx_lab`, `terrain_lab`, and the terrain's
 block-compression device. On a machine with several cards, set **one** of these variables to choose the card for
 all of them:
 
@@ -47,15 +47,15 @@ initialization or arbitrary driver calls. See [GPU selection for agents](../agen
 List the adapters a variable can select, with their PCI buses and drivers:
 
 ```
-cargo run --release -p lookdev --bin do27_chase -- --list-gpus
+cargo run --release -p lookdev --bin partner_chase -- --list-gpus
 ```
 
 `regia_render::list_adapters()` returns the same list.
 
-## The DO27 frame bench
+## The partner frame bench
 
-`do27_chase` (in `samples/lookdev`) replays DO27's chase on DO27's own content through the full runtime frame
-(`REGIA_DO27_CONTENT=<content dir>`). Two frames are kept in flight. It prints wall, CPU and per-pass GPU p50/p99,
+`partner_chase` (in `samples/lookdev`) replays a partner game's chase on a partner game's own content through the full runtime frame
+(`REGIA_PARTNER_CONTENT=<content dir>`). Two frames are kept in flight. It prints wall, CPU and per-pass GPU p50/p99,
 the terrain's own share of the prepass and forward pass, and per-cascade shadow timing.
 
 - `--plates` measures the six UE plate cameras instead of the chase.
@@ -66,8 +66,8 @@ Measure with the GPU busy. Results are in `docs/evidence/perf/`.
 
 ## The unit-budget bench
 
-`crates/regia_render/tests/unit_budget.rs` measures DO27's frozen per-class triangle table on the GPU it runs on,
-without DO27 content. Hulls are procedural (closed, displaced ellipsoid pieces with an exact triangle count). They
+`crates/regia_render/tests/unit_budget.rs` measures a partner game's frozen per-class triangle table on the GPU it runs on,
+without partner content. Hulls are procedural (closed, displaced ellipsoid pieces with an exact triangle count). They
 are written as a glTF and cooked by the real importer with `generate_lods`, so every LOD chain comes from the
 engine's meshopt simplifier. Frames take the runtime path: ECS entities with `MeshRenderer` and `MeshLodChain`,
 `extract_frame`, `select_mesh_lods`, `extract_glass`, then `render_extracted_into` with Desktop High.
@@ -85,7 +85,7 @@ For each class (skimmer, battle, walker, structure exterior, walk-in interior, s
 - mesh draws (`DrawStats`), VRAM (allocator report: total and meshes), and CPU ms.
 
 The cases cover (a) every hull at LOD0, (b) the engine's selection on a by-distance layout, and the same places
-with DO27's intended mix pinned (2 at LOD0, a fifth at LOD1, the rest LOD2/LOD3), (c) the walker as rigid through
+with a partner game's intended mix pinned (2 at LOD0, a fifth at LOD1, the rest LOD2/LOD3), (c) the walker as rigid through
 the visibility buffer and as skinned through the forward path, (d) glass in its `BLEND` material and in the opaque
 body material, and (e) the seated cockpit (near plane 0.05 m). A least-squares fit then gives the GPU cost per 100k
 visible triangles for each path.

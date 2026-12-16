@@ -1,7 +1,7 @@
 # Framework: scripts, cameras, settings and the sim bridge
 
 The gameplay-framework surface (`regia_framework`) is agent-readable through reflection: scripts
-and their slots, camera rigs, live game settings, and the sim-bridge counters DO27's rule A1 checks.
+and their slots, camera rigs, live game settings, and the sim-bridge counters a partner game's rule A1 checks.
 Every call degrades gracefully — when the plugin a call reads is not installed, it answers `F0003`
 with a hint naming the plugin, rather than pretending.
 
@@ -97,7 +97,7 @@ them with `input.assists`.
 
 ## Sim bridge
 
-`sim.counters` is the bridge instrumentation and the app clock — the raw material for DO27 rule A1
+`sim.counters` is the bridge instrumentation and the app clock — the raw material for partner rule A1
 (`docs/specs/25` § 3), the frame-rate-independence check:
 
 ```json

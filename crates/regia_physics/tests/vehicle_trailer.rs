@@ -10,7 +10,9 @@
 
 use std::time::Duration;
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::RigidBodyBuilder;
 use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
@@ -30,40 +32,47 @@ const DT: f32 = 1.0 / 60.0;
 /// One degree in radians.
 const DEG: f32 = std::f32::consts::PI / 180.0;
 
-/// Steps the rapier world once, the way `step_physics` does (gravity, fixed dt).
+/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// A fixed box whose top face is the plane y = 0.
@@ -722,7 +731,8 @@ fn the_same_inputs_give_a_bit_identical_trailer_run() {
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
-        not(feature = "physics-cross-platform-determinism")
+        not(feature = "physics-cross-platform-determinism"),
+        any(not(feature = "phys_v2"), feature = "rapier")
     ))]
     assert_eq!(
         a,
@@ -731,7 +741,10 @@ fn the_same_inputs_give_a_bit_identical_trailer_run() {
     );
     // With `physics-cross-platform-determinism` on, rapier's float path is the same on every
     // target, so the pin has no target gate (ADR-10139).
-    #[cfg(feature = "physics-cross-platform-determinism")]
+    #[cfg(all(
+        feature = "physics-cross-platform-determinism",
+        any(not(feature = "phys_v2"), feature = "rapier")
+    ))]
     assert_eq!(
         a,
         (0x5b2b_5724_d67c_f388, 0x4c2a_0511_3e97_1b4f),

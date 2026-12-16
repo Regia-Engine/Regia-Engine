@@ -143,6 +143,7 @@ impl FrameRenderer {
                 inv_view_proj: shadow_vp.inverse(),
                 sun_range_m: crate::forward_lite::sun_range_m(forward_tier)
                     .min(self.sun_shadow_range.unwrap_or(f32::INFINITY)),
+                csm_splits: self.csm_splits,
                 precip,
                 extra_suns,
             },

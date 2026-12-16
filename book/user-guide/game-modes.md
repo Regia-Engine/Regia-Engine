@@ -15,7 +15,7 @@ re-exports of the same types. `MatchRules` and `MatchRulesPlugin` remain framewo
 resources and integration helpers. The existing `rules.match_*` agent methods
 still inspect and drive that resource; see [Match modes and match flow](../agents/match-rules.md).
 
-For DO27's sim, link `regia_rules` instead of `regia_framework` (ADR-8239).
+For a partner game's sim, link `regia_rules` instead of `regia_framework` (ADR-8239).
 The extraction preserves every S-14 setting and computation. Keep
 `start_delay_ticks = 0`, `seat_slot_limit = Some(5)` for the alpha, and the game's
 mode-name parsing before the generic fallback. This dependency switch requires

@@ -51,7 +51,7 @@
 //! distance to the segment is convex along it, a bisection to [`ZONE_CLIP_ITERATIONS`] steps).
 //!
 //! **Hearing range.** A listener in a covered section hears further: the range scale is
-//! [`PortalSoundSettings::underground_hear_mult`] (DO27's underground multiplier,
+//! [`PortalSoundSettings::underground_hear_mult`] (a partner game's underground multiplier,
 //! [`crate::compat::sense::hear_range_m`], as a setting).
 
 use regia_detsim::float::{det_max, det_min};
@@ -84,7 +84,7 @@ pub const ZONE_CLIP_ITERATIONS: u32 = 24;
 /// What a [`PortalSoundMap`] path may do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PortalSoundSettings {
-    /// Hearing-range multiplier for a listener in a covered section (DO27's underground rule,
+    /// Hearing-range multiplier for a listener in a covered section (a partner game's underground rule,
     /// default [`crate::compat::sense::UNDERGROUND_HEAR_MULT`]).
     pub underground_hear_mult: u32,
     /// Longest portal path searched, metres; a longer one counts as no path.

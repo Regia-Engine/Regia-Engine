@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use regia_core::math::Vec3;
 
-use super::Audio;
+use super::{Audio, MixdownAmbience};
 use crate::bus::MUTE_DB;
 use crate::{
     AmbienceDef, AmbienceError, AmbienceInputs, AmbiencePlayer, AudioEmitter, LoopRegion, PlaybackParams,
@@ -89,6 +89,25 @@ impl Audio {
         true
     }
 
+    /// Restarts every playing ambience from its seed at clock 0 with its bed at rest, dropping
+    /// its bed voices and its call counts ([`Audio::release_mixdown_ambience`]). The voices are
+    /// not stopped here: a mixdown's mixer swap already ended them.
+    pub(super) fn restart_ambience_files(&mut self) {
+        for amb in &mut self.ambience_files.playing {
+            match AmbiencePlayer::new(amb.player.def().clone()) {
+                Ok(player) => amb.player = player,
+                Err(error) => {
+                    // Unreachable for a file that played (it validated), kept as a log only.
+                    tracing::warn!(target: "regia_audio", "ambience `{}` not restarted: {error}", amb.player.def().name);
+                    continue;
+                }
+            }
+            amb.voices.iter_mut().for_each(|v| *v = None);
+            amb.missing = 0;
+            amb.played = 0;
+        }
+    }
+
     /// The playing ambiences, in start order.
     pub fn ambience_files(&self) -> Vec<AmbienceFileInfo> {
         self.ambience_files
@@ -121,6 +140,10 @@ impl Audio {
     /// `listener`: starts each bed layer's loop once `sound` resolves its name, sets the layer
     /// levels, and plays the one-shot calls that fell due at their places. Returns the calls
     /// played. The `AudioPlugin` system calls it every frame; tools and tests call it directly.
+    ///
+    /// While a mixdown holds the ambience ([`MixdownAmbience::Held`]) nothing advances and no
+    /// voice starts. While it restarts it ([`MixdownAmbience::Restart`]) each bed is set to its
+    /// settled level first and a bed voice that starts, starts at that level (ADR-14742).
     pub fn step_ambience_files(
         &mut self,
         dt: f32,
@@ -128,14 +151,18 @@ impl Audio {
         listener: Vec3,
         sound: &dyn Fn(&str) -> Option<SoundAsset>,
     ) -> usize {
-        if self.ambience_files.playing.is_empty() {
+        if self.ambience_files.playing.is_empty() || self.mixdown_ambience == MixdownAmbience::Held {
             return 0;
         }
+        let restart = self.mixdown_ambience == MixdownAmbience::Restart;
         let _span =
             tracing::trace_span!("ambience_files", playing = self.ambience_files.playing.len()).entered();
         let mut playing = std::mem::take(&mut self.ambience_files.playing);
         let mut played = 0;
         for amb in &mut playing {
+            if restart {
+                amb.player.settle_bed(inputs);
+            }
             let calls = amb.player.step(inputs, dt, listener);
             let bus = amb.player.def().bus.clone();
             for i in 0..amb.voices.len() {
@@ -154,7 +181,12 @@ impl Audio {
                     {
                         let params = PlaybackParams {
                             bus: Some(bus.clone()),
-                            volume_db: MUTE_DB,
+                            // A restart starts at the settled level; a live start fades in.
+                            volume_db: if restart {
+                                amb.player.bed().voice_db(i)
+                            } else {
+                                MUTE_DB
+                            },
                             loop_region: Some(LoopRegion {
                                 start_secs: 0.0,
                                 end_secs: None,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT-0
 //! Hero material references: reproduce a reference render's studio (a sun of known elevation,
 //! azimuth and illuminance, a flat or atmospheric sky, a grey ground plane, a fixed camera) with
-//! a DO27 hero asset, and read the frame back as linear HDR so its materials can be matched to
+//! A partner game hero asset, and read the frame back as linear HDR so its materials can be matched to
 //! the reference by numbers as well as by eye.
 //!
 //! The comparison is made in reflectance units: both images are divided by the sunlit ground's
@@ -600,7 +600,7 @@ pub fn blender_fov_y(focal_mm: f32, sensor_mm: f32, width: u32, height: u32) -> 
 /// [`CyclesRef::units`] by default: ten times the references' nominal 93 lm/W.
 pub const DEFAULT_UNITS: f32 = 930.0;
 
-/// One of DO27's Cycles hero references, read from its `<asset>_ref.json`: the studio in the
+/// One of a partner game's Cycles hero references, read from its `<asset>_ref.json`: the studio in the
 /// engine's frame and photometric units (Blender radiometric units × the reference's luminous
 /// efficacy), its cameras, and the glTF files it drew.
 #[derive(Debug, Clone, PartialEq)]
@@ -609,7 +609,7 @@ pub struct CyclesRef {
     pub asset: String,
     /// glTF file names the reference drew (LOD0 or unsuffixed only).
     pub files: Vec<String>,
-    /// The asset's folder in DO27's tree (`assets_ferrite/<kind>/<name>`), when the JSON
+    /// The asset's folder in a partner game's tree (`assets_ferrite/<kind>/<name>`), when the JSON
     /// states it: picks between same-named copies in the drop.
     pub source_dir: Option<String>,
     /// Sun elevation, degrees.
@@ -631,7 +631,7 @@ pub struct CyclesRef {
     /// Lumens per Blender watt (the reference's nominal luminous efficacy).
     pub efficacy: f32,
     /// Blender emission strength per glTF nit the reference used
-    /// (`emission_conversion.factor`, 1/93 in DO27's refreshed set); `None` in the first set,
+    /// (`emission_conversion.factor`, 1/93 in a partner game's refreshed set); `None` in the first set,
     /// which fed the glTF strength to Cycles unconverted.
     pub emission_factor: Option<f32>,
     /// The studio's photometric scale: cd/m² (and lux) per Blender radiometric unit. The

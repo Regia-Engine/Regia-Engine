@@ -26,6 +26,14 @@ On Linux the build needs `pkg-config` and the development packages listed in
 [Installing Regia Engine](../start/install.md) (ALSA, udev, D-Bus, xkbcommon, Wayland). A missing
 package fails in a crate's build script; install the set and rebuild.
 
+### `engine_patch_table_missing`
+
+A build that stops in `regia_render`'s build script with `engine_patch_table_missing: this build takes wgpu-hal and
+naga from crates.io` lacks the engine's `[patch.crates-io]` table in the game's root `Cargo.toml`. Run
+`regia upgrade-project --write` in the project, or paste the table the message prints. A game that must build without
+the engine's copies turns on `regia`'s `upstream-wgpu-hal` feature. See
+[Root patch table](../user-guide/project-structure.md#root-patch-table).
+
 ## The window never opens
 
 The renderer uses Vulkan on Linux and Android, and DX12 or Vulkan on Windows. It does not fall

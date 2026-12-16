@@ -200,12 +200,18 @@ pub(crate) fn frame_aov(world: &mut World, params: &Value) -> Result<Value, RpcE
                 return Err(no_frame());
             }
             let view = extracted.window_views().first().map_or(0, |(i, _)| *i);
-            runtime.0.set_outdoor(extracted.outdoor.clone());
-            runtime.0.set_valley_mist(extracted.valley_mist.clone());
-            runtime
-                .0
-                .set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
-            runtime.0.set_interior_scene(extracted.enclosure.clone());
+            // Every side table the window frame hands over, the outdoor portals among them: a
+            // capture from inside a sealed tube culls the outdoor draw as the window frame does.
+            regia_render::runtime::sync_view_tables(
+                &mut runtime.0,
+                extracted,
+                regia_render::runtime::ViewTables {
+                    overrides: world.get_resource::<regia_render::ExtractedRenderOverrides>(),
+                    scalar_overlays: world.get_resource::<regia_render::ExtractedScalarOverlays>(),
+                    shading: world.get_resource::<regia_render::ExtractedMaterialShading>(),
+                    skinning: world.get_resource::<regia_render::ExtractedSkinning>(),
+                },
+            );
             let frame = extracted.frame_scene(view, request.width, request.height);
             capture_frame_aov(&mut runtime.0, device, &frame).map_err(|e| {
                 RpcError::new(
@@ -300,5 +306,22 @@ mod tests {
             code(&frame_aov(&mut world, &json!({})).expect_err("no renderer")),
             "frame_aov_no_frame"
         );
+    }
+
+    /// ADR-14135: the AOV frames hand the shared draw (the terrain) the frame's outdoor portal
+    /// list, as the window frame does. The eye stands in a tube sealed behind its only mouth: every
+    /// prepare of both AOV frames holds a list that restricts the eye and has no frustum, so the
+    /// draw leaves the outdoors out.
+    #[test]
+    fn the_aov_frames_hand_the_shared_draw_the_outdoor_portals() {
+        let Some((mut app, seen)) = crate::portal_probe::sealed_tube_app() else {
+            return;
+        };
+        let out = frame_aov(app.world_mut(), &json!({ "width": 64, "height": 48 })).expect("aov");
+        assert_eq!(
+            (out["width"].clone(), out["height"].clone()),
+            (json!(64), json!(48))
+        );
+        crate::portal_probe::assert_sealed_list_held(&seen);
     }
 }

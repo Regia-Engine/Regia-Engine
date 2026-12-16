@@ -618,6 +618,11 @@ pub struct Themed {
     pub icon_color: Option<UiColor>,
     /// Resolved elevation step.
     pub elevation: Option<u8>,
+    /// The drop shadow [`Self::elevation`] casts, from the theme's `elevation.<step>.y`, `.blur`
+    /// and `.alpha` tokens tinted by `elevation.color` (`None` = step 0, no step, or a step the
+    /// theme defines no visible shadow for). Extract draws it under the node; an explicit
+    /// [`crate::node::Shadow`] component wins over it.
+    pub elevation_shadow: Option<crate::node::Shadow>,
     /// Theme background being animated (current lerped value).
     pub anim_background: UiColor,
     /// Transition progress target.

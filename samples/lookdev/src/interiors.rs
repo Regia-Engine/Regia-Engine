@@ -2,7 +2,7 @@
 //! Tunnel and cockpit shots for the local-light pass.
 //!
 //! These are [`regia_render::FrameRenderer`] frames, not terrain cameras. The
-//! 48-shot terrain list is unchanged. "Before" replays the look DO27 shipped:
+//! 48-shot terrain list is unchanged. "Before" replays the look a partner game shipped:
 //! the first 48 authored lights (the reported upload), no spot shadows, no
 //! interior floor, sunny EV 15. "After" is Desktop High's 256-light budget,
 //! shadowed spots, the 40 lux floor at EV 8, and the interior plan: a

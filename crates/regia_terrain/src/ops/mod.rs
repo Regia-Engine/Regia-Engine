@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Composable heightfield operators: fractal noise, domain warp, terraces, impact craters and
-//! flattened build pads (DO27 absorb row C-18; `book/agents/terrain-ops.md`).
+//! flattened build pads (partner absorb row C-18; `book/agents/terrain-ops.md`).
 //!
 //! Every operator is a pure function: it reads a row-major height grid (meters) placed in the world
 //! by a [`GridFrame`], never changes its input, and returns a new grid of the same size. Everything
@@ -20,9 +20,6 @@
 //! The operators are also procgen nodes (`terrain.terrace`, `terrain.crater`, `terrain.flatten_pad`,
 //! `terrain.domain_warp`, `terrain.noise` in `regia_procgen`) and the agent method
 //! `terrain.apply_operator`.
-//!
-//! Re-implemented in Rust from DO27's terrain tools (`tools/terrain/terrain_features.py`,
-//! `tools/terrain/terrain_noise.py` at d6ed37677, regia-absorb-1); see `docs/provenance.md`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -148,7 +145,7 @@ impl GridFrame {
         Ok(frame)
     }
 
-    /// A frame of square `cell_m` cells with sample (0, 0) at the world origin (the DO27 tools'
+    /// A frame of square `cell_m` cells with sample (0, 0) at the world origin (the partner tools'
     /// field coordinates).
     ///
     /// # Errors

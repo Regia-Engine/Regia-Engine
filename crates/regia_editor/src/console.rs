@@ -765,6 +765,10 @@ fn submit_as(world: &mut World, line: &str, client: Option<&str>) -> Option<Cons
     world.insert_resource(state);
     tracing::info!(target: "regia_editor::console", "> {line}");
     let reply = run_line(world, &line, client);
+    if !line.is_empty() {
+        let replies = crate::sessions_panel::fan_out_console_line(world, &line);
+        world.insert_resource(crate::sessions_panel::ConsoleFanout { replies });
+    }
     let mut state = world.remove_resource::<ConsoleState>().unwrap_or_default();
     state.ran += 1;
     state.completions.clear();
@@ -843,6 +847,7 @@ struct LineKeys {
 /// Draws the console line (and the completion hints under it). `salt` tells the drawer's line
 /// from the docked tab's. Keyboard: Enter runs, Tab completes, Up/Down walk the history.
 pub fn console_line(ui: &mut egui::Ui, world: &mut World, salt: &str) {
+    crate::sessions_panel::console_pin(ui, world);
     let id = egui::Id::new(("regia-console-line", salt));
     let mut state = world.remove_resource::<ConsoleState>().unwrap_or_default();
     sync_history(world, &mut state);
@@ -1341,8 +1346,10 @@ mod tests {
         let mut world = world();
         world.get_resource_or_insert_with(ConsoleState::default).focus();
         let ctx = egui::Context::default();
-        let mut before = egui::Id::NULL;
-        let mut run = |world: &mut World, events: Vec<egui::Event>| {
+        // `Id` is `Copy`. A `Cell` lets the closure record the button and the asserts read it
+        // without holding a mutable borrow of the id across the later Shift+Tab.
+        let before = std::cell::Cell::new(egui::Id::NULL);
+        let run = |world: &mut World, events: Vec<egui::Event>| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1353,7 +1360,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    before = ui.button("before").id;
+                    before.set(ui.button("before").id);
                     console_line(ui, world, "test");
                 });
             });
@@ -1384,7 +1391,27 @@ mod tests {
             !ctx.memory(|m| m.has_focus(line)),
             "Shift+Tab moves the focus off the line"
         );
-        assert!(ctx.memory(|m| m.has_focus(before)), "to the widget before it");
+        // The pin toggle is drawn immediately before the field, so the first Shift+Tab lands
+        // there. The next one reaches the widget drawn before the console line.
+        assert!(
+            !ctx.memory(|m| m.has_focus(before.get())),
+            "the first Shift+Tab stops on the pin, not past it"
+        );
+        run(
+            &mut world,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        run(&mut world, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(before.get())),
+            "the next Shift+Tab reaches the widget before the console"
+        );
     }
 
     #[test]

@@ -66,7 +66,7 @@ fn configure(app: &mut App) {
 Far terrain shifts toward the fog color more than near terrain. A uniform tint is not fog.
 Tests reject a near-black frame, a blown-out frame, and a frame where far pixels did not move
 more than near ones. Evidence for the heightfield (scatter, one sun cascade, three sun angles,
-fog on and off) lives in `docs/evidence/do27-gaps/`. The noon fog-on PNG is the lavapipe golden.
+fog on and off) lives in `docs/evidence/terrain-gaps/`. The noon fog-on PNG is the lavapipe golden.
 
 ## Linear distance fog
 

@@ -116,6 +116,24 @@ Ctrl+Right walks the word edges on screen (`CaretMap::visual_word_step`): from t
 lands on the start of `ثالثة`, then `اخرى`, then `كلمة`; in `ab كتب قلم cd` it lands after `ab`, then on the start of
 `قلم` (the right edge of the leftmost Arabic word on screen), then after `كتب`, then after `cd`.
 
+**Single-line ellipsis and overflow (ADR-10238, ADR-14479).** Unwrapped (`WrapMode::None`) right-to-left text that
+opens with a weak or opposite-direction run (such as `123 مرحبا`) preserves its leading run across both single- and
+multi-paragraph ellipsized labels (`TextOverflow::Ellipsis`, truncating paragraph 0 onto one line) and keeps RTL base
+direction, right-alignment and left-edge `"…"` placement even when a narrow box leaves only digits or `"…"`. Without
+an ellipsis, overflowing unwrapped RTL text aligns its start edge to the box width and overflows to the left, matching
+plain RTL text and `CaretMap` coordinates.
+
+## Named input filters (ADR-14479)
+
+Game code can register named `fn(&str) -> bool` rules in the `UiInputFilters` resource (`register`, `unregister`,
+`get`, `filter -> Option<InputFilter>`, `names`). `ui.state` reports the sorted list of registered filter names under
+`input_filters`.
+
+A `.ui.ron` text input names a registered rule with `filter: named("hex")` (v13, ADR-14598). The spawned
+input carries `NamedInputFilter`, and `apply_named_input_filters` re-resolves it whenever `UiInputFilters` changes,
+so a rule registered after the screen spawns still applies. A name with no registered rule accepts any text;
+`editor.ui_designer_lint { filters }` reports it as `text_input_filter_unknown`.
+
 ## Errors
 
 Errors carry `data.reason`:

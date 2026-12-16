@@ -43,16 +43,19 @@ const V4_FUNCTION: &str = r#"(
 
 #[test]
 fn the_versions_are_six_and_five() {
-    assert_eq!(MATGRAPH_FORMAT_VERSION, 6);
-    assert_eq!(MATFUNC_FORMAT_VERSION, 5);
-    assert_eq!(regia_matgraph::matgraph_migration_sources(), vec![1, 2, 3, 4, 5]);
-    assert_eq!(regia_matgraph::matfunc_migration_sources(), vec![1, 2, 3, 4]);
+    assert_eq!(MATGRAPH_FORMAT_VERSION, 7);
+    assert_eq!(MATFUNC_FORMAT_VERSION, 6);
+    assert_eq!(
+        regia_matgraph::matgraph_migration_sources(),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(regia_matgraph::matfunc_migration_sources(), vec![1, 2, 3, 4, 5]);
 }
 
 #[test]
 fn a_v5_graph_and_a_v4_function_gain_the_new_fields_and_resave_at_six_and_five() {
     let graph = MaterialGraph::from_ron(V5_GRAPH).expect("a v5 graph loads");
-    assert_eq!(graph.format_version, 6);
+    assert_eq!(graph.format_version, MATGRAPH_FORMAT_VERSION);
     assert!(graph.switches[0].tiers.is_empty(), "tiers default to none");
     let Node::Code { outputs, .. } = &graph.nodes["twice"] else {
         panic!("not a code node");
@@ -62,13 +65,16 @@ fn a_v5_graph_and_a_v4_function_gain_the_new_fields_and_resave_at_six_and_five()
         "outputs default to none (the single `output`)"
     );
     let written = graph.to_ron().expect("resave");
-    assert!(written.contains("format_version: 6"), "{written}");
+    assert!(
+        written.contains(&format!("format_version: {MATGRAPH_FORMAT_VERSION}")),
+        "{written}"
+    );
     assert!(
         !written.contains("tiers") && !written.contains("outputs"),
         "the defaults are not written: {written}"
     );
     assert_eq!(MaterialGraph::from_ron(&written).expect("reload"), graph);
-    // The v5 file compiles to the same code as its v6 resave.
+    // The v5 file compiles to the same code as its resaved version.
     assert_eq!(
         compile_unvalidated(&graph).expect("compiles").wgsl,
         compile_unvalidated(&MaterialGraph::from_ron(&written).expect("reload"))
@@ -77,38 +83,46 @@ fn a_v5_graph_and_a_v4_function_gain_the_new_fields_and_resave_at_six_and_five()
     );
 
     let function = MaterialFunction::from_ron(V4_FUNCTION).expect("a v4 function loads");
-    assert_eq!(function.format_version, 5);
+    assert_eq!(function.format_version, MATFUNC_FORMAT_VERSION);
     let Node::Code { outputs, .. } = &function.nodes["half"] else {
         panic!("not a code node");
     };
     assert!(outputs.is_empty());
     let written = function.to_ron().expect("resave");
-    assert!(written.contains("format_version: 5"), "{written}");
+    assert!(
+        written.contains(&format!("format_version: {MATFUNC_FORMAT_VERSION}")),
+        "{written}"
+    );
     assert_eq!(MaterialFunction::from_ron(&written).expect("reload"), function);
 }
 
 #[test]
 fn a_newer_version_word_is_refused() {
-    let graph = V5_GRAPH.replace("format_version: 5", "format_version: 7");
+    let newer_g = MATGRAPH_FORMAT_VERSION + 1;
+    let graph = V5_GRAPH.replace("format_version: 5", &format!("format_version: {newer_g}"));
     match MaterialGraph::from_ron(&graph) {
-        Err(FormatError::NewerVersion {
-            found: 7,
-            expected: 6,
-        }) => {}
-        other => panic!("a v7 graph must be refused with a version error: {other:?}"),
+        Err(FormatError::NewerVersion { found, expected })
+            if found == newer_g && expected == MATGRAPH_FORMAT_VERSION => {}
+        other => panic!("a newer graph must be refused with a version error: {other:?}"),
     }
-    let function = V4_FUNCTION.replace("format_version: 4", "format_version: 6");
+    let newer_f = MATFUNC_FORMAT_VERSION + 1;
+    let function = V4_FUNCTION.replace("format_version: 4", &format!("format_version: {newer_f}"));
     match MaterialFunction::from_ron(&function) {
-        Err(FormatError::NewerVersion {
-            found: 6,
-            expected: 5,
-        }) => {}
-        other => panic!("a v6 function must be refused with a version error: {other:?}"),
+        Err(FormatError::NewerVersion { found, expected })
+            if found == newer_f && expected == MATFUNC_FORMAT_VERSION => {}
+        other => panic!("a newer function must be refused with a version error: {other:?}"),
     }
     // The current versions load.
-    MaterialGraph::from_ron(&V5_GRAPH.replace("format_version: 5", "format_version: 6")).expect("v6 graph");
-    MaterialFunction::from_ron(&V4_FUNCTION.replace("format_version: 4", "format_version: 5"))
-        .expect("v5 function");
+    MaterialGraph::from_ron(&V5_GRAPH.replace(
+        "format_version: 5",
+        &format!("format_version: {MATGRAPH_FORMAT_VERSION}"),
+    ))
+    .expect("current graph");
+    MaterialFunction::from_ron(&V4_FUNCTION.replace(
+        "format_version: 4",
+        &format!("format_version: {MATFUNC_FORMAT_VERSION}"),
+    ))
+    .expect("current function");
 }
 
 /// `detail` is off by default, on for Desktop Ultra, explicitly off for Mobile Low.

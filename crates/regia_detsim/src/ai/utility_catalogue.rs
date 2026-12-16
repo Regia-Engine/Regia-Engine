@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/utility.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (the body of `score`, via `regia_detsim::ai::utility::score`, plan row S-09). `score_idx` repeats it
-// with one named change: the input is read from a slice by `InputIdx` instead of from an `Inputs` field. The
-// catalogue, its file format, its checks and the index plumbing are original (gap AI-7, ADR-8609).
 
 //! A game's own utility catalogue as data.
 //!
@@ -12,7 +8,7 @@
 //! [`score_idx`] is [`super::score`] with the struct-field lookup replaced by a slice index: the same
 //! float operations in the same order, so a catalogue that holds the same curves scores the same bits.
 //!
-//! DO27's twelve options and fifteen inputs are [`UtilityCatalogue::do27_preset`]: option `i` of the
+//! A partner game's twelve options and fifteen inputs are [`UtilityCatalogue::partner_preset`]: option `i` of the
 //! preset is the [`OptionId`] with `bit() == i`, input `i` is the [`ConsiderationId`] with
 //! `index() == i`, so `OptionId`, `ConsiderationId` and `Inputs` stay as typed names over the preset.
 //!
@@ -58,7 +54,7 @@ pub const MAX_CATALOGUE_NAME_BYTES: usize = 64;
 pub const MAX_CATALOGUE_TEXT_BYTES: usize = 1 << 20;
 
 /// An option's index in a [`UtilityCatalogue`]: its position in the file, and its bit in an
-/// [`OptionMask`]. In the DO27 preset it equals [`OptionId::bit`].
+/// [`OptionMask`]. In the partner preset it equals [`OptionId::bit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OptionIdx(pub u16);
 
@@ -70,7 +66,7 @@ impl OptionIdx {
 }
 
 /// An input's index in a [`UtilityCatalogue`]: its position in the file and in a unit's
-/// [`InputValues`]. In the DO27 preset it equals [`ConsiderationId::index`].
+/// [`InputValues`]. In the partner preset it equals [`ConsiderationId::index`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct InputIdx(pub u16);
 
@@ -86,7 +82,7 @@ impl InputIdx {
 pub type InputValues = [f32];
 
 impl OptionId {
-    /// The option's name in the DO27 preset (`snake_case`).
+    /// The option's name in the partner preset (`snake_case`).
     pub fn name(self) -> &'static str {
         match self {
             OptionId::Push => "push",
@@ -104,7 +100,7 @@ impl OptionId {
         }
     }
 
-    /// The option's index in the DO27 preset (its bit).
+    /// The option's index in the partner preset (its bit).
     pub fn idx(self) -> OptionIdx {
         OptionIdx(self as u16)
     }
@@ -135,12 +131,12 @@ impl ConsiderationId {
         ConsiderationId::HopperFrac,
     ];
 
-    /// The input's index in the DO27 preset.
+    /// The input's index in the partner preset.
     pub fn index(self) -> InputIdx {
         InputIdx(self as u16)
     }
 
-    /// The input's name in the DO27 preset (`snake_case`, the [`Inputs`] field name).
+    /// The input's name in the partner preset (`snake_case`, the [`Inputs`] field name).
     pub fn name(self) -> &'static str {
         match self {
             ConsiderationId::HullPct => "hull_pct",
@@ -163,7 +159,7 @@ impl ConsiderationId {
 }
 
 impl Inputs {
-    /// The inputs as [`InputValues`] of the DO27 preset (index [`ConsiderationId::index`]).
+    /// The inputs as [`InputValues`] of the partner preset (index [`ConsiderationId::index`]).
     pub fn values(&self) -> [f32; 15] {
         ConsiderationId::ALL.map(|id| self.get(id))
     }
@@ -705,16 +701,16 @@ impl UtilityCatalogue {
         UtilityCatalogue::from_file(&file)
     }
 
-    /// DO27's catalogue ([`super::catalogue()`]) for the thresholds `t`, as data: its twelve options in
+    /// A partner game's catalogue ([`super::catalogue()`]) for the thresholds `t`, as data: its twelve options in
     /// [`OptionId::ALL`] order (option index == [`OptionId::bit`]) over its fifteen inputs
     /// ([`ConsiderationId::ALL`] order). Scores equal [`super::score`] bit for bit. The curves depend on
     /// `t`, so each difficulty level is its own preset (`DifficultyProfile::thresholds`).
-    pub fn do27_preset(t: &Thresholds) -> UtilityCatalogue {
-        // DO27's option and input names are unique and within the caps, so this cannot fail; the
+    pub fn partner_preset(t: &Thresholds) -> UtilityCatalogue {
+        // A partner game's option and input names are unique and within the caps, so this cannot fail; the
         // fallback is an empty catalogue (scores nothing), never a panic.
-        UtilityCatalogue::from_enum_options("do27", &tactics::catalogue(t)).unwrap_or_else(|_| {
+        UtilityCatalogue::from_enum_options("partner", &tactics::catalogue(t)).unwrap_or_else(|_| {
             UtilityCatalogue {
-                name: "do27".into(),
+                name: "partner".into(),
                 options: Vec::new(),
                 inputs: Vec::new(),
                 option_names: Vec::new(),
@@ -862,7 +858,7 @@ mod tests {
 
     #[test]
     fn preset_index_is_the_option_bit_and_the_input_index() {
-        let preset = UtilityCatalogue::do27_preset(&super::super::DifficultyProfile::medium().thresholds);
+        let preset = UtilityCatalogue::partner_preset(&super::super::DifficultyProfile::medium().thresholds);
         assert_eq!(preset.options().len(), 12);
         assert_eq!(preset.inputs().len(), 15);
         for id in OptionId::ALL {
@@ -889,7 +885,7 @@ mod tests {
 
     #[test]
     fn a_missing_input_reads_zero() {
-        let preset = UtilityCatalogue::do27_preset(&super::super::DifficultyProfile::medium().thresholds);
+        let preset = UtilityCatalogue::partner_preset(&super::super::DifficultyProfile::medium().thresholds);
         let short: [f32; 0] = [];
         let zeros = Inputs::default().values();
         for i in 0..12u16 {

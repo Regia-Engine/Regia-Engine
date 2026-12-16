@@ -2,18 +2,20 @@
 //! A render thread for a host that drives [`FrameRenderer`] itself (ADR-2074, `specs/22` T2.12).
 //!
 //! The host's thread keeps simulating while another thread records and submits the last frame.
-//! The two meet at a channel of capacity one ([`RenderThreadSettings::queued_frames`]): the frame the
-//! host hands over waits there until the render thread takes it, and the time the host spends blocked
-//! behind a full channel is [`RenderThreadStats::host_wait_ms`]. So the host is at most one frame
-//! ahead of the render thread and one frame queued, and a frame that takes long stops the host instead
-//! of piling up.
+//! The two meet at a channel ([`RenderThreadSettings::queued_frames`]). By default it is a
+//! rendezvous: the host waits until the render thread takes the frame, the simulation of the next
+//! frame still overlaps the recording of this one, and the added latency is at most one frame. The time
+//! the host spends blocked at the hand-over is [`RenderThreadStats::host_wait_ms`]. So the host is at
+//! most one frame ahead of the render thread, and a frame that takes long stops the host instead of
+//! piling up.
 //!
-//! The queued frame costs latency. When the render thread is the slower side, a frame waits in the
-//! channel for one frame and is then recorded for another, so it reaches the display about two frames
-//! later than inline. With `queued_frames: 0` the channel is a rendezvous: the host waits until the
-//! render thread takes the frame, the simulation of the next frame still overlaps the recording of
-//! this one, and the added latency is at most one frame (ADR-2798, measured in a window by
-//! `tests/frame_pipelining_s0.rs`).
+//! `queued_frames: 1` lets one frame wait in the channel while the render thread records another. That
+//! absorbs jitter between the two sides but costs latency: when the render thread is the slower side, a
+//! frame waits in the channel for one frame and is then recorded for another, so it reaches the display
+//! about two frames later than inline (ADR-2798, measured in a window by
+//! `tests/frame_pipelining_s0.rs`). In a steady state both depths give the same frame interval, the
+//! slower side's; on a Steam Deck one queued frame missed the two-interval input-latency budget that
+//! the rendezvous met (ADR-14182).
 //!
 //! [`with_render_thread`] borrows the renderer for the whole scope, which is what makes this safe:
 //! the host cannot reach the renderer while a frame records except through
@@ -68,10 +70,11 @@ pub struct RenderThreadSettings {
     /// Frames the GPU may be behind before the render thread waits for the oldest. A host with a
     /// swapchain gets this from its acquire and passes 0 (no wait here).
     pub frames_in_flight: usize,
-    /// Frames the channel holds while the render thread works on another (default 1). 0 makes the
+    /// Frames the channel holds while the render thread works on another (default 0). 0 makes the
     /// hand-over a rendezvous: [`RenderThreadHost::submit`] and [`RenderThreadHost::post`] return
     /// once the render thread has taken the command, which keeps the overlap and adds at most one
-    /// frame of latency instead of two.
+    /// frame of latency. 1 lets the host run one frame further ahead to absorb jitter, at the cost
+    /// of about one more frame of latency.
     pub queued_frames: usize,
 }
 
@@ -79,7 +82,7 @@ impl Default for RenderThreadSettings {
     fn default() -> Self {
         Self {
             frames_in_flight: 2,
-            queued_frames: 1,
+            queued_frames: 0,
         }
     }
 }
@@ -91,7 +94,9 @@ pub struct RenderThreadStats {
     pub frames: u64,
     /// Frames that returned an error.
     pub failed: u64,
-    /// Milliseconds the host spent blocked behind a full channel.
+    /// Milliseconds the host spent waiting for the render thread to take its commands. At the
+    /// default rendezvous every hand-over waits for that; with `queued_frames: 1` only a
+    /// hand-over into a full channel does.
     pub host_wait_ms: f64,
 }
 
@@ -135,7 +140,8 @@ pub struct RenderThreadHost<'env> {
 }
 
 impl<'env> RenderThreadHost<'env> {
-    /// Hands a frame over. Blocks while the channel holds an earlier frame.
+    /// Hands a frame over. Blocks until the render thread takes it (the default rendezvous) or,
+    /// with `queued_frames: 1`, while the channel holds an earlier frame.
     ///
     /// # Errors
     ///
@@ -175,7 +181,7 @@ impl<'env> RenderThreadHost<'env> {
     }
 
     /// Queues `call` to run on the render thread after every frame and call handed over so far,
-    /// without waiting for it. Blocks only while the channel holds an earlier command, as
+    /// without waiting for it to run. Blocks only until the render thread takes it, as
     /// [`Self::submit`] does.
     ///
     /// A host that presents to a swapchain posts its whole frame this way (acquire, `render_into`,
@@ -202,7 +208,8 @@ impl<'env> RenderThreadHost<'env> {
             .pop_front()
     }
 
-    /// Milliseconds this host has spent blocked behind a full channel so far.
+    /// Milliseconds this host has spent waiting for the render thread to take its commands so
+    /// far: every hand-over at the default rendezvous, a full channel only at `queued_frames: 1`.
     #[must_use]
     pub fn host_wait_ms(&self) -> f64 {
         self.host_wait_ms

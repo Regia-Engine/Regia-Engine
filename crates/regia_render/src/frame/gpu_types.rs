@@ -34,8 +34,9 @@ pub(super) struct LabFrame {
     /// debug (0 off, 1 shadow factor, 2 atlas tile). `quality.w` stays the
     /// temporal noise index.
     pub(super) pcss: [f32; 4],
-    /// Interior volume that contains the eye: centre (`w` = 1 when set). Pixels
-    /// inside it take the interior shade; the rest of the view keeps the sky.
+    /// Interior volume that contains the eye: centre (`w` = 1 when set). While set, pixels
+    /// inside any box of [`Self::interior_boxes`] take the interior shade; the rest of the view
+    /// keeps the sky.
     pub(super) interior_center: [f32; 4],
     /// Half extents of [`Self::interior_center`]'s box; `w` = 1 when masked materials use
     /// the hashed alpha test (TSR frames).
@@ -93,6 +94,21 @@ pub(super) struct LabFrame {
     pub(super) capsule_chars: [[f32; 4]; 2 * crate::MAX_OCCLUSION_CHARACTERS],
     /// Per capsule: one end (`w` = radius), the other end.
     pub(super) capsules: [[f32; 4]; 2 * crate::MAX_OCCLUSION_CAPSULES],
+    /// Linear RGB multiplier on the flat ambient (`post_exposure[3]`) and its interior floor
+    /// (`FrameRenderer::set_ambient_tint` times `FrameRenderer::set_ambient_color`); `w` is 1 when the
+    /// procedural sky's colors shade the flat ambient, 0 when the ambient color replaces them.
+    pub(super) ambient_tint: [f32; 4],
+    /// Interior volumes the forward passes classify each fragment against (ADR-14801): `x` = rows
+    /// in use in [`Self::interior_boxes`]. 0 unless the eye is in a volume
+    /// ([`Self::interior_center`] set).
+    pub(super) interior_list_head: [f32; 4],
+    /// Per volume: centre (`w` = 1), then half extents grown by the 2 cm face margin. Row 0 is
+    /// the eye's box, the rest the volumes nearest the eye ([`crate::interior_shade_slots`]).
+    pub(super) interior_boxes: [[f32; 4]; 2 * crate::MAX_INTERIOR_SHADE_VOLUMES],
+    /// The studio image light's lookup yaw (`crate::frame::studio_state::StudioState::env_yaw_uniform`):
+    /// `x` = cos, `y` = sin of the effective azimuth rotation around world +Y, `z` = 1 when the
+    /// yaw is camera-relative. `[1, 0, 0, 0]` (yaw 0) leaves every frame unchanged.
+    pub(super) env_yaw: [f32; 4],
 }
 
 /// `(time, previous time, wind x, wind z)` for [`LabFrame::clock`] and the shadow and velocity
@@ -366,20 +382,19 @@ pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
             mat.transmission_tint[2].clamp(0.0, 1.0),
             mat.transmission_thickness.max(0.0),
         ],
-        shading: [[0.0; 4]; crate::shading_model::SHADING_VEC4S],
+        shading: {
+            // Authored dielectric specular and sheen (`crate::dielectric_response`); zeros are the standard
+            // model with the extension defaults.
+            let mut block = [[0.0; 4]; crate::shading_model::SHADING_VEC4S];
+            crate::dielectric_response::overlay_authored(&mut block, &mat.specular, &mat.sheen);
+            block
+        },
         // Rough transmission (ADR-2075) rides in `hair_a.x` of a material without hair.
         hair: crate::rough_transmission::pack_into_hair(mat, crate::hair::pack_hair(&mat.hair)),
     }
 }
 
-/// Normal-incidence reflectance of a dielectric of index `ior` against air,
-/// `((ior − 1) / (ior + 1))²` (Fresnel). A missing or unphysical IOR falls back to 1.5
-/// (0.04, the glTF default).
-pub(crate) fn dielectric_f0(ior: f32) -> f32 {
-    let ior = if ior.is_finite() && ior >= 1.0 { ior } else { 1.5 };
-    let r = (ior - 1.0) / (ior + 1.0);
-    r * r
-}
+pub(crate) use crate::dielectric_response::ior_f0 as dielectric_f0;
 
 #[cfg(test)]
 mod masked_raster_words {

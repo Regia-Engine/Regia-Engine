@@ -5,7 +5,7 @@
 use regia_asset::{MaterialAssetRon, MetaSidecar, material_schema_fingerprint, meta_schema_fingerprint};
 
 /// The `.meta` v1 fixture (the v1 `docs/formats/meta.example.ron`, copied verbatim) still loads, migrated
-/// to the current version (v2, ADR-7819: the switch `lossless_clips` off; this file never named it).
+/// to the current version (the `lossless_clips` switch stays off; this file never named it).
 #[test]
 fn meta_v1_fixture_still_loads() {
     let meta = MetaSidecar::from_ron(include_bytes!("fixtures/meta.example.ron")).expect("v1 meta");
@@ -157,6 +157,11 @@ fn a_registered_step_rewrites_an_older_material_fixture() {
             to: 7,
             migrate: regia_asset::migrate_material_v6_to_v7,
         },
+        regia_core::version::VersionStep {
+            from: 7,
+            to: 8,
+            migrate: regia_asset::migrate_material_v7_to_v8,
+        },
     ];
     let mat = MaterialAssetRon::from_ron_with_steps(older.as_bytes(), &steps).expect("migrate v0 -> current");
     assert_eq!(mat.format_version, regia_asset::MATERIAL_FORMAT_VERSION);
@@ -258,10 +263,10 @@ fn material_v7_fixture_carries_the_transmission_roughness() {
 #[test]
 fn an_older_stamped_material_with_newer_blocks_is_refused() {
     let text = std::str::from_utf8(include_bytes!("fixtures/material-v7.example.ron")).expect("utf8");
-    let v7 = format!("format_version: {}", regia_asset::MATERIAL_FORMAT_VERSION);
-    assert!(text.contains(&v7), "the fixture is stamped v7");
+    let v7 = "format_version: 7";
+    assert!(text.contains(v7), "the fixture is stamped v7");
     for older in [3, 6] {
-        let relabelled = text.replace(&v7, &format!("format_version: {older}"));
+        let relabelled = text.replace(v7, &format!("format_version: {older}"));
         let err = MaterialAssetRon::from_ron(relabelled.as_bytes())
             .expect_err("a mislabelled material does not load with its blocks cleared");
         assert!(err.to_string().contains("block"), "v{older}: {err}");

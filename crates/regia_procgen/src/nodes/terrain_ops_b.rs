@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `terrain.carve_channel`, `terrain.carve_fjord`, `terrain.grooves`, `terrain.open_pit` and
 //! `terrain.slope_mask`: the carving and analysis operators of `regia_gen::terrain_ops` as
-//! bake-only terrain edits (DO27 absorb row C-19, ADR-8515).
+//! bake-only terrain edits (partner absorb row C-19, ADR-8515).
 //!
 //! Channels and fjords follow each input spline (flattened to a polyline within 0.05 m; flow runs
 //! from the first control point to the last); an open pit fills each closed spline or polygon

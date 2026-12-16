@@ -58,6 +58,7 @@ Example, a library in centimeters, Z-up, with root motion:
     target: "assets/characters/guard.glb",
     skin: 0,
     bone_map: {"Hips": "pelvis", "Spine": "spine_01"},
+    setup: Some("assets/retarget/mocap_to_guard.retarget.ron"),
   )),
 )
 ```
@@ -65,8 +66,14 @@ Example, a library in centimeters, Z-up, with root motion:
 The cook reads the target's skin and also writes `retarget/<name>` (the clip retargeted by the existing retargeter,
 `docs/specs/85-retarget-crowds.md`) with `retarget/skeleton/<first joint>`, a copy of the target skeleton the
 retargeted clip depends on. `bone_map` is source (BVH) joint to target joint. Leave it empty and both skeletons'
-humanoid roles are guessed from joint names, as the retarget setup does. The target file's bytes are a cook input, so
-editing the character recooks the clip. Targets are `.glb`/`.gltf` files.
+humanoid roles are guessed from joint names, as the retarget setup does. `setup` (optional, `.meta` v4, ADR-14068)
+names a project-relative `.retarget.ron` setup file; `editor.bvh_inspect` accepts it in `settings` and
+`editor.retarget_write_bvh` preserves an existing `setup`, though the cook does not read `setup` yet. The target
+file's bytes are a cook input, so editing the character recooks the clip. Targets are `.glb`/`.gltf` files.
+
+The same unreleased `.meta` v4 schema contains the per-clip `lossless_clip_names` list. Upgrading a v3
+sidecar removes that ignored list to preserve its previous cook behavior; a v4 sidecar retains it
+(ADR-13956, ADR-14068).
 
 ## Agent method: `editor.bvh_inspect`
 

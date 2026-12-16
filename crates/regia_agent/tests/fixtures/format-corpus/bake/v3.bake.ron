@@ -1,6 +1,6 @@
 (
     format_version: 3,
-    // The DO27 bundle, read-only. Everything below except `terrain` is relative to it.
+    // The partner game bundle, read-only. Everything below except `terrain` is relative to it.
     root: Some("<build-dir>"),
     manifest: Some("MANIFEST.sha256"),
 
@@ -8,7 +8,7 @@
     // Uncovered samples (the open borehole mouth) are holes.
     terrain_mesh: Some((source: "terrain/terrain.gltf", spacing: 1.25, albedo: (0.32, 0.30, 0.28))),
 
-    // DO27's mesh list. The entry whose source is the terrain mesh is not placed twice.
+    // a partner game's mesh list. The entry whose source is the terrain mesh is not placed twice.
     static_meshes: Some("static_meshes.json"),
     interiors_file: Some("interiors.json"),
 

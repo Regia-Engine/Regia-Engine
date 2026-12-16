@@ -16,6 +16,31 @@ use std::time::Duration;
 /// The tests edit the one workspace fixture in place, so they run one at a time.
 pub(crate) static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Resolves the hot-reload build target directory (`<CARGO_TARGET_DIR>/hot-reload-m3` when
+/// `CARGO_TARGET_DIR` is set, otherwise `<workspace>/target/hot-reload-m3`; ADR-15561).
+pub(crate) fn hot_reload_target_dir(workspace: &Path) -> PathBuf {
+    hot_reload_target_dir_from(workspace, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+/// Pure helper for [`hot_reload_target_dir`].
+pub(crate) fn hot_reload_target_dir_from(
+    workspace: &Path,
+    target_dir_env: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    match target_dir_env {
+        Some(dir) if !dir.is_empty() => {
+            let path = PathBuf::from(dir);
+            let base = if path.is_absolute() {
+                path
+            } else {
+                workspace.join(path)
+            };
+            base.join("hot-reload-m3")
+        }
+        _ => workspace.join("target/hot-reload-m3"),
+    }
+}
+
 /// Builds `regia-hot-host`, runs `script` once, and returns the parsed observations, the
 /// host's stderr, and the hot directory. `label` names the temp work dir so the tests never
 /// collide; the fixture source is held for the whole run ([`FIXTURE_LOCK`]).
@@ -23,7 +48,7 @@ pub(crate) fn run_hot_fixture(label: &str, script: &str) -> (Vec<Obs>, String, P
     // A test that panicked while holding the lock has already restored the source.
     let _turn = FIXTURE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let workspace = workspace_root();
-    let target = workspace.join("target/hot-reload-m3");
+    let target = hot_reload_target_dir(&workspace);
     let fixture_src = workspace.join("samples/hot_fixture/src/lib.rs");
     let restore = FixtureGuard::acquire(&fixture_src, &target);
     assert_committed_fixture(&fixture_src, &restore.original);

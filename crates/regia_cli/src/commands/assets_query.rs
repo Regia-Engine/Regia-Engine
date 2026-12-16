@@ -61,6 +61,9 @@ pub enum AssetsCommand {
     /// Move pack provenance records (`provenance/<pack>.toml`) into each source's `.meta`
     /// provenance block; all or nothing, idempotent (ADR-8834; dry run with `--dry-run`).
     ProvenanceImport(super::assets_provenance_import::AssetsProvenanceImportArgs),
+    /// Rewrite the project's own references to a redirected old path so they name the moved
+    /// asset's current path; the redirect table is kept (dry run with `--dry-run`).
+    FixRedirects(super::assets_redirects::AssetsFixRedirectsArgs),
 }
 
 /// Where the registry is read from.
@@ -169,6 +172,7 @@ pub fn run(command: &AssetsCommand) -> Result<()> {
         AssetsCommand::Ids(command) => super::assets_ids::run(command)?,
         AssetsCommand::LintGeometry(args) => return super::assets_lint_geometry::run(args),
         AssetsCommand::ProvenanceImport(args) => super::assets_provenance_import::run(args)?,
+        AssetsCommand::FixRedirects(args) => super::assets_redirects::run(args)?,
     };
     println!("{out}");
     Ok(())

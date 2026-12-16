@@ -17,7 +17,7 @@
 //! `restir_gi_memory_matches_a_live_frame` is not ignored: on any ray-query device (lavapipe
 //! included) the memory report of real frames equals the device wrapper's own creation events.
 
-use regia_render::restir_gi::{RestirGiFallback, RestirGiSettings};
+use regia_render::restir_gi::{RestirGiFallback, RestirGiGpu, RestirGiSettings};
 use regia_render::{
     FramePathKind, FrameQuality, FrameRenderer, GiMode, LabTexture, RenderDevice, RenderProfile,
     RenderProfilePreset, take_frame_path_events, trace_frame_path,
@@ -31,6 +31,7 @@ fn ray_queries(device: &RenderDevice) -> bool {
     let features = device.device.features();
     features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
         && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
+        && features.contains(wgpu::Features::SHADER_F16)
 }
 
 fn software(device: &RenderDevice) -> bool {
@@ -118,7 +119,40 @@ fn sizes() -> Vec<(u32, u32)> {
 
 /// Bytes of one reservoir buffer at `size`: the largest single buffer the feature binds.
 fn reservoir_bytes(size: (u32, u32)) -> u64 {
-    96 * u64::from(size.0) * u64::from(size.1)
+    80 * u64::from(size.0) * u64::from(size.1)
+}
+
+/// Acceptance (bounded cost, ADR-10164): the reservoir packs from six `vec4` (96 bytes) to five
+/// (80 bytes) by storing the two octahedral normals and the HDR radiance as f16. This test pins the
+/// bytes-per-pixel at the three cost-table resolutions, so a later widening of the packed struct
+/// fails here before it ships.
+#[test]
+fn restir_gi_reservoir_packing_reduces_bytes_per_pixel() {
+    const OLD_RESERVOIR_BYTES: u64 = 96;
+    const PACKED_RESERVOIR_BYTES: u64 = 80;
+    const RESERVOIR_BUFFERS: u64 = 3;
+    const DENOISE_PIXEL_BYTES: u64 = 160;
+    const _: () = assert!(PACKED_RESERVOIR_BYTES < OLD_RESERVOIR_BYTES);
+    for (width, height) in [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)] {
+        let pixels = u64::from(width) * u64::from(height);
+        let block = u64::from(width.div_ceil(2)) * u64::from(height.div_ceil(2)) * 16;
+        let packed = RestirGiGpu::bytes_at(width, height);
+        let expected = pixels * (RESERVOIR_BUFFERS * PACKED_RESERVOIR_BYTES + DENOISE_PIXEL_BYTES) + block;
+        let unpacked = pixels * (RESERVOIR_BUFFERS * OLD_RESERVOIR_BYTES + DENOISE_PIXEL_BYTES) + block;
+        assert_eq!(
+            packed, expected,
+            "{width}x{height}: held bytes must use the packed reservoir"
+        );
+        assert!(
+            packed < unpacked,
+            "{width}x{height}: packing must reduce the held bytes"
+        );
+        let saved = unpacked - packed;
+        eprintln!(
+            "{width}x{height}: reservoir {PACKED_RESERVOIR_BYTES} B/px (was {OLD_RESERVOIR_BYTES}), \
+             held {packed} B total ({saved} B saved)"
+        );
+    }
 }
 
 #[test]
@@ -411,13 +445,23 @@ fn restir_gi_hit_albedo_error_is_measured() {
         let direct = mean_luminance(&device, &mut plain, &direct_lab, direct_quality, 8, 4);
         for (label, with_factor, with_texture) in rows {
             let (truth, test) = (with_factor - direct, with_texture - direct);
+            let ratio = test / truth;
             eprintln!(
                 "hit albedo, {name}, {label}: albedo {linear:.4} as texture under a white factor: mean frame \
                  luminance {with_texture:.4} vs {with_factor:.4} with the albedo as the factor (direct {direct:.4}); \
-                 indirect {test:.4} vs {truth:.4} = x{:.3}",
-                test / truth
+                 indirect {test:.4} vs {truth:.4} = x{ratio:.3}",
             );
             assert!(with_factor.is_finite() && with_texture.is_finite() && with_factor > 0.0);
+            if label == "restir_gi" {
+                // A dark albedo texture under a white base factor must read the same indirect
+                // response as the albedo carried in the factor: the hit has to sample the
+                // material response, not the white base factor. Until the hit samples the
+                // texture this ratio sits far from 1 (the base factor is read instead).
+                assert!(
+                    (ratio - 1.0).abs() < 0.05,
+                    "{name}: ReSTIR GI indirect ratio {ratio:.3} is outside the 5% bound"
+                );
+            }
         }
     }
 }
@@ -527,4 +571,42 @@ fn restir_gi_memory_matches_a_live_frame() {
     renderer.render_offscreen(&device, &off).expect("fallback frame");
     assert!(!renderer.restir_gi_report().active);
     assert_eq!(renderer.restir_gi_memory(), memory);
+}
+
+/// Acceptance (bounded cost): a device without ray queries stays on the probe (SDF) path and
+/// creates no ReSTIR GI buffer, texture or work. Unlike the ignored cost table, this runs in the
+/// default suite on a software adapter.
+#[test]
+fn restir_gi_unavailable_device_holds_zero_allocations_and_work() {
+    let device = RenderDevice::headless().expect("a device");
+    if ray_queries(&device) {
+        eprintln!(
+            "restir_gi_unavailable_device_holds_zero_allocations_and_work: {} offers ray queries, \
+             so the unavailable path cannot be exercised here",
+            device.capabilities.adapter_name
+        );
+        return;
+    }
+    let scene = small(color_room());
+    let mut renderer = renderer(&scene);
+    assert_eq!(renderer.restir_gi_memory().total_bytes(), 0);
+    let on = scene.lab.as_frame_scene_with_quality(base_quality(true));
+    renderer.render_offscreen(&device, &on).expect("frame");
+    let report = renderer.restir_gi_report();
+    assert!(!report.active, "{report:?}");
+    assert!(
+        matches!(
+            report.fallback,
+            Some(RestirGiFallback::NoRayQuery | RestirGiFallback::NoVertexReturn)
+        ),
+        "{report:?}"
+    );
+    assert_eq!(
+        renderer.restir_gi_memory().total_bytes(),
+        0,
+        "an unavailable device creates nothing: {:?}",
+        renderer.restir_gi_memory()
+    );
+    assert_eq!(report.total_work, Default::default());
+    assert_eq!(report.work, None);
 }

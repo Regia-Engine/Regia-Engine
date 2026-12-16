@@ -25,7 +25,7 @@ fn an_edited_fixture_is_refused_before_the_build() {
         let workspace = workspace_root();
         let guard = FixtureGuard::acquire(
             &workspace.join("samples/hot_fixture/src/lib.rs"),
-            &workspace.join("target/hot-reload-m3"),
+            &hot_reload_target_dir(&workspace),
         );
         guard.original.clone()
     };
@@ -180,4 +180,32 @@ fn fixture_guard_restores_a_legacy_journal_only_over_an_edited_source() {
     }
     assert_eq!(std::fs::read_to_string(&source).unwrap(), committed);
     assert!(!target.join(JOURNAL).exists());
+}
+
+/// ADR-15561: the hot-reload build target follows `CARGO_TARGET_DIR` when set so archive-based
+/// source tree swaps keep the compiled hot-reload host and dependencies warm.
+#[test]
+fn hot_reload_target_dir_honors_cargo_target_dir() {
+    #[cfg(windows)]
+    let (ws_str, abs_str) = (r"C:\workspace\src", r"C:\ext\target");
+    #[cfg(not(windows))]
+    let (ws_str, abs_str) = ("/workspace/src", "/ext/target");
+
+    let ws = Path::new(ws_str);
+    assert_eq!(
+        hot_reload_target_dir_from(ws, None),
+        ws.join("target").join("hot-reload-m3")
+    );
+    assert_eq!(
+        hot_reload_target_dir_from(ws, Some(std::ffi::OsStr::new(""))),
+        ws.join("target").join("hot-reload-m3")
+    );
+    assert_eq!(
+        hot_reload_target_dir_from(ws, Some(std::ffi::OsStr::new(abs_str))),
+        Path::new(abs_str).join("hot-reload-m3")
+    );
+    assert_eq!(
+        hot_reload_target_dir_from(ws, Some(std::ffi::OsStr::new("custom-target"))),
+        ws.join("custom-target").join("hot-reload-m3")
+    );
 }

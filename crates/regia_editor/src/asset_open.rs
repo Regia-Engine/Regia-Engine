@@ -12,7 +12,7 @@
 //! entry that the shell finishes before the panels draw on its next frame.
 //!
 //! A path no row names answers `asset_kind_unknown` (the hint lists the kinds). An audio patch
-//! (`.audiopatch.ron`) opens in the read-only Audio Patch inspector (ADR-10464).
+//! (`.audiopatch.ron`) opens in the DSP Graph dock (ADR-10464, ADR-15103).
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -126,6 +126,13 @@ pub const OPEN_KINDS: &[OpenKind] = &[
         state: Some(("editor.matgraph_state", "path")),
     },
     OpenKind {
+        name: "shared_material_values",
+        suffixes: &[".matparams.ron"],
+        panel: Some(Panel::SharedMaterialValues),
+        route: method("editor.shared_values_open"),
+        state: Some(("editor.shared_values_state", "path")),
+    },
+    OpenKind {
         name: "anim_graph",
         suffixes: &[".animgraph.ron"],
         panel: Some(Panel::AnimGraph),
@@ -184,6 +191,13 @@ pub const OPEN_KINDS: &[OpenKind] = &[
         panel: Some(Panel::Shots),
         route: method("editor.shot_panel_open"),
         state: Some(("editor.shot_panel_state", "path")),
+    },
+    OpenKind {
+        name: "render_queue",
+        suffixes: &[".render_queue.ron"],
+        panel: Some(Panel::RenderQueue),
+        route: method("editor.render_queue_load"),
+        state: Some(("editor.render_queue_state", "path")),
     },
     OpenKind {
         name: "ui_layout",
@@ -316,12 +330,12 @@ pub const OPEN_KINDS: &[OpenKind] = &[
         route: method("editor.smart_object_def_edit"),
         state: Some(("editor.smart_object_def_state", "path")),
     },
-    // Read-only Audio Patch inspector (ADR-10464, KI-ED-042). No dock tab: the row's panel is
-    // None, same as a data asset. The inspector displays the file's version and does not migrate.
+    // Audio patch files open in the DSP Graph dock (ADR-10464, ADR-15103). Open still displays
+    // the stored version and does not migrate.
     OpenKind {
         name: "audio_patch",
         suffixes: &[".audiopatch.ron"],
-        panel: None,
+        panel: Some(Panel::DspGraph),
         route: method("editor.audio_patch_open"),
         state: Some(("editor.audio_patch_state", "path")),
     },
@@ -364,10 +378,12 @@ pub const OPEN_KINDS: &[OpenKind] = &[
 /// The kind `path` opens as, by suffix (case-insensitive).
 #[must_use]
 pub fn kind_of(path: &str) -> Option<&'static OpenKind> {
-    let lower = path.to_ascii_lowercase();
     OPEN_KINDS.iter().find(|kind| match kind.route {
-        OpenRoute::Viewer => crate::asset_viewer::kind_of(&lower).is_some(),
-        _ => kind.suffixes.iter().any(|suffix| lower.ends_with(suffix)),
+        OpenRoute::Viewer => crate::asset_viewer::kind_of(path).is_some(),
+        _ => kind
+            .suffixes
+            .iter()
+            .any(|suffix| crate::asset_search::ends_with_ignore_case(path, suffix)),
     })
 }
 

@@ -523,10 +523,25 @@ pub fn task_params(task: &str) -> Vec<TaskParam> {
             param("bind", ParamKind::Any, false),
         ],
         "logic::StopSequence" => vec![param("sequence", ParamKind::Asset, false)],
+        // The scene entity reference action (ADR-14363): the GUID text and the entity key it fills.
+        regia_ai::logic::RESOLVE_ENTITY_TASK => vec![
+            param("guid", ParamKind::Any, true),
+            param("into", ParamKind::Key, true),
+        ],
         "logic::PlayCue" => vec![
             param("cue", ParamKind::Asset, true),
             param("target", ParamKind::Entity, false),
             param("at", ParamKind::Any, false),
+        ],
+        "logic::SetEffectInput" => vec![
+            param("input", ParamKind::Any, true),
+            param("value", ParamKind::Any, true),
+            param("blend_s", ParamKind::Any, false),
+            param("target", ParamKind::Entity, false),
+        ],
+        "logic::ClearEffectInput" => vec![
+            param("input", ParamKind::Any, true),
+            param("target", ParamKind::Entity, false),
         ],
         _ => ENGINE_TASKS
             .iter()

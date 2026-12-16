@@ -8,7 +8,9 @@
 //! carries them: no low-speed oscillation, released steering that comes back, the thrust of a fixed
 //! camber on flat ground, and a pinned trajectory.
 
-use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use rapier3d::dynamics::IntegrationParameters;
+use rapier3d::dynamics::RigidBodyBuilder;
 use rapier3d::geometry::ColliderBuilder;
 use regia_core::math::{Quat, Vec3};
 use regia_physics::PhysicsWorld;
@@ -21,39 +23,47 @@ use regia_physics::vehicle_tire::{
 
 const DT: f32 = 1.0 / 60.0;
 
+/// Steps the selected backend once. The rapier build keeps the direct pipeline step.
 fn step(physics: &mut PhysicsWorld) {
-    let integration = IntegrationParameters {
-        dt: DT,
-        ..Default::default()
-    };
-    let PhysicsWorld {
-        pipeline,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        ..
-    } = physics;
-    pipeline.step(
-        to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
-        &integration,
-        islands,
-        broad_phase,
-        narrow_phase,
-        bodies,
-        colliders,
-        impulse_joints,
-        multibody_joints,
-        soft_bodies,
-        ccd_solver,
-        &(),
-        &(),
-    );
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), DT);
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let integration = IntegrationParameters {
+            dt: DT,
+            ..Default::default()
+        };
+        let PhysicsWorld {
+            pipeline,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            ..
+        } = physics;
+        pipeline.step(
+            to_rapier_vec3(Vec3::new(0.0, -9.81, 0.0)),
+            &integration,
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+            &(),
+            &(),
+        );
+    }
 }
 
 /// A world with a flat plane at y = 0, 4 km across.
@@ -399,14 +409,16 @@ fn two_transient_runs_give_the_same_trajectory() {
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 const PIN_TRANSIENT: u64 = 0xdbbe_45de_a132_27b8;
 
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    not(feature = "physics-cross-platform-determinism")
+    not(feature = "physics-cross-platform-determinism"),
+    any(not(feature = "phys_v2"), feature = "rapier")
 ))]
 #[test]
 fn the_transient_trajectory_keeps_its_pinned_bits() {
@@ -416,10 +428,16 @@ fn the_transient_trajectory_keeps_its_pinned_bits() {
 
 /// `PIN_TRANSIENT` with `physics-cross-platform-determinism` on (rapier's `enhanced-determinism`
 /// float path): one value for every target (ADR-10139).
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 const PIN_TRANSIENT_ENHANCED: u64 = 0x9031_b0b3_3a86_7c10;
 
-#[cfg(feature = "physics-cross-platform-determinism")]
+#[cfg(all(
+    feature = "physics-cross-platform-determinism",
+    any(not(feature = "phys_v2"), feature = "rapier")
+))]
 #[test]
 fn the_transient_trajectory_keeps_its_enhanced_determinism_bits() {
     let trace = transient_trace();

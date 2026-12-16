@@ -277,6 +277,32 @@ fn attach(mut commands: Commands, turret: Entity, tank: Entity) {
 }
 ```
 
+### Faster propagation for large worlds
+
+By default propagation compares every entity's `Transform`, `Visibility` and parent with last
+frame's value, which costs time in proportion to the whole world. A world with many entities and
+few movers can opt into change ticks instead: propagation then reads only the entities a system
+wrote this frame.
+
+```rust
+use regia::prelude::*;
+use regia_scene::prelude::*;
+
+fn faster_propagation(app: &mut App) {
+    app.insert_resource(PropagationMode::ChangeTicks);
+}
+```
+
+Both modes give the same result. Two things to know:
+
+- Mark level geometry that never moves with `Static`. In both modes `Static` entities are left out
+  of the per-frame scan, and an unchanged static subtree costs nothing.
+- In `ChangeTicks` mode a `Transform` written with `bypass_change_detection` is not propagated.
+  Write through `Mut<Transform>` as usual (physics already does).
+
+`play.get_diagnostics` reports the mode and the last run's counters under `propagation`
+([Transform propagation (agents)](../agents/transform-propagation.md)).
+
 ## Where systems run
 
 Systems go into **schedules** (`Startup`, `PreUpdate`, `FixedUpdate`, `Update`, `PostUpdate`,

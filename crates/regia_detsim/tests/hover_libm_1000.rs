@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/trace_harness.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt for `run_libm_1000`, `pose_vel_hash`, `libm_1000_tick_vector_matches_committed_hash` and
-// `libm_wrappers_used_by_hover_basis` (lines 80-163): the loop, the six fields and their hex form are DO27's. Named
-// changes: the hover step is `regia_detsim::hover::step`; the hull is the engine's `HoverParams::DEFAULT_HULL`, not
-// DO27's measured hull (ADR-8012 A-8, P4; ADR-8164), so the committed `hash=` line is Regia's own vector, and DO27 runs
-// the same vector on its own hull in its own repository; the fixture is compiled in with `include_str!` so a
-// cross-built test binary (qemu-user, Android, the Mac) needs no file beside it.
 
 //! The libm-1000 cross-OS vector on Regia's hover step (plan row S-07, ADR-8079, ADR-8164).
 //!
@@ -19,8 +12,8 @@
 //! - `the_scenario_ends_on_the_libm_1000_vector`: the scenario and the vector are the same run.
 //! - `integrate_matches_the_libm_1000_loop_bit_for_bit`: the same 1000 ticks with the position moved
 //!   by the host kit's `hover::host::integrate` (ADR-8508) end on the committed `hash=` line.
-//! - `rate_60_vs_120_on_the_hover_step`: DO27's 60 Hz vs 120 Hz gates on the hover step itself, the
-//!   model DO27's `rate_60_vs_120_position_heading_and_flat_shot` was written for (ADR-8046 runs the
+//! - `rate_60_vs_120_on_the_hover_step`: a partner game's 60 Hz vs 120 Hz gates on the hover step itself, the
+//!   model a partner game's `rate_60_vs_120_position_heading_and_flat_shot` was written for (ADR-8046 runs the
 //!   same gates on the engine vehicle until this change).
 
 use regia_detsim::golden::rate_gate::{RateGates, measure};

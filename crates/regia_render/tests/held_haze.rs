@@ -4,7 +4,7 @@
 //! Desktop High reuses the SSGI/SSR composite while the view is static (the
 //! static-screen cache). The outdoor composite — LUT sky, aerial perspective, clouds,
 //! froxel fog — blended into that cached image, so every held frame added its haze on
-//! top of the last frame's: on DO27's Switchbacks a canyon wall behind ground haze went
+//! top of the last frame's: on a partner game's Switchbacks a canyon wall behind ground haze went
 //! from 126 to 191 levels in 40 frames, and dropped back the frame the camera moved
 //! (a 130-level pop when a chase started).
 

@@ -490,21 +490,26 @@ fn destructible_triangles_in(world: &World, min: Vec3, max: Vec3, out: &mut Vec<
 }
 
 /// One source of [`LevelNavSources`].
-// Without `client` the `Terrain` variant is compiled out and `Collider` is the one large variant left.
-// The sources live in one short-lived `Vec` per capture, so boxing the collider would add an allocation
-// per source for no measurable memory saving.
-#[cfg_attr(not(feature = "client"), allow(clippy::large_enum_variant))]
+///
+/// `Terrain`'s map and `Collider`'s collider are boxed. `TerrainMap` keeps a height-range
+/// cache and `Collider` holds two [`ColliderShape`]s, so either variant inline makes the enum
+/// at least 256 bytes while [`NavSource::Triangles`] is only a `Vec`. The capture already
+/// clones those values; the box is one more pointer, and [`LevelNavSources::triangles_in`]
+/// still reads the same fields.
 #[derive(Debug, Clone)]
 enum NavSource {
     /// A terrain's heightfield, the holes cut from it, and the floating-origin offset.
     #[cfg(feature = "client")]
     Terrain {
-        map: TerrainMap,
+        map: Box<TerrainMap>,
         holes: Option<HolesMask>,
         offset: Vec3,
     },
     /// A static box, triangle-mesh or heightfield collider at its owner's pose.
-    Collider { collider: Collider, owner: Affine3A },
+    Collider {
+        collider: Box<Collider>,
+        owner: Affine3A,
+    },
     /// The destructibles' attached chunks, already as triangles (a few hulls).
     Triangles(Vec<[Vec3; 3]>),
 }
@@ -539,7 +544,7 @@ impl LevelNavSources {
                 for terrain in terrains.iter(world) {
                     let holes = runtime_holes.as_deref().or(terrain.holes.as_ref());
                     sources.push(NavSource::Terrain {
-                        map: terrain.map.clone(),
+                        map: Box::new(terrain.map.clone()),
                         holes: holes.cloned(),
                         offset,
                     });
@@ -556,7 +561,7 @@ impl LevelNavSources {
                 );
                 if shaped && !collider.sensor && body.kind == BodyKind::Static {
                     sources.push(NavSource::Collider {
-                        collider: collider.clone(),
+                        collider: Box::new(collider.clone()),
                         owner: world_pose(world, entity),
                     });
                 }
@@ -1904,6 +1909,22 @@ mod tests {
         assert!(
             (center - Vec3::new(100.0, 0.0, 10.0)).length() < 1.0e-3,
             "{center}"
+        );
+    }
+}
+
+/// Bounds the source representation's size. Native unit tests enable `client` through the
+/// framework's self dev-dependency, including runs with `--no-default-features`.
+#[cfg(test)]
+mod nav_source_size {
+    use super::NavSource;
+
+    #[test]
+    fn nav_source_stays_under_the_large_enum_threshold() {
+        let size = std::mem::size_of::<NavSource>();
+        assert!(
+            size < 200,
+            "NavSource is {size} bytes; box the large variant instead of copying it"
         );
     }
 }

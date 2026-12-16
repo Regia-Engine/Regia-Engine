@@ -14,12 +14,12 @@ workspace = true
 # The lockstep math, float rules, FTZ/DAZ guard, state codec and the word mix moved into the physics core
 # (ADR-14144); this crate re-exports them under their old paths, so every caller and golden keeps its bits.
 regia_phys_core = { workspace = true }
-# Pure-Rust transcendentals with the exact bits Direct Order 27's sim runs today. The workspace pins
+# Pure-Rust transcendentals with the exact bits a partner game's sim runs today. The workspace pins
 # it exactly (`=0.2.16`): a patch release could move a transcendental by one ulp and desync a lockstep
 # match between builds, so a bump is a sim-version change (ADR-8012 A-4).
 libm = { workspace = true }
 # The desync hash walks a game's state through a hashing `serde::Serializer` (ADR-8047), and the AI
-# core's state and agent rows serialize (DO27's types derive serde as-is, ADR-8152). Already a
+# core's state and agent rows serialize (a partner game's types derive serde as-is, ADR-8152). Already a
 # workspace dependency of every runtime crate; docs/03 lists it for this crate. `avoid::OrcaSettings`,
 # `OrcaSolver` and `OrcaSegment` are host settings data too (ADR-8555).
 serde = { workspace = true }

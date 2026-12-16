@@ -721,6 +721,23 @@ pub fn cooked_text<'a>(cooked_file: &'a [u8], type_path: &str) -> Result<&'a str
         .map_err(|e| crate::AssetLoadError::Invalid(format!("payload is not UTF-8: {e}")))
 }
 
+/// Loads a `.data.ron` document into the registered data-asset type its `type` field names.
+///
+/// The returned [`DataAssetFile::type_path`] is the path the registration stores, which is
+/// `TypePath::type_path` of the `Asset` type (`#[derive(Asset)]` is the marker that type implements).
+pub struct DataAssetLoader;
+
+impl DataAssetLoader {
+    /// Decodes `text` with `registry`.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`DataAssetFile::parse`].
+    pub fn load(text: &str, registry: &TypeRegistry) -> Result<DataAssetFile, DataAssetError> {
+        DataAssetFile::parse(text, registry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +832,37 @@ mod tests {
         );
         assert_eq!(code("not ron"), Err("data_asset_parse"));
         assert!(data_asset_version("not ron").is_err());
+    }
+
+    /// `DataAssetLoader::load` decodes a registered `Asset` type and returns its registered type
+    /// path. The end-to-end `#[derive(Asset)]` test lives in
+    /// `crates/regia_asset_pipeline/tests/data_assets_and_net_profiles.rs`.
+    #[test]
+    fn data_asset_loader_decodes_registered_asset() {
+        #[derive(Reflect, Default, Debug, PartialEq)]
+        #[reflect(Default)]
+        struct WeaponStats {
+            damage: u32,
+        }
+        impl Asset for WeaponStats {}
+
+        let mut registry = TypeRegistry::default();
+        registry.register::<WeaponStats>();
+        registry.register_type_data::<WeaponStats, ReflectAsset>();
+        let path = WeaponStats::type_path();
+        assert_eq!(
+            registry
+                .get_with_type_path(path)
+                .and_then(|registration| registration.data::<ReflectAsset>())
+                .map(ReflectAsset::type_path),
+            Some(path)
+        );
+        let text = format!("DataAsset(format_version: 1, type: \"{path}\", value: (damage: 7))");
+        let loaded = DataAssetLoader::load(&text, &registry).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(loaded.type_path, path);
+        assert_eq!(
+            loaded.value.downcast_ref::<WeaponStats>(),
+            Some(&WeaponStats { damage: 7 })
+        );
     }
 }

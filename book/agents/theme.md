@@ -43,7 +43,9 @@ Sections:
 
 - `overlay`: `grid_major`, `grid_minor`, `selection_outline`, `bounds`, `icon_light`,
   `icon_camera`, `icon_decal`, `icon_audio`, `gizmo_x`, `gizmo_y`, `gizmo_z`, `gizmo_ring`,
-  `audio_min`, `audio_max`, `audio_cone`, `reverb_zone`.
+  `audio_min`, `audio_max`, `audio_cone`, `reverb_zone`, `selection_hover`, `selection_locked`,
+  `gizmo_hover`, and two numbers, `gizmo_size` (points, 20 to 300) and `gizmo_opacity` (0.1 to 1)
+  ([Selection and gizmo look](#selection-and-gizmo-look)).
 - `widgets`: `idle`, `hover`, `pressed`, `open`, `button_text`, `hover_text`, `open_text`,
   `hover_line`, `link`, `code`, `edge` (the outline of a control at rest; when it is not fully
   transparent, keyboard focus also draws a 2 px `signal` ring).
@@ -68,6 +70,36 @@ the values they had when the file format was defined (the pre-brand look,
 
 The brand kit's editor files (`piercingxx-branding/ui/dist/regia/editor/*.json`) load as they are
 with `ThemeTokens::from_json`.
+
+## Selection and gizmo look
+
+ADR-13270. Five `overlay` tokens set how selection and the transform gizmo look in the viewport:
+
+| Token | Default | Draws |
+|---|---|---|
+| `selection_outline` | `#ff9614` | the outline of selected entities |
+| `selection_hover` | `#ff9614` | the ring around the entity under the pointer, at half strength |
+| `selection_locked` | `#9696a5` | the outline of a selected entity that is locked (Lock, or a locked layer) |
+| `gizmo_hover` | `#00000000` | the gizmo handle under the pointer or being dragged; fully transparent keeps the handle's own axis color |
+| `gizmo_size` | 75 | the gizmo's size in points (20 to 300); the axes of a captured gizmo scale with it (80 px at 75) |
+| `gizmo_opacity` | 0.7 | the opacity of handles the pointer is not on (0.1 to 1) |
+
+The interactive gizmo also takes its axis colors from `gizmo_x`, `gizmo_y` and `gizmo_z`. A theme that sets
+`selection_outline` but not `selection_hover` (a theme saved before the hover token) gets a hover ring in its
+outline color. A size or opacity out of range, or not a number, is refused with `theme key overlay.gizmo_size`
+(or `gizmo_opacity`).
+
+Preferences ▸ Theme ▸ **Selection and gizmo** lays user overrides over the theme without changing it: the
+`appearance.color_selection`, `appearance.color_selection_hover`, `appearance.color_selection_locked`,
+`appearance.color_gizmo_hover`, `appearance.gizmo_size` and `appearance.gizmo_opacity` preferences
+([Editor preferences](editor-preferences.md)); empty colors and 0 keep the theme's value, and each row has a
+"use the theme's" button. `editor.get_theme` reports the result in `overlay`.
+
+```console
+$ regia agent call editor.set_theme '{"tokens":{"overlay":{"selection_locked":"#5080ff","gizmo_size":110}}}'
+$ regia agent call editor.prefs_set '{"values":{"appearance.gizmo_opacity":0.4}}'
+$ regia agent call editor.get_theme
+```
 
 ## Built-in looks
 

@@ -36,12 +36,10 @@ impl FileDialog {
         self
     }
 
+    /// Same parameter types as `rfd::FileDialog::add_filter`, so a call site type-checks (and lints)
+    /// the same way on every target.
     #[must_use]
-    pub(crate) fn add_filter<S, I>(self, _name: impl AsRef<str>, _extensions: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
+    pub(crate) fn add_filter(self, _name: impl Into<String>, _extensions: &[impl ToString]) -> Self {
         self
     }
 

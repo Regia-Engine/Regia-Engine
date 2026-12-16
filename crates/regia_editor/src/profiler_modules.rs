@@ -198,6 +198,53 @@ pub fn chart_points(values: &[Option<f64>], width: f32, height: f32) -> Vec<[f32
         .collect()
 }
 
+/// Maps an x offset inside a `width`-wide chart (with `sample_count` right-aligned samples
+/// matching [`chart_points`]) to the nearest sample index (`0..sample_count`, oldest first),
+/// or `None` when `sample_count == 0`, `width <= 0`, or either input is non-finite.
+#[must_use]
+pub fn chart_sample_at(sample_count: usize, width: f32, x: f32) -> Option<usize> {
+    if sample_count == 0 || width <= 0.0 || !width.is_finite() || !x.is_finite() {
+        return None;
+    }
+    let slots = sample_count.max(MODULE_HISTORY).max(2);
+    let step = width / (slots - 1) as f32;
+    let offset = slots - sample_count;
+    let slot = (x / step).round().clamp(0.0, (slots - 1) as f32) as usize;
+    Some(slot.saturating_sub(offset).min(sample_count - 1))
+}
+
+/// The x offset inside a `width`-wide chart of sample `index` (`0..sample_count`, oldest first),
+/// matching [`chart_points`].
+#[must_use]
+pub fn chart_sample_x(sample_count: usize, index: usize, width: f32) -> Option<f32> {
+    if sample_count == 0 || index >= sample_count || width <= 0.0 || !width.is_finite() {
+        return None;
+    }
+    let slots = sample_count.max(MODULE_HISTORY).max(2);
+    let step = width / (slots - 1) as f32;
+    let offset = slots - sample_count;
+    Some((offset + index) as f32 * step)
+}
+
+/// The `[x, y]` position of sample `index` of `values` inside a `width` × `height` chart
+/// (matching [`chart_points`]), or `None` when out of range, non-finite, or `width <= 0`.
+#[must_use]
+pub fn chart_point_at(values: &[Option<f64>], index: usize, width: f32, height: f32) -> Option<[f32; 2]> {
+    let v = values.get(index).copied().flatten().filter(|v| v.is_finite())?;
+    if width <= 0.0 || height < 0.0 || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let max = values
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max);
+    let x = chart_sample_x(values.len(), index, width)?;
+    let y = if max > 0.0 { (v / max) as f32 * height } else { 0.0 };
+    Some([x, height - y])
+}
+
 // ---------------------------------------------------------------------------------------------
 // Panel state
 
@@ -345,6 +392,11 @@ pub struct ProfilerModulesView {
     pub mark_keys: crate::canvas_keys::ListKeys,
     /// The focusable counter list of the Monitors tab.
     pub monitor_keys: crate::canvas_keys::ListKeys,
+    /// The inspected sample index on each module chart (`0..history[m].len()`, oldest first).
+    pub module_point: [Option<usize>; 4],
+    /// The inspected sample index on the Monitors chart (`0..max_len`, oldest first along the
+    /// longest right-aligned plotted series).
+    pub monitor_point: Option<usize>,
     /// The egui frame a toggle (percent, a monitor, a sort header) last acted in: egui may run the
     /// window twice in one frame, and a toggle applied twice would undo itself.
     acted_at: Option<u64>,
@@ -397,6 +449,7 @@ pub fn collect(world: &mut World, frame: u64) {
     };
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     view.sampled_at = Some(frame);
+    switch_history(&mut view, source);
     if local
         && !frozen
         && let Some(profiler) = &profiler
@@ -407,7 +460,6 @@ pub fn collect(world: &mut World, frame: u64) {
         push_samples(&mut view, "edit", samples, true);
     }
     if !local {
-        switch_history(&mut view, source);
         let fresh = match (&process, &view.process) {
             (Some(new), Some(old)) => !std::sync::Arc::ptr_eq(new, old),
             (new, _) => new.is_some(),
@@ -433,6 +485,8 @@ fn switch_history(view: &mut ProfilerModulesView, source: &'static str) {
         for h in &mut view.history {
             h.clear();
         }
+        view.module_point = [None; 4];
+        view.monitor_point = None;
     }
 }
 
@@ -463,6 +517,9 @@ fn push_samples(
         let history = &mut view.history[module.index()];
         if history.len() >= MODULE_HISTORY {
             history.pop_front();
+            if let Some(i) = view.module_point[module.index()] {
+                view.module_point[module.index()] = i.checked_sub(1);
+            }
         }
         history.push_back(values);
     }
@@ -530,10 +587,51 @@ pub struct MonitorRow {
     pub name: String,
     /// Its samples' values, oldest first.
     pub values: Vec<f64>,
+    /// Each sample's frame number, matching `values` (0 when no frame profiler was attached).
+    pub frames: Vec<u64>,
     /// Last, min, max and average (`None` before a finite sample).
     pub summary: Option<Summary>,
     /// Samples ever reported.
     pub total: u64,
+}
+
+/// One counter's value at an inspected point on the Monitors chart.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct MonitorPointValue {
+    /// The counter name.
+    pub name: String,
+    /// Index inside this counter's own series (oldest first).
+    pub sample_index: usize,
+    /// The frame number recorded on that sample (0 when no frame profiler was attached).
+    pub frame: u64,
+    /// The counter value at that point.
+    pub value: f64,
+}
+
+/// Reads `row`'s value at chart point `index` (`0..max_len`, oldest first along the longest
+/// right-aligned plotted series), or `None` when the point lies before `row`'s earliest kept
+/// sample or its value is non-finite.
+#[must_use]
+pub fn monitor_point_sample(row: &MonitorRow, max_len: usize, index: usize) -> Option<MonitorPointValue> {
+    if max_len == 0 || index >= max_len || row.values.is_empty() {
+        return None;
+    }
+    let age = (max_len - 1) - index;
+    if age >= row.values.len() {
+        return None;
+    }
+    let sample_index = (row.values.len() - 1) - age;
+    let value = *row.values.get(sample_index)?;
+    if !value.is_finite() {
+        return None;
+    }
+    let frame = row.frames.get(sample_index).copied().unwrap_or(0);
+    Some(MonitorPointValue {
+        name: row.name.clone(),
+        sample_index,
+        frame,
+        value,
+    })
 }
 
 /// The rows of the counters `names` in this process's counter listing (unknown names are left out).
@@ -564,6 +662,7 @@ fn monitor_row(series: counters::CounterSeries) -> MonitorRow {
     MonitorRow {
         summary: series.summary(),
         values: series.samples.iter().map(|s| s.value).collect(),
+        frames: series.samples.iter().map(|s| s.frame).collect(),
         name: series.name,
         total: series.total,
     }
@@ -928,21 +1027,224 @@ pub fn timeline_marks_at(
 // ---------------------------------------------------------------------------------------------
 // Drawing
 
-fn chart(ui: &mut egui::Ui, name: &str, series: &[(egui::Color32, Vec<Option<f64>>)]) -> egui::Response {
+struct ChartSeries<'a> {
+    label: &'a str,
+    color: egui::Color32,
+    values: &'a [Option<f64>],
+}
+
+fn chart(
+    ui: &mut egui::Ui,
+    name: &str,
+    series: &[ChartSeries<'_>],
+    max_len: usize,
+    selected: &mut Option<usize>,
+) -> egui::Response {
+    let _span = tracing::trace_span!("profiler_chart").entered();
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let width = ui.available_width().max(100.0);
-    let (area, response) = ui.allocate_exact_size(egui::vec2(width, CHART_HEIGHT), egui::Sense::hover());
-    crate::canvas_keys::name_canvas(ui.ctx(), response.id, name);
+    let (area, response) =
+        ui.allocate_exact_size(egui::vec2(width, CHART_HEIGHT), egui::Sense::click_and_drag());
+    if response.clicked() || response.dragged() {
+        response.request_focus();
+        if let Some(pos) = response.interact_pointer_pos()
+            && let Some(idx) = chart_sample_at(max_len, area.width(), pos.x - area.min.x)
+        {
+            *selected = Some(idx);
+        }
+    }
+    if response.has_focus() {
+        // Retain focus across horizontal arrow stepping and Escape point clear.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    escape: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    if response.has_focus() && max_len > 0 && crate::canvas_keys::first_in_this_frame(ui, response.id) {
+        let mut handled = false;
+        ui.input_mut(|i| {
+            let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let home = i.consume_key(egui::Modifiers::NONE, egui::Key::Home);
+            let end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
+            let shift_left = i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+            let left = !shift_left && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            let shift_right = i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+            let right = !shift_right && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            if esc {
+                *selected = None;
+                handled = true;
+            } else if home {
+                *selected = Some(0);
+                handled = true;
+            } else if end {
+                *selected = Some(max_len - 1);
+                handled = true;
+            } else if shift_left || left {
+                let step = if shift_left { 10 } else { 1 };
+                *selected = Some(match *selected {
+                    Some(cur) => cur.saturating_sub(step),
+                    None => max_len - 1,
+                });
+                handled = true;
+            } else if shift_right || right {
+                let step = if shift_right { 10 } else { 1 };
+                *selected = Some(match *selected {
+                    Some(cur) => (cur + step).min(max_len - 1),
+                    None => 0,
+                });
+                handled = true;
+            }
+        });
+        if handled {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+    }
+    if max_len == 0 {
+        *selected = None;
+    } else if let Some(i) = *selected
+        && i >= max_len
+    {
+        *selected = Some(max_len - 1);
+    }
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 0.0, tokens.well);
-    for (color, values) in series {
-        let points: Vec<egui::Pos2> = chart_points(values, area.width(), area.height())
+    painter.rect_stroke(
+        area,
+        0.0,
+        egui::Stroke::new(1.0, tokens.line),
+        egui::StrokeKind::Inside,
+    );
+    if response.has_focus() {
+        crate::canvas_keys::focus_ring(&painter, area);
+    }
+    for s in series {
+        let points: Vec<egui::Pos2> = chart_points(s.values, area.width(), area.height())
             .into_iter()
             .map(|[x, y]| area.min + egui::vec2(x, y))
             .collect();
-        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, *color)));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, s.color)));
     }
+    let mut accessible = name.to_owned();
+    if let Some(idx) = *selected
+        && let Some(x_off) = chart_sample_x(max_len, idx, area.width())
+    {
+        let x = area.min.x + x_off;
+        painter.vline(x, area.y_range(), egui::Stroke::new(1.0, tokens.signal));
+        let age = (max_len - 1) - idx;
+        let mut readout_parts = Vec::new();
+        for s in series {
+            if age < s.values.len() {
+                let si = (s.values.len() - 1) - age;
+                if let Some(v) = s.values.get(si).copied().flatten().filter(|v| v.is_finite()) {
+                    readout_parts.push(format!("{}: {}", s.label, number(v)));
+                }
+                if let Some([px, py]) = chart_point_at(s.values, si, area.width(), area.height()) {
+                    let pt = area.min + egui::vec2(px, py);
+                    painter.circle_filled(pt, 3.5, s.color);
+                    painter.circle_stroke(pt, 3.5, egui::Stroke::new(1.0, tokens.well));
+                }
+            }
+        }
+        let badge_text = if readout_parts.is_empty() {
+            format!("#{}", idx + 1)
+        } else {
+            readout_parts.join(" · ")
+        };
+        accessible = format!("{name}, sample {} of {max_len}: {badge_text}", idx + 1);
+        let font = egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS);
+        let galley = painter.layout_no_wrap(badge_text, font, tokens.text);
+        let pad = egui::vec2(4.0, 2.0);
+        let badge_size = galley.size() + pad * 2.0;
+        let bx = if x + 6.0 + badge_size.x <= area.max.x {
+            x + 6.0
+        } else {
+            (x - 6.0 - badge_size.x).max(area.min.x + 2.0)
+        };
+        let by = area.min.y + 4.0;
+        let badge_rect = egui::Rect::from_min_size(egui::pos2(bx, by), badge_size);
+        painter.rect_filled(badge_rect, 2.0, tokens.raised);
+        painter.rect_stroke(
+            badge_rect,
+            2.0,
+            egui::Stroke::new(1.0, tokens.line),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(badge_rect.min + pad, galley, tokens.text);
+    }
+    crate::canvas_keys::name_canvas(ui.ctx(), response.id, &accessible);
     response
+}
+
+fn point_controls(
+    ui: &mut egui::Ui,
+    max_len: usize,
+    selected: &mut Option<usize>,
+    detail: Option<&str>,
+    view: &mut ProfilerModulesView,
+    frame: u64,
+) {
+    if max_len == 0 {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(idx) = *selected {
+            let text = match detail {
+                Some(extra) => tr!(
+                    "ed-profiler-modules-selected-sample-detail",
+                    "Sample { $sample } / { $total } · { $detail }",
+                    sample = idx + 1,
+                    total = max_len,
+                    detail = extra
+                ),
+                None => tr!(
+                    "ed-profiler-modules-selected-sample",
+                    "Sample { $sample } / { $total }",
+                    sample = idx + 1,
+                    total = max_len
+                ),
+            };
+            ui.monospace(text);
+        } else {
+            ui.weak(tr!(
+                "ed-profiler-modules-click-graph-hint",
+                "Click the graph to inspect a sample."
+            ));
+        }
+        if ui
+            .small_button(tr!("ed-profiler-modules-prev-sample", "Prev sample"))
+            .clicked()
+            && view.act_once(frame)
+        {
+            *selected = Some(match *selected {
+                Some(i) => i.saturating_sub(1),
+                None => max_len - 1,
+            });
+        }
+        if ui
+            .small_button(tr!("ed-profiler-modules-next-sample", "Next sample"))
+            .clicked()
+            && view.act_once(frame)
+        {
+            *selected = Some(match *selected {
+                Some(i) => (i + 1).min(max_len - 1),
+                None => 0,
+            });
+        }
+        if selected.is_some()
+            && ui
+                .small_button(tr!("ed-profiler-modules-clear-sample", "Clear point"))
+                .clicked()
+            && view.act_once(frame)
+        {
+            *selected = None;
+        }
+    });
 }
 
 fn summary_cells(ui: &mut egui::Ui, s: Option<Summary>) {
@@ -964,10 +1266,12 @@ fn summary_cells(ui: &mut egui::Ui, s: Option<Summary>) {
 /// process or remote source's history holds one sample per `profiler.counters` answer (once a
 /// second).
 pub fn module_tab(ui: &mut egui::Ui, world: &mut World, module: Module) {
+    let _span = tracing::info_span!("profiler_module_tab").entered();
     let source = world
         .get_resource::<crate::profiler_source::ProfilerView>()
         .map_or("edit", |v| v.source().kind());
     let tokens = crate::theme::ui_tokens(ui.ctx());
+    let frame = ui.ctx().cumulative_frame_nr();
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     if !is_local(source) {
         if let Some(error) = &view.process_error {
@@ -996,8 +1300,11 @@ pub fn module_tab(ui: &mut egui::Ui, world: &mut World, module: Module) {
         }
     });
     view.chart_metric[module.index()] = picked;
-    let history = &view.history[module.index()];
-    let values: Vec<Option<f64>> = history.iter().map(|s| s.get(picked).copied().flatten()).collect();
+    let history_len = view.history[module.index()].len();
+    let values: Vec<Option<f64>> = view.history[module.index()]
+        .iter()
+        .map(|s| s.get(picked).copied().flatten())
+        .collect();
     if values.iter().all(Option::is_none) {
         ui.weak(tr!(
             "ed-profiler-modules-no-counters-in-this-world",
@@ -1006,21 +1313,67 @@ pub fn module_tab(ui: &mut egui::Ui, world: &mut World, module: Module) {
             source = metrics[picked].source
         ));
     }
+    let mut selected = view.module_point[module.index()];
+    let chart_series = [ChartSeries {
+        label: metrics[picked].label,
+        color: tokens.signal,
+        values: &values,
+    }];
     chart(
         ui,
         &format!("{} chart: {}", module.label(), metrics[picked].label),
-        &[(tokens.signal, values)],
+        &chart_series,
+        history_len,
+        &mut selected,
     );
+    let detail = selected.map(|idx| {
+        let val = values
+            .get(idx)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite())
+            .map_or_else(|| tr!("ed-profiler-modules-n-a", "n/a"), number);
+        format!("{}: {val}", metrics[picked].label)
+    });
+    point_controls(
+        ui,
+        history_len,
+        &mut selected,
+        detail.as_deref(),
+        &mut view,
+        frame,
+    );
+    view.module_point[module.index()] = selected;
+    let history = &view.history[module.index()];
     let summaries = metric_summaries(history, metrics.len());
-    egui::Grid::new(("profiler_module", module.key()))
+    egui::Grid::new(("profiler_module", module.key(), selected.is_some()))
         .striped(true)
         .show(ui, |ui| {
-            for h in ["metric", "last", "min", "max", "avg"] {
-                ui.strong(h);
+            ui.strong(tr!("ed-profiler-modules-col-metric", "Metric"));
+            if selected.is_some() {
+                ui.strong(tr!("ed-profiler-modules-col-selected", "Point"));
             }
+            ui.strong(tr!("ed-profiler-modules-col-last", "Last"));
+            ui.strong(tr!("ed-profiler-modules-col-min", "Min"));
+            ui.strong(tr!("ed-profiler-modules-col-max", "Max"));
+            ui.strong(tr!("ed-profiler-modules-col-avg", "Avg"));
             ui.end_row();
-            for (m, s) in metrics.iter().zip(summaries) {
+            for ((mi, m), s) in metrics.iter().enumerate().zip(summaries) {
                 let _ = ui.label(m.label).on_hover_text(m.source);
+                if let Some(idx) = selected {
+                    match history
+                        .get(idx)
+                        .and_then(|sample| sample.get(mi).copied().flatten())
+                        .filter(|v| v.is_finite())
+                    {
+                        Some(v) => {
+                            ui.monospace(number(v));
+                        }
+                        None => {
+                            ui.weak(tr!("ed-profiler-modules-n-a", "n/a"));
+                        }
+                    }
+                }
                 summary_cells(ui, s);
                 ui.end_row();
             }
@@ -1030,6 +1383,7 @@ pub fn module_tab(ui: &mut egui::Ui, world: &mut World, module: Module) {
 /// Draws the Monitors tab: the filtered counter list (Space or a click toggles a counter onto the
 /// chart), the chart of the shown counters and their table.
 pub fn monitors_tab(ui: &mut egui::Ui, world: &mut World) {
+    let _span = tracing::info_span!("profiler_monitors_tab").entered();
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let listing = monitor_source(world);
     if let Some(error) = &listing.error {
@@ -1044,12 +1398,28 @@ pub fn monitors_tab(ui: &mut egui::Ui, world: &mut World) {
             "Waiting for the process's counters (read once a second)."
         ));
     }
+    crate::profiler_csv::ui_export(
+        ui,
+        world,
+        &crate::agent_parity::PROFILER_EXPORT_CSV,
+        "monitors",
+        listing.rows.len(),
+        64,
+        || {
+            let rows = crate::profiler_csv::monitor_csv_rows(&listing.rows);
+            regia::telemetry::csv_table::monitors_csv(&rows)
+        },
+    );
     let rows = listing.rows;
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-profiler-modules-filter-counters", "Filter counters"));
         let _ = ui
-            .add(egui::TextEdit::singleline(&mut view.monitor_filter).desired_width(160.0))
+            .add(
+                egui::TextEdit::singleline(&mut view.monitor_filter)
+                    .desired_width(160.0)
+                    .id(ui.make_persistent_id("profiler_monitor_filter")),
+            )
             .labelled_by(label.id);
         ui.weak(tr!(
             "ed-profiler-modules-counters",
@@ -1094,31 +1464,87 @@ pub fn monitors_tab(ui: &mut egui::Ui, world: &mut World) {
         }
     }
     ui.separator();
-    let series: Vec<(egui::Color32, Vec<Option<f64>>)> = rows
+    if rows.is_empty() {
+        ui.weak(tr!(
+            "ed-profiler-modules-pick-counter-hint",
+            "Pick one or more counters above to plot them; click the graph to inspect values."
+        ));
+    }
+    let max_len = rows.iter().map(|r| r.values.len()).max().unwrap_or(0);
+    let series_values: Vec<Vec<Option<f64>>> = rows
         .iter()
+        .map(|r| r.values.iter().copied().map(Some).collect())
+        .collect();
+    let series: Vec<ChartSeries<'_>> = rows
+        .iter()
+        .zip(&series_values)
         .enumerate()
-        .map(|(i, r)| {
-            (
-                tokens.data_kinds[i % tokens.data_kinds.len()],
-                r.values.iter().copied().map(Some).collect(),
-            )
+        .map(|(i, (r, vals))| ChartSeries {
+            label: &r.name,
+            color: tokens.data_kinds[i % tokens.data_kinds.len()],
+            values: vals,
         })
         .collect();
-    chart(ui, &format!("Monitors chart, {} counters", rows.len()), &series);
-    egui::Grid::new("profiler_monitors").striped(true).show(ui, |ui| {
-        for h in ["counter", "last", "min", "max", "avg"] {
-            ui.strong(h);
+    let mut selected = view.monitor_point;
+    chart(
+        ui,
+        &format!("Monitors chart, {} counters", rows.len()),
+        &series,
+        max_len,
+        &mut selected,
+    );
+    let detail = selected.and_then(|idx| {
+        let mut frame_nr: Option<u64> = None;
+        for row in &rows {
+            if let Some(p) = monitor_point_sample(row, max_len, idx)
+                && p.frame > 0
+            {
+                frame_nr = Some(p.frame);
+                break;
+            }
         }
-        ui.end_row();
-        for (i, row) in rows.iter().enumerate() {
-            let color = tokens.data_kinds[i % tokens.data_kinds.len()];
-            let _ = ui
-                .colored_label(color, &row.name)
-                .on_hover_text(monitor_text(row));
-            summary_cells(ui, row.summary);
-            ui.end_row();
-        }
+        frame_nr.map(|f| tr!("ed-profiler-modules-sample-frame", "frame { $frame }", frame = f))
     });
+    point_controls(ui, max_len, &mut selected, detail.as_deref(), &mut view, frame);
+    view.monitor_point = selected;
+    egui::Grid::new(("profiler_monitors", selected.is_some()))
+        .striped(true)
+        .show(ui, |ui| {
+            ui.strong(tr!("ed-profiler-modules-col-counter", "Counter"));
+            if selected.is_some() {
+                ui.strong(tr!("ed-profiler-modules-col-selected", "Point"));
+            }
+            ui.strong(tr!("ed-profiler-modules-col-last", "Last"));
+            ui.strong(tr!("ed-profiler-modules-col-min", "Min"));
+            ui.strong(tr!("ed-profiler-modules-col-max", "Max"));
+            ui.strong(tr!("ed-profiler-modules-col-avg", "Avg"));
+            ui.end_row();
+            for (i, row) in rows.iter().enumerate() {
+                let color = tokens.data_kinds[i % tokens.data_kinds.len()];
+                let _ = ui
+                    .colored_label(color, &row.name)
+                    .on_hover_text(monitor_text(row));
+                if let Some(idx) = selected {
+                    match monitor_point_sample(row, max_len, idx) {
+                        Some(p) => {
+                            let resp = ui.monospace(number(p.value));
+                            if p.frame > 0 {
+                                let _ = resp.on_hover_text(tr!(
+                                    "ed-profiler-modules-sample-frame",
+                                    "frame { $frame }",
+                                    frame = p.frame
+                                ));
+                            }
+                        }
+                        None => {
+                            ui.weak(tr!("ed-profiler-modules-n-a", "n/a"));
+                        }
+                    }
+                }
+                summary_cells(ui, row.summary);
+                ui.end_row();
+            }
+        });
 }
 
 /// Adds `name` to the chart, or removes it when shown (at most [`MAX_MONITORS`] shown; the oldest
@@ -1131,6 +1557,9 @@ pub fn toggle_monitor(view: &mut ProfilerModulesView, name: &str) {
             view.monitors.remove(0);
         }
         view.monitors.push(name.to_owned());
+    }
+    if view.monitors.is_empty() {
+        view.monitor_point = None;
     }
 }
 
@@ -1336,9 +1765,11 @@ pub fn paint_history_marks(
 }
 
 /// The focusable list of the History graph's marks (the keyboard path to what hovering shows).
-pub fn mark_list(ui: &mut egui::Ui, world: &mut World, marks: &[HistoryMark]) {
+/// Activating a row (Enter, Space or a click) returns that mark's history index so the History tab
+/// can freeze its frame.
+pub fn mark_list(ui: &mut egui::Ui, world: &mut World, marks: &[HistoryMark]) -> Option<usize> {
     if marks.is_empty() {
-        return;
+        return None;
     }
     ui.strong(tr!(
         "ed-profiler-modules-marks",
@@ -1353,7 +1784,7 @@ pub fn mark_list(ui: &mut egui::Ui, world: &mut World, marks: &[HistoryMark]) {
             .unwrap_or_default()
     };
     let current = view.mark_keys.current;
-    let _ = crate::canvas_keys::list_rows(
+    let keys = crate::canvas_keys::list_rows(
         ui,
         "profiler-history-marks",
         &mut view.mark_keys,
@@ -1362,6 +1793,16 @@ pub fn mark_list(ui: &mut egui::Ui, world: &mut World, marks: &[HistoryMark]) {
         current,
         &name,
     );
+    let frame = ui.ctx().cumulative_frame_nr();
+    for key in keys {
+        if let crate::canvas_keys::RowKey::Activate(i) = key
+            && let Some(mark) = marks.get(i)
+            && view.act_once(frame)
+        {
+            return Some(mark.index);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1369,6 +1810,56 @@ pub fn mark_list(ui: &mut egui::Ui, world: &mut World, marks: &[HistoryMark]) {
 
 fn refused(code: &'static str, message: impl Into<String>) -> RpcError {
     RpcError::new(INVALID_PARAMS, code, message, "see book/agents/profiler.md")
+}
+
+/// Parses optional `sample` and `clear_sample` parameters for chart point inspection without
+/// checking range against a series length yet.
+/// Returns `Ok(Some(Some(idx)))` to select `idx`, `Ok(Some(None))` to clear, or `Ok(None)` to
+/// leave the current selection unchanged.
+fn parse_sample_request(params: &Value) -> Result<Option<Option<usize>>, RpcError> {
+    let clear = match params.get("clear_sample") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| refused("profiler_bad_sample", "`clear_sample` must be true or false"))?,
+    };
+    let sample = match params.get("sample") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .ok_or_else(|| refused("profiler_bad_sample", "`sample` must be a non-negative integer"))?;
+            let n = usize::try_from(raw)
+                .map_err(|_| refused("profiler_bad_sample", "`sample` is out of range"))?;
+            Some(n)
+        }
+    };
+    if clear && sample.is_some() {
+        return Err(refused(
+            "profiler_bad_sample",
+            "pass either `sample` or `clear_sample: true`, not both",
+        ));
+    }
+    if clear {
+        Ok(Some(None))
+    } else if let Some(idx) = sample {
+        Ok(Some(Some(idx)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Validates a parsed point-selection request against `0..max_len`.
+fn check_sample_range(req: Option<Option<usize>>, max_len: usize) -> Result<Option<Option<usize>>, RpcError> {
+    if let Some(Some(n)) = req
+        && (max_len == 0 || n >= max_len)
+    {
+        return Err(refused(
+            "profiler_bad_sample",
+            format!("`sample` {n} is outside 0..{max_len}"),
+        ));
+    }
+    Ok(req)
 }
 
 fn summary_json(s: Option<Summary>) -> Value {
@@ -1404,7 +1895,7 @@ fn profiler_units(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }))
 }
 
-/// `editor.profiler_modules { module, metric? }`.
+/// `editor.profiler_modules { module, metric?, sample?, clear_sample? }`.
 fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let key = params.get("module").and_then(Value::as_str).unwrap_or("");
     let module = Module::from_key(key).ok_or_else(|| {
@@ -1427,6 +1918,7 @@ fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError
             })?)
         }
     };
+    let sample_req = parse_sample_request(params)?;
     // An agent read samples once more, so a call right after a change sees it.
     let frame = world
         .get_resource::<ProfilerModulesView>()
@@ -1434,9 +1926,19 @@ fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError
         .map_or(0, |f| f.wrapping_add(1));
     collect(world, frame);
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
+    let history_len = view.history[module.index()].len();
+    let next_point = check_sample_range(sample_req, history_len)?;
     view.tab = Some(ExtraTab::Module(module));
     if let Some(i) = picked {
         view.chart_metric[module.index()] = i;
+    }
+    if let Some(pt) = next_point {
+        view.module_point[module.index()] = pt;
+    }
+    if let Some(i) = view.module_point[module.index()]
+        && i >= history_len
+    {
+        view.module_point[module.index()] = None;
     }
     let charted = view.chart_metric[module.index()].min(metrics.len() - 1);
     let history = &view.history[module.index()];
@@ -1450,6 +1952,32 @@ fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError
         .iter()
         .map(|s| s.get(charted).copied().flatten())
         .collect();
+    let selected = view.module_point[module.index()]
+        .filter(|i| *i < history.len())
+        .map(|idx| {
+            let row_values: serde_json::Map<String, Value> = metrics
+                .iter()
+                .enumerate()
+                .map(|(mi, m)| {
+                    let v = history
+                        .get(idx)
+                        .and_then(|s| s.get(mi).copied().flatten())
+                        .filter(|v| v.is_finite());
+                    (m.key.to_owned(), v.map_or(Value::Null, |n| json!(n)))
+                })
+                .collect();
+            let value = history
+                .get(idx)
+                .and_then(|s| s.get(charted).copied().flatten())
+                .filter(|v| v.is_finite());
+            json!({
+                "index": idx,
+                "metric": metrics[charted].key,
+                "value": value,
+                "values": Value::Object(row_values),
+            })
+        })
+        .unwrap_or(Value::Null);
     Ok(json!({
         "module": module.key(),
         "source": view.history_source,
@@ -1461,11 +1989,25 @@ fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError
             "values": values,
             "points": chart_points(&values, 400.0, CHART_HEIGHT).len(),
         },
+        "selected": selected,
     }))
 }
 
-/// `editor.profiler_monitors { add?, remove?, filter? }`.
+/// `editor.profiler_monitors { add?, remove?, filter?, sample?, clear_sample?, format?, path?, confirm? }`.
 fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    // A bad format refuses before add or remove changes the chart.
+    let csv = crate::profiler_csv::csv_want(params)?;
+    let sample_req = parse_sample_request(params)?;
+    let mut ops: Vec<(bool, &str)> = Vec::new();
+    for (key, add) in [("add", true), ("remove", false)] {
+        let Some(v) = params.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let name = v
+            .as_str()
+            .ok_or_else(|| refused("profiler_bad_counter", format!("`{key}` must be a counter name")))?;
+        ops.push((add, name));
+    }
     collect(
         world,
         world
@@ -1474,15 +2016,7 @@ fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcErro
             .map_or(0, |f| f.wrapping_add(1)),
     );
     let listing = monitor_source(world);
-    let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
-    view.tab = Some(ExtraTab::Monitors);
-    for (key, add) in [("add", true), ("remove", false)] {
-        let Some(v) = params.get(key).filter(|v| !v.is_null()) else {
-            continue;
-        };
-        let name = v
-            .as_str()
-            .ok_or_else(|| refused("profiler_bad_counter", format!("`{key}` must be a counter name")))?;
+    for &(add, name) in &ops {
         if add && !listing.names.iter().any(|n| n == name) {
             return Err(refused(
                 "profiler_unknown_counter",
@@ -1492,10 +2026,39 @@ fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcErro
                 ),
             ));
         }
-        let shown = view.monitors.iter().any(|n| n == name);
-        if shown != add {
-            toggle_monitor(&mut view, name);
+    }
+    let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
+    let mut next_monitors = view.monitors.clone();
+    for &(add, name) in &ops {
+        if let Some(i) = next_monitors.iter().position(|n| n == name) {
+            if !add {
+                next_monitors.remove(i);
+            }
+        } else if add {
+            if next_monitors.len() >= MAX_MONITORS {
+                next_monitors.remove(0);
+            }
+            next_monitors.push(name.to_owned());
         }
+    }
+    // An add or remove changes the rows: a local source reads them again now; a process source
+    // charts the new set from its next `profiler.counters` answer.
+    let rows = if is_local(listing.source) {
+        monitor_rows(&next_monitors)
+    } else {
+        listing
+            .rows
+            .iter()
+            .filter(|r| next_monitors.contains(&r.name))
+            .cloned()
+            .collect()
+    };
+    let max_len = rows.iter().map(|r| r.values.len()).max().unwrap_or(0);
+    let next_point = check_sample_range(sample_req, max_len)?;
+    view.tab = Some(ExtraTab::Monitors);
+    view.monitors = next_monitors;
+    if view.monitors.is_empty() {
+        view.monitor_point = None;
     }
     if let Some(f) = params.get("filter").and_then(Value::as_str) {
         f.clone_into(&mut view.monitor_filter);
@@ -1506,29 +2069,67 @@ fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcErro
         .iter()
         .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
         .collect();
-    // An add or remove changes the rows: a local source reads them again now; a process source
-    // charts the new set from its next `profiler.counters` answer.
-    let rows = if is_local(listing.source) {
-        monitor_rows(&view.monitors)
+    if let Some(pt) = next_point {
+        view.monitor_point = pt;
+    }
+    if let Some(i) = view.monitor_point
+        && i >= max_len
+    {
+        view.monitor_point = None;
+    }
+    let selected = view
+        .monitor_point
+        .filter(|i| *i < max_len)
+        .map(|idx| {
+            let vals: Vec<Value> = rows
+                .iter()
+                .map(|r| match monitor_point_sample(r, max_len, idx) {
+                    Some(p) => json!({
+                        "name": p.name,
+                        "value": p.value,
+                        "frame": p.frame,
+                        "sample_index": p.sample_index,
+                    }),
+                    None => json!({
+                        "name": r.name,
+                        "value": Value::Null,
+                        "frame": Value::Null,
+                        "sample_index": Value::Null,
+                    }),
+                })
+                .collect();
+            json!({
+                "index": idx,
+                "samples": max_len,
+                "values": vals,
+            })
+        })
+        .unwrap_or(Value::Null);
+    let csv_len = rows.len();
+    let csv_body = if let Some(want) = csv {
+        let converted = crate::profiler_csv::monitor_csv_rows(&rows);
+        let text = regia::telemetry::csv_table::monitors_csv(&converted)
+            .map_err(|err| refused("profiler_write_failed", err.to_string()))?;
+        Some((want, text))
     } else {
-        listing
-            .rows
-            .iter()
-            .filter(|r| view.monitors.contains(&r.name))
-            .cloned()
-            .collect()
+        None
     };
     let shown: Vec<Value> = rows
         .into_iter()
         .map(|r| json!({ "name": r.name, "summary": summary_json(r.summary), "samples": r.values.len(), "total": r.total }))
         .collect();
-    Ok(json!({
+    let mut answer = json!({
         "source": listing.source,
         "counters": names,
         "dropped_names": listing.dropped_names,
         "shown": shown,
+        "selected": selected,
         "counters_error": listing.error,
-    }))
+    });
+    if let Some((want, text)) = csv_body {
+        answer = crate::profiler_csv::attach_csv(world, answer, "monitors", csv_len, text, want, 64)?;
+    }
+    Ok(answer)
 }
 
 /// `editor.profiler_loads { sort?, descending?, limit?, timeline? }`.
@@ -1647,7 +2248,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_modules",
                 tool: "profiler_modules",
-                description: "Show and read one subsystem module tab of the editor Profiler panel: audio (voices, streaming), physics (step time, bodies, contacts, islands, awake bodies), ui (nodes, layout time, draw batches) or rendering (GPU time, passes, draws, pipelines). Each metric comes from a counter the subsystem keeps (its source is listed) and is sampled once per repaint from the in-process source's world (edit, pie), or once a second from a process or remote source's profiler.counters answer; the answer names the source and has every metric's last, min, max and average over the history and the charted metric's values. counters_error is the refusal of a process build without profiler.counters.",
+                description: "Show and read one subsystem module tab of the editor Profiler panel: audio (voices, streaming), physics (step time, bodies, contacts, islands, awake bodies), ui (nodes, layout time, draw batches) or rendering (GPU time, passes, draws, pipelines). Each metric comes from a counter the subsystem keeps (its source is listed) and is sampled once per repaint from the in-process source's world (edit, pie), or once a second from a process or remote source's profiler.counters answer; the answer names the source and has every metric's last, min, max and average over the history, the charted metric's values, and the inspected chart point (selected). counters_error is the refusal of a process build without profiler.counters.",
                 params: &[
                     ParamSchema {
                         name: "module",
@@ -1661,8 +2262,20 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "The metric key to chart (from metrics[].key); absent keeps the tab's.",
                     },
+                    ParamSchema {
+                        name: "sample",
+                        kind: "integer",
+                        required: false,
+                        description: "Sample index (0..samples, oldest first) to inspect on the chart.",
+                    },
+                    ParamSchema {
+                        name: "clear_sample",
+                        kind: "boolean",
+                        required: false,
+                        description: "true clears the inspected chart point.",
+                    },
                 ],
-                result: "{ module, source, counters_error, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } | null }], chart: { metric, values, points } }",
+                result: "{ module, source, counters_error, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } | null }], chart: { metric, values, points }, selected: { index, metric, value, values } | null }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1672,7 +2285,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_monitors",
                 tool: "profiler_monitors",
-                description: "Show and read the editor Profiler panel's Monitors tab: every named counter in the telemetry counter listing (the engine's built-in counters as core.*, the module metrics as <module>.<metric>, and a game's own counters from regia::telemetry::counters::counter) and the counters drawn on its chart with last, min, max and average, all from the shown source: this process's listing for edit and pie, the profiler.counters answers of a process or remote source (read once a second; a counter added there is charted from the next answer). add puts a counter on the chart, remove takes it off (at most 8 shown). counters_error is the refusal of a process build without profiler.counters.",
+                description: "Show and read the editor Profiler panel's Monitors tab: every named counter in the telemetry counter listing (the engine's built-in counters as core.*, the module metrics as <module>.<metric>, and a game's own counters from regia::telemetry::counters::counter) and the counters drawn on its chart with last, min, max and average, plus any inspected chart point (selected), all from the shown source: this process's listing for edit and pie, the profiler.counters answers of a process or remote source (read once a second; a counter added there is charted from the next answer). add puts a counter on the chart, remove takes it off (at most 8 shown). counters_error is the refusal of a process build without profiler.counters.",
                 params: &[
                     ParamSchema {
                         name: "add",
@@ -1692,8 +2305,38 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Case-insensitive name filter of the counter list (empty: all).",
                     },
+                    ParamSchema {
+                        name: "sample",
+                        kind: "integer",
+                        required: false,
+                        description: "Sample index (0..max_samples, oldest first) to inspect on the chart.",
+                    },
+                    ParamSchema {
+                        name: "clear_sample",
+                        kind: "boolean",
+                        required: false,
+                        description: "true clears the inspected chart point.",
+                    },
+                    ParamSchema {
+                        name: "format",
+                        kind: "string",
+                        required: false,
+                        description: "csv attaches the charted rows as CSV. Absent keeps the JSON answer. Any other value is profiler_bad_format.",
+                    },
+                    ParamSchema {
+                        name: "path",
+                        kind: "string",
+                        required: false,
+                        description: "With format csv: project-relative path ending in .csv. Absent writes captures/profiler/monitors.csv.",
+                    },
+                    ParamSchema {
+                        name: "confirm",
+                        kind: "boolean",
+                        required: false,
+                        description: "With format csv: write an export of more than 1000000 rows. Absent returns an estimate and does not write.",
+                    },
                 ],
-                result: "{ source, counters: [name], dropped_names, shown: [{ name, summary: { last, min, max, avg, count } | null, samples, total }], counters_error }",
+                result: "{ source, counters: [name], dropped_names, shown: [{ name, summary: { last, min, max, avg, count } | null, samples, total }], selected: { index, samples, values: [{ name, value, frame, sample_index }] } | null, counters_error }",
                 mutating: true,
                 permission: Permission::EditScene,
             },

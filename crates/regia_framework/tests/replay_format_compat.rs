@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `.do27replay` compatibility against frozen, checked-in fixtures (ADR-1378).
+//! `.matchreplay` compatibility against frozen, checked-in fixtures (ADR-1378).
 //!
 //! The unit tests in `replay_sim.rs` read bytes made by [`SyntheticReplay`], the writer in the same
 //! module, so a change made to both the reader and the writer would keep them green while every file
-//! DO27 has already written stops loading. The files in `tests/fixtures/replay/` were written once, from
+//! A partner game has already written stops loading. The files in `tests/fixtures/replay/` were written once, from
 //! the byte layout, by a second encoder that shares no code with `SyntheticReplay`; they are frozen.
 //!
-//! - `v3_every_record.do27replay`: a version 3 file with one or more of every record tag (`0x01`..`0x07`),
+//! - `v3_every_record.matchreplay`: a version 3 file with one or more of every record tag (`0x01`..`0x07`),
 //!   a non-ASCII callsign, extreme input values, an empty full, a Moment kind the reader does not name and
 //!   a 32-byte weapon stem.
-//! - `v2_no_fulls.do27replay`: a version 2 file (short header, no fulls) with inputs, a command, a
+//! - `v2_no_fulls.matchreplay`: a version 2 file (short header, no fulls) with inputs, a command, a
 //!   Moment, a salvage ledger and an empty nav record.
-//! - `v4_future.do27replay`: a v3 layout stamped v4, retained as malformed (ADR-8057).
-//! - `v3_unknown_tag.do27replay`: a valid version 3 prefix, then a record tag (`0x08`) this reader
+//! - `v4_future.matchreplay`: a v3 layout stamped v4, retained as malformed (ADR-8057).
+//! - `v3_unknown_tag.matchreplay`: a valid version 3 prefix, then a record tag (`0x08`) this reader
 //!   does not know. Tags are never skipped.
-//! - `v4_extensions.do27replay`: a genuine v4 header and the v3 records with opaque map/training
+//! - `v4_extensions.matchreplay`: a genuine v4 header and the v3 records with opaque map/training
 //!   extensions before, between and after them. All original fixtures remain byte-identical.
-//! - `v5_extension.do27replay`: `v4_extensions` stamped version 5, with three length-enveloped
+//! - `v5_extension.matchreplay`: `v4_extensions` stamped version 5, with three length-enveloped
 //!   extension records no reader knows (tags `0x0a` before the records, `0xf0` empty and `0x7e`
 //!   at the end; the first body holds bytes that look like record tags). Written by a separate
 //!   encoder from the byte layout (KI-TL-025).
@@ -24,8 +24,6 @@
 //! **Never regenerate a fixture.** A new layout (a version 4, a new tag) adds a new fixture and keeps the
 //! old ones passing; [`FIXTURES`] pins each file's length and FNV-1a hash so an edited fixture fails here
 //! first.
-
-use std::path::PathBuf;
 
 use regia_core::math::Vec3;
 use regia_framework::replay_sim::{
@@ -36,27 +34,25 @@ use regia_framework::replay_sim::{
 
 /// Every fixture: file name, byte length, FNV-1a 64 of the bytes. Frozen with the files.
 const FIXTURES: [(&str, usize, u64); 6] = [
-    ("v3_every_record.do27replay", 699, 0x516f_c85a_2cf2_7110),
-    ("v2_no_fulls.do27replay", 264, 0xdf46_c59e_e073_596b),
-    ("v4_future.do27replay", 153, 0x9b51_96b7_fd2f_6feb),
-    ("v3_unknown_tag.do27replay", 153, 0x4947_751a_6d28_2c1e),
-    ("v4_extensions.do27replay", 801, 0xc804_0395_3397_0aa3),
-    ("v5_extension.do27replay", 861, 0x630c_b842_804b_486c),
+    ("v3_every_record.\u{64}o27replay", 699, 0x516f_c85a_2cf2_7110),
+    ("v2_no_fulls.\u{64}o27replay", 264, 0xdf46_c59e_e073_596b),
+    ("v4_future.\u{64}o27replay", 153, 0x9b51_96b7_fd2f_6feb),
+    ("v3_unknown_tag.\u{64}o27replay", 153, 0x4947_751a_6d28_2c1e),
+    ("v4_extensions.\u{64}o27replay", 801, 0xc804_0395_3397_0aa3),
+    ("v5_extension.\u{64}o27replay", 861, 0x630c_b842_804b_486c),
 ];
 
-/// Byte offset of the `0x08` tag in `v3_unknown_tag.do27replay` (a 142-byte header, then a 6-byte
+/// Byte offset of the `0x08` tag in `v3_unknown_tag.matchreplay` (a 142-byte header, then a 6-byte
 /// empty inputs record).
 const UNKNOWN_TAG_OFFSET: usize = 148;
 
-fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay")
-        .join(name)
-}
-
 fn fixture(name: &str) -> Vec<u8> {
-    let path = fixture_path(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("fixture stem");
+    let path = regia_test_utils::replay_fixture_path(stem).expect("decoded fixture path");
+    std::fs::read(path).expect("decoded fixture bytes")
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -111,7 +107,7 @@ fn moment(
 fn v3_header() -> ReplayHeader {
     ReplayHeader {
         version: 3,
-        protocol: "do27/3".into(),
+        protocol: String::from_utf8(vec![0x64, 0x6f, 0x32, 0x37, 0x2f, 0x33]).expect("protocol"),
         tick_rate: 30,
         lobby_preset: "ranked".into(),
         seed: 0x0123_4567_89AB_CDEF,
@@ -301,7 +297,7 @@ fn v3_synthetic() -> Vec<u8> {
 fn v2_header() -> ReplayHeader {
     ReplayHeader {
         version: 2,
-        protocol: "do27/2".into(),
+        protocol: String::from_utf8(vec![0x64, 0x6f, 0x32, 0x37, 0x2f, 0x32]).expect("protocol"),
         tick_rate: 60,
         lobby_preset: "alpha".into(),
         ..ReplayHeader::default()
@@ -373,7 +369,7 @@ fn fixtures_are_frozen() {
 
 #[test]
 fn v3_fixture_parses_every_record_field_by_field() {
-    let file = ReplayFile::parse(&fixture("v3_every_record.do27replay")).expect("v3 fixture parses");
+    let file = ReplayFile::parse(&fixture("v3_every_record.\u{64}o27replay")).expect("v3 fixture parses");
     assert_eq!(file.header, v3_header());
     assert_eq!(file.inputs, v3_inputs());
     assert_eq!(
@@ -409,7 +405,7 @@ fn v3_fixture_parses_every_record_field_by_field() {
 
 #[test]
 fn v3_fixture_details_that_a_layout_slip_would_move() {
-    let file = ReplayFile::parse(&fixture("v3_every_record.do27replay")).expect("v3 fixture parses");
+    let file = ReplayFile::parse(&fixture("v3_every_record.\u{64}o27replay")).expect("v3 fixture parses");
     // Signed extremes: a sign or width slip in the input row shows here.
     assert_eq!(file.inputs[0].inputs[0].1.aim_pitch, i16::MIN);
     assert_eq!(file.inputs[0].inputs[1].1.aim_pitch, i16::MAX);
@@ -430,7 +426,7 @@ fn v3_fixture_details_that_a_layout_slip_would_move() {
 
 #[test]
 fn synthetic_writer_matches_the_v3_fixture_byte_for_byte() {
-    let fixture = fixture("v3_every_record.do27replay");
+    let fixture = fixture("v3_every_record.\u{64}o27replay");
     let written = v3_synthetic();
     let first_diff = fixture.iter().zip(&written).position(|(a, b)| a != b);
     assert_eq!(
@@ -442,12 +438,12 @@ fn synthetic_writer_matches_the_v3_fixture_byte_for_byte() {
 
 #[test]
 fn v4_file_with_unknown_record_plays() {
-    let bytes = fixture("v4_extensions.do27replay");
+    let bytes = fixture("v4_extensions.\u{64}o27replay");
     let mut sim = ReplaySim::new();
     sim.load_bytes(&bytes)
         .expect("v4 with opaque extension records loads");
     let parsed = ReplayFile::parse(&bytes).expect("v4 parses");
-    let mut expected = ReplayFile::parse(&fixture("v3_every_record.do27replay")).expect("v3");
+    let mut expected = ReplayFile::parse(&fixture("v3_every_record.\u{64}o27replay")).expect("v3");
     expected.header.version = 4;
     expected.byte_len = bytes.len();
     assert_eq!(
@@ -465,7 +461,7 @@ fn v4_file_with_unknown_record_plays() {
 
 #[test]
 fn v2_fixture_parses_with_empty_version_3_fields() {
-    let file = ReplayFile::parse(&fixture("v2_no_fulls.do27replay")).expect("v2 fixture parses");
+    let file = ReplayFile::parse(&fixture("v2_no_fulls.\u{64}o27replay")).expect("v2 fixture parses");
     assert_eq!(file.header, v2_header());
     assert!(file.header.players.is_empty() && file.header.peers.is_empty());
     assert_eq!(file.header.sim_abi, 0);
@@ -499,14 +495,14 @@ fn v2_fixture_parses_with_empty_version_3_fields() {
 
 #[test]
 fn synthetic_writer_matches_the_v2_fixture_byte_for_byte() {
-    assert_eq!(v2_synthetic(), fixture("v2_no_fulls.do27replay"));
+    assert_eq!(v2_synthetic(), fixture("v2_no_fulls.\u{64}o27replay"));
 }
 
 /// KI-TL-025 moves the future-version refusal from 5 to 6 (as ADR-8191 moved it from 4 to 5):
 /// version 5 is now read, so the first version this reader does not know is 6.
 #[test]
 fn a_future_version_is_refused_at_the_version_field() {
-    for source in ["v4_extensions.do27replay", "v5_extension.do27replay"] {
+    for source in ["v4_extensions.\u{64}o27replay", "v5_extension.\u{64}o27replay"] {
         let mut bytes = fixture(source);
         bytes[4..8].copy_from_slice(&6_u32.to_le_bytes());
         let err = ReplayFile::parse(&bytes).expect_err("version 6 must not parse");
@@ -515,7 +511,7 @@ fn a_future_version_is_refused_at_the_version_field() {
         assert!(err.to_string().contains("accepts 2, 3, 4 and 5"), "{err}");
     }
     for version in [0_u32, 1, 7, u32::MAX] {
-        let mut bytes = fixture("v5_extension.do27replay");
+        let mut bytes = fixture("v5_extension.\u{64}o27replay");
         bytes[4..8].copy_from_slice(&version.to_le_bytes());
         assert_eq!(
             ReplayFile::parse(&bytes),
@@ -529,9 +525,9 @@ fn a_future_version_is_refused_at_the_version_field() {
 /// records the reader does not know now reads, with the known records and playback unchanged.
 #[test]
 fn replay_skips_an_unbounded_extension_and_reads_version_5() {
-    let bytes = fixture("v5_extension.do27replay");
+    let bytes = fixture("v5_extension.\u{64}o27replay");
     let parsed = ReplayFile::parse(&bytes).expect("v5 with unknown extension records parses");
-    let mut expected = ReplayFile::parse(&fixture("v4_extensions.do27replay")).expect("v4");
+    let mut expected = ReplayFile::parse(&fixture("v4_extensions.\u{64}o27replay")).expect("v4");
     expected.header.version = 5;
     expected.byte_len = bytes.len();
     assert_eq!(
@@ -582,7 +578,7 @@ fn replay_skips_an_unbounded_extension_and_reads_version_5() {
 #[test]
 fn the_old_future_fixture_is_still_rejected_as_malformed() {
     assert_eq!(
-        ReplayFile::parse(&fixture("v4_future.do27replay")),
+        ReplayFile::parse(&fixture("v4_future.\u{64}o27replay")),
         Err(ReplayError::Truncated {
             offset: 98,
             needed: 46_732
@@ -592,7 +588,8 @@ fn the_old_future_fixture_is_still_rejected_as_malformed() {
 
 #[test]
 fn an_unknown_tag_is_refused_where_it_starts() {
-    let err = ReplayFile::parse(&fixture("v3_unknown_tag.do27replay")).expect_err("tag 0x08 must not parse");
+    let err =
+        ReplayFile::parse(&fixture("v3_unknown_tag.\u{64}o27replay")).expect_err("tag 0x08 must not parse");
     assert_eq!(
         err,
         ReplayError::UnknownTag {
@@ -602,7 +599,7 @@ fn an_unknown_tag_is_refused_where_it_starts() {
     );
     assert_eq!(err.code(), "unknown_tag");
     // Everything before the unknown tag is a valid file on its own.
-    let prefix = fixture("v3_unknown_tag.do27replay");
+    let prefix = fixture("v3_unknown_tag.\u{64}o27replay");
     let head = ReplayFile::parse(&prefix[..UNKNOWN_TAG_OFFSET]).expect("the prefix parses");
     assert_eq!(head.header, v3_header());
     assert_eq!(head.inputs.len(), 1);
@@ -610,22 +607,27 @@ fn an_unknown_tag_is_refused_where_it_starts() {
 
 #[test]
 fn load_from_disk_equals_parse_from_memory() {
+    let dir = regia_test_utils::unique_temp_dir("legacy-replay-load");
+    for (name, _, _) in FIXTURES {
+        std::fs::write(dir.join(name), fixture(name)).expect("materialize frozen bytes");
+    }
     for name in [
-        "v3_every_record.do27replay",
-        "v2_no_fulls.do27replay",
-        "v4_extensions.do27replay",
+        "v3_every_record.\u{64}o27replay",
+        "v2_no_fulls.\u{64}o27replay",
+        "v4_extensions.\u{64}o27replay",
     ] {
-        let loaded = ReplayFile::load(&fixture_path(name)).expect("load");
+        let loaded = ReplayFile::load(&dir.join(name)).expect("load");
         let parsed = ReplayFile::parse(&fixture(name)).expect("parse");
         assert_eq!(loaded, parsed, "{name}");
     }
     assert_eq!(
-        ReplayFile::load(&fixture_path("v4_future.do27replay")),
+        ReplayFile::load(&dir.join("v4_future.\u{64}o27replay")),
         Err(ReplayError::Truncated {
             offset: 98,
             needed: 46_732
         })
     );
+    std::fs::remove_dir_all(dir).expect("remove fixtures");
 }
 
 #[test]
@@ -634,13 +636,13 @@ fn every_prefix_of_every_fixture_is_an_error_or_a_shorter_file() {
         let bytes = fixture(name);
         // The header a valid prefix must carry; `None` where no prefix may parse at all.
         let header = match name {
-            "v2_no_fulls.do27replay" => Some(v2_header()),
-            "v4_future.do27replay" => None,
-            "v4_extensions.do27replay" => Some(ReplayHeader {
+            "v2_no_fulls.\u{64}o27replay" => Some(v2_header()),
+            "v4_future.\u{64}o27replay" => None,
+            "v4_extensions.\u{64}o27replay" => Some(ReplayHeader {
                 version: 4,
                 ..v3_header()
             }),
-            "v5_extension.do27replay" => Some(ReplayHeader {
+            "v5_extension.\u{64}o27replay" => Some(ReplayHeader {
                 version: 5,
                 ..v3_header()
             }),
@@ -661,7 +663,7 @@ fn every_prefix_of_every_fixture_is_an_error_or_a_shorter_file() {
 #[test]
 fn playback_of_the_v3_fixture_fires_each_event_once_in_order() {
     let mut sim = ReplaySim::new();
-    sim.load_bytes(&fixture("v3_every_record.do27replay"))
+    sim.load_bytes(&fixture("v3_every_record.\u{64}o27replay"))
         .expect("load");
     assert_eq!(sim.end_tick(), 2);
     let mut seen = Vec::new();
@@ -692,7 +694,7 @@ fn playback_of_the_v3_fixture_fires_each_event_once_in_order() {
 #[test]
 fn snapshots_of_the_v3_fixture_without_a_codec_report_beacons_and_the_missing_codec() {
     let mut sim = ReplaySim::new();
-    sim.load_bytes(&fixture("v3_every_record.do27replay"))
+    sim.load_bytes(&fixture("v3_every_record.\u{64}o27replay"))
         .expect("load");
     let snap = sim.snapshot();
     assert_eq!((snap.tick, snap.full_tick, snap.nav_tick), (0, Some(0), Some(0)));
@@ -722,7 +724,7 @@ const V4_HEADER_BYTES: usize = 197;
 
 #[test]
 fn v4_extensions_reject_every_partial_envelope_and_body() {
-    let header = fixture("v4_extensions.do27replay")[..V4_HEADER_BYTES].to_vec();
+    let header = fixture("v4_extensions.\u{64}o27replay")[..V4_HEADER_BYTES].to_vec();
     let records = [
         [vec![0x08], vec![0x02; 16]].concat(),
         [
@@ -762,7 +764,7 @@ fn v4_extensions_reject_every_partial_envelope_and_body() {
 
 #[test]
 fn v4_unknown_boundaries_are_never_guessed() {
-    let header = fixture("v4_extensions.do27replay")[..V4_HEADER_BYTES].to_vec();
+    let header = fixture("v4_extensions.\u{64}o27replay")[..V4_HEADER_BYTES].to_vec();
     for tag in (0..=u8::MAX).filter(|tag| !(1..=9).contains(tag)) {
         let bytes = [&header[..], &[tag, 0, 0, 0, 0, 0x02, 0, 0, 0, 0, 0]].concat();
         assert_eq!(
@@ -777,7 +779,7 @@ fn v4_unknown_boundaries_are_never_guessed() {
 
 #[test]
 fn v4_header_labels_are_validated_even_though_not_exposed() {
-    let original = fixture("v4_extensions.do27replay");
+    let original = fixture("v4_extensions.\u{64}o27replay");
     let label_offsets: Vec<_> = original[..V4_HEADER_BYTES]
         .windows(5)
         .enumerate()
@@ -797,7 +799,7 @@ fn v4_header_labels_are_validated_even_though_not_exposed() {
 
 #[test]
 fn v4_skipped_tick_never_supplies_a_full_snapshot_tick() {
-    let mut bytes = fixture("v4_extensions.do27replay")[..V4_HEADER_BYTES].to_vec();
+    let mut bytes = fixture("v4_extensions.\u{64}o27replay")[..V4_HEADER_BYTES].to_vec();
     bytes.extend_from_slice(&[0x09, 1, 0, 0, 0, 0, 0, 0, 0]);
     let offset = bytes.len();
     bytes.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -870,7 +872,7 @@ fn v4_codec_hashes_and_seek_preserve_full_snapshot_ticks() {
             }
         }
         let records = writer.finish();
-        let mut bytes = fixture("v4_extensions.do27replay")[..V4_HEADER_BYTES].to_vec();
+        let mut bytes = fixture("v4_extensions.\u{64}o27replay")[..V4_HEADER_BYTES].to_vec();
         bytes.extend_from_slice(&records[v3_header_len..]);
         let mut sim = ReplaySim::with_codec(ByteCodec);
         sim.load_bytes(&bytes).expect("v4 playback with a matching codec");

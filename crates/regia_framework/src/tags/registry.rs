@@ -5,6 +5,12 @@
 //! never-matching tag. Declaring `Combat.Damage.Fire` also declares its parents (`Combat.Damage`
 //! and `Combat`) as *implicit* tags; a parent may also be declared on its own to give it a
 //! description.
+//!
+//! A declaration whose description starts with [`TAG_REDIRECT_PREFIX`] is a *redirect*: the old
+//! name of a renamed tag, kept so saved data that still holds it resolves to the new name.
+//! `(name: "Combat.Burn", description: "redirect:Status.Burning")` makes `Combat.Burn` resolve to
+//! `Status.Burning`. The redirect rides in the existing `description` field, so a table with
+//! redirects keeps the v1 shape and an older reader sees the old name as a plain declared tag.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -19,6 +25,10 @@ use super::name::{Tag, TagError, validate_tag_name};
 /// Current `.tags.ron` version.
 pub const TAG_TABLE_FORMAT_VERSION: u32 = 1;
 
+/// The description prefix that turns a [`TagDecl`] into a redirect: the text after it (trimmed)
+/// is the name the declared name now resolves to.
+pub const TAG_REDIRECT_PREFIX: &str = "redirect:";
+
 /// One declared tag in a [`TagTable`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagDecl {
@@ -27,6 +37,23 @@ pub struct TagDecl {
     /// What the tag means, for designers and agents.
     #[serde(default)]
     pub description: String,
+}
+
+impl TagDecl {
+    /// A redirect declaration: `old` resolves to `new`.
+    #[must_use]
+    pub fn redirect(old: &str, new: &str) -> Self {
+        Self {
+            name: old.to_owned(),
+            description: format!("{TAG_REDIRECT_PREFIX}{new}"),
+        }
+    }
+
+    /// The target name when this declaration is a redirect ([`TAG_REDIRECT_PREFIX`]).
+    #[must_use]
+    pub fn redirect_target(&self) -> Option<&str> {
+        self.description.strip_prefix(TAG_REDIRECT_PREFIX).map(str::trim)
+    }
 }
 
 /// The `.tags.ron` document: the tags a game declares.
@@ -87,7 +114,9 @@ impl TagTable {
     }
 
     /// Every problem in the table, in file order: invalid names, duplicate names, ids that
-    /// collide. An empty list means [`TagRegistry::from_table`] succeeds.
+    /// collide, then redirects whose target is invalid or not a declared (non-redirect) tag of
+    /// this table ([`TagError::Undeclared`] names the target). An empty list means
+    /// [`TagRegistry::from_table`] succeeds.
     pub fn problems(&self) -> Vec<TagError> {
         let mut problems = Vec::new();
         let mut seen = BTreeSet::new();
@@ -102,8 +131,33 @@ impl TagTable {
                 problems.push(error);
             }
         }
+        let declared: BTreeSet<&str> = self
+            .tags
+            .iter()
+            .filter(|decl| decl.redirect_target().is_none())
+            .flat_map(|decl| implied_names(&decl.name))
+            .collect();
+        for target in self.tags.iter().filter_map(TagDecl::redirect_target) {
+            if let Err(error) = validate_tag_name(target) {
+                problems.push(error);
+            } else if !declared.contains(target) {
+                problems.push(TagError::Undeclared {
+                    name: target.to_owned(),
+                });
+            }
+        }
         problems
     }
+}
+
+/// `name` and each of its parents (`A.B.C`, `A.B`, `A`).
+fn implied_names(name: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(name);
+    std::iter::from_fn(move || {
+        let current = next?;
+        next = current.rfind('.').map(|dot| &current[..dot]);
+        Some(current)
+    })
 }
 
 /// The `.tags.ron` migration chain: v1 is the first version, so there are no steps.
@@ -150,9 +204,13 @@ pub struct TagDiagnostic {
 /// The declared tags of a game, as an ECS resource.
 ///
 /// Iteration is sorted by name. Built from a [`TagTable`] or with [`declare`](Self::declare).
+/// Redirects ([`TAG_REDIRECT_PREFIX`]) map an old name to the declared tag it now resolves to;
+/// an old name is not itself declared ([`contains`](Self::contains) is false for it) but
+/// [`resolve`](Self::resolve) and the checks accept it.
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagRegistry {
     entries: BTreeMap<&'static str, TagEntry>,
+    redirects: BTreeMap<&'static str, Tag>,
 }
 
 impl TagRegistry {
@@ -167,8 +225,13 @@ impl TagRegistry {
             return Err(problem);
         }
         let mut registry = Self::new();
-        for decl in &table.tags {
+        for decl in table.tags.iter().filter(|decl| decl.redirect_target().is_none()) {
             registry.declare(&decl.name, &decl.description)?;
+        }
+        for decl in &table.tags {
+            if let Some(target) = decl.redirect_target() {
+                registry.declare_redirect(&decl.name, target)?;
+            }
         }
         Ok(registry)
     }
@@ -210,6 +273,51 @@ impl TagRegistry {
         Ok(tag)
     }
 
+    /// Makes `old` resolve to the declared tag `new`. `new` must be declared (explicitly or as
+    /// a parent) and not itself a redirect ([`TagError::Undeclared`]); `old` must not be declared
+    /// or already redirected ([`TagError::Duplicate`]).
+    pub fn declare_redirect(&mut self, old: &str, new: &str) -> Result<Tag, TagError> {
+        let from = Tag::new(old)?;
+        validate_tag_name(new)?;
+        let Some(to) = self.get(new) else {
+            return Err(TagError::Undeclared { name: new.to_owned() });
+        };
+        if self.entries.contains_key(from.name()) || self.redirects.contains_key(from.name()) {
+            return Err(TagError::Duplicate { name: old.to_owned() });
+        }
+        self.redirects.insert(from.name(), to);
+        Ok(to)
+    }
+
+    /// The tag `old` is redirected to, when `old` is a redirect.
+    pub fn redirect(&self, old: Tag) -> Option<Tag> {
+        self.redirects.get(old.name()).copied()
+    }
+
+    /// The redirects, sorted by old name: `(old, new)`.
+    pub fn redirects(&self) -> impl Iterator<Item = (Tag, Tag)> + '_ {
+        self.redirects
+            .iter()
+            .filter_map(|(old, new)| Tag::new(old).ok().map(|old| (old, *new)))
+    }
+
+    /// Replaces every redirected tag in `container` with its target; returns whether anything
+    /// changed. Tags that are neither declared nor redirected are left alone.
+    pub fn apply_redirects(&self, container: &mut TagContainer) -> bool {
+        if self.redirects.is_empty() {
+            return false;
+        }
+        let moved: Vec<(Tag, Tag)> = container
+            .iter()
+            .filter_map(|tag| self.redirect(tag).map(|to| (tag, to)))
+            .collect();
+        for (from, to) in &moved {
+            container.remove(*from);
+            container.add(*to);
+        }
+        !moved.is_empty()
+    }
+
     /// The number of declared tags, implicit ones included.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -240,12 +348,15 @@ impl TagRegistry {
         self.entries.contains_key(tag.name())
     }
 
-    /// The declared tag named `name`: an error for an invalid or undeclared name.
+    /// The declared tag named `name`, following a redirect: an error for an invalid or
+    /// undeclared name.
     pub fn resolve(&self, name: &str) -> Result<Tag, TagError> {
         validate_tag_name(name)?;
-        self.get(name).ok_or_else(|| TagError::Undeclared {
-            name: name.to_owned(),
-        })
+        self.get(name)
+            .or_else(|| self.redirects.get(name).copied())
+            .ok_or_else(|| TagError::Undeclared {
+                name: name.to_owned(),
+            })
     }
 
     /// The declared tags directly below `tag`, sorted.
@@ -257,21 +368,25 @@ impl TagRegistry {
             .collect()
     }
 
-    /// The explicitly declared tags as a table, sorted by name (implicit parents are left out;
-    /// loading the table restores them).
+    /// The explicitly declared tags as a table, sorted by name, then the redirects sorted by old
+    /// name (implicit parents are left out; loading the table restores them).
     pub fn to_table(&self) -> TagTable {
+        let declared = self
+            .entries
+            .values()
+            .filter(|entry| !entry.implicit)
+            .map(|entry| TagDecl {
+                name: entry.tag.name().to_owned(),
+                description: entry.description.clone(),
+            });
+        let redirects = self
+            .redirects
+            .iter()
+            .map(|(old, new)| TagDecl::redirect(old, new.name()));
         TagTable {
             version: TAG_TABLE_FORMAT_VERSION,
             description: String::new(),
-            tags: self
-                .entries
-                .values()
-                .filter(|entry| !entry.implicit)
-                .map(|entry| TagDecl {
-                    name: entry.tag.name().to_owned(),
-                    description: entry.description.clone(),
-                })
-                .collect(),
+            tags: declared.chain(redirects).collect(),
         }
     }
 
@@ -476,5 +591,76 @@ mod tests {
             Err(TagError::Io { .. })
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const REDIRECTED: &str = r#"(
+    version: 1,
+    tags: [
+        (name: "Redir.Status.Burning", description: "On fire"),
+        (name: "Redir.Combat.Burn", description: "redirect: Redir.Status.Burning"),
+    ],
+)"#;
+
+    #[test]
+    fn a_redirect_resolves_to_its_target_and_round_trips() {
+        let table = TagTable::from_ron(REDIRECTED).expect("table");
+        assert!(table.problems().is_empty(), "{:?}", table.problems());
+        let registry = TagRegistry::from_table(&table).expect("registry");
+        let new = Tag::new("Redir.Status.Burning").expect("tag");
+        let old = Tag::new("Redir.Combat.Burn").expect("tag");
+        assert_eq!(registry.resolve("Redir.Combat.Burn").expect("resolves"), new);
+        assert!(!registry.contains(old), "an old name is not itself declared");
+        assert_eq!(registry.redirect(old), Some(new));
+        assert!(registry.check_names("asset", ["Redir.Combat.Burn"]).is_empty());
+        assert!(
+            registry
+                .children(Tag::new("Redir.Combat").expect("tag"))
+                .is_empty()
+        );
+        let written = registry.to_table();
+        assert_eq!(
+            written.tags.last(),
+            Some(&TagDecl::redirect("Redir.Combat.Burn", "Redir.Status.Burning"))
+        );
+        let again =
+            TagRegistry::from_table(&TagTable::from_ron(&written.to_ron().expect("ron")).expect("parse"))
+                .expect("rebuild");
+        assert_eq!(again, registry);
+    }
+
+    #[test]
+    fn a_redirect_needs_a_declared_target_and_a_free_old_name() {
+        let dangling = TagTable {
+            tags: vec![TagDecl::redirect("Redir2.Old", "Redir2.Missing")],
+            ..TagTable::default()
+        };
+        assert!(matches!(
+            dangling.problems().as_slice(),
+            [TagError::Undeclared { name }] if name == "Redir2.Missing"
+        ));
+        let chained = TagTable {
+            tags: vec![
+                TagDecl::redirect("Redir2.A", "Redir2.B"),
+                TagDecl::redirect("Redir2.B", "Redir2.A"),
+            ],
+            ..TagTable::default()
+        };
+        assert_eq!(chained.problems().len(), 2, "a redirect cannot target a redirect");
+        let mut registry = TagRegistry::new();
+        registry.declare("Redir2.Live", "").expect("declare");
+        assert!(matches!(
+            registry.declare_redirect("Redir2.Live", "Redir2.Live"),
+            Err(TagError::Duplicate { .. })
+        ));
+    }
+
+    #[test]
+    fn apply_redirects_rewrites_only_redirected_tags() {
+        let registry =
+            TagRegistry::from_table(&TagTable::from_ron(REDIRECTED).expect("table")).expect("registry");
+        let mut container = TagContainer::from_names(["Redir.Combat.Burn", "Redir.Unknown"]).expect("names");
+        assert!(registry.apply_redirects(&mut container));
+        assert_eq!(container.names(), vec!["Redir.Status.Burning", "Redir.Unknown"]);
+        assert!(!registry.apply_redirects(&mut container));
     }
 }

@@ -216,6 +216,7 @@ pub fn animedit_schema_fingerprint() -> String {
         serde_field_names::<Curve>(),
         serde_field_names::<crate::curve::CurveKey>(),
         serde_variant_names::<crate::curve::CurveKeyKind>(),
+        serde_variant_names::<crate::curve::CurveExtrapolation>(),
         serde_field_names::<Notify>(),
         serde_field_names::<SkeletonSocket>(),
         serde_field_names::<crate::skeleton::LocalBind>(),
@@ -304,6 +305,8 @@ impl AnimEditDocument {
             let baked = NamedCurve {
                 name: edit.name.clone(),
                 curve: edit.curve.bake(rate, duration),
+                pre: edit.curve.pre,
+                post: edit.curve.post,
             };
             match clip.curves.iter_mut().find(|c| c.name == edit.name) {
                 Some(existing) => *existing = baked,
@@ -314,6 +317,8 @@ impl AnimEditDocument {
             let baked = PropertyTrack {
                 path: edit.path.clone(),
                 curve: edit.curve.bake(rate, duration),
+                pre: edit.curve.pre,
+                post: edit.curve.post,
             };
             match clip.property_tracks.iter_mut().find(|t| t.path == edit.path) {
                 Some(existing) => *existing = baked,
@@ -399,11 +404,13 @@ mod tests {
             time: 0.6,
             name: "Footstep_R".into(),
             payload: None,
+            duration: None,
         });
         walk.notifies.push(Notify {
             time: 0.1,
             name: "Footstep_L".into(),
             payload: Some("(volume: 0.8)".into()),
+            duration: None,
         });
         walk.curves.push(EditCurve {
             name: "FootPlant_L".into(),
@@ -599,6 +606,7 @@ mod tests {
             time: 1.5,
             name: "Late".into(),
             payload: None,
+            duration: None,
         });
         walk.curves.push(EditCurve {
             name: "Ramp".into(),

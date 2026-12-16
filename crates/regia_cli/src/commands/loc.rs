@@ -66,6 +66,8 @@ pub enum LocCommand {
     /// WebVTT/TTML exchange for a subtitle cue track (`.subs.ron`).
     #[command(subcommand)]
     Cues(super::loc_cues::CuesCommand),
+    /// Check player text for UK spellings, emoji and sentence case (ADR-14449).
+    LintText(super::loc_lint_text::LintTextArgs),
 }
 
 /// Arguments shared by the subcommands.
@@ -191,6 +193,7 @@ pub fn run(command: &LocCommand) -> Result<bool> {
         LocCommand::ValidateConv(args) => super::loc_vo::validate_conv(args),
         LocCommand::DialogueSheet(command) => super::loc_sheet::run(command),
         LocCommand::Cues(command) => super::loc_cues::run(command),
+        LocCommand::LintText(args) => super::loc_lint_text::lint_text_command(args),
     }
 }
 

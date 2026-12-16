@@ -5,15 +5,13 @@
 //! of triangles, where the floor is under a body, where the ceiling is over it, how far a disc is pushed
 //! out of a wall, and whether a segment hits rock.
 //!
-//! Today the crate holds **Stage A** (spec 121 § 4): [`compat`], Direct Order 27's tunnel code copied
-//! with its arithmetic unchanged (ADR-8012 A-1), so DO27 can swap its own modules for this crate with no
-//! change to its lockstep checksums. The native Stage B core is built at the crate root, in the
-//! steps of spec 121 § 17. It has the formats and the load half (ADR-8112):
+//! [`compat`] preserves Stage A geometry arithmetic and lockstep checksums (spec 121 § 4).
+//! The native Stage B core is built at the crate root. Its formats and load half (ADR-8112) include:
 //!
 //! - [`units`]: the two pinned conversions `mm_to_m` and `m_to_mm` (spec 121 § 3).
-//! - [`settings`]: `GeomSettings`, DO27's caps as settings.
+//! - [`settings`]: `GeomSettings`, host-supplied capacity limits.
 //! - [`meshlayers`]: the source `<map>.meshlayers.ron` v1 (`terrain-mesh-layers`).
-//! - [`passages`]: `<map>.passages.ron` and the `do27-tunnels/1` import and export.
+//! - [`passages`]: `<map>.passages.ron` and the `partner-tunnels/1` import and export.
 //! - [`cooked`]: the cooked `<map>.meshlayers` (`terrain-mesh-layers-cooked`), its canonical
 //!   section and `content_hash`. Version 3 (ADR-10407) stores the packed support pages in that section.
 //! - [`cook`]: the canonical half of the cook (the `Passages` source, the weld and trim steps).
@@ -27,8 +25,8 @@
 //!   the canonical faces, and the mouth cut quads, in the presentation section.
 //! - [`sections`]: the section half of the cook (ADR-8210): each `Passages` layer cut into sections, with
 //!   their portals, zones and blocker plugs, and skylight shafts cooked as open cuts.
-//! - [`tunnel_bake`]: the one-description bake of DO27's `do27-tunnels-v2/1` descriptions (render, collision,
-//!   mouth cut, centreline nav and the consistency checks), rewritten from DO27's offline baker.
+//! - [`tunnel_bake`]: a geometry-description bake producing render and collision meshes,
+//!   mouth cuts, centerline navigation and consistency checks.
 //! - [`checks`]: the mesh-layers cook's consistency checks (spec 121 § 10, ADR-8359). Each check is named
 //!   in `terrain.bake_report`. `regia terrain check-layers` runs them on a cooked file's source.
 //! - [`viscells`]: `<map>.viscells.ron` emitted from the cooked sections (ADR-8371).
@@ -55,7 +53,7 @@
 //! Determinism: runtime queries use `f32` `+ - * /` in a fixed order, `regia_detsim::math` (libm 0.2.16) for
 //! `sqrt` and the hole test's trig, and `regia_detsim::float::det_*` for every float `min`, `max` and `clamp`
 //! (ADR-8166); no SIMD types and no hash-map iteration. [`QUERY_BITS_VERSION`] names the query bits. The crate is on the `cargo xtask det-scan` lockstep closure
-//! (`docs/ci/lockstep-closure.toml`). The public API is semver-versioned and DO27 signs off on changes
+//! (`docs/ci/lockstep-closure.toml`). The public API is semver-versioned and a partner game signs off on changes
 //! (spec 121 § 16).
 //!
 //! ```
@@ -120,12 +118,9 @@ pub use units::{m_to_mm, mm_to_m};
 /// `regia_detsim`'s math version) so a peer on an older Regia patch with the same map is refused instead of
 /// desyncing.
 ///
-/// - `1`: Stage A with ADR-8166: the hole test's trig through `regia_detsim::math`, every
-///   float `min`/`max`/`clamp` through `det_*`. The regia-absorb-1 copy before it (platform trig) had no
-///   constant and counts as `0`.
-/// - `2`: the Stage A T3 re-sync (ADR-8167): `compat::{mesh, ground, sampler}` move from regia-absorb-1 to
-///   regia-absorb-2 (DO27's 1.58 query): `query_ground` is the column's `span_at`, support floors are trimmed and
-///   welded. The mesh and hole bits did not move.
+/// - `1`: Stage A with ADR-8166: hole-test trigonometry through `regia_detsim::math`, with
+///   float min/max/clamp through deterministic helpers.
+/// - `2`: Stage A support floors are welded; mesh and hole bits remain unchanged.
 ///
 /// Pinned by `tests/mesh_bits.rs`: the committed hashes record the version they were made with, and a hash change
 /// without a bump fails there.

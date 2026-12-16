@@ -83,7 +83,7 @@ change. A crease that gets brighter on a baked map, or a dark halo on an open su
 foreground object, is a bug; report the screenshots.
 
 From lookdev: `LOOK_R2_PROFILE=bent=0` (or the chase's `--off bent`) turns it off for before/after shots
-of the DO27 plates.
+of the partner game plates.
 
 Errors: `F0002` (invalid params, JSON-RPC `-32602`) when `enabled` is missing or not a boolean;
 `F0003` (not found) when the app has no `RenderSettings` resource (add `regia_render`'s

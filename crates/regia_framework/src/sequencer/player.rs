@@ -350,6 +350,14 @@ pub enum SequenceIssue {
         /// `prefab_not_registered` or `prefab_spawn`.
         code: String,
     },
+    /// An effect track names a `.vfx.ron` effect that is not in `VfxScene`'s library (kind
+    /// `unknown_effect`, ADR-14895): that section plays nothing.
+    UnknownEffect {
+        /// The track name.
+        track: String,
+        /// The effect asset name or path.
+        effect: String,
+    },
 }
 
 impl SequenceIssue {
@@ -369,6 +377,7 @@ impl SequenceIssue {
             Self::VideoFailed { .. } => "seq_video_failed",
             Self::VideoUnavailable { .. } => "seq_video_unavailable",
             Self::SpawnFailed { .. } => "seq_spawn_failed",
+            Self::UnknownEffect { .. } => "unknown_effect",
         }
     }
 }
@@ -401,6 +410,9 @@ impl std::fmt::Display for SequenceIssue {
                 code,
             } => {
                 write!(f, "spawnable `{binding}`: prefab `{prefab}` failed: {code}")
+            }
+            Self::UnknownEffect { track, effect } => {
+                write!(f, "track `{track}`: no effect `{effect}` in VfxScene library")
             }
         }
     }
@@ -468,6 +480,7 @@ pub struct SequencePlayer {
     library_revision: Option<u64>,
     targets: Vec<String>,
     has_video: bool,
+    has_effect: bool,
     target_entities: BTreeMap<String, Entity>,
     jumps: u64,
     /// Bumped when the sequence value is replaced, so a warmed frame is not reused.
@@ -542,6 +555,7 @@ impl SequencePlayer {
             library_revision: None,
             targets: Vec::new(),
             has_video: false,
+            has_effect: false,
             target_entities: BTreeMap::new(),
             jumps: 0,
             content_gen: 0,
@@ -660,6 +674,13 @@ impl SequencePlayer {
         self.has_video
     }
 
+    /// `true` when an enabled track of the tree holds particle-effect sections: what the effect
+    /// sync runs for.
+    #[must_use]
+    pub fn has_effect_sections(&self) -> bool {
+        self.has_effect
+    }
+
     /// Counts the clock's jumps (a seek, a restart, a loop wrap, a stop): what audio voices
     /// restart on.
     #[must_use]
@@ -703,6 +724,7 @@ impl SequencePlayer {
     fn refresh_tree(&mut self) {
         let library = self.library.as_deref();
         self.has_video = self.sequence.has_video_sections(library);
+        self.has_effect = self.sequence.has_effect_sections(library);
         self.flat_markers = self.sequence.flat_markers(library);
         self.flat_markers_ns = self
             .flat_markers
@@ -761,7 +783,11 @@ impl SequencePlayer {
             if track.target == name
                 && !matches!(
                     track.keys,
-                    Channel::Audio(_) | Channel::Sub(_) | Channel::Video(_) | Channel::Event(_)
+                    Channel::Audio(_)
+                        | Channel::Sub(_)
+                        | Channel::Video(_)
+                        | Channel::Event(_)
+                        | Channel::Effect(_)
                 )
             {
                 *slot = entity;
@@ -1844,10 +1870,14 @@ fn advance_players(
         resolved.reserve(tracks);
         let mut unbound = Vec::new();
         for track in &player.sequence.tracks {
-            // An event track's `target` is only a name the event carries: it binds nothing.
+            // Event and effect tracks carry an optional binding name without mandatory resolution here.
             let binds = !matches!(
                 track.keys,
-                Channel::Audio(_) | Channel::Sub(_) | Channel::Video(_) | Channel::Event(_)
+                Channel::Audio(_)
+                    | Channel::Sub(_)
+                    | Channel::Video(_)
+                    | Channel::Event(_)
+                    | Channel::Effect(_)
             );
             let entity = bindings
                 .filter(|_| binds)
@@ -2812,6 +2842,7 @@ impl CachedFrame {
                     looping: video.looping,
                 })
                 .collect(),
+            effects: Vec::new(),
         }
     }
 }
@@ -2938,6 +2969,7 @@ pub fn install(app: &mut App) {
     super::subtitles::install(app);
     super::recorder::install(app);
     super::video::install(app);
+    super::effect::install(app);
 }
 
 #[cfg(test)]
@@ -3317,6 +3349,9 @@ mod tests {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             vec![],
         ));
@@ -3354,6 +3389,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "show".into(),
@@ -3371,6 +3409,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 float_track("grow", "missing", "transform.scale", 2.0),
                 float_track("glow", "hero", "glow.amount", 2.0),
@@ -3861,6 +3902,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 float_track("grow", "hero", "transform.scale", 1.0),
             ],
@@ -3982,6 +4026,9 @@ mod tests {
                 keys,
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }
         }
 
@@ -4328,6 +4375,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 });
                 seq
             };
@@ -4880,6 +4930,9 @@ mod event_tests {
             keys: Channel::Event(keys),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         }
     }
 
@@ -5027,6 +5080,9 @@ mod event_tests {
                 keys: Channel::Sub(vec![section.clone()]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             Vec::new(),
         );
@@ -5068,6 +5124,9 @@ mod event_tests {
                 keys: Channel::Sub(vec![section]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             Vec::new(),
         );

@@ -21,8 +21,9 @@
 use regia_render::{
     AtmosphereParameters, CLOUD_SHADOW_FLOOR, CloudMarch, CloudSettings, CloudViewDesc, CloudViewImage,
     RenderDevice, build_atmosphere_luts_for, build_weather_map, cloud_ambient_radiance,
-    cloud_overcast_factor, cloud_shadow_shade, cloud_shadow_transmittance, render_cloud_sun_map,
-    render_cloud_view, transmitted_sun_at,
+    cloud_overcast_factor, cloud_shadow_march, cloud_shadow_shade, cloud_shadow_transmittance,
+    cloud_sky_overcast, cloud_two_stream_sky_keep, render_cloud_sun_map, render_cloud_view,
+    transmitted_sun_at,
 };
 
 use crate::scene::{PtCamera, PtCloudField, PtCloudPhase, PtScene, PtSky, PtSun};
@@ -767,6 +768,647 @@ pub fn compare_ground(
         total_log2: (raster_total.max(1.0e-6) / pt_total.max(1.0e-6)).log2(),
         raster_screen_shade,
         screen_log2: (raster_screen_shade.max(1.0e-6) / pt_total.max(1.0e-6)).log2(),
+    })
+}
+
+// ---- Broken clouds, the light switches, deck bounce and fog (ADR-3252) ----
+
+/// Coverages of the broken-cloud plates.
+pub const BROKEN_COVERAGES: [f32; 3] = [0.25, 0.5, 0.8];
+
+/// Sun elevations of the broken-cloud plates, degrees: high and low.
+pub const BROKEN_SUN_ELEVATIONS_DEG: [f32; 2] = [60.0, 15.0];
+
+/// The broken-cloud plates: the default layer at 25 %, 50 % and 80 % coverage, each under a high
+/// and a low sun behind the camera, no wind. Names `broken_025`, `broken_050`, `broken_080`.
+#[must_use]
+pub fn broken_cases() -> Vec<CloudCase> {
+    let mut cases = Vec::new();
+    for (name, coverage) in [
+        ("broken_025", BROKEN_COVERAGES[0]),
+        ("broken_050", BROKEN_COVERAGES[1]),
+        ("broken_080", BROKEN_COVERAGES[2]),
+    ] {
+        for sun_elevation_deg in BROKEN_SUN_ELEVATIONS_DEG {
+            cases.push(CloudCase {
+                name,
+                settings: CloudSettings::coverage_layer(coverage),
+                sun_elevation_deg,
+                sun_azimuth_deg: 180.0,
+                view_elevation_deg: 40.0,
+                fov_y_deg: 55.0,
+            });
+        }
+    }
+    cases
+}
+
+/// The renderer's default-off cloud light switches (ADR-3252), as a set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightSwitches {
+    /// [`CloudSettings::delta_scaled_shadow`].
+    pub delta_scaled_shadow: bool,
+    /// [`CloudSettings::two_stream_sky`].
+    pub two_stream_sky: bool,
+}
+
+impl LightSwitches {
+    /// Both off: the shipped look.
+    pub const OFF: Self = Self {
+        delta_scaled_shadow: false,
+        two_stream_sky: false,
+    };
+    /// Every combination, `OFF` first.
+    pub const ALL: [Self; 4] = [
+        Self::OFF,
+        Self {
+            delta_scaled_shadow: true,
+            two_stream_sky: false,
+        },
+        Self {
+            delta_scaled_shadow: false,
+            two_stream_sky: true,
+        },
+        Self {
+            delta_scaled_shadow: true,
+            two_stream_sky: true,
+        },
+    ];
+
+    /// `settings` with these switches.
+    #[must_use]
+    pub fn apply(&self, settings: CloudSettings) -> CloudSettings {
+        CloudSettings {
+            delta_scaled_shadow: self.delta_scaled_shadow,
+            two_stream_sky: self.two_stream_sky,
+            ..settings
+        }
+    }
+
+    /// A short label: `off`, `delta`, `two_stream`, `both`.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match (self.delta_scaled_shadow, self.two_stream_sky) {
+            (false, false) => "off",
+            (true, false) => "delta",
+            (false, true) => "two_stream",
+            (true, true) => "both",
+        }
+    }
+}
+
+/// How the raster lights the ground under the layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasterGroundModel {
+    /// The default frame (`shadow_map` and `overcast_ibl` off): the screen-space cloud shadow
+    /// multiplies the whole lit pixel (`fs_cloud_shadow`, the 0.35 floor).
+    Screen,
+    /// `shadow_map` and `overcast_ibl` on: the cloud transmittance map darkens the sun term and the
+    /// overcast factor dims the sky light (ADR-320, ADR-321).
+    MapAndSky,
+}
+
+impl RasterGroundModel {
+    /// A short label: `screen`, `map_sky`.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::MapAndSky => "map_sky",
+        }
+    }
+}
+
+/// One raster ground image against the traced one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundPlate {
+    /// The raster model.
+    pub model: RasterGroundModel,
+    /// The switches the raster ran with.
+    pub switches: LightSwitches,
+    /// Mean raster ground light relative to the traced clear ground.
+    pub raster_total: f64,
+    /// `log2(raster_total / pt_total)`, stops: negative where the raster is darker.
+    pub luminance_log2: f64,
+    /// Mean FLIP of the raster image against the traced one (display-encoded at one exposure).
+    pub flip_mean: f32,
+    /// 95th percentile of that FLIP.
+    pub flip_p95: f32,
+    /// The raster ground radiance per pixel (row-major, `edge × edge`).
+    pub raster: Vec<[f32; 3]>,
+}
+
+/// The ground under one broken-cloud case: the tracer against every raster model and switch,
+/// and the old uniform-mix estimate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrokenGroundPlates {
+    /// The case's name.
+    pub name: &'static str,
+    /// The layer's coverage setting.
+    pub coverage: f32,
+    /// Sun elevation, degrees.
+    pub sun_elevation_deg: f32,
+    /// Share of the weather map's texels at least half covered.
+    pub measured_coverage: f32,
+    /// Traced ground light (sun and sky, every order) relative to the traced clear ground.
+    pub pt_total: f64,
+    /// The pre-ADR-3252 estimate of the same: the coverage-weighted mix of the clear ground and
+    /// the ground under a uniform slab of the layer's column depth (`cloud::coverage_mix` over
+    /// `cloud::slab_transport_reference`).
+    pub uniform_mix_total: f64,
+    /// Image edge, pixels.
+    pub edge: u32,
+    /// Exposure the plates are display-encoded at (the traced clear ground at mid grey).
+    pub ev100: f32,
+    /// The traced ground radiance per pixel.
+    pub traced: Vec<[f32; 3]>,
+    /// One plate per raster model and switch set.
+    pub plates: Vec<GroundPlate>,
+}
+
+impl BrokenGroundPlates {
+    /// The plate of `model` with `switches`.
+    #[must_use]
+    pub fn plate(&self, model: RasterGroundModel, switches: LightSwitches) -> Option<&GroundPlate> {
+        self.plates
+            .iter()
+            .find(|p| p.model == model && p.switches == switches)
+    }
+}
+
+/// An exposure that puts a mean luminance `l` (cd/m²) at mid grey (`EV100 = log2(l · 100 / 12.5)`).
+#[must_use]
+pub fn mid_grey_ev100(l: f64) -> f32 {
+    (l.max(1.0e-6) * 8.0).log2() as f32
+}
+
+/// LDR FLIP of two linear images at one exposure.
+fn flip_pair(reference: &[[f32; 3]], test: &[[f32; 3]], width: u32, height: u32, ev100: f32) -> (f32, f32) {
+    let a = regia_render::compare::display_encode(reference, ev100);
+    let b = regia_render::compare::display_encode(test, ev100);
+    let f = regia_render::compare::flip(&a, &b, width, height, regia_render::compare::DEFAULT_PPD);
+    (f.mean, f.p95)
+}
+
+/// The broken-cloud ground plates of `case` (ADR-3252): the traced ground under the field (sun and
+/// sky, every order) against each [`RasterGroundModel`] with each [`LightSwitches`] set. The
+/// raster images are built from the traced clear ground's sun and sky light, the real cloud
+/// transmittance map (`render_cloud_sun_map`, the switch's settings) or the screen-space
+/// column shadow, and the sky dim (`cloud_sky_overcast`).
+///
+/// # Errors
+/// [`PtError`] from the scene or the GPU.
+pub fn broken_ground_plates(
+    tracer: &PathTracer,
+    case: &CloudCase,
+    field: PtCloudField,
+    size: &CloudTraceSize,
+) -> Result<BrokenGroundPlates, PtError> {
+    let _span = tracing::info_span!("cloud_compare_broken_ground", spp = size.spp).entered();
+    let light = case.light();
+    let edge = size.width;
+    let camera = ground_camera(edge, edge);
+    let (_, right, up) = camera.basis();
+    let run = |field: Option<PtCloudField>, sun: bool, sky: bool| -> Result<PtImage, PtError> {
+        let mut scene = compare_scene(camera, &light, field, sun);
+        if !sky {
+            scene.sky = PtSky::None;
+        }
+        tracer.render(&scene, &trace_settings(size, size.max_bounces))
+    };
+    let sun_clear = run(None, true, false)?.beauty;
+    let sky_clear = run(None, false, true)?.beauty;
+    let sun_all = run(Some(field), true, false)?.beauty;
+    let sky_all = run(Some(field), false, true)?.beauty;
+    let add = |a: &[[f32; 3]], b: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| [x[0] + y[0], x[1] + y[1], x[2] + y[2]])
+            .collect()
+    };
+    let clear = add(&sun_clear, &sky_clear);
+    let traced = add(&sun_all, &sky_all);
+    let lum_mean = |v: &[[f32; 3]]| mean(&v.iter().map(|c| lum(*c)).collect::<Vec<_>>());
+    let clear_mean = lum_mean(&clear).max(1.0e-9);
+    let pt_total = lum_mean(&traced) / clear_mean;
+    let ev100 = mid_grey_ev100(clear_mean);
+
+    let to_sun = light.to_sun;
+    let half_ground = 0.5 * COMPARE_GROUND_FOOTPRINT_M;
+    let ground_at = |px: u32, py: u32| {
+        let sx = ((px as f32 + 0.5) / edge as f32) * 2.0 - 1.0;
+        let sy = 1.0 - ((py as f32 + 0.5) / edge as f32) * 2.0;
+        right * (sx * half_ground) + up * (sy * half_ground)
+    };
+    let weather = build_weather_map(&case.settings);
+    let albedo = lum(light.ground_albedo) as f32;
+    let travel = [-to_sun[0], -to_sun[1], -to_sun[2]];
+    let mut plates = Vec::new();
+    for switches in LightSwitches::ALL {
+        let settings = switches.apply(case.settings);
+        // The map, texel per pixel along the sun line (as `compare_ground`).
+        let map_edge = (2 * edge).max(256);
+        let map_texel = 2.0 * COMPARE_GROUND_FOOTPRINT_M / map_edge as f32;
+        let map = render_cloud_sun_map(
+            tracer.device(),
+            &settings,
+            to_sun,
+            light.planet_radius_m,
+            field.curl,
+            map_edge,
+            map_texel,
+        )
+        .map_err(|e| PtError::Gpu(e.to_string()))?;
+        let rise = settings.altitude_bottom / to_sun[1].max(0.05);
+        let map_half = (map_edge / 2) as i32;
+        let at_map = |x: f32, z: f32| -> f32 {
+            let cx = ((x / map_texel).floor() as i32 + map_half).clamp(0, map_edge as i32 - 1) as u32;
+            let cz = ((z / map_texel).floor() as i32 + map_half).clamp(0, map_edge as i32 - 1) as u32;
+            map[(cz * map_edge + cx) as usize]
+        };
+        let keep = 1.0 - regia_render::CLOUD_OVERCAST_DIM * cloud_sky_overcast(&settings, &weather, albedo);
+        for model in [RasterGroundModel::Screen, RasterGroundModel::MapAndSky] {
+            let mut raster = Vec::with_capacity((edge * edge) as usize);
+            for py in 0..edge {
+                for px in 0..edge {
+                    let i = (py * edge + px) as usize;
+                    let g = ground_at(px, py);
+                    let (sun_k, sky_k) = match model {
+                        RasterGroundModel::Screen => {
+                            let t = cloud_shadow_transmittance([g.x, g.z], 0.0, travel, &settings, &weather);
+                            let shade = cloud_shadow_shade(t, CLOUD_SHADOW_FLOOR);
+                            (shade, shade)
+                        }
+                        RasterGroundModel::MapAndSky => {
+                            (at_map(g.x + to_sun[0] * rise, g.z + to_sun[2] * rise), keep)
+                        }
+                    };
+                    let (s, k) = (sun_clear[i], sky_clear[i]);
+                    raster.push([
+                        s[0] * sun_k + k[0] * sky_k,
+                        s[1] * sun_k + k[1] * sky_k,
+                        s[2] * sun_k + k[2] * sky_k,
+                    ]);
+                }
+            }
+            let raster_total = lum_mean(&raster) / clear_mean;
+            let (flip_mean, flip_p95) = flip_pair(&traced, &raster, edge, edge, ev100);
+            plates.push(GroundPlate {
+                model,
+                switches,
+                raster_total,
+                luminance_log2: (raster_total.max(1.0e-6) / pt_total.max(1.0e-6)).log2(),
+                flip_mean,
+                flip_p95,
+                raster,
+            });
+        }
+    }
+
+    // The old model: a uniform slab of the column's depth, mixed with clear by coverage.
+    let measured = regia_render::measured_coverage(&weather);
+    let slab = crate::cloud::PtCloudLayer::from_settings(&case.settings, regia_render::COLUMN_FILL);
+    let sun_cov = crate::cloud::slab_transport_reference(&slab, Some(to_sun[1]), albedo, 20_000, 1);
+    let sky_cov = crate::cloud::slab_transport_reference(&slab, None, albedo, 20_000, 2);
+    let (e_sun, e_sky) = (lum_mean(&sun_clear), lum_mean(&sky_clear));
+    let share = e_sun / (e_sun + e_sky).max(1.0e-9);
+    let c = measured.clamp(0.0, 1.0);
+    let mix = |covered: f64| f64::from(crate::cloud::coverage_mix(1.0, covered as f32, c));
+    let uniform_mix_total = share * mix(sun_cov) + (1.0 - share) * mix(sky_cov);
+    Ok(BrokenGroundPlates {
+        name: case.name,
+        coverage: case.settings.coverage,
+        sun_elevation_deg: case.sun_elevation_deg,
+        measured_coverage: measured,
+        pt_total,
+        uniform_mix_total,
+        edge,
+        ev100,
+        traced,
+        plates,
+    })
+}
+
+/// One sky view of a broken-cloud case: the raster march composited over the traced clear sky
+/// against the traced view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrokenViewPlate {
+    /// The numbers [`measure_view`] gives.
+    pub measure: CloudViewMeasure,
+    /// Mean luminance of the raster composite over that of the traced view.
+    pub luminance_ratio: f64,
+    /// Mean FLIP of the composite against the traced view.
+    pub flip_mean: f32,
+    /// 95th percentile of that FLIP.
+    pub flip_p95: f32,
+    /// Exposure of the plates (the traced view's mean at mid grey).
+    pub ev100: f32,
+    /// The raster composite per pixel (in-scattered light plus transmittance × the clear sky).
+    pub raster: Vec<[f32; 3]>,
+    /// The traced view per pixel.
+    pub traced: Vec<[f32; 3]>,
+}
+
+/// The sky view of `case` as a plate: Desktop High raster against the trace of `field`. The light
+/// switches do not touch the view march, so one plate stands for every switch set.
+///
+/// # Errors
+/// [`PtError`] from the scene or the GPU.
+pub fn broken_view_plate(
+    tracer: &PathTracer,
+    case: &CloudCase,
+    field: PtCloudField,
+    size: &CloudTraceSize,
+) -> Result<BrokenViewPlate, PtError> {
+    let light = case.light();
+    let raster = raster_view(tracer.device(), case, &light, &RasterMarch::DESKTOP_HIGH, size)?;
+    let (traced, clear) = traced_view(tracer, case, &light, field, size, size.max_bounces)?;
+    let measure = measure_view(&raster, &traced, &clear);
+    let composite: Vec<[f32; 3]> = raster
+        .rgba
+        .iter()
+        .zip(&clear.sky)
+        .map(|(c, s)| [c[0] + c[3] * s[0], c[1] + c[3] * s[1], c[2] + c[3] * s[2]])
+        .collect();
+    let lum_mean = |v: &[[f32; 3]]| mean(&v.iter().map(|c| lum(*c)).collect::<Vec<_>>());
+    let traced_mean = lum_mean(&traced.beauty);
+    let ev100 = mid_grey_ev100(traced_mean);
+    let (flip_mean, flip_p95) = flip_pair(&traced.beauty, &composite, raster.width, raster.height, ev100);
+    Ok(BrokenViewPlate {
+        measure,
+        luminance_ratio: lum_mean(&composite) / traced_mean.max(1.0e-9),
+        flip_mean,
+        flip_p95,
+        ev100,
+        raster: composite,
+        traced: traced.beauty,
+    })
+}
+
+/// Flat-shell planet of the deck and fog measurements, metres: the shells drop 177 m at 150 km.
+pub const FLAT_PLANET_M: f32 = 6.36e7;
+
+/// The light a cloud deck sends back to the ground (ADR-3252): the ground's irradiance under a
+/// horizontally uniform deck over a bright ground divided by that over a dark ground. Over open
+/// ground with no air both are the same; under a deck the ground's reflected light comes back
+/// down off the cloud base.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeckBounceMeasure {
+    /// Vertical optical depth of the deck.
+    pub tau: f32,
+    /// The dark ground's albedo.
+    pub albedo_low: f32,
+    /// The bright ground's albedo.
+    pub albedo_high: f32,
+    /// Traced irradiance gain under the sun, `E(high) / E(low)`.
+    pub pt_sun_gain: f64,
+    /// The same from the 1D transport reference (`cloud::slab_transport_reference`).
+    pub reference_sun_gain: f64,
+    /// Traced irradiance gain under a uniform sky.
+    pub pt_sky_gain: f64,
+    /// The same from the 1D transport reference.
+    pub reference_sky_gain: f64,
+    /// The two-stream sky switch's gain (`cloud_two_stream_sky_keep` at the two albedos over a full
+    /// weather map of this depth); the shipped renderer's is 1 (its ground light does not
+    /// depend on the ground's albedo through the clouds).
+    pub raster_two_stream_sky_gain: f64,
+}
+
+/// A uniform deck of vertical optical depth `tau` on [`FLAT_PLANET_M`] (density 1 between 1500 m and
+/// 4000 m).
+#[must_use]
+pub fn uniform_deck(tau: f32) -> PtCloudField {
+    let settings = CloudSettings {
+        altitude_bottom: 1500.0,
+        altitude_top: 4000.0,
+        density: tau.max(0.0) / 2500.0,
+        wind_m_per_s: [0.0, 0.0],
+        ..CloudSettings::coverage_layer(1.0)
+    };
+    PtCloudField {
+        density: crate::scene::PtCloudDensity::Uniform(1.0),
+        ..PtCloudField::from_settings(settings, FLAT_PLANET_M)
+    }
+}
+
+/// Mean ground irradiance (`π L / albedo`) over a small camera looking down from 800 m.
+fn ground_irradiance(
+    tracer: &PathTracer,
+    field: Option<PtCloudField>,
+    albedo: f32,
+    sun: Option<PtSun>,
+    sky: Option<f32>,
+    settings: &PtSettings,
+) -> Result<f64, PtError> {
+    let camera = ground_camera(16, 16);
+    let mut scene = PtScene::new(camera);
+    let h = COMPARE_GROUND_HALF_M;
+    let ground = scene.add_mesh(scenes::quad([
+        [-h, 0.0, -h],
+        [-h, 0.0, h],
+        [h, 0.0, h],
+        [h, 0.0, -h],
+    ]));
+    let material = scene.add_material(PtMaterial::lambert([albedo; 3]));
+    scene.add_instance(ground, material, regia_core::glam::Mat4::IDENTITY);
+    scene.sun = sun;
+    scene.sky = sky.map_or(PtSky::None, |v| PtSky::Uniform([v; 3]));
+    scene.clouds = field;
+    let image = tracer.render(&scene, settings)?;
+    Ok(
+        std::f64::consts::PI * mean(&image.beauty.iter().map(|c| lum(*c)).collect::<Vec<_>>())
+            / f64::from(albedo),
+    )
+}
+
+/// [`DeckBounceMeasure`] of a deck of depth `tau` under a sun at `sun_elevation_deg`, ground albedos
+/// 0.2 and 0.8.
+///
+/// # Errors
+/// [`PtError`] from the scene or the GPU.
+pub fn deck_bounce(
+    tracer: &PathTracer,
+    tau: f32,
+    sun_elevation_deg: f32,
+    spp: u32,
+    max_bounces: u32,
+) -> Result<DeckBounceMeasure, PtError> {
+    let _span = tracing::info_span!("cloud_compare_deck_bounce", tau).entered();
+    let (low, high) = (0.2_f32, 0.8_f32);
+    let el = sun_elevation_deg.to_radians();
+    let sun = PtSun {
+        toward: [el.cos(), el.sin(), 0.0],
+        color: [1.0; 3],
+        illuminance: 100_000.0,
+        angular_radius: 0.0047,
+    };
+    let settings = PtSettings {
+        spp,
+        max_bounces,
+        seed: 11,
+        rr_start: max_bounces,
+        jitter: true,
+        samples_per_submit: 16,
+    };
+    let deck = uniform_deck(tau);
+    let e = |albedo: f32, sun: Option<PtSun>, sky: Option<f32>| {
+        ground_irradiance(tracer, Some(deck), albedo, sun, sky, &settings)
+    };
+    let pt_sun_gain = e(high, Some(sun), None)? / e(low, Some(sun), None)?.max(1.0e-9);
+    let pt_sky_gain = e(high, None, Some(1000.0))? / e(low, None, Some(1000.0))?.max(1.0e-9);
+    let slab = crate::cloud::PtCloudLayer::overcast(1500.0, 4000.0, tau);
+    let reference = |sun_y: Option<f32>, seed: u64| {
+        crate::cloud::slab_transport_reference(&slab, sun_y, high, 40_000, seed)
+            / crate::cloud::slab_transport_reference(&slab, sun_y, low, 40_000, seed + 1).max(1.0e-9)
+    };
+    // The two-stream switch over a full weather map whose column depth is `tau`.
+    let full = CloudSettings {
+        pattern: regia_render::CloudPattern::Constant,
+        two_stream_sky: true,
+        ..deck.settings
+    };
+    let map = regia_render::WeatherMap {
+        resolution: 2,
+        rgba: vec![255; 16],
+        filled: 1.0,
+    };
+    // `cloud_two_stream_sky_keep` reads COLUMN_FILL of the column; undo it so its τ is `tau`.
+    let full = CloudSettings {
+        density: full.density / regia_render::COLUMN_FILL / column_profile(&full),
+        ..full
+    };
+    let keep = |a: f32| f64::from(cloud_two_stream_sky_keep(&full, &map, a));
+    Ok(DeckBounceMeasure {
+        tau,
+        albedo_low: low,
+        albedo_high: high,
+        pt_sun_gain,
+        reference_sun_gain: reference(Some(el.sin()), 21),
+        pt_sky_gain,
+        reference_sky_gain: reference(None, 31),
+        raster_two_stream_sky_gain: keep(high) / keep(low).max(1.0e-9),
+    })
+}
+
+/// The renderer's 8-step mean of the height profile of `settings` (`cloud_overcast_factor`).
+fn column_profile(settings: &CloudSettings) -> f32 {
+    let p: f32 = (0..8)
+        .map(|i| regia_render::type_gradient((i as f32 + 0.5) / 8.0, settings.cloud_type))
+        .sum::<f32>()
+        / 8.0;
+    p.max(1.0e-6)
+}
+
+/// Fog under broken clouds (ADR-3252): fog in a band's shadow against fog in a gap, traced, and
+/// what the raster's fog coupling (the fog's sun term times the cloud transmittance map) gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogUnderCloudMeasure {
+    /// The closed-form sun transmittance at the shadowed fog (`cloud::wave_optical_depth`).
+    pub analytic_shadow_t: f64,
+    /// The same at the lit fog.
+    pub analytic_lit_t: f64,
+    /// Traced fog radiance in shadow over that in the gap, one path vertex (single scattering).
+    pub pt_single_ratio: f64,
+    /// The same with every order (the cloud's scattered light reaches the fog too).
+    pub pt_all_ratio: f64,
+    /// The raster's ratio: the transmittance map's march (`cloud_shadow_march`, the CPU mirror of
+    /// the map texel) at the two points.
+    pub raster_ratio: f64,
+    /// The same with the delta-scaled shadow switch.
+    pub raster_delta_ratio: f64,
+}
+
+/// [`FogUnderCloudMeasure`] for a band field of peak depth `tau_peak` and `period_m`, fog from the
+/// ground to 300 m, sun at `sun_elevation_deg` across the bands.
+///
+/// # Errors
+/// [`PtError`] from the scene or the GPU.
+pub fn fog_under_clouds(
+    tracer: &PathTracer,
+    tau_peak: f32,
+    period_m: f32,
+    sun_elevation_deg: f32,
+    spp: u32,
+    max_bounces: u32,
+) -> Result<FogUnderCloudMeasure, PtError> {
+    let _span = tracing::info_span!("cloud_compare_fog", tau_peak).entered();
+    let el = sun_elevation_deg.to_radians();
+    let to_sun = [el.cos(), el.sin(), 0.0];
+    let mut field = uniform_deck(tau_peak);
+    field.density = crate::scene::PtCloudDensity::Waves { peak: 1.0, period_m };
+    let fog_y = 100.0_f32;
+    // The fog point whose sun line crosses the layer's middle at a band centre, and the one half a
+    // period over (a gap).
+    let run_x = (2750.0 - fog_y) / el.tan().max(1.0e-3);
+    let shadow_x = -run_x;
+    let lit_x = shadow_x + 0.5 * period_m;
+    let sun = PtSun {
+        toward: to_sun,
+        color: [1.0; 3],
+        illuminance: 100_000.0,
+        angular_radius: 0.0047,
+    };
+    let fog = crate::scene::PtMediumLayer {
+        scattering: [2.0e-4; 3],
+        absorption: [0.0; 3],
+        reference_height: 0.0,
+        falloff: 0.0,
+        min_height: 0.0,
+        max_height: 300.0,
+        phase: crate::scene::PtPhase::HenyeyGreenstein([0.3; 3]),
+        aerial: false,
+    };
+    let fog_radiance = |x: f32, bounces: u32| -> Result<f64, PtError> {
+        // A narrow camera along +Z: the bands run along Z, so the whole view is in shadow or lit.
+        let eye = [x, fog_y, 0.0];
+        let camera = PtCamera::pinhole(eye, [x, fog_y, 1000.0], 2f32.to_radians(), 8, 8);
+        let mut scene = PtScene::new(camera);
+        scene.sun = Some(sun);
+        scene.sky = PtSky::None;
+        scene.media.layers.push(fog);
+        scene.clouds = Some(field);
+        let settings = PtSettings {
+            spp,
+            max_bounces: bounces,
+            seed: 13,
+            rr_start: bounces,
+            jitter: true,
+            samples_per_submit: 16,
+        };
+        let image = tracer.render(&scene, &settings)?;
+        Ok(mean(&image.beauty.iter().map(|c| lum(*c)).collect::<Vec<_>>()))
+    };
+    // One path vertex: the fog's single scattering of the sun's beam through the bands.
+    let single = fog_radiance(shadow_x, 1)? / fog_radiance(lit_x, 1)?.max(1.0e-12);
+    let all = fog_radiance(shadow_x, max_bounces)? / fog_radiance(lit_x, max_bounces)?.max(1.0e-12);
+    let d = to_sun.map(f64::from);
+    let t_at = |x: f32| {
+        crate::cloud::wave_optical_depth(&field, [f64::from(x), f64::from(fog_y), 0.0], d)
+            .map_or(1.0, |tau| (-tau).exp())
+    };
+    let wave = |p: [f32; 3]| crate::cloud::wave_density(f64::from(p[0]), 1.0, f64::from(period_m)) as f32;
+    // The map's texel sits where the fog point's sun line crosses the layer base.
+    let base_x = |x: f32| x + (field.settings.altitude_bottom - fog_y) / el.tan().max(1.0e-3);
+    let march = |x: f32, delta: bool| {
+        let settings = CloudSettings {
+            delta_scaled_shadow: delta,
+            ..field.settings
+        };
+        f64::from(cloud_shadow_march(
+            [base_x(x), 0.0],
+            to_sun,
+            &settings,
+            FLAT_PLANET_M,
+            wave,
+        ))
+    };
+    Ok(FogUnderCloudMeasure {
+        analytic_shadow_t: t_at(shadow_x),
+        analytic_lit_t: t_at(lit_x),
+        pt_single_ratio: single,
+        pt_all_ratio: all,
+        raster_ratio: march(shadow_x, false) / march(lit_x, false).max(1.0e-12),
+        raster_delta_ratio: march(shadow_x, true) / march(lit_x, true).max(1.0e-12),
     })
 }
 

@@ -10,8 +10,9 @@ use regia_core::glam::{Mat4, Vec3};
 use super::{Draw, FrameRenderer, FrameScene, MaterialEntry, MeshEntry};
 use crate::restir_di::{DepthGBuffer, DepthGBufferInputs};
 use crate::restir_gi::{
-    RestirGiAllocation, RestirGiAllocationKind, RestirGiError, RestirGiFallback, RestirGiGpu, RestirGiInputs,
-    RestirGiMemory, RestirGiReport, RestirGiSettings, RestirGiSupport, restir_gi_fallback,
+    HitMaterialSource, RestirGiAllocation, RestirGiAllocationKind, RestirGiError, RestirGiFallback,
+    RestirGiGpu, RestirGiInputs, RestirGiMemory, RestirGiReport, RestirGiSettings, RestirGiSupport,
+    restir_gi_fallback,
 };
 use crate::{RenderError, TrackedDevice};
 
@@ -176,7 +177,10 @@ impl RestirGiState {
             let params = inputs.materials.get(&draw.material).map(|entry| &entry.params);
             self.material_records
                 .push(params.map_or_else(HitMaterialGpu::default, |p| HitMaterialGpu {
-                    base_color: p.base_color,
+                    // The hit reads the surface's real response, not the flat base factor. Bindless
+                    // textures are off in every preset, so the per-material average albedo (the same
+                    // mean the probe tier reads) is the response, folded into base_color once here.
+                    base_color: hit_material_base_color(inputs.scene, draw),
                     emissive: p.emissive,
                 }));
         }
@@ -258,7 +262,11 @@ impl RestirGiState {
                 }
             }
         }
+        // Rebuilding the material records scans each albedo texture for its linear mean, so this
+        // per-frame step owns a span (it may cost more than 0.1 ms on a textured scene).
+        let material_span = tracing::debug_span!("restir_gi_material_upload").entered();
         self.upload_materials(d, belt, encoder, inputs);
+        drop(material_span);
         let (Some(gbuffer), Some(sampler), Some(materials)) = (
             self.gbuffer.as_mut(),
             self.sampler.as_mut(),
@@ -340,9 +348,28 @@ impl RestirGiState {
         self.report.history_valid = sampler.has_history();
         self.report.work = sampler.work();
         self.report.total_work = sampler.total_work();
+        self.report.hit_material = HitMaterialSource::AverageAlbedo;
         self.report.last_error = None;
         Ok(())
     }
+}
+
+/// The per-material average albedo a ReSTIR GI hit reads when bindless textures are off (every
+/// preset): the base-color factor times the linear mean of the albedo texture, the same mean the
+/// probe tier's `mean_albedo_of` reads. sRGB texels are decoded before averaging, so the response
+/// matches the sampled value's mean; a material without a plain albedo map keeps its factor alone.
+fn hit_material_base_color(scene: &FrameScene<'_>, draw: &Draw) -> [f32; 4] {
+    let Some(mesh) = scene.meshes.get(draw.src) else {
+        return [0.8, 0.8, 0.8, 1.0];
+    };
+    let base = mesh.material.base_color;
+    let tex = mesh
+        .material
+        .albedo
+        .as_ref()
+        .and_then(|t| crate::ddgi_bake::mean_linear_rgb(&t.rgba))
+        .unwrap_or([1.0, 1.0, 1.0]);
+    [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2], base[3]]
 }
 
 fn lookup_size(inputs: &RestirGiRecord<'_>) -> Option<(u32, u32, u32)> {
@@ -449,7 +476,8 @@ mod tests {
         let d = device.tracked();
         let features = d.features();
         let ray_queries = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN);
+            && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
+            && features.contains(wgpu::Features::SHADER_F16);
         let (small, large) = ((48, 32), (80, 48));
         // Test-owned inputs are created before the first snapshot.
         let depth_small = depth_view(&d, small);

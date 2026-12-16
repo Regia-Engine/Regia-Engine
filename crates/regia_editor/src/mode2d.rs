@@ -64,6 +64,7 @@ pub mod tiles;
 pub mod tileset_edit;
 pub mod tileset_editor;
 pub mod tileset_image;
+pub mod tileset_maintenance;
 pub mod tools;
 
 pub use tools::{AutotileMode, RandomBrush, RandomTile, Tool2d};
@@ -1177,6 +1178,60 @@ pub fn overlay_shapes(
     let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
     for (&(ax, ay), &(bx, by)) in corners.iter().zip(corners.iter().cycle().skip(1)) {
         line(at(ax, ay), at(bx, by), colors.bounds, 1, &mut out);
+    }
+    // Oriented markers for painted scene/prefab tiles (bounded by viewport and marker cap).
+    if tile_px >= GRID_MIN_TILE_PX
+        && u64::from(map.width) * u64::from(map.height) <= MAX_OUTLINE_CELLS
+        && map
+            .tilesets
+            .iter()
+            .any(|s| s.tiles.iter().any(|t| t.scene.is_some()))
+    {
+        const MAX_SCENE_TILE_MARKERS: usize = 4_096;
+        let radius = tw.min(th) * 0.28;
+        let mut drawn_markers = 0usize;
+        for placement in map.scene_tiles() {
+            if drawn_markers >= MAX_SCENE_TILE_MARKERS {
+                break;
+            }
+            let [cx, cy] = placement.center;
+            let Some(center_px) = at(cx, cy) else {
+                continue;
+            };
+            if center_px.x < -tile_px
+                || center_px.y < -tile_px
+                || center_px.x > size.x + tile_px
+                || center_px.y > size.y + tile_px
+            {
+                continue;
+            }
+            drawn_markers += 1;
+            let diamond = [
+                (cx, cy + radius),
+                (cx + radius, cy),
+                (cx, cy - radius),
+                (cx - radius, cy),
+            ];
+            for (&(ax, ay), &(bx, by)) in diamond.iter().zip(diamond.iter().cycle().skip(1)) {
+                line(at(ax, ay), at(bx, by), colors.selection_outline, 1, &mut out);
+            }
+            let angle = placement.orientation.world_rotation();
+            let (sin_a, cos_a) = angle.sin_cos();
+            // Heading arrow points along +Y rotated by world_rotation (up = 0 turns, right = 1 CW turn).
+            let tip = (cx - sin_a * radius * 1.4, cy + cos_a * radius * 1.4);
+            line(
+                at(cx, cy),
+                at(tip.0, tip.1),
+                colors.selection_outline,
+                1,
+                &mut out,
+            );
+            if placement.orientation.mirrored {
+                // Short mirror tick perpendicular to the heading arrow.
+                let tick = (cx + cos_a * radius * 0.85, cy + sin_a * radius * 0.85);
+                line(at(cx, cy), at(tick.0, tick.1), colors.bounds, 1, &mut out);
+            }
+        }
     }
     if let Some((x, y)) = mode.hover {
         if map.orientation.is_orthogonal() {
@@ -2559,6 +2614,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(patterns::methods());
     methods.extend(tileset_edit::methods());
     methods.extend(tileset_editor::methods());
+    methods.extend(tileset_maintenance::methods());
     methods
 }
 

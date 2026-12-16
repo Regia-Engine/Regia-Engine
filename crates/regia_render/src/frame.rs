@@ -132,6 +132,9 @@ mod mesh_cache;
 mod host_geometry;
 // Material uploads and texture streaming (ADR-1552 split).
 mod materials;
+// Material samplers off the texture table and the run-time anisotropy (ADR-14590).
+#[cfg(test)]
+mod material_sampler_tests;
 // Frame targets, scratch textures and GPU object helpers (ADR-1552 split).
 mod targets;
 // FrameRenderer switches, settings and read-only reports (ADR-1552 split).
@@ -197,6 +200,8 @@ mod hdr_scratch;
 // The dynamic caster overlay's static layer and depth blit (ADR-10118).
 mod caster_overlay_gpu;
 mod menu_upload_hook;
+// Planar reflection views: a mirrored, obliquely clipped texture view (ADR-14607).
+mod planar_reflection;
 pub use capture::{CaptureGate, CaptureHookRefusal, CaptureHookSet};
 pub(crate) use culling::mesh_bounds;
 pub use culling::{Frustum, MeshBounds};
@@ -227,6 +232,7 @@ use pipelines::{
     MATERIAL_ANISOTROPY, add_sun_rt_def, build_pipeline_set, build_pipes, lab_color_pipeline_entry,
     shader_module,
 };
+pub use planar_reflection::PlanarReflectionFrame;
 pub use readback::{HdrCapture, MotionField, read_rgba8};
 use readback::{HdrCopy, decode_hdr_texel, f16_to_f32, read_depth32, record_hdr_copy};
 #[cfg(test)]
@@ -254,6 +260,8 @@ pub use timing::{
     FrameCpuTimings, FrameExtent, GpuNodePass, GpuStamp, GpuStampNodes, GpuTimings, ScreenPassReport,
     ShadowCacheReport, ShadowCpuTimings,
 };
+
+pub use timing::ScreenReuseReport;
 
 pub use canopy_view::{CANOPY_EYE_MARGIN_M, CanopyDraws};
 pub use lifecycle::DrawIntegrity;
@@ -415,6 +423,37 @@ pub struct FrameMesh<'a> {
     /// caches count static casters, both as diagnostics. `false` for every mesh submitted
     /// without the marker.
     pub is_static: bool,
+}
+
+impl<'a> FrameMesh<'a> {
+    /// Builds an upload-only [`FrameMesh`] at the identity transform (`object_key: 0`) keyed by
+    /// [`crate::mesh_key`] and [`crate::shading_model::material_key`], for prewarming a
+    /// mesh/material pair ahead of its first draw.
+    ///
+    /// A pin is useful only if the frame later draws the same keys (the keys `MeshRenderer`
+    /// extraction assigns to `mesh` and `material`); pinning under an `Arc` address creates a
+    /// second resident copy that live draws never use.
+    #[must_use]
+    pub fn upload_pin(
+        mesh: &'a std::sync::Arc<crate::CpuMesh>,
+        material: &'a std::sync::Arc<LabMaterial>,
+    ) -> Self {
+        Self {
+            mesh_key: crate::mesh_key(mesh),
+            material_key: crate::shading_model::material_key(material),
+            object_key: 0,
+            vertices: &mesh.vertices,
+            indices: &mesh.indices,
+            material,
+            model: regia_core::math::Mat4::IDENTITY.to_cols_array_2d(),
+            joints: &[],
+            receiver_layer: 0,
+            shadow: ShadowCast::All,
+            uv1: &[],
+            lod_dither: LOD_DITHER_NONE,
+            is_static: false,
+        }
+    }
 }
 
 /// Top byte of the cache keys the renderer gives a [`FrameMesh`] submitted with key 0
@@ -882,6 +921,41 @@ pub struct CacheStats {
     /// Mesh entries dropped by [`FrameRenderer::release_meshes`] (their last `Arc` dropped)
     /// since the renderer was created.
     pub meshes_released: u64,
+    /// Pinned keys warned in debug builds for never being drawn after
+    /// [`UNUSED_PIN_WARN_FRAMES`] frames (always `0` in release builds).
+    pub unused_pinned_keys: u64,
+}
+
+/// Default frame age after which a key pinned through [`FrameRenderer::pin_keys`] with no draw
+/// using it logs one debug-only `tracing::warn!` on target `regia::render`.
+pub const UNUSED_PIN_WARN_FRAMES: u64 = 600;
+
+/// Per-key state for the debug-only unused-pin diagnostic.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug)]
+struct PinWatchEntry {
+    pinned_at: u64,
+    warned: bool,
+}
+
+/// Debug-only tracker for pinned keys that no draw ever uses (compiled out in release builds).
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+struct UnusedPinWatch {
+    threshold_frames: u64,
+    entries: std::collections::HashMap<u64, PinWatchEntry>,
+    warned_count: u64,
+}
+
+#[cfg(debug_assertions)]
+impl Default for UnusedPinWatch {
+    fn default() -> Self {
+        Self {
+            threshold_frames: UNUSED_PIN_WARN_FRAMES,
+            entries: std::collections::HashMap::new(),
+            warned_count: 0,
+        }
+    }
 }
 
 /// The mesh and material caches' bytes against their budgets as of the last eviction sweep
@@ -979,14 +1053,18 @@ struct Pipes {
     blue_noise_binding: bool,
     /// The forward decals' storage buffer, when `view_bgl` carries binding 39 (ADR-3255).
     forward_decals: Option<crate::forward_decals::ForwardDecalBindings>,
+    /// `view_bgl` carries the far-band occluder storage binding 40 (ADR-14739).
+    far_occluder_storage: bool,
     /// Separate layout for the froxel compute pass (all entries COMPUTE-visible).
     cluster_bgl: wgpu::BindGroupLayout,
     object_bgl: wgpu::BindGroupLayout,
     mat_bgl: wgpu::BindGroupLayout,
-    /// Material-graph groups (constants, seven textures, the sampler). The same layout as
-    /// `mat_bgl` unless the device draws standard materials through the texture table
-    /// (`texture_table`, ADR-863), where `mat_bgl` holds the record only.
+    /// Material-graph groups (constants, seven textures, the sampler, shared params table). The
+    /// same layout as `mat_bgl` unless the device draws standard materials through the texture
+    /// table (`texture_table`, ADR-863), where `mat_bgl` holds the record only.
     graph_mat_bgl: wgpu::BindGroupLayout,
+    /// Shared material parameter uniform buffer (`@group(2) @binding(9)`, 16 KiB, MAT-07).
+    shared_params_buf: wgpu::Buffer,
     /// The texture table's group layout ([`crate::texture_table::TEXTURE_TABLE_GROUP`]) on the
     /// table path; `None` keeps every layout as in earlier releases.
     table_bgl: Option<wgpu::BindGroupLayout>,
@@ -1021,8 +1099,10 @@ struct Pipes {
     cluster_pipeline: wgpu::ComputePipeline,
     /// Morph target pre-pass (`morph_gpu`), built on first use.
     morph: morph_gpu::MorphPipes,
-    sampler: wgpu::Sampler,
-    /// Mips every material sample through `sampler` adds to the frame's texture bias: the
+    /// The material samplers (repeat, clamp, point clamp) at the renderer's anisotropy: the
+    /// table binds all three, each per-material group the one its material picks (ADR-14590).
+    samplers: crate::texture_table::MaterialSamplerSet,
+    /// Mips every material sample through `samplers` adds to the frame's texture bias: the
     /// device's anisotropic-blend calibration (ADR-5670, `material_aniso_calibration`); 0 where
     /// the anisotropic filter is never sharper than exact trilinear.
     material_lod_offset: f32,
@@ -1218,7 +1298,7 @@ fn regroup_materials(
         } else if let Some(resource) = entry.consts.binding(Some(arena))
             && let Some(views) = entry.views.as_deref()
         {
-            entry.bg = material_bind_group(d, pipes, resource, views);
+            entry.bg = material_bind_group(d, pipes, resource, views, entry.sampler);
         }
         if let MaterialConsts::Slot(_, _, epoch) = &mut entry.consts {
             *epoch = arena.epoch();
@@ -1240,11 +1320,16 @@ struct MaterialEntry {
     /// clock a slot-0-only change is seen but not written, so this can differ from
     /// `graph_params` in slot 0.
     graph_uploaded: Option<[[f32; 4]; crate::surface_graph::GRAPH_PARAM_SLOTS]>,
+    /// Shared parameter set base offsets last uploaded after `graph` (`shared_bases: vec4<u32>`).
+    shared_bases: Option<[u32; 4]>,
     /// Mip residency of a streamed standard material ([`crate::texture_stream`]).
     stream: Option<Box<crate::texture_stream::MaterialStream>>,
-    /// The bound views (bind order 1, 3..=8) of a streamed material or of an arena-slot one, to
-    /// rebuild `bg` (a residency swap, the arena growing).
+    /// The bound views (bind order 1, 3..=8; a graph material's graph textures), to rebuild `bg`
+    /// (a residency swap, the arena growing, a sampler or anisotropy change).
     views: Option<Box<[wgpu::TextureView; 7]>>,
+    /// The one sampler `bg` binds off the texture table: the material's
+    /// [`crate::texture_table::MaterialSamplers::shared`] when the group was built (ADR-14590).
+    sampler: crate::texture_table::MaterialSampler,
     /// The table indices `views` hold on the texture table path (`texture_table`, ADR-863): the
     /// record names them and `bg` is the shared record group. `None` for graph materials and off
     /// the table path.
@@ -1573,8 +1658,11 @@ pub struct FrameRenderer {
     /// The [`signal_memory_pressure`] generation this renderer last trimmed for.
     memory_pressure_seen: u64,
     pipes: Option<Pipes>,
-    /// Test-only override of the material sampler's anisotropy clamp (`None` = [`MATERIAL_ANISOTROPY`]).
+    /// The material sampler's anisotropy clamp set at run time or by a test (`None`: the process
+    /// override, else [`MATERIAL_ANISOTROPY`]).
     material_anisotropy: Option<u16>,
+    /// The menu setting [`Self::set_material_anisotropy`] last applied (it tells `Off` from `X1`).
+    material_anisotropy_setting: Option<crate::texture_table::MaterialAnisotropy>,
     /// Test-only override of the device's material anisotropic-blend LOD offset (ADR-5670,
     /// ADR-10116; `None` = the device's calibration).
     material_lod_offset_override: Option<f32>,
@@ -1631,11 +1719,19 @@ pub struct FrameRenderer {
     record_group: RecordGroup,
     /// Encoder calls of the last main-view frame's draw loops ([`Self::draw_counts`]).
     draw_counts: crate::frame_stats::FrameDrawCounts,
+    /// CPU encode counters of the last main-view frame ([`Self::encode_counters`]).
+    encode_counters: crate::encode_counters::EncodeCounters,
+    /// This thread's upload counters at the main-view frame's start.
+    encode_probe: crate::encode_counters::EncodeProbe,
+    /// Scratch key lists of [`Self::encode_counters`].
+    encode_keys: crate::encode_counters::EncodeKeys,
     /// GPU textures shared by image identity (graph slots, packed maps, dynamic displays).
     shared_textures: crate::texture_residency::ResidentTextures,
     /// Material-graph pipeline sets by (target, [`crate::SurfaceGraph::key`]), built inline or
     /// on workers (`graph_pipelines`).
     graph_cache: crate::graph_pipelines::GraphPipelineCache,
+    /// Project-wide shared material values CPU mirror and dirty-range uploader (MAT-07, ADR-14897).
+    shared_params: crate::shared_material_params::SharedParamTable,
     /// Layouts graph pipelines are built against (created once with the pipelines).
     graph_layouts: Option<crate::graph_pipelines::GraphLayouts>,
     /// Material clock: (this frame's, last frame's) seconds. `None` keeps what each material
@@ -1662,6 +1758,9 @@ pub struct FrameRenderer {
     /// Mesh and material keys [`FrameRenderer::prewarm`] made resident or the host pinned
     /// ([`FrameRenderer::pin_keys`]): never evicted.
     pinned: std::collections::HashSet<u64>,
+    /// Debug-only diagnostic for pinned keys that no draw ever uses.
+    #[cfg(debug_assertions)]
+    unused_pin_watch: UnusedPinWatch,
     /// When idle meshes and materials are evicted.
     residency: CacheResidency,
     /// Upload/eviction counters and the last sweep's totals ([`FrameRenderer::cache_stats`]).
@@ -1734,6 +1833,9 @@ pub struct FrameRenderer {
     decal_receiver: crate::decal_receiver::DecalReceiver,
     /// Offscreen render-to-texture cameras, keyed by the camera's asset id.
     texture_targets: HashMap<u64, OffscreenTarget>,
+    /// The planar reflections drawn since the last [`Self::clear_planar_reflections`], handed to
+    /// the translucent layers of the main view whose camera each was mirrored from (ADR-14835).
+    planar_drawn: Vec<planar_reflection::DrawnPlanarReflection>,
     // Timing.
     gpu_timer: Option<GpuTimer>,
     /// Staging slot copied by the scene encoder, mapped after that submit.
@@ -1784,6 +1886,18 @@ pub struct FrameRenderer {
     output_dither: bool,
     /// [`Self::set_sun_shadow_range`]: the farthest view distance the sun cascades reach (`None`: the tier's).
     sun_shadow_range: Option<f32>,
+    /// [`Self::set_csm_splits`]: the sun cascades' far planes (`None`: automatic).
+    csm_splits: Option<[f32; 4]>,
+    /// The sun cascades' far planes the last frame drew with and their count ([`Self::csm_far_planes`]).
+    last_csm_far_planes: ([f32; 4], usize),
+    /// [`Self::set_ambient_tint`]: the flat ambient's RGB multiplier (`None`: untinted).
+    ambient_tint: Option<[f32; 3]>,
+    /// [`Self::set_ambient_color`]: the flat ambient's own color (`None`: the procedural sky's colors).
+    ambient_color: Option<[f32; 3]>,
+    /// [`Self::set_material_scheme_level`]: the level material schemes draw at.
+    pub(crate) material_scheme_level: crate::material_quality::MaterialQualityLevel,
+    /// [`Self::set_material_scheme_follows_shadows`]: the level comes from the sun-shadow profile.
+    pub(crate) material_scheme_follows_shadows: bool,
     /// GPU-driven colour variants the forward pass had to build itself (the overlap with the
     /// forward set did not predict them). Tests hold it at 0.
     late_gpu_color_builds: u64,
@@ -1914,11 +2028,27 @@ pub struct FrameRenderer {
     forward_variant_override: Option<crate::ForwardVariantMode>,
     /// The per-frame forward blocks the last frame used, and those its keyed pipelines composed.
     forward_extras_last: (crate::ForwardExtras, crate::ForwardExtras),
-    /// The last frame had reflection occlusion on: its transmit-add entry traces panes
-    /// ([`crate::ForwardExtras::PANE_TRACE`], ADR-10861).
-    forward_pane_trace: bool,
+    /// Whether the last frame had reflection occlusion on: its transmit-add entry traces panes
+    /// ([`crate::ForwardExtras::PANE_TRACE`], ADR-10861). `None` before any frame has rendered.
+    forward_pane_trace: Option<bool>,
     mesh_occluder_buf: Option<wgpu::Buffer>,
     mesh_occluder_bytes: Vec<u8>,
+    /// Storage-backed far-band contact blobs packed for the last frame (ADR-14739).
+    mesh_occluder_far_band: crate::FarOccluderBand,
+    /// Host budget override for far-band blobs (`None` = [`crate::DEFAULT_FAR_OCCLUDER_BUDGET`]).
+    mesh_occluder_far_budget: Option<usize>,
+    /// Active far-band backend and capacity reported by diagnostics.
+    mesh_occluder_far_diag: crate::OccluderFarDiagnostics,
+    /// Storage buffer bound at group 0 binding 40 when `pipes.far_occluder_storage` is true.
+    mesh_occluder_far_buf: Option<wgpu::Buffer>,
+    /// Allocated blob capacity of [`Self::mesh_occluder_far_buf`].
+    mesh_occluder_far_cap: usize,
+    /// Cached uploaded bytes of [`Self::mesh_occluder_far_buf`].
+    mesh_occluder_far_bytes: Vec<u8>,
+    /// Bumped whenever [`Self::mesh_occluder_far_buf`] is created or reallocated.
+    mesh_occluder_far_gen: u64,
+    /// Last [`Self::mesh_occluder_far_gen`] baked into `view_bgs`.
+    mesh_occluder_far_view_gen: u64,
     /// Per fog-light slot: the last frame's fog tapped its spot shadow tile (ADR-1365).
     fog_light_shadowed: [bool; 4],
     /// What broke the last frame ([`Self::frame_problems`]).
@@ -1996,6 +2126,8 @@ pub struct FrameRenderer {
     material_epoch: u64,
     /// Screen-space passes the last frame recorded ([`Self::screen_pass_report`]).
     screen_report: ScreenPassReport,
+    /// Content identity and held-screen reuse decisions for the last main-view frame.
+    screen_reuse_report: ScreenReuseReport,
     /// Scene depth at the output size, for a translucent pass on a scaled or MSAA frame.
     depth_match: Option<DepthMatch>,
     /// Gizmo lines drawn over the next frames ([`Self::set_gizmos`]).
@@ -2247,7 +2379,24 @@ impl FrameRenderer {
         self.blue_noise.is_on()
     }
 
+    /// Shader reload epoch this renderer's cached pipelines were built at.
+    #[must_use]
+    pub(crate) fn shader_epoch(&self) -> u64 {
+        self.shader_epoch
+    }
+
+    /// Whether this renderer has already initialized its base forward pipeline cache.
+    #[must_use]
+    pub(crate) fn has_pipes(&self) -> bool {
+        self.pipes.is_some()
+    }
+
     /// An empty renderer; GPU state is created on the first frame.
+    ///
+    /// A renderer that stands in for the live game (such as an offscreen capture or a benchmark)
+    /// should start from [`crate::RuntimeRenderer::default`], which reserves
+    /// [`crate::RUNTIME_INSTANCE_RESERVE`] per-instance slots and enables the runtime's async
+    /// material graphs, async sky rebuilds, and lens effects pass.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -2315,6 +2464,8 @@ impl FrameRenderer {
         fresh.display_headroom = self.display_headroom;
         fresh.scene_export = self.scene_export.take();
         fresh.material_time = self.material_time;
+        fresh.shared_params = std::mem::take(&mut self.shared_params);
+        fresh.shared_params.mark_all_dirty();
         fresh.foliage_wind = self.foliage_wind;
         fresh.foliage_wind_from_scene = self.foliage_wind_from_scene;
         fresh.dynamic_casters = self.dynamic_casters;
@@ -2335,9 +2486,18 @@ impl FrameRenderer {
         fresh.outdoor = std::mem::take(&mut self.outdoor);
         fresh.output_dither = self.output_dither;
         fresh.sun_shadow_range = self.sun_shadow_range;
+        fresh.csm_splits = self.csm_splits;
+        fresh.ambient_tint = self.ambient_tint;
+        fresh.ambient_color = self.ambient_color;
+        fresh.material_scheme_level = self.material_scheme_level;
+        fresh.material_scheme_follows_shadows = self.material_scheme_follows_shadows;
         fresh.outdoor_key = self.outdoor_key;
         fresh.visbuffer = std::mem::take(&mut self.visbuffer);
         fresh.pinned = std::mem::take(&mut self.pinned);
+        #[cfg(debug_assertions)]
+        {
+            fresh.unused_pin_watch = std::mem::take(&mut self.unused_pin_watch);
+        }
         fresh.residency = self.residency;
         fresh.cache_stats = self.cache_stats;
         fresh.rigid_skin_fold_off = self.rigid_skin_fold_off;
@@ -2352,6 +2512,7 @@ impl FrameRenderer {
         fresh.adapter_integrated = self.adapter_integrated;
         fresh.vram_budgets_off = self.vram_budgets_off;
         fresh.material_anisotropy = self.material_anisotropy;
+        fresh.material_anisotropy_setting = self.material_anisotropy_setting;
         fresh.material_lod_offset_override = self.material_lod_offset_override;
         fresh.entries = std::mem::take(&mut self.entries);
         fresh.stream_frame = std::mem::take(&mut self.stream_frame);
@@ -2371,6 +2532,8 @@ impl FrameRenderer {
         fresh.set_masked_occlusion(self.masked_cull.enabled());
         // Capsule occlusion: the agent-set tuning and the host's characters (ADR-11270).
         fresh.capsule_occlusion = std::mem::take(&mut self.capsule_occlusion);
+        fresh.mesh_occluders = std::mem::take(&mut self.mesh_occluders);
+        fresh.mesh_occluder_far_budget = self.mesh_occluder_far_budget;
         fresh.hiz_occlusion_off = self.hiz_occlusion_off;
         // The installed lightmap (its receivers stay; the host sets them only on a change) and
         // the agent-set switches the runtime does not push every frame.
@@ -2855,7 +3018,6 @@ impl FrameRenderer {
                 planet_ldr: cx.modes.planet_ldr,
             },
         );
-
         drop(phase);
         let phase = tracing::info_span!("draw_list").entered();
         // ---- Skin palette (packed once per frame) ----
@@ -3028,7 +3190,6 @@ impl FrameRenderer {
                 samples_early: cx.modes.samples_early,
             },
         )?;
-
         cx.shadow_cpu.instance_lists_ms = instance_lists_started.elapsed().as_secs_f32() * 1000.0;
         drop(phase);
         crate::pipeline_warm::warm_checkpoint()?;
@@ -3447,6 +3608,8 @@ impl FrameRenderer {
                         &steps::depth_passes::DepthPassInputs {
                             scene,
                             opaque_ix: &opaque_ix,
+                            blend_ix: &blend_ix,
+                            oit_ix: oit_frame.draw_indices(),
                             graph_sets: &graph_sets,
                             instanced: &instanced,
                             frame_pipes,
@@ -3660,7 +3823,7 @@ impl FrameRenderer {
                             texture_table_group: &texture_table_group,
                             color_format,
                             encode: key.encode,
-                            clear_color: cx.modes.clear_color,
+                            clear_color: cx.modes.clear.color,
                             single_pass: scene.quality.visibility_path.single_pass_resolve,
                             lightmap: lightmap_frame.paths.vis_resolve(),
                         },
@@ -3699,7 +3862,7 @@ impl FrameRenderer {
                             view_proj: cx.modes.view_proj,
                             internal_w: cx.modes.internal_w,
                             internal_h: cx.modes.internal_h,
-                            clear_color: cx.modes.clear_color,
+                            clear_color: cx.modes.clear.color,
                             noise_index: temporal_noise_index(cx.modes.taau_on, cx.open.temporal_index),
                             trims: rec.trims,
                             main_view: !cx.open.view_pass,
@@ -3757,7 +3920,7 @@ impl FrameRenderer {
                     // Forward colour (the transparency accumulation records in its middle).
                     self.dispatch_nodes(&[BuiltinNode::Forward]);
                     self.dispatch_node(BuiltinNode::OitAccum, oit_pass.is_some());
-                    forward_pass::record_forward(
+                    let opaque_replay = forward_pass::record_forward(
                         forward_pass::ForwardFields {
                             entries: &mut self.entries,
                             meshes: &mut self.meshes,
@@ -3800,8 +3963,7 @@ impl FrameRenderer {
                             internal_w: cx.modes.internal_w,
                             internal_h: cx.modes.internal_h,
                             samples,
-                            clear_color: cx.modes.clear_color,
-                            solid_clear: cx.modes.solid_clear,
+                            clear: cx.modes.clear,
                             airless: cx.modes.airless,
                             canopy_cheap,
                             in_pass_stamps: rec.in_pass_stamps,
@@ -3820,27 +3982,21 @@ impl FrameRenderer {
                             shared_color_stamped: &mut rec.shared_color_stamped,
                         },
                     )?;
-                    if let Some(counts) = subsurface_counts.take() {
-                        rec.draw_counts.opaque = rec.draw_counts.opaque.plus(counts);
-                    }
-                    if self.dispatch_node(BuiltinNode::OitComposite, oit_pass.is_some())
-                        && let Some(pass) = oit_pass
-                    {
-                        self.oit.finish(pass);
-                    }
-                    // A texture view's draws are part of the host's frame, not the frame's own counts.
-                    if !cx.open.view_pass {
-                        self.draw_counts = rec.draw_counts;
-                    }
-                    rec.finish_forward_timestamps();
-                    // After the forward stamp, so the forward time is the colour pass alone (the terrain
-                    // virtual texture's feedback reduction lands in the next bucket).
-                    if samples == 1
-                        && !cx.open.view_pass
-                        && let Some(draw) = self.shared_draw.as_ref()
-                    {
-                        draw.encode_after_color(&mut rec.encoder);
-                    }
+                    self.finish_forward(
+                        d,
+                        &mut rec,
+                        &cx,
+                        forward_pass::ForwardFinish {
+                            opaque_replay: opaque_replay.as_ref(),
+                            hdr_texture: hdr_texture.as_ref(),
+                            target,
+                            color_format,
+                            depth_view: &depth_view,
+                            subsurface_counts: subsurface_counts.take(),
+                            oit_pass,
+                            samples,
+                        },
+                    );
                     front_layers = Some(front_views);
                 }
                 FrameSite::Slot(GraphSlot::AfterOpaque) => {
@@ -4566,13 +4722,13 @@ mod tests {
         // background rows plus the local capture boxes (224) to 720; the surface weather rows
         // (32) to 752; the graph clock (16) to 768; the lights-and-views block (304, ADR-7211)
         // to 1072; the ambient volumes' rotations (64, ADR-7275) to 1136; the capsule occlusion
-        // rows (16 + 32 × 16 + 512 × 16, ADR-11270) to 9856.
-        // `cluster_build.wgsl` keeps the prefix through `extra`; a larger buffer bound
-        // to that smaller uniform is legal.
-        // The hard-surface block on `GpuMaterial` is seven extra vec4s (112 bytes)
-        // past the four-vec4 base, 176; the volume transmittance vec4 makes 192; the shading
-        // model block (five vec4s) 272; the five hair vec4s after it make 352.
-        assert_eq!(size_of::<LabFrame>(), 9856);
+        // rows (16 + 32 × 16 + 512 × 16, ADR-11270) to 9856; the flat ambient tint (16,
+        // ADR-14592) to 9872; the fragment interior-volume list (16 + 64 × 16, ADR-14801) to
+        // 10912; the studio lookup yaw (16, ADR-15174) to 10928.
+        assert_eq!(size_of::<LabFrame>(), 10928);
+        // `interior_boxes: array<InteriorBox, 32>` (two vec3s at a 16-byte stride, 32 bytes each)
+        // in lab_forward.wgsl and forward_mobile.wgsl.
+        assert_eq!(crate::MAX_INTERIOR_SHADE_VOLUMES, 32);
         assert_eq!(size_of::<GpuMaterial>(), 352);
         assert_eq!(size_of::<LabVertex>(), 96);
         assert_eq!(size_of::<ObjectData>(), 80);
@@ -5138,7 +5294,7 @@ mod tests {
     /// A caster that turns in place (a hull yawing on its spot, a turret) must redraw its
     /// shadow pages. The page cache tracked a caster by the cube around its bounding sphere,
     /// which a rotation about the sphere's centre leaves unchanged, so the pages kept the
-    /// old pose's shadow: on DO27's hulls, black copies of the raised deck plates offset
+    /// old pose's shadow: on a partner game's hulls, black copies of the raised deck plates offset
     /// from the plates.
     #[test]
     fn a_caster_turned_in_place_redraws_its_shadow_pages() {
@@ -5467,7 +5623,7 @@ mod tests {
         }
     }
 
-    /// ADR-220 (DO27 rehearsal B): a renderer built after another on the same device (the
+    /// ADR-220 (a partner game rehearsal B): a renderer built after another on the same device (the
     /// stand-in a game-frame warm leaves, whose graph prewarm builds its pipes; a second
     /// renderer) takes the device-level pipelines `build_pipes` makes itself (cluster build, page
     /// clear, translucent casters) instead of compiling them on its thread, and a depth match
@@ -6338,7 +6494,7 @@ mod tests {
         // Streaming unbudgeted, VRAM unknown: the fallback plus the mesh allowance.
         assert_eq!(desktop(u64::MAX, None), 3 * gib);
         assert_eq!(android(u64::MAX, None), 768 * mib);
-        // DO27 (4 GiB streaming budget, 24 GiB card): the streaming budget plus the allowance.
+        // a partner game (4 GiB streaming budget, 24 GiB card): the streaming budget plus the allowance.
         assert_eq!(desktop(4 * gib, Some(24 * 1024)), 5 * gib);
         // A 4 GiB card holds at most half its VRAM in idle caches, whatever the streaming budget.
         assert_eq!(desktop(u64::MAX, Some(4 * 1024)), 2 * gib);
@@ -6560,6 +6716,7 @@ mod tests {
                 inv_view_proj: regia_core::glam::Mat4::IDENTITY,
                 near_anchor: &mut near_anchor,
                 sun_range_m: f32::INFINITY,
+                csm_splits: None,
                 precip: None,
                 extra_suns: [None; crate::MAX_EXTRA_DIRECTIONAL],
             },
@@ -6637,6 +6794,7 @@ mod tests {
                     inv_view_proj: regia_core::glam::Mat4::IDENTITY,
                     near_anchor: &mut near_anchor,
                     sun_range_m: f32::INFINITY,
+                    csm_splits: None,
                     precip: None,
                     extra_suns,
                 },
@@ -6704,6 +6862,7 @@ mod tests {
                 inv_view_proj: regia_core::glam::Mat4::IDENTITY,
                 near_anchor: &mut near_anchor,
                 sun_range_m: f32::INFINITY,
+                csm_splits: None,
                 precip: None,
                 extra_suns: [Some([1.0, -1.0, 0.0]), None, None],
             },
@@ -6817,5 +6976,121 @@ mod tests {
             "a sun move must bake the authored volume again"
         );
         assert_ne!(renderer.gi_auto, key, "the sun move must change the bake key");
+    }
+
+    #[test]
+    fn upload_pin_uses_mesh_renderer_keys() {
+        let mesh = std::sync::Arc::new(crate::CpuMesh {
+            vertices: vec![LabVertex::from_pos_normal_uv([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]); 3],
+            indices: vec![0, 1, 2],
+        });
+        let material = std::sync::Arc::new(LabMaterial::default());
+        let pin = FrameMesh::upload_pin(&mesh, &material);
+
+        let expected_mesh = crate::mesh_key(&mesh);
+        let expected_mat = crate::shading_model::material_key(&material);
+        let mesh_ptr = std::sync::Arc::as_ptr(&mesh) as u64;
+        let mat_ptr = std::sync::Arc::as_ptr(&material) as u64;
+
+        assert_eq!(pin.mesh_key, expected_mesh);
+        assert_eq!(pin.material_key, expected_mat);
+        assert_ne!(
+            pin.mesh_key, mesh_ptr,
+            "must not use raw Arc address for mesh_key"
+        );
+        assert_ne!(
+            pin.material_key, mat_ptr,
+            "must not use raw Arc address for material_key"
+        );
+        assert_eq!(pin.object_key, 0);
+        assert_eq!(pin.model, regia_core::math::Mat4::IDENTITY.to_cols_array_2d());
+        assert_eq!(pin.vertices.len(), 3);
+        assert_eq!(pin.indices, &[0, 1, 2]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn pinned_key_never_drawn_warns_once() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<(String, String)>>>);
+
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if !self.0.is_empty() {
+                    self.0.push(' ');
+                }
+                let _ = std::fmt::Write::write_fmt(&mut self.0, format_args!("{}={:?}", field.name(), value));
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut visitor = MsgVisitor(String::new());
+                    event.record(&mut visitor);
+                    self.0
+                        .lock()
+                        .expect("capture lock")
+                        .push((event.metadata().target().to_owned(), visitor.0));
+                }
+            }
+        }
+
+        let captured = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(captured.clone());
+        // Hold a second live dispatcher so tracing computes callsite interest as a union across
+        // dispatchers rather than caching Disabled from a parallel test without a subscriber.
+        let _union = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut renderer = FrameRenderer::new();
+            let unused_key: u64 = 0x4D00_0000_0000_0123;
+            let drawn_key: u64 = 0x4D00_0000_0000_0456;
+            let unpinned_key: u64 = 0x4D00_0000_0000_0789;
+            renderer.pin_keys([unused_key, drawn_key, unpinned_key]);
+
+            // Mark one key drawn and unpin another before the threshold expires.
+            renderer.note_pin_drawn(drawn_key);
+            renderer.unpin_keys([unpinned_key]);
+
+            for _ in 0..(UNUSED_PIN_WARN_FRAMES - 1) {
+                renderer.frame_index += 1;
+                renderer.check_unused_pins();
+            }
+            assert_eq!(renderer.cache_stats().unused_pinned_keys, 0);
+            assert!(
+                captured.0.lock().expect("lock").is_empty(),
+                "no warning before threshold"
+            );
+
+            // Crossing the default threshold logs one warning for `unused_key`.
+            renderer.frame_index += 1;
+            renderer.check_unused_pins();
+            assert_eq!(renderer.cache_stats().unused_pinned_keys, 1);
+
+            // Later frames must not warn again for the same key.
+            for _ in 0..50 {
+                renderer.frame_index += 1;
+                renderer.check_unused_pins();
+            }
+            assert_eq!(renderer.cache_stats().unused_pinned_keys, 1);
+
+            let events = captured.0.lock().expect("lock");
+            assert_eq!(events.len(), 1, "expected exactly one warning: {events:?}");
+            let (target, msg) = &events[0];
+            assert_eq!(target, "regia::render");
+            assert!(
+                msg.contains("0x4d00000000000123"),
+                "warning must include the unused key: {msg}"
+            );
+            assert!(
+                msg.contains(&UNUSED_PIN_WARN_FRAMES.to_string()),
+                "warning must include the frame count: {msg}"
+            );
+        });
     }
 }

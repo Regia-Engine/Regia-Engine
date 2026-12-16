@@ -628,9 +628,7 @@ fn gui_drags_merge_into_one_step_until_sealed_and_a_reload_starts_a_new_history(
     });
     assert_eq!(get_history(&mut world)["undo_depth"], 1, "one drag, one step");
     with_panel(&mut world, |panel, world| {
-        if let Some(doc) = sync_doc(panel, world, "player") {
-            doc.undo.seal();
-        }
+        world.resource_mut::<crate::command::UndoStack>().seal();
         run_edit_op(
             panel,
             world,

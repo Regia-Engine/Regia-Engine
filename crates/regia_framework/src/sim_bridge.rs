@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! External-simulation bridge (`docs/specs/25-sim-bridge-and-do27.md` § 3).
+//! External-simulation bridge (`docs/specs/25-sim-bridge.md` § 3).
 //!
 //! Connects a game whose authority lives outside the engine's ECS — a deterministic simulation
 //! on its own thread, an external process, or a mock double in tests — to the presentation
@@ -264,7 +264,7 @@ pub enum Reaction {
         frequency_hz: f32,
         /// Duration in seconds.
         duration_secs: f32,
-        /// Decay exponent (see [`Shake`](crate::camera::Shake)).
+        /// Decay exponent (see `camera::Shake`).
         falloff: f32,
     },
     /// Show a UI toast.
@@ -580,7 +580,7 @@ fn routed_event_seed(tick: u64, index: u64, kind: &str) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Counters and the frame-rate-independence check (specs/25 § 3, DO27 rule A1)
+// Counters and the frame-rate-independence check (specs/25 § 3, partner rule A1)
 // ---------------------------------------------------------------------------
 
 /// Bridge-side instrumentation of one running sim, the input of the frame-rate-independence
@@ -627,14 +627,14 @@ pub struct FramerateCheckReport {
     pub b_rate: f64,
     /// `max(rate)/min(rate)`; `1.0` is perfect.
     pub ratio: f64,
-    /// The tolerance that was applied (DO27 rule A1: `0.02`).
+    /// The tolerance that was applied (partner rule A1: `0.02`).
     pub tolerance: f64,
     /// Whether the rates match within tolerance. `false` when either window is degenerate
     /// (zero duration or zero ticks).
     pub pass: bool,
 }
 
-/// Compares two [`FramerateSample`]s (DO27 rule A1, `specs/25` § 3): the sim-side tick rates
+/// Compares two [`FramerateSample`]s (partner rule A1, `specs/25` § 3): the sim-side tick rates
 /// must match within `tolerance` (2%) no matter the shell's frame rate. Exposed to agents as the
 /// `sim.check_framerate_independence` method.
 pub fn check_framerate_independence(

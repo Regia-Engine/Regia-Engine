@@ -270,6 +270,11 @@ fn node_uses(kind: &LogicNodeKind) -> Vec<(UsageKind, String, &'static str)> {
                         out.push((UsageKind::Key, key.to_string(), "writes"));
                     }
                 }
+                regia_ai::logic::RESOLVE_ENTITY_TASK => {
+                    if let Some(key) = literal_string(set.get("into")) {
+                        out.push((UsageKind::Key, key.to_string(), "writes"));
+                    }
+                }
                 _ => {}
             }
             let registered = !BUILTIN_TASKS.contains(&task.as_str());

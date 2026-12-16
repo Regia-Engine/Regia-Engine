@@ -21,6 +21,7 @@ use regia_scene::Transform;
 use crate::backend::{QueryOps, QueryScope, ShapeQuery};
 use crate::components::{ColliderShape, CollisionLayer};
 use crate::layers::PhysicsLayers;
+use crate::recorder::{CaptureInbox, QueryHit, QueryRecord, RecordedQueryKind};
 use crate::world::PhysicsWorld;
 
 /// One ray hit.
@@ -164,6 +165,11 @@ impl<'a> QueryFilter<'a> {
         self.predicate = Some(predicate);
         self
     }
+
+    /// The layer mask this filter records. An unset mask records as every layer.
+    pub(crate) fn recorded_mask(&self) -> u32 {
+        self.layer_mask.unwrap_or(u32::MAX)
+    }
 }
 
 /// Physics scene queries against the live [`PhysicsWorld`] (specs/15 § 3).
@@ -224,6 +230,8 @@ pub struct PhysicsQuery<'w> {
     world: Res<'w, PhysicsWorld>,
     /// The layer table (absent → every layer interacts).
     layers: Option<Res<'w, PhysicsLayers>>,
+    /// Present when the recorder plugin is installed. Absent, queries are not recorded.
+    inbox: Option<Res<'w, CaptureInbox>>,
 }
 
 impl PhysicsQuery<'_> {
@@ -238,7 +246,20 @@ impl PhysicsQuery<'_> {
         max_distance: f32,
         filter: QueryFilter<'_>,
     ) -> Option<RaycastHit> {
-        self.queries().raycast(origin, direction, max_distance, filter)
+        let mask = filter.recorded_mask();
+        let hit = self.queries().raycast(origin, direction, max_distance, filter);
+        self.note_query(
+            RecordedQueryKind::Ray,
+            origin,
+            direction,
+            max_distance,
+            mask,
+            || match hit {
+                Some(hit) => vec![hit_of(hit.entity, hit.point, hit.normal, hit.distance)],
+                None => Vec::new(),
+            },
+        );
+        hit
     }
 
     /// The velocity of a hit entity's collider at `point` ([`WorldQueries::point_velocity`]).
@@ -254,8 +275,23 @@ impl PhysicsQuery<'_> {
         max_distance: f32,
         filter: QueryFilter<'_>,
     ) -> Vec<RaycastHit> {
-        self.queries()
-            .raycast_all(origin, direction, max_distance, filter)
+        let mask = filter.recorded_mask();
+        let hits = self
+            .queries()
+            .raycast_all(origin, direction, max_distance, filter);
+        self.note_query(
+            RecordedQueryKind::Ray,
+            origin,
+            direction,
+            max_distance,
+            mask,
+            || {
+                hits.iter()
+                    .map(|hit| hit_of(hit.entity, hit.point, hit.normal, hit.distance))
+                    .collect()
+            },
+        );
+        hits
     }
 
     /// Casts `shape` from `from` along `direction` (up to `max_distance` metres).
@@ -267,14 +303,37 @@ impl PhysicsQuery<'_> {
         max_distance: f32,
         filter: QueryFilter<'_>,
     ) -> Option<ShapeCastHitInfo> {
-        self.queries()
-            .shapecast(shape, from, direction, max_distance, filter)
+        let mask = filter.recorded_mask();
+        let hit = self
+            .queries()
+            .shapecast(shape, from, direction, max_distance, filter);
+        self.note_query(
+            RecordedQueryKind::ShapeCast,
+            from.translation,
+            direction,
+            max_distance,
+            mask,
+            || match hit {
+                Some(hit) => vec![hit_of(hit.entity, hit.point, hit.normal, hit.time_of_impact)],
+                None => Vec::new(),
+            },
+        );
+        hit
     }
 
     /// Every entity whose collider intersects `shape` at `pose`, in collider-handle order
     /// (the same order every run, whatever the thread count; ADR-1347).
     pub fn overlap(&self, shape: &ColliderShape, pose: Transform, filter: QueryFilter<'_>) -> Vec<Entity> {
-        self.queries().overlap(shape, pose, filter)
+        let mask = filter.recorded_mask();
+        let entities = self.queries().overlap(shape, pose, filter);
+        let origin = pose.translation;
+        self.note_query(RecordedQueryKind::Overlap, origin, Vec3::ZERO, 0.0, mask, || {
+            entities
+                .iter()
+                .map(|entity| hit_of(*entity, origin, Vec3::ZERO, 0.0))
+                .collect()
+        });
+        entities
     }
 
     /// The closest point on any collider within `max_distance` of `point`.
@@ -284,7 +343,48 @@ impl PhysicsQuery<'_> {
         max_distance: f32,
         filter: QueryFilter<'_>,
     ) -> Option<ClosestPointResult> {
-        self.queries().closest_point(point, max_distance, filter)
+        let mask = filter.recorded_mask();
+        let hit = self.queries().closest_point(point, max_distance, filter);
+        self.note_query(
+            RecordedQueryKind::Point,
+            point,
+            Vec3::ZERO,
+            max_distance,
+            mask,
+            || match hit {
+                Some(hit) => vec![hit_of(hit.entity, hit.point, hit.normal, hit.distance)],
+                None => Vec::new(),
+            },
+        );
+        hit
+    }
+
+    /// Records the query when the inbox is armed. `hits` runs only then, so a miss still records
+    /// and an idle recorder builds no hit list.
+    fn note_query(
+        &self,
+        kind: RecordedQueryKind,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter_mask: u32,
+        hits: impl FnOnce() -> Vec<QueryHit>,
+    ) {
+        let Some(inbox) = self.inbox.as_deref() else {
+            return;
+        };
+        if !inbox.queries_armed() {
+            return;
+        }
+        inbox.push_query(QueryRecord {
+            kind,
+            tag: "scene_query".to_owned(),
+            origin,
+            direction,
+            max_distance,
+            filter_mask,
+            hits: hits(),
+        });
     }
 
     /// The same queries over borrowed resources.
@@ -293,6 +393,15 @@ impl PhysicsQuery<'_> {
             world: &self.world,
             layers: self.layers.as_deref(),
         }
+    }
+}
+
+fn hit_of(entity: Entity, point: Vec3, normal: Vec3, distance: f32) -> QueryHit {
+    QueryHit {
+        entity: Some(entity),
+        point,
+        normal,
+        distance,
     }
 }
 

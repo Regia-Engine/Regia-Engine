@@ -99,6 +99,7 @@ impl FrameRenderer {
     /// Keys the frame's screen-space inputs, counts held frames, and decides what the AO, SSGI
     /// and SSR passes reuse; records the screen report's cache hit.
     pub(in crate::frame) fn screen_reuse(&mut self, inputs: &ScreenReuseInputs<'_>) -> ScreenReuse {
+        let _span = tracing::info_span!("screen_reuse").entered();
         let &ScreenReuseInputs {
             scene,
             draws,
@@ -137,9 +138,22 @@ impl FrameRenderer {
         let mut draw_sig = (draws.len() as u64)
             ^ self.visbuffer.sets_generation().rotate_left(32)
             ^ self.material_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut skin_content_key = 0u64;
         // Sky routing lives outside the material uniform: changing it under a stable material
         // key must also invalidate the held composite (ADR-10967).
         for draw in draws {
+            let palette = scene.meshes.get(draw.src).map_or(&[][..], |mesh| mesh.joints);
+            let palette_key = mesh_cache::skin_palette_content_key(palette);
+            // Keep each palette beside its draw, including folded and compute-skinned draws.
+            // Hashing a packed buffer alone would lose which object reads each span.
+            draw_sig = draw_sig.wrapping_mul(0x1000_0000_01b3).wrapping_add(palette_key);
+            if !palette.is_empty() {
+                skin_content_key = skin_content_key
+                    .wrapping_mul(0x1000_0000_01b3)
+                    .wrapping_add(draw.object)
+                    .wrapping_mul(0x1000_0000_01b3)
+                    .wrapping_add(palette_key);
+            }
             let sky = scene
                 .meshes
                 .get(draw.src)
@@ -297,6 +311,12 @@ impl FrameRenderer {
         self.screen_report = ScreenPassReport {
             screen_cache_hit: reuse_hit && !taau_frozen,
             ..ScreenPassReport::default()
+        };
+        self.screen_reuse_report = ScreenReuseReport {
+            skin_content_key,
+            held_frames: self.screen_hold,
+            gather_reuse: gather_reuse && !taau_frozen,
+            resolve_frozen: taau_frozen,
         };
         ScreenReuse {
             screen_space,

@@ -294,6 +294,10 @@ pub const BINARY_VERSION: &[(&str, usize, usize)] = &[
     ("baked-gi", 4, 4),
     // ADR-10974: the `.plantdyn.bin` header (`RPDY` and a little-endian u32).
     ("plantdyn-bin", 4, 4),
+    // ADR-14654: the `.rpman` header (`RPMF` and a little-endian u32).
+    ("pipeline-manifest", 4, 4),
+    // ADR-15324: the `.physrec` header (`RGPR` and a little-endian u32).
+    ("physrec", 4, 4),
 ];
 
 /// JSON formats whose version key is named after the format rather than `version` / `format_version`
@@ -307,6 +311,20 @@ pub const JSON_VERSION_KEY: &[(&str, &str)] = &[
     ("terrain-overview", "overview_descriptor"),
 ];
 
+/// Line-oriented text formats whose version is the number after a header word at the start of the file:
+/// `(format, prefix including the separating space)`.
+pub const TEXT_HEADER_VERSION: &[(&str, &str)] = &[
+    // ADR-14443: a `.feelrec` starts `regia-feel <version>`.
+    ("feel-recording", "regia-feel "),
+];
+
+/// The byte span of the digits right after `prefix` at the start of `text`, for [`TEXT_HEADER_VERSION`] formats.
+fn header_span(text: &str, prefix: &str) -> Option<(usize, usize)> {
+    let rest = text.strip_prefix(prefix)?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0).then_some((prefix.len(), prefix.len() + digits))
+}
+
 /// The byte span of the digits after the JSON key `"key"` (`"key": 12`), for [`JSON_VERSION_KEY`] formats.
 fn json_key_span(text: &str, key: &str) -> Option<(usize, usize)> {
     let quoted = format!("\"{key}\"");
@@ -319,9 +337,177 @@ fn json_key_span(text: &str, key: &str) -> Option<(usize, usize)> {
     (digits > 0).then_some((digits_at, digits_at + digits))
 }
 
+/// Skips ASCII JSON whitespace starting at `*i`.
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while matches!(bytes.get(*i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *i += 1;
+    }
+}
+
+/// Reads a JSON string literal starting at `*i`, returning `(start, end, unescaped)`.
+fn read_json_string(text: &str, i: &mut usize) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'"' => {
+                *i += 1;
+                return Some((start, *i, out));
+            }
+            b'\\' => {
+                *i += 1;
+                match *bytes.get(*i)? {
+                    b'"' => {
+                        out.push('"');
+                        *i += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        *i += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        *i += 1;
+                    }
+                    b'b' => {
+                        out.push('\u{0008}');
+                        *i += 1;
+                    }
+                    b'f' => {
+                        out.push('\u{000C}');
+                        *i += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        *i += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        *i += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        *i += 1;
+                    }
+                    b'u' => {
+                        *i += 1;
+                        let hex = text.get(*i..*i + 4)?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        *i += 4;
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let ch = text[*i..].chars().next()?;
+                out.push(ch);
+                *i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Skips one JSON value starting at `*i` so top-level object scanning ignores nested fields.
+fn skip_json_value(text: &str, i: &mut usize) -> Option<()> {
+    let bytes = text.as_bytes();
+    skip_json_ws(bytes, i);
+    match *bytes.get(*i)? {
+        b'"' => {
+            read_json_string(text, i)?;
+            Some(())
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *i < bytes.len() {
+                match bytes[*i] {
+                    b'"' => {
+                        read_json_string(text, i)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        *i += 1;
+                        if depth == 0 {
+                            return Some(());
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let start = *i;
+            while *i < bytes.len() && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                *i += 1;
+            }
+            (*i > start).then_some(())
+        }
+    }
+}
+
+/// Finds the top-level `"schema": "jewelry.build/<major>"` string literal in a JSON object,
+/// returning `(quote_start, quote_end, major)`. Pure `std` so every crate including this test
+/// helper stays independent of `serde_json` and `regia_configurator`.
+fn jewelry_build_schema_span(text: &str) -> Option<(usize, usize, u32)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'}') {
+            return None;
+        }
+        let (_, _, key) = read_json_string(text, &mut i)?;
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(bytes, &mut i);
+        if key == "schema" {
+            let (start, end, val) = read_json_string(text, &mut i)?;
+            let major_str = val.strip_prefix("jewelry.build/")?;
+            if major_str.is_empty()
+                || !major_str.bytes().all(|b| b.is_ascii_digit())
+                || (major_str.len() > 1 && major_str.starts_with('0'))
+            {
+                return None;
+            }
+            let major: u32 = major_str.parse().ok()?;
+            return Some((start, end, major));
+        }
+        skip_json_value(text, &mut i)?;
+        skip_json_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            _ => return None,
+        }
+    }
+}
+
 /// The version a file is at, when it can be read: the first `version` or `format_version` key of a text file
 /// (the format's own key for [`JSON_VERSION_KEY`] formats), or the header word of a binary one.
 pub fn version_of(format: &str, bytes: &[u8]) -> Option<u32> {
+    if format == "jewelry-build" {
+        let text = std::str::from_utf8(bytes).ok()?;
+        return jewelry_build_schema_span(text).map(|(_, _, major)| major);
+    }
     if let Some(&(_, at, width)) = BINARY_VERSION.iter().find(|(f, _, _)| *f == format) {
         let word = bytes.get(at..at + width)?;
         let mut le = [0u8; 4];
@@ -332,11 +518,19 @@ pub fn version_of(format: &str, bytes: &[u8]) -> Option<u32> {
     if let Some(&(_, key)) = JSON_VERSION_KEY.iter().find(|(f, _)| *f == format) {
         return json_key_span(text, key).map(|(a, b)| text[a..b].parse().unwrap_or(0));
     }
+    if let Some(&(_, prefix)) = TEXT_HEADER_VERSION.iter().find(|(f, _)| *f == format) {
+        return header_span(text, prefix).map(|(a, b)| text[a..b].parse().unwrap_or(0));
+    }
     version_span(text).map(|(a, b)| text[a..b].parse().unwrap_or(0))
 }
 
 /// `bytes` with its version set to `version`; `None` when the file has no version field to patch.
 pub fn with_version(format: &str, bytes: &[u8], version: u32) -> Option<Vec<u8>> {
+    if format == "jewelry-build" {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (start, end, _) = jewelry_build_schema_span(text)?;
+        return Some(format!("{}\"jewelry.build/{version}\"{}", &text[..start], &text[end..]).into_bytes());
+    }
     if let Some(&(_, at, width)) = BINARY_VERSION.iter().find(|(f, _, _)| *f == format) {
         let mut out = bytes.to_vec();
         out.get_mut(at..at + width)?
@@ -344,9 +538,11 @@ pub fn with_version(format: &str, bytes: &[u8], version: u32) -> Option<Vec<u8>>
         return Some(out);
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    let (a, b) = match JSON_VERSION_KEY.iter().find(|(f, _)| *f == format) {
-        Some(&(_, key)) => json_key_span(text, key)?,
-        None => version_span(text)?,
+    let header = TEXT_HEADER_VERSION.iter().find(|(f, _)| *f == format);
+    let (a, b) = match (JSON_VERSION_KEY.iter().find(|(f, _)| *f == format), header) {
+        (Some(&(_, key)), _) => json_key_span(text, key)?,
+        (None, Some(&(_, prefix))) => header_span(text, prefix)?,
+        (None, None) => version_span(text)?,
     };
     Some(format!("{}{version}{}", &text[..a], &text[b..]).into_bytes())
 }
@@ -672,9 +868,44 @@ mod tests {
     }
 
     #[test]
+    fn reads_and_patches_a_text_header_word() {
+        let t = b"regia-feel 1\nmeta version=7\n";
+        assert_eq!(version_of("feel-recording", t), Some(1));
+        let p = with_version("feel-recording", t, 2).expect("patches");
+        assert_eq!(p, b"regia-feel 2\nmeta version=7\n");
+        assert_eq!(version_of("feel-recording", b"regia-feel x\n"), None);
+    }
+
+    #[test]
     fn patches_a_binary_header() {
         let b = [b'F', b'L', b'M', b'P', 5, 0, 0, 0, 9];
         assert_eq!(version_of("lightmap", &b), Some(5));
         assert_eq!(with_version("lightmap", &b, 6).expect("patches")[4], 6);
+    }
+
+    #[test]
+    fn jewelry_build_version_is_the_schema_major() {
+        let text = br#"{"recipe":{"version":1},"schema":"jewelry.build/2"}"#;
+        assert_eq!(version_of("jewelry-build", text), Some(2));
+        let v1 = br#"{"schema":"jewelry.build/1","recipe":{"version":1}}"#;
+        assert_eq!(version_of("jewelry-build", v1), Some(1));
+        let escaped = br#"{"attrs":{"schema":"nested/9"},"schema":"jewelry.build\/1"}"#;
+        assert_eq!(version_of("jewelry-build", escaped), Some(1));
+        let unicode_escaped = br#"{"schema":"jewelry.build\u002f2"}"#;
+        assert_eq!(version_of("jewelry-build", unicode_escaped), Some(2));
+        assert_eq!(version_of("jewelry-build", br#"{"schema":"other/2"}"#), None);
+    }
+
+    #[test]
+    fn jewelry_build_future_probe_changes_schema_not_recipe() {
+        let bytes =
+            br#"{"attrs":{"schema":"shipping/path"},"recipe":{"version":1},"schema":"jewelry.build/2"}"#;
+        let patched = with_version("jewelry-build", bytes, 3).expect("schema major");
+        let text = std::str::from_utf8(&patched).expect("UTF-8");
+        assert!(text.contains(r#""recipe":{"version":1}"#));
+        assert!(text.contains(r#""attrs":{"schema":"shipping/path"}"#));
+        assert!(text.contains(r#""schema":"jewelry.build/3""#));
+        assert_eq!(version_of("jewelry-build", &patched), Some(3));
+        assert_eq!(version_of("jewelry-build", br#"{"schema":"other/2"}"#), None);
     }
 }

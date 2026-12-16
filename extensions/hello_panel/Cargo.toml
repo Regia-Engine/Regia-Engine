@@ -20,3 +20,9 @@ regia_framework = { path = "../../crates/regia_framework" }
 regia_ecs = { path = "../../crates/regia_ecs" }
 egui = "0.36.2"
 serde_json = "1"
+
+# Its own build root, so the engine's patch table does not apply: the same copies of naga and wgpu-hal
+# as the editor that loads it (ADR-12561, ADR-14772).
+[patch.crates-io]
+naga = { path = "../../vendor/naga" }
+wgpu-hal = { path = "../../vendor/wgpu-hal" }

@@ -613,7 +613,10 @@ fn agent_methods_load_paint_undo_and_save() {
             "editor.tileset_tile_edit",
             "editor.tileset_from_image",
             // The tileset editor's view state (ADR-12838).
-            "editor.tileset_editor"
+            "editor.tileset_editor",
+            // Tileset maintenance: atlas merge and cross-map remap (ADR-14153).
+            "editor.tileset_merge",
+            "editor.tileset_remap"
         ]
     );
     let _ = std::fs::remove_dir_all(dir);

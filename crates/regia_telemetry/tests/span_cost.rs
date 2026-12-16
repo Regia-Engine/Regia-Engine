@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What the optional frame-profiler layer (`regia::frame_profiler()`, the hitch event's CPU
-//! spans) costs per span on this machine; `do27_bench` prints spans per frame, so the product is
+//! spans) costs per span on this machine; `partner_bench` prints spans per frame, so the product is
 //! its per-frame cost. Prints only; timing assertions on shared machines flake.
 
 use std::time::Instant;

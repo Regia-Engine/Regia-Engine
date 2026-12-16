@@ -204,8 +204,32 @@ keys are `base`, `entry_levels`, `include`, `exclude`, `features`, `no_default_f
 [Texture tiers](../agents/texture-tiers.md)). The closure scan is heuristic: an asset that code loads through a computed path is not
 found, so list it in `include`. Each run restages from scratch (`content/` and `assets/` are cleared).
 
-**This is not obfuscation.** Profiles shrink the package; they do not hide or encrypt anything, and anyone
-can unpack a `.fpak`.
+**This is not obfuscation.** Profiles shrink the package; they do not hide anything, and packages are not
+encrypted unless the profile opts in with `encrypt_content = true` (anyone can unpack a plain `.fpak`).
+
+### Content encryption
+
+A build profile can opt in to seal its staged `.fpak` files so they cannot be opened with a plain archive
+tool (ADR-13430, ADR-14154). Encryption is **off by default** and opt-in per client profile (`[profiles.<name>]
+encrypt_content = true` in `Regia.toml`, or under **Project Settings → Packaging → Content encryption**).
+
+**What it protects, and what it does not.** The packaged game must open its own paks, so the key is built
+into the game executable. Anyone willing to take the executable apart can recover the key. A key shipped
+inside the game deters casual extraction of assets from a shipped build; it is not copy protection and not
+DRM.
+
+The 32-byte key (64 hex digits) lives outside the repository and is never written to a committed file or a
+log. `regia package` resolves it in this order:
+
+1. `REGIA_CONTENT_KEY` (64 hex digits, for CI secrets);
+2. `REGIA_CONTENT_KEY_FILE` (path to a key file outside the project and outside any Git repository);
+3. `<user config dir>/content-keys/<project id>.key` (created from **Project Settings → Packaging → Content
+   encryption → Generate key**, or `editor.content_encryption { op: "generate_key" }`; existing key files are
+   never overwritten).
+
+Server profiles (`target = "server"`) ignore `encrypt_content` and ship plaintext paks. The registry and
+loose raw assets stay plain. For the full key rules, runtime error codes, package-hygiene behavior and agent
+surface, see [Content encryption (agents)](../agents/content-encryption.md).
 
 Every shipping package (built-in `shipping` or a profile) is checked: it fails with a stray `.fpak`
 (anything but `content/base.fpak`) or editor content (a root-level `editor/`, `.regia/` or
@@ -326,15 +350,23 @@ Without a keystore, `--profile shipping` fails with an error: AGP 8 does not fal
 keystore for release builds, so the APK/AAB would be unsigned (and uninstallable). Build with
 `--profile dev` for a debug-signed APK, or configure the keystore above.
 
+Projects from `regia new` carry these four lines commented out under `[platforms.android]`; remove
+the `#` to sign with the environment variables. `regia doctor --platform android --project DIR`
+warns in its `release signing` row when the table has no keystore (`android_keystore_missing`),
+names an `env:` variable that is unset (`android_keystore_env_unset`), or resolves to a path that is
+not a file or is relative (`android_keystore_not_found`). Use an absolute keystore path: Gradle
+resolves a relative one inside the generated project.
+
 ## Crash reports and symbols
 
 When a game panics, the platform writes a self-contained crash report to `logs://crash-<timestamp>.txt`
 (panic message + backtrace, build identity, OS/GPU facts, the active level and frame count, and the
-last 200 log lines). An opt-in `regia_crash::CrashReporter` (`regia::crash`, umbrella `crash`
-feature) uploads pending reports — and a game-provided match log — to a configured endpoint on the
+last 200 log lines). An opt-in `regia_crash::CrashReporter` (`regia::crash`; a game turns on one
+feature, `regia = { ..., features = ["crash"] }`) uploads pending reports — and a game-provided match log — to a configured endpoint on the
 next start (retry/backoff, size cap, a consent flag; nothing is sent unless the game opts in).
-`https://` endpoints need `regia_crash`'s `tls` feature (ureq + rustls); without it `https://` is
-refused. A remote `http://` endpoint leaves uploads off unless the game sets `allow_cleartext`. See [Crash reports](../agents/crash-reports.md) for the
+The `crash` feature brings the `https://` transport (ureq + rustls with
+webpki-roots); a build that depends on `regia_crash` directly without its `tls` feature refuses
+`https://`. A remote `http://` endpoint leaves uploads off unless the game sets `allow_cleartext`. See [Crash reports](../agents/crash-reports.md) for the
 `diagnostics.crash_reports` method that lists/reads the local copies.
 
 Shipping builds strip the shipped binary but keep the debug symbols separately: `--profile shipping`
@@ -452,7 +484,8 @@ exe is a warning on the plain `shipping` profile and fails a named `[profiles.<n
 ## Windows: the Direct3D 12 shader compiler
 
 A Windows package ships `dxcompiler.dll` and `dxil.dll` next to the exe, so Direct3D 12 compiles with
-DXC (Shader Model 6) instead of falling back to FXC, which cannot compile every engine shader. Download
+DXC (Shader Model 6) instead of falling back to FXC (Shader Model 5.1), whose cold shader compilation
+is much slower (ADR-14544). Download
 the DirectX Shader Compiler release zip from
 <https://github.com/microsoft/DirectXShaderCompiler/releases>, unzip it on the build host and set
 `REGIA_DXC_DIR` to the unzipped folder (on a Windows host with the Windows SDK installed, its
@@ -593,6 +626,15 @@ DXVK translation is involved. Ship the native Linux depot; Proton is the player'
 `depot_build_<depotid>.vdf`, and `game_actions_<appid>.vdf` when the project has
 `config/input.ron`) under `<out>/steam`. Publish with `regia steam upload` — see
 [Steam](steam.md).
+
+Before the cook, `--steam` reads the game's resolved Cargo features (`cargo metadata`, with the
+profile's `--features` and `--no-default-features`) and refuses a build that would ship without
+the Steamworks client. `regia package --json` reports the refusal as `error.code`:
+
+| `error.code` | When | Fix |
+|---|---|---|
+| `steam_without_steamworks` | the game resolves `regia_steam` without its `steamworks` feature, or has no `regia_steam` | `regia = { ..., features = ["steamworks"] }`, or `--allow-steam-stub` to package the stub on purpose |
+| `steam_sdk_location_unset` | `steamworks` is on but `STEAM_SDK_LOCATION` is unset | point `STEAM_SDK_LOCATION` at the unpacked Steamworks SDK |
 
 ## Steam Deck
 

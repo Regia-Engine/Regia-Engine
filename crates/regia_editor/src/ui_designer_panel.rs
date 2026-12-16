@@ -611,7 +611,10 @@ fn toolbar(
             result = doc.save(target).map(|_| ());
         }
         if let Some(p) = &doc.path {
-            ui.label(p.display().to_string());
+            let text = p.display().to_string();
+            // Truncate so a deep file path cannot widen the panel past the viewport clip rect
+            // and push the inspector column off-screen.
+            ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
         }
         if let Err(e) = result {
             designer.error = Some(e.to_string());
@@ -989,6 +992,14 @@ fn preview_view(
             &mut doc.preview.pseudo,
             tr!("ed-ui-designer-panel-pseudo", "Pseudo"),
         );
+        ui.checkbox(
+            &mut doc.preview.measure_repeat_rows,
+            tr!("ed-ui-designer-panel-measure-rows", "Measure rows"),
+        )
+        .on_hover_text(tr!(
+            "ed-ui-designer-panel-measure-repeat-rows-hint",
+            "Measure each auto-height list repeat row from its sample content (preview only)"
+        ));
         ui.add_enabled_ui(!runtime.interactive, |ui| {
             ui.checkbox(&mut state.themed, tr!("ed-ui-designer-panel-themed", "Themed"))
                 .on_hover_text(tr!(
@@ -1013,10 +1024,12 @@ fn preview_view(
                 "ed-ui-designer-panel-sample-items-each-repeat-node",
                 "Sample items each repeat node shows"
             ));
-        if state.themed {
-            theme_picker(ui, doc, state);
-        }
     });
+    // Own row: a combo inside horizontal_wrapped nests another horizontal, so the button's rect
+    // can sit outside the column clip and a click never opens the menu.
+    if state.themed {
+        theme_picker(ui, doc, state);
+    }
     size_rows(ui, doc, error);
     preview_scale_rows(ui, &mut doc.preview);
     if let Some(project) = project {
@@ -2244,7 +2257,13 @@ fn widget_rows(ui: &mut egui::Ui, widget: &regia_ui::authoring::WidgetDef) -> Ve
                         });
                     }
                     FieldType::Choice(words) => {
-                        let before = current.as_str().unwrap_or_default().to_owned();
+                        // A `named("…")` filter is an object; it shows as its variant, and the
+                        // name is edited on the `filter_name` row.
+                        let before = current
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| current.as_object().and_then(|m| m.keys().next().cloned()))
+                            .unwrap_or_default();
                         let mut chosen = before.clone();
                         egui::ComboBox::from_id_salt(id)
                             .selected_text(chosen.clone())
@@ -2281,9 +2300,12 @@ fn widget_rows(ui: &mut egui::Ui, widget: &regia_ui::authoring::WidgetDef) -> Ve
                             out.push((key, value));
                         }
                     }
-                    FieldType::Text | FieldType::TextList | FieldType::Json => {
+                    FieldType::Text | FieldType::TextList | FieldType::IndexList | FieldType::Json => {
                         let shown = match (field.ty, &current) {
                             (FieldType::Text, Value::String(t)) => t.clone(),
+                            (FieldType::IndexList, Value::Array(items)) => {
+                                items.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")
+                            }
                             (FieldType::TextList, Value::Array(items)) => items
                                 .iter()
                                 .filter_map(Value::as_str)
@@ -2303,6 +2325,12 @@ fn widget_rows(ui: &mut egui::Ui, widget: &regia_ui::authoring::WidgetDef) -> Ve
                                     v.split(',')
                                         .map(str::trim)
                                         .filter(|t| !t.is_empty())
+                                        .collect::<Vec<_>>()
+                                )),
+                                // Comma-separated row indices; a word that is not one is dropped.
+                                FieldType::IndexList => Some(json!(
+                                    v.split(',')
+                                        .filter_map(|t| t.trim().parse::<u64>().ok())
                                         .collect::<Vec<_>>()
                                 )),
                                 _ => serde_json::from_str::<Value>(&v).ok(),
@@ -3755,26 +3783,28 @@ fn slot_rows(
         let content = stored.cloned().unwrap_or_default();
         let summary = slot_summary(stored.map(Vec::as_slice));
         let mut set = None;
+        // Place the drop target on its own truncated row above Set and Clear so a long slot
+        // summary or a narrow inspector column cannot push Clear past the column clip rect.
+        let target = ui
+            .add(egui::Button::selectable(false, format!("{slot}: {summary}")).truncate())
+            .interact(egui::Sense::click_and_drag())
+            .on_hover_text(tr!(
+                "ed-ui-designer-panel-drop-a-palette-chip-here",
+                "Drop a palette chip here to add it to the slot"
+            ));
+        #[cfg(test)]
+        test_rect(ui, &format!("slot-row:{slot}"), target.rect);
+        if target.dnd_hover_payload::<PaletteNode>().is_some() {
+            drop_marker(ui, target.rect, DropZone::Into);
+        }
+        if let Some(chip) = release_payload::<PaletteNode>(&target)
+            && let Some(added) = preset(chip.0)
+        {
+            let mut next = content.clone();
+            next.push(added);
+            set = Some(Some(next));
+        }
         ui.horizontal(|ui| {
-            let target = ui
-                .selectable_label(false, format!("{slot}: {summary}"))
-                .interact(egui::Sense::click_and_drag())
-                .on_hover_text(tr!(
-                    "ed-ui-designer-panel-drop-a-palette-chip-here",
-                    "Drop a palette chip here to add it to the slot"
-                ));
-            #[cfg(test)]
-            test_rect(ui, &format!("slot-row:{slot}"), target.rect);
-            if target.dnd_hover_payload::<PaletteNode>().is_some() {
-                drop_marker(ui, target.rect, DropZone::Into);
-            }
-            if let Some(chip) = release_payload::<PaletteNode>(&target)
-                && let Some(added) = preset(chip.0)
-            {
-                let mut next = content.clone();
-                next.push(added);
-                set = Some(Some(next));
-            }
             let combo = egui::ComboBox::from_id_salt(("ui-designer-slot", slot.as_str()))
                 .selected_text(tr!("ed-ui-designer-panel-set-2", "Set…"))
                 .show_ui(ui, |ui| {
@@ -6332,6 +6362,94 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A deep document path in the toolbar and a long slot summary must not push Clear past the
+    /// inspector column clip rect, and a repeated egui pass on release must apply Clear once.
+    #[test]
+    fn an_empty_slot_clears_with_a_long_document_path_and_double_pass() {
+        let dir = regia_test_utils::unique_temp_dir("ui-designer-panel-long-path-slot");
+        let deep = dir
+            .join("workspace-segment-alpha-0123456789")
+            .join("workspace-segment-beta-0123456789")
+            .join("workspace-segment-gamma-0123456789")
+            .join("workspace-segment-delta-0123456789");
+        let ui_dir = deep.join("assets/ui");
+        std::fs::create_dir_all(&ui_dir).expect("mkdir");
+        std::fs::write(
+            ui_dir.join("card.ui.ron"),
+            r#"(version: 11, component: (slots: ["badge"]), root: (name: "Card", children: [(name: "Badge", slot: "badge", children: [(name: "DefaultBadge")])]))"#,
+        )
+        .expect("write component");
+        let hud = ui_dir.join("hud.ui.ron");
+        std::fs::write(
+            &hud,
+            r#"(version: 11, root: (name: "Hud", children: [(use: "ui/card.ui.ron", name: "C1")]))"#,
+        )
+        .expect("write hud");
+        assert!(hud.display().to_string().len() > 200);
+        let mut designer = UiDesigner::default();
+        designer.open(&hud).expect("open");
+        let (designer, out) = agent(
+            designer,
+            "editor.ui_designer_set_instance_slot",
+            json!({ "node": "#C1", "slot": "badge", "content": [] }),
+        );
+        assert_eq!(out["nodes"], 0);
+        let mut panel = Panel {
+            ctx: egui::Context::default(),
+            designer,
+            state: UiDesignerPanelState::default(),
+            runtime: Default::default(),
+        };
+        panel.doc().select(Some(vec![0])).expect("select");
+        panel.frame(Vec::new());
+        let clear_rect = panel.rect("slot-clear:badge");
+        assert!(
+            clear_rect.right() <= WINDOW.x,
+            "Clear must stay inside the viewport clip rect: {clear_rect:?}"
+        );
+        let undo = panel.doc().undo_len();
+        let pos = clear_rect.center();
+        panel.hover(pos);
+        panel.button(pos, true);
+        let mut passes = 0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW)),
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = panel.ctx.run_ui(raw, |ui| {
+            passes += 1;
+            if passes == 1 {
+                ui.ctx().request_discard("test: repeated layout pass on clear");
+            }
+            draw(
+                ui,
+                &mut panel.designer,
+                &mut panel.state,
+                &mut panel.runtime,
+                None,
+                None,
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(passes, 2);
+        assert!(panel.designer.error.is_none(), "{:?}", panel.designer.error);
+        assert!(
+            panel.doc().file().root.children[0].slots.is_empty(),
+            "Clear removes the empty entry"
+        );
+        assert_eq!(panel.doc().undo_len(), undo + 1, "one undo step");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn w12_aspect_row_is_keyboard_operable() {
         let ctx = egui::Context::default();
@@ -6746,14 +6864,14 @@ mod tests {
         std::fs::create_dir_all(&ui_dir).expect("mkdir");
         std::fs::write(
             ui_dir.join("bar.ui.ron"),
-            r#"(version: 12, component: (params: [(name: "label", type: string, default: "HP", targets: [(node: "Label", property: text)])]), root: (name: "Bar", children: [(name: "Label", text: (spans: ["HP"]))]))"#,
+            r#"(version: 13, component: (params: [(name: "label", type: string, default: "HP", targets: [(node: "Label", property: text)])]), root: (name: "Bar", children: [(name: "Label", text: (spans: ["HP"]))]))"#,
         )
         .expect("write component");
         let hud = ui_dir.join("hud.ui.ron");
         std::fs::write(
             &hud,
             r#"(
-    version: 12,
+    version: 13,
     root: (
         name: "Hud",
         children: [

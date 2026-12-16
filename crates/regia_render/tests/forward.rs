@@ -276,7 +276,7 @@ fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> st
 /// Base-colour texture bytes are sRGB (glTF 2.0 § 3.9.2): a texel of byte 60 must
 /// shade like an untextured material whose linear base colour is that byte
 /// decoded (≈ 0.045), not like byte 60 read as linear (≈ 0.235, 5× too bright).
-/// This is the "bleached textures" bug DO27 measured: charcoal rendered tan.
+/// This is the "bleached textures" bug a partner game measured: charcoal rendered tan.
 #[test]
 fn albedo_texture_bytes_are_decoded_as_srgb() {
     const BYTE: u8 = 60;

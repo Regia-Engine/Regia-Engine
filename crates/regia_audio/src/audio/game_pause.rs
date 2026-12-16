@@ -3,7 +3,11 @@
 //! voice on a game bus holds in place and resumes where it stopped.
 //!
 //! [`Audio::set_game_paused`] is called by the `AudioSync` system every frame with
-//! `Time::paused`. Entering the pause holds every live voice whose bus is not exempt
+//! `Time::paused` while the pause source is [`GamePauseSource::Time`] (the default). With
+//! [`GamePauseSource::Host`] the system leaves the pause alone and the host sets it, so a hold
+//! the host set survives frames where `Time::paused` is false (ADR-14509).
+//!
+//! Entering the pause holds every live voice whose bus is not exempt
 //! ([`Audio::set_pause_exempt_buses`], default `Ui` and `Music`): the handle pauses with the
 //! declick fade and the voice is marked [`VoiceEntry::held`](crate::VoiceEntry::held). A
 //! voice that starts on a frozen bus while paused is held on the frame it starts. Leaving the pause
@@ -29,11 +33,36 @@ pub const GAME_PAUSE_FADE: Duration = Duration::from_millis(10);
 /// and the soundtrack.
 pub const DEFAULT_PAUSE_EXEMPT_BUSES: [&str; 2] = ["Ui", "Music"];
 
+/// Who drives the gameplay pause of the mixer ([`Audio::set_game_pause_source`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GamePauseSource {
+    /// The `AudioSync` system writes `Time::paused` into [`Audio::set_game_paused`] every frame.
+    #[default]
+    Time,
+    /// The host calls [`Audio::set_game_paused`] itself; `Time::paused` neither sets nor
+    /// releases the pause. For a game whose simulation pause and audio pause differ (a pause
+    /// menu over a networked match that keeps simulating, or a sim paused while audio plays).
+    Host,
+}
+
+impl GamePauseSource {
+    /// Stable snake-case name (agent protocol: `play.freeze_state` `audio.pause_source`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Time => "time",
+            Self::Host => "host",
+        }
+    }
+}
+
 /// The gameplay-pause state of the mixer.
 #[derive(Debug, Clone)]
 pub(crate) struct GamePauseState {
-    /// `Time::paused` as of the last [`Audio::set_game_paused`].
+    /// The pause as of the last [`Audio::set_game_paused`].
     pub(crate) paused: bool,
+    /// Who sets [`Self::paused`].
+    pub(crate) source: GamePauseSource,
     /// Buses (with their child buses) that keep playing while paused.
     pub(crate) exempt: Vec<String>,
     /// Voices held by the current pause, counted since start.
@@ -44,6 +73,7 @@ impl Default for GamePauseState {
     fn default() -> Self {
         Self {
             paused: false,
+            source: GamePauseSource::Time,
             exempt: DEFAULT_PAUSE_EXEMPT_BUSES
                 .iter()
                 .map(|bus| (*bus).to_owned())
@@ -54,7 +84,22 @@ impl Default for GamePauseState {
 }
 
 impl Audio {
-    /// Sets the gameplay pause (`Time::paused`; the `AudioSync` system calls this every frame).
+    /// Sets who drives the gameplay pause. [`GamePauseSource::Time`] (the default): the
+    /// `AudioSync` system copies `Time::paused` into [`Self::set_game_paused`] every frame.
+    /// [`GamePauseSource::Host`]: the system stops writing it and the pause stays as the host
+    /// last set it. Switching keeps the current pause; under `Time` the next frame overwrites it.
+    pub fn set_game_pause_source(&mut self, source: GamePauseSource) {
+        self.game_pause.source = source;
+    }
+
+    /// Who drives the gameplay pause ([`Self::set_game_pause_source`]).
+    #[must_use]
+    pub fn game_pause_source(&self) -> GamePauseSource {
+        self.game_pause.source
+    }
+
+    /// Sets the gameplay pause. Under [`GamePauseSource::Time`] the `AudioSync` system calls this
+    /// every frame with `Time::paused`; under [`GamePauseSource::Host`] only the host does.
     /// Paused: every voice on a bus the pause freezes holds in place (declick fade). Unpaused: the
     /// held voices resume from where they stopped. Calling it again while paused holds the voices
     /// that started since.

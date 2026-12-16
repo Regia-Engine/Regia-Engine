@@ -315,3 +315,36 @@ fn fixed_ground_is_only_fixed_bodies() {
         "only excluded bodies"
     );
 }
+
+/// A compound target has nonzero components on all three joint axes. Its stored motor
+/// coordinates must lead the unloaded body to that same orientation.
+#[test]
+fn the_drive_reaches_a_compound_rotation_without_load() {
+    let mut app = app();
+    app.insert_resource(regia_physics::PhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    let body = arm(&mut app);
+    run(&mut app, 2);
+    let target = Quat::from_rotation_z(0.8) * Quat::from_rotation_x(0.6) * Quat::from_rotation_y(-0.5);
+    let command = JointDrive {
+        target,
+        kp: 400.0,
+        kd: 40.0,
+        max_torque: Vec3::splat(1000.0),
+    };
+    for _ in 0..300 {
+        set_joint_drive(
+            &mut app.world_mut().resource_mut::<PhysicsWorld>(),
+            body,
+            Some(command),
+        );
+        app.update();
+    }
+    let error = rotation(&app, body).angle_between(target);
+    assert!(
+        error < 0.01,
+        "unloaded compound drive missed its target by {error} rad"
+    );
+}

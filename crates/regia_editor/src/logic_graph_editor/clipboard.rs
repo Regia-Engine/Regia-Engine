@@ -31,6 +31,28 @@ impl kit::Editor for LogicEditor {
         self.doc.nodes.iter().map(|(&id, node)| (id, node.pos)).collect()
     }
 
+    fn connections(&self) -> Vec<(NodeId, NodeId)> {
+        self.doc.wires.iter().map(|(&from, &to)| (from, to)).collect()
+    }
+
+    fn move_nodes(world: &mut World, positions: BTreeMap<NodeId, kit::Point>) -> Result<(), String> {
+        let ops: Vec<_> = positions
+            .into_iter()
+            .map(|(node, at)| LogicOp::MoveNode { node, at })
+            .collect();
+        super::edit(world, &kit::arrange_label(), None, &ops)
+            .map(|_| ())
+            .map_err(|err| err.error.message)
+    }
+
+    fn primary_selection(&self) -> Option<NodeId> {
+        self.selected
+    }
+
+    fn restore_primary_selection(&mut self, primary: Option<NodeId>) {
+        self.selected = primary;
+    }
+
     fn selected(&self) -> BTreeSet<NodeId> {
         kit::choose(&self.ui.clipboard_selection, self.selected.as_ref())
     }

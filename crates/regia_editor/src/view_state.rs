@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The editor's view state per project (`<project>/.regia/editor_view.ron`, ADR-7275): File ▸
-//! Recent, and per level the perspective camera, the orthographic panes' cameras (format version
-//! 2, ADR-12507), the camera bookmarks, the Outliner locks and the layer locks (ADR-7792).
+//! Recent, and per level the perspective camera, the viewport layout, active pane and per-pane
+//! view state (view kind, camera pose, orthographic zoom, field of view, view mode, quality preset
+//! and show flags; format version 2, ADR-12507, ADR-14089), the camera bookmarks, the Outliner
+//! locks and the layer locks (ADR-7792).
 //!
 //! The editor-viewport work item (ADR-7204) kept all of these for the session only. [`tick`] (in `Last`)
 //! now loads the file once per project and seeds [`RecentLevels`] from it; when a level opens it
@@ -49,7 +51,8 @@ use crate::views::CameraBookmarks;
 /// The view state file, relative to the project root.
 pub const VIEW_STATE_FILE: &str = ".regia/editor_view.ron";
 
-/// Current version of `editor_view.ron` (2: each level keeps its orthographic panes' cameras).
+/// Current version of `editor_view.ron` (2: each level keeps its viewport layout, active pane and
+/// per-pane view state; ADR-12507, ADR-14089).
 pub const VIEW_STATE_FORMAT_VERSION: u32 = 2;
 
 /// Frames between two writes of a changed state (orbiting the camera does not write every frame).
@@ -136,21 +139,38 @@ pub struct LevelView {
     /// The 2D view's guides (ADR-7853); not written when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub guides_2d: Vec<Guide2dPose>,
-    /// The orthographic panes' cameras by pane index (0-3) of the viewport layout (format version
-    /// 2); not written when there are none. Perspective panes share [`Self::camera`].
+    /// The viewport pane layout (`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`,
+    /// Foundation F2 / ADR-14089); absent when not saved (v1 and early v2 files).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// The focused pane index (0-3, ADR-14089); absent when not saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_pane: Option<u8>,
+    /// Per-pane view state by pane index (0-3) of the viewport layout (format version 2,
+    /// ADR-12507, Foundation F2 / ADR-14089); not written when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub panes: BTreeMap<u8, PaneView>,
 }
 
-/// One orthographic pane's camera as the file stores it. It is restored only into a pane that
-/// shows the same view `kind` when the level opens.
+/// One viewport pane's view state as the file stores it (Foundation F2: NAV-02, VPD-02,
+/// ADR-14089): view kind, camera pose (including orthographic zoom and per-pane field of view),
+/// view mode, quality preset and non-default show flags.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PaneView {
-    /// The pane's view ([`crate::views::ViewKind::name`]: `top`, `front`, `side`, `bottom`,
-    /// `back` or `opposite_side`).
+    /// The pane's view ([`crate::views::ViewKind::name`]: `perspective`, `top`, `front`, `side`,
+    /// `bottom`, `back` or `opposite_side`).
     pub kind: String,
-    /// The pane's camera.
+    /// The pane's camera pose (orbit target, distance / ortho zoom, yaw, pitch, speed, fov_deg).
     pub camera: CameraPose,
+    /// The pane's view mode ([`crate::views::ViewMode::name`]); absent means `"lit"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_mode: Option<String>,
+    /// The pane's quality preset ([`crate::views::ViewportQuality::name`]); absent means `"editor"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// Show flags that differ from [`crate::views::ShowFlags::default`]; empty when default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub show: BTreeMap<String, bool>,
 }
 
 /// One 2D guide as the file stores it: `vertical` (else horizontal) at `at` level units.
@@ -461,7 +481,7 @@ fn capture(
         .map(|locks| locks.locked.iter().cloned().collect())
         .unwrap_or_default();
     let guides_2d = crate::mode2d::guides::saved_guides(world);
-    let panes = pane_views(world);
+    let (layout, active_pane, panes) = pane_views(world);
     LevelView {
         camera,
         bookmarks,
@@ -470,48 +490,115 @@ fn capture(
         isolated: isolated.into_iter().collect(),
         locked_layers,
         guides_2d,
+        layout,
+        active_pane,
         panes,
     }
 }
 
-/// The orthographic panes' cameras of the viewport layout, by pane index.
-fn pane_views(world: &World) -> BTreeMap<u8, PaneView> {
+/// The viewport layout name, active pane index, and per-pane view state records (indices 0-3)
+/// captured from the world's [`crate::views::ViewportLayout`].
+fn pane_views(world: &World) -> (Option<String>, Option<u8>, BTreeMap<u8, PaneView>) {
     let Some(layout) = world.get_resource::<crate::views::ViewportLayout>() else {
-        return BTreeMap::new();
+        return (None, None, BTreeMap::new());
     };
-    (0u8..)
-        .zip(layout.panes.iter())
-        .filter(|(_, pane)| pane.kind.is_ortho())
-        .map(|(index, pane)| {
+    let panes = (0u8..4)
+        .map(|index| {
+            let idx = usize::from(index);
+            let (kind, camera) = layout.pane_camera(world, idx);
+            let display = layout.display(idx);
+            let view_mode = (display.view_mode != crate::views::ViewMode::default())
+                .then(|| display.view_mode.name().to_owned());
+            let quality = (display.quality != crate::views::ViewportQuality::default())
+                .then(|| display.quality.name().to_owned());
+            let show = display.show.diff_from_default();
             (
                 index,
                 PaneView {
-                    kind: pane.kind.name().to_owned(),
-                    camera: CameraPose::of(&pane.camera),
+                    kind: kind.name().to_owned(),
+                    camera: CameraPose::of(&camera),
+                    view_mode,
+                    quality,
+                    show,
                 },
             )
         })
-        .collect()
+        .collect();
+    (
+        Some(layout.layout_name().to_owned()),
+        Some(layout.active_pane() as u8),
+        panes,
+    )
 }
 
-/// Puts the saved orthographic cameras back into the panes that show the same view; a pane of
-/// another kind, or a pose that is not valid, keeps its camera. Each pane keeps its clip planes.
-fn restore_panes(world: &mut World, panes: &BTreeMap<u8, PaneView>) {
-    let Some(mut layout) = world.get_resource_mut::<crate::views::ViewportLayout>() else {
-        return;
-    };
-    for (index, saved) in panes {
-        let Some(pane) = layout.panes.get_mut(usize::from(*index)) else {
+/// Restores the saved pane layout, active pane, and every saved pane's kind, camera pose,
+/// orthographic zoom, field of view, view mode, quality preset and show flags. Session clip
+/// planes are preserved; invalid values are ignored.
+fn restore_panes(world: &mut World, view: &LevelView) {
+    let mut layout = world
+        .remove_resource::<crate::views::ViewportLayout>()
+        .unwrap_or_default();
+    if let Some(name) = view.layout.as_deref() {
+        let _ = layout.set_layout_name(name);
+    }
+    if let Some(active) = view.active_pane.filter(|&i| i < 4) {
+        let index = usize::from(active);
+        layout.active = if layout.quad && index >= layout.split.pane_count() {
+            0
+        } else {
+            index
+        };
+    }
+    let mut restored_pane0_perspective = false;
+    for (index, saved) in &view.panes {
+        let idx = usize::from(*index);
+        let Some(pane) = layout.panes.get_mut(idx) else {
             continue;
         };
-        if !pane.kind.is_ortho() || pane.kind.name() != saved.kind {
+        let Some(kind) = crate::views::ViewKind::from_name(&saved.kind) else {
+            continue;
+        };
+        if (idx == 0) != (kind == crate::views::ViewKind::Perspective) {
             continue;
         }
+        pane.kind = kind;
         if let Some(mut camera) = saved.camera.camera() {
-            (camera.near, camera.far) = (pane.camera.near, pane.camera.far);
-            pane.camera = camera;
+            if idx == 0 && kind == crate::views::ViewKind::Perspective {
+                if let Some(current) = world.get_resource::<EditorCamera>() {
+                    (camera.near, camera.far) = (current.near, current.far);
+                } else {
+                    (camera.near, camera.far) = (pane.camera.near, pane.camera.far);
+                }
+                if let Some(mut eases) = world.get_resource_mut::<CameraEases>() {
+                    eases.moves.remove(&MAIN_CAMERA);
+                }
+                pane.camera = camera.clone();
+                world.insert_resource(camera);
+                restored_pane0_perspective = true;
+            } else {
+                (camera.near, camera.far) = (pane.camera.near, pane.camera.far);
+                pane.camera = camera;
+            }
         }
+        pane.display.view_mode = saved
+            .view_mode
+            .as_deref()
+            .and_then(crate::views::ViewMode::from_name)
+            .unwrap_or_default();
+        pane.display.quality = saved
+            .quality
+            .as_deref()
+            .and_then(crate::views::ViewportQuality::from_name)
+            .unwrap_or_default();
+        pane.display.show = crate::views::ShowFlags::from_overrides(&saved.show);
     }
+    if !restored_pane0_perspective
+        && layout.panes[0].kind == crate::views::ViewKind::Perspective
+        && let Some(editor_cam) = world.get_resource::<EditorCamera>()
+    {
+        layout.panes[0].camera = editor_cam.clone();
+    }
+    world.insert_resource(layout);
 }
 
 /// Locks the entities of `guids` that exist; returns the ones not found.
@@ -533,7 +620,8 @@ fn apply_locks(world: &mut World, guids: &BTreeSet<Guid>) -> BTreeSet<Guid> {
     left
 }
 
-/// Restores `view` into the world: the camera (any eased move stops), the bookmarks, the locks.
+/// Restores `view` into the world: the camera (any eased move stops), bookmarks, layer locks, 2D
+/// guides, viewport layout and per-pane view state, and entity locks.
 fn restore(world: &mut World, view: &LevelView) -> BTreeSet<Guid> {
     if let Some(mut camera) = view.camera.as_ref().and_then(CameraPose::camera) {
         // The session's clip planes stay (ADR-7755): the saved pose has none.
@@ -557,7 +645,7 @@ fn restore(world: &mut World, view: &LevelView) -> BTreeSet<Guid> {
         locked: view.locked_layers.iter().cloned().collect(),
     });
     crate::mode2d::guides::restore_guides(world, &view.guides_2d);
-    restore_panes(world, &view.panes);
+    restore_panes(world, view);
     apply_locks(world, &view.locked.iter().copied().collect())
 }
 
@@ -752,10 +840,19 @@ fn view_state(
                     "locked": view.locked.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     "hidden": view.hidden.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     "isolated": view.isolated.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "layout": view.layout,
+                    "active_pane": view.active_pane,
                     "panes": view
                         .panes
                         .iter()
-                        .map(|(index, pane)| json!({ "pane": index, "kind": pane.kind, "camera": pose_json(&pane.camera) }))
+                        .map(|(index, pane)| json!({
+                            "pane": index,
+                            "kind": pane.kind,
+                            "camera": pose_json(&pane.camera),
+                            "view_mode": pane.view_mode.as_deref().unwrap_or("lit"),
+                            "quality": pane.quality.as_deref().unwrap_or("editor"),
+                            "show": pane.show,
+                        }))
                         .collect::<Vec<_>>(),
                 }),
             )
@@ -783,12 +880,13 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
             name: "editor.view_state",
             tool: "view_state",
             description: "The view state the editor keeps per project in .regia/editor_view.ron (ADR-7275): File \
-                Recent, and per level the perspective camera, the orthographic panes' cameras (by pane \
-                index, format version 2, ADR-12507), the camera bookmarks and the locked entities (by \
+                Recent, and per level the perspective camera, the viewport layout, the active pane, every pane's \
+                view state (kind, camera pose/zoom/fov, view mode, quality preset and non-default show flags; \
+                format version 2, ADR-12507, ADR-14089), the camera bookmarks and the locked entities (by \
                 EntityGuid). Restored when a level opens; written when it changed (at most every 60 \
                 frames), when another level opens and on exit.",
             params: &[],
-            result: "{ file, exists, level, recent, levels: { <path>: { camera, bookmarks: [{slot, camera}], locked: [guid], hidden: [guid], isolated: [guid], panes: [{pane, kind, camera}] } }, dirty, read_only, writes, error }",
+            result: "{ file, exists, level, recent, levels: { <path>: { camera, bookmarks: [{slot, camera}], locked: [guid], hidden: [guid], isolated: [guid], layout, active_pane, panes: [{pane, kind, camera, view_mode, quality, show}] } }, dirty, read_only, writes, error }",
             mutating: false,
             permission: Permission::Read,
         },
@@ -1135,11 +1233,16 @@ mod tests {
                     vertical: true,
                     at: 48.0,
                 }],
+                layout: Some("side_by_side".into()),
+                active_pane: Some(1),
                 panes: BTreeMap::from([(
                     1,
                     PaneView {
                         kind: "top".into(),
                         camera: pose(0.0),
+                        view_mode: Some("wireframe_only".into()),
+                        quality: Some("desktop_low".into()),
+                        show: BTreeMap::from([("colliders".into(), true)]),
                     },
                 )]),
             },
@@ -1296,9 +1399,6 @@ mod tests {
         (world, [parent, child, other])
     }
 
-    /// ADR-7770 (P-085, P-091): H hides in the editor only (a child under a hidden parent too),
-    /// never as an undo step and never dirtying; the hide and an isolate survive a restart through
-    /// `editor_view.ron`, and Shift+H after the restart still restores what the isolate hid.
     #[test]
     fn orthographic_pane_cameras_survive_a_restart_and_a_version_1_file_keeps_its_camera() {
         let root = regia_test_utils::unique_temp_dir("view-panes");
@@ -1311,6 +1411,7 @@ mod tests {
             let mut layout = world.resource_mut::<crate::views::ViewportLayout>();
             layout.panes[1].camera.target = Vec3::new(7.0, 0.0, -3.0);
             layout.panes[1].camera.distance = 42.0;
+            layout.panes[2].camera.distance = 31.0;
             layout.panes[2].camera.near = 0.5;
         }
         flush(&mut world);
@@ -1320,11 +1421,13 @@ mod tests {
             "{text}"
         );
 
-        // A restart in which pane 3 shows another view: only matching kinds are restored.
+        // A restart in which pane 2 starts on another view: ADR-14089 restores each pane's saved
+        // view kind and camera pose while preserving session clip planes.
         let (mut world, _) = hide_world(&root, guids);
         world.insert_resource(EditorCamera::default());
         let mut layout = crate::views::ViewportLayout::default();
         layout.panes[2].kind = crate::views::ViewKind::Back;
+        layout.panes[2].camera.near = 0.75;
         layout.panes[1].camera.near = 0.25;
         world.insert_resource(layout);
         tick(&mut world);
@@ -1336,8 +1439,17 @@ mod tests {
             "the pane keeps its clip planes"
         );
         assert_eq!(
-            layout.panes[2].camera.distance, 20.0,
-            "a pane of another kind keeps its camera"
+            layout.panes[2].kind,
+            crate::views::ViewKind::Front,
+            "the saved view kind is restored"
+        );
+        assert_eq!(
+            layout.panes[2].camera.distance, 31.0,
+            "the saved camera pose is restored alongside its view kind"
+        );
+        assert_eq!(
+            layout.panes[2].camera.near, 0.75,
+            "the pane keeps its session clip planes"
         );
 
         // A version 1 file (no pane cameras) reads with its perspective camera kept.
@@ -1364,6 +1476,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A version 2 file written before ADR-14089 (no `layout`, `active_pane`, `view_mode`,
+    /// `quality` or `show` fields) loads unchanged with all new fields defaulted.
+    #[test]
+    fn pre_adr_14089_v2_file_loads_unchanged() {
+        let root = regia_test_utils::unique_temp_dir("view-v2-pre-adr-14089");
+        let guids = [Guid::new_random(), Guid::new_random(), Guid::new_random()];
+        let level = "assets/maps/a.level.ron";
+        std::fs::create_dir_all(root.join(".regia")).expect(".regia");
+        let pre_v2 = format!(
+            r#"(
+    format_version: 2,
+    recent_levels: ["{level}"],
+    levels: {{
+        "{level}": (
+            camera: Some((target: (0.0, 1.0, 0.0), distance: 12.0, yaw: 0.6, pitch: -0.4, speed: 8.0, fov_deg: 60.0)),
+            bookmarks: {{
+                1: (target: (4.0, 0.0, -2.0), distance: 6.0, yaw: 1.2, pitch: -0.3, speed: 8.0, fov_deg: 60.0),
+            }},
+            locked: [],
+            panes: {{
+                1: (kind: "top", camera: (target: (4.0, 0.0, -2.0), distance: 30.0, yaw: 0.0, pitch: 1.57, speed: 6.0, fov_deg: 60.0)),
+                3: (kind: "side", camera: (target: (0.0, 2.0, 0.0), distance: 18.0, yaw: 1.57, pitch: 0.0, speed: 6.0, fov_deg: 60.0)),
+            }},
+        ),
+    }},
+)"#
+        );
+        let doc = ViewStateDoc::from_text(&pre_v2).expect("pre-ADR-14089 v2 file parses");
+        assert_eq!(doc.format_version, 2);
+        let saved = &doc.levels[level];
+        assert_eq!(saved.layout, None);
+        assert_eq!(saved.active_pane, None);
+        assert_eq!(saved.panes[&1].view_mode, None);
+        assert_eq!(saved.panes[&1].quality, None);
+        assert!(saved.panes[&1].show.is_empty());
+
+        std::fs::write(view_state_path(&root), &pre_v2).expect("write pre-ADR-14089 v2");
+        let (mut world, _) = hide_world(&root, guids);
+        world.insert_resource(EditorCamera::default());
+        tick(&mut world);
+        assert_eq!(world.resource::<EditorCamera>().distance, 12.0);
+        let layout = world.resource::<crate::views::ViewportLayout>();
+        assert_eq!(layout.layout_name(), "single");
+        assert_eq!(layout.active, 0);
+        assert_eq!(layout.panes[1].kind, crate::views::ViewKind::Top);
+        assert_eq!(layout.panes[1].camera.distance, 30.0);
+        assert_eq!(layout.panes[3].kind, crate::views::ViewKind::Side);
+        assert_eq!(layout.panes[3].camera.distance, 18.0);
+        assert_eq!(layout.display(1).view_mode, crate::views::ViewMode::default());
+        assert_eq!(layout.pane_quality(1), crate::views::ViewportQuality::default());
+        assert_eq!(layout.display(1).show, crate::views::ShowFlags::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-7770 (P-085, P-091): H hides in the editor only (a child under a hidden parent too),
+    /// never as an undo step and never dirtying; the hide and an isolate survive a restart through
+    /// `editor_view.ron`, and Shift+H after the restart still restores what the isolate hid.
     #[test]
     fn editor_hide_and_isolate_never_dirty_and_survive_a_restart() {
         let root = regia_test_utils::unique_temp_dir("view-hide");

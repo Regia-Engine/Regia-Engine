@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/modes/koth.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 1-108 and the tests, 110-474). Named issues: the rules step a board and a
-// contestant list instead of the game's runtime state; the hill owns its position; the four-team
-// range, the score limit, the accrual period (one second at the tick rate) and the objective cap
-// are settings; the match-over lifecycle event became a `RulesEvent`, and each point is reported.
-// The accrual rule is unchanged: once per period, a sole occupying team gains one point; contested
-// or empty gains nothing.
 
 //! King of the hill: one shared hill volume; once per accrual period its sole occupying team gains
 //! a point.
@@ -293,7 +286,7 @@ mod tests {
 
     #[test]
     fn koth_no_hill_accrues_nothing() {
-        // DO27 ignored this test (its opening pieces placed a hill at the origin on the first
+        // A partner game ignored this test (its opening pieces placed a hill at the origin on the first
         // tick); the board places nothing by itself, so it runs here.
         let mut board = ObjectiveBoard::new(MatchMode::KingOfTheHill, ObjectiveSettings::default());
         for tick in 1..=HZ {

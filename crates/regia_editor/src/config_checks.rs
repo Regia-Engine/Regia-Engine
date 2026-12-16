@@ -547,8 +547,101 @@ fn check_pending_prefab(world: &World, entity: Entity) -> Option<ConfigWarning> 
 // Agent surface
 // ---------------------------------------------------------------------------------------------
 
-fn warning_json(w: &ConfigWarning) -> serde_json::Value {
-    serde_json::json!({ "code": w.code, "text": w.text, "fix_hint": w.fix_hint })
+/// The Inspector field a warning's fix hint points at: `(component type path, reflect path)`, or
+/// `None` for a warning fixed elsewhere (a missing collider, a missing prefab). The Problems
+/// panel's **Show field** and `editor.config_warnings`' `field` key reveal it
+/// (`crate::inspector::reveal`).
+#[must_use]
+pub fn warning_field(world: &World, entity: Entity, code: &str) -> Option<(&'static str, &'static str)> {
+    use regia_ecs::reflect::TypePath;
+    use regia_render::{Camera, DirectionalLight, MeshSource, PointLight, RectLight, SpotLight, TubeLight};
+    // Each candidate's flag is set only when the entity has the component and its value is bad.
+    let first = |candidates: &[(&'static str, &'static str, bool)]| {
+        candidates
+            .iter()
+            .find(|(_, _, bad)| *bad)
+            .map(|(type_path, path, _)| (*type_path, *path))
+    };
+    match code {
+        "collider_zero_size" => Some((regia_physics::Collider::type_path(), "shape")),
+        "audio_emitter_without_sound" => Some((regia_audio::AudioEmitter::type_path(), "sound_name")),
+        "camera_near_not_before_far" => Some((Camera::type_path(), "near")),
+        "mesh_without_mesh" => Some((MeshSource::type_path(), "mesh")),
+        "light_zero_intensity" => first(&[
+            (
+                PointLight::type_path(),
+                "intensity",
+                world
+                    .get::<PointLight>(entity)
+                    .is_some_and(|l| not_positive(l.intensity)),
+            ),
+            (
+                SpotLight::type_path(),
+                "intensity",
+                world
+                    .get::<SpotLight>(entity)
+                    .is_some_and(|l| not_positive(l.intensity)),
+            ),
+            (
+                RectLight::type_path(),
+                "intensity",
+                world
+                    .get::<RectLight>(entity)
+                    .is_some_and(|l| not_positive(l.intensity)),
+            ),
+            (
+                TubeLight::type_path(),
+                "intensity",
+                world
+                    .get::<TubeLight>(entity)
+                    .is_some_and(|l| not_positive(l.intensity)),
+            ),
+            (
+                DirectionalLight::type_path(),
+                "illuminance",
+                world
+                    .get::<DirectionalLight>(entity)
+                    .is_some_and(|l| not_positive(l.illuminance)),
+            ),
+        ]),
+        "light_zero_range" => first(&[
+            (
+                PointLight::type_path(),
+                "radius",
+                world
+                    .get::<PointLight>(entity)
+                    .is_some_and(|l| not_positive(l.radius)),
+            ),
+            (
+                SpotLight::type_path(),
+                "range",
+                world
+                    .get::<SpotLight>(entity)
+                    .is_some_and(|l| not_positive(l.range)),
+            ),
+            (
+                RectLight::type_path(),
+                "range",
+                world
+                    .get::<RectLight>(entity)
+                    .is_some_and(|l| l.range.is_nan() || l.range < 0.0),
+            ),
+            (
+                TubeLight::type_path(),
+                "range",
+                world
+                    .get::<TubeLight>(entity)
+                    .is_some_and(|l| l.range.is_nan() || l.range < 0.0),
+            ),
+        ]),
+        _ => None,
+    }
+}
+
+fn warning_json(world: &World, entity: Entity, w: &ConfigWarning) -> serde_json::Value {
+    let field = warning_field(world, entity, w.code)
+        .map(|(type_path, path)| serde_json::json!({ "type": type_path, "path": path }));
+    serde_json::json!({ "code": w.code, "text": w.text, "fix_hint": w.fix_hint, "field": field })
 }
 
 /// `editor.config_warnings`: brings the warnings up to date and lists them (one entity's, or
@@ -582,7 +675,7 @@ fn config_warnings_method(
         json!({
             "entity": entity.to_bits(),
             "name": crate::outliner::display_name(world, entity),
-            "warnings": warnings.iter().map(warning_json).collect::<Vec<_>>(),
+            "warnings": warnings.iter().map(|w| warning_json(world, entity, w)).collect::<Vec<_>>(),
             "descendant_warned": checks.descendant_warned(entity),
         })
     };
@@ -611,14 +704,16 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 with zero intensity or range, a silent audio emitter, a camera with near >= far, a mesh source \
                 without a mesh, a prefab instance whose prefab is missing): re-runs the checks of the entities \
                 that changed since the last call and lists the warnings of one entity or of every warned \
-                entity, each with a code, a text and a fix hint. Edits nothing.",
+                entity, each with a code, a text, a fix hint and the Inspector field the hint points at \
+                (`field: { type, path }`, null when the fix is elsewhere; `editor.inspector_reveal` takes it). \
+                Edits nothing.",
             params: &[ParamSchema {
                 name: "entity",
                 kind: "integer",
                 required: false,
                 description: "Entity id; absent = every warned entity.",
             }],
-            result: "{ entities: [{ entity, name, warnings: [{ code, text, fix_hint }], descendant_warned }], \
+            result: "{ entities: [{ entity, name, warnings: [{ code, text, fix_hint, field }], descendant_warned }], \
                 warned, evaluated, evaluations, checks }",
             mutating: false,
             permission: Permission::Read,

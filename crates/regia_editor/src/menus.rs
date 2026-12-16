@@ -68,7 +68,7 @@ impl MenuItem {
 
 /// The menus, in menu-bar order.
 pub const MENUS: &[&str] = &[
-    "File", "Create", "Edit", "View", "Tools", "Prefab", "Sequence", "Play", "Help", "Window",
+    "File", "Create", "Edit", "Object", "View", "Tools", "Prefab", "Sequence", "Play", "Help", "Window",
 ];
 
 /// The submenu titles the editor draws besides [`MENUS`] and the labels of registered actions
@@ -83,7 +83,9 @@ pub const SUBMENUS: &[&str] = &[
     "Replace with",
     "Join with neighbor",
     "Swap with",
+    "Move to",
     "Color Vision",
+    "Rendering",
 ];
 
 /// A menu or submenu title in the editor's language: the label of the registered action of the
@@ -93,7 +95,7 @@ pub const SUBMENUS: &[&str] = &[
 pub fn menu_title_text(title: &'static str) -> String {
     match parity::ACTIONS.iter().find(|action| action.label == title) {
         Some(action) => action.label_text(),
-        None => crate::l10n::table_text(&crate::l10n::table_key("ed-menu", title), title),
+        None => crate::l10n::table_text_for("ed-menu", title, title),
     }
 }
 
@@ -218,6 +220,14 @@ pub fn menu_tree() -> Vec<MenuItem> {
         "Blockout/Bake to mesh",
         json!({"group":"<group>"}),
     ));
+    for (action, params) in crate::grid_block::menu_calls() {
+        items.push(item_with(
+            "Create",
+            action,
+            &format!("Blockout/{}", action.label),
+            params,
+        ));
+    }
     items.extend([
         item("Edit", &EDIT_UNDO),
         item("Edit", &EDIT_REDO),
@@ -235,6 +245,18 @@ pub fn menu_tree() -> Vec<MenuItem> {
             &EDIT_PASTE_AT_ORIGINAL,
             EDIT_PASTE_AT_ORIGINAL.label,
             invoke("Edit/Paste at original position"),
+        ),
+        item_with(
+            "Edit",
+            &EDIT_PASTE_AS_SIBLING,
+            EDIT_PASTE_AS_SIBLING.label,
+            invoke("Edit/Paste as sibling"),
+        ),
+        item_with(
+            "Edit",
+            &EDIT_PASTE_REPLACING,
+            EDIT_PASTE_REPLACING.label,
+            invoke("Edit/Paste replacing selection"),
         ),
         item_with(
             "Edit",
@@ -298,6 +320,7 @@ pub fn menu_tree() -> Vec<MenuItem> {
         item("Edit", &EDIT_WORLD_SETTINGS),
         item("Edit", &EDIT_PREFAB_OVERRIDES),
         item("Edit", &EDIT_PREFAB_IN_PLACE),
+        item("Object", &OBJECT_ENABLE_VIRTUAL_GEOMETRY),
         item("View", &VIEW_GRID),
         item("View", &VIEW_LABELS),
         item("View", &VIEW_REALTIME),
@@ -332,6 +355,20 @@ pub fn menu_tree() -> Vec<MenuItem> {
         &VIEW_NAMED_LAYOUTS,
         &format!("{}/Save", VIEW_NAMED_LAYOUTS.label),
         json!({ "name": "<name>" }),
+    ));
+    // View ▸ Layouts ▸ Import… then Export… (ADR-13290). The layouts submenu draws
+    // these two rows after Save; Export is also drawn once beside each saved layout.
+    items.push(item_with(
+        "View",
+        &VIEW_LAYOUT_IMPORT,
+        &format!("{}/{}", VIEW_NAMED_LAYOUTS.label, VIEW_LAYOUT_IMPORT.label),
+        json!({ "path": "<file>" }),
+    ));
+    items.push(item_with(
+        "View",
+        &VIEW_LAYOUT_EXPORT,
+        &format!("{}/{}", VIEW_NAMED_LAYOUTS.label, VIEW_LAYOUT_EXPORT.label),
+        json!({ "name": "<name>", "path": "<file>" }),
     ));
     items.push(item("View", &VIEW_MAXIMIZE_PANEL));
     items.push(item("View", &VIEW_FULLSCREEN_VIEWPORT));
@@ -371,6 +408,13 @@ pub fn menu_tree() -> Vec<MenuItem> {
         item("Tools", &TOOLS_BAKE_CAPTURES),
         item("Tools", &TOOLS_PROJECT_HEALTH),
         item("Tools", &TOOLS_NAV_BAKE),
+        item("Tools", &TOOLS_GENERATIVE_ASSETS),
+        item_with(
+            "Tools",
+            &TOOLS_CONVERT_SCENE_VIRTUAL_GEOMETRY,
+            "Rendering/Convert Scene to Virtual Geometry",
+            json!({ "all": true }),
+        ),
         // Prefab ▸ the prefab actions on the selection (ADR-13419); each is a palette command.
         item("Prefab", &PREFAB_MENU_CREATE),
         item("Prefab", &PREFAB_MENU_OPEN),
@@ -385,6 +429,8 @@ pub fn menu_tree() -> Vec<MenuItem> {
             SEQUENCE_RENDER_MOVIE.label,
             json!({ "sequence": "<file.seq.ron>" }),
         ),
+        // Sequence ▸ Render Queue (ADR-14896): opens the dockable Render Queue panel.
+        item("Sequence", &SEQUENCE_RENDER_QUEUE),
         item_with("Play", &PLAY_PLAY, PLAY_PLAY.label, json!({ "play": true })),
         item_with(
             "Play",
@@ -567,7 +613,7 @@ pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
         "edit.paste_at_original" => world
             .get_resource::<crate::viewport_ops::EditorClipboard>()
             .is_some_and(|c| c.file.is_some()),
-        "edit.paste_as_child" => {
+        "edit.paste_as_child" | "edit.paste_as_sibling" | "edit.paste_replacing" => {
             selection
                 && world
                     .get_resource::<crate::viewport_ops::EditorClipboard>()
@@ -575,6 +621,10 @@ pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
         }
         "file.open_level" | "file.new_level_variant" => !prefab_mode,
         "file.export_glb" => selection,
+        "object.enable_virtual_geometry" => {
+            selection && project && !crate::virtual_geometry::is_cook_running(world)
+        }
+        "tools.convert_scene_virtual_geometry" => project && !crate::virtual_geometry::is_cook_running(world),
         "file.recent" => world
             .get_resource::<crate::viewport_ops::RecentLevels>()
             .is_some_and(|r| !r.paths.is_empty()),
@@ -891,6 +941,17 @@ pub fn tools_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
     if let Some(message) = crate::nav_bake_panel::menu_item(ui, world) {
         toast = Some(message);
     }
+    // Tools ▸ Generative assets… (ADR-14231), after Navigation bake as `menu_tree` lists it.
+    if let Some(message) = crate::generative_asset::menu_item(ui, world) {
+        toast = Some(message);
+    }
+    // Tools ▸ Rendering ▸ Convert Scene to Virtual Geometry (ADR-15261).
+    parity::menu(ui, "Rendering", |ui| {
+        if let Some(message) = crate::virtual_geometry::convert_scene_menu_item(ui, world) {
+            toast = Some(message);
+            ui.close();
+        }
+    });
     toast
 }
 
@@ -960,10 +1021,14 @@ pub fn play_menu(ui: &mut egui::Ui, world: &mut World) -> Option<crate::pie::Pie
     request
 }
 
-/// The Sequence menu (ADR-7726): Render movie… opens the dialog (`crate::render_out_job`). Answers
-/// a toast line.
+/// The Sequence menu (ADR-7726, ADR-14896): Render movie… opens the single-job dialog and Render
+/// Queue opens the batch render queue panel. Answers a toast line.
 pub fn sequence_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
-    crate::render_out_job::menu_item(ui, world)
+    let mut toast = crate::render_out_job::menu_item(ui, world);
+    if let Some(t) = crate::render_queue_panel::menu_item(ui, world) {
+        toast = Some(t);
+    }
+    toast
 }
 
 /// The Help menu. Answers a toast line.
@@ -1091,6 +1156,8 @@ pub fn windows(ctx: &egui::Context, world: &mut World) -> Option<String> {
     crate::launch_profiles::show(ctx, world);
     crate::size_report_panel::show(ctx, world);
     crate::scene_stats::show(ctx, world);
+    // Material panel ▸ Analyze materials… (AST-22).
+    crate::material_analyzer::show(ctx, world);
     crate::about::show(ctx, world);
     // The display scale `editor.system_info` reports (written only when it changes).
     crate::system_info::note_display_scale(ctx, world);
@@ -1182,7 +1249,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.menu_list",
                 tool: "menu_list",
-                description: "The editor's whole menu tree (File, Create, Edit, View, Window, Tools, Play, Help): every \
+                description: "The editor's whole menu tree (File, Create, Edit, Object, View, Window, Tools, Play, Help): every \
                     item's path, label, registered action id and class, the agent method and the parameters \
                     that do what clicking it does, and whether it is enabled now.",
                 params: &[],
@@ -1352,6 +1419,7 @@ mod tests {
                 "shell.file"
                     | "shell.create"
                     | "shell.edit"
+                    | "shell.object"
                     | "shell.view"
                     | "shell.window"
                     | "shell.tools"

@@ -1,0 +1,16 @@
+[package]
+name = "regia_voxel_core"
+description = "Integer voxel fields for deformable terrain: sparse 8³ bricks, fixed-point CSG ops, thread-count-independent apply, op logs and hashes (spec 122, ADR-8116)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `field_hash` (spec 122 § 8.1).
+blake3 = { workspace = true }
+thiserror = { workspace = true }

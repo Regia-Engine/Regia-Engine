@@ -125,6 +125,8 @@ fn door_clip() -> Arc<AnimationClip> {
             values: vec![0.0, 3.0],
             exact_rotation: false,
         },
+        pre: Default::default(),
+        post: Default::default(),
     });
     Arc::new(clip)
 }

@@ -4,19 +4,26 @@
 //! Every block gets a header in front of the caller's bytes: `prefix = max(16, align)` bytes, a
 //! multiple of the caller's alignment, so `raw + prefix` keeps it. The last header byte holds the
 //! [`super::Subsystem`] tag of the thread that allocated the block, the byte before it the
-//! thread's [`super::MemoryOwner`] row (0: none); a free reads them back, so the bytes leave the
-//! ledger of the subsystem and owner that took them, whichever thread frees them. A reallocation
-//! keeps the header (the block's contents move with it) and so stays with its owner.
+//! thread's [`super::MemoryOwner`] row (0: none), and the byte 11 before the caller's bytes
+//! (`COUNTED_BACK`) whether the block was counted at all; a free reads them back, so the bytes
+//! leave the ledger of the subsystem and owner that took them, whichever thread frees them. A
+//! reallocation keeps the header (the block's contents move with it) and so stays with its owner.
 //!
 //! The 8 header bytes before the owner byte hold the block's allocation-trace key (0: not traced;
 //! see `trace.rs`), written on every allocation so a free never reads uninitialized bytes.
+//!
+//! Counting can be off ([`TaggingAllocator::counting_off`], [`super::disable_counting`]). An
+//! uncounted block gets the same header with the counted byte clear and a trace key of 0, and its
+//! allocation, resize and free touch no ledger counter and no trace record: the per-allocation
+//! cost is then one relaxed load of the read-mostly switch, with no read-modify-write on a shared
+//! cache line (ADR-14509).
 
 #![allow(unsafe_code)] // a GlobalAlloc impl is unsafe by definition; see each SAFETY note
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
-/// Smallest header: enough for the tag and owner bytes and the trace key, and keeps 16-byte
-/// alignment of the caller's bytes.
+/// Smallest header: enough for the tag, owner and counted bytes and the trace key, and keeps
+/// 16-byte alignment of the caller's bytes.
 const MIN_PREFIX: usize = 16;
 
 /// Offset of the 8-byte trace key from the caller's bytes (it ends at the owner byte).
@@ -32,24 +39,112 @@ const KEY_BACK: usize = 10;
 ///
 /// Costs a `max(16, align)`-byte header and a few relaxed atomic adds per allocation: meant for
 /// dev builds, tests and soaks, not shipped games.
+///
+/// A many-threaded test binary that wants the ledger only for a few tests can install it with
+/// counting off and turn counting on around them ([`super::enable_counting`]):
+///
+/// ```no_run
+/// #[global_allocator]
+/// static ALLOC: regia_core::memory::TaggingAllocator =
+///     regia_core::memory::TaggingAllocator::system().counting_off();
+///
+/// fn main() {
+///     regia_core::memory::enable_counting();
+///     // ... the measured section ...
+///     regia_core::memory::disable_counting();
+/// }
+/// ```
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TaggingAllocator<A = System> {
     inner: A,
+    /// Whether allocations go uncounted while neither [`super::enable_counting`] nor
+    /// [`super::disable_counting`] has been called. `false` (counting on) is the derived default.
+    starts_off: bool,
 }
 
 impl TaggingAllocator<System> {
-    /// Wraps the system allocator.
+    /// Wraps the system allocator. Counts every allocation until [`super::disable_counting`].
     #[must_use]
     pub const fn system() -> Self {
-        Self { inner: System }
+        Self {
+            inner: System,
+            starts_off: false,
+        }
     }
 }
 
 impl<A> TaggingAllocator<A> {
-    /// Wraps `inner` (another global allocator).
+    /// Wraps `inner` (another global allocator). Counts every allocation until
+    /// [`super::disable_counting`].
     #[must_use]
     pub const fn new(inner: A) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            starts_off: false,
+        }
+    }
+
+    /// The same allocator with counting off until [`super::enable_counting`] is called: blocks
+    /// still get their header, but no allocation, resize or free touches the ledger, and
+    /// [`super::snapshot`] reports `tracking: false` with every number 0.
+    #[must_use]
+    pub const fn counting_off(mut self) -> Self {
+        self.starts_off = true;
+        self
+    }
+}
+
+/// Header byte values of the counted flag.
+const UNCOUNTED: u8 = 0;
+const COUNTED: u8 = 1;
+
+/// How far before the caller's bytes the counted flag sits. It is the first byte below the 8
+/// bytes that end at the owner byte, so those 8 stay contiguous for a per-block allocation-trace
+/// key; `MIN_PREFIX` (16) keeps it inside every header.
+const COUNTED_BACK: usize = 11;
+const _: () = assert!(COUNTED_BACK <= MIN_PREFIX && COUNTED_BACK == KEY_BACK + 1);
+
+impl<A> TaggingAllocator<A> {
+    /// Writes the header of a new block and counts it when counting is on.
+    ///
+    /// # Safety
+    /// `raw` points to at least `pre >= MIN_PREFIX` writable bytes.
+    unsafe fn write_header(&self, raw: *mut u8, pre: usize, size: usize) {
+        let counted = super::counting_now(!self.starts_off);
+        let tag = super::current_tag();
+        let owner = super::current_owner_tag();
+        let key = if counted {
+            super::record_alloc(tag, owner, size);
+            super::trace::on_alloc(tag, owner, size)
+        } else {
+            0
+        };
+        // SAFETY: `pre - 1`, `pre - 2`, `pre - COUNTED_BACK` and the 8 bytes at `pre - KEY_BACK`
+        // are in the caller's `pre >= 16` writable bytes.
+        unsafe {
+            raw.add(pre - 1).write(tag);
+            raw.add(pre - 2).write(owner);
+            raw.add(pre - COUNTED_BACK)
+                .write(if counted { COUNTED } else { UNCOUNTED });
+            raw.add(pre - KEY_BACK).cast::<u64>().write_unaligned(key);
+        }
+    }
+}
+
+/// Reads a block's tag, owner row, counted flag and trace key.
+///
+/// # Safety
+/// `raw` is the start of a live block whose header [`TaggingAllocator::write_header`] wrote with
+/// this `pre`.
+unsafe fn read_header(raw: *mut u8, pre: usize) -> (u8, u8, bool, u64) {
+    // SAFETY: the caller's contract: the three header bytes and the trace key were written.
+    unsafe {
+        (
+            raw.add(pre - 1).read(),
+            raw.add(pre - 2).read(),
+            raw.add(pre - COUNTED_BACK).read() == COUNTED,
+            raw.add(pre - KEY_BACK).cast::<u64>().read_unaligned(),
+        )
     }
 }
 
@@ -92,18 +187,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
             super::alloc_failure::alloc_failed(layout);
             return raw;
         }
-        let tag = super::current_tag();
-        let owner = super::current_owner_tag();
         let pre = prefix(layout.align());
-        super::record_alloc(tag, owner, layout.size());
-        let key = super::trace::on_alloc(tag, owner, layout.size());
-        // SAFETY: `raw` points to `outer.size() >= pre >= 16` writable bytes; `pre - 1`,
-        // `pre - 2` and the 8 bytes at `pre - KEY_BACK` are in the header.
-        unsafe {
-            raw.add(pre - 1).write(tag);
-            raw.add(pre - 2).write(owner);
-            raw.add(pre - KEY_BACK).cast::<u64>().write_unaligned(key);
-        }
+        // SAFETY: `raw` points to `outer.size() >= pre >= 16` writable bytes.
+        unsafe { self.write_header(raw, pre, layout.size()) };
         // SAFETY: `pre <= outer.size()`, so the result stays inside the block.
         unsafe { raw.add(pre) }
     }
@@ -119,17 +205,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
             super::alloc_failure::alloc_failed(layout);
             return raw;
         }
-        let tag = super::current_tag();
-        let owner = super::current_owner_tag();
         let pre = prefix(layout.align());
-        super::record_alloc(tag, owner, layout.size());
-        let key = super::trace::on_alloc(tag, owner, layout.size());
         // SAFETY: as in `alloc`.
-        unsafe {
-            raw.add(pre - 1).write(tag);
-            raw.add(pre - 2).write(owner);
-            raw.add(pre - KEY_BACK).cast::<u64>().write_unaligned(key);
-        }
+        unsafe { self.write_header(raw, pre, layout.size()) };
         // SAFETY: as in `alloc`.
         unsafe { raw.add(pre) }
     }
@@ -139,15 +217,11 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         // SAFETY: `ptr` came from `alloc`/`realloc` with this layout, so it is `pre` bytes into a
         // block of `inner`, and the tag byte sits just before it.
         let raw = unsafe { ptr.sub(pre) };
-        // SAFETY: the tag, owner and key bytes were written when the block was allocated.
-        let (tag, owner, key) = unsafe {
-            (
-                raw.add(pre - 1).read(),
-                raw.add(pre - 2).read(),
-                raw.add(pre - KEY_BACK).cast::<u64>().read_unaligned(),
-            )
-        };
-        super::record_free(tag, owner, layout.size());
+        // SAFETY: the header was written when the block was allocated.
+        let (tag, owner, counted, key) = unsafe { read_header(raw, pre) };
+        if counted {
+            super::record_free(tag, owner, layout.size());
+        }
         super::trace::on_free(key);
         // SAFETY: the block was allocated with this outer layout, which was valid then (so
         // `from_size_align_unchecked`'s conditions hold).
@@ -166,14 +240,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         }
         // SAFETY: as in `dealloc`.
         let raw = unsafe { ptr.sub(pre) };
-        // SAFETY: the tag, owner and key bytes were written when the block was allocated.
-        let (tag, owner, key) = unsafe {
-            (
-                raw.add(pre - 1).read(),
-                raw.add(pre - 2).read(),
-                raw.add(pre - KEY_BACK).cast::<u64>().read_unaligned(),
-            )
-        };
+        // SAFETY: the header was written when the block was allocated.
+        let (tag, owner, counted, key) = unsafe { read_header(raw, pre) };
         // SAFETY: `raw` was allocated by `inner` with this outer layout (valid then), and the new
         // outer size `new_size + pre` was checked above to form a valid layout.
         let moved = unsafe {
@@ -184,7 +252,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
             super::alloc_failure::alloc_failed(failed_layout(new_size, layout.align()));
             return moved;
         }
-        super::record_resize(tag, owner, layout.size(), new_size);
+        if counted {
+            super::record_resize(tag, owner, layout.size(), new_size);
+        }
         super::trace::on_resize(key, new_size);
         // SAFETY: the new block has `new_size + pre` bytes and kept the header (realloc copies
         // the contents), so `pre` bytes in is the caller's data.
@@ -443,6 +513,58 @@ mod tests {
         assert_eq!(unsafe { block.read() }, 0x11);
         // SAFETY: `block` is live with `layout`.
         unsafe { alloc.dealloc(block, layout) };
+    }
+
+    /// Allocates, grows and frees `rounds` blocks through `alloc` and returns how many ledger
+    /// updates this thread made meanwhile.
+    fn ledger_updates_for(alloc: &TaggingAllocator, rounds: usize) -> u64 {
+        let before = crate::memory::ledger_updates();
+        for round in 0..rounds {
+            let layout = Layout::from_size_align(24 + round % 40, 8).expect("a valid layout");
+            // SAFETY: a nonzero layout; the block is checked for null, grown with its own layout
+            // and freed with the grown one.
+            unsafe {
+                let p = alloc.alloc(layout);
+                assert!(!p.is_null());
+                p.write(7);
+                let grown = alloc.realloc(p, layout, layout.size() * 3);
+                assert!(!grown.is_null());
+                assert_eq!(grown.read(), 7);
+                let grown_layout = Layout::from_size_align(layout.size() * 3, 8).expect("a valid layout");
+                alloc.dealloc(grown, grown_layout);
+            }
+        }
+        crate::memory::ledger_updates() - before
+    }
+
+    #[test]
+    fn an_allocator_with_counting_off_touches_no_ledger_counter() {
+        // The witness is a per-thread count of ledger updates, so tests running in parallel do
+        // not disturb it. Counting is the only thing that differs between the two allocators.
+        let off = TaggingAllocator::system().counting_off();
+        assert_eq!(ledger_updates_for(&off, 64), 0);
+        let on = TaggingAllocator::system();
+        assert_eq!(ledger_updates_for(&on, 64), 64 * 3);
+    }
+
+    #[test]
+    fn a_block_keeps_the_counting_of_its_allocation() {
+        // Counted when allocated, so its free leaves the ledger; uncounted, so its free does not.
+        let on = TaggingAllocator::system();
+        let off = on.counting_off();
+        let layout = Layout::from_size_align(48, 16).expect("a valid layout");
+        let before = crate::memory::ledger_updates();
+        // SAFETY: nonzero layout, freed with the layout it was allocated with. Both wrappers
+        // share the system allocator and the header layout, so either may free the block.
+        unsafe {
+            let counted = on.alloc(layout);
+            assert!(!counted.is_null());
+            off.dealloc(counted, layout);
+            let uncounted = off.alloc(layout);
+            assert!(!uncounted.is_null());
+            on.dealloc(uncounted, layout);
+        }
+        assert_eq!(crate::memory::ledger_updates() - before, 2);
     }
 
     #[test]

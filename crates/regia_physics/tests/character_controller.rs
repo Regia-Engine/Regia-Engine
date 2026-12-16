@@ -812,3 +812,51 @@ fn a_kinematic_deck_does_not_carry_a_character_through_a_static_wall() {
     );
     assert!((pos.y - REST_Y).abs() < 0.005, "at its height on the deck: {pos}");
 }
+
+/// Regression: an anchored horizontal sweep over a flat dynamic hull starting slightly inside the
+/// skin width near the hull center must match the kinematic proxy sweep — pure horizontal motion
+/// with an upward ground normal and no spurious upward/lateral bounce.
+#[test]
+fn anchored_sweep_over_dynamic_hull_inside_skin_width_does_not_bounce() {
+    let mut app = physics_app();
+    let hull_pos = Vec3::new(4.500_006, 2.0, 3.0);
+    app.world_mut().spawn((
+        Transform::from_translation(hull_pos),
+        RigidBody {
+            gravity_scale: 0.0,
+            ..RigidBody::dynamic()
+        },
+        Collider {
+            shape: ColliderShape::Box {
+                half_extents: Vec3::new(6.0, 0.1, 6.0),
+            },
+            ..Collider::default()
+        },
+        Velocity::default(),
+    ));
+    settle(&mut app);
+    // Start 2.5e-5 m inside the 0.02 m skin width near the cuboid center (x ≈ -0.006, z ≈ -0.00025).
+    let start = hull_pos
+        + Vec3::new(
+            -0.005_983,
+            0.1 + HALF_HEIGHT + RADIUS + 0.02 - 2.46e-5,
+            -0.000_254,
+        );
+    let moved = step_anchored(&mut app, start, Vec3::new(-0.0504, 0.0, 0.0));
+    assert!(moved.grounded, "{moved:?}");
+    assert!(
+        (moved.translation.x - (-0.0504)).abs() < 1.0e-3,
+        "full horizontal advance: {:?}",
+        moved.translation
+    );
+    assert!(
+        moved.translation.y.abs() < 2.0e-3 && moved.translation.z.abs() < 1.0e-3,
+        "no vertical or sideways bounce on flat deck: {:?}",
+        moved.translation
+    );
+    assert!(
+        moved.ground_normal.y > 0.99,
+        "flat ground normal: {:?}",
+        moved.ground_normal
+    );
+}

@@ -1,0 +1,11 @@
+(
+    format: "pipeline-manifest",
+    entries: [
+        (
+            version: 1,
+            file: "v1.rpman",
+            origin: "written to match the fuzz-target registry fixture (two entries: a forward set and a compute pipeline)",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+    ],
+)

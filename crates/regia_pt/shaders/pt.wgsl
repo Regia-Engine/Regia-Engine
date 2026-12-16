@@ -26,6 +26,7 @@
 #import regia::pbr::brdf
 #import regia::pbr::thin_film
 #import regia::pbr::rough_transmission
+#import regia::pbr::shading_models
 #import regia::pbr::surface
 #import regia::cloud_density
 
@@ -233,6 +234,11 @@ struct Material {
     sss: vec4<f32>,
     // Subsurface: scattered share per channel, 0.
     sss_tint: vec4<f32>,
+    // KHR_materials_specular: colour rgb and factor in w. (1, 1, 1, 1) is the plain IOR-derived
+    // dielectric, evaluated exactly as before the extension.
+    specular: vec4<f32>,
+    // KHR_materials_sheen: colour rgb and the clamped perceptual roughness in w; rgb = 0 is off.
+    sheen: vec4<f32>,
 }
 
 struct Light {
@@ -1610,6 +1616,13 @@ struct Shading {
     film_nm: f32,
     // GGX alpha of the transmitted lobe (`rough_transmission.wgsl`); 0 is the delta lobe.
     transmit_alpha: f32,
+    // KHR_materials_specular: the lobe's own F0 (tint applied, before the specular weight; `f0`
+    // above is this times `spec_w`) and the weight on the whole specular response, the
+    // dielectric's `specularFactor` blended to 1 by metalness.
+    f0_lobe: vec3<f32>,
+    spec_w: f32,
+    // KHR_materials_sheen: colour and perceptual roughness; zero colour = no sheen lobe.
+    sheen: vec4<f32>,
 }
 
 // Material inputs after textures, ORM and detail maps (the forward pass's surface stage).
@@ -1713,8 +1726,12 @@ fn make_shading(m: Material, s: Surf, inputs: SurfaceInputs, n: vec3<f32>, wo: v
     let transmission = clamp(m.transmit.x, 0.0, 1.0);
     let diffuse_color = base * (1.0 - metallic) * (1.0 - transmission);
     let f0_dielectric = select(0.04, m.transmit.y, m.transmit.y > 0.0);
-    let film_base = mix(vec3<f32>(f0_dielectric), base, vec3<f32>(metallic));
-    var f0 = film_base;
+    // KHR_materials_specular: the tint caps the dielectric F0 at 1; the factor scales the whole
+    // specular response (F0 and F90 together), so it is a weight on the lobe, 1 for a metal.
+    let spec_w = select(1.0, mix(m.specular.w, 1.0, metallic), m.specular.w != 1.0);
+    let f0_lobe = mix(min(vec3<f32>(f0_dielectric) * m.specular.rgb, vec3<f32>(1.0)), base, vec3<f32>(metallic));
+    let film_base = f0_lobe;
+    var f0 = f0_lobe * spec_w;
     let no_v = max(dot(n, wo), 1e-5);
     // Thin film, as in the forward pass's `THIN_FILM` variant.
     var film_cover = 0.0;
@@ -1728,7 +1745,7 @@ fn make_shading(m: Material, s: Surf, inputs: SurfaceInputs, n: vec3<f32>, wo: v
         film_ior = m.film.y;
         film_nm = mix(m.film.z, m.film.w, film_map.g);
         film_cover = regia::pbr::thin_film::weight(m.film.x * film_map.r, film_nm);
-        f0 = regia::pbr::thin_film::schlick_f0(no_v, film_base, film_cover, film_ior, film_nm);
+        f0 = regia::pbr::thin_film::schlick_f0(no_v, film_base, film_cover, film_ior, film_nm) * spec_w;
     }
     var e_o = 1.0;
     var e_avg = 1.0;
@@ -1738,7 +1755,7 @@ fn make_shading(m: Material, s: Surf, inputs: SurfaceInputs, n: vec3<f32>, wo: v
         let dv = dfg(no_v, perceptual);
         e_o = dv.z;
         e_avg = dv.w;
-        es_o = clamp(f0 * dv.x + vec3<f32>(dv.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        es_o = clamp(f0 * dv.x + vec3<f32>(dv.y * spec_w), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     // Anisotropy in the forward pass's frame: the vertex tangent made orthogonal to the
     // shading normal, rotated by the material's angle.
@@ -1764,10 +1781,13 @@ fn make_shading(m: Material, s: Surf, inputs: SurfaceInputs, n: vec3<f32>, wo: v
     }
     let lambert = m.coat.w > 1.5;
     if (lambert) {
-        return Shading(base, base, vec3<f32>(0.0), emissive, perceptual, rough, 0.0, 0.0, false, false, true, 1.0, 1.0, vec3<f32>(0.0), 1.0, 0.0, false, at, ab, rough, rough, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 1.0, 0.0, 0.0);
+        return Shading(base, base, vec3<f32>(0.0), emissive, perceptual, rough, 0.0, 0.0, false, false, true, 1.0, 1.0, vec3<f32>(0.0), 1.0, 0.0, false, at, ab, rough, rough, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 1.0, 0.0, 0.0, vec3<f32>(0.0), 1.0, vec4<f32>(0.0));
     }
-    let fs = luminance(regia::pbr::lighting::f_schlick(no_v, f0));
+    let fs = luminance(regia::pbr::lighting::f_schlick(no_v, f0_lobe)) * spec_w;
     let fd = luminance(diffuse_color) * (1.0 - fs);
+    // KHR_materials_sheen: the Charlie lobe's colour and perceptual roughness (the clamped
+    // value the forward pass packs); a black colour is no lobe.
+    let sheen = vec4<f32>(m.sheen.rgb, m.sheen.w);
     let fc = select(0.0, m.coat.x * regia::pbr::lighting::f_schlick_f32(no_v, 0.04), m.coat.x > 1e-4);
     let total = fs + fd + fc;
     var pd = 1.0;
@@ -1823,6 +1843,9 @@ fn make_shading(m: Material, s: Surf, inputs: SurfaceInputs, n: vec3<f32>, wo: v
         film_ior,
         film_nm,
         transmit_alpha,
+        f0_lobe,
+        spec_w,
+        sheen,
     );
 }
 
@@ -1848,15 +1871,45 @@ fn eval_brdf(sh: Shading, n: vec3<f32>, wo: vec3<f32>, l: vec3<f32>) -> regia::p
     let base = brdf_base_lobes(sh, no_v, no_l, no_h, lo_h);
     let aniso = brdf_aniso_lobes(base, sh, wo, l, h, no_v, no_l, no_h);
     let energy = brdf_energy_lobes(aniso, sh, no_v, no_l);
-    return brdf_coat_lobes(energy, sh, no_v, no_l, no_h, lo_h);
+    let sheen = brdf_sheen_lobes(energy, sh, no_v, no_l, no_h);
+    return brdf_coat_lobes(sheen, sh, no_v, no_l, no_h, lo_h);
+}
+
+// The forward pass's fabric sheen step: the base layers keep `1 − max(colour) · E` of the light
+// (the lower of the two cosines' share) and a Charlie lobe adds the sheen colour.
+fn brdf_sheen_lobes(lobes: regia::pbr::brdf::BrdfLobes, sh: Shading, no_v: f32, no_l: f32, no_h: f32) -> regia::pbr::brdf::BrdfLobes {
+    if (sh.sheen.x + sh.sheen.y + sh.sheen.z <= 0.0) {
+        return lobes;
+    }
+    let color = sh.sheen.rgb;
+    let r = sh.sheen.w;
+    let share = min(
+        regia::pbr::shading_models::sheen_scaling(color, no_v, r),
+        regia::pbr::shading_models::sheen_scaling(color, no_l, r),
+    );
+    let lobe = color * (regia::pbr::shading_models::d_charlie(no_h, r * r) * regia::pbr::shading_models::v_sheen(no_v, no_l));
+    return regia::pbr::brdf::BrdfLobes(lobes.diffuse * share, lobes.specular * share + lobe, lobes.fresnel, lobes.coat_att);
 }
 
 // `eval_brdf`'s isotropic lobes, or the thin-film ones under a film.
 fn brdf_base_lobes(sh: Shading, no_v: f32, no_l: f32, no_h: f32, lo_h: f32) -> regia::pbr::brdf::BrdfLobes {
     if (sh.film_cover > 0.0) {
-        return regia::pbr::brdf::isotropic_lobes_film(no_v, no_l, no_h, lo_h, sh.diffuse_color, sh.film_base, sh.rough, sh.film_cover, sh.film_ior, sh.film_nm);
+        let film = regia::pbr::brdf::isotropic_lobes_film(no_v, no_l, no_h, lo_h, sh.diffuse_color, sh.film_base, sh.rough, sh.film_cover, sh.film_ior, sh.film_nm);
+        return specular_weighted(film, sh);
     }
-    return regia::pbr::brdf::isotropic_lobes(no_v, no_l, no_h, lo_h, sh.diffuse_color, sh.f0, sh.rough);
+    let iso = regia::pbr::brdf::isotropic_lobes(no_v, no_l, no_h, lo_h, sh.diffuse_color, sh.f0_lobe, sh.rough);
+    return specular_weighted(iso, sh);
+}
+
+// KHR_materials_specular as a weight on the specular response: the specular lobe scales by
+// `spec_w` and the diffuse under it loses `spec_w` of the Fresnel share (the lobes' `fresnel`
+// stays the unweighted Schlick term the anisotropic swap reuses). Identity at `spec_w` = 1.
+fn specular_weighted(l: regia::pbr::brdf::BrdfLobes, sh: Shading) -> regia::pbr::brdf::BrdfLobes {
+    if (sh.spec_w == 1.0) {
+        return l;
+    }
+    let diffuse = sh.diffuse_color * (1.0 / PI) * (vec3<f32>(1.0) - l.fresnel * sh.spec_w);
+    return regia::pbr::brdf::BrdfLobes(diffuse, l.specular * sh.spec_w, l.fresnel, l.coat_att);
 }
 
 // The forward pass swaps in anisotropic GGX for the base specular (same Fresnel).
@@ -1875,7 +1928,7 @@ fn brdf_aniso_lobes(
     }
     let da = regia::pbr::lighting::d_ggx_anisotropic(dot(sh.aniso_t, h), dot(sh.aniso_b, h), no_h, sh.alpha_t, sh.alpha_b);
     let va = regia::pbr::lighting::v_smith_ggx_anisotropic(dot(sh.aniso_t, wo), dot(sh.aniso_b, wo), dot(sh.aniso_t, l), dot(sh.aniso_b, l), no_v, no_l, sh.alpha_t, sh.alpha_b);
-    return regia::pbr::brdf::BrdfLobes(lobes.diffuse, da * va * lobes.fresnel, lobes.fresnel, lobes.coat_att);
+    return regia::pbr::brdf::BrdfLobes(lobes.diffuse, da * va * lobes.fresnel * sh.spec_w, lobes.fresnel, lobes.coat_att);
 }
 
 fn brdf_energy_lobes(lobes: regia::pbr::brdf::BrdfLobes, sh: Shading, no_v: f32, no_l: f32) -> regia::pbr::brdf::BrdfLobes {
@@ -2514,6 +2567,8 @@ const CLOUD_DETAIL_AT: u32 = 24u;
 const CLOUD_CURL_AT: u32 = 25u;
 const CLOUD_NOISE_N: u32 = 26u;
 const CLOUD_CURL_N: u32 = 27u;
+// Band period of the analytic wave density (ADR-3252; 0: the uniform density, as before).
+const CLOUD_WAVE_PERIOD: u32 = 28u;
 // Most tracking steps per segment: 200 km through the densest layer the presets draw is about
 // 15000. A segment that reaches it ends as if it had left the layer.
 const CLOUD_MAX_STEPS: u32 = 32768u;
@@ -2593,6 +2648,10 @@ fn cloud_density_at(p: vec3<f32>) -> f32 {
     }
     let uniform_density = cloud_word(CLOUD_UNIFORM);
     if (uniform_density >= 0.0) {
+        let period = cloud_word(CLOUD_WAVE_PERIOD);
+        if (period > 0.0) {
+            return uniform_density * 0.5 * (1.0 + cos(6.283185307 * p.x / period));
+        }
         return uniform_density;
     }
     let h = regia::cloud_density::cloud_layer_fraction(alt, bottom, top);
@@ -3234,12 +3293,12 @@ struct ShadeVertex {
 
 // `sh` with its emission and unlit flag replaced (a material graph's, then the decals').
 fn shading_with_emission(sh: Shading, emissive: vec3<f32>, unlit: bool) -> Shading {
-    return Shading(sh.base, sh.diffuse_color, sh.f0, emissive, sh.perceptual, sh.rough, sh.coat, sh.coat_roughness, sh.multi_scatter, unlit, sh.lambert, sh.e_o, sh.e_avg, sh.es_o, sh.p_diffuse, sh.p_specular, sh.aniso, sh.aniso_t, sh.aniso_b, sh.alpha_t, sh.alpha_b, sh.transmit, sh.p_transmit, sh.film_base, sh.film_cover, sh.film_ior, sh.film_nm, sh.transmit_alpha);
+    return Shading(sh.base, sh.diffuse_color, sh.f0, emissive, sh.perceptual, sh.rough, sh.coat, sh.coat_roughness, sh.multi_scatter, unlit, sh.lambert, sh.e_o, sh.e_avg, sh.es_o, sh.p_diffuse, sh.p_specular, sh.aniso, sh.aniso_t, sh.aniso_b, sh.alpha_t, sh.alpha_b, sh.transmit, sh.p_transmit, sh.film_base, sh.film_cover, sh.film_ior, sh.film_nm, sh.transmit_alpha, sh.f0_lobe, sh.spec_w, sh.sheen);
 }
 
 // `sh` with its diffuse colour replaced (the share subsurface scattering leaves).
 fn shading_with_diffuse(sh: Shading, diffuse_color: vec3<f32>) -> Shading {
-    return Shading(sh.base, diffuse_color, sh.f0, sh.emissive, sh.perceptual, sh.rough, sh.coat, sh.coat_roughness, sh.multi_scatter, sh.unlit, sh.lambert, sh.e_o, sh.e_avg, sh.es_o, sh.p_diffuse, sh.p_specular, sh.aniso, sh.aniso_t, sh.aniso_b, sh.alpha_t, sh.alpha_b, sh.transmit, sh.p_transmit, sh.film_base, sh.film_cover, sh.film_ior, sh.film_nm, sh.transmit_alpha);
+    return Shading(sh.base, diffuse_color, sh.f0, sh.emissive, sh.perceptual, sh.rough, sh.coat, sh.coat_roughness, sh.multi_scatter, sh.unlit, sh.lambert, sh.e_o, sh.e_avg, sh.es_o, sh.p_diffuse, sh.p_specular, sh.aniso, sh.aniso_t, sh.aniso_b, sh.alpha_t, sh.alpha_b, sh.transmit, sh.p_transmit, sh.film_base, sh.film_cover, sh.film_ior, sh.film_nm, sh.transmit_alpha, sh.f0_lobe, sh.spec_w, sh.sheen);
 }
 
 // The vertex of `shade`'s path segment: a medium scattering event (`scatter_t` < INF), the sky
@@ -3482,7 +3541,7 @@ fn shade_vertex(
             let pdf_area = pdf_r / (TAU * max(r, 1e-7)) * max(abs(dot(ns, ng2)), 1e-3);
             let profile = vec3<f32>(burley_profile(dd.x, dist), burley_profile(dd.y, dist), burley_profile(dd.z, dist));
             let thr_scattered = thr * m.sss_tint.rgb * profile * (2.0 / max(pdf_area, 1e-20));
-            let sh_scattered = Shading(sh.base, sh.diffuse_color, vec3<f32>(0.0), vec3<f32>(0.0), sh.perceptual, sh.rough, 0.0, 0.0, false, false, true, 1.0, 1.0, vec3<f32>(0.0), 1.0, 0.0, false, sh.aniso_t, sh.aniso_b, sh.rough, sh.rough, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 1.0, 0.0, 0.0);
+            let sh_scattered = Shading(sh.base, sh.diffuse_color, vec3<f32>(0.0), vec3<f32>(0.0), sh.perceptual, sh.rough, 0.0, 0.0, false, false, true, 1.0, 1.0, vec3<f32>(0.0), 1.0, 0.0, false, sh.aniso_t, sh.aniso_b, sh.rough, sh.rough, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 1.0, 0.0, 0.0, vec3<f32>(0.0), 1.0, vec4<f32>(0.0));
             let vtx_scattered = Vertex(s2.p, ng2, ns2, ns2, offset_ray(s2.p, ng2), false, true, false);
             return ShadeVertex(sh_scattered, vtx_scattered, thr_scattered, true);
         }

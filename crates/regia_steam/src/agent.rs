@@ -17,9 +17,9 @@ fn status_schema() -> MethodSchema {
     MethodSchema {
         name: "steam.status",
         tool: "steam_status",
-        description: "The shared Steam connection: running, offline, user id, app id, overlay state, Deck flag.",
+        description: "The shared Steam connection: running, offline, user id, app id, overlay state, Deck flag, and the reason it is unavailable (built_without_steamworks, init_failed, or null).",
         params: &[],
-        result: "{ plugin, state, running, offline, user_id, app_id, overlay_open, steam_deck }",
+        result: "{ plugin, state, reason, running, offline, user_id, app_id, overlay_open, steam_deck }",
         mutating: false,
         permission: Permission::Read,
     }
@@ -92,6 +92,7 @@ fn steam_status(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(json!({
         "plugin": true,
         "state": format!("{:?}", steam.state()),
+        "reason": steam.unavailable_reason(),
         "running": status.running,
         "offline": status.offline,
         "user_id": status.user_id.map(|id| id.0.to_string()),

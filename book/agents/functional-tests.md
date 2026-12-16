@@ -7,7 +7,8 @@ variable does not choose a renderer (spec 41 § 2.8). Everything is counted in f
 
 Without `regia_framework::functional::FunctionalTestPlugin` (dev and test builds only) every `functest.*` method answers `F0002` with
 `data.reason: "no_runner"`. Formats: `FunctionalTest` (`docs/formats/functional-test.md`), `.functest.ron` (`docs/formats/functest-ron.md`),
-`<level>.expected.ron` (`docs/formats/expected-ron.md`), `TestReport` (`docs/formats/test-report.md`).
+`<level>.expected.ron` (`docs/formats/expected-ron.md`), `TestReport` (`docs/formats/test-report.md`),
+`config/test_presets.ron` (`docs/formats/test-presets-ron.md`).
 
 ## Lifecycle
 
@@ -47,7 +48,7 @@ Make the test fail on purpose and confirm `Failed` with the step name and the fa
 | Method | Class | Params | Result |
 |---|---|---|---|
 | `functest.list` | read | `{ filter?, tags? }` | `{ tests: [{ name, level, entity, tags, enabled, description, body }] }` |
-| `functest.run` | play | `{ filter?, tags?, seed?, params?, update_expected?, looped?, level? }` | `{ started }` |
+| `functest.run` | play | `{ filter?, tags?, seed?, params?, update_expected?, looped?, isolated?, level? }` | `{ started }` |
 | `functest.status` | read | `{}` | `{ state, test?, pass?, frame?, done, total, finished }` |
 | `functest.results` | read | `{ since? }` | the `TestReport` so far plus `exit_code`. The test that is running is not in the report until it closes. While the run is in progress and no finished test has a verdict (the report is empty, or holds only skipped tests), `exit_code` is 3 even though `functest.status` has `state: "running"` and `finished: false`. 3 means no verdicts yet, the same code as a selection that ran nothing. |
 | `functest.abort` | play | `{ reason? }` | `{ aborted }` |
@@ -55,6 +56,7 @@ Make the test fail on purpose and confirm `Failed` with the step name and the fa
 | `functest.bless` | edit scene | `{ test, key?, confirm }` | `{ written }` |
 
 `filter` is a name glob (`*`, `?`) or an array (any-of); `tags` must all be present. Disabled tests are listed and skipped; a skipped test is not a pass.
+`isolated: true` reloads the level before every test, the same hook as the `isolated` tag, and a test that also carries the tag reloads once. It needs the runner's reload hook.
 `level` is a project-relative path (`levels/a.level.ron`); `regia test --level` sends that path. An empty `level` runs the tests already in the world. A `.expected.ron` this build cannot read aborts the run and is not rewritten.
 `functest.bless` writes the values a test observed in the last run into its `.expected.ron`; without `confirm: true` (given after the owner reviewed the
 diff) it answers `needs_confirmation`.
@@ -81,8 +83,9 @@ level's expected-value file.
 ## The command line
 
 ```
-regia test [PROJECT] --level L [--filter G]... [--tag T]... [--seed N] [--param k=v]... [--report FILE] [--junit FILE] [--update-expected] [--loop] [--exe PATH]
-regia test [PROJECT] --platform android [--address attached|127.0.0.1:PORT] [--filter G]... [--tag T]... [--seed N] [--param k=v]... [--report FILE] [--junit FILE]
+regia test [PROJECT] --level L [--filter G]... [--tag T]... [--seed N] [--param k=v]... [--report FILE] [--junit FILE] [--update-expected] [--loop] [--isolated] [--exe PATH]
+regia test [PROJECT] --level L --preset NAME [--report FILE] [--junit FILE] [--seed N] [--param k=v]... [--update-expected] [--isolated] [--exe PATH]
+regia test [PROJECT] --platform android [--address attached|127.0.0.1:PORT] [--filter G]... [--tag T]... [--seed N] [--param k=v]... [--report FILE] [--junit FILE] [--preset NAME] [--isolated]
 regia test session FILE [--recover] [--keep-artifacts] [--param k=v]... [--exe PATH]
 ```
 
@@ -90,6 +93,8 @@ Exit codes of both: **0** all passed, **1** at least one `Failed`, **2** at leas
 **3** no tests ran (an empty run is not a pass), **4** harness or launch failure. `regia test` starts the project's game on the level
 (`REGIA_START_LEVEL`) with `REGIA_SESSION_RENDER=0`. A desktop build still opens its window: the variable does not select a renderer
 (spec 41 § 2.8). The command runs the tests through `functest.*` and writes the JSON report and JUnit XML.
+
+`--preset NAME` runs a saved preset from the project's `config/test_presets.ron`, or a built-in (`All`, `Failed last run`, `Smoke`), instead of `--filter`, `--tag` and `--loop` (those three conflict with it). The tests the preset names that the level has run in the level's order; the ones it names that the level lacks are listed and not run. The preset's repeat count, stop-on-failure and reload setting are used. `Failed last run` reads the previous `--report` file and exits 3 when that report has no failure. `--isolated` reloads the level before every test; a preset with `isolated_reload` sends the same request.
 
 `--platform android` (ADR-2137) starts nothing: it runs the tests of the game already running on the attached device, through the
 endpoint `regia install-android --attach` wrote (`--address attached`, the default) or a port you forwarded (`127.0.0.1:<port>`), with
@@ -160,9 +165,93 @@ read and drive the panel a human sees:
 | `editor.tests_panel_state` | read | none | `{ tests: [{ name, tags, owner, description, enabled, entity, verdict, chosen }], running, queued, status, report }` |
 | `editor.tests_panel_run` | play, mutating | `tests?` | the state, plus `started` |
 | `editor.tests_panel_open` | edit_scene, mutating | `test` | `{ entity }` |
+| `editor.tests_panel_view` | read | `filter?, status?, group?, collapse?, expand?, clear_selection?, select?, select_visible?` | `{ filter, status, group, visible: [{ name, path, status, warnings, errors, duration_ms, chosen }], groups: [{ key, label, depth, tests, check, collapsed }], selected }` |
+| `editor.tests_panel_preset` | read | `action, name?, overwrite?` | `{ presets, builtin, saved, missing, run_settings, view }` |
+| `editor.tests_panel_stop` | play, mutating | none | the state |
+| `editor.tests_panel_export_csv` | read | `path?, format?` | `{ text, rows, path }` |
+| `editor.tests_panel_screenshot_review` | play, mutating | `test, image, backend?, preset?, channel?, local?, global?, luminance_only?, allow_shift?` | `{ test, backend, verdict, reference, comparison, candidate, diff }` |
+| `editor.tests_panel_screenshot_accept` | review, mutating | `test, backend?` | `{ reference }` |
 
 `no_tests` when nothing enabled is selected, `already_running` during a run, `test_not_found` for an unknown name, and a
 `status` starting `no_runner` when the play session has none. A run ends with the play session: the status says so.
+
+The state's tests also carry `path` and `status`, and the state adds `progress { done, total, test, step, elapsed_ms,
+estimate_ms, repetition, stopping }`, `missing` (tests a preset named that the level lacks) and `reviews` (the
+screenshot reviews of this session, each like the `editor.tests_panel_screenshot_review` result).
+
+### Paths, filters and groups
+
+Each test has a dotted path `source.level.name`: `placed` for tests placed in a level, then the level file's stem
+(`unsaved` for a level never saved), then the test name. The filter matches words case-insensitively against the path,
+`tag:name` matches a tag, and a leading `-` excludes what the term matches; every term must hold. The status toggles
+`passed`, `failed`, `errored`, `skipped`, `not_run` and `has_warnings` hide or show rows (`errored` is an aborted test,
+`skipped` a disabled or skipped one; with `has_warnings` on only tests with notes show). Filtering never changes the
+selection; `select_visible` selects exactly the rows shown and nothing else.
+
+`group` arranges the tree by `path` (one level per dotted segment), `tag` (a test with two tags sits under both;
+`untagged` collects the rest), `level` or `result`. Each group row has a check of `all`, `none` or `some` for its
+tests; ticking a group ticks all its tests. `collapse` and `expand` take a group's `key`. All of this is view state:
+none of it is on the undo stack.
+
+### Presets
+
+A preset holds the selection, the filter, the toggles, the grouping and the run settings (repeat count, stop on the
+first failure, isolated reload). `All`, `Failed last run` and `Smoke` (tests tagged `smoke`) are built in and cannot
+be saved over or deleted. Saving over a saved preset answers `preset_exists` unless `overwrite: true`; the panel asks
+before replacing. Applying a preset that names tests the level lacks selects the rest and answers their names in
+`missing`. With a project open, saved presets are `config/test_presets.ron` (format `test-presets` v1,
+`docs/formats/test-presets-ron.md`, ADR-15233). The file is read again before every preset action, so a preset stored
+by another editor is kept, and a fresh editor on the same project lists them after a restart. `test_presets_unreadable`
+names a file that does not parse (it is not overwritten). `test_presets_io` names a write that failed. `regia test --preset`
+runs the same file.
+
+### Stop, repeat and progress
+
+`editor.tests_panel_stop` lets the running test finish, teardown included, then ends the run: the tests after it stay
+`not_run` and no further repetition starts. The repeat count (1 to 100) reruns the selection; the report shown is the
+last repetition's. Stop on first failure ends the run, and any repetitions, after the first failed or aborted test.
+The progress bar shows done of total, the elapsed time and an estimate from the mean test time so far, and the current
+test and step.
+
+### Export
+
+`editor.tests_panel_export_csv` writes the rows the view shows, in view order, with the columns `path, verdict,
+duration_ms, warnings, errors, message` (warnings are the test's notes; errors its failed or aborted passes and steps).
+Without `path` the text comes back in `text`; with one, the file is written atomically under the project.
+`format: "tsv"` answers the selected shown rows tab-separated, the same text the panel's Copy button puts on the
+clipboard. `no_run` before any run, `nothing_visible` when the view is empty (the panel greys the button out then).
+
+### Screenshot review
+
+References live at `tests/screenshots/<test>/<backend>.png`. Extra accepted looks sit beside it as
+`<backend>.<variant>.png`; a capture passes when it matches any of them. A backend with no reference of its own is
+compared with the `lavapipe` one. `editor.tests_panel_screenshot_review` compares a captured PNG and answers
+`passed`, `failed` or `needs_review` (no reference yet), copying the candidate and, on a failure, a difference
+picture (differing pixels in red over a dimmed copy) to `Saved/TestRuns/screenshots/<test>/`.
+
+Two bounds decide a comparison. A pixel differs when any channel is further apart than the channel tolerance. The
+local bound caps the share of differing pixels inside every 16x16 block; the global bound caps the share over the
+whole picture. An object that moved a little fails the local bound where it was and where it went, even when the
+global share stays small. The presets:
+
+| Preset | Channel | Local | Global |
+|---|---|---|---|
+| `exact` | 0 | 0 | 0 |
+| `low` (default) | 2 | 0.02 | 0.001 |
+| `medium` | 8 | 0.05 | 0.005 |
+| `high` | 24 | 0.15 | 0.02 |
+| `custom` | `channel` | `local` | `global` |
+
+`luminance_only` compares the brightness of each pixel instead of its three channels, so a hue drift with equal
+brightness passes. `allow_shift` lets a pixel match any of its eight neighbors in the reference, which absorbs
+one-pixel rasterization jitter along edges.
+
+`editor.tests_panel_screenshot_accept` writes the reviewed capture as the reference (atomically) and marks the review
+passed; the next review of that test and backend passes. It needs the `review` grant, which only the owner gives an
+agent. Errors: `bad_params` (missing names, an unknown preset, `custom` without its three numbers), `no_project`,
+`bad_path` (an image outside the project or not a `.csv` export path), `image_unreadable`, `review_failed`,
+`no_review` (accept before a review), `accept_failed`, `export_failed`, `not_running` (stop with no run),
+`unknown_preset`, `preset_exists`, `builtin_preset`.
 
 ## Device instances
 
@@ -217,6 +306,12 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 editor.tests_panel_open {"test": "<test>"}
 editor.tests_panel_run
 editor.tests_panel_state
+editor.tests_panel_view {"filter": "door -slow", "group": "tag", "select_visible": true}
+editor.tests_panel_preset {"action": "apply", "name": "Failed last run"}
+editor.tests_panel_export_csv {"path": "Saved/TestRuns/tests.csv"}
+editor.tests_panel_screenshot_review {"test": "<test>", "image": "Saved/capture.png", "preset": "medium"}
+editor.tests_panel_screenshot_accept {"test": "<test>"}
+editor.tests_panel_stop
 functest.abort
 functest.bless {"test": "door_opens"}
 functest.list

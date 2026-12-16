@@ -116,21 +116,78 @@ pub const TERRAIN_DEBUG_VIEWS: &[TerrainDebugView] = &[
     },
 ];
 
+/// The text every cost view prints: the shading is deliberately wrong, only the pass time counts.
+const COST: &str =
+    "the lit terrain with one term switched off, for timing the forward pass (the picture is wrong)";
+
+/// The cost views of the shared colour pass (`terrain.wgsl` `cost_off` / `ab_off`, ADR-1491 and
+/// ADR-14127) and the surface-cost probe (98): each switches one term off so `play.hitch_report`
+/// can time what it costs. Views 70-95 run the full shader (`gpu::cost_view_needs_full_shader`);
+/// 70 switches nothing off and is their baseline. They keep the terrain virtual texture's
+/// surface where it hits, as the lit terrain does; 98 bypasses it for a flat grey surface.
+pub const TERRAIN_COST_VIEWS: &[TerrainDebugView] = &[
+    cost(70, "cost_baseline"),
+    cost(71, "cost_probes"),
+    cost(72, "cost_sky_map"),
+    cost(73, "cost_mesh_occluders"),
+    cost(74, "cost_contact"),
+    cost(75, "cost_sun_specular"),
+    cost(76, "cost_sky_reflection"),
+    cost(77, "cost_local_lights"),
+    cost(78, "cost_vt_cached"),
+    cost(79, "cost_footprint_normal"),
+    cost(80, "cost_layers"),
+    cost(81, "cost_mid_detail"),
+    cost(82, "cost_strata"),
+    cost(83, "cost_cliff_relief"),
+    cost(84, "cost_rock"),
+    cost(85, "cost_talus"),
+    cost(86, "cost_relief_march"),
+    cost(87, "cost_cavity"),
+    cost(88, "cost_horizon"),
+    cost(89, "cost_macro"),
+    cost(90, "cost_stochastic"),
+    cost(91, "cost_height_blend"),
+    cost(92, "cost_tiling_ab"),
+    cost(93, "cost_cascade_shadow"),
+    cost(94, "cost_ground_sun"),
+    cost(95, "cost_fill"),
+    TerrainDebugView {
+        id: 98,
+        name: "cost_surface_probe",
+        channels: "the terrain lit with a flat grey surface in place of its layers, for timing the surface (the picture is wrong)",
+    },
+];
+
+const fn cost(id: u32, name: &'static str) -> TerrainDebugView {
+    TerrainDebugView {
+        id,
+        name,
+        channels: COST,
+    }
+}
+
 impl TerrainDebugView {
-    /// The view with this number or name (`"8"` and `"sun_split"` both name view 8).
+    /// The view with this number or name (`"8"` and `"sun_split"` both name view 8), a debug
+    /// view ([`TERRAIN_DEBUG_VIEWS`]) or a cost view ([`TERRAIN_COST_VIEWS`]).
     #[must_use]
     pub fn find(key: &str) -> Option<Self> {
         let key = key.trim();
         TERRAIN_DEBUG_VIEWS
             .iter()
+            .chain(TERRAIN_COST_VIEWS)
             .find(|v| v.name.eq_ignore_ascii_case(key) || key.parse::<u32>().ok() == Some(v.id))
             .copied()
     }
 
-    /// The view with this number.
+    /// The view with this number (a debug view or a cost view).
     #[must_use]
     pub fn by_id(id: u32) -> Option<Self> {
-        TERRAIN_DEBUG_VIEWS.iter().find(|v| v.id == id).copied()
+        TERRAIN_DEBUG_VIEWS
+            .iter()
+            .chain(TERRAIN_COST_VIEWS)
+            .find(|v| v.id == id)
+            .copied()
     }
 }
 
@@ -188,6 +245,31 @@ mod tests {
                 a.name
             );
         }
+    }
+
+    #[test]
+    fn cost_views_are_found_and_cover_70_to_95_and_98() {
+        let mut ids: Vec<u32> = TERRAIN_COST_VIEWS.iter().map(|v| v.id).collect();
+        ids.sort_unstable();
+        let mut want: Vec<u32> = (70..=95).collect();
+        want.push(98);
+        assert_eq!(ids, want);
+        for v in TERRAIN_COST_VIEWS {
+            assert_eq!(TerrainDebugView::by_id(v.id), Some(*v));
+            assert_eq!(TerrainDebugView::find(v.name), Some(*v));
+            assert_eq!(TerrainDebugView::find(&v.id.to_string()), Some(*v));
+            assert!(v.name.starts_with("cost_"), "{}", v.name);
+            for d in TERRAIN_DEBUG_VIEWS {
+                assert!(v.id != d.id && v.name != d.name, "{v:?} / {d:?}");
+            }
+        }
+        for (i, a) in TERRAIN_COST_VIEWS.iter().enumerate() {
+            for b in &TERRAIN_COST_VIEWS[i + 1..] {
+                assert!(a.name != b.name, "{a:?} / {b:?}");
+            }
+        }
+        assert_eq!(TerrainDebugView::find("Cost_Probes").map(|v| v.id), Some(71));
+        assert!(TerrainDebugView::by_id(69).is_none() && TerrainDebugView::by_id(96).is_none());
     }
 
     #[test]

@@ -58,6 +58,46 @@ fn address(params: &Value, joining: bool) -> Result<SocketAddr, RpcError> {
     Ok(parsed)
 }
 
+/// Address for presence at the selected ephemeral port, preserving IPv6 scope and flow.
+pub(super) fn ephemeral_presence_address(mut address: SocketAddr, port: u16) -> SocketAddr {
+    address.set_port(port);
+    address
+}
+
+/// Binds presence. Port 0 also binds the edit-channel TCP listener on that same port, retrying
+/// while another bind takes one of the two, so the published address is already listening.
+/// A nonzero port binds presence only; the edit channel binds later and can still fail.
+fn bind_host(address: SocketAddr) -> std::io::Result<(Transport, Option<std::net::TcpListener>)> {
+    if address.port() != 0 {
+        return Ok((Transport::bind(address)?, None));
+    }
+    let mut last = std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "no free port for presence and the edit channel",
+    );
+    for _ in 0..32 {
+        let listener = match std::net::TcpListener::bind(address) {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                last = error;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let bound = listener.local_addr()?;
+        let udp = ephemeral_presence_address(address, bound.port());
+        match Transport::bind(udp) {
+            Ok(transport) => return Ok((transport, Some(listener))),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                last = error;
+                drop(listener);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
 fn idle(world: &World) -> Result<(), RpcError> {
     if world
         .get_resource::<Session>()
@@ -92,8 +132,14 @@ pub(super) fn host(world: &mut World, params: &Value) -> Result<Value, RpcError>
             let name = name(params)?;
             let address = address(params, false)?;
             idle(world)?;
-            let transport = Transport::bind(address).map_err(|e| error("collab_io", &e.to_string()))?;
-            world.insert_resource(Session::host(transport, name));
+            let (transport, listener) = bind_host(address).map_err(|e| error("collab_io", &e.to_string()))?;
+            // A specified port binds the edit channel later (`host`). Port 0 already holds the
+            // listener, and that listener has to move onto the session.
+            let session = match listener {
+                Some(listener) => Session::host_with_listener(transport, name, Some(listener)),
+                None => Session::host(transport, name),
+            };
+            world.insert_resource(session);
         }
         "accept" | "reject" => {
             if params.get("name").is_some() || params.get("address").is_some() {

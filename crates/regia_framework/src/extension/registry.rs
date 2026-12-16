@@ -115,6 +115,18 @@ pub enum RegistrationKind {
     LocGatherSource,
     /// An asset validator the editor runs with its own (`<ext>.<validator>`, ADR-13370).
     AssetValidator,
+    /// An extra Content Browser list column (`<ext>.<column>`, ADR-14939).
+    BrowserColumn,
+    /// A Content Browser tile badge (`<ext>.<badge>`, ADR-14939).
+    BrowserBadge,
+    /// A Content Browser drop handler for file kinds the editor does not import
+    /// (`<ext>.<handler>`, ADR-14939).
+    BrowserDropHandler,
+    /// A read-only folder the Content Browser lists (`<ext>.<root>`, ADR-14939).
+    BrowserSourceRoot,
+    /// Document lifecycle hooks: flush before save, unsaved state, per-level state
+    /// (`<ext>.<hook>`, ADR-14939).
+    DocumentHook,
 }
 
 impl RegistrationKind {
@@ -144,6 +156,11 @@ impl RegistrationKind {
             Self::EditorStartup => "editor_startup",
             Self::LocGatherSource => "loc_gather_source",
             Self::AssetValidator => "asset_validator",
+            Self::BrowserColumn => "browser_column",
+            Self::BrowserBadge => "browser_badge",
+            Self::BrowserDropHandler => "browser_drop_handler",
+            Self::BrowserSourceRoot => "browser_source_root",
+            Self::DocumentHook => "document_hook",
         }
     }
 }

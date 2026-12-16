@@ -47,12 +47,14 @@ fn library() -> ClipLibrary {
         time: 0.5,
         name: "walk_step".into(),
         payload: None,
+        duration: None,
     });
     let mut run = AnimationClip::empty("run", RUN);
     run.notifies.push(Notify {
         time: 0.3,
         name: "run_step".into(),
         payload: None,
+        duration: None,
     });
     clips.insert(walk);
     clips.insert(run);

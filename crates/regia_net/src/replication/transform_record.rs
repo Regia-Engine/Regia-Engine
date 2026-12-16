@@ -6,7 +6,7 @@
 //! rotation as smallest-three at 10 bits per kept component, and the velocity at 3 x 12 bits of
 //! 1/32 m/s (raw `f32` past +-64 m/s). G. Fiedler, "Snapshot Compression" (gafferongames.com, 2015)
 //! and the public networked-physics series ("Quantization"); the 20-bit cell offset and the field
-//! widths follow the DO27 state-sync design as spec 120 § 8.2 describes it (re-derived, no code).
+//! widths follow the partner game state-sync design as spec 120 § 8.2 describes it (re-derived, no code).
 //!
 //! The absolute form is what a spawn, a tick-stream update and an update without a usable baseline
 //! carry. On the acknowledged state channel an update is a delta against the baseline the client
@@ -910,7 +910,7 @@ mod tests {
 
     /// Spec 120 § 8.2 sizes: the absolute record of a moving root at the default precision is
     /// 2 + 3 x (8 + 20) position bits, 32 rotation bits and 2 + 36 velocity bits (19 bytes, beside
-    /// the 18-byte DO27 record); a walker's delta against a baseline a round trip old is under 4.
+    /// the 18-byte a partner game record); a walker's delta against a baseline a round trip old is under 4.
     #[test]
     fn record_sizes_at_the_default_precision() {
         let base = walker(Vec3::new(123.4, 1.5, -321.7), 0.7, Vec3::new(0.9, 0.0, 1.1));

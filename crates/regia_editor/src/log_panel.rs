@@ -20,9 +20,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use regia_agent::protocol::{INVALID_PARAMS, RpcError};
+use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_core::log::ring::{self, LogQuery, LogRecord};
+use regia_ecs::prelude::{Resource, World, bevy_ecs};
+use serde_json::{Value, json};
 
 use crate::log_links::{LogLink, parse_links};
+use crate::viewport_agent::Handler;
+
+/// The `tracing` level names the minimum-level picker offers; log levels are shown as the log
+/// writes them.
+const LEVEL_NAMES: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"]; // l10n: verbatim
 
 /// Parsed lines kept before the cache starts over (only drawn rows are parsed).
 const LINK_CACHE_CAP: usize = 4096;
@@ -108,6 +117,10 @@ pub struct LogPanelState {
     tested: u64,
     /// The egui frame whose control changes were applied ([`LogPanelState::apply_toggles`]).
     toggled_frame: Option<u64>,
+    /// Warnings ingested since the log was last read or cleared.
+    pub unread_warnings: u32,
+    /// Errors ingested since the log was last read or cleared.
+    pub unread_errors: u32,
 }
 
 /// One change an Output Log control asks for. The panel applies them once per egui frame: a second
@@ -149,6 +162,8 @@ impl Default for LogPanelState {
             expanded: None,
             tested: 0,
             toggled_frame: None,
+            unread_warnings: 0,
+            unread_errors: 0,
         }
     }
 }
@@ -283,6 +298,8 @@ impl LogPanelState {
                 continue;
             }
             self.next_seq = Some(record.seq + 1);
+            // Count every ingested line, including collapsed repeats and lines the filter hides.
+            self.note_severity(&record.level);
             let passes = filter.as_ref().map(|filter| {
                 self.tested += 1;
                 filter.passes(&record)
@@ -370,6 +387,38 @@ impl LogPanelState {
         let next = page.next;
         self.ingest(page.records);
         self.next_seq = Some(self.next_seq.map_or(next, |seq| seq.max(next)));
+    }
+
+    /// Zeros the unread warning and error counts. The kept lines stay.
+    pub fn mark_read(&mut self) {
+        self.unread_warnings = 0;
+        self.unread_errors = 0;
+    }
+
+    /// Drops the kept lines and the unread counts.
+    ///
+    /// Filters, follow, collapse, and the ring cursor stay, so the next poll does not
+    /// replay lines already seen.
+    pub fn clear_log(&mut self) {
+        self.history.clear();
+        self.shown.clear();
+        self.groups.clear();
+        self.links.clear();
+        self.expanded = None;
+        self.closed_groups.clear();
+        self.dropped = 0;
+        self.overwritten = 0;
+        self.shown_for = None;
+        self.unread_warnings = 0;
+        self.unread_errors = 0;
+    }
+
+    fn note_severity(&mut self, level: &str) {
+        if level.eq_ignore_ascii_case("WARN") || level.eq_ignore_ascii_case("WARNING") {
+            self.unread_warnings = self.unread_warnings.saturating_add(1);
+        } else if level.eq_ignore_ascii_case("ERROR") {
+            self.unread_errors = self.unread_errors.saturating_add(1);
+        }
     }
 
     /// Re-tests the kept lines when a filter changed since the shown list was built.
@@ -605,7 +654,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
         egui::ComboBox::from_id_salt("log-level")
             .selected_text(state.min_level.clone())
             .show_ui(ui, |ui| {
-                for level in ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"] {
+                for level in LEVEL_NAMES {
                     ui.selectable_value(&mut state.min_level, level.to_string(), level);
                 }
             });
@@ -662,6 +711,8 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
                 overwritten = state.overwritten
             ));
         }
+    });
+    ui.horizontal_wrapped(|ui| {
         let mut collapse = state.collapse_duplicates;
         if ui
             .checkbox(
@@ -701,6 +752,9 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
             .clicked()
         {
             copy = state.selected_text();
+        }
+        if crate::agent_parity::action_button(ui, &crate::agent_parity::LOG_CLEAR).clicked() {
+            state.clear_log();
         }
         if !state.status.is_empty() {
             ui.weak(&state.status);
@@ -881,11 +935,166 @@ pub fn output_log_with_console(
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         log.set_clip_rect(rect.intersect(ui.clip_rect()));
+        crate::sessions_panel::log_pin_and_merged(&mut log, world);
         let clicked = output_log_panel(&mut log, state);
         ui.allocate_rect(rect, egui::Sense::hover());
         clicked
     })
     .inner
+}
+
+/// The spoken count of warnings and errors since the log was last read.
+///
+/// Both sides at zero is `0 warnings, 0 errors`. Otherwise only the sides that are
+/// above zero are joined, warnings first.
+#[must_use]
+pub fn severity_phrase(warnings: u32, errors: u32) -> String {
+    if warnings == 0 && errors == 0 {
+        return tr!("ed-log-panel-count-none", "0 warnings, 0 errors");
+    }
+    let mut parts = Vec::new();
+    match warnings {
+        0 => {}
+        1 => parts.push(tr!("ed-log-panel-count-one-warning", "1 warning")),
+        n => parts.push(tr!("ed-log-panel-count-warnings", "{ $n } warnings", n = n)),
+    }
+    match errors {
+        0 => {}
+        1 => parts.push(tr!("ed-log-panel-count-one-error", "1 error")),
+        n => parts.push(tr!("ed-log-panel-count-errors", "{ $n } errors", n = n)),
+    }
+    parts.join(", ")
+}
+
+/// The dock tab label. Counts are appended only while either side is above zero.
+#[must_use]
+pub fn dock_tab_title(base: &str, state: &LogPanelState) -> String {
+    if state.unread_warnings == 0 && state.unread_errors == 0 {
+        base.to_owned()
+    } else {
+        format!(
+            "{base} ({})",
+            severity_phrase(state.unread_warnings, state.unread_errors)
+        )
+    }
+}
+
+/// The screen-reader description of the log tab. Always the severity phrase, including zero.
+#[must_use]
+pub fn reader_description(state: &LogPanelState) -> String {
+    severity_phrase(state.unread_warnings, state.unread_errors)
+}
+
+/// Counts and one-shot flags shared by the shell and `editor.log_counts`.
+///
+/// The shell copies the panel's counts here each frame and applies `clear` or `mark_read`
+/// once. View state: these counts are not document edits and stay off the undo stack.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogCountSync {
+    /// Warnings since the log was last read or cleared.
+    pub warnings: u32,
+    /// Errors since the log was last read or cleared.
+    pub errors: u32,
+    /// The next shell frame zeros the panel's unread counts.
+    pub mark_read: bool,
+    /// The next shell frame drops the kept lines and the unread counts.
+    pub clear: bool,
+}
+
+/// Polls the log, applies a one-shot [`LogCountSync`], and publishes the current counts.
+///
+/// `log_focused` is the Output Log tab. An open log drawer counts as read too. Calling this
+/// twice in one frame is safe: the second poll only sees records that arrived since the first.
+pub fn sync_tab_counts(state: &mut LogPanelState, world: &mut World, log_focused: bool) {
+    let _span = tracing::info_span!("log_tab_counts").entered();
+    if let Some(sync) = world.get_resource::<LogCountSync>().cloned() {
+        if sync.clear {
+            state.clear_log();
+        }
+        if sync.mark_read {
+            state.mark_read();
+        }
+        world.remove_resource::<LogCountSync>();
+    }
+    state.poll();
+    let drawer_open = world
+        .get_resource::<crate::drawers::Drawers>()
+        .is_some_and(|drawers| drawers.open() == Some(crate::drawers::DrawerKind::Log));
+    if log_focused || drawer_open {
+        state.mark_read();
+    }
+    world.insert_resource(LogCountSync {
+        warnings: state.unread_warnings,
+        errors: state.unread_errors,
+        mark_read: false,
+        clear: false,
+    });
+}
+
+fn log_refused(code: &'static str, message: impl Into<String>) -> RpcError {
+    RpcError::new(INVALID_PARAMS, code, message, "see book/agents/profiler.md")
+}
+
+fn opt_bool(params: &Value, key: &str) -> Result<Option<bool>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(log_refused("log_bad_flag", format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn editor_log_counts(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let mark_read = opt_bool(params, "mark_read")?;
+    let clear = opt_bool(params, "clear")?;
+    let mut sync = world.get_resource::<LogCountSync>().cloned().unwrap_or_default();
+    if clear == Some(true) {
+        sync.warnings = 0;
+        sync.errors = 0;
+        sync.clear = true;
+    }
+    if mark_read == Some(true) {
+        sync.warnings = 0;
+        sync.errors = 0;
+        sync.mark_read = true;
+    }
+    let phrase = severity_phrase(sync.warnings, sync.errors);
+    let answer = json!({
+        "warnings": sync.warnings,
+        "errors": sync.errors,
+        "phrase": phrase,
+    });
+    world.insert_resource(sync);
+    Ok(answer)
+}
+
+/// `editor.log_counts`: the Output Log tab's unread warning and error counts.
+#[must_use]
+pub fn methods() -> Vec<(MethodSchema, Handler)> {
+    vec![(
+        MethodSchema {
+            name: "editor.log_counts",
+            tool: "editor_log_counts",
+            description: "Read the Output Log tab's unread warning and error counts, the same counts the tab label and its screen-reader description show. The counts cover every warning and error ingested since the tab was focused, the log drawer was opened, the log was cleared, or mark_read was set. mark_read zeros them on the next editor frame. clear drops the kept lines and zeros the counts. Counts are view state and stay off the undo stack.",
+            params: &[
+                ParamSchema {
+                    name: "mark_read",
+                    kind: "boolean",
+                    required: false,
+                    description: "true zeros the unread counts on the next editor frame. A non-boolean is log_bad_flag.",
+                },
+                ParamSchema {
+                    name: "clear",
+                    kind: "boolean",
+                    required: false,
+                    description: "true drops the kept lines and zeros the unread counts on the next editor frame. A non-boolean is log_bad_flag.",
+                },
+            ],
+            result: "{ warnings, errors, phrase }",
+            mutating: false,
+            permission: Permission::Read,
+        },
+        editor_log_counts as Handler,
+    )]
 }
 
 #[cfg(test)]
@@ -1474,5 +1683,119 @@ mod tests {
         );
         assert!(!state.group_open("alpha"), "Enter collapses the focused group");
         tab_to(&ctx, size, "Copy all", false, 40, |ui| draw(ui, &mut state));
+    }
+
+    /// PRF-05: the tab label shows warning and error counts and both clear when read or cleared.
+    #[test]
+    fn prf_05_log_tab_shows_warning_and_error_counts_and_resets_on_open() {
+        let mut state = LogPanelState::default();
+        state.ingest([
+            line(1, "WARN", "game", "a"),
+            line(2, "WARN", "game", "b"),
+            line(3, "ERROR", "game", "c"),
+            line(4, "INFO", "game", "d"),
+        ]);
+        assert_eq!(
+            dock_tab_title("Output Log", &state),
+            "Output Log (2 warnings, 1 error)"
+        );
+        assert_eq!(state.unread_warnings, 2);
+        assert_eq!(state.unread_errors, 1);
+        state.mark_read();
+        assert_eq!(dock_tab_title("Output Log", &state), "Output Log");
+        assert_eq!(state.unread_warnings, 0);
+        assert_eq!(state.unread_errors, 0);
+        state.ingest([line(5, "ERROR", "game", "e")]);
+        assert_eq!(dock_tab_title("Output Log", &state), "Output Log (1 error)");
+        state.clear_log();
+        assert_eq!(dock_tab_title("Output Log", &state), "Output Log");
+        assert_eq!(state.kept(), 0);
+        assert_eq!(state.unread_errors, 0);
+    }
+
+    /// PRF-05: the screen-reader description is the severity phrase, including the zero phrase.
+    #[test]
+    fn prf_05_log_tab_announcement_is_the_severity_phrase() {
+        let mut state = LogPanelState::default();
+        state.ingest([
+            line(1, "WARN", "game", "a"),
+            line(2, "WARNING", "game", "b"),
+            line(3, "ERROR", "game", "c"),
+            line(4, "INFO", "game", "d"),
+        ]);
+        assert_eq!(reader_description(&state), "2 warnings, 1 error");
+        state.mark_read();
+        assert_eq!(reader_description(&state), "0 warnings, 0 errors");
+    }
+
+    /// PRF-05: focusing the log tab, or opening the log drawer, marks the counts read.
+    #[test]
+    fn prf_05_sync_marks_read_when_the_log_tab_is_focused() {
+        let mut state = LogPanelState {
+            next_seq: Some(u64::MAX - 10),
+            ..Default::default()
+        };
+        state.ingest([
+            line(u64::MAX - 5, "ERROR", "game", "boom"),
+            line(u64::MAX - 4, "WARN", "game", "careful"),
+        ]);
+        let mut world = World::new();
+        sync_tab_counts(&mut state, &mut world, false);
+        assert_eq!(state.unread_errors, 1);
+        assert_eq!(state.unread_warnings, 1);
+        let published = world.get_resource::<LogCountSync>().expect("published counts");
+        assert_eq!(published.errors, 1);
+        assert_eq!(published.warnings, 1);
+        sync_tab_counts(&mut state, &mut world, true);
+        assert_eq!(state.unread_errors, 0);
+        assert_eq!(state.unread_warnings, 0);
+        assert_eq!(dock_tab_title("Output Log", &state), "Output Log");
+        let mut hidden = LogPanelState {
+            next_seq: Some(u64::MAX - 10),
+            ..Default::default()
+        };
+        hidden.ingest([line(u64::MAX - 3, "ERROR", "game", "later")]);
+        let mut drawers = crate::drawers::Drawers::default();
+        drawers.set(crate::drawers::DrawerKind::Log, true);
+        world.insert_resource(drawers);
+        sync_tab_counts(&mut hidden, &mut world, false);
+        assert_eq!(hidden.unread_errors, 0);
+    }
+
+    /// `editor.log_counts` is registered and a non-boolean flag is `log_bad_flag`.
+    #[test]
+    fn prf_05_editor_log_counts_rejects_a_bad_flag() {
+        assert!(
+            methods()
+                .iter()
+                .any(|(schema, _)| schema.name == "editor.log_counts")
+        );
+        let mut world = World::new();
+        world.insert_resource(LogCountSync {
+            warnings: 2,
+            errors: 1,
+            ..Default::default()
+        });
+        let (_, handler) = methods()
+            .into_iter()
+            .find(|(schema, _)| schema.name == "editor.log_counts")
+            .expect("editor.log_counts");
+        let answer = handler(&mut world, &json!({})).expect("read");
+        assert_eq!(answer["warnings"], 2);
+        assert_eq!(answer["errors"], 1);
+        assert_eq!(answer["phrase"], "2 warnings, 1 error");
+        let err = handler(&mut world, &json!({"mark_read": "yes"})).expect_err("bad flag");
+        let code = err
+            .data
+            .as_ref()
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_str);
+        assert_eq!(code, Some("log_bad_flag"));
+        let cleared = handler(&mut world, &json!({"clear": true, "mark_read": true})).expect("flags");
+        assert_eq!(cleared["warnings"], 0);
+        assert_eq!(cleared["errors"], 0);
+        assert_eq!(cleared["phrase"], "0 warnings, 0 errors");
+        let sync = world.get_resource::<LogCountSync>().expect("flags stored");
+        assert!(sync.clear && sync.mark_read);
     }
 }

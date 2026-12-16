@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/map_vote.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. Named issues: ballots are a BTreeMap so iteration order is the voter id (det-scan
-// rejects HashMap); the rotation subset of server.toml is parsed here so the lockstep crate does
-// not take a toml dependency; map ids are data; the ballot size and the open window are settings
-// whose defaults are 3 options and 20 seconds at the 60 Hz tick.
 
 //! End-of-match map vote.
 //!

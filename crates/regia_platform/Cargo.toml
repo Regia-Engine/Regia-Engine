@@ -15,7 +15,7 @@ workspace = true
 # Android always has it (`winit` is unconditional there, see `build.rs`).
 [features]
 default = ["window"]
-window = ["dep:winit", "dep:arboard"]
+window = ["dep:winit", "dep:arboard", "dep:smithay-client-toolkit", "dep:wayland-client"]
 # The screen-reader OS bridge (ADR-1998, Android TalkBack ADR-3454): `accessibility::AccessKitBridge`
 # and one AccessKit adapter per OS (AT-SPI, UI Automation, NSAccessibility, TalkBack).
 # The adapters attach to the winit window, so it needs `window`. On top of `accesskit-adapters`, it hooks the
@@ -45,6 +45,10 @@ accesskit_unix = { workspace = true, optional = true }
 crash-handler = { workspace = true }
 # The crash-path watchdog (raw clone/kill/alarm, async-signal-safe).
 libc = { workspace = true }
+# Wayland file drops (`os_drop`, ADR-14937): a data device on the window's own connection, which winit
+# leaves unbound. `window` feature only; the versions winit already links.
+smithay-client-toolkit = { workspace = true, optional = true }
+wayland-client = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The NSAccessibility adapter of the screen-reader bridge (`accesskit` feature, ADR-1998).
@@ -76,7 +80,8 @@ arboard = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 # The UI Automation adapter of the screen-reader bridge (`accesskit` feature, ADR-1998).
 accesskit_windows = { workspace = true, optional = true }
-windows-sys = { workspace = true, features = ["Win32_Media"] }
+# `Win32_UI_Input_KeyboardAndMouse`: the keymap reader (`ToUnicodeEx`, `MapVirtualKeyExW`, ADR-14602).
+windows-sys = { workspace = true, features = ["Win32_Media", "Win32_UI_Input_KeyboardAndMouse"] }
 # Native crash capture on Windows: the exception filter (`native_crash`, ADR-158).
 crash-handler = { workspace = true }
 

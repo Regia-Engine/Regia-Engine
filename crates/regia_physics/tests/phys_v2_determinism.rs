@@ -6,7 +6,7 @@
 //!
 //! The cross-platform legs run this file on every target the platform lanes cover.
 
-#![cfg(feature = "phys_v2")]
+#![cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;
@@ -200,8 +200,8 @@ fn backend_info_names_phys_v2_and_its_gaps() {
     let info = world.backend_info();
     assert_eq!(info.name, "phys_v2");
     assert!(matches!(info.mode, "Strict" | "Fast"), "{info:?}");
-    // multibody-joints is routed (ADR-15075); vehicles stays an unsupported gap.
+    // multibody-joints (ADR-15075) and facade vehicles (ADR-15624) are routed.
     assert!(!info.unsupported.contains(&"multibody-joints"), "{info:?}");
-    assert!(info.unsupported.contains(&"vehicles"), "{info:?}");
+    assert!(!info.unsupported.contains(&"vehicles"), "{info:?}");
     assert!(info.unsupported_hits.is_empty(), "{info:?}");
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! "Default look" shot set: DO27-like hard-surface frames rendered through the
+//! "Default look" shot set: partner-like hard-surface frames rendered through the
 //! engine's mesh renderer with nothing but the runtime defaults.
 //!
 //! The terrain shot list ([`crate::shots`]) exercises the terrain renderer. This module

@@ -364,6 +364,15 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             || OUTLINER_LEVEL_SEED.into(),
             outliner_level_load,
         ),
+        // Scene format v16 (ADR-15125): placed effect-input overrides, folded into v16.
+        text(
+            "scene.effect_inputs",
+            None,
+            regia_scene::format::SCENE_FORMAT_VERSION,
+            true,
+            || EFFECT_INPUTS_LEVEL_SEED.into(),
+            effect_inputs_level_load,
+        ),
         // regia_render (reflected components)
         text(
             "primitive",
@@ -483,6 +492,60 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                         .map_err(|err| format!("written document does not read back: {err}"))?;
                 }
                 Ok(format!("{spans} spans"))
+            },
+        ),
+        // The v13 list selection and named text filter (ADR-14598): the loader, each list's runtime
+        // selection (single mode never holds two items, `none` spawns nothing), each named filter
+        // resolving to "any text" with no registry, and a write that reads back.
+        text(
+            "ui-selection",
+            None,
+            regia_ui::UI_RON_VERSION,
+            false,
+            || include_str!("fixtures/ui.v13.example.ui.ron").into(),
+            |s| {
+                use regia_ui::authoring::{ListSelectModeDef, WidgetDef};
+                let migrators = regia_ui::UiMigrators::default();
+                let file = regia_ui::parse_ui_ron(s, "fuzz.ui.ron", &migrators).map_err(e)?;
+                let mut stack = vec![&file.root];
+                let (mut lists, mut named) = (0usize, 0usize);
+                while let Some(node) = stack.pop() {
+                    match &node.widget {
+                        Some(WidgetDef::List(_, _, def)) => {
+                            lists += 1;
+                            let selection = def.to_selection();
+                            let held = selection.as_ref().map_or(0, |s| s.to_vec().len());
+                            let bad = match def.mode {
+                                ListSelectModeDef::None => selection.is_some(),
+                                ListSelectModeDef::Single => held > 1,
+                                ListSelectModeDef::Multi => false,
+                            };
+                            if bad {
+                                return Err(format!(
+                                    "{}list selection {def:?} spawned {held} items",
+                                    super::BUG_PREFIX
+                                ));
+                            }
+                        }
+                        Some(WidgetDef::TextInput(_, _, options)) if options.filter.name().is_some() => {
+                            named += 1;
+                            if options.filter.resolve(None) != regia_ui::InputFilter::Any {
+                                return Err(format!(
+                                    "{}unregistered filter {:?} does not accept any text",
+                                    super::BUG_PREFIX,
+                                    options.filter
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    stack.extend(node.children.iter());
+                }
+                if let Ok(written) = regia_ui::write_ui_ron(&file) {
+                    regia_ui::parse_ui_ron(&written, "fuzz.ui.ron", &migrators)
+                        .map_err(|err| format!("written document does not read back: {err}"))?;
+                }
+                Ok(format!("{lists} lists, {named} named filters"))
             },
         ),
         text(
@@ -1000,6 +1063,30 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                     .map_err(e)
             },
         ),
+        text(
+            "matparams",
+            Some("matparams"),
+            regia_matgraph::MATPARAMS_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/matparams.example.ron").into(),
+            |s| {
+                regia_matgraph::MaterialParamSet::from_ron(s)
+                    .and_then(|p| p.to_ron())
+                    .map_err(e)
+            },
+        ),
+        text(
+            "matlayer",
+            Some("matlayer"),
+            regia_matgraph::MATLAYER_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/matlayer.example.ron").into(),
+            |s| {
+                regia_matgraph::MaterialLayer::from_ron(s)
+                    .and_then(|l| l.to_ron())
+                    .map_err(e)
+            },
+        ),
         // regia_2d
         text(
             "tilemap",
@@ -1188,6 +1275,18 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             |s| {
                 crate::render_job::RenderJob::from_ron(s)
                     .and_then(|t| t.to_ron())
+                    .map_err(e)
+            },
+        ),
+        text(
+            "render-queue",
+            Some("render-queue"),
+            crate::render_queue::RENDER_QUEUE_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/render-queue.example.ron").into(),
+            |s| {
+                crate::render_queue::RenderQueue::from_ron(s)
+                    .and_then(|q| q.to_ron())
                     .map_err(e)
             },
         ),
@@ -1649,10 +1748,13 @@ fn matfunc_fixture() -> String {
     regia_matgraph::MaterialFunction {
         format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
         name: "fuzz".into(),
-        inputs: vec![regia_matgraph::FunctionInput {
-            name: "p".into(),
-            ty: regia_matgraph::ValueType::Vec3,
-        }],
+        category: String::new(),
+        description: String::new(),
+        expose_to_library: false,
+        inputs: vec![regia_matgraph::FunctionInput::new(
+            "p",
+            regia_matgraph::ValueType::Vec3,
+        )],
         nodes: [
             ("in".to_string(), regia_matgraph::Node::Input("p".into())),
             (
@@ -1768,6 +1870,25 @@ fn outliner_level_load(s: &str) -> Result<String, String> {
                     .from_ron_typed(raw.get_ron(), registration)
                     .map_err(e)?;
             }
+        }
+    }
+    file.to_ron_string().map_err(e)
+}
+
+/// The seed of `scene.effect_inputs`: a v16 level with two placed copies and one component.
+const EFFECT_INPUTS_LEVEL_SEED: &str =
+    include_str!("../../tests/fixtures/format-corpus/scene/v16-effect-inputs.ron");
+
+/// A v16 level's effect-input records: the scene reader, the copy list and a component, then
+/// the scene is written again. Mutated input that omits the record loads as no overrides.
+fn effect_inputs_level_load(s: &str) -> Result<String, String> {
+    let file = regia_scene::format::SceneFile::from_ron_str(s).map_err(e)?;
+    if let Some(level) = regia_scene::effect_inputs::LevelEffectInputs::from_scene(&file) {
+        level.map_err(e)?;
+    }
+    for entity in &file.entities {
+        if let Some(parsed) = regia_scene::effect_inputs::EffectInputOverrides::from_components(entity) {
+            parsed.map_err(e)?;
         }
     }
     file.to_ron_string().map_err(e)

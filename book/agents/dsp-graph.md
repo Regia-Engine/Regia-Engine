@@ -369,3 +369,7 @@ editor.dsp_new
 editor.dsp_open
 editor.dsp_save
 ```
+
+## Inspect the canvas
+
+Use `editor.dsp_canvas { view? }` for the mixer and open patch node projections. See [DSP canvas inspection](dsp-canvas.md) for wire fields and mixer operations.

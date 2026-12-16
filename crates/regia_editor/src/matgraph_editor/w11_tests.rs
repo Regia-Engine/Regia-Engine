@@ -39,10 +39,10 @@ fn project(label: &str) -> (PathBuf, World) {
     let function = MaterialFunction {
         format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
         name: "wear".into(),
-        inputs: vec![FunctionInput {
-            name: "x".into(),
-            ty: ValueType::Vec3,
-        }],
+        category: String::new(),
+        description: String::new(),
+        expose_to_library: false,
+        inputs: vec![FunctionInput::new("x", ValueType::Vec3)],
         nodes: BTreeMap::from([
             ("x".to_string(), Node::Input("x".into())),
             ("k".to_string(), Node::Float(0.5)),

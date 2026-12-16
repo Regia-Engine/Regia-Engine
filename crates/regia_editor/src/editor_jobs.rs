@@ -512,6 +512,7 @@ impl<T: Send + 'static> WorkerJob<T> {
 /// ([`tick_system`]); the windowed Import settings window and the agent methods of both also poll.
 pub fn tick(world: &mut World) {
     crate::import_settings_panel::tick_apply_job(world);
+    crate::virtual_geometry::tick(world);
     crate::nav_preview::tick_job(world);
     // Navigation rebuild while editing (ADR-13247): after the preview job's end, so a rebuild
     // that just ended frees the next one in the same frame.
@@ -520,6 +521,8 @@ pub fn tick(world: &mut World) {
     let _ = crate::nav_bake_panel::poll(world);
     // Sequence ▸ Render movie…: progress, events and cancel of the running render-out (ADR-7726).
     crate::render_out_job::tick(world);
+    // Sequence ▸ Render Queue: sequential batch job execution, events and cancel (ADR-14896).
+    crate::render_queue_panel::tick(world);
     crate::terrain_create::tick_job(world);
     // The motion-database rebuild (ADR-7740): polled here too, so a headless editor (no shell
     // frame drawing the window) ends it and frees the next start.
@@ -541,6 +544,8 @@ pub fn tick(world: &mut World) {
     crate::cloth_panel::tick_paint_job(world);
     // Polygon modeling ▸ Export (spec 127 § 10): a returned writer publishes its GLB.
     crate::modeling_export::tick(world);
+    // The material analyzer's project scan (AST-22).
+    crate::material_analyzer::tick(world);
 }
 
 /// [`tick`] as an exclusive system for the editor app's `Last` schedule.

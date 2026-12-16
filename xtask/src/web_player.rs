@@ -141,6 +141,22 @@ fn run_checked(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Cargo arguments that build `regia_web`'s wasm `cdylib` module (`regia_web.wasm`, ADR-15561).
+fn wasm_build_args() -> [&'static str; 10] {
+    [
+        "rustc",
+        "--profile",
+        "web-release",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-p",
+        "regia_web",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]
+}
+
 /// Runs the command.
 pub fn run(root: &Path, args: &Args) -> Result<()> {
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).context("reading Cargo.lock")?;
@@ -161,15 +177,7 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
     }
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    run_checked(Command::new(cargo).current_dir(root).args([
-        "build",
-        "--profile",
-        "web-release",
-        "--target",
-        "wasm32-unknown-unknown",
-        "-p",
-        "regia_web",
-    ]))?;
+    run_checked(Command::new(cargo).current_dir(root).args(wasm_build_args()))?;
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let wasm = target.join("wasm32-unknown-unknown/web-release/regia_web.wasm");
     let out = args.out.clone().unwrap_or_else(|| target.join("web-player"));
@@ -274,6 +282,25 @@ mod tests {
         assert_eq!(
             render_json(&[row(None)]),
             r#"{"files":[{"name":"a","raw":10,"gzip":5,"brotli":null}],"total_brotli":null}"#
+        );
+    }
+
+    #[test]
+    fn wasm_build_args_request_cdylib_explicitly() {
+        assert_eq!(
+            wasm_build_args(),
+            [
+                "rustc",
+                "--profile",
+                "web-release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "regia_web",
+                "--lib",
+                "--crate-type",
+                "cdylib",
+            ]
         );
     }
 }

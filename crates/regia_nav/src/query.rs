@@ -694,13 +694,13 @@ fn reconstruct(came_from: &HashMap<u32, u32>, end: u32) -> Vec<u32> {
     path
 }
 
-/// The standard XZ cross product: positive when `(bx, bz)` is to the left of `(ax, az)`.
+/// The standard XZ cross product: positive when `(bx, b_z)` is to the left of `(ax, az)`.
 ///
 /// This is the opposite sign of [`tri_area2`]. Portal orientation uses this one so `left` is the
 /// walker's left; the funnel's tighten tests use Mononen's sign. Unifying the two flips every
 /// portal and the funnel locks the far end of each edge.
-fn cross2(ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
-    ax * bz - az * bx
+fn cross2(ax: f32, az: f32, bx: f32, b_z: f32) -> f32 {
+    ax * b_z - az * bx
 }
 
 /// Signed double-area of triangle `a-b-c` in XZ, Mononen's convention.
@@ -864,8 +864,8 @@ fn corridor_midpoints_into(start: Vec3, end: Vec3, portals: &[(Vec3, Vec3)], pts
 /// endpoints produce bit for bit.
 fn on_segment_xz(p: Vec3, a: Vec3, b: Vec3) -> bool {
     let (ax, az) = (p.x - a.x, p.z - a.z);
-    let (bx, bz) = (p.x - b.x, p.z - b.z);
-    cross2(b.x - a.x, b.z - a.z, ax, az) == 0.0 && ax * bx + az * bz <= 0.0
+    let (bx, b_z) = (p.x - b.x, p.z - b.z);
+    cross2(b.x - a.x, b.z - a.z, ax, az) == 0.0 && ax * bx + az * b_z <= 0.0
 }
 
 /// Orients an unordered portal edge `(a, b)` into `(left, right)` so `left` is on the walker's

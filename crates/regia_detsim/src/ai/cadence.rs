@@ -10,7 +10,7 @@
 //! `tick % (P * m) == base + P * (sub % m)`, where `base` (in `0..P`) and `sub` come from the entity id alone.
 //! Every think tick of a unit lies on its base lattice (`tick % P == base`) in every tier, and when one
 //! multiplier divides another (1x, 2x, 4x) the slower tier's ticks are a subset of the faster tier's. With
-//! [`PhaseRule::IdModulo`] `base = id % P` and `sub = id / P`, which is `tick % (P * m) == id % (P * m)` (DO27's
+//! [`PhaseRule::IdModulo`] `base = id % P` and `sub = id / P`, which is `tick % (P * m) == id % (P * m)` (a partner game's
 //! rule at `m = 1`).
 //!
 //! **Caps.** A channel's `max_per_tick` limits how many units run on one tick; [`super::AiCore::due_units`]
@@ -60,7 +60,7 @@ impl ChannelId {
 /// How a channel turns an entity id into a phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PhaseRule {
-    /// `base = id % period`, `sub = id / period`: DO27's rule. Even for contiguous ids; ids that share a
+    /// `base = id % period`, `sub = id / period`: a partner game's rule. Even for contiguous ids; ids that share a
     /// factor with the period (all multiples of 10 on a 10-tick channel) land on the same tick.
     #[default]
     IdModulo,
@@ -227,7 +227,7 @@ impl std::error::Error for CadenceError {}
 /// and per-channel caps (see the module docs for the phase rule).
 ///
 /// The default is [`AiSchedule`]'s cadences (decide every 10 ticks, sight every 6, id-modulo phase, no caps,
-/// no tiers), which give DO27's slices bit for bit. A period of zero is stored as one (every unit every
+/// no tiers), which give a partner game's slices bit for bit. A period of zero is stored as one (every unit every
 /// tick).
 ///
 /// Serialized, the cadence writes `decision_ticks` and `sight_ticks` (the legacy fields) next to `channels`
@@ -667,7 +667,7 @@ pub(super) fn due_into<U: super::AiAgent>(
     // allocation-free (no-ops when the capacity is already there).
     out.reserve(units.len());
     if ch.max_per_tick.is_none() && queue.pending.is_empty() {
-        // Uncapped with nothing waiting: the due slice ordered by id, equal ids in slice order (DO27's stable sort
+        // Uncapped with nothing waiting: the due slice ordered by id, equal ids in slice order (a partner game's stable sort
         // by id, bit for bit; the index tie-break makes the unstable sort give that order without a buffer).
         out.extend(
             units

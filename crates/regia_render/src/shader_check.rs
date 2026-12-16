@@ -669,8 +669,8 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         include_str!("../shaders/lab_forward.wgsl"),
         rt_forward,
     );
-    // The forward shader's many-light opaque variant and the frame's blue-noise binding
-    // (ADR-2652), as a desktop frame composes them.
+    // The forward shader's many-light opaque variant, blue-noise binding and far-band occluder
+    // storage binding (ADR-2652, ADR-14739), as a desktop frame composes them.
     push(
         &mut out,
         "lab_forward.wgsl",
@@ -679,6 +679,10 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
             ("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true)),
             ("RESTIR_DI".to_string(), ShaderDefValue::Bool(true)),
             ("FRAME_BLUE_NOISE".to_string(), ShaderDefValue::Bool(true)),
+            (
+                crate::mesh_occluders::FAR_OCCLUDER_STORAGE_DEF.to_string(),
+                ShaderDefValue::Bool(true),
+            ),
         ]),
     );
     // The energy-compensated BRDF (ADR-2632): a profile or the process opts in and every forward

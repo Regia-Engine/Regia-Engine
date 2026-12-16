@@ -11,6 +11,24 @@ pub(crate) fn lower_current_thread_priority() -> bool {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) == 0 }
 }
 
+/// Reads `CLOCK_MONOTONIC` in nanoseconds: the clock `std::time::Instant` reads on Linux and
+/// Android, and the time domain `VK_GOOGLE_display_timing` reports present times in there, so a
+/// driver timestamp can be placed on the `Instant` timeline (ADR-14604). `None` if the call fails.
+#[allow(unsafe_code)]
+pub(crate) fn monotonic_clock_ns() -> Option<u64> {
+    // SAFETY: `clock_gettime` writes only the timespec we own.
+    let ts = unsafe {
+        let mut ts = std::mem::zeroed::<libc::timespec>();
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) != 0 {
+            return None;
+        }
+        ts
+    };
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u64::try_from(ts.tv_nsec).ok()?;
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
 /// Time since the process was created (`/proc/self/stat` start time against `CLOCK_BOOTTIME`),
 /// so the boot timeline counts the dynamic loader and everything before `main`. Resolution is
 /// one clock tick (10 ms at the usual `CLK_TCK` of 100).

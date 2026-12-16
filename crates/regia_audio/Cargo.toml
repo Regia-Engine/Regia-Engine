@@ -54,7 +54,7 @@ objc2-foundation = { workspace = true }
 # Native-only test harnesses: the browser_audio_input probe example builds for wasm32 without them
 # (ADR-11330); native `cargo test` is unchanged.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-# The portal-sound acceptance tests cook DO27's Switchbacks layout fixture.
+# The portal-sound acceptance tests cook a partner game's Switchbacks layout fixture.
 regia_world_geom = { workspace = true, features = ["stage_b", "fixtures"] }
 # The hot-reload test drives the dev source watcher.
 regia_asset = { workspace = true, features = ["dev-assets"] }

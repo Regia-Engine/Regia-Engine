@@ -368,6 +368,13 @@ pub struct LabMaterial {
     /// The film's coverage (R) and thickness (G), linear bytes
     /// ([`crate::pack_thin_film_map`]). `None` is full coverage at the maximum thickness.
     pub thin_film_map: Option<LabTexture>,
+    /// Authored dielectric specular strength and tint (`KHR_materials_specular`,
+    /// [`crate::dielectric_response`]). [`crate::SpecularFactors::DEFAULT`] by default: the
+    /// plain IOR-derived dielectric, bit for bit as without the feature.
+    pub specular: crate::SpecularFactors,
+    /// Authored fabric sheen (`KHR_materials_sheen`). [`crate::SheenFactors::OFF`] by default.
+    /// A sheen the application's shading table sets for the material wins over this one.
+    pub sheen: crate::SheenFactors,
     /// The shared sampler each texture slot reads, on the texture table path (ADR-2071). The
     /// default is the sampler of every earlier release.
     pub samplers: crate::texture_table::MaterialSamplers,
@@ -429,6 +436,45 @@ pub fn volume_transmittance(
 }
 
 impl LabMaterial {
+    /// Clones this material and replaces its base RGBA, emissive RGB and emissive scale.
+    ///
+    /// All colors are linear. Values replace the authored factors, including base alpha;
+    /// they are not multiplied by the source factors or clamped. The standard surface
+    /// still multiplies these factors by its textures and evaluates emission as
+    /// `emissive[channel] * emissive_intensity`. Alpha mode and cutoff are unchanged.
+    /// A surface graph keeps its own surface function and parameters, so it may ignore
+    /// these standard factors.
+    ///
+    /// Returns `None` before cloning if any supplied value or any emissive color-times-scale
+    /// product is non-finite. Unrelated source fields are preserved without validation.
+    ///
+    /// This follows the ordinary [`Clone`] contract: every [`LabTexture::rgba`] `Vec`
+    /// is copied, even when a graph or compressed map overrides that slot. Existing
+    /// `Arc`-backed graph, compressed and shared-image resources stay shared. Cost is
+    /// linear in the owned texture bytes; cache the result for occasional material edits.
+    /// For per-frame selection highlights, use [`crate::RenderOverride::tinted`], which
+    /// changes per-instance data while retaining the shared material and GPU bind group.
+    /// The [`crate::CpuMaterial`] alias exposes this same helper.
+    #[must_use]
+    pub fn tinted(&self, base_color: [f32; 4], emissive: [f32; 3], emissive_intensity: f32) -> Option<Self> {
+        if !base_color.into_iter().all(f32::is_finite)
+            || !emissive.into_iter().all(f32::is_finite)
+            || !emissive_intensity.is_finite()
+            || !emissive
+                .into_iter()
+                .all(|channel| (channel * emissive_intensity).is_finite())
+        {
+            return None;
+        }
+        let _span = tracing::info_span!("material_tinted").entered();
+        Some(Self {
+            base_color,
+            emissive,
+            emissive_intensity,
+            ..self.clone()
+        })
+    }
+
     /// The default material as an associated const (usable in `static`s).
     pub const EMPTY: Self = Self {
         weather: crate::surface_weather::WeatherResponse::DEFAULT,
@@ -467,6 +513,8 @@ impl LabMaterial {
         vertex_ao: false,
         thin_film: crate::ThinFilmFactors::OFF,
         thin_film_map: None,
+        specular: crate::SpecularFactors::DEFAULT,
+        sheen: crate::SheenFactors::OFF,
         samplers: crate::texture_table::MaterialSamplers::DEFAULT,
         subsurface: crate::SubsurfaceFactors::OFF,
         transmission_roughness: 0.0,
@@ -1095,6 +1143,183 @@ pub fn render_lab_scene(device: &RenderDevice, scene: &LabScene) -> Result<Forwa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tinted_replaces_authored_factors_including_alpha() {
+        let source = crate::CpuMaterial {
+            base_color: [0.25, 0.5, 0.75, 0.125],
+            emissive: [0.5, 0.25, 0.125],
+            emissive_intensity: 8.0,
+            alpha_mode: ALPHA_MASK,
+            alpha_cutoff: 0.25,
+            metallic: 0.75,
+            roughness: 0.125,
+            ..LabMaterial::default()
+        };
+        let before = format!("{source:?}");
+        let mut tinted = source
+            .tinted([0.5, 0.25, 1.0, 0.75], [0.25, 0.5, 1.0], 4.0)
+            .expect("finite factors");
+        assert_eq!(tinted.base_color, [0.5, 0.25, 1.0, 0.75]);
+        assert_eq!(tinted.emissive, [0.25, 0.5, 1.0]);
+        assert_eq!(tinted.emissive_intensity, 4.0);
+        assert_eq!(format!("{source:?}"), before);
+        tinted.base_color = source.base_color;
+        tinted.emissive = source.emissive;
+        tinted.emissive_intensity = source.emissive_intensity;
+        assert_eq!(format!("{tinted:?}"), before, "every other field is preserved");
+    }
+
+    #[test]
+    fn tinted_copies_vec_textures_and_shares_arc_resources_like_clone() {
+        use std::sync::Arc;
+        let texture = || {
+            Some(LabTexture {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+            })
+        };
+        let mut graph = crate::SurfaceGraph::new("");
+        graph.textures[0] = Some(crate::GraphTexture::rgba(texture().expect("texture"), true));
+        let compressed = crate::compressed_texture::CompressedMaps {
+            albedo: Some(crate::compressed_texture::CompressedTexture {
+                format: wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+                width: 4,
+                height: 4,
+                levels: vec![vec![0u8; 8].into()],
+                normal_layout: crate::compressed_texture::NormalLayout::Xyz,
+                mip_stream: None,
+            }),
+            ..Default::default()
+        };
+        let shared = crate::SharedImage::rgba(1, 1, vec![5, 6, 7, 8], true).expect("image");
+        let source = LabMaterial {
+            albedo: texture(),
+            normal_map: texture(),
+            occlusion_map: texture(),
+            emissive_map: texture(),
+            detail_albedo: texture(),
+            detail_normal: texture(),
+            detail_roughness: texture(),
+            detail_mask: texture(),
+            height_map: texture(),
+            curvature_map: texture(),
+            thin_film_map: texture(),
+            surface_graph: Some(Arc::new(graph)),
+            compressed: Some(Arc::new(compressed)),
+            images: crate::MaterialImages {
+                albedo: Some(crate::MaterialImage::Shared(shared.clone())),
+                ..Default::default()
+            },
+            ..LabMaterial::default()
+        };
+        let clone = source.clone();
+        let mut tinted = source
+            .tinted(source.base_color, source.emissive, source.emissive_intensity)
+            .expect("finite factors");
+        assert_eq!(format!("{tinted:?}"), format!("{clone:?}"));
+        let slots = |m: &LabMaterial| {
+            [
+                m.albedo.as_ref(),
+                m.normal_map.as_ref(),
+                m.occlusion_map.as_ref(),
+                m.emissive_map.as_ref(),
+                m.detail_albedo.as_ref(),
+                m.detail_normal.as_ref(),
+                m.detail_roughness.as_ref(),
+                m.detail_mask.as_ref(),
+                m.height_map.as_ref(),
+                m.curvature_map.as_ref(),
+                m.thin_film_map.as_ref(),
+            ]
+            .map(|t| t.expect("texture").rgba.as_ptr())
+        };
+        for ((source_ptr, clone_ptr), tinted_ptr) in
+            slots(&source).into_iter().zip(slots(&clone)).zip(slots(&tinted))
+        {
+            assert_ne!(source_ptr, clone_ptr);
+            assert_ne!(source_ptr, tinted_ptr);
+            assert_ne!(clone_ptr, tinted_ptr);
+        }
+        for copy in [&clone, &tinted] {
+            assert!(Arc::ptr_eq(
+                source.surface_graph.as_ref().expect("graph"),
+                copy.surface_graph.as_ref().expect("graph")
+            ));
+            assert!(Arc::ptr_eq(
+                source.compressed.as_ref().expect("compressed"),
+                copy.compressed.as_ref().expect("compressed")
+            ));
+        }
+        let Some(crate::MaterialImage::Shared(tinted_image)) = &tinted.images.albedo else {
+            panic!("shared image retained");
+        };
+        assert_eq!(shared.identity(), tinted_image.identity());
+        assert!(Arc::ptr_eq(&shared.pixels(), &tinted_image.pixels()));
+        tinted.albedo.as_mut().expect("albedo").rgba[0] = 99;
+        assert_eq!(source.albedo.as_ref().expect("albedo").rgba, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn tinted_rejects_nonfinite_inputs_and_emissive_overflow_without_mutation() {
+        let source = LabMaterial::default();
+        let before = format!("{source:?}");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for channel in 0..4 {
+                let mut base = [1.0; 4];
+                base[channel] = bad;
+                assert!(source.tinted(base, [1.0; 3], 1.0).is_none());
+            }
+            for channel in 0..3 {
+                let mut emissive = [1.0; 3];
+                emissive[channel] = bad;
+                assert!(source.tinted([1.0; 4], emissive, 1.0).is_none());
+            }
+            assert!(source.tinted([1.0; 4], [1.0; 3], bad).is_none());
+        }
+        assert!(source.tinted([1.0; 4], [f32::MAX; 3], 2.0).is_none());
+        let unclamped = source
+            .tinted([-0.5, 2.0, 0.0, 1.5], [2.0, -1.0, 0.0], 0.0)
+            .expect("finite values are not clamped");
+        assert_eq!(unclamped.base_color, [-0.5, 2.0, 0.0, 1.5]);
+        assert_eq!(unclamped.emissive, [2.0, -1.0, 0.0]);
+        assert_eq!(unclamped.emissive_intensity, 0.0);
+        assert_eq!(format!("{source:?}"), before);
+    }
+
+    #[test]
+    #[ignore = "manual CPU allocation/copy cost measurement; no timing threshold"]
+    fn tinted_copy_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ROUNDS: u32 = 128;
+        let source = LabMaterial {
+            albedo: Some(LabTexture {
+                width: 1024,
+                height: 1024,
+                rgba: vec![127; 1024 * 1024 * 4],
+            }),
+            ..LabMaterial::default()
+        };
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            black_box(
+                black_box(&source)
+                    .tinted([1.0; 4], [0.0; 3], 1.0)
+                    .expect("finite factors"),
+            );
+        }
+        let copy_us = started.elapsed().as_secs_f64() * 1e6 / f64::from(ROUNDS);
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            black_box(crate::RenderOverride::tinted(black_box([1.0; 4])));
+        }
+        let override_us = started.elapsed().as_secs_f64() * 1e6 / f64::from(ROUNDS);
+        eprintln!(
+            "adapter=none (CPU only), rounds={ROUNDS}, owned_bytes=4194304, tinted_mean_us={copy_us:.3}, override_constructor_mean_us={override_us:.3}; includes allocation/drop, excludes uploads and rendering"
+        );
+    }
 
     #[test]
     fn lab_cluster_cap_matches_the_golden_baseline() {

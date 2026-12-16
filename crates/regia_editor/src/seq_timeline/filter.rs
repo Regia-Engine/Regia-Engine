@@ -18,7 +18,7 @@ use regia_scene::prelude::EntityGuid;
 use serde_json::{Value, json};
 
 /// The kinds the filter toggles offer (every authorable kind but `fade`, which is not a track).
-pub const FILTER_KINDS: [TrackKind; 10] = [
+pub const FILTER_KINDS: [TrackKind; 11] = [
     TrackKind::Transform,
     TrackKind::Float,
     TrackKind::Vec3,
@@ -29,6 +29,7 @@ pub const FILTER_KINDS: [TrackKind; 10] = [
     TrackKind::Sub,
     TrackKind::Video,
     TrackKind::Event,
+    TrackKind::Effect,
 ];
 
 /// The track list's filter (panel state, never written to a file).
@@ -89,6 +90,7 @@ pub fn track_kind(track: &Track) -> TrackKind {
         Channel::Sub(_) => TrackKind::Sub,
         Channel::Video(_) => TrackKind::Video,
         Channel::Event(_) => TrackKind::Event,
+        Channel::Effect(_) => TrackKind::Effect,
     }
 }
 
@@ -208,6 +210,7 @@ pub fn kind_label(kind: TrackKind) -> String {
         TrackKind::Video => tr!("ed-seq-timeline-filter-kind-video", "Video"),
         TrackKind::Fade => tr!("ed-seq-timeline-filter-kind-fade", "Fade"),
         TrackKind::Event => tr!("ed-seq-timeline-filter-kind-event", "Event"),
+        TrackKind::Effect => tr!("ed-seq-timeline-filter-kind-effect", "Effect"),
     }
 }
 

@@ -7,19 +7,17 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 
 #[test]
-fn the_mode_follows_the_adreno_workaround_and_the_environment_overrides() {
-    assert_eq!(forward_variant_mode_for(true, None), ForwardVariantMode::PerFrame);
-    assert_eq!(forward_variant_mode_for(false, None), ForwardVariantMode::Full);
+fn every_device_composes_per_frame_variants_unless_the_environment_says_full() {
+    assert_eq!(forward_variant_mode_for(None), ForwardVariantMode::PerFrame);
+    assert_eq!(forward_variant_mode_for(Some("1")), ForwardVariantMode::PerFrame);
     assert_eq!(
-        forward_variant_mode_for(false, Some("1")),
+        forward_variant_mode_for(Some("true")),
         ForwardVariantMode::PerFrame
     );
+    assert_eq!(forward_variant_mode_for(Some(" 0 ")), ForwardVariantMode::Full);
+    assert_eq!(forward_variant_mode_for(Some("false")), ForwardVariantMode::Full);
     assert_eq!(
-        forward_variant_mode_for(true, Some(" 0 ")),
-        ForwardVariantMode::Full
-    );
-    assert_eq!(
-        forward_variant_mode_for(true, Some("maybe")),
+        forward_variant_mode_for(Some("maybe")),
         ForwardVariantMode::PerFrame
     );
     assert_eq!(ForwardVariantMode::PerFrame.name(), "per_frame");
@@ -127,13 +125,16 @@ fn the_off_defines_are_declared_forward_axes_the_shader_tests() {
 }
 
 #[test]
-fn an_unkeyed_module_goes_without_the_five_adreno_blocks_only_per_frame() {
-    // Off Adreno (this test process) an unkeyed module keeps every block.
-    if !per_frame() {
-        let mut defs = HashMap::new();
-        settle_defs(&mut defs);
-        assert!(defs.is_empty(), "{defs:?}");
-    }
+fn an_unkeyed_module_goes_without_the_five_adreno_blocks_only_on_adreno() {
+    // Off Adreno (this test process) an unkeyed module keeps every block in either mode.
+    assert!(!crate::shader_workarounds::sun_shadow_pcf_only());
+    let mut defs = HashMap::new();
+    settle_defs(&mut defs);
+    assert!(defs.is_empty(), "{defs:?}");
+    assert!(unkeyed_off(true, true) == UNKEYED_OFF);
+    assert!(unkeyed_off(true, false) == ForwardExtras::NONE);
+    assert!(unkeyed_off(false, true) == ForwardExtras::NONE);
+    assert!(unkeyed_off(false, false) == ForwardExtras::NONE);
     let mut defs = HashMap::new();
     add_off_defs(&mut defs, ForwardExtras::ALL.without(UNKEYED_OFF));
     assert_eq!(defs.len(), 5);
@@ -684,7 +685,8 @@ fn the_families_cover_every_entry_their_pipelines_draw_with_and_compose() {
             family.name()
         );
     }
-    // Off Adreno (this process) a family composes the frame's set unchanged.
+    // Off Adreno (this process) a family composes the frame's set unchanged, except a graph
+    // in per-frame mode, which composes every block (`compose_full_if_it_fits`).
     if !crate::shader_workarounds::sun_shadow_pcf_only() {
         for family in ForwardFamily::EVERY {
             for set in [
@@ -692,7 +694,12 @@ fn the_families_cover_every_entry_their_pipelines_draw_with_and_compose() {
                 ForwardExtras::MESH_OCCLUDERS,
                 ForwardExtras::ALL,
             ] {
-                assert_eq!(family_extras(set, family), (set, ForwardExtras::NONE));
+                let want = if family == ForwardFamily::Graph && per_frame() {
+                    ForwardExtras::ALL
+                } else {
+                    set
+                };
+                assert_eq!(family_extras(set, family), (want, ForwardExtras::NONE));
             }
         }
     }

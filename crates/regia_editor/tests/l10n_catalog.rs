@@ -58,6 +58,24 @@ fn table_entries() -> Vec<Entry> {
             pref.category,
             "editor_prefs.rs",
         );
+        // `window_session::choice_label` falls back to the choice id as its English text.
+        if let regia_editor::editor_prefs::PrefKind::Choice(choices) = pref.kind {
+            for choice in choices {
+                push(
+                    l10n::table_key("ed-pref-choice", choice),
+                    choice,
+                    "window_session.rs",
+                );
+            }
+        }
+    }
+    // World Settings row labels (`world_settings::field_label_text`).
+    for (id, label) in regia_editor::world_settings::FIELD_LABELS {
+        push(
+            l10n::table_key("ed-world-settings-field", id),
+            label,
+            "world_settings.rs",
+        );
     }
     // Dock-tab titles (`Panel::display_title`): the built-in panels and the panel instances.
     for panel in regia_editor::editor_layout::BUILT_IN_PANELS {

@@ -147,6 +147,23 @@ impl Kit {
         if !doc.get("parts").is_some_and(Value::is_array) {
             return Err(bad("kit.json has no parts"));
         }
+        for (i, cut) in doc
+            .get("gem_cuts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let cut_id = cut.get("cut_id").and_then(Value::as_str).unwrap_or("");
+            let Some(cut_type) = cut.get("cut_type").and_then(Value::as_str) else {
+                return Err(bad(&format!("gem_cuts[{i}] ({cut_id}): missing cut_type")));
+            };
+            if regia_looks::CutType::parse(cut_type).is_none() {
+                return Err(bad(&format!(
+                    "gem_cuts[{i}] ({cut_id}): unknown cut_type {cut_type:?}"
+                )));
+            }
+        }
         Ok(Kit {
             dir: dir.to_path_buf(),
             doc,
@@ -576,6 +593,9 @@ pub fn pack(
         let cut_type = slot["cut"]
             .as_str()
             .ok_or_else(|| bad(format!("gem slot {slot_id} has no cut")))?;
+        if regia_looks::CutType::parse(cut_type).is_none() {
+            return Err(bad(format!("gem slot {slot_id}: unknown cut_type {cut_type:?}")));
+        }
         let material_slot = slot["material_slot"]
             .as_str()
             .map_or_else(|| format!("gem:{slot_id}"), str::to_string);

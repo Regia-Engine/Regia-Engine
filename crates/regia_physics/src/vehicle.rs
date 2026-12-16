@@ -11,7 +11,10 @@
 //! A [`Vehicle`] is a dynamic chassis body in the [`PhysicsWorld`] plus one ray-cast wheel per
 //! [`WheelConfig`]. Each fixed step, [`Vehicle::update`] casts every wheel's suspension ray,
 //! applies the spring, damper, engine, brake and tire-friction impulses to the chassis, and the
-//! world step then integrates them. [`Vehicle::wheel_states`] reads each wheel back for
+//! world step then integrates them. With the `phys_v2` feature that step is the Regia Physics
+//! core: the impulses stay on the rapier body, the backend copies that velocity into the core
+//! body, and the core integrates it and resolves the chassis contact (ADR-15624).
+//! [`Vehicle::wheel_states`] reads each wheel back for
 //! rendering (chassis-space and world-space pose, steer and spin angles) and for gameplay
 //! (grounded, suspension compression, contact point and normal, the ground's entity).
 //!
@@ -1503,8 +1506,31 @@ impl Vehicle {
         if let Some(groups) = self.ground_groups(layers) {
             filter = filter.groups(groups);
         }
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let saved_steering = {
+            // Rapier's `update_vehicle` steers via `rotation_from_angle`, which calls platform
+            // `sin_cos` when `steering != 0` and diverges across x86_64/aarch64 libms. Pre-rotating
+            // `axle_cs` with the deterministic kernel and zeroing `steering` during the call keeps
+            // the steered axle bit-identical across architectures (ADR-15671).
+            let mut saved = [0.0_f32; MAX_WHEELS];
+            for (slot, wheel) in saved.iter_mut().zip(self.controller.wheels_mut()) {
+                *slot = wheel.steering;
+                if wheel.steering != 0.0 {
+                    wheel.axle_cs = to_rapier_vec3(local_rotation_axle(wheel.steering));
+                    wheel.steering = 0.0;
+                }
+            }
+            saved
+        };
         let queries = physics.query_pipeline_mut(filter);
         self.controller.update_vehicle(dt, queries);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        for (saved, wheel) in saved_steering.iter().zip(self.controller.wheels_mut()) {
+            if *saved != 0.0 {
+                wheel.steering = *saved;
+                wheel.axle_cs = to_rapier_vec3(AXLE);
+            }
+        }
         // The rays were cast in the current space: the record is current again.
         self.contact_shift = Vec3::ZERO;
         self.apply_chassis_systems(physics, input, dt);

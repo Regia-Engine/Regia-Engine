@@ -71,7 +71,7 @@ While it is on, the cost is one pass over the opaque list and one hash lookup pe
 
 ## Check it
 
-On lookdev, vfx_lab or a DO27 map, turn the census on, let two frames draw, and read
+On lookdev, vfx_lab or a partner map, turn the census on, let two frames draw, and read
 `render.texture_sets`:
 
 - `resident.texture_sets` close to `resident.standard_materials`: the content brings its own

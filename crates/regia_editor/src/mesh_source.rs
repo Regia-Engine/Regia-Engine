@@ -37,6 +37,18 @@ use regia_render::{
 };
 use regia_scene::prelude::{GlobalTransform, Transform};
 
+mod material_report;
+mod model_nodes;
+
+pub use material_report::{
+    LoadedMapReport, LoadedMapStatus, MAP_REASON_BASE_COLOR_FALLBACK, MAP_REASON_IMAGE_MISSING,
+    MAP_REASON_INVALID_DATA, MAP_REASON_MATERIAL_UNUSED, MAP_REASON_NOT_BOUND,
+    MAP_REASON_OCCLUSION_SIZE_MISMATCH, MAP_REASON_ORM_PACK_FAILED, MAP_REASON_UNSUPPORTED_FORMAT,
+};
+pub use model_nodes::{
+    LoadedModelNode, LoadedModelNodes, ModelNodeKind, ModelNodePart, load_gltf_model_nodes,
+};
+
 /// One drawable piece of a loaded model: a mesh with the material its triangles use.
 #[derive(Debug, Clone)]
 pub struct ModelPart {
@@ -51,27 +63,28 @@ pub struct ModelPart {
 /// A loaded mesh asset: its parts and model-space bounds.
 #[derive(Debug, Clone)]
 pub struct LoadedModel {
-    /// Parts in material order (at least one).
+    /// Visible parts in material order; empty for a collision-only model loaded with the option on.
     pub parts: Vec<ModelPart>,
     /// The meshes of `collision_*` nodes, merged into one part with the default material, when
     /// the model was loaded with [`GltfLoadOptions::keep_collision_nodes`]; empty otherwise.
     /// Renderers draw `parts` only. A tool draws this layer as an overlay on request (ADR-1658).
-    /// Not part of the bounds, [`LoadedModel::triangles`] or [`LoadedModel::vertices`].
+    /// Excluded from [`LoadedModel::triangles`] and [`LoadedModel::vertices`]. Bounds include
+    /// this layer only when `parts` is empty, so an overlay can frame a collision-only model.
     pub collision_parts: Vec<ModelPart>,
-    /// Model-space AABB minimum corner.
+    /// Model-space AABB minimum corner of visible parts, or retained hulls when no visible part exists.
     pub aabb_min: Vec3,
-    /// Model-space AABB maximum corner.
+    /// Model-space AABB maximum corner of visible parts, or retained hulls when no visible part exists.
     pub aabb_max: Vec3,
 }
 
 impl LoadedModel {
-    /// Total triangles over every part.
+    /// Total triangles over visible parts only (zero for a collision-only model).
     #[must_use]
     pub fn triangles(&self) -> usize {
         self.parts.iter().map(|part| part.mesh.indices.len() / 3).sum()
     }
 
-    /// Total vertices over every part.
+    /// Total vertices over visible parts only (zero for a collision-only model).
     #[must_use]
     pub fn vertices(&self) -> usize {
         self.parts.iter().map(|part| part.mesh.vertices.len()).sum()
@@ -80,7 +93,12 @@ impl LoadedModel {
     fn from_parts(parts: Vec<ModelPart>, collision_parts: Vec<ModelPart>) -> Self {
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
-        for part in &parts {
+        let bounds_parts = if parts.is_empty() {
+            &collision_parts
+        } else {
+            &parts
+        };
+        for part in bounds_parts {
             for vertex in &part.mesh.vertices {
                 let p = Vec3::from_array(vertex.position);
                 min = min.min(p);
@@ -1119,165 +1137,320 @@ pub fn load_gltf_model_filtered(
 
 /// [`load_gltf_model_filtered`] with [`GltfLoadOptions`]. With `keep_collision_nodes`, the meshes
 /// of `collision_*` nodes (node transforms baked, the filter not applied to them) come back
-/// merged in [`LoadedModel::collision_parts`] with `default_material`; `parts`, the bounds and
-/// the counts stay exactly what they are without the option (ADR-1658). A tool draws
-/// `collision_parts` as an overlay when the user asks for it.
+/// merged in [`LoadedModel::collision_parts`] with `default_material`. Visible `parts` and their
+/// counts stay unchanged. Bounds enclose visible parts when any remain; otherwise they enclose
+/// the retained collision vertices, so a collision-only overlay can be framed (ADR-14743).
+/// A tool draws `collision_parts` as an overlay when the user asks for it.
 ///
 /// # Errors
 ///
-/// Not a readable glTF, or no triangles left in `parts` after the filter (a model with only
-/// collision hulls is an error even with the option on).
+/// Not a readable glTF, or no triangles left in either visible parts or retained collision parts
+/// after applying the options and the visible-node filter.
 pub fn load_gltf_model_with_options(
     path: &Path,
     default_material: &Arc<CpuMaterial>,
     keep_mesh_node: &dyn Fn(&str) -> bool,
     options: GltfLoadOptions,
 ) -> Result<LoadedModel, String> {
-    let regia_asset_pipeline::GltfOpened {
-        document,
-        buffers,
-        images,
-        load_data,
-    } = regia_asset_pipeline::open_gltf(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let authored = regia_asset_pipeline::gltf_materials(path).map_err(|err| err.to_string())?;
+    load_gltf_model_with_report(path, default_material, keep_mesh_node, options).map(|(model, _)| model)
+}
 
+/// [`load_gltf_model_with_options`] together with the loader's truthful per-slot material map
+/// binding report ([`LoadedMapReport`]): every glTF material slot reports whether it was requested,
+/// actually decoded and bound onto the runtime material, and its decoded dimensions.
+///
+/// # Errors
+///
+/// As [`load_gltf_model_with_options`].
+pub fn load_gltf_model_with_report(
+    path: &Path,
+    default_material: &Arc<CpuMaterial>,
+    keep_mesh_node: &dyn Fn(&str) -> bool,
+    options: GltfLoadOptions,
+) -> Result<(LoadedModel, Vec<LoadedMapReport>), String> {
+    let source = GltfSource::open(path)?;
     // Gather triangles per material index (None = no material).
     let mut groups: BTreeMap<Option<usize>, (Vec<LabVertex>, Vec<u32>)> = BTreeMap::new();
     let mut collision: (Vec<LabVertex>, Vec<u32>) = (Vec::new(), Vec::new());
-    let scene = document
-        .default_scene()
-        .or_else(|| document.scenes().next())
-        .ok_or_else(|| format!("{}: no scene", path.display()))?;
-    let mut stack: Vec<(gltf::Node<'_>, Mat4)> = scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
-    while let Some((node, parent)) = stack.pop() {
-        let local = Mat4::from_cols_array_2d(&node.transform().matrix());
-        let world = parent * local;
-        let is_collision = node.name().is_some_and(regia_asset::is_collision_node_name);
-        let kept = match node.name() {
-            Some(_) if is_collision => options.keep_collision_nodes,
-            Some(name) => keep_mesh_node(name),
-            None => keep_mesh_node(&format!("node_{}", node.index())),
-        };
-        if let Some(mesh) = node.mesh().filter(|_| kept) {
-            // `EXT_mesh_gpu_instancing`: this path merges a model into one mesh per material, so each
-            // instance is baked like a node of its own (ADR-3016).
-            let (copies, dropped) = load_data.baked_worlds(node.index(), world);
-            if dropped > 0 {
-                tracing::warn!(
-                    target: "regia_editor",
-                    node = node.index(),
-                    dropped,
-                    "glTF node has more instances than the merged model bakes"
-                );
-            }
-            for primitive in mesh.primitives() {
-                if primitive.mode() != gltf::mesh::Mode::Triangles {
-                    continue;
-                }
-                let Some(PrimitiveData {
-                    positions,
-                    normals,
-                    uvs,
-                    colors,
-                    tangents,
-                    indices,
-                    ..
-                }) = read_primitive(&primitive, &buffers, false)
-                else {
-                    continue;
-                };
-                let count = positions.len();
-                for world in &copies {
-                    let world = *world;
-                    // Bake the node transform; a mirroring transform flips the winding back.
-                    let normal_matrix = world.inverse().transpose();
-                    let flip = world.determinant() < 0.0;
-                    let (vertices, out_indices) = if is_collision {
-                        &mut collision
-                    } else {
-                        groups.entry(primitive.material().index()).or_default()
-                    };
-                    let base = vertices.len() as u32;
-                    for i in 0..count {
-                        let p = world.transform_point3(Vec3::from_array(positions[i]));
-                        let n = normal_matrix
-                            .transform_vector3(Vec3::from_array(normals[i]))
-                            .normalize_or_zero();
-                        let t = world
-                            .transform_vector3(Vec3::new(tangents[i][0], tangents[i][1], tangents[i][2]))
-                            .normalize_or_zero();
-                        vertices.push(LabVertex {
-                            position: p.to_array(),
-                            normal: n.to_array(),
-                            uv: uvs[i],
-                            tangent: [t.x, t.y, t.z, tangents[i][3]],
-                            color: colors.get(i).copied().unwrap_or([1.0; 4]),
-                            joints: [0; 4],
-                            weights: [0.0; 4],
-                        });
-                    }
-                    for tri in indices.as_chunks::<3>().0 {
-                        if tri.iter().any(|&i| i as usize >= count) {
-                            continue;
-                        }
-                        if flip {
-                            out_indices.extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
-                        } else {
-                            out_indices.extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
-                        }
-                    }
-                }
-            }
+    source.walk(keep_mesh_node, options, |visit| {
+        if !visit.kept {
+            return;
         }
-        for child in node.children() {
-            stack.push((child, world));
-        }
-    }
+        source.bake_node(visit, |material, data, world| {
+            let (vertices, indices) = if visit.is_collision {
+                &mut collision
+            } else {
+                groups.entry(material).or_default()
+            };
+            bake_primitive_copy(world, data, vertices, indices);
+        });
+    })?;
 
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mesh")
-        .to_string();
+    let mut materials = PartMaterials::new(&source, default_material);
     let mut parts = Vec::new();
     for (material_index, (vertices, indices)) in groups {
         if indices.is_empty() {
             continue;
         }
-        let (material, material_name) = match material_index.and_then(|i| authored.get(i).map(|m| (i, m))) {
-            Some((index, asset)) => {
-                let gltf_name = document
-                    .materials()
-                    .nth(index)
-                    .and_then(|m| m.name().map(str::to_string))
-                    .unwrap_or_else(|| format!("material {index}"));
-                let material =
-                    gltf_lab_material(&format!("{name}#{gltf_name}"), asset, &document, index, &images);
-                (Arc::new(material), gltf_name)
-            }
-            None => (Arc::clone(default_material), "default".to_string()),
-        };
+        let (material, material_name) = materials.get(material_index);
         parts.push(ModelPart {
             mesh: Arc::new(CpuMesh { vertices, indices }),
             material,
             material_name,
         });
     }
-    if parts.is_empty() {
-        return Err(format!("{}: no triangles in the default scene", path.display()));
-    }
     let mut collision_parts = Vec::new();
     if !collision.1.is_empty() {
-        collision_parts.push(ModelPart {
-            mesh: Arc::new(CpuMesh {
-                vertices: collision.0,
-                indices: collision.1,
-            }),
-            material: Arc::clone(default_material),
-            material_name: "collision".to_string(),
+        collision_parts.push(collision_part(collision.0, collision.1, default_material));
+    }
+    if parts.is_empty() && collision_parts.is_empty() {
+        return Err(source.no_triangles());
+    }
+    let loaded_maps = materials.loaded_maps();
+    Ok((LoadedModel::from_parts(parts, collision_parts), loaded_maps))
+}
+
+/// A glTF/GLB opened for the editor's loaders: the validated document ([`regia_asset_pipeline::open_gltf`]
+/// refuses hostile URIs and GLB headers and non-tree node graphs) and its authored materials.
+pub(crate) struct GltfSource {
+    pub(crate) path: PathBuf,
+    pub(crate) opened: regia_asset_pipeline::GltfOpened,
+    pub(crate) authored: Vec<MaterialAssetRon>,
+}
+
+/// One node of the default scene as [`GltfSource::walk`] reaches it.
+pub(crate) struct NodeVisit<'a> {
+    pub(crate) node: gltf::Node<'a>,
+    pub(crate) parent: Option<usize>,
+    pub(crate) local: Mat4,
+    pub(crate) world: Mat4,
+    /// The node is a `collision_*` hull ([`regia_asset::is_collision_node_name`]).
+    pub(crate) is_collision: bool,
+    /// The node's mesh (if any) is baked: the filter passed it, or it is a collision hull and
+    /// [`GltfLoadOptions::keep_collision_nodes`] is set.
+    pub(crate) kept: bool,
+}
+
+impl GltfSource {
+    /// Opens and validates `path`. Errors carry the path, as the merged loader's always have.
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let opened =
+            regia_asset_pipeline::open_gltf(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let authored = regia_asset_pipeline::gltf_materials(path).map_err(|err| err.to_string())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            opened,
+            authored,
+        })
+    }
+
+    pub(crate) fn no_triangles(&self) -> String {
+        format!("{}: no triangles in the default scene", self.path.display())
+    }
+
+    /// Visits every node of the default scene (else the first scene) depth first, with transforms
+    /// composed from the root. Order: the scene's roots and each node's children are taken from
+    /// the back of a stack, so the last root comes first. Both loaders bake in this order, which
+    /// is what makes the per-node view assemble into the merged model vertex for vertex.
+    pub(crate) fn walk<'a>(
+        &'a self,
+        keep_mesh_node: &dyn Fn(&str) -> bool,
+        options: GltfLoadOptions,
+        mut visit: impl FnMut(&NodeVisit<'a>),
+    ) -> Result<(), String> {
+        let document = &self.opened.document;
+        let scene = document
+            .default_scene()
+            .or_else(|| document.scenes().next())
+            .ok_or_else(|| format!("{}: no scene", self.path.display()))?;
+        let mut stack: Vec<(gltf::Node<'a>, Mat4, Option<usize>)> =
+            scene.nodes().map(|node| (node, Mat4::IDENTITY, None)).collect();
+        while let Some((node, parent_world, parent)) = stack.pop() {
+            let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+            let world = parent_world * local;
+            let is_collision = node.name().is_some_and(regia_asset::is_collision_node_name);
+            let kept = match node.name() {
+                Some(_) if is_collision => options.keep_collision_nodes,
+                Some(name) => keep_mesh_node(name),
+                None => keep_mesh_node(&format!("node_{}", node.index())),
+            };
+            let index = node.index();
+            for child in node.children() {
+                stack.push((child, world, Some(index)));
+            }
+            visit(&NodeVisit {
+                node,
+                parent,
+                local,
+                world,
+                is_collision,
+                kept,
+            });
+        }
+        Ok(())
+    }
+
+    /// Calls `each` for every triangle primitive of the visited node's mesh and every baked copy
+    /// of the node (`EXT_mesh_gpu_instancing` instances bake like nodes of their own, ADR-3016),
+    /// with the primitive's material index and the copy's world matrix.
+    pub(crate) fn bake_node(
+        &self,
+        visit: &NodeVisit<'_>,
+        mut each: impl FnMut(Option<usize>, &PrimitiveData, Mat4),
+    ) {
+        let Some(mesh) = visit.node.mesh() else {
+            return;
+        };
+        let (copies, dropped) = self
+            .opened
+            .load_data
+            .baked_worlds(visit.node.index(), visit.world);
+        if dropped > 0 {
+            tracing::warn!(
+                target: "regia_editor",
+                node = visit.node.index(),
+                dropped,
+                "glTF node has more instances than the merged model bakes"
+            );
+        }
+        for primitive in mesh.primitives() {
+            if primitive.mode() != gltf::mesh::Mode::Triangles {
+                continue;
+            }
+            let Some(data) = read_primitive(&primitive, &self.opened.buffers, false) else {
+                continue;
+            };
+            for world in &copies {
+                each(primitive.material().index(), &data, *world);
+            }
+        }
+    }
+}
+
+/// Appends one primitive baked at `world` to a vertex/index buffer: positions and tangents through
+/// `world`, normals through its inverse transpose, and a mirroring transform (negative determinant)
+/// flips the winding back. Triangles with an index past the primitive's vertex count are skipped;
+/// when none is left, nothing is appended, so an undrawable primitive does not widen the bounds.
+pub(crate) fn bake_primitive_copy(
+    world: Mat4,
+    data: &PrimitiveData,
+    vertices: &mut Vec<LabVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let count = data.positions.len();
+    let triangles: Vec<&[u32; 3]> = data
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|tri| tri.iter().all(|&i| (i as usize) < count))
+        .collect();
+    if triangles.is_empty() {
+        return;
+    }
+    let normal_matrix = world.inverse().transpose();
+    let flip = world.determinant() < 0.0;
+    let base = vertices.len() as u32;
+    for i in 0..count {
+        let p = world.transform_point3(Vec3::from_array(data.positions[i]));
+        let n = normal_matrix
+            .transform_vector3(Vec3::from_array(data.normals[i]))
+            .normalize_or_zero();
+        let tangent = data.tangents[i];
+        let t = world
+            .transform_vector3(Vec3::new(tangent[0], tangent[1], tangent[2]))
+            .normalize_or_zero();
+        vertices.push(LabVertex {
+            position: p.to_array(),
+            normal: n.to_array(),
+            uv: data.uvs[i],
+            tangent: [t.x, t.y, t.z, tangent[3]],
+            color: data.colors.get(i).copied().unwrap_or([1.0; 4]),
+            joints: [0; 4],
+            weights: [0.0; 4],
         });
     }
-    Ok(LoadedModel::from_parts(parts, collision_parts))
+    for tri in triangles {
+        if flip {
+            out_indices.extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
+        } else {
+            out_indices.extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
+        }
+    }
+}
+
+/// The merged collision layer's part: `default_material`, named `collision`.
+pub(crate) fn collision_part(
+    vertices: Vec<LabVertex>,
+    indices: Vec<u32>,
+    default_material: &Arc<CpuMaterial>,
+) -> ModelPart {
+    ModelPart {
+        mesh: Arc::new(CpuMesh { vertices, indices }),
+        material: Arc::clone(default_material),
+        material_name: "collision".to_string(),
+    }
+}
+
+/// Builds each glTF material once: the authored material through the engine mapping, named
+/// `<file>#<material>` for the renderer and `<material>` (or `material <index>`) for the part; no
+/// material, or one the importer did not map, is `default_material` named `default`.
+pub(crate) struct PartMaterials<'a> {
+    source: &'a GltfSource,
+    default_material: &'a Arc<CpuMaterial>,
+    file_name: String,
+    built: HashMap<Option<usize>, (Arc<CpuMaterial>, String)>,
+}
+
+impl<'a> PartMaterials<'a> {
+    pub(crate) fn new(source: &'a GltfSource, default_material: &'a Arc<CpuMaterial>) -> Self {
+        let file_name = source
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mesh")
+            .to_string();
+        Self {
+            source,
+            default_material,
+            file_name,
+            built: HashMap::new(),
+        }
+    }
+
+    /// The shared material and part name for a primitive's material index.
+    pub(crate) fn get(&mut self, material_index: Option<usize>) -> (Arc<CpuMaterial>, String) {
+        if let Some((material, name)) = self.built.get(&material_index) {
+            return (Arc::clone(material), name.clone());
+        }
+        let document = &self.source.opened.document;
+        let built = match material_index.and_then(|i| self.source.authored.get(i).map(|m| (i, m))) {
+            Some((index, asset)) => {
+                let gltf_name = document
+                    .materials()
+                    .nth(index)
+                    .and_then(|m| m.name().map(str::to_string))
+                    .unwrap_or_else(|| format!("material {index}"));
+                let material = gltf_lab_material(
+                    &format!("{}#{gltf_name}", self.file_name),
+                    asset,
+                    document,
+                    index,
+                    &self.source.opened.images,
+                );
+                (Arc::new(material), gltf_name)
+            }
+            None => (Arc::clone(self.default_material), "default".to_string()),
+        };
+        self.built.insert(material_index, built.clone());
+        built
+    }
+
+    /// Truthful binding report for every texture slot of every glTF material in the document,
+    /// checked against the runtime materials actually built for visible parts.
+    pub(crate) fn loaded_maps(&self) -> Vec<LoadedMapReport> {
+        material_report::report_gltf_source_maps(self.source, &self.built)
+    }
 }
 
 /// Loads a glTF/GLB the way the cook and `regia bake-lightmaps` see it (ADR-2635): the asset

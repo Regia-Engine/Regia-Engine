@@ -640,6 +640,9 @@ fn the_preview_poses_clip_sections_and_stop_puts_the_joints_back() {
         }]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn((
         SequencePlayer::new(sequence),
@@ -825,6 +828,9 @@ fn the_preview_plays_flat_and_spatial_sound_sections_and_counts_voices() {
         keys: Channel::Audio(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     };
     sequence
         .tracks
@@ -941,6 +947,9 @@ fn the_preview_shows_the_video_frame_of_the_section_time_on_its_bound_player() {
         keys: Channel::Video(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn((
         SequencePlayer::new(sequence),
@@ -1065,6 +1074,9 @@ fn the_preview_poses_an_animator_rig_and_stop_restores_it_bit_for_bit() {
         }]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn((
         SequencePlayer::new(sequence),
@@ -1133,6 +1145,9 @@ fn pause_stop_and_the_end_of_play_silence_the_preview_voices_and_play_resumes_th
         keys: Channel::Audio(vec![AudioSection::new("chime", 1.0, 3.0)]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn(SequencePlayer::new(sequence));
     let transport = |world: &mut World, params: Value| call(world, "editor.seq_transport", params);
@@ -1242,6 +1257,9 @@ fn transport_stop_inside_a_sound_section_starts_no_voice() {
         keys: Channel::Audio(vec![AudioSection::new("chime", 1.0, 3.0)]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn(SequencePlayer::new(sequence));
     let transport = |world: &mut World, params: Value| call(world, "editor.seq_transport", params);
@@ -1324,6 +1342,9 @@ fn play_in_editor_copies_the_authored_video_player_not_the_previewed_one() {
         keys: Channel::Video(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn((
         SequencePlayer::new(sequence),
@@ -1723,6 +1744,9 @@ fn video_preview_app(
         keys: Channel::Video(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn((
         SequencePlayer::new(sequence),
@@ -1872,6 +1896,9 @@ fn a_spatial_preview_sound_without_a_listener_is_heard_from_the_editor_camera() 
         keys: Channel::Audio(vec![section]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     world.spawn(SequencePlayer::new(sequence));
     let out = seq_preview(&mut world, &json!({ "on": true, "time": 1.5 })).expect("preview");
@@ -1920,6 +1947,9 @@ fn reverse_play_and_slow_frames_do_not_restart_voices_and_an_ended_sound_is_not_
             keys: Channel::Audio(vec![AudioSection::new(sound, 1.0, 6.0)]),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         });
     }
     world.spawn(SequencePlayer::new(sequence));
@@ -2142,6 +2172,9 @@ fn sound_track(
         keys: regia_framework::sequencer::Channel::Audio(sections),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -2205,6 +2238,9 @@ fn passing_car_sequence(
         ]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     let mut section = AudioSection::new("tone", 0.0, secs);
     section.spatial = Some(spatial);
@@ -2990,6 +3026,9 @@ fn track_rebind_preserves_video_target_kinds_and_unbound_sections() {
             keys: Channel::Video(sections),
             enabled: true,
             locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
         },
         None,
     )

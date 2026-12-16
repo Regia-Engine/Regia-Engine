@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT-0
-//! `vis_plates`: DO27's landscape plate cameras through the full runtime frame (`lookdev::chase`
+//! `vis_plates`: a partner game's landscape plate cameras through the full runtime frame (`lookdev::chase`
 //! with `--plates`), forward and through the visibility buffer, with the SSIM between them.
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> cargo run --release -p lookdev --example vis_plates --
+//! REGIA_PARTNER_CONTENT=<partner-content> cargo run --release -p lookdev --example vis_plates --
 //!     [--map switchbacks|bore_twelve] [--shot switchbacks_mid] [--size 2560x1440] [--warmup 30]
 //!     [--frames 30] [--png-dir DIR] [--threshold-px 1] [--shadow-threshold-px 1]
 //! ```
@@ -67,8 +67,8 @@ fn read_png(path: &std::path::Path) -> Result<Vec<u8>, LookdevError> {
     Ok(buf)
 }
 
-/// The runtime device plus block compression (DO27's cooked terrain is BC7/BC5/BC4), as
-/// `do27_chase` builds it.
+/// The runtime device plus block compression (a partner game's cooked terrain is BC7/BC5/BC4), as
+/// `partner_chase` builds it.
 fn device() -> Result<regia_render::RenderDevice, LookdevError> {
     let base = regia_render::RenderDevice::headless()?;
     let bc = wgpu::Features::TEXTURE_COMPRESSION_BC;
@@ -93,8 +93,8 @@ fn device() -> Result<regia_render::RenderDevice, LookdevError> {
 }
 
 fn main_inner(args: &[String]) -> Result<(), LookdevError> {
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let mut options = ChaseOptions::default();
     if let Some((w, h)) = value(args, "--size").and_then(|v| v.split_once('x')) {
         options.width = w.parse().unwrap_or(options.width);

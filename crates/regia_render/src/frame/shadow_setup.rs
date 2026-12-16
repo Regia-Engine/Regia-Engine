@@ -299,6 +299,10 @@ impl FrameRenderer {
                 .take(cascade_count)
                 .map(|c| c.split_distance),
         );
+        // The far planes this frame draws with (`FrameRenderer::csm_far_planes`).
+        let recorded = csm_splits.len().min(4);
+        self.last_csm_far_planes.1 = recorded;
+        self.last_csm_far_planes.0[..recorded].copy_from_slice(&csm_splits[..recorded]);
         let eye_v = regia_core::glam::Vec3::from_array(scene.eye);
         let mut caster_info = self.scratch.caster_info.take();
         caster_info.extend(shadow_ix.iter().map(|&index| {

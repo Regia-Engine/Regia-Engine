@@ -13,7 +13,7 @@ This is part of the one v0.6 format bump. It must merge before the v0.6 freeze.
   "platform": "linux",
   "tag": "demo",
   "product_version": "0.6.0",
-  "source_commit": "d6ed37677",
+  "source_commit": "0123456789abcdef",
   "libc_required": "",
   "tier": "",
   "chunks": [

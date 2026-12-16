@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT-0
-//! A shipped-game map load out of real paks, timed: DO27 hero assets go through `regia cook`
+//! A shipped-game map load out of real paks, timed: a partner game hero assets go through `regia cook`
 //! once (`cook`), then every run mounts those paks with no source present and loads every model
 //! through [`regia_asset::AssetServer`] and [`regia_render::cooked_model`], the path a
 //! packaged game takes (`load`).
 //!
 //! ```text
-//! pak_load_bench cook --asset hero/buildings/foundry [--asset ...] --out DIR   # REGIA_DO27_CONTENT
+//! pak_load_bench cook --asset hero/buildings/foundry [--asset ...] --out DIR   # REGIA_PARTNER_CONTENT
 //! pak_load_bench load --paks DIR [--frame 1280x720 [--png OUT.png]]
 //! pak_load_bench stats --paks DIR
 //! pak_load_bench verify --paks DIR               # record the paks as verified for this binary
@@ -88,7 +88,7 @@ fn cook(content: &Path, assets: &[String], out: &Path) -> Result<(), LookdevErro
     std::fs::create_dir_all(&project).map_err(io(&project))?;
     std::fs::write(
         project.join("Regia.toml"),
-        "[project]\nname = \"do27-map\"\nid = \"do27-map\"\nversion = \"0.1.0\"\nengine = \"0.1\"\n",
+        "[project]\nname = \"partner-map\"\nid = \"partner-map\"\nversion = \"0.1.0\"\nengine = \"0.1\"\n",
     )
     .map_err(io(&project))?;
     let mut models = Vec::new();
@@ -283,10 +283,10 @@ fn main() -> std::process::ExitCode {
                 .filter(|(i, _)| *i > 0 && args[i - 1] == "--asset")
                 .map(|(_, a)| a.clone())
                 .collect();
-            match (lookdev::do27::content_dir(), value("--out")) {
+            match (lookdev::partner::content_dir(), value("--out")) {
                 (Some(content), Some(out)) => cook(&content, &assets, &PathBuf::from(out)),
                 _ => Err(LookdevError::Config(
-                    "cook needs REGIA_DO27_CONTENT and --out".into(),
+                    "cook needs REGIA_PARTNER_CONTENT and --out".into(),
                 )),
             }
         }

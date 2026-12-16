@@ -856,7 +856,10 @@ pub fn clients_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&regia
             .unwrap_or_default();
         ui.weak(match status.reason.as_deref() {
             None | Some("not_playing") => {
-                "Press Play with a mode and clients set: each client gets its own world and view.".to_owned()
+                tr!(
+                    "ed-pie-worlds-press-play",
+                    "Press Play with a mode and clients set: each client gets its own world and view."
+                )
             }
             Some(_) => status.message,
         });

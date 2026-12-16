@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Boot fast path (`docs/specs/13-rendering.md` § 2c): the boot timeline and the branding screen.
 //!
-//! The first image a player sees must be on screen in under a second (DO27: aim 0.5 s). The
+//! The first image a player sees must be on screen in under a second (partner game: aim 0.5 s). The
 //! renderer presents a [`BootSplash`] — an image, a line of text and a fade — from the very
 //! lifecycle event that creates the window surface, with its own two-pipeline-free draw (one
 //! shader module, one pipeline per surface format) and before any game frame runs. While the
@@ -155,7 +155,7 @@ pub fn mark_ms(name: &str) -> Option<f64> {
 /// the host has called [`BootSplash::finish`], the splash is gone after at most
 /// [`BootSplash::max_duration`] (1.5 s). A splash the host has not finished stays up.
 /// Whatever was not done by the cap (the game-frame warm, the deferred pipeline variants,
-/// the first-launch quality probe) carries on behind the host's first scene (DO27's lobby).
+/// the first-launch quality probe) carries on behind the host's first scene (a partner game's lobby).
 ///
 /// A render-plugin resource, refreshed in `PreUpdate`, so `Update` systems read this frame's
 /// state; it only changes (change detection) when a field does. Hosts check it before entering
@@ -1470,7 +1470,11 @@ mod tests {
         let now = Instant::now();
         // A fallback starts its GPU fade normally; only a submitted native image skips it.
         assert_eq!(splash.phase_at(now), SplashPhase::Showing { opacity: 0.0 });
-        splash.native = NativePresent::Submitted(Some(Default::default()));
+        #[cfg(target_os = "linux")]
+        let submitted = Some(crate::platform::NativeSubmission::default());
+        #[cfg(not(target_os = "linux"))]
+        let submitted = Some(());
+        splash.native = NativePresent::Submitted(submitted);
         assert_eq!(splash.advance(now), SplashPhase::Showing { opacity: 1.0 });
         splash.set_warm_queue(Some(queue.clone()));
         assert!(splash.waiting_for_handoff(&device, format));

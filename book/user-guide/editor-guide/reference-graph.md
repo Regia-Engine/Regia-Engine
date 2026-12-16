@@ -6,7 +6,7 @@ The **Reference Graph** tab answers "what uses this asset, and what does it use?
 the assets that refer to it on the left (referrers), the asset itself in the middle, and what it
 refers to on the right (dependencies), one column per hop. Use it before you delete, move or
 rename an asset, and to find out why something ends up in a cook. The panel only reads; it never
-changes content. Depth: [Asset validators and the dependency graph
+changes content (a collection made from its node menu is written to the collections file). Depth: [Asset validators and the dependency graph
 (agents)](../../agents/asset-validators.md), [Content browser](content-browser.md).
 
 ## Open it
@@ -42,6 +42,13 @@ the Content Browser."
 | Filter by asset type | The **types:** chips (one per type present; with none chosen every type shows) | `action: "kind"` with `kind` |
 | Show the rest of a long column | The **N more** button under a column; the last chunk wraps to the first | `action: "more"` with `side` and `hop` |
 | Open the size map of the same assets | **Open size map** | `action: "open_size_map"` |
+| Node menu | Right-click a name, or Shift+F10 on the focused name | the rows below |
+| Re-center from the menu | Node menu ▸ **Re-center here** | `action: "recenter"` with `asset` |
+| Pick assets for shared references | Ctrl-click a name, or node menu ▸ **Pick for shared references** (picked names show selected) | `action: "pick"` with `asset` |
+| Show only what several assets share | Node menu ▸ **Show shared references of N assets** (the picks and this name) | `action: "shared"` with `assets` |
+| Make a collection of one side | Node menu ▸ **New collection from referrers** or **New collection from dependencies** (a personal collection named after the first root) | `editor.reference_graph_collection` with `side` |
+| Copy the shown lists | Node menu ▸ **Copy referrers**, **Copy dependencies** or **Copy all** (one path per line) | `action: "copy"` with `side?`; the text is `copied` |
+| Dim the assets the type filter hides | **Dim filtered** in the toolbar, or node menu ▸ **Dim filtered nodes** | `action: "dim"` with `on` |
 | Read the whole panel | the tab | `editor.asset_panels_state` |
 
 Assets that the selection names but that are not in the registry are listed under **missing:**
@@ -50,8 +57,9 @@ below the columns. Reading the same graph without the panel, or with several roo
 
 ## Keyboard
 
-The panel has no shortcuts of its own. Every button, drag value and name is a focusable widget:
-Tab moves between them and Enter or Space presses the focused one.
+Every button, drag value and name is a focusable widget: Tab moves between them and Enter or
+Space presses the focused one. Shift+F10 on a focused name opens its node menu; Tab walks the
+menu's items.
 
 ## Known limits
 

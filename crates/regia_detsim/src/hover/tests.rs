@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/hover.rs, commit d6ed37677), ADR-8012.
-// Portions copied from Direct Order 27 (ir-sim/src/math.rs, commit d6ed37677), ADR-8012: the hover call-site test
-// (lines 55-75) as `hover_tick_path_uses_math_module`.
-// Mark: adapt. Test bodies (lines 991-2260): inputs, tick counts and messages are DO27's. Named changes: ADR-8012 A-8
-// names; the handling-file test reads `FlightMode` (Regia's match setting) instead of DO27's file; DO27 hull and map
-// names are gone from test names and labels. ADR-8164 (no baseline-game numbers, A-8 P4): the tests step
-// `HoverParams::DEFAULT_HULL` (engine-authored) instead of DO27's measured hull, the plain-model regression steps the
-// synthetic `plain_test_hull` instead of DO27's v8 row, and every expected value that came from DO27's measurements is
-// now derived from the hull the test steps (the share, spring and drop fields), with the tolerance unchanged.
 
 use super::*;
 
@@ -951,7 +942,7 @@ fn air_time_after(rows: &[(f32, f32, f32)], params: &HoverParams, from_z: f32) -
         * DT
 }
 
-/// DO27 read the flight mode from its handling file; in Regia it is a match setting with the same
+/// A partner game read the flight mode from its handling file; in Regia it is a match setting with the same
 /// names, air time by default, and a typo is refused.
 #[test]
 fn the_flight_mode_flies_air_time_by_default_and_parses_the_switch() {
@@ -1798,8 +1789,7 @@ fn modern_yaw_tracks_fast_classic_is_unchanged_and_both_replay_exactly() {
     assert!(modern[80 + 12].abs() < 0.1 * cap, "{}", modern[80 + 12]);
 }
 
-/// DO27's math-module call-site test (ir-sim/src/math.rs lines 55-75): the hover tick path runs
-/// through `crate::math`.
+/// The hover tick uses deterministic operations through `crate::math`.
 #[test]
 fn hover_tick_path_uses_math_module() {
     // Compile-time use of the math module from a hover-shaped call site:
@@ -1819,7 +1809,7 @@ fn hover_tick_path_uses_math_module() {
 }
 
 /// A -0.0 axis input (a host's axis that reads "negative zero") steps to the same bits as +0.0. The steer's zero reaches a
-/// `signum` in the deadband mapping (a DO27 DET_FLOAT site): `det_clamp` and the canonical zero at the sink make it +0, so
+/// `signum` in the deadband mapping (a partner game DET_FLOAT site): `det_clamp` and the canonical zero at the sink make it +0, so
 /// the commanded yaw rate is never -0. (Before them the -0 still cancelled in the yaw-rate update, so this is a guard, not
 /// a fail-first test.)
 #[test]

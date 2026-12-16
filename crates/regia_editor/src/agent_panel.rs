@@ -134,7 +134,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         if session["history_error"] == true {
             ui.label(tr!(
                 "ed-agent-panel-history-could-not-be-saved",
-                "History could not be saved completely."
+                "History or staged calls could not be saved completely."
             ));
         }
         egui::ScrollArea::vertical()
@@ -206,6 +206,12 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                 "Staged editor calls ({ $len })",
                 len = staged.len()
             ));
+            if session["restored"] == true {
+                ui.label(tr!(
+                    "ed-agent-panel-staged-restored",
+                    "Restored after a restart: review, then approve or reject"
+                ));
+            }
             egui::ScrollArea::vertical()
                 .id_salt("agent-staged-calls")
                 .max_height(ui.available_height() * 0.4)

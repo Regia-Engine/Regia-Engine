@@ -26,6 +26,11 @@
 // FFT ocean (ADR-1969): tiling maps from the compute pass `water_ocean.wgsl`, read with
 // `textureLoad`, blended by the depth with the shoaled swell. The CPU mirror is `ocean.rs`
 // (`OceanFrame::grid_offset`, `OceanFrame::sample`, `FftOcean::shore_weight`).
+//
+// Lava (ADR-14606): a body with lava on is opaque, self-lit molten rock. Crust plates from cellular
+// noise (Worley 1996; F2 - F1 is small along the cell borders, where the melt shows), advected by
+// the flow in two crossfaded layers (Vlachos 2010) on their own long cycle; PCG hash (Jarzynski &
+// Olano 2020). The CPU mirror is `lava.rs` (`lava_heat`, `LavaLook::heat_flowing`).
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -47,14 +52,16 @@ struct Frame {
     depth: vec4<f32>,
     // flow phase a, phase b, weight a, cycle seconds
     flow: vec4<f32>,
-    // coarse phase, coarse weight, coarse cycle seconds, two ripple scales (1) or one (0)
+    // coarse phase, coarse weight, coarse cycle seconds, two ripple scales at the frame's tier (1) or
+    // one (0); each body draws its own tier's scales (`Body::tier`, ADR-14609)
     coarse: vec4<f32>,
     // ripple scroll in tiles: layer a xy, layer b zw
     scroll: vec4<f32>,
-    // x composite (1) or blend (0), y reflection steps, z obstacles, w display pass (0 HDR,
-    // 1 linear display target, 2 display-encoded target)
+    // x the scene copy is bound (1) or not (0), y reflection steps, z obstacles bound, w display
+    // pass (0 HDR, 1 linear display target, 2 display-encoded target); a body's path and ray steps
+    // come from its own `Body::tier` (ADR-14609)
     mode: vec4<f32>,
-    // x hit refinement steps, y sun shadow steps, z debug view (0 off, 1 transmitted, 2 reflected,
+    // x hit refinement steps, y sun shadow steps (both at the frame's tier), z debug view (0 off, 1 transmitted, 2 reflected,
     // 3 normal, 4 Fresnel, 5 foam (r) and ice (g)), w the underwater view (ADR-2342): 0 off (the
     // surface is not drawn from below), 1 on with the eye above water, body slot + 2 with the eye
     // under that body's surface
@@ -66,6 +73,16 @@ struct Frame {
     // xyz the bodies' origin offset (the frame's world = body space - xyz, spec 78 § 12.2), w the
     // lit slots (0: the extra lights are skipped)
     extra_origin: vec4<f32>,
+    // Lava crust layers (ADR-14606): phase a, phase b, weight a, w out_scale
+    lava: vec4<f32>,
+    // The planar reflection (ADR-14835): clip space of the mirrored view from the frame's world
+    // (the left-right flip included; zero without one)
+    planar_clip: mat4x4<f32>,
+    // its plane in the frame's world: normal xyz, w = dot(normal, p) on the plane
+    planar_plane: vec4<f32>,
+    // x 1 with a reflection bound, y texel -> radiance x out_scale factor, z ripple distortion (m),
+    // w the table slots sampling it (bit per slot)
+    planar_misc: vec4<f32>,
 }
 
 struct Body {
@@ -84,6 +101,17 @@ struct Body {
     // caustics (ADR-2432): x strength (0: off, also on a tier that compiles the pass out),
     // y pattern scale, z chromatic spread, w shaft march steps (0: no shafts)
     caustic: vec4<f32>,
+    // Lava (ADR-14606): rgb hottest radiance (cd/m2), w crust plate size (m; 0: the body is water)
+    lava_emit: vec4<f32>,
+    // rgb crust albedo, w crust coverage
+    lava_crust: vec4<f32>,
+    // rgb temperature-ramp exponents, w crust glow
+    lava_ramp: vec4<f32>,
+    // Far field (ADR-14653): rgb mean of heat^ramp over the pattern, w mean crust cover
+    lava_mean: vec4<f32>,
+    // the body's drawn tier (ADR-14609): x path (0 Low blend, 1 Low one-tap refraction, 2 the
+    // composite of High and Ultra), y reflection march steps, z sun shadow steps, w obstacle budget
+    tier: vec4<f32>,
 }
 
 struct Bodies {
@@ -172,6 +200,10 @@ const SHOAL_MAX: f32 = 2.0;
 const DEEP_KH: f32 = 6.2831853;
 const MIN_KH: f32 = 0.0001;
 const BREAKER_ONSET: f32 = 0.7;
+// Seconds per lava crust cycle (`lava.rs` LAVA_CYCLE_SECS).
+const LAVA_CYCLE_SECS: f32 = 12.8;
+// World offset of the second crust layer (`lava.rs` LAYER_B_OFFSET).
+const LAVA_LAYER_B: vec2<f32> = vec2<f32>(17.3, 5.9);
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -653,9 +685,9 @@ struct Hit {
 
 // Screen-space reflection: an exponential march along `dir` from `origin` against the scene depth,
 // then a bisection between the last two steps. Explicit loads only (FXC-safe loops).
-fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, dist: f32) -> Hit {
+fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, dist: f32, march: f32) -> Hit {
     let miss = Hit(vec2<f32>(0.0), 0.0);
-    let steps = u32(frame.mode.y);
+    let steps = u32(march);
     if (steps == 0u) {
         return miss;
     }
@@ -683,7 +715,8 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, dist: f32) -> Hit {
         if (lr > ls && lr - ls < thickness) {
             var a = prev;
             var b = t;
-            let refine = u32(frame.misc.x);
+            // One bisection step per eight march steps (High 3, Ultra 6).
+            let refine = steps / 8u;
             for (var j = 0u; j < 8u; j = j + 1u) {
                 if (j >= refine) {
                     break;
@@ -723,8 +756,8 @@ fn sky_on_screen(dir: vec3<f32>) -> Hit {
 
 // Screen-space sun visibility: march toward the sun against the scene depth (bank and rock
 // shadows on the water). 1 = lit.
-fn sun_visibility(origin: vec3<f32>, to_sun: vec3<f32>) -> f32 {
-    let steps = u32(frame.misc.y);
+fn sun_visibility(origin: vec3<f32>, to_sun: vec3<f32>, march: f32) -> f32 {
+    let steps = u32(march);
     if (steps == 0u || frame.sun_dir.w <= 0.0) {
         return 1.0;
     }
@@ -769,6 +802,36 @@ struct WaterShadowTile {
 @group(2) @binding(16) var<storage, read> water_recv_tiles: array<WaterShadowTile>;
 // The frame's shadow atlas (depth, read as float), or a 1 x 1 stand-in.
 @group(2) @binding(17) var water_recv_atlas: texture_2d<f32>;
+// The planar reflection drawn for this camera (ADR-14835; `Rgba8UnormSrgb`, tonemapped), or a
+// 1 x 1 stand-in no slot samples.
+@group(2) @binding(18) var water_planar_tex: texture_2d<f32>;
+
+// The planar reflection at surface point `p` (body space) with reflection normal `n` (ADR-14835):
+// `rgb` radiance x out_scale, `a` its weight (0 outside the mirrored image, fading in over the
+// image's outer 4 %). The point is put on the plane, then moved along the plane by the normal's
+// tangential part (the ripples' distortion) and projected into the mirrored view. The texel was
+// tonemapped into an sRGB target; `v / (1 - v)` scaled by `planar_misc.y` takes it back to
+// radiance (exact at mid grey, an approximation of the inverse tonemap elsewhere).
+fn planar_reflection(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    let plane_n = frame.planar_plane.xyz;
+    let world = p - frame.extra_origin.xyz;
+    let on_plane = world - plane_n * (dot(plane_n, world) - frame.planar_plane.w);
+    let q = on_plane + (n - plane_n * dot(n, plane_n)) * frame.planar_misc.z;
+    let c = frame.planar_clip * vec4<f32>(q, 1.0);
+    if (c.w <= 1.0e-5) {
+        return vec4<f32>(0.0);
+    }
+    let ndc = c.xy / c.w;
+    let puv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let edge = min(min(puv.x, 1.0 - puv.x), min(puv.y, 1.0 - puv.y));
+    let w = smoothstep(0.0, 0.04, edge);
+    if (w <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let texel = textureSampleLevel(water_planar_tex, clamp_samp, puv, 0.0).rgb;
+    let radiance = texel / max(vec3<f32>(1.0) - texel, vec3<f32>(1.0 / 16.0)) * frame.planar_misc.y;
+    return vec4<f32>(radiance, w);
+}
 
 // Visibility (1 lit, 0 shadowed) of the extra light toward `l` at `p` (body space) with tile code
 // `code`: the first of the light's cascades whose range holds the view distance and whose rect
@@ -1319,15 +1382,48 @@ fn finish(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
 }
 
 // Light at the eye's depth, as the water's scattering sees it, and the radiance of an endless
-// water column: what the eye sees looking sideways under water.
+// water column: what the eye sees looking sideways under water. The extra directional lights
+// (ADR-10495) add their light entering the water, attenuated by the eye's depth.
 fn volume_radiance(body: Body, eye_depth: f32) -> vec3<f32> {
     let sigma_t = body.absorption.rgb + vec3<f32>(body.absorption.w);
     let to_sun = frame.sun_dir.xyz;
     let down = exp(-sigma_t * eye_depth / max(to_sun.y, 0.25));
     let light_in = (frame.sun_dir.w * max(to_sun.y, 0.0) * frame.sun_color.rgb * down
-        + vec3<f32>(frame.sun_color.w) * exp(-sigma_t * eye_depth)) / PI;
+        + vec3<f32>(frame.sun_color.w) * exp(-sigma_t * eye_depth)) / PI
+        + water_extra_column_light(body, eye_depth);
     let single = body.absorption.w / max(sigma_t, vec3<f32>(1.0e-4));
     return body.scatter.rgb * light_in * single;
+}
+
+// The extra directional lights' share of the column's in-scatter light (ADR-10495): the same
+// shadowed irradiance the surface receives (`water_extra_lights`' `light_in`), attenuated by the
+// eye's depth, with the shadow test taken at the eye (a light that does not reach the eye adds
+// nothing).
+fn water_extra_column_light(body: Body, eye_depth: f32) -> vec3<f32> {
+    if (frame.extra_origin.w < 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let sigma_t = body.absorption.rgb + vec3<f32>(body.absorption.w);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    var light_in = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let row = frame.extra_dir[2u * i];
+        if (row.w < 0.5) {
+            continue;
+        }
+        let l = -normalize(row.xyz);
+        if (l.y <= 0.0) {
+            continue;
+        }
+        let colour = frame.extra_dir[2u * i + 1u];
+        let vis = water_extra_light_vis(colour.w, frame.eye.xyz, up, l);
+        if (vis <= 0.0) {
+            continue;
+        }
+        let down = exp(-sigma_t * eye_depth / max(l.y, 0.25));
+        light_in = light_in + colour.rgb * (l.y * vis / PI) * down;
+    }
+    return light_in;
 }
 
 // The surface seen from below (ADR-2342): inside the critical angle a window shows the sky or
@@ -1347,7 +1443,7 @@ fn underside(body: Body, n: vec3<f32>, v: vec3<f32>, s: vec3<f32>, d_scene: f32,
     let window = 1.0 - smoothstep(0.92, 1.0, sin_t);
     let f = mix(1.0, fresnel(cos_i, WATER_F0), window);
     var above = sky(select(vec3<f32>(0.0, 1.0, 0.0), t, inside));
-    let composite = frame.mode.x > 0.5;
+    let composite = frame.mode.x > 0.5 && body.tier.x > 1.5;
     let sky_px = d_scene >= 1.0;
     if (composite && !sky_px && inside) {
         above = textureSampleLevel(scene_tex, clamp_samp, uv, 0.0).rgb;
@@ -1412,12 +1508,91 @@ fn fs_fog(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
             gain = caustic_receiver(p, surface_y, vec2<f32>(0.0), body, min(u32(frame.misc.w) - 2u, 15u), scene_dist, sun_share);
         }
     }
-    if (frame.mode.x > 0.5) {
+    if (frame.mode.x > 0.5 && body.tier.x > 1.5) {
         let scene = textureSampleLevel(scene_tex, clamp_samp, uv, 0.0).rgb;
         return finish(scene * gain * trans + inscatter + shafts, 1.0);
     }
     let opacity = 1.0 - dot(trans, vec3<f32>(0.3333));
     return finish((inscatter + shafts) / max(opacity, 1.0e-3), opacity);
+}
+
+// ---- Lava (ADR-14606) ----
+
+fn lava_hash(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// Worley F1 and F2 at q (cell units): distances to the nearest two jittered feature points.
+fn lava_worley(q: vec2<f32>) -> vec2<f32> {
+    let c = vec2<i32>(floor(q));
+    var f1 = 1.0e9;
+    var f2 = 1.0e9;
+    for (var dj = -1; dj <= 1; dj = dj + 1) {
+        for (var di = -1; di <= 1; di = di + 1) {
+            let i = c.x + di;
+            let j = c.y + dj;
+            let h = lava_hash(u32(i) + lava_hash(u32(j)));
+            let p = vec2<f32>(f32(i) + f32(h & 0xffffu) / 65535.0, f32(j) + f32(h >> 16u) / 65535.0);
+            let d = length(p - q);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    return vec2<f32>(f1, f2);
+}
+
+// Heat (x) and crust cover (y) of the still crust pattern at xz; `fine_fade` (0..1) fades the plates'
+// fine cracks out where a pixel covers them.
+fn lava_heat(xz: vec2<f32>, scale: f32, coverage: f32, glow: f32, fine_fade: f32) -> vec2<f32> {
+    let sc = max(scale, 0.05);
+    let f = lava_worley(xz / sc);
+    let edge = f.y - f.x;
+    let w = 0.02 + 0.73 * (1.0 - clamp(coverage, 0.0, 1.0));
+    let crust = smoothstep(w, w + 0.12, edge);
+    let melt = 1.0 - 0.6 * smoothstep(0.0, w + 0.12, edge);
+    var fine = 0.0;
+    if (fine_fade > 0.0) {
+        let g = lava_worley(xz / (0.37 * sc) + vec2<f32>(3.1, 7.7));
+        fine = 0.3 * (1.0 - smoothstep(0.0, 0.07, g.y - g.x)) * fine_fade;
+    }
+    let plate = max(glow, fine * (0.3 + 0.7 * sqrt(glow)));
+    return vec2<f32>(melt * (1.0 - crust) + plate * crust, crust);
+}
+
+// The lava surface at s: the crust advected by `flow` in two layers, its melt emitting along the
+// temperature ramp, its plates lit by the sun and sky. Opaque; a ribbon fades over its last 18 cm.
+fn lava_surface(body: Body, s: vec3<f32>, flow: vec2<f32>, dist: f32, lateral: f32, half_w: f32) -> vec4<f32> {
+    let scale = body.lava_emit.w;
+    let coverage = body.lava_crust.w;
+    let glow = body.lava_ramp.w;
+    // Pixel footprint (m): below it the cracks alias, so the pattern fades to its mean
+    // radiance and crust cover (ADR-14653). The mean is of the radiance, not of the heat: the
+    // ramp is convex, so the mean heat raised to it is darker and redder than the pattern.
+    let footprint = dist * 2.0 * frame.depth.z * frame.screen.w;
+    let detail = 1.0 - smoothstep(0.08 * scale, 0.5 * scale, footprint);
+    let fine_fade = 1.0 - smoothstep(0.03 * scale, 0.18 * scale, footprint);
+    let da = flow * (frame.lava.x * LAVA_CYCLE_SECS);
+    let db = flow * (frame.lava.y * LAVA_CYCLE_SECS);
+    let ha = lava_heat(s.xz - da, scale, coverage, glow, fine_fade);
+    let hb = lava_heat(s.xz - db + LAVA_LAYER_B, scale, coverage, glow, fine_fade);
+    let hc = ha * frame.lava.z + hb * (1.0 - frame.lava.z);
+    let heat = clamp(hc.x, 0.0, 1.0);
+    let ramp = mix(body.lava_mean.rgb, pow(vec3<f32>(heat), body.lava_ramp.rgb), detail);
+    let emit = body.lava_emit.rgb * ramp * frame.lava.w;
+    let crust = mix(body.lava_mean.w, hc.y, detail);
+    let lit = body.lava_crust.rgb / PI
+        * (frame.sun_dir.w * max(frame.sun_dir.y, 0.0) * frame.sun_color.rgb + vec3<f32>(frame.sun_color.w));
+    var alpha = 1.0;
+    if (half_w < PLANE_HALF_WIDTH) {
+        alpha = 1.0 - smoothstep(half_w - 0.18, half_w, abs(lateral));
+    }
+    return finish(emit + lit * crust, alpha);
 }
 
 @fragment
@@ -1437,7 +1612,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var wave_grad = vec2<f32>(0.0);
     var foam = 0.0;
     let speed = length(in.flow);
-    let n_obs = u32(frame.mode.z);
+    let n_obs = min(u32(frame.mode.z), u32(body.tier.w));
     if (speed > 0.02 && n_obs > 0u) {
         let fdir = in.flow / speed;
         let side = vec2<f32>(-fdir.y, fdir.x);
@@ -1527,7 +1702,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var variance = ra.variance * wa + rb.variance * (1.0 - wa);
     let static_noise = textureSample(ripple_tex, ripple_samp, s.xz / (tile * 1.7) + vec2<f32>(0.19, 0.83)).a;
     let fine_noise = textureSample(ripple_tex, ripple_samp, s.xz / (tile * 0.31) + vec2<f32>(0.53, 0.29)).a;
-    if (frame.coarse.w > 0.5) {
+    if (body.tier.x > 1.5) {
         let ctile = tile * 4.0;
         let cbase = in.ripple * squash / ctile;
         let ca = local_flow * squash * (frame.coarse.x * frame.coarse.z) / ctile;
@@ -1565,6 +1740,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ribbon = half_w < PLANE_HALF_WIDTH;
     let lateral_p = in.lateral + dot(p.xz - s.xz, in.right);
     let on_water = abs(in.lateral) <= half_w;
+
+    // ---- Lava (ADR-14606): opaque, self-lit; no wet band, underside or water optics ----
+    if (body.lava_emit.w > 0.0) {
+        if (in_front || !on_water || eye.y < s.y) {
+            discard;
+        }
+        return lava_surface(body, s, in.flow, dist_s, in.lateral, half_w);
+    }
 
     let to_sun = frame.sun_dir.xyz;
     let sun_e = frame.sun_dir.w;
@@ -1627,8 +1810,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     refl_dir.y = max(abs(refl_dir.y), 0.02);
     refl_dir = normalize(refl_dir);
 
-    let composite = frame.mode.x > 0.5;
-    let sun_vis = select(1.0, sun_visibility(s + vec3<f32>(0.0, 0.02, 0.0), to_sun), composite);
+    // The body's own tier picks its path (ADR-14609): the composite of High and Ultra, or on Low
+    // the blend, with the one-tap refraction when the body asks for it.
+    let composite = frame.mode.x > 0.5 && body.tier.x > 1.5;
+    let one_tap = frame.mode.x > 0.5 && body.tier.x > 0.5 && body.tier.x < 1.5;
+    let sun_vis = select(1.0, sun_visibility(s + vec3<f32>(0.0, 0.02, 0.0), to_sun, body.tier.z), composite);
 
     // Reflection: screen-space hit, else the sky the frame shows in that direction, else the
     // analytic sky.
@@ -1638,7 +1824,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var sky_uv = vec2<f32>(0.0);
     var sky_w = 0.0;
     if (composite) {
-        let hit = trace_reflection(s, refl_dir, dist_s);
+        let hit = trace_reflection(s, refl_dir, dist_s, body.tier.y);
         hit_uv = hit.uv;
         hit_w = hit.weight;
         let sky_hit = sky_on_screen(refl_dir);
@@ -1661,6 +1847,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         + textureSampleLevel(scene_tex, clamp_samp, hit_uv - vec2<f32>(0.0, br.y), 0.0).rgb);
     refl = mix(refl, sky_seen, sky_w);
     refl = mix(refl, hit_seen, hit_w);
+    // Planar reflection (ADR-14835): a body on the plane the frame mirrored takes the mirrored
+    // view where it has an image; outside it the screen-space result above stays.
+    if (frame.planar_misc.x > 0.5 && ((u32(frame.planar_misc.w + 0.5) >> sb) & 1u) == 1u) {
+        let planar = planar_reflection(s, n_refl);
+        refl = mix(refl, planar.rgb, planar.a);
+    }
     refl = mix(refl, mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, 0.35), 0.5 * blur);
 
     // Refraction: the bed where the Snell-refracted view ray meets it (bed taken as locally flat),
@@ -1682,6 +1874,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     var bed = textureSampleLevel(scene_tex, clamp_samp, bed_uv, 0.0).rgb;
+    // The Low tier's one-tap refraction (ADR-14609; GPU Gems 2 ch. 19): the scene copy read once
+    // at an offset, the normal's share of the Snell bend to a flat bed at this pixel's depth (zero
+    // on a flat surface). No march and no fix-up of the bed's depth; one depth load masks out an
+    // offset that lands on something in front of the surface, so nothing in front refracts.
+    var bed_shift = vec3<f32>(0.0);
+    if (one_tap) {
+        let t_n = refract(-v, n, 1.0 / WATER_IOR);
+        let t_0 = refract(-v, vec3<f32>(0.0, 1.0, 0.0), 1.0 / WATER_IOR);
+        let q_n = project(s + t_n * (depth_v / max(-t_n.y, 0.2)));
+        let q_0 = project(s + t_0 * (depth_v / max(-t_0.y, 0.2)));
+        let cand = uv + body.surface.z * (q_n.xy - q_0.xy);
+        if (q_n.w != 0.0 && q_0.w != 0.0 && on_screen(cand)) {
+            let cd = textureLoad(depth_tex, texel_of(cand), 0);
+            if (linear_depth(cd) > lin_s) {
+                bed_shift = textureSampleLevel(scene_tex, clamp_samp, cand, 0.0).rgb - bed;
+            }
+        }
+    }
     if (composite) {
         let bed_xz = s.xz - v.xz * (bed_depth / max(v.y, 0.2));
         if (body.caustic.x > 0.0) {
@@ -1769,6 +1979,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = mix(rgb, foam_rgb, foam_amt * 0.85);
         alpha = mix(opacity, 1.0, foam_amt * 0.85) * shore;
         rgb = rgb / max(alpha, 1.0e-3) * shore;
+        // One tap: the share of the target the water lets through shows the offset sample instead
+        // of the straight-through bed (exactly the blend when the offset is zero).
+        let through = (1.0 - f) * t_mean * (1.0 - foam_amt * 0.85) * shore;
+        rgb = rgb + bed_shift * (through / max(alpha, 1.0e-3));
+        // A tap darker than the bed can need more darkening than the water's own light holds,
+        // which leaves a negative colour that `finish` would clamp (a bright bias). Cover k of
+        // the through share as well and put that share of the bed back into the colour: the
+        // blended result is unchanged and the colour is non-negative. k <= 1 because the tap
+        // and the water's light are non-negative, and alpha + through <= shore.
+        if (one_tap && min(rgb.x, min(rgb.y, rgb.z)) < 0.0) {
+            let pre = rgb * max(alpha, 1.0e-3);
+            let need = max(-pre / max(through * bed, vec3<f32>(1.0e-6)), vec3<f32>(0.0));
+            let k = min(max(need.x, max(need.y, need.z)), 1.0);
+            alpha = alpha + k * through;
+            rgb = (pre + k * through * bed) / max(alpha, 1.0e-3);
+        }
     }
     if (ice > 0.0) {
         let ice_n = normalize(vec3<f32>(-0.15 * slope.x, 1.0, -0.15 * slope.y));

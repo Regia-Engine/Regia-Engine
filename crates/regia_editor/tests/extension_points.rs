@@ -105,6 +105,10 @@ struct Lift(Vec3);
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Greets(u32);
 
+/// Whether `register_field_labels` refused a type the extension does not draw and an empty list.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FieldLabelRefusals(bool);
+
 /// A reflected value the custom inspector draws.
 #[derive(Reflect, Debug, Clone, PartialEq, Default)]
 struct Tint {
@@ -288,6 +292,17 @@ impl RegiaExtension for Points {
                 true
             }),
         })?;
+        // A leading dot and a repeat are dropped; another owner's or an unregistered type is refused.
+        editor.register_field_labels(Tint::type_path(), vec![".level".into(), "level".into()])?;
+        let refused_foreign = editor
+            .register_field_labels("other::Type", vec!["x".into()])
+            .is_err();
+        let refused_empty = editor
+            .register_field_labels(Tint::type_path(), Vec::new())
+            .is_err();
+        editor
+            .world_mut()
+            .insert_resource(FieldLabelRefusals(refused_foreign && refused_empty));
         Ok(())
     }
 }
@@ -1143,6 +1158,40 @@ fn a_registered_inspector_draws_and_edits_its_type() {
         info["registrations"]["build_hook"],
         json!(["points.readme", "points.stamp", "points.veto"])
     );
+}
+
+#[test]
+fn registered_field_labels_bring_an_extension_drawn_type_under_the_filters() {
+    use regia_editor::inspector::search::{PathSet, RowFilter, restrict_to_extension_fields};
+    let p = project("ext-points-field-labels");
+    let app = editor(&p);
+    assert_eq!(
+        regia_editor::extension::panel::inspector_fields(app.world(), Tint::type_path()),
+        Some(vec!["level".to_owned()])
+    );
+    assert_eq!(
+        app.world().get_resource::<FieldLabelRefusals>(),
+        Some(&FieldLabelRefusals(true)),
+        "a foreign type and an empty list are refused"
+    );
+    assert!(regia_editor::extension::panel::inspector_fields(app.world(), "other::Type").is_none());
+
+    // A search hit outside the registered fields leaves the component no row; one on them does.
+    let hits = |paths: &[&str]| PathSet::new(paths.iter().map(|p| (*p).to_owned()).collect());
+    let missed = RowFilter {
+        search: Some(hits(&["glow"])),
+        ..Default::default()
+    };
+    let missed = restrict_to_extension_fields(app.world(), Tint::type_path(), missed);
+    assert!(!missed.has_rows());
+    let found = RowFilter {
+        search: Some(hits(&["level"])),
+        modified: Some(hits(&["level", "glow"])),
+        ..Default::default()
+    };
+    let found = restrict_to_extension_fields(app.world(), Tint::type_path(), found);
+    assert!(found.has_rows());
+    assert!(found.row_visible("level"));
 }
 
 /// Tab presses (one per frame) then Enter, after an idle frame that lets the grid lay out.

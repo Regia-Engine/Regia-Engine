@@ -26,6 +26,23 @@ pub struct Proxy {
     pub query_only: bool,
 }
 
+impl Proxy {
+    /// Bitwise equality across every field, so cache consistency checks treat identical bit
+    /// patterns (including matching NaN payloads or signed zeros) as equal.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn bit_eq(&self, other: &Self) -> bool {
+        self.fat_aabb.lower.x.to_bits() == other.fat_aabb.lower.x.to_bits()
+            && self.fat_aabb.lower.y.to_bits() == other.fat_aabb.lower.y.to_bits()
+            && self.fat_aabb.lower.z.to_bits() == other.fat_aabb.lower.z.to_bits()
+            && self.fat_aabb.upper.x.to_bits() == other.fat_aabb.upper.x.to_bits()
+            && self.fat_aabb.upper.y.to_bits() == other.fat_aabb.upper.y.to_bits()
+            && self.fat_aabb.upper.z.to_bits() == other.fat_aabb.upper.z.to_bits()
+            && self.awake == other.awake
+            && self.dynamic == other.dynamic
+            && self.query_only == other.query_only
+    }
+}
+
 /// Whether two proxies form a candidate pair.
 pub fn can_pair(a: &Proxy, b: &Proxy) -> bool {
     !a.query_only

@@ -18,7 +18,7 @@
 //!
 //! The build fails, before anything is compiled, when:
 //!
-//! - any file name, manifest row or the scene path itself names Direct Order 27 content;
+//! - any file name, manifest row or the scene path itself names partner content;
 //! - a scene file has no row in `asset_manifest.json` or its row has no licence;
 //! - `[profile.shipping]` of the workspace `Cargo.toml` is not `panic = "abort"`;
 //! - `--from-windows` / `--from-linux` is given without `--git-windows` / `--git-linux` (the build id of
@@ -273,19 +273,6 @@ pub struct AssetRow {
     pub text: String,
 }
 
-/// The first Direct Order 27 marker in `text`, if any. Case, spaces, `-`, `_` and `.` do not matter, so
-/// `DO27`, `do-27`, `Direct Order 27` and `direct_order` all match. Fails closed on a harmless
-/// look-alike.
-#[must_use]
-pub fn do27_marker(text: &str) -> Option<&'static str> {
-    let squashed: String = text
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    ["directorder", "do27"].into_iter().find(|m| squashed.contains(m))
-}
-
 /// What [`check_content`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentReport {
@@ -331,30 +318,45 @@ pub fn parse_manifest(text: &str) -> Result<Vec<AssetRow>> {
     Ok(rows)
 }
 
-/// Checks a scene directory for shipping: no Direct Order 27 content anywhere in its path, file names or
+/// Checks a scene directory for shipping: no partner content anywhere in its path, file names or
 /// manifest rows, and every file with a manifest row that names a licence.
 ///
 /// # Errors
-/// An unreadable directory.
+/// An unreadable directory, or `name_policy_missing` / `name_policy_invalid` when the required
+/// packaging policy cannot be loaded.
 pub fn check_content(scene: &Path) -> Result<ContentReport> {
     let _span = tracing::info_span!("xtask::demo_package::check_content").entered();
+    crate::partner_names::require_list()?;
+    check_content_with(scene, crate::partner_names::markers())
+}
+
+fn content_marker<'a>(text: &str, markers: &'a [String]) -> Option<&'a str> {
+    let squashed: String = text
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    markers.iter().map(String::as_str).find(|m| squashed.contains(m))
+}
+
+fn check_content_with(scene: &Path, markers: &[String]) -> Result<ContentReport> {
     let mut report = ContentReport::default();
     let canonical = scene
         .canonicalize()
         .with_context(|| format!("--scene {}", scene.display()))?;
-    if let Some(marker) = do27_marker(&canonical.to_string_lossy()) {
+    if let Some(marker) = content_marker(&canonical.to_string_lossy(), markers) {
         report.problems.push(format!(
-            "do27_content_path: the scene path {} names Direct Order 27 content ({marker}); \
-             ship a scene that is not DO27's",
+            "partner_content_path: the scene path {} names partner game content ({marker}); \
+             ship a scene that is not a partner game's",
             canonical.display()
         ));
     }
     collect_files(&canonical, &canonical, &mut report)?;
     report.files.sort();
     for file in &report.files {
-        if let Some(marker) = do27_marker(file) {
+        if let Some(marker) = content_marker(file, markers) {
             report.problems.push(format!(
-                "do27_content_path: {file} names Direct Order 27 content ({marker})"
+                "partner_content_path: {file} names partner game content ({marker})"
             ));
         }
     }
@@ -381,9 +383,9 @@ pub fn check_content(scene: &Path) -> Result<ContentReport> {
                 .problems
                 .push(format!("asset_row_duplicate: {} has two rows", row.path));
         }
-        if let Some(marker) = do27_marker(&row.text) {
+        if let Some(marker) = content_marker(&row.text, markers) {
             report.problems.push(format!(
-                "do27_content_path: the row for {} names Direct Order 27 content ({marker})",
+                "partner_content_path: the row for {} names partner game content ({marker})",
                 row.path
             ));
         }
@@ -836,8 +838,13 @@ fn stage_payload(
 /// A failed content or profile check (listed all at once), a failed build, a bundle that fails its
 /// checks, or IO.
 pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
+    crate::partner_names::require_list()?;
+    run_with_policy(args, root, crate::partner_names::markers())
+}
+
+fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitCode> {
     if let Some(dir) = &args.verify {
-        return verify_package(dir);
+        return verify_package(dir, markers);
     }
     check_profile(root)?;
     let scene = if args.scene.is_absolute() {
@@ -845,7 +852,7 @@ pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
     } else {
         root.join(&args.scene)
     };
-    let report = check_content(&scene)?;
+    let report = check_content_with(&scene, markers)?;
     if !report.problems.is_empty() {
         for p in &report.problems {
             eprintln!("error: {p}");
@@ -857,7 +864,7 @@ pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     println!(
-        "demo-package: {} scene file(s), every one with a licence row, none from Direct Order 27; shipping profile aborts on panic",
+        "demo-package: {} scene file(s), every one with a licence row, none from a partner game; shipping profile aborts on panic",
         report.files.len()
     );
     if args.check {
@@ -1062,10 +1069,10 @@ pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
         );
     }
 
-    // The final scan: no Direct Order 27 name in anything produced.
+    // The final scan: no partner game name in anything produced.
     let produced = list_files(&out)?;
-    if let Some(bad) = produced.iter().find(|f| do27_marker(f).is_some()) {
-        bail!("do27_content_path: the package holds {bad}");
+    if let Some(bad) = produced.iter().find(|f| content_marker(f, markers).is_some()) {
+        bail!("partner_content_path: the package holds {bad}");
     }
     let summary = json!({
         "kind": "regia_demo_package",
@@ -1085,11 +1092,11 @@ pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
         "demo-package: {} (depot/, archive/, DECK-CHECK.md, WINDOWS-CHECK.md)",
         out.display()
     );
-    verify_package(&out)
+    verify_package(&out, markers)
 }
 
 /// `--verify` reconciles the existing summary with all of the artifacts it names.
-fn verify_package(dir: &Path) -> Result<ExitCode> {
+fn verify_package(dir: &Path, markers: &[String]) -> Result<ExitCode> {
     // Inspect the whole tree before opening any artifact: never follow a link or read a FIFO.
     let produced = list_files(dir)?;
     // Keep checksum damage a reported verification failure, as before, and avoid parsing
@@ -1102,8 +1109,11 @@ fn verify_package(dir: &Path) -> Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let mut problems = Vec::new();
-    if let Some(path) = produced.iter().find(|path| do27_marker(path).is_some()) {
-        problems.push(format!("do27_content_path: the package holds {path}"));
+    if let Some(path) = produced
+        .iter()
+        .find(|path| content_marker(path, markers).is_some())
+    {
+        problems.push(format!("partner_content_path: the package holds {path}"));
     }
     let summary_bytes = fs::read(dir.join("demo-package.json"))
         .context("demo_package_invalid: cannot read demo-package.json")?;
@@ -1222,7 +1232,7 @@ fn verify_package(dir: &Path) -> Result<ExitCode> {
         for path in [&bundle_dir, &depot_dir] {
             problems.extend(legal_problems(name, path));
             problems.extend(xess_problems(name, path, xess));
-            let content = check_content(&path.join(SCENE_DEST))?;
+            let content = check_content_with(&path.join(SCENE_DEST), markers)?;
             problems.extend(content.problems);
             if summary["scene_files"].as_u64() != Some(content.files.len() as u64) {
                 problems.push(format!("demo_package_inventory: {name} scene file count differs"));
@@ -1287,6 +1297,18 @@ fn check_package_text(path: &Path, expected: &str, problems: &mut Vec<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(args: &Args, root: &Path) -> Result<ExitCode> {
+        run_with_policy(args, root, &["privatecontent".to_owned()])
+    }
+
+    fn verify_package(dir: &Path) -> Result<ExitCode> {
+        super::verify_package(dir, &["privatecontent".to_owned()])
+    }
+
+    fn check_content(scene: &Path) -> Result<ContentReport> {
+        check_content_with(scene, &["privatecontent".to_owned()])
+    }
 
     fn scene(files: &[(&str, &str)], manifest: Option<&str>) -> PathBuf {
         let dir = regia_test_utils::unique_temp_dir("demo_package_scene");
@@ -1368,27 +1390,24 @@ mod tests {
     }
 
     #[test]
-    fn direct_order_27_content_fails_by_file_name_row_text_and_scene_path() {
-        for marker in ["DO27", "do-27", "Direct Order 27", "direct_order", "Direct.Order"] {
-            assert!(do27_marker(marker).is_some(), "{marker}");
-        }
-        for fine in ["forest", "tex/rock_01.png", "Order-form", "undo"] {
-            assert_eq!(do27_marker(fine), None, "{fine}");
-        }
+    fn partner_content_fails_by_file_name_row_text_and_scene_path() {
+        // A synthetic policy exercises rejection without requiring private publication data.
+        let marker = "privatecontent";
         // A file name.
-        let manifest = r#"{"assets":[{"path":"maps/do27_valley.ron","licence":"MIT"}]}"#;
-        let dir = scene(&[("maps/do27_valley.ron", "x")], Some(manifest));
-        assert!(codes(&check_content(&dir).expect("check")).contains(&"do27_content_path"));
+        let name = format!("maps/{marker}_valley.ron");
+        let manifest = format!(r#"{{"assets":[{{"path":"{name}","licence":"MIT"}}]}}"#);
+        let dir = scene(&[(&name, "x")], Some(&manifest));
+        assert!(codes(&check_content(&dir).expect("check")).contains(&"partner_content_path"));
         // A manifest row's source text.
         let manifest =
-            r#"{"assets":[{"path":"a","licence":"MIT","source":"exported from Direct Order 27"}]}"#;
-        let dir = scene(&[("a", "x")], Some(manifest));
+            format!(r#"{{"assets":[{{"path":"a","licence":"MIT","source":"exported from {marker}"}}]}}"#);
+        let dir = scene(&[("a", "x")], Some(&manifest));
         let report = check_content(&dir).expect("check");
-        assert_eq!(codes(&report), ["do27_content_path"]);
+        assert_eq!(codes(&report), ["partner_content_path"]);
         assert!(report.problems[0].contains("row for a"));
         // The scene path itself.
         let base = scene(&[], None);
-        let inner = base.join("DO27_assets");
+        let inner = base.join(format!("{}_assets", marker.to_ascii_uppercase()));
         fs::create_dir_all(&inner).expect("dir");
         fs::write(inner.join("a"), "x").expect("write");
         fs::write(
@@ -1398,7 +1417,7 @@ mod tests {
         .expect("manifest");
         assert_eq!(
             codes(&check_content(&inner).expect("check")),
-            ["do27_content_path"]
+            ["partner_content_path"]
         );
     }
 

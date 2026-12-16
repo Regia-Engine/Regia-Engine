@@ -1,0 +1,14 @@
+// hover-coast: input released at cruise speed. Drivers notice how far the hull glides and how soon
+// it has lost half its speed. Limits: ADR-14792.
+(
+    format_version: 1,
+    alignment: SameTicks,
+    channels: {
+        "speed": (abs: 0.05, rel: 0.01),
+    },
+    metrics: [
+        (name: "coast_distance", kind: Final, channel: "dist", abs: 0.0, rel: 0.02),
+        (name: "half_speed_time", kind: TimeToThreshold(threshold: 15.0, rising: false), channel: "speed", abs: 0.0, rel: 0.02),
+        (name: "final_speed", kind: Final, channel: "speed", abs: 0.05, rel: 0.02),
+    ],
+)

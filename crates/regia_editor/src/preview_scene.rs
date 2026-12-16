@@ -82,12 +82,12 @@ impl PreviewLighting {
 
     /// The menu label.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Outdoor => "Outdoor sun",
-            Self::Studio => "Studio (three-point)",
-            Self::Neutral => "Neutral gray",
-            Self::Level => "Level lighting",
+            Self::Outdoor => tr!("ed-preview-scene-outdoor-sun", "Outdoor sun"),
+            Self::Studio => tr!("ed-preview-scene-studio", "Studio (three-point)"),
+            Self::Neutral => tr!("ed-preview-scene-neutral-gray", "Neutral gray"),
+            Self::Level => tr!("ed-preview-scene-level-lighting", "Level lighting"),
         }
     }
 
@@ -914,7 +914,7 @@ pub fn preview_scene_controls(ui: &mut egui::Ui, settings: &mut PreviewSceneSett
                 .range(ENV_INTENSITY_MIN..=ENV_INTENSITY_MAX)
                 .speed(0.02)
                 .fixed_decimals(2)
-                .prefix("env "),
+                .prefix(tr!("ed-preview-scene-env-prefix", "env ")),
         );
         crate::a11y_audit::name(
             drag,

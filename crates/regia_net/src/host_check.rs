@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The host check before hosting (spec 120 § 10.7, the DO27 hosting flow, plan N229, ADR-8370):
+//! The host check before hosting (spec 120 § 10.7, the partner game hosting flow, plan N229, ADR-8370):
 //! did the port mapping work, can a stranger reach the mapped port, and how many clients does the
 //! uplink carry.
 //!

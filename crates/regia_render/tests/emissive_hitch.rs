@@ -4,7 +4,7 @@
 //! A game logged 60–598 ms frames while shooting hulls, all inside
 //! `emissive_lights` > `emissive_probes`: each damage step landed the same intact mesh again as
 //! a new `Arc<CpuMesh>`, and the renderer fitted and traced its emissive strips again on the
-//! frame thread. A synthetic scene on lavapipe (no DO27 content): a ground, an emissive lamp
+//! frame thread. A synthetic scene on lavapipe (no partner content): a ground, an emissive lamp
 //! (so the first frame is the load frame), and
 //!
 //! * a hull strip landed under 100 fresh `Arc`s on one object, as the runtime keys meshes (the

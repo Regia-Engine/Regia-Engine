@@ -5,7 +5,7 @@
 //!
 //! The CPU acceptance suite lives in [`run`]; the sample's other modes
 //! (`--evidence`, `--bench`, `--window`) live in the sibling modules:
-//! - `evidence`: offscreen PNG evidence per DO27 effect + contact sheet + metrics.
+//! - `evidence`: offscreen PNG evidence per partner game effect + contact sheet + metrics.
 //! - `bench`: the § 6 particle budget with GPU timestamps.
 //! - `window`: the ECS runtime path in a window, cycling the effect set.
 //!
@@ -442,7 +442,7 @@ fn check_lod(def: &VfxSystemDef) {
     );
 }
 
-/// Built-in effect definitions used when no external files are present: the DO27
+/// Built-in effect definitions used when no external files are present: the partner game
 /// reference set lives in `regia_vfx::showcase` (single source of truth for the
 /// sample, the offscreen evidence suite and the GPU tests).
 fn builtin_effects() -> Vec<VfxSystemDef> {
@@ -524,6 +524,8 @@ mod tests {
                 bounds: None,
                 budget: 256,
                 lod: None,
+                parameters: Vec::new(),
+                param_bindings: Vec::new(),
             },
             emitters: vec![EmitterDef {
                 name: "p".into(),

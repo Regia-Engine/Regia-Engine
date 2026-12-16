@@ -49,8 +49,8 @@ use crate::lowg;
 use crate::math;
 use crate::site_physics::WorldPhysics;
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
-use regia_phys_core::character::CharacterStep;
-use regia_phys_core::hash::{Mix, StateHash};
+use regia_phys_core::character::CharacterStep as CoreCharacterStep;
+use regia_phys_core::hash::Mix;
 
 /// Below this input length the stick counts as released (the framework character's 1e-3).
 pub const INPUT_DEADZONE: f32 = 1.0e-3;
@@ -651,7 +651,7 @@ pub fn step<M: DetMover + ?Sized>(
         state.jumps_used = 1;
     }
     let has_extra_jumps = state.jumps_used > 0 && state.jumps_used < params.max_jumps;
-    let wants_jump = state.buffer_left > 0.0;
+    let wants_jump = input.jump_pressed || state.buffer_left > 0.0;
     if params.max_jumps > 0 && wants_jump && (grounded_or_coyote || has_extra_jumps) {
         vel[1] = params.launch_speed(world);
         state.buffer_left = 0.0;
@@ -1015,7 +1015,7 @@ impl<M: DetMover + ?Sized> fmt::Debug for WalkerWorld<'_, M> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalkerStep;
 
-impl<M: DetMover + ?Sized> CharacterStep<WalkerWorld<'_, M>> for WalkerStep {
+impl<M: DetMover + ?Sized> CoreCharacterStep<WalkerWorld<'_, M>> for WalkerStep {
     type Params = WalkerParams;
     type State = WalkerState;
     type Input = WalkerInput;
@@ -1032,3 +1032,8 @@ impl<M: DetMover + ?Sized> CharacterStep<WalkerWorld<'_, M>> for WalkerStep {
         step(params, world.physics, world.mover, state, input, dt)
     }
 }
+
+mod character_step;
+pub use character_step::{
+    CharacterPolicy, CharacterStep, Mode, PinnedLibm, StateHash, StepTick, WalkerContext,
+};

@@ -390,6 +390,7 @@ mod tests {
             announced: Arc::default(),
             known_unlocked: Arc::default(),
             timeline: Arc::default(),
+            unavailable_reason: None,
         }
     }
 

@@ -32,8 +32,8 @@ use crate::closure_roots::{
     RootDecl, RootError, RootEvidence, RootInputs, RootKind, raw_universe, resolve_roots,
 };
 use crate::pak_writer::{
-    PakWriteError, PakWriteOptions, encode_pak_with, read_cooked_from, write_pak_registry_sibling,
-    write_pak_with,
+    PakWriteError, PakWriteOptions, encode_pak_with, pak_redirects, push_redirects_entry, read_cooked_from,
+    read_with_redirects, write_pak_registry_sibling, write_pak_with,
 };
 
 /// Highest rule priority.
@@ -52,8 +52,15 @@ pub const DEFAULT_ANDROID_TOTAL_MAX_BYTES: u64 = 4 << 30;
 /// Authored registry tag (`config/asset_tags.ron`) marking an asset's references optional: its
 /// value is a comma-separated list of path globs (under `assets/`, as in chunk rules); a dependency
 /// whose path matches one is an optional reference, and a `base` reference through it is a warning
-/// instead of `chunk_base_reference` error (spec 40 § 2.2, ADR-7236).
+/// instead of `chunk_base_reference` error (spec 40 § 2.2, ADR-7236). A `field:<ident>(.<ident>)*`
+/// token marks the path-less dependencies that [`REFERENCE_FIELDS_TAG`] places under that field
+/// (ADR-14194).
 pub const OPTIONAL_REFERENCE_TAG: &str = "optional_references";
+/// Authored registry tag naming the field that holds each path-less dependency of an asset: its
+/// value is a comma-separated list of `<field.path>=<asset id>` entries. Cooked dependency lists
+/// carry no field names (ADR-7236), so a `field:` token in [`OPTIONAL_REFERENCE_TAG`] matches
+/// against this tag (ADR-14194).
+pub const REFERENCE_FIELDS_TAG: &str = "reference_fields";
 /// File next to the paks recording each chunk's input hash (incremental chunk writes).
 pub const CHUNK_INPUTS_FILE: &str = ".chunk-inputs.ron";
 /// Suffix of a DLC's single-chunk manifest entry file (`<chunk>.chunk.ron`).
@@ -1110,11 +1117,9 @@ fn entry_points(
     Ok(out)
 }
 
-/// Registry records by id (one hash lookup per edge in the walks).
+/// Registry records by id.
 type Index<'a> = std::collections::HashMap<AssetId, &'a regia_asset::registry::RegistryEntry>;
 
-/// Breadth-first closure of `start` over the registry's dependency lists, not entering `stop`.
-/// Returns each reached id with the first referrer on its shortest path (ties by smaller id).
 /// Deterministic work of the dependency walks of one [`assign`] call (CT-32, ADR-8684). Each walk
 /// expands an asset at most once, so `expanded` never exceeds `walks` times the registry size and
 /// `edges` is the dependency count of the expanded assets: a regression to an unmarked walk (an
@@ -1129,38 +1134,100 @@ pub struct ClosureWork {
     pub edges: u64,
 }
 
+/// The registry as a dense graph for the dependency walks of one [`assign`] call. Positions follow
+/// id order, so sorting positions sorts ids (the walks break ties by id). Each asset's in-registry
+/// dependencies are resolved to positions once, sorted, so a walk does array reads instead of a
+/// hash lookup and an ordered-set insert per edge.
+struct Graph<'a> {
+    /// Asset ids, ascending.
+    ids: Vec<AssetId>,
+    /// The record at each position.
+    entries: Vec<&'a regia_asset::registry::RegistryEntry>,
+    /// Position of each id.
+    pos: std::collections::HashMap<AssetId, u32>,
+    /// The dependencies of position `i` are `edges[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>,
+    /// In-registry dependency positions, sorted per asset (duplicates kept).
+    edges: Vec<u32>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(registry: &'a AssetRegistry) -> Self {
+        let mut entries: Vec<&regia_asset::registry::RegistryEntry> = registry.entries().collect();
+        entries.sort_unstable_by_key(|e| e.id);
+        let ids: Vec<AssetId> = entries.iter().map(|e| e.id).collect();
+        let pos: std::collections::HashMap<AssetId, u32> =
+            ids.iter().enumerate().map(|(i, id)| (*id, i as u32)).collect();
+        let mut starts = Vec::with_capacity(entries.len() + 1);
+        let mut edges = Vec::with_capacity(entries.iter().map(|e| e.dependencies.len()).sum());
+        starts.push(0);
+        for entry in &entries {
+            let from = edges.len();
+            edges.extend(entry.dependencies.iter().filter_map(|dep| pos.get(dep).copied()));
+            edges[from..].sort_unstable();
+            starts.push(edges.len() as u32);
+        }
+        Self {
+            ids,
+            entries,
+            pos,
+            starts,
+            edges,
+        }
+    }
+
+    /// The in-registry dependency positions of position `at`, sorted.
+    fn deps(&self, at: u32) -> &[u32] {
+        &self.edges[self.starts[at as usize] as usize..self.starts[at as usize + 1] as usize]
+    }
+
+    /// Positions of the ids of `ids` that are in the registry.
+    fn positions<'i>(
+        &'i self,
+        ids: impl IntoIterator<Item = &'i AssetId> + 'i,
+    ) -> impl Iterator<Item = u32> + 'i {
+        ids.into_iter().filter_map(|id| self.pos.get(id).copied())
+    }
+}
+
+/// Breadth-first closure of `start` over the registry's dependency lists, not entering a position
+/// `stop` marks. Returns each reached position (not the start) with the first referrer on its
+/// shortest path (ties by smaller id), in discovery order.
 fn closure(
-    registry: &Index<'_>,
-    start: &BTreeSet<AssetId>,
-    stop: &dyn Fn(AssetId) -> bool,
+    graph: &Graph<'_>,
+    start: impl IntoIterator<Item = u32>,
+    stop: Option<&[bool]>,
     work: &mut ClosureWork,
-) -> BTreeMap<AssetId, AssetId> {
+) -> Vec<(u32, u32)> {
     work.walks += 1;
-    let mut via: BTreeMap<AssetId, AssetId> = BTreeMap::new();
-    let mut seen: BTreeSet<AssetId> = start.clone();
-    let mut frontier: Vec<AssetId> = start.iter().copied().collect();
+    let mut seen = vec![false; graph.ids.len()];
+    let mut frontier: Vec<u32> = Vec::new();
+    for at in start {
+        if !std::mem::replace(&mut seen[at as usize], true) {
+            frontier.push(at);
+        }
+    }
+    let mut reached = Vec::new();
+    let mut next = Vec::new();
     while !frontier.is_empty() {
-        frontier.sort();
-        let mut next = Vec::new();
-        for at in frontier {
-            let Some(entry) = registry.get(&at) else {
-                continue;
-            };
+        frontier.sort_unstable();
+        for &at in &frontier {
             work.expanded += 1;
-            work.edges += entry.dependencies.len() as u64;
-            let mut deps = entry.dependencies.clone();
-            deps.sort();
-            for dep in deps {
-                if !registry.contains_key(&dep) || stop(dep) || !seen.insert(dep) {
+            work.edges += graph.entries[at as usize].dependencies.len() as u64;
+            for &dep in graph.deps(at) {
+                if stop.is_some_and(|stop| stop[dep as usize])
+                    || std::mem::replace(&mut seen[dep as usize], true)
+                {
                     continue;
                 }
-                via.insert(dep, at);
+                reached.push((dep, at));
                 next.push(dep);
             }
         }
-        frontier = next;
+        frontier.clear();
+        std::mem::swap(&mut frontier, &mut next);
     }
-    via
+    reached
 }
 
 /// The `[project] startup_level` of a project's `Regia.toml`, if it names one.
@@ -1319,11 +1386,11 @@ fn assign_inner(
     let mut out = Assignment::default();
     let mut direct: BTreeMap<AssetId, (String, u32)> = BTreeMap::new();
     let selectors: Vec<Selector<'_>> = rules.rules.values().map(Selector::new).collect();
-    let index: Index<'_> = registry.entries().map(|e| (e.id, e)).collect();
     let entries = entry_points(registry, &selectors, Some(matched))?;
+    let graph = Graph::new(registry);
     // 0. Closure mode: the shipped set is the entry points, the startup ids and everything they
     // reach (ADR-8092); nothing outside it is selected, walked or defaulted into base.
-    let shipped: Option<BTreeSet<AssetId>> = match rules.content {
+    let shipped: Option<Vec<bool>> = match rules.content {
         ContentMode::All => None,
         ContentMode::Closure => {
             let mut roots = entries;
@@ -1334,17 +1401,27 @@ fn assign_inner(
                     .filter(|e| e.tags.contains_key(COOK_CHUNK_TAG))
                     .map(|e| e.id),
             );
-            roots.extend(startup.iter().copied().filter(|id| index.contains_key(id)));
-            roots.extend(reachable.iter().copied().filter(|id| index.contains_key(id)));
+            roots.extend(startup.iter().copied());
+            roots.extend(reachable.iter().copied());
+            let roots: Vec<u32> = graph.positions(&roots).collect();
             if roots.is_empty() {
                 return Err(ChunkError::NoEntry);
             }
-            let reach = closure(&index, &roots, &|_| false, work);
-            roots.extend(reach.into_keys());
-            Some(roots)
+            let mut ships = vec![false; graph.ids.len()];
+            for &at in &roots {
+                ships[at as usize] = true;
+            }
+            for (at, _) in closure(&graph, roots, None, work) {
+                ships[at as usize] = true;
+            }
+            Some(ships)
         }
     };
-    let ships = |id: AssetId| shipped.as_ref().is_none_or(|s| s.contains(&id));
+    let ships = |id: AssetId| {
+        shipped
+            .as_ref()
+            .is_none_or(|s| graph.pos.get(&id).is_some_and(|&at| s[at as usize]))
+    };
     // 1. Direct assets: the highest-priority rule that selects each.
     for entry in registry.entries() {
         if !ships(entry.id) {
@@ -1414,32 +1491,46 @@ fn assign_inner(
     }
     // 3. Dependencies: every following chunk walks from its direct assets (not entering other
     // direct assets); the highest-priority claim wins, equal top claims are shared.
-    let mut by_chunk: BTreeMap<String, BTreeSet<AssetId>> = BTreeMap::new();
+    let mut by_chunk: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    let mut is_direct = vec![false; graph.ids.len()];
     for (id, (chunk, _)) in &direct {
-        by_chunk.entry(chunk.clone()).or_default().insert(*id);
+        if let Some(&at) = graph.pos.get(id) {
+            by_chunk.entry(chunk.as_str()).or_default().push(at);
+            is_direct[at as usize] = true;
+        }
     }
-    let mut claims: BTreeMap<AssetId, Vec<(u32, String, AssetId)>> = BTreeMap::new();
-    for (chunk, members) in &by_chunk {
+    // Claims as (asset, chunk ordinal, priority, via) with chunk ordinals in name order, so one
+    // sort groups each asset's claims by chunk name and then by referrer id.
+    let chunk_names: Vec<&str> = by_chunk.keys().copied().collect();
+    let mut claims: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for (ordinal, (chunk, members)) in by_chunk.iter().enumerate() {
         let rule = rules.rule(chunk);
         if !rule.follow {
             continue;
         }
-        for (id, via) in closure(&index, members, &|id| direct.contains_key(&id), work) {
-            claims
-                .entry(id)
-                .or_default()
-                .push((rule.priority, chunk.clone(), via));
-        }
+        let reached = closure(&graph, members.iter().copied(), Some(&is_direct), work);
+        claims.extend(
+            reached
+                .into_iter()
+                .map(|(at, via)| (at, ordinal as u32, rule.priority, via)),
+        );
     }
-    for (id, mut list) in claims {
-        let top = list.iter().map(|(p, ..)| *p).max().unwrap_or(1);
-        list.retain(|(p, ..)| *p == top);
-        list.sort_by(|a, b| (&a.1, a.2).cmp(&(&b.1, b.2)));
-        let chunks: BTreeSet<&String> = list.iter().map(|(_, c, _)| c).collect();
-        if chunks.len() == 1 {
-            let (_, chunk, via) = &list[0];
-            out.chunk_of.insert(id, chunk.clone());
-            out.reason.insert(id, Reason::Follows { via: *via });
+    claims.sort_unstable_by_key(|&(at, ordinal, _, via)| (at, ordinal, via));
+    for list in claims.chunk_by(|a, b| a.0 == b.0) {
+        let id = graph.ids[list[0].0 as usize];
+        let top = list.iter().map(|c| c.2).max().unwrap_or(1);
+        let mut top_claims = list.iter().filter(|c| c.2 == top);
+        let Some(&(_, first, _, via)) = top_claims.next() else {
+            continue;
+        };
+        if top_claims.clone().all(|c| c.1 == first) {
+            out.chunk_of.insert(id, chunk_names[first as usize].to_owned());
+            out.reason.insert(
+                id,
+                Reason::Follows {
+                    via: graph.ids[via as usize],
+                },
+            );
         } else {
             out.reason.insert(id, Reason::Shared);
             match rules.shared {
@@ -1447,7 +1538,18 @@ fn assign_inner(
                     out.chunk_of.insert(id, BASE_CHUNK.to_owned());
                 }
                 SharedPolicy::Duplicate => {
-                    let names: Vec<String> = chunks.into_iter().cloned().collect();
+                    // Top claims are sorted by chunk ordinal: the distinct ones in order are the
+                    // chunk names ascending.
+                    let mut ordinals = vec![first];
+                    for c in top_claims {
+                        if ordinals.last() != Some(&c.1) {
+                            ordinals.push(c.1);
+                        }
+                    }
+                    let names: Vec<String> = ordinals
+                        .iter()
+                        .map(|&o| chunk_names[o as usize].to_owned())
+                        .collect();
                     out.chunk_of.insert(id, names[0].clone());
                     out.duplicates.insert(id, names);
                 }
@@ -1474,11 +1576,12 @@ fn assign_inner(
         .collect();
     for (chunk, members) in &by_chunk {
         if rules.rule(chunk).pin {
-            pinned.extend(members.iter().copied());
+            pinned.extend(members.iter().map(|&at| graph.ids[at as usize]));
         }
     }
-    let reach = closure(&index, &pinned, &|_| false, work);
-    for id in pinned.iter().copied().chain(reach.keys().copied()) {
+    let reach = closure(&graph, graph.positions(&pinned), None, work);
+    let reach = reach.into_iter().map(|(at, _)| graph.ids[at as usize]);
+    for id in pinned.iter().copied().chain(reach) {
         if matches!(out.reason.get(&id), Some(Reason::Rule { chunk, .. }) if chunk == BASE_CHUNK) {
             continue;
         }
@@ -1498,11 +1601,102 @@ pub fn check_references(registry: &AssetRegistry, a: &Assignment, rules: &ChunkR
     check_references_with(registry, a, rules, &BTreeSet::new())
 }
 
+/// One token of an [`OPTIONAL_REFERENCE_TAG`] value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionalReferenceToken {
+    /// A path glob (`levels/arena/**`).
+    Path(String),
+    /// A field path (`mesh`, `material.albedo`) from a `field:` token.
+    Field(String),
+}
+
+/// Parses an [`OPTIONAL_REFERENCE_TAG`] value. Tokens are comma-separated. A token
+/// `field:<ident>(.<ident>)*` is a field path; any other token is a path glob.
+///
+/// A field token marks a dependency optional only when the asset's [`REFERENCE_FIELDS_TAG`] places
+/// that dependency under the field ([`optional_references`]). Path globs match registry paths.
+///
+/// # Errors
+/// `optional_reference_syntax` naming the first `field:` token that is not an identifier path.
+pub fn parse_optional_reference_syntax(value: &str) -> Result<Vec<OptionalReferenceToken>, String> {
+    let (tokens, bad) = parse_optional_tokens(value);
+    match bad.first() {
+        Some(token) => Err(format!("optional_reference_syntax: {token}")),
+        None => Ok(tokens),
+    }
+}
+
+/// Every well-formed token of an [`OPTIONAL_REFERENCE_TAG`] value, and every malformed one. A bad
+/// token does not drop the others: the problem is reported and the valid globs still apply.
+fn parse_optional_tokens(value: &str) -> (Vec<OptionalReferenceToken>, Vec<String>) {
+    let mut tokens = Vec::new();
+    let mut bad = Vec::new();
+    for raw in value.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("field:") {
+            if is_field_path(rest) {
+                tokens.push(OptionalReferenceToken::Field(rest.to_owned()));
+            } else {
+                bad.push(token.to_owned());
+            }
+        } else {
+            tokens.push(OptionalReferenceToken::Path(token.to_owned()));
+        }
+    }
+    (tokens, bad)
+}
+
+/// The `(field path, dependency)` entries of a [`REFERENCE_FIELDS_TAG`] value, and every entry that
+/// is not `<field.path>=<asset id>`.
+fn parse_reference_fields(value: &str) -> (Vec<(String, AssetId)>, Vec<String>) {
+    let mut fields = Vec::new();
+    let mut bad = Vec::new();
+    for raw in value.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let parsed = token.split_once('=').and_then(|(field, id)| {
+            let field = field.trim();
+            let id = id.trim().parse::<AssetId>().ok()?;
+            is_field_path(field).then(|| (field.to_owned(), id))
+        });
+        match parsed {
+            Some(entry) => fields.push(entry),
+            None => bad.push(token.to_owned()),
+        }
+    }
+    (fields, bad)
+}
+
+/// `true` when `path` is `field` or a path below it (`material` matches `material.albedo`, not
+/// `materials.0`).
+fn field_matches(field: &str, path: &str) -> bool {
+    path.strip_prefix(field)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+fn is_field_path(text: &str) -> bool {
+    !text.is_empty() && text.split('.').all(is_field_ident)
+}
+
+fn is_field_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// The optional references of a registry: `(referrer, dependency)` pairs where the referrer's
-/// [`OPTIONAL_REFERENCE_TAG`] lists a path glob matching the dependency's path (or its source path).
-/// The registry's dependency lists do not say which field a reference came from, so the mark is
-/// authored per referring asset (`config/asset_tags.ron`) until field schemas reach the registry
-/// (ADR-7236).
+/// [`OPTIONAL_REFERENCE_TAG`] lists a path glob matching the dependency's path (or its source path),
+/// or a `field:` token matching a field that the referrer's [`REFERENCE_FIELDS_TAG`] gives the
+/// dependency, when the dependency has no registry path (ADR-7236, ADR-14077, ADR-14194). Malformed
+/// tokens are skipped here; [`optional_reference_problems`] reports them.
 #[must_use]
 pub fn optional_references(registry: &AssetRegistry) -> BTreeSet<(AssetId, AssetId)> {
     let mut out = BTreeSet::new();
@@ -1510,21 +1704,41 @@ pub fn optional_references(registry: &AssetRegistry) -> BTreeSet<(AssetId, Asset
         let Some(value) = entry.tags.get(OPTIONAL_REFERENCE_TAG) else {
             continue;
         };
-        let globs: Vec<&str> = value
-            .split(',')
-            .map(str::trim)
-            .filter(|g| !g.is_empty())
+        let (tokens, _) = parse_optional_tokens(value);
+        let fields: Vec<&str> = tokens
+            .iter()
+            .filter_map(|token| match token {
+                OptionalReferenceToken::Field(field) => Some(field.as_str()),
+                OptionalReferenceToken::Path(_) => None,
+            })
             .collect();
+        let named = if fields.is_empty() {
+            Vec::new()
+        } else {
+            entry
+                .tags
+                .get(REFERENCE_FIELDS_TAG)
+                .map(|v| parse_reference_fields(v).0)
+                .unwrap_or_default()
+        };
         for dep in &entry.dependencies {
             let Some(target) = registry.by_id(*dep) else {
+                let matched = named
+                    .iter()
+                    .any(|(path, id)| id == dep && fields.iter().any(|field| field_matches(field, path)));
+                if matched {
+                    out.insert((entry.id, *dep));
+                }
                 continue;
             };
             let path = rule_path(&target.path);
             let source = rule_path(source_path(&target.path));
-            if globs
-                .iter()
-                .any(|g| path_glob_match(g, path) || (source != path && path_glob_match(g, source)))
-            {
+            if tokens.iter().any(|token| {
+                let OptionalReferenceToken::Path(glob) = token else {
+                    return false;
+                };
+                path_glob_match(glob, path) || (source != path && path_glob_match(glob, source))
+            }) {
                 out.insert((entry.id, *dep));
             }
         }
@@ -1532,10 +1746,60 @@ pub fn optional_references(registry: &AssetRegistry) -> BTreeSet<(AssetId, Asset
     out
 }
 
+/// `optional_reference_syntax` errors, one per malformed `field:` token in an
+/// [`OPTIONAL_REFERENCE_TAG`] value and per malformed [`REFERENCE_FIELDS_TAG`] entry, in registry
+/// order. The problem's chunk is the referrer's chunk (`base` when unassigned) and its message
+/// names the referrer's path and the token.
+#[must_use]
+pub fn optional_reference_problems(registry: &AssetRegistry, a: &Assignment) -> Vec<ChunkProblem> {
+    let mut problems = Vec::new();
+    for entry in registry.entries() {
+        let mut bad = Vec::new();
+        if let Some(value) = entry.tags.get(OPTIONAL_REFERENCE_TAG) {
+            bad.extend(
+                parse_optional_tokens(value)
+                    .1
+                    .into_iter()
+                    .map(|token| (OPTIONAL_REFERENCE_TAG, token, "field:<ident>(.<ident>)*")),
+            );
+        }
+        if let Some(value) = entry.tags.get(REFERENCE_FIELDS_TAG) {
+            bad.extend(
+                parse_reference_fields(value)
+                    .1
+                    .into_iter()
+                    .map(|token| (REFERENCE_FIELDS_TAG, token, "<field.path>=<asset id>")),
+            );
+        }
+        let chunk = a
+            .chunk_of
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_else(|| BASE_CHUNK.to_owned());
+        for (tag, token, expected) in bad {
+            problems.push(ChunkProblem {
+                reason: "optional_reference_syntax",
+                severity: Severity::Error,
+                chunk: chunk.clone(),
+                asset: entry.id,
+                target: AssetId::NIL,
+                message: format!(
+                    "{} tag {tag:?} has a malformed token {token:?}; expected {expected}",
+                    entry.path
+                ),
+                detail: None,
+                root_path: Vec::new(),
+            });
+        }
+    }
+    problems
+}
+
 /// [`check_references`] where a `base` reference listed in `optional` (`(referrer, dependency)`,
 /// from [`optional_references`]) is a [`Severity::Warning`] (`chunk_base_reference`): the runtime
 /// treats the missing target as unavailable (spec 40 § 2.2, § 2.5). Chunk-to-unlisted-chunk
-/// references stay errors.
+/// references stay errors. Malformed optional-reference tags are reported as well
+/// ([`optional_reference_problems`]).
 #[must_use]
 pub fn check_references_with(
     registry: &AssetRegistry,
@@ -1544,6 +1808,7 @@ pub fn check_references_with(
     optional: &BTreeSet<(AssetId, AssetId)>,
 ) -> Vec<ChunkProblem> {
     let mut problems = check_assignment_integrity(registry, a, rules, optional, None).problems;
+    problems.extend(optional_reference_problems(registry, a));
     if let Err(ChunkError::Cycle(names)) = rules.mount_order() {
         problems.push(ChunkProblem {
             reason: "chunk_cycle",
@@ -1694,6 +1959,7 @@ fn input_hash(
     toc: &AssetManifest,
     (opts, compress): (&ChunkWriteOptions, bool),
     deps: &[String],
+    redirects: Option<&[u8]>,
 ) -> Result<String, ChunkError> {
     let mut hasher = blake3::Hasher::new();
     // The writer: a pipeline or pak format change (the container, the compact-to-GPU mesh
@@ -1723,6 +1989,11 @@ fn input_hash(
     }
     hasher.update(&postcard::to_allocvec(&toc.entries).map_err(|e| ChunkError::Content(e.to_string()))?);
     hasher.update(deps.join("\n").as_bytes());
+    // The redirect table entry (ADR-14445); a chunk without one hashes as before.
+    if let Some(redirects) = redirects {
+        hasher.update(b"redirects");
+        hasher.update(blake3::hash(redirects).as_bytes());
+    }
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -1809,7 +2080,7 @@ fn preflight_android_sizes(
     check_android_packs_count(&measured, limits.max_packs)?;
     for chunk in &mut measured.chunks[measure_start..] {
         let (ids, toc) = chunk_payload_inputs(cache, assignment, cooked, &chunk.name, only_base, &type_of);
-        let entries: Vec<_> = ids
+        let mut entries: Vec<_> = ids
             .iter()
             .filter_map(|id| {
                 type_of
@@ -1817,6 +2088,9 @@ fn preflight_android_sizes(
                     .map(|entry| (*id, TypePathHash::of(&entry.type_path)))
             })
             .collect();
+        let assets = entries.len() as u32;
+        let redirects = pak_redirects(cache, &entries)?;
+        push_redirects_entry(&mut entries, redirects.as_deref());
         let rule = rules.rule(&chunk.name);
         let options = PakWriteOptions {
             compress: opts.compress && rule.compress,
@@ -1829,9 +2103,15 @@ fn preflight_android_sizes(
                 .collect(),
             min_ratio: opts.min_ratio,
         };
-        chunk.size =
-            encode_pak_with(&entries, &toc, &options, opts.gpu_meshes, read_cooked_from(cache))?.len() as u64;
-        chunk.assets = entries.len() as u32;
+        chunk.size = encode_pak_with(
+            &entries,
+            &toc,
+            &options,
+            opts.gpu_meshes,
+            read_with_redirects(redirects.as_deref(), read_cooked_from(cache)),
+        )?
+        .len() as u64;
+        chunk.assets = assets;
     }
     check_android_pack_limits(&measured, &limits)?;
     Ok(())
@@ -1893,6 +2173,7 @@ fn write_chunks_inner(
         build_id: opts.build_id.clone(),
         platform: opts.platform.clone(),
         compatible_with: opts.compatible_with.clone(),
+        sequence: 0,
         chunks: Vec::new(),
     };
     let mut report = ChunkWriteReport::default();
@@ -1914,7 +2195,13 @@ fn write_chunks_inner(
         let pak = out.join(&file);
         // `[cook.chunks.<name>] compress = false` stores this chunk raw (ADR-7971).
         let compress = opts.compress && rule.compress;
-        let input = input_hash(cache, &ids, &toc, (opts, compress), &deps)?;
+        let mut entries: Vec<(AssetId, TypePathHash)> = ids
+            .iter()
+            .filter_map(|id| type_of.get(id).map(|e| (*id, TypePathHash::of(&e.type_path))))
+            .collect();
+        let redirects = pak_redirects(cache, &entries)?;
+        push_redirects_entry(&mut entries, redirects.as_deref());
+        let input = input_hash(cache, &ids, &toc, (opts, compress), &deps, redirects.as_deref())?;
         let kept = previous
             .chunks
             .get(&name)
@@ -1928,10 +2215,6 @@ fn write_chunks_inner(
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))?;
             report.kept.push(name.clone());
         } else {
-            let entries: Vec<(AssetId, TypePathHash)> = ids
-                .iter()
-                .filter_map(|id| type_of.get(id).map(|e| (*id, TypePathHash::of(&e.type_path))))
-                .collect();
             write_pak_with(
                 &pak,
                 &entries,
@@ -1943,7 +2226,7 @@ fn write_chunks_inner(
                     min_ratio: opts.min_ratio,
                 },
                 opts.gpu_meshes,
-                read_cooked_from(cache),
+                read_with_redirects(redirects.as_deref(), read_cooked_from(cache)),
             )?;
             write_pak_registry_sibling(cache, &pak, &toc);
             report.written.push(name.clone());

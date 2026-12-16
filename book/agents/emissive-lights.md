@@ -116,7 +116,7 @@ The 10 s telemetry summary carries the same counters per window under `emissive`
 To see the effect, take a `seeing.screenshot` with the quality's `emissive_lights` at 0 and at its
 default and compare the ground and the surfaces next to the emitters.
 
-The lookdev tool `emissive_bounce` measures it against the path tracer on a DO27 hero reference
+The lookdev tool `emissive_bounce` measures it against the path tracer on a partner game hero reference
 (medians of the emitters' light in rings around them, on the ground and on the asset).
 
 ## Counted frame-thread work (PO-151, ADR-10647)

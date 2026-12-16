@@ -12,7 +12,7 @@ behind a translucent caster takes that light:
 - a damaged pane's holes cast nothing, its cracks and crazing scatter light out of the beam;
 - additive meshes and meshes with `ShadowCast::Off` cast nothing.
 
-DO27's canopy glass (blended, alpha 0.9) therefore lets 10 % of the sun into the cockpit, as in
+A partner game's canopy glass (blended, alpha 0.9) therefore lets 10 % of the sun into the cockpit, as in
 the Cycles references. Your own canopy still shadows the cockpit; only its refraction is off.
 Opaque shadows are unchanged, and a frame without a translucent caster renders exactly as it did
 without the feature. Glass is not tinted by other glass, and terrain and volumetric fog ignore
@@ -42,7 +42,7 @@ Desktop High and Ultra 4. `translucent_local_shadows`: on except both Mobile tie
 allocated the first frame a translucent caster appears and redrawn each frame (glass moves with
 its ship): two draws per caster per cascade. The shadow report (`shadow_cache_report`) counts
 `translucent_casters`, `translucent_passes` and `translucent_draws`; the cost lands in the shadow
-GPU bucket. From lookdev: `do27_chase --off translucent-shadows`, and
+GPU bucket. From lookdev: `partner_chase --off translucent-shadows`, and
 `HERO_NO_TRANSLUCENT_SHADOWS=1 hero_ref …`, render the before.
 
 <!-- example-calls (ADR-12468) -->

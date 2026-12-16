@@ -3,7 +3,7 @@
 //! (sight radius and cone, hearing radius, team), line-of-sight raycasts through the physics
 //! world, a sight-cone test, and a [`HearingEvent`] message for sound cues.
 //! [`crate::perception_system::PerceptionPlugin`] turns these predicates into a per-agent memory.
-//! [`draw_perception`] draws the senses as a gizmo debug overlay
+//! With `debug_draw` enabled, `draw_perception` draws the senses as a gizmo debug overlay
 //! (`regia_render::gizmos::AiPerceptionGizmos`, off by default; feature `debug_draw`).
 
 use regia_app::prelude::*;

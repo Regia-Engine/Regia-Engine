@@ -147,3 +147,52 @@ impl Audio {
         self.backend.drain_analysis_tap(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AudioSettings, PlaybackParams, SoundAsset};
+
+    fn tone() -> SoundAsset {
+        let clip = crate::SoundClip::new(vec![0.1; 48_000], 48_000).expect("clip");
+        SoundAsset::from_clip(&clip)
+    }
+
+    #[test]
+    fn the_voice_list_reports_each_live_voice() {
+        let mut audio = Audio::new(&AudioSettings {
+            headless: true,
+            ..AudioSettings::default()
+        });
+        assert!(audio.voice_list().is_empty());
+        let params = PlaybackParams {
+            bus: Some("World".into()),
+            ..PlaybackParams::default()
+        };
+        let id = audio.start_asset(&tone(), params).expect("voice");
+        let list = audio.voice_list();
+        assert_eq!(list.len(), 1);
+        let voice = &list[0];
+        assert_eq!(voice.id, id);
+        assert_eq!(voice.kind, "one_shot");
+        assert_eq!(voice.bus, "World");
+        assert_eq!(voice.cue, None);
+        assert!(voice.real);
+        assert!(!voice.debug_muted);
+        assert!(voice.volume_db.is_finite());
+    }
+
+    #[test]
+    fn every_kind_has_a_snake_case_name() {
+        for (kind, name) in [
+            (VoiceKind::OneShot, "one_shot"),
+            (VoiceKind::Music, "music"),
+            (VoiceKind::Announcer, "announcer"),
+            (VoiceKind::VoiceChat, "voice_chat"),
+            (VoiceKind::PatchLayer, "patch_layer"),
+            (VoiceKind::ProtectedSpeech, "protected_speech"),
+        ] {
+            assert_eq!(voice_kind_name(&kind), name);
+        }
+    }
+}

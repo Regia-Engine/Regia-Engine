@@ -20,7 +20,11 @@ use xtask::budget_matrix;
 const PO155_ROWS: [(&str, &str, &str); 8] = [
     ("rtx5080.frame.sweep_high", "p99 ≤ 5.5 ms ★", "15.81"),
     ("rtx5080.frame.showcase_high", "p99 ≤ 5.5 ms ★", "32.50"),
-    ("rx7900.frame.sweep_high", "p99 ≤ 7.0 ms (DO27's bar)", "10.27"),
+    (
+        "rx7900.frame.sweep_high",
+        "p99 ≤ 7.0 ms (a partner game's bar)",
+        "10.27",
+    ),
     ("rx7900.frame.showcase_high", "p99 ≤ 7.0 ms", "19.06"),
     ("deck.frame.showcase_40", "p99 ≤ 25 ms ★", "25.2"),
     ("n150.ai-tick", "p99 ≤ 8.3 ms (device line)", "12.62"),

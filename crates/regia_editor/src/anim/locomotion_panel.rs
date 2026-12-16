@@ -1246,7 +1246,11 @@ pub fn test_bed_ui(ui: &mut egui::Ui, bed: &mut LocomotionTestBed, frame: u64) {
             .changed();
     });
     ui.horizontal(|ui| {
-        let play = if bed.playing { "Pause" } else { "Play" };
+        let play = if bed.playing {
+            tr!("ed-anim-pause", "Pause")
+        } else {
+            tr!("ed-anim-play", "Play")
+        };
         if ui.button(play).clicked() {
             bed.playing = !bed.playing;
         }

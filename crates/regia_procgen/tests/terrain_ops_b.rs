@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The carving and analysis nodes (DO27 absorb row C-19, ADR-8515): `terrain.carve_channel`,
+//! The carving and analysis nodes (partner absorb row C-19, ADR-8515): `terrain.carve_channel`,
 //! `terrain.carve_fjord`, `terrain.grooves`, `terrain.open_pit` (bake-only terrain edits) and
 //! `terrain.slope_mask`. No GPU.
 

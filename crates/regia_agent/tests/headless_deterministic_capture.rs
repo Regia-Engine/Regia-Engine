@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Headless deterministic capture (DO27 gaps): fixed timestep, N-frame step, offscreen
+//! Headless deterministic capture (a partner game gaps): fixed timestep, N-frame step, offscreen
 //! screenshot with no window. A mesh spins on the fixed clock, so frame N and frame N+10
 //! differ, and two lavapipe runs of the later frame are byte-identical.
 
@@ -109,11 +109,7 @@ fn capture_once(run_id: u32) -> (Vec<u8>, Vec<u8>) {
     app.insert_resource(time);
     app.insert_resource(Spin(0.0));
     app.insert_resource(deterministic_settings());
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.add_systems(FixedUpdate, spin_mesh);
 
     let camera = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 2.6));

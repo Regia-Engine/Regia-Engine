@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `cargo xtask alpha-triage <dir-or-files...>`: turn DO27 alpha session logs into a triage
+//! `cargo xtask alpha-triage <dir-or-files...>`: turn a partner game alpha session logs into a triage
 //! table (ADR-159/ADR-178 telemetry; `book/user-guide/telemetry.md`).
 //!
 //! Inputs are Regia Engine telemetry JSONL files (one line per `tracing` event, `fields.data`
@@ -2158,7 +2158,7 @@ fn render_markdown(report: &Report) -> String {
     let mut s = String::with_capacity(16 * 1024);
     let _ = writeln!(
         s,
-        "# DO27 alpha triage\n\nGenerated {} from {} input path(s): **{} session log(s)**, **{} feedback bundle(s)**.\n",
+        "# a partner game alpha triage\n\nGenerated {} from {} input path(s): **{} session log(s)**, **{} feedback bundle(s)**.\n",
         report.generated_utc,
         report.input_files,
         report.sessions.len(),
@@ -2731,13 +2731,13 @@ mod tests {
 
     #[test]
     fn crash_backtrace_symbols_prefer_regia() {
-        let txt = "panic: boom\nlocation: a.rs:1:1\nthread: main\n\nbacktrace:\n   0: std::panicking::begin_panic\n             at lib.rs:9:9\n   1: regia_render::window_phases::present\n             at crates/regia_render/src/window_phases.rs:120:5\n   2: do27_shell::frame::step\n             at shell/frame.rs:7:1\n";
+        let txt = "panic: boom\nlocation: a.rs:1:1\nthread: main\n\nbacktrace:\n   0: std::panicking::begin_panic\n             at lib.rs:9:9\n   1: regia_render::window_phases::present\n             at crates/regia_render/src/window_phases.rs:120:5\n   2: partner_shell::frame::step\n             at shell/frame.rs:7:1\n";
         let frames = backtrace_symbols(txt, 3);
         assert_eq!(
             frames,
             vec![
                 "regia_render::window_phases::present".to_owned(),
-                "do27_shell::frame::step".to_owned(),
+                "partner_shell::frame::step".to_owned(),
             ]
         );
     }
@@ -2771,7 +2771,7 @@ mod tests {
         assert_eq!(s.telemetry_events, 2, "both legacy targets are telemetry events");
         assert_eq!(s.exit_ms, Some(12.5));
         let crash = format!(
-            "backtrace:\n   0: {legacy}_render::window_phases::present\n   1: do27_shell::frame::step\n"
+            "backtrace:\n   0: {legacy}_render::window_phases::present\n   1: partner_shell::frame::step\n"
         );
         assert_eq!(
             backtrace_symbols(&crash, 1),

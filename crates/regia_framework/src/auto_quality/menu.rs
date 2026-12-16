@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/quality_bench.rs, commit c8593ef5), ADR-8012.
 //! Live-menu quality decisions and a deferred match governor (ADR-11293).
 use regia_render::quality::QualityTier;
 

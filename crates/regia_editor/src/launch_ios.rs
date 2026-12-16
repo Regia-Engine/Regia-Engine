@@ -1125,6 +1125,7 @@ mod review_tests {
                 ios: IosState::default(),
                 remote_cache: None,
                 code_reload: super::super::CodeReloadStatus::default(),
+                step_diagnostics: Vec::new(),
             }),
             changed: Condvar::new(),
             cache_teardown: Mutex::new(()),
@@ -1146,6 +1147,7 @@ mod review_tests {
             transport: None,
             connector: None,
             overlay_args: Vec::new(),
+            profiling: None,
         };
         assert!(worker.run_ios(false).is_err(), "the fake stops at packaging");
         let recorded = std::fs::read_to_string(dir.path().join("package-args")).expect("argv");

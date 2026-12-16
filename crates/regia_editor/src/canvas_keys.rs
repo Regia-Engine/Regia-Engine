@@ -795,6 +795,24 @@ pub(crate) mod test_input {
             .filter_map(|(_, node)| node.label().map(str::to_string))
             .collect()
     }
+
+    /// The screen rect (egui points) of the first node of `update` with role `role` whose label
+    /// starts with `prefix`. egui gives bounds to the nodes of focusable widgets.
+    #[must_use]
+    pub fn bounds_of(update: &TreeUpdate, role: egui::accesskit::Role, prefix: &str) -> Option<egui::Rect> {
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role)
+            .filter(|(_, node)| node.label().is_some_and(|label| label.starts_with(prefix)))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| {
+                egui::Rect::from_min_max(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            })
+    }
 }
 
 /// A key routed to the separate play window's painted virtual pad (ADR-8205).
@@ -1020,6 +1038,12 @@ mod tests {
 /// fails the scan as stale.
 pub const CANVAS_ALLOW: &[(&str, &str, &str)] = &[
     (
+        "ai_history.rs",
+        "own_keys",
+        "tick timeline: a click or drag seeks the frame under the pointer, and while the strip has focus \
+         Left and Right step that frame. Its spoken name is a slider, so it is not a canvas_keys route",
+    ),
+    (
         "anim/locomotion_panel.rs",
         "view_only",
         "locomotion test bed: a hover-only drawing of the walker, its ground and the gizmo overlay; nothing \
@@ -1032,10 +1056,35 @@ pub const CANVAS_ALLOW: &[(&str, &str, &str)] = &[
          under it sets from the keyboard (and its Live toggle clears)",
     ),
     (
+        "camera_panel/canvas_overview.rs",
+        "not_canvas",
+        "transition overview: a hover-only decorative arrow (allocate_painter with Sense::hover) beside each \
+         row; the row is a selectable label the keyboard reaches, and the transition editor under it is named \
+         fields",
+    ),
+    (
+        "content_columns.rs",
+        "not_canvas",
+        "trailing cells (Kind, Size and the rest) share the Name cell's selection, drag and row menu; the Name \
+         cell is a selectable button the keyboard reaches, so these cells are not a painted canvas",
+    ),
+    (
+        "extension/browser.rs",
+        "not_canvas",
+        "extension list cells share the Name cell's selection, drag and row menu the same way the built-in \
+         trailing cells do; the Name cell is a selectable button, so these cells are not a painted canvas",
+    ),
+    (
         "graph_kit/overlay.rs",
         "own_keys",
         "shared graph_kit frame and reroute grip overlay; each host panel provides its own canvas_keys \
          Nodes/Frames keyboard route (ADR-13583)",
+    ),
+    (
+        "axis_widget.rs",
+        "own_keys",
+        "viewport axis orientation widget: one Tab stop per pane; the arrow keys pick the center or an axis \
+         end, Home the center, Enter or Space clicks it (the step commands and editor.pane_view do the same)",
     ),
     (
         "import_dialog.rs",
@@ -1085,9 +1134,36 @@ pub const CANVAS_ALLOW: &[(&str, &str, &str)] = &[
         "rows are selectable buttons the keyboard reaches (drag is reparenting)",
     ),
     (
+        "physics_recorder_panel.rs",
+        "view_only",
+        "recorded-step viewport: a hover-only top-down drawing of the step's bodies, contacts, joints, \
+         queries and user draws; nothing on it is clicked or dragged. The panel's named step buttons \
+         move the step, and while the pointer is over the panel Left and Right step, Home and End seek \
+         the segment's ends and Space plays or pauses",
+    ),
+    (
         "viewport.rs",
         "own_keys",
         "viewport panes take the focus (FU-9) and have their own hotkeys",
+    ),
+    (
+        "preview_sun.rs",
+        "own_keys",
+        "direction disc: a drag aims the preview sun, and with focus Left and Right turn the azimuth \
+         while Up and Down change the altitude. The altitude and azimuth fields beside the disc set \
+         the same angles",
+    ),
+    (
+        "dsp/view.rs",
+        "own_keys",
+        "mixer and patch graphs draw through graph_kit::canvas::show, which names the canvas and frames \
+         the focused node from the Nodes list (canvas_keys lives in graph_kit, not in this file)",
+    ),
+    (
+        "uv_editor/panel.rs",
+        "own_keys",
+        "UV layout canvas: a click or drag focuses it, then F and A frame, +/- zoom, 1-5 pick the select \
+         mode, arrows pan or nudge the selection, and Enter applies the transform",
     ),
 ];
 
@@ -1263,5 +1339,144 @@ mod scan_tests {
             text.contains("ADR-10283"),
             "book/COVERAGE.md has no row for the KI-AU-012/011/013 routes (ADR-10283); append one"
         );
+    }
+}
+
+/// The session's editable material hold-letter placement map (at most four entries).
+#[derive(Clone, Debug)]
+pub struct PlacementKeys {
+    bindings: std::collections::BTreeMap<char, String>,
+}
+
+impl Default for PlacementKeys {
+    fn default() -> Self {
+        Self {
+            bindings: [('V', "Float"), ('A', "Add"), ('M', "Mul"), ('T', "Sample")]
+                .into_iter()
+                .map(|(key, kind)| (key, kind.into()))
+                .collect(),
+        }
+    }
+}
+
+impl PlacementKeys {
+    /// The supported placement kinds, in control order.
+    pub const KINDS: [&'static str; 4] = ["Float", "Add", "Mul", "Sample"];
+
+    /// Rebinds a supported kind to one ASCII letter. An occupied letter is reassigned.
+    ///
+    /// # Errors
+    /// Returns `bad_key` or `bad_kind`; a refused binding leaves the map unchanged.
+    pub fn bind(&mut self, key: &str, kind: &str) -> Result<(), &'static str> {
+        if !Self::KINDS.contains(&kind) {
+            return Err("bad_kind");
+        }
+        let letter = Self::letter(key).ok_or("bad_key")?;
+        self.bindings.retain(|_, value| value != kind);
+        self.bindings.insert(letter, kind.into());
+        Ok(())
+    }
+
+    /// The normalized ASCII letter, if `key` contains exactly one letter.
+    #[must_use]
+    pub fn letter(key: &str) -> Option<char> {
+        let mut chars = key.chars();
+        let key = chars.next()?;
+        (key.is_ascii_alphabetic() && chars.next().is_none()).then(|| key.to_ascii_uppercase())
+    }
+
+    /// The node kind bound to `key`.
+    #[must_use]
+    pub fn kind(&self, key: &str) -> Option<&str> {
+        self.bindings.get(&Self::letter(key)?).map(String::as_str)
+    }
+
+    /// The bound letters and kinds.
+    pub fn entries(&self) -> impl Iterator<Item = (char, &str)> {
+        self.bindings.iter().map(|(key, kind)| (*key, kind.as_str()))
+    }
+
+    /// Exactly one held placement letter, without command modifiers.
+    #[must_use]
+    pub fn held(&self, input: &egui::InputState) -> Option<&str> {
+        if input.modifiers.any() {
+            return None;
+        }
+        let mut held = self
+            .entries()
+            .filter(|(key, _)| egui::Key::from_name(&key.to_string()).is_some_and(|key| input.key_down(key)));
+        let (_, kind) = held.next()?;
+        held.next().is_none().then_some(kind)
+    }
+
+    /// Named keyboard controls for the map. These are session settings, outside document undo.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let _span = tracing::trace_span!(target: "regia_editor", "material_placement_keys").entered();
+        ui.menu_button(tr!("ed-canvas-keys-placement-keys", "Placement keys"), |ui| {
+            for (kind, label) in [
+                ("Float", tr!("ed-canvas-keys-placement-constant", "Constant")),
+                ("Add", tr!("ed-canvas-keys-placement-add", "Add")),
+                ("Mul", tr!("ed-canvas-keys-placement-multiply", "Multiply")),
+                (
+                    "Sample",
+                    tr!("ed-canvas-keys-placement-texture", "Texture sample"),
+                ),
+            ] {
+                let current = self.entries().find(|(_, k)| *k == kind).map(|(k, _)| k);
+                let combo = egui::ComboBox::from_id_salt(("material-placement-key", kind))
+                    .selected_text(current.map_or_else(
+                        || tr!("ed-canvas-keys-placement-unbound", "Unbound"),
+                        |k| k.to_string(),
+                    ))
+                    .show_ui(ui, |ui| {
+                        for key in 'A'..='Z' {
+                            if ui
+                                .selectable_label(current == Some(key), key.to_string())
+                                .clicked()
+                            {
+                                let _ = self.bind(&key.to_string(), kind);
+                            }
+                        }
+                    });
+                crate::a11y_audit::name(combo.response, egui::WidgetType::ComboBox, &label);
+                ui.label(label);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn mat17_rebinding_is_bounded_and_ambiguous_holds_do_not_place() {
+        let mut keys = PlacementKeys::default();
+        keys.bind("q", "Add").expect("valid letter");
+        assert_eq!(keys.kind("Q"), Some("Add"));
+        assert_eq!(keys.kind("A"), None);
+        keys.bind("Q", "Float").expect("reassign letter");
+        assert_eq!(keys.kind("Q"), Some("Float"));
+        assert_eq!(keys.entries().count(), 3);
+        let ctx = egui::Context::default();
+        let mut held = None;
+        let mut run = |events| {
+            let mut out = ctx.run_ui(test_input::raw([400.0, 300.0], events), |ui| {
+                held = ui.input(|i| keys.held(i).map(str::to_string));
+            });
+            out.textures_delta.clear();
+        };
+        run(vec![test_input::key(egui::Key::Q, egui::Modifiers::NONE)]);
+        assert_eq!(held.as_deref(), Some("Float"));
+        let mut out = ctx.run_ui(
+            test_input::raw(
+                [400.0, 300.0],
+                vec![test_input::key(egui::Key::M, egui::Modifiers::NONE)],
+            ),
+            |ui| {
+                assert_eq!(ui.input(|i| keys.held(i).map(str::to_string)), None);
+            },
+        );
+        out.textures_delta.clear();
     }
 }

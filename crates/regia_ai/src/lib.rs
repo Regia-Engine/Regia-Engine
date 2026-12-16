@@ -145,7 +145,7 @@ pub use path_provider::{
 /// The deterministic AI core for lockstep games (plan row S-09, ADR-8152): `regia_detsim::ai`, re-exported.
 ///
 /// ECS-free, so a lockstep sim links `regia_detsim` alone; ECS games reach it here. Its scorer and curves have
-/// Direct Order 27's exact bits, which differ from this crate's [`utility`] reasoner (ADR-4773 kernels).
+/// a partner game's exact bits, which differ from this crate's [`utility`] reasoner (ADR-4773 kernels).
 pub use regia_detsim::ai as det;
 
 use regia_app::prelude::*;
@@ -241,6 +241,8 @@ impl Plugin for AiPlugin {
             app.insert_resource(path_provider::PathProviders::with_defaults());
         }
         path_provider::register_move_to(&mut app.world_mut().resource_mut::<BtTaskRegistry>());
+        // The scene entity reference action logic graphs use for placed entities (ADR-14363).
+        logic::register_resolve_entity(&mut app.world_mut().resource_mut::<BtTaskRegistry>());
         // The squad's column flag follows its crowd-steered members (KI-GP-015, ADR-10140).
         app.add_systems(PostUpdate, formation::sync_formation_column);
         #[cfg(feature = "debug_draw")]

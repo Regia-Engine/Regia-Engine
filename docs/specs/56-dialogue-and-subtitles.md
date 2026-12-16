@@ -721,3 +721,69 @@ read-only with the parse error.
   nearest edge and an arrow; boxes never overlap (later ids slide by a box height); a missing or behind-camera anchor and a lack
   of room fall back to the bottom band.
 - **Bridge**: `ConversationChoiceBridgePlugin` shows the widget for a `Choice` step and calls `choose` with the pick.
+
+## 14. Conversations over the network (ADR-3243)
+
+Single-player conversations (§§ 2-3) run on each process's caption clock. A session can instead run a conversation on the
+server and let every peer present it: `regia_framework::conversation::net` (feature `net`), added on every process with
+`NetConversationPlugin` after `NetPlugin` and `ConversationPlugin`. The plugin registers two net messages, so it changes the
+session's protocol hash; a game that does not add it keeps its hash.
+
+**Authority.** The server steps the run (`NetConversations::start(library, NetConversationStart)`), with the step semantics of
+§ 2.5: conditions are asked of `NetConversations::flags` and its added `ConditionSource`s, on the server only; `Event` steps write
+`NetConversationEvent` on the server only. Clients never send state that changes a branch; their only message is a pick.
+
+**Timing.** The clock is the session tick. When the server reaches a line at tick `t`, the line starts at `t + lead_ticks`
+(`NetConversationConfig`, default 6) and lasts its planned length on the server (its clip in the server's locale, else the authored
+or estimated length of the server's text, § 2.4), rounded up to whole ticks; the next step runs when `now + lead_ticks` reaches the
+line's end, so consecutive lines start back to back. A peer shows a line when its estimate of the server tick (the newest
+`sent_tick` it received, then one per fixed tick) reaches the start; it builds the caption in its own locale and uses the server's
+length, so all peers move on together. Starting later than the start tick (a slow link, a late joiner, entering the audience
+mid-line) starts the caption that many microseconds in the past on the caption clock and plays the voice from that offset (engine
+audio seeks; a `ConversationVoice` override starts the clip from its beginning with the remaining length). A line whose start is
+more than its length ago is not shown (`lines_missed`). The estimate is the newest `sent_tick` heard plus the fixed ticks since, read
+after that step's messages are applied (a line is never presented on a clock that a message in hand corrects, and a line
+already shown is not rewound), so
+it trails the server by the one-way latency (a late joiner's offset is short by that much) and follows it down after a server hitch.
+
+**Messages.** Server to one peer, reliable ordered: `NetConversationMessage::{Begin, Line, Choice, Tally, Resolved, Refused, End}`
+(lengths capped: 256-byte ids, 512-byte keys, 32 options). Peer to server: `ConversationPick { run, choice, option }`, rate 10 per
+60 ticks. A choice carries option text keys (each peer resolves them), an `enabled` flag per option, its start tick, its deadline
+and whether this peer may pick; it is sent again to a peer whose right to pick changed.
+
+**Choice policies** (`ChoiceRules`, per run start): `Initiator` (the initiating player; the host when none is given and the
+process has local players; if the initiator leaves the audience every participant may pick), `FirstPick` (the first valid pick
+of any participant), `Vote` (each participant's last vote counts; ends at once when one option has more than half of the
+participants' votes, when every participant voted (most votes wins), or at `timeout_ticks` (default 600); ties by `TieRule`:
+`LowestIndex`, `Initiator` (the initiator's vote if among the tied), `Seeded` (SplitMix64 of seed, run and choice)). A timeout on
+the other policies decides by the tie rule over the enabled options. Disconnected peers and peers that leave the audience lose
+their vote and stop counting as participants, so a vote never waits for them. A choice with no participant is decided on the next
+tick by the tie rule.
+`show_disabled` offers options whose condition is false as disabled instead of hiding them.
+
+**Validation.** The server refuses, counts (`NetConversationStats::refused`) and answers with `Refused`: `pick_unknown_run`,
+`pick_no_choice`, `pick_stale_choice`, `pick_not_participant`, `pick_not_allowed`, `pick_option_out_of_range`,
+`pick_option_disabled`, `pick_too_early` (before the choice's start tick). A pick that arrives after the last run ended is
+answered the same way (`pick_unknown_run`). Over-rate picks are dropped by the net layer's flood guard (`net.messages`).
+
+**Audience** (`Audience`): `All`; `Radius { center, radius }` (positions from `NetConversations::set_peer_position`, else the
+relevance pipeline's viewpoints of the peer; a member leaves at 1.1 × radius; the host has no relevance viewpoint, so it is in a
+radius audience only through a position set for `PeerId::SERVER`); `Peers(list)`; `Relevant { anchor }` (the peers whose
+`NetInterest` holds the anchor's `NetId`; every peer without relevance). A peer entering gets `Begin`, the current line, the open
+choice and its tally; a connected peer leaving gets `End { left_audience }`. The host of a listen server or an offline game is a
+participant (`PeerId::SERVER`) and presents through `NetConversationClient` like a remote peer.
+
+**Presenting side.** `NetConversationClient` holds the runs a peer presents, `pick(run, option)`, the history of shown lines, the
+tick estimate and counters; it writes `NetConversationLineStarted`, `NetConversationChoiceOffered`,
+`NetConversationChoiceResolved` and `NetConversationEnded` for game UI, and `CaptionStart`/`CaptionStop` for the caption board
+(`CaptionSource::Dialogue.run` has bit 63 set for a net run).
+
+**Agent.** `net.conversation_state { history? }`: server runs (state, members, line, choice with votes) and counters; the
+presenting side's runs, history and counters (`book/agents/net-conversations.md`).
+
+**Tests** (`crates/regia_framework/tests/net_conversation.rs`, over `LoopbackHub` at fixed steps): two clients show the same lines
+at the same ticks; a late joiner starts mid-line at the right offset; the initiator picks and another player's pick is refused;
+a vote ends by majority, by everyone voting, and by timeout with each tie rule; forged and disabled options are refused and counted;
+a server condition branches the same for every client; a disconnect during a vote does not stall it; the plugin off leaves the
+protocol hash unchanged; a pick after the last run ended is answered; a stalled server does not make a client skip a line.
+Fuzz: `tests/net_conversation_fuzz.rs` (both messages).

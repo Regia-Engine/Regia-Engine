@@ -91,7 +91,7 @@ French, Spanish; `crates/regia_framework/locales/`).
 
 ## Evidence
 
-`docs/evidence/calibration/2026-10-08/` shows the DO27 GI sheet shots (Mars close, Europa trench)
+`docs/evidence/calibration/2026-10-08/` shows the partner game GI sheet shots (Mars close, Europa trench)
 through three simulated problem displays, at default and calibrated values. Regenerate with
 `cargo run -p regia_render --example calibration_sheet -- <out> <shot.png>...`.
 `DisplayModel` simulates a display as gain-offset-gamma plus a crush threshold and reflected

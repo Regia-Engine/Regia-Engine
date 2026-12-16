@@ -621,4 +621,64 @@ mod tests {
             let _ = std::fs::remove_dir_all(outside);
         }
     }
+
+    #[test]
+    fn fix_redirects_rewrites_in_project_references_and_keeps_the_table() {
+        use regia_asset::project_ops::{FixedRedirectReference, fix_redirect_references};
+        use regia_asset::redirects::Redirects;
+        let root = temp_project("fix-redirects");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(assets.join("props")).expect("props");
+        std::fs::create_dir_all(assets.join("levels")).expect("levels");
+        std::fs::write(assets.join("props/boulder.glb"), b"glb").expect("target");
+        std::fs::write(assets.join("props/back.png"), b"png").expect("shadowing file");
+        let scene = "(mesh: \"assets/old/rock.glb\", tex: \"old/back.png\", gone: \"old/lost.ogg\")\n";
+        std::fs::write(assets.join("levels/one.scene.ron"), scene).expect("scene");
+        let untouched = "(mesh: \"props/boulder.glb\")\n";
+        std::fs::write(assets.join("levels/two.scene.ron"), untouched).expect("scene two");
+        let mut table = Redirects::new();
+        table.insert("assets/old/rock.glb", AssetId::NIL, "assets/props/boulder.glb");
+        table.insert("assets/props/back.png", AssetId::NIL, "assets/props/bg.png");
+        table.insert("assets/old/lost.ogg", AssetId::NIL, "assets/sfx/lost.ogg");
+        table.save(&root).expect("save table");
+        let table_bytes = std::fs::read(Redirects::path_in(&root)).expect("table bytes");
+
+        let dry = fix_redirect_references(&root, true).expect("dry run");
+        let expected = vec![FixedRedirectReference {
+            file: "assets/levels/one.scene.ron".into(),
+            from: "assets/old/rock.glb".into(),
+            to: "assets/props/boulder.glb".into(),
+        }];
+        assert_eq!(dry.redirects, 3);
+        assert_eq!(dry.rewritten, expected);
+        assert_eq!(dry.shadowed, vec!["assets/props/back.png".to_string()]);
+        assert_eq!(dry.missing_target, vec!["assets/old/lost.ogg".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(assets.join("levels/one.scene.ron")).expect("read"),
+            scene,
+            "a dry run writes nothing"
+        );
+
+        let done = fix_redirect_references(&root, false).expect("fix");
+        assert_eq!(done, dry);
+        assert_eq!(
+            std::fs::read_to_string(assets.join("levels/one.scene.ron")).expect("read"),
+            "(mesh: \"assets/props/boulder.glb\", tex: \"old/back.png\", gone: \"old/lost.ogg\")\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(assets.join("levels/two.scene.ron")).expect("read two"),
+            untouched
+        );
+        assert_eq!(
+            std::fs::read(Redirects::path_in(&root)).expect("table after"),
+            table_bytes,
+            "the table is kept for references outside the project"
+        );
+        let again = fix_redirect_references(&root, false).expect("second run");
+        assert!(again.rewritten.is_empty(), "{again:?}");
+
+        std::fs::write(Redirects::path_in(&root), b"(format_version: 1, redirects: [").expect("corrupt");
+        assert!(fix_redirect_references(&root, true).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

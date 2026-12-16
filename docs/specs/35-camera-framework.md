@@ -634,6 +634,11 @@ and `frame_snarl` record the constraint). Reuse those framing helpers; pan/zoom
 uses the widget's normal pointer/scroll input. Do not fork the widget or promise
 a numeric view-transform setter. The snapshot reports actual displayed bounds,
 canvas readiness and frame epoch rather than an unavailable transform.
+The panel places the view only through the viewer's transform hook (ADR-14869,
+proposed): until the user pans, zooms, drags or frames a card it fits the measured
+cards, centered, at a zoom from 0.75 to 1.0 (a taller rig starts at the top edge);
+after that the held view survives semantic edits, undo/redo and Escape. A UI scale
+or OS-window change, another rig or document, Frame all and Reset layout fit afresh.
 
 Use theme tokens and `appearance.ui_scale`; give icon-only controls accessible
 names. Keep focus on the same logical node after a move. A failed operation
@@ -796,3 +801,17 @@ remapping, revision guard and private-preview lifecycle are original design;
 no outside source or new camera algorithm was consulted or copied. The design
 is recorded at the end of `docs/provenance.md` under ADR-10589. Implementation
 lanes add provenance for any new non-trivial algorithm before writing it.
+
+### 19.9 Canvas implementation checkpoint (ADR-14368, proposed)
+
+The shared camera node canvas, session/revision commands and isolated fixed-step
+preview now have an implementation in `camera_panel::canvas`, `canvas_model` and
+`canvas_preview`. Camera form and clipboard commands use the editor's global
+history; the saved camera asset format is unchanged. Legacy graph snapshots keep
+their automatic layout. The new agent surface is documented in
+`book/agents/camera-rig-canvas.md`.
+
+This checkpoint does not close the complete §19 acceptance contract. The release
+fragment and verification report identify remaining interaction, identity,
+performance and platform acceptance. Preview uses the camera framework's
+no-physics behavior with a visible diagnostic where no physics snapshot exists.

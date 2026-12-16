@@ -53,9 +53,9 @@ Peers on different wire versions refuse each other at the handshake, so ship cli
 servers from the same build. Captures (`.netcapture`) and lockstep replays (`.lsreplay`) belong to the protocol that
 wrote them, and nothing rewrites them.
 
-## 5. What DO27 must cook again
+## 5. What a partner game must cook again
 
-DO27 moves onto v0.7. These are the items its content is affected by. Run `regia upgrade-project --write` on the DO27
+A partner game moves onto v0.7. These are the items its content is affected by. Run `regia upgrade-project --write` on the partner
 project first, then a full `regia cook`.
 
 - **Navigation cells v3** (`nav-cell`): re-cook every streamed level so its cells use conservative rasterization.
@@ -63,10 +63,10 @@ project first, then a full `regia cook`.
 - **The mesh-layer index section** (`terrain-mesh-layers-cooked` v2): the canonical section's fixed-width counts.
   `--write` or the cook rewrites every `<map>.meshlayers`. Every peer of a lockstep match must load the same cook. A
   v1 file and its v2 rewrite have the same `content_hash`.
-- **TerrainMap spacing** (`scene` 14): DO27's cell-spaced terrain can set `sample_layout: CellCentered` in its level
+- **TerrainMap spacing** (`scene` 14): a partner game's cell-spaced terrain can set `sample_layout: CellCentered` in its level
   files, or call `TerrainMap::with_sample_layout(SampleLayout::CellCentered)` from host code (ADR-10079). Either one
   replaces the ADR-8179 spacing arithmetic. `--write` gives every existing level `VertexCentered`, so nothing moves
-  until DO27 chooses the layout.
+  until a partner game chooses the layout.
 - **GPU mesh v3** (`gpu-mesh`): re-cook the desktop paks.
 - **Decals v3** (`decal`): `--write` re-stamps every `.decal.ron` (the version number is the only change).
 - **Terrain index v3** (`terrain-index`): a full cook writes it. Maps with unequal X/Z spacing, or with samples that

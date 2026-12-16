@@ -1,6 +1,6 @@
 # Host audio timing and voice budgets
 
-partner request R63/R64/R65/R73, ADR-11063. All controls work with the offline mixer.
+Partner requests R63/R64/R65/R73, ADR-11063. All controls work with the offline mixer.
 
 `audio.set_bus { bus: "World", volume_db: -12, fade_ms: 0 }` submits the composed
 snapshot, host mute and existing duck level immediately, before the next frame.

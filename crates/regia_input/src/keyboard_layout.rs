@@ -292,6 +292,19 @@ impl KeyboardLayout {
             .map(|(label, _)| label)
     }
 
+    /// Every physical key whose preset label is `logical`, ignoring case: the letter block
+    /// first, then [`Self::extended_keys`], each in key order. Colemak-DH's `z` returns `KeyB`
+    /// and `IntlBackslash`; an unknown label returns an empty list. The OS-aware lookup is
+    /// [`crate::Keyboard::physical_keys`] (ADR-14602).
+    pub fn physical_keys(self, logical: &str) -> Vec<KeyCode> {
+        let wanted = logical.to_lowercase();
+        self.keys()
+            .chain(self.extended_keys())
+            .filter(|(label, _)| label.to_lowercase() == wanted)
+            .map(|(_, physical)| KeyCode::new(physical))
+            .collect()
+    }
+
     /// Positional movement in up/down/left/right order, ready for a host's action.
     ///
     /// Every layout uses the same physical W/S/A/D positions. Their labels are

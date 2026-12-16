@@ -17,7 +17,7 @@ no `docs/` folder (ADR-1485). Edit both copies: a test requires them byte-identi
 |---|---|---|---|---|---|
 | Part kit (`kit.json`) | `jewelry.part_kit/1` | [`jewelry-part-kit.schema.json`](jewelry-part-kit.schema.json) | [part kit](jewelry-part-kit.md) | `jewelry-part-kit` | 1 |
 | Material library (`library.json`) | `jewelry.material_library/1` | [`jewelry-material-library.schema.json`](jewelry-material-library.schema.json) | [material library](jewelry-material-library.md) | `jewelry-material-library` | 1 |
-| Build | `jewelry.build/1` | [`jewelry-build.schema.json`](jewelry-build.schema.json) | [build](jewelry-build.md) | `jewelry-build` | 1 |
+| Build | `jewelry.build/2` | [`jewelry-build.schema.json`](jewelry-build.schema.json) | [build](jewelry-build.md) | `jewelry-build` | 2 |
 | Product package (`manifest.json`) | `jewelry.product_package/1` | [`jewelry-product-package.schema.json`](jewelry-product-package.schema.json) | [product package](jewelry-product-package.md) | `jewelry-product-package` | 1 |
 
 Regia **reads** two interfaces it does not own: `jewelry.option_graph/1` and `jewelry.piece_recipe/1` (the kit
@@ -38,8 +38,10 @@ session records, gem transport tables and tenant content manifests. Regia does n
   a change may only add optional fields; anything else is a new major, and the old one stays readable for one
   release. Regia records each schema in `cargo xtask check-formats` (version = the major; fingerprint = the
   RFC 8785 text of the schema file), so an edit without a version bump fails the gate. `regia upgrade-project`
-  lists every `*.json` file of these interfaces with its major and refuses a newer one. **Migration:** none
-  yet, every format is at its first version; a new major ships its migrator in `regia upgrade-project`.
+  lists every `*.json` file of these interfaces with its major and refuses a newer one. **Migration:**
+  `jewelry.build` is at major 2 (ADR-10521). A `jewelry.build/1` file still loads, and `regia upgrade-project`
+  rewrites its schema id and the old cart spelling to `storefront_lines`. The other three interfaces are still
+  at their first version.
 - **Units** are millimeters and degrees. The gem-local frame: origin at the girdle's center, `+z` toward the
   table, `+y` along the length (the point of a marquise or pear), `+x` across the width. Quaternions are
   `[x, y, z, w]`, unit length.
@@ -149,3 +151,8 @@ Each is recorded in ADR-2535. `interfaces.md` still describes the cancelled v1 i
   Added: optional top-level `sku` and `house_variant_id`, which must equal `resolution.sku` and `resolution.variant_key`.
 - **Product package:** new, as `docs/specs/42-product-viewer.md` § 8.2 draws it; it replaces the tenant content manifest of
   § 12 for this track: one product per package, no entitlement list, no signature, BLAKE3 per file. `tenant_id` is optional.
+
+
+For a historical build, a supplied schema override checks the original document. Without an
+override, the current shipped schema checks the migrated document. Consistency checks use
+the migrated value either way; validation never changes the caller's value (ADR-14416).

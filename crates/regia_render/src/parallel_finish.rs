@@ -3,7 +3,7 @@
 //! (`specs/13` § 4, "records nodes in parallel into separate encoders").
 //!
 //! wgpu records lazily. Pass calls only append commands; `CommandEncoder::finish`
-//! validates them and replays them into the backend's command buffers. On DO27's chase
+//! validates them and replays them into the backend's command buffers. On a partner game's chase
 //! that replay was about half of `render_into`'s CPU time. The frame cuts its encoder at
 //! a few pass boundaries ([`FinishWorkers::cut`]). Each completed segment is finished on
 //! a worker thread while the next one is recorded, and [`FinishWorkers::join`] returns the buffers in

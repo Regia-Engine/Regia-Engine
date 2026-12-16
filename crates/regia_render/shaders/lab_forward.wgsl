@@ -30,10 +30,10 @@ enable wgpu_binding_array;
 #import regia::aerial
 #import regia::cloud_shadow
 #import regia::forward::ltc::{safe_unit, ltc_edge, ltc_polygon, ltc_sphere}
-#import regia::forward::occluder_geometry::{MeshOccluder, MeshOccluders, OccLight, occ_acos, occ_edge, occ_unit, occ_disc_ff, occ_slab_hit, occ_blob}
+#import regia::forward::occluder_geometry::{FarOccluderBlob, MeshOccluder, MeshOccluders, OccLight, occ_acos, occ_edge, occ_unit, occ_disc_ff, occ_slab_hit, occ_blob}
 #import regia::forward::occlusion::{multi_bounce_ao, specular_occlusion, SPEC_CONE_MIN_ANGLE, bent_decode, bent_shading_normal, spec_cone_half_angle, cap_solid_angle, cap_intersection, cone_specular_occlusion}
 #import regia::forward::env_ground::{env_ground_cover, env_ground_reflection}
-#import regia::forward::util::{oct_encode, equirect_uv, cube_face, gi_component, decal_unrotate, hair_hash, override_on, override_tint, override_emissive, glass_hash, ssr_pack}
+#import regia::forward::util::{oct_encode, equirect_uv, cube_face, gi_component, decal_unrotate, hair_hash, override_on, override_tint, override_emissive, glass_hash, ssr_pack, yaw_rotate}
 #import regia::forward::surface_weather
 // Capsule occlusion is compiled out of the Adreno forward (`FORWARD_TRIM`, ADR-10754): with it the
 // shader passes the expression count that links on Adreno 643 (ADR-12291).
@@ -70,8 +70,9 @@ struct LabFrame {
     // `stochastic_fixed_count`, ADR-11322). z = 1 when the profile allows parallax occlusion.
     // w = local-shadow debug (0 lit, 1 shadow factor, 2 atlas tile).
     pcss: vec4<f32>,
-    // Interior volume containing the eye: centre (w = 1 when set) and half extents.
-    // Only pixels inside it take the interior shade. `interior_half.w` holds flags: bit 0 =
+    // Interior volume containing the eye: centre (w = 1 when set) and half extents. While set,
+    // only pixels inside a box of `interior_boxes` take the interior shade (`in_interior_volume`).
+    // `interior_half.w` holds flags: bit 0 =
     // hashed alpha test for masked materials (TSR frames, `alpha_rejects`); bit 1 = stochastic
     // SSR runs this frame, so opaque draws write its surface code into the HDR alpha; bit 2 =
     // fitted area lights carry the emitters (emissive-local); bit 3 = reflection occlusion
@@ -130,6 +131,26 @@ struct LabFrame {
     capsule_chars: array<vec4<f32>, 32>,
     // Per capsule: one end (w = radius), the other end.
     capsules: array<vec4<f32>, 512>,
+    // Linear RGB multiplier on the flat ambient (`post_exposure.w`) and its interior floor. w = 1 shades
+    // the flat ambient with the procedural sky's colors (`sky_color`); w = 0 drops them, so rgb alone is
+    // the ambient's color (`Environment::ambient_color`).
+    ambient_tint: vec4<f32>,
+    // Interior volumes each fragment is classified against (ADR-14801, `interior_shade_slots`):
+    // x = volumes in use (0 unless `interior_center` is set).
+    interior_list_head: vec4<f32>,
+    // Row 0 is the eye's box, then the volumes nearest the eye. 32 volumes
+    // (`MAX_INTERIOR_SHADE_VOLUMES`); the same bytes as 64 vec4 rows.
+    interior_boxes: array<InteriorBox, 32>,
+    // The studio image light's lookup yaw (`LabFrame::env_yaw`): x = cos, y = sin of the azimuth
+    // rotation around world +Y, z = 1 when camera-relative. [1, 0, 0, 0] (yaw 0) changes nothing.
+    env_yaw: vec4<f32>,
+}
+
+// One interior volume of `LabFrame::interior_boxes`: 32 bytes, the centre in the first 16 and the
+// half extents (grown by the 2 cm face margin) in the second.
+struct InteriorBox {
+    center: vec3<f32>,
+    extent: vec3<f32>,
 }
 
 struct GpuLight {
@@ -210,6 +231,8 @@ struct LabMaterial {
     // seconds, y = previous time, zw = wind) unless bit 7 of `frame.interior_half.w` is set,
     // when `graph_clock()` returns `frame.clock` instead. The rest is one parameter per vec4.
     graph: array<vec4<f32>, 16>,
+    // Base offsets into `shared_params` for up to 4 shared parameter sets (MAT-07, ADR-14897).
+    shared_bases: vec4<u32>,
 #endif
 }
 
@@ -369,6 +392,29 @@ struct ManyLightReservoir {
 }
 @group(0) @binding(37) var<storage, read> restir_reservoirs: array<ManyLightReservoir>;
 #endif
+// The split-sum DFG sample with the dielectric specular weight on its bias channel: the Khronos
+// `F0 * A + F90 * B` with `F90 = spec_w` and `F0` already weighted (`spec_w` is 1 for a default
+// material, which leaves the sample untouched).
+fn brdf_lut_w(uv: vec2<f32>, spec_w: f32) -> vec4<f32> {
+    let dfg = textureSampleLevel(brdf_lut, ibl_samp, uv, 0.0);
+#ifdef FORWARD_TRIM
+    // The Adreno trim draws no authored specular (`spec_w` is 1 there): the plain sample.
+    return dfg;
+#else
+    return vec4<f32>(dfg.x, dfg.y * spec_w, dfg.z, dfg.w);
+#endif
+}
+
+#ifndef FORWARD_TRIM
+// The direct lobes with the dielectric specular weight `spec_w`: the specular scales by it and the
+// diffuse gives up only the weighted Fresnel share. `fresnel` stays unweighted for the anisotropic
+// swap and the energy compensation. One function, so each light loop pays a call, not the math.
+fn spec_weighted(lobes: regia::pbr::brdf::BrdfLobes, diffuse_color: vec3<f32>, spec_w: f32) -> regia::pbr::brdf::BrdfLobes {
+    let diffuse = diffuse_color * (1.0 / regia::pbr::lighting::PI) * (vec3<f32>(1.0) - lobes.fresnel * spec_w);
+    return regia::pbr::brdf::BrdfLobes(diffuse, lobes.specular * spec_w, lobes.fresnel, lobes.coat_att);
+}
+#endif
+
 #ifdef FRAME_BLUE_NOISE
 // Spatiotemporal blue noise (ADR-2075, ADR-2652): the table, or a 1×1 stand-in while the frame
 // does not use it (`interior_half.w` bit 6 says which). Every forward module of a device whose
@@ -616,7 +662,25 @@ const OVERRIDE_UNLIT_FOG: u32 = 32u;
 // 5): the shade flipped per pixel between the interior floor and the sky, drawing stripes of
 // constant depth along the walls that changed with every view (tunnel_scene). 2 cm
 // covers that error with margin (an ulp is 1 mm at 10 km) and is far under any wall thickness.
+// The CPU grows the uploaded boxes by it (`regia_render::INTERIOR_FACE_MARGIN_M`, which a unit test
+// holds equal to this value).
 const INTERIOR_FACE_MARGIN_M: f32 = 0.02;
+
+// True when `p` lies in an interior volume of the frame's list (ADR-14801): the eye's box in row 0,
+// then the volumes nearest the eye, each uploaded grown by `INTERIOR_FACE_MARGIN_M`. A passage
+// sliced into several boxes is interior in every listed slice; a point outside all of them (the
+// exterior seen through a mouth) is not. The list is empty unless the eye is in a volume, so
+// outdoor frames run no iterations; an interior frame tests at most `MAX_INTERIOR_SHADE_VOLUMES`
+// boxes per call, stopping at the first that holds `p`.
+fn in_interior_volume(p: vec3<f32>) -> bool {
+    for (var i = 0u; i < u32(frame.interior_list_head.x); i++) {
+        let interior_box = frame.interior_boxes[i];
+        if (all(abs(p - interior_box.center) <= interior_box.extent)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // The widest band (metres) the emitter probe softens its shadow over (ADR-7661). The band grows with the
 // hit distance (0.15 hit + 0.05) for the probe's 16 x 16 texels; uncapped it was 0.45 m at a 2.7 m storey, wider
@@ -881,6 +945,10 @@ fn contact_shadow(pix: vec2<f32>) -> f32 {
 
 // Large meshes' occlusion and bounce proxies (`MeshOccluderBlock`); count 0 = none.
 @group(0) @binding(23) var<uniform> mesh_occ: MeshOccluders;
+#ifdef MESH_OCCLUDER_FAR_STORAGE
+// Storage-backed far-band contact blobs (`FarOccluderBand`, ADR-14739).
+@group(0) @binding(40) var<storage, read> mesh_occ_far: array<FarOccluderBlob>;
+#endif
 
 // BEGIN mesh occluders (`regia_render::mesh_occluders`): the functions that read `mesh_occ`.
 // Their structs and pure helpers are the `mesh occluder geometry` block of
@@ -994,6 +1062,29 @@ fn occ_item_blob(i: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
 // blob within the largest reach of `p.x`, and the walk stops past it.
 fn occ_far_blobs(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     var out = vec2<f32>(0.0, 1.0);
+#ifdef MESH_OCCLUDER_FAR_STORAGE
+    let count = min(u32(mesh_occ.header.z + 0.5), arrayLength(&mesh_occ_far));
+    let reach = mesh_occ.grid.w;
+    var lo = 0u;
+    var hi = count;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (mesh_occ_far[mid].geom.x < p.x - reach) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    for (var i = lo; i < count; i++) {
+        let blob = mesh_occ_far[i];
+        let b = blob.geom;
+        if (b.x > p.x + reach) {
+            break;
+        }
+        let o = occ_blob(p, n, b.xy, b.z, b.w, blob.top.x);
+        out = vec2<f32>(out.x + o, out.y * (1.0 - o));
+    }
+#else
     let count = min(u32(mesh_occ.header.z + 0.5), 128u);
     let reach = mesh_occ.grid.w;
     var lo = 0u;
@@ -1017,6 +1108,7 @@ fn occ_far_blobs(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
         let o = occ_blob(p, n, b.xy, b.z, b.w, top);
         out = vec2<f32>(out.x + o, out.y * (1.0 - o));
     }
+#endif
     return out;
 }
 
@@ -1306,7 +1398,10 @@ fn horizon_sector_dir(a: u32, e: f32) -> vec3<f32> {
 // `L(b) · max(n·b, 0) · (sin e₁ − sin e₀) / 2` (the band's solid angle is π/2 · Δ sin e; L from
 // the unblurred sky, mip 0 of the prefiltered map: a blurred mip mixes the dark ground below the
 // horizon into the bright horizon band and removed half of what the reference path tracer
-// shows hidden). `w` returns the weights summed (the hidden share of the receiver's view).
+// shows hidden). `w` returns the weights summed (the hidden share of the receiver's view). The
+// sky radiance each blocked sector hides reads through the same lookup yaw as the diffuse it is
+// subtracted from (`frame.env_yaw`, ADR-15174), so the light the terrain blocks turns with the
+// environment just as the direct diffuse does.
 fn terrain_sky_occlusion(world: vec3<f32>, n: vec3<f32>, ibl_scale: f32) -> vec4<f32> {
     let tan_h = terrain_horizon_tan(world);
     var removed = vec3<f32>(0.0);
@@ -1324,7 +1419,7 @@ fn terrain_sky_occlusion(world: vec3<f32>, n: vec3<f32>, ibl_scale: f32) -> vec4
             if (w <= 0.0) {
                 continue;
             }
-            removed += textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(b), 0.0).rgb * ibl_scale * w;
+            removed += textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(yaw_rotate(b, frame.env_yaw.x, frame.env_yaw.y)), 0.0).rgb * ibl_scale * w;
             weight += w;
         }
     }
@@ -1545,7 +1640,7 @@ fn cascade_view_proj(index: u32) -> mat4x4<f32> {
 // Sun angular radius used for the PCSS penumbra (`specs/13` § 6): the real sun's 0.27°
 // (`AtmosphereParameters::sun_angular_radius`, mirrored by
 // `regia_render::shadow::SUN_PCSS_ANGULAR_RADIUS_TAN`). It was 1°, which spread a thin
-// caster's shadow 3.7× wider than the path tracer's and Cycles' on DO27's X-12 (the fin
+// caster's shadow 3.7× wider than the path tracer's and Cycles' on a partner game's X-12 (the fin
 // over the cargo box lost its corners). The filter's texel floor (`shadow_pcss_sun`)
 // already hides texel steps on distant cascades.
 const SUN_ANGULAR_RADIUS_TAN: f32 = 0.004675;
@@ -2149,7 +2244,7 @@ fn translucent_shadow_depth_bias(
     let slope = 1.0 - clamp(no_l, 0.0, 1.0);
     // Half a texel plus a slope term: a receiver never shadows itself in this map (translucent
     // surfaces do not look it up), so the bias only has to absorb the compare's quantization.
-    // The opaque map's 2-6 texels put a panel 1.1 cm under DO27's glazing (scavenger) in front
+    // The opaque map's 2-6 texels put a panel 1.1 cm under a partner game's glazing (scavenger) in front
     // of its glass: fully sunlit where Cycles passes the glass's 10 %.
     return (0.5 + 1.5 * slope) * texel_world * dz_dw;
 }
@@ -2269,7 +2364,7 @@ fn sample_csm_transmittance(world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>) -
 // transmittance and how far above it is. A receiver a few decimetres under a pane (a cockpit under
 // its canopy) sees most of its sky through that pane, so its ambient takes the pane's
 // transmittance; the weight falls to 0 over `GLASS_ENCLOSURE_GAP_M` (the ground in a canopy's
-// coloured shadow metres away still sees the open sky). Without it a cockpit under DO27's 2 %
+// coloured shadow metres away still sees the open sky). Without it a cockpit under a partner game's 2 %
 // tinted canopy was lit by the full sky and ground (it reads milky; Cycles and the path tracer
 // show it black). One texel of the cascade the receiver's sun lookup uses; no filter.
 const GLASS_ENCLOSURE_GAP_M: vec2<f32> = vec2<f32>(0.25, 1.2);
@@ -2444,7 +2539,7 @@ fn sample_atlas_tile(tile_index: u32, world: vec3<f32>, normal: vec3<f32>, l: ve
 // How open a surface is to the sky, 1 under open sky, 0 under cover (spec 99 § 5.6): the point
 // moved 1.5 texels along its geometric normal, then a 3×3 comparison against the occlusion tile
 // with a receiver-plane slope bias and 2 cm, so roofs and slopes do not cover themselves. Outside
-// the map, a point in the eye's interior volume counts as covered.
+// the map, a point in an interior volume of the frame's list counts as covered.
 fn precip_exposure(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
     let index = i32(frame.weather2.y);
     if (index >= 0) {
@@ -2462,11 +2557,8 @@ fn precip_exposure(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
             return regia::shadows::shadow_pcf_rect(shadow_atlas, shadow_samp, uv, compare_z, texel, tile_min, tile_max, 1);
         }
     }
-    if (frame.interior_center.w > 0.5) {
-        let inside = abs(world - frame.interior_center.xyz) - frame.interior_half.xyz;
-        if (max(inside.x, max(inside.y, inside.z)) <= 0.0) {
-            return 0.0;
-        }
+    if (in_interior_volume(world)) {
+        return 0.0;
     }
     return 1.0;
 }
@@ -2645,6 +2737,8 @@ fn material_constants() -> LabMaterial {
     return material;
 }
 #ifdef MATERIAL_GRAPH
+// Project-wide shared material values uniform table (MAT-07, ADR-14897).
+@group(2) @binding(9) var<uniform> shared_params: array<vec4<f32>, 1024>;
 // Slot 0, or the frame clock when bit 7 of `frame.interior_half.w` is set (ADR-5160).
 fn graph_clock() -> vec4<f32> {
     if ((u32(frame.interior_half.w + 0.5) & 128u) != 0u) {
@@ -3611,7 +3705,7 @@ fn fs_transmit(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @
 // the nearest layer, the nearest layer's transmittance for a layer behind it. The panes' own
 // light is added after every multiply of their run (`frame.rs`), so without this the far side
 // of a canopy, or the inner sheet of a two-sheet pane, added its reflection over the near side
-// unattenuated (DO27's X12: dark glass, transmittance 0.017, read 5-27x Cycles). Exact for two
+// unattenuated (a partner game's X12: dark glass, transmittance 0.017, read 5-27x Cycles). Exact for two
 // layers; a third and further layers take the nearest's transmittance only (McGuire & Enderton
 // 2011 composite the same product order-independently).
 fn front_layer_weight(in: VertexOutput) -> vec3<f32> {
@@ -4403,11 +4497,14 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
             fade = regia::utils::saturate((material.detail_fade.w - dist) / (material.detail_fade.w - material.detail_fade.z));
         }
-        var duv = uv * material.detail_fade.xy;
         // On Adreno (`FORWARD_TRIM`, ADR-12073) the world projection is compiled out: a `WorldXz`
         // material reads its detail maps on UV0 in UV0's tangent frame, as a shader without the
-        // world projection reads them (its origin lanes act as the fade distances).
-#ifndef FORWARD_TRIM
+        // world projection reads them (its origin lanes act as the fade distances). A `let` there:
+        // a `var` costs a local and a load per read in the size the Adreno link counts.
+#ifdef FORWARD_TRIM
+        let duv = uv * material.detail_fade.xy;
+#else
+        var duv = uv * material.detail_fade.xy;
         if (world_xz_detail) {
             duv = (in.world_position.xz - material.detail_fade.zw) * material.detail_fade.xy;
         }
@@ -4647,25 +4744,48 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
     let diffuse_color = base * (1.0 - metallic) * (1.0 - transmission);
     let f0_dielectric = select(0.04, material.pom.w, material.pom.w > 0.0);
-    var f0 = mix(vec3<f32>(f0_dielectric), base, vec3<f32>(metallic));
+    // Authored dielectric specular (`KHR_materials_specular`, `dielectric_response.rs`): the tint
+    // sets the Schlick F0 and the factor weights the whole specular response (F0 and F90 both carry
+    // it), `spec_w` = factor for a dielectric and 1 for a metal. The default is exactly 1.
+    // `spec_a` is (tint, factor), all 1 when the block is not authored or the model is not standard.
+    // `f0_lobe` is the Schlick F0 of the direct lobes (F90 = 1, weighted by `spec_w` below); `f0` is
+    // the Khronos F0 the split-sum terms take beside the weighted DFG sample (`brdf_lut_w`).
+#ifdef FORWARD_TRIM
+    // The Adreno trim leaves the authored block out, so the full shader still links there
+    // (ADR-14924; `material.thin_film` reports it as `adreno_forward_trim`). `eye_iris` is 0
+    // for every non-eye material, so multiplying unconditionally keeps `f0_lobe` and `f0` immutable.
+    let spec_w = 1.0;
+    let f0_lobe = mix(vec3<f32>(f0_dielectric), base, vec3<f32>(metallic)) * (1.0 - eye_iris);
+#else
+    let spec_a = select(vec4<f32>(1.0), material.shading_a, material.shading.w > 0.5 && shading_model == 0u);
+    // `k + (1 - k) m` rather than `mix`, so an unweighted material gets exactly 1.
+    let spec_w = spec_a.w + (1.0 - spec_a.w) * metallic;
+    let f0_lobe = mix(min(vec3<f32>(f0_dielectric) * spec_a.rgb, vec3<f32>(1.0)), base, vec3<f32>(metallic)) * (1.0 - eye_iris);
+#endif
     // The coat lobe: the material's clearcoat, or on an eye the wet cornea over everything,
     // with the iris's own reflection taken by the cornea above it.
-    var coat_w = material.coat.x;
-    var coat_r = material.coat.y;
-    if (shading_model == 2u) {
-        coat_w = 1.0;
-        coat_r = material.shading_b.w;
-        f0 = f0 * (1.0 - eye_iris);
-    }
+    let is_eye = shading_model == 2u;
+    let coat_w = select(material.coat.x, 1.0, is_eye);
+    let coat_r = select(material.coat.y, material.shading_b.w, is_eye);
 #ifdef THIN_FILM
     // Thin film (`thin_film.wgsl`). The direct lobes take its Fresnel at l·h over the base's `f0`
     // (`film_base`); from here on `f0` is the proxy the Schlick-shaped terms take (the environment,
     // the multi-scatter energy, the fitted area lights).
-    let film_base = f0;
+    let film_base = f0_lobe;
     let film_ior = film_block.params.y;
     let film_nm = mix(film_block.params.z, film_block.params.w, film_sample.g);
     let film_cover = regia::pbr::thin_film::weight(film_block.params.x * film_sample.r, film_nm);
-    f0 = regia::pbr::thin_film::schlick_f0(no_v, film_base, film_cover, film_ior, film_nm);
+#ifdef FORWARD_TRIM
+    let f0 = regia::pbr::thin_film::schlick_f0(no_v, film_base, film_cover, film_ior, film_nm);
+#else
+    let f0 = regia::pbr::thin_film::schlick_f0(no_v, film_base, film_cover, film_ior, film_nm) * spec_w;
+#endif
+#else
+#ifdef FORWARD_TRIM
+    let f0 = f0_lobe;
+#else
+    let f0 = f0_lobe * spec_w;
+#endif
 #endif
     // Skin's second specular lobe (`shading_b.xy`), direct light only.
     let rough2 = max(material.shading_b.x * material.shading_b.x, regia::pbr::lighting::MIN_ALPHA);
@@ -4716,21 +4836,23 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             hair_jitter = hair_strand_shift(in.uv);
         }
     }
+    // Split-sum DFG sample at n·v, shared across multi-scatter, area lights, IBL, probes,
+    // lightmaps and SSR so every path reads the 32×32 LUT once per fragment.
+    let dfg_nv = brdf_lut_w(vec2<f32>(no_v, perceptual), spec_w);
     // Directional albedo of the single-scatter GGX lobe at n·v (the DFG table's B channel) and its
     // hemispherical average (A), for the punctual multi-scatter energy compensation.
     var e_o = 1.0;
     var e_avg = 1.0;
     var es_o = vec3<f32>(0.0);
     if (material.response.y > 0.5) {
-        let dfg_v = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0);
-        e_o = dfg_v.z;
-        e_avg = dfg_v.w;
-        es_o = clamp(f0 * dfg_v.x + vec3<f32>(dfg_v.y), vec3<f32>(0.0), vec3<f32>(1.0));
+        e_o = dfg_nv.z;
+        e_avg = dfg_nv.w;
+        es_o = clamp(f0 * dfg_nv.x + vec3<f32>(dfg_nv.y), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 #ifdef BRDF_ENERGY_COMPENSATED
     // `BrdfEnergy::Compensated` (ADR-2632): the DFG sample at n·v for every material (the
     // diffuse coupling needs it with or without multi-scatter), and the image-light diffuse weight.
-    let dfg_o = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0);
+    let dfg_o = dfg_nv;
     let ms_on = material.response.y > 0.5;
 #endif
 
@@ -4759,10 +4881,16 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef THIN_FILM
         let iso = regia::pbr::brdf::isotropic_lobes_film(no_v, no_l, no_h, lo_h, diffuse_color, film_base, rough, film_cover, film_ior, film_nm);
 #else
-        let iso = regia::pbr::brdf::isotropic_lobes(no_v, no_l, no_h, lo_h, diffuse_color, f0, rough);
+        let iso = regia::pbr::brdf::isotropic_lobes(no_v, no_l, no_h, lo_h, diffuse_color, f0_lobe, rough);
 #endif
+#ifdef FORWARD_TRIM
         var lobe_diff = iso.diffuse;
         var lobe_spec = iso.specular;
+#else
+        let iso_w = spec_weighted(iso, diffuse_color, spec_w);
+        var lobe_diff = iso_w.diffuse;
+        var lobe_spec = iso_w.specular;
+#endif
         var lobe_att = iso.coat_att;
         // The sun as the disc it is (ADR-3190): `dir_light._pad0` carries its angular radius as
         // f32 bits (`DirectionalLightUniform::with_specular_disc`). 0, the default, is the point
@@ -4779,14 +4907,18 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             let ab = regia::pbr::lighting::anisotropic_alphas(rough, material.coat.z);
             let da = regia::pbr::lighting::d_ggx_anisotropic(dot(aniso_t, h), dot(aniso_b, h), no_h, ab.x, ab.y);
             let va = regia::pbr::lighting::v_smith_ggx_anisotropic(dot(aniso_t, v_dir), dot(aniso_b, v_dir), dot(aniso_t, l), dot(aniso_b, l), no_v, no_l, ab.x, ab.y);
+#ifdef FORWARD_TRIM
             lobe_spec = da * va * iso.fresnel;
+#else
+            lobe_spec = da * va * iso.fresnel * spec_w;
+#endif
         }
         if (shading_model == 1u && material.shading_b.y > 0.0) {
             // The second lobe carries the same film as the first.
 #ifdef THIN_FILM
             let iso2 = regia::pbr::brdf::isotropic_lobes_film(no_v, no_l, no_h, lo_h, diffuse_color, film_base, rough2, film_cover, film_ior, film_nm);
 #else
-            let iso2 = regia::pbr::brdf::isotropic_lobes(no_v, no_l, no_h, lo_h, diffuse_color, f0, rough2);
+            let iso2 = regia::pbr::brdf::isotropic_lobes(no_v, no_l, no_h, lo_h, diffuse_color, f0_lobe, rough2);
 #endif
             var spec2 = iso2.specular;
             if (disc_on) {
@@ -4799,7 +4931,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         }
 #ifdef BRDF_ENERGY_COMPENSATED
         {
-            let dfg_l = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(max(no_l, 0.0), perceptual), 0.0);
+            let dfg_l = brdf_lut_w(vec2<f32>(max(no_l, 0.0), perceptual), spec_w);
             let cm = regia::pbr::brdf::with_compensation(regia::pbr::brdf::BrdfLobes(lobe_diff, lobe_spec, iso.fresnel, lobe_att), f0, diffuse_color, perceptual, dfg_o, dfg_l, ms_on);
             lobe_diff = cm.diffuse;
             lobe_spec = cm.specular;
@@ -4935,14 +5067,20 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef THIN_FILM
             let x_iso = regia::pbr::brdf::isotropic_lobes_film(no_v, x_no_l, x_no_h, x_lo_h, diffuse_color, film_base, rough, film_cover, film_ior, film_nm);
 #else
-            let x_iso = regia::pbr::brdf::isotropic_lobes(no_v, x_no_l, x_no_h, x_lo_h, diffuse_color, f0, rough);
+            let x_iso = regia::pbr::brdf::isotropic_lobes(no_v, x_no_l, x_no_h, x_lo_h, diffuse_color, f0_lobe, rough);
 #endif
+#ifdef FORWARD_TRIM
             var x_diff = x_iso.diffuse;
             var x_spec = x_iso.specular;
+#else
+            let x_iso_w = spec_weighted(x_iso, diffuse_color, spec_w);
+            var x_diff = x_iso_w.diffuse;
+            var x_spec = x_iso_w.specular;
+#endif
             var x_att = x_iso.coat_att;
 #ifdef BRDF_ENERGY_COMPENSATED
             {
-                let x_dfg_l = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(x_no_l, perceptual), 0.0);
+                let x_dfg_l = brdf_lut_w(vec2<f32>(x_no_l, perceptual), spec_w);
                 let x_cm = regia::pbr::brdf::with_compensation(regia::pbr::brdf::BrdfLobes(x_diff, x_spec, x_iso.fresnel, x_att), f0, diffuse_color, perceptual, dfg_o, x_dfg_l, ms_on);
                 x_diff = x_cm.diffuse;
                 x_spec = x_cm.specular;
@@ -5050,7 +5188,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         var area_dfg = vec2<f32>(0.0);
         var area_ms = vec3<f32>(1.0);
         if ((u32(frame.interior_half.w + 0.5) & 4u) != 0u) {
-            area_dfg = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+            area_dfg = dfg_nv.rg;
             if (material.response.y > 0.5) {
                 area_ms = regia::pbr::lighting::energy_compensation(f0, e_o, e_avg);
             }
@@ -5165,7 +5303,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                         }
                     }
                     // Its own lookup: `area_dfg` and `area_ms` are filled only in frames with fitted emitters.
-                    let sphere_dfg = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+                    let sphere_dfg = dfg_nv.rg;
                     var sphere_ms = vec3<f32>(1.0);
                     if (material.response.y > 0.5) {
                         sphere_ms = regia::pbr::lighting::energy_compensation(f0, e_o, e_avg);
@@ -5249,22 +5387,32 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef THIN_FILM
             let iso_l = regia::pbr::brdf::isotropic_lobes_film(no_v, nol_spec, noh, loh, diffuse_color, film_base, rough, film_cover, film_ior, film_nm);
 #else
-            let iso_l = regia::pbr::brdf::isotropic_lobes(no_v, nol_spec, noh, loh, diffuse_color, f0, rough);
+            let iso_l = regia::pbr::brdf::isotropic_lobes(no_v, nol_spec, noh, loh, diffuse_color, f0_lobe, rough);
 #endif
+#ifdef FORWARD_TRIM
             var diff_l = iso_l.diffuse;
             var spec_l = iso_l.specular;
+#else
+            let iso_l_w = spec_weighted(iso_l, diffuse_color, spec_w);
+            var diff_l = iso_l_w.diffuse;
+            var spec_l = iso_l_w.specular;
+#endif
             var att_l = iso_l.coat_att;
             if (aniso_ok > 0.5) {
                 let ab = regia::pbr::lighting::anisotropic_alphas(rough, material.coat.z);
                 let da = regia::pbr::lighting::d_ggx_anisotropic(dot(aniso_t, hl), dot(aniso_b, hl), noh, ab.x, ab.y);
                 let va = regia::pbr::lighting::v_smith_ggx_anisotropic(dot(aniso_t, v_dir), dot(aniso_b, v_dir), dot(aniso_t, l_spec), dot(aniso_b, l_spec), no_v, nol_spec, ab.x, ab.y);
+#ifdef FORWARD_TRIM
                 spec_l = da * va * iso_l.fresnel;
+#else
+                spec_l = da * va * iso_l.fresnel * spec_w;
+#endif
             }
             if (shading_model == 1u && material.shading_b.y > 0.0) {
 #ifdef THIN_FILM
                 let iso2 = regia::pbr::brdf::isotropic_lobes_film(no_v, nol_spec, noh, loh, diffuse_color, film_base, rough2, film_cover, film_ior, film_nm);
 #else
-                let iso2 = regia::pbr::brdf::isotropic_lobes(no_v, nol_spec, noh, loh, diffuse_color, f0, rough2);
+                let iso2 = regia::pbr::brdf::isotropic_lobes(no_v, nol_spec, noh, loh, diffuse_color, f0_lobe, rough2);
 #endif
                 spec_l = mix(spec_l, iso2.specular, material.shading_b.y);
             }
@@ -5280,15 +5428,20 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 diff_l = diffuse_color * (1.0 / regia::pbr::lighting::PI)
                     * (vec3<f32>(1.0) - regia::pbr::thin_film::fresnel(max(dot(ldir, hc), 0.0), film_base, film_cover, film_ior, film_nm));
 #else
+#ifdef FORWARD_TRIM
                 diff_l = diffuse_color * (1.0 / regia::pbr::lighting::PI)
-                    * (vec3<f32>(1.0) - regia::pbr::lighting::f_schlick(max(dot(ldir, hc), 0.0), f0));
+                    * (vec3<f32>(1.0) - regia::pbr::lighting::f_schlick(max(dot(ldir, hc), 0.0), f0_lobe));
+#else
+                diff_l = diffuse_color * (1.0 / regia::pbr::lighting::PI)
+                    * (vec3<f32>(1.0) - regia::pbr::lighting::f_schlick(max(dot(ldir, hc), 0.0), f0_lobe) * spec_w);
+#endif
 #endif
                 spec_l = spec_l * regia::pbr::lighting::sphere_light_gain(rough, src_r, to_light, reflect(-v_dir, n), noh, max(dot(n, hc), 0.0), spec_cos);
             }
 #ifdef BRDF_ENERGY_COMPENSATED
             {
                 // The diffuse coupling at the light's centre (as the 1 − F(l·h) form above).
-                let dfg_l = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(max(nol, 0.0), perceptual), 0.0);
+                let dfg_l = brdf_lut_w(vec2<f32>(max(nol, 0.0), perceptual), spec_w);
                 let cm = regia::pbr::brdf::with_compensation(regia::pbr::brdf::BrdfLobes(diff_l, spec_l, iso_l.fresnel, att_l), f0, diffuse_color, perceptual, dfg_o, dfg_l, ms_on);
                 diff_l = cm.diffuse;
                 spec_l = cm.specular;
@@ -5320,14 +5473,21 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 }
                 att_l = c.coat_att;
             }
+            // Preserve the original arithmetic for every single-color light. Not on Adreno
+            // (`FORWARD_TRIM`, ADR-12073): one color for both lobes, as before ADR-11038, and a
+            // `let` (a `var` costs a local and a load per read in the size the Adreno link counts).
+#ifdef FORWARD_TRIM
+#ifdef RESTIR_DI
+            let lc = lights[li].color_intensity.rgb * (lights[li].color_intensity.w * rs_w);
+#else
+            let lc = lights[li].color_intensity.rgb * lights[li].color_intensity.w;
+#endif
+#else
 #ifdef RESTIR_DI
             var lc = lights[li].color_intensity.rgb * (lights[li].color_intensity.w * rs_w);
 #else
             var lc = lights[li].color_intensity.rgb * lights[li].color_intensity.w;
 #endif
-            // Preserve the original arithmetic for every single-color light. Not on Adreno
-            // (`FORWARD_TRIM`, ADR-12073): one color for both lobes, as before ADR-11038.
-#ifndef FORWARD_TRIM
             if any(lights[li].specular_cone.rgb != lights[li].color_intensity.rgb) {
                 diff_l *= lights[li].color_intensity.rgb;
                 spec_l *= lights[li].specular_cone.rgb;
@@ -5472,26 +5632,24 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         // camera_pos.w > 0.5 is an interior. quality.w is the PCSS noise index.
         // Sky IBL would leak outdoor light into a tunnel; the floor is a neutral
         // illuminance, not sky_color, so 40 lux is not the sky's blue.
-        // With an interior box, surfaces inside it take the interior shade and the
-        // exterior seen through the mouth keeps its sky. Without a box the whole view is
+        // With an interior box, surfaces inside it or another listed volume take the interior
+        // shade and the exterior seen through the mouth keeps its sky. Without a box the whole view is
         // interior. Continuity at an open face comes from the probe field (below).
         // Surfaces on the box's faces (a fitted tunnel's walls) are inside: `INTERIOR_FACE_MARGIN_M`.
-        let in_box = all(
-            abs(in.world_position - frame.interior_center.xyz) <= frame.interior_half.xyz + vec3<f32>(INTERIOR_FACE_MARGIN_M),
-        );
+        let in_box = in_interior_volume(in.world_position);
         let interior_view = frame.camera_pos.w > 0.5;
         let interior_w = select(0.0, 1.0, interior_view && (frame.interior_center.w < 0.5 || in_box));
         if (frame.extra.z > 0.5 && interior_w < 1.0) {
             // The procedural-sky maps are display-referred (≈0..1); `post_exposure.z` scales
             // them into physical sky radiance (cd/m²) so they survive EV100 exposure.
             ibl_scale = frame.post_exposure.z;
-            sky_diffuse = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(gi_n), 0.0).rgb * ibl_scale;
+            sky_diffuse = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(yaw_rotate(gi_n, frame.env_yaw.x, frame.env_yaw.y)), 0.0).rgb * ibl_scale;
             // The image light's ground plane: the lower half of the image it hides (mip 1 of the
             // irradiance map, `IblLower`) gives way to the plane's own radiance (ADR-2000).
 #ifndef STUDIO_IBL_OFF
             if (frame.env_ground_light.w > 0.5) {
                 let cover = env_ground_cover(in.world_position, gi_n, frame.env_ground);
-                let hidden = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(gi_n), 1.0).rgb * ibl_scale;
+                let hidden = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(yaw_rotate(gi_n, frame.env_yaw.x, frame.env_yaw.y)), 1.0).rgb * ibl_scale;
                 sky_diffuse = max(sky_diffuse - hidden * cover.y, vec3<f32>(0.0)) + frame.env_ground_light.rgb * cover.x;
                 env_ground_share.x = cover.x;
                 env_ground_hidden = hidden * cover.y;
@@ -5514,7 +5672,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             }
 #endif
             let lod = perceptual * frame.extra.w;
-            var pref = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(refl), lod).rgb * ibl_scale;
+            var pref = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(yaw_rotate(refl, frame.env_yaw.x, frame.env_yaw.y)), lod).rgb * ibl_scale;
 #ifndef STUDIO_IBL_OFF
             if (frame.env_ground_light.w > 0.5) {
                 env_ground_share.y = env_ground_reflection(in.world_position, refl, perceptual, frame.env_ground);
@@ -5551,7 +5709,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 lightmap_local_radiance = mix(lightmap_local_radiance, pane_hit.rgb, pane_share);
 #endif
             }
-            env_brdf = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+            env_brdf = dfg_nv.rg;
             spec_ibl = pref * (f0 * env_brdf.x + env_brdf.y);
             have_ibl = true;
 #ifdef BRDF_ENERGY_COMPENSATED
@@ -5560,11 +5718,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         } else if (interior_w < 1.0) {
             // Flat ambient (no IBL): a fraction of the sky's illuminance in lux,
             // directional-tinted. post_exposure.w carries the scene's ambient.
-            sky_diffuse = regia::utils::sky_color(gi_n) * frame.post_exposure.w
-                * (1.0 / regia::pbr::lighting::PI);
+            sky_diffuse = mix(vec3<f32>(1.0), regia::utils::sky_color(gi_n), frame.ambient_tint.w) * frame.post_exposure.w
+                * (1.0 / regia::pbr::lighting::PI) * frame.ambient_tint.rgb;
         }
         // The interior's neutral floor.
-        let floor_diffuse = vec3<f32>(frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI));
+        let floor_diffuse = vec3<f32>(frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI)) * frame.ambient_tint.rgb;
         // Outdoor probe GI replaces the sky term where the volume covers the
         // receiver: those probes already integrate the sky. Adding both
         // double-counted the sky. An interior probe holds bounce (or, for a daylit
@@ -5594,7 +5752,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             // around it, and the probe irradiance (E/π) stands in for the blurred
             // environment a rough metal sees (metals have no diffuse).
             interior_diffuse = floor_diffuse + probe_gi.rgb;
-            let env_in = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+            let env_in = dfg_nv.rg;
             interior_spec = probe_gi.rgb * (f0 * env_in.x + env_in.y);
 #ifdef BRDF_ENERGY_COMPENSATED
             // The floor has no reflection of its own; the probe light does.
@@ -5696,10 +5854,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                     if (have_ibl) {
                         let lobe_len = length(spec_lobe);
                         let lobe_dir = spec_lobe / max(lobe_len, 1e-6);
-                        let sky_pos = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(lobe_dir), 0.0).rgb;
-                        let sky_neg = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(-lobe_dir), 0.0).rgb;
+                        let yaw_lobe = yaw_rotate(lobe_dir, frame.env_yaw.x, frame.env_yaw.y);
+                        let sky_pos = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(yaw_lobe), 0.0).rgb;
+                        let sky_neg = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(-yaw_lobe), 0.0).rgb;
                         let sky_lobe = regia::ddgi::probe_spec_axis_lobe(sky_pos, sky_neg, lobe_len);
-                        let sky_pref = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(lobe_dir), perceptual * frame.extra.w).rgb;
+                        let sky_pref = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(yaw_lobe), perceptual * frame.extra.w).rgb;
                         detail = regia::ddgi::probe_spec_detail(
                             regia::utils::luminance(sky_pref),
                             regia::utils::luminance(sky_lobe),
@@ -5718,8 +5877,8 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                                 // takes it: the image under it still has its lower half.
                                 let cover_pos = env_ground_cover(in.world_position, lobe_dir, frame.env_ground);
                                 let cover_neg = env_ground_cover(in.world_position, -lobe_dir, frame.env_ground);
-                                let lower_pos = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(lobe_dir), 1.0).rgb * ibl_scale;
-                                let lower_neg = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(-lobe_dir), 1.0).rgb * ibl_scale;
+                                let lower_pos = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(yaw_lobe), 1.0).rgb * ibl_scale;
+                                let lower_neg = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(-yaw_lobe), 1.0).rgb * ibl_scale;
                                 let hidden = regia::ddgi::probe_spec_axis_lobe(lower_pos * cover_pos.y, lower_neg * cover_neg.y, lobe_len);
                                 let add = frame.env_ground_light.rgb * regia::ddgi::probe_spec_axis_lobe(vec3<f32>(cover_pos.x), vec3<f32>(cover_neg.x), lobe_len);
                                 if ((regia::ddgi::ddgi.ctrl.w & 8u) != 0u) {
@@ -5754,7 +5913,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                         // detail on a mirror, exactly 1 at α = 1, as ADR-1103 meant (ADR-1387).
                         detail = mix(1.0, detail, regia::ddgi::probe_spec_lobe_lerp(no_v, rough));
                     } else {
-                        env_brdf = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+                        env_brdf = dfg_nv.rg;
                     }
                     // A local capture's share keeps the capture too (ADR-2860): it is the room's
                     // own radiance at this roughness, sharper than the probes' lobe (× 1 without one).
@@ -5797,7 +5956,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 if (regia::ddgi::ddgi.dims.w == 0u) {
                     interior_diffuse = mix(interior_diffuse, probes.rgb, probes.a);
                     // As the legacy probe bounce: the probe light in the reflection, no sky.
-                    let env_baked = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+                    let env_baked = dfg_nv.rg;
                     let baked_spec = select(probes.rgb, probe_lobe, probe_spec_on) * (f0 * env_baked.x + env_baked.y);
                     interior_spec = mix(interior_spec, baked_spec, probes.a);
 #ifdef BRDF_ENERGY_COMPENSATED
@@ -5876,7 +6035,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         var lightmap_indirect_spec = vec3<f32>(0.0);
         var lightmap_multi_scatter = vec3<f32>(0.0);
         if (lightmap_specular_on(in.lightmap_scale_offset)) {
-            let lm_brdf = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+            let lm_brdf = dfg_nv.rg;
             let lm_lobe = regia::ddgi::probe_spec_lobe(n, refl, no_v, rough);
             let lm_single_diffuse_weight = lightmap_diffuse_weight(f0, lm_brdf);
             let lm_weight = vec3<f32>(1.0) - lm_single_diffuse_weight;
@@ -5970,7 +6129,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
             if (have_ibl) {
                 let coat_rough = regia::utils::saturate(coat_r);
-                var pref_c = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(refl), coat_rough * frame.extra.w).rgb * ibl_scale;
+                var pref_c = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(yaw_rotate(refl, frame.env_yaw.x, frame.env_yaw.y)), coat_rough * frame.extra.w).rgb * ibl_scale;
 #ifndef STUDIO_IBL_OFF
                 if (frame.env_ground_light.w > 0.5) {
                     pref_c = mix(pref_c, frame.env_ground_light.rgb, env_ground_reflection(in.world_position, refl, coat_rough, frame.env_ground));
@@ -6171,19 +6330,26 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
         }
         ssr_env = occluded_indirect_spec + enclosure;
-        // Image-light debug views (`DebugViewMode::ImageLight`, `ImageLightOcclusion`): this light
-        // alone, or what occludes it, r = diffuse visibility, g = specular visibility, b = the
-        // ground plane's share (over the exposure: the frame's exposure brings them back to 0..1).
+        // Image-light debug views (`DebugViewMode::ImageLight`, `ImageLightOcclusion`,
+        // `DiffuseIbl`, `SpecularIbl`): this light alone, or what occludes it, r = diffuse
+        // visibility, g = specular visibility, b = the share of the image the ground plane
+        // replaced (over the exposure: the frame's exposure brings them back to 0..1). The two
+        // term views keep the raw radiance, so `diffuse_ibl + specular_ibl == image_light` in
+        // scene space, before the exposure and the tonemap.
 #ifndef STUDIO_IBL_OFF
         if (frame.env_view.x > 0.5) {
             if (frame.env_view.x < 1.5) {
                 lit = diffuse_color * diffuse_indirect * ao_diffuse + ssr_env;
-            } else {
+            } else if (frame.env_view.x < 2.5) {
                 lit = vec3<f32>(
                     regia::utils::luminance(ao_diffuse) * (1.0 - env_ground_share.x),
                     spec_occlusion * (1.0 - env_ground_share.y),
                     env_ground_share.x,
                 ) / max(frame.post_exposure.y, 1e-8);
+            } else if (frame.env_view.x < 3.5) {
+                lit = diffuse_color * diffuse_indirect * ao_diffuse;
+            } else {
+                lit = ssr_env;
             }
         }
 #endif
@@ -6380,7 +6546,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         // (sssr_common.wgsl `decode_alpha`).
         var ssr_alpha = perceptual;
         if ((u32(frame.interior_half.w + 0.5) & 2u) != 0u) {
-            let dfg_r = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
+            let dfg_r = dfg_nv.rg;
             let ssr_weight = regia::utils::luminance(f0 * dfg_r.x + vec3<f32>(dfg_r.y));
             let ssr_share = regia::utils::luminance(ssr_env) / max(regia::utils::luminance(lit + emissive), 1e-6);
             ssr_alpha = ssr_pack(perceptual, ssr_weight, ssr_share);
@@ -6892,7 +7058,7 @@ fn canopy_sun_visibility(world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>) -> f
 
 // The own canopy's cheap light (`glass::CanopyShading::Cheap`, ADR-224). The camera sits inside
 // this glass, so it covers most of the screen, often in two layers, in the clusters that hold the
-// cockpit's lights and fitted emitters; `shade_forward` ran all of them per layer (DO27's cockpit
+// cockpit's lights and fitted emitters; `shade_forward` ran all of them per layer (a partner game's cockpit
 // forward cost about 4 ms per internal megapixel more than on foot). This keeps what a pilot sees
 // on a clear canopy: the environment reflection with its Fresnel (split sum), the sun's specular
 // and diffuse behind one 2×2 compare of cascade 0, the planet-shine fill, the crack shading, the
@@ -7015,22 +7181,22 @@ fn shade_canopy(in: VertexOutput, front_facing: bool, drop_layer: bool) -> vec4<
 
     // The environment: `shade_forward`'s sky IBL, flat ambient and interior floor, without the
     // probe and occlusion terms.
-    let in_box = all(abs(in.world_position - frame.interior_center.xyz) <= frame.interior_half.xyz);
+    let in_box = in_interior_volume(in.world_position);
     let interior_view = frame.camera_pos.w > 0.5;
     let interior_w = select(0.0, 1.0, interior_view && (frame.interior_center.w < 0.5 || in_box));
     var sky_diffuse = vec3<f32>(0.0);
     var spec_ibl = vec3<f32>(0.0);
     if (frame.extra.z > 0.5 && interior_w < 1.0) {
         let ibl_scale = frame.post_exposure.z;
-        sky_diffuse = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(n), 0.0).rgb * ibl_scale;
+        sky_diffuse = textureSampleLevel(irradiance_tex, ibl_samp, equirect_uv(yaw_rotate(n, frame.env_yaw.x, frame.env_yaw.y)), 0.0).rgb * ibl_scale;
         let refl = reflect(-v_dir, n);
-        let pref = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(refl), perceptual * frame.extra.w).rgb * ibl_scale;
+        let pref = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(yaw_rotate(refl, frame.env_yaw.x, frame.env_yaw.y)), perceptual * frame.extra.w).rgb * ibl_scale;
         let env_brdf = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0).rg;
         spec_ibl = pref * (f0 * env_brdf.x + env_brdf.y);
     } else if (interior_w < 1.0) {
-        sky_diffuse = regia::utils::sky_color(n) * frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI);
+        sky_diffuse = mix(vec3<f32>(1.0), regia::utils::sky_color(n), frame.ambient_tint.w) * frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI) * frame.ambient_tint.rgb;
     }
-    let floor_diffuse = vec3<f32>(frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI));
+    let floor_diffuse = vec3<f32>(frame.post_exposure.w * (1.0 / regia::pbr::lighting::PI)) * frame.ambient_tint.rgb;
     let diffuse_indirect = mix(sky_diffuse, floor_diffuse, interior_w);
     let spec_occlusion = select(
         specular_occlusion(no_v, occlusion, rough),

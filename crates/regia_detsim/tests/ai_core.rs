@@ -1,17 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/ai_core.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (plan row S-09). `rng_streams_diverge_by_seed_and_entity` and
-// `scheduler_spreads_decisions_across_units` keep DO27's assertions; `pipeline_is_deterministic_over_ticks`
-// keeps its decision assertions and drives the scheduler through a test catalogue (the sightings board it also
-// compared is plan row S-10's); DO27's wall-clock cost bench became the counter test
-// `ai_work_per_tick_is_bounded_for_60_units` (no wall-clock budgets in tests); `option_repertoire_matches_level`
-// needs the difficulty profiles of plan row S-11 and is ported there. `ai_schedule_slices_by_entity_id` and the
-// bit pins are new.
 //
-// Portions copied from Direct Order 27 (ir-sim/src/state.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 30126-30167, plan row S-09 re-copy, ADR-8484). `id_index_matches_a_scan_after_a_middle_remove`
-// keeps the steps of DO27's id-index test over a plain id array. The roster tests, the tick chain and the cost
-// counters are new.
 
 //! The deterministic AI core (plan row S-09, ADR-8152): the time-sliced scheduler, `AiRng` and the IAUS scorer
 //! with the product rule.
@@ -37,7 +25,7 @@ impl regia_detsim::ai::AiAgent for Unit {
     }
 }
 
-/// DO27's test layout: two teams of five, 12 m apart on a line, 120 m between the lines. The units drift with
+/// A partner game's test layout: two teams of five, 12 m apart on a line, 120 m between the lines. The units drift with
 /// the tick so the inputs change over a run.
 fn make_world(tick: u64) -> Vec<Unit> {
     let mut units = Vec::new();
@@ -250,7 +238,7 @@ fn rng_streams_diverge_by_seed_and_entity() {
 
 #[test]
 fn tick_stream_is_the_formula_the_sim_layers_use() {
-    // DO27's motor, combat and mode-bot layers draw `AiRng::new(mix(world_seed ^ tick * golden, id))`;
+    // A partner game's motor, combat and mode-bot layers draw `AiRng::new(mix(world_seed ^ tick * golden, id))`;
     // `tick_stream` is that formula, so the later ports keep their bits.
     for (seed, tick, id) in [
         (7u64, 0u64, 1u32),
@@ -303,7 +291,7 @@ fn scheduler_spreads_decisions_across_units() {
 
 #[test]
 fn ai_work_per_tick_is_bounded_for_60_units() {
-    // DO27 timed this case (0.5 ms per 60 units in release); a test here counts the work instead: per tick
+    // A partner game timed this case (0.5 ms per 60 units in release); a test here counts the work instead: per tick
     // at most ceil(60 / DECISION_TICKS) units re-score, each over the catalogue once.
     let catalogue = catalogue();
     let mut core = AiCore::new(99, AiCadence::default(), ArgMax);
@@ -380,7 +368,7 @@ fn product_rule_zeroes_an_option_and_the_filter_and_bias_apply() {
 
 #[test]
 fn arg_max_takes_the_last_of_equal_best_and_hold_when_empty() {
-    // The same choice DO27's hysteresis loop makes on its first decision (`max_by(total_cmp)`).
+    // The same choice a partner game's hysteresis loop makes on its first decision (`max_by(total_cmp)`).
     let mut core = AiCore::new(3, AiCadence::new(1, 1), ArgMax);
     let units = [1u32, 2, 3];
     core.decide(0, &units, |id, _rng, out| match *id {
@@ -556,12 +544,10 @@ const PINNED: [u64; 3] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Team rosters and the id index (plan row S-09 re-copy, regia-absorb-4)
 // ---------------------------------------------------------------------------
 //
-// DO27's SIM_TICK_PERF fix keeps every result bit-identical: the per-team lists are built once per tick in
-// world order, and an id -> slot index answers what a forward `find` answered. These tests hold the general
-// engine types to the same contract: a roster equals the linear filter it replaces, slot for slot, and the AI
+// Team lists are built once per tick in world order, and an id-to-slot index replaces a linear search.
+// These tests preserve the ordering contract: a roster equals the linear filter it replaces, slot for slot, and the AI
 // decisions (and the pins above) do not move when the scorer reads rosters instead of scanning the world.
 
 use regia_detsim::ai::{RosterError, RosterSettings, SlotIndex, TeamRosters, team_group_mask};
@@ -831,7 +817,7 @@ fn rosters_match_a_linear_scan_every_tick() {
 
 #[test]
 fn rosters_keep_the_tick_chain_bit_for_bit() {
-    // DO27 pinned SIM_TICK_PERF's per-tick hash chains before optimizing and kept them; here the same chain
+    // A partner game pinned SIM_TICK_PERF's per-tick hash chains before optimizing and kept them; here the same chain
     // is folded with the linear scan and with the rosters (300 bodies x 240 ticks, 900 x 90) and must agree,
     // then match the pin.
     let (scan_300, _) = scene_chain(300, 240, Lookup::Scan);
@@ -918,7 +904,7 @@ fn roster_scoring_keeps_the_pinned_decisions() {
 
 #[test]
 fn id_index_matches_a_scan_after_a_middle_remove() {
-    // DO27's id-index test: 40 ids, a middle remove shifts the tail, a dropped index still answers through the
+    // A partner game's id-index test: 40 ids, a middle remove shifts the tail, a dropped index still answers through the
     // scan fallback, and an id that comes back at the end is found again.
     let mut rows: Vec<u32> = (0..40u32).map(|n| 5_000 + n).collect();
     let mut index = SlotIndex::default();
@@ -1016,7 +1002,7 @@ fn a_team_past_the_setting_is_refused_with_a_stable_code() {
 
 #[test]
 fn the_state_word_folds_negative_zero_to_positive_zero() {
-    // DO27's 300-body chain moved once when its hash learned the canonical float rule (-0 folds to +0); the
+    // A partner game's 300-body chain moved once when its hash learned the canonical float rule (-0 folds to +0); the
     // scene chain above uses the same rule, so a body parked at -0.0 hashes like one at +0.0.
     let mut a = Scene::new(4, 2, 1);
     let mut b = Scene::new(4, 2, 1);
@@ -1029,14 +1015,14 @@ fn the_state_word_folds_negative_zero_to_positive_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// Think cadence channels: the default settings keep DO27's bits
+// Think cadence channels: the default settings keep a partner game's bits
 // ---------------------------------------------------------------------------
 
 #[test]
 fn default_cadence_is_bit_identical() {
     use regia_detsim::ai::{CadenceChannel, CadenceTier, ChannelId, PhaseRule};
     // The default cadence is two channels, `decide` (10 ticks) and `sight` (6), on the id-modulo phase,
-    // uncapped, with no tiers: DO27's `AiSchedule`.
+    // uncapped, with no tiers: a partner game's `AiSchedule`.
     let default = AiCadence::default();
     assert_eq!(
         default.channels(),

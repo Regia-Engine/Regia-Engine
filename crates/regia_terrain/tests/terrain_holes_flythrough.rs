@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 ask 4 (tunnels v2): a 30 m tunnel mouth cut through a slope, flown in from 9 km
+//! partner ask 4 (tunnels v2): a 30 m tunnel mouth cut through a slope, flown in from 9 km
 //! to a few metres, at every LOD level of the node under the cut (ADR-088, ADR-247).
 //!
 //! The ground is an exact plane (a 0.2 slope, about 11°) inside 70 m of the mouth, so every

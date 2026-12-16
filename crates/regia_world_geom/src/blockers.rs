@@ -18,7 +18,7 @@
 //!   skipped by one bit test, and with no plug active at all the queries skip the test entirely,
 //!   so the answers of a state with every plug clear are the answers of a map with no plugs.
 //! - **Nav and portals**: [`WorldGeom::section_open`], [`WorldGeom::portal_open`],
-//!   [`WorldGeom::closed_sections`] (DO27's closed set: the whole list, ascending) and
+//!   [`WorldGeom::closed_sections`] (a partner game's closed set: the whole list, ascending) and
 //!   [`WorldGeom::cell_route`], a route over the section graph a layered nav reads (W-20 builds
 //!   its polys on it).
 //!
@@ -185,7 +185,7 @@ impl WorldGeom {
     }
 
     /// The closed sections (those whose plug is active), ascending: the whole list, replaced on
-    /// every call (DO27's `closed()` for the collapse rubble). `out` is cleared first.
+    /// every call (a partner game's `closed()` for the collapse rubble). `out` is cleared first.
     pub fn closed_sections(&self, state: &GeomState, out: &mut Vec<SectionId>) {
         out.clear();
         if !state.any_blocker_active() {

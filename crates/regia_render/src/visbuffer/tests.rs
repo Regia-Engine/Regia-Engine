@@ -159,7 +159,7 @@ fn single_level_builder() -> MeshletBuilder {
 fn comparison_renderer(device: &crate::RenderDevice) -> FrameRenderer {
     let mut renderer = FrameRenderer::new();
     if device.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-        renderer.set_material_anisotropy(1);
+        renderer.force_material_anisotropy(1);
     }
     renderer
 }

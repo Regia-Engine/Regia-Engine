@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A thin caster near the camera keeps its sun shadow when the far plane is kilometres out.
 //!
-//! DO27's tunnel plate renders with a 12 km far plane; the practical split over the whole
+//! A partner game's tunnel plate renders with a 12 km far plane; the practical split over the whole
 //! range ended cascade 0 about 750 m out, so a gate truss covered less than a texel and cast
 //! nothing. The cascades now span at most 4 km and their splits are capped on a 16 m – 300 m
 //! ladder (`csm_boundaries`), and the light eye reaches casters 2 km up-sun.

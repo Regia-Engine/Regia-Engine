@@ -96,7 +96,7 @@ fn guard_ops() -> Vec<StOp> {
 
 /// The hand-written text the guard fixture must save as.
 const GUARD_RON: &str = r#"(
-    format_version: 2,
+    format_version: 3,
     description: "guard",
     root: "Root",
     state_key: "state",
@@ -957,4 +957,104 @@ fn non_finite_numbers_cannot_be_written() {
             .iter()
             .any(|i| i.code == "bad_value" && i.path == "states/Alert/weight")
     );
+}
+
+#[test]
+fn rv2_versioned_writer_promotes_bindings_and_round_trips_them() {
+    use crate::state_tree::ContextBinding;
+    let mut def = StateTreeDef::new("Root");
+    let mut state = StateDef::new("Root");
+    state
+        .enter_bind
+        .insert("copied".into(), ContextBinding::Blackboard("source".into()));
+    state.enter_bind.insert(
+        "height".into(),
+        ContextBinding::OwnerField {
+            component: "Transform".into(),
+            field: "translation.y".into(),
+        },
+    );
+    def.states.push(state);
+    for requested in 1..=STATE_TREE_FORMAT_VERSION {
+        let text = to_canonical_ron_version(&def, requested).expect("writes bindings");
+        assert_eq!(
+            StateTreeDef::declared_format_version(&text).expect("header"),
+            3,
+            "bindings require v3 even when v{requested} was requested: {text}"
+        );
+        assert_eq!(parse_statetree_ron(&text).expect("parses"), def);
+        assert_eq!(to_canonical_ron(&def).expect("current writer"), text);
+    }
+}
+
+#[test]
+fn rv2_versioned_writer_preserves_legacy_versions_and_refuses_unknown_ones() {
+    let mut def = StateTreeDef::new("Root");
+    def.states.push(StateDef::new("Root"));
+    for version in 1..=STATE_TREE_FORMAT_VERSION {
+        let text = to_canonical_ron_version(&def, version).expect("writes legacy tree");
+        assert_eq!(
+            StateTreeDef::declared_format_version(&text).expect("header"),
+            version
+        );
+        assert_eq!(parse_statetree_ron(&text).expect("parses"), def);
+        assert_eq!(to_canonical_ron_version(&def, version).expect("stable"), text);
+    }
+    for version in [0, STATE_TREE_FORMAT_VERSION + 1, u32::MAX] {
+        assert_eq!(
+            to_canonical_ron_version(&def, version).expect_err("refuses").code,
+            "bad_value"
+        );
+    }
+}
+
+#[test]
+fn rv2_versioned_writer_promotes_each_v2_feature_from_v1() {
+    let mut base = StateTreeDef::new("Root");
+    base.states.push(StateDef::new("Root"));
+    let mut cases = Vec::new();
+    let mut def = base.clone();
+    def.ambient.push("game::Sense".into());
+    cases.push(("ambient", def));
+    let mut def = base.clone();
+    def.includes.push(IncludeDef {
+        prefix: "Other".into(),
+        path: "other.statetree.ron".into(),
+    });
+    cases.push(("includes", def));
+    let mut def = base.clone();
+    def.states[0].enter_set.insert("value".into(), Literal::Int(5));
+    cases.push(("enter_set", def));
+    let mut def = base.clone();
+    def.states[0].fallback = Fallback::NextEnterable;
+    cases.push(("fallback", def));
+    for target in [Target::Parent, Target::Stay, Target::NextEnterable] {
+        let mut def = base.clone();
+        def.states[0].transitions.push(TransitionDef {
+            target,
+            trigger: Trigger::Tick,
+            condition: Condition::Always,
+            priority: 0,
+            hold: 0.0,
+        });
+        cases.push(("target", def));
+    }
+    let mut def = base;
+    def.states[0].transitions.push(TransitionDef {
+        hold: 0.25,
+        target: Target::Succeed,
+        trigger: Trigger::Tick,
+        condition: Condition::Always,
+        priority: 0,
+    });
+    cases.push(("hold", def));
+    for (feature, def) in cases {
+        let text = to_canonical_ron_version(&def, 1).expect("writes v2 feature");
+        assert_eq!(
+            StateTreeDef::declared_format_version(&text).expect("header"),
+            2,
+            "{feature} requires v2: {text}"
+        );
+        assert_eq!(parse_statetree_ron(&text).expect("parses"), def);
+    }
 }

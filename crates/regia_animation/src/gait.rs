@@ -2,10 +2,6 @@
 //! Caller-configured procedural presentation gait for any leg count and pattern (ADR-8060,
 //! ADR-8653).
 //!
-//! Portions adapted from Direct Order 27 `crates/ir-sim/src/gait.rs`, d6ed37677
-//! (regia-absorb-1), under the copy exception of ADR-8012. Game content and
-//! tuning values are excluded. See `docs/ported-sources.toml` and `docs/provenance.md`.
-//!
 //! A [`GaitPattern`] (ADR-8653) says which feet are in stance at each point of the stride:
 //! per-foot phase offsets and a duty factor, for 1 to [`MAX_LEGS`] feet. Presets cover the
 //! six-leg alternating tripod (the original stepper, bit for bit), ripple and metachronal

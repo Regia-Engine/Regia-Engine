@@ -73,7 +73,10 @@ pub const DEAD_SOCKET_SEND_ERRORS: u64 = 3;
 /// Where the link's milliseconds come from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LinkClock {
-    /// Milliseconds since the link started, from the monotonic clock.
+    /// Milliseconds since the link started, from the monotonic clock. On a target whose standard
+    /// library has no monotonic clock (`wasm32-unknown-unknown`, where `Instant::now` panics) a
+    /// link started with it runs on [`LinkClock::Manual`] from 0 at 16 667 us per app update (one
+    /// 60 Hz frame) instead, and [`LinkOptions::default`] selects that manual clock there.
     Wall,
     /// A counter that starts at `start_ms` and advances `step_us` microseconds after every flush:
     /// one app update is one step (16 667 us for 60 Hz). Tests and lockstep tools use it.
@@ -83,6 +86,26 @@ pub enum LinkClock {
         /// Microseconds added per app update.
         step_us: u64,
     },
+}
+
+/// The manual clock's step a link uses on a target without a monotonic clock: one 60 Hz app update,
+/// microseconds (see [`LinkClock::Wall`]).
+const WASM_LINK_STEP_US: u64 = 16_667;
+
+/// Whether the standard library has a monotonic clock on this target: `Instant::now` panics on
+/// `wasm32-unknown-unknown`, which has no clock without the browser (ADR-8891, ADR-14246).
+const STD_HAS_MONOTONIC_CLOCK: bool = !cfg!(target_arch = "wasm32");
+
+/// The clock a link runs on: `clock`, except that [`LinkClock::Wall`] becomes a manual clock from 0
+/// at [`WASM_LINK_STEP_US`] when the target has no monotonic clock.
+fn clock_for_target(clock: LinkClock, std_has_monotonic_clock: bool) -> LinkClock {
+    match clock {
+        LinkClock::Wall if !std_has_monotonic_clock => LinkClock::Manual {
+            start_ms: 0,
+            step_us: WASM_LINK_STEP_US,
+        },
+        other => other,
+    }
 }
 
 /// How a link is set up.
@@ -109,7 +132,8 @@ pub struct LinkOptions {
     pub password: Option<String>,
     /// The label the endpoint report is published under; empty means `"server"` or `"client"`.
     pub label: String,
-    /// The clock.
+    /// The clock: [`LinkClock::Wall`] by default, a manual clock on a target without a monotonic
+    /// clock (see [`LinkClock::Wall`]).
     pub clock: LinkClock,
     /// Client: the known-hosts store to trust the server's key on first use (ADR-2416), usually
     /// `user://known_hosts.ron` (`crate::known_hosts::KNOWN_HOSTS_FILE`). `None` turns trust on
@@ -158,7 +182,7 @@ impl Default for LinkOptions {
             name: "player".into(),
             password: None,
             label: String::new(),
-            clock: LinkClock::Wall,
+            clock: clock_for_target(LinkClock::Wall, STD_HAS_MONOTONIC_CLOCK),
             known_hosts: None,
             host_id: String::new(),
             resume_grace_ms: DEFAULT_RESUME_GRACE_MS,
@@ -398,6 +422,13 @@ trait LinkEnd: Send {
         false
     }
 
+    /// Server: installs the display-name hook (`NetServer::set_display_name_check`). A client:
+    /// nothing.
+    fn set_display_name_check(&mut self, check: std::sync::Arc<crate::server::DisplayNameCheck>) -> bool {
+        let _ = check;
+        false
+    }
+
     /// Server: the host releases held burst tails between ticks (`NetServer::set_spread_unreliable`,
     /// ADR-12283). A client: nothing.
     fn set_spread_unreliable(&mut self, on: bool) {
@@ -493,6 +524,11 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
         true
     }
 
+    fn set_display_name_check(&mut self, check: std::sync::Arc<crate::server::DisplayNameCheck>) -> bool {
+        self.server.set_display_name_check(move |name| check(name));
+        true
+    }
+
     fn set_spread_unreliable(&mut self, on: bool) {
         self.server.set_spread_unreliable(on);
     }
@@ -535,7 +571,9 @@ impl<G: NetGame<Message = NetFrame>> LinkEnd for ServerEnd<G> {
                 ServerEvent::QualityChanged { peer, from, to } => {
                     events.push(LinkEvent::QualityChanged { peer, from, to })
                 }
-                ServerEvent::Message { .. } | ServerEvent::Rejected { .. } => {}
+                ServerEvent::Message { .. }
+                | ServerEvent::Rejected { .. }
+                | ServerEvent::PasswordRefused { .. } => {}
             }
         }
     }
@@ -1029,7 +1067,12 @@ pub struct NetLink {
     end: Option<Mutex<Box<dyn LinkEnd>>>,
     label: String,
     clock: LinkClock,
-    started: Instant,
+    /// When the current [`LinkClock::Wall`] link started: `None` until the first wall-clock start
+    /// and on a manual clock, so a link that never started on a wall clock never reads
+    /// `Instant::now`, which panics on `wasm32-unknown-unknown` (no clock without the browser).
+    /// [`NetLink::stop`] keeps it and [`NetLink::resume_on`] carries the link's time on from it;
+    /// the next start replaces it.
+    started: Option<Instant>,
     manual_us: u64,
     events: VecDeque<LinkEvent>,
     dropped_events: u64,
@@ -1065,7 +1108,7 @@ impl Default for NetLink {
             end: None,
             label: String::new(),
             clock: LinkClock::Wall,
-            started: Instant::now(),
+            started: None,
             manual_us: 0,
             events: VecDeque::new(),
             dropped_events: 0,
@@ -1106,9 +1149,12 @@ impl NetLink {
         } else {
             opts.label.clone()
         };
-        self.clock = opts.clock;
-        self.started = Instant::now();
-        self.manual_us = match opts.clock {
+        self.clock = clock_for_target(opts.clock, STD_HAS_MONOTONIC_CLOCK);
+        self.started = match self.clock {
+            LinkClock::Wall => Some(Instant::now()),
+            LinkClock::Manual { .. } => None,
+        };
+        self.manual_us = match self.clock {
             LinkClock::Manual { start_ms, .. } => start_ms.saturating_mul(1000),
             LinkClock::Wall => 0,
         };
@@ -1677,6 +1723,16 @@ impl NetLink {
             .is_some_and(|end| lock_mut(end).set_ticket_check(check))
     }
 
+    /// Server: installs the display-name hook on this link's server
+    /// ([`crate::NetServer::set_display_name_check`]: `Err` denies a join whose name it refuses
+    /// with `invalid_join` and the hook's text, after `NetGame::validate_join`). It replaces an
+    /// earlier hook. False while idle or on a client (nothing is installed).
+    pub fn set_display_name_check(&mut self, check: std::sync::Arc<crate::server::DisplayNameCheck>) -> bool {
+        self.end
+            .as_mut()
+            .is_some_and(|end| lock_mut(end).set_display_name_check(check))
+    }
+
     /// Server: says whether the host calls [`NetLink::release_spread`] between its ticks, when
     /// [`NetLink::spread_release_in_ms`] says (ADR-12283, [`crate::NetServer::set_spread_unreliable`]).
     /// With `true` the server may hold back the tail of a burst its path keeps losing. Applies to
@@ -1806,10 +1862,12 @@ impl NetLink {
         }
     }
 
-    /// The link's current time in milliseconds.
+    /// The link's current time in milliseconds: 0 on a wall-clock link that has not started.
     pub fn now_ms(&self) -> u64 {
         match self.clock {
-            LinkClock::Wall => self.started.elapsed().as_millis() as u64,
+            LinkClock::Wall => self.started.map_or(0, |started| {
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            }),
             LinkClock::Manual { .. } => self.manual_us / 1000,
         }
     }
@@ -2101,6 +2159,90 @@ mod tests {
         }
         assert!(sampled > 0, "the link sampled its round trip");
         assert!(unsampled > 0, "the test saw the connected-but-unsampled window");
+    }
+
+    /// An idle link (the resource [`NetLinkPlugin`] inserts) and a manual-clock link never read
+    /// `Instant::now`, which panics on `wasm32-unknown-unknown`; only a started wall-clock link
+    /// holds an instant.
+    #[test]
+    fn an_idle_or_manual_clock_link_holds_no_instant() {
+        let link = NetLink::default();
+        assert!(link.started.is_none(), "an idle link read the monotonic clock");
+        assert_eq!(link.now_ms(), 0);
+
+        let net = LoopbackNet::new();
+        let mut manual_link = NetLink::default();
+        manual_link
+            .host::<Game>(Box::new(net.bind(addr(7130)).expect("bind")), &manual())
+            .expect("host");
+        assert!(
+            manual_link.started.is_none(),
+            "a manual-clock link read the monotonic clock"
+        );
+        assert_eq!(manual_link.now_ms(), 0);
+        manual_link.stop();
+
+        let mut wall_link = NetLink::default();
+        wall_link
+            .host::<Game>(
+                Box::new(net.bind(addr(7131)).expect("bind")),
+                &LinkOptions::default(),
+            )
+            .expect("host");
+        assert!(
+            wall_link.started.is_some(),
+            "a started wall-clock link keeps its start"
+        );
+        wall_link.stop();
+    }
+
+    /// On a target without a monotonic clock (`wasm32-unknown-unknown`) a wall clock becomes a
+    /// manual clock from 0 at one 60 Hz app update per step, so neither `LinkOptions::default()`
+    /// nor a start with `LinkClock::Wall` reads `Instant::now` there; a link on that clock holds no
+    /// instant and its time advances with its updates. Elsewhere the wall clock stays.
+    #[test]
+    fn a_target_without_a_monotonic_clock_runs_its_wall_link_on_a_manual_clock() {
+        let manual_60hz = LinkClock::Manual {
+            start_ms: 0,
+            step_us: WASM_LINK_STEP_US,
+        };
+        assert_eq!(clock_for_target(LinkClock::Wall, false), manual_60hz);
+        assert_eq!(clock_for_target(LinkClock::Wall, true), LinkClock::Wall);
+        let stepped = LinkClock::Manual {
+            start_ms: 5,
+            step_us: 1_000,
+        };
+        assert_eq!(clock_for_target(stepped, false), stepped);
+        assert_eq!(clock_for_target(stepped, true), stepped);
+        assert_eq!(
+            LinkOptions::default().clock,
+            clock_for_target(LinkClock::Wall, STD_HAS_MONOTONIC_CLOCK)
+        );
+
+        let net = LoopbackNet::new();
+        let mut server = app(NetMode::DedicatedServer);
+        server
+            .world_mut()
+            .resource_mut::<NetLink>()
+            .host::<Game>(
+                Box::new(net.bind(addr(7132)).expect("bind")),
+                &LinkOptions {
+                    clock: clock_for_target(LinkClock::Wall, false),
+                    ..manual()
+                },
+            )
+            .expect("host");
+        {
+            let link = server.world().resource::<NetLink>();
+            assert!(link.started.is_none(), "the link read the monotonic clock");
+            assert_eq!(link.now_ms(), 0);
+        }
+        for _ in 0..60 {
+            server.update();
+        }
+        let link = server.world().resource::<NetLink>();
+        assert!(link.started.is_none(), "the link read the monotonic clock");
+        assert_eq!(link.now_ms(), 60 * WASM_LINK_STEP_US / 1000, "60 app updates");
     }
 
     #[test]

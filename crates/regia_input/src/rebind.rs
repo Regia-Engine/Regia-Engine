@@ -62,9 +62,10 @@ pub const OVERRIDES_PATH: &str = "user://input_overrides.ron";
 pub const PROFILES_DIR: &str = "user://input_profiles";
 
 /// The current `format_version` of `input_overrides.ron`. Version 1 had no version field and no
-/// `slots`; it is a subset of version 2, so [`InputOverrides::from_ron`] reads it as it stands and
-/// the next save writes version 2.
-pub const OVERRIDES_VERSION: u32 = 2;
+/// `slots`; version 3 added the [`InputSource::GamepadGyro`] binding source. Each version is a subset
+/// of the next, so [`InputOverrides::from_ron`] reads an older file as it stands and the next save
+/// writes the current version.
+pub const OVERRIDES_VERSION: u32 = 3;
 
 /// The `format_version` of a file that has none.
 fn overrides_v1() -> u32 {
@@ -101,14 +102,16 @@ pub fn input_overrides_schema_fingerprint() -> String {
         variants::<Swizzle>(),
         variants::<ResponseCurve>(),
         variants::<Trigger>(),
+        variants::<crate::GyroSpace>(),
     ])
 }
 
 /// The `from` versions of the `input_overrides.ron` migration steps: v1 (no `format_version`, no
-/// `slots`) is a subset of v2 and reads as it stands ([`InputOverrides::from_ron`]).
+/// `slots`) and v2 (no gyro source) are subsets of v3 and read as they stand
+/// ([`InputOverrides::from_ron`]).
 #[must_use]
 pub fn input_overrides_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 /// `context → action → slot → replacement bindings`, the shape of [`InputOverrides::slots`].
@@ -199,8 +202,8 @@ impl InputOverrides {
         self.try_to_ron().unwrap_or_default()
     }
 
-    /// Parses from RON. A version 1 file (no `format_version`) is read as it stands and comes back
-    /// at [`OVERRIDES_VERSION`]; a file from a newer build is refused, so it is not overwritten.
+    /// Parses from RON. An older file (version 1 has no `format_version`) is read as it stands and
+    /// comes back at [`OVERRIDES_VERSION`]; a file from a newer build is refused, so it is not overwritten.
     pub fn from_ron(text: &str) -> Result<Self, String> {
         let mut overrides: Self = ron::from_str(text).map_err(|e| format!("input overrides RON: {e}"))?;
         if overrides.format_version > OVERRIDES_VERSION {
@@ -211,6 +214,39 @@ impl InputOverrides {
         }
         overrides.format_version = OVERRIDES_VERSION;
         Ok(overrides)
+    }
+
+    /// [`Self::from_ron`], then [`Self::apply_action_aliases`]: overrides saved under an old
+    /// action name come back under its current name, so the next save writes the new name.
+    pub fn from_ron_with_aliases(text: &str, aliases: &BTreeMap<String, String>) -> Result<Self, String> {
+        let mut overrides = Self::from_ron(text)?;
+        overrides.apply_action_aliases(aliases);
+        Ok(overrides)
+    }
+
+    /// Renames every override whose action is an old name in `aliases`
+    /// ([`InputConfig::action_aliases`](crate::InputConfig::action_aliases), old to new) to the
+    /// current name, including the `action` of its stored bindings. When a context already holds
+    /// an override under the new name, that one is kept and the old-name override is dropped.
+    /// Returns how many overrides were renamed.
+    pub fn apply_action_aliases(&mut self, aliases: &BTreeMap<String, String>) -> usize {
+        if aliases.is_empty() {
+            return 0;
+        }
+        let mut renamed = 0;
+        for actions in self.contexts.values_mut() {
+            renamed += rename_keys(actions, aliases, |binding, to| binding.action = to.to_owned());
+        }
+        for actions in self.slots.values_mut() {
+            renamed += rename_keys(actions, aliases, |by_slot, to| {
+                for bindings in by_slot.values_mut() {
+                    for binding in bindings {
+                        binding.action = to.to_owned();
+                    }
+                }
+            });
+        }
+        renamed
     }
 
     /// Loads overrides from `path`, if it exists; a missing file is an empty set, anything else
@@ -281,6 +317,35 @@ impl InputOverrides {
         vfs.write_atomic(path, self.to_ron().as_bytes())
             .map_err(|e| format!("{path}: {e}"))
     }
+}
+
+/// Moves each entry of `actions` keyed by an old action name to its current name, calling `fix`
+/// on the moved value. An entry already present under the new name wins. Returns the moves.
+fn rename_keys<V>(
+    actions: &mut BTreeMap<String, V>,
+    aliases: &BTreeMap<String, String>,
+    mut fix: impl FnMut(&mut V, &str),
+) -> usize {
+    let old: Vec<(String, String)> = actions
+        .keys()
+        .filter_map(|name| {
+            let to = crate::config::follow_aliases(aliases, name);
+            (to != name).then(|| (name.clone(), to.to_owned()))
+        })
+        .collect();
+    let mut moved = 0;
+    for (from, to) in old {
+        let Some(mut value) = actions.remove(&from) else {
+            continue;
+        };
+        if actions.contains_key(&to) {
+            continue;
+        }
+        fix(&mut value, &to);
+        actions.insert(to, value);
+        moved += 1;
+    }
+    moved
 }
 
 /// The outcome of one completed rebind, for UI feedback and tests.
@@ -667,6 +732,12 @@ pub fn source_label(source: &InputSource) -> String {
         InputSource::GamepadStick(crate::Stick::Left) => "Left Stick".to_string(),
         InputSource::GamepadStick(crate::Stick::Right) => "Right Stick".to_string(),
         InputSource::GamepadAxis(axis) => split_camel(&format!("{axis:?}")),
+        InputSource::GamepadGyro {
+            space: crate::GyroSpace::Local,
+        } => "Gyro".to_string(),
+        InputSource::GamepadGyro {
+            space: crate::GyroSpace::World,
+        } => "Gyro (World)".to_string(),
     }
 }
 
@@ -1298,6 +1369,7 @@ enum SourceShape {
     Mouse,
     Stick,
     Axis,
+    Gyro,
 }
 
 fn shape(source: &InputSource) -> SourceShape {
@@ -1309,6 +1381,7 @@ fn shape(source: &InputSource) -> SourceShape {
         InputSource::MouseDelta => SourceShape::Mouse,
         InputSource::GamepadStick(_) => SourceShape::Stick,
         InputSource::GamepadAxis(_) => SourceShape::Axis,
+        InputSource::GamepadGyro { .. } => SourceShape::Gyro,
     }
 }
 

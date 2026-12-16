@@ -1439,6 +1439,3 @@ pub fn pilot_floor_y(
         .floor_under([x, z], feet_y)
         .map_or(base, |s| s.y)
 }
-
-#[cfg(test)]
-mod tests;

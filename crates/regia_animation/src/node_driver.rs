@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Procedural hinges, spins and slews on plain nodes (ADR-8410).
 //!
-//! Portions copied from Direct Order 27 (shell-regia/game/src/world/rig.rs, commit c9513623f), ADR-8012.
-//!
 //! Named adaptations (see `docs/ported-sources.toml`): a hinge target is the named parameter in
 //! degrees, clamped into the closed interval and approached at `rate` degrees per second, with no
 //! ease and no one-degree floor; a spin speed is that parameter in degrees per second about the

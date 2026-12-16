@@ -87,6 +87,8 @@ pub mod accessibility;
 mod process_memory;
 // Whether the active network is metered (spec 40 § 2.5, ADR-7236).
 pub mod network;
+// File drops the windowing layer misses: Wayland data device (ADR-14937).
+pub mod os_drop;
 
 pub mod alt_menu;
 pub mod stack_sampling;
@@ -106,10 +108,14 @@ pub mod process;
 pub mod window_backend;
 // Browser page lifecycle: hidden tabs, freeze, pagehide and the back/forward cache (spec 141 § 8, ADR-11335).
 pub mod web_lifecycle;
+// The active OS keyboard layout as a physical-to-logical table (ADR-14602).
+pub mod keymap;
+// Launch arguments from the Android launching intent (ADR-14499).
+pub mod launch_args;
 
 pub use process_memory::{
     MemoryFootprint, ProcessMemory, VmAccounting, memory_footprint, private_commit_bytes, process_memory,
-    vm_accounting,
+    release_free_heap, vm_accounting,
 };
 
 use regia_app::prelude::*;
@@ -158,7 +164,7 @@ pub use single_instance::{
 pub struct CleanExitInProgress;
 pub use gamepad::{
     GamepadAxis, GamepadAxisChanged, GamepadButton, GamepadButtonChanged, GamepadConnected,
-    GamepadDisconnected, RumbleRequest,
+    GamepadDisconnected, GamepadMotion, RumbleRequest,
 };
 // GPU worker threads the end of the process waits for (ADR-287).
 pub use gpu_worker_registry::{
@@ -235,13 +241,19 @@ pub use window::{
     MIN_WINDOW_LOGICAL_SIZE, MonitorExtent, WINDOW_MODE_FIXED, WINDOW_SIZE_FIXED, WINDOW_SIZE_INVALID,
     WINDOW_SIZE_TOO_SMALL, WindowRefusal, WindowStatus, orient_monitor, plan_window_mode, plan_window_size,
 };
+// Non-primary windows a platform or the OS refused (ADR-14074).
+pub use window::{
+    ExtraWindowRefusal, ExtraWindowRefused, WINDOW_EXTRA_CREATE_FAILED, WINDOW_EXTRA_FIXED_PLATFORM,
+};
 // Monitors, video modes, exclusive fullscreen and its fallbacks (ADR-10274).
 pub use display_modes::{
     EXCLUSIVE_MODE_REFUSED, EXCLUSIVE_NO_MONITOR, EXCLUSIVE_NO_VIDEO_MODES,
     EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW, EXCLUSIVE_UNAVAILABLE_WAYLAND, FullscreenPlan, MONITOR_NOT_FOUND,
     MonitorInfo, Monitors, VideoModeInfo, VideoModeRequest, choose_video_mode, choose_video_mode_on,
-    exclusive_yields_on_focus_loss, plan_fullscreen,
+    exclusive_yields_on_focus_loss, plan_fullscreen, refresh_period_from_millihertz,
 };
+// Monitor selection for fullscreen windows; no fullscreen request goes out without an output.
+pub use display_modes::{FULLSCREEN_NO_MONITOR, MonitorSelector, resolve_monitor};
 // Cursor-grab fallback table, typed errors and effective state (ADR-11565).
 #[cfg(has_window)]
 pub use cursor_grab::apply_cursor_grab;
@@ -251,6 +263,9 @@ pub use cursor_grab::{
     CursorGrabErrorKind, CursorGrabPlan, CursorGrabState, cursor_grab_fallback_code, plan_cursor_grab,
     resolve_cursor_grab,
 };
+
+// The OS keyboard layout's table and name (ADR-14602).
+pub use keymap::{KeymapEntry, OsKeymap, keyboard_layout_name, read_os_keymap};
 
 /// Installs the winit runner, lifecycle handling, window/input messages, the [`Vfs`] and the
 /// platform service resources.

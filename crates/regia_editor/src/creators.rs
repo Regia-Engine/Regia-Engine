@@ -848,6 +848,7 @@ pub fn project_settings_pages(
                 &mut scratch.hygiene,
                 &mut scratch.status,
             );
+            crate::content_encryption::settings_section(ui, world, state, root);
         });
     egui::CollapsingHeader::new(tr!("ed-creators-game", "Game ([game])"))
         .default_open(false)

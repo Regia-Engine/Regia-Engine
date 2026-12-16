@@ -16,7 +16,7 @@
   ],
   "canonical_of": "house-a/p0001",
   "cart": {
-    "mode": "shopify_lines"
+    "mode": "storefront_lines"
   },
   "product_key": "house-a/p0005",
   "schema": "jewelry.option_graph/1",

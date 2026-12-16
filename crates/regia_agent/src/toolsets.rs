@@ -179,7 +179,26 @@ pub struct McpSettings {
     pub tool_prefix: String,
     /// Greatest accepted initialize version (ISO date).
     pub max_protocol_version: Option<String>,
+    /// Compact mode (ADR-15305): `tools/list` answers only `find_tool`, `describe_tool`,
+    /// `call_tool` and the always-on essentials, and the client drives the rest through
+    /// `find_tool`/`describe_tool`/`call_tool`.
+    #[serde(default)]
+    pub compact: bool,
 }
+
+/// The always-on essentials kept visible in compact mode (ADR-15305), by MCP tool name. The
+/// brief's "status" is `agent.hello` (the connection status handshake).
+pub const COMPACT_ESSENTIALS: &[&str] = &["screenshot", "wait_until", "expect", "hello"];
+
+/// The compact surface's own tools (ADR-15305), by MCP tool name.
+pub const COMPACT_TOOLS: &[&str] = &["find_tool", "describe_tool", "call_tool"];
+
+/// Whether `tool` is visible in compact mode.
+#[must_use]
+pub fn compact_keeps(tool: &str) -> bool {
+    COMPACT_TOOLS.contains(&tool) || COMPACT_ESSENTIALS.contains(&tool)
+}
+
 impl McpSettings {
     /// Load settings, rejecting unreadable/malformed settings instead of broadening discovery.
     pub fn load(project: &Path) -> Result<Self, String> {
@@ -249,6 +268,10 @@ pub(crate) fn call(world: &mut World, method: &str, params: &Value) -> Result<Va
         &json!({}),
         world.get_resource::<crate::extension::AgentExtension>(),
         crate::plugins::schema_rows(world),
+        world
+            .get_resource::<crate::agent_tools::ProvidedMethods>()
+            .map(|provided| provided.0.clone())
+            .unwrap_or_default(),
     )?;
     // A disabled MCP call asks the authoritative host to check its permission first.
     // This probe executes no target handler and cannot widen a permission class.

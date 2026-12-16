@@ -254,7 +254,7 @@ fn note_problems(
 }
 
 /// Walks `script` on `product` with no GPU and leaves the product where frame 0 starts: every pick applied and
-/// undone, every frame's camera checked against the recipe's limits. `build` is the `jewelry.build/1` the
+/// undone, every frame's camera checked against the recipe's limits. `build` is the `jewelry.build/2` the
 /// timeline starts from.
 ///
 /// # Errors

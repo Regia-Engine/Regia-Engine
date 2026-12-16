@@ -134,7 +134,7 @@ impl SmokeReport {
     pub fn markdown(&self) -> String {
         let (pass, fail, na, report) = self.counts();
         let mut out = String::new();
-        out.push_str("# DO27 alpha engine smoke\n\n");
+        out.push_str("# a partner game alpha engine smoke\n\n");
         out.push_str(&format!(
             "Finished {finished}. Elapsed {elapsed:.1} s. GPU: {gpu}.\n\n{pass} pass, {fail} fail, {na} n/a, {report} report.\n\n",
             finished = self.finished,

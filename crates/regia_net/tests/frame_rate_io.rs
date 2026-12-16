@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Spec 120 § 4.5 A1 (DO27 rule A1, ADR-8407): all net I/O and budgets are per simulation tick.
+//! Spec 120 § 4.5 A1 (partner rule A1, ADR-8407): all net I/O and budgets are per simulation tick.
 //! The same client at 30 fps and at 300 fps, both simulating at 30 Hz on the headless app clock
 //! (`TimeUpdateStrategy::ManualDuration`, manual link clocks), sends the same bytes and datagrams
 //! per second within 2 %, with the server replicating 30 entities that change every tick. This

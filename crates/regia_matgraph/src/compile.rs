@@ -29,9 +29,13 @@ use crate::format::{
     ParamValue, SWITCH_TIER_NAMES, ValueType, valid_switch_tier,
 };
 use crate::lower::{Lowered, lower};
+use crate::param_set::{MAX_SHARED_PARAMS, MaterialParamSet};
 
 /// Parameters a graph may declare (slot 0 is the built-ins).
 pub const MAX_PARAMS: usize = GRAPH_PARAM_SLOTS - 1;
+
+/// Maximum distinct shared parameter sets one material graph may read (binding budget, MAT-07).
+pub const MAX_SHARED_PARAM_SETS_PER_MATERIAL: usize = regia_render::surface_graph::MAX_SHARED_PARAM_SETS;
 
 /// Most layers a `Noise` node may sum.
 pub const MAX_NOISE_OCTAVES: u32 = 8;
@@ -148,6 +152,62 @@ pub struct TextureSlot {
     pub color_space: ColorSpace,
 }
 
+/// How the compiler resolves a referenced `.matparams.ron` set (MAT-07, ADR-14897).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SharedSetResolution {
+    /// The set asset is loaded and its declared entry names, types, and slot order are known.
+    Loaded(MaterialParamSet),
+    /// The set asset is missing from disk: nodes compile with their last known default baked as
+    /// a constant and a compile warning is emitted.
+    Missing {
+        /// Last known default values keyed by parameter name.
+        fallbacks: BTreeMap<String, ParamValue>,
+    },
+}
+
+/// One shared parameter set bound by a compiled graph (at most [`MAX_SHARED_PARAM_SETS_PER_MATERIAL`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedParamSetUse {
+    /// Local set slot `0..4` (`material.shared_bases[slot]`).
+    pub slot: usize,
+    /// Alias declared in [`MaterialGraph::shared_param_sets`] (or the path if referenced directly).
+    pub alias: String,
+    /// Canonical project-relative `.matparams.ron` path or set key.
+    pub path: String,
+    /// Distinct parameter names read from this set.
+    pub entries: Vec<String>,
+}
+
+/// One shared parameter entry read by a compiled graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedParamSlot {
+    /// Local set slot `0..4`.
+    pub set_slot: usize,
+    /// Alias or set key used by the node.
+    pub set_alias: String,
+    /// Canonical set path/key.
+    pub set_path: String,
+    /// Entry name within the set.
+    pub entry: String,
+    /// Zero-based entry offset within the set's GPU slice.
+    pub entry_slot: usize,
+    /// Expected value type.
+    pub ty: ValueType,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SharedNodeEmit {
+    Live {
+        set_slot: usize,
+        entry_slot: usize,
+        ty: ValueType,
+    },
+    Baked {
+        value: Option<ParamValue>,
+        ty: ValueType,
+    },
+}
+
 /// The code half of a compiled graph: shared by every material and instance with the same
 /// structure and switch values (parameter values and images are not part of it).
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +238,13 @@ pub struct CompiledGraph {
     pub lowered_nodes: usize,
     /// Function calls expanded, every nesting level counted (ADR-4901).
     pub function_calls: usize,
+    /// Shared parameter sets read by this graph, in local binding slot order (`0..4`, MAT-07).
+    pub shared_param_sets: Vec<SharedParamSetUse>,
+    /// Individual shared parameter slots read by this graph (MAT-07).
+    pub shared_params: Vec<SharedParamSlot>,
+    /// Non-fatal compile warnings (for example a missing shared parameter set compiled with
+    /// baked fallback defaults).
+    pub warnings: Vec<String>,
 }
 
 impl CompiledGraph {
@@ -275,8 +342,10 @@ struct Ctx<'a> {
     /// The lowered nodes (switches and calls resolved).
     nodes: &'a BTreeMap<String, Node>,
     errors: Vec<CompileError>,
+    warnings: Vec<String>,
     params: HashMap<&'a str, (usize, ValueType)>,
     textures: HashMap<&'a str, usize>,
+    shared_emits: HashMap<String, SharedNodeEmit>,
 }
 
 impl Ctx<'_> {
@@ -335,7 +404,39 @@ pub fn compile_with(
     graph: &MaterialGraph,
     switches: &BTreeMap<String, bool>,
 ) -> Result<CompiledGraph, CompileErrors> {
-    let compiled = compile_unvalidated_with(graph, switches)?;
+    compile_with_shared_sets_resolved(graph, switches, &BTreeMap::new())
+}
+
+/// Compiles and validates a graph against loaded [`MaterialParamSet`] assets (MAT-07, ADR-14897).
+///
+/// # Errors
+///
+/// As [`compile_with`], plus errors for unknown shared entries, type mismatches, or reading more
+/// than [`MAX_SHARED_PARAM_SETS_PER_MATERIAL`] sets.
+pub fn compile_with_shared_sets(
+    graph: &MaterialGraph,
+    switches: &BTreeMap<String, bool>,
+    sets: &BTreeMap<String, MaterialParamSet>,
+) -> Result<CompiledGraph, CompileErrors> {
+    let resolved: BTreeMap<String, SharedSetResolution> = sets
+        .iter()
+        .map(|(k, v)| (k.clone(), SharedSetResolution::Loaded(v.clone())))
+        .collect();
+    compile_with_shared_sets_resolved(graph, switches, &resolved)
+}
+
+/// Compiles and validates a graph with explicit [`SharedSetResolution`] entries, including
+/// missing sets that fall back to baked default constants with a warning.
+///
+/// # Errors
+///
+/// As [`compile_with_shared_sets`].
+pub fn compile_with_shared_sets_resolved(
+    graph: &MaterialGraph,
+    switches: &BTreeMap<String, bool>,
+    sets: &BTreeMap<String, SharedSetResolution>,
+) -> Result<CompiledGraph, CompileErrors> {
+    let compiled = compile_unvalidated_with_shared_sets_resolved(graph, switches, sets)?;
     if let Err(err) = regia_render::surface_graph::validate_graph_code(&compiled.code()) {
         // Code nodes passed their standalone check; what fails only once composed (a name an
         // include shares with the host shader, a derivative per vertex) is theirs, not a
@@ -550,6 +651,36 @@ pub fn compile_unvalidated_with(
     graph: &MaterialGraph,
     switches: &BTreeMap<String, bool>,
 ) -> Result<CompiledGraph, CompileErrors> {
+    compile_unvalidated_with_shared_sets_resolved(graph, switches, &BTreeMap::new())
+}
+
+/// [`compile_with_shared_sets`] without the WGSL validation step.
+///
+/// # Errors
+///
+/// As [`compile_with_shared_sets`], minus the WGSL validation step.
+pub fn compile_unvalidated_with_shared_sets(
+    graph: &MaterialGraph,
+    switches: &BTreeMap<String, bool>,
+    sets: &BTreeMap<String, MaterialParamSet>,
+) -> Result<CompiledGraph, CompileErrors> {
+    let resolved: BTreeMap<String, SharedSetResolution> = sets
+        .iter()
+        .map(|(k, v)| (k.clone(), SharedSetResolution::Loaded(v.clone())))
+        .collect();
+    compile_unvalidated_with_shared_sets_resolved(graph, switches, &resolved)
+}
+
+/// [`compile_with_shared_sets_resolved`] without the WGSL validation step.
+///
+/// # Errors
+///
+/// As [`compile_with_shared_sets_resolved`], minus the WGSL validation step.
+pub fn compile_unvalidated_with_shared_sets_resolved(
+    graph: &MaterialGraph,
+    switches: &BTreeMap<String, bool>,
+    shared_sets: &BTreeMap<String, SharedSetResolution>,
+) -> Result<CompiledGraph, CompileErrors> {
     COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     THREAD_COMPILES.with(|c| c.set(c.get() + 1));
     let mut errors = Vec::new();
@@ -575,8 +706,10 @@ pub fn compile_unvalidated_with(
         graph,
         nodes: &lowered.nodes,
         errors,
+        warnings: Vec::new(),
         params: HashMap::new(),
         textures: HashMap::new(),
+        shared_emits: HashMap::new(),
     };
     declare(&mut ctx);
     check_shading_finite(&mut ctx);
@@ -594,6 +727,7 @@ pub fn compile_unvalidated_with(
     );
     let order_all = order(&mut ctx, &all_roots, true);
     let types = infer(&mut ctx, &order_all);
+    let (shared_param_sets, shared_params) = resolve_shared_params(&mut ctx, &order_all, shared_sets);
     check_outputs(&mut ctx, &slots, &types);
     check_args(&mut ctx, &lowered, &types);
     let surface_roots: Vec<(&'static str, &str)> = slots
@@ -691,7 +825,176 @@ pub fn compile_unvalidated_with(
             .collect(),
         lowered_nodes: lowered.size(),
         function_calls: lowered.calls,
+        shared_param_sets,
+        shared_params,
+        warnings: ctx.warnings,
     })
+}
+
+/// Resolves all reachable `Node::SharedParam` nodes against `shared_sets`, enforcing the
+/// 4-set per-material binding budget and recording GPU slot lookups (or baked fallback constants
+/// with a warning for missing sets).
+fn resolve_shared_params(
+    ctx: &mut Ctx<'_>,
+    order_all: &[String],
+    shared_sets: &BTreeMap<String, SharedSetResolution>,
+) -> (Vec<SharedParamSetUse>, Vec<SharedParamSlot>) {
+    // Collect distinct entry names per unresolved set so standalone `compile(&graph)` assigns
+    // deterministic sorted slot offsets within each set.
+    let mut unresolved_entries: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for node_name in order_all {
+        if let Some(Node::SharedParam { set, name, .. }) = ctx.nodes.get(node_name)
+            && !set.is_empty()
+            && !name.is_empty()
+        {
+            let set_path = ctx
+                .graph
+                .shared_param_sets
+                .get(set)
+                .map_or(set.as_str(), String::as_str);
+            if !shared_sets.contains_key(set_path) && !shared_sets.contains_key(set.as_str()) {
+                unresolved_entries
+                    .entry(set_path.to_string())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+    }
+
+    let mut set_slots: Vec<SharedParamSetUse> = Vec::new();
+    let mut path_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut param_slots: Vec<SharedParamSlot> = Vec::new();
+    let mut warned_missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for node_name in order_all {
+        let Some(Node::SharedParam { set, name: pname, ty }) = ctx.nodes.get(node_name) else {
+            continue;
+        };
+        if set.is_empty() || pname.is_empty() {
+            continue;
+        }
+        let set_path = ctx
+            .graph
+            .shared_param_sets
+            .get(set)
+            .map_or(set.as_str(), String::as_str)
+            .to_string();
+        let resolution = shared_sets
+            .get(&set_path)
+            .or_else(|| shared_sets.get(set.as_str()));
+
+        if let Some(SharedSetResolution::Missing { fallbacks }) = resolution {
+            if warned_missing.insert(set_path.clone()) {
+                ctx.warnings.push(format!(
+                    "shared parameter set `{set_path}` is missing; baked fallback defaults as constants"
+                ));
+            }
+            ctx.shared_emits.insert(
+                node_name.clone(),
+                SharedNodeEmit::Baked {
+                    value: fallbacks.get(pname).copied(),
+                    ty: *ty,
+                },
+            );
+            continue;
+        }
+
+        let set_slot = if let Some(&slot) = path_to_slot.get(&set_path) {
+            slot
+        } else {
+            if set_slots.len() >= MAX_SHARED_PARAM_SETS_PER_MATERIAL {
+                ctx.err(
+                    node_name.clone(),
+                    format!(
+                        "material reads more than {MAX_SHARED_PARAM_SETS_PER_MATERIAL} shared parameter sets (binding budget exceeded)"
+                    ),
+                );
+                continue;
+            }
+            let slot = set_slots.len();
+            path_to_slot.insert(set_path.clone(), slot);
+            set_slots.push(SharedParamSetUse {
+                slot,
+                alias: set.clone(),
+                path: set_path.clone(),
+                entries: Vec::new(),
+            });
+            slot
+        };
+
+        let entry_slot = match resolution {
+            Some(SharedSetResolution::Loaded(param_set)) => {
+                if let Some((idx, decl)) = param_set
+                    .params
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.name == *pname)
+                {
+                    let declared_ty = decl.value.value_type();
+                    if declared_ty != *ty {
+                        ctx.err(
+                            node_name.clone(),
+                            format!(
+                                "shared parameter `{set}.{pname}` has type {declared_ty:?}, node expects {ty:?}"
+                            ),
+                        );
+                        continue;
+                    }
+                    idx
+                } else {
+                    ctx.err(
+                        node_name.clone(),
+                        format!("unknown shared parameter `{pname}` in set `{set}`"),
+                    );
+                    continue;
+                }
+            }
+            None => {
+                let idx = unresolved_entries
+                    .get(&set_path)
+                    .and_then(|names| names.iter().position(|n| n == pname))
+                    .unwrap_or(0);
+                if idx >= MAX_SHARED_PARAMS {
+                    ctx.err(
+                        node_name.clone(),
+                        format!(
+                            "shared parameter set `{set}` exceeds the limit of {MAX_SHARED_PARAMS} entries"
+                        ),
+                    );
+                    continue;
+                }
+                idx
+            }
+            Some(SharedSetResolution::Missing { .. }) => continue,
+        };
+
+        if !set_slots[set_slot].entries.iter().any(|e| e == pname) {
+            set_slots[set_slot].entries.push(pname.clone());
+        }
+        if !param_slots
+            .iter()
+            .any(|p| p.set_slot == set_slot && p.entry == *pname)
+        {
+            param_slots.push(SharedParamSlot {
+                set_slot,
+                set_alias: set.clone(),
+                set_path,
+                entry: pname.clone(),
+                entry_slot,
+                ty: *ty,
+            });
+        }
+        ctx.shared_emits.insert(
+            node_name.clone(),
+            SharedNodeEmit::Live {
+                set_slot,
+                entry_slot,
+                ty: *ty,
+            },
+        );
+    }
+
+    (set_slots, param_slots)
 }
 
 fn declare(ctx: &mut Ctx<'_>) {
@@ -967,9 +1270,21 @@ fn node_type(ctx: &mut Ctx<'_>, name: &str, node: &Node, ins: &[ValueType]) -> O
             }
             ok.then_some(Float)
         }
-        Node::Switch { .. } | Node::Call { .. } | Node::Input(_) => {
+        Node::Switch { .. }
+        | Node::Call { .. }
+        | Node::Input(_)
+        | Node::NamedRerouteDecl { .. }
+        | Node::NamedRerouteUse(_) => {
             // Lowering replaces these; one left over is a lowering error already reported.
             None
+        }
+        Node::SharedParam { set, name: pname, ty } => {
+            if set.is_empty() || pname.is_empty() {
+                ctx.err(name, "SharedParam requires non-empty `set` and `name`");
+                None
+            } else {
+                Some(*ty)
+            }
         }
         Node::Code { inputs, output, .. } => {
             let mut ok = true;
@@ -1533,8 +1848,40 @@ fn emit_nodes(ctx: &Ctx<'_>, order: &[String], types: &HashMap<String, ValueType
                 }
                 format!("{function}({})", args.join(", "))
             }
+            Node::SharedParam { ty, .. } => match ctx.shared_emits.get(name).copied() {
+                Some(SharedNodeEmit::Live {
+                    set_slot,
+                    entry_slot,
+                    ty: emit_ty,
+                }) => {
+                    let swz = match emit_ty {
+                        ValueType::Float => ".x",
+                        ValueType::Vec2 => ".xy",
+                        ValueType::Vec3 => ".xyz",
+                        ValueType::Vec4 => "",
+                    };
+                    let max_idx = regia_render::surface_graph::SHARED_PARAM_TABLE_SLOTS - 1;
+                    format!(
+                        "shared_params[min(material.shared_bases[{set_slot}u] + {entry_slot}u, {max_idx}u)]{swz}"
+                    )
+                }
+                Some(SharedNodeEmit::Baked { value, ty: emit_ty }) => {
+                    let v = value.map(ParamValue::to_vec4).unwrap_or([0.0; 4]);
+                    match emit_ty {
+                        ValueType::Float => lit(v[0]),
+                        ValueType::Vec2 => vec_lit(&[v[0], v[1]]),
+                        ValueType::Vec3 => vec_lit(&[v[0], v[1], v[2]]),
+                        ValueType::Vec4 => vec_lit(&v),
+                    }
+                }
+                None => format!("{}()", ty.wgsl()),
+            },
             // Lowered away before emission.
-            Node::Switch { .. } | Node::Call { .. } | Node::Input(_) => format!("{}()", out_ty.wgsl()),
+            Node::Switch { .. }
+            | Node::Call { .. }
+            | Node::Input(_)
+            | Node::NamedRerouteDecl { .. }
+            | Node::NamedRerouteUse(_) => format!("{}()", out_ty.wgsl()),
         };
         let _ = writeln!(body, "    // {} `{}`", node.kind(), name);
         if code_fields(node).is_empty() {
@@ -1574,8 +1921,8 @@ fn emit_nodes(ctx: &Ctx<'_>, order: &[String], types: &HashMap<String, ValueType
     }
 }
 
-/// `material_surface`. For a graph without v2 features the text is the v1 compiler's, byte
-/// for byte (same pipeline keys).
+/// `material_surface`. Direct tangent-space unpacked normal outputs retain their filtered
+/// sample length for specular anti-aliasing. Other graphs retain their existing emitted text.
 fn emit(
     ctx: &Ctx<'_>,
     order: &[String],
@@ -1589,6 +1936,12 @@ fn emit(
     let alpha = out("alpha", "1.0");
     let metallic = out("metallic", "0.0");
     let roughness = out("roughness", "0.5");
+    let normal_variance = output_of("normal")
+        .filter(|name| {
+            ctx.graph.output.normal_space == NormalSpace::Tangent
+                && matches!(ctx.graph.nodes.get(name), Some(Node::UnpackNormal(_)))
+        })
+        .map(|name| v(&name));
     let occlusion = format!("saturate({})", out("occlusion", "1.0"));
     let emissive = out("emissive", "vec3<f32>(0.0)");
     let normal = match (output_of("normal"), ctx.graph.output.normal_space) {
@@ -1621,6 +1974,21 @@ fn emit(
     );
     src.push_str(&body);
     src.push_str(&normal);
+    let roughness = if let Some(raw_normal) = normal_variance {
+        // Both variance terms add in fourth-power roughness, so the normal-map term can
+        // precede the shared geometric term without changing the standard surface response.
+        let _ = writeln!(
+            src,
+            "    var mg_filtered_roughness = clamp({roughness}, 0.0, 1.0);"
+        );
+        let _ = writeln!(
+            src,
+            "    if (frame.specular_aa.x > 0.0) {{\n        mg_filtered_roughness = regia::pbr::lighting::toksvig_roughness(mg_filtered_roughness, length({raw_normal}), frame.specular_aa.z);\n    }}"
+        );
+        "mg_filtered_roughness".to_string()
+    } else {
+        roughness
+    };
     let _ = writeln!(
         src,
         "    return regia::pbr::surface::Surface({base}, {alpha}, {metallic}, {roughness}, mg_normal, {occlusion}, {emissive}, 0.0);"

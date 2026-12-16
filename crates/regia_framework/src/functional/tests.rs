@@ -992,6 +992,37 @@ fn ordering_selection_skipped_isolated_and_empty_runs() {
     assert_eq!(none.exit_code(), 3, "an empty run is not a pass");
 }
 
+/// The run setting `reload_each_test` reloads the level before every test, not only before the
+/// ones tagged `isolated`; an isolated test under it still reloads once, not twice.
+#[test]
+fn prf_16_reload_each_test_reloads_the_level_before_every_test() {
+    let mut app = app();
+    app.register_functional_test::<Pass>();
+    place(&mut app, "zulu", &path::<Pass>(), |_| {});
+    place(&mut app, "alpha", &path::<Pass>(), |t| {
+        t.tags = vec!["isolated".into()]
+    });
+    place(&mut app, "mike", &path::<Pass>(), |_| {});
+    place(&mut app, "off", &path::<Pass>(), |t| t.enabled = false);
+    let report = run(
+        &mut app,
+        Selection::default(),
+        RunOptions {
+            reload_each_test: true,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(report.summary().passed, 3);
+    assert_eq!(
+        app.world().resource::<Reloads>().0,
+        3,
+        "one reload per test that ran; the disabled one is not opened"
+    );
+    // Without the setting only the tagged test reloads.
+    run_all(&mut app);
+    assert_eq!(app.world().resource::<Reloads>().0, 4);
+}
+
 // -- 11. determinism ------------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -1200,4 +1231,59 @@ fn a_parented_camera_reaches_the_world_pose() {
         .expect("transform")
         .translation;
     assert_eq!(back, Vec3::new(1.0, 2.0, 3.0));
+}
+
+// -- graceful stop --------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ThreeFrames;
+impl TestBody for ThreeFrames {
+    fn begin(&mut self, _cx: &mut TestContext) {}
+    fn tick(&mut self, cx: &mut TestContext) {
+        if cx.frame() >= 3 {
+            cx.conclude(Verdict::Passed, "three frames");
+        }
+    }
+    fn teardown(&mut self, cx: &mut TestContext) {
+        log(cx, "teardown");
+    }
+}
+
+/// Finishing after the current test lets it reach its own verdict and teardown, drops the queued
+/// tests from the report and ends the run.
+#[test]
+fn finish_after_current_completes_the_running_test_and_drops_the_rest() {
+    let mut app = app();
+    app.register_functional_test::<ThreeFrames>();
+    for name in ["a", "b", "c"] {
+        place(&mut app, name, &path::<ThreeFrames>(), |_| {});
+    }
+    app.world_mut()
+        .resource_mut::<Runner>()
+        .start(Selection::default(), RunOptions::default());
+    let mut stopped = false;
+    for _ in 0..200 {
+        app.update();
+        let runner = app.world().resource::<Runner>();
+        if runner.status() == RunnerStatus::Done {
+            break;
+        }
+        if !stopped
+            && matches!(runner.status(), RunnerStatus::Running { ref test, frame, .. } if test == "a" && frame >= 1)
+        {
+            app.world_mut().resource_mut::<Runner>().finish_after_current();
+            stopped = true;
+        }
+    }
+    assert!(stopped, "the first test was seen running");
+    let runner = app.world().resource::<Runner>();
+    assert_eq!(runner.status(), RunnerStatus::Done);
+    let names: Vec<(&str, Verdict)> = runner
+        .report()
+        .tests
+        .iter()
+        .map(|t| (t.name.as_str(), t.verdict))
+        .collect();
+    assert_eq!(names, [("a", Verdict::Passed)]);
+    assert_eq!(app.world().resource::<Log>().0, ["teardown"]);
 }

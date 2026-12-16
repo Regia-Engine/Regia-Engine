@@ -36,19 +36,23 @@ const V1: &str = r#"(format_version: 1, description: "door", locals: [(name: "n"
 
 #[test]
 fn a_v1_file_reads_as_v2_and_writes_back_unchanged_but_for_the_number() {
-    assert_eq!(LOGIC_FORMAT_VERSION, 2);
-    assert_eq!(logic_migration_sources(), vec![1]);
+    assert_eq!(LOGIC_FORMAT_VERSION, 3);
+    assert_eq!(logic_migration_sources(), vec![1, 2]);
     let def = LogicGraphDef::from_ron(V1).expect("v1 reads");
     assert_eq!(def.format_version, LOGIC_FORMAT_VERSION);
     assert!(def.entity_vars.is_empty() && def.world_vars.is_empty());
+    assert!(def.comment_frames.is_empty() && def.reroutes.is_empty());
     let once = def.to_ron().expect("writes");
-    assert!(once.contains("format_version: 2"), "{once}");
+    assert!(once.contains("format_version: 3"), "{once}");
     assert!(
-        !once.contains("entity_vars") && !once.contains("world_vars"),
+        !once.contains("entity_vars")
+            && !once.contains("world_vars")
+            && !once.contains("comment_frames")
+            && !once.contains("reroutes"),
         "empty lists are not written: {once}"
     );
     let twice = LogicGraphDef::from_ron(&once)
-        .expect("v2 reads")
+        .expect("v3 reads")
         .to_ron()
         .expect("writes");
     assert_eq!(once, twice, "the migration is idempotent");
@@ -59,8 +63,37 @@ fn a_v1_file_reads_as_v2_and_writes_back_unchanged_but_for_the_number() {
 }
 
 #[test]
+fn logic_v3_comment_frames_and_reroutes_round_trip() {
+    let mut def = LogicGraphDef::new();
+    def.comment_frames.push(LogicCommentFrame {
+        id: 1,
+        title: "Door logic".to_string(),
+        pos: [10.0, 20.0],
+        size: [300.0, 180.0],
+        color: Some([0.2, 0.4, 0.6, 0.8]),
+    });
+    def.reroutes.push(LogicReroute {
+        from_key: "open:event".to_string(),
+        to_key: "open:action:0".to_string(),
+        points: vec![[120.0, 60.0], [180.0, 60.0]],
+    });
+    let ron = def.to_ron().expect("serialize v3");
+    let parsed = LogicGraphDef::from_ron(&ron).expect("parse v3");
+    assert_eq!(parsed, def);
+    LogicGraph::compile(&parsed, &BtTaskRegistry::default()).expect("v3 compiles");
+
+    // A v2 file migrates to v3 with empty frames and reroutes.
+    let v2 = r#"(format_version: 2, entity_vars: [(name: "hp", default: Int(10))], rules: [])"#;
+    let migrated = LogicGraphDef::from_ron(v2).expect("v2 migrates");
+    assert_eq!(migrated.format_version, LOGIC_FORMAT_VERSION);
+    assert_eq!(migrated.entity_vars.len(), 1);
+    assert!(migrated.comment_frames.is_empty());
+    assert!(migrated.reroutes.is_empty());
+}
+
+#[test]
 fn a_newer_or_zero_version_is_refused_with_the_version_error() {
-    for found in [0, 3, 99] {
+    for found in [0, LOGIC_FORMAT_VERSION + 1, 99] {
         let text = format!("(format_version: {found}, rules: [])");
         assert_eq!(
             LogicGraphDef::from_ron(&text),

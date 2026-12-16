@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lockstep match replays: the `.lsreplay` v1 file, its writer, its bounded reader, the bit-exact
-//! audit and the replay library (spec 120 § 7.6; ADR-8513; requirements from a DO27 design).
+//! audit and the replay library (spec 120 § 7.6; ADR-8513).
 //!
 //! A lockstep match is its inputs: every participant steps the same frames from the same start.
 //! A `.lsreplay` keeps exactly that, plus enough to check a re-run bit for bit:

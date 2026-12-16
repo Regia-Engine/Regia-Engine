@@ -207,7 +207,7 @@ fn sorted_samples_render_identically_twice() {
 }
 
 /// Spec 26 § 6: "`samples/vfx_lab` with every module". Every module the spec names in § 3 is
-/// used by at least one effect the lab runs (its sample directory plus the built-in DO27 set).
+/// used by at least one effect the lab runs (its sample directory plus the built-in a partner game set).
 /// CPU only: it reads the definitions, no device.
 #[test]
 fn the_lab_effects_use_every_module_of_the_spec() {

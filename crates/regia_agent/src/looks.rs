@@ -90,20 +90,31 @@ fn render_failed(e: &ViewerError) -> RpcError {
     refusal("looks_render_failed", e.to_string())
 }
 
-/// `looks.render_board { width?, height?, tilt_deg?, close_up?: { x_mm, y_mm, fov_deg }, path? }`: the
-/// look board through the viewer's forward pass with the looks hooks.
+/// `looks.render_board { board?, width?, height?, tilt_deg?, close_up?: { x_mm, y_mm, fov_deg }, path? }`:
+/// the look board (`"look"`, default) or cut board (`"cuts"`, every stand-in cut type) through the
+/// viewer's forward pass with the looks hooks.
 pub fn render_board(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("looks_render_board").entered();
     if let Some(map) = params.as_object()
         && let Some(unknown) = map
             .keys()
-            .find(|k| !["width", "height", "tilt_deg", "close_up", "path"].contains(&k.as_str()))
+            .find(|k| !["board", "width", "height", "tilt_deg", "close_up", "path"].contains(&k.as_str()))
     {
         return Err(refusal(
             "looks_unknown_field",
             format!("unknown field `{unknown}`"),
         ));
     }
+    let board_kind = match params.get("board") {
+        None | Some(Value::Null) => "look",
+        Some(v) => match v.as_str() {
+            Some("look") => "look",
+            Some("cuts") => "cuts",
+            _ => {
+                return Err(refusal("looks_bad_value", "`board` must be \"look\" or \"cuts\""));
+            }
+        },
+    };
     let width = side(params, "width", 960)?;
     let height = side(params, "height", 600)?;
     let tilt = finite(params, "tilt_deg")?.unwrap_or(22.0);
@@ -138,8 +149,11 @@ pub fn render_board(world: &mut World, params: &Value) -> Result<Value, RpcError
             crate::req_path::allowed_path(world, "path", path)
         })
         .transpose()?;
-    let board =
-        regia_looks::board::look_board(tilt).map_err(|e| refusal("looks_render_failed", e.to_string()))?;
+    let board = match board_kind {
+        "cuts" => regia_looks::board::cut_board(tilt),
+        _ => regia_looks::board::look_board(tilt),
+    }
+    .map_err(|e| refusal("looks_render_failed", e.to_string()))?;
     // A host that opened no GPU on purpose keeps it that way (ADR-5180).
     crate::seeing::GpuDisabled::refuse(world)?;
     let (adapter, device, queue) = crate::seeing::viewer_device().map_err(|e| match e {
@@ -226,11 +240,24 @@ mod tests {
         assert_eq!(reason(&e), Some("looks_material_unknown"));
         let e = material(&mut world, &json!({})).expect_err("missing");
         assert_eq!(reason(&e), Some("looks_missing_param"));
-        let e = cut(&mut world, &json!({ "cut_type": "rose" })).expect_err("cut");
+        let e = cut(&mut world, &json!({ "cut_type": "ovl" })).expect_err("cut");
         assert_eq!(reason(&e), Some("looks_unknown_cut"));
+        let e = cut(&mut world, &json!({ "cut_type": "cabochon" })).expect_err("cabochon");
+        assert_eq!(reason(&e), Some("looks_material_not_drawable"));
+        let mut entry = regia_looks::GemCut::new(regia_looks::CutType::Oval, [4.2, 3.0])
+            .expect("oval")
+            .to_kit_entry("oval-cut")
+            .expect("convex");
+        entry["cut_type"] = json!("ovl");
+        let e = cut(&mut world, &json!({ "kit_entry": entry.clone() })).expect_err("kit unknown");
+        assert_eq!(reason(&e), Some("looks_material_unknown_cut"));
+        entry.as_object_mut().expect("obj").remove("cut_type");
+        let e = cut(&mut world, &json!({ "kit_entry": entry })).expect_err("kit missing");
+        assert_eq!(reason(&e), Some("looks_material_missing_field"));
         let e = cut(&mut world, &json!({ "cut_type": "pear", "width_mm": 99.0 })).expect_err("size");
         assert_eq!(reason(&e), Some("looks_bad_size"));
         for (params, expected) in [
+            (json!({ "board": "nope" }), "looks_bad_value"),
             (json!({ "width": 0 }), "looks_bad_size"),
             (json!({ "tilt_deg": 80.0 }), "looks_bad_value"),
             (json!({ "close_up": { "fov_deg": 0.0 } }), "looks_bad_value"),
@@ -259,6 +286,49 @@ mod tests {
         assert_eq!(first["hash"], second["hash"]);
         assert_eq!(first["stats"]["pipelines_created"], 11);
         assert!(first["items"].as_u64().is_some_and(|n| n > 30));
+
+        let cuts = render_board(&mut world, &json!({ "board": "cuts", "width": 96, "height": 60 }))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(cuts["items"], 15);
+        assert_ne!(cuts["hash"], first["hash"]);
+
+        if let Some(dir) = std::env::var_os("REGIA_JW_EVIDENCE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let staging = regia_test_utils::unique_temp_dir("looks-evidence");
+            for (name, req) in [
+                (
+                    "look-still-v1-rerender.png",
+                    json!({ "board": "look", "width": 1920, "height": 1200, "tilt_deg": 22.0 }),
+                ),
+                (
+                    "cut-board.png",
+                    json!({ "board": "cuts", "width": 1920, "height": 1200, "tilt_deg": 22.0 }),
+                ),
+                (
+                    "princess-after-t12.png",
+                    json!({
+                        "board": "look", "width": 256, "height": 256, "tilt_deg": 12.0,
+                        "close_up": { "x_mm": 3.0, "y_mm": 12.0, "fov_deg": 3.2 }
+                    }),
+                ),
+                (
+                    "princess-after-t16.png",
+                    json!({
+                        "board": "look", "width": 256, "height": 256, "tilt_deg": 16.0,
+                        "close_up": { "x_mm": 3.0, "y_mm": 12.0, "fov_deg": 3.2 }
+                    }),
+                ),
+            ] {
+                let mut req = req;
+                let staged = staging.join(name);
+                req["path"] = json!(staged.to_string_lossy().into_owned());
+                let out = render_board(&mut world, &req).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                std::fs::copy(&staged, dir.join(name)).unwrap_or_else(|e| panic!("copy {name}: {e}"));
+                eprintln!("EVIDENCE {name}: {out}");
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+        }
     }
 
     #[test]

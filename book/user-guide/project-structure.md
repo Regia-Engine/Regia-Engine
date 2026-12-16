@@ -110,6 +110,40 @@ than the oldest line this `regia` still upgrades. Then read the Upgrade section 
 it lists; API changes in your own code are yours to make. The policy and every status code are in
 [Distribution and upgrade (agents)](../agents/distribution-upgrade.md).
 
+## Root patch table
+
+The engine builds its own copies of two graphics crates, `wgpu-hal` and `naga` (`vendor/` in the engine). They carry
+the DX12 shader disk cache, Metal and Vulkan backend fixes, the pipeline observer that packaging capture uses and a
+naga SPIR-V fix. Cargo applies `[patch.crates-io]` only from the root `Cargo.toml` of a build, so the engine's own
+table never reaches your game: your root `Cargo.toml` needs the same table. Every `regia new` template writes it:
+
+```toml
+[patch.crates-io]
+naga = { path = "../regia-engine-0.8.3/vendor/naga" }
+wgpu-hal = { path = "../regia-engine-0.8.3/vendor/wgpu-hal" }
+```
+
+With the engine as a git dependency, each line names the same repository and the same tag or rev as your `regia`
+dependency:
+
+```toml
+[patch.crates-io]
+naga = { git = "<engine repository URL>", tag = "v0.8.3" }
+wgpu-hal = { git = "<engine repository URL>", tag = "v0.8.3" }
+```
+
+A project without the table does not build for desktop or mobile targets: `regia_render`'s build script stops with
+`engine_patch_table_missing`, the list of what the game would lose and these lines. Add the table with one command
+from the project directory:
+
+```console
+$ regia upgrade-project --write
+```
+
+To build on the crates.io copies anyway, without those fixes, turn on `regia`'s `upstream-wgpu-hal` feature
+(`regia = { ..., features = ["upstream-wgpu-hal"] }`); the renderer then logs a warning when it creates the device.
+Web (wasm32) builds need no table. More detail is in [Distribution and upgrade (agents)](../agents/distribution-upgrade.md).
+
 ## What is `assets://`
 
 Assets are addressed by project-relative paths (`assets/levels/main.level.ron`, written

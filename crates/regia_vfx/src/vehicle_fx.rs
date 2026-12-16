@@ -973,6 +973,8 @@ pub fn vehicle_effect(name: &str) -> Option<VfxSystemDef> {
             bounds: None,
             budget: 512,
             lod: Some(lod()),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters,
     })

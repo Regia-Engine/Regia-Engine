@@ -11,7 +11,7 @@ use crate::backend::SteamId;
 pub const MAX_CONNECT_BYTES: usize = 1024;
 
 /// A friend joined the game through the overlay or the friends list (`GameRichPresenceJoinRequested`).
-/// `connect` is the string the game set as the `connect` rich presence key; DO27 maps it to its
+/// `connect` is the string the game set as the `connect` rich presence key; partner maps it to its
 /// own connect flow (specs/24 § 2). It comes from the network, possibly from someone who is not a
 /// friend, and one past [`MAX_CONNECT_BYTES`] is dropped: check it against what the game itself
 /// would put there before dialing or parsing it.

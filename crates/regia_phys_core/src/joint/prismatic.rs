@@ -190,13 +190,13 @@ impl PrismaticJoint {
         let s_ay = ra_d.cross(g.perp_y);
         let s_by = g.r_b.cross(g.perp_y);
         let s_az = ra_d.cross(g.perp_z);
-        let s_bz = g.r_b.cross(g.perp_z);
+        let s_b_z = g.r_b.cross(g.perp_z);
 
         let axial = self.spring_impulse + self.motor_impulse + self.lower_impulse - self.upper_impulse;
         let (px, py) = (self.perp_impulse.x, self.perp_impulse.y);
         let impulse = blend3(axial, g.axis, px, g.perp_y, py, g.perp_z);
         let l_a = blend3(axial, s_ax, px, s_ay, py, s_az) + self.angular_impulse;
-        let l_b = blend3(axial, s_bx, px, s_by, py, s_bz) + self.angular_impulse;
+        let l_b = blend3(axial, s_bx, px, s_by, py, s_b_z) + self.angular_impulse;
 
         a.v = mul_sub(a.v, p.inv_mass_a, impulse);
         a.w -= p.inv_i_a.mul_v(l_a);
@@ -329,11 +329,11 @@ impl PrismaticJoint {
             let s_ay = ra_d.cross(perp_y);
             let s_by = g.r_b.cross(perp_y);
             let s_az = ra_d.cross(perp_z);
-            let s_bz = g.r_b.cross(perp_z);
+            let s_b_z = g.r_b.cross(perp_z);
             let m = p.inv_mass_a + p.inv_mass_b;
             let kyy = m + s_ay.dot(p.inv_i_a.mul_v(s_ay)) + s_by.dot(p.inv_i_b.mul_v(s_by));
-            let kyz = s_ay.dot(p.inv_i_a.mul_v(s_az)) + s_by.dot(p.inv_i_b.mul_v(s_bz));
-            let kzz = m + s_az.dot(p.inv_i_a.mul_v(s_az)) + s_bz.dot(p.inv_i_b.mul_v(s_bz));
+            let kyz = s_ay.dot(p.inv_i_a.mul_v(s_az)) + s_by.dot(p.inv_i_b.mul_v(s_b_z));
+            let kzz = m + s_az.dot(p.inv_i_a.mul_v(s_az)) + s_b_z.dot(p.inv_i_b.mul_v(s_b_z));
             let k = Matrix2 {
                 cx: Vec2::new(kyy, kyz),
                 cy: Vec2::new(kyz, kzz),
@@ -347,11 +347,19 @@ impl PrismaticJoint {
             a.v = mul_sub(a.v, p.inv_mass_a, lin);
             a.w -= p.inv_i_a.mul_v(Vec3::blend2(delta.x, s_ay, delta.y, s_az));
             b.v = mul_add(b.v, p.inv_mass_b, lin);
-            b.w += p.inv_i_b.mul_v(Vec3::blend2(delta.x, s_by, delta.y, s_bz));
+            b.w += p.inv_i_b.mul_v(Vec3::blend2(delta.x, s_by, delta.y, s_b_z));
         }
     }
 
     /// The constraint force's impulse magnitude per step (Box3D's `b3GetPrismaticJointForce` length).
+    /// World-space linear impulse (`N*s`): the axial rows (motor and limits) along the slide axis
+    /// and the two perpendicular rows, using the axes prepared at the start of the last step.
+    pub(crate) fn linear_impulse_vec(&self) -> Vec3 {
+        let axial = self.motor_impulse + self.lower_impulse - self.upper_impulse;
+        let perp = self.perp_axis_y.scale(self.perp_impulse.x) + self.perp_axis_z.scale(self.perp_impulse.y);
+        perp + self.joint_axis.scale(axial)
+    }
+
     pub(crate) fn linear_impulse(&self) -> f32 {
         let axial = self.motor_impulse + self.lower_impulse - self.upper_impulse;
         let (x, y) = (self.perp_impulse.x, self.perp_impulse.y);

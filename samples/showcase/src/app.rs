@@ -397,11 +397,7 @@ impl Plugin for ShowcasePlugin {
             app.add_plugins(WaterPlugin);
         }
 
-        app.insert_resource(Environment {
-            ibl: true,
-            ambient_lux: 12_000.0,
-            double_sided: true,
-        });
+        app.insert_resource(Environment::new(true, 12_000.0).with_double_sided(true));
         app.insert_resource(render_settings(&self.options));
         // Mesh LOD switch sizes are scaled to this height: the filming size, not the 1080p default.
         app.insert_resource(regia_render::LodViewport {
@@ -838,7 +834,7 @@ fn tunnel_holes(data: &SceneData) -> Option<regia_terrain::HolesMask> {
     data.features.tunnels.as_ref().map(|t| t.holes.clone())
 }
 
-/// Spawns the armed tunnels (ADR-8825): one mesh per passage of the cooked render mesh, the tube lights, and the
+/// Spawns the armed tunnels (ADR-8825): one mesh per section of the cooked render mesh, the tube lights, and the
 /// cooked indoor cells as the renderer's [`regia_render::viscells::VisCells`] (the portal cull).
 fn spawn_tunnels(commands: &mut Commands, tunnels: &crate::tunnels::TunnelsPlan, stats: &mut ShowcaseStats) {
     let _span = tracing::info_span!("showcase_spawn_tunnels").entered();
@@ -850,11 +846,15 @@ fn spawn_tunnels(commands: &mut Commands, tunnels: &crate::tunnels::TunnelsPlan,
     });
     let origin = Transform::default();
     for tube in &tunnels.meshes {
-        commands.spawn((
+        let mut entity = commands.spawn((
             origin,
             GlobalTransform(origin.compute_affine()),
             MeshRenderer::new(Arc::clone(&tube.mesh), Arc::clone(&material)),
         ));
+        // The section's cell: from outdoors the tube draws only where a mouth portal sees it.
+        if let Some(cell) = tube.cell {
+            entity.insert(regia_render::viscells::VisCell(cell));
+        }
     }
     let rig = &tunnels.file.lights;
     for p in &tunnels.lights {
@@ -873,6 +873,10 @@ fn spawn_tunnels(commands: &mut Commands, tunnels: &crate::tunnels::TunnelsPlan,
                 cast_shadows: false,
             },
         ));
+    }
+    // Interior bounds localize neutral ambient shading to the selected box.
+    for volume in crate::tunnels::interior_volumes(&tunnels.viscells) {
+        commands.spawn(volume);
     }
     commands.insert_resource(tunnels.viscells.clone());
     stats.tunnels = true;

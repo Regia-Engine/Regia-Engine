@@ -36,8 +36,8 @@
 
 use super::EditError;
 use crate::sequencer::asset::{
-    AudioSection, AudioSpatial, BoolKey, Channel, ClipSection, Ease, EventKey, Marker, ScalarKey, Sequence,
-    SoundSource, Spawnable, SubSection, Track, Vec3Key, VideoSection, VideoTarget,
+    AudioSection, AudioSpatial, BoolKey, Channel, ClipSection, Ease, EffectSection, EventKey, Marker,
+    ScalarKey, Sequence, SoundSource, Spawnable, SubSection, Track, Vec3Key, VideoSection, VideoTarget,
 };
 use crate::sequencer::sample::ChannelValue;
 
@@ -75,11 +75,15 @@ pub enum TrackKind {
     /// Event keys that fire a named event with a payload (`.seq.ron` v6, ADR-8105). The binding
     /// is optional (empty: a sequence-wide event).
     Event,
+    /// Particle-effect sections that start, stop and deterministically scrub a `.vfx.ron` effect
+    /// on the sequence clock (`.seq.ron` v7, ADR-14432, ADR-14895). The binding is optional
+    /// (empty: plays unbound at the world origin).
+    Effect,
 }
 
 impl TrackKind {
     /// Every kind, in menu order.
-    pub const ALL: [TrackKind; 11] = [
+    pub const ALL: [TrackKind; 12] = [
         Self::Transform,
         Self::Float,
         Self::Vec3,
@@ -91,10 +95,11 @@ impl TrackKind {
         Self::Video,
         Self::Fade,
         Self::Event,
+        Self::Effect,
     ];
 
     /// The protocol name (`transform`, `float`, `vec3`, `bool`, `clip`, `audio`, `spatial_audio`,
-    /// `sub`, `video`, `fade`, `event`).
+    /// `sub`, `video`, `fade`, `event`, `effect`).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -109,6 +114,7 @@ impl TrackKind {
             Self::Video => "video",
             Self::Fade => "fade",
             Self::Event => "event",
+            Self::Effect => "effect",
         }
     }
 
@@ -128,12 +134,12 @@ impl TrackKind {
         )
     }
 
-    /// `true` for the kinds whose sections name an asset (clip, sound, sub-sequence, video).
+    /// `true` for the kinds whose sections name an asset (clip, sound, sub-sequence, video, effect).
     #[must_use]
     pub fn needs_asset(self) -> bool {
         matches!(
             self,
-            Self::Clip | Self::Audio | Self::SpatialAudio | Self::Sub | Self::Video
+            Self::Clip | Self::Audio | Self::SpatialAudio | Self::Sub | Self::Video | Self::Effect
         )
     }
 }
@@ -277,11 +283,17 @@ pub fn starter_track(spec: &TrackSpec) -> Result<Track, EditError> {
             };
             Channel::Event(vec![EventKey::new(t, event)])
         }
+        TrackKind::Effect => Channel::Effect(vec![EffectSection::new(spec.asset.clone(), t, end)]),
     };
-    // Only keyed, clip and event tracks carry `target`; the others name their bindings per section.
+    // Only keyed, clip, event and effect tracks carry `target`; the others name their bindings per section.
     let target = if matches!(
         keys,
-        Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Clip(_) | Channel::Event(_)
+        Channel::Float(_)
+            | Channel::Vec3(_)
+            | Channel::Bool(_)
+            | Channel::Clip(_)
+            | Channel::Event(_)
+            | Channel::Effect(_)
     ) {
         spec.binding.clone()
     } else {
@@ -295,6 +307,9 @@ pub fn starter_track(spec: &TrackSpec) -> Result<Track, EditError> {
         keys,
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     };
     if let Err(e) = track.validate() {
         return refuse("seq_track_invalid", e.to_string());
@@ -743,7 +758,8 @@ pub fn binding_uses(sequence: &Sequence, name: &str) -> BindingUses {
             | Channel::Vec3(_)
             | Channel::Bool(_)
             | Channel::Clip(_)
-            | Channel::Event(_) => {
+            | Channel::Event(_)
+            | Channel::Effect(_) => {
                 uses.tracks += usize::from(!track.target.is_empty() && track.target == name);
             }
             Channel::Audio(sections) => {
@@ -822,7 +838,12 @@ pub fn remove_binding(sequence: &mut Sequence, name: &str, cascade: bool) -> Res
     let mut next = sequence.clone();
     next.spawnables.retain(|s| s.binding != name);
     next.tracks.retain_mut(|track| match &mut track.keys {
-        Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Clip(_) | Channel::Event(_) => {
+        Channel::Float(_)
+        | Channel::Vec3(_)
+        | Channel::Bool(_)
+        | Channel::Clip(_)
+        | Channel::Event(_)
+        | Channel::Effect(_) => {
             track.target != name
         }
         Channel::Audio(sections) => {
@@ -1001,6 +1022,9 @@ pub fn key_property(
                 keys,
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             });
             (next.tracks.len() - 1, true)
         }
@@ -1030,6 +1054,7 @@ mod tests {
             TrackKind::Audio | TrackKind::SpatialAudio => "chime".into(),
             TrackKind::Sub => "cine/fx.seq.ron".into(),
             TrackKind::Video => "movies/a.webm".into(),
+            TrackKind::Effect => "sparks".into(),
             _ => String::new(),
         };
         spec

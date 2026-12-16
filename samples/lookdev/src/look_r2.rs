@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Look director round 2: DO27-like parity shots on the runtime frame path.
+//! Look director round 2: partner-like parity shots on the runtime frame path.
 //!
 //! The UE v13 parity plates (under `docs/evidence/parity/`) are the bar. These
 //! shots rebuild the six reference frames — Mars at dusk, the
@@ -10,7 +10,7 @@
 //! [`LevelSettings`] (atmosphere preset, sun clock, sky body, look), auto exposure,
 //! froxel fog and TAA.
 //!
-//! The stand-in is not DO27's content: it has its own albedos, no rock scatter and an
+//! The stand-in is not a partner game's content: it has its own albedos, no rock scatter and an
 //! 4–8 m heightfield. What these frames judge is the engine's part of each plate:
 //! exposure, grade, aerial perspective and fog at a low sun, ambient in shadow, and
 //! the sky body.
@@ -220,17 +220,17 @@ pub struct R2Terrain {
     pub scatter: Option<ScatterField>,
     /// The scatter's baked impostor cards ([`impostor_layer`]), kept across shots.
     pub impostor_atlas: Option<regia_terrain::ImpostorAtlas>,
-    /// DO27's own content for this map (`REGIA_DO27_CONTENT`), replacing the stand-in's
+    /// A partner game's own content for this map (`REGIA_PARTNER_CONTENT`), replacing the stand-in's
     /// material, clock, cameras and props.
-    pub do27: Option<Box<Do27Content>>,
+    pub partner: Option<Box<PartnerContent>>,
 }
 
-/// A DO27 map loaded from the content drop (see [`crate::do27`]).
-pub struct Do27Content {
+/// A partner map loaded from the content drop (see [`crate::partner`]).
+pub struct PartnerContent {
     /// Level settings, sun, Jupiter, cooked material and props.
-    pub map: crate::do27::Do27Map,
+    pub map: crate::partner::PartnerMap,
     /// The twelve plate cameras by shot name.
-    pub cameras: HashMap<String, crate::do27::Do27Camera>,
+    pub cameras: HashMap<String, crate::partner::PartnerCamera>,
 }
 
 impl R2Terrain {
@@ -257,12 +257,12 @@ impl R2Planets {
     /// The generator or the heightfield rejected the configuration.
     pub fn get(&mut self, planet: Planet, resolution: u32) -> Result<&mut R2Terrain, LookdevError> {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.terrains.entry(planet) {
-            if let Some(dir) = crate::do27::content_dir() {
-                slot.insert(load_do27_terrain(&dir, planet)?);
+            if let Some(dir) = crate::partner::content_dir() {
+                slot.insert(load_partner_terrain(&dir, planet)?);
                 return self
                     .terrains
                     .get_mut(&planet)
-                    .ok_or_else(|| LookdevError::Config("DO27 map missing".into()));
+                    .ok_or_else(|| LookdevError::Config("partner map missing".into()));
             }
             let terrain = match planet {
                 Planet::Mars => mesa_terrain(resolution)?,
@@ -290,7 +290,7 @@ impl R2Planets {
                         root_level: scene.root_level,
                         scatter: None,
                         impostor_atlas: None,
-                        do27: None,
+                        partner: None,
                     }
                 }
             };
@@ -306,27 +306,27 @@ impl R2Planets {
 
 const WORLD_M: f32 = 4096.0;
 
-/// One DO27 map from the content drop: the visual heightfield, its layer stack, the cooked
+/// One partner map from the content drop: the visual heightfield, its layer stack, the cooked
 /// material, `.scatter.ron` with procedural rocks, `level.ron`, the map's sun and the set
-/// pieces, all in the sim frame (the image is mirrored at the end, see [`crate::do27`]).
-fn load_do27_terrain(dir: &std::path::Path, planet: Planet) -> Result<R2Terrain, LookdevError> {
-    use crate::do27;
-    let map_dir = dir.join("maps").join(do27::map_name(planet));
-    let map = do27::load_heightfield(&map_dir)?;
-    let layers = do27::load_layers(&map_dir)?;
-    let level = do27::load_level(&map_dir)?;
-    let do27::MapLook {
+/// pieces, all in the sim frame (the image is mirrored at the end, see [`crate::partner`]).
+fn load_partner_terrain(dir: &std::path::Path, planet: Planet) -> Result<R2Terrain, LookdevError> {
+    use crate::partner;
+    let map_dir = dir.join("maps").join(partner::map_name(planet));
+    let map = partner::load_heightfield(&map_dir)?;
+    let layers = partner::load_layers(&map_dir)?;
+    let level = partner::load_level(&map_dir)?;
+    let partner::MapLook {
         sun,
         jupiter,
         fill_lux,
-    } = do27::load_look(&map_dir)?;
-    let (cooked, params, macro_tiles) = do27::load_cooked(&map_dir)?;
-    let (mut props, mut prop_materials) = do27::load_props(&map_dir, materials().len())?;
-    // LOOK_R2_BASES=1: stand-in boxes where DO27 places its base buildings and parked
+    } = partner::load_look(&map_dir)?;
+    let (cooked, params, macro_tiles) = partner::load_cooked(&map_dir)?;
+    let (mut props, mut prop_materials) = partner::load_props(&map_dir, materials().len())?;
+    // LOOK_R2_BASES=1: stand-in boxes where a partner game places its base buildings and parked
     // vehicles. Off by default: the meshes are not in the drop, and the derived placements
     // (around the team starts) are not where the UE plates show them.
     if std::env::var_os("LOOK_R2_BASES").is_some() {
-        props.extend(do27::load_base_standins(&map_dir, M_HULL)?);
+        props.extend(partner::load_base_standins(&map_dir, M_HULL)?);
     }
     // LOOK_R2_EXTRA_GLTF=<dir>[:<dir>…]: every LOD0 glTF under these content directories as well
     // (e.g. `units`: the match roster a game loads on top of the map), at the map origin —
@@ -338,16 +338,16 @@ fn load_do27_terrain(dir: &std::path::Path, planet: Planet) -> Result<R2Terrain,
             } else {
                 dir.join(extra)
             };
-            for path in do27::lod0_gltfs(&extra) {
-                do27::load_gltf(&path, true, materials().len(), &mut props, &mut prop_materials)?;
+            for path in partner::lod0_gltfs(&extra) {
+                partner::load_gltf(&path, true, materials().len(), &mut props, &mut prop_materials)?;
             }
         }
     }
-    // LOOK_R2_NO_PROPS=1: drop DO27's set-piece meshes (shadow-caster diagnostics).
+    // LOOK_R2_NO_PROPS=1: drop a partner game's set-piece meshes (shadow-caster diagnostics).
     if std::env::var_os("LOOK_R2_NO_PROPS").is_some() {
         props.clear();
     }
-    let cameras = do27::load_cameras(dir)?;
+    let cameras = partner::load_cameras(dir)?;
     if std::env::var_os("LOOK_R2_DEBUG").is_some() {
         let verts: usize = props.iter().map(|m| m.vertices.len()).sum();
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -358,14 +358,14 @@ fn load_do27_terrain(dir: &std::path::Path, planet: Planet) -> Result<R2Terrain,
             }
         }
         eprintln!(
-            "do27 {planet:?}: {} prop meshes, {verts} vertices, bounds {lo} .. {hi}, {} materials",
+            "partner {planet:?}: {} prop meshes, {verts} vertices, bounds {lo} .. {hi}, {} materials",
             props.len(),
             prop_materials.len()
         );
     }
-    let set = do27::load_scatter_set(&map_dir, &layers)?;
-    let library = do27::rock_library(planet, &set);
-    let holes = do27::tunnel_mouths(&map_dir)?;
+    let set = partner::load_scatter_set(&map_dir, &layers)?;
+    let library = partner::rock_library(planet, &set);
+    let holes = partner::tunnel_mouths(&map_dir)?;
     let source = ScatterSource {
         map: std::sync::Arc::new(map.clone()),
         holes: (!holes.is_empty()).then(|| holes.clone()),
@@ -387,8 +387,8 @@ fn load_do27_terrain(dir: &std::path::Path, planet: Planet) -> Result<R2Terrain,
         },
         scatter: Some(scatter),
         impostor_atlas: None,
-        do27: Some(Box::new(Do27Content {
-            map: do27::Do27Map {
+        partner: Some(Box::new(PartnerContent {
+            map: partner::PartnerMap {
                 level,
                 sun,
                 jupiter,
@@ -405,21 +405,21 @@ fn load_do27_terrain(dir: &std::path::Path, planet: Planet) -> Result<R2Terrain,
     })
 }
 
-/// The shot's level on DO27 content: the map's own `level.ron` (planet, sun strength), the
+/// The shot's level on partner content: the map's own `level.ron` (planet, sun strength), the
 /// authored light instead of a clock, Jupiter where the map look puts it, and this module's
-/// look and haze presets with the exposure band set to DO27's authored sun and textures.
+/// look and haze presets with the exposure band set to a partner game's authored sun and textures.
 /// The bands were matched to the UE plates' ground luma on this content (Europa: the
 /// bore_twelve_mid and cockpit ground medians within 5 %; Mars: switchbacks_mid's mean);
-/// the stand-ins' bands do not carry over, because DO27's cooked albedos and 45 / 18 klx
+/// the stand-ins' bands do not carry over, because a partner game's cooked albedos and 45 / 18 klx
 /// suns differ from the stand-ins'.
-pub(crate) fn do27_level(shot: R2Shot, content: &Do27Content) -> LevelSettings {
-    do27_level_with(shot, content, None)
+pub(crate) fn partner_level(shot: R2Shot, content: &PartnerContent) -> LevelSettings {
+    partner_level_with(shot, content, None)
 }
 
-/// [`do27_level`] with an explicit Mars grade. `None` reads `LOOK_R2_MARS_GRADE`.
-pub(crate) fn do27_level_with(
+/// [`partner_level`] with an explicit Mars grade. `None` reads `LOOK_R2_MARS_GRADE`.
+pub(crate) fn partner_level_with(
     shot: R2Shot,
-    content: &Do27Content,
+    content: &PartnerContent,
     grade: Option<MarsGrade>,
 ) -> LevelSettings {
     let mut level = content.map.level.clone();
@@ -428,7 +428,7 @@ pub(crate) fn do27_level_with(
         Planet::Mars => {
             level.atmosphere.haze = switchbacks_haze();
             // Round 6, after terrain round 5 (ground at its authored reflectance): the lit sand
-            // matches the plates' (p80 ≈ 205–220) at EV100 ≈ 11.2. DO27's authored 12.8
+            // matches the plates' (p80 ≈ 205–220) at EV100 ≈ 11.2. A partner game's authored 12.8
             // (12.5 with its trim) prints every plate but dusk 19–64 % darker in Regia Engine.
             // On the real layers a milder grade: 6200 K + tint 0.2 keeps the shadows the
             // plates' warm orange-brown (hue 20–22°, saturation 0.74–0.77; UE 21–23°,
@@ -650,7 +650,7 @@ fn scatter_for(planet: Planet, terrain: &R2Terrain) -> Result<ScatterField, Look
     .map_err(regia_terrain::TerrainError::from)?)
 }
 
-/// The four-layer photoreal stack per planet (the `terrain_lab --do27-look` stand-in's):
+/// The four-layer photoreal stack per planet (the `terrain_lab --partner-look` stand-in's):
 /// textured layers whose `albedo` is a tint, height blending, triplanar cliffs.
 fn photoreal_layers(planet: Planet, map: &TerrainMap) -> TerrainLayers {
     let (lo, hi) = map.min_max_height();
@@ -679,7 +679,7 @@ fn photoreal_layers(planet: Planet, map: &TerrainMap) -> TerrainLayers {
         Planet::Europa => vec![
             // The Snow bake averages ≈ 0.9 linear, so a 0.56 tint gives ≈ 0.50 reflectance:
             // the UE plates' mid-grey wind-packed ice (0.45–0.55), not fresh snow (0.85+).
-            // This diverges from `terrain_lab --do27-look` on purpose (this harness sets the
+            // This diverges from `terrain_lab --partner-look` on purpose (this harness sets the
             // stand-in's tone; `terrain_lab` sets its relief).
             layer(
                 "ice plain",
@@ -858,7 +858,7 @@ fn mesa_terrain(resolution: u32) -> Result<R2Terrain, LookdevError> {
         material,
         scatter: None,
         impostor_atlas: None,
-        do27: None,
+        partner: None,
     })
 }
 
@@ -1037,7 +1037,7 @@ pub fn switchbacks_look() -> LevelLook {
     }
 }
 
-/// The Mars grade variant `do27_level` applies on DO27's Switchbacks shots.
+/// The Mars grade variant `partner_level` applies on a partner game's Switchbacks shots.
 /// `LOOK_R2_MARS_GRADE=nasa` selects [`MarsGrade::Nasa`], `nasa_dark` [`MarsGrade::NasaDark`];
 /// anything else (or unset) keeps [`MarsGrade::Ue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1496,7 +1496,7 @@ fn tunnel_props(origin: Vec3, forward: Vec3) -> (Vec<LabMesh>, SdfScene) {
     (out, sdf)
 }
 
-/// A hangar-sized set piece (a stand-in of DO27's base/borehole buildings): a long hall,
+/// A hangar-sized set piece (a stand-in of a partner game's base/borehole buildings): a long hall,
 /// a roof block, a door recess.
 fn hangar_props(ground: Vec3, forward: Vec3) -> Vec<LabMesh> {
     vec![
@@ -1567,7 +1567,7 @@ pub struct ShotCapture<'a> {
     pub map: &'a TerrainMap,
     /// Its splat layers.
     pub layers: &'a TerrainLayers,
-    /// The DO27 map directory when the shot renders DO27's content.
+    /// The partner map directory when the shot renders a partner game's content.
     pub map_dir: Option<std::path::PathBuf>,
     /// With GPU probes on: the frame's half-resolution screen lookup (width, height, texels).
     pub probe_screen: Option<(u32, u32, Vec<regia_render::DdgiScreenTexel>)>,
@@ -1689,7 +1689,7 @@ pub fn render_shot_with(
     render_shot_inner(device, planets, shot, options, camera, hero, hook, None)
 }
 
-/// [`render_shot`] with a DO27 effect ([`crate::fx::FxInsert`]) on the ground under the
+/// [`render_shot`] with a partner game effect ([`crate::fx::FxInsert`]) on the ground under the
 /// shot's look-at point, simulated over the shot's frames and captured on the last.
 ///
 /// # Errors
@@ -1714,7 +1714,7 @@ pub fn render_fx_shot(
     )
 }
 
-/// [`render_hero`] with a DO27 effect ([`crate::fx::FxInsert`], usually scripted): DO27 meshes
+/// [`render_hero`] with a partner game effect ([`crate::fx::FxInsert`], usually scripted): partner meshes
 /// and their camera, and the effect simulated over the shot's frames.
 ///
 /// # Errors
@@ -1752,17 +1752,17 @@ fn render_shot_inner(
     mut fx: Option<&mut crate::fx::FxInsert>,
 ) -> Result<(Vec<u8>, R2Frame), LookdevError> {
     let scene = planets.get(shot.planet(), options.terrain_resolution)?;
-    let do27 = scene.do27.as_deref();
-    // LOOK_R2_DO27_RAW=1: DO27's own level exactly as migrated (no look, haze or sky body of
+    let partner = scene.partner.as_deref();
+    // LOOK_R2_PARTNER_RAW=1: a partner game's own level exactly as migrated (no look, haze or sky body of
     // this module), with the map look's authored sun, to check the engine's defaults.
-    let raw_do27 = std::env::var_os("LOOK_R2_DO27_RAW").is_some();
-    let mut level = match do27 {
-        Some(c) if raw_do27 => c.map.level.clone(),
-        Some(c) => do27_level(shot, c),
+    let raw_partner = std::env::var_os("LOOK_R2_PARTNER_RAW").is_some();
+    let mut level = match partner {
+        Some(c) if raw_partner => c.map.level.clone(),
+        Some(c) => partner_level(shot, c),
         None => shot_level(shot),
     };
-    let do27_camera = do27.and_then(|c| c.cameras.get(shot.name()).copied());
-    let do27_sun = do27.map(|c| {
+    let partner_camera = partner.and_then(|c| c.cameras.get(shot.name()).copied());
+    let partner_sun = partner.map(|c| {
         let mut sun = c.map.sun;
         // The plates' sun by default (a fair side by side); LOOK_R2_AUTHORED_SUN=1 keeps the
         // map look's direction, LOOK_R2_SUN=<elevation°>,<azimuth°> sets one.
@@ -1772,17 +1772,17 @@ fn render_shot_inner(
                 v.split_once(',')
                     .and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))
             })
-            .unwrap_or_else(|| crate::do27::plate_sun(shot.planet()));
-        // DO27's map look now carries the plate angles (35°/148°, 24°/185°); the override
+            .unwrap_or_else(|| crate::partner::plate_sun(shot.planet()));
+        // a partner game's map look now carries the plate angles (35°/148°, 24°/185°); the override
         // stays for older drops (LOOK_R2_PLATE_SUN=1) and LOOK_R2_SUN.
         if (std::env::var_os("LOOK_R2_PLATE_SUN").is_some() || std::env::var_os("LOOK_R2_SUN").is_some())
-            && !raw_do27
+            && !raw_partner
         {
-            sun.toward = crate::do27::sun_toward(el, az);
+            sun.toward = crate::partner::sun_toward(el, az);
         }
         sun
     });
-    let do27_props = do27.map(|c| (c.map.props.clone(), c.map.prop_materials.clone()));
+    let partner_props = partner.map(|c| (c.map.props.clone(), c.map.prop_materials.clone()));
     if let Some(density) = camera.haze_density {
         level.atmosphere.haze.density = density;
     }
@@ -1799,7 +1799,7 @@ fn render_shot_inner(
     if let Some(pitch) = camera.pitch {
         spec.pitch = pitch;
     }
-    let toward_sun = do27_sun.map_or_else(|| sun_dir(shot), |s| Vec3::from_array(s.toward));
+    let toward_sun = partner_sun.map_or_else(|| sun_dir(shot), |s| Vec3::from_array(s.toward));
     let mut heading = yaw_dir(sun_azimuth(toward_sun) + spec.yaw_from_sun);
     if shot == R2Shot::TunnelInterior {
         // The cut runs along a world axis so its SDF boxes are exact AABBs.
@@ -1863,7 +1863,7 @@ fn render_shot_inner(
     let mut target = eye + look * 100.0;
     let mut eye = eye;
     let mut fov_y = spec.fov_y_deg.to_radians();
-    if let Some(cam) = do27_camera {
+    if let Some(cam) = partner_camera {
         // The plate camera and the map's own set pieces replace the stand-in framing.
         eye = Vec3::from_array(cam.eye);
         target = Vec3::from_array(cam.target);
@@ -1871,7 +1871,7 @@ fn render_shot_inner(
         meshes.clear();
         interior_scene = None;
     }
-    if let Some((props, _)) = &do27_props {
+    if let Some((props, _)) = &partner_props {
         meshes.extend(props.iter().cloned());
     }
     // LOOK_R2_LOOK_AT=ex,ey,ez,tx,ty,tz[,fov°]: an exact camera (evidence shots).
@@ -1897,7 +1897,7 @@ fn render_shot_inner(
         target = Vec3::from_array(h.target);
         fov_y = h.fov_y;
         interior_scene = None;
-        let base = materials().len() + do27_props.as_ref().map_or(0, |(_, m)| m.len());
+        let base = materials().len() + partner_props.as_ref().map_or(0, |(_, m)| m.len());
         meshes.extend(h.meshes.iter().map(|m| LabMesh {
             material: base + m.material,
             ..m.clone()
@@ -1935,7 +1935,7 @@ fn render_shot_inner(
         post.bloom = false;
     }
     // LOOK_R2_LOCAL_EXPOSURE="shadow[,highlight[,detail]]": local exposure contrasts (a level
-    // look's `local_exposure`), e.g. DO27's `0.75` shadows.
+    // look's `local_exposure`), e.g. A partner game's `0.75` shadows.
     if let Ok(v) = std::env::var("LOOK_R2_LOCAL_EXPOSURE") {
         let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         if let Some(&shadow) = f.first() {
@@ -2040,7 +2040,7 @@ fn render_shot_inner(
     let mut ambient_lux = regia_render::Environment::default().ambient_lux;
     let local_lights: Vec<LabLocalLight> = hero.map_or_else(Vec::new, |h| h.lights.clone());
     let mut interiors = Vec::new();
-    if shot == R2Shot::TunnelInterior && do27.is_none() {
+    if shot == R2Shot::TunnelInterior && partner.is_none() {
         // The runtime's interior shade for an eye inside a marked volume (ADR-034):
         // the roofed bore, from the back wall to where the trusses start.
         let right = Vec3::new(-heading.z, 0.0, heading.x);
@@ -2135,7 +2135,7 @@ fn render_shot_inner(
         scene.cdlod.clone(),
         scene.root_level,
     )?;
-    match scene.do27.as_deref() {
+    match scene.partner.as_deref() {
         // Diagnostic: LOOK_R2_NO_ORM=1 drops the layers' ORM maps (scalar roughness, no
         // texture occlusion) to measure their share of the indirect light.
         Some(content) if std::env::var_os("LOOK_R2_NO_ORM").is_some() => {
@@ -2186,21 +2186,21 @@ fn render_shot_inner(
         _ => TerrainRelief::default(),
     };
     // LOOK_R2_LAYER_AO=<strength>: the layers' ORM occlusion strength (1 = as authored).
-    // LOOK_R2_PREVIEW_DO27=1 previews DO27's announced content fixes: layer occlusion at 0.3
-    // here and the Bore Twelve hangar at metallic 0 (`do27::load_gltf`).
+    // LOOK_R2_PREVIEW_PARTNER=1 previews a partner game's announced content fixes: layer occlusion at 0.3
+    // here and the Bore Twelve hangar at metallic 0 (`partner::load_gltf`).
     let mut relief = relief;
     if let Some(k) = std::env::var("LOOK_R2_LAYER_AO")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
     {
         relief.layer_occlusion = k;
-    } else if std::env::var_os("LOOK_R2_PREVIEW_DO27").is_some() {
+    } else if std::env::var_os("LOOK_R2_PREVIEW_PARTNER").is_some() {
         relief.layer_occlusion = 0.3;
     }
     draw.set_relief(relief);
-    // DO27's tunnel mouths are cut through the terrain (LOOK_R2_NO_HOLES=1: uncut, the
+    // a partner game's tunnel mouths are cut through the terrain (LOOK_R2_NO_HOLES=1: uncut, the
     // before of the terrain-holes evidence).
-    if let Some(content) = scene.do27.as_deref()
+    if let Some(content) = scene.partner.as_deref()
         && std::env::var_os("LOOK_R2_NO_HOLES").is_none()
     {
         draw.set_holes(Some(&content.map.holes));
@@ -2298,9 +2298,9 @@ fn render_shot_inner(
     // `LOOK_R2_GI_ALBEDO=cpu`: the probes see the CPU reconstruction of the ground albedo (the
     // layer stack × macro albedo; rounds 1-2) instead of the shader bake.
     if cpu_gi_albedo
-        && scene.do27.is_some()
-        && let Some(map_dir) =
-            crate::do27::content_dir().map(|d| d.join("maps").join(crate::do27::map_name(shot.planet())))
+        && scene.partner.is_some()
+        && let Some(map_dir) = crate::partner::content_dir()
+            .map(|d| d.join("maps").join(crate::partner::map_name(shot.planet())))
         && let Ok(albedo) = crate::pt_plates::terrain_albedo(&scene.map, &scene.layers, Some(&map_dir), 512)
     {
         draw.set_gi_albedo_map(Some(&regia_terrain::Rgba8Image {
@@ -2358,15 +2358,15 @@ fn render_shot_inner(
         ambient_lux,
         double_sided: false,
         post: Some(post),
-        // The level clock overrides the direction and strength; DO27 maps author the light.
-        directional: match do27_sun {
+        // The level clock overrides the direction and strength; partner maps author the light.
+        directional: match partner_sun {
             Some(sun) => DirectionalLightUniform::new((-toward_sun).to_array(), sun.color, sun.lux),
             None => DirectionalLightUniform::new((-toward_sun).to_array(), [1.0, 0.95, 0.9], 50_000.0),
         },
         local_lights,
         materials: {
             let mut all = materials();
-            if let Some((_, extra)) = &do27_props {
+            if let Some((_, extra)) = &partner_props {
                 all.extend(extra.iter().cloned());
             }
             if let Some(h) = hero {
@@ -2466,7 +2466,7 @@ fn render_shot_inner(
             h.heat(&device.device, &device.queue);
         }
         if let Some(fx) = fx.as_deref_mut() {
-            // On the ground under the look-at point (the DO27 FX cameras aim 2.5 m above it).
+            // On the ground under the look-at point (the partner game FX cameras aim 2.5 m above it).
             let origin = Vec3::new(
                 lab.target[0],
                 scene.height_at(lab.target[0], lab.target[2]),
@@ -2592,11 +2592,11 @@ fn render_shot_inner(
             renderer.render_offscreen(device, &direct)?;
             renderer.set_ddgi_enabled(probes);
             let hdr_direct = renderer.take_hdr_capture(device)?.ok_or_else(missing)?;
-            let map_dir = do27
+            let map_dir = partner
                 .is_some()
                 .then(|| {
-                    crate::do27::content_dir()
-                        .map(|d| d.join("maps").join(crate::do27::map_name(shot.planet())))
+                    crate::partner::content_dir()
+                        .map(|d| d.join("maps").join(crate::partner::map_name(shot.planet())))
                 })
                 .flatten();
             (hook.run)(ShotCapture {
@@ -2752,9 +2752,9 @@ fn render_shot_inner(
             None => println!("  meter {}: no histogram sample yet", shot.name()),
         }
     }
-    if do27_sun.is_some() {
-        // The sim frame is left-handed: reflect once, at the image (see `crate::do27`).
-        crate::do27::mirror_columns(&mut pixels, options.width);
+    if partner_sun.is_some() {
+        // The sim frame is left-handed: reflect once, at the image (see `crate::partner`).
+        crate::partner::mirror_columns(&mut pixels, options.width);
     }
     Ok((
         pixels,

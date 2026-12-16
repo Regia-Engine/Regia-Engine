@@ -3,11 +3,11 @@
 //!
 //! Change tracking reads the ECS change ticks: a feed pass marks every entity of the open level
 //! whose components changed (or were added) since the previous pass, every entity added or
-//! removed since then (by guid), and the header when [`LevelSettings`] or [`LevelLayers`]
-//! changed. A prefab-internal entity marks its instance root (the record that holds its
-//! overrides). The pass runs each frame the undo history changed (a push, an undo or a redo; so
-//! an undo dirties exactly what it put back), and once more right before a save, so an edit that
-//! bypassed the history is never lost.
+//! removed since then (by guid), and the header when [`LevelSettings`], [`LevelLayers`] or
+//! [`LevelEffectInputs`] changed. A prefab-internal entity marks its instance root (the record
+//! that holds its overrides). The pass runs each frame the undo history changed (a push, an undo
+//! or a redo; so an undo dirties exactly what it put back), and once more right before a save,
+//! so an edit that bypassed the history is never lost.
 //!
 //! [`crate::level_io::save_level_file`] writes a directory-form level with
 //! `write_level_dir_dirty` when the tracking is complete for that path: the level was opened
@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use regia_core::id::Guid;
 use regia_ecs::ecs::change_detection::Tick;
 use regia_ecs::prelude::*;
+use regia_scene::effect_inputs::LevelEffectInputs;
 use regia_scene::layers::LevelLayers;
 use regia_scene::level::{LevelId, LevelMember, LevelSettings};
 use regia_scene::level_dir::LevelDirtyTracker;
@@ -141,6 +142,8 @@ pub fn feed_level_dirty(world: &mut World) {
     let header = [
         world.get_resource_change_ticks::<LevelSettings>(),
         world.get_resource_change_ticks::<LevelLayers>(),
+        // Placed effect-input overrides live in the header resource, not on an entity.
+        world.get_resource_change_ticks::<LevelEffectInputs>(),
     ]
     .into_iter()
     .flatten()
@@ -627,6 +630,56 @@ mod tests {
             .expect("dirty");
         assert!(set.header);
         assert!(set.entities.is_empty(), "{set:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A placed effect-input edit changes only the header resource. The next history pass marks
+    /// `level.ron`, and the directory save writes the record there.
+    #[test]
+    fn a_placed_effect_input_change_rewrites_the_level_directory_header() {
+        use regia_scene::effect_inputs::{
+            EffectInputOverrides, LevelEffectInputs, SavedEffectInput, SavedEffectInputKind,
+        };
+        let root = regia_test_utils::unique_temp_dir("level-effect-inputs-header");
+        let dir = level_dir(&root);
+        let mut app = App::new();
+        app.add_plugins(regia_scene::ScenePlugin);
+        app.insert_resource(UndoStack::new());
+        let open = crate::level_io::open_level_file(app.world_mut(), &dir).expect("open");
+        app.world_mut().insert_resource(open.clone());
+        app.world_mut()
+            .get_resource_or_insert_with(LevelEffectInputs::default)
+            .upsert_editor_copy(
+                "vfx/fountain.vfx.ron",
+                EffectInputOverrides {
+                    applied: vec![SavedEffectInput {
+                        name: "rate".into(),
+                        kind: SavedEffectInputKind::Float,
+                        number: 6.0,
+                        color: [0.0; 4],
+                        curve: Vec::new(),
+                    }],
+                    orphans: Vec::new(),
+                },
+            );
+        // The history pass runs before save and must not consume the header change.
+        app.world_mut().resource_mut::<UndoStack>().mark_dirty();
+        feed_on_history_change(app.world_mut());
+        let set = app
+            .world()
+            .resource::<LevelDirtyTracker>()
+            .get(&dir)
+            .cloned()
+            .expect("dirty");
+        assert!(set.header, "the effect-input resource dirties level.ron");
+        assert!(set.entities.is_empty(), "{set:?}");
+        crate::level_io::save_level_file(app.world_mut(), &open, &dir).expect("save");
+        let (saved, _) = regia_scene::level_dir::read_level_dir(&dir).expect("read");
+        let level = LevelEffectInputs::from_scene(&saved)
+            .expect("header kept the overrides")
+            .expect("parses");
+        let copy = level.editor_copy("vfx/fountain.vfx.ron").expect("copy");
+        assert!((copy.overrides.applied[0].number - 6.0).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -48,7 +48,7 @@ fn adopted_pipelines_skip_first_frame_creates_and_keep_pixels() {
     );
     assert!(
         !runtime.adopt_warm_pipelines(&mut FrameRenderer::new()),
-        "a renderer that has pipelines never adopts again"
+        "an empty renderer contributes no warmed pipelines"
     );
     let before = pipelines_created();
     let adopted_pixels = runtime

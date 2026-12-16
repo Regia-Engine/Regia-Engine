@@ -66,16 +66,23 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
     let metal = |id: &str, finish: &str| lib.look(id, Some(finish));
     let tilt = Mat4::from_rotation_x(-tilt_deg.to_radians());
     let mut items = Vec::new();
-    let gem =
-        |cut: CutType, width: f32, mat: LookMaterial, at: Vec3, spin: f32, items: &mut Vec<LookItem>| {
-            let c = GemCut::new(cut, [width * cut.length_to_width(), width]);
-            items.push(LookItem {
-                mesh: c.mesh(),
-                material: mat,
-                model: Mat4::from_translation(at) * tilt * Mat4::from_rotation_z(spin.to_radians()),
-                stone: c.stone_size(),
-            });
-        };
+    let gem = |cut: CutType,
+               width: f32,
+               mat: LookMaterial,
+               at: Vec3,
+               spin: f32,
+               items: &mut Vec<LookItem>|
+     -> Result<(), LookError> {
+        let ratio = cut.length_to_width().unwrap_or(1.0);
+        let c = GemCut::new(cut, [width * ratio, width])?;
+        items.push(LookItem {
+            mesh: c.mesh(),
+            material: mat,
+            model: Mat4::from_translation(at) * tilt * Mat4::from_rotation_z(spin.to_radians()),
+            stone: c.stone_size(),
+        });
+        Ok(())
+    };
     // Row 1: loose faceted stones, every stand-in cut.
     let y1 = 12.0;
     gem(
@@ -85,7 +92,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(-27.0, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     gem(
         CutType::Marquise,
         4.0,
@@ -93,7 +100,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(-16.5, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     gem(
         CutType::Pear,
         4.6,
@@ -101,7 +108,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(-6.5, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     gem(
         CutType::Princess,
         5.0,
@@ -109,7 +116,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(3.0, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     gem(
         CutType::Heart,
         5.6,
@@ -117,7 +124,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(12.5, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     gem(
         CutType::RoundBrilliant,
         5.6,
@@ -125,7 +132,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(22.0, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     gem(
         CutType::RoundBrilliant,
         5.0,
@@ -133,7 +140,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         Vec3::new(30.5, y1, 0.0),
         0.0,
         &mut items,
-    );
+    )?;
     // Row 2: cabochons and opals, and stones set in bezel cups.
     let y2 = 3.0;
     let cab = |d: f32, mat: LookMaterial, at: Vec3, items: &mut Vec<LookItem>| {
@@ -158,7 +165,7 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
                items: &mut Vec<LookItem>|
      -> Result<(), LookError> {
         let d = 5.0;
-        let c = GemCut::new(CutType::RoundBrilliant, [d, d]);
+        let c = GemCut::new(CutType::RoundBrilliant, [d, d])?;
         let place = Mat4::from_translation(at) * tilt;
         items.push(LookItem {
             mesh: LookMesh::bezel_cup(d + 0.8, 0.45, 3.0, 96),
@@ -247,6 +254,67 @@ pub fn look_board(tilt_deg: f32) -> Result<LookScene, LookError> {
         camera: LookCamera {
             eye: Vec3::new(0.0, -1.0, 150.0),
             target: Vec3::new(1.0, -1.0, 0.0),
+            fov_y_deg: 15.5,
+        },
+        items,
+        exposure: 1.0,
+    })
+}
+
+/// The cut board: every stand-in [`CutType`] (all 14 faceted cuts in contract order) plus a
+/// smooth cabochon dome, laid out in three rows of five stones so each outline and facet family
+/// can be inspected side by side.
+pub fn cut_board(tilt_deg: f32) -> Result<LookScene, LookError> {
+    let lib = Library::builtin()?;
+    let tilt = Mat4::from_rotation_x(-tilt_deg.to_radians());
+    let mut items = Vec::new();
+    let palette = [
+        "diamond-white",
+        "sapphire-blue",
+        "ruby-red",
+        "emerald-green",
+        "amethyst",
+        "citrine",
+        "aquamarine",
+        "peridot",
+        "garnet-red",
+        "diamond-white",
+        "sapphire-blue",
+        "emerald-green",
+        "ruby-red",
+        "amethyst",
+    ];
+    let cols = 5usize;
+    let dx = 12.0f32;
+    let dy = 11.5f32;
+    for (idx, cut_type) in CutType::STAND_INS.iter().copied().enumerate() {
+        let col = (idx % cols) as f32;
+        let row = (idx / cols) as f32;
+        let at = Vec3::new((col - 2.0) * dx, (1.0 - row) * dy, 0.0);
+        let ratio = cut_type.length_to_width().unwrap_or(1.0);
+        // Scale elongated cuts down slightly so every stone fits cleanly in its cell.
+        let width = (6.4 / ratio.sqrt()).clamp(3.2, 5.8);
+        let cut = GemCut::new(cut_type, [width * ratio, width])?;
+        let mat = lib.look(palette[idx % palette.len()], None)?;
+        items.push(LookItem {
+            mesh: cut.mesh(),
+            material: mat,
+            model: Mat4::from_translation(at) * tilt,
+            stone: cut.stone_size(),
+        });
+    }
+    // Cell 15 (row 2, col 4): cabochon dome representing `CutType::Cabochon`.
+    let d = 5.6;
+    items.push(LookItem {
+        mesh: LookMesh::cabochon(d, d * 0.33, 64, 20),
+        material: lib.look("garnet-red", None)?.for_cut(false),
+        model: Mat4::from_translation(Vec3::new(2.0 * dx, -dy, 0.0)) * tilt,
+        stone: StoneSize::round(d, d * 0.33),
+    });
+    Ok(LookScene {
+        camera: LookCamera {
+            eye: Vec3::new(0.0, 0.0, 145.0),
+            target: Vec3::ZERO,
             fov_y_deg: 15.5,
         },
         items,

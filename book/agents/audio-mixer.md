@@ -166,7 +166,7 @@ layout, not only the faders.
 |---|---|---|
 | `add` | `bus`, `kind` (`eq`, `low_pass`, `high_pass`, `reverb`, `delay`, `compressor`, `distortion`, `convolution`), `index` (default the end) | Inserts a new effect. |
 | `remove` | `bus`, `index` | Removes the effect. |
-| `move` | `bus`, `index`, `to` | Moves the effect to `to`. |
+| `move` | `bus`, `index`, `to`, `to_bus?` | Moves the effect to `to` on the same bus or on `to_bus`. For a different bus, `to` may equal the destination chain length to append. Both chains change in one undo step. |
 | `bypass` | `bus`, `index`, `bypass` (default true) | Bypasses or re-activates it. |
 | `set_param` | `bus`, `index`, `param` (a name in the effect's `params`), `value` | Sets one parameter (ADR-10275). Consecutive sets of the same parameter merge into one undo step. |
 

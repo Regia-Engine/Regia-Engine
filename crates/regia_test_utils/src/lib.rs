@@ -40,3 +40,5 @@ pub mod tutorial;
 pub mod det_golden;
 // Internal records the public export leaves out: read them, or skip in a public export (ADR-11157).
 pub mod internal_files;
+pub mod replay_fixtures;
+pub use replay_fixtures::replay_fixture_path;

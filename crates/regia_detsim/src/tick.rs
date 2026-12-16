@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/tick.rs, commit f7e8f4740), ADR-8012.
-// Mark: as-is. The constant and the three functions are DO27's bytes; the doc comments name Regia's
-// records instead of DO27's files. `TickRate` is new: a host that runs another rate passes it as a
-// setting (ADR-8012 A-1: DO27's caps become settings), and at 60 Hz it returns the same bits.
 
 //! Single authoritative sim tick rate and `dt`.
 //!

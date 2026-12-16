@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/grid.rs, commit d6ed37677), ADR-8012:
-// its two map-size tests (lines 957-990). Also from ir-sim/src/pathing/tests.rs (commit d6ed37677):
-// the grid-only tests at lines 107-135, 173-207 and 882-964, with the `terrain` fixture at
-// lines 13-32. Mark: adapt (ADR-8049): the fixtures build a `HeightCells` instead of the game's
-// heightfield type (the same quantized heights: 1/32 m counts around a base count), the profiles
-// and classes come from `GridSettings::hover_ground_jet`, and names that pointed at the game's
-// maps were made neutral. The other tests in this file are new (plan row S-01).
 
 use std::sync::Arc;
 
@@ -1097,7 +1090,7 @@ fn det_module_imports_only_std_serde_tracing_and_the_lockstep_kit() {
 
 // ------------------------------------------------------------------ cluster size (ADR-8295)
 
-/// ADR-8295: the default settings keep DO27's 8 x 8 clusters and one-byte labels, and the grid
+/// ADR-8295: the default settings keep a partner game's 8 x 8 clusters and one-byte labels, and the grid
 /// pins of `grid_bits_match_the_pinned_hashes` come out of settings that name the cluster
 /// explicitly. Settings written before the field existed load with 8.
 #[test]

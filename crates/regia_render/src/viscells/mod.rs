@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Indoor occlusion by cells and portals, stages 1 and 2 (`docs/specs/25-sim-bridge-and-do27.md`
+//! Indoor occlusion by cells and portals, stages 1 and 2 (`docs/specs/25-sim-bridge.md`
 //! § 7.7, ADR-7586, ADR-7673).
 //!
 //! A map's `<map>.viscells.ron` ([`VisCells::from_ron`]) lists cells (oriented boxes) and convex

@@ -107,7 +107,7 @@ pub struct BakeGiArgs {
     /// `--check` because `--from-scene --check` owns that name, ADR-417).
     #[arg(long, value_name = "FGIV", conflicts_with_all = ["from_scene", "from_static_meshes", "sample"])]
     pub check_volume: Option<PathBuf>,
-    /// Export a level (or a DO27 bundle) to a `.bake.ron` first (ADR-310).
+    /// Export a level (or a partner game bundle) to a `.bake.ron` first (ADR-310).
     #[command(flatten)]
     pub from_scene: from_scene::FromSceneArgs,
     /// Bake incrementally through a state file (ADR-1094).

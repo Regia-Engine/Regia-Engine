@@ -1,0 +1,22 @@
+// A `.drivers.ron` v2 document (ADR-14432, ANI-02): driver curve with pre/post extrapolation.
+(
+    format_version: 2,
+    twists: [],
+    helpers: [],
+    drivers: [
+        (
+            name: "elbow_bulge",
+            input: JointAngle(joint: "fore", axis: (1.0, 0.0, 0.0)),
+            curve: (
+                keys: [
+                    (location: 0.0, value: 0.0, kind: Linear),
+                    (location: 100.0, value: 1.0, kind: Linear),
+                ],
+                pre: Linear,
+                post: PingPong,
+            ),
+            output: Morph("elbow_bulge"),
+        ),
+    ],
+    correctives: [],
+)

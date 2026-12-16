@@ -4,7 +4,7 @@
 //! The map (`clouds.wgsl` `fs_cloud_shadow_map`) is read by the forward sun term
 //! (`lab_forward.wgsl`), the froxel fog's in-scatter (`volumetric_fog.wgsl`) and the terrain's
 //! shared colour pass; `CloudSettings::overcast_ibl` dims and greys the sky light. All three
-//! switches are off by default, and then the frame is the one before this change: the
+//! switches are off by default, preserving the disabled rendering path: the
 //! `clouds_noon` / `clouds_moved` goldens (`planet_frames.rs`) hold it byte for byte; the test
 //! here checks that the map's size and extent change nothing while the switches are off.
 //!
@@ -211,8 +211,8 @@ fn halves(pixels: &[u8]) -> (f32, f32) {
 /// for its whole body (declared first, so the device drops while it is held).
 static SERIAL_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// With the three switches off the map's size and extent change nothing (the frame is the
-/// pre-lane one, held by the `clouds_noon` golden), and a texture view with the map switches on
+/// With the three switches off the map's size and extent change nothing (the default frame
+/// is held by the `clouds_noon` golden), and a texture view with the map switches on
 /// renders exactly as one with them off (texture views keep clouds off, ADR-184).
 #[test]
 fn switches_off_leave_the_frame_unchanged() {
@@ -491,6 +491,163 @@ fn cloud_shadow_cost_at_1440p() {
             "cloud_shadow_bench {name} {width}x{height} shadows_ms(map) median {:.3} fog_ms median {:.3}",
             median(&mut map_ms),
             median(&mut fog_ms)
+        );
+    }
+}
+
+/// The raw GPU map measures the direct beam independently of sky radiance and exposure.
+/// Full coverage must approach zero within spec 27's 0.03 transmittance bound.
+#[test]
+fn overcast_direct_beam_endpoints_and_partial_cover() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = RenderDevice::headless().expect("required headless adapter");
+    let mut previous = 1.0;
+    for coverage in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let settings = CloudSettings {
+            cloud_type: 0.15,
+            density: 0.06,
+            wind_m_per_s: [0.0; 2],
+            shadow_map: true,
+            ..CloudSettings::coverage_layer(coverage)
+        };
+        let map = regia_render::render_cloud_sun_map(
+            &device,
+            &settings,
+            [0.0, 1.0, 0.0],
+            6_360_000.0,
+            true,
+            32,
+            settings.domain_m / 32.0,
+        )
+        .expect("sun transmittance map");
+        let mean = map.iter().sum::<f32>() / map.len() as f32;
+        eprintln!(
+            "coverage {coverage}: direct beam mean {mean}, range {:?}",
+            map.iter()
+                .fold((1.0_f32, 0.0_f32), |(lo, hi), &v| (lo.min(v), hi.max(v)))
+        );
+        assert!(mean <= previous, "more cover must not increase the direct beam");
+        if coverage == 0.0 {
+            assert!(
+                map.iter().all(|&v| v == 1.0),
+                "clear preserves the direct beam exactly"
+            );
+        } else if coverage == 1.0 {
+            assert!(mean <= 0.03, "closed deck retained {mean} of the direct sun");
+        } else {
+            assert!(mean > 0.0 && mean < 1.0, "partial cover must retain gaps");
+        }
+        previous = mean;
+    }
+}
+
+/// Toggling only the object's sun shadow subtracts sky, IBL and material brightness from
+/// the measurement. The linear-HDR edge energy must follow the direct beam, not exposure.
+/// In the opaque limit the reference beam is zero: spec 27's absolute 0.03 transmittance
+/// allowance becomes at most 3% of the clear shadow contrast at the same geometry.
+#[test]
+fn an_obscuring_deck_removes_the_direct_shadow_edge() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = RenderDevice::headless().expect("required headless adapter");
+    let mut lab = lab(W, H);
+    lab.eye = [0.0, 8.0, 12.0];
+    lab.target = [0.0, 0.0, 0.0];
+    lab.far = 100.0;
+    lab.directional.direction =
+        regia_render::sun_position(&regia_render::TimeOfDay::noon()).travel_direction();
+    for vertex in &mut lab.meshes[0].vertices {
+        vertex.position[0] *= 0.002;
+        vertex.position[2] *= 0.002;
+    }
+    let (mut vertices, indices) = regia_render::box_mesh([1.0; 3]);
+    for vertex in &mut vertices {
+        vertex.position[1] += 1.0;
+    }
+    lab.meshes.push(LabMesh {
+        vertices,
+        indices,
+        material: 0,
+        ..LabMesh::unskinned()
+    });
+    for physical in [false, true] {
+        let mut q = quality(false);
+        q.csm_resolution = 1024;
+        q.physical_atmosphere = physical;
+        q.volumetric_clouds = physical;
+        let mut edge_energy = Vec::new();
+        let mut peak_contrast = Vec::new();
+        for coverage in [0.0, 1.0] {
+            let settings = CloudSettings {
+                coverage,
+                cloud_type: 0.15,
+                density: 0.06,
+                shadow_map: true,
+                wind_m_per_s: [0.0; 2],
+                ..CloudSettings::default()
+            };
+            // The agent check separately verifies that the plain tier supplies this beam.
+            lab.directional.illuminance = if physical {
+                100_000.0
+            } else {
+                100_000.0 * (1.0 - coverage)
+            };
+            let mut pair = Vec::new();
+            for shadows in [false, true] {
+                lab.directional_shadows = shadows;
+                let mut renderer = FrameRenderer::new();
+                renderer.set_ddgi_enabled(Some(false));
+                renderer.set_outdoor(OutdoorParams {
+                    time: physical.then_some(regia_render::TimeOfDay::noon()),
+                    ..outdoor(settings, AtmosphereParameters::earth(), false)
+                });
+                renderer.request_hdr_capture();
+                let image = renderer
+                    .render_offscreen(&device, &lab.as_frame_scene_with_quality(q))
+                    .expect("shadow contrast frame");
+                dump(
+                    &format!("overcast_edge_{physical}_{coverage}_{shadows}"),
+                    &image.pixels,
+                );
+                pair.push(
+                    renderer
+                        .take_hdr_capture(&device)
+                        .expect("HDR readback")
+                        .expect("HDR target"),
+                );
+            }
+            let luma = |rgb: &[f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            let (energy, peak) = pair[0]
+                .rgb
+                .iter()
+                .zip(&pair[1].rgb)
+                .map(|(a, b)| (luma(a) - luma(b)).abs())
+                .fold((0.0_f32, 0.0_f32), |(sum, peak), delta| {
+                    (sum + delta, peak.max(delta))
+                });
+            let mean = pair[0].rgb.iter().map(luma).sum::<f32>() / pair[0].rgb.len() as f32;
+            eprintln!(
+                "physical {physical} cover {coverage}: linear direct shadow-edge energy {energy}, peak contrast {peak}; mean scene luminance {mean}"
+            );
+            edge_energy.push(energy);
+            peak_contrast.push(peak);
+        }
+        assert!(
+            edge_energy[0] > 0.0,
+            "fixture must show a clear-sun object shadow"
+        );
+        assert!(
+            edge_energy[1] / edge_energy[0] <= 0.03,
+            "physical {physical}: closed-deck shadow retained {} of clear edge energy",
+            edge_energy[1] / edge_energy[0]
+        );
+        assert!(
+            peak_contrast[1] / peak_contrast[0] <= 0.03,
+            "physical {physical}: closed-deck shadow retained {} of peak clear contrast",
+            peak_contrast[1] / peak_contrast[0]
         );
     }
 }

@@ -4,6 +4,10 @@ The protocol runs the game deterministically for you: pause, step exact frames, 
 verify the world with predicates (`play.wait_until`) and assertions (`play.expect`). This is how
 engine milestones verify themselves.
 
+This page tests the running game. To test an editor panel itself (find a button by its spoken
+name, click it, check what the panel did), see [Writing editor UI tests with
+egui_kittest](editor-ui-tests.md).
+
 ## Deterministic play
 
 - `play.pause` / `play.resume` — freeze or unfreeze game time (frames keep rendering).
@@ -191,7 +195,7 @@ Inject raw input events and/or action values (deterministic, replayable).
 
 | Param | Type | Required | Default and limit |
 |---|---|---|---|
-| `events` | array | no | Raw events: { type: key/mouse_button/cursor/wheel/touch/back/gamepad_button/gamepad_axis/gamepad_connect/gamepad_disconnect, ... }. |
+| `events` | array | no | Raw events: { type: key/mouse_button/cursor/wheel/touch/back/gamepad_button/gamepad_axis/gamepad_connect/gamepad_disconnect/gamepad_gyro, ... }. |
 | `actions` | array | no | { action, value, at_frame?, duration_frames? } — values: number, [x,y(,z)] or {x,y,z}. |
 
 Result: `{ injected, scheduled, frame }`.
@@ -207,6 +211,7 @@ the device id `regia_agent::INJECTED_PAD_DEVICE + pad`, read through `regia_inpu
 | `gamepad_axis` | `axis` (`LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, `LeftTrigger`, `RightTrigger`, `DPadX`, `DPadY`), `value` (required; triggers 0..=1, the rest -1..=1, stick y up is +1). |
 | `gamepad_connect` | `name` (default `gamepad`). |
 | `gamepad_disconnect` | none. |
+| `gamepad_gyro` | `yaw`, `pitch`, `roll` (rad/s, default 0, each within -100..=100: yaw positive turning right, pitch positive when the far edge rises, roll positive when the right side dips), `up` (optional `[x, y, z]` in the pad frame, pointing away from the ground; not all zero). The pad holds the reading until the next one, so send one per frame while it turns and a still one (all rates 0) to stop. |
 
 A bad field is `F0003` and the batch writes nothing. A gamepad event in an app without `regia_input::InputPlugin`
 is `play_inject_no_gamepads` (no window is needed for gamepad events). The editor's Game tabs forward the
@@ -214,6 +219,12 @@ machine's pads this way (`book/agents/pie-net.md` § Game tabs).
 
 ```json
 play.inject_input {"events": [{"type": "gamepad_connect", "pad": 0, "name": "pad"}, {"type": "gamepad_button", "pad": 0, "button": "South", "state": "pressed"}, {"type": "gamepad_axis", "pad": 0, "axis": "LeftStickX", "value": 0.5}]}
+```
+
+A `gamepad_gyro` event drives `InputSource::GamepadGyro` bindings (see [Input (agents)](input.md#gyro-aiming)):
+
+```json
+play.inject_input {"events": [{"type": "gamepad_gyro", "pad": 0, "yaw": 1.0, "pitch": 0.0, "roll": 0.0, "up": [0.0, 0.0, 1.0]}]}
 ```
 
 A key event may set `scancode` (a physical key: a non-negative integer that fits in `u32`). The player sees `physical_key` `scancode:N` and an empty `logical_key`. A scancode together with non-empty `text` is `play_gate_text` and that batch writes nothing. A key that omits `scancode` still uses `key`. An omitted `text` on that name copies the name into `logical_key`.

@@ -173,6 +173,12 @@ use crate::bits::DecodeError;
 pub use crate::session::TimeoutPolicy;
 use crate::wire::WireError;
 
+/// The log target of the per-tick hash lines a seat or host writes when
+/// [`LockstepSeat::set_tick_hash_log`] / [`LockstepHost::set_tick_hash_log`] is on: one INFO event
+/// per live hashed tick with the fields `tick` and `hash` (the vote hash, 16 lower-case hex
+/// digits), plus `seat` on a seat. `regia net desync-bisect` reads them from each seat's log.
+pub const TICK_HASH_LOG_TARGET: &str = "regia::net::tick_hash";
+
 /// A seat of a lockstep match: a slot a player's inputs are listed under, independent of the
 /// connection that carries them. Frames list seats in ascending order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -460,7 +466,9 @@ pub struct LockstepConfig {
     pub tie_policy: TiePolicy,
     /// Ties resolved by `tie_policy` before the match is reported unresolved.
     pub max_tie_resyncs: u32,
-    /// Most ticks a seat stamps ahead of the frame delay under [`DelayPolicy::PerSeat`].
+    /// Most ticks a seat stamps ahead of the frame delay under [`DelayPolicy::PerSeat`], or under
+    /// rollback with [`Self::rollback_seat_lead`]. At most `max_delay_ticks`, plus twice the
+    /// rollback window with `rollback_seat_lead`.
     pub max_extra_lead_ticks: u16,
     /// What a seat without an input for a tick steps with.
     pub missing_input: MissingInputPolicy,
@@ -480,6 +488,17 @@ pub struct LockstepConfig {
     /// `false` keeps the pure two-window hold for every live seat (every seat waits for the slowest,
     /// as a 1v1 game may prefer). No effect in strict mode.
     pub release_slow_seat_hold: bool,
+    /// Under rollback with [`DelayPolicy::Shared`]: a seat whose median input arrives more than
+    /// the window late (the host no longer holds frames for it, `release_slow_seat_hold`) and
+    /// whose clock sync has no room left stamps its inputs ahead of the frame delay, up to
+    /// `max_extra_lead_ticks` (raise it for links past the default's reach), so they reach the
+    /// host before their frames again instead of being merged late (ADR-8855, ADR-14246). The
+    /// seat pays for its own link in local input latency, as it does when its inputs are merged
+    /// late, but on a steady schedule; the other seats see its inputs on time. `false` (the
+    /// default) keeps the frame delay alone. No effect in strict mode or under
+    /// [`DelayPolicy::PerSeat`], which steers a lead of its own. The host's status reports the
+    /// lead as [`SeatLockstepStatus::extra_lead_ticks`].
+    pub rollback_seat_lead: bool,
 }
 
 impl Default for LockstepConfig {
@@ -512,6 +531,7 @@ impl Default for LockstepConfig {
             resume_window_ms: 120_000,
             mode: LockstepMode::Strict,
             release_slow_seat_hold: true,
+            rollback_seat_lead: false,
         }
     }
 }
@@ -563,9 +583,23 @@ impl LockstepConfig {
         self.datagram_budget_bytes = self.datagram_budget_bytes.clamp(128, 60_000);
         self.max_input_bytes = self.max_input_bytes.clamp(1, 60_000);
         self.mode = self.mode.sanitized();
-        // A rollback seat stamps up to its window past the frames it has.
+        // A rollback seat lead covers what the host's two-window hold would have (ADR-8361).
+        let lead_cap = if self.rollback_seat_lead_on() {
+            self.max_delay_ticks
+                .saturating_add(self.mode.window_ticks().saturating_mul(2))
+        } else {
+            self.max_delay_ticks
+        };
+        self.max_extra_lead_ticks = self.max_extra_lead_ticks.min(lead_cap);
+        // A rollback seat stamps up to its window past the frames it has, and with
+        // `rollback_seat_lead` its lead past that.
+        let seat_lead = if self.rollback_seat_lead_on() {
+            usize::from(self.max_extra_lead_ticks)
+        } else {
+            0
+        };
         self.input_buffer_ticks = self.input_buffer_ticks.clamp(
-            usize::from(self.max_delay_ticks) + usize::from(self.mode.window_ticks()) + 2,
+            usize::from(self.max_delay_ticks) + usize::from(self.mode.window_ticks()) + seat_lead + 2,
             4_096,
         );
         self.frame_log_ticks = self.frame_log_ticks.clamp(64, 1 << 20);
@@ -574,12 +608,17 @@ impl LockstepConfig {
             // 24 intervals, twice with a self-check round, stay under the quorum's open checkpoints.
             self.vote_deadline_ticks = self.vote_deadline_ticks.min(self.hash_every.saturating_mul(24));
         }
-        self.max_extra_lead_ticks = self.max_extra_lead_ticks.min(self.max_delay_ticks);
         self.timeout = self.timeout.sanitized();
         // At least two frames per application frame: a catch-up has to outrun the live edge.
         self.catchup_steps_per_frame = self.catchup_steps_per_frame.clamp(2, 10_000);
         self.resume_window_ms = self.resume_window_ms.min(3_600_000);
         self
+    }
+
+    /// Whether a seat steers its own lead under rollback ([`Self::rollback_seat_lead`]): the flag,
+    /// in rollback mode, under [`DelayPolicy::Shared`].
+    pub(crate) fn rollback_seat_lead_on(&self) -> bool {
+        self.rollback_seat_lead && self.mode.window_ticks() > 0 && self.delay_policy == DelayPolicy::Shared
     }
 
     /// Length of one tick, microseconds.
@@ -697,7 +736,8 @@ pub struct SeatLockstepStatus {
     pub loss_run_p99: u32,
     /// The delay this seat alone would need, ticks; `None` without samples.
     pub delay_need_ticks: Option<u16>,
-    /// Ticks the seat stamps ahead of the frame delay ([`DelayPolicy::PerSeat`]).
+    /// Ticks the seat stamps ahead of the frame delay ([`DelayPolicy::PerSeat`], or a rollback
+    /// seat lead: [`LockstepConfig::rollback_seat_lead`]); 0 otherwise.
     pub extra_lead_ticks: u16,
     /// State transfers ordered for the seat.
     pub resyncs: u32,

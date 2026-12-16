@@ -222,6 +222,9 @@ pub(crate) struct PrepassOcclusion {
     pub(crate) scratch: Vec<OcclusionInstance>,
     history: Option<History>,
     count: u32,
+    /// Of the last frame's `count` entries, the trailing ones that only test a bound and are
+    /// never drawn (blended draws, ADR-10182 (5)); the counters leave them out.
+    pub(crate) tested_only: u32,
     /// The last recorded frame ran phase 2.
     ran_phase2: bool,
     pub(crate) stats: PrepassOcclusionStats,
@@ -705,12 +708,14 @@ impl PrepassOcclusion {
         let (Some(phase1), Some(phase2)) = (self.phase1.as_ref(), self.phase2.as_ref()) else {
             return Ok(None);
         };
-        if self.count == 0 {
+        // Depth instances only: the test-only entries sit after them.
+        let depth = self.count.saturating_sub(self.tested_only);
+        if depth == 0 {
             return Ok(Some(PrepassOcclusionCounters::default()));
         }
-        let first = read_instance_counts(device, phase1, self.count)?;
+        let first = read_instance_counts(device, phase1, depth)?;
         let second = if self.ran_phase2 {
-            read_instance_counts(device, phase2, self.count)?
+            read_instance_counts(device, phase2, depth)?
         } else {
             vec![0; first.len()]
         };

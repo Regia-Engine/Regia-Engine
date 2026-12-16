@@ -5,15 +5,18 @@
 //! "from asset" seed refuses skinned and morph-target meshes (`model_skinned_refused`).
 
 use regia_asset_pipeline::modeling_document::{
-    MAX_MODELING_NAME_BYTES, MAX_SEED_TRIANGLES, MODELING_DOCUMENT_FORMAT, MODELING_DOCUMENT_FORMAT_VERSION,
-    MODELING_DOCUMENT_SUFFIX, ModelMesh, ModelSeed, ModelWeldedForm, ModelingDocumentError,
-    ModelingDocumentFile, PrimitiveShape, check_export_path, codes, migrate_modeling_document_ron, model_glb,
-    model_material_name, modeling_document_schema_fingerprint, seed_from_gltf, seed_primitive,
+    MAX_MODELING_NAME_BYTES, MAX_SEED_TRIANGLES, MAX_UV_CHANNELS, MODELING_DOCUMENT_FORMAT,
+    MODELING_DOCUMENT_FORMAT_VERSION, MODELING_DOCUMENT_SUFFIX, ModelMesh, ModelSeed, ModelWeldedForm,
+    ModelingDocumentError, ModelingDocumentFile, PrimitiveShape, check_export_path, codes,
+    migrate_modeling_document_ron, model_glb, model_glb_with_uv_channels, model_material_name,
+    modeling_document_schema_fingerprint, seed_from_gltf, seed_from_gltf_with_uv_channels, seed_primitive,
 };
 use regia_gen::edit::EditMesh;
 
-/// The corpus fixture (`format-corpus/modeling-document/v1.ron`).
+/// The v1 corpus fixture (`format-corpus/modeling-document/v1.ron`).
 const V1: &str = include_str!("../../regia_agent/tests/fixtures/format-corpus/modeling-document/v1.ron");
+/// The v2 corpus fixture (`format-corpus/modeling-document/v2.ron`).
+const V2: &str = include_str!("../../regia_agent/tests/fixtures/format-corpus/modeling-document/v2.ron");
 
 /// Every code is lowercase ASCII, digits and `_` (the agent protocol's rule).
 fn assert_code(err: &ModelingDocumentError, want: &str) {
@@ -77,13 +80,13 @@ fn bits(mesh: &ModelMesh) -> (Vec<u32>, Vec<u32>) {
 #[test]
 fn modeling_document_v1_round_trips() {
     assert_eq!(MODELING_DOCUMENT_FORMAT, "modeling-document");
-    assert_eq!(MODELING_DOCUMENT_FORMAT_VERSION, 1);
+    assert_eq!(MODELING_DOCUMENT_FORMAT_VERSION, 2);
     assert_eq!(MODELING_DOCUMENT_SUFFIX, ".model.ron");
 
     let doc = awkward_document();
     let text = doc.to_ron().expect("writes");
     assert!(text.starts_with('('), "{text}");
-    assert!(text.contains("format_version: 1"), "{text}");
+    assert!(text.contains("format_version: 2"), "{text}");
     assert!(!text.contains('\r'));
     let back = ModelingDocumentFile::from_ron(&text).expect("reads back");
     assert_eq!(bits(&back.mesh), bits(&doc.mesh), "every float bit survives");
@@ -95,20 +98,34 @@ fn modeling_document_v1_round_trips() {
     );
     assert_eq!(back.edit_mesh().hash(), doc.edit_mesh().hash());
 
-    // The corpus fixture is canonical: it reads and writes back byte for byte.
-    let fixture = ModelingDocumentFile::from_ron(V1).expect("the corpus fixture reads");
+    // The v2 corpus fixture is canonical: it reads and writes back byte for byte.
+    let fixture_v2 = ModelingDocumentFile::from_ron(V2).expect("the v2 corpus fixture reads");
     assert_eq!(
-        fixture.to_ron().expect("writes"),
-        V1,
-        "the corpus fixture is the canonical text"
+        fixture_v2.to_ron().expect("writes"),
+        V2,
+        "the v2 corpus fixture is the canonical text"
     );
-    assert_eq!(migrate_modeling_document_ron(V1).expect("v1 is current"), V1);
+    assert_eq!(fixture_v2.extra_uvs.len(), 1);
+    assert_eq!(fixture_v2.uv_seams.len(), 2);
+    assert_eq!(migrate_modeling_document_ron(V2).expect("v2 is current"), V2);
+
+    // The frozen v1 corpus fixture migrates cleanly to v2 with empty extra_uvs and uv_seams.
+    let migrated_v1_doc = ModelingDocumentFile::from_ron(V1).expect("v1 migrates on load");
+    assert_eq!(migrated_v1_doc.format_version, 2);
+    assert!(migrated_v1_doc.extra_uvs.is_empty());
+    assert!(migrated_v1_doc.uv_seams.is_empty());
+    let migrated_v1_text = migrate_modeling_document_ron(V1).expect("v1 migrates");
+    assert!(migrated_v1_text.contains("format_version: 2"));
+    assert_eq!(
+        ModelingDocumentFile::from_ron(&migrated_v1_text).expect("migrated reloads"),
+        migrated_v1_doc
+    );
 
     // Unknown fields: top level, inside the mesh and inside a seed variant.
     for (from, to, field) in [
         (
-            "format_version: 1,",
-            "format_version: 1,\n    history: [],",
+            "format_version: 2,",
+            "format_version: 2,\n    history: [],",
             "history",
         ),
         ("positions: [", "normals: [],\n        positions: [", "normals"),
@@ -130,17 +147,17 @@ fn modeling_document_v1_round_trips() {
     }
 
     // A newer version is refused before the body is read (even a body this build cannot parse).
-    let newer = text.replacen("format_version: 1", "format_version: 2", 1);
+    let newer = text.replacen("format_version: 2", "format_version: 3", 1);
     let err = ModelingDocumentFile::from_ron(&newer).expect_err("newer refused");
     assert_code(&err, codes::NEWER_FORMAT);
-    assert!(err.to_string().contains("version 2"), "{err}");
-    let newer_shape = newer.replacen("mesh: (", "mesh_v2: (", 1);
+    assert!(err.to_string().contains("version 3"), "{err}");
+    let newer_shape = newer.replacen("mesh: (", "mesh_v3: (", 1);
     let err = ModelingDocumentFile::from_ron(&newer_shape).expect_err("newer refused first");
     assert_code(&err, codes::NEWER_FORMAT);
     let err = migrate_modeling_document_ron(&newer).expect_err("no migrator from the future");
     assert_code(&err, codes::NEWER_FORMAT);
     // Version 0 was never written.
-    let older = text.replacen("format_version: 1", "format_version: 0", 1);
+    let older = text.replacen("format_version: 2", "format_version: 0", 1);
     let err = ModelingDocumentFile::from_ron(&older).expect_err("v0 refused");
     assert_code(&err, codes::PARSE_FAILED);
     assert!(err.to_string().contains("version 0"), "{err}");
@@ -582,6 +599,8 @@ fn bare_document(seed: ModelSeed, export: Option<String>) -> ModelingDocumentFil
         seed,
         export,
         mesh: ModelMesh::default(),
+        extra_uvs: Vec::new(),
+        uv_seams: Vec::new(),
     }
 }
 
@@ -800,4 +819,59 @@ fn model_export_refuses_an_empty_or_invalid_document_and_bad_paths() {
     ] {
         assert_code(&check_export_path(bad).expect_err(bad), codes::INVALID_INPUT);
     }
+}
+
+/// WLD-19 (ADR-14250): exporting and reopening a mesh with multiple UV channels (`TEXCOORD_0`,
+/// `TEXCOORD_1`, `TEXCOORD_2`) preserves every channel bit-for-bit across primitives and refuses
+/// invalid extra channel lengths, non-finite UVs, missing UV0 or exceeding `MAX_UV_CHANNELS`.
+#[test]
+fn model_export_round_trips_multiple_uv_channels_and_validates_inputs() {
+    let mesh = sparse_slot_mesh();
+    let uv1: Vec<[f32; 2]> = mesh
+        .uvs
+        .iter()
+        .map(|&[u, v]| [u * 0.5 + 0.125, v * 0.5 + 0.25])
+        .collect();
+    let uv2: Vec<[f32; 2]> = mesh
+        .uvs
+        .iter()
+        .enumerate()
+        .map(|(i, &[u, v])| [1.0 - v, u + i as f32 * 0.01])
+        .collect();
+    let bytes = model_glb_with_uv_channels("multi_uv", &mesh, &[uv1.clone(), uv2.clone()]).expect("export");
+    let (dir, path) = write_temp("multi-uv-round-trip", &bytes);
+    let (doc, extra) = seed_from_gltf_with_uv_channels("assets/models/multi_uv.glb", &path).expect("reopen");
+    let _ = std::fs::remove_dir_all(dir);
+
+    let reopened = doc.edit_mesh();
+    assert_eq!(ModelWeldedForm::of(&reopened), ModelWeldedForm::of(&mesh));
+    assert_eq!(extra.len(), 2, "TEXCOORD_1 and TEXCOORD_2 survive");
+    assert_eq!(extra[0].len(), reopened.positions.len());
+    assert_eq!(extra[1].len(), reopened.positions.len());
+    // Re-exporting the reopened mesh with its extra channels produces identical GLB bytes.
+    let bytes_again = model_glb_with_uv_channels("multi_uv", &reopened, &extra).expect("re-export");
+    assert_eq!(bytes_again, bytes, "multi-UV GLB round trip is a fixed point");
+
+    // Validation refusals: wrong length, NaN, missing UV0, too many channels.
+    assert_code(
+        &model_glb_with_uv_channels("short", &mesh, &[vec![[0.0, 0.0]]]).expect_err("short"),
+        codes::INVALID_INPUT,
+    );
+    let mut nan_uv = uv1.clone();
+    nan_uv[0][0] = f32::NAN;
+    assert_code(
+        &model_glb_with_uv_channels("nan", &mesh, &[nan_uv]).expect_err("nan"),
+        codes::INVALID_INPUT,
+    );
+    let mut no_uv0 = mesh.clone();
+    no_uv0.uvs.clear();
+    assert_code(
+        &model_glb_with_uv_channels("no_uv0", &no_uv0, std::slice::from_ref(&uv1)).expect_err("no uv0"),
+        codes::INVALID_INPUT,
+    );
+    let too_many: Vec<Vec<[f32; 2]>> = vec![uv1; MAX_UV_CHANNELS];
+    assert_code(
+        &model_glb_with_uv_channels("too_many", &mesh, &too_many).expect_err("too many"),
+        codes::LIMIT_REACHED,
+    );
 }

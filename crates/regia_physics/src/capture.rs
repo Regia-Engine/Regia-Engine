@@ -594,7 +594,7 @@ impl StepSource for RapierSource<'_> {
     /// Under `phys_v2` the core world owns the contacts and rapier's narrow phase is never
     /// stepped, so the records come from the backend's pair views (the same pairs
     /// `physics.stats` counts).
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     fn visit_contacts(&self, f: &mut dyn FnMut(&ContactRecord)) {
         let world = self.world;
         for pair in world.contact_pair_views() {
@@ -634,7 +634,7 @@ impl StepSource for RapierSource<'_> {
         }
     }
 
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     fn visit_contacts(&self, f: &mut dyn FnMut(&ContactRecord)) {
         let world = self.world;
         for pair in world.narrow_phase.contact_pairs() {

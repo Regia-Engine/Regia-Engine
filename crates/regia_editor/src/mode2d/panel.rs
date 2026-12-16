@@ -140,8 +140,14 @@ fn palette_cell(
     on: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), egui::Sense::click());
+    let scene_path = set.tile(local).and_then(|d| d.scene.as_deref());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, format!("Tile {local}"))
+        let label = if scene_path.is_some() {
+            format!("Tile {local} (scene)")
+        } else {
+            format!("Tile {local}")
+        };
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label)
     });
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -162,6 +168,21 @@ fn palette_cell(
                 );
             }
         }
+        if scene_path.is_some() {
+            let tokens = crate::theme::ui_tokens(ui.ctx());
+            let r = CELL * 0.14;
+            let c = rect.right_bottom() + egui::vec2(-r - 2.0, -r - 2.0);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x, c.y - r),
+                    egui::pos2(c.x + r, c.y),
+                    egui::pos2(c.x, c.y + r),
+                    egui::pos2(c.x - r, c.y),
+                ],
+                tokens.accents.unsaved,
+                egui::Stroke::NONE,
+            ));
+        }
         if on {
             painter.rect_stroke(rect, 0.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
         }
@@ -174,13 +195,24 @@ fn palette_cell(
             );
         }
     }
-    response.on_hover_text(tr!(
-        "ed-mode2d-tile-gid",
-        "{ $name } tile { $local }, gid { $n }",
-        name = set.name,
-        local = local,
-        n = set.first_gid + local
-    ))
+    if let Some(scene) = scene_path {
+        response.on_hover_text(tr!(
+            "ed-mode2d-tile-gid-scene",
+            "{ $name } tile { $local }, gid { $n } — scene { $scene }",
+            name = set.name,
+            local = local,
+            n = set.first_gid + local,
+            scene = scene
+        ))
+    } else {
+        response.on_hover_text(tr!(
+            "ed-mode2d-tile-gid",
+            "{ $name } tile { $local }, gid { $n }",
+            name = set.name,
+            local = local,
+            n = set.first_gid + local
+        ))
+    }
 }
 
 /// The arrow keys of a focused palette cell: the local id the focus moves to (`columns` per row,

@@ -182,6 +182,8 @@ pub(super) struct ProbeBeginFields<'a> {
 pub(super) struct ProbeBeginInputs<'a> {
     /// The local origin in the world-anchored space (`FrameRenderer::origin_offset`).
     pub(super) origin_offset: [f32; 3],
+    /// Linear RGB multiplier on the flat sky (`FrameRenderer::set_ambient_tint`).
+    pub(super) ambient_tint: [f32; 3],
     /// The frame's scene (eye, meshes, ambient, image-based lighting switch).
     pub(super) scene: &'a FrameScene<'a>,
     /// The frame's sun.
@@ -250,6 +252,7 @@ pub(super) fn begin_probes(
         view_pass,
         linear_hdr,
         origin_offset,
+        ambient_tint,
     } = *inputs;
     // The baked volume lights this frame (`baked_on` and its upload went through).
     let mut baked_lit = false;
@@ -271,7 +274,7 @@ pub(super) fn begin_probes(
             sun: directional.color.map(|c| c * directional.illuminance),
             sky_scale: if scene.ibl { crate::SKY_IBL_SCALE } else { 0.0 },
             sky_lod: ddgi.settings.sky_lod,
-            flat_sky: [scene.ambient_lux / std::f32::consts::PI; 3],
+            flat_sky: ambient_tint.map(|t| t * scene.ambient_lux / std::f32::consts::PI),
             fill: fill_light,
             // The plane belongs to the image light: a frame without it traces the flat sky.
             ground: env_ground.filter(|_| scene.ibl),

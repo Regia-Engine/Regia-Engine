@@ -3,9 +3,10 @@
 When a running app panics, the platform panic hook writes a self-contained crash report to
 `logs://crash-<timestamp>.txt` (panic message + backtrace, build identity, OS/GPU facts, the active
 level and frame count, and the last 200 log lines). Pending reports survive restarts; an opt-in
-uploader (`regia_crash::CrashReporter`, umbrella `regia::crash`) can send them to a
-game-configured endpoint. `https://` endpoints need `regia_crash`'s `tls` feature (ureq + rustls);
-without it `https://` is refused. Plain `http://` is sent only when the host string is `localhost`
+uploader (`regia_crash::CrashReporter`, `regia::crash`; the game turns on the one `regia` feature
+`crash`) can send them to a game-configured endpoint. The `crash` feature brings the `https://`
+transport (ureq + rustls); a build that depends on `regia_crash` directly without its `tls` feature
+refuses `https://`. Plain `http://` is sent only when the host string is `localhost`
 (ASCII case-insensitive) or a literal loopback IP such as `127.0.0.1` or `::1`. The name is not
 resolved, so a LAN address of this machine is treated as remote, and `localhost` is treated as local
 even when a resolver would return something else. Any other `http://` host leaves uploads off unless
@@ -65,6 +66,55 @@ Crash reports can contain file paths, GPU/driver strings and log text. Reading t
 `read` permission, but treat their contents as user data: don't post them anywhere the project
 hasn't approved. Sending is the game's choice (the uploader is opt-in and consent-gated); the agent
 protocol only exposes the local copies.
+
+### What a report hides
+
+Before a field is written, a crash report hides, in this order:
+
+1. The game's registered secrets. A game calls `regia::privacy::add_secret` with a session token or
+   a relay key; values shorter than 4 characters are ignored. Each secret is also hidden as `{:?}`
+   and JSON print it (quotes, backslashes and line breaks escaped). Every match is found first and
+   overlapping matches become one `[redacted]`, so two secrets that overlap, or a secret that
+   repeats into itself, leave no fragment behind.
+2. Runs of 64 or more hex digits (a key printed as hex). 63 digits stay.
+3. The code after each prefix the game set with `regia::privacy::set_code_prefixes` (for example
+   the word it prints before an invite code). No prefix is set by default.
+4. 17-digit platform account ids starting `7656119`, shown as `[account-id]`.
+5. The secret values, email addresses and home folder that the report scrubber already hides.
+6. The login name wherever it is a whole folder name in a path (`/home/<name>/`, `C:\Users\<name>\`),
+   shown as `[user]`. Windows spellings match without regard to case; other paths match exactly,
+   so a folder called `malice` stays when the login name is `alice`.
+
+A crash can happen while another thread is registering a secret. The crash path waits at most
+50 ms for the secret list. If it cannot read the list in that time, it hides more instead: every
+word of 12 or more characters that contains a digit is hidden, and the report ends with a
+`[registry busy]` line. A single field (an upload name, a file label) is hidden the same way but
+never gains that line. The relay uploader (`regia_crash`) starts from the same secret list, and its
+`Debug` output shows how many secrets and home folders it holds, never their values.
+
+The same registered secrets are hidden in the unclean-session report, in `logs.triage` results and
+in log-sharing errors, which wait at most 50 ms for the list as a crash does.
+
+### Preview the redaction (`privacy.scrub_preview`)
+
+`privacy.scrub_preview` (MCP tool `privacy_scrub_preview`, `read` permission) runs a text
+through one of the redaction pipelines and returns what a report would keep. The text is never
+written or sent anywhere.
+
+```json
+{ "jsonrpc": "2.0", "id": 4, "method": "privacy.scrub_preview",
+  "params": { "text": "rejoin with tok-hunter2-abc failed", "mode": "crash" } }
+```
+
+| `mode` | Pipeline |
+|---|---|
+| `crash` | a crash-report field (the list above, with the 50 ms bound) |
+| `log` (default) | a feedback bundle's `log_tail.txt` line (the same list, and it waits for the secret list) |
+| `settings` | a feedback bundle's `settings.ron`: in TOML or RON, a key ending in `token`, `secret`, `password`, `key` (and the other secret endings) or containing `webhook` loses its whole value, including triple-quoted and multi-line values. Comments and the other keys stay. |
+
+The reply is `{ text, mode, changed }`, where `changed` is whether anything was hidden. Use it to
+check that a game's `add_secret` and `set_code_prefixes` calls cover what it logs. A missing
+`text` or an unknown `mode` returns invalid params (`F0002`). `text` is limited to 256 KiB.
 
 ## Exits that skip the exit handlers
 

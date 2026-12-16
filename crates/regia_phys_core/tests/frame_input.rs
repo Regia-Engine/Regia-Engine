@@ -277,9 +277,8 @@ fn run_sequence(mode: Mode, mut split: impl FnMut(u64, &mut Vec<f32>)) -> u64 {
     fold
 }
 
-/// ADR-15063. The previous pin named the old inertia association and the inflated
-/// no-hit continuous-collision box. Every target must print the same value.
-const LOCKED_FIXED_STRICT: u64 = 0xbe94_fc84_02f7_37ea;
+/// The fixed-policy frame sequence folds each stepped state, including its contact loads.
+const LOCKED_FIXED_STRICT: u64 = 0xe333_e25b_ab5f_d280;
 
 #[test]
 fn strict_fixed_policy_frame_sequence_is_locked() {

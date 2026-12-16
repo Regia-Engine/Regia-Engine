@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-core/src/replay_library.rs, commit c9513623f), ADR-8012.
 //! A folder of `.lsreplay` files (ADR-8513; adapted, see docs/ported-sources.toml):
 //! list newest first, keep the newest N, import with a SHA-256 duplicate check, export with a
 //! sidecar, damaged files listed apart.

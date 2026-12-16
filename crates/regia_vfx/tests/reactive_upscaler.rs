@@ -84,6 +84,8 @@ fn spark() -> VfxSystemDef {
             bounds: None,
             budget: 4,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "spark".into(),

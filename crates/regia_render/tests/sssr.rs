@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Stochastic screen-space reflections (FidelityFX SSSR port, `sssr.rs`) on Desktop High.
 //!
-//! - `specs/27` § 2.2: a mirror floor under a lit object shows the object. DO27 renders Desktop
+//! - `specs/27` § 2.2: a mirror floor under a lit object shows the object. A partner game renders Desktop
 //!   High at 0.67 (ADR-041), where the older pass is skipped, so the cockpit floor lost it.
 //! - A glossy floor shows a blurred reflection through the denoiser.
 //! - A scene with nothing glossy is unchanged (the pass is skipped), and rough pixels keep the
@@ -88,7 +88,7 @@ fn scene(object: bool, floor_roughness: f32, floor_metallic: f32, rough_sphere: 
     }
 }
 
-/// Desktop High (`scale_permille` 670 is DO27's budget, 1000 the preset) without clouds and fog.
+/// Desktop High (`scale_permille` 670 is a partner game's budget, 1000 the preset) without clouds and fog.
 fn desktop_high(scale_permille: u16) -> FrameQuality {
     let mut q = FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::DesktopHigh));
     q.render_scale_permille = scale_permille;
@@ -556,7 +556,7 @@ fn reflection_creates(events: &[regia_render::FramePathEvent]) -> Vec<String> {
 }
 
 /// A glossy material the CPU check cannot rule out but nothing glossy on screen (a mirror ball
-/// behind the camera, as DO27's ORM-roughness props on a landscape map): the pass goes dormant
+/// behind the camera, as a partner game's ORM-roughness props on a landscape map): the pass goes dormant
 /// after its readbacks see no glossy tile and runs only the probe; a glossy floor coming into
 /// view wakes it within a few frames. Sleeping and waking create nothing: the targets and their
 /// bind groups are kept (ADR-168, `specs/27` § 2.4 zero creates after warm-up).
@@ -590,7 +590,7 @@ fn the_pass_sleeps_without_glossy_pixels_and_wakes_for_them() {
     }
     let awake_bytes = renderer.reflection_target_bytes();
     assert!(awake_bytes > 0, "a glossy frame allocates the targets");
-    // From here on, two sleep/wake cycles (the DO27 chase has one every ~20 s) create nothing,
+    // From here on, two sleep/wake cycles (the partner game chase has one every ~20 s) create nothing,
     // not even the probe's bind group on the first dormant frame (built while awake).
     regia_render::trace_frame_path(true);
     let slept_at = sleep(&mut renderer).expect("the pass went dormant");

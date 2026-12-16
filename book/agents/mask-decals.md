@@ -1,7 +1,7 @@
 # Mask recolor and decal slots
 
 Per-instance recolor and decals on a mesh (`regia_render::mask_decals`, Tincal B7): one material
-and one set of textures, many looks. DO27 uses it for faction colors, chest numbers, callsigns,
+and one set of textures, many looks. A partner game uses it for faction colors, chest numbers, callsigns,
 faction marks and visor tint. An entity without a `MaskDecals` component draws exactly as before.
 
 - **Palette**: `primary`, `secondary`, `trim` multiply the base color where the instance's mask

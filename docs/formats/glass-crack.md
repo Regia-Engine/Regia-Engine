@@ -14,7 +14,7 @@ a **crack mask page** (an RGBA8 mask + an RG8 normal page). Each impact **stamps
 set into that page at the hit point, so cracks move with the vehicle or building. The glass shader
 reads the page; nothing is projected onto the scene.
 
-Two glass types, chosen by `glass_type` (DO27 `spec/glass.md` "Glass types"):
+Two glass types, chosen by `glass_type` (a partner game `spec/glass.md` "Glass types"):
 
 | `glass_type`    | Used for                                   | D1                         | D2                                                 | D3 |
 |-----------------|--------------------------------------------|----------------------------|----------------------------------------------------|----|
@@ -62,7 +62,7 @@ without `normal` derives one from the gradient of R × A at cook time.
 
 - `planar` (default): the page is a planar projection in the instance's mesh-local space, along the
   axis of the smallest bounding-box extent (a window's normal, a canopy's up/out axis), covering the
-  bounding box in the other two axes. Works with any UV layout (DO27 glass has one overlapping UV set).
+  bounding box in the other two axes. Works with any UV layout (a partner game glass has one overlapping UV set).
   Texel size = bbox extent / `page_size`. Curved glass stretches toward grazing angles.
 - `uv0`: the page maps the mesh's first UV set. Use only when that set is non-overlapping and
   roughly uniform in texel density; stamp size then uses the local UV-to-metre scale at the hit
@@ -155,4 +155,4 @@ order with the same seeds, which is byte-identical. Pre-damaged glass in a level
 ## Versioning
 
 `format_version` 1. A later bump adds a step to `migrate_glasscrack` and a `check-formats` entry
-(`format-hashes.ron` key `glasscrack`). Changing a field without a migrator breaks DO27 content.
+(`format-hashes.ron` key `glasscrack`). Changing a field without a migrator breaks partner content.

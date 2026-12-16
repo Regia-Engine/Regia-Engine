@@ -359,6 +359,7 @@ CLOUD_BIG_STEP_RATIO	pub const CLOUD_BIG_STEP_RATIO: f32
 CLOUD_BLOCK	pub const CLOUD_BLOCK: u32
 CLOUD_CURL_STRENGTH	pub const CLOUD_CURL_STRENGTH: f32
 CLOUD_CURL_TILE	pub const CLOUD_CURL_TILE: f32
+CLOUD_DELTA_SHADOW_SCALE	pub const CLOUD_DELTA_SHADOW_SCALE: f32
 CLOUD_DIFFUSION_PHYSICAL	pub const CLOUD_DIFFUSION_PHYSICAL: f32
 CLOUD_DROPLET_ASYMMETRY	pub const CLOUD_DROPLET_ASYMMETRY: f32
 CLOUD_EMPTY_STEPS	pub const CLOUD_EMPTY_STEPS: u32
@@ -409,7 +410,7 @@ CacheResidency impl Debug	derive(Debug)
 CacheResidency impl Default	impl Default for CacheResidency
 CacheResidency impl Eq	derive(Eq)
 CacheResidency impl PartialEq	derive(PartialEq)
-CacheStats	pub struct CacheStats { pub meshes: usize, pub materials: usize, pub pinned: usize, pub resident_bytes: u64, pub budget_bytes: u64, pub mesh_uploads: u64, pub material_uploads: u64, pub meshes_evicted: u64, pub materials_evicted: u64, pub meshes_released: u64 }
+CacheStats	pub struct CacheStats { pub meshes: usize, pub materials: usize, pub pinned: usize, pub resident_bytes: u64, pub budget_bytes: u64, pub mesh_uploads: u64, pub material_uploads: u64, pub meshes_evicted: u64, pub materials_evicted: u64, pub meshes_released: u64, pub unused_pinned_keys: u64 }
 CacheStats impl Clone	derive(Clone)
 CacheStats impl Copy	derive(Copy)
 CacheStats impl Debug	derive(Debug)
@@ -627,7 +628,7 @@ CloudPattern impl Debug	derive(Debug)
 CloudPattern impl Default	derive(Default)
 CloudPattern impl Eq	derive(Eq)
 CloudPattern impl PartialEq	derive(PartialEq)
-CloudSettings	pub struct CloudSettings { pub coverage: f32, pub cloud_type: f32, pub density: f32, pub altitude_bottom: f32, pub altitude_top: f32, pub wind_m_per_s: [f32; 2], pub time_s: f32, pub drift_offset_m: [f32; 2], pub domain_m: f32, pub map_resolution: u32, pub shape_scale_m: f32, pub detail_scale_m: f32, pub steps: u32, pub resolution_divisor: u32, pub pattern: CloudPattern, pub seed: u32, pub shadow_map: bool, pub fog_coupling: bool, pub overcast_ibl: bool, pub shadow_map_size: u32, pub shadow_map_extent_m: f32, pub shadow_map_debug: bool, pub look: crate::cloud_types::CloudLook }
+CloudSettings	pub struct CloudSettings { pub coverage: f32, pub cloud_type: f32, pub density: f32, pub altitude_bottom: f32, pub altitude_top: f32, pub wind_m_per_s: [f32; 2], pub time_s: f32, pub drift_offset_m: [f32; 2], pub domain_m: f32, pub map_resolution: u32, pub shape_scale_m: f32, pub detail_scale_m: f32, pub steps: u32, pub resolution_divisor: u32, pub pattern: CloudPattern, pub seed: u32, pub shadow_map: bool, pub fog_coupling: bool, pub overcast_ibl: bool, pub shadow_map_size: u32, pub shadow_map_extent_m: f32, pub shadow_map_debug: bool, pub look: crate::cloud_types::CloudLook, pub delta_scaled_shadow: bool, pub two_stream_sky: bool }
 CloudSettings impl Clone	derive(Clone)
 CloudSettings impl Copy	derive(Copy)
 CloudSettings impl Debug	derive(Debug)
@@ -837,6 +838,17 @@ CreateRecord.detail	pub detail: CreateDetail
 CreateRecord.kind	pub kind: FramePathKind
 CreateRecord.seq	pub seq: u64
 CreateRecord::label	pub fn label(&self) -> &str
+CsmSplitsError	#[non_exhaustive] pub enum CsmSplitsError { .. }
+CsmSplitsError impl Clone	derive(Clone)
+CsmSplitsError impl Copy	derive(Copy)
+CsmSplitsError impl Debug	derive(Debug)
+CsmSplitsError impl Display	impl Display for CsmSplitsError
+CsmSplitsError impl Error	impl Error for CsmSplitsError
+CsmSplitsError impl PartialEq	derive(PartialEq)
+CsmSplitsError::NotFinite	NotFinite { index: usize }
+CsmSplitsError::NotIncreasing	NotIncreasing { index: usize, value: f32, previous: f32 }
+CsmSplitsError::NotPositive	NotPositive { index: usize, value: f32 }
+CsmSplitsError::TooFar	TooFar { index: usize, value: f32, max: f32 }
 CutExposure	pub enum CutExposure { Snap, Fade }
 CutExposure impl Clone	derive(Clone)
 CutExposure impl Copy	derive(Copy)
@@ -850,11 +862,14 @@ DDGI_UNIFORM_BYTES	pub const DDGI_UNIFORM_BYTES: u64
 DEFAULT_ADAPT_DOWN_SPEED	pub const DEFAULT_ADAPT_DOWN_SPEED: f32
 DEFAULT_ADAPT_UP_SPEED	pub const DEFAULT_ADAPT_UP_SPEED: f32
 DEFAULT_BLOOM_INTENSITY	pub const DEFAULT_BLOOM_INTENSITY: f32
+DEFAULT_FAR_OCCLUDER_BUDGET	pub const DEFAULT_FAR_OCCLUDER_BUDGET: usize
 DEFAULT_LOOK_CONTRAST	pub const DEFAULT_LOOK_CONTRAST: f32
 DEFAULT_LOOK_SATURATION	pub const DEFAULT_LOOK_SATURATION: f32
 DETAIL_WORLD_XZ_FLAG	pub const DETAIL_WORLD_XZ_FLAG: u32
 DEVICE_LOST_EXIT_CODE	pub const DEVICE_LOST_EXIT_CODE: u8
 DRAW_RECORD_PASSES	pub const DRAW_RECORD_PASSES: &[(&str, &str)]
+DX12_COLD_CACHE_DXC_ESTIMATE_SECS	pub const DX12_COLD_CACHE_DXC_ESTIMATE_SECS: u32
+DX12_COLD_CACHE_FXC_ESTIMATE_SECS	pub const DX12_COLD_CACHE_FXC_ESTIMATE_SECS: u32
 DdgiPyramidStats	pub struct DdgiPyramidStats { pub full_texels: u64, pub full_rebuilds: u64, pub regional_rebuilds: u64, pub texels_reduced: u64, pub last_texels: u64 }
 DdgiPyramidStats impl Clone	derive(Clone)
 DdgiPyramidStats impl Copy	derive(Copy)
@@ -947,7 +962,7 @@ DebugView impl Resource	derive(Resource)
 DebugView::is_supported	pub fn is_supported(_: DebugViewMode) -> bool
 DebugView::mode_from_name	pub fn mode_from_name(_: &str) -> Option<DebugViewMode>
 DebugView::mode_from_params	pub fn mode_from_params(_: &str, _: Option<f32>, _: Option<f32>, _: Option<f32>) -> Option<DebugViewMode>
-DebugViewMode	pub enum DebugViewMode { Lit, Unlit, Wireframe, Normals, BaseColor, Roughness, Metallic, AmbientOcclusion, Overdraw, LightComplexity, ShadowCascades, LodColor, MotionVectors, MipLevel, UvChecker { tile_m: f32 }, TexelDensity { target_px_per_m: f32, tolerance: f32 }, MaterialId, CloudShadowMap, ImageLight, ImageLightOcclusion, LightmapDensity, LightmapOnly, LightmapInvalid, ShadowTexelDensity, ShadowCascadeSeams, ShadowBiasCheck, ShadowPages, ShadowDepth }
+DebugViewMode	pub enum DebugViewMode { Lit, Unlit, Wireframe, Normals, BaseColor, Roughness, Metallic, AmbientOcclusion, Overdraw, LightComplexity, ShadowCascades, LodColor, MotionVectors, MipLevel, UvChecker { tile_m: f32 }, TexelDensity { target_px_per_m: f32, tolerance: f32 }, MaterialId, CloudShadowMap, ImageLight, ImageLightOcclusion, DiffuseIbl, SpecularIbl, LightmapDensity, LightmapOnly, LightmapInvalid, ShadowTexelDensity, ShadowCascadeSeams, ShadowBiasCheck, ShadowPages, ShadowDepth }
 DebugViewMode impl Clone	derive(Clone)
 DebugViewMode impl Copy	derive(Copy)
 DebugViewMode impl Debug	derive(Debug)
@@ -983,6 +998,36 @@ DeepTarget	pub struct DeepTarget { pub texture: wgpu::Texture, pub view: wgpu::T
 DeepTarget impl Clone	derive(Clone)
 DeepTarget::fits	pub fn fits(&self, _: u32, _: u32) -> bool
 DeepTarget::new	pub fn new(_: &RenderDevice, _: u32, _: u32) -> Self
+DeferredFrameSettings	pub struct DeferredFrameSettings { pub format: wgpu::TextureFormat, pub msaa_samples: u32, pub hdr_target: crate::HdrTarget, pub forward_lite: crate::forward_lite::ForwardLite, pub sun_shadow_trace: crate::hwrt::RtShadowRequest, pub many_light_sampling: bool }
+DeferredFrameSettings impl Clone	derive(Clone)
+DeferredFrameSettings impl Copy	derive(Copy)
+DeferredFrameSettings impl Debug	derive(Debug)
+DeferredFrameSettings impl Eq	derive(Eq)
+DeferredFrameSettings impl Hash	derive(Hash)
+DeferredFrameSettings impl PartialEq	derive(PartialEq)
+DeferredFrameSettings::apply_to_extracted	pub fn apply_to_extracted(self, _: &mut ExtractedFrame)
+DeferredFrameSettings::apply_to_scene	pub fn apply_to_scene(self, _: &mut FrameScene<'_>)
+DeferredFrameSettings::from_extracted	pub fn from_extracted(_: &ExtractedFrame, _: wgpu::TextureFormat) -> Self
+DeferredViewId	pub enum DeferredViewId { Window { window: Entity, view_index: usize }, Texture { asset_id: u64 }, Custom(u64) }
+DeferredViewId impl Clone	derive(Clone)
+DeferredViewId impl Copy	derive(Copy)
+DeferredViewId impl Debug	derive(Debug)
+DeferredViewId impl Eq	derive(Eq)
+DeferredViewId impl Hash	derive(Hash)
+DeferredViewId impl PartialEq	derive(PartialEq)
+DeferredViewId::label	pub fn label(self) -> String
+DeferredViewStatus	pub struct DeferredViewStatus { pub view: DeferredViewId, pub requested: Option<DeferredFrameSettings>, pub applied: Option<DeferredFrameSettings>, pub generation: u64, pub pending: bool, pub last_error: Option<String>, pub adopted_count: u64, pub discarded_count: u64 }
+DeferredViewStatus impl Clone	derive(Clone)
+DeferredViewStatus impl Debug	derive(Debug)
+DeferredViewStatus impl Eq	derive(Eq)
+DeferredViewStatus impl PartialEq	derive(PartialEq)
+DeferredWarmHook	pub type DeferredWarmHook = Arc<dyn Fn(DeferredViewId, u64, DeferredFrameSettings, DeferredWarmPhase) -> Result<(), String> + Send + Sync>
+DeferredWarmPhase	pub enum DeferredWarmPhase { BeforeCompile, AfterCompile }
+DeferredWarmPhase impl Clone	derive(Clone)
+DeferredWarmPhase impl Copy	derive(Copy)
+DeferredWarmPhase impl Debug	derive(Debug)
+DeferredWarmPhase impl Eq	derive(Eq)
+DeferredWarmPhase impl PartialEq	derive(PartialEq)
 DenseGateReport	pub struct DenseGateReport { pub dense: bool, pub density: SceneDensity, pub entered: u64, pub left: u64 }
 DenseGateReport impl Clone	derive(Clone)
 DenseGateReport impl Copy	derive(Copy)
@@ -1424,6 +1469,25 @@ EnclosureScene impl Clone	derive(Clone)
 EnclosureScene impl Debug	derive(Debug)
 EnclosureScene impl Default	derive(Default)
 EnclosureScene impl Resource	derive(Resource)
+EncodeCounters	#[non_exhaustive] pub struct EncodeCounters { .. }
+EncodeCounters impl Clone	derive(Clone)
+EncodeCounters impl Copy	derive(Copy)
+EncodeCounters impl Debug	derive(Debug)
+EncodeCounters impl Default	derive(Default)
+EncodeCounters impl Eq	derive(Eq)
+EncodeCounters impl PartialEq	derive(PartialEq)
+EncodeCounters.belt_upload_bytes	pub belt_upload_bytes: u64
+EncodeCounters.draws	pub draws: u64
+EncodeCounters.instances	pub instances: u64
+EncodeCounters.material_batches	pub material_batches: u64
+EncodeCounters.material_changes	pub material_changes: u64
+EncodeCounters.mesh_upload_bytes	pub mesh_upload_bytes: u64
+EncodeCounters.overrides	pub overrides: OverrideDraws
+EncodeCounters.pipeline_switches	pub pipeline_switches: u64
+EncodeCounters.texture_upload_bytes	pub texture_upload_bytes: u64
+EncodeCounters.unique_materials	pub unique_materials: u64
+EncodeCounters.unique_meshes	pub unique_meshes: u64
+EncodeCounters.upload_bytes	pub upload_bytes: u64
 EngineLights	pub struct EngineLights { pub frame: wgpu::Buffer, pub lights: wgpu::Buffer, pub counts: wgpu::Buffer, pub indices: wgpu::Buffer, pub tiles: wgpu::Buffer, pub atlas: wgpu::TextureView }
 EngineLights impl Clone	derive(Clone)
 EngineLights impl Debug	derive(Debug)
@@ -1443,11 +1507,18 @@ EnvGroundPlane impl Default	impl Default for EnvGroundPlane
 EnvGroundPlane impl PartialEq	derive(PartialEq)
 EnvGroundPlane::radiance	pub fn radiance(&self, _: [f32; 3], _: [f32; 3], _: f32) -> [f32; 3]
 EnvGroundPlane::validate	pub fn validate(&self) -> Result<(), EnvGroundError>
-Environment	pub struct Environment { pub ibl: bool, pub ambient_lux: f32, pub double_sided: bool }
+Environment	#[non_exhaustive] pub struct Environment { .. }
 Environment impl Clone	derive(Clone)
 Environment impl Debug	derive(Debug)
 Environment impl Default	impl Default for Environment
 Environment impl Resource	derive(Resource)
+Environment.ambient_color	pub ambient_color: Option<[f32; 3]>
+Environment.ambient_lux	pub ambient_lux: f32
+Environment.double_sided	pub double_sided: bool
+Environment.ibl	pub ibl: bool
+Environment::new	pub fn new(_: bool, _: f32) -> Self
+Environment::with_ambient_color	pub fn with_ambient_color(mut self, _: Option<[f32; 3]>) -> Self
+Environment::with_double_sided	pub fn with_double_sided(mut self, _: bool) -> Self
 EnvironmentAuthority	pub enum EnvironmentAuthority { Atmosphere, Studio }
 EnvironmentAuthority impl Clone	derive(Clone)
 EnvironmentAuthority impl Copy	derive(Copy)
@@ -1616,6 +1687,8 @@ EyeShading impl PartialEq	derive(PartialEq)
 FADE_LAYER	pub const FADE_LAYER: &str
 FADE_ORDER	pub const FADE_ORDER: i32
 FAR_BAND_FADE	pub const FAR_BAND_FADE: f32
+FAR_OCCLUDER_MIN_STORAGE_BUFFERS	pub const FAR_OCCLUDER_MIN_STORAGE_BUFFERS: u32
+FAR_OCCLUDER_STORAGE_BINDING	pub const FAR_OCCLUDER_STORAGE_BINDING: u32
 FINEST_HEADROOM_M	pub const FINEST_HEADROOM_M: f32
 FOG_CASCADE_FADE	pub const FOG_CASCADE_FADE: f32
 FOG_LAYER_RANGE_M	pub const FOG_LAYER_RANGE_M: f32
@@ -1659,6 +1732,24 @@ FadeState impl Debug	derive(Debug)
 FadeState impl PartialEq	derive(PartialEq)
 FadeState::NONE	pub const NONE: Self
 FadeState::is_visible	pub fn is_visible(&self) -> bool
+FarOccluderBand	pub struct FarOccluderBand { pub blobs: Vec<FarOccluderBlob> }
+FarOccluderBand impl Clone	derive(Clone)
+FarOccluderBand impl Debug	derive(Debug)
+FarOccluderBand impl Default	derive(Default)
+FarOccluderBand impl PartialEq	derive(PartialEq)
+FarOccluderBand::as_bytes	pub fn as_bytes(&self) -> &[u8]
+FarOccluderBand::is_empty	pub fn is_empty(&self) -> bool
+FarOccluderBand::len	pub fn len(&self) -> usize
+FarOccluderBand::shade_at	pub fn shade_at(&self, _: f32, _: Vec3, _: Vec3) -> (f32, f32)
+FarOccluderBand::shift	pub fn shift(&mut self, _: [f32; 3])
+FarOccluderBlob	pub struct FarOccluderBlob { pub geom: [f32; 4], pub top: [f32; 4] }
+FarOccluderBlob impl Clone	derive(Clone)
+FarOccluderBlob impl Copy	derive(Copy)
+FarOccluderBlob impl Debug	derive(Debug)
+FarOccluderBlob impl Default	derive(Default)
+FarOccluderBlob impl PartialEq	derive(PartialEq)
+FarOccluderBlob impl Pod	derive(Pod)
+FarOccluderBlob impl Zeroable	derive(Zeroable)
 FeedbackMode	pub enum FeedbackMode { Off, Observe, Drive }
 FeedbackMode impl Clone	derive(Clone)
 FeedbackMode impl Copy	derive(Copy)
@@ -2067,6 +2158,20 @@ FrameGraphNode impl PartialEq	derive(PartialEq)
 FrameGraphReport	pub struct FrameGraphReport { pub steps: &'static[FrameStep], pub extensions: Vec<FramePassInfo>, pub gpu: GpuTimings, pub gpu_timing: bool, pub forward_permutations: crate::ForwardPermutationReport, pub graph: super::frame_graph::FrameGraphInfo, pub dispatch: super::frame_graph::FrameDispatchInfo }
 FrameGraphReport impl Clone	derive(Clone)
 FrameGraphReport impl Debug	derive(Debug)
+FrameKeyDeferral	pub struct FrameKeyDeferral { .. }
+FrameKeyDeferral impl Default	impl Default for FrameKeyDeferral
+FrameKeyDeferral impl Resource	derive(Resource)
+FrameKeyDeferral::all_statuses	pub fn all_statuses(&self) -> Vec<DeferredViewStatus>
+FrameKeyDeferral::is_any_pending	pub fn is_any_pending(&self) -> bool
+FrameKeyDeferral::is_enabled	pub fn is_enabled(&self) -> bool
+FrameKeyDeferral::new	pub fn new() -> Self
+FrameKeyDeferral::poll	pub fn poll(&mut self, _: &RenderDevice, _: &mut RuntimeRenderer) -> usize
+FrameKeyDeferral::render_view_offscreen	pub fn render_view_offscreen(&mut self, _: &RenderDevice, _: Option<&PipelineWarmQueue>, _: &mut RuntimeRenderer, _: DeferredViewId, _: &ExtractedFrame, _: usize, _: wgpu::TextureFormat, _: (u32, u32)) -> Result<(crate::OffscreenTarget, DeferredFrameSettings), String>
+FrameKeyDeferral::resolve_view	pub fn resolve_view(&mut self, _: &RenderDevice, _: Option<&PipelineWarmQueue>, _: &RuntimeRenderer, _: DeferredViewId, _: &ExtractedFrame, _: usize, _: wgpu::TextureFormat) -> DeferredFrameSettings
+FrameKeyDeferral::retry_view	pub fn retry_view(&mut self, _: DeferredViewId)
+FrameKeyDeferral::set_enabled	pub fn set_enabled(&mut self, _: bool)
+FrameKeyDeferral::set_warm_hook	pub fn set_warm_hook(&mut self, _: Option<DeferredWarmHook>)
+FrameKeyDeferral::view_status	pub fn view_status(&self, _: DeferredViewId) -> Option<DeferredViewStatus>
 FrameLoadBudget	pub struct FrameLoadBudget { pub upload_bytes_per_frame: Option<u64>, pub new_pipelines_per_frame: Option<u32>, pub late: LateDraw }
 FrameLoadBudget impl Clone	derive(Clone)
 FrameLoadBudget impl Copy	derive(Copy)
@@ -2083,6 +2188,7 @@ FrameMesh	pub struct FrameMesh<'a> { pub mesh_key: u64, pub material_key: u64, p
 FrameMesh impl Clone	derive(Clone)
 FrameMesh impl Copy	derive(Copy)
 FrameMesh impl Debug	derive(Debug)
+FrameMesh::upload_pin	impl<'a> FrameMesh<'a>: pub fn upload_pin(_: &'a std::sync::Arc<crate::CpuMesh>, _: &'a std::sync::Arc<LabMaterial>) -> Self
 FramePass	pub trait FramePass: Send + Sync + 'static { fn name(&self) -> &str; fn slot(&self) -> GraphSlot; fn record(&mut self, _: &mut FramePassContext<'_>) -> Result<(), String>; .. }
 FramePass::capture_snapshot	fn capture_snapshot(&self) -> Option<Box<dyn FramePass>> { .. }
 FramePass::pipelines	fn pipelines(&self) -> &[&'static str] { .. }
@@ -2173,6 +2279,7 @@ FrameQuality::stochastic_frame	pub fn stochastic_frame(self) -> bool
 FrameQuality::stochastic_ssr	pub fn stochastic_ssr(self) -> bool
 FrameRenderer	pub struct FrameRenderer { .. }
 FrameRenderer impl Default	derive(Default)
+FrameRenderer::AMBIENT_TINT_MAX	pub const AMBIENT_TINT_MAX: f32
 FrameRenderer::EXPOSURE_READBACK_FRAMES	pub const EXPOSURE_READBACK_FRAMES: u64
 FrameRenderer::MAX_FOLIAGE_SHADOW_SOFTNESS	pub const MAX_FOLIAGE_SHADOW_SOFTNESS: f32
 FrameRenderer::SUN_SHADOW_RANGE_MAX_M	pub const SUN_SHADOW_RANGE_MAX_M: f32
@@ -2182,6 +2289,8 @@ FrameRenderer::adopted_asset_mesh_count	pub fn adopted_asset_mesh_count(&self) -
 FrameRenderer::adopted_skinned_asset_mesh_count	pub fn adopted_skinned_asset_mesh_count(&self) -> usize
 FrameRenderer::aerial_interiors	pub fn aerial_interiors(&self) -> bool
 FrameRenderer::alpha_tested_shadows	pub fn alpha_tested_shadows(&self) -> bool
+FrameRenderer::ambient_color	pub fn ambient_color(&self) -> Option<[f32; 3]>
+FrameRenderer::ambient_tint	pub fn ambient_tint(&self) -> [f32; 3]
 FrameRenderer::asset_mesh_counts	pub fn asset_mesh_counts(&self, _: u64) -> Option<(usize, usize)>
 FrameRenderer::asset_mesh_upload_serial	pub fn asset_mesh_upload_serial(&self, _: u64) -> Option<u64>
 FrameRenderer::asset_meshes	pub fn asset_meshes(&self) -> Option<&crate::AssetMeshUploads>
@@ -2212,7 +2321,9 @@ FrameRenderer::capsule_occlusion_report	pub fn capsule_occlusion_report(&self) -
 FrameRenderer::capture_hook_snapshots	pub fn capture_hook_snapshots(&self) -> Result<CaptureHookSet, CaptureHookRefusal>
 FrameRenderer::capture_reflection_probe	pub fn capture_reflection_probe(&mut self, _: &RenderDevice, _: &FrameScene<'_>, _: u64, _: [f32; 3], _: [f32; 3]) -> Result<crate::reflections::ReflectionProbe, RenderError>
 FrameRenderer::clear_pinned_keys	pub fn clear_pinned_keys(&mut self)
+FrameRenderer::clear_planar_reflections	pub fn clear_planar_reflections(&mut self)
 FrameRenderer::cloud_air_frames	pub fn cloud_air_frames(&self) -> u64
+FrameRenderer::cloud_sun_map_active	pub fn cloud_sun_map_active(&self) -> bool
 FrameRenderer::complete_frames	pub fn complete_frames(&self) -> bool
 FrameRenderer::compute_skinning	pub fn compute_skinning(&self) -> bool
 FrameRenderer::configure_menu_uploads	pub fn configure_menu_uploads(&mut self, _: Option<MenuUploadBudget>, _: f32, _: bool)
@@ -2220,6 +2331,8 @@ FrameRenderer::counted_lod_index_uploads	pub fn counted_lod_index_uploads(&self)
 FrameRenderer::counted_material_rebinds	pub fn counted_material_rebinds(&self) -> u64
 FrameRenderer::counted_vis_stats	pub fn counted_vis_stats(&self) -> crate::visbuffer::CountedVisStats
 FrameRenderer::cpu_timings	pub fn cpu_timings(&self) -> FrameCpuTimings
+FrameRenderer::csm_far_planes	pub fn csm_far_planes(&self) -> &[f32]
+FrameRenderer::csm_splits	pub fn csm_splits(&self) -> Option<[f32; 4]>
 FrameRenderer::ddgi_active	pub fn ddgi_active(&self) -> bool
 FrameRenderer::ddgi_brick_resident	pub fn ddgi_brick_resident(&self, _: u64) -> bool
 FrameRenderer::ddgi_brick_traced	pub fn ddgi_brick_traced(&self, _: u64) -> bool
@@ -2235,6 +2348,7 @@ FrameRenderer::disable_video_fullscreen	pub fn disable_video_fullscreen(&mut sel
 FrameRenderer::draw_counts	pub fn draw_counts(&self) -> crate::frame_stats::FrameDrawCounts
 FrameRenderer::draw_integrity	pub fn draw_integrity(&self) -> DrawIntegrity
 FrameRenderer::draw_stats	pub fn draw_stats(&self) -> DrawStats
+FrameRenderer::drop_planar_reflection	pub fn drop_planar_reflection(&mut self, _: u32)
 FrameRenderer::drop_stereo_views	pub fn drop_stereo_views(&mut self)
 FrameRenderer::drop_texture_view	pub fn drop_texture_view(&mut self, _: u64)
 FrameRenderer::drop_timed	pub fn drop_timed(self) -> RendererDropReport
@@ -2249,6 +2363,7 @@ FrameRenderer::enable_lens_effects	pub fn enable_lens_effects(&mut self) -> bool
 FrameRenderer::enable_reference_overlay	pub fn enable_reference_overlay(&mut self, _: &ReferenceOverlayHandle) -> bool
 FrameRenderer::enable_video_convert	pub fn enable_video_convert(&mut self, _: &VideoConvertJobs) -> bool
 FrameRenderer::enable_video_fullscreen	pub fn enable_video_fullscreen(&mut self, _: &VideoFullscreenQueue) -> bool
+FrameRenderer::encode_counters	pub fn encode_counters(&self) -> crate::EncodeCounters
 FrameRenderer::encode_threads	pub fn encode_threads(&self) -> usize
 FrameRenderer::end_stereo_frame	pub fn end_stereo_frame(&mut self)
 FrameRenderer::environment_authority	pub fn environment_authority(&self) -> EnvironmentAuthority
@@ -2257,6 +2372,7 @@ FrameRenderer::environment_ground_active	pub fn environment_ground_active(&self)
 FrameRenderer::environment_resolution	pub fn environment_resolution(&self) -> Option<(u32, u32, u32)>
 FrameRenderer::exposure_zones	pub fn exposure_zones(&self) -> &crate::exposure_zones::ZoneExposure
 FrameRenderer::exposure_zones_mut	pub fn exposure_zones_mut(&mut self) -> &mut crate::exposure_zones::ZoneExposure
+FrameRenderer::far_occluder_budget	pub fn far_occluder_budget(&self) -> usize
 FrameRenderer::fog_light_shadowed	pub fn fog_light_shadowed(&self) -> [bool; 4]
 FrameRenderer::foliage_shadow_softness	pub fn foliage_shadow_softness(&self) -> f32
 FrameRenderer::foliage_wind	pub fn foliage_wind(&self) -> Option<[f32; 2]>
@@ -2315,16 +2431,21 @@ FrameRenderer::mask_decal_stats	pub fn mask_decal_stats(&self) -> MaskDecalStats
 FrameRenderer::masked_occlusion	pub fn masked_occlusion(&self) -> bool
 FrameRenderer::masked_occlusion_report	pub fn masked_occlusion_report(&self) -> MaskedCullReport
 FrameRenderer::material_anisotropy_lod_offset	pub fn material_anisotropy_lod_offset(&self) -> f32
+FrameRenderer::material_anisotropy_setting	pub fn material_anisotropy_setting(&self) -> crate::MaterialAnisotropy
 FrameRenderer::material_arena_stats	pub fn material_arena_stats(&self) -> Option<crate::bindless::MaterialArenaStats>
 FrameRenderer::material_clock	pub fn material_clock(&self) -> Option<(f32, f32)>
 FrameRenderer::material_graph_readiness	pub fn material_graph_readiness(&mut self, _: &crate::LabMaterial) -> crate::GraphReadiness
 FrameRenderer::material_graph_stats	pub fn material_graph_stats(&self) -> crate::GraphPipelineStats
 FrameRenderer::material_graph_targets	pub fn material_graph_targets(&self) -> Vec<crate::GraphTarget>
+FrameRenderer::material_scheme_follows_shadows	pub fn material_scheme_follows_shadows(&self) -> bool
+FrameRenderer::material_scheme_level	pub fn material_scheme_level(&self) -> MaterialQualityLevel
 FrameRenderer::material_shading_count	pub fn material_shading_count(&self) -> usize
 FrameRenderer::menu_upload_report	pub fn menu_upload_report(&self) -> Option<MenuUploadReport>
 FrameRenderer::mesh_arena_stats	pub fn mesh_arena_stats(&self) -> (crate::ArenaStats, crate::ArenaStats)
 FrameRenderer::mesh_buffers_resident	pub fn mesh_buffers_resident(&self, _: u64) -> bool
 FrameRenderer::mesh_occluder_bands	pub fn mesh_occluder_bands(&self) -> crate::OccluderBands
+FrameRenderer::mesh_occluder_far_band	pub fn mesh_occluder_far_band(&self) -> &crate::FarOccluderBand
+FrameRenderer::mesh_occluder_far_diagnostics	pub fn mesh_occluder_far_diagnostics(&self) -> crate::OccluderFarDiagnostics
 FrameRenderer::mesh_occluders	pub fn mesh_occluders(&self) -> &[crate::MeshOccluder]
 FrameRenderer::mesh_occluders_in_use	pub fn mesh_occluders_in_use(&self) -> usize
 FrameRenderer::metered_bright_coverage	pub fn metered_bright_coverage(&self) -> f32
@@ -2359,6 +2480,7 @@ FrameRenderer::prewarm_glass_instances	pub fn prewarm_glass_instances(&mut self,
 FrameRenderer::prewarm_instanced_cull_none	pub fn prewarm_instanced_cull_none(&mut self, _: &RenderDevice, _: GlassPipelineTarget) -> Result<usize, RenderError>
 FrameRenderer::prewarm_material_graphs	pub fn prewarm_material_graphs(&mut self, _: &RenderDevice, _: &[&crate::SurfaceGraph], _: &[crate::GraphTarget]) -> Result<usize, RenderError>
 FrameRenderer::prewarm_material_graphs_with	pub fn prewarm_material_graphs_with(&mut self, _: &RenderDevice, _: &[&crate::SurfaceGraph], _: &[crate::GraphTarget], _: crate::GraphWarmOptions) -> Result<usize, RenderError>
+FrameRenderer::prewarm_material_scheme	pub fn prewarm_material_scheme(&mut self, _: &RenderDevice, _: &FrameMesh<'_>, _: &MaterialScheme, _: &[MaterialQualityLevel]) -> Result<usize, RenderError>
 FrameRenderer::publish_texture_streaming_policy	pub fn publish_texture_streaming_policy(&mut self, _: Option<&RenderDevice>, _: crate::TextureStreaming)
 FrameRenderer::radiance_cache_settings	pub fn radiance_cache_settings(&self) -> crate::RadianceCacheSettings
 FrameRenderer::radiance_cache_status	pub fn radiance_cache_status(&self) -> crate::RadianceCacheStatus
@@ -2370,6 +2492,7 @@ FrameRenderer::read_rt_reflections	pub fn read_rt_reflections(&self, _: &RenderD
 FrameRenderer::read_rt_reflections_stage	pub fn read_rt_reflections_stage(&self, _: &RenderDevice, _: RtReflectionsStage) -> Result<Option<RtReflectionsImage>, RenderError>
 FrameRenderer::read_scene_depth	pub fn read_scene_depth(&self, _: &RenderDevice, _: u32, _: u32) -> Result<Vec<f32>, RenderError>
 FrameRenderer::read_texture_target	pub fn read_texture_target(&mut self, _: &RenderDevice, _: u64) -> Result<ForwardResult, RenderError>
+FrameRenderer::record_pipeline_manifest	pub fn record_pipeline_manifest(&mut self, _: impl Into<PathBuf>) -> std::io::Result<()>
 FrameRenderer::reference_heightfield	pub fn reference_heightfield(&self) -> Option<crate::ReferenceHeightfield>
 FrameRenderer::reflection_target_bytes	pub fn reflection_target_bytes(&self) -> u64
 FrameRenderer::register_pass	pub fn register_pass(&mut self, _: Box<dyn FramePass>) -> Result<(), PassRegisterError>
@@ -2380,6 +2503,7 @@ FrameRenderer::remove_instance_set	pub fn remove_instance_set(&mut self, _: u64)
 FrameRenderer::remove_local_capture	pub fn remove_local_capture(&mut self, _: u64) -> bool
 FrameRenderer::remove_meshlets	pub fn remove_meshlets(&mut self, _: u64) -> bool
 FrameRenderer::remove_pass	pub fn remove_pass(&mut self, _: &str) -> Option<Box<dyn FramePass>>
+FrameRenderer::remove_shared_param_set	pub fn remove_shared_param_set(&mut self, _: &str) -> bool
 FrameRenderer::render_camera_window	pub fn render_camera_window(&mut self, _: &RenderDevice, _: &FrameScene<'_>, _: [u32; 4]) -> Result<ForwardResult, RenderError>
 FrameRenderer::render_eye	pub fn render_eye(&mut self, _: &RenderDevice, _: EyeFrame<'_>) -> Result<EyeFrameReport, RenderError>
 FrameRenderer::render_into	pub fn render_into(&mut self, _: &RenderDevice, _: &FrameScene<'_>, _: FrameTarget<'_>) -> Result<(), RenderError>
@@ -2390,6 +2514,7 @@ FrameRenderer::render_offscreen_deep	pub fn render_offscreen_deep(&mut self, _: 
 FrameRenderer::render_offscreen_with_layers	pub fn render_offscreen_with_layers(&mut self, _: &RenderDevice, _: &FrameScene<'_>, _: &crate::WindowOverlay, _: impl Fn(&str) -> bool) -> Result<ForwardResult, RenderError>
 FrameRenderer::render_offscreen_with_overlay	pub fn render_offscreen_with_overlay(&mut self, _: &RenderDevice, _: &FrameScene<'_>, _: &crate::WindowOverlay) -> Result<ForwardResult, RenderError>
 FrameRenderer::render_override_count	pub fn render_override_count(&self) -> usize
+FrameRenderer::render_planar_reflection	pub fn render_planar_reflection(&mut self, _: &RenderDevice, _: u32, _: FrameScene<'_>, _: ReflectionPlane, _: &PlanarReflectionSettings) -> Result<PlanarReflectionFrame, RenderError>
 FrameRenderer::render_stitched_windows	pub fn render_stitched_windows(&mut self, _: &RenderDevice, _: &FrameScene<'_>, _: &[[u32; 4]], _: &AtomicU32, _: &AtomicBool, _: Option<&CaptureGate>) -> Result<ForwardResult, RenderError>
 FrameRenderer::render_texture_view	pub fn render_texture_view(&mut self, _: &RenderDevice, _: u64, _: FrameScene<'_>, _: &crate::TextureViewSettings) -> Result<TextureViewFrame, RenderError>
 FrameRenderer::request_hdr_capture	pub fn request_hdr_capture(&mut self)
@@ -2415,9 +2540,12 @@ FrameRenderer::scalar_overlay_count	pub fn scalar_overlay_count(&self) -> usize
 FrameRenderer::scalar_overlay_stats	pub fn scalar_overlay_stats(&self) -> crate::ScalarOverlayStats
 FrameRenderer::scene_export	pub fn scene_export(&self) -> Option<&crate::FrameExport>
 FrameRenderer::screen_pass_report	pub fn screen_pass_report(&self) -> ScreenPassReport
+FrameRenderer::screen_reuse_report	pub fn screen_reuse_report(&self) -> ScreenReuseReport
 FrameRenderer::select_local_captures	pub fn select_local_captures(&mut self, _: &RenderDevice, _: [f32; 3], _: usize)
 FrameRenderer::set_aerial_interiors	pub fn set_aerial_interiors(&mut self, _: bool)
 FrameRenderer::set_alpha_tested_shadows	pub fn set_alpha_tested_shadows(&mut self, _: bool)
+FrameRenderer::set_ambient_color	pub fn set_ambient_color(&mut self, _: Option<[f32; 3]>)
+FrameRenderer::set_ambient_tint	pub fn set_ambient_tint(&mut self, _: [f32; 3])
 FrameRenderer::set_asset_meshes	pub fn set_asset_meshes(&mut self, _: Option<crate::AssetMeshUploads>)
 FrameRenderer::set_async_material_graphs	pub fn set_async_material_graphs(&mut self, _: bool)
 FrameRenderer::set_async_sky	pub fn set_async_sky(&mut self, _: bool)
@@ -2432,6 +2560,7 @@ FrameRenderer::set_capsule_occlusion	pub fn set_capsule_occlusion(&mut self, _: 
 FrameRenderer::set_capsule_occlusion_enabled	pub fn set_capsule_occlusion_enabled(&mut self, _: bool)
 FrameRenderer::set_complete_frames	pub fn set_complete_frames(&mut self, _: bool)
 FrameRenderer::set_compute_skinning	pub fn set_compute_skinning(&mut self, _: bool)
+FrameRenderer::set_csm_splits	pub fn set_csm_splits(&mut self, _: Option<[f32; 4]>) -> Result<(), crate::CsmSplitsError>
 FrameRenderer::set_ddgi_enabled	pub fn set_ddgi_enabled(&mut self, _: Option<bool>)
 FrameRenderer::set_ddgi_settings	pub fn set_ddgi_settings(&mut self, _: crate::DdgiSettings)
 FrameRenderer::set_display_headroom	pub fn set_display_headroom(&mut self, _: Option<f32>)
@@ -2443,6 +2572,7 @@ FrameRenderer::set_environment_authority	pub fn set_environment_authority(&mut s
 FrameRenderer::set_environment_ground	pub fn set_environment_ground(&mut self, _: Option<EnvGroundPlane>) -> Result<(), EnvGroundError>
 FrameRenderer::set_exposure_dt	pub fn set_exposure_dt(&mut self, _: Option<f32>)
 FrameRenderer::set_exposure_target	pub fn set_exposure_target(&mut self, _: Option<crate::EvTarget>)
+FrameRenderer::set_far_occluder_budget	pub fn set_far_occluder_budget(&mut self, _: usize)
 FrameRenderer::set_foliage_shadow_softness	pub fn set_foliage_shadow_softness(&mut self, _: f32)
 FrameRenderer::set_foliage_wind	pub fn set_foliage_wind(&mut self, _: Option<[f32; 2]>)
 FrameRenderer::set_forward_decal_atlas	pub fn set_forward_decal_atlas(&mut self, _: &ForwardDecalAtlas) -> Result<(), ForwardDecalError>
@@ -2473,7 +2603,10 @@ FrameRenderer::set_load_budget	pub fn set_load_budget(&mut self, _: crate::Frame
 FrameRenderer::set_many_light_settings	pub fn set_many_light_settings(&mut self, _: RestirDiSettings) -> Result<(), crate::restir_di::RestirDiError>
 FrameRenderer::set_mask_decals	pub fn set_mask_decals(&mut self, _: &[MaskDecalInstance])
 FrameRenderer::set_masked_occlusion	pub fn set_masked_occlusion(&mut self, _: bool)
+FrameRenderer::set_material_anisotropy	pub fn set_material_anisotropy(&mut self, _: &RenderDevice, _: crate::MaterialAnisotropy)
 FrameRenderer::set_material_clock	pub fn set_material_clock(&mut self, _: f32, _: f32)
+FrameRenderer::set_material_scheme_follows_shadows	pub fn set_material_scheme_follows_shadows(&mut self, _: bool)
+FrameRenderer::set_material_scheme_level	pub fn set_material_scheme_level(&mut self, _: MaterialQualityLevel)
 FrameRenderer::set_material_shading	pub fn set_material_shading(&mut self, _: impl IntoIterator<Item = (u64, crate::MaterialShading)>)
 FrameRenderer::set_material_time	pub fn set_material_time(&mut self, _: Option<f32>)
 FrameRenderer::set_mesh_occluders	pub fn set_mesh_occluders(&mut self, _: Vec<crate::MeshOccluder>)
@@ -2504,6 +2637,8 @@ FrameRenderer::set_shadow_caster_overlay	pub fn set_shadow_caster_overlay(&mut s
 FrameRenderer::set_shadow_occlusion	pub fn set_shadow_occlusion(&mut self, _: bool)
 FrameRenderer::set_shadow_occlusion_min_casters	pub fn set_shadow_occlusion_min_casters(&mut self, _: Option<u32>)
 FrameRenderer::set_shared_draw	pub fn set_shared_draw(&mut self, _: Option<Box<dyn crate::SharedPassDraw + Send + Sync>>)
+FrameRenderer::set_shared_param_set	pub fn set_shared_param_set(&mut self, _: &str, _: &[[f32; 4]]) -> Result<u32, crate::SharedParamTableError>
+FrameRenderer::set_shared_param_slot	pub fn set_shared_param_slot(&mut self, _: &str, _: usize, _: [f32; 4]) -> bool
 FrameRenderer::set_skinned_bounds	pub fn set_skinned_bounds(&mut self, _: bool)
 FrameRenderer::set_skinned_instancing	pub fn set_skinned_instancing(&mut self, _: bool)
 FrameRenderer::set_skinning_options	pub fn set_skinning_options(&mut self, _: impl IntoIterator<Item = (u64, SkinningOptions)>)
@@ -2525,6 +2660,8 @@ FrameRenderer::set_translucent_layers	pub fn set_translucent_layers(&mut self, _
 FrameRenderer::set_tsr_settings	pub fn set_tsr_settings(&mut self, _: crate::TsrSettings)
 FrameRenderer::set_two_phase_occlusion	pub fn set_two_phase_occlusion(&mut self, _: bool)
 FrameRenderer::set_uniform_sky	pub fn set_uniform_sky(&mut self, _: &RenderDevice, _: Option<[f32; 3]>)
+FrameRenderer::set_unlit_fog	pub fn set_unlit_fog(&mut self, _: impl IntoIterator<Item = u64>)
+FrameRenderer::set_unused_pin_warn_frames	pub fn set_unused_pin_warn_frames(&mut self, _: u64)
 FrameRenderer::set_valley_mist	pub fn set_valley_mist(&mut self, _: Option<crate::ValleyMist>)
 FrameRenderer::set_vendor_upscaler	pub fn set_vendor_upscaler(&mut self, _: Option<crate::upscaler::VendorUpscaler>)
 FrameRenderer::set_visbuffer_settings	pub fn set_visbuffer_settings(&mut self, _: crate::visbuffer::VisBufferSettings)
@@ -2547,6 +2684,8 @@ FrameRenderer::shadow_occlusion	pub fn shadow_occlusion(&self) -> bool
 FrameRenderer::shadow_occlusion_counters	pub fn shadow_occlusion_counters(&self, _: &RenderDevice) -> Result<Option<ShadowOcclusionCounters>, RenderError>
 FrameRenderer::shadow_occlusion_stats	pub fn shadow_occlusion_stats(&self) -> ShadowOcclusionStats
 FrameRenderer::shadow_plan_on_tasks	pub fn shadow_plan_on_tasks(&self) -> bool
+FrameRenderer::shared_param_base	pub fn shared_param_base(&self, _: &str) -> Option<u32>
+FrameRenderer::shared_param_upload_count	pub fn shared_param_upload_count(&self) -> u64
 FrameRenderer::shared_shadow_draws	pub fn shared_shadow_draws(&self) -> u64
 FrameRenderer::shared_shadow_region_draws	pub fn shared_shadow_region_draws(&self) -> u64
 FrameRenderer::shared_upload_stats	pub fn shared_upload_stats(&self) -> (u32, u64)
@@ -2582,6 +2721,7 @@ FrameRenderer::sync_profile_rt_reflections	pub fn sync_profile_rt_reflections(&m
 FrameRenderer::sync_shader_epoch	pub fn sync_shader_epoch(&mut self) -> bool
 FrameRenderer::taa_hashed_alpha	pub fn taa_hashed_alpha(&self) -> bool
 FrameRenderer::take_hdr_capture	pub fn take_hdr_capture(&mut self, _: &RenderDevice) -> Result<Option<HdrCapture>, RenderError>
+FrameRenderer::take_pipeline_manifest	pub fn take_pipeline_manifest(&mut self) -> Option<PipelineManifest>
 FrameRenderer::take_precip_occlusion_readback	pub fn take_precip_occlusion_readback(&mut self) -> Option<PrecipOcclusionMap>
 FrameRenderer::take_shared_draw	pub fn take_shared_draw(&mut self) -> Option<Box<dyn crate::SharedPassDraw + Send + Sync>>
 FrameRenderer::take_submission	pub fn take_submission(&mut self) -> Option<wgpu::SubmissionIndex>
@@ -3147,6 +3287,7 @@ HdrTarget impl Clone	derive(Clone)
 HdrTarget impl Copy	derive(Copy)
 HdrTarget impl Debug	derive(Debug)
 HdrTarget impl Eq	derive(Eq)
+HdrTarget impl Hash	derive(Hash)
 HdrTarget impl PartialEq	derive(PartialEq)
 HdrTestPattern	pub struct HdrTestPattern { pub rect: [f32; 4], pub logo_nits: f32, pub background_nits: f32 }
 HdrTestPattern impl Clone	derive(Clone)
@@ -3276,6 +3417,7 @@ HudLayout::parse	pub fn parse(_: &str) -> Option<Self>
 INTERIOR_AMBIENT_FLOOR_LUX	pub const INTERIOR_AMBIENT_FLOOR_LUX: f32
 INTERIOR_BOUNCE_GAIN	pub const INTERIOR_BOUNCE_GAIN: f32
 INTERIOR_EXPOSURE_EV	pub const INTERIOR_EXPOSURE_EV: f32
+INTERIOR_FACE_MARGIN_M	pub const INTERIOR_FACE_MARGIN_M: f32
 IblImage	pub struct IblImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
 IblImage impl Clone	derive(Clone)
 IblImage impl Debug	derive(Debug)
@@ -3495,7 +3637,7 @@ LabLocalLight	pub enum LabLocalLight { Point(LabPointLight), Spot(LabSpotLight) 
 LabLocalLight impl Clone	derive(Clone)
 LabLocalLight impl Copy	derive(Copy)
 LabLocalLight impl Debug	derive(Debug)
-LabMaterial	pub struct LabMaterial { pub weather: crate::surface_weather::WeatherResponse, pub base_color: [f32; 4], pub metallic: f32, pub roughness: f32, pub normal_scale: f32, pub occlusion_strength: f32, pub emissive: [f32; 3], pub emissive_intensity: f32, pub alpha_mode: u32, pub alpha_cutoff: f32, pub unlit: bool, pub albedo: Option<LabTexture>, pub normal_map: Option<LabTexture>, pub occlusion_map: Option<LabTexture>, pub emissive_map: Option<LabTexture>, pub hard_surface: HardSurfaceFactors, pub detail_albedo: Option<LabTexture>, pub detail_normal: Option<LabTexture>, pub detail_roughness: Option<LabTexture>, pub detail_mask: Option<LabTexture>, pub height_map: Option<LabTexture>, pub curvature_map: Option<LabTexture>, pub surface_graph: Option<std::sync::Arc<crate::SurfaceGraph>>, pub graph_fallback: crate::GraphFallback, pub orm_packed: bool, pub transmission: f32, pub ior: f32, pub transmission_tint: [f32; 3], pub transmission_thickness: f32, pub double_sided: bool, pub compressed: Option<std::sync::Arc<crate::compressed_texture::CompressedMaps>>, pub images: crate::MaterialImages, pub hair: crate::HairFactors, pub vertex_ao: bool, pub thin_film: crate::ThinFilmFactors, pub thin_film_map: Option<LabTexture>, pub samplers: crate::texture_table::MaterialSamplers, pub subsurface: crate::SubsurfaceFactors, pub transmission_roughness: f32, pub fog: bool, pub sky_layer: bool }
+LabMaterial	pub struct LabMaterial { pub weather: crate::surface_weather::WeatherResponse, pub base_color: [f32; 4], pub metallic: f32, pub roughness: f32, pub normal_scale: f32, pub occlusion_strength: f32, pub emissive: [f32; 3], pub emissive_intensity: f32, pub alpha_mode: u32, pub alpha_cutoff: f32, pub unlit: bool, pub albedo: Option<LabTexture>, pub normal_map: Option<LabTexture>, pub occlusion_map: Option<LabTexture>, pub emissive_map: Option<LabTexture>, pub hard_surface: HardSurfaceFactors, pub detail_albedo: Option<LabTexture>, pub detail_normal: Option<LabTexture>, pub detail_roughness: Option<LabTexture>, pub detail_mask: Option<LabTexture>, pub height_map: Option<LabTexture>, pub curvature_map: Option<LabTexture>, pub surface_graph: Option<std::sync::Arc<crate::SurfaceGraph>>, pub graph_fallback: crate::GraphFallback, pub orm_packed: bool, pub transmission: f32, pub ior: f32, pub transmission_tint: [f32; 3], pub transmission_thickness: f32, pub double_sided: bool, pub compressed: Option<std::sync::Arc<crate::compressed_texture::CompressedMaps>>, pub images: crate::MaterialImages, pub hair: crate::HairFactors, pub vertex_ao: bool, pub thin_film: crate::ThinFilmFactors, pub thin_film_map: Option<LabTexture>, pub specular: crate::SpecularFactors, pub sheen: crate::SheenFactors, pub samplers: crate::texture_table::MaterialSamplers, pub subsurface: crate::SubsurfaceFactors, pub transmission_roughness: f32, pub fog: bool, pub sky_layer: bool }
 LabMaterial impl Clone	derive(Clone)
 LabMaterial impl Debug	derive(Debug)
 LabMaterial impl Default	impl Default for LabMaterial
@@ -3505,6 +3647,7 @@ LabMaterial::from_authored_resolved	pub fn from_authored_resolved(_: &str, _: &M
 LabMaterial::from_authored_with_maps	pub fn from_authored_with_maps(_: &MaterialAssetRon, _: AuthoredSurfaceMaps) -> Self
 LabMaterial::from_cooked	pub fn from_cooked(_: &str, _: &MaterialAssetRon, _: ResolvedBaseMaps, _: crate::CompressedMaps) -> Self
 LabMaterial::neutral_fallback	pub fn neutral_fallback() -> Self
+LabMaterial::tinted	pub fn tinted(&self, _: [f32; 4], _: [f32; 3], _: f32) -> Option<Self>
 LabMesh	pub struct LabMesh { pub vertices: Vec<LabVertex>, pub indices: Vec<u32>, pub material: usize, pub model: [[f32; 4]; 4], pub joints: Vec<JointMatrix> }
 LabMesh impl Clone	derive(Clone)
 LabMesh impl Debug	derive(Debug)
@@ -3558,6 +3701,10 @@ LayerLightShadows	pub struct LayerLightShadows<'a> { pub lights: &'a crate::Engi
 LayerLightShadows impl Clone	derive(Clone)
 LayerLightShadows impl Copy	derive(Copy)
 LayerLightShadows impl Debug	derive(Debug)
+LayerPlanarReflection	pub struct LayerPlanarReflection<'a> { pub view: &'a wgpu::TextureView, pub clip_from_world: [[f32; 4]; 4], pub plane: [f32; 4], pub size: [u32; 2] }
+LayerPlanarReflection impl Clone	derive(Clone)
+LayerPlanarReflection impl Copy	derive(Copy)
+LayerPlanarReflection impl Debug	derive(Debug)
 LayeredStandardMaterial	pub struct LayeredStandardMaterial { pub base: StandardMaterial, pub layers: [MaterialLayer; 4], pub wetness: f32 }
 LayeredStandardMaterial impl Clone	derive(Clone)
 LayeredStandardMaterial impl Debug	derive(Debug)
@@ -3811,6 +3958,7 @@ MAX_EXTRA_DIRECTIONAL	pub const MAX_EXTRA_DIRECTIONAL: usize
 MAX_FAR_MESH_OCCLUDERS	pub const MAX_FAR_MESH_OCCLUDERS: usize
 MAX_INFLUENCES_COMPUTE	pub const MAX_INFLUENCES_COMPUTE: usize
 MAX_INFLUENCES_PER_VERTEX	pub const MAX_INFLUENCES_PER_VERTEX: usize
+MAX_INTERIOR_SHADE_VOLUMES	pub const MAX_INTERIOR_SHADE_VOLUMES: usize
 MAX_JOINTS_PER_SKIN	pub const MAX_JOINTS_PER_SKIN: usize
 MAX_LOCAL_CAPTURES	pub const MAX_LOCAL_CAPTURES: usize
 MAX_MESH_OCCLUDERS	pub const MAX_MESH_OCCLUDERS: usize
@@ -3890,6 +4038,25 @@ MaskedCullSkip impl Debug	derive(Debug)
 MaskedCullSkip impl Eq	derive(Eq)
 MaskedCullSkip impl PartialEq	derive(PartialEq)
 MaskedCullSkip::as_str	pub fn as_str(self) -> &'static str
+MaterialAnisotropy	#[non_exhaustive] pub enum MaterialAnisotropy { .. }
+MaterialAnisotropy impl Clone	derive(Clone)
+MaterialAnisotropy impl Copy	derive(Copy)
+MaterialAnisotropy impl Debug	derive(Debug)
+MaterialAnisotropy impl Default	derive(Default)
+MaterialAnisotropy impl Eq	derive(Eq)
+MaterialAnisotropy impl Hash	derive(Hash)
+MaterialAnisotropy impl PartialEq	derive(PartialEq)
+MaterialAnisotropy::ALL	pub const ALL: [Self; 6]
+MaterialAnisotropy::Off	Off
+MaterialAnisotropy::X1	X1
+MaterialAnisotropy::X16	X16
+MaterialAnisotropy::X2	X2
+MaterialAnisotropy::X4	X4
+MaterialAnisotropy::X8	X8
+MaterialAnisotropy::as_str	pub fn as_str(self) -> &'static str
+MaterialAnisotropy::clamp	pub fn clamp(self) -> u16
+MaterialAnisotropy::from_clamp	pub fn from_clamp(_: u16) -> Self
+MaterialAnisotropy::parse	pub fn parse(_: &str) -> Option<Self>
 MaterialArenaStats	pub struct MaterialArenaStats { pub live: u64, pub capacity: u32, pub stride: u64, pub buffer_creates: u64, pub epoch: u32 }
 MaterialArenaStats impl Clone	derive(Clone)
 MaterialArenaStats impl Copy	derive(Copy)
@@ -3918,6 +4085,42 @@ MaterialLayer impl Clone	derive(Clone)
 MaterialLayer impl Debug	derive(Debug)
 MaterialLayer impl Default	impl Default for MaterialLayer
 MaterialLayer impl PartialEq	derive(PartialEq)
+MaterialQualityLevel	pub enum MaterialQualityLevel { High, Medium, Low, Lowest }
+MaterialQualityLevel impl Clone	derive(Clone)
+MaterialQualityLevel impl Copy	derive(Copy)
+MaterialQualityLevel impl Debug	derive(Debug)
+MaterialQualityLevel impl Default	derive(Default)
+MaterialQualityLevel impl Eq	derive(Eq)
+MaterialQualityLevel impl Hash	derive(Hash)
+MaterialQualityLevel impl Ord	derive(Ord)
+MaterialQualityLevel impl PartialEq	derive(PartialEq)
+MaterialQualityLevel impl PartialOrd	derive(PartialOrd)
+MaterialQualityLevel::ALL	pub const ALL: [Self; 4]
+MaterialQualityLevel::from_index	pub const fn from_index(_: usize) -> Option<Self>
+MaterialQualityLevel::index	pub const fn index(self) -> usize
+MaterialQualityLevel::name	pub const fn name(self) -> &'static str
+MaterialQualityLevel::parse	pub fn parse(_: &str) -> Option<Self>
+MaterialQualityPrewarm	pub struct MaterialQualityPrewarm { pub levels: Vec<MaterialQualityLevel> }
+MaterialQualityPrewarm impl Clone	derive(Clone)
+MaterialQualityPrewarm impl Debug	derive(Debug)
+MaterialQualityPrewarm impl Default	derive(Default)
+MaterialQualityPrewarm impl Eq	derive(Eq)
+MaterialQualityPrewarm impl PartialEq	derive(PartialEq)
+MaterialQualityPrewarm impl Resource	derive(Resource)
+MaterialQualityPrewarmReport	pub struct MaterialQualityPrewarmReport { pub levels: Vec<MaterialQualityLevel>, pub materials: u32, pub error: Option<String> }
+MaterialQualityPrewarmReport impl Clone	derive(Clone)
+MaterialQualityPrewarmReport impl Debug	derive(Debug)
+MaterialQualityPrewarmReport impl Default	derive(Default)
+MaterialQualityPrewarmReport impl Eq	derive(Eq)
+MaterialQualityPrewarmReport impl PartialEq	derive(PartialEq)
+MaterialQualityPrewarmReport impl Resource	derive(Resource)
+MaterialQualityStats	pub struct MaterialQualityStats { pub level: MaterialQualityLevel, pub follows_shadows: bool, pub schemed_entities: u32, pub meshes_swapped: u32, pub empty_schemes: u32, pub resolutions: [u64; 4], pub level_changes: u64, pub pipelines_since_level_change: u64 }
+MaterialQualityStats impl Clone	derive(Clone)
+MaterialQualityStats impl Debug	derive(Debug)
+MaterialQualityStats impl Default	derive(Default)
+MaterialQualityStats impl Eq	derive(Eq)
+MaterialQualityStats impl PartialEq	derive(PartialEq)
+MaterialQualityStats impl Resource	derive(Resource)
 MaterialResidency	#[non_exhaustive] pub struct MaterialResidency { .. }
 MaterialResidency impl Clone	derive(Clone)
 MaterialResidency impl Copy	derive(Copy)
@@ -3947,6 +4150,17 @@ MaterialSamplers impl Eq	derive(Eq)
 MaterialSamplers impl Hash	derive(Hash)
 MaterialSamplers impl PartialEq	derive(PartialEq)
 MaterialSamplers::DEFAULT	pub const DEFAULT: Self
+MaterialSamplers::shared	pub fn shared(self) -> MaterialSampler
+MaterialScheme	pub struct MaterialScheme { pub levels: [Option<Arc<CpuMaterial>>; 4] }
+MaterialScheme impl Clone	derive(Clone)
+MaterialScheme impl Component	derive(Component)
+MaterialScheme impl Debug	derive(Debug)
+MaterialScheme impl Default	derive(Default)
+MaterialScheme::get	pub fn get(&self, _: MaterialQualityLevel) -> Option<&Arc<CpuMaterial>>
+MaterialScheme::is_empty	pub fn is_empty(&self) -> bool
+MaterialScheme::resolve	pub fn resolve(&self, _: MaterialQualityLevel) -> Option<(MaterialQualityLevel, &Arc<CpuMaterial>)>
+MaterialScheme::set	pub fn set(&mut self, _: MaterialQualityLevel, _: Option<Arc<CpuMaterial>>)
+MaterialScheme::with	pub fn with(mut self, _: MaterialQualityLevel, _: Arc<CpuMaterial>) -> Self
 MaterialShading	pub struct MaterialShading { pub model: ShadingModel, pub sheen: Option<FabricSheen> }
 MaterialShading impl Clone	derive(Clone)
 MaterialShading impl Component	derive(Component)
@@ -4117,6 +4331,8 @@ MeshOccluderBlock impl Pod	derive(Pod)
 MeshOccluderBlock impl Zeroable	derive(Zeroable)
 MeshOccluderBlock::bands	pub fn bands(&self) -> OccluderBands
 MeshOccluderBlock::build	pub fn build(_: &[MeshOccluder], _: &OccluderLighting) -> Self
+MeshOccluderBlock::build_with_far_band	pub fn build_with_far_band(_: &[MeshOccluder], _: &OccluderLighting, _: usize) -> (Self, FarOccluderBand)
+MeshOccluderBlock::build_with_far_band_into	pub fn build_with_far_band_into(_: &[MeshOccluder], _: &OccluderLighting, _: usize, _: &mut FarOccluderBand) -> Self
 MeshOccluderBlock::cell_mask	pub fn cell_mask(&self, _: Vec3) -> u32
 MeshOccluderBlock::count	pub fn count(&self) -> usize
 MeshOccluderBlock::far_count	pub fn far_count(&self) -> usize
@@ -4335,6 +4551,21 @@ OccluderBands impl Debug	derive(Debug)
 OccluderBands impl Default	derive(Default)
 OccluderBands impl Eq	derive(Eq)
 OccluderBands impl PartialEq	derive(PartialEq)
+OccluderFarBackend	pub enum OccluderFarBackend { Uniform, Storage }
+OccluderFarBackend impl Clone	derive(Clone)
+OccluderFarBackend impl Copy	derive(Copy)
+OccluderFarBackend impl Debug	derive(Debug)
+OccluderFarBackend impl Default	derive(Default)
+OccluderFarBackend impl Eq	derive(Eq)
+OccluderFarBackend impl PartialEq	derive(PartialEq)
+OccluderFarBackend::name	pub const fn name(self) -> &'static str
+OccluderFarDiagnostics	pub struct OccluderFarDiagnostics { pub backend: OccluderFarBackend, pub capacity: usize, pub host_budget: usize }
+OccluderFarDiagnostics impl Clone	derive(Clone)
+OccluderFarDiagnostics impl Copy	derive(Copy)
+OccluderFarDiagnostics impl Debug	derive(Debug)
+OccluderFarDiagnostics impl Default	impl Default for OccluderFarDiagnostics
+OccluderFarDiagnostics impl Eq	derive(Eq)
+OccluderFarDiagnostics impl PartialEq	derive(PartialEq)
 OccluderLighting	pub struct OccluderLighting { pub toward_sun: [f32; 3], pub sun: [f32; 3], pub sky_ambient: [[f32; 3]; 2], pub fill: Option<[[f32; 3]; 2]>, pub eye: [f32; 3] }
 OccluderLighting impl Clone	derive(Clone)
 OccluderLighting impl Copy	derive(Copy)
@@ -4443,6 +4674,20 @@ OverlayFit impl Copy	derive(Copy)
 OverlayFit impl Debug	derive(Debug)
 OverlayFit impl Eq	derive(Eq)
 OverlayFit impl PartialEq	derive(PartialEq)
+OverrideDraws	#[non_exhaustive] pub struct OverrideDraws { .. }
+OverrideDraws impl Clone	derive(Clone)
+OverrideDraws impl Copy	derive(Copy)
+OverrideDraws impl Debug	derive(Debug)
+OverrideDraws impl Default	derive(Default)
+OverrideDraws impl Eq	derive(Eq)
+OverrideDraws impl PartialEq	derive(PartialEq)
+OverrideDraws.emissive	pub emissive: u64
+OverrideDraws.ghost	pub ghost: u64
+OverrideDraws.plain	pub plain: u64
+OverrideDraws.tinted	pub tinted: u64
+OverrideDraws.unlit	pub unlit: u64
+OverrideDraws.xray	pub xray: u64
+OverrideDraws::categories	pub fn categories(&self) -> [(&'static str, u64); 6]
 OwnedYuv	pub struct OwnedYuv { pub width: u32, pub height: u32, pub bit_depth: u8, pub chroma_shift: (u32, u32), pub matrix: YuvMatrix, pub full_range: bool, pub planes: [Arc<[u8]>; 3] }
 OwnedYuv impl Clone	derive(Clone)
 OwnedYuv impl Debug	derive(Debug)
@@ -4450,6 +4695,8 @@ OwnedYuv impl PartialEq	derive(PartialEq)
 OwnedYuv::bytes	pub fn bytes(&self) -> usize
 OwnedYuv::planes	pub fn planes(&self) -> YuvPlanes<'_>
 PHYSICAL_CAMERA_FORMAT_VERSION	pub const PHYSICAL_CAMERA_FORMAT_VERSION: u32
+PLANAR_REFLECTION_VIEW_BASE	pub const PLANAR_REFLECTION_VIEW_BASE: u64
+PREVIEW_STAGING_BPP	pub const PREVIEW_STAGING_BPP: u32
 PRIMITIVE_FORMAT_VERSION	pub const PRIMITIVE_FORMAT_VERSION: u32
 PROBE_FACE_SIZE	pub const PROBE_FACE_SIZE: u32
 PROBE_SPECULAR_DETAIL_MAX	pub const PROBE_SPECULAR_DETAIL_MAX: f32
@@ -4570,6 +4817,17 @@ PhysicalCameraError impl Debug	derive(Debug)
 PhysicalCameraError impl Eq	derive(Eq)
 PhysicalCameraError impl Error	derive(Error)
 PhysicalCameraError impl PartialEq	derive(PartialEq)
+PipelineReplay	pub struct PipelineReplay { .. }
+PipelineReplay impl Debug	impl Debug for PipelineReplay
+PipelineReplay.entries	pub entries: usize
+PipelineReplay.ms	pub ms: f64
+PipelineReplay.pipelines_created	pub pipelines_created: u64
+PipelineReplay.recipes	pub recipes: usize
+PipelineReplay.replayed	pub replayed: usize
+PipelineReplay.skipped	pub skipped: Vec<ReplaySkip>
+PipelineReplay::hand_to	pub fn hand_to(&mut self, _: &crate::PipelineWarmQueue) -> bool
+PipelineReplay::skipped_by_code	pub fn skipped_by_code(&self) -> BTreeMap<&'static str, usize>
+PipelineReplay::take_renderer	pub fn take_renderer(&mut self) -> Option<FrameRenderer>
 PipelineWarmProgress	pub struct PipelineWarmProgress { pub done: u32, pub total: u32, pub tiers: Vec<TierProgress>, pub pipelines_outside: u64, pub outside_sites: Vec<(String, u32)>, pub started: bool, pub last_error: Option<String>, pub cache: crate::pipeline_cache::PipelineCacheStatus, pub deferred_pending: usize, pub deferred_built: u64, pub deferred_released: bool }
 PipelineWarmProgress impl Clone	derive(Clone)
 PipelineWarmProgress impl Debug	derive(Debug)
@@ -4595,6 +4853,7 @@ PipelineWarmQueue::new	pub fn new(_: usize) -> Self
 PipelineWarmQueue::note_scene_frame	pub fn note_scene_frame(&self)
 PipelineWarmQueue::progress	pub fn progress(&self) -> PipelineWarmProgress
 PipelineWarmQueue::push	pub fn push(&self, _: WarmTier, _: impl Into<String>, _: impl FnOnce(&RenderDevice) -> Result<(), String> + Send + 'static)
+PipelineWarmQueue::push_replayed_renderer	pub fn push_replayed_renderer(&self, _: crate::FrameRenderer, _: u64) -> bool
 PipelineWarmQueue::run_inline	pub fn run_inline(&self, _: &RenderDevice, _: WarmTier) -> usize
 PipelineWarmQueue::set_background_priority	pub fn set_background_priority(&self, _: bool)
 PipelineWarmQueue::set_engine_jobs	pub fn set_engine_jobs(&self, _: bool)
@@ -4604,12 +4863,88 @@ PipelineWarmQueue::shutdown	pub fn shutdown(&self)
 PipelineWarmQueue::shutdown_within	pub fn shutdown_within(&self, _: Duration) -> usize
 PipelineWarmQueue::stalled	pub fn stalled(&self, _: WarmTier, _: Duration) -> Option<WarmJobSnapshot>
 PipelineWarmQueue::start	pub fn start(&self, _: &RenderDevice)
+PipelineWarmQueue::take_replayed_renderer	pub fn take_replayed_renderer(&self, _: u64) -> Option<crate::FrameRenderer>
 PipelineWarmQueue::take_warmed_renderer	pub fn take_warmed_renderer(&self) -> Option<crate::FrameRenderer>
 PipelineWarmQueue::threads	pub fn threads(&self) -> usize
 PipelineWarmQueue::try_wait_tier	pub fn try_wait_tier(&self, _: WarmTier, _: Duration) -> Result<(), WarmTierTimeout>
 PipelineWarmQueue::wait_tier	pub fn wait_tier(&self, _: WarmTier, _: Duration) -> bool
 PipelineWarmQueue::warm_renderer	pub fn warm_renderer(&self, _: WarmTier, _: impl Into<String>, _: crate::FrameRenderer, _: impl FnOnce(&mut crate::FrameRenderer, &RenderDevice) -> Result<(), String> + Send + 'static) -> RendererWarm
 PipelineWarmQueue::warm_target	pub fn warm_target(&self, _: wgpu::TextureFormat, _: u32) -> bool
+PlanarBudgetSource	pub enum PlanarBudgetSource { Resource, Preset, PlatformDefault }
+PlanarBudgetSource impl Clone	derive(Clone)
+PlanarBudgetSource impl Copy	derive(Copy)
+PlanarBudgetSource impl Debug	derive(Debug)
+PlanarBudgetSource impl Default	derive(Default)
+PlanarBudgetSource impl Eq	derive(Eq)
+PlanarBudgetSource impl PartialEq	derive(PartialEq)
+PlanarBudgetSource::as_str	pub const fn as_str(self) -> &'static str
+PlanarReflectionBudget	pub struct PlanarReflectionBudget { pub max_views: u32, pub max_texels: u64 }
+PlanarReflectionBudget impl Clone	derive(Clone)
+PlanarReflectionBudget impl Copy	derive(Copy)
+PlanarReflectionBudget impl Debug	derive(Debug)
+PlanarReflectionBudget impl Eq	derive(Eq)
+PlanarReflectionBudget impl PartialEq	derive(PartialEq)
+PlanarReflectionBudget impl Resource	derive(Resource)
+PlanarReflectionBudget::OFF	pub const OFF: Self
+PlanarReflectionBudget::for_preset	pub fn for_preset(_: crate::RenderProfilePreset) -> Self
+PlanarReflectionCamera	pub struct PlanarReflectionCamera { pub view: Mat4, pub projection: Mat4 }
+PlanarReflectionCamera impl Clone	derive(Clone)
+PlanarReflectionCamera impl Copy	derive(Copy)
+PlanarReflectionCamera impl Debug	derive(Debug)
+PlanarReflectionCamera impl PartialEq	derive(PartialEq)
+PlanarReflectionCamera::clip_from_world	pub fn clip_from_world(&self) -> Mat4
+PlanarReflectionCamera::eye	pub fn eye(&self) -> Vec3
+PlanarReflectionCamera::eye_camera	pub fn eye_camera(&self) -> crate::EyeCamera
+PlanarReflectionDecision	pub struct PlanarReflectionDecision { pub id: u64, pub distance: f32, pub size: [u32; 2], pub skip: Option<PlanarReflectionSkip> }
+PlanarReflectionDecision impl Clone	derive(Clone)
+PlanarReflectionDecision impl Copy	derive(Copy)
+PlanarReflectionDecision impl Debug	derive(Debug)
+PlanarReflectionDecision impl PartialEq	derive(PartialEq)
+PlanarReflectionDecision::drawn	pub const fn drawn(&self) -> bool
+PlanarReflectionFrame	pub struct PlanarReflectionFrame { pub view_id: u64, pub size: [u32; 2], pub clip_from_world: regia_core::glam::Mat4, pub eye: [f32; 3], pub timing: TextureViewFrame }
+PlanarReflectionFrame impl Clone	derive(Clone)
+PlanarReflectionFrame impl Copy	derive(Copy)
+PlanarReflectionFrame impl Debug	derive(Debug)
+PlanarReflectionFrame impl PartialEq	derive(PartialEq)
+PlanarReflectionRequest	pub struct PlanarReflectionRequest { pub id: u64, pub plane: ReflectionPlane, pub bounds_min: Vec3, pub bounds_max: Vec3, pub settings: PlanarReflectionSettings }
+PlanarReflectionRequest impl Clone	derive(Clone)
+PlanarReflectionRequest impl Copy	derive(Copy)
+PlanarReflectionRequest impl Debug	derive(Debug)
+PlanarReflectionRequest impl PartialEq	derive(PartialEq)
+PlanarReflectionRow	pub struct PlanarReflectionRow { pub entity: u64, pub distance: f32, pub size: [u32; 2], pub skip: Option<PlanarReflectionSkip>, pub view_id: Option<u64>, pub clip_from_world: Option<Mat4>, pub cpu_ms: f32, pub gpu_ms: f32, pub error: Option<String> }
+PlanarReflectionRow impl Clone	derive(Clone)
+PlanarReflectionRow impl Debug	derive(Debug)
+PlanarReflectionRow impl PartialEq	derive(PartialEq)
+PlanarReflectionSettings	pub struct PlanarReflectionSettings { pub resolution_scale: f32, pub max_distance: f32, pub clip_plane_bias: f32 }
+PlanarReflectionSettings impl Clone	derive(Clone)
+PlanarReflectionSettings impl Copy	derive(Copy)
+PlanarReflectionSettings impl Debug	derive(Debug)
+PlanarReflectionSettings impl Default	impl Default for PlanarReflectionSettings
+PlanarReflectionSettings impl PartialEq	derive(PartialEq)
+PlanarReflectionSettings::MIN_SCALE	pub const MIN_SCALE: f32
+PlanarReflectionSettings::extent	pub fn extent(&self, _: [u32; 2]) -> [u32; 2]
+PlanarReflectionSettings::sanitized	pub fn sanitized(self) -> Self
+PlanarReflectionSkip	pub enum PlanarReflectionSkip { Off, OutOfView, TooFar, BehindPlane, Budget }
+PlanarReflectionSkip impl Clone	derive(Clone)
+PlanarReflectionSkip impl Copy	derive(Copy)
+PlanarReflectionSkip impl Debug	derive(Debug)
+PlanarReflectionSkip impl Eq	derive(Eq)
+PlanarReflectionSkip impl Hash	derive(Hash)
+PlanarReflectionSkip impl PartialEq	derive(PartialEq)
+PlanarReflectionSkip::as_str	pub const fn as_str(self) -> &'static str
+PlanarReflectionStats	pub struct PlanarReflectionStats { pub budget: PlanarReflectionBudget, pub budget_source: PlanarBudgetSource, pub reflectors: u32, pub screen_space: u32, pub drawn: u32, pub texels: u64, pub cpu_ms: f32, pub gpu_ms: f32, pub rows: Vec<PlanarReflectionRow>, pub seq: u64 }
+PlanarReflectionStats impl Clone	derive(Clone)
+PlanarReflectionStats impl Debug	derive(Debug)
+PlanarReflectionStats impl Default	impl Default for PlanarReflectionStats
+PlanarReflectionStats impl PartialEq	derive(PartialEq)
+PlanarReflector	pub struct PlanarReflector { pub reflection: Reflection, pub half_extents: Vec3 }
+PlanarReflector impl Clone	derive(Clone)
+PlanarReflector impl Component	derive(Component)
+PlanarReflector impl Copy	derive(Copy)
+PlanarReflector impl Debug	derive(Debug)
+PlanarReflector impl PartialEq	derive(PartialEq)
+PlanarReflector::planar	pub fn planar(_: PlanarReflectionSettings, _: Vec3) -> Self
+PlanarReflector::request	pub fn request(&self, _: u64, _: &GlobalTransform) -> Option<PlanarReflectionRequest>
 PlaneCover	pub struct PlaneCover { pub form_factor: f32, pub lower_share: f32 }
 PlaneCover impl Clone	derive(Clone)
 PlaneCover impl Copy	derive(Copy)
@@ -4746,13 +5081,57 @@ PrepassOcclusionStats impl Debug	derive(Debug)
 PrepassOcclusionStats impl Default	derive(Default)
 PrepassOcclusionStats impl Eq	derive(Eq)
 PrepassOcclusionStats impl PartialEq	derive(PartialEq)
-PresentPolicy	pub enum PresentPolicy { Vsync, Uncapped, Vrr, Mailbox }
+PresentPolicy	#[non_exhaustive] pub enum PresentPolicy { .. }
 PresentPolicy impl Clone	derive(Clone)
 PresentPolicy impl Copy	derive(Copy)
 PresentPolicy impl Debug	derive(Debug)
 PresentPolicy impl Default	derive(Default)
 PresentPolicy impl Eq	derive(Eq)
 PresentPolicy impl PartialEq	derive(PartialEq)
+PresentPolicy::Fifo	Fifo
+PresentPolicy::Mailbox	Mailbox
+PresentPolicy::Uncapped	Uncapped
+PresentPolicy::Vrr	Vrr
+PresentPolicy::Vsync	Vsync
+PresentPolicy::name	pub fn name(self) -> &'static str
+PresentStamp	pub struct PresentStamp { pub frame: u64, pub at: Instant, pub source: PresentTimeSource }
+PresentStamp impl Clone	derive(Clone)
+PresentStamp impl Copy	derive(Copy)
+PresentStamp impl Debug	derive(Debug)
+PresentStamp impl Eq	derive(Eq)
+PresentStamp impl PartialEq	derive(PartialEq)
+PresentTimeSource	#[non_exhaustive] pub enum PresentTimeSource { .. }
+PresentTimeSource impl Clone	derive(Clone)
+PresentTimeSource impl Copy	derive(Copy)
+PresentTimeSource impl Debug	derive(Debug)
+PresentTimeSource impl Eq	derive(Eq)
+PresentTimeSource impl Hash	derive(Hash)
+PresentTimeSource impl PartialEq	derive(PartialEq)
+PresentTimeSource::Cpu	Cpu
+PresentTimeSource::Vulkan	Vulkan
+PresentTimeSource::as_str	pub fn as_str(self) -> &'static str
+PresentTimes	pub struct PresentTimes { .. }
+PresentTimes impl Debug	derive(Debug)
+PresentTimes impl Default	derive(Default)
+PresentTimes impl Resource	derive(Resource)
+PresentTimes::driver_timing_active	pub fn driver_timing_active(&self) -> bool
+PresentTimes::last	pub fn last(&self) -> Option<PresentStamp>
+PresentTimes::mean_interval	pub fn mean_interval(&self) -> Option<Duration>
+PresentTimes::next_present_estimate	pub fn next_present_estimate(&self, _: Instant) -> Option<Instant>
+PresentTimes::out_of_order	pub fn out_of_order(&self) -> u64
+PresentTimes::overflowed	pub fn overflowed(&self) -> u64
+PresentTimes::pending_len	pub fn pending_len(&self) -> usize
+PresentTimes::presents	pub fn presents(&self) -> u64
+PresentTimes::recent	pub fn recent(&self) -> impl ExactSizeIterator<Item = PresentStamp> + '_
+PresentTimes::record	pub fn record(&mut self, _: PresentStamp) -> bool
+PresentTimes::recorded	pub fn recorded(&self) -> u64
+PresentTimes::refresh_period	pub fn refresh_period(&self) -> Option<Duration>
+PresentTimes::refresh_period_source	pub fn refresh_period_source(&self) -> Option<RefreshPeriodSource>
+PresentTimes::set_monitor_refresh_period	pub fn set_monitor_refresh_period(&mut self, _: Option<Duration>)
+PresentTimes::source	pub fn source(&self) -> Option<PresentTimeSource>
+PresentTimes::surface_replaced	pub fn surface_replaced(&mut self)
+PresentTimes::take	pub fn take(&mut self) -> Vec<PresentStamp>
+PresentTimes::unreported	pub fn unreported(&self) -> u64
 PresetFrameResult	pub struct PresetFrameResult { pub preset: String, pub status: BackendStatus, pub detail: Option<String> }
 PresetFrameResult impl Clone	derive(Clone)
 PresetFrameResult impl Debug	derive(Debug)
@@ -4767,6 +5146,10 @@ PresetLimits impl Deserialize	derive(Deserialize)
 PresetLimits impl Eq	derive(Eq)
 PresetLimits impl PartialEq	derive(PartialEq)
 PresetLimits impl Serialize	derive(Serialize)
+PreviewRead	pub struct PreviewRead { pub texels: Texels, pub source_width: u32, pub source_height: u32, pub staging_width: u32, pub staging_height: u32, pub staging_bytes: u64 }
+PreviewRead impl Clone	derive(Clone)
+PreviewRead impl Debug	derive(Debug)
+PreviewRead impl PartialEq	derive(PartialEq)
 Primitive	pub struct Primitive { pub format_version: u32, pub shape: PrimitiveShape, pub color: [f32; 4], pub roughness: f32, pub metallic: f32 }
 Primitive impl Clone	derive(Clone)
 Primitive impl Component	derive(Component)
@@ -5023,9 +5406,38 @@ ReferenceOverlayStats impl Debug	derive(Debug)
 ReferenceOverlayStats impl Default	derive(Default)
 ReferenceOverlayStats impl Eq	derive(Eq)
 ReferenceOverlayStats impl PartialEq	derive(PartialEq)
+Reflection	pub enum Reflection { ScreenSpace, Planar { resolution_scale: f32, max_distance: f32, clip_plane_bias: f32 } }
+Reflection impl Clone	derive(Clone)
+Reflection impl Copy	derive(Copy)
+Reflection impl Debug	derive(Debug)
+Reflection impl Default	derive(Default)
+Reflection impl From	impl From<PlanarReflectionSettings> for Reflection
+Reflection impl PartialEq	derive(PartialEq)
+Reflection::planar	pub const fn planar(&self) -> Option<PlanarReflectionSettings>
+ReflectionPlane	pub struct ReflectionPlane { pub normal: Vec3, pub offset: f32 }
+ReflectionPlane impl Clone	derive(Clone)
+ReflectionPlane impl Copy	derive(Copy)
+ReflectionPlane impl Debug	derive(Debug)
+ReflectionPlane impl PartialEq	derive(PartialEq)
+ReflectionPlane::as_vec4	pub fn as_vec4(&self) -> Vec4
+ReflectionPlane::horizontal	pub const fn horizontal(_: f32) -> Self
+ReflectionPlane::mirror_matrix	pub fn mirror_matrix(&self) -> Mat4
+ReflectionPlane::mirror_point	pub fn mirror_point(&self, _: Vec3) -> Vec3
+ReflectionPlane::signed_distance	pub fn signed_distance(&self, _: Vec3) -> f32
+ReflectionPlane::through	pub fn through(_: Vec3, _: Vec3) -> Option<Self>
 ReflectionProbe	pub struct ReflectionProbe { pub id: u64, pub center: [f32; 3], pub half_extent: [f32; 3], pub equirect: Vec<u8>, pub width: u32, pub height: u32 }
 ReflectionProbe impl Clone	derive(Clone)
 ReflectionProbe impl Debug	derive(Debug)
+RefreshPeriodSource	#[non_exhaustive] pub enum RefreshPeriodSource { .. }
+RefreshPeriodSource impl Clone	derive(Clone)
+RefreshPeriodSource impl Copy	derive(Copy)
+RefreshPeriodSource impl Debug	derive(Debug)
+RefreshPeriodSource impl Eq	derive(Eq)
+RefreshPeriodSource impl Hash	derive(Hash)
+RefreshPeriodSource impl PartialEq	derive(PartialEq)
+RefreshPeriodSource::Driver	Driver
+RefreshPeriodSource::Monitor	Monitor
+RefreshPeriodSource::as_str	pub fn as_str(self) -> &'static str
 ReloadedImage	pub struct ReloadedImage { pub rgba: Vec<u8>, pub compressed: Option<Arc<CompressedTexture>> }
 ReloadedImage impl Clone	derive(Clone)
 ReloadedImage impl Debug	derive(Debug)
@@ -5048,14 +5460,17 @@ RenderDevice::adapter_selection	pub fn adapter_selection(&self) -> &crate::Adapt
 RenderDevice::attach_pipeline_cache	pub fn attach_pipeline_cache(&mut self, _: Option<&std::path::Path>) -> bool
 RenderDevice::device_id	pub fn device_id(&self) -> u64
 RenderDevice::dx12_compiler	pub fn dx12_compiler(&self) -> Option<crate::backend_policy::Dx12ShaderCompiler>
+RenderDevice::early	pub fn early(_: &crate::RenderSettings) -> Result<Self, RenderError>
 RenderDevice::from_parts	pub fn from_parts(_: wgpu::Instance, _: wgpu::Adapter, _: wgpu::Device, _: wgpu::Queue, _: RenderCapabilities) -> Self
 RenderDevice::headless	pub fn headless() -> Result<Self, RenderError>
 RenderDevice::headless_with_flags	pub fn headless_with_flags(_: wgpu::InstanceFlags) -> Result<Self, RenderError>
 RenderDevice::headless_with_profile	pub fn headless_with_profile(_: crate::minspec::MinspecProfile) -> Result<Self, RenderError>
 RenderDevice::headless_with_ray_queries	pub fn headless_with_ray_queries() -> Result<Self, RenderError>
 RenderDevice::headless_withholding	pub fn headless_withholding(_: wgpu::Features) -> Result<Self, RenderError>
+RenderDevice::is_early	pub fn is_early(&self) -> bool
 RenderDevice::new	pub fn new(_: wgpu::Instance, _: Option<&wgpu::Surface<'_>>) -> Result<Self, RenderError>
 RenderDevice::new_with_profile	pub fn new_with_profile(_: wgpu::Instance, _: Option<&wgpu::Surface<'_>>, _: Option<crate::minspec::MinspecProfile>) -> Result<Self, RenderError>
+RenderDevice::notices	pub fn notices(&self) -> &[crate::backend_policy::RenderNotice]
 RenderDevice::poll_nonblocking	pub fn poll_nonblocking(&self) -> Result<(), RenderError>
 RenderDevice::shared_headless	pub fn shared_headless() -> Result<Self, RenderError>
 RenderDevice::shared_pipelines	pub fn shared_pipelines(&self) -> &std::sync::Arc<crate::device_pipelines::DevicePipelines>
@@ -5080,6 +5495,43 @@ RenderGraph::resolve	pub fn resolve(&self, _: &[&str]) -> Result<CompiledGraph, 
 RenderGraph::try_compile	pub fn try_compile(&self, _: &[&str]) -> Result<Vec<usize>, GraphCompileError>
 RenderGraph::versioned	pub fn versioned() -> Self
 RenderGraphNode	pub struct RenderGraphNode { pub id: String, pub inputs: Vec<GraphInput>, pub outputs: Vec<GraphOutput>, pub slot: Option<GraphSlot>, pub pipelines: Vec<&'static str>, pub record: GraphRecord }
+RenderNotice	#[non_exhaustive] pub struct RenderNotice { .. }
+RenderNotice impl Clone	derive(Clone)
+RenderNotice impl Debug	derive(Debug)
+RenderNotice impl Eq	derive(Eq)
+RenderNotice impl PartialEq	derive(PartialEq)
+RenderNotice.code	pub code: &'static str
+RenderNotice.estimated_first_load_secs	pub estimated_first_load_secs: Option<u32>
+RenderNotice.kind	pub kind: RenderNoticeKind
+RenderNotice.message	pub message: String
+RenderNotice::new	pub fn new(_: RenderNoticeKind, _: impl Into<String>, _: Option<u32>) -> Self
+RenderNoticeKind	#[non_exhaustive] pub enum RenderNoticeKind { .. }
+RenderNoticeKind impl Clone	derive(Clone)
+RenderNoticeKind impl Copy	derive(Copy)
+RenderNoticeKind impl Debug	derive(Debug)
+RenderNoticeKind impl Eq	derive(Eq)
+RenderNoticeKind impl Hash	derive(Hash)
+RenderNoticeKind impl PartialEq	derive(PartialEq)
+RenderNoticeKind::Dx12ColdShaderCache	Dx12ColdShaderCache
+RenderNoticeKind::Dx12Fxc	Dx12Fxc
+RenderNoticeKind::UpstreamWgpuHal	UpstreamWgpuHal
+RenderNoticeKind::code	pub const fn code(self) -> &'static str
+RenderNotices	pub struct RenderNotices { .. }
+RenderNotices impl Clone	derive(Clone)
+RenderNotices impl Debug	derive(Debug)
+RenderNotices impl Default	derive(Default)
+RenderNotices impl Eq	derive(Eq)
+RenderNotices impl PartialEq	derive(PartialEq)
+RenderNotices impl Resource	derive(Resource)
+RenderNotices::active	pub fn active(&self) -> &[RenderNotice]
+RenderNotices::from_selection	pub fn from_selection(_: wgpu::Backend, _: Option<Dx12ShaderCompiler>, _: bool, _: bool) -> Self
+RenderNotices::is_empty	pub fn is_empty(&self) -> bool
+RenderNotices::mark_shown	pub fn mark_shown(&mut self, _: RenderNoticeKind)
+RenderNotices::new	pub fn new(_: Vec<RenderNotice>) -> Self
+RenderNotices::set_active	pub fn set_active(&mut self, _: Vec<RenderNotice>)
+RenderNotices::take_unshown	pub fn take_unshown(&mut self) -> Vec<RenderNotice>
+RenderNotices::unshown	pub fn unshown(&self) -> impl Iterator<Item = &RenderNotice>
+RenderNotices::unshown_display_text	pub fn unshown_display_text(&self) -> Option<String>
 RenderOutHud	pub struct RenderOutHud { .. }
 RenderOutHud impl Clone	derive(Clone)
 RenderOutHud impl Resource	derive(Resource)
@@ -5211,6 +5663,14 @@ RendererWarm impl Clone	derive(Clone)
 RendererWarm::cancel	pub fn cancel(&self, _: &PipelineWarmQueue) -> bool
 RendererWarm::is_done	pub fn is_done(&self) -> bool
 RendererWarm::take	pub fn take(&self) -> Option<WarmedRenderer>
+ReplaySettings	pub struct ReplaySettings { pub qualities: Vec<FrameQuality>, pub posts: Vec<PostSettings>, pub fogs: Vec<FogSettings> }
+ReplaySettings impl Clone	derive(Clone)
+ReplaySettings impl Debug	derive(Debug)
+ReplaySettings impl Default	impl Default for ReplaySettings
+ReplaySettings::for_render_settings	pub fn for_render_settings(_: &crate::RenderSettings) -> Self
+ReplaySettings::with_fog	pub fn with_fog(mut self, _: FogSettings) -> Self
+ReplaySettings::with_post	pub fn with_post(mut self, _: PostSettings) -> Self
+ReplaySettings::with_quality	pub fn with_quality(mut self, _: FrameQuality) -> Self
 ResidencyFeedbackStats	#[non_exhaustive] pub struct ResidencyFeedbackStats { .. }
 ResidencyFeedbackStats impl Clone	derive(Clone)
 ResidencyFeedbackStats impl Debug	derive(Debug)
@@ -5494,6 +5954,13 @@ ScreenPassReport impl Debug	derive(Debug)
 ScreenPassReport impl Default	derive(Default)
 ScreenPassReport impl Eq	derive(Eq)
 ScreenPassReport impl PartialEq	derive(PartialEq)
+ScreenReuseReport	pub struct ScreenReuseReport { pub skin_content_key: u64, pub held_frames: u32, pub gather_reuse: bool, pub resolve_frozen: bool }
+ScreenReuseReport impl Clone	derive(Clone)
+ScreenReuseReport impl Copy	derive(Copy)
+ScreenReuseReport impl Debug	derive(Debug)
+ScreenReuseReport impl Default	derive(Default)
+ScreenReuseReport impl Eq	derive(Eq)
+ScreenReuseReport impl PartialEq	derive(PartialEq)
 ScreenSpaceGiSettings	pub struct ScreenSpaceGiSettings { pub quarter_gather: bool }
 ScreenSpaceGiSettings impl Clone	derive(Clone)
 ScreenSpaceGiSettings impl Copy	derive(Copy)
@@ -5724,6 +6191,29 @@ SharedImageError impl Eq	derive(Eq)
 SharedImageError impl Error	derive(Error)
 SharedImageError impl PartialEq	derive(PartialEq)
 SharedOverlay	pub type SharedOverlay = Arc<Mutex<Box<dyn OverlayDraw>>>
+SharedParamTable	pub struct SharedParamTable { .. }
+SharedParamTable impl Clone	derive(Clone)
+SharedParamTable impl Debug	derive(Debug)
+SharedParamTable impl Default	impl Default for SharedParamTable
+SharedParamTable::base_of	pub fn base_of(&self, _: &str) -> Option<u32>
+SharedParamTable::flush	pub fn flush(&mut self, _: &wgpu::Queue, _: &wgpu::Buffer) -> bool
+SharedParamTable::flush_with	pub fn flush_with(&mut self, _: impl FnOnce(u64, &[u8])) -> bool
+SharedParamTable::is_dirty	pub fn is_dirty(&self) -> bool
+SharedParamTable::layout_epoch	pub fn layout_epoch(&self) -> u64
+SharedParamTable::mark_all_dirty	pub fn mark_all_dirty(&mut self)
+SharedParamTable::new	pub fn new() -> Self
+SharedParamTable::read_slot	pub fn read_slot(&self, _: &str, _: usize) -> Option<[f32; 4]>
+SharedParamTable::register_set	pub fn register_set(&mut self, _: &str, _: &[[f32; 4]]) -> Result<u32, SharedParamTableError>
+SharedParamTable::remove_set	pub fn remove_set(&mut self, _: &str) -> bool
+SharedParamTable::resolve_bases	pub fn resolve_bases(&self, _: &[Option<Arc<str>>; MAX_SHARED_PARAM_SETS]) -> [u32; 4]
+SharedParamTable::upload_count	pub fn upload_count(&self) -> u64
+SharedParamTable::write_slot	pub fn write_slot(&mut self, _: &str, _: usize, _: [f32; 4]) -> bool
+SharedParamTableError	pub enum SharedParamTableError { TableFull { key: String, needed: usize, available: usize, capacity: usize } }
+SharedParamTableError impl Clone	derive(Clone)
+SharedParamTableError impl Debug	derive(Debug)
+SharedParamTableError impl Eq	derive(Eq)
+SharedParamTableError impl Error	derive(Error)
+SharedParamTableError impl PartialEq	derive(PartialEq)
 SharedPass	pub enum SharedPass { Depth, Shadow { index: u32 }, Color, Velocity, Receiver }
 SharedPass impl Clone	derive(Clone)
 SharedPass impl Copy	derive(Copy)
@@ -5760,6 +6250,7 @@ SharedPassDraw::set_engine_lights	fn set_engine_lights(&mut self, _: Option<&cra
 SharedPassDraw::set_engine_precip_occlusion	fn set_engine_precip_occlusion(&mut self, _: Option<&wgpu::TextureView>) { .. }
 SharedPassDraw::set_engine_sky_irradiance	fn set_engine_sky_irradiance(&mut self, _: Option<(&wgpu::TextureView, &wgpu::TextureView)>) { .. }
 SharedPassDraw::set_engine_sun_traced	fn set_engine_sun_traced(&mut self, _: bool) { .. }
+SharedPassDraw::set_mesh_occluder_far_band	fn set_mesh_occluder_far_band(&mut self, _: Option<&crate::FarOccluderBand>) { .. }
 SharedPassDraw::set_outdoor_portals	fn set_outdoor_portals(&mut self, _: Option<&crate::viscells::OutdoorPortals>) { .. }
 SharedPassDraw::set_trace_casters	fn set_trace_casters(&mut self, _: bool) { .. }
 SharedPassDraw::set_view	fn set_view(&mut self, _: Option<u64>) { .. }
@@ -5777,6 +6268,15 @@ SharedUpload::writes	impl<'a> SharedUpload<'a>: pub fn writes(&self) -> u32
 SharedVulkanSession	pub struct SharedVulkanSession { pub instance: wgpu::Instance, pub adapter: wgpu::Adapter, pub device: wgpu::Device, pub queue: wgpu::Queue, pub instance_extensions: Vec<String>, pub device_extensions: Vec<String> }
 SharedVulkanSession impl Debug	derive(Debug)
 SharedVulkanSession::into_render_device	pub fn into_render_device(self) -> crate::RenderDevice
+SheenFactors	pub struct SheenFactors { pub color: [f32; 3], pub roughness: f32, pub map_unsampled: bool }
+SheenFactors impl Clone	derive(Clone)
+SheenFactors impl Copy	derive(Copy)
+SheenFactors impl Debug	derive(Debug)
+SheenFactors impl Default	impl Default for SheenFactors
+SheenFactors impl PartialEq	derive(PartialEq)
+SheenFactors::OFF	pub const OFF: Self
+SheenFactors::fabric	pub fn fabric(&self) -> Option<FabricSheen>
+SheenFactors::is_on	pub fn is_on(&self) -> bool
 SinglePassFallback	pub enum SinglePassFallback { NoTextureTable, StorageLimits, LightmapReceivers }
 SinglePassFallback impl Clone	derive(Clone)
 SinglePassFallback impl Copy	derive(Copy)
@@ -5875,6 +6375,15 @@ SpatialUpscaler impl Debug	derive(Debug)
 SpatialUpscaler impl Default	derive(Default)
 SpatialUpscaler impl Eq	derive(Eq)
 SpatialUpscaler impl PartialEq	derive(PartialEq)
+SpecularFactors	pub struct SpecularFactors { pub factor: f32, pub color: [f32; 3], pub map_unsampled: bool }
+SpecularFactors impl Clone	derive(Clone)
+SpecularFactors impl Copy	derive(Copy)
+SpecularFactors impl Debug	derive(Debug)
+SpecularFactors impl Default	impl Default for SpecularFactors
+SpecularFactors impl PartialEq	derive(PartialEq)
+SpecularFactors::DEFAULT	pub const DEFAULT: Self
+SpecularFactors::is_default	pub fn is_default(&self) -> bool
+SpecularFactors::lanes	pub fn lanes(&self) -> [f32; 4]
 SpecularLobe	pub struct SpecularLobe { pub lerp: f32, pub length: f32 }
 SpecularLobe impl Clone	derive(Clone)
 SpecularLobe impl Copy	derive(Copy)
@@ -6148,7 +6657,7 @@ SurfaceChoice impl Copy	derive(Copy)
 SurfaceChoice impl Debug	derive(Debug)
 SurfaceChoice impl Eq	derive(Eq)
 SurfaceChoice impl PartialEq	derive(PartialEq)
-SurfaceGraph	pub struct SurfaceGraph { pub key: u64, pub wgsl: Arc<str>, pub vertex_wgsl: Option<Arc<str>>, pub uses_uv1: bool, pub uses_time: bool, pub max_vertex_offset: f32, pub params: [[f32; 4]; GRAPH_PARAM_SLOTS], pub textures: [Option<GraphTexture>; GRAPH_TEXTURE_SLOTS] }
+SurfaceGraph	pub struct SurfaceGraph { pub key: u64, pub wgsl: Arc<str>, pub vertex_wgsl: Option<Arc<str>>, pub uses_uv1: bool, pub uses_time: bool, pub max_vertex_offset: f32, pub params: [[f32; 4]; GRAPH_PARAM_SLOTS], pub textures: [Option<GraphTexture>; GRAPH_TEXTURE_SLOTS], pub shared_sets: [Option<Arc<str>>; MAX_SHARED_PARAM_SETS] }
 SurfaceGraph impl Clone	derive(Clone)
 SurfaceGraph impl Debug	derive(Debug)
 SurfaceGraph::code	pub fn code(&self) -> GraphCode
@@ -6448,6 +6957,7 @@ TransientTexture impl Debug	derive(Debug)
 TranslucentLayer	pub trait TranslucentLayer: Send + Sync { fn simulate(&self, _: &wgpu::TextureView, _: &LayerCamera, _: &mut wgpu::CommandEncoder); fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: wgpu::TextureFormat); .. }
 TranslucentLayer::bind_decal_targets	fn bind_decal_targets(&self, _: Option<&wgpu::TextureView>, _: Option<&wgpu::TextureView>) { .. }
 TranslucentLayer::bind_light_shadows	fn bind_light_shadows(&self, _: Option<&LayerLightShadows<'_>>) { .. }
+TranslucentLayer::bind_planar_reflection	fn bind_planar_reflection(&self, _: Option<&LayerPlanarReflection<'_>>) { .. }
 TranslucentLayer::bind_precipitation_occlusion	fn bind_precipitation_occlusion(&self, _: Option<&crate::surface_weather::PrecipOcclusionBinding<'_>>) { .. }
 TranslucentLayer::bind_sun_occlusion	fn bind_sun_occlusion(&self, _: Option<&crate::surface_weather::PrecipOcclusionBinding<'_>>) { .. }
 TranslucentLayer::capture_name	fn capture_name(&self) -> &str { .. }
@@ -6479,6 +6989,15 @@ TubeLight impl Default	impl Default for TubeLight
 TubeLight impl PartialEq	derive(PartialEq)
 TubeLight impl Reflect	derive(Reflect)
 UNCOMPRESSED_TEXTURE_LIMIT	pub const UNCOMPRESSED_TEXTURE_LIMIT: usize
+UNUSED_PIN_WARN_FRAMES	pub const UNUSED_PIN_WARN_FRAMES: u64
+UnlitFog	pub struct UnlitFog;
+UnlitFog impl Clone	derive(Clone)
+UnlitFog impl Component	derive(Component)
+UnlitFog impl Copy	derive(Copy)
+UnlitFog impl Debug	derive(Debug)
+UnlitFog impl Default	derive(Default)
+UnlitFog impl Eq	derive(Eq)
+UnlitFog impl PartialEq	derive(PartialEq)
 UploadBytes	pub struct UploadBytes { .. }
 UploadBytes impl Clone	derive(Clone)
 UploadBytes impl Debug	impl Debug for UploadBytes
@@ -7029,6 +7548,7 @@ apply_dyn_res_scale	pub fn apply_dyn_res_scale(_: Option<Res<DynResGovernor>>, _
 apply_fog	pub fn apply_fog(_: [f32; 3], _: f32, _: f32, _: &FogSettings) -> [f32; 3]
 apply_glass_damage	pub fn apply_glass_damage(_: Option<Res<GlassCrackSets>>, _: Query<(Entity, &mut GlassDamage, &MeshRenderer, Option<&GlobalTransform>)>, _: MessageWriter<GlassLevelChanged>)
 apply_level_look	pub fn apply_level_look(_: &mut PostSettings, _: &regia_scene::level::LevelLook)
+apply_material_schemes	pub fn apply_material_schemes(_: Option<ResMut<ExtractedFrame>>, _: Query<(Entity, Ref<MaterialScheme>)>, _: Option<Res<RuntimeRenderer>>, _: Option<Res<RenderSettings>>, _: ResMut<MaterialQualityStats>, _: Local<SchemeCache>)
 apply_profile_frame_cap	pub fn apply_profile_frame_cap(_: &RenderProfile, _: &mut regia_app::FramePacing, _: &mut OutputSettings)
 apply_surface_weather	pub fn apply_surface_weather(_: SurfaceSample, _: &ResolvedWeatherResponse, _: &SurfaceWeatherFrame, _: f32) -> SurfaceSample
 asset_mesh_key	pub const fn asset_mesh_key(_: AssetId) -> u64
@@ -7048,6 +7568,8 @@ assign_clusters	pub fn assign_clusters(_: &[LabLocalLight], _: &LightView, _: u3
 assign_draw_identities	pub fn assign_draw_identities(_: &mut[DrawRecord])
 atmosphere_preview_sky	pub fn atmosphere_preview_sky(_: AtmospherePreset, _: f32, _: f32, _: [f32; 3]) -> (crate::StudioGradient, f32)
 backend_policy	pub mod backend_policy
+backend_policy::DX12_COLD_CACHE_DXC_ESTIMATE_SECS	pub use DX12_COLD_CACHE_DXC_ESTIMATE_SECS
+backend_policy::DX12_COLD_CACHE_FXC_ESTIMATE_SECS	pub use DX12_COLD_CACHE_FXC_ESTIMATE_SECS
 backend_policy::Dx12ShaderCompiler	pub enum Dx12ShaderCompiler { Dxc, Fxc }
 backend_policy::Dx12ShaderCompiler impl Clone	derive(Clone)
 backend_policy::Dx12ShaderCompiler impl Copy	derive(Copy)
@@ -7056,6 +7578,9 @@ backend_policy::Dx12ShaderCompiler impl Eq	derive(Eq)
 backend_policy::Dx12ShaderCompiler impl Hash	derive(Hash)
 backend_policy::Dx12ShaderCompiler impl PartialEq	derive(PartialEq)
 backend_policy::Dx12ShaderCompiler::as_str	pub fn as_str(self) -> &'static str
+backend_policy::RenderNotice	pub use RenderNotice
+backend_policy::RenderNoticeKind	pub use RenderNoticeKind
+backend_policy::RenderNotices	pub use RenderNotices
 backend_policy::clears_integer_targets_exactly	pub fn clears_integer_targets_exactly(_: wgpu::Backend) -> bool
 backend_policy::default_pick_rank	pub fn default_pick_rank(_: wgpu::Backend) -> Option<u8>
 backend_policy::dx12_compiler	pub fn dx12_compiler(_: wgpu::Backend, _: bool, _: bool) -> Option<Dx12ShaderCompiler>
@@ -7065,6 +7590,7 @@ backend_policy::hdr_output_on_backend	pub fn hdr_output_on_backend(_: wgpu::Back
 backend_policy::instance_backends_for_os	pub fn instance_backends_for_os(_: &str) -> wgpu::Backends
 backend_policy::listing_rank	pub fn listing_rank(_: wgpu::Backend) -> u8
 backend_policy::needs_own_default_pick	pub fn needs_own_default_pick(_: wgpu::Backends) -> bool
+backend_policy::select_render_notices	pub use select_render_notices
 backend_policy::uses_pipeline_cache	pub fn uses_pipeline_cache(_: wgpu::Backend) -> bool
 baked_gi	pub mod baked_gi
 baked_gi::BAKED_GI_VOLUME_SLOTS	pub const BAKED_GI_VOLUME_SLOTS: usize
@@ -7696,8 +8222,10 @@ cloud_ambient_radiance	pub fn cloud_ambient_radiance(_: &AtmosphereLuts) -> ([f3
 cloud_bayer_offset	pub fn cloud_bayer_offset(_: u32) -> [u32; 2]
 cloud_curl	pub fn cloud_curl() -> &'static[u8]
 cloud_density_bound	pub fn cloud_density_bound(_: &CloudSettings, _: &WeatherMap) -> f32
+cloud_fix_row	pub fn cloud_fix_row(_: &CloudSettings) -> [f32; 4]
 cloud_fresh_extent	pub fn cloud_fresh_extent(_: [u32; 2]) -> [u32; 2]
 cloud_fresh_texel	pub fn cloud_fresh_texel(_: [u32; 2], _: [u32; 2], _: [u32; 2]) -> [u32; 2]
+cloud_mean_sun_transmittance	pub fn cloud_mean_sun_transmittance(_: &CloudSettings, _: &WeatherMap) -> f32
 cloud_noise	pub fn cloud_noise() -> &'static CloudNoise
 cloud_overcast_factor	pub fn cloud_overcast_factor(_: &CloudSettings, _: &WeatherMap) -> f32
 cloud_shadow_cell	pub fn cloud_shadow_cell(_: [f32; 2], _: f32) -> [i32; 2]
@@ -7714,8 +8242,10 @@ cloud_shadow_texel_cell	pub fn cloud_shadow_texel_cell(_: [u32; 2], _: [i32; 2],
 cloud_shadow_transmittance	pub fn cloud_shadow_transmittance(_: [f32; 2], _: f32, _: [f32; 3], _: &CloudSettings, _: &WeatherMap) -> f32
 cloud_shadow_wgsl	pub fn cloud_shadow_wgsl() -> &'static str
 cloud_shadow_window	pub fn cloud_shadow_window(_: [f32; 3], _: [f32; 3], _: f32, _: u32, _: f32) -> Option<[i32; 2]>
+cloud_sky_overcast	pub fn cloud_sky_overcast(_: &CloudSettings, _: &WeatherMap, _: f32) -> f32
 cloud_small_step	pub fn cloud_small_step(_: f32, _: f32, _: f32, _: u32, _: bool) -> f32
 cloud_steady_work	pub fn cloud_steady_work(_: &CloudSettings, _: u32, _: u32, _: u32, _: bool) -> CloudFrameWork
+cloud_two_stream_sky_keep	pub fn cloud_two_stream_sky_keep(_: &CloudSettings, _: &WeatherMap, _: f32) -> f32
 cloud_types	pub mod cloud_types
 cloud_types::CIRRUS_AIR_SCALE_HEIGHT_M	pub use CIRRUS_AIR_SCALE_HEIGHT_M
 cloud_types::CIRRUS_CELL_ACTIVE	pub const CIRRUS_CELL_ACTIVE: f32
@@ -8100,6 +8630,13 @@ device_recovery::DeviceRecoveryStatus	pub use DeviceRecoveryStatus
 device_recovery::add_device_recovery_hook	pub use add_device_recovery_hook
 device_recovery::block_device_recovery	pub use block_device_recovery
 device_recovery::block_device_recovery_when	pub use block_device_recovery_when
+dielectric_response	pub mod dielectric_response
+dielectric_response::SheenFactors	pub use SheenFactors
+dielectric_response::SpecularFactors	pub use SpecularFactors
+dielectric_response::dielectric_f0	pub fn dielectric_f0(_: f32, _: &SpecularFactors) -> [f32; 3]
+dielectric_response::dielectric_f90	pub fn dielectric_f90(_: &SpecularFactors) -> f32
+dielectric_response::dielectric_weight	pub fn dielectric_weight(_: &SpecularFactors, _: f32) -> f32
+dielectric_response::ior_f0	pub fn ior_f0(_: f32) -> f32
 diffuse_transmission	pub fn diffuse_transmission(_: f32, _: f32) -> f32
 directional_albedo_ggx	pub fn directional_albedo_ggx(_: f32, _: f32) -> f32
 display_look	pub fn display_look(_: [f32; 3], _: f32, _: f32) -> [f32; 3]
@@ -8221,6 +8758,7 @@ encode_clear	pub fn encode_clear(_: &mut wgpu::CommandEncoder, _: &wgpu::Texture
 encode_pq_st2084	pub fn encode_pq_st2084(_: f32) -> f32
 encode_scrgb	pub fn encode_scrgb(_: f32) -> f32
 equirect_from_faces	pub fn equirect_from_faces(_: &[&[u8]; 6], _: u32, _: u32, _: u32) -> Vec<u8>
+estimate_next_present	pub fn estimate_next_present(_: Instant, _: Duration, _: Instant) -> Option<Instant>
 ev100_from_camera	pub fn ev100_from_camera(_: f32, _: f32, _: f32) -> f32
 ev100_from_luminance	pub fn ev100_from_luminance(_: f32) -> f32
 exposure_from_ev100	pub fn exposure_from_ev100(_: f32) -> f32
@@ -8316,12 +8854,16 @@ fade_overlay::fade_output	pub use fade_output
 fade_overlay::install_fade	pub use install_fade
 family_extras	pub fn family_extras(_: ForwardExtras, _: ForwardFamily) -> (ForwardExtras, ForwardExtras)
 far_band_shade	pub fn far_band_shade(_: &MeshOccluderBlock, _: Vec3, _: Vec3) -> f32
+far_band_shade_with_far	pub fn far_band_shade_with_far(_: &MeshOccluderBlock, _: Option<&FarOccluderBand>, _: Vec3, _: Vec3) -> f32
+far_occluder_capacity	pub fn far_occluder_capacity(_: &wgpu::Limits, _: usize) -> (OccluderFarBackend, usize)
+far_occluder_storage_supported	pub fn far_occluder_storage_supported(_: &wgpu::Limits) -> bool
 feed_dyn_res_governor	pub fn feed_dyn_res_governor(_: Option<ResMut<DynResGovernor>>, _: Option<ResMut<DynResFeed>>, _: Option<ResMut<crate::RuntimeRenderer>>, _: Option<Res<crate::RenderDevice>>, _: Option<Res<RealTime>>, _: Option<Res<regia_app::PacingState>>)
 feed_frame_gen_tick	#[cfg(all(feature = "frame-gen", feature = "test-hooks"))] #[cfg(feature = "frame-gen")] #[cfg(feature = "test-hooks")] pub fn feed_frame_gen_tick(_: &mut FrameGenPresenter, _: &mut FrameGenPacing, _: FrameGenTick) -> PacingDecision
 first_start	pub mod first_start
 first_start::BOOT_WARM_HOLD_ENV	pub const BOOT_WARM_HOLD_ENV: &str
 first_start::MAX_HOLD	pub const MAX_HOLD: Duration
 first_start::hold_policy	pub fn hold_policy(_: Option<&str>, _: bool, _: bool) -> bool
+fitted_preview_size	pub fn fitted_preview_size(_: u32, _: u32, _: u32) -> (u32, u32)
 focal_length	pub fn focal_length(_: f32, _: f32) -> f32
 fog	pub mod fog
 fog::FOG_CASCADE_FADE	pub use FOG_CASCADE_FADE
@@ -9445,7 +9987,7 @@ forward_permutations::forward_studio_env_forces_full	pub use forward_studio_env_
 forward_permutations::graph_permutation_defines	pub use graph_permutation_defines
 forward_permutations_for	pub fn forward_permutations_for(_: &str, _: RenderProfilePreset) -> Vec<ForwardPermutation>
 forward_studio_env_forces_full	pub fn forward_studio_env_forces_full(_: Option<&str>) -> bool
-forward_variant_mode_for	pub fn forward_variant_mode_for(_: bool, _: Option<&str>) -> ForwardVariantMode
+forward_variant_mode_for	pub fn forward_variant_mode_for(_: Option<&str>) -> ForwardVariantMode
 forward_variants	pub mod forward_variants
 forward_variants::ADRENO_FAMILY_LINKED	pub const ADRENO_FAMILY_LINKED: usize
 forward_variants::ADRENO_LINKED	pub const ADRENO_LINKED: usize
@@ -9908,6 +10450,13 @@ frame_gen::reference::InterpolationInputs impl Clone	derive(Clone)
 frame_gen::reference::InterpolationInputs impl Copy	derive(Copy)
 frame_gen::reference::InterpolationInputs impl Debug	derive(Debug)
 frame_gen::reference::interpolate	pub fn interpolate(_: &InterpolationInputs<'_>) -> Option<Interpolated>
+frame_key_deferral	pub mod frame_key_deferral
+frame_key_deferral::DeferredFrameSettings	pub use DeferredFrameSettings
+frame_key_deferral::DeferredViewId	pub use DeferredViewId
+frame_key_deferral::DeferredViewStatus	pub use DeferredViewStatus
+frame_key_deferral::DeferredWarmHook	pub use DeferredWarmHook
+frame_key_deferral::DeferredWarmPhase	pub use DeferredWarmPhase
+frame_key_deferral::FrameKeyDeferral	pub use FrameKeyDeferral
 frame_path_counters	pub fn counters() -> FramePathCounters
 frame_path_counters_all_threads	pub fn process_counters() -> FramePathCounters
 frame_waits	pub fn frame_waits() -> FrameWaits
@@ -10888,6 +11437,7 @@ hwrt::RtShadowRequest impl Copy	derive(Copy)
 hwrt::RtShadowRequest impl Debug	derive(Debug)
 hwrt::RtShadowRequest impl Default	derive(Default)
 hwrt::RtShadowRequest impl Eq	derive(Eq)
+hwrt::RtShadowRequest impl Hash	derive(Hash)
 hwrt::RtShadowRequest impl PartialEq	derive(PartialEq)
 hwrt::RtShadowRequest::ALL	pub const ALL: [Self; 4]
 hwrt::RtShadowRequest::as_str	pub fn as_str(self) -> &'static str
@@ -11050,11 +11600,13 @@ hwrt::apple::MetalRtFeature	pub use hwrt::MetalRtFeature
 hwrt::apple::MetalRtReason	pub use hwrt::MetalRtReason
 hwrt::apple::RT_FEATURE_BUDGET_MS	pub use hwrt::RT_FEATURE_BUDGET_MS
 hwrt::apple::apple_gpu_generation	pub use hwrt::apple_gpu_generation
+hwrt::apple::apply_metal_rt_defaults	pub use hwrt::apply_metal_rt_defaults
 hwrt::apple::measured_cost	pub use hwrt::measured_cost
 hwrt::apple::metal_rt_default	pub use hwrt::metal_rt_default
 hwrt::apple::metal_rt_defaults	pub use hwrt::metal_rt_defaults
 hwrt::apple::running_macos_version	pub use hwrt::running_macos_version
 hwrt::apple_gpu_generation	pub fn apple_gpu_generation(_: &str) -> Option<u8>
+hwrt::apply_metal_rt_defaults	pub fn apply_metal_rt_defaults(_: &mut crate::RenderProfile, _: &str, _: &RayTracingProbe, _: Option<MacosVersion>, _: Option<u32>) -> [MetalRtDefault; 2]
 hwrt::bvh	pub mod bvh
 hwrt::bvh::BvhError	pub use hwrt::BvhError
 hwrt::bvh::BvhNode	pub use hwrt::BvhNode
@@ -11189,11 +11741,14 @@ instance_backends	pub fn instance_backends() -> wgpu::Backends
 instance_creation_count	pub fn instance_creation_count() -> u64
 integrate_segment	pub fn integrate_segment(_: [f32; 3], _: f32, _: f32) -> ([f32; 3], f32)
 interior_floor_luminance	pub fn interior_floor_luminance(_: f32) -> f32
+interior_shade_rows	pub fn interior_shade_rows(_: &[InteriorVolume], _: [f32; 3]) -> ([usize; MAX_INTERIOR_SHADE_VOLUMES], usize)
+interior_shade_slots	pub fn interior_shade_slots(_: &[InteriorVolume], _: [f32; 3]) -> ([usize; MAX_INTERIOR_SHADE_VOLUMES], usize)
 interior_span	pub fn interior_span(_: &InteriorVolume, _: [f32; 3], _: [f32; 3], _: f32) -> Option<[f32; 2]>
 interior_spans_on_ray	pub fn interior_spans_on_ray(_: [f32; 3], _: [f32; 3], _: f32, _: &[InteriorVolume]) -> InteriorRaySpans
 inverse_tonemap_agx	pub fn inverse_tonemap_agx(_: [f32; 3]) -> [f32; 3]
 is_asset_mesh_key	pub const fn is_asset_mesh_key(_: u64) -> bool
 is_drawn	pub fn is_drawn(_: Option<&InheritedVisibility>) -> bool
+is_planar_reflection_view	pub const fn is_planar_reflection_view(_: Option<u64>) -> bool
 is_steam_deck_model	pub fn is_steam_deck_model(_: &str) -> bool
 last_gpu_exit_report	pub fn last_gpu_exit_report() -> Option<GpuExitReport>
 last_material_anisotropy_lod_offset	pub fn last_material_anisotropy_lod_offset() -> Option<f32>
@@ -11258,6 +11813,7 @@ lens_effects::quarter_wave_reflectance	pub fn quarter_wave_reflectance(_: f32, _
 lens_effects::register_lens_effects_types	pub use register_lens_effects_types
 lens_effects_migration_sources	pub fn lens_effects_migration_sources() -> Vec<u32>
 lens_effects_schema_fingerprint	pub fn lens_effects_schema_fingerprint() -> String
+level_for_shadow_profile	pub fn level_for_shadow_profile(_: &RenderProfile) -> MaterialQualityLevel
 light_profiles	pub mod light_profiles
 light_profiles::AreaLightInput	pub struct AreaLightInput { pub light: EmissiveLight, pub range: f32, pub cast_shadows: bool }
 light_profiles::AreaLightInput impl Clone	derive(Clone)
@@ -11602,6 +12158,7 @@ lut	pub mod lut
 lut::ColorLut	pub use ColorLut
 lut::LutError	pub use LutError
 lut::load_named	pub fn load_named(_: &str, _: Option<&mut regia_asset::AssetServer>) -> Result<Arc<ColorLut>, LutError>
+main_view_projection	pub fn main_view_projection(_: Vec3, _: Vec3, _: f32, _: f32, _: f32, _: bool, _: [u32; 2]) -> Option<(Mat4, Mat4)>
 mask_decals	pub mod mask_decals
 mask_decals::BLOCK_BYTES	pub const BLOCK_BYTES: usize
 mask_decals::DecalBlend	pub use DecalBlend
@@ -11722,6 +12279,17 @@ material_anisotropy_lod_offset	pub fn material_anisotropy_lod_offset(_: &wgpu::D
 material_clock	pub fn material_clock(_: Duration, _: Duration) -> (f32, f32)
 material_clock	pub use material_clock::material_clock
 material_color	pub fn material_color(_: &str) -> [f32; 3]
+material_quality	pub mod material_quality
+material_quality::MaterialQualityLevel	pub use MaterialQualityLevel
+material_quality::MaterialQualityPrewarm	pub use MaterialQualityPrewarm
+material_quality::MaterialQualityPrewarmReport	pub use MaterialQualityPrewarmReport
+material_quality::MaterialQualityStats	pub use MaterialQualityStats
+material_quality::MaterialScheme	pub use MaterialScheme
+material_quality::SchemeCache	pub struct SchemeCache { .. }
+material_quality::SchemeCache impl Default	derive(Default)
+material_quality::apply_material_schemes	pub use apply_material_schemes
+material_quality::level_for_shadow_profile	pub use level_for_shadow_profile
+material_quality::prewarm_material_quality	pub use prewarm_material_quality
 measured_coverage	pub fn measured_coverage(_: &WeatherMap) -> f32
 memory	pub mod memory
 memory::CategoryTotal	pub use CategoryTotal
@@ -11782,8 +12350,14 @@ mesh_content_revision	pub fn mesh_content_revision(_: u64) -> u64
 mesh_key	pub fn mesh_key(_: &Arc<CpuMesh>) -> u64
 mesh_lod_cache_key	pub fn mesh_lod_cache_key(_: usize, _: bool) -> u64
 mesh_occluders	pub mod mesh_occluders
+mesh_occluders::DEFAULT_FAR_OCCLUDER_BUDGET	pub use DEFAULT_FAR_OCCLUDER_BUDGET
 mesh_occluders::FAR_BAND_FADE	pub use FAR_BAND_FADE
+mesh_occluders::FAR_OCCLUDER_MIN_STORAGE_BUFFERS	pub use FAR_OCCLUDER_MIN_STORAGE_BUFFERS
+mesh_occluders::FAR_OCCLUDER_STORAGE_BINDING	pub use FAR_OCCLUDER_STORAGE_BINDING
+mesh_occluders::FAR_OCCLUDER_STORAGE_DEF	pub const FAR_OCCLUDER_STORAGE_DEF: &str
 mesh_occluders::FILL_SHADOW_RADIUS	pub const FILL_SHADOW_RADIUS: f32
+mesh_occluders::FarOccluderBand	pub use FarOccluderBand
+mesh_occluders::FarOccluderBlob	pub use FarOccluderBlob
 mesh_occluders::GpuMeshOccluder	pub use GpuMeshOccluder
 mesh_occluders::MAX_FAR_MESH_OCCLUDERS	pub use MAX_FAR_MESH_OCCLUDERS
 mesh_occluders::MAX_MESH_OCCLUDERS	pub use MAX_MESH_OCCLUDERS
@@ -11791,11 +12365,17 @@ mesh_occluders::MeshOccluder	pub use MeshOccluder
 mesh_occluders::MeshOccluderBlock	pub use MeshOccluderBlock
 mesh_occluders::OCCLUDER_GRID	pub const OCCLUDER_GRID: usize
 mesh_occluders::OccluderBands	pub use OccluderBands
+mesh_occluders::OccluderFarBackend	pub use OccluderFarBackend
+mesh_occluders::OccluderFarDiagnostics	pub use OccluderFarDiagnostics
 mesh_occluders::OccluderLighting	pub use OccluderLighting
 mesh_occluders::OcclusionProxy	pub use OcclusionProxy
 mesh_occluders::extract_mesh_occluders	pub use extract_mesh_occluders
 mesh_occluders::far_band_shade	pub use far_band_shade
+mesh_occluders::far_band_shade_with_far	pub use far_band_shade_with_far
+mesh_occluders::far_occluder_capacity	pub use far_occluder_capacity
+mesh_occluders::far_occluder_storage_supported	pub use far_occluder_storage_supported
 mesh_occluders::occluder_light	pub fn occluder_light(_: &MeshOccluderBlock, _: Vec3, _: Vec3, _: bool) -> ([f32; 3], f32)
+mesh_occluders::occluder_light_with_far	pub use occluder_light_with_far
 mesh_occluders::polygon_view_factor	pub use polygon_view_factor
 mesh_occluders::reflection_shadow	pub use reflection_shadow
 mesh_paint	pub mod mesh_paint
@@ -11838,6 +12418,8 @@ morph::name_morph_targets	pub use name_morph_targets
 name_material_textures	pub fn name_material_textures(_: &crate::LabMaterial, _: &str)
 name_morph_targets	pub fn name_morph_targets(_: Commands, _: Query<(Entity, &MeshMorphTargets, Option<&regia_scene::components::MorphTargetNames>), Changed<MeshMorphTargets>>)
 note_mesh_content_changed	pub fn note_mesh_content_changed(_: &std::sync::Arc<CpuMesh>)
+oblique_projection	pub fn oblique_projection(_: Mat4, _: Vec4) -> Option<Mat4>
+occluder_light_with_far	pub fn occluder_light_with_far(_: &MeshOccluderBlock, _: Option<&FarOccluderBand>, _: Vec3, _: Vec3, _: bool) -> ([f32; 3], f32)
 occlusion_feedback	pub mod occlusion_feedback
 occlusion_feedback::OcclusionFeedback	pub use OcclusionFeedback
 occlusion_feedback::OcclusionFeedbackStats	pub use OcclusionFeedbackStats
@@ -12117,6 +12699,7 @@ pipeline_cache::INTEL_VENDOR	pub const INTEL_VENDOR: u32
 pipeline_cache::InstallGuard	pub struct InstallGuard(_);
 pipeline_cache::InstallGuard impl Debug	derive(Debug)
 pipeline_cache::InstallGuard impl Drop	impl Drop for InstallGuard
+pipeline_cache::NAGA_SOURCE	pub const NAGA_SOURCE: &str
 pipeline_cache::PIPELINE_CACHE_ENV	pub const PIPELINE_CACHE_ENV: &str
 pipeline_cache::PIPELINE_LAYOUT_EPOCH	pub const PIPELINE_LAYOUT_EPOCH: u32
 pipeline_cache::PendingCacheSave	pub struct PendingCacheSave { .. }
@@ -12164,6 +12747,7 @@ pipeline_cache::ShippedLoad impl Clone	derive(Clone)
 pipeline_cache::ShippedLoad impl Debug	derive(Debug)
 pipeline_cache::ShippedLoad impl Eq	derive(Eq)
 pipeline_cache::ShippedLoad impl PartialEq	derive(PartialEq)
+pipeline_cache::WGPU_HAL_SOURCE	pub const WGPU_HAL_SOURCE: &str
 pipeline_cache::WGPU_VERSION	pub const WGPU_VERSION: &str
 pipeline_cache::cache_for	pub fn cache_for(_: &impl PipelineDevice) -> Option<PipelineCacheRef>
 pipeline_cache::cache_plan	pub fn cache_plan(_: Option<PathBuf>, _: wgpu::Backend, _: wgpu::Features, _: bool, _: bool, _: impl FnOnce() -> bool) -> Option<PathBuf>
@@ -12192,7 +12776,106 @@ pipeline_cache::snapshot_installed	pub fn snapshot_installed() -> Option<Pending
 pipeline_cache::status	pub fn status() -> PipelineCacheStatus
 pipeline_cache::uninstall	pub fn uninstall()
 pipeline_cache::validate_reader	pub fn validate_reader<R: std::io::Read>(_: R, _: u64, _: usize) -> Result<(PipelineCacheKey, u64, String), DiscardReason>
+pipeline_cache::vendored_naga	pub const fn vendored_naga() -> bool
 pipeline_cache::vendored_wgpu_hal	pub const fn vendored_wgpu_hal() -> bool
+pipeline_manifest	pub mod pipeline_manifest
+pipeline_manifest::MANIFEST_EXTENSION	pub const MANIFEST_EXTENSION: &str
+pipeline_manifest::MANIFEST_FORMAT	pub const MANIFEST_FORMAT: &str
+pipeline_manifest::MANIFEST_MAGIC	pub const MANIFEST_MAGIC: [u8; 4]
+pipeline_manifest::MANIFEST_MAX_BYTES	pub const MANIFEST_MAX_BYTES: u64
+pipeline_manifest::MANIFEST_VERSION	pub const MANIFEST_VERSION: u32
+pipeline_manifest::ManifestEntry	pub struct ManifestEntry { pub kind: String, pub key: String, pub site: String, pub desc: String, pub tags: Vec<String>, pub created: u32, pub first_frame: u64, pub last_frame: u64 }
+pipeline_manifest::ManifestEntry impl Clone	derive(Clone)
+pipeline_manifest::ManifestEntry impl Debug	derive(Debug)
+pipeline_manifest::ManifestEntry impl Default	derive(Default)
+pipeline_manifest::ManifestEntry impl Deserialize	derive(Deserialize)
+pipeline_manifest::ManifestEntry impl Eq	derive(Eq)
+pipeline_manifest::ManifestEntry impl PartialEq	derive(PartialEq)
+pipeline_manifest::ManifestEntry impl Serialize	derive(Serialize)
+pipeline_manifest::ManifestKey	pub struct ManifestKey { pub backend: String, pub vendor: u32, pub device: u32, pub driver: String, pub driver_info: String, pub wgpu: String, pub engine: String, pub shaders: String }
+pipeline_manifest::ManifestKey impl Clone	derive(Clone)
+pipeline_manifest::ManifestKey impl Debug	derive(Debug)
+pipeline_manifest::ManifestKey impl Default	derive(Default)
+pipeline_manifest::ManifestKey impl Deserialize	derive(Deserialize)
+pipeline_manifest::ManifestKey impl Eq	derive(Eq)
+pipeline_manifest::ManifestKey impl PartialEq	derive(PartialEq)
+pipeline_manifest::ManifestKey impl Serialize	derive(Serialize)
+pipeline_manifest::ManifestKey::for_adapter	pub fn for_adapter(_: &wgpu::AdapterInfo) -> Self
+pipeline_manifest::ManifestKey::mismatch	pub fn mismatch(&self, _: &Self) -> Option<ManifestReject>
+pipeline_manifest::ManifestLoad	pub struct ManifestLoad { pub manifest: PipelineManifest, pub skipped_unknown: usize, pub rejected: Option<ManifestReject> }
+pipeline_manifest::ManifestLoad impl Clone	derive(Clone)
+pipeline_manifest::ManifestLoad impl Debug	derive(Debug)
+pipeline_manifest::ManifestLoad impl Default	derive(Default)
+pipeline_manifest::ManifestLoad impl Eq	derive(Eq)
+pipeline_manifest::ManifestLoad impl PartialEq	derive(PartialEq)
+pipeline_manifest::ManifestReject	pub enum ManifestReject { Truncated, BadMagic, UnsupportedVersion(u32), TooLarge(u64), TrailingBytes, ChecksumMismatch, Malformed(String), KeyMismatch { field: &'static str, recorded: String, current: String }, Io(String) }
+pipeline_manifest::ManifestReject impl Clone	derive(Clone)
+pipeline_manifest::ManifestReject impl Debug	derive(Debug)
+pipeline_manifest::ManifestReject impl Display	impl Display for ManifestReject
+pipeline_manifest::ManifestReject impl Eq	derive(Eq)
+pipeline_manifest::ManifestReject impl PartialEq	derive(PartialEq)
+pipeline_manifest::ManifestReject::code	pub fn code(&self) -> &'static str
+pipeline_manifest::ManifestStatus	pub struct ManifestStatus { pub recording: bool, pub path: Option<PathBuf>, pub entries: usize, pub creations: u64, pub key_known: bool, pub tags: Vec<String> }
+pipeline_manifest::ManifestStatus impl Clone	derive(Clone)
+pipeline_manifest::ManifestStatus impl Debug	derive(Debug)
+pipeline_manifest::ManifestStatus impl Default	derive(Default)
+pipeline_manifest::ManifestStatus impl Eq	derive(Eq)
+pipeline_manifest::ManifestStatus impl PartialEq	derive(PartialEq)
+pipeline_manifest::PipelineManifest	pub struct PipelineManifest { pub key: ManifestKey, pub entries: Vec<ManifestEntry> }
+pipeline_manifest::PipelineManifest impl Clone	derive(Clone)
+pipeline_manifest::PipelineManifest impl Debug	derive(Debug)
+pipeline_manifest::PipelineManifest impl Default	derive(Default)
+pipeline_manifest::PipelineManifest impl Deserialize	derive(Deserialize)
+pipeline_manifest::PipelineManifest impl Eq	derive(Eq)
+pipeline_manifest::PipelineManifest impl PartialEq	derive(PartialEq)
+pipeline_manifest::PipelineManifest impl Serialize	derive(Serialize)
+pipeline_manifest::PipelineManifest::creations	pub fn creations(&self) -> u64
+pipeline_manifest::PipelineManifest::encode	pub fn encode(&self) -> Vec<u8>
+pipeline_manifest::PipelineManifest::merge	pub fn merge(&mut self, _: &Self) -> Result<(), ManifestReject>
+pipeline_manifest::PipelineManifest::new	pub fn new(_: ManifestKey) -> Self
+pipeline_manifest::PipelineManifest::prune_before	pub fn prune_before(&mut self, _: u64) -> usize
+pipeline_manifest::PipelineManifest::save	pub fn save(&self, _: &Path) -> std::io::Result<u64>
+pipeline_manifest::PipelineManifest::with_tag	pub fn with_tag(&self, _: &str) -> Self
+pipeline_manifest::RecordedManifest	pub struct RecordedManifest { pub manifest: PipelineManifest, pub path: Option<PathBuf> }
+pipeline_manifest::RecordedManifest impl Clone	derive(Clone)
+pipeline_manifest::RecordedManifest impl Debug	derive(Debug)
+pipeline_manifest::RecordedManifest impl Default	derive(Default)
+pipeline_manifest::RecordedManifest impl Eq	derive(Eq)
+pipeline_manifest::RecordedManifest impl PartialEq	derive(PartialEq)
+pipeline_manifest::RecordedManifest::save	pub fn save(&self) -> std::io::Result<Option<u64>>
+pipeline_manifest::kinds	pub mod kinds
+pipeline_manifest::kinds::ALL	pub const ALL: [&str; 7]
+pipeline_manifest::kinds::COMPUTE	pub const COMPUTE: &str
+pipeline_manifest::kinds::FORWARD_SET	pub const FORWARD_SET: &str
+pipeline_manifest::kinds::FRAME	pub const FRAME: &str
+pipeline_manifest::kinds::GPU_DRIVEN_COLOR	pub const GPU_DRIVEN_COLOR: &str
+pipeline_manifest::kinds::GPU_DRIVEN_DEPTH	pub const GPU_DRIVEN_DEPTH: &str
+pipeline_manifest::kinds::PIPELINE	pub const PIPELINE: &str
+pipeline_manifest::kinds::RENDER	pub const RENDER: &str
+pipeline_manifest::load	pub fn load(_: &[u8], _: Option<&ManifestKey>) -> ManifestLoad
+pipeline_manifest::load_file	pub fn load_file(_: &Path, _: Option<&ManifestKey>) -> ManifestLoad
+pipeline_manifest::pipeline_manifest_migration_sources	pub fn pipeline_manifest_migration_sources() -> Vec<u32>
+pipeline_manifest::pipeline_manifest_schema_fingerprint	pub fn pipeline_manifest_schema_fingerprint() -> String
+pipeline_manifest::recording	pub fn recording() -> bool
+pipeline_manifest::set_tags	pub fn set_tags<S: AsRef<str>>(_: &[S])
+pipeline_manifest::start	pub fn start(_: Option<ManifestKey>, _: Option<PathBuf>) -> Option<RecordedManifest>
+pipeline_manifest::status	pub fn status() -> ManifestStatus
+pipeline_manifest::take	pub fn take() -> Option<RecordedManifest>
+pipeline_replay	pub mod pipeline_replay
+pipeline_replay::PipelineReplay	pub use PipelineReplay
+pipeline_replay::ReplaySettings	pub use ReplaySettings
+pipeline_replay::ReplaySkip	pub struct ReplaySkip { pub entry: usize, pub code: &'static str, pub detail: String }
+pipeline_replay::ReplaySkip impl Clone	derive(Clone)
+pipeline_replay::ReplaySkip impl Debug	derive(Debug)
+pipeline_replay::ReplaySkip impl Eq	derive(Eq)
+pipeline_replay::ReplaySkip impl PartialEq	derive(PartialEq)
+pipeline_replay::replay_pipeline_manifest	pub use replay_pipeline_manifest
+pipeline_replay::replay_pipeline_manifest_with	pub use replay_pipeline_manifest_with
+pipeline_replay::skip_codes	pub mod skip_codes
+pipeline_replay::skip_codes::OTHER_DEVICE	pub const OTHER_DEVICE: &str
+pipeline_replay::skip_codes::RENDER_FAILED	pub const RENDER_FAILED: &str
+pipeline_replay::skip_codes::SETTINGS	pub const SETTINGS: &str
+pipeline_replay::skip_codes::UNREADABLE	pub const UNREADABLE: &str
 pipeline_timing_summary	pub fn pipeline_timing_summary() -> Option<Vec<(&'static str, u64, f64)>>
 pipeline_warm	pub mod pipeline_warm
 pipeline_warm::BOOT_WARM_LATER_LABEL	pub const BOOT_WARM_LATER_LABEL: &str
@@ -12265,10 +12948,40 @@ pipeline_warm::release_deferred	pub fn release_deferred()
 pipeline_warm::shutdown_all	pub fn shutdown_all()
 pipeline_warm::side_by_side_lanes	pub fn side_by_side_lanes(_: usize) -> usize
 pipeline_warm::warm_cancelled	pub use warm_cancelled
+pipeline_warm::warm_decal_receiver	pub fn warm_decal_receiver(_: &RenderDevice) -> Result<(), crate::RenderError>
 pipeline_warm::warm_graph_budget	pub fn warm_graph_budget() -> Duration
 pipeline_warm::warm_site_costs	pub fn warm_site_costs(_: usize) -> Vec<WarmSiteCost>
 pixel_viewport	pub fn pixel_viewport(_: [f32; 4], _: u32, _: u32) -> [u32; 4]
 plan_interior_coverage	pub fn plan_interior_coverage(_: &InteriorVolume, _: &SdfScene, _: f32, _: f32) -> InteriorCoverage
+plan_planar_reflections	pub fn plan_planar_reflections(_: Vec3, _: Mat4, _: [u32; 2], _: &[PlanarReflectionRequest], _: PlanarReflectionBudget) -> Vec<PlanarReflectionDecision>
+planar_reflection	pub mod planar_reflection
+planar_reflection::PLANAR_REFLECTION_VIEW_BASE	pub use PLANAR_REFLECTION_VIEW_BASE
+planar_reflection::PlanarReflectionBudget	pub use PlanarReflectionBudget
+planar_reflection::PlanarReflectionCamera	pub use PlanarReflectionCamera
+planar_reflection::PlanarReflectionDecision	pub use PlanarReflectionDecision
+planar_reflection::PlanarReflectionRequest	pub use PlanarReflectionRequest
+planar_reflection::PlanarReflectionSettings	pub use PlanarReflectionSettings
+planar_reflection::PlanarReflectionSkip	pub use PlanarReflectionSkip
+planar_reflection::ReflectionPlane	pub use ReflectionPlane
+planar_reflection::is_planar_reflection_view	pub use is_planar_reflection_view
+planar_reflection::main_view_projection	pub use main_view_projection
+planar_reflection::oblique_projection	pub use oblique_projection
+planar_reflection::plan_planar_reflections	pub use plan_planar_reflections
+planar_reflection::planar_reflection_camera	pub use planar_reflection_camera
+planar_reflection::planar_reflection_view_id	pub use planar_reflection_view_id
+planar_reflection_camera	pub fn planar_reflection_camera(_: Mat4, _: Mat4, _: ReflectionPlane, _: f32) -> Option<PlanarReflectionCamera>
+planar_reflection_runtime	pub mod planar_reflection_runtime
+planar_reflection_runtime::PlanarBudgetSource	pub use PlanarBudgetSource
+planar_reflection_runtime::PlanarReflectionRow	pub use PlanarReflectionRow
+planar_reflection_runtime::PlanarReflectionSlots	pub struct PlanarReflectionSlots { .. }
+planar_reflection_runtime::PlanarReflectionSlots impl Default	derive(Default)
+planar_reflection_runtime::PlanarReflectionStats	pub use PlanarReflectionStats
+planar_reflection_runtime::PlanarReflector	pub use PlanarReflector
+planar_reflection_runtime::Reflection	pub use Reflection
+planar_reflection_runtime::planar_reflection_stats	pub use planar_reflection_stats
+planar_reflection_runtime::render_planar_reflections	pub use render_planar_reflections
+planar_reflection_stats	pub fn planar_reflection_stats() -> PlanarReflectionStats
+planar_reflection_view_id	pub const fn planar_reflection_view_id(_: u32) -> u64
 plane_cover	pub fn plane_cover(_: &EnvGroundPlane, _: [f32; 3], _: [f32; 3]) -> PlaneCover
 polygon_view_factor	pub fn polygon_view_factor(_: Vec3, _: &[Vec3]) -> f32
 post_ref	pub mod post_ref
@@ -12598,7 +13311,20 @@ prepare::stamp_is_current	pub fn stamp_is_current(_: &PrepareRequest) -> Result<
 prepare::stamp_is_current_with_records	pub fn stamp_is_current_with_records(_: &PrepareRequest, _: &[PrepareRecord]) -> Result<bool, PrepareError>
 prepare::stamp_path	pub fn stamp_path(_: &Path) -> PathBuf
 prepare::status_path	pub fn status_path(_: &Path) -> PathBuf
+present_timing	pub mod present_timing
+present_timing::PENDING_CAPACITY	pub const PENDING_CAPACITY: usize
+present_timing::PresentStamp	pub use PresentStamp
+present_timing::PresentTimeSource	pub use PresentTimeSource
+present_timing::PresentTimes	pub use PresentTimes
+present_timing::RECENT_CAPACITY	pub const RECENT_CAPACITY: usize
+present_timing::RefreshPeriodSource	pub use RefreshPeriodSource
+present_timing::display_timing_feature	pub fn display_timing_feature(_: wgpu::Features) -> wgpu::Features
+present_timing::estimate_next_present	pub use estimate_next_present
+present_timing::present_with_timing	pub use present_with_timing
+present_with_timing	pub fn present_with_timing(_: &mut PresentTimes, _: &RenderDevice, _: &wgpu::Surface<'_>, _: u64, _: wgpu::SurfaceTexture)
 preset_limit_class	pub fn preset_limit_class(_: crate::RenderProfilePreset) -> &'static str
+preview_staging_footprint	pub fn preview_staging_footprint(_: u32, _: u32, _: u32, _: u32) -> u64
+prewarm_material_quality	pub fn prewarm_material_quality(_: Commands, _: Option<Res<MaterialQualityPrewarm>>, _: Option<Res<RenderDevice>>, _: Option<Res<ExtractedFrame>>, _: Option<ResMut<RuntimeRenderer>>, _: Query<&MaterialScheme>, _: ResMut<MaterialQualityPrewarmReport>)
 primitives	pub mod primitives
 primitives::Capsule	pub struct Capsule { pub radius: f32, pub half_length: f32, pub rings: u32, pub longitudes: u32, pub latitudes: u32, pub uv_profile: CapsuleUvProfile }
 primitives::Capsule impl Clone	derive(Clone)
@@ -12899,6 +13625,7 @@ reactive_mask::ReactiveSources::names	pub fn names(&self) -> Vec<&'static str>
 reactive_mask::ReactiveSources::of	pub fn of(_: &FrameRenderer) -> Self
 read_rgba8	pub fn read_rgba8(_: &wgpu::Device, _: &wgpu::Queue, _: &wgpu::Texture, _: u32, _: u32) -> Result<Vec<u8>, RenderError>
 read_texels	pub fn read_texels(_: &RenderDevice, _: &str, _: u32, _: u32) -> Result<Texels, InspectError>
+read_texels_preview	pub fn read_texels_preview(_: &RenderDevice, _: &str, _: u32, _: u32, _: u32) -> Result<PreviewRead, InspectError>
 recent_creates	pub fn recent_creates(_: u64, _: &mut[CreateRecord; RECENT_CREATES]) -> usize
 reference_overlay	pub mod reference_overlay
 reference_overlay::ASPECT_TOLERANCE	pub const ASPECT_TOLERANCE: f32
@@ -12945,11 +13672,14 @@ render_override::OverrideReach impl Default	derive(Default)
 render_override::RenderOverride	pub use RenderOverride
 render_override::extract_render_overrides	pub use extract_render_overrides
 render_override::resolve_render_override	pub use resolve_render_override
+render_planar_reflections	pub fn render_planar_reflections(_: Option<Res<RenderDevice>>, _: Option<Res<ExtractedFrame>>, _: Option<ResMut<RuntimeRenderer>>, _: Option<Res<RenderSettings>>, _: Option<Res<PlanarReflectionBudget>>, _: Option<Res<crate::surface::WindowSurfaces>>, _: Option<Res<crate::headless_draw::HeadlessViewDraw>>, _: Option<Res<crate::GameFrameWarm>>, _: Query<(Entity, &PlanarReflector, &GlobalTransform)>, _: Local<PlanarReflectionSlots>, _: SideTables<'_>)
 render_pq_plate	pub fn render_pq_plate(_: &RenderDevice, _: &wgpu::Texture) -> Result<PqPlateReport, RenderError>
 render_sky_view	pub fn render_sky_view(_: &RenderDevice, _: &SkyView) -> Result<OutdoorImage, RenderError>
 render_texture_views	pub fn render_texture_views(_: Option<Res<RenderDevice>>, _: Option<Res<ExtractedFrame>>, _: ResMut<RuntimeRenderer>, _: Option<ResMut<crate::GameFrameWarm>>, _: Option<Res<crate::PipelineWarmQueue>>, _: Local<TextureViewClock>, _: ViewSideTables<'_>)
 render_time_of_day_sky	pub fn render_time_of_day_sky(_: &RenderDevice, _: &TimeOfDay, _: (u32, u32), _: f32, _: bool) -> Result<OutdoorImage, RenderError>
 render_uniform_fog_inscatter	pub fn render_uniform_fog_inscatter(_: &RenderDevice, _: f32, _: f32) -> Result<[f32; 3], RenderError>
+replay_pipeline_manifest	pub fn replay_pipeline_manifest(_: &RenderDevice, _: &PipelineManifest) -> PipelineReplay
+replay_pipeline_manifest_with	pub fn replay_pipeline_manifest_with(_: &RenderDevice, _: &PipelineManifest, _: &ReplaySettings) -> PipelineReplay
 report_wrong_platform_texture	pub fn report_wrong_platform_texture(_: u64, _: &str, _: wgpu::TextureFormat, _: Option<u64>)
 reproject_froxel	pub fn reproject_froxel(_: [f32; 3], _: [[f32; 4]; 4], _: f32, _: f32) -> Option<[f32; 3]>
 request_device_locked	pub fn request_device_locked(_: &wgpu::Adapter, _: &wgpu::DeviceDescriptor<'_>) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError>
@@ -12981,6 +13711,8 @@ resource_inspector::DumpFormat	pub use DumpFormat
 resource_inspector::DumpedImage	pub use DumpedImage
 resource_inspector::InspectError	pub use InspectError
 resource_inspector::MAX_BUFFER_LABELS	pub const MAX_BUFFER_LABELS: usize
+resource_inspector::PREVIEW_STAGING_BPP	pub use PREVIEW_STAGING_BPP
+resource_inspector::PreviewRead	pub use PreviewRead
 resource_inspector::ResourceInfo	pub use ResourceInfo
 resource_inspector::ResourceKind	pub use ResourceKind
 resource_inspector::Texels	pub use Texels
@@ -12989,9 +13721,12 @@ resource_inspector::buffer_usage_names	pub use buffer_usage_names
 resource_inspector::debug_readback	pub use debug_readback
 resource_inspector::debug_usage	pub fn debug_usage() -> wgpu::TextureUsages
 resource_inspector::dump_resource	pub use dump_resource
+resource_inspector::fitted_preview_size	pub use fitted_preview_size
 resource_inspector::list_buffers	pub use list_buffers
 resource_inspector::list_resources	pub use list_resources
+resource_inspector::preview_staging_footprint	pub use preview_staging_footprint
 resource_inspector::read_texels	pub use read_texels
+resource_inspector::read_texels_preview	pub use read_texels_preview
 resource_inspector::resource_usage	pub use resource_usage
 resource_inspector::set_debug_readback	pub use set_debug_readback
 resource_inspector::track	pub fn track(_: &str, _: &wgpu::Texture)
@@ -13199,6 +13934,16 @@ restir_di::supports	pub fn supports(_: &ManyLight, _: &Surface) -> bool
 restir_di::target	pub fn target(_: &ManyLight, _: &Surface, _: Vec3, _: &ShadingInputs) -> f32
 restir_gi	pub mod restir_gi
 restir_gi::HIT_MOTION_METRES	pub const HIT_MOTION_METRES: f32
+restir_gi::HitMaterialSource	#[non_exhaustive] pub enum HitMaterialSource { .. }
+restir_gi::HitMaterialSource impl Clone	derive(Clone)
+restir_gi::HitMaterialSource impl Copy	derive(Copy)
+restir_gi::HitMaterialSource impl Debug	derive(Debug)
+restir_gi::HitMaterialSource impl Default	derive(Default)
+restir_gi::HitMaterialSource impl Eq	derive(Eq)
+restir_gi::HitMaterialSource impl PartialEq	derive(PartialEq)
+restir_gi::HitMaterialSource::AverageAlbedo	AverageAlbedo
+restir_gi::HitMaterialSource::TextureSampled	TextureSampled
+restir_gi::HitMaterialSource::as_str	pub const fn as_str(self) -> &'static str
 restir_gi::RestirGiAllocation	#[non_exhaustive] pub struct RestirGiAllocation { .. }
 restir_gi::RestirGiAllocation impl Clone	derive(Clone)
 restir_gi::RestirGiAllocation impl Debug	derive(Debug)
@@ -13271,7 +14016,7 @@ restir_gi::RestirGiMemory::per_size_bytes	pub fn per_size_bytes(&self) -> u64
 restir_gi::RestirGiMemory::texture_bytes	pub fn texture_bytes(&self) -> u64
 restir_gi::RestirGiMemory::textures	pub fn textures(&self) -> u64
 restir_gi::RestirGiMemory::total_bytes	pub fn total_bytes(&self) -> u64
-restir_gi::RestirGiReport	pub struct RestirGiReport { pub requested: bool, pub active: bool, pub fallback: Option<RestirGiFallback>, pub frames: u64, pub resets: u64, pub resource_builds: u64, pub bind_group_builds: u64, pub size: (u32, u32), pub history_valid: bool, pub work: Option<RestirGiWork>, pub total_work: RestirGiWork, pub last_error: Option<String> }
+restir_gi::RestirGiReport	pub struct RestirGiReport { pub requested: bool, pub active: bool, pub fallback: Option<RestirGiFallback>, pub frames: u64, pub resets: u64, pub resource_builds: u64, pub bind_group_builds: u64, pub size: (u32, u32), pub history_valid: bool, pub work: Option<RestirGiWork>, pub total_work: RestirGiWork, pub hit_material: HitMaterialSource, pub last_error: Option<String> }
 restir_gi::RestirGiReport impl Clone	derive(Clone)
 restir_gi::RestirGiReport impl Debug	derive(Debug)
 restir_gi::RestirGiReport impl Default	impl Default for RestirGiReport
@@ -13463,6 +14208,7 @@ screenshot::release_screenshot_buffers	pub fn release_screenshot_buffers()
 select_mesh_lods	pub fn select_mesh_lods(_: ResMut<ExtractedFrame>, _: Query<(Entity, &MeshLodChain, Option<&MeshLodBias>, Option<&DisableMeshLod>, Option<&SkinJoints>, Has<crate::MeshMorphTargets>, Option<&ShadowLodHint>)>, _: Option<Res<RenderSettings>>, _: Option<Res<LodViewport>>, _: Option<Res<MeshLodCrossfade>>, _: Option<Res<RuntimeRenderer>>, _: Option<ResMut<ClusterLodHandoff>>, _: Option<Res<MeshLodRestart>>, _: Commands, _: Local<HashMap<Entity, MeshLodMemory>>, _: Local<u64>, _: Local<Vec<ExtractedMesh>>, _: Local<MeshLodSnaps>, _: Option<Res<crate::DrawList>>)
 select_present_mode	pub fn select_present_mode(_: PresentPolicy, _: &[wgpu::PresentMode]) -> wgpu::PresentMode
 select_probes	pub fn select_probes(_: &[ReflectionProbe], _: [f32; 3], _: u32) -> Vec<ProbeBlend>
+select_render_notices	pub fn select_render_notices(_: wgpu::Backend, _: Option<Dx12ShaderCompiler>, _: bool, _: bool) -> Vec<RenderNotice>
 select_surface_format	pub fn select_surface_format(_: &[wgpu::TextureFormat], _: impl Fn(wgpu::TextureFormat) -> wgpu::SurfaceColorSpaces, _: HdrOutput) -> SurfaceChoice
 select_visible_lights	pub fn select_visible_lights(_: &[LabLocalLight], _: &LightView, _: u32) -> LightSelection
 sequence_flicker	pub fn sequence_flicker(_: &[&[u8]], _: u32, _: u32) -> f32
@@ -13699,6 +14445,9 @@ shared_light_profiles_layout_entry	pub fn shared_light_profiles_layout_entry(_: 
 shared_lights_layout_entries	pub fn shared_lights_layout_entries(_: u32) -> [wgpu::BindGroupLayoutEntry; 7]
 shared_local_lights_profiled_wgsl	pub fn shared_local_lights_profiled_wgsl(_: u32, _: u32, _: u32) -> Result<String, RenderError>
 shared_local_lights_wgsl	pub fn shared_local_lights_wgsl(_: u32, _: u32) -> Result<String, RenderError>
+shared_material_params	pub mod shared_material_params
+shared_material_params::SharedParamTable	pub use SharedParamTable
+shared_material_params::SharedParamTableError	pub use SharedParamTableError
 shell_intersections	pub fn shell_intersections(_: [f32; 3], _: [f32; 3], _: [f32; 3], _: f32) -> Option<(f32, f32)>
 shutdown_all	pub fn shutdown_all()
 signal_memory_pressure	pub fn signal_memory_pressure()
@@ -13841,6 +14590,7 @@ sun_cascades::CascadeStability impl Clone	derive(Clone)
 sun_cascades::CascadeStability impl Copy	derive(Copy)
 sun_cascades::CascadeStability impl Debug	derive(Debug)
 sun_cascades::CascadeStability impl PartialEq	derive(PartialEq)
+sun_cascades::CsmSplitsError	pub use CsmSplitsError
 sun_cascades::RADIUS_STEPS_PER_OCTAVE	pub const RADIUS_STEPS_PER_OCTAVE: f32
 sun_cascades::STILL_DRIFT_TEXELS	pub const STILL_DRIFT_TEXELS: f32
 sun_cascades::SunCascadeView	pub struct SunCascadeView { pub eye: [f32; 3], pub forward: [f32; 3], pub fov_y: f32, pub aspect: f32, pub near: f32, pub far: f32 }
@@ -13861,9 +14611,11 @@ sun_disk_radiance	pub fn sun_disk_radiance(_: &AtmosphereLuts, _: &AtmospherePar
 sun_position	pub fn sun_position(_: &TimeOfDay) -> SunPosition
 sun_relight	pub fn sun_relight(_: &BakedGiVolume, _: &BakedGiSettings, _: &BakedGiFrameLights) -> SunRelight
 surface_graph	pub mod surface_graph
+surface_graph::GRAPH_MATERIAL_EXTRA_BYTES	pub const GRAPH_MATERIAL_EXTRA_BYTES: usize
 surface_graph::GRAPH_PARAM_BYTES	pub const GRAPH_PARAM_BYTES: usize
 surface_graph::GRAPH_PARAM_SLOTS	pub const GRAPH_PARAM_SLOTS: usize
 surface_graph::GRAPH_SAMPLER	pub const GRAPH_SAMPLER: &str
+surface_graph::GRAPH_SHARED_BASES_BYTES	pub const GRAPH_SHARED_BASES_BYTES: usize
 surface_graph::GRAPH_SOURCE_MARKER	pub const GRAPH_SOURCE_MARKER: &str
 surface_graph::GRAPH_STANDARD_VEC4S	pub const GRAPH_STANDARD_VEC4S: usize
 surface_graph::GRAPH_TEXTURE_BINDINGS	pub const GRAPH_TEXTURE_BINDINGS: [&str; GRAPH_TEXTURE_SLOTS]
@@ -13879,6 +14631,9 @@ surface_graph::GraphShaderStats impl Default	derive(Default)
 surface_graph::GraphShaderStats impl Eq	derive(Eq)
 surface_graph::GraphShaderStats impl PartialEq	derive(PartialEq)
 surface_graph::GraphTexture	pub use GraphTexture
+surface_graph::MAX_SHARED_PARAM_SETS	pub const MAX_SHARED_PARAM_SETS: usize
+surface_graph::SHARED_PARAM_TABLE_BYTES	pub const SHARED_PARAM_TABLE_BYTES: usize
+surface_graph::SHARED_PARAM_TABLE_SLOTS	pub const SHARED_PARAM_TABLE_SLOTS: usize
 surface_graph::SurfaceGraph	pub use SurfaceGraph
 surface_graph::UV1_LAYOUT	pub const UV1_LAYOUT: wgpu::VertexBufferLayout<'static>
 surface_graph::compose_graph_forward	pub fn compose_graph_forward(_: &GraphCode, _: bool) -> Result<naga::Module, RenderError>
@@ -14141,6 +14896,7 @@ texture_table::BINDLESS_LEVEL_ENV	pub const BINDLESS_LEVEL_ENV: &str
 texture_table::DEFAULT_BINDLESS_LEVEL	pub const DEFAULT_BINDLESS_LEVEL: u32
 texture_table::MATERIAL_TEXTURE_SLOTS	pub const MATERIAL_TEXTURE_SLOTS: usize
 texture_table::MAX_BINDLESS_LEVEL	pub const MAX_BINDLESS_LEVEL: u32
+texture_table::MaterialAnisotropy	pub use MaterialAnisotropy
 texture_table::MaterialSampler	pub use MaterialSampler
 texture_table::MaterialSamplers	pub use MaterialSamplers
 texture_table::PROBLEM_TEXTURE_TABLE_FULL	pub const PROBLEM_TEXTURE_TABLE_FULL: &str
@@ -14197,6 +14953,7 @@ translate_mesh	pub fn translate_mesh(_: &[LabVertex], _: [f32; 3]) -> Vec<LabVer
 translucent	pub mod translucent
 translucent::LayerCamera	pub use LayerCamera
 translucent::LayerLightShadows	pub use LayerLightShadows
+translucent::LayerPlanarReflection	pub use LayerPlanarReflection
 translucent::TranslucentLayer	pub use TranslucentLayer
 transmitted_sun	pub fn transmitted_sun(_: &AtmosphereLuts, _: &AtmosphereParameters) -> ([f32; 3], f32)
 transmitted_sun_at	pub fn transmitted_sun_at(_: &AtmosphereLuts, _: f32) -> ([f32; 3], f32)

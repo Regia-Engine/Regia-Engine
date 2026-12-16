@@ -56,6 +56,7 @@ pub fn install(world: &mut World) {
         extension.register(method, handler);
     }
     crate::viewport_ops_agent::register_drag_shapes(&mut extension);
+    crate::camera_panel::canvas::register_shapes(&mut extension);
     extension.register_param_shape(
         "editor.reopen_session",
         "choice",
@@ -185,6 +186,19 @@ pub fn install(world: &mut World) {
         json!({"type":"string", "pattern":"^[0-9a-f]{16}$"}),
     );
     crate::anim::agent::register_canvas_layout_shapes(&mut extension);
+    crate::matgraph_editor::agent_s2::register_frame_shapes(&mut extension);
+    extension.register_param_shape(
+        "editor.dsp_canvas",
+        "view",
+        json!({ "type": "string", "enum": ["mixer", "patch"] }),
+    );
+    crate::bt_editor::agent::register_key_shapes(&mut extension);
+    extension.register_param_shape("editor.audio_patch_edit", "upgrade", json!({ "type": "boolean" }));
+    extension.register_param_shape(
+        "editor.audio_patch_edit",
+        "ops",
+        json!({ "type": "array", "maxItems": 32 }),
+    );
     world.insert_resource(extension);
     // `agent.open_in_editor` reaches the editor through this hook (ADR-2346).
     world.insert_resource(regia_agent::open_in_editor::OpenInEditorHook(
@@ -235,7 +249,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
                         name: "mode",
                         kind: "string",
                         required: false,
-                        description: "\"translate\" | \"rotate\" | \"scale\" | \"select\" (no gizmo).",
+                        description: "\"translate\" | \"rotate\" | \"scale\" | \"select\" (no gizmo) | \"combined\" (move, rotate and scale handles at once).",
                     },
                     ParamSchema {
                         name: "snap",
@@ -379,7 +393,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "undo",
                 description: "Undo the last editor command.",
                 params: &[],
-                result: "{ undone, remaining, description, dirty, refused }",
+                result: "{ undone, remaining, description, dirty, refused, error }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -391,7 +405,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "redo",
                 description: "Redo the last undone editor command.",
                 params: &[],
-                result: "{ redone, remaining, description, dirty, refused }",
+                result: "{ redone, remaining, description, dirty, refused, error }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -946,8 +960,16 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Template id: `blank`, `first_person`, `third_person`, or \
                                      `top_down` (same set as `regia new` minus `quick`).",
                     },
+                    ParamSchema {
+                        name: "revision_control",
+                        kind: "boolean",
+                        required: false,
+                        description: "Set up revision control in the new project, as \
+                                     `editor.vcs_setup` does (default false). A setup failure is a \
+                                     line in `warning`; the project stays open.",
+                    },
                 ],
-                result: "{ root, warning }",
+                result: "{ root, warning, revision_control? }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1142,6 +1164,12 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::seq_timeline::methods());
 
     methods.extend(crate::model_report::methods());
+    // The per-node glTF view (`editor.model_nodes`).
+    methods.extend(crate::model_nodes::methods());
+    // The per-part placement and tint preview (`editor.model_preview`).
+    methods.extend(crate::model_preview::methods());
+    // Which node part is under a stage pixel (`editor.model_pick`).
+    methods.extend(crate::model_pick::methods());
     // The kit viewer (`editor.open_kit`).
     methods.extend(crate::kit_view::methods());
     // The Bake runner panel (`editor.bake_gi`, `editor.bake_status`, `editor.bake_gi_cancel`).
@@ -1167,6 +1195,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::blockout::methods());
     // Polygon modeling documents and their GLB export (`editor.model_*`, spec 127 § 11).
     methods.extend(crate::modeling_export::methods());
+    // UV editor channels, seams, unwrap, pack, align/distribute, view and save (`editor.uv_*`, ADR-14250).
+    methods.extend(crate::uv_editor::agent::methods());
     // Layer delete with the `layer_in_use` refusal (`editor.layer_delete`, spec 37 § 4.4).
     methods.extend(crate::layer_delete_agent::methods());
     // The Content Browser's cached index (`editor.content_index`).
@@ -1174,6 +1204,9 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Content Browser favorites and collections (`editor.content_favorites`, `editor.collection_*`; ADR-7759).
     methods.extend(crate::content_favorites::methods());
     methods.extend(crate::content_collections::methods());
+    // Copy forms and Open externally (`editor.asset_copy`, `editor.open_external`; ADR-14936).
+    methods.extend(crate::content_copy_forms::methods());
+    methods.extend(crate::content_external::methods());
     // The Unused and Recently opened filters, Delete unused (`editor.content_unused`, ADR-12785).
     methods.extend(crate::content_unused::methods());
     methods.extend(crate::content_chips::methods());
@@ -1188,18 +1221,22 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Outliner drag and drop (`editor.reparent`).
     methods.extend(crate::hierarchy_dnd::methods());
     methods.extend(crate::handles::methods());
+    methods.extend(crate::handles::vector_field::methods());
     // The Bake panel (`editor.bake_*`, `book/agents/baked-gi-editor.md`).
     methods.extend(crate::bake_panel::methods());
     // The Fracture panel (`editor.fracture_panel_*`, `book/agents/fracture.md`).
     methods.extend(crate::fracture_panel::methods());
     // Its supports, test break, bond view and Place (ADR-9750).
     methods.extend(crate::fracture_tools::methods());
+    // One-click virtual-geometry conversion (`editor.enable_virtual_geometry`, ADR-15261).
+    methods.extend(crate::virtual_geometry::methods());
     // The gameplay debug panels (`book/agents/editor-gameplay-panels.md`, ADR-2030).
     methods.extend(crate::state_tree_panel::methods());
     methods.extend(crate::debug_overlay_selected::methods());
     methods.extend(crate::visual_log_panel::methods());
     methods.extend(crate::smart_object_panel::methods());
     methods.extend(crate::camera_panel::methods());
+    methods.extend(crate::camera_panel::canvas::methods());
     // The animation editor's surface (`editor.anim_*`, `editor.capture_panel`).
     methods.extend(crate::anim::agent::methods());
     // The procedural graph editor (`editor.procgen_*`, `book/agents/procgen-editor.md`).
@@ -1210,11 +1247,16 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::viewport_ops_agent::methods());
     // The viewport's pick stack, select similar, selection root and measure tool (ADR-7769).
     methods.extend(crate::pick_stack::methods());
+    methods.extend(crate::content_place::methods());
     methods.extend(crate::measure_tool::methods());
     // The view state kept per project (`editor.view_state`, ADR-7275).
     methods.extend(crate::view_state::methods());
     // The viewport pane badges (`editor.viewport_badges`, ADR-7770).
     methods.extend(crate::viewport_badges::methods());
+    // Per-pane camera modes: follow selection, rotation lock, field of view (`editor.pane_camera_mode`, ADR-14911).
+    methods.extend(crate::pane_nav_modes::methods());
+    // The per-pane information overlay (`editor.viewport_info`, ADR-14912).
+    methods.extend(crate::pane_info::methods());
     // Level audio heard from a viewport pane's camera (`editor.level_audio`, ADR-12904).
     methods.extend(crate::viewport_audio::methods());
     // The Outliner's hierarchy edits (`editor.hierarchy`, `editor.group`, `editor.select_hierarchy`;
@@ -1302,7 +1344,10 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Vertex painting on placed meshes (`editor.mesh_paint_*`).
     methods.extend(crate::mesh_paint::methods());
     methods.extend(crate::collider_handles::methods());
+    methods.extend(crate::volume_handles::methods());
+    methods.extend(crate::ortho_panes::methods());
     methods.extend(crate::world_settings::methods());
+    methods.extend(crate::preview_sun::methods());
     methods.extend(crate::log_links::methods());
     // The VFX editor (`editor.vfx_open`, `editor.vfx_state`, `editor.vfx_edit`, `editor.vfx_preview`, ADR-3171).
     methods.extend(crate::vfx_editor::agent::methods());
@@ -1341,6 +1386,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::graph_usages::methods());
     // The Inspector's pins, lock, pinned windows, compare and component types (`book/agents/inspector.md`).
     methods.extend(crate::inspector::pinned::methods());
+    methods.extend(crate::inspector::header_agent::methods());
     methods.extend(crate::inspector::compare::methods());
     methods.extend(crate::inspector::categories::methods());
     // The Inspector's field tools: copy/paste, reset, list moves (`book/agents/inspector.md`).
@@ -1377,6 +1423,14 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "Keep only fields that differ from their default (the prefab's \
                         value for a prefab instance) on at least one entity.",
+                },
+                ParamSchema {
+                    name: "differs_only",
+                    kind: "boolean",
+                    required: false,
+                    description: "Keep only fields whose value differs across the selected holders \
+                        (`mixed: true`), as the Inspector's Differs only; combines with \
+                        modified_only and search. One entity has no such field.",
                 },
                 ParamSchema {
                     name: "raw",
@@ -1418,9 +1472,14 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::anim::retarget_panel::methods());
     // The Profiler panel's sources and captures (`editor.profiler_*`, ADR-9740).
     methods.extend(crate::profiler_source::methods());
+    methods.extend(crate::remote_sessions::methods());
     // The Profiler's percent mode, modules, monitors, loads and marks (`editor.profiler_units`,
     // `_modules`, `_monitors`, `_loads`, `_marks`; ADR-8141).
     methods.extend(crate::profiler_modules::methods());
+    // Profiler CSV export and Output Log severity counts (`editor.profiler_export`,
+    // `editor.log_counts`, ADR-15116).
+    methods.extend(crate::profiler_csv::methods());
+    methods.extend(crate::log_panel::methods());
     // Autosave, crash recovery and background-task cancel (`editor.autosave_*`, `editor.recovery_*`,
     // `editor.cancel_task`, ADR-9770).
     methods.extend(crate::autosave_agent::methods());
@@ -1447,6 +1506,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::inspector::asset_field_agent::methods());
     // Launch standalone and on an Android device (`editor.launch*`, ADR-8980).
     methods.extend(crate::launch::methods());
+    // Launched-game IDE code watch (`editor.launch_code_watch`, spec 20 § 7.1, ADR-14453).
+    methods.extend(crate::launch_code_watch::methods());
     methods.extend(crate::device_mirror::methods());
     // The viewport's navigation preview (`editor.nav_preview`, ADR-7593).
     methods.extend(crate::nav_preview::methods());
@@ -1474,6 +1535,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::asset_open::methods());
     // Sequence ▸ Render movie… (`editor.render_movie*`, ADR-7726).
     methods.extend(crate::render_out_job::methods());
+    // Sequence ▸ Render Queue (`editor.render_queue_*`, ADR-14896).
+    methods.extend(crate::render_queue_panel::methods());
     // The Sequence Curves panel's Restore on stop row (`editor.seq_restore_on_stop`, ADR-7726).
     methods.extend(crate::seq_tracks::restore::methods());
     // The smart-object definition editor and its slot handles (`editor.smart_object_def_*`,
@@ -1498,6 +1561,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Viewport camera navigation (`editor.camera_to_selection`, `editor.selection_to_camera`,
     // `editor.viewport_layout`, ADR-7755).
     methods.extend(crate::camera_nav_agent::methods());
+    // A pane's view and the camera steps (`editor.pane_view`, `editor.camera_step`, ADR-12769).
+    methods.extend(crate::pane_view::methods());
     // Universal search, saved searches and the selection history (ADR-7766).
     methods.extend(crate::universal_search::methods());
     // Meaning-based asset search (`editor.meaning_search`, ADR-13135).
@@ -1549,6 +1614,10 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::extension::loc_sources::methods());
     methods.extend(crate::extension::presets::methods());
     methods.extend(crate::extension::new_dialog::methods());
+    // Content Browser extension points and document lifecycle hooks
+    // (`editor.content_extensions`, `editor.extension_document_hooks`, ADR-14939).
+    methods.extend(crate::extension::browser::methods());
+    methods.extend(crate::extension::document_hooks::methods());
     // Asset and graph diff against a git revision (`editor.asset_diff`, ADR-7799).
     methods.extend(crate::asset_diff::methods());
     // The World Map: load and unload a streamed level's cells in the editor (`editor.world_*`,
@@ -1557,6 +1626,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::debug_colors::methods());
     methods.extend(crate::terrain_region::methods());
     methods.extend(crate::terrain_spline::methods());
+    methods.extend(crate::water_spline::methods());
     methods.extend(crate::kit_paint::methods());
     // The remote Outliner/Inspector and the live link (`editor.remote_*`, `editor.live_link`, ADR-7833).
     methods.extend(crate::remote_world::methods());
@@ -1574,6 +1644,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::platforms_panel::methods());
     methods.extend(crate::size_report_panel::methods());
     methods.extend(crate::scene_stats::methods());
+    methods.extend(crate::material_convert::methods());
+    methods.extend(crate::material_analyzer::methods());
     methods.extend(crate::review_notes::methods());
     methods.extend(crate::sprite_cut::methods());
     methods.extend(crate::activity_panel::methods());
@@ -1630,6 +1702,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Navigation placement tools (`editor.nav_place_link`, `editor.nav_place_anchor`,
     // `editor.nav_paint_triangle`, `editor.nav_links`; ADR-11424).
     methods.extend(crate::nav_link_tools::methods());
+    // Entity references as text (`editor.entity_reference_*`, ADR-13232).
+    methods.extend(crate::entity_reference::methods());
     // Editor language (`editor.set_language`, `editor.get_language`, `editor.l10n_missing_keys`;
     // ADR-13314).
     methods.extend(crate::l10n::methods());
@@ -1664,6 +1738,18 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::content_encryption::methods());
     // The editor icon set as drawn under a theme (`editor.icon_set`, ADR-13114).
     methods.extend(crate::icon_set::methods());
+    // Content Browser columns, sorting, CSV export, flat recursive view and folder lock
+    // (`editor.content_columns`, `editor.content_export_csv`, `editor.content_lock`; ADR-13687).
+    methods.extend(crate::content_columns::methods());
+    // Entity-per-file level storage (`editor.level_storage`, `editor.level_storage_set`, ADR-14901).
+    methods.extend(crate::level_storage::methods());
+    // Grid cubes on a movable plane, baked as ordinary blockout brushes (`editor.grid_block`).
+    methods.extend(crate::grid_block::methods());
+    // The tag manager (`editor.tag_tree`, `editor.tag_add`, `editor.tag_rename`, ...; ADR-13416).
+    methods.extend(crate::tag_manager::methods());
+    // Recently placed, favorites and quick-create kinds of the open project (`editor.create_picks`,
+    // ADR-13268).
+    methods.extend(crate::create_picks::methods());
     methods
 }
 
@@ -1860,7 +1946,9 @@ fn editor_set_gizmo(world: &mut World, params: &Value) -> Result<Value, RpcError
         .clone();
     if let Some(mode) = params.get("mode").and_then(Value::as_str) {
         gizmo.mode = GizmoMode::from_name(mode).ok_or_else(|| {
-            RpcError::invalid_params(format!("mode {mode:?} (translate, rotate, scale, select)"))
+            RpcError::invalid_params(format!(
+                "mode {mode:?} (translate, rotate, scale, select, combined)"
+            ))
         })?;
     }
     // The reference space (ADR-7756).
@@ -2532,6 +2620,7 @@ fn editor_undo(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "description": description,
         "dirty": stack.is_dirty(),
         "refused": outcome.refusal(),
+        "error": outcome.failure(),
     }))
 }
 
@@ -2549,6 +2638,7 @@ fn editor_redo(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "description": description,
         "dirty": stack.is_dirty(),
         "refused": outcome.refusal(),
+        "error": outcome.failure(),
     }))
 }
 
@@ -2652,8 +2742,13 @@ pub(crate) fn editor_save_level(world: &mut World, params: &Value) -> Result<Val
         crate::autosave::clear_autosave_after_save(&root, &open, &path);
     }
     let mut open = open;
+    let open_id = open.id;
     open.path = Some(path.clone());
     world.insert_resource(open);
+    // Align both DocumentFeed and LevelDirtyFeed with `mark_saved()` above (and start tracking
+    // after a save-as to a new path) so passive post-save frame ticks do not re-dirty the level.
+    crate::level_dirty::resync_documents(world);
+    crate::level_dirty::begin_tracking(world, open_id, &path);
     // Tile-map failure returned above, so the open path is this save's path.
     crate::terrain_tool::commit_terrain_save(world);
     Ok(json!({
@@ -3131,7 +3226,7 @@ fn editor_create_asset(world: &mut World, params: &Value) -> Result<Value, RpcEr
                 "`kind` must be material, prefab, level, anim_graph, sound_cue, ui_layout, data_asset, \
                  material_graph, material_function, sequence, shot_list, attribute_set, effect, ability, material_instance, \
                  procgen_graph, vfx_system, conversation, curve_table, chooser, data_table, \
-                 montage, cloth, soft_body, camera, smart_object, tilemap, motion_database, biome, logic_graph or folder",
+                 montage, cloth, soft_body, camera, smart_object, tilemap, motion_database, biome, logic_graph, material_layer or folder",
             )
         })
         .and_then(|name| crate::content::NewAssetKind::parse(name).map_err(RpcError::invalid_params))?;
@@ -3351,8 +3446,23 @@ fn editor_new_project(world: &mut World, params: &Value) -> Result<Value, RpcErr
         .ok_or_else(|| RpcError::invalid_params("`name` is required"))?;
     let template = params.get("template").and_then(Value::as_str).unwrap_or("blank");
     let parent = params.get("path").and_then(Value::as_str).unwrap_or(".");
+    let revision_control = match params.get("revision_control") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| RpcError::wrong_type("revision_control", "a boolean"))?,
+    };
     match crate::project::create_and_open(world, name, std::path::Path::new(parent), template) {
-        Ok(opened) => Ok(opened_json(&opened)),
+        Ok(mut opened) => {
+            let setup = revision_control
+                .then(|| crate::project::set_up_revision_control(world, &mut opened))
+                .flatten();
+            let mut answer = opened_json(&opened);
+            if revision_control {
+                answer["revision_control"] = setup.map_or(Value::Null, |report| report.to_json());
+            }
+            Ok(answer)
+        }
         Err(message) => Err(RpcError::invalid_params(message)),
     }
 }
@@ -4324,7 +4434,11 @@ mod tests {
             (out["colliders"].clone(), out["light_radii"].clone()),
             (json!(true), json!(true))
         );
-        let show = app.world().resource::<crate::views::ViewportLayout>().show;
+        let show = app
+            .world()
+            .resource::<crate::views::ViewportLayout>()
+            .active_display()
+            .show;
         assert!(show.colliders && show.light_radii);
     }
 
@@ -4908,6 +5022,7 @@ mod tests {
             "editor.anim_add_node",
             "editor.anim_transition",
             "editor.anim_preview_mesh",
+            "editor.anim_preview_morphs",
             "editor.anim_debug",
             "editor.capture_panel",
             "editor.get_theme",
@@ -4934,6 +5049,7 @@ mod tests {
             "riggraph.viewport",
             "riggraph.pick",
             "riggraph.key",
+            "riggraph.gesture",
         ];
         for required in &riggraph_names {
             assert!(names.contains(required), "missing {required} in {names:?}");
@@ -4975,6 +5091,7 @@ mod tests {
             ("editor.tests_panel_open", "edit_scene"),
             ("editor.agent_changes_select", "edit_scene"),
             ("editor.tests_panel_run", "play"),
+            ("editor.profiler_export", "edit_scene"),
         ];
         let read_only = regia_agent::AgentPermissions {
             config: regia_agent::AgentConfig::fail_closed(),

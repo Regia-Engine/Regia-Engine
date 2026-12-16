@@ -149,6 +149,56 @@ pub const NUMPAD_VIEW_KEYS: &[ViewKey] = &[
     key(4, true, ViewPreset::Side),
 ];
 
+/// One row of a step-key table: a digit, with or without Alt, and the camera step it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepKey {
+    /// The digit, 0-9.
+    pub digit: u8,
+    /// Alt held.
+    pub alt: bool,
+    /// The step.
+    pub step: crate::pane_view::CameraStep,
+}
+
+const fn step_key(digit: u8, alt: bool, step: crate::pane_view::CameraStep) -> StepKey {
+    StepKey { digit, alt, step }
+}
+
+/// The keypad's camera steps, on the keys the view keys leave free: 1 and 3 (left and right of
+/// the bottom row) orbit left and right, 7 and 9 (the top row's corners) orbit up and down,
+/// Alt+1 and Alt+3 turn the camera 180°, Alt+0 switches between perspective and orthographic.
+pub const NUMPAD_STEP_KEYS: &[StepKey] = &[
+    step_key(1, false, crate::pane_view::CameraStep::OrbitLeft),
+    step_key(3, false, crate::pane_view::CameraStep::OrbitRight),
+    step_key(7, false, crate::pane_view::CameraStep::OrbitUp),
+    step_key(9, false, crate::pane_view::CameraStep::OrbitDown),
+    step_key(1, true, crate::pane_view::CameraStep::TurnAround),
+    step_key(3, true, crate::pane_view::CameraStep::TurnAround),
+    step_key(0, true, crate::pane_view::CameraStep::ToggleProjection),
+];
+
+/// Which digit keys came from a physical numeric keypad this frame (bit `n` for keypad digit
+/// `n`). egui reports keypad digits as the number-row digits, so the editor's window loop
+/// records the keypad's own presses here before the frame runs; such a digit always follows the
+/// keypad tables ([`NavPreset::Numpad`]).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeypadDigits(pub u16);
+
+impl KeypadDigits {
+    /// Whether keypad digit `digit` was pressed this frame.
+    #[must_use]
+    pub fn has(self, digit: u8) -> bool {
+        digit < 10 && self.0 & (1 << digit) != 0
+    }
+
+    /// Records a press of keypad digit `digit`.
+    pub fn press(&mut self, digit: u8) {
+        if digit < 10 {
+            self.0 |= 1 << digit;
+        }
+    }
+}
+
 /// A navigation preset: a pointer-chord table plus a view-key table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum NavPreset {
@@ -228,6 +278,24 @@ impl NavPreset {
             .find(|k| k.digit == digit && k.alt == alt)
             .map(|k| k.preset)
     }
+
+    /// The step-key table (empty but for the keypad layout).
+    #[must_use]
+    pub fn step_keys(self) -> &'static [StepKey] {
+        match self {
+            Self::Numpad => NUMPAD_STEP_KEYS,
+            Self::RegiaDefault | Self::ThreeButton => &[],
+        }
+    }
+
+    /// The camera step of `digit` with or without Alt, or `None`.
+    #[must_use]
+    pub fn step_key(self, digit: u8, alt: bool) -> Option<crate::pane_view::CameraStep> {
+        self.step_keys()
+            .iter()
+            .find(|k| k.digit == digit && k.alt == alt)
+            .map(|k| k.step)
+    }
 }
 
 /// The fly speed steps the viewport toolbar's slider shows as 1-8, meters per second (log scale:
@@ -276,6 +344,14 @@ pub struct CameraNav {
     pub zoom_to_cursor: bool,
     /// The chord and view-key tables.
     pub preset: NavPreset,
+    /// The number-row digits follow the keypad tables ([`NavPreset::Numpad`]'s view and step
+    /// keys) whatever the preset.
+    pub top_row_as_keypad: bool,
+    /// Panning or zooming one orthographic pane moves the others so they stay in register
+    /// (`crate::ortho_panes::link_panes`).
+    pub link_ortho: bool,
+    /// What an orthographic pane's clip range holds (`crate::ortho_panes::pane_view`).
+    pub ortho_depth: crate::ortho_panes::OrthoDepthFit,
 }
 
 impl Default for CameraNav {
@@ -286,6 +362,9 @@ impl Default for CameraNav {
             orbit_selection: false,
             zoom_to_cursor: true,
             preset: NavPreset::RegiaDefault,
+            top_row_as_keypad: false,
+            link_ortho: false,
+            ortho_depth: crate::ortho_panes::OrthoDepthFit::Level,
         }
     }
 }
@@ -295,6 +374,18 @@ fn flip(on: bool, v: f32) -> f32 {
 }
 
 impl CameraNav {
+    /// The preset whose view and step keys digit `digit` follows: the keypad layout for a
+    /// digit from the physical keypad (`keypad`) or with [`Self::top_row_as_keypad`], else the
+    /// preset's own.
+    #[must_use]
+    pub fn digit_preset(&self, keypad: bool) -> NavPreset {
+        if keypad || self.top_row_as_keypad {
+            NavPreset::Numpad
+        } else {
+            self.preset
+        }
+    }
+
     /// The drag delta a gesture applies, after the invert options.
     #[must_use]
     pub fn drag_delta(&self, gesture: NavGesture, delta: Vec2) -> Vec2 {
@@ -670,6 +761,9 @@ pub fn apply_pref(world: &mut World, key: &str, value: &crate::editor_prefs::Pre
         ("camera.navigation_preset", PrefValue::Text(name)) => {
             nav.preset = NavPreset::from_name(name).unwrap_or_default();
         }
+        ("camera.ortho_depth", PrefValue::Text(name)) => {
+            nav.ortho_depth = crate::ortho_panes::OrthoDepthFit::from_name(name).unwrap_or_default();
+        }
         ("camera.near_clip" | "camera.far_clip", PrefValue::Float(v)) => {
             // The plane is checked against the camera's other plane first (a session change of
             // that plane is kept), then against the other plane's preference, so a change of both
@@ -722,6 +816,8 @@ pub fn apply_pref(world: &mut World, key: &str, value: &crate::editor_prefs::Pre
                 "camera.speed_with_distance" => &mut nav.speed_with_distance,
                 "camera.orbit_selection" => &mut nav.orbit_selection,
                 "camera.zoom_to_cursor" => &mut nav.zoom_to_cursor,
+                "camera.top_row_as_keypad" => &mut nav.top_row_as_keypad,
+                "camera.link_ortho" => &mut nav.link_ortho,
                 _ => return false,
             };
             *slot = *on;
@@ -745,6 +841,12 @@ pub const COMMAND_IDS: &[&str] = &[
     "camera.speed_up",
     "camera.speed_down",
     "view.cycle_layout",
+    "view.orbit_left",
+    "view.orbit_right",
+    "view.orbit_up",
+    "view.orbit_down",
+    "view.turn_around",
+    "view.toggle_projection",
 ];
 
 /// The layouts `view.cycle_layout` steps through, in order.
@@ -757,6 +859,9 @@ fn nav_of(world: &mut World) -> CameraNav {
 /// Runs one of [`COMMAND_IDS`] on the main viewport's camera; returns the status line, `None` for
 /// another id.
 pub fn run_command(world: &mut World, id: &str) -> Option<String> {
+    if crate::pane_view::COMMAND_IDS.contains(&id) {
+        return crate::pane_view::run_command(world, id);
+    }
     let camera = world.get_resource_or_insert_with(EditorCamera::default).clone();
     let message = match id {
         "view.camera_to_selection" => {
@@ -849,13 +954,15 @@ pub fn layout_combo(ui: &mut egui::Ui, layout: &mut crate::views::ViewportLayout
 /// navigation options, invert, presets, camera to selection and back). `camera` is the active
 /// pane's camera; `perspective` says whether that pane is the perspective one (camera to
 /// selection and back are disabled otherwise); `ease_key` is that camera's key in
-/// [`crate::viewport_ops::CameraEases`].
+/// [`crate::viewport_ops::CameraEases`]; `modes` is that pane's camera modes (follow selection and
+/// the rotation lock, [`crate::pane_nav_modes`]).
 pub fn toolbar(
     ui: &mut egui::Ui,
     world: &mut World,
     camera: &mut EditorCamera,
     perspective: bool,
     ease_key: (u64, usize),
+    modes: &mut crate::pane_nav_modes::PaneNavMode,
 ) {
     use crate::agent_parity as parity;
     let mut nav = nav_of(world);
@@ -918,6 +1025,26 @@ pub fn toolbar(
                 "Field of view and clip planes apply to perspective panes"
             ));
         }
+        ui.separator();
+        // This pane's camera modes (ADR-14911): view state, never on the undo stack.
+        let mut follow = modes.follow_selection;
+        if parity::action_toggle(ui, &parity::VIEWPORT_FOLLOW_SELECTION, &mut follow)
+            .on_hover_text(tr!(
+                "ed-camera-nav-follow-selection-hint",
+                "Keep this pane's camera on the selection as it moves; framing the selection twice turns it on and any camera input turns it off"
+            ))
+            .changed()
+        {
+            modes.follow_selection = follow;
+            modes.follow_anchor = None;
+            if !follow {
+                modes.framings = 0;
+            }
+        }
+        parity::action_toggle(ui, &parity::VIEWPORT_ROTATION_LOCK, &mut modes.rotation_locked).on_hover_text(tr!(
+            "ed-camera-nav-rotation-lock-hint",
+            "Turn off orbit and look in this pane; pan, zoom and framing still work"
+        ));
         ui.separator();
         parity::action_toggle(ui, &parity::VIEWPORT_ZOOM_TO_CURSOR, &mut nav.zoom_to_cursor);
         parity::action_toggle(
@@ -1154,6 +1281,8 @@ mod tests {
         assert_eq!(prefs.bool("camera.speed_with_distance"), nav.speed_with_distance);
         assert!(!prefs.bool("camera.invert_wheel") && nav.invert == Invert::default());
         assert_eq!(prefs.text("camera.navigation_preset"), nav.preset.name());
+        assert_eq!(prefs.bool("camera.link_ortho"), nav.link_ortho);
+        assert_eq!(prefs.text("camera.ortho_depth"), nav.ortho_depth.name());
         assert_eq!(prefs.float("camera.near_clip") as f32, camera.near);
         assert_eq!(prefs.float("camera.far_clip") as f32, camera.far);
         let names: Vec<&str> = NavPreset::ALL.iter().map(|p| p.name()).collect();
@@ -1229,5 +1358,31 @@ mod tests {
         let q = look_rotation(forward);
         assert!((q * Vec3::NEG_Z - forward).length() < 1e-5);
         assert!((q * Vec3::Y).y > 0.0, "up stays up");
+    }
+
+    #[test]
+    fn the_keypad_layout_has_step_keys_on_the_free_digits_and_the_top_row_option_selects_it() {
+        use crate::pane_view::CameraStep;
+        let n = NavPreset::Numpad;
+        assert_eq!(n.step_key(1, false), Some(CameraStep::OrbitLeft));
+        assert_eq!(n.step_key(3, false), Some(CameraStep::OrbitRight));
+        assert_eq!(n.step_key(7, false), Some(CameraStep::OrbitUp));
+        assert_eq!(n.step_key(9, false), Some(CameraStep::OrbitDown));
+        assert_eq!(n.step_key(1, true), Some(CameraStep::TurnAround));
+        assert_eq!(n.step_key(0, true), Some(CameraStep::ToggleProjection));
+        // No digit is both a view key and a step key.
+        for k in NUMPAD_STEP_KEYS {
+            assert_eq!(n.view_key(k.digit, k.alt), None, "{k:?}");
+        }
+        assert_eq!(NavPreset::RegiaDefault.step_key(1, false), None);
+        let mut nav = CameraNav::default();
+        assert_eq!(nav.digit_preset(false), NavPreset::RegiaDefault);
+        assert_eq!(nav.digit_preset(true), NavPreset::Numpad);
+        nav.top_row_as_keypad = true;
+        assert_eq!(nav.digit_preset(false), NavPreset::Numpad);
+        let mut digits = KeypadDigits::default();
+        digits.press(7);
+        digits.press(12);
+        assert!(digits.has(7) && !digits.has(1) && !digits.has(12));
     }
 }

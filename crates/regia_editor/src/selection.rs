@@ -138,13 +138,42 @@ impl Selection {
 /// How many selections [`SelectionHistory`] keeps.
 pub const SELECTION_HISTORY_LEN: usize = 50;
 
-/// One selection as the history keeps it.
+/// One selection as the history keeps it: the selected entities, or, when none are selected, the
+/// asset the Inspector showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionSnapshot {
     /// The selected entities, oldest first.
     pub entities: Vec<Entity>,
     /// The primary entity.
     pub primary: Option<Entity>,
+    /// The project-relative path of the asset the Inspector showed while no entity was selected
+    /// ([`InspectedAsset`]); `None` for an entity selection.
+    pub asset: Option<String>,
+}
+
+impl SelectionSnapshot {
+    /// Whether the snapshot holds neither an entity nor an asset.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.asset.is_none()
+    }
+}
+
+/// The asset the Inspector shows while no entity is selected (project-relative path). Committing
+/// an asset in universal search sets it and clears the entity selection; selecting an entity
+/// clears it again ([`track`]). View state: never on the undo stack.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct InspectedAsset(pub Option<String>);
+
+/// The asset the Inspector shows, `None` when an entity is selected or no asset is inspected.
+#[must_use]
+pub fn inspected_asset(world: &World) -> Option<&str> {
+    if world.get_resource::<Selection>().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    world
+        .get_resource::<InspectedAsset>()
+        .and_then(|a| a.0.as_deref())
 }
 
 impl Selection {
@@ -154,6 +183,7 @@ impl Selection {
         SelectionSnapshot {
             entities: self.entities.clone(),
             primary: self.primary(),
+            asset: None,
         }
     }
 
@@ -167,9 +197,10 @@ impl Selection {
     }
 }
 
-/// Back and forward through the last [`SELECTION_HISTORY_LEN`] selections (Alt+Left and
-/// Alt+Right, `editor.selection_history`). [`track`] records the selection once per editor frame;
-/// a new selection after going back drops the forward entries. An empty selection is not recorded.
+/// Back and forward through the last [`SELECTION_HISTORY_LEN`] selections and inspected assets
+/// (Alt+Left and Alt+Right, the Inspector header, `editor.selection_history`). [`track`] records
+/// once per editor frame; a new selection after going back drops the forward entries. An empty
+/// selection with no inspected asset is not recorded.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct SelectionHistory {
     entries: Vec<SelectionSnapshot>,
@@ -215,11 +246,12 @@ impl SelectionHistory {
         self.paused
     }
 
-    /// Records `snapshot` as the newest entry unless it is empty, recording is paused or it is the
+    /// Records `snapshot` as the newest entry unless it is empty (no entity and no asset), recording
+    /// is paused or it is the
     /// current entry. Drops the entries after the cursor and the oldest beyond the cap. Whether it
     /// was recorded.
     pub fn record(&mut self, snapshot: SelectionSnapshot) -> bool {
-        if self.paused || snapshot.entities.is_empty() || self.entries.get(self.cursor) == Some(&snapshot) {
+        if self.paused || snapshot.is_empty() || self.entries.get(self.cursor) == Some(&snapshot) {
             return false;
         }
         if !self.entries.is_empty() {
@@ -261,7 +293,8 @@ impl SelectionHistory {
         self.entries.get(index)
     }
 
-    /// Drops despawned entities from every entry, and entries left empty (the cursor follows).
+    /// Drops despawned entities from every entry, and entries left with no entity and no asset
+    /// (the cursor follows).
     fn prune(&mut self, world: &World) {
         let current = self.cursor;
         let mut kept = Vec::with_capacity(self.entries.len());
@@ -271,7 +304,7 @@ impl SelectionHistory {
             if entry.primary.is_some_and(|p| !entry.entities.contains(&p)) {
                 entry.primary = entry.entities.last().copied();
             }
-            if entry.entities.is_empty() || kept.last() == Some(&entry) {
+            if entry.is_empty() || kept.last() == Some(&entry) {
                 continue;
             }
             if i <= current {
@@ -284,23 +317,43 @@ impl SelectionHistory {
     }
 }
 
-/// Records the world's selection in its [`SelectionHistory`] (the shell calls it once per editor
-/// frame; cheap: one comparison). Whether a new entry was recorded.
+/// Records the world's selection, or the inspected asset while nothing is selected, in its
+/// [`SelectionHistory`] (the shell calls it once per editor frame; cheap: one comparison). A
+/// non-empty selection clears [`InspectedAsset`] (the Inspector shows the entity). Nothing happens
+/// while recording is paused (a search preview). Whether a new entry was recorded.
 pub fn track(world: &mut World) -> bool {
-    let Some(selection) = world.get_resource::<Selection>() else {
-        return false;
-    };
-    // The common case, nothing changed, compares in place (no copy, no allocation).
-    let unchanged = world.get_resource::<SelectionHistory>().is_some_and(|h| {
-        h.paused
-            || h.entries.get(h.cursor).is_some_and(|e| {
-                e.entities.as_slice() == selection.entities() && e.primary == selection.primary()
-            })
-    });
-    if unchanged || selection.is_empty() {
+    if world.get_resource::<SelectionHistory>().is_some_and(|h| h.paused) {
         return false;
     }
-    let snapshot = selection.snapshot();
+    let selected = world.get_resource::<Selection>().is_some_and(|s| !s.is_empty());
+    if selected
+        && world
+            .get_resource::<InspectedAsset>()
+            .is_some_and(|a| a.0.is_some())
+    {
+        world.resource_mut::<InspectedAsset>().0 = None;
+    }
+    let asset = inspected_asset(world);
+    let (entities, primary) = world
+        .get_resource::<Selection>()
+        .map_or((&[][..], None), |s| (s.entities(), s.primary()));
+    if entities.is_empty() && asset.is_none() {
+        return false;
+    }
+    // The common case, nothing changed, compares in place (no copy, no allocation).
+    let unchanged = world.get_resource::<SelectionHistory>().is_some_and(|h| {
+        h.entries.get(h.cursor).is_some_and(|e| {
+            e.entities.as_slice() == entities && e.primary == primary && e.asset.as_deref() == asset
+        })
+    });
+    if unchanged {
+        return false;
+    }
+    let snapshot = SelectionSnapshot {
+        entities: entities.to_vec(),
+        primary,
+        asset: asset.map(str::to_owned),
+    };
     world
         .get_resource_or_insert_with(SelectionHistory::default)
         .record(snapshot)
@@ -318,7 +371,8 @@ pub enum HistoryStep {
 }
 
 /// Records the current selection, then moves through the history and selects the entry it lands
-/// on (despawned entities are dropped first). The entry selected, `None` when there is none that way.
+/// on (despawned entities are dropped first); an asset entry clears the selection and inspects the
+/// asset. The entry selected, `None` when there is none that way.
 pub fn go(world: &mut World, step: HistoryStep) -> Option<SelectionSnapshot> {
     track(world);
     let mut history = world.remove_resource::<SelectionHistory>().unwrap_or_default();
@@ -333,6 +387,7 @@ pub fn go(world: &mut World, step: HistoryStep) -> Option<SelectionSnapshot> {
     world
         .get_resource_or_insert_with(Selection::default)
         .restore(&snapshot);
+    world.insert_resource(InspectedAsset(snapshot.asset.clone()));
     Some(snapshot)
 }
 
@@ -390,54 +445,102 @@ pub fn history_keys(ctx: &egui::Context, world: &mut World, playing: bool) -> Op
     go(world, step).map(|_| step)
 }
 
-/// The history list: one row per recorded selection, newest first, the current one marked; a
-/// click (or Enter on a focused row) selects it. Back and Forward buttons above.
-pub fn history_list(ui: &mut egui::Ui, world: &mut World) {
-    let history = world
+/// The Inspector header's history controls: Back (Alt+Left), Forward (Alt+Right) and the History
+/// toggle that docks [`history_list`] below the header (`open`). Back and Forward go through
+/// [`go`], so they select entities or inspect an asset exactly as the keys do.
+pub fn history_controls(ui: &mut egui::Ui, world: &mut World, open: &mut bool) {
+    use crate::agent_parity::{
+        INSPECTOR_HISTORY_BACK, INSPECTOR_HISTORY_FORWARD, INSPECTOR_HISTORY_LIST, action_enabled,
+        action_toggle,
+    };
+    let (can_back, can_forward) = world
         .get_resource::<SelectionHistory>()
-        .cloned()
-        .unwrap_or_default();
+        .map_or((false, false), |h| (h.can_back(), h.can_forward()));
     let mut step = None;
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                history.can_back(),
-                egui::Button::new(tr!("ed-selection-back-alt-left", "Back (Alt+Left)")),
-            )
-            .clicked()
-        {
-            step = Some(HistoryStep::Back);
-        }
-        if ui
-            .add_enabled(
-                history.can_forward(),
-                egui::Button::new(tr!("ed-selection-forward-alt-right", "Forward (Alt+Right)")),
-            )
-            .clicked()
-        {
-            step = Some(HistoryStep::Forward);
-        }
-    });
-    if history.entries().is_empty() {
-        ui.weak(tr!(
-            "ed-selection-no-selection-recorded-yet",
-            "No selection recorded yet"
-        ));
+    let back = action_enabled(ui, can_back, &INSPECTOR_HISTORY_BACK, Some("\u{2190}".to_owned()));
+    let back_name = tr!("ed-selection-back-alt-left", "Back (Alt+Left)");
+    if crate::a11y_audit::name(back, egui::WidgetType::Button, &back_name).clicked() {
+        step = Some(HistoryStep::Back);
     }
-    for (index, entry) in history.entries().iter().enumerate().rev() {
-        let label = snapshot_label(world, entry);
-        if ui.selectable_label(index == history.cursor(), label).clicked() {
-            step = Some(HistoryStep::To(index));
-        }
+    let forward = action_enabled(
+        ui,
+        can_forward,
+        &INSPECTOR_HISTORY_FORWARD,
+        Some("\u{2192}".to_owned()),
+    );
+    let forward_name = tr!("ed-selection-forward-alt-right", "Forward (Alt+Right)");
+    if crate::a11y_audit::name(forward, egui::WidgetType::Button, &forward_name).clicked() {
+        step = Some(HistoryStep::Forward);
     }
+    let toggle = action_toggle(ui, &INSPECTOR_HISTORY_LIST, open);
+    let toggle_name = tr!(
+        "ed-selection-show-the-inspector-history-list",
+        "Show the list of what the Inspector showed"
+    );
+    crate::a11y_audit::name(toggle, egui::WidgetType::Button, &toggle_name);
     if let Some(step) = step {
         go(world, step);
     }
 }
 
-/// A short label for a history entry: the primary entity's name, plus how many more.
+/// How many rows of [`history_list`] show before it scrolls.
+pub const HISTORY_LIST_ROWS: f32 = 8.0;
+
+/// The history list docked under the Inspector header: one row per recorded entry, newest first,
+/// the current one marked; a click (or Enter on a focused row) goes to it. At most
+/// [`SELECTION_HISTORY_LEN`] rows, in a scroll area [`HISTORY_LIST_ROWS`] rows tall.
+pub fn history_list(ui: &mut egui::Ui, world: &mut World) {
+    let _span = tracing::trace_span!("selection_history_list").entered();
+    let rows: Vec<(usize, bool, String)> = match world.get_resource::<SelectionHistory>() {
+        Some(history) => history
+            .entries()
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, entry)| (index, index == history.cursor(), snapshot_label(world, entry)))
+            .collect(),
+        None => Vec::new(),
+    };
+    if rows.is_empty() {
+        ui.weak(tr!(
+            "ed-selection-no-selection-recorded-yet",
+            "No selection recorded yet"
+        ));
+        return;
+    }
+    let row_height = ui.text_style_height(&egui::TextStyle::Button) + ui.spacing().item_spacing.y;
+    let mut step = None;
+    egui::ScrollArea::vertical()
+        .id_salt("regia-inspector-history-list")
+        .max_height(row_height * HISTORY_LIST_ROWS)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, current, label) in &rows {
+                let row = crate::agent_parity::action_selectable(
+                    ui,
+                    &crate::agent_parity::INSPECTOR_HISTORY_ENTRY,
+                    label,
+                    *current,
+                );
+                if row.clicked() {
+                    step = Some(HistoryStep::To(*index));
+                }
+            }
+        });
+    if let Some(step) = step {
+        go(world, step);
+    }
+}
+
+/// A short label for a history entry: the primary entity's name, plus how many more; the asset's
+/// path for an asset entry.
 #[must_use]
 pub fn snapshot_label(world: &World, snapshot: &SelectionSnapshot) -> String {
+    if snapshot.entities.is_empty()
+        && let Some(asset) = &snapshot.asset
+    {
+        return asset.clone();
+    }
     let Some(first) = snapshot.primary.or_else(|| snapshot.entities.last().copied()) else {
         return "(nothing)".to_owned();
     };
@@ -502,6 +605,7 @@ fn selection_history_method(
         serde_json::json!({
             "entities": snapshot.entities.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
             "primary": snapshot.primary.map(Entity::to_bits),
+            "asset": snapshot.asset,
             "label": snapshot_label(world, snapshot),
         })
     };
@@ -516,6 +620,7 @@ fn selection_history_method(
             .get_resource::<Selection>()
             .map(|s| s.entities().iter().map(|e| e.to_bits()).collect::<Vec<_>>())
             .unwrap_or_default(),
+        "inspected_asset": inspected_asset(world),
     }))
 }
 
@@ -527,10 +632,12 @@ pub fn history_methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewp
         MethodSchema {
             name: "editor.selection_history",
             tool: "selection_history",
-            description: "Back and forward through the last 50 editor selections, as Alt+Left and Alt+Right do in \
-                the Outliner and Inspector. action list (default) records the current selection and lists the \
-                entries, oldest first; back and forward select the previous or next entry; go selects entry \
-                index. A new selection after going back drops the forward entries.",
+            description: "Back and forward through the last 50 editor selections and inspected assets, as \
+                Alt+Left and Alt+Right and the Inspector header's history do. action list (default) records the \
+                current selection (or, with nothing selected, the asset the Inspector shows) and lists the \
+                entries, oldest first; back and forward go to the previous or next entry; go goes to entry \
+                index. An asset entry clears the selection and shows the asset in the Inspector. A new \
+                selection after going back drops the forward entries.",
             params: &[
                 ParamSchema {
                     name: "action",
@@ -545,7 +652,7 @@ pub fn history_methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewp
                     description: "The entry index for go (from list's entries).",
                 },
             ],
-            result: "{ action, moved: bool | null, cursor, can_back, can_forward, entries: [{ entities, primary, label }], selection }",
+            result: "{ action, moved: bool | null, cursor, can_back, can_forward, entries: [{ entities, primary, asset, label }], selection, inspected_asset }",
             mutating: true,
             permission: Permission::EditScene,
         },
@@ -1375,6 +1482,40 @@ mod history_tests {
             selection_root_of(&world, leaf, false),
             mid,
             "the nearest marked ancestor"
+        );
+    }
+
+    /// INS-07: an asset the Inspector showed is a history entry; Back and Forward restore the
+    /// inspected asset with an empty selection, and selecting an entity clears it.
+    #[test]
+    fn asset_entries_restore_the_inspected_asset() {
+        let mut world = World::new();
+        let lamp = world.spawn_empty().id();
+        world
+            .get_resource_or_insert_with(Selection::default)
+            .select(lamp, SelectMode::Replace);
+        assert!(track(&mut world));
+        world.resource_mut::<Selection>().clear();
+        assert!(!track(&mut world), "an empty selection is not recorded");
+        world.insert_resource(InspectedAsset(Some("assets/rock.png".to_owned())));
+        assert!(track(&mut world));
+        assert!(!track(&mut world), "unchanged");
+        let back = go(&mut world, HistoryStep::Back).unwrap();
+        assert_eq!(back.entities, [lamp]);
+        assert_eq!(inspected_asset(&world), None);
+        let forward = go(&mut world, HistoryStep::Forward).unwrap();
+        assert_eq!(forward.asset.as_deref(), Some("assets/rock.png"));
+        assert!(world.resource::<Selection>().is_empty());
+        assert_eq!(inspected_asset(&world), Some("assets/rock.png"));
+        assert_eq!(snapshot_label(&world, &forward), "assets/rock.png");
+        world
+            .resource_mut::<Selection>()
+            .select(lamp, SelectMode::Replace);
+        assert!(track(&mut world));
+        assert_eq!(
+            world.resource::<InspectedAsset>().0,
+            None,
+            "an entity replaces the asset"
         );
     }
 }

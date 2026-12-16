@@ -87,14 +87,18 @@ fn loaded_themes<'w>(world: &'w World, play: Option<&'w World>) -> Option<&'w Ui
         .or_else(|| play.and_then(|p| p.get_resource::<UiThemes>()))
 }
 
-/// The built-in theme names, sorted. Built once: `builtin_theme_set` hands out a full copy of the set per call.
+/// Built-in theme names in sorted order, collected once from the static built-in list so steady frames
+/// do not clone or parse the built-in theme files just to inspect their names.
 fn builtin_theme_names() -> &'static [String] {
     static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
-        regia_ui::theme_resolve::builtin_theme_set()
-            .names()
-            .map(str::to_owned)
-            .collect()
+        let mut names: Vec<String> = regia_ui::theme_file::BUILTIN_THEME_SOURCES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     })
 }
 
@@ -266,18 +270,21 @@ pub fn sync_frame(world: &mut World, mut play: Option<&mut World>) {
             }
         }
     }
-    match current(world) {
-        Some(theme) => {
+    if world
+        .get_resource::<PreviewTheme>()
+        .and_then(|p| p.theme.as_deref())
+        .is_some()
+    {
+        if let Some(theme) = current(world) {
             apply(world, &theme);
             if let Some(p) = play.as_deref_mut() {
                 apply(p, &theme);
             }
         }
-        None => {
-            restore(world);
-            if let Some(p) = play.as_deref_mut() {
-                restore(p);
-            }
+    } else {
+        restore(world);
+        if let Some(p) = play.as_deref_mut() {
+            restore(p);
         }
     }
     // Check the resident set each frame (themes may be loaded after the menu initializes), but build the menu only
@@ -341,10 +348,10 @@ pub fn ui_preview_menu(ui: &mut egui::Ui, world: &mut World) {
         picker: false,
         requests: Vec::new(),
     };
-    let menu = world.get_resource::<UiPreviewMenu>().unwrap_or(&EMPTY);
     let mut picks: Vec<UiPreviewRequest> = Vec::new();
     let response = ui
         .menu_button(tr!("ed-ui-theme-preview-menu", "UI preview"), |ui| {
+            let menu = world.get_resource::<UiPreviewMenu>().unwrap_or(&EMPTY);
             ui.menu_button(tr!("ed-ui-theme-preview-theme", "Theme"), |ui| {
                 let r = ui.selectable_label(
                     menu.theme.is_none(),

@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/handling.rs, commit c9513623f), ADR-8012.
-// Mark: adapt. The rig half (sample, fly, measure, Report, WORLDS), lines 603-930. Named changes:
-// the caller passes `HoverParams` (ADR-8012 A-8 names) instead of a hull-class table; float min/max
-// go through `regia_detsim::float`; trig and sqrt go through `regia_detsim::math`. Class tables,
-// baseline-game numbers and game identifiers are not copied. The telemetry dump helpers are new
-// (ADR-8393).
 
 //! Feel-target measurement rig (plan row S-08, ADR-8393).
 //!

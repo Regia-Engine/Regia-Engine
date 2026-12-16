@@ -16,6 +16,13 @@
 //! - `logic::StopSequence` (`client`, presentation): stops the players this graph started for
 //!   `sequence` (every one of its players without `sequence`) and despawns them; a player a host
 //!   started and tagged with [`LogicSequenceSource`] is stopped, not despawned.
+//! - `logic::SetEffectInput` (`client`, not presentation): writes `value` onto the runtime layer
+//!   of effect input `input` on `target` (default: the graph's entity). `value` is a float, an
+//!   integer whose magnitude is at most 2^24, or a `Vec3` stored as RGB with alpha 1. `blend_s`
+//!   (a finite duration, default 0) linearly blends a float. A non-finite value, an empty name or
+//!   the wrong type fails the action and inserts no order.
+//! - `logic::ClearEffectInput` (`client`, not presentation): clears the runtime layer of `input`
+//!   on `target` (default: the graph's entity).
 //! - `logic::PlayCue` (`client`, presentation): plays the sound cue `cue` through `Audio::play_cue`
 //!   (a registered cue name, or a `.cue.ron` path whose file stem is the name); with `target` (an
 //!   entity) it follows that entity's emitter (`Audio::play_cue_on`, the entity's `AudioEmitter` or
@@ -80,6 +87,12 @@ impl Plugin for LogicBridgePlugin {
         }
         #[cfg(feature = "net")]
         app.insert_resource(regia_ai::LogicAuthority(net_logic_authority));
+        // The logic step inserts the order; the drain applies it on the same fixed tick.
+        #[cfg(feature = "client")]
+        app.add_systems(
+            FixedUpdate,
+            regia_framework::effect_input_drive::drain_effect_input_orders.after(AiStep),
+        );
         // Match events of the frame's fixed steps reach graphs on their next tick (GR-7.6). In
         // `PostUpdate`, like the marker route: no order against `AiStep` or a game's damage sets.
         app.add_message::<regia_framework::rules::MatchEvent>()
@@ -98,6 +111,8 @@ pub fn register_tasks(registry: &mut BtTaskRegistry) {
         registry.mark_presentation(STOP_SEQUENCE);
         registry.register_factory(PLAY_CUE, || Box::new(PlayCue::default()));
         registry.mark_presentation(PLAY_CUE);
+        registry.register_factory(SET_EFFECT_INPUT, || Box::new(SetEffectInput::default()));
+        registry.register_factory(CLEAR_EFFECT_INPUT, || Box::new(ClearEffectInput::default()));
     }
     #[cfg(feature = "lua")]
     registry.register_factory(CALL_LUA, || Box::new(CallLua::default()));
@@ -110,6 +125,10 @@ pub const PLAY_SEQUENCE: &str = "logic::PlaySequence";
 pub const STOP_SEQUENCE: &str = "logic::StopSequence";
 /// The task path of the sound-cue action.
 pub const PLAY_CUE: &str = "logic::PlayCue";
+/// The task path that writes one effect input on the runtime layer.
+pub const SET_EFFECT_INPUT: &str = "logic::SetEffectInput";
+/// The task path that clears one effect input's runtime layer.
+pub const CLEAR_EFFECT_INPUT: &str = "logic::ClearEffectInput";
 /// The task path of the Lua call action.
 pub const CALL_LUA: &str = "logic::CallLua";
 
@@ -503,12 +522,288 @@ mod client {
         }
     }
 
+    /// Largest integer magnitude stored as an exact f32 (2^24).
+    const INT_EXACT: i64 = 16_777_216;
+
+    /// `logic::SetEffectInput` (module docs). Not presentation: the order is a document of the
+    /// running copy, applied by the client drain.
+    #[derive(Default)]
+    pub(super) struct SetEffectInput {
+        params: Vec<(String, BbValue)>,
+    }
+
+    /// `logic::ClearEffectInput` (module docs).
+    #[derive(Default)]
+    pub(super) struct ClearEffectInput {
+        params: Vec<(String, BbValue)>,
+    }
+
+    fn effect_target(ctx: &BtContext<'_>, params: &[(String, BbValue)]) -> Option<Entity> {
+        match param(params, "target") {
+            None => Some(ctx.entity),
+            Some(BbValue::Entity(bits)) => match Entity::try_from_bits(*bits) {
+                Some(entity) if ctx.world.get_entity(entity).is_ok() => Some(entity),
+                _ => None,
+            },
+            Some(_) => None,
+        }
+    }
+
+    fn push_effect_order(
+        ctx: &mut BtContext<'_>,
+        target: Entity,
+        order: regia_framework::effect_input_drive::EffectInputOrder,
+    ) -> BtStatus {
+        if let Some(mut orders) = ctx
+            .world
+            .get_mut::<regia_framework::effect_input_drive::EffectInputOrders>(target)
+        {
+            orders.pending.push(order);
+            return BtStatus::Success;
+        }
+        ctx.world
+            .entity_mut(target)
+            .insert(regia_framework::effect_input_drive::EffectInputOrders { pending: vec![order] });
+        BtStatus::Success
+    }
+
+    impl BtTask for SetEffectInput {
+        fn tick(&mut self, ctx: &mut BtContext<'_>) -> BtStatus {
+            let Some(input) = param_str(&self.params, "input") else {
+                tracing::warn!(target: "regia::logic", "logic::SetEffectInput needs an input name");
+                return BtStatus::Failure;
+            };
+            let Some(target) = effect_target(ctx, &self.params) else {
+                tracing::warn!(target: "regia::logic", "logic::SetEffectInput: `target` is not a live entity");
+                return BtStatus::Failure;
+            };
+            let (number, color) = match param(&self.params, "value") {
+                Some(BbValue::Float(value)) if value.is_finite() => (Some(*value), None),
+                Some(BbValue::Int(value)) if value.unsigned_abs() <= INT_EXACT as u64 => {
+                    (Some(*value as f32), None)
+                }
+                Some(BbValue::Vec3(rgb)) if rgb.x.is_finite() && rgb.y.is_finite() && rgb.z.is_finite() => {
+                    (None, Some([rgb.x, rgb.y, rgb.z, 1.0]))
+                }
+                _ => {
+                    tracing::warn!(target: "regia::logic", "logic::SetEffectInput: `value` must be a finite float, an integer within 2^24, or a Vec3");
+                    return BtStatus::Failure;
+                }
+            };
+            let blend_seconds = match param(&self.params, "blend_s") {
+                None => 0.0,
+                Some(BbValue::Float(value)) if value.is_finite() && *value >= 0.0 => *value,
+                _ => {
+                    tracing::warn!(target: "regia::logic", "logic::SetEffectInput: `blend_s` must be a finite duration >= 0");
+                    return BtStatus::Failure;
+                }
+            };
+            push_effect_order(
+                ctx,
+                target,
+                regia_framework::effect_input_drive::EffectInputOrder {
+                    input: input.to_owned(),
+                    clear: false,
+                    number,
+                    color,
+                    blend_seconds,
+                },
+            )
+        }
+
+        fn logic_params(&mut self, params: &[(String, BbValue)]) {
+            self.params.clear();
+            self.params.extend_from_slice(params);
+        }
+    }
+
+    impl BtTask for ClearEffectInput {
+        fn tick(&mut self, ctx: &mut BtContext<'_>) -> BtStatus {
+            let Some(input) = param_str(&self.params, "input") else {
+                tracing::warn!(target: "regia::logic", "logic::ClearEffectInput needs an input name");
+                return BtStatus::Failure;
+            };
+            let Some(target) = effect_target(ctx, &self.params) else {
+                tracing::warn!(target: "regia::logic", "logic::ClearEffectInput: `target` is not a live entity");
+                return BtStatus::Failure;
+            };
+            push_effect_order(
+                ctx,
+                target,
+                regia_framework::effect_input_drive::EffectInputOrder {
+                    input: input.to_owned(),
+                    clear: true,
+                    number: None,
+                    color: None,
+                    blend_seconds: 0.0,
+                },
+            )
+        }
+
+        fn logic_params(&mut self, params: &[(String, BbValue)]) {
+            self.params.clear();
+            self.params.extend_from_slice(params);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
+        use regia_ai::{BbValue, BtContext, BtStatus, BtTask};
+        use regia_app::prelude::*;
+        use regia_framework::effect_input_drive::EffectInputOrders;
+
         #[test]
         fn a_cue_path_reduces_to_its_name() {
             assert_eq!(super::cue_stem("audio/door/creak.cue.ron"), "creak");
             assert_eq!(super::cue_stem("creak"), "creak");
+        }
+
+        #[test]
+        fn logic_set_effect_input_pushes_an_order() {
+            let mut world = World::new();
+            let entity = world.spawn_empty().id();
+            let mut task = super::SetEffectInput::default();
+            task.logic_params(&[
+                ("input".into(), BbValue::String("rate".into())),
+                ("value".into(), BbValue::Int(3)),
+                ("blend_s".into(), BbValue::Float(0.5)),
+            ]);
+            let status = task.tick(&mut BtContext {
+                world: &mut world,
+                entity,
+                dt: 0.0,
+            });
+            assert_eq!(status, BtStatus::Success);
+            let orders = world.get::<EffectInputOrders>(entity).expect("orders");
+            assert_eq!(orders.pending.len(), 1);
+            assert_eq!(orders.pending[0].input, "rate");
+            assert_eq!(orders.pending[0].number, Some(3.0));
+            assert!((orders.pending[0].blend_seconds - 0.5).abs() < 1e-6);
+            assert!(!orders.pending[0].clear);
+
+            let mut color = super::SetEffectInput::default();
+            color.logic_params(&[
+                ("input".into(), BbValue::String("tint".into())),
+                (
+                    "value".into(),
+                    BbValue::Vec3(regia_core::math::Vec3::new(0.2, 0.4, 0.6)),
+                ),
+            ]);
+            assert_eq!(
+                color.tick(&mut BtContext {
+                    world: &mut world,
+                    entity,
+                    dt: 0.0,
+                }),
+                BtStatus::Success
+            );
+            let orders = world.get::<EffectInputOrders>(entity).expect("orders");
+            assert_eq!(orders.pending[1].color, Some([0.2, 0.4, 0.6, 1.0]));
+
+            let mut clear = super::ClearEffectInput::default();
+            clear.logic_params(&[("input".into(), BbValue::String("rate".into()))]);
+            assert_eq!(
+                clear.tick(&mut BtContext {
+                    world: &mut world,
+                    entity,
+                    dt: 0.0,
+                }),
+                BtStatus::Success
+            );
+            let orders = world.get::<EffectInputOrders>(entity).expect("orders");
+            assert!(orders.pending[2].clear);
+        }
+
+        #[test]
+        fn logic_set_effect_input_refuses_non_finite() {
+            let mut world = World::new();
+            let entity = world.spawn_empty().id();
+            let mut task = super::SetEffectInput::default();
+            task.logic_params(&[
+                ("input".into(), BbValue::String("rate".into())),
+                ("value".into(), BbValue::Float(f32::NAN)),
+            ]);
+            assert_eq!(
+                task.tick(&mut BtContext {
+                    world: &mut world,
+                    entity,
+                    dt: 0.0,
+                }),
+                BtStatus::Failure
+            );
+            assert!(world.get::<EffectInputOrders>(entity).is_none());
+
+            task.logic_params(&[
+                ("input".into(), BbValue::String("rate".into())),
+                ("value".into(), BbValue::Int(16_777_217)),
+            ]);
+            assert_eq!(
+                task.tick(&mut BtContext {
+                    world: &mut world,
+                    entity,
+                    dt: 0.0,
+                }),
+                BtStatus::Failure
+            );
+            assert!(world.get::<EffectInputOrders>(entity).is_none());
+
+            for value in [16_777_216_i64, -16_777_216] {
+                task.logic_params(&[
+                    ("input".into(), BbValue::String("rate".into())),
+                    ("value".into(), BbValue::Int(value)),
+                ]);
+                assert_eq!(
+                    task.tick(&mut BtContext {
+                        world: &mut world,
+                        entity,
+                        dt: 0.0,
+                    }),
+                    BtStatus::Success,
+                    "{value}"
+                );
+                let orders = world.get::<EffectInputOrders>(entity).expect("orders");
+                assert_eq!(orders.pending.last().expect("order").number, Some(value as f32));
+            }
+            task.logic_params(&[
+                ("input".into(), BbValue::String("rate".into())),
+                ("value".into(), BbValue::Int(-16_777_217)),
+            ]);
+            assert_eq!(
+                task.tick(&mut BtContext {
+                    world: &mut world,
+                    entity,
+                    dt: 0.0,
+                }),
+                BtStatus::Failure
+            );
+            task.logic_params(&[
+                ("input".into(), BbValue::String("tint".into())),
+                (
+                    "value".into(),
+                    BbValue::Vec3(regia_core::math::Vec3::new(0.0, f32::NAN, 1.0)),
+                ),
+            ]);
+            let before = world
+                .get::<EffectInputOrders>(entity)
+                .expect("orders")
+                .pending
+                .len();
+            assert_eq!(
+                task.tick(&mut BtContext {
+                    world: &mut world,
+                    entity,
+                    dt: 0.0,
+                }),
+                BtStatus::Failure
+            );
+            assert_eq!(
+                world
+                    .get::<EffectInputOrders>(entity)
+                    .expect("orders")
+                    .pending
+                    .len(),
+                before
+            );
         }
     }
 }
@@ -516,7 +811,7 @@ mod client {
 #[cfg(feature = "client")]
 pub use client::route_sequence_markers;
 #[cfg(feature = "client")]
-use client::{PlayCue, PlaySequence, StopSequence};
+use client::{ClearEffectInput, PlayCue, PlaySequence, SetEffectInput, StopSequence};
 
 // ---- Lua ---------------------------------------------------------------------------------------------------
 

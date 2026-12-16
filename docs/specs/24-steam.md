@@ -1,6 +1,6 @@
 # Spec 24 — Steam integration (`regia_steam`)
 
-Required for Direct Order 27's launch; built in M19, **after the engine is declared stable (M18)**.
+Required for a partner game's launch; built in M19, **after the engine is declared stable (M18)**.
 Optional for other games (`steam` feature). Desktop only.
 
 ## 1. Dependencies and licensing
@@ -20,12 +20,12 @@ Optional for other games (`steam` feature). Desktop only.
 | Init | `SteamPlugin { app_id }`. Shipping: `restart_app_if_necessary`. Dev: `steam_appid.txt` written by the CLI. Callbacks pumped in `PreUpdate`. Steam absent → `SteamState::Unavailable`, game continues (dev, non-Steam builds). |
 | Overlay | Verified with wgpu on Vulkan (Linux) and DX12 (Windows; in the owner's Windows VM, `06` § 8); Metal with the macOS port. `OverlayActive` resource; when active, gameplay input contexts are suspended and the game may pause. *(ADR-7349, as-built: `SteamSettings::release_cursor_on_overlay`, default on, makes the plugin hold `regia_platform::CursorRelease` from `OverlayOpened` to `OverlayClosed` — and on a shutdown with the overlay open — so every OS window shows a free, visible cursor and a game that re-grabs the pointer every frame or on focus churn cannot take it back from the overlay; the game's own `Window` values wait and are applied again after the close.)* |
 | Achievements, stats, leaderboards | `config/achievements.ron` (ids, display keys, stat thresholds) + API `steam.unlock("id")`, `steam.stat_add("kills", 1)`. Dev tooling: reset all for the test account. |
-| Cloud saves | `SaveGame` backend trait gets a `SteamRemoteStorage` implementation; or Steam Auto-Cloud with documented `user://saves` paths per OS. Conflict handling surfaced to the game. M19 delivers Auto-Cloud of `user://` (settings and game-written files — all DO27 needs); the `SteamRemoteStorage` backend lands with `SaveGame` in M20. |
-| Friends, rich presence, invites | Rich presence keys from game state; `JoinRequested { connect }` event when a friend joins via overlay or friends list (DO27 maps it to its own connect flow). |
+| Cloud saves | `SaveGame` backend trait gets a `SteamRemoteStorage` implementation; or Steam Auto-Cloud with documented `user://saves` paths per OS. Conflict handling surfaced to the game. M19 delivers Auto-Cloud of `user://` (settings and game-written files — all a partner game needs); the `SteamRemoteStorage` backend lands with `SaveGame` in M20. |
+| Friends, rich presence, invites | Rich presence keys from game state; `JoinRequested { connect }` event when a friend joins via overlay or friends list (partner maps it to its own connect flow). |
 | Lobbies / matchmaking | ISteamMatchmaking wrapper: create, list with filters, join, lobby data, chat. |
-| Networking | Steam Networking Sockets + Steam Datagram Relay exposed as (a) a `Transport` for `regia_net` (Tier 2) and (b) a raw datagram API so games with their own netcode (DO27's renet stack) can use SDR for NAT traversal instead of their own relay — the game's decision. *(ADR-1877: both ride ISteamNetworkingMessages, which uses the same relay network; `SteamSocket` is the `regia_net` datagram socket and the raw API. ISteamNetworkingSockets connections were not used because their own reliability would duplicate the `regia_net` stack. ADR-5629.)* |
+| Networking | Steam Networking Sockets + Steam Datagram Relay exposed as (a) a `Transport` for `regia_net` (Tier 2) and (b) a raw datagram API so games with their own netcode (a partner game's renet stack) can use SDR for NAT traversal instead of their own relay — the game's decision. *(ADR-1877: both ride ISteamNetworkingMessages, which uses the same relay network; `SteamSocket` is the `regia_net` datagram socket and the raw API. ISteamNetworkingSockets connections were not used because their own reliability would duplicate the `regia_net` stack. ADR-5629.)* |
 | Steam Input | Generates the Steam Input action manifest from `config/input.ron` contexts (action sets) and actions; Regia Engine input reads Steam Input when enabled; button glyphs from Steam for prompts. *(ADR-526: prompts come from the engine's glyph families (`deck_glyphs::action_prompts`, `steam.glyphs`); Steam's per-origin glyph images (`GetGlyphPNGForActionOrigin`) are not implemented, a v0.5.x gap. ADR-5629.)* |
-| Workshop | Upload/download mod paks (Regia Engine pak + metadata), subscribed items mounted at `mods://` by the VFS with load order; hash reported for lobby matching (DO27 matches sim pack and shell pack by hash). *(ADR-2418: `regia_steam::workshop` — `WorkshopService` with `MockWorkshop` and `RealWorkshop` (ISteamUGC, `steamworks` feature), `SteamWorkshopPlugin` mounts installed items as `workshop.<id>` at the end of the `ModsVfs` load order, remounts updates in place, unmounts unsubscribed items, and keeps the lobby key `mods.content_set` of an owned lobby equal to the content-set hash; uploads are checked as a `mods://` mount and carry `regia.mods.content=<hash>`; agent `steam.workshop_status`, `_upload` (permission `tools` plus the game's `allow_agent_upload`), `_subscribe`, `_unsubscribe`, `book/agents/workshop.md`.)* |
+| Workshop | Upload/download mod paks (Regia Engine pak + metadata), subscribed items mounted at `mods://` by the VFS with load order; hash reported for lobby matching (a partner game matches sim pack and shell pack by hash). *(ADR-2418: `regia_steam::workshop` — `WorkshopService` with `MockWorkshop` and `RealWorkshop` (ISteamUGC, `steamworks` feature), `SteamWorkshopPlugin` mounts installed items as `workshop.<id>` at the end of the `ModsVfs` load order, remounts updates in place, unmounts unsubscribed items, and keeps the lobby key `mods.content_set` of an owned lobby equal to the content-set hash; uploads are checked as a `mods://` mount and carry `regia.mods.content=<hash>`; agent `steam.workshop_status`, `_upload` (permission `tools` plus the game's `allow_agent_upload`), `_subscribe`, `_unsubscribe`, `book/agents/workshop.md`.)* |
 | Steam Deck | Detection; default render profile `Deck` (1280×800, 30/40/60 fps caps, FSR-style upscale); minimum text size rules in `regia_ui` for Deck readability; `ShowFloatingGamepadTextInput` for text fields; controller-first navigation. Goal: Deck Verified. *(batch v020: `DeckFrameCap` 30/40/45/60 with `DeckPanel` refresh ranges, `DeckFrameCapSetting`, `UiDevicePolicy`, sleep detection, `vfx_lab --deck-check`; ADR-213.)* |
 | Misc | DLC ownership, app ownership, Steam language → `Localization`, Steam timeline/game-recording markers from game events (optional). |
 
@@ -70,7 +70,7 @@ Optional for other games (`steam` feature). Desktop only.
   mount of a test pak; Steam Input action sets switch with input contexts.
 - Linux build from the sniper container runs on Arch, Ubuntu LTS and SteamOS (Deck or Deck-resolution VM
   check), suspend/resume on Deck keeps the game alive.
-- DO27's Regia Engine build uploaded to a Steam playtest branch with `regia steam upload`, installed and
+- A partner game's Regia Engine build uploaded to a Steam playtest branch with `regia steam upload`, installed and
   played through Steam on Linux, Windows and Steam Deck.
 
 ### Real-run results (ADR-3169)
@@ -102,8 +102,7 @@ default `cargo test` lists the two-account test as `ignored`, which is not a res
 
 `regia_steam::store::Platform` abstracts identity, presence, overlay, achievement,
 cloud-write notification and shutdown over None, Steam and an unavailable GOG
-stub. The owner-approved P3 source is `shell-regia/game/src/platform.rs` at
-DO27 d6ed37677 (regia-absorb-1); adaptation and attribution are in the port ledger.
+stub.
 `select` borrows the existing `Steam` resource instead of starting another
 client. Hosts install `SteamPlugin` only when they request Steam; `StorePlugin`
 records that request and registers read-only `store.status`. None is the default;

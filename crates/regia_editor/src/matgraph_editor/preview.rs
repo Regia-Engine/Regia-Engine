@@ -25,6 +25,71 @@ pub fn graph_lab_material(
     lab_material_compiled(graph, dir, root, true)
 }
 
+/// [`graph_lab_material`] compiled against loaded shared value sets.
+///
+/// An empty `sets` map uses [`graph_lab_material`]. A non-empty map compiles with those sets
+/// so the preview shader reads the shared uniform table.
+///
+/// # Errors
+///
+/// A function file, the compile or a texture failed; the message says which.
+pub fn graph_lab_material_with_sets(
+    graph: &MaterialGraph,
+    dir: Option<&Path>,
+    root: Option<&Path>,
+    sets: &BTreeMap<String, regia_matgraph::MaterialParamSet>,
+) -> Result<LabMaterial, String> {
+    if sets.is_empty() {
+        return graph_lab_material(graph, dir, root);
+    }
+    let graph = super::model::resolved(graph, dir, root)?;
+    let compiled = regia_matgraph::compile_with_shared_sets(&graph, &BTreeMap::new(), sets)
+        .map_err(|e| e.to_string())?;
+    let mut images = BTreeMap::new();
+    for decl in &graph.textures {
+        let path = super::model::graph_file_path(dir, root, &decl.path)
+            .map_err(|e| format!("texture `{}`: {e}", decl.name))?;
+        let texture = crate::mesh_source::load_texture_file(&path)
+            .map_err(|e| format!("texture `{}` ({}): {e}", decl.name, path.display()))?;
+        images.insert(decl.name.clone(), texture);
+    }
+    regia_matgraph::lab_material(
+        &graph,
+        &compiled,
+        regia_matgraph::default_params(&graph, 0.0),
+        &images,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Draws an already compiled preview material. Seven arguments: the device, the material, the
+/// shape, the view, the size, the quality profile, and the shared preview scene.
+///
+/// # Errors
+///
+/// The render produced no image.
+#[tracing::instrument(target = "regia_editor", skip_all, name = "matgraph_preview_lab")]
+pub fn render_lab_material(
+    device: &RenderDevice,
+    material: &LabMaterial,
+    geometry: &crate::material_editor::PreviewGeometry,
+    view: &crate::material_editor::PreviewView,
+    size: [f32; 2],
+    profile: Option<regia_render::RenderProfilePreset>,
+    scene: &crate::preview_scene::PreviewContext,
+) -> Result<egui::ColorImage, String> {
+    let quality = profile.map_or(regia_render::FrameQuality::EDITOR, |preset| {
+        regia_render::FrameQuality::from_profile(&regia_render::RenderProfile::from_preset(preset))
+    });
+    crate::material_editor::render_preview_scene_with_quality(
+        device, material, geometry, view, size, 0, scene, quality,
+    )
+    .ok_or_else(|| match profile {
+        Some(preset) => format!("the preview render failed on {} (see the log)", preset.name()),
+        None => "the preview render failed (see the log)".to_string(),
+    })
+}
+
 /// [`graph_lab_material`] on the fast compile path (no composition into the forward shader for
 /// validation): the per-node previews' derived graphs (ADR-9700). The renderer still builds and
 /// checks the pipeline when it draws.

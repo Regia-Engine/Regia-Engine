@@ -58,8 +58,13 @@ regia_viewer_pack = { workspace = true, features = ["cook"] }
 regia_nav = { workspace = true }
 # `content-signing`: `regia assets keygen` / `regia assets sign` (ADR-2710).
 regia_asset = { workspace = true, features = ["content-signing"] }
+# `signing`: `regia update keygen` / `manifest` / `verify` (ADR-14850).
+regia_update = { workspace = true, features = ["signing"] }
 regia_asset_pipeline = { workspace = true }
 regia = { workspace = true }
+# `regia feel` (ADR-14792): the feel formats and comparison, and the built-in feel scenarios.
+regia_feel = { workspace = true }
+regia_physics = { workspace = true }
 # `regia upgrade-project` rewrites a standalone `.luastate` (ADR-10405). The `regia` crate's
 # `lua` feature is off in this binary, so the migrator calls `regia_script_lua` directly.
 regia_script_lua = { workspace = true }
@@ -121,12 +126,18 @@ flate2 = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# `regia server` passes a SIGTERM on to the server it started.
+# `regia server` passes a SIGTERM on to the server it started; `regia agent web-bridge` stops cleanly on
+# SIGINT/SIGTERM.
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }
 
+# `regia agent web-bridge` stops cleanly on Ctrl+C, Ctrl+Break and console close
+# (`regia_platform::console_ctrl`, ADR-1886; already in the tree).
+[target.'cfg(windows)'.dependencies]
+regia_platform = { workspace = true }
+
 [dev-dependencies]
-# The `terrain passages import` ground summary test cooks DO27's Switchbacks fixture layout (ADR-8214).
+# The `terrain passages import` ground summary test cooks a partner game's Switchbacks fixture layout (ADR-8214).
 regia_world_geom = { workspace = true, features = ["fixtures"] }
 # `bake_gi` tests: unique temp dirs.
 regia_test_utils = { workspace = true }

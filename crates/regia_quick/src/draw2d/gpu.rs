@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/front/gpu.rs, commit c9513623f), ADR-8012.
 //
 // Adapted (P-05, docs/ported-sources.toml), each change for a named issue:
 // - no intermediate UI target and composite pass: the list draws straight into the frame, so

@@ -9,7 +9,7 @@ not read the device, it does not change `RenderSettings`, and it does not write 
 file. Apply the permille it returns to the frame you are about to draw, and keep that value in
 the controller. Writing `render_scale` on every step fsyncs on the main thread.
 
-DO27 can adopt this controller or keep its own. Either way the decision keys on GPU time against
+A partner game can adopt this controller or keep its own. Either way the decision keys on GPU time against
 the wall frame. A frame whose GPU time is well under the wall time holds or raises the scale,
 even when the GPU time itself is over the frame budget. The bug this closes is a CPU-bound scene
 (about 31 ms of GPU time inside a 66 ms wall frame, near 15 fps) whose scale fell from 1000 to

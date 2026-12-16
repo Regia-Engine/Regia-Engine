@@ -46,11 +46,11 @@ step; every behavior and golden test checks this.
 |---|---|---|
 | Use | lockstep, prediction, replays | single-player, presentation, other games |
 | Floats | `f32` state; double-precision world positions only where § 8 says | same |
-| Fused multiply-add | never: no `mul_add`, and Rust does not contract on its own | allowed in SIMD kernels |
+| Fused multiply-add | never: no `mul_add`, and Rust does not contract on its own | canonical contacts use the same non-fused expressions; other Fast kernels may fuse |
 | Transcendentals | only through a [`DetMath`](#3-deterministic-math-as-built) provider | provider or std |
 | Iteration | entity-id order; never a hash container's order | same order rules for results |
-| Contact solver | scalar reference solver | the same by default; the wide SIMD solver on eligible worlds when `ExecConfig::wide_solver` is on (ADR-14795), which may differ from Strict in the last bit |
-| Threads | one thread per step by default | `bevy_tasks` for the wide solver, thread-count independent |
+| Contact solver | scalar-canonical rows in bit-identical 4-wide SIMD lanes (SSE2 on `x86_64`, NEON on `aarch64`, scalar fallback elsewhere) and wide hull SAT; special rows retain their graph color (ADR-15358 A2, ADR-15422, ADR-15771) | the same arithmetic in selected SIMD lanes by default; `wide_solver = false` and non-default schedules use individual scalar rows (ADR-15358 A2, ADR-15422) |
+| Threads | one thread; never invokes the task executor | `bevy_tasks` for contact stages; joints and hooks serial; thread-count independent |
 | FP environment | IEEE default, restored at step entry (§ 3.4) | left alone |
 | Result | bit-identical on every supported target, subject to the provider's NaN contract (§ 3.3) | deterministic on one binary |
 
@@ -350,10 +350,15 @@ restatement of the hull and model builders, so a caller that passes the same par
   both `GridConvention::SpanNMinus1` and `GridConvention::SpanN`, `HeightInterp::{Bilinear,
   BilinearDiff, TwoTriangle, Custom}`, `EdgeRule::{Clamp, NoneOutside, Wrap, Custom}`,
   `PatchRule::{MinWithGrid, MaxWithGrid, Replace, Add, Custom}`, `HeightPatch`/`HeightPatchView`, and
-  per-cell hole/shaft masks (`CELL_SOLID`, `CELL_HOLE`, `CELL_SHAFT`). `geom::terrain::LayeredTerrain`
-  combines a base `HeightGrid` with extra floor/wall/ceiling layers and polygon holes in a
-  `StaticTriSet`, exposing `floors_at`, `standing_floor`, `highest_floor`, `overhead`, `in_hole`,
-  `TerrainHeight`, and `TriangleSource` in one ascending id space.
+  per-cell hole/shaft masks (`CELL_SOLID`, `CELL_HOLE`, `CELL_SHAFT`). Custom hooks (`CustomInterp`,
+  `EdgeRuleFn`, `PatchCombineFn`) carry stable caller-chosen `u64` keys (derivable from names via
+  `custom_hook_key`), fold their keys (and `CustomInterp::within_cell`) into `StateHash`, write
+  their keys in v3 snapshots, and restore through `HeightHookResolver` / `HeightGridHooks` via
+  `load_with_hooks` and `restore_with_hooks` with v2 migration via `upgrade_height_grid_snapshot`
+  (ADR-15910). `geom::terrain::LayeredTerrain` combines a base `HeightGrid` with extra
+  floor/wall/ceiling layers and polygon holes in a `StaticTriSet`, exposing `floors_at`,
+  `standing_floor`, `highest_floor`, `overhead`, `in_hole`, `TerrainHeight`, and `TriangleSource`
+  in one ascending id space.
 - **`regia_world_geom` bridge**: `TerrainPatch`, `TerrainSampler`, `TunnelCollisionMesh`,
   `GroundLattice`, and `WorldGeom` delegate sampling to `regia_phys_core::geom::height` and implement
   `TerrainHeight`, `TriIndex`, and `TriangleSource` with all existing tests and goldens unchanged.
@@ -486,6 +491,45 @@ their parameters from the game.
 - Bar: 8 re-simulated ticks of 64 characters in under 1 ms on the desktop with zero allocations; a
   course golden on x86-64 and aarch64.
 
+### 6.3 Typed hover integration *(as built: `hover`, ADR-15417)*
+
+`hover::step_hover(state, input, ground, params, rules)` dispatches by typed `HoverIntegrator`.
+`HoverRules::AxisSpringLaw` uses saved `HoverState` (including a `BasisPose`), `HoverInput`,
+neutral `HoverClass` settings and the `HoverParams` coefficient family. `HoverRules::DetsimLaw`
+retains the existing deterministic simulation law through its owning crate's adapter; its state,
+input and arithmetic are not converted. A rule/type mismatch is rejected before mutation.
+
+`HoverGround` extends `FloorQuery` with exact contact, ride and tilt gradients, post-motion support
+carry, floor-rise velocity and moving-floor gradient hooks. The integrator reads no grid cells;
+terrain walls use `motion::TerrainWallParams`. The step reports ground closing speeds and
+non-finite recovery, leaving damage and solver-body obstacle response to the host. Rustdoc records
+the exact primitive operation orders and the integration sequence. All persistent state is saved
+and hashed; ground-query scratch is neither. Existing deterministic-law defaults and goldens are
+unchanged. No frozen content format changes.
+
+
+### 6.1 Parameterized character-step family *(as built: `character`, ADR-15415)*
+
+`CharacterStep<C>` shares a tick interface with associated state/input/report types; the new
+floor-following family, the existing detsim walker and the framework lockstep component retain
+their own state and arithmetic. `StepTick` carries duration, mode and `DetMath`. Custom policies
+implement the trait under the same Strict rules.
+
+`character::walker` uses feet coordinates and takes `FloorQuery`, parameterized kick/drift or
+semi-implicit integration, posture dimensions, speed/acceleration factors, size and slope rules,
+step/snap distances, gravity, jump and clamp/wrap policies. Rustdoc records exact f32 operation
+order. Current support is queried separately from destination step-up reach; boundary mapping
+precedes destination sampling. Solver-body samples cannot become support. `WalkerMotion` is the
+host sweep seam for walls and bodies; it applies no pushes. The floor-only convenience step does
+not perform a body sweep. A failed step is transactional.
+
+`LandingImpact { speed, normal }` is an event for the host's effects or damage policy. Saved family
+state/settings and detsim walker state implement `DetState` and `StateHash`. Seat helpers use
+`BasisPose` and the common arithmetic types. The existing read-only `detsim.walker_simulate`
+accepts a `family` object for stateless probes; [the agent guide](../../book/agents/character-family.md)
+describes commands, bounds, scenarios and stable error codes. Existing walker calls remain unchanged.
+
+
 ## 7. Contacts, history and broadphase *(contract)*
 
 Contact events carrying closing speed and both bodies, in a fixed order; deterministic rigid chunks and
@@ -580,6 +624,12 @@ six-DOF limits, motors and drives; ragdolls; wheeled and tracked vehicles with a
 friction ellipse; constraint priority, per-group substeps and post-projection. Parts ported from
 permissive sources carry their attribution in `docs/ported-sources.toml`.
 
+The stepping entry point selects the linear speed policy for the tick. `World::step` applies
+`WorldDef::max_linear_speed` to all bodies. `World::step_without_bullet_speed_cap` skips the linear
+clamp for bodies marked `BodyDef::is_bullet`. The 3D facade uses this entry point when stepping
+the Regia backend. Angular speed limits and collision sweeps still apply. Replay must use the
+same entry point as the recorded tick.
+
 ### 8.1 Kinematic bodies *(as built: `BodyType::Kinematic`, ADR-14241)*
 
 A kinematic body has zero inverse mass and inertia. It keeps the velocities it is given and moves by
@@ -625,11 +675,11 @@ dynamic 1, kinematic 2.
 
 ### 8.3 Solver-world snapshot, state hash and command log *(as built: `regia_phys_core::world_snapshot`, ADR-14304)*
 
-- **Tagged binary format (`STATE_TAG = b"phyworld"`, `STATE_VERSION = 4`, ADR-14549, ADR-14729).** `World::save` writes
-  `WORLD_SNAPSHOT_VERSION` (`4u32`), the section count (`8u32`), and eight `[tag: 4][len: u32][payload]`
+- **Tagged binary format (`STATE_TAG = b"phyworld"`, `STATE_VERSION = 5`, ADR-14549, ADR-14729, ADR-15554).** `World::save` writes
+  `WORLD_SNAPSHOT_VERSION` (`5u32`), the section count (`8u32`), and eight `[tag: 4][len: u32][payload]`
   sections in fixed order: `WDEF` (world physics settings excluding `Mode`), `STEP` (`step_count`,
   `split_island_id`), `BODY`, `CONT` (contacts with their compound child indices, every active
-  manifold and the mesh contact cache, + `contact_ids`), `PAIR` (sorted `(body_a, child_a, body_b,
+  manifold including each point’s `support_impulse` and the mesh contact cache, + `contact_ids`), `PAIR` (sorted `(body_a, child_a, body_b,
   child_b)` live pair keys, four `i32` each), `ISLD` (islands + `island_ids`), `SSET` (solver sets + `set_ids`) and `GRPH` (constraint graph colors
   with canonical trimmed body bitsets and ordered contact lists, including overflow). Little-endian,
   `f32` as raw IEEE bit patterns.
@@ -954,7 +1004,75 @@ slice (`SeamEvent`, ordered by kind, lower entity id, higher entity id), one `De
   energy iff `μ ≤ (1-e)/(1+e)`; several bodies pushed from rest in one tick (`σ = Σm/M`, `e = 0`)
   keep `1 - σ + σ²` of it. A kinematic stand-in pushing more than its controller's mass in one tick
   can add energy; `Driven` bounds it by the controller's mass and the motor force.
-- **Shapes:** `collider_to_shape` maps sphere → sphere, box → hull box, hull → bounding sphere.
+- **Shapes (ADR-15574):** `collider_to_shape` keeps the sphere/box/bounding-sphere mapping when
+  no model is attached. `collider_to_shape_with_model(shape, Some(model))` maps `ColliderShape::Hull`
+  through `Shape::from_collision_model(model)` to `Shape::Hull` (single convex part) or
+  `Shape::Compound` of `Shape::Hull` children (multi-part hull). `Seam::add_controller_with_hull`,
+  `Seam::create_body_with_hull`, and `Seam::set_controller_hull` attach an `Arc<CollisionModel>`
+  that feeds both the solver shape and `PipelineHooks::hull` inside `collide::step_contacts`, so
+  concave multi-part notches let both Push and Obstacle bodies pass cleanly while solid parts
+  collide. `Seam::remove_controller` and `Seam::remove_body` remove entities cleanly, and
+  `Seam::controller_geometry`, `Seam::body_geometry`, and `Seam::geometries` expose read-only
+  `SeamGeometry` views (`EntityId`, pose, `ColliderShape`, `Option<&CollisionModel>`, `&Shape`) for
+  segment queries.
+- **Custom controller drivers (ADR-15574):** `Seam::step_with_driver` accepts a `ControllerDriver`
+  whose `drive_controller` runs between pending push reactions (step 2) and controller contacts
+  (step 3) and whose `after_controller_contacts` observes the post-contact pose and velocity.
+  `regia_phys_core::hover::AxisHoverSeamDriver` drives `HoverRules::AxisSpringLaw` controllers, and
+  `regia_detsim::hover::host::HoverSeam` drives deterministic `HoverBody` fleets over `FloorSampler`
+  or `FloorQuery` (`LayeredGround`) while remaining bit-identical to `HoverFleet::step_all` on
+  untouched hulls.
+- **Snapshot and hash (ADR-15574):** `Seam::STATE_VERSION` is `2`, storing a content-deduplicated
+  `CollisionModel` table (`CollisionModel::encode`/`decode`). `Seam::hash_into` leaves the hash
+  unchanged when no model is attached and folds attached models under tag `SEAMHULL` otherwise.
 - **Not covered:** a controller standing on a moving solver body is not carried.
 - **Closing speed:** a Push event's `closing_speed` is the body's pre-solve point velocity relative
   to the stand-in along the normal, taken when the pair's current run of touching ticks began.
+
+## 11. Optional bake tools *(as built: ADR-15416)*
+
+`regia_phys_core`'s default-off `tools` feature exports `tools::cave_carve`. It is enabled only by bake hosts, never by a runtime dependency. `carve(Mode, grid, tops, roofs, sides, params, quantizer)` returns an independent raised map, former terrain floors, solid walls/ceilings, full-plan mouth lintels, rectangular mouth holes, selected samples and counts. `split_shell` separates an outward-wound mesh using a caller threshold.
+
+Clearance, role thresholds, geometric tolerances and the lowered sample budget are `CarveParams`; no game tuning is an engine default. `HeightQuantizer::raw_sample` is the pure storage hook; geometry uses the decoded `raw * height_scale` product. The grid must use two-triangle interpolation, have positive scale and no overlay patches. Invalid inputs return `CarveError` and stable lowercase codes without mutating caller data.
+
+Cell triangles come from the grid's `TriangleSource`, preserving its interpolation diagonal and holes. Sample and cell ordering is ascending stored `(column, row)`; per-cell triangle order belongs to the source. Solid output is lintels, steep floors, then reversed raised faces. `Carve::merge_into` uses `StaticTriSet::merged_with_holes`, preserving the base fingerprint and the store's deterministic triangle-id rules. Persist the map and merged static set through their existing snapshot/hash contracts; transient bake scratch and diagnostics are not simulation state. See [the cave bake agent guide](../../book/agents/cave-carve.md).
+- **Agent surface (ADR-15574):** `detsim.hover_hull_seam` (`book/agents/hover-hull-seam.md`).
+- **Projectile hull cast (ADR-15628):** `HullScanHits` and `detsim.projectile_hull_cast` test a swept sphere against seam and physics-core hull planes (a reject-only segment grid, not the bounding sphere). `HitHistory::cast_hulls` answers the same slab at a rewound pose without a new saved volume. `book/agents/projectile-hulls.md`.
+
+## 13. Layered hover floors, ceilings and surface tags (ADR-15612)
+
+Hover on triangle meshes, tunnels, moving structures and ceilings uses `FloorQuery` and
+`LayeredGround`. This does not change the solver-contact rule in § 12: a controller standing
+on a moving solver body is still not carried by contact. Floor-query rise is the hover path
+that copies a body floor's centre-of-mass linear Y into the hover step.
+
+- **Surface tags.** `SurfaceTag` is `Ground(u16)`, `Hazard(u16)` or `Opening`. The `u16` is a
+  host id. The engine stores it and applies no damage, friction or name. `Ground(0)` is the
+  untagged floor. `Opening` is not a support. Tags are an optional side slice on
+  `LayeredGround` (`with_surface_tags`), indexed by dense triangle id. They are not stored in
+  `StaticTri` and do not change `stattris` v2. A missing entry reads as `Ground(0)`.
+- **Selection.** With no tag slice, floor selection is unchanged. With a slice, triangles
+  that do not support drop out of the floor, nearest and rest candidates. If every in-reach
+  floor still supports, the chosen triangle matches the untagged selector. `hover_surface`
+  reports an `Opening` that is the highest in-reach floor triangle
+  (`height <= y + step_up`, then the smallest id) even when the support under the craft is
+  terrain or the sample is free fall.
+- **Fingerprint.** The layered fingerprint starts with the historical terrain and surface mix.
+  A tag slice, including an empty one, then mixes class byte `2`, the slice length as a
+  little-endian `u64`, and each tag's three fingerprint bytes. A ceiling gap is not mixed.
+  Omitting the slice leaves the fingerprint unchanged.
+- **Body floors.** `BodyQueryBackend::floor_motion` returns centre-of-mass linear velocity
+  and a host tag. The default is zero velocity and `Ground(0)`. Hover rise is `linear[1]`
+  only. `BruteForceBodyBackend` reads the live body's linear velocity. Rotating rim speed is
+  not derived. `user_data` is not read.
+- **Ceiling.** `with_ceiling_gap(gap)` opts in. The integrator samples `HoverSample::ceiling`
+  once at tick start. After the horizontal bounds clamp and again after the floor snap, if
+  `pos.y > limit` then `pos.y = limit` and a positive `v.y` becomes `0`. `None`, a non-finite
+  limit, or `pos.y <= limit` leaves the step unchanged. The limit is `ceiling_height - gap`
+  when both are finite. `gap` of `0` lets the origin meet the ceiling.
+- **Outcome.** `HoverOutcome::surface` is the tag from `hover_surface` at the start of the
+  tick, before the position update. `HoverSample::tag` defaults to `Ground(0)` and
+  `HoverSample::ceiling` defaults to `None`.
+- **Agent surface.** `detsim.hover_layered` (`book/agents/hover-layered.md`). Codes:
+  `hover_bad_params`, `hover_bad_input`, `hover_steps_limit`.
+- **Tow and carry (ADR-15625):** `HoverTowCarry` is a sibling of `HoverSeam`. A rigid grapple holds a target hull at a fixed offset with a mass gate (equal mass attaches; a heavier target does not). Carried cargo follows the carrier pose and keeps that pose on detach or carrier death. The towed hull stays a seam controller and still collides with the world. The book does not mix into `HoverSeam::hash_into` and does not bump the seam snapshot version. Agent surface: `detsim.hover_tow_attach`, `detsim.hover_tow_detach`, `detsim.hover_tow_state` (`book/agents/hover-tow-carry.md`).

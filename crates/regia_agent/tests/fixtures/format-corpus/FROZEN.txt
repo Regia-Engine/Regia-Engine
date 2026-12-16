@@ -14,7 +14,9 @@ animgraph/v3.ron 5040 dfe693e030ba9d17
 animgraph/v4.animgraph.ron 1745 345d7563c337ca76
 animgraph/v5.animgraph.ron 1956 bf78c6888ebc86e7
 asset-collections/v1.ron 337 870ccbb57911c655
+asset-collections/v2.ron 498 fb2f93a6a28bf595
 asset-ids/v1.ron 357 0dc9aaf76a9d83ec
+asset-redirects/v1.ron 144 7a17b8f6adcbe943
 asset-registry/v1.bin 128 f37635a485cf1af9
 asset-tags/v1.ron 92 8458e0be5c271d98
 assetpkg/v1.ron 500 0ac1ff646744044f
@@ -53,6 +55,7 @@ collision-model/v1.bin 585 7ca1fb2de9fefe4f
 collision-set/v1.bin 358 1163c66acde1bcfd
 content-host/v1.ron 72 bdcd4431bbf7b080
 content-manifest/v1.ron 646 718ac6322c9b53bf
+content-manifest/v2.ron 749 bcd77a17245bf33e
 content-signature/v1.ron 231 c18df38f6f0c5786
 content-state/v1.ron 265 ff55381f13323ba0
 content-trust/v1.ron 235 801e28e0f482a336
@@ -156,6 +159,7 @@ input-overrides/v1.input_overrides.ron 749 1d5e1f4cf4bfc968
 input-overrides/v2.ron 248 7924a8a6f097ce7f
 inspector-pins/v1.ron 175 509591152f3d01ef
 jewelry-build/v1.json 1266 d16cf3c3c71876a3
+jewelry-build/v2.json 1269 945473e92a19c1e8
 jewelry-material-library/v1.json 4896 2fba81a14718ad8c
 jewelry-part-kit/v1.json 11153 6dbcd5ae95284bdd
 jewelry-product-package/v1.json 1575 6b3c8b7e1527e3d8
@@ -198,6 +202,7 @@ material/v4.material.ron 691 4ba6ddccc3965fa0
 material/v5.material.ron 716 9759f6c251c4d83e
 material/v6.material.ron 559 ffc5c5a3f615955a
 material/v7.ron 872 6ad296a9425c6405
+material/v8.ron 1143 ced850d9b0c9df33
 matfunc/v1.matfunc.ron 603 90d066a3568be370
 matfunc/v2.matfunc.ron 695 5b323d5fddebbe26
 matfunc/v3.ron 299 f57d3450126fb1bd
@@ -222,6 +227,7 @@ meta/v3.ron 593 6232c87e45292410
 meta/v4.ron 627 484e433a4ea45da8
 model-prefab/v1.bin 19 3b39c243aef536af
 modeling-document/v1.ron 1192 e7f56c2f1b635998
+modeling-document/v2.ron 1484 1de6f3c55f8366cd
 montage-variant/v1.ron 254 d282cdc89c10150a
 montage/v1.montage.ron 429 f2147d934ab586af
 montage/v2.ron 2636 ec8a19bd2e526f48
@@ -405,6 +411,7 @@ terrain-overview/v2.json 169 1f7b61cbb5439a85
 terrain-raster-descriptor/v1.json 228 4e1c7d7fdb660178
 terrain-source-tiles/v1.json 377 c4fec520cfed5914
 terrain-weights/v1.bin 37 6d194ce6a5c3d5de
+test-presets/v1.ron 355 0d2cce0327001632
 test-report/v1.json 517 9b8ef3778e6f2676
 test-report/v2.json 576 57fb9cfd2400a355
 theme/v1.ron 1592 31aa5f74f75edec5
@@ -426,6 +433,7 @@ ui/v11-screen.ui.ron 387 409c42b3ef26b6a6
 ui/v11-variants.ui.ron 1640 803e14b3d5a5564b
 ui/v11.ui.ron 920 2dd4d8127dbfa0b6
 ui/v12.ui.ron 1119 d2c5cd6cdc48f4c4
+ui/v13.ui.ron 1050 264d1b86710a628b
 ui/v2.ui.ron 829 c88608d86ee95c2c
 ui/v3.ui.ron 1239 8daf8f59dcd159d1
 ui/v4.ui.ron 1019 b5de78ef83034a79
@@ -473,3 +481,25 @@ world-index/v2.bin 284 20063bab80a53f31
 xr-actions/v1.ron 424 4ad7eb439f7b8a6e
 xr-config/v1.ron 19 a8685c814dbe7d87
 xrsim/v1.ron 288 98ecdbda04f9d02c
+pipeline-manifest/v1.rpman 612 c567f54a7ff6f831
+input-overrides/v3.ron 804 798f08a522c3658a
+feel-recording/v1.feelrec 885 49115c724f605dfc
+feel-tolerance/v1.ron 1890 9923120c021b2ed7
+animedit/v2-extrap-ranged.ron 1116 cc61356c7d86d40f
+cooked-clip/v4.fckd 419 8f07b04c1ee8182c
+drivers/v2.ron 631 c74d73ebc74377bf
+level-dir/v2.ron 197 58debc313bee09e3
+logic/v3.logic.ron 1100 61090d6bed5e67f4
+matfunc/v6.matfunc.ron 610 aac0a1ba76d4d465
+matgraph/v7.matgraph.ron 819 f241d830036b5d3d
+matlayer/v1.matlayer.ron 388 493bf0a684e2ae6a
+matparams/v1.matparams.ron 568 3d345ba2a6eaf9e2
+sequence/v7-folders-effect-extrap.seq.ron 1217 635cecd1d44924e5
+shots/v4.shots.ron 1437 cab0e710c581cb03
+statetree/v3.statetree.ron 916 075af874ef565af0
+vfx/v9.vfx.ron 1293 62c67bef73c124d1
+scene/v16-effect-inputs.ron 2265 19f6b8da59f75472
+render-queue/v1.render_queue.ron 1057 39edd91f930463d6
+modeling-document/v2.ron 1484 1de6f3c55f8366cd
+test-presets/v1.ron 355 0d2cce0327001632
+physrec/v1.physrec 91 9359bfd666adfe9c

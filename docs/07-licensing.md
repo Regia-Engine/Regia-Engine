@@ -87,8 +87,8 @@ Native media codec libraries (ADR-1593) live in `regia_media` (built; `regia` fe
 
 Audit tooling (status, ADR-2760): `cargo xtask sbom` writes a CycloneDX 1.5 bill of materials (crates with licences and checksums, ported sources, the asset inventory) for the `engine` and `game` profiles. `docs/asset-licences.toml` records the origin and licence of every tracked binary asset, and `cargo xtask notices --check` (a step of `cargo xtask preflight`) fails on a binary file without a row; rows whose licence is `unknown` are listed as warnings until the owner settles them (`--strict` fails on them). A shipping third-party asset also needs a `[[notice]]` row, which puts its copyright lines and licence text (the full SIL OFL 1.1 text for fonts) into the notices; the check fails without one (ADR-8888). Method, schedule and readers are in `docs/03-workspace-and-dependencies.md` § 4e.
 
-## 7. Direct Order 27
-DO27 launches on Steam **with Regia Engine**, so it owes no third-party engine royalty. Its old third-party-engine
+## 7. A partner game
+A partner game launches on Steam **with Regia Engine**, so it owes no third-party engine royalty. Its old third-party-engine
 shell stays a reference and free test vehicle only: don't sell, monetise or accept money for any build of that
 shell (paid early access, paid alpha keys, crowdfunding tiers that grant access), because that engine's own terms
 would then apply. Free alpha distribution to testers creates no revenue.

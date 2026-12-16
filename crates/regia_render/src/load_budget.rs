@@ -83,8 +83,7 @@ pub struct FrameLoadBudget {
 }
 
 impl FrameLoadBudget {
-    /// The values `book/user-guide/do27-host-checklist.md` recommends for a 60 fps target: 64 MiB
-    /// and 8 pipelines per frame, deferred.
+    /// The recommended values for a 60 fps target: 64 MiB and 8 pipelines per frame, deferred.
     pub const RECOMMENDED_60FPS: Self = Self {
         upload_bytes_per_frame: Some(64 << 20),
         new_pipelines_per_frame: Some(8),

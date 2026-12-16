@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Audio zones (`docs/specs/16-audio.md` § 3d): the DO27 acceptance test as pure math (an engine
+//! Audio zones (`docs/specs/16-audio.md` § 3d): the partner game acceptance test as pure math (an engine
 //! in a tunnel is heard from the surface only near the mouths and carries about 1.5× further
 //! underground), and the same behaviors through an `App` on the offline backend.
 

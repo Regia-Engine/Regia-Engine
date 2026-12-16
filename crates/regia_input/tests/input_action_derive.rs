@@ -50,3 +50,38 @@ fn typed_reads_match_the_string_api() {
     assert!(!actions.pressed_action(Gameplay::Jump));
     assert_eq!(actions.axis2d_action(Gameplay::Move), actions.axis2d("Move"));
 }
+
+/// `phase_action` returns the same phase as the string API, including a non-idle phase the
+/// derive's name (`Gameplay::Jump` → `"Jump"`) reaches after one press.
+#[test]
+fn phase_action_returns_the_phased_action() {
+    use std::time::Duration;
+
+    use regia_app::prelude::*;
+    use regia_platform::{ButtonState, KeyboardInput};
+
+    let config = InputConfig::new()
+        .declare::<Gameplay>()
+        .binding(Binding::new(Gameplay::Jump.name(), InputSource::key("Space")));
+    let mut app = App::new();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+        1.0 / 60.0,
+    )));
+    app.add_plugins(InputPlugin::new(config));
+    app.world_mut().write_message(KeyboardInput {
+        window: Entity::PLACEHOLDER,
+        physical_key: "Space".to_string(),
+        logical_key: "Space".to_string(),
+        state: ButtonState::Pressed,
+        repeat: false,
+        timestamp: regia_platform::InputTimestamp::ZERO,
+    });
+    app.update();
+    let actions = app.world().resource::<Actions>();
+    assert_eq!(actions.phase("Jump"), ActionPhase::Started);
+    assert_eq!(actions.phase_action(Gameplay::Jump), ActionPhase::Started);
+    assert_eq!(
+        actions.phase_action(Gameplay::Jump),
+        actions.phase(Gameplay::Jump.name())
+    );
+}

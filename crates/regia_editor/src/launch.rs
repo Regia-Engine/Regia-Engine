@@ -120,6 +120,9 @@ pub mod codes {
     /// `editor.launch_reload_code`: this launch cannot reload code (an iOS launch, or a package-off
     /// Android launch that runs the installed APK's code).
     pub const RELOAD_UNSUPPORTED: &str = "launch_reload_unsupported";
+    /// Target remote or mobile device is currently claimed by another user (`editor.device_claim`,
+    /// ADR-14889).
+    pub const DEVICE_CLAIMED: &str = "launch_device_claimed";
 
     /// Every code, for the book page and its test.
     pub const ALL: &[&str] = &[
@@ -142,6 +145,7 @@ pub mod codes {
         RELOAD_NOT_RUNNING,
         RELOAD_BUSY,
         RELOAD_UNSUPPORTED,
+        DEVICE_CLAIMED,
     ];
 }
 
@@ -742,6 +746,8 @@ struct Inner {
     remote_cache: Option<(regia_asset::dev_source::CacheHost, Option<u16>)>,
     /// The launch's code reloads (spec 20 § 7); `Queued` is the editor's request to the worker.
     code_reload: CodeReloadStatus,
+    /// Structured compiler diagnostics parsed from the active build step (spec 20 § 7.1).
+    step_diagnostics: Vec<crate::launch_code_watch::CodeReloadDiagnostic>,
 }
 
 struct Shared {
@@ -776,9 +782,29 @@ impl LineLog {
         self.shared.changed.notify_all();
     }
 
+    fn warn(&self, line: &str) {
+        let mut inner = self.shared.lock();
+        tracing::warn!(target: LOG_TARGET, "[launch {}] {line}", self.id);
+        self.push_line(&mut inner, line);
+        drop(inner);
+        self.shared.changed.notify_all();
+    }
+
+    fn error(&self, line: &str) {
+        let mut inner = self.shared.lock();
+        tracing::error!(target: LOG_TARGET, "[launch {}] {line}", self.id);
+        self.push_line(&mut inner, line);
+        drop(inner);
+        self.shared.changed.notify_all();
+    }
+
     /// Appends `line` under a lock the caller already holds (the caller notifies waiters).
     fn record(&self, inner: &mut Inner, line: &str) {
         tracing::info!(target: LOG_TARGET, "[launch {}] {line}", self.id);
+        self.push_line(inner, line);
+    }
+
+    fn push_line(&self, inner: &mut Inner, line: &str) {
         inner.tail.push_back(line.to_owned());
         while inner.tail.len() > TAIL_LINES {
             inner.tail.pop_front();
@@ -860,6 +886,19 @@ impl CodeReloadPhase {
     }
 }
 
+/// Lightweight snapshot of a launch's latest code-reload outcome for the notification center,
+/// read without cloning the launch log tail.
+pub(crate) struct CodeReloadOutcomeSnapshot {
+    pub(crate) launch_id: u32,
+    pub(crate) phase: CodeReloadPhase,
+    pub(crate) reloads: u64,
+    pub(crate) failed: u64,
+    pub(crate) carried: Option<bool>,
+    pub(crate) ms: Option<u64>,
+    pub(crate) error: Option<String>,
+    pub(crate) first_diagnostic: Option<crate::launch_code_watch::CodeReloadDiagnostic>,
+}
+
 /// The code reloads of one launch (`editor.launch_status.code_reload`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodeReloadStatus {
@@ -875,6 +914,10 @@ pub struct CodeReloadStatus {
     pub ms: Option<u64>,
     /// Why the last reload's build failed.
     pub error: Option<String>,
+    /// Structured compiler or packaging diagnostics captured from the last reload (spec 20 § 7.1).
+    pub diagnostics: Vec<crate::launch_code_watch::CodeReloadDiagnostic>,
+    /// Last lines of the failed reload step's output (empty after a clean reload).
+    pub log_tail: Vec<String>,
 }
 
 impl CodeReloadStatus {
@@ -886,6 +929,12 @@ impl CodeReloadStatus {
             "carried": self.carried,
             "ms": self.ms,
             "error": self.error,
+            "diagnostics": self
+                .diagnostics
+                .iter()
+                .map(crate::launch_code_watch::CodeReloadDiagnostic::to_json)
+                .collect::<Vec<_>>(),
+            "log_tail": self.log_tail,
         })
     }
 }
@@ -902,6 +951,7 @@ impl LaunchStatus {
 struct Run {
     id: u32,
     target: LaunchTarget,
+    project: PathBuf,
     device: Option<String>,
     app_id: Option<AndroidAppId>,
     adb: Option<PathBuf>,
@@ -1017,6 +1067,8 @@ struct Worker {
     connector: Option<PushConnector>,
     /// The debug-overlay arguments the launch adds after the profile's (ADR-13225).
     overlay_args: Vec<String>,
+    /// Optional profiling build arguments and environment variables (ADR-14889).
+    profiling: Option<crate::remote_sessions::LaunchProfilingPlan>,
 }
 
 impl Worker {
@@ -1049,6 +1101,7 @@ impl Worker {
         inner.step = step.to_owned();
         inner.steps.push(step.to_owned());
         inner.step_tail.clear();
+        inner.step_diagnostics.clear();
         drop(inner);
         self.shared().changed.notify_all();
         Ok(())
@@ -1262,14 +1315,29 @@ impl Worker {
         } else if self.tools.release {
             cmd.arg("--release");
         }
+        if let Some(plan) = &self.profiling {
+            cmd.args(&plan.cargo_args);
+        }
         let built = self.run("cargo", cmd, Sink::Collect)?;
+        let stdout_text = built.stdout.join("\n");
+        let stderr_tail: Vec<String> = self.shared().lock().step_tail.iter().cloned().collect();
+        let diagnostics = crate::launch_code_watch::parse_cargo_diagnostics(&stdout_text, &stderr_tail);
+        for diag in &diagnostics {
+            let formatted = diag.format_log_line();
+            if diag.level == "error" {
+                self.log.error(&formatted);
+            } else {
+                self.log.warn(&formatted);
+            }
+        }
+        self.shared().lock().step_diagnostics = diagnostics;
         if !built.status.success() {
             return Err(self.fail(
                 codes::BUILD_FAILED,
                 format!("cargo build failed ({})", built.status),
             ));
         }
-        let Some(exe) = parse_cargo_executable(&built.stdout.join("\n"), &package) else {
+        let Some(exe) = parse_cargo_executable(&stdout_text, &package) else {
             return Err(self.fail(
                 codes::BUILD_FAILED,
                 format!("cargo built no executable for {package}"),
@@ -1343,6 +1411,11 @@ impl Worker {
             cmd.env("REGIA_START_LEVEL", level);
         } else {
             cmd.env_remove("REGIA_START_LEVEL");
+        }
+        if let Some(plan) = &self.profiling {
+            for (k, v) in &plan.env {
+                cmd.env(k, v);
+            }
         }
         // The pid, the "started" line and Running are published before the game's first line.
         let spawned = self.spawn_publishing("game", cmd, Sink::Log, |inner, pid| {
@@ -1448,16 +1521,22 @@ impl Worker {
             reload.carried = None;
             reload.error = None;
             reload.ms = None;
+            reload.diagnostics.clear();
+            reload.log_tail.clear();
             let n = reload.reloads + reload.failed + 1;
             inner.step_tail.clear();
+            inner.step_diagnostics.clear();
             n
         };
         self.shared().changed.notify_all();
         self.note(format!("code reload {n}: rebuilding"));
         let result = attempt();
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        {
+        let fallback_error_lines: Vec<String> = {
             let mut inner = self.shared().lock();
+            let step_tail: Vec<String> = inner.step_tail.iter().cloned().collect();
+            let mut step_diags = std::mem::take(&mut inner.step_diagnostics);
+            let mut extra_error_logs = Vec::new();
             let reload = &mut inner.code_reload;
             reload.phase = CodeReloadPhase::Idle;
             reload.ms = Some(ms);
@@ -1467,23 +1546,50 @@ impl Worker {
                     reload.error.clone_from(&outcome.error);
                     if outcome.error.is_some() {
                         reload.failed += 1;
+                        if step_diags.is_empty() {
+                            step_diags = crate::launch_code_watch::parse_cargo_diagnostics("", &step_tail);
+                            extra_error_logs = step_diags
+                                .iter()
+                                .filter(|d| d.level == "error")
+                                .map(crate::launch_code_watch::CodeReloadDiagnostic::format_log_line)
+                                .collect();
+                        }
+                        reload.diagnostics = step_diags;
+                        reload.log_tail = step_tail;
                     } else {
                         reload.reloads += 1;
+                        reload.diagnostics = step_diags;
+                        reload.log_tail.clear();
                     }
                 }
                 Err(Halt::Failed(error)) => {
                     reload.failed += 1;
                     reload.error = Some(error.message.clone());
+                    if step_diags.is_empty() {
+                        step_diags = crate::launch_code_watch::parse_cargo_diagnostics("", &error.log_tail);
+                        extra_error_logs = step_diags
+                            .iter()
+                            .filter(|d| d.level == "error")
+                            .map(crate::launch_code_watch::CodeReloadDiagnostic::format_log_line)
+                            .collect();
+                    }
+                    reload.diagnostics = step_diags;
+                    reload.log_tail.clone_from(&error.log_tail);
                 }
                 Err(Halt::Stopped) => {}
             }
-        }
+            extra_error_logs
+        };
         self.shared().changed.notify_all();
+        for line in fallback_error_lines {
+            self.log.error(&line);
+        }
         match &result {
             Ok(ReloadOutcome {
                 error: Some(error), ..
             }) => {
-                self.note(format!("code reload {n}: failed in {ms} ms: {error}"));
+                self.log
+                    .error(&format!("code reload {n}: failed in {ms} ms: {error}"));
             }
             Ok(ReloadOutcome { carried, .. }) => self.note(format!(
                 "code reload {n}: done in {ms} ms ({})",
@@ -1492,7 +1598,11 @@ impl Worker {
                     _ => "state not carried",
                 }
             )),
-            Err(_) => {}
+            Err(Halt::Failed(error)) => {
+                self.log
+                    .error(&format!("code reload {n}: failed in {ms} ms: {}", error.message));
+            }
+            Err(Halt::Stopped) => {}
         }
         result.map(|outcome| outcome.token)
     }
@@ -2606,7 +2716,7 @@ impl Launcher {
     ///
     /// See [`codes`].
     pub fn launch(&mut self, request: LaunchRequest) -> Result<u32, LaunchError> {
-        self.launch_with_profile(request, None, &[])
+        self.launch_with_profile(request, None, &[], None)
     }
 
     fn launch_with_profile(
@@ -2614,6 +2724,7 @@ impl Launcher {
         request: LaunchRequest,
         profile: Option<crate::launch_profiles::LaunchProfile>,
         overlays: &[regia_framework::launch_overlays::LaunchOverlay],
+        profiling: Option<crate::remote_sessions::LaunchProfilingPlan>,
     ) -> Result<u32, LaunchError> {
         if let Some(profile) = &profile {
             validate_profile_launch(profile)?;
@@ -2704,6 +2815,7 @@ impl Launcher {
                 ios: ios::IosState::default(),
                 remote_cache: None,
                 code_reload: CodeReloadStatus::default(),
+                step_diagnostics: Vec::new(),
             }),
             changed: Condvar::new(),
             cache_teardown: Mutex::new(()),
@@ -2727,6 +2839,7 @@ impl Launcher {
             transport,
             connector: self.push_connector.clone(),
             overlay_args: regia_framework::launch_overlays::launch_args(overlays),
+            profiling,
         };
         worker.note(format!(
             "launch {id}: {}{} of {}",
@@ -2749,6 +2862,7 @@ impl Launcher {
         self.current = Some(Run {
             id,
             target,
+            project: request.project.clone(),
             device,
             app_id,
             adb,
@@ -2975,6 +3089,50 @@ impl Launcher {
         })
     }
 
+    /// Replaces the launch bar status line. `LaunchBar` stays private to this module.
+    pub(crate) fn set_status_note(&mut self, note: &str) {
+        self.ui.note = note.to_owned();
+    }
+
+    /// The current launch's state and code-reload phase, without cloning its log (read once per
+    /// editor frame by the launched-game code watch).
+    pub(crate) fn run_phase(&self) -> Option<(LaunchState, CodeReloadPhase)> {
+        self.current.as_ref().map(|run| {
+            let inner = run.shared.lock();
+            (inner.state, inner.code_reload.phase)
+        })
+    }
+
+    /// The current launch's code-reload outcome counters and first diagnostic, without cloning
+    /// the launch log tail (read by the notification center).
+    pub(crate) fn code_reload_outcome(&self) -> Option<CodeReloadOutcomeSnapshot> {
+        let run = self.current.as_ref()?;
+        let inner = run.shared.lock();
+        let r = &inner.code_reload;
+        let first_diagnostic = r
+            .diagnostics
+            .iter()
+            .find(|d| d.level == "error")
+            .or_else(|| r.diagnostics.first())
+            .cloned();
+        Some(CodeReloadOutcomeSnapshot {
+            launch_id: run.id,
+            phase: r.phase,
+            reloads: r.reloads,
+            failed: r.failed,
+            carried: r.carried,
+            ms: r.ms,
+            error: r.error.clone(),
+            first_diagnostic,
+        })
+    }
+
+    /// Project root of the current launch, when one exists.
+    #[must_use]
+    pub fn current_project(&self) -> Option<PathBuf> {
+        self.current.as_ref().map(|run| run.project.clone())
+    }
+
     /// The `editor.launch_status` view with the newest `tail` lines.
     #[must_use]
     pub fn status_json(&self, tail: usize) -> Value {
@@ -3037,7 +3195,7 @@ fn reload_refusal(target: LaunchTarget, package: bool) -> Option<&'static str> {
 ///
 /// See [`codes`].
 pub fn launch(world: &mut World, target: LaunchTarget, device: Option<String>) -> Result<u32, LaunchError> {
-    launch_selected(world, target, device, None)
+    launch_selected(world, target, device, None, None)
 }
 
 fn launch_selected(
@@ -3045,9 +3203,18 @@ fn launch_selected(
     target: LaunchTarget,
     device: Option<String>,
     profile: Option<crate::launch_profiles::LaunchProfile>,
+    profiling_override: Option<crate::remote_sessions::ProfilingMode>,
 ) -> Result<u32, LaunchError> {
     if let Some(profile) = &profile {
         validate_profile_launch(profile)?;
+    }
+    if let Some(dev) = device.as_deref()
+        && let Some(sessions) = world.get_resource::<crate::remote_sessions::RemoteSessions>()
+    {
+        let user = sessions.local_user().to_owned();
+        if let Err(msg) = sessions.check_device_launch_allowed(dev, &user, 0) {
+            return Err(LaunchError::new(codes::DEVICE_CLAIMED, msg));
+        }
     }
     let Some(project) = world
         .get_resource::<crate::agent_ext::EditorProject>()
@@ -3103,6 +3270,36 @@ fn launch_selected(
     };
     let remove_on_error = explicit_level.is_none();
     let overlays = crate::launch_overlays_ui::selected(world);
+    let profiling_mode = profiling_override.unwrap_or_else(|| {
+        profile
+            .as_ref()
+            .and_then(|p| {
+                world
+                    .get_resource::<crate::remote_sessions::RemoteSessions>()
+                    .map(|s| s.profile_profiling_mode(&p.name))
+            })
+            .unwrap_or(crate::remote_sessions::ProfilingMode::Off)
+    });
+    let profiling_plan = if profiling_mode != crate::remote_sessions::ProfilingMode::Off {
+        let mut sessions = world.get_resource_or_insert_with(crate::remote_sessions::RemoteSessions::default);
+        let session_id = format!("launch-{}", regia_core::id::Guid::new_random());
+        let label = profile
+            .as_ref()
+            .map_or_else(|| format!("Launch ({})", target.as_str()), |p| p.name.clone());
+        sessions.register_local_session(&session_id, label);
+        let port = if profiling_mode == crate::remote_sessions::ProfilingMode::Tracy {
+            sessions.next_tracy_port()
+        } else {
+            regia_core::profiling::DEFAULT_TRACY_PORT
+        };
+        Some(crate::remote_sessions::build_launch_profiling_plan(
+            profiling_mode,
+            &session_id,
+            port,
+        ))
+    } else {
+        None
+    };
     let request = LaunchRequest {
         target,
         device,
@@ -3111,7 +3308,7 @@ fn launch_selected(
     };
     let result = world
         .get_resource_or_insert_with(Launcher::default)
-        .launch_with_profile(request, profile, &overlays);
+        .launch_with_profile(request, profile, &overlays, profiling_plan);
     if result.is_err()
         && remove_on_error
         && let Some(copy) = level
@@ -3144,11 +3341,16 @@ pub fn reload_code(world: &mut World) -> Result<(), LaunchError> {
     )
 }
 
+/// Localized status line when a launched-game code reload has been queued.
+pub(crate) fn code_reload_queued_text() -> String {
+    tr!("ed-launch-code-reload-queued", "Code reload queued")
+}
+
 /// The launch bar, palette and shortcut's Reload code: queues the reload and returns the note
 /// to show.
 pub fn run_reload_command(world: &mut World) -> String {
     let note = match reload_code(world) {
-        Ok(()) => "code reload queued".to_owned(),
+        Ok(()) => code_reload_queued_text(),
         Err(e) => format!("{}: {}", e.code, e.message),
     };
     if let Some(mut launcher) = world.get_resource_mut::<Launcher>() {
@@ -3183,17 +3385,25 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
     let mut clicked_stop = false;
     let mut clicked_reload = false;
     let mut clicked_refresh = false;
+    let mut toggled_auto_reload = false;
+    let mut auto_reload_next = crate::launch_code_watch::is_auto_reload_enabled(world);
+    let watch_error = world
+        .get_resource::<crate::launch_code_watch::LaunchCodeWatch>()
+        .and_then(|w| w.watch_error().map(str::to_owned));
+    let mut clicked_error_link: Option<crate::log_links::LogLink> = None;
     let can_reload = launcher.can_reload_code();
-    ui.horizontal(|ui| {
-        ui.label(tr!("ed-launch-launch", "Launch:"));
+    ui.horizontal_wrapped(|ui| {
+        // egui's id-salt combo publishes the selected text as the node value, not its
+        // name. The visible "Launch:" label is the accessible name.
+        let launch_label = ui.label(tr!("ed-launch-launch", "Launch:"));
         let bar = &mut launcher.ui;
         ui.add_enabled_ui(profile_name.is_none(), |ui| {
             egui::ComboBox::from_id_salt("launch-target")
                 .selected_text(match bar.target {
-                    LaunchTarget::Standalone => "Standalone",
-                    LaunchTarget::Android => "Android device",
-                    LaunchTarget::IosSimulator => "iOS Simulator",
-                    LaunchTarget::IosDevice => "iOS device",
+                    LaunchTarget::Standalone => tr!("ed-launch-standalone", "Standalone"),
+                    LaunchTarget::Android => tr!("ed-launch-android-device", "Android device"),
+                    LaunchTarget::IosSimulator => tr!("ed-launch-ios-simulator", "iOS Simulator"),
+                    LaunchTarget::IosDevice => tr!("ed-launch-ios-device", "iOS device"),
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
@@ -3225,6 +3435,7 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
                     });
                 })
                 .response
+                .labelled_by(launch_label.id)
                 .on_hover_text(tr!(
                     "ed-launch-where-launch-runs-the-game",
                     "Where Launch runs the game"
@@ -3327,6 +3538,16 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
             None,
         )
         .clicked();
+        toggled_auto_reload = crate::agent_parity::action_toggle(
+            ui,
+            &crate::agent_parity::LAUNCH_AUTO_RELOAD_CODE,
+            &mut auto_reload_next,
+        )
+        .on_hover_text(tr!(
+            "ed-launch-auto-reload-code-hint",
+            "Automatically rebuild and reload code into the running launched game when Rust sources or the IDE reload trigger change"
+        ))
+        .changed();
         if let Some(status) = &status
             && status.code_reload.phase != CodeReloadPhase::Idle
         {
@@ -3335,6 +3556,77 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
                 "code reload: { $phase }",
                 phase = status.code_reload.phase.as_str()
             ));
+        } else if let Some(status) = &status
+            && let Some(err_msg) = &status.code_reload.error
+        {
+            let err_color =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
+            let err_count = status
+                .code_reload
+                .diagnostics
+                .iter()
+                .filter(|d| d.level == "error")
+                .count();
+            let badge_text = if err_count > 0 {
+                tr!(
+                    "ed-launch-code-reload-failed-count",
+                    "Code reload failed ({ $count })",
+                    count = err_count
+                )
+            } else {
+                tr!("ed-launch-code-reload-failed", "Code reload failed")
+            };
+            let first_diag = status
+                .code_reload
+                .diagnostics
+                .iter()
+                .find(|d| d.level == "error")
+                .or_else(|| status.code_reload.diagnostics.first());
+            let detail = first_diag
+                .map(crate::launch_code_watch::CodeReloadDiagnostic::format_log_line)
+                .unwrap_or_else(|| err_msg.clone());
+            let target_link = first_diag.and_then(|d| {
+                let file = d.file.as_ref()?;
+                let line = d.line?;
+                // Cargo names the file relative to the project. The link opener resolves
+                // against the asset server, which a launch-bar frame does not have, so
+                // resolve against the editor project and hand it an absolute path.
+                let path = crate::mesh_source::project_root(world)
+                    .and_then(|root| crate::log_links::resolve_path(&root, file))
+                    .map(|full| full.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| file.clone());
+                Some(crate::log_links::LogLink {
+                    start: 0,
+                    end: 0,
+                    paths: vec![path],
+                    target: crate::log_links::LinkTarget::File { line, col: d.column },
+                })
+            });
+            if let Some(link) = target_link {
+                let tip = tr!(
+                    "ed-launch-code-reload-open-error-tip",
+                    "{ $detail }\nClick to open in code editor",
+                    detail = detail
+                );
+                let response = crate::agent_parity::action_button_text(
+                    ui,
+                    &crate::agent_parity::LAUNCH_OPEN_RELOAD_ERROR,
+                    egui::RichText::new(badge_text.as_str()).color(err_color),
+                );
+                if crate::a11y_audit::name(response, egui::WidgetType::Button, &badge_text)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    clicked_error_link = Some(link);
+                }
+            } else {
+                ui.colored_label(err_color, badge_text).on_hover_text(detail);
+            }
+        }
+        if let Some(watch_err) = &watch_error {
+            let warn_color =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, ui.visuals().warn_fg_color);
+            crate::a11y_audit::warning_glyph(ui, warn_color, watch_err);
         }
         if let Some(status) = &status {
             let text = format!(
@@ -3375,7 +3667,14 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
         }
     });
     let fresh = launcher.ui.handled_frame != Some(frame);
-    if fresh && (clicked_launch || clicked_stop || clicked_reload || clicked_refresh) {
+    if fresh
+        && (clicked_launch
+            || clicked_stop
+            || clicked_reload
+            || clicked_refresh
+            || toggled_auto_reload
+            || clicked_error_link.is_some())
+    {
         launcher.ui.handled_frame = Some(frame);
     }
     if fresh && clicked_refresh && launcher.ui.target.is_ios() {
@@ -3403,13 +3702,20 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
     }
     if fresh && clicked_reload {
         launcher.ui.note = match launcher.reload_code() {
-            Ok(()) => "code reload queued".to_owned(),
+            Ok(()) => code_reload_queued_text(),
             Err(e) => format!("{}: {}", e.code, e.message),
         };
     }
     let request = (fresh && clicked_launch).then(|| (launcher.ui.target, launcher.ui.device.clone()));
     let android = launcher.ui.target == LaunchTarget::Android;
     world.insert_resource(launcher);
+    if fresh && toggled_auto_reload {
+        crate::launch_code_watch::set_auto_reload_enabled(world, auto_reload_next);
+    }
+    if fresh && let Some(link) = clicked_error_link {
+        let note = crate::log_links::open_clicked(world, &link);
+        world.resource_mut::<Launcher>().ui.note = note;
+    }
     // The device screen with tap forwarding, under the bar while Android is chosen (ADR-7836).
     if android {
         crate::device_mirror::mirror_ui(ui, world);
@@ -3424,6 +3730,7 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
                 LaunchTarget::parse(&profile.target).unwrap_or_default(),
                 profile.device.clone(),
                 Some(profile),
+                None,
             ),
             Some(Err(e)) => Err(LaunchError::new(codes::PROFILE_INVALID, e.message)),
             None => launch(world, target, device),
@@ -3486,6 +3793,19 @@ fn editor_launch(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             .and_then(Value::as_u64)
             .map_or(WAIT_BOUND_MS, |ms| ms.min(WAIT_BOUND_MS)),
     );
+    let profiling = match params.get("profiling") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            Some(crate::remote_sessions::ProfilingMode::parse(raw).ok_or_else(|| {
+                LaunchError::new(
+                    codes::PROFILE_INVALID,
+                    format!("unknown profiling mode `{raw}`; expected off, editor_profiler, or tracy"),
+                )
+                .rpc()
+            })?)
+        }
+        Some(_) => return Err(RpcError::wrong_type("profiling", "a string")),
+    };
     crate::launch_overlays_ui::apply_param(world, params)?;
     if let Some(name) = params.get("profile") {
         let name = name.as_str().ok_or_else(|| {
@@ -3501,9 +3821,10 @@ fn editor_launch(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         let profile = crate::launch_profiles::resolve(world, name)?;
         let target = LaunchTarget::parse(&profile.target)
             .ok_or_else(|| LaunchError::new(codes::BAD_TARGET, "Bad saved target").rpc())?;
-        launch_selected(world, target, profile.device.clone(), Some(profile)).map_err(|e| e.rpc())?;
+        launch_selected(world, target, profile.device.clone(), Some(profile), profiling)
+            .map_err(|e| e.rpc())?;
     } else {
-        launch(world, target, device).map_err(|e| e.rpc())?;
+        launch_selected(world, target, device, None, profiling).map_err(|e| e.rpc())?;
     }
     // ADR-7836: mirror the launch's device; a mirror that cannot start leaves the launch running and
     // says why in `mirror_error`.
@@ -3600,7 +3921,7 @@ fn editor_launch_devices(world: &mut World, params: &Value) -> Result<Value, Rpc
 
 const STATUS_RESULT: &str = "{ id, target, device, state, running, step, steps, pid, exit_code, artifact, \
     agent: string | null, error: { code, message, log_tail } | null, lines, log_tail, pushed, push_failed, push_error, transport: { host_port } | null, \
-    code_reload: { phase, reloads, failed, carried: bool | null, ms: integer | null, error: string | null } | null }";
+    code_reload: { phase, reloads, failed, carried: bool | null, ms: integer | null, error: string | null, diagnostics: [{ level, code, message, file, line, column }], log_tail: [string] } | null }";
 
 /// The launch methods.
 #[must_use]
@@ -3671,6 +3992,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             \"avoidance\", \"redraw_regions\" (passed as `--debug-overlays`; separate-process play \
                             sets REGIA_DEBUG_OVERLAYS). Replaces the launch bar's choice, which later launches keep; \
                             [] clears it. launch_bad_overlay for anything else (ADR-13225, ADR-13273).",
+                    },
+                    ParamSchema {
+                        name: "profiling",
+                        kind: "string",
+                        required: false,
+                        description: "Profiling mode for this launch: \"off\" (default), \"editor_profiler\", or \
+                            \"tracy\" (builds with the tracy feature and assigns a unique TRACY_PORT; ADR-14889).",
                     },
                 ],
                 result: "{ pending, mirror?, mirror_error?, ...editor.launch_status }",
@@ -4312,6 +4640,7 @@ mod tests {
                 ios: ios::IosState::default(),
                 remote_cache: None,
                 code_reload: CodeReloadStatus::default(),
+                step_diagnostics: Vec::new(),
             }),
             changed: Condvar::new(),
             cache_teardown: Mutex::new(()),
@@ -4333,6 +4662,7 @@ mod tests {
             transport: None,
             connector: None,
             overlay_args: Vec::new(),
+            profiling: None,
         };
         // Stop was pressed (the flag `Launcher::stop` sets) before the cook reached its sources.
         shared.cancel.store(true, Ordering::Relaxed);

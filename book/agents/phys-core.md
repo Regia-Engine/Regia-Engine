@@ -115,6 +115,15 @@ zero signs; within a target the differential checks compare raw output bits.
 See [Lockstep math and the determinism scan](lockstep-math.md) for the scan, waivers and the
 cross-machine check.
 
+`crates/regia_phys_core/tests/phys_geom_golden.rs` does the same for the ground queries: one locked
+word per function, twelve in all (the grid's height, two slopes, normal and peaks; the field's
+displacement, displacement at a tick, rate, slope and single wave; the displaced grid; the 1-D noise),
+folded raw bits included. It prints
+one `regia-det-golden` line per word, so `cargo xtask det-golden` requires and compares all twelve on
+every leg (`phys_geom_base_height` ... `phys_geom_gradient_noise_1d`,
+[the runners' page](det-golden-runners.md)). The field's words are sums through the wave index: the
+test asserts that the golden field has its index and that the index leaves waves out at most points.
+
 ## Cargo feature `fp-test-hooks`
 
 `fp-test-hooks` builds `fpu::set_flush_to_zero_for_tests`, which plants flush-to-zero on the calling
@@ -411,9 +420,10 @@ runtime height-field displacements in `regia_phys_core` (spec 142 § 4.4, ADR-14
 indices and table lengths/offsets and builds a balanced BVH over contiguous stored ID ranges without
 renumbering. BVH nodes, bounds and tree shape are excluded from its state hash. `StateHash` reads
 current canonical fields; there is no mutable cached fingerprint. Diagnostic `to_bvh_bytes()` still
-includes the derived layout. `World`, `HeightField`, `MeshData`, `Mesh`, `Shape` and `Compound` use
-snapshot version 2; version 1 returns `bad_version`, not a truncation error. Runtime snapshots are
-build-specific and are not frozen asset content.
+includes the derived layout. `MeshData`, `Mesh`, `Shape` and `Compound` use snapshot version 2; `HeightGrid`, `HeightField`
+and `LayeredTerrain` use snapshot version 3 (ADR-15910); `World` uses snapshot version 5. Version 1
+returns `bad_version`, not a truncation error. Runtime snapshots are build-specific and are not
+frozen asset content.
 
 Grid peak bounds, all static-triangle parameters and inactive displacement settings enter hashes.
 Grid patches precede `patch_rule`; hull topology arrays precede volume and inertia in declaration
@@ -426,10 +436,18 @@ lattice is approximated by those triangles. `unit_m` scales every deformation ed
 radius and magnitude despite the historical `_mm` names. Positive radii/magnitudes up to
 `i32::MAX` are supported; wide arithmetic precedes final saturation to configured delta limits.
 
-`HeightInterp::Custom` (both functions and `within_cell`), custom edge/patch rules, custom wave
-profiles and custom floor selectors are outside the portable hash/snapshot contract. Function
-identity and captured behavior are not hashed or saved; custom restore tags are rejected. Hosts
-must synchronize and reattach callbacks separately; matching hashes do not compare their behavior.
+`HeightInterp::Custom`, `EdgeRule::Custom` and `PatchRule::Custom` carry stable caller-chosen
+`u64` keys (`CustomInterp::key`, `EdgeRuleFn::key`, `PatchCombineFn::key`, constructible with
+`new` or `named` via `custom_hook_key`, ADR-15910). `StateHash` folds each custom hook's key (plus
+`CustomInterp::within_cell`), never function pointer addresses, so hashes are portable across
+processes and architectures while distinguishing hooks. Snapshots write the key after custom tags
+2, 3 and 4; restore through `HeightGrid::load_with_hooks` / `restore_with_hooks` (and the matching
+methods on `HeightField` and `LayeredTerrain`) with a `HeightGridHooks` registry or custom
+`HeightHookResolver`. Unknown keys fail with `bad_value` naming the missing hex key, and
+`upgrade_height_grid_snapshot` / `upgrade_height_field_snapshot` /
+`upgrade_layered_terrain_snapshot` migrate built-in v2 frames to v3 while rejecting old unkeyed v2
+custom tags (2, 3, 4) with `bad_value`. Custom wave profiles and custom floor selectors remain
+outside the portable hash/snapshot contract and must still be reattached separately.
 
 ### D2 library acceptance surface
 
@@ -472,15 +490,21 @@ read with `World::exec_config`, and are never saved in a snapshot or folded into
 `ExecConfig::worker_count` (default `1`) sets how many workers a Fast step asks for, and
 `ExecConfig::simd_width` (default `SimdWidth::Auto`) picks the contact solver's lane backend: `Auto`
 takes AVX2 8-wide or SSE2 4-wide on x86-64 and NEON 4-wide on aarch64; `W4`, `W8`, `Scalar4` and
-`Scalar8` force one. `World::step` runs a Fast step with `worker_count > 1` on
-`bevy_tasks::ComputeTaskPool`; `World::step_with` takes any `TaskExecutor`, for example
-`BevyTaskExecutor::new(&pool)` over a pool the host already owns. Without the feature every step runs
-on the calling thread.
+`Scalar8` force one. With multiple workers, `World::step` uses
+`bevy_tasks::ComputeTaskPool` when the first stage has enough contacts for parallel work.
+`World::step_with` accepts a host executor such as `BevyTaskExecutor::new(&pool)`.
+Collision detection counts its candidates, and the solver counts its colored contacts. Each
+stage runs on the calling thread below 4,096. Overflow contacts and collision detection with a
+host pre-solve callback also run on the calling thread. Without the `parallel` feature,
+`World::step` uses the serial executor. A host can supply its own executor through `World::step_with`.
 
-`Mode::Strict` always runs the scalar reference solver on the calling thread. A Fast step runs the wide
-contact solver when the world has no joints, no substep hook and one manifold per contact (no mesh,
-height-field or compound contacts); otherwise it runs the scalar reference solver too. The choice
-depends only on the world, so the result is the same bits for every worker count and width.
+`Mode::Strict` runs scalar lane groups on the calling thread and never invokes the task executor.
+Fast defaults to wide groups (`ExecConfig::wide_solver = true`); setting it to `false` uses individual
+scalar rows with the same expressions. Each color groups single-manifold contacts without hit events.
+Multiple manifolds and hit-event rows stay scalar in that color; overflow stays serial and first.
+Per-axis masses carry motion locks, including planar locks. Joints and substep hooks run serially
+between contact stages. Non-default priority or island-substep schedules use scalar rows throughout,
+with the same arithmetic. These execution choices do not select a different contact model.
 
 `cargo test -p regia_phys_core --features parallel --test wide_threads` checks every width at 1, 2, 4
 and 8 workers (and more) against the Fast `Scalar4` single-worker run, step by step, including workers
@@ -574,3 +598,27 @@ Both contact pipelines are held to one rule: contact never adds energy (ADR-1477
 There is no agent-protocol method: the host owns both pipelines. Check them headless with
 `cargo test -p regia_phys_core --test energy_acceptance -- --nocapture`, which prints the measured exit
 speeds, energy rises and bounce heights.
+
+## Platform solver diagnostics
+
+`ExecConfig::force_scalar_sat` (default `false`) forces the scalar hull SAT during a Fast step while
+leaving `simd_width` and `worker_count` intact. Strict always uses scalar SAT. This is a host-owned
+physics-core API below the agent dispatcher: set it with `World::set_exec_config`, inspect it with
+`World::exec_config`, and read `World::last_solve_stats`. No new dispatcher method is registered.
+Like the other execution settings it is excluded from hashes and snapshots. Restoring into a live
+world retains its local settings; restoring into a new world uses the defaults.
+
+`SolveStats::wide_rows` counts contact manifold rows prepared in lane groups. `scalar_rows` counts
+contact manifold rows prepared individually. Neither counter includes padding, joints, repeated
+iterations or repeated substeps. Sum them over a scene to include activity before bodies sleep.
+
+Run `cargo test -p regia_phys_core --features parallel --test phys2_platform_legs -- --nocapture`.
+Each scene prints four `PHYS2_LEG` lines before checking any digest: `strict`, `fast_scalar`,
+`fast_native`, and `fast_native_scalar_sat`. Native Fast requests four workers with `parallel`, one
+otherwise. Compare the hash (and snapshot FNV/length when present) with the Strict pin on every
+shipping device. A mismatch only in `fast_native` identifies the wide collider; a mismatch in both
+native variants also implicates solver execution. Zero `wide_rows` in a Fast scene with contacts
+fails coverage. The pinned wagon run has suspension constraints but no contact rows; it checks
+parity without requiring a positive wide-row count. Strict retains its cross-target contract; Fast is
+claimed only on platforms where these lines pass. Device verification follows the combined solver
+and rest-contact changes; build-host results do not substitute for those device legs.

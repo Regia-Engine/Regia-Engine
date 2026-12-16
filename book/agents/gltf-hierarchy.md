@@ -45,8 +45,19 @@ and no stored format changes.
 
 `editor.collision_layer { path }` (read-only) loads with the option on and returns
 `has_collision`, `collision_triangles`, `collision_vertices`, `collision_bounds` (`{min, max}` or
-`null`) and `render_triangles`. A missing or unreadable file is `not_found`. To look at the
-hulls in the viewport, spawn the model with `show_collision: true` and capture it.
+`null`) and `render_triangles`. A hull-only file succeeds with `has_collision: true`, nonzero
+collision counts, transformed `collision_bounds`, and `render_triangles: 0`; it creates no visible
+part. A missing, unreadable, or empty file is still `not_found`. To look at the hulls in the
+viewport, spawn the model with `show_collision: true` and capture it.
+
+With `keep_collision_nodes: true`, retained hull triangles count as content even when no visible
+mesh remains (including after the visible-node filter). `LoadedModel::parts` is then empty and
+`triangles()` / `vertices()` are zero. Its `aabb_min` / `aabb_max` enclose the retained hull vertices
+in model space, including parent and node transforms, so a downstream model viewer can frame the
+overlay. Mixed models retain their visible-only bounds and counts: hulls do not expand them.
+The node filter still does not apply to collision hulls. An unnamed node uses `node_<index>` for
+filtering and remains visible geometry. With default options, hull-only files still fail; with
+either option, a scene with no retained triangles fails (ADR-14743).
 
 ## `editor.capture_viewport { debug_view: "wireframe" }`
 

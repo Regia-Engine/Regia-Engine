@@ -224,6 +224,8 @@ pub struct Notifications {
     last_frame: Option<u64>,
     /// The live asset reload results already looked at (reloads + errors).
     asset_watch_seen: u64,
+    /// The last `(launch_id, reloads + failed)` posted for launched-game code reloads.
+    launch_code_reload_seen: Option<(u32, u64)>,
 }
 
 impl Notifications {
@@ -616,16 +618,84 @@ pub fn adopt_panel_toasts(world: &mut World) {
     let watched = world
         .get_resource::<regia_asset::AssetWatchStatus>()
         .map(|status| status.reloads.saturating_add(status.errors));
+    {
+        // End the `Notifications` borrow before the launch-code observer takes the world.
+        let mut center = world.get_resource_or_insert_with(Notifications::default);
+        for (source, line) in &lines {
+            center.adopt(source, line);
+        }
+        for error in errors.iter().rev() {
+            center.error("asset_watch", error);
+        }
+        if let Some(total) = watched {
+            center.asset_watch_seen = total;
+        }
+    }
+    observe_launch_code_reload(world);
+}
+
+/// Posts one `Info` or `Error` notification (source `"launch"`) whenever a launched-game code
+/// reload finishes or fails (COD-01, ADR-14892). Tracked by `(launch_id, reloads + failed)` so
+/// each outcome posts strictly once.
+pub fn observe_launch_code_reload(world: &mut World) {
+    let Some(outcome) = world
+        .get_resource::<crate::launch::Launcher>()
+        .and_then(crate::launch::Launcher::code_reload_outcome)
+    else {
+        return;
+    };
+    if outcome.phase != crate::launch::CodeReloadPhase::Idle {
+        return;
+    }
+    let total = outcome.reloads.saturating_add(outcome.failed);
+    if total == 0 {
+        if let Some(mut center) = world.get_resource_mut::<Notifications>() {
+            center.launch_code_reload_seen = Some((outcome.launch_id, 0));
+        }
+        return;
+    }
+    let already_seen = world
+        .get_resource::<Notifications>()
+        .is_some_and(|center| center.launch_code_reload_seen == Some((outcome.launch_id, total)));
+    if already_seen {
+        return;
+    }
+    let (level, text) = if let Some(error) = &outcome.error {
+        let text = match &outcome.first_diagnostic {
+            Some(diag) => tr!(
+                "ed-notifications-launch-code-reload-failed-diag",
+                "Launched code reload failed: { $diagnostic }",
+                diagnostic = diag.format_log_line()
+            ),
+            None => tr!(
+                "ed-notifications-launch-code-reload-failed",
+                "Launched code reload failed: { $error }",
+                error = error.as_str()
+            ),
+        };
+        (NotificationLevel::Error, text)
+    } else {
+        let text = match (outcome.ms, outcome.carried) {
+            (Some(ms), Some(true)) => tr!(
+                "ed-notifications-launch-code-reload-ok-carried",
+                "Launched code reloaded in { $ms } ms (state carried)",
+                ms = ms
+            ),
+            (Some(ms), _) => tr!(
+                "ed-notifications-launch-code-reload-ok",
+                "Launched code reloaded in { $ms } ms",
+                ms = ms
+            ),
+            (None, _) => tr!(
+                "ed-notifications-launch-code-reload-done",
+                "Launched code reloaded"
+            ),
+        };
+        (NotificationLevel::Info, text)
+    };
     let mut center = world.get_resource_or_insert_with(Notifications::default);
-    for (source, line) in &lines {
-        center.adopt(source, line);
-    }
-    for error in errors.iter().rev() {
-        center.error("asset_watch", error);
-    }
-    if let Some(total) = watched {
-        center.asset_watch_seen = total;
-    }
+    center.launch_code_reload_seen = Some((outcome.launch_id, total));
+    center.post(level, "launch", &text);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -56,7 +56,7 @@ pub enum TemporalUpscaler {
 }
 
 /// HDR colour target format family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HdrTarget {
     /// `RG11B10` (mobile).
     Rg11B10,
@@ -815,8 +815,8 @@ pub struct RenderProfile {
     pub lod_at_render_height: bool,
 }
 
-/// Opt-in terrain shading cuts, each beyond a distance from the eye (measured on DO27's maps at 1440p on an
-/// RX 7900 in `docs/evidence/perf/do27-frame-20261007.md`). [`TerrainBudget::OFF`] is the default look. A
+/// Opt-in terrain shading cuts, each beyond a distance from the eye (measured on a partner game's maps at 1440p on an
+/// RX 7900 in `docs/evidence/perf/partner-frame-20261007.md`). [`TerrainBudget::OFF`] is the default look. A
 /// shared terrain draw reads it from the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TerrainBudget {
@@ -834,7 +834,7 @@ pub struct TerrainBudget {
     /// cache, both LODs per pixel so frames without TAA stay stable) where the host has not
     /// chosen one itself (`TerrainSharedDraw::set_virtual_texture` wins). Distant ground is
     /// reconstructed from texels: slightly softer, with fine cracks lost; 671 MB of atlas (a ~1.9
-    /// GB card peak on DO27's heaviest Low frame). The quality detector turns it on for Desktop
+    /// GB card peak on a partner game's heaviest Low frame). The quality detector turns it on for Desktop
     /// Low on discrete GPUs with at least [`crate::quality::QualityTier::TERRAIN_VT_MIN_VRAM_MB`],
     /// on Linux (every vendor, ADR-10960)
     /// ([`crate::quality::QualityTier::terrain_vt_default`], ADR-157 addendum v0.1.2); off in
@@ -1061,7 +1061,7 @@ impl RenderProfile {
             RenderProfilePreset::MobileHigh => Self {
                 hdr_target: HdrTarget::Rg11B10,
                 // 85 % with SMAA at the internal size and SGSR to the output (ADR-102; was 85 %
-                // bilinear + FXAA). 75 % with SGSR lost to the old preset on every DO27 plate
+                // bilinear + FXAA). 75 % with SGSR lost to the old preset on every partner game plate
                 // (SSIM vs a 4× supersampled frame), so the scale stays. Not MSAA 4x: the native
                 // terrain draw and the planet sky (sky bodies, airless/Mars skies) run on
                 // single-sample frames only, so an MSAA frame drew no terrain and no sky and
@@ -1176,7 +1176,7 @@ impl RenderProfile {
                 frame_cap_fps: None,
                 // Indirect draws and the culled object list (the adapter decides the
                 // strategy; CPU draws where it lacks indirect support) and retained,
-                // paged sun cascades: on DO27's content at 1280×800 the per-draw and
+                // paged sun cascades: on a partner game's content at 1280×800 the per-draw and
                 // per-cascade work did not shrink with resolution (look-r2 round 9).
                 gpu_driven: true,
                 horizontal_plus: true,
@@ -1452,7 +1452,7 @@ impl RenderProfile {
                 frame_cap_fps: Some(RenderProfilePreset::DECK_FRAME_CAP_FPS),
                 // Indirect draws and the culled object list (the adapter decides the
                 // strategy; CPU draws where it lacks indirect support) and retained,
-                // paged sun cascades: on DO27's content at 1280×800 the per-draw and
+                // paged sun cascades: on a partner game's content at 1280×800 the per-draw and
                 // per-cascade work did not shrink with resolution (look-r2 round 9).
                 gpu_driven: true,
                 horizontal_plus: true,

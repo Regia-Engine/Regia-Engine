@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Unit tests of the state core. The cases are derived from DO27 `ir-hub` `hub.rs` and
-//! `tests/server_cfg_limits.rs` as requirements (regia-absorb-4 = c9513623f); no line is copied.
+//! Unit tests of state transitions and configured limits.
 
 use super::*;
 use crate::lobby::LobbySpec;

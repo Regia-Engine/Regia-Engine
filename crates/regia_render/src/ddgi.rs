@@ -1403,7 +1403,8 @@ fn light_cut(a: &DdgiLight, b: &DdgiLight) -> bool {
         || ratio_off(lum(a.sun), lum(b.sun))
         || ratio_off(fill(a), fill(b))
         || ratio_off(a.sky_scale, b.sky_scale)
-        || ratio_off(lum(a.flat_sky), lum(b.flat_sky))
+        // Per channel: a tint change (`FrameRenderer::set_ambient_tint`) can keep the luminance.
+        || a.flat_sky.iter().zip(&b.flat_sky).any(|(x, y)| ratio_off(*x, *y))
 }
 
 /// The terrain the probes trace (from [`crate::SharedPassDraw::gi_heightfield`]).
@@ -6314,5 +6315,14 @@ mod tests {
         let wgsl = include_str!("../shaders/ddgi_common.wgsl");
         assert!(wgsl.contains("return ddgi.words.w + ddgi_count() * ddgi.dims.w * DDGI_PACKED_IRR_WORDS;"));
         assert!(wgsl.contains("return f32(((ddgi.ctrl.w >> 27u) & 3u) + 1u) * 0.5;"));
+    }
+
+    #[test]
+    fn rgb9e5_exponent_bitcast_matches_pow2_for_all_exponents() {
+        for e in 0u32..32 {
+            let bitcast = f32::from_bits((e + 103) << 23);
+            let pow2 = 2f32.powi(e as i32 - 24);
+            assert_eq!(bitcast.to_bits(), pow2.to_bits(), "exponent {e}");
+        }
     }
 }

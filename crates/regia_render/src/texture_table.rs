@@ -547,10 +547,10 @@ impl MaterialSampler {
     pub const ALL: [Self; 3] = [Self::Repeat, Self::Clamp, Self::PointClamp];
 }
 
-/// A material's sampler per glTF texture slot (ADR-2071). Honored on the texture table path;
-/// every other path binds one sampler per material and reads [`MaterialSampler::Repeat`], so a
-/// choice other than the default draws differently off the table.
-/// `render.bindless_report` reports `shared_samplers`.
+/// A material's sampler per glTF texture slot (ADR-2071). The texture table path reads each
+/// slot through its own choice. Every other path (forward, depth, shadow, mobile) binds one
+/// sampler per material, [`Self::shared`]: the first slot that does not repeat decides for all
+/// of the material's textures (ADR-14590). `render.bindless_report` reports `shared_samplers`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaterialSamplers {
     /// Base colour.
@@ -582,6 +582,166 @@ impl MaterialSamplers {
             MaterialSampler::PointClamp => 2,
         };
         bits(self.base_color) | (bits(self.normal) << 2) | (bits(self.orm) << 4) | (bits(self.emissive) << 6)
+    }
+
+    /// The one sampler a path without the texture table binds for the whole material: the first
+    /// slot, in base colour, normal, ORM, emissive order, that is not
+    /// [`MaterialSampler::Repeat`], else `Repeat`. Repeat reads as "no preference" here, since it
+    /// is every slot's default; a material that mixes a clamped slot with an explicitly repeating
+    /// one reads both through the clamped sampler off the table.
+    #[must_use]
+    pub fn shared(self) -> MaterialSampler {
+        [self.base_color, self.normal, self.orm, self.emissive]
+            .into_iter()
+            .find(|&sampler| sampler != MaterialSampler::Repeat)
+            .unwrap_or(MaterialSampler::Repeat)
+    }
+}
+
+/// The material sampler's anisotropic filtering (ADR-14590): what a graphics menu offers, and
+/// what [`crate::FrameRenderer::set_material_anisotropy`] changes at run time. `Off` and `X1`
+/// both sample trilinear without anisotropy; they are separate rows so a menu maps one to one.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaterialAnisotropy {
+    /// No anisotropic filtering (trilinear).
+    Off,
+    /// One sample: trilinear, as `Off`.
+    X1,
+    /// Up to 2 samples along the footprint.
+    X2,
+    /// Up to 4 samples.
+    X4,
+    /// Up to 8 samples: the default of every release.
+    #[default]
+    X8,
+    /// Up to 16 samples, the most wgpu allows.
+    X16,
+}
+
+impl MaterialAnisotropy {
+    /// Every setting, in menu order.
+    pub const ALL: [Self; 6] = [Self::Off, Self::X1, Self::X2, Self::X4, Self::X8, Self::X16];
+
+    /// The sampler's `anisotropy_clamp` (1 for `Off` and `X1`).
+    #[must_use]
+    pub fn clamp(self) -> u16 {
+        match self {
+            Self::Off | Self::X1 => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+            Self::X8 => 8,
+            Self::X16 => 16,
+        }
+    }
+
+    /// The setting whose clamp is `clamp`, rounded down to a listed one (`0` and `1` give `X1`).
+    #[must_use]
+    pub fn from_clamp(clamp: u16) -> Self {
+        match clamp {
+            0 | 1 => Self::X1,
+            2 | 3 => Self::X2,
+            4..=7 => Self::X4,
+            8..=15 => Self::X8,
+            _ => Self::X16,
+        }
+    }
+
+    /// The name the agent method takes and reports: `off`, `1`, `2`, `4`, `8`, `16`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::X1 => "1",
+            Self::X2 => "2",
+            Self::X4 => "4",
+            Self::X8 => "8",
+            Self::X16 => "16",
+        }
+    }
+
+    /// The setting named `name` ([`Self::as_str`]; `x8` and `8x` forms are accepted too, with one
+    /// `x` on one side of a number, so `xx8`, `x8x` and `xoff` are refused).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        let number = name.strip_prefix('x').or_else(|| name.strip_suffix('x'));
+        Self::ALL.into_iter().find(|setting| {
+            let text = setting.as_str();
+            text == name || (*setting != Self::Off && number == Some(text))
+        })
+    }
+}
+
+/// The shared material samplers of one renderer (ADR-2071, ADR-14590), indexed by
+/// [`MaterialSampler`]: repeat and clamp are linear with the material anisotropy, point clamp is
+/// nearest. The texture table binds all three; the per-material path binds the one a material's
+/// [`MaterialSamplers::shared`] picks.
+#[derive(Clone)]
+pub(crate) struct MaterialSamplerSet {
+    samplers: [wgpu::Sampler; 3],
+    anisotropy: u16,
+}
+
+impl MaterialSamplerSet {
+    /// The set at anisotropy clamp `anisotropy` (at least 1).
+    pub(crate) fn new(device: &wgpu::Device, anisotropy: u16) -> Self {
+        let anisotropy = anisotropy.max(1);
+        let sampler = |label, address_mode, filter, mipmap_filter, anisotropy_clamp| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                address_mode_u: address_mode,
+                address_mode_v: address_mode,
+                mag_filter: filter,
+                min_filter: filter,
+                mipmap_filter,
+                anisotropy_clamp,
+                ..Default::default()
+            })
+        };
+        Self {
+            samplers: [
+                // Trilinear and anisotropic over the material mip chains (`upload_material_texture`).
+                sampler(
+                    "lab sampler",
+                    wgpu::AddressMode::Repeat,
+                    wgpu::FilterMode::Linear,
+                    wgpu::MipmapFilterMode::Linear,
+                    anisotropy,
+                ),
+                sampler(
+                    "material clamp sampler",
+                    wgpu::AddressMode::ClampToEdge,
+                    wgpu::FilterMode::Linear,
+                    wgpu::MipmapFilterMode::Linear,
+                    anisotropy,
+                ),
+                // Anisotropy needs linear filters, so the nearest sampler never has it.
+                sampler(
+                    "material point sampler",
+                    wgpu::AddressMode::ClampToEdge,
+                    wgpu::FilterMode::Nearest,
+                    wgpu::MipmapFilterMode::Nearest,
+                    1,
+                ),
+            ],
+            anisotropy,
+        }
+    }
+
+    /// The sampler of `choice`.
+    pub(crate) fn get(&self, choice: MaterialSampler) -> &wgpu::Sampler {
+        let index = match choice {
+            MaterialSampler::Repeat => 0,
+            MaterialSampler::Clamp => 1,
+            MaterialSampler::PointClamp => 2,
+        };
+        &self.samplers[index]
+    }
+
+    /// The anisotropy clamp the linear samplers were built with.
+    pub(crate) fn anisotropy(&self) -> u16 {
+        self.anisotropy
     }
 }
 
@@ -768,9 +928,8 @@ pub(crate) struct TextureTable {
     /// One view per index; free indices hold the white view.
     views: Vec<wgpu::TextureView>,
     layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    /// The rest of the shared sampler set (ADR-2071): clamp, then point clamp.
-    clamp_samplers: [wgpu::Sampler; 2],
+    /// The shared sampler set (ADR-2071): repeat, clamp and point clamp.
+    samplers: MaterialSamplerSet,
     group: Option<wgpu::BindGroup>,
     dirty: bool,
     warned_full: bool,
@@ -785,14 +944,12 @@ pub(crate) struct TextureTable {
 
 impl TextureTable {
     /// A table of `capacity` views on `device` (its [`table_layout`]), every index on its neutral
-    /// view: `reserved` is white, flat normal, mid grey and aux, in that order. `sampler` is the
-    /// material sampler, and `anisotropy` its clamp, which the clamped sampler of the set shares.
-    /// `None` off the table path.
+    /// view: `reserved` is white, flat normal, mid grey and aux, in that order. `samplers` is the
+    /// renderer's material sampler set. `None` off the table path.
     pub(crate) fn new(
         device: &wgpu::Device,
         reserved: [&wgpu::TextureView; RESERVED_INDICES as usize],
-        sampler: &wgpu::Sampler,
-        anisotropy: u16,
+        samplers: &MaterialSamplerSet,
     ) -> Option<Self> {
         let capacity = device_support(device).capacity()?;
         let layout = table_layout(device)?;
@@ -808,37 +965,12 @@ impl TextureTable {
                 device, capacity, mode,
             )),
         };
-        let clamp = |label, filter, mipmap_filter, anisotropy_clamp| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(label),
-                mag_filter: filter,
-                min_filter: filter,
-                mipmap_filter,
-                anisotropy_clamp,
-                ..Default::default()
-            })
-        };
-        let clamp_samplers = [
-            clamp(
-                "material clamp sampler",
-                wgpu::FilterMode::Linear,
-                wgpu::MipmapFilterMode::Linear,
-                anisotropy,
-            ),
-            clamp(
-                "material point sampler",
-                wgpu::FilterMode::Nearest,
-                wgpu::MipmapFilterMode::Nearest,
-                1,
-            ),
-        ];
         Some(Self {
             slots: TableSlots::new(capacity),
             reserved,
             views,
             layout,
-            sampler: sampler.clone(),
-            clamp_samplers,
+            samplers: samplers.clone(),
             group: None,
             dirty: true,
             warned_full: false,
@@ -958,6 +1090,13 @@ impl TextureTable {
         }
     }
 
+    /// Replaces the shared sampler set (a run-time anisotropy change, ADR-14590); the group is
+    /// rebuilt at the next [`Self::refresh`].
+    pub(crate) fn set_samplers(&mut self, samplers: &MaterialSamplerSet) {
+        self.samplers = samplers.clone();
+        self.dirty = true;
+    }
+
     /// Rebuilds the table group when a texture entered or left since the last refresh (at most
     /// once per call; the renderer calls it once per frame, before its passes).
     pub(crate) fn refresh(&mut self, device: &wgpu::Device) {
@@ -982,15 +1121,15 @@ impl TextureTable {
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                resource: wgpu::BindingResource::Sampler(self.samplers.get(MaterialSampler::Repeat)),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::Sampler(&self.clamp_samplers[0]),
+                resource: wgpu::BindingResource::Sampler(self.samplers.get(MaterialSampler::Clamp)),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: wgpu::BindingResource::Sampler(&self.clamp_samplers[1]),
+                resource: wgpu::BindingResource::Sampler(self.samplers.get(MaterialSampler::PointClamp)),
             },
         ];
         if let Some(feedback) = &self.feedback {
@@ -1704,13 +1843,12 @@ mod gpu_tests {
             solid(device, "mid"),
             solid(device, "aux"),
         ];
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let samplers = MaterialSamplerSet::new(device, 1);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut table = TextureTable::new(
             device,
             [&reserved[0], &reserved[1], &reserved[2], &reserved[3]],
-            &sampler,
-            1,
+            &samplers,
         )
         .expect("table path");
         assert_eq!(table.stats().capacity, capacity);

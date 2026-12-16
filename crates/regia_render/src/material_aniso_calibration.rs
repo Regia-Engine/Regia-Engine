@@ -261,13 +261,18 @@ pub fn measure_anisotropy_blend_on(
             .into(),
         ),
     });
-    let pipeline = device.compile_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("material aniso calibration"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
+    // One-shot hardware calibration probe (ADR-5670): reserves a compile slot through the process
+    // budget without recording into `pipelines_created`, `FramePathKind::Pipeline`, or pipeline
+    // manifests, matching the probe's untracked texture, buffer, queue submit, and readback poll.
+    let pipeline = crate::compile_budget::with_compile_slot(|| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("material aniso calibration"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(match texture {

@@ -21,6 +21,9 @@
 pub mod agent;
 #[cfg(test)]
 mod agent_tests;
+pub mod gesture;
+#[cfg(test)]
+mod gesture_tests;
 pub mod key;
 pub mod panel;
 #[cfg(test)]
@@ -319,6 +322,19 @@ impl RigGraphEditor {
             })
     }
 
+    /// Whether control `control` can be dragged to a position in the viewport: a translating
+    /// control ([`Self::translates`]), or an FK control whose binding also moves its joint (the
+    /// Both handle: a skeleton root, or `translate: true`), which otherwise turns.
+    #[must_use]
+    pub fn moves(&self, control: usize) -> bool {
+        self.translates(control)
+            || self
+                .compiled
+                .as_ref()
+                .and_then(|c| c.controls().get(control))
+                .is_some_and(|c| matches!(c.binding, CompiledBinding::Fk { translate: true, .. }))
+    }
+
     fn snapshot(&self) -> Option<RigSnapshot> {
         Some(RigSnapshot {
             doc: self.doc.clone()?,
@@ -348,6 +364,7 @@ impl RigGraphEditor {
         self.targets.clone_from(&snapshot.targets);
         self.source.clone_from(&snapshot.source);
         self.drag = None;
+        self.viewport.gesture = None;
         if doc_changed {
             self.recompile();
         }
@@ -372,6 +389,7 @@ impl RigGraphEditor {
         self.ui.path = path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.path = path;
         self.drag = None;
+        self.viewport.gesture = None;
         self.report = RigSolveReport::default();
         self.session += 1;
         self.revision += 1;
@@ -470,9 +488,11 @@ impl RigGraphEditor {
 
     /// The solve input that moves `control` to `target` (rig space): a translation for a
     /// translating control, the rotation `turn` composed onto an FK control's world rotation.
+    /// An FK control whose binding may move its joint (a skeleton root, or `translate: true`)
+    /// moves to `target` when no `turn` is given.
     fn input(&self, control: usize, target: Vec3, turn: Option<Quat>) -> Option<ControlInput> {
         let compiled = self.compiled.as_ref()?;
-        if self.translates(control) {
+        if self.translates(control) || (turn.is_none() && self.moves(control)) {
             return Some(ControlInput {
                 control,
                 translation: Some(target),
@@ -488,9 +508,9 @@ impl RigGraphEditor {
     }
 
     /// Starts a viewport drag of `control`; `false` when nothing is open, the rig does not
-    /// compile or the control does not translate.
+    /// compile or the control cannot move ([`Self::moves`]: an FK control that only turns).
     pub fn begin_drag(&mut self, control: usize) -> bool {
-        if !self.translates(control) {
+        if !self.moves(control) {
             return false;
         }
         let (Some(before), Some(start)) = (self.snapshot(), self.widget_position(control)) else {
@@ -517,7 +537,10 @@ impl RigGraphEditor {
         let Some(input) = self.input(control, target, None) else {
             return;
         };
-        if let Some(slot) = self.targets.get_mut(control) {
+        // Only an IK effector or pole keeps a target; an FK root's position is its joint's.
+        if self.translates(control)
+            && let Some(slot) = self.targets.get_mut(control)
+        {
             *slot = Some(target);
         }
         let inputs = RigInputs {
@@ -648,11 +671,31 @@ pub fn drag_to(world: &mut World, target: Vec3) {
 /// Ends the drag in progress: one undo entry when the pose or a target changed (spec 104 § 7: a
 /// drag is one entry, pushed on release). Returns whether it pushed.
 pub fn end_drag(world: &mut World) -> bool {
-    let Some(drag) = editor_mut(world).drag.take() else {
+    let drag = {
+        let mut editor = editor_mut(world);
+        editor.viewport.gesture = None;
+        editor.drag.take()
+    };
+    let Some(drag) = drag else {
         return false;
     };
     let name = control_name(world, drag.control);
     commit(world, &format!("drag {name}"), drag.before)
+}
+
+/// Cancels the drag in progress: the pose and the targets go back to where the drag began and
+/// nothing is pushed on the undo stack (Esc during a viewport drag). Returns whether a drag was
+/// in progress.
+pub fn cancel_drag(world: &mut World) -> bool {
+    let mut editor = editor_mut(world);
+    editor.viewport.gesture = None;
+    let Some(drag) = editor.drag.take() else {
+        return false;
+    };
+    editor.pose = drag.before.pose;
+    editor.targets = drag.before.targets;
+    editor.revision += 1;
+    true
 }
 
 fn control_name(world: &World, control: usize) -> String {

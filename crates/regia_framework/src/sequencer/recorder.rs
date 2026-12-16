@@ -1468,6 +1468,9 @@ impl TakeRecorder {
                     keys: channel,
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 });
             }
             if !binding.clips.is_empty() {
@@ -1486,6 +1489,9 @@ impl TakeRecorder {
                         keys: Channel::Clip(chunk.to_vec()),
                         enabled: true,
                         locked: false,
+                        folder: None,
+                        pre_extrap: Default::default(),
+                        post_extrap: Default::default(),
                     });
                 }
             }
@@ -1540,6 +1546,9 @@ impl TakeRecorder {
                     keys: Channel::Audio(chunk.to_vec()),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 });
             }
         }
@@ -1940,6 +1949,9 @@ pub fn link_take(source: &mut Sequence, take: &str, number: u32, at: f32, length
         keys: Channel::Sub(vec![SubSection::new(take, at, at + length)]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     name
 }

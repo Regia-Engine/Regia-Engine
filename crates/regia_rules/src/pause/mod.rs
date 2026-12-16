@@ -2914,11 +2914,11 @@ pub fn resolve_policy(
     (PausePolicy::network_default(), PausePolicySource::Default)
 }
 
-/// Direct Order 27's rules as a policy (spec 124 § 5.4): a test helper only, never an engine preset
+/// A partner game's rules as a policy (spec 124 § 5.4): a test helper only, never an engine preset
 /// named after a game. The engine ships no game-named presets; a game writes its own policy in
 /// `Regia.toml` `[game.pause_policy]`, a `.rules.ron` v2 `pause:` patch, or code.
 #[cfg(test)]
-pub(crate) fn do27_example() -> PausePolicy {
+pub(crate) fn partner_example() -> PausePolicy {
     PausePolicy {
         budget: PauseBudget {
             max_pauses: Some(3),

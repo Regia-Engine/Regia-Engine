@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Acceptance tests of `regia_gen::terrain_ops` (DO27 absorb row C-19, ADR-8515): the brief's
-//! named cases plus DO27's own tool tests rewritten in Rust with their assertions kept
-//! (`tools/terrain/test_terrain_features.py` channel, groove, fjord, slope, curvature and path
-//! cases; `tools/terrain/test_open_pit.py`; the max-slope cases of
-//! `tools/terrain/test_terrain_erosion.py`; requirements read at `regia-absorb-4` = c9513623f).
+//! Acceptance tests of `regia_gen::terrain_ops` (ADR-8515).
+//! Named cases cover channels, grooves, fjords, slopes, curvature, paths and open pits.
 
 use regia_gen::terrain_ops::{
     ChannelParams, FjordParams, GrooveParams, GrooveSet, OpGrid, PathParams, PitParams, PitResult,
@@ -283,7 +280,7 @@ fn curvature_sign_and_value() {
 
 #[test]
 fn max_slope_of_a_cone_a_ramp_and_a_plane() {
-    // DO27's `_cone`: 48 x 64, peak 120 m, falling 8 m per cell.
+    // A partner game's `_cone`: 48 x 64, peak 120 m, falling 8 m per cell.
     let (rows, cols) = (48u32, 64u32);
     let cone: Vec<f32> = (0..rows * cols)
         .map(|i| {
@@ -301,7 +298,7 @@ fn max_slope_of_a_cone_a_ramp_and_a_plane() {
         1e-3
     ));
     assert_eq!(max_slope_degrees(&g, &flat(rows, cols, 7.0)).expect("flat"), 0.0);
-    // Regia's thermal erosion at a 30 degree talus brings the cone under 36 degrees (DO27's
+    // Regia's thermal erosion at a 30 degree talus brings the cone under 36 degrees (a partner game's
     // `test_thermal_reduces_steep_slopes` bound).
     let mut hf = Heightfield {
         width: cols,

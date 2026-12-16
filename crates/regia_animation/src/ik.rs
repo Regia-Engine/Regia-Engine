@@ -114,6 +114,20 @@ pub(crate) fn solve_two_bone_with_globals(
     weight: f32,
     globals: &mut Vec<Mat4>,
 ) {
+    solve_two_bone_rounded::<false>(skeleton, pose, chain, target, pole, weight, globals);
+}
+
+/// Solve the same chain with fixed-order quaternion rounding for portable Rig Graph poses.
+/// Platform-local animation identities use glam's native rounding.
+pub(crate) fn solve_two_bone_rounded<const FIXED_ORDER: bool>(
+    skeleton: &Skeleton,
+    pose: &mut Pose,
+    chain: &IkChain,
+    target: Vec3,
+    pole: Option<Vec3>,
+    weight: f32,
+    globals: &mut Vec<Mat4>,
+) {
     let (root, mid, tip) = (chain.root as usize, chain.mid as usize, chain.tip as usize);
     let len = pose.len().min(skeleton.len());
     if root >= len || mid >= len || tip >= len || !target.is_finite() {
@@ -187,6 +201,24 @@ pub(crate) fn solve_two_bone_with_globals(
         _ => Quat::IDENTITY,
     };
 
+    let normalize = |q: Quat| {
+        if FIXED_ORDER {
+            det::quat_normalize(q)
+        } else {
+            q.normalize()
+        }
+    };
+    // Swing the bone direction onto its target in the global frame, preserving its twist.
+    let arc_to = |base: Quat, from_local: Vec3, to_global: Vec3| {
+        let from_global = base * from_local;
+        let swing = if FIXED_ORDER {
+            det::quat_from_rotation_arc(from_global, to_global)
+        } else {
+            Quat::from_rotation_arc(from_global, to_global)
+        };
+        normalize(swing * base)
+    };
+
     // Root: aim its bone direction (a→b) at new_b, preserving twist.
     let root_bone_dir = root_global.inverse() * (b - a).normalize_or_zero();
     let desired_dir = (new_b - a).normalize_or_zero();
@@ -219,8 +251,8 @@ pub(crate) fn solve_two_bone_with_globals(
         };
         blended_root * root_global.inverse() * old_parent
     };
-    pose.rotations[root] = (root_parent_global.inverse() * blended_root).normalize();
-    pose.rotations[mid] = (mid_parent_global.inverse() * blended_mid).normalize();
+    pose.rotations[root] = normalize(root_parent_global.inverse() * blended_root);
+    pose.rotations[mid] = normalize(mid_parent_global.inverse() * blended_mid);
 }
 
 /// Yaw and pitch limits, plus the blend weight, for [`solve_look_at`].
@@ -368,14 +400,6 @@ fn bend_direction(root: Vec3, current_mid: Vec3, dir: Vec3, pole: Option<Vec3>) 
 fn rotation_of_matrix(m: Mat4) -> Option<Quat> {
     let rotation = m.to_scale_rotation_translation().1;
     rotation.is_finite().then_some(rotation)
-}
-
-/// Global rotation that carries the unit vector `from_local` (expressed in `base`'s local
-/// frame) onto `to_global`.
-fn arc_to(base: Quat, from_local: Vec3, to_global: Vec3) -> Quat {
-    let from_global = base * from_local;
-    let swing = Quat::from_rotation_arc(from_global, to_global);
-    (swing * base).normalize()
 }
 
 /// Write the object-space matrix of `joint` and its ancestors into `globals`.

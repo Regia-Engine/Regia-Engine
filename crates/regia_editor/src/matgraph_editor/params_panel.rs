@@ -454,6 +454,8 @@ pub struct ParityState {
     pub hierarchy: Option<Result<super::hierarchy::Hierarchy, String>>,
     /// The instance tab's reparent picker: the chosen graph (project-relative).
     pub reparent_pick: String,
+    /// The instance tab's parent chain, walked when its key moves (ADR-13194).
+    pub chain: Option<super::instance_chain::ChainCache>,
     /// The Add row: name and type index of [`ADD_TYPES`].
     pub add_name: String,
     /// See [`Self::add_name`].
@@ -890,16 +892,21 @@ pub fn ranged_value_ui(
 /// An instance tab's parameter overrides, inheriting the parent's metadata: grouped by the
 /// parent's categories, each override edited within the parent's range, the tooltip under the
 /// row. Each change is one undo step ([`super::MatGraphDoc::set_param_override`] clamps too).
+///
+/// `chain` is the instance's parent chain: each row names the level that sets its value (here,
+/// a parent instance or the graph) next to the value and in the override checkbox's tooltip,
+/// and a value the instance does not override shows the inherited one (ADR-13194).
 pub fn instance_params_ui(
     ui: &mut egui::Ui,
     graph: &MaterialGraph,
     instance: &MaterialInstance,
+    chain: Option<&super::hierarchy::ChainGraph>,
     pending: &mut Vec<PendingEdit>,
 ) {
     for (category, members) in graph.param_groups() {
         let mut body = |ui: &mut egui::Ui| {
             for decl in members.iter().filter_map(|&i| graph.params.get(i)) {
-                instance_param_row(ui, decl, instance, pending);
+                instance_param_row(ui, decl, instance, chain, pending);
             }
         };
         if category.is_empty() {
@@ -917,11 +924,20 @@ fn instance_param_row(
     ui: &mut egui::Ui,
     decl: &ParamDecl,
     instance: &MaterialInstance,
+    chain: Option<&super::hierarchy::ChainGraph>,
     pending: &mut Vec<PendingEdit>,
 ) {
+    let origin = super::instance_chain::origin_text(
+        chain,
+        instance,
+        super::hierarchy::OverrideKind::Param,
+        &decl.name,
+    );
     ui.horizontal(|ui| {
         let mut on = instance.params.contains_key(&decl.name);
-        let check = ui.checkbox(&mut on, decl.name.as_str());
+        let check = ui
+            .checkbox(&mut on, decl.name.as_str())
+            .on_hover_text(super::instance_chain::override_hint(&origin));
         let check = if decl.tooltip.is_empty() {
             check
         } else {
@@ -950,6 +966,7 @@ fn instance_param_row(
                 ui.weak(format!("{:?}", decl.value));
             }
         }
+        ui.weak(origin);
     });
     if !decl.tooltip.is_empty() {
         ui.weak(&decl.tooltip);

@@ -92,29 +92,11 @@ pub fn capture_grip_shapes(
 /// The twelve edges of the axis-aligned box `center ± half`.
 #[must_use]
 pub fn box_edges(center: Vec3, half: Vec3) -> [(Vec3, Vec3); 12] {
-    let corner = |i: usize| {
-        center
-            + Vec3::new(
-                if i & 1 == 0 { -half.x } else { half.x },
-                if i & 2 == 0 { -half.y } else { half.y },
-                if i & 4 == 0 { -half.z } else { half.z },
-            )
-    };
-    let pairs = [
-        (0, 1),
-        (2, 3),
-        (4, 5),
-        (6, 7),
-        (0, 2),
-        (1, 3),
-        (4, 6),
-        (5, 7),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-    pairs.map(|(a, b)| (corner(a), corner(b)))
+    crate::volume_handles::box_outline_segments(crate::volume_handles::BoxFrame {
+        center,
+        rotation: regia_core::math::Quat::IDENTITY,
+        half_extents: half,
+    })
 }
 
 /// The world-space segments of every selected capture's helper: the influence box's edges, then
@@ -243,18 +225,19 @@ pub fn handles_for(capture: &LocalCapture, center: Vec3) -> Vec<CaptureGrip> {
     } else {
         0.0
     };
-    for axis in 0..3_u8 {
-        let h = half[usize::from(axis)];
-        for positive in [true, false] {
-            let dir = if positive { unit(axis) } else { -unit(axis) };
-            out.push(CaptureGrip {
-                kind: CaptureHandleKind::Extent { axis, positive },
-                handle: Handle::Arrow {
-                    origin: center + dir * (h * GRIP_START),
-                    dir: dir * (h * (1.0 - GRIP_START)),
-                },
-            });
-        }
+    let box_frame = crate::volume_handles::BoxFrame {
+        center,
+        rotation: regia_core::math::Quat::IDENTITY,
+        half_extents: half,
+    };
+    for face_grip in crate::volume_handles::box_face_handles(box_frame) {
+        out.push(CaptureGrip {
+            kind: CaptureHandleKind::Extent {
+                axis: face_grip.face.axis,
+                positive: face_grip.face.positive,
+            },
+            handle: face_grip.handle,
+        });
     }
     for axis in 0..3_u8 {
         let h = half[usize::from(axis)];
@@ -293,9 +276,19 @@ pub fn apply_handle(
     let mut next = *capture;
     match kind {
         CaptureHandleKind::Extent { axis, positive } => {
-            let a = usize::from(axis.min(2));
-            let along = if positive { local[a] } else { -local[a] };
-            next.half_extent[a] = along.max(MIN_CAPTURE_HALF_EXTENT);
+            let initial = crate::volume_handles::BoxFrame {
+                center,
+                rotation: regia_core::math::Quat::IDENTITY,
+                half_extents: Vec3::from_array(capture.half_extent),
+            };
+            let resized = crate::volume_handles::resize_box_face(
+                initial,
+                crate::volume_handles::BoxFace { axis, positive },
+                point,
+                true,
+                MIN_CAPTURE_HALF_EXTENT,
+            )?;
+            next.half_extent = resized.half_extents.to_array();
         }
         CaptureHandleKind::Margin { axis, positive } => {
             let a = usize::from(axis.min(2));
@@ -348,7 +341,13 @@ impl EditorCommand for SetLocalCapture {
 /// A capture grip drag in progress (an edit-world resource).
 #[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct CaptureHandleDrag {
-    drag: Option<(Entity, CaptureHandleKind, LocalCapture)>,
+    drag: Option<(
+        Entity,
+        CaptureHandleKind,
+        LocalCapture,
+        Vec3,
+        Option<regia_scene::prelude::Transform>,
+    )>,
 }
 
 impl CaptureHandleDrag {
@@ -384,41 +383,91 @@ pub fn begin_drag(world: &mut World, entity: Entity, kind: CaptureHandleKind) ->
     let Some(old) = world.get::<LocalCapture>(entity).copied() else {
         return false;
     };
+    let initial_center = center_of(world, entity);
+    let old_transform = world.get::<regia_scene::prelude::Transform>(entity).copied();
     let mut state = world.get_resource_or_insert_with(CaptureHandleDrag::default);
     if state
         .drag
         .as_ref()
-        .is_some_and(|(e, k, _)| *e == entity && *k == kind)
+        .is_some_and(|(e, k, _, _, _)| *e == entity && *k == kind)
     {
         return true;
     }
-    state.drag = Some((entity, kind, old));
+    state.drag = Some((entity, kind, old, initial_center, old_transform));
     true
 }
 
 /// Moves the dragged grip to the world point `point`, previewing on the entity. Returns whether
 /// the capture changed.
 pub fn update_drag(world: &mut World, point: Vec3) -> bool {
-    let Some((entity, kind, _)) = world.get_resource::<CaptureHandleDrag>().and_then(|d| d.drag) else {
+    update_drag_with_mode(world, point, true)
+}
+
+/// [`update_drag`] with explicit box-face resize mode: when `symmetric` is `false`, dragging a box
+/// [`CaptureHandleKind::Extent`] moves only that face (shifting the entity transform so the
+/// opposite face stays fixed); when `symmetric` is `true`, both sides resize about the initial
+/// center.
+pub fn update_drag_with_mode(world: &mut World, point: Vec3, symmetric: bool) -> bool {
+    let Some((entity, kind, old, initial_center, old_transform)) =
+        world.get_resource::<CaptureHandleDrag>().and_then(|d| d.drag)
+    else {
         return false;
     };
     let Some(current) = world.get::<LocalCapture>(entity).copied() else {
         return false;
     };
-    let Some(next) = apply_handle(&current, center_of(world, entity), kind, point) else {
+    if let CaptureHandleKind::Extent { axis, positive } = kind
+        && !symmetric
+    {
+        let initial = crate::volume_handles::BoxFrame {
+            center: initial_center,
+            rotation: regia_core::math::Quat::IDENTITY,
+            half_extents: Vec3::from_array(old.half_extent),
+        };
+        let Some(resized) = crate::volume_handles::resize_box_face(
+            initial,
+            crate::volume_handles::BoxFace { axis, positive },
+            point,
+            false,
+            MIN_CAPTURE_HALF_EXTENT,
+        ) else {
+            return false;
+        };
+        let mut next = old;
+        next.half_extent = resized.half_extents.to_array();
+        let next_transform = old_transform.map(|base| {
+            crate::volume_handles::transform_with_world_center(world, entity, base, resized.center)
+        });
+        let cur_transform = world.get::<regia_scene::prelude::Transform>(entity).copied();
+        if next == current && next_transform == cur_transform {
+            return false;
+        }
+        world.entity_mut(entity).insert(next);
+        if let Some(t) = next_transform {
+            crate::volume_handles::write_transform(world, entity, t);
+        }
+        return true;
+    }
+    let Some(next) = apply_handle(&old, initial_center, kind, point) else {
         return false;
     };
-    if next == current {
+    let cur_transform = world.get::<regia_scene::prelude::Transform>(entity).copied();
+    if next == current && cur_transform == old_transform {
         return false;
     }
     world.entity_mut(entity).insert(next);
+    if let Some(t) = old_transform
+        && cur_transform != Some(t)
+    {
+        crate::volume_handles::write_transform(world, entity, t);
+    }
     true
 }
 
 /// Ends the drag: pushes one undo entry when the capture ended different from where it started.
 /// Returns whether it did (a second end in the same frame finds no drag and does nothing).
 pub fn end_drag(world: &mut World) -> bool {
-    let Some((entity, _, old)) = world
+    let Some((entity, _, old, _, old_transform)) = world
         .get_resource_mut::<CaptureHandleDrag>()
         .and_then(|mut d| d.drag.take())
     else {
@@ -427,16 +476,28 @@ pub fn end_drag(world: &mut World) -> bool {
     let Some(new) = world.get::<LocalCapture>(entity).copied() else {
         return false;
     };
-    if new == old {
+    let new_transform = world.get::<regia_scene::prelude::Transform>(entity).copied();
+    if new == old && new_transform == old_transform {
         return false;
     }
-    world
-        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
-        .push(Box::new(SetLocalCapture {
+    let cmd: Box<dyn EditorCommand> = if new_transform != old_transform {
+        Box::new(crate::volume_handles::SetVolumeBox::reflection_capture(
+            entity,
+            old,
+            old_transform,
+            new,
+            new_transform,
+        ))
+    } else {
+        Box::new(SetLocalCapture {
             entity: entity.to_bits(),
             old,
             new,
-        }));
+        })
+    };
+    world
+        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+        .push(cmd);
     true
 }
 
@@ -456,7 +517,7 @@ pub fn viewport_input(
     // one undo step instead of an edit nothing can undo.
     let dragged = world
         .get_resource::<CaptureHandleDrag>()
-        .and_then(|d| d.drag.map(|(e, _, _)| e));
+        .and_then(|d| d.drag.map(|(e, _, _, _, _)| e));
     if dragged.is_some_and(|dragged| Some(dragged) != primary || !handles_show(world, dragged)) {
         end_drag(world);
     }
@@ -490,6 +551,7 @@ pub fn viewport_input(
     let Some(event) = crate::handles::handles(ui, view, rect, id, &shapes, &SnapSet::empty()) else {
         return false;
     };
+    let symmetric = ui.input(|i| i.modifiers.alt);
     match event.phase {
         DragPhase::Hover => {}
         DragPhase::Begin => {
@@ -498,10 +560,10 @@ pub fn viewport_input(
             }
         }
         DragPhase::Drag => {
-            update_drag(world, event.position);
+            update_drag_with_mode(world, event.position, symmetric);
         }
         DragPhase::End => {
-            update_drag(world, event.position);
+            update_drag_with_mode(world, event.position, symmetric);
             end_drag(world);
         }
     }
@@ -757,15 +819,13 @@ mod tests {
         let view = ViewCamera::of(ViewKind::Perspective, &camera);
         let (w, h) = (320usize, 240usize);
         // Only the grips: no grid, icons, bounds or outline.
-        let layout = crate::views::ViewportLayout {
-            show: ShowFlags {
-                grid: false,
-                icons: false,
-                bounds: false,
-                outline: false,
-                ..ShowFlags::default()
-            },
-            ..crate::views::ViewportLayout::default()
+        let mut layout = crate::views::ViewportLayout::default();
+        layout.display_mut(0).show = ShowFlags {
+            grid: false,
+            icons: false,
+            bounds: false,
+            outline: false,
+            ..ShowFlags::default()
         };
         let paint = |world: &World| {
             let mut frame = PaneFrame {

@@ -1,17 +1,17 @@
-# Cooked pack guide (for DO27's build-time cooker)
+# Cooked pack guide (for a partner game's build-time cooker)
 
 Status: guideline, 2026-10-08. Formats referenced here are frozen per
 `docs/specs/12-assets.md` § 4a: **nothing in this guide changes a format**; where a better layout needs a
 format change, it is listed under "Engine follow-ups" and will arrive with a migrator.
 
-The goal is DO27's "feels instant" budget: launch → branding < 1 s, menu interactive < 1 s, Ready → in
+The goal is a partner game's "feels instant" budget: launch → branding < 1 s, menu interactive < 1 s, Ready → in
 control < 1 s with no loading screen, on the minimum tier (RTX 2080 class, 8 GB VRAM, 16 GB RAM, NVMe).
 That only works if the runtime does **no decode and no re-encode**: every byte in a pak is in the form the
 GPU (or the CPU system that owns it) consumes, so a load is `mmap` → (optional lz4) → staging → GPU.
 
-## 1. What `regia cook` already does vs what DO27 must do
+## 1. What `regia cook` already does vs what a partner game must do
 
-| Step | `regia cook` / `regia_asset_pipeline` today | DO27's cooker |
+| Step | `regia cook` / `regia_asset_pipeline` today | A partner game's cooker |
 |---|---|---|
 | Texture compression | BC7 sRGB (colour), BC7 linear (ORM / masks), BC5 (normals, Z reconstructed), BC4 (single channel), full CPU mip chains, KTX2 output (`texture_compress.rs`, `ktx2_write.rs`); ASTC via vendored astcenc (`astc_compress.rs`) for Android | Run the cook for every map texture at the **authored size** (4 K) — never ship PNG/JPG for runtime use. Set usage per texture in its `.meta` (`Color`, `ColorLinear`, `NormalMap`, `Mask`). |
 | Set-piece material maps | `cook_material_maps` (mem-stream) cooks a material's maps to BC7 4 K with full mips; the renderer uploads them as `CompressedMaps` | Use it for every set piece; mem-stream measured 3.67 → 1.42 GiB GPU and 11.6 → 2.1 s load on Switchbacks. |
@@ -32,7 +32,7 @@ GPU (or the CPU system that owns it) consumes, so a load is `mmap` → (optional
 - Patches/DLC: later paks override ids (spec 12 § 5); keep ids stable across builds (the `.meta` GUID).
 
 Why per-map: the residency query (`is_resident("map:switchbacks")`) and the memory admission check
-(`render.memory_budget`) work per load set; a pak per map lets DO27 preload both alpha maps behind the menu
+(`render.memory_budget`) work per load set; a pak per map lets a partner game preload both alpha maps behind the menu
 and drop one without touching the other.
 
 ## 3. Alignment, compression, ordering
@@ -51,7 +51,7 @@ and drop one without touching the other.
   the next four; a pak in that order turns into sequential NVMe reads.
 - Full mip chains always (the streamer uploads coarse mips first; texture streaming fades finer ones in).
 
-## 4. Load sets (what DO27 declares per screen)
+## 4. Load sets (what a partner game declares per screen)
 
 Ship a list per map (RON in `base.fpak` or generated code) and define it at startup:
 
@@ -73,7 +73,7 @@ index bytes; RAM = what the CPU keeps (audio PCM or compressed stream buffers, c
 ASTC instead of BC (spec 12 § 7.1 table), same chunking. Paks are extracted from the APK on first launch;
 put map paks in Play asset packs (Tier 2) so the base APK stays small.
 
-## 6. Engine follow-ups (format changes; each needs a migrator, none is DO27's job)
+## 6. Engine follow-ups (format changes; each needs a migrator, none is a partner game's job)
 
 1. Cooked meshlet/cluster stream: shipped as separate `.fmlt` sub-assets (format v1) for `meshlets: true` meshes; folding it into `CookedMesh` is not done, and meshes without the flag still build clusters at load.
 2. ~~`PakWriteOptions::min_ratio`~~: shipped with ADR-7971 (no format change: raw and lz4 entries always

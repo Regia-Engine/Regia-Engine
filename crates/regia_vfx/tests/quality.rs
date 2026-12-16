@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! GPU checks that fail on the broken DO27 look: a hard ground cut, an unlit blob, a popping
+//! GPU checks that fail on the broken partner look: a hard ground cut, an unlit blob, a popping
 //! sort, a pink fireball, a frozen sprite, and a sub-pixel spark.
 //!
 //! Lavapipe (or any Vulkan adapter). The pool is a few thousand particles, not the desktop
@@ -67,6 +67,8 @@ fn burst(
             bounds: None,
             budget: 32,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: name.into(),
@@ -832,6 +834,8 @@ fn gallery_fireball_is_premultiplied_and_stays_in_the_fire_family() {
             bounds: None,
             budget: 64,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![fire],
     };
@@ -1421,7 +1425,7 @@ fn smoke_coverage_at(distance: f32, label: &str) -> (f32, f32) {
     (changed as f32 / px, ink / px)
 }
 
-/// The 80 m smoke (DO27's smoke_80m camera distance) keeps the look it has up close: its
+/// The 80 m smoke (a partner game's smoke_80m camera distance) keeps the look it has up close: its
 /// screen coverage, normalised by distance², stays within reach of the 20 m view. A LOD
 /// that only drops spawn rate thins the column until it vanishes at range.
 #[test]

@@ -47,7 +47,13 @@ pub fn search_kinds(query: &str, from: Option<&WireFrom>, function_doc: bool) ->
         Node::KINDS.iter().copied(),
         query,
         |k| (function_doc || *k != "Input") && accepts(k, from),
-        |k| vec![(*k).to_string()],
+        |k| {
+            let mut labels = vec![(*k).to_string()];
+            if *k == "SharedParam" {
+                labels.push(tr!("ed-matgraph-editor-shared-value", "Shared value"));
+            }
+            labels
+        },
     )
 }
 

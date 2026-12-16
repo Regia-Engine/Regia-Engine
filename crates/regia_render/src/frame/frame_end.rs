@@ -122,6 +122,14 @@ impl FrameRenderer {
             submit_stats.index_binds = binds.index;
             submit_stats.index_binds_skipped = binds.index_skipped;
             self.submission.publish(submit_stats);
+            self.encode_counters = self.encode_probe.finish(
+                &self.draw_counts,
+                draws
+                    .iter()
+                    .filter(|draw| draw.visible)
+                    .map(|draw| (draw.mesh, draw.material, draw.over)),
+                &mut self.encode_keys,
+            );
         }
         // The frame-debugger draw log (ADR-8224): a capture frame's records go to its request.
         if let Some(records) = crate::frame_stats::close_draw_log()
@@ -163,6 +171,10 @@ impl FrameRenderer {
         // ---- Eviction sweep ----
         // Every pass is encoded: deferred removals apply now, before the sweep.
         self.close_draw_window(view_pass);
+        #[cfg(debug_assertions)]
+        if !view_pass {
+            self.check_unused_pins();
+        }
         if !view_pass && (self.cache_trim_pending || self.frame_index.is_multiple_of(EVICT_SWEEP_EVERY)) {
             let pressure = std::mem::take(&mut self.cache_trim_pending);
             self.evict(now, pressure);

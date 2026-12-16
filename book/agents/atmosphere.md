@@ -15,7 +15,7 @@ airless maps use the tables on every HDR frame (there is no cheap stand-in for t
 The sun disk is drawn analytically, at least a pixel wide, with limb darkening. It is smaller
 than one sky-view texel, so it is not baked into the table. Stars are added on top of the
 lookup: at night on a planet with air, at any hour on an airless one. A sky body (Jupiter seen
-from Europa, 14° in the DO27 preset) and up to two `moons` are spheres lit by the sun, so they show the right phase; `OutdoorParams::sky_body_albedo` takes an equirectangular albedo map for
+from Europa, 14° in the partner preset) and up to two `moons` are spheres lit by the sun, so they show the right phase; `OutdoorParams::sky_body_albedo` takes an equirectangular albedo map for
 the body, and `OutdoorParams::moon_albedo` (`[Option<Arc<SkyBodyTexture>>; 2]`, one per moon in
 order) does the same for the moons. A `None` slot keeps that moon's tint, byte-identical to the
 untextured look; a `Some` map is sampled on the same path (equirectangular, longitude across,

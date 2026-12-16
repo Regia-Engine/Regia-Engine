@@ -25,15 +25,21 @@ pub struct VariantOverrideRow {
     pub path: String,
     /// The value as RON.
     pub value: String,
+    /// Ancestor local ids picking one copy of a nested prefab, outermost first (empty: all copies).
+    pub via: Vec<Guid>,
 }
 
-/// The instance root `entity` belongs to (itself or the nearest ancestor with a
-/// [`PrefabInstance`]), within a bounded walk.
-fn instance_root(world: &World, entity: Entity) -> Option<Entity> {
+/// The nearest enclosing instance root of `entity` whose prefab is a registered variant
+/// (walking past nested plain prefabs so a nested entity inside a variant shows the variant's
+/// overrides on it).
+fn variant_instance_root(world: &World, library: &PrefabLibrary, entity: Entity) -> Option<(Entity, Guid)> {
     let mut cursor = entity;
     for _ in 0..256 {
-        if world.get::<PrefabInstance>(cursor).is_some() {
-            return Some(cursor);
+        if let Some(instance) = world.get::<PrefabInstance>(cursor) {
+            let asset = instance.prefab_guid();
+            if library.variant(asset).is_some() {
+                return Some((cursor, asset));
+            }
         }
         cursor = world.get::<ChildOf>(cursor)?.parent();
     }
@@ -45,16 +51,13 @@ fn instance_root(world: &World, entity: Entity) -> Option<Entity> {
 /// instance root's own overrides are those whose target is the root's local id.
 #[must_use]
 pub fn variant_overrides(world: &World, entity: Entity, component: &str) -> Vec<VariantOverrideRow> {
-    let Some(root) = instance_root(world, entity) else {
+    let Some(library) = world.get_resource::<PrefabLibrary>() else {
         return Vec::new();
     };
-    let Some(asset) = world.get::<PrefabInstance>(root).map(PrefabInstance::prefab_guid) else {
+    let Some((root, asset)) = variant_instance_root(world, library, entity) else {
         return Vec::new();
     };
-    let Some(variant) = world
-        .get_resource::<PrefabLibrary>()
-        .and_then(|library| library.variant(asset).cloned())
-    else {
+    let Some(variant) = library.variant(asset) else {
         return Vec::new();
     };
     let target = world.get::<PrefabLink>(entity).map(PrefabLink::guid);
@@ -62,13 +65,20 @@ pub fn variant_overrides(world: &World, entity: Entity, component: &str) -> Vec<
         .edits
         .overrides
         .iter()
-        .filter(|entry| entry.component == component && target == Some(entry.target))
+        .filter(|entry| {
+            if entry.component != component || target != Some(entry.target) {
+                return false;
+            }
+            let via_u128: Vec<u128> = entry.via.iter().map(|g| g.as_u128()).collect();
+            crate::inspector::multi::entity_matches_via(world, root, entity, &via_u128)
+        })
         .map(|entry| VariantOverrideRow {
             variant: asset,
             target: entry.target,
             component: entry.component.clone(),
             path: entry.path.clone(),
             value: entry.value.get_ron().to_owned(),
+            via: entry.via.clone(),
         })
         .collect()
 }
@@ -78,7 +88,7 @@ pub fn variant_overrides(world: &World, entity: Entity, component: &str) -> Vec<
 ///
 /// # Errors
 /// `no_project`, `variant_missing` (no file under `assets/` has the id), and the errors of
-/// [`crate::prefab_variant_edit::set_variant_override`].
+/// [`crate::prefab_variant_edit::set_variant_override_via`].
 pub fn clear_variant_override(
     world: &mut World,
     row: &VariantOverrideRow,
@@ -95,12 +105,13 @@ pub fn clear_variant_override(
             message: format!("no variant file under assets/ has the id {}", row.variant),
         }
     })?;
-    crate::prefab_variant_edit::set_variant_override(
+    crate::prefab_variant_edit::set_variant_override_via(
         world,
         &path,
         row.target,
         &row.component,
         &row.path,
+        &row.via,
         None,
     )
 }

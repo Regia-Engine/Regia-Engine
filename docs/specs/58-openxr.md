@@ -51,6 +51,11 @@ binding, and the mailbox plus `XrSession::frame_paused` model it for acceptance 
 `regia_platform::xr::XrError` (no `regia_xr::error` module), and the crate also has `state`, `mailbox`, `stereo`,
 `render`, `walk`, `perf`, `formats` and `budget` modules beyond § 3.1's list. The § 10 over-budget diagnostic
 `xr_over_budget` and `auto_scale` are built (post-v0.5, `regia_xr::budget`; see the § 10 as-built note).
+The desktop loader binding built later sits behind `openxr-loader` (next paragraph) and raises `xr_no_loader`,
+`xr_no_runtime`, `xr_runtime_lost`, `xr_extension_missing`, `xr_instance_failed`, `xr_system_unavailable` and
+`xr_view_config_unavailable`.
+
+**As built (loader feature `openxr-loader`, default off).** The desktop loader binding creates an instance when a runtime and a head-mounted system are present (`openxr_backend`). It does not create a graphics session or a swapchain. `open` asks for a head-mounted system; none present is `xr_system_unavailable`. Tests of the dormant backend need no headset. `begin_session` returns `xr_unsupported` (`graphics_session` is not supported by this backend). Calls that need that session (`request_exit`, `end_session`, `wait_frame`, `begin_frame`, `locate_views`, `sync_actions`, `apply_haptic`, `end_frame`) return `xr_not_running`. `xr_gpu_interop_unavailable` stays the code for a failed GPU device share (§ 2.11) and is not the code for this gap. Hardware rows § 8.16 and § 8.17 stay unverified.
 
 **Problem.** Head-mounted displays are reached through one open standard. Regia needs a single, optional
 backend that opens an XR runtime, negotiates the graphics device with it, runs the frame loop, renders two

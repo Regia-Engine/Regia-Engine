@@ -22,6 +22,14 @@
 //! tree on it. Sounds playing when a mixdown begins or ends are not carried over (the same rule
 //! as an output resume, `docs/specs/16-audio.md` § 4): autoplaying emitters restart on the next
 //! sync, one-shots and music do not.
+//!
+//! Ambience is restarted on the job's clock instead (ADR-14742, [`MixdownAmbience`]): from
+//! [`Audio::begin_mixdown`] the ambience bed and the `.ambience.ron` files start no voice and do
+//! not advance, so the pre-roll blocks hold none of them; [`Audio::release_mixdown_ambience`]
+//! (the caller's "frame 0 is next") restarts the files from their seeds at clock 0 and lets every
+//! bed layer start from its first sample at its settled level, in the first block rendered after
+//! it. A snapshot of the live voices cannot be carried across the mixer swap, and their phase and
+//! level would depend on how long the game ran before the job, so the take would not repeat.
 
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
@@ -111,6 +119,29 @@ impl Effect for StemTapEffect {
     }
 }
 
+/// Where a mixdown's ambience stands (ADR-14742), read with [`Audio::mixdown_ambience`].
+///
+/// The ambience bed ([`crate::AmbienceBed`]) and the `.ambience.ron` files are not carried into a
+/// mixdown from the live run: their phase and level would depend on how long the game ran before
+/// it, so the take would not repeat. [`Audio::begin_mixdown`] moves to [`Self::Held`], in which
+/// they start no voice and their clocks stand still, so the pre-roll blocks hold none of them.
+/// [`Audio::release_mixdown_ambience`] (the caller's "frame 0 is next") restarts every file from
+/// its seed at clock 0 and moves to [`Self::Restart`], in which every missing bed voice starts from
+/// its first sample at its settled level. The next [`Audio::render_mixdown`] block (frame 0) and
+/// [`Audio::end_mixdown`] move back to [`Self::Live`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MixdownAmbience {
+    /// No mixdown holds the ambience: the bed and the ambience files play as usual.
+    #[default]
+    Live,
+    /// A mixdown began and its frame 0 is not next yet: no ambience voice starts and the bed
+    /// levels and the files' clocks stand still.
+    Held,
+    /// Frame 0 is next: missing ambience voices start from their first sample at their settled
+    /// level, until the next [`Audio::render_mixdown`] renders frame 0's block.
+    Restart,
+}
+
 /// A running mixdown.
 pub(super) struct MixdownState {
     settings: MixdownSettings,
@@ -122,7 +153,8 @@ impl Audio {
     /// output aside and rebuilds the buses on a fresh offline mixer with the stem taps. Every
     /// voice playing now ends. `Err` (and nothing changes) when a mixdown already runs, the rate
     /// is outside [`MIXDOWN_SAMPLE_RATES`], a stem names no bus, or a stem is listed twice. A
-    /// suspended output does not refuse it; it stays suspended through the take.
+    /// suspended output does not refuse it; it stays suspended through the take. The ambience is
+    /// held ([`MixdownAmbience::Held`]) until [`Audio::release_mixdown_ambience`].
     pub fn begin_mixdown(&mut self, settings: &MixdownSettings) -> Result<(), AudioError> {
         self.check_mixdown(settings)?;
         let taps: Vec<(String, StemTap)> = settings
@@ -160,6 +192,7 @@ impl Audio {
             settings: settings.clone(),
             taps: taps.into_iter().map(|(_, tap)| tap).collect(),
         });
+        self.mixdown_ambience = MixdownAmbience::Held;
         tracing::debug!(
             target: "regia_audio",
             sample_rate = settings.sample_rate,
@@ -194,7 +227,31 @@ impl Audio {
         }
         let mix = self.render_offline(frames)?;
         let stems = taps.iter().map(|tap| tap.take_interleaved(frames)).collect();
+        // The restarted ambience voices started at this block's first sample.
+        if self.mixdown_ambience == MixdownAmbience::Restart {
+            self.mixdown_ambience = MixdownAmbience::Live;
+        }
         Ok(MixdownBlock { mix, stems })
+    }
+
+    /// Ends the running mixdown's ambience hold: frame 0's block is the next one
+    /// [`Audio::render_mixdown`] renders (ADR-14742). Every playing `.ambience.ron` restarts from
+    /// its seed at clock 0 with its bed at its settled level, and until that block is rendered the
+    /// ambience systems start each missing bed voice from its first sample at its settled level.
+    /// Returns `false` (and changes nothing) when no mixdown runs or its ambience was already
+    /// released.
+    pub fn release_mixdown_ambience(&mut self) -> bool {
+        if self.mixdown.is_none() || self.mixdown_ambience != MixdownAmbience::Held {
+            return false;
+        }
+        self.restart_ambience_files();
+        self.mixdown_ambience = MixdownAmbience::Restart;
+        true
+    }
+
+    /// Where the running mixdown's ambience stands ([`MixdownAmbience::Live`] without a mixdown).
+    pub fn mixdown_ambience(&self) -> MixdownAmbience {
+        self.mixdown_ambience
     }
 
     /// Ends the running mixdown: drops its mixer, puts the output it set aside back and rebuilds
@@ -205,6 +262,7 @@ impl Audio {
     /// [`Audio::resume_output`] otherwise rebuilds the buses.
     pub fn end_mixdown(&mut self) -> bool {
         self.skip_next_tick = false;
+        self.mixdown_ambience = MixdownAmbience::Live;
         if self.mixdown.take().is_none() {
             return false;
         }

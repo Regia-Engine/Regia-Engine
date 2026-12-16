@@ -8,6 +8,7 @@
 //! process-wide singleton, no GPU device, and no doc, script or registry that names its binary.
 
 mod audit3_regressions;
+mod change_tick_propagation;
 mod cloth_spec55;
 mod concurrency_1103;
 mod contract_queries;

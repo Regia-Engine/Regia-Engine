@@ -12,8 +12,11 @@
 //!   loss its quality tracker measured (`crate::quality`, ADR-8182).
 //! * The client keeps its estimate of the server tick with an NTP-style clock filter
 //!   (`ClockFilter`, RFC 5905 § 10): of the last [`CLOCK_FILTER_SAMPLES`] tick syncs the one with
-//!   the smallest delay sets the offset, and the estimate is never moved backward; it slews by up
-//!   to [`CLOCK_SLEW`] and steps forward only over [`CLOCK_STEP_TICKS`] ticks (a counted resync).
+//!   the smallest delay sets the offset; it slews by up to [`CLOCK_SLEW`] and steps forward only
+//!   over [`CLOCK_STEP_TICKS`] ticks (a counted resync). It steps backward only after the tick
+//!   syncs fell silent (a server that stopped ticking and carried on from where it stopped): once
+//!   the window holds only syncs from after the silence and the target is more than
+//!   [`CLOCK_STEP_TICKS`] behind, the estimate steps back to it (a counted step back).
 //! * The client steers its input lead from the reported margin (`LeadController`): the target is
 //!   a p5 margin of at least [`TARGET_MARGIN_TICKS`]; a deficit raises the lead at once, a calm
 //!   [`LEAD_CALM_MS`] lowers it by one, and the lead stays inside the server's input buffer.
@@ -167,6 +170,10 @@ pub struct InputTiming {
     /// datagram per tick (`tick::InputCadence`), else 1; 0 before the first input.
     #[serde(default)]
     pub input_send_interval: u32,
+    /// Tick syncs that re-anchored the estimate because the server skipped ticks
+    /// (`NetClient::clock_reanchors`, ADR-14597).
+    #[serde(default)]
+    pub clock_reanchors: u64,
 }
 
 fn clamp_i16(v: i32) -> i16 {
@@ -404,8 +411,26 @@ impl LossMeter {
 /// `tick * tick_ms - arrival`: queueing and jitter only ever make a sync arrive later, so the
 /// largest sample of the window is the one with the smallest delay (the RFC 5905 § 10 clock filter
 /// choice, for one-way samples). The target offset is that sample plus the one-way delay. The
-/// presented estimate moves toward the target at `1 +- CLOCK_SLEW` times the local clock, so it
-/// never runs backward; a target more than [`CLOCK_STEP_TICKS`] ahead steps forward at once.
+/// presented estimate moves toward the target at `1 +- CLOCK_SLEW` times the local clock, so
+/// between syncs it never runs backward; a target more than [`CLOCK_STEP_TICKS`] ahead steps
+/// forward at once.
+///
+/// A target more than [`CLOCK_STEP_TICKS`] behind steps back at once only after a server silence:
+/// a sync gap that persists while the client is polling (sync gap minus local poll gap) longer
+/// than the gap before it plus [`CLOCK_STEP_TICKS`] ticks. A server that stops ticking sends no
+/// syncs and carries on from the tick it stopped at, so its clock fell behind by at most the
+/// silence; at 5 % the estimate took twenty times the silence to come back. The step is allowed
+/// for the [`CLOCK_FILTER_SAMPLES`] syncs from the one that ended the silence (the window needs
+/// that many to forget the syncs from before it), by at most the silence plus the step, only
+/// while the one-way delay has grown by at most half a step since the sync before the silence,
+/// and only while the post-silence syncs hold a steady offset (best minus first post-silence
+/// sample at most one step). Syncs queued during a client poll stall arrive in a burst at the
+/// same local instant and coalesce into one sample (keeping the least delayed sync of that poll
+/// without evicting pre-stall samples or clobbering the remembered sync spacing); queued bursts
+/// draining faster than real time across polls fail the steady-offset check. Syncs that only
+/// arrive later (a queue on the way down) still slew back: a queue that delays the syncs delays
+/// the client's acknowledgments with them, so the round trip grows by the queue, while a server
+/// that stopped ticking leaves the round trip as it was (ADR-14458, ADR-15913).
 #[derive(Debug, Clone)]
 pub(crate) struct ClockFilter {
     tick_ms: f64,
@@ -414,6 +439,23 @@ pub(crate) struct ClockFilter {
     base_at: f64,
     base_value: f64,
     resyncs: u64,
+    /// Backward steps after a silence of the syncs.
+    steps_back: u64,
+    /// Local arrival of the latest sync and the gap before it, milliseconds.
+    last_sync_ms: Option<f64>,
+    last_gap_ms: Option<f64>,
+    /// After a silence: the syncs (counting down) that may still step back, and the silence,
+    /// milliseconds.
+    back_syncs: usize,
+    silence_ms: f64,
+    /// The one-way delay passed with the latest sync, and with the sync before the latest
+    /// silence, milliseconds.
+    last_one_way: f64,
+    silence_one_way: f64,
+    /// First sample (`tick * tick_ms - now`) received after the latest silence, milliseconds
+    /// (ADR-15913). A draining burst of queued syncs advances server time faster than local time,
+    /// raising `best` past this sample by more than a step.
+    silence_first_sample: f64,
     /// The one-way delay of the latest anchor or step, milliseconds (ADR-11505).
     anchor_one_way: f64,
     /// The estimate is more than a tick ahead because the one-way delay it was anchored with has
@@ -430,6 +472,14 @@ impl ClockFilter {
             base_at: 0.0,
             base_value: 0.0,
             resyncs: 0,
+            steps_back: 0,
+            last_sync_ms: None,
+            last_gap_ms: None,
+            back_syncs: 0,
+            silence_ms: 0.0,
+            last_one_way: 0.0,
+            silence_one_way: 0.0,
+            silence_first_sample: 0.0,
             anchor_one_way: 0.0,
             fast_back: false,
         }
@@ -438,6 +488,11 @@ impl ClockFilter {
     /// Forward steps over [`CLOCK_STEP_TICKS`] after the warm-up.
     pub(crate) fn resyncs(&self) -> u64 {
         self.resyncs
+    }
+
+    /// Backward steps over [`CLOCK_STEP_TICKS`] after a silence of the syncs.
+    pub(crate) fn steps_back(&self) -> u64 {
+        self.steps_back
     }
 
     /// Presented server time, milliseconds, at local `now_ms`; `None` before the first sample.
@@ -472,6 +527,11 @@ impl ClockFilter {
         self.target = Some(value - at);
         self.base_at = at;
         self.base_value = value;
+        self.last_sync_ms = None;
+        self.last_gap_ms = None;
+        self.back_syncs = 0;
+        self.silence_first_sample = 0.0;
+        self.fast_back = false;
     }
 
     /// Estimated server tick at `now_ms` (the tick an input sent now arrives in).
@@ -481,17 +541,71 @@ impl ClockFilter {
     }
 
     /// Takes one tick sync: server tick `tick` arrived at local `now_ms`, with `one_way_ms` the
-    /// current one-way delay estimate.
+    /// current one-way delay estimate (assuming continuous polling).
     pub(crate) fn on_sync(&mut self, tick: u64, now_ms: u64, one_way_ms: f64) {
+        self.on_sync_with_poll_gap(tick, now_ms, one_way_ms, 0);
+    }
+
+    /// Takes one tick sync after a local polling gap of `poll_gap_ms` milliseconds (ADR-15913).
+    ///
+    /// A gap spent without polling the socket (`poll_gap_ms`) belongs to the client, not a silent
+    /// server, so it is subtracted from the sync gap before checking for a server silence and
+    /// preserves the remembered sync spacing. Multiple syncs read at the same `now_ms` (a burst
+    /// drained from an unread socket) coalesce into the latest window slot, keeping the least
+    /// delayed sync of that poll without evicting pre-stall samples or advancing the silence
+    /// countdown.
+    pub(crate) fn on_sync_with_poll_gap(
+        &mut self,
+        tick: u64,
+        now_ms: u64,
+        one_way_ms: f64,
+        poll_gap_ms: u64,
+    ) {
         let now = now_ms as f64;
-        let warming_up = self.samples.len() < CLOCK_FILTER_SAMPLES;
-        if !warming_up {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(tick as f64 * self.tick_ms - now);
-        let best = self.samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let target = best + one_way_ms.max(0.0);
+        let step = CLOCK_STEP_TICKS as f64 * self.tick_ms;
         let one_way = one_way_ms.max(0.0);
+        let sample = tick as f64 * self.tick_ms - now;
+        let warming_up = self.samples.len() < CLOCK_FILTER_SAMPLES;
+        let same_poll = self.last_sync_ms.is_some_and(|last| now <= last) && !self.samples.is_empty();
+        let mut armed = false;
+        if same_poll {
+            if let Some(back) = self.samples.back_mut() {
+                *back = back.max(sample);
+            }
+        } else {
+            if let Some(last) = self.last_sync_ms {
+                let gap = (now - last).max(0.0);
+                let poll_gap = poll_gap_ms as f64;
+                let server_gap = (gap - poll_gap).max(0.0);
+                let client_stalled = self.last_gap_ms.is_some_and(|before| poll_gap > before + step);
+                if let Some(before) = self.last_gap_ms
+                    && server_gap > before + step
+                {
+                    self.back_syncs = CLOCK_FILTER_SAMPLES;
+                    self.silence_ms = server_gap;
+                    self.silence_one_way = self.last_one_way;
+                    self.silence_first_sample = sample;
+                }
+                if !client_stalled {
+                    self.last_gap_ms = Some(gap);
+                }
+            }
+            self.last_sync_ms = Some(now);
+            armed = self.back_syncs > 0;
+            self.back_syncs = self.back_syncs.saturating_sub(1);
+            if !warming_up {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(sample);
+        }
+        self.last_one_way = one_way;
+        let best = self.samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // A path that slowed (the round trip grew with the syncs' delay) is not a server that
+        // fell behind; neither is a draining burst of queued syncs whose offset climbs faster
+        // than real time across the post-silence window.
+        let may_step_back =
+            armed && one_way - self.silence_one_way <= step / 2.0 && best - self.silence_first_sample <= step;
+        let target = best + one_way;
         let Some(current) = self.server_ms(now_ms) else {
             self.target = Some(target);
             self.base_at = now;
@@ -502,7 +616,7 @@ impl ClockFilter {
         self.base_at = now;
         self.base_value = current;
         let ahead = now + target - current;
-        let step = CLOCK_STEP_TICKS as f64 * self.tick_ms;
+        let mut stepped_back = false;
         if warming_up && ahead > 0.0 {
             // The first samples anchor the clock: the accept carries no delay estimate.
             self.base_value = now + target;
@@ -511,11 +625,18 @@ impl ClockFilter {
             self.base_value = now + target;
             self.anchor_one_way = one_way;
             self.resyncs += 1;
+        } else if !warming_up && may_step_back && -ahead > step && -ahead <= self.silence_ms + step {
+            // The server's clock fell behind while its syncs were silent: meet it at once.
+            self.base_value = now + target;
+            self.anchor_one_way = one_way;
+            self.steps_back += 1;
+            self.back_syncs = 0;
+            stepped_back = true;
         }
         // An anchor on a round trip that waited in a queue (a thin uplink's connect) put the
         // estimate ahead by that wait: once the delay has fallen, the estimate comes back at half
         // speed instead of 5 % (ADR-11505). Syncs that only arrive later slew as before.
-        self.fast_back = -ahead > self.tick_ms && self.anchor_one_way - one_way > step;
+        self.fast_back = !stepped_back && -ahead > self.tick_ms && self.anchor_one_way - one_way > step;
         self.target = Some(target);
     }
 }
@@ -966,6 +1087,160 @@ mod tests {
         let v1 = c2.server_ms(at + 2_100).expect("anchored");
         assert!((95.0 - 1e-9..=100.0).contains(&(v1 - v0)), "{}", v1 - v0);
         assert_eq!(c2.resyncs(), 0);
+        assert_eq!(c2.steps_back(), 0);
+    }
+
+    /// A filter fed 60 Hz syncs every 250 ms for four seconds, then a silence of `silence_ms`
+    /// after which the server runs `behind_ms` short of where it would have been, with a whole
+    /// filter window of its syncs (the filter keeps the least delayed of the last 8, so the
+    /// estimate can only learn of the shorter clock once the window holds nothing older), passed
+    /// with a one-way delay of `one_way_ms`. Returns the filter, the local time of the last sync
+    /// and the server time it reported.
+    fn after_silence(silence_ms: u64, behind_ms: u64, one_way_ms: f64) -> (ClockFilter, u64, f64) {
+        let mut c = ClockFilter::new(60);
+        let mut now = 0;
+        for _ in 0..16 {
+            c.on_sync(now * 60 / 1000, now, 0.0);
+            now += 250;
+        }
+        now += silence_ms - 250;
+        let mut server = 0.0;
+        for j in 0..CLOCK_FILTER_SAMPLES as u64 {
+            let t = now + 250 * j;
+            let tick = (t - behind_ms) * 60 / 1000;
+            c.on_sync(tick, t, one_way_ms);
+            server = tick as f64 * 1000.0 / 60.0;
+        }
+        (c, now + 250 * (CLOCK_FILTER_SAMPLES as u64 - 1), server)
+    }
+
+    #[test]
+    fn the_clock_steps_back_once_after_a_silence_and_at_most_by_it() {
+        // The server stalled one second and skipped the ticks: one step back, onto its tick.
+        let (mut c, now, server) = after_silence(1_250, 1_000, 0.0);
+        assert_eq!(c.steps_back(), 1);
+        let off = c.server_ms(now).expect("anchored") - server;
+        assert!(off.abs() <= 1000.0 / 60.0, "{off} ms off");
+        // Later syncs from the running server keep it there and step no more.
+        let mut last = c.server_ms(now).expect("anchored");
+        for j in 1..=16 {
+            let t = now + 250 * j;
+            c.on_sync((t - 1_000) * 60 / 1000, t, 0.0);
+            let v = c.server_ms(t).expect("anchored");
+            assert!(v >= last, "{v} after {last}");
+            last = v;
+        }
+        assert_eq!((c.steps_back(), c.resyncs()), (1, 0));
+        // A server further behind than its silence explains is slewed toward, never stepped to.
+        let (c, _, _) = after_silence(1_250, 3_000, 0.0);
+        assert_eq!(c.steps_back(), 0);
+        // Behind by less than the step threshold: the slew handles it.
+        let (c, _, _) = after_silence(1_250, 100, 0.0);
+        assert_eq!(c.steps_back(), 0);
+        // A one-second queue on the way down delays every sync from its onset and the client's
+        // acknowledgments with them: the round trip grows by the queue, so it is no silence of a
+        // server that fell behind, and the estimate slews.
+        let (c, _, _) = after_silence(1_250, 1_000, 500.0);
+        assert_eq!(c.steps_back(), 0);
+        // The same shortfall with no silence (regular syncs) is slewed too.
+        let mut c = ClockFilter::new(60);
+        for i in 0..16u64 {
+            c.on_sync(i * 15, i * 250, 0.0);
+        }
+        for i in 16..40u64 {
+            let t = i * 250;
+            c.on_sync((t - 1_000) * 60 / 1000, t, 0.0);
+        }
+        assert_eq!(c.steps_back(), 0);
+    }
+
+    #[test]
+    fn a_client_stall_burst_coalesces_without_stepping_back_or_resyncing() {
+        for poll_gap_ms in [0u64, 5_000] {
+            let mut c = ClockFilter::new(60);
+            for i in 0..16u64 {
+                c.on_sync_with_poll_gap(i * 15, i * 250, 0.0, 5);
+            }
+            // Client stops polling for 5 s; 20 queued syncs (ticks for 4000..=8750 ms) drain in
+            // one poll at now = 8750 ms.
+            let resume_ms = 3_750 + 5_000;
+            for j in 1..=20u64 {
+                let sent_ms = 3_750 + j * 250;
+                c.on_sync_with_poll_gap(sent_ms * 60 / 1000, resume_ms, 0.0, poll_gap_ms);
+            }
+            assert_eq!(c.steps_back(), 0, "poll_gap={poll_gap_ms}");
+            assert_eq!(c.resyncs(), 0, "poll_gap={poll_gap_ms}");
+            let expected = resume_ms * 60 / 1000;
+            assert!(
+                c.tick(resume_ms).abs_diff(expected) <= 1,
+                "poll_gap={poll_gap_ms}: est={} expected={expected}",
+                c.tick(resume_ms)
+            );
+            // Normal syncs resume; the remembered cadence was not overwritten with 0 or 5000 ms,
+            // so a real server silence afterward still steps back once.
+            for j in 1..=8u64 {
+                let t = resume_ms + j * 250;
+                c.on_sync_with_poll_gap(t * 60 / 1000, t, 0.0, 16);
+            }
+            assert_eq!((c.steps_back(), c.resyncs()), (0, 0));
+            let silent_end = resume_ms + 8 * 250 + 1_250;
+            for j in 0..CLOCK_FILTER_SAMPLES as u64 {
+                let t = silent_end + j * 250;
+                c.on_sync_with_poll_gap((t - 1_000) * 60 / 1000, t, 0.0, 16);
+            }
+            assert_eq!(
+                (c.steps_back(), c.resyncs()),
+                (1, 0),
+                "poll_gap={poll_gap_ms}: real server silence after a client stall still steps back once"
+            );
+        }
+    }
+
+    #[test]
+    fn a_draining_sync_burst_across_polls_does_not_step_back() {
+        let mut c = ClockFilter::new(60);
+        for i in 0..16u64 {
+            c.on_sync_with_poll_gap(i * 15, i * 250, 0.0, 5);
+        }
+        // A network queue holds 12 syncs for 3 s while the client keeps polling every 5 ms, then
+        // releases them 5 ms apart (server ticks advance 250 ms per packet while local time
+        // advances 5 ms).
+        let burst_start = 3_750 + 3_000;
+        for j in 1..=12u64 {
+            let sent_ms = 3_750 + j * 250;
+            let now = burst_start + (j - 1) * 5;
+            c.on_sync_with_poll_gap(sent_ms * 60 / 1000, now, 0.0, 5);
+        }
+        assert_eq!(c.steps_back(), 0);
+        assert_eq!(c.resyncs(), 0);
+        let end_now = burst_start + 11 * 5;
+        let expected = end_now * 60 / 1000;
+        assert!(
+            c.tick(end_now).abs_diff(expected) <= 4,
+            "est={} expected={expected}",
+            c.tick(end_now)
+        );
+    }
+
+    #[test]
+    fn a_client_poll_gap_does_not_arm_a_server_silence_step_back() {
+        let run = |poll_gap_ms: u64| {
+            let mut c = ClockFilter::new(60);
+            for i in 0..16u64 {
+                c.on_sync_with_poll_gap(i * 15, i * 250, 0.0, 16);
+            }
+            let resume = 3_750 + 1_250;
+            for j in 0..CLOCK_FILTER_SAMPLES as u64 {
+                let t = resume + j * 250;
+                let gap = if j == 0 { poll_gap_ms } else { 16 };
+                c.on_sync_with_poll_gap((t - 1_000) * 60 / 1000, t, 0.0, gap);
+            }
+            c.steps_back()
+        };
+        // Normal 16 ms polling during a 1250 ms server silence steps back once.
+        assert_eq!(run(16), 1);
+        // The same gap spent without polling the client socket does not arm a step-back.
+        assert_eq!(run(1_250), 0);
     }
 
     fn fb(p5: i32, newest: u64, late: u64) -> LinkFeedback {

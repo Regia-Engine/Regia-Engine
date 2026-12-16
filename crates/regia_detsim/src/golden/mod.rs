@@ -1,18 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/trace_harness.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt. Taken: the shape of DO27's libm-1000 check (run fixed inputs for N ticks, fingerprint the
-// f32 bit patterns of the state, compare with a committed `key=value` hash line) and `resample_zoh`
-// (zero-order hold of an input trace onto sim ticks). Named issues, each a change:
-//   1. One committed final hash says only *that* a run drifted. A golden now keeps one hash per tick of
-//      the reference target, so a report names the first diverging tick (plan row F-02).
-//   2. The fingerprint was a hex string of six named fields. It is an FNV-1a 64 over every hashed word,
-//      with NaNs folded to one pattern (x86-64 and aarch64 produce different NaN payloads), and a field
-//      log on demand so a live comparison names the fields that moved.
-//   3. The hover step, its parameters and the fixture paths belong to the game (plan row S-07); the
-//      scenario is the `DetScenario` trait, and a game registers its own.
-//   4. `resample_zoh` takes any sample type with a time accessor and returns no ticks for an empty trace
-//      instead of asserting.
-//   5. One committed hash per target (`hash.<arch>-<os>=`), not one for every OS.
 
 //! Deterministic golden harness: seed, N ticks, a hash per tick, a committed hash per target
 //! (ADR-8046, plan row F-02).

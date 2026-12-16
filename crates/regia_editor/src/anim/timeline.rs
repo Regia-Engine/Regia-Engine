@@ -1465,6 +1465,7 @@ mod tests {
                 time,
                 name: name.into(),
                 payload: None,
+                duration: None,
             });
         }
         let t = Timeline::from_clip(&clip, None);

@@ -27,7 +27,7 @@ use crate::geom::tris::{GroundHit, LayeredGroundParams, StaticTriSet};
 use crate::hash::{Mix, StateHash};
 use crate::query::floor::{
     FloorBodyPolicy, FloorHitId, FloorHolePolicy, FloorKind, FloorLayerMode, FloorQuery, FloorRule,
-    FloorSample, FloorTiePolicy, FloorUnderRule,
+    FloorSample, FloorTiePolicy, FloorUnderRule, SurfaceTag,
 };
 use crate::query::terrain_ray::{RayMarchParams, march_step_bisect, normalize_ray_segment, terrain_entry};
 use crate::query::unified::{BodyFloorProbe, BodyQueryBackend, BodyTypeMask, probe_body_floors};
@@ -515,7 +515,9 @@ struct SelectedFloor {
 ///      within `reach` lies at or above that base height) and the point is outside every hole;
 ///    - the highest static floor at or below `reach` replaces the candidate when its height is `>= th`,
 ///      so static floors win equal-height ties (equal heights between static floors go to the
-///      smallest triangle id);
+///      smallest triangle id). With no tag slice this is [`StaticTriSet::highest_floor_hit`].
+///      With a slice, a triangle whose [`SurfaceTag`] does not support is omitted and the same
+///      highest-height then smallest-id tie break runs on the rest;
 ///    - without a candidate, a heightfield height `th` with `y < min(low_y, th) - lost_depth` makes
 ///      the terrain the floor (lost-depth recovery), where `low_y` is the lowest static triangle;
 ///    - otherwise the selection is free fall.
@@ -559,6 +561,18 @@ struct SelectedFloor {
 /// terrain height outside holes, and the march ends without an entry once a sample that is not below
 /// is under the terrain height (the segment entered the ground through a hole). The ray wrappers
 /// first normalize the direction in the order written on [`RayMarchParams`].
+///
+/// **Surface tags.** [`LayeredGround::with_surface_tags`] attaches a slice indexed by dense
+/// triangle id. A missing or short entry is [`SurfaceTag::Ground`]`(0)`, which supports.
+/// [`SurfaceTag::Opening`] does not support and is skipped by floor selection. [`SurfaceTag::Hazard`]
+/// supports; the id is stored and no damage is applied. With the slice absent, floor selection
+/// calls [`StaticTriSet::highest_floor_hit`] and the parameterized candidate loop is unchanged.
+/// [`LayeredGround::fingerprint`] mixes the slice only when it is `Some`.
+///
+/// **Ceiling limit.** [`LayeredGround::with_ceiling_gap`] stores an optional gap in metres between
+/// the body origin and the ceiling. Hover sampling subtracts that gap from
+/// [`FloorQuery::ceiling_over`] when both the gap and the ceiling height are finite. `None` does
+/// not query a ceiling and does not change the controller. The gap is not part of the fingerprint.
 pub struct LayeredGround<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized = StaticTriSet> {
     terrain: &'a T,
     surfaces: Option<&'a StaticTriSet>,
@@ -568,6 +582,10 @@ pub struct LayeredGround<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized = S
     bodies: Option<&'a dyn BodyQueryBackend>,
     mode: Mode,
     policy: LayeredPolicy,
+    /// Per-triangle tags. `None` leaves every floor query on the untagged path.
+    tags: Option<&'a [SurfaceTag]>,
+    /// Metres kept between a hover body origin and a ceiling. `None` disables the clamp.
+    ceiling_gap: Option<f32>,
 }
 
 impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> Clone for LayeredGround<'_, T, I> {
@@ -592,6 +610,8 @@ impl<T: TerrainHeight + ?Sized + core::fmt::Debug, I: TriIndex + ?Sized + core::
             .field("has_bodies", &self.bodies.is_some())
             .field("mode", &self.mode)
             .field("policy", &self.policy)
+            .field("surface_tags", &self.tags.map(|tags| tags.len()))
+            .field("ceiling_gap", &self.ceiling_gap)
             .finish()
     }
 }
@@ -610,6 +630,8 @@ impl<'a, T: TerrainHeight + ?Sized> LayeredGround<'a, T, StaticTriSet> {
             bodies: None,
             mode: Mode::Strict,
             policy: LayeredPolicy::REGIA,
+            tags: None,
+            ceiling_gap: None,
         }
     }
 
@@ -626,6 +648,8 @@ impl<'a, T: TerrainHeight + ?Sized> LayeredGround<'a, T, StaticTriSet> {
             bodies: None,
             mode: Mode::Strict,
             policy: LayeredPolicy::REGIA,
+            tags: None,
+            ceiling_gap: None,
         }
     }
 }
@@ -650,7 +674,47 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
             bodies: None,
             mode: Mode::Strict,
             policy: LayeredPolicy::REGIA,
+            tags: None,
+            ceiling_gap: None,
         }
+    }
+
+    /// Attach per-triangle [`SurfaceTag`] values indexed by dense triangle id.
+    ///
+    /// Entries past the slice, and every triangle when this is not called, are untagged ground.
+    /// The slice is not copied. Floor selection skips tags that do not support only while the
+    /// slice is attached.
+    #[inline]
+    #[must_use]
+    pub fn with_surface_tags(mut self, tags: &'a [SurfaceTag]) -> Self {
+        self.tags = Some(tags);
+        self
+    }
+
+    /// Keep `gap` metres between a hover body origin and a ceiling.
+    ///
+    /// `gap` of `0.0` allows the origin to meet the ceiling. A non-finite gap is stored and then
+    /// ignored by hover sampling, which requires a finite gap and a finite ceiling height.
+    /// Omitting this leaves the hover controller's vertical step unchanged.
+    #[inline]
+    #[must_use]
+    pub fn with_ceiling_gap(mut self, gap: f32) -> Self {
+        self.ceiling_gap = Some(gap);
+        self
+    }
+
+    /// The attached tag slice, if any.
+    #[inline]
+    #[must_use]
+    pub fn surface_tags(&self) -> Option<&'a [SurfaceTag]> {
+        self.tags
+    }
+
+    /// The hover ceiling gap in metres, if a ceiling clamp was requested.
+    #[inline]
+    #[must_use]
+    pub fn ceiling_gap(&self) -> Option<f32> {
+        self.ceiling_gap
     }
 
     /// Configure the parameterized [`FloorUnderRule`] used by [`FloorQuery::floor_under`].
@@ -721,10 +785,21 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
     }
 
     /// Combine a terrain fingerprint with the attached static triangle set's fingerprint (if any).
+    ///
+    /// A tag slice is mixed after that pair, and only when the slice is `Some`, so an untagged
+    /// ground keeps the historical fingerprint. The ceiling gap is a query option and is not mixed.
     #[inline]
     #[must_use]
     pub fn fingerprint(&self, terrain_fp: u64) -> u64 {
-        combine_fingerprints(terrain_fp, self.surfaces.map(StaticTriSet::fingerprint))
+        let mut hash = combine_fingerprints(terrain_fp, self.surfaces.map(StaticTriSet::fingerprint));
+        if let Some(tags) = self.tags {
+            hash = fnv1a_extend(hash, &[2u8]);
+            hash = fnv1a_extend(hash, &(tags.len() as u64).to_le_bytes());
+            for tag in tags {
+                hash = fnv1a_extend(hash, &tag.fingerprint_bytes());
+            }
+        }
+        hash
     }
 
     /// The attached static set when the layered rules apply to it: `None` when nothing is attached,
@@ -752,6 +827,143 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
                 s.highest_floor_hit_with(&IndexRef(idx), x, z, reach, &mut scratch)
             }
         }
+    }
+
+    /// Highest supporting floor at or below `reach`.
+    ///
+    /// With no tag slice, or when every in-reach hit supports, this is [`Self::highest_floor_hit`].
+    /// Otherwise openings are dropped and the remaining hits use the same tie break: higher height,
+    /// then smaller triangle id. A triangle height is at least its lowest vertex, so the
+    /// `lo[1] > reach` reject inside `highest_floor_hit` drops the same hits as `h > reach`.
+    fn highest_support_hit(
+        &self,
+        s: &StaticTriSet,
+        x: f32,
+        z: f32,
+        reach: f32,
+    ) -> Option<(f32, [f32; 3], u32)> {
+        if self.tags.is_none() {
+            return self.highest_floor_hit(s, x, z, reach);
+        }
+        let mut hits = Vec::new();
+        self.floor_hits_at(s, x, z, &mut hits);
+        let blocked = hits
+            .iter()
+            .any(|&(height, _, id)| height <= reach && !self.tri_tag(id).supports());
+        if !blocked {
+            return self.highest_floor_hit(s, x, z, reach);
+        }
+        let mut best: Option<(f32, [f32; 3], u32)> = None;
+        for &(height, normal, id) in &hits {
+            if height > reach || !self.tri_tag(id).supports() {
+                continue;
+            }
+            let take = match best {
+                None => true,
+                Some((best_h, _, best_id)) => height > best_h || (height == best_h && id < best_id),
+            };
+            if take {
+                best = Some((height, normal, id));
+            }
+        }
+        best
+    }
+
+    fn tri_tag(&self, id: u32) -> SurfaceTag {
+        match self.tags {
+            None => SurfaceTag::Ground(0),
+            Some(tags) => tags.get(id as usize).copied().unwrap_or(SurfaceTag::Ground(0)),
+        }
+    }
+
+    fn tag_for_hit(&self, hit_id: FloorHitId) -> SurfaceTag {
+        match hit_id {
+            FloorHitId::Triangle(id) => self.tri_tag(id),
+            FloorHitId::Body(id) => self
+                .bodies
+                .map(|backend| backend.floor_motion(id).tag)
+                .filter(|tag| !tag.is_untagged())
+                .unwrap_or(SurfaceTag::Ground(0)),
+            FloorHitId::Terrain | FloorHitId::Support(_) => SurfaceTag::Ground(0),
+        }
+    }
+
+    /// Tag, vertical centre-of-mass rise (m/s) and optional ceiling limit (m) for `sample`.
+    ///
+    /// Rise is `0` unless the sample is a body floor. The ceiling limit is `None` unless a finite
+    /// gap was set and [`FloorQuery::ceiling_over`] returns a finite height. Untagged ground with
+    /// no gap and no body hit returns `(Ground(0), 0, None)`.
+    pub(crate) fn hover_annotation(
+        &self,
+        sample: &FloorSample,
+        pos: [f32; 3],
+    ) -> (SurfaceTag, f32, Option<f32>) {
+        let mut tag = self.tag_for_hit(sample.hit_id);
+        let mut rise = 0.0;
+        if let FloorHitId::Body(id) = sample.hit_id
+            && let Some(backend) = self.bodies
+        {
+            let motion = backend.floor_motion(id);
+            rise = motion.linear[1];
+            if !motion.tag.is_untagged() {
+                tag = motion.tag;
+            }
+        }
+        (tag, rise, self.ceiling_limit([pos[0], pos[2]], pos[1]))
+    }
+
+    /// Body-origin ceiling, `ceiling_over - gap`, or `None` when the clamp is off or not finite.
+    pub(crate) fn ceiling_limit(&self, xz: [f32; 2], y: f32) -> Option<f32> {
+        let gap = self.ceiling_gap.filter(|gap| gap.is_finite())?;
+        let ceiling = self.ceiling_over(xz, y)?;
+        let limit = ceiling - gap;
+        limit.is_finite().then_some(limit)
+    }
+
+    /// Whether the highest in-reach floor triangle, including openings, is an opening.
+    ///
+    /// `None` tags return `false` without a triangle scan. The winning triangle is the greatest
+    /// height at or below `pos[1] + step_up`, then the smallest id.
+    pub(crate) fn opening_in_reach(&self, pos: [f32; 3]) -> bool {
+        if self.tags.is_none() {
+            return false;
+        }
+        let Some(surfaces) = self.layered_surfaces() else {
+            return false;
+        };
+        let reach = pos[1] + self.params.step_up;
+        let mut hits = Vec::new();
+        self.floor_hits_at(surfaces, pos[0], pos[2], &mut hits);
+        let mut best: Option<(f32, u32)> = None;
+        for &(height, _, id) in &hits {
+            if height > reach {
+                continue;
+            }
+            let take = match best {
+                None => true,
+                Some((best_h, best_id)) => height > best_h || (height == best_h && id < best_id),
+            };
+            if take {
+                best = Some((height, id));
+            }
+        }
+        best.is_some_and(|(_, id)| self.tri_tag(id) == SurfaceTag::Opening)
+    }
+
+    /// Host tag at `pos`, reporting an in-reach opening even when the selected support is lower
+    /// or the query is free fall.
+    ///
+    /// Untagged ground with no body backend returns [`SurfaceTag::Ground`]`(0)` without a sample.
+    pub(crate) fn hover_surface_at(&self, pos: [f32; 3]) -> SurfaceTag {
+        if self.tags.is_none() && self.bodies.is_none() {
+            return SurfaceTag::Ground(0);
+        }
+        if self.opening_in_reach(pos) {
+            return SurfaceTag::Opening;
+        }
+        self.floor_under([pos[0], pos[2]], pos[1])
+            .map(|sample| self.tag_for_hit(sample.hit_id))
+            .unwrap_or_default()
     }
 
     fn standing_floor(&self, s: &StaticTriSet, x: f32, z: f32, reach: f32) -> Option<f32> {
@@ -825,10 +1037,12 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
         let Some(base) = self.terrain.base_height(p[0], p[2]) else {
             return false;
         };
-        base <= reach
-            && self
-                .highest_floor_hit(s, p[0], p[2], reach)
-                .is_none_or(|(h, _, _)| h < base)
+        let between = if self.tags.is_none() {
+            self.highest_floor_hit(s, p[0], p[2], reach)
+        } else {
+            self.highest_support_hit(s, p[0], p[2], reach)
+        };
+        base <= reach && between.is_none_or(|(h, _, _)| h < base)
     }
 
     fn terrain_grad(&self, x: f32, z: f32) -> [f32; 2] {
@@ -892,7 +1106,13 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
         }
 
         // Static surface floors win ties with terrain (e.g. a bridge deck flush with a cliff lip).
-        if let Some((h, n, id)) = self.highest_floor_hit(s, p[0], p[2], reach)
+        // Untagged ground keeps `highest_floor_hit`. A tag slice drops openings first.
+        let tri_hit = if self.tags.is_none() {
+            self.highest_floor_hit(s, p[0], p[2], reach)
+        } else {
+            self.highest_support_hit(s, p[0], p[2], reach)
+        };
+        if let Some((h, n, id)) = tri_hit
             && best.is_none_or(|b| h >= b.hit.height)
         {
             best = Some(SelectedFloor {
@@ -1361,6 +1581,9 @@ impl<'a, T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> LayeredGround<'a, T, I
             let mut hits = Vec::new();
             self.floor_hits_at(s, x, z, &mut hits);
             for &(h, n, id) in &hits {
+                if self.tags.is_some() && !self.tri_tag(id).supports() {
+                    continue;
+                }
                 if h >= min_y && h <= max_y {
                     candidates.push(FloorSample {
                         y: h,
@@ -1631,6 +1854,9 @@ impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> FloorQuery for LayeredGrou
         let mut hits = Vec::new();
         self.floor_hits_at(s, x, z, &mut hits);
         for &(h, n, id) in &hits {
+            if self.tags.is_some() && !self.tri_tag(id).supports() {
+                continue;
+            }
             let dist = (h - y).abs();
             let better = match best {
                 None => true,
@@ -1732,6 +1958,9 @@ impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> FloorQuery for LayeredGrou
         let mut hits = Vec::new();
         self.floor_hits_at(s, x, z, &mut hits);
         for &(h, n, id) in &hits {
+            if self.tags.is_some() && !self.tri_tag(id).supports() {
+                continue;
+            }
             if !fits(h) {
                 continue;
             }
@@ -1771,6 +2000,10 @@ impl<T: TerrainHeight + ?Sized, I: TriIndex + ?Sized> FloorQuery for LayeredGrou
 
     fn layer_of_point(&self, pos: [f32; 3]) -> u32 {
         self.compute_layer(pos[0], pos[1], pos[2])
+    }
+
+    fn surface_tag(&self, sample: &FloorSample) -> SurfaceTag {
+        self.tag_for_hit(sample.hit_id)
     }
 }
 

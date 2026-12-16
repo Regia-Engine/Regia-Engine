@@ -17,6 +17,43 @@ It costs a 16-byte header (or the alignment, when that is larger) and a few atom
 dev builds, tests and soaks, not in a shipped game. Without it the heap numbers are `null` and `heap.hint` says why.
 `regia_app::Diagnostics::allocated_bytes` is filled from the same ledger.
 
+### Counting on and off
+
+Counting has a switch (ADR-14509). A test binary with many threads that needs the ledger only in a few places can
+install the allocator with counting off. While counting is off, an allocation does no atomic read-modify-write, so
+threads that allocate in parallel do not contend on the ledger:
+
+```rust,wrap
+use regia_core::memory::{self, TaggingAllocator};
+
+// The binary's `#[global_allocator]` static, as in the block above but with counting off:
+static ALLOC: TaggingAllocator = TaggingAllocator::system().counting_off();
+
+memory::enable_counting(); // from here on, new allocations are counted
+// ... the part under test ...
+memory::disable_counting(); // new allocations are no longer counted
+```
+
+- `memory::counting_enabled()` says whether the ledger is counting now.
+- With counting off, `memory::snapshot()` returns `tracking: false` with every number 0, and `live_heap_bytes()`
+  returns `None`.
+- A block keeps the counting it had when it was allocated. A block counted before `disable_counting` still leaves
+  the ledger when it is freed. A block allocated while counting was off is never counted.
+- `TaggingAllocator::system()` and `TaggingAllocator::new(inner)` still count from the start.
+
+In `memory.report`, `heap.allocator_present` is `true` and `heap.tracked` is `false` when the allocator is installed
+with counting off. In that case, `heap.hint` names `enable_counting`.
+
+### Giving freed memory back
+
+`regia_core::memory::release_free_memory()` asks the C allocator to return its free pages to the system and returns
+the number of bytes released. Call it after a level unload or another large free, not every frame. It walks every
+malloc arena.
+
+- On Linux with glibc it calls `malloc_trim(0)` and returns `Some(bytes)`: the drop in resident set size
+  (`/proc/self/statm`) across the call. This needs no `unsafe` in game code.
+- Elsewhere it does nothing and returns `None`, because there is no trim it can call and measure.
+
 The engine opens a scope at these entry points: level spawn and unload (`scene`), asset loads (`assets`), the
 physics step (`physics`), the audio drain (`audio`) and the frame render (`render`). Game code can open its own:
 
@@ -43,7 +80,7 @@ Read-only. `top` (default 10, max 200) sets how many of the largest GPU allocati
 
 ```json
 {
-  "heap": { "tracked": true, "live_bytes": 412090368, "peak_bytes": 530579456, "hint": null },
+  "heap": { "tracked": true, "allocator_present": true, "live_bytes": 412090368, "peak_bytes": 530579456, "hint": null },
   "gpu": { "available": true, "backend": "Vulkan", "allocated_bytes": 1610612736, "reserved_bytes": 2147483648, "device_allocated_bytes": 1610612736 },
   "process": { "rss_bytes": 1932735283, "rss_peak_bytes": 2040109465 },
   "ecs": { "entities": 18342, "archetypes": 211, "components": 486 },
@@ -70,7 +107,8 @@ Every subsystem is listed in a fixed order: `unscoped`, `scene`, `assets`, `rend
 
 | Field | Meaning |
 |---|---|
-| `heap.tracked` | Whether the tagging allocator is installed. When it is `false`, every heap field is `null`. |
+| `heap.tracked` | Whether the tagging allocator is installed and counting. When it is `false`, every heap field is `null`. |
+| `heap.allocator_present` | Whether the tagging allocator is installed, counting or not. When it is `true` and `tracked` is `false`, counting is off (`regia_core::memory::enable_counting` turns it on). |
 | `heap.live_bytes`, `heap.peak_bytes` | Heap bytes held now, and the highest value seen. Allocator headers are not counted. |
 | `gpu` | The allocator report's totals; `null` before a render device exists. |
 | `gpu.device_allocated_bytes` | The GPU bytes the device holds in total: the allocator total where `available` is `true`; on Metal (macOS, iOS), where `available` is `false`, the driver's own `currentAllocatedSize`, driver-internal allocations included. On iOS it is the GPU part of `process.footprint_bytes`. `null` when neither exists. |

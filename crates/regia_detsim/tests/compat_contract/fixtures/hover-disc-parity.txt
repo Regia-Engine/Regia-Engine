@@ -1,0 +1,15 @@
+# Cross-arch determinism golden for HoverFleet disc-parity mode (ADR-15576).
+# Scenario: 600 ticks at 60 Hz combining HoverFleet::step_all with HoverFleet::resolve_disc_contacts_with
+# across 6 hulls (2 dynamic strikers, 1 parked hull, 1 mobile anchor, 1 jumping hull, 1 tunnel hull on layer 1)
+# and 4 external actors (1 open building, 1 ground pilot, 1 airborne pilot, 1 tunnel wreck on layer 1).
+# compat.* uses HoverDiscSetup::compat_fixture() + LibmBare + compat hull/climb fixture.
+# default.* uses HoverDiscSetup::default() (ResponseRule::EnergySafe) + PinnedLibm + HoverParams::DEFAULT_HULL.
+# Locked on x86_64-linux (the test machine) and verified bit-identical on aarch64 (the build server qemu-aarch64).
+compat.run_hash=6f3a907c601a7a77
+compat.t120=029f47a8584ff0c6
+compat.t360=b109eddb03f27ba6
+compat.t600=1ffda7658a6ffe47
+default.run_hash=7747a1966c3ea053
+default.t120=98441dca99fa0ce9
+default.t360=beefa4cf6ae0cb42
+default.t600=6004f37428e31056

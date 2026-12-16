@@ -8,7 +8,7 @@
 #       (the golden harness refuses a clean line that differs from the reference, ADR-8231).
 #   legs.sh build <android|qemu|windows-gnu|host> <stage-dir> [suite...]
 #       cross-build the staged suites' test executables for that leg and stage them with their goldens, the
-#       world-geometry vectors and DO27 inputs (fixtures/t3-vectors, fixtures/do27) and run-stage.sh. Copy the stage to the device (or run it under qemu) and run
+#       world-geometry vectors and a partner game inputs (fixtures/t3-vectors, fixtures/partner) and run-stage.sh. Copy the stage to the device (or run it under qemu) and run
 #       `sh run-stage.sh check` there; logs go to <stage-dir>/logs/.
 #   legs.sh timing <native|android|windows-gnu> <out-or-stage-dir>
 #       R3: the broadphase cost example (release). native runs it here; the others stage it under timing/, and

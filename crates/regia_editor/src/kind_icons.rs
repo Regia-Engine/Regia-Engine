@@ -2,9 +2,10 @@
 //! Outliner row icons: the entity's kind (icon tinted with the kind's color), else its derived role,
 //! and the unclassified marker (`docs/specs/101-entity-kinds-and-project-map.md` § 4).
 //!
-//! The rule lives in `regia_scene::kind` (runtime); this module only maps icon names to glyphs of the
-//! editor's default fonts and builds the row's tooltip. The viewport's gizmo icons
-//! (`crate::overlays::icon_of`) are unchanged: rows 1-6 of the role table are that order.
+//! The rule lives in `regia_scene::kind` (runtime). Outliner rows and pick-stack popups paint the
+//! vector [`crate::icon_set::IconId`] on [`RowIcon::icon`]; [`glyph`] and [`RowIcon::glyph`] remain
+//! for text-only surfaces (dock tab labels and the pick-stack wire format). The viewport's gizmo
+//! icons (`crate::overlays::icon_of`) are unchanged: rows 1-6 of the role table are that order.
 
 use regia_ecs::prelude::*;
 use regia_scene::kind::roles::{Role, classify_entity};
@@ -137,6 +138,14 @@ pub struct RowIcon {
     pub category: String,
     /// The hover text.
     pub tooltip: String,
+}
+
+impl RowIcon {
+    /// Whether this row shows an icon (`false` for a plain group node with no kind and no role).
+    #[must_use]
+    pub fn has_icon(&self) -> bool {
+        !self.glyph.is_empty()
+    }
 }
 
 /// The row icon of `entity`.

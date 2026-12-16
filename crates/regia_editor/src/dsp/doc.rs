@@ -106,6 +106,7 @@ impl DspOp {
     pub fn key(&self) -> Option<String> {
         match self {
             Self::SetAmount(i, _) => Some(format!("amount:{i}")),
+            Self::SetCurve(i, Some(_)) => Some(format!("curve:{i}")),
             Self::MoveNode(key, _) => Some(format!("move:{key}")),
             Self::SetTickHz(_) => Some("tick_hz".into()),
             Self::SetModulator(name, _) => Some(format!("modulator:{name}")),
@@ -342,7 +343,7 @@ impl EditorCommand for DspEdit {
         let Some(next) = (next as &dyn std::any::Any).downcast_ref::<DspEdit>() else {
             return false;
         };
-        if self.key.is_some() && self.key == next.key {
+        if self.key.is_some() && self.key == next.key && self.after == next.before {
             self.after = next.after.clone();
             true
         } else {
@@ -557,6 +558,57 @@ pub fn edit_graph(world: &mut World, ops: &[DspOp]) -> Result<bool, PanelError> 
         return Err(error);
     }
     Ok(true)
+}
+
+/// Replaces the open document with `after` as one undo entry. The file is not written.
+pub(crate) fn replace_document(world: &mut World, after: AudioGraphDef) -> bool {
+    let Ok(before) = current_def(world) else {
+        return false;
+    };
+    if before == after {
+        return false;
+    }
+    let mut command = DspEdit {
+        before,
+        after,
+        key: Some("reload".to_owned()),
+        label: "reload",
+    };
+    command.apply(world);
+    world
+        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+        .push(Box::new(command));
+    true
+}
+
+/// Installs `def` as both the edited document and the saved baseline. No undo entry.
+pub(crate) fn install_clean(world: &mut World, text: &str, def: AudioGraphDef) {
+    if let Some(mut panel) = world.get_resource_mut::<DspGraphPanel>()
+        && let Some(doc) = panel.doc.as_mut()
+    {
+        doc.def = def.clone();
+        doc.saved = Some(def);
+        doc.original = Some(text.to_owned());
+    }
+}
+
+/// Marks the open document saved at `text` after a disk copy was taken into memory.
+pub(crate) fn mark_saved_text(world: &mut World, text: &str, def: AudioGraphDef) {
+    install_clean(world, text, def);
+}
+
+/// Reads the open graph file, at most 8 MiB. `None` when nothing is open or the read fails.
+pub(crate) fn read_open_graph_bytes(world: &World) -> Option<Vec<u8>> {
+    const CAP: u64 = 8 * 1024 * 1024;
+    let panel = world.get_resource::<DspGraphPanel>()?;
+    let doc = panel.doc.as_ref()?;
+    let root = root_of(world).ok()?;
+    let full = full_path(&root, &doc.path).ok()?;
+    let meta = std::fs::metadata(&full).ok()?;
+    if !meta.is_file() || meta.len() > CAP {
+        return None;
+    }
+    std::fs::read(full).ok()
 }
 
 /// Validates the open document with the runtime's compile (every issue at once, the

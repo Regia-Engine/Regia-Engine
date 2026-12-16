@@ -1056,10 +1056,12 @@ impl DdgiGpu {
             self.built = Some((key, info.generation));
             let levels = pyramid.levels.len();
             let mut texels = 0u64;
+            let split_levels = split_pyramid_level_passes(cfg!(any(target_os = "macos", target_os = "ios")));
             let mut pass = encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ddgi max pyramid"),
                 timestamp_writes: None,
             });
+            let mut dispatched = false;
             for (level, dst) in pyramid.levels.iter().enumerate() {
                 let size = (cells >> level).max(1);
                 let whole = [[0, 0, size, size]];
@@ -1069,6 +1071,13 @@ impl DdgiGpu {
                 };
                 if rects.is_empty() {
                     continue;
+                }
+                if dispatched && split_levels {
+                    drop(pass);
+                    pass = encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ddgi max pyramid"),
+                        timestamp_writes: None,
+                    });
                 }
                 let src = if level == 0 {
                     view
@@ -1114,6 +1123,7 @@ impl DdgiGpu {
                 });
                 pass.counted_set_bind_group(0, &bg, &[(slot as u64 * REGION_SLOT) as u32]);
                 pass.counted_dispatch(w.div_ceil(8), h.div_ceil(8), rects.len() as u32);
+                dispatched = true;
             }
             let stats = &mut self.pyramid_stats;
             stats.full_texels = pyramid_texels(info.samples);
@@ -1244,31 +1254,61 @@ impl DdgiGpu {
         let young_passes = !self.young_passes_off && self.settings.young_passes_due(self.young_quiet);
         self.young_quiet = self.young_quiet.saturating_add(1);
         // One compute pass per stage when stage timestamps are requested (`timestamps`:
-        // 8 queries from `base`: trace, relocate, irradiance blend, visibility blend), else
-        // one pass.
+        // 8 queries from `base`: trace, relocate, irradiance blend, visibility blend) or on
+        // Apple targets where `wgpu-hal`'s Metal `transition_buffers` / `transition_textures`
+        // are no-ops and dependent storage/indirect dispatches need pass boundaries (ADR-13708).
+        let apple_metal = cfg!(any(target_os = "macos", target_os = "ios"));
+        let split_stages = split_ddgi_stage_passes(timestamps.is_some(), apple_metal);
         {
-            let mut pass = stage_pass(encoder, timestamps, 0);
+            let mut pass = if apple_metal {
+                stage_pass(encoder, None, 0)
+            } else {
+                stage_pass(encoder, timestamps, 0)
+            };
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
             pass.counted_set_bind_group(1, &self.args_bg, &[]);
             if let Some(young) = self.pipes.young.get().filter(|_| young_passes) {
                 // The young-probe budget (ADR-7870): four radix digits of the B-th least young key, each a
                 // histogram over the probes and a one-thread pick; then `classify` queues the young probes at or
                 // under it.
-                for _ in 0..4 {
+                for digit in 0..4 {
+                    if apple_metal && digit > 0 {
+                        drop(pass);
+                        pass = stage_pass(encoder, None, 0);
+                        pass.counted_set_bind_group(0, &self.core_bg, &[]);
+                        pass.counted_set_bind_group(1, &self.args_bg, &[]);
+                    }
                     pass.counted_set_pipeline(&young.histogram);
                     pass.counted_dispatch(probes.div_ceil(64), 1, 1);
+                    if apple_metal {
+                        drop(pass);
+                        pass = stage_pass(encoder, None, 0);
+                        pass.counted_set_bind_group(0, &self.core_bg, &[]);
+                        pass.counted_set_bind_group(1, &self.args_bg, &[]);
+                    }
                     pass.counted_set_pipeline(&young.select);
                     pass.counted_dispatch(1, 1, 1);
+                }
+                if apple_metal {
+                    drop(pass);
+                    pass = stage_pass(encoder, None, 0);
+                    pass.counted_set_bind_group(0, &self.core_bg, &[]);
+                    pass.counted_set_bind_group(1, &self.args_bg, &[]);
                 }
             }
             pass.counted_set_pipeline(&self.pipes.classify);
             pass.counted_dispatch(probes.div_ceil(64), 1, 1);
+            if apple_metal {
+                drop(pass);
+                pass = stage_pass(encoder, timestamps, 0);
+                pass.counted_set_bind_group(0, &self.core_bg, &[]);
+            }
             pass.counted_set_pipeline(&self.pipes.trace);
             pass.counted_set_bind_group(1, &hf_bg, &[]);
             pass.counted_set_bind_group(2, &self.sdf_bg, &[]);
             pass.counted_set_bind_group(3, &sky_bg, &[]);
             pass.counted_dispatch_indirect(&self.args, 0);
-            if timestamps.is_some() {
+            if split_stages {
                 drop(pass);
                 pass = stage_pass(encoder, timestamps, 1);
             }
@@ -1279,14 +1319,14 @@ impl DdgiGpu {
             // thread a probe slot.
             let relocate_threads = if scratch { self.ray_rows as u32 } else { probes };
             pass.counted_dispatch(relocate_threads.div_ceil(64), 1, 1);
-            if timestamps.is_some() {
+            if split_stages {
                 drop(pass);
                 pass = stage_pass(encoder, timestamps, 2);
             }
             pass.counted_set_pipeline(&self.pipes.blend_irr);
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
             pass.counted_dispatch_indirect(&self.args, 0);
-            if timestamps.is_some() {
+            if split_stages {
                 drop(pass);
                 pass = stage_pass(encoder, timestamps, 3);
                 pass.counted_set_bind_group(0, &self.core_bg, &[]);
@@ -1295,6 +1335,16 @@ impl DdgiGpu {
             pass.counted_dispatch_indirect(&self.args, 0);
         }
     }
+}
+
+/// Whether `record_pyramid` places each mip level in its own compute pass (ADR-13708).
+const fn split_pyramid_level_passes(apple_target: bool) -> bool {
+    apple_target
+}
+
+/// Whether `DdgiGpu::record` splits probe stages into separate compute passes (ADR-13708).
+const fn split_ddgi_stage_passes(has_timestamps: bool, apple_target: bool) -> bool {
+    has_timestamps || apple_target
 }
 
 /// A compute pass of the probe update, with stage `k`'s timestamps when requested.
@@ -2610,5 +2660,15 @@ mod tests {
             "a tier without a young budget is still checked"
         );
         device.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    }
+
+    #[test]
+    fn apple_targets_split_ddgi_compute_passes_without_timestamps() {
+        assert!(!split_ddgi_stage_passes(false, false));
+        assert!(split_ddgi_stage_passes(true, false));
+        assert!(split_ddgi_stage_passes(false, true));
+        assert!(split_ddgi_stage_passes(true, true));
+        assert!(!split_pyramid_level_passes(false));
+        assert!(split_pyramid_level_passes(true));
     }
 }

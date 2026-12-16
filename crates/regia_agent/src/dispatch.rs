@@ -461,6 +461,64 @@ fn handle_inner(
     if let Some(error) = envelope_error(request) {
         return Outcome::Done(Err(error));
     }
+    // `agent.call_tool` checks its own `Read` permission before validating its envelope contract
+    // and golden-path guard, so a caller without `Read` never reaches parameter validation. A
+    // known target is then rewritten and that target's scope, permission, contract, rate-limit,
+    // audit and provenance paths apply (ADR-15305). An unknown target is `F0003`, the same answer
+    // as `agent.describe_tool`. A provided `tool.<id>.<name>` becomes
+    // `editor.tool_call { tool, method, params }`.
+    if request.method == "agent.call_tool" {
+        let permissions = world
+            .get_resource_or_insert_with::<crate::safety::AgentPermissions>(Default::default)
+            .clone();
+        if !permissions.allows(Permission::Read) {
+            return Outcome::Done(Err(permissions.denied_error(Permission::Read)));
+        }
+        if let Some(guard) = hosted_guard
+            && let Some(schema_row) = schema::method("agent.call_tool")
+            && let Err(error) = guard(schema_row)
+        {
+            return Outcome::Done(Err(error));
+        }
+        let contract = crate::contract::contract("agent.call_tool");
+        if let Err(error) = crate::contract::check_params(contract, &request.params) {
+            return Outcome::Done(Err(error));
+        }
+        if let Err(error) = crate::golden_tools::guard_params("agent.call_tool", &request.params) {
+            return Outcome::Done(Err(error));
+        }
+        return match crate::agent_tools::resolve_call_target(&request.params) {
+            Ok((method, params)) => {
+                let known = schema::method(&method).is_some()
+                    || world
+                        .get_resource::<crate::extension::AgentExtension>()
+                        .is_some_and(|ext| ext.method_schema(&method).is_some())
+                    || crate::plugins::extension_schema(world, &method).is_some();
+                if !known {
+                    if let Some(scope) = caller
+                        && !scope.allows_method(&method)
+                    {
+                        return Outcome::Done(Err(scope.denied_error(&method, Permission::Read)));
+                    }
+                    if let Some(error) = crate::plugins::unavailable(world, &method) {
+                        return Outcome::Done(Err(error));
+                    }
+                    return Outcome::Done(Err(RpcError::not_found(
+                        format!("no tool {method}"),
+                        "agent.find_tool lists every method",
+                    )));
+                }
+                let rewritten = Request {
+                    jsonrpc: request.jsonrpc.clone(),
+                    id: request.id.clone(),
+                    method,
+                    params,
+                };
+                handle_inner(world, &rewritten, id, reply, caller, hosted_guard)
+            }
+            Err(error) => Outcome::Done(Err(error)),
+        };
+    }
     // Built-in table first, then the host's extension (editor surface; specs/23 § 2). Both go
     // through the same permission/rate-limit/audit path below.
     let ext_schema = world
@@ -667,6 +725,14 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // One arm per method: xtask agent-coverage reads `route` arm literals followed by `=>`.
         "agent.toolsets" => Outcome::Done(crate::toolsets::call(world, method, params)),
         "agent.find_methods" => Outcome::Done(crate::toolsets::call(world, method, params)),
+        "agent.find_tool" => Outcome::Done(crate::agent_tools::find_tool_call(world, params)),
+        "agent.describe_tool" => Outcome::Done(crate::agent_tools::describe_tool_call(world, params)),
+        // `agent.call_tool` is rewritten to its target in `handle_inner` before `route` (so the
+        // target's scope/permission/contract/rate checks run), so this arm is never reached; it
+        // exists so `agent-coverage` sees every schema method dispatched.
+        "agent.call_tool" => Outcome::Done(Err(RpcError::internal(
+            "agent.call_tool is rewritten to its target before dispatch",
+        ))),
         "agent.hello" => Outcome::Done(Ok(hello(world))),
         "agent.guide" => Outcome::Done(crate::discovery::guide(params)),
         "agent.schema" => Outcome::Done(
@@ -674,6 +740,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
                 params,
                 world.get_resource::<crate::extension::AgentExtension>(),
                 crate::plugins::schema_rows(world),
+                world
+                    .get_resource::<crate::agent_tools::ProvidedMethods>()
+                    .map(|provided| provided.0.clone())
+                    .unwrap_or_default(),
             )
             .map(|mut table| {
                 if let Some(object) = table.as_object_mut() {
@@ -753,6 +823,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "assets.pak_diff" => Outcome::Done(crate::pak_diff::pak_diff(world, params)),
         "assets.ids_export" => Outcome::Done(crate::asset_ids::ids_export(world, params)),
         "assets.ids_import" => Outcome::Done(crate::asset_ids::ids_import(world, params)),
+        // The asset path redirect table `assets/.redirects.ron` (book/agents/asset-redirects.md).
+        "assets.redirects" => Outcome::Done(crate::asset_redirects::list(world, params)),
+        "assets.remove_redirect" => Outcome::Done(crate::asset_redirects::remove(world, params)),
         // Monitors, video modes and exclusive fullscreen (book/agents/display-modes.md, ADR-10274).
         "display.list_monitors" => Outcome::Done(crate::display_modes::list_monitors(world, params)),
         "display.set_fullscreen" => Outcome::Done(crate::display_modes::set_fullscreen(world, params)),
@@ -775,6 +848,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.set_visbuffer_residency" => Outcome::Done(crate::visbuffer_residency::set(world, params)),
         // The MaterialX importer's report (book/agents/materialx-import.md, ADR-3341).
         "import.materialx_report" => Outcome::Done(crate::materialx_report::materialx_report(world, params)),
+        // Conversations over the network (ADR-3243).
+        "net.conversation_state" => Outcome::Done(crate::net_conversation::conversation_state(world, params)),
         "registry.query" => Outcome::Done(crate::registry::query(world, params)),
         "registry.describe" => Outcome::Done(crate::registry::describe(world, params)),
         "registry.dependencies" => Outcome::Done(crate::registry::dependencies(world, params)),
@@ -796,6 +871,16 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Loading and boot (`specs/12` § 5b, `specs/13` § 2b–2c).
         "render.boot_timeline" => Outcome::Done(crate::loading::boot_timeline()),
         "render.pipeline_warm" => Outcome::Done(crate::loading::pipeline_warm(world, params)),
+        // The pipeline manifest recorder (ADR-14654).
+        "render.pipeline_manifest" => Outcome::Done(crate::pipeline_manifest_agent::status(world, params)),
+        "render.pipeline_manifest_record" => {
+            Outcome::Done(crate::pipeline_manifest_agent::record(world, params))
+        }
+        "render.pipeline_manifest_stop" => Outcome::Done(crate::pipeline_manifest_agent::stop(world, params)),
+        // Pipeline manifest replay (ADR-14836).
+        "render.pipeline_manifest_replay" => {
+            Outcome::Done(crate::pipeline_manifest_agent::replay(world, params))
+        }
         "render.scene_ready" => Outcome::Done(crate::loading::scene_ready(world)),
         "render.memory_budget" => Outcome::Done(crate::loading::memory_budget(world, params)),
         // The host memory budget override (ADR-7891, `book/agents/load-memory.md`).
@@ -831,6 +916,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "detsim.hover_list" => Outcome::Done(crate::det_hover::hover_list(world, params)),
         "detsim.hover_get" => Outcome::Done(crate::det_hover::hover_get(world, params)),
         "detsim.hover_set_input" => Outcome::Done(crate::det_hover::hover_set_input(world, params)),
+        "detsim.hover_spec_step" => Outcome::Done(crate::det_hover::hover_spec_step(world, params)),
         // SpaceMouse (specs/29 § 4).
         "input.spacemouse_status" => Outcome::Done(crate::spacemouse::status(world)),
         "input.spacemouse_inject" => Outcome::Done(crate::spacemouse::inject(world, params)),
@@ -889,6 +975,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
             Err(error) => Outcome::Done(Err(error)),
         },
         "feedback.list" => Outcome::Done(crate::feedback::list(world, params)),
+        // Secret redaction preview (ADR-14441, book/agents/crash-reports.md).
+        "privacy.scrub_preview" => Outcome::Done(crate::privacy::scrub_preview(params)),
         "telemetry.get_last_summary" => Outcome::Done(crate::telemetry::get_last_summary(world, params)),
         "telemetry.live" => Outcome::Done(crate::telemetry::live(world)),
         // UI focus graph: groups, wrap/stop rules, Tab order (book/agents/ui-navigation.md).
@@ -944,6 +1032,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.set_valley_mist" => Outcome::Done(crate::mist::set(world, params)),
         "render.get_weather" => Outcome::Done(crate::weather::get(world)),
         "render.set_weather" => Outcome::Done(crate::weather::set(world, params)),
+        "render.weather_volumes" => Outcome::Done(crate::weather_volumes::weather_volumes(world, params)),
         "render.scene_wind" => Outcome::Done(crate::weather_effects::scene_wind(world)),
         "render.set_scene_wind" => Outcome::Done(crate::weather_effects::set_scene_wind(world, params)),
         "render.precipitation" => Outcome::Done(crate::weather_effects::precipitation(world)),
@@ -1147,6 +1236,21 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "terrain.tile_atlas" => Outcome::Done(crate::terrain_tile_atlas::tile_atlas(world, params)),
         "render.get_sun_shadow_range" => Outcome::Done(crate::sun_shadow_range::get(world)),
         "render.set_sun_shadow_range" => Outcome::Done(crate::sun_shadow_range::set(world, params)),
+        "render.get_csm_splits" => Outcome::Done(crate::csm_splits::get(world)),
+        "render.set_csm_splits" => Outcome::Done(crate::csm_splits::set(world, params)),
+        "render.get_ambient_tint" => Outcome::Done(crate::ambient_tint::get(world)),
+        "render.set_ambient_tint" => Outcome::Done(crate::ambient_tint::set(world, params)),
+        "render.get_ambient_color" => Outcome::Done(crate::material_quality::get_ambient_color(world)),
+        "render.set_ambient_color" => {
+            Outcome::Done(crate::material_quality::set_ambient_color(world, params))
+        }
+        "render.material_quality" => Outcome::Done(crate::material_quality::material_quality(world)),
+        "render.set_material_quality" => {
+            Outcome::Done(crate::material_quality::set_material_quality(world, params))
+        }
+        "render.prewarm_material_quality" => {
+            Outcome::Done(crate::material_quality::prewarm_material_quality(world, params))
+        }
         "render.get_gi_mode" => Outcome::Done(crate::gi_mode::get_gi_mode(world)),
         "render.set_gi_mode" => Outcome::Done(crate::gi_mode::set_gi_mode(world, params)),
         // Plates and the reference overlay (book/agents/plates.md).
@@ -1281,9 +1385,23 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "physics.vehicle_config_check" => {
             Outcome::Done(crate::hovercraft::vehicle_config_check(world, params))
         }
+        // Feel recordings against tolerances and the in-game feel recorder (book/agents/feel.md, ADR-14792).
+        "feel.compare" => Outcome::Done(crate::feel::compare(world, params)),
+        "feel.record" => Outcome::Done(crate::feel::record(world, params)),
         // Physics debug draw and named materials (book/agents/physics-spec15.md, ADR-2424).
         "physics.debug_draw" => Outcome::Done(crate::physics::debug_draw(world, params)),
         "physics.parented_bodies" => Outcome::Done(crate::physics::parented_bodies(world, params)),
+        // Physics recorder captures (book/agents/physics-recorder.md, ADR-15296).
+        "physics.record_start" => Outcome::Done(crate::physics_recorder::record_start(world, params)),
+        "physics.record_stop" => Outcome::Done(crate::physics_recorder::record_stop(world, params)),
+        "physics.recorder_status" => Outcome::Done(crate::physics_recorder::record_status(world, params)),
+        "physics.capture_seek" => Outcome::Done(crate::physics_recorder::capture_seek(world, params)),
+        "physics.capture_query" => Outcome::Done(crate::physics_recorder::capture_query(world, params)),
+        "physics.capture_list_queries" => {
+            Outcome::Done(crate::physics_recorder::capture_list_queries(world, params))
+        }
+        "physics.capture_open" => Outcome::Done(crate::physics_recorder::capture_open(world, params)),
+        "physics.capture_save" => Outcome::Done(crate::physics_recorder::capture_save(world, params)),
         "physics.material_check" => Outcome::Done(crate::physics::material_check(world, params)),
         "physics.material_register" => Outcome::Done(crate::physics::material_register(world, params)),
         // The explicit teleport: velocity kept or cleared, no swept contacts (ADR-7233).
@@ -1313,6 +1431,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "terrain.edit_layer_procgen" => Outcome::Done(crate::terrain_edit_layers::procgen(world, params)),
         "terrain.holes" => Outcome::Done(crate::terrain::holes(world)),
         "terrain.set_holes" => Outcome::Done(crate::terrain::set_holes(world, params)),
+        "terrain.set_underside" => Outcome::Done(crate::terrain::set_underside(world, params)),
         "terrain.load_holes" => Outcome::Done(crate::terrain::load_holes(world, params)),
         "terrain.raycast" => Outcome::Done(crate::terrain::raycast(world, params)),
         "terrain.set_hole" => Outcome::Done(crate::terrain_runtime::set_hole(world, params)),
@@ -1788,6 +1907,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.foliage_shadow" => {
             Outcome::Done(crate::showcase_camera::render_foliage_shadow(world, params))
         }
+        "render.capture_frame" => Outcome::Done(crate::frame_capture_remote::capture_frame(world, params)),
         "render.capture_plan" => Outcome::Done(crate::render_out::capture::plan(params)),
         // The data-driven camera framework (book/agents/camera-framework.md, spec 35).
         "camera.assets" => Outcome::Done(crate::camera_framework::camera_assets(world, params)),
@@ -1833,6 +1953,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Bindless step-2 texture-set census (book/agents/texture-sets.md, ADR-356).
         "render.texture_sets" => Outcome::Done(crate::texture_sets::get(world)),
         "render.set_texture_set_census" => Outcome::Done(crate::texture_sets::set_census(world, params)),
+        // Material anisotropic filtering at run time (book/agents/material-samplers.md).
+        "render.set_anisotropy" => Outcome::Done(crate::material_anisotropy::set(world, params)),
         // Exposure and exposure zones (book/agents/exposure-zones.md).
         "render.get_exposure" => Outcome::Done(crate::exposure::get_exposure(world)),
         "render.exposure_log" => Outcome::Done(crate::exposure::exposure_log(world, params)),
@@ -2118,6 +2240,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "physics.destruction_budget" => Outcome::Done(crate::destruction::destruction_budget(world, params)),
         "physics.destruction_net" => Outcome::Done(crate::destruction::destruction_net(world, params)),
         "physics.destruction_draw" => Outcome::Done(crate::destruction_draw::destruction_draw(world, params)),
+        "destruction.box_cut_stats" => Outcome::Done(crate::destruction_draw::box_cut_stats(world, params)),
         "physics.destruction_playback" => {
             Outcome::Done(crate::destruction::destruction_playback(world, params))
         }
@@ -2146,7 +2269,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "xr.walk_start" => Outcome::Done(crate::xr_walk::xr_walk_start(world, params)),
         "xr.walk_set" => Outcome::Done(crate::xr_walk::xr_walk_set(world, params)),
 
-        // DO27 replay playback and Moments (book/agents/replay.md).
+        // Partner replay playback and Moments (book/agents/replay.md).
         "replay.load" => Outcome::Done(crate::replay::replay_load(world, params)),
         "replay.seek" => Outcome::Done(crate::replay::replay_seek(world, params)),
         "replay.step" => Outcome::Done(crate::replay::replay_step(world, params)),
@@ -2204,6 +2327,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "seeing.temporal_chart" => Outcome::Done(crate::temporal_chart::temporal_chart(world, params)),
         // Texture table growth and GPU residency feedback (book/agents/texture-residency.md, ADR-1110).
         "render.texture_residency" => Outcome::Done(crate::texture_residency::get(world, params)),
+        // Planar reflection views (book/agents/planar-reflections.md, ADR-14607).
+        "render.planar_reflections" => Outcome::Done(crate::planar_reflections::get(world, params)),
 
         // Determinism state hash (book/agents/determinism.md, ADR-537).
         "sim.state_hash" => Outcome::Done(crate::state_hash::sim_state_hash(world, params)),
@@ -2419,6 +2544,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "profiler.compare" => Outcome::Done(crate::profiler::compare(world, params)),
         "profiler.timeline" => Outcome::Done(crate::profiler::timeline(world, params)),
         "profiler.counters" => Outcome::Done(crate::profiler::counters(world, params)),
+        "profiler.range_table" => Outcome::Done(crate::profiler::range_table(world, params)),
+        "profiler.find" => Outcome::Done(crate::profiler::find(world, params)),
+        "profiler.call_trees" => Outcome::Done(crate::profiler::call_trees(world, params)),
+        "profiler.export" => Outcome::Done(crate::profiler::export(world, params)),
         // IES light profiles (book/agents/light-profiles.md, ADR-2592).
         "render.set_light_profile" => Outcome::Done(crate::light_profiles::set_light_profile(world, params)),
         // The particle liquid (book/agents/fluid.md, ADR-2441).
@@ -2546,6 +2675,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         }
         // Signed content manifests (book/agents/content-trust.md, ADR-2710).
         "content.update" => Outcome::Done(crate::content::update(world, params)),
+        "content.adopt_dlc" => Outcome::Done(crate::content::adopt_dlc(world, params)),
         // Networked rigid bodies (book/agents/net-bodies.md, ADR-2902).
         "net.bodies" => Outcome::Done(crate::net_body::bodies(world, params)),
 
@@ -2718,6 +2848,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // The button-prompt glyph of an action on a device family (book/agents/input.md, ADR-7070).
         "input.glyph" => Outcome::Done(crate::input_glyph::glyph(world, params)),
         "input.keyboard_layout" => Outcome::Done(crate::keyboard_layout::preset(params)),
+        "input.keyboard_keymap" => Outcome::Done(crate::keyboard_layout::keymap(world, params)),
         // Procedural mesh recipes (book/agents/gen-mesh.md, ADR-7240).
         "gen.mesh" => Outcome::Done(crate::gen_mesh::gen_mesh(params)),
         // Marching-squares contours (book/agents/gen-mesh.md, ADR-8044).
@@ -2737,6 +2868,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "app.pacing" => Outcome::Done(crate::app_pacing::app_pacing(world)),
         "app.set_pacing_state" => Outcome::Done(crate::app_pacing::app_set_pacing_state(world, params)),
         "render.dynres" => Outcome::Done(crate::app_pacing::render_dynres(world)),
+        // Present timestamps for frame pacing (book/agents/present-timing.md, ADR-14604).
+        "render.present_times" => Outcome::Done(crate::present_times::get(world)),
         // UDP socket-buffer read-back and DSCP EF (book/agents/net-socket-buffers.md, ADR-7998).
         "net.socket_buffers" => Outcome::Done(crate::net_socket_buffers::socket_buffers(params)),
         // Scatter gameplay colliders (book/agents/terrain-scatter-colliders.md, ADR-8029).
@@ -2801,6 +2934,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "foliage.clear_trample" => Outcome::Done(crate::foliage_trample::clear_trample(world, params)),
         // Storm breaks on demand (book/agents/foliage-dynamics.md, ADR-11116).
         "foliage.break" => Outcome::Done(crate::foliage_runtime::break_bone(world, params)),
+        // Project-wide shared material values (book/agents/shared-material-values.md, ADR-14897).
+        "render.shared_value_get" => Outcome::Done(crate::shared_material_values::get(world, params)),
+        "render.shared_value_set" => Outcome::Done(crate::shared_material_values::set(world, params)),
+        "render.shared_value_reset" => Outcome::Done(crate::shared_material_values::reset(world, params)),
         // Deterministic debris (book/agents/det-debris.md, ADR-14320).
         "physics.det_debris_step" => Outcome::Done(crate::det_debris::det_debris_step(world, params)),
         "physics.det_debris_state" => Outcome::Done(crate::det_debris::det_debris_state(world, params)),
@@ -2813,6 +2950,36 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         }
         // Physics v2 solver-substepped wheeled and tracked vehicles (book/agents/phys-core-vehicles.md, ADR-14303).
         "physics.v2_vehicle_simulate" => Outcome::Done(crate::phys_core_vehicle::simulate(params)),
+        // Lockstep hover hulls on the phys_core controller seam with real per-part convex hulls (book/agents/hover-hull-seam.md, ADR-15574).
+        "detsim.hover_hull_seam" => Outcome::Done(crate::det_hover::hover_hull_seam(params)),
+        "physics.wreck_simulate" => Outcome::Done(crate::vehicle_wreck::simulate(params)),
+        // Lockstep hover fleet disc-parity contact pass (book/agents/det-hover-disc-parity.md, ADR-15576).
+        "detsim.hover_fleet_disc_collide" => {
+            Outcome::Done(crate::det_hover::hover_fleet_disc_collide(params))
+        }
+        // Face-only convex-hull SAT solver and per-part hull importer (book/agents/phys-hull-sat.md, ADR-15577).
+        "physics.hull_model_import" => Outcome::Done(crate::hull_sat::hull_model_import(params)),
+        "physics.hull_sat_step" => Outcome::Done(crate::hull_sat::hull_sat_step(params)),
+        // Physics v2 deterministic legged walker gait (book/agents/phys-core-walker-gait.md, ADR-15581).
+        "physics.v2_walker_gait_simulate" => Outcome::Done(crate::phys_core_walker_gait::simulate(params)),
+        // Framework hover contacts on that seam (book/agents/det-hover-contacts.md, ADR-15613).
+        "detsim.hover_contact_inspect" => {
+            Outcome::Done(crate::det_hover::hover_contact_inspect(world, params))
+        }
+        "detsim.hover_contact_step" => Outcome::Done(crate::det_hover::hover_contact_step(params)),
+        "detsim.hover_contact_assert" => Outcome::Done(crate::det_hover::hover_contact_assert(params)),
+        // Swept-sphere hits against convex hull parts (book/agents/projectile-hulls.md, ADR-15628).
+        "detsim.projectile_hull_cast" => {
+            Outcome::Done(crate::det_projectile_hull::projectile_hull_cast(params))
+        }
+        // Layered trimesh, ceiling, moving-body and surface-tag hover (book/agents/hover-layered.md, ADR-15612).
+        "detsim.hover_layered" => Outcome::Done(crate::det_hover::hover_layered(params)),
+        "physics.presentation_state" => Outcome::Done(crate::presentation_world::state(world, params)),
+        "physics.presentation_preview" => Outcome::Done(crate::presentation_world::preview(params)),
+        // Rigid grapple tow and carried cargo on that seam (book/agents/hover-tow-carry.md, ADR-15625).
+        "detsim.hover_tow_attach" => Outcome::Done(crate::det_hover::hover_tow_attach(params)),
+        "detsim.hover_tow_detach" => Outcome::Done(crate::det_hover::hover_tow_detach(params)),
+        "detsim.hover_tow_state" => Outcome::Done(crate::det_hover::hover_tow_state(params)),
 
         // In-world AI debug layers (book/agents/ai.md, ADR-8463).
         "ai.debug_layers" => Outcome::Done(crate::debug_layers::debug_layers(world, params)),
@@ -2836,10 +3003,18 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "nav.bake_status" => Outcome::Done(crate::nav_bake::status(world, params)),
         // Sample time to the present return of the earliest frame that read it (ADR-10506).
         "play.input_latency" => Outcome::Done(crate::input_latency::input_latency(params)),
+        // Focus-loss audio policy (book/agents/audio-focus.md).
+        "audio.state" => Outcome::Done(crate::audio_focus::state(world)),
+        "audio.set_focus_policy" => Outcome::Done(crate::audio_focus::set_focus_policy(world, params)),
+        "material.tint_preview" => Outcome::Done(crate::material_tint::preview(world, params)),
+        // Synthetic heightfield bake report and estimate (book/agents/terrain-build-report.md, ADR-15252).
+        "terrain.build_report" => Outcome::Done(crate::terrain_bake::bake_report(world, params)),
+        "terrain.estimate" => Outcome::Done(crate::terrain_bake::estimate(world, params)),
         // Physics v2 ragdolls (book/agents/ragdoll-v2.md, ADR-14307).
         "ragdoll.spawn_from_skeleton" => Outcome::Done(crate::ragdoll_v2::spawn_from_skeleton(world, params)),
         "ragdoll.set_strength" => Outcome::Done(crate::ragdoll_v2::set_strength(world, params)),
         "ragdoll.part_poses" => Outcome::Done(crate::ragdoll_v2::part_poses(world, params)),
+        "detsim.seats_step" => Outcome::Done(crate::det_seats::seats_step(params)),
         other => Outcome::Done(Err(unknown_method(other))),
     }
 }
@@ -3045,6 +3220,34 @@ fn note_session(world: &mut World, params: &Value) -> Result<(), RpcError> {
     Ok(())
 }
 
+fn process_instance_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| regia_core::id::Guid::new_random().to_string())
+        .as_str()
+}
+
+fn process_uptime_ms() -> u64 {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let started = STARTED.get_or_init(Instant::now);
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn process_build_kind() -> &'static str {
+    match std::env::var("REGIA_BUILD_KIND").ok().as_deref() {
+        Some("debug") => "debug",
+        Some("dev") => "dev",
+        Some("shipping-with-agent") => "shipping-with-agent",
+        _ if cfg!(debug_assertions) => "debug",
+        _ => "dev",
+    }
+}
+
+fn process_host_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default()
+}
+
 fn hello(world: &World) -> Value {
     let time = world.resource::<Time>();
     let mut capabilities = vec!["reflection", "events", "permissions", "audit"];
@@ -3082,12 +3285,22 @@ fn hello(world: &World) -> Value {
             .unwrap_or_default(),
     );
     methods.extend(registered.iter().map(String::as_str));
+    let session_id = std::env::var("REGIA_SESSION_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     json!({
         "protocol": PROTOCOL_VERSION,
         "engine": env!("CARGO_PKG_VERSION"),
         "app": regia_platform::paths::exe_stem(),
         "pid": std::process::id(),
         "os": std::env::consts::OS,
+        "instance_id": process_instance_id(),
+        "uptime_ms": process_uptime_ms(),
+        "tracy": regia_core::profiling::tracy_enabled(),
+        "tracy_port": regia_core::profiling::tracy_listen_port(),
+        "build_kind": process_build_kind(),
+        "host_user": process_host_user(),
+        "session_id": session_id,
         "methods": methods,
         "capabilities": capabilities,
         "shots_ron_version": crate::capabilities::SHOTS_RON_VERSION,
@@ -5302,11 +5515,11 @@ mod tests {
         let missing = call(
             &mut app,
             "replay.load",
-            json!({ "path": missing_dir.join("none.do27replay").to_string_lossy() }),
+            json!({ "path": missing_dir.join("none.matchreplay").to_string_lossy() }),
         );
         assert!(missing.error.expect("missing").message.contains("[io]"));
         // A path outside every allowed root is refused before any read (audit-agent-sec Medium).
-        for outside in ["/nonexistent/none.do27replay", "/etc/passwd", "../x.do27replay"] {
+        for outside in ["/nonexistent/none.matchreplay", "/etc/passwd", "../x.matchreplay"] {
             let refused = call(&mut app, "replay.load", json!({ "path": outside }));
             assert_eq!(
                 refused.error.expect(outside).code,
@@ -5328,7 +5541,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("regia-agent-dispatch-replay-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("tiny.do27replay");
+        let path = dir.join("tiny.matchreplay");
         std::fs::write(&path, writer.finish()).expect("write");
         let loaded = call(&mut app, "replay.load", json!({ "path": path.to_string_lossy() }));
         let load = loaded.result.expect("replay.load");
@@ -5514,7 +5727,7 @@ mod tests {
             assert!(capabilities.contains(&marker), "{marker} in {capabilities:?}");
         }
         assert!(!capabilities.contains(&"render_out_audio"), "no Audio resource");
-        assert_eq!(hello["shots_ron_version"], json!(3));
+        assert_eq!(hello["shots_ron_version"], json!(4));
         let result = schema::method("agent.hello").expect("schema").result;
         for key in hello.as_object().expect("object").keys() {
             assert!(result.contains(key.as_str()), "{key} missing from {result}");
@@ -6295,8 +6508,8 @@ mod logs_perf_gate_dispatch_tests {
             app.world_mut(),
             "logs.perf_gate",
             json!({
-                "target": "do27::summary",
-                "logs": [r#"{"target":"do27::summary","map":"game","frames":[{"frame_ms":10.0}]}"#],
+                "target": "partner::summary",
+                "logs": [r#"{"target":"partner::summary","map":"game","frames":[{"frame_ms":10.0}]}"#],
                 "thresholds": "[classes.\"1080p\".HIGH.default]\nframe_ms_p99_max = 20.0\n",
             }),
             None,

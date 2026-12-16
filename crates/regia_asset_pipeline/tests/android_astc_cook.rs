@@ -5,7 +5,7 @@ use regia_asset::TextureCookUsage;
 use regia_asset_pipeline::{AstcBlock, TextureCookQuality, cook_texture_rgba8, write_ktx2_astc};
 
 /// The default (high) quality cooks colour as ASTC 4×4: astcenc 4×4 matches BC7 at the same
-/// 8 bits a texel, while 6×6 measured about 9 dB worse on DO27's terrain (`astc_survey`).
+/// 8 bits a texel, while 6×6 measured about 9 dB worse on a partner game's terrain (`astc_survey`).
 /// Low quality takes 6×6 where the size is whole 6×6 blocks.
 #[test]
 fn android_cook_texture_rgba8_produces_astc_ktx2() {

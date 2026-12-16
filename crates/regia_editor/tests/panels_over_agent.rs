@@ -346,3 +346,169 @@ fn the_biome_editor_refuses_to_drop_unsaved_edits_from_a_client() {
     assert_eq!(state["dirty"], json!(false));
     let _ = std::fs::remove_dir_all(&project);
 }
+
+/// The graph menu actions reach the registered handlers through the agent dispatcher.
+#[test]
+fn graph_node_actions_from_a_client() {
+    let project = regia_test_utils::unique_temp_dir("graph_node_client");
+    let mut client = Client::new(&project);
+    client
+        .app
+        .world_mut()
+        .insert_resource(regia_editor::agent_ext::EditorProject {
+            root: Some(project.clone()),
+        });
+    let set = r#"(format_version: 2, assets: [
+        (path: "meshes/a.mesh", kind: mesh, references: ["textures/shared.png"]),
+        (path: "meshes/b.mesh", kind: mesh, references: ["textures/shared.png"]),
+        (path: "textures/shared.png", kind: texture),
+    ])"#;
+    client.call(
+        "editor.reference_graph_panel",
+        json!({ "action": "open", "asset": "meshes/a.mesh", "set": set }),
+    );
+    let picked = client.call(
+        "editor.reference_graph_panel",
+        json!({ "action": "pick", "asset": "meshes/b.mesh" }),
+    );
+    assert_eq!(picked["picked"], json!(["meshes/b.mesh"]));
+    let shared = client.call(
+        "editor.reference_graph_panel",
+        json!({ "action": "shared", "assets": ["meshes/a.mesh", "meshes/b.mesh"], "set": set }),
+    );
+    assert_eq!(shared["query"]["combine"], "intersect");
+    let copied = client.call(
+        "editor.reference_graph_panel",
+        json!({ "action": "copy", "side": "dependencies" }),
+    );
+    assert_eq!(copied["copied"], "textures/shared.png\n");
+    let collection = client.call(
+        "editor.reference_graph_collection",
+        json!({ "side": "dependencies", "name": "Shared textures" }),
+    );
+    assert_eq!(collection["added"], 1);
+    client.call(
+        "editor.reference_graph_panel",
+        json!({ "action": "kind", "kind": "mesh", "set": set }),
+    );
+    let dimmed = client.call(
+        "editor.reference_graph_panel",
+        json!({ "action": "dim", "on": true, "set": set }),
+    );
+    assert_eq!(dimmed["dimmed"], json!(["textures/shared.png"]));
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// A changed source is reviewed before writing; cancel preserves the cook and settings, and
+/// confirming writes the pending settings and clears their marker through the dispatcher.
+#[test]
+fn reimport_structure_review_from_a_client() {
+    let project = regia_test_utils::unique_temp_dir("reimport_review_client");
+    let incoming = regia_test_utils::unique_temp_dir("reimport_review_incoming");
+    std::fs::create_dir_all(project.join("assets")).expect("assets");
+    std::fs::create_dir_all(&incoming).expect("incoming");
+    std::fs::write(incoming.join("robot.glb"), review_model_glb(false)).expect("source");
+    let mut client = Client::new(&project);
+    client
+        .app
+        .world_mut()
+        .insert_resource(regia_editor::agent_ext::EditorProject {
+            root: Some(project.clone()),
+        });
+    client.call(
+        "editor.import_with",
+        json!({ "paths": [incoming.join("robot.glb")] }),
+    );
+    let source = project.join("assets/robot.glb");
+    let meta_path = regia_asset::meta_path_for(&source);
+    let before = std::fs::read(&meta_path).expect("meta before");
+    std::fs::write(&source, review_model_glb(true)).expect("remove material");
+    let state = client.call(
+        "editor.import_dialog_open",
+        json!({ "reimport": "assets/robot.glb" }),
+    );
+    assert_eq!(
+        state["files"][0]["structure"]["materials"]["removed"],
+        json!(["trim"])
+    );
+    let refused = client
+        .try_call("editor.import_with", json!({}))
+        .expect_err("review required");
+    assert_eq!(code(&refused), "F0002");
+    let data = refused.data.as_ref().expect("refusal data");
+    assert_eq!(data["reason"], "reimport_structure_changed", "{refused:?}");
+    assert_eq!(
+        data["structure"][0]["changes"]["materials"]["removed"],
+        json!(["trim"])
+    );
+    let closed = client.call("editor.import_dialog_open", json!({ "close": true }));
+    assert_eq!(closed["open"], false);
+    assert_eq!(closed["confirming"], false);
+    assert_eq!(std::fs::read(&meta_path).expect("meta after cancel"), before);
+    client.call(
+        "editor.import_settings_open",
+        json!({ "path": "assets/robot.glb" }),
+    );
+    let edited = client.call(
+        "editor.import_settings_edit",
+        json!({ "field": "scale", "value": 2.0 }),
+    );
+    assert_eq!(edited["pending_reimport"], json!(["assets/robot.glb"]));
+    client.call(
+        "editor.import_with",
+        json!({ "reimport": "assets/robot.glb", "confirm": true }),
+    );
+    let state = client.call("editor.import_settings_state", json!({}));
+    assert_eq!(state["pending_reimport"], json!([]));
+    assert_eq!(state["dirty"], false);
+    let meta = regia_asset::MetaSidecar::from_ron(&std::fs::read(meta_path).expect("meta after apply"))
+        .expect("parse meta");
+    assert!(meta.settings.unwrap_or_default().contains("scale: 2.0"));
+    assert!(!meta.sub_assets.iter().any(|part| part.path == "material/trim"));
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+fn review_model_glb(remove_material: bool) -> Vec<u8> {
+    let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    for i in [0u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+        "nodes":[{"name":"body","mesh":0},{"name":"hat","mesh":1,"translation":[0.0,2.0,0.0]}],
+        "meshes":[{"name":"m0","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]},
+            {"name":"m1","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":1}]}],
+        "materials":[{"name":"paint","pbrMetallicRoughness":{"baseColorFactor":[1.0,0.0,0.0,1.0]}},{"name":"trim"}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0.0,0.0,0.0],"max":[1.0,1.0,0.0]},
+            {"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],
+        "buffers":[{"byteLength":48}]}"#;
+    let mut json: Value = serde_json::from_str(json).expect("fixture JSON");
+    if remove_material {
+        json["materials"].as_array_mut().expect("materials").pop();
+        json["meshes"][1]["primitives"][0]["material"] = json!(0);
+    }
+    pack_review_glb(&json.to_string(), &bin)
+}
+
+fn pack_review_glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    let mut json = json.as_bytes().to_vec();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let mut glb = Vec::new();
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&((12 + 8 + json.len() + 8 + bin.len()) as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(bin);
+    glb
+}

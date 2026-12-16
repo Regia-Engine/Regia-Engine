@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The first-launch confirmation probe (ADR-157, reworked by ADR-173): after the boot splash is
 //! gone and the game-frame warm is back, a probe renderer on a warm worker draws the host's
-//! first scene (DO27's lobby) offscreen at the window's size, frame after frame, with GPU
+//! first scene (a partner game's lobby) offscreen at the window's size, frame after frame, with GPU
 //! timestamps on, so the GPU is busy enough to reach its clocks. It never holds the splash and
 //! never touches the runtime renderer.
 

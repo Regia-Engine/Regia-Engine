@@ -3,7 +3,7 @@
 //!
 //! - `kernel_matches_the_cpu_reference_*`: the compute kernel's skinned vertices equal
 //!   `skin_vertex_reference` (which repeats the vertex shaders' linear blend) on a 67-joint
-//!   tube (DO27's pilot skeleton size), with four and eight influences, linear and dual
+//!   tube (a partner game's pilot skeleton size), with four and eight influences, linear and dual
 //!   quaternion, scaled joints included.
 //! - `dual_quaternions_keep_a_twisted_tube_round`: the candy-wrapper test. A tube twisted 160°
 //!   between two joints collapses to a sixth of its radius at the blend with linear skinning;

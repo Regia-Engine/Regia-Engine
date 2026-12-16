@@ -442,7 +442,7 @@ impl GroundDelta for CraterBook {
 mod tests {
     #![expect(
         clippy::disallowed_methods,
-        reason = "test reference values; the asserts are kept bit for bit (ADR-8167)"
+        reason = "Independent reference arithmetic checks compatibility output bits (ADR-8167)."
     )]
     use super::*;
     use crate::compat::sampler::HeightGrid;

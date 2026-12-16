@@ -54,10 +54,11 @@ impl io::Write for LocalStream {
 }
 
 /// No local transport on this platform.
-pub(crate) fn start(
+pub(crate) fn start_with_policy(
     _token: String,
     _dir: &Path,
     _board: Option<crate::render_out::RenderOutBoard>,
+    _allow_fast_quit: bool,
 ) -> io::Result<Option<LocalServer>> {
     Ok(None)
 }

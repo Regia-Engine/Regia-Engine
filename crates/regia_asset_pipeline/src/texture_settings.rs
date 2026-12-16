@@ -375,13 +375,7 @@ impl TextureImporterSettings {
     /// cooked when that is smaller ([`crate::cook_diet::with_texture_cap`], ADR-8461).
     #[must_use]
     pub fn fit(&self, width: u32, height: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
-        let own = self.max_size.filter(|m| *m > 0);
-        let diet = crate::cook_diet::texture_cap().filter(|m| *m > 0);
-        let max = match (own, diet) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let Some(max) = max else {
+        let Some(max) = self.fit_edge() else {
             return (width, height, rgba);
         };
         if width.max(height) <= max {
@@ -392,6 +386,34 @@ impl TextureImporterSettings {
             level = halve_rgba8(level.0, level.1, &level.2);
         }
         level
+    }
+}
+
+impl TextureImporterSettings {
+    /// The largest edge [`Self::fit`] cooks: [`Self::max_size`], or the cook diet's cap when that
+    /// is smaller; `None` when neither applies.
+    fn fit_edge(&self) -> Option<u32> {
+        let own = self.max_size.filter(|m| *m > 0);
+        let diet = crate::cook_diet::texture_cap().filter(|m| *m > 0);
+        match (own, diet) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The `(width, height)` [`Self::fit`] produces for a `width`×`height` source, without the
+    /// pixels: each box-filter step halves both edges (an edge stops at 1).
+    #[must_use]
+    pub fn fit_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let Some(max) = self.fit_edge() else {
+            return (width, height);
+        };
+        let (mut w, mut h) = (width, height);
+        while w.max(h) > max && (w > 1 || h > 1) {
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        (w, h)
     }
 }
 

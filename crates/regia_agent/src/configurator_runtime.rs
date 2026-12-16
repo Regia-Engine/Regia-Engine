@@ -251,7 +251,7 @@ pub fn build(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let camera = match params.get("camera") {
         None | Some(Value::Null) => None,
         Some(v) => Some(serde_json::from_value::<Camera>(v.clone()).map_err(|e| {
-            RpcError::invalid_params(format!("`camera` is a jewelry.build/1 camera object ({e})"))
+            RpcError::invalid_params(format!("`camera` is a jewelry.build/2 camera object ({e})"))
         })?),
     };
     let wear_preset = str_param(params, "wear_preset")?.map(str::to_owned);
@@ -534,7 +534,7 @@ mod tests {
             &json!({ "wear_preset": "flipped", "output_gamut": "p3" }),
         )
         .expect("build");
-        assert_eq!(b["build"]["schema"], "jewelry.build/1");
+        assert_eq!(b["build"]["schema"], "jewelry.build/2");
         assert_eq!(b["build"]["wear"]["mirror"], true);
         assert_eq!(
             code(&build(&mut world, &json!({ "wear_preset": "nope" })).expect_err("wear")),
@@ -560,6 +560,28 @@ mod tests {
         .expect("reopen");
         assert_eq!(back["reopened"]["orderable_now"], true);
         assert_eq!(back["resolution"]["variant_key"], "1006");
+    }
+
+    #[test]
+    fn saved_build_majors_reopen_through_agent_surface() {
+        let mut world = World::new();
+        let open = json!({
+            "product_key": "house-a/p0001", "documents": documents(),
+            "tenant_id": "shop:example-shop", "tenant_houses": ["house-a"]
+        });
+        open_product(&mut world, &open).expect("open");
+        let current = build(&mut world, &json!({})).expect("build")["build"].clone();
+        let mut old = current.clone();
+        old["schema"] = json!("jewelry.build/1");
+        old["resolution"]["cart_mode"] = json!(regia_configurator::JEWELRY_BUILD_V1_CART_MODE);
+        for saved in [&old, &current] {
+            let mut request = open.clone();
+            request["build"] = saved.clone();
+            let reopened = open_product(&mut world, &request).expect("reopen");
+            assert_eq!(reopened["reopened"]["orderable_now"], true);
+            let written = build(&mut world, &json!({})).expect("write");
+            assert_eq!(written["build"], current);
+        }
     }
 
     #[test]

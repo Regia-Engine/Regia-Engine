@@ -1,8 +1,8 @@
-# `.ui.ron` format (v12)
+# `.ui.ron` format (v13)
 
 Frozen layout/authoring format for runtime UI trees (`docs/specs/18-runtime-ui.md` § 5).
 Parsed by `regia_ui::parse_ui_ron`, written by `regia_ui::write_ui_ron` (the UI designer's canonical
-writer, `docs/specs/81-ui-designer.md`). **Current version: 12** (ADR-10499; v11 ADR-9980; v10 ADR-2958).
+writer, `docs/specs/81-ui-designer.md`). **Current version: 13** (ADR-14598; v12 ADR-10499; v11 ADR-9980; v10 ADR-2958).
 
 | Version | Change | Migration |
 |---------|--------|-----------|
@@ -22,10 +22,11 @@ writer, `docs/specs/81-ui-designer.md`). **Current version: 12** (ADR-10499; v11
 | 11 (fold) | layout variants (ADR-7858, the same v11 fold under ADR-7724): top-level `variants: [(name?, when: (orientation?, min_width?, max_width?, min_aspect?, max_aspect?), overrides: { "<node>": { "<field>": <value> } })]`; the first variant whose `when` matches the window (logical px) applies on top of the base | none needed: the field is optional, so every earlier v11 file reads with the same meaning (`ui/v11-variants.ui.ron` exercises it); the v10 → v11 step already writes the final shape |
 | 11 (fold) | screen back, subtree disable and pivot (ADR-8252, folded into v11 before the v0.6.0 tag): file field `back` (`ignore` or `pop`); node field `disabled_subtree`; node field `pivot: (x, y)` | none needed: every addition is optional, so every earlier v11 file reads with the same meaning (corpus `ui/v11.ui.ron` unchanged; `ui/v11-screen.ui.ron` exercises the fold). The version stays 11 |
 | 12 | lobby widgets (ADR-10499, format batch 3; the widgets are ADR-10308): widget variants `lobby_room((teams?, labels?, localized?, manual?))`, `lobby_chat((max_lines?, labels?, localized?, manual?))`, `join_status((labels?, localized?, manual?))` | built in: every addition is a new widget variant, so v11 (and older) files load unchanged; the v11 → v12 step rewrites only the root `version` number. A file that names a v12 widget does not load in a v0.7 build (unknown variant) |
+| 13 | list selection and named text filters (ADR-14598, ADR-10239 § 7a, § 7b): `list` takes an optional third element `(mode?, selected?)` (`mode` `none`, `single`, `multi`); text input `filter: named("<name>")`, a rule registered in `UiInputFilters` | built in: both are optional, the two-element `list` still reads (no selection) and every older filter keeps its meaning, so v12 (and older) files load unchanged; the v12 → v13 step rewrites only the root `version` number. A v0.8 build refuses a v13 file with its version message |
 
 ## Rules
 
-- Top-level struct: `( version: 12, component?: ( ... ), root: ( ...node... ), variants?: [ ... ] )`.
+- Top-level struct: `( version: 13, component?: ( ... ), root: ( ...node... ), variants?: [ ... ] )`.
 - `variants` (ADR-7858): each `(name?, when: (...), overrides: {...})`. `when` takes `orientation` (`portrait`
   or `landscape`; square is landscape), `min_width` / `max_width` (logical window px) and `min_aspect` / `max_aspect`
   (width / height), all optional and inclusive. `overrides` maps a node key (a node name, the first match depth
@@ -37,7 +38,7 @@ writer, `docs/specs/81-ui-designer.md`). **Current version: 12** (ADR-10499; v11
   (`name: "hud"` ≡ `name: Some("hud")`).
 - Unit widget variants use snake_case (`widget: button`).
 - Localization spans: `Loc("menu-start")` or literal strings.
-- Files declaring a `version` newer than the current one (11) are rejected. v1 to v10 files are upgraded by
+- Files declaring a `version` newer than the current one (13) are rejected. v1 to v10 files are upgraded by
   the engine's built-in steps; any other older version needs a game-registered
   migrator in `UiMigrators` that upgrades the **source text** (the built-in steps then take it to
   v10). A game step registered for v1 to v9 is never used: the engine owns those steps.
@@ -172,7 +173,7 @@ A component is a `.ui.ron` document other documents instantiate by path; editing
 `button` · `toggle(bool)` · `slider(v,min,max,step)` · `progress(v)` ·
 `text_input(placeholder, multiline, options?)` · `dropdown([opts], selected?)` ·
 `tab_bar([tabs], active)` · `modal(open, close_on_cancel)` ·
-`tooltip(text, delay)` · `scroll(inertia, scrollbar)` · `list(count, row_h)` ·
+`tooltip(text, delay)` · `scroll(inertia, scrollbar)` · `list(count, row_h, selection?)` ·
 `focusable` · `stick(action, radius)` · `v_button(action)` ·
 `popup_menu([entries])` · `context_menu([entries])` · `menu_bar([entries])` ·
 `lobby_list((...))` · `scoreboard((...))` · `radar((...))` · `marker_layer((...))` ·
@@ -201,7 +202,17 @@ whole grapheme clusters; `0`, the default, is no limit; typing and pasting past 
 password field draws instead of its text (masked text is never copied or cut); `read_only` lets the text be selected but not
 changed; `filter` is `any` (default), `integer` (an optionally signed whole number) or `numeric` (an optionally signed decimal
 number), and an edit the filter refuses is dropped whole. The writer leaves the element out while every option is at its
-default, so `text_input("Name", false)` stays as written.
+default, so `text_input("Name", false)` stays as written. `filter: named("pin")` (v13; ADR-14598) uses the rule game code
+registers under that name in `UiInputFilters` (`register("pin", fn(&str) -> bool)`); the field follows the registry, so a rule
+registered after the UI spawned, replaced or removed applies on the next frame. While no rule has the name the field accepts
+any text and logs one warning; the UI designer's lint reports the name (`text_input_filter_unknown`).
+
+List selection (v13; ADR-14598): `list(20, 24.0, (mode: single, selected: [4]))`, both fields optional and the whole element
+too. `mode` is `none` (the default: no `ListSelection` is spawned and selection is left to game code), `single` (at most one
+item; of several `selected` indices the last is kept) or `multi`; `selected` lists the items selected when the list spawns,
+by index, and their rows carry `Selected`. The writer leaves the element out while both are at their defaults, so
+`list(20, 24.0)` stays as written. The UI designer's lint reports `selected` with mode `none`, several items in single mode
+and an index at or past a fixed item count (`list_selection_invalid`).
 
 Game widgets (v6; ADR-2958, `book/user-guide/game-widgets.md`), every field optional. A word may be `"loc:<key>"`.
 

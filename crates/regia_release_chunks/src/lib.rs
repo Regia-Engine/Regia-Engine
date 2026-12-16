@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Release chunks under a byte cap (`release-chunks` format version 1, ADR-8404).
 //!
-//! Rewritten in Rust from the behavior of the release packaging tools at pin `d6ed37677`
-//! (`regia-absorb-1`). Group names, size caps and directory prefixes are settings. Identifiers
-//! from that tree are not copied.
+//! Group names, size caps and directory prefixes are settings.
 //!
 //! Public algorithms: POSIX ustar (IEEE Std 1003.1 `pax`), SHA-256 and SHA-1 (FIPS 180-4),
 //! FNV-1a 64, and zstd frames (RFC 8878) via the `zstd` program. Release signatures use the
 //! workspace crates `ring` (Ed25519) and `blake3` (key id). SHA-256 and SHA-1 stay in this crate.
 //!
-//! `verify_release`, `diff_release` and `upload_plan` follow the release verify, diff and
-//! upload-plan requirements at pin `c9513623f` (`regia-absorb-4`, ADR-8557). Python was not copied.
-//! `sign_release` and `upload_with_backend` follow the release-sign requirements at the same pin
-//! (ADR-8687). The shell script was not copied. `CliBackend` uploads through a hosting CLI run
-//! as a child process with its arguments from an `upload_cli = 1` config (ADR-8846).
+//! `CliBackend` uploads through a hosting CLI run as a child process with arguments from an
+//! `upload_cli = 1` config (ADR-8846).
 //!
 //! Every written chunk is at most [`ChunkSettings::max_chunk_bytes`], and that cap is always
 //! below [`TWO_GIB`]. A group that does not fit is split until each piece fits, or refused

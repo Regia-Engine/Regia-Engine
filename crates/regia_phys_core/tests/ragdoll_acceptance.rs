@@ -647,9 +647,8 @@ fn ragdoll_strict_golden_fast_parity_and_snapshot_roundtrip() {
     assert_eq!(strict_hash, fast_hash);
     assert_eq!(strict_hash, snap_hash);
 
-    /// Strict 240-step ragdoll golden (powered walk -> full ragdoll with velocity -> ground), under the
-    /// `(R * I) * Rᵀ` inertia rotation order (ADR-14732, re-pinned in ADR-14795).
-    const GOLDEN_RAGDOLL_240: u64 = 0x6929_c70b_8025_d693;
+    /// State after 240 steps through powered walking, velocity transfer and supported ragdoll contact.
+    const GOLDEN_RAGDOLL_240: u64 = 0x8f44_8579_2ff7_14b1;
     println!("PLATFORM LEGS: ragdoll_strict_golden_fast_parity_and_snapshot_roundtrip {strict_hash:#018x}");
     assert_eq!(
         strict_hash, GOLDEN_RAGDOLL_240,

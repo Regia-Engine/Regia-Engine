@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `cargo xtask smoke` — the engine side of the DO27 alpha smoke list.
+//! `cargo xtask smoke` — the engine side of the partner game alpha smoke list.
 //!
 //! Rows that need a device share one headless session: `lookdev`'s chase soak
 //! ([`lookdev::soak::SoakOptions::MINUTE`]) on Switchbacks and Bore Twelve, then a
@@ -47,7 +47,7 @@ pub struct SmokeArgs {
     /// Frame height for the chase and the tunnel plate.
     #[arg(long, default_value_t = 1440)]
     pub height: u32,
-    /// DO27 content directory. When omitted, `REGIA_DO27_CONTENT` is used if it is a directory.
+    /// Partner content directory. When omitted, `REGIA_PARTNER_CONTENT` is used if it is a directory.
     #[arg(long)]
     pub content: Option<PathBuf>,
     /// Run only rows 19–21 (ultrawide, black sky, many units). Skips the map soaks.
@@ -149,7 +149,7 @@ pub fn resolve_content(flag: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = flag {
         return path.is_dir().then(|| path.to_path_buf());
     }
-    std::env::var_os("REGIA_DO27_CONTENT")
+    std::env::var_os("REGIA_PARTNER_CONTENT")
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
 }

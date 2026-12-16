@@ -27,7 +27,7 @@ pub fn time_of_frame(frame: u64, fps: f32) -> f64 {
     frame as f64 / f64::from(fps)
 }
 
-/// Depth of field at one instant, ready for [`regia_render::PhysicalCamera`].
+/// Depth of field at one instant, ready for `regia_render::PhysicalCamera`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DofSample {
     /// Distance to the plane in focus, metres.
@@ -358,7 +358,7 @@ fn fade_amount(shot: &Shot, local: f32) -> f32 {
     if shot.fade_in > 0.0 && local < shot.fade_in {
         fade = fade.max(1.0 - local / shot.fade_in);
     }
-    let remaining = shot.duration - local;
+    let remaining = shot.effective_duration() - local;
     if shot.fade_out > 0.0 && remaining < shot.fade_out {
         fade = fade.max(1.0 - remaining / shot.fade_out);
     }
@@ -369,14 +369,18 @@ impl ShotSequence {
     /// Total length in seconds.
     #[must_use]
     pub fn duration(&self) -> f64 {
-        self.shots.iter().map(|s| f64::from(s.duration)).sum()
+        self.shots.iter().map(|s| f64::from(s.effective_duration())).sum()
     }
 
     /// Start time, seconds, of shot `index`: the sum of the durations before it (an index past the
     /// end gives the total duration).
     #[must_use]
     pub fn shot_start(&self, index: usize) -> f64 {
-        self.shots.iter().take(index).map(|s| f64::from(s.duration)).sum()
+        self.shots
+            .iter()
+            .take(index)
+            .map(|s| f64::from(s.effective_duration()))
+            .sum()
     }
 
     /// Index of the shot with this name.
@@ -394,7 +398,12 @@ impl ShotSequence {
         let last = self.shots.len().checked_sub(1)?;
         let total = self.duration();
         // Unvalidated durations (NaN, negative) would make `clamp` abort: no locate then.
-        if !total.is_finite() || self.shots.iter().any(|s| s.duration.is_nan() || s.duration < 0.0) {
+        if !total.is_finite()
+            || self
+                .shots
+                .iter()
+                .any(|s| s.effective_duration().is_nan() || s.effective_duration() < 0.0)
+        {
             return None;
         }
         let time = if time.is_finite() {
@@ -404,9 +413,10 @@ impl ShotSequence {
         };
         let mut start = 0.0f64;
         for (index, shot) in self.shots.iter().enumerate() {
-            let end = start + f64::from(shot.duration);
+            let dur = shot.effective_duration();
+            let end = start + f64::from(dur);
             if time < end || index == last {
-                let local = ((time - start) as f32).clamp(0.0, shot.duration);
+                let local = ((time - start) as f32).clamp(0.0, dur);
                 return Some((index, local));
             }
             start = end;
@@ -420,10 +430,16 @@ impl ShotSequence {
     pub fn sample(&self, time: f64) -> Option<ShotSample> {
         let (index, local) = self.locate(time)?;
         let shot = &self.shots[index];
-        let path = &shot.camera.path;
+        let camera = shot.effective_camera();
+        let path = &camera.path;
         let total = self.duration();
         // Unvalidated durations (NaN, negative) would make `clamp` abort: no locate then.
-        if !total.is_finite() || self.shots.iter().any(|s| s.duration.is_nan() || s.duration < 0.0) {
+        if !total.is_finite()
+            || self
+                .shots
+                .iter()
+                .any(|s| s.effective_duration().is_nan() || s.effective_duration() < 0.0)
+        {
             return None;
         }
         let time = if time.is_finite() {
@@ -445,13 +461,13 @@ impl ShotSequence {
                 (target, target - eye)
             }
         };
-        let roll_degrees = shot.camera.roll.sample_or(local, 0.0);
-        let (rotation, up) = match sample_rotation(&shot.camera.rotation, local) {
+        let roll_degrees = camera.roll.sample_or(local, 0.0);
+        let (rotation, up) = match sample_rotation(&camera.rotation, local) {
             Some(keyed) => roll_rotation(keyed, roll_degrees),
             None => look_rotation_along(forward, Vec3::Y, roll_degrees),
         };
-        let fov_y_degrees = shot.camera.fov.sample_or(local, DEFAULT_FOV_DEGREES);
-        let dof = shot.camera.dof.as_ref().map(|dof| DofSample {
+        let fov_y_degrees = camera.fov.sample_or(local, DEFAULT_FOV_DEGREES);
+        let dof = camera.dof.as_ref().map(|dof| DofSample {
             focus_distance: if dof.focus_on_target {
                 eye.distance(target).max(1.0e-3)
             } else {

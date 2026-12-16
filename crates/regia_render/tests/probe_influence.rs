@@ -3,7 +3,7 @@
 //!
 //! The renderer picks up to four probes for the camera and blends them with weights that sum
 //! to one; the probe fallback once applied that blend at every pixel, so a probe
-//! captured somewhere else (DO27's tunnel or cockpit probe, a site across the map) painted its
+//! captured somewhere else (a partner game's tunnel or cockpit probe, a site across the map) painted its
 //! capture onto every glossy surface in view. Past a probe's box (and a margin) the pixel keeps
 //! its own environment. The older linear-march pass (lab, editor and MSAA frames) still blends
 //! the camera's probes everywhere: its lab goldens are blessed with that.

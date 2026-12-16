@@ -309,8 +309,10 @@ pub fn cook_project_cancellable(
         if is_terrain_layer(source) || terrain_inputs.contains(source) {
             continue;
         }
-        // Material functions cook into the graphs that call them.
-        if crate::matgraph_cook::is_material_function(source) {
+        // Material functions and layers cook into the graphs that reference them.
+        if crate::matgraph_cook::is_material_function(source)
+            || crate::matgraph_cook::is_material_layer(source)
+        {
             continue;
         }
         // Tiled tilesets are read through the maps that use them.
@@ -1309,8 +1311,8 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
         // ADR-3244: the PSD importer's first version.
         pack_importer_version(1, 0, 0)
     } else if ext == "bvh" {
-        // ADR-2532: the BVH importer's first version.
-        pack_importer_version(1, 0, 0)
+        // Recompute BVH rotation keys using the relative quaternion angle.
+        pack_importer_version(1, 0, 1)
     } else if crate::usd_import::is_usd_extension(ext) {
         // ADR-3235: the USD importer's first version (converted to glTF like FBX and OBJ; bump it
         // when either side changes).
@@ -4465,6 +4467,14 @@ mod tests {
             "editing the rule the referenced image matches must recook the converted source"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrected_bvh_rotation_tolerance_invalidates_old_cooks() {
+        assert!(
+            super::importer_version_for(std::path::Path::new("motion.bvh"), "bvh")
+                > regia_asset::pack_importer_version(1, 0, 0)
+        );
     }
 
     /// Changed default LOD thresholds invalidate the glTF cooker and every converter that

@@ -75,6 +75,60 @@ pub fn windows_build_dependencies_table() -> String {
     out
 }
 
+/// The GCC/Clang value of [`ENGINE_CXXFLAGS`]: no FMA contraction, astcenc's invariance define undone.
+const CC_CXXFLAGS: &str = "-ffp-contract=off -UASTCENC_NO_INVARIANCE";
+
+/// The per-target `CXXFLAGS_<triple>` values a game's `.cargo/config.toml` `[env]` table needs, as
+/// `(target triple, value)`: the engine workspace's own `[env]` lines (ADR-7878).
+///
+/// `cc` appends these after each C++ crate's own flags, so `meshopt` and `ctt-astcenc` build
+/// without FMA contraction and without astcenc's ISA-specific invariance define. Cargo reads
+/// `[env]` only from the build root's config, so a game built in its own workspace cooks
+/// different bytes without them. MSVC's `cl` does not contract under `/fp:precise`, so its line
+/// only undoes the define.
+pub const ENGINE_CXXFLAGS: &[(&str, &str)] = &[
+    ("x86_64-unknown-linux-gnu", CC_CXXFLAGS),
+    ("aarch64-unknown-linux-gnu", CC_CXXFLAGS),
+    ("aarch64-apple-darwin", CC_CXXFLAGS),
+    ("x86_64-apple-darwin", CC_CXXFLAGS),
+    ("aarch64-apple-ios", CC_CXXFLAGS),
+    ("aarch64-apple-ios-sim", CC_CXXFLAGS),
+    ("aarch64-linux-android", CC_CXXFLAGS),
+    ("x86_64-linux-android", CC_CXXFLAGS),
+    ("x86_64-pc-windows-gnu", CC_CXXFLAGS),
+    ("wasm32-unknown-unknown", CC_CXXFLAGS),
+    ("x86_64-pc-windows-msvc", "/UASTCENC_NO_INVARIANCE"),
+];
+
+/// The `[env]` key `cc` reads for `triple`: `CXXFLAGS_` and the triple with `-` as `_`.
+#[must_use]
+pub fn engine_cxxflags_key(triple: &str) -> String {
+    format!("CXXFLAGS_{}", triple.replace('-', "_"))
+}
+
+/// The `[env]` line for one [`ENGINE_CXXFLAGS`] entry (`KEY = "value"`, no newline).
+#[must_use]
+pub fn engine_cxxflags_line(triple: &str, value: &str) -> String {
+    format!("{} = \"{value}\"", engine_cxxflags_key(triple))
+}
+
+/// The comment above the `[env]` table that carries [`ENGINE_CXXFLAGS`].
+pub const ENGINE_CXXFLAGS_COMMENT: &str = "# Cook determinism (ADR-7878): `cc` appends these after each C++ crate's own flags. No FMA\n\
+# contraction, and astcenc's ISA-specific invariance define undone, so every host cooks the same\n\
+# bytes as the engine. Cargo reads `[env]` only from the build root, so the game carries them.";
+
+/// The `[env]` table every template's `.cargo/config.toml` ends with: [`ENGINE_CXXFLAGS_COMMENT`],
+/// the header and one [`engine_cxxflags_line`] per [`ENGINE_CXXFLAGS`] entry, newline-terminated.
+#[must_use]
+pub fn engine_cxxflags_env_table() -> String {
+    let mut out = format!("{ENGINE_CXXFLAGS_COMMENT}\n[env]\n");
+    for (triple, value) in ENGINE_CXXFLAGS {
+        out.push_str(&engine_cxxflags_line(triple, value));
+        out.push('\n');
+    }
+    out
+}
+
 /// Directory-root remaps every template's `.cargo/config.toml` ships (ADR-10370).
 ///
 /// The same roots as the engine workspace (ADR-10354), on the workspace rustflag
@@ -1151,6 +1205,98 @@ mod tests {
         }
     }
 
+    /// Every template that packages for Android carries the release-signing keys commented out
+    /// under `[platforms.android]`, with the environment names of the book's packaging page, so
+    /// uncommenting them is the whole setup; none is set (a fresh project must not name a keystore
+    /// it does not have).
+    #[test]
+    fn every_android_template_carries_commented_signing_lines() {
+        const LINES: [&str; 4] = [
+            "# keystore = \"env:REGIA_ANDROID_KEYSTORE\"",
+            "# keystore_password = \"env:REGIA_ANDROID_KEYSTORE_PASSWORD\"",
+            "# key_alias = \"env:REGIA_ANDROID_KEY_ALIAS\"",
+            "# key_password = \"env:REGIA_ANDROID_KEY_PASSWORD\"",
+        ];
+        let mut android = 0;
+        for id in TEMPLATE_IDS.iter().copied() {
+            let files = template_files(id).unwrap_or(&[]);
+            let Some(text) = files
+                .iter()
+                .find(|(file, _)| *file == "Regia.toml")
+                .map(|(_, text)| *text)
+            else {
+                continue;
+            };
+            let Some(start) = text.find("[platforms.android]") else {
+                continue;
+            };
+            android += 1;
+            let section = &text[start + 1..];
+            let section = &section[..section.find("\n[").unwrap_or(section.len())];
+            for line in LINES {
+                assert!(
+                    section.lines().any(|l| l.trim() == line),
+                    "{id}: [platforms.android] has `{line}`"
+                );
+            }
+            let table: toml::Table = toml::from_str(text).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let keys = table
+                .get("platforms")
+                .and_then(|p| p.get("android"))
+                .and_then(toml::Value::as_table);
+            assert!(
+                keys.is_some_and(|keys| !keys.contains_key("keystore")),
+                "{id}: no keystore is set"
+            );
+        }
+        assert!(android >= 4, "the Android templates were found: {android}");
+    }
+
+    /// A shipped game quits with `ExitMode::Fast` (hide, bounded flush of saves and the pipeline
+    /// cache, end the process); a debug build keeps the engine's default clean exit, whose ordered
+    /// teardown is what tests and leak checks read. Every template sets it in the file that builds
+    /// its game app, behind `not(debug_assertions)`, and never unconditionally.
+    #[test]
+    fn every_template_quits_fast_in_release_builds() {
+        let setup_file = |id: &str| match id {
+            "quick" => "src/main.rs",
+            "net_game" => "client/src/main.rs",
+            _ => "game/src/lib.rs",
+        };
+        for id in TEMPLATE_IDS.iter().copied() {
+            let files = template_files(id).unwrap_or(&[]);
+            let path = setup_file(id);
+            let text = files
+                .iter()
+                .find(|(file, _)| *file == path)
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{id} has {path}"));
+            // Code lines only: a comment may name the mode without setting it.
+            let sets: Vec<usize> = text
+                .match_indices("ExitMode::Fast")
+                .map(|(at, _)| at)
+                .filter(|&at| {
+                    let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+                    !text[line_start..at].trim_start().starts_with("//")
+                })
+                .collect();
+            assert!(!sets.is_empty(), "{id}/{path} sets ExitMode::Fast");
+            for at in sets {
+                let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+                let before = &text[..line_start];
+                let guard = before
+                    .lines()
+                    .rev()
+                    .take(2)
+                    .any(|line| line.contains("not(debug_assertions)"));
+                assert!(
+                    guard || text[line_start..at].contains("not(debug_assertions)"),
+                    "{id}/{path}: ExitMode::Fast is set only when not(debug_assertions)"
+                );
+            }
+        }
+    }
+
     /// ADR-12561: Cargo applies `[patch]` only from the root manifest of a build, so every entry of
     /// the engine's `[patch.crates-io]` that no engine crate already names by the same path is in
     /// each template's root as the engine's copy, and the templates patch nothing else.
@@ -1208,6 +1354,126 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The `CXXFLAGS_*` keys of a cargo config's `[env]` table, as `(key, value)` (the value of a
+    /// `{ value = "…" }` table too).
+    fn cxxflags_env(config: &str, what: &str) -> Vec<(String, String)> {
+        let table: toml::Table = toml::from_str(config).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let env = table
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        let mut out: Vec<(String, String)> = env
+            .iter()
+            .filter(|(key, _)| key.starts_with("CXXFLAGS_"))
+            .map(|(key, value)| {
+                let text = value
+                    .as_str()
+                    .or_else(|| value.get("value").and_then(toml::Value::as_str))
+                    .unwrap_or_else(|| panic!("{what}: {key} is not a string"));
+                (key.clone(), text.to_owned())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// [`ENGINE_CXXFLAGS`] as sorted `(key, value)` pairs.
+    fn engine_cxxflags_pairs() -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = ENGINE_CXXFLAGS
+            .iter()
+            .map(|(triple, value)| (engine_cxxflags_key(triple), (*value).to_owned()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// ADR-14451: [`ENGINE_CXXFLAGS`] is exactly the engine workspace's own `[env]` CXXFLAGS (both
+    /// directions), so a change to one fails here until the other follows.
+    #[test]
+    fn engine_cxxflags_match_the_engine_cargo_config() {
+        let engine = cxxflags_env(
+            include_str!("../../../.cargo/config.toml"),
+            "the engine .cargo/config.toml",
+        );
+        assert_eq!(engine.len(), 11, "{engine:?}");
+        assert_eq!(engine, engine_cxxflags_pairs());
+        let table = engine_cxxflags_env_table();
+        assert!(table.starts_with(ENGINE_CXXFLAGS_COMMENT), "{table}");
+        assert_eq!(cxxflags_env(&table, "the env table"), engine_cxxflags_pairs());
+    }
+
+    /// [`ENGINE_CXXFLAGS`] names every target a game cooks or ships on: the gating desktop and
+    /// Android targets, macOS, and iOS (devices and the Simulator).
+    #[test]
+    fn engine_cxxflags_cover_every_shipping_target() {
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "aarch64-linux-android",
+            "aarch64-apple-darwin",
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+        ] {
+            assert!(
+                ENGINE_CXXFLAGS.iter().any(|(t, _)| *t == triple),
+                "no CXXFLAGS entry for {triple}"
+            );
+        }
+    }
+
+    /// ADR-14451: Cargo reads `[env]` only from the build root's config, so every template's
+    /// `.cargo/config.toml` carries each [`ENGINE_CXXFLAGS`] line (as the table
+    /// [`engine_cxxflags_env_table`] writes) and no other CXXFLAGS.
+    #[test]
+    fn every_template_carries_the_engine_cxxflags() {
+        for id in TEMPLATE_IDS.iter().copied() {
+            let files = template_files(id).unwrap_or(&[]);
+            let config = files
+                .iter()
+                .find(|(path, _)| *path == ".cargo/config.toml")
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{id} has a .cargo/config.toml"));
+            assert_eq!(
+                cxxflags_env(config, id),
+                engine_cxxflags_pairs(),
+                "{id}: [env] CXXFLAGS differ from the engine's"
+            );
+            for (triple, value) in ENGINE_CXXFLAGS {
+                let line = engine_cxxflags_line(triple, value);
+                assert!(config.lines().any(|l| l == line), "{id}: missing `{line}`");
+            }
+            assert!(
+                config.ends_with(&engine_cxxflags_env_table()),
+                "{id}: the config ends with the engine [env] table"
+            );
+        }
+    }
+
+    /// ADR-14451: every template's root manifest builds third-party crates (the engine among them)
+    /// at `opt-level = 2` in dev builds; Cargo reads profiles only from the root manifest.
+    #[test]
+    fn every_template_optimizes_dependencies_in_dev_builds() {
+        for id in TEMPLATE_IDS.iter().copied() {
+            let files = template_files(id).unwrap_or(&[]);
+            let root = files
+                .iter()
+                .find(|(path, _)| *path == "Cargo.toml")
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("{id} has a root Cargo.toml"));
+            let table: toml::Table = toml::from_str(root).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let opt = table
+                .get("profile")
+                .and_then(|p| p.get("dev"))
+                .and_then(|d| d.get("package"))
+                .and_then(|p| p.get("*"))
+                .and_then(|s| s.get("opt-level"))
+                .and_then(toml::Value::as_integer);
+            assert_eq!(opt, Some(2), "{id}: [profile.dev.package.\"*\"] opt-level");
         }
     }
 

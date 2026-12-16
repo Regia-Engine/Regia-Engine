@@ -1755,8 +1755,7 @@ run = "--test phys2_repros"
 tag = "later"
 needs = ["bodies", "shapes-convex", "mesh", "heightfield", "queries", "ccd", "character"]
 owner_lane = "S9a (alpha repros), D4 collide-and-slide (character repros)"
-pending = true
-notes = "the A1 repro suite; lands with the repro-suite branch, re-tag per test once it is on the base"
+notes = "the A1 repro suite; runs green on phys_v2 default (ADR-15623)"
 
 [[row]]
 path = "crates/regia_physics/tests/prediction_facade.rs"
@@ -1888,3 +1887,74 @@ tag = "later"
 needs = ["bodies", "vehicle"]
 owner_lane = "phys2-v090-facade-vehicles-joints"
 notes = "drives a facade ray-cast Vehicle through the ECS on both backends (accelerate and steer); on phys_v2 the ray-cast impulses flow into the core body and the core solver integrates and resolves the chassis-ground contact"
+
+[[row]]
+path = "crates/regia_physics/tests/jointed_wall_ccd.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test jointed_wall_ccd"
+tag = "later"
+needs = ["bodies", "shapes-convex", "ccd", "joints-core", "joints-d6"]
+owner_lane = "phys2 jointed wall CCD (ADR-15123)"
+features = ["phys_v2"]
+notes = "twenty ragdolls into a 0.2 m wall at 50 m/s and at 100 m/s; zero segment centers finish behind the wall. Poses come from PhysicsPose. Beyond alpha: joints-d6"
+
+[[row]]
+path = "crates/regia_physics/tests/feel_parity.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test feel_parity"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "phys2 feel parity (ADR-14792)"
+notes = "built-in feel scenarios compared against blessed .feelrec baselines; beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/change_tick_propagation.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite change_tick_propagation::"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+notes = "pure facade Transform write-back moves change ticks for GlobalTransform propagation"
+
+[[row]]
+path = "crates/regia_physics/tests/phys_v2_kinematic_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test phys_v2_kinematic_alloc"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+notes = "stopped position-based kinematic body allocates no more per steady step than a quiet static body on phys_v2"
+
+[[row]]
+path = "crates/regia_physics/tests/presentation_world.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test presentation_world"
+tag = "later"
+needs = ["bodies", "joints-core"]
+owner_lane = "presentation debris (ADR-15596)"
+notes = "local presentation-only debris and ragdoll world stays isolated from authoritative sim state"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_facade_goldens.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_facade_goldens"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "v091-veh-facade-vehicles"
+notes = "drive, turn, brake and suspension-travel goldens of the facade ray-cast vehicle on both backends; phys_v2 Strict pins are the cross-architecture check (ADR-15624)"
+
+[[row]]
+path = "crates/regia_framework/tests/net_vehicle_replay.rs"
+kind = "physics"
+package = "regia_framework"
+run = "--features net --test net_vehicle_replay"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "v091-veh-facade-vehicles"
+notes = "two scripted server runs of a networked facade vehicle match on physics digest and encoded NetVehicleState bytes (ADR-15624)"

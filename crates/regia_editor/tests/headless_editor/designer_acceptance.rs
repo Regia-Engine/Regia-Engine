@@ -742,7 +742,7 @@ fn designer_acceptance_copy_to_document_for_generated_children() {
     write_atomic(
         &badge_path,
         br##"(
-    version: 12,
+    version: 13,
     component: (
         params: [
             (name: "caption", type: string, default: "New", targets: [(node: "Caption", property: text)]),

@@ -93,6 +93,12 @@ run time is checked when the action runs (a bad one fails that action).
   `bad_value`. A world variable whose board is not in `world:` is `unknown_scope`; an empty or `/` name, a
   non-finite float default or more than 64 of either list is `bad_value`; a repeated name is
   `duplicate_name`.
+- **Entity references** (ADR-14363): the format has no entity-reference field. A graph names a scene entity
+  with an ordinary action of the engine task `scene.resolve_entity`, whose `guid` binding is a string literal
+  holding the entity's stable scene GUID (`EntityGuid`) and whose `into` binding names the key that receives
+  it. Each run resolves the GUID again: on success it writes `BbValue::Entity` to `into` and succeeds; when no
+  entity carries the GUID it removes `into` and fails. The editor's entity drop writes exactly this node
+  (`book/agents/logic-graph-wires.md`).
 
 ## Compile errors
 

@@ -36,6 +36,16 @@ pub use winit::platform::android::activity::AndroidApp;
 #[derive(Resource, Clone)]
 pub struct AndroidAppHandle(pub AndroidApp);
 
+impl AndroidAppHandle {
+    /// The game's launch arguments from the launching intent's `args` extra
+    /// (`am start --esa args a,b` gives `["a", "b"]`); empty without one. See
+    /// [`crate::launch_args`].
+    #[must_use]
+    pub fn launch_args(&self) -> Vec<String> {
+        crate::launch_args::launch_args()
+    }
+}
+
 /// The current activity, for services that are free functions (`open_url`, `system_locale`). Set by
 /// [`init`] each time `PlatformPlugin` is built (`android_main` may run more than once per process).
 static APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
@@ -144,6 +154,27 @@ pub fn launch_intent_string_extra(key: &str) -> Option<String> {
             None
         }
     }
+}
+
+/// The launch arguments the activity's launching intent carried under `key`: its string array
+/// (`am start --esa key a,b`), else its string (`--es key a`) as one argument; empty without either
+/// or when the JNI call fails (logged). See `crate::launch_args`.
+pub(crate) fn launch_intent_args(key: &str) -> Vec<String> {
+    let array = match jvm::intent_string_array_extra(key) {
+        Ok(array) => array,
+        Err(err) => {
+            tracing::warn!(target: "regia_platform", "intent extra {key}: {err}");
+            None
+        }
+    };
+    // A string extra under the same key is only read when there is no array: `getStringArrayExtra`
+    // answers null for a `--es` value.
+    let single = if array.is_none() {
+        launch_intent_string_extra(key)
+    } else {
+        None
+    };
+    crate::launch_args::from_extras(array, single)
 }
 
 /// `Intent.ACTION_VIEW` for the URL.
@@ -490,3 +521,6 @@ pub(crate) fn apply_cursor_grab(
         Ok(())
     })
 }
+
+/// The keyboard's character map as a keymap (`crate::keymap`, ADR-14602).
+pub(crate) use jvm::keymap::{keymap_name, read_keymap};

@@ -14,12 +14,7 @@ use serde_json::{Value, json};
 use crate::protocol::RpcError;
 
 fn policy_name(policy: PresentPolicy) -> &'static str {
-    match policy {
-        PresentPolicy::Vsync => "vsync",
-        PresentPolicy::Uncapped => "uncapped",
-        PresentPolicy::Vrr => "vrr",
-        PresentPolicy::Mailbox => "mailbox",
-    }
+    policy.name()
 }
 
 fn hdr_name(hdr: HdrOutput) -> &'static str {
@@ -133,11 +128,12 @@ mod tests {
             PresentPolicy::Uncapped,
             PresentPolicy::Vrr,
             PresentPolicy::Mailbox,
+            PresentPolicy::Fifo,
         ]
         .into_iter()
         .map(policy_name)
         .collect();
-        assert_eq!(names, ["vsync", "uncapped", "vrr", "mailbox"]);
+        assert_eq!(names, ["vsync", "uncapped", "vrr", "mailbox", "fifo"]);
     }
 
     #[test]

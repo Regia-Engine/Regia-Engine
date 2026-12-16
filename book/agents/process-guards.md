@@ -36,7 +36,18 @@ runner calls `regia_platform::poll_fast_exit(&mut app)` after each update; if it
 `AppExit` the request also writes ends it the clean way.
 
 What persists must be written by a flush job or synced by `keep_file_on_fast_exit`: nothing is
-dropped, so `Drop` impls do not run.
+dropped, so `Drop` impls do not run. The engine registers two flush jobs itself:
+
+- `pipeline cache`: the renderer's pipeline cache file;
+- `save`: with `regia_framework`'s `SaveFlowPlugin`, the save requests still queued when the quit
+  arrives (`SaveRequest::Save`, `QuickSave` and `Delete` written that frame are written to the
+  storage backend; loads are dropped). No job is added when nothing is queued.
+
+The engine default stays `ExitMode::Clean`. Projects from `regia new` quit fast in release builds:
+the game plugin inserts `ExitMode::Fast` under `cfg!(not(debug_assertions))` (the `quick` template
+through `regia_quick::Builder::exit_mode`, the `net_game` client in its setup; its server stays
+clean), so debug builds and the editor keep the clean exit. Delete that line to keep the clean exit
+everywhere.
 
 ### `quit.request { mode: "fast" }`
 
@@ -56,9 +67,18 @@ leaves the socket first. The connection then closes. Check it in the app's log:
 (`timeout` instead of `ok` for a job cut at the budget). The process exit code is 0, or 5 if the hard
 deadline ended it.
 
+If the app thread is blocked and never takes an authorized `quit.request { mode: "fast" }` within
+the request's deadline (30 s, or `timeout_ms` plus 5 s), both the WebSocket and local transports
+answer `F0006` ("no answer within ... ms; the process ends now with exit code 5") and arm the exit
+watchdog (~250 ms grace, exit code 5, no fast-exit flush; ADR-14183, ADR-14627). Callers without
+`play` permission (or scoped tokens without `quit.request` and `play`), requests already claimed by
+the app thread for its own fast-exit flush, and processes already inside a deliberate/fast exit
+flush get plain `F0006` instead so an active flush is never cut short.
+
 | Error | When |
 |---|---|
 | `INVALID_PARAMS` (`F0002`) | `mode` is not a string, or not `clean` or `fast`. |
+| `TIMEOUT` (`F0006`) | The app thread did not answer in time. For an authorized, unclaimed `mode: "fast"` request when no exit flush has begun, the message notes that the process ends with exit code 5 (~250 ms grace, no flush). |
 
 ## Single instance
 

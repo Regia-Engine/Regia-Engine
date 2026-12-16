@@ -55,7 +55,10 @@ fn read_cooked(root: &Path, sub: &str) -> Vec<u8> {
 /// Bit-exact: the decoded clip serializes to the same bytes as the source clip (every `f32` by its
 /// bit pattern, every key, every name).
 fn assert_bit_exact(payload: &[u8], source: &AnimationClip) {
-    assert_eq!(AnimationClip::cooked_payload_version(payload), 3);
+    assert_eq!(
+        AnimationClip::cooked_payload_version(payload),
+        regia_animation::clip::CLIP_FORMAT_VERSION
+    );
     assert!(
         AnimationClip::compressed_cooked_payload(payload).is_none(),
         "a lossless clip has a Raw body"
@@ -74,7 +77,10 @@ fn assert_bit_exact(payload: &[u8], source: &AnimationClip) {
 }
 
 fn assert_compressed(payload: &[u8], source: &AnimationClip) {
-    assert_eq!(AnimationClip::cooked_payload_version(payload), 3);
+    assert_eq!(
+        AnimationClip::cooked_payload_version(payload),
+        regia_animation::clip::CLIP_FORMAT_VERSION
+    );
     assert!(
         AnimationClip::compressed_cooked_payload(payload).is_some(),
         "an unflagged clip still compresses"

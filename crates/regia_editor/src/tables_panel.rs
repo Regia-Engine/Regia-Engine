@@ -1203,7 +1203,14 @@ pub fn tables_panel(ui: &mut egui::Ui, world: &mut World) {
 
 fn draw(ui: &mut egui::Ui, panel: &mut TablesPanel, project: Option<&Path>, lookup: &SchemaLookup<'_>) {
     let _span = tracing::trace_span!(target: "regia_editor", "tables_panel_draw").entered();
-    crate::data_panels::header(ui, "Tables", "curve tables · choosers · data tables");
+    crate::data_panels::header(
+        ui,
+        &tr!("ed-tables-panel-tables", "Tables"),
+        &tr!(
+            "ed-tables-panel-header-detail",
+            "curve tables · choosers · data tables"
+        ),
+    );
     ui.horizontal(|ui| {
         ui.selectable_value(
             &mut panel.tab,

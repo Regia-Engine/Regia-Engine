@@ -957,6 +957,25 @@ impl CaptureDeterminism {
     }
 }
 
+impl FrameRenderer {
+    /// Whether the deterministic-capture paths ([`CaptureDeterminism`]) are on: a pipeline
+    /// manifest frame recipe notes it, replay draws with the same paths.
+    pub(crate) fn capture_paths_on(&self) -> bool {
+        self.ddgi.bake_sync && self.culler.ordered() && self.emissive_cache.complete()
+    }
+
+    /// Runs `f` with the deterministic-capture paths on when `on`, put back after.
+    pub(crate) fn with_capture_paths<R>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        if !on {
+            return f(self);
+        }
+        let guard = CaptureDeterminism::enter(self);
+        let out = f(self);
+        guard.exit(self);
+        out
+    }
+}
+
 /// The deterministic-capture overrides one frame takes (`CaptureDeterminism`), counted per
 /// thread: `enter` runs on the frame's calling thread, and lib tests render in parallel on
 /// their own threads (a process-wide count would race them).

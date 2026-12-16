@@ -862,3 +862,82 @@ fn delete_referrers_agent_query_and_clear_round_trip_through_undo_redo() {
         );
     }
 }
+
+#[test]
+fn tag_manager_methods_dispatch_and_share_the_global_undo_stack() {
+    use regia_framework::tags::{TagContainer, TagRegistry};
+
+    let project = regia_test_utils::unique_temp_dir("parity-tag-manager");
+    let mut agent = Agent::new(&project);
+    agent.call("editor.tag_add", json!({ "name": "Combat.Burn" }));
+    let commented = agent.call(
+        "editor.tag_comment",
+        json!({ "name": "Combat.Burn", "comment": "Fire damage" }),
+    );
+    assert_eq!(commented["comment"], "Fire damage");
+    let tree = agent.call("editor.tag_tree", json!({ "search": "burn" }));
+    assert_eq!(tree["count"], 1);
+    assert_eq!(tree["tags"][0]["name"], "Combat.Burn");
+
+    let entity = agent.app.world_mut().spawn_empty().id();
+    let before = agent.call("editor.history", json!({}))["undo_depth"].clone();
+    let refused = agent
+        .try_call(
+            "editor.tag_pick",
+            json!({ "entity": entity.to_bits(), "tag": "Combat.Typo" }),
+        )
+        .expect_err("picker refuses an undeclared name through the dispatcher");
+    assert_eq!(code(&refused), "undeclared_tag");
+    assert_eq!(agent.call("editor.history", json!({}))["undo_depth"], before);
+    agent.call(
+        "editor.tag_pick",
+        json!({ "entity": entity.to_bits(), "tag": "Combat.Burn" }),
+    );
+    let usages = agent.call("editor.tag_usages", json!({ "name": "Combat.Burn" }));
+    assert_eq!(usages["entities"][0]["entity"], entity.to_bits());
+
+    agent.call(
+        "editor.tag_rename",
+        json!({ "name": "Combat.Burn", "new_name": "Combat.Fire" }),
+    );
+    let registry = TagRegistry::load(&project.join("assets/game.tags.ron")).expect("renamed table");
+    assert_eq!(
+        registry.resolve("Combat.Burn").expect("redirect").name(),
+        "Combat.Fire"
+    );
+    let held = agent.app.world().get::<TagContainer>(entity).expect("container");
+    assert_eq!(held.names(), ["Combat.Fire"]);
+
+    agent
+        .app
+        .world_mut()
+        .entity_mut(entity)
+        .insert(TagContainer::from_names(["Combat.Fire", "Gone.Unknown"]).expect("valid tag names"));
+    assert_eq!(agent.call("editor.tag_unknown", json!({}))["count"], 1);
+    let before = agent.call("editor.history", json!({}))["undo_depth"]
+        .as_u64()
+        .expect("depth");
+    agent.call("editor.tag_cleanup", json!({}));
+    assert_eq!(agent.call("editor.history", json!({}))["undo_depth"], before + 1);
+    assert_eq!(agent.call("editor.tag_unknown", json!({}))["count"], 0);
+    agent.call("editor.undo", json!({}));
+    assert_eq!(agent.call("editor.tag_unknown", json!({}))["count"], 1);
+
+    let refused = agent
+        .try_call("editor.tag_delete", json!({ "name": "Combat.Fire" }))
+        .expect_err("used tags require force");
+    assert_eq!(code(&refused), "tag_in_use");
+    agent.call(
+        "editor.tag_delete",
+        json!({ "name": "Combat.Fire", "force": true }),
+    );
+    assert_eq!(agent.call("editor.tag_tree", json!({}))["count"], 0);
+    agent.call("editor.undo", json!({}));
+    let held = agent
+        .app
+        .world()
+        .get::<TagContainer>(entity)
+        .expect("restored container");
+    assert_eq!(held.names(), ["Combat.Fire", "Gone.Unknown"]);
+    std::fs::remove_dir_all(project).expect("remove fixture");
+}

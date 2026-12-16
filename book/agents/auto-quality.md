@@ -16,7 +16,7 @@ of the first scene after the splash (off by default since v0.1.0, ADR-173), and 
     (`{ p50_ms, p95_ms, budget_ms, frames, clock, size, stepped_down, verdict, monitor_size,
     window_mode, size_mismatch }`). Since v0.5.1 `monitor_size` is the physical size of the
     monitor the window was on (null when unknown), `window_mode` the mode the host asked for
-    (`windowed`, `borderless_fullscreen`, empty without a window), and `size_mismatch` is true when
+    (`windowed`, `borderless_fullscreen`, `exclusive_fullscreen`, empty without a window), and `size_mismatch` is true when
     fullscreen was asked for but the probe drew smaller than the monitor (the window had left
     fullscreen or was not there yet): its numbers are not the monitor's, so it steps nothing down
     (`stepped_down` false, the preset and `tier` unchanged, no re-warm) and the probe at the monitor

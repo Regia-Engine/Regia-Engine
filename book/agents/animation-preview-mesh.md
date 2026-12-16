@@ -40,6 +40,38 @@ preview. Set `panel` to `anim_graph`, `anim_clip`, `anim_montage`, or
 `anim_retarget`. Capture `anim_graph` with a blend-space node selected to see
 its blended pose. The response contains the PNG as `png_base64`.
 
+## Morph targets
+
+When the previewed mesh has morph targets (blend shapes), the preview controls
+show a **Morph targets** list with one slider per target, from 0 to 1. Moving a
+slider deforms the preview at once, on top of the current pose. **Reset morph
+weights** sets every slider back to 0. Each view keeps its own weights. The weights
+are preview state: they are not saved and do not go on the undo stack. Long
+lists scroll, and every slider is reachable with Tab and adjustable with the
+arrow keys.
+
+`editor.anim_preview_morphs { view, weights?, reset? }` reads or sets the same
+weights.
+
+- `view` takes the same values as `editor.anim_preview_mesh`.
+- `weights` is an object of target names to numbers from 0 to 1, for example
+  `{ "smile": 0.5 }`. A weight of 0 clears that target. Targets you do not name
+  keep their weights.
+- `reset: true` sets every weight to 0 before `weights` applies.
+
+The result is `{ mesh_ready, targets: [{ name, weight }] }`. `targets` lists every
+morph target of the preview mesh, in the order the sliders show them. Until the
+mesh has loaded, `mesh_ready` is false and `targets` is empty.
+
+Errors (`data.code`):
+
+- `anim_preview_no_rig`: the view needs an open rig, as above.
+- `anim_preview_no_mesh`: `weights` was given before the view had a mesh. Open
+  the view's panel and poll `editor.anim_preview_mesh` until `loading` is false.
+- `anim_preview_morph_unknown`: a name in `weights` is not a morph target of the
+  preview mesh. Call with `view` alone to list the targets.
+- `F0002`: a weight outside 0 to 1, `weights` that is not an object, or `reset` that is not a bool.
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -47,4 +79,5 @@ One minimal call per method on this page that is not already shown in a fence ab
 
 ```json
 editor.anim_preview_mesh {"view": "<view>"}
+editor.anim_preview_morphs {"view": "<view>"}
 ```

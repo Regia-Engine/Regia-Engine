@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Default-look goldens: the four DO27-like shots of `lookdev::default_look` on the
+//! Default-look goldens: the four partner-like shots of `lookdev::default_look` on the
 //! runtime defaults (Desktop High profile, default post stack, default fog), lavapipe,
 //! 320×180 at a fixed sunny-day EV100 (auto exposure reads the histogram back
 //! asynchronously, so it is not frame-exact). Bless with `REGIA_BLESS=1`.

@@ -192,7 +192,7 @@ fn write_replay(project: &Path, ticks: u32) -> PathBuf {
         writer = writer.inputs(tick, &[]);
     }
     std::fs::create_dir_all(project).expect("project dir");
-    let path = project.join("clock.do27replay");
+    let path = project.join("clock.matchreplay");
     let staging = path.with_extension("tmp");
     std::fs::write(&staging, writer.finish()).expect("write replay");
     std::fs::rename(&staging, &path).expect("rename replay");
@@ -222,11 +222,7 @@ fn run(tag: &str, script: impl FnOnce(&mut Client, &Path, &Path) + Send + 'stati
     time.paused = true;
     app.insert_resource(time);
     app.insert_resource(settings());
-    app.insert_resource(Environment {
-        ibl: false,
-        ambient_lux: 18_000.0,
-        double_sided: true,
-    });
+    app.insert_resource(Environment::new(false, 18_000.0).with_double_sided(true));
     app.insert_resource(log.clone());
     app.add_systems(FixedUpdate, slide);
     app.add_systems(Update, record);

@@ -14,7 +14,7 @@ The byte-level description is [`docs/formats/terrain.md`](../../docs/formats/ter
 | File | Registry name | What it holds |
 |---|---|---|
 | `<map>.meshlayers.ron` | `terrain-mesh-layers` (v1) | The layers (one source each: `Passages`, `Gltf`, `Collision`, `Volume`), the world geometry settings (`geom`), the authored sim ground mode (`Full` or `Nested(max_level)`), the ground tile size and the section rule |
-| `<map>.passages.ron` | `terrain-mesh-layers` (same family, v1) | A passage description: centrelines, widths, ceilings, openings, junctions; for an imported file also DO27's baked sampled block, mouth holes and triangle count |
+| `<map>.passages.ron` | `terrain-mesh-layers` (same family, v1) | A passage description: centrelines, widths, ceilings, openings, junctions; for an imported file also a partner game's baked sampled block, mouth holes and triangle count |
 | `<map>.meshlayers` | `terrain-mesh-layers-cooked` (v3, a cache; v1 files from v0.6.0 and v2 files from v0.7.0 still load) | `RGML` magic, a header (version, input hash, copies of the settings and ground mode), the canonical section (everything the run time reads: settings, lattice constants, ground mode, tile levels, pins, overrides, the `i32` mm triangles in 1024 m tiles, the ground counts, cut bitmaps, the support pages, sections, portals, zones, plugs) and the presentation section |
 
 `content_hash` is the BLAKE3 of the canonical section's hashed prefix: its version and its head. The head holds one
@@ -62,7 +62,7 @@ Measure a device with `cargo bench -p regia_world_geom --features stage_b --benc
 the section and of the whole file, the deferred load, the body check alone, and the device's cost of allocating the
 counts.
 
-## Importing a map's passages from DO27
+## Importing a map's passages from a partner game
 
 ```sh
 regia terrain passages import maps/switchbacks/tunnels.json            # writes maps/switchbacks/switchbacks.passages.ron
@@ -144,7 +144,7 @@ with `WorldGeom::sections()`, `portals()`, `zones()` and `blockers()`, or in the
   `GeomState::set_blocker`.
 - **Skylight shafts** (openings of kind `skylight`, `skylight_*` or `shaft`) are open cuts: the cook opens the ramp's
   climb to the sky before meshing, so no lid stands in the shaft column and a body falling in from the plain meets
-  none (DO27 known issue K8). `skylight_segments_opened` in the report counts them.
+  none (a partner game known issue K8). `skylight_segments_opened` in the report counts them.
 
 <!-- ignore-reason: a fragment; `bytes` is a cooked `<map>.meshlayers` the host already read -->
 ```rust,ignore
@@ -158,7 +158,7 @@ for s in geom.sections() {
 ## Cooking from the CLI
 
 ```sh
-regia terrain passages import bore.json --json          # a do27-tunnels-v2/1 description -> bore.passages.ron
+regia terrain passages import bore.json --json          # a partner-tunnels-v2/1 description -> bore.passages.ron
 regia terrain cook bore.meshlayers.ron --ground-y -5 --width-m 512 --json   # writes bore.meshlayers
 ```
 
@@ -209,9 +209,9 @@ The same cook writes `<map>.viscells.ron` beside the document (work item W-21, A
 [Cells from the mesh-layer bake](viscells.md#cells-from-the-mesh-layer-bake)). `--json` adds `viscells` (that
 path), `vis_cells` and `vis_portals`. A cook error exits non-zero with the code in the message.
 
-## DO27's `do27-tunnels-v2/1` descriptions (`tunnel_bake`)
+## A partner game's `partner-tunnels-v2/1` descriptions (`tunnel_bake`)
 
-`regia_world_geom::tunnel_bake` is DO27's offline one-description baker rewritten in Rust: `validate_description`
+`regia_world_geom::tunnel_bake` is a partner game's offline one-description baker rewritten in Rust: `validate_description`
 (every rule of the format, a message that names the fix), `sample` (the pinned Stage A sampler; no ground means
 unknown overburden, every segment an open cut), `build_meshes` (collision = the pinned mesher, render = the
 subdivision above), `build_terrain_cut`, `build_nav` (the centreline graph), `check_consistency` (five rules:
@@ -286,7 +286,7 @@ The summary then carries `ground`: `mode`, `lattice_n`, `ground_tile_cells`, `ti
 level), `tile_levels` (every tile, ascending index `b * tiles_per_side + a`), `hanging_vertices`, `ring_pins`,
 `mouths` (`id`, `rings`, `ring_vertices`, `cut_triangles`, `collar_triangles`), `sim_bytes`, `budget_bytes`,
 `max_pitch_step_m` (the largest step across a pitch border, `Nested` only) and `content_hash`. That cook samples the
-layout on the given heightfield, not DO27's baked block; the map's real cook still checks `passages_drift`.
+layout on the given heightfield, not a partner game's baked block; the map's real cook still checks `passages_drift`.
 `--height-scale-m` (default 2048) and `--height-offset-m` (default 0) map PNG counts to metres.
 
 ## Cliff shells: `render_only` and `cover` (ADR-8597)
@@ -304,13 +304,13 @@ hides the drawn ground under it. Both are omitted when unset, so older documents
 | `meshlayers_parse` | document, passages file | not RON, or an unknown field |
 | `meshlayers_invalid` | document, passages file, cook | a value out of range (the message names the field); a blocker run on an unknown passage, overlapping another, or crossing a cover change or junction |
 | `geom_bad_settings` | `GeomSettings::normalized` | a setting is not finite or out of range |
-| `passages_import` | `regia terrain passages import` | the JSON is not `do27-tunnels/1` or is missing a block |
+| `passages_import` | `regia terrain passages import` | the JSON is not `partner-tunnels/1` or is missing a block |
 | `passages_unsampled` | `regia terrain passages export` | a Regia-authored file has no sampled block to export |
 | `passages_drift` | cook | an imported sampled block differs from the layout sampled on this terrain: re-import |
 | `input_missing` | cook, `regia terrain check-layers` | a file the document names cannot be read, or a sweep was requested with no patches and no on-foot grid (never an empty pass) |
 | `ground_invalid` | cook | the heightfield is not an `n x n` lattice with a finite width, offset and step |
 | `cook_not_built` | cook | `Gltf`/`Collision` sources (W-16) or `Volume` (W-32) that are not `render_only` (a render-only layer's source is hashed, not meshed, ADR-8597). A non-zero displacement whose absolute sum is at most 0.05 m is still `cook_not_built` (W-16). A larger sum is `render_off_collision` |
-| `tunnel_description_invalid` | `tunnel_bake` | a `do27-tunnels-v2/1` description failed validation (the message names the field and the fix) |
+| `tunnel_description_invalid` | `tunnel_bake` | a `partner-tunnels-v2/1` description failed validation (the message names the field and the fix) |
 | `tunnel_bake_disagrees` | `tunnel_bake::bake` (strict) | two outputs disagree; the message lists each failing rule with its measured value |
 | `mouth_unknown` | cook | a layer `fills` a hole id its source has no mouth for |
 | `mouth_not_simple` | cook | a mouth's ring touches itself at a lattice vertex (also two mouths whose cuts touch at a vertex only) |
@@ -398,8 +398,8 @@ when none fits) and `tiles` (a `Nested` map: up to 32 ground tiles held finer th
 
 ## Checking it
 
-- `cargo test -p regia_world_geom --test meshlayers_formats`: `do27_json_imports_to_the_same_canonical_mesh`,
-  `do27_json_round_trips_byte_identically`, `settings_change_moves_content_hash`,
+- `cargo test -p regia_world_geom --test meshlayers_formats`: `partner_json_imports_to_the_same_canonical_mesh`,
+  `partner_json_round_trips_byte_identically`, `settings_change_moves_content_hash`,
   `every_canonical_field_moves_content_hash`, `runtime_reads_only_the_canonical_section`, `newer_versions_are_refused`.
 - `cargo test -p regia_world_geom --lib units`: `m_to_mm_inverts_mm_to_m_below_2_23`.
 - `cargo test -p regia_world_geom --features fixtures --test passage_render`: `collision_triangles_never_reach_the_draw_list`,

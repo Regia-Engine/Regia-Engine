@@ -57,7 +57,7 @@ CompileErrors impl Debug	derive(Debug)
 CompileErrors impl Eq	derive(Eq)
 CompileErrors impl Error	derive(Error)
 CompileErrors impl PartialEq	derive(PartialEq)
-CompiledGraph	pub struct CompiledGraph { pub wgsl: Arc<str>, pub vertex_wgsl: Option<Arc<str>>, pub uses_uv1: bool, pub uses_time: bool, pub key: u64, pub graph_hash: u64, pub switches: BTreeMap<String, bool>, pub params: Vec<ParamSlot>, pub textures: Vec<TextureSlot>, pub node_types: BTreeMap<String, ValueType>, pub lowered_nodes: usize, pub function_calls: usize }
+CompiledGraph	pub struct CompiledGraph { pub wgsl: Arc<str>, pub vertex_wgsl: Option<Arc<str>>, pub uses_uv1: bool, pub uses_time: bool, pub key: u64, pub graph_hash: u64, pub switches: BTreeMap<String, bool>, pub params: Vec<ParamSlot>, pub textures: Vec<TextureSlot>, pub node_types: BTreeMap<String, ValueType>, pub lowered_nodes: usize, pub function_calls: usize, pub shared_param_sets: Vec<SharedParamSetUse>, pub shared_params: Vec<SharedParamSlot>, pub warnings: Vec<String> }
 CompiledGraph	pub use compile::CompiledGraph
 CompiledGraph impl Clone	derive(Clone)
 CompiledGraph impl Debug	derive(Debug)
@@ -65,6 +65,10 @@ CompiledGraph impl PartialEq	derive(PartialEq)
 CompiledGraph::code	pub fn code(&self) -> GraphCode
 CompiledGraph::origin_slot	pub fn origin_slot(&self) -> Option<usize>
 CompiledGraph::param	pub fn param(&self, _: &str) -> Option<&ParamSlot>
+ComposedLayerStack	pub struct ComposedLayerStack { pub graph: MaterialGraph, pub report: LayerStackReport }
+ComposedLayerStack impl Clone	derive(Clone)
+ComposedLayerStack impl Debug	derive(Debug)
+ComposedLayerStack impl PartialEq	derive(PartialEq)
 CookedGraphError	pub enum CookedGraphError { Compile(CompileErrors), Instance(InstanceError), Postcard(postcard::Error), NewerVersion { found: u32 }, ParamSlots(usize), TextureSlot(u8), BadValue(&'static str) }
 CookedGraphError impl Debug	derive(Debug)
 CookedGraphError impl Error	derive(Error)
@@ -88,13 +92,13 @@ CookedMaterialGraph::to_postcard	pub fn to_postcard(&self) -> Result<Vec<u8>, Co
 FormatError	pub enum FormatError { NewerVersion { found: u32, expected: u32 }, Ron(String), Migration(String), Function(String), Param(String) }
 FormatError impl Debug	derive(Debug)
 FormatError impl Error	derive(Error)
-FunctionInput	pub struct FunctionInput { pub name: String, pub ty: ValueType }
+FunctionInput	pub struct FunctionInput { pub name: String, pub ty: ValueType, pub optional: bool, pub default: Option<ParamValue> }
 FunctionInput impl Clone	derive(Clone)
 FunctionInput impl Debug	derive(Debug)
 FunctionInput impl Deserialize	derive(Deserialize)
-FunctionInput impl Eq	derive(Eq)
 FunctionInput impl PartialEq	derive(PartialEq)
 FunctionInput impl Serialize	derive(Serialize)
+FunctionInput::new	pub fn new(_: impl Into<String>, _: ValueType) -> Self
 FunctionSource	pub enum FunctionSource { Inline(MaterialFunction), File(String) }
 FunctionSource impl Clone	derive(Clone)
 FunctionSource impl Debug	derive(Debug)
@@ -141,6 +145,51 @@ InstanceError impl Debug	derive(Debug)
 InstanceError impl Error	derive(Error)
 InstanceError impl PartialEq	derive(PartialEq)
 InstanceError::code	pub fn code(&self) -> &'static str
+LAYER_STACK_ERROR_CODES	pub const LAYER_STACK_ERROR_CODES: [&str; 10]
+LayerComposeOptions	pub struct LayerComposeOptions { pub preview: LayerPreviewMode, pub missing_policy: MissingLayerPolicy }
+LayerComposeOptions impl Clone	derive(Clone)
+LayerComposeOptions impl Copy	derive(Copy)
+LayerComposeOptions impl Debug	derive(Debug)
+LayerComposeOptions impl Default	derive(Default)
+LayerComposeOptions impl Eq	derive(Eq)
+LayerComposeOptions impl PartialEq	derive(PartialEq)
+LayerError	pub enum LayerError { NewerVersion { found: u32, expected: u32 }, ZeroVersion, Ron(String), Invalid(String) }
+LayerError impl Debug	derive(Debug)
+LayerError impl Error	derive(Error)
+LayerPreviewMode	pub enum LayerPreviewMode { Full, Solo(usize), Mask(usize) }
+LayerPreviewMode impl Clone	derive(Clone)
+LayerPreviewMode impl Copy	derive(Copy)
+LayerPreviewMode impl Debug	derive(Debug)
+LayerPreviewMode impl Default	derive(Default)
+LayerPreviewMode impl Eq	derive(Eq)
+LayerPreviewMode impl PartialEq	derive(PartialEq)
+LayerReadError	pub enum LayerReadError { NotFound(String), Io(String) }
+LayerReadError impl Clone	derive(Clone)
+LayerReadError impl Debug	derive(Debug)
+LayerReadError impl Eq	derive(Eq)
+LayerReadError impl Error	derive(Error)
+LayerReadError impl PartialEq	derive(PartialEq)
+LayerStackError	pub struct LayerStackError { pub code: &'static str, pub entry: Option<String>, pub asset: Option<String>, pub message: String }
+LayerStackError impl Clone	derive(Clone)
+LayerStackError impl Debug	derive(Debug)
+LayerStackError impl Display	impl Display for LayerStackError
+LayerStackError impl Eq	derive(Eq)
+LayerStackError impl Error	impl Error for LayerStackError
+LayerStackError impl PartialEq	derive(PartialEq)
+LayerStackReport	pub struct LayerStackReport { pub entry_count: usize, pub active_count: usize, pub texture_bindings: usize, pub texture_binding_limit: usize, pub param_slots: usize, pub param_slot_limit: usize, pub warnings: Vec<String>, pub entries: Vec<ResolvedLayerEntry> }
+LayerStackReport impl Clone	derive(Clone)
+LayerStackReport impl Debug	derive(Debug)
+LayerStackReport impl Default	derive(Default)
+LayerStackReport impl PartialEq	derive(PartialEq)
+LevelSharedParamSet	pub struct LevelSharedParamSet { pub path: String }
+LevelSharedParamSet impl Clone	derive(Clone)
+LevelSharedParamSet impl Component	derive(Component)
+LevelSharedParamSet impl Debug	derive(Debug)
+LevelSharedParamSet impl Default	derive(Default)
+LevelSharedParamSet impl Eq	derive(Eq)
+LevelSharedParamSet impl PartialEq	derive(PartialEq)
+LevelSharedParamSet impl Reflect	derive(Reflect)
+LevelSharedParamSet::new	pub fn new(_: impl Into<String>) -> Self
 LibraryEntry	pub struct LibraryEntry { pub graph: MaterialGraph, pub revision: u64 }
 LibraryEntry impl Clone	derive(Clone)
 LibraryEntry impl Debug	derive(Debug)
@@ -148,12 +197,18 @@ LibraryEntry impl PartialEq	derive(PartialEq)
 MATFUNC_FORMAT_VERSION	pub const MATFUNC_FORMAT_VERSION: u32
 MATGRAPH_FORMAT_VERSION	pub const MATGRAPH_FORMAT_VERSION: u32
 MATINST_FORMAT_VERSION	pub const MATINST_FORMAT_VERSION: u32
+MATLAYER_FORMAT_VERSION	pub const MATLAYER_FORMAT_VERSION: u32
+MATPARAMS_FORMAT_VERSION	pub const MATPARAMS_FORMAT_VERSION: u32
 MAX_LOWERED_NODES	pub const MAX_LOWERED_NODES: usize
 MAX_LOWERED_NODES	pub use compile::MAX_LOWERED_NODES
+MAX_MATERIAL_LAYERS	pub const MAX_MATERIAL_LAYERS: usize
 MAX_NOISE_OCTAVES	pub const MAX_NOISE_OCTAVES: u32
 MAX_NOISE_OCTAVES	pub use compile::MAX_NOISE_OCTAVES
 MAX_PARAMS	pub const MAX_PARAMS: usize
 MAX_PARAMS	pub use compile::MAX_PARAMS
+MAX_SHARED_PARAMS	pub const MAX_SHARED_PARAMS: usize
+MAX_SHARED_PARAM_SETS_PER_MATERIAL	pub const MAX_SHARED_PARAM_SETS_PER_MATERIAL: usize
+MAX_SHARED_PARAM_SETS_PER_MATERIAL	pub use compile::MAX_SHARED_PARAM_SETS_PER_MATERIAL
 MAX_STATIC_SWITCHES	pub const MAX_STATIC_SWITCHES: usize
 MAX_STATIC_SWITCHES	pub use compile::MAX_STATIC_SWITCHES
 MaterialBuildError	pub enum MaterialBuildError { MissingTexture(String), Instance(InstanceError), SwitchMismatch(String), SlotOutOfRange { name: String, slot: usize, max: usize } }
@@ -161,7 +216,7 @@ MaterialBuildError impl Clone	derive(Clone)
 MaterialBuildError impl Debug	derive(Debug)
 MaterialBuildError impl Error	derive(Error)
 MaterialBuildError impl PartialEq	derive(PartialEq)
-MaterialFunction	pub struct MaterialFunction { pub format_version: u32, pub name: String, pub inputs: Vec<FunctionInput>, pub nodes: BTreeMap<String, Node>, pub outputs: BTreeMap<String, String> }
+MaterialFunction	pub struct MaterialFunction { pub format_version: u32, pub name: String, pub category: String, pub description: String, pub expose_to_library: bool, pub inputs: Vec<FunctionInput>, pub nodes: BTreeMap<String, Node>, pub outputs: BTreeMap<String, String> }
 MaterialFunction impl Clone	derive(Clone)
 MaterialFunction impl Debug	derive(Debug)
 MaterialFunction impl Deserialize	derive(Deserialize)
@@ -169,13 +224,14 @@ MaterialFunction impl PartialEq	derive(PartialEq)
 MaterialFunction impl Serialize	derive(Serialize)
 MaterialFunction::from_ron	pub fn from_ron(_: &str) -> Result<Self, FormatError>
 MaterialFunction::to_ron	pub fn to_ron(&self) -> Result<String, FormatError>
-MaterialGraph	pub struct MaterialGraph { pub format_version: u32, pub name: String, pub params: Vec<ParamDecl>, pub textures: Vec<TextureDecl>, pub switches: Vec<SwitchDecl>, pub functions: BTreeMap<String, FunctionSource>, pub nodes: BTreeMap<String, Node>, pub output: SurfaceOutputs, pub shading: Shading }
+MaterialGraph	pub struct MaterialGraph { pub format_version: u32, pub name: String, pub params: Vec<ParamDecl>, pub textures: Vec<TextureDecl>, pub switches: Vec<SwitchDecl>, pub functions: BTreeMap<String, FunctionSource>, pub shared_param_sets: BTreeMap<String, String>, pub layers: Vec<crate::layer::MaterialLayerSlot>, pub nodes: BTreeMap<String, Node>, pub output: SurfaceOutputs, pub shading: Shading }
 MaterialGraph impl Clone	derive(Clone)
 MaterialGraph impl Debug	derive(Debug)
 MaterialGraph impl Deserialize	derive(Deserialize)
 MaterialGraph impl PartialEq	derive(PartialEq)
 MaterialGraph impl Serialize	derive(Serialize)
 MaterialGraph::from_ron	pub fn from_ron(_: &str) -> Result<Self, FormatError>
+MaterialGraph::layer_slot_error	pub fn layer_slot_error(&self) -> Option<String>
 MaterialGraph::migrate_to_latest	pub fn migrate_to_latest(&mut self) -> Result<u32, FormatError>
 MaterialGraph::migrate_with	pub fn migrate_with(&mut self, _: &[VersionStep<Self>]) -> Result<u32, FormatError>
 MaterialGraph::new	pub fn new(_: impl Into<String>) -> Self
@@ -223,7 +279,41 @@ MaterialInstance::param_block	pub fn param_block(&self, _: &MaterialGraph, _: f3
 MaterialInstance::set	pub fn set(&mut self, _: impl Into<String>, _: ParamValue) -> &mut Self
 MaterialInstance::to_ron	pub fn to_ron(&self) -> Result<String, FormatError>
 MaterialInstance::validate	pub fn validate(&self, _: &MaterialGraph) -> Result<(), InstanceError>
-Node	pub enum Node { TexCoord, VertexColor, WorldPosition, WorldNormal, ViewDirection, CameraDistance, Time, Param(String), Float(f32), Vec2([f32; 2]), Vec3([f32; 3]), Vec4([f32; 4]), Sample { texture: String, uv: String, lod: Option<String> }, Triplanar { texture: String, scale: String, sharpness: f32 }, UvTransform { uv: String, scale: [f32; 2], offset: [f32; 2], rotation: f32 }, Parallax { texture: String, channel: Channel, uv: String, scale: String, min_steps: f32, max_steps: f32 }, Add(String, String), Sub(String, String), Mul(String, String), Div(String, String), Min(String, String), Max(String, String), Pow(String, String), Dot(String, String), Lerp { a: String, b: String, t: String }, Smoothstep { edge0: String, edge1: String, x: String }, Saturate(String), OneMinus(String), Abs(String), Normalize(String), Length(String), Swizzle { input: String, channels: String }, Append(String, String), Fresnel { power: String }, HeightBlend { a: String, b: String, height_a: String, height_b: String, t: String, depth: f32 }, UnpackNormal(String), NormalStrength { normal: String, strength: String }, BlendNormals { base: String, detail: String, mode: NormalBlend }, TexCoord1, ObjectPosition, Sin(String), Cos(String), Frac(String), Switch { switch: String, on: String, off: String }, Call { function: String, args: BTreeMap<String, String>, output: Option<String> }, Input(String), Wind, Noise { input: String, octaves: u32 }, Code { inputs: Vec<CodeInput>, textures: Vec<String>, output: ValueType, outputs: Vec<CodeOutput>, code: String } }
+MaterialLayer	pub struct MaterialLayer { pub format_version: u32, pub name: String, pub category: String, pub description: String, pub params: Vec<ParamDecl>, pub textures: Vec<TextureDecl>, pub switches: Vec<SwitchDecl>, pub functions: BTreeMap<String, FunctionSource>, pub nodes: BTreeMap<String, Node>, pub output: SurfaceOutputs }
+MaterialLayer impl Clone	derive(Clone)
+MaterialLayer impl Debug	derive(Debug)
+MaterialLayer impl Deserialize	derive(Deserialize)
+MaterialLayer impl PartialEq	derive(PartialEq)
+MaterialLayer impl Serialize	derive(Serialize)
+MaterialLayer::from_ron	pub fn from_ron(_: &str) -> Result<Self, LayerError>
+MaterialLayer::new	pub fn new(_: impl Into<String>) -> Self
+MaterialLayer::to_ron	pub fn to_ron(&self) -> Result<String, LayerError>
+MaterialLayer::validate	pub fn validate(&self) -> Result<(), LayerError>
+MaterialLayerSlot	pub struct MaterialLayerSlot { pub name: String, pub layer: String, pub blend: Option<String>, pub mask_node: Option<String>, pub weight: f32, pub enabled: bool, pub param_overrides: BTreeMap<String, ParamValue>, pub texture_overrides: BTreeMap<String, String> }
+MaterialLayerSlot impl Clone	derive(Clone)
+MaterialLayerSlot impl Debug	derive(Debug)
+MaterialLayerSlot impl Deserialize	derive(Deserialize)
+MaterialLayerSlot impl PartialEq	derive(PartialEq)
+MaterialLayerSlot impl Serialize	derive(Serialize)
+MaterialLayerSlot::new	pub fn new(_: impl Into<String>, _: impl Into<String>) -> Self
+MaterialParamSet	pub struct MaterialParamSet { pub format_version: u32, pub name: String, pub description: String, pub params: Vec<SharedParamDecl> }
+MaterialParamSet impl Clone	derive(Clone)
+MaterialParamSet impl Debug	derive(Debug)
+MaterialParamSet impl Deserialize	derive(Deserialize)
+MaterialParamSet impl PartialEq	derive(PartialEq)
+MaterialParamSet impl Serialize	derive(Serialize)
+MaterialParamSet::from_ron	pub fn from_ron(_: &str) -> Result<Self, ParamSetError>
+MaterialParamSet::new	pub fn new(_: impl Into<String>) -> Self
+MaterialParamSet::to_ron	pub fn to_ron(&self) -> Result<String, ParamSetError>
+MaterialParamSet::validate	pub fn validate(&self) -> Result<(), ParamSetError>
+MissingLayerPolicy	pub enum MissingLayerPolicy { Error, SkipUpperWithWarning }
+MissingLayerPolicy impl Clone	derive(Clone)
+MissingLayerPolicy impl Copy	derive(Copy)
+MissingLayerPolicy impl Debug	derive(Debug)
+MissingLayerPolicy impl Default	derive(Default)
+MissingLayerPolicy impl Eq	derive(Eq)
+MissingLayerPolicy impl PartialEq	derive(PartialEq)
+Node	pub enum Node { TexCoord, VertexColor, WorldPosition, WorldNormal, ViewDirection, CameraDistance, Time, Param(String), Float(f32), Vec2([f32; 2]), Vec3([f32; 3]), Vec4([f32; 4]), Sample { texture: String, uv: String, lod: Option<String> }, Triplanar { texture: String, scale: String, sharpness: f32 }, UvTransform { uv: String, scale: [f32; 2], offset: [f32; 2], rotation: f32 }, Parallax { texture: String, channel: Channel, uv: String, scale: String, min_steps: f32, max_steps: f32 }, Add(String, String), Sub(String, String), Mul(String, String), Div(String, String), Min(String, String), Max(String, String), Pow(String, String), Dot(String, String), Lerp { a: String, b: String, t: String }, Smoothstep { edge0: String, edge1: String, x: String }, Saturate(String), OneMinus(String), Abs(String), Normalize(String), Length(String), Swizzle { input: String, channels: String }, Append(String, String), Fresnel { power: String }, HeightBlend { a: String, b: String, height_a: String, height_b: String, t: String, depth: f32 }, UnpackNormal(String), NormalStrength { normal: String, strength: String }, BlendNormals { base: String, detail: String, mode: NormalBlend }, TexCoord1, ObjectPosition, Sin(String), Cos(String), Frac(String), Switch { switch: String, on: String, off: String }, Call { function: String, args: BTreeMap<String, String>, output: Option<String> }, Input(String), Wind, Noise { input: String, octaves: u32 }, Code { inputs: Vec<CodeInput>, textures: Vec<String>, output: ValueType, outputs: Vec<CodeOutput>, code: String }, SharedParam { set: String, name: String, ty: ValueType }, NamedRerouteDecl { name: String, input: String }, NamedRerouteUse(String) }
 Node impl Clone	derive(Clone)
 Node impl Debug	derive(Debug)
 Node impl Deserialize	derive(Deserialize)
@@ -274,6 +364,9 @@ ParamRange::clamp	pub fn clamp(self, _: f32) -> f32
 ParamRange::clamp_value	pub fn clamp_value(self, _: ParamValue) -> ParamValue
 ParamRange::contains_value	pub fn contains_value(self, _: ParamValue) -> bool
 ParamRange::error	pub fn error(self) -> Option<String>
+ParamSetError	pub enum ParamSetError { NewerVersion { found: u32, expected: u32 }, ZeroVersion, Ron(String), Invalid(String) }
+ParamSetError impl Debug	derive(Debug)
+ParamSetError impl Error	derive(Error)
 ParamSlot	pub struct ParamSlot { pub name: String, pub slot: usize, pub ty: ValueType }
 ParamSlot	pub use compile::ParamSlot
 ParamSlot impl Clone	derive(Clone)
@@ -290,6 +383,10 @@ ParamValue impl Serialize	derive(Serialize)
 ParamValue::is_finite	pub fn is_finite(self) -> bool
 ParamValue::to_vec4	pub fn to_vec4(self) -> [f32; 4]
 ParamValue::value_type	pub fn value_type(self) -> ValueType
+ResolvedLayerEntry	pub struct ResolvedLayerEntry { pub index: usize, pub name: String, pub layer: String, pub blend: Option<String>, pub mask_node: Option<String>, pub weight: f32, pub enabled: bool, pub missing: bool, pub param_names: BTreeMap<String, String>, pub texture_names: BTreeMap<String, String>, pub texture_count: usize, pub output_slots: Vec<String> }
+ResolvedLayerEntry impl Clone	derive(Clone)
+ResolvedLayerEntry impl Debug	derive(Debug)
+ResolvedLayerEntry impl PartialEq	derive(PartialEq)
 ShaderCache	pub struct ShaderCache { .. }
 ShaderCache impl Debug	derive(Debug)
 ShaderCache impl Default	derive(Default)
@@ -309,6 +406,102 @@ Shading impl Default	impl Default for Shading
 Shading impl Deserialize	derive(Deserialize)
 Shading impl PartialEq	derive(PartialEq)
 Shading impl Serialize	derive(Serialize)
+SharedEntryId	pub struct SharedEntryId { pub set: SharedSetId, pub slot: u32 }
+SharedEntryId impl Clone	derive(Clone)
+SharedEntryId impl Copy	derive(Copy)
+SharedEntryId impl Debug	derive(Debug)
+SharedEntryId impl Deserialize	derive(Deserialize)
+SharedEntryId impl Eq	derive(Eq)
+SharedEntryId impl Hash	derive(Hash)
+SharedEntryId impl Ord	derive(Ord)
+SharedEntryId impl PartialEq	derive(PartialEq)
+SharedEntryId impl PartialOrd	derive(PartialOrd)
+SharedEntryId impl Serialize	derive(Serialize)
+SharedEntrySnapshot	pub struct SharedEntrySnapshot { pub name: String, pub slot: usize, pub value: ParamValue, pub default_value: ParamValue, pub overridden: bool, pub category: String, pub tooltip: String, pub range: Option<ParamRange> }
+SharedEntrySnapshot impl Clone	derive(Clone)
+SharedEntrySnapshot impl Debug	derive(Debug)
+SharedEntrySnapshot impl PartialEq	derive(PartialEq)
+SharedMaterialValues	pub struct SharedMaterialValues { .. }
+SharedMaterialValues impl Default	derive(Default)
+SharedMaterialValues impl Resource	derive(Resource)
+SharedMaterialValues::apply_asset_defaults	pub fn apply_asset_defaults(&mut self, _: &str, _: MaterialParamSet) -> Result<(), SharedValueError>
+SharedMaterialValues::asset	pub fn asset(&self, _: &str) -> Option<&MaterialParamSet>
+SharedMaterialValues::entries	pub fn entries(&self, _: &str) -> Result<Vec<SharedEntrySnapshot>, SharedValueError>
+SharedMaterialValues::entry_id	pub fn entry_id(&self, _: &str, _: &str) -> Result<SharedEntryId, SharedValueError>
+SharedMaterialValues::get	pub fn get(&self, _: &str, _: &str) -> Result<ParamValue, SharedValueError>
+SharedMaterialValues::list_sets	pub fn list_sets(&self) -> Vec<SharedSetSummary>
+SharedMaterialValues::new	pub fn new() -> Self
+SharedMaterialValues::param_sets_map	pub fn param_sets_map(&self) -> BTreeMap<String, MaterialParamSet>
+SharedMaterialValues::register_set	pub fn register_set(&mut self, _: impl Into<String>, _: MaterialParamSet, _: SharedParamScope) -> Result<SharedSetId, SharedValueError>
+SharedMaterialValues::remove_set	pub fn remove_set(&mut self, _: &str) -> bool
+SharedMaterialValues::rename_entry_live	pub fn rename_entry_live(&mut self, _: &str, _: &str, _: &str) -> Result<(), SharedValueError>
+SharedMaterialValues::reset_level_sets	pub fn reset_level_sets(&mut self) -> usize
+SharedMaterialValues::reset_set	pub fn reset_set(&mut self, _: &str) -> Result<(), SharedValueError>
+SharedMaterialValues::scope	pub fn scope(&self, _: &str) -> Option<SharedParamScope>
+SharedMaterialValues::set	pub fn set(&mut self, _: &str, _: &str, _: ParamValue) -> Result<(), SharedValueError>
+SharedMaterialValues::set_by_id	pub fn set_by_id(&mut self, _: SharedEntryId, _: ParamValue) -> Result<(), SharedValueError>
+SharedMaterialValues::set_scope	pub fn set_scope(&mut self, _: &str, _: SharedParamScope) -> Result<(), SharedValueError>
+SharedMaterialValues::sync_to_renderer	pub fn sync_to_renderer(&mut self, _: &mut FrameRenderer) -> Result<usize, SharedValueError>
+SharedParamDecl	pub struct SharedParamDecl { pub name: String, pub value: ParamValue, pub category: String, pub tooltip: String, pub range: Option<ParamRange> }
+SharedParamDecl impl Clone	derive(Clone)
+SharedParamDecl impl Debug	derive(Debug)
+SharedParamDecl impl Deserialize	derive(Deserialize)
+SharedParamDecl impl PartialEq	derive(PartialEq)
+SharedParamDecl impl Serialize	derive(Serialize)
+SharedParamDecl::new	pub fn new(_: impl Into<String>, _: ParamValue) -> Self
+SharedParamScope	pub enum SharedParamScope { Project, Level }
+SharedParamScope impl Clone	derive(Clone)
+SharedParamScope impl Copy	derive(Copy)
+SharedParamScope impl Debug	derive(Debug)
+SharedParamScope impl Default	derive(Default)
+SharedParamScope impl Deserialize	derive(Deserialize)
+SharedParamScope impl Eq	derive(Eq)
+SharedParamScope impl Hash	derive(Hash)
+SharedParamScope impl PartialEq	derive(PartialEq)
+SharedParamScope impl Reflect	derive(Reflect)
+SharedParamScope impl Serialize	derive(Serialize)
+SharedParamScope::as_str	pub fn as_str(self) -> &'static str
+SharedParamScope::parse	pub fn parse(_: &str) -> Option<Self>
+SharedParamSetUse	pub struct SharedParamSetUse { pub slot: usize, pub alias: String, pub path: String, pub entries: Vec<String> }
+SharedParamSetUse	pub use compile::SharedParamSetUse
+SharedParamSetUse impl Clone	derive(Clone)
+SharedParamSetUse impl Debug	derive(Debug)
+SharedParamSetUse impl Eq	derive(Eq)
+SharedParamSetUse impl PartialEq	derive(PartialEq)
+SharedParamSlot	pub struct SharedParamSlot { pub set_slot: usize, pub set_alias: String, pub set_path: String, pub entry: String, pub entry_slot: usize, pub ty: ValueType }
+SharedParamSlot	pub use compile::SharedParamSlot
+SharedParamSlot impl Clone	derive(Clone)
+SharedParamSlot impl Debug	derive(Debug)
+SharedParamSlot impl Eq	derive(Eq)
+SharedParamSlot impl PartialEq	derive(PartialEq)
+SharedSetId	pub struct SharedSetId(pub u32);
+SharedSetId impl Clone	derive(Clone)
+SharedSetId impl Copy	derive(Copy)
+SharedSetId impl Debug	derive(Debug)
+SharedSetId impl Deserialize	derive(Deserialize)
+SharedSetId impl Eq	derive(Eq)
+SharedSetId impl Hash	derive(Hash)
+SharedSetId impl Ord	derive(Ord)
+SharedSetId impl PartialEq	derive(PartialEq)
+SharedSetId impl PartialOrd	derive(PartialOrd)
+SharedSetId impl Serialize	derive(Serialize)
+SharedSetResolution	pub enum SharedSetResolution { Loaded(MaterialParamSet), Missing { fallbacks: BTreeMap<String, ParamValue> } }
+SharedSetResolution	pub use compile::SharedSetResolution
+SharedSetResolution impl Clone	derive(Clone)
+SharedSetResolution impl Debug	derive(Debug)
+SharedSetResolution impl PartialEq	derive(PartialEq)
+SharedSetSummary	pub struct SharedSetSummary { pub id: SharedSetId, pub key: String, pub name: String, pub scope: SharedParamScope, pub entry_count: usize, pub revision: u64 }
+SharedSetSummary impl Clone	derive(Clone)
+SharedSetSummary impl Debug	derive(Debug)
+SharedSetSummary impl Eq	derive(Eq)
+SharedSetSummary impl PartialEq	derive(PartialEq)
+SharedValueError	pub enum SharedValueError { UnknownSet(String), UnknownEntry { set: String, entry: String }, UnknownEntryId(SharedEntryId), TypeMismatch { set: String, entry: String, expected: ValueType, got: ValueType }, NonFinite { set: String, entry: String }, InvalidSet(String), TableFull(SharedParamTableError) }
+SharedValueError impl Clone	derive(Clone)
+SharedValueError impl Debug	derive(Debug)
+SharedValueError impl Eq	derive(Eq)
+SharedValueError impl Error	derive(Error)
+SharedValueError impl From	impl From<ParamSetError> for SharedValueError
+SharedValueError impl PartialEq	derive(PartialEq)
 SurfaceOutputs	pub struct SurfaceOutputs { pub base_color: Option<String>, pub alpha: Option<String>, pub metallic: Option<String>, pub roughness: Option<String>, pub normal: Option<String>, pub normal_space: NormalSpace, pub occlusion: Option<String>, pub emissive: Option<String>, pub world_position_offset: Option<String> }
 SurfaceOutputs impl Clone	derive(Clone)
 SurfaceOutputs impl Debug	derive(Debug)
@@ -422,15 +615,23 @@ compile::GENERATED_CODE_INVALID_PREFIX	pub use GENERATED_CODE_INVALID_PREFIX
 compile::MAX_LOWERED_NODES	pub use MAX_LOWERED_NODES
 compile::MAX_NOISE_OCTAVES	pub use MAX_NOISE_OCTAVES
 compile::MAX_PARAMS	pub use MAX_PARAMS
+compile::MAX_SHARED_PARAM_SETS_PER_MATERIAL	pub use MAX_SHARED_PARAM_SETS_PER_MATERIAL
 compile::MAX_STATIC_SWITCHES	pub use MAX_STATIC_SWITCHES
 compile::ParamSlot	pub use ParamSlot
+compile::SharedParamSetUse	pub use SharedParamSetUse
+compile::SharedParamSlot	pub use SharedParamSlot
+compile::SharedSetResolution	pub use SharedSetResolution
 compile::TextureSlot	pub use TextureSlot
 compile::compile	pub use compile
 compile::compile_count	pub use compile_count
 compile::compile_unvalidated	pub use compile_unvalidated
 compile::compile_unvalidated_with	pub use compile_unvalidated_with
+compile::compile_unvalidated_with_shared_sets	pub use compile_unvalidated_with_shared_sets
+compile::compile_unvalidated_with_shared_sets_resolved	pub use compile_unvalidated_with_shared_sets_resolved
 compile::compile_unvalidated_with_tier	pub fn compile_unvalidated_with_tier(_: &MaterialGraph, _: &BTreeMap<String, bool>, _: Option<&str>) -> Result<CompiledGraph, CompileErrors>
 compile::compile_with	pub use compile_with
+compile::compile_with_shared_sets	pub use compile_with_shared_sets
+compile::compile_with_shared_sets_resolved	pub use compile_with_shared_sets_resolved
 compile::compile_with_tier	pub fn compile_with_tier(_: &MaterialGraph, _: &BTreeMap<String, bool>, _: Option<&str>) -> Result<CompiledGraph, CompileErrors>
 compile::declared	pub fn declared(_: &MaterialGraph, _: &str) -> Option<ParamValue>
 compile::default_params	pub use default_params
@@ -446,8 +647,18 @@ compile_unvalidated	pub fn compile_unvalidated(_: &MaterialGraph) -> Result<Comp
 compile_unvalidated	pub use compile::compile_unvalidated
 compile_unvalidated_with	pub fn compile_unvalidated_with(_: &MaterialGraph, _: &BTreeMap<String, bool>) -> Result<CompiledGraph, CompileErrors>
 compile_unvalidated_with	pub use compile::compile_unvalidated_with
+compile_unvalidated_with_shared_sets	pub fn compile_unvalidated_with_shared_sets(_: &MaterialGraph, _: &BTreeMap<String, bool>, _: &BTreeMap<String, MaterialParamSet>) -> Result<CompiledGraph, CompileErrors>
+compile_unvalidated_with_shared_sets	pub use compile::compile_unvalidated_with_shared_sets
+compile_unvalidated_with_shared_sets_resolved	pub fn compile_unvalidated_with_shared_sets_resolved(_: &MaterialGraph, _: &BTreeMap<String, bool>, _: &BTreeMap<String, SharedSetResolution>) -> Result<CompiledGraph, CompileErrors>
+compile_unvalidated_with_shared_sets_resolved	pub use compile::compile_unvalidated_with_shared_sets_resolved
 compile_with	pub fn compile_with(_: &MaterialGraph, _: &BTreeMap<String, bool>) -> Result<CompiledGraph, CompileErrors>
 compile_with	pub use compile::compile_with
+compile_with_shared_sets	pub fn compile_with_shared_sets(_: &MaterialGraph, _: &BTreeMap<String, bool>, _: &BTreeMap<String, MaterialParamSet>) -> Result<CompiledGraph, CompileErrors>
+compile_with_shared_sets	pub use compile::compile_with_shared_sets
+compile_with_shared_sets_resolved	pub fn compile_with_shared_sets_resolved(_: &MaterialGraph, _: &BTreeMap<String, bool>, _: &BTreeMap<String, SharedSetResolution>) -> Result<CompiledGraph, CompileErrors>
+compile_with_shared_sets_resolved	pub use compile::compile_with_shared_sets_resolved
+compose_layer_stack	pub fn compose_layer_stack(_: &MaterialGraph, _: &mut dyn FnMut(&str) -> Result<String, LayerReadError>, _: &LayerComposeOptions) -> Result<ComposedLayerStack, Vec<LayerStackError>>
+compose_layer_stack_with_base_fallback	pub fn compose_layer_stack_with_base_fallback(_: &MaterialGraph, _: &mut dyn FnMut(&str) -> Result<String, LayerReadError>, _: &LayerComposeOptions) -> Result<(ComposedLayerStack, Vec<LayerStackError>), Vec<LayerStackError>>
 cooked	pub mod cooked
 cooked::COOKED_MATGRAPH_TYPE_PATH	pub use COOKED_MATGRAPH_TYPE_PATH
 cooked::COOKED_MATGRAPH_VERSION	pub use COOKED_MATGRAPH_VERSION
@@ -509,6 +720,30 @@ instance::parent_names_instance	pub fn parent_names_instance(_: &str) -> bool
 instance::resolve_chain	pub fn resolve_chain(_: &MaterialInstance, _: &str, _: &mut dyn FnMut(&str) -> Result<MaterialInstance, InstanceError>) -> Result<MaterialInstance, InstanceError>
 instance_material	pub fn instance_material(_: &MaterialGraph, _: &CompiledGraph, _: &MaterialInstance, _: &BTreeMap<String, LabTexture>, _: f32) -> Result<LabMaterial, MaterialBuildError>
 lab_material	pub fn lab_material(_: &MaterialGraph, _: &CompiledGraph, _: [[f32; 4]; GRAPH_PARAM_SLOTS], _: &BTreeMap<String, LabTexture>) -> Result<LabMaterial, MaterialBuildError>
+layer	pub mod layer
+layer::LayerError	pub use LayerError
+layer::MATLAYER_FORMAT_VERSION	pub use MATLAYER_FORMAT_VERSION
+layer::MaterialLayer	pub use MaterialLayer
+layer::MaterialLayerSlot	pub use MaterialLayerSlot
+layer::matlayer_migration_sources	pub use matlayer_migration_sources
+layer::matlayer_schema_fingerprint	pub use matlayer_schema_fingerprint
+layer_stack	pub mod layer_stack
+layer_stack::ComposedLayerStack	pub use ComposedLayerStack
+layer_stack::LAYER_STACK_ERROR_CODES	pub use LAYER_STACK_ERROR_CODES
+layer_stack::LayerComposeOptions	pub use LayerComposeOptions
+layer_stack::LayerPreviewMode	pub use LayerPreviewMode
+layer_stack::LayerReadError	pub use LayerReadError
+layer_stack::LayerStackError	pub use LayerStackError
+layer_stack::LayerStackReport	pub use LayerStackReport
+layer_stack::MAX_MATERIAL_LAYERS	pub use MAX_MATERIAL_LAYERS
+layer_stack::MissingLayerPolicy	pub use MissingLayerPolicy
+layer_stack::ResolvedLayerEntry	pub use ResolvedLayerEntry
+layer_stack::compose_layer_stack	pub use compose_layer_stack
+layer_stack::compose_layer_stack_with_base_fallback	pub use compose_layer_stack_with_base_fallback
+layer_stack::layer_to_standalone_graph	pub use layer_to_standalone_graph
+layer_stack::scoped_layer_param_name	pub use scoped_layer_param_name
+layer_stack::scoped_layer_texture_name	pub use scoped_layer_texture_name
+layer_to_standalone_graph	pub fn layer_to_standalone_graph(_: &MaterialLayer) -> MaterialGraph
 library	pub mod library
 library::LibraryEntry	pub use LibraryEntry
 library::MaterialGraphLibrary	pub use MaterialGraphLibrary
@@ -523,10 +758,24 @@ matgraph_migration_sources	pub fn matgraph_migration_sources() -> Vec<u32>
 matgraph_schema_fingerprint	pub fn matgraph_schema_fingerprint() -> String
 matinst_migration_sources	pub fn matinst_migration_sources() -> Vec<u32>
 matinst_schema_fingerprint	pub fn matinst_schema_fingerprint() -> String
+matlayer_migration_sources	pub fn matlayer_migration_sources() -> Vec<u32>
+matlayer_schema_fingerprint	pub fn matlayer_schema_fingerprint() -> String
+matparams_migration_sources	pub fn matparams_migration_sources() -> Vec<u32>
+matparams_schema_fingerprint	pub fn matparams_schema_fingerprint() -> String
+param_set	pub mod param_set
+param_set::MATPARAMS_FORMAT_VERSION	pub use MATPARAMS_FORMAT_VERSION
+param_set::MAX_SHARED_PARAMS	pub use MAX_SHARED_PARAMS
+param_set::MaterialParamSet	pub use MaterialParamSet
+param_set::ParamSetError	pub use ParamSetError
+param_set::SharedParamDecl	pub use SharedParamDecl
+param_set::matparams_migration_sources	pub use matparams_migration_sources
+param_set::matparams_schema_fingerprint	pub use matparams_schema_fingerprint
+param_value_to_constant_node	pub fn param_value_to_constant_node(_: ParamValue, _: ValueType) -> Node
 permutation_hash	pub fn permutation_hash(_: &MaterialGraph, _: &BTreeMap<String, bool>) -> u64
 permutation_hash	pub use compile::permutation_hash
 pins	pub mod pins
 prewarm_graph_pipelines	pub fn prewarm_graph_pipelines(_: ResMut<GraphMaterials>, _: Option<Res<RenderDevice>>, _: Option<ResMut<RuntimeRenderer>>, _: MessageReader<regia_scene::level::LevelLoaded>)
+reset_level_shared_values	pub fn reset_level_shared_values(_: ResMut<SharedMaterialValues>, _: MessageReader<LevelLoaded>)
 runtime	pub mod runtime
 runtime::GraphLoadError	pub use GraphLoadError
 runtime::GraphMaterials	pub use GraphMaterials
@@ -534,5 +783,20 @@ runtime::MaterialGraphRef	pub use MaterialGraphRef
 runtime::apply_material_graphs	pub use apply_material_graphs
 runtime::drive_material_clock	pub use drive_material_clock
 runtime::prewarm_graph_pipelines	pub use prewarm_graph_pipelines
+scoped_layer_param_name	pub fn scoped_layer_param_name(_: &str, _: &str) -> String
+scoped_layer_texture_name	pub fn scoped_layer_texture_name(_: &str, _: &str) -> String
+shared_values	pub mod shared_values
+shared_values::LevelSharedParamSet	pub use LevelSharedParamSet
+shared_values::SharedEntryId	pub use SharedEntryId
+shared_values::SharedEntrySnapshot	pub use SharedEntrySnapshot
+shared_values::SharedMaterialValues	pub use SharedMaterialValues
+shared_values::SharedParamScope	pub use SharedParamScope
+shared_values::SharedSetId	pub use SharedSetId
+shared_values::SharedSetSummary	pub use SharedSetSummary
+shared_values::SharedValueError	pub use SharedValueError
+shared_values::param_value_to_constant_node	pub use param_value_to_constant_node
+shared_values::reset_level_shared_values	pub use reset_level_shared_values
+shared_values::sync_shared_material_values	pub use sync_shared_material_values
+sync_shared_material_values	pub fn sync_shared_material_values(_: ResMut<SharedMaterialValues>, _: Option<ResMut<RuntimeRenderer>>)
 thread_compile_count	pub fn thread_compile_count() -> u64
 thread_compile_count	pub use compile::thread_compile_count

@@ -303,7 +303,7 @@ fn hitches_are_rate_limited_and_normal_level_keeps_severe_only() {
     assert_eq!(t.agg.hitches_suppressed, 1);
 }
 
-/// DO27 10-17 (ask 3): a steady 15 fps logged a hitch every 2 s (every frame was over 50 ms and
+/// A partner game 10-17 (ask 3): a steady 15 fps logged a hitch every 2 s (every frame was over 50 ms and
 /// the rate limit set the pace). A steady slow frame rate is not a hitch.
 #[test]
 fn steady_slow_frames_are_not_hitches() {
@@ -501,7 +501,7 @@ fn stream_events_from_notes_evictions_and_pipelines_after_warmup() {
         taps::note(taps::NoteKind::SlowAssetLoad, "mesh 0123abcd-test", 260.0); // repeat: held back
         taps::note(
             taps::NoteKind::PakCorrupt,
-            "do27.fpak entry feedbeef-test",
+            "partner.fpak entry feedbeef-test",
             4096.0,
         );
         run(&mut t, None, &mut now, 1, 16.0);
@@ -966,7 +966,7 @@ fn the_summary_has_every_section_and_splits_frames_by_map() {
         run(&mut t, Some(&renderer), &mut now, 50, 16.0);
     });
     let mut host = TelemetryHost::default();
-    host.set("app", "do27");
+    host.set("app", "partner");
     host.set_value("network", json!({ "role": "host", "peers": 2 }));
     t.host_section = Some(host.summary_section());
     let s = t.build_summary(false);
@@ -977,7 +977,7 @@ fn the_summary_has_every_section_and_splits_frames_by_map() {
         s.host.as_ref().map(|h| h["network"]["peers"].clone()),
         Some(json!(2))
     );
-    assert_eq!(s.host.as_ref().map(|h| h["app"].clone()), Some(json!("do27")));
+    assert_eq!(s.host.as_ref().map(|h| h["app"].clone()), Some(json!("partner")));
     assert_eq!(s.session.as_ref().and_then(|x| x.frames), Some(356));
     assert_eq!(
         s.session.as_ref().and_then(|x| x.maps.clone()),
@@ -1701,7 +1701,7 @@ fn late_pipeline(device: &regia_render::RenderDevice, format: wgpu::TextureForma
     });
 }
 
-/// ADR-7885 (DO27 pipeline-cache-cold): a pipeline created after warm-up is reported with its
+/// ADR-7885 (a partner game pipeline-cache-cold): a pipeline created after warm-up is reported with its
 /// target format, sample count, thread and creation site, and the window summary's
 /// `created_after_warmup.sites` counts every one of them per site, also the frames whose
 /// `pipeline_after_warmup` event the rate limit held back (tester A2: 210 created, 4 named).
@@ -1780,7 +1780,7 @@ fn late_pipelines_name_their_target_and_count_per_site_when_rate_limited() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// v0.5.1 hitch truth (DO27 tester items telemetry-hitch-floor, focus-guard-fullscreen; ADR-7898)
+// v0.5.1 hitch truth (a partner game tester items telemetry-hitch-floor, focus-guard-fullscreen; ADR-7898)
 // ---------------------------------------------------------------------------------------------
 
 /// A window frame's waits, published as publication `seq`.

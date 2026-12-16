@@ -17,7 +17,13 @@
             version: 3,
             file: "v3.shots.ron",
             origin: "hand-written for the v0.6 format bump (w11-seq-preview-fixes, ADR-8640)",
-            exercises: "the current version: a Catmull-Rom path key and a look-at key past the shot's end (tail control keys)",
+            exercises: "v3: a Catmull-Rom path key and a look-at key past the shot's end (tail control keys)",
+        ),
+        (
+            version: 4,
+            file: "v4.shots.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v4: scalar and rotation tail control keys past shot duration (PO-235) and named shot takes with active_take",
         ),
     ],
 )

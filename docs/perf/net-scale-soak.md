@@ -1,6 +1,6 @@
 # Net scale soak: server numbers per seat count (N215, ADR-8454)
 
-What a dedicated and a listen server cost at the player counts spec 120 § 1.1 promises, recorded the way DO27 recorded its
+What a dedicated and a listen server cost at the player counts spec 120 § 1.1 promises, recorded the way a partner game recorded its
 40-seat server (CPU, memory, Mbit/s per seat), from `cargo xtask net-soak --plan scale` (the net soak's sample game:
 inputs every frame with 15-deep redundancy and 0.5-1 KiB command tails, reliable 0.5-4 KiB commands and chat, a 16 KiB
 world blob on join, a snapshot of every entity to every client each tick sized by the rate controller, scripted leaves
@@ -38,7 +38,7 @@ Virtual wire (in-process queues):
 A first pass of the same plan an hour earlier (without phase timing) gave tick p99 4,861 / 9,022 / 24,465 µs at 40 / 64 /
 128 and 6.7 / 14.8 / 45.2 % of a core: the host's load moves these numbers by 20-30 %.
 
-DO27's own record at 40 seats (its `do27_server`, a different game): 37 % of one core, 11.1 Mbit/s up, sim p99 2-3.3 ms.
+A partner game's own record at 40 seats (its `partner_server`, a different game): 37 % of one core, 11.1 Mbit/s up, sim p99 2-3.3 ms.
 The sample game here sends more per seat (330 kbit/s against 277) at 8 % of a core.
 
 **Where the time goes.** The game's tick (simulation and one snapshot per client) is under 2.3 ms at every count;

@@ -290,6 +290,18 @@ impl CollisionModel {
         })
     }
 
+    /// Build a multi-part model from named point sets using `params`, skipping any part whose
+    /// points are degenerate (fewer than four non-collinear points). Returns `None` when no part
+    /// survives.
+    #[must_use]
+    pub fn from_part_points(parts: &[(&str, &[[f32; 3]])], params: &HullParams) -> Option<CollisionModel> {
+        let built: Vec<ConvexPart> = parts
+            .iter()
+            .filter_map(|&(name, points)| ConvexPart::from_points(name, points, params))
+            .collect();
+        Self::from_parts(built)
+    }
+
     /// One hull, named `merged`, around every part's vertices (for an object whose pieces need no
     /// separate hulls). `None` when the vertices are too few or too thin to hull.
     pub fn merged(&self, params: &HullParams) -> Option<CollisionModel> {
@@ -309,8 +321,18 @@ impl CollisionModel {
     /// [`EncodeError`] when a count does not fit its field or an edge names a missing vertex. Parts
     /// built by [`ConvexPart::from_points`] always fit.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        self.encode_with_magic(MAGIC)
+    }
+
+    /// Encode the model with a caller-supplied 8-byte format header `magic`, using the same
+    /// canonical little-endian per-part hull layout as [`Self::encode`].
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError`] when a count does not fit its field or an edge names a missing vertex.
+    pub fn encode_with_magic(&self, magic: &[u8; 8]) -> Result<Vec<u8>, EncodeError> {
         let mut w = Vec::new();
-        w.extend_from_slice(MAGIC);
+        w.extend_from_slice(magic);
         let count = u32::try_from(self.parts.len()).map_err(|_| EncodeError::TooMany("parts"))?;
         w.extend_from_slice(&count.to_le_bytes());
         let f = |w: &mut Vec<u8>, v: f32| w.extend_from_slice(&v.to_bits().to_le_bytes());
@@ -355,12 +377,27 @@ impl CollisionModel {
     ///
     /// [`DecodeError`] for truncated or malformed bytes.
     pub fn decode(bytes: &[u8]) -> Result<CollisionModel, DecodeError> {
+        Self::decode_with_magic(bytes, MAGIC)
+    }
+
+    /// Decode a per-part convex hull model whose 8-byte header matches `expected_magic`.
+    ///
+    /// Uses the same little-endian binary layout and bounded hostile-input checks as
+    /// [`Self::decode`], allowing callers to import external per-part hull blobs that share the
+    /// payload layout under another 8-byte magic header without copying or rewriting them first.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] when the magic header does not match `expected_magic`, the input is
+    /// truncated, a part name is not valid UTF-8, an edge index is out of range, or trailing bytes
+    /// remain.
+    pub fn decode_with_magic(bytes: &[u8], expected_magic: &[u8; 8]) -> Result<CollisionModel, DecodeError> {
         let mut r = Reader { b: bytes, at: 0 };
         let magic = r.take(8)?;
-        if magic != MAGIC {
+        if magic != expected_magic {
             // Same family, other layout: name the version so the caller knows to upgrade, not that
             // the bytes are garbage.
-            if magic[..6] == MAGIC[..6] {
+            if expected_magic == MAGIC && magic[..6] == MAGIC[..6] {
                 return Err(DecodeError::Invalid(
                     "unsupported format version (this build reads RGCOLM01)",
                 ));

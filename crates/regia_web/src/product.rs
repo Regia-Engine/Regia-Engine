@@ -13,7 +13,7 @@ use regia_configurator::runtime::{
     BuildOptions, Camera, ConfigError, Configurator, ReopenReport, SetMode, Tenant,
 };
 use regia_configurator::source::ProductContent;
-use regia_looks::{FacetFamily, Library, StoneSize};
+use regia_looks::{CutType, FacetFamily, Library, LookError, StoneSize};
 use regia_viewer_pack::{MeshData, Package};
 use serde_json::{Value, json};
 
@@ -114,10 +114,23 @@ fn transform_of(at: &Value) -> Affine3A {
     }
 }
 
-/// The size a stone's shader needs, from the stone's own mesh.
-fn stone_of_mesh(mesh: &MeshData, cut: &str) -> StoneSize {
+/// The size a stone's shader needs, from the stone's own mesh. Returns a typed [`LookError`]
+/// (`MissingField` or `UnknownCut`) when `cut` is empty or outside the part kit contract instead
+/// of falling back silently.
+fn stone_of_mesh(mesh: &MeshData, slot_id: &str, cut: &str) -> Result<(StoneSize, bool), LookError> {
+    if cut.is_empty() {
+        return Err(LookError::MissingField {
+            material: slot_id.to_string(),
+            field: "cut_type".into(),
+        });
+    }
+    let cut_type = CutType::parse(cut).ok_or_else(|| LookError::UnknownCut {
+        material: slot_id.to_string(),
+        cut_type: cut.to_string(),
+    })?;
     let (lo, hi) = mesh.bounds();
-    StoneSize::from_bounds(lo.to_array(), hi.to_array(), FacetFamily::of_cut(cut))
+    let size = StoneSize::from_bounds(lo.to_array(), hi.to_array(), cut_type.facet_family());
+    Ok((size, cut_type != CutType::Cabochon))
 }
 
 /// Whether a package's `size_mm` row is the stone size asked for. One number means a round stone: length and
@@ -422,7 +435,7 @@ impl PackageProduct {
         self.base_camera.focus_distance_mm = f64::from(distance_mm);
     }
 
-    /// Reopens a saved `jewelry.build/1` of this product (`Configurator::load_build`): its picks, wear and
+    /// Reopens a saved `jewelry.build/1` or `jewelry.build/2` of this product (`Configurator::load_build`): its picks, wear and
     /// camera. Returns what reopening found and the view the build was saved at.
     pub fn load_build(&mut self, build: &Value) -> Result<(ReopenReport, ViewValues), WebError> {
         let report = self
@@ -571,10 +584,22 @@ impl ProductModel for PackageProduct {
             let mesh = self
                 .mesh(mesh_name)
                 .ok_or_else(|| package_invalid(format!("mesh.rvm has no mesh {mesh_name}")))?;
-            stone_of_zone.insert(
-                zone.clone(),
-                (stone_of_mesh(mesh, &gem.cut), !gem.cut.contains("cabochon")),
-            );
+            match stone_of_mesh(mesh, &gem.slot_id, &gem.cut) {
+                Ok(stone) => {
+                    stone_of_zone.insert(zone.clone(), stone);
+                }
+                Err(e) => {
+                    plan.problems.push(format!("{zone}: {e}"));
+                    let (lo, hi) = mesh.bounds();
+                    stone_of_zone.insert(
+                        zone.clone(),
+                        (
+                            StoneSize::from_bounds(lo.to_array(), hi.to_array(), FacetFamily::Brilliant),
+                            true,
+                        ),
+                    );
+                }
+            }
             plan.draws.push(PlannedDraw {
                 mesh: mesh_name.to_string(),
                 zone,
@@ -811,7 +836,8 @@ mod tests {
             indices: Vec::new(),
             morph_targets: Vec::new(),
         };
-        let size = stone_of_mesh(&mesh, "round");
+        let (size, faceted) = stone_of_mesh(&mesh, "s", "round").expect("round cut");
+        assert!(faceted);
         assert!(
             size.depth_mm.is_finite() && size.half_length_mm.is_finite() && size.half_width_mm.is_finite(),
             "empty mesh size {size:?}"

@@ -351,6 +351,7 @@ fn nodes_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Action
         .and_then(|id| editor.graph.node_index(id));
     let name = |i: usize| names.get(i).cloned().unwrap_or_default();
     let kinds = |_: usize, _: &str| Vec::new();
+    let nodes_heading = tr!("ed-conversation-panel-nodes", "Nodes");
     let rows = GraphRows {
         len: names.len(),
         name: &name,
@@ -360,7 +361,7 @@ fn nodes_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Action
         read_only: editor.read_only(),
         input_pins: false,
         deletable: false,
-        heading: "Nodes",
+        heading: &nodes_heading,
         noun: "node",
     };
     let keyed = graph_keys_ui(ui, "conversation-nodes", &mut editor.ui.keys, &rows);

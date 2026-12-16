@@ -36,6 +36,7 @@
 //! Agent surface: `editor.import_dialog_open`, `editor.import_dialog_state` and
 //! `editor.import_with` (`book/agents/import-settings.md`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -184,6 +185,9 @@ pub struct DialogFile {
     pub problem: Option<String>,
     /// The converted GLB of an FBX/OBJ, written for the preview (under the project state dir).
     pub preview_glb: Option<PathBuf>,
+    /// A re-import's structure changes against the last cook (`None`: a new import, a model never
+    /// cooked, or a scene that did not read). Import asks before applying a non-empty one.
+    pub structure: Option<StructureChanges>,
 }
 
 impl DialogFile {
@@ -451,6 +455,176 @@ pub fn read_scene(glb_or_gltf: &[u8]) -> Result<SceneItems, String> {
     })
 }
 
+/// The parts of one kind a re-import adds or removes (sorted names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartChanges {
+    /// In the source now, not in the last cook.
+    pub added: Vec<String>,
+    /// In the last cook, not in the source now.
+    pub removed: Vec<String>,
+}
+
+impl PartChanges {
+    fn between(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Self {
+        Self {
+            added: after.difference(before).cloned().collect(),
+            removed: before.difference(after).cloned().collect(),
+        }
+    }
+
+    /// Nothing added or removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "added": self.added, "removed": self.removed })
+    }
+}
+
+/// How a re-import changes a model's structure: the meshes, materials and animation clips the
+/// source would cook now, against the sub-assets the model's `.meta` lists from its last cook.
+/// Meshes are named by their sub-asset key, materials by theirs, clips by clip name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructureChanges {
+    /// Mesh keys (`mesh/<key>/...`).
+    pub meshes: PartChanges,
+    /// Material keys (`material/<key>`).
+    pub materials: PartChanges,
+    /// Clip names (`clip/<name>`).
+    pub clips: PartChanges,
+}
+
+impl StructureChanges {
+    /// Nothing added or removed: the re-import keeps the model's structure.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty() && self.materials.is_empty() && self.clips.is_empty()
+    }
+
+    /// `{ meshes: { added, removed }, materials: {..}, clips: {..} }`.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "meshes": self.meshes.to_json(),
+            "materials": self.materials.to_json(),
+            "clips": self.clips.to_json(),
+        })
+    }
+}
+
+/// The animations the cook turns into clips (by the importer's animation name): a file with a
+/// skin cooks an animation that moves a joint of a skin or sets the morph weights of a skinned
+/// mesh node; a file without a skin cooks no clips (`None`).
+fn clip_animations(glb_or_gltf: &[u8]) -> Option<BTreeSet<String>> {
+    let gltf = gltf::Gltf::from_slice_without_validation(glb_or_gltf).ok()?;
+    let document = gltf.document;
+    document.skins().next()?;
+    let joints: BTreeSet<usize> = document
+        .skins()
+        .flat_map(|skin| skin.joints().map(|joint| joint.index()).collect::<Vec<_>>())
+        .collect();
+    let skinned_meshes: BTreeSet<usize> = document
+        .nodes()
+        .filter(|node| node.skin().is_some() && node.mesh().is_some())
+        .map(|node| node.index())
+        .collect();
+    Some(
+        document
+            .animations()
+            .filter(|animation| {
+                animation.channels().any(|channel| {
+                    let node = channel.target().node().index();
+                    joints.contains(&node)
+                        || (skinned_meshes.contains(&node)
+                            && channel.target().property() == gltf::animation::Property::MorphTargetWeights)
+                })
+            })
+            .map(|animation| {
+                animation
+                    .name()
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(|| format!("anim_{}", animation.index()), str::to_string)
+            })
+            .collect(),
+    )
+}
+
+/// The clip names the cook writes for `clips` (the dialog's options) when `cooked` lists the
+/// animations it turns into clips ([`clip_animations`]): renames and split ranges as the
+/// importer plans them.
+fn planned_clip_names(clips: &[ClipItem], cooked: &BTreeSet<String>) -> BTreeSet<String> {
+    let importer = regia_asset_pipeline::GltfImporterSettings {
+        clips: clips.iter().map(ClipItem::to_settings).collect(),
+        ..regia_asset_pipeline::GltfImporterSettings::default()
+    };
+    let settings = regia_asset_pipeline::gltf_anim::GltfAnimSettings {
+        clips: importer.clip_options(),
+        ..regia_asset_pipeline::gltf_anim::GltfAnimSettings::default()
+    };
+    let mut names = BTreeSet::new();
+    for animation in cooked {
+        match regia_asset_pipeline::gltf_anim::split_plan(animation, &settings) {
+            regia_asset_pipeline::gltf_anim::SplitPlan::Skip => {}
+            regia_asset_pipeline::gltf_anim::SplitPlan::Whole(planned) => {
+                names.insert(planned.name);
+            }
+            regia_asset_pipeline::gltf_anim::SplitPlan::Ranges(ranges) => {
+                names.extend(ranges.into_iter().map(|planned| planned.name));
+            }
+        }
+    }
+    names
+}
+
+/// Compares what a model's source would cook now (`scene` with the dialog's options, `bytes` the
+/// GLB the dialog read) with the sub-assets its `.meta` lists from the last cook. `None` when the
+/// `.meta` lists none (the model was never cooked, so there is nothing to compare).
+#[must_use]
+pub fn structure_changes(
+    sub_assets: &[regia_asset::SubAssetEntry],
+    scene: &SceneItems,
+    bytes: &[u8],
+) -> Option<StructureChanges> {
+    if sub_assets.is_empty() {
+        return None;
+    }
+    let mut before_meshes = BTreeSet::new();
+    let mut before_materials = BTreeSet::new();
+    let mut before_clips = BTreeSet::new();
+    for entry in sub_assets {
+        if let Some(key) = regia_asset_pipeline::mesh_key_of(&entry.path) {
+            before_meshes.insert(key.to_string());
+        } else if let Some(key) = entry.path.strip_prefix("material/") {
+            before_materials.insert(key.to_string());
+        } else if let Some(name) = entry.path.strip_prefix("clip/") {
+            // A later skin's copy of a clip is `<name>~<skin>`, and a repeated name inside one
+            // skin gets `~<n>`: both are the same clip name here.
+            let name = match name.rsplit_once('~') {
+                Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+                _ => name,
+            };
+            before_clips.insert(name.to_string());
+        }
+    }
+    let after_meshes: BTreeSet<String> = scene
+        .meshes
+        .iter()
+        .filter(|m| m.import)
+        .map(|m| m.key.clone())
+        .collect();
+    let after_materials: BTreeSet<String> = scene.materials.iter().map(|m| m.key.clone()).collect();
+    let after_clips = clip_animations(bytes)
+        .map(|cooked| planned_clip_names(&scene.clips, &cooked))
+        .unwrap_or_default();
+    Some(StructureChanges {
+        meshes: PartChanges::between(&before_meshes, &after_meshes),
+        materials: PartChanges::between(&before_materials, &after_materials),
+        clips: PartChanges::between(&before_clips, &after_clips),
+    })
+}
+
 /// The GLB bytes of a model the dialog reads: the file itself for glTF/GLB, its conversion for
 /// FBX and OBJ (with the form's settings).
 fn model_bytes(path: &Path, kind: ImporterKind, settings: Option<&str>) -> Result<Vec<u8>, String> {
@@ -641,6 +815,12 @@ pub struct ImportDialog {
     /// The project's material assets the Replace picker lists ([`project_materials`]), read
     /// when the dialog opens.
     pub material_assets: Vec<(String, regia_asset::AssetId)>,
+    /// Import was pressed on a re-import that changes the model's structure: `Some(apply_to_all)`
+    /// while the before/after list asks to apply or cancel.
+    pub confirming: Option<bool>,
+    /// The starting settings of each re-imported source when the dialog opened, so completion
+    /// clears a pending panel form only if the user did not edit it further.
+    started_forms: Vec<(String, SettingsObject)>,
 }
 
 impl std::fmt::Debug for ImportDialog {
@@ -697,6 +877,12 @@ fn dialog_file(root: &Path, source: &Path, reimport: Option<String>, saved: Sett
             Ok((bytes, mut scene)) => {
                 merge_saved_clips(&mut scene, &file.form.form);
                 merge_saved_parts(&mut scene, &file.form.form);
+                if file.reimport.is_some() {
+                    file.structure = std::fs::read(regia_asset::meta_path_for(source))
+                        .ok()
+                        .and_then(|meta| regia_asset::MetaSidecar::from_ron(&meta).ok())
+                        .and_then(|meta| structure_changes(&meta.sub_assets, &scene, &bytes));
+                }
                 // The tree owns the clip, mesh and material options now (`settings_text` writes
                 // them back).
                 file.form
@@ -870,25 +1056,85 @@ impl ImportDialog {
     ///
     /// As `editor.import_settings_open` (`path_outside_project`, `asset_not_imported`, ...).
     pub fn open_reimport(&mut self, root: &Path, path: &str) -> Result<(), RpcError> {
+        self.open_reimport_with(root, path, None)
+    }
+
+    /// [`Self::open_reimport`] starting from `pending`, the Import settings panel's edits of the
+    /// same source that are not written yet ([`ImportSettingsPanel::pending_form`]), instead of
+    /// the `.meta` settings: the re-import writes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_reimport`].
+    pub fn open_reimport_with(
+        &mut self,
+        root: &Path,
+        path: &str,
+        pending: Option<SettingsObject>,
+    ) -> Result<(), RpcError> {
         let mut reader = ImportSettingsPanel::default();
         reader.open_path(root, path)?;
         let rel = reader.path.clone().unwrap_or_default();
-        let file = dialog_file(root, &root.join(&rel), Some(rel), reader.saved.clone());
+        let start = pending.unwrap_or_else(|| reader.saved.clone());
+        let started_forms = vec![(rel.clone(), start.clone())];
+        let mut file = dialog_file(root, &root.join(&rel), Some(rel), start);
+        file.form.saved = reader.saved.clone();
         *self = Self {
             open: true,
             root: Some(root.to_path_buf()),
             files: vec![file],
             orbit: (0.6, 0.35),
             material_assets: project_materials(root),
+            started_forms,
             ..Self::default()
         };
         Ok(())
+    }
+
+    /// The settings form `rel` started from when this dialog opened (falling back to the file's
+    /// saved settings when constructed directly).
+    fn started_form(&self, file: &DialogFile, rel: &str) -> SettingsObject {
+        self.started_forms
+            .iter()
+            .find(|(path, _)| path == rel)
+            .map(|(_, form)| form.clone())
+            .unwrap_or_else(|| file.form.saved.clone())
     }
 
     /// Whether the dialog re-imports a project source (rather than importing new files).
     #[must_use]
     pub fn is_reimport(&self) -> bool {
         self.files.iter().any(|f| f.reimport.is_some())
+    }
+
+    /// The re-imported files (not skipped) whose structure changes against their last cook.
+    #[must_use]
+    pub fn structure_to_confirm(&self) -> Vec<(&DialogFile, &StructureChanges)> {
+        self.files
+            .iter()
+            .filter(|f| !f.skipped && f.reimport.is_some())
+            .filter_map(|f| f.structure.as_ref().filter(|c| !c.is_empty()).map(|c| (f, c)))
+            .collect()
+    }
+
+    /// Import (or Apply to all when `all`) was pressed: a re-import that changes a model's
+    /// structure shows the before/after list first ([`Self::confirming`]); anything else imports.
+    pub fn request_import(&mut self, all: bool) {
+        if self.structure_to_confirm().is_empty() {
+            self.requested = Some(all);
+        } else {
+            self.confirming = Some(all);
+        }
+    }
+
+    /// Answers the before/after list: `apply` imports as asked, otherwise nothing is written and
+    /// the dialog stays open as it was.
+    pub fn confirm_structure(&mut self, apply: bool) {
+        if let Some(all) = self.confirming.take()
+            && apply
+        {
+            self.requested = Some(all);
+        }
     }
 
     /// Copies the shown file's settings (without its per-file clips) to every other file of the
@@ -1074,12 +1320,14 @@ impl ImportDialog {
                         })).collect::<Vec<_>>(),
                     },
                     "part_options": file.takes_part_options(),
+                    "structure": file.structure.as_ref().map(StructureChanges::to_json),
                 })
             })
             .collect();
         json!({
             "open": self.open,
             "mode": if self.is_reimport() { "reimport" } else { "import" },
+            "confirming": self.confirming.is_some(),
             "folder": format!("assets/{}", self.folder).trim_end_matches('/').to_string(),
             "current": self.current,
             "files": files,
@@ -1580,12 +1828,26 @@ fn import_from_window(world: &mut World, dialog: &mut ImportDialog) -> Result<St
                 text.as_deref(),
             )?);
         }
+        // Carry each source's starting settings so completion preserves later edits in the panel.
+        let first_started = planned
+            .first()
+            .and_then(|(file, _)| file.reimport.as_deref().map(|rel| dialog.started_form(file, rel)))
+            .unwrap_or_default();
+        let others = planned
+            .iter()
+            .skip(1)
+            .filter_map(|(file, _)| {
+                file.reimport
+                    .clone()
+                    .map(|rel| (rel.clone(), dialog.started_form(file, &rel)))
+            })
+            .collect();
         return crate::import_settings_panel::start_write_jobs(
             world,
             plans,
-            crate::import_settings_panel::ApplyOrigin::Method,
-            SettingsObject::default(),
-            Vec::new(),
+            crate::import_settings_panel::ApplyOrigin::Reimport,
+            first_started,
+            others,
         );
     }
     let written = prewrite_metas(&root, &dialog.folder, &planned)?;
@@ -1627,14 +1889,33 @@ pub fn open_for_files(
     out
 }
 
-/// Opens the dialog over the imported model `path` (Content ▸ Re-import with options…).
+/// The Import settings panel's edits of `path` that are not written yet
+/// ([`ImportSettingsPanel::pending_form`]).
+fn pending_settings(world: &World, path: &str) -> Option<SettingsObject> {
+    world
+        .get_resource::<ImportSettingsPanel>()?
+        .pending_form(path)
+        .cloned()
+}
+
+/// Whether `path` (project-relative) has import settings edited in the Import settings panel and
+/// not applied yet: the Content Browser marks its Re-import with options… pending, and that
+/// re-import writes them (the marker clears once it lands).
+#[must_use]
+pub fn reimport_pending(world: &World, path: &str) -> bool {
+    pending_settings(world, path).is_some()
+}
+
+/// Opens the dialog over the imported model `path` (Content ▸ Re-import with options…). Edits the
+/// Import settings panel holds for it and has not applied are where the dialog starts.
 ///
 /// # Errors
 ///
 /// As [`ImportDialog::open_reimport`].
 pub fn open_for_reimport(world: &mut World, root: &Path, path: &str) -> Result<(), RpcError> {
+    let pending = pending_settings(world, path);
     let mut dialog = world.remove_resource::<ImportDialog>().unwrap_or_default();
-    let out = dialog.open_reimport(root, path);
+    let out = dialog.open_reimport_with(root, path, pending);
     world.insert_resource(dialog);
     out
 }
@@ -1672,6 +1953,10 @@ pub fn import_dialog_window(ctx: &egui::Context, world: &mut World) {
         });
         dialog.open = open && dialog.open;
     }
+    if !dialog.open {
+        dialog.confirming = None;
+        dialog.requested = None;
+    }
     let requested = dialog.requested.take();
     if let Some(all) = requested {
         if all {
@@ -1687,6 +1972,122 @@ pub fn import_dialog_window(ctx: &egui::Context, world: &mut World) {
         }
     }
     world.insert_resource(dialog);
+}
+
+/// A visible review row, addressed without flattening every change each frame.
+fn structure_change_row(changes: &StructureChanges, mut row: usize) -> Option<(usize, bool, &str)> {
+    for (kind, part) in [&changes.meshes, &changes.materials, &changes.clips]
+        .iter()
+        .enumerate()
+    {
+        if let Some(name) = part.removed.get(row) {
+            return Some((kind, true, name));
+        }
+        row -= part.removed.len();
+        if let Some(name) = part.added.get(row) {
+            return Some((kind, false, name));
+        }
+        row -= part.added.len();
+    }
+    None
+}
+
+/// The before/after list of a re-import that changes a model's structure, with Apply and Cancel
+/// (drawn under the Import row while [`ImportDialog::confirming`] is set). Each row is one mesh,
+/// material or clip that the last cook has and the source no longer has, or the reverse.
+fn structure_confirm_ui(ui: &mut egui::Ui, dialog: &mut ImportDialog) {
+    if dialog.confirming.is_none() {
+        return;
+    }
+    if dialog.structure_to_confirm().is_empty() {
+        dialog.confirming = None;
+        return;
+    }
+    let _span = tracing::debug_span!("editor_reimport_review").entered();
+    let mut answer = None;
+    ui.separator();
+    ui.label(
+        egui::RichText::new(tr!(
+            "ed-import-dialog-structure-heading",
+            "This re-import changes the model's parts"
+        ))
+        .strong(),
+    );
+    ui.label(tr!(
+        "ed-import-dialog-structure-hint",
+        "Compared with the last import. Apply re-imports with these changes; Cancel keeps the model as it is."
+    ));
+    let removed_color = ui.visuals().warn_fg_color;
+    let removed_label = tr!("ed-import-dialog-structure-removed", "removed");
+    let added_label = tr!("ed-import-dialog-structure-added", "new");
+    for (index, (file, changes)) in dialog.structure_to_confirm().into_iter().enumerate() {
+        ui.push_id(("import-structure", index), |ui| {
+            ui.label(egui::RichText::new(file.name()).strong());
+            ui.columns(3, |columns| {
+                columns[0].strong(tr!("ed-import-dialog-structure-part", "Part"));
+                columns[1].strong(tr!("ed-import-dialog-structure-before", "Before"));
+                columns[2].strong(tr!("ed-import-dialog-structure-after", "After"));
+            });
+            let kinds = [
+                tr!("ed-import-dialog-structure-mesh", "Mesh"),
+                tr!("ed-import-dialog-structure-material", "Material"),
+                tr!("ed-import-dialog-structure-clip", "Clip"),
+            ];
+            let count = [&changes.meshes, &changes.materials, &changes.clips]
+                .iter()
+                .map(|part| part.removed.len() + part.added.len())
+                .sum();
+            let row_height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height().min(row_height * 12.0))
+                .show_rows(ui, row_height, count, |ui, rows| {
+                    for row in rows {
+                        let Some((kind, removed, name)) = structure_change_row(changes, row) else {
+                            continue;
+                        };
+                        ui.columns(3, |columns| {
+                            columns[0].add(egui::Label::new(&kinds[kind]).truncate());
+                            if removed {
+                                columns[1]
+                                    .add(egui::Label::new(name).truncate())
+                                    .on_hover_text(name);
+                                columns[2].colored_label(removed_color, &removed_label);
+                            } else {
+                                columns[1].label(&added_label);
+                                columns[2]
+                                    .add(egui::Label::new(name).truncate())
+                                    .on_hover_text(name);
+                            }
+                        });
+                    }
+                });
+        });
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .button(tr!("ed-import-dialog-structure-apply", "Apply changes"))
+            .on_hover_text(tr!(
+                "ed-import-dialog-structure-apply-hint",
+                "Re-import with the parts listed above"
+            ))
+            .clicked()
+        {
+            answer = Some(true);
+        }
+        if ui
+            .button(tr!("ed-import-dialog-structure-cancel", "Cancel re-import"))
+            .on_hover_text(tr!(
+                "ed-import-dialog-structure-cancel-hint",
+                "Write nothing: the model and its settings stay as they are"
+            ))
+            .clicked()
+        {
+            answer = Some(false);
+        }
+    });
+    if let Some(apply) = answer {
+        dialog.confirm_structure(apply);
+    }
 }
 
 fn code_of(error: &RpcError) -> String {
@@ -1800,33 +2201,63 @@ pub fn import_dialog_ui(
     ui.separator();
     ui.horizontal(|ui| {
         let any = dialog.files.iter().any(|file| !file.skipped);
-        let same_kind = dialog.files.iter()
+        let same_kind = dialog
+            .files
+            .iter()
             .filter(|file| file.kind.is_some() && file.kind == dialog.files[current].kind)
             .count();
-        let actions = if crate::window_session::accept_first_in(ui.ctx()) { [0, 1, 2] } else { [2, 0, 1] };
+        // Accept-first puts Import before Cancel when the window session asks for it.
+        // A structure change confirms before `requested` is set.
+        let actions = if crate::window_session::accept_first_in(ui.ctx()) {
+            [0, 1, 2]
+        } else {
+            [2, 0, 1]
+        };
         for action in actions {
             match action {
                 0 => {
-                    if crate::agent_parity::action_enabled(ui, any, &crate::agent_parity::IMPORT_DIALOG_OK, None).clicked() {
-                        dialog.requested = Some(false);
+                    if crate::agent_parity::action_enabled(
+                        ui,
+                        any,
+                        &crate::agent_parity::IMPORT_DIALOG_OK,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        dialog.request_import(false);
                     }
                 }
                 1 => {
-                    if same_kind > 1 && crate::agent_parity::action_enabled(ui, any, &crate::agent_parity::IMPORT_DIALOG_APPLY_ALL, None)
-                        .on_hover_text(tr!("ed-import-dialog-use-these-settings-for-every", "Use these settings for every file of this importer (each keeps its own clips), then import"))
-                        .clicked() {
-                        dialog.requested = Some(true);
+                    if same_kind > 1
+                        && crate::agent_parity::action_enabled(
+                            ui,
+                            any,
+                            &crate::agent_parity::IMPORT_DIALOG_APPLY_ALL,
+                            None,
+                        )
+                        .on_hover_text(tr!(
+                            "ed-import-dialog-use-these-settings-for-every",
+                            "Use these settings for every file of this importer (each keeps its own clips), then import"
+                        ))
+                        .clicked()
+                    {
+                        dialog.request_import(true);
                     }
                 }
                 _ => {
-                    if crate::agent_parity::action_button(ui, &crate::agent_parity::IMPORT_DIALOG_CANCEL).clicked() {
+                    if crate::agent_parity::action_button(
+                        ui,
+                        &crate::agent_parity::IMPORT_DIALOG_CANCEL,
+                    )
+                    .clicked()
+                    {
                         dialog.open = false;
                     }
                 }
             }
         }
     });
-
+    structure_confirm_ui(ui, dialog);
     if let Some((code, message)) = &dialog.error {
         ui.colored_label(ui.visuals().error_fg_color, crate::data_panels::sentence(message))
             .on_hover_text(tr!(
@@ -2337,9 +2768,14 @@ fn paths_param(params: &Value) -> Result<Vec<String>, RpcError> {
 
 /// Opens a dialog model from `params`: `reimport` (a project source) or `paths` (files to import
 /// into `folder`).
-fn open_from_params(dialog: &mut ImportDialog, root: &Path, params: &Value) -> Result<(), RpcError> {
+fn open_from_params(
+    dialog: &mut ImportDialog,
+    root: &Path,
+    params: &Value,
+    pending: Option<SettingsObject>,
+) -> Result<(), RpcError> {
     if let Some(path) = params.get("reimport").and_then(Value::as_str) {
-        return dialog.open_reimport(root, path);
+        return dialog.open_reimport_with(root, path, pending);
     }
     let paths = paths_param(params)?;
     if paths.is_empty() {
@@ -2358,15 +2794,53 @@ fn import_dialog_open(world: &mut World, params: &Value) -> Result<Value, RpcErr
         // The dialog's Cancel: nothing is imported.
         let mut dialog = world.remove_resource::<ImportDialog>().unwrap_or_default();
         dialog.open = false;
+        dialog.confirming = None;
+        dialog.requested = None;
         let state = dialog.state_json();
         world.insert_resource(dialog);
         return Ok(state);
     }
     let root = project_root(world)?;
+    let pending = pending_of_params(world, params);
     let mut dialog = world.remove_resource::<ImportDialog>().unwrap_or_default();
-    let out = open_from_params(&mut dialog, &root, params).map(|()| dialog.state_json());
+    let out = open_from_params(&mut dialog, &root, params, pending).map(|()| dialog.state_json());
     world.insert_resource(dialog);
     out
+}
+
+/// The panel's unwritten edits of a `reimport` parameter's source.
+fn pending_of_params(world: &World, params: &Value) -> Option<SettingsObject> {
+    params
+        .get("reimport")
+        .and_then(Value::as_str)
+        .and_then(|path| pending_settings(world, path))
+}
+
+/// `editor.import_with` on a re-import that changes a model's structure without `confirm: true`:
+/// `reimport_structure_changed`, with each file's changes under `data.structure`.
+fn structure_refusal(dialog: &ImportDialog) -> Option<RpcError> {
+    let files = dialog.structure_to_confirm();
+    if files.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = files.iter().map(|(file, _)| file.name()).collect();
+    let mut error = reasoned(
+        "reimport_structure_changed",
+        format!(
+            "re-importing {} adds or removes meshes, materials or clips: read data.structure, then call again with confirm: true to apply",
+            names.join(", ")
+        ),
+    );
+    let structure: Vec<Value> = files
+        .iter()
+        .map(|(file, changes)| {
+            json!({ "name": file.name(), "reimport": file.reimport, "changes": changes.to_json() })
+        })
+        .collect();
+    if let Some(data) = error.data.as_mut().and_then(Value::as_object_mut) {
+        data.insert("structure".into(), Value::Array(structure));
+    }
+    Some(error)
 }
 
 /// `editor.import_dialog_state`.
@@ -2435,9 +2909,10 @@ fn import_with(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         return Err(reasoned("tools_busy", format!("{reason}: import once it ends")));
     }
     let own = params.get("reimport").is_some() || !paths_param(params)?.is_empty();
+    let pending = pending_of_params(world, params);
     let mut dialog = if own {
         let mut dialog = ImportDialog::default();
-        open_from_params(&mut dialog, &root, params)?;
+        open_from_params(&mut dialog, &root, params, pending)?;
         dialog
     } else {
         let dialog = world.remove_resource::<ImportDialog>().unwrap_or_default();
@@ -2450,7 +2925,31 @@ fn import_with(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         dialog
     };
-    let result = apply_with_params(&mut dialog, params).and_then(|()| import_now(&dialog, Some("agent")));
+    let confirmed = params.get("confirm").and_then(Value::as_bool) == Some(true);
+    let result = apply_with_params(&mut dialog, params).and_then(|()| {
+        if !confirmed && let Some(error) = structure_refusal(&dialog) {
+            if !own {
+                // The window shows the same before/after list.
+                dialog.confirming = Some(false);
+            }
+            return Err(error);
+        }
+        dialog.confirming = None;
+        import_now(&dialog, Some("agent"))
+    });
+    if result.is_ok() {
+        let written: Vec<(String, SettingsObject)> = dialog
+            .files
+            .iter()
+            .filter(|f| !f.skipped)
+            .filter_map(|f| {
+                f.reimport
+                    .clone()
+                    .map(|rel| (rel.clone(), dialog.started_form(f, &rel)))
+            })
+            .collect();
+        crate::import_settings_panel::reload_reimported(world, &written);
+    }
     if !own {
         match &result {
             Ok(out) => {
@@ -2525,9 +3024,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     and texture count, animations with duration, frames at 30 fps, import, clip name \
                     and split ranges). glTF/GLB meshes carry key and import, materials key, mode \
                     (embedded, extract, replace), path and asset; material_assets lists the project \
-                    materials a replace can pick (ADR-8376).",
+                    materials a replace can pick (ADR-8376). A re-import's structure lists the \
+                    meshes, materials and clips added and removed against the last cook; \
+                    confirming is true while the window asks to apply them.",
                 params: &[],
-                result: "{ open, mode, folder, current, files: [{ source, name, reimport, importer, skipped, settings, invalid, problem, preview, part_options, scene: { meshes: [{ name, key, import, primitives, triangles }], materials: [{ name, key, mode, path, asset, base_color, textures }], clips } }], error, last_result, material_assets: [{ path, asset }] }",
+                result: "{ open, mode, confirming, folder, current, files: [{ source, name, reimport, importer, skipped, settings, invalid, problem, preview, part_options, structure: { meshes, materials, clips: { added, removed } } | null, scene: { meshes: [{ name, key, import, primitives, triangles }], materials: [{ name, key, mode, path, asset, base_color, textures }], clips } }], error, last_result, material_assets: [{ path, asset }] }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2547,7 +3048,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     material options: { kind: material, material: <key>, mode: embedded | extract \
                     [path: assets/...material.ron] | replace path: <a project material> }), skip \
                     (file names), file (index of the file the options apply to), apply_to_all \
-                    (copy the shown file's settings to every file of its importer).",
+                    (copy the shown file's settings to every file of its importer). A re-import \
+                    that adds or removes meshes, materials or clips against the last cook needs \
+                    confirm: true.",
                 params: &[
                     ParamSchema {
                         name: "paths",
@@ -2608,6 +3111,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "boolean",
                         required: false,
                         description: "Copy that file's settings (not its clips) to every file of the same importer first.",
+                    },
+                    ParamSchema {
+                        name: "confirm",
+                        kind: "boolean",
+                        required: false,
+                        description: "Apply a re-import that adds or removes meshes, materials or clips; without it such a re-import is refused with reimport_structure_changed and the changes in data.structure.",
                     },
                 ],
                 result: "{ imported, cooked, skipped, errors: [{ path, message }], cancelled, settings: { <file>: <settings or null> } } (re-import: editor.set_import_settings' result plus settings)",

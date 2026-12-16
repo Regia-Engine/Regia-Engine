@@ -1952,6 +1952,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "move".into(),
@@ -1963,6 +1966,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "fx".into(),
@@ -1980,6 +1986,9 @@ mod tests {
                     }]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
             ],
             ..Sequence::default()
@@ -3120,6 +3129,9 @@ mod tests {
                 ),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };

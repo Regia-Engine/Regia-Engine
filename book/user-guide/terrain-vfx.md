@@ -129,6 +129,10 @@ A level can carry water that is not the terrain's one shoreline plane.
 - `WaterShape::Plane` is a lake or a sea: a rectangle, at most 16 bodies in one frame.
 - `WaterShape::Ribbon` is a stream or a river along a centerline. Speed follows Manning's equation.
 - `WaterLook` is absorption, scattering, roughness, ripples, refraction, a wet band, foam, and glint.
+- `WaterLook::lava` (`LavaLook`, ADR-14606) draws the body as lava instead: an opaque, self-lit
+  molten surface under a cellular crust that drifts with the flow, with no reflection, refraction
+  or caustics. It glows with no light in the scene and draws on every tier, Low included.
+  `WaterLook::lava(LavaLook::default())` is the preset.
 - A plane may carry a `Swell` of up to 32 waves. The Low water tier (Desktop Low, Steam Deck, and mobile) draws the first 8, High the first 16, and Ultra the first 32. The frame holds at most 128 waves across every body. Extra waves are counted and not drawn.
 - Every animated term is a function of the fixed-step `WaterClock` tick. The same tick draws the same image.
 - `WaterBody::surface` and `WaterBody::raycast` answer height, normal, velocity, and crest foam. The agent methods are `water.surface` and `water.raycast`.

@@ -6,7 +6,10 @@ fn main() {
     // 1: `dx12::{set_dxil_disk_cache_dir, dxil_disk_cache_dir, dxil_disk_cache_stats,
     //    dxil_disk_cache_limit, set_dxil_disk_cache_limit}` (ADR-10973, ADR-11044).
     // 2: pipeline creation observation for scene prepare recording.
-    println!("cargo:api=2");
+    // 3: `vulkan::{set_present_wait_wanted, present_wait_wanted, PresentWaitPoll}` and
+    //    `vulkan::Surface::{regia_set_next_present_id, regia_present_wait_enabled,
+    //    regia_wait_for_present}` (ADR-14604).
+    println!("cargo:api=3");
     cfg_aliases::cfg_aliases! {
         native: { not(target_arch = "wasm32") },
         send_sync: { any(

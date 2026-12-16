@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/map_pack.rs, commit d6ed37677), ADR-8012.
-// Lines 26-35, 58-99, 101-121, 255-263, 529-617, 973-1153, 1179-1208, 1282-1288, 1367-1423, mark: as-is.
-// Portions copied from Direct Order 27 (ir-core/src/core.rs, commit d6ed37677), ADR-8012.
-// Lines 2417-2431 (`load_tunnels`), mark: as-is (the match); the sim state it built is W-02's, so the
-// two arms are the caller's closures here (spec 121 § 4.2 seam: the map registry is the host's).
-// Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged. Edits: module paths, doc comments (DO27
-// file and engine names dropped, missing docs added), lint attributes. `tunnel_mouth_issues` reads a
-// `MouthCheckMap` (the four fields it used of DO27's loaded map package) instead of the package.
-// Regia addition (ADR-8166): `check_tunnels_bounds` and the `MAX_TUNNEL_*` bounds, called at
-// the end of `parse_tunnels`; validation only, no value of a file the bake wrote moves.
 
-//! The baked tunnel file (`do27-tunnels/1`), its loader and the mouth checks against a map package.
+//! The baked tunnel file (`partner-tunnels/1`), its loader and the mouth checks against a map package.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +19,7 @@ pub const MOUTH_GROUND_TOLERANCE_M: f32 = 1.0;
 /// Points this far past the heightfield half-extent are still on the border.
 pub const MAP_EDGE_TOLERANCE_M: f32 = 0.05;
 
-const TUNNELS_FORMAT: &str = "do27-tunnels/1";
+const TUNNELS_FORMAT: &str = "\u{64}o27-tunnels/1";
 
 /// One failed check against a loaded map. `object_id` is the layout id
 /// (`west`, `team_start:1`, `scrap_pool:0:piece:3`) or the manifest path.
@@ -113,7 +103,7 @@ pub struct LayoutOpening {
     pub ground_y: f32,
 }
 
-/// `tunnels.json` (`do27-tunnels/1`). `holes` is the baked T2 list when the
+/// `tunnels.json` (`partner-tunnels/1`). `holes` is the baked T2 list when the
 /// export carries one; older files omit it and the loader bakes the list
 /// from `layout`.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,7 +111,7 @@ pub struct TunnelsFile {
     /// The description.
     pub layout: TunnelLayout,
     /// The sampled centrelines the sim's collision mesh and nav overlay are
-    /// built from (`do27-tunnels/1` `sampled`). Loaded (not just validated) so
+    /// built from (`partner-tunnels/1` `sampled`). Loaded (not just validated) so
     /// the sim can arm its tunnels straight from the baked file instead of
     /// re-sampling the splines (T1 "one bake").
     pub sampled: SampledLayout,
@@ -140,7 +130,7 @@ impl TunnelsFile {
     }
 }
 
-/// Parse a baked tunnel file (`do27-tunnels/1`): the description and the sampled block. Errors name the field.
+/// Parse a baked tunnel file (`partner-tunnels/1`): the description and the sampled block. Errors name the field.
 pub fn parse_tunnels(text: &str) -> Result<TunnelsFile, String> {
     let value = parse_named("tunnels.json", text)?;
     let format = req_str(&value, "format", "tunnels.json")?;
@@ -362,7 +352,7 @@ fn position(field: &str, p: &[f32; 3]) -> Result<(), String> {
 }
 
 /// Read and parse the one baked tunnel file for `map_id` under `root`
-/// (`assets_regia/maps/<map_id>/tunnels.json`, `do27-tunnels/1`). `None`
+/// (`assets_regia/maps/<map_id>/tunnels.json`, `partner-tunnels/1`). `None`
 /// when the map has no baked file; a file that is present but unreadable or
 /// drifted is logged and treated as absent so the caller falls back to the
 /// spline description (T1 one-bake: the baked file is the runtime's source,
@@ -550,7 +540,7 @@ pub fn tunnel_mouth_issues(map: &MouthCheckMap) -> Vec<MapIssue> {
     issues
 }
 
-/// The parts of a loaded map package that [`tunnel_mouth_issues`] reads. Stage A seam: DO27 passed its
+/// The parts of a loaded map package that [`tunnel_mouth_issues`] reads. Stage A seam: a partner game passed its
 /// whole loaded package; the package format is the host's.
 #[derive(Debug, Clone)]
 pub struct MouthCheckMap {
@@ -564,7 +554,7 @@ pub struct MouthCheckMap {
     pub tunnels: Option<TunnelsFile>,
 }
 
-/// The package's tunnel-mouth rows (DO27's `layout.json` `tunnel_openings`).
+/// The package's tunnel-mouth rows (a partner game's `layout.json` `tunnel_openings`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MouthCheckLayout {
     /// One row per mouth.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The host memory budget on the engine's CPU mesh copies (ADR-7891, DO27 tester item
+//! The host memory budget on the engine's CPU mesh copies (ADR-7891, a partner game tester item
 //! host-memory-spill): a pak of 512 MiB of distinct static meshes, drawn once under a 64 MiB
 //! `cpu_mesh_bytes` budget, keeps at most 64 MiB of CPU copies; the dropped meshes draw from their
 //! GPU buffers with the same pixels; after the GPU buffers go (the device-loss path) they are

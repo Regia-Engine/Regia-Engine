@@ -85,6 +85,16 @@ pub enum PickerRequest {
     ArmColorEyedropper(String),
     /// Disarm the color eyedropper.
     CancelColorEyedropper,
+    /// Resolve pasted reference text (`asset:<id>`) for the asset field at a reflect path and
+    /// write the asset it names, refused when the asset is the wrong kind for the field.
+    PasteReference {
+        /// The field's reflect path.
+        field: String,
+        /// The field's `@AssetFilter`.
+        filter: String,
+        /// The pasted text.
+        text: String,
+    },
 }
 
 /// The snapshot a component draw sees, and the requests it makes.
@@ -106,6 +116,9 @@ pub struct PickerLinks {
     /// The reflect path of the color field whose eyedropper is armed, when it belongs to the
     /// component being drawn (ADR-8106).
     pub color_eyedropper: Option<String>,
+    /// The entity the copied entity reference names (Outliner > Copy reference), for an entity
+    /// field's **Paste reference** (ADR-13232).
+    pub copied_entity: Option<Entity>,
     requests: Vec<PickerRequest>,
 }
 
@@ -172,6 +185,7 @@ pub fn links(world: &World, entity: Option<Entity>, component: &str) -> PickerLi
         eyedropper,
         inline: super::inline_asset::views(world),
         color_eyedropper: super::color_eyedropper::armed_path(world, entity, component),
+        copied_entity: crate::entity_reference::copied_entity(world),
         requests: Vec::new(),
     }
 }
@@ -243,6 +257,39 @@ pub fn remember_recent(world: &mut World, rgba: [f32; 4]) {
     });
 }
 
+/// Writes the asset pasted reference `text` names into asset field `field` of `component` as one
+/// undo step. Returns the written path.
+///
+/// # Errors
+///
+/// The refusal for the user: no project, an unknown id or path, or "wrong asset kind" when the
+/// asset does not fit `filter`.
+pub fn paste_reference(
+    world: &mut World,
+    entity: Entity,
+    component: &str,
+    field: &str,
+    filter: &str,
+    text: &str,
+) -> Result<String, String> {
+    let root = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|project| project.root.clone())
+        .ok_or_else(|| "no project is open".to_owned())?;
+    let path =
+        crate::content_copy_forms::resolve_reference(world, &root, text, filter).map_err(|e| e.message)?;
+    let before = crate::command::read_property(world, entity, component, field)
+        .map_err(|e| e.to_string())?
+        .try_downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    if before != path {
+        super::multi::edit_value(world, &[entity], component, field, Box::new(path.clone()))
+            .map_err(|e| e.message)?;
+    }
+    Ok(path)
+}
+
 /// Carries out what the draw of `component` of `entity` asked for. Call it after the draw, and
 /// not for a pass egui discards (the same clicks arrive again in the pass it keeps).
 pub fn run_requests(world: &mut World, entity: Entity, component: &str, requests: Vec<PickerRequest>) {
@@ -289,6 +336,13 @@ pub fn run_requests(world: &mut World, entity: Entity, component: &str, requests
                 super::color_eyedropper::arm(world, vec![entity], component, &path);
             }
             PickerRequest::CancelColorEyedropper => super::color_eyedropper::cancel(world),
+            PickerRequest::PasteReference { field, filter, text } => {
+                if let Err(message) = paste_reference(world, entity, component, &field, &filter, &text) {
+                    world
+                        .get_resource_or_insert_with(crate::notifications::Notifications::default)
+                        .error("inspector", &message);
+                }
+            }
         }
     }
 }

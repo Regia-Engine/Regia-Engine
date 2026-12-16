@@ -19,6 +19,8 @@
 
 use std::collections::HashMap;
 
+use super::ScreenReuseReport;
+
 use super::{
     CasterListCache, DepthMatch, DrawStats, FrameCpuTimings, FrameExtent, FrameRenderer, GpuTimer,
     GpuTimings, HdrCopy, ScreenCacheKey, ScreenPassReport, ShadowCacheReport, TargetPair, translucent_shadow,
@@ -79,6 +81,7 @@ pub(crate) struct ViewState {
     screen_cache_view: Option<wgpu::TextureView>,
     screen_hold: u32,
     screen_report: ScreenPassReport,
+    screen_reuse_report: ScreenReuseReport,
     depth_match: Option<DepthMatch>,
     transients: crate::TransientPool,
     keyed_transients: crate::TransientPool,
@@ -109,6 +112,11 @@ pub(crate) struct ViewState {
     ground_bounce_bytes: Vec<u8>,
     mesh_occluder_buf: Option<wgpu::Buffer>,
     mesh_occluder_bytes: Vec<u8>,
+    mesh_occluder_far_buf: Option<wgpu::Buffer>,
+    mesh_occluder_far_cap: usize,
+    mesh_occluder_far_bytes: Vec<u8>,
+    mesh_occluder_far_gen: u64,
+    mesh_occluder_far_view_gen: u64,
     probe_atlas: Option<(wgpu::Texture, wgpu::TextureView)>,
     probe_atlas_bytes: Vec<u8>,
     /// The view's GPU-cull buffers, mirrors and groups (ADR-184 addendum).
@@ -188,6 +196,7 @@ impl ViewState {
             screen_cache_view: None,
             screen_hold: 0,
             screen_report: ScreenPassReport::default(),
+            screen_reuse_report: ScreenReuseReport::default(),
             depth_match: None,
             transients: crate::TransientPool::default(),
             keyed_transients: crate::TransientPool::default(),
@@ -218,6 +227,11 @@ impl ViewState {
             ground_bounce_bytes: Vec::new(),
             mesh_occluder_buf: None,
             mesh_occluder_bytes: Vec::new(),
+            mesh_occluder_far_buf: None,
+            mesh_occluder_far_cap: 0,
+            mesh_occluder_far_bytes: Vec::new(),
+            mesh_occluder_far_gen: 0,
+            mesh_occluder_far_view_gen: 0,
             probe_atlas: None,
             probe_atlas_bytes: Vec::new(),
             cull: crate::gpu_driven::CullViewData::texture_view(),
@@ -317,6 +331,7 @@ impl FrameRenderer {
         swap(&mut self.screen_cache_view, &mut view.screen_cache_view);
         swap(&mut self.screen_hold, &mut view.screen_hold);
         swap(&mut self.screen_report, &mut view.screen_report);
+        swap(&mut self.screen_reuse_report, &mut view.screen_reuse_report);
         swap(&mut self.depth_match, &mut view.depth_match);
         swap(&mut self.transients, &mut view.transients);
         swap(&mut self.keyed_transients, &mut view.keyed_transients);
@@ -350,8 +365,50 @@ impl FrameRenderer {
         swap(&mut self.ground_bounce_bytes, &mut view.ground_bounce_bytes);
         swap(&mut self.mesh_occluder_buf, &mut view.mesh_occluder_buf);
         swap(&mut self.mesh_occluder_bytes, &mut view.mesh_occluder_bytes);
+        swap(&mut self.mesh_occluder_far_buf, &mut view.mesh_occluder_far_buf);
+        swap(&mut self.mesh_occluder_far_cap, &mut view.mesh_occluder_far_cap);
+        swap(
+            &mut self.mesh_occluder_far_bytes,
+            &mut view.mesh_occluder_far_bytes,
+        );
+        swap(&mut self.mesh_occluder_far_gen, &mut view.mesh_occluder_far_gen);
+        swap(
+            &mut self.mesh_occluder_far_view_gen,
+            &mut view.mesh_occluder_far_view_gen,
+        );
         swap(&mut self.probe_atlas, &mut view.probe_atlas);
         swap(&mut self.probe_atlas_bytes, &mut view.probe_atlas_bytes);
         self.culler.swap_view_data(&mut view.cull);
+    }
+}
+
+#[cfg(test)]
+mod held_screen_tests {
+    use super::*;
+
+    #[test]
+    fn texture_views_keep_their_reuse_report_and_restore_the_main_report() {
+        let mut renderer = FrameRenderer::new();
+        let main = ScreenReuseReport {
+            skin_content_key: 11,
+            held_frames: 40,
+            gather_reuse: false,
+            resolve_frozen: true,
+        };
+        renderer.screen_reuse_report = main;
+        let mut view = ViewState::new();
+        renderer.swap_view_state(&mut view);
+        assert_eq!(renderer.screen_reuse_report(), ScreenReuseReport::default());
+        let secondary = ScreenReuseReport {
+            skin_content_key: 22,
+            held_frames: 7,
+            gather_reuse: true,
+            resolve_frozen: false,
+        };
+        renderer.screen_reuse_report = secondary;
+        renderer.swap_view_state(&mut view);
+        assert_eq!(renderer.screen_reuse_report(), main);
+        assert_eq!(view.screen_reuse_report, secondary);
+        assert_eq!(renderer.screen_pass_report(), ScreenPassReport::default());
     }
 }

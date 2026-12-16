@@ -99,7 +99,7 @@ hot-reload speed check, the alpha smoke list, the device passes and fuzzing. Eac
 |---|---|
 | `command` | the in-repo command, run from the workspace root |
 | `wrapper` | the build machines script that schedules it, takes the card locks and copies the results (not in the repo) |
-| `host`, `needs` | where it runs and what that host must have (`gpu`, `gpu-exclusive`, `do27-content`, `device`, ...) |
+| `host`, `needs` | where it runs and what that host must have (`gpu`, `gpu-exclusive`, `partner-content`, `device`, ...) |
 | `schedule` | `daily HH:MM`, `weekly <mon..sun> HH:MM`, `per-tag` or `on-demand` |
 | `status` | `scheduled` (a cron or a CI schedule runs it), `manual` (a person runs it at those times), `planned` |
 | `blocking` | whether a failure blocks a merge or a tag (none do today) |

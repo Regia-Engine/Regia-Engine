@@ -2,9 +2,10 @@
 //! `platform.paths`: where this app keeps its files on the host (ADR-525, book
 //! `agents/swapchain.md` § Paths, guide topic `swapchain`).
 //!
-//! The VFS roots (`user://`, `cache://`, `logs://`), the crash report directory, the feedback
-//! folder (crash bundles and minidumps: `%LOCALAPPDATA%` on Windows), the Windows `Saved Games`
-//! folder and the persistent pipeline cache with the reason it is or is not in use.
+//! The data root (`REGIA_DATA_DIR`, ADR-14499), the VFS roots (`user://`, `cache://`, `logs://`),
+//! the crash report directory, the feedback folder (crash bundles and minidumps: `%LOCALAPPDATA%`
+//! on Windows), the Windows `Saved Games` folder and the persistent pipeline cache with the reason
+//! it is or is not in use.
 
 use std::path::PathBuf;
 
@@ -74,6 +75,7 @@ pub(crate) fn paths(world: &mut World) -> Result<Value, RpcError> {
     Ok(json!({
         "xwayland_preferred": regia_platform::window_backend::xwayland_preferred(),
         "os": std::env::consts::OS,
+        "data_dir": path_json(regia_platform::paths::data_dir()),
         "user": path_json(root(world, MountPoint::User)),
         "cache": path_json(root(world, MountPoint::Cache)),
         "logs": path_json(root(world, MountPoint::Logs)),
@@ -116,6 +118,8 @@ mod tests {
         let v = paths(&mut world).expect("never fails"); // invariant: the handler has no error path
         assert_eq!(v["os"], std::env::consts::OS);
         assert!(v["xwayland_preferred"].is_boolean());
+        // Only set when the test run sets `REGIA_DATA_DIR`; a string or null either way.
+        assert!(v["data_dir"].is_null() || v["data_dir"].is_string());
         assert_eq!(v["user"], Value::Null);
         assert_eq!(v["cache"], Value::Null);
         assert_eq!(v["pipeline_cache"]["backend"], Value::Null);

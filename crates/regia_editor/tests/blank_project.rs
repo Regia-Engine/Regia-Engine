@@ -155,3 +155,51 @@ fn blank_project_opens_plays_and_gains_a_script() {
 
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+/// VCS-03: `editor.new_project` with `revision_control: true` creates the project in a fresh git
+/// repository with a clean status. Without a git author on the host the project still opens and the
+/// failure is a line in `warning`, with no repository left behind.
+#[test]
+fn vcs03_new_project_sets_up_revision_control() {
+    let parent = temp_parent("vcs");
+    let mut app = edit_app();
+    let wrong = agent_ext::test_support::new_project(
+        app.world_mut(),
+        &json!({ "name": "Typed", "path": parent.display().to_string(), "revision_control": "yes" }),
+    )
+    .expect_err("a non-boolean revision_control");
+    assert_eq!(
+        wrong.data.as_ref().and_then(|data| data.get("param")),
+        Some(&json!("revision_control"))
+    );
+    assert!(!parent.join("typed").exists(), "nothing was created");
+    let created = agent_ext::test_support::new_project(
+        app.world_mut(),
+        &json!({ "name": "Tracked", "path": parent.display().to_string(), "revision_control": true }),
+    )
+    .expect("new project");
+    let root = PathBuf::from(created["root"].as_str().expect("root"));
+    let report = &created["revision_control"];
+    if report.is_object() {
+        assert!(report["committed"].as_u64().is_some_and(|n| n > 0), "{created}");
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&root)
+            .output()
+            .expect("git status");
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "", "a clean status");
+        assert!(root.join(".gitattributes").is_file());
+    } else {
+        let warning = created["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("Revision control was not set up"), "{created}");
+        assert!(!root.join(".git").exists(), "{created}");
+    }
+    let plain = agent_ext::test_support::new_project(
+        app.world_mut(),
+        &json!({ "name": "Plain", "path": parent.display().to_string() }),
+    )
+    .expect("new project");
+    assert!(plain.get("revision_control").is_none(), "{plain}");
+    let _ = std::fs::remove_dir_all(&parent);
+}

@@ -213,6 +213,22 @@ fn document_text(full: &Path) -> Result<String, String> {
     std::fs::read_to_string(full).map_err(|e| format!("cannot read {}: {e}", full.display()))
 }
 
+/// Every string of the document `text` (see [`walk`]), owned by `document` outside entities.
+///
+/// The text is parsed split ([`regia_scene::format::scene_values_from_ron_str`]): one
+/// whole-document `ron::Value` parse is quadratic in the file size and took about 20 s on a
+/// 10,000-entity level in a debug build.
+fn collect_strings(text: &str, document: &str) -> Result<Vec<Found>, ron::error::SpannedError> {
+    let values = regia_scene::format::scene_values_from_ron_str(text)?;
+    let mut found = Vec::new();
+    walk(&values.header, None, document, &mut found);
+    // Records walk as they would inside the header's `entities` list.
+    for entity in &values.entities {
+        walk(entity, Some("entities"), document, &mut found);
+    }
+    Ok(found)
+}
+
 /// The missing references of the level or prefab at `full` (under `root`), sorted by reference.
 ///
 /// # Errors
@@ -220,10 +236,8 @@ fn document_text(full: &Path) -> Result<String, String> {
 pub fn scan_file(root: &Path, full: &Path) -> Result<Vec<MissingRef>, String> {
     let _span = tracing::info_span!(target: "regia_editor", "missing_refs_scan").entered();
     let text = document_text(full)?;
-    let value: ron::Value = ron::from_str(&text).map_err(|e| format!("{}: {e}", full.display()))?;
     let document = crate::content::slash_path(full.strip_prefix(root).unwrap_or(full));
-    let mut found = Vec::new();
-    walk(&value, None, &document, &mut found);
+    let found = collect_strings(&text, &document).map_err(|e| format!("{}: {e}", full.display()))?;
     let mut ids: Option<BTreeSet<Guid>> = None;
     let mut rows: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
     for item in found {
@@ -253,10 +267,14 @@ pub fn scan_file(root: &Path, full: &Path) -> Result<Vec<MissingRef>, String> {
             let kind = crate::content_actions::kind_key(&reference);
             (reference, kind)
         };
-        rows.entry(reference)
-            .or_insert_with(|| (kind, BTreeSet::new()))
-            .1
-            .insert(item.owner);
+        let is_prefab = kind == "prefab";
+        let row = rows.entry(reference).or_insert_with(|| (kind, BTreeSet::new()));
+        // An id held by a `prefab` field is a prefab row wherever its first occurrence sits: the
+        // header (resources, settings) is walked before the entity records.
+        if is_prefab {
+            row.0 = "prefab".to_string();
+        }
+        row.1.insert(item.owner);
     }
     Ok(rows
         .into_iter()
@@ -1019,6 +1037,58 @@ mod tests {
     ],
 )"#
         )
+    }
+
+    /// The split parse finds the same strings, fields and owners as one whole-document walk.
+    #[test]
+    fn split_collection_matches_the_whole_document_walk() {
+        let key = |found: Vec<Found>| {
+            let mut rows: Vec<_> = found
+                .into_iter()
+                .map(|item| (item.text, item.field, item.owner))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let text = level_text().replace(
+            "    entities: [",
+            "    settings: (sky: \"textures/sky.png\"),\n    entities: [",
+        );
+        let whole: ron::Value = ron::from_str(&text).expect("whole parse");
+        let mut expected = Vec::new();
+        walk(&whole, None, "doc", &mut expected);
+        let split = collect_strings(&text, "doc").expect("split parse");
+        // Sorted: the split walk visits the header before the records, the whole walk the map's
+        // key order. Row kinds do not depend on that order (see the prefab-kind test below).
+        let (split, expected) = (key(split), key(expected));
+        assert!(
+            split.contains(&("textures/sky.png".into(), Some("sky".into()), "doc".into())),
+            "{split:?}"
+        );
+        assert!(split.iter().any(|row| row.2 == "Lamp"), "{split:?}");
+        assert_eq!(split, expected);
+    }
+
+    /// A missing prefab id that a resource also names is a prefab row. The header (with its
+    /// resources) is walked before the entity records, so the first occurrence is not the
+    /// `prefab` field; the kind must not depend on that order.
+    #[test]
+    fn a_prefab_id_a_resource_also_names_keeps_the_prefab_kind() {
+        let (_world, root) = project("missing_refs_prefab_kind");
+        let text = level_text().replace(
+            "    ],\n)",
+            &format!("    ],\n    resources: {{\"game::Spawner\": (player: \"{GONE_PREFAB}\")}},\n)"),
+        );
+        assert!(text.contains("game::Spawner"), "{text}");
+        let level = root.join("assets/levels/yard.level.ron");
+        std::fs::write(&level, &text).expect("level");
+        let rows = scan_file(&root, &level).expect("scan");
+        let row = rows
+            .iter()
+            .find(|row| row.reference == GONE_PREFAB)
+            .unwrap_or_else(|| panic!("{GONE_PREFAB} is listed: {rows:?}"));
+        assert_eq!(row.kind, "prefab", "{rows:?}");
+        assert!(row.owners.iter().any(|owner| owner == "Lamp"), "{rows:?}");
     }
 
     #[test]

@@ -40,7 +40,9 @@ view's layer mask and frustum and the GPU occlusion result does not hold it:
   so it lags: a mesh uncovered on frame N reads true from frame N + 1 when the GPU keeps up, later
   under load. The cull runs only with two-phase occlusion on
   (`render.set_occlusion { "two_phase": true }`; on in Desktop High and Ultra) and at least 2048
-  opaque draws; otherwise, and for blended draws, only the frustum counts.
+  opaque draws; otherwise only the frustum counts. A blended (transparent) mesh is tested by the
+  same cull, though it writes no depth. X-ray meshes (drawn through walls), sky-layer meshes and
+  blended meshes with no fixed bound only count the frustum.
 - **Visibility-buffer clusters.** A mesh drawn as clusters is not visible when the cluster cull
   drew none of its clusters (all behind the depth already drawn). The cull's per-cluster
   visibility bits are read back the same way, with the same lag.

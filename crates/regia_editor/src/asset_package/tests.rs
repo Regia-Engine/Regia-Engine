@@ -333,3 +333,432 @@ fn the_agent_methods_export_and_import_through_the_extension() {
     assert_eq!(reply["refused"], json!(true));
     assert_eq!(reply["clashes"][0]["kind"], json!("path"));
 }
+
+/// The editor with the agent extension installed and `root` open; returns the export, import and
+/// plan handlers.
+fn agent_world(
+    root: &Path,
+) -> (
+    World,
+    regia_agent::extension::AgentHandler,
+    regia_agent::extension::AgentHandler,
+    Option<regia_agent::extension::AgentHandler>,
+) {
+    let mut world = World::new();
+    crate::agent_ext::install(&mut world);
+    world.insert_resource(crate::agent_ext::EditorProject {
+        root: Some(root.to_path_buf()),
+    });
+    let extension = world.resource::<regia_agent::extension::AgentExtension>().clone();
+    let (_, export) = extension.method("editor.export_package").expect("registered");
+    let (_, import) = extension.method("editor.import_package").expect("registered");
+    let plan = extension
+        .method("editor.package_plan")
+        .map(|(_, handler)| handler);
+    (world, export, import, plan)
+}
+
+fn open_project(world: &mut World, root: &Path) {
+    world.insert_resource(crate::agent_ext::EditorProject {
+        root: Some(root.to_path_buf()),
+    });
+}
+
+/// AST-07: a package with one clashing file imports the others, and the report lists the skip.
+#[test]
+fn a_package_with_one_clashing_file_imports_the_others_and_reports_the_skip() {
+    let (source, _) = source_project("pkg_one_clash_src");
+    let (mut world, export, import, _) = agent_world(&source);
+    let dest = regia_test_utils::unique_temp_dir("pkg_one_clash_out").join("pkg");
+    export(
+        &mut world,
+        &json!({ "paths": ["assets/props/crate.prefab.ron"], "dest": dest.display().to_string() }),
+    )
+    .expect("export");
+    let target = regia_test_utils::unique_temp_dir("pkg_one_clash_target");
+    write(&target, "assets/props/crate.glb", b"the project's own crate");
+    open_project(&mut world, &target);
+    let reply = import(
+        &mut world,
+        &json!({
+            "package": dest.display().to_string(),
+            "cook": false,
+            "choices": { "assets/props/crate.glb": "skip" },
+        }),
+    )
+    .expect("import");
+    assert_eq!(reply["refused"], json!(false), "{reply}");
+    assert_eq!(
+        reply["imported"],
+        json!([
+            "assets/materials/bark.material.ron",
+            "assets/props/crate.prefab.ron",
+            "assets/props/tree.bin",
+            "assets/props/tree.gltf",
+            "assets/textures/bark.png",
+        ]),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["skipped"],
+        json!([{ "path": "assets/props/crate.glb", "reason": "clash" }]),
+        "{reply}"
+    );
+    assert_eq!(
+        std::fs::read(target.join("assets/props/crate.glb")).expect("kept"),
+        b"the project's own crate"
+    );
+    assert!(target.join("assets/props/crate.prefab.ron").is_file());
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(dest.parent().unwrap_or(&dest));
+}
+
+/// Every file under `root/assets` (assets and `.meta` sidecars) with its bytes.
+fn tree_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.join("assets")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("dir").filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = crate::content::slash_path(path.strip_prefix(root).expect("under root"));
+                out.insert(rel, std::fs::read(&path).expect("read"));
+            }
+        }
+    }
+    out
+}
+
+/// AST-24: an export to a `.fpak` path writes one archive file, and importing it reproduces every
+/// exported file and `.meta` sidecar byte for byte.
+#[test]
+fn an_archive_export_is_one_file_and_imports_byte_for_byte() {
+    let (source, _) = source_project("pkg_archive_src");
+    let (mut world, export, import, _) = agent_world(&source);
+    let out = regia_test_utils::unique_temp_dir("pkg_archive_out");
+    let dest = out.join("crate.fpak");
+    export(
+        &mut world,
+        &json!({ "paths": ["assets/props/crate.prefab.ron"], "dest": dest.display().to_string() }),
+    )
+    .expect("export");
+    assert!(dest.is_file(), "the export is one file");
+    let written: Vec<_> = std::fs::read_dir(&out)
+        .expect("out")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(written.len(), 1, "nothing beside the archive");
+
+    let target = regia_test_utils::unique_temp_dir("pkg_archive_target");
+    open_project(&mut world, &target);
+    let reply = import(
+        &mut world,
+        &json!({ "package": dest.display().to_string(), "cook": false }),
+    )
+    .expect("import");
+    assert_eq!(reply["refused"], json!(false), "{reply}");
+    assert_eq!(reply["imported"].as_array().map(Vec::len), Some(6), "{reply}");
+    let expected: BTreeMap<String, Vec<u8>> = tree_bytes(&source)
+        .into_iter()
+        .filter(|(rel, _)| !rel.starts_with("assets/unrelated.png") && !rel.starts_with("assets/notes.ron"))
+        .collect();
+    assert_eq!(tree_bytes(&target), expected);
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn rename_writes_a_free_path_with_a_new_id_and_overwrite_replaces_in_place() {
+    let (source, ids) = source_project("pkg_choices_src");
+    let out = regia_test_utils::unique_temp_dir("pkg_choices_out");
+    let dest = out.join("pkg");
+    export_package(&source, &["assets/props/crate.prefab.ron".to_string()], &dest).expect("export");
+    // The same project already holds every file: rename the glb, overwrite the prefab, skip the rest.
+    let options = ImportOptions {
+        exclude: BTreeSet::from(["assets/props/tree.bin".to_string()]),
+        choices: BTreeMap::from([
+            ("assets/props/crate.glb".to_string(), ClashChoice::Rename),
+            (
+                "assets/props/crate.prefab.ron".to_string(),
+                ClashChoice::Overwrite,
+            ),
+        ]),
+        on_clash: Some(ClashChoice::Skip),
+    };
+    std::fs::write(source.join("assets/props/crate.prefab.ron"), b"(edited)").expect("edit");
+    let report = import_package_with(&source, &dest, &options, false).expect("import");
+    assert!(!report.refused(), "{report:?}");
+    assert_eq!(
+        report.imported,
+        ["assets/props/crate_2.glb", "assets/props/crate.prefab.ron"]
+    );
+    assert_eq!(report.overwritten, ["assets/props/crate.prefab.ron"]);
+    assert_eq!(report.renamed.len(), 1);
+    assert_eq!(report.renamed[0].to, "assets/props/crate_2.glb");
+    let new_id = report.renamed[0]
+        .new_id
+        .clone()
+        .expect("the packaged id is in use");
+    assert_ne!(new_id, ids["crate"]);
+    assert_eq!(asset_id(&source, "assets/props/crate_2.glb"), Some(new_id));
+    assert_eq!(
+        asset_id(&source, "assets/props/crate.glb").as_deref(),
+        Some(ids["crate"].as_str())
+    );
+    assert_ne!(
+        std::fs::read(source.join("assets/props/crate.prefab.ron")).expect("read"),
+        b"(edited)"
+    );
+    let reasons: Vec<(&str, &str)> = report
+        .skipped
+        .iter()
+        .map(|skip| (skip.path.as_str(), skip.reason))
+        .collect();
+    assert!(
+        reasons.contains(&("assets/props/tree.bin", "excluded")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.contains(&("assets/props/tree.gltf", "clash")),
+        "{reasons:?}"
+    );
+    assert!(report.summary().contains("skipped"), "{}", report.summary());
+
+    // Overwrite is refused for a file whose id another project path uses.
+    let other = regia_test_utils::unique_temp_dir("pkg_choices_other");
+    write(&other, "assets/mine/box.glb", b"box");
+    std::fs::copy(
+        regia_asset::meta_path_for(&source.join("assets/props/crate.glb")),
+        regia_asset::meta_path_for(&other.join("assets/mine/box.glb")),
+    )
+    .expect("same id");
+    let bad = ImportOptions {
+        on_clash: Some(ClashChoice::Overwrite),
+        ..ImportOptions::default()
+    };
+    assert_eq!(
+        import_package_with(&other, &dest, &bad, false)
+            .map(|_| ())
+            .map_err(|e| e.code),
+        Err("pkg_bad_choice")
+    );
+    let typo = ImportOptions {
+        exclude: BTreeSet::from(["assets/none.png".to_string()]),
+        ..ImportOptions::default()
+    };
+    assert_eq!(
+        import_package_with(&other, &dest, &typo, false)
+            .map(|_| ())
+            .map_err(|e| e.code),
+        Err("pkg_bad_params")
+    );
+    assert!(!other.join("assets/props").exists(), "nothing was copied");
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn export_leaves_out_excluded_files_and_the_plan_method_lists_both_sides() {
+    let (source, _) = source_project("pkg_exclude_src");
+    let (mut world, _, _, plan) = agent_world(&source);
+    let plan = plan.expect("editor.package_plan is registered");
+    let reply = plan(&mut world, &json!({ "paths": ["assets/props/crate.prefab.ron"] })).expect("plan");
+    assert_eq!(reply["kind"], json!("export"));
+    assert_eq!(reply["files"].as_array().map(Vec::len), Some(6), "{reply}");
+    let out = regia_test_utils::unique_temp_dir("pkg_exclude_out");
+    let dest = out.join("pkg.fpak");
+    let exclude = BTreeSet::from(["assets/textures/bark.png".to_string()]);
+    let report = export_package_with(
+        &source,
+        &["assets/props/crate.prefab.ron".to_string()],
+        &dest,
+        &exclude,
+    )
+    .expect("export");
+    assert_eq!(report.manifest.assets.len(), 5);
+    assert!(
+        report
+            .manifest
+            .assets
+            .iter()
+            .all(|a| a.path != "assets/textures/bark.png")
+    );
+    let all_out = BTreeSet::from(["assets/props/crate.prefab.ron".to_string()]);
+    assert_eq!(
+        export_package_with(
+            &source,
+            &["assets/props/crate.prefab.ron".to_string()],
+            &out.join("b.fpak"),
+            &all_out
+        )
+        .map(|_| ())
+        .map_err(|e| e.code),
+        Err("pkg_bad_params")
+    );
+    assert_eq!(
+        export_package(&source, &["assets/unrelated.png".to_string()], &dest)
+            .map(|_| ())
+            .map_err(|e| e.code),
+        Err("pkg_dest_not_empty"),
+        "an existing archive is not replaced"
+    );
+
+    // The import plan of the archive into the source project: every file clashes on path and id.
+    let reply = plan(&mut world, &json!({ "package": dest.display().to_string() })).expect("plan");
+    assert_eq!(reply["kind"], json!("import"));
+    assert_eq!(reply["archive"], json!(true));
+    let files = reply["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 5);
+    assert!(
+        files
+            .iter()
+            .all(|f| f["clashes"].as_array().is_some_and(|c| !c.is_empty())),
+        "{reply}"
+    );
+    let err = plan(&mut world, &json!({})).expect_err("neither side");
+    assert_eq!(
+        err.data.and_then(|d| d.get("pkg_error").cloned()),
+        Some(json!("pkg_bad_params"))
+    );
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// A package *folder* whose manifest lists a path that is a symlink to a file outside the package
+/// must not import the symlink target's contents. The archive source stores bytes keyed by id and
+/// has no filesystem symlinks, but a folder source is read from disk, and a plain
+/// `std::fs::read(dir.join(rel))` follows a symlink whose name is a listed package path. The
+/// manifest is rewritten so the hash and size match the secret bytes: the size/hash check alone
+/// would pass (the symlink and the manifest come from the same malicious package), so the import
+/// has to refuse the link itself.
+#[cfg(unix)]
+#[test]
+fn a_folder_package_does_not_import_a_symlinked_entrys_target() {
+    let (source, _) = source_project("pkg_symlink_entry_src");
+    let out = regia_test_utils::unique_temp_dir("pkg_symlink_entry_out");
+    let dest = out.join("package");
+    export_package(&source, &["assets/props/crate.prefab.ron".to_string()], &dest).expect("export");
+    // A secret outside the package; the package folder then symlinks one of its listed files to it.
+    let secret = regia_test_utils::unique_temp_dir("pkg_symlink_entry_secret");
+    let secret_bytes = b"S3CRET-ACCOUNT-SPREADSHEET";
+    std::fs::write(secret.join("accounts.txt"), secret_bytes).expect("secret");
+    let listed = dest.join("assets/textures/bark.png");
+    std::fs::remove_file(&listed).expect("drop the packaged file");
+    std::os::unix::fs::symlink(secret.join("accounts.txt"), &listed).expect("symlink");
+    rewrite_manifest_for(&dest, "assets/textures/bark.png", secret_bytes);
+    let target = regia_test_utils::unique_temp_dir("pkg_symlink_entry_target");
+    // The symlinked entry is refused as a package-shaped entry (damaged), so the whole import refuses
+    // and the secret never reaches the project.
+    let report = import_package(&target, &dest, false).expect("import");
+    assert!(
+        report.refused(),
+        "a symlinked entry must refuse the import: {report:?}"
+    );
+    assert_eq!(report.damaged, ["assets/textures/bark.png"]);
+    assert!(
+        !target.join("assets/textures/bark.png").exists(),
+        "the symlink target's bytes must never be written into the project"
+    );
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&secret);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// A symlinked *parent directory* under the package root escapes just like a symlinked file when
+/// only the last path component is checked. The package folder replaces `assets/textures` with a
+/// symlink to a folder outside the package, and the manifest is rewritten so the hash and size of
+/// `assets/textures/bark.png` match the outside bytes: reading the full path follows the directory
+/// link and would import them. Every component under the root must be refused as a link.
+#[cfg(unix)]
+#[test]
+fn a_folder_package_does_not_import_through_a_symlinked_directory() {
+    let (source, _) = source_project("pkg_symlink_dir_src");
+    let out = regia_test_utils::unique_temp_dir("pkg_symlink_dir_out");
+    let dest = out.join("package");
+    export_package(&source, &["assets/props/crate.prefab.ron".to_string()], &dest).expect("export");
+    // A secret folder outside the package, holding a file at the same relative path as a packaged one.
+    let secret = regia_test_utils::unique_temp_dir("pkg_symlink_dir_secret");
+    let secret_bytes = b"OUTSIDE-THE-PACKAGE";
+    std::fs::write(secret.join("bark.png"), secret_bytes).expect("secret");
+    // Replace the package's `assets/textures` directory with a symlink to the secret folder.
+    let listed_dir = dest.join("assets/textures");
+    std::fs::remove_dir_all(&listed_dir).expect("drop the packaged directory");
+    std::os::unix::fs::symlink(&secret, &listed_dir).expect("symlink the directory");
+    rewrite_manifest_for(&dest, "assets/textures/bark.png", secret_bytes);
+    let target = regia_test_utils::unique_temp_dir("pkg_symlink_dir_target");
+    let report = import_package(&target, &dest, false).expect("import");
+    assert!(
+        report.refused(),
+        "a symlinked directory must refuse the import: {report:?}"
+    );
+    assert_eq!(report.damaged, ["assets/textures/bark.png"]);
+    assert!(
+        !target.join("assets/textures/bark.png").exists(),
+        "the bytes behind the directory link must never be written into the project"
+    );
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&secret);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// Rewrites the package manifest at `dest` so the entry `rel` records `bytes` (size and hash), as a
+/// crafted package would to pass the integrity check while a symlink points at different content.
+#[cfg(unix)]
+fn rewrite_manifest_for(dest: &Path, rel: &str, bytes: &[u8]) {
+    let mut manifest = read_manifest(dest).expect("manifest");
+    for entry in &mut manifest.assets {
+        if entry.path == rel {
+            entry.bytes = bytes.len() as u64;
+            entry.hash = package_hash(bytes);
+        }
+    }
+    let text = manifest.to_ron().expect("ron");
+    std::fs::write(dest.join(ASSET_PACKAGE_MANIFEST), text).expect("rewrite the manifest");
+}
+
+#[test]
+fn a_failed_import_restores_overwrites_and_removes_new_files_and_sidecars() {
+    for archive in [false, true] {
+        let source = regia_test_utils::unique_temp_dir("pkg_rollback_src");
+        for rel in ["assets/a.bin", "assets/b.bin", "assets/blocked/c.bin"] {
+            write(&source, rel, b"packaged");
+            write_meta(&source, rel);
+        }
+        let out = regia_test_utils::unique_temp_dir("pkg_rollback_out");
+        let package = out.join(if archive { "pkg.fpak" } else { "pkg" });
+        export_package(
+            &source,
+            &[
+                "assets/a.bin".to_string(),
+                "assets/b.bin".to_string(),
+                "assets/blocked/c.bin".to_string(),
+            ],
+            &package,
+        )
+        .expect("export");
+        let target = regia_test_utils::unique_temp_dir("pkg_rollback_target");
+        write(&target, "assets/a.bin", b"original");
+        write_meta(&target, "assets/a.bin");
+        // A regular file blocks the last asset's parent after the earlier writes succeed.
+        write(&target, "assets/blocked", b"keep");
+        let before = tree_bytes(&target);
+        let options = ImportOptions {
+            on_clash: Some(ClashChoice::Overwrite),
+            ..ImportOptions::default()
+        };
+        let error = import_package_with(&target, &package, &options, false)
+            .expect_err("the last asset's parent is a regular file");
+        assert_eq!(error.code, "pkg_io");
+        assert_eq!(tree_bytes(&target), before, "archive: {archive}");
+        for dir in [&source, &out, &target] {
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
+    }
+}

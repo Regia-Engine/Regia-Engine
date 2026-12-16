@@ -13,7 +13,7 @@ read the collar. The collar replaces the temporary band W-10 stored on the canon
 
 ## What the cook's zipper writes
 
-For a Passages source the zipper reads DO27's pinned mesher output and W-10's ring pin. It does not
+For a Passages source the zipper reads a partner game's pinned mesher output and W-10's ring pin. It does not
 move the pinned mesher's vertices. It joins the authored open boundary to the lattice ring by arc
 length (Turk and Levoy, SIGGRAPH 1994), adds a vertical skirt of `skirt_m` (default 0.25 m) facing
 out of the hole, and moves throat triangles (inside the footprint and less than `throat_m`, default
@@ -100,7 +100,9 @@ its rectangle is within `visible_radius` of a `StreamViews` source. A chunk draw
 its rectangle distance is in `[range(i - 1), range(i))`, with `range(l) = range_factor *
 node_world_size(l)`: the terrain's own ranges. The coarsest LOD of every chunk stays resident for
 the life of the layers. Finer LODs fit in `budget_bytes`, nearest chunk first, ties in
-`(layer, z, x)` order. A finer LOD that is not loaded yet draws the coarsest one. One entity per
+`(layer, z, x)` order. While a chunk's wanted LOD waits for its load, the stream keeps drawing
+the LOD it drew last when its bytes above the pending LOD's fit in the remaining budget, and
+otherwise draws its coarsest LOD until the load lands (ADR-14179). One entity per
 drawn chunk: `MeshRenderer`, `MapLayer(map_layer)`, `TerrainLayerChunk { layer, node, lod }`,
 and `NotShadowCaster` when the layer's `cast_shadows` is false. The chunks draw with the standard
 opaque forward set, which the frame warm builds, so a chunk that streams in compiles no pipeline.
@@ -121,7 +123,7 @@ A `.voxfield` file named by `sdf` is not loaded for a canonical Volume layer (AD
 stays a host key, and the refusal stays `cook_not_built`. A render-only Volume layer already passes
 `sdf` to `read_file`; a missing path is `input_missing`. No method and no error code are added for
 the parked reader. The contract is `docs/design/voxfield-volume-source.md`. It parks the reader only
-and is not the O-VOXEL park. V-01 through V-08 still wait on spec 122 § 18.
+and is not the O-VOXEL park. Spec 122 § 18 is signed; V-01 is built and V-02 through V-08 are not.
 
 ### glTF and collision layers (ADR-10738)
 
@@ -243,7 +245,7 @@ stays complete.
 
 `stream` is `null` without a `TerrainLayerStream`, otherwise `{ resident: [lod0, lod1, lod2,
 lod3], pending, bytes, budget_bytes, coarsest_bytes, resident_bytes, coarsest_resident_bytes, drawn,
-wanted, loads, evictions, failed, visible_radius, fade_frames, fading }`. `resident` counts meshes per LOD. `pending`
+wanted, loads, evictions, failed, visible_radius, fade_frames, fading, cell_tagged }`. `resident` counts meshes per LOD. `pending`
 counts finer LODs inside the budget that are not loaded yet. `bytes` includes the coarsest set
 (`coarsest_bytes`).
 
@@ -253,6 +255,14 @@ frame included; 0 or 1 switch at once) and `fading` the chunks in a cross-fade a
 `MeshLodFade(c)` and the outgoing one with `MeshLodFade(-c)`, so every pixel is drawn by one of
 them; `bytes` does not count an outgoing mesh the stream already evicted (its entity keeps it until
 the fade ends).
+
+Each streamed chunk entity with canonical triangles carries `LayerChunkCells`: the visibility cells
+(`section id + 1`, as `<map>.viscells.ron` numbers them) of the canonical triangles the cook bins
+into that chunk, ascending, and `unsectioned` when the chunk also holds triangles of no section. A
+chunk whose triangles are all in one section also carries `VisCell(cell)`, so the portal cull
+(`book/agents/viscells.md`) leaves it out with its cell; a chunk spanning several cells, or holding
+unsectioned triangles, has no `VisCell` and draws from every cell. `cell_tagged` counts the chunk
+entities with a `VisCell` after the last frame (ADR-14800).
 
 `bytes` and `budget_bytes` are cooked bytes: each chunk LOD's record in the presentation section,
 the unit the budget counts in before a mesh loads. The memory the resident meshes hold is
@@ -491,7 +501,7 @@ The state hash is FNV-1a-64 of each term's tag byte and little-endian fields, fi
 SplitMix64 mixer, XORed into a running word and folded with the generation (ADR-8313 decision 7).
 A fresh state hashes to `0x68752350ae1d483f` on every map. It stays that function in v0.8: it is
 a sim bit and part of the snapshot, so a change would be a snapshot and sim-version step that a game
-folding it (DO27 at its Stage B bump) has to take with a switch note (ADR-10491, format batch 3 row
+folding it (a partner game at its Stage B bump) has to take with a switch note (ADR-10491, format batch 3 row
 "ground-edit state hash": no change).
 
 ## Errors of the cooked-geometry methods
@@ -518,7 +528,7 @@ folding it (DO27 at its Stage B bump) has to take with a switch note (ADR-10491,
 ## Acceptance (Stage B, plan row W-29)
 
 The native acceptance suite reruns W-05's Stage A proofs against the native query (`stage_b`) on cooked fixtures,
-plus the bars that decide DO27's Stage B bump (spec 121 § 13.2, § 13.3, § 14 rule 3; ADR-8538). It has no
+plus the bars that decide a partner game's Stage B bump (spec 121 § 13.2, § 13.3, § 14 rule 3; ADR-8538). It has no
 agent-protocol method of its own: it is a test suite over `WorldGeom` and `GeomState`, and a host reaches the
 same queries through `terrain.surface_at`, `terrain.blockers` and `terrain.bake_report`.
 
@@ -530,7 +540,7 @@ cargo test -p regia_world_geom --test stage_a_bits                      # Stage 
 cargo test -p regia_world_geom --features stage_b --test stage_a_bits   # ... and with it: the same table
 ```
 
-The fixtures are DO27's layouts cooked through `regia_world_geom::cook` on the 4096-sample lattice, every mouth
+The fixtures are a partner game's layouts cooked through `regia_world_geom::cook` on the 4096-sample lattice, every mouth
 filled, with the content's authored waivers for its two steep ramp facets (`checks::waive_ramp_facets`). A fixture
 whose cook fails another check is cooked with the fewest mouths unfilled that pass, and every test names the mouths it
 could not drive. The drive also skips a mouth whose ramp top has no floor, and prints it.
@@ -544,7 +554,7 @@ could not drive. The drive also skips a mouth whose ramp top has no floor, and p
 | `native_walks_reach_every_point` | the whole-system walk reaches 688/688 points both ways, the gallery walk 69/69 |
 | `native_mouth_hop_every_hull_class_le_5cm_per_tick` | W-11's meter at every mouth of every fixture, pilot (6 and 20 m/s) and hover hull (6, 20, 50 m/s), each with its wall push: at most 0.05 m a tick |
 | `cinder_south_junction_hop_le_5cm_per_tick` | K7: the same meter across the Cinder Steps' south junction, every ordered passage pair |
-| `rubble_drop_le_step_bound` | K3: the whole-system walk drops at most one pilot step (0.55 m) in a tick; DO27's 2.0 m allowance is gone |
+| `rubble_drop_le_step_bound` | K3: the whole-system walk drops at most one pilot step (0.55 m) in a tick; a partner game's 2.0 m allowance is gone |
 | `two_peer_tunnel_drive_checksums_equal_x86_aarch64` | two peers, two hover hulls, 3600 ticks in and out of every mouth along the tube, a blocker flip, a crater, a segment shot every 20 ticks: equal per-tick hashes (they fold `GeomState::state_hash`), pinned per target in `goldens/tunnel_drive_two_peer.detgold` |
 | `floor_step_echo_is_one_tick` | K4 guard: the hover step reads the floor at the pre-move XZ and the ground pass at the post-move XZ, so a step of h shows +h, then about -h for exactly one tick, then the spring climbs back |
 
@@ -557,10 +567,10 @@ its per-tick hashes with the reference trace and fails on the first diverging ti
 passing run, rerun with `REGIA_BLESS=1` on that target. The aarch64 legs are the Mac (`aarch64-macos`), qemu-user
 (`cargo xtask det-golden run --legs host,qemu`) and the Android device.
 
-**DO27's Stage B switch (one sim-version bump, outside an alpha week).** DO27 replaces
+**A partner game's Stage B switch (one sim-version bump, outside an alpha week).** A partner game replaces
 `ir_content::surface::column` and `TunnelsState::{support, place_floor, confine, underground}` with thin calls on
 `WorldGeom::{floors_at, support, place_floor, push_disc, covered_at}`. The waist rule, the hover rules and the on-foot
-grid stay DO27's. It adds `QUERY_BITS_VERSION` and `MATH_BITS_VERSION` to its handshake beside `content_hash`, folds
+grid stay a partner game's. It adds `QUERY_BITS_VERSION` and `MATH_BITS_VERSION` to its handshake beside `content_hash`, folds
 `GeomState::state_hash` into its checksum, and re-records in the same bump: the tunnel-fight pin
 (`switchbacks_tunnel_fight_lockstep_checksum_is_pinned`), the predicted-hull drive
 (`a_net_client_predicting_its_hull_through_the_tunnels_never_shows_a_vertical_jump`),

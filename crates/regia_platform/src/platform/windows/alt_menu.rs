@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/winplat.rs,
-// commit d6ed37677, regia-absorb-1), ADR-8012; adapted under ADR-8156.
 //! Native bare-Alt subclass; also exercised by the standalone Windows seam harness.
 
-// Adapted from DO27 winplat.rs:340-367, d6ed37677 (regia-absorb-1), P3/adapt.
-// Added owner-thread check and destruction cleanup.
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WM_NCDESTROY};

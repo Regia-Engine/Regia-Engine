@@ -2,7 +2,7 @@
 //! Cooked glTF convention payloads (`docs/formats/gltf-conventions.md`).
 //!
 //! LOD groups, prefab sockets and selectable material variants produced by the
-//! cook path so DO27 assets need no manual remapping at runtime.
+//! cook path so partner assets need no manual remapping at runtime.
 
 use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};

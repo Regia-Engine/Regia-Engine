@@ -23,7 +23,7 @@
 //! 5. Pricing is the reference implementation's step and is **not** ported: Regia never prices, so
 //!    `cost` is not in this resolution and `no_price` is never answered (an unpriced variant is
 //!    simply not offered, step 3).
-//! 6. The cart lines: a Shopify cart takes the variant, then every chosen add-on value in record
+//! 6. The cart lines: an online store cart takes the variant, then every chosen add-on value in record
 //!    order by its numeric code (`no_cart_code` without one); a manual supplier gets one
 //!    made-to-order line, whose `attrs` hold each add-on's code (`no_cart_code` without one).
 //! 7. The statement line: `<title> | <group>: <label> | ...`, every axis of the variant in record
@@ -119,7 +119,7 @@ pub const RESOLVE_REASONS: &[(&str, &str)] = &[
     ),
     (
         "no_cart_code",
-        "A chosen add-on value has no usable code: not numeric for a Shopify cart, empty for a manual line.",
+        "A chosen add-on value has no usable code: not numeric for an online store cart, empty for a manual line.",
     ),
 ];
 
@@ -158,7 +158,7 @@ impl Refusal {
     }
 }
 
-/// One Shopify cart line.
+/// One storefront cart line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CartLine {
     /// A variant id or an add-on value code.
@@ -183,7 +183,7 @@ pub struct MadeToOrderLine {
 }
 
 impl MadeToOrderLine {
-    /// The single-line text a build stores (`jewelry.build/1` keeps the line as a string):
+    /// The single-line text a build stores (`jewelry.build/2` keeps the line as a string):
     /// `<style_sku> | variation <id> | metal <code> | <group>: <code> | ...`, a multi group's codes
     /// joined with `+`.
     pub fn text(&self) -> String {
@@ -218,7 +218,7 @@ pub struct Resolution {
     /// How the order is placed.
     #[serde(serialize_with = "ser_cart_mode")]
     pub cart_mode: CartMode,
-    /// Shopify lines (empty for a manual supplier and for a refused build).
+    /// storefront lines (empty for a manual supplier and for a refused build).
     pub cart_lines: Vec<CartLine>,
     /// The manual line (manual suppliers, when orderable).
     pub made_to_order_line: Option<MadeToOrderLine>,
@@ -287,10 +287,10 @@ impl Resolution {
         out
     }
 
-    /// The `resolution` object of a `jewelry.build/1` (no `product_key`, `picks`, `geometry_key` or
+    /// The `resolution` object of a `jewelry.build/2` (no `product_key`, `picks`, `geometry_key` or
     /// `open`: the build holds the first three itself; the made-to-order line as its single-line text).
     /// Non-refusal caveats recorded on [`Self::caveats`] (such as [`BUILD_CAVEAT_INCOMPLETE`]) are
-    /// appended to `reasons` as `{ "code": ... }`, which the `jewelry.build/1` schema already accepts.
+    /// appended to `reasons` as `{ "code": ... }`, which the build schema accepts.
     pub fn to_build_json(&self) -> Value {
         let mut reasons: Vec<Value> = self
             .reasons
@@ -942,7 +942,7 @@ pub(crate) fn resolve_indexed(
         .collect();
     let mut cart_lines = Vec::new();
     let mut attrs = BTreeMap::new();
-    if cart_mode == CartMode::ShopifyLines {
+    if cart_mode == CartMode::StorefrontLines {
         cart_lines.push(CartLine {
             id: variant.variant_key.clone(),
             quantity: 1,
@@ -953,7 +953,7 @@ pub(crate) fn resolve_indexed(
         for v in chosen {
             let code = v.code.as_deref().map_or("", str::trim);
             let usable = match cart_mode {
-                CartMode::ShopifyLines => is_numeric_code(code),
+                CartMode::StorefrontLines => is_numeric_code(code),
                 CartMode::ManualLine => !code.is_empty(),
             };
             if !usable {

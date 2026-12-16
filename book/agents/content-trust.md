@@ -54,23 +54,55 @@ manifests are accepted over `https://` (and over plain `http://` from this machi
 With it, `ContentManager::update_from_host` (agent: `content.update`) fetches `<base_url>/latest.ron`, the named
 build's `content-manifest.ron` and its `content-manifest.ron.sig`, and checks the signature against the manifest's
 bytes **before** it parses the manifest. Then the manifest must be for this platform and a build this game accepts
-(its own or one in `compatible_with`). Only then is it adopted: chunks whose hash changed read `NeedsUpdate` (an
+(its own or one in `compatible_with`). A verified manifest whose `sequence` is lower than the running one is refused
+with `content_manifest_rollback` (ADR-14077). An equal sequence still adopts, including two v1 files that both read
+as sequence 0. Only then is it adopted: chunks whose hash changed read `NeedsUpdate` (an
 `install` chunk shipped in the package too, since only a fetched copy may replace it), mounted chunks whose hash did
-not change stay mounted, and the `http` source moves to the new build's folder.
+not change stay mounted, and the `http` source moves to the new build's folder. When the signature verifies, the
+install directory keeps the exact signed bytes in `content-manifest.adopted.ron`, the signature in
+`content-manifest.adopted.ron.sig`, and the BLAKE3 of the packaged manifest bytes in
+`content-manifest.adopted.packaged-hash`. Those files are written before the running manifest changes. The packaged
+`content-manifest.ron` stays in place. The next open uses the adopted bytes only when the signature verifies against
+this content directory's trust record, the platform matches, the packaged manifest accepts the adopted build, and
+either the adopted sequence is strictly greater or the sequences are equal and the packaged bytes are unchanged. A
+lower sequence never wins. A missing signature, a failed check, or a trust record that did not read keeps the
+packaged manifest. Sidecar `<chunk>.chunk.ron` files beside the packaged manifest are applied to whichever manifest
+wins.
 
-On any failure the running manifest, every chunk state and the sources are unchanged, and the error is one of the
-codes below. A trust record that does not read (newer version, a bad key, three keys) refuses every update: the game
-never falls back to unsigned content because its trust record broke.
+An update that adopts a manifest that is not verified (`unsigned` under `optional`, or `not_configured`) removes the
+three adopted files before the running manifest changes, so the next open uses the packaged manifest, not an older
+signed build. A packaged `content-manifest.ron` that does not read for any reason other than "not found" fails the
+update with `io`. Every adopted or install-directory entry file is read with a 16 MiB cap
+(`MAX_MANIFEST_FILE_BYTES`, the host-fetch cap): a larger adopted manifest keeps the packaged one (with a warning),
+and a larger `<chunk>.chunk.ron` is skipped unread.
 
-An adopted manifest lives in memory: the next start reads the packaged one again (the patch flow for `install`
-chunks is not built, see below).
+The open checks the adopted build against the **packaged** manifest's `compatible_with`; a fetch checks against the
+**running** one. So a chain A (packaged) → B → C, where C lists B but not A, is adopted live and refused after a
+restart, and the game falls back to A. Keep every shipped packaged build in `compatible_with` when you chain updates
+(ADR-14194).
+
+On any failure, including a failure to write those install-directory files, the running manifest, every chunk state
+and the sources are unchanged, and the error is one of the codes below. A trust record that does not read (newer
+version, a bad key, three keys) refuses every update: the game never falls back to unsigned content because its
+trust record broke.
+
+A signed DLC entry is `<build_id>/<chunk>.chunk.ron` plus `<chunk>.chunk.ron.sig`, checked under a different domain
+than the manifest (`regia-content-chunk-entry-v1`) so a manifest signature cannot be replayed as an entry.
+`ContentManager::adopt_signed_dlc_from_host` writes those exact bytes under the install directory before it adds the
+entry, and the next open checks the signature before it lists the chunk (agent: `content.adopt_dlc`). Replacing an
+`install` chunk inside the package is still not built.
 
 ## Agent methods
 
 | Method | Class | Params and result |
 |---|---|---|
 | `content.update` | play | `{ base_url? }` (default: the game's content base URL). Fetch, verify, adopt. Returns `{ previous, build_id, changed, removed, signature }`. Refused while any chunk is queued, waiting for an unmetered network (`WaitingForUnmetered`), downloading, verifying or paused, or when a mounted chunk would change (`chunk_in_use`: unmount it first). Waits for the host, so call it from a launcher, a loading screen or a tool, not every frame. |
+| `content.adopt_dlc` | play | `{ chunk, base_url? }` (default `base_url`: the game's content base URL). Fetch `<build_id>/<chunk>.chunk.ron` and its `.sig` for the running build, verify under `regia-content-chunk-entry-v1`, write both under the install directory, add the chunk. Returns `{ chunk, build_id, file, size, delivery, state }`. Needs a trust record: an unsigned entry is always refused. `bad_params` for a missing `chunk`, no base URL, or a chunk the manifest already lists. |
 | `content.check_host` | read | `{ base_url }`: unchanged, plus `signature`; with trusted keys it fails with the signature codes below, like `content.update`, but adopts nothing. |
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "content.adopt_dlc", "params": { "chunk": "expansion_1" } }
+```
 
 `signature` is `{ state, key_id, policy, trusted_keys }`: `state` is `verified` (with the signing `key_id`),
 `unsigned` (policy `optional`, no signature on the host) or `not_configured` (the game trusts no key); `trusted_keys`
@@ -80,9 +112,11 @@ lists the key ids the game trusts.
 
 | Code | Where | Meaning and fix |
 |---|---|---|
-| `content_signature_invalid` | `content.update`, `content.check_host`, `update_from_host` | The `.sig` file is malformed, names a key the game does not trust, or does not match the manifest bytes; or `content-trust.ron` did not read; or the build lacks the `content-signing` feature. Re-sign the uploaded manifest with a trusted key; check that the CDN serves the files unmodified. |
-| `content_signature_missing` | same | The game requires signatures and the host serves no `content-manifest.ron.sig`. Upload it, or use `signature_policy = "optional"` for the switch-over. |
-| `chunk_in_use` | `content.update` | A chunk is in flight or mounted with a changed hash. Wait, or unmount. |
+| `content_signature_invalid` | `content.update`, `content.check_host`, `content.adopt_dlc`, `update_from_host` | The `.sig` file is malformed, names a key the game does not trust, or does not match the manifest bytes; or `content-trust.ron` did not read; or the build lacks the `content-signing` feature. Re-sign the uploaded manifest with a trusted key; check that the CDN serves the files unmodified. |
+| `content_signature_missing` | same, `content.adopt_dlc`, `adopt_signed_dlc_from_host` | The game requires signatures and the host serves no `content-manifest.ron.sig`, or a DLC entry has no trust record or no `.sig`. Upload it, or use `signature_policy = "optional"` for the switch-over of manifests. A host DLC entry always needs a signature. |
+| `content_manifest_rollback` | `content.update`, `content.check_host`, `update_from_host` | The signature verified and the fetched manifest's `sequence` is below the running one. Publish a new manifest with a higher sequence. |
+| `chunk_in_use` | `content.update`, `content.adopt_dlc` | A chunk is in flight or mounted with a changed hash. Wait, or unmount. |
+| `io` | `content.update`, `content.adopt_dlc` | An install-directory file (adopted manifest, signature, packaged hash, DLC entry) did not write or remove, or the packaged `content-manifest.ron` did not read for a reason other than "not found". The running manifest is unchanged. Check the install directory's permissions and free space. |
 | `content_key_in_project` | `regia assets keygen`, `regia assets sign` | The private key path is inside the project directory (symlinks resolved). Use a path outside every repository. |
 | `content_size_budget` | `regia assets chunks --budget`, cook, package | A chunk or the total is over its budget (CLI exit 1). See [Chunk size budgets](content-budgets.md). |
 | `content_size_unmeasured` | same | Disk measure and a chunk has no pak yet. Cook or package first, or measure `cooked`. |
@@ -94,7 +128,9 @@ lists the key ids the game trusts.
 
 `content.update` also answers the host codes of `content.check_host` ([Content chunks](content-chunks.md)):
 `bad_params` (no `base_url` and no configured one), `manifest_missing`, `chunk_base_mismatch` (another platform or a
-build the game does not accept), `source_not_supported` and `source_unreachable`.
+build the game does not accept), `source_not_supported` and `source_unreachable`. `content.adopt_dlc` answers
+`manifest_missing` (the app has no content manifest or no `ContentPlugin`, or the host serves no manifest),
+`source_not_supported` and `source_unreachable` the same way.
 
 ## Chunk size budgets in CI
 
@@ -129,13 +165,8 @@ machine. Details on [Shared cook cache](cook-cache.md).
 
 ## Not built yet
 
-- Signed DLC entry files (`<chunk>.chunk.ron`) fetched from a host: DLC entries are read from the content directory
-  only today.
-- Persisting an adopted manifest across restarts, and replacing an `install` chunk in the package (ADR-1876's open
-  question). A manifest that changes the mounted `base` chunk is refused with `chunk_in_use` (base cannot be
-  unmounted): a new base ships as a new package.
-- Freshness: an attacker who serves an older signed manifest that the game still accepts (`compatible_with`) is not
-  detected; signed manifests stop forged content, not rollback to an older signed build.
+- Replacing an `install` chunk inside the package (ADR-1876's open question). A manifest that changes the mounted
+  `base` chunk is refused with `chunk_in_use` (base cannot be unmounted): a new base ships as a new package.
 - A private certificate authority for the `https://` cook cache (web PKI roots only).
 
 <!-- example-calls (ADR-12468) -->

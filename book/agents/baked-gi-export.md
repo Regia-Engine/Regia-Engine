@@ -10,7 +10,8 @@ A stamp next to it tells you when the level has changed since the export. Design
 |---|---|
 | Every entity with `GiMobility::Static` and a `MeshSource` | One `meshes` entry: `id` = the entity's guid, `source` = the mesh path, `transform` = the world transform (parents included), `layer` = `scatter` if the entity is tagged `scatter`, else `setpiece`. |
 | The `Static` mesh entity tagged `terrain` | `terrain_mesh` (`source`, `transform`, `spacing` from `--terrain-spacing`, default 1 m). At most one. |
-| `<map>.holes.ron` next to the level (CLI only) | `terrain_mesh.holes`. |
+| A `LevelTerrain` ground (headless CLI, from cooked cache) or live `Terrain` component (agent) (ADR-13708) | `terrain` (`heights` sidecar `<stem>.bake.terrain.r16`, `width`, `depth`, `world_width`, `height_scale`, `height_offset`, `holes`). Mutually exclusive with a `terrain`-tagged static mesh. |
+| `<map>.holes.ron` next to the level or `LevelTerrain.holes` (CLI only) | `terrain_mesh.holes` or `terrain.holes`. |
 | `LevelSettings.atmosphere` | `sun`, `sky`, `sky_bodies` (below). |
 | The frame's sun: the lowest-entity drawn `DirectionalLight` (ADR-10204) | The sun when the atmosphere has no `time_of_day`. |
 | The frame's other drawn directional lights (up to three, in entity order) | Extra suns: the description is written as `.bake.ron` v3 with `suns: [sun, extra..]` (authored illuminance and color, angular radius 0) when the level has a sun; one directional light keeps the v1 text. The summary counts `extra_suns` and `extra_suns_dropped` (extra lights left out because the level has no sun). |
@@ -72,6 +73,12 @@ text), and every piece is a cooked mesh (`.fckd`) the bake already reads (ADR-10
   every textured mesh does (the bake samples no textures).
 - **Layout**: the pieces count in the statics' bounds (the volume brick of a level without terrain), and the
   automatic detail bricks cover them like any other `setpiece` placement.
+- **Interiors**: with an exported terrain heightfield, each layer chunk adds `interiors` boxes over what lies under
+  the ground, so probes there are traced rather than discarded as under-terrain and take no outdoor terrain light
+  (ADR-13708, ADR-14042). A box's top is never above the lowest ground under it; over sloping ground a chunk is
+  split into several boxes (ids end in `/0`, `/1`, ...), and a box left under 2 m high is dropped. Tunnel space
+  between that lowest ground and the local surface is therefore outside the box. Render-only cliff shells get no
+  box; like every chunk they still occlude and bounce light.
 - **Staleness**: every chunk file's and piece's bytes are hashed into the input hash, so a re-cook or an opened or
   closed mouth makes the stamp stale. Chunk albedo overrides and the resolved chunk source paths are hashed too. A missing or damaged
   generated piece reports `mesh_layer_files_changed`; re-export repairs it. The summary gains `mesh_layers: {terrains, chunks, bands, collars}` when a
@@ -132,9 +139,9 @@ mesh file (and a `.gltf`'s external buffers), the hole mask, the atmosphere sett
 a static entity, editing a mesh or changing the time of day makes the description stale. Renaming the volume
 (`--write-level`) does not.
 
-## DO27 bake bundles
+## Partner bake bundles
 
-`--from-static-meshes <bundle>/static_meshes.json` adds a DO27 bundle, with or without a level. With a level the
+`--from-static-meshes <bundle>/static_meshes.json` adds a partner game bundle, with or without a level. With a level the
 map's look comes from the level, and without one there is no sun or sky (a warning says so).
 
 - The bundle folder is the description's `root`. The description names `static_meshes.json`, `interiors.json`
@@ -145,8 +152,8 @@ map's look comes from the level, and without one there is no sun or sky (a warni
   `static_meshes.json` and `interiors.json`, the header (`version`, `units`, `up`, `handedness`) and the required
   entry fields. Errors use the bake's codes and name the field (`static_meshes.json: header.version`).
 - The terrain is the `terrain`-layer entry whose source is `terrain.*`, else the first `terrain` entry. Use
-  `--terrain-spacing 1.25` for DO27's 1.25 m grid.
-- A DO27 map keeps its sun in `map_look.json` (`atmosphere.sun`: elevation, azimuth, lux) in the sim frame. The
+  `--terrain-spacing 1.25` for a partner game's 1.25 m grid.
+- A partner map keeps its sun in `map_look.json` (`atmosphere.sun`: elevation, azimuth, lux) in the sim frame. The
   bundle is in Regia Engine's frame (x negated), so pass `--sun <elevation>,<360 - azimuth>,<lux>`.
 - Scene meshes are written with absolute paths when a bundle is the root. They lie outside the bundle, so the
   manifest does not check them.
@@ -191,7 +198,7 @@ Errors carry `data.reason`:
 | `export_no_level` | No level is open (no `LevelSettings`). |
 | `export_path_invalid` | `path` is absolute, has `..` or `:`, names a Windows reserved device (`NUL`, `CON`, …), does not end in `.bake.ron` or leads out of the project (including a generated piece destination), or the level names no volume and no `path` was given. Also a mesh, material, holes or glTF buffer path the level names outside the project, or a bundle file name that leaves the bundle (`data.entity` names it). |
 | `export_mesh_missing` | A static entity's mesh file cannot be read. `data.entity` is `name (guid)`. |
-| `export_terrain_ambiguous` | Two static meshes are tagged `terrain`, or the level has one and the bundle names a terrain. |
+| `export_terrain_ambiguous` | Two static meshes are tagged `terrain`, two `Terrain` components exist, the level has both a terrain heightfield and a `terrain`-tagged static mesh, or the level has a terrain and the bundle names a terrain. |
 | `export_no_input` | No static mesh, no mesh layers, no terrain and no bundle. |
 | `export_read_failed` | A bundle file or the level file cannot be read. |
 | `export_write_failed` | The description, the stamp or the level cannot be written. |

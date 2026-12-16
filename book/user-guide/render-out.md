@@ -71,7 +71,10 @@ frame it started on. `audio: { stems: ["Music", "Sfx", "Voice"] }` adds one WAV 
 (`<name>_audio_Music.wav`, ...), recorded after the bus volume. `format` is `pcm16`, `pcm24` (the
 default) or `float32`; `sample_rate` defaults to 48000. Start the sounds you want inside the job
 (in its warm-up, a replay or the game logic): sounds already playing when the job starts are not
-carried in, and the speakers stay silent while it runs. With a `time_map` the sound stays on the
+carried in, and the speakers stay silent while it runs. The ambience is the exception: an ambience
+bed or `.ambience.ron` file playing when the job starts restarts on frame 0, every loop from its
+start at its full level and every file's calls on the job's clock, so a trailer captured twice
+sounds the same whatever the warm-up (the `Ambience` stem holds it alone). With a `time_map` the sound stays on the
 render clock by default: effects keep their speed and pitch while the picture's simulation slows.
 `timeline: "output"` puts it on the simulation clock and slows it like tape (lower pitch), and
 `timeline: "sim"` writes the simulation-clock sound unresampled for an editor. Details:

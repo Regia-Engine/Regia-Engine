@@ -1,9 +1,9 @@
 # What changed for hosts since v0.1.22
 
-For Red-Rouge and Direct Order 27. A host is the program that links the engine: `shell-ferrite`, a game's `main`, a
+For Red-Rouge and a partner game. A host is the program that links the engine: `shell-ferrite`, a game's `main`, a
 build or capture script. This page lists, release by release, what a host has to edit, what it can ignore, and how to
-check it. The full text of each release is in `docs/releases/`; the exact code edits for DO27 are in the
-[DO27 host checklist](do27-host-checklist.md).
+check it. The full text of each release is in `docs/releases/`; the exact code edits for a partner game are in the
+partner host checklist.
 
 Take v0.1.27 in one step and build against it before merging: it changes several public types (below). A host that
 only runs the engine through `regia::run` and `DefaultPlugins` has the shortest list.
@@ -68,8 +68,8 @@ installs when the level opens (test `the_fixture_bakes_installs_and_lights_an_op
 `crates/regia_cli/tests/bake_e2e.rs`; [Baking GI from meshes](../agents/baked-gi-bake.md)). A layout over one 128 MiB
 binding is written as a split volume of up to four parts ([Split baked GI volumes](../agents/baked-gi-split.md)); a
 layout no four-part split fits fails with `bake_volume_too_large`. Check a map's cost first with
-[Sizing a GI bake](../agents/baked-gi-sizing.md). No DO27 map has been baked yet: the Bore Twelve numbers in
-`docs/research/bake-sizing-bore-twelve.md` come from a synthetic stand-in, not from DO27 content, so measure a real map
+[Sizing a GI bake](../agents/baked-gi-sizing.md). No partner map has been baked yet: the Bore Twelve numbers in
+`docs/research/bake-sizing-bore-twelve.md` come from a synthetic stand-in, not from partner content, so measure a real map
 before planning one around baked GI.
 
 ## Checks after taking v0.1.27

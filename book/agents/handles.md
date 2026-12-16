@@ -28,6 +28,47 @@ was not within the pick radius of any handle: aim at `handle.anchor` projected t
 The interactive widget (`regia_editor::handles::handles`) is not reachable from the protocol; use
 `editor.capture_viewport` to see the editor, and this method to test the math.
 
+## `editor.vector_handles`
+
+Lists the viewport handles of an entity's vector fields. A reflected `Vec3` field of a component marked
+`#[reflect(@VectorHandle)]` (a target, an offset, a spawn point) gets a grab point in the viewport while the entity is
+the primary selection, with a guide line from the entity origin. The value is read in the entity's local space, so
+the handle sits at the entity's world transform applied to it. Only top-level `Vec3` fields count; hidden and
+read-only fields and other field types with the attribute get no handle; at most 64 handles per entity.
+
+Params: `entity` (required).
+
+```json
+{ "method": "editor.vector_handles", "params": { "entity": 4294967297 } }
+```
+
+Returns `entity`, `shown` (false when the entity has no marked field, is hidden, or is owned by the DCC feed) and
+`handles[]` (`component` full type path, `field`, `value` local, `position` world). Check it worked: a component with
+two marked `Vec3` fields lists two handles in declaration order.
+
+## `editor.vector_handle_drag`
+
+Drags one vector-field handle as the viewport does: the point moves to the world position `to` in `steps` pointer
+moves (default 4, 1 to 240), each move writes the field live in local space, and the release pushes one
+`SetProperty` undo step (start value to final value). Two drags of the same field are two steps; a drag that ends
+where it started pushes nothing and returns `changed: false`.
+A viewport drag of another field still in progress when the call arrives is ended first, as its own undo step.
+
+Params: `entity`, `component` (short or full type path), `field`, `to` (`[x, y, z]`, world), `steps`.
+
+```json
+{ "method": "editor.vector_handle_drag", "params": { "entity": 4294967297, "component": "SpawnRig", "field": "target", "to": [5, 5, 5] } }
+```
+
+Returns `entity`, `component`, `field`, `changed`, `value` (local) and `position` (world). Refusals (`data.reason`):
+
+| Reason | When |
+|---|---|
+| `vector_handle_missing` | `component.field` is not a `Vec3` field marked for a handle (unmarked, another type, or absent). |
+| `vector_handle_feed_owned` | The DCC feed owns the entity; edit it in the DCC tool. |
+
+Check it worked: `editor.history` shows one `Set <component>.<field>` entry, and `editor.undo` puts the old value back.
+
 <!-- depth-2:method-reference -->
 
 ## Call reference

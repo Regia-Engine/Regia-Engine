@@ -722,7 +722,8 @@ Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or s
   Work item `v09-plugin-dynamic-ext-a` and `v09-plugin-dynamic-ext-b`.
 - A registry/marketplace, signing and update checks; the manifest carries `publisher`, `licence` and
   `version` so one can be added.
-  Signing is work item `v09-plugin-dynamic-ext-b`; the marketplace is parked (O-SPECOUT, ADR-10625).
+  Signing is work item `v09-plugin-dynamic-ext-b`. The registry and marketplace are spec 145 (unparked by ADR-15279):
+  the free library in v0.9.5, the paid marketplace in v1.0.x.
 - True sandboxing of in-process code (for example WebAssembly components), to be a separate ADR and a
   separate extension kind; nothing here may be read as promising it.
 - Live code unload; schedules cannot remove systems at run time.

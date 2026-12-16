@@ -622,3 +622,102 @@ fn selected_debug_and_visual_log_follow_a_real_play_world_through_dispatch() {
     assert_eq!(error.code, regia_agent::protocol::INVALID_PARAMS);
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn log_15_camera_canvas_dispatches_edits_preview_wait_until_and_expect() {
+    let dir = project("camera-canvas-protocol");
+    let asset = camera_panel::edit::new_asset("canvas");
+    let original_text = format!(
+        "// camera preview acceptance\n{}",
+        asset.to_ron().expect("camera text")
+    );
+    write(&dir, "canvas.camera.ron", &original_text);
+    let mut client = Client::new(&dir);
+    client.call("editor.camera_panel_load", json!({"path":"canvas.camera.ron"}));
+    let entity = client
+        .app
+        .world_mut()
+        .spawn((Name::new("PreviewAnchor"), Transform::default()))
+        .id();
+    client
+        .app
+        .world_mut()
+        .resource_mut::<Selection>()
+        .select(entity, regia_editor::selection::SelectMode::Replace);
+    client
+        .app
+        .world_mut()
+        .resource_mut::<camera_panel::CameraPanel>()
+        .tab = camera_panel::CameraTab::Graph;
+    let context = egui::Context::default();
+    let mut output = context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 1400.0),
+            )),
+            ..Default::default()
+        },
+        |ui| camera_panel::camera_panel(ui, client.app.world_mut()),
+    );
+    output.textures_delta.clear();
+    let graph = client.call("editor.camera_canvas_get", json!({"asset":"canvas"}));
+    assert_eq!(graph["view"]["ready"], true);
+    let mut command = json!({"asset":"canvas", "session":graph["session"], "revision":graph["revision"], "op":"reset", "seed":11});
+    client.call("editor.camera_canvas_preview", command.clone());
+    command["op"] = json!("step");
+    command["steps"] = json!(60);
+    command.as_object_mut().expect("object").remove("seed");
+    let preview = client.call("editor.camera_canvas_preview", command);
+    assert_eq!(preview["tick"], 60);
+    assert_eq!(preview["running"], false);
+    let condition = json!({"entity":entity.to_bits(), "component":"Transform", "path":"translation.y", "op":"eq", "value":0.0});
+    let wait = client.call(
+        "play.wait_until",
+        json!({"condition":condition, "timeout_ms":1000}),
+    );
+    assert_eq!(wait["satisfied"], true);
+    let result = client.call(
+        "play.expect",
+        json!({"assertions":[{"name":"Preview leaves the edit target unchanged", "condition":condition}]}),
+    );
+    assert_eq!(result["pass"], true);
+    let edit = client.call("editor.camera_canvas_edit", json!({"asset":"canvas", "session":graph["session"], "revision":graph["revision"], "op":"asset_edit", "edit":{"op":"add_node", "rig":"follow", "kind":"Group"}}));
+    assert_eq!(edit["changed"], true);
+    assert_eq!(edit["revision"], 2);
+    assert_eq!(client.reason("editor.camera_canvas_edit", json!({"asset":"canvas", "session":graph["session"], "revision":1, "op":"reset_layout", "rig":"follow"})), "camera_canvas_stale_revision");
+    let history = client.call("editor.camera_panel_get", json!({}));
+    assert_eq!(history["history"]["undo_depth"], 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("assets/canvas.camera.ron")).expect("file"),
+        original_text
+    );
+    client.call("editor.camera_panel_edit", json!({"op":"undo"}));
+    let undone = client.call("editor.camera_canvas_get", json!({}));
+    assert_eq!(undone["nodes"].as_array().expect("nodes").len(), 4);
+    client.call("editor.camera_panel_edit", json!({"op":"redo"}));
+    let redone = client.call("editor.camera_canvas_get", json!({}));
+    assert_eq!(redone["nodes"].as_array().expect("nodes").len(), 5);
+    assert!(redone["revision"].as_u64().expect("revision") > undone["revision"].as_u64().expect("revision"));
+    client.call("editor.camera_panel_save", json!({}));
+    let saved_text = std::fs::read_to_string(dir.join("assets/canvas.camera.ron")).expect("saved file");
+    assert!(saved_text.contains("camera preview acceptance"));
+    let saved = regia_framework::camera::asset::CameraAsset::from_ron(&saved_text).expect("saved camera");
+    assert_eq!(saved.rigs[0].root.len(), 5);
+    let saved_graph = client.call("editor.camera_canvas_get", json!({}));
+    client.call("editor.camera_panel_load", json!({"path":"canvas.camera.ron"}));
+    let reopened = client.call("editor.camera_canvas_get", json!({}));
+    assert_ne!(reopened["session"], saved_graph["session"]);
+    assert_eq!(reopened["revision"], 1);
+    assert_eq!(reopened["view"]["ready"], false);
+    assert_eq!(
+        client.call("editor.camera_panel_get", json!({}))["history"]["dirty"],
+        false
+    );
+    assert_eq!(client.reason("editor.camera_canvas_edit", json!({"session":saved_graph["session"], "revision":saved_graph["revision"], "op":"reset_layout", "rig":"follow"})), "camera_canvas_stale_revision");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("assets/canvas.camera.ron")).expect("unchanged saved file"),
+        saved_text
+    );
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}

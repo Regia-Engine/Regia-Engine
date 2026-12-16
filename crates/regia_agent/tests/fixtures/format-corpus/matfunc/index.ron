@@ -29,7 +29,13 @@
             version: 5,
             file: "v5.matfunc.ron",
             origin: "handwritten on work item v08-matgraph-format-v6 (ADR-10496, format batch 3)",
-            exercises: "the current version; adds a Code node with two outputs inside a function, each a function output read as node.output",
+            exercises: "v5: Code node with two outputs inside a function, each a function output read as node.output",
+        ),
+        (
+            version: 6,
+            file: "v6.matfunc.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v6: library metadata (category, description, expose_to_library) and optional FunctionInput with default value",
         ),
     ],
 )

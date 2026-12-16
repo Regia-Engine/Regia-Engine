@@ -1,0 +1,41 @@
+// A `.vfx.ron` v9 effect (ADR-14432): declared named parameters and module bindings
+// on `system.parameters` and `system.param_bindings`.
+(
+    version: 9,
+    name: "parameterized_sparks",
+    system: (
+        budget: 512,
+        parameters: [
+            (
+                name: "intensity",
+                default: Float(1.5),
+                range: Some((min: 0.0, max: 4.0)),
+            ),
+            (
+                name: "tint",
+                default: Color((1.0, 0.7, 0.3, 1.0)),
+            ),
+            (
+                name: "falloff",
+                default: Curve([(t: 0.0, v: 1.0), (t: 1.0, v: 0.0)]),
+            ),
+        ],
+        param_bindings: [
+            (param: "intensity", emitter: "sparks", target: "spawn.rate"),
+            (param: "tint", emitter: "sparks", target: "init.color"),
+        ],
+    ),
+    emitters: [
+        (
+            name: "sparks",
+            spawn: (mode: Rate(24.0), lifetime: (min: 0.3, max: 0.6)),
+            init: (
+                shape: Point,
+                velocity: (mode: Radial(speed: (min: 3.0, max: 6.0))),
+                size: (min: 0.03, max: 0.06),
+            ),
+            update: (gravity: (0.0, -9.8, 0.0)),
+            render: (mode: Stretched, blend: Additive, sprite: Spark),
+        ),
+    ],
+)

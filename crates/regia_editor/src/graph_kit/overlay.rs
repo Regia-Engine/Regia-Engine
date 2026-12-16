@@ -47,6 +47,30 @@ impl PinMap {
         self.outputs.get(&id).copied()
     }
 
+    /// Every recorded pin with its center (graph space): inputs then outputs, each sorted by node
+    /// and pin index so the order is stable between frames.
+    #[must_use]
+    pub fn pins(&self) -> Vec<(PinKey, Pos2)> {
+        let mut inputs: Vec<(InPinId, Pos2)> = self.inputs.iter().map(|(id, (at, _))| (*id, *at)).collect();
+        inputs.sort_by_key(|(id, _)| (id.node.0, id.input));
+        let mut outputs: Vec<(OutPinId, Pos2)> =
+            self.outputs.iter().map(|(id, (at, _))| (*id, *at)).collect();
+        outputs.sort_by_key(|(id, _)| (id.node.0, id.output));
+        inputs
+            .into_iter()
+            .map(|(id, at)| (PinKey::In(id), at))
+            .chain(outputs.into_iter().map(|(id, at)| (PinKey::Out(id), at)))
+            .collect()
+    }
+
+    /// Records a pin's center (graph space) and wire color, for a canvas that draws its own pins.
+    pub fn record(&mut self, key: PinKey, at: Pos2, color: Color32) {
+        match key {
+            PinKey::In(id) => self.inputs.insert(id, (at, color)),
+            PinKey::Out(id) => self.outputs.insert(id, (at, color)),
+        };
+    }
+
     /// Forgets every recorded pin (call before a canvas draw so hidden nodes leave no pins).
     pub fn clear(&mut self) {
         self.inputs.clear();
@@ -148,6 +172,12 @@ pub fn frame_rect(frame: &CommentFrame) -> Rect {
 
 /// Paints every frame of `layout` (graph space, call from `draw_background` so they sit behind
 /// the nodes). The frame `hide_title` (one whose title is being edited) draws without its title.
+#[tracing::instrument(
+    target = "regia_editor",
+    skip_all,
+    level = "trace",
+    name = "graph_paint_frames"
+)]
 pub fn paint_frames<W: Ord>(
     painter: &egui::Painter,
     layout: &CanvasLayout<W>,
@@ -156,7 +186,10 @@ pub fn paint_frames<W: Ord>(
 ) {
     for (id, frame) in layout.frames() {
         let rect = frame_rect(frame);
-        painter.rect_filled(rect, 6.0, style.fill);
+        let fill = layout.color(id).map_or(style.fill, |[r, g, b]| {
+            Color32::from_rgb(r, g, b).gamma_multiply(0.35)
+        });
+        painter.rect_filled(rect, 6.0, fill);
         painter.rect_stroke(
             rect,
             6.0,
@@ -244,6 +277,12 @@ pub struct GripCanvas<'a> {
 /// nodes win over grips), draws the points of each wire `live` accepts, and applies their drags
 /// to `layout`. Frame drags resize or move the frame; point drags move the point, a double-click
 /// adds a point after it and a secondary click removes it.
+#[tracing::instrument(
+    target = "regia_editor",
+    skip_all,
+    level = "trace",
+    name = "graph_layout_grips"
+)]
 pub fn layout_grips<W: Ord + Clone + Hash + std::fmt::Debug>(
     canvas: GripCanvas<'_>,
     layout: &mut CanvasLayout<W>,
@@ -283,6 +322,10 @@ pub fn layout_grips<W: Ord + Clone + Hash + std::fmt::Debug>(
                 if r.hovered() || r.dragged() {
                     ctx.set_cursor_icon(grip.cursor());
                 }
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &frame.title));
+                if layout.is_pinned(*id) {
+                    continue;
+                }
                 if grip == FrameGrip::Move && r.double_clicked() {
                     events.push(LayoutEvent::RenameFrame(*id));
                 }
@@ -314,8 +357,16 @@ pub fn layout_grips<W: Ord + Clone + Hash + std::fmt::Debug>(
                         min,
                         max,
                     };
-                    if layout.set_frame(*id, moved).is_ok() && grip == FrameGrip::Move {
-                        events.push(LayoutEvent::FrameMoved { frame: *id, travel });
+                    if grip == FrameGrip::Move {
+                        let current = layout.frame(*id).map_or(frame.min, |f| f.min);
+                        if layout
+                            .move_frame(*id, [min[0] - current[0], min[1] - current[1]])
+                            .is_ok()
+                        {
+                            events.push(LayoutEvent::FrameMoved { frame: *id, travel });
+                        }
+                    } else {
+                        let _ = layout.set_frame(*id, moved);
                     }
                 }
                 if r.drag_stopped() {

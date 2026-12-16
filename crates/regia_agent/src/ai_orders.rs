@@ -143,11 +143,12 @@ fn req_id(map: &Map<String, Value>, key: &str, field: &str) -> Result<u32, RpcEr
 }
 
 fn req_team(map: &Map<String, Value>, field: &str) -> Result<u8, RpcError> {
-    let invalid = || bad(field, format!("`{field}` is required: an integer 0..=255"));
-    crate::params::opt_u64(map, "team")
-        .map_err(|_| invalid())?
-        .and_then(|n| u8::try_from(n).ok())
-        .ok_or_else(invalid)
+    // A wrong type answers the same `bad_params` error as a missing team, naming the full field path.
+    let required = || bad(field, format!("`{field}` is required: an integer 0..=255"));
+    let team = crate::params::opt_u64(map, "team")
+        .map_err(|_| required())?
+        .ok_or_else(required)?;
+    u8::try_from(team).map_err(|_| required())
 }
 
 fn opt_u64(params: &Value, key: &str) -> Result<u64, RpcError> {
@@ -432,18 +433,18 @@ pub fn wingman_plan(params: &Value) -> Result<Value, RpcError> {
 }
 
 fn mode(params: &Value) -> Result<ModeKind, RpcError> {
-    let invalid = || {
+    let required = || {
         bad(
             "mode",
             "`mode` is required: \"ffa\", \"arena\", \"koth\" or \"ctf\"",
         )
     };
-    match crate::params::opt_str(params, "mode").map_err(|_| invalid())? {
+    match crate::params::opt_str(params, "mode").map_err(|_| required())? {
         Some("ffa") => Ok(ModeKind::Ffa),
         Some("arena") => Ok(ModeKind::Arena),
         Some("koth") => Ok(ModeKind::Koth),
         Some("ctf") => Ok(ModeKind::Ctf),
-        _ => Err(invalid()),
+        _ => Err(required()),
     }
 }
 

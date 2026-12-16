@@ -1704,13 +1704,27 @@ mod worker_tests {
         let workers = cache.workers.len();
         let started = Arc::new(AtomicUsize::new(0));
         let finished = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped_on = Arc::new(Mutex::new(Vec::new()));
         for n in 0..workers {
             let (started, finished) = (Arc::clone(&started), Arc::clone(&finished));
+            let dropped_on = Arc::clone(&dropped_on);
             assert!(cache.enqueue_build(
                 key(n as u64),
                 Box::new(move || {
                     started.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(1500));
+                    // Holds the worker inside its build until the shutdown has dropped the
+                    // queued probes. Without it, a test thread descheduled for longer than the
+                    // sleep lets a worker finish and take a probe from the queue before the
+                    // drain. The cap turns a drain that never comes into a failed assertion
+                    // below instead of a hang.
+                    let held = Instant::now();
+                    while dropped_on.lock().unwrap_or_else(PoisonError::into_inner).len() < 3
+                        && held.elapsed() < Duration::from_secs(20)
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     finished.fetch_add(1, Ordering::SeqCst);
                     fake_result()
                 }),
@@ -1718,8 +1732,6 @@ mod worker_tests {
         }
         // Every worker is inside a build: the next jobs stay queued.
         wait_for(&started, workers);
-        let ran = Arc::new(AtomicBool::new(false));
-        let dropped_on = Arc::new(Mutex::new(Vec::new()));
         for n in 0..3 {
             let probe = Probe {
                 ran: Arc::clone(&ran),

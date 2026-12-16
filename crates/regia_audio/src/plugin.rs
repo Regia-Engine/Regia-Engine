@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use regia_app::{App, Lifecycle, Plugin, PostUpdate, PostUpdateSet, RealTime, Update};
 use regia_ecs::prelude::*;
-use regia_platform::{LifecycleEvent, SoftwareRenderer, SurfacesHidden};
+use regia_platform::{LifecycleEvent, PrimaryWindow, SoftwareRenderer, SurfacesHidden, WindowFocused};
 
 use crate::audio::{Audio, EmitterUpdateRef};
 use crate::audio_zone::{AudioRockField, AudioZonePortals, PlacedZone, ZoneField, rock_thickness};
@@ -32,9 +32,13 @@ impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AudioSettings>()
             .init_resource::<AudioThrottle>()
+            .init_resource::<AudioFocusPolicy>()
+            .init_resource::<AudioFocusState>()
             .init_resource::<crate::stall::AudioStallWatchdog>()
             .init_resource::<AudioResumeRetry>()
             .register_type::<AudioThrottle>()
+            .register_type::<AudioFocusPolicy>()
+            .add_message::<WindowFocused>()
             .init_resource::<crate::AudioSession>()
             // Browser activation status (ADR-11330); native outputs keep the never-locked default.
             .init_resource::<crate::AudioUnlockStatus>();
@@ -277,7 +281,10 @@ type VoiceAnchorQuery<'w, 's> = Query<
 /// The gameplay pause (`Time::paused`, ADR-10105) holds every voice on a game bus in place
 /// ([`Audio::set_game_paused`]); while it is on, the mixer bookkeeping (ducking, snapshots, voice
 /// chat, the UI and music buses) advances by the real frame delta so a pause screen still sounds
-/// right, and the world parts of the tick take a zero step.
+/// right, and the world parts of the tick take a zero step. Under
+/// [`GamePauseSource::Host`](crate::GamePauseSource::Host) the system does not write the pause:
+/// it stays as the host set it, and the mixer runs on the real frame delta whenever either the
+/// host pause or `Time::paused` is on (`Time`'s delta is zero while it is paused).
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(target = "regia_audio", skip_all, level = "trace")]
 pub fn audio_sync(
@@ -463,9 +470,12 @@ pub fn audio_sync(
 
     // A gameplay pause holds the world voices; the mixer itself runs on the real frame time
     // (zero while suspended, when `Time` is held for the OS and the output is down anyway).
-    let game_paused = time.paused && !time.is_suspended();
-    audio.set_game_paused(game_paused);
-    let dt = if game_paused {
+    let suspended = time.is_suspended();
+    if audio.game_pause_source() == crate::GamePauseSource::Time {
+        audio.set_game_paused(time.paused && !suspended);
+    }
+    let real_clock = !suspended && (time.paused || audio.game_paused());
+    let dt = if real_clock {
         real.as_deref().map_or(0.0, |real| real.delta().as_secs_f64())
     } else {
         f64::from(dt)
@@ -645,6 +655,90 @@ impl AudioThrottle {
     }
 }
 
+/// What the audio output gate (`audio_output_gate`) does when the primary window loses focus
+/// (after it has been focused at least once).
+///
+/// Hidden-window and slow-frame pauses still take precedence over every focus policy. Insert this
+/// resource before or after adding [`AudioPlugin`] to override the default; it is read every
+/// frame.
+#[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[reflect(Resource, Default, Debug)]
+pub enum AudioFocusPolicy {
+    /// Keep playing while the window is unfocused (default).
+    #[default]
+    KeepPlaying,
+    /// Suspend the output stream on focus loss (once the primary window has been focused at least
+    /// once) and resume on refocus through the gate's retry path.
+    Suspend,
+    /// Lower the master bus by `db` decibels (negative values attenuate, e.g. `-12.0`) while the
+    /// primary window is unfocused (once it has been focused at least once) and restore it on
+    /// refocus.
+    Duck {
+        /// Attenuation in decibels applied to the master bus while unfocused (clamped to
+        /// `-100.0..=0.0`).
+        db: f32,
+    },
+}
+
+impl AudioFocusPolicy {
+    /// Master-bus attenuation in dB when focus loss is active (`0.0` for non-duck policies).
+    #[must_use]
+    pub fn duck_offset_db(self) -> f32 {
+        match self {
+            Self::KeepPlaying | Self::Suspend => 0.0,
+            Self::Duck { db } => {
+                if db.is_finite() {
+                    db.clamp(-100.0, 0.0)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Primary-window focus state tracked by `audio_output_gate` for [`AudioFocusPolicy`].
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioFocusState {
+    focused: bool,
+    ever_focused: bool,
+    holding: bool,
+}
+
+impl AudioFocusState {
+    /// Whether the primary window is currently focused (false before any focus event).
+    #[must_use]
+    pub const fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Whether the primary window has received at least one `WindowFocused { focused: true }`
+    /// message since startup.
+    #[must_use]
+    pub const fn ever_focused(&self) -> bool {
+        self.ever_focused
+    }
+
+    /// Whether focus loss is currently active (`ever_focused && !focused`), so [`AudioFocusPolicy`]
+    /// applies its suspend or duck action.
+    #[must_use]
+    pub const fn holding(&self) -> bool {
+        self.holding
+    }
+}
+
+/// Next focus-loss hold state: refocus clears the hold; focus loss before the window was ever
+/// focused does not arm it.
+const fn focus_hold_next(holding: bool, focused: bool, ever_focused: bool) -> bool {
+    if focused {
+        false
+    } else if ever_focused {
+        true
+    } else {
+        holding
+    }
+}
+
 /// What [`audio_output_gate`] must do on a pause-state transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputAction {
@@ -693,15 +787,34 @@ pub fn audio_output_gate(
     hidden: Option<Res<SurfacesHidden>>,
     activity: Option<Res<regia_platform::ActivityState>>,
     throttle: Option<Res<AudioThrottle>>,
+    focus_policy: Option<Res<AudioFocusPolicy>>,
+    mut focus_state: Option<ResMut<AudioFocusState>>,
+    mut focus_events: MessageReader<WindowFocused>,
+    primary: Query<(), With<PrimaryWindow>>,
     software: Option<Res<SoftwareRenderer>>,
     real: Res<RealTime>,
     mut audio: Option<ResMut<Audio>>,
     mut slow_streak: Local<u32>,
     mut was_paused: Local<bool>,
     mut retry_in: Local<Option<Duration>>,
+    mut local_focus: Local<AudioFocusState>,
     session: Option<Res<crate::AudioSession>>,
 ) {
     let _span = tracing::debug_span!("audio_output_gate").entered();
+    let state = match focus_state.as_deref_mut() {
+        Some(res) => res,
+        None => &mut *local_focus,
+    };
+    for event in focus_events.read() {
+        if primary.is_empty() || primary.contains(event.window) {
+            if event.focused {
+                state.ever_focused = true;
+            }
+            state.focused = event.focused;
+            state.holding = focus_hold_next(state.holding, state.focused, state.ever_focused);
+        }
+    }
+    let focus_holding = state.holding;
     let Some(audio) = audio.as_deref_mut() else {
         return;
     };
@@ -713,6 +826,14 @@ pub fn audio_output_gate(
         *slow_streak = 0;
         return;
     }
+    let policy = focus_policy.as_deref().copied().unwrap_or_default();
+    let focus_suspend = focus_holding && matches!(policy, AudioFocusPolicy::Suspend);
+    let focus_duck_db = if focus_holding {
+        policy.duck_offset_db()
+    } else {
+        0.0
+    };
+    audio.set_focus_duck_db(focus_duck_db);
     // `onPause` counts as hidden: winit tears the window down only after onStop.
     let surfaces_hidden = hidden.as_ref().is_some_and(|h| h.0) || activity.as_ref().is_some_and(|a| a.paused);
     let armed = throttle
@@ -723,7 +844,8 @@ pub fn audio_output_gate(
     let slow = real.delta() >= THROTTLE_FRAME;
     *slow_streak = if slow { slow_streak.saturating_add(1) } else { 0 };
     let throttled = armed && *slow_streak >= THROTTLE_FRAMES;
-    match output_action(*was_paused, surfaces_hidden || throttled) {
+    let should_pause = surfaces_hidden || throttled || focus_suspend;
+    match output_action(*was_paused, should_pause) {
         Some(OutputAction::Suspend) => {
             let before = audio.suspend_count();
             audio.suspend_output();
@@ -734,7 +856,7 @@ pub fn audio_output_gate(
                     suspended,
                     "audio output paused: every window is hidden"
                 );
-            } else {
+            } else if throttled {
                 if suspended {
                     audio.note_throttle_suspend();
                 }
@@ -748,6 +870,12 @@ pub fn audio_output_gate(
                     *slow_streak,
                     THROTTLE_FRAME.as_millis()
                 );
+            } else {
+                tracing::info!(
+                    target: "regia_audio",
+                    suspended,
+                    "audio output paused: primary window lost focus"
+                );
             }
         }
         // A host that already re-opened the stream this frame (or never let it close) owns the
@@ -760,7 +888,7 @@ pub fn audio_output_gate(
         }
         Some(OutputAction::Resume) | None => {}
     }
-    *was_paused = surfaces_hidden || throttled;
+    *was_paused = should_pause;
     audio.set_gate_held(*was_paused);
     // Retry only a resume the gate itself attempted: a host's own suspend is left alone.
     if let Some(left) = *retry_in {
@@ -1249,5 +1377,193 @@ mod tests {
         regia_platform::apply_transition(&mut app, LifecycleEvent::Resumed);
         assert!(!app.world().resource::<Audio>().output_suspended());
         assert_eq!(app.world().resource::<AudioResumeRetry>().state(), "idle");
+    }
+
+    fn focus_gate_app(policy: Option<AudioFocusPolicy>) -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(AudioSettings {
+            headless: true,
+            ..Default::default()
+        });
+        app.insert_resource(SurfacesHidden(false));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)));
+        if let Some(policy) = policy {
+            app.insert_resource(policy);
+        }
+        app.add_plugins(AudioPlugin);
+        let window = app.world_mut().spawn(PrimaryWindow).id();
+        app.update();
+        (app, window)
+    }
+
+    fn send_focus(app: &mut App, window: Entity, focused: bool) {
+        app.world_mut().write_message(WindowFocused { window, focused });
+        app.update();
+    }
+
+    #[test]
+    fn keep_playing_is_default() {
+        let (mut app, window) = focus_gate_app(None);
+        assert_eq!(
+            *app.world().resource::<AudioFocusPolicy>(),
+            AudioFocusPolicy::KeepPlaying
+        );
+        send_focus(&mut app, window, true);
+        send_focus(&mut app, window, false);
+        let audio = app.world().resource::<Audio>();
+        assert_eq!(
+            audio.suspend_count(),
+            0,
+            "KeepPlaying never suspends on focus loss"
+        );
+        assert!(!audio.output_suspended());
+        assert_eq!(audio.focus_duck_db(), 0.0);
+    }
+
+    #[test]
+    fn focus_loss_before_first_focus_does_not_suspend() {
+        let (mut app, window) = focus_gate_app(Some(AudioFocusPolicy::Suspend));
+        send_focus(&mut app, window, false);
+        let audio = app.world().resource::<Audio>();
+        assert_eq!(
+            audio.suspend_count(),
+            0,
+            "focus loss before any focus gain must not suspend"
+        );
+        assert!(!audio.output_suspended());
+        assert!(!app.world().resource::<AudioFocusState>().ever_focused());
+        assert!(!app.world().resource::<AudioFocusState>().holding());
+    }
+
+    #[test]
+    fn focus_loss_suspends_output_under_suspend_policy() {
+        let (mut app, window) = focus_gate_app(Some(AudioFocusPolicy::Suspend));
+        send_focus(&mut app, window, true);
+        assert_eq!(app.world().resource::<Audio>().suspend_count(), 0);
+
+        send_focus(&mut app, window, false);
+        let audio = app.world().resource::<Audio>();
+        assert_eq!(audio.suspend_count(), 1, "loss edge suspends output once");
+        assert_eq!(
+            audio.throttle_suspend_count(),
+            0,
+            "focus suspend is not a throttle suspend"
+        );
+        assert!(audio.output_suspended());
+
+        // Later unfocused frames must not re-suspend.
+        app.update();
+        assert_eq!(app.world().resource::<Audio>().suspend_count(), 1);
+    }
+
+    #[test]
+    fn refocus_resumes_output() {
+        let (mut app, window) = focus_gate_app(Some(AudioFocusPolicy::Suspend));
+        send_focus(&mut app, window, true);
+        send_focus(&mut app, window, false);
+        assert_eq!(app.world().resource::<Audio>().suspend_count(), 1);
+        assert!(app.world().resource::<Audio>().output_suspended());
+
+        send_focus(&mut app, window, true);
+        let audio = app.world().resource::<Audio>();
+        assert_eq!(audio.suspend_count(), 1);
+        assert_eq!(audio.resume_count(), 1, "refocus resumes the output");
+        assert!(!audio.output_suspended());
+    }
+
+    #[test]
+    fn duck_policy_lowers_and_restores_master_bus() {
+        let (mut app, window) = focus_gate_app(Some(AudioFocusPolicy::Duck { db: -12.0 }));
+        app.world_mut()
+            .resource_mut::<Audio>()
+            .set_bus_volume("Master", -6.0, Duration::ZERO)
+            .expect("master bus");
+        app.update();
+
+        let master_applied = |app: &App| {
+            app.world()
+                .resource::<Audio>()
+                .bus_status()
+                .into_iter()
+                .find(|b| b.name == "Master")
+                .and_then(|b| b.applied_db)
+        };
+        assert_eq!(master_applied(&app), Some(-6.0));
+
+        // Focus loss before first focus does not duck.
+        send_focus(&mut app, window, false);
+        assert_eq!(master_applied(&app), Some(-6.0));
+
+        // Focus, then lose focus: master drops by 12 dB relative to user base (-6 -> -18).
+        send_focus(&mut app, window, true);
+        send_focus(&mut app, window, false);
+        assert!(!app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().focus_duck_db(), -12.0);
+        assert_eq!(master_applied(&app), Some(-18.0));
+
+        // Refocus restores the user's exact master level (-6 dB).
+        send_focus(&mut app, window, true);
+        assert_eq!(app.world().resource::<Audio>().focus_duck_db(), 0.0);
+        assert_eq!(master_applied(&app), Some(-6.0));
+    }
+
+    #[test]
+    fn hidden_and_throttled_rules_win_over_focus_policy() {
+        let (mut app, window) = focus_gate_app(Some(AudioFocusPolicy::Suspend));
+        send_focus(&mut app, window, true);
+        send_focus(&mut app, window, false);
+        assert_eq!(app.world().resource::<Audio>().suspend_count(), 1);
+
+        // Hide surfaces while unfocused, then refocus: hidden still holds audio suspended.
+        app.world_mut().resource_mut::<SurfacesHidden>().0 = true;
+        send_focus(&mut app, window, true);
+        assert!(app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().resume_count(), 0);
+
+        // Unhiding resumes once visible and focused.
+        app.world_mut().resource_mut::<SurfacesHidden>().0 = false;
+        app.update();
+        assert!(!app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().resume_count(), 1);
+
+        // Under Duck, hidden surfaces still suspend and unhiding restores the ducked level.
+        *app.world_mut().resource_mut::<AudioFocusPolicy>() = AudioFocusPolicy::Duck { db: -10.0 };
+        send_focus(&mut app, window, false);
+        app.world_mut().resource_mut::<SurfacesHidden>().0 = true;
+        app.update();
+        assert!(app.world().resource::<Audio>().output_suspended());
+        app.world_mut().resource_mut::<SurfacesHidden>().0 = false;
+        app.update();
+        assert!(!app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().focus_duck_db(), -10.0);
+    }
+
+    #[test]
+    fn refocus_resume_uses_gate_retry_path() {
+        let (mut app, window) = focus_gate_app(Some(AudioFocusPolicy::Suspend));
+        send_focus(&mut app, window, true);
+        send_focus(&mut app, window, false);
+        assert!(app.world().resource::<Audio>().output_suspended());
+
+        // Transient device failure on refocus retries after RESUME_RETRY.
+        app.world_mut().resource_mut::<Audio>().fail_next_resumes(1);
+        send_focus(&mut app, window, true);
+        assert!(app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().resume_count(), 0);
+
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(RESUME_RETRY));
+        app.update();
+        assert!(!app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().resume_count(), 1);
+    }
+
+    #[test]
+    fn secondary_window_focus_loss_does_not_suspend_primary() {
+        let (mut app, primary) = focus_gate_app(Some(AudioFocusPolicy::Suspend));
+        let secondary = app.world_mut().spawn_empty().id();
+        send_focus(&mut app, primary, true);
+        send_focus(&mut app, secondary, false);
+        assert!(!app.world().resource::<Audio>().output_suspended());
+        assert_eq!(app.world().resource::<Audio>().suspend_count(), 0);
     }
 }

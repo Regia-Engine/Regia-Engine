@@ -10,7 +10,8 @@ preset, default frame or golden changes when the switch is off (ADR-3349).
 
 Set the profile switch before the first window/headless device is created. Device creation then
 requests `EXPERIMENTAL_RAY_QUERY` and, where offered,
-`EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`. Enabling after device creation cannot add either feature;
+`EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` and `SHADER_F16` (the packed reservoir stores its normals
+and radiance as f16). Enabling after device creation cannot add any of these features;
 the frame keeps the probe tier and reports the reason.
 
 ```json
@@ -44,6 +45,8 @@ fallback. Only the final DDGI screen lookup is replaced before the forward pass.
   - `history.resets`: cumulative reset count;
   - `work`: the newest completed GPU counters, or **null** before asynchronous readback;
   - `total_work`: the sum of all completed readbacks;
+  - `hit_material`: `average_albedo` (the hit reads the per-material average albedo, bindless off)
+    or `texture_sampled` (the future bindless path that samples the albedo texture at a hit UV);
   - `memory`: every buffer and texture the feature created and still holds (see below).
 
 `work` and `total_work` contain `rays`, `initial_rays`, `shadow_rays`, `visibility_rays`,
@@ -64,12 +67,12 @@ created buffers and textures and their bytes.
   `texture`. A texture's bytes are its texels times its format's bytes per texel.
 
 An active frame holds 17 buffers and 4 textures: 4 fixed buffers (two parameter blocks and two
-16-byte placeholders), 11 per-size buffers (two reservoir slots and the temporal scratch at 96
+16-byte placeholders), 11 per-size buffers (two reservoir slots and the temporal scratch at 80
 bytes per internal pixel each, five denoiser planes, the denoiser's block buffer and two counter
 buffers), the hit-material table (32 bytes per draw, rounded up to a power of two) and the depth
-G-buffer (one parameter buffer and four textures). The per-size part is 480 bytes per internal
-pixel (448 in buffers, 4 in the block buffer, 28 in the G-buffer textures) plus 104 bytes of
-counters: 949 MiB at 1920×1080, 1688 MiB at 2560×1440 and 3797 MiB at 3840×2160.
+G-buffer (one parameter buffer and four textures). The per-size part is 432 bytes per internal
+pixel (400 in buffers, 4 in the block buffer, 28 in the G-buffer textures) plus 104 bytes of
+counters: 854 MiB at 1920×1080, 1519 MiB at 2560×1440 and 3417 MiB at 3840×2160.
 
 The list is empty until the feature first runs. It stays filled while a later frame falls back
 (for example after `enabled:false`), because the objects are kept for the next active frame. A
@@ -145,6 +148,18 @@ bounce by the local cache estimate; it exists because probes embedded in thin wa
 light that a path-vertex lookup can read while a surface lookup reads dark (ADR-3349). In
 sunlit thin-walled scenes the clamp can dim legitimately bright one-bounce paths.
 
+The hit material response is the surface's average albedo: the path-hit outgoing radiance
+multiplies the probe's irradiance-over-pi (and its no-coverage sky fallback) by the per-material
+average albedo — the base-color factor times the albedo texture's linear mean, the same mean the
+probe tier reads — and the sun term uses the same factor. It is computed once at material upload
+and folded into the hit material record. The base color was previously applied only to the sun
+term, so a dark surface's indirect estimate ran hot by 1/albedo, and a textured surface read its
+flat base factor. The albedo **texture** is not sampled per UV yet: bindless textures are off in
+every preset, so the hit reads the average. Sampling the texture needs a bindless table and a hit
+UV recovered from `primitive_index` + `barycentrics` (naga 30.0.1 exposes both, plus
+`instance_custom_data` and `instance_index`). `restir_gi_hit_albedo_error_is_measured` passes for
+the constant-albedo fixture because a constant texture's mean equals its texel.
+
 The lavapipe validation harness uses small fixed scenes, fixed seeds and fixed frame counts. Its
 command is in the work report and in `crates/regia_pt/tests/restir_gi_validation.rs`.
 
@@ -160,16 +175,18 @@ moved farther than `HIT_MOTION_METRES` (0.05 m, ADR-4001). The confirm ray start
 the stored point along its outward normal and returns along the normal. A miss, a hit past the
 threshold, or a different instance rejects the reservoir and increments `motion_rejections`. Those
 rejects are also counted in `history_rejections`. A sky sample is left to the camera test. A still
-surface keeps the reservoir when only the camera moves. The energy guard, the constant-per-draw
-hit material and the probe radiance source are unchanged.
+surface keeps the reservoir when only the camera moves. The energy guard and the probe radiance
+source are unchanged; the hit material response now applies the base color to the probe term as
+well as the sun term.
 
 
 The reservoir also stores the selected hit in object space. If the same instance still covers the
 old hit, its current transform moves that original material point back into world space. A
 Euclidean displacement above 0.05 m rejects reuse, including motion tangential to an overlapping
 surface. Camera motion does not enter this world-space displacement. Vertex deformation with
-an unchanged instance transform is not tracked. This adds 16 bytes per transient reservoir
-(96 bytes total); there is no persisted format change.
+an unchanged instance transform is not tracked. The packed reservoir is 80 bytes (five `vec4`:
+visible, hit, object-hit and weights as f32; the two octahedral normals and the HDR radiance as
+f16); there is no persisted format change.
 
 The object-motion acceptance fixture measures reservoir behavior with denoise `alpha_color = 1`
 and no à-trous iterations. The production denoiser settings are unchanged; its separate temporal
@@ -182,14 +199,15 @@ image acceptance remains a separate frame-0/frame-1 comparison.
 
 ## Cost
 
-Measured on an RTX 5090 (Vulkan, one card, interleaved off/on frames, GPU timestamps;
-ADR-10164). Delta is the frame's GPU time with ReSTIR GI on minus off.
+Measured on an RTX 5080 (Vulkan, Gen5 x8 link, interleaved off/on frames, GPU timestamps;
+ADR-10164). Delta is the frame's GPU time with ReSTIR GI on minus off. Held MiB reflects the packed
+80-byte reservoir (ADR-15173).
 
 | Preset | Output | Internal size | Delta ms | Held MiB |
 |---|---|---|---|---|
-| DesktopHigh | 1920×1080 | 960×540 | 4.6 | 949 |
-| DesktopHigh | 2560×1440 | 1280×720 | 8.0 | 1688 |
-| DesktopHigh | 3840×2160 | 1920×1080 | 18.3 | 3797 |
+| DesktopHigh | 1920×1080 | 960×540 | 8.58 | 854 |
+| DesktopHigh | 2560×1440 | 1280×720 | 15.33 | 1519 |
+| DesktopHigh | 3840×2160 | 1920×1080 | 35.54 | 3417 |
 
 A device without ray queries with hit-vertex return keeps the probe tier, does no ReSTIR GI work
 and holds nothing. To measure your own card, run

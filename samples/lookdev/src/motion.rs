@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Image quality in motion (`do27_chase --motion … --seq-dir …`).
+//! Image quality in motion (`partner_chase --motion … --seq-dir …`).
 //!
 //! Still frames do not show temporal artifacts. This module reads back
 //! each frame of a chase run, writes the frames and strips of crops, and scores the

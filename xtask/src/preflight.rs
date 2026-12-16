@@ -328,6 +328,12 @@ pub fn plan(scope: &Scope, build: bool, features: bool, base: &str) -> Vec<Step>
         "rewrite the comment to the technical fact, or add a row with a reason to docs/ci/comment-lint.toml",
     );
     steps.push(comment_lint);
+    // No partner-game name in text, file names or identifiers (ADR-14223): a scan of the tree, seconds.
+    let mut partner_names = Step::xtask("partner-names", &["check-partner-names"]);
+    partner_names.fix = Some(
+        "write \"a partner game\", \"partner request R<n>\", \"partner report\" or the fixture id `partner-game`; rename the file",
+    );
+    steps.push(partner_names);
     if features {
         match scope {
             Scope::Workspace => steps.push(Step::xtask("features", &["check-features"])),
@@ -1454,6 +1460,7 @@ mod tests {
                 "doc-examples",
                 "agent-snapshot",
                 "comment-lint",
+                "partner-names",
                 "features",
                 "test build",
                 "perf budget counts"
@@ -1508,10 +1515,11 @@ mod tests {
         assert_eq!(steps[27].display(), "cargo xtask agent-snapshot");
         assert_eq!(steps[27].fix, Some("cargo xtask agent-snapshot --update"));
         assert_eq!(steps[28].display(), "cargo xtask comment-lint --check");
-        assert_eq!(steps[29].display(), "cargo xtask check-features");
-        assert_eq!(steps[30].display(), "cargo test --workspace --no-run");
+        assert_eq!(steps[29].display(), "cargo xtask check-partner-names");
+        assert_eq!(steps[30].display(), "cargo xtask check-features");
+        assert_eq!(steps[31].display(), "cargo test --workspace --no-run");
         assert_eq!(
-            steps[31].display(),
+            steps[32].display(),
             "cargo xtask perf-budgets --counts-only --enforce"
         );
     }
@@ -1541,14 +1549,14 @@ mod tests {
     #[test]
     fn no_build_drops_only_the_test_build() {
         let steps = plan(&Scope::Workspace, false, true, "main");
-        assert_eq!(steps.len(), 31);
+        assert_eq!(steps.len(), 32);
         assert!(steps.iter().all(|s| s.name != "test build"));
     }
 
     #[test]
     fn no_features_drops_only_the_feature_matrix() {
         let steps = plan(&Scope::Workspace, true, false, "main");
-        assert_eq!(steps.len(), 31);
+        assert_eq!(steps.len(), 32);
         assert!(steps.iter().all(|s| s.name != "features"));
         assert_eq!(steps.last().map(|s| s.name.as_str()), Some("perf budget counts"));
     }

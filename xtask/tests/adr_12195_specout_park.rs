@@ -33,9 +33,10 @@ const APPENDIX: &str = "## Parked appendix";
 /// The version table's Parked row, as the base has it. The Parked appendix is appended below it; this row is not
 /// reflowed and not rewritten.
 const VERSION_TABLE_PARKED_ROW: &str = "| Parked | (not part of \"complete\") Consoles, a general web game, \
-     Google Play services, digital humans, visual-graph codegen, the WASM mod SDK, destruction level 3 (v1.2), VR \
-     hardware tests, and App Store/TestFlight submission (owner-gated): parked, owner to place. iOS is a supported \
-     game platform for iPhone and iPad (ADR-10926). Embedded Lua left this list on 2026-10-22 (v0.3.x candidate). |";
+     Google Play services, digital humans, visual-graph codegen (except logic-graph eject to Rust, placed in \
+     v0.9.4 by ADR-15278, proposed), the WASM mod SDK, destruction level 3 (v1.2), VR hardware tests, and App \
+     Store/TestFlight submission (owner-gated): parked, owner to place. iOS is a supported game platform for \
+     iPhone and iPad (ADR-10926). Embedded Lua left this list on 2026-10-22 (v0.3.x candidate). |";
 
 /// The last section of `docs/versions.md` before the appendix.
 const LAST_SECTION_BEFORE: &str = "## Truth pass 2026-11-05 (ADR-2828)";

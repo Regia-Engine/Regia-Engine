@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Dev-run versus package-run access traces.
 //!
-//! Requirements: DO27's parity classifier (regia-absorb-4, commit c9513623f),
-//! rewritten in Rust from its requirements. Cook-index preimage strings stay private data so the
-//! acceptance hashes match; they are not API names. Skip prefixes that name
-//! another tree are dropped (`target/` already covers build output).
+//! Cook-index preimage strings stay private data so the acceptance hashes match; they are not API
+//! names. Skip prefixes that name another tree are dropped (`target/` already covers build output).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

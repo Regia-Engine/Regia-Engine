@@ -10,7 +10,7 @@ use regia_scene::weather::{SceneWind, SurfaceWeather};
 use regia_scene::wind_field::WindField;
 use regia_scene::{GlobalTransform, Transform};
 
-use crate::audio::Audio;
+use crate::audio::{Audio, MixdownAmbience};
 use crate::bus::MUTE_DB;
 use crate::sound::{LoopRegion, PlaybackParams};
 use crate::sounds::SoundAssets;
@@ -61,7 +61,9 @@ pub fn ambience_file_sync(
 
 /// `PostUpdate` system (before `AudioSync`, while an [`AmbienceBed`] exists): steps the bed with
 /// the scene's [`SceneWind`] and [`SurfaceWeather`], starts each layer's loop once its sound is
-/// registered, and sets every layer voice to its slewed level.
+/// registered, and sets every layer voice to its slewed level. While a render-out mixdown holds
+/// the ambience ([`MixdownAmbience::Held`]) it does nothing; on its restart
+/// ([`MixdownAmbience::Restart`]) it settles the bed and starts each loop at its settled level.
 pub fn ambience_bed_sync(
     time: Res<regia_app::Time>,
     mut audio: ResMut<Audio>,
@@ -72,6 +74,12 @@ pub fn ambience_bed_sync(
     field: Option<Res<WindField>>,
 ) {
     let _span = tracing::trace_span!("ambience_bed_sync", layers = bed.layers.len()).entered();
+    // A render-out mixdown holds the bed until its frame 0 (ADR-14742): no voice, no level change.
+    let hold = audio.mixdown_ambience();
+    if hold == MixdownAmbience::Held {
+        return;
+    }
+    let restart = hold == MixdownAmbience::Restart;
     let dt = time.delta_secs();
     let listener = audio
         .listeners()
@@ -86,6 +94,10 @@ pub fn ambience_bed_sync(
         if let Some(id) = bed.state.pop().and_then(|s| s.voice) {
             audio.stop_voice(id, BED_FADE);
         }
+    }
+    // Frame 0 starts the bed at its settled level, whatever it played before the job.
+    if restart {
+        bed.settle(&inputs);
     }
     bed.step(&inputs, dt);
     let bus = bed.bus.clone();
@@ -106,7 +118,8 @@ pub fn ambience_bed_sync(
             if let Some(asset) = wanted.as_deref().and_then(|n| sounds.as_deref()?.by_name(n)) {
                 let params = PlaybackParams {
                     bus: Some(bus.clone()),
-                    volume_db: MUTE_DB,
+                    // A restart starts at the settled level; a live start fades in.
+                    volume_db: if restart { bed.voice_db(i) } else { MUTE_DB },
                     loop_region: Some(LoopRegion {
                         start_secs: 0.0,
                         end_secs: None,

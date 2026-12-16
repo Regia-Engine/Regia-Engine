@@ -65,6 +65,15 @@ const DEFAULT_DIR: &str = "crossarch_default";
 /// goldens are the cross-platform pin and every target must also equal the reference.
 const PER_TARGET_PIN: bool = !FEATURE_ON;
 
+/// Name (and golden file stem) of the ray-cast car scenario. The backends steer differently: the
+/// `phys_v2` build pre-rotates the wheel axle with the deterministic kernel (ADR-15671) and the
+/// rapier backend steers through rapier's own trigonometry, so each keeps its own golden.
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+const RAY_CAR: &str = "rapier_ray_car";
+/// Name (and golden file stem) of the ray-cast car scenario on the rapier backend.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+const RAY_CAR: &str = "rapier_ray_car_rapier_backend";
+
 /// Prefix of the feature comparison line `the_feature_changes_the_digest_or_not` prints.
 const FEATURE_PREFIX: &str = "regia-rapier-feature ";
 /// Prefix of the field dump a diverged check prints (the fields at the first diverging step).
@@ -614,7 +623,7 @@ impl RayCar {
 
 impl DetScenario for RayCar {
     fn name(&self) -> &str {
-        "rapier_ray_car"
+        RAY_CAR
     }
     fn planted(&self) -> bool {
         PER_TARGET_PIN
@@ -773,7 +782,7 @@ fn rapier_kcc_course_matches_its_golden() {
 
 #[test]
 fn rapier_ray_car_matches_its_golden() {
-    assert_matches("rapier_ray_car");
+    assert_matches(RAY_CAR);
 }
 
 /// Records, without asserting, whether this build's bits differ from the other configuration's

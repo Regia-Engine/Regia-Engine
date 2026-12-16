@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT-0
-//! Terrain perf harness: DO27's chase bench on the DO27-shaped stand-ins (`--do27-chase`).
+//! Terrain perf harness: a partner game's chase bench on the partner-shaped stand-ins (`--partner-chase`).
 //!
 //! A vehicle box drives across the stand-in map at 15 m/s (60 Hz steps) with a chase camera
 //! 9 m behind it, through [`TerrainSharedDraw`] inside [`FrameRenderer`] on Desktop High at
-//! native scale — the configuration DO27's shell renders. Two frames stay in flight, like a
+//! native scale — the configuration a partner game's shell renders. Two frames stay in flight, like a
 //! presenting game. Prints, per variant, the frame-time distribution, the per-pass GPU times
 //! and the terrain counters (cascade draws, selected and drawn nodes, node writes).
 //!
 //! ```text
-//! cargo run -p terrain_lab -- --do27-chase                      # both maps, every variant, 2560×1440
-//! cargo run -p terrain_lab -- --do27-chase --map switchbacks --variants base --frames 60 --size 640x360
+//! cargo run -p terrain_lab -- --partner-chase                      # both maps, every variant, 2560×1440
+//! cargo run -p terrain_lab -- --partner-chase --map switchbacks --variants base --frames 60 --size 640x360
 //! ```
 //!
 //! Variants: `base`; `held` (the camera parks at the start: the floor without redraws);
@@ -63,9 +63,9 @@ fn scatter_field(planet: Planet, map: &TerrainMap, density: f32) -> Result<Scatt
         .map_err(|e| e.to_string())
 }
 
-use crate::do27_look::{Planet, build, planet_map};
+use crate::partner_look::{Planet, build, planet_map};
 
-/// Vehicle speed, m/s (DO27's chase bench).
+/// Vehicle speed, m/s (a partner game's chase bench).
 const SPEED: f32 = 15.0;
 /// Simulation step per frame, seconds.
 const DT: f32 = 1.0 / 60.0;
@@ -185,7 +185,7 @@ struct Sample {
     caster_events: [[u32; 3]; 4],
 }
 
-/// `--do27-chase`: see the module docs.
+/// `--partner-chase`: see the module docs.
 pub fn run(args: &[String]) {
     let value = |name: &str| {
         args.iter()
@@ -368,7 +368,7 @@ fn chase(
     } else {
         TerrainRelief::default()
     };
-    let shot = crate::do27_look::chase_shot(route.planet, route.start, route.toward);
+    let shot = crate::partner_look::chase_shot(route.planet, route.start, route.toward);
     let (mut draw, mut scene, post, preset) = build(device, map, &shot, false, relief, width, height)?;
     let stats: Arc<TerrainDrawStats> = draw.stats();
     let mut scatter = if variant == "scatter" || variant == "scatter-held" {
@@ -383,7 +383,7 @@ fn chase(
     } else {
         None
     };
-    // DO27 prewarms at map load, so the first measured frame compiles nothing.
+    // A partner game prewarms at map load, so the first measured frame compiles nothing.
     draw.prewarm(wgpu::TextureFormat::Rgba16Float);
     let probe = Probe {
         inner: draw,

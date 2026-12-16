@@ -263,7 +263,13 @@ fn creating_a_camera_creates_no_pipeline_on_the_ui_thread() {
     let ctx = egui::Context::default();
     let draw = |world: &mut World, ui: &mut egui::Ui| {
         let pane = ui.max_rect();
-        regia_editor::camera_preview::draw(ui, world, Some(&device), pane);
+        regia_editor::camera_preview::draw(
+            ui,
+            world,
+            Some(&device),
+            pane,
+            regia_editor::viewport_pilot::PaneKey::MAIN,
+        );
     };
     let texture = |ctx: &egui::Context| {
         ctx.data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("regia_editor::camera-preview-texture")))

@@ -308,7 +308,7 @@ impl QualityTier {
 
     /// Device-local memory from which Desktop Low turns the terrain virtual texture on
     /// (ADR-157 addendum v0.1.2): the atlas is 671 MB (four surface maps and the horizon map)
-    /// and DO27's heaviest Low frame peaked at ~1.9 GB of an 8 GB GTX 1080 with it, so 6 GB
+    /// and a partner game's heaviest Low frame peaked at ~1.9 GB of an 8 GB GTX 1080 with it, so 6 GB
     /// cards keep ample headroom.
     pub const TERRAIN_VT_MIN_VRAM_MB: u64 = 6 * 1024;
 
@@ -323,7 +323,7 @@ impl QualityTier {
 
     /// Whether this tier turns the terrain virtual texture on by default on `adapter`: Desktop
     /// Low on a discrete desktop GPU with at least [`Self::TERRAIN_VT_MIN_VRAM_MB`] of known
-    /// device-local memory. On the GTX 1080 it took DO27's Switchbacks from 26 to 15 ms GPU p50
+    /// device-local memory. On the GTX 1080 it took a partner game's Switchbacks from 26 to 15 ms GPU p50
     /// at 1080p, the terrain shading being most of a Low frame on cards of that
     /// class. High and Ultra keep today's frame (ADR-041); integrated GPUs, the Deck and phones
     /// are not measured with it. Linux only, until the texture is measured on a Windows driver
@@ -387,13 +387,19 @@ impl QualityTier {
     }
 
     /// The tier `settings` currently runs, `None` for a profile no tier produces. The
-    /// GPU-dependent terrain virtual texture lever ([`Self::apply_for_gpu`]) is ignored.
+    /// GPU-dependent terrain virtual texture lever ([`Self::apply_for_gpu`]) and the sun-shadow
+    /// ray-trace switch (`sun_shadow_trace`, ADR-10117 / ADR-8896) are ignored.
     #[must_use]
     pub fn of_settings(settings: &RenderSettings) -> Option<Self> {
         let mut profile = settings.profile.clone();
         profile.terrain_budget.virtual_texture = false;
         profile.terrain_budget.vt_late_depth = false;
-        Self::EVERY.into_iter().find(|t| t.profile() == profile)
+        profile.sun_shadow_trace = crate::hwrt::RtShadowRequest::Off;
+        Self::EVERY.into_iter().find(|t| {
+            let mut expected = t.profile();
+            expected.sun_shadow_trace = crate::hwrt::RtShadowRequest::Off;
+            expected == profile
+        })
     }
 
     /// The lighting look this tier ships with (Depth on High and Ultra, Balanced elsewhere).
@@ -681,7 +687,7 @@ fn device_local_mib(_adapter: &wgpu::Adapter) -> Option<u64> {
 /// Where a table row's tier comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Evidence {
-    /// Measured on that GPU class with `cargo xtask bench-do27` (the text names the run).
+    /// Measured on that GPU class with `cargo xtask bench-partner` (the text names the run).
     Measured(String),
     /// Table-by-class, not measured: the tier of the nearest measured row, scaled by public
     /// relative performance (the text cites the Steam survey share where it applies).

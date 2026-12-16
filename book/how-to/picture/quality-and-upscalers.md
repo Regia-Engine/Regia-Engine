@@ -217,7 +217,9 @@ surface offers it, else `Mailbox`, else FIFO, and `DisplayApplied::present` repo
 On Android, off is refused: frames stay on the display's vsync grid
 (`android_display_paced`). Lower the rate with `display.frame_cap` instead. A surface with no
 unsynced mode keeps FIFO (`no_unsynced_mode_offered`). A host variable-refresh policy picks its
-own mode (`host_vrr_policy`).
+own mode (`host_vrr_policy`), and a host strict FIFO policy (`PresentPolicy::Fifo`) presents with FIFO
+(`host_fifo_policy`), except while frame generation runs: then the window presents with `Mailbox` where the
+surface lists it, which does not tear either.
 
 ## 8. Dynamic resolution
 

@@ -3,7 +3,7 @@
 //! (ADR-3149, `specs/27` § 4.2 row 3: "scatter plates at 10× the rock count at the same frame
 //! time"; `specs/98` § 8 item 3).
 //!
-//! The floor tier is DO27's 1080p60 on Desktop High (`docs/master-plan.md` § 5.1). Every frame here
+//! The floor tier is a partner game's 1080p60 on Desktop High (`docs/master-plan.md` § 5.1). Every frame here
 //! draws with that row and the dense-scene default switched on, the way a game would ship it: an
 //! outdoor scene (terrain, physical sky, height fog) with rocks scattered over it, once at the base
 //! rock count and once at ten times as many over the same ground. At the base count the gate keeps

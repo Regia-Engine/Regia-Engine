@@ -9,7 +9,7 @@
 //! config.hooks = viewer::hooks();
 //! let mut r = regia_viewer::ViewerRenderer::new(device, queue, config)?;
 //! r.set_environment(&viewer::studio_env(&regia_looks::Studio::default())?);
-//! let cut = GemCut::new(CutType::RoundBrilliant, [3.0, 3.0]);
+//! let cut = GemCut::new(CutType::RoundBrilliant, [3.0, 3.0])?;
 //! let mesh = r.upload_mesh(&viewer::mesh_data(&cut.mesh()))?;
 //! let lib = Library::builtin()?;
 //! let stone = viewer::create_material(&mut r, &lib.look("diamond-white", None)?, cut.stone_size())?;
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn mesh_data_keeps_facets() {
-        let cut = crate::GemCut::new(crate::CutType::Pear, [3.0, 2.0]);
+        let cut = crate::GemCut::new(crate::CutType::Pear, [3.0, 2.0]).expect("pear");
         let data = mesh_data(&cut.mesh());
         assert!(data.validate().is_ok());
         assert!(data.vertices.iter().any(|v| v.facet > 10.0));

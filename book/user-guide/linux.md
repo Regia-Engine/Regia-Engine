@@ -48,7 +48,7 @@ On Linux the local (non-roaming) data directory is the same folder as `user://`.
 
 ## Windows of the game
 
-Spec 11: a `Window` component updates the operating-system window in `PostUpdate`. In this version only the primary window becomes an operating-system window (ADR-2252). Extra `Window` entities with no handle are skipped. Runtime games normally use one window. The same limit holds on Windows and macOS.
+Spec 11: a `Window` component updates the operating-system window in `PostUpdate`. Every `Window` entity becomes an operating-system window with its own render surface on Linux, Windows and macOS (ADR-14074): the primary from `WindowSettings` at startup, any other on the frame after it is spawned. Despawn the entity to close it; its title bar close only sends `WindowCloseRequested`. Input and focus still treat the game as one window, so runtime games normally use one. [Window and virtual file system](../agents/window-and-vfs.md#extra-windows).
 
 ## What you can ship
 

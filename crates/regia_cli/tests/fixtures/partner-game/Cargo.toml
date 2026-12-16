@@ -1,0 +1,13 @@
+# A Steam game's own workspace for `regia package --steam` tests: `engine/` stands in for the
+# engine crates with the same `steam` / `steamworks` feature shape as the `regia` facade.
+[workspace]
+resolver = "3"
+
+[package]
+name = "partner-game"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+regia = { path = "engine/regia", features = ["steam"] }

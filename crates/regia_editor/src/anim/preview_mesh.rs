@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Session mesh choices and prepared geometry for the animation viewports.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use regia_agent::protocol::{NOT_FOUND, RpcError};
 use regia_animation::skeleton::{LocalBind, Skeleton};
 use regia_core::math::{Mat3, Mat4, Vec3};
 use regia_ecs::prelude::*;
-use regia_render::{CpuMesh, JointMatrix, LabVertex, MeshRenderer};
+use regia_render::{CpuMesh, JointMatrix, LabVertex, MeshRenderer, MorphTargets};
 use serde_json::{Value, json};
 
 use crate::preview_worker::AsyncPreview;
@@ -21,6 +21,8 @@ use super::{PreviewRig, RigSource};
 const MAX_VERTICES: usize = 500_000;
 const MAX_INDICES: usize = 3_000_000;
 const MAX_PARTS: usize = 128;
+/// Morph targets the slider list shows for one preview mesh; a mesh past it lists the first ones.
+const MAX_MORPH_TARGETS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum View {
@@ -74,7 +76,7 @@ impl View {
 pub(crate) enum MeshSource {
     Demo,
     Gltf(PathBuf),
-    Entity(Vec<Arc<CpuMesh>>),
+    Entity(Vec<GltfPart>),
     None,
 }
 
@@ -112,17 +114,23 @@ impl MeshSource {
         let mut parts: Vec<_> = std::iter::once(root)
             .chain(children.take(MAX_PARTS + 1).filter(|&child| same_rig(child)))
             .filter_map(|part| {
-                world
-                    .get::<MeshRenderer>(part)
-                    .map(|renderer| renderer.mesh.clone())
+                world.get::<MeshRenderer>(part).map(|renderer| {
+                    let morphs = world
+                        .get::<regia_render::MeshMorphTargets>(part)
+                        .map(|morphs| morphs.targets.clone());
+                    (renderer.mesh.clone(), morphs)
+                })
             })
             .collect();
         if root != entity
             && parts.len() <= MAX_PARTS
             && let Some(renderer) = world.get::<MeshRenderer>(entity)
-            && !parts.iter().any(|mesh| Arc::ptr_eq(mesh, &renderer.mesh))
+            && !parts.iter().any(|(mesh, _)| Arc::ptr_eq(mesh, &renderer.mesh))
         {
-            parts.push(renderer.mesh.clone());
+            let morphs = world
+                .get::<regia_render::MeshMorphTargets>(entity)
+                .map(|morphs| morphs.targets.clone());
+            parts.push((renderer.mesh.clone(), morphs));
         }
         if parts.is_empty() {
             Self::None
@@ -138,10 +146,11 @@ impl MeshSource {
         match self {
             Self::Gltf(path) => path.hash(&mut hash),
             Self::Entity(parts) => {
-                for part in parts {
+                for (part, morphs) in parts {
                     let key = regia_render::runtime::mesh_key(part);
                     key.hash(&mut hash);
                     regia_render::runtime::mesh_content_revision(key).hash(&mut hash);
+                    morphs.as_ref().map(Arc::as_ptr).hash(&mut hash);
                 }
             }
             _ => {}
@@ -153,15 +162,19 @@ impl MeshSource {
         match self {
             Self::Demo => demo_mesh(skeleton),
             Self::Gltf(path) => load_gltf(&path, skeleton),
-            Self::Entity(parts) => PreviewMesh::new(
-                parts,
-                skeleton
-                    .inverse_bind_matrices
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .collect(),
-            ),
+            Self::Entity(parts) => {
+                let (parts, morphs): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+                PreviewMesh::new(
+                    parts,
+                    skeleton
+                        .inverse_bind_matrices
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .collect(),
+                )
+                .map(|mesh| mesh.with_morphs(morphs))
+            }
             Self::None => Err(tr!(
                 "ed-anim-preview-mesh-missing",
                 "The rig has no skinned geometry."
@@ -268,13 +281,44 @@ struct PreviewMeshes {
     views: HashMap<View, bool>,
     choices: HashMap<u64, Choice>,
     automatic: HashMap<View, AutomaticMesh>,
+    /// Morph preview weights per view, by target name: view state, so they survive a mesh
+    /// change and stay off the undo stack.
+    weights: HashMap<View, BTreeMap<String, f32>>,
     context: Option<egui::Context>,
+}
+
+impl PreviewMeshes {
+    /// The mesh the view draws now: the accepted session choice, else the rig's own mesh.
+    fn current(&mut self, view: View, key: u64) -> Option<Arc<PreviewMesh>> {
+        if let Some(choice) = self.choices.get_mut(&key) {
+            choice.poll();
+            if let Some((_, mesh)) = &choice.asset {
+                return Some(mesh.clone());
+            }
+        }
+        self.automatic
+            .get(&view)
+            .and_then(|automatic| automatic.result.as_ref())
+            .and_then(|result| result.as_ref().ok())
+            .cloned()
+    }
+
+    /// The view's weights in `mesh`'s slider order (zero for a name never set).
+    fn weights_for(&self, view: View, mesh: Option<&PreviewMesh>) -> Arc<[f32]> {
+        let set = self.weights.get(&view);
+        mesh.map_or(&[][..], PreviewMesh::morph_names)
+            .iter()
+            .map(|name| set.and_then(|set| set.get(name)).copied().unwrap_or(0.0))
+            .collect()
+    }
 }
 
 pub(crate) struct Appearance {
     pub(crate) view: View,
     pub(crate) mesh: Option<Arc<PreviewMesh>>,
     pub(crate) bones: bool,
+    /// Morph weights, one per `mesh`'s [`PreviewMesh::morph_names`] entry.
+    pub(crate) morph_weights: Arc<[f32]>,
     /// Translucent poses drawn with the mesh, such as onion skins.
     pub(crate) ghosts: Vec<Ghost>,
 }
@@ -359,33 +403,109 @@ pub(crate) fn controls(
                 ),
             );
         }
-        if let Some((path, mesh)) = &choice.asset {
+        if let Some((path, _)) = &choice.asset {
             ui.weak(path);
-            return Appearance {
-                view,
-                mesh: Some(mesh.clone()),
-                bones,
-                ghosts: Vec::new(),
-            };
         }
     }
-    let missing_source = matches!(source, MeshSource::None);
-    let automatic = state.automatic.entry(view).or_default();
-    let mesh = automatic.get(source.key(key), source, skeleton.clone(), Some(ui.ctx()));
-    if let Some(Err(error)) = &automatic.result {
-        ui.weak(tr!(
-            "ed-anim-preview-mesh-error",
-            "Preview mesh could not load: { $error }",
-            error = error.clone()
-        ));
-    } else if mesh.is_none() && !missing_source {
-        ui.weak(tr!("ed-anim-preview-loading-mesh", "Loading preview mesh…"));
+    let chosen = state
+        .choices
+        .get(&key)
+        .and_then(|choice| choice.asset.as_ref())
+        .map(|(_, mesh)| mesh.clone());
+    let mesh = if chosen.is_some() {
+        chosen
+    } else {
+        let missing_source = matches!(source, MeshSource::None);
+        let automatic = state.automatic.entry(view).or_default();
+        let mesh = automatic.get(source.key(key), source, skeleton.clone(), Some(ui.ctx()));
+        if let Some(Err(error)) = &automatic.result {
+            ui.weak(tr!(
+                "ed-anim-preview-mesh-error",
+                "Preview mesh could not load: { $error }",
+                error = error.clone()
+            ));
+        } else if mesh.is_none() && !missing_source {
+            ui.weak(tr!("ed-anim-preview-loading-mesh", "Loading preview mesh…"));
+        }
+        mesh
+    };
+    if let Some(mesh) = &mesh {
+        morph_controls(ui, &mut state, view, mesh);
     }
+    let morph_weights = state.weights_for(view, mesh.as_deref());
     Appearance {
         view,
         mesh,
         bones,
         ghosts: Vec::new(),
+        morph_weights,
+    }
+}
+
+/// Rows the morph list shows before it scrolls.
+const MORPH_VISIBLE_ROWS: usize = 8;
+
+/// The collapsible slider list of `mesh`'s morph targets: one slider per target driving the
+/// view's weight, and a reset. Only the visible rows are laid out.
+fn morph_controls(ui: &mut egui::Ui, state: &mut PreviewMeshes, view: View, mesh: &PreviewMesh) {
+    let names = mesh.morph_names();
+    if names.is_empty() {
+        return;
+    }
+    let title = tr!(
+        "ed-anim-preview-morphs",
+        "Morph targets ({ $count })",
+        count = names.len()
+    );
+    egui::CollapsingHeader::new(title)
+        .id_salt(("anim_preview_morphs", view))
+        .default_open(true)
+        .show(ui, |ui| {
+            let weights = state.weights.entry(view).or_default();
+            if ui
+                .add_enabled(
+                    weights.values().any(|&w| w != 0.0),
+                    egui::Button::new(tr!("ed-anim-preview-morphs-reset", "Reset morph weights")),
+                )
+                .clicked()
+            {
+                weights.clear();
+            }
+            // `show_rows` takes the row height without spacing and adds `item_spacing.y` itself.
+            let row = ui.spacing().interact_size.y;
+            let gap = ui.spacing().item_spacing.y;
+            let visible = MORPH_VISIBLE_ROWS as f32;
+            egui::ScrollArea::vertical()
+                .id_salt(("anim_preview_morph_rows", view))
+                .max_height(row * visible + gap * (visible - 1.0))
+                .auto_shrink([false, true])
+                .show_rows(ui, row, names.len(), |ui, rows| {
+                    for name in &names[rows] {
+                        let mut weight = weights.get(name).copied().unwrap_or(0.0);
+                        let label = tr!(
+                            "ed-anim-preview-morph-weight",
+                            "Morph target { $name } weight",
+                            name = name.clone()
+                        );
+                        let response = crate::a11y_audit::name(
+                            ui.add(egui::Slider::new(&mut weight, 0.0..=1.0).text(name.as_str())),
+                            egui::WidgetType::Slider,
+                            &label,
+                        );
+                        if response.changed() {
+                            set_weight(weights, name, weight);
+                        }
+                    }
+                });
+        });
+}
+
+/// Stores one weight; zero removes the entry so the set stays as small as what was moved.
+fn set_weight(weights: &mut BTreeMap<String, f32>, name: &str, weight: f32) {
+    if weight == 0.0 {
+        weights.remove(name);
+    } else {
+        weights.insert(name.to_owned(), weight);
     }
 }
 
@@ -434,6 +554,84 @@ pub(super) fn agent(world: &mut World, params: &Value) -> Result<Value, RpcError
     }))
 }
 
+/// `editor.anim_preview_morphs { view, weights?, reset? }`: reads or sets the view's morph
+/// preview weights, the state the slider list edits.
+pub(super) fn morphs_agent(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use crate::data_panels::{opt_bool, str_param};
+    let view = View::parse(str_param(params, "view")?)
+        .ok_or_else(|| RpcError::invalid_params("unknown animation preview view"))?;
+    let reset = opt_bool(params, "reset")?.unwrap_or(false);
+    let requested: Vec<(String, f32)> = match params.get("weights") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(name, value)| {
+                let weight = value
+                    .as_f64()
+                    .filter(|w| (0.0..=1.0).contains(w))
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!("weight of `{name}` must be a number from 0 to 1"))
+                    })?;
+                Ok((name.clone(), weight as f32))
+            })
+            .collect::<Result<_, RpcError>>()?,
+        Some(_) => {
+            return Err(RpcError::wrong_type(
+                "weights",
+                "an object of target names to numbers",
+            ));
+        }
+    };
+    let skeleton = view_skeleton(world, view).ok_or_else(|| {
+        RpcError::new(
+            NOT_FOUND,
+            "anim_preview_no_rig",
+            "the animation preview view has no rig",
+            "open or select a rig for this view",
+        )
+    })?;
+    let key = skeleton_key(world, &skeleton);
+    let mut state = world.get_resource_or_init::<PreviewMeshes>();
+    let mesh = state.current(view, key);
+    if !requested.is_empty() {
+        let Some(mesh) = &mesh else {
+            return Err(RpcError::new(
+                NOT_FOUND,
+                "anim_preview_no_mesh",
+                "the animation preview has no mesh yet",
+                "open the view's panel and poll editor.anim_preview_mesh until loading is false",
+            ));
+        };
+        if let Some((name, _)) = requested
+            .iter()
+            .find(|(name, _)| !mesh.morph_names().contains(name))
+        {
+            return Err(RpcError::new(
+                NOT_FOUND,
+                "anim_preview_morph_unknown",
+                format!("the preview mesh has no morph target `{name}`"),
+                "call editor.anim_preview_morphs with only `view` to list the targets",
+            ));
+        }
+    }
+    let weights = state.weights.entry(view).or_default();
+    if reset {
+        weights.clear();
+    }
+    for (name, weight) in &requested {
+        set_weight(weights, name, *weight);
+    }
+    let values = state.weights_for(view, mesh.as_deref());
+    let targets: Vec<Value> = mesh
+        .as_deref()
+        .map_or(&[][..], PreviewMesh::morph_names)
+        .iter()
+        .zip(values.iter())
+        .map(|(name, weight)| json!({ "name": name, "weight": weight }))
+        .collect();
+    Ok(json!({ "mesh_ready": mesh.is_some(), "targets": targets }))
+}
+
 fn view_skeleton(world: &mut World, view: View) -> Option<Arc<Skeleton>> {
     match view {
         View::Graph | View::Clip | View::BlendSpace => Some(
@@ -459,6 +657,13 @@ fn view_skeleton(world: &mut World, view: View) -> Option<Arc<Skeleton>> {
     }
 }
 
+/// Morph targets of one preview part, and each target's slider slot.
+struct PartMorphs {
+    targets: Arc<MorphTargets>,
+    /// Index into the mesh's morph-name list. `None` is a name past the cap: it weighs nothing.
+    slots: Vec<Option<usize>>,
+}
+
 /// A part's vertex joint ids index the mesh's palette, which maps into the viewed rig.
 pub(crate) struct PreviewMesh {
     pub(crate) generation: u64,
@@ -466,6 +671,10 @@ pub(crate) struct PreviewMesh {
     binding: Vec<(usize, Mat4)>,
     joint_bounds: Vec<Bounds>,
     unweighted: Bounds,
+    /// Per part. `None` means that part has no morph targets.
+    morphs: Vec<Option<PartMorphs>>,
+    /// Every part's target names, first seen first; parts that share a name share its weight.
+    morph_names: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -571,7 +780,89 @@ impl PreviewMesh {
             binding,
             joint_bounds,
             unweighted,
+            morphs: Vec::new(),
+            morph_names: Vec::new(),
         })
+    }
+
+    /// Attaches each part's morph targets (`morphs[i]` deforms `parts[i]`). A set packed against
+    /// more vertices than its part has is dropped, so applying it cannot index past the part.
+    /// Unique names stop at `MAX_MORPH_TARGETS`; a later name stays on its part with no slider
+    /// slot and weighs nothing.
+    pub(crate) fn with_morphs(mut self, morphs: Vec<Option<Arc<MorphTargets>>>) -> Self {
+        let mut names: Vec<String> = Vec::new();
+        let mut slots: HashMap<String, usize> = HashMap::new();
+        self.morphs = self
+            .parts
+            .iter()
+            .zip(morphs.into_iter().chain(std::iter::repeat(None)))
+            .map(|(part, targets)| {
+                let targets =
+                    targets.filter(|t| !t.is_empty() && t.vertex_count() as usize <= part.vertices.len())?;
+                let map: Vec<Option<usize>> = targets
+                    .names()
+                    .iter()
+                    .map(|name| {
+                        if let Some(&slot) = slots.get(name.as_str()) {
+                            return Some(slot);
+                        }
+                        if names.len() >= MAX_MORPH_TARGETS {
+                            return None;
+                        }
+                        let slot = names.len();
+                        names.push(name.clone());
+                        slots.insert(name.clone(), slot);
+                        Some(slot)
+                    })
+                    .collect();
+                Some(PartMorphs { targets, slots: map })
+            })
+            .collect();
+        self.morph_names = names;
+        self
+    }
+
+    /// The morph target names the preview's sliders drive, in slider order.
+    pub(crate) fn morph_names(&self) -> &[String] {
+        &self.morph_names
+    }
+
+    /// The parts as drawn with `weights` (one per [`Self::morph_names`] entry, missing ones
+    /// zero): a part whose targets all weigh zero is shared, a deformed part is a new copy.
+    pub(crate) fn posed_parts(&self, weights: &[f32]) -> Vec<Arc<CpuMesh>> {
+        let _span = tracing::info_span!(target: "regia_editor", "anim_preview_morph_apply").entered();
+        self.parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let Some(Some(morph)) = self.morphs.get(index) else {
+                    return part.clone();
+                };
+                let local: Vec<f32> = morph
+                    .slots
+                    .iter()
+                    .map(|slot| match *slot {
+                        Some(slot) => weights
+                            .get(slot)
+                            .copied()
+                            .filter(|w| w.is_finite())
+                            .unwrap_or(0.0),
+                        None => 0.0,
+                    })
+                    .collect();
+                if local.iter().all(|&w| w == 0.0)
+                    || part.vertices.len() < morph.targets.vertex_count() as usize
+                {
+                    return part.clone();
+                }
+                let mut vertices = part.vertices.clone();
+                morph.targets.apply(&local, &mut vertices);
+                Arc::new(CpuMesh {
+                    vertices,
+                    indices: part.indices.clone(),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn palette(&self, globals: &[Mat4]) -> Option<Vec<JointMatrix>> {
@@ -648,6 +939,18 @@ fn load_gltf(path: &Path, skeleton: &Skeleton) -> Result<PreviewMesh, String> {
     }
     let (document, buffers) = open_gltf_checked(path)?;
     skeleton.validate().map_err(|err| err.to_string())?;
+    // Target names live in each mesh's `extras.targetNames`, which the document model does not
+    // expose; the source is read again only when a primitive has targets.
+    let morph_names = if document
+        .meshes()
+        .any(|mesh| mesh.primitives().any(|p| p.morph_targets().len() > 0))
+    {
+        std::fs::read(path)
+            .map(|bytes| regia_asset_pipeline::morph_target_names(&bytes))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for skin in document
         .skins()
         .filter(|skin| skin.joints().len() == skeleton.len())
@@ -673,9 +976,11 @@ fn load_gltf(path: &Path, skeleton: &Skeleton) -> Result<PreviewMesh, String> {
                 skin.index(),
                 &imported.slot_joints,
                 imported.vertex_basis,
+                &morph_names,
             )?;
             if !parts.is_empty() {
-                return PreviewMesh::new(parts, binding);
+                let (parts, morphs): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+                return PreviewMesh::new(parts, binding).map(|mesh| mesh.with_morphs(morphs));
             }
         }
     }
@@ -685,13 +990,17 @@ fn load_gltf(path: &Path, skeleton: &Skeleton) -> Result<PreviewMesh, String> {
     ))
 }
 
+/// One preview part read from a glTF primitive and its morph targets, when it has any.
+type GltfPart = (Arc<CpuMesh>, Option<Arc<MorphTargets>>);
+
 fn gltf_parts(
     document: &gltf::Document,
     buffers: &[gltf::buffer::Data],
     skin_index: usize,
     slots: &[u32],
     basis: Mat4,
-) -> Result<Vec<Arc<CpuMesh>>, String> {
+    morph_names: &[Vec<String>],
+) -> Result<Vec<GltfPart>, String> {
     use crate::mesh_source::read_primitive;
 
     let mut parts = Vec::new();
@@ -771,13 +1080,58 @@ fn gltf_parts(
                     triangle.swap(1, 2);
                 }
             }
-            parts.push(Arc::new(CpuMesh {
-                vertices: packed,
-                indices: data.indices,
-            }));
+            let morphs = primitive_morphs(
+                &primitive,
+                buffers,
+                &packed,
+                morph_names.get(mesh.index()).map_or(&[][..], Vec::as_slice),
+                (tangent_basis, normal_basis),
+            );
+            parts.push((
+                Arc::new(CpuMesh {
+                    vertices: packed,
+                    indices: data.indices,
+                }),
+                morphs,
+            ));
         }
     }
     Ok(parts)
+}
+
+/// One primitive's morph targets in the preview's vertex space: position and tangent deltas take
+/// the basis's linear part, normal deltas its inverse transpose (the vertices' own transforms
+/// without translation). `None` without targets or when they do not pack against `vertices`.
+fn primitive_morphs(
+    primitive: &gltf::Primitive<'_>,
+    buffers: &[gltf::buffer::Data],
+    vertices: &[LabVertex],
+    names: &[String],
+    (linear, normal): (Mat3, Mat3),
+) -> Option<Arc<MorphTargets>> {
+    if primitive.morph_targets().len() == 0 {
+        return None;
+    }
+    let mut targets = Vec::new();
+    crate::gltf_hierarchy::add_morph_targets(&mut targets, primitive, buffers, 0, vertices.len(), names);
+    targets.truncate(MAX_MORPH_TARGETS);
+    let apply = |m: Mat3, deltas: &mut [[f32; 3]]| {
+        for delta in deltas {
+            *delta = (m * Vec3::from(*delta)).to_array();
+        }
+    };
+    for target in &mut targets {
+        apply(linear, &mut target.position_deltas);
+        apply(normal, &mut target.normal_deltas);
+        apply(linear, &mut target.tangent_deltas);
+    }
+    match MorphTargets::new(vertices, &targets) {
+        Ok(packed) => Some(Arc::new(packed)),
+        Err(error) => {
+            tracing::warn!(target: "regia_editor", %error, "animation preview: morph targets skipped");
+            None
+        }
+    }
 }
 
 fn demo_mesh(skeleton: &Skeleton) -> Result<PreviewMesh, String> {
@@ -830,4 +1184,211 @@ fn demo_mesh(skeleton: &Skeleton) -> Result<PreviewMesh, String> {
             .enumerate()
             .collect(),
     )
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// The demo rig's capsules with one target, `bulge`, that moves every vertex of the first
+    /// part outward by a fifth of the rig's size.
+    pub(in crate::anim) fn demo_with_morph(skeleton: &Skeleton) -> PreviewMesh {
+        let mesh = demo_mesh(skeleton).expect("demo geometry");
+        let part = &mesh.parts[0];
+        let target = regia_asset::CpuMorphTarget {
+            name: "bulge".into(),
+            vertex_indices: (0..part.vertices.len() as u32).collect(),
+            position_deltas: part
+                .vertices
+                .iter()
+                .map(|v| (Vec3::from(v.normal) * 0.2).to_array())
+                .collect(),
+            normal_deltas: Vec::new(),
+            tangent_deltas: Vec::new(),
+        };
+        let targets = MorphTargets::new(&part.vertices, &[target]).expect("pack the target");
+        mesh.with_morphs(vec![Some(Arc::new(targets))])
+    }
+
+    #[test]
+    fn ani_13_morph_sliders_drive_preview() {
+        let mut world = World::new();
+        let skeleton = view_skeleton(&mut world, View::Graph).expect("demo rig");
+        let mesh = Arc::new(demo_with_morph(&skeleton));
+        let base = mesh.parts[0].vertices[0].position;
+        let normal = Vec3::from(mesh.parts[0].vertices[0].normal);
+
+        // No mesh yet: listing answers no targets, setting a weight is refused.
+        let listed = morphs_agent(&mut world, &json!({ "view": "graph" })).expect("list");
+        assert_eq!(listed["mesh_ready"], json!(false));
+        let refused = morphs_agent(
+            &mut world,
+            &json!({ "view": "graph", "weights": { "bulge": 1.0 } }),
+        )
+        .expect_err("no mesh");
+        assert_eq!(
+            refused.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("anim_preview_no_mesh")
+        );
+
+        world
+            .resource_mut::<PreviewMeshes>()
+            .automatic
+            .entry(View::Graph)
+            .or_default()
+            .result = Some(Ok(mesh.clone()));
+        let listed = morphs_agent(&mut world, &json!({ "view": "graph" })).expect("list");
+        assert_eq!(listed["targets"], json!([{ "name": "bulge", "weight": 0.0 }]));
+
+        let set = morphs_agent(
+            &mut world,
+            &json!({ "view": "graph", "weights": { "bulge": 0.5 } }),
+        )
+        .expect("set");
+        assert_eq!(set["targets"], json!([{ "name": "bulge", "weight": 0.5 }]));
+        let weights = world
+            .resource::<PreviewMeshes>()
+            .weights_for(View::Graph, Some(&mesh));
+        assert_eq!(&weights[..], &[0.5]);
+        let posed = mesh.posed_parts(&weights);
+        let moved = Vec3::from(posed[0].vertices[0].position) - Vec3::from(base);
+        assert!(
+            (moved - normal * 0.1).length() < 1e-3,
+            "half the target's delta moves the vertex: {moved:?}"
+        );
+        assert!(
+            Arc::ptr_eq(&mesh.posed_parts(&[0.0])[0], &mesh.parts[0]),
+            "zero weights share the part"
+        );
+
+        // Other views keep their own weights.
+        let other = world
+            .resource::<PreviewMeshes>()
+            .weights_for(View::Clip, Some(&mesh));
+        assert_eq!(&other[..], &[0.0]);
+
+        let unknown = morphs_agent(
+            &mut world,
+            &json!({ "view": "graph", "weights": { "frown": 1.0 } }),
+        )
+        .expect_err("unknown target");
+        assert_eq!(
+            unknown.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("anim_preview_morph_unknown")
+        );
+        let out_of_range = morphs_agent(
+            &mut world,
+            &json!({ "view": "graph", "weights": { "bulge": 2.0 } }),
+        )
+        .expect_err("weight out of range");
+        assert_eq!(
+            out_of_range.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("F0002"),
+            "a weight outside 0 to 1 is F0002"
+        );
+        let not_object = morphs_agent(&mut world, &json!({ "view": "graph", "weights": [1.0] }))
+            .expect_err("weights not an object");
+        assert_eq!(
+            not_object.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("F0002"),
+            "weights that is not an object is F0002"
+        );
+
+        let reset = morphs_agent(&mut world, &json!({ "view": "graph", "reset": true })).expect("reset");
+        assert_eq!(reset["targets"], json!([{ "name": "bulge", "weight": 0.0 }]));
+    }
+
+    /// One weighted vertex and a degenerate triangle, skinned to joint 0.
+    fn point_part() -> Arc<CpuMesh> {
+        let mut vertex = LabVertex::from_pos_normal_uv([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]);
+        vertex.joints = [0, 0, 0, 0];
+        vertex.weights = [1.0, 0.0, 0.0, 0.0];
+        Arc::new(CpuMesh {
+            vertices: vec![vertex],
+            indices: vec![0, 0, 0],
+        })
+    }
+
+    /// One target per `names`, each moving the only vertex up by 0.1.
+    fn targets_named(part: &CpuMesh, names: &[String]) -> Arc<MorphTargets> {
+        let targets: Vec<regia_asset::CpuMorphTarget> = names
+            .iter()
+            .map(|name| regia_asset::CpuMorphTarget {
+                name: name.clone(),
+                vertex_indices: vec![0],
+                position_deltas: vec![[0.0, 0.1, 0.0]],
+                normal_deltas: Vec::new(),
+                tangent_deltas: Vec::new(),
+            })
+            .collect();
+        Arc::new(MorphTargets::new(&part.vertices, &targets).expect("pack morph targets"))
+    }
+
+    #[test]
+    fn morph_name_cap_is_one_preview_mesh() {
+        let part = point_part();
+        let cap = MAX_MORPH_TARGETS;
+        let kept: Vec<String> = (0..cap).map(|i| format!("a{i}")).collect();
+        let extra = vec!["extra".to_string()];
+        let mesh = PreviewMesh::new(vec![part.clone(), part.clone()], vec![(0, Mat4::IDENTITY)])
+            .expect("mesh")
+            .with_morphs(vec![
+                Some(targets_named(&part, &kept)),
+                Some(targets_named(&part, &extra)),
+            ]);
+        assert_eq!(
+            mesh.morph_names().len(),
+            cap,
+            "unique names stop at {cap}, got {:?}",
+            mesh.morph_names().len()
+        );
+        assert!(
+            !mesh.morph_names().iter().any(|name| name == "extra"),
+            "a name past the cap is not listed"
+        );
+        let weights = vec![1.0f32; cap + 8];
+        let posed = mesh.posed_parts(&weights);
+        let base_y = part.vertices[0].position[1];
+        assert!(
+            posed[0].vertices[0].position[1] > base_y + 1.0,
+            "the kept targets still move the first part"
+        );
+        assert!(
+            (posed[1].vertices[0].position[1] - base_y).abs() < 1e-4,
+            "a dropped name weighs 0, so the second part stays put"
+        );
+    }
+
+    #[test]
+    fn ani_13_eight_morph_sliders_fit_in_the_list() {
+        let part = point_part();
+        // More names than the viewport, so a row past the lookahead stays unbuilt.
+        let names: Vec<String> = (0..16).map(|i| format!("m{i}")).collect();
+        let mesh = PreviewMesh::new(vec![part.clone()], vec![(0, Mat4::IDENTITY)])
+            .expect("mesh")
+            .with_morphs(vec![Some(targets_named(&part, &names))]);
+        assert_eq!(mesh.morph_names().len(), 16);
+        let ctx = egui::Context::default();
+        let mut state = PreviewMeshes::default();
+        let update = crate::canvas_keys::test_input::frame(&ctx, [480.0, 900.0], vec![], |ui| {
+            morph_controls(ui, &mut state, View::Clip, &mesh);
+        });
+        let labels: Vec<String> = crate::a11y_audit::widget_names(&update)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        // Eight rows fit in the list. `ScrollArea::show_rows` also builds the next row.
+        for i in 0..9 {
+            let wanted = format!("Morph target m{i} weight");
+            assert!(
+                labels.iter().any(|label| label == &wanted),
+                "missing {wanted}; labels: {labels:?}"
+            );
+        }
+        let past = "Morph target m15 weight";
+        assert!(
+            !labels.iter().any(|label| label == past),
+            "a row past the lookahead stays virtualized; labels: {labels:?}"
+        );
+    }
 }

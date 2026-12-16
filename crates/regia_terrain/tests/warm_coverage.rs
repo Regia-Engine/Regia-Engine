@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Terrain pipelines are the device's, and the warm builds them (ADR-195 "Warm coverage",
-//! DO27 INTEGRATE_005 § 3): after `terrain_warm_job` ran on a warm worker, a terrain the host
+//! A partner game INTEGRATE_005 § 3): after `terrain_warm_job` ran on a warm worker, a terrain the host
 //! makes on its own thread, its hole cut and a second terrain compile nothing; a renderer
 //! warmed on an uncut terrain draws the first hole cut mid-play without a compile. Its own
 //! test binary: the pipeline counter is per process, so the tests take turns.

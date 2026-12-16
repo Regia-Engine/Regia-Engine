@@ -44,8 +44,6 @@ use core::arch::x86_64::{
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_cmp_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
-    _mm256_cmpeq_epi32,
-    // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_cvtepi32_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_div_ps,
@@ -66,8 +64,6 @@ use core::arch::x86_64::{
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_or_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
-    _mm256_or_si256,
-    // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_permute2f128_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_set1_epi32,
@@ -77,8 +73,6 @@ use core::arch::x86_64::{
     _mm256_setr_epi32,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_setzero_ps,
-    // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
-    _mm256_setzero_si256,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
     _mm256_shuffle_ps,
     // det-scan: allow(simd_type): Fast-mode AVX2 wide backend, bit-identical to ScalarW8
@@ -95,7 +89,11 @@ use core::arch::x86_64::{
     _mm256_xor_ps,
 };
 
-use super::{BodyStateW, QuatW, SimdWide, Vec3W};
+#[cfg(test)]
+// det-scan: allow(simd_type): test-only lane-mask primitive
+use core::arch::x86_64::{_mm256_cmpeq_epi32, _mm256_or_si256, _mm256_setzero_si256};
+
+use super::{BodyStateW, BodyVelW, QuatW, SimdWide, Vec3W};
 use crate::solver::sync_buf::SyncSlice;
 use crate::solver::{BODY_STATE_DYNAMIC, BodyState};
 
@@ -197,6 +195,18 @@ unsafe fn transpose8(
 impl SimdWide for Avx2W8 {
     const LANES: usize = 8;
     type Float = Avx2Float;
+    type Indices = [i32; 8];
+    type Lanes = [f32; 8];
+
+    #[inline(always)]
+    fn zero_indices() -> Self::Indices {
+        [0; 8]
+    }
+
+    #[inline(always)]
+    fn splat_lanes(value: f32) -> Self::Lanes {
+        [value; 8]
+    }
 
     #[inline(always)]
     fn zero() -> Self::Float {
@@ -317,6 +327,7 @@ impl SimdWide for Avx2W8 {
         Avx2Float(unsafe { _mm256_or_ps(a.0, b.0) })
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float {
         debug_assert!(index_a.len() >= 8 && index_b.len() >= 8);
@@ -411,7 +422,7 @@ impl SimdWide for Avx2W8 {
     }
 
     #[inline(always)]
-    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32]) -> BodyStateW<Self> {
+    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyStateW<Self> {
         let p0 = load_body_f32_ptr(states, indices[0]);
         let p1 = load_body_f32_ptr(states, indices[1]);
         let p2 = load_body_f32_ptr(states, indices[2]);
@@ -459,15 +470,17 @@ impl SimdWide for Avx2W8 {
                 Avx2Float(_mm256_loadu_ps(p7.add(8))),
             );
             BodyStateW {
-                v: Vec3W {
-                    x: vw[0],
-                    y: vw[1],
-                    z: vw[2],
-                },
-                w: Vec3W {
-                    x: vw[4],
-                    y: vw[5],
-                    z: vw[6],
+                vel: BodyVelW {
+                    v: Vec3W {
+                        x: vw[0],
+                        y: vw[1],
+                        z: vw[2],
+                    },
+                    w: Vec3W {
+                        x: vw[4],
+                        y: vw[5],
+                        z: vw[6],
+                    },
                 },
                 dp: Vec3W {
                     x: dpdq[0],
@@ -487,14 +500,55 @@ impl SimdWide for Avx2W8 {
     }
 
     #[inline(always)]
-    fn scatter_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32], body: &BodyStateW<Self>) {
+    fn gather_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyVelW<Self> {
+        let p0 = load_body_f32_ptr(states, indices[0]);
+        let p1 = load_body_f32_ptr(states, indices[1]);
+        let p2 = load_body_f32_ptr(states, indices[2]);
+        let p3 = load_body_f32_ptr(states, indices[3]);
+        let p4 = load_body_f32_ptr(states, indices[4]);
+        let p5 = load_body_f32_ptr(states, indices[5]);
+        let p6 = load_body_f32_ptr(states, indices[6]);
+        let p7 = load_body_f32_ptr(states, indices[7]);
+        // SAFETY: `BodyState` is `#[repr(C, align(64))]` with `v` and `w` in slots 0..8 and AVX2 is active.
+        unsafe {
+            let vw = transpose8(
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p0)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p1)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p2)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p3)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p4)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p5)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p6)),
+                // det-scan: allow(simd_type): Fast-mode AVX2 velocity gather, bit-identical to ScalarW8
+                Avx2Float(_mm256_loadu_ps(p7)),
+            );
+            BodyVelW {
+                v: Vec3W {
+                    x: vw[0],
+                    y: vw[1],
+                    z: vw[2],
+                },
+                w: Vec3W {
+                    x: vw[4],
+                    y: vw[5],
+                    z: vw[6],
+                },
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn scatter_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices, vel: &BodyVelW<Self>) {
         let zero = Self::zero();
         // SAFETY: only called from an `#[target_feature(enable = "avx2")]` entry point.
-        let vws = unsafe {
-            transpose8(
-                body.v.x, body.v.y, body.v.z, zero, body.w.x, body.w.y, body.w.z, zero,
-            )
-        };
+        let vws = unsafe { transpose8(vel.v.x, vel.v.y, vel.v.z, zero, vel.w.x, vel.w.y, vel.w.z, zero) };
         for (lane, vw) in vws.iter().enumerate() {
             let idx = indices[lane];
             if idx == 0 {

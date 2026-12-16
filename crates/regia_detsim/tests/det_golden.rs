@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/rate_gate.rs, commit d6ed37677), ADR-8012.
-// Mark: as-is for `rate_60_vs_120_position_heading_and_flat_shot` (gates, inputs, durations and messages).
-// Named changes: it drives the engine's reference vehicle through `RateModel` instead of the game's hover
-// step (plan row S-07); `.powi(2)` became a product (ADR-8012 A-4 bans powi in lockstep crates).
 
 //! The deterministic golden harness (ADR-8046, plan row F-02).
 //!

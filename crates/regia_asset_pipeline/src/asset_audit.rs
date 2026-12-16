@@ -231,6 +231,13 @@ impl Filter<'_> {
     }
 }
 
+/// Whether `path` passes `query`'s type, path and tag filters (the filters [`graph_query`]
+/// applies to every non-root node). An asset not in `set` never passes.
+#[must_use]
+pub fn graph_filter_accepts(set: &AssetSet, query: &GraphQuery, path: &str) -> bool {
+    Filter { set, query }.accepts(path)
+}
+
 /// Hop-by-hop expansion on one side. `allow` limits which non-root nodes may appear; `page_of`
 /// picks the chunk of each column; only listed nodes are expanded further.
 fn expand(

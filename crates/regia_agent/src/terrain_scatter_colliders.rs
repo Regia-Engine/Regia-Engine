@@ -3,15 +3,16 @@
 //! terrain, edge- or world-anchored (book/agents/terrain-scatter-colliders.md, Q-08, ADR-8029).
 //!
 //! Read-only: it places the set on the CPU exactly as the drawn field would with the same
-//! origin, and reports the colliders, their digest and whether the anchor sits on the map's
-//! sample lattice (the condition for rocks that do not move when the map grows).
+//! origin, the instances painted by hand on the terrain (its [`TerrainScatterPaint`]) included,
+//! and reports the colliders, their digest and whether the anchor sits on the map's sample
+//! lattice (the condition for rocks that do not move when the map grows).
 
 use std::collections::BTreeMap;
 
 use regia_app::prelude::*;
 use regia_terrain::{
     MeshExtent, PlacementInputs, PlacementOrigin, ScatterError, SceneryCollider, SceneryColliderSettings,
-    Terrain, WorldAnchor, bake_scenery_colliders,
+    Terrain, TerrainScatterPaint, WorldAnchor, bake_scenery_colliders, bake_scenery_colliders_with_painted,
 };
 use serde_json::{Value, json};
 
@@ -137,6 +138,12 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
         .get("default_extent")
         .map(|v| extent(v, "`default_extent`"))
         .transpose()?;
+    let with_painted = match params.get("painted") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| RpcError::invalid_params("`painted` must be a boolean"))?,
+    };
     let limit = match params.get("limit") {
         None => DEFAULT_LISTED,
         Some(v) => v.as_u64().filter(|n| *n <= MAX_LISTED).ok_or_else(|| {
@@ -164,14 +171,34 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
         layers: Some(&terrain.layers),
         density_maps: None,
     };
-    let colliders = bake_scenery_colliders(
-        &set,
-        inputs,
-        &origin,
-        |mesh: &str| extents.get(mesh).copied().or(default_extent),
-        &settings,
-    )
-    .map_err(|e| match e {
+    // The terrain's painted instances, as the field draws them over the seeded ones.
+    let painted = world
+        .get::<TerrainScatterPaint>(entity)
+        .map(|p| &p.0)
+        .filter(|p| with_painted && !p.is_empty());
+    let painted_instances: usize = painted.map_or(0, |store| {
+        set.classes
+            .iter()
+            .map(|class| {
+                store
+                    .instances(&class.name)
+                    .filter(|inst| {
+                        store
+                            .mesh_path(&class.name, inst)
+                            .is_some_and(|path| class.meshes.iter().any(|m| m.mesh == path))
+                    })
+                    .count()
+            })
+            .sum()
+    });
+    let extent_of = |mesh: &str| extents.get(mesh).copied().or(default_extent);
+    let baked = match painted {
+        Some(store) => {
+            bake_scenery_colliders_with_painted(&set, inputs, &origin, store, extent_of, &settings)
+        }
+        None => bake_scenery_colliders(&set, inputs, &origin, extent_of, &settings),
+    };
+    let colliders = baked.map_err(|e| match e {
         ScatterError::Asset { path: mesh, reason } if reason.starts_with("no mesh extent") => coded(
             protocol::INVALID_PARAMS,
             "scatter_colliders_extent",
@@ -206,6 +233,7 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
         "aligned": aligned,
         "altitude_range": altitude_range,
         "threshold_m": settings.threshold_m,
+        "painted": painted_instances,
         "count": colliders.len(),
         "digest": format!("{:#018x}", digest(&colliders)),
         "colliders": listed,
@@ -368,6 +396,131 @@ mod tests {
             (d["anchor"].clone(), d["origin_source"].as_str()),
             (json!([2.0, 2.0]), Some("params"))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rocks painted by hand on the terrain (`terrain.scatter_stroke`, its `TerrainScatterPaint`)
+    /// become colliders like seeded ones, as the field draws them; `painted: false` bakes the seeded
+    /// set alone, bit for bit what the method answered before anything was painted.
+    #[test]
+    fn painted_rocks_become_colliders() {
+        let root = regia_test_utils::unique_temp_dir("scatter_colliders_painted");
+        // Boulders seed nothing and pebbles never reach the threshold: every collider is painted.
+        let set = SET.replacen("density: 1.5", "density: 0.0", 1);
+        assert_ne!(set, SET);
+        let mut world = world_with_set(&root, &set, 65, 64.0, 0);
+        let call = |world: &mut World, extra: Value| scatter_colliders(world, &params(extra)).expect("bake");
+        let anchor = json!({ "anchor": [0.0, 0.0] });
+        let before = call(&mut world, anchor.clone());
+        assert_eq!(
+            (before["count"].as_u64(), before["painted"].as_u64()),
+            (Some(0), Some(0)),
+            "{before}"
+        );
+        let parsed = crate::terrain_level::read_scatter(&world, "maps/arena.scatter.ron").expect("set");
+        world.insert_resource(regia_terrain::ScatterPaintSet(std::sync::Arc::new(parsed)));
+        let stroke = crate::terrain_scatter_paint::stroke(
+            &mut world,
+            &json!({ "class": "boulders", "center": [10.0, -5.0], "radius": 8.0, "density": 0.5,
+                     "scale_min": 1.5, "scale_max": 1.5 }),
+        )
+        .expect("stroke");
+        let instances = stroke["instances"].as_u64().unwrap_or(0);
+        assert!(instances > 10, "{stroke}");
+        let after = call(&mut world, anchor.clone());
+        assert_eq!(after["painted"].as_u64(), Some(instances), "{after}");
+        let colliders = after["colliders"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !colliders.is_empty(),
+            "no collider for {instances} painted boulders: {after}"
+        );
+        assert_eq!(after["count"].as_u64(), Some(colliders.len() as u64));
+        for c in &colliders {
+            let (x, z) = (
+                c[0].as_i64().unwrap_or(i64::MAX) as f32 / 1000.0,
+                c[1].as_i64().unwrap_or(i64::MAX) as f32 / 1000.0,
+            );
+            assert!(
+                (x - 10.0).hypot(z + 5.0) <= 8.5,
+                "({x}, {z}) is outside the brush"
+            );
+        }
+        let seeded = call(&mut world, json!({ "anchor": [0.0, 0.0], "painted": false }));
+        assert_eq!(seeded["painted"].as_u64(), Some(0));
+        assert_eq!(seeded["digest"], before["digest"]);
+        assert_eq!(seeded["count"], before["count"]);
+        let e = scatter_colliders(&mut world, &params(json!({ "painted": 1 }))).expect_err("refused");
+        assert_eq!(e.code, protocol::INVALID_PARAMS, "{e:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Re-painting the same stroke must not double-insert colliders, erasing must not leak them,
+    /// tall painted instances of a short seeded class must collide, and painted instances whose
+    /// mesh was removed from the set must not be counted in `painted`.
+    #[test]
+    fn painted_rocks_repaint_does_not_double_insert_and_erase_does_not_leak() {
+        let root = regia_test_utils::unique_temp_dir("scatter_colliders_repaint_erase");
+        let set = SET.replacen("density: 1.5", "density: 0.0", 1);
+        let mut world = world_with_set(&root, &set, 65, 64.0, 0);
+        let call = |world: &mut World, extra: Value| scatter_colliders(world, &params(extra)).expect("bake");
+        let anchor = json!({ "anchor": [0.0, 0.0] });
+        let before = call(&mut world, anchor.clone());
+        let parsed = crate::terrain_level::read_scatter(&world, "maps/arena.scatter.ron").expect("set");
+        world.insert_resource(regia_terrain::ScatterPaintSet(std::sync::Arc::new(parsed)));
+
+        let paint_args = json!({
+            "class": "boulders", "center": [10.0, -5.0], "radius": 8.0, "density": 0.5,
+            "scale_min": 1.5, "scale_max": 1.5
+        });
+        crate::terrain_scatter_paint::stroke(&mut world, &paint_args).expect("first paint");
+        let once = call(&mut world, anchor.clone());
+        assert!(once["count"].as_u64().unwrap_or(0) > 0, "{once}");
+
+        // Re-painting the exact same stroke must not double-insert instances or colliders.
+        crate::terrain_scatter_paint::stroke(&mut world, &paint_args).expect("repeat paint");
+        let twice = call(&mut world, anchor.clone());
+        assert_eq!(twice["painted"], once["painted"]);
+        assert_eq!(twice["count"], once["count"]);
+        assert_eq!(twice["digest"], once["digest"]);
+        assert_eq!(twice["colliders"], once["colliders"]);
+
+        // Erasing the painted rocks must remove their colliders with no leak.
+        crate::terrain_scatter_paint::stroke(
+            &mut world,
+            &json!({ "mode": "erase", "class": "boulders", "center": [10.0, -5.0], "radius": 10.0, "hardness": 1.0 }),
+        )
+        .expect("erase");
+        let erased = call(&mut world, anchor.clone());
+        assert_eq!(erased["painted"].as_u64(), Some(0), "{erased}");
+        assert_eq!(erased["count"].as_u64(), Some(0), "{erased}");
+        assert_eq!(erased["digest"], before["digest"]);
+
+        // Painting a short seeded class (`pebbles`, height 0.3 * max_scale 0.5 = 0.15 m < 0.7 m)
+        // with brush scale 10x produces tall rocks that must collide.
+        crate::terrain_scatter_paint::stroke(
+            &mut world,
+            &json!({
+                "class": "pebbles", "center": [0.0, 0.0], "radius": 8.0, "density": 0.5,
+                "scale_min": 10.0, "scale_max": 10.0
+            }),
+        )
+        .expect("tall pebbles");
+        let tall_pebbles = call(&mut world, anchor.clone());
+        assert!(
+            tall_pebbles["count"].as_u64().unwrap_or(0) > 0,
+            "tall painted pebbles must collide: {tall_pebbles}"
+        );
+
+        // If the scatter set replaces the pebble mesh path, previously painted pebble instances are
+        // dropped by the bake and must not be counted in `painted`.
+        let swapped = set.replace("rocks/pebble.glb", "rocks/pebble_v2.glb");
+        std::fs::write(root.join("maps/arena.scatter.ron"), swapped).expect("swapped set");
+        let mut swapped_params = params(anchor);
+        swapped_params["extents"]["rocks/pebble_v2.glb"] = json!({ "footprint": [0.4, 0.4], "height": 0.3 });
+        let after_swap = scatter_colliders(&mut world, &swapped_params).expect("bake swapped");
+        assert_eq!(after_swap["painted"].as_u64(), Some(0), "{after_swap}");
+        assert_eq!(after_swap["count"].as_u64(), Some(0), "{after_swap}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

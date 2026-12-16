@@ -63,7 +63,7 @@ struct Meta {
 
 /// A median input margin above this many ticks for five calm seconds moves a rollback seat's
 /// clock back by one tick (the seat runs further ahead than its inputs need).
-const SYNC_MEDIAN_HIGH_TICKS: i64 = 2;
+pub(super) const SYNC_MEDIAN_HIGH_TICKS: i64 = 2;
 
 fn peer(seat: SeatId) -> PeerId {
     PeerId(u32::from(seat.0))
@@ -109,6 +109,10 @@ pub struct RollbackRunner<G: NetGame, S> {
     /// The host tick of the last feedback record acted on.
     feedback_tick: Option<u64>,
     calm_since_ms: Option<u64>,
+    /// Whether the seat steers a lead of its own ([`LockstepConfig::rollback_seat_lead`]), and
+    /// the lead it stamped with at the last feedback acted on.
+    seat_lead_steered: bool,
+    seat_lead: u16,
 }
 
 impl<G: NetGame, S> std::fmt::Debug for RollbackRunner<G, S> {
@@ -146,6 +150,8 @@ impl<G: NetGame, S: RollbackGame<G::Input>> RollbackRunner<G, S> {
             changed_at_ms: None,
             feedback_tick: None,
             calm_since_ms: None,
+            seat_lead_steered: config.rollback_seat_lead_on(),
+            seat_lead: 0,
         }
     }
 
@@ -198,8 +204,10 @@ impl<G: NetGame, S: RollbackGame<G::Input>> RollbackRunner<G, S> {
     /// margin below zero moves the clock ahead at once by the deficit, one above
     /// `SYNC_MEDIAN_HIGH_TICKS` for five calm seconds moves it back by one tick. After a change the
     /// records of one feedback window, still measured under the old clock, are not acted on. The
-    /// late tail is the host's hold's job. Every seat aligned to the host's frame clock is every
-    /// seat equally ahead of the others: the frame advantage stays balanced.
+    /// late tail is the host's hold's job. With a seat lead ([`LockstepConfig::rollback_seat_lead`])
+    /// a lead change counts as a change, and the clock moves back only once the lead is zero.
+    /// Every seat aligned to the host's frame clock is every seat equally ahead of the others: the
+    /// frame advantage stays balanced.
     fn sync_clock(&mut self, seat: &LockstepSeat<G>, now_ms: u64) {
         let Some(fb) = seat.link_feedback().copied() else {
             return;
@@ -208,6 +216,14 @@ impl<G: NetGame, S: RollbackGame<G::Input>> RollbackRunner<G, S> {
             return;
         }
         self.feedback_tick = Some(fb.server_tick);
+        // A seat lead change moves the margins like a clock change: the next window still
+        // measures the old lead.
+        if self.seat_lead_steered && seat.extra_lead_ticks() != self.seat_lead {
+            self.seat_lead = seat.extra_lead_ticks();
+            self.changed_at_ms = Some(now_ms);
+            self.calm_since_ms = None;
+            return;
+        }
         if self
             .changed_at_ms
             .is_some_and(|at| now_ms.saturating_sub(at) < FEEDBACK_WINDOW_MS)
@@ -220,7 +236,8 @@ impl<G: NetGame, S: RollbackGame<G::Input>> RollbackRunner<G, S> {
         if median < 0 {
             self.clock_lead = (self.clock_lead - median).min(bound);
             self.calm_since_ms = None;
-        } else if median > SYNC_MEDIAN_HIGH_TICKS {
+        } else if median > SYNC_MEDIAN_HIGH_TICKS && self.seat_lead == 0 {
+            // A seat lead, the costlier of the two, is lowered first (by the seat).
             let since = *self.calm_since_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) >= LEAD_CALM_MS {
                 self.clock_lead = (self.clock_lead - 1).max(-bound);

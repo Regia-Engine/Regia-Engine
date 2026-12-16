@@ -70,6 +70,7 @@ fn library() -> ClipLibrary {
         time: 0.5,
         name: "whoosh".into(),
         payload: None,
+        duration: None,
     });
     clips.insert(tagged);
     clips
@@ -162,7 +163,7 @@ fn describe(record: &MontageRecord) -> String {
         MontageEventKind::Section { from, to } => format!("section {from}->{to}"),
         MontageEventKind::Notify { name, .. } => format!("notify {name}"),
         MontageEventKind::WindowBegin { name, .. } => format!("begin {name}"),
-        MontageEventKind::WindowEnd { name } => format!("end {name}"),
+        MontageEventKind::WindowEnd { name, .. } => format!("end {name}"),
         MontageEventKind::BranchPoint { name } => format!("branch {name}"),
         MontageEventKind::BlendingOut { interrupted } => format!("blend_out {interrupted}"),
         MontageEventKind::Ended { interrupted } => format!("ended {interrupted}"),
@@ -1007,4 +1008,40 @@ fn montage_frame_counts_the_spec_budget_scene() {
         let micros = started.elapsed().as_micros() / u128::from(steps);
         eprintln!("montage stage {micros} us/frame over {steps} fixed steps");
     }
+}
+
+#[test]
+fn a_stop_inside_a_window_ends_it_interrupted_and_a_passed_edge_does_not() {
+    let window_ends = |events: &[MontageRecord]| -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|r| match &r.kind {
+                MontageEventKind::WindowEnd { interrupted, .. } => Some(*interrupted),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut m = combo();
+    m.notifies.push(MontageNotify {
+        follow: None,
+        name: "armor".into(),
+        time: 0.1,
+        duration: 0.3,
+        payload: None,
+        branch: false,
+    });
+    let m = Arc::new(m);
+
+    let mut rig = Rig::new();
+    rig.player.play(m.clone(), PlayOptions::default());
+    rig.step(0.2);
+    assert_eq!(rig.player.stop(None, Some(0.0)), 1);
+    rig.step(0.1);
+    assert_eq!(window_ends(&rig.events), [true], "{:?}", rig.kinds());
+
+    let mut rig = Rig::new();
+    rig.player.play(m, PlayOptions::default());
+    rig.step(0.2);
+    rig.step(0.3);
+    assert_eq!(window_ends(&rig.events), [false], "{:?}", rig.kinds());
 }

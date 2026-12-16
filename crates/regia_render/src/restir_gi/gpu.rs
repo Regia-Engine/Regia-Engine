@@ -15,6 +15,7 @@ use crate::frame_work::counted::*;
 pub(crate) const SOURCE: &str = concat!(
     "enable wgpu_ray_query;\n",
     "enable wgpu_ray_query_vertex_return;\n",
+    "enable f16;\n",
     include_str!("../../shaders/ddgi_common.wgsl"),
     "\n",
     include_str!("../../shaders/ddgi_sample.wgsl"),
@@ -26,7 +27,9 @@ pub(crate) const SOURCE: &str = concat!(
 
 const WORKGROUP: u32 = 8;
 const VEC4: u64 = 16;
-const RESERVOIR_BYTES: u64 = 96;
+// The packed reservoir (ADR-10164): visible/hit/object_hit/weights stay f32, the two octahedral
+// normals and the HDR radiance pack to f16. Five vec4 = 80 bytes, down from the six-vec4 96.
+const RESERVOIR_BYTES: u64 = 80;
 const INPUT_SLOTS: u64 = 3;
 const HISTORY_SLOTS: u64 = 3;
 const ACC_SLOTS: u64 = 2;
@@ -40,7 +43,7 @@ const MAP_PENDING: u8 = 0;
 const MAP_DONE: u8 = 1;
 const MAP_FAILED: u8 = 2;
 
-const _: () = assert!(RESERVOIR_BYTES == 6 * VEC4);
+const _: () = assert!(RESERVOIR_BYTES == 5 * VEC4);
 
 // Buffer labels: the same constant names the created object and its memory-report row.
 const L_PARAMS: &str = "restir gi params";
@@ -341,6 +344,9 @@ impl RestirGiGpu {
         }
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) {
             return Err(RestirGiError::Unsupported("EXPERIMENTAL_RAY_HIT_VERTEX_RETURN"));
+        }
+        if !features.contains(wgpu::Features::SHADER_F16) {
+            return Err(RestirGiError::Unsupported("SHADER_F16"));
         }
         let _span = tracing::debug_span!("restir_gi_compile").entered();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1261,7 +1267,9 @@ mod tests {
             .expect("restir_gi.wgsl parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::RAY_QUERY | naga::valid::Capabilities::RAY_HIT_VERTEX_POSITION,
+            naga::valid::Capabilities::RAY_QUERY
+                | naga::valid::Capabilities::RAY_HIT_VERTEX_POSITION
+                | naga::valid::Capabilities::SHADER_FLOAT16,
         )
         .validate(&module)
         .expect("restir_gi.wgsl validates");
@@ -1285,10 +1293,10 @@ mod tests {
     fn parameter_layouts_match_wgsl() {
         assert_eq!(size_of::<ParamsGpu>(), 160);
         assert_eq!(size_of::<DenoiseParamsGpu>(), 80);
-        assert_eq!(RESERVOIR_BYTES, 96);
+        assert_eq!(RESERVOIR_BYTES, 80);
         assert_eq!(
             RestirGiGpu::bytes_at(64, 48),
-            64 * 48 * (288 + 160) + 32 * 24 * 16
+            64 * 48 * (240 + 160) + 32 * 24 * 16
         );
     }
 }

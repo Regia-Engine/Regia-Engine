@@ -283,6 +283,18 @@ As built (2026-11-14), editor only except item 3, no format change:
    and `editor.matgraph_function_users`.
 5. **Visible swatches** are pinned: § 12.4's cap evicts only swatches of off-screen nodes.
 
+### 12.3 Preset conversion and normal-map variance (ADR-13386)
+
+The Material panel converts preset `.material.ron` files to editable `.matgraph.ron` files through
+`editor.material_convert_to_graph` (`book/agents/material-analyzer-convert.md`). Factors become
+parameters, maps become sample nodes, and unsupported inherited or shading state is reported in
+`lost`. A direct tangent-space `UnpackNormal` normal output preserves the standard surface's
+filtered normal-map variance: the generated roughness uses the existing Toksvig helper and frame
+specular-AA gate and floor. The sample is reused; no saved format changes. Normal expressions
+that explicitly blend, scale, or supply world-space normals keep their existing authored response.
+Acceptance: a converted textured material matches the preset preview for packed and occlusion-only
+ORM, masked and blended opacity, and normal/emissive maps; constant-normal graphs gain no variance term.
+
 ## 13. Graph cleanup, ignored outputs and texture defaults (ADR-13418)
 
 Editor only, no format change. Code: `crates/regia_editor/src/matgraph_editor/tidy.rs` (world commands and pure
@@ -316,3 +328,160 @@ helpers) and `agent_tidy.rs` (agent methods).
    and world position offset are never changed. Instances are refused (read-only); functions are left alone (their
    textures are the caller's). Surfaces: every sink wire on the canvas (drag, node menu "Drive output", keyboard
    connect), and `editor.matgraph_texture_defaults { slot }` after a raw `matgraph_edit { op: "output" }`.
+
+## 14. Project-wide shared material values (MAT-07, ADR-14897)
+
+Builds on the frozen `.matparams.ron` v1 and `.matgraph.ron` v7 schemas (ADR-14432) with no saved-format bump.
+
+1. **GPU uniform table (`regia_render::shared_material_params`).** One 16 KiB uniform buffer
+   (`array<vec4<f32>, 1024>`, `@group(2) @binding(9)`, within the downlevel uniform limit on all
+   platforms) holds all loaded shared parameter sets, with slot 0 reserved as `[0.0; 4]`. Each graph
+   material's uniform block appends `shared_bases: vec4<u32>` holding up to four set base offsets
+   (`MAX_SHARED_PARAM_SETS = 4`). Only dirty slot ranges upload via `queue.write_buffer` on frame
+   prepare; steady frames perform zero uploads, rebuild no pipelines or bind groups, and bump
+   `material_epoch` only when values or set bases actually change.
+2. **Compiler (`regia_matgraph::compile`).** `Node::SharedParam { set, name, ty }` resolves against
+   loaded `.matparams.ron` sets and emits `shared_params[min(material.shared_bases[set_slot] + entry_slot, 1023u)]`
+   with the matching component swizzle. Reading a fifth distinct set fails compile with a
+   binding-budget diagnostic naming the node. A set marked missing from disk compiles with each
+   entry's last known default baked as a constant literal and records a warning. Values never enter
+   shader keys (`GraphCode::key`).
+3. **Runtime registry and scopes (`regia_matgraph::shared_values`).** `SharedMaterialValues` holds
+   live sets keyed by path/name, indexed by stable `SharedSetId` / `SharedEntryId`. Unknown set or
+   entry writes return structured errors without panicking and log once per unknown name; type
+   mismatches and non-finite components are rejected. Sets carry `SharedParamScope::Project` (persists
+   across level reloads) or `SharedParamScope::Level` (reset to asset defaults when `LevelLoaded`
+   fires; levels may declare level-scoped sets via `LevelSharedParamSet`).
+4. **Editor document model and undo (`regia_editor::matgraph_editor::shared_values`).**
+   `SharedValuesEditor` opens, creates, edits, and saves `.matparams.ron` files on the editor's single
+   global `UndoStack` (with `merge_key` coalescing for default drags). Default edits push directly to
+   `SharedMaterialValues` and `RuntimeRenderer` with zero graph compiles. Renaming an entry rewrites
+   every referencing `Node::SharedParam` across open tabs and project `.matgraph.ron` files in one
+   undoable command; deleting a read entry converts every reading node into a constant node holding the
+   entry's last default in one undoable command so undo restores both the entry and every reader.
+5. **Agent surface (`book/agents/shared-material-values.md`).** Runtime: `render.shared_value_get`,
+   `render.shared_value_set`, `render.shared_value_reset`. Editor: `editor.shared_values_create`,
+   `editor.shared_values_open`, `editor.shared_values_state`, `editor.shared_values_edit`,
+   `editor.shared_values_save`, `editor.shared_value_refs`, plus `editor.matgraph_edit { op: "shared_sets" }`.
+   Interactive egui panels, node dropdown/swatch widgets, instance read-only lists, and Content Browser
+   integration ship in Part B.
+
+## 14. Material layer stacks (ADR-14904)
+
+Builds on the `.matlayer.ron` v1 and `.matgraph.ron` v7 schemas (ADR-14432) without modifying any frozen content
+format. Core composition lives in `regia_matgraph::layer_stack`, cook integration in
+`regia_asset_pipeline::matgraph_cook`, and editor document/agent helpers in
+`regia_editor::matgraph_editor::{layer_stack, agent_layers}`.
+
+1. **Reusable layer assets and stack ordering.** A material graph lists up to `MAX_MATERIAL_LAYERS` (8)
+   `MaterialLayerSlot` entries in `MaterialGraph::layers`, stored in bottom-to-top priority order. Index `0` is the
+   anchored base layer: it stays enabled, stays at index `0`, cannot be moved or displaced, and cannot be removed
+   while upper entries exist. Each slot references a project-relative `.matlayer.ron` asset and stores its own
+   display name, optional blend reference (`blend`), optional owning-graph scalar mask node (`mask_node`), scalar
+   weight in `0..=1`, enabled toggle, and per-slot parameter/texture overrides.
+2. **Scoped symbol isolation.** During stack composition, every node, parameter, texture, static switch, function,
+   and named reroute inside an active layer entry is renamed into a deterministic per-entry namespace. Parameters
+   take the canonical name `layer_<slot>__<param>` (bounded to 64 ASCII identifier characters) and textures take
+   `layer_<slot>__<texture>`. Two entries referencing the same `.matlayer.ron` asset therefore receive distinct
+   uniform slots and overrides and never interfere with each other.
+3. **Channel-by-channel stack composition.** Active entries are folded sequentially from index `0` up to the top:
+   - Index `0` initializes the eight surface channels (`base_color`, `alpha`, `metallic`, `roughness`, `normal`,
+     `occlusion`, `emissive`, `world_position_offset`).
+   - Disabled entries are omitted from the fold while preserving every field and override in the saved document.
+   - For each active upper entry (`index >= 1`), composition determines a scalar blend factor:
+     - When neither `blend` nor `mask_node` is set and `weight == 1.0`, the entry overwrites the accumulated surface
+       channels completely (channels left unwired by the replacing layer reset to their surface contract defaults).
+     - Otherwise, an optional blend function (inline in `graph.functions` or a project-relative `.matfunc.ron`
+       asset, which may declare `below_<slot>`, `layer_<slot>`, `mask`, or `weight` inputs and returns `alpha` or a
+       single `Float` output), optional `mask_node`, and scalar `weight` are combined and clamped via `Saturate` to
+       `[0, 1]`. Each surface channel referenced by either side is interpolated with `Lerp`, and `normal` is
+       renormalized (`Normalize`) after linear interpolation rather than left unnormalized.
+   - Unused surface channels across all active entries remain unwired so vertex-offset or normal passes are not
+     emitted unnecessarily.
+4. **Shared surface inputs.** Any surface channel wired on the owning graph's `output` acts as a shared input
+   delivered to every layer in the stack. A layer reads a shared channel with `Node::Input("<slot>")` (falling back
+   to that channel's surface contract default when the owning graph leaves it unwired); layers without `Node::Input`
+   nodes are unaffected.
+5. **Limits, error handling, and previews.** Composition enforces at most 8 entries, checks total texture bindings
+   against `GRAPH_TEXTURE_SLOTS` (7) and parameter slots against `MAX_PARAMS` (15) entry-by-entry (naming the entry
+   that crosses the cap), rejects layers with zero wired outputs (falling back to entry `0` in full preview while
+   reporting diagnostics), and skips missing upper `.matlayer.ron` files with a warning in lenient editor mode.
+   `LayerPreviewMode` supports `Full`, `Solo(index)` (composing only entry `index`, matching standalone
+   `layer_to_standalone_graph`), and `Mask(index)` (routing entry `index`'s clamped blend alpha as unlit grayscale).
+6. **Instances and shader permutations.** Because `.matinst.ron` v3 carries `params`, `textures`, and `switches`,
+   an instance of a stacked material overrides any layer's exposed `layer_<slot>__<param>` parameter or
+   `layer_<slot>__<texture>` texture without altering the compiled shader key or permutation hash. Structural stack
+   edits (add, remove, move, toggle, asset swap) live on `.matgraph.ron` v7 and report `permutation_changed`.
+7. **Editor agent surface.** `editor.matgraph_stack_get` inspects the stack, resolved symbol names, binding counts,
+   and diagnostics; `editor.matgraph_stack_edit { op: "add" | "remove" | "move" | "set", ... }` performs one
+   undoable stack edit on the editor's single global undo stack; `editor.matgraph_preview` adds `solo` and `mask`
+   parameters. Error codes: `matgraph_layer_refused`, `matgraph_layer_preview_invalid`.
+8. **The stack section of the details column (ADR-15152).** A graph tab, and an instance tab whose parent has a
+   stack, shows a "Layer stack" section under the preview. It is drawn by
+   `regia_editor::matgraph_editor::layer_panel` and reads one composed stack per document revision (no composition
+   or file read on a frame that changes nothing).
+   - Rows run top to bottom, so the row drawn first is the entry that wins where layers overlap; entry `0` is drawn
+     last and labelled as the base. Each row has a thumbnail of the entry alone (its solo surface on the preview
+     sphere, rendered on the preview thread once per document change; none without a GPU device), a drag handle, a visibility checkbox, the selectable entry name, a
+     "missing layer" marker when its asset cannot be read, and Up, Down and Remove buttons. The base row has no drag
+     handle, and its visibility, Up, Down and Remove controls are disabled (Remove is enabled when the base is the
+     only entry). A row dropped onto entry `0`, or entry `0` dragged anywhere, changes nothing and says nothing.
+   - The Add row takes a project-relative `.matlayer.ron` path. Add inserts above the selected entry (on top when
+     nothing is selected; as the base when the stack is empty) and is disabled, with a hover reason, at eight
+     entries.
+   - The selected entry shows its name, layer asset, blend, mask node and weight fields (the base shows name and
+     asset only) and a parameter group named after the entry: each parameter and texture the layer declares, with
+     an override toggle and a typed value. Values are stored on that entry, so two entries of one layer asset keep
+     separate values.
+   - The preview row offers "Full stack", "Solo" (the entry's own surface) and "Show mask" (the entry's blend
+     alpha as grayscale; not on the base). The mode is view state that picks the graph the preview thread renders;
+     it returns to the full stack when its entry is removed. While a new image compiles, the last good image stays
+     up with a "compiling" marker.
+   - A "New shader" badge shows after an edit that changed the compiled shader key (a structural edit on the graph);
+     a parameter override, on a graph entry or on an instance, leaves the key and the badge alone.
+   - On an instance tab the rows are read-only structure (no drag, Add, Remove or reorder: structure lives on the
+     parent). The selected entry's parameters show as inherited or overridden by the instance
+     (`layer_<slot>__<param>`); "Reset layer" clears that entry's instance overrides and "Reset stack to parent"
+     clears every layer override of the instance, each as one undo step.
+   - Every change is one command on the editor's global undo stack; weight and value drags coalesce per field.
+     Selection, the preview mode and text drafts never touch the stack. Every control has an accessible name and a
+     `tr!` key, colors come from theme tokens, and the section's draw carries the `matgraph_layer_stack_panel` span.
+   - Agent twins: the rows and fields are `editor.matgraph_stack_edit` (`add`, `remove`, `move`, `set`), the list is
+     `editor.matgraph_stack_get`, the preview modes are `editor.matgraph_preview { solo | mask }`, and instance
+     overrides and resets are `editor.matgraph_instance_set` with the scoped names.
+
+
+## 14. Hold-letter placement (MAT-17, ADR-14367)
+
+The Material Graph toolbar offers a four-entry session map from ASCII letters to constant,
+add, multiply and texture-sample nodes. Defaults: V → Float, A → Add, M → Mul, T → Sample.
+Rebinding a letter reassigns it and leaves its former kind unbound. Hold exactly one mapped
+letter without modifiers and primary-click empty canvas to add its node at the inverse-
+transformed pointer position. Nodes, wires, frame grips, popups, focused controls and read-only
+instances do not take this gesture. Placement is the existing search-add command, one step
+on the global undo stack. Bindings are tab session settings, off undo and not serialized.
+`editor.matgraph_key_click { key?, kind?, at? }` reads/rebinds the map or performs placement.
+The existing node palette remains the keyboard placement route.
+
+## 16. Layered arrangement and nested frames (MAT-04, MAT-12)
+
+The shared graph kit accepts node bounds, directed connections and a pinned-node set.
+Arrange uses the current selection, or all nodes when selection is empty. Sources precede
+consumers in columns. Strongly connected nodes share a column; disconnected nodes still
+receive stable slots. Stable ID order breaks ties, with old vertical positions preserving
+reading order. Column width and row height include node bounds and positive gaps. The
+operation preserves unselected nodes, frame rectangles and nodes inside pinned frames.
+Each host applies all changed node positions as one command on the global undo stack.
+The algorithm runs on request, not every frame, and bounds interactive graph size.
+
+A frame contains another frame when both of the child's corners are inside the parent's
+bounds and their rectangles differ. Membership is captured before a move. A parent move
+translates all contained frames and nodes once, including nodes in several nested frames.
+Resizing changes bounds without carrying contents. Pins prevent frame drags and protect
+contents during arrangement; pins are session view state, not saved content.
+
+Material frames expose a theme palette and numeric sRGB channel controls with accessible
+names and keyboard editing. The existing sidecar v2 `color` field saves the selected tint;
+no field or version changes. Nesting is inferred from existing bounds, not a saved parent ID.
+The existing annotation method sets tint and moves nested frames; the shared graph method
+adds `auto_arrange`. Arrangement preserves pins and all frame metadata.

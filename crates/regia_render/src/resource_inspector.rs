@@ -597,6 +597,470 @@ impl Texels {
     }
 }
 
+/// Bytes of one texel in the downsampled preview target (`Rgba32Float`).
+pub const PREVIEW_STAGING_BPP: u32 = 16;
+
+/// A mip read for a preview: the texels that were staged, and the original mip size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewRead {
+    /// Staged texels. A downsampled preview is `Rgba32Float` at the fitted size.
+    pub texels: Texels,
+    /// Width of the source mip, before fitting.
+    pub source_width: u32,
+    /// Height of the source mip, before fitting.
+    pub source_height: u32,
+    /// Width of the buffer copied back to the CPU.
+    pub staging_width: u32,
+    /// Height of the buffer copied back to the CPU.
+    pub staging_height: u32,
+    /// Padded byte size of that CPU copy.
+    pub staging_bytes: u64,
+}
+
+/// Fitted size of a `width` by `height` mip: the same aspect, the longer side at most
+/// `max_edge`, and both sides at least 1. `max_edge` of 0 is treated as 1.
+#[must_use]
+pub fn fitted_preview_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let max_edge = max_edge.max(1);
+    let width = width.max(1);
+    let height = height.max(1);
+    let long = width.max(height);
+    if long <= max_edge {
+        return (width, height);
+    }
+    let scale = |side: u32| ((u64::from(side) * u64::from(max_edge)) / u64::from(long)).max(1) as u32;
+    (scale(width), scale(height))
+}
+
+/// Padded bytes of the CPU staging copy for a preview of one mip.
+///
+/// A mip that already fits in `max_edge` is staged at `source_bpp`. A larger mip is point-sampled
+/// on the GPU into an `Rgba32Float` target ([`PREVIEW_STAGING_BPP`]) and only that target is staged.
+#[must_use]
+pub fn preview_staging_footprint(width: u32, height: u32, max_edge: u32, source_bpp: u32) -> u64 {
+    let width = width.max(1);
+    let height = height.max(1);
+    let (fitted_w, fitted_h) = fitted_preview_size(width, height, max_edge);
+    let bpp = if fitted_w == width && fitted_h == height {
+        source_bpp.max(1)
+    } else {
+        PREVIEW_STAGING_BPP
+    };
+    let row = u64::from(fitted_w) * u64::from(bpp);
+    let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let padded = row.div_ceil(align) * align;
+    padded * u64::from(fitted_h)
+}
+
+const PREVIEW_COLOR_WGSL: &str = r#"
+struct Params {
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: Params;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let dx = u32(in.pos.x);
+    let dy = u32(in.pos.y);
+    let sx = dx * params.src_w / max(params.dst_w, 1u);
+    let sy = dy * params.src_h / max(params.dst_h, 1u);
+    return textureLoad(src_tex, vec2<i32>(i32(sx), i32(sy)), 0);
+}
+"#;
+
+const PREVIEW_DEPTH_WGSL: &str = r#"
+struct Params {
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+@group(0) @binding(0) var src_tex: texture_depth_2d;
+@group(0) @binding(1) var<uniform> params: Params;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let dx = u32(in.pos.x);
+    let dy = u32(in.pos.y);
+    let sx = dx * params.src_w / max(params.dst_w, 1u);
+    let sy = dy * params.src_h / max(params.dst_h, 1u);
+    let depth = textureLoad(src_tex, vec2<i32>(i32(sx), i32(sy)), 0);
+    return vec4<f32>(depth, depth, depth, 1.0);
+}
+"#;
+
+/// Reads a preview of mip `mip`, layer `layer`. A mip larger than `max_edge` is point-sampled on
+/// the GPU first, so the CPU staging copy stays the fitted size.
+///
+/// **Blocking**: it submits GPU work and waits. Call it on a request, not every frame.
+///
+/// # Errors
+///
+/// [`InspectError`]. A mip that does not fit and has no sampleable layout is
+/// [`InspectError::FormatUnsupported`] instead of staging the whole mip.
+#[tracing::instrument(skip(device))]
+pub fn read_texels_preview(
+    device: &RenderDevice,
+    label: &str,
+    mip: u32,
+    layer: u32,
+    max_edge: u32,
+) -> Result<PreviewRead, InspectError> {
+    let (texture, info) = resolve(label)?;
+    let layout = Layout::of(texture.format()).ok_or_else(|| {
+        InspectError::FormatUnsupported(format!("`{label}` is {}: no reader for this format", info.format))
+    })?;
+    if mip >= info.mips {
+        return Err(InspectError::OutOfRange(format!(
+            "`{label}` has {} mips, asked for mip {mip}",
+            info.mips
+        )));
+    }
+    let depth_at_mip = if info.kind == ResourceKind::Texture3d {
+        (info.layers >> mip).max(1)
+    } else {
+        info.layers
+    };
+    if layer >= depth_at_mip {
+        return Err(InspectError::OutOfRange(format!(
+            "`{label}` mip {mip} has {depth_at_mip} layers, asked for layer {layer}",
+        )));
+    }
+    let width = (info.width >> mip).max(1);
+    let height = (info.height >> mip).max(1);
+    let (fitted_w, fitted_h) = fitted_preview_size(width, height, max_edge);
+    let staging_bytes = preview_staging_footprint(width, height, max_edge, layout.texel_bytes());
+    if fitted_w == width && fitted_h == height {
+        let raw = read_subresource(device, &texture, mip, layer, width, height, layout)?;
+        let (channels, values) = decode_texels(layout, &raw);
+        return Ok(PreviewRead {
+            texels: Texels {
+                width,
+                height,
+                channels,
+                values,
+            },
+            source_width: width,
+            source_height: height,
+            staging_width: width,
+            staging_height: height,
+            staging_bytes,
+        });
+    }
+    let depth = texture.format() == wgpu::TextureFormat::Depth32Float;
+    let sampled = preview_sample_source(device, &texture, mip, layer, width, height, depth)?;
+    let dest = blit_preview(device, &sampled, width, height, fitted_w, fitted_h, depth)?;
+    let raw = read_subresource(device, &dest, 0, 0, fitted_w, fitted_h, Layout::Float32(4))?;
+    let (channels, values) = decode_texels(Layout::Float32(4), &raw);
+    Ok(PreviewRead {
+        texels: Texels {
+            width: fitted_w,
+            height: fitted_h,
+            channels,
+            values,
+        },
+        source_width: width,
+        source_height: height,
+        staging_width: fitted_w,
+        staging_height: fitted_h,
+        staging_bytes,
+    })
+}
+
+struct SampleSource {
+    texture: wgpu::Texture,
+    view_mip: u32,
+    view_layer: u32,
+}
+
+/// A 2D view the preview shader can `textureLoad`. A texture that is already sampleable is viewed
+/// in place. Anything else is copied, on the GPU, into a one-mip sampleable texture. That copy is
+/// not a CPU staging buffer.
+fn preview_sample_source(
+    device: &RenderDevice,
+    texture: &wgpu::Texture,
+    mip: u32,
+    layer: u32,
+    width: u32,
+    height: u32,
+    depth: bool,
+) -> Result<SampleSource, InspectError> {
+    let can_view = texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && texture.dimension() == wgpu::TextureDimension::D2;
+    if can_view {
+        return Ok(SampleSource {
+            texture: texture.clone(),
+            view_mip: mip,
+            view_layer: layer,
+        });
+    }
+    let temp = device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("resource preview sample"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: texture.format(),
+        usage: wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let aspect = if depth {
+        wgpu::TextureAspect::DepthOnly
+    } else {
+        wgpu::TextureAspect::All
+    };
+    let mut encoder = device
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("resource preview copy"),
+        });
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: mip,
+            origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+            aspect,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: &temp,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect,
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    device.queue.submit([encoder.finish()]);
+    Ok(SampleSource {
+        texture: temp,
+        view_mip: 0,
+        view_layer: 0,
+    })
+}
+
+fn blit_preview(
+    device: &RenderDevice,
+    source: &SampleSource,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    depth: bool,
+) -> Result<wgpu::Texture, InspectError> {
+    let readback = InspectError::Readback;
+    let uniform_size = std::num::NonZeroU64::new(16).ok_or_else(|| readback("uniform size".into()))?;
+    let source_view = source.texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("resource preview source"),
+        format: Some(source.texture.format()),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+        aspect: if depth {
+            wgpu::TextureAspect::DepthOnly
+        } else {
+            wgpu::TextureAspect::All
+        },
+        base_mip_level: source.view_mip,
+        mip_level_count: Some(1),
+        base_array_layer: source.view_layer,
+        array_layer_count: Some(1),
+    });
+    let dest = device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("resource preview target"),
+        size: wgpu::Extent3d {
+            width: dst_w,
+            height: dst_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let dest_view = dest.create_view(&wgpu::TextureViewDescriptor::default());
+    let params = {
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&src_w.to_le_bytes());
+        bytes[4..8].copy_from_slice(&src_h.to_le_bytes());
+        bytes[8..12].copy_from_slice(&dst_w.to_le_bytes());
+        bytes[12..16].copy_from_slice(&dst_h.to_le_bytes());
+        bytes
+    };
+    let uniform = device.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("resource preview params"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    device.queue.write_buffer(&uniform, 0, &params);
+    let sample_type = if depth {
+        wgpu::TextureSampleType::Depth
+    } else {
+        wgpu::TextureSampleType::Float { filterable: false }
+    };
+    let bind_layout = device
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("resource preview blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(uniform_size),
+                    },
+                    count: None,
+                },
+            ],
+        });
+    let bind = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("resource preview blit"),
+        layout: &bind_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&source_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: Some(uniform_size),
+                }),
+            },
+        ],
+    });
+    let shader = if depth {
+        PREVIEW_DEPTH_WGSL
+    } else {
+        PREVIEW_COLOR_WGSL
+    };
+    let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("resource preview blit"),
+        source: wgpu::ShaderSource::Wgsl(shader.into()),
+    });
+    let pipeline_layout = device
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("resource preview blit"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+    let pipeline = crate::device::TrackedDevice::observe(&device.device).create_render_pipeline(
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("resource preview blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::cache_for(&device.device).as_deref(),
+        },
+    );
+    let mut encoder = device
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("resource preview blit"),
+        });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("resource preview blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dest_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    device.queue.submit([encoder.finish()]);
+    Ok(dest)
+}
+
 /// Reads mip `mip`, layer (or depth slice) `layer` of the target labelled `label` back from the
 /// GPU as floats ([`Texels`]): the editor's resource preview. The same copy as [`dump_resource`],
 /// without the file encoding.
@@ -1038,5 +1502,22 @@ mod tests {
         let mut buf = vec![0; reader.output_buffer_size().expect("size")];
         reader.next_frame(&mut buf).expect("frame");
         assert_eq!(&buf[..4], &[30, 20, 10, 255]);
+    }
+
+    /// A 4096×2160 mip previewed at 256 stages the fitted `Rgba32Float` target, not the whole mip.
+    #[test]
+    fn whole_mip_preview_staging_is_bounded_by_preview_max() {
+        let (dw, dh) = fitted_preview_size(4096, 2160, 256);
+        assert_eq!((dw, dh), (256, 135));
+        assert!(dw <= 256 && dh <= 256);
+        let staged = preview_staging_footprint(4096, 2160, 256, 4);
+        let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let full_row = u64::from(4096u32) * 4;
+        let full_bytes = full_row.div_ceil(align) * align * u64::from(2160u32);
+        assert!(staged < full_bytes, "{staged} vs {full_bytes}");
+        assert_eq!(staged, 552_960);
+        let small = preview_staging_footprint(64, 32, 256, 4);
+        let small_row = 64u64 * 4;
+        assert_eq!(small, small_row.div_ceil(align) * align * 32);
     }
 }

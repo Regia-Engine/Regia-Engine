@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regia_app::prelude::{Res, Time};
+use regia_app::prelude::{Res, Resource, Time, bevy_ecs};
 use regia_core::log::civil_date_time;
 
 use crate::services::OsInfo;
@@ -47,19 +47,100 @@ pub struct BuildInfo {
 impl BuildInfo {
     /// Compile-time build identity. Overridable through `REGIA_BUILD_VERSION`,
     /// `REGIA_GIT_HASH` and `REGIA_BUILD_PROFILE` (set in `.cargo/config.toml` or a build
-    /// script, e.g. from the `git rev-parse` value `regia package` already records).
+    /// script, e.g. from the `git rev-parse` value `regia package` already records; `regia
+    /// build-env` prints them).
+    ///
+    /// A field none of those set is taken from the game's [`GameBuild`] once
+    /// [`register_game_build`] has run (`regia::build_info!()`): the game's own crate version
+    /// instead of the engine's. Without one the version falls back to the engine version.
     pub fn detect() -> Self {
+        Self::from_parts(
+            EngineBuild {
+                version: option_env!("REGIA_BUILD_VERSION"),
+                git_hash: option_env!("REGIA_GIT_HASH"),
+                profile: option_env!("REGIA_BUILD_PROFILE"),
+            },
+            GAME_BUILD.get(),
+        )
+    }
+
+    /// The identity from the engine's compile-time values, each one the engine left unset filled
+    /// from `game`.
+    fn from_parts(engine: EngineBuild, game: Option<&GameBuild>) -> Self {
+        let version = engine
+            .version
+            .or_else(|| game.map(|game| game.build_version.unwrap_or(game.crate_version)))
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let git_hash = engine
+            .git_hash
+            .or_else(|| game.and_then(|game| game.git_hash))
+            .unwrap_or("unknown");
+        let profile = engine
+            .profile
+            .or_else(|| game.and_then(|game| game.profile))
+            .unwrap_or(if cfg!(debug_assertions) { "dev" } else { "shipping" });
         Self {
-            version: option_env!("REGIA_BUILD_VERSION")
-                .unwrap_or(env!("CARGO_PKG_VERSION"))
-                .to_owned(),
-            git_hash: option_env!("REGIA_GIT_HASH").unwrap_or("unknown").to_owned(),
-            profile: option_env!("REGIA_BUILD_PROFILE")
-                .unwrap_or(if cfg!(debug_assertions) { "dev" } else { "shipping" })
-                .to_owned(),
+            version: version.to_owned(),
+            git_hash: git_hash.to_owned(),
+            profile: profile.to_owned(),
             engine: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
+}
+
+/// The build-identity variables as the engine crate saw them at compile time (`None`: unset).
+#[derive(Debug, Clone, Copy, Default)]
+struct EngineBuild {
+    version: Option<&'static str>,
+    git_hash: Option<&'static str>,
+    profile: Option<&'static str>,
+}
+
+/// The game crate's own build identity, read where `regia::build_info!()` expands: in the game
+/// crate, so `crate_version` is the game's `CARGO_PKG_VERSION`, and a `cargo:rustc-env` line of
+/// the game's build script reaches the `option_env!` fields too (such a line sets the variable for
+/// the game crate only, never for the engine crates).
+///
+/// [`BuildInfo::detect`] uses it for every field the engine's compile-time variables leave unset.
+/// `REGIA_GIT_HASH` still needs `regia build-env` (or `regia package`, or the game's build
+/// script): no crate can read its own commit without one of them.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameBuild {
+    /// The game crate's name (`CARGO_CRATE_NAME`).
+    pub crate_name: &'static str,
+    /// The game crate's version (`CARGO_PKG_VERSION`).
+    pub crate_version: &'static str,
+    /// `REGIA_BUILD_VERSION` in the game crate, when set.
+    pub build_version: Option<&'static str>,
+    /// `REGIA_GIT_HASH` in the game crate, when set.
+    pub git_hash: Option<&'static str>,
+    /// `REGIA_BUILD_PROFILE` in the game crate, when set.
+    pub profile: Option<&'static str>,
+}
+
+static GAME_BUILD: OnceLock<GameBuild> = OnceLock::new();
+
+/// Records the game's build identity for [`BuildInfo::detect`] and refreshes the crash context's
+/// build identity when it is still the detected one (a host's own [`configure`] value stays).
+/// The first registration wins; returns whether this one was recorded.
+///
+/// `regia::DefaultPlugins` calls this with the [`GameBuild`] resource a game inserted
+/// (`app.insert_resource(regia::build_info!())`); a game may also call it from `main`.
+pub fn register_game_build(game: GameBuild) -> bool {
+    let before = BuildInfo::detect();
+    if GAME_BUILD.set(game).is_err() {
+        return GAME_BUILD.get() == Some(&game);
+    }
+    let mut ctx = context().lock().unwrap_or_else(PoisonError::into_inner);
+    if ctx.build_info == before {
+        ctx.build_info = BuildInfo::detect();
+    }
+    true
+}
+
+/// The [`GameBuild`] [`register_game_build`] recorded, if any.
+pub fn game_build() -> Option<GameBuild> {
+    GAME_BUILD.get().copied()
 }
 
 /// A pending crash report on disk.
@@ -172,6 +253,8 @@ pub fn install_panic_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Read the account names now: a report written from the hook then reads no environment.
+    let _ = regia_core::privacy::account_names();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         write_crash_report(info);
@@ -347,6 +430,9 @@ fn report_alloc_failure_once(layout: std::alloc::Layout) {
 /// with [`install_panic_hook`]. Returns whether the engine's hook was set. Only has an effect when
 /// a `TaggingAllocator` or [`ReportingAllocator`] is the global allocator.
 pub fn install_alloc_failure_report() -> bool {
+    // Read the account names now: the hook runs inside the allocator and must not read the
+    // environment.
+    let _ = regia_core::privacy::account_names();
     regia_core::memory::set_alloc_failure_hook_if_unset(report_alloc_failure_once)
 }
 
@@ -525,18 +611,29 @@ struct ReportParts<'a> {
     sections: &'a str,
 }
 
-/// What a crash report keeps of one field: the text through `regia_core::privacy::scrub_report`
-/// (home folder to `~`, secrets to `[redacted]`, email addresses to `[email]`). Every field of a
-/// report goes through this one function, so a panic message, a source path in the location or a
-/// backtrace frame, a GPU string or a registered section can no more carry a user name or a token
-/// than a log line can (ADR-3285).
+/// What a crash report keeps of one field: the text through `regia_core::privacy::scrub_crash`
+/// (secrets the game registered with `add_secret` and long hex keys to `[redacted]`, home folder
+/// to `~`, `password=` values to `[redacted]`, email addresses to `[email]`, the account name as a
+/// folder to `[user]`). Every field of a report goes through the same scrub, so a panic message, a
+/// source path in the location or a backtrace frame, a GPU string or a registered section can no
+/// more carry a user name or a token than a log line can (ADR-3285, ADR-14441). Waits at most
+/// 50 ms for the secret registry, then fails closed (every word of twelve or more characters with
+/// a digit hidden). A field never gains the `[registry busy]` line: that line belongs once at the
+/// end of a whole report, and a field may be a file name or an upload header.
 pub fn scrub_field(text: &str) -> String {
-    regia_core::privacy::scrub_report(text)
+    regia_core::privacy::crash_snapshot().scrub(text)
 }
 
-/// Renders the report body, every field through [`scrub_field`]. Never panics.
+/// Renders the report body, every field through one snapshot of the secret registry (one bounded
+/// wait per report, not per field). When the registry stayed locked the fields are scrubbed
+/// fail-closed and the report ends with a `[registry busy]` line. Never panics.
 fn format_report(parts: &ReportParts<'_>) -> String {
-    format_report_with(parts, &scrub_field)
+    let snapshot = regia_core::privacy::crash_snapshot();
+    let mut text = format_report_with(parts, &|field| snapshot.scrub(field));
+    if !snapshot.is_complete() {
+        let _ = writeln!(text, "{}", regia_core::privacy::REGISTRY_BUSY);
+    }
+    text
 }
 
 /// [`format_report`] with the field scrubber injected (tests plant a home folder of their own).
@@ -915,6 +1012,64 @@ mod tests {
         assert_eq!(info.git_hash, "unknown");
     }
 
+    fn game(crate_version: &'static str) -> GameBuild {
+        GameBuild {
+            crate_name: "partner_game",
+            crate_version,
+            build_version: None,
+            git_hash: None,
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn game_build_fills_the_version_the_engine_left_unset() {
+        let build = BuildInfo::from_parts(EngineBuild::default(), Some(&game("4.2.0")));
+        assert_eq!(build.version, "4.2.0");
+        assert_eq!(build.git_hash, "unknown");
+        assert_eq!(build.engine, env!("CARGO_PKG_VERSION"));
+        let os = OsInfo::unknown();
+        let text = format_report(&ReportParts {
+            headline: "panic",
+            sections: "",
+            unix_ms: 1,
+            message: "boom",
+            location: "src/main.rs:1:1",
+            backtrace: "",
+            build: &build,
+            os: &os,
+            gpu: "",
+            frame: 0,
+            active_level: "",
+            recent: &[],
+        });
+        assert!(text.contains("  version: 4.2.0\n"), "{text}");
+        assert!(!text.contains("  version: unknown"), "{text}");
+    }
+
+    #[test]
+    fn game_build_env_values_fill_and_engine_values_win() {
+        let mut from_game = game("4.2.0");
+        from_game.build_version = Some("4.2.0-rc1");
+        from_game.git_hash = Some("abc1234");
+        from_game.profile = Some("shipping");
+        let filled = BuildInfo::from_parts(EngineBuild::default(), Some(&from_game));
+        assert_eq!(filled.version, "4.2.0-rc1");
+        assert_eq!(filled.git_hash, "abc1234");
+        assert_eq!(filled.profile, "shipping");
+        let engine = EngineBuild {
+            version: Some("9.9.9"),
+            git_hash: Some("fedcba9"),
+            profile: Some("release"),
+        };
+        let kept = BuildInfo::from_parts(engine, Some(&from_game));
+        assert_eq!(kept.version, "9.9.9");
+        assert_eq!(kept.git_hash, "fedcba9");
+        assert_eq!(kept.profile, "release");
+        let none = BuildInfo::from_parts(EngineBuild::default(), None);
+        assert_eq!(none.version, env!("CARGO_PKG_VERSION"));
+    }
+
     #[test]
     fn collision_suffixes_sort_numerically() {
         let mut names = [
@@ -1007,6 +1162,62 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
         }
+    }
+
+    /// ADR-14441: a value the game registered as a secret never reaches the written report, in the
+    /// panic message, a section or a recent log line.
+    #[test]
+    fn a_registered_secret_is_redacted_in_a_written_crash_report() {
+        const SECRET: &str = "hunter2-session-abc123";
+        regia_core::privacy::add_secret(SECRET);
+        let build = BuildInfo {
+            version: "1.2.3".into(),
+            git_hash: "abc1234".into(),
+            profile: "shipping".into(),
+            engine: "0.1.0".into(),
+        };
+        let os = OsInfo {
+            os: "linux".into(),
+            version: "Arch Linux".into(),
+            device_model: "box".into(),
+            total_ram_bytes: 1024,
+            cpu_count: 8,
+            cpu_model: "test cpu".into(),
+        };
+        let recent = vec![LogRecord {
+            seq: 0,
+            unix_ms: 42,
+            level: "WARN".into(),
+            target: "partner-game::session".into(),
+            message: format!("rejoin with {SECRET} failed"),
+            context: regia_core::log::ring::LogContext::default(),
+            completeness: None,
+        }];
+        let message = format!("session {SECRET} expired");
+        let sections = format!("session:\n  id {SECRET}\n");
+        let text = format_report(&ReportParts {
+            headline: "panic",
+            sections: &sections,
+            unix_ms: 1,
+            message: &message,
+            location: "src/lib.rs:1:1",
+            backtrace: " 0: frame",
+            build: &build,
+            os: &os,
+            gpu: "",
+            frame: 1,
+            active_level: "",
+            recent: &recent,
+        });
+        let dir = tmp("registered-secret");
+        let path = write_to_dir(&dir, &text).expect("report written");
+        let written = std::fs::read_to_string(&path).expect("report read");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!written.contains(SECRET), "{written}");
+        assert!(written.contains("panic: session [redacted] expired"), "{written}");
+        assert!(written.contains("rejoin with [redacted] failed"), "{written}");
+        assert!(written.contains("id [redacted]"), "{written}");
+        assert_eq!(scrub_field(&format!("x {SECRET}")), "x [redacted]");
     }
 
     /// ADR-3285: the panic message, the location, the backtrace and every other field go through

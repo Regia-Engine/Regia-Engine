@@ -11,17 +11,19 @@
 //! GPU-driven colour pipelines are keyed by that set. A frame that turns a feature on builds (or
 //! finds in the cache) the module with that block; nothing is dropped.
 //!
-//! [`ForwardVariantMode::Full`] (every device but Adreno) composes every block on every frame,
-//! exactly the module it composed before: no define is added, so its SPIR-V is byte-identical.
-//! `REGIA_FORWARD_VARIANTS=1` turns per-frame variants on for any device (the lavapipe identity
-//! tests use it), `=0` turns them off on Adreno.
+//! Per-frame variants are the default on every device (ADR-12523): a module without the blocks
+//! a frame does not use holds fewer live values, so the GPU runs more pixels at once and the
+//! forward pass costs less, with the same pixels. [`ForwardVariantMode::Full`]
+//! (`REGIA_FORWARD_VARIANTS=0`) composes every block on every frame, the module every device
+//! but Adreno composed before: no define is added, so its SPIR-V is byte-identical.
 //!
 //! The other forward families ([`ForwardFamily`]: glass, lightmap receivers, mask decals, thin
 //! film, subsurface, OIT, material graphs, the visibility-buffer resolve) are keyed by the frame's
 //! set too (ADR-10861): each composes the frame's blocks, fitted under the Adreno ceiling of its
 //! own largest entry ([`family_extras`]). A module no caller keyed (none in a frame; the shader
-//! reload's revalidation) composes without the five ADR-10754 blocks in per-frame mode, as every
-//! Adreno module does (`settle_defs`). The guards in `tests` measure every family.
+//! reload's revalidation) composes without the five ADR-10754 blocks in per-frame mode on
+//! Adreno, as every unkeyed Adreno module does under ADR-10754, and with every block elsewhere
+//! (`settle_defs`). The guards in `tests` measure every family.
 //!
 //! The seventh block, [`ForwardExtras::PANE_TRACE`] (ADR-10861), is the transmit-add entry's pane
 //! reflection trace: it runs only with reflection occlusion on (no mobile preset), so the
@@ -167,10 +169,12 @@ pub const FORWARD_EXTRA_BLOCKS: [ForwardExtraBlock; 7] = [
 /// How a process composes the forward shader's per-frame blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardVariantMode {
-    /// Every block on every frame: the module every non-Adreno device always composed.
+    /// Every block on every frame (`REGIA_FORWARD_VARIANTS=0`): the module every non-Adreno
+    /// device composed before ADR-12523.
     Full,
-    /// Each frame composes the blocks its features use ([`ForwardExtras`]); the default on
-    /// Adreno, whose compiler fails to link the full forward shader (ADR-10754).
+    /// Each frame composes the blocks its features use ([`ForwardExtras`]); the default on every
+    /// device (ADR-12523; on Adreno since ADR-10767, whose compiler fails to link the full forward
+    /// shader, ADR-10754).
     PerFrame,
 }
 
@@ -185,28 +189,26 @@ impl ForwardVariantMode {
     }
 }
 
-/// The mode of a process whose Adreno workaround is `adreno` (ADR-1749), with
-/// [`FORWARD_VARIANTS_ENV`] set to `env` (`1`/`true` per frame, `0`/`false` full, anything else
-/// ignored).
+/// The mode of a process with [`FORWARD_VARIANTS_ENV`] set to `env`: per-frame variants on every
+/// device (ADR-12523), `0`/`false` full, anything else ignored. A module without the blocks a
+/// frame does not use has fewer live values, so its pixels cost less (the full module's pixels,
+/// byte for byte).
 #[must_use]
-pub fn forward_variant_mode_for(adreno: bool, env: Option<&str>) -> ForwardVariantMode {
+pub fn forward_variant_mode_for(env: Option<&str>) -> ForwardVariantMode {
     match env.map(str::trim) {
-        Some("1" | "true") => ForwardVariantMode::PerFrame,
         Some("0" | "false") => ForwardVariantMode::Full,
-        _ if adreno => ForwardVariantMode::PerFrame,
-        _ => ForwardVariantMode::Full,
+        _ => ForwardVariantMode::PerFrame,
     }
 }
 
-/// This process's mode: the Adreno workaround decided by the render device's adapter, and the
-/// environment (read once).
+/// This process's mode, from the environment (read once).
 #[must_use]
 pub fn forward_variant_mode() -> ForwardVariantMode {
     static ENV: OnceLock<Option<String>> = OnceLock::new();
     let env = ENV.get_or_init(|| {
         regia_core::brand::env_var_os(FORWARD_VARIANTS_ENV).and_then(|v| v.to_str().map(str::to_string))
     });
-    forward_variant_mode_for(crate::shader_workarounds::sun_shadow_pcf_only(), env.as_deref())
+    forward_variant_mode_for(env.as_deref())
 }
 
 /// Whether this process composes per-frame variants.
@@ -275,16 +277,28 @@ pub(crate) fn add_off_defs(defs: &mut HashMap<String, ShaderDefValue>, extras: F
 }
 
 /// Called for every forward module (`bindless::add_material_defs`): a keyed module keeps what
-/// [`add_extras_defs`] chose; an unkeyed one composes without [`UNKEYED_OFF`] in per-frame mode
-/// (as on Adreno: the mesh occluders stay) and with every block otherwise.
+/// [`add_extras_defs`] chose; an unkeyed one composes without [`unkeyed_off`]'s blocks.
 pub(crate) fn settle_defs(defs: &mut HashMap<String, ShaderDefValue>) {
-    if defs.remove(KEYED_MARK).is_none() && per_frame() {
-        add_off_defs(defs, ForwardExtras::ALL.without(UNKEYED_OFF));
+    if defs.remove(KEYED_MARK).is_none() {
+        let off = unkeyed_off(per_frame(), crate::shader_workarounds::sun_shadow_pcf_only());
+        add_off_defs(defs, ForwardExtras::ALL.without(off));
     }
 }
 
-/// The blocks an unkeyed forward family goes without in per-frame mode: the five ADR-10754 took
-/// out on Adreno (not the mesh occluders, which those families always had).
+/// The blocks an unkeyed forward module goes without: [`UNKEYED_OFF`] in per-frame mode on
+/// Adreno (`adreno`: the ADR-1749 workaround is on), whose compiler fails to link the full
+/// module (per ADR-10754: the mesh occluders stay); none elsewhere, so an unkeyed module off
+/// Adreno is the full module in either mode.
+pub(crate) const fn unkeyed_off(per_frame: bool, adreno: bool) -> ForwardExtras {
+    if per_frame && adreno {
+        UNKEYED_OFF
+    } else {
+        ForwardExtras::NONE
+    }
+}
+
+/// The blocks an unkeyed forward family goes without in per-frame mode on Adreno: the five
+/// ADR-10754 takes out there (not the mesh occluders, which those families always had).
 pub(crate) const UNKEYED_OFF: ForwardExtras = ForwardExtras(
     ForwardExtras::DEBUG_VIEWS.0
         | ForwardExtras::EXTRA_LIGHTS.0

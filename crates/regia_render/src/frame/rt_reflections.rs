@@ -258,6 +258,7 @@ struct RtReflectionsUniform {
     tune: [f32; 4],
     size: [u32; 4],
     counts: [u32; 4],
+    ambient_tint: [f32; 4],
 }
 
 /// The denoiser's uniform block (`DenoiseParams` in `rt_reflections_ray_query.wgsl`).
@@ -367,7 +368,8 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
                 sun_color,
                 tune,
                 size,
-                counts
+                counts,
+                ambient_tint
             }
         ),
         crate::contract_row!(
@@ -1251,6 +1253,8 @@ impl FrameRenderer {
         encoder: &mut wgpu::CommandEncoder,
         inputs: &RtReflectionsInputs<'_>,
     ) -> Option<wgpu::TextureView> {
+        // The traced sky is flat: the tint times the ambient color, without the sky gradient flag.
+        let [tint_r, tint_g, tint_b, _] = self.flat_ambient_row();
         let state = &mut self.rt_reflections;
         if !state.settings.on {
             // Not held by the graph either: nothing to enter.
@@ -1357,6 +1361,7 @@ impl FrameRenderer {
                 state.frame_seed,
                 0,
             ],
+            ambient_tint: [tint_r, tint_g, tint_b, 1.0],
         };
         state.frame_seed = state.frame_seed.wrapping_add(1);
         self.belt.write_if_changed(
@@ -1708,8 +1713,8 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_wgsl_block_size() {
-        // mat4 + 6 vec4: 16 * 4 + 6 * 16 bytes.
-        assert_eq!(size_of::<RtReflectionsUniform>(), 160);
+        // mat4 + 7 vec4: 16 * 4 + 7 * 16 bytes.
+        assert_eq!(size_of::<RtReflectionsUniform>(), 176);
         assert_eq!(size_of::<HitMaterialGpu>(), 32);
     }
 

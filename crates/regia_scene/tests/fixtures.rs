@@ -59,3 +59,34 @@ fn scene_schema_fingerprint_hashes_nested_fields() {
         "AtmospherePreset variants not hashed: {fp}"
     );
 }
+
+/// Placed effect-input records are part of the hashed scene schema (folded into v16, ADR-15125).
+///
+/// The fingerprint is field lists and variant lists, not type names. On a schema that does not
+/// list these records the `applied,orphans` list is absent and this assertion fails.
+#[test]
+fn scene_schema_fingerprint_includes_effect_input_overrides() {
+    let fp = scene_schema_fingerprint();
+    let parts: Vec<&str> = fp.split(';').collect();
+    assert!(
+        parts.contains(&"applied,orphans"),
+        "EffectInputOverrides fields missing: {fp}"
+    );
+    assert!(
+        parts.contains(&"name,kind,number,color,curve"),
+        "SavedEffectInput fields missing: {fp}"
+    );
+    assert!(
+        parts.contains(&"id,asset,overrides"),
+        "PlacedEffectCopy fields missing: {fp}"
+    );
+    assert!(
+        parts.contains(&"copies"),
+        "LevelEffectInputs fields missing: {fp}"
+    );
+    assert!(parts.contains(&"t,v"), "SavedEffectKey fields missing: {fp}");
+    assert!(
+        parts.contains(&"Float,Color,Curve"),
+        "SavedEffectInputKind variants missing: {fp}"
+    );
+}

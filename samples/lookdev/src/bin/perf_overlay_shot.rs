@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT-0
-//! `perf_overlay_shot`: the in-game performance overlay over a real DO27 map. DO27's chase
+//! `perf_overlay_shot`: the in-game performance overlay over a real partner map. A partner game's chase
 //! (`lookdev::chase`) runs through the full runtime frame with GPU timestamps on. After every
 //! frame the overlay reads that renderer ([`PerfOverlayRendererSample`]) and updates through the
 //! runtime UI. At the end the overlay is drawn over the chase's last frame, once Compact and once
 //! Detailed.
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> cargo run --release -p lookdev --features overlay \
+//! REGIA_PARTNER_CONTENT=<partner-content> cargo run --release -p lookdev --features overlay \
 //!     --bin perf_overlay_shot -- [--map switchbacks|bore_twelve] [--frames 600] [--size 2560x1440] \
 //!     [--out <dir>]
 //! ```
@@ -96,8 +96,8 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), LookdevError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let content = lookdev::do27::content_dir()
-        .ok_or_else(|| LookdevError::Config("set REGIA_DO27_CONTENT=<do27-content dir>".into()))?;
+    let content = lookdev::partner::content_dir()
+        .ok_or_else(|| LookdevError::Config("set REGIA_PARTNER_CONTENT=<partner-content dir>".into()))?;
     let planet = match value(&args, "--map") {
         Some("bore_twelve") => Planet::Europa,
         _ => Planet::Mars,

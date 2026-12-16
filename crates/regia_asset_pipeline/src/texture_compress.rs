@@ -563,7 +563,7 @@ pub(crate) fn cook_ktx2_astc_as(
 }
 
 /// The ASTC block the Android cook uses for a `width`×`height` texture of `usage` at
-/// `quality`, chosen by measurement (`examples/astc_survey.rs`, DO27's terrain layer sets at
+/// `quality`, chosen by measurement (`examples/astc_survey.rs`, a partner game's terrain layer sets at
 /// the mobile tiers' first sampled level; numbers in `docs/specs/12-assets.md` § 7.1):
 ///
 /// - [`TextureCookQuality::High`] (the default): 4×4 for every usage. At the same 8 bits a

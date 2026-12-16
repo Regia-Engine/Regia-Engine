@@ -395,6 +395,8 @@ fn open(world: &mut World, presence: &mut Session) -> bool {
     let Some(local) = presence.transport.as_ref().and_then(|t| t.address().ok()) else {
         return false;
     };
+    // Taken before the role match so the listener move does not overlap that borrow.
+    let reserved = presence.edit_listener.take();
     match &presence.role {
         Role::Host(h) => {
             // The edit epoch follows the presence epoch (its low 64 bits; never 0, which `hello` uses
@@ -402,7 +404,11 @@ fn open(world: &mut World, presence: &mut Session) -> bool {
             let epoch = u64::try_from(h.epoch.as_u128() & u128::from(u64::MAX))
                 .unwrap_or(1)
                 .max(1);
-            match HostLink::bind(local) {
+            let bound = match reserved {
+                Some(listener) => HostLink::from_listener(listener),
+                None => HostLink::bind(local),
+            };
+            match bound {
                 Ok(link) => {
                     let address = link.address().unwrap_or(local);
                     let host = EditHost::new(epoch, HOST_PARTICIPANT, document(world));

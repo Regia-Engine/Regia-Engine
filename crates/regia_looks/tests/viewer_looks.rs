@@ -79,7 +79,7 @@ fn renderer() -> Option<ViewerRenderer> {
 fn gem_swaps_on_the_viewer_create_no_pipeline_and_stills_are_stable() {
     let Some(mut r) = renderer() else { return };
     let lib = Library::builtin().expect("library");
-    let cut = GemCut::new(CutType::RoundBrilliant, [6.0, 6.0]);
+    let cut = GemCut::new(CutType::RoundBrilliant, [6.0, 6.0]).expect("round");
     let mesh = r.upload_mesh(&viewer::mesh_data(&cut.mesh())).expect("mesh");
     let first = viewer::create_material(
         &mut r,
@@ -186,7 +186,7 @@ fn a_yellow_round_on_the_viewer_is_light_in_the_center() {
         return;
     };
     let lib = Library::builtin().expect("library");
-    let cut = GemCut::new(CutType::RoundBrilliant, [6.0, 6.0]);
+    let cut = GemCut::new(CutType::RoundBrilliant, [6.0, 6.0]).expect("round");
     let mesh = r.upload_mesh(&viewer::mesh_data(&cut.mesh())).expect("mesh");
     let m = viewer::create_material(
         &mut r,
@@ -222,7 +222,7 @@ fn a_princess_table_on_the_viewer_keeps_its_pattern() {
         return;
     };
     let lib = Library::builtin().expect("library");
-    let cut = GemCut::new(CutType::Princess, [6.0, 6.0]);
+    let cut = GemCut::new(CutType::Princess, [6.0, 6.0]).expect("princess");
     let mesh = r.upload_mesh(&viewer::mesh_data(&cut.mesh())).expect("mesh");
     let m = viewer::create_material(
         &mut r,

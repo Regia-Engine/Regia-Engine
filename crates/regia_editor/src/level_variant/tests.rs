@@ -491,3 +491,38 @@ fn a_base_edited_on_disk_reloads_the_open_variant() {
     let _ = path;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Level-variant marks update immediately after an edit (including on the very next frame)
+/// instead of waiting 15 frames between refreshes.
+#[test]
+fn variant_marks_refresh_immediately_after_edit_without_waiting_15_frames() {
+    let dir = project("level-variant-immediate-marks");
+    write_base(&dir, 2.0);
+    let mut app = app(&dir);
+    let world = app.world_mut();
+    new_variant(world, &dir);
+    let target = entity(world, A).expect("a");
+
+    // Prime the mark cache on frame 10.
+    refresh_marks(world, 10);
+    assert_eq!(entity_mark(world, target), Some(EntityMark::Base));
+
+    // Edit on the very next frame (frame 11): mark must update immediately without waiting 15 frames.
+    move_x(world, A, 6.0);
+    refresh_marks(world, 11);
+    assert_eq!(
+        entity_mark(world, target),
+        Some(EntityMark::Overridden),
+        "mark updates immediately on the next frame after an edit"
+    );
+
+    // Undo on frame 12: mark clears immediately back to Base.
+    assert!(crate::command::undo_world(world));
+    refresh_marks(world, 12);
+    assert_eq!(
+        entity_mark(world, target),
+        Some(EntityMark::Base),
+        "mark updates immediately on the next frame after undo"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

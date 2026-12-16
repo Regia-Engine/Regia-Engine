@@ -34,6 +34,8 @@ struct RtParams {
     size: vec4<u32>,
     // material records, output step in full pixels (1 or 2), frame seed, unused
     counts: vec4<u32>,
+    // rgb = linear multiplier on the ambient illuminance (`FrameRenderer::set_ambient_tint`)
+    ambient_tint: vec4<f32>,
 }
 
 struct HitMaterial {
@@ -126,7 +128,7 @@ fn rt_material(custom_data: u32) -> HitMaterial {
 // Radiance of the flat sky the ambient term stands for: a uniform sky of irradiance E has
 // radiance E / pi.
 fn rt_sky() -> vec3<f32> {
-    return vec3<f32>(rp.sun_color.w / RT_PI);
+    return rp.ambient_tint.rgb * (rp.sun_color.w / RT_PI);
 }
 
 // Whether the sun is blocked from `o` (opaque casters only).
@@ -151,7 +153,7 @@ fn rt_trace(origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     let point = origin + dir * hit.t;
     // No hit normal in this slice (no vertex return): the hit is shaded as facing the ray.
     let n = -dir;
-    var irradiance = vec3<f32>(rp.sun_color.w);
+    var irradiance = rp.ambient_tint.rgb * rp.sun_color.w;
     let nol = dot(n, rp.to_sun.xyz);
     if rp.to_sun.w > 0.0 && nol > 0.0 {
         let offset = rp.tune.y + rp.tune.z * distance(point, rp.eye.xyz);

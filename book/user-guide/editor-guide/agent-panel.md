@@ -40,6 +40,12 @@ trust with your project.
 Each session's conversation is kept in `.regia/agent_sessions/` (the newest 256 messages). After the editor restarts,
 earlier conversations can still be read, but their sessions are not started again.
 
+Editor edits a **Propose** session staged under **Staged editor calls** wait for you even after the session stops or
+the editor closes. When the project opens again, the session comes back stopped and marked **Restored after a
+restart: review, then approve or reject**; approving still makes one undo entry, and the calls act on the same
+entities as before. A call that no longer applies (its entity was deleted, or its method changed) is named in the
+conversation and not applied. See [Staged calls after a stop or restart](../../agents/agent-panel.md#staged-calls-after-a-stop-or-restart).
+
 ## Actions and agent methods
 
 | Action | Control / key | Agent method |

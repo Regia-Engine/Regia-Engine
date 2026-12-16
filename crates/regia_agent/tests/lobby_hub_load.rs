@@ -101,7 +101,7 @@ fn lobby_hub_load_reports_watchers_flushes_and_policy_refusals() {
     );
     hub.set_request_policy(GameProtocolPolicy {
         game_key: "regia.game".into(),
-        game: "partner".into(),
+        game: "partner-game".into(),
         protocol_key: "regia.protocol".into(),
         allowed: vec!["17".into()],
         other_games: false,
@@ -119,7 +119,7 @@ fn lobby_hub_load_reports_watchers_flushes_and_policy_refusals() {
         visibility: LobbyVisibility::Public,
         max_members: 8,
         joinable: true,
-        data: [("regia.game", "partner"), ("regia.protocol", protocol)]
+        data: [("regia.game", "partner-game"), ("regia.protocol", protocol)]
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),

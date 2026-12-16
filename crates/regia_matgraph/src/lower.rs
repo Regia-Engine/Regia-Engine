@@ -118,6 +118,27 @@ impl Lowering<'_> {
         nodes: &BTreeMap<String, Node>,
         args: Option<&HashMap<String, String>>,
     ) {
+        // Reroute names are scoped to one node map (the graph or one function body). An empty or
+        // repeated name is refused: with a repeat, which declaration a reader binds to would depend
+        // on node-name order rather than on anything the author chose.
+        let mut reroutes: HashMap<&str, String> = HashMap::new();
+        for (decl, node) in nodes {
+            if let Node::NamedRerouteDecl { name, input } = node {
+                if name.is_empty() {
+                    self.err(
+                        format!("{prefix}{decl}"),
+                        "a named reroute needs a non-empty name",
+                    );
+                } else if reroutes.contains_key(name.as_str()) {
+                    self.err(
+                        format!("{prefix}{decl}"),
+                        format!("named reroute `{name}` is declared more than once"),
+                    );
+                } else {
+                    reroutes.insert(name.as_str(), format!("{prefix}{input}"));
+                }
+            }
+        }
         for (name, node) in nodes {
             if self.over {
                 return;
@@ -158,6 +179,15 @@ impl Lowering<'_> {
                     args: call_args,
                     output,
                 } => self.call(prefix, &flat, function, call_args, output.as_deref()),
+                Node::NamedRerouteDecl { input, .. } => {
+                    self.out.aliases.insert(flat, format!("{prefix}{input}"));
+                }
+                Node::NamedRerouteUse(rname) => match reroutes.get(rname.as_str()) {
+                    Some(target) => {
+                        self.out.aliases.insert(flat, target.clone());
+                    }
+                    None => self.err(flat, format!("unknown named reroute `{rname}`")),
+                },
                 other => {
                     let mut node = other.clone();
                     node.map_inputs(|input| *input = format!("{prefix}{input}"));
@@ -211,6 +241,31 @@ impl Lowering<'_> {
                         ty: input.ty,
                     });
                     args.insert(input.name.clone(), arg);
+                }
+                None if input.optional => {
+                    if let Some(default_val) = input.default {
+                        let synth = format!("{flat}/__default_{}", input.name);
+                        let const_node = match default_val {
+                            crate::format::ParamValue::Float(v) => Node::Float(v),
+                            crate::format::ParamValue::Vec2(v) => Node::Vec2(v),
+                            crate::format::ParamValue::Vec3(v) | crate::format::ParamValue::Color(v) => {
+                                Node::Vec3(v)
+                            }
+                            crate::format::ParamValue::Vec4(v) => Node::Vec4(v),
+                        };
+                        self.out.nodes.insert(synth.clone(), const_node);
+                        // The default stands in for an argument, so it is held to the input's
+                        // declared type like one.
+                        self.out.arg_checks.push(ArgCheck {
+                            call: flat.to_string(),
+                            input: input.name.clone(),
+                            arg: synth.clone(),
+                            ty: input.ty,
+                        });
+                        args.insert(input.name.clone(), synth);
+                    } else {
+                        self.err(flat, format!("missing argument `{}`", input.name));
+                    }
                 }
                 None => self.err(flat, format!("missing argument `{}`", input.name)),
             }
@@ -391,10 +446,10 @@ mod tests {
         MaterialFunction {
             format_version: crate::format::MATFUNC_FORMAT_VERSION,
             name: "halve".into(),
-            inputs: vec![FunctionInput {
-                name: "x".into(),
-                ty: ValueType::Vec3,
-            }],
+            category: String::new(),
+            description: String::new(),
+            expose_to_library: false,
+            inputs: vec![FunctionInput::new("x", ValueType::Vec3)],
             nodes,
             outputs,
         }

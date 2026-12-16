@@ -3,6 +3,7 @@
 //! of `frame.rs` unchanged, ADR-1552).
 
 use super::*;
+use crate::texture_table::MaterialSampler;
 
 /// The streamed slots of `mat`, in [`crate::texture_stream::STREAMED_SLOTS`] order: a cooked
 /// block-compressed chain the device samples, else the RGBA8 map. (A cooked chain the device
@@ -130,7 +131,7 @@ pub(super) fn evict_texture_levels(
                 }
             } else if let Some(resource) = entry.consts.binding(arena.as_deref())
                 && let Some(bg) = crate::texture_stream::oom_scoped(d, "material bind group", || {
-                    material_bind_group(d, pipes, resource, views)
+                    material_bind_group(d, pipes, resource, views, entry.sampler)
                 })
             {
                 entry.bg = bg;
@@ -167,13 +168,15 @@ pub(super) fn graph_block_needs_upload(
     true
 }
 
-/// A standard material's bind group: its constants (`consts`: its own buffer, or its arena slot)
-/// and `views` in bind order (base colour, normal, ORM, emissive, detail, detail normal, aux).
+/// A standard material's bind group: its constants (`consts`: its own buffer, or its arena slot),
+/// `views` in bind order (base colour, normal, ORM, emissive, detail, detail normal, aux) and the
+/// one sampler they all read, `sampler` of the renderer's set (ADR-14590).
 pub(super) fn material_bind_group(
     d: &wgpu::Device,
     pipes: &Pipes,
     consts: wgpu::BindingResource<'_>,
     views: &[wgpu::TextureView; 7],
+    sampler: MaterialSampler,
 ) -> wgpu::BindGroup {
     crate::device::TrackedDevice::observe(d).create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("material bg"),
@@ -183,7 +186,7 @@ pub(super) fn material_bind_group(
             texture_binding(1, &views[0]),
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::Sampler(&pipes.sampler),
+                resource: wgpu::BindingResource::Sampler(pipes.samplers.get(sampler)),
             },
             texture_binding(3, &views[1]),
             texture_binding(4, &views[2]),
@@ -191,8 +194,78 @@ pub(super) fn material_bind_group(
             texture_binding(6, &views[4]),
             texture_binding(7, &views[5]),
             texture_binding(8, &views[6]),
+            binding(9, pipes.shared_params_buf.as_entire_binding()),
         ],
     })
+}
+
+/// A graph material's bind group: its own buffer (constants, then the graph block), its graph
+/// texture `views` and the one sampler they read.
+pub(super) fn graph_material_bind_group(
+    d: &wgpu::Device,
+    pipes: &Pipes,
+    buf: &wgpu::Buffer,
+    views: &[wgpu::TextureView; crate::surface_graph::GRAPH_TEXTURE_SLOTS],
+    sampler: MaterialSampler,
+) -> wgpu::BindGroup {
+    crate::device::TrackedDevice::observe(d).create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("graph material bg"),
+        layout: &pipes.graph_mat_bgl,
+        entries: &[
+            binding(0, buf.as_entire_binding()),
+            texture_binding(1, &views[0]),
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(pipes.samplers.get(sampler)),
+            },
+            texture_binding(3, &views[1]),
+            texture_binding(4, &views[2]),
+            texture_binding(5, &views[3]),
+            texture_binding(6, &views[4]),
+            texture_binding(7, &views[5]),
+            texture_binding(8, &views[6]),
+            binding(9, pipes.shared_params_buf.as_entire_binding()),
+        ],
+    })
+}
+
+/// Rebuilds the group of a material that binds its own (every entry off the texture table) with
+/// `sampler`. Returns whether it was rebuilt: an entry without kept views or constants keeps its
+/// group, and so does a group the device cannot allocate.
+pub(super) fn rebind_material(
+    d: &wgpu::Device,
+    pipes: &Pipes,
+    arena: Option<&crate::bindless::MaterialArena>,
+    entry: &mut MaterialEntry,
+    sampler: MaterialSampler,
+) -> bool {
+    if entry.table.is_some() {
+        return false;
+    }
+    let Some(views) = entry.views.as_deref() else {
+        return false;
+    };
+    let bg = if entry.graph_key.is_some() {
+        let MaterialConsts::Own(buf) = &entry.consts else {
+            return false;
+        };
+        crate::texture_stream::oom_scoped(d, "graph material bind group", || {
+            graph_material_bind_group(d, pipes, buf, views, sampler)
+        })
+    } else {
+        let Some(resource) = entry.consts.binding(arena) else {
+            return false;
+        };
+        crate::texture_stream::oom_scoped(d, "material bind group", || {
+            material_bind_group(d, pipes, resource, views, sampler)
+        })
+    };
+    let Some(bg) = bg else {
+        return false;
+    };
+    entry.bg = bg;
+    entry.sampler = sampler;
+    true
 }
 
 impl FrameRenderer {
@@ -211,6 +284,9 @@ impl FrameRenderer {
         let mut params = pack_material(mat);
         if let Some(shading) = self.material_shading.get(&key) {
             params.shading = *shading;
+            // The table replaces the whole block; the authored specular and any sheen the table
+            // left off are laid back in (`crate::dielectric_response`).
+            crate::dielectric_response::overlay_authored(&mut params.shading, &mat.specular, &mat.sheen);
         }
         // Subsurface scattering (`crate::subsurface`): the words only the `SUBSURFACE` variant
         // reads. The eye's block uses `shading_c`; it does not scatter (`Draw::subsurface`).
@@ -251,6 +327,7 @@ impl FrameRenderer {
             g.write_origin(&mut block, self.origin_offset);
             block
         });
+        let graph_bases = graph.map(|g| self.shared_params.resolve_bases(&g.shared_sets));
         // A key that switches between graph and standard (or between graphs) changes the
         // uniform size and the texture set: rebuild the entry. Field borrows only: `pipes`
         // is already held, so this cannot go through [`Self::forget_material`].
@@ -352,6 +429,14 @@ impl FrameRenderer {
                 }
                 self.material_epoch = self.material_epoch.wrapping_add(1);
             }
+            // Off the table the group binds one sampler for the whole material (ADR-14590).
+            let shared = mat.samplers.shared();
+            if entry.table.is_none()
+                && entry.sampler != shared
+                && rebind_material(d, pipes, self.material_arena.as_ref(), entry, shared)
+            {
+                self.material_epoch = self.material_epoch.wrapping_add(1);
+            }
             // A graph material always owns its buffer (constants, then the graph block).
             // A live clock owns slot 0, so that slot alone does not upload (ADR-5160).
             if let Some(block) = graph_block {
@@ -388,13 +473,25 @@ impl FrameRenderer {
                     entry.graph_params = Some(block);
                 }
             }
+            if let Some(bases) = graph_bases
+                && entry.shared_bases != Some(bases)
+                && let MaterialConsts::Own(buf) = &entry.consts
+            {
+                q.write_buffer(
+                    buf,
+                    (size_of::<GpuMaterial>() + crate::surface_graph::GRAPH_PARAM_BYTES) as u64,
+                    bytemuck::bytes_of(&bases),
+                );
+                entry.shared_bases = Some(bases);
+                self.material_epoch = self.material_epoch.wrapping_add(1);
+            }
             entry.last_used = now;
             return Ok(());
         }
         // A material first seen on the frame path: its uniform, textures and bind group.
         let _span = tracing::info_span!("material_upload", graph = graph.is_some()).entered();
         let graph_bytes = if graph.is_some() {
-            crate::surface_graph::GRAPH_PARAM_BYTES
+            crate::surface_graph::GRAPH_MATERIAL_EXTRA_BYTES
         } else {
             0
         };
@@ -438,7 +535,13 @@ impl FrameRenderer {
                 ));
             };
             let block = graph_block.unwrap_or(graph.params);
+            let bases = graph_bases.unwrap_or([0; 4]);
             q.write_buffer(buf, size_of::<GpuMaterial>() as u64, bytemuck::cast_slice(&block));
+            q.write_buffer(
+                buf,
+                (size_of::<GpuMaterial>() + crate::surface_graph::GRAPH_PARAM_BYTES) as u64,
+                bytemuck::bytes_of(&bases),
+            );
             #[cfg(test)]
             {
                 self.graph_block_writes = self.graph_block_writes.wrapping_add(1);
@@ -455,11 +558,9 @@ impl FrameRenderer {
             };
             let mut textures = Vec::new();
             let mut shares = Vec::new();
-            let views: Vec<wgpu::TextureView> = graph
-                .textures
-                .iter()
-                .enumerate()
-                .map(|(i, slot)| match slot {
+            let sampler = mat.samplers.shared();
+            let views: [wgpu::TextureView; crate::surface_graph::GRAPH_TEXTURE_SLOTS] =
+                std::array::from_fn(|i| match &graph.textures[i] {
                     Some(tex) => {
                         // RGBA8 keeps the full mip chain. A cooked or shared slot uploads once
                         // and is reused by every material that holds the same image.
@@ -473,26 +574,8 @@ impl FrameRenderer {
                         keep_slot(bind, &mut textures, &mut shares)
                     }
                     None => pipes.white_view.clone(),
-                })
-                .collect();
-            let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("graph material bg"),
-                layout: &pipes.graph_mat_bgl,
-                entries: &[
-                    binding(0, buf.as_entire_binding()),
-                    texture_binding(1, &views[0]),
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&pipes.sampler),
-                    },
-                    texture_binding(3, &views[1]),
-                    texture_binding(4, &views[2]),
-                    texture_binding(5, &views[3]),
-                    texture_binding(6, &views[4]),
-                    texture_binding(7, &views[5]),
-                    texture_binding(8, &views[6]),
-                ],
-            });
+                });
+            let bg = graph_material_bind_group(d, pipes, buf, &views, sampler);
             self.cache_stats.material_uploads += 1;
             self.materials.insert(
                 key,
@@ -503,8 +586,11 @@ impl FrameRenderer {
                     graph_key,
                     graph_params: Some(block),
                     graph_uploaded: Some(block),
+                    shared_bases: Some(bases),
                     stream: None,
-                    views: None,
+                    // Kept so a run-time sampler or anisotropy change can rebuild the group.
+                    views: Some(Box::new(views)),
+                    sampler,
                     table: None,
                     dyn_offset: None,
                     fixed: textures,
@@ -735,6 +821,7 @@ impl FrameRenderer {
             aux_view,
         ];
         let texture_set = Some(crate::texture_sets::texture_set_key(&views));
+        let sampler = mat.samplers.shared();
         // Texture table path (ADR-863): the views take table indices, the record names them, and
         // the material draws through the one shared record group at its slot's offset.
         if pipes.table_bgl.is_some() && self.texture_table.is_none() {
@@ -746,8 +833,7 @@ impl FrameRenderer {
                     &pipes.mid_view,
                     &pipes.aux_view,
                 ],
-                &pipes.sampler,
-                self.material_anisotropy(),
+                &pipes.samplers,
             );
         }
         let table = match (self.texture_table.as_mut(), &consts) {
@@ -786,12 +872,12 @@ impl FrameRenderer {
                 let Some(resource) = consts.binding(self.material_arena.as_ref()) else {
                     return Err(RenderError::Shader("material arena slot missing".into()));
                 };
-                (material_bind_group(d, pipes, resource, &views), None)
+                (material_bind_group(d, pipes, resource, &views, sampler), None)
             }
         };
-        // An arena slot keeps its views too: the arena growing rebuilds the group.
-        let keep_views = stream.is_some() || matches!(consts, MaterialConsts::Slot(..));
-        let views = keep_views.then(|| Box::new(views));
+        // Every entry keeps its views: the arena growing, a residency swap or a run-time sampler
+        // or anisotropy change (ADR-14590) rebuilds the group from them.
+        let views = Some(Box::new(views));
         self.may_stream |= stream.is_some();
         self.cache_stats.material_uploads += 1;
         self.materials.insert(
@@ -803,8 +889,10 @@ impl FrameRenderer {
                 graph_key: None,
                 graph_params: None,
                 graph_uploaded: None,
+                shared_bases: None,
                 stream,
                 views,
+                sampler,
                 table,
                 dyn_offset,
                 fixed: textures,
@@ -1079,7 +1167,7 @@ impl FrameRenderer {
                 // A bind group the device cannot allocate keeps the old one (its views live on).
                 else if let Some(resource) = entry.consts.binding(self.material_arena.as_ref())
                     && let Some(bg) = crate::texture_stream::oom_scoped(d, "material bind group", || {
-                        material_bind_group(d, pipes, resource, views)
+                        material_bind_group(d, pipes, resource, views, entry.sampler)
                     })
                 {
                     entry.bg = bg;

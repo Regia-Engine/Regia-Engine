@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 //! Voice loopback latency measurement (`docs/specs/16-audio.md` § 3b, § 6): capture →
-//! [`regia_audio::VoiceStreamData`] playback, the path DO27 voice chat uses.
+//! [`regia_audio::VoiceStreamData`] playback, the path a partner game voice chat uses.
 //!
 //! The microphone is opened, captured frames are fed straight into the voice stream (as a
 //! transport would after decoding), and the stream reports how long a chunk takes from drain to

@@ -29,7 +29,7 @@
 //! - **Loss from evidence** (RFC 9002 § 6.1): a packet is lost once a packet sent three or more
 //!   later was acknowledged, or once a later packet was acknowledged and it has been out for
 //!   9/8 of the larger of the smoothed and latest round trip (at least 1 ms). Silence alone never
-//!   declares loss. A packet acknowledged after it was declared lost undoes the loss (DO27 rule
+//!   declares loss. A packet acknowledged after it was declared lost undoes the loss (partner rule
 //!   A7: reordering is not loss) and widens both thresholds to the reordering just seen (RFC 9002
 //!   § 6.1.1 allows it; the reordering window of RFC 8985).
 //! - **Round trips** (RFC 9002 § 5): a sample comes only from the largest newly acknowledged
@@ -858,7 +858,7 @@ pub struct LinkStats {
     /// spec 120 § 4.1 item 6, for the rate controller).
     #[serde(default)]
     pub min_rtt_ms: f64,
-    /// Packets declared lost that were acknowledged after all (reordering, not loss; DO27 rule
+    /// Packets declared lost that were acknowledged after all (reordering, not loss; partner rule
     /// A7). Each one was taken back out of [`Self::packets_lost`].
     #[serde(default)]
     pub spurious_losses: u64,
@@ -1464,6 +1464,8 @@ pub struct Connection {
     window_data_acked: u64,
     data_pps: [usize; 2],
     stats: LinkStats,
+    /// Sent records that fell out of the [`SENT_WINDOW`] without a verdict, each counted lost.
+    sent_window_evictions: u64,
     far_ahead_streak: u32,
     failure: Option<LinkFailure>,
     /// Bumped by every acknowledgment that names a new packet (resets every fragment's backoff).
@@ -1719,6 +1721,7 @@ impl Connection {
             window_data_acked: 0,
             data_pps: [0; 2],
             stats: LinkStats::default(),
+            sent_window_evictions: 0,
         }
     }
 
@@ -4394,9 +4397,10 @@ impl Connection {
             let jitter = (seq & 0xFFFF).wrapping_mul(0x9e37_79b9) % (base / 8 + 1);
             *due = now_ms.saturating_add(base.saturating_add(jitter).min(4_000));
         }
-        if self.sent.len() >= SENT_WINDOW {
-            // Too old to be tracked. Without a verdict it is neither delivered nor lost.
-            self.sent.pop_front();
+        if self.sent.len() >= SENT_WINDOW
+            && let Some(old) = self.sent.pop_front()
+        {
+            self.evict_unresolved(old);
         }
         self.wire_sent_total = self
             .wire_sent_total
@@ -5545,7 +5549,7 @@ impl Connection {
         if mtu_probe || path_probe {
             // Neither a loss sample nor a reorder signal.
         } else if late {
-            // Reordering, not loss: take the verdict back (spec 120 § 4.1 item 7, DO27 rule A7)
+            // Reordering, not loss: take the verdict back (spec 120 § 4.1 item 7, partner rule A7)
             // and widen the thresholds to what this path just showed (RFC 9002 § 6.1.1, RFC 8985
             // § 6.2).
             if let Some(largest) = self.largest_acked
@@ -5820,24 +5824,60 @@ impl Connection {
                 }
             }
             let keys = packet.reliable_ids.clone();
-            for key in keys {
-                if let Some(at) = self.fragment_index(key)
-                    && let Some(frag) = self.reliable_out.get_mut(at)
-                    && !frag.acked
-                    && !frag.lost
-                    && frag.last_seq == seq
-                {
-                    frag.lost = true;
-                    frag.losses = frag.losses.saturating_add(1);
-                    if frag.in_flight {
-                        frag.in_flight = false;
-                        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(frag.wire_bytes());
-                    }
-                    lost_data = Some(lost_data.map_or(sent_ms, |t| t.min(sent_ms)));
-                }
+            if self.fragments_lost_with(seq, &keys) {
+                lost_data = Some(lost_data.map_or(sent_ms, |t| t.min(sent_ms)));
             }
         }
         lost_data
+    }
+
+    /// Marks lost every fragment of `keys` whose latest transmission was packet `seq`, so the
+    /// resend path sends it again (`Due::Lost`). True when any was.
+    fn fragments_lost_with(&mut self, seq: u64, keys: &[u64]) -> bool {
+        let mut any = false;
+        for &key in keys {
+            if let Some(at) = self.fragment_index(key)
+                && let Some(frag) = self.reliable_out.get_mut(at)
+                && !frag.acked
+                && !frag.lost
+                && frag.last_seq == seq
+            {
+                frag.lost = true;
+                frag.losses = frag.losses.saturating_add(1);
+                if frag.in_flight {
+                    frag.in_flight = false;
+                    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(frag.wire_bytes());
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Takes a record that fell out of the [`SENT_WINDOW`]. One with no verdict yet (neither
+    /// acknowledged nor declared lost) can never get one: no acknowledgment can name it any more.
+    /// It is counted lost and its reliable fragments and flow-control credit go to the loss
+    /// path, as a loss verdict sends them; without that, a peer whose acknowledgments are all
+    /// lost while more than a window of packets leaves would never see those fragments again.
+    /// It is no congestion signal (the rate controller's round is untouched): the eviction says
+    /// only that the window turned over, not that the path dropped the packet. Probes keep
+    /// their own rules (an MTU probe its deadline, a path probe is never lost).
+    fn evict_unresolved(&mut self, packet: SentPacket) {
+        if packet.acked || packet.lost || packet.mtu_probe || packet.path_probe {
+            return;
+        }
+        self.sent_window_evictions += 1;
+        self.stats.packets_lost += 1;
+        self.push_loss_sample(false);
+        for (stream, max) in &packet.credits {
+            if let Some(st) = self.recv_streams.get_mut(usize::from(*stream))
+                && st.acked_advert < *max
+                && st.advertised == *max
+            {
+                st.advertised = st.acked_advert;
+            }
+        }
+        self.fragments_lost_with(packet.seq, &packet.reliable_ids);
     }
 
     /// True when a data packet of at most the base size numbered strictly between `first` and
@@ -5895,6 +5935,14 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn work(&self) -> WorkCounters {
         self.work
+    }
+
+    /// Sent packets whose record fell out of the 1,024-packet sent window before any
+    /// acknowledgment or loss verdict: counted in [`LinkStats::packets_lost`] as well, and their
+    /// reliable fragments are resent as a loss verdict would resend them. Nonzero only while the
+    /// peer's acknowledgments stop arriving and more than a window of packets leaves.
+    pub fn sent_window_evictions(&self) -> u64 {
+        self.sent_window_evictions
     }
 
     /// Counters and estimates.
@@ -6201,6 +6249,75 @@ mod tests {
 
     fn drain(c: &mut Connection) -> Vec<(Channel, Vec<u8>)> {
         std::iter::from_fn(|| c.next_message()).collect()
+    }
+
+    /// One reliable message whose only packet is lost, then a stream of unreliable sends while
+    /// every packet back (each acknowledgment) is lost: the sender never gets a loss verdict for
+    /// the first packet. Returns the sender, the receiver, the reliable messages the receiver
+    /// delivered and the packets the sender sent. The message is larger than
+    /// [`REDUNDANT_COPY_MAX_BYTES`], so no redundant copy carries it past the first loss.
+    fn evict_unacked(packets: usize) -> (Connection, Connection, Vec<Vec<u8>>, usize) {
+        let mut a = Connection::new(blind_link());
+        let mut b = Connection::new(blind_link());
+        let message = vec![0x5A; REDUNDANT_COPY_MAX_BYTES + 44];
+        a.send(Channel::GAME_RPC, message, H.len()).expect("queued");
+        let mut sent = pump(&mut a, &mut b, 0, &mut |_| true);
+        let mut delivered = Vec::new();
+        let mut now = 0;
+        while sent < packets && now < 600_000 {
+            now += 4;
+            a.send(Channel::Unreliable, vec![0x11; 24], H.len())
+                .expect("queued");
+            sent += pump(&mut a, &mut b, now, &mut |_| false);
+            // Every acknowledgment is lost.
+            pump(&mut b, &mut a, now, &mut |_| true);
+            delivered.extend(
+                drain(&mut b)
+                    .into_iter()
+                    .filter(|(ch, _)| *ch == Channel::GAME_RPC)
+                    .map(|(_, bytes)| bytes),
+            );
+        }
+        (a, b, delivered, sent)
+    }
+
+    /// The sent window keeps 1,024 records: one that falls out unresolved used to take its
+    /// reliable fragments with it, and with every acknowledgment lost no loss verdict ever came,
+    /// so the message stalled. A record evicted without a verdict hands its fragments to the
+    /// loss path, and the message is resent and delivered exactly once.
+    #[test]
+    fn a_reliable_fragment_evicted_from_the_sent_window_unresolved_is_resent() {
+        let (_, _, delivered, sent) = evict_unacked(3 * SENT_WINDOW);
+        assert!(sent >= 3 * SENT_WINDOW, "the sender kept sending: {sent} packets");
+        assert_eq!(
+            delivered,
+            vec![vec![0x5A; REDUNDANT_COPY_MAX_BYTES + 44]],
+            "delivered exactly once"
+        );
+    }
+
+    /// The evictions are counted (`Connection::sent_window_evictions`) and as lost packets.
+    #[test]
+    fn sent_window_evictions_without_a_verdict_are_counted() {
+        let (a, _, _, sent) = evict_unacked(SENT_WINDOW + 100);
+        let evicted = a.sent_window_evictions();
+        assert!(
+            (50..=(sent - SENT_WINDOW) as u64).contains(&evicted),
+            "{evicted} of {sent} sent"
+        );
+        assert!(a.stats().packets_lost >= evicted, "{:?}", a.stats().packets_lost);
+        // A link whose acknowledgments arrive evicts nothing.
+        let mut c = Connection::new(blind_link());
+        let mut d = Connection::new(blind_link());
+        let mut now = 0;
+        for _ in 0..(SENT_WINDOW + 100) {
+            now += 4;
+            c.send(Channel::Unreliable, vec![0x11; 24], H.len())
+                .expect("queued");
+            pump(&mut c, &mut d, now, &mut |_| false);
+            pump(&mut d, &mut c, now, &mut |_| false);
+        }
+        assert_eq!(c.sent_window_evictions(), 0);
     }
 
     #[test]
@@ -10051,6 +10168,8 @@ mod repair_lead_tests {
         delay_ms: u64,
         tick_ms: u64,
         lose_reliable: bool,
+        /// Size-blind random loss of `a`'s packets: a xorshift state and the loss in per mille.
+        random_loss: Option<(u64, u64)>,
         /// Every poll of `a` that sent a reliable record: its time and the records of each of
         /// its packets, in the order they left.
         reliable_polls: Vec<(u64, Vec<(usize, usize)>)>,
@@ -10086,6 +10205,7 @@ mod repair_lead_tests {
                 delay_ms,
                 tick_ms,
                 lose_reliable: false,
+                random_loss: None,
                 reliable_polls: Vec::new(),
                 all_polls: Vec::new(),
                 reliable_poll_bytes: Vec::new(),
@@ -10120,6 +10240,14 @@ mod repair_lead_tests {
                 for (p, (reliable, _)) in packets.into_iter().zip(records) {
                     if reliable > 0 && self.lose_reliable {
                         continue;
+                    }
+                    if let Some((state, per_mille)) = &mut self.random_loss {
+                        *state ^= *state << 13;
+                        *state ^= *state >> 7;
+                        *state ^= *state << 17;
+                        if *state % 1_000 < *per_mille {
+                            continue;
+                        }
                     }
                     self.to_b.push_back((now + self.delay_ms, p));
                 }
@@ -10474,6 +10602,92 @@ mod repair_lead_tests {
             "a short round trip repairs the burst in one poll: {polls:?}"
         );
         assert_eq!(polls[1].1[0], (1, 0), "and a repair still leads it: {polls:?}");
+    }
+
+    /// Measurement for ADR-14246 (3): a one-second round trip (30 ticks) with size-blind random
+    /// loss of the sender's packets, a 12 half-fragment message per run, so every spread repair is
+    /// one half fragment alone (ADR-10189 rule 4). Prints, per loss rate, the delivery time
+    /// (median / 90th / 99th percentile / slowest) and the repair bytes the sender put on the wire
+    /// per tick between its first repair and the delivery.
+    /// `REPAIR_SWEEP_SEEDS` sets the seed count (default 200).
+    /// `cargo test --release -p regia_net --lib -- repair_bytes_on_random_loss_sweep --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement for ADR-14246: run with --ignored --nocapture"]
+    fn repair_bytes_on_random_loss_sweep() {
+        let seeds: u64 = std::env::var("REPAIR_SWEEP_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        for per_mille in [50, 100, 200] {
+            let mut delivery = Vec::new();
+            let (mut repair_bytes, mut repair_ticks, mut undelivered) = (0usize, 0u64, 0usize);
+            for seed in 1..=seeds {
+                let mut sim = Sim::unpaced(500, 30);
+                sim.run(4_000);
+                let small = sim.a.small_fragment_bytes(0);
+                sim.random_loss = Some((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, per_mille));
+                let start = sim.now;
+                sim.a
+                    .send(Channel::GAME_RPC, vec![7u8; 12 * small], 0)
+                    .expect("queued");
+                let mut got = false;
+                while sim.now < start + 30_000 {
+                    sim.step();
+                    if !sim.delivered().is_empty() {
+                        got = true;
+                        break;
+                    }
+                }
+                if !got {
+                    undelivered += 1;
+                    continue;
+                }
+                delivery.push(sim.now - start);
+                // The first flight is six polls (two halves a packet, one packet a poll); every
+                // reliable packet after it carries repairs.
+                let mut repaired = false;
+                for ((_, records), bytes) in sim
+                    .reliable_polls
+                    .iter()
+                    .zip(&sim.reliable_poll_bytes)
+                    .filter(|((at, _), _)| *at > start)
+                    .skip(6)
+                {
+                    repaired = true;
+                    repair_bytes += bytes
+                        .iter()
+                        .zip(records)
+                        .filter(|(_, (reliable, _))| *reliable > 0)
+                        .map(|(b, _)| *b)
+                        .sum::<usize>();
+                }
+                let first_repair = sim
+                    .reliable_polls
+                    .iter()
+                    .filter(|(at, _)| *at > start)
+                    .nth(6)
+                    .map_or(sim.now, |(at, _)| *at);
+                if repaired {
+                    repair_ticks += sim.now.saturating_sub(first_repair) / sim.tick_ms + 1;
+                }
+            }
+            delivery.sort_unstable();
+            let pct = |p: usize| {
+                delivery
+                    .get(delivery.len().saturating_sub(1) * p / 100)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            println!(
+                "loss {per_mille}/1000, {seeds} seeds: delivery ms median {} / p90 {} / p99 {} / slowest {}; \
+                 undelivered {undelivered}; repair bytes per tick {:.1}",
+                pct(50),
+                pct(90),
+                pct(99),
+                delivery.last().copied().unwrap_or(0),
+                repair_bytes as f64 / repair_ticks.max(1) as f64
+            );
+        }
     }
 
     /// The repair budget of a poll: the whole burst on an unmeasured path and up to seven ticks

@@ -1,4 +1,4 @@
-// `.vfx.ron` fixture (format version 1) — the DO27 muzzle flash from `docs/formats/vfx-ron.md`.
+// `.vfx.ron` fixture (format version 1) — the partner game muzzle flash from `docs/formats/vfx-ron.md`.
 (
     version: 1,
     name: "muzzle_flash",

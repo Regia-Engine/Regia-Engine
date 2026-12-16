@@ -136,6 +136,10 @@ pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
 /// file is either a row of [`user_format_fingerprints`] or listed here).
 pub const NOT_EDITOR_FORMATS: &[(&str, &str)] = &[
     (
+        "INSPECTOR_SECTIONS_VERSION",
+        "inspector_sections.ron: per-user Inspector view state in the user config directory, never shipped; an unreadable or newer file is ignored and never overwritten (ADR-12781)",
+    ),
+    (
         "LAYOUT_FORMAT_VERSION",
         "the material graph's layout sidecar: editor-only, spec 80 § 2.8 keeps it out of the frozen formats (old versions load with empty lists)",
     ),
@@ -174,6 +178,10 @@ pub const NOT_EDITOR_FORMATS: &[(&str, &str)] = &[
     (
         "INSTANCES_VERSION",
         ".regia/pie_instances.ron: per-user play-in-editor instance settings under the ignored .regia/ folder, never shipped; an unreadable or unknown version is reported and never overwritten (ADR-13432)",
+    ),
+    (
+        "DISCOVERY_PROTOCOL_VERSION",
+        "LAN discovery datagram version: not a file. An unknown version is refused and the datagram is dropped",
     ),
 ];
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A mesh whose base colour texture is missing draws the neutral fallback (mid grey,
-//! roughness 0.7), not its authored tint factor alone (a blue faceted patch on DO27's set
+//! roughness 0.7), not its authored tint factor alone (a blue faceted patch on a partner game's set
 //! pieces when a texture did not resolve).
 
 use regia_asset::{MaterialAssetRon, TextureSlot};

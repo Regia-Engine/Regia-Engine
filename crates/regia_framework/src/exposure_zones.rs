@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exposure zones drive the frame's exposure (DO27 ask 5, ADR-257 and ADR-322;
+//! Exposure zones drive the frame's exposure (partner ask 5, ADR-257 and ADR-322;
 //! `book/agents/exposure-zones.md`).
 //!
 //! [`ExposureZonesPlugin`] runs [`sync_exposure_zones`] every frame, after transform

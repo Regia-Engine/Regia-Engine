@@ -14,15 +14,16 @@ use serde_json::{Value, json};
 #[test]
 fn v4_load_seek_step_and_failed_reload_through_dispatch() {
     let project = unique_temp_dir("replay-v4-dispatch");
-    let bytes = include_bytes!("../../regia_framework/tests/fixtures/replay/v4_extensions.do27replay");
-    write_atomic(&project.join("match.do27replay"), bytes).expect("fixture");
+    let bytes = std::fs::read(regia_test_utils::replay_fixture_path("v4_extensions").expect("fixture path"))
+        .expect("fixture bytes");
+    write_atomic(&project.join("match.matchreplay"), &bytes).expect("fixture");
     let mut malformed = bytes.to_vec();
     malformed.push(0x7f);
-    write_atomic(&project.join("bad.do27replay"), &malformed).expect("malformed fixture");
+    write_atomic(&project.join("bad.matchreplay"), &malformed).expect("malformed fixture");
     // Version 5 reads since KI-TL-025 (length-enveloped extensions): the first unknown version is 6.
-    let mut future = bytes.to_vec();
+    let mut future = bytes;
     future[4..8].copy_from_slice(&6_u32.to_le_bytes());
-    write_atomic(&project.join("future.do27replay"), &future).expect("future fixture");
+    write_atomic(&project.join("future.matchreplay"), &future).expect("future fixture");
 
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -58,7 +59,7 @@ fn v4_load_seek_step_and_failed_reload_through_dispatch() {
         app.update();
         responses.try_recv().expect("dispatcher responded")
     };
-    let response = call("replay.load", json!({ "path": "match.do27replay" }));
+    let response = call("replay.load", json!({ "path": "match.matchreplay" }));
     assert!(response.error.is_none(), "{response:?}");
     let loaded = response.result.expect("loaded");
     assert_eq!(loaded["header"]["version"], 4);
@@ -80,8 +81,8 @@ fn v4_load_seek_step_and_failed_reload_through_dispatch() {
     assert_eq!(at_end["events_total"], 0);
 
     for (path, code) in [
-        ("bad.do27replay", "unknown_tag"),
-        ("future.do27replay", "unsupported_version"),
+        ("bad.matchreplay", "unknown_tag"),
+        ("future.matchreplay", "unsupported_version"),
     ] {
         let error = call("replay.load", json!({ "path": path }))
             .error

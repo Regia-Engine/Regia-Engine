@@ -144,7 +144,7 @@ pub trait ReflectScript: Send + Sync + 'static {
         Self: Sized;
 
     /// The full type path, the key used in [`ScriptRegistry`] and `KindRegistry` presentation
-    /// lists (`docs/specs/25-sim-bridge-and-do27.md` § 3).
+    /// lists (`docs/specs/25-sim-bridge.md` § 3).
     fn script_type_path() -> &'static str
     where
         Self: Sized;

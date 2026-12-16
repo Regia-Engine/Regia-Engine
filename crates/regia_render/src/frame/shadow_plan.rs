@@ -553,6 +553,8 @@ pub(super) struct CascadeSticky<'s> {
     pub(super) near_anchor: &'s mut Option<[f32; 3]>,
     /// The longest reach of the sun cascades (`forward_lite::sun_range_m`).
     pub(super) sun_range_m: f32,
+    /// Explicit cascade far planes (`FrameRenderer::set_csm_splits`; `None`: automatic).
+    pub(super) csm_splits: Option<[f32; 4]>,
     /// The precipitation occlusion view this frame wants (spec 99 § 5.6).
     pub(super) precip: Option<super::weather::PrecipTilePlan>,
     /// Per extra directional light slot: its travel direction when it gets a cascade set this
@@ -572,7 +574,7 @@ pub(super) fn plan_shadows(
     let mut light_tile = vec![-1; local_lights.len()];
     let mut tiles = Vec::new();
     // No atlas without a shadowed light to put in it: casting lights under a zero light cap
-    // (DO27's Low) kept a 4096² depth atlas (64 MiB) with no tile in it (ADR-223).
+    // (a partner game's Low) kept a 4096² depth atlas (64 MiB) with no tile in it (ADR-223).
     let want_atlas = local_lights.iter().any(light_casts)
         && quality.local_shadow_atlas_size > 0
         && quality.local_shadow_max_lights > 0;
@@ -792,6 +794,7 @@ pub(super) fn plan_shadows(
             mask: sticky.mask,
             inv_view_proj: sticky.inv_view_proj,
         }),
+        sticky.csm_splits,
     );
     // The near sun tile (ADR-164): an orthographic sun view around the first
     // `NEAR_SUN_RANGE_M` of the view frustum, the last atlas tile, snapped to its own texel

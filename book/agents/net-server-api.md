@@ -50,3 +50,55 @@ Authenticated `ResumeCredential` resumes retain live/dormant admission after gat
 Fresh/full handshakes still check the current gate. A held-slot return creates a new peer;
 an open-admission ticket does not bypass newly enabled protection, including a gate changed
 between its resume reply and confirmation.
+
+## Wrong-password backoff
+
+A server endpoint with a password lists `password_backoff` in `net.status`:
+
+| Key | Meaning |
+|---|---|
+| `policy` | `failures_before_delay`, `initial_delay_ms`, `max_delay_ms`, `forget_after_ms` from `ServerConfig::password_backoff` |
+| `sources` | Sources (one IPv4 address or one IPv6 /64) with wrong passwords on record, at most 4096 |
+| `waiting` | Sources that must wait before their next attempt is read |
+| `failures_total` | Wrong passwords counted since the server started |
+| `refused_total` | Attempts refused unanswered because their source was waiting |
+
+```json
+{"method":"net.status","params":{}}
+```
+
+```json
+{"bridge": true, "endpoints": [{"label": "server", "role": "server", "password_required": true,
+  "password_backoff": {"policy": {"failures_before_delay": 5, "initial_delay_ms": 1000,
+  "max_delay_ms": 60000, "forget_after_ms": 600000}, "sources": 1, "waiting": 1,
+  "failures_total": 5, "refused_total": 3}}]}
+```
+
+`refused_total` growing while `failures_total` stays put is one source retrying during its wait.
+`failures_total` climbing across many `sources` is a spread-out guesser; raise `max_delay_ms` or
+change the password. `net.password_set` clears the table: every source starts over against the new
+password.
+
+Regression coverage: `regia_net` lib tests `server::backoff_tests` and `password_backoff`.
+
+## Tick skips
+
+After the host's first `NetServer::skip_ticks`, `net.status` lists `tick_timeline` on every endpoint
+that has seen one: on a server the timeline number the last skip set, on a client the one it follows.
+A client's `input_timing.clock_reanchors` counts the tick syncs that moved its estimate onto a new
+timeline at once. The host drives the tick, so skipping is a host call, not an agent method. An
+excerpt of a client endpoint after one skip:
+
+```json
+{"bridge": true, "endpoints": [{"label": "client", "role": "client", "tick": 1312,
+  "tick_timeline": 1, "input_timing": {"lead_ticks": 3, "clock_resyncs": 0, "clock_reanchors": 1}}]}
+```
+
+A server whose `tick_timeline` moved while a client's did not is a client that has not read a sync
+since the skip, or one built before the timeline byte (it slews instead and never lists the key). A
+skip on a plain link that leaves a client more than 10 s of ticks behind is refused by its forward
+guard, as any such sync is; the client's `tick_timeline` does not move (release notes, known issues).
+
+Regression coverage: `regia_net` lib tests `server::backoff_tests` (`skip_ticks`, timeline wrap,
+`net_status_reports_the_tick_timeline_and_the_reanchors`) and `tick` (`resuming_further_on_drops_late_inputs_from_before_it`);
+`regia_agent` lib test `status_shows_the_tick_timeline_after_a_skip`.

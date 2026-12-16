@@ -1518,6 +1518,17 @@ mod tests {
         &source[start..start + len]
     }
 
+    /// Expands forward finalization at its call site for order and dispatch checks.
+    fn render_into_with_forward_finish() -> String {
+        let body = render_into_body();
+        let call = "self.finish_forward(";
+        assert_eq!(body.matches(call).count(), 1, "one forward finalization");
+        let (_, finish) = include_str!("forward_pass.rs")
+            .split_once("    pub(super) fn finish_forward(")
+            .expect("forward finalization helper");
+        body.replace(call, finish)
+    }
+
     /// The frame recording context (ADR-4856): `render_into` keeps the frame's opening, modes
     /// and shadow CPU timings in one `FrameRecording`, and the encoder, its segments, the timer,
     /// the stamp flags and the bind, submit and draw counters in one `PassRecording`, so a pass
@@ -1613,6 +1624,7 @@ mod tests {
             "self.prepare_refraction(",
             "oit_gpu::prepare_oit(",
             "forward_pass::record_forward(",
+            "crate::draw_replay::replay_color_draw(",
             "self.oit.finish(",
             "encode_after_color(",
             "crate::GraphSlot::AfterOpaque",
@@ -1631,7 +1643,7 @@ mod tests {
             "self.submit_frame(",
             "self.finish_frame(",
         ];
-        let body = render_into_body();
+        let body = render_into_with_forward_finish();
         let mut at = 0;
         for step in ORDER {
             let Some(found) = body[at..].find(step) else {
@@ -1665,7 +1677,7 @@ mod tests {
     /// the loop.
     #[test]
     fn render_into_records_its_passes_in_the_order_the_graph_gives() {
-        let body = render_into_body();
+        let body = render_into_with_forward_finish();
         let head = body
             .find("self.extension_passes.dispatch.sites()")
             .expect("render_into takes its record sites from the frame graph");
@@ -1688,6 +1700,7 @@ mod tests {
             "visbuffer_resolve::record_visbuffer_resolve(",
             "subsurface_gpu::record_subsurface(",
             "forward_pass::record_forward(",
+            "crate::draw_replay::replay_color_draw(",
             "self.oit.finish(",
             "crate::GraphSlot::AfterOpaque",
             "self.record_screen_space(",

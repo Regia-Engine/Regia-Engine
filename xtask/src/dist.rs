@@ -1913,7 +1913,7 @@ mod tests {
                 bin: "vfx_lab".into()
             }
         );
-        assert_eq!(BinSpec::parse("lookdev:do27_chase")?.bin, "do27_chase");
+        assert_eq!(BinSpec::parse("lookdev:partner_chase")?.bin, "partner_chase");
         for bad in ["", ":x", "x:", "a b", "../x", "x;rm"] {
             assert!(BinSpec::parse(bad).is_err(), "{bad:?}");
         }
@@ -1943,13 +1943,16 @@ mod tests {
 
     #[test]
     fn deck_builds_against_the_steam_runtime_glibc_on_linux_only() -> Result<()> {
-        let bins = [BinSpec::parse("vfx_lab")?, BinSpec::parse("lookdev:do27_chase")?];
+        let bins = [
+            BinSpec::parse("vfx_lab")?,
+            BinSpec::parse("lookdev:partner_chase")?,
+        ];
         let cmd = build_command(Target::Deck, "linux", "release", &bins, false)?;
         assert_eq!(cmd.tool, "cargo-zigbuild");
         assert_eq!(
             cmd.display(),
             "cargo zigbuild --profile release --target x86_64-unknown-linux-gnu.2.31 -p vfx_lab -p lookdev \
-             --bin vfx_lab --bin do27_chase"
+             --bin vfx_lab --bin partner_chase"
         );
         assert!(build_command(Target::Deck, "windows", "release", &bins, false).is_err());
         assert!(build_command(Target::Deck, "linux", "release", &bins, true).is_err());
@@ -2103,7 +2106,7 @@ mod tests {
             "--bin",
             "vfx_lab",
             "--bin",
-            "lookdev:do27_chase",
+            "lookdev:partner_chase",
             "--profile",
             "shipping",
             "--from",
@@ -2112,7 +2115,7 @@ mod tests {
             "--dry-run",
         ])?;
         assert_eq!(cli.dist.target, Some(Target::Deck));
-        assert_eq!(cli.dist.bins, ["vfx_lab", "lookdev:do27_chase"]);
+        assert_eq!(cli.dist.bins, ["vfx_lab", "lookdev:partner_chase"]);
         assert_eq!(cli.dist.profile, "shipping");
         assert_eq!(cli.dist.from, Some(PathBuf::from("/built")));
         assert!(cli.dist.no_archive && cli.dist.dry_run && !cli.dist.crt_static);

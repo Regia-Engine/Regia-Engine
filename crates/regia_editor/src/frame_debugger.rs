@@ -12,12 +12,13 @@
 //! under their pass. Selecting one (`editor.frame_draw`, the panel's draw list, Previous draw /
 //! Next draw) shows its record and selects its entity in the Outliner.
 //!
-//! Partial images (ADR-12474): a capture started with `replay` (one draw's stable identity)
-//! replays that draw's pass up to and including it into a scratch target and copies the result;
-//! the draw's row then carries the partial image. Replay is pass-specific: the depth prepass
-//! replays its draws on a single-sample frame (`replay_on_request`); a draw of any other pass has
-//! no partial image (`draw_replay_unsupported`), and its pass's copied output is the image after
-//! all of the pass's draws.
+//! Partial images (ADR-12474, ADR-14117): a capture started with `replay` (one draw's stable
+//! identity) replays that draw's pass up to and including it into a scratch target and copies
+//! the result; the draw's row then carries the partial image. Replay is pass-specific: the depth
+//! prepass and the forward pass's opaque draws replay on a single-sample, single-layer frame
+//! (`replay_on_request`). A draw of any other pass, and a multisampled or layered frame, has no
+//! partial image (`draw_replay_unsupported`). The pass output below the draw is still the image
+//! after all of the pass's draws.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,6 +41,10 @@ enum Source {
     Viewport,
     /// The separate play window of an in-process play session.
     PlayWindow,
+    /// A separate process chosen in the Sessions list.
+    Process,
+    /// A remote instance chosen in the Sessions list.
+    Remote,
 }
 
 impl Source {
@@ -47,8 +52,18 @@ impl Source {
         match self {
             Self::Viewport => "viewport",
             Self::PlayWindow => "play_window",
+            Self::Process => "process",
+            Self::Remote => "remote",
         }
     }
+}
+
+/// Prepared frame summaries for Sessions instances. The editor reads one instead of opening a
+/// socket on the UI thread. Tests and a worker fill it; an empty map is unreachable.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct SessionCaptureInbox {
+    /// Instance id to a JSON summary (`passes`, `draws`, `width`, `height`).
+    pub by_instance: BTreeMap<String, Value>,
 }
 
 /// A play-window capture request in the play world (ADR-8224): [`sync_play_window`] puts it
@@ -70,6 +85,8 @@ pub struct FrameDebugger {
     selected: Option<usize>,
     keys: ListKeys,
     textures: BTreeMap<usize, egui::TextureHandle>,
+    /// Preview of the selected draw's partial image, keyed by that draw's identity.
+    partial_texture: Option<(u64, egui::TextureHandle)>,
     last_action_frame: Option<u64>,
     last_toggle_frame: Option<u64>,
     error: Option<String>,
@@ -82,6 +99,8 @@ pub struct FrameDebugger {
     last_draw_frame: Option<u64>,
     /// Where the pending or last capture is taken from.
     source: Source,
+    /// Summary stored for a process or remote source. Cleared when a viewport capture starts.
+    remote_capture: Option<Value>,
 }
 
 fn error(code: &'static str, message: impl Into<String>) -> RpcError {
@@ -157,12 +176,14 @@ fn start_from(world: &mut World, request: PassCaptureRequest, source: Source) {
     state.selected = None;
     state.keys = ListKeys::default();
     state.textures.clear();
+    state.partial_texture = None;
     state.error = None;
     state.open = true;
     state.request = request;
     state.draw = None;
     state.draw_keys = ListKeys::default();
     state.source = source;
+    state.remote_capture = None;
 }
 
 /// The pass-boundary request of the pending capture (`render.rs` arms it with the frame): a
@@ -246,6 +267,7 @@ pub fn resume(world: &mut World) {
         state.capture = None;
         state.selected = None;
         state.textures.clear();
+        state.partial_texture = None;
         state.error = None;
         state.draw = None;
     }
@@ -505,7 +527,7 @@ pub fn state(world: &World) -> Value {
     let capture = view.capture.as_deref();
     let phase = if view.pending.is_some() {
         "pending"
-    } else if capture.is_some() {
+    } else if capture.is_some() || view.remote_capture.is_some() {
         "frozen"
     } else if view.error.is_some() {
         "failed"
@@ -515,7 +537,7 @@ pub fn state(world: &World) -> Value {
     let passes: Vec<_> = capture
         .map(|c| (0..c.graph.graph.order.len()).map(|i| pass_json(c, i)).collect())
         .unwrap_or_default();
-    json!({"state":phase, "open":view.open, "pane":view.pending, "selected":view.selected,
+    let mut value = json!({"state":phase, "open":view.open, "pane":view.pending, "selected":view.selected,
         "completed":view.completed, "error":view.error, "passes":passes,
         "frame": capture.and_then(|c| c.graph.dispatch.last_frame),
         "recorded":capture.map(|c| &c.graph.dispatch.recorded),
@@ -530,7 +552,11 @@ pub fn state(world: &World) -> Value {
             .unwrap_or_default(),
         "draw_selected":view.draw, "replay":capture.map_or(Value::Null, replay_json),
         "source":view.source.name(),
-        "limitations":limitations(capture)})
+        "limitations":limitations(capture)});
+    if matches!(view.source, Source::Process | Source::Remote) {
+        value["remote_capture"] = view.remote_capture.clone().unwrap_or(Value::Null);
+    }
+    value
 }
 
 /// The optional `passes` / `budget_bytes` / `replay` of a start request.
@@ -585,15 +611,51 @@ fn request_params(params: &Value) -> Result<PassCaptureRequest, RpcError> {
     Ok(request)
 }
 
+/// Stores a prepared summary for the first profiler target, else the first selected instance.
+/// Does not open a socket and does not arm a viewport capture.
+fn start_session_capture(world: &mut World, source: Source) -> Result<(), RpcError> {
+    let instance_id = {
+        let Some(sessions) = world.get_resource::<crate::remote_sessions::RemoteSessions>() else {
+            return Err(error("capture_no_session", "no profiling session is selected"));
+        };
+        sessions
+            .effective_target_ids(crate::remote_sessions::ToolKind::Profiler)
+            .into_iter()
+            .next()
+            .or_else(|| sessions.selected_ids().first().cloned())
+            .ok_or_else(|| error("capture_no_session", "no profiling session is selected"))?
+    };
+    let summary = world
+        .get_resource::<SessionCaptureInbox>()
+        .and_then(|inbox| inbox.by_instance.get(&instance_id).cloned())
+        .ok_or_else(|| {
+            error(
+                "capture_session_unreachable",
+                "the selected session has no prepared frame summary",
+            )
+        })?;
+    let mut state = world.get_resource_or_insert_with(FrameDebugger::default);
+    state.pending = None;
+    state.capture = None;
+    state.selected = None;
+    state.error = None;
+    state.open = true;
+    state.source = source;
+    state.remote_capture = Some(summary);
+    Ok(())
+}
+
 fn capture_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     match params.get("action").and_then(Value::as_str) {
         Some("start") => match params.get("source").map(|s| s.as_str()) {
             None | Some(Some("viewport")) => start_with(world, request_params(params)?),
             Some(Some("play_window")) => start_play_window(world, request_params(params)?)?,
+            Some(Some("process")) => start_session_capture(world, Source::Process)?,
+            Some(Some("remote")) => start_session_capture(world, Source::Remote)?,
             Some(_) => {
                 return Err(error(
                     "frame_capture_action",
-                    "source must be viewport or play_window",
+                    "source must be viewport, play_window, process, or remote",
                 ));
             }
         },
@@ -811,7 +873,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "source",
                         kind: "string",
                         required: false,
-                        description: "start: viewport (default, the main viewport's active pane) or play_window (the in-process play window).",
+                        description: "start: viewport (default, the main viewport's active pane), play_window (the in-process play window), process, or remote (a Sessions selection).",
                     },
                     ParamSchema {
                         name: "replay",
@@ -820,7 +882,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "start: a draw's 16-character hex identity (from a previous capture's draws) to replay alone; its row then carries a partial image when its pass replays draws.",
                     },
                 ],
-                result: "{ state, open, pane?, frame?, passes, recorded?, selected?, completed, copies, staging_bytes, pass_copies, skipped, request, draws, draw_selected?, replay?, source, limitations, error? }",
+                result: "{ state, open, pane?, frame?, passes, recorded?, selected?, completed, copies, staging_bytes, pass_copies, skipped, request, draws, draw_selected?, replay?, source, limitations, error?, remote_capture? }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -989,6 +1051,9 @@ fn panel_ui(ui: &mut egui::Ui, world: &mut World) {
     ));
     let name = &capture.graph.graph.order[index];
     draws_ui(ui, world, &capture, name, frame);
+    if world.resource::<FrameDebugger>().capture.is_none() {
+        return;
+    }
     let mut view = world.resource_mut::<FrameDebugger>();
     let targets = target_indices(&capture, name);
     let skipped: Vec<_> = capture
@@ -1178,8 +1243,113 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
             "Entity: none in the edited level"
         )),
     };
-    if row["partial_image_unavailable"] == "draw_replay_unsupported" {
-        ui.label(tr!("ed-frame-debugger-no-partial-image-this-pass", "No partial image: this pass does not replay its draws one by one; the pass output below is the image after all its draws."));
+    let identity = capture.draws[index].identity;
+    match capture.partial_image(index) {
+        Err("draw_replay_unsupported") => {
+            ui.label(tr!("ed-frame-debugger-no-partial-image-this-pass", "No partial image: this pass does not replay its draws one by one; the pass output below is the image after all its draws."));
+        }
+        Err("draw_replay_not_requested") => {
+            ui.label(tr!(
+                "ed-frame-debugger-replay-this-draw-explains",
+                "Replay this draw alone. The next capture shows the pass up to and including it."
+            ));
+            replay_draw_button(ui, world, identity, frame);
+        }
+        Err(code) => {
+            ui.label(tr!(
+                "ed-frame-debugger-partial-image-unavailable",
+                "Partial image unavailable: { $reason }",
+                reason = code
+            ));
+        }
+        Ok(image) => {
+            ui.label(tr!(
+                "ed-frame-debugger-partial-image",
+                "Partial image ({ $resource }, { $encoding })",
+                resource = image.resource,
+                encoding = image.encoding
+            ));
+            if let Some(pixels) = image.pixels.as_deref() {
+                let stale = world
+                    .resource::<FrameDebugger>()
+                    .partial_texture
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != identity);
+                if stale {
+                    let _span = tracing::info_span!("frame_debugger_partial_image").entered();
+                    let handle = ui.ctx().load_texture(
+                        format!("frame-debugger-partial-{identity:016x}"),
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [image.size[0] as usize, image.size[1] as usize],
+                            pixels,
+                        ),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    world.resource_mut::<FrameDebugger>().partial_texture = Some((identity, handle));
+                }
+                if let Some(texture) = world
+                    .resource::<FrameDebugger>()
+                    .partial_texture
+                    .as_ref()
+                    .filter(|(cached, _)| *cached == identity)
+                    .map(|(_, texture)| texture.clone())
+                {
+                    // Focusable so Tab lands on the preview. The accessible name is the alt text.
+                    ui.add(
+                        egui::Image::from_texture(&texture)
+                            .sense(egui::Sense::focusable_noninteractive())
+                            .max_width(ui.available_width())
+                            .alt_text(tr!(
+                                "ed-frame-debugger-partial-image-preview",
+                                "Partial image of this draw"
+                            )),
+                    );
+                }
+            } else if let Some(code) = image.unavailable {
+                ui.label(tr!(
+                    "ed-frame-debugger-partial-image-unavailable",
+                    "Partial image unavailable: { $reason }",
+                    reason = code
+                ));
+            }
+            replay_draw_button(ui, world, identity, frame);
+        }
+    }
+}
+
+/// Starts a capture that replays `identity`, once per egui frame. View state: not an undo command.
+fn replay_draw_button(ui: &mut egui::Ui, world: &mut World, identity: u64, frame: u64) {
+    if !crate::agent_parity::action_button(ui, &crate::agent_parity::FRAME_DRAW_REPLAY).clicked() {
+        return;
+    }
+    let fresh = {
+        let mut view = world.resource_mut::<FrameDebugger>();
+        if view.last_action_frame == Some(frame) {
+            false
+        } else {
+            view.last_action_frame = Some(frame);
+            true
+        }
+    };
+    if fresh {
+        let (mut request, source) = {
+            let view = world.resource::<FrameDebugger>();
+            (view.request.clone(), view.source)
+        };
+        request.replay = Some(identity);
+        match source {
+            Source::Viewport => start_with(world, request),
+            Source::PlayWindow => {
+                if let Err(err) = start_play_window(world, request) {
+                    world.resource_mut::<FrameDebugger>().error = Some(err.message);
+                }
+            }
+            Source::Process | Source::Remote => {
+                if let Err(err) = start_session_capture(world, source) {
+                    world.resource_mut::<FrameDebugger>().error = Some(err.message);
+                }
+            }
+        }
     }
 }
 
@@ -1616,6 +1786,177 @@ mod tests {
     }
 
     #[test]
+    fn resume_releases_the_partial_image_texture() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "partial-image-lifetime",
+            egui::ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]),
+            egui::TextureOptions::NEAREST,
+        );
+        let mut world = World::new();
+        world.insert_resource(super::FrameDebugger {
+            partial_texture: Some((1, texture)),
+            ..Default::default()
+        });
+        super::resume(&mut world);
+        assert!(world.resource::<super::FrameDebugger>().partial_texture.is_none());
+    }
+
+    /// Replay this draw is a keyboard control on a draw whose pass can replay it. Enter starts
+    /// a capture whose `replay` is that draw's identity. The partial image, when the capture
+    /// already holds one, is a named image in the same panel.
+    #[test]
+    fn frame_debugger_replay_this_draw_is_keyboard_reachable() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.5);
+        let mut world = World::new();
+        let entities: Vec<Entity> = (0..3).map(|_| world.spawn_empty().id()).collect();
+        let mut capture = draw_fixture(&entities);
+        for (i, draw) in capture.draws.iter_mut().enumerate() {
+            draw.identity = 0x2000 + i as u64;
+        }
+        capture.replayable.push(0..3);
+        capture.replay = Some(regia_render::frame_capture::DrawReplay {
+            identity: 0x2000,
+            draw: Some(0),
+            image: Some(regia_render::frame_capture::CapturedTarget {
+                checkpoint: "forward",
+                after_pass: Some("forward".into()),
+                version: None,
+                resource: "hdr_color",
+                frame: 3,
+                size: [2, 2],
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                encoding: "display",
+                pixels: Some(vec![
+                    10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+                ]),
+                unavailable: None,
+            }),
+            unavailable: None,
+        });
+        capture.targets.push(
+            capture
+                .replay
+                .as_ref()
+                .expect("replay")
+                .image
+                .as_ref()
+                .expect("partial image")
+                .clone(),
+        );
+        super::complete(&mut world, capture);
+        super::select_draw(&mut world, 0, false).expect("draw");
+        let identity = super::state(&world)["draws"][0]["identity"]
+            .as_str()
+            .expect("identity")
+            .to_owned();
+        let size = [1200.0, 2400.0];
+        let drawn = frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+        assert!(crate::a11y_audit::unnamed_widgets(&drawn).is_empty());
+        let texture_id = world
+            .resource::<super::FrameDebugger>()
+            .partial_texture
+            .as_ref()
+            .expect("partial texture")
+            .1
+            .id();
+        for _ in 0..3 {
+            frame(&ctx, size, vec![], |ui| super::panel_ui(ui, &mut world));
+            assert_eq!(
+                world
+                    .resource::<super::FrameDebugger>()
+                    .partial_texture
+                    .as_ref()
+                    .expect("cached texture")
+                    .1
+                    .id(),
+                texture_id
+            );
+        }
+        tab_to(&ctx, size, "Partial image of this draw", false, 80, |ui| {
+            super::panel_ui(ui, &mut world)
+        });
+        tab_to(&ctx, size, "Replay this draw", false, 80, |ui| {
+            super::panel_ui(ui, &mut world)
+        });
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            |ui| super::panel_ui(ui, &mut world),
+        );
+        let state = super::state(&world);
+        assert_eq!(state["state"], "pending", "{state}");
+        assert_eq!(state["request"]["replay"], identity, "{state}");
+        let view = world.resource::<super::FrameDebugger>();
+        assert!(view.partial_texture.is_none());
+        assert!(
+            view.textures.is_empty(),
+            "the pending capture must not reuse old previews"
+        );
+    }
+
+    fn check_play_window_replay_button(open: bool) {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        world.insert_resource(super::FrameDebugger {
+            source: super::Source::PlayWindow,
+            ..Default::default()
+        });
+        world.insert_resource(crate::play_window::PlayWindowStatus {
+            open,
+            ..Default::default()
+        });
+        super::complete(&mut world, snapshot_fixture());
+        let size = [600.0, 200.0];
+        frame(&ctx, size, vec![], |ui| {
+            super::replay_draw_button(ui, &mut world, 1, 42)
+        });
+        tab_to(&ctx, size, "Replay this draw", false, 8, |ui| {
+            super::replay_draw_button(ui, &mut world, 1, 42)
+        });
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            |ui| super::replay_draw_button(ui, &mut world, 1, 42),
+        );
+        let state = super::state(&world);
+        assert_eq!(state["source"], "play_window", "{state}");
+        assert!(!super::pending(&world, 0), "the viewport must not be armed");
+        if open {
+            assert_eq!(state["state"], "pending", "{state}");
+            assert_eq!(state["request"]["replay"], "0000000000000001", "{state}");
+            let mut play = World::new();
+            super::sync_play_window(&mut world, &mut play);
+            assert!(super::play_capture_requested(&play));
+            assert_eq!(super::pass_request(&play).replay, Some(1));
+        } else {
+            assert_eq!(state["state"], "frozen", "{state}");
+            assert!(
+                state["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("No play window")),
+                "{state}"
+            );
+            assert_eq!(state["request"]["replay"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn frame_debugger_replay_keeps_the_play_window_source() {
+        check_play_window_replay_button(true);
+    }
+
+    #[test]
+    fn frame_debugger_replay_retains_capture_when_the_play_window_closed() {
+        check_play_window_replay_button(false);
+    }
+
+    #[test]
     fn frame_debugger_keyboard_capture_select_resume_at_ui_scales() {
         use crate::canvas_keys::test_input::{frame, key, tab_to};
         for scale in [1.0, 1.5, 2.0] {
@@ -2039,5 +2380,45 @@ mod tests {
                 "{name} draw_count must match recorded draws: {pass_row}"
             );
         }
+    }
+
+    #[test]
+    fn frame_capture_process_source_uses_the_session_inbox() {
+        let mut world = World::new();
+        let err = super::capture_method(&mut world, &json!({"action":"start", "source":"process"}))
+            .expect_err("no session");
+        assert_eq!(err.data.as_ref().expect("code")["code"], "capture_no_session");
+        assert_eq!(super::state(&world)["source"], "viewport");
+        assert!(super::state(&world).get("remote_capture").is_none());
+
+        let mut sessions = crate::remote_sessions::RemoteSessions::default();
+        let added = sessions.add_manual_address("127.0.0.1:9", None, Some("Local".into()), 0);
+        let id = added.report.instance_id.clone();
+        sessions
+            .select_instances(std::slice::from_ref(&id))
+            .expect("select");
+        world.insert_resource(sessions);
+        let err = super::capture_method(&mut world, &json!({"action":"start", "source":"remote"}))
+            .expect_err("no summary");
+        assert_eq!(
+            err.data.as_ref().expect("code")["code"],
+            "capture_session_unreachable"
+        );
+        assert_eq!(super::state(&world)["state"], "idle");
+
+        world.insert_resource(super::SessionCaptureInbox {
+            by_instance: [(
+                id,
+                json!({"passes":["color"], "draws":2, "width":64, "height":32, "source":"process"}),
+            )]
+            .into(),
+        });
+        let state = super::capture_method(&mut world, &json!({"action":"start", "source":"process"}))
+            .expect("summary");
+        assert_eq!(state["source"], "process");
+        assert_eq!(state["state"], "frozen");
+        assert_eq!(state["remote_capture"]["draws"], 2);
+        assert_eq!(state["remote_capture"]["passes"][0], "color");
+        assert!(super::state(&world).get("pending").is_none() || super::state(&world)["pane"].is_null());
     }
 }

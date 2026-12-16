@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Ported minimap bake cases (requirements of `tools/maps/test_bake_minimap.py`, regia-absorb-3).
+//! Minimap bake tests: output size and format, byte-identical rebakes, markers, orientation,
+//! surface tints and the exit codes for missing or invalid inputs.
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;

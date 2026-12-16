@@ -12,6 +12,10 @@
 //! hooks from each Full record, compares every recorded hash bit for bit, and names the first
 //! diverging tick and subsystem (ADR-8513). Exit codes: 0 bit-exact, 1 a hash differs or the file
 //! was refused.
+//!
+//! `regia net desync-bisect <seat logs...>` works without a bundle: it reads each seat's per-tick
+//! state-hash lines and names the first tick whose hashes differ, with each seat's log around it
+//! (ADR-14448). Exit codes: 0 no divergence, 1 a divergence, 2 bad input.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,6 +33,9 @@ pub enum NetCommand {
     /// Re-run a `.lsreplay` lockstep match replay headless from each Full record and check every
     /// recorded hash bit for bit; name the first diverging tick and subsystem (ADR-8513).
     ReplayAudit(ReplayAuditArgs),
+    /// Name the first tick whose logged state hash differs across seats' logs, with each seat's
+    /// log lines around it; for a desync that left no bundle (ADR-14448).
+    DesyncBisect(super::logs::multiseat::BisectArgs),
 }
 
 /// Arguments of `regia net replay-audit`.
@@ -62,6 +69,7 @@ pub fn run(command: &NetCommand) -> ExitCode {
     match command {
         NetCommand::DesyncReplay(args) => desync_replay(args, &ReplayRegistry::with_builtin()),
         NetCommand::ReplayAudit(args) => replay_audit(args, &ReplayRegistry::with_builtin()),
+        NetCommand::DesyncBisect(args) => super::logs::multiseat::run_bisect(args),
     }
 }
 

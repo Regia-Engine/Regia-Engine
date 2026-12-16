@@ -4,7 +4,7 @@
 //! ADR-8501). Nothing here needs the `ecs` feature: the endpoints ([`NetServer`], [`NetClient`]),
 //! the handshake, the tick driver ([`TickClock`] and the server's `TickDriver`), and net messages
 //! declared with `#[derive(NetMessage)]` and carried through a [`NetMessageRegistry`] inside the
-//! game's own payload. A game that keeps its own simulation (DO27's sim, a lockstep RTS) links
+//! game's own payload. A game that keeps its own simulation (a partner game's sim, a lockstep RTS) links
 //! this and nothing of the ECS.
 //!
 //! ```text

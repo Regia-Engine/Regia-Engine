@@ -177,7 +177,7 @@ pub trait ProductModel {
     fn options(&self) -> Value;
     /// Applies a pick (a string, or an array for a multi group) only if the result is sold.
     fn set_pick(&mut self, group: &str, value: &Value, adjust: bool) -> Result<PickApplied, WebError>;
-    /// The current `jewelry.build/1` for the shown view.
+    /// The current `jewelry.build/2` for the shown view.
     fn build(&self, view: &ViewValues) -> Result<Value, WebError>;
     /// Whether the listing is incomplete (never presented as the full range).
     fn incomplete(&self) -> bool;

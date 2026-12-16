@@ -1637,3 +1637,289 @@ fn agent_query_rename_expand_paste_and_folders() {
     );
     assert!(world.get_entity(holder).is_ok());
 }
+
+fn entity(bits: u64) -> Entity {
+    Entity::try_from_bits(bits).expect("id")
+}
+
+/// Names of `entity`'s children, sorted.
+fn child_names(world: &World, entity: Entity) -> Vec<String> {
+    let mut names: Vec<String> = world
+        .get::<Children>(entity)
+        .map(|c| c.iter().map(|e| name_of(world, e)).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// OUT-09 (ADR-13232): Paste as sibling puts the clipboard under the selected entity's parent
+/// (the top level for a root), from the Edit menu and through `editor.paste { sibling_of }`, as
+/// one undo step each.
+#[test]
+fn paste_as_sibling_goes_under_the_selected_entitys_parent_as_one_undo_step() {
+    let mut app = app();
+    let world = app.world_mut();
+    let holder = spawn(world, "Holder", Vec3::new(0.0, 5.0, 0.0));
+    let kid = spawn(world, "Kid", Vec3::new(1.0, 0.0, 0.0));
+    world.entity_mut(kid).insert(ChildOf(holder));
+    let lamp = spawn(world, "Lamp", Vec3::new(3.0, 0.0, 0.0));
+    let bulb = spawn(world, "Bulb", Vec3::new(0.0, 1.0, 0.0));
+    world.entity_mut(bulb).insert(ChildOf(lamp));
+    ok(world, "editor.select", json!({ "entities": [lamp.to_bits()] }));
+    ok(world, "editor.menu_invoke", json!({ "path": "Edit/Copy" }));
+
+    // Edit ▸ Paste as sibling with Kid selected: under Holder, at the copied local transform.
+    ok(world, "editor.select", json!({ "entities": [kid.to_bits()] }));
+    let before = depth(world);
+    let out = ok(
+        world,
+        "editor.menu_invoke",
+        json!({ "path": "Edit/Paste as sibling" }),
+    );
+    assert_eq!(out["parent"], holder.to_bits(), "{out}");
+    let copy = entity(ids(&out["pasted"])[0]);
+    assert_eq!(parent_of(world, copy), Some(holder));
+    assert_eq!(name_of(world, copy), "Lamp");
+    assert_eq!(
+        child_names(world, copy),
+        vec!["Bulb".to_string()],
+        "with its child"
+    );
+    assert!((world_pos(world, copy) - Vec3::new(3.0, 5.0, 0.0)).length() < 1e-4);
+    assert_eq!(depth(world), before + 1, "one undo step");
+    assert_eq!(
+        world.resource::<Selection>().entities(),
+        &[copy],
+        "the paste is selected"
+    );
+    assert!(undo_world(world));
+    assert!(world.get_entity(copy).is_err(), "one undo removes it");
+    assert_eq!(child_names(world, holder), vec!["Kid".to_string()]);
+
+    // editor.paste { sibling_of }: beside a root goes to the top level.
+    let before = depth(world);
+    let out = ok(world, "editor.paste", json!({ "sibling_of": lamp.to_bits() }));
+    assert_eq!(out["parent"], Value::Null, "{out}");
+    let copy = entity(ids(&out["pasted"])[0]);
+    assert_eq!(parent_of(world, copy), None);
+    assert_eq!(depth(world), before + 1);
+    let out = ok(world, "editor.paste", json!({ "sibling_of": kid.to_bits() }));
+    assert_eq!(parent_of(world, entity(ids(&out["pasted"])[0])), Some(holder));
+
+    // Mixed modes are refused.
+    let err = call(
+        world,
+        "editor.paste",
+        json!({ "sibling_of": kid.to_bits(), "into": holder.to_bits() }),
+    )
+    .expect_err("mixed");
+    assert_eq!(err.data.expect("data")["outliner_error"], "paste_bad_params");
+}
+
+/// OUT-09 (ADR-13232): Paste replacing deletes each selected entity and pastes the clipboard in
+/// its place, keeping its local transform and parent; the whole edit is one undo step, and undo
+/// brings the replaced entities back where they were.
+#[test]
+fn paste_replacing_keeps_each_replaced_transform_and_parent_as_one_undo_step() {
+    let mut app = app();
+    let world = app.world_mut();
+    let holder = spawn(world, "Holder", Vec3::new(0.0, 5.0, 0.0));
+    let a = spawn(world, "A", Vec3::new(1.0, 0.0, 0.0));
+    let a_pose = Transform {
+        translation: Vec3::new(1.0, 0.0, 0.0),
+        rotation: regia_core::math::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        scale: Vec3::splat(2.0),
+    };
+    world.entity_mut(a).insert((a_pose, ChildOf(holder)));
+    let b = spawn(world, "B", Vec3::new(7.0, 0.0, 0.0));
+    let b_pose = *world.get::<Transform>(b).expect("pose");
+    let lamp = spawn(world, "Lamp", Vec3::new(9.0, 9.0, 9.0));
+    let bulb = spawn(world, "Bulb", Vec3::new(0.0, 1.0, 0.0));
+    world.entity_mut(bulb).insert(ChildOf(lamp));
+    ok(world, "editor.select", json!({ "entities": [lamp.to_bits()] }));
+    ok(world, "editor.menu_invoke", json!({ "path": "Edit/Copy" }));
+
+    // Edit ▸ Paste replacing selection with A and B selected.
+    ok(
+        world,
+        "editor.select",
+        json!({ "entities": [a.to_bits(), b.to_bits()] }),
+    );
+    let before = depth(world);
+    let out = ok(
+        world,
+        "editor.menu_invoke",
+        json!({ "path": "Edit/Paste replacing selection" }),
+    );
+    let replaced = ids(&out["replaced"]);
+    assert_eq!(replaced.len(), 2, "{out}");
+    let pasted: Vec<Entity> = ids(&out["pasted"]).into_iter().map(entity).collect();
+    assert_eq!(pasted.len(), 2, "one copy per replaced entity: {out}");
+    assert!(
+        world.get_entity(a).is_err() && world.get_entity(b).is_err(),
+        "replaced are gone"
+    );
+    let in_a = pasted
+        .iter()
+        .copied()
+        .find(|e| parent_of(world, *e) == Some(holder))
+        .expect("a copy under Holder");
+    let in_b = pasted
+        .iter()
+        .copied()
+        .find(|e| parent_of(world, *e).is_none())
+        .expect("a copy at the top level");
+    for (copy, pose) in [(in_a, a_pose), (in_b, b_pose)] {
+        let got = *world.get::<Transform>(copy).expect("pose");
+        assert!(
+            got.translation.distance(pose.translation) < 1e-4,
+            "{got:?} vs {pose:?}"
+        );
+        // `Quat::angle_between` is `2 * acos(|q·r|)`. A quarter turn's length squared is
+        // 0.99999994, so that quaternion's angle with itself is about 7e-4. The absolute dot
+        // is 1 when the two rotations are the same orientation.
+        assert!(
+            got.rotation.dot(pose.rotation).abs() > 1.0 - 1e-5,
+            "{got:?} vs {pose:?}"
+        );
+        assert!(got.scale.distance(pose.scale) < 1e-4, "{got:?} vs {pose:?}");
+        assert_eq!(name_of(world, copy), "Lamp");
+        assert_eq!(child_names(world, copy), vec!["Bulb".to_string()]);
+    }
+    assert_eq!(depth(world), before + 1, "one undo step");
+    let mut selected = world.resource::<Selection>().entities().to_vec();
+    selected.sort();
+    let mut want = pasted.clone();
+    want.sort();
+    assert_eq!(selected, want, "the copies are selected");
+
+    // One undo: the copies go, A and B come back with their parents and poses.
+    assert!(undo_world(world));
+    assert!(
+        pasted.iter().all(|e| world.get_entity(*e).is_err()),
+        "copies removed"
+    );
+    let a = by_name(world, "A");
+    let b = by_name(world, "B");
+    assert_eq!(parent_of(world, a), Some(holder));
+    assert_eq!(parent_of(world, b), None);
+    assert!(
+        world
+            .get::<Transform>(a)
+            .expect("pose")
+            .scale
+            .distance(Vec3::splat(2.0))
+            < 1e-4
+    );
+
+    // editor.paste { replace }.
+    let before = depth(world);
+    let out = ok(world, "editor.paste", json!({ "replace": [b.to_bits()] }));
+    assert_eq!(ids(&out["replaced"]), vec![b.to_bits()], "{out}");
+    let copy = entity(ids(&out["pasted"])[0]);
+    assert!((world_pos(world, copy) - Vec3::new(7.0, 0.0, 0.0)).length() < 1e-4);
+    assert_eq!(depth(world), before + 1);
+    let err = call(
+        world,
+        "editor.paste",
+        json!({ "replace": [a.to_bits()], "at_original": true }),
+    )
+    .expect_err("mixed");
+    assert_eq!(err.data.expect("data")["outliner_error"], "paste_bad_params");
+}
+
+/// OUT-11 (ADR-13232): an entity's reference copies as its guid or its hierarchy path (escaped,
+/// with `[n]` for same-named siblings) and resolves back to the same entity.
+#[test]
+fn entity_references_copy_as_guid_and_path_and_resolve_back() {
+    let mut app = app();
+    let world = app.world_mut();
+    let holder = spawn(world, "Holder", Vec3::ZERO);
+    let twins: Vec<Entity> = (0..2)
+        .map(|i| {
+            let twin = spawn(world, "Twin", Vec3::new(i as f32, 0.0, 0.0));
+            world.entity_mut(twin).insert(ChildOf(holder));
+            twin
+        })
+        .collect();
+    let slashed = spawn(world, "a/b[1]", Vec3::ZERO);
+    let bare = world
+        .spawn((Name::new("Bare".to_string()), Transform::default()))
+        .id();
+    let copy = |world: &mut World, entity: Entity, form: &str| {
+        ok(
+            world,
+            "editor.entity_reference_copy",
+            json!({ "entity": entity.to_bits(), "form": form }),
+        )["reference"]
+            .as_str()
+            .expect("text")
+            .to_string()
+    };
+    let resolve = |world: &mut World, reference: &str| {
+        let out = ok(
+            world,
+            "editor.entity_reference_resolve",
+            json!({ "reference": reference }),
+        );
+        (out["entity"].as_u64().expect("entity"), out["form"].clone())
+    };
+
+    // Guid form.
+    let guid = copy(world, twins[1], "guid");
+    assert_eq!(
+        Some(guid.clone()),
+        world.get::<EntityGuid>(twins[1]).map(|g| g.0.to_string())
+    );
+    assert_eq!(resolve(world, &guid), (twins[1].to_bits(), json!("guid")));
+
+    // Path form: same-named siblings are told apart by index, in Outliner order.
+    let paths: Vec<String> = twins.iter().map(|t| copy(world, *t, "path")).collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec!["/Holder/Twin", "/Holder/Twin[1]"]);
+    for (twin, path) in twins.iter().zip(&paths) {
+        assert_eq!(resolve(world, path), (twin.to_bits(), json!("path")));
+    }
+    let path = copy(world, slashed, "path");
+    assert_eq!(path, r"/a\/b\[1]");
+    assert_eq!(resolve(world, &path).0, slashed.to_bits());
+    assert_eq!(copy(world, holder, "path"), "/Holder");
+
+    // Refusals.
+    let reason = |world: &mut World, method: &str, params: Value| {
+        call(world, method, params)
+            .expect_err("refused")
+            .data
+            .expect("data")["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let copy_of = |entity: Entity, form: &str| json!({ "entity": entity.to_bits(), "form": form });
+    assert_eq!(
+        reason(world, "editor.entity_reference_copy", copy_of(bare, "guid")),
+        "reference_no_guid"
+    );
+    assert_eq!(
+        reason(world, "editor.entity_reference_copy", copy_of(bare, "id")),
+        "reference_bad_form"
+    );
+    let missing = |text: &str| json!({ "reference": text });
+    assert_eq!(
+        reason(
+            world,
+            "editor.entity_reference_resolve",
+            missing("/Holder/Twin[2]")
+        ),
+        "reference_not_found"
+    );
+    assert_eq!(
+        reason(world, "editor.entity_reference_resolve", missing("/Holder[x]")),
+        "reference_malformed"
+    );
+    assert_eq!(
+        reason(world, "editor.entity_reference_resolve", missing("12345")),
+        "reference_malformed"
+    );
+}

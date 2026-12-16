@@ -9,17 +9,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use rapier3d::dynamics::{
-    CCDSolver, ImpulseJointHandle, ImpulseJointSet, IslandManager, MultibodyJointSet, RigidBodyHandle,
-    RigidBodySet, SoftBodySet,
+    CCDSolver, ImpulseJointHandle, ImpulseJointSet, MultibodyJointSet, RigidBodyHandle, SoftBodySet,
 };
-use rapier3d::geometry::{BroadPhaseBvh, ColliderHandle, ColliderSet, NarrowPhase};
+use rapier3d::geometry::{ColliderHandle, NarrowPhase};
 use rapier3d::math::Vector;
 use rapier3d::pipeline::{PhysicsPipeline, QueryFilter, QueryPipeline, QueryPipelineMut};
 use regia_app::{FixedTime, StepPolicy};
 use regia_core::math::Vec3;
 use regia_ecs::prelude::*;
 
+use crate::backend::{StepParams, WorldBackend};
 use crate::events::EventBuffer;
+use crate::tracked_sets::{TrackedBodySet, TrackedBroadPhase, TrackedColliderSet, TrackedIslandManager};
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -188,20 +189,26 @@ impl BodyBudget {
 /// The rapier physics world, stepped in `FixedUpdate`.
 #[derive(Resource)]
 pub struct PhysicsWorld {
-    /// Rapier's rigid body set.
-    pub bodies: RigidBodySet,
-    /// Rapier's collider set.
-    pub colliders: ColliderSet,
+    /// Rapier's rigid body set. Reads dereference to the
+    /// [`RigidBodySet`](rapier3d::dynamics::RigidBodySet); every mutable path
+    /// records the bodies it touches for the `phys_v2` mirror ([`TrackedBodySet`]).
+    pub bodies: TrackedBodySet,
+    /// Rapier's collider set. Reads dereference to the
+    /// [`ColliderSet`](rapier3d::geometry::ColliderSet); every mutable path
+    /// records the parent bodies it touches for the `phys_v2` mirror ([`TrackedColliderSet`]).
+    pub colliders: TrackedColliderSet,
     /// Joints (empty for M14 debris).
     pub impulse_joints: ImpulseJointSet,
     /// Multibody joints (empty for M14 debris).
     pub multibody_joints: MultibodyJointSet,
     /// Soft body set (empty for M14 debris).
     pub soft_bodies: SoftBodySet,
-    /// Island manager for sleeping/active set management.
-    pub islands: IslandManager,
-    /// Broad-phase for collision detection.
-    pub broad_phase: BroadPhaseBvh,
+    /// Island manager for sleeping/active set management (lazily backed by the core world under
+    /// `phys_v2`, dereferencing to [`IslandManager`](rapier3d::dynamics::IslandManager)).
+    pub islands: TrackedIslandManager,
+    /// Broad-phase for collision detection (lazily materialized on demand under `phys_v2`,
+    /// dereferencing to [`BroadPhaseBvh`](rapier3d::geometry::BroadPhaseBvh)).
+    pub broad_phase: TrackedBroadPhase,
     /// Narrow-phase for contact generation.
     pub narrow_phase: NarrowPhase,
     /// CCD solver.
@@ -374,14 +381,31 @@ pub struct PhysicsStats {
 
 impl Default for PhysicsWorld {
     fn default() -> Self {
+        let backend = crate::backend::BackendState::default();
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let (bodies, colliders, islands) = {
+            let mut bodies = TrackedBodySet::new();
+            let mut colliders = TrackedColliderSet::new();
+            let mut islands = TrackedIslandManager::new();
+            bodies.attach_core(backend.v2.clone());
+            colliders.attach_core(backend.v2.clone());
+            islands.attach_core(backend.v2.clone());
+            (bodies, colliders, islands)
+        };
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let (bodies, colliders, islands) = (
+            TrackedBodySet::new(),
+            TrackedColliderSet::new(),
+            TrackedIslandManager::new(),
+        );
         Self {
-            bodies: RigidBodySet::new(),
-            colliders: ColliderSet::new(),
+            bodies,
+            colliders,
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
             soft_bodies: SoftBodySet::new(),
-            islands: IslandManager::new(),
-            broad_phase: BroadPhaseBvh::new(),
+            islands,
+            broad_phase: TrackedBroadPhase::new(),
             narrow_phase: NarrowPhase::new(),
             ccd_solver: CCDSolver::new(),
             pipeline: PhysicsPipeline::new(),
@@ -409,7 +433,7 @@ impl Default for PhysicsWorld {
             event_log: crate::events::EventLog::default(),
             #[cfg(feature = "capture")]
             capture: crate::capture::RapierCapture::default(),
-            backend: crate::backend::BackendState::default(),
+            backend,
             contact_filter: None,
             contact_pre_solve: None,
         }
@@ -477,6 +501,7 @@ impl PhysicsWorld {
     }
 
     /// The collider a query hit reports: a complex twin answers for the collider it belongs to.
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     pub(crate) fn query_owner(&self, handle: ColliderHandle) -> ColliderHandle {
         self.query_twins.get(&handle).copied().unwrap_or(handle)
     }
@@ -487,15 +512,36 @@ impl PhysicsWorld {
         self.query_twins.remove(&handle);
         if let Some(twin) = self.twin_of.remove(&handle) {
             self.query_twins.remove(&twin);
-            if self.colliders.contains(twin) {
-                let PhysicsWorld {
-                    bodies,
-                    islands,
-                    colliders,
-                    soft_bodies,
-                    ..
-                } = self;
-                colliders.remove(twin, islands, bodies, soft_bodies, false);
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            {
+                let parent = self
+                    .colliders
+                    .with_untracked(|c| c.get(twin).and_then(|co| co.parent()));
+                let has_twin = self.colliders.with_untracked(|c| c.contains(twin));
+                if has_twin {
+                    let PhysicsWorld {
+                        bodies,
+                        islands,
+                        colliders,
+                        soft_bodies,
+                        ..
+                    } = self;
+                    colliders.remove_for_facade(twin, islands, bodies, soft_bodies, false);
+                    crate::backend::phys_v2::enqueue_remove_collider(self, parent, twin);
+                }
+            }
+            #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+            {
+                if self.colliders.contains(twin) {
+                    let PhysicsWorld {
+                        bodies,
+                        islands,
+                        colliders,
+                        soft_bodies,
+                        ..
+                    } = self;
+                    colliders.remove(twin, islands, bodies, soft_bodies, false);
+                }
             }
         }
     }
@@ -516,11 +562,19 @@ impl PhysicsWorld {
         self.body_handles.insert(entity, handle);
         // A body created asleep (`RigidBody::start_asleep`) starts in the asleep set, so its
         // first scan reports nothing.
-        if self
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let starts_asleep = self.bodies.with_untracked(|store| {
+            store
+                .set
+                .get(handle)
+                .is_some_and(|b| b.is_dynamic() && b.is_sleeping())
+        });
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let starts_asleep = self
             .bodies
             .get(handle)
-            .is_some_and(|b| b.is_dynamic() && b.is_sleeping())
-        {
+            .is_some_and(|b| b.is_dynamic() && b.is_sleeping());
+        if starts_asleep {
             self.asleep_bodies.insert(handle);
             self.pending_start_asleep.push(handle);
         }
@@ -536,22 +590,49 @@ impl PhysicsWorld {
     ///
     /// The view borrows the sets; build one per query (cheap — it is just references).
     pub fn query_pipeline<'a>(&'a self, filter: QueryFilter<'a>) -> QueryPipeline<'a> {
-        self.broad_phase.as_query_pipeline(
-            self.narrow_phase.query_dispatcher(),
-            &self.bodies,
-            &self.colliders,
-            filter,
-        )
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let bodies: &rapier3d::dynamics::RigidBodySet = &self.bodies;
+            let bp = self.broad_phase.ensure_materialized(bodies, &self.colliders);
+            let colliders: &rapier3d::geometry::ColliderSet = &self.colliders;
+            bp.as_query_pipeline(self.narrow_phase.query_dispatcher(), bodies, colliders, filter)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            self.broad_phase.as_query_pipeline(
+                self.narrow_phase.query_dispatcher(),
+                &self.bodies,
+                &self.colliders,
+                filter,
+            )
+        }
     }
 
     /// A mutable query-pipeline view (character-controller pushes need it).
     pub fn query_pipeline_mut<'a>(&'a mut self, filter: QueryFilter<'a>) -> QueryPipelineMut<'a> {
-        self.broad_phase.as_query_pipeline_mut(
-            self.narrow_phase.query_dispatcher(),
-            &mut self.bodies,
-            &mut self.colliders,
-            filter,
-        )
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let PhysicsWorld {
+                bodies,
+                colliders,
+                broad_phase,
+                narrow_phase,
+                ..
+            } = self;
+            let bodies_ref: &mut rapier3d::dynamics::RigidBodySet = &mut *bodies;
+            let bp = broad_phase.ensure_materialized_mut(bodies_ref, colliders);
+            let colliders_ref: &mut rapier3d::geometry::ColliderSet = &mut *colliders;
+            bp.as_query_pipeline_mut(narrow_phase.query_dispatcher(), bodies_ref, colliders_ref, filter)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            self.broad_phase.as_query_pipeline_mut(
+                self.narrow_phase.query_dispatcher(),
+                &mut self.bodies,
+                &mut self.colliders,
+                filter,
+            )
+        }
     }
 
     /// Removes a body and its colliders from the rapier world, cleaning the entity maps.
@@ -564,6 +645,12 @@ impl PhysicsWorld {
     pub(crate) fn remove_body_listing_colliders(&mut self, handle: RigidBodyHandle) -> Vec<Entity> {
         // The colliders attached to this body (removed with it), from the body's own list:
         // O(colliders on the body), so despawning thousands of bodies stays linear.
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let attached: Vec<ColliderHandle> = self
+            .bodies
+            .with_untracked(|store| store.set.get(handle).map(|rb| rb.colliders().to_vec()))
+            .unwrap_or_default();
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         let attached: Vec<ColliderHandle> = self
             .bodies
             .get(handle)
@@ -605,12 +692,30 @@ impl PhysicsWorld {
         asleep_bodies.remove(&handle);
         // Sensor flags must be read before the colliders go.
         let attached_handles = attached.clone();
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let attached: Vec<(ColliderHandle, Option<bool>)> = colliders.with_untracked(|set| {
+            attached
+                .into_iter()
+                .map(|ch| (ch, sensor_flag_before_removal(set.get(ch))))
+                .collect()
+        });
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         let attached: Vec<(ColliderHandle, Option<bool>)> = attached
             .into_iter()
             .map(|ch| (ch, sensor_flag_before_removal(colliders.get(ch))))
             .collect();
-        rapier3d::dynamics::RigidBodySet::remove(
-            bodies,
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        bodies.remove_for_facade(
+            handle,
+            islands,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            true,
+        );
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        bodies.remove(
             handle,
             islands,
             colliders,
@@ -645,15 +750,22 @@ impl PhysicsWorld {
             joint_handles.remove(&entity);
         }
         // Twins were attached to the same body and went with it.
-        for ch in attached_handles {
+        for &ch in &attached_handles {
             self.forget_query_roles(ch);
         }
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        crate::backend::phys_v2::enqueue_remove_body(self, handle, &attached_handles);
         collider_owners
     }
 
     /// Removes one collider from the rapier world and the entity map.
     pub fn remove_collider(&mut self, handle: ColliderHandle) {
         self.forget_query_roles(handle);
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let (sensor_flag, parent) = self.colliders.with_untracked(|c| {
+            let co = c.get(handle);
+            (sensor_flag_before_removal(co), co.and_then(|co| co.parent()))
+        });
         let PhysicsWorld {
             bodies,
             islands,
@@ -664,7 +776,16 @@ impl PhysicsWorld {
             removed_awaiting_step,
             ..
         } = self;
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         let sensor_flag = sensor_flag_before_removal(colliders.get(handle));
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let has_col = colliders.with_untracked(|c| c.contains(handle));
+            if has_col {
+                colliders.remove_for_facade(handle, islands, bodies, soft_bodies, false);
+            }
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         if colliders.contains(handle) {
             colliders.remove(handle, islands, bodies, soft_bodies, false);
         }
@@ -678,6 +799,8 @@ impl PhysicsWorld {
                 removed_awaiting_step.insert(handle, (entity, sensor));
             }
         }
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        crate::backend::phys_v2::enqueue_remove_collider(self, parent, handle);
     }
 
     /// Removes a joint created for `entity` (joint component removed or entity despawned).
@@ -686,6 +809,8 @@ impl PhysicsWorld {
             && self.impulse_joints.contains(handle)
         {
             self.impulse_joints.remove(handle, true);
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            crate::backend::phys_v2::enqueue_remove_joint(self, handle);
         }
     }
 
@@ -693,6 +818,11 @@ impl PhysicsWorld {
     /// first, then colliders removed before that step.
     pub(crate) fn event_participant(&self, handle: ColliderHandle) -> Option<(Entity, bool)> {
         if let Some(entity) = self.collider_entities.get(&handle) {
+            #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+            let sensor = self
+                .colliders
+                .with_untracked(|c| c.get(handle).is_some_and(|c| c.is_sensor()));
+            #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
             let sensor = self.colliders.get(handle).is_some_and(|c| c.is_sensor());
             return Some((*entity, sensor));
         }
@@ -729,16 +859,38 @@ impl PhysicsWorld {
         }
         let _span = tracing::debug_span!("wake_start_asleep").entered();
         self.start_asleep_running.clear();
-        for &handle in &self.pending_start_asleep {
-            if let Some(body) = self.bodies.get_mut(handle)
-                && body.is_dynamic()
-                && body.is_sleeping()
-            {
-                self.start_asleep_running.push(handle);
-                body.wake_up(true);
-            }
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let pending = std::mem::take(&mut self.pending_start_asleep);
+            let PhysicsWorld {
+                bodies,
+                start_asleep_running,
+                ..
+            } = self;
+            bodies.with_untracked(|store| {
+                for handle in pending {
+                    if let Some(body) = store.set.get(handle)
+                        && body.is_dynamic()
+                        && body.is_sleeping()
+                    {
+                        start_asleep_running.push(handle);
+                    }
+                }
+            });
         }
-        self.pending_start_asleep.clear();
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            for &handle in &self.pending_start_asleep {
+                if let Some(body) = self.bodies.get_mut(handle)
+                    && body.is_dynamic()
+                    && body.is_sleeping()
+                {
+                    self.start_asleep_running.push(handle);
+                    body.wake_up(true);
+                }
+            }
+            self.pending_start_asleep.clear();
+        }
     }
 
     /// Puts back to sleep the start-asleep bodies [`Self::wake_start_asleep`] ran awake through
@@ -755,70 +907,78 @@ impl PhysicsWorld {
         if self.start_asleep_running.is_empty() {
             return;
         }
-        let _span = tracing::debug_span!("settle_start_asleep").entered();
-        let running = std::mem::take(&mut self.start_asleep_running);
-        let candidates: HashSet<RigidBodyHandle> = running
-            .iter()
-            .copied()
-            .filter(|h| self.bodies.get(*h).is_some_and(|b| b.is_dynamic()))
-            .collect();
-        // Touching partners of each candidate, split into other candidates and awake bodies.
-        let mut links: HashMap<RigidBodyHandle, Vec<RigidBodyHandle>> = HashMap::new();
-        let mut disturbed: Vec<RigidBodyHandle> = Vec::new();
-        for &handle in &running {
-            if !candidates.contains(&handle) {
-                continue;
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            // The core enforces `BodyDef::start_asleep` natively during `step_world`.
+            self.start_asleep_running.clear();
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let _span = tracing::debug_span!("settle_start_asleep").entered();
+            let running = std::mem::take(&mut self.start_asleep_running);
+            let candidates: HashSet<RigidBodyHandle> = running
+                .iter()
+                .copied()
+                .filter(|h| self.bodies.get(*h).is_some_and(|b| b.is_dynamic()))
+                .collect();
+            // Touching partners of each candidate, split into other candidates and awake bodies.
+            let mut links: HashMap<RigidBodyHandle, Vec<RigidBodyHandle>> = HashMap::new();
+            let mut disturbed: Vec<RigidBodyHandle> = Vec::new();
+            for &handle in &running {
+                if !candidates.contains(&handle) {
+                    continue;
+                }
+                let Some(body) = self.bodies.get(handle) else {
+                    continue;
+                };
+                let mut touched_awake = false;
+                for &collider in body.colliders() {
+                    for pair in self.narrow_phase.contact_pairs_with(collider) {
+                        if !pair.has_any_active_contact() {
+                            continue;
+                        }
+                        let far = if pair.collider1 == collider {
+                            pair.collider2
+                        } else {
+                            pair.collider1
+                        };
+                        let Some(other) = self.colliders.get(far).and_then(|c| c.parent()) else {
+                            continue;
+                        };
+                        if other == handle {
+                            continue;
+                        }
+                        if candidates.contains(&other) {
+                            links.entry(handle).or_default().push(other);
+                        } else if self
+                            .bodies
+                            .get(other)
+                            .is_some_and(|b| !b.is_fixed() && !b.is_sleeping())
+                        {
+                            touched_awake = true;
+                        }
+                    }
+                }
+                if touched_awake {
+                    disturbed.push(handle);
+                }
             }
-            let Some(body) = self.bodies.get(handle) else {
-                continue;
-            };
-            let mut touched_awake = false;
-            for &collider in body.colliders() {
-                for pair in self.narrow_phase.contact_pairs_with(collider) {
-                    if !pair.has_any_active_contact() {
-                        continue;
-                    }
-                    let far = if pair.collider1 == collider {
-                        pair.collider2
-                    } else {
-                        pair.collider1
-                    };
-                    let Some(other) = self.colliders.get(far).and_then(|c| c.parent()) else {
-                        continue;
-                    };
-                    if other == handle {
-                        continue;
-                    }
-                    if candidates.contains(&other) {
-                        links.entry(handle).or_default().push(other);
-                    } else if self
-                        .bodies
-                        .get(other)
-                        .is_some_and(|b| !b.is_fixed() && !b.is_sleeping())
-                    {
-                        touched_awake = true;
+            // A disturbance spreads through touching candidates.
+            let mut awake: HashSet<RigidBodyHandle> = disturbed.iter().copied().collect();
+            while let Some(handle) = disturbed.pop() {
+                for &next in links.get(&handle).into_iter().flatten() {
+                    if awake.insert(next) {
+                        disturbed.push(next);
                     }
                 }
             }
-            if touched_awake {
-                disturbed.push(handle);
-            }
-        }
-        // A disturbance spreads through touching candidates.
-        let mut awake: HashSet<RigidBodyHandle> = disturbed.iter().copied().collect();
-        while let Some(handle) = disturbed.pop() {
-            for &next in links.get(&handle).into_iter().flatten() {
-                if awake.insert(next) {
-                    disturbed.push(next);
+            for handle in running {
+                if !candidates.contains(&handle) || awake.contains(&handle) {
+                    continue;
                 }
-            }
-        }
-        for handle in running {
-            if !candidates.contains(&handle) || awake.contains(&handle) {
-                continue;
-            }
-            if let Some(body) = self.bodies.get_mut(handle) {
-                body.sleep();
+                if let Some(body) = self.bodies.get_mut(handle) {
+                    body.sleep();
+                }
             }
         }
     }
@@ -834,31 +994,38 @@ impl PhysicsWorld {
     /// handle order, stamped with the current step count. A body without an ECS entity updates
     /// the asleep set but reports nothing. Kinematic and static bodies count as awake.
     pub(crate) fn push_sleep_transitions(&mut self) {
-        let _span = tracing::debug_span!("push_sleep_transitions").entered();
-        let step = self.step_count;
-        let PhysicsWorld {
-            bodies,
-            body_entities,
-            asleep_bodies,
-            event_buffer,
-            ..
-        } = self;
-        for (handle, body) in bodies.iter() {
-            let asleep = body.is_dynamic() && body.is_sleeping();
-            if asleep == asleep_bodies.contains(&handle) {
-                continue;
-            }
-            if asleep {
-                asleep_bodies.insert(handle);
-            } else {
-                asleep_bodies.remove(&handle);
-            }
-            if let Some(&entity) = body_entities.get(&handle) {
-                event_buffer.push(crate::events::RawEvent::Sleep {
-                    entity,
-                    step,
-                    slept: asleep,
-                });
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            crate::backend::phys_v2::push_sleep_transitions(self);
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let _span = tracing::debug_span!("push_sleep_transitions").entered();
+            let step = self.step_count;
+            let PhysicsWorld {
+                bodies,
+                body_entities,
+                asleep_bodies,
+                event_buffer,
+                ..
+            } = self;
+            for (handle, body) in bodies.iter() {
+                let asleep = body.is_dynamic() && body.is_sleeping();
+                if asleep == asleep_bodies.contains(&handle) {
+                    continue;
+                }
+                if asleep {
+                    asleep_bodies.insert(handle);
+                } else {
+                    asleep_bodies.remove(&handle);
+                }
+                if let Some(&entity) = body_entities.get(&handle) {
+                    event_buffer.push(crate::events::RawEvent::Sleep {
+                        entity,
+                        step,
+                        slept: asleep,
+                    });
+                }
             }
         }
     }
@@ -868,13 +1035,35 @@ impl PhysicsWorld {
     /// mass. `None` when the entity has no body.
     #[must_use]
     pub fn body_mass_info(&self, entity: Entity) -> Option<BodyMassInfo> {
-        let body = self.bodies.get(*self.body_handles.get(&entity)?)?;
-        let local = &body.mass_properties().local_mprops;
-        Some(BodyMassInfo {
-            mass: body.mass(),
-            center_of_mass: crate::convert::from_rapier_vec3(body.local_center_of_mass()),
-            principal_inertia: crate::convert::from_rapier_vec3(local.principal_inertia()),
-        })
+        let handle = *self.body_handles.get(&entity)?;
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            if !self.bodies.has_pending_change_for(handle) {
+                let v2 = self.backend.v2.read();
+                if let Some(info) = v2.body_mass_info(handle) {
+                    return Some(info);
+                }
+            }
+            self.bodies.with_untracked(|store| {
+                let body = store.set.get(handle)?;
+                let local = &body.mass_properties().local_mprops;
+                Some(BodyMassInfo {
+                    mass: body.mass(),
+                    center_of_mass: crate::convert::from_rapier_vec3(body.local_center_of_mass()),
+                    principal_inertia: crate::convert::from_rapier_vec3(local.principal_inertia()),
+                })
+            })
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let body = self.bodies.get(handle)?;
+            let local = &body.mass_properties().local_mprops;
+            Some(BodyMassInfo {
+                mass: body.mass(),
+                center_of_mass: crate::convert::from_rapier_vec3(body.local_center_of_mass()),
+                principal_inertia: crate::convert::from_rapier_vec3(local.principal_inertia()),
+            })
+        }
     }
 
     /// Counts of bodies, colliders, joints and contacts, plus the last step's cost.
@@ -882,59 +1071,55 @@ impl PhysicsWorld {
     /// Walks every body, collider and contact pair: meant for diagnostics and the agent
     /// protocol, not for per-frame gameplay.
     pub fn stats(&self) -> PhysicsStats {
-        let mut stats = PhysicsStats {
-            bodies: self.bodies.len(),
-            colliders: self.colliders.len().saturating_sub(self.query_twins.len()),
-            query_only_shapes: self.query_only.len(),
-            complex_query_shapes: self.twin_of.len(),
-            joints: self.impulse_joints.len(),
-            steps: self.step_count,
-            last_step_ms: self.last_step_secs * 1000.0,
-            non_finite_inputs: self.non_finite_inputs,
-            events_last_frame: self.event_log.events_last_frame(),
-            ..PhysicsStats::default()
-        };
-        for (_, body) in self.bodies.iter() {
-            if body.is_dynamic() {
-                stats.dynamic += 1;
-                if body.is_sleeping() {
-                    stats.sleeping_dynamic += 1;
-                } else {
-                    stats.awake_dynamic += 1;
-                }
-                if body.is_ccd_enabled() {
-                    stats.ccd_bodies += 1;
-                }
-            } else if body.is_kinematic() {
-                stats.kinematic += 1;
-            } else {
-                stats.fixed += 1;
-            }
-        }
-        stats.sensors = self
-            .colliders
-            .iter()
-            .filter(|(h, c)| {
-                c.is_sensor() && !self.query_twins.contains_key(h) && !self.query_only.contains_key(h)
-            })
-            .count();
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
+            crate::backend::phys_v2::stats(self)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let mut stats = PhysicsStats {
+                bodies: self.bodies.len(),
+                colliders: self.colliders.len().saturating_sub(self.query_twins.len()),
+                query_only_shapes: self.query_only.len(),
+                complex_query_shapes: self.twin_of.len(),
+                joints: self.impulse_joints.len(),
+                steps: self.step_count,
+                last_step_ms: self.last_step_secs * 1000.0,
+                non_finite_inputs: self.non_finite_inputs,
+                events_last_frame: self.event_log.events_last_frame(),
+                ..PhysicsStats::default()
+            };
+            for (_, body) in self.bodies.iter() {
+                if body.is_dynamic() {
+                    stats.dynamic += 1;
+                    if body.is_sleeping() {
+                        stats.sleeping_dynamic += 1;
+                    } else {
+                        stats.awake_dynamic += 1;
+                    }
+                    if body.is_ccd_enabled() {
+                        stats.ccd_bodies += 1;
+                    }
+                } else if body.is_kinematic() {
+                    stats.kinematic += 1;
+                } else {
+                    stats.fixed += 1;
+                }
+            }
+            stats.sensors = self
+                .colliders
+                .iter()
+                .filter(|(h, c)| {
+                    c.is_sensor() && !self.query_twins.contains_key(h) && !self.query_only.contains_key(h)
+                })
+                .count();
             stats.contact_pairs = self
                 .narrow_phase
                 .contact_pairs()
                 .filter(|pair| pair.has_any_active_contact())
                 .count();
+            stats
         }
-        #[cfg(feature = "phys_v2")]
-        {
-            stats.contact_pairs = self
-                .contact_pair_views()
-                .iter()
-                .filter(|pair| pair.active)
-                .count();
-        }
-        stats
     }
 
     /// A 64-bit digest of the simulation state: every body's handle, pose, velocities and
@@ -946,24 +1131,52 @@ impl PhysicsWorld {
     /// prove equal states (it is a hash), but any bit of drift changes it with overwhelming
     /// probability.
     pub fn state_digest(&self) -> u64 {
-        let mut hash = Fnv1a::default();
-        for (handle, body) in self.bodies.iter() {
-            let (index, generation) = handle.into_raw_parts();
-            hash.write_u32(index);
-            hash.write_u32(generation);
-            let pose = body.position();
-            let t = pose.translation;
-            let r = pose.rotation;
-            let lin = body.linvel();
-            let ang = body.angvel();
-            for value in [
-                t.x, t.y, t.z, r.x, r.y, r.z, r.w, lin.x, lin.y, lin.z, ang.x, ang.y, ang.z,
-            ] {
-                hash.write_u32(value.to_bits());
-            }
-            hash.write_u32(u32::from(body.is_sleeping()));
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            crate::backend::phys_v2::state_digest(self)
         }
-        hash.finish()
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let mut hash = Fnv1a::default();
+            for (handle, body) in self.bodies.iter() {
+                let (index, generation) = handle.into_raw_parts();
+                hash.write_u32(index);
+                hash.write_u32(generation);
+                let pose = body.position();
+                let t = pose.translation;
+                let r = pose.rotation;
+                let lin = body.linvel();
+                let ang = body.angvel();
+                for value in [
+                    t.x, t.y, t.z, r.x, r.y, r.z, r.w, lin.x, lin.y, lin.z, ang.x, ang.y, ang.z,
+                ] {
+                    hash.write_u32(value.to_bits());
+                }
+                hash.write_u32(u32::from(body.is_sleeping()));
+            }
+            hash.finish()
+        }
+    }
+
+    /// Advances the selected backend by one step.
+    ///
+    /// Headless callers (a scripted vehicle or hover replay) use this instead of reaching into
+    /// the rapier pipeline. [`crate::step_physics`] does not call it: that path also counts the
+    /// step, settles start-asleep bodies and writes poses back to the ECS.
+    ///
+    /// Solver iterations and CCD substeps are the [`PhysicsSettings`] defaults (4 and 1), the
+    /// same numbers rapier's `IntegrationParameters` starts from. The step counter is left
+    /// unchanged. On the `phys_v2` feature the core integrates the velocities the facade wrote,
+    /// including ray-cast wheel and hover impulses, and the next query reads the core pose
+    /// (ADR-15624). On the rapier backend this is one pipeline step with the facade contact hooks.
+    pub fn step_simulation(&mut self, gravity: Vec3, dt: f32) {
+        let settings = PhysicsSettings::default();
+        let params = StepParams {
+            dt,
+            solver_iterations: settings.solver_iterations.clamp(1, MAX_SOLVER_ITERATIONS),
+            ccd_substeps: settings.ccd_substeps.clamp(1, MAX_CCD_SUBSTEPS),
+        };
+        let _outcome = WorldBackend::step_world(self, gravity, params);
     }
 }
 
@@ -976,14 +1189,17 @@ fn sensor_flag_before_removal(collider: Option<&rapier3d::geometry::Collider>) -
 /// FNV-1a, 64-bit (Fowler–Noll–Vo, public domain): a small, stable, platform-independent
 /// hash for [`PhysicsWorld::state_digest`]. `std`'s `DefaultHasher` is not guaranteed stable
 /// across Rust releases, and digests are compared across processes and builds.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 struct Fnv1a(u64);
 
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 impl Default for Fnv1a {
     fn default() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
 }
 
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 impl Fnv1a {
     fn write_u32(&mut self, value: u32) {
         for byte in value.to_le_bytes() {
@@ -1038,6 +1254,14 @@ mod tests {
         let budget = BodyBudget::default();
         assert!(budget.is_empty());
         assert_eq!(budget.len(), 0);
+    }
+
+    #[test]
+    fn step_simulation_does_not_count_an_ecs_step() {
+        let mut physics = PhysicsWorld::default();
+        let before = physics.step_count;
+        physics.step_simulation(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        assert_eq!(physics.step_count, before);
     }
 
     #[test]

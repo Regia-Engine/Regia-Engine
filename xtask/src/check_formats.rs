@@ -260,6 +260,18 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             migration_sources: regia_matgraph::matfunc_migration_sources(),
         },
         LiveFormat {
+            name: "matparams",
+            version: regia_matgraph::MATPARAMS_FORMAT_VERSION,
+            fingerprint: regia_matgraph::matparams_schema_fingerprint(),
+            migration_sources: regia_matgraph::matparams_migration_sources(),
+        },
+        LiveFormat {
+            name: "matlayer",
+            version: regia_matgraph::MATLAYER_FORMAT_VERSION,
+            fingerprint: regia_matgraph::matlayer_schema_fingerprint(),
+            migration_sources: regia_matgraph::matlayer_migration_sources(),
+        },
+        LiveFormat {
             name: "tilemap",
             version: regia_2d::TILEMAP_FORMAT_VERSION,
             fingerprint: regia_2d::tilemap_schema_fingerprint(),
@@ -479,6 +491,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_agent::render_job::render_job_schema_fingerprint(),
             migration_sources: regia_agent::render_job::render_job_migration_sources(),
         },
+        // Batch sequence render queues (`.render_queue.ron`, v1, batch 4, ADR-14896).
+        LiveFormat {
+            name: "render-queue",
+            version: regia_agent::render_queue::RENDER_QUEUE_FORMAT_VERSION,
+            fingerprint: regia_agent::render_queue::render_queue_schema_fingerprint(),
+            migration_sources: regia_agent::render_queue::render_queue_migration_sources(),
+        },
         // The look-review shot list of `seeing.capture_plate` (spec 27 § 5, ADR-2463).
         LiveFormat {
             name: "shot",
@@ -664,12 +683,12 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_asset::content::content_state_schema_fingerprint(),
             migration_sources: regia_asset::content::content_state_migration_sources(),
         },
-        // Per-entity level directories and layer definitions (spec 37, ADR-1667).
+        // Per-entity level directories and layer definitions (spec 37, ADR-1667, ADR-14432).
         LiveFormat {
             name: "level-dir",
             version: regia_scene::level_dir::LEVEL_DIR_FORMAT_VERSION,
             fingerprint: regia_scene::level_dir::level_dir_schema_fingerprint(),
-            migration_sources: Vec::new(),
+            migration_sources: regia_scene::level_dir::level_dir_migration_sources(),
         },
         LiveFormat {
             name: "layers",
@@ -709,6 +728,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             version: regia_framework::functional::formats::EXPECTED_VALUES_VERSION,
             fingerprint: regia_framework::functional::formats::expected_values_fingerprint(),
             migration_sources: vec![],
+        },
+        // Saved Tests-panel presets (`config/test_presets.ron`, ADR-15233). Version 1 has no migrator.
+        LiveFormat {
+            name: "test-presets",
+            version: regia_framework::functional::formats::TEST_PRESETS_VERSION,
+            fingerprint: regia_framework::functional::formats::test_presets_schema_fingerprint(),
+            migration_sources: regia_framework::functional::formats::test_presets_migration_sources(),
         },
         // Curve tables and choosers (spec 51), attributes, effects and abilities (spec 53); v1 each
         // (registered by ADR-1695).
@@ -1175,6 +1201,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_asset::registry::tag_rules_schema_fingerprint(),
             migration_sources: regia_asset::registry::tag_rules_migration_sources(),
         },
+        // The asset path redirect table, `assets/.redirects.ron` (ADR-14445).
+        LiveFormat {
+            name: "asset-redirects",
+            version: regia_asset::redirects::REDIRECTS_FORMAT_VERSION,
+            fingerprint: regia_asset::redirects::redirects_schema_fingerprint(),
+            migration_sources: regia_asset::redirects::redirects_migration_sources(),
+        },
         // Content Browser collections and favorites (ADR-7759).
         LiveFormat {
             name: "asset-collections",
@@ -1257,7 +1290,7 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_terrain::edit_layers::edit_layers_schema_fingerprint(),
             migration_sources: regia_terrain::edit_layers::edit_layers_migration_sources(),
         },
-        // The deterministic navmesh (`NVM2`, DO27's cooked mesh copied whole; enters at v2, ADR-8174).
+        // The deterministic navmesh (`NVM2`, a partner game's cooked mesh copied whole; enters at v2, ADR-8174).
         LiveFormat {
             name: regia_nav::det::navmesh::NAVMESH_FORMAT,
             version: regia_nav::det::navmesh::NAVMESH_VERSION,
@@ -1442,9 +1475,9 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
         },
         LiveFormat {
             name: regia_configurator::Interface::Build.format_name(),
-            version: regia_configurator::CONTRACT_MAJOR,
+            version: regia_configurator::BUILD_FORMAT_VERSION,
             fingerprint: regia_configurator::Interface::Build.schema_fingerprint(),
-            migration_sources: Vec::new(),
+            migration_sources: regia_configurator::build_migration_sources(),
         },
         LiveFormat {
             name: regia_configurator::Interface::ProductPackage.format_name(),
@@ -1779,6 +1812,14 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_render::foliage_dynamics::config::foliage_config_schema_fingerprint(),
             migration_sources: regia_render::foliage_dynamics::config::foliage_config_migration_sources(),
         },
+        // The pipeline manifest (`.rpman`, ADR-14654): the pipelines a run created, for a later
+        // launch to build first. v1 is the first version.
+        LiveFormat {
+            name: regia_render::pipeline_manifest::MANIFEST_FORMAT,
+            version: regia_render::pipeline_manifest::MANIFEST_VERSION,
+            fingerprint: regia_render::pipeline_manifest::pipeline_manifest_schema_fingerprint(),
+            migration_sources: regia_render::pipeline_manifest::pipeline_manifest_migration_sources(),
+        },
     ];
     // The editor's persisted files (ADR-7902): their types live in the desktop-only `regia_editor`,
     // so the descriptors come from `regia_core::editor_formats` (kept equal to the types by
@@ -1807,6 +1848,27 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
         fingerprint: regia_agent::fog_sight::fog_sight_schema_fingerprint(),
         migration_sources: regia_agent::fog_sight::fog_sight_migration_sources(),
     });
+    // Signed update manifest (`regia_update`, ADR-14442): JSON read by shipped games; a new field means a new
+    // `format` number the old reader refuses, so there are no migrations.
+    formats.push(LiveFormat {
+        name: "update-manifest",
+        version: regia_update::manifest::UPDATE_MANIFEST_FORMAT_VERSION,
+        fingerprint: regia_update::manifest::update_manifest_schema_fingerprint().to_owned(),
+        migration_sources: Vec::new(),
+    });
+    // Feel recordings (`.feelrec`) and tolerance specs (`.feeltol.ron`), ADR-14443. v1 is the first version.
+    formats.push(LiveFormat {
+        name: regia_feel::FEEL_RECORDING_FORMAT,
+        version: regia_feel::FEEL_RECORDING_FORMAT_VERSION,
+        fingerprint: regia_feel::feel_recording_schema_fingerprint(),
+        migration_sources: regia_feel::feel_recording_migration_sources(),
+    });
+    formats.push(LiveFormat {
+        name: regia_feel::FEEL_TOLERANCE_FORMAT,
+        version: regia_feel::FEEL_TOLERANCE_FORMAT_VERSION,
+        fingerprint: regia_feel::feel_tolerance_schema_fingerprint(),
+        migration_sources: regia_feel::feel_tolerance_migration_sources(),
+    });
     formats.push(LiveFormat {
         name: "phys-state-container",
         version: regia_phys_core::container::CONTAINER_VERSION,
@@ -1824,6 +1886,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
         version: regia_physics::ragdoll_v2::RAGDOLL_V2_FORMAT_VERSION,
         fingerprint: regia_physics::ragdoll_v2::ragdoll_v2_schema_fingerprint(),
         migration_sources: regia_physics::ragdoll_v2::ragdoll_v2_migration_sources(),
+    });
+    // Physics capture files (`.physrec`), ADR-15324. v1 is the first version.
+    formats.push(LiveFormat {
+        name: regia_physics::recorder::PHYSREC_FORMAT,
+        version: regia_physics::recorder::PHYSREC_VERSION,
+        fingerprint: regia_physics::recorder::physrec_schema_fingerprint(),
+        migration_sources: regia_physics::recorder::physrec_migration_sources(),
     });
     formats
 }
@@ -2475,7 +2544,7 @@ mod tests {
     /// shipped format copied whole, whose older versions were never written by Regia, so no migrator
     /// chain starts below it. Their history starts at that version (ADR-8174).
     const ENTERED_AT: &[(&str, u32)] = &[
-        // DO27's cooked navmesh (`NVM2`), `regia_nav::det::navmesh` (ADR-8174).
+        // a partner game's cooked navmesh (`NVM2`), `regia_nav::det::navmesh` (ADR-8174).
         ("nav-det-navmesh", 2),
     ];
 

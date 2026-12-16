@@ -75,7 +75,7 @@ a switch or a camera cut the probes take about 30 frames to settle. To compare t
   For a bench run, set `LOOK_R2_PERF_HEAT=1000000` with `look_r2 --perf`. Without it, an idle
   card sits in its low power state and every pass reads about 3× slower.
 
-Look-dev: `LOOK_R2_PROBES=1 cargo run -p lookdev --bin look_r2 -- --out <dir>` renders the DO27
+Look-dev: `LOOK_R2_PROBES=1 cargo run -p lookdev --bin look_r2 -- --out <dir>` renders the partner game
 plates with Depth. `docs/evidence/gi-probes/sheet/` holds the UE | Balanced | Depth sheet.
 `pt_plates` (with `LOOK_R2_PROBES=1`) writes `<shot>_probe_vs_pt_irradiance.png`: probe
 irradiance on the left, the tracer's on the right, at one exposure.

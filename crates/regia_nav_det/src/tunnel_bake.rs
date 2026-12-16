@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/tunnels.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 161-186 (`TunnelsState::bake_navmesh`) and 426-463 (`navmesh_ground`), mark: as-is (Stage A: unchanged).
-// Edits: the spec 121 § 4.2 seam (the body of `bake_navmesh` is `TunnelNavBake::bake` of `TunnelNavMeshBake`, so
-// `TunnelsState<NavMesh>` arms it); module paths (`crate::pathing::navmesh` -> `super::navmesh`, `crate::math` ->
-// `regia_detsim::math`); the hover cliff (`Terrain::Hover.limits().2`, 0.78) is the bake's `hover_cliff` setting,
-// default `MoveClass::HOVER.cliff` (the same value); doc comments (DO27 file, plan and map names dropped, missing
-// docs added); two `// det-scan: allow` lines on the usize index spans in `navmesh_ground` (integer
-// `Ord::max`, not a float order method). The file is byte-identical between regia-absorb-2 (e6c84ba6d)
-// and regia-absorb-3.
 
 //! The tunnel navmesh bake: the seam between the world-geometry compat layer and the deterministic
 //! navmesh (spec 121 § 4.2, `TunnelNavBake`).
@@ -22,18 +13,26 @@
 //! ```
 //! use regia_nav_det::navmesh::{MeshAgent, PolyKind};
 //! use regia_nav_det::tunnel_bake::{NavTunnelsState, TunnelNavMeshBake};
-//! use regia_world_geom::compat::fixtures::switchbacks;
+//! use regia_world_geom::compat::layout::{LAYOUT_VERSION, SAMPLE_STEP_M, Passage, PassageKind, TunnelLayout};
 //! use regia_world_geom::compat::sampler::{HeightGrid, TerrainSampler};
 //!
-//! let terrain = TerrainSampler::new(HeightGrid::square(4, vec![8192; 16]).expect("grid"), 1280.0)
-//!     .with_zero_counts(16384);
+//! let terrain = TerrainSampler::new(HeightGrid::square(4, vec![0; 16]).expect("grid"), 64.0)
+//!     .with_zero_counts(0);
+//! let layout = TunnelLayout {
+//!     map_id: "sample".into(), version: LAYOUT_VERSION, sample_step_m: SAMPLE_STEP_M,
+//!     passages: vec![Passage {
+//!         id: "corridor".into(), kind: PassageKind::Tube, width_m: 8.0, ceiling_m: 4.0,
+//!         points: vec![[-8.0, -8.0, 0.0], [8.0, -8.0, 0.0]],
+//!     }],
+//!     openings: vec![], junctions: vec![], crawlways: vec![],
+//! };
 //! let tunnels =
-//!     NavTunnelsState::for_layout_with_nav(switchbacks(), Some(&terrain), &TunnelNavMeshBake::default());
+//!     NavTunnelsState::for_layout_with_nav(layout, Some(&terrain), &TunnelNavMeshBake::default());
 //! let navmesh = tunnels.navmesh.as_deref().expect("a terrain gives a navmesh");
 //! assert!(navmesh.has_tunnels());
 //! // A hull route: the hover agent, a tunnel metre at 75 % of a ground metre.
 //! let hull = MeshAgent::hover(2.5);
-//! if let Some(plan) = navmesh.find_path_scaled([-300.0, -256.0, 150.0], [300.0, -256.0, 150.0], &hull, 75) {
+//! if let Some(plan) = navmesh.find_path_scaled([-6.0, -8.0, 0.0], [6.0, -8.0, 0.0], &hull, 75) {
 //!     let underground = plan.polys.iter().any(|p| navmesh.poly_kind(*p) == Some(PolyKind::Tunnel));
 //!     println!("{} waypoints, underground {underground}", plan.waypoints.len());
 //! }

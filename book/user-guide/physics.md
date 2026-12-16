@@ -46,6 +46,13 @@ fn spawn_crate(mut commands: Commands) {
 `Cone`, `ConvexHull`, `TriMesh`, `HeightField` or `Compound` shape. The engine syncs transforms
 ECS→physics for kinematically driven bodies and physics→ECS for dynamic ones.
 
+## Resting contacts and replay
+
+With the `regia_physics/phys_v2` feature, a persistent contact point stores the impulse that
+supports its load. A resting stack can carry weight through several bodies and joints. The solver
+stores this impulse in physics world snapshot version 5 so a replay can resume under load.
+Regenerate physics recordings made with earlier solver versions before replaying them.
+
 ## Queries
 
 Query the live world without driving it — raycasts, overlaps, closest points:
@@ -219,3 +226,11 @@ what has been measured (ADR-8511, proposed; published as evidence by ADR-8841 (4
 
 Server-authoritative games do not need any of this: the server's simulation is the truth, and
 clients only predict.
+
+## Facade vehicles on phys_v2
+
+Building `regia_physics` with `phys_v2` steps the facade ray-cast vehicle, the hover craft and a
+networked vehicle through the Regia Physics core (ADR-15624). The wheel and thruster impulses stay
+the facade's; the core integrates the velocity they wrote and resolves the chassis contact.
+`PhysicsWorld::step_simulation` is the headless step on either backend. See
+[Vehicles](vehicles.md).

@@ -388,7 +388,7 @@ pub(crate) fn tool_delta(
             scale_basis,
             ..GizmoDelta::default()
         },
-        GizmoMode::Select => GizmoDelta::default(),
+        GizmoMode::Select | GizmoMode::Combined => GizmoDelta::default(),
     }
 }
 

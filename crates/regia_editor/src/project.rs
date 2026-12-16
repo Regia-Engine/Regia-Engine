@@ -40,6 +40,9 @@ pub struct ProjectBrowserState {
     pub status: String,
     /// The template id New project creates from (one of [`BROWSER_TEMPLATES`]).
     pub template: String,
+    /// Set up revision control in the new project (git, ignore and LFS attribute files, the first
+    /// commit; ADR-13415).
+    pub revision_control: bool,
 }
 
 /// The templates the project browser offers: `(id, label)`, the `regia new` ids minus `quick` and
@@ -61,6 +64,7 @@ impl Default for ProjectBrowserState {
             parent,
             status: String::new(),
             template: "blank".into(),
+            revision_control: false,
         }
     }
 }
@@ -152,6 +156,14 @@ fn draw_browser(
                 }
             }
         });
+        ui.checkbox(
+            &mut state.revision_control,
+            tr!("ed-project-set-up-revision-control", "Set up revision control (git)"),
+        )
+        .on_hover_text(tr!(
+            "ed-project-revision-control-hover",
+            "Create a git repository with ignore rules for build output and per-user editor state, store binary assets with git LFS (lockable), and commit the new project"
+        ));
         ui.horizontal(|ui| {
             if ui
                 .button(tr!("ed-project-create-project", "Create project"))
@@ -276,6 +288,30 @@ pub fn create_and_open(
     })
     .map_err(|err| err.to_string())?;
     open_project(world, &created.root)
+}
+
+/// Sets up revision control in the project [`create_and_open`] just opened (New project's
+/// option, ADR-13415). A failure becomes a line on the opened project's warning: the project stays
+/// open, and the Revision Control window offers setup again.
+pub fn set_up_revision_control(
+    world: &mut World,
+    opened: &mut OpenedProject,
+) -> Option<crate::vcs::setup::SetupReport> {
+    match crate::vcs::agent::set_up(world, None) {
+        Ok(report) => Some(report),
+        Err(error) => {
+            let line = tr!(
+                "ed-project-revision-control-was-not-set-up",
+                "Revision control was not set up: { $reason }",
+                reason = error.message
+            );
+            opened.warning = Some(match opened.warning.take() {
+                Some(warning) => format!("{warning}\n{line}"),
+                None => line,
+            });
+            None
+        }
+    }
 }
 
 /// `[procgen] terrain_edits` from `Regia.toml` (specs/64 § 7.3): whether graphs may change the

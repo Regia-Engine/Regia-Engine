@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! Hitch-hunting span tools for `do27_chase` (`--slow-spans MS`, `--census`).
+//! Hitch-hunting span tools for `partner_chase` (`--slow-spans MS`, `--census`).
 //!
 //! A `tracing` layer that times every span on the frame thread. Each top-level span (one
 //! `render_into` per frame) collects the time of its descendants down to five levels; a frame
@@ -39,7 +39,7 @@ pub struct SpanTools {
 }
 
 /// CPU time by span chain since the last [`SystemSpans::take_frame`], on every thread
-/// (the frame thread and the renderer's encode workers): `do27_bench`'s per-system table.
+/// (the frame thread and the renderer's encode workers): `partner_bench`'s per-system table.
 #[derive(Clone, Default)]
 pub struct SystemSpans(Arc<Mutex<HashMap<String, f64>>>);
 
@@ -165,7 +165,7 @@ pub fn install_systems() -> Option<SystemSpans> {
 }
 
 /// [`install_systems`] plus what a game's telemetry adds: the frame profiler (hitch events read
-/// their top spans from it) and a JSONL sink at `jsonl` (`do27_bench` under `REGIA_TELEMETRY`).
+/// their top spans from it) and a JSONL sink at `jsonl` (`partner_bench` under `REGIA_TELEMETRY`).
 pub fn install_systems_telemetry(
     jsonl: &std::path::Path,
 ) -> Option<(
@@ -197,7 +197,7 @@ pub fn install_systems_telemetry(
     Some((systems, profiler, guard))
 }
 
-/// Span totals for `do27_chase`'s warm probe (`CHASE_WARM_SPANS=1`), set once by the binary.
+/// Span totals for `partner_chase`'s warm probe (`CHASE_WARM_SPANS=1`), set once by the binary.
 pub static WARM_SPANS: std::sync::OnceLock<SystemSpans> = std::sync::OnceLock::new();
 
 /// Clears the warm probe's span totals (before the phase it measures).

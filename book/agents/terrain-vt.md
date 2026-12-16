@@ -30,7 +30,7 @@ shading the surface. It is opt-in: it trades a little texture sharpness for terr
 
 ## What `cache` picks
 
-| `cache` | Cached | Per pixel | Frames vs uncached (DO27 plates, SSIM) |
+| `cache` | Cached | Per pixel | Frames vs uncached (a partner game plates, SSIM) |
 |---|---|---|---|
 | `lighting` | Cliff-relief normal, heightfield sun occlusion, cavity, horizon slopes, bounce | Layers, mid relief, strata, rock, talus, macro | 0.998–1.0 |
 | `relief` | The above plus the strata/talus albedo factor and the fractured-rock normal | Layers, mid relief, macro | 0.995–1.0 |

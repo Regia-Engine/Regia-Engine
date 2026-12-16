@@ -31,6 +31,16 @@ pub(super) struct StudioState {
     stand_in: Option<StandIn>,
     /// The local reflection captures (`crate::local_capture`).
     pub(super) captures: crate::local_capture::LocalCaptures,
+    /// The image light's lookup yaw, radians, wrapped to `[0, 2π)`. Rotates the environment's
+    /// azimuth around world +Y before the diffuse and specular lookups, without rebaking the
+    /// maps; 0 leaves every frame unchanged.
+    pub(super) yaw: f32,
+    /// Whether [`Self::yaw`] is measured relative to the camera: the camera's yaw adds to it each
+    /// frame, so the environment turns with the camera and a highlight keeps its screen position.
+    pub(super) yaw_camera_relative: bool,
+    /// How many times the lookup yaw value changed (never on a no-op or a camera-relative toggle):
+    /// a counter the host reads to prove a yaw change rebuilt, uploaded and allocated nothing.
+    pub(super) yaw_changes: u64,
     /// Whether an installed environment or the physical atmosphere draws the sky and the image
     /// light of a frame with both (ADR-2016).
     pub(super) authority: EnvironmentAuthority,
@@ -164,6 +174,25 @@ impl StudioState {
         ]
     }
 
+    /// The `env_yaw` uniform: `[cos(yaw), sin(yaw), camera_relative, 0]` of the effective lookup
+    /// yaw, the image light's azimuth rotation around world +Y. In camera-relative mode the
+    /// camera's own yaw (`atan2(forward.z, forward.x)` of the world-space forward from `view`)
+    /// offsets the setting, so the environment turns with the camera. The shader rotates each
+    /// lookup direction by `-yaw` (equivalently the environment by `+yaw`); the background and
+    /// the world-baked local captures are never rotated.
+    pub(super) fn env_yaw_uniform(&self, view: &regia_core::glam::Mat4) -> [f32; 4] {
+        let mut yaw = self.yaw;
+        if self.yaw_camera_relative {
+            let forward = view.inverse().transform_vector3(regia_core::glam::Vec3::NEG_Z);
+            // A rotation about world +Y decreases the direction's azimuth (atan2(z, x)), so the
+            // camera's own yaw subtracts here: orbiting the camera by +Δ rotates the forward by
+            // −Δ in azimuth, and subtracting the forward's azimuth keeps the environment turning
+            // with the camera (the highlight holds its screen position).
+            yaw -= forward.z.atan2(forward.x);
+        }
+        [yaw.cos(), yaw.sin(), f32::from(self.yaw_camera_relative), 0.0]
+    }
+
     /// The `background` uniform.
     pub(super) fn background_uniform(&self) -> [[f32; 4]; 3] {
         let v = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
@@ -287,6 +316,58 @@ impl FrameRenderer {
         self.studio.budget()
     }
 
+    /// Rotates the studio environment's lookup by `yaw` radians around world +Y (the image
+    /// light's azimuth), without rebaking the maps: the diffuse irradiance and the specular
+    /// prefilter read a direction rotated by `-yaw`, so a bright source at one azimuth moves
+    /// across a mirror and a surface's shading as `yaw` changes. The sky draw's background — the
+    /// environment, a separate solid/gradient/image, a local capture's faces — is not rotated.
+    /// A non-finite value is ignored and a value outside `[0, 2π)` wraps, so `2π` equals `0`
+    /// exactly. A change drops the static-screen composite; the installed maps, their cache key
+    /// and the local captures are untouched (counted by [`Self::studio_env_yaw_changes`]).
+    pub fn set_studio_env_yaw(&mut self, yaw: f32) {
+        if !yaw.is_finite() {
+            return;
+        }
+        let yaw = yaw.rem_euclid(std::f32::consts::TAU);
+        if yaw != self.studio.yaw {
+            self.studio.yaw = yaw;
+            self.studio.yaw_changes += 1;
+            self.screen_cache_key = None;
+        }
+    }
+
+    /// The lookup yaw in force ([`Self::set_studio_env_yaw`]), radians in `[0, 2π)`.
+    #[must_use]
+    pub fn studio_env_yaw(&self) -> f32 {
+        self.studio.yaw
+    }
+
+    /// Whether the lookup yaw is measured relative to the camera ([`Self::set_studio_env_yaw`]):
+    /// on, the camera's yaw adds to the setting each frame, so the environment turns with the
+    /// camera and a highlight keeps its screen position as the camera orbits the subject. A
+    /// toggle drops the static-screen composite but changes nothing else.
+    pub fn set_studio_env_yaw_camera_relative(&mut self, relative: bool) {
+        if relative != self.studio.yaw_camera_relative {
+            self.studio.yaw_camera_relative = relative;
+            self.screen_cache_key = None;
+        }
+    }
+
+    /// Whether the lookup yaw is camera-relative ([`Self::set_studio_env_yaw_camera_relative`]).
+    #[must_use]
+    pub fn studio_env_yaw_camera_relative(&self) -> bool {
+        self.studio.yaw_camera_relative
+    }
+
+    /// How many times a new lookup yaw took effect ([`Self::set_studio_env_yaw`]): a yaw change
+    /// never rebuilds or uploads the environment, so a host reads this against a constant
+    /// [`Self::studio_environment_key`] and [`Self::local_capture_counters`] to show a yaw change
+    /// cost no convolution, upload or allocation.
+    #[must_use]
+    pub fn studio_env_yaw_changes(&self) -> u64 {
+        self.studio.yaw_changes
+    }
+
     /// What the renderer kept of the installed gradient or equirect environment; `None` for any
     /// other IBL.
     #[must_use]
@@ -338,11 +419,14 @@ impl FrameRenderer {
     }
 
     /// The image-light debug view of the following frames: [`crate::DebugViewMode::ImageLight`],
-    /// [`crate::DebugViewMode::ImageLightOcclusion`], anything else draws the lit frame.
+    /// [`crate::DebugViewMode::ImageLightOcclusion`], [`crate::DebugViewMode::DiffuseIbl`] and
+    /// [`crate::DebugViewMode::SpecularIbl`]; anything else draws the lit frame.
     pub fn set_image_light_view(&mut self, mode: crate::DebugViewMode) {
         let view = match mode {
             crate::DebugViewMode::ImageLight => 1,
             crate::DebugViewMode::ImageLightOcclusion => 2,
+            crate::DebugViewMode::DiffuseIbl => 3,
+            crate::DebugViewMode::SpecularIbl => 4,
             _ => 0,
         };
         // Called every frame by the runtime: only a change drops the static-screen composite.

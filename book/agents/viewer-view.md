@@ -82,7 +82,7 @@ Events: `down {id, x, y, t, pointer?}` (`pointer`: `touch`, `mouse`, `mouse_seco
 1000000 frames. Pass `recipe` (a whole recipe)
 instead of `view_range` and `camera_default` to use a product's own limits.
 
-`build_camera` is the `camera` block of a `jewelry.build/1` for the target view: `tilt_deg` is the
+`build_camera` is the `camera` block of a `jewelry.build/2` for the target view: `tilt_deg` is the
 cone angle; the optional `tilt_xy_deg` keeps its direction.
 
 The capability marker `viewer_view_pack_v1` says the method exists.

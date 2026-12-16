@@ -534,13 +534,13 @@ struct HolePoly {
 #[must_use]
 pub fn height_on_tri(a: [f32; 3], b: [f32; 3], c: [f32; 3], x: f32, z: f32, edge_slack: f32) -> Option<f32> {
     let det = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2]);
-    if det.abs() < 1e-9 {
+    if det.is_nan() || det.abs() < 1e-9 {
         return None;
     }
     let la = ((b[0] - x) * (c[2] - z) - (c[0] - x) * (b[2] - z)) / det;
     let lb = ((c[0] - x) * (a[2] - z) - (a[0] - x) * (c[2] - z)) / det;
     let lc = 1.0 - la - lb;
-    if la < -edge_slack || lb < -edge_slack || lc < -edge_slack {
+    if !(la >= -edge_slack && lb >= -edge_slack && lc >= -edge_slack) {
         return None;
     }
     Some(la * a[1] + lb * b[1] + lc * c[1])
@@ -1428,7 +1428,7 @@ impl StaticTriSet {
             let (e1, e2) = (sub3(t.b, t.a), sub3(t.c, t.a));
             let pv = cross3(d, e2);
             let det = dot3(e1, pv);
-            if det.abs() < 1e-12 {
+            if det.is_nan() || det.abs() < 1e-12 {
                 continue;
             }
             let inv = 1.0 / det;
@@ -1439,7 +1439,7 @@ impl StaticTriSet {
             }
             let qv = cross3(tv, e1);
             let v = dot3(d, qv) * inv;
-            if v < 0.0 || u + v > 1.0 {
+            if !(v >= 0.0 && u + v <= 1.0) {
                 continue;
             }
             let s = dot3(e2, qv) * inv;

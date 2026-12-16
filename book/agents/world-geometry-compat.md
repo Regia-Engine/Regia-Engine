@@ -2,11 +2,11 @@
 
 `regia_world_geom` is the GPU-free, ECS-free crate a lockstep sim links for its world geometry: the floor
 under a body, the ceiling over it, the push out of a wall and the rock between two points (spec 121,
-ADR-8019). It has two stages. **Stage A** (this page, ADR-8050) is `regia_world_geom::compat`: Direct Order
-27's tunnel code copied with its arithmetic unchanged, so DO27 can swap its own modules for the crate and
-keep its lockstep checksums. **Stage B** (the native core: cooked integer-millimetre triangles, the lattice
-ground, blockers and ground edits) comes later behind the `stage_b` feature, and its agent methods with it
-(work item W-28, spec 121 § 12).
+ADR-8019). It has two stages. **Stage A** (this page, ADR-8050) is `regia_world_geom::compat`:
+compatibility queries with fixed arithmetic order for existing lockstep checksums.
+**Stage B** (the native core: cooked integer-millimetre triangles, the lattice
+ground, blockers and ground edits) is available behind the `stage_b` feature; see
+[Native world geometry queries](world-geometry-queries.md) (spec 121 § 12).
 
 ## What Stage A gives a host
 
@@ -20,11 +20,7 @@ ground, blockers and ground edits) comes later behind the `stage_b` feature, and
 | `compat::hover_ground` | `sample_move_floor`, `ground_hover_hull`, `ground_hover_hull_held`, `PassageHold`, `ground_tilt_under`, `ground_tilt_at`, `ground_tilt`, `HoverGroundBody`, `GroundDelta`, `NoGroundDelta`, `TiltParams`, `LEDGE_M`, `HULL_WALL_M` | The hover-hull ground rules (wall rule, ledge rule, ground tilt), one implementation for host and client, and the same step with the passage-mouth hold; the host's body, crater book and tilt tuning come in through the three seams |
 | `compat::sense` | `hear_range_m`, `satellite_shows`, `can_salvage`, `InsideStructure`, `may_build_inside`, `UNDERGROUND_HEAR_MULT` | Who hears, sees and takes what underground |
 | `compat::sampler`, `compat::terrain_patch` | `HeightGrid`, `TerrainSampler` (`shaft_at`), `FloorSample`, `FloorSurface`, `TerrainPatch` | The heightfield the query reads (5 m cells, `i / n` index: the Stage A convention) |
-| `compat::pack` | `parse_tunnels`, `load_tunnels_file`, `load_tunnels`, `TunnelsFile`, `tunnel_mouth_issues`, `MouthCheckMap`, `baked_holes` | The baked tunnel file (`do27-tunnels/1`), the runtime loader and the mouth checks |
-
-The names are DO27's on purpose: they are the switch contract. The query modules (`mesh`, `ground`,
-`sampler`, `surface`, `state`, `hover_ground`) are copied from DO27's `regia-absorb-2` tag (its protocol 1.58,
-the T3 surface query; ADR-8167); `layout`, `pack` and `sense` did not change there.
+| `compat::pack` | `parse_tunnels`, `load_tunnels_file`, `load_tunnels`, `TunnelsFile`, `tunnel_mouth_issues`, `MouthCheckMap`, `baked_holes` | The baked tunnel file (`partner-tunnels/1`), the runtime loader and the mouth checks |
 
 ## The T3 rules in plain words
 
@@ -60,23 +56,34 @@ A host keeps its own layout registry. `load_tunnels` uses the baked file under
 host's spline layout otherwise. Both paths build the same mesh bit for bit when the file is the current
 export:
 
-<!-- ignore-reason: a sketch of a host's map load; `my_layout_for`, `root` and `terrain` come from the game -->
-```rust,ignore
-use regia_world_geom::compat::mesh::{TunnelCollisionMesh, TunnelNavOverlay};
-use regia_world_geom::compat::pack::load_tunnels;
+```rust
+use regia_nav_det::navmesh::{MeshAgent, PolyKind};
+use regia_nav_det::tunnel_bake::{NavTunnelsState, TunnelNavMeshBake};
+use regia_world_geom::compat::layout::{LAYOUT_VERSION, SAMPLE_STEP_M, Passage, PassageKind, TunnelLayout};
+use regia_world_geom::compat::sampler::{HeightGrid, TerrainSampler};
 
-let armed = load_tunnels(
-    root,
-    "my_map",
-    Some(&terrain),
-    |file, terrain| file.collision_mesh(terrain),
-    |id, terrain| {
-        let layout = my_layout_for(id)?;
-        let sampled = layout.sample(terrain);
-        Some(TunnelCollisionMesh::new(sampled.triangles(&layout.openings, terrain)))
-    },
-);
-let nav = armed.as_ref().map(TunnelNavOverlay::bake);
+fn main() {
+let terrain = TerrainSampler::new(HeightGrid::square(4, vec![0; 16]).expect("grid"), 64.0)
+    .with_zero_counts(0);
+let layout = TunnelLayout {
+    map_id: "sample".into(), version: LAYOUT_VERSION, sample_step_m: SAMPLE_STEP_M,
+    passages: vec![Passage {
+        id: "corridor".into(), kind: PassageKind::Tube, width_m: 8.0, ceiling_m: 4.0,
+        points: vec![[-8.0, -8.0, 0.0], [8.0, -8.0, 0.0]],
+    }],
+    openings: vec![], junctions: vec![], crawlways: vec![],
+};
+let tunnels =
+    NavTunnelsState::for_layout_with_nav(layout, Some(&terrain), &TunnelNavMeshBake::default());
+let navmesh = tunnels.navmesh.as_deref().expect("a terrain gives a navmesh");
+assert!(navmesh.has_tunnels());
+// A hull route: the hover agent, a tunnel metre at 75 % of a ground metre.
+let hull = MeshAgent::hover(2.5);
+if let Some(plan) = navmesh.find_path_scaled([-6.0, -8.0, 0.0], [6.0, -8.0, 0.0], &hull, 75) {
+    let underground = plan.polys.iter().any(|p| navmesh.poly_kind(*p) == Some(PolyKind::Tunnel));
+    println!("{} waypoints, underground {underground}", plan.waypoints.len());
+}
+}
 ```
 
 A file that is truncated, carries `NaN` or `Infinity`, names another format or lacks its sampled block is
@@ -105,31 +112,11 @@ central-difference slope is at or under `hover_cliff` (default 0.78, the grid's 
 patches are not read: the mesh walks the ramp corridors through the open cut, so the ground the ramp tops link
 to stays flat. With no terrain there is no navmesh. `NavTunnelsState` names the armed type:
 
-<!-- ignore-reason: the Switchbacks layout needs regia_world_geom's off-by-default `fixtures` feature; the same code runs as the doc example of `regia_nav::det::tunnel_bake` -->
-```rust,ignore
-use regia_nav::det::navmesh::{MeshAgent, PolyKind};
-use regia_nav::det::tunnel_bake::{NavTunnelsState, TunnelNavMeshBake};
-use regia_world_geom::compat::fixtures::switchbacks;
-use regia_world_geom::compat::sampler::{HeightGrid, TerrainSampler};
+Use the independently authored layout and terrain in the example above. No fixture registry is
+required to arm it with `TunnelNavMeshBake`.
 
-let terrain = TerrainSampler::new(HeightGrid::square(4, vec![8192; 16]).expect("grid"), 1280.0)
-    .with_zero_counts(16384);
-let tunnels =
-    NavTunnelsState::for_layout_with_nav(switchbacks(), Some(&terrain), &TunnelNavMeshBake::default());
-let navmesh = tunnels.navmesh.as_deref().expect("a terrain gives a navmesh");
-assert!(navmesh.has_tunnels());
-// A hull route: the hover agent, a tunnel metre at 75 % of a ground metre.
-let hull = MeshAgent::hover(2.5);
-if let Some(plan) = navmesh.find_path_scaled([-300.0, -256.0, 150.0], [300.0, -256.0, 150.0], &hull, 75) {
-    let underground = plan.polys.iter().any(|p| navmesh.poly_kind(*p) == Some(PolyKind::Tunnel));
-    println!("{} waypoints, underground {underground}", plan.waypoints.len());
-}
-```
-
-The bake is a pure function of the sampled layout and the terrain, so arming from the baked file
-(`from_baked_with_nav`) gives the same navmesh bytes and `bake_id` as arming from the splines
-(`switchbacks_baked_file_builds_the_byte_identical_sim` in `regia_nav`'s `tests/det_tunnel_nav.rs`), and
-`switchbacks_navmesh_bake_id_is_pinned` holds the Switchbacks bake id and byte hash on every target. The same
+The bake is a pure function of the sampled layout and terrain. Arming a host's baked layout and
+its authored splines must produce the same navmesh bytes and `bake_id`. The same
 module implements the grid's `GridGround` for `TerrainSampler`, so a host builds the deterministic grid and the
 tunnel layer (`regia_nav::det::layer::TunnelLayer::build`) from the terrain it arms the tunnels with; see
 [Deterministic navigation grid](det-grid.md) and [Deterministic navigation mesh](det-navmesh.md). The tunnel
@@ -138,10 +125,10 @@ the golden `crates/regia_nav/goldens/tunnel_plans.detgold`.
 
 ## Determinism
 
-Runtime calls use `f32` `+ - * /` in a fixed order. Since ADR-8166 (review rev-b L1, L2) the copied code calls
+Runtime calls use `f32` `+ - * /` in a fixed order. The queries call
 `regia_detsim::math` (libm 0.2.16) for `sqrt` and for the trig of the mouth-hole test, and
-`regia_detsim::float::{det_min, det_max, det_clamp}` for every float `min`, `max` and `clamp`, the same change
-Direct Order 27's DET_FLOAT makes on its side. The crate is on the `cargo xtask det-scan` lockstep closure (see
+`regia_detsim::float::{det_min, det_max, det_clamp}` for every float `min`, `max` and `clamp`.
+The crate is on the `cargo xtask det-scan` lockstep closure (see
 [Lockstep math and the determinism scan](lockstep-math.md)) with the full lockstep `clippy.toml`, and no module
 waives it. One pinned site remains:
 
@@ -153,32 +140,23 @@ waives it. One pinned site remains:
 lockstep handshake sends it beside the map's content so a peer on an older Regia patch is refused rather than
 desyncing; any change that moves a query bit bumps it (spec 121 § 14 rule 2).
 
-The cross-arch pin `tests/mesh_bits.rs` hashes, per fixture map and terrain, the mesh and nav overlay, the mouth
-holes (`mouth_holes`: centre, half sizes and yaw bits) and a fixed query table: `query_ground`, `ceiling_above`,
-`separate_disc_from_walls_band` and `segment_blocker` at points around every control point and mouth top, and
-`hole_at` on a 0.25 m grid over each mouth. Every host must produce the recorded hashes. Its second test,
-`stage_a_bit_table_is_pinned_on_every_arch`, hashes every public query of `compat::state` and
-`compat::hover_ground` (`support` to `ground_tilt_at`) at the same points on The Switchbacks, The Cinder Steps and
-the four-deck stack. DO27's T3 reference vectors (`tests/fixtures/do27/t3-vectors/`, format
-`do27-t3-vectors/1`) are checked by `tests/t3_vectors.rs`: the mesh-only files bit for bit, the canyon file by the
-span chosen (and, with the copied sampler, its heights too).
+Hosts maintain cross-architecture hashes for their own layouts, terrain, mesh and nav overlays,
+mouth-hole lists and query tables. The public engine supplies no private map or reference-vector corpus.
 
-The source's `math::atan2` takes a signed-zero input as `+0` and returns the canonical NaN; the copied `atan2`
-sites (the ground tilt, the mouth-hole yaw) add those two steps around `regia_detsim::math::atan2_libm` (the bare
-libm `atan2f`), so their bits equal the source's for every input. They do not call `regia_detsim::math::atan2`: since
+The compatibility `atan2` sites canonicalize signed-zero inputs to `+0` and return a canonical NaN.
+Ground tilt and mouth-hole yaw apply those steps around `regia_detsim::math::atan2_libm` (the bare
+libm `atan2f`). They do not call `regia_detsim::math::atan2`: since
 `MATH_BITS_VERSION` 1 that is the correctly rounded `atan2` (ADR-8876), which differs from `atan2f` by one ulp on some
-inputs, and Stage A keeps the source's bits.
+inputs, and the compatibility queries preserve their existing bits.
 
-## Fixtures
+## Host layouts
 
-DO27's three armed layouts (The Switchbacks, Atacama Rail, The Cinder Steps) and the synthetic meshes
-(`synthetic_gallery`, `synthetic_four_decks`, `synthetic_building_decks`) are test data, compiled only for the
-crate's own tests or with the off-by-default `fixtures` feature (`compat::fixtures::for_map`).
+Hosts construct `TunnelLayout` values from their own content. The public engine does not ship a
+map registry or private fixture corpus. Use a small independently authored layout when testing an importer.
 
 ## The on-foot grid (`compat::onfoot`)
 
-A walker (a pilot on foot) does not use the hull's disc. `compat::onfoot` keeps the on-foot collision the
-source sim used, with its arithmetic unchanged:
+A walker does not use the hull's disc. `compat::onfoot` supplies deterministic on-foot collision:
 
 - **The grid.** A sparse XZ grid of 0.75 m cells (`CELL_M`), keyed in a `BTreeMap` so every peer visits cells in
   the same order. A cell holds an optional walkable top and up to four disjoint vertical wall spans
@@ -186,12 +164,12 @@ source sim used, with its arithmetic unchanged:
   spans apart is what lets a walker cross a tube seam whose hidden slab end sits under the floor and whose roof
   facet is 13 m overhead. A cell blocks a walker only when one of its spans stands in the body band (above one
   step, below the head; a lip under 0.30 m thick and no higher than a step plus 0.35 m is stepped over).
-- **The span cap is watched.** A fifth disjoint span merges the closest pair (the walls stay closed). The source
-  did that silently; here `PilotCell::add_wall` returns `true` and `PilotGrid::span_cap_hits` counts it (also
+- **The span cap is watched.** A fifth disjoint span merges the closest pair (the walls stay closed).
+  `PilotCell::add_wall` returns `true` and `PilotGrid::span_cap_hits` counts it (also
   across `merge_grid`), and the loader logs the total. A high count means a lining is ribbed finer than the cap.
   `PilotGrid::wall_span_cap` is that cap for `stamp_wall` (default `MAX_WALL_SPANS`). `add_wall_capped` and
   `stamp_wall_capped` take an explicit cap, clamped to `1..=MAX_WALL_SPANS`. Shipping stamps leave the default.
-  The field is not behind `stage_b`. A test may set it to 1 before stamping (see Proving a swap).
+  The field is not behind `stage_b`. A test may set it to 1 before stamping (see Compatibility checks).
 - **Stamping.** `stamp_triangle` keeps upward faces (normal y >= 0.55) as floors and steep faces (|normal y| < 0.45,
   at least 5 cm tall) as walls; a canyon-sized floor triangle (over 96 m) is the heightfield and is skipped.
 - **The T3 rule: 0.30 m.** On a map with mesh layers, a drawn floor within 0.30 m (`FLOOR_MATCH_M`) of the sim
@@ -213,7 +191,7 @@ The game data is the host's (spec 121 § 4.2):
 
 | Seam | What the host gives |
 |---|---|
-| `OnFootParams` | capsule radius, walker height, door width, building rim radius (no default; the test fixture uses 0.35, 1.85, 1.10, 9.0 m) |
+| `OnFootParams` | capsule radius, walker height, door width, building rim radius; all supplied by the host |
 | `OnFootSolids` | `pilot_solids()` (the world and building grids), its standing buildings (art key, centre, yaw), its loose boxes (a `force_block` box is never a floor), its fixed stage boxes, and its rock push |
 | `building_key(stem, variant)` | the art key; a host with a second art set per stem passes `variant: true` |
 | `door_local(socket, params)` | the host's door socket for the art, or `None` for the notch on the building rim |
@@ -221,8 +199,8 @@ The game data is the host's (spec 121 § 4.2):
 | `mesh::load(params, set_pieces, buildings, terrain, tunnels)` | the host lists the set-piece sources (`gltfs_in` and `usable_gltf` help with its directory walk) and its `(key, source)` buildings |
 
 Every float `min`, `max` and `clamp` goes through `regia_detsim::float::det_*` and every `sqrt`, `sin` and `cos`
-through `regia_detsim::math`; `tests/mesh_bits.rs` `onfoot_bit_table_is_pinned_on_every_arch` pins the stamped
-grid, `resolve_feet`, `slide_move` and `pilot_floor_y` over a fixed walk on the gallery and the Switchbacks fixture.
+through `regia_detsim::math`. Hosts pin the stamped grid, `resolve_feet`, `slide_move` and `pilot_floor_y`
+against their own independently authored walk inputs.
 
 ## Passage-mouth hold and hull-box push-out
 
@@ -296,74 +274,20 @@ Checks (`cargo test -p regia_world_geom --test passage_hold`):
 - `passage_hold_stops_a_too_wide_hull_at_the_mouth`, `confine_passage_leaves_a_too_wide_hull_unconfined_and_confines_one_that_fits`,
   and the seeded comparisons against reference copies of the arithmetic (100 000 inputs each).
 
-## Proving a swap
+## Compatibility checks
 
-Stage A is `regia_world_geom::compat` plus the navmesh bake behind `TunnelNavBake`. These tests are the bars a
-swap is checked against. A failure is a moved bit or a blocked route. The counts below are the source's.
-
-| Test | Bar |
-|---|---|
-| `an_empty_solid_set_fails_the_sweep` | A sweep with no solids is `EmptySolids`. It is never a pass. |
-| `sweep_without_patches_or_onfoot_grid_is_an_error` | A loaded map with an empty on-foot grid is `MissingOnFootGrid`. A non-empty grid whose terrain has neither mouth holes nor patches is `MissingPatches` (K13). |
-| `sweep_switchbacks_and_cinder_steps_are_clear` | Switchbacks and The Cinder Steps: no probe failures, hull `blocked == 0`, worst push under 0.0005 m, a finite lid of at least 10 m, hull lane at least 10 m, pilot full-block count 0, pilot clear run at least 2 m. The class-row count is printed (`SWEEP_CLASS_ROWS`); it is not pinned at 156. |
-| `a_pilot_on_foot_walks_the_whole_tunnel_system_west_to_east` and `_east_to_west` | 688 of 688 waypoints, both directions, more than 120 s underground, no one-tick jump over 2 m. Sim walls only (empty on-foot grid). |
-| `a_player_hull_from_the_plain_drives_into_the_north_middle_gallery` and `a_pilot_on_foot_from_the_plain_walks_into_the_north_middle_gallery` | 69 of 69, jump at most 1 m. |
-| `fused_spans_block_the_gallery_walk` | With `wall_span_cap` forced to 1 the gallery walk stops before waypoint 40 and within 15 m of the lining seam near `(-137.6, 76.1)`. With 4 it passes. The shipped constant `MAX_WALL_SPANS` stays 4. |
-| `a_hull_in_the_tube_passes_under_a_wreck_and_a_building_on_the_canyon_floor` and `a_hull_on_the_canyon_floor_passes_over_a_wreck_and_a_hull_in_the_tube` | The tube run stays underground and passes the spot. The canyon run passes over it. A second body on the other floor does not move the path (compat has no entity discs, so the two runs match). |
-| `stage_a_layers_hold_on_the_canyon_fixture` | Same XZ window under `(-407.8, 72.4)`. The tube body is underground every tick, stays under the lid (`tube floor + 12 m`) and above the floor, hop at most 0.05 m. The canyon body, placed on the heightfield with no tunnel hint, is never underground and stays above that lid. |
-| `stage_a_bits_are_the_same_with_and_without_stage_b` | `tests/fixtures/stage_a_bits.ron` matches a live recompute of the mesh, query and on-foot tables. The fold of those words with `QUERY_BITS_VERSION` and the navmesh ids is `0x9678bcc22e3e02c7` (`QUERY_BITS_VERSION` 7). The test builds the crate with and without `--features stage_b` (the feature is empty) and compares. Child builds use a sibling of `CARGO_TARGET_DIR`. |
-| `stage_a_mouth_hop_at_full_speed_le_5cm_per_tick` | Mouth and passage hops at most 0.05 m (measured about 0.001 m). The meter is `tests/support/hop_meter.rs` (`HOP_LIMIT_M` 0.05, 17 samples, ten halvings), shared with the layer test and later rows. |
-| `compat_contract` (C6 gallery floor), `mesh_bits`, `t3_vectors`, `onfoot_grid`, `det_tunnel_nav` | The W-01..W-04 pins. Unchanged by this change. |
-
-`stage_b` is an empty feature. Nothing in `compat` is `cfg`-gated on it. A later Stage B change that moves a pinned word bumps `QUERY_BITS_VERSION` in the same commit (spec 121 § 14 rules 1-2).
-
-The sweep stands Switchbacks on the -256 m canyon (the tubes are under that floor). The Cinder Steps stand on a flat +36 m shield: on the canyon plane those tubes are open air, so the mesher emits no lids and each ramp lip falls to the plane across the core. +36 m covers the tubes and leaves the ramp mouths as open cuts.
-
-A walker stands on `pilot_floor_y`. A hull rides 1 m over the floor. Where that floor changes by more than 0.75 m in one tick the hull keeps its world height and falls back to the ride, so the gallery mouth is not a one-tick snap onto the new floor. The 1 m jump bar is unchanged.
-
-### What Direct Order 27 runs
-
-Regia does not claim the swap. Direct Order 27 swaps the W-01..W-04 modules on a branch of its own and runs these, unchanged, until they match:
-
-- `switchbacks_tunnel_fight_lockstep_checksum_is_pinned`, checksum `0xbd96_cd18_09dc_958d` (`ir-core/tests/tunnels_switchbacks.rs` line 1187 at tag regia-absorb-3).
-- `a_net_client_predicting_its_hull_through_the_tunnels_never_shows_a_vertical_jump` (same file, line 510).
-- `determinism_fuzz_short_fixtures_agree_every_tick`.
-- The 3600-tick two-seat replay hash.
-- LOCKSTEP_050, 12 checkpoints per map, in both builds: bore_twelve final `1bf9154f9164c5e0`, switchbacks final `a73431db19d8cd80`.
-- Its `tunnel_t3.rs` and `tunnel_sweep.rs`.
-- The shells test in `ir-sim/src/state.rs` (line 23186 on the T3 handover; that file's comments moved between tags, so find the test by name on the swap branch).
-- The T3 vectors. The four files already in this repo, with the checksums in `crates/regia_world_geom/tests/fixtures/do27/t3-vectors/README.md`: `switchbacks_mesh.json` SHA-256 `10b8c8c276dab1d1dc762f20f7802ddcb161abd6ca1eec89296ca974e3ca606e`, `cinder_steps_mesh.json` `debdee24cff297f5cdbe89178556ee97bcc132ab2d9f35dd4e62657a909780f6`, `four_decks_mesh.json` `936ec2cec6268808756c8adbdf645cf1e1a51c72ed8c2832ee1e71e2c113c188`, `switchbacks_canyon.json` `7417c5b12cc5bfa6a396277f5f1b006cd7f1cf57efe132a22d6b17b7e9ad1b25`.
-- The regenerated edge-row file, beside those four: `crates/regia_world_geom/tests/fixtures/regia/t3-edge-vectors/cinder_steps_mesh.json`, SHA-256 `9b9296529656d1d520ede9513cff947bc10201f5fdfdbb15ebf0f3d08fbc4fc1`. W-11 owns generation. This change names the path and the checksum. The file is not in this branch.
-
-The swap is not done until those match.
+Test both the authored layout and its serialized import on the same host terrain. Compare cooked
+bytes, query results and per-tick state hashes using fixed inputs. Keep historical test inputs
+unchanged when evolving the loader. Game content and its checks remain in the host repository.
 
 ## Agent protocol
 
-No method yet: the crate holds no engine or ECS state, so there is nothing for an agent to query at
-runtime. The passage-mouth hold, the hull-box push-out and their input contract are host-called functions in
-the same case: they add no agent method, and what a host reports from them is the codes under
-[Errors](#errors). Work item W-28 adds the `terrain.*` geometry methods with Stage B (spec 121 § 12). An agent
-checks Stage A with the crate's tests:
+The compatibility layer holds no engine or ECS state and has no stateful runtime RPC. Native geometry
+commands are described in [Native world geometry queries](world-geometry-queries.md). An agent checks
+the compatibility library and its deterministic closure with:
 
 ```text
 cargo test -p regia_world_geom
-  compat::layout::tests::switchbacks_mesh_is_byte_identical_from_the_baked_description
-  tests/compat_contract/gallery_floor.rs (5 `gallery_floor_*` tests, compat contract C6)
-  tests/runtime_loader.rs::the_runtime_loader_arms_every_map_byte_identically
-  tests/runtime_loader.rs::a_baked_file_with_a_far_coordinate_is_refused
-  tests/mesh_bits.rs::fixture_meshes_hash_to_the_pinned_bits_on_every_arch (mesh, holes, queries; every arch)
-  tests/mesh_bits.rs::stage_a_bit_table_is_pinned_on_every_arch (state and hover_ground queries; every arch)
-  tests/t3_vectors.rs::t3_vectors_match_the_compat_query (the four T3 vector files)
-  tests/stage_a_hop.rs::stage_a_mouth_hop_at_full_speed_le_5cm_per_tick (0.001 m; the bar is 0.05 m)
-  tests/hover_ground_seams.rs (the body accessors, the crater on the ground only)
-  tests/passage_hold.rs (the passage-mouth hold, the hull-box push-out and their input contract)
-  tests/tunnels_switchbacks.rs::switchbacks_baked_file_builds_the_byte_identical_sim
-  tests/onfoot_grid.rs (span-cap report, the 0.30 m drawn-floor drop, the skylight prop)
-  tests/mesh_bits.rs::onfoot_bit_table_is_pinned_on_every_arch (the on-foot grid and walk; every arch)
-  tests/tunnel_sweep.rs (empty solids, missing grid or patches, Switchbacks and Cinder Steps clear)
-  tests/tunnel_walks.rs (688/688 both ways, gallery 69/69, fused span cap, hull under and over)
-  tests/stage_a_layers.rs::stage_a_layers_hold_on_the_canyon_fixture
-  tests/stage_a_bits.rs::stage_a_bits_are_the_same_with_and_without_stage_b (two extra builds)
 cargo xtask det-scan --json
 ```
 
@@ -378,46 +302,3 @@ the check names `tunnel_mouth`, `inside_map`, `on_heightfield` and `unique_id`.
 `code()` is `not_finite` (a NaN or infinite radius, widest passage, box centre component, yaw or half extent),
 `radius_not_positive` (a zero or negative hull radius) or `negative_size` (a negative half extent or widest
 passage).
-
-## Rerunning the original tunnel text pin
-
-ADR-8194 pins workspace `serde_json = { version = "=1.0.151", features = ["alloc", "float_roundtrip", "raw_value"] }`.
-The explicit `alloc` and `raw_value` flags retain features already enabled by the integrated
-build, so an isolated sim crate resolves the same feature set.
-The production `compat::pack::parse_map_json` path reads JSON as `Value`, then the tunnel loader
-narrows its numbers to `f32`. Keep that conversion path when checking the contract: parsing a
-newly serialized fixture or calling a fresh `from_str::<f32>` does not test these source bytes.
-
-On a build host, run:
-
-```text
-cargo test --locked -p regia_world_geom --test float_tokens
-cargo test --locked -p regia_world_geom --test parser_policy
-```
-
-`do27_tunnels_tokens_parse_to_the_committed_f32_bits` loads the original DO27 c7926b79 inputs
-under `tests/fixtures/do27/assets_regia/maps/` and compares every numeric occurrence (including
-integers, repeated tokens and signed zero) against both adjacent token tables: 265 Atacama Rail,
-224 Cinder Steps and 2,997 Switchbacks, 3,486 total. It checks both intermediate `f64` and narrowed
-`f32` bits. Switchbacks also traverses `parse_tunnels`, `load_tunnels_file` and `load_tunnels`,
-checking every typed numeric field. Atacama Rail lacks the baked `layout` block; Cinder Steps has
-a placeholder `sampled` block. Both must retain their existing runtime fallback. Their tokens
-still all pass through the production map parser. No fixture is generated by Regia for this pin.
-
-`sim_data_parser_requires_float_roundtrip` uses `1.0000002980232239`: the correctly rounded Value
-narrows to `0x3f800002`; serde_json 1.0.151 without the feature narrows to `0x3f800003`. The canary
-also occupies a real typed passage-width field. The Cargo-deny-style policy test checks every
-workspace JSON consumer's inherited exact requirement and features, then each crate listed in
-`docs/ci/lockstep-closure.toml` independently with default and all features, both the combined target graph and separate
-Linux, Windows GNU/MSVC, Android aarch64 and macOS arm64/x86-64 target graphs.
-The combined workspace graph is checked too, so host feature unification cannot hide drift.
-Its runtime parser must resolve only `1.0.151` with `alloc,default,float_roundtrip,raw_value,std`. It rejects a
-second version, a missing feature or a changed feature set. Hosts must also inspect their own runtime graphs and rerun their own probes;
-Cargo does not unify features between workspaces.
-
-After an intentional input/parser update, DO27 reruns its own root and shell probes and supplies
-both tables plus the original inputs. Compare the first failing token; do not regenerate expected
-bits with Regia or re-bless a mismatch. Copy the authorized files byte for byte, update their
-`[[do27]]` revision records and adjacent digest-bound `.provenance` attribution files, and rerun
-both tests. The historical table headers still identify root 1.0.149 without float_roundtrip and
-shell 1.0.151 with it; preserve those evidence headers even though DO27 now aligns its builds.

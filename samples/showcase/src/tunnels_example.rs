@@ -36,7 +36,7 @@ use crate::scene::{
 use crate::sky::{SKY_VERSION, SkyFile, WeatherSpec};
 use crate::tunnels::{TUNNELS_FILE_VERSION, TubeLights, TunnelsFile, ground_input, stage_a_sampler};
 
-/// Heightfield side in samples: DO27's drawn grid, which is the cook's ground lattice.
+/// Heightfield side in samples: a partner game's drawn grid, which is the cook's ground lattice.
 pub const SIDE: u32 = 4096;
 /// World width in metres.
 pub const WORLD_WIDTH: f32 = 1280.0;

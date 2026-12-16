@@ -4547,3 +4547,202 @@ fn giz_13_agent_stamps_leave_copies_in_one_undo() {
     assert!(redo_world(world));
     assert_eq!(spots(world), row, "redo lays the row again");
 }
+
+/// NAV-03: pilot and look-through act per pane. The main viewport's pane 1 (made perspective)
+/// looks through one scene camera, pane 0 pilots a light and viewport instance 7 looks through a
+/// second camera; ejecting one pane puts that pane back and leaves the other two as they are.
+#[test]
+fn each_pane_pilots_or_looks_through_its_own_target_and_eject_restores_that_pane_only() {
+    use regia_editor::viewport::EditorCamera;
+    use regia_editor::viewport_instance::{ViewportInstance, ViewportInstances};
+    use regia_editor::views::{ViewKind, ViewportLayout};
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let wide = spawn_scene_camera(world, "Wide", at(0.0, 2.0, 12.0), 50.0);
+    let close = spawn_scene_camera(world, "Close", at(4.0, 1.0, -6.0), 30.0);
+    let light = spawn_light(world, at(-3.0, 5.0, 2.0));
+    let mut layout = ViewportLayout {
+        quad: true,
+        ..ViewportLayout::default()
+    };
+    layout.panes[1].kind = ViewKind::Perspective;
+    layout.panes[1].camera = EditorCamera {
+        target: Vec3::new(1.0, 0.0, 1.0),
+        ..EditorCamera::default()
+    };
+    world.insert_resource(layout);
+    ViewportInstances::publish(world, &ViewportInstance::new(7));
+    let main_pane = |world: &World| world.resource::<EditorCamera>().clone();
+    let side_pane = |world: &World| world.resource::<ViewportLayout>().panes[1].camera.clone();
+    let instance_pane = |world: &World| {
+        world
+            .resource::<ViewportInstances>()
+            .get(7)
+            .map(|record| record.instance.pane_camera(0).1)
+            .unwrap_or_default()
+    };
+    let main_before = main_pane(world);
+    let side_before = side_pane(world);
+    let instance_before = instance_pane(world);
+
+    let out = call(
+        world,
+        "editor.look_through",
+        json!({ "entity": wide.to_bits(), "pane": 1 }),
+    )
+    .expect("look through in pane 1");
+    assert_eq!(out["mode"], "look_through");
+    assert_eq!(out["pane"], json!({ "instance": null, "pane": 1 }));
+    assert!((side_pane(world).eye() - Vec3::new(0.0, 2.0, 12.0)).length() < 1e-4);
+    assert!((side_pane(world).fov_deg - 50.0).abs() < 1e-3);
+    assert_eq!(main_pane(world), main_before, "pane 0 keeps its camera");
+
+    call(world, "editor.pilot", json!({ "entity": light.to_bits() })).expect("pilot in pane 0");
+    assert!((main_pane(world).eye() - Vec3::new(-3.0, 5.0, 2.0)).length() < 1e-4);
+    assert!(
+        (side_pane(world).eye() - Vec3::new(0.0, 2.0, 12.0)).length() < 1e-4,
+        "pane 1 still looks through its camera"
+    );
+
+    let out = call(
+        world,
+        "editor.look_through",
+        json!({ "entity": close.to_bits(), "instance": 7 }),
+    )
+    .expect("look through in the instance");
+    assert_eq!(out["pane"], json!({ "instance": 7, "pane": 0 }));
+    assert!((instance_pane(world).eye() - Vec3::new(4.0, 1.0, -6.0)).length() < 1e-4);
+    assert!((instance_pane(world).fov_deg - 30.0).abs() < 1e-3);
+    let sessions = call(world, "editor.cameras", json!({})).expect("cameras")["sessions"].clone();
+    assert_eq!(sessions.as_array().map_or(0, Vec::len), 3, "{sessions}");
+
+    assert_eq!(
+        call(
+            world,
+            "editor.pilot",
+            json!({ "entity": light.to_bits(), "pane": 2 })
+        ),
+        Err("pilot_pane_not_perspective".to_owned()),
+        "pane 2 is the front view"
+    );
+    assert_eq!(
+        call(
+            world,
+            "editor.look_through",
+            json!({ "entity": wide.to_bits(), "instance": 99 })
+        ),
+        Err("pilot_no_pane".to_owned())
+    );
+
+    // Eject pane 1: it goes back; the pilot and the instance's look-through keep running.
+    call(world, "editor.look_through", json!({ "entity": null, "pane": 1 })).expect("eject pane 1");
+    assert_eq!(side_pane(world), side_before);
+    assert!((main_pane(world).eye() - Vec3::new(-3.0, 5.0, 2.0)).length() < 1e-4);
+    assert!((instance_pane(world).eye() - Vec3::new(4.0, 1.0, -6.0)).length() < 1e-4);
+
+    // Eject the pilot: pane 0 gets its own field of view back; the instance still looks through.
+    call(world, "editor.pilot", json!({ "entity": null })).expect("eject the pilot");
+    assert!((main_pane(world).fov_deg - main_before.fov_deg).abs() < 1e-6);
+    assert_eq!(side_pane(world), side_before);
+    assert!((instance_pane(world).eye() - Vec3::new(4.0, 1.0, -6.0)).length() < 1e-4);
+
+    call(
+        world,
+        "editor.look_through",
+        json!({ "entity": null, "instance": 7 }),
+    )
+    .expect("eject the instance");
+    assert_eq!(instance_pane(world), instance_before);
+    let sessions = call(world, "editor.cameras", json!({})).expect("cameras")["sessions"].clone();
+    assert_eq!(sessions, json!([]));
+}
+
+/// NAV-03: the selected camera's picture-in-picture preview draws in the focused pane, whatever
+/// its view, and moves with the focus.
+#[test]
+fn the_camera_preview_follows_the_focused_pane() {
+    use regia_editor::views::{ViewKind, ViewportLayout};
+    let mut app = edit_app();
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    let (mut shell, root) = shell_in_project(world);
+    let camera = spawn_scene_camera(world, "Wide shot", at(0.0, 2.0, 12.0), 50.0);
+    let mut layout = ViewportLayout {
+        quad: true,
+        active: 2,
+        ..ViewportLayout::default()
+    };
+    layout.panes[0].kind = ViewKind::Top;
+    world.insert_resource(layout);
+    select(world, &[camera]);
+    let preview = |world: &mut World| call(world, "editor.camera_preview", json!({})).expect("preview");
+    frames_with(&mut shell, &ctx, world, 3, vec![]);
+    let out = preview(world);
+    assert!(
+        out["requests"].as_u64().unwrap_or(0) > 0,
+        "the focused front view shows the preview: {out}"
+    );
+    assert_eq!(out["pane"], json!({ "instance": null, "pane": 2 }));
+    world.resource_mut::<ViewportLayout>().active = 1;
+    frames_with(&mut shell, &ctx, world, 2, vec![]);
+    assert_eq!(
+        preview(world)["pane"],
+        json!({ "instance": null, "pane": 1 }),
+        "the preview moves with the focus"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// NAV-03: a pane that does not exist is `pilot_no_pane` for every call that names it (read,
+/// eject and fly included), as the error table documents; a `pane` that is not a number is
+/// `invalid_params`.
+#[test]
+fn a_missing_pane_is_pilot_no_pane_for_reads_and_ejects_too() {
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let no_pane = Err("pilot_no_pane".to_owned());
+    assert_eq!(
+        call(world, "editor.pilot", json!({ "instance": 99 })),
+        no_pane,
+        "read"
+    );
+    assert_eq!(
+        call(world, "editor.pilot", json!({ "instance": 99, "entity": null })),
+        no_pane,
+        "eject"
+    );
+    assert_eq!(
+        call(
+            world,
+            "editor.pilot",
+            json!({ "instance": 99, "fly": { "forward": 1.0 } })
+        ),
+        no_pane,
+        "fly"
+    );
+    assert_eq!(
+        call(
+            world,
+            "editor.look_through",
+            json!({ "instance": 99, "entity": null })
+        ),
+        no_pane,
+        "look-through eject"
+    );
+    assert_eq!(
+        call(world, "editor.pilot", json!({ "pane": 4 })),
+        no_pane,
+        "pane past 3"
+    );
+    assert_eq!(
+        call(world, "editor.look_through", json!({ "pane": 9, "entity": null })),
+        no_pane,
+        "pane past 3"
+    );
+    assert!(
+        call(world, "editor.pilot", json!({ "pane": "side" })).is_err_and(|code| code != "pilot_no_pane"),
+        "a pane that is not a number is a malformed param"
+    );
+    let out = call(world, "editor.pilot", json!({})).expect("the main viewport's pane 0 exists");
+    assert_eq!(out["pane"], json!({ "instance": null, "pane": 0 }));
+}

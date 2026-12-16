@@ -56,18 +56,25 @@ pub mod compile;
 pub mod cooked;
 pub mod format;
 pub mod instance;
+pub mod layer;
+pub mod layer_stack;
 pub mod library;
 mod lower;
 pub mod material;
+pub mod param_set;
 pub mod pins;
 pub mod runtime;
+pub mod shared_values;
 
 pub use cache::{CacheStats, ShaderCache};
 pub use code::{CODE_ERROR_CODES, CodeDiagnostic, check_code, compile_lenient, compile_lenient_with};
 pub use compile::{
     COMPILE_ERROR_CODES, CompileError, CompileErrors, CompiledGraph, GENERATED_CODE_INVALID_PREFIX,
-    MAX_LOWERED_NODES, MAX_NOISE_OCTAVES, MAX_PARAMS, MAX_STATIC_SWITCHES, ParamSlot, TextureSlot, compile,
-    compile_count, compile_unvalidated, compile_unvalidated_with, compile_with, default_params, graph_hash,
+    MAX_LOWERED_NODES, MAX_NOISE_OCTAVES, MAX_PARAMS, MAX_SHARED_PARAM_SETS_PER_MATERIAL,
+    MAX_STATIC_SWITCHES, ParamSlot, SharedParamSetUse, SharedParamSlot, SharedSetResolution, TextureSlot,
+    compile, compile_count, compile_unvalidated, compile_unvalidated_with,
+    compile_unvalidated_with_shared_sets, compile_unvalidated_with_shared_sets_resolved, compile_with,
+    compile_with_shared_sets, compile_with_shared_sets_resolved, default_params, graph_hash,
     permutation_hash, thread_compile_count,
 };
 pub use cooked::{
@@ -85,9 +92,28 @@ pub use instance::{
     InstanceError, MATINST_FORMAT_VERSION, MaterialInstance, matinst_migration_sources,
     matinst_schema_fingerprint,
 };
+pub use layer::{
+    LayerError, MATLAYER_FORMAT_VERSION, MaterialLayer, MaterialLayerSlot, matlayer_migration_sources,
+    matlayer_schema_fingerprint,
+};
+pub use layer_stack::{
+    ComposedLayerStack, LAYER_STACK_ERROR_CODES, LayerComposeOptions, LayerPreviewMode, LayerReadError,
+    LayerStackError, LayerStackReport, MAX_MATERIAL_LAYERS, MissingLayerPolicy, ResolvedLayerEntry,
+    compose_layer_stack, compose_layer_stack_with_base_fallback, layer_to_standalone_graph,
+    scoped_layer_param_name, scoped_layer_texture_name,
+};
 pub use library::{LibraryEntry, MaterialGraphLibrary, MaterialGraphPlugin};
 pub use material::{MaterialBuildError, instance_material, lab_material};
+pub use param_set::{
+    MATPARAMS_FORMAT_VERSION, MAX_SHARED_PARAMS, MaterialParamSet, ParamSetError, SharedParamDecl,
+    matparams_migration_sources, matparams_schema_fingerprint,
+};
 pub use runtime::{
     GraphLoadError, GraphMaterials, MaterialGraphRef, apply_material_graphs, drive_material_clock,
     prewarm_graph_pipelines,
+};
+pub use shared_values::{
+    LevelSharedParamSet, SharedEntryId, SharedEntrySnapshot, SharedMaterialValues, SharedParamScope,
+    SharedSetId, SharedSetSummary, SharedValueError, param_value_to_constant_node, reset_level_shared_values,
+    sync_shared_material_values,
 };

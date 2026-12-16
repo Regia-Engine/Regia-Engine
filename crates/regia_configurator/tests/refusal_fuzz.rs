@@ -101,7 +101,7 @@ fn random_product(rng: &mut Rng, n: usize) -> Value {
         })
         .collect();
     let mode = if rng.chance(70) {
-        "shopify_lines"
+        "storefront_lines"
     } else {
         "manual_line"
     };
@@ -113,13 +113,13 @@ fn random_product(rng: &mut Rng, n: usize) -> Value {
 /// Every sold combination, enumerated straight from the record's data (no runtime code):
 /// (variant key, picks with every axis and only non-empty add-ons).
 fn sold(v: &Value) -> BTreeSet<(String, Picks)> {
-    let shopify = v["cart"]["mode"] == "shopify_lines";
+    let storefront = v["cart"]["mode"] == "storefront_lines";
     let ok_value = |x: &Value| {
-        // A Shopify cart needs a numeric code, a manual line any code.
+        // An online store cart needs a numeric code, a manual line any code.
         x["available"].as_bool().unwrap_or(true)
             && x["code"]
                 .as_str()
-                .is_some_and(|c| !c.is_empty() && (!shopify || c.bytes().all(|b| b.is_ascii_digit())))
+                .is_some_and(|c| !c.is_empty() && (!storefront || c.bytes().all(|b| b.is_ascii_digit())))
     };
     let axes = v["axes"].as_array().cloned().unwrap_or_default();
     let mut out = BTreeSet::new();

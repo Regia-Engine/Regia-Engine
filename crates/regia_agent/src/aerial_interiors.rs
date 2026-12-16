@@ -7,10 +7,13 @@
 //! roof, their length, and the share of the in-scatter the composite keeps for a surface within the
 //! table's first 2 km. `render.set_aerial_interiors {enabled}` turns the rule off and on
 //! (`FrameRenderer::set_aerial_interiors`; on by default) for before/after look comparisons.
+//! `shade` is the forward passes' interior membership list for the same eye (ADR-14801,
+//! `regia_render::interior_shade_rows`): the volumes whose surfaces take the interior shade.
 
 use regia_app::prelude::*;
 use regia_render::{
-    AERIAL_INTERIOR_SLOTS, InteriorVolume, RuntimeRenderer, aerial_interior_slots, interior_spans_on_ray,
+    AERIAL_INTERIOR_SLOTS, INTERIOR_FACE_MARGIN_M, InteriorVolume, MAX_INTERIOR_SHADE_VOLUMES,
+    RuntimeRenderer, aerial_interior_slots, interior_shade_rows, interior_spans_on_ray,
 };
 use serde_json::{Value, json};
 
@@ -105,6 +108,9 @@ fn report(interiors: &[InteriorVolume], eye: Option<[f32; 3]>, ray: Option<([f32
         "eye_inside": inside.as_ref().map(|s| !s.is_empty()),
         "eye_slots": inside,
     });
+    if let Some(eye) = eye {
+        out["shade"] = shade_report(interiors, eye);
+    }
     if let (Some((direction, distance)), Some(eye)) = (ray, eye) {
         let spans = interior_spans_on_ray(eye, direction, distance, interiors);
         out["ray"] = json!({
@@ -119,6 +125,31 @@ fn report(interiors: &[InteriorVolume], eye: Option<[f32; 3]>, ray: Option<([f32
     out
 }
 
+/// The forward passes' interior membership list for `eye` (ADR-14801): `rows` are list indices,
+/// the eye's box first, empty when the eye is in no volume (then no surface takes the interior shade
+/// by membership); `dropped` counts the usable volumes a non-empty list leaves out (past
+/// `MAX_INTERIOR_SHADE_VOLUMES`, the farthest from the eye).
+fn shade_report(interiors: &[InteriorVolume], eye: [f32; 3]) -> Value {
+    let (rows, count) = interior_shade_rows(interiors, eye);
+    let usable = interiors
+        .iter()
+        .filter(|v| {
+            v.half_extent.iter().all(|h| h.is_finite() && *h > 0.0) && v.center.iter().all(|c| c.is_finite())
+        })
+        .count();
+    let dropped = if count == 0 {
+        0
+    } else {
+        usable.saturating_sub(count)
+    };
+    json!({
+        "max": MAX_INTERIOR_SHADE_VOLUMES,
+        "rows": &rows[..count],
+        "dropped": dropped,
+        "margin_m": INTERIOR_FACE_MARGIN_M,
+    })
+}
+
 /// Whether the runtime renderer's composite reads the volumes (`None` without a `RuntimeRenderer`).
 fn enabled(world: &World) -> Option<bool> {
     world
@@ -127,9 +158,10 @@ fn enabled(world: &World) -> Option<bool> {
 }
 
 /// `render.aerial_interiors`: `{ enabled, slots, volumes, dropped, bound: [{ slot, index, center,
-/// half_extent, used }], eye, eye_inside, eye_slots, ray?: { direction, distance_m, spans, inside_m,
-/// outside_m, inscatter_share_near } }`. `eye` is null (and no ray is clipped) when the frame has no
-/// view; `enabled` is null without a `RuntimeRenderer`.
+/// half_extent, used }], eye, eye_inside, eye_slots, shade?: { max, rows, dropped, margin_m }, ray?:
+/// { direction, distance_m, spans, inside_m, outside_m, inscatter_share_near } }`. `eye` is null (and
+/// neither `shade` nor a ray is reported) when the frame has no view; `enabled` is null without a
+/// `RuntimeRenderer`.
 pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let ray = ray_params(params)?;
     let extracted = world
@@ -259,6 +291,36 @@ mod tests {
             got["ray"]["inscatter_share_near"], 0.0,
             "the eye's passage takes its air out"
         );
+    }
+
+    /// ADR-14801: the shade list is the eye's slice first, then the slices nearest it, up to the
+    /// cap; outside every slice it is empty, and without a view it is not reported.
+    #[test]
+    fn shade_lists_the_eye_slice_first_and_reports_what_it_leaves_out() {
+        let slice = |k: usize| InteriorVolume::with_floor([0.0, 1.5, 4.0 * k as f32 + 2.0], [2.0, 1.5, 2.0]);
+        let broken = InteriorVolume::with_floor([0.0; 3], [0.0, 1.0, 1.0]);
+        let few = [slice(0), broken, slice(1), slice(2)];
+        let got = report(&few, Some([0.0, 1.5, 9.0]), None);
+        assert_eq!(got["shade"]["rows"], json!([3, 2, 0]));
+        assert_eq!(got["shade"]["dropped"], 0);
+        assert_eq!(got["shade"]["max"], MAX_INTERIOR_SHADE_VOLUMES);
+        assert_eq!(got["shade"]["margin_m"], json!(INTERIOR_FACE_MARGIN_M));
+        let outside = report(&few, Some([50.0, 1.5, 9.0]), None);
+        assert_eq!(outside["shade"]["rows"], json!([]));
+        assert_eq!(outside["shade"]["dropped"], 0);
+        assert!(
+            report(&few, None, None).get("shade").is_none(),
+            "no view, no list"
+        );
+        // A passage longer than the list: the eye's slice and its nearest neighbours, the rest
+        // counted as dropped.
+        let mut many: Vec<InteriorVolume> = (0..MAX_INTERIOR_SHADE_VOLUMES + 20).map(slice).collect();
+        many.push(broken);
+        let got = report(&many, Some([0.5, 1.4, 4.0 * 30.0 + 1.0]), None);
+        let rows = got["shade"]["rows"].as_array().map(Vec::len);
+        assert_eq!(rows, Some(MAX_INTERIOR_SHADE_VOLUMES));
+        assert_eq!(got["shade"]["rows"][0], 30);
+        assert_eq!(got["shade"]["dropped"], 20);
     }
 
     #[test]

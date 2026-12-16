@@ -848,7 +848,7 @@ mod tests {
 
     /// What the build-up below must save as (the canonical layout, written by hand).
     const BUILT: &str = r#"(
-    format_version: 2,
+    format_version: 3,
     root: "Root",
     states: [
         (

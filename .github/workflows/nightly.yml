@@ -23,7 +23,7 @@ env:
 
 jobs:
   sweep-plan:
-    # The nightly player sweep's plan, CSV and JSON writers without a GPU or DO27 content: catches a broken
+    # The nightly player sweep's plan, CSV and JSON writers without a GPU or partner content: catches a broken
     # sub-command before the build machines run at night does (book/user-guide/nightly-sweep.md).
     name: nightly-sweep plan (dry run)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *'

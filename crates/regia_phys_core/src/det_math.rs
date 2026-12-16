@@ -221,6 +221,28 @@ pub trait DetMath {
     fn hypot(&self, x: f32, y: f32) -> f32 {
         nan_canonical(math::hypot(x, y))
     }
+    /// `(sin x, cos x)` by the small-angle Taylor polynomials in [`crate::portable::sin_cos_small`].
+    ///
+    /// Default body: [`crate::portable::sin_cos_small`]. `x` is clamped to ±0.5 rad, sin runs through
+    /// `x^9` and cos through `x^8`. This is not [`DetMath::sin_cos`]: that method is the provider's
+    /// full-range sine and cosine (range reduction on [`crate::PortableTrig`], pinned libm on
+    /// [`PinnedLibm`]), and the two bit streams differ. A step that rotates a heading by a fraction
+    /// of a radian per tick calls this so every provider, including [`PinnedLibm`], stays on the
+    /// Taylor polynomial.
+    #[inline]
+    fn sin_cos_taylor_small(&self, x: f32) -> (f32, f32) {
+        crate::portable::sin_cos_small(x)
+    }
+    /// `e^-x` for `x >= 0` by the degree-7 Taylor polynomial in [`crate::portable::exp_neg`].
+    ///
+    /// Default body: [`crate::portable::exp_neg`]. A negative or NaN `x` returns 1, and `x >= 30`
+    /// returns 0. This is not [`DetMath::exp`] of `-x`: that method is the provider's exponential,
+    /// and the two bit streams differ. A fade curve that was written against this polynomial calls
+    /// this so every provider stays on it.
+    #[inline]
+    fn exp_neg_taylor(&self, x: f32) -> f32 {
+        crate::portable::exp_neg(x)
+    }
 }
 
 /// The pinned libm provider: [`crate::math`] (libm 0.2.16 exactly, with the canonical correctly rounded
@@ -644,5 +666,31 @@ mod tests {
         let report = Mode::Strict.enter_step().expect("strict runs the guard");
         assert!(report.flush_to_zero, "the guard saw the planted FTZ: {report:?}");
         assert!(crate::fpu::read_fp_env().was_default());
+    }
+
+    /// The small-angle and `e^-x` polynomials are the portable functions on every provider, including
+    /// one whose [`DetMath::sin_cos`] and [`DetMath::exp`] are pinned libm.
+    #[test]
+    fn taylor_hooks_are_the_portable_polynomials_on_every_provider() {
+        let xs = [-0.5_f32, -0.02, 0.0, 0.02, 0.5, 2.0, f32::NAN];
+        for x in xs {
+            let poly = crate::portable::sin_cos_small(x);
+            for (s, c) in [
+                PinnedLibm.sin_cos_taylor_small(x),
+                PortableTrig.sin_cos_taylor_small(x),
+            ] {
+                assert_eq!(s.to_bits(), poly.0.to_bits());
+                assert_eq!(c.to_bits(), poly.1.to_bits());
+            }
+            let fade = crate::portable::exp_neg(x);
+            assert_eq!(PinnedLibm.exp_neg_taylor(x).to_bits(), fade.to_bits());
+            assert_eq!(PortableTrig.exp_neg_taylor(x).to_bits(), fade.to_bits());
+        }
+        // A value inside the small-angle clamp differs from the full-range provider sine.
+        let x = 0.4_f32;
+        assert_ne!(
+            PortableTrig.sin_cos_taylor_small(x).0.to_bits(),
+            PortableTrig.sin_cos(x).0.to_bits()
+        );
     }
 }

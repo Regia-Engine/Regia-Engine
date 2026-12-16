@@ -20,6 +20,8 @@ fn clip() -> AnimationClip {
     clip.curves.push(NamedCurve {
         name: "FootPlant_L".into(),
         curve: TrackCurve::Static(1.0),
+        pre: Default::default(),
+        post: Default::default(),
     });
     clip
 }

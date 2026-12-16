@@ -15,8 +15,10 @@
 //! hooks of the vehicle and destruction systems) are listed in spec 15 "Backends" with the
 //! capability names a second backend reports as unsupported.
 
-#[cfg(feature = "phys_v2")]
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2;
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+pub(crate) mod phys_v2_query;
 pub(crate) mod rapier;
 pub(crate) mod rapier_joints;
 
@@ -300,13 +302,50 @@ pub(crate) trait JointOps {
     fn joint_order(&self, entity: Entity) -> Option<(u32, u32)>;
 }
 
+/// Shared handle to the authoritative `phys_v2` core state, allowing the tracked compatibility
+/// sets to materialize on demand from committed core state without eager per-step copies.
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+#[derive(Clone)]
+pub(crate) struct V2Handle {
+    inner: std::sync::Arc<std::sync::RwLock<phys_v2::V2State>>,
+}
+
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+impl Default for V2Handle {
+    fn default() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::RwLock::new(phys_v2::V2State::default())),
+        }
+    }
+}
+
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+impl V2Handle {
+    /// Shared read lock on the authoritative core state.
+    #[inline]
+    pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, phys_v2::V2State> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Exclusive write lock on the authoritative core state.
+    #[inline]
+    pub(crate) fn write(&self) -> std::sync::RwLockWriteGuard<'_, phys_v2::V2State> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drive torque (N·m) of the joint `key` after the last step.
+    pub(crate) fn drive_torque(&self, key: (u32, u32)) -> f32 {
+        self.read().drive_torque(key)
+    }
+}
+
 /// The selected backend's own state inside [`PhysicsWorld`](crate::PhysicsWorld): empty for
-/// rapier; the core world and its mirror maps under the `phys_v2` feature (ADR-14796).
+/// rapier; the authoritative core state handle under the `phys_v2` feature (ADR-15468).
 #[derive(Default)]
 pub(crate) struct BackendState {
-    /// The phys_v2 core world and mirrors.
-    #[cfg(feature = "phys_v2")]
-    pub(crate) v2: phys_v2::V2State,
+    /// The authoritative phys_v2 core world, bindings and ordered mutation queue.
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    pub(crate) v2: V2Handle,
 }
 
 impl std::fmt::Debug for BackendState {
@@ -318,22 +357,45 @@ impl std::fmt::Debug for BackendState {
 }
 
 /// The name of the backend this build steps with.
-#[cfg(feature = "phys_v2")]
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) const BACKEND_NAME: &str = "phys_v2";
 /// The name of the backend this build steps with.
-#[cfg(not(feature = "phys_v2"))]
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 pub(crate) const BACKEND_NAME: &str = "rapier";
 
 impl BackendState {
     /// The (force N, torque N·m) a joint carried on the last step, when the backend measures
     /// joint loads itself (phys_v2); `None` means the caller reads rapier's joint impulses.
-    #[cfg_attr(not(feature = "phys_v2"), allow(clippy::unused_self))]
+    #[cfg_attr(any(not(feature = "phys_v2"), feature = "rapier"), allow(clippy::unused_self))]
     pub(crate) fn joint_load(&self, handle: rapier3d::dynamics::ImpulseJointHandle) -> Option<(f32, f32)> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            self.v2.joint_loads.get(&phys_v2::joint_key(handle)).copied()
+            self.v2
+                .read()
+                .joint_loads
+                .get(&phys_v2::joint_key(handle))
+                .copied()
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            let _ = handle;
+            None
+        }
+    }
+
+    /// The world-space (linear N·s, angular N·m·s) impulses a joint applied on the last substep,
+    /// when the backend solves joints itself (phys_v2); `None` means the caller reads rapier's
+    /// joint impulses.
+    #[cfg_attr(any(not(feature = "phys_v2"), feature = "rapier"), allow(clippy::unused_self))]
+    pub(crate) fn joint_impulses(
+        &self,
+        handle: rapier3d::dynamics::ImpulseJointHandle,
+    ) -> Option<(Vec3, Vec3)> {
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            phys_v2::joint_impulses(&self.v2.read(), handle)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             let _ = handle;
             None
@@ -342,17 +404,18 @@ impl BackendState {
 
     /// What the agent method `physics.backend` and [`PhysicsWorld::backend_info`](crate::PhysicsWorld::backend_info) report.
     pub(crate) fn info(&self) -> BackendInfo {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
+            let v2 = self.v2.read();
             BackendInfo {
                 name: BACKEND_NAME,
-                mode: self.v2.mode_name(),
+                mode: v2.mode_name(),
                 core_version: env!("CARGO_PKG_VERSION"),
                 unsupported: phys_v2::UNSUPPORTED.to_vec(),
-                unsupported_hits: self.v2.gaps.iter().map(|(name, count)| (*name, *count)).collect(),
+                unsupported_hits: v2.gaps.iter().map(|(name, count)| (*name, *count)).collect(),
             }
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             BackendInfo {
                 name: BACKEND_NAME,
@@ -368,7 +431,7 @@ impl BackendState {
 /// Which physics backend steps the world, and what it cannot do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendInfo {
-    /// `"rapier"` (the default) or `"phys_v2"` (the `phys_v2` cargo feature).
+    /// `"phys_v2"` (the default, ADR-15623) or `"rapier"` (`--no-default-features --features rapier`).
     pub name: &'static str,
     /// The determinism mode: `"Strict"` or `"Fast"` on phys_v2, `"rapier"` on rapier.
     pub mode: &'static str,
@@ -384,7 +447,7 @@ pub struct BackendInfo {
 /// A saved backend state for [`PhysicsWorld::save_backend_state`](crate::PhysicsWorld::save_backend_state).
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     inner: phys_v2::V2Snapshot,
     /// Keeps the type unconstructible outside the crate.
     _sealed: (),
@@ -419,11 +482,11 @@ impl crate::PhysicsWorld {
     /// The backend's own state hash: the core world's `StateHash` on phys_v2, `None` on rapier
     /// (use [`state_digest`](crate::PhysicsWorld::state_digest) there).
     pub fn backend_state_hash(&self) -> Option<u64> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            Some(self.backend.v2.state_hash())
+            Some(self.backend.v2.read().state_hash())
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             None
         }
@@ -436,15 +499,16 @@ impl crate::PhysicsWorld {
     /// # Errors
     /// [`BackendSnapshotError::Unsupported`] on rapier; `Failed` when the core cannot serialize.
     pub fn save_backend_state(&self) -> Result<BackendSnapshot, BackendSnapshotError> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             self.backend
                 .v2
+                .read()
                 .save()
                 .map(|inner| BackendSnapshot { inner, _sealed: () })
                 .map_err(BackendSnapshotError::Failed)
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             Err(BackendSnapshotError::Unsupported)
         }
@@ -456,11 +520,11 @@ impl crate::PhysicsWorld {
     /// # Errors
     /// [`BackendSnapshotError::Unsupported`] on rapier; `Failed` when the core refuses the bytes.
     pub fn restore_backend_state(&mut self, snapshot: &BackendSnapshot) -> Result<(), BackendSnapshotError> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             phys_v2::restore(self, &snapshot.inner).map_err(BackendSnapshotError::Failed)
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             let _ = snapshot;
             Err(BackendSnapshotError::Unsupported)
@@ -518,5 +582,21 @@ mod tests {
             "velocity kept: {:?}",
             body.linvel()
         );
+    }
+
+    #[test]
+    fn backend_info_matches_compiled_feature() {
+        let info = PhysicsWorld::default().backend_info();
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            assert_eq!(info.name, "phys_v2");
+            assert!(matches!(info.mode, "Strict" | "Fast"), "{info:?}");
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            assert_eq!(info.name, "rapier");
+            assert_eq!(info.mode, "rapier");
+            assert!(info.unsupported.is_empty(), "{info:?}");
+        }
     }
 }

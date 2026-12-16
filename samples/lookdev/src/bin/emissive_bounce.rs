@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT-0
 //! Emitters lighting their surroundings: Regia Engine (with and without the fitted emissive area
-//! lights) against the path tracer on one of DO27's Cycles hero references.
+//! lights) against the path tracer on one of a partner game's Cycles hero references.
 //!
 //! ```text
-//! REGIA_DO27_CONTENT=<do27-content> emissive_bounce --ref <asset>_ref.json --out <dir>
+//! REGIA_PARTNER_CONTENT=<partner-content> emissive_bounce --ref <asset>_ref.json --out <dir>
 //!     [--cam side] [--pt 512] [--frames 32] [--tex 4096] [--units 930] [--lights 96]
 //!     [--perf <frames>] [--size 2560x1440] [--night <factor>] [--synthetic]
 //! ```
@@ -255,8 +255,8 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
         value(args, "--ref").ok_or_else(|| LookdevError::Config("--ref <json> is required".into()))?,
     );
     let content = std::path::PathBuf::from(
-        std::env::var("REGIA_DO27_CONTENT")
-            .map_err(|_| LookdevError::Config("REGIA_DO27_CONTENT is not set".into()))?,
+        std::env::var("REGIA_PARTNER_CONTENT")
+            .map_err(|_| LookdevError::Config("REGIA_PARTNER_CONTENT is not set".into()))?,
     );
     let text = std::fs::read_to_string(&ref_path).map_err(io_err(&ref_path))?;
     let mut r = CyclesRef::parse(&text)?;

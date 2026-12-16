@@ -32,7 +32,7 @@ $ cargo xtask dist --verify target/dist/windows/regia-windows-0.1.27.zip
 | Option | What it does |
 |---|---|
 | `--target windows\|deck` | The platform. Required, except with `--verify`. |
-| `--bin <package>[:<bin>]` | A binary to bundle. Repeat it for more than one, for example `--bin vfx_lab --bin lookdev:do27_chase`. The default is `vfx_lab`. |
+| `--bin <package>[:<bin>]` | A binary to bundle. Repeat it for more than one, for example `--bin vfx_lab --bin lookdev:partner_chase`. The default is `vfx_lab`. |
 | `--profile <name>` | The cargo profile: `release` (the default), `shipping`, `dev` or a custom one. |
 | `--out DIR` | The output folder. The default is `target/dist/<target>`. |
 | `--from DIR` | Skip the build and bundle binaries that were already built into `DIR`. This works on any host. |

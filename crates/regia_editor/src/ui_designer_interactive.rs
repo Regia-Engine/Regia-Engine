@@ -227,6 +227,7 @@ impl InteractivePreview {
                     box_model_bands: None,
                     text: None,
                     outside_safe_area: false,
+                    selected: false,
                 },
             ));
             // Authored list nodes carry their rows but no scroll container. Supply the runtime
@@ -527,6 +528,7 @@ impl InteractivePreview {
             if let Some(toggle) = world.get::<regia_ui::Toggle>(*entity) {
                 node.text = Some(if toggle.checked { "On" } else { "Off" }.to_owned());
             }
+            node.selected = world.get::<regia_ui::Selected>(*entity).is_some();
             if let Some(list) = world.get::<regia_ui::ListView>(*entity)
                 && let Some(info) = regia_ui::list::list_info(world, *entity)
             {
@@ -536,6 +538,8 @@ impl InteractivePreview {
                     row_height: list.item_height,
                     materialized: info.live_rows,
                     first_visible_key: (info.range.start < info.count).then(|| info.range.start.to_string()),
+                    selected: info.selected,
+                    row_heights: world.get::<regia_ui::ListHeights>(*entity).map(|h| h.0.clone()),
                 });
             }
             let [left, top, right, bottom] = self.settings.safe_area;
@@ -904,7 +908,7 @@ mod tests {
                 .expect("binding");
             }
             if name == "list" {
-                node.widget = Some(regia_ui::authoring::WidgetDef::List(20, 24.0));
+                node.widget = Some(regia_ui::authoring::WidgetDef::List(20, 24.0, Default::default()));
             }
             root.children.push(node);
         }

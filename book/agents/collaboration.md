@@ -115,3 +115,10 @@ editor.collab_jump {"participant": 1}
 editor.collab_leave
 editor.collab_participants
 ```
+
+A host requested at port 0 reserves both presence UDP and edit-channel TCP before returning
+its address. Leaving before the first tick releases both sockets. Edit-channel connects use
+the same bounded timeout for loopback and other numeric addresses; an unreachable channel
+still ends with `collab_no_edit_channel`.
+
+Port-0 hosting preserves IPv6 scope and flow information when assigning the shared TCP/UDP port.

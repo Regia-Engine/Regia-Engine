@@ -6,10 +6,13 @@
 //! - [`sample`]: [`Sequence::sample`], the function from a time to the value of every
 //!   enabled track, and [`Sequence::markers_between`] for deterministic marker dispatch. No
 //!   clocks. A duration cache remembers the length and does not change the sampled frame.
-//! - [`player`]: [`SequencePlayer`] (one entity per playing sequence, optionally with a
-//!   `.shots.ron` shot list on the same clock), [`SequenceBindings`], the [`PropertyAppliers`]
-//!   registry, the [`MarkerReached`] and [`SequenceFinished`] messages, and [`SequencerPlugin`].
-//! - [`takeover`]: the cinematic camera takeover: a player's shots blend a camera in from the
+//!
+//! The playback, capture, sound and video adapters require the `client` feature.
+//!
+//! - `player`: `SequencePlayer` (one entity per playing sequence, optionally with a
+//!   `.shots.ron` shot list on the same clock), `SequenceBindings`, the `PropertyAppliers`
+//!   registry, the `MarkerReached` and `SequenceFinished` messages, and `SequencerPlugin`.
+//! - `takeover`: the cinematic camera takeover: a player's shots blend a camera in from the
 //!   gameplay pose and back out, the most recent start wins, and director shakes play on top.
 //!
 //! The data model is plain keyed values (seconds on a master clock, and whatever unit each
@@ -19,7 +22,7 @@
 //! (ADR-268) — per-shot clocks, cuts, fades and depth of field — and the two compose in the
 //! player. The agent surface is `sequence.player` (book `agents/sequence-player.md`).
 //!
-//! - [`audio`]: the voices of audio tracks ([`SequenceVoices`]).
+//! - `audio`: the voices of audio tracks (`SequenceVoices`).
 //!
 //! `.seq.ron` v2 (ADR-1880) adds Bezier keys with tangents and the clip (with blending), audio
 //! and sub-sequence tracks. The editor's sequence curve panel edits the keyed tracks.
@@ -41,16 +44,16 @@
 //! - [`marker_sheet`]: a CSV exchange of the marker list (ADR-3675). Applying a sheet replaces
 //!   `markers` and leaves every channel as it is. `.seq.ron` does not change version.
 //!
-//! - [`recorder`]: the take recorder (ADR-2637): play the game and capture transforms, cameras,
+//! - `recorder`: the take recorder (ADR-2637): play the game and capture transforms, cameras,
 //!   animation clips, properties and audio cues into a `.seq.ron` v3 take with reduced keys.
 //!
-//! - [`spawnables`]: bindings the player spawns from a prefab for a time range, with a pre-roll
+//! - `spawnables`: bindings the player spawns from a prefab for a time range, with a pre-roll
 //!   that loads the prefabs first (`.seq.ron` v5, ADR-2948).
-//! - [`cutscene`]: the cutscene flow around a player: input lock, letterbox, hidden HUD layers,
+//! - `cutscene`: the cutscene flow around a player: input lock, letterbox, hidden HUD layers,
 //!   skip (hold, fade) and hand-back, and multiplayer starts at a tick (ADR-2948).
 //!
-//! - [`video`]: video sections on a player's clock, slaved to the sequence time with drift
-//!   correction, frame-exact in render-out ([`SequenceVideos`], ADR-2862).
+//! - `video`: video sections on a player's clock, slaved to the sequence time with drift
+//!   correction, frame-exact in render-out (`SequenceVideos`, ADR-2862).
 
 pub mod asset;
 #[cfg(feature = "client")]
@@ -58,6 +61,8 @@ pub mod audio;
 #[cfg(feature = "client")]
 pub mod cutscene;
 pub mod edit;
+#[cfg(feature = "client")]
+pub mod effect;
 pub mod marker_sheet;
 #[cfg(feature = "client")]
 pub mod player;
@@ -78,12 +83,13 @@ pub mod takeover;
 pub mod video;
 
 pub use asset::{
-    AudioSection, AudioSpatial, BoolKey, Channel, ClipSection, DEFAULT_WEIGHT, DOPPLER_RATIO_RANGE, Ease,
-    EventKey, MAX_DOPPLER_FACTOR, MAX_LOOP_COUNT, MAX_LOOP_DEPTH, MAX_SECTIONS, MAX_SPAWNABLES,
-    MAX_SUB_DEPTH, MAX_TREE_SECTIONS, MAX_TREE_SEQUENCES, MIN_LOOP_LENGTH, Marker, PRESERVE_PITCH_RANGE,
-    SEQUENCE_FORMAT_VERSION, ScalarKey, Sequence, SequenceError, SoundRolloff, SoundSource, Spawnable,
-    SubRepeat, SubSection, Tangent, TimeScaleMode, Track, Vec3Key, VideoFit, VideoScreenSlot, VideoSection,
-    VideoTarget, sequence_migration_sources, sequence_schema_fingerprint,
+    AudioSection, AudioSpatial, BoolKey, Channel, ClipSection, CurveExtrap, DEFAULT_WEIGHT,
+    DOPPLER_RATIO_RANGE, Ease, EffectSection, EventKey, MAX_DOPPLER_FACTOR, MAX_LOOP_COUNT, MAX_LOOP_DEPTH,
+    MAX_SECTIONS, MAX_SPAWNABLES, MAX_SUB_DEPTH, MAX_TREE_SECTIONS, MAX_TREE_SEQUENCES, MIN_LOOP_LENGTH,
+    Marker, PRESERVE_PITCH_RANGE, SEQUENCE_FORMAT_VERSION, ScalarKey, Sequence, SequenceError, SoundRolloff,
+    SoundSource, Spawnable, SubRepeat, SubSection, Tangent, TimeScaleMode, Track, TrackFolder, Vec3Key,
+    VideoFit, VideoScreenSlot, VideoSection, VideoTarget, sequence_migration_sources,
+    sequence_schema_fingerprint,
 };
 #[cfg(feature = "client")]
 pub use audio::{
@@ -95,6 +101,11 @@ pub use cutscene::{
     CUTSCENE_CONTEXT, CutsceneCommand, CutsceneEnded, CutsceneError, CutscenePhase, CutsceneSettings,
     CutsceneState, Cutscenes, HudLayer, LETTERBOX_SORT_ORDER, NetCutscenes, SKIP_ACTION, SkipSettings,
     cutscene_state, skip_cutscene, start_cutscene, stop_cutscene,
+};
+#[cfg(feature = "client")]
+pub use effect::{
+    EffectEvalParams, EffectSectionStatus, EffectStopMode, MAX_RESIM_STEPS, SequenceEffects, effective_seed,
+    resolve_vfx_def, step_index,
 };
 #[cfg(feature = "client")]
 pub use player::{
@@ -112,8 +123,8 @@ pub use recorder::{
 };
 pub use rename::{BindingRename, rename_binding};
 pub use sample::{
-    ChannelValue, ClipSample, ClipWeight, FlatEvent, FlatMarker, MAX_FLAT_MARKERS, SequenceFrame,
-    SequenceLibrary, SoundSample, SubPass, TrackSample, VideoSample,
+    ChannelValue, ClipSample, ClipWeight, EffectSample, FlatEvent, FlatMarker, MAX_FLAT_MARKERS,
+    SequenceFrame, SequenceLibrary, SoundSample, SubPass, TrackSample, VideoSample,
 };
 #[cfg(feature = "client")]
 pub use spawnables::{LiveActor, SequenceSpawnables, SpawnStats, SpawnableChanged, SpawnedBySequence};

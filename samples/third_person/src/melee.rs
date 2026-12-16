@@ -450,9 +450,9 @@ pub fn montage_windows(world: &mut World, mut cursor: Local<MessageCursor<Montag
                 melee.damage = payload.and_then(|p| p.trim().parse::<f32>().ok()).unwrap_or(10.0);
                 clear_hits = true;
             }
-            MontageEventKind::WindowEnd { name } if name == "hit" => melee.hit_window = false,
+            MontageEventKind::WindowEnd { name, .. } if name == "hit" => melee.hit_window = false,
             MontageEventKind::WindowBegin { name, .. } if name == "combo" => melee.combo_window = true,
-            MontageEventKind::WindowEnd { name } if name == "combo" => melee.combo_window = false,
+            MontageEventKind::WindowEnd { name, .. } if name == "combo" => melee.combo_window = false,
             MontageEventKind::Section { to, .. } => {
                 // Keep the step in line with the section actually playing.
                 if let Some(n) = to.strip_prefix("slash_").and_then(|n| n.parse::<u32>().ok()) {

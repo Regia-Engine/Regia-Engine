@@ -815,17 +815,42 @@ fn adapter_enabled() -> bool {
 
 /// Creates the OS adapter for `window` (entity `entity`) when a bridge exists; called by the runner
 /// right after it creates the primary window.
+///
+/// The bridge holds one adapter, driven as the primary window's (ADR-14074): a call for another
+/// window while the adapter belongs to a different one does nothing, so a second OS window never
+/// takes the screen reader away from the primary.
 #[cfg(feature = "accesskit")]
 pub(crate) fn attach_to_window(world: &mut World, entity: Entity, window: &winit::window::Window) {
+    attach_with(world, entity, |bridge| {
+        crate::platform::accesskit_adapter::create(window, bridge)
+    });
+}
+
+/// [`attach_to_window`] with the OS adapter made by `create`.
+#[cfg(feature = "accesskit")]
+fn attach_with(
+    world: &mut World,
+    entity: Entity,
+    create: impl FnOnce(&AccessKitBridge) -> Result<Box<dyn OsAccessKitAdapter>, String>,
+) {
     let Some(bridge) = world.get_resource::<AccessKitBridge>().cloned() else {
         return;
     };
+    if let Some(owner) = world.get_non_send::<AdapterSlot>().map(|slot| slot.window)
+        && owner != entity
+    {
+        tracing::debug!(
+            target: "regia_platform",
+            "screen-reader bridge: window {entity} gets no OS adapter (it stays on window {owner})"
+        );
+        return;
+    }
     if !adapter_enabled() {
         bridge.set_adapter_error("REGIA_ACCESSKIT=0");
         tracing::info!(target: "regia_platform", "screen-reader bridge: OS adapter off (REGIA_ACCESSKIT=0)");
         return;
     }
-    match crate::platform::accesskit_adapter::create(window, &bridge) {
+    match create(&bridge) {
         Ok(adapter) => {
             bridge.attach_adapter(crate::platform::accesskit_adapter::NAME);
             tracing::info!(
@@ -946,6 +971,44 @@ mod tests {
             tree_id: TreeId::ROOT,
             focus: NodeId(focus),
         }
+    }
+
+    /// An OS adapter that records nothing.
+    #[cfg(feature = "accesskit")]
+    struct NullAdapter;
+
+    #[cfg(feature = "accesskit")]
+    impl OsAccessKitAdapter for NullAdapter {
+        fn update(&mut self, _factory: Box<dyn FnOnce() -> TreeUpdate + '_>) {}
+        fn set_window_focused(&mut self, _focused: bool) {}
+    }
+
+    /// The bridge drives one OS adapter, the primary window's. A later attach for another window
+    /// (a second `Window` entity) neither creates an adapter nor replaces the primary's: replacing
+    /// it dropped the primary's adapter, so a screen reader lost the main window's tree.
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn a_second_window_does_not_replace_the_primary_adapter() {
+        let mut world = World::new();
+        world.insert_resource(AccessKitBridge::new());
+        let primary = world.spawn_empty().id();
+        let second = world.spawn_empty().id();
+        attach_with(&mut world, primary, |_| Ok(Box::new(NullAdapter)));
+        assert_eq!(
+            world.get_non_send::<AdapterSlot>().map(|slot| slot.window),
+            Some(primary)
+        );
+        let mut created = 0;
+        attach_with(&mut world, second, |_| {
+            created += 1;
+            Ok(Box::new(NullAdapter))
+        });
+        assert_eq!(created, 0, "no adapter is made for a second window");
+        assert_eq!(
+            world.get_non_send::<AdapterSlot>().map(|slot| slot.window),
+            Some(primary),
+            "the primary window keeps the adapter"
+        );
     }
 
     /// ADR-4932, from the TEST Pixel 9 Pro: an update sent after Android's accessibility turned

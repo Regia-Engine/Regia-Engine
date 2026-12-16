@@ -1,0 +1,37 @@
+(
+    format_version: 2,
+    sockets: [],
+    ik_chains: [],
+    clips: [
+        (
+            clip: "Slash",
+            notifies: [
+                (time: 0.2, name: "HitboxWindow", payload: Some("blade"), duration: Some(0.35)),
+            ],
+            curves: [
+                (name: "TrailAlpha", curve: (
+                    keys: [
+                        (location: 0.1, value: 0.0, kind: Linear),
+                        (location: 0.6, value: 1.0, kind: Linear),
+                    ],
+                    pre: Linear,
+                    post: PingPong,
+                )),
+            ],
+            property_tracks: [
+                (
+                    path: "glow.intensity",
+                    curve: (
+                        keys: [
+                            (location: 0.0, value: 0.0, kind: Linear),
+                            (location: 0.5, value: 2.0, kind: Linear),
+                        ],
+                        pre: Hold,
+                        post: LoopWithOffset,
+                    ),
+                ),
+            ],
+            root_motion: None,
+        ),
+    ],
+)

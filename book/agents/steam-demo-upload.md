@@ -31,7 +31,7 @@ problem was found after the old folder was cleared (only `steam_stage_hash_misma
 2. `demo-package.json`: kind `regia_demo_package`, profile `shipping`, `panic` `abort`, targets exactly `windows`
    and `linux`, none twice.
 3. Each depot folder `depot/content/<platform>/`: no link or special file (checked without following links), no
-   path naming Direct Order 27 content, a `dist-manifest.json` for the right target (`windows`, or `deck` for the
+   path naming partner content, a `dist-manifest.json` for the right target (`windows`, or `deck` for the
    Linux build) built with the `shipping` profile, and every file against it, as `cargo xtask dist --verify` does
    (sizes, BLAKE3, no unlisted file, licenses present, the binary checks).
 4. Both depots are one engine version, and each depot names its build: its manifest's `git` is known (not
@@ -99,7 +99,7 @@ with the path shell-quoted when it needs it. steamcmd asks for the password and 
 | `steam_package_target_missing` | The Windows or Linux build is not in the package. |
 | `steam_package_not_shipping` | A depot was built with another profile than `shipping`. |
 | `steam_package_special_file` | A depot holds a link or a special file. |
-| `steam_package_do27_content` | A depot path names Direct Order 27 content. |
+| `steam_package_partner_content` | A depot path names a partner game's content. |
 | `steam_package_hash_mismatch` | A depot file is missing, unlisted, or differs in size or BLAKE3 from its manifest. |
 | `steam_package_mismatch` | The two depots are different engine versions, a depot's build id differs from the one `demo-package.json` records for it, or (no per-target ids recorded) the depots' ids differ. |
 | `steam_package_git_unknown` | A depot's manifest records no build id (`unknown`): rebuild the package with `--git-windows` / `--git-linux`. |
@@ -112,7 +112,7 @@ with the path shell-quoted when it needs it. steamcmd asks for the password and 
 `xtask/src/steam_demo_upload.rs` (`cargo test -p xtask --lib steam_demo_upload`): the VDF templates (both depots,
 empty `SetLive`, preview flag, escaping), id checks, `--dry-run` required, staging a two-platform package built by
 `dist` from header-only binaries (copies equal, re-verified, the Linux binary still executable, plan and commands),
-tampered and unlisted files, missing targets and wrong profiles, Direct Order 27 paths, mixed builds, links, foreign
+tampered and unlisted files, missing targets and wrong profiles, a partner game paths, mixed builds, links, foreign
 and overlapping output folders, the store texts (length, no comparisons, no other engine named, each platform's
 own storage line, no claim the build does not show: night, rain, snow, the Steam Deck, full controller support),
 per-depot build ids (`each_depot_carries_its_recorded_build_id`), the kit page's graphics table against the

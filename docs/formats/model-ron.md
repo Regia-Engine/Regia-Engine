@@ -1,9 +1,9 @@
-# `.model.ron` — modeling document (format v1)
+# `.model.ron` — modeling document (format v2)
 
 Loader: `regia_asset_pipeline::modeling_document::ModelingDocumentFile::from_ron`. Canonical
 writer: `ModelingDocumentFile::to_ron` (pretty RON, LF line ends; an unchanged document re-saves
 byte for byte and every `f32` survives to the bit, including `-0.0` and subnormals). Registry name
-`modeling-document`, spec 127 (ADR-10315, ADR-10789), format batch 3 (v0.8).
+`modeling-document`, spec 127 (ADR-10315, ADR-10789, ADR-14893).
 
 A modeling document is the saved state of the editor's polygon-modeling document (spec 127 § 6):
 the triangle mesh being edited, where it came from (its seed) and the `.glb` it last exported to.
@@ -14,19 +14,18 @@ question Q1): re-opening a document gives the mesh, not the operations that buil
 
 Frozen like every content format (`docs/specs/12-assets.md` § 4a): the loader reads
 `format_version` before the typed parse (a newer file is refused by its number even when its body
-no longer parses), reads v1 only (there is no migrator yet; `regia upgrade-project` reports
-`no migrator from model.ron vN` for any other version), refuses unknown fields at any depth (the
-error names the field), and `cargo xtask check-formats` hashes the serde shape
-(`modeling-document` in `docs/formats/format-hashes.ron`). `regia upgrade-project` checks a v1
-file (it must load) and leaves it byte for byte. Fuzz test
-`crates/regia_asset_pipeline/tests/fuzz.rs::modeling_document_ron_never_panics` (parse, check,
-write, read again; the reader lives in the editor-side pipeline crate, which the runtime fuzz
-registry must not link); corpus
-`crates/regia_agent/tests/fixtures/format-corpus/modeling-document/v1.ron`.
+no longer parses), migrates v1 files transparently to v2 (empty `extra_uvs` and `uv_seams`,
+ADR-14893), refuses unknown fields at any depth (the error names the field), and
+`cargo xtask check-formats` hashes the serde shape (`modeling-document` in
+`docs/formats/format-hashes.ron`). `regia upgrade-project` rewrites a v1 file to canonical v2 RON,
+checks a v2 file and leaves it byte for byte, and reports `no migrator from model.ron vN` for any
+other version. Fuzz test `crates/regia_asset_pipeline/tests/fuzz.rs::modeling_document_ron_never_panics`
+exercises both v1 migration and v2 round-trips; corpus fixtures live at
+`crates/regia_agent/tests/fixtures/format-corpus/modeling-document/v1.ron` and `v2.ron`.
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     // Provenance only; a seed is never re-run on load.
     //   Empty
     //   Primitive(shape: Box | RoundedBox | Cylinder | Annulus | Tube | SweepRoundedRect,
@@ -62,6 +61,11 @@ registry must not link); corpus
             0,
         ],
     ),
+    // Extra UV channels beyond UV0 (TEXCOORD_1.., up to MAX_UV_CHANNELS - 1 sets).
+    // Each entry matches `mesh.positions.len()` and requires `mesh.uvs` to be non-empty.
+    extra_uvs: [],
+    // Canonical UV seam edges as `[a, b]` vertex index pairs (`a < b`).
+    uv_seams: [],
 )
 ```
 
@@ -71,10 +75,10 @@ Normals are never stored: preview and export derive them (spec 127 § 4).
 
 | Rule | Error code |
 |---|---|
-| `format_version` above 1 | `model_newer_format` ("… is newer than this build reads (version 1): upgrade the engine") |
+| `format_version` above 2 | `model_newer_format` ("… is newer than this build reads (version 2): upgrade the engine") |
 | `format_version` 0, RON syntax, a missing field, a wrong type, an unknown field (named) | `model_parse_failed` |
-| Text larger than 256 MiB; more than 4 000 000 positions or 8 000 000 triangles (`regia_gen::MAX_VERTICES`) | `model_limit_reached` |
-| `uvs` neither empty nor one per position; `materials` not one per triangle; an index out of range; a slot above 255; a non-finite position or UV | `model_invalid_input` |
+| Text larger than 256 MiB; more than 4 000 000 positions or 8 000 000 triangles (`regia_gen::MAX_VERTICES`); more than `MAX_UV_CHANNELS` total UV channels | `model_limit_reached` |
+| `uvs` neither empty nor one per position; `extra_uvs` without UV0 or length mismatch; invalid `uv_seams` index or `a == b`; `materials` not one per triangle; an index out of range; a slot above 255; a non-finite position or UV | `model_invalid_input` |
 | A `Primitive` size that is not finite and `> 0` on every axis; a blank, over-long (1 024 bytes) or control-character `group`, `asset` or `export`; an `export` outside `assets/` or not a `.glb` | `model_invalid_input` |
 
 The mesh rules are the kernel's (`regia_gen::edit::EditMesh::validate`, spec 127 § 4); the saved

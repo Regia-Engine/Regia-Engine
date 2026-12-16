@@ -97,13 +97,20 @@ impl Plugin for MaterialGraphPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MaterialGraphLibrary>()
             .init_resource::<crate::GraphMaterials>()
+            .init_resource::<crate::SharedMaterialValues>()
             .register_type::<crate::MaterialGraphRef>()
+            .register_type::<crate::LevelSharedParamSet>()
             .add_message::<regia_scene::level::LevelLoaded>()
             .add_systems(
                 PostUpdate,
                 (
                     (crate::apply_material_graphs, crate::prewarm_graph_pipelines).chain(),
                     crate::drive_material_clock,
+                    (
+                        crate::reset_level_shared_values,
+                        crate::sync_shared_material_values,
+                    )
+                        .chain(),
                 ),
             );
     }

@@ -1,6 +1,6 @@
 # Editor icon set (agents)
 
-ADR-13114. Code: `regia_editor::{icon_set, icon_colors, kind_icons}`.
+ADR-13114, ADR-14473. Code: `regia_editor::{icon_set, icon_colors, kind_icons}`.
 
 The editor's asset-kind and object icons are one set of vector icons. Each icon is a few lines, outlines and
 fills on a 16 × 16 grid, scaled to the rect it is drawn in, so it is equally sharp at every `appearance.ui_scale`
@@ -35,9 +35,29 @@ viewport stays dark under every theme.
 ## Mappings
 
 - The Outliner's kind and role icon names (`kind_icons::ICONS`) map to the set through `kind_icons::icon_id`;
-  `RowIcon::icon` carries the row's icon. An unknown name gets `kind`.
+  `RowIcon::icon` carries the row's icon and `RowIcon::has_icon` distinguishes rows with an icon from plain group
+  nodes.
 - The Content Browser's asset kinds (the `asset_search` type names and every `editor.asset_kinds` open kind) map
-  through `icon_set::for_asset_kind`. An unknown kind gets `file`.
+  through `icon_set::for_asset_kind`, and project-relative paths resolve through `icon_set::for_asset_path`
+  (preferring the specific authoring kind over the generic `viewer` catch-all).
+
+### Panel drawing and surface contrast
+
+- Outliner rows, Content Browser list rows and grid tiles, and the viewport pick-stack popup paint vector shapes
+  from `icon_set`, sized to the row height (`icon_set::row_icon_side`) or tile size so icons track
+  `appearance.ui_scale`. Custom entity kind colors and the unclassified `?` marker run through the same 3:1
+  readability floor against the row's background (including tinted rows).
+- Selected surfaces (`icon_set::icon_color_on`, `icon_set::family_color_on`, `icon_set::resolve_color_on`) resolve
+  icon colors against the actual background fill (for example, `selection.bg_fill` with `selection.stroke.color` on
+  a selected Content Browser tile) so selected tiles keep 3:1 contrast on both dark and light themes. They take the
+  theme's `panel` color rather than the whole token set, so a panel reads it once per frame.
+- In Content Browser list rows and the pick-stack popup the icon sits inside the row button (an egui atom), so
+  clicking the icon selects the row exactly like clicking its label; the button's accessible name stays the label
+  text. The icon color follows the button's current fill (selected, hovered or idle).
+- Icon lookups and row tints do not allocate per visible row: `icon_set::for_asset_path` matches suffixes without
+  lowercasing, and Outliner row colors are looked up with a stack-formatted guid key.
+- Visible icon painting in Outliner rows and Content Browser list and grid views runs only for rows and tiles on
+  screen and records `tracing` spans (`outliner_rows`, `content_list_icons`, `content_grid_icons`).
 
 ## `editor.icon_set`
 
@@ -72,7 +92,9 @@ Errors (`invalid_params`):
 ## The preference
 
 `appearance.icon_saturation` (float 0-2, default 1) is set like every preference, with `editor.prefs_set`
-([Editor preferences](editor-preferences.md)). It is a per-user setting and does not go on the undo stack.
+([Editor preferences](editor-preferences.md)) or in **Preferences ▸ Appearance** under the accessible name
+**Icon saturation** (reachable with `Tab` and editable from the keyboard). It is a per-user setting and does not
+go on the undo stack.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

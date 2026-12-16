@@ -26,6 +26,7 @@ $ regia doctor --json --redact      # safe to paste: no home path, user name or 
 | deck | `cargo-zigbuild` and zig 0.14+ |
 | macos | Xcode command-line tools, rustup with `aarch64-apple-darwin`, `codesign`, `hdiutil`, `xcrun notarytool` when notarizing, and `spirv-val` (on the Mac only) |
 | gpu | Every adapter and its ray-tracing support (information only) |
+| project | The game's root build settings: the engine patch lines, the `CXXFLAGS_<target>` lines, a path remap, the Windows stack size, the SDKs its engine features need, and the dev opt-level. On by default when `--project` (default `.`) holds a `Regia.toml`. See [Adopting the engine: root settings](adopting-root-settings.md) |
 
 Each line is `ok`, `WARN` (some workflows need it), `FAIL` (this platform cannot build) or blank (a fact).
 Run the `fix:` commands, then run the doctor again.

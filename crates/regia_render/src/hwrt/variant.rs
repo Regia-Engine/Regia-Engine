@@ -36,7 +36,7 @@ pub const SUN_SHADOW_RT_DEF: &str = "SUN_SHADOW_RT";
 
 /// What a render profile asks of the sun's shadows ([`crate::RenderProfile::sun_shadow_trace`]).
 /// Off in every preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RtShadowRequest {
     /// The shadow map (the default).
     #[default]

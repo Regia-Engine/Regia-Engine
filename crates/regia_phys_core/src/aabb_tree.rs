@@ -31,6 +31,52 @@ use crate::linalg::{Aabb, Vec3};
 pub const NULL_INDEX: i32 = -1;
 
 const ROOT: usize = 0;
+
+/// Inline depth of [`WalkStack`]: a balanced tree of 2^32 leaves fits, so a query walk only
+/// touches the heap on a badly unbalanced tree.
+const WALK_INLINE: usize = 64;
+
+/// LIFO stack for the query walks. The first [`WALK_INLINE`] entries live on the call stack and
+/// deeper ones spill to a heap vector, so a scene query performs no allocation in the common case.
+/// Pop order is the same as a plain `Vec`, so the visit order (and every result) is unchanged.
+struct WalkStack<T: Copy> {
+    inline: [T; WALK_INLINE],
+    len: usize,
+    spill: Vec<T>,
+}
+
+impl<T: Copy> WalkStack<T> {
+    fn new(fill: T) -> Self {
+        Self {
+            inline: [fill; WALK_INLINE],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        if self.len < WALK_INLINE {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.spill.push(value);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if let Some(value) = self.spill.pop() {
+            return Some(value);
+        }
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.inline[self.len])
+    }
+}
+
 const LEAF_FLAG: u32 = 1 << 31;
 const MOVED_FLAG: u32 = 1 << 30;
 const INDEX_MASK: u32 = !(LEAF_FLAG | MOVED_FLAG);
@@ -243,6 +289,10 @@ pub struct AabbTree {
     leaf_indices: Vec<usize>,
     leaf_nodes: Vec<Node>,
     leaf_centers: Vec<Vec3>,
+    rebuild_stack: Vec<usize>,
+    refit_stack: Vec<isize>,
+    copy_stack: Vec<(usize, usize)>,
+    build_stack: Vec<RebuildItem>,
 }
 
 impl Default for AabbTree {
@@ -251,6 +301,7 @@ impl Default for AabbTree {
     }
 }
 
+#[derive(Clone, Debug)]
 struct RebuildItem {
     node_index: usize,
     pair: usize,
@@ -276,6 +327,10 @@ impl AabbTree {
             leaf_indices: Vec::new(),
             leaf_nodes: Vec::new(),
             leaf_centers: Vec::new(),
+            rebuild_stack: Vec::new(),
+            refit_stack: Vec::new(),
+            copy_stack: Vec::new(),
+            build_stack: Vec::new(),
         }
     }
 
@@ -322,10 +377,6 @@ impl AabbTree {
 
     pub(crate) fn nodes(&self) -> &[Node] {
         &self.nodes[..self.node_end]
-    }
-
-    pub(crate) fn node_end(&self) -> usize {
-        self.node_end
     }
 
     fn allocate_proxy(&mut self) -> usize {
@@ -674,7 +725,9 @@ impl AabbTree {
         if self.nodes[ROOT].is_leaf() {
             return;
         }
-        let mut stack = vec![self.nodes[ROOT].index()];
+        let mut stack = core::mem::take(&mut self.rebuild_stack);
+        stack.clear();
+        stack.push(self.nodes[ROOT].index());
         while let Some(pair) = stack.pop() {
             for i in 0..2 {
                 let node = &mut self.nodes[pair + i];
@@ -686,6 +739,7 @@ impl AabbTree {
                 }
             }
         }
+        self.rebuild_stack = stack;
     }
 
     /// Recompute the box of every moved internal node from its children.
@@ -724,7 +778,11 @@ impl AabbTree {
         if r.is_leaf() || !r.is_moved() {
             return;
         }
-        let mut stack: Vec<isize> = vec![!(root as isize), r.index() as isize, r.index() as isize + 1];
+        let mut stack = core::mem::take(&mut self.refit_stack);
+        stack.clear();
+        stack.push(!(root as isize));
+        stack.push(r.index() as isize);
+        stack.push(r.index() as isize + 1);
         while let Some(item) = stack.pop() {
             if item < 0 {
                 let i = !item as usize;
@@ -741,6 +799,7 @@ impl AabbTree {
             stack.push(pair);
             stack.push(pair + 1);
         }
+        self.refit_stack = stack;
     }
 
     /// The sum of internal-node perimeters over the root perimeter: a quality measure (lower is better).
@@ -864,7 +923,8 @@ impl AabbTree {
             leaf_centers.push(center(node.aabb));
             leaf_nodes.push(node);
         };
-        let mut stack = Vec::new();
+        let mut stack = core::mem::take(&mut self.rebuild_stack);
+        stack.clear();
         if !root.is_leaf() && (full || root.is_moved()) {
             stack.push(root.index());
         } else {
@@ -880,6 +940,7 @@ impl AabbTree {
                 push_leaf(node);
             }
         }
+        self.rebuild_stack = stack;
 
         // Every slot below the new node end is written by the build, so stale contents are harmless
         // and only the length needs to cover the old nodes.
@@ -928,7 +989,8 @@ impl AabbTree {
 
     /// Copy an unmoved subtree from the old nodes into the new ones in depth-first order.
     fn copy_subtree(&mut self, mut node: Node, new_index: usize) {
-        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut stack = core::mem::take(&mut self.copy_stack);
+        stack.clear();
         let mut old_pair = node.index();
         let mut new_pair = self.bump_pair(new_index);
         node.set_left_child(new_pair);
@@ -958,6 +1020,7 @@ impl AabbTree {
             new_pair = self.bump_pair(new_parent);
             self.swap_nodes[new_parent].set_left_child(new_pair);
         }
+        self.copy_stack = stack;
     }
 
     fn build_tree(&mut self, leaves: &[Node], indices: &mut [usize], centers: &mut [Vec3]) {
@@ -972,14 +1035,16 @@ impl AabbTree {
         }
         let split = partition_mid(indices, centers);
         let pair = self.bump_pair(ROOT);
-        let mut stack = vec![RebuildItem {
+        let mut stack = core::mem::take(&mut self.build_stack);
+        stack.clear();
+        stack.push(RebuildItem {
             node_index: ROOT,
             pair,
             child_count: -1,
             start: 0,
             split,
             end: leaf_count,
-        }];
+        });
         loop {
             let top = stack.len() - 1;
             let item = &mut stack[top];
@@ -1016,6 +1081,7 @@ impl AabbTree {
                 end,
             });
         }
+        self.build_stack = stack;
     }
 
     /// Call `callback(proxy_id, user_data)` for every leaf whose box overlaps `aabb` and whose category
@@ -1031,7 +1097,7 @@ impl AabbTree {
         if root.is_empty() {
             return;
         }
-        let mut stack = Vec::with_capacity(64);
+        let mut stack = WalkStack::new(ROOT);
         stack.push(if root.is_leaf() { ROOT } else { root.index() });
         while let Some(pair) = stack.pop() {
             for i in 0..2 {
@@ -1071,8 +1137,8 @@ impl AabbTree {
             return min_sq;
         }
         let nodes = &self.nodes;
-        let mut stack: Vec<(usize, f32)> = Vec::with_capacity(64);
-        let push_pair = |stack: &mut Vec<(usize, f32)>, pair: usize| {
+        let mut stack: WalkStack<(usize, f32)> = WalkStack::new((ROOT, 0.0));
+        let push_pair = |stack: &mut WalkStack<(usize, f32)>, pair: usize| {
             let d1 = distance_to_box_sq(point, nodes[pair].aabb);
             let d2 = distance_to_box_sq(point, nodes[pair + 1].aabb);
             if d2 < d1 {
@@ -1132,7 +1198,7 @@ impl AabbTree {
             lower: p1.min(p2),
             upper: p1.max(p2),
         };
-        let mut stack = Vec::with_capacity(64);
+        let mut stack = WalkStack::new(ROOT);
         stack.push(if root.is_leaf() { ROOT } else { root.index() });
         let mut sub_input = *input;
         while let Some(pair) = stack.pop() {
@@ -1209,7 +1275,7 @@ impl AabbTree {
             }
         };
         let mut total_box = total(max_fraction);
-        let mut stack = Vec::with_capacity(64);
+        let mut stack = WalkStack::new(ROOT);
         stack.push(if root.is_leaf() { ROOT } else { root.index() });
         let mut sub_input = *input;
         while let Some(pair) = stack.pop() {
@@ -1258,6 +1324,33 @@ impl AabbTree {
     }
 }
 
+#[inline(always)]
+fn partition_by_axis(
+    indices: &mut [usize],
+    centers: &mut [Vec3],
+    pivot: f32,
+    coord: impl Fn(Vec3) -> f32,
+) -> usize {
+    let count = indices.len();
+    let mut i1 = 0usize;
+    let mut i2 = count;
+    while i1 < i2 {
+        while i1 < i2 && coord(centers[i1]) < pivot {
+            i1 += 1;
+        }
+        while i1 < i2 && coord(centers[i2 - 1]) >= pivot {
+            i2 -= 1;
+        }
+        if i1 < i2 {
+            indices.swap(i1, i2 - 1);
+            centers.swap(i1, i2 - 1);
+            i1 += 1;
+            i2 -= 1;
+        }
+    }
+    if i1 > 0 && i1 < count { i1 } else { count / 2 }
+}
+
 /// Partition `indices`/`centers` about the center of the centers' longest axis (Hoare scheme); returns
 /// the split, never `0` or `count` for more than two items.
 fn partition_mid(indices: &mut [usize], centers: &mut [Vec3]) -> usize {
@@ -1273,31 +1366,13 @@ fn partition_mid(indices: &mut [usize], centers: &mut [Vec3]) -> usize {
     }
     let d = upper - lower;
     let c = 0.5 * (lower + upper);
-    let axis: fn(Vec3) -> f32 = if d.x >= d.y && d.x >= d.z {
-        |v| v.x
+    if d.x >= d.y && d.x >= d.z {
+        partition_by_axis(indices, centers, c.x, |v| v.x)
     } else if d.y >= d.z {
-        |v| v.y
+        partition_by_axis(indices, centers, c.y, |v| v.y)
     } else {
-        |v| v.z
-    };
-    let pivot = axis(c);
-    let mut i1 = 0usize;
-    let mut i2 = count;
-    while i1 < i2 {
-        while i1 < i2 && axis(centers[i1]) < pivot {
-            i1 += 1;
-        }
-        while i1 < i2 && axis(centers[i2 - 1]) >= pivot {
-            i2 -= 1;
-        }
-        if i1 < i2 {
-            indices.swap(i1, i2 - 1);
-            centers.swap(i1, i2 - 1);
-            i1 += 1;
-            i2 -= 1;
-        }
+        partition_by_axis(indices, centers, c.z, |v| v.z)
     }
-    if i1 > 0 && i1 < count { i1 } else { count / 2 }
 }
 
 #[cfg(test)]
@@ -1358,6 +1433,26 @@ mod tests {
         t.rebuild(true);
         assert_eq!(t.validate(), Ok(()));
         assert_eq!(t.proxy_count(), 150);
+    }
+
+    #[test]
+    fn walk_stack_is_lifo_across_the_spill() {
+        let mut stack = WalkStack::new(0usize);
+        let mut reference = Vec::new();
+        // Interleave pushes and pops around the inline boundary.
+        for round in 0..3 {
+            for i in 0..(WALK_INLINE + 40) {
+                stack.push(round * 1000 + i);
+                reference.push(round * 1000 + i);
+            }
+            for _ in 0..(WALK_INLINE / 2 + 30) {
+                assert_eq!(stack.pop(), reference.pop());
+            }
+        }
+        while let Some(expected) = reference.pop() {
+            assert_eq!(stack.pop(), Some(expected));
+        }
+        assert_eq!(stack.pop(), None);
     }
 
     #[test]

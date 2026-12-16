@@ -1032,3 +1032,146 @@ fn the_view_state_method_sets_selection_off_the_undo_stack() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
 }
+
+// ---- Tileset maintenance and the scene-tile count -------------------------------------------
+
+use super::super::tileset_maintenance::MaintenanceState;
+
+/// The painted scene-tile count is computed once per map revision: the same revision reuses the
+/// cached number, and a revision seen before is not a hit.
+#[test]
+fn scene_tile_count_is_computed_once_per_map_revision() {
+    let mut cache = SceneTileCount::default();
+    let revision = |history: u64| SceneCountRevision {
+        path: PathBuf::from("assets/maps/level.tilemap.ron"),
+        images: 7,
+        history,
+    };
+    let computed = std::cell::Cell::new(0usize);
+    let compute = || {
+        computed.set(computed.get() + 1);
+        computed.get()
+    };
+    assert_eq!(cached_scene_count(&mut cache, revision(1), compute), 1);
+    assert_eq!(cached_scene_count(&mut cache, revision(1), compute), 1);
+    assert_eq!(cached_scene_count(&mut cache, revision(1), compute), 1);
+    assert_eq!(computed.get(), 1, "an unchanged revision does not scan the map");
+    assert_eq!(cached_scene_count(&mut cache, revision(2), compute), 2);
+    assert_eq!(cached_scene_count(&mut cache, revision(3), compute), 3);
+    assert_eq!(computed.get(), 3);
+    assert_eq!(
+        cached_scene_count(&mut cache, revision(1), compute),
+        4,
+        "a revision that came back recomputes"
+    );
+    assert_eq!(
+        cached_scene_count(
+            &mut cache,
+            SceneCountRevision {
+                path: PathBuf::from("assets/maps/other.tilemap.ron"),
+                images: 7,
+                history: 1
+            },
+            compute
+        ),
+        5,
+        "another document recomputes"
+    );
+}
+
+/// The **Scene / prefab tiles** count follows the map: painting a scene tile, undoing it and
+/// redoing it each move the undo history's revision, so the label changes with them.
+#[test]
+fn scene_tile_count_follows_paint_undo_and_redo() {
+    let (dir, mut world) = opened("tileset-editor-scene-count");
+    std::fs::create_dir_all(dir.join("assets/maps/props")).expect("props dir");
+    std::fs::write(dir.join("assets/maps/props/door.prefab.ron"), "()").expect("stub prefab");
+    call(
+        &mut world,
+        "editor.tileset_tile_edit",
+        json!({ "tileset": 0, "tile": 2, "op": "scene", "value": "props/door.prefab.ron" }),
+    )
+    .expect("assigns the scene");
+    let paint = |world: &mut World, cell: u64| {
+        call(world, "editor.mode2d_set", json!({ "brush": { "tile": 3 } })).expect("picks tile 2");
+        call(world, "editor.tile_stroke", json!({ "cells": [[cell, 1]] })).expect("paints");
+    };
+    paint(&mut world, 1);
+    let mut screen = Screen::new(world);
+    screen.open("Tileset editor");
+    screen.open("Scene / prefab tiles");
+    let painted = |screen: &Screen| {
+        screen
+            .labels()
+            .iter()
+            .find(|label| label.ends_with("painted in map"))
+            .cloned()
+            .unwrap_or_else(|| panic!("the count label: {:?}", screen.labels()))
+    };
+    assert_eq!(painted(&screen), "1 scene tiles in tileset, 1 painted in map");
+    for _ in 0..3 {
+        screen.frame(Vec::new());
+    }
+    assert_eq!(painted(&screen), "1 scene tiles in tileset, 1 painted in map");
+
+    paint(&mut screen.world, 2);
+    screen.frame(Vec::new());
+    assert_eq!(painted(&screen), "1 scene tiles in tileset, 2 painted in map");
+
+    call(&mut screen.world, "editor.undo", json!({})).expect("undoes the stroke");
+    screen.frame(Vec::new());
+    assert_eq!(painted(&screen), "1 scene tiles in tileset, 1 painted in map");
+
+    call(&mut screen.world, "editor.redo", json!({})).expect("redoes the stroke");
+    screen.frame(Vec::new());
+    assert_eq!(painted(&screen), "1 scene tiles in tileset, 2 painted in map");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The **Tileset maintenance** subsection is reached through the Tileset editor section, and its
+/// **Tile ID remap table** scans the project's maps only when asked, never per rendered frame.
+#[test]
+fn maintenance_section_scans_project_maps_only_on_demand() {
+    let (dir, world) = opened("tileset-editor-maintenance");
+    let mut screen = Screen::new(world);
+    screen.open("Tileset editor");
+    for _ in 0..3 {
+        screen.frame(Vec::new());
+    }
+    assert!(
+        screen
+            .world
+            .resource::<MaintenanceState>()
+            .project_maps
+            .is_empty(),
+        "a rendered frame never scans the project"
+    );
+    assert!(
+        screen.labels().iter().any(|label| label == "Tileset maintenance"),
+        "the subsection sits inside the Tileset editor: {:?}",
+        screen.labels()
+    );
+    screen.open("Tileset maintenance");
+    screen.open("Tile ID remap table");
+    assert!(
+        screen
+            .world
+            .resource::<MaintenanceState>()
+            .project_maps
+            .is_empty()
+    );
+    screen.click("Scan project maps");
+    assert_eq!(
+        screen.world.resource::<MaintenanceState>().project_maps,
+        vec!["assets/maps/level.tilemap.ron"]
+    );
+    for _ in 0..3 {
+        screen.frame(Vec::new());
+    }
+    assert_eq!(
+        screen.world.resource::<MaintenanceState>().project_maps,
+        vec!["assets/maps/level.tilemap.ron"],
+        "later frames neither rescan nor drop the list"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

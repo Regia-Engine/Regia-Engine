@@ -441,6 +441,12 @@ fn a_project_template_that_fails_to_open_leaves_the_open_level_current() {
     let root = project("lt-open-fails");
     let mut app = edit_app(Some(&root));
     call(app.world_mut(), "editor.spawn", json!({ "name": "Keep" })).expect("spawn");
+    call(
+        app.world_mut(),
+        "editor.folder_create",
+        json!({ "path": "Notes" }),
+    )
+    .expect("folder");
     app.world_mut().resource_mut::<UndoStack>().mark_saved();
     let level = app.world().resource::<OpenLevel>().id;
     let names_before = names_in(app.world_mut());
@@ -497,6 +503,10 @@ fn a_project_template_that_fails_to_open_leaves_the_open_level_current() {
         names_before,
         "the open level's entities are still there"
     );
+    assert!(
+        regia_editor::outliner_folders::all_folders(app.world()).contains("Notes"),
+        "the open level keeps its empty folder"
+    );
     // The level still works: a template that does open replaces it.
     call(
         app.world_mut(),
@@ -505,6 +515,43 @@ fn a_project_template_that_fails_to_open_leaves_the_open_level_current() {
     )
     .expect("a good template opens");
     assert_ne!(app.world().resource::<OpenLevel>().id, level);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An empty Outliner folder of the open level does not follow into a level made from a template,
+/// through the agent method or `create_level`; the next save would write it into the new level
+/// otherwise.
+#[test]
+fn a_new_level_from_a_template_starts_without_the_open_levels_folders() {
+    let root = project("lt-folders");
+    let mut app = edit_app(Some(&root));
+    for template in ["empty", "basic_lit"] {
+        call(
+            app.world_mut(),
+            "editor.folder_create",
+            json!({ "path": "Notes" }),
+        )
+        .expect("folder");
+        assert!(regia_editor::outliner_folders::all_folders(app.world()).contains("Notes"));
+        call(
+            app.world_mut(),
+            "editor.new_level",
+            json!({ "template": template, "discard": true }),
+        )
+        .unwrap_or_else(|e| panic!("{template}: {e:?}"));
+        let folders = regia_editor::outliner_folders::all_folders(app.world());
+        assert!(folders.is_empty(), "{template}: {folders:?}");
+    }
+    call(
+        app.world_mut(),
+        "editor.folder_create",
+        json!({ "path": "Notes" }),
+    )
+    .expect("folder");
+    let made = level_templates::create_level(app.world_mut(), "interior").expect("interior");
+    assert_eq!(app.world().resource::<OpenLevel>().id, made.level);
+    let folders = regia_editor::outliner_folders::all_folders(app.world());
+    assert!(folders.is_empty(), "create_level: {folders:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -573,5 +620,45 @@ fn a_project_template_loads_the_levels_it_places() {
         names.iter().any(|n| n == "Table") && names.iter().any(|n| n == "Chair"),
         "{names:?}"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `editor.new_level { template: "interior" }` spawns its point lights with `LightLayers` at every
+/// layer, so the Inspector draws the render-layer grid; `basic_lit`'s sun has no mask.
+#[test]
+fn interior_point_lights_spawn_with_light_layers_and_the_sun_without() {
+    let root = project("lt-light-layers");
+    let mut app = edit_app(Some(&root));
+    call(
+        app.world_mut(),
+        "editor.new_level",
+        json!({ "template": "interior", "discard": true }),
+    )
+    .expect("interior");
+    let world = app.world_mut();
+    let masks: Vec<Option<u32>> = world
+        .query::<(&PointLight, Option<&regia_render::LightLayers>)>()
+        .iter(world)
+        .map(|(_, layers)| layers.map(|layers| layers.mask))
+        .collect();
+    assert_eq!(
+        masks,
+        [Some(u32::MAX), Some(u32::MAX)],
+        "two lamps, every layer on"
+    );
+
+    call(
+        app.world_mut(),
+        "editor.new_level",
+        json!({ "template": "basic_lit", "discard": true }),
+    )
+    .expect("basic_lit");
+    let world = app.world_mut();
+    let suns: Vec<bool> = world
+        .query::<(&DirectionalLight, Has<regia_render::LightLayers>)>()
+        .iter(world)
+        .map(|(_, has)| has)
+        .collect();
+    assert_eq!(suns, [false], "one sun, no layer mask");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/tests/fog_of_war.rs lines 24-62 and 119-176,
-// ir-sim/tests/satellite_fog.rs lines 220-285, ir-sim/tests/ai_core.rs lines 89-103;
-// commit c9513623f, tag regia-absorb-4), ADR-8012. Mark: adapt (plan row S-10). The board-only tests keep
-// DO27's assertions unchanged. Named changes: the flat heightfield is a `HeightfieldLos` over a zero height
-// (DO27's `TerrainSampler` lives in `regia_world_geom`; its adapter is tested there); the
-// weapon table values are inlined (DO27's weapon stems are game content); `DifficultyProfile::medium()
-// .perception` is `PerceptionParams::default()` (the same numbers); DO27's whole-pipeline determinism test
-// (`pipeline_is_deterministic_over_ticks`, its board half; S-09 ported the decision half) becomes
-// `board_refresh_is_deterministic_over_ticks` over the board alone. The tests that need DO27's game state
-// (towers, satellite view, seats) stay in DO27. `los_trait_sees_through_an_open_mouth` and the pins are new.
 
 //! Perception and the line-of-sight seam (plan row S-10, ADR-8395): the team sighting board with decay, and
 //! the `LineOfSight` trait a world-geometry query plugs into.
@@ -20,7 +10,7 @@ use regia_detsim::ai::{
 
 const SIGHT_M: f32 = 220.0;
 const TEAMS: usize = 5;
-/// DO27's default direct-fire weapon (60 dps, a 0-150 m band), inlined.
+/// a partner game's default direct-fire weapon (60 dps, a 0-150 m band), inlined.
 const DPS: f32 = 60.0;
 const BAND: [f32; 2] = [0.0, 150.0];
 
@@ -121,7 +111,7 @@ fn los_trait_sees_through_an_open_mouth() {
     shut.refresh(mouth.closed(), 0, &[observer], &enemies, &params());
     assert!(shut.for_team(1).is_empty(), "a closed mouth hides the tube");
 
-    // The same board with no geometry (DO27's `None` terrain) sees both.
+    // The same board with no geometry (a partner game's `None` terrain) sees both.
     let mut open = SightingsBoard::new(3, 40.0);
     open.refresh(OpenField, 0, &[observer], &enemies, &params());
     assert_eq!(open.for_team(1).len(), 2);
@@ -154,7 +144,7 @@ fn los_fn_plugs_a_host_query_in_and_is_asked_only_in_sight_range() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// DO27's board tests (fog_of_war.rs, satellite_fog.rs), assertions unchanged.
+// a partner game's board tests (fog_of_war.rs, satellite_fog.rs), assertions unchanged.
 // ---------------------------------------------------------------------------------------------------------
 
 #[test]
@@ -261,7 +251,7 @@ fn unseen_sightings_decay_and_are_forgotten_until_respotted() {
     assert_eq!(row[0].sighting.last_pos, [150.0, 0.0, 0.0]);
 }
 
-/// The board half of DO27's `pipeline_is_deterministic_over_ticks`: two boards fed the same moving world
+/// The board half of a partner game's `pipeline_is_deterministic_over_ticks`: two boards fed the same moving world
 /// stay equal every tick (LOS re-checks on the default 12-tick phase), and team 1 ends with an enemy that
 /// can reach it.
 #[test]

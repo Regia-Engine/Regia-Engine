@@ -3,37 +3,171 @@
 //! typed widgets driven by the mod's declaration (defaults, ranges, enum options, asset filters),
 //! reusing the panel's asset list. Edits replace the whole component through one `SetProperty`
 //! command, so they are undoable like any inspector edit.
+//!
+//! The Inspector's search, **Modified only** and differs-only filters and field pins apply to the
+//! declared properties: a property's row path is `props.<name>` (the reflect path of its value in
+//! the component's map), its baseline is the declaration's default (the prefab template's value
+//! for a prefab member), and its pin is kept under the component type as `<declaration>.<name>`,
+//! so two script components with a property of the same name pin separately.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use regia_app::prelude::*;
-use regia_ecs::reflect::PartialReflect;
-use regia_script_lua::{LuaComponent, LuaMods, LuaValue, PropType, ScriptValue};
+use regia_ecs::reflect::{FromReflect, PartialReflect};
+use regia_script_lua::{ComponentDecl, LuaComponent, LuaMods, LuaValue, PropDecl, PropType, ScriptValue};
 
 use crate::dnd::ContentKind;
 use crate::inspector::Change;
+use crate::inspector::search::{InspectorSearch, PathSet, RowFilter, field_match, highlighted};
 
 /// The reflected type path the panel special-cases.
 pub(crate) const TYPE_PATH: &str = "regia_script_lua::components::LuaComponent";
 
+/// The loaded declaration called `name`, cloned out of its mod's Lua state.
+pub(crate) fn declaration(world: &World, name: &str) -> Option<ComponentDecl> {
+    world.get_resource::<LuaMods>().and_then(|mods| {
+        mods.iter()
+            .find_map(|m| m.components().into_iter().find(|decl| decl.name == name))
+    })
+}
+
+/// The row path of property `name` (the filters' path for it).
+#[must_use]
+pub(crate) fn prop_path(name: &str) -> String {
+    format!("props.{name}")
+}
+
+/// The pin path of property `prop` of declaration `decl` (kept under [`TYPE_PATH`]).
+#[must_use]
+pub(crate) fn pin_path(decl: &str, prop: &str) -> String {
+    format!("{decl}.{prop}")
+}
+
+/// The property values **Modified only** compares `component` with: the prefab template's when
+/// `entity` is a prefab member whose template holds the same script component, otherwise the
+/// declaration's defaults.
+fn baseline_props(
+    world: &World,
+    entity: Entity,
+    component: &LuaComponent,
+    decl: &ComponentDecl,
+) -> BTreeMap<String, LuaValue> {
+    if let Some((crate::inspector::defaults::BaselineSource::Prefab, base)) =
+        crate::inspector::defaults::baseline(world, entity, TYPE_PATH)
+        && let Some(base) = LuaComponent::from_reflect(base.as_ref())
+        && base.decl == component.decl
+    {
+        return base.props;
+    }
+    decl.props
+        .iter()
+        .map(|prop| (prop.name.clone(), LuaValue::from_script(&prop.initial())))
+        .collect()
+}
+
+/// The row paths of `component`'s properties whose value differs from the baseline (see
+/// [`baseline_props`]); `None` when `value` is not a script component or its mod is not loaded.
+#[must_use]
+pub(crate) fn modified_props(
+    world: &World,
+    entity: Entity,
+    value: &dyn PartialReflect,
+) -> Option<BTreeSet<String>> {
+    let component = value.try_downcast_ref::<LuaComponent>()?;
+    let decl = declaration(world, &component.decl)?;
+    Some(modified_of(
+        component,
+        &decl,
+        &baseline_props(world, entity, component, &decl),
+    ))
+}
+
+fn modified_of(
+    component: &LuaComponent,
+    decl: &ComponentDecl,
+    base: &BTreeMap<String, LuaValue>,
+) -> BTreeSet<String> {
+    decl.props
+        .iter()
+        .filter(|prop| component.props.get(&prop.name) != base.get(&prop.name))
+        .map(|prop| prop_path(&prop.name))
+        .collect()
+}
+
+/// The row paths of the properties of `sample` whose value is not the same on every one of
+/// `others` (the differs-only filter on a multi-selection).
+#[must_use]
+pub(crate) fn differing_props(
+    sample: &dyn PartialReflect,
+    others: &[&dyn PartialReflect],
+) -> Option<BTreeSet<String>> {
+    let sample = sample.try_downcast_ref::<LuaComponent>()?;
+    let mut out = BTreeSet::new();
+    for other in others {
+        let Some(other) = other.try_downcast_ref::<LuaComponent>() else {
+            continue;
+        };
+        let names: BTreeSet<&String> = sample.props.keys().chain(other.props.keys()).collect();
+        for name in names {
+            if sample.props.get(name) != other.props.get(name) {
+                out.insert(prop_path(name));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The Inspector's row filter of a script component under `search`, by property (see the module
+/// docs); `None` when `value` is not a script component or its mod is not loaded, so the caller
+/// falls back to the reflected rows.
+#[must_use]
+pub(crate) fn row_filter(
+    world: &World,
+    entity: Entity,
+    value: &dyn PartialReflect,
+    search: &InspectorSearch,
+) -> Option<RowFilter> {
+    let component = value.try_downcast_ref::<LuaComponent>()?;
+    let decl = declaration(world, &component.decl)?;
+    let mut filter = RowFilter::default();
+    if search.searching() {
+        let mut hits = BTreeSet::new();
+        for prop in &decl.props {
+            if let Some(positions) = field_match(&decl.name, &prop.name, &prop.name, &search.query) {
+                let path = prop_path(&prop.name);
+                filter.highlights.insert(path.clone(), positions);
+                hits.insert(path);
+            }
+        }
+        filter.search = Some(PathSet::new(hits));
+    }
+    if search.modified_only {
+        let base = baseline_props(world, entity, component, &decl);
+        filter.modified = Some(PathSet::new(modified_of(component, &decl, &base)));
+    }
+    if search.differs_only {
+        // One holder: no property differs across the selection.
+        filter.differs = Some(PathSet::default());
+    }
+    Some(filter)
+}
+
 /// Draws one entity's script component and returns the edits made (one whole-component change).
+/// Rows `filter` hides are skipped; pinned properties also show in a Pinned section on top, and
+/// each property's label menu pins or unpins it (view state, off the undo stack).
 pub(crate) fn component_ui(
     ui: &mut egui::Ui,
     world: &mut World,
     value: &mut dyn PartialReflect,
     assets: &Arc<[(String, ContentKind)]>,
+    filter: Option<&RowFilter>,
 ) -> Vec<Change> {
     let Some(component) = value.try_downcast_mut::<LuaComponent>() else {
         return Vec::new();
     };
     // The declaration lives in the mod's Lua state; clone it out so the world is free below.
-    let decl = world.get_resource::<LuaMods>().and_then(|mods| {
-        mods.iter().find_map(|m| {
-            m.components()
-                .into_iter()
-                .find(|decl| decl.name == component.decl)
-        })
-    });
+    let decl = declaration(world, &component.decl);
     let Some(decl) = decl else {
         ui.weak(tr!(
             "ed-lua-inspector-script-component-its-mod-is",
@@ -47,12 +181,49 @@ pub(crate) fn component_ui(
         "declared by { $mod_id }",
         mod_id = decl.mod_id
     ));
+    let pins: BTreeSet<String> = world
+        .get_resource::<crate::inspector::pinned::InspectorPins>()
+        .map(|pins| pins.paths(TYPE_PATH).iter().cloned().collect())
+        .unwrap_or_default();
+    let visible = |prop: &PropDecl| filter.is_none_or(|filter| filter.row_visible(&prop_path(&prop.name)));
     let mut edited = false;
-    for prop in &decl.props {
-        ui.horizontal(|ui| {
-            ui.label(&prop.name);
-            edited |= prop_ui(ui, world, component, prop, assets);
-        });
+    let mut pin_requests: Vec<(String, bool)> = Vec::new();
+    let pinned: Vec<&PropDecl> = decl
+        .props
+        .iter()
+        .filter(|prop| pins.contains(&pin_path(&decl.name, &prop.name)) && visible(prop))
+        .collect();
+    if !pinned.is_empty() {
+        egui::CollapsingHeader::new(tr!("ed-lua-inspector-pinned", "Pinned"))
+            .id_salt(("inspector_pinned", TYPE_PATH, &decl.name))
+            .default_open(true)
+            .show(ui, |ui| {
+                for prop in pinned {
+                    let row = PropRow {
+                        decl: &decl,
+                        prop,
+                        pinned: true,
+                        filter,
+                    };
+                    edited |= row.ui(ui, world, component, assets, &mut pin_requests);
+                }
+            });
+    }
+    for prop in decl.props.iter().filter(|prop| visible(prop)) {
+        let pinned = pins.contains(&pin_path(&decl.name, &prop.name));
+        let row = PropRow {
+            decl: &decl,
+            prop,
+            pinned,
+            filter,
+        };
+        edited |= row.ui(ui, world, component, assets, &mut pin_requests);
+    }
+    // A pin pick is an input event (one pass only) and setting a pin is idempotent.
+    for (path, on) in pin_requests {
+        if let Err(err) = crate::inspector::pinned::set_pin(world, TYPE_PATH, &path, on) {
+            tracing::warn!(target: "regia_editor", "pin script property: {err}");
+        }
     }
     if !edited {
         return Vec::new();
@@ -61,6 +232,55 @@ pub(crate) fn component_ui(
         path: String::new(),
         discrete: false,
     }]
+}
+
+/// One property row: its label (search highlight, pin menu) and its widget.
+struct PropRow<'a> {
+    decl: &'a ComponentDecl,
+    prop: &'a PropDecl,
+    pinned: bool,
+    filter: Option<&'a RowFilter>,
+}
+
+impl PropRow<'_> {
+    /// Draws the row; returns whether the value was edited. A pin pick is pushed to `pins`.
+    fn ui(
+        &self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        component: &mut LuaComponent,
+        assets: &Arc<[(String, ContentKind)]>,
+        pins: &mut Vec<(String, bool)>,
+    ) -> bool {
+        let path = prop_path(&self.prop.name);
+        let positions = self
+            .filter
+            .and_then(|filter| filter.highlights.get(&path))
+            .map_or(&[][..], Vec::as_slice);
+        ui.horizontal(|ui| {
+            let label = highlighted(ui, &self.prop.name, positions);
+            let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+            crate::inspector::reflect_ui::field_context_menu(&response, |ui| {
+                let text = if self.pinned {
+                    tr!("ed-lua-inspector-unpin-from-top", "Unpin from top")
+                } else {
+                    tr!("ed-lua-inspector-pin-to-top", "Pin to top")
+                };
+                if crate::agent_parity::action_button_text(
+                    ui,
+                    &crate::agent_parity::INSPECTOR_PIN_FIELD,
+                    text,
+                )
+                .clicked()
+                {
+                    pins.push((pin_path(&self.decl.name, &self.prop.name), !self.pinned));
+                    ui.close();
+                }
+            });
+            prop_ui(ui, world, component, self.prop, assets)
+        })
+        .inner
+    }
 }
 
 /// One property's widget, writing into the component's value map.
@@ -77,11 +297,15 @@ fn prop_ui(
             let LuaValue::Number(mut n) = current else {
                 return false;
             };
-            let mut widget = egui::DragValue::new(&mut n).speed(prop.step.unwrap_or(0.01));
-            if let (Some(min), Some(max)) = (prop.min, prop.max) {
-                widget = widget.range(min..=max);
-            }
-            if egui::Widget::ui(widget, ui).changed() {
+            let speed = prop.step.unwrap_or(0.01);
+            let response = crate::inspector::number_steps::drag(ui, &mut n, speed, |ui, n| {
+                let mut widget = egui::DragValue::new(n).speed(speed);
+                if let (Some(min), Some(max)) = (prop.min, prop.max) {
+                    widget = widget.range(min..=max);
+                }
+                ui.add(widget)
+            });
+            if response.changed() {
                 let coerced = prop
                     .coerce(ScriptValue::Number(n))
                     .unwrap_or(ScriptValue::Number(n));
@@ -155,9 +379,10 @@ fn prop_ui(
             };
             let mut changed = false;
             for (index, prefix) in v.iter_mut().zip(["x ", "y ", "z "]) {
-                changed |= ui
-                    .add(egui::DragValue::new(index).speed(0.01).prefix(prefix))
-                    .changed();
+                changed |= crate::inspector::number_steps::drag(ui, index, 0.01, |ui, v| {
+                    ui.add(egui::DragValue::new(v).speed(0.01).prefix(prefix))
+                })
+                .changed();
             }
             if changed {
                 component.props.insert(prop.name.clone(), LuaValue::Vec3(v));
@@ -188,14 +413,15 @@ fn prop_ui(
             let picker = ui.color_edit_button_srgba_unmultiplied(&mut srgb);
             let mut numbers_changed = false;
             for (channel, prefix) in rgba.iter_mut().zip(["r ", "g ", "b ", "a "]) {
-                numbers_changed |= ui
-                    .add(
-                        egui::DragValue::new(channel)
+                numbers_changed |= crate::inspector::number_steps::drag(ui, channel, 0.01, |ui, v| {
+                    ui.add(
+                        egui::DragValue::new(v)
                             .speed(0.01)
                             .range(0.0..=f32::MAX)
                             .prefix(prefix),
                     )
-                    .changed();
+                })
+                .changed();
             }
             let next: [f32; 4] = if picker.changed() {
                 [

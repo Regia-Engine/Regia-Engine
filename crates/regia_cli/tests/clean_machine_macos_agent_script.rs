@@ -296,7 +296,7 @@ fn leaks(text: &str) -> Vec<String> {
         }
     }
     for word in text.split(|c: char| c.is_whitespace() || "\"'`()<>,;[]{}|".contains(c)) {
-        // An e-mail address: something@host.tld.
+        // An e-mail address: user@example.com.
         if let Some((user, host)) = word.split_once('@')
             && !user.is_empty()
             && host.contains('.')

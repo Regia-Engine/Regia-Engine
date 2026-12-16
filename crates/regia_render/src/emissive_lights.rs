@@ -2,7 +2,7 @@
 //! Emissive meshes as local area lights.
 //!
 //! Emissive trim (unit lights, building lights, strips) lights the surfaces right next to it.
-//! The probes and the screen-space GI carry only a blurred share of that (measured on DO27's
+//! The probes and the screen-space GI carry only a blurred share of that (measured on a partner game's
 //! constructor_a52 against the path tracer: 25–44 % onto the ground, about 10 % onto the hull
 //! next to a strip). This module fits the emissive triangles of a mesh with a few area lights
 //! once per mesh (cached by the renderer), and the forward pass shades them in the clustered
@@ -2766,7 +2766,7 @@ mod tests {
     #[test]
     fn a_half_covered_emitter_keeps_its_open_share() {
         // A 1 × 1 m pad facing down 0.15 m over the ground, a 0.5 m wide bar 5 mm under one half
-        // of it (the frame under DO27's hover pads): not buried, about half its light escapes,
+        // of it (the frame under a partner game's hover pads): not buried, about half its light escapes,
         // and the probe still sees the ground beside the bar.
         let light = EmissiveLight {
             centre: [0.0, 0.15, 0.0],

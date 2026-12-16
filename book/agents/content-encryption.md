@@ -132,9 +132,29 @@ pak opened without a key fails with `PakError::Sealed` (`SealError::NoKey`); the
 into memory when opened, so it is not memory-mapped.
 
 The registry and loose raw assets (including levels, fonts and raw media) stay plain. Encryption
-wraps the staged pak files. The sealed envelope is not yet registered as a frozen format, and the
-flag is configured in `Regia.toml` or through `editor.content_encryption` (a Project Settings UI
-control is planned).
+wraps the staged pak files. The sealed envelope is not yet registered as a frozen format.
+
+## Project Settings UI
+
+In the editor, **Project Settings → Packaging → Content encryption** (ADR-14154) exposes the same
+controls and shares the exact `Regia.toml` write path and global undo stack as
+`editor.content_encryption`:
+
+- **Embedded-key notice:** always visible in the section, stating that a key built into a game deters
+  casual extraction and is not copy protection or DRM.
+- **Key status:** shows whether a key is found, its source (`REGIA_CONTENT_KEY`,
+  `REGIA_CONTENT_KEY_FILE`, or per-user key file), its file path (when file-backed), and its 8-byte
+  `key_id` — never the key itself. Key resolution is cached across frames and refreshed when the
+  project, `[project] id`, `Regia.toml` revision, or an explicit user action changes.
+- **Generate key / Refresh key status:** creates a new per-user key file outside the repository
+  (disabled when the per-user key file already exists so existing keys are never replaced; stays off
+  the undo stack) or re-checks the environment and key file on demand.
+- **Build profiles:** virtualized list of every `[profiles.<name>]` table with one checkbox per
+  profile. Toggling a profile writes `Regia.toml` atomically as one global undo step. Server profiles
+  (`target = "server"`) cannot be turned on and warn if `encrypt_content = true` was set by hand.
+- **Accessibility and theming:** every string is localized (`ed-content-encryption-*`), colors and
+  spacing come from editor theme tokens respecting `ui_scale`, and every button and checkbox is
+  keyboard-reachable (Tab / Space / Enter) with a spoken AccessKit name.
 
 Package hygiene decrypts sealed `.fpak` files in memory during shipping packaging and profile-scoped
 `--audit-dir` / `--audit-artifact` runs (charged against `[package_hygiene] max_memory_bytes`, default

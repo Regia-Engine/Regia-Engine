@@ -321,6 +321,34 @@ feature, network transport with `voice-net`) in [Voice chat](../agents/voice-cha
 - **Vehicle audio** (`regia_framework::vehicle_audio::VehicleAudioPlugin`): [Vehicle audio](../agents/vehicle-audio.md).
 - **Mono output** for players who hear with one ear (`Audio::set_mono_output`): [Mono audio](../agents/audio-mono.md).
 
+## Listing what is playing
+
+`Audio::voice_list()` returns one `VoiceInfo` per live voice: its id, its kind (`voice_kind_name`:
+`one_shot`, `emitter`, `music`, `announcer`, `voice_chat`, `patch_layer`, `protected_speech`), its
+bus, the cue that started it, the sound's label, its volume in dB, whether it is real or
+virtualized, and its age in seconds. Use it for a debug overlay or a test that checks what a scene
+plays:
+
+```rust
+use regia::prelude::*;
+use regia_audio::Audio;
+
+fn log_voices(audio: Res<Audio>) {
+    for voice in audio.voice_list() {
+        info!("{} {} on {} at {:.1} dB", voice.kind, voice.label, voice.bus, voice.volume_db);
+    }
+}
+```
+
+## The output sample rate
+
+The mixer runs at the rate of the output device it opened, which is the device's own default and
+need not be `AudioSettings::sample_rate`: a headset at 44 100 Hz runs the mixer at 44 100 Hz.
+`Audio::output_sample_rate()` returns that rate, and it changes when the output moves to another
+device. Anything that builds sample data for the mixer, such as an impulse response or a generated
+buffer, should use it rather than the settings value. The offline renderer runs at the settings
+rate.
+
 ## The output stage: limiter and meter
 
 Every output runs a master limiter after all buses (ADR-544). With the default 0 dBFS ceiling a
@@ -369,3 +397,26 @@ never loudness-normalizes it.
 An `.ambience.ron` (`docs/formats/ambience-ron.md`) describes a whole ambience: looping beds that
 follow wind and weather, and seeded random one-shots around the listener. Play it with
 `Audio::play_ambience(AmbienceDef::from_ron(text)?)`; `AudioPlugin` steps it every frame.
+
+## Checking levels before a cook
+
+`regia audio levels <file...>` decodes each file with the runtime's decoder (WAV, OGG, FLAC, MP3) and prints its peak
+and RMS level in dBFS, the count of clipped samples (at full scale), and the silence at the start and end:
+
+```console
+$ regia audio levels assets/audio/sfx/door.wav --peak-limit -1
+assets/audio/sfx/door.wav: peak -0.42 dBFS, RMS -17.80 dBFS, silence 0.012 s lead / 0.240 s tail — over the -1.00 dBFS peak limit
+```
+
+`--peak-limit DB` (default -3) flags a file whose peak is above it; `--silence-db DB` (default -60, below 0) sets the
+level under which a frame counts as silent. A mono file is measured as two equal channels, so its clipped count is
+twice the number of clipped source samples. The numbers are those of `regia_audio::offline_tools::pcm_levels` (see
+[Offline audio](../agents/offline-audio.md)).
+
+`--json` prints `{"command": "audio levels", "ok", "peak_limit_dbfs", "silence_dbfs", "files": [{"path", "ok",
+"frames", "sample_rate", "duration_seconds", "peak", "peak_dbfs", "rms", "rms_dbfs", "clipped_samples",
+"leading_silent_frames", "leading_silence_seconds", "trailing_silent_frames", "trailing_silence_seconds",
+"over_limit", "flagged"}]}`. `peak` and `rms` are linear (1.0 is full scale); the dBFS values are rounded to 0.01 and
+are null for a silent file. A file that cannot be read has `"ok": false` and `"error": {"code", "message"}`; the other
+files are still measured. Exit 0 means every file is under the limit with no clipped samples, exit 1 means a file is
+over the limit or clips, and exit 2 is `audio_levels_usage` or `audio_levels_read` (a file that cannot be decoded).

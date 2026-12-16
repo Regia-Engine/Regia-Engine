@@ -168,6 +168,16 @@ pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
     Ok(out)
 }
 
+/// Weather transition predicates omit the aerial-table diagnostic calculation.
+pub(crate) fn predicate_snapshot(world: &World) -> Value {
+    weather_json(
+        world.get_resource::<Weather>(),
+        &layer(world),
+        &project_config(world),
+        world.get_resource::<WeatherConfigStatus>(),
+    )
+}
+
 fn project_config(world: &World) -> WeatherConfig {
     world.get_resource::<WeatherConfig>().cloned().unwrap_or_default()
 }

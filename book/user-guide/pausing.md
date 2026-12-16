@@ -112,6 +112,34 @@ player. With `regia_net::pause::NetPausePlugin` and a `NetPause` resource instal
 or resume request to the session's authority, which freezes or resumes every peer on the same agreed tick per the
 match's `[game.pause_policy]` settings (see [The pause key and the Paused screen (agents)](../agents/game-pause.md)).
 
+## Sound during a pause
+
+While the game is paused, sounds in the game world hold where they are and carry on from the same
+point when it resumes. The UI and music buses keep playing; change the list with
+`Audio::set_pause_exempt_buses`. By default the audio pause follows `Time::paused` every frame.
+
+A game whose simulation pause and sound pause differ, such as a pause menu over a networked match
+that keeps simulating, can drive the sound pause itself (ADR-14509):
+
+```rust
+use regia::prelude::*;
+use regia_audio::{Audio, GamePauseSource};
+
+fn setup(mut audio: ResMut<Audio>) {
+    // `Time::paused` no longer sets or releases the sound pause.
+    audio.set_game_pause_source(GamePauseSource::Host);
+}
+
+fn open_menu(mut audio: ResMut<Audio>) {
+    audio.set_game_paused(true);
+}
+```
+
+Under `GamePauseSource::Host` the pause stays as your game last set it, whatever `Time::paused`
+says. Switching back to `GamePauseSource::Time` hands it to `Time::paused` again from the next
+frame. Agents read who drives it as `audio.pause_source` in `play.freeze_state`
+([Gameplay pause freeze](../agents/game-pause-freeze.md)).
+
 ## Agents
 
 Agents use `game.pause`, `game.resume` and `game.pause_state`. See

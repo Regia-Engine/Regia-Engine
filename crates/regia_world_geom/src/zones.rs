@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/lighting.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1099-1175, mark: adapt (Stage A: unchanged).
-// Edits: module paths; doc comments with DO27 file and engine names dropped; the wall-clock Instant and the 30 m eye-jump snap are gone (the ease takes the frame clock's dt and holds on dt <= 0); INTERIOR_EV and the outdoor EV are caller arguments, not defaults; the hole-mask cache is the caller's open_cut flag.
-// Portions copied from Direct Order 27 (shell-regia/game/src/window_play.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1689-1752 and 8860-8868, mark: adapt (Stage A: unchanged).
-// Edits: the step flag is EaseSettings::depth_blend (on by default); the level-band floors are caller arguments; under a lid the weight follows the same 3-22 m blend when depth blend is on, so a portal crossing does not write the interior floor in one sample; the written floor is eased on the frame clock.
 
 //! One exposure zone, one reverb zone and one interior volume per cooked section (plan row W-24, ADR-8384).
 //!

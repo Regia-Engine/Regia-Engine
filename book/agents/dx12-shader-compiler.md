@@ -1,12 +1,16 @@
 # Direct3D 12 shader compiler (DXC pair)
 
+Guide topic: `agent.guide {"topic": "dx12-shader-compiler"}`.
+
 On Direct3D 12, wgpu compiles the engine's shaders with DXC (Shader Model 6) when the executable
 links it (the `static-dxc` feature) or when `dxcompiler.dll` loads (it looks beside the executable
-first, then `PATH`), and with FXC (`d3dcompiler_47.dll`, Shader Model 5.1) otherwise. FXC overflows
-its stack on the forward shaders (ADR-1583), so every Windows package ships the DXC pair,
-`dxcompiler.dll` and `dxil.dll`, beside the executable, and FXC stays the fallback only when the pair
-is missing (ADR-10121). Vulkan is still the first backend on Windows; the pair matters when the game
-runs on Direct3D 12.
+first, then `PATH`), and with FXC (`d3dcompiler_47.dll`, Shader Model 5.1) otherwise. FXC compiles
+and renders the shipped forward shaders without overflowing its stack (ADR-5971, re-measured in
+ADR-14544), but cold compilation is much slower than DXC (~94–150 s versus ~18–44 s on a desktop
+RTX 3080 Ti). Every Windows package therefore ships the DXC pair, `dxcompiler.dll` and `dxil.dll`,
+beside the executable by default, and FXC stays the fallback only when the pair is missing
+(ADR-10121). Vulkan is still the first backend on Windows; the pair matters when the game runs on
+Direct3D 12.
 
 ## Packaging
 
@@ -60,13 +64,44 @@ release on the build host.
 | Value | Meaning |
 |---|---|
 | `"dxc"` | DX12 compiles with DXC: the exe links `static-dxc`, or the process loaded `dxcompiler.dll` (the bundled pair). |
-| `"fxc"` | DX12 compiles with FXC: no DXC was found. Expect pipeline failures on the forward shaders (ADR-1583). |
+| `"fxc"` | DX12 compiles with FXC: no DXC was found. Shaders compile at Shader Model 5.1, but cold compilation is much slower than DXC (ADR-14544). |
 | `null` | The device is not on DX12 (Vulkan, Metal). |
+
+`render.get_capabilities` also reports `notices`, the active startup entries from
+`regia_render::RenderNotices` (ADR-14544). Each entry is `{ code, message, estimated_first_load_secs }`:
+
+| `code` | When active | `estimated_first_load_secs` |
+|---|---|---|
+| `"dx12_fxc"` | DX12 using the FXC fallback (`dx12_compiler == "fxc"`). | `null` |
+| `"dx12_cold_shader_cache"` | DX12 started without a warm DXIL disk cache (empty cache directory at start, cache disabled, or upstream `wgpu-hal`). | `30` (DXC) or `125` (FXC) |
+| `"upstream_wgpu_hal"` | Native backend (`Vulkan`, `Dx12`, `Metal`) built against upstream `wgpu-hal` rather than the engine's vendored copy. | `null` |
+
+```json
+render.get_capabilities {}
+→ {
+  "backend": "Dx12",
+  "dx12_compiler": "fxc",
+  "notices": [
+    {
+      "code": "dx12_fxc",
+      "message": "Direct3D 12 is using the Shader Model 5.1 FXC fallback...",
+      "estimated_first_load_secs": null
+    },
+    {
+      "code": "dx12_cold_shader_cache",
+      "message": "First launch on Direct3D 12 with the FXC fallback is compiling shaders...",
+      "estimated_first_load_secs": 125
+    }
+  ],
+  ...
+}
+```
 
 The log says the same once per device: `DX12 shader compiler: dxc (Shader Model 6)` (info) or
 `DX12 shader compiler: fxc fallback (Shader Model 5.1): …` (warning). To prove a package runs DXC,
 start it on DX12 (`REGIA_GPU_NAME` naming a DX12 adapter, see [GPU selection](gpu-selection.md)),
-call `render.get_capabilities`, and check `backend` is `Dx12` and `dx12_compiler` is `"dxc"`.
+call `render.get_capabilities`, and check `backend` is `Dx12`, `dx12_compiler` is `"dxc"`, and
+`notices` contains no `"dx12_fxc"` entry.
 
 No new error code on the protocol: `render.get_capabilities` fails only as before (no render device).
 
@@ -169,3 +204,14 @@ REGIA_DXIL_CACHE=0 <game>                        # off, for an A/B: every pipeli
 
 The first launch after a shader change compiles (misses) and writes; the next one reads it (hits). The counts are
 also in the exit log: `DX12 shader cache: <hits> read from disk, <misses> compiled, <writes> written`.
+
+The disk cache lives in the engine's vendored wgpu-hal. A game whose root `Cargo.toml` lacks the engine's
+`[patch.crates-io]` table does not build on a native target (`engine_patch_table_missing`, ADR-14772) unless it
+turns on the `upstream-wgpu-hal` feature; such a build has no disk cache (`dx12_shader_cache` is null). Ask the
+running game which copies it has:
+
+```sh
+regia agent call render.get_capabilities '{}'   # "wgpu_hal": "vendored", "naga": "vendored" (or "upstream")
+```
+
+The fix is the table: `regia upgrade-project --write` (book/agents/distribution-upgrade.md).

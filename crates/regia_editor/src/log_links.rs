@@ -64,8 +64,10 @@ const ASSET_SUFFIXES: &[&str] = &[
     ".matgraph.ron",
     ".matfunc.ron",
     ".matinst.ron",
+    ".matparams.ron",
     ".seq.ron",
     ".shots.ron",
+    ".render_queue.ron",
     ".ui.ron",
     ".uianim.ron",
     ".pgraph.ron",
@@ -490,7 +492,7 @@ pub fn select_entity_by_guid(world: &mut World, guid: &str) -> Result<Entity, Rp
 }
 
 /// Splits a command line into words: spaces separate, `"..."` and `'...'` group. Never a shell.
-fn split_words(text: &str) -> Vec<String> {
+pub(crate) fn split_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;

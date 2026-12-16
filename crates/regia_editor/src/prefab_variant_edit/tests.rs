@@ -903,3 +903,107 @@ fn clear_override_from_the_inspector_writes_the_agent_file_and_is_one_undo_step(
     let _ = std::fs::remove_dir_all(&agent_dir);
     let _ = std::fs::remove_dir_all(&ui_dir);
 }
+
+/// `editor.set_variant_override { via }` and the Inspector's variant override list/clear
+/// target one copy of a prefab nested twice inside a variant's base without touching its twin.
+#[test]
+fn set_variant_override_via_targets_one_nested_copy_and_clears_only_it() {
+    let dir = project("variant-via");
+    let mut app = app(&dir);
+    let world = app.world_mut();
+    let inner = write_lamp(&dir, 1.0);
+    let inner_id = register_prefab_file(world, &inner).expect("register inner");
+
+    let slot_a = "6e0c0000-0000-4000-8000-0000000000a2";
+    let slot_b = "6e0c0000-0000-4000-8000-0000000000a3";
+    let outer = dir.join("assets/v/pair.prefab.ron");
+    std::fs::create_dir_all(outer.parent().expect("dir")).expect("mkdir");
+    let outer_text = format!(
+        r#"( format_version: 16, entities: [
+            ( guid: "6e0c0000-0000-4000-8000-0000000000a1", name: "Pair",
+              components: {{ "regia_scene::transform::Transform": () }} ),
+            ( guid: "{slot_a}", parent: Some("6e0c0000-0000-4000-8000-0000000000a1"),
+              components: {{ "regia_scene::transform::Transform": () }},
+              prefab_instance: ( prefab: "asset:{inner_id}" ) ),
+            ( guid: "{slot_b}", parent: Some("6e0c0000-0000-4000-8000-0000000000a1"),
+              components: {{ "regia_scene::transform::Transform": ( translation: (2.0, 0.0, 0.0) ) }},
+              prefab_instance: ( prefab: "asset:{inner_id}" ) ),
+        ] )"#
+    );
+    std::fs::write(&outer, outer_text).expect("outer");
+    let variant = dir.join("assets/v/pair_red.variant.ron");
+    let asset = create_prefab_variant(world, &outer, &variant, None).expect("variant");
+    crate::content::spawn_prefab_asset(world, &variant, regia_core::math::Vec3::ZERO).expect("spawn");
+    world.insert_resource(crate::command::UndoStack::new());
+
+    let set_handler = methods()
+        .into_iter()
+        .find(|(schema, _)| schema.name == "editor.set_variant_override")
+        .map(|(_, handler)| handler)
+        .expect("registered");
+    set_handler(
+        world,
+        &json!({
+            "path": "assets/v/pair_red.variant.ron",
+            "target": CHILD,
+            "component": "regia_scene::transform::Transform",
+            "field": ".translation",
+            "via": [slot_b],
+            "value": "(0.0, 9.0, 0.0)",
+        }),
+    )
+    .expect("set via");
+
+    let desc = describe_variant(world, &variant).expect("describe");
+    assert_eq!(desc["overrides"][0]["via"], json!([slot_b]), "{desc}");
+
+    let child_guid = CHILD.parse::<Guid>().expect("child guid");
+    let slot_a_guid = slot_a.parse::<Guid>().expect("a");
+    let slot_b_guid = slot_b.parse::<Guid>().expect("b");
+    let find_under = |world: &mut World, slot: Guid| -> Entity {
+        let mut q = world.query::<(Entity, &PrefabLink)>();
+        let cands: Vec<Entity> = q
+            .iter(world)
+            .filter(|(_, l)| l.guid() == child_guid)
+            .map(|(e, _)| e)
+            .collect();
+        cands
+            .into_iter()
+            .find(|&e| {
+                let mut at = e;
+                while let Some(p) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+                    if world.get::<PrefabLink>(p).is_some_and(|l| l.guid() == slot) {
+                        return true;
+                    }
+                    at = p;
+                }
+                false
+            })
+            .expect("child under slot")
+    };
+    let copy_a = find_under(world, slot_a_guid);
+    let copy_b = find_under(world, slot_b_guid);
+    assert_eq!(world.get::<Transform>(copy_a).expect("t").translation.y, 1.0);
+    assert_eq!(world.get::<Transform>(copy_b).expect("t").translation.y, 9.0);
+    assert!(
+        crate::inspector_variant::variant_overrides(world, copy_a, "regia_scene::transform::Transform")
+            .is_empty()
+    );
+    let rows_b =
+        crate::inspector_variant::variant_overrides(world, copy_b, "regia_scene::transform::Transform");
+    assert_eq!(rows_b.len(), 1);
+    assert_eq!(rows_b[0].via, vec![slot_b_guid]);
+    assert_eq!(rows_b[0].variant, asset);
+
+    crate::inspector_variant::clear_variant_override(world, &rows_b[0]).expect("clear via");
+    let copy_b_after = find_under(world, slot_b_guid);
+    assert_eq!(
+        world.get::<Transform>(copy_b_after).expect("t").translation.y,
+        1.0
+    );
+    assert!(
+        crate::inspector_variant::variant_overrides(world, copy_b_after, "regia_scene::transform::Transform")
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

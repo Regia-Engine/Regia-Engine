@@ -167,7 +167,7 @@ fn render_with(
 // 1. Stair-step terraces
 // ---------------------------------------------------------------------------
 
-/// 1025² over 320 m (0.3125 m texels, the DO27 visual spacing): a 20 m plateau whose
+/// 1025² over 320 m (0.3125 m texels, the partner game visual spacing): a 20 m plateau whose
 /// 0.6 m-thick wall runs through the origin at 37° to the sample grid.
 fn diagonal_wall_map() -> (TerrainMap, [f32; 2]) {
     let n = 1025u32;
@@ -410,7 +410,7 @@ fn anti_tiling_hides_the_repeat_at_one_metre() {
     )]);
     let mut set = solid_set([255, 255, 255, 255]);
     set.albedo = dot_texture(64);
-    // The DO27 default cell: 4 m.
+    // The partner default cell: 4 m.
     let mat = material(
         vec![set],
         MaterialParams {
@@ -713,7 +713,7 @@ fn ice_glints_resolve_near_the_camera_and_toggle_off() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Layer setter on the shared draw (DO27 drops its TerrainGpu wrapper)
+// 6. Layer setter on the shared draw (a partner game drops its TerrainGpu wrapper)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1273,7 +1273,7 @@ fn bright_warm_sand_gets_grain_not_ice_crust() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Round 4 (DO27's real content): relief that holds on the content's own albedos
+// 10. Round 4 (a partner game's real content): relief that holds on the content's own albedos
 // ---------------------------------------------------------------------------
 
 /// A mesa whose flank slopes `deg` degrees, 30 m high, flat top.
@@ -1314,7 +1314,7 @@ fn flank_column_variance(pixels: &[u8]) -> f64 {
 
 #[test]
 fn forty_degree_mesa_flanks_carry_strata() {
-    // DO27's Switchbacks mesas are 35–50° flanks, not the 63° walls the strata were
+    // A partner game's Switchbacks mesas are 35–50° flanks, not the 63° walls the strata were
     // first tuned on; the beds must read there too.
     let map = mesa_with_flank(40.0);
     let stack = layers(vec![layer(
@@ -1433,7 +1433,7 @@ fn steep_ice_faces_streak_vertically_and_rock_faces_band_horizontally() {
 
 #[test]
 fn rough_snow_still_sparkles() {
-    // DO27's snow layer is roughness 0.88: rough on average, but its crystals are
+    // A partner game's snow layer is roughness 0.88: rough on average, but its crystals are
     // individual mirror facets. Glints follow the snow, not the layer roughness.
     let map = TerrainMap::from_heights(65, 65, vec![2.0; 65 * 65], 64.0, 8.0, 0.0).expect("flat");
     let stack = layers(vec![LayerDesc {
@@ -1540,7 +1540,7 @@ fn mid_plain(mid: f32) -> (f64, f64) {
 
 #[test]
 fn mid_relief_adds_contrast_without_darkening_the_ground() {
-    // DO27's cooked layers already carry their own regolith; the mid relief must add
+    // A partner game's cooked layers already carry their own regolith; the mid relief must add
     // relief and tone variation around the content's albedo, not a net darkening.
     let (l_off, c_off) = mid_plain(0.0);
     let (l_on, c_on) = mid_plain(1.0);
@@ -1554,7 +1554,7 @@ fn mid_relief_adds_contrast_without_darkening_the_ground() {
 
 #[test]
 fn ice_crust_keeps_the_snow_bright_around_the_content_albedo() {
-    // The crust's plates, cracks and frost vary around the layer's own albedo: DO27's snow
+    // The crust's plates, cracks and frost vary around the layer's own albedo: a partner game's snow
     // must not print as dark plates.
     for albedo in [[0.95, 0.97, 1.0], [0.66, 0.69, 0.75]] {
         let (on, off) = near_pair(129, LayerStyle::Snow, albedo);
@@ -1652,7 +1652,7 @@ fn mesa_flanks_read_as_bands_and_ledges_from_150_m() {
 }
 
 // ---------------------------------------------------------------------------
-// 11. The sky ambient is exposed like the sun on the LDR shared path (DO27 pin 1132)
+// 11. The sky ambient is exposed like the sun on the LDR shared path (a partner game pin 1132)
 // ---------------------------------------------------------------------------
 
 /// The airless wall-and-floor frame through `FrameRenderer`, at EV100 14.5 (the terrain's
@@ -1674,7 +1674,7 @@ fn airless_frame(hdr: bool) -> Vec<u8> {
     )
     .expect("material");
     draw.set_relief(TerrainRelief::off());
-    // DO27's Bore Twelve: 18 klx sun at 24°, ground albedo ≈ 0.56.
+    // a partner game's Bore Twelve: 18 klx sun at 24°, ground albedo ≈ 0.56.
     draw.set_sky_ambient(Some(SkyAmbient::airless(18_000.0, 24f32.to_radians(), [0.56; 3])));
     let post = PostSettings {
         exposure_ev: 14.5,
@@ -1911,7 +1911,7 @@ fn ground_vs_grey_mesh() -> (f64, f64) {
 #[test]
 fn ground_prints_its_authored_reflectance_next_to_a_grey_mesh() {
     // A 0.5-reflectance layer under a mean-0.5 macro map must print like a 0.5-grey mesh:
-    // the macro is a relative tint (DO27: "macro_albedo cropped to the map and
+    // the macro is a relative tint (a partner game: "macro_albedo cropped to the map and
     // normalised"), not a second absolute albedo multiplied in.
     let (ground, mesh) = ground_vs_grey_mesh();
     eprintln!(
@@ -2117,7 +2117,7 @@ fn near_grain_has_no_square_lattice() {
     // Flat dust seen from 0.6 m, almost straight down, so world X/Z are the screen axes. The
     // grain was value noise differenced a quarter cell each way; value noise's slope is zero
     // across every lattice line, so the grain's normal shaded a square grid of 5 cm cells
-    // (~30 px at 1440p on DO27's Switchbacks foreground).
+    // (~30 px at 1440p on a partner game's Switchbacks foreground).
     let n = 129;
     let map = TerrainMap::from_heights(n, n, vec![2.0; (n * n) as usize], 64.0, 8.0, 0.0).expect("flat");
     let stack = layers(vec![LayerDesc {

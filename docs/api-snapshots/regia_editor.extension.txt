@@ -33,6 +33,7 @@ extension::EditorExtensions	pub struct EditorExtensions { .. }
 extension::EditorExtensions impl Default	derive(Default)
 extension::EditorExtensions impl Resource	derive(Resource)
 extension::EditorExtensions.importers	pub importers: ImporterRegistry
+extension::EditorExtensions::field_labels	pub fn field_labels(&self, _: &str) -> Option<(&str, &[String])>
 extension::EditorExtensions::inspector	pub fn inspector(&self, _: &str) -> Option<(&str, &InspectorCustomization)>
 extension::EditorExtensions::panel	pub fn panel(&self, _: &str) -> Option<&PanelDesc>
 extension::EditorExtensions::panels	pub fn panels(&self) -> impl Iterator<Item = (&str, &PanelDesc)>
@@ -58,11 +59,17 @@ extension::ToolExtensionContext impl DerefMut	impl DerefMut for ToolExtensionCon
 extension::ToolExtensionContext::new	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn new(_: &'c mut ExtensionContext<'a>) -> Result<Self, ExtensionError>
 extension::ToolExtensionContext::register_asset_tool	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_asset_tool(&mut self, _: AssetToolDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_asset_validator	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_asset_validator(&mut self, _: Box<dyn Validator>) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_browser_badge	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_browser_badge(&mut self, _: BrowserBadgeDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_browser_column	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_browser_column(&mut self, _: BrowserColumnDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_browser_drop_handler	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_browser_drop_handler(&mut self, _: BrowserDropHandlerDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_browser_source_root	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_browser_source_root(&mut self, _: BrowserSourceRootDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_build_hook	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_build_hook(&mut self, _: BuildHookDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_component_action	pub fn register_component_action(&mut self, _: crate::inspector::actions::ComponentAction) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_document_hook	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_document_hook(&mut self, _: DocumentHookDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_editor_action	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_editor_action(&mut self, _: ActionDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_editor_panel	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_editor_panel(&mut self, _: PanelDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_event_handler	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_event_handler(&mut self, _: EventHandlerDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_field_labels	pub fn register_field_labels(&mut self, _: &str, _: Vec<String>) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_importer	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_importer(&mut self, _: Box<dyn Importer>) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_inspector	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_inspector(&mut self, _: InspectorCustomization) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_loc_gather_source	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_loc_gather_source(&mut self, _: LocGatherSourceDesc) -> Result<(), ExtensionError>
@@ -153,6 +160,102 @@ extension::actions::shortcut_error_text	pub fn shortcut_error_text(_: &str, _: &
 extension::actions::shortcut_label	pub fn shortcut_label(_: &mut World, _: &str) -> String
 extension::actions::toolbar	pub fn toolbar(_: &mut egui::Ui, _: &mut World) -> Option<String>
 extension::actions::tools_for	pub fn tools_for(_: &World, _: &str) -> Vec<(String, AssetToolDesc)>
+extension::browser	pub mod browser
+extension::browser::BadgeTint	pub enum BadgeTint { Neutral, Accent, Ok, Warn, Error }
+extension::browser::BadgeTint impl Clone	derive(Clone)
+extension::browser::BadgeTint impl Copy	derive(Copy)
+extension::browser::BadgeTint impl Debug	derive(Debug)
+extension::browser::BadgeTint impl Default	derive(Default)
+extension::browser::BadgeTint impl Eq	derive(Eq)
+extension::browser::BadgeTint impl PartialEq	derive(PartialEq)
+extension::browser::BadgeTint::color	pub fn color(self, _: &egui::Context) -> egui::Color32
+extension::browser::BadgeTint::name	pub fn name(self) -> &'static str
+extension::browser::BadgeValue	pub enum BadgeValue { Ready(Option<BrowserBadge>), Failed(String) }
+extension::browser::BadgeValue impl Clone	derive(Clone)
+extension::browser::BadgeValue impl Debug	derive(Debug)
+extension::browser::BadgeValue impl PartialEq	derive(PartialEq)
+extension::browser::BrowserBadge	pub struct BrowserBadge { pub icon: String, pub tint: BadgeTint, pub tooltip: String }
+extension::browser::BrowserBadge impl Clone	derive(Clone)
+extension::browser::BrowserBadge impl Debug	derive(Debug)
+extension::browser::BrowserBadge impl Eq	derive(Eq)
+extension::browser::BrowserBadge impl PartialEq	derive(PartialEq)
+extension::browser::BrowserBadgeDesc	pub struct BrowserBadgeDesc { pub id: String, pub title: String, pub badge: BrowserBadgeFn }
+extension::browser::BrowserBadgeDesc impl Clone	derive(Clone)
+extension::browser::BrowserBadgeDesc impl Debug	impl Debug for BrowserBadgeDesc
+extension::browser::BrowserBadgeFn	pub type BrowserBadgeFn = Arc<dyn Fn(&str) -> Option<BrowserBadge> + Send + Sync>
+extension::browser::BrowserCell	pub enum BrowserCell { Text(String), Number(f64), Icon(String) }
+extension::browser::BrowserCell impl Clone	derive(Clone)
+extension::browser::BrowserCell impl Debug	derive(Debug)
+extension::browser::BrowserCell impl PartialEq	derive(PartialEq)
+extension::browser::BrowserCell::display	pub fn display(&self) -> String
+extension::browser::BrowserCell::kind	pub fn kind(&self) -> &'static str
+extension::browser::BrowserColumnDesc	pub struct BrowserColumnDesc { pub id: String, pub title: String, pub width: f32, pub value: BrowserColumnValue }
+extension::browser::BrowserColumnDesc impl Clone	derive(Clone)
+extension::browser::BrowserColumnDesc impl Debug	impl Debug for BrowserColumnDesc
+extension::browser::BrowserColumnDesc::shown_width	pub fn shown_width(&self) -> f32
+extension::browser::BrowserColumnValue	pub type BrowserColumnValue = Arc<dyn Fn(&str) -> BrowserCell + Send + Sync>
+extension::browser::BrowserDropFn	pub type BrowserDropFn = Arc<dyn Fn(&[PathBuf], &Path) -> Result<Vec<String>, String> + Send + Sync>
+extension::browser::BrowserDropHandlerDesc	pub struct BrowserDropHandlerDesc { pub id: String, pub title: String, pub suffixes: Vec<String>, pub drop: BrowserDropFn }
+extension::browser::BrowserDropHandlerDesc impl Clone	derive(Clone)
+extension::browser::BrowserDropHandlerDesc impl Debug	impl Debug for BrowserDropHandlerDesc
+extension::browser::BrowserExtensionState	pub struct BrowserExtensionState { .. }
+extension::browser::BrowserExtensionState impl Debug	derive(Debug)
+extension::browser::BrowserExtensionState impl Default	derive(Default)
+extension::browser::BrowserExtensionState impl Resource	derive(Resource)
+extension::browser::BrowserExtensionState.calls	pub calls: u64
+extension::browser::BrowserExtensionState::badge	pub fn badge(&mut self, _: &BrowserBadgeDesc, _: &str) -> BadgeValue
+extension::browser::BrowserExtensionState::cached	pub fn cached(&self) -> usize
+extension::browser::BrowserExtensionState::cell	pub fn cell(&mut self, _: &BrowserColumnDesc, _: &str) -> CellValue
+extension::browser::BrowserExtensionState::disabled	pub fn disabled(&self, _: &str) -> bool
+extension::browser::BrowserExtensionState::failures	pub fn failures(&self, _: &str) -> Option<&(u32, String)>
+extension::browser::BrowserExtensionState::set_shown	pub fn set_shown(&mut self, _: u8, _: &str, _: bool)
+extension::browser::BrowserExtensionState::shows	pub fn shows(&self, _: u8, _: &str) -> bool
+extension::browser::BrowserFrame	pub struct BrowserFrame { pub instance: u8, pub columns: Vec<FrameColumn>, pub badges: Vec<(String, BrowserBadgeDesc)> }
+extension::browser::BrowserFrame impl Clone	derive(Clone)
+extension::browser::BrowserFrame impl Debug	derive(Debug)
+extension::browser::BrowserFrame impl Default	derive(Default)
+extension::browser::BrowserFrame::badges_of	pub fn badges_of(&self, _: &mut World, _: &str) -> (Vec<BrowserBadge>, Vec<String>)
+extension::browser::BrowserFrame::begin	pub fn begin(_: &mut World, _: u8) -> Self
+extension::browser::BrowserFrame::is_empty	pub fn is_empty(&self) -> bool
+extension::browser::BrowserFrame::shown	pub fn shown(&self) -> impl Iterator<Item = &FrameColumn>
+extension::browser::BrowserFrame::shown_width	pub fn shown_width(&self, _: f32) -> f32
+extension::browser::BrowserRegistrations	pub struct BrowserRegistrations { .. }
+extension::browser::BrowserRegistrations impl Clone	derive(Clone)
+extension::browser::BrowserRegistrations impl Default	derive(Default)
+extension::browser::BrowserRegistrations::drop_failures	pub fn drop_failures(&self, _: &str) -> Option<(u32, String)>
+extension::browser::BrowserSourceRootDesc	pub struct BrowserSourceRootDesc { pub id: String, pub title: String, pub path: PathBuf }
+extension::browser::BrowserSourceRootDesc impl Clone	derive(Clone)
+extension::browser::BrowserSourceRootDesc impl Debug	derive(Debug)
+extension::browser::BrowserSourceRootDesc impl Eq	derive(Eq)
+extension::browser::BrowserSourceRootDesc impl PartialEq	derive(PartialEq)
+extension::browser::CellValue	pub enum CellValue { Ready(BrowserCell), Failed(String), Disabled(String) }
+extension::browser::CellValue impl Clone	derive(Clone)
+extension::browser::CellValue impl Debug	derive(Debug)
+extension::browser::CellValue impl PartialEq	derive(PartialEq)
+extension::browser::DEFAULT_COLUMN_WIDTH	pub const DEFAULT_COLUMN_WIDTH: f32
+extension::browser::DropOutcome	pub struct DropOutcome { pub rest: Vec<PathBuf>, pub created: Vec<String>, pub errors: Vec<(String, String)> }
+extension::browser::DropOutcome impl Debug	derive(Debug)
+extension::browser::DropOutcome impl Default	derive(Default)
+extension::browser::FAILURE_LIMIT	pub const FAILURE_LIMIT: u32
+extension::browser::FrameColumn	pub struct FrameColumn { pub owner: String, pub extension: String, pub desc: BrowserColumnDesc, pub shown: bool }
+extension::browser::FrameColumn impl Clone	derive(Clone)
+extension::browser::FrameColumn impl Debug	derive(Debug)
+extension::browser::MAX_TILE_BADGES	pub const MAX_TILE_BADGES: usize
+extension::browser::apply_toggle	pub fn apply_toggle(_: &mut World, _: u8, _: Option<(String, bool)>)
+extension::browser::badge_tooltip	pub fn badge_tooltip(_: &[BrowserBadge], _: &[String]) -> Option<String>
+extension::browser::badges	pub fn badges(_: &World) -> Vec<(String, BrowserBadgeDesc)>
+extension::browser::check_drop_suffix	pub fn check_drop_suffix(_: &str) -> Result<String, String>
+extension::browser::columns	pub fn columns(_: &World) -> Vec<(String, BrowserColumnDesc)>
+extension::browser::drop_file_types	pub fn drop_file_types(_: &World) -> Vec<String>
+extension::browser::drop_handler_for	pub fn drop_handler_for(_: &World, _: &str) -> Option<(String, BrowserDropHandlerDesc)>
+extension::browser::drop_handlers	pub fn drop_handlers(_: &World) -> Vec<(String, BrowserDropHandlerDesc)>
+extension::browser::header_cells	pub fn header_cells(_: &mut egui::Ui, _: &BrowserFrame) -> Option<(String, bool)>
+extension::browser::list_cells	pub fn list_cells(_: &mut egui::Ui, _: &mut World, _: &BrowserFrame, _: &str) -> Option<egui::Response>
+extension::browser::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::browser::paint_badges	pub fn paint_badges(_: &egui::Ui, _: &[BrowserBadge], _: egui::Pos2, _: egui::Align2, _: f32, _: &egui::FontId)
+extension::browser::picker_entries	pub fn picker_entries(_: &mut egui::Ui, _: &BrowserFrame) -> Option<(String, bool)>
+extension::browser::run_drop_handlers	pub fn run_drop_handlers(_: &World, _: &Path, _: &str, _: &[PathBuf]) -> DropOutcome
+extension::browser::source_roots	pub fn source_roots(_: &World) -> Vec<(String, BrowserSourceRootDesc)>
 extension::code_signature	pub mod code_signature
 extension::code_signature::SignatureCheck	pub enum SignatureCheck { NotMachO, Unsigned, Verified { pages: usize }, NotChecked }
 extension::code_signature::SignatureCheck impl Clone	derive(Clone)
@@ -167,6 +270,7 @@ extension::context::EditorExtensions	pub use extension::EditorExtensions
 extension::context::EditorSnapshot	pub struct EditorSnapshot { .. }
 extension::context::InspectorCustomization	pub use extension::InspectorCustomization
 extension::context::InspectorDraw	pub type InspectorDraw = Arc<dyn Fn(&mut egui::Ui, &mut dyn PartialReflect) -> bool + Send + Sync>
+extension::context::MAX_FIELD_LABELS	pub const MAX_FIELD_LABELS: usize
 extension::context::PanelDesc	pub use extension::PanelDesc
 extension::context::PanelDraw	pub type PanelDraw = Arc<dyn Fn(&mut egui::Ui, &mut World) + Send + Sync>
 extension::context::ToolExtensionContext	pub use extension::ToolExtensionContext
@@ -175,6 +279,34 @@ extension::context::WorkspaceDesc impl Clone	derive(Clone)
 extension::context::WorkspaceDesc impl Debug	derive(Debug)
 extension::context::WorkspaceDesc impl PartialEq	derive(PartialEq)
 extension::context::live_workspaces	pub fn live_workspaces(_: &World) -> impl Iterator<Item = (&str, &WorkspaceDesc)>
+extension::document_hooks	pub mod document_hooks
+extension::document_hooks::DocumentHookDesc	pub struct DocumentHookDesc { pub id: String, pub title: String, pub flush: Option<FlushFn>, pub unsaved: Option<UnsavedFn>, pub save_state: Option<SaveStateFn>, pub restore_state: Option<RestoreStateFn> }
+extension::document_hooks::DocumentHookDesc impl Clone	derive(Clone)
+extension::document_hooks::DocumentHookDesc impl Debug	impl Debug for DocumentHookDesc
+extension::document_hooks::DocumentHookDesc impl Default	derive(Default)
+extension::document_hooks::DocumentHookState	pub struct DocumentHookState { pub errors: BTreeMap<String, String>, pub flushes: u64 }
+extension::document_hooks::DocumentHookState impl Debug	derive(Debug)
+extension::document_hooks::DocumentHookState impl Default	derive(Default)
+extension::document_hooks::DocumentHookState impl Resource	derive(Resource)
+extension::document_hooks::FlushFn	pub type FlushFn = Arc<dyn Fn(&mut World) -> Result<(), String> + Send + Sync>
+extension::document_hooks::MAX_STATE_BYTES	pub const MAX_STATE_BYTES: usize
+extension::document_hooks::RestoreStateFn	pub type RestoreStateFn = Arc<dyn Fn(&mut World, &[u8]) -> Result<(), String> + Send + Sync>
+extension::document_hooks::STATE_DIR	pub const STATE_DIR: &str
+extension::document_hooks::SaveStateFn	pub type SaveStateFn = Arc<dyn Fn(&World) -> Option<Vec<u8>> + Send + Sync>
+extension::document_hooks::UnsavedFn	pub type UnsavedFn = Arc<dyn Fn(&World) -> Option<String> + Send + Sync>
+extension::document_hooks::UnsavedHook	pub struct UnsavedHook { pub id: String, pub owner: String, pub title: String, pub detail: String }
+extension::document_hooks::UnsavedHook impl Clone	derive(Clone)
+extension::document_hooks::UnsavedHook impl Debug	derive(Debug)
+extension::document_hooks::UnsavedHook impl Eq	derive(Eq)
+extension::document_hooks::UnsavedHook impl PartialEq	derive(PartialEq)
+extension::document_hooks::flush	pub fn flush(_: &mut World, _: &str) -> Result<bool, String>
+extension::document_hooks::flush_all	pub fn flush_all(_: &mut World) -> Vec<(String, String)>
+extension::document_hooks::hooks	pub fn hooks(_: &World) -> Vec<(String, DocumentHookDesc)>
+extension::document_hooks::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::document_hooks::restore_states	pub fn restore_states(_: &mut World, _: &Path)
+extension::document_hooks::save_states	pub fn save_states(_: &mut World, _: &Path)
+extension::document_hooks::state_path	pub fn state_path(_: &Path, _: &Path, _: &str) -> PathBuf
+extension::document_hooks::unsaved	pub fn unsaved(_: &World) -> Vec<UnsavedHook>
 extension::events	pub mod events
 extension::events::EditorEvent	pub enum EditorEvent { LevelOpened { path: Option<String> }, LevelSaved { path: String }, LevelClosed { path: Option<String> }, AssetImported { path: String }, AssetSaved { path: String }, AssetMoved { from: String, to: String }, AssetDeleted { path: String }, SelectionChanged { entities: Vec<Entity> }, PlayStarted { kind: String }, PlayStopped }
 extension::events::EditorEvent impl Clone	derive(Clone)
@@ -340,10 +472,11 @@ extension::panel::ExtensionsPanelState impl Default	derive(Default)
 extension::panel::ExtensionsPanelState impl Resource	derive(Resource)
 extension::panel::ExtensionsPanelState.message	pub message: String
 extension::panel::ExtensionsPanelState.selected	pub selected: Option<String>
-extension::panel::TRUST_BANNER	pub const TRUST_BANNER: &str
+extension::panel::TRUST_BANNER	pub const TRUST_BANNER: crate::l10n::EdStr
 extension::panel::extension_tab	pub fn extension_tab(_: &mut egui::Ui, _: &mut World, _: &str)
 extension::panel::extensions_panel	pub fn extensions_panel(_: &mut egui::Ui, _: &mut World)
 extension::panel::grants_needed	pub fn grants_needed(_: &Value) -> Vec<String>
+extension::panel::inspector_fields	pub fn inspector_fields(_: &World, _: &str) -> Option<Vec<String>>
 extension::panel::inspector_for	pub fn inspector_for(_: &World, _: &str) -> Option<(String, InspectorDraw)>
 extension::panel::tab_changes	pub fn tab_changes(_: &World, _: &[&'static str]) -> (Vec<(&'static str, &'static str)>, Vec<&'static str>)
 extension::presets	pub mod presets

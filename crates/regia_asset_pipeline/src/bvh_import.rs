@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use regia_animation::clip::{AnimationClip, JointTrack, RootMotionMode, RootMotionTrack, TrackCurve};
+use regia_animation::compress::rotation_error;
 use regia_animation::skeleton::{LocalBind, Skeleton};
 use regia_core::math::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -112,7 +113,7 @@ pub enum BvhRootMotion {
 }
 
 /// Where a BVH clip is retargeted to at cook time.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BvhRetarget {
     /// Project-relative path of the `.glb`/`.gltf` whose skin is the target skeleton
@@ -123,6 +124,24 @@ pub struct BvhRetarget {
     /// Source (BVH) joint name to target joint name. Empty: both skeletons' humanoid roles are guessed
     /// from joint names (`RetargetProfile::guess_humanoid`).
     pub bone_map: BTreeMap<String, String>,
+    /// Project-relative path of a `.retarget.ron` setup file (`assets/retarget/mocap.retarget.ron`,
+    /// `.meta` v4, ADR-14068). `None` on a map written before `.meta` v4; omitted from [`std::fmt::Debug`]
+    /// and the cook fingerprint so that map keeps its key. The cook does not read this field yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+}
+
+impl std::fmt::Debug for BvhRetarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("BvhRetarget");
+        s.field("target", &self.target)
+            .field("skin", &self.skin)
+            .field("bone_map", &self.bone_map);
+        if self.setup.is_some() {
+            s.field("setup", &self.setup);
+        }
+        s.finish()
+    }
 }
 
 /// BVH importer settings (the `.meta` `settings` string, RON).
@@ -234,28 +253,44 @@ impl BvhImportSettings {
         self.unit.meters() * self.unit_scale
     }
 
-    /// A digest of every setting that changes the cooked output.
+    /// A digest of the settings hashed into the BVH cook cache key.
     ///
     /// `contact_curves: None` is omitted so a source that leaves the option off keeps the cook
-    /// key it had before the field existed. A set option is part of the digest.
+    /// key it had before the field existed. A set option is part of the digest. `setup: None` on
+    /// [`BvhRetarget`] is omitted by its [`std::fmt::Debug`] implementation so a bone map written
+    /// before `.meta` v4 keeps its key without string replacement. A set `setup` path is included
+    /// in the digest ahead of the cook consumer (the cook does not read `setup` yet).
     pub fn fingerprint(&self) -> String {
-        let debug = format!("{self:?}");
-        // An empty name list is not part of the key a source had before the field existed.
-        let debug = if self.lossless_clip_names.is_empty() {
-            debug.replace(", lossless_clip_names: []", "")
-        } else {
-            debug
-        };
-        if self.contact_curves.is_none() {
-            // Derived Debug closes the struct after the last field, so the omitted
-            // option is the suffix `, contact_curves: None }`.
-            debug
-                .strip_suffix(", contact_curves: None }")
-                .map(|head| format!("{head} }}"))
-                .unwrap_or(debug)
-        } else {
-            debug
+        format!("{:?}", BvhSettingsKey(self))
+    }
+}
+
+/// Formats the cache key without removing matching text from user-provided names.
+struct BvhSettingsKey<'a>(&'a BvhImportSettings);
+
+impl std::fmt::Debug for BvhSettingsKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let settings = self.0;
+        let mut key = f.debug_struct("BvhImportSettings");
+        key.field("unit", &settings.unit);
+        key.field("unit_scale", &settings.unit_scale);
+        key.field("up_axis", &settings.up_axis);
+        key.field("keep_forward", &settings.keep_forward);
+        key.field("root_motion", &settings.root_motion);
+        key.field("rotation_tolerance_degrees", &settings.rotation_tolerance_degrees);
+        key.field("translation_tolerance", &settings.translation_tolerance);
+        key.field("end_sites", &settings.end_sites);
+        key.field("clip_name", &settings.clip_name);
+        key.field("retarget", &settings.retarget);
+        key.field("limits", &settings.limits);
+        key.field("lossless_clips", &settings.lossless_clips);
+        if !settings.lossless_clip_names.is_empty() {
+            key.field("lossless_clip_names", &settings.lossless_clip_names);
         }
+        if settings.contact_curves.is_some() {
+            key.field("contact_curves", &settings.contact_curves);
+        }
+        key.finish()
     }
 }
 
@@ -1002,9 +1037,9 @@ fn reduce_quats(times: &[f32], keys: &[Quat], tol: f32) -> TrackCurve<Quat> {
     let kept = reduce_indices(keys.len(), tol, |a, b, m| {
         let t = (times[m] - times[a]) / (times[b] - times[a]);
         let interp = keys[a].lerp(keys[b], t).normalize();
-        interp.angle_between(keys[m])
+        rotation_error(interp, keys[m])
     });
-    if keys.iter().all(|k| k.angle_between(keys[0]) <= tol) {
+    if keys.iter().all(|k| rotation_error(*k, keys[0]) <= tol) {
         return TrackCurve::Static(keys[0]);
     }
     TrackCurve::Animated {
@@ -1396,6 +1431,14 @@ mod tests {
     }
 
     #[test]
+    fn key_reduction_keeps_a_small_rotation_outside_tolerance() {
+        let turn = Quat::from_rotation_y(0.01_f32.to_radians());
+        let keys = [Quat::IDENTITY, turn, Quat::IDENTITY];
+        let reduced = reduce_quats(&[0.0, 0.5, 1.0], &keys, 0.001_f32.to_radians());
+        assert_eq!(reduced.key_count(), 3);
+    }
+
+    #[test]
     fn a_named_clip_skips_key_reduction() {
         let mut bvh = String::from(
             "HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 3 Yrotation Xrotation Zrotation\n}\nMOTION\nFrames: 11\nFrame Time: 0.1\n",
@@ -1420,6 +1463,125 @@ mod tests {
             "naming the clip keeps keys the tolerance would drop"
         );
         assert!(BvhImportSettings::try_from_meta_string(Some("(lossless_clip_names: [\"\"])")).is_err());
+    }
+
+    /// A `.meta` round-trips a retarget setup path (`BvhRetarget.setup: Option<String>`, `.meta` v4,
+    /// ADR-14068). Settings written before the field still load with `setup: None`, and that absence
+    /// stays out of the cook fingerprint. An inline role-map shape is rejected.
+    #[test]
+    fn a_meta_round_trips_retarget_setup_path() {
+        let setup_path = "assets/retarget/mocap_to_guard.retarget.ron";
+        let settings = BvhImportSettings {
+            retarget: Some(BvhRetarget {
+                target: "assets/characters/guard.glb".to_string(),
+                skin: 1,
+                bone_map: BTreeMap::from([("Hips".to_string(), "pelvis".to_string())]),
+                setup: Some(setup_path.to_string()),
+            }),
+            ..Default::default()
+        };
+        let settings_ron = ron::to_string(&settings).expect("settings ron");
+        let sidecar = format!(
+            "(\n    format_version: {},\n    id: \"67e55044-10b1-426f-9247-bb680e5fe0c8\",\n    importer: \"bvh\",\n    settings: {settings_ron:?},\n)\n",
+            regia_asset::META_FORMAT_VERSION
+        );
+        let meta = regia_asset::MetaSidecar::from_ron(sidecar.as_bytes()).expect("meta loads");
+        assert_eq!(meta.format_version, regia_asset::META_FORMAT_VERSION);
+        let back = BvhImportSettings::try_from_meta_string(meta.settings.as_deref()).expect("settings");
+        assert_eq!(
+            back.retarget.expect("retarget").setup.as_deref(),
+            Some(setup_path)
+        );
+
+        let old = BvhImportSettings::try_from_meta_string(Some(
+            "(retarget: Some((target: \"a.glb\", skin: 0, bone_map: {\"Hips\": \"pelvis\"})))",
+        ))
+        .expect("settings without setup");
+        let retarget = old.retarget.as_ref().expect("retarget");
+        assert!(retarget.setup.is_none());
+        assert_eq!(
+            format!("{retarget:?}"),
+            "BvhRetarget { target: \"a.glb\", skin: 0, bone_map: {\"Hips\": \"pelvis\"} }",
+            "absent setup keeps exact pre-v4 Debug text"
+        );
+        assert!(
+            !old.fingerprint().contains("setup"),
+            "an absent setup keeps the cook key: {}",
+            old.fingerprint()
+        );
+        assert!(
+            settings.fingerprint().contains("setup") && settings.fingerprint().contains(setup_path),
+            "a stored setup path is part of the cook key: {}",
+            settings.fingerprint()
+        );
+
+        // The dropped inline role-map shape is rejected.
+        assert!(
+            BvhImportSettings::try_from_meta_string(Some(
+                "(retarget: Some((target: \"a.glb\", skin: 0, bone_map: {}, setup: Some((roles: {})))))"
+            ))
+            .is_err(),
+            "inline role-map setup must be rejected"
+        );
+    }
+
+    #[test]
+    fn fingerprint_keeps_literal_setup_none_text_in_bone_map() {
+        let with_text = BvhImportSettings {
+            retarget: Some(BvhRetarget {
+                target: "assets/characters/guard.glb".to_string(),
+                skin: 0,
+                bone_map: BTreeMap::from([("Hips".to_string(), "X, setup: None".to_string())]),
+                setup: None,
+            }),
+            ..Default::default()
+        };
+        let without_text = BvhImportSettings {
+            retarget: Some(BvhRetarget {
+                target: "assets/characters/guard.glb".to_string(),
+                skin: 0,
+                bone_map: BTreeMap::from([("Hips".to_string(), "X".to_string())]),
+                setup: None,
+            }),
+            ..Default::default()
+        };
+        assert_ne!(
+            with_text.fingerprint(),
+            without_text.fingerprint(),
+            "literal `, setup: None` in bone_map must stay distinct in the cook key"
+        );
+    }
+
+    #[test]
+    fn fingerprint_keeps_literal_empty_lossless_list_in_user_text() {
+        let plain = BvhImportSettings {
+            clip_name: "X".to_string(),
+            retarget: Some(BvhRetarget {
+                target: "a.glb".to_string(),
+                bone_map: BTreeMap::from([("Hips".to_string(), "X".to_string())]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut in_map = plain.clone();
+        in_map
+            .retarget
+            .as_mut()
+            .expect("retarget")
+            .bone_map
+            .insert("Hips".to_string(), "X, lossless_clip_names: []".to_string());
+        assert_ne!(plain.fingerprint(), in_map.fingerprint());
+        let mut in_clip = plain.clone();
+        in_clip.clip_name.push_str(", lossless_clip_names: []");
+        assert_ne!(plain.fingerprint(), in_clip.fingerprint());
+        let mut named = plain.clone();
+        named.lossless_clip_names.push("Idle".to_string());
+        assert_ne!(plain.fingerprint(), named.fingerprint());
+        assert!(named.fingerprint().contains("lossless_clip_names: [\"Idle\"]"));
+        let old_text = format!("{plain:?}")
+            .replace(", lossless_clip_names: []", "")
+            .replace(", contact_curves: None", "");
+        assert_eq!(plain.fingerprint(), old_text, "ordinary cache keys stay exact");
     }
 
     #[test]

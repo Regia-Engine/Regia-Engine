@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Coincident triangle diagnostic (DO27 requirements, d6ed37677, ADR-8068).
-//! Kept read-only: the caller decides what to do with a reported pair.
+//! Coincident triangle diagnostic. Kept read-only: the caller decides what to do with a reported pair.
 
 /// Numeric policy in glTF source units (meters) and UV coordinates.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

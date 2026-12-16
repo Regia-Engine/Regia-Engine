@@ -59,7 +59,7 @@ To build your own control instead, use the descriptor `settings_menu_entry()`. I
 settings path, the label, the options and the help text. Write the choice with
 `set_player_mode(world, mode)`, or set `GameSettings::performance_overlay = Some(mode)` yourself.
 
-**Host default.** The engine's default is `Off`. A game can ship with the overlay on (DO27's
+**Host default.** The engine's default is `Off`. A game can ship with the overlay on (a partner game's
 alpha uses `Compact`):
 
 ```rust
@@ -121,7 +121,7 @@ fn after_frame(world: &mut World, renderer: &regia_render::FrameRenderer) {
 ```
 
 `cargo run --release -p lookdev --features overlay --bin perf_overlay_shot` draws the overlay over
-DO27's chase this way.
+a partner game's chase this way.
 
 ## Reporting performance (testers)
 

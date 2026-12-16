@@ -1,4 +1,4 @@
-// anim_lab: the turret aim case (spec 17 § 6, DO27 turret driven by parameters, ADR-7216). The
+// anim_lab: the turret aim case (spec 17 § 6, a partner game turret driven by parameters, ADR-7216). The
 // barrel joint's look-at follows AimTarget; the lab moves AimTarget every frame.
 (
     format_version: 3,

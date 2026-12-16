@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/harness.rs, commit d6ed37677), ADR-8012.
-// Adapt: the seed-100, 50-tick equality acceptance uses F-02's engine scenario;
-// game bootstrap and game-specific snapshot fields remain host-owned (ADR-8151).
 //! Seeded harness acceptance, bounded orchestration and AI arena integration.
 
 use regia_detsim::golden::{DetRun, TickRate, scenarios::SteerScenario};

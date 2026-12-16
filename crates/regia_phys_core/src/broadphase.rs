@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! A deterministic grid broadphase for disc bodies on the XZ plane, with height bands.
 //!
 //! The reference is the plain all-pairs loop a lockstep sim starts with:

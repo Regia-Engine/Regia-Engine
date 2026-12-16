@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT-0
-//! Which runtime-path goldens the dense-scene default would move (ADR-3149).
+//! Which runtime-path goldens the dense-scene default would move (ADR-3149, ADR-15637).
 //!
 //! The default-look goldens are the goldens that render through `RenderSettings` (the shipped
 //! Desktop High row), so they are the ones a preset default could reach; the lab goldens render
 //! at the pinned `FrameQuality::LAB`, which has the path off whatever the settings say. Each shot
-//! draws twice on fresh renderers that can build clusters for every mesh: with the switch off and
-//! with it on. With it on, the gate must keep the frame on the classic path (the shots are far
-//! under the measured thresholds) and the frame must equal the switch-off frame byte for byte, so
-//! the golden cannot move. No golden image is read or written.
+//! draws the classic path twice and the dense-scene default once, on fresh renderers that can
+//! build clusters for every mesh. The gate must keep the frame on the classic path (the shots are
+//! far under the measured thresholds) and the draw counts must match. When the two classic frames
+//! are the same bytes, the default-on frame must be those bytes too. When the classic path itself
+//! does not repeat, the default-on difference must stay inside that repeat (ADR-15637), so a
+//! whole-frame change still fails. No golden image is read or written.
 //!
 //! Beside the assertion it prints, per shot, what the path would change if it drew every frame
 //! (`select` always): the list `book/agents/visbuffer.md` gives for that choice.
@@ -41,6 +43,25 @@ fn diff(a: &[u8], b: &[u8]) -> (usize, u8) {
     (count, worst)
 }
 
+/// Whether `changed` stays inside the classic-path repeat `repeat` (ADR-15637).
+///
+/// A repeat of zero means this driver redraws the classic frame byte for byte, so the default
+/// must too. Otherwise the repeat is the driver's own disagreement on two classic frames: the
+/// default may not exceed twice that pixel count plus 64, nor that worst channel plus 32, and
+/// the repeat itself must stay at or under a fifth of the frame. A wider repeat is not a
+/// reference, and a whole-frame change is still outside the band.
+fn within_classic_repeat(frame_px: usize, repeat: (usize, u8), changed: (usize, u8)) -> bool {
+    let (self_differ, self_worst) = repeat;
+    let (differ, worst) = changed;
+    if self_differ == 0 && self_worst == 0 {
+        return differ == 0;
+    }
+    if self_differ.saturating_mul(5) > frame_px {
+        return false;
+    }
+    differ <= self_differ.saturating_mul(2).saturating_add(64) && worst <= self_worst.saturating_add(32)
+}
+
 #[test]
 fn the_dense_default_moves_no_default_look_golden() {
     let device = match RenderDevice::headless() {
@@ -69,12 +90,14 @@ fn the_dense_default_moves_no_default_look_golden() {
                 .expect("render shot");
             (pixels, renderer)
         };
-        let (classic, _) = draw(&off);
+        let (classic, classic_renderer) = draw(&off);
+        let (repeat, repeat_renderer) = draw(&off);
         let (dense, renderer) = draw(&on);
         let report = renderer.visbuffer_dense_report();
+        let (self_differ, self_worst) = diff(&classic, &repeat);
         let (differ, worst) = diff(&classic, &dense);
         println!(
-            "{:>16}: {} triangles, {} meshes; dense {}, active {}; {differ} pixels differ (worst {worst})",
+            "{:>16}: {} triangles, {} meshes; dense {}, active {}; default {differ} px (worst {worst}); classic repeat {self_differ} px (worst {self_worst})",
             shot.name(),
             report.density.triangles,
             report.density.instances,
@@ -87,9 +110,28 @@ fn the_dense_default_moves_no_default_look_golden() {
         if report.dense || renderer.visbuffer_active() || report.entered != 0 {
             failures.push(format!("{}: the default took the path: {report:?}", shot.name()));
         }
-        if differ != 0 {
+        if classic.len() != dense.len() || classic.len() != repeat.len() {
             failures.push(format!(
-                "{}: {differ} pixels moved with the default on (worst {worst})",
+                "{}: frame size changed (classic {}, repeat {}, default {})",
+                shot.name(),
+                classic.len(),
+                repeat.len(),
+                dense.len()
+            ));
+        }
+        let classic_counts = classic_renderer.draw_counts();
+        if classic_counts != repeat_renderer.draw_counts() || classic_counts != renderer.draw_counts() {
+            failures.push(format!(
+                "{}: draw counts changed with the default on: classic {classic_counts:?}, repeat {:?}, default {:?}",
+                shot.name(),
+                repeat_renderer.draw_counts(),
+                renderer.draw_counts(),
+            ));
+        }
+        let frame_px = classic.len() / 4;
+        if !within_classic_repeat(frame_px, (self_differ, self_worst), (differ, worst)) {
+            failures.push(format!(
+                "{}: default moved {differ} px (worst {worst}) outside the classic repeat of {self_differ} px (worst {self_worst}) on a {frame_px} px frame",
                 shot.name()
             ));
         }

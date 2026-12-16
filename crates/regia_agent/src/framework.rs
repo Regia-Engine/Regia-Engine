@@ -643,7 +643,7 @@ pub fn sim_counters(world: &mut World) -> Result<Value, RpcError> {
     }))
 }
 
-/// `sim.check_framerate_independence`: DO27 rule A1 (`specs/25` § 3) — the sim-side tick rate
+/// `sim.check_framerate_independence`: partner rule A1 (`specs/25` § 3) — the sim-side tick rate
 /// must match within `tolerance` (default 2%) across two measurement windows taken at different
 /// frame rates. Each window: `{ ticks, wall_secs }` (from `sim.counters` snapshots).
 pub fn sim_check_framerate_independence(world: &mut World, params: &Value) -> Result<Value, RpcError> {

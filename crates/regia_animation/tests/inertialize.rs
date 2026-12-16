@@ -375,13 +375,13 @@ fn layer_weight_inertialize_eases_a_snapped_weight() {
     }
 }
 
-/// DO27's pilot body graph (read from the read-only content drop when
-/// `REGIA_DO27_CONTENT` is set): loads as v1 with every transition a cross-fade, and with
+/// A partner game's pilot body graph (read from the read-only content drop when
+/// `REGIA_PARTNER_CONTENT` is set): loads as v1 with every transition a cross-fade, and with
 /// all 37 switched to `Inertialize` it round-trips and evaluates.
 #[test]
-fn do27_pilot_body_graph_loads_and_switches_to_inertialize() {
-    let Ok(root) = regia_core::brand::env_var("REGIA_DO27_CONTENT") else {
-        eprintln!("REGIA_DO27_CONTENT not set; skipping");
+fn partner_pilot_body_graph_loads_and_switches_to_inertialize() {
+    let Ok(root) = regia_core::brand::env_var("REGIA_PARTNER_CONTENT") else {
+        eprintln!("REGIA_PARTNER_CONTENT not set; skipping");
         return;
     };
     let path = std::path::Path::new(&root).join("pilots/anims/body.animgraph.ron");
@@ -389,7 +389,7 @@ fn do27_pilot_body_graph_loads_and_switches_to_inertialize() {
         eprintln!("{} missing; skipping", path.display());
         return;
     };
-    let mut graph = AnimGraph::from_ron_str(&text).expect("DO27 body graph loads (v1 → v2)");
+    let mut graph = AnimGraph::from_ron_str(&text).expect("a partner game body graph loads (v1 → v2)");
     let AnimNode::Layer(layer) = &mut graph.root else {
         panic!("body graph root is a layer stack");
     };

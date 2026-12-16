@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-core/src/tunnel_view.rs, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1-135, mark: adapt (Stage A: unchanged).
-// Edits: net-client cache and shell loaders dropped; plain UnitView flags; radar ranges are settings.
-// Portions copied from Direct Order 27 (tools/maps/bake_minimap.py, commit c06c17084, tag regia-absorb-3), ADR-8012.
-// Lines 1-515, mark: requirements (rewritten in Rust; cases live in tests/minimap_bake.rs).
-// Edits: stored-deflate PNG (no zlib crate); team palette keys 1..=4; cover overlay is Regia's, via covered_at.
-// Source files are unchanged from regia-absorb-2 (e6c84ba6d).
+// Stored-deflate PNG avoids a zlib dependency; palette keys are 1..=4 and covered_at drives the overlay.
 
 //! Covered overview and minimap bake, and the per-unit tunnel view flags (ADR-8333, spec 121 § 5.6).
 //!

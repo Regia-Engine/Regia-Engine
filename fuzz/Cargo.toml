@@ -24,6 +24,7 @@ regia_core = { path = "../crates/regia_core" }
 regia_framework = { path = "../crates/regia_framework" }
 regia_scene = { path = "../crates/regia_scene" }
 regia_script_lua = { path = "../crates/regia_script_lua" }
+regia_update = { path = "../crates/regia_update", features = ["signing"] }
 
 # One binary, the target picked by name at run time (ADR-2723): one ASan build, not one link per target.
 [[bin]]

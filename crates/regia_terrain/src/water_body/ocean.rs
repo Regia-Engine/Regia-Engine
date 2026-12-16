@@ -1283,7 +1283,7 @@ impl WaterBody {
     #[must_use]
     pub fn wave_mode(&self) -> Option<WaveMode> {
         match (&self.shape, &self.ocean) {
-            (WaterShape::Ribbon { .. } | WaterShape::Outline { .. }, _) => None,
+            (WaterShape::Ribbon { .. } | WaterShape::Outline { .. } | WaterShape::Mesh { .. }, _) => None,
             (WaterShape::Plane { .. }, Some(_)) => Some(WaveMode::Fft),
             (WaterShape::Plane { .. }, None) => Some(WaveMode::Swell),
         }
@@ -1346,14 +1346,14 @@ impl WaterBody {
         }
     }
 
-    /// The body as `tier` draws it, for queries that follow the drawn surface
-    /// ([`super::WaterSettings::queries_follow_tier`], ADR-2843): a plane whose ocean is not drawn
-    /// (Low, or `ocean_draw` off) answers its swell or the ocean's stand-in, and a swell keeps only
-    /// the waves the tier draws ([`WaterTier::swell_waves`]). A plane whose ocean is drawn, and
-    /// every other body, is itself.
+    /// The body as `tier` draws it (or the tier it pins, [`WaterBody::drawn_tier`]), for queries
+    /// that follow the drawn surface ([`super::WaterSettings::queries_follow_tier`], ADR-2843): a
+    /// plane whose ocean is not drawn (Low, or `ocean_draw` off) answers its swell or the ocean's
+    /// stand-in, and a swell keeps only the waves the tier draws ([`WaterTier::swell_waves`]). A
+    /// plane whose ocean is drawn, and every other body, is itself.
     #[must_use]
     pub fn drawn_for(&self, tier: WaterTier, ocean_draw: bool) -> Cow<'_, WaterBody> {
-        self.drawn_with(tier, ocean_draw && tier.ocean_size() > 0)
+        self.drawn_with(tier, ocean_draw && self.drawn_tier(tier).ocean_size() > 0)
     }
 
     /// [`Self::drawn_for`] with the renderer's own answer to "was this body's ocean drawn"
@@ -1364,7 +1364,7 @@ impl WaterBody {
         if self.active_ocean().is_some() && ocean_drawn {
             return Cow::Borrowed(self);
         }
-        let cap = tier.swell_waves();
+        let cap = self.drawn_tier(tier).swell_waves();
         let parks = self.active_ocean().is_some();
         let caps = self.active_swell().is_some_and(|s| s.waves.len() > cap);
         if !parks && !caps {

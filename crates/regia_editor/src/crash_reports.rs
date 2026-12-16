@@ -89,10 +89,14 @@ pub struct ListedReport {
     pub path: PathBuf,
 }
 
-/// The editor log folder: `<user data>/RegiaEngine/<exe>/logs`, or a temp folder when the
-/// platform has no user directory.
+/// The editor log folder: `<user data>/RegiaEngine/<exe>/logs` (`<root>/logs` under
+/// `REGIA_DATA_DIR`), or a temp folder when the platform has no user directory.
 #[must_use]
 pub fn default_log_dir() -> PathBuf {
+    #[cfg(not(target_os = "android"))]
+    if let Some(dir) = regia_platform::paths::default_log_dir() {
+        return dir;
+    }
     user_data_base().join("logs")
 }
 

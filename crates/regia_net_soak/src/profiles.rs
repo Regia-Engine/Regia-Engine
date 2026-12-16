@@ -99,14 +99,19 @@ pub const BOTS_SUFFIX: &str = "+bots";
 /// § 15, ADR-11575): the order-driven mix with a pause policy set and scripted presses and
 /// requests ([`Profile::lockstep_pause`]). Only [`LOCKSTEP_MIX`] takes it.
 pub const PAUSE_SUFFIX: &str = "+pause";
+/// Suffix that adds a scripted seat return to the lockstep profile (`lockstep-mix+rejoin`): the
+/// order-driven mix, and the run drops one seat mid-match and brings it back on its transport
+/// resume ticket ([`Profile::lockstep_rejoin`]). Only [`LOCKSTEP_MIX`] takes it.
+pub const REJOIN_SUFFIX: &str = "+rejoin";
 /// Suffix that adds one hostile peer (the `hostile` profile's) to any profile: `mixed+hostile` is
 /// the scale run's "one hostile peer" (spec 120 § 1.1 "It scales", N215, ADR-8454). The hostile
 /// peer rides the good-wifi link of client 0's network position and is judged by the harness's
 /// `hostile_dropped`, `others_unaffected` and `no_hijack` bars.
 pub const HOSTILE_SUFFIX: &str = "+hostile";
 /// Every variant suffix, in the order [`Profile::named`] strips them from the end of a name.
-pub const VARIANT_SUFFIXES: [&str; 5] = [
+pub const VARIANT_SUFFIXES: [&str; 6] = [
     PAUSE_SUFFIX,
+    REJOIN_SUFFIX,
     BOTS_SUFFIX,
     ACTION_SUFFIX,
     BULK_SUFFIX,
@@ -300,9 +305,22 @@ impl Profile {
     /// `lockstep-mix+action` is the lockstep profile on the same links
     /// with the action input mix; `lockstep-mix+bots` is the same profile on the wander-fire bot
     /// mix (ADR-8409), and `lockstep-mix+pause` the order-driven mix with the multiplayer pause
-    /// (ADR-11575). No other profile takes these suffixes, a lockstep profile takes no bulk
-    /// transfer, and the suffixes do not stack.
+    /// (ADR-11575), and `lockstep-mix+rejoin` the order-driven mix with a seat that drops and
+    /// returns on its resume ticket. No other profile takes these suffixes, a lockstep profile
+    /// takes no bulk transfer, and the suffixes do not stack.
     pub fn named(name: &str) -> Option<Self> {
+        if let Some(base) = name.strip_suffix(REJOIN_SUFFIX) {
+            if base != LOCKSTEP_MIX {
+                return None;
+            }
+            let mut p = Self::named(base)?;
+            p.name = name.to_string();
+            p.summary = format!(
+                "{} with one seat that drops and returns on its transport resume ticket",
+                p.summary
+            );
+            return Some(p);
+        }
         if let Some(base) = name.strip_suffix(PAUSE_SUFFIX) {
             if base != LOCKSTEP_MIX {
                 return None;
@@ -842,7 +860,7 @@ impl Profile {
     }
 
     /// Whether a run of this profile is a lockstep match (`lockstep-mix` and its `+action`,
-    /// `+bots` and `+pause` variants): the plan hands it to the lockstep soak instead of the replication
+    /// `+bots`, `+pause` and `+rejoin` variants): the plan hands it to the lockstep soak instead of the replication
     /// workload, and its clients are the match's seats. One suffix only.
     pub fn is_lockstep(&self) -> bool {
         let base = self
@@ -850,8 +868,16 @@ impl Profile {
             .strip_suffix(BOTS_SUFFIX)
             .or_else(|| self.name.strip_suffix(ACTION_SUFFIX))
             .or_else(|| self.name.strip_suffix(PAUSE_SUFFIX))
+            .or_else(|| self.name.strip_suffix(REJOIN_SUFFIX))
             .unwrap_or(&self.name);
         base == LOCKSTEP_MIX
+    }
+
+    /// Whether a run of this profile is a lockstep match with a scripted seat return
+    /// (`lockstep-mix+rejoin`): the run drops one seat and returns it on its transport resume
+    /// ticket.
+    pub fn lockstep_rejoin(&self) -> bool {
+        self.is_lockstep() && self.name.ends_with(REJOIN_SUFFIX)
     }
 
     /// Whether a run of this profile is a lockstep match with the multiplayer pause
@@ -862,8 +888,8 @@ impl Profile {
     }
 
     /// The input mix of a lockstep profile by name: `bots` for the `+bots` variant, `action` for
-    /// the `+action` variant, else `orders` (the `+pause` variant too); `None` for a replication
-    /// profile.
+    /// the `+action` variant, else `orders` (the `+pause` and `+rejoin` variants too); `None` for
+    /// a replication profile.
     pub fn lockstep_mix(&self) -> Option<&'static str> {
         if !self.is_lockstep() {
             None

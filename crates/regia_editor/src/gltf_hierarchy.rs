@@ -834,7 +834,7 @@ fn bind_palette(skeleton: &Skeleton, report: &mut GltfSpawnReport) -> Vec<JointM
 }
 /// Appends one primitive's glTF morph targets (dense deltas) to a part's sparse targets, its
 /// vertices starting at `base`. Every primitive of a glTF mesh has the same targets.
-fn add_morph_targets(
+pub(crate) fn add_morph_targets(
     morphs: &mut Vec<regia_asset::CpuMorphTarget>,
     primitive: &gltf::Primitive<'_>,
     buffers: &[gltf::buffer::Data],

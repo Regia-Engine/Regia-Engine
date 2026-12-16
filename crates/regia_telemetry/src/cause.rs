@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! v0.5.1 hitch truth (DO27 tester items telemetry-hitch-floor and focus-guard-fullscreen,
+//! v0.5.1 hitch truth (a partner game tester items telemetry-hitch-floor and focus-guard-fullscreen,
 //! ADR-7898): the pacing floor, swapchain-wait frames (`present_wait`), the frame interval's
 //! measured and unaccounted time, and a hitch cause taken from frame-thread work only.
 //!

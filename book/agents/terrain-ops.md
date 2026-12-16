@@ -122,13 +122,13 @@ bit for bit. A second bake with the same inputs is the same bake.
 In a tiled bake each node records only the samples its cell owns; noise and terrace agree across cell
 edges because they depend on world position only.
 
-## From Direct Order 27's terrain tools
+## From a partner game's terrain tools
 
 These operators replace `tools/terrain/terrain_features.py` (terrace, crater, flatten pad, domain warp
 and noise) and `tools/terrain/terrain_noise.py`. Their test cases are ported as
 `crates/regia_terrain/tests/terrain_ops.rs`. Differences:
 
-- The resource-pad radius constant is not built in: pass the radius (DO27's standard is 18.7 m).
+- The resource-pad radius constant is not built in: pass the radius (a partner game's standard is 18.7 m).
 - `collapse` is a pointwise noise threshold (the same in every tile) instead of a rank over the whole
   grid, so it is an approximate area share.
 - Grids are placed by world position and may be any size up to 8193 × 8193 samples.
@@ -224,7 +224,7 @@ low-passed (`sigma_texels`), then capped: `drive_cap_m` (0.18) on driveable grou
 (1.95). Then every drawn triangle of a quad touching driveable ground (both diagonals) is checked at
 its centroid; vertices of triangles off by more than `limit_m` (0.235) move against the error, for up
 to `passes` (80) passes. With `quantum_m` (for example 1/32) heights are rounded inside the loop,
-offset by `quantum_offset_m`, so a stored 16-bit file is what passes. The defaults are DO27's values.
+offset by `quantum_offset_m`, so a stored 16-bit file is what passes. The defaults are a partner game's values.
 
 The answer: `width`, `height`, `hash`, `limit_m` and `report` (`driveable_samples`,
 `drive_max_before_m`, `drive_max_after_m`, `max_after_m`, `worst_centroid_m`, `triangles_over`,
@@ -248,7 +248,7 @@ The same four carving operators are `gen.heightfield` recipe operations (`carve_
 `regia_gen::terrain_ops` with the analysis functions (`slope_map`, `curvature_map`,
 `max_slope_degrees`, `passable_components`, `find_path`) and `clamp_visual_to_sim`.
 
-### From Direct Order 27's terrain tools (row C-19)
+### From a partner game's terrain tools (row C-19)
 
 They replace `carve_channel`, `groove_field`, `carve_fjord`, `slope_map`, `curvature_map` and
 `find_path` of `tools/terrain/terrain_features.py`, all of `tools/terrain/open_pit.py` except its PNG
@@ -258,8 +258,8 @@ Differences:
 
 - Random choices (island placement, ramp phase, winding, slumps, portals) come from a SplitMix64 stream
   of the seed, not numpy's: the same seed gives a different, equally valid layout.
-- Groove wobble uses a two-octave value-noise fBm of its own; the wavelength rule is DO27's.
-- The visual clamp takes both grids by world placement, so DO27's `i/n` simulation index is one
+- Groove wobble uses a two-octave value-noise fBm of its own; the wavelength rule is a partner game's.
+- The visual clamp takes both grids by world placement, so a partner game's `i/n` simulation index is one
   `OpGrid` (`cell = world / side`, origin `−world / 2`); its talus and cliff low-pass options, which
   read map-specific textures, are not ported (use `sigma_texels`).
 - Grid sizes are limited by `MAX_OP_SAMPLES` (8193 × 8193), not 1024 × 1024.

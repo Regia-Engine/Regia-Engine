@@ -54,6 +54,10 @@ pub use regia_app as app;
 #[cfg(feature = "client")]
 pub use regia_audio as audio;
 pub use regia_core as core;
+/// What crash reports, logs and feedback bundles hide (`book/agents/crash-reports.md`):
+/// `regia::privacy::add_secret` registers a game's own secrets (a session token, a relay key),
+/// `set_code_prefixes` the words it prints before an invite code.
+pub use regia_core::privacy;
 #[cfg(feature = "crash")]
 pub use regia_crash as crash;
 pub use regia_ecs as ecs;
@@ -95,6 +99,10 @@ pub use regia_script_lua as lua;
 pub use regia_steam as steam;
 #[cfg(feature = "ui")]
 pub use regia_ui as ui;
+/// A game's own self-update (ADR-14442, ADR-14850): signed manifests, the release decision, safe archive unpacking,
+/// the journaled install and `UpdatePlugin`.
+#[cfg(feature = "update")]
+pub use regia_update as update;
 /// OpenXR head-mounted displays (`docs/specs/58-openxr.md`): `regia::xr::XrPlugin`.
 #[cfg(feature = "xr")]
 pub use regia_xr as xr;
@@ -208,6 +216,19 @@ pub(crate) fn audio_settings_for_env(
 impl Plugin for DefaultPlugins {
     fn build(&self, app: &mut App) {
         app.add_plugins(server::ServerPlugins);
+    }
+
+    fn finish(&self, app: &mut App) {
+        register_game_build(app);
+    }
+}
+
+/// Hands the [`platform::crash::GameBuild`] a game inserted (`app.insert_resource(regia::build_info!())`)
+/// to the crash context, so reports and `BuildInfo::detect` carry the game's version where the
+/// engine's compile-time variables are unset. Runs in `finish`, after the game's own plugins built.
+fn register_game_build(app: &App) {
+    if let Some(game) = app.world().get_resource::<platform::crash::GameBuild>() {
+        platform::crash::register_game_build(*game);
     }
 }
 
@@ -424,6 +445,10 @@ impl Plugin for DefaultPlugins {
         // `regia_ui`, ADR-202; book/agents/ui.md).
         #[cfg(all(feature = "agent", feature = "ui"))]
         app.insert_resource(regia_agent::UiAgentHost::new(regia_ui::agent_bridge::host_call));
+    }
+
+    fn finish(&self, app: &mut App) {
+        register_game_build(app);
     }
 }
 
@@ -1421,6 +1446,29 @@ pub fn run_android(android: regia_platform::AndroidApp, game: impl Plugins) {
         AppExit::Success => 0,
         AppExit::Error(code) => i32::from(code.get()),
     })
+}
+
+/// The calling crate's build identity as a [`platform::crash::GameBuild`]:
+/// `app.insert_resource(regia::build_info!())` in the game's plugin (or `regia::run_with`'s
+/// configure closure). [`DefaultPlugins`] reads the resource in `finish` and crash reports then
+/// carry the game's `CARGO_PKG_VERSION` instead of the engine's.
+///
+/// The macro expands in the game crate, so it reads the game's `CARGO_PKG_VERSION` and the game
+/// crate's `REGIA_BUILD_VERSION`, `REGIA_GIT_HASH` and `REGIA_BUILD_PROFILE` (`option_env!`).
+/// Each fills only a field the engine's own compile-time value left unset. The commit hash still
+/// needs `regia build-env` (or `regia package`, or a `cargo:rustc-env` line in the game's build
+/// script): without one the report says `git: unknown`.
+#[macro_export]
+macro_rules! build_info {
+    () => {
+        $crate::platform::crash::GameBuild {
+            crate_name: env!("CARGO_CRATE_NAME"),
+            crate_version: env!("CARGO_PKG_VERSION"),
+            build_version: option_env!("REGIA_BUILD_VERSION"),
+            git_hash: option_env!("REGIA_GIT_HASH"),
+            profile: option_env!("REGIA_BUILD_PROFILE"),
+        }
+    };
 }
 
 /// Generates the `android_main` entry point of an Android `cdylib` crate (lib name `main`):

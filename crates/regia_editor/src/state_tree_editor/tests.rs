@@ -5,7 +5,7 @@ use regia_app::prelude::{App, MinimalPlugins};
 
 /// The fixture file, in the canonical layout (so saving it unchanged gives the same bytes).
 const GUARD: &str = r#"(
-    format_version: 2,
+    format_version: 3,
     root: "Root",
     states: [
         (
@@ -501,4 +501,178 @@ fn keyboard_moves_stop_at_the_edges_of_the_tree() {
         }),
         "in: under the previous sibling"
     );
+}
+
+fn st_call(world: &mut World, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let (_, handler) = agent::methods()
+        .into_iter()
+        .find(|(s, _)| s.name == method)
+        .unwrap_or_else(|| panic!("no method {method}"));
+    handler(world, &params).unwrap_or_else(|e| panic!("{method}: {e:?}"))
+}
+
+fn st_refusal(world: &mut World, params: serde_json::Value) -> String {
+    let (_, handler) = agent::methods()
+        .into_iter()
+        .find(|(s, _)| s.name == "editor.statetree_history_control")
+        .expect("method");
+    handler(world, &params)
+        .expect_err("refused")
+        .data
+        .and_then(|d| d["reason"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn pause_requested(edit: &World) -> bool {
+    edit.get_resource::<crate::pie::PieRequests>()
+        .is_some_and(|r| r.queue.contains(&crate::pie::PieRequest::Pause))
+}
+
+fn send(play: &mut App, agent: Entity, event: &str) {
+    if let Some(mut tree) = play.world_mut().get_mut::<StateTree>(agent) {
+        tree.send_event(event);
+    }
+}
+
+#[test]
+fn prf_17_statetree_history_scrubs_and_breaks_on_enter() {
+    let (dir, file) = fixture("st-editor-history");
+    let (mut play, agents) = play_world(&file, 1);
+    let mut edit_w = edit_world();
+    open(&mut edit_w, &file);
+    pump_world(&mut edit_w, Some(play.world_mut()));
+    // Idle for a few ticks, Alert for a few, back to Idle.
+    for event in [None, None, Some("heard"), None, None, Some("calm"), None, None] {
+        if let Some(event) = event {
+            send(&mut play, agents[0], event);
+        }
+        play.update();
+        pump_world(&mut edit_w, Some(play.world_mut()));
+    }
+    let state = st_call(
+        &mut edit_w,
+        "editor.statetree_history",
+        serde_json::json!({ "node": "Alert" }),
+    );
+    assert!(state["frames"].as_u64().unwrap_or(0) >= 6, "{state}");
+    let alert: Vec<u64> = serde_json::from_value(state["node_changes"].clone()).expect("ticks");
+    assert_eq!(alert.len(), 2, "Alert was entered once and left once: {state}");
+    assert_eq!(state["shown"]["active"], serde_json::json!(["Root", "Idle"]));
+    // Jump back to the tick Alert was entered: the view shows that tick's active path.
+    let back = st_call(
+        &mut edit_w,
+        "editor.statetree_history_control",
+        serde_json::json!({ "tick": alert[0] }),
+    );
+    assert_eq!(back["moved_to"], alert[0]);
+    assert_eq!(back["live"], false);
+    assert_eq!(back["shown"]["active"], serde_json::json!(["Root", "Alert"]));
+    {
+        let editor = edit_w.resource::<StEditor>();
+        let shown = shown_active_states(editor);
+        assert!(shown.contains("Alert") && !shown.contains("Idle"), "{shown:?}");
+    }
+    // One step back is the last Idle tick; "next change" of Alert returns to its entry.
+    let step = st_call(
+        &mut edit_w,
+        "editor.statetree_history_control",
+        serde_json::json!({ "step": -1 }),
+    );
+    assert_eq!(step["shown"]["active"], serde_json::json!(["Root", "Idle"]));
+    let next = st_call(
+        &mut edit_w,
+        "editor.statetree_history_control",
+        serde_json::json!({ "change": "next", "node": "Alert" }),
+    );
+    assert_eq!(next["moved_to"], alert[0]);
+    // Break when Alert is entered: play is asked to pause and the view pins that tick.
+    st_call(
+        &mut edit_w,
+        "editor.statetree_history_control",
+        serde_json::json!({ "break": "enter", "node": "Alert" }),
+    );
+    st_call(
+        &mut edit_w,
+        "editor.statetree_history_control",
+        serde_json::json!({ "live": true }),
+    );
+    play.update();
+    pump_world(&mut edit_w, Some(play.world_mut()));
+    assert!(!pause_requested(&edit_w), "no break while Idle stays");
+    send(&mut play, agents[0], "heard");
+    play.update();
+    pump_world(&mut edit_w, Some(play.world_mut()));
+    assert!(pause_requested(&edit_w), "entering Alert asked play to pause");
+    let state = st_call(&mut edit_w, "editor.statetree_history", serde_json::json!({}));
+    assert_eq!(state["last_hit"]["edge"], "enter");
+    assert_eq!(state["last_hit"]["node"], "Alert");
+    assert_eq!(state["cursor"], state["last_hit"]["tick"]);
+    assert_eq!(
+        state["breakpoints"],
+        serde_json::json!([{ "node": "Alert", "edge": "enter" }])
+    );
+    assert_eq!(st_refusal(&mut edit_w, serde_json::json!({})), "bad_params");
+    assert_eq!(
+        st_refusal(
+            &mut edit_w,
+            serde_json::json!({ "break": "enter", "node": "Nowhere" })
+        ),
+        "unknown_state"
+    );
+    assert_eq!(
+        st_refusal(&mut edit_w, serde_json::json!({ "change": "next", "node": 3 })),
+        "bad_params"
+    );
+    // History is view state: nothing went on the undo stack.
+    assert_eq!(edit_w.resource::<crate::command::UndoStack>().undo_depth(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rv2_legacy_edit_save_and_autosave_use_the_required_format() {
+    use regia_ai::state_tree::{ContextBinding, Literal};
+    let (dir, file) = fixture("st-editor-version-safe");
+    let v1 = GUARD.replace("format_version: 3", "format_version: 1");
+    assert!(v1.contains("format_version: 1"), "fixture must start at v1");
+    std::fs::write(&file, v1).expect("v1 fixture");
+    let mut world = edit_world();
+    open(&mut world, &file);
+    edit(
+        &mut world,
+        "entry value",
+        None,
+        &[StOp::SetParam {
+            state: "Idle".into(),
+            key: "mood".into(),
+            value: Some(Literal::Int(5)),
+        }],
+    )
+    .expect("sets v2 field");
+    let snapshots = (autosave::PROVIDER.snapshot)(&world);
+    assert_eq!(snapshots.len(), 1);
+    let text = std::str::from_utf8(&snapshots[0].bytes).expect("snapshot text");
+    assert_eq!(StateTreeDef::declared_format_version(text).expect("header"), 2);
+    let mut recovered = edit_world();
+    (autosave::PROVIDER.restore)(&mut recovered, &snapshots[0].key, &snapshots[0].bytes).expect("restore");
+    save(&mut world, None).expect("save promotes v1");
+    let saved = std::fs::read(&file).expect("saved bytes");
+    assert_eq!(saved, snapshots[0].bytes, "snapshot equals save");
+    save(&mut recovered, None).expect("save recovered tree");
+    assert_eq!(std::fs::read(&file).expect("recovered bytes"), saved);
+    assert_eq!(world.resource::<StEditor>().file_format, 2);
+
+    world.resource_mut::<StEditor>().doc.states[1]
+        .enter_bind
+        .insert("mood".into(), ContextBinding::Blackboard("source_mood".into()));
+    let snapshots = (autosave::PROVIDER.snapshot)(&world);
+    assert_eq!(snapshots.len(), 1);
+    let text = std::str::from_utf8(&snapshots[0].bytes).expect("snapshot text");
+    assert_eq!(StateTreeDef::declared_format_version(text).expect("header"), 3);
+    save(&mut world, None).expect("save promotes v2");
+    assert_eq!(std::fs::read(&file).expect("saved bindings"), snapshots[0].bytes);
+    let mut reopened = StEditor::default();
+    reopened.open(&file).expect("open saved bindings");
+    assert_eq!(reopened.doc, world.resource::<StEditor>().doc);
+    assert_eq!(reopened.file_format, 3);
+    std::fs::remove_dir_all(dir).expect("cleanup");
 }

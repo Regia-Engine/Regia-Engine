@@ -744,6 +744,8 @@ fn system(name: String, budget: u32, lod: Option<LodDef>, emitters: Vec<EmitterD
             bounds: None,
             budget,
             lod,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters,
     }
@@ -1085,6 +1087,8 @@ pub fn crash_gust_snow(tier: CrashTier, medium: &VfxMedium) -> VfxSystemDef {
                 distances: vec![4_000.0, 9_000.0],
                 rate_scale: vec![1.0, 0.6, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "powder".into(),
@@ -1460,6 +1464,8 @@ pub fn crash_contact(ground: GroundClass, tier: CrashTier, medium: &VfxMedium) -
                 distances: vec![4_000.0, 9_000.0],
                 rate_scale: vec![1.0, 0.6, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -1528,6 +1534,8 @@ pub fn crash_ground_fire(size: FireSize, tier: CrashTier, medium: &VfxMedium) ->
                 distances: vec![4_000.0, 9_000.0],
                 rate_scale: vec![1.0, 0.6, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {

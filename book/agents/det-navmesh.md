@@ -8,9 +8,6 @@ bodies on foot, arenas, big maps and tunnel corridors. Like the grid it lives in
 ECS dependency (ADR-8877), and `cargo xtask det-scan` holds it to the lockstep rules ([Lockstep math and the determinism
 scan](lockstep-math.md)).
 
-The module is Direct Order 27's navmesh copied whole (tag regia-absorb-2), with its arithmetic unchanged, so a game that
-runs that mesh today can switch to this one with no checksum change.
-
 ## Bake
 
 `NavMesh::bake(&BakeParts) -> Result<NavMesh, BakeError>` runs at cook time. `BakeParts` holds:
@@ -143,8 +140,8 @@ There is no protocol method: the mesh has no runtime state of its own, it lives 
 agent to see it reports `describe()` (bake id, polygon and link counts, extent) or `bake_id()` from its own method;
 `nav.det_*` methods, if any, come with the deterministic navigation agents. Checks:
 
-- `cargo test -p regia_nav_det --lib navmesh`: DO27's nine navmesh tests (asserts unchanged), `bake_bytes_identical_twice`,
-  `canonical_float_bytes_match_do27_rule`, `from_bytes_refuses_a_newer_version`, `newer_version_is_refused`,
+- `cargo test -p regia_nav_det --lib navmesh`: a partner game's nine navmesh tests (asserts unchanged), `bake_bytes_identical_twice`,
+  `canonical_float_bytes_match_partner_rule`, `from_bytes_refuses_a_newer_version`, `newer_version_is_refused`,
   `navmesh_layout_matches_the_writer`, `from_bytes_refuses_an_index_past_the_bucket_cap`,
   `from_bytes_never_panics_on_mutated_bytes`, `navmesh_bake_id_pinned_on_every_arch` (the golden; bless with
   `REGIA_BLESS=1` only when the change in bits is intended).

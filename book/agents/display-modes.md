@@ -1,7 +1,7 @@
 # Monitors, video modes and exclusive fullscreen (agents)
 
-ADR-10274 (KI-GP-039). The window has three modes: windowed, borderless fullscreen (the current monitor at
-its desktop mode, the default fullscreen) and exclusive fullscreen (a monitor switches to a chosen video
+ADR-10274 (KI-GP-039). The window has three modes: windowed, borderless fullscreen (a monitor at its
+desktop mode, the default fullscreen) and exclusive fullscreen (a monitor switches to a chosen video
 mode). An options menu lists the monitors and each monitor's video modes, and saves the player's choice in
 the user settings.
 
@@ -14,6 +14,32 @@ the user settings.
 | Linux Wayland | yes | no: Wayland gives a client no way to change an output's mode (winit 0.30 ignores the request). The window is borderless; the log says why and the note is `exclusive_unavailable_wayland`. |
 | macOS | yes: the window enters its own fullscreen space | yes: winit captures the display and sets the mode. What winit does on the maintainers' Mac is recorded in the work report of ADR-10274. |
 | Android | always | no: the window is always the whole screen. A request is kept as fullscreen with the note `exclusive_unavailable_fixed_window`; windowed is refused (`window_mode_fixed`). `fullscreen_only` is `true`. |
+
+## The monitor of a borderless window
+
+`Window::monitor: Option<MonitorSelector>` (ADR-14603) chooses the monitor a fullscreen window opens on:
+`Current` (the default, also what `None` means), `Primary`, `ByName(String)` (the OS name from
+`display.list_monitors`) or `ByIndex(u32)` (the index there). The engine resolves it against the monitor list
+and always hands winit that monitor's handle: it never sends a borderless request without a monitor, which
+would leave the choice to the compositor or window manager. A selector that names no connected monitor falls back to the current monitor,
+then the primary, then the first listed, with the note `monitor_not_found`. With no monitor listed at all the
+window stays windowed and the refusal code is `fullscreen_no_monitor`; a window created that way tries again on
+its first frame, and later the request is planned again when the mode or the monitor selection changes.
+
+Before the window exists it is on no monitor, so `Current` opens it on the primary monitor (the first listed
+when the OS names none). `window.get` and `display.list_monitors` report the monitor in use as
+`fullscreen_monitor` (an index) and `fullscreen_monitor_name` (`null` while windowed).
+
+<!-- ignore-reason: a startup snippet of the game's app, shown without the rest of the setup -->
+```rust,ignore
+app.insert_resource(WindowSettings {
+    window: Window {
+        mode: WindowMode::BorderlessFullscreen,
+        monitor: Some(MonitorSelector::ByName("DP-2".into())),
+        ..Default::default()
+    },
+});
+```
 
 ## The closest mode
 
@@ -45,7 +71,7 @@ list has it. `settings.get` answers `applied.display.video_mode` (the mode the m
   `scale_factor`, `refresh_millihertz`, `primary`, `current`, `video_modes: [{ width, height,
   refresh_millihertz, refresh_hz, bit_depth }]`), `exclusive_available`, `exclusive_unavailable`,
   `fullscreen_only`, `refreshes`, `refresh_pending`, `window` (the primary window: `mode`, `applied_mode`,
-  `video_mode`, `fullscreen_fallback`, `exclusive_yielded`, `exclusive_yields`, `mode_requests`,
+  `video_mode`, `fullscreen_fallback`, `fullscreen_monitor`, `fullscreen_monitor_name`, `exclusive_yielded`, `exclusive_yields`, `mode_requests`,
   `physical_size`) and `setting` (the saved `fullscreen` and `exclusive`). The list is read when the window
   opens, after each fullscreen change and on `refresh: true` (the new list is in the answer of a call on a
   later frame; winit sends no hot-plug event). Read only; permission `read`.
@@ -56,7 +82,8 @@ list has it. `settings.get` answers `applied.display.video_mode` (the mode the m
   gets the mode written onto its primary window instead (not persisted, `persisted: false`; `host` keeps the
   window's mode there, since no host mode is recorded). Answers `{ mode, dry_run, persisted, setting,
   planned, fullscreen_only }`; `planned.kind` is `exclusive` (with `monitor`, `monitor_name`, `video_mode`,
-  `note`), `borderless` (with `fallback`), `windowed`, `host` or `refused` (with `code`). Mutating;
+  `note`), `borderless` (with `monitor`, `monitor_name` and
+  `fallback`, on the monitor the window's `monitor` selector resolves to), `windowed`, `host` or `refused` (with `code`). Mutating;
   permission `play`.
 
 ```json
@@ -108,8 +135,12 @@ After the window moves to another monitor, call `Monitors::request_refresh()` (o
 | `display_unavailable` | `display.list_monitors`: the app has no monitor list (no platform plugin). `display.set_fullscreen`: the app has neither `GameSettings` (the settings plugin) nor a primary window |
 
 Fallback and note codes (not errors; the window is still fullscreen): `exclusive_unavailable_wayland`,
-`exclusive_unavailable_fixed_window`, `exclusive_no_monitor`, `exclusive_no_video_modes`, `exclusive_mode_refused`,
-`monitor_not_found`.
+`exclusive_unavailable_fixed_window`, `exclusive_no_video_modes`, `exclusive_mode_refused`, `monitor_not_found`.
+`exclusive_no_monitor` is no longer produced (the constant stays for hosts that match on it).
+
+`fullscreen_no_monitor` is a refusal, not a fallback: the OS listed no monitor, so the window is not fullscreen.
+It is in `WindowStatus::refused` (`settings.get` `applied.display.refused`) and in `display.set_fullscreen`'s
+`planned` (`kind: "refused"`).
 
 `exclusive_mode_refused` (Windows): before the switch the window layer asks Windows whether the chosen mode
 can be set (`ChangeDisplaySettingsExW` with `CDS_TEST`, which changes nothing). A session without the display (a

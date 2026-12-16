@@ -348,6 +348,19 @@ distance, theme-colored, mirror partners tinted). Interaction:
   the Clip panel's) and the joints that differ from the clip there; or the joints of named
   controls; or every joint (`riggraph.key`). The gizmo list and the pick are `riggraph.viewport`
   and `riggraph.pick`.
+- Pointer gestures (ADR-13591): controls draw as outlines at their pick size with a 6-point
+  on-screen floor (the pick uses the same floor). A press on a control starts a move on the plane
+  through it facing the camera (translating controls and skeleton-root FK controls, the "both"
+  handle) or a turn about the camera's axis through it (FK controls; `Shift` turns a root); `Esc`
+  cancels with nothing pushed; `K` keys the pose (as `riggraph.key {}`) and says so on the panel's
+  message line and in a notification. Keys act while the pointer is over the pane and no widget other
+  than the pane has the keyboard (ADR-14214): `K` while the pane holds it or no widget does; `Tab`
+  only while the pane came into the frame with it (egui then moves the focus on). With no widget
+  holding the keyboard, `Tab` gives the focus to the first focusable widget of the frame and switches
+  nothing; the `Tab` that moves the keyboard focus onto the pane, or off a badge inside it, only moves
+  the focus.
+  The rig stands at `riggraph.viewport`'s `rig_to_world` (identity by default), not
+  over a level entity. `riggraph.gesture` drives the same gestures with level-space rays.
 
 **Undo.** One entry per: control add/remove/rename/re-bind, mode switch (per selection), drag
 (release), constraint add/remove/edit, chain edit, preset save/apply/rename/delete, source

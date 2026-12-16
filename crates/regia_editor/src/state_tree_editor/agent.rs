@@ -170,7 +170,141 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             ),
             statetree_save as Handler,
         ),
+        (
+            m(
+                "editor.statetree_history",
+                "statetree_history",
+                "The watched tree's recent ticks: how many are kept, the cursor (live or a pinned tick), the \
+                 active states of the tick shown, the newest state changes, the breakpoints and the last one \
+                 that paused play. View state: nothing here is a document edit.",
+                &const {
+                    [p(
+                        "node",
+                        "string",
+                        false,
+                        "A state name: also list the ticks on which it was entered or left.",
+                    )]
+                },
+                "{ frames, capacity, recorded, oldest_tick, newest_tick, cursor, live, shown_tick, changes, \
+                 breakpoints, last_hit, shown, node_changes? }",
+                false,
+            ),
+            statetree_history as Handler,
+        ),
+        (
+            m(
+                "editor.statetree_history_control",
+                "statetree_history_control",
+                "Move through the watched tree's recent ticks or set a breakpoint, one control per call: \
+                 step (frames, negative is older), tick (show that tick), live: true, change: previous | \
+                 next (the tick the state `node` was last or next entered or left), or break: enter | exit \
+                 with `node` and `on` (a breakpoint pauses play on the tick the state is entered or left). \
+                 Off the undo stack.",
+                &const {
+                    [
+                        p(
+                            "step",
+                            "integer",
+                            false,
+                            "Move this many recorded ticks (negative: older).",
+                        ),
+                        p(
+                            "tick",
+                            "integer",
+                            false,
+                            "Show the newest recorded tick at or before this one.",
+                        ),
+                        p("live", "boolean", false, "true: follow the newest tick again."),
+                        p(
+                            "change",
+                            "string",
+                            false,
+                            "previous | next: jump to a change of `node`.",
+                        ),
+                        p(
+                            "break",
+                            "string",
+                            false,
+                            "enter | exit: set or clear a breakpoint on `node`.",
+                        ),
+                        p("node", "string", false, "State name for change and break."),
+                        p(
+                            "on",
+                            "boolean",
+                            false,
+                            "Set (default true) or clear the breakpoint.",
+                        ),
+                    ]
+                },
+                "{ moved_to, frames, capacity, recorded, oldest_tick, newest_tick, cursor, live, shown_tick, \
+                 changes, breakpoints, last_hit, shown }",
+                false,
+            ),
+            statetree_history_control as Handler,
+        ),
     ]
+}
+
+/// The state a history method names (`node`, a state of the running tree), as its index in
+/// [`StEditor::history_states`].
+fn history_node(editor: &StEditor, value: &Value) -> Result<usize, RpcError> {
+    let name = value.as_str().ok_or_else(|| {
+        refused(
+            "bad_params",
+            "`node` must be a state name",
+            "see editor.statetree_state",
+        )
+    })?;
+    editor
+        .history_states
+        .iter()
+        .position(|s| s == name)
+        .ok_or_else(|| {
+            refused(
+                "unknown_state",
+                format!("the running tree has no state {name:?}"),
+                "history covers the watched agent's running tree; press Play first",
+            )
+        })
+}
+
+fn history_json(editor: &StEditor) -> Value {
+    let names = &editor.history_states;
+    let name = |n: usize| json!(names.get(n));
+    let mut out = editor.history.to_json(crate::ai_history::AGENT_CHANGES, name);
+    let shown = editor.history.view().map(|f| {
+        json!({
+            "tick": f.tick,
+            "active": f.nodes.iter().zip(names)
+                .filter(|(on, _)| **on)
+                .map(|(_, n)| n.as_str())
+                .collect::<Vec<_>>(),
+        })
+    });
+    out["shown"] = json!(shown);
+    out
+}
+
+fn statetree_history(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let editor = world.get_resource_or_insert_with(StEditor::default);
+    let node = match params.get("node") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(history_node(&editor, v)?),
+    };
+    let mut out = history_json(&editor);
+    if let Some(node) = node {
+        out["node_changes"] = json!(editor.history.change_ticks(node));
+    }
+    Ok(out)
+}
+
+fn statetree_history_control(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let mut editor = world.get_resource_or_insert_with(StEditor::default);
+    let action = crate::ai_history::control_from_params(params, |v| history_node(&editor, v))?;
+    let moved_to = editor.history.apply(action);
+    let mut out = history_json(&editor);
+    out["moved_to"] = json!(moved_to);
+    Ok(out)
 }
 
 /// `F0002` with `data.reason`.

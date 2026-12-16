@@ -1,6 +1,6 @@
 # Hub admission and sleeping clients
 
-partner request R85–R87 and R60 re-measurement, ADR-11098.
+Partner requests R85–R87 and R60 re-measurement, ADR-11098.
 
 `lobby.hub_load {"hub":"hub"}` returns each published hub's `admission` object:
 

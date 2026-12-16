@@ -26,7 +26,7 @@ const OUT: &str = HARNESS_OUTPUT_PREFIX;
 pub const HARNESS_OUTPUT_PREFIX: &str = "regia_out_";
 
 /// A function's signature: what its `Call` nodes' pins follow.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Signature {
     /// Inputs in order.
     pub inputs: Vec<FunctionInput>,
@@ -562,12 +562,12 @@ pub fn collapse(
     let function = MaterialFunction {
         format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
         name: name.to_string(),
+        category: String::new(),
+        description: String::new(),
+        expose_to_library: false,
         inputs: externals
             .iter()
-            .map(|e| FunctionInput {
-                name: e.clone(),
-                ty: types[e],
-            })
+            .map(|e| FunctionInput::new(e.clone(), types[e]))
             .collect(),
         nodes: fnodes,
         outputs: outputs.iter().map(|o| (o.clone(), o.clone())).collect(),
@@ -994,10 +994,10 @@ mod tests {
             FunctionSource::Inline(MaterialFunction {
                 format_version: 3,
                 name: "f".into(),
-                inputs: vec![FunctionInput {
-                    name: "coord".into(),
-                    ty: ValueType::Float,
-                }],
+                category: String::new(),
+                description: String::new(),
+                expose_to_library: false,
+                inputs: vec![FunctionInput::new("coord", ValueType::Float)],
                 nodes: BTreeMap::from([("c".into(), Node::Input("coord".into()))]),
                 outputs: BTreeMap::from([("o".into(), "c".into())]),
             }),
@@ -1086,10 +1086,10 @@ mod tests {
         let f = MaterialFunction {
             format_version: 3,
             name: "id".into(),
-            inputs: vec![FunctionInput {
-                name: "x".into(),
-                ty: ValueType::Vec3,
-            }],
+            category: String::new(),
+            description: String::new(),
+            expose_to_library: false,
+            inputs: vec![FunctionInput::new("x", ValueType::Vec3)],
             nodes: BTreeMap::from([("x".into(), Node::Input("x".into()))]),
             outputs: BTreeMap::from([("o".into(), "x".into())]),
         };

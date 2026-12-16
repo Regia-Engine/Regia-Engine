@@ -102,6 +102,35 @@ later fixed step that sees it does not report it again (ADR-11183). Mouse motion
 frame: a frame that runs several fixed steps applies it once, on its last step, so a `FixedUpdate`
 reader sees it once and an `Update` mouse look sees the whole frame's motion.
 
+A press between two fixed steps is not lost (ADR-14497). When a button is released and pressed
+again before the next fixed step runs (a fast double tap on a 144 Hz display over a 60 Hz fixed
+loop, or both events in one frame's batch), the next step still sees a press, and
+`just_pressed_this_frame` reports it on the frame it lands. This applies to Button actions with
+the default `Down` trigger or only `Down`/`Pressed`; `Hold`, `Tap`, `Released`, `Pulse` and
+`Chord` keep reading whether the button is down, so a release and press the steps never saw does
+not restart a hold. OS key auto-repeat is never a press. An analog trigger pulled past its press
+threshold and eased back inside one frame reads fully pressed for that frame.
+
+`triggered(name)` reports the trigger state the last evaluation left, so a `Hold` that fires on
+the first of a frame's two fixed steps already reads `Ongoing` in `Update`. A once-per-frame
+reader uses `triggered_this_frame(name)`, which is true on the frame the trigger fired:
+
+```rust
+use regia::prelude::*;
+use regia_input::prelude::*;
+
+#[derive(Resource, Default)]
+struct Menu {
+    radial_open: bool,
+}
+
+fn ui(actions: Res<Actions>, mut menu: ResMut<Menu>) {
+    if actions.triggered_this_frame("Interact") {
+        menu.radial_open = true;
+    }
+}
+```
+
 ## Modifiers and triggers
 
 A binding can process its value before the action sees it. Triggers run per binding: each binding's
@@ -199,9 +228,73 @@ and locks it, because that platform has no confine.
 The behavior is [spec 11](../../docs/specs/11-platform-and-input.md) §§ 5–7, implemented in
 `regia_platform::window_os`.
 
+## Gyro aiming
+
+A pad with a gyroscope can aim. `InputSource::GamepadGyro { space }` reads the pad's turn rate as a 2D value in
+rad/s: x is yaw (positive turning right), y is pitch (positive when the far edge of the pad tilts up). Bind it to an
+`Axis2D` action, set the sensitivity with `Scale`, and gate it on a held button with `Chord`:
+
+<!-- ignore-reason: continues the reader's `config` builder from the section above -->
+```rust,ignore
+use regia::input::{Binding, GyroSpace, InputSource, Modifier, Trigger};
+
+let config = config
+    .action("Aim", ActionKind::Button)
+    .binding(Binding::new("Aim", InputSource::gamepad_button(GamepadButton::LeftTrigger)))
+    .binding(
+        Binding::new("Look", InputSource::GamepadGyro { space: GyroSpace::Local })
+            .with_modifier(Modifier::Scale(Vec3::new(1.0, 1.0, 0.0)))
+            .with_trigger(Trigger::Chord("Aim".into())),
+    );
+```
+
+The `Chord` gates the action's phase, not its value, so read the gyro while `actions.pressed("Look")` is true:
+`axis2d` keeps reporting the raw rate when the aim button is up. The value is a rate: turn the camera by
+`value * delta_seconds` each frame, or add `ScaleByDelta` to the binding to
+get the angle for the frame. `GyroSpace::World` measures yaw about the direction of gravity, so turning the body
+pans the view however the pad is tilted; `GyroSpace::Local` (the default) measures it about the pad's own axis. A
+pad without a gyroscope reads zero. Today the readings come from Steam Input's motion sensor (with the Steam
+Input bridge on) and from the agent protocol's `gamepad_gyro` event; see
+[Input (agents)](../agents/input.md#gyro-aiming).
+
 ## Testing input
 
 The agent protocol can inject raw events and scheduled action values (`play.inject_input`), and
 `InputInjection` does the same from a test, so input-driven behavior runs deterministically in
 CI. See the [agent guide's testing page](../agents/testing.md). Input specification:
 [spec 11](../../docs/specs/11-platform-and-input.md) §§ 5–7.
+
+## Checking an input config
+
+`regia input lint <config.ron>` reads an `InputConfig` RON file and reports:
+
+| Code | Finding |
+|---|---|
+| `duplicate_key` | Two actions in one context fire on the same input (the same key, or the same key with the same chord modifier). This is the rule the in-game rebind screen uses to refuse a conflicting binding (`regia_input::context_clashes`), so the lint and the rebind screen agree. |
+| `unbound_action` | A declared action that no context binds. Chord helpers and the actions named with `--optional ACTION` are left out. |
+| `undeclared_action` | A binding to an action the config does not declare. |
+| `layout_no_label` | A `keyboard_layout` preset has no printed label for a bound key, so the prompt would show a raw key code. |
+| `layout_label_clash` | Two bound keys print the same label under one layout preset, so the player cannot tell the prompts apart. |
+
+Some keys are shared on purpose, such as one key that both interacts and boards. Declare those pairs with
+`--allow-shared CONTEXT:KEY:ACTION_A,ACTION_B`; `KEY` is a key code (`KeyE`), its printed label, or `*` for every key.
+A declared pair is not reported.
+
+`regia input diff <old> <new>` compares two files, each an `InputConfig` or an `InputOverrides` file. When one side is
+a config and the other an overrides file, the overrides are applied to that config the way the runtime applies a
+player's saved rebinds, so the diff shows exactly which defaults they change and whether a rebind now shares a key
+with a default it left alone. Two overrides files are each applied to an empty config. The report lists `changed`
+(an action bound differently: other inputs, chords, triggers or modifiers), `missing` (bound in old, not in new),
+`extra` (bound in new, not in old) and `duplicate` (an overlapping pair in either file). Bindings are physical key
+codes, so the diff compares key codes; `--layout FROM:TO` instead compares the label each key prints under the two
+presets (`qwerty`, `colemak`, `colemak_dh`, `azerty`, `azerty_be`, `azerty_afnor`). That shows whether a player who moves
+from one keyboard to the other sees the same letters in the prompts.
+
+Both take `--json`. `input lint` prints `{"command": "input lint", "ok", "file", "contexts", "bindings", "findings":
+[{"code", "message", ...}]}`; a `duplicate_key` finding adds `context`, `first`, `second`, `first_input`,
+`second_input` (as RON) and `shared` (the inputs both fire on). `input diff` prints `{"command": "input diff", "ok", "old": {"file", "kind"}, "new":
+{"file", "kind"}, "layout": null | {"from", "to"}, "changed": [{"context", "action", "old", "new"}], "missing",
+"extra", "duplicate": [{"file": "old" | "new", "context", "first", "second", "shared"}]}`; `kind` is `config` or
+`overrides`. Exit 0 means no findings (lint) or the same bindings (diff),
+exit 1 means findings or differences, and exit 2 is a usage error or an unreadable file: `input_lint_usage`,
+`input_lint_read`, `input_lint_parse`, `input_diff_usage`, `input_diff_read`, `input_diff_parse`.

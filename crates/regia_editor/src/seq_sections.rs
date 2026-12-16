@@ -37,8 +37,8 @@ use regia_framework::sequencer::sections::{
 };
 use regia_framework::sequencer::video::{VideoThumbnail, video_thumbnail};
 use regia_framework::sequencer::{
-    AudioSection, AudioSpatial, Channel, ClipSection, Sequence, SequencePlayer, SoundSource, Spawnable,
-    SubRepeat, SubSection, TimeScaleMode, VideoFit, VideoScreenSlot, VideoSection, VideoTarget,
+    AudioSection, AudioSpatial, Channel, ClipSection, EffectSection, Sequence, SequencePlayer, SoundSource,
+    Spawnable, SubRepeat, SubSection, TimeScaleMode, VideoFit, VideoScreenSlot, VideoSection, VideoTarget,
 };
 use regia_media::plugin::MediaFiles;
 use serde_json::{Value, json};
@@ -1684,6 +1684,24 @@ impl SectionFields {
                     video: Some((s.target.clone(), s.looping)),
                 }
             }
+            Channel::Effect(list) => {
+                let s = list.get(index)?;
+                Self {
+                    start: s.start,
+                    end: s.end,
+                    offset: s.offset,
+                    speed: None,
+                    ramps: None,
+                    gain: None,
+                    name: s.effect.clone(),
+                    name_label: "effect",
+                    time_scale: None,
+                    spatial: None,
+                    time_scale_mode: None,
+                    repeat: None,
+                    video: None,
+                }
+            }
             Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => return None,
         })
     }
@@ -1867,6 +1885,18 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "video_loop: wrap over the source's length instead of holding its last frame.",
                     },
                     ParamSchema {
+                        name: "seed",
+                        kind: "integer",
+                        required: false,
+                        description: "effect_seed: explicit deterministic seed (0 derives from section identity).",
+                    },
+                    ParamSchema {
+                        name: "color",
+                        kind: "array",
+                        required: false,
+                        description: "effect_param: linear RGBA color [r, g, b, a], or null to remove.",
+                    },
+                    ParamSchema {
                         name: "from",
                         kind: "string",
                         required: false,
@@ -1948,6 +1978,7 @@ fn section_json(channel: &Channel, span: &SectionSpan) -> Value {
         Channel::Audio(list) => list.get(span.index).map(serde_json::to_value),
         Channel::Sub(list) => list.get(span.index).map(serde_json::to_value),
         Channel::Video(list) => list.get(span.index).map(serde_json::to_value),
+        Channel::Effect(list) => list.get(span.index).map(serde_json::to_value),
         Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => None,
     };
     json!({
@@ -2076,6 +2107,9 @@ pub fn section_edit_of_params(params: &Value, kind: Option<&str>) -> Result<Sect
                 Some("Sub") => Section::Sub(serde_json::from_value::<SubSection>(section).map_err(bad)?),
                 Some("Video") => {
                     Section::Video(serde_json::from_value::<VideoSection>(section).map_err(bad)?)
+                }
+                Some("Effect") => {
+                    Section::Effect(serde_json::from_value::<EffectSection>(section).map_err(bad)?)
                 }
                 _ => {
                     return Err(section_rpc(EditError {
@@ -2242,6 +2276,63 @@ pub fn section_edit_of_params(params: &Value, kind: Option<&str>) -> Result<Sect
                 to,
             }
         }
+        "effect_seed" => {
+            let seed = params.get("seed").and_then(Value::as_u64).ok_or_else(|| {
+                RpcError::invalid_params("`seed` (a non-negative integer) is required for `effect_seed`")
+            })?;
+            SectionEdit::EffectSeed {
+                index: index_param(params)?,
+                seed,
+            }
+        }
+        "effect_param" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("`name` (a string) is required for `effect_param`"))?
+                .to_string();
+            if let Some(color_val) = params.get("color") {
+                let value = if color_val.is_null() {
+                    None
+                } else {
+                    let arr = color_val.as_array().ok_or_else(|| {
+                        RpcError::invalid_params("`color` must be an array of 4 numbers or null")
+                    })?;
+                    if arr.len() != 4 {
+                        return Err(RpcError::invalid_params(
+                            "`color` must have exactly 4 numbers [r, g, b, a]",
+                        ));
+                    }
+                    let mut c = [0.0f32; 4];
+                    for (dst, elem) in c.iter_mut().zip(arr) {
+                        *dst = elem
+                            .as_f64()
+                            .ok_or_else(|| RpcError::invalid_params("`color` entries must be numbers"))?
+                            as f32;
+                    }
+                    Some(c)
+                };
+                SectionEdit::EffectColorParam {
+                    index: index_param(params)?,
+                    name,
+                    value,
+                }
+            } else {
+                let value = match params.get("value") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_f64()
+                            .ok_or_else(|| RpcError::invalid_params("`value` must be a number or null"))?
+                            as f32,
+                    ),
+                };
+                SectionEdit::EffectFloatParam {
+                    index: index_param(params)?,
+                    name,
+                    value,
+                }
+            }
+        }
         other => {
             return Err(RpcError::invalid_params(format!(
                 "unknown `op` `{other}` (add, duplicate, remove, move, trim_start, trim_end, speed, offset, ramps, gain, \
@@ -2395,6 +2486,9 @@ mod tests {
                     keys: Channel::Float(vec![ScalarKey::new(0.0, 0.0, Ease::Linear)]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "body".into(),
@@ -2409,6 +2503,9 @@ mod tests {
                     ]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "music".into(),
@@ -2429,6 +2526,9 @@ mod tests {
                     }]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
                 Track {
                     name: "fx".into(),
@@ -2446,6 +2546,9 @@ mod tests {
                     }]),
                     enabled: true,
                     locked: false,
+                    folder: None,
+                    pre_extrap: Default::default(),
+                    post_extrap: Default::default(),
                 },
             ],
             ..Sequence::default()
@@ -2912,6 +3015,9 @@ mod tests {
                 keys: Channel::Video(vec![section]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };
@@ -3052,6 +3158,9 @@ mod tests {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             }],
             ..Sequence::default()
         };

@@ -95,6 +95,9 @@ pub struct PreviewSettings {
     /// The layout variant the designer edits (index into the document's `variants`, ADR-7858); `None`:
     /// the base, and the preview shows the variant its size picks. View state, never written.
     pub variant: Option<usize>,
+    /// Measure each auto-height list repeat row from its sample content in the preview instead of
+    /// forcing uniform `list.row_height` boxes (ADR-10239 § 7c, ADR-14479). View state only.
+    pub measure_repeat_rows: bool,
 }
 
 impl Default for PreviewSettings {
@@ -113,6 +116,7 @@ impl Default for PreviewSettings {
             dpi: 96.0,
             box_model: false,
             variant: None,
+            measure_repeat_rows: false,
         }
     }
 }
@@ -267,6 +271,9 @@ pub struct PreviewNode {
     pub text: Option<String>,
     /// Visible, with area, and not inside the safe area.
     pub outside_safe_area: bool,
+    /// Whether the spawned preview node carries [`regia_ui::Selected`] (e.g. a selected sample
+    /// list row via `<source>[]#selected` or interactive selection).
+    pub selected: bool,
 }
 
 /// A laid-out document.
@@ -299,6 +306,11 @@ pub struct PreviewList {
     pub materialized: usize,
     /// The first visible item's key: its sample key value, else its position.
     pub first_visible_key: Option<String>,
+    /// Sample row indices marked selected in the preview (`<source>[]#selected` or live selection).
+    pub selected: Vec<usize>,
+    /// Per-row measured heights (UI px) when `measure_repeat_rows` measured auto-height rows;
+    /// `None` for uniform-height lists.
+    pub row_heights: Option<Vec<f32>>,
 }
 
 /// Rows a virtualized list keeps alive beyond the viewport on each side (the `list` widget's
@@ -366,6 +378,8 @@ struct Expanded {
     frozen: Option<String>,
     /// Give interactive scratch bindings their exact sample item paths.
     sample_binding_paths: bool,
+    /// Measure auto-height repeat rows from sample content instead of fixing `row_height`.
+    measure_repeat_rows: bool,
 }
 
 /// One instance node expanded for the preview through the project's `assets/` directory.
@@ -396,6 +410,10 @@ struct ExpandedList {
     first_key: Option<String>,
     /// Per sample item: its range of `origins`.
     items: Vec<std::ops::Range<usize>>,
+    /// Sample row indices marked selected (`<source>[]#selected`).
+    selected: Vec<usize>,
+    /// Whether this list's rows were laid out with `height: Auto` for measurement.
+    measure_rows: bool,
 }
 
 /// The sample paths of the item a template is expanded for.
@@ -415,6 +433,7 @@ fn expand_mode(
     default_count: usize,
     assets_root: Option<&std::path::Path>,
     sample_binding_paths: bool,
+    measure_repeat_rows: bool,
 ) -> Expanded {
     let mut out = Expanded {
         file: UiFile {
@@ -430,6 +449,7 @@ fn expand_mode(
         assets_root: assets_root.map(std::path::Path::to_path_buf),
         frozen: None,
         sample_binding_paths,
+        measure_repeat_rows,
     };
     let mut budget = MAX_PREVIEW_NODES;
     let root = expand_node(
@@ -536,6 +556,17 @@ fn expand_node(
             node.widget = Some(widget);
             h
         });
+        let measure_rows = row_height.is_some()
+            && out.measure_repeat_rows
+            && regia_ui::authoring::RepeatDef::template_row_height(&def.children).is_none();
+        // A `#selected` sample wins; without one the list's authored selection (v13) shows.
+        let sampled = samples.contains_key(&format!("{exact}[]#selected"))
+            || samples.contains_key(&format!("{any}[]#selected"));
+        let selected = match row_height {
+            None => Vec::new(),
+            Some(_) if sampled => repeat_sample_selected(&exact, &any, samples, count),
+            Some(_) => authored_list_selection(def.widget.as_ref(), count),
+        };
         let list_index = row_height.map(|h| {
             let key = repeat.key.as_deref().map(|k| k.strip_prefix('.').unwrap_or(k));
             let first_key = match key {
@@ -554,6 +585,8 @@ fn expand_node(
                 row_height: h,
                 first_key,
                 items: Vec::new(),
+                selected,
+                measure_rows,
             });
             out.lists.len() - 1
         });
@@ -572,7 +605,9 @@ fn expand_node(
                 path.push(i);
                 let mut copy = expand_node(child, path, Some(&item), samples, default_count, budget, out);
                 path.pop();
-                if let Some(h) = row_height {
+                if measure_rows {
+                    place_as_measured_row(&mut copy);
+                } else if let Some(h) = row_height {
                     place_as_row(&mut copy, index, h);
                 }
                 node.children.push(copy);
@@ -605,6 +640,45 @@ pub(crate) fn repeat_sample_count(
         .min(MAX_REPEAT_COUNT)
 }
 
+/// The row indices a list's authored selection (`.ui.ron` v13) selects among `count` rows, as the
+/// runtime applies it: none for mode `none`, the last index for `single`, every index for `multi`,
+/// ascending and below `count`.
+pub(crate) fn authored_list_selection(widget: Option<&WidgetDef>, count: usize) -> Vec<usize> {
+    let Some(WidgetDef::List(_, _, def)) = widget else {
+        return Vec::new();
+    };
+    let Some(mut selection) = def.to_selection() else {
+        return Vec::new();
+    };
+    selection.retain_below(count);
+    selection.to_vec()
+}
+
+/// Sample row indices marked selected for a repeat host (`"<source>[]#selected": "0, 2"`).
+pub(crate) fn repeat_sample_selected(
+    exact: &str,
+    any: &str,
+    samples: &BTreeMap<String, String>,
+    count: usize,
+) -> Vec<usize> {
+    let raw = samples
+        .get(&format!("{exact}[]#selected"))
+        .or_else(|| samples.get(&format!("{any}[]#selected")));
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let trimmed = token.trim();
+        if let Ok(index) = trimmed.parse::<usize>()
+            && index < count
+        {
+            set.insert(index);
+        }
+    }
+    set.into_iter().collect()
+}
+
 /// Puts a template root where a virtualized list puts row `index`: an absolute box at
 /// `index * row_height`, as wide as the list and a row tall (a fixed authored height stays; lint
 /// `repeat_on_list` reports it).
@@ -616,7 +690,7 @@ pub(crate) fn list_rows(
     repeat: &regia_ui::authoring::RepeatDef,
     template: &[UiNodeDef],
 ) -> Option<(WidgetDef, f32)> {
-    let Some(WidgetDef::List(n, h)) = widget else {
+    let Some(WidgetDef::List(n, h, selection)) = widget else {
         return None;
     };
     let h = match repeat.row_height {
@@ -625,7 +699,7 @@ pub(crate) fn list_rows(
         }
         regia_ui::authoring::RepeatRowHeight::List => *h,
     };
-    Some((WidgetDef::List(*n, h), h.max(1.0)))
+    Some((WidgetDef::List(*n, h, selection.clone()), h.max(1.0)))
 }
 
 pub(crate) fn place_as_row(node: &mut UiNodeDef, index: usize, row_height: f32) {
@@ -643,6 +717,23 @@ pub(crate) fn place_as_row(node: &mut UiNodeDef, index: usize, row_height: f32) 
     if !matches!(node.style.size[1], Dimension::Points(_)) {
         node.style.size[1] = Dimension::Points(row_height);
     }
+}
+
+/// Places a template root for measured-height preview: absolute width-matched box with `height: Auto`
+/// so layout computes its natural height before rows are stacked vertically (ADR-10239 § 7c).
+pub(crate) fn place_as_measured_row(node: &mut UiNodeDef) {
+    use regia_ui::{Dimension, Edges, PositionType};
+    node.style.position = PositionType::Absolute;
+    node.style.inset = Edges {
+        left: Dimension::Points(0.0),
+        top: Dimension::Points(0.0),
+        right: Dimension::Auto,
+        bottom: Dimension::Auto,
+    };
+    if !matches!(node.style.size[0], Dimension::Points(_)) {
+        node.style.size[0] = Dimension::Percent(100.0);
+    }
+    node.style.size[1] = Dimension::Auto;
 }
 
 pub(crate) fn apply_sample(node: &mut UiNodeDef, bind: &BindDef, raw: &str) {
@@ -832,11 +923,13 @@ pub fn preview(
         truncated,
         lists,
         ..
-    } = expand(
+    } = expand_mode(
         file,
         &settings.samples,
         settings.repeat_count,
         settings.assets_root.as_deref(),
+        false,
+        settings.measure_repeat_rows,
     );
     let mut app = preview_app(settings, localization)?;
     let world = app.world_mut();
@@ -856,8 +949,6 @@ pub fn preview(
         regia_ui::authoring::spawn_ui(world, NAME).map_err(|e| DesignerError::new("parse", e.to_string()))?;
     // Game widgets get invented rows, so the layout shows what a match would.
     regia_ui::game_widgets::fill_preview_samples(app.world_mut());
-    app.update();
-    app.update();
 
     let tagged: BTreeMap<usize, Entity> = {
         let world = app.world_mut();
@@ -867,6 +958,65 @@ pub fn preview(
             .filter_map(|(entity, name)| Some((name.0.strip_prefix(TAG)?.parse().ok()?, entity)))
             .collect()
     };
+    // Mark selected sample list rows before layout and theme styling run (ADR-10239 § 7a preview).
+    for list in &lists {
+        for &idx in &list.selected {
+            if let Some(range) = list.items.get(idx)
+                && let Some(&entity) = tagged.get(&range.start)
+            {
+                app.world_mut().entity_mut(entity).insert(regia_ui::Selected);
+            }
+        }
+    }
+    app.update();
+    app.update();
+
+    // Two-pass stacking for measured auto-height repeat rows (ADR-10239 § 7c, ADR-14479).
+    let mut measured_heights_by_list: Vec<Option<Vec<f32>>> = vec![None; lists.len()];
+    let mut restacked = false;
+    for (list_i, list) in lists.iter().enumerate() {
+        if !list.measure_rows {
+            continue;
+        }
+        let host_entity = if list.host == 0 {
+            Some(root)
+        } else {
+            tagged.get(&list.host).copied()
+        };
+        let list_scale = host_entity
+            .and_then(|e| app.world().get::<ComputedNode>(e))
+            .map_or(1.0, |c| c.scale.max(0.001));
+        let mut heights = Vec::with_capacity(list.items.len());
+        let mut top = 0.0_f32;
+        for range in &list.items {
+            let row_h = tagged
+                .get(&range.start)
+                .and_then(|&e| app.world().get::<ComputedNode>(e))
+                .map(|c| c.rect[3] / list_scale)
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(list.row_height)
+                .max(1.0);
+            if let Some(&e) = tagged.get(&range.start)
+                && let Some(mut style) = app.world_mut().get_mut::<NodeStyle>(e)
+            {
+                style.0.inset.top = regia_ui::Dimension::Points(top);
+            }
+            heights.push(row_h);
+            top += row_h;
+        }
+        measured_heights_by_list[list_i] = Some(heights);
+        restacked = true;
+    }
+    if restacked {
+        if let Some(mut dirty) = app
+            .world_mut()
+            .get_resource_mut::<regia_ui::layout::LayoutDirty>()
+        {
+            dirty.mark();
+        }
+        app.update();
+        app.update();
+    }
     let world = app.world();
     let mut defs = Vec::new();
     walk(&file.root, &mut Vec::new(), &mut |node, path| {
@@ -929,6 +1079,7 @@ pub fn preview(
                 |model| crate::ui_designer_canvas::margin_padding_bands_of(&model),
             )
         });
+        let selected = world.get::<regia_ui::Selected>(entity).is_some();
         nodes.push(PreviewNode {
             rtl,
             box_model_bands,
@@ -941,11 +1092,12 @@ pub fn preview(
             visible,
             text,
             outside_safe_area: outside,
+            selected,
         });
     }
     // Virtualized lists: the rows past the materialized range do not exist in a game.
     let mut preview_lists = Vec::with_capacity(lists.len());
-    for list in lists {
+    for (list, row_heights) in lists.into_iter().zip(measured_heights_by_list) {
         let entity = if list.host == 0 {
             Some(root)
         } else {
@@ -955,8 +1107,16 @@ pub fn preview(
             .and_then(|e| world.get::<ComputedNode>(e).copied())
             .unwrap_or_default();
         let s = computed.scale.max(0.001);
-        let geometry =
-            regia_ui::ListGeometry::Rows(regia_ui::RowMetrics::uniform(list.items.len(), list.row_height));
+        let geometry = match &row_heights {
+            Some(heights) => regia_ui::ListGeometry::Rows(regia_ui::RowMetrics::variable(
+                list.items.len(),
+                list.row_height,
+                heights,
+            )),
+            None => {
+                regia_ui::ListGeometry::Rows(regia_ui::RowMetrics::uniform(list.items.len(), list.row_height))
+            }
+        };
         let materialized = if computed.rect[3] > 0.0 {
             geometry
                 .visible_range(0.0, computed.rect[3] / s, LIST_OVERSCAN)
@@ -977,6 +1137,8 @@ pub fn preview(
             materialized,
             first_visible_key: (!list.items.is_empty())
                 .then(|| list.first_key.unwrap_or_else(|| "0".to_owned())),
+            selected: list.selected,
+            row_heights,
         });
     }
     Ok(PreviewFrame {
@@ -1064,6 +1226,7 @@ pub(crate) fn interactive_document(file: &UiFile, settings: &PreviewSettings) ->
         settings.repeat_count,
         settings.assets_root.as_deref(),
         true,
+        false,
     );
     InteractiveDocument {
         file: expanded.file,
@@ -1083,7 +1246,7 @@ fn expand(
     default_count: usize,
     assets_root: Option<&std::path::Path>,
 ) -> Expanded {
-    expand_mode(file, samples, default_count, assets_root, false)
+    expand_mode(file, samples, default_count, assets_root, false, false)
 }
 
 #[cfg(test)]

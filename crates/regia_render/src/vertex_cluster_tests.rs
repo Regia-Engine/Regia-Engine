@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/decimate.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 102-127: `a_dense_plane_clusters_down_and_keeps_its_extent`, now on the shared-grid call).
 
 //! Tests for the vertex-cluster far LOD (ADR-8464).
 

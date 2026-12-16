@@ -25,6 +25,7 @@ use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_asset::asset_collections::{
     AssetCollection, AssetCollectionsFile, SHARED_COLLECTIONS_PATH, collection_name_problem,
+    color_token_problem,
 };
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
@@ -153,7 +154,7 @@ pub fn migrate_legacy_personal(config_dir: &Path, project_root: &Path) -> Result
     }
     let text = std::fs::read_to_string(&old)
         .map_err(|e| format!("cannot read {}: {e}; it was not moved", old.display()))?;
-    AssetCollectionsFile::from_ron(&text)
+    AssetCollectionsFile::load(&text)
         .map_err(|e| format!("{}: {e}; it was not moved to {}", old.display(), new.display()))?;
     crate::atomic_write::write_atomic(&new, text.as_bytes())?;
     if let Err(e) = std::fs::remove_file(&old) {
@@ -167,7 +168,8 @@ pub fn migrate_legacy_personal(config_dir: &Path, project_root: &Path) -> Result
 /// is the reason (shown in the panel, and no edit overwrites it until it is fixed).
 fn read_file(path: &Path) -> Result<AssetCollectionsFile, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => AssetCollectionsFile::from_ron(&text).map_err(|e| {
+        // An older version loads through its migrator; the next edit writes the current one.
+        Ok(text) => AssetCollectionsFile::load(&text).map_err(|e| {
             format!(
                 "{}: {e}; it is ignored and not written until fixed",
                 path.display()
@@ -271,7 +273,7 @@ impl ContentLibrary {
     }
 
     /// Reads both files again (an unreadable one keeps its last copy and reports its error).
-    fn refresh_all(&mut self) {
+    pub fn refresh_all(&mut self) {
         for scope in [CollectionScope::Personal, CollectionScope::Shared] {
             let _ = self.refresh(scope);
         }
@@ -398,6 +400,22 @@ impl ContentLibrary {
         name: &str,
         query: Option<&str>,
     ) -> Result<(), CollectionError> {
+        self.create_child(scope, name, query, None)
+    }
+
+    /// [`Self::create`] under the collection `parent` of the same scope (`None`: top level).
+    ///
+    /// # Errors
+    ///
+    /// [`Self::create`]'s errors, `collection_not_found` (no parent), `collection_mixed_scopes`
+    /// (the parent is in the other file) or `collection_too_deep`.
+    pub fn create_child(
+        &mut self,
+        scope: CollectionScope,
+        name: &str,
+        query: Option<&str>,
+        parent: Option<&str>,
+    ) -> Result<(), CollectionError> {
         if let Some(problem) = collection_name_problem(name) {
             return Err(CollectionError::new(
                 "collection_bad_name",
@@ -415,6 +433,7 @@ impl ContentLibrary {
                 format!("a collection named {:?} already exists", name.trim()),
             ));
         }
+        let other = self.other_scope_names(scope);
         self.edit(scope, |file| {
             if file.find_mut(name).is_some() {
                 return Err(CollectionError::new(
@@ -422,32 +441,164 @@ impl ContentLibrary {
                     format!("a collection named {:?} already exists", name.trim()),
                 ));
             }
+            let parent = match parent {
+                Some(parent) => Some(parent_in(file, scope, parent, other)?),
+                None => None,
+            };
             file.collections.push(AssetCollection {
                 name: name.trim().to_string(),
-                assets: Vec::new(),
                 query: query.map(str::to_string),
+                parent,
+                ..AssetCollection::default()
             });
-            Ok(())
+            checked_tree(file)
         })
     }
 
-    /// Deletes a collection (its assets stay where they are).
+    /// Deletes a collection (its assets stay where they are). Its child collections move up to its
+    /// parent, or with `with_children` are deleted too (their assets stay as well).
+    ///
+    /// # Errors
+    ///
+    /// `collection_not_found` or an [`Self::edit`] error.
+    pub fn delete_tree(
+        &mut self,
+        name: &str,
+        with_children: bool,
+    ) -> Result<CollectionScope, CollectionError> {
+        self.refresh_all();
+        let (scope, _) = self.find(name, None).ok_or_else(|| not_found(name))?;
+        self.edit(scope, |file| {
+            let target = file.find(name).ok_or_else(|| not_found(name))?;
+            let up = target.parent.clone();
+            let gone: Vec<String> = if with_children {
+                file.subtree(name).iter().map(|c| c.name.clone()).collect()
+            } else {
+                vec![target.name.clone()]
+            };
+            let is_gone = |n: &str| gone.iter().any(|g| g.trim().eq_ignore_ascii_case(n.trim()));
+            file.collections.retain(|c| !is_gone(&c.name));
+            for child in &mut file.collections {
+                if child.parent.as_deref().is_some_and(is_gone) {
+                    child.parent.clone_from(&up);
+                }
+            }
+            Ok(scope)
+        })
+    }
+
+    /// Deletes a collection; its children move up to its parent ([`Self::delete_tree`]).
     ///
     /// # Errors
     ///
     /// `collection_not_found` or an [`Self::edit`] error.
     pub fn delete(&mut self, name: &str) -> Result<CollectionScope, CollectionError> {
+        self.delete_tree(name, false)
+    }
+
+    /// Changes a collection: its parent (`Some(None)` moves it to the top level), color
+    /// (`Some(None)` clears it), whether its view includes its children, and its name (children
+    /// follow a rename). Returns its scope.
+    ///
+    /// # Errors
+    ///
+    /// `collection_not_found`, `collection_mixed_scopes` (a parent in the other file),
+    /// `collection_cycle` (a parent under itself), `collection_too_deep`, `collection_bad_color`,
+    /// `collection_bad_name`, `collection_exists` or an [`Self::edit`] error.
+    pub fn change(
+        &mut self,
+        name: &str,
+        change: &CollectionChange,
+    ) -> Result<CollectionScope, CollectionError> {
         self.refresh_all();
         let (scope, _) = self.find(name, None).ok_or_else(|| not_found(name))?;
-        self.edit(scope, |file| {
-            let before = file.collections.len();
-            file.collections
-                .retain(|c| !c.name.trim().eq_ignore_ascii_case(name.trim()));
-            if file.collections.len() == before {
-                return Err(not_found(name));
+        if let Some(Some(color)) = &change.color
+            && let Some(problem) = color_token_problem(color)
+        {
+            return Err(CollectionError::new(
+                "collection_bad_color",
+                format!(
+                    "color {color:?} {problem}: use a theme color token (signal, warn, error, strong, muted)"
+                ),
+            ));
+        }
+        if let Some(new_name) = &change.rename {
+            if let Some(problem) = collection_name_problem(new_name) {
+                return Err(CollectionError::new(
+                    "collection_bad_name",
+                    format!("collection name {new_name:?} {problem}"),
+                ));
             }
+            if !new_name.trim().eq_ignore_ascii_case(name.trim()) && self.find(new_name, None).is_some() {
+                return Err(CollectionError::new(
+                    "collection_exists",
+                    format!("a collection named {:?} already exists", new_name.trim()),
+                ));
+            }
+        }
+        let other = self.other_scope_names(scope);
+        self.edit(scope, |file| {
+            if let Some(parent) = &change.parent {
+                let parent = match parent {
+                    Some(parent) => {
+                        let parent = parent_in(file, scope, parent, other)?;
+                        if file.subtree(name).iter().any(|c| c.name.eq_ignore_ascii_case(&parent)) {
+                            return Err(CollectionError::new(
+                                "collection_cycle",
+                                format!("{parent:?} is {name:?} or inside it: a collection cannot be its own parent"),
+                            ));
+                        }
+                        Some(parent)
+                    }
+                    None => None,
+                };
+                file.find_mut(name).ok_or_else(|| not_found(name))?.parent = parent;
+            }
+            let collection = file.find_mut(name).ok_or_else(|| not_found(name))?;
+            if let Some(color) = &change.color {
+                collection.color.clone_from(color);
+            }
+            if let Some(include) = change.include_children {
+                collection.include_children = include;
+            }
+            if let Some(new_name) = &change.rename {
+                let old = std::mem::replace(&mut collection.name, new_name.trim().to_string());
+                for child in &mut file.collections {
+                    if child.parent.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case(old.trim())) {
+                        child.parent = Some(new_name.trim().to_string());
+                    }
+                }
+            }
+            checked_tree(file)?;
             Ok(scope)
         })
+    }
+
+    /// The collection names in the file other than `scope`'s (a parent there mixes scopes).
+    fn other_scope_names(&self, scope: CollectionScope) -> Vec<String> {
+        let other = match scope {
+            CollectionScope::Personal => CollectionScope::Shared,
+            CollectionScope::Shared => CollectionScope::Personal,
+        };
+        self.file(other)
+            .collections
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// The collections whose view lists `collection`'s members: `collection` itself, and with its
+    /// `include_children` every descendant in its file.
+    #[must_use]
+    pub fn view_of(&self, name: &str) -> Vec<AssetCollection> {
+        let Some((scope, collection)) = self.find(name, None) else {
+            return Vec::new();
+        };
+        if collection.include_children {
+            self.file(scope).subtree(name).into_iter().cloned().collect()
+        } else {
+            vec![collection.clone()]
+        }
     }
 
     /// Adds members (keys from [`member_key`]) to a static collection; returns how many were new.
@@ -504,6 +655,59 @@ impl ContentLibrary {
             .or_else(|| self.shared.folder_colors.get(folder))
             .map(String::as_str)
     }
+}
+
+/// What [`ContentLibrary::change`] changes; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectionChange {
+    /// The new parent (`Some(None)`: top level).
+    pub parent: Option<Option<String>>,
+    /// The new color token (`Some(None)`: uncolored).
+    pub color: Option<Option<String>>,
+    /// Whether the view includes child collections' members.
+    pub include_children: Option<bool>,
+    /// The new name.
+    pub rename: Option<String>,
+}
+
+/// The stored name of `parent` in `file` (`scope`'s file), refused when it is in the other scope's
+/// file (`other`) or missing.
+fn parent_in(
+    file: &AssetCollectionsFile,
+    scope: CollectionScope,
+    parent: &str,
+    other: Vec<String>,
+) -> Result<String, CollectionError> {
+    if let Some(found) = file.find(parent) {
+        return Ok(found.name.clone());
+    }
+    if other.iter().any(|n| n.trim().eq_ignore_ascii_case(parent.trim())) {
+        return Err(CollectionError::new(
+            "collection_mixed_scopes",
+            format!(
+                "{:?} is not a {} collection: a parent and its children share a scope",
+                parent.trim(),
+                scope.name()
+            ),
+        ));
+    }
+    Err(not_found(parent))
+}
+
+/// Checks the parent tree of an edited file: no cycle, at most
+/// [`regia_asset::asset_collections::MAX_COLLECTION_DEPTH`] deep.
+fn checked_tree(file: &AssetCollectionsFile) -> Result<(), CollectionError> {
+    for collection in &file.collections {
+        file.depth(&collection.name).map_err(|e| {
+            let code = if e.0.contains("cycle") {
+                "collection_cycle"
+            } else {
+                "collection_too_deep"
+            };
+            CollectionError::new(code, e.0)
+        })?;
+    }
+    Ok(())
 }
 
 fn not_found(name: &str) -> CollectionError {
@@ -591,6 +795,142 @@ pub fn members(index: &mut ContentIndex, collection: &AssetCollection) -> Member
     out
 }
 
+/// The members of the view of `collection`: its own, plus with `include_children` its
+/// descendants' (each listed once). Storage keeps only direct members.
+pub fn view_members(index: &mut ContentIndex, view: &[AssetCollection]) -> Members {
+    let mut out = Members::default();
+    for collection in view {
+        let one = members(index, collection);
+        out.paths.extend(one.paths);
+        out.missing.extend(one.missing);
+    }
+    out.paths.sort();
+    out.paths.dedup();
+    out
+}
+
+/// Asset path → the color tokens of the colored collections listing it directly (personal first,
+/// each in file order), as shared by every tile and list row of a frame.
+pub type MemberColorMap = Arc<std::collections::HashMap<String, Vec<String>>>;
+
+/// The member colors built last, keyed by the library revision, the index generation and its
+/// world-state revision (an edit-world resource: rebuilt when one of them moves, not per frame).
+#[derive(Resource, Debug, Default)]
+pub struct MemberColors {
+    built: Option<((u64, u64, u64), MemberColorMap)>,
+    /// Maps built so far (an idle frame builds none).
+    pub builds: u64,
+}
+
+/// The color tokens of every asset in a colored collection. Without a colored collection the map
+/// is empty and the content index is not touched.
+pub fn member_colors(world: &mut World) -> MemberColorMap {
+    let Some(library) = world.get_resource::<ContentLibrary>() else {
+        return MemberColorMap::default();
+    };
+    let colored: Vec<AssetCollection> = library
+        .all()
+        .into_iter()
+        .filter(|(_, c)| c.color.is_some())
+        .map(|(_, c)| c.clone())
+        .collect();
+    if colored.is_empty() {
+        return MemberColorMap::default();
+    }
+    let revision = library.revision;
+    let Some(index) = world.get_resource::<ContentIndex>() else {
+        return MemberColorMap::default();
+    };
+    let key = (revision, index.generation, index.world_revision());
+    if let Some((at, map)) = world
+        .get_resource::<MemberColors>()
+        .and_then(|m| m.built.as_ref())
+        && *at == key
+    {
+        return Arc::clone(map);
+    }
+    let _span = tracing::info_span!(target: "regia_editor", "collection_member_colors").entered();
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    {
+        let mut index = world.resource_mut::<ContentIndex>();
+        let deferred = index.defer_reads;
+        index.defer_reads = true;
+        for collection in &colored {
+            let Some(color) = &collection.color else { continue };
+            for rel in members(&mut index, collection).paths {
+                let colors = map.entry(rel).or_default();
+                if !colors.contains(color) {
+                    colors.push(color.clone());
+                }
+            }
+        }
+        index.defer_reads = deferred;
+    }
+    let map: MemberColorMap = Arc::new(map);
+    let mut cache = world.get_resource_or_insert_with(MemberColors::default);
+    cache.built = Some((key, Arc::clone(&map)));
+    cache.builds += 1;
+    map
+}
+
+/// The most color strips a tile shows; more collections add a "+n" mark.
+pub const MAX_TILE_STRIPS: usize = 3;
+
+/// Paints an asset's collection colors: strips along the bottom of a tile's `picture`, or dots at
+/// the right end of a list row's name cell (`dots`). Past [`MAX_TILE_STRIPS`] a "+n" follows.
+pub fn paint_member_colors(ui: &egui::Ui, rect: egui::Rect, colors: &[String], dots: bool) {
+    if colors.is_empty() {
+        return;
+    }
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let shown: Vec<egui::Color32> = colors
+        .iter()
+        .filter_map(|name| crate::content_favorites::folder_color(&tokens, name))
+        .take(MAX_TILE_STRIPS)
+        .collect();
+    let more = colors.len().saturating_sub(shown.len());
+    let painter = ui.painter();
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    if dots {
+        let radius = 3.0;
+        let step = radius * 2.5;
+        let mut right = rect.right() - 2.0;
+        if more > 0 {
+            let galley = painter.layout_no_wrap(format!("+{more}"), font, ui.visuals().weak_text_color());
+            right -= galley.size().x;
+            let top = rect.center().y - galley.size().y / 2.0;
+            painter.galley(egui::pos2(right, top), galley, egui::Color32::PLACEHOLDER);
+            right -= 2.0;
+        }
+        let mut x = right - radius;
+        for color in shown.iter().rev() {
+            painter.circle_filled(egui::pos2(x, rect.center().y), radius, *color);
+            x -= step;
+        }
+        return;
+    }
+    let height = 3.0;
+    let gap = 1.0;
+    let mut y = rect.bottom() - 2.0 - height;
+    for color in &shown {
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 2.0, y),
+            egui::pos2(rect.right() - 2.0, y + height),
+        );
+        painter.rect_filled(strip, 1.0, *color);
+        y -= height + gap;
+    }
+    if more > 0 {
+        painter.text(
+            egui::pos2(rect.right() - 3.0, y),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("+{more}"),
+            font,
+            ui.visuals().text_color(),
+        );
+    }
+}
+
 /// Loads the world's library for the open project (the panel and the agent call this first).
 pub fn library(world: &mut World) -> Option<PathBuf> {
     let root = world
@@ -605,6 +945,105 @@ pub fn library(world: &mut World) -> Option<PathBuf> {
     root
 }
 
+/// One collections edit on the undo stack: each changed file's contents before and after. Undo
+/// and redo write the whole file back (read fresh first, like every edit), so one step restores a
+/// create, reparent, recolor, rename or delete exactly.
+#[derive(Debug, Clone)]
+pub struct CollectionsEdit {
+    label: String,
+    files: Vec<(CollectionScope, AssetCollectionsFile, AssetCollectionsFile)>,
+}
+
+impl CollectionsEdit {
+    fn put(&self, world: &mut World, after: bool) {
+        library(world);
+        let mut library = world.resource_mut::<ContentLibrary>();
+        for (scope, before, done) in &self.files {
+            let want = if after { done } else { before };
+            if let Err(e) = library.edit(*scope, |file| {
+                file.clone_from(want);
+                Ok(())
+            }) {
+                tracing::warn!(error = %e, "collections undo could not write the file");
+            }
+        }
+    }
+}
+
+impl crate::command::EditorCommand for CollectionsEdit {
+    fn apply(&mut self, world: &mut World) {
+        self.put(world, true);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        self.put(world, false);
+    }
+
+    fn merge(&mut self, _next: &dyn crate::command::EditorCommand) -> bool {
+        false
+    }
+
+    fn changes_level_state(&self) -> bool {
+        false
+    }
+
+    fn description(&self) -> String {
+        self.label.clone()
+    }
+
+    fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
+        let paths = self
+            .files
+            .iter()
+            .map(|(scope, ..)| match scope {
+                CollectionScope::Shared => SHARED_COLLECTIONS_PATH.to_string(),
+                CollectionScope::Personal => PERSONAL_COLLECTIONS_PATH.to_string(),
+            })
+            .collect();
+        (Vec::new(), paths)
+    }
+}
+
+/// Runs `op` on the world's library and, when it changed a file, records it as one undo step
+/// named `label` (already applied).
+///
+/// # Errors
+///
+/// `collection_no_project` or `op`'s error (nothing is recorded).
+pub fn recorded<R>(
+    world: &mut World,
+    label: &str,
+    op: impl FnOnce(&mut ContentLibrary) -> Result<R, CollectionError>,
+) -> Result<R, CollectionError> {
+    if library(world).is_none() {
+        return Err(CollectionError::new(
+            "collection_no_project",
+            "no project is open",
+        ));
+    }
+    let mut library = world.resource_mut::<ContentLibrary>();
+    library.refresh_all();
+    let before = [library.personal.clone(), library.shared.clone()];
+    let out = op(&mut library)?;
+    let after = [library.personal.clone(), library.shared.clone()];
+    let files: Vec<_> = [CollectionScope::Personal, CollectionScope::Shared]
+        .into_iter()
+        .zip(before.into_iter().zip(after))
+        .filter(|(_, (b, a))| b != a)
+        .map(|(scope, (b, a))| (scope, b, a))
+        .collect();
+    if !files.is_empty() {
+        let mut stack = world.get_resource_or_insert_with(crate::command::UndoStack::new);
+        stack.seal();
+        stack.push(Box::new(CollectionsEdit {
+            label: label.to_string(),
+            files,
+        }));
+        stack.seal();
+    }
+    Ok(out)
+}
+
 /// Adds `paths` (project-relative) to the static collection `name`: what the panel's drop on a
 /// collection does. Returns the toast line.
 pub fn add_paths(world: &mut World, name: &str, paths: &[String]) -> String {
@@ -612,8 +1051,9 @@ pub fn add_paths(world: &mut World, name: &str, paths: &[String]) -> String {
         return "no project is open".to_string();
     };
     let keys: Vec<String> = paths.iter().map(|rel| member_key(&root, rel)).collect();
-    let mut library = world.resource_mut::<ContentLibrary>();
-    match library.add(name, &keys) {
+    match recorded(world, &format!("Add to collection {name}"), |library| {
+        library.add(name, &keys)
+    }) {
         Ok(added) => format!("Added {added} asset(s) to {name}"),
         Err(e) => e.message,
     }
@@ -680,17 +1120,11 @@ pub fn panel_view(
     if let Some(view) = cached {
         return (folders, view);
     }
-    let collection = world
-        .resource::<ContentLibrary>()
-        .find(name, None)
-        .map(|(_, c)| c.clone());
+    let view = world.resource::<ContentLibrary>().view_of(name);
     let mut index = world.resource_mut::<ContentIndex>();
     let _span = tracing::info_span!(target: "regia_editor", "collection_filter").entered();
     index.defer_reads = true;
-    let member_paths = collection
-        .as_ref()
-        .map(|c| members(&mut index, c).paths)
-        .unwrap_or_default();
+    let member_paths = view_members(&mut index, &view).paths;
     let view: Arc<[IndexedAsset]> = if search.trim().is_empty() {
         // Unlike a folder view, blank search includes members in every folder.
         if query.is_none() {
@@ -719,7 +1153,8 @@ pub fn panel_view(
     (folders, view)
 }
 
-fn rpc(error: CollectionError) -> RpcError {
+/// A collection error as a protocol error carrying `data.collection_error`.
+pub(crate) fn rpc(error: CollectionError) -> RpcError {
     let mut rpc = match error.code {
         "collection_not_found" => RpcError::not_found(error.message, "list them with editor.collection_list"),
         "collection_write_failed" => RpcError::internal(error.message),
@@ -767,13 +1202,28 @@ fn paths_param(params: &Value) -> Result<Vec<String>, RpcError> {
         .collect()
 }
 
-fn collection_json(index: &mut ContentIndex, scope: CollectionScope, collection: &AssetCollection) -> Value {
-    let members = members(index, collection);
+fn collection_json(
+    index: &mut ContentIndex,
+    library: &ContentLibrary,
+    scope: CollectionScope,
+    collection: &AssetCollection,
+) -> Value {
+    let members = view_members(index, &library.view_of(&collection.name));
+    let children: Vec<&str> = library
+        .file(scope)
+        .children(&collection.name)
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
     json!({
         "name": collection.name,
         "scope": scope.name(),
         "kind": if collection.is_dynamic() { "dynamic" } else { "static" },
         "query": collection.query,
+        "parent": collection.parent,
+        "children": children,
+        "color": collection.color,
+        "include_children": collection.include_children,
         "count": members.paths.len(),
         "paths": members.paths.iter().take(500).collect::<Vec<_>>(),
         "missing": members.missing,
@@ -795,7 +1245,7 @@ fn collection_list(world: &mut World, params: &Value) -> Result<Value, RpcError>
         {
             continue;
         }
-        out.push(collection_json(&mut index, scope, collection));
+        out.push(collection_json(&mut index, &library, scope, collection));
     }
     if let Some(name) = only
         && out.is_empty()
@@ -809,8 +1259,17 @@ fn collection_list(world: &mut World, params: &Value) -> Result<Value, RpcError>
 fn collection_create(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     need_project(world)?;
     let name = name_param(params)?;
+    let query = str_param(params, "query").map(str::to_string);
+    let parent = str_param(params, "parent").map(str::to_string);
     let scope = match str_param(params, "scope") {
-        None => CollectionScope::Personal,
+        // Without a scope a child goes where its parent is; anything else is personal.
+        None => {
+            library(world);
+            parent
+                .as_deref()
+                .and_then(|parent| world.resource::<ContentLibrary>().find(parent, None))
+                .map_or(CollectionScope::Personal, |(scope, _)| scope)
+        }
         Some(text) => CollectionScope::from_name(text).ok_or_else(|| {
             rpc(CollectionError::new(
                 "collection_bad_params",
@@ -818,11 +1277,10 @@ fn collection_create(world: &mut World, params: &Value) -> Result<Value, RpcErro
             ))
         })?,
     };
-    let query = str_param(params, "query").map(str::to_string);
-    world
-        .resource_mut::<ContentLibrary>()
-        .create(scope, &name, query.as_deref())
-        .map_err(rpc)?;
+    recorded(world, &format!("Create collection {name}"), |library| {
+        library.create_child(scope, &name, query.as_deref(), parent.as_deref())
+    })
+    .map_err(rpc)?;
     collection_list(world, &json!({ "name": name }))
 }
 
@@ -845,15 +1303,19 @@ fn collection_members(world: &mut World, params: &Value, add: bool) -> Result<Va
             keys.push(rel.clone());
         }
     }
-    let changed = {
-        let mut library = world.resource_mut::<ContentLibrary>();
+    let label = if add {
+        "Add to collection"
+    } else {
+        "Remove from collection"
+    };
+    let changed = recorded(world, &format!("{label} {name}"), |library| {
         if add {
             library.add(&name, &keys)
         } else {
             library.remove(&name, &keys)
         }
-        .map_err(rpc)?
-    };
+    })
+    .map_err(rpc)?;
     let mut out = collection_list(world, &json!({ "name": name }))?;
     out[if add { "added" } else { "removed" }] = json!(changed);
     Ok(out)
@@ -871,11 +1333,53 @@ fn collection_remove(world: &mut World, params: &Value) -> Result<Value, RpcErro
 fn collection_delete(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     need_project(world)?;
     let name = name_param(params)?;
-    let scope = world
-        .resource_mut::<ContentLibrary>()
-        .delete(&name)
-        .map_err(rpc)?;
+    let with_children = params.get("children").and_then(Value::as_bool).unwrap_or(false);
+    let scope = recorded(world, &format!("Delete collection {name}"), |library| {
+        library.delete_tree(&name, with_children)
+    })
+    .map_err(rpc)?;
     Ok(json!({ "deleted": name, "scope": scope.name() }))
+}
+
+/// `editor.collection_edit`.
+fn collection_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    need_project(world)?;
+    let name = name_param(params)?;
+    let bad = |what: &str| rpc(CollectionError::new("collection_bad_params", what.to_string()));
+    let text_or_null = |key: &str| -> Result<Option<Option<String>>, RpcError> {
+        match params.get(key) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(Value::String(text)) if text.trim().is_empty() => Ok(Some(None)),
+            Some(Value::String(text)) => Ok(Some(Some(text.trim().to_string()))),
+            Some(_) => Err(bad(&format!("`{key}` is a string or null"))),
+        }
+    };
+    let change = CollectionChange {
+        parent: text_or_null("parent")?,
+        color: text_or_null("color")?,
+        include_children: match params.get("include_children") {
+            None => None,
+            Some(Value::Bool(on)) => Some(*on),
+            Some(_) => return Err(bad("`include_children` is true or false")),
+        },
+        rename: match params.get("rename") {
+            None => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => return Err(bad("`rename` is a string")),
+        },
+    };
+    if change == CollectionChange::default() {
+        return Err(bad(
+            "give at least one of parent, color, include_children, rename",
+        ));
+    }
+    recorded(world, &format!("Edit collection {name}"), |library| {
+        library.change(&name, &change)
+    })
+    .map_err(rpc)?;
+    let shown = change.rename.as_deref().unwrap_or(&name).trim().to_string();
+    collection_list(world, &json!({ "name": shown }))
 }
 
 const NAME: ParamSchema = ParamSchema {
@@ -892,7 +1396,7 @@ const PATHS: ParamSchema = ParamSchema {
     description: "Project-relative asset paths (assets/...).",
 };
 
-const ONE: &str = "{ collections: [{ name, scope, kind, query, count, paths, missing }], errors }";
+const ONE: &str = "{ collections: [{ name, scope, kind, query, parent, children, color, include_children, count, paths, missing }], errors }";
 
 /// The collections' agent surface.
 #[must_use]
@@ -930,7 +1434,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "scope",
                         kind: "string",
                         required: false,
-                        description: "personal (default) or shared.",
+                        description: "personal (default) or shared; a child without one takes its \
+                            parent's scope.",
                     },
                     ParamSchema {
                         name: "query",
@@ -938,6 +1443,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "A Content Browser search (words, type:, tag:, is:, meta:): makes the \
                             collection dynamic.",
+                    },
+                    ParamSchema {
+                        name: "parent",
+                        kind: "string",
+                        required: false,
+                        description: "Create it as a child of this collection (same scope; at most 8 levels).",
                     },
                 ],
                 result: ONE,
@@ -975,13 +1486,63 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.collection_delete",
                 tool: "collection_delete",
-                description: "Deletes a collection. Its assets stay where they are.",
-                params: &[NAME],
+                description: "Deletes a collection (one undo step). Its assets stay where they are; its child \
+                    collections move up to its parent unless `children` is true, which deletes them too.",
+                params: &[
+                    NAME,
+                    ParamSchema {
+                        name: "children",
+                        kind: "boolean",
+                        required: false,
+                        description: "Delete the child collections too (default false: they move up).",
+                    },
+                ],
                 result: "{ deleted, scope }",
                 mutating: true,
                 permission: Permission::Assets,
             },
             collection_delete as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.collection_edit",
+                tool: "collection_edit",
+                description: "Changes a collection as one undo step: `parent` reparents it (same scope only; null \
+                    or \"\" moves it to the top level; a cycle or more than 8 levels is refused), `color` sets a \
+                    theme color token shown on member tiles (null clears it), `include_children` says whether its \
+                    view also lists its child collections' members, `rename` renames it (children follow).",
+                params: &[
+                    NAME,
+                    ParamSchema {
+                        name: "parent",
+                        kind: "string",
+                        required: false,
+                        description: "The new parent collection, or null for the top level.",
+                    },
+                    ParamSchema {
+                        name: "color",
+                        kind: "string",
+                        required: false,
+                        description: "A theme color token (signal, warn, error, strong, muted), or null for none.",
+                    },
+                    ParamSchema {
+                        name: "include_children",
+                        kind: "boolean",
+                        required: false,
+                        description: "Whether the collection's view includes its children's members.",
+                    },
+                    ParamSchema {
+                        name: "rename",
+                        kind: "string",
+                        required: false,
+                        description: "A new name (unique across both scopes).",
+                    },
+                ],
+                result: ONE,
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            collection_edit as Handler,
         ),
     ]
 }
@@ -1384,7 +1945,11 @@ mod tests {
         let config = regia_test_utils::unique_temp_dir("collections_personal_unreadable_cfg");
         let old = legacy_personal_path(&config, &root);
         std::fs::create_dir_all(old.parent().expect("parent")).expect("dirs");
-        let newer = b"(format_version: 2, collections: [(name: \"Future\")], unknown_field: 3)";
+        let newer = format!(
+            "(format_version: {}, collections: [(name: \"Future\")], unknown_field: 3)",
+            regia_asset::asset_collections::ASSET_COLLECTIONS_FORMAT_VERSION + 1
+        );
+        let newer = newer.as_bytes();
         regia_test_utils::write_atomic(&old, newer).expect("old file");
         let err = migrate_legacy_personal(&config, &root).expect_err("not moved");
         assert!(err.contains("not moved"), "{err}");
@@ -1474,6 +2039,218 @@ mod tests {
             .filter_map(|c| c["name"].as_str())
             .collect();
         assert_eq!(names, ["Team"], "the failed collection is not listed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn listed_paths(world: &mut World, name: &str) -> Vec<String> {
+        let listed = collection_list(world, &json!({ "name": name })).expect("list");
+        listed["collections"][0]["paths"]
+            .as_array()
+            .expect("paths")
+            .iter()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn a_parent_view_includes_its_children_until_toggled_off() {
+        let root = project("collections_nested_view");
+        let config = regia_test_utils::unique_temp_dir("collections_nested_view_cfg");
+        let mut world = world_for(&root, Some(&config));
+        collection_create(&mut world, &json!({ "name": "Props" })).expect("parent");
+        let child =
+            collection_create(&mut world, &json!({ "name": "Rocks", "parent": "props" })).expect("child");
+        assert_eq!(child["collections"][0]["parent"], "Props", "{child}");
+        collection_add(
+            &mut world,
+            &json!({ "name": "Props", "paths": ["assets/tex/moss.png"] }),
+        )
+        .expect("add");
+        collection_add(
+            &mut world,
+            &json!({ "name": "Rocks", "paths": ["assets/props/rock.glb"] }),
+        )
+        .expect("add");
+        assert_eq!(
+            listed_paths(&mut world, "Props"),
+            ["assets/props/rock.glb", "assets/tex/moss.png"]
+        );
+        let parent = collection_list(&mut world, &json!({ "name": "Props" })).expect("list");
+        assert_eq!(parent["collections"][0]["children"], json!(["Rocks"]));
+        collection_edit(&mut world, &json!({ "name": "Props", "include_children": false })).expect("toggle");
+        assert_eq!(listed_paths(&mut world, "Props"), ["assets/tex/moss.png"]);
+        // Storage keeps only direct members.
+        let text = std::fs::read_to_string(personal_path(&root)).expect("personal");
+        let file = AssetCollectionsFile::from_ron(&text).expect("v2");
+        assert_eq!(file.find("Props").map(|c| c.assets.len()), Some(1));
+        assert_eq!(file.find("Props").map(|c| c.include_children), Some(false));
+        // The panel's view follows the toggle too.
+        collection_edit(&mut world, &json!({ "name": "Props", "include_children": true })).expect("toggle");
+        let state = ContentBrowserState {
+            project_root: Some(root.clone()),
+            ..Default::default()
+        };
+        assert_eq!(panel_view(&mut world, &state, "Props").1.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn a_cycle_or_mixed_scopes_is_refused_and_delete_moves_children_up() {
+        let root = project("collections_tree_rules");
+        let mut world = world_for(&root, None);
+        collection_create(&mut world, &json!({ "name": "A" })).expect("a");
+        collection_create(&mut world, &json!({ "name": "B", "parent": "A" })).expect("b");
+        collection_create(&mut world, &json!({ "name": "C", "parent": "B" })).expect("c");
+        let cycle = collection_edit(&mut world, &json!({ "name": "A", "parent": "C" })).expect_err("cycle");
+        assert_eq!(code(&cycle), Some("collection_cycle"), "{cycle:?}");
+        let own = collection_edit(&mut world, &json!({ "name": "A", "parent": "A" })).expect_err("self");
+        assert_eq!(code(&own), Some("collection_cycle"));
+        collection_create(&mut world, &json!({ "name": "Team", "scope": "shared" })).expect("shared");
+        let mixed = collection_create(
+            &mut world,
+            &json!({ "name": "Mine", "scope": "personal", "parent": "Team" }),
+        )
+        .expect_err("mixed");
+        assert_eq!(code(&mixed), Some("collection_mixed_scopes"), "{mixed:?}");
+        let mixed =
+            collection_edit(&mut world, &json!({ "name": "B", "parent": "Team" })).expect_err("mixed");
+        assert_eq!(code(&mixed), Some("collection_mixed_scopes"));
+        // Deleting B moves C up to A; deleting A with its children removes the rest.
+        collection_delete(&mut world, &json!({ "name": "B" })).expect("delete");
+        let c = collection_list(&mut world, &json!({ "name": "C" })).expect("c");
+        assert_eq!(c["collections"][0]["parent"], "A", "{c}");
+        collection_delete(&mut world, &json!({ "name": "A", "children": true })).expect("delete tree");
+        let rest = collection_list(&mut world, &json!({})).expect("list");
+        let names: Vec<&str> = rest["collections"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(names, ["Team"]);
+        // Moving to the top level, and the depth limit.
+        let mut parent: Option<String> = None;
+        for depth in 1..=regia_asset::asset_collections::MAX_COLLECTION_DEPTH {
+            let name = format!("D{depth}");
+            let mut params = json!({ "name": name });
+            if let Some(parent) = &parent {
+                params["parent"] = json!(parent);
+            }
+            collection_create(&mut world, &params).expect("within the limit");
+            parent = Some(name);
+        }
+        let deep = collection_create(&mut world, &json!({ "name": "Too deep", "parent": parent }))
+            .expect_err("deep");
+        assert_eq!(code(&deep), Some("collection_too_deep"), "{deep:?}");
+        let top = collection_edit(&mut world, &json!({ "name": "D2", "parent": null })).expect("top level");
+        assert_eq!(top["collections"][0]["parent"], Value::Null, "{top}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_collection_edit_is_one_undo_step() {
+        let root = project("collections_undo");
+        let mut world = world_for(&root, None);
+        collection_create(&mut world, &json!({ "name": "Props" })).expect("create");
+        collection_create(&mut world, &json!({ "name": "Rocks", "parent": "Props" })).expect("child");
+        collection_edit(&mut world, &json!({ "name": "Rocks", "color": "signal" })).expect("color");
+        collection_edit(&mut world, &json!({ "name": "Rocks", "rename": "Stones" })).expect("rename");
+        collection_edit(&mut world, &json!({ "name": "Stones", "parent": null })).expect("reparent");
+        collection_delete(&mut world, &json!({ "name": "Props" })).expect("delete");
+        let descriptions = world.resource::<crate::command::UndoStack>().undo_descriptions();
+        assert_eq!(descriptions.len(), 6, "{descriptions:?}");
+        let names = |world: &mut World| -> Vec<(String, Value, Value)> {
+            let listed = collection_list(world, &json!({})).expect("list");
+            listed["collections"]
+                .as_array()
+                .expect("list")
+                .iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap_or("").to_string(),
+                        c["parent"].clone(),
+                        c["color"].clone(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(&mut world),
+            [("Stones".to_string(), Value::Null, json!("signal"))]
+        );
+        assert!(crate::command::undo_world(&mut world), "undo delete");
+        assert_eq!(names(&mut world).len(), 2);
+        assert!(crate::command::undo_world(&mut world), "undo reparent");
+        assert_eq!(names(&mut world)[1].1, json!("Props"));
+        assert!(crate::command::undo_world(&mut world), "undo rename");
+        assert_eq!(names(&mut world)[1].0, "Rocks");
+        assert!(crate::command::undo_world(&mut world), "undo color");
+        assert_eq!(names(&mut world)[1].2, Value::Null);
+        assert!(crate::command::redo_world(&mut world), "redo color");
+        assert_eq!(names(&mut world)[1].2, json!("signal"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_collection_color_is_saved_and_reaches_member_tiles() {
+        let root = project("collections_color");
+        let config = regia_test_utils::unique_temp_dir("collections_color_cfg");
+        let mut world = world_for(&root, Some(&config));
+        collection_create(&mut world, &json!({ "name": "Hero", "scope": "shared" })).expect("create");
+        collection_add(
+            &mut world,
+            &json!({ "name": "Hero", "paths": ["assets/props/rock.glb"] }),
+        )
+        .expect("add");
+        let bad =
+            collection_edit(&mut world, &json!({ "name": "Hero", "color": "Bad Color!" })).expect_err("bad");
+        assert_eq!(code(&bad), Some("collection_bad_color"), "{bad:?}");
+        collection_edit(&mut world, &json!({ "name": "Hero", "color": "warn" })).expect("color");
+        collection_create(&mut world, &json!({ "name": "Moving", "query": "type:mesh" })).expect("dynamic");
+        collection_edit(&mut world, &json!({ "name": "Moving", "color": "signal" })).expect("dynamic color");
+        let colors = member_colors(&mut world);
+        assert_eq!(
+            colors.get("assets/props/rock.glb").map(Vec::as_slice),
+            Some(&["signal".to_string(), "warn".to_string()][..]),
+            "personal first, then shared"
+        );
+        assert!(!colors.contains_key("assets/tex/moss.png"));
+        let builds = world.resource::<MemberColors>().builds;
+        member_colors(&mut world);
+        assert_eq!(
+            world.resource::<MemberColors>().builds,
+            builds,
+            "an idle frame rebuilds nothing"
+        );
+        // A fresh editor (a restart) reads the colors back from the files.
+        let mut again = world_for(&root, Some(&config));
+        let listed = collection_list(&mut again, &json!({ "name": "Hero" })).expect("list");
+        assert_eq!(listed["collections"][0]["color"], "warn");
+        let shared = std::fs::read_to_string(root.join(SHARED_COLLECTIONS_PATH)).expect("shared");
+        assert!(
+            shared.contains("format_version: 2") && shared.contains("color: Some(\"warn\")"),
+            "{shared}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn an_old_flat_file_loads_and_is_written_back_as_v2() {
+        let root = project("collections_v1_file");
+        std::fs::create_dir_all(root.join("config")).expect("config");
+        regia_test_utils::write_atomic(
+            &root.join(SHARED_COLLECTIONS_PATH),
+            b"(format_version: 1, collections: [(name: \"Team\", assets: [\"assets/tex/moss.png\"])])",
+        )
+        .expect("v1");
+        let mut world = world_for(&root, None);
+        assert_eq!(listed_paths(&mut world, "Team"), ["assets/tex/moss.png"]);
+        collection_create(&mut world, &json!({ "name": "Sub", "parent": "Team" })).expect("child");
+        let text = std::fs::read_to_string(root.join(SHARED_COLLECTIONS_PATH)).expect("shared");
+        let file = AssetCollectionsFile::from_ron(&text).expect("now v2");
+        assert_eq!(file.find("Sub").and_then(|c| c.parent.as_deref()), Some("Team"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

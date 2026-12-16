@@ -607,11 +607,13 @@ struct CloudGpu {
     cirrus_shear: [f32; 4],
     /// [`crate::CloudLook::cirrus_crisp_row`]: crisp amount, sheet samples per texel (ADR-1516).
     cirrus_crisp: [f32; 4],
+    /// [`crate::cloud_fix_row`]: x = the delta-scaled shadow's depth scale, 0 when off (ADR-3252).
+    fix: [f32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<SkyGpu>() == 544);
 const _: () = assert!(std::mem::size_of::<FogGpu>() == 1264);
-const _: () = assert!(std::mem::size_of::<CloudGpu>() == 624);
+const _: () = assert!(std::mem::size_of::<CloudGpu>() == 640);
 
 struct Tex {
     texture: wgpu::Texture,
@@ -1187,12 +1189,14 @@ impl OutdoorState {
         let density = settings.density.max(0.0);
         let scalar = map_key
             ^ u64::from(density.to_bits()).rotate_left(17)
-            ^ u64::from(thickness.to_bits()).rotate_left(29);
+            ^ u64::from(thickness.to_bits()).rotate_left(29)
+            ^ two_stream_key(&settings, self.params.planet.ground_albedo);
         if let Some((cached, factor)) = self.overcast_cache
             && cached == scalar
         {
             return factor;
         }
+        let mut map_built = None;
         let terms = if let Some((cached, mean_cover, profile)) = self.overcast_terms
             && cached == map_key
         {
@@ -1204,9 +1208,23 @@ impl OutdoorState {
             };
             let terms = overcast_map_terms(&settings, &map);
             self.overcast_terms = Some((map_key, terms.mean_cover, terms.profile));
+            map_built = Some(map);
             terms
         };
-        let factor = overcast_factor_from_terms(&settings, terms);
+        let factor = if settings.two_stream_sky {
+            // The two-stream keep is a mean over the map's columns, not a function of the
+            // cached terms: it reads the map itself.
+            let map = match map_built {
+                Some(map) => map,
+                None => match self.weather_field() {
+                    Some(field) => field.weather_map(&settings),
+                    None => build_weather_map(&settings),
+                },
+            };
+            crate::clouds::cloud_sky_overcast(&settings, &map, luminance_of(self.params.planet.ground_albedo))
+        } else {
+            overcast_factor_from_terms(&settings, terms)
+        };
         self.overcast_cache = Some((scalar, factor));
         factor
     }
@@ -1662,7 +1680,7 @@ impl OutdoorState {
     /// Frame warms: builds every pipeline the frame path's outdoor composite can draw into
     /// `format` (the frame's HDR target): the sky and aerial perspective, and the froxel fog
     /// and the clouds where the profile has them, whatever the current map shows. A map
-    /// loaded after the warm with clouds or fog the warm frame's map did not have (DO27's
+    /// loaded after the warm with clouds or fog the warm frame's map did not have (a partner game's
     /// second map, v0.1.11: `cached_pipe` on its first frame) compiles nothing then. Returns
     /// the pipelines asked for (built now or already on the device).
     pub(crate) fn prewarm(
@@ -2552,6 +2570,20 @@ impl OutdoorState {
     }
 }
 
+/// The two-stream sky switch and the ground albedo it reads, for the overcast cache key
+/// (ADR-3252); 0 with the switch off, so the key is what it was.
+fn two_stream_key(settings: &CloudSettings, ground_albedo: [f32; 3]) -> u64 {
+    if !settings.two_stream_sky {
+        return 0;
+    }
+    0x3252_0000_0000_0001 ^ u64::from(luminance_of(ground_albedo).to_bits()).rotate_left(53)
+}
+
+/// Rec. 709 luminance of a linear colour.
+fn luminance_of(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
 /// Hash of what the cloud transmittance map's content depends on, except the wind (its drift is
 /// checked frame to frame: a jump of a texel marches the whole map), the weather values a
 /// transition moves (coverage, type, density: the band refresh follows them, and a weather cut
@@ -2570,6 +2602,10 @@ fn cloud_map_key(settings: &CloudSettings, cone_light: bool) -> u64 {
         u32::from(cone_light),
     ];
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    // The delta-scaled shadow (ADR-3252) re-marches the map; off leaves the key as it was.
+    if settings.delta_scaled_shadow {
+        h = h.rotate_left(7) ^ 0x3252;
+    }
     for w in words {
         for b in w.to_le_bytes() {
             h ^= u64::from(b);
@@ -2614,6 +2650,8 @@ fn cloud_map_uniform(
     gpu.temporal = [start[0] as f32, start[1] as f32, size as f32, texel_m];
     // The map marches the same density as the view (erosion and breakup, ADR-1408).
     gpu.look = settings.look.look_row();
+    // The delta-scaled shadow switch (ADR-3252; 0 when off).
+    gpu.fix = crate::clouds::cloud_fix_row(settings);
     if cone_light {
         gpu.light = [
             CLOUD_CURL_STRENGTH * settings.detail_scale_m.max(1.0),
@@ -2901,6 +2939,7 @@ fn cloud_uniform(
         cirrus_fiber: settings.look.cirrus_fiber_row(),
         cirrus_shear: settings.look.cirrus_shear_row(),
         cirrus_crisp: settings.look.cirrus_crisp_row(),
+        fix: crate::clouds::cloud_fix_row(settings),
     }
 }
 
@@ -5430,7 +5469,8 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
             CloudGpu {
                 inv_view_proj, sun, sun_color, layer, wind, shape, camera, ambient_top, ambient_bottom, draw,
                 targets => target, hdr, ray_from_clip, history_view_proj, temporal, reproject, sun_bottom, sun_top,
-                light, stale, look, cirrus, cirrus_sun, cirrus_dir, cirrus_fiber, cirrus_shear, cirrus_crisp
+                light, stale, look, cirrus, cirrus_sun, cirrus_dir, cirrus_fiber, cirrus_shear, cirrus_crisp,
+                fix
             }
         ),
     ]
@@ -5616,6 +5656,36 @@ mod tests {
             "after density 0 ({zero}): {got}, fresh {want}"
         );
         assert!(want > zero, "an opaque deck {want} over a clear one {zero}");
+    }
+
+    /// With `two_stream_sky` the factor is the two-stream one over the frame's weather map and the
+    /// planet's ground albedo; off, it is the ADR-321 factor bit for bit. A toggle does not reuse
+    /// the other model's cached factor.
+    #[test]
+    fn the_two_stream_switch_picks_the_overcast_model_and_its_cache_entry() {
+        let mut params = small_overcast(0.5, 1_500.0, 2_500.0, false);
+        let map = build_weather_map(&params.clouds);
+        let mut state = OutdoorState::default();
+        state.set_params(params.clone());
+        let off = state.layer_overcast();
+        let adr321 = crate::clouds::cloud_overcast_factor(&params.clouds, &map);
+        assert_eq!(off.to_bits(), adr321.to_bits(), "off {off}, ADR-321 {adr321}");
+
+        params.clouds.two_stream_sky = true;
+        state.set_params(params.clone());
+        let on = state.layer_overcast();
+        let albedo = luminance_of(params.planet.ground_albedo);
+        let want = crate::clouds::cloud_sky_overcast(&params.clouds, &map, albedo);
+        assert_eq!(on.to_bits(), want.to_bits(), "on {on}, two-stream {want}");
+        assert_ne!(
+            on.to_bits(),
+            off.to_bits(),
+            "the models differ on this layer: {on}"
+        );
+
+        params.clouds.two_stream_sky = false;
+        state.set_params(params);
+        assert_eq!(state.layer_overcast().to_bits(), off.to_bits());
     }
 
     /// Altitude is not an input of the weather RGBA. Two frames that differ only there must not

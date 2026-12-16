@@ -9,7 +9,7 @@
 // Medium = Desktop High at 0.67 scale + Balanced lighting,
 // High = Desktop High, Ultra = Desktop Ultra, Deck, MobileHigh, MobileLow.
 //
-// Evidence: Measured(...) rows were run with `cargo xtask bench-do27` (DO27's Bore Twelve and
+// Evidence: Measured(...) rows were run with `cargo xtask bench-partner` (a partner game's Bore Twelve and
 // Switchbacks, 3 path segments, 1800 frames after warm-up; GPU frame p50/p95 in ms). ByClass(...)
 // rows are table-by-class, NOT measured: the tier of the nearest measured row, scaled by public
 // relative raster performance. Guess(...) rows (phones) have no measured neighbour. The first
@@ -51,7 +51,7 @@
             device_ids: [0x163f, 0x1435],
             any: ["vangogh", "sephiroth", "custom gpu 0405", "custom gpu 0932"],
             tier: Deck,
-            evidence: Measured("Steam Deck LCD (SteamOS 3.8.16, Mesa 26.0 RADV VANGOGH, Plasma Wayland, wall power, 2026-10-14 device-runs): vfx_lab --deck-check, Deck preset, 5 min at the 40 fps cap: 11955 frames, p50 24.99 / p95 27.26 / p99 29.09 ms, 0.52 % missed deadlines, GPU frame mean 10.3 / max 13.8 ms (forward 3.5, post 2.7, taau 1.5, shadows 1.0, ssao 0.7, contact shadows 0.8), peak 53 C. Uncapped: 46 fps, GPU 10.0 ms. Lab scene, not a DO27 map"),
+            evidence: Measured("Steam Deck LCD (SteamOS 3.8.16, Mesa 26.0 RADV VANGOGH, Plasma Wayland, wall power, 2026-10-14 device-runs): vfx_lab --deck-check, Deck preset, 5 min at the 40 fps cap: 11955 frames, p50 24.99 / p95 27.26 / p99 29.09 ms, 0.52 % missed deadlines, GPU frame mean 10.3 / max 13.8 ms (forward 3.5, post 2.7, taau 1.5, shadows 1.0, ssao 0.7, contact shadows 0.8), peak 53 C. Uncapped: 46 fps, GPU 10.0 ms. Lab scene, not a partner map"),
         ),
 
         // ---- NVIDIA laptops (before the desktop rows: same model numbers, far less power) -----
@@ -93,7 +93,7 @@
             vendor: Some(0x10de),
             any: ["rtx 5090", "rtx 5080"],
             tier: Ultra,
-            evidence: Measured("RTX 5080 (the test machine, 2026-10-09 do27-perf): Ultra 1440p GPU p50 5.05 / 6.53, p95 5.68 / 7.90; Ultra 4K p95 12.03 / 15.92. RTX 5090 (gpu-farm4 0351 sweep): High 1440p 3.32 / 2.88"),
+            evidence: Measured("RTX 5080 (the test machine, 2026-10-09 partner-perf): Ultra 1440p GPU p50 5.05 / 6.53, p95 5.68 / 7.90; Ultra 4K p95 12.03 / 15.92. RTX 5090 (gpu-farm4 0351 sweep): High 1440p 3.32 / 2.88"),
         ),
         (
             id: "nvidia_rtx_4090_4080_5070ti",

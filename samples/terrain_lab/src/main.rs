@@ -4,7 +4,7 @@
 //! same function the lavapipe golden compares.
 //!
 //! ```text
-//! cargo run -p terrain_lab -- docs/evidence/do27-gaps/terrain_fog_on_noon.png --fog --sun noon
+//! cargo run -p terrain_lab -- docs/evidence/terrain-gaps/terrain_fog_on_noon.png --fog --sun noon
 //! cargo run -p terrain_lab -- docs/evidence/terrain-photoreal/mid_noon.png --photoreal --camera mid --sun noon
 //! cargo run -p terrain_lab -- --photoreal --metrics docs/evidence/terrain-photoreal/metrics.md
 //! ```
@@ -84,17 +84,17 @@ fn output_path(args: &[String]) -> String {
 }
 
 mod chase;
-mod do27_look;
 mod foliage_wind;
+mod partner_look;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--do27-chase") {
+    if args.iter().any(|a| a == "--partner-chase") {
         chase::run(&args);
         return;
     }
-    if args.iter().any(|a| a == "--do27-look") {
-        do27_look::run(&args);
+    if args.iter().any(|a| a == "--partner-look") {
+        partner_look::run(&args);
         return;
     }
     if args.iter().any(|a| a == "--foliage-wind") {
@@ -173,10 +173,10 @@ fn main() {
 // Photoreal lane
 // ---------------------------------------------------------------------------
 
-/// Shared DO27 extent. The 256² sim and the 4096² visual cover the same 1280 m.
-const DO27_WORLD_M: f32 = 1280.0;
-const DO27_HEIGHT_SCALE: f32 = 220.0;
-const DO27_HEIGHT_OFFSET: f32 = -20.0;
+/// Shared a partner game extent. The 256² sim and the 4096² visual cover the same 1280 m.
+const PARTNER_WORLD_M: f32 = 1280.0;
+const PARTNER_HEIGHT_SCALE: f32 = 220.0;
+const PARTNER_HEIGHT_OFFSET: f32 = -20.0;
 
 /// Eroded 256² simulation grid over 1280 m. Regia Engine does not resample this grid.
 ///
@@ -190,8 +190,8 @@ fn eroded_sim() -> TerrainMap {
     let mut mountain_mask = Vec::with_capacity((n * n) as usize);
     for row in 0..n {
         for col in 0..n {
-            let x = col as f32 / (n - 1) as f32 * DO27_WORLD_M - DO27_WORLD_M * 0.5;
-            let z = row as f32 / (n - 1) as f32 * DO27_WORLD_M - DO27_WORLD_M * 0.5;
+            let x = col as f32 / (n - 1) as f32 * PARTNER_WORLD_M - PARTNER_WORLD_M * 0.5;
+            let z = row as f32 / (n - 1) as f32 * PARTNER_WORLD_M - PARTNER_WORLD_M * 0.5;
             let valley =
                 6.0 + 5.0 * (x * 0.007).sin() * (z * 0.005).cos() + 3.0 * (x * 0.013 + z * 0.009).sin();
             // Mountains rise from ~190 m out from the valley centre to full relief by ~460 m.
@@ -226,8 +226,15 @@ fn eroded_sim() -> TerrainMap {
     }
     // Talus 6 m per 5 m cell (~50°): only knife crests move; slopes stay steep.
     thermal_erode(&mut heights, n, 6.0, 0.5, 12);
-    TerrainMap::from_heights(n, n, heights, DO27_WORLD_M, DO27_HEIGHT_SCALE, DO27_HEIGHT_OFFSET)
-        .expect("256² sim")
+    TerrainMap::from_heights(
+        n,
+        n,
+        heights,
+        PARTNER_WORLD_M,
+        PARTNER_HEIGHT_SCALE,
+        PARTNER_HEIGHT_OFFSET,
+    )
+    .expect("256² sim")
 }
 
 /// Catmull-Rom bicubic height at world XZ over the map's sample grid (border-clamped).
@@ -288,8 +295,8 @@ fn photoreal_pair() -> (TerrainMap, TerrainMap) {
     let mut heights = Vec::with_capacity((n * n) as usize);
     for row in 0..n {
         for col in 0..n {
-            let x = col as f32 / (n - 1) as f32 * DO27_WORLD_M - DO27_WORLD_M * 0.5;
-            let z = row as f32 / (n - 1) as f32 * DO27_WORLD_M - DO27_WORLD_M * 0.5;
+            let x = col as f32 / (n - 1) as f32 * PARTNER_WORLD_M - PARTNER_WORLD_M * 0.5;
+            let z = row as f32 / (n - 1) as f32 * PARTNER_WORLD_M - PARTNER_WORLD_M * 0.5;
             // Catmull-Rom over the sim grid: the 4096² surface is smooth (C1) where the
             // bilinear sim surface is creased every 5 m cell. Driveable ground differs from
             // the bilinear sim by centimetres; steep eroded slopes by up to a few metres.
@@ -312,8 +319,15 @@ fn photoreal_pair() -> (TerrainMap, TerrainMap) {
             heights.push(h);
         }
     }
-    let visual = TerrainMap::from_heights(n, n, heights, DO27_WORLD_M, DO27_HEIGHT_SCALE, DO27_HEIGHT_OFFSET)
-        .expect("4096² visual");
+    let visual = TerrainMap::from_heights(
+        n,
+        n,
+        heights,
+        PARTNER_WORLD_M,
+        PARTNER_HEIGHT_SCALE,
+        PARTNER_HEIGHT_OFFSET,
+    )
+    .expect("4096² visual");
     (visual, sim)
 }
 
@@ -348,7 +362,7 @@ fn photoreal_layers() -> TerrainLayers {
 
 fn photoreal_params() -> MaterialParams {
     MaterialParams {
-        macro_world_size: DO27_WORLD_M,
+        macro_world_size: PARTNER_WORLD_M,
         macro_strength: 0.65,
         macro_normal_strength: 0.3,
         anti_tiling_cell: 1.6,

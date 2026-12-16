@@ -232,6 +232,40 @@ pub(crate) fn pipeline_warm(world: &mut World, params: &Value) -> Result<Value, 
             "idle": bg.is_idle(),
         });
     }
+    // Automatic mid-play frame-key deferral state per view (KI-RN-018, ADR-14739).
+    if let Some(deferral) = world.get_resource::<regia_render::FrameKeyDeferral>() {
+        let settings_json = |s: regia_render::DeferredFrameSettings| {
+            json!({
+                "format": format!("{:?}", s.format),
+                "msaa_samples": s.msaa_samples,
+                "hdr_target": format!("{:?}", s.hdr_target),
+                "forward_lite": format!("{:?}", s.forward_lite),
+                "sun_shadow_trace": format!("{:?}", s.sun_shadow_trace),
+                "many_light_sampling": s.many_light_sampling,
+            })
+        };
+        let views: Vec<Value> = deferral
+            .all_statuses()
+            .into_iter()
+            .map(|status| {
+                json!({
+                    "view": status.view.label(),
+                    "generation": status.generation,
+                    "pending": status.pending,
+                    "requested": status.requested.map(settings_json),
+                    "applied": status.applied.map(settings_json),
+                    "last_error": status.last_error,
+                    "adopted_count": status.adopted_count,
+                    "discarded_count": status.discarded_count,
+                })
+            })
+            .collect();
+        value["frame_key_deferral"] = json!({
+            "enabled": deferral.is_enabled(),
+            "pending": deferral.is_any_pending(),
+            "views": views,
+        });
+    }
     Ok(value)
 }
 
@@ -1121,7 +1155,7 @@ mod tests {
         assert_eq!(v["scope"], "full");
         assert_eq!(v["future_variants"], "off");
         world.resource_mut::<regia_render::SceneReadiness>().prepare_with(
-            "partner",
+            "partner-game",
             regia_render::ScenePrepareOptions {
                 max_empty_rounds: 3,
                 ..regia_render::ScenePrepareOptions::ACTIVE_FRAME
@@ -1152,7 +1186,7 @@ mod tests {
         }
     }
 
-    /// (d) of the DO27 first-frame-stall brief (ADR-7883): `render.scene_ready` walks idle ->
+    /// (d) of the partner game first-frame-stall brief (ADR-7883): `render.scene_ready` walks idle ->
     /// preparing -> presented through the dispatcher, with the render path's systems (headless:
     /// the first renderable tick is presented) and one `SceneReady` message.
     #[test]
@@ -1448,5 +1482,25 @@ mod tests {
         assert!(!offscreen_warm_busy(&world));
         advance_offscreen_warm(&mut world);
         assert!(world.get_resource::<OffscreenWarmState>().is_none());
+    }
+
+    /// ADR-14739: `render.pipeline_warm` reports `frame_key_deferral` state when installed.
+    #[test]
+    fn pipeline_warm_reports_frame_key_deferral_state() {
+        let mut world = World::new();
+        world.insert_resource(regia_app::Time::default());
+        world.insert_resource(regia_render::PipelineWarmQueue::new(1));
+        world.insert_resource(regia_render::FrameKeyDeferral::new());
+        let v = crate::dispatch::call_in_process(&mut world, "render.pipeline_warm", json!({}))
+            .expect("synchronous method")
+            .expect("render.pipeline_warm");
+        assert_eq!(
+            v["frame_key_deferral"],
+            json!({
+                "enabled": true,
+                "pending": false,
+                "views": [],
+            })
+        );
     }
 }

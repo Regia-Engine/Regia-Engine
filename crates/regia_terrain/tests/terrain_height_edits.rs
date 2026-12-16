@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! DO27 contract § 7.4 acceptance (spec 25 § 7.11 style; ADR-7585): 20 crater edits over 200
+//! partner contract § 7.4 acceptance (spec 25 § 7.11 style; ADR-7585): 20 crater edits over 200
 //! fixed steps, pushed through `TerrainHeightEdits` in integer millimetres, on a synthetic map
-//! on lavapipe (no DO27 data).
+//! on lavapipe (no partner data).
 //!
 //! Checked per step, by counters and the CPU mirror of the vertex shader, never by wall clock:
 //! - no step applies more samples than the patch budget;

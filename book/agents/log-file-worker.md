@@ -67,8 +67,9 @@ flush guard. Options take effect only on the first initialization, when `config.
 
 Use `flush_within(timeout)` off the frame thread before exiting; false means the queue could
 not accept the barrier within the deadline, the disk failed, or the timeout expired. Success drains earlier accepted
-events and summaries through OS writes; it does not override the sync throttle. No destructor can
-save queued events after an abrupt kill. The synchronous `FileSink` remains available when a host
+events and summaries through OS writes; it does not override the sync throttle. `init` registers a C-runtime exit hook that runs `regia_core::log::flush()`, so `std::process::exit` keeps
+the queued tail on Linux, Android, macOS and iOS; Windows `process::exit` skips that hook, so call `flush()` first there.
+No destructor can save queued events after an abrupt kill. The synchronous `FileSink` remains available when a host
 explicitly requires per-event write-through. Both sinks lease their session files while allowing external readers (Windows uses a sharing-mode
 lease; Unix uses an advisory lock), so retention
 preserves other live sessions, even if that means exceeding the requested retention cap.

@@ -392,6 +392,42 @@ pub fn validate_brush(brush: &Brush) -> Result<(), TerrainEditError> {
         {
             return bad("ramp (start, end and values must be finite)");
         }
+        brush::BrushMode::ThermalErosion { talus, iterations } => {
+            if !talus.is_finite() || !(0.0..=brush::erosion::MAX_THERMAL_TALUS).contains(&talus) {
+                return bad("talus (0..=100)");
+            }
+            if iterations == 0 || iterations > brush::erosion::MAX_EROSION_ITERATIONS {
+                return bad("iterations (1..=64)");
+            }
+            if brush.target != BrushTarget::Height {
+                return bad("erosion applies to heights only");
+            }
+        }
+        brush::BrushMode::HydraulicErosion {
+            iterations,
+            rain,
+            sediment,
+            ..
+        } => {
+            if iterations == 0 || iterations > brush::erosion::MAX_EROSION_ITERATIONS {
+                return bad("iterations (1..=64)");
+            }
+            if !rain.is_finite()
+                || !(brush::erosion::MIN_HYDRAULIC_FACTOR..=brush::erosion::MAX_HYDRAULIC_FACTOR)
+                    .contains(&rain)
+            {
+                return bad("rain (0.01..=10)");
+            }
+            if !sediment.is_finite()
+                || !(brush::erosion::MIN_HYDRAULIC_FACTOR..=brush::erosion::MAX_HYDRAULIC_FACTOR)
+                    .contains(&sediment)
+            {
+                return bad("sediment (0.01..=10)");
+            }
+            if brush.target != BrushTarget::Height {
+                return bad("erosion applies to heights only");
+            }
+        }
         _ => {}
     }
     if !(0.0..=1.0).contains(&brush.hardness) {
@@ -440,6 +476,22 @@ pub fn apply_stroke(
     brush: &Brush,
     path: &[Vec2],
 ) -> Result<StrokeUndo, TerrainEditError> {
+    apply_stroke_masked(terrain, paint, edits, brush, path, None)
+}
+
+/// [`apply_stroke`] limited by an optional per-sample [`brush::RegionMask`].
+///
+/// # Errors
+///
+/// [`TerrainEditError`] for a bad path, brush or layer.
+pub fn apply_stroke_masked(
+    terrain: &mut Terrain,
+    paint: Option<&mut TerrainPaint>,
+    edits: &mut TerrainEdits,
+    brush: &Brush,
+    path: &[Vec2],
+    mask: Option<std::sync::Arc<brush::RegionMask>>,
+) -> Result<StrokeUndo, TerrainEditError> {
     let _span = tracing::info_span!(target: "regia_terrain", "terrain.apply_stroke").entered();
     if path.is_empty() || path.iter().any(|p| !p.is_finite()) {
         return Err(TerrainEditError::BadPath);
@@ -447,7 +499,7 @@ pub fn apply_stroke(
     validate_brush(brush)?;
     match brush.target {
         BrushTarget::Height => {
-            let record = brush::stroke_heights(&mut terrain.map, brush, path, EDIT_CELL_SIZE);
+            let record = brush::stroke_heights_masked(&mut terrain.map, brush, path, EDIT_CELL_SIZE, mask);
             edits.note(&terrain.map, &mut terrain.minmax, record.dirty, &record.tiles);
             Ok(StrokeUndo::Height(record))
         }
@@ -468,7 +520,7 @@ pub fn apply_stroke(
                 return Err(TerrainEditError::NoSuchLayer { layer, layers });
             };
             let scale = brush::map_scale(map);
-            let mut stroke = BrushStroke::<u8>::new(*brush, EDIT_CELL_SIZE);
+            let mut stroke = BrushStroke::<u8>::with_mask(*brush, EDIT_CELL_SIZE, mask);
             let mut prev: Option<Vec2> = None;
             for p in path {
                 let s = brush::world_to_sample(map, p.x, p.y);

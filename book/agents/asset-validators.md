@@ -192,22 +192,48 @@ selection event: the Content Browser opens the asset's folder and marks it.
 
 *Audit to CSV* writes `.regia/audit/<path>.csv` atomically.
 
-An agent reads and drives the one model a human sees. All four are `read` permission: they change the panels, not
-content. `set` (RON) replaces the registry, as in the methods above.
+An agent reads and drives the one model a human sees. The four panel methods are `read` permission: they change the
+panels, not content (`editor.reference_graph_collection`, below the node menu table, writes a collection). `set` (RON) replaces the registry, as in the methods above.
 
 | Method | Params | Result |
 |---|---|---|
 | `editor.asset_panels_state` | `limit?` | `{ source, error, problems, graph, size_map }` |
 | `editor.problems_panel` | `run?`, `assets?`, `folder?`, `hide?`, `validator?`, `select?`, `set?`, `open_graph_error?` | `{ ran, summary, rows, rows_total, visible, hidden_severities, validator, validators }` |
-| `editor.reference_graph_panel` | `action` (`open`, `recenter`, `back`, `forward`, `depth`, `width`, `kind`, `more`, `open_size_map`), `asset?`, `folder?`, `side?`, `depth?`, `width?`, `kind?`, `hop?`, `set?` | `{ query, result, can_back, can_forward, moved }` |
+| `editor.reference_graph_panel` | `action` (`open`, `recenter`, `back`, `forward`, `depth`, `width`, `kind`, `more`, `open_size_map`, `pick`, `shared`, `copy`, `dim`), `asset?`, `assets?`, `on?`, `folder?`, `side?`, `depth?`, `width?`, `kind?`, `hop?`, `set?` | `{ query, result, can_back, can_forward, picked, dim_filtered, dimmed, moved, copied? }` |
+| `editor.reference_graph_collection` | `side`, `name?`, `scope?` | `{ name, scope, side, added }` |
 | `editor.size_map_panel` | `assets?`, `folder?`, `group_by?`, `top?`, `area?` (`[w, h]`), `hover?` (`[x, y]`), `set?` | `{ query, result, cells, hover? }`; `share_bp` in `hover` is parts per 10,000 |
 
 ```json
 { "method": "editor.problems_panel", "params": { "run": true, "hide": ["info"] } }
 { "method": "editor.reference_graph_panel", "params": { "action": "open", "asset": "assets/levels/forest.level.ron" } }
 { "method": "editor.reference_graph_panel", "params": { "action": "depth", "side": "dependencies", "depth": 2 } }
+{ "method": "editor.reference_graph_panel", "params": { "action": "shared", "assets": ["assets/props/rock.mesh", "assets/props/tree.mesh"] } }
+{ "method": "editor.reference_graph_panel", "params": { "action": "copy", "side": "referrers" } }
+{ "method": "editor.reference_graph_collection", "params": { "side": "dependencies", "name": "rock dependencies" } }
 { "method": "editor.size_map_panel", "params": { "assets": ["assets/levels/forest.level.ron"], "area": [800, 400], "hover": [10, 10] } }
 ```
+
+Each node of the Reference graph has a context menu (ADR-13431); every item has a route:
+
+| Node menu item | Route |
+|---|---|
+| Re-center here (or a plain click) | `editor.reference_graph_panel { action: "recenter", asset }` |
+| Pick for shared references (or Ctrl-click) | `editor.reference_graph_panel { action: "pick", asset }`; the picks are `picked` |
+| Show shared references of N assets | `editor.reference_graph_panel { action: "shared", assets }`: the roots become `assets` with `combine: intersect`, so each side keeps only what every one of them reaches; the picks clear |
+| New collection from referrers / dependencies | `editor.reference_graph_collection { side, name?, scope? }` |
+| Copy referrers / dependencies / Copy all | `editor.reference_graph_panel { action: "copy", side? }`: `copied` is the text the clipboard gets, one path per line; without `side`, the roots and both sides each under a `# roots`, `# referrers` or `# dependencies` line |
+| Dim filtered nodes | `editor.reference_graph_panel { action: "dim", on }`: the type, path and tag filters no longer hide nodes; the nodes they reject are listed in `dimmed` and drawn in the muted text color |
+
+`pick`, `copy` and `dim` change only the panel's view (`moved` is false, the history is unchanged). Picks, dimming
+and copies are view state, not document edits, so they are not on the undo stack.
+
+`editor.reference_graph_collection` (`assets` permission, `{ name, scope, side, added }`) makes a static collection
+of every node the graph shows on `side`, nearest hop first. Each member is stored as `editor.collection_add` stores it
+(the asset id from its `.meta`, else the project-relative path). Without `name` it is named `<first root's stem>
+<side>`, numbered (` 2`, ` 3`, …) when that name is taken. `scope` is `personal` (default) or `shared`. Like every
+collection command it writes the collections file at once and is not undoable. Errors: `graph_side_empty` (the graph
+shows nothing on that side), `collection_no_project`, `collection_exists`, `collection_bad_name`,
+`collection_bad_params`, `collection_write_failed` (in `data.collection_error`).
 
 `folder` (ADR-7725) is a Content Browser folder (`assets/props`), the routes of a folder row's menu: with `run`
 and no `assets`, the Problems panel validates what is under it, recursively; `open` without `asset` and the Size map
@@ -293,6 +319,10 @@ the check was skipped. Source diagnostics run before cook or package publishes; 
 repair sources. `cook: Fail` and package stop on an unsuppressed geometry warning or an
 incomplete source report, and on an unsuppressed material warning such as `factor_missing`
 (KI-TL-017, ADR-11421). See [Content lint](../user-guide/content-lint.md) and [Source lint policy](content-lint.md).
+
+The headless dispatcher regression `graph_node_actions_from_a_client` in
+`cargo test -p regia_editor --test panels_over_agent` covers picking, shared
+references, copying, collection creation and dimming through registered methods.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

@@ -527,6 +527,11 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "regia_agent",
             "`docs/formats/render-job-ron.md`, [Render jobs](../agents/render-jobs.md)",
         ),
+        "render-queue" => (
+            "`.render_queue.ron`",
+            "regia_agent",
+            "`docs/formats/render-queue-ron.md`, [Render queue](../agents/render-queue.md)",
+        ),
         "shot" => (
             "`.shot.ron`",
             "regia_agent",
@@ -596,6 +601,11 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "`<level>.expected.ron`",
             "regia_framework",
             "`docs/formats/expected-ron.md`, [Functional tests](../agents/functional-tests.md)",
+        ),
+        "test-presets" => (
+            "`config/test_presets.ron`",
+            "regia_framework",
+            "`docs/formats/test-presets-ron.md`, [Functional tests](../agents/functional-tests.md)",
         ),
         "biome" => (
             "`.biome.ron`",

@@ -127,8 +127,21 @@ the chunk-rule spelling (under `assets/`, without the prefix). A base asset's re
 path matches one is a warning instead (`chunk_base_reference`, severity warning; `regia cook` prints
 it and goes on, `regia assets chunks --json` gives `severity`), and at run time the target loads as
 `Failed("unavailable:<chunk>")` until its chunk is mounted. The mark never relaxes a chunk-to-unlisted
--chunk reference. The cooked dependency lists do not record which field a reference came from, so
-the mark is per referring asset, not per field (ADR-7236).
+-chunk reference. The cooked dependency lists do not record which field a reference came from
+(ADR-7236), so a glob marks per referring asset.
+
+A `field:<ident>(.<ident>)*` token in the same tag (for example `field:material.albedo`) marks a
+dependency that has no registry path. Because the cooked lists carry no field names, the referrer
+names its fields itself in a second authored tag, `reference_fields`: comma-separated
+`<field.path>=<asset id>` entries, the ID in the registry's hyphenated form. A field token marks a dependency only when a `reference_fields`
+entry names that dependency's ID under the same path or a path below it: `field:material` matches
+`material` and `material.albedo`, not `materials.0`. A field token with no matching entry marks
+nothing (ADR-14194).
+
+A malformed token in either tag (`field:`, `field:1bad`, `field:material.`, an entry without `=`, an
+ID that does not parse) is the cook error `optional_reference_syntax`, reported against the
+referring asset (its chunk, else `base`) with the tag and the token in the message. The valid tokens
+beside it still apply, so one typo does not drop the glob next to it.
 
 ```ron
 // config/asset_tags.ron
@@ -136,6 +149,10 @@ the mark is per referring asset, not per field (ADR-7236).
     format_version: 1,
     rules: [
         (paths: ["assets/levels/hub.level.ron"], tags: { "optional_references": "levels/arena/trophies/**" }),
+        (paths: ["assets/levels/menu.level.ron"], tags: {
+            "optional_references": "field:material",
+            "reference_fields": "material.albedo=6f1c2a90-3b4d-4e5f-8a7b-0c1d2e3f4a5b",
+        }),
     ],
 )
 ```
@@ -370,7 +387,7 @@ those sets; the chunk's loaded assets then read unavailable.
 | `content.mount` / `content.unmount` | play | `{ chunk, force? }` → `{ chunk, state }`. |
 | `content.release` | play | `{ chunks, keep? }`: delete fetched files → `{ released }`. A live request that lists a released chunk ends as `Cancelled`. A retired (already finished) request whose chunk is released also reads `Cancelled` on a later `content.progress`: an agent that keeps polling after success sees the state change, so `wait_until` on `Installed`/`Mounted` before releasing, and read a late `Cancelled` after success as "the chunk was released", not a failed request. |
 | `content.set_source` | play | `{ kind: "local" \| "dir" \| "http", path?, base_url? }`: where missing chunks come from. `http` fetches `<base_url>/<build_id>/<file>`: `https://` when the game is built with the `content-http` feature (`regia/content-http`; ureq + rustls, web PKI roots); plain `http://` to this machine (`localhost`, `127.0.0.0/8`, `::1`) always, to another machine only when `REGIA_CONTENT_ALLOW_HTTP=1` is set for the run (a developer override for a LAN test host: nothing authenticates plain `http://` content); otherwise `source_not_supported`. The same rule covers `content.check_host` and the packaged `content-host.ron`. |
-| `content.check_host` | read | `{ base_url }`: what the host offers (`latest.ron`, then that build's manifest) against the running manifest. Returns `{ running, offered, added, changed, removed }` (chunk names) and changes nothing. Connect and each socket read time out at 30 s. On plain `http://` each response header block is also capped at 60 s, so a slow header can outlast one read. The call does that fetch twice (and a signature fetch when the game trusts a key). Use it from tools and deploy checks. `https://` needs `content-http`. An error never quotes the host's reply: a `latest.ron` that names no usable build id answers with its size, and a failed request under the id it named does not repeat the id (ADR-5869). |
+| `content.check_host` | read | `{ base_url }`: what the host offers (`latest.ron`, then that build's manifest) against the running manifest. Returns `{ running, offered, added, changed, removed }` (chunk names) and changes nothing. Connect and each socket read time out at 30 s. On plain `http://` each response header block is also capped at 60 s, so a slow header can outlast one read. The call does that fetch twice (and a signature fetch when the game trusts a key). Use it from tools and deploy checks. `https://` needs `content-http`. An error never quotes the host's reply: a `latest.ron` that names no usable build id answers with its size, and a failed request under the id it named does not repeat the id (ADR-5869). An offered manifest whose sequence is below the running one answers `content_manifest_rollback`. |
 | `content.inject` | play | Debug builds: `{ chunk, fault: "fail" \| "stall" \| "metered" \| "corrupt" \| "no_space", after_bytes? }`. |
 | `content.network` | read | `{}` → `{ platform, platform_error, manifest, metered, probed, forced }`: `platform` is the platform's live metered answer (`true`/`false`, `null` = cannot tell, as on desktop), `platform_error` the query's error text if it failed; `metered`, `probed` and `forced` are what the content manager uses (`null`/`false` without a manifest). Works without a content manifest. |
 
@@ -409,7 +426,8 @@ the manifest's) and
 serves it instead).
 
 The cook's own codes (`regia cook`, `regia content dlc`): `chunk_rule_conflict`,
-`chunk_base_reference`, `chunk_unlisted_reference`, `chunk_cycle`, `chunk_entry_missing` (an `entry`
+`chunk_base_reference`, `chunk_unlisted_reference`, `chunk_cycle`, `optional_reference_syntax` (a
+malformed `optional_references` or `reference_fields` token), `chunk_entry_missing` (an `entry`
 glob matches no asset), `chunk_no_entry` (`content = "closure"` with no entry point), `dlc_id_collision`,
 `pack_name_collision`, `pack_limit`, and the root codes `content_root_missing`, `content_root_malformed`,
 `content_root_unreadable`, `content_root_limit` ([Content closure roots](closure-roots.md)).
@@ -500,7 +518,9 @@ Assignment itself remains available for analysis of incomplete graphs.
 
 Known optional targets may be deliberately excluded using the existing referring asset's
 `optional_references` tag (comma-separated path globs). An unknown ID has no matching path and
-remains an error, even with `*`. No field-level optional-reference syntax exists.
+remains an error, even with `*`. A `field:` token with a matching `reference_fields` entry does
+not change this check either: it marks the edge for the reference checks above, and an ID missing
+from the registry is still `unknown_registry_id` here.
 
 `agent.package` keeps these diagnostics in `agent.job_status`'s
 `result.report.error.code` and `result.report.error.problems`. Follow the job until it ends,

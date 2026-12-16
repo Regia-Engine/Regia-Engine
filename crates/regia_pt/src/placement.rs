@@ -1034,22 +1034,26 @@ pub fn place_probes(
     } else {
         settings.threads
     };
+    let in_interior = crate::probe::in_interior_brick(layout);
     let n = nominal.len();
     let chunk = n.div_ceil(threads.max(1)).max(1);
     let placed: Vec<Placed> = std::thread::scope(|scope| {
         let workers: Vec<_> = nominal
             .chunks(chunk)
             .zip(half.chunks(chunk))
-            .map(|(ps, hs)| {
+            .zip(in_interior.chunks(chunk))
+            .map(|((ps, hs), interiors)| {
                 let directions = &directions;
                 let worker = scope.spawn(move || {
                     ps.iter()
                         .zip(hs)
-                        .map(|(p, h)| {
+                        .zip(interiors)
+                        .map(|((p, h), &allow_under_terrain)| {
                             place_one(
                                 geometry,
                                 Vec3::from_array(*p),
                                 Vec3::from_array(*h),
+                                allow_under_terrain,
                                 directions,
                                 t_max,
                                 settings,
@@ -1116,11 +1120,12 @@ fn place_one(
     geometry: &PlacementGeometry<'_>,
     p: Vec3,
     half: Vec3,
+    allow_under_terrain: bool,
     directions: &[[f32; 3]],
     t_max: f32,
     s: &PlacementSettings,
 ) -> Placed {
-    if geometry.under_terrain(p.to_array()) {
+    if !allow_under_terrain && geometry.under_terrain(p.to_array()) {
         return Placed::UnderTerrain;
     }
     let cell = 2.0 * half.min_element();
@@ -1142,7 +1147,7 @@ fn place_one(
                 continue;
             }
             let q = p + step;
-            if geometry.under_terrain(q.to_array()) {
+            if !allow_under_terrain && geometry.under_terrain(q.to_array()) {
                 continue;
             }
             // Leak-safe: past the face it leaves through, the step crosses nothing.
@@ -1173,7 +1178,7 @@ fn place_one(
             break;
         }
         let (from, q) = (p + offset, p + target);
-        if geometry.under_terrain(q.to_array())
+        if (!allow_under_terrain && geometry.under_terrain(q.to_array()))
             || geometry.segment_hit(from.to_array(), q.to_array()).is_some()
         {
             break;

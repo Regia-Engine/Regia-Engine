@@ -1,17 +1,19 @@
 # Window and virtual file system
 
-The primary window and the virtual file system through the agent protocol (spec 11 §§ 1 and 4, ADR-7232). Every
+The game's windows and the virtual file system through the agent protocol (spec 11 §§ 1 and 4, ADR-7232). Every
 method answers on the frame it is called.
 
 ## Window
 
-`window.get` takes no parameters and answers the primary window:
+`window.get` takes no parameters and answers the primary window, plus a list of the other windows:
 
 | Field | Meaning |
 |---|---|
 | `title` | Title bar text. |
 | `width`, `height` | Requested size in logical pixels. |
 | `mode` | `windowed`, `borderless_fullscreen` or `exclusive_fullscreen`. |
+| `monitor` | The monitor a fullscreen window uses: `null` (the current one), `{ "kind": "current" }`, `{ "kind": "primary" }`, `{ "kind": "name", "name" }` or `{ "kind": "index", "index" }` (ADR-14603). |
+| `fullscreen_monitor`, `fullscreen_monitor_name` | Index and OS name of the monitor the window is fullscreen on (`null` while windowed or before the window opens). |
 | `present_mode` | `vsync`, `vsync_relaxed` or `immediate`. |
 | `resizable`, `decorations` | The user can resize; the OS draws a title bar and borders. |
 | `cursor_visible`, `cursor_grab` | The cursor shows over the window; requested grab mode (`none`, `confined` or `locked`). |
@@ -23,6 +25,7 @@ method answers on the frame it is called.
 | `ime_enabled` | IME text input. |
 | `app_id` | The desktop's application id (`null` = `regia.<executable name>`). Set at window creation only. |
 | `physical_width`, `physical_height`, `scale_factor` | The current surface, kept up to date by the platform layer. |
+| `extra_windows` | Every other `Window` entity, in entity order: `{ entity, title, os_window, refused }`. See [Extra windows](#extra-windows). |
 
 ### Cursor grab fallback (ADR-11565)
 
@@ -48,17 +51,45 @@ is not reported.
 
 ```json
 { "method": "window.get", "params": {} }
-→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0 }
+→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "monitor": null, "fullscreen_monitor": null, "fullscreen_monitor_name": null, "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0 }
 ```
 
 `window.set` takes any of `title` (at most 4096 bytes), `width`, `height` (logical pixels, 1 through 16384), `mode`,
-`present_mode`, `resizable`, `decorations`, `cursor_visible`, `cursor_grab` and `ime_enabled`. It checks every given
+`monitor`, `present_mode`, `resizable`, `decorations`, `cursor_visible`, `cursor_grab` and `ime_enabled`. `monitor` is
+`"current"`, `"primary"`, `{ "name": "<OS name>" }` or `{ "index": <n> }` (see
+[the monitor of a borderless window](display-modes.md#the-monitor-of-a-borderless-window)); a fullscreen window moves
+to it on the next frame, and it is not saved in the user settings. It checks every given
 field before it applies any, so a refused call changes nothing. It answers like `window.get` with the requested
 values. The platform layer applies them to the OS window in `PostUpdate`, so `physical_width` and
 `cursor_grab_effective` update a frame later: wait one frame (`play.step` or `wait_until`) before reading them.
 
 ```json
 { "method": "window.set", "params": { "width": 1280, "height": 720, "mode": "windowed", "cursor_grab": "none" } }
+{ "method": "window.set", "params": { "mode": "borderless_fullscreen", "monitor": { "name": "DP-2" } } }
+```
+
+### Extra windows
+
+Every `Window` entity besides the primary gets its own OS window and render surface on desktop (ADR-14074). It opens
+visible on the frame after the spawn and gets its surface in the next `PreUpdate`; despawning the entity, or removing
+its `Window`, closes the OS window and drops the surface. The `window.*` settings and `window.set` address the primary
+window only. Closing an extra window from the title bar sends `WindowCloseRequested` and nothing else: the game
+despawns the entity to close it.
+
+A window that does not open carries `ExtraWindowRefused` and is not asked for again until the component is removed.
+`refused` in `extra_windows` names the reason:
+
+| Code | Meaning |
+|---|---|
+| `window_extra_fixed_platform` | Android and iOS have one OS window; the entity stays a plain component. |
+| `window_extra_create_failed` | The OS refused to create the window; the log has its error. |
+
+`os_window` is `true` while the entity has an OS window, `false` while it waits for the next frame, after a refusal and
+in a headless run.
+
+```json
+{ "method": "window.get", "params": {} }
+→ { "title": "Regia Engine", …, "extra_windows": [{ "entity": 4294967307, "title": "Map", "os_window": true, "refused": null }] }
 ```
 
 ## Virtual file system

@@ -961,8 +961,9 @@ from the committed triangle, and its radiance is the existing probe lookup plus 
 with a shadow ray and emissive. Temporal reservoirs reproject with camera motion, reject changed surfaces and
 occluded connections, cap history at 30, and periodically reevaluate radiance. Spatial reuse applies the
 solid-angle Jacobian and a visibility ray before the existing GI denoiser. The implementation uses the public
-papers' practical biased normalization, not unbiased MIS. Hit base color and emissive are constant per draw;
-hit texture albedo is not sampled. Camera reprojection of a still scene is unchanged. A history
+papers' practical biased normalization, not unbiased MIS. Hit base color and emissive are constant per draw; the hit
+reads the per-material average albedo (the base factor times the albedo texture's linear mean, the same mean the
+probe tier reads), not a per-UV texture sample, while bindless textures are off (ADR-15173). Camera reprojection of a still scene is unchanged. A history
 sample is also dropped when the hit's object motion disagrees with the stored world point by more
 than 0.05 m (`HIT_MOTION_METRES`, ADR-4001).
 
@@ -987,10 +988,10 @@ Card cost is measured separately by the lead; lavapipe is never a frame-time bud
 
 ## 14. Past the probes: the far field on open maps (ADR-8103, design)
 
-Status: design (work item `sprint-do27-gi-far-field-design`, 2026-11-16), nothing built. DO27 request
-`gi-open-terrain-reach`: dynamic GI across open maps 1.3 to 2.6 km wide (DO27 map sizes 640 to 5 120 m), on Low and
+Status: design (work item `sprint-partner-gi-far-field-design`, 2026-11-16), nothing built. Partner request
+`gi-open-terrain-reach`: dynamic GI across open maps 1.3 to 2.6 km wide (partner map sizes 640 to 5 120 m), on Low and
 High, without a bake per map. Tunnels on Low are not this section: their route is baked interior GI (work item
-`do27-tunnel-interior-gi`). The indoor Low layout is ADR-7994 (work item `v051-gi-low-dense-layout`, 3302), which moves Low
+`partner-tunnel-interior-gi`). The indoor Low layout is ADR-7994 (work item `v051-gi-low-dense-layout`, 3302), which moves Low
 and Medium onto High's 1 m × 3.8 grid; this section is written against that layout and gives the 2 m numbers beside it.
 File:line citations are at `55eff2751` (the v0.6 line this change branched from).
 
@@ -1041,7 +1042,7 @@ File:line citations are at `55eff2751` (the v0.6 line this change branched from)
   levels (`GROUND_BOUNCE_LEVELS`, `shared_draw.rs:181`): 2 m × 64 cells and 16 m × 32 cells (`BOUNCE_GRIDS`,
   `regia_terrain/src/gpu/shared.rs:18`), so the term ends 256 m from the eye ("Outside every grid the term is zero",
   `shared_draw.rs:221`). **A mesh past 256 m reads open sky and no terrain bounce on every tier**, Low and Deck by
-  default (Balanced) and High past the probes' fade: a DO27 unit 800 m away in a canyon is lit like one on a plain.
+  default (Balanced) and High past the probes' fade: a partner unit 800 m away in a canyon is lit like one on a plain.
 - **The radiance cache adds nothing past the probes.** A cell is the probes' own irradiance and is valid only where all
   six reads have coverage (`radiance_cache_update.wgsl:50`, `:70-71`; § 12); its gather is a 6 m screen-space march. It
   is off in every preset (`radiance_cache: false`, `profile.rs:837`, `:924`, `:1009`, `:1095`, `:1176`, `:1261`).
@@ -1135,7 +1136,7 @@ draws the difference as a band. The rule the build changes test:
 ### 14.4 What it reads for terrain
 
 - **Heights:** the max/box height pyramid the bounce already reads (`HeightMips`, through `TerrainSharedDraw`'s
-  `with_height_mips`, `regia_terrain/src/gpu/shared.rs:1394-1407`), the whole map at every level, so a 5 120 m DO27 map
+  `with_height_mips`, `regia_terrain/src/gpu/shared.rs:1394-1407`), the whole map at every level, so a 5 120 m partner map
   is covered from any eye position. A height edit bumps `heights_generation` and rebuilds the grids (as today).
 - **Albedo:** the wall albedo the frame's ground light implies (`implied_albedo`, `shared.rs:1390`, `:2140`: `ground = ρ ·
   (E_sun · sin(el) / π + sky)`), the same for every level. The terrain pass keeps its per-pixel layer albedo. No new
@@ -1224,8 +1225,8 @@ Build change 18-01 (far field for meshes and terrain):
   `light_end_m` + 1 m on the −X face and at 398 m on the +X face (lavapipe readback of the lookup's coverage word).
 - Agent: get/set round trip, `F0002`, the missing-control error; a refused call changes nothing.
 
-Maintainer look-round plates (the build change renders them; contributors cannot bless): an open DO27-scale map (the work item's synthetic
-2.6 km canyon map, or a DO27 map the owner points at), sun at 25° and 55°:
+Maintainer look-round plates (the build change renders them; contributors cannot bless): an open partner-scale map (the work item's synthetic
+2.6 km canyon map, or a partner map the owner points at), sun at 25° and 55°:
 
 1. a unit-sized grey mesh and its terrain at **800 m** in a canyon, far field off and on, at the Low (Balanced, the
    Deck default) and High (Depth) presets;
@@ -1245,13 +1246,13 @@ Wallace, *Radiosity and Realistic Image Synthesis*, 1993 (view factors, one boun
 Clipmap: A Virtual Mipmap", SIGGRAPH 1998 (nested camera-centered grids); Majercik, Marrs, Spjut, McGuire, JCGT 10(2)
 2021 (cascaded probe volumes, for (A)).
 
-### 14.7 Questions for the owner (and DO27), with the recommended answers (ADR-8103)
+### 14.7 Questions for the owner (and a partner game), with the recommended answers (ADR-8103)
 
 1. **Which option?** (B), the analytic far field, now; (A), the fifth cascade, on High and Ultra only if the 800 m plates
    show meshes missing light (B) cannot carry (mesh-to-mesh bounce past the probes).
 2. **On Low and the Deck, or High only?** (B) on every tier: it is the Deck's and Low's default look already (Balanced),
    at ≤ 0.05 ms ★. (A) never on Low or the Deck (+0.2 to +1.1 ms ★ and 15 MB).
-3. **Default on?** Off when 18-01 lands (no frame moves), on at 4 096 m for every map after the round. DO27 can turn it on
+3. **Default on?** Off when 18-01 lands (no frame moves), on at 4 096 m for every map after the round. A partner game can turn it on
    for its maps the day it lands.
-4. **DO27: which map for the plates?** One at least 2.6 km wide with a canyon; until DO27 names one, the build change uses a
+4. **A partner game: which map for the plates?** One at least 2.6 km wide with a canyon; until partner names one, the build change uses a
    synthetic map of that size.

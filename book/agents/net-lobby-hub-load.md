@@ -1,7 +1,7 @@
 # Lobby hub fan-out and request policy (agents)
 
 A release hub serves hundreds of players who only open the server list. Three things keep that cheap
-(partner request R60, R61, R75; ADR-11065):
+(partner requests R60, R61, R75; ADR-11065):
 
 - **Browsers that leave, or never join.** `HubLobbyBackend::close` (and dropping the backend, and
   `HubLobbyBackend::goodbye` for a shared one) sends the goodbye, so the hub drops the session, its
@@ -35,6 +35,17 @@ A release hub serves hundreds of players who only open the server list. Three th
   checks and before anything changes, with the proposed merged data for writes. A refusal leaves the
   room as it was: nothing reaches a directory snapshot or delta, a room event or a reach plan. The
   view never shows an invite token, a reach ticket, a join code or a candidate address.
+- **Handles and chat through the same policy.** The policy also sees `HubRequestView::Handle` at Hello
+  (the cleaned handle, with the proved key and no session, for new sessions and reconnects) and
+  `HubRequestView::Chat` for every global and lobby chat line (the room for a lobby line, `None` for
+  global chat). A refused handle answers the Hello with the policy's code, so a `HubHost` client ends in
+  `HubLinkState::Ended(code)`. Handles are allowed or refused, never rewritten. Chat is checked after the
+  hub's own length, membership, mute and rate checks and before anything changes: a refused line uses no
+  rate allowance and leaves no history. `HubRequestPolicy::check_chat` may return `Ok(Some(text))` to
+  rewrite a line; the rewrite is trimmed and checked like the original (else `hub_chat_invalid`), and
+  history and every recipient, the sender included, get the rewritten text. Both refusals count under
+  `request_policy.refused`. A policy whose catch-all arm refuses now also refuses Hello and chat: give it
+  arms that allow `Handle` and `Chat` (ADR-14494).
 
 `lobby.hub_load` reports all three.
 
@@ -114,6 +125,10 @@ and a session that moves to wire 2 gets its snapshot at the next flush. The fuzz
 `net.lobby_hub_policy` runs hostile request sequences against a hub with a policy
 ([Fuzzing](fuzzing.md)). `taskset -c 0 cargo test -p regia_net --test hub_partner_requests -- --ignored
 --nocapture` prints the 500, 1,000 and 2,000-browser fan-out measurement on one CPU.
+`cargo test -p regia_net --test hub_text_policy` covers handles and chat: a refused handle fails the
+Hello with the policy's code (also through `HubHost`), a rewritten chat line reaches the other members
+as rewritten, a refused line costs no rate allowance, a rewrite that fails the hub's text checks is
+`hub_chat_invalid`, and `GameProtocolPolicy` allows every handle and line.
 
 See also [Lobby hub status (agents)](net-lobby-hub.md) and
 [Lobby hub process (agents)](net-lobby-hub-binary.md).

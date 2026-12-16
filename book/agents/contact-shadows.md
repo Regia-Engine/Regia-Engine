@@ -41,7 +41,7 @@ One compute dispatch after SSAO, about two depth loads per pixel (each 64-pixel 
 loaded once into workgroup memory). `GpuTimings::contact_shadows_ms` reports it; the lookdev
 chase prints it as `gpu contact shadows`. Budget: ≤ 0.3 ms at 2560×1440 on Desktop High.
 
-From lookdev: `LOOK_R2_PROFILE=contact=0` turns it off for before/after shots of the DO27 plates.
+From lookdev: `LOOK_R2_PROFILE=contact=0` turns it off for before/after shots of the partner game plates.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

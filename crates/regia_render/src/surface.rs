@@ -303,6 +303,7 @@ pub(crate) fn register_stage_carry(app: &mut App) {
         .world_mut()
         .get_resource_or_init::<regia_app::stage::StageCarry>();
     carry.resource::<RenderDevice>();
+    carry.resource::<crate::RenderNotices>();
     // Before the queue leaves this world: a queued warm owns the departing stage's renderer,
     // so cancel it here and the renderer drops with this world (ADR-12296).
     carry.custom("regia_render::pipeline_warm::departing_game_warm", |world| {
@@ -623,14 +624,36 @@ fn create_surface(
         let device = RenderDevice::new(instance, Some(&surface))?;
         // Loss, OOM and error counting work without the telemetry plugin (which replaces these).
         crate::gpu_health::install_device_hooks(&device.device);
+        world
+            .get_resource_or_init::<crate::RenderNotices>()
+            .set_active(device.notices().to_vec());
         world.insert_resource(device);
         return insert_surface(world, entity, surface, &window, os_window);
     }
     release_stale_layers(os_window);
-    let surface = world
-        .resource::<RenderDevice>()
-        .instance
-        .create_surface(os_window.clone());
+    let device = world.resource::<RenderDevice>();
+    let surface = device.instance.create_surface(os_window.clone());
+    // A device opened before the window (`RenderDevice::early`) chose its adapter on an instance
+    // without the display handle and without the surface; when that instance cannot make the
+    // window's surface, or the adapter cannot present to it, the window opens its own device as
+    // if none had been inserted. The removed resource is not early, so the second pass takes
+    // the branch above and cannot come back here.
+    if device.is_early() {
+        let presentable = match &surface {
+            Ok(surface) => device.adapter.is_surface_supported(surface),
+            Err(_) => false,
+        };
+        if !presentable {
+            tracing::warn!(
+                target: "regia_render",
+                "surface: the early device's adapter ({}) cannot present to this window; opening the window's own device",
+                device.adapter.get_info().name
+            );
+            drop(surface);
+            world.remove_resource::<RenderDevice>();
+            return create_surface(world, entity, os_window);
+        }
+    }
     let surface = surface.map_err(RenderError::CreateSurface)?;
     insert_surface(world, entity, surface, &window, os_window)
 }
@@ -678,28 +701,37 @@ fn insert_surface(
     );
     adopt_display_luminance(world, &display);
     let is_primary_window = world.get::<regia_platform::PrimaryWindow>(entity).is_some();
-    let mut surfaces = world.resource_mut::<WindowSurfaces>();
-    surfaces.created_total += 1;
-    let replaced = surfaces.surfaces.insert(
-        entity,
-        WindowSurface {
-            surface,
-            config,
-            needs_configure: true,
-            copy_src,
-            display: Default::default(),
-            info,
-            #[cfg(feature = "frame-gen")]
-            plan_epoch: next_plan_epoch(),
-            hold: Default::default(),
-            readback: Default::default(),
-        },
-    );
-    if is_primary_window {
-        surfaces.primary_window = Some(entity);
+    {
+        let mut surfaces = world.resource_mut::<WindowSurfaces>();
+        surfaces.created_total += 1;
+        let replaced = surfaces.surfaces.insert(
+            entity,
+            WindowSurface {
+                surface,
+                config,
+                needs_configure: true,
+                copy_src,
+                display: Default::default(),
+                info,
+                #[cfg(feature = "frame-gen")]
+                plan_epoch: next_plan_epoch(),
+                hold: Default::default(),
+                readback: Default::default(),
+            },
+        );
+        if is_primary_window {
+            surfaces.primary_window = Some(entity);
+        }
+        if replaced.is_some() {
+            surfaces.dropped_total += 1;
+        }
     }
-    if replaced.is_some() {
-        surfaces.dropped_total += 1;
+    if is_primary_window
+        && let Some(mut times) = world.get_resource_mut::<crate::present_timing::PresentTimes>()
+    {
+        // A new surface (resume, device recovery) can get a swapchain handle a dropped one had:
+        // its driver timing state must not carry over.
+        times.surface_replaced();
     }
     Ok(())
 }
@@ -743,6 +775,91 @@ fn create_all_surfaces(world: &mut World) {
                 &format!("cannot create a surface for window {entity}: {err}"),
             );
         }
+    }
+}
+
+/// What the per-frame window sync ([`sync_window_surfaces`]) changes, in entity order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SurfaceSyncPlan {
+    /// Windows with an OS handle and no surface: a window opened after the last resume.
+    pub(crate) create: Vec<Entity>,
+    /// Surfaces whose window has no OS handle any more: a closed window. The surface holds the
+    /// OS window, so the window stays on screen until its surface drops.
+    pub(crate) drop: Vec<Entity>,
+}
+
+/// The sync's decision. Surfaces are created only when `can_create` (the app is running and the
+/// device exists): before the first resume and after a suspend `on_lifecycle` creates them, and
+/// a sync must not create the device or a surface on a paused Android window.
+pub(crate) fn plan_surface_sync(
+    handles: impl IntoIterator<Item = Entity>,
+    surfaces: impl IntoIterator<Item = Entity>,
+    can_create: bool,
+) -> SurfaceSyncPlan {
+    let handles: std::collections::BTreeSet<Entity> = handles.into_iter().collect();
+    let surfaces: std::collections::BTreeSet<Entity> = surfaces.into_iter().collect();
+    SurfaceSyncPlan {
+        create: if can_create {
+            handles.difference(&surfaces).copied().collect()
+        } else {
+            Vec::new()
+        },
+        drop: surfaces.difference(&handles).copied().collect(),
+    }
+}
+
+/// `PreUpdate`: keeps one surface per OS window while the app runs. A window the platform layer
+/// opens during play gets its surface here (resume and device recovery create the rest), and a
+/// surface whose window was closed is dropped, which releases the OS window. Frames where every
+/// handle has a surface and every surface a handle allocate nothing.
+fn sync_window_surfaces(world: &mut World) {
+    let Some(handles) = world.get_resource::<WindowHandles>() else {
+        return;
+    };
+    let surfaces = world.resource::<WindowSurfaces>();
+    let missing = handles
+        .iter()
+        .any(|(entity, _)| !surfaces.surfaces.contains_key(&entity));
+    let stale = surfaces
+        .surfaces
+        .keys()
+        .any(|entity| handles.get(*entity).is_none());
+    if !missing && !stale {
+        return;
+    }
+    let running = world
+        .get_resource::<AppLifecycle>()
+        .is_none_or(|lifecycle| lifecycle.state == regia_platform::LifecycleState::Running);
+    let can_create = running && world.contains_resource::<RenderDevice>();
+    let plan = plan_surface_sync(
+        handles.iter().map(|(entity, _)| entity),
+        surfaces.surfaces.keys().copied(),
+        can_create,
+    );
+    if !plan.drop.is_empty() {
+        #[cfg(feature = "frame-gen")]
+        if let Some(mut presenter) = world.get_resource_mut::<crate::frame_gen::present::FrameGenPresenter>()
+        {
+            presenter.cancel_present();
+            crate::scene_ready::note_present_flush();
+        }
+        let mut surfaces = world.resource_mut::<WindowSurfaces>();
+        for entity in &plan.drop {
+            if surfaces.surfaces.remove(entity).is_some() {
+                surfaces.dropped_total += 1;
+            }
+            if surfaces.primary_window == Some(*entity) {
+                surfaces.primary_window = None;
+            }
+        }
+        surfaces.lost.retain(|entity| !plan.drop.contains(entity));
+        crate::screenshot::release_screenshot_buffers();
+        tracing::info!(target: "regia_render", "dropped {} surface(s) of closed window(s)", plan.drop.len());
+    }
+    if !plan.create.is_empty() {
+        let _span = tracing::info_span!("sync_window_surfaces_create").entered();
+        tracing::info!(target: "regia_render", "creating {} surface(s) for window(s) opened during play", plan.create.len());
+        create_all_surfaces(world);
     }
 }
 
@@ -1263,9 +1380,11 @@ fn new_resizes(world: &World, cursor: &mut MessageCursor<WindowResized>) -> Vec<
         .unwrap_or_default()
 }
 
-/// `PreUpdate`: follow window size changes; recreate surfaces reported lost.
+/// `PreUpdate`: give windows opened during play a surface and drop closed windows' surfaces;
+/// follow window size changes; recreate surfaces reported lost.
 pub(crate) fn track_resizes(world: &mut World, mut cursor: Local<MessageCursor<WindowResized>>) {
     let _span = tracing::debug_span!("track_resizes").entered();
+    sync_window_surfaces(world);
     let resizes = new_resizes(world, &mut cursor);
     let mut surfaces = world.resource_mut::<WindowSurfaces>();
     for r in resizes {
@@ -1300,6 +1419,7 @@ pub(crate) fn track_resizes(world: &mut World, mut cursor: Local<MessageCursor<W
 /// ([`render_views_offscreen`]) both draw with. Every value is written every frame, including the
 /// "off" ones, so a state the host removed is dropped.
 pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &ExtractedFrame) {
+    renderer.set_ambient_color(extracted.environment.ambient_color);
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
@@ -1493,12 +1613,24 @@ type DisplayParams<'w> = (
     Option<Res<'w, crate::scene_hold::SceneHold>>,
 );
 
-/// [`render_windows`]'s boot inputs: the splash, the warm queue and the game-frame warm.
+/// [`render_windows`]'s per-frame tail inputs: material shading, skinning, the first-scene hold,
+/// and the present timing log with the app clock that numbers its frames (ADR-14604).
+type FrameTailParams<'w, 's> = (
+    Option<Res<'w, crate::ExtractedMaterialShading>>,
+    Option<Res<'w, crate::ExtractedSkinning>>,
+    Local<'s, crate::first_start::FirstSceneHold>,
+    Option<ResMut<'w, crate::present_timing::PresentTimes>>,
+    Option<Res<'w, regia_app::Time>>,
+);
+
+/// [`render_windows`]'s boot inputs: the splash, the warm queue, the game-frame warm, the
+/// quality probe, and automatic frame-key deferral.
 type BootParams<'w> = (
     Option<ResMut<'w, crate::BootSplash>>,
     Option<Res<'w, crate::PipelineWarmQueue>>,
     Option<ResMut<'w, crate::GameFrameWarm>>,
     Option<ResMut<'w, crate::QualityProbe>>,
+    Option<ResMut<'w, crate::FrameKeyDeferral>>,
 );
 
 /// The window surface a game-frame warm draws for, with the size its last warm frame takes: the
@@ -1641,15 +1773,11 @@ pub(crate) fn render_windows(
     extracted: Option<Res<ExtractedFrame>>,
     mut runtime: ResMut<RuntimeRenderer>,
     (calibration, pattern, scene_hold): DisplayParams<'_>,
-    (mut splash, warm, mut game_warm, mut probe): BootParams<'_>,
+    (mut splash, warm, mut game_warm, mut probe, mut key_deferral): BootParams<'_>,
     mut lod_viewport: Option<ResMut<crate::mesh_lod::LodViewport>>,
     overrides: Option<Res<crate::ExtractedRenderOverrides>>,
     scalar_overlays: Option<Res<crate::ExtractedScalarOverlays>>,
-    (shading, skinning, mut first_hold): (
-        Option<Res<crate::ExtractedMaterialShading>>,
-        Option<Res<crate::ExtractedSkinning>>,
-        Local<crate::first_start::FirstSceneHold>,
-    ),
+    (shading, skinning, mut first_hold, mut present_times, app_time): FrameTailParams<'_, '_>,
     #[cfg(feature = "frame-gen")] mut frame_gen: FrameGenParams<'_>,
 ) {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::FRAME);
@@ -1804,6 +1932,17 @@ pub(crate) fn render_windows(
                 tracing::info!(target: "regia_render", "runtime renderer adopted warmed pipelines");
             }
         }
+        // A pipeline manifest replay's renderers carry the device they were drawn on.
+        while let Some(mut replayed) = warm.take_replayed_renderer(device.device_id()) {
+            if runtime.0.adopt_warm_pipelines(&mut replayed) {
+                tracing::info!(target: "regia_render", "runtime renderer adopted replayed pipelines");
+            }
+        }
+    }
+    if frame.is_some()
+        && let Some(deferral) = key_deferral.as_deref_mut()
+    {
+        deferral.poll(&device, &mut runtime);
     }
     if let Some(extracted_frame) = frame {
         sync_window_frame(&mut runtime.0, extracted_frame);
@@ -2065,7 +2204,31 @@ pub(crate) fn render_windows(
                 runtime.0.retain_occlusion_views(frame.views.len());
                 for (index, (view_index, window_view)) in views.iter().enumerate() {
                     let rect = pixel_viewport(window_view.viewport, width, height);
-                    let scene = frame.frame_scene(*view_index, rect[2], rect[3]);
+                    let mut scene = frame.frame_scene(*view_index, rect[2], rect[3]);
+                    let mut restored_lite: Option<Option<crate::forward_lite::ForwardLite>> = None;
+                    if let Some(deferral) = key_deferral.as_deref_mut() {
+                        let view_id = crate::DeferredViewId::Window {
+                            window: *entity,
+                            view_index: *view_index,
+                        };
+                        let effective = deferral.resolve_view(
+                            &device,
+                            warm.as_deref(),
+                            &runtime,
+                            view_id,
+                            frame,
+                            *view_index,
+                            draw_format,
+                        );
+                        effective.apply_to_scene(&mut scene);
+                        let prev_lite = runtime.0.forward_lite_override();
+                        if crate::forward_lite::frame_tier(effective.forward_lite, prev_lite)
+                            != effective.forward_lite
+                        {
+                            runtime.0.set_forward_lite(Some(effective.forward_lite));
+                            restored_lite = Some(prev_lite);
+                        }
+                    }
                     let load = pre_cleared || index > 0;
                     let frame_target = FrameTarget::rect(&scene_view, draw_format, width, height, rect, load)
                         .with_color(scene_texture.as_ref());
@@ -2088,6 +2251,9 @@ pub(crate) fn render_windows(
                     if let Err(err) = runtime.0.render_into(&device, &scene, frame_target) {
                         tracing::error!(target: "regia_render", "ECS view {index} draw failed for window {entity}: {err}");
                         draw_error = Some(err.to_string());
+                    }
+                    if let Some(prev_lite) = restored_lite {
+                        runtime.0.set_forward_lite(prev_lite);
                     }
                     s.hold.note_scene_views(1);
                 }
@@ -2212,11 +2378,27 @@ pub(crate) fn render_windows(
             .saturating_duration_since(tail_started)
             .as_secs_f32()
             * 1000.0;
+        // Present timing (ADR-14604) follows the primary window only: one display, one timeline.
+        let is_primary = Some(*entity) == primary;
+        let present_frame = app_time.as_deref().map_or_else(
+            || present_times.as_deref().map_or(0, |t| t.presents()),
+            regia_app::Time::frame_count,
+        );
+        let tagged = is_primary
+            && present_times.as_deref_mut().is_some_and(|t| {
+                let _timing = tracing::info_span!("present_timing").entered();
+                t.before_present(&device, &s.surface, present_frame)
+            });
         {
             let _present = tracing::info_span!("present").entered();
             device.queue.present(frame_tex);
         }
-        if Some(*entity) == primary {
+        if is_primary && let Some(times) = present_times.as_deref_mut() {
+            let returned = std::time::Instant::now();
+            let _timing = tracing::info_span!("present_timing").entered();
+            times.after_present(&device, &s.surface, present_frame, tagged, returned);
+        }
+        if is_primary {
             if let Some(presented) = primary_presented.as_deref_mut() {
                 presented.note();
             }
@@ -2966,6 +3148,38 @@ mod tests {
             Some(a)
         );
         assert_eq!(super::pick_primary(None, std::iter::empty()), None);
+    }
+
+    /// The per-frame window sync: a window opened during play (a handle without a surface) gets
+    /// a surface only while the app runs with a device, and a closed window's surface (a surface
+    /// without a handle) is dropped in every state.
+    #[test]
+    fn window_sync_creates_opened_and_drops_closed_window_surfaces() {
+        let (primary, opened, closed) = (
+            Entity::from_bits(0x100),
+            Entity::from_bits(0x200),
+            Entity::from_bits(0x300),
+        );
+        assert_eq!(
+            super::plan_surface_sync([opened, primary], [primary, closed], true),
+            super::SurfaceSyncPlan {
+                create: vec![opened],
+                drop: vec![closed],
+            }
+        );
+        assert_eq!(
+            super::plan_surface_sync([opened, primary], [primary, closed], false),
+            super::SurfaceSyncPlan {
+                create: Vec::new(),
+                drop: vec![closed],
+            },
+            "no device or not running: nothing is created"
+        );
+        assert_eq!(
+            super::plan_surface_sync([primary, opened], [opened, primary], true),
+            super::SurfaceSyncPlan::default(),
+            "every window has its surface"
+        );
     }
 
     /// Surface creation is retried exactly once; a second failure is returned (and then ends the

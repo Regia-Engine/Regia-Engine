@@ -4,7 +4,10 @@
 //! the engine: this crate already depends on it. Its own test binary: it installs the shared
 //! counting allocator (ADR-3291).
 
-use regia_detsim::hover::host::{FleetInput, FloorSampler, HeightGrid, HoverBody, HoverFleet};
+use regia_detsim::hover::host::{
+    DiscActor, DiscRole, EntityId, FleetInput, FloorSampler, HeightGrid, HoverBody, HoverDiscOutput,
+    HoverDiscScratch, HoverDiscSetup, HoverFleet, HullDiscCollider, HullDiscState, LibmBare,
+};
 use regia_detsim::hover::{ClimbTuning, HoverFleetTerrain, HoverLimits, RollingField, WorldPhysics};
 use regia_detsim::tick::tick_dt;
 use regia_test_utils::alloc_counter::{self, CountingAlloc};
@@ -79,4 +82,131 @@ fn fleet_steps_allocate_nothing_after_warmup() {
     let (v, counted) = alloc_counter::measure(|| vec![0_u8; 64]);
     assert_eq!(v.len(), 64);
     assert!(counted.allocs >= 1);
+}
+
+#[test]
+fn fleet_disc_contacts_allocate_nothing_after_warmup() {
+    let mut f = fleet(16);
+    let colliders = [
+        HullDiscCollider {
+            radius_m: 2.5,
+            mass_kg: 18_000.0,
+            role: DiscRole::Hull,
+            anchor: false,
+        },
+        HullDiscCollider {
+            radius_m: 3.5,
+            mass_kg: 35_000.0,
+            role: DiscRole::Hull,
+            anchor: true,
+        },
+    ];
+    let states: Vec<HullDiscState> = (0..16_u32)
+        .map(|slot| HullDiscState {
+            id: Some(EntityId {
+                index: (slot + 1) * 2,
+                generation: 0,
+            }),
+            parked: slot == 5,
+            layer: u32::from(slot >= 12),
+            ..HullDiscState::default()
+        })
+        .collect();
+    let mut actors = [
+        DiscActor::building(
+            EntityId {
+                index: 3,
+                generation: 0,
+            },
+            [10.0, 0.0, 10.0],
+            5.0,
+            0,
+        ),
+        DiscActor::wreck(
+            EntityId {
+                index: 7,
+                generation: 0,
+            },
+            [18.0, 0.0, 10.0],
+            3.0,
+            false,
+            0,
+        ),
+        DiscActor::foot(
+            EntityId {
+                index: 11,
+                generation: 0,
+            },
+            [7.0, 0.0, 7.0],
+            [0.0; 3],
+            0.35,
+            false,
+            0,
+        ),
+        DiscActor::foot(
+            EntityId {
+                index: 15,
+                generation: 0,
+            },
+            [7.0, 6.0, 7.0],
+            [0.0; 3],
+            0.35,
+            true,
+            0,
+        ),
+    ];
+    let setup = HoverDiscSetup {
+        colliders: &colliders,
+        hull_states: &states,
+        ..HoverDiscSetup::compat_fixture()
+    };
+    let mut inputs = Vec::with_capacity(20);
+    let mut scratch = HoverDiscScratch::with_capacity(32);
+    let mut output = HoverDiscOutput::with_capacity(64);
+    let mut step_once = |f: &mut HoverFleet, actors: &mut [DiscActor], tick: u32| {
+        inputs.clear();
+        for slot in 0..16_u32 {
+            inputs.push(FleetInput::new(
+                slot,
+                [0.8, 0.0, ((slot + tick / 30) % 3) as f32 - 1.0],
+            ));
+        }
+        f.step_all(
+            &inputs,
+            &RollingField,
+            &WorldPhysics::EARTH,
+            &HoverLimits::DEFAULT,
+            &ClimbTuning::AIR_TIME,
+            tick_dt(),
+        );
+        output.clear();
+        f.resolve_disc_contacts_with(
+            LibmBare,
+            &setup,
+            actors,
+            &mut scratch,
+            &mut |_, _| true,
+            &mut |_, _| true,
+            &mut output,
+        )
+        .expect("valid disc pass")
+    };
+
+    // Warm-up tick.
+    let _ = step_once(&mut f, &mut actors, 0);
+
+    let (pushed_total, counted) = alloc_counter::measure(|| {
+        let mut pushed = 0_u64;
+        for tick in 1..=300_u32 {
+            let stats = step_once(&mut f, &mut actors, tick);
+            pushed += u64::from(stats.push.pushed);
+        }
+        pushed
+    });
+    assert!(pushed_total > 0, "the disc pass resolved contacts");
+    assert_eq!(
+        counted.allocs, 0,
+        "300 ticks of step_all + resolve_disc_contacts_with allocated {} times ({} bytes)",
+        counted.allocs, counted.bytes
+    );
 }

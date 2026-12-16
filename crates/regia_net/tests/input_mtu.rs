@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Client input larger than the redundancy budget, over real UDP on 127.0.0.1 with the link
-//! sealed as shipped (`CryptoMode::Required`, ADR-7896, DO27 request NET_N1B).
+//! sealed as shipped (`CryptoMode::Required`, ADR-7896, partner request NET_N1B).
 //!
-//! The DO27 shape: a structurally valid order naming 128 units is a 548-byte sample; at
+//! The partner game shape: a structurally valid order naming 128 units is a 548-byte sample; at
 //! redundancy 15 behind a 1200-byte packet cap the whole history no longer fits one datagram.
 //! Before ADR-7896 the third such sample failed with `TooLarge { len: 1654, max: 1154 }`, and
 //! because the refused sample had already entered the history every later send failed too.
@@ -22,9 +22,9 @@ use regia_net::wire::fnv1a_64;
 use regia_net::{CryptoMode, LinkConfig, MAX_RELIABLE_INPUT_BYTES, SendError};
 
 const STEP_MS: u64 = 10;
-/// The packet cap DO27 runs (the `LinkConfig` default).
+/// The packet cap a partner game runs (the `LinkConfig` default).
 const PACKET_CAP: usize = 1200;
-/// DO27's 128-unit order: 546 payload bytes, a 548-byte `Vec<u8>` sample.
+/// a partner game's 128-unit order: 546 payload bytes, a 548-byte `Vec<u8>` sample.
 const ORDER_PAYLOAD: usize = 546;
 
 /// The test game: inputs are opaque byte samples (`len u16 | bytes`).
@@ -200,14 +200,14 @@ fn sample(len: usize, tick: u64) -> Vec<u8> {
     (0..len).map(|i| seed[i % 8] ^ (i as u8)).collect()
 }
 
-/// DO27 NET_N1B: 548-byte samples at redundancy 15 behind a 1200-byte cap. Every send is
+/// A partner game NET_N1B: 548-byte samples at redundancy 15 behind a 1200-byte cap. Every send is
 /// accepted, no datagram exceeds the cap, and the server simulates every tick with its own sample.
 #[test]
 fn large_samples_at_redundancy_15_fit_the_datagram_and_every_tick_arrives() {
     assert_eq!(
         LinkConfig::default().max_packet_bytes,
         PACKET_CAP,
-        "the cap DO27 runs"
+        "the cap a partner game runs"
     );
     let mut rig = Rig::<Orders>::connect(15, 0.0);
     for tick in 0..90u64 {
@@ -339,7 +339,7 @@ fn a_4_kib_input_arrives_intact_on_its_tick() {
     );
 }
 
-/// Several inputs in a row too large for a datagram, mixed with DO27-sized ones: every tick
+/// Several inputs in a row too large for a datagram, mixed with partner-sized ones: every tick
 /// arrives with its own sample.
 #[test]
 fn a_run_of_oversized_inputs_keeps_every_tick() {

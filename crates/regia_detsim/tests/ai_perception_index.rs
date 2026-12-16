@@ -328,7 +328,7 @@ fn indexed_refresh_equals_the_linear_refresh_every_tick() {
 
 #[test]
 fn plain_refresh_is_the_indexed_refresh() {
-    // `refresh` (S-10's entry point, which DO27's tests and the pins call) runs the indexed path with a
+    // `refresh` (S-10's entry point, which a partner game's tests and the pins call) runs the indexed path with a
     // fresh scratch: same boards as the linear scan on a dense, a sparse and a degenerate world.
     for (seed, n, side) in [(1u64, 300usize, 400.0f32), (2, 600, 6000.0), (3, 40, 0.0)] {
         let mut battle = Battle::new(seed, n, 3, side);

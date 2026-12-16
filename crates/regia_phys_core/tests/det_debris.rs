@@ -1108,7 +1108,7 @@ fn fracture_pieces_round_trip_hull_conversion_and_hostile_refusal() {
 }
 
 // -------------------------------------------------------------------------------------------------
-// 9. Strict goldens with PLATFORM LEGS output (locked after x86-64 + aarch64 verification)
+// 9. Strict state words with PLATFORM LEGS output for cross-architecture comparison
 // -------------------------------------------------------------------------------------------------
 
 /// Rigid debris golden: 32 fracture-piece hulls dropped into a pit with quantize-on-store enabled,
@@ -1225,8 +1225,6 @@ fn degenerate_and_zero_dt_steps_stay_finite() {
     );
 }
 
-// Strict goldens. Inertia uses `(R * I) * Rᵀ` (ADR-14732, re-pinned in ADR-14795).
-// ADR-15060 revisits a multi-point contact on a finite convex static that one soft push leaves
-// past LINEAR_SLOP, so the cuboid pit settles to these hashes.
-const LOCKED_RIGID_QUANTIZED_HASH: u64 = 0x646f_6a2b_2740_90c9;
-const LOCKED_MIXED_HASH: u64 = 0x2cef_1d0d_746a_795d;
+// Strict hashes include the debris world, its contact loads and the chunk states.
+const LOCKED_RIGID_QUANTIZED_HASH: u64 = 0xa0cc_7e00_edae_d710;
+const LOCKED_MIXED_HASH: u64 = 0xd138_070b_ce38_89ec;

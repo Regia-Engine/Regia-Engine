@@ -401,12 +401,12 @@ pub fn spline_gizmo(spline: &Spline, tf: &Transform) -> SplineGizmo {
     }
 }
 
-fn cross(at: [f32; 3], color: [f32; 4], out: &mut Vec<Line>) {
+fn cross(at: [f32; 3], half: f32, color: [f32; 4], out: &mut Vec<Line>) {
     for axis in 0..3 {
         let mut a = at;
         let mut b = at;
-        a[axis] -= HANDLE_HALF_M;
-        b[axis] += HANDLE_HALF_M;
+        a[axis] -= half;
+        b[axis] += half;
         out.push((a, b, color));
     }
 }
@@ -443,25 +443,88 @@ fn cached_spline_gizmo(world: &mut World, entity: Entity, tf: &Transform) -> Opt
 /// Lines for a spline's gizmo; the selected one adds crosses on control points and tangent handles
 /// with stems.
 fn spline_lines(g: &SplineGizmo, selected: bool, out: &mut Vec<Line>) {
+    spline_helper_lines(g, selected, 1.0, out);
+}
+
+/// Lines for a spline's gizmo with the handle crosses scaled by `handle_scale` (a pane's icon
+/// size, VPD-06); the selected one adds crosses on control points and tangent handles with stems.
+pub fn spline_helper_lines(g: &SplineGizmo, selected: bool, handle_scale: f32, out: &mut Vec<Line>) {
     out.extend_from_slice(&g.curve);
     if !selected {
         return;
     }
+    let half = HANDLE_HALF_M * handle_scale;
     for p in &g.points {
-        cross(*p, SELECTED_COLOR, out);
+        cross(*p, half, SELECTED_COLOR, out);
     }
     for h in &g.tangents {
         if let Some(p) = g.points.get(h.point) {
             out.push((*p, h.position, TANGENT_COLOR));
         }
-        cross(h.position, TANGENT_COLOR, out);
+        cross(h.position, half, TANGENT_COLOR, out);
     }
+}
+
+/// The spline helpers a pane draws (VPD-06): the selected splines always (with their handles),
+/// every other spline while [`ProcPreview::show_volumes`] is on, unselected ones in entity order up
+/// to [`MAX_VOLUMES`]. Each is `(entity, gizmo, selected)`. Reads the tessellation [`tick`]
+/// cached and tessellates only an entry that is missing or stale, so it needs no mutable world.
+#[must_use]
+pub fn spline_helpers(world: &World) -> Vec<(Entity, SplineGizmo, bool)> {
+    let show_all = world
+        .get_resource::<ProcPreview>()
+        .is_some_and(|p| p.show_volumes);
+    let selected: Vec<Entity> = world
+        .get_resource::<crate::selection::Selection>()
+        .map(|s| s.entities().to_vec())
+        .unwrap_or_default();
+    if !show_all && selected.is_empty() {
+        return Vec::new();
+    }
+    let Some(id) = world.component_id::<Spline>() else {
+        return Vec::new();
+    };
+    let mut splines: Vec<Entity> = world
+        .archetypes()
+        .iter()
+        .filter(|archetype| archetype.contains(id))
+        .flat_map(|archetype| archetype.entities().iter().map(|entity| entity.id()))
+        .collect();
+    splines.sort();
+    let mut entities: Vec<Entity> = splines.iter().copied().filter(|e| selected.contains(e)).collect();
+    if show_all {
+        entities.extend(
+            splines
+                .iter()
+                .filter(|e| !selected.contains(e))
+                .take(MAX_VOLUMES.saturating_sub(entities.len())),
+        );
+    }
+    let cache = world.get_resource::<SplineGizmoCache>();
+    entities
+        .into_iter()
+        .filter_map(|e| {
+            let spline = world.get::<Spline>(e)?;
+            let tf = transform_of(world, e);
+            let gizmo = match cache.and_then(|c| c.entries.get(&e)) {
+                Some((cached, ttf, gizmo)) if cached == spline && *ttf == tf => gizmo.clone(),
+                _ => spline_gizmo(spline, &tf),
+            };
+            Some((e, gizmo, selected.contains(&e)))
+        })
+        .collect()
 }
 
 /// Shape and spline gizmos: the selected entities always (uncapped), every other volume while
 /// [`ProcPreview::show_volumes`] is on, unselected ones in entity order up to [`MAX_VOLUMES`].
 #[must_use]
 pub fn volume_lines(world: &mut World) -> Vec<Line> {
+    gizmo_lines(world, true)
+}
+
+/// [`volume_lines`]; without `splines` the spline gizmos are only tessellated into the cache
+/// [`spline_helpers`] reads (each pane draws them with its own icon filter, VPD-06).
+fn gizmo_lines(world: &mut World, splines: bool) -> Vec<Line> {
     let show_all = world
         .get_resource::<ProcPreview>()
         .is_some_and(|p| p.show_volumes);
@@ -498,6 +561,7 @@ pub fn volume_lines(world: &mut World) -> Vec<Line> {
         }
         if world.get::<Spline>(e).is_some()
             && let Some(gizmo) = cached_spline_gizmo(world, e, &tf)
+            && splines
         {
             spline_lines(&gizmo, is_selected, &mut out);
         }
@@ -596,14 +660,15 @@ pub fn biome_lines(world: &mut World) -> Vec<Line> {
 }
 
 /// One editor frame of the viewport side: keeps the camera anchor current and draws the overlay and
-/// the volume gizmos into the debug lines.
+/// the shape volume gizmos into the debug lines. Spline gizmos are only cached here: every pane
+/// draws them under its own icon filter ([`spline_helpers`], VPD-06).
 #[tracing::instrument(target = "regia_editor", skip_all, name = "procgen_view_tick")]
 pub fn tick(world: &mut World) {
     if world.contains_resource::<ProcPreview>() {
         sync_view_anchor(world);
     }
     let mut lines = overlay_lines(world);
-    lines.extend(volume_lines(world));
+    lines.extend(gizmo_lines(world, false));
     lines.extend(biome_lines(world));
     lines.extend(super::biome_overlay::biome_view_lines(world));
     lines.extend(inspect_hover_lines(world));

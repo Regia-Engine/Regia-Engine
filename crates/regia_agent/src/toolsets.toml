@@ -1,9 +1,9 @@
 # Curated profiles use method patterns; namespace groups are derived from the schema.
 [profiles]
-core = ["agent.hello", "agent.guide", "agent.schema", "agent.toolsets", "agent.find_methods", "types.*", "seeing.screenshot", "seeing.capture_sequence", "seeing.contact_sheet", "seeing.pick_entity", "editor.select", "editor.get_selection", "editor.undo", "editor.redo", "editor.undo_to", "editor.history", "editor.save_level", "editor.play", "editor.stop", "play.wait_until", "play.expect"]
+core = ["agent.hello", "agent.guide", "agent.schema", "agent.toolsets", "agent.find_methods", "agent.find_tool", "agent.describe_tool", "agent.call_tool", "types.*", "seeing.screenshot", "seeing.capture_sequence", "seeing.contact_sheet", "seeing.pick_entity", "editor.select", "editor.get_selection", "editor.undo", "editor.redo", "editor.undo_to", "editor.history", "editor.save_level", "editor.play", "editor.stop", "play.wait_until", "play.expect"]
 level-design = ["scene.*", "terrain.*", "level.*", "prefab.*", "editor.select", "editor.focus", "editor.spawn", "editor.set_property", "editor.surface_snap_stroke", "editor.mesh_paint_*"]
 rendering = ["render.*", "camera.*", "lighting.*", "material.*", "sky.*"]
 animation = ["anim.*", "animation.*", "riggraph.*", "pose.*", "sequencer.*"]
-audio = ["audio.*", "dsp.*", "sound.*"]
+audio = ["audio.*", "dsp.*", "sound.*", "editor.dsp_canvas", "editor.audio_patch_edit"]
 debug = ["logs.*", "diagnostics.*", "profiler.*", "telemetry.*", "play.*", "errors.*"]
 build = ["agent.build_game", "agent.hot_reload", "agent.cook", "agent.package", "agent.run_tests", "agent.job_status", "agent.job_cancel", "cook.*"]

@@ -92,6 +92,8 @@ fn clouds_json(settings: &CloudSettings, source: &str) -> Value {
         "detail_scale_m": settings.detail_scale_m,
         "genus": genus_of(settings),
         "genera": CloudGenus::NAMES,
+        "delta_scaled_shadow": settings.delta_scaled_shadow,
+        "two_stream_sky": settings.two_stream_sky,
         "look": {
             "diffusion": settings.look.diffusion,
             "erosion": settings.look.erosion,
@@ -125,13 +127,140 @@ fn genus_of(settings: &CloudSettings) -> Value {
         .map_or(Value::Null, |g| json!(g.name()))
 }
 
+/// Last packed weather map, keyed independently of periodic wind translation: every figure
+/// `render.get_clouds` reads from it is a whole-map mean or sum, which translation leaves unchanged.
+#[derive(Resource)]
+struct WeatherMapCache {
+    key: CloudSettings,
+    map: regia_render::WeatherMap,
+}
+
+/// The weather map for `settings`, repacked only when the layer configuration changes.
+fn cached_weather_map<'w>(world: &'w mut World, settings: &CloudSettings) -> &'w regia_render::WeatherMap {
+    let key = CloudSettings {
+        coverage: settings.coverage,
+        cloud_type: settings.cloud_type,
+        density: settings.density,
+        altitude_bottom: settings.altitude_bottom,
+        altitude_top: settings.altitude_top,
+        map_resolution: settings.map_resolution,
+        pattern: settings.pattern,
+        domain_m: settings.domain_m,
+        seed: settings.seed,
+        ..CloudSettings::default()
+    };
+    if world
+        .get_resource::<WeatherMapCache>()
+        .is_none_or(|cache| cache.key != key)
+    {
+        let map = regia_render::build_weather_map(settings);
+        world.insert_resource(WeatherMapCache { key, map });
+    }
+    &world.resource::<WeatherMapCache>().map
+}
+
 /// `render.get_clouds`: the cloud layer the renderer uses, where it comes from, and the cloud
 /// transmittance map, fog coupling and overcast switches.
 pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
+    let _span = tracing::info_span!("agent_cloud_diagnostics").entered();
     let (settings, source) = effective(world);
     let mut out = clouds_json(&settings, source);
     out["look_override"] = override_json(world);
+    let weather = cached_weather_map(world, &settings);
+    out["pt_compare"] = pt_compare_json(&settings, weather);
+    let mean_transmittance_estimate = regia_render::cloud_mean_sun_transmittance(&settings, weather);
+    let renderer = world
+        .get_resource::<regia_render::RuntimeRenderer>()
+        .map(|r| &r.0);
+    let frame = world.get_resource::<regia_render::ExtractedFrame>();
+    out["direct_sun"] = json!({
+        "mean_transmittance_estimate": mean_transmittance_estimate,
+        "map_active": renderer.is_some_and(|r| r.cloud_sun_map_active()),
+        "renderer_frame": renderer.map_or(0, |r| r.frame_index()),
+        "renderer_settled": renderer.zip(frame).is_some_and(|(r, f)| {
+            let mut current = settings;
+            // Wind time advances between extraction and polling without changing the layer configuration.
+            current.time_s = f.outdoor.clouds.time_s;
+            current.drift_offset_m = f.outdoor.clouds.drift_offset_m;
+            if f.outdoor.planet.is_airless() {
+                current.coverage = 0.0;
+            }
+            r.frame_index() > 0 && !r.sky_rebuilding()
+                && r.outdoor_params().clouds == f.outdoor.clouds
+                && current == f.outdoor.clouds
+        }),
+        "renderer_coverage": renderer.map(|r| r.outdoor_params().clouds.coverage),
+        "physical_atmosphere": world.get_resource::<regia_render::RenderSettings>()
+            .is_some_and(|s| s.profile.physical_atmosphere),
+        "authored_illuminance_lux": frame.and_then(|f| f.directional.as_ref()).map(|s| s.illuminance),
+    });
     Ok(out)
+}
+
+/// The broken-cloud rows of `cloud_compare --broken` (ADR-3252): ground light under the default
+/// layer at three coverages and two suns, relative to the clear ground, raster against the path
+/// tracer, per raster model (`screen`: the default frame's screen-space shadow; `map_sky`: the
+/// transmittance map and the overcast sky light) and switch set. Recorded on lavapipe at the
+/// size the ADR names; rerun the example to refresh them.
+pub(crate) const BROKEN_CLOUD_ROWS: &[BrokenCloudRow] = &crate::clouds_pt_rows::ROWS;
+
+/// One recorded broken-cloud row ([`BROKEN_CLOUD_ROWS`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BrokenCloudRow {
+    /// Layer name (`broken_025`, `broken_050`, `broken_080`).
+    pub layer: &'static str,
+    /// Coverage setting.
+    pub coverage: f32,
+    /// Sun elevation, degrees.
+    pub sun_elevation_deg: f32,
+    /// Raster model: `screen` or `map_sky`.
+    pub model: &'static str,
+    /// Switch set: `off`, `delta`, `two_stream`, `both`.
+    pub switches: &'static str,
+    /// Raster ground light relative to clear.
+    pub raster_total: f32,
+    /// Traced ground light relative to clear.
+    pub pt_total: f32,
+    /// The old uniform-mix estimate relative to clear.
+    pub uniform_mix_total: f32,
+    /// `log2(raster / traced)`, stops.
+    pub luminance_log2: f32,
+    /// Mean FLIP raster against traced.
+    pub flip_mean: f32,
+}
+
+/// `pt_compare` of `render.get_clouds`: the switches' numbers for the current layer and the
+/// recorded broken-cloud rows.
+fn pt_compare_json(settings: &CloudSettings, weather: &regia_render::WeatherMap) -> Value {
+    // The Earth's ground albedo, as the frame's overcast reads the planet's.
+    let a = regia_render::AtmosphereParameters::earth().ground_albedo;
+    let albedo = 0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2];
+    let adr321 =
+        1.0 - regia_render::CLOUD_OVERCAST_DIM * regia_render::cloud_overcast_factor(settings, weather);
+    let two_stream = regia_render::cloud_two_stream_sky_keep(settings, weather, albedo);
+    let rows: Vec<Value> = BROKEN_CLOUD_ROWS
+        .iter()
+        .map(|r| {
+            json!({
+                "layer": r.layer,
+                "coverage": r.coverage,
+                "sun_elevation_deg": r.sun_elevation_deg,
+                "model": r.model,
+                "switches": r.switches,
+                "raster_total": r.raster_total,
+                "pt_total": r.pt_total,
+                "uniform_mix_total": r.uniform_mix_total,
+                "luminance_log2": r.luminance_log2,
+                "flip_mean": r.flip_mean,
+            })
+        })
+        .collect();
+    json!({
+        "delta_shadow_depth_scale": regia_render::CLOUD_DELTA_SHADOW_SCALE,
+        "sky_keep": { "adr321": adr321, "two_stream": two_stream },
+        "source": crate::clouds_pt_rows::SOURCE,
+        "broken_cloud_rows": rows,
+    })
 }
 
 fn number(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
@@ -275,6 +404,12 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     if let Some(on) = flag(params, "overcast_ibl")? {
         after.overcast_ibl = on;
     }
+    if let Some(on) = flag(params, "delta_scaled_shadow")? {
+        after.delta_scaled_shadow = on;
+    }
+    if let Some(on) = flag(params, "two_stream_sky")? {
+        after.two_stream_sky = on;
+    }
     // Every parameter is valid: only now change the pinned look (a refused call changes nothing).
     if let Some(mut weather) = world.get_resource_mut::<Weather>() {
         let kept = if clear {
@@ -295,6 +430,68 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_sun_queries_reuse_the_map_while_the_wind_clock_advances() {
+        let mut world = World::new();
+        world.insert_resource(CloudSettings::coverage_layer(0.5));
+        let first = get(&mut world).expect("cloud query");
+        let before = regia_render::cloud_work_counters();
+        for frame in 1..=16 {
+            world.resource_mut::<CloudSettings>().time_s = frame as f32 / 60.0;
+            let next = get(&mut world).expect("cloud query");
+            assert_eq!(
+                next["direct_sun"]["mean_transmittance_estimate"],
+                first["direct_sun"]["mean_transmittance_estimate"]
+            );
+        }
+        assert_eq!(
+            regia_render::cloud_work_counters().since(before).weather_maps,
+            0,
+            "predicate polling must not repack an unchanged weather map"
+        );
+        world.resource_mut::<CloudSettings>().coverage = 1.0;
+        let covered = get(&mut world).expect("cloud query");
+        assert!(
+            covered["direct_sun"]["mean_transmittance_estimate"]
+                .as_f64()
+                .expect("estimate")
+                < first["direct_sun"]["mean_transmittance_estimate"]
+                    .as_f64()
+                    .expect("estimate"),
+            "a changed layer invalidates the estimate"
+        );
+        world.resource_mut::<CloudSettings>().density = 0.0;
+        assert_eq!(
+            get(&mut world).expect("cloud query")["direct_sun"]["mean_transmittance_estimate"],
+            1.0,
+            "zero extinction invalidates an opaque estimate"
+        );
+    }
+
+    #[test]
+    fn direct_sun_diagnostics_distinguish_settings_from_a_drawn_map() {
+        let mut world = World::new();
+        let clear = get(&mut world).expect("cloud query");
+        assert_eq!(clear["direct_sun"]["mean_transmittance_estimate"], 1.0);
+        assert_eq!(clear["direct_sun"]["renderer_settled"], false);
+        assert_eq!(clear["direct_sun"]["map_active"], false);
+        world.insert_resource(CloudSettings {
+            shadow_map: true,
+            ..CloudSettings::coverage_layer(1.0)
+        });
+        let covered = get(&mut world).expect("cloud query");
+        assert!(
+            covered["direct_sun"]["mean_transmittance_estimate"]
+                .as_f64()
+                .expect("estimate")
+                < 0.03
+        );
+        assert_eq!(
+            covered["direct_sun"]["map_active"], false,
+            "no renderer has drawn this map"
+        );
+    }
 
     #[test]
     fn get_reports_the_map_switches_off_by_default() {
@@ -556,5 +753,77 @@ mod tests {
         assert_eq!(pinned.cirrus_shear, Some(3.0));
         assert!(pinned.diffusion.is_none());
         assert!(pinned.is_finite());
+    }
+
+    /// ADR-3252: the switches are reported off, `set` turns them on, and `pt_compare` carries the
+    /// recorded broken-cloud rows (three coverages, two suns, both models, every switch set).
+    #[test]
+    fn get_reports_the_light_switches_and_the_broken_cloud_rows() {
+        let mut world = World::new();
+        let got = get(&mut world).expect("get");
+        assert_eq!(got["delta_scaled_shadow"], false);
+        assert_eq!(got["two_stream_sky"], false);
+        let pt = &got["pt_compare"];
+        assert!(
+            pt["delta_shadow_depth_scale"]
+                .as_f64()
+                .is_some_and(|v| (v - 0.2775).abs() < 1e-6)
+        );
+        // No clouds by default: the sky keeps all its light either way.
+        assert_eq!(pt["sky_keep"]["adr321"], 1.0);
+        assert_eq!(pt["sky_keep"]["two_stream"], 1.0);
+        let rows = pt["broken_cloud_rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 3 * 2 * 2 * 4, "{rows:?}");
+        for layer in ["broken_025", "broken_050", "broken_080"] {
+            for model in ["screen", "map_sky"] {
+                for switches in ["off", "delta", "two_stream", "both"] {
+                    let n = rows
+                        .iter()
+                        .filter(|r| r["layer"] == layer && r["model"] == model && r["switches"] == switches)
+                        .count();
+                    assert_eq!(n, 2, "{layer} {model} {switches}: one row per sun");
+                }
+            }
+        }
+        assert!(
+            rows.iter()
+                .all(|r| r["flip_mean"].as_f64().is_some_and(|f| (0.0..=1.0).contains(&f)))
+        );
+        // The rows are a measurement: the source names the run, and each row's gap in stops is the
+        // one its two totals give (to the four decimals the table keeps).
+        assert!(
+            pt["source"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("cloud_compare --broken, ")),
+            "{}",
+            pt["source"]
+        );
+        for r in rows {
+            let number = |name: &str| r[name].as_f64().expect(name);
+            let (raster, traced) = (number("raster_total"), number("pt_total"));
+            assert!(raster > 0.0 && traced > 0.0, "{r}");
+            assert!(
+                ((raster / traced).log2() - number("luminance_log2")).abs() < 2.0e-3,
+                "{r}"
+            );
+        }
+        for sun in [60.0, 15.0] {
+            let n = rows.iter().filter(|r| r["sun_elevation_deg"] == sun).count();
+            assert_eq!(n, rows.len() / 2, "sun {sun}");
+        }
+        let out = set(
+            &mut world,
+            &json!({ "coverage": 0.5, "delta_scaled_shadow": true, "two_stream_sky": true }),
+        )
+        .expect("set");
+        assert_eq!(out["after"]["delta_scaled_shadow"], true);
+        assert_eq!(out["after"]["two_stream_sky"], true);
+        let settings = *world.get_resource::<CloudSettings>().expect("resource");
+        assert!(settings.delta_scaled_shadow && settings.two_stream_sky);
+        let got = get(&mut world).expect("get");
+        let keep = &got["pt_compare"]["sky_keep"];
+        assert!(keep["two_stream"].as_f64() > keep["adr321"].as_f64(), "{keep}");
+        let err = set(&mut world, &json!({ "two_stream_sky": 1 })).expect_err("not a bool");
+        assert!(err.message.contains("two_stream_sky"), "{}", err.message);
     }
 }

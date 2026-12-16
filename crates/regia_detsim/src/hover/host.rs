@@ -14,7 +14,10 @@
 //!
 //! [`HoverFleet`] does the three for every hull of a match in ascending slot order, with no heap
 //! allocation per tick. Hulls collide with each other and with static obstacles when the host calls
-//! [`HoverFleet::resolve_contacts`] after the step ([`HullContactSetup`], ADR-10747).
+//! [`HoverFleet::resolve_contacts`] (oriented boxes, [`HullContactSetup`], ADR-10747) or
+//! [`HoverFleet::resolve_disc_contacts`] (ground-plane disc-parity pass with roles, anchors,
+//! tunnel floors, airborne clearance, crushes and ram/smash damage, [`HoverDiscSetup`],
+//! ADR-15576) after the step.
 //!
 //! Every function is lockstep code: IEEE `+ - * /` in source order, `sin`, `cos` and `atan2` through
 //! [`crate::math`], no allocation per tick, no threads, no hash containers.
@@ -46,9 +49,26 @@ use crate::math;
 use super::{ClimbTuning, HoverLimits, HoverParams, HoverState, WorldPhysics, step_with};
 
 mod contact;
+pub mod seam;
 pub use contact::{
     HullCollider, HullContact, HullContactConfig, HullContactError, HullContactOther, HullContactSetup,
 };
+pub mod tow;
+pub use seam::{
+    HoverContactEvent, HoverContactKind, HoverDrivePlan, HoverFloor, HoverHullGeometry, HoverHullShape,
+    HoverRotationMode, HoverSeam, HoverSeamError, HoverSeamReport, HoverSlotDrive, QueryFloor, SamplerFloor,
+    hover_state_rotation,
+};
+mod disc;
+pub use disc::{
+    BodyLayers, ContactRecord, DISC_FEATURE_CRUSH, DISC_FEATURE_PUSH, DetMath, DiscActor, DiscAllow,
+    DiscBody, DiscFloorRule, DiscPassOrder, DiscPushParams, DiscPushSolver, DiscPushStats, DiscRam, DiscRole,
+    EntityId, FleetContactError, FleetContactMode, FleetContactRequest, FleetContactSummary, HoverDiscError,
+    HoverDiscOutput, HoverDiscScratch, HoverDiscSetup, HoverDiscStats, HullDiscCollider, HullDiscState,
+    LibmBare, PairFilter, PinnedLibm, RamDamageParams, RamMassRule, ResponseRule, disc_static_flags,
+    push_disc_events, ram_damage_raw, validate_disc_push_params,
+};
+pub use tow::{CargoRecord, HoverTowCarry, TowCarryError, TowEvent, TowEventKind, TowInspection, TowSubject};
 
 /// The floor height under a point of the XZ plane, for the hover host.
 ///

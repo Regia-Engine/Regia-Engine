@@ -80,7 +80,7 @@ Regia Engine's own `regia_ecs` facade). The pieces you will meet most often:
   support controlled agent tests. Image goldens use the same scene, inputs, seed, render settings
   and reference backend (lavapipe); matching the timestep alone does not guarantee identical
   pixels on different GPU backends. See [Golden images](agents/goldens.md).
-- **Driven by a game project.** *Direct Order 27* drives a large part of
+- **Driven by a game project.** *A partner game* drives a large part of
   the feature set and its priorities: terrain, atmosphere and the sim bridge exist because that
   game needs them.
 

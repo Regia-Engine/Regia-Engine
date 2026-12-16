@@ -2,9 +2,7 @@
 
 Owner: `regia_nav::det::navmesh` (`NavMesh::to_bytes` / `NavMesh::from_bytes`, ADR-8174). The cooked navigation mesh a
 lockstep authority arms for a map: written once at cook time by `NavMesh::bake` + `to_bytes`, loaded by the authority
-with `from_bytes`, never baked at match time. The layout is Direct Order 27's cooked navmesh copied whole (tag
-regia-absorb-2), so its files load unchanged; the format enters the engine at its version 2 (no Regia version 1 file
-exists, `ENTERED_AT` in the `cargo xtask check-formats` tests).
+with `from_bytes`, never baked at match time. The versioned loader accepts the supported historical layout unchanged.
 
 All integers little-endian. Every `f32` is written as its canonical bits: `-0.0` is written as `+0.0`, every NaN as
 `0x7fc0_0000`.

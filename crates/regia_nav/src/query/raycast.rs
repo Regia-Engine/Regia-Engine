@@ -216,9 +216,9 @@ fn inward_normal(poly: &NavPoly, edge: usize) -> Vec3 {
     Vec3::new(-ox, 0.0, -oz).normalize_or_zero()
 }
 
-/// Squared XZ distance from `(px, pz)` to the segment `(ax, az)-(bx, bz)`.
-pub(crate) fn seg_dist_sq(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
-    let (ex, ez) = (bx - ax, bz - az);
+/// Squared XZ distance from `(px, pz)` to the segment `(ax, az)-(bx, b_z)`.
+pub(crate) fn seg_dist_sq(px: f32, pz: f32, ax: f32, az: f32, bx: f32, b_z: f32) -> f32 {
+    let (ex, ez) = (bx - ax, b_z - az);
     let len_sq = ex * ex + ez * ez;
     let t = if len_sq > 0.0 {
         (((px - ax) * ex + (pz - az) * ez) / len_sq).clamp(0.0, 1.0)

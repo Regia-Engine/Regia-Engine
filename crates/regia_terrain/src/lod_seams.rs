@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn shipped_configs_keep_their_morph_bands_bit_for_bit() {
         // The cap only binds where `(1 - morph_fraction) * range_factor < sqrt(2)`: every
-        // configuration in use (DO27 profiles 2.5 / 3.5 / 5.0, the default 4.0, the 2.0 look
+        // configuration in use (a partner game profiles 2.5 / 3.5 / 5.0, the default 4.0, the 2.0 look
         // test, all with the default 0.25 band) keeps the band it had, so no image changes.
         for range_factor in [2.0f32, 2.5, 3.5, 4.0, 5.0] {
             let config = CdlodConfig {

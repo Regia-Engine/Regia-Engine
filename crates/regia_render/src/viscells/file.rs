@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `<map>.viscells.ron` version 1: cells with oriented-box bounds and convex portal quads between
-//! cell pairs (`docs/specs/25-sim-bridge-and-do27.md` § 7.7, ADR-7586). Loading validates every
+//! cell pairs (`docs/specs/25-sim-bridge.md` § 7.7, ADR-7586). Loading validates every
 //! rule and refuses a bad file with a documented error code ([`VisCellsError::code`]); a valid
 //! file becomes [`VisCells`], the runtime resource the traversal reads.
 
@@ -326,7 +326,7 @@ impl VisPortal {
     }
 }
 
-/// A validated `<map>.viscells.ron` (`docs/specs/25-sim-bridge-and-do27.md` § 7.7): the resource
+/// A validated `<map>.viscells.ron` (`docs/specs/25-sim-bridge.md` § 7.7): the resource
 /// the portal traversal reads. Insert it to turn cell culling on; remove it to turn it off.
 ///
 /// # Example

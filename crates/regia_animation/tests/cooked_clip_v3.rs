@@ -78,6 +78,7 @@ fn dense_clip(joints: usize) -> AnimationClip {
         time: 0.75,
         name: "Footstep_L".into(),
         payload: Some("(volume: 0.5)".into()),
+        duration: None,
     });
     clip
 }
@@ -94,17 +95,82 @@ fn cooked_file(payload: &[u8]) -> Vec<u8> {
     encode_cooked_file(&header, payload).expect("encode")
 }
 
-/// The v2 payload byte for byte: magic, version 2, then the postcard clip.
+#[derive(serde::Serialize)]
+struct NotifyV2<'a> {
+    time: f32,
+    name: &'a str,
+    payload: &'a Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct NamedCurveV2<'a> {
+    name: &'a str,
+    curve: &'a TrackCurve<f32>,
+}
+
+#[derive(serde::Serialize)]
+struct PropertyTrackV2<'a> {
+    path: &'a str,
+    curve: &'a TrackCurve<f32>,
+}
+
+#[derive(serde::Serialize)]
+struct ClipV2<'a> {
+    name: &'a str,
+    duration: f32,
+    sample_rate: f32,
+    tracks: &'a [JointTrack],
+    morph_tracks: &'a [MorphTrack],
+    notifies: Vec<NotifyV2<'a>>,
+    curves: Vec<NamedCurveV2<'a>>,
+    property_tracks: Vec<PropertyTrackV2<'a>>,
+    root_motion: &'a Option<regia_animation::clip::RootMotionTrack>,
+}
+
+/// The v2 payload byte for byte: magic, version 2, then the v2 postcard clip.
 fn v2_payload(clip: &AnimationClip) -> Vec<u8> {
+    let v2 = ClipV2 {
+        name: &clip.name,
+        duration: clip.duration,
+        sample_rate: clip.sample_rate,
+        tracks: &clip.tracks,
+        morph_tracks: &clip.morph_tracks,
+        notifies: clip
+            .notifies
+            .iter()
+            .map(|n| NotifyV2 {
+                time: n.time,
+                name: &n.name,
+                payload: &n.payload,
+            })
+            .collect(),
+        curves: clip
+            .curves
+            .iter()
+            .map(|c| NamedCurveV2 {
+                name: &c.name,
+                curve: &c.curve,
+            })
+            .collect(),
+        property_tracks: clip
+            .property_tracks
+            .iter()
+            .map(|t| PropertyTrackV2 {
+                path: &t.path,
+                curve: &t.curve,
+            })
+            .collect(),
+        root_motion: &clip.root_motion,
+    };
     let mut out = b"FCLP".to_vec();
     out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&postcard::to_allocvec(clip).expect("postcard"));
+    out.extend_from_slice(&postcard::to_allocvec(&v2).expect("postcard"));
     out
 }
 
 #[test]
 fn the_cooked_clip_format_is_version_three() {
-    assert_eq!(CLIP_FORMAT_VERSION, 3);
+    assert_eq!(CLIP_FORMAT_VERSION, 4);
 }
 
 #[test]
@@ -115,7 +181,10 @@ fn a_compressed_v3_clip_decodes_within_the_spec_error_bound_of_its_source() {
     let payload = source
         .to_compressed_cooked_payload(Some(&skeleton), &settings)
         .expect("compressed payload");
-    assert_eq!(AnimationClip::cooked_payload_version(&payload), 3);
+    assert_eq!(
+        AnimationClip::cooked_payload_version(&payload),
+        CLIP_FORMAT_VERSION
+    );
     let compressed = AnimationClip::compressed_cooked_payload(&payload).expect("a compressed body");
     let (_, decoded) = load_cooked_clip(&cooked_file(&payload)).expect("the cooked file loads");
 
@@ -228,7 +297,10 @@ fn a_slerp_rotation_track_keeps_its_flag_and_every_key() {
 fn the_lossless_v3_payload_round_trips_exactly() {
     let source = dense_clip(3);
     let payload = source.to_cooked_payload().expect("payload");
-    assert_eq!(AnimationClip::cooked_payload_version(&payload), 3);
+    assert_eq!(
+        AnimationClip::cooked_payload_version(&payload),
+        CLIP_FORMAT_VERSION
+    );
     assert!(AnimationClip::compressed_cooked_payload(&payload).is_none());
     assert_eq!(
         AnimationClip::from_cooked_payload(&payload).expect("decodes"),
@@ -245,7 +317,10 @@ fn a_v2_clip_still_loads_and_migrates_to_v3_unchanged() {
     assert_eq!(loaded, source);
 
     let migrated = migrate_cooked_clip_file(&file).expect("migrate");
-    assert_eq!(cooked_clip_file_version(&migrated).expect("probe"), Some(3));
+    assert_eq!(
+        cooked_clip_file_version(&migrated).expect("probe"),
+        Some(CLIP_FORMAT_VERSION)
+    );
     let (_, again) = load_cooked_clip(&migrated).expect("the migrated file loads");
     assert_eq!(
         again, source,

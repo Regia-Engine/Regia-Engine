@@ -55,5 +55,11 @@
             origin: "copy of crates/regia_agent/src/fuzz_targets/fixtures/vfx-bounds.example.ron (the vfx-bounds fuzz target's seed)",
             exercises: "the v8 fold of ADR-8105 row (h): system.bounds (FixedBoundsDef min/max, P-225) with curl and vortex motion inside it",
         ),
+        (
+            version: 9,
+            file: "v9.vfx.ron",
+            origin: "handwritten for ADR-14432 (format batch 3)",
+            exercises: "v9: declared system.parameters (Float, Color, Curve) and system.param_bindings",
+        ),
     ],
 )

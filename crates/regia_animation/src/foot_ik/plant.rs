@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/world/foot_plant.rs, commit d6ed37677), ADR-8012.
-// Full source commit d6ed3767703b1cabb12348cb3deb97ac27ac4fcb (tag regia-absorb-1); mark "adapt".
 //! Foot planting: foot tilt, plant lock and smoothing on top of the foot-IK planner
 //! (`docs/specs/17-animation.md` § 6).
 //!
@@ -44,13 +42,6 @@
 //! [`FootPlanter::report_into`] a caller-kept [`FootPlantReport`], and
 //! [`apply_foot_plant_into`] refreshes forward kinematics along each leg chain in a caller-kept
 //! buffer instead of rebuilding every joint per leg.
-//!
-//! Provenance: adapted from Direct Order 27's foot planner (ADR-8012, `docs/ported-sources.toml`):
-//! the dead-band, ease and slew smoothing, the tilt toward the ground normal with the
-//! `ankle / cos(tilt)` lift, the lift-based planted weight and the reach-limited pelvis drop. Regia
-//! changed: world-space input (any rig transform), any number of legs, the constants as
-//! [`FootPlantSettings`], `nlerp` instead of `slerp`, deterministic transcendentals, and the
-//! horizontal plant lock (new; the source pinned the foot vertically only).
 
 use regia_core::math::{Mat4, Quat, Vec3};
 use regia_ecs::prelude::*;

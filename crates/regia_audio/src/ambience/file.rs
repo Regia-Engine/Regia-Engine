@@ -356,6 +356,12 @@ impl AmbiencePlayer {
         &self.bed
     }
 
+    /// Sets the bed straight to its level for `inputs` ([`AmbienceBed::settle`]); the clock and
+    /// the one-shot schedule do not move.
+    pub fn settle_bed(&mut self, inputs: &AmbienceInputs) {
+        self.bed.settle(inputs);
+    }
+
     /// The ambience clock, seconds.
     #[must_use]
     pub fn clock_secs(&self) -> f64 {

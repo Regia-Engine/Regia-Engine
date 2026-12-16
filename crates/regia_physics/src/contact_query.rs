@@ -15,10 +15,10 @@
 //!   from the reduced mass (rapier reports only its last substep's impulse in contact-force
 //!   events, so a short impact shows in the velocities, not in the reported force).
 //!
-//! The default build reads rapier's narrow phase in place, so nothing here allocates there; the
-//! `phys_v2` build copies the pairs it reads out of the core world's contacts. Provenance: the point-velocity formula is
-//! textbook rigid-body kinematics; the manifold fields are rapier3d's public narrow-phase API
-//! (Apache-2.0).
+//! Both backends read contacts and body kinematics in place without materializing lazy
+//! compatibility views (allocation-free in steady state for pairs with up to two manifolds).
+//! Provenance: the point-velocity formula is textbook rigid-body kinematics; the manifold fields
+//! are rapier3d's public narrow-phase API (Apache-2.0).
 
 use regia_core::math::Vec3;
 use regia_ecs::prelude::Entity;
@@ -83,19 +83,111 @@ pub fn collider_body_motion(world: &PhysicsWorld, collider: Entity) -> Option<Bo
         // contact sounds on streamed ground read.
         return body_motion(world, world.body_handles.get(&collider).copied()?);
     };
-    let rapier_collider = world.colliders.get(handle)?;
-    let Some(parent) = rapier_collider.parent() else {
-        let (at, _) = from_rapier_pose(rapier_collider.position());
-        return Some(BodyMotion {
-            center_of_mass: at,
-            ..BodyMotion::default()
-        });
-    };
-    body_motion(world, parent)
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        let parent = {
+            let state = world.backend.v2.read();
+            let parent_or_pos = world.colliders.with_untracked(|colliders| {
+                let rapier_collider = colliders.get(handle)?;
+                match rapier_collider.parent() {
+                    Some(parent) => Some(Ok(parent)),
+                    None => {
+                        let (at, _) = from_rapier_pose(&crate::backend::phys_v2_query::collider_world_pose(
+                            world,
+                            &state,
+                            rapier_collider,
+                        ));
+                        Some(Err(at))
+                    }
+                }
+            })?;
+            match parent_or_pos {
+                Ok(parent) => {
+                    if !world.bodies.has_pending_change_for(parent) {
+                        return body_motion_v2_untracked(world, &state, parent);
+                    }
+                    parent
+                }
+                Err(at) => {
+                    return Some(BodyMotion {
+                        center_of_mass: at,
+                        ..BodyMotion::default()
+                    });
+                }
+            }
+        };
+        body_motion_from_rapier(world, parent)
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let rapier_collider = world.colliders.get(handle)?;
+        let Some(parent) = rapier_collider.parent() else {
+            let (at, _) = from_rapier_pose(rapier_collider.position());
+            return Some(BodyMotion {
+                center_of_mass: at,
+                ..BodyMotion::default()
+            });
+        };
+        body_motion_from_rapier(world, parent)
+    }
+}
+
+/// The motion of body `parent`; `None` when it is gone.
+fn body_motion(world: &PhysicsWorld, parent: rapier3d::dynamics::RigidBodyHandle) -> Option<BodyMotion> {
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    if !world.bodies.has_pending_change_for(parent) {
+        let state = world.backend.v2.read();
+        return body_motion_v2_untracked(world, &state, parent);
+    }
+    body_motion_from_rapier(world, parent)
+}
+
+/// Reads body motion from committed `phys_v2` state (or the untracked staging store when not yet
+/// committed) without materializing lazy compatibility views.
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+fn body_motion_v2_untracked(
+    world: &PhysicsWorld,
+    state: &crate::backend::phys_v2::V2State,
+    parent: rapier3d::dynamics::RigidBodyHandle,
+) -> Option<BodyMotion> {
+    let entity = world.entity_of_body(parent);
+    if let Some(motion) = state.body_motion(entity, parent) {
+        return Some(motion);
+    }
+    world.bodies.with_untracked(|store| {
+        let body = store.set.get(parent)?;
+        let ov = state.pending_overlay(parent);
+        let inverse_mass = body.mass_properties().local_mprops.inv_mass;
+        let dynamic = body.is_dynamic();
+        let center_of_mass = if let Some((t, r)) = ov.and_then(|o| o.pose) {
+            t + r * from_rapier_vec3(body.local_center_of_mass())
+        } else {
+            from_rapier_vec3(body.center_of_mass())
+        };
+        Some(BodyMotion {
+            body: entity,
+            linear: ov
+                .and_then(|o| o.linear)
+                .unwrap_or_else(|| from_rapier_vec3(body.linvel())),
+            angular: ov
+                .and_then(|o| o.angular)
+                .unwrap_or_else(|| from_rapier_vec3(body.angvel())),
+            center_of_mass,
+            dynamic,
+            inverse_mass: if dynamic && inverse_mass.is_finite() {
+                inverse_mass
+            } else {
+                0.0
+            },
+        })
+    })
 }
 
 /// The motion of rapier body `parent`; `None` when it is gone.
-fn body_motion(world: &PhysicsWorld, parent: rapier3d::dynamics::RigidBodyHandle) -> Option<BodyMotion> {
+fn body_motion_from_rapier(
+    world: &PhysicsWorld,
+    parent: rapier3d::dynamics::RigidBodyHandle,
+) -> Option<BodyMotion> {
     let body = world.bodies.get(parent)?;
     let inverse_mass = body.mass_properties().local_mprops.inv_mass;
     Some(BodyMotion {
@@ -120,8 +212,7 @@ fn body_motion(world: &PhysicsWorld, parent: rapier3d::dynamics::RigidBodyHandle
 #[must_use]
 pub fn contact_sample(world: &PhysicsWorld, a: Entity, b: Entity) -> Option<ContactSample> {
     let (pair, a_first) = pair_of(world, a, b)?;
-    let first = world.colliders.get(pair.collider1)?;
-    let (t, r) = from_rapier_pose(first.position());
+    let (t, r) = pair.collider1_pose(world)?;
     // Touching points when there are any; otherwise every point of the pair (a speculative contact
     // the solver already pushed on: a fast body is stopped the step before its shapes meet).
     let mut sum = Vec3::ZERO;
@@ -315,5 +406,69 @@ mod tests {
         assert!((normal_impulse(3.0, 0.0, 0.5, 0.5) - 3.0).abs() < 1e-6);
         assert_eq!(normal_impulse(0.0, 1.0, 0.5, 0.0), 0.0, "separating: no impulse");
         assert_eq!(normal_impulse(3.0, 0.0, 0.0, 0.0), 0.0, "two fixed bodies");
+    }
+
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    #[test]
+    fn contact_sample_and_motion_never_materialize_compat_views() {
+        use crate::{Collider, ColliderShape, RigidBody, Velocity};
+        use regia_scene::Transform;
+
+        let mut app = regia_app::App::new();
+        app.insert_resource(regia_app::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ));
+        let mut fixed = regia_app::FixedTime::default();
+        fixed.hz = 60.0;
+        app.insert_resource(fixed).add_plugins(crate::PhysicsPlugin);
+        let ground = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+                RigidBody::static_body(),
+                Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: Vec3::new(10.0, 0.5, 10.0),
+                    },
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        let ball = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, 0.25, 0.0)),
+                RigidBody {
+                    can_sleep: false,
+                    ..RigidBody::dynamic()
+                },
+                Collider {
+                    shape: ColliderShape::Sphere { radius: 0.25 },
+                    ..Collider::default()
+                },
+                Velocity {
+                    linear: Vec3::new(2.0, 0.0, 0.0),
+                    angular: Vec3::new(0.0, 0.0, -8.0),
+                },
+            ))
+            .id();
+        for _ in 0..30 {
+            app.update();
+        }
+        let physics = app.world().resource::<PhysicsWorld>();
+        let sample = contact_sample(physics, ball, ground).expect("rolling ball contacts ground");
+        let motion_ball = collider_body_motion(physics, ball).expect("ball motion");
+        let motion_ground = collider_body_motion(physics, ground).expect("ground motion");
+        assert_eq!(physics.bodies.compat_materializations(), 0);
+        assert_eq!(physics.colliders.compat_materializations(), 0);
+        assert_eq!(sample.motion_a, motion_ball);
+        assert_eq!(sample.motion_b, motion_ground);
+        // Materialize compat views afterwards and confirm parity.
+        let ball_handle = physics.body_handle_of(ball).expect("ball body handle");
+        let ground_handle = physics.body_handle_of(ground).expect("ground body handle");
+        let raw_ball = body_motion_from_rapier(physics, ball_handle).expect("raw ball motion");
+        let raw_ground = body_motion_from_rapier(physics, ground_handle).expect("raw ground motion");
+        assert_eq!(motion_ball, raw_ball);
+        assert_eq!(motion_ground, raw_ground);
     }
 }

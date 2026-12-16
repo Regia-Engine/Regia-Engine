@@ -18,12 +18,13 @@ darling_core | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-m
 darling_macro | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24
 downcast-rs | v1.2.1, v2.0.2 | bevy_reflect and parry3d cap 1.x; wayland-backend uses 2.x — with upstream releases
 float-cmp | v0.10.0, v0.9.0 | Retained v0.2.20 baseline: strict-num 0.1.1 uses 0.9; meshopt 0.6.2 uses 0.10. Wait for a compatible strict-num update.
+foldhash | v0.1.5, v0.2.0 | petgraph 0.8 (editor task graph) pins foldhash 0.1; the workspace uses 0.2
 font-types | v0.11.3, v0.12.6 | epaint/egui font stack 0.11 vs cosmic-text 0.12 — resolves with the GPU/UI group bump (docs/03 § 2)
 getrandom | v0.2.17, v0.3.4, v0.4.3 | rand 0.8 caps 0.2; ahash/uuid use 0.3; snow 0.10.3 and ring use 0.4 — each follows its parent
 glam | v0.32.1, v0.33.12 | transform-gizmo-egui (editor) pulls 0.32; runtime crates resolve 0.33.12 only (check-versions green) — not a coupling defect; drops when the gizmo crate moves
 harfrust | v0.12.0, v0.5.2 | follows the font-types split: epaint 0.5 line vs cosmic-text 0.12 line — with the GPU/UI group bump
 hash32 | v0.2.1, v0.3.1 | heapless 0.7 caps hash32 0.2; heapless 0.8 uses 0.3 — with postcard's heapless move
-hashbrown | v0.16.1, v0.17.1 | gpu-allocator, naga, naga-types, wgpu-hal and vello_cpu cap 0.16; bevy_platform, indexmap and parry3d use 0.17 — with the wgpu bump
+hashbrown | v0.15.5, v0.16.1, v0.17.1 | petgraph 0.8 (editor task graph) pins hashbrown 0.15; gpu-allocator, naga, naga-types, wgpu-hal and vello_cpu cap 0.16; bevy_platform, indexmap and parry3d use 0.17 — with the wgpu bump
 heapless | v0.7.17, v0.8.0 | postcard 1.1 (boot_probe) caps 0.7; the 0.8 line follows heapless 0.8 users — with postcard
 itertools | v0.14.0, v0.15.0 | egui caps 0.14; image-compare and prost-derive use 0.15 — with egui (GPU/UI group)
 jni | v0.21.1, v0.22.4 | Android only: accesskit_android 0.7 (regia_platform `accesskit`) caps jni 0.21; android-activity 0.6 uses 0.22 — unifies when accesskit_android moves (integ-v048b)

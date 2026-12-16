@@ -14,8 +14,9 @@ Optional components on the list entity:
 | Component | Effect |
 |---|---|
 | `ListHeights(Vec<f32>)` | Per-item row heights (UI px); items past the end use `ListView::item_height`. A prefix-sum table makes the row at an offset a binary search. |
+| `MeasuredRowHeights` | Automatic per-row height measurement on a virtualized `RepeatHost` list (ADR-14479): materialized rows lay out at `height: Auto`, their measured heights populate `ListHeights` by key, unmeasured rows keep `estimated_height` (or `ListView::item_height`), and scroll anchoring compensates when rows above the viewport resize. `ui.collection_state` reports `measured_heights` and `measured_count`. |
 | `ListTiles { tile_size, gap, columns }` | Tile mode: items wrap into columns (`columns: None` fits as many whole tiles as the width allows). |
-| `ListSelection::new(mode)` | `none`, `single` or `multi`. Click selects, Ctrl toggles, Shift extends from the anchor. Rows of selected items carry the `Selected` marker. |
+| `ListSelection::new(mode)` | `none`, `single` or `multi`. Click selects, Ctrl toggles, Shift extends from the anchor. Rows of selected items carry the `Selected` marker. In `.ui.ron` (v13, ADR-14598) the optional third element of `list(count, row_h, (mode: single, selected: [4]))` authors the initial selection. |
 | `ListHeaders(Vec<usize>)` | Items that are section headers (ascending). The header of the section at the top sticks there until the next header pushes it out. Rows only; not in tile mode. |
 | `ScrollToItem { index, align }` | A one-shot request; `ui.list`/`ui.scroll_to` insert it. |
 

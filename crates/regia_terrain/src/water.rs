@@ -781,7 +781,7 @@ mod tests {
         let water = WaterPlane::default();
         // Fine cells keep both ripples.
         assert_eq!(water.drawn_wave_fades(0.25), [1.0, 1.0]);
-        // A DO27-sized 8 km map spreads 64 cells 125 m apart: neither ripple is resolved.
+        // A partner-sized 8 km map spreads 64 cells 125 m apart: neither ripple is resolved.
         assert_eq!(water.drawn_wave_fades(8000.0 / WATER_GRID as f32), [0.0, 0.0]);
         // Monotonic in the cell size.
         let mut last = 1.0;

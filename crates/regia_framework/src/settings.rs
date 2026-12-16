@@ -31,7 +31,7 @@ pub enum GraphicsPreset {
     High,
     /// Everything on, for showcase hardware.
     Ultra,
-    /// DO27's "clean" competitive preset: minimal post effects, maximum clarity. Renders as
+    /// a partner game's "clean" competitive preset: minimal post effects, maximum clarity. Renders as
     /// `High`; the game strips its post effects itself.
     Clean,
     /// The Steam Deck preset (auto-detected on a Deck).
@@ -139,7 +139,7 @@ pub struct ProbeRecord {
     /// v0.5.1: the physical size of the monitor the window was on, when known.
     pub monitor_size: Option<[u32; 2]>,
     /// v0.5.1: the window mode the host asked for when the probe finished: `windowed`,
-    /// `borderless_fullscreen`, or empty when unknown.
+    /// `borderless_fullscreen`, `exclusive_fullscreen`, or empty when unknown.
     pub window_mode: String,
     /// v0.5.1: the host asked for fullscreen but the probe drew at a size smaller than the
     /// monitor (the window had left fullscreen, or was not there yet): its numbers are not the
@@ -426,6 +426,10 @@ pub const VSYNC_NO_TEARING_MODE: &str = "no_unsynced_mode_offered";
 /// `DisplayApplied::vsync_note`: the host's present policy is variable refresh, which picks its
 /// own mode (`Mailbox` when offered) whatever the vsync setting (ADR-7880).
 pub const VSYNC_HOST_VRR: &str = "host_vrr_policy";
+/// `DisplayApplied::vsync_note`: vsync is off but the host's present policy is strict FIFO
+/// (`regia_render::PresentPolicy::Fifo`), which waits for vertical blank whatever the setting
+/// (ADR-14603).
+pub const VSYNC_HOST_FIFO: &str = "host_fifo_policy";
 
 /// What the display settings did to the primary window and its swapchain (ADR-7880), for an
 /// options menu and the agent (`settings.get` answers it as `applied.display`). Updated in `Last`;
@@ -454,7 +458,7 @@ pub struct DisplayApplied {
     /// The swapchain's present modes, once the renderer has a surface for the window.
     pub present: Option<regia_render::swapchain::PresentSummary>,
     /// Why vsync is not what the setting asks for: [`VSYNC_ANDROID_DISPLAY_PACED`],
-    /// [`VSYNC_NO_TEARING_MODE`] or [`VSYNC_HOST_VRR`]; `None` when it is.
+    /// [`VSYNC_NO_TEARING_MODE`], [`VSYNC_HOST_VRR`] or [`VSYNC_HOST_FIFO`]; `None` when it is.
     pub vsync_note: Option<&'static str>,
     /// The video mode exclusive fullscreen switched the monitor to (ADR-10274).
     pub video_mode: Option<regia_platform::VideoModeInfo>,
@@ -589,9 +593,9 @@ fn report_display_applied(
         None => DisplayApplied::default(),
         Some((entity, window, status)) => {
             let present = surfaces.as_deref().and_then(|s| s.present_summary(entity));
-            let vrr = output
+            let host = output
                 .as_deref()
-                .is_some_and(|o| o.present == regia_render::PresentPolicy::Vrr);
+                .map_or(regia_render::PresentPolicy::Vsync, |o| o.present);
             DisplayApplied {
                 window: Some(entity),
                 logical_size: Some(window.logical_size),
@@ -604,7 +608,7 @@ fn report_display_applied(
                     .map(|r| (r.code, r.requested_size)),
                 present_mode: Some(window.present_mode),
                 present,
-                vsync_note: vsync_note(settings.display.vsync, cfg!(target_os = "android"), vrr, present),
+                vsync_note: vsync_note(settings.display.vsync, cfg!(target_os = "android"), host, present),
                 video_mode: status.and_then(|s| s.applied_video_mode),
                 fullscreen_note: fullscreen_note(&settings.display, monitors.as_deref(), status),
             }
@@ -638,7 +642,7 @@ fn fullscreen_note(
 fn vsync_note(
     vsync: bool,
     android: bool,
-    vrr: bool,
+    host: regia_render::PresentPolicy,
     present: Option<regia_render::swapchain::PresentSummary>,
 ) -> Option<&'static str> {
     if vsync {
@@ -647,8 +651,10 @@ fn vsync_note(
     if android {
         return Some(VSYNC_ANDROID_DISPLAY_PACED);
     }
-    if vrr {
-        return Some(VSYNC_HOST_VRR);
+    match host {
+        regia_render::PresentPolicy::Vrr => return Some(VSYNC_HOST_VRR),
+        regia_render::PresentPolicy::Fifo => return Some(VSYNC_HOST_FIFO),
+        _ => {}
     }
     present
         .filter(|p| p.waits_for_vblank)
@@ -691,6 +697,9 @@ pub struct AudioBusSettings {
     /// Mute the Ambience bus. Missing in older files (off).
     #[serde(default)]
     pub mute_ambience: bool,
+    /// Behavior when the primary window loses focus. Missing in older files (`KeepPlaying`).
+    #[serde(default)]
+    pub focus_policy: regia_audio::AudioFocusPolicy,
 }
 
 impl Default for AudioBusSettings {
@@ -706,6 +715,7 @@ impl Default for AudioBusSettings {
             mute_sfx: false,
             mute_voice: false,
             mute_ambience: false,
+            focus_policy: regia_audio::AudioFocusPolicy::default(),
         }
     }
 }
@@ -719,14 +729,45 @@ fn linear_to_db(volume: f32) -> f32 {
     }
 }
 
-/// Pushes `audio` onto the audio buses when it differs from the last-seen settings (on the
-/// baseline frame only when it differs from the defaults, so a host's own bus levels survive).
+/// Pushes `audio` onto the audio buses and focus policy when it differs from the last-seen
+/// settings (on the baseline frame only when it differs from the defaults, so a host's own bus
+/// levels and focus policy survive).
 fn apply_audio(world: &mut World, audio: &AudioBusSettings, before: Option<&AudioBusSettings>) {
-    let changed = match before {
-        Some(before) => before != audio,
-        None => *audio != AudioBusSettings::default(),
+    let default_audio = AudioBusSettings::default();
+    let policy_changed = match before {
+        Some(before) => before.focus_policy != audio.focus_policy,
+        None => audio.focus_policy != default_audio.focus_policy,
     };
-    if !changed {
+    if policy_changed && let Some(mut policy) = world.get_resource_mut::<regia_audio::AudioFocusPolicy>() {
+        *policy = audio.focus_policy;
+    }
+    let buses_changed = match before {
+        Some(before) => {
+            before.master != audio.master
+                || before.music != audio.music
+                || before.sfx != audio.sfx
+                || before.voice != audio.voice
+                || before.ambience != audio.ambience
+                || before.mute_master != audio.mute_master
+                || before.mute_music != audio.mute_music
+                || before.mute_sfx != audio.mute_sfx
+                || before.mute_voice != audio.mute_voice
+                || before.mute_ambience != audio.mute_ambience
+        }
+        None => {
+            audio.master != default_audio.master
+                || audio.music != default_audio.music
+                || audio.sfx != default_audio.sfx
+                || audio.voice != default_audio.voice
+                || audio.ambience != default_audio.ambience
+                || audio.mute_master != default_audio.mute_master
+                || audio.mute_music != default_audio.mute_music
+                || audio.mute_sfx != default_audio.mute_sfx
+                || audio.mute_voice != default_audio.mute_voice
+                || audio.mute_ambience != default_audio.mute_ambience
+        }
+    };
+    if !buses_changed {
         return;
     }
     let Some(mut out) = world.get_resource_mut::<regia_audio::Audio>() else {
@@ -752,6 +793,10 @@ pub struct InputSettings {
     /// Look/mouse sensitivity multiplier (`1.0` = default). Applied to actions named in
     /// [`regia_input::InputConfig::look_actions`]. With that list empty the engine does not read
     /// this field; the game reads it (ADR-3464).
+    ///
+    /// A file that names it `mouse_sensitivity` loads into this field (`#[serde(alias)]`, the
+    /// renamed-key recipe in `docs/formats/save-format.md`); the next write uses `sensitivity`.
+    #[serde(alias = "mouse_sensitivity")]
     pub sensitivity: f32,
     /// Invert the look Y axis. Applied with [`Self::sensitivity`] when look actions are named;
     /// otherwise the game reads it (ADR-3464).
@@ -1429,6 +1474,7 @@ impl Plugin for SettingsPlugin {
             .register_type::<ExclusiveVideoMode>()
             .register_type::<Option<ExclusiveVideoMode>>()
             .register_type::<AudioBusSettings>()
+            .register_type::<regia_audio::AudioFocusPolicy>()
             .register_type::<InputSettings>()
             .register_type::<AccessibilitySettings>()
             .register_type::<ColorSchemeSetting>()
@@ -2267,6 +2313,7 @@ pub(crate) fn pending_player_preset_edit(world: &World) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regia_render::PresentPolicy;
     use std::time::Duration;
 
     fn make_app(path: Option<PathBuf>) -> App {
@@ -2858,6 +2905,31 @@ mod tests {
         let text = settings.to_ron().expect("serializes");
         let back = GameSettings::from_ron_strict(&text).expect("strict parse");
         assert_eq!(back, settings);
+    }
+
+    /// A renamed key (`#[serde(alias)]`): the older name loads into the field, through both
+    /// parsers, and the next write uses the current name only.
+    #[test]
+    fn renamed_settings_key_loads_through_its_alias() {
+        let mut current = GameSettings::default();
+        current.input.sensitivity = 2.5;
+        current.input.invert_y = true;
+        let text = current.to_ron().expect("serializes");
+        assert!(text.contains("sensitivity:2.5"), "{text}");
+        let older = text.replace("sensitivity:", "mouse_sensitivity:");
+        assert!(older.contains("mouse_sensitivity:2.5"), "{older}");
+        for back in [
+            GameSettings::from_ron(&older).expect("lenient parse"),
+            GameSettings::from_ron_strict(&older).expect("strict parse"),
+        ] {
+            assert_eq!(back.input.sensitivity, 2.5);
+            assert_eq!(back, current);
+            let rewritten = back.to_ron().expect("serializes");
+            assert!(!rewritten.contains("mouse_sensitivity"), "{rewritten}");
+        }
+        // Both names in one file is a duplicate field, not a silent pick.
+        let both = text.replace("sensitivity:2.5", "sensitivity:2.5,mouse_sensitivity:1.0");
+        assert!(GameSettings::from_ron(&both).is_err(), "{both}");
     }
 
     #[test]
@@ -3512,10 +3584,10 @@ mod tests {
             (PresentMode::Vsync, None)
         );
         assert_eq!(
-            vsync_note(false, true, false, None),
+            vsync_note(false, true, PresentPolicy::Vsync, None),
             Some(VSYNC_ANDROID_DISPLAY_PACED)
         );
-        assert_eq!(vsync_note(true, true, false, None), None);
+        assert_eq!(vsync_note(true, true, PresentPolicy::Vsync, None), None);
     }
 
     #[test]
@@ -3528,19 +3600,39 @@ mod tests {
             offers_mailbox: false,
         };
         assert_eq!(
-            vsync_note(false, false, false, Some(summary("Fifo", true))),
+            vsync_note(false, false, PresentPolicy::Vsync, Some(summary("Fifo", true))),
             Some(VSYNC_NO_TEARING_MODE)
         );
         assert_eq!(
-            vsync_note(false, false, false, Some(summary("Mailbox", false))),
+            vsync_note(
+                false,
+                false,
+                PresentPolicy::Vsync,
+                Some(summary("Mailbox", false))
+            ),
             None
         );
         assert_eq!(
-            vsync_note(false, false, false, None),
+            vsync_note(false, false, PresentPolicy::Vsync, None),
             None,
             "no surface yet: nothing to say"
         );
-        for code in [VSYNC_ANDROID_DISPLAY_PACED, VSYNC_NO_TEARING_MODE, VSYNC_HOST_VRR] {
+        // A strict FIFO host waits for vertical blank whatever the setting, and says so.
+        assert_eq!(
+            vsync_note(false, false, PresentPolicy::Fifo, Some(summary("Fifo", true))),
+            Some(VSYNC_HOST_FIFO)
+        );
+        assert_eq!(vsync_note(true, false, PresentPolicy::Fifo, None), None);
+        assert_eq!(
+            vsync_note(false, false, PresentPolicy::Vrr, None),
+            Some(VSYNC_HOST_VRR)
+        );
+        for code in [
+            VSYNC_ANDROID_DISPLAY_PACED,
+            VSYNC_NO_TEARING_MODE,
+            VSYNC_HOST_VRR,
+            VSYNC_HOST_FIFO,
+        ] {
             assert!(
                 code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
                 "{code}"
@@ -3875,6 +3967,36 @@ mod tests {
         assert_eq!(
             app.world().resource::<DisplayApplied>().fullscreen_note,
             Some(regia_platform::MONITOR_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn audio_focus_policy_setting_round_trips_and_applies_live() {
+        let mut settings = GameSettings::default();
+        assert_eq!(
+            settings.audio.focus_policy,
+            regia_audio::AudioFocusPolicy::KeepPlaying
+        );
+        settings.audio.focus_policy = regia_audio::AudioFocusPolicy::Duck { db: -12.0 };
+        let ron = settings.to_ron().expect("serialize");
+        let parsed = GameSettings::from_ron(&ron).expect("parse");
+        assert_eq!(
+            parsed.audio.focus_policy,
+            regia_audio::AudioFocusPolicy::Duck { db: -12.0 }
+        );
+
+        let mut app = App::new();
+        app.insert_resource(SettingsPath(None));
+        app.insert_resource(regia_audio::AudioFocusPolicy::KeepPlaying);
+        app.add_plugins(SettingsPlugin);
+        app.update();
+
+        app.world_mut().resource_mut::<GameSettings>().audio.focus_policy =
+            regia_audio::AudioFocusPolicy::Suspend;
+        app.update();
+        assert_eq!(
+            *app.world().resource::<regia_audio::AudioFocusPolicy>(),
+            regia_audio::AudioFocusPolicy::Suspend
         );
     }
 }

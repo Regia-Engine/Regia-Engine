@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `bake_sizing`: the Bore Twelve readiness dry run on a synthetic stand-in (ADR-1099,
-//! `regia_pt::bake_sizing`, `book/agents/baked-gi-sizing.md`). No DO27 content is read.
+//! `regia_pt::bake_sizing`, `book/agents/baked-gi-sizing.md`). No partner content is read.
 //!
 //! ```text
 //! cargo run --release -p regia_pt --example bake_sizing -- plan  [--level bore12|small|tall] [--layout NAME] [knobs]

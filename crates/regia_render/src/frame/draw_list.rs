@@ -332,6 +332,12 @@ impl FrameRenderer {
             }
             let _index_count = self.ensure_mesh(d, q, mesh, now, true)?;
             self.ensure_material(d, q, mesh.material_key, mesh.material, now)?;
+            #[cfg(debug_assertions)]
+            {
+                self.note_pin_drawn(submitted.mesh_key);
+                self.note_pin_drawn(mesh.mesh_key);
+                self.note_pin_drawn(submitted.material_key);
+            }
             // A graph draws with its pipeline set once it is built. Async mode draws it with
             // the standard surface meanwhile, or leaves it out when the material's
             // `graph_fallback` skips (blended draws by default, ADR-13210); a set that cannot be

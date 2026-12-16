@@ -1,6 +1,6 @@
 # 102 — Logic graph
 
-Status: proposed (ADR-3355). Target: v0.4.0 (Tier 2 wave, after M11; not on DO27's critical path).
+Status: proposed (ADR-3355). Target: v0.4.0 (Tier 2 wave, after M11; not on a partner game's critical path).
 **As built (phase 1, 2026-11-12, ADR-7201):** P1 exists — `regia_ai::logic` (`LogicGraphDef`,
 `LogicGraph`, `LogicInbox`, `LogicGraphStatus`, `LogicAuthority`), `.logic.ron` v1
 (`docs/formats/logic-ron.md`) and `logic.compile/control/emit/reload/status`
@@ -763,3 +763,25 @@ The logic graph editor lists the tasks under Actions (the registry's task paths)
 `end_match_task_ends_the_match_with_its_reason`,
 `set_spawn_enabled_task_removes_a_point_from_selection`, plus the lock, team and seat-score
 cases. The core side is `cargo test -p regia_rules --test scripted_rules`.
+
+## 15. Variable gestures and starter hints (ADR-14367)
+
+The Variables list offers Read and Write, by drag onto empty canvas or by keyboard buttons.
+Read creates a `Has` condition naming the variable (a presence read in the rule evaluator);
+Write creates a `logic::SetBlackboard` action with the variable key, `set` operation and its
+declared default. World-board rows without a key are not draggable. Each placement is one
+command on the global undo stack. A normal drop reads; Shift at drop writes.
+
+An action's data input is its named parameter binding. Its canvas row and inspector offer
+Promote input: create a fresh local with the input's literal value/type, or the referenced
+variable's declared default, and replace the binding with a reference to that local, atomically
+as one undo command. Flow pins order rules and are not value inputs. No new data-wire model
+or saved node kind is introduced.
+
+New graphs show two dimmed, editor-only event hints: On start and Each tick (a timer with
+period one and no jitter, using the existing fixed-step runtime). A hint becomes an ordinary
+event when used, including when its output is wired to another node. An equivalent authored
+event hides its hint; remaining hints are positioned below authored nodes. Hints can also be used
+from named keyboard buttons. Saving hides unused hints after successful writes. Opening
+a saved graph does not recreate hints. Hints have no serialized fields or runtime behavior.
+Agent state reports hints separately from authored nodes.

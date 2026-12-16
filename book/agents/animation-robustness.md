@@ -63,6 +63,9 @@ Every `issues[].code` is one of these stable strings:
 | `joint_out_of_range` | A track animates a joint the rig's skeleton does not have. | The track is skipped. |
 | `duplicate_track` | Two tracks animate the same joint. | The later sampleable channel wins. A later channel that is not sampleable is skipped, so the earlier value remains. |
 | `root_motion_track_missing` | Root motion names a joint the clip has no track for. | No root motion is extracted. |
+| `bad_notify_duration` | A ranged notify's duration is negative, NaN or infinite. The detail names the clip and the notify index. | The window never opens; the notify fires once at its time. |
+| `notify_window_past_end` | A ranged notify's window ends after the clip end. The detail names the clip and the notify index. | The window ends at the clip end; looping playback ends it there every lap. |
+| `notify_window_empty` | A ranged notify's duration is too short to move its end past its start (advisory). | It plays as an instant notify with no begin, tick or end. |
 
 ### Compression error
 

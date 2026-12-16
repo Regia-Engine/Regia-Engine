@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Late pipelines and bind groups after warm-up (DO27 tester item pipeline-cache-cold, ADR-7885).
+//! Late pipelines and bind groups after warm-up (a partner game tester item pipeline-cache-cold, ADR-7885).
 //!
-//! DO27's late creations were whole per-renderer sets ("lab forward", "lab depth", "lab shadow",
+//! A partner game's late creations were whole per-renderer sets ("lab forward", "lab depth", "lab shadow",
 //! "lab sky" and the effects' sets) for a colour format or sample count the warm never drew into
 //! (a render-to-texture target, a second window). A target registered with the warm
 //! (`pipeline_warm::register_warm_target`) is drawn by the warm, so its first frame after

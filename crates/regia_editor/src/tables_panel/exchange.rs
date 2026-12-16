@@ -53,9 +53,9 @@ impl ExchangeFormat {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Self::Csv => "csv",
-            Self::Json => "json",
-            Self::Ron => "ron",
+            Self::Csv => "csv",   // l10n: verbatim
+            Self::Json => "json", // l10n: verbatim
+            Self::Ron => "ron",   // l10n: verbatim
         }
     }
 

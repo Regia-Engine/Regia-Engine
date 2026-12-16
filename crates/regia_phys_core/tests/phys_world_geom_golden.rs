@@ -773,8 +773,8 @@ fn strict_and_fast_world_geom_goldens() {
     const EXPECTED: [u64; 4] = [
         0xb3d3_483f_ac8b_8d10,
         0x540d_39a4_f62a_8178,
-        0x10fa_aaad_6c64_9f79,
-        0x74fa_c37f_83b1_9186,
+        0x0390_6e3e_684c_cc0b,
+        0x8ad5_24b6_54d8_becd,
     ];
     assert_eq!(strict, EXPECTED, "D2 world-geometry Strict golden moved");
 }

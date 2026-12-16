@@ -111,6 +111,7 @@ impl RootMotionRoute {
 
 /// Drives skeletal animation on a rig entity (one that also has [`SkinnedMesh`]).
 #[derive(Component, Clone, Debug)]
+#[component(on_discard = animator_replaced)]
 pub struct Animator {
     /// What plays: a graph (with its clip library) or a single looping/one-shot clip.
     pub source: AnimatorSource,
@@ -174,6 +175,8 @@ pub struct Animator {
     // (runtime) bind pose, curve names, mask weights and IK buffers reused across evaluations.
     pub(crate) reuse: EvalReuse,
     pub(crate) evaluation_output: crate::systems::EvaluationOutput,
+    // (runtime) active ranged-notify windows, carried between evaluations.
+    pub(crate) notify_windows: crate::notify_window::NotifyWindowTracker,
 }
 
 /// What an [`Animator`] plays.
@@ -230,6 +233,7 @@ impl Animator {
             pose_dirty: false,
             reuse: EvalReuse::default(),
             evaluation_output: crate::systems::EvaluationOutput::default(),
+            notify_windows: crate::notify_window::NotifyWindowTracker::default(),
         }
     }
 
@@ -272,6 +276,7 @@ impl Animator {
             pose_dirty: false,
             reuse: EvalReuse::default(),
             evaluation_output: crate::systems::EvaluationOutput::default(),
+            notify_windows: crate::notify_window::NotifyWindowTracker::default(),
         }
     }
 
@@ -662,6 +667,29 @@ pub fn spawn_skeleton(world: &mut World, skeleton: Arc<Skeleton>) -> SkinnedMesh
         joints.push(joint);
     }
     SkinnedMesh { skeleton, joints }
+}
+
+/// Ends the ranged-notify windows of an animator that is replaced, removed or despawned: each
+/// active window gets its interrupted end, delivered by the next [`crate::systems::evaluate_animators`].
+fn animator_replaced(
+    mut world: regia_ecs::ecs::world::DeferredWorld<'_>,
+    context: regia_ecs::ecs::lifecycle::HookContext,
+) {
+    let entity = context.entity;
+    let mut ended = Vec::new();
+    if let Some(mut animator) = world.get_mut::<Animator>(entity) {
+        animator.notify_windows.end_all(&mut ended);
+    }
+    if ended.is_empty() {
+        return;
+    }
+    if let Some(mut pending) = world.get_resource_mut::<crate::systems::PendingWindowEnds>() {
+        pending.0.extend(
+            ended
+                .into_iter()
+                .map(|fired| crate::events::AnimNotifyWindow::from_fired(entity, fired)),
+        );
+    }
 }
 
 #[cfg(test)]

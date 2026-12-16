@@ -7,7 +7,7 @@
 //! The colour pass shades every pixel with the heightfield's own normal at the pixel's
 //! footprint (`fragment_normal` in `terrain.wgsl`): a central difference of the box-filtered
 //! height pyramid ([`crate::height_mips`]), four manually bilinear taps on each of the two
-//! pyramid levels around the footprint — 32 `R32Float` loads per pixel. On DO27's maps that
+//! pyramid levels around the footprint — 32 `R32Float` loads per pixel. On a partner game's maps that
 //! was 0.6–1.8 ms of a 2.5–4.1 ms terrain pass at 1440p.
 //!
 //! # What

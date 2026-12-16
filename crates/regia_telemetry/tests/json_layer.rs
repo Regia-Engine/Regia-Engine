@@ -70,11 +70,11 @@ fn full_queue_drops_and_counts_and_never_blocks() {
     let mut elapsed = Duration::ZERO;
     tracing::subscriber::with_default(subscriber, || {
         // A warning makes the writer flush; the flush blocks on the stalled disk.
-        tracing::warn!(target: "do27::test", "first");
+        tracing::warn!(target: "partner::test", "first");
         std::thread::sleep(Duration::from_millis(200));
         let start = Instant::now();
         for i in 0..1000 {
-            tracing::info!(target: "do27::test", i, "line {i}");
+            tracing::info!(target: "partner::test", i, "line {i}");
         }
         elapsed = start.elapsed();
     });
@@ -113,8 +113,8 @@ fn lines_have_the_documented_shape_and_data_is_embedded() {
     tracing::subscriber::with_default(subscriber, || {
         let _s = tracing::info_span!("level_load").entered();
         tracing::info!(target: "regia::frame_summary", frames = 600u64, data = %r#"{"frame_ms":{"p50":16.6}}"#, "frame summary");
-        tracing::warn!(target: "do27::net", rtt_ms = 41.5, peer = "a\"b", "high rtt");
-        tracing::info!(target: "do27::ui", data = %"{not json from a game", "game data field stays a string");
+        tracing::warn!(target: "partner::net", rtt_ms = 41.5, peer = "a\"b", "high rtt");
+        tracing::info!(target: "partner::ui", data = %"{not json from a game", "game data field stays a string");
     });
     drop(guard);
     let l = lines(&sink.0.lock().expect("lock"));
@@ -147,9 +147,9 @@ fn size_cap_keeps_only_warnings_then_stops() {
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::with_default(subscriber, || {
         for i in 0..200 {
-            tracing::info!(target: "do27::spam", i, "info {i}");
+            tracing::info!(target: "partner::spam", i, "info {i}");
             if i % 20 == 0 {
-                tracing::error!(target: "do27::err", i, "error {i}");
+                tracing::error!(target: "partner::err", i, "error {i}");
             }
             // Keep the queue from overflowing in this test.
             std::thread::sleep(Duration::from_micros(200));
@@ -189,7 +189,7 @@ fn normal_level_and_repeats() {
         tracing::info!(target: "regia::session", "session: kept");
         tracing::info!(target: "regia::frame_summary", "summary: kept");
         for _ in 0..50 {
-            tracing::warn!(target: "do27::audio", "underrun");
+            tracing::warn!(target: "partner::audio", "underrun");
         }
     });
     drop(guard);
@@ -228,8 +228,8 @@ fn data_is_a_nested_object_and_the_old_string_stays_as_data_json() {
     let text = r#"{"phase":"match_start","name":"bore_twelve","n":[1,2]}"#;
     let rows = event_lines(&out, || {
         tracing::info!(target: "regia::phase", data = %text, "phase: match_start");
-        tracing::info!(target: "do27::match", data = %text, "a host event too");
-        tracing::info!(target: "do27::note", data = "not json {", "text that only looks like data");
+        tracing::info!(target: "partner::match", data = %text, "a host event too");
+        tracing::info!(target: "partner::note", data = "not json {", "text that only looks like data");
     });
     assert_eq!(rows.len(), 3);
     for row in &rows[..2] {
@@ -300,7 +300,7 @@ fn ship_level_drops_boot_and_hitch_targets() {
         tracing::info!(target: "regia_render", "info: dropped at ship");
         tracing::info!(target: "regia::session", "session: kept");
         tracing::info!(target: "regia::frame_summary", "summary: kept");
-        tracing::warn!(target: "do27::audio", "underrun");
+        tracing::warn!(target: "partner::audio", "underrun");
     });
     drop(guard);
     let l = lines(&sink.0.lock().expect("lock"));

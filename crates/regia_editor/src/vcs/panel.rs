@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The Revision Control window (View ▸ Revision Control, palette `view.toggle_revision_control`,
 //! the status bar's revision slot; ADR-7837): the Staged and Changes lists with checkboxes, Stage,
-//! Unstage and Discard (confirmed), the diff of a file, the commit message and Commit (validated
-//! first), the History tab (the project's or one file's), and the branch picker with Create branch.
+//! Unstage and Discard (confirmed), the diff of a file, the commit message, Commit (validated
+//! first) and Amend last commit (confirmed), the History tab (the project's or one file's), the
+//! Stashes tab (stash, apply, drop confirmed), the branch picker with Create branch, Merge into
+//! current and Delete branch (both confirmed), and Set up revision control while the project has
+//! none.
 //!
 //! Every control is a focusable egui widget (keyboard: Tab, Space/Enter), sized by the editor's
 //! `appearance.ui_scale`, colored from theme tokens. Controls queue an [`Op`]; the ops run once
@@ -14,7 +17,8 @@ use std::collections::BTreeSet;
 use regia_ecs::prelude::*;
 
 use super::{
-    Branches, FileDiff, FileStatus, LogEntry, RepoStatus, RevisionControl as _, VcsState, VcsStatus,
+    Branches, FileDiff, FileStatus, LogEntry, RepoStatus, RevisionControl as _, StashEntry, VcsState,
+    VcsStatus,
 };
 
 /// The window's tabs.
@@ -25,6 +29,17 @@ pub enum VcsTab {
     Changes,
     /// The log.
     History,
+    /// The stash list.
+    Stashes,
+}
+
+/// A branch operation waiting for its confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchConfirm {
+    /// Merge the branch into the current one.
+    Merge(String),
+    /// Delete the branch (`true`: although its commits are not merged).
+    Delete(String, bool),
 }
 
 /// What a control asked for; applied after the draw.
@@ -51,6 +66,21 @@ pub enum Op {
     /// Bring the Problems tab forward (the link next to a commit that validation refused,
     /// KI-ED-062).
     OpenProblems,
+    /// Set up revision control with the author fields (the no-repository state).
+    SetUp,
+    /// Merge a branch into the current one (after the confirmation).
+    MergeBranch(String),
+    /// Delete a branch (after the confirmation; `true`: although it is not merged).
+    DeleteBranch(String, bool),
+    /// Amend the last commit with the staged changes and the message field (after the
+    /// confirmation; `true`: warnings accepted).
+    Amend(bool),
+    /// Stash the uncommitted changes with the stash message field.
+    StashPush,
+    /// Apply a stash entry.
+    StashApply(usize),
+    /// Drop a stash entry (after the confirmation).
+    StashDrop(usize),
 }
 
 /// The window's state (an editor-world resource; view state only, never on the undo stack).
@@ -85,6 +115,24 @@ pub struct VcsPanel {
     pub confirm_discard: Option<Vec<String>>,
     /// Validation warnings waiting for Commit anyway.
     pub confirm_warnings: Option<String>,
+    /// The setup form's author name (optional; with the email).
+    pub author_name: String,
+    /// The setup form's author email (optional; with the name).
+    pub author_email: String,
+    /// The branch picked for Merge into current and Delete branch.
+    pub branch_target: String,
+    /// A merge or delete waiting for its confirmation.
+    pub confirm_branch: Option<BranchConfirm>,
+    /// Amend last commit is waiting for its confirmation.
+    pub confirm_amend: bool,
+    /// The waiting validation warnings belong to an amend (Commit anyway amends).
+    pub warnings_for_amend: bool,
+    /// The stash message field.
+    pub stash_message: String,
+    /// The stash entries (loaded with Refresh and after stash operations).
+    pub stashes: Vec<StashEntry>,
+    /// The stash entry waiting for the Drop confirmation.
+    pub confirm_drop: Option<usize>,
     /// The last result line (`true`: an error).
     pub notice: Option<(bool, String)>,
     /// Ops queued by this frame's draw.
@@ -96,6 +144,9 @@ pub struct VcsPanel {
     /// The last commit was refused by validation, whose report is in the Problems panel: the
     /// window offers a link to it until the next op.
     problems_link: bool,
+    /// Cached live entity names for changed `.entity.ron` rows, synced once per VCS poll.
+    entity_names: std::sync::Arc<std::collections::BTreeMap<regia_core::id::Guid, String>>,
+    entity_names_generation: Option<u64>,
 }
 
 impl VcsPanel {
@@ -156,6 +207,11 @@ pub fn draw_and_apply(ui: &mut egui::Ui, world: &mut World) {
         panel.loaded = true;
         panel.pending.push(Op::Refresh);
     }
+    let generation = world.get_resource::<VcsStatus>().map(|s| s.generation);
+    if panel.entity_names_generation != generation {
+        panel.entity_names_generation = generation;
+        panel.entity_names = super::entity_names_cache(world);
+    }
     let state = world.get_resource::<VcsStatus>().map(|s| s.state.clone());
     panel_ui(ui, &mut panel, state.as_ref());
     let frame = ui.ctx().cumulative_frame_nr();
@@ -165,6 +221,11 @@ pub fn draw_and_apply(ui: &mut egui::Ui, world: &mut World) {
     } else if !panel.pending.is_empty() {
         panel.applied_frame = Some(frame);
         apply(world, &mut panel);
+        let after_gen = world.get_resource::<VcsStatus>().map(|s| s.generation);
+        if panel.entity_names_generation != after_gen {
+            panel.entity_names_generation = after_gen;
+            panel.entity_names = super::entity_names_cache(world);
+        }
     }
     world.insert_resource(panel);
 }
@@ -176,15 +237,12 @@ pub fn apply(world: &mut World, panel: &mut VcsPanel) {
         panel.ops_applied += 1;
         // The Problems link belongs to the commit that was refused: any other op (or a commit
         // that goes through) ends it.
-        if !matches!(op, Op::Commit(_) | Op::OpenProblems | Op::Refresh) {
+        if !matches!(op, Op::Commit(_) | Op::Amend(_) | Op::OpenProblems | Op::Refresh) {
             panel.problems_link = false;
         }
         let result: Result<Option<String>, super::VcsError> = match op {
             Op::Refresh => {
-                super::refresh_now(world);
-                if let Ok(driver) = super::driver(world) {
-                    panel.branches = driver.branches().unwrap_or_default();
-                }
+                reload(world, panel);
                 Ok(None)
             }
             Op::Stage(paths) => super::agent::stage(world, &paths).map(|()| {
@@ -212,6 +270,7 @@ pub fn apply(world: &mut World, panel: &mut VcsPanel) {
             }
             Op::Commit(allow_warnings) => {
                 panel.confirm_warnings = None;
+                panel.warnings_for_amend = false;
                 panel.problems_link = false;
                 match super::agent::commit(world, &panel.message, allow_warnings) {
                     Ok((id, _)) => {
@@ -250,6 +309,9 @@ pub fn apply(world: &mut World, panel: &mut VcsPanel) {
                 }),
             Op::Switch(name) => super::agent::branch(world, "switch", Some(&name), true).map(|b| {
                 panel.branches = b;
+                panel.confirm_branch = None;
+                panel.diff = None;
+                panel.structural = None;
                 Some(format!("Switched to {name}"))
             }),
             Op::CreateBranch => {
@@ -257,12 +319,138 @@ pub fn apply(world: &mut World, panel: &mut VcsPanel) {
                 super::agent::branch(world, "create", Some(&name), true).map(|b| {
                     panel.branches = b;
                     panel.new_branch.clear();
+                    panel.confirm_branch = None;
                     Some(format!("Created and switched to {name}"))
                 })
             }
             Op::OpenProblems => {
                 crate::command_palette::run(world, "window.open_problems");
                 Ok(None)
+            }
+            Op::SetUp => apply_setup(world, panel),
+            Op::MergeBranch(name) => {
+                panel.confirm_branch = None;
+                super::agent::branch_with(world, "merge", Some(&name), true, false).map(
+                    |(branches, outcome)| {
+                        panel.branches = branches;
+                        panel.branch_target.clear();
+                        if outcome.as_ref().is_none_or(|m| !m.up_to_date) {
+                            panel.diff = None;
+                            panel.structural = None;
+                        }
+                        Some(match outcome {
+                            Some(m) if m.up_to_date => tr!(
+                                "ed-vcs-already-up-to-date-with",
+                                "Already up to date with { $branch }",
+                                branch = name
+                            ),
+                            Some(m) if m.fast_forward => tr!(
+                                "ed-vcs-fast-forwarded-to",
+                                "Fast-forwarded to { $branch }",
+                                branch = name
+                            ),
+                            _ => tr!("ed-vcs-merged", "Merged { $branch }", branch = name),
+                        })
+                    },
+                )
+            }
+            Op::DeleteBranch(name, force) => {
+                panel.confirm_branch = None;
+                match super::agent::branch_with(world, "delete", Some(&name), true, force) {
+                    Ok((branches, _)) => {
+                        panel.branches = branches;
+                        panel.branch_target.clear();
+                        Ok(Some(tr!(
+                            "ed-vcs-deleted-branch",
+                            "Deleted branch { $branch }",
+                            branch = name
+                        )))
+                    }
+                    Err(error) => {
+                        if error.code == "not_merged" && !force {
+                            // The second confirmation: delete anyway, losing its commits.
+                            panel.confirm_branch = Some(BranchConfirm::Delete(name, true));
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            Op::Amend(allow_warnings) => {
+                panel.confirm_amend = false;
+                panel.confirm_warnings = None;
+                panel.warnings_for_amend = false;
+                panel.problems_link = false;
+                let message = panel.message.trim().to_string();
+                let message = (!message.is_empty()).then_some(message.as_str());
+                match super::agent::amend(world, message, allow_warnings) {
+                    Ok((id, _)) => {
+                        panel.message.clear();
+                        panel.checked.clear();
+                        panel.diff = None;
+                        panel.structural = None;
+                        Ok(Some(tr!(
+                            "ed-vcs-amended-the-last-commit",
+                            "Amended the last commit: { $id }",
+                            id = short(&id)
+                        )))
+                    }
+                    Err(error) if error.code == "validation_warnings" => {
+                        panel.confirm_warnings = Some(error.message);
+                        panel.warnings_for_amend = true;
+                        panel.problems_link = true;
+                        Ok(None)
+                    }
+                    Err(error) => {
+                        panel.problems_link = error.code == "validation_failed";
+                        Err(error)
+                    }
+                }
+            }
+            Op::StashPush => {
+                let result = super::agent::stash_push(world, &panel.stash_message);
+                load_stashes(world, panel);
+                result.map(|entry| {
+                    panel.stash_message.clear();
+                    panel.checked.clear();
+                    panel.diff = None;
+                    panel.structural = None;
+                    Some(tr!(
+                        "ed-vcs-stashed-the-changes-as",
+                        "Stashed the changes as entry { $index }",
+                        index = entry.index
+                    ))
+                })
+            }
+            Op::StashApply(index) => {
+                let result = super::agent::stash_apply(world, index);
+                load_stashes(world, panel);
+                if result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|e| e.code == "merge_conflicts" || e.code == "git_failed")
+                {
+                    panel.diff = None;
+                    panel.structural = None;
+                }
+                result.map(|()| {
+                    Some(tr!(
+                        "ed-vcs-applied-stash-entry",
+                        "Applied stash entry { $index }",
+                        index = index
+                    ))
+                })
+            }
+            Op::StashDrop(index) => {
+                panel.confirm_drop = None;
+                let result = super::agent::stash_drop(world, index);
+                load_stashes(world, panel);
+                result.map(|()| {
+                    Some(tr!(
+                        "ed-vcs-dropped-stash-entry",
+                        "Dropped stash entry { $index }",
+                        index = index
+                    ))
+                })
             }
             Op::History(path) => super::driver(world)
                 .and_then(|d| d.log(path.as_deref(), super::agent::DEFAULT_LOG_LIMIT))
@@ -279,6 +467,51 @@ pub fn apply(world: &mut World, panel: &mut VcsPanel) {
             Err(error) => panel.notice = Some((true, error.message)),
         }
     }
+}
+
+/// Refreshes the status, the branch list and the stash list.
+fn reload(world: &mut World, panel: &mut VcsPanel) {
+    super::refresh_now(world);
+    if let Ok(driver) = super::driver(world) {
+        panel.branches = driver.branches().unwrap_or_default();
+    }
+    load_stashes(world, panel);
+}
+
+fn load_stashes(world: &World, panel: &mut VcsPanel) {
+    panel.stashes = super::agent::stash_list(world).unwrap_or_default();
+    if panel
+        .confirm_drop
+        .is_some_and(|index| index >= panel.stashes.len())
+    {
+        panel.confirm_drop = None;
+    }
+}
+
+/// Set up revision control: both author fields or neither.
+fn apply_setup(world: &mut World, panel: &mut VcsPanel) -> Result<Option<String>, super::VcsError> {
+    let name = panel.author_name.trim().to_string();
+    let email = panel.author_email.trim().to_string();
+    let identity = match (name.is_empty(), email.is_empty()) {
+        (true, true) => None,
+        (false, false) => Some(super::setup::Identity { name, email }),
+        _ => {
+            return Err(super::VcsError::new(
+                "invalid_identity",
+                tr!(
+                    "ed-vcs-give-both-the-author-name",
+                    "Give both the author name and email, or neither."
+                ),
+            ));
+        }
+    };
+    let report = super::agent::set_up(world, identity.as_ref())?;
+    reload(world, panel);
+    Ok(Some(tr!(
+        "ed-vcs-revision-control-is-set-up",
+        "Revision control is set up: { $count } files in the first commit",
+        count = report.committed
+    )))
 }
 
 /// Where one side of a structural diff reads its text.
@@ -394,9 +627,13 @@ pub fn panel_ui(ui: &mut egui::Ui, panel: &mut VcsPanel, state: Option<&VcsState
                 _ => "Reading the revision-control status…".to_string(),
             };
             ui.label(text);
+            if matches!(other, Some(VcsState::NoRevisionControl)) {
+                setup_form(ui, panel);
+            }
             if ui.button(tr!("ed-vcs-refresh", "Refresh")).clicked() {
                 panel.pending.push(Op::Refresh);
             }
+            notice_line(ui, panel);
             return;
         }
     };
@@ -409,12 +646,26 @@ pub fn panel_ui(ui: &mut egui::Ui, panel: &mut VcsPanel, state: Option<&VcsState
         {
             panel.pending.push(Op::History(panel.history_path.clone()));
         }
+        if ui
+            .selectable_value(&mut panel.tab, VcsTab::Stashes, tr!("ed-vcs-stashes", "Stashes"))
+            .clicked()
+        {
+            panel.pending.push(Op::Refresh);
+        }
     });
     ui.separator();
     match panel.tab {
         VcsTab::Changes => changes_tab(ui, panel, &status),
         VcsTab::History => history_tab(ui, panel),
+        VcsTab::Stashes => stashes_tab(ui, panel, &status),
     }
+    notice_line(ui, panel);
+    if panel.problems_link && panel.confirm_warnings.is_none() {
+        problems_link(ui, panel);
+    }
+}
+
+fn notice_line(ui: &mut egui::Ui, panel: &VcsPanel) {
     if let Some((error, text)) = &panel.notice {
         ui.separator();
         if *error {
@@ -426,8 +677,41 @@ pub fn panel_ui(ui: &mut egui::Ui, panel: &mut VcsPanel, state: Option<&VcsState
             ui.weak(text.as_str());
         }
     }
-    if panel.problems_link && panel.confirm_warnings.is_none() {
-        problems_link(ui, panel);
+}
+
+/// The no-repository state: optional author fields and Set up revision control.
+fn setup_form(ui: &mut egui::Ui, panel: &mut VcsPanel) {
+    ui.weak(tr!(
+        "ed-vcs-setup-creates-a-git-repository",
+        "Set up creates a git repository in the project folder, ignores build output and per-user editor state, stores binary assets with git LFS (lockable), and commits the project."
+    ));
+    egui::Grid::new("vcs-setup-form").num_columns(2).show(ui, |ui| {
+        let label = ui.label(tr!("ed-vcs-author-name", "Author name"));
+        ui.add(
+            egui::TextEdit::singleline(&mut panel.author_name)
+                .desired_width(200.0)
+                .hint_text(tr!("ed-vcs-optional", "Optional")),
+        )
+        .labelled_by(label.id);
+        ui.end_row();
+        let label = ui.label(tr!("ed-vcs-author-email", "Author email"));
+        ui.add(
+            egui::TextEdit::singleline(&mut panel.author_email)
+                .desired_width(200.0)
+                .hint_text(tr!("ed-vcs-optional", "Optional")),
+        )
+        .labelled_by(label.id);
+        ui.end_row();
+    });
+    if ui
+        .button(tr!("ed-vcs-set-up-revision-control", "Set up revision control"))
+        .on_hover_text(tr!(
+            "ed-vcs-the-author-is-needed-only",
+            "The author is needed only when git has no user name and email configured"
+        ))
+        .clicked()
+    {
+        panel.pending.push(Op::SetUp);
     }
 }
 
@@ -446,17 +730,21 @@ fn problems_link(ui: &mut egui::Ui, panel: &mut VcsPanel) {
 }
 
 fn branch_row(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
+    let current_branch = status.branch.as_deref();
+    let current_label = current_branch.unwrap_or("(detached)");
     ui.horizontal(|ui| {
-        let current = status.branch.clone().unwrap_or_else(|| "(detached)".to_string());
-        let mut chosen = current.clone();
+        let mut switch_to = None;
         egui::ComboBox::from_label(tr!("ed-vcs-branch", "Branch"))
-            .selected_text(current.clone())
+            .selected_text(current_label)
             .show_ui(ui, |ui| {
                 for name in &panel.branches.list {
-                    ui.selectable_value(&mut chosen, name.clone(), name.as_str());
+                    let selected = current_branch == Some(name.as_str());
+                    if ui.selectable_label(selected, name.as_str()).clicked() && !selected {
+                        switch_to = Some(name.clone());
+                    }
                 }
             });
-        if chosen != current {
+        if let Some(chosen) = switch_to {
             panel.pending.push(Op::Switch(chosen));
         }
         let label = ui.label(tr!("ed-vcs-new-branch", "New branch"));
@@ -476,9 +764,114 @@ fn branch_row(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
             panel.pending.push(Op::Refresh);
         }
     });
+    let is_other_branch = |candidate: &str| -> bool {
+        !candidate.is_empty()
+            && current_branch != Some(candidate)
+            && panel.branches.list.iter().any(|name| name == candidate)
+    };
+    if !is_other_branch(&panel.branch_target) {
+        panel.branch_target.clear();
+    }
+    if let Some(confirm) = &panel.confirm_branch {
+        let target = match confirm {
+            BranchConfirm::Merge(name) | BranchConfirm::Delete(name, _) => name.as_str(),
+        };
+        if !is_other_branch(target) {
+            panel.confirm_branch = None;
+        }
+    }
+    ui.horizontal(|ui| {
+        let none_label = if panel.branch_target.is_empty() {
+            Some(tr!("ed-vcs-none", "(none)"))
+        } else {
+            None
+        };
+        let shown = none_label.as_deref().unwrap_or(panel.branch_target.as_str());
+        let mut pick_other = None;
+        egui::ComboBox::from_label(tr!("ed-vcs-other-branch", "Other branch"))
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for name in &panel.branches.list {
+                    if current_branch == Some(name.as_str()) {
+                        continue;
+                    }
+                    let selected = panel.branch_target == *name;
+                    if ui.selectable_label(selected, name.as_str()).clicked() {
+                        pick_other = Some(name.clone());
+                    }
+                }
+            });
+        if let Some(target) = pick_other {
+            panel.branch_target = target;
+        }
+        let picked = !panel.branch_target.is_empty();
+        if ui
+            .add_enabled(
+                picked && status.head.is_some(),
+                egui::Button::new(tr!("ed-vcs-merge-into-current", "Merge into current…")),
+            )
+            .clicked()
+        {
+            panel.confirm_branch = Some(BranchConfirm::Merge(panel.branch_target.clone()));
+        }
+        if ui
+            .add_enabled(
+                picked,
+                egui::Button::new(tr!("ed-vcs-delete-branch", "Delete branch…")),
+            )
+            .clicked()
+        {
+            panel.confirm_branch = Some(BranchConfirm::Delete(panel.branch_target.clone(), false));
+        }
+    });
+    if let Some(confirm) = panel.confirm_branch.clone() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let (text, button, op) = match &confirm {
+                BranchConfirm::Merge(name) => (
+                    tr!(
+                        "ed-vcs-merge-into-conflicts-undo-the",
+                        "Merge { $branch } into { $current }? A merge with conflicts is undone and changes nothing.",
+                        branch = name,
+                        current = current_label
+                    ),
+                    tr!("ed-vcs-merge", "Merge"),
+                    Op::MergeBranch(name.clone()),
+                ),
+                BranchConfirm::Delete(name, false) => (
+                    tr!(
+                        "ed-vcs-delete-branch-this-cannot-be",
+                        "Delete branch { $branch }? This cannot be undone.",
+                        branch = name
+                    ),
+                    tr!("ed-vcs-delete", "Delete"),
+                    Op::DeleteBranch(name.clone(), false),
+                ),
+                BranchConfirm::Delete(name, true) => (
+                    tr!(
+                        "ed-vcs-has-commits-that-are-not",
+                        "{ $branch } has commits that are not in { $current }. Delete it anyway and lose them?",
+                        branch = name,
+                        current = current_label
+                    ),
+                    tr!("ed-vcs-delete-anyway", "Delete anyway"),
+                    Op::DeleteBranch(name.clone(), true),
+                ),
+            };
+            ui.label(text);
+            ui.horizontal(|ui| {
+                if ui.button(button).clicked() {
+                    panel.pending.push(op);
+                }
+                if ui.button(tr!("ed-vcs-cancel", "Cancel")).clicked() {
+                    panel.confirm_branch = None;
+                }
+            });
+        });
+    }
 }
 
-/// One list row: a checkbox named by the path, the badge letter, and a Diff toggle.
+/// One list row: a checkbox named by the readable entity or file label, the badge letter, and a
+/// Diff toggle.
 fn file_row(ui: &mut egui::Ui, panel: &mut VcsPanel, file: &FileStatus, staged: bool) {
     let key = format!("{}:{}", if staged { "s" } else { "u" }, file.path);
     let state = if staged {
@@ -486,9 +879,14 @@ fn file_row(ui: &mut egui::Ui, panel: &mut VcsPanel, file: &FileStatus, staged: 
     } else {
         file.state()
     };
+    let presentation = crate::level_storage::format_vcs_row(&file.path, &panel.entity_names);
     ui.horizontal(|ui| {
         let mut on = panel.checked.contains(&key);
-        if ui.checkbox(&mut on, file.path.as_str()).changed() {
+        let mut response = ui.checkbox(&mut on, presentation.label.as_str());
+        if let Some(tip) = &presentation.tooltip {
+            response = response.on_hover_text(tip.as_str());
+        }
+        if response.changed() {
             if on {
                 panel.checked.insert(key.clone());
             } else {
@@ -524,6 +922,7 @@ fn checked_in(panel: &VcsPanel, prefix: &str) -> Vec<String> {
 }
 
 fn changes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
+    let _span = tracing::trace_span!(target: "regia_editor", "vcs_changes_tab").entered();
     // Checks of rows that left a list are dropped.
     panel.checked.retain(|k| match k.split_once(':') {
         Some(("s", path)) => status.file(path).is_some_and(FileStatus::is_staged),
@@ -532,13 +931,18 @@ fn changes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
     });
     let staged: Vec<FileStatus> = status.staged().cloned().collect();
     let unstaged: Vec<FileStatus> = status.unstaged().cloned().collect();
-    let list_height = ui.spacing().interact_size.y * 8.0;
+    let row_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let list_height = row_height * 8.0;
     ui.strong(tr!("ed-vcs-staged", "Staged ({ $len })", len = staged.len()));
     egui::ScrollArea::vertical()
         .id_salt("vcs-staged")
         .max_height(list_height)
-        .show(ui, |ui| {
-            for file in &staged {
+        .show_rows(ui, row_height, staged.len(), |ui, range| {
+            for file in &staged[range] {
                 file_row(ui, panel, file, true);
             }
         });
@@ -561,8 +965,8 @@ fn changes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
     egui::ScrollArea::vertical()
         .id_salt("vcs-unstaged")
         .max_height(list_height)
-        .show(ui, |ui| {
-            for file in &unstaged {
+        .show_rows(ui, row_height, unstaged.len(), |ui, range| {
+            for file in &unstaged[range] {
                 file_row(ui, panel, file, false);
             }
         });
@@ -612,21 +1016,64 @@ fn changes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
     )
     .labelled_by(label.id);
     let can_commit = !staged.is_empty() && !panel.message.trim().is_empty();
-    if ui
-        .add_enabled(can_commit, egui::Button::new(tr!("ed-vcs-commit", "Commit")))
-        .clicked()
-    {
-        panel.pending.push(Op::Commit(false));
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(can_commit, egui::Button::new(tr!("ed-vcs-commit", "Commit")))
+            .clicked()
+        {
+            panel.pending.push(Op::Commit(false));
+        }
+        if ui
+            .add_enabled(
+                status.head.is_some(),
+                egui::Button::new(tr!("ed-vcs-amend-last-commit", "Amend last commit…")),
+            )
+            .on_hover_text(tr!(
+                "ed-vcs-replace-the-last-commit-with",
+                "Replace the last commit with its changes plus the staged ones"
+            ))
+            .clicked()
+        {
+            panel.confirm_amend = true;
+        }
+    });
+    if panel.confirm_amend {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(if panel.message.trim().is_empty() {
+                tr!(
+                    "ed-vcs-amend-keeping-its-message",
+                    "Replace the last commit with its changes plus the staged ones, keeping its message?"
+                )
+            } else {
+                tr!(
+                    "ed-vcs-amend-with-the-message-above",
+                    "Replace the last commit with its changes plus the staged ones, with the message above?"
+                )
+            });
+            ui.horizontal(|ui| {
+                if ui.button(tr!("ed-vcs-amend", "Amend")).clicked() {
+                    panel.pending.push(Op::Amend(false));
+                }
+                if ui.button(tr!("ed-vcs-cancel", "Cancel")).clicked() {
+                    panel.confirm_amend = false;
+                }
+            });
+        });
     }
     if let Some(warnings) = panel.confirm_warnings.clone() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.alert, warnings);
             ui.horizontal(|ui| {
                 if ui.button(tr!("ed-vcs-commit-anyway", "Commit anyway")).clicked() {
-                    panel.pending.push(Op::Commit(true));
+                    panel.pending.push(if panel.warnings_for_amend {
+                        Op::Amend(true)
+                    } else {
+                        Op::Commit(true)
+                    });
                 }
                 if ui.button(tr!("ed-vcs-cancel", "Cancel")).clicked() {
                     panel.confirm_warnings = None;
+                    panel.warnings_for_amend = false;
                 }
                 if panel.problems_link {
                     problems_link(ui, panel);
@@ -645,7 +1092,12 @@ fn diff_view(ui: &mut egui::Ui, panel: &mut VcsPanel) {
         return;
     };
     let side = if diff.staged { "staged" } else { "unstaged" };
-    ui.strong(format!("{} ({side})", diff.path));
+    let display = crate::level_storage::format_vcs_row(&diff.path, &panel.entity_names);
+    let heading = ui.strong(format!("{} ({side})", display.label));
+    if let Some(tip) = &display.tooltip {
+        heading.on_hover_text(tip.as_str());
+        ui.weak(diff.path.as_str());
+    }
     if panel.structural.is_some() {
         // A RON asset: the structural view is the default, with a toggle back to the text.
         let structural = !panel.text_diff;
@@ -746,4 +1198,101 @@ fn history_tab(ui: &mut egui::Ui, panel: &mut VcsPanel) {
                 }
             });
         });
+}
+
+/// The Stashes tab: the message field, Stash changes, and each entry with Apply and Drop.
+fn stashes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
+    let _span = tracing::trace_span!(target: "regia_editor", "vcs_stashes_tab").entered();
+    ui.horizontal(|ui| {
+        let label = ui.label(tr!("ed-vcs-stash-message", "Stash message"));
+        ui.add(
+            egui::TextEdit::singleline(&mut panel.stash_message)
+                .desired_width(220.0)
+                .hint_text(tr!("ed-vcs-optional", "Optional")),
+        )
+        .labelled_by(label.id);
+        if ui
+            .add_enabled(
+                status.changed_count() > 0 && status.head.is_some(),
+                egui::Button::new(tr!("ed-vcs-stash-changes", "Stash changes")),
+            )
+            .on_hover_text(tr!(
+                "ed-vcs-set-the-uncommitted-changes-aside",
+                "Set the project's uncommitted changes aside, new files included; the files return to the last commit"
+            ))
+            .clicked()
+        {
+            panel.pending.push(Op::StashPush);
+        }
+    });
+    ui.separator();
+    if panel.stashes.is_empty() {
+        ui.weak(tr!("ed-vcs-no-stashed-changes", "No stashed changes."));
+        return;
+    }
+    let row_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let list_height = row_height * 10.0;
+    let mut apply_index = None;
+    let mut drop_index = None;
+    egui::ScrollArea::vertical()
+        .id_salt("vcs-stashes")
+        .max_height(list_height)
+        .show_rows(ui, row_height, panel.stashes.len(), |ui, range| {
+            for entry in &panel.stashes[range] {
+                ui.horizontal(|ui| {
+                    ui.monospace(entry.index.to_string());
+                    ui.label(entry.message.as_str());
+                    ui.weak(entry.date.as_str());
+                    if ui
+                        .button(tr!("ed-vcs-apply", "Apply"))
+                        .on_hover_text(tr!(
+                            "ed-vcs-bring-back-stash-entry",
+                            "Bring back stash entry { $index }; it stays in the list",
+                            index = entry.index
+                        ))
+                        .clicked()
+                    {
+                        apply_index = Some(entry.index);
+                    }
+                    if ui
+                        .button(tr!("ed-vcs-drop", "Drop…"))
+                        .on_hover_text(tr!(
+                            "ed-vcs-delete-stash-entry",
+                            "Delete stash entry { $index }",
+                            index = entry.index
+                        ))
+                        .clicked()
+                    {
+                        drop_index = Some(entry.index);
+                    }
+                });
+            }
+        });
+    if let Some(index) = apply_index {
+        panel.pending.push(Op::StashApply(index));
+    }
+    if let Some(index) = drop_index {
+        panel.confirm_drop = Some(index);
+    }
+    if let Some(index) = panel.confirm_drop {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(tr!(
+                "ed-vcs-drop-stash-entry-this-cannot",
+                "Drop stash entry { $index }? Its changes are lost. This cannot be undone.",
+                index = index
+            ));
+            ui.horizontal(|ui| {
+                if ui.button(tr!("ed-vcs-drop-confirm", "Drop")).clicked() {
+                    panel.pending.push(Op::StashDrop(index));
+                }
+                if ui.button(tr!("ed-vcs-cancel", "Cancel")).clicked() {
+                    panel.confirm_drop = None;
+                }
+            });
+        });
+    }
 }

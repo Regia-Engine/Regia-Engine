@@ -13,7 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::{
-    Branches, Change, EntryKind, FileDiff, FileStatus, LogEntry, RepoStatus, RevisionControl, VcsError,
+    Branches, Change, EntryKind, FileDiff, FileStatus, LogEntry, MergeOutcome, RepoStatus, RevisionControl,
+    StashEntry, VcsError,
 };
 
 /// How many history rows one log call answers at most.
@@ -490,7 +491,7 @@ impl RevisionControl for GitDriver {
     }
 
     fn branches(&self) -> Result<Branches, VcsError> {
-        let names = self.git_text(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])?;
+        let names = self.git_text(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"])?;
         let mut list: Vec<String> = names
             .lines()
             .map(str::trim)
@@ -609,6 +610,273 @@ impl RevisionControl for GitDriver {
         diff.set_text(text);
         Ok(diff)
     }
+
+    fn delete_branch(&self, name: &str, force: bool) -> Result<(), VcsError> {
+        let name = self.existing_other_branch(name)?;
+        if !force && !self.is_ancestor(&format!("refs/heads/{name}"), "HEAD")? {
+            return Err(VcsError::new(
+                "not_merged",
+                format!(
+                    "branch {name:?} has commits the current branch does not; delete it anyway to lose them"
+                ),
+            ));
+        }
+        let flag = if force { "-D" } else { "-d" };
+        self.git(&["branch", "-q", flag, name.as_str()]).map(|_| ())
+    }
+
+    fn merge_branch(&self, name: &str) -> Result<MergeOutcome, VcsError> {
+        let name = self.existing_other_branch(name)?;
+        if !self.has_head()? {
+            return Err(VcsError::new(
+                "no_commits",
+                "the current branch has no commit yet",
+            ));
+        }
+        if self
+            .program
+            .succeeds(&self.top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?
+        {
+            return Err(VcsError::new(
+                "conflicts",
+                "a merge is already in progress; finish or abort it with git first",
+            ));
+        }
+        if self.status()?.is_dirty() {
+            return Err(VcsError::new(
+                "dirty_tree",
+                "the working tree has uncommitted changes to tracked files; commit, stash or discard them before merging",
+            ));
+        }
+        let theirs = format!("refs/heads/{name}");
+        let head = |driver: &Self| -> Result<String, VcsError> {
+            Ok(driver.git_text(&["rev-parse", "HEAD"])?.trim().to_string())
+        };
+        if self.is_ancestor(&theirs, "HEAD")? {
+            return Ok(MergeOutcome {
+                head: head(self)?,
+                up_to_date: true,
+                fast_forward: false,
+            });
+        }
+        let fast_forward = self.is_ancestor("HEAD", &theirs)?;
+        let merge_msg = format!("Merge branch '{name}'");
+        if let Err(error) = self.git(&["merge", "-q", "--no-edit", "-m", &merge_msg, theirs.as_str()]) {
+            let stopped = self
+                .program
+                .succeeds(&self.top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?;
+            if !stopped {
+                return Err(error);
+            }
+            let conflicted: Vec<String> = self
+                .status()
+                .map(|status| {
+                    status
+                        .files
+                        .into_iter()
+                        .filter(|f| f.kind == EntryKind::Conflicted)
+                        .map(|f| f.path)
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.git(&["merge", "--abort"])?;
+            return Err(VcsError::new(
+                "merge_conflicts",
+                format!(
+                    "merging {name:?} stops on conflicts in {}; the merge was undone and nothing changed (merge with git to resolve them)",
+                    if conflicted.is_empty() {
+                        "some files".to_string()
+                    } else {
+                        conflicted.join(", ")
+                    }
+                ),
+            ));
+        }
+        Ok(MergeOutcome {
+            head: head(self)?,
+            up_to_date: false,
+            fast_forward,
+        })
+    }
+
+    fn amend(&self, message: Option<&str>) -> Result<String, VcsError> {
+        let message = match message.map(str::trim) {
+            Some("") => return Err(VcsError::new("empty_message", "a commit needs a message")),
+            other => other,
+        };
+        if !self.has_head()? {
+            return Err(VcsError::new("no_commits", "there is no commit to amend"));
+        }
+        if self
+            .status()?
+            .files
+            .iter()
+            .any(|f| f.kind == EntryKind::Conflicted)
+        {
+            return Err(VcsError::new(
+                "conflicts",
+                "the working tree has merge conflicts; resolve them with git first",
+            ));
+        }
+        match message {
+            Some(message) => {
+                let mut text = message.to_string();
+                text.push('\n');
+                self.program.run(
+                    &self.top,
+                    &["commit", "-q", "--amend", "--cleanup=strip", "-F", "-"],
+                    Some(text.as_bytes()),
+                )?;
+            }
+            None => {
+                self.git(&["commit", "-q", "--amend", "--no-edit"])?;
+            }
+        }
+        Ok(self.git_text(&["rev-parse", "HEAD"])?.trim().to_string())
+    }
+
+    fn stash_list(&self) -> Result<Vec<StashEntry>, VcsError> {
+        let text = self.git_text(&["stash", "list", "--format=%H%x1f%gd%x1f%aI%x1f%gs%x1e"])?;
+        Ok(parse_stash_list(&text))
+    }
+
+    fn stash_push(&self, message: &str) -> Result<StashEntry, VcsError> {
+        if !self.has_head()? {
+            return Err(VcsError::new(
+                "no_commits",
+                "stashing needs a first commit to return the files to",
+            ));
+        }
+        let status = self.status()?;
+        if status.files.iter().any(|f| f.kind == EntryKind::Conflicted) {
+            return Err(VcsError::new(
+                "conflicts",
+                "the working tree has merge conflicts; resolve them with git first",
+            ));
+        }
+        if status.changed_count() == 0 {
+            return Err(VcsError::new("nothing_to_stash", "there are no changes to stash"));
+        }
+        let before = self.stash_list()?.first().map(|entry| entry.id.clone());
+        let message = message.trim();
+        // A global --literal-pathspecs also affects git stash's internal cleanup pathspecs.
+        // Keep literal matching on the project argument so untracked files are removed too.
+        let project_pathspec = format!(":(literal){}", self.prefix);
+        let mut args = vec!["stash", "push", "-q", "--include-untracked"];
+        if !message.is_empty() {
+            args.push("-m");
+            args.push(message);
+        }
+        if !self.prefix.is_empty() {
+            args.push("--");
+            args.push(project_pathspec.as_str());
+        }
+        self.git(&args)?;
+        match self.stash_list()?.into_iter().next() {
+            Some(entry) if Some(&entry.id) != before.as_ref() => Ok(entry),
+            _ => Err(VcsError::new("nothing_to_stash", "there are no changes to stash")),
+        }
+    }
+
+    fn stash_apply(&self, index: usize) -> Result<(), VcsError> {
+        let entry = self.stash_entry(index)?;
+        if self.status()?.is_dirty() {
+            return Err(VcsError::new(
+                "dirty_tree",
+                "the working tree has uncommitted changes to tracked files; commit, stash or discard them before applying a stash",
+            ));
+        }
+        if let Err(error) = self.git(&["stash", "apply", "-q", entry.id.as_str()]) {
+            let conflicted: Vec<String> = self
+                .status()
+                .map(|status| {
+                    status
+                        .files
+                        .into_iter()
+                        .filter(|f| f.kind == EntryKind::Conflicted)
+                        .map(|f| f.path)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !conflicted.is_empty() {
+                return Err(VcsError::new(
+                    "merge_conflicts",
+                    format!(
+                        "the stash was applied with conflicts in {}; the conflicted files show `!` (resolve them with git); the stash entry stays in the list",
+                        conflicted.join(", ")
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn stash_drop(&self, index: usize) -> Result<(), VcsError> {
+        let entry = self.stash_entry(index)?;
+        self.git(&["stash", "drop", "-q", &format!("stash@{{{}}}", entry.index)])
+            .map(|_| ())
+    }
+}
+
+impl GitDriver {
+    /// A checked branch name that exists and is not the current branch.
+    fn existing_other_branch(&self, name: &str) -> Result<String, VcsError> {
+        let name = self.check_branch_name(name)?;
+        let branches = self.branches()?;
+        if !branches.list.contains(&name) {
+            return Err(VcsError::new(
+                "unknown_branch",
+                format!("there is no branch {name:?}"),
+            ));
+        }
+        if branches.current.as_deref() == Some(name.as_str()) {
+            return Err(VcsError::new(
+                "branch_current",
+                format!("{name:?} is the current branch; switch to another branch first"),
+            ));
+        }
+        Ok(name)
+    }
+
+    /// Whether commit `ancestor` is contained in `descendant`.
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, VcsError> {
+        self.program
+            .succeeds(&self.top, &["merge-base", "--is-ancestor", ancestor, descendant])
+    }
+
+    /// The stash entry at `index`.
+    fn stash_entry(&self, index: usize) -> Result<StashEntry, VcsError> {
+        self.stash_list()?
+            .into_iter()
+            .find(|entry| entry.index == index)
+            .ok_or_else(|| VcsError::new("stash_not_found", format!("there is no stash entry {index}")))
+    }
+}
+
+/// Parses `git stash list --format=%H%x1f%gd%x1f%aI%x1f%gs%x1e` output.
+#[must_use]
+pub fn parse_stash_list(text: &str) -> Vec<StashEntry> {
+    text.split('\x1e')
+        .filter_map(|record| {
+            let mut fields = record.trim_start_matches(['\n', '\r']).split('\x1f');
+            let id = fields.next()?.trim().to_string();
+            let selector = fields.next()?;
+            let index = selector
+                .strip_prefix("stash@{")?
+                .strip_suffix('}')?
+                .parse()
+                .ok()?;
+            let date = fields.next().unwrap_or_default().to_string();
+            let message = fields.next().unwrap_or_default().trim().to_string();
+            (!id.is_empty()).then_some(StashEntry {
+                index,
+                id,
+                message,
+                date,
+            })
+        })
+        .collect()
 }
 
 /// Parses `git status --porcelain=v2 -z --branch` output (paths as git spells them, repository

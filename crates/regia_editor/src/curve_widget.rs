@@ -24,7 +24,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use regia_animation::curve::{Curve, CurveKeyKind};
+use regia_animation::curve::{Curve, CurveExtrapolation, CurveKeyKind};
 use regia_framework::sequencer::Ease;
 use regia_framework::sequencer::edit::{KeyEdit, TangentEdit};
 
@@ -102,6 +102,13 @@ pub(crate) trait Source {
     // Keys are sorted by time. The widget asks for any index in 0..len.
     fn time(&self, index: usize) -> f32;
     fn sample(&self, time: f32) -> Option<f32>;
+
+    // The keyed time span. Outside it the curve is extrapolated: drawn dimmed and dashed, and
+    // nothing there can be picked (the widget only hit-tests keys and their handles).
+    fn key_span(&self) -> Option<(f32, f32)> {
+        let len = self.len();
+        (len > 0).then(|| (self.time(0), self.time(len - 1)))
+    }
 
     fn bounds(&self) -> [f32; 4] {
         (0..self.len()).filter_map(|i| self.key(i)).fold(
@@ -493,7 +500,11 @@ pub(crate) fn show(
         let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         size.y -= row * (doc.len().clamp(1, 5) + 1) as f32;
     }
-    let size = size.max(ui.spacing().interact_size * egui::vec2(3.0, 4.5));
+    let min = ui.spacing().interact_size * egui::vec2(3.0, 4.5);
+    // A short panel reports less height than the floor. Raising the request past that
+    // remainder places the canvas below the screen, so a pointer on the bottom key never lands.
+    let height = if size.y > 1.0 { size.y } else { min.y };
+    let size = egui::vec2(size.x.max(min.x), height);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let count = doc.len();
     let name = if sequence.is_some() {
@@ -1248,19 +1259,134 @@ fn sample_line(
     sample: impl Fn(f32) -> Option<f32>,
     stroke: egui::Stroke,
 ) {
+    sample_line_split(painter, view, None, sample, stroke);
+}
+
+/// How much of a curve's color the extrapolated parts keep.
+const EXTRAPOLATED_ALPHA: f32 = 0.45;
+
+/// Samples a curve across the view, one point per two screen points. With a keyed `span`, the
+/// parts before and after it are drawn dashed and dimmed so the extrapolation reads apart from
+/// the keyed curve.
+fn sample_line_split(
+    painter: &egui::Painter,
+    view: &View2d,
+    span: Option<(f32, f32)>,
+    sample: impl Fn(f32) -> Option<f32>,
+    stroke: egui::Stroke,
+) {
     let rect = view.rect;
     let steps = ((rect.width() / 2.0) as usize).clamp(8, 4096);
-    let line = (0..=steps)
-        .filter_map(|i| {
-            let x = rect.left() + rect.width() * i as f32 / steps as f32;
-            let time = view.to_value(egui::pos2(x, 0.0)).x;
-            let value = sample(time)?;
-            value.is_finite().then(|| view.to_screen(egui::vec2(time, value)))
-        })
-        .collect::<Vec<_>>();
-    if line.len() > 1 {
-        painter.add(egui::Shape::line(line, stroke));
+    let point = |time: f32| {
+        let value = sample(time)?;
+        value.is_finite().then(|| view.to_screen(egui::vec2(time, value)))
+    };
+    let times = (0..=steps).map(|i| {
+        let x = rect.left() + rect.width() * i as f32 / steps as f32;
+        view.to_value(egui::pos2(x, 0.0)).x
+    });
+    let Some((first, last)) = span.filter(|(a, b)| a.is_finite() && b.is_finite() && a <= b) else {
+        let line = times.filter_map(point).collect::<Vec<_>>();
+        if line.len() > 1 {
+            painter.add(egui::Shape::line(line, stroke));
+        }
+        return;
+    };
+    // Each part ends exactly on the key it meets, so the three parts join without a gap.
+    let mut before = Vec::new();
+    let mut inside = Vec::new();
+    let mut after = Vec::new();
+    for time in times {
+        let part = if time < first {
+            &mut before
+        } else if time > last {
+            &mut after
+        } else {
+            &mut inside
+        };
+        part.extend(point(time));
     }
+    let (at_first, at_last) = (point(first), point(last));
+    before.extend(at_first);
+    let inside: Vec<_> = at_first.into_iter().chain(inside).chain(at_last).collect();
+    if let Some(p) = at_last {
+        after.insert(0, p);
+    }
+    let dim = egui::Stroke::new(stroke.width, stroke.color.gamma_multiply(EXTRAPOLATED_ALPHA));
+    for outside in [before, after] {
+        if outside.len() > 1 {
+            painter.extend(egui::Shape::dashed_line(&outside, dim, 6.0, 4.0));
+        }
+    }
+    if inside.len() > 1 {
+        painter.add(egui::Shape::line(inside, stroke));
+    }
+}
+
+/// Every curve extrapolation mode, in menu order.
+pub(crate) const EXTRAPOLATION_MODES: [CurveExtrapolation; 5] = [
+    CurveExtrapolation::Hold,
+    CurveExtrapolation::Linear,
+    CurveExtrapolation::Loop,
+    CurveExtrapolation::LoopWithOffset,
+    CurveExtrapolation::PingPong,
+];
+
+/// The menu text of an extrapolation mode.
+pub(crate) fn extrapolation_label(mode: CurveExtrapolation) -> String {
+    match mode {
+        CurveExtrapolation::Hold => tr!("ed-curve-widget-extrap-hold", "Hold"),
+        CurveExtrapolation::Linear => tr!("ed-curve-widget-extrap-linear", "Linear"),
+        CurveExtrapolation::Loop => tr!("ed-curve-widget-extrap-loop", "Loop"),
+        CurveExtrapolation::LoopWithOffset => {
+            tr!("ed-curve-widget-extrap-loop-offset", "Loop with offset")
+        }
+        CurveExtrapolation::PingPong => tr!("ed-curve-widget-extrap-ping-pong", "Ping-pong"),
+    }
+}
+
+/// The before-first-key (`before`) or after-last-key extrapolation picker. Returns the mode
+/// picked this frame when it differs from `current`.
+pub(crate) fn extrapolation_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    before: bool,
+    current: CurveExtrapolation,
+) -> Option<CurveExtrapolation> {
+    let (label, name) = if before {
+        (
+            tr!("ed-curve-widget-extrap-before", "Before"),
+            tr!(
+                "ed-curve-widget-extrap-before-name",
+                "Extrapolation before the first key"
+            ),
+        )
+    } else {
+        (
+            tr!("ed-curve-widget-extrap-after", "After"),
+            tr!(
+                "ed-curve-widget-extrap-after-name",
+                "Extrapolation after the last key"
+            ),
+        )
+    };
+    ui.label(label);
+    let mut picked = None;
+    let combo = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(extrapolation_label(current))
+        .show_ui(ui, |ui| {
+            for mode in EXTRAPOLATION_MODES {
+                if ui
+                    .selectable_label(mode == current, extrapolation_label(mode))
+                    .clicked()
+                    && mode != current
+                {
+                    picked = Some(mode);
+                }
+            }
+        });
+    crate::a11y_audit::name(combo.response, egui::WidgetType::ComboBox, &name);
+    picked
 }
 
 fn paint_selected_curve(
@@ -1273,7 +1399,13 @@ fn paint_selected_curve(
     color: egui::Color32,
 ) {
     let (selected, focused) = selection;
-    sample_line(painter, view, |t| source.sample(t), egui::Stroke::new(2.0, color));
+    sample_line_split(
+        painter,
+        view,
+        source.key_span(),
+        |t| source.sample(t),
+        egui::Stroke::new(2.0, color),
+    );
     let clip = painter.clip_rect().expand(geometry.handle + geometry.key);
     for i in visible_keys(source, view, clip.left(), clip.right()) {
         let Some(key) = source.key(i) else {
@@ -1305,9 +1437,10 @@ fn paint_selected_curve(
 
 fn paint_background(painter: &egui::Painter, view: &View2d, geometry: &Geometry, other: &Background<'_>) {
     let width = if other.locked { 1.0 } else { 1.5 };
-    sample_line(
+    sample_line_split(
         painter,
         view,
+        other.source.key_span(),
         |t| other.source.sample(t),
         egui::Stroke::new(width, other.color),
     );

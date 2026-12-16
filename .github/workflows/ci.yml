@@ -24,6 +24,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Dev builds (tests, clippy) keep line tables and drop full debug info. A hosted runner's
+  # disk filled while linking test binaries with the default full debug profile.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUSTDOCFLAGS: -D warnings
 
 jobs:
@@ -34,13 +37,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
-      - name: Free disk space (GitHub-hosted runners only)
-        # A hosted runner starts with about 14 GB free: v0.7.2's public package and build jobs ran out.
-        # Removes preinstalled SDKs these jobs never use; self-hosted runners skip it.
-        if: runner.environment == 'github-hosted'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
-          df -h /
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         # mesa-vulkan-drivers = lavapipe (software Vulkan) for GPU tests; xvfb for the windowed smoke run.
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers xvfb libxkbcommon-x11-0
@@ -96,6 +93,8 @@ jobs:
       - run: cargo xtask agent-snapshot
       # Comments carry no process narrative (ADR-12214); any hit fails.
       - run: cargo xtask comment-lint --check
+      # No partner-game name in text, file names or identifiers (ADR-14223); any hit fails.
+      - run: cargo xtask check-partner-names
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The feature matrix (ADR-2322): clippy over every optional feature set the line above never builds
       # (dlss over the NGX check stub, steamworks, the media codecs, lua, xr, dcc-feed, the umbrella's
@@ -131,23 +130,20 @@ jobs:
 
   linux-test:
     # The public repository's workspace tests (ADR-11227). `cargo test --workspace` links every test binary
-    # before it runs one, far more than a GitHub-hosted runner's disk holds (v0.7.2's build-times job, the same
-    # build, died with the disk full), so a hosted runner runs one shard: `cargo test -p` per package, deleting
-    # each package's test executables before the next. The self-hosted linux job runs `cargo test --workspace`;
-    # in the private repository this job is skipped.
-    name: linux tests (shard ${{ matrix.shard }} of 4, GitHub-hosted)
+    # before it runs one, far more than a GitHub-hosted runner's disk holds, so a hosted runner runs one
+    # shard: `cargo test -p` per package, deleting each package's test executables before the next. Four
+    # shards still filled the disk (`ld` signal 7, then no space left on the device), so this is eight.
+    # The self-hosted linux job runs `cargo test --workspace`; in the private repository this job is skipped.
+    name: linux tests (shard ${{ matrix.shard }} of 8, GitHub-hosted)
     if: github.repository == 'Regia-Engine/Regia-Engine'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/lib/android
-          df -h /
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         # mesa-vulkan-drivers = lavapipe (software Vulkan) for GPU tests, as in the linux job.
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers xvfb libxkbcommon-x11-0
@@ -156,7 +152,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-shard-${{ matrix.shard }}
-      - run: cargo xtask test-shard --shard ${{ matrix.shard }} --of 4
+      - run: cargo xtask test-shard --shard ${{ matrix.shard }} --of 8
       - name: Disk left
         if: always()
         run: df -h /
@@ -171,13 +167,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
-      - name: Free disk space (GitHub-hosted runners only)
-        # A hosted runner starts with about 14 GB free: v0.7.2's public package and build jobs ran out.
-        # Removes preinstalled SDKs these jobs never use; self-hosted runners skip it.
-        if: runner.environment == 'github-hosted'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
-          df -h /
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev binutils
       - name: Toolchain
@@ -205,6 +195,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       # Not EmbarkStudios/cargo-deny-action: it is a Docker action, and the self-hosted runners have no Docker.
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -221,6 +212,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - uses: ./.github/actions/android-sdk
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -247,13 +239,14 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Target
         run: rustup target add wasm32-unknown-unknown
       - name: Build
-        run: cargo build --target wasm32-unknown-unknown -p regia_web --locked
+        run: cargo rustc --target wasm32-unknown-unknown -p regia_web --lib --crate-type cdylib --locked
       - name: Clippy
         run: cargo clippy --target wasm32-unknown-unknown -p regia_web --locked --no-deps -- -D warnings
 
@@ -268,6 +261,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - uses: ./.github/actions/android-sdk
       - name: Install system libraries
         # libdbus-1-dev: the Linux build links libdbus-sys (v0.7.2's public run failed without it).
@@ -315,6 +309,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers xvfb libxkbcommon-x11-0
       - name: Toolchain
@@ -336,6 +331,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - name: Toolchain
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -372,6 +368,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
       - name: Toolchain
@@ -400,13 +397,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
-      - name: Free disk space (GitHub-hosted runners only)
-        # A hosted runner starts with about 14 GB free: v0.7.2's public package and build jobs ran out.
-        # Removes preinstalled SDKs these jobs never use; self-hosted runners skip it.
-        if: runner.environment == 'github-hosted'
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
-          df -h /
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers xvfb libxkbcommon-x11-0
       - name: Toolchain
@@ -445,6 +436,7 @@ jobs:
       CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
       - name: Toolchain
@@ -483,6 +475,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/free-disk
       - uses: ./.github/actions/android-sdk
       - name: Install JDK (keytool) and system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openjdk-17-jdk-headless pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev

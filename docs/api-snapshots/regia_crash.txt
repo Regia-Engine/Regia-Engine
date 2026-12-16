@@ -258,7 +258,7 @@ relay::scrub::HOST_MARK	pub const HOST_MARK: &str
 relay::scrub::IP_MARK	pub const IP_MARK: &str
 relay::scrub::Scrubber	pub struct Scrubber { pub homes: Vec<String>, pub login: Option<String>, pub host: Option<String>, pub secrets: Vec<String> }
 relay::scrub::Scrubber impl Clone	derive(Clone)
-relay::scrub::Scrubber impl Debug	derive(Debug)
+relay::scrub::Scrubber impl Debug	impl Debug for Scrubber
 relay::scrub::Scrubber impl Default	derive(Default)
 relay::scrub::Scrubber::add_secret	pub fn add_secret(&mut self, _: &str)
 relay::scrub::Scrubber::detect	pub fn detect() -> Self
@@ -325,10 +325,10 @@ stack_dump::is_mangled_symbol	pub use regia_platform::stack_sampling::is_mangled
 stack_dump::request	pub use regia_platform::stack_sampling::request
 stack_dump::take_request	pub use regia_platform::stack_sampling::take_request
 stack_dump::write_hang_report	pub fn write_hang_report(_: &str, _: &Settings) -> std::io::Result<std::path::PathBuf>
-tls_guard	#[cfg(feature = "tls")] pub mod tls_guard
-tls_guard::GuardedConnector	#[cfg(feature = "tls")] pub struct GuardedConnector { .. }
-tls_guard::GuardedConnector impl TlsConnector	#[cfg(feature = "tls")] impl TlsConnector for GuardedConnector
-tls_guard::guarded_tls_connector	#[cfg(feature = "tls")] pub fn guarded_tls_connector(_: Arc<rustls::ClientConfig>) -> Arc<GuardedConnector>
+tls_guard	#[cfg(all(feature = "tls", not(target_arch = "wasm32")))] pub mod tls_guard
+tls_guard::GuardedConnector	#[cfg(all(feature = "tls", not(target_arch = "wasm32")))] pub struct GuardedConnector { .. }
+tls_guard::GuardedConnector impl TlsConnector	#[cfg(all(feature = "tls", not(target_arch = "wasm32")))] impl TlsConnector for GuardedConnector
+tls_guard::guarded_tls_connector	#[cfg(all(feature = "tls", not(target_arch = "wasm32")))] pub fn guarded_tls_connector(_: Arc<rustls::ClientConfig>) -> Arc<GuardedConnector>
 transport	pub mod transport
 transport::HttpTransport	pub struct HttpTransport { pub endpoint: String, pub timeouts: TransportTimeouts }
 transport::HttpTransport impl Clone	derive(Clone)
@@ -348,10 +348,10 @@ transport::TransportTimeouts impl Default	impl Default for TransportTimeouts
 transport::TransportTimeouts impl Eq	derive(Eq)
 transport::TransportTimeouts impl PartialEq	derive(PartialEq)
 transport::UploadTransport	pub trait UploadTransport { fn post_part(&mut self, _: &str, _: &[u8]) -> Result<u16, TransportError>; .. }
-transport::build_agent	#[cfg(feature = "tls")] pub fn build_agent(_: TransportTimeouts) -> ureq::Agent
+transport::build_agent	#[cfg(all(feature = "tls", not(target_arch = "wasm32")))] pub fn build_agent(_: TransportTimeouts) -> ureq::Agent
 transport::is_remote_cleartext	pub fn is_remote_cleartext(_: &str) -> bool
 transport::is_retriable	pub fn is_retriable(_: &TransportError) -> bool
 transport::post	pub fn post(_: &str, _: &[u8], _: &str, _: Option<&str>, _: TransportTimeouts) -> Result<u16, TransportError>
-transport::post_with_agent	#[cfg(feature = "tls")] pub fn post_with_agent(_: &ureq::Agent, _: &str, _: &[u8], _: &str, _: Option<&str>, _: TransportTimeouts) -> Result<u16, TransportError>
+transport::post_with_agent	#[cfg(all(feature = "tls", not(target_arch = "wasm32")))] pub fn post_with_agent(_: &ureq::Agent, _: &str, _: &[u8], _: &str, _: Option<&str>, _: TransportTimeouts) -> Result<u16, TransportError>
 transport::post_with_user_agent	pub fn post_with_user_agent(_: &str, _: &[u8], _: &str, _: &str, _: TransportTimeouts) -> Result<u16, TransportError>
 transport::retry_delay	pub fn retry_delay(_: Duration, _: u32) -> Duration

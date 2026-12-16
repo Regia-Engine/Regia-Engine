@@ -306,6 +306,34 @@ fn silence_windows() {
     }
 }
 
+/// The engine's `[patch.crates-io]` entries as a table for a project outside the workspace, each
+/// pointing into `root` by absolute path. Cargo reads the patch table only from a build's root
+/// manifest; without it `regia_render`'s build script stops the native build on the crates.io
+/// wgpu-hal and naga. Crates a `[workspace.dependencies]` path entry already names are skipped,
+/// since the path dependency itself carries them.
+fn engine_patch_table(root: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(root.join("Cargo.toml")).expect("engine Cargo.toml");
+    let engine: toml::Table = toml::from_str(&text).expect("engine Cargo.toml parses");
+    let path_of = |value: &toml::Value| value.get("path").and_then(toml::Value::as_str).map(str::to_owned);
+    let shared = engine
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table);
+    let mut table = String::from("\n[patch.crates-io]\n");
+    let patches = engine
+        .get("patch")
+        .and_then(|p| p.get("crates-io"))
+        .and_then(toml::Value::as_table);
+    for (name, value) in patches.into_iter().flatten() {
+        let Some(path) = path_of(value) else { continue };
+        if shared.and_then(|d| d.get(name)).and_then(path_of).as_deref() != Some(path.as_str()) {
+            let path = root.join(&path).display().to_string().replace('\\', "/");
+            table.push_str(&format!("{name} = {{ path = \"{path}\" }}\n"));
+        }
+    }
+    table
+}
+
 /// Minimal GLB: one triangle with POSITION and TEXCOORD_0 (36 + 24 bytes BIN).
 fn tiny_glb() -> Vec<u8> {
     let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],"buffers":[{"byteLength":60}]}"#;
@@ -465,8 +493,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
-"#,
-            root.join("crates/regia").display()
+{}"#,
+            root.join("crates/regia").display(),
+            engine_patch_table(&root)
         ),
     )
     .expect("Cargo.toml");
@@ -993,7 +1022,7 @@ fn packaged_arena_runs_from_a_clean_dir_and_presents_a_lit_frame() {
         "CARGO_TARGET_DIR",
         "REGIA_ASSETS",
         "REGIA_KHRONOS_ASSETS",
-        "REGIA_DO27_CONTENT",
+        "REGIA_PARTNER_CONTENT",
     ] {
         command.env_remove(var);
     }

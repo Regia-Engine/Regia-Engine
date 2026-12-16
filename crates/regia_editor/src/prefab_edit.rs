@@ -69,6 +69,9 @@ struct InContext {
     frame: u64,
     /// The instance opened in place (hidden while the session runs), by guid.
     instance: Option<Guid>,
+    /// The hidden instance's previous `Visibility` component (restored on close when the instance
+    /// lives in another open level rather than the stashed host level).
+    instance_prev_visibility: Option<regia_scene::prelude::Visibility>,
 }
 
 /// A level entity drawn around a prefab opened in place ([`enter_prefab_edit_in_context`]): not
@@ -646,6 +649,16 @@ fn enter_prefab_edit_with(
             None
         }
         Some((transform, instance)) => {
+            let instance_prev_visibility = instance.and_then(|guid| {
+                world
+                    .query::<(
+                        &regia_scene::prelude::EntityGuid,
+                        Option<&regia_scene::prelude::Visibility>,
+                    )>()
+                    .iter(world)
+                    .find(|(g, _)| g.0 == guid)
+                    .and_then(|(_, vis)| vis.copied())
+            });
             mark_context(world, &keep, None, *instance);
             // Not `EditorLocked`: the lock walks ancestors, and the prefab's contents hang here
             // (see `PrefabFrame`).
@@ -661,6 +674,7 @@ fn enter_prefab_edit_with(
                 mode.in_context = Some(InContext {
                     frame: frame.to_bits(),
                     instance: *instance,
+                    instance_prev_visibility,
                 });
             }
             // The level stays loaded as context, but a level save must not write it (the hidden
@@ -901,8 +915,30 @@ pub fn exit_prefab_edit(world: &mut World, save: bool) -> Result<(), String> {
             entry.despawn();
         }
     }
-    // The other loaded levels stay: only the session's lock and dim come off.
+    // The other loaded levels stay: only the session's lock and dim come off, and if the
+    // instance opened in place lives in one of them, restore its visibility too.
     unmark_other_levels(world);
+    if let Some(ctx) = mode.in_context
+        && let Some(guid) = ctx.instance
+    {
+        let found = world
+            .query::<(Entity, &regia_scene::prelude::EntityGuid)>()
+            .iter(world)
+            .find(|(_, g)| g.0 == guid)
+            .map(|(entity, _)| entity);
+        if let Some(entity) = found
+            && let Ok(mut entry) = world.get_entity_mut(entity)
+        {
+            match ctx.instance_prev_visibility {
+                Some(vis) => {
+                    entry.insert(vis);
+                }
+                None => {
+                    entry.remove::<regia_scene::prelude::Visibility>();
+                }
+            }
+        }
+    }
     let keep = kept_out(world);
     clear_world(world, &keep);
     // Reopen the stashed level under its own id (Replace unloads the scratch level), so the
@@ -2109,6 +2145,38 @@ mod tests {
             .iter(world)
             .collect();
         assert!(restored.is_empty(), "nothing of the dim is left: {restored:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening Edit in place from an instance that belongs to a second level open beside the host
+    /// hides that instance while editing and restores its visibility when the session closes.
+    #[test]
+    fn edit_in_place_on_other_level_instance_restores_visibility_on_exit() {
+        let dir = regia_test_utils::unique_temp_dir("prefab-in-place-other-level");
+        std::fs::create_dir_all(dir.join("assets/props")).expect("assets");
+        let prefab = write_prefab(&dir, "crate");
+        let mut app = app_with_level(&dir);
+        let world = app.world_mut();
+        let instance =
+            crate::content::spawn_prefab_asset(world, &prefab, regia_core::math::Vec3::new(3.0, 0.0, 0.0))
+                .expect("instance");
+        let other_level = LevelId(Guid::new_random());
+        world
+            .entity_mut(instance)
+            .insert(regia_scene::prelude::LevelMember::from_level(other_level));
+
+        enter_prefab_edit_in_context(world, instance).expect("in place on other level instance");
+        assert_eq!(
+            world.get::<regia_scene::prelude::Visibility>(instance).copied(),
+            Some(regia_scene::prelude::Visibility::Hidden),
+            "hidden while editing in place"
+        );
+        exit_prefab_edit(world, false).expect("close");
+        assert_ne!(
+            world.get::<regia_scene::prelude::Visibility>(instance).copied(),
+            Some(regia_scene::prelude::Visibility::Hidden),
+            "other-level instance becomes visible again after exit"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

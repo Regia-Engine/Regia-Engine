@@ -2,31 +2,15 @@
 //! The simulation ground: the unchanged low-resolution heightfield the gameplay physics
 //! collides with, and the visual-vs-sim delta view (spec 26 § 1 line ~10).
 //!
-//! DO27 draws a 4096² visual heightfield over its **unchanged** 256² simulation grid. Regia Engine
-//! never resamples the sim grid: [`SimGround`] wraps it and answers
-//! `TerrainSampler`-identical bilinear height queries — the exact math of
-//! [`crate::sampler::TerrainMap`] (border-clamped bilinear over the quantised u16 samples, the
-//! same conversion DO27's sampler applies) — so the character/vehicle ground *is* the sim
-//! surface wherever the two fields differ. The visual map may add relief on top; the delta is
-//! exposed for the debug view ([`visual_sim_delta`]) and measured by the tests.
+//! [`SimGround`] queries the host's simulation grid without resampling it. The host supplies its
+//! world mapping to [`SimGround::new`]; visual relief is independent and measured by [`visual_sim_delta`].
 
 use regia_asset::Heightfield;
 
 use crate::TerrainMap;
 use crate::sampler::TerrainMapError;
 
-/// DO27 world extent shared by the 256² sim grid and the 4096² visual grid, metres.
-///
-/// 4096 samples across this width is `1280 / 4095 ≈ 0.313` m per texel.
-pub const DO27_WORLD_WIDTH_M: f32 = 1280.0;
-
-/// Visual heightfield resolution (samples along one edge).
-pub const DO27_VISUAL_RESOLUTION: u32 = 4096;
-
-/// Simulation heightfield resolution. Regia Engine never resamples this grid.
-pub const DO27_SIM_RESOLUTION: u32 = 256;
-
-/// Slope from up, radians, below which a cell is driveable. Matches the WGSL debug view.
+/// Slope from up, radians, below which a cell is drivable. Matches the WGSL debug view.
 pub const DRIVEABLE_SLOPE_RAD: f32 = 0.6;
 
 /// Driveable cells must stay within this many metres of the sim surface.
@@ -35,13 +19,10 @@ pub const DRIVEABLE_DELTA_M: f32 = 0.25;
 /// Cliff cells must stay within this many metres of the sim surface.
 pub const CLIFF_DELTA_M: f32 = 2.0;
 
-/// Cooked-package ceiling for two DO27 maps, bytes (6 GiB).
-pub const DO27_PACKAGE_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
-
 /// How the visual-vs-sim debug view classifies one cell.
 ///
 /// The WGSL view (`debug_view == 7`) uses the same thresholds: green / red for
-/// driveable within / outside ±0.25 m, blue / yellow for cliffs within / outside ±2 m.
+/// drivable within / outside ±0.25 m, blue / yellow for cliffs within / outside ±2 m.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgreementFlag {
     /// Driveable, |visual − sim| ≤ [`DRIVEABLE_DELTA_M`].
@@ -56,9 +37,9 @@ pub enum AgreementFlag {
 
 /// Classifies a cell from its slope (radians from up) and signed height delta (metres).
 pub fn agreement_flag(slope_rad: f32, delta_m: f32) -> AgreementFlag {
-    let driveable = slope_rad < DRIVEABLE_SLOPE_RAD;
+    let drivable = slope_rad < DRIVEABLE_SLOPE_RAD;
     let abs = delta_m.abs();
-    if driveable {
+    if drivable {
         if abs > DRIVEABLE_DELTA_M {
             AgreementFlag::DriveableOver
         } else {
@@ -88,7 +69,7 @@ pub struct GpuBudget {
 }
 
 /// RTX 5090, RX 7900 XTX, and Steam Deck Medium.
-pub fn do27_gpu_budgets() -> &'static [GpuBudget] {
+pub fn partner_gpu_budgets() -> &'static [GpuBudget] {
     &[
         GpuBudget {
             gpu: "RTX 5090",
@@ -113,7 +94,7 @@ pub fn do27_gpu_budgets() -> &'static [GpuBudget] {
 
 /// The gameplay ground: a low-resolution heightfield with `TerrainSampler`-identical queries.
 ///
-/// Build this from the *same* cooked heightfield the simulation reads (the DO27 256² grid);
+/// Build this from the *same* cooked heightfield the simulation reads;
 /// the queries below then agree with the sim's sampler by construction.
 #[derive(Clone, Debug)]
 pub struct SimGround {
@@ -172,6 +153,9 @@ pub fn visual_sim_delta(visual: &TerrainMap, sim: &SimGround, x: f32, z: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    const TEST_WORLD_WIDTH_M: f32 = 1024.0;
+    const TEST_SIM_RESOLUTION: u32 = 128;
+    const TEST_VISUAL_RESOLUTION: u32 = 2048;
 
     /// Bilinear metres from a raw `u16` buffer. No [`TerrainMap`] method is called:
     /// if `sample_bilinear` changes its weights or its u16 conversion, `SimGround::height`
@@ -196,10 +180,12 @@ mod tests {
         a + (b - a) * fv
     }
 
-    /// 256² ramp over the DO27 1280 m extent. The raw buffer stays in the test.
+    /// Analytic ramp over a test-only extent. The raw buffer stays in the test.
     fn ramp_sim() -> (Vec<u16>, SimGround) {
-        let n = DO27_SIM_RESOLUTION;
-        let world = DO27_WORLD_WIDTH_M;
+        ramp_sim_for(TEST_SIM_RESOLUTION, TEST_WORLD_WIDTH_M)
+    }
+
+    fn ramp_sim_for(n: u32, world: f32) -> (Vec<u16>, SimGround) {
         let scale = world;
         let samples: Vec<u16> = (0..n * n)
             .map(|i| {
@@ -225,10 +211,10 @@ mod tests {
     #[test]
     fn sim_queries_match_raw_u16_bilinear() {
         let (samples, sim) = ramp_sim();
-        assert_eq!(sim.resolution(), DO27_SIM_RESOLUTION);
-        assert_eq!(sim.map().world_width(), DO27_WORLD_WIDTH_M);
-        let n = DO27_SIM_RESOLUTION;
-        let world = DO27_WORLD_WIDTH_M;
+        assert_eq!(sim.resolution(), TEST_SIM_RESOLUTION);
+        assert_eq!(sim.map().world_width(), TEST_WORLD_WIDTH_M);
+        let n = TEST_SIM_RESOLUTION;
+        let world = TEST_WORLD_WIDTH_M;
         let half = world * 0.5;
         let mut rng = regia_core::math::Rng::new(2026);
         for _ in 0..10_000 {
@@ -243,7 +229,7 @@ mod tests {
                  (got {got}, reference {reference})"
             );
         }
-        // A point on the far half of the 1280 m map. A sim built on a ~255 m extent
+        // A point on the far half of the test map. A sim built on a smaller extent
         // would clamp here and return the border sample instead of the ramp.
         let far = 500.0f32;
         let reference = raw_u16_bilinear(&samples, n, world, world, 0.0, far, 0.0);
@@ -260,13 +246,33 @@ mod tests {
     }
 
     #[test]
-    fn visual_and_sim_share_the_do27_extent() {
-        let texel = DO27_WORLD_WIDTH_M / (DO27_VISUAL_RESOLUTION - 1) as f32;
+    fn host_extents_and_grid_sizes_preserve_the_same_sampling_rule() {
+        for (n, world) in [(63, 500.0), (129, 1000.0), (257, 1536.0)] {
+            let (samples, sim) = ramp_sim_for(n, world);
+            assert_eq!(sim.resolution(), n);
+            assert_eq!(sim.map().world_width(), world);
+            let half = world * 0.5;
+            let mut rng = regia_core::math::Rng::new(2026);
+            for _ in 0..10_000 {
+                let x = rng.range(-half..half);
+                let z = rng.range(-half..half);
+                let expected = raw_u16_bilinear(&samples, n, world, world, 0.0, x, z);
+                assert!(
+                    (sim.height(x, z) - expected).abs() < 1e-3,
+                    "grid {n}, width {world}, ({x}, {z})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visual_and_sim_share_the_partner_extent() {
+        let texel = TEST_WORLD_WIDTH_M / (TEST_VISUAL_RESOLUTION - 1) as f32;
         assert!(
-            (texel - 0.3126).abs() < 0.001,
-            "4096² over 1280 m should be ~0.31 m/texel, got {texel}"
+            (texel - 0.50024).abs() < 0.001,
+            "2048 samples over 1024 m should be about 0.5 m/texel, got {texel}"
         );
-        let world = DO27_WORLD_WIDTH_M;
+        let world = TEST_WORLD_WIDTH_M;
         let (samples, sim) = ramp_sim();
         // Visual is denser and adds a ripple, but covers the same world.
         let vis_n = 128u32;
@@ -275,7 +281,7 @@ mod tests {
             for col in 0..vis_n {
                 let x = col as f32 / (vis_n - 1) as f32 * world - world * 0.5;
                 let z = row as f32 / (vis_n - 1) as f32 * world - world * 0.5;
-                let base = raw_u16_bilinear(&samples, DO27_SIM_RESOLUTION, world, world, 0.0, x, z);
+                let base = raw_u16_bilinear(&samples, TEST_SIM_RESOLUTION, world, world, 0.0, x, z);
                 heights.push(base + 0.4 * (x * 0.2).sin());
             }
         }
@@ -293,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn agreement_flags_use_the_do27_bounds() {
+    fn agreement_flags_use_the_partner_bounds() {
         assert_eq!(agreement_flag(0.1, 0.1), AgreementFlag::WithinDriveable);
         assert_eq!(agreement_flag(0.1, 0.25), AgreementFlag::WithinDriveable);
         assert_eq!(agreement_flag(0.1, 0.26), AgreementFlag::DriveableOver);
@@ -306,7 +312,7 @@ mod tests {
 
     #[test]
     fn stated_gpu_budgets_name_the_three_targets() {
-        let rows = do27_gpu_budgets();
+        let rows = partner_gpu_budgets();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].gpu, "RTX 5090");
         assert_eq!(rows[1].gpu, "RX 7900 XTX");
@@ -317,6 +323,5 @@ mod tests {
         assert_eq!(rows[0].tile_budget_gib, 8.0);
         assert_eq!(rows[1].tile_budget_gib, 6.0);
         assert_eq!(rows[2].tile_budget_gib, 1.0);
-        assert_eq!(DO27_PACKAGE_BUDGET_BYTES, 6 * 1024 * 1024 * 1024);
     }
 }

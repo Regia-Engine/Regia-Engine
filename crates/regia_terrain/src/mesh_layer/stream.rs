@@ -14,7 +14,11 @@
 //!
 //! **Residency.** [`TerrainLayerStream`] keeps the coarsest LOD of every chunk for the life of the
 //! layers, so a chunk never shows a hole while it streams. Finer LODs fit in `budget_bytes`,
-//! nearest chunk first, ties in `(layer, z, x)` order.
+//! nearest chunk first, ties in `(layer, z, x)` order. While a chunk's wanted LOD waits for its
+//! load, the LOD it drew last stays resident and keeps drawing, so a finer-to-finer switch is one
+//! change (and one cross-fade) instead of a drop to the coarsest LOD and back. The held LOD's bytes
+//! above the pending LOD's come out of what the budget has left; when they do not fit, the chunk
+//! draws its coarsest LOD until the load lands.
 //!
 //! **LOD cross-fade** (ADR-8842). When a drawn chunk changes LOD, [`drive_layer_stream`] keeps the
 //! old LOD's entity and spawns the new one beside it for [`TerrainLayerStream::fade_frames`]
@@ -474,12 +478,94 @@ pub struct TerrainLayerChunk {
     pub lod: u8,
 }
 
+/// The canonical section cells of a streamed chunk entity (ADR-14800): the visibility cells
+/// (`section id + 1`, as `<map>.viscells.ron` numbers them) of the canonical triangles the cook
+/// bins into the chunk. [`drive_layer_stream`] inserts it beside [`TerrainLayerChunk`] on every
+/// chunk entity that has canonical triangles, and a `VisCell` when [`Self::vis_cell`] names one.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerChunkCells {
+    /// Indoor cells, ascending.
+    pub cells: Vec<u16>,
+    /// The chunk also holds canonical triangles of no section (outdoor ground, ramps).
+    pub unsectioned: bool,
+}
+
+impl LayerChunkCells {
+    /// The one cell every triangle of the chunk is in, `None` when the chunk spans several cells or
+    /// holds unsectioned triangles (such a chunk carries no `VisCell` and draws from every cell).
+    #[must_use]
+    pub fn vis_cell(&self) -> Option<u16> {
+        match self.cells.as_slice() {
+            [cell] if !self.unsectioned => Some(*cell),
+            _ => None,
+        }
+    }
+}
+
+/// The section cells of every chunk of `grid` that holds canonical triangles, keyed by layer index
+/// (document order) and node. A triangle goes to the chunk its XZ centroid is in, metres from the
+/// millimetre vertices, as the presentation cook bins it; blockers and triangles with a repeated
+/// vertex are left out, as the cook leaves them out of the chunk meshes. Render-only layers have no
+/// canonical triangles and so no entry.
+#[must_use]
+pub fn layer_chunk_cells(
+    canonical: &regia_world_geom::cooked::WorldGeomCooked,
+    grid: &LayerChunkGrid,
+) -> BTreeMap<ChunkKey, LayerChunkCells> {
+    let _span = tracing::info_span!("layer_chunk_cells").entered();
+    let mut sets: BTreeMap<ChunkKey, (BTreeSet<u16>, bool)> = BTreeMap::new();
+    for tile in &canonical.tiles {
+        let origin = tile.origin_mm;
+        for t in &tile.triangles {
+            if t.kind == regia_world_geom::cooked::TriKind::Blocker
+                || t.v[0] == t.v[1]
+                || t.v[1] == t.v[2]
+                || t.v[0] == t.v[2]
+            {
+                continue;
+            }
+            let x = t.v.map(|p| regia_world_geom::mm_to_m(origin[0], p[0]));
+            let z = t.v.map(|p| regia_world_geom::mm_to_m(origin[1], p[2]));
+            let centroid = [(x[0] + x[1] + x[2]) / 3.0, (z[0] + z[1] + z[2]) / 3.0];
+            let Some((cx, cz)) = grid.chunk_at(centroid) else {
+                continue;
+            };
+            let entry = sets
+                .entry(ChunkKey {
+                    layer: t.layer,
+                    z: cz,
+                    x: cx,
+                })
+                .or_default();
+            match t.section.and_then(|s| s.checked_add(1)) {
+                Some(cell) => {
+                    entry.0.insert(cell);
+                }
+                None => entry.1 = true,
+            }
+        }
+    }
+    sets.into_iter()
+        .map(|(key, (cells, unsectioned))| {
+            (
+                key,
+                LayerChunkCells {
+                    cells: cells.into_iter().collect(),
+                    unsectioned,
+                },
+            )
+        })
+        .collect()
+}
+
 #[derive(Debug, Default)]
 struct ChunkState {
     /// Resident LOD meshes.
     meshes: BTreeMap<u8, Arc<RenderMesh>>,
     /// LODs whose load failed (not asked again).
     failed: BTreeSet<u8>,
+    /// The LOD the last step drew, `None` when it drew nothing.
+    drawn: Option<u8>,
 }
 
 /// The coarsest LOD index of a chunk, `None` for a chunk with no LOD.
@@ -556,6 +642,10 @@ pub struct TerrainLayerStream {
     pub(crate) owner: Option<(Entity, u64)>,
     /// Each layer's draw material, resolved once per owner ([`layer_material`]).
     pub(crate) materials: Vec<Arc<regia_render::CpuMaterial>>,
+    /// Each chunk's section cells ([`layer_chunk_cells`]), built once per owner; `None` until built.
+    pub(crate) cells: Option<BTreeMap<ChunkKey, LayerChunkCells>>,
+    /// Spawned chunk entities carrying a `VisCell`, after the last [`drive_layer_stream`].
+    pub(crate) cell_tagged: u32,
 }
 
 impl Default for TerrainLayerStream {
@@ -579,7 +669,23 @@ impl TerrainLayerStream {
             fades: BTreeMap::new(),
             owner: None,
             materials: Vec::new(),
+            cells: None,
+            cell_tagged: 0,
         }
+    }
+
+    /// Spawned chunk entities that carry a `VisCell` (their chunk's triangles are all in one canonical
+    /// section, [`LayerChunkCells::vis_cell`]) after the last [`drive_layer_stream`].
+    #[must_use]
+    pub fn cell_tagged(&self) -> u32 {
+        self.cell_tagged
+    }
+
+    /// The section cells of chunk `key` ([`layer_chunk_cells`]), once [`drive_layer_stream`] has run
+    /// for the current layers; `None` for a chunk with no canonical triangles.
+    #[must_use]
+    pub fn chunk_cells(&self, key: ChunkKey) -> Option<&LayerChunkCells> {
+        self.cells.as_ref().and_then(|c| c.get(&key))
     }
 
     /// The counters after the last step.
@@ -615,7 +721,8 @@ impl TerrainLayerStream {
     /// One step: loads the coarsest LOD of every chunk (once), picks each wanted chunk's LOD by
     /// the terrain's ranges from the nearest of `sources` (XZ metres), keeps finer LODs inside
     /// `budget_bytes` nearest first (ties in `(layer, z, x)`), drops the rest, and returns what
-    /// every chunk draws. `fetch` loads one LOD mesh.
+    /// every chunk draws. A chunk whose wanted LOD is still loading draws the LOD it drew last
+    /// while the budget has room for both, else its coarsest. `fetch` loads one LOD mesh.
     pub fn step(
         &mut self,
         cooked: &TerrainMeshLayersCooked,
@@ -710,7 +817,35 @@ impl TerrainLayerStream {
                 }
             }
         }
-        // Drop finer LODs outside the kept set.
+        // Chunks whose wanted LOD is pending keep drawing the LOD they drew last, inside what the
+        // budget has left: the pending LOD's bytes are already counted in `used`, so the held LOD
+        // costs only what it holds above them.
+        let mut slack = self.budget_bytes.saturating_sub(used);
+        let mut held: BTreeSet<(ChunkKey, u8)> = BTreeSet::new();
+        for &(_, key, lod, c) in &wanted {
+            if !keep.contains(&(key, lod)) {
+                continue;
+            }
+            let Some(state) = self.chunks.get(&key) else {
+                continue;
+            };
+            if state.meshes.contains_key(&lod) {
+                continue;
+            }
+            let Some(prev) = state.drawn.filter(|&d| d != lod && Some(d) != last_lod(c)) else {
+                continue;
+            };
+            if !state.meshes.contains_key(&prev) {
+                continue;
+            }
+            let lod_bytes = |l: u8| c.lods.get(usize::from(l)).map_or(0, |r| r.bytes);
+            let extra = lod_bytes(prev).saturating_sub(lod_bytes(lod));
+            if extra <= slack {
+                slack -= extra;
+                held.insert((key, prev));
+            }
+        }
+        // Drop finer LODs outside the kept and held sets.
         let coarsest: BTreeMap<ChunkKey, u8> = cooked
             .layers
             .iter()
@@ -731,13 +866,14 @@ impl TerrainLayerStream {
         for (key, state) in &mut self.chunks {
             let last = coarsest.get(key).copied().unwrap_or(0);
             let before = state.meshes.len();
-            state
-                .meshes
-                .retain(|lod, _| *lod == last || keep.contains(&(*key, *lod)));
+            state.meshes.retain(|lod, _| {
+                *lod == last || keep.contains(&(*key, *lod)) || held.contains(&(*key, *lod))
+            });
             self.stats.evictions += (before - state.meshes.len()) as u64;
         }
         // What each chunk draws.
         let want: BTreeMap<ChunkKey, u8> = wanted.iter().map(|w| (w.1, w.2)).collect();
+        let held: BTreeMap<ChunkKey, u8> = held.into_iter().collect();
         let mut draws = Vec::with_capacity(coarsest.len());
         let mut stats = LayerStreamStats {
             pending,
@@ -758,8 +894,8 @@ impl TerrainLayerStream {
                     draws.push(ChunkDraw { key, draw: None });
                     continue;
                 };
-                let state = self.chunks.get(&key);
-                if let Some(state) = state {
+                let state = self.chunks.get_mut(&key);
+                if let Some(state) = state.as_deref() {
                     for (lod, mesh) in &state.meshes {
                         if let Some(n) = stats.resident.get_mut(usize::from(*lod)) {
                             *n += 1;
@@ -776,13 +912,15 @@ impl TerrainLayerStream {
                     stats.failed += state.failed.len() as u32;
                 }
                 let draw = want.get(&key).and_then(|&lod| {
-                    let state = state?;
-                    state
-                        .meshes
-                        .get(&lod)
-                        .map(|m| (lod, m.clone()))
-                        .or_else(|| state.meshes.get(&last).map(|m| (last, m.clone())))
+                    let state = state.as_deref()?;
+                    let pick = |l: u8| state.meshes.get(&l).map(|m| (l, m.clone()));
+                    pick(lod)
+                        .or_else(|| held.get(&key).and_then(|&h| pick(h)))
+                        .or_else(|| pick(last))
                 });
+                if let Some(state) = state {
+                    state.drawn = draw.as_ref().map(|d| d.0);
+                }
                 if draw.is_some() {
                     stats.drawn += 1;
                 }
@@ -1061,7 +1199,9 @@ fn hide_shell_chunk(
 /// with cooked layers and spawns or despawns one entity per drawn chunk. Without the resource, or
 /// without cooked layers, it does nothing. Render-only shell chunks are `Visibility::Hidden`
 /// unless `ShellSettings` has `enabled` and `draw_meshes` (ADR-10408); that insert does not
-/// load or drop a mesh.
+/// load or drop a mesh. A chunk entity with canonical triangles carries its [`LayerChunkCells`]
+/// (built once per layers from their canonical section, [`layer_chunk_cells`]), and a `VisCell`
+/// when every triangle is in one section, so the portal cull leaves it out with its cell (ADR-14800).
 pub fn drive_layer_stream(
     mut commands: Commands,
     stream: Option<ResMut<TerrainLayerStream>>,
@@ -1088,11 +1228,20 @@ pub fn drive_layer_stream(
         }
         stream.reset();
         stream.materials.clear();
+        stream.cells = None;
+        stream.cell_tagged = 0;
         stream.owner = owner;
     }
     let Some((_, layer_comp, cooked)) = found else {
         return;
     };
+    // Built once per owner; held out of the stream while the step borrows it, put back at the end.
+    let cells = stream.cells.take().unwrap_or_else(|| {
+        layer_comp
+            .geom()
+            .map(|g| layer_chunk_cells(g.cooked(), &cooked.grid))
+            .unwrap_or_default()
+    });
     let settings = shell_settings.as_deref().copied().unwrap_or_default();
     let draw_shells = settings.enabled && settings.draw_meshes;
     let shell_ids: BTreeSet<&str> = layer_comp
@@ -1166,6 +1315,12 @@ pub fn drive_layer_stream(
                 if !layer.cast_shadows {
                     e.insert(regia_render::NotShadowCaster);
                 }
+                if let Some(chunk_cells) = cells.get(&draw.key) {
+                    if let Some(cell) = chunk_cells.vis_cell() {
+                        e.insert(regia_scene::components::VisCell(cell));
+                    }
+                    e.insert(chunk_cells.clone());
+                }
                 if shell_ids.contains(layer.id.as_str()) {
                     e.insert(if draw_shells {
                         regia_scene::components::Visibility::Inherited
@@ -1196,6 +1351,13 @@ pub fn drive_layer_stream(
             (None, None) => {}
         }
     }
+    let tagged = stream
+        .entities
+        .keys()
+        .filter(|key| cells.get(key).and_then(LayerChunkCells::vis_cell).is_some())
+        .count();
+    stream.cell_tagged = u32::try_from(tagged).unwrap_or(u32::MAX);
+    stream.cells = Some(cells);
 }
 
 /// The dither share of a fade `frame` frames into a fade of `frames` frames.

@@ -169,6 +169,12 @@ pub(crate) trait SharedDoc: 'static {
     /// The open document's identity and history name, if one is open (identity 0: a document
     /// known by its file only).
     fn open_doc(world: &World) -> Option<(u64, String)>;
+    /// The identities [`restore`](Self::restore) can still reach, or `None` for a model whose
+    /// documents are known by file only (their steps are never pruned). Identities are never
+    /// reused, so a step for any other identity belongs to a closed document.
+    fn live_docs(_world: &World) -> Option<Vec<u64>> {
+        None
+    }
 }
 
 /// One edit of a [`SharedDoc`] on the shared stack.
@@ -246,6 +252,7 @@ fn flush_doc<D: SharedDoc>(world: &mut World) {
             }
         }
     }
+    prune_closed::<D>(world);
     if let Some(redo) = request
         && next_is_own::<D>(world, redo)
     {
@@ -256,6 +263,22 @@ fn flush_doc<D: SharedDoc>(world: &mut World) {
         }
     }
     refresh::<D>(world);
+}
+
+/// Drops `D`'s steps for documents that are closed from the shared stack: undoing one would
+/// restore nothing and still use up the user's undo, and redoing one would do the same.
+fn prune_closed<D: SharedDoc>(world: &mut World) {
+    let Some(live) = D::live_docs(world) else {
+        return;
+    };
+    let Some(mut stack) = world.get_resource_mut::<UndoStack>() else {
+        return;
+    };
+    stack.prune(|command| {
+        (command as &dyn std::any::Any)
+            .downcast_ref::<PanelEdit<D>>()
+            .is_some_and(|edit| edit.step.doc != 0 && !live.contains(&edit.step.doc))
+    });
 }
 
 /// Copies the stack's depths into `D`'s histories.
@@ -280,6 +303,8 @@ pub(crate) fn flush(world: &mut World) {
     flush_doc::<crate::ui_designer::DesignHistory>(world);
     flush_doc::<crate::vehicle_tuning::assets::TrailerHistory>(world);
     flush_doc::<crate::vehicle_tuning::assets::AircraftHistory>(world);
+    crate::matgraph_editor::prune_closed(world);
+    crate::vfx_editor::prune_closed(world);
 }
 
 /// Which panel's own undo or redo route a request is, if any: `(panel, redo)`.

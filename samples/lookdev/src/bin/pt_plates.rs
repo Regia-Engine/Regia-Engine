@@ -9,7 +9,7 @@
 //! pt_plates --evidence <root> [same flags]   # all twelve plates into <root>/<date>/ + README
 //! ```
 //!
-//! With `REGIA_DO27_CONTENT` the shots are DO27's maps and plate cameras. The tracer carries
+//! With `REGIA_PARTNER_CONTENT` the shots are a partner game's maps and plate cameras. The tracer carries
 //! the frame's media (air, height fog), sky bodies and the terrain shader's albedo, so the real-
 //! time frame keeps its fog and aerial perspective. `--resume` skips shots whose
 //! `<shot>_scores.json` already exists (a nightly run picks up where a killed one stopped).
@@ -145,7 +145,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     let out =
         out.ok_or_else(|| LookdevError::Config("--out <dir> or --evidence <root> is required".into()))?;
     std::fs::create_dir_all(&out).map_err(io(&out))?;
-    let content = lookdev::do27::content_dir().is_some();
+    let content = lookdev::partner::content_dir().is_some();
     let device = if content {
         regia_terrain::gpu::headless_bcn_device()?
     } else {
@@ -153,7 +153,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
     };
     let info = device.adapter.get_info();
     println!(
-        "pt_plates: device {} ({:?}), DO27 content: {content}, {} shots → {}",
+        "pt_plates: device {} ({:?}), partner content: {content}, {} shots → {}",
         info.name,
         info.backend,
         shots.len(),
@@ -236,7 +236,7 @@ fn run(args: &[String]) -> Result<(), LookdevError> {
             continue;
         }
         let (pixels, _) = rendered?;
-        // `render_shot_with` already reflects DO27 content once (the sim frame is
+        // `render_shot_with` already reflects partner content once (the sim frame is
         // left-handed), so the LDR it returns is the same orientation as the scored HDR and
         // the path tracer. Mirroring again here would flip it back.
         let ldr = pixels;
@@ -321,7 +321,7 @@ fn evidence_readme(
     rows: &[PlateScores],
 ) -> String {
     let mut s = format!(
-        "# Reference path tracer vs real-time, DO27 parity plates ({date})\n\n\
+        "# Reference path tracer vs real-time, partner parity plates ({date})\n\n\
          `pt_plates --evidence` (spec 27 § 2): {}×{}, {} spp, {} bounces, terrain albedo baked at \
          {} m/texel through the terrain shader, media (air + height fog), sky bodies and fill. \
          Per plate: `<shot>_pt.exr` (all AOVs), `<shot>_rt.exr` (real-time full / direct / gi), \

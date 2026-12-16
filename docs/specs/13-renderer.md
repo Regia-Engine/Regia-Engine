@@ -112,7 +112,7 @@
   renders the frame's views once at 64×64 in the window's format with a throwaway `FrameRenderer`, so every
   pipeline that frame configuration uses — passes, post, shadows, material graphs (inline) — is compiled
   into the shared cache. The engine queues the canonical lit frame at boot; a game queues its menu/lobby/map
-  frames (DO27: both alpha maps behind the menu). On Android the boot tier's job builds only what that frame
+  frames (a partner game: both alpha maps behind the menu). On Android the boot tier's job builds only what that frame
   draws, and the variants a warm adds for later run as a separate optional-tier job
   (`pipeline_warm::push_boot_warm`, `REGIA_BOOT_WARM_SPLIT=0|1`, ADR-10551). That later job finishes the renderer
   the boot job handed off, so the sets are on the renderer the game adopts (ADR-10649). A second handoff would not
@@ -171,7 +171,7 @@
   `instance` marks bracket graphics instance creation. The swapchain retains its existing
   `first_present` mark. Android reserves its native surface for Vulkan and uses the activity
   launch theme before the first swapchain image.
-- Targets (DO27): first present ≤ 0.5 s warm, < 1 s cold; measured by `samples/boot_probe`.
+- Targets (a partner game): first present ≤ 0.5 s warm, < 1 s cold; measured by `samples/boot_probe`.
 
 ## 3. Render profiles and scalability
 
@@ -200,7 +200,7 @@ then SMAA 1× (`AntiAliasing::Smaa`, Jimenez et al. 2012, luma edges, HIGH prese
 Qualcomm's SGSR 1 edge-adaptive upscale onto the output instead of the 1:1 blit. The bilinear profile keeps
 the old order (HDR bilinear upsample, post at the output size). The Deck keeps TAAU;
 `RenderProfile::non_temporal()` is its fallback (TAA → SMAA, upscaled by SGSR). Mobile High stays at 0.85:
-at 0.75, SGSR + SMAA scored below the old 0.85 bilinear + FXAA preset on all six DO27 plates (SSIM against a
+at 0.75, SGSR + SMAA scored below the old 0.85 bilinear + FXAA preset on all six a partner game plates (SSIM against a
 4× supersampled frame), while 0.85 SGSR + SMAA scores above it on all six.
 
 **Screen-space reflections (ADR-103, lane sssr).** Desktop High and Ultra (`FrameQuality::stochastic_ssr()`,
@@ -240,13 +240,13 @@ transparent in one pass where possible), avoid full-screen reads of depth on Low
 
 ## 3a. The integrated-GPU floor: Very Low and the `integrated_low` budget (ADR-7977, design)
 
-Status: **design** (work item do27-ultralow-design, 2026-11-15). Very Low itself shipped with ADR-7882; the lines marked
+Status: **design** (work item partner-ultralow-design, 2026-11-15). Very Low itself shipped with ADR-7882; the lines marked
 **(build B)** were what the second build change of ADR-7977 adds. Build A (selecting the tier by name) landed with
 ADR-8844 (v0.7); build B (the `integrated_low` row, Very Low's streaming column, the agent tier and the ratchet row)
-landed with ADR-8878 (v0.7), with the measured N150 rows S1 and S3 (S2 is DO27's). File:line citations are at
+landed with ADR-8878 (v0.7), with the measured N150 rows S1 and S3 (S2 is a partner game's). File:line citations are at
 44b7f1a39.
 
-**The need.** DO27's minimum spec is an integrated-GPU laptop at 720p and 30 fps, using at most 2.5 GB of RAM and
+**The need.** A partner game's minimum spec is an integrated-GPU laptop at 720p and 30 fps, using at most 2.5 GB of RAM and
 1.5 GB of GPU memory. It wants an engine level below Low, a memory budget row for that floor and a measured row, so
 it can drop its own ultra-low profile.
 
@@ -286,7 +286,7 @@ reasons and the break cost are in ADR-7977.
 | Host CPU mesh / texture copies | 512 / 256 MiB (`HostMemoryBudget::for_preset`, not on this base) | same | 128 / 64 MiB |
 | Probe target | 60 fps | 30 fps (`default_target_fps`, `quality/mod.rs:386-392`) | 30 fps |
 
-Why these columns and not DO27's suggested ones (Mobile Low class shading at 0.5–0.6 with a temporal upscaler):
+Why these columns and not a partner game's suggested ones (Mobile Low class shading at 0.5–0.6 with a temporal upscaler):
 
 - **Scale and upscaler.** These numbers are from the N150 (Intel N150, 24-EU Xe-LP), Vulkan, at 930×1096 output
   (`docs/perf-log.md:2523-2580`). Low at 0.5 is 43.6 ms GPU p50, Low at a third 28.9 ms, and Very Low (a third with
@@ -301,9 +301,9 @@ Why these columns and not DO27's suggested ones (Mobile Low class shading at 0.5
   (`docs/perf-log.md:2552-2554`). The measured-row plan below keeps Mobile Low at 0.58 as a comparison row. A
   Mobile-Low-class desktop floor is a later decision, once both defects are fixed and the row is re-measured.
 - **Contact shadows, SSAO and the rest.** These stay as on Desktop Low. Very Low already has its margin, and changing
-  a column would invalidate ADR-7882's measured row. If DO27's own content misses 30 fps at Very Low on the N150,
+  a column would invalidate ADR-7882's measured row. If a partner game's own content misses 30 fps at Very Low on the N150,
   the levers are, in order, each one a Very Low column measured alone: contact shadows off (0.7 ms), SSAO off, HDR
-  RG11B10, mesh LOD bias 0.7 (Mobile High's), then masked occlusion culling (job do27-masked-occlusion-low). None is
+  RG11B10, mesh LOD bias 0.7 (Mobile High's), then masked occlusion culling (job partner-masked-occlusion-low). None is
   in the v0.5.1 build changes unless the measured row fails.
 
 **Selecting it.**
@@ -418,8 +418,8 @@ The arithmetic:
 
 | The floor machine (8 GB, integrated GPU) | GiB | Source |
 |---|---|---|
-| Game RSS | 2.5 | DO27's floor |
-| Game GPU memory (carved from the same RAM) | 1.5 | DO27's floor |
+| Game RSS | 2.5 | A partner game's floor |
+| Game GPU memory (carved from the same RAM) | 1.5 | A partner game's floor |
 | Everything else: firmware graphics carve-out, OS, compositor (its copy of a windowed swapchain), Steam client, the GPU driver's kernel side | 4.0 | the remainder; **not measured** (the build machines has no 8 GB integrated-GPU host) |
 
 | GPU memory, 1.5 GiB at Very Low 1280×720 | MiB | How |
@@ -441,7 +441,7 @@ working set of 920 MB (`docs/perf-log.md:2499`). Its allocator had 227 MB alloca
 |---|---|---|
 | The showcase scene's whole process at Desktop Low 720p on the N150 (engine, driver user-mode, its content) | 920 | measured peak working set (`perf-log.md:2499`) |
 | Host CPU copies of meshes and textures, at most | 768 | `HostMemoryBudget::for_preset(DesktopLow)`: 30 % of the row |
-| Everything else in the game: simulation, netcode, audio, UI, touched pak pages, the Steam overlay (it runs inside the game process) | ≈ 870 | the rest; DO27's to measure |
+| Everything else in the game: simulation, netcode, audio, UI, touched pak pages, the Steam overlay (it runs inside the game process) | ≈ 870 | the rest; a partner game's to measure |
 
 **Low-memory wiring (ADR-8878).** On an integrated GPU with less than 15,000 MiB of RAM, the integrated-GPU limits
 (ADR-223) already cap the texture budget at 384 MiB and turn off the new-scene warm (`low_memory.rs:51`,
@@ -461,7 +461,7 @@ Nothing selects the budget tier automatically: `render.memory_budget` keeps `min
 **The measured row (build B prepares it; the lead and the Windows host run it). Status: S1 and S3 measured on
 2026-11-20, both backends pass** (ADR-8878; `docs/perf-log.md` "N150 integrated_low row": Very Low frame p50 31.8 ms
 Vulkan / 20.0 ms DX12, GPU p50 20.3 / 11.7 ms, peak working set 1779 / 1438 MiB, peak GPU process memory 676 / 661
-MiB, 10-minute growth negative). S2 is DO27's.
+MiB, 10-minute growth negative). S2 is a partner game's.
 
 - Host: the min-spec laptop (Intel N150, `<build-dir>` only, `<build-dir>`). Runs use session-1
   interactive scheduled tasks, as in the N150 rounds of `docs/perf-log.md`. Its 16 GB of RAM cannot show memory
@@ -476,8 +476,8 @@ MiB, 10-minute growth negative). S2 is DO27's.
 - Scenes:
   - S1, the forest demo scene (byte-identical to the min-spec scene): Auto, Very Low, and Mobile Low at 0.58 as the
     comparison row.
-  - S2, a DO27 map, run by DO27 in its own shell build with Very Low selected (preferred: its content, its shell).
-    The alternative, the engine's `do27_chase` on DO27 content copied to the laptop, needs DO27's and the lead's OK.
+  - S2, a partner map, run by a partner game in its own shell build with Very Low selected (preferred: its content, its shell).
+    The alternative, the engine's `partner_chase` on partner content copied to the laptop, needs a partner game's and the lead's OK.
   - S3, S1 for 10 minutes with memory sampled every second (growth).
 - Measured per row: a 60 s `play.hitch_report` (5 s warm-up; frame p50 and p99, GPU p50, top passes). Peak working
   set and private bytes, and peak `GPU Process Memory` (dedicated plus shared), from the OS counters each second.
@@ -488,27 +488,27 @@ MiB, 10-minute growth negative). S2 is DO27's.
   - Peak working set ≤ 2560 MiB and peak GPU process memory ≤ 1536 MiB.
   - The agent's `use` stays under both budget lines.
   - S3 grows less than 64 MiB between minute 2 and minute 10.
-- Recorded in `docs/perf-log.md` as "N150 integrated_low row", with binary hashes, plus a row in the DO27 host
+- Recorded in `docs/perf-log.md` as "N150 integrated_low row", with binary hashes, plus a row in the partner host
   checklist.
 
 **Build split.**
 
 | Lane | Hours | Adds | Acceptance in one line |
 |---|---|---|---|
-| A: do27-very-low-profile-names | 4 | `ProfileName`, `choose_profile`, the agent's and Regia.toml's tier names, `render.get_profile` `tier` | `render.set_profile {"preset":"VeryLow"}` gives tier Very Low with `preset` still `DesktopLow`; `Low` stays an unknown name |
-| B: do27-integrated-low-budget | 5 | `BudgetTier::IntegratedLow`, Very Low's streaming cap, `integrated_low` in `render.memory_budget`, the ratchet row, the N150 row kit | Very Low streams at most 384 MiB on a 16 GB integrated machine; the N150 row passes the lines above |
+| A: partner-very-low-profile-names | 4 | `ProfileName`, `choose_profile`, the agent's and Regia.toml's tier names, `render.get_profile` `tier` | `render.set_profile {"preset":"VeryLow"}` gives tier Very Low with `preset` still `DesktopLow`; `Low` stays an unknown name |
+| B: partner-integrated-low-budget | 5 | `BudgetTier::IntegratedLow`, Very Low's streaming cap, `integrated_low` in `render.memory_budget`, the ratchet row, the N150 row kit | Very Low streams at most 384 MiB on a 16 GB integrated machine; the N150 row passes the lines above |
 
 A and B are independent; A landed with ADR-8844 (v0.7), so B's measured row selects Very Low with
 `--render-profile VeryLow` (or `demo.set_quality`).
 
 **Open questions (ADR-7977; recommended answers given).** (1) Owner: is 720p/30 fps in 2.5 GiB RAM and 1.5 GiB
-GPU memory an engine promise, or DO27's? Recommended: the tier and the budget row are the engine's (every game gets
+GPU memory an engine promise, or a partner game's? Recommended: the tier and the budget row are the engine's (every game gets
 them; Auto already picks the tier), the promise is per measured scene only: the engine publishes the N150 row for the
-forest demo scene, and DO27 owns the row for its maps. (2) DO27: must its next alpha select the floor by name? If yes,
-lane A ships on v0.5.1; if DO27's shell can call `QualityTier::VeryLow.apply_for_gpu` or set
-`GraphicsPreset::VeryLow`, lane A can move to the next line. Recommended: ship A on v0.5.1 (it is small and lets DO27
+forest demo scene, and a partner game owns the row for its maps. (2) a partner game: must its next alpha select the floor by name? If yes,
+lane A ships on v0.5.1; if a partner game's shell can call `QualityTier::VeryLow.apply_for_gpu` or set
+`GraphicsPreset::VeryLow`, lane A can move to the next line. Recommended: ship A on v0.5.1 (it is small and lets a partner game
 delete its own profile). (3) Owner: a real 8 GB integrated-GPU laptop for the build machines? Recommended: not for v0.5.1; the
-N150 row proves the footprint, and a purchase only if DO27's testers report paging on 8 GB machines.
+N150 row proves the footprint, and a purchase only if a partner game's testers report paging on 8 GB machines.
 
 ## 4. Render graph
 
@@ -916,7 +916,7 @@ pairs, including game salts; the unsalted engine pair is the default for feedbac
 Details and agent checks: [Pipeline cache harvest](../../book/agents/pipeline-cache-harvest.md).
 The existing FPCH v1 format and runtime exact-key checks are unchanged.
 
-## Runtime look controls (partner request R59/R62/R68/R69, ADR-11038)
+## Runtime look controls (partner requests R59/R62/R68/R69, ADR-11038)
 
 Ordinary blended meshes accept `RenderOverride::sort_bias` (signed integer, lower draws first,
 back-to-front within an order); opaque and dedicated sky-layer draws ignore it. A nonzero

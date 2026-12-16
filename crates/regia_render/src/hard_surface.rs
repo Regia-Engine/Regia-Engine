@@ -496,6 +496,20 @@ impl LabMaterial {
                 thickness_max: film.thickness_max,
             };
         }
+        if let Some(spec) = &asset.specular {
+            mat.specular = crate::SpecularFactors {
+                factor: spec.factor,
+                color: spec.color,
+                map_unsampled: spec.factor_map.is_some() || spec.color_map.is_some(),
+            };
+        }
+        if let Some(sheen) = &asset.sheen {
+            mat.sheen = crate::SheenFactors {
+                color: sheen.color,
+                roughness: sheen.roughness,
+                map_unsampled: sheen.color_map.is_some() || sheen.roughness_map.is_some(),
+            };
+        }
         if let Some(weather) = &asset.weather {
             // `.material.ron` v5 (spec 99 § 7.3); `None` keeps `WeatherResponse::DEFAULT`.
             mat.weather = crate::WeatherResponse {

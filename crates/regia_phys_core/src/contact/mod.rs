@@ -46,26 +46,30 @@ pub(crate) struct ContactEdge {
 }
 
 /// A potential or actual contact between two bodies (Box3D's `b3Contact`, with its `b3ContactSim`).
+///
+/// Ordered hot-first (`edges` + compound child indices + `sim` header) so contact classification in
+/// `prepare_layout` reads a single leading cache line before touching cold island/graph links.
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Contact {
-    pub alive: bool,
+    pub edges: [ContactEdge; 2],
+    /// Compound child index on body A (`NULL` when body A is not a compound).
+    pub child_a: i32,
+    /// Compound child index on body B (`NULL` when body B is not a compound).
+    pub child_b: i32,
+    /// The narrowphase state: manifold, touch and transition flags, recycling pose and caches.
+    pub sim: ContactSim,
     /// The solver set: awake (2), disabled (1) or a sleeping set.
     pub set_index: i32,
     /// The graph color while touching and awake, else `NULL`.
     pub color_index: i32,
     /// Position in the color's list or the set's contact list.
     pub local_index: i32,
-    pub edges: [ContactEdge; 2],
-    /// Compound child index on body A (`NULL` when body A is not a compound).
-    pub child_a: i32,
-    /// Compound child index on body B (`NULL` when body B is not a compound).
-    pub child_b: i32,
     pub island_id: i32,
     pub island_index: i32,
+    pub alive: bool,
     /// The contact is linked into the island graph (Box3D's contact touching flag).
     pub touching: bool,
-    /// The narrowphase state: manifold, touch and transition flags, recycling pose and caches.
-    pub sim: ContactSim,
 }
 
 impl Contact {
@@ -223,6 +227,7 @@ impl StateHash for Contact {
 }
 
 /// The pose a contact reads from `body` (Box3D's `b3BodySim` fields the narrowphase uses).
+#[inline(always)]
 pub(crate) fn contact_body(body: &Body) -> ContactBody {
     ContactBody {
         transform: body.transform,
@@ -235,6 +240,7 @@ pub(crate) fn contact_body(body: &Body) -> ContactBody {
 }
 
 /// The shape a contact reads from `body`, including the per-shape hit-event switch.
+#[inline(always)]
 pub(crate) fn contact_shape(body: &Body) -> ContactShape<'_> {
     ContactShape {
         shape: &body.shape.geometry,

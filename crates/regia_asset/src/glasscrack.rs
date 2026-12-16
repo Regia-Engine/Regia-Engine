@@ -19,7 +19,7 @@ pub const COOKED_CRACK_SET_MAGIC: [u8; 4] = *b"FGCS";
 /// Version of the cooked crack-set binary.
 pub const COOKED_CRACK_SET_VERSION: u32 = 1;
 
-/// Which hole and shard behaviour a crack set has (DO27 `spec/glass.md` "Glass types").
+/// Which hole and shard behaviour a crack set has (a partner game `spec/glass.md` "Glass types").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GlassType {

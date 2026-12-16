@@ -91,15 +91,15 @@ and `layer.update(queue, &field)` after it.
 
 Detail limits: each frame `control.apply_detail(&mut field, settings)` before
 `field.update(eye)`, with `settings = ScatterDetail { reference_height_px, reference_fov_y, ..ScatterDetail::default() }`.
-`cargo xtask bench-do27 -- --scatter scan --density 1,3,5,10 --detail` measures it. `REGIA_IMPOSTORS=1` turns it on in the lookdev
-harnesses (`look_r2`, `do27_chase`).
+`cargo xtask bench-partner -- --scatter scan --density 1,3,5,10 --detail` measures it. `REGIA_IMPOSTORS=1` turns it on in the lookdev
+harnesses (`look_r2`, `partner_chase`).
 
 `update` places tiles on the background task pool (the next ring is prefetched and stays
 invisible until needed) and `collect` culls and seats tiles in parallel; both give exactly the
 rocks the synchronous, serial path gives. `set_background_streaming(false)` and
 `set_parallel_collect(false)` switch to those paths when a measurement needs them (a heavily
 loaded machine can make the parallel path's worst frame slower than the serial one).
-`terrain_lab --do27-chase --variants scatter` prints the scatter CPU per frame and the sun
+`terrain_lab --partner-chase --variants scatter` prints the scatter CPU per frame and the sun
 shadow pages rocks dirty per cascade (`scatter-held`: a parked camera must dirty none).
 
 Evidence: `docs/evidence/scatter-rocks/`, `docs/evidence/impostors/`.

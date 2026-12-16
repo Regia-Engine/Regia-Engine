@@ -931,3 +931,45 @@ fn the_biome_forms_undo_steps_the_shared_history_once_per_frame() {
     assert_eq!(panel_def(&world).priority, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An open or new with `discard` drops the discarded document's entries from the shared history:
+/// the editor's Undo must not bring the dropped edits back, whether the same file was reopened or
+/// another one opened.
+#[test]
+fn discarded_edits_leave_the_shared_history() {
+    let dir = project("biome_panel_discard_fence", &fixture().to_ron());
+    let other = "assets/biomes/other.biome.ron";
+    std::fs::write(dir.join(other), fixture().to_ron()).expect("other");
+    let mut world = hosted_world(&dir);
+    call(&mut world, "editor.biome_panel_open", json!({ "path": REL })).expect("open");
+    edit(&mut world, json!({ "op": "set", "path": "priority", "value": 7 })).expect("set");
+    edit(&mut world, json!({ "op": "set", "path": "priority", "value": 8 })).expect("set");
+    assert_eq!(shared_undo_depth(&world), 2);
+    call(
+        &mut world,
+        "editor.biome_panel_open",
+        json!({ "path": REL, "discard": true }),
+    )
+    .expect("reopen discarding");
+    assert_eq!(shared_undo_depth(&world), 0, "the discarded edits are gone");
+    assert!(!crate::command::undo_world(&mut world), "nothing to undo");
+    assert_eq!(panel_def(&world), fixture());
+    assert!(!world.resource::<BiomePanel>().dirty());
+    // Edit again, then open another file discarding them: undo does not reactivate the first.
+    edit(&mut world, json!({ "op": "set", "path": "priority", "value": 9 })).expect("set");
+    call(
+        &mut world,
+        "editor.biome_panel_open",
+        json!({ "path": other, "discard": true }),
+    )
+    .expect("open other discarding");
+    assert_eq!(shared_undo_depth(&world), 0);
+    assert!(!crate::command::undo_world(&mut world));
+    assert_eq!(world.resource::<BiomePanel>().path.as_deref(), Some(other));
+    // A clean switch keeps the history: undo reactivates the saved document's edit.
+    edit(&mut world, json!({ "op": "set", "path": "priority", "value": 3 })).expect("set");
+    call(&mut world, "editor.biome_panel_save", json!({})).expect("save");
+    call(&mut world, "editor.biome_panel_open", json!({ "path": REL })).expect("clean open");
+    assert_eq!(shared_undo_depth(&world), 1, "a saved document's edit stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}

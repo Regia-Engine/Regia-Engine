@@ -962,7 +962,7 @@ mod tests {
 
     const DOC: &str = r#"// A menu with a portrait variant.
 (
-    version: 12,
+    version: 13,
     root: (
         style: (size: (Percent(100.0), Percent(100.0))),
         children: [

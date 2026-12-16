@@ -157,6 +157,10 @@ pub struct RunOptions {
     pub level: String,
     /// Project root; when set, `<level>.expected.ron` is read and written under it.
     pub project_root: Option<std::path::PathBuf>,
+    /// Reload the level before every test, as the `isolated` tag does for one test, so each test
+    /// starts from the level as loaded (the Tests panel's "reload level per test" run setting and
+    /// `functest.run { isolated: true }`). Needs the runner's `reload_level` hook.
+    pub reload_each_test: bool,
 }
 
 /// What the runner is doing.

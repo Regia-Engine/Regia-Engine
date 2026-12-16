@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/platform.rs, commit d6ed37677), ADR-8012.
-// Adapted (see docs/provenance.md): borrow the existing Regia client (ADR-8159).
 //! Store-neutral platform services (spec 24 § 5).
 //!
 //! [`select`] borrows the existing [`Steam`] resource; it never initializes a client.

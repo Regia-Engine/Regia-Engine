@@ -9,8 +9,6 @@
 //! and a config whose text contains a credential value is refused (`upload_cli_secret`). A dry
 //! run prints the command lines and starts nothing.
 //!
-//! The ADR-8687 requirements at pin `c9513623f` (`regia-absorb-4`) name a hosted upload. This
-//! module is original Rust; no script or tool text was copied.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

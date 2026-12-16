@@ -30,13 +30,16 @@ struct Reservoir {
     visible: vec4<f32>,
     // xyz = path vertex, w = draw index + 1 (0 = the default material)
     hit: vec4<f32>,
-    // octahedral visible normal xy and hit normal zw
-    normals: vec4<f32>,
-    // outgoing radiance rgb, unused w
-    radiance: vec4<f32>,
+    // octahedral visible normal xy and hit normal zw. Both are unit octahedral encodings in
+    // [-1, 1], so f16 keeps every normal within the spec's tolerance (ADR-10164 packing).
+    normals: vec4<f16>,
+    // outgoing radiance rgb, unused w. f16 (half) holds HDR radiance to 65504, the resolve
+    // clamp's ceiling, so no visible radiance is lost below that bound.
+    radiance: vec4<f16>,
     // Selected material point in object space (w = 1); zero for sky samples.
     object_hit: vec4<f32>,
-    // weight sum, M, contribution W, valid
+    // weight sum, M, contribution W, valid. Weight sum stays f32: RIS weight sums can exceed
+    // the half range on a bright surface, and a widened type there would shift the estimate.
     weights: vec4<f32>,
 }
 
@@ -135,7 +138,7 @@ fn gi_surface_normal(p: vec2<i32>) -> vec3<f32> {
 }
 
 fn gi_empty() -> Reservoir {
-    return Reservoir(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    return Reservoir(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f16>(0.0), vec4<f16>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
 }
 
 fn gi_update(r: ptr<function, Reservoir>, sample: Reservoir, weight: f32, count: f32, roll: f32) {
@@ -200,7 +203,7 @@ fn gi_cosine_direction(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
 }
 
 fn gi_jacobian(source: vec3<f32>, destination: vec3<f32>, sample: Reservoir) -> f32 {
-    let hit_normal = ddgi_oct_decode(sample.normals.zw);
+    let hit_normal = ddgi_oct_decode(vec2<f32>(sample.normals.zw));
     let a = source - sample.hit.xyz;
     let b = destination - sample.hit.xyz;
     let la = length(a);
@@ -249,7 +252,7 @@ fn gi_hit_motion_ok(previous: Reservoir) -> bool {
         return true;
     }
     let stored = previous.hit.xyz;
-    let outward = ddgi_oct_decode(previous.normals.zw);
+    let outward = ddgi_oct_decode(vec2<f32>(previous.normals.zw));
     let nlen = length(outward);
     if !(nlen > 0.5 && nlen < 1.5) {
         return false;
@@ -285,10 +288,13 @@ fn gi_hit_radiance(hit: vec3<f32>, normal: vec3<f32>, outgoing: vec3<f32>, mater
     let material = gi_material(material_index);
     let probe = ddgi_irradiance(hit, normal, outgoing);
     atomicAdd(&gi_stats[GI_STAT_PROBE_LUM_SUM], u32(max(gi_luma(probe.rgb), 0.0)));
-    var radiance = probe.rgb;
+    // `ddgi_irradiance` returns irradiance over π; the outgoing radiance is the surface's
+    // diffuse response (its base color) times that. The probe term and its no-coverage
+    // fallback both carry the response, matching the forward pass's albedo × irradiance/π.
+    var radiance = probe.rgb * material.base_color.rgb;
     if probe.a < 0.0 {
         atomicAdd(&gi_stats[GI_STAT_SKY_SAMPLES], 1u);
-        radiance = ddgi.flat_sky.rgb;
+        radiance = ddgi.flat_sky.rgb * material.base_color.rgb;
     }
     let to_sun = ddgi.to_sun.xyz;
     let nol = dot(normal, to_sun);
@@ -326,8 +332,8 @@ fn gi_initial(p: vec2<i32>, rng: ptr<function, u32>) -> Reservoir {
         return Reservoir(
             vec4<f32>(visible, textureLoad(gi_depth_tex, p, 0).r),
             vec4<f32>(hit, 0.0),
-            vec4<f32>(ddgi_oct_encode(normal), ddgi_oct_encode(-direction)),
-            vec4<f32>(radiance, 1.0),
+            vec4<f16>(vec2<f16>(ddgi_oct_encode(normal)), vec2<f16>(ddgi_oct_encode(-direction))),
+            vec4<f16>(vec3<f16>(radiance), f16(1.0)),
             vec4<f32>(0.0),
             vec4<f32>(0.0),
         );
@@ -348,8 +354,8 @@ fn gi_initial(p: vec2<i32>, rng: ptr<function, u32>) -> Reservoir {
     return Reservoir(
         vec4<f32>(visible, textureLoad(gi_depth_tex, p, 0).r),
         vec4<f32>(hit, f32(intersection.instance_custom_data)),
-        vec4<f32>(ddgi_oct_encode(normal), ddgi_oct_encode(hit_normal)),
-        vec4<f32>(radiance, 1.0),
+        vec4<f16>(vec2<f16>(ddgi_oct_encode(normal)), vec2<f16>(ddgi_oct_encode(hit_normal))),
+        vec4<f16>(vec3<f16>(radiance), f16(1.0)),
         vec4<f32>(intersection.world_to_object * vec4<f32>(hit, 1.0), 1.0),
         vec4<f32>(0.0),
     );
@@ -369,7 +375,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rng = gi_seed(i, 0u);
     var result = gi_empty();
     let initial = gi_initial(p, &rng);
-    gi_update(&result, initial, gi_luma(initial.radiance.rgb), 1.0, gi_rand(&rng));
+    gi_update(&result, initial, gi_luma(vec3<f32>(initial.radiance.rgb)), 1.0, gi_rand(&rng));
 
     let motion = textureLoad(gi_motion_tex, p, 0).xy * vec2<f32>(gi_dimensions());
     let previous_p = vec2<i32>(floor(vec2<f32>(p) + vec2<f32>(0.5) + motion));
@@ -379,7 +385,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             atomicAdd(&gi_stats[GI_STAT_HISTORY_REJECT], 1u);
         } else {
             let previous = gi_previous[gi_index(previous_p)];
-            let visible_normal = ddgi_oct_decode(previous.normals.xy);
+            let visible_normal = ddgi_oct_decode(vec2<f32>(previous.normals.xy));
             let compatible = previous.weights.w > 0.0
                 && distance(previous.visible.xyz, initial.visible.xyz) <= rp.tol.z * initial.visible.w
                 && dot(visible_normal, gi_surface_normal(p)) >= rp.tol.w;
@@ -393,10 +399,10 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
                 var accepted = true;
                 if (rp.size.w & 4u) != 0u {
-                    let hit_normal = ddgi_oct_decode(previous.normals.zw);
+                    let hit_normal = ddgi_oct_decode(vec2<f32>(previous.normals.zw));
                     let outgoing = normalize(previous.visible.xyz - previous.hit.xyz);
                     let revised = gi_hit_radiance(previous.hit.xyz, hit_normal, outgoing, u32(previous.hit.w + 0.5));
-                    let old_luma = gi_luma(previous.radiance.rgb);
+                    let old_luma = gi_luma(vec3<f32>(previous.radiance.rgb));
                     let new_luma = gi_luma(revised);
                     if abs(new_luma - old_luma) > rp.validation.x * max(new_luma, old_luma) {
                         atomicAdd(&gi_stats[GI_STAT_VALIDATION_REJECT], 1u);
@@ -407,7 +413,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     var history = previous;
                     gi_cap(&history, rp.tol.x);
                     let history_target = gi_target(
-                        gi_luma(history.radiance.rgb),
+                        gi_luma(vec3<f32>(history.radiance.rgb)),
                         gi_surface_normal(p),
                         initial.visible.xyz,
                         history.hit.xyz,
@@ -422,7 +428,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     gi_finish(
         &result,
         gi_target(
-            gi_luma(result.radiance.rgb),
+            gi_luma(vec3<f32>(result.radiance.rgb)),
             gi_surface_normal(p),
             initial.visible.xyz,
             result.hit.xyz,
@@ -451,7 +457,7 @@ fn gi_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     gi_merge(
         &result,
         own,
-        gi_target(gi_luma(own.radiance.rgb), normal, visible, own.hit.xyz),
+        gi_target(gi_luma(vec3<f32>(own.radiance.rgb)), normal, visible, own.hit.xyz),
         gi_rand(&rng),
     );
     let linear_depth = textureLoad(gi_depth_tex, p, 0).r;
@@ -479,7 +485,7 @@ fn gi_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let target_value = gi_target(
-            gi_luma(neighbor.radiance.rgb),
+            gi_luma(vec3<f32>(neighbor.radiance.rgb)),
             normal,
             visible,
             neighbor.hit.xyz,
@@ -494,7 +500,7 @@ fn gi_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let selected_jacobian = gi_jacobian(result.visible.xyz, visible, result);
     gi_finish(
         &result,
-        gi_target(gi_luma(result.radiance.rgb), normal, visible, result.hit.xyz) / selected_jacobian,
+        gi_target(gi_luma(vec3<f32>(result.radiance.rgb)), normal, visible, result.hit.xyz) / selected_jacobian,
         result.weights.y,
     );
     gi_output[i] = result;
@@ -516,7 +522,7 @@ fn gi_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         let delta = reservoir.hit.xyz - gi_world(p);
         let distance = length(delta);
         if reservoir.weights.z > 0.0 && distance > 1e-6 {
-            color = reservoir.radiance.rgb * reservoir.weights.z * (max(dot(normal, delta / distance), 0.0) / GI_PI);
+            color = vec3<f32>(reservoir.radiance.rgb) * reservoir.weights.z * (max(dot(normal, delta / distance), 0.0) / GI_PI);
         }
         // Energy guard: the probe cache is this pass's only radiance source, so a single
         // diffuse bounce through it cannot exceed the primary surface's own cache lookup by

@@ -157,7 +157,10 @@ Type scale (`type.<role>.size` / `.line` / `.weight`, UI px):
 ### 2.5 Elevation
 
 Elevation maps to the existing `Shadow` component (offset, blur, color; outer box-shadow semantics), no spread, so it
-renders today without a shader change.
+renders today without a shader change. The resolver turns a node's `elevation` step into `Themed.elevation_shadow`
+(offset `(0, elevation.<n>.y)`, blur `elevation.<n>.blur`, color `elevation.color` with its alpha scaled by
+`elevation.<n>.alpha`) and extract draws it under the node; an explicit `Shadow` component on the node wins, and step
+0 or a step with no tokens draws nothing (ADR-15212).
 
 | Token | Dark (x, y, blur → alpha of `color.shadow`; x is always 0 and has no token) | Light | Used by |
 |---|---|---|---|
@@ -321,7 +324,7 @@ Title-safe margin from `UiDevicePolicy`. Designer and `ui.theme_preview` simulat
     `check_theme_schema` (`docs/formats/theme.schema.json`) rejects an unknown structural key (`theme_unknown_key`).
     Token maps and property maps stay open.
   - Renaming or changing the meaning or unit of a key bumps `format_version` and requires a migrator in
-    `ThemeMigrators` (same mechanism as `UiMigrators`), run by `regia upgrade-project`, tested on DO27 content.
+    `ThemeMigrators` (same mechanism as `UiMigrators`), run by `regia upgrade-project`, tested on partner content.
   - Removing a key is a rename to nothing: same rule.
 
 ### 6.2 File shape
@@ -520,7 +523,7 @@ Relation to ADR-273: D1+D2+D6+D7 together deliver gap T01 (ADR-273 item 7 theme 
 4. **Editor look.** Should the egui editor switch to the runtime default theme (§ 7), or keep today's ADR-229 look
    with the bridge opt-in? *Recommended: opt-in until you have compared both side by side.*
 5. **Corner style.** *Recommended: 8 px engine default (`radius.md`); a squarer military look (2 to 4 px) belongs in
-   DO27's child theme.*
+   a partner game's child theme.*
 6. **UI sounds in the default theme.** *Recommended: slots exist, no sounds by default (sound is too game-specific).*
 7. **Semibold weight.** Add Inter's variable font (~300 KiB) for a 600 weight, or keep 400/700 statics?
    *Recommended: keep 400/700 now; revisit when the designer lands.*
@@ -553,8 +556,7 @@ and `<icon=name>` resolves through `resolve_markup_icons` when that name is load
 Radio, SpinBox, Foldable, Split, Tabs, Toast, Progress and Scroll (they draw with button or panel looks); toast role bars and hover
 pause; the compact tree indent; the split's 5 % keyboard step; default edge rules for lists, menus and tab strips
 (§ 5; `FocusGroup` rules work when set); gamepad-cursor snapping to focusables (`soft_cursor.rs` moves a free cursor and does not
-snap); elevation drawn as a `Shadow` (the tokens resolve into `Themed.elevation`, nothing draws them yet);
-`Regia.toml` `[ui] theme` (§ 6.7; select a theme with `ActiveTheme` or `ui.theme_select`). No project-format bump for that key.
+snap); `Regia.toml` `[ui] theme` (§ 6.7; select a theme with `ActiveTheme` or `ui.theme_select`). No project-format bump for that key.
 
 Built from that remainder list: a `Checkbox` component; per-node `FocusMode` (`All`, `Click`, `None`);
 `<icon=name>` lookup in the icon atlas; `check_theme_schema` and `docs/formats/theme.schema.json`

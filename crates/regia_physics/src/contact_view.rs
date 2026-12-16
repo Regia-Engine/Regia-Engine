@@ -16,7 +16,7 @@ use crate::world::PhysicsWorld;
 /// One contact point, in the frames of the two colliders (or their touching sub-shapes).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PointView {
-    /// The point on the first collider, local to it (or to [`ManifoldView::subshape1`]).
+    /// The point on the first collider, local to it or its touching sub-shape.
     pub(crate) local_p1: Vec3,
     /// The point on the second collider, local to it (or to its touching sub-shape).
     pub(crate) local_p2: Vec3,
@@ -32,8 +32,8 @@ pub(crate) struct ManifoldView {
     /// World-space unit normal from the first collider towards the second.
     pub(crate) normal: Vec3,
     /// The pose of the first collider's touching sub-shape in the collider frame, for a compound.
-    /// Only the phys_v2 [`PairRef`] reads it; the default build's takes it from rapier's manifold.
-    #[cfg(feature = "phys_v2")]
+    /// Capture uses it to transform local points into world coordinates.
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier"), feature = "capture"))]
     pub(crate) subshape1: Option<(Vec3, Quat)>,
     /// The points.
     pub(crate) points: Vec<PointView>,
@@ -44,18 +44,18 @@ pub(crate) struct ManifoldView {
 pub(crate) struct PairView {
     /// The first collider.
     pub(crate) collider1: ColliderHandle,
-    /// The second collider. Capture and the stats counter read it.
-    #[cfg(feature = "phys_v2")]
+    /// The second collider, used to identify the contact's other body in capture records.
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier"), feature = "capture"))]
     pub(crate) collider2: ColliderHandle,
-    /// Whether the solver treated any point of the pair. Capture and the stats counter read it.
-    #[cfg(feature = "phys_v2")]
+    /// Whether the solver treated any point of the pair. Capture records read it.
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier"), feature = "capture"))]
     pub(crate) active: bool,
     /// The manifolds.
     pub(crate) manifolds: Vec<ManifoldView>,
 }
 
 impl PairView {
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     fn from_rapier(pair: &rapier3d::geometry::ContactPair) -> Self {
         use crate::convert::from_rapier_vec3;
         Self {
@@ -96,17 +96,18 @@ pub(crate) struct PairRef<'a> {
     /// The pair's normal impulse over the last step as a vector: each manifold's summed point
     /// impulses along its normal, summed over the manifolds (N·s).
     pub(crate) total_impulse_vector: Vec3,
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     pair: &'a rapier3d::geometry::ContactPair,
-    /// Core manifolds in the contact's own shape order, plus the poses used to put each point
-    /// into its collider frame. Copied poses, borrowed manifolds: a per-step reader allocates
-    /// nothing.
-    #[cfg(feature = "phys_v2")]
-    core: CorePair<'a>,
+    /// Core manifolds copied inline (zero heap allocation for up to two manifolds), plus the
+    /// poses used to put each point into its collider frame.
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    core: CorePair,
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> PairRef<'a> {
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     fn from_rapier(pair: &'a rapier3d::geometry::ContactPair) -> Self {
         use crate::convert::from_rapier_vec3;
         Self {
@@ -119,13 +120,13 @@ impl<'a> PairRef<'a> {
         }
     }
 
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     pub(crate) fn from_core(
         collider1: ColliderHandle,
         collider2: ColliderHandle,
         total_impulse: f32,
         total_impulse_vector: Vec3,
-        core: CorePair<'a>,
+        core: CorePair,
     ) -> Self {
         Self {
             collider1,
@@ -134,6 +135,7 @@ impl<'a> PairRef<'a> {
             total_impulse,
             total_impulse_vector,
             core,
+            _marker: std::marker::PhantomData,
         }
     }
 
@@ -146,16 +148,32 @@ impl<'a> PairRef<'a> {
         }
     }
 
+    /// World pose of [`Self::collider1`] without materializing lazy compatibility views under
+    /// `phys_v2`.
+    pub(crate) fn collider1_pose(&self, world: &PhysicsWorld) -> Option<(Vec3, Quat)> {
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        {
+            let _ = world;
+            Some(self.core.pose1)
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        {
+            use crate::convert::from_rapier_pose;
+            let first = world.colliders.get(self.collider1)?;
+            Some(from_rapier_pose(first.position()))
+        }
+    }
+
     /// Every contact point of the pair, manifold after manifold.
     pub(crate) fn points(&self) -> impl Iterator<Item = PointView> + '_ {
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             self.pair
                 .manifolds()
                 .iter()
                 .flat_map(|m| m.points.iter().map(rapier_point))
         }
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             self.core.points()
         }
@@ -163,7 +181,7 @@ impl<'a> PairRef<'a> {
 
     /// The pair's manifolds, read in place.
     pub(crate) fn manifolds(&self) -> impl Iterator<Item = ManifoldRef<'_>> + '_ {
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             use crate::convert::{from_rapier_pose, from_rapier_vec3};
             self.pair.manifolds().iter().map(|manifold| ManifoldRef {
@@ -172,19 +190,67 @@ impl<'a> PairRef<'a> {
                 manifold,
             })
         }
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             self.core.manifold_refs()
         }
     }
 }
 
-/// A phys_v2 contact borrowed from the core, with the collider poses copied out.
-#[cfg(feature = "phys_v2")]
-#[derive(Clone, Copy)]
-pub(crate) struct CorePair<'a> {
+/// Inline storage for a contact's core manifolds (zero heap allocations for up to two manifolds,
+/// with overflow to a heap vector for multi-triangle mesh contacts).
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+#[derive(Clone)]
+pub(crate) struct CoreManifolds {
+    inline: [regia_phys_core::contact::Manifold; 2],
+    len: usize,
+    overflow: Vec<regia_phys_core::contact::Manifold>,
+}
+
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+impl CoreManifolds {
+    /// Copies a slice of manifolds without heap allocation when `slice.len() <= 2`.
+    pub(crate) fn from_slice(slice: &[regia_phys_core::contact::Manifold]) -> Self {
+        match slice {
+            [] => Self {
+                inline: [regia_phys_core::contact::Manifold::default(); 2],
+                len: 0,
+                overflow: Vec::new(),
+            },
+            [a] => Self {
+                inline: [*a, regia_phys_core::contact::Manifold::default()],
+                len: 1,
+                overflow: Vec::new(),
+            },
+            [a, b] => Self {
+                inline: [*a, *b],
+                len: 2,
+                overflow: Vec::new(),
+            },
+            many => Self {
+                inline: [regia_phys_core::contact::Manifold::default(); 2],
+                len: 0,
+                overflow: many.to_vec(),
+            },
+        }
+    }
+
+    /// The stored manifolds as a slice.
+    pub(crate) fn as_slice(&self) -> &[regia_phys_core::contact::Manifold] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            self.overflow.as_slice()
+        }
+    }
+}
+
+/// A phys_v2 contact copied out of the core, with its collider poses.
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+#[derive(Clone)]
+pub(crate) struct CorePair {
     /// Manifolds in the contact's own shape order.
-    pub(crate) manifolds: &'a [regia_phys_core::contact::Manifold],
+    pub(crate) manifolds: CoreManifolds,
     /// `-1` when shape A sits on the second collider, so the normal is turned to point from
     /// the first collider toward the second.
     pub(crate) sign: f32,
@@ -196,17 +262,20 @@ pub(crate) struct CorePair<'a> {
     pub(crate) pose2: (Vec3, Quat),
 }
 
-#[cfg(feature = "phys_v2")]
-impl CorePair<'_> {
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+impl CorePair {
     fn points(&self) -> impl Iterator<Item = PointView> + '_ {
-        let core = *self;
-        core.manifolds.iter().flat_map(move |manifold| {
-            let n = manifold.normal.scale(core.sign);
+        let sign = self.sign;
+        let center_a = self.center_a;
+        let pose1 = self.pose1;
+        let pose2 = self.pose2;
+        self.manifolds.as_slice().iter().flat_map(move |manifold| {
+            let n = manifold.normal.scale(sign);
             manifold.points().iter().filter_map(move |point| {
-                let mid = core.center_a + point.anchor_a;
+                let mid = center_a + point.anchor_a;
                 let half = n.scale(0.5 * point.separation);
-                let local_p1 = local_on(core.pose1, mid - half)?;
-                let local_p2 = local_on(core.pose2, mid + half)?;
+                let local_p1 = local_on(pose1, mid - half)?;
+                let local_p2 = local_on(pose2, mid + half)?;
                 Some(PointView {
                     local_p1,
                     local_p2,
@@ -222,7 +291,7 @@ impl CorePair<'_> {
     pub(crate) fn totals(&self) -> (f32, Vec3) {
         let mut total = 0.0f32;
         let mut vector = Vec3::ZERO;
-        for manifold in self.manifolds {
+        for manifold in self.manifolds.as_slice() {
             let n = manifold.normal.scale(self.sign);
             let mut manifold_impulse = 0.0f32;
             for point in manifold.points() {
@@ -244,7 +313,7 @@ impl CorePair<'_> {
         let center_a = self.center_a;
         let pose1 = self.pose1;
         let pose2 = self.pose2;
-        self.manifolds.iter().map(move |manifold| {
+        self.manifolds.as_slice().iter().map(move |manifold| {
             let n = manifold.normal.scale(sign);
             ManifoldRef {
                 normal: glam_vec(n),
@@ -259,13 +328,13 @@ impl CorePair<'_> {
     }
 }
 
-#[cfg(feature = "phys_v2")]
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 fn glam_vec(v: regia_phys_core::Vec3) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
 
 /// The point `world` in the collider frame of `pose`, or `None` when it is not finite.
-#[cfg(feature = "phys_v2")]
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 fn local_on(pose: (Vec3, Quat), world: regia_phys_core::Vec3) -> Option<Vec3> {
     let (t, r) = pose;
     let local = r.inverse() * (glam_vec(world) - t);
@@ -278,28 +347,28 @@ pub(crate) struct ManifoldRef<'a> {
     pub(crate) normal: Vec3,
     /// The pose of the first collider's touching sub-shape in the collider frame, for a compound.
     pub(crate) subshape1: Option<(Vec3, Quat)>,
-    #[cfg(not(feature = "phys_v2"))]
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     manifold: &'a rapier3d::geometry::ContactManifold,
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     manifold: &'a regia_phys_core::contact::Manifold,
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     sign: f32,
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     center_a: regia_phys_core::Vec3,
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     pose1: (Vec3, Quat),
-    #[cfg(feature = "phys_v2")]
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     pose2: (Vec3, Quat),
 }
 
 impl ManifoldRef<'_> {
     /// The manifold's points.
     pub(crate) fn points(&self) -> impl Iterator<Item = PointView> + '_ {
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             self.manifold.points.iter().map(rapier_point)
         }
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             let sign = self.sign;
             let center_a = self.center_a;
@@ -321,7 +390,7 @@ impl ManifoldRef<'_> {
 }
 
 /// A rapier manifold point in the view's units.
-#[cfg(not(feature = "phys_v2"))]
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 fn rapier_point(p: &rapier3d::geometry::Contact) -> PointView {
     use crate::convert::from_rapier_vec3;
     PointView {
@@ -336,11 +405,11 @@ impl PhysicsWorld {
     /// The contact pairs of the last step that involve `collider`, borrowed where the backend
     /// allows (see [`PairRef`]).
     pub(crate) fn contact_pairs_with(&self, collider: ColliderHandle) -> impl Iterator<Item = PairRef<'_>> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             crate::backend::phys_v2::borrowed_contacts(self, Some(collider))
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             self.narrow_phase
                 .contact_pairs_with(collider)
@@ -351,11 +420,11 @@ impl PhysicsWorld {
     /// The contact pair of colliders `a` and `b` after the last step, in either order, borrowed
     /// where the backend allows (see [`PairRef`]).
     pub(crate) fn contact_pair(&self, a: ColliderHandle, b: ColliderHandle) -> Option<PairRef<'_>> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             crate::backend::phys_v2::borrowed_contacts(self, Some(a)).find(|pair| pair.other(a) == b)
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             self.narrow_phase.contact_pair(a, b).map(PairRef::from_rapier)
         }
@@ -363,11 +432,11 @@ impl PhysicsWorld {
 
     /// Every contact pair of the last step, in the backend's order.
     pub(crate) fn contact_pair_views(&self) -> Vec<PairView> {
-        #[cfg(feature = "phys_v2")]
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
             crate::backend::phys_v2::contact_pairs(self, None)
         }
-        #[cfg(not(feature = "phys_v2"))]
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
             self.narrow_phase
                 .contact_pairs()

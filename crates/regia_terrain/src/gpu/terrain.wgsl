@@ -194,7 +194,7 @@ struct Material {
     sim: vec4<f32>,
     // tiles per side, 1/tiles, 0 (unused: `macro_mask` holds the residency), macro texel size (m)
     tiles: vec4<f32>,
-    // Road decal segment, world XZ: ax, az, bx, bz. Drawn in this shader so it
+    // Road decal segment, world XZ: ax, az, bx, b_z. Drawn in this shader so it
     // shares the terrain depth (no z-fight). half_width <= 0 disables it.
     road0: vec4<f32>,
     // half_width (m), road colour rgb (linear)
@@ -300,6 +300,13 @@ struct MeshOccluders {
     far: array<vec4<f32>, 128>,
     // Per far blob (four per row), its top above its ground.
     far_top: array<vec4<f32>, 32>,
+}
+
+struct FarOccluderBlob {
+    // xy = footprint centre (x, z), z = footprint radius, w = ground height.
+    geom: vec4<f32>,
+    // x = top above ground; yzw unused.
+    top: vec4<f32>,
 }
 
 struct OccLight {
@@ -804,6 +811,12 @@ fn engine_gi(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, eye: vec
 fn engine_gi_has_fill() -> bool {
     return false;
 }
+// Deferred ground-sun lookup for `shade()`: the shared pass (`with_engine_gi`) forwards to
+// `shared_ground_sun` only when analytic sky light runs; the private path (`fs_main`) has no
+// engine CSM bindings and returns `fallback`.
+fn deferred_ground_sun(base_xz: vec2<f32>, rn: vec3<f32>, cloud_sun: f32, fallback: f32) -> f32 {
+    return fallback;
+}
 // @engine-gi-end
 
 // @engine-lights-begin
@@ -1125,6 +1138,49 @@ fn in_hole(xz: vec2<f32>, ref_xz: vec2<f32>) -> bool {
         }
     }
     return false;
+}
+
+// Terrain underside (`TerrainGpu::set_underside`): the cells whose surface also draws seen from
+// below, for a view up through a cave mouth or from inside a cave roofed by the heightfield. Their
+// mask is appended to `holes` in the hole words' format (window count, four header words, eight
+// words per window, then the coverage blocks), and the buffer's last word is the index of its
+// first word. Only the underside pipelines read it: front faces culled, the normal reversed
+// (`underside_pass`), so the sun from above, the sky body's planet-shine and the sky dome light
+// none of it.
+override underside_pass: bool = false;
+
+// True where world XZ lies in the underside mask: `in_hole`'s coverage-window test on the
+// appended block (`HolesMask::gpu_words`, which writes no lattice windows).
+fn in_underside_mask(xz: vec2<f32>) -> bool {
+    let b = holes[arrayLength(&holes) - 1u];
+    let count = holes[b];
+    let cov0 = b + 4u + count * 8u;
+    for (var w = 0u; w < count; w = w + 1u) {
+        let o = b + 4u + w * 8u;
+        let d = xz - vec2<f32>(bitcast<f32>(holes[o]), bitcast<f32>(holes[o + 1u]));
+        let cs = vec2<f32>(bitcast<f32>(holes[o + 2u]), bitcast<f32>(holes[o + 3u]));
+        let inv = vec2<f32>(bitcast<f32>(holes[o + 4u]), bitcast<f32>(holes[o + 5u]));
+        let local = vec2<f32>(cs.x * d.x + cs.y * d.y, -cs.y * d.x + cs.x * d.y);
+        let uv = local * inv * 0.5 + vec2<f32>(0.5);
+        if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+            continue;
+        }
+        let f = uv * f32(HOLE_TEXELS) - vec2<f32>(0.5);
+        let i0 = vec2<i32>(floor(f));
+        let t = f - floor(f);
+        let cov = cov0 + w * (HOLE_TEXELS * HOLE_TEXELS / 4u);
+        let a = hole_texel(cov, i0.x, i0.y) + (hole_texel(cov, i0.x + 1, i0.y) - hole_texel(cov, i0.x, i0.y)) * t.x;
+        let c = hole_texel(cov, i0.x, i0.y + 1) + (hole_texel(cov, i0.x + 1, i0.y + 1) - hole_texel(cov, i0.x, i0.y + 1)) * t.x;
+        if (a + (c - a) * t.y >= 0.5) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The underside pipelines' cut: inside the underside mask and outside every hole.
+fn underside_kept(xz: vec2<f32>, ref_xz: vec2<f32>) -> bool {
+    return in_underside_mask(xz) && !in_hole(xz, ref_xz);
 }
 
 // Height at continuous sample coordinates: manual bilinear over texel loads, the exact math
@@ -1781,6 +1837,51 @@ fn receiver_plane_slope(vp: mat4x4<f32>, n: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(au.z * bu.y - au.y * bu.z, au.x * bu.z - au.z * bu.x) / det;
 }
 
+// 16-tap Vogel disc PCF (`r = sqrt((i + 0.5) / 16) * 1.75`, `a = i * 2.399963`) on one
+// depth cascade texture, with a 5-tap center-plus-quadrants early-out for cascades 1..3
+// where most terrain fragments are either fully lit or fully shadowed (ADR-14360).
+fn pcf_csm_far_16(tex: texture_depth_2d, uv: vec2<f32>, compare_z: f32, texel: f32) -> f32 {
+    let s5 = textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(0.30935922, 0.0) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(0.44403150, 1.41562986) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-1.33830745, -0.77557159) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(1.56998344, -0.34516137) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-0.95813270, 1.36285449) * texel, compare_z);
+    if (s5 <= 0.0) {
+        return 0.0;
+    }
+    if (s5 >= 5.0) {
+        return 1.0;
+    }
+    let rest = textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-0.39510125, 0.36194527) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(0.06047627, -0.68909959) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(0.49800008, 0.64955199) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-0.91389073, -0.16165354) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(0.86571630, -0.55069924) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-0.28956389, 1.07716915) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-0.55223428, -1.06328932) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(1.19812459, 0.43755068) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-1.24644709, 0.51451825) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(0.60086742, -1.28402647) * texel, compare_z)
+        + textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(-0.22135774, -1.70815621) * texel, compare_z);
+    return (s5 + rest) * 0.0625;
+}
+
+// General N-tap Vogel disc PCF on one depth cascade texture (texture switch hoisted outside).
+fn pcf_csm_far_n(tex: texture_depth_2d, uv: vec2<f32>, compare_z: f32, texel: f32, taps: u32) -> f32 {
+    let scale = 1.75 * texel / sqrt(f32(taps));
+    var shadow = 0.0;
+    for (var i: u32 = 0u; i < 16u; i++) {
+        if (i >= taps) {
+            break;
+        }
+        let r = sqrt(f32(i) + 0.5) * scale;
+        let a = f32(i) * 2.399963;
+        let offset = vec2<f32>(cos(a), sin(a)) * r;
+        shadow += textureSampleCompareLevel(tex, shadow_samp, uv + offset, compare_z);
+    }
+    return shadow / f32(taps);
+}
+
 // One engine cascade. Cascade 0 (≤ 16 m, where characters stand) compares every PCF tap's
 // depth against the receiver plane (`receiver_plane_slope`), so the disc no longer needs a
 // constant bias as large as the plane's depth change across it: the grazing-lit slope beside
@@ -1823,19 +1924,24 @@ fn sample_engine_cascade(index: u32, world: vec3<f32>, n: vec3<f32>, to_sun: vec
         let tan_t = min(sqrt(max(1.0 - no_l * no_l, 0.0)) / max(no_l, 1e-3), 12.0);
         let depth_bias = (2.0 + 4.0 * slope + 1.75 * tan_t) * texel_world * max(bias.y, 0.0);
         let compare_z = clamp(uv.z - depth_bias, 0.0, 1.0);
-        var shadow = 0.0;
-        for (var i: u32 = 0u; i < 16u; i++) {
-            if (i >= taps) {
-                break;
+        if (taps == 16u) {
+            if (index == 1u) {
+                return pcf_csm_far_16(csm_1, uv.xy, compare_z, texel);
             }
-            let r = sqrt((f32(i) + 0.5) / f32(taps)) * 1.75;
-            let a = f32(i) * 2.399963;
-            let offset = vec2<f32>(cos(a), sin(a)) * r * texel;
-            shadow += sample_csm_tex(index, uv.xy + offset, compare_z);
+            if (index == 2u) {
+                return pcf_csm_far_16(csm_2, uv.xy, compare_z, texel);
+            }
+            return pcf_csm_far_16(csm_3, uv.xy, compare_z, texel);
         }
-        return shadow / f32(taps);
+        if (index == 1u) {
+            return pcf_csm_far_n(csm_1, uv.xy, compare_z, texel, taps);
+        }
+        if (index == 2u) {
+            return pcf_csm_far_n(csm_2, uv.xy, compare_z, texel, taps);
+        }
+        return pcf_csm_far_n(csm_3, uv.xy, compare_z, texel, taps);
     }
-    // Cascade 0: the receiver-plane compare (unchanged).
+    // Cascade 0: the receiver-plane compare (unchanged; direct shadow_map lookup).
     let offset_world = world + n * texel_world * 0.5;
     let clip = vp * vec4<f32>(offset_world, 1.0);
     let ndc = clip.xyz / max(clip.w, 1e-6);
@@ -1854,16 +1960,52 @@ fn sample_engine_cascade(index: u32, world: vec3<f32>, n: vec3<f32>, to_sun: vec
     }
     let footprint = (abs(slope.x) + abs(slope.y)) * texel;
     let compare_z = uv.z - 1.5 * depth_texel - footprint;
+    if (taps == 16u) {
+        let o0 = vec2<f32>(0.30935922, 0.0) * texel;
+        let o1 = vec2<f32>(-0.39510125, 0.36194527) * texel;
+        let o2 = vec2<f32>(0.06047627, -0.68909959) * texel;
+        let o3 = vec2<f32>(0.49800008, 0.64955199) * texel;
+        let o4 = vec2<f32>(-0.91389073, -0.16165354) * texel;
+        let o5 = vec2<f32>(0.86571630, -0.55069924) * texel;
+        let o6 = vec2<f32>(-0.28956389, 1.07716915) * texel;
+        let o7 = vec2<f32>(-0.55223428, -1.06328932) * texel;
+        let o8 = vec2<f32>(1.19812459, 0.43755068) * texel;
+        let o9 = vec2<f32>(-1.24644709, 0.51451825) * texel;
+        let o10 = vec2<f32>(0.60086742, -1.28402647) * texel;
+        let o11 = vec2<f32>(0.44403150, 1.41562986) * texel;
+        let o12 = vec2<f32>(-1.33830745, -0.77557159) * texel;
+        let o13 = vec2<f32>(1.56998344, -0.34516137) * texel;
+        let o14 = vec2<f32>(-0.95813270, 1.36285449) * texel;
+        let o15 = vec2<f32>(-0.22135774, -1.70815621) * texel;
+        let shadow = textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o0, clamp(compare_z + dot(slope, o0), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o1, clamp(compare_z + dot(slope, o1), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o2, clamp(compare_z + dot(slope, o2), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o3, clamp(compare_z + dot(slope, o3), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o4, clamp(compare_z + dot(slope, o4), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o5, clamp(compare_z + dot(slope, o5), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o6, clamp(compare_z + dot(slope, o6), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o7, clamp(compare_z + dot(slope, o7), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o8, clamp(compare_z + dot(slope, o8), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o9, clamp(compare_z + dot(slope, o9), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o10, clamp(compare_z + dot(slope, o10), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o11, clamp(compare_z + dot(slope, o11), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o12, clamp(compare_z + dot(slope, o12), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o13, clamp(compare_z + dot(slope, o13), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o14, clamp(compare_z + dot(slope, o14), 0.0, 1.0))
+            + textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + o15, clamp(compare_z + dot(slope, o15), 0.0, 1.0));
+        return shadow * 0.0625;
+    }
     var shadow = 0.0;
+    let scale = 1.75 * texel / sqrt(f32(taps));
     for (var i: u32 = 0u; i < 16u; i++) {
         if (i >= taps) {
             break;
         }
-        let r = sqrt((f32(i) + 0.5) / f32(taps)) * 1.75;
+        let r = sqrt(f32(i) + 0.5) * scale;
         let a = f32(i) * 2.399963;
-        let offset = vec2<f32>(cos(a), sin(a)) * r * texel;
+        let offset = vec2<f32>(cos(a), sin(a)) * r;
         let z = clamp(compare_z + dot(slope, offset), 0.0, 1.0);
-        shadow += sample_csm_tex(index, uv.xy + offset, z);
+        shadow += textureSampleCompareLevel(shadow_map, shadow_samp, uv.xy + offset, z);
     }
     return shadow / f32(taps);
 }
@@ -2085,21 +2227,31 @@ fn stochastic_taps(world: vec2<f32>, cell_m: f32) -> Stoch {
     // `tri_normal` skip zero-weight taps.
     let wc = max(w0 - vec3<f32>(STOCH_TAP_CUT), vec3<f32>(0.0));
     let w = wc / (wc.x + wc.y + wc.z);
-    let cs1 = vertex_rotation(v1);
-    let cs2 = vertex_rotation(v2);
-    let cs3 = vertex_rotation(v3);
-    return Stoch(
-        w,
-        rotate2(world, cs1),
-        rotate2(world, cs2),
-        rotate2(world, cs3),
-        vertex_offset(v1),
-        vertex_offset(v2),
-        vertex_offset(v3),
-        cs1,
-        cs2,
-        cs3,
-    );
+    var cs1 = one;
+    var rw1 = zero;
+    var o1 = zero;
+    if (w.x > 0.0) {
+        cs1 = vertex_rotation(v1);
+        rw1 = rotate2(world, cs1);
+        o1 = vertex_offset(v1);
+    }
+    var cs2 = one;
+    var rw2 = zero;
+    var o2 = zero;
+    if (w.y > 0.0) {
+        cs2 = vertex_rotation(v2);
+        rw2 = rotate2(world, cs2);
+        o2 = vertex_offset(v2);
+    }
+    var cs3 = one;
+    var rw3 = zero;
+    var o3 = zero;
+    if (w.z > 0.0) {
+        cs3 = vertex_rotation(v3);
+        rw3 = rotate2(world, cs3);
+        o3 = vertex_offset(v3);
+    }
+    return Stoch(w, rw1, rw2, rw3, o1, o2, o3, cs1, cs2, cs3);
 }
 
 // ---------------------------------------------------------------------------
@@ -2108,7 +2260,7 @@ fn stochastic_taps(world: vec2<f32>, cell_m: f32) -> Stoch {
 // Every line of it sits between `@ground-look-begin` / `@ground-look-end` markers (ADR-1452):
 // the shared colour pass compiles `without_ground_look` (the markers' lines removed, each
 // `@ground-look-off` comment made code) unless a ground-look row is non-zero. Compiled in but
-// never taken, the look cost the terrain forward pass 0.3-0.45 ms on the RTX 5090 (DO27
+// never taken, the look cost the terrain forward pass 0.3-0.45 ms on the RTX 5090 (a partner game
 // switchbacks; most of it from the one `max` with the look's local wetness: this shader sits
 // at a compiler cliff). Keep any new ground-look code inside markers, and each marked call
 // site a test that is false while the rows are zero (`tests/ground_look_variant.rs`).
@@ -2448,11 +2600,48 @@ fn fragment_normal(xz: vec2<f32>, footprint: f32, geo_mip: f32) -> vec3<f32> {
     }
     // Long axis on the ground, scaled to the footprint the frame measured.
     let axis = select(aniso_dy.xz, aniso_dx.xz, lx > ly) * (footprint / major);
+    // Hoist the pyramid-level metadata and sample-coordinate step outside the tap loop
+    // (ADR-14360): every tap reads the same fractional level `m`.
+    let top = f32(height_levels() - 1u);
+    let mm = clamp(m, 0.0, top);
+    let k0 = u32(floor(mm));
+    let f = mm - f32(k0);
+    let has_hi = f > 0.0 && f32(k0) < top;
+    let s_base = sample_coord(xz);
+    let s_step = select(
+        axis / terrain.world_width * terrain.sample_max,
+        axis / vec2<f32>(terrain.world_width, terrain.depth.y) * terrain.sample_max,
+        terrain.depth.y != terrain.world_width,
+    );
+    let scale0 = f32(1u << k0);
+    let inv_scale0 = 1.0 / scale0;
+    let half0 = vec2<f32>((scale0 - 1.0) * 0.5);
+    let dims0 = level_dims(k0);
+    let max_s0 = vec2<f32>(f32(dims0.x - 1), f32(dims0.y - 1));
+    let inv_dims0 = vec2<f32>(1.0) / vec2<f32>(dims0);
+    let fk0 = f32(k0);
+    let k1 = min(k0 + 1u, height_levels() - 1u);
+    let scale1 = f32(1u << k1);
+    let inv_scale1 = 1.0 / scale1;
+    let half1 = vec2<f32>((scale1 - 1.0) * 0.5);
+    let dims1 = level_dims(k1);
+    let max_s1 = vec2<f32>(f32(dims1.x - 1), f32(dims1.y - 1));
+    let inv_dims1 = vec2<f32>(1.0) / vec2<f32>(dims1);
+    let fk1 = f32(k1);
     var sum = vec3<f32>(0.0);
     let count = i32(taps);
+    let inv_taps = 1.0 / taps;
     for (var i = 0; i < count; i++) {
-        let t = (f32(i) + 0.5) / taps - 0.5;
-        sum += normal_slope(xz + axis * t, m);
+        let t = (f32(i) + 0.5) * inv_taps - 0.5;
+        let s = s_base + s_step * t;
+        let p0 = clamp((s - half0) * inv_scale0, vec2<f32>(0.0), max_s0);
+        var g = textureSampleLevel(slope_texture, slope_samp, (p0 + vec2<f32>(0.5)) * inv_dims0, fk0).rg;
+        if (has_hi) {
+            let p1 = clamp((s - half1) * inv_scale1, vec2<f32>(0.0), max_s1);
+            let g1 = textureSampleLevel(slope_texture, slope_samp, (p1 + vec2<f32>(0.5)) * inv_dims1, fk1).rg;
+            g = mix(g, g1, f);
+        }
+        sum += normalize(vec3<f32>(-g.x, 1.0, -g.y));
     }
     return normalize(sum);
 }
@@ -2691,122 +2880,91 @@ struct Horizon {
     slopes: vec4<f32>,
 };
 
+// Unit diagonal component (`cos(45°) = sin(45°) = √½`) for the four diagonal horizon sectors.
+const HORIZON_DIAG: f32 = 0.70710678;
+
+// Unit XZ direction of horizon sector `a` (0..3: 45°, 135°, 225°, 315°).
+fn horizon_dir(a: i32) -> vec2<f32> {
+    return vec2<f32>(
+        select(-HORIZON_DIAG, HORIZON_DIAG, a == 0 || a == 3),
+        select(-HORIZON_DIAG, HORIZON_DIAG, a < 2),
+    );
+}
+
 // The open-sky fraction per sector for normal `n` from the sectors' steepest horizon slopes
 // (the part of `horizon_sky_and_bounce` that depends on the normal; the terrain virtual
 // texture caches `slopes` and evaluates this per pixel).
 fn horizon_open(slopes: vec4<f32>, n: vec3<f32>) -> vec4<f32> {
-    var open4 = vec4<f32>(0.0);
-    for (var a = 0; a < 4; a++) {
-        let ang = f32(a) * 1.5707964 + 0.7853982;
-        let dir = vec2<f32>(cos(ang), sin(ang));
-        let plane = -(n.x * dir.x + n.z * dir.y) / max(n.y, 0.2);
-        let pick = vec4<f32>(f32(a == 0), f32(a == 1), f32(a == 2), f32(a == 3));
-        let t = max(max(plane, dot(slopes, pick)) - plane, 0.0);
-        open4 += pick / (1.0 + t * t);
-    }
-    return open4;
+    let inv_ny = -HORIZON_DIAG / max(n.y, 0.2);
+    let nx = n.x * inv_ny;
+    let nz = n.z * inv_ny;
+    let plane = vec4<f32>(nx + nz, -nx + nz, -nx - nz, nx - nz);
+    let t = max(max(plane, slopes) - plane, vec4<f32>(0.0));
+    return vec4<f32>(1.0) / (vec4<f32>(1.0) + t * t);
 }
 
 fn horizon_sky_and_bounce(world: vec3<f32>, footprint: f32, n: vec3<f32>, to_sun: vec3<f32>) -> Horizon {
     // Level count and sizes from the uniform (`level_dims`): texture-size queries are
-    // texture-unit work, one per tap.
+    // texture-unit work, one per tap. Distances are outer so `footprint_mip` and `level_dims`
+    // run 4 times instead of 16, and the four diagonal sectors evaluate in parallel (ADR-14360).
     let top = height_levels() - 1u;
     let s0 = sample_coord(world.xz);
     let to_s = terrain.sample_max.x / terrain.world_width;
-    var open4 = vec4<f32>(0.0);
-    // Raw horizon slope per sector and the distance it was found at (the wall).
     var tv = vec4<f32>(0.0);
     var dv = vec4<f32>(10.0);
-    // Slope of the terrain just below each horizon point (the wall's own face, steeper than
-    // the chord from the receiver).
     var wv = vec4<f32>(0.0);
-    // Steepest slope per sector, any sign.
     var sv = vec4<f32>(-1e9);
-    // Four azimuths (diagonals) × four distances (10, 30, 90, 270 m), one point load each at
-    // the pyramid level whose texel is a quarter of the distance: 16 loads. (Three distances
-    // from 16 m missed walls 10–40 m away: a canyon floor saw too much sky and too little
-    // wall, against the reference path tracer.)
-    for (var a = 0; a < 4; a++) {
-        let ang = f32(a) * 1.5707964 + 0.7853982;
-        let dir = vec2<f32>(cos(ang), sin(ang));
-        // Slope of the surface's own tangent plane along `dir`: a planar slope is already
-        // in the normal-oriented sky light, so only relief above that plane occludes.
-        let plane = -(n.x * dir.x + n.z * dir.y) / max(n.y, 0.2);
-        // Raw horizon slope (the bounce's wall) and the horizon above the tangent plane.
-        var max_t = 0.0;
-        var d_at = 10.0;
-        var wall_t = 0.0;
-        var max_rel = plane;
-        var max_steep = -1e9;
-        var d = 10.0;
-        var prev_h = world.y;
-        var prev_d = 0.0;
-        for (var k = 0; k < 4; k++) {
-            let level = min(u32(round(footprint_mip(max(d * 0.25, footprint)))), top);
-            let scale = f32(1u << level);
-            let dims = level_dims(level);
-            let p = (s0 + dir * d * to_s - vec2<f32>((scale - 1.0) * 0.5)) / scale;
-            let texel = clamp(vec2<i32>(round(p)), vec2<i32>(0), dims - vec2<i32>(1));
-            let h = textureLoad(height_texture, texel, i32(level)).r * terrain.height_scale + terrain.height_offset;
-            let slope = (h - world.y) / d;
-            if (slope > max_t) {
-                max_t = slope;
-                d_at = d;
-                wall_t = (h - prev_h) / (d - prev_d);
-            }
-            max_rel = max(max_rel, slope);
-            max_steep = max(max_steep, slope);
-            prev_h = h;
-            prev_d = d;
-            d *= 3.0;
-        }
-        let t = max(max_rel - plane, 0.0);
-        open4 += vec4<f32>(f32(a == 0), f32(a == 1), f32(a == 2), f32(a == 3)) / (1.0 + t * t);
-        let pick = vec4<f32>(f32(a == 0), f32(a == 1), f32(a == 2), f32(a == 3));
-        // `select`, not `mix`: from the −1e9 start, `mix` evaluated as a + t·(b − a) (NVIDIA)
-        // rounds max_steep + 1e9 to 1e9 in f32 and stored a slope of 0 for every sector.
-        sv = select(sv, vec4<f32>(max_steep), pick > vec4<f32>(0.5));
-        tv += pick * max_t;
-        wv += pick * max(wall_t, max_t);
-        dv = mix(dv, vec4<f32>(d_at), pick);
+    var prev_hv = vec4<f32>(world.y);
+    var prev_d = 0.0;
+    var d = 10.0;
+    for (var k = 0; k < 4; k++) {
+        let level = min(u32(round(footprint_mip(max(d * 0.25, footprint)))), top);
+        let scale = f32(1u << level);
+        let inv_scale = 1.0 / scale;
+        let max_t_i = level_dims(level) - vec2<i32>(1);
+        let base_p = (s0 - vec2<f32>((scale - 1.0) * 0.5)) * inv_scale;
+        let step_p = d * to_s * HORIZON_DIAG * inv_scale;
+        let lvl = i32(level);
+        let h0 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(step_p, step_p))), vec2<i32>(0), max_t_i), lvl).r;
+        let h1 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(-step_p, step_p))), vec2<i32>(0), max_t_i), lvl).r;
+        let h2 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(-step_p, -step_p))), vec2<i32>(0), max_t_i), lvl).r;
+        let h3 = textureLoad(height_texture, clamp(vec2<i32>(round(base_p + vec2<f32>(step_p, -step_p))), vec2<i32>(0), max_t_i), lvl).r;
+        let hv = vec4<f32>(h0, h1, h2, h3) * terrain.height_scale + vec4<f32>(terrain.height_offset);
+        let slopes_k = (hv - vec4<f32>(world.y)) / d;
+        let better = slopes_k > tv;
+        tv = select(tv, slopes_k, better);
+        dv = select(dv, vec4<f32>(d), better);
+        wv = select(wv, (hv - prev_hv) / (d - prev_d), better);
+        sv = max(sv, slopes_k);
+        prev_hv = hv;
+        prev_d = d;
+        d *= 3.0;
     }
+    wv = max(wv, tv);
+    let open4 = horizon_open(sv, n);
     // Bounce from the raw horizons: sin²θ_h = 1 − open; the wall faces back toward the
-    // receiver. The wall is lit only above the shadow the opposite sector's wall casts on it
-    // (a canyon at a low sun: the far wall's foot is in the near wall's shadow): with the
-    // walls' heights H = t·d above the receiver and the sun's elevation in the section,
-    // the shadow line on the wall sits at H_opp − (d + d_opp)·tan(el), and the wall's lit
-    // fraction is the part of its height above it.
+    // receiver. The wall is lit only above the shadow the opposite sector's wall casts on it.
     let opp_t = tv.zwxy;
     let opp_d = dv.zwxy;
     var bounce = 0.0;
     var bounce_up = 0.0;
     for (var a = 0; a < 4; a++) {
-        let ang = f32(a) * 1.5707964 + 0.7853982;
-        let dir = vec2<f32>(cos(ang), sin(ang));
-        let pick = vec4<f32>(f32(a == 0), f32(a == 1), f32(a == 2), f32(a == 3));
-        let max_t = dot(tv, pick);
-        let d_at = dot(dv, pick);
+        let dir = horizon_dir(a);
+        let max_t = lane(tv, a);
+        let d_at = lane(dv, a);
         let open = 1.0 / (1.0 + max_t * max_t);
-        // The wall's face: the slope just below its top, not the chord from the receiver
-        // (a canyon wall is steeper than the chord, and the chord's upward tilt caught the
-        // overhead sun the real face does not).
-        let face_t = dot(wv, pick);
+        let face_t = lane(wv, a);
         let wall_n = normalize(vec3<f32>(-dir.x * face_t, 1.0, -dir.y * face_t));
         let cos_w = max(dot(wall_n, to_sun), 0.0);
         let toward = -dot(to_sun.xz, dir);
         var lit = 1.0;
         let h1 = max_t * d_at;
         if (toward > 1e-3 && h1 > 1e-3) {
-            let shadow_h = dot(opp_t, pick) * dot(opp_d, pick) - (d_at + dot(opp_d, pick)) * to_sun.y / toward;
+            let ot = lane(opp_t, a);
+            let od = lane(opp_d, a);
+            let shadow_h = ot * od - (d_at + od) * to_sun.y / toward;
             lit = clamp(1.0 - max(shadow_h, 0.0) / h1, 0.0, 1.0);
         }
-        // The receiver's view factor of the wall: the band from the horizontal up to θ_h,
-        // 90° of azimuth wide, has the vector irradiance V = √2·A·dir + (π/2)·B·up per unit
-        // radiance (A = θ/2 + sin 2θ/4, B = sin²θ/2); the receiver takes n·V/π of it. A
-        // horizontal receiver gets B/2 = ¼·sin²θ_h, the term's original factor; a wall
-        // facing across a trench sees 2.3× that at θ_h = 45° (the opposite wall fills its
-        // view), and a face turned away from the sector (its own slope rising behind it)
-        // sees none of it.
         let theta = atan(max_t);
         let band_a = 0.5 * theta + 0.5 * max_t * open;
         let band_b = 0.5 * (1.0 - open);
@@ -2814,11 +2972,6 @@ fn horizon_sky_and_bounce(world: vec3<f32>, footprint: f32, n: vec3<f32>, to_sun
         bounce += view * cos_w * lit;
         bounce_up += 0.5 * band_b * cos_w * lit;
     }
-    // The receiver's own view factor is for walls, which face the opposite wall across a
-    // trench. Gentle ground keeps the horizontal receiver's factor: it took 0.1–0.15 more
-    // of the path tracer's light in shade from the slope's tilt toward the nearest wall
-    // (Europa's shaded flats at 1.3×), where the tracer sees that wall partly hidden by the
-    // ground's own relief.
     bounce = mix(bounce_up, bounce, clamp((0.75 - n.y) / 0.2, 0.0, 1.0));
     return Horizon(open4, bounce, bounce_up, sv);
 }
@@ -3090,7 +3243,7 @@ fn mid_height(p: vec2<f32>, footprint: f32) -> f32 {
     let rubble = (0.5 - abs(vnoise(p / 2.2 + vec2<f32>(-8.1, 5.2)) - 0.5)) * 0.8 * f2;
     // Pitted grit at ~0.8 m (non-periodic: a sine ripple here read as a regular stripe
     // pattern on every dune).
-    // Round 6: the finest octaves carry UE's 7 px-scale crunch at 20–200 m (DO27
+    // Round 6: the finest octaves carry UE's 7 px-scale crunch at 20–200 m (a partner game
     // bore_twelve_mid fine detail measured 0.052 against UE's 0.124): sharper, ridged grit
     // at 0.8 m and pebble-scale pits at 0.32 m.
     var grit = 0.0;
@@ -3169,7 +3322,7 @@ fn gnoise_d(p: vec2<f32>) -> vec3<f32> {
 //
 // The grain was value noise differenced a quarter cell each way: value noise with a
 // smoothstep fade has zero slope across every lattice line, so its normal shaded a square
-// grid (5 cm cells, ~30 px at 1440p on DO27's Switchbacks foreground) that the sharper
+// grid (5 cm cells, ~30 px at 1440p on a partner game's Switchbacks foreground) that the sharper
 // motion-look resolve made plain. Gradient noise has a random slope at the lattice points
 // and each octave's lattice is rotated off the world axes (and off the other octave's).
 // Amplitudes match the old RMS slope (0.225) and tone spread (σ 0.215).
@@ -3713,6 +3866,24 @@ fn fs_velocity_holes(in: VelHoleOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.motion, 0.0, 1.0);
 }
 
+// ---- Underside variants (`underside_pass`; drawn with front faces culled) ----
+
+// Depth prepass of the underside: the masked cells, less the holes.
+@fragment
+fn fs_underside(in: HoleOut) {
+    if (!underside_kept(in.base_xz, in.ref_xz)) {
+        discard;
+    }
+}
+
+@fragment
+fn fs_velocity_underside(in: VelHoleOut) -> @location(0) vec4<f32> {
+    if (!underside_kept(in.base_xz, in.ref_xz)) {
+        discard;
+    }
+    return vec4<f32>(in.motion, 0.0, 1.0);
+}
+
 // The terrain's view-independent surface at a point of the heightfield (photoreal path):
 // layer blend, strata, relief, near and mid detail, macro tint, and the sun-dependent but
 // view-independent relief shadows and canyon horizon. `footprint` is the shading footprint
@@ -3732,7 +3903,7 @@ struct Surf {
     horizon_sky: f32,
     terrain_bounce: f32,
     indirect_ao: f32,
-    // Baked heightfield AO from the macro map's alpha (DO27: cavity AO over 2–30 m), kept
+    // Baked heightfield AO from the macro map's alpha (a partner game: cavity AO over 2–30 m), kept
     // apart from the layers' texture-scale ORM occlusion in `indirect_ao`.
     macro_ao: f32,
     sparkle: f32,
@@ -3754,8 +3925,12 @@ struct Surf {
     orm_mean: f32,
 };
 
+// Pre-macro shading normal saved by `surface_rest` when `shade` defers the analytic cavity
+// and horizon terms until after the probe lookup (`defer_analytic`, ADR-14360).
+var<private> deferred_horizon_n: vec3<f32>;
+
 // `surface_photoreal`, or a flat grey stand-in for the surface-cost probe (debug 98).
-fn surface_or_probe(probe: bool, cached: Surf, use_cached: bool, p: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, vertex_n: vec3<f32>, icy_v: f32) -> Surf {
+fn surface_or_probe(probe: bool, cached: Surf, use_cached: bool, p: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, vertex_n: vec3<f32>, icy_v: f32, defer_analytic: bool) -> Surf {
     // The terrain virtual texture's surface for this pixel (`vt_lookup`), when it hit: the
     // whole surface, or (split mode) the terms of `surface_rest` it caches, the rest per pixel.
     if (use_cached) {
@@ -3765,22 +3940,27 @@ fn surface_or_probe(probe: bool, cached: Surf, use_cached: bool, p: vec3<f32>, f
             return cached;
         }
         let mode = u32(-cached.slope + 0.5);
-        return surface_rest(surface_layers(p, footprint, dist, geo_mip, vertex_n), p, footprint, dist, icy_v, mode, cached);
+        return surface_rest(surface_layers(p, footprint, dist, geo_mip, vertex_n), p, footprint, dist, icy_v, mode, cached, false);
     }
     if (probe) {
         let n = normalize(vertex_n);
         return Surf(vec3<f32>(0.4), 0.9, n, acos(clamp(n.y, -1.0, 1.0)), n, 1.0, vec3<f32>(0.0), 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, vec2<f32>(0.0), vec3<f32>(0.0), vec4<f32>(-1000.0), vec3<f32>(1.0), vec3<f32>(0.0), 1.0);
     }
-    return surface_photoreal(p, footprint, dist, geo_mip, vertex_n, icy_v);
+    return surface_rest(surface_layers(p, footprint, dist, geo_mip, vertex_n), p, footprint, dist, icy_v, 0u, no_surf(), defer_analytic);
 }
 
 // Debug views 78–89: one term of `surface_photoreal` switched off, for cost studies (the
-// shaded result is wrong; `do27_chase` times the pass).
+// shaded result is wrong; `partner_chase` times the pass).
 // 78 switches off every term the virtual texture's split mode caches (83, 86, 87, 88).
 // 90 switches the stochastic anti-tiling off (one tap per layer), 91 the height blend (plain band
 // weights), 92 both: the snow-tiling A/B (ADR-1428); both keep the rest of the shading.
+// Views 70–77 and 93–95 switch off one lighting term of `shade` and the shared entry points
+// (ADR-14127): 70 none (the full shader's baseline), 71 the irradiance probes, 72 the sky
+// irradiance map's ambient, 73 the mesh occluders, 74 the contact occlusion, 75 the sun's
+// specular lobe, 76 the sky reflection, 77 the local and extra directional lights, 93 the
+// cascade sun shadow, 94 the sunlit ground ahead of a sloped face, 95 the planet-shine fill.
 // Both tests are false for every other view, and the shared colour pass compiles them as
-// `false` (the `@cost-views` markers, `without_cost_views`) unless one of views 78–92 is on:
+// `false` (the `@cost-views` markers, `without_cost_views`) unless one of views 70–95 is on:
 // testing the view in every pixel's layer loop cost the terrain forward pass 0.026 ms on the
 // RTX 5090 (ADR-1491).
 fn cost_off(view: f32) -> bool {
@@ -3799,6 +3979,15 @@ fn ab_off(view: f32) -> bool {
     return cost_off(view) || (v > 91.5 && v < 92.5);
     // @cost-views-end
     // @cost-views-off return false;
+}
+
+// `engine_gi`, or no probe light while cost view 71 times the probes. A function, so `shade`
+// holds the result in a `let` (ADR-026: no struct-typed function-local `var`).
+fn engine_gi_unless_timed(frag: vec2<f32>, p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, eye: vec3<f32>, perceptual: f32) -> EngineGi {
+    if (cost_off(71.0)) {
+        return EngineGi(vec4<f32>(0.0), vec3<f32>(0.0), false);
+    }
+    return engine_gi(frag, p, n, v, eye, perceptual);
 }
 
 // The layer part of `surface_photoreal`: the shading normal at the footprint, the layer
@@ -3892,13 +4081,21 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
         wa = composed.a;
         wb = composed.b;
     }
+    // Detail fade distance (used for micro normals and crust; computed before Pass 1 so Pass 1
+    // skips height-texture reads completely when height blending is off, ADR-14360).
+    let fade = 1.0 - smoothstep01(
+        (dist - material.params1.x) / max(material.params1.y - material.params1.x, 1e-3),
+    );
+    let need_crust = material.relief.y > 0.0 && fade > 0.0;
     // A layer's height-blend key is its weight + hb·(h − ½) with h in 0..1, so a layer whose
     // highest possible key is under every other covering layer's lowest key by the blend
     // depth ends at weight 0 whatever its height: its height taps are skipped (exact; the
-    // crust term below weights the height by that 0 too).
+    // crust term below weights the height by that 0 too). When height blending is off
+    // (`!blend_on`), Pass 1 skips all height taps; Pass 2 samples `layer_height` only when
+    // `need_crust` is true, reusing Pass 2's stochastic state and gradients.
     let blend_on = max_hb > 0.001 && t_fl < 1.0;
-    var key_floor = -1e3;
     if (blend_on) {
+        var key_floor = -1e3;
         for (var i = 0; i < layer_count; i++) {
             let wi = pick_weight(wa, wb, i);
             if (wi > 0.0) {
@@ -3906,26 +4103,26 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
             }
         }
         key_floor -= mix(0.5, 0.12, max_hb);
-    }
-    for (var i = 0; i < layer_count; i++) {
-        let wi = pick_weight(wa, wb, i);
-        let slot = layers.slots[i];
-        let hb = clamp(slot.params2.y, 0.0, 1.0);
-        var hh = 0.5;
-        if (covered && wi > 0.0 && t_fl < 1.0 && wi + 0.5 * hb > key_floor) {
-            if (slot.params2.z > 0.5) {
-                let lod = footprint_lod(footprint, slot.params.w);
-                let st = stochastic_taps(in_world.xz, layer_cell(material.params0.z, slot.params.x));
-                hh = tri_sample(layer_height, st, slot.params.x, i, lod, aniso_grads_top(lod)).r;
-            } else if (hb > 0.0) {
-                // No height texture: procedural stand-in.
-                hh = fbm(in_world.xz * 0.35 + vec2<f32>(f32(i) * 17.13, f32(i) * -9.71));
+        for (var i = 0; i < layer_count; i++) {
+            let wi = pick_weight(wa, wb, i);
+            let slot = layers.slots[i];
+            let hb = clamp(slot.params2.y, 0.0, 1.0);
+            var hh = 0.5;
+            if (covered && wi > 0.0 && wi + 0.5 * hb > key_floor) {
+                if (slot.params2.z > 0.5) {
+                    let lod = footprint_lod(footprint, slot.params.w);
+                    let st = stochastic_taps(in_world.xz, layer_cell(material.params0.z, slot.params.x));
+                    hh = tri_sample(layer_height, st, slot.params.x, i, lod, aniso_grads_top(lod)).r;
+                } else if (hb > 0.0) {
+                    // No height texture: procedural stand-in.
+                    hh = fbm(in_world.xz * 0.35 + vec2<f32>(f32(i) * 17.13, f32(i) * -9.71));
+                }
             }
-        }
-        if (i < 4) {
-            ha = with_lane(ha, i, hh);
-        } else {
-            hbk = with_lane(hbk, i - 4, hh);
+            if (i < 4) {
+                ha = with_lane(ha, i, hh);
+            } else {
+                hbk = with_lane(hbk, i - 4, hh);
+            }
         }
     }
     // The two strongest band weights, renormalised (terrain budget, past the band). The third strongest
@@ -4028,13 +4225,10 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
         (slope - material.params1.z) / 0.25,
     );
 
-    let fade = 1.0 - smoothstep01(
-        (dist - material.params1.x) / max(material.params1.y - material.params1.x, 1e-3),
-    );
-
     // Pass 2: combine layer data (albedo, micro normal, triplanar sides). Micro normals
     // accumulate as a world-space slope vector `micro` (each plane's tangent XY mapped
     // to the world axes its UV follows), later projected onto the surface.
+    let orm_top = f32(textureNumLevels(layer_orm) - 1u);
     var micro = vec3<f32>(0.0);
     var ao_sum = 0.0;
     var ao_mean_sum = 0.0;
@@ -4049,7 +4243,19 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
         let lod = footprint_lod(footprint, slot.params.w);
         let g_top = aniso_grads_top(lod);
         let st = stochastic_taps(in_world.xz, layer_cell(material.params0.z, slot.params.x));
-        crust += pick_weight(ha, hbk, i) * wi;
+        if (need_crust) {
+            var hh = 0.5;
+            if (blend_on) {
+                hh = pick_weight(ha, hbk, i);
+            } else if (covered && t_fl < 1.0) {
+                if (slot.params2.z > 0.5) {
+                    hh = tri_sample(layer_height, st, slot.params.x, i, lod, g_top).r;
+                } else if (clamp(slot.params2.y, 0.0, 1.0) > 0.0) {
+                    hh = fbm(in_world.xz * 0.35 + vec2<f32>(f32(i) * 17.13, f32(i) * -9.71));
+                }
+            }
+            crust += hh * wi;
+        }
 
         var a_rgb = slot.albedo_roughness.rgb;
         // Top plane: texture U ↔ world X, V ↔ world Z.
@@ -4129,7 +4335,6 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
             let orm = tri_sample(layer_orm, st, slot.params.x, i, lod, g_top);
             ao = orm.r;
             rough = orm.g;
-            let orm_top = f32(textureNumLevels(layer_orm) - 1u);
             ao_mean = textureSampleLevel(layer_orm, material_samp, vec2<f32>(0.5), i, orm_top).r;
         }
 
@@ -4163,13 +4368,15 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
 
     // Crust: the blended layer height darkens the low texels (cracks, pits between
     // grains) — the self-occlusion of relief the normal map alone cannot show.
-    let crust_ao = clamp(0.62 + 0.76 * crust, 0.62, 1.0);
-    albedo *= mix(1.0, crust_ao, clamp(material.relief.y, 0.0, 1.0) * fade);
+    if (need_crust) {
+        let crust_ao = clamp(0.62 + 0.76 * crust, 0.62, 1.0);
+        albedo *= mix(1.0, crust_ao, clamp(material.relief.y, 0.0, 1.0) * fade);
+    }
     return SurfLayers(albedo, roughness, n_geo, slope, n_shade, indirect_ao, w_first3, orm_mean);
 }
 
 fn surface_photoreal(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, vertex_n: vec3<f32>, icy_v: f32) -> Surf {
-    return surface_rest(surface_layers(in_world, footprint, dist, geo_mip, vertex_n), in_world, footprint, dist, icy_v, 0u, no_surf());
+    return surface_rest(surface_layers(in_world, footprint, dist, geo_mip, vertex_n), in_world, footprint, dist, icy_v, 0u, no_surf(), false);
 }
 
 // Layer of macro tile `flat_i` in the resident tile array, or -1 when the tile is not
@@ -4202,9 +4409,9 @@ fn macro_lane(q: vec4<u32>, i: u32) -> u32 {
 // the cliff relief's normal gradient, the heightfield sun occlusion, the cavity, the
 // horizon (its per-sector slopes; the sky term is finished with this pixel's normal) and the
 // bounce. 2 (relief) also the strata and talus albedo factor and the fractured-rock normal
-// gradient. Measured on the DO27 plates, those terms reconstruct from texels; the layers and
+// gradient. Measured on the partner game plates, those terms reconstruct from texels; the layers and
 // the mid relief (with its speckle) carry the pixel-scale detail and stay per pixel.
-fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32, icy_v: f32, pre_mode: u32, pre: Surf) -> Surf {
+fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32, icy_v: f32, pre_mode: u32, pre: Surf, defer_analytic: bool) -> Surf {
     let pre_on = pre_mode > 0u;
     let pre_relief = pre_mode > 1u;
     var albedo = lay.albedo;
@@ -4249,7 +4456,7 @@ fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32,
         n_shade = normalize(n_shade + vec3<f32>(mid.slope.x, 0.0, mid.slope.y) * mid_s);
         // Tone around the layer's own albedo, mean-preserving: darker regolith in the
         // hollows and wind-scoured brighter crust on the rises; on cool (icy) ground also
-        // 30–60 m regolith and frost patches. DO27's cooked layers carry their own
+        // 30–60 m regolith and frost patches. A partner game's cooked layers carry their own
         // regolith, so a one-sided darkening dimmed their ground ~10 %.
         let cool_g = smoothstep01((albedo.b / max(albedo.r, 1e-4) - 0.72) / 0.13);
         let patch_s = clamp((fbm(in_world.xz / 31.0 + vec2<f32>(11.0, -3.0)) - 0.5) / 0.12, -1.0, 1.0);
@@ -4496,16 +4703,18 @@ fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32,
     }
     if (pre_on) {
         cavity = pre.cavity;
-    } else if (!cost_off(87.0)) {
+    } else if (!defer_analytic && !cost_off(87.0)) {
         cavity = height_cavity(in_world.xz, in_world.y, footprint, clamp(material.relief.y, 0.0, 1.0));
     }
+    // Save the pre-macro shading normal for deferred horizon evaluation in `shade`.
+    deferred_horizon_n = n_shade;
     // Canyon-scale sky occlusion of the hemisphere sky term (shared path, within 2 km).
     if (pre_on) {
         // The sky fraction with this pixel's own normal over the cached horizon.
         horizon_slopes = pre.horizon_slopes;
         horizon_sky = clamp(dot(horizon_open(horizon_slopes, n_shade), vec4<f32>(0.25)) / 0.9, 0.0, 1.0);
         terrain_bounce = pre.terrain_bounce;
-    } else if (frame.ground_ambient.w > 0.5 && dist < 2000.0 && !cost_off(88.0)) {
+    } else if (!defer_analytic && frame.ground_ambient.w > 0.5 && dist < 2000.0 && !cost_off(88.0)) {
         let hb = horizon_sky_and_bounce(in_world, footprint, n_shade, to_sun);
         // (Weighting the sectors by the sky map's irradiance toward each changed nothing
         // measurable against the path tracer: the cosine-convolved map is too smooth.)
@@ -4556,7 +4765,7 @@ fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32,
             macro_n = layer_tap(macro_coarse_normal, uv_m, 0, lod_m, g_m, no_rot);
         }
         let mstr = clamp(material.params0.w, 0.0, 1.0);
-        // The macro map is a relative tint around the layers' authored albedo (DO27:
+        // The macro map is a relative tint around the layers' authored albedo (a partner game:
         // "macro_albedo cropped to the map and normalised"): divide by its whole-map mean
         // (the coarse map's last mip). Multiplying the raw macro albedo in (mean ≈ 0.29 /
         // 0.15 / 0.08 on Switchbacks) printed the ground 3–4× under its reflectance.
@@ -4579,7 +4788,7 @@ fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32,
     // `terrain_bounce` here — the virtual texture caches it with the rest of the bounce.
     // Without it a wall above a shadowed ice floor saw a black floor (Europa's trench walls
     // at 0.28x the path tracer's indirect light).
-    if (!pre_on && frame.output_mode.w > 0.0) {
+    if (!pre_on && !defer_analytic && frame.output_mode.w > 0.0) {
         let ground_view = clamp(0.5 - 0.5 * n_shade.y, 0.0, 1.0);
         terrain_bounce += ground_bounce * ground_view * luma3(min(albedo, vec3<f32>(0.95)));
     }
@@ -4751,11 +4960,14 @@ fn vt_lookup(in: VOut) -> VtHit {
     let footprint = max(length(dx), length(dy));
     let tri = cross(dy, dx);
     let ny = abs(tri.y) / max(length(tri), 1e-20);
-    // Debug views bypass it, except its own (96) and the surface-term switches (78–89).
-    let probe_view = frame.ambient_debug.a > 77.5 && frame.ambient_debug.a < 92.5;
+    // Debug views bypass it, except its own (96) and the cost views (70–95).
+    // @debug-views-begin
+    let probe_view = frame.ambient_debug.a > 69.5 && frame.ambient_debug.a < 95.5;
     if (vt.info.w < 0.5 || material.params0.x < 0.5 || (frame.ambient_debug.a > 0.5 && !vt_geo_debug() && !probe_view)) {
         return VtHit(no_surf(), false);
     }
+    // @debug-views-end
+    // @debug-views-off if (vt.info.w < 0.5 || material.params0.x < 0.5) { return VtHit(no_surf(), false); }
     let lod_count = u32(vt.info.x);
     let lod_f = log2(max(footprint * ny, 1e-9) / (vt.dims.x * vt.view.x));
     let dist = distance(frame.camera_pos_time.xyz, p);
@@ -4853,7 +5065,10 @@ fn vt_lookup(in: VOut) -> VtHit {
 // Debug view 96: the bake stores its rebuilt geometry (`vt_geo`) in atlas B, and VT-served
 // pixels show how far it is from what the rasteriser interpolated (`vt_geo_error`).
 fn vt_geo_debug() -> bool {
+    // @debug-views-begin
     return frame.ambient_debug.a > 95.5 && frame.ambient_debug.a < 96.5;
+    // @debug-views-end
+    // @debug-views-off return false;
 }
 
 // Debug view 96: the bake's geometry against this pixel's (see the colours below); black
@@ -5376,7 +5591,7 @@ fn fill_horizon_march(p: vec3<f32>, to_fill: vec3<f32>, footprint: f32) -> f32 {
 // `occluders`: the large-mesh proxies apply (the shared pass; a constant per entry, so the private
 // entry compiles without the term: Mesa 26.1's lavapipe (LLVM 19) crashes running `fs_main`
 // with it, even when only the count is read).
-fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_cached: bool, occluders: bool) -> vec4<f32> {
+fn shade(in: VOut, shadow: f32, ssao: f32, rn: vec3<f32>, cloud_sun: f32, cached: Surf, use_cached: bool, occluders: bool) -> vec4<f32> {
     // The terrain is read and shaded at the heightfield point under the pixel (`base`):
     // cliff relief moves the drawn surface (`in.world`; shadows and depth use it), and its
     // effect on the shading is the normal from the relief's gradient (`cliff_relief`).
@@ -5410,12 +5625,16 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     // Whole-texture mean of that ORM occlusion (the layers' last mip, blended like it): what
     // the texture's AO costs a flat surface on average.
     var orm_mean = 1.0;
-    // Baked heightfield AO from the macro map's alpha (DO27: cavity AO over 2–30 m), kept
+    // Baked heightfield AO from the macro map's alpha (a partner game: cavity AO over 2–30 m), kept
     // apart from the layers' texture-scale ORM occlusion in `indirect_ao`.
     var macro_ao = 1.0;
     var sparkle = 0.0;
     var footprint_px = 1.0;
     var weather_footprint_px = 1.0;
+    var dist_px = 0.0;
+    var surf_albedo = vec3<f32>(0.0);
+    var surf_n_shade = n_geo;
+    var defer_analytic = false;
     // Near-field detail outputs: micro self-shadow toward the sun, frost (glint density).
     var micro_shadow = 1.0;
     var frost = 0.0;
@@ -5434,28 +5653,37 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         let footprint = pixel_footprint(in_world);
         footprint_px = footprint;
         weather_footprint_px = footprint;
+        dist_px = distance(frame.camera_pos_time.xyz, in_world);
         // Under the cascade's full shadow the relief march is moot (`relief_sun_hidden`).
+        // @debug-views-begin
         relief_sun_hidden = shadow <= 0.0 && frame.ambient_debug.a < 0.5;
         // Debug 98: the surface-cost probe. A flat grey surface in place of
         // `surface_photoreal` measures what caching the surface (terrain virtual texture)
         // can save at most.
         let probe = frame.ambient_debug.a > 97.5 && frame.ambient_debug.a < 98.5;
+        // @debug-views-end
+        // @debug-views-off relief_sun_hidden = shadow <= 0.0;
+        // @debug-views-off let probe = false;
+        defer_analytic = occluders && !use_cached && !probe;
         let sf = surface_or_probe(
             probe,
             cached,
             use_cached,
             in_world,
             footprint,
-            distance(frame.camera_pos_time.xyz, in_world),
+            dist_px,
             in.geo_mip,
             in.normal,
             in.cliff.x,
+            defer_analytic,
         );
         albedo = sf.albedo;
+        surf_albedo = sf.albedo;
         roughness = sf.roughness;
         n_geo = sf.n_geo;
         slope = sf.slope;
         n_shade = sf.n_shade;
+        surf_n_shade = sf.n_shade;
         cavity = sf.cavity;
         w_first3 = sf.w_first3;
         relief_shadow = sf.relief_shadow;
@@ -5631,78 +5859,35 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     // Lighting, `regia_render::forward` convention: π-normalised Lambert diffuse of the
     // EV100-exposed sun radiance plus the sky ambient. The missing 1/π in earlier rounds
     // blew sun-lit ground past AgX's shoulder to flat white.
-    let n = normalize(n_shade);
+    // The underside faces down: the heightfield's shading normal, reversed.
+    var n = normalize(n_shade);
+    if (underside_pass) {
+        n = -n;
+    }
+    let n_light = select(normalize(n_geo), -normalize(n_geo), underside_pass);
     let sun_dir = normalize(frame.sun_dir_wetness.xyz);
     let ndl = max(dot(n, sun_dir), 0.0);
     let sun_radiance = frame.sun_color_exposure.rgb * frame.sun_color_exposure.a;
     // `shadow` is the private sun map (`fs_main`) or the engine CSM (`fs_shared`); the
     // photoreal path adds the heightfield's own self-shadowing.
-    let sun_vis = min(shadow, relief_shadow) * micro_shadow;
+    // The underside lies under the ground the sun lights: no sun reaches it.
+    let sun_vis = select(min(shadow, relief_shadow) * micro_shadow, 0.0, underside_pass);
     // @ground-look-begin
     if (material.winter2.z > 0.0 && material.params0.x >= 0.5) {
         colour = hoarfrost(colour, in_world, n_geo, sun_vis * smoothstep(0.0, 0.2, ndl));
         roughness = mix(roughness, 0.95, 0.5 * material.winter2.z * (1.0 - sun_vis));
     }
     // @ground-look-end
-    // Sky light: the hemisphere sky/ground model on the shared path (`SkyAmbient`), the
-    // legacy sky-visibility ambient otherwise.
-    var ambient = frame.ambient_debug.rgb * sky_visibility;
-    if (frame.ground_ambient.w > 0.5) {
-        let up = 0.5 + 0.5 * n.y;
-        ambient = frame.ambient_debug.rgb * up * horizon_sky + frame.ground_ambient.rgb * (1.0 - up);
-    }
-    // With the engine's irradiance map the sky light is directional, exactly as on a mesh
-    // of this normal: a slope toward a low sun sees the bright circumsolar sky, one away
-    // from it less (the uniform dome above gave both the same, and DO27's road and pad
-    // meshes printed up to 1.7x the ground they lie on).
-    if (frame.output_mode.w > 0.0) {
-        let k_map = frame.output_mode.w;
-        let e_n = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(n), 0.0).rgb * k_map;
-        // The map's lower hemisphere is an infinite, sunlit ground of the planet's albedo
-        // (`environment_radiance`): its radiance is what a down-facing normal receives, and a
-        // normal n takes it through the (1 − n.y)/2 view factor. Split it off: the sky part
-        // keeps the canyon occlusion below; the ground part becomes the ground this point
-        // actually sees — its own layer albedo, lit by the sun only where the ground is
-        // sunlit (`ground_sun`: the cascades 8 m out in front of the face, so a wall's foot in
-        // its own shadow and a shadowed canyon floor light it with sky alone) plus the sky.
-        // The sunlit walls above
-        // the horizon are the bounce term's (no double counting: that is the upper
-        // hemisphere). The path tracer put real-time GI in canyon shadow at 1.56× with the
-        // bounce off (switchbacks_wide), mostly this sunlit-ground light on shadowed slopes.
-        let l_ground_map = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(vec3<f32>(0.0, -1.0, 0.0)), 0.0).rgb * k_map;
-        let e_up = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(vec3<f32>(0.0, 1.0, 0.0)), 0.0).rgb * k_map;
-        let ground_view = clamp(0.5 - 0.5 * n.y, 0.0, 1.0);
-        let sky_part = max(e_n - l_ground_map * ground_view, vec3<f32>(0.0));
-        let ground_lit = sun_radiance * max(sun_dir.y, 0.0) * INV_PI * ground_sun;
-        // The ground is lit by more than the sun and the open sky: by the planet-shine fill,
-        // and by the sunlit walls around it (in `terrain_bounce`: `surface_rest`). Without
-        // them a wall above a shadowed ice floor saw a black floor (Europa's trench walls at
-        // 0.28x the path tracer's indirect light).
-        var ground_fill = vec3<f32>(0.0);
-        if (frame.fill_dir.w > 0.5) {
-            ground_fill = frame.fill_color.rgb * max(normalize(frame.fill_dir.xyz).y, 0.0) * INV_PI;
-        }
-        let l_ground = min(colour, vec3<f32>(0.95)) * (ground_lit + e_up * horizon_sky + ground_fill);
-        // Canyon walls hide part of the sky from up-facing ground (`horizon_sky_and_bounce`;
-        // 1 on open ground, so a slab on open terrain still matches a mesh).
-        // Under a dusty sky the horizon also hides the circumsolar glow on slopes and walls
-        // (`sky_excess_hidden`); gentle ground keeps the isotropic estimate, as the wall
-        // bounce keeps the horizontal receiver's factor there (`horizon_sky_and_bounce`).
-        let sky_seen = sky_part * mix(1.0, horizon_sky, 0.5 + 0.5 * n.y);
-        let wall_w = clamp((0.75 - n.y) / 0.2, 0.0, 1.0);
-        var hidden = vec3<f32>(0.0);
-        if (wall_w > 0.0) {
-            hidden = sky_excess_hidden(horizon_slopes, n, k_map, 0.5 * l_ground_map) * wall_w;
-        }
-        ambient = max(sky_seen - hidden, vec3<f32>(0.0)) + l_ground * ground_view;
-    }
+    // Debug view id for plain views 1–17 (0 when debug views are stripped, ADR-14360).
+    // @debug-views-begin
+    let dbg = select(frame.ambient_debug.a, 0.0, frame.ambient_debug.a > 20.0);
+    // @debug-views-end
+    // @debug-views-off let dbg = 0.0;
     // The engine's irradiance probes (shared path, when the frame runs them) trace the sky,
-    // the terrain and the meshes: where they cover this point they replace the sky and
-    // ground term (its canyon occlusion included) and the sunlit-wall bounce estimate below.
-    var bounce_weight = 1.0;
-    // The specular lobe of the sky reflection below (its roughness, as the reflection's BRDF
-    // table reads it).
-    let probe = engine_gi(
+    // the terrain and the meshes: where they cover this point completely (`probe_gi.a >= 1`)
+    // they replace the analytic sky, ground-sun, cavity and canyon-horizon terms, so we run
+    // the probe lookup first and skip those analytic terms when nothing reads them (ADR-14360).
+    let probe = engine_gi_unless_timed(
         in.position.xy,
         in.world,
         n,
@@ -5711,25 +5896,83 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         clamp(roughness, 0.0, 1.0),
     );
     let probe_gi = probe.diffuse;
-    if (probe_gi.a > 0.0) {
-        ambient = mix(ambient, probe_gi.rgb, probe_gi.a);
-        bounce_weight = 1.0 - probe_gi.a;
-        // Under the probes the layers' ORM occlusion only redistributes light within the
-        // texture (crevices darker, crests up to the probe irradiance): divided by its own
-        // whole-texture mean. The probes already carry the occlusion of the geometry they trace,
-        // and a texture's mean AO is no geometry: DO27's dune sand (an aerial scan, 16-64 m
-        // tiles) averages 0.36, which printed every close-up floor at 0.6x its irradiance
-        // (Depth 0.48x the path tracer on the Earth-sky close-up). The
-        // analytic terms keep the plain AO (their ambient is calibrated with it).
-        let orm_rel = min(indirect_ao / max(orm_mean, 0.05), 1.0);
-        indirect_ao = mix(indirect_ao, orm_rel, probe_gi.a);
+    let need_analytic = probe_gi.a < 0.99999 || frame.fill_dir.w > 0.5 || dbg > 0.5;
+    if (defer_analytic && need_analytic) {
+        if (!cost_off(87.0)) {
+            cavity = height_cavity(in_world.xz, in_world.y, footprint_px, clamp(material.relief.y, 0.0, 1.0));
+        }
+        if (frame.ground_ambient.w > 0.5 && dist_px < 2000.0 && !cost_off(88.0)) {
+            let hb = horizon_sky_and_bounce(in_world, footprint_px, deferred_horizon_n, sun_dir);
+            horizon_sky = clamp(dot(hb.open, vec4<f32>(0.25)) / 0.9, 0.0, 1.0);
+            terrain_bounce = hb.bounce * clamp(material.rock.z, 0.0, 2.0);
+            let ground_bounce = hb.bounce_up * clamp(material.rock.z, 0.0, 2.0);
+            horizon_slopes = hb.slopes;
+            if (frame.output_mode.w > 0.0) {
+                let ground_view = clamp(0.5 - 0.5 * surf_n_shade.y, 0.0, 1.0);
+                terrain_bounce += ground_bounce * ground_view * luma3(min(surf_albedo, vec3<f32>(0.95)));
+            }
+        }
+    }
+    var ambient = vec3<f32>(0.0);
+    var bounce_weight = 1.0;
+    if (need_analytic) {
+        // Sky light: the hemisphere sky/ground model on the shared path (`SkyAmbient`), the
+        // legacy sky-visibility ambient otherwise.
+        ambient = frame.ambient_debug.rgb * sky_visibility;
+        if (frame.ground_ambient.w > 0.5) {
+            let up = 0.5 + 0.5 * n.y;
+            ambient = frame.ambient_debug.rgb * up * horizon_sky + frame.ground_ambient.rgb * (1.0 - up);
+        }
+        // With the engine's irradiance map the sky light is directional, exactly as on a mesh
+        // of this normal: a slope toward a low sun sees the bright circumsolar sky, one away
+        // from it less.
+        if (frame.output_mode.w > 0.0 && !cost_off(72.0)) {
+            let ground_sun = deferred_ground_sun(in_world.xz, rn, cloud_sun, shadow);
+            let k_map = frame.output_mode.w;
+            let e_n = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(n), 0.0).rgb * k_map;
+            let l_ground_map = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(vec3<f32>(0.0, -1.0, 0.0)), 0.0).rgb * k_map;
+            let e_up = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(vec3<f32>(0.0, 1.0, 0.0)), 0.0).rgb * k_map;
+            let ground_view = clamp(0.5 - 0.5 * n.y, 0.0, 1.0);
+            let sky_part = max(e_n - l_ground_map * ground_view, vec3<f32>(0.0));
+            let ground_lit = sun_radiance * max(sun_dir.y, 0.0) * INV_PI * ground_sun;
+            var ground_fill = vec3<f32>(0.0);
+            if (frame.fill_dir.w > 0.5) {
+                ground_fill = frame.fill_color.rgb * max(normalize(frame.fill_dir.xyz).y, 0.0) * INV_PI;
+            }
+            let l_ground = min(colour, vec3<f32>(0.95)) * (ground_lit + e_up * horizon_sky + ground_fill);
+            let sky_seen = sky_part * mix(1.0, horizon_sky, 0.5 + 0.5 * n.y);
+            let wall_w = clamp((0.75 - n.y) / 0.2, 0.0, 1.0);
+            var hidden = vec3<f32>(0.0);
+            if (wall_w > 0.0) {
+                hidden = sky_excess_hidden(horizon_slopes, n, k_map, 0.5 * l_ground_map) * wall_w;
+            }
+            ambient = max(sky_seen - hidden, vec3<f32>(0.0)) + l_ground * ground_view;
+        }
+        // A cave roof sees the cave, not the sky dome or the sunlit ground: only the irradiance
+        // probes (below) and the local lights light it.
+        if (underside_pass) {
+            ambient = vec3<f32>(0.0);
+        }
+        if (probe_gi.a > 0.0) {
+            ambient = mix(ambient, probe_gi.rgb, probe_gi.a);
+            bounce_weight = 1.0 - probe_gi.a;
+            let orm_rel = min(indirect_ao / max(orm_mean, 0.05), 1.0);
+            indirect_ao = mix(indirect_ao, orm_rel, probe_gi.a);
+        }
+    } else {
+        ambient = probe_gi.rgb;
+        bounce_weight = 0.0;
+        indirect_ao = min(indirect_ao / max(orm_mean, 0.05), 1.0);
+    }
+    if (underside_pass) {
+        bounce_weight = 0.0;
     }
     // A parked hull or crate (`MeshOccluderBlock`): its faces replace the sky they hide (its
     // bounce onto this ground and the darkening under it), and it shadows the fill. Where the
     // irradiance probes cover this point they already trace the meshes, so the box term only
     // fills the rest (`1 − probe_gi.a`) and the hull is not counted twice.
     var occ_fill = 1.0;
-    if (occluders && mesh_occ.header.x > 0.5) {
+    if (occluders && !underside_pass && mesh_occ.header.x > 0.5 && !cost_off(73.0) && (probe_gi.a < 0.99999 || frame.fill_dir.w > 0.5)) {
         let o = mesh_occluder_light(in.world, n, true);
         ambient = max(ambient + o.delta * (1.0 - probe_gi.a), vec3<f32>(0.0));
         occ_fill = o.fill_vis;
@@ -5738,32 +5981,28 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     // meshes (1 on the private path and without SSAO); the analytic rock pool adds to it.
     // Contact grounding: rocks sit in a soft pool — less sky, a little less sun (the crease the
     // shadow map is too coarse to resolve), and a darker, dustier ground right at the base.
-    let occ = contact_occlusion(in_world.xz);
+    var occ = 0.0;
+    if (!cost_off(74.0)) {
+        occ = contact_occlusion(in_world.xz);
+    }
     colour *= 1.0 - contact.strength.z * occ;
-    // Sky visibility of the indirect light. The heightfield cavity, the baked macro AO and the
-    // screen-space AO all estimate the same occlusion over overlapping ranges (cavity: the
-    // footprint ×8; DO27's macro AO: 2–30 m; SSAO: the near screen neighbourhood), so they
-    // combine by min — their product counted one crease two or three times (look-r2 round
-    // 10: switchbacks_close's shadows printed at 0.57× the path tracer). The layers' ORM
-    // occlusion is texture-scale and multiplies. Multi-bounce (Jimenez et al. 2016): light
-    // that enters a crease bounces off its bright walls, so occlusion on a high-albedo
-    // surface removes less light than the visibility alone says. SSAO joins the min after
-    // that mapping: its strength was tuned by eye on the final contact shade, so it is not
-    // lifted a second time.
-    let vis = min(
-        multi_bounce_ao(min(cavity, macro_ao) * indirect_ao, colour),
-        vec3<f32>(ssao * indirect_ao),
-    );
-    // The irradiance probes trace the heightfield itself, so the light they hand this point
-    // already lacks the sky and walls its relief hides: the heightfield cavity and the baked
-    // macro AO (relief occlusion over 2–30 m) are not applied to it a second time. The probe
-    // share keeps the texture-scale ORM occlusion and the screen-space AO, as a mesh under the
-    // probes does (`lab_forward.wgsl`: its probe light takes only its own AO and the SSAO).
-    // Stacking both printed Mars's shaded canyon walls at 0.65× the path tracer (ADR-169).
-    var ambient_vis = vis;
-    if (probe_gi.a > 0.0) {
-        let probe_vis = min(multi_bounce_ao(indirect_ao, colour), vec3<f32>(ssao * indirect_ao));
-        ambient_vis = mix(vis, probe_vis, probe_gi.a);
+    // Sky visibility of the indirect light. Under full probe coverage (and without planet-shine
+    // fill or debug views) only `probe_vis` is needed, avoiding the second multi-bounce evaluation.
+    var vis = vec3<f32>(1.0);
+    var ambient_vis = vec3<f32>(1.0);
+    if (need_analytic) {
+        vis = min(
+            multi_bounce_ao(min(cavity, macro_ao) * indirect_ao, colour),
+            vec3<f32>(ssao * indirect_ao),
+        );
+        ambient_vis = vis;
+        if (probe_gi.a > 0.0) {
+            let probe_vis = min(multi_bounce_ao(indirect_ao, colour), vec3<f32>(ssao * indirect_ao));
+            ambient_vis = mix(vis, probe_vis, probe_gi.a);
+        }
+    } else {
+        ambient_vis = min(multi_bounce_ao(indirect_ao, colour), vec3<f32>(ssao * indirect_ao));
+        vis = ambient_vis;
     }
     var lit = colour
         * (sun_radiance * ndl * sun_vis * INV_PI * (1.0 - contact.strength.y * occ)
@@ -5773,9 +6012,12 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
             // this albedo), reflected by this surface (× `colour` outside the bracket).
             + min(colour, vec3<f32>(0.95)) * sun_radiance * terrain_bounce * bounce_weight * INV_PI * vis);
     // Planet-shine (Jupiter-shine): a Lambert fill from the sky body, hidden where the terrain
-    // horizon toward it rises above it (`fill_horizon_march`, `fill_horizon_vis`).
+    // horizon toward it rises above it (`fill_horizon_march`, `fill_horizon_vis`). The sky body
+    // lies above the ground like the sun, so none of it reaches the underside: the reversed
+    // normal faces a grazing body on a sloped roof, and the horizon march fades the fill over
+    // 0.13 rad past the horizon rather than cutting it there (no march at all beyond 2 km).
     var fill_horizon = 1.0;
-    if (frame.fill_dir.w > 0.5) {
+    if (frame.fill_dir.w > 0.5 && !underside_pass && !cost_off(95.0)) {
         // Steep faces march toward the body (nine loads), where the fill lights them; gentle
         // ground (most of the screen) reads the four horizon sectors it already has.
         if (horizon_slopes.x >= -999.0 && dot(n, normalize(frame.fill_dir.xyz)) > 0.0) {
@@ -5826,7 +6068,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         let rough = specular_aa_roughness(spec_perceptual, dpdx(n), dpdy(n));
         spec_perceptual = rough;
         // In full shadow the sun's lobe adds nothing (and costs the glint hash).
-        if (sun_vis > 0.0) {
+        if (sun_vis > 0.0 && !cost_off(75.0)) {
             var spec = specular_ggx(n, view_dir, sun_dir, rough, 0.03);
             if (sparkle > 0.0) {
                 spec += sparkle * glint(in_world, n, view_dir, sun_dir, footprint_px, 0.06 + 0.16 * frost);
@@ -5840,7 +6082,8 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         let half_dir = normalize(view_dir + sun_dir);
         let exponent = mix(96.0, 16.0, clamp(roughness, 0.0, 1.0));
         let specular = pow(max(dot(n, half_dir), 0.0), exponent);
-        lit += sun_radiance * INV_PI * specular * shadow * (0.03 + 0.5 * wetness) * (1.0 - roughness * 0.5);
+        lit += sun_radiance * INV_PI * specular * select(shadow, 0.0, underside_pass) * (0.03 + 0.5 * wetness)
+            * (1.0 - roughness * 0.5);
     }
     // Sky reflection: the F0 part of the mesh path's split-sum weight (F0·A from the
     // engine's table) on the sky about the normal, faded by N·V. Near normal incidence this
@@ -5852,7 +6095,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     // Kept for the stochastic-SSR surface code: the weight and radiance a traced hit replaces.
     var sky_weight = 0.0;
     var sky_spec = vec3<f32>(0.0);
-    if (frame.output_mode.w > 0.0) {
+    if (frame.output_mode.w > 0.0 && !cost_off(76.0)) {
         let no_v = max(dot(n, view_dir), 1e-3);
         // Clamped half a texel in from the edges: the sampler repeats in u for the sky map.
         let uv = clamp(vec2<f32>(no_v, clamp(roughness, 0.0, 1.0)), vec2<f32>(0.01), vec2<f32>(0.99));
@@ -5874,12 +6117,12 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     // this albedo, roughness and normal takes here, with the local lights' shadows. The drawn surface
     // (`in.world`, relief included) is what the
     // froxels and the shadow atlas see; the heightfield normal offsets the shadow lookup.
-    if (engine_local_lights_on()) {
+    if (engine_local_lights_on() && !cost_off(77.0)) {
         lit += engine_local_lights(
             in.position.xy,
             in.world,
             n,
-            normalize(n_geo),
+            n_light,
             normalize(frame.camera_pos_time.xyz - in.world),
             colour,
             vec3<f32>(0.03),
@@ -5888,10 +6131,12 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     }
     // The frame's extra directional lights (ADR-7254, shadowed by their cascades: ADR-10214; 0
     // without any).
-    lit += extra_lights_direct(in.world, normalize(n_geo), n, view_dir, colour, spec_perceptual, 0.03);
+    if (!cost_off(77.0)) {
+        lit += extra_lights_direct(in.world, n_light, n, view_dir, colour, spec_perceptual, 0.03);
+    }
 
+    // @debug-views-begin
     // Debug views 1–17 (`TerrainFrame::debug_view`); 98 is the surface-cost probe (no view).
-    let dbg = select(frame.ambient_debug.a, 0.0, frame.ambient_debug.a > 20.0);
     // Debug views print raw values; on the shared HDR target they are scaled so 1 prints
     // like a white Lambert surface in full sun (the frame's exposure applies after).
     let dbg_k = select(1.0, max(luma3(sun_radiance) * INV_PI, 1e-6), frame.output_mode.x > 0.5);
@@ -5990,6 +6235,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         let hue = fract(in.level * 0.61803);
         lit = mix(lit, vec3<f32>(hue, 1.0 - hue, fract(hue + 0.5)), 0.7);
     }
+    // @debug-views-end
 
     // Shared HDR target: scene radiance, roughness in alpha. Post applies exposure
     // once. Height fog uses the same integral as `apply_height_fog`; inscatter is
@@ -6111,7 +6357,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     let sun = sample_sun_shadow(in.world, rn);
-    return shade(in, sun, 1.0, sun, no_surf(), false, false);
+    return shade(in, sun, 1.0, rn, 1.0, no_surf(), false, false);
 }
 
 // The engine SSAO at this pixel (1 without SSAO).
@@ -6128,7 +6374,10 @@ fn shared_ssao(in: VOut) -> f32 {
 
 // Debug views 12 and 13 of the shared pass (`shared_debug_on` says whether one is selected).
 fn shared_debug_on() -> bool {
+    // @debug-views-begin
     return frame.ambient_debug.a > 11.5 && frame.ambient_debug.a < 13.5;
+    // @debug-views-end
+    // @debug-views-off return false;
 }
 
 fn shared_debug(in: VOut) -> vec4<f32> {
@@ -6154,7 +6403,7 @@ fn shared_debug(in: VOut) -> vec4<f32> {
 fn ground_sun_ahead(base_xz: vec2<f32>, rn: vec3<f32>) -> f32 {
     var ground_sun = 1.0;
     let nh = vec2<f32>(rn.x, rn.z);
-    if (dot(nh, nh) > 0.01) {
+    if (dot(nh, nh) > 0.01 && !cost_off(94.0)) {
         let dir = normalize(nh);
         // Written out (no loop over a vector of reaches): a runtime index into a function-local
         // vector is spilled to memory (and loses the device on Mali, `shader_rules`).
@@ -6180,6 +6429,9 @@ fn ground_sun_tap(xz: vec2<f32>) -> f32 {
 // when the frame has one (`engine_csm.screen.w`) and the cloud layer's transmittance along the
 // sun when the frame has a cloud map (`cloud_sun`: `shared_cloud_sun`, ADR-320).
 fn shared_sun_shadow(in: VOut, rn: vec3<f32>, cloud_sun: f32) -> f32 {
+    if (cost_off(93.0)) {
+        return 1.0;
+    }
     var sun_shadow = sample_engine_csm(in.world, rn);
     if (engine_csm.screen.w > 0.5) {
         let cs_dims = vec2<f32>(textureDimensions(engine_contact));
@@ -6706,14 +6958,16 @@ fn fs_shared(in: VOut) -> @location(0) vec4<f32> {
     } else {
         let rn = receiver_normal(in);
         let cloud_sun = shared_cloud_sun(in);
-        let ground_sun = shared_ground_sun(in.base.xz, rn, cloud_sun);
         // @surface-weather-begin
         weather_exposure = terrain_weather_exposure(in.base, rn);
         // @surface-weather-end
         haze_sun_lit = shared_haze_sun(in.world);
-        c = shade(in, shared_sun_shadow(in, rn, cloud_sun), ssao, ground_sun, no_surf(), false, true);
+        c = shade(in, shared_sun_shadow(in, rn, cloud_sun), ssao, rn, cloud_sun, no_surf(), false, true);
     }
     if (hole_cut && in_hole(in.base.xz, in.ref_xz)) {
+        discard;
+    }
+    if (underside_pass && !underside_kept(in.base.xz, in.ref_xz)) {
         discard;
     }
     return c;
@@ -6736,12 +6990,11 @@ fn fs_shared_vt(in: VOut) -> @location(0) vec4<f32> {
     }
     let rn = receiver_normal(in);
     let cloud_sun = shared_cloud_sun(in);
-    let ground_sun = shared_ground_sun(in.base.xz, rn, cloud_sun);
     // @surface-weather-begin
     weather_exposure = terrain_weather_exposure(in.base, rn);
     // @surface-weather-end
     haze_sun_lit = shared_haze_sun(in.world);
-    return shade(in, shared_sun_shadow(in, rn, cloud_sun), ssao, ground_sun, hit.surf, hit.hit, true);
+    return shade(in, shared_sun_shadow(in, rn, cloud_sun), ssao, rn, cloud_sun, hit.surf, hit.hit, true);
 }
 
 // Decal receiver: layer 0 and the same footprint normal the colour pass shades with.

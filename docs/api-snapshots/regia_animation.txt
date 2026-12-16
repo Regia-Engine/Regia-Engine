@@ -496,11 +496,14 @@ EvalContext.root_motion	pub root_motion: (Vec3, Quat)
 EvalContext.skeleton	pub skeleton: &'a Skeleton
 EvalContext.socket_targets	pub socket_targets: &'a HashMap<(Entity, String), Vec3>
 EvalContext.state_events	pub state_events: Vec<StateEvent>
+EvalContext.window_events	pub window_events: Vec<FiredWindow>
 EvalContext::finish	impl<'a> EvalContext<'a>: pub fn finish(mut self) -> FinishedEval
 EvalContext::new	impl<'a> EvalContext<'a>: pub fn new(_: &'a Skeleton, _: &'a ClipLibrary, _: &'a ParameterSet, _: f32, _: Entity, _: &'a HashMap<(Entity, String), Vec3>, _: Vec<Pose>) -> Self
+EvalContext::take_notify_windows	impl<'a> EvalContext<'a>: pub fn take_notify_windows(&mut self) -> NotifyWindowTracker
 EvalContext::take_reuse	impl<'a> EvalContext<'a>: pub fn take_reuse(&mut self) -> EvalReuse
 EvalContext::take_sync_state	impl<'a> EvalContext<'a>: pub fn take_sync_state(&mut self) -> SyncGroups
 EvalContext::with_eval_scratch	impl<'a> EvalContext<'a>: pub fn with_eval_scratch(mut self, _: Vec<(String, f32)>, _: Vec<(String, f32)>, _: Vec<(u32, u32, f32)>, _: Vec<Vec<(u32, f32)>>, _: Vec<Vec<((u32, u32), f32)>>, _: Vec<Mat4>) -> Self
+EvalContext::with_notify_windows	impl<'a> EvalContext<'a>: pub fn with_notify_windows(mut self, _: NotifyWindowTracker) -> Self
 EvalContext::with_reuse	impl<'a> EvalContext<'a>: pub fn with_reuse(mut self, _: EvalReuse) -> Self
 EvalContext::with_slots	impl<'a> EvalContext<'a>: pub fn with_slots(mut self, _: Option<&'a SlotLayers>) -> Self
 EvalContext::with_sync	impl<'a> EvalContext<'a>: pub fn with_sync(mut self, _: Option<&'a SyncSetup>, _: SyncGroups) -> Self
@@ -738,7 +741,7 @@ MontageEvent impl Clone	derive(Clone)
 MontageEvent impl Debug	derive(Debug)
 MontageEvent impl Message	derive(Message)
 MontageEvent impl PartialEq	derive(PartialEq)
-MontageEventKind	pub enum MontageEventKind { Started, Section { from: String, to: String }, Notify { name: String, payload: Option<String> }, WindowBegin { name: String, payload: Option<String> }, WindowEnd { name: String }, BranchPoint { name: String }, BlendingOut { interrupted: bool }, Ended { interrupted: bool } }
+MontageEventKind	pub enum MontageEventKind { Started, Section { from: String, to: String }, Notify { name: String, payload: Option<String> }, WindowBegin { name: String, payload: Option<String> }, WindowEnd { name: String, interrupted: bool }, BranchPoint { name: String }, BlendingOut { interrupted: bool }, Ended { interrupted: bool } }
 MontageEventKind impl Clone	derive(Clone)
 MontageEventKind impl Debug	derive(Debug)
 MontageEventKind impl PartialEq	derive(PartialEq)
@@ -928,12 +931,14 @@ NodeMorphPlayer.speed	pub speed: f32
 NodeMorphPlayer.time	pub time: f32
 NodeMorphPlayer::new	pub fn new(_: Arc<AnimationClip>, _: bool) -> Self
 NodeMorphPlayer::sampled	pub fn sampled(&self) -> &[(u32, u32, f32)]
-Notify	pub struct Notify { pub time: f32, pub name: String, pub payload: Option<String> }
+Notify	pub struct Notify { pub time: f32, pub name: String, pub payload: Option<String>, pub duration: Option<f32> }
 Notify impl Clone	derive(Clone)
 Notify impl Debug	derive(Debug)
 Notify impl Deserialize	derive(Deserialize)
 Notify impl PartialEq	derive(PartialEq)
 Notify impl Serialize	derive(Serialize)
+Notify::end_time	pub fn end_time(&self) -> f32
+Notify::is_ranged	pub fn is_ranged(&self) -> bool
 ParamValue	pub enum ParamValue { Float(f32), Int(i32), Bool(bool), Vec2(Vec2), Vec3(Vec3), Trigger }
 ParamValue impl Clone	derive(Clone)
 ParamValue impl Copy	derive(Copy)
@@ -1747,13 +1752,14 @@ chain_ik::solve_fabrik	pub fn solve_fabrik(_: &Skeleton, _: &mut Pose, _: &Joint
 chain_ik::swing_twist	pub fn swing_twist(_: Quat, _: Vec3) -> (Quat, Quat)
 check	pub mod check
 check::BAD_DURATION	pub const BAD_DURATION: &str
+check::BAD_NOTIFY_DURATION	pub const BAD_NOTIFY_DURATION: &str
 check::ClipIssue	pub struct ClipIssue { pub code: &'static str, pub detail: String }
 check::ClipIssue impl Clone	derive(Clone)
 check::ClipIssue impl Debug	derive(Debug)
 check::ClipIssue impl Eq	derive(Eq)
 check::ClipIssue impl PartialEq	derive(PartialEq)
 check::DUPLICATE_TRACK	pub const DUPLICATE_TRACK: &str
-check::ISSUE_CODES	pub const ISSUE_CODES: [&str; 10]
+check::ISSUE_CODES	pub const ISSUE_CODES: [&str; 13]
 check::JOINT_OUT_OF_RANGE	pub const JOINT_OUT_OF_RANGE: &str
 check::KEY_COUNT_MISMATCH	pub const KEY_COUNT_MISMATCH: &str
 check::KEY_OUTSIDE_CLIP	pub const KEY_OUTSIDE_CLIP: &str
@@ -1766,6 +1772,8 @@ check::LoopSeam impl PartialEq	derive(PartialEq)
 check::NON_FINITE_KEY	pub const NON_FINITE_KEY: &str
 check::NON_UNIT_ROTATION	pub const NON_UNIT_ROTATION: &str
 check::NOTIFY_OUTSIDE_CLIP	pub const NOTIFY_OUTSIDE_CLIP: &str
+check::NOTIFY_WINDOW_EMPTY	pub const NOTIFY_WINDOW_EMPTY: &str
+check::NOTIFY_WINDOW_PAST_END	pub const NOTIFY_WINDOW_PAST_END: &str
 check::ROOT_MOTION_TRACK_MISSING	pub const ROOT_MOTION_TRACK_MISSING: &str
 check::UNSORTED_TIMES	pub const UNSORTED_TIMES: &str
 check::check_clip	pub fn check_clip(_: &AnimationClip, _: Option<&Skeleton>) -> Vec<ClipIssue>
@@ -1798,19 +1806,21 @@ clip::MorphTrack impl PartialEq	derive(PartialEq)
 clip::MorphTrack impl Serialize	derive(Serialize)
 clip::MorphTrack::for_node	pub fn for_node(_: MorphNode, _: u32, _: TrackCurve<f32>) -> Self
 clip::MorphTrack::new	pub fn new(_: u32, _: TrackCurve<f32>) -> Self
-clip::NamedCurve	pub struct NamedCurve { pub name: String, pub curve: TrackCurve<f32> }
+clip::NamedCurve	pub struct NamedCurve { pub name: String, pub curve: TrackCurve<f32>, pub pre: CurveExtrapolation, pub post: CurveExtrapolation }
 clip::NamedCurve impl Clone	derive(Clone)
 clip::NamedCurve impl Debug	derive(Debug)
 clip::NamedCurve impl Deserialize	derive(Deserialize)
 clip::NamedCurve impl PartialEq	derive(PartialEq)
 clip::NamedCurve impl Serialize	derive(Serialize)
+clip::NamedCurve::sample	pub fn sample(&self, _: f32) -> f32
 clip::Notify	pub use Notify
-clip::PropertyTrack	pub struct PropertyTrack { pub path: String, pub curve: TrackCurve<f32> }
+clip::PropertyTrack	pub struct PropertyTrack { pub path: String, pub curve: TrackCurve<f32>, pub pre: CurveExtrapolation, pub post: CurveExtrapolation }
 clip::PropertyTrack impl Clone	derive(Clone)
 clip::PropertyTrack impl Debug	derive(Debug)
 clip::PropertyTrack impl Deserialize	derive(Deserialize)
 clip::PropertyTrack impl PartialEq	derive(PartialEq)
 clip::PropertyTrack impl Serialize	derive(Serialize)
+clip::PropertyTrack::sample	pub fn sample(&self, _: f32) -> f32
 clip::RootMotionMode	pub use RootMotionMode
 clip::RootMotionTrack	pub use RootMotionTrack
 clip::TrackCurve	pub enum TrackCurve<T> { Static(T), Animated { times: Vec<f32>, values: Vec<T>, exact_rotation: bool } }
@@ -2036,7 +2046,7 @@ crowd::CrowdStats	pub use CrowdStats
 crowd::apply_crowd_animation	pub fn apply_crowd_animation(_: Commands, _: Res<CrowdAnimation>, _: Query<CrowdMemberRig, With<SkinnedMesh>>)
 crowd::step_crowd_animation	pub fn step_crowd_animation(_: ResMut<CrowdAnimation>, _: Res<regia_app::FixedTime>)
 curve	pub mod curve
-curve::Curve	pub struct Curve { pub keys: Vec<CurveKey> }
+curve::Curve	pub struct Curve { pub keys: Vec<CurveKey>, pub pre: CurveExtrapolation, pub post: CurveExtrapolation }
 curve::Curve impl Clone	derive(Clone)
 curve::Curve impl Debug	derive(Debug)
 curve::Curve impl Default	derive(Default)
@@ -2048,12 +2058,33 @@ curve::Curve impl Serialize	derive(Serialize)
 curve::Curve::add_key	pub fn add_key(&mut self, _: CurveKey) -> usize
 curve::Curve::bake	pub fn bake(&self, _: f32, _: f32) -> TrackCurve<f32>
 curve::Curve::bounds	pub fn bounds(&self) -> [f32; 4]
+curve::Curve::ends	pub fn ends(&self) -> CurveEnds
 curve::Curve::from_track	pub fn from_track(_: &TrackCurve<f32>) -> Self
 curve::Curve::is_empty	pub fn is_empty(&self) -> bool
 curve::Curve::max_location	pub fn max_location(&self) -> f32
 curve::Curve::move_key	pub fn move_key(&mut self, _: usize, _: f32, _: f32) -> Option<usize>
 curve::Curve::remove_key	pub fn remove_key(&mut self, _: usize) -> Option<CurveKey>
 curve::Curve::value_at	pub fn value_at(&self, _: f32) -> f32
+curve::CurveEnds	pub struct CurveEnds { pub first_time: f32, pub last_time: f32, pub first_value: f32, pub last_value: f32, pub first_slope: f32, pub last_slope: f32 }
+curve::CurveEnds impl Clone	derive(Clone)
+curve::CurveEnds impl Copy	derive(Copy)
+curve::CurveEnds impl Debug	derive(Debug)
+curve::CurveEnds impl Default	derive(Default)
+curve::CurveEnds impl PartialEq	derive(PartialEq)
+curve::CurveExtrapolation	pub enum CurveExtrapolation { Hold, Linear, Loop, LoopWithOffset, PingPong }
+curve::CurveExtrapolation impl Clone	derive(Clone)
+curve::CurveExtrapolation impl Copy	derive(Copy)
+curve::CurveExtrapolation impl Debug	derive(Debug)
+curve::CurveExtrapolation impl Default	derive(Default)
+curve::CurveExtrapolation impl Deserialize	derive(Deserialize)
+curve::CurveExtrapolation impl Eq	derive(Eq)
+curve::CurveExtrapolation impl Hash	derive(Hash)
+curve::CurveExtrapolation impl PartialEq	derive(PartialEq)
+curve::CurveExtrapolation impl Reflect	derive(Reflect)
+curve::CurveExtrapolation impl Serialize	derive(Serialize)
+curve::CurveExtrapolation::from_name	pub fn from_name(_: &str) -> Option<Self>
+curve::CurveExtrapolation::is_hold	pub fn is_hold(&self) -> bool
+curve::CurveExtrapolation::name	pub fn name(self) -> &'static str
 curve::CurveKey	pub struct CurveKey { pub location: f32, pub value: f32, pub kind: CurveKeyKind }
 curve::CurveKey impl Clone	derive(Clone)
 curve::CurveKey impl Copy	derive(Copy)
@@ -2094,6 +2125,7 @@ curve::GradientKey impl Deserialize	derive(Deserialize)
 curve::GradientKey impl PartialEq	derive(PartialEq)
 curve::GradientKey impl Reflect	derive(Reflect)
 curve::GradientKey impl Serialize	derive(Serialize)
+curve::extrapolate	pub fn extrapolate(_: f32, _: CurveEnds, _: CurveExtrapolation, _: impl FnOnce(f32) -> f32) -> f32
 curve::hermite	pub fn hermite(_: f32, _: f32, _: f32, _: f32, _: f32) -> f32
 debug	pub mod debug
 debug::GraphDebug	pub struct GraphDebug { pub nodes: Vec<NodeDebug>, pub parameters: Vec<(String, ParamValue)>, pub ik: Vec<IkNodeDebug> }
@@ -2306,7 +2338,7 @@ eval::BlendRuntime.states	pub states: Vec<ClipState>
 eval::BlendRuntime::from_count	pub fn from_count(_: usize) -> Self
 eval::BlendRuntime::from_states	pub fn from_states(_: Vec<ClipState>) -> Self
 eval::ClipLibrary	pub use ClipLibrary
-eval::ClipState	pub struct ClipState { pub time: f32, pub finished: bool, pub started: bool }
+eval::ClipState	pub struct ClipState { pub time: f32, pub finished: bool, pub started: bool, pub window_slot: u32 }
 eval::ClipState impl Clone	derive(Clone)
 eval::ClipState impl Debug	derive(Debug)
 eval::ClipState impl Default	derive(Default)
@@ -2343,6 +2375,12 @@ events::AnimNotify impl Clone	derive(Clone)
 events::AnimNotify impl Debug	derive(Debug)
 events::AnimNotify impl Message	derive(Message)
 events::AnimNotify impl PartialEq	derive(PartialEq)
+events::AnimNotifyWindow	pub struct AnimNotifyWindow { pub entity: Entity, pub clip: String, pub index: u32, pub name: String, pub payload: Option<String>, pub phase: crate::notify_window::NotifyWindowPhase }
+events::AnimNotifyWindow impl Clone	derive(Clone)
+events::AnimNotifyWindow impl Debug	derive(Debug)
+events::AnimNotifyWindow impl Message	derive(Message)
+events::AnimNotifyWindow impl PartialEq	derive(PartialEq)
+events::AnimNotifyWindow::from_fired	pub fn from_fired(_: Entity, _: crate::notify_window::FiredWindow) -> Self
 events::AnimStateEvent	pub struct AnimStateEvent { pub entity: Entity, pub from: Option<String>, pub to: String }
 events::AnimStateEvent impl Clone	derive(Clone)
 events::AnimStateEvent impl Debug	derive(Debug)
@@ -4759,6 +4797,34 @@ node_tracks::NodeTrack impl PartialEq	derive(PartialEq)
 node_tracks::NodeTrack impl Serialize	derive(Serialize)
 node_tracks::NodeTrack::animated	pub fn animated(&self) -> bool
 node_tracks::node_tracks_schema_fingerprint	pub fn node_tracks_schema_fingerprint() -> String
+notify_window	pub mod notify_window
+notify_window::FiredWindow	pub struct FiredWindow { pub clip: String, pub index: u32, pub name: String, pub payload: Option<String>, pub start: f32, pub duration: f32, pub phase: NotifyWindowPhase }
+notify_window::FiredWindow impl Clone	derive(Clone)
+notify_window::FiredWindow impl Debug	derive(Debug)
+notify_window::FiredWindow impl PartialEq	derive(PartialEq)
+notify_window::MAX_ACTIVE_WINDOWS	pub const MAX_ACTIVE_WINDOWS: usize
+notify_window::NotifyWindowPhase	pub enum NotifyWindowPhase { Begin, Tick { elapsed: f32, progress: f32 }, End { interrupted: bool } }
+notify_window::NotifyWindowPhase impl Clone	derive(Clone)
+notify_window::NotifyWindowPhase impl Copy	derive(Copy)
+notify_window::NotifyWindowPhase impl Debug	derive(Debug)
+notify_window::NotifyWindowPhase impl PartialEq	derive(PartialEq)
+notify_window::NotifyWindowPhase::name	pub fn name(&self) -> &'static str
+notify_window::NotifyWindowTracker	pub struct NotifyWindowTracker { .. }
+notify_window::NotifyWindowTracker impl Clone	derive(Clone)
+notify_window::NotifyWindowTracker impl Debug	derive(Debug)
+notify_window::NotifyWindowTracker impl Default	derive(Default)
+notify_window::NotifyWindowTracker::active_count	pub fn active_count(&self) -> usize
+notify_window::NotifyWindowTracker::active_windows	pub fn active_windows(&self) -> impl Iterator<Item = (&str, u32, &str)>
+notify_window::NotifyWindowTracker::end_all	pub fn end_all(&mut self, _: &mut Vec<FiredWindow>)
+notify_window::NotifyWindowTracker::finish	pub fn finish(&mut self, _: &mut Vec<FiredWindow>)
+notify_window::NotifyWindowTracker::overflows	pub fn overflows(&self) -> u32
+notify_window::NotifyWindowTracker::step_clip	pub fn step_clip(&mut self, _: &AnimationClip, _: &mut u32, _: &ClipStep, _: bool, _: bool, _: &mut Vec<FiredWindow>)
+notify_window::WindowEvent	pub struct WindowEvent { pub notify: usize, pub phase: NotifyWindowPhase }
+notify_window::WindowEvent impl Clone	derive(Clone)
+notify_window::WindowEvent impl Copy	derive(Copy)
+notify_window::WindowEvent impl Debug	derive(Debug)
+notify_window::WindowEvent impl PartialEq	derive(PartialEq)
+notify_window::window_events_in_step	pub fn window_events_in_step(_: &AnimationClip, _: &ClipStep, _: bool, _: &mut Vec<usize>, _: &mut Vec<WindowEvent>)
 params	pub mod params
 params::ParamDecl	pub struct ParamDecl(pub String, pub ParamValue);
 params::ParamDecl impl Clone	derive(Clone)
@@ -5581,12 +5647,17 @@ sync_schema_fingerprint	pub fn sync_schema_fingerprint() -> String
 systems	pub mod systems
 systems::FootApply	pub struct FootApply<'w, 's> { .. }
 systems::FootApply impl SystemParam	derive(SystemParam)
+systems::PendingWindowEnds	pub struct PendingWindowEnds(_);
+systems::PendingWindowEnds impl Debug	derive(Debug)
+systems::PendingWindowEnds impl Default	derive(Default)
+systems::PendingWindowEnds impl Resource	derive(Resource)
 systems::SocketResolveState	pub struct SocketResolveState { .. }
 systems::SocketResolveState impl Default	derive(Default)
 systems::apply_animation	pub fn apply_animation(_: Commands, _: Option<Res<AnimLodCamera>>, _: Query<ApplyRig, Without<regia_scene::layers::LayerParked>>, _: Query<&mut Transform, Without<SkinnedMesh>>, _: Query<(&GlobalTransform, Has<ChildOf>)>, _: (Local<Pose>, Local<Pose>), _: FootApply)
 systems::evaluate_animators	pub fn evaluate_animators(_: Commands, _: Res<Time>, _: MessageWriter<AnimNotify>, _: MessageWriter<AnimStateEvent>, _: MessageWriter<MontageEvent>, _: MessageWriter<ScriptedWarpEvent>, _: Res<SocketTargets>, _: Option<Res<AnimLodCamera>>, _: Query<&AnimVisible>, _: Query<EvaluateRig, Without<regia_scene::layers::LayerParked>>)
 systems::prepare_foot_placement	pub fn prepare_foot_placement(_: &mut World, _: &mut QueryState<&FootPlacement, Without<regia_scene::layers::LayerParked>>, _: &mut QueryState<FootPlacementGraphRig, Without<regia_scene::layers::LayerParked>>)
 systems::prepare_pose_foot_placement	pub fn prepare_pose_foot_placement(_: &mut World, _: &mut QueryState<&FootPlacement, Without<regia_scene::layers::LayerParked>>, _: &mut QueryState<FootPlacementPoseRig, Without<regia_scene::layers::LayerParked>>)
+systems::publish_notify_windows	pub fn publish_notify_windows(_: MessageWriter<crate::events::AnimNotifyWindow>, _: Option<ResMut<PendingWindowEnds>>, _: Query<&mut Animator>)
 systems::resolve_sockets	pub fn resolve_sockets(_: ResMut<SocketTargets>, _: Query<(Ref<SkinnedMesh>, &JointGlobals)>, _: Query<SocketEntity, SocketFilter>, _: Query<Placement>, _: Local<SocketResolveState>)
 twist	pub mod twist
 twist::CompiledHelper	pub struct CompiledHelper { .. }

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bounded, count-based terrain source imports (ADR-8063).
 //!
-//! Requirements adapted from DO27 `ir-content/src/heightfield_{json,png}.rs`,
-//! d6ed37677 (regia-absorb-1). Original Regia Rust;
-//! game scale, identifiers and implicit fallback policies are not carried over.
 //! These are authoring inputs; the cooked [`regia_asset::Heightfield`] stays unchanged.
 
 use std::io::Cursor;

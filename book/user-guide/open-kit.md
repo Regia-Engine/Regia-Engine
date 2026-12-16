@@ -104,4 +104,4 @@ if kit.checksums.verdict != ChecksumVerdict::Verified {
 ## Not covered
 
 The viewer does not check the kit-test contract (scale, budget table, node and clip names);
-Tincal's checker and DO27's kit-test mode do. It does not write kits or package anything.
+Tincal's checker and a partner game's kit-test mode do. It does not write kits or package anything.

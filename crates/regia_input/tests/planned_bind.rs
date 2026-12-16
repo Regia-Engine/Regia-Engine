@@ -473,3 +473,29 @@ fn home_row_shift_clashes_names_each_moved_action_and_the_action_that_keeps_the_
             .is_empty()
     );
 }
+
+#[test]
+fn context_clashes_lists_the_pairs_plan_bind_would_refuse() {
+    let c = config()
+        .action("Crouch", ActionKind::Button)
+        .binding(Binding::new("Crouch", InputSource::key("KeyC")))
+        .binding(Binding::new("Jump", InputSource::key("KeyC")));
+    let clashes = regia_input::context_clashes(&c, "Gameplay", &BindPolicy::default()).expect("context");
+    let pairs: Vec<(&str, &str)> = clashes
+        .iter()
+        .map(|x| (x.first.as_str(), x.second.as_str()))
+        .collect();
+    assert_eq!(pairs, [("Crouch", "Duck"), ("Crouch", "Jump"), ("Duck", "Jump")]);
+    assert_eq!(clashes[0].first_input, InputSource::key("KeyC"));
+    // The rebind planner reports the same partner for a KeyC bind of Jump.
+    assert_eq!(
+        planned(&config(), &BindPolicy::default()).conflicts(),
+        &["Duck".to_string()]
+    );
+    let mut policy = BindPolicy::default();
+    policy.allow_overlap("Gameplay", "Jump", "Duck");
+    let allowed = regia_input::context_clashes(&c, "Gameplay", &policy).expect("context");
+    assert_eq!(allowed.len(), 2);
+    assert!(allowed.iter().all(|x| !(x.first == "Duck" && x.second == "Jump")));
+    assert!(regia_input::context_clashes(&c, "Menu", &policy).is_err());
+}

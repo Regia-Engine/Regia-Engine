@@ -1,6 +1,6 @@
 # Instant load (boot splash, pipeline warm-up, load sets, memory budget)
 
-DO27's "feels instant" budget — branding < 1 s, menu interactive < 1 s, Ready → in control < 1 s with no
+A partner game's "feels instant" budget — branding < 1 s, menu interactive < 1 s, Ready → in control < 1 s with no
 loading screen — is checked through four methods registered as read-only. Specs: `docs/specs/13-renderer.md` § 2b–2c,
 `docs/specs/12-assets.md` § 5b; cooked content layout: `docs/formats/cooked-pack-guide.md`.
 
@@ -110,7 +110,7 @@ canonical lit frame headless, on the Boot thread budget, and writes `prepare-sta
 A later launch with the same cache key and the same unit list skips. Progress is one JSON object per line on
 stdout; `prepare-status.json` is what a launcher polls (`running` older than 45 s is `stale`). The command
 never presents, so the queue stays in Boot. `--profile` adds that preset's frame to the unit list. Background
-priority is on unless `--no-nice`. See the DO27 host checklist, "Install prepare (batch v020)".
+priority is on unless `--no-nice`. See the partner host checklist, "Install prepare (batch v020)".
 
 ## One device holds the cache
 
@@ -202,7 +202,7 @@ behind the menu: `scene_warms` moved, and `pipelines_outside` did not move on th
 main-loop interval after the spawn, intervals over 250 ms and over 5 s); `boot_gpu --late-map MB --mode inline|warm
 --game` measures the same first frame headless (NVIDIA on a farm).
 
-A game queues its own tiers (DO27: the menu backdrop, then both alpha maps behind the menu):
+A game queues its own tiers (a partner game: the menu backdrop, then both alpha maps behind the menu):
 
 <!-- ignore-reason: names `wgpu::TextureFormat`, and wgpu is not a dependency of the book's snippet crate -->
 ```rust,ignore
@@ -269,7 +269,7 @@ or material the round did not see, it can warm again, up to
 `SCENE_PREPARE_MAX_ROUNDS` (8) rounds; the new-scene warm's once-per-stretch lock-out does not apply while a
 prepare is open. Hosts that never prepare keep the size-threshold warm. A warm that started with nothing to upload
 (a backdrop already resident) no longer uses up the scene-less stretch either: the map that arrives while it runs is
-warmed after it (DO27 tester A2's order).
+warmed after it (a partner game tester A2's order).
 
 ```text
 { "method": "render.scene_ready", "params": {} }
@@ -353,11 +353,12 @@ mesh that crosses the upload cap) and the other draws wait for the next frames (
 **What `Defer` does not bound.** A frame-level forward set (`lab forward`, `lab depth`, `lab shadow`, `lab sky` and the
 GPU-driven colour variants of one `PipelineKey`: target format, sample count, sun trace, many-light, double-sided) is
 still built on the frame that first needs it, whatever the budget: without its set the frame cannot draw any of its
-scene, so there is nothing to draw "a few frames later". That is the stall class of DO27 tester A2's first gameplay
+scene, so there is nothing to draw "a few frames later". That is the stall class of a partner game tester A2's first gameplay
 frame (79 pipelines). Cover it with the warm instead: `SceneReadiness::prepare` warms the map's frame (its key at the
 window's size) before the scene is shown, and `pipeline_warm::register_warm_target` covers every other target the
 host renders into (see Targets and late pipelines below). A settings change that makes a new key mid-play (MSAA, the
-sun trace) builds the set on the frame that applies it.
+sun trace) builds the set on the frame that applies it, unless the host warms a copy renderer with the new settings
+first and adopts its sets (see Targets and late pipelines below) before applying the change.
 
 `FrameRenderer::load_budget_report()` has the last frame's counters: `deferred_meshes`, `deferred_bytes`,
 `deferred_draws`, `async_pipelines_pending` (graph sets on their workers plus the deferred variants, process-wide),
@@ -401,9 +402,18 @@ fn register_minimap(target: pipeline_warm::WarmTargetKey) {
 Every frame warm that starts afterwards (`GameFrameWarm`, `FrameRenderer::warm_scene`, `warm_extracted`) renders its
 warm frame into each registered target as well, twice with the frame's post stack and once without, at the target's
 sample count. `VfxGpu::warm_formats` and `terrain_warm_formats` add the registered formats. A target created after the
-game-frame warm ran: register it, then call `GameFrameWarm::request()` (or warm the renderer that draws into it with
-`PipelineWarmQueue::warm_renderer`). Switching the window to MSAA mid-play is the same case: register
-`(window format, 4)` before the warm.
+game-frame warm ran: register it, then call `GameFrameWarm::request()` (the window draws no scene while it runs), or
+keep drawing and warm a copy: hand a fresh `FrameRenderer` to `PipelineWarmQueue::warm_renderer` with a warm that
+renders the frame into the new target, and when `RendererWarm::take` returns it, call
+`runtime.adopt_warm_pipelines(&mut copy)` before the first frame into the target. A renderer that already draws adopts
+by key (ADR-14268): the forward sets, lite color pipelines, GPU-driven color variants and post output pipelines the
+copy built and it lacks; keys it has stay its own. The copy must come from the same device, shader epoch and material
+anisotropy, or nothing moves. Switching the window to MSAA mid-play is the same case: register `(window format, 4)`
+before the warm, or warm a copy at 4 samples and adopt before switching.
+
+Check: `cargo test -p regia_render --test late_target_adopt` (lavapipe): a renderer that drew into `Rgba8Unorm`
+adopts a copy's `Bgra8UnormSrgb` pipelines and its frames into that target, with and without post, create no
+pipeline on the frame thread.
 
 The game-frame warm also builds every deferred blended and transmission variant (`lab blend`, `lab premul`,
 `lab additive`, `lab transmit *`) of every forward set it made, and the GPU-driven cull pipelines, whatever the warm
@@ -420,14 +430,22 @@ an MSAA switch; `thread: warm_worker` was compiled off the frame thread (no stal
   `created_after_warmup` has `sites` (per kind, label, format, samples and thread, with a count), `unnamed`
   (creations the 32-entry ring had overwritten), `frame_thread` and `warm_worker`. The counts are kept on every frame,
   so the rate-limited event loses nothing.
-- Agents: `render.pipeline_warm` answers `targets: [{ format, samples }]` and `recent_pipelines: [{ label, format,
-  samples, depth_format, thread, site, new_axes }]` (the newest 32 creations of the process, pipelines only).
+- Agents: `render.pipeline_warm` answers `targets: [{ format, samples }]`, `recent_pipelines: [{ label, format,
+  samples, depth_format, thread, site, new_axes }]` (the newest 32 creations of the process, pipelines only), and
+  `frame_key_deferral: { enabled, pending, views: [{ view, generation, pending, requested, applied, last_error,
+  adopted_count, discarded_count }] }` when `FrameKeyDeferral` is installed (ADR-14739: automatic mid-play
+  frame-key deferral keeps each view drawing its last complete settings while a copy renderer warms new settings
+  on `PipelineWarmQueue`, adopting only matching generation/device/shader-epoch completions and holding the last
+  usable settings on worker failure without synchronous fallback). A shader reload while a warm is in flight
+  discards that completion (`discarded_count`, `last_error`) and warms the request again under the new shaders. A
+  window view's `format` follows its surface, so a format change shows as `applied` on the frame it arrives; the
+  other settings defer (ADR-14804).
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"render.pipeline_warm","params":{}}
 ```
 
-- Bench: `do27_chase --assert-no-late-pipelines` fails the run when a pipeline is created after the warm-up frames and
+- Bench: `partner_chase --assert-no-late-pipelines` fails the run when a pipeline is created after the warm-up frames and
   prints each one with these fields.
 - Scene checks (lavapipe): `cargo test -p arena --test late_pipelines` and `cargo test -p showcase --test
   late_pipelines` warm the arena and the showcase like the game-frame warm, run 300 fixed 60 Hz steps and fail with
@@ -497,6 +515,24 @@ primitive's `targets`) also warms a skinned and a morphed stand-in with its mate
 What the CLI loader does not see: content the game spawns from code, a glTF's own materials (an
 empty `material`), and terrain or effects a level does not carry as components; prepare those
 from the game with `run_on`.
+
+## Compile heap after warm-up
+
+On glibc Linux, the warm worker calls `regia_platform::release_free_heap()` after its queue
+has drained and its pipeline cache has been saved (ADR-12485). This returns free C allocator
+pages left resident by shader compilation. It does not release live allocations or lower the
+process's recorded peak RSS. Other platforms return `false` without trimming.
+
+Use the existing `render.pipeline_warm` method to observe the warm queue, then `memory.report`
+to read `process.rss_bytes` and `process.rss_peak_bytes`. A drained queue can be reported before
+the worker finishes saving and trimming, so queue completion alone does not prove that the
+trim has finished. When memory was returned, the log contains
+`heap released after pipeline warm: RSS <a> MB -> <b> MB in <ms> ms`, under the
+`pipeline_warm_heap_release` span. The trim runs on the worker; concurrent allocations can
+still contend for allocator locks. No new method, parameter or error code is introduced.
+
+`cargo test -p regia_platform --test heap_release` checks that freed fragmented pages return
+to the OS on glibc Linux and that the function reports `false` on other platforms.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

@@ -45,7 +45,7 @@ const ALWAYS: &[(&str, &str)] = &[
     ),
     (
         "configurator_runtime_v1",
-        "configurator.open_product/options/set_pick/build/resolve run the product configurator: picks the option graph sells, the look, jewelry.build/1 (ADR-2534).",
+        "configurator.open_product/options/set_pick/build/resolve run the product configurator: picks the option graph sells, the look, jewelry.build/2 (ADR-2534).",
     ),
     (
         "viewer_view_pack_v1",
@@ -133,8 +133,8 @@ mod tests {
 
     #[test]
     fn the_shots_version_matches_the_format_constant() {
-        // v3: ADR-8640's tail keys (the v0.6 format bump, w11-seq-preview-fixes).
-        assert_eq!(SHOTS_RON_VERSION, 3);
+        // v4 (ADR-14432): scalar and rotation tracks keep keys past the shot end; shots hold alternate takes.
+        assert_eq!(SHOTS_RON_VERSION, 4);
     }
 
     #[test]

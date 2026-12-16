@@ -1,12 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pathing/search.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-882 (tests 883-898 in search/tests.rs), and ir-sim/src/pathing/mod.rs lines 57-70 (`PATH_TICK_BUDGET`,
-// `path_tick_budget_for`), mark: adapt (Stage A: unchanged arithmetic).
-// Edits: module paths (S-01's `det::grid`, sqrt through `regia_detsim::math::sqrt_f64`), the profile index through
-// `GridSettings::profile_index`, the tunnel layer passed in by the host (`plan_layered`'s `layer` argument; the
-// source read it from the grid), the pilot-only crawlway arms dropped (S-01's grid has no crawlway graph; with an
-// empty graph the source runs none of them, so node ids, scratch lengths and neighbor order are the source's),
-// doc comments (game names dropped, missing docs added).
 
 //! Two-level A*: regions per 40 m cluster for the long haul, then a cell search inside the corridor
 //! of clusters the coarse route crosses.

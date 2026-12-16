@@ -157,6 +157,7 @@ pub fn run(args: &EditorSmokeArgs, workspace: &Path) -> Result<ExitCode> {
     }
     let project = work.join("project");
     copy_project(&sample, &project)?;
+    upgrade_project_copy(&project)?;
     let scratch = project.join("smoke-out");
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
     let exe = args.editor.clone().unwrap_or_else(|| default_editor(workspace));
@@ -437,6 +438,36 @@ fn copy_project(from: &Path, to: &Path) -> Result<()> {
         } else if kind.is_file() {
             std::fs::copy(&src, &dst).with_context(|| format!("copying {}", src.display()))?;
         }
+    }
+    Ok(())
+}
+
+/// Upgrades the throwaway project copy in place using the `regia upgrade-project` library path
+/// and verifies that `inspect_project` reports it ready to open without an upgrade prompt
+/// (ADR-11497, ADR-15920).
+fn upgrade_project_copy(project: &Path) -> Result<()> {
+    let before = regia_cli::upgrade_project::inspect_project(project)
+        .with_context(|| format!("inspecting project copy {}", project.display()))?;
+    if !before.required && before.files == 0 {
+        return Ok(());
+    }
+    println!(
+        "editor-smoke: upgrading project copy {} (upgrade_required={}, files={})",
+        project.display(),
+        before.required,
+        before.files,
+    );
+    regia_cli::upgrade_project::upgrade_for_editor(project, false)
+        .with_context(|| format!("upgrading project copy {}", project.display()))?;
+    let after = regia_cli::upgrade_project::inspect_project(project)
+        .with_context(|| format!("re-inspecting upgraded project copy {}", project.display()))?;
+    if after.required || after.files > 0 {
+        bail!(
+            "project copy {} still requires an upgrade after migration (upgrade_required={}, files={})",
+            project.display(),
+            after.required,
+            after.files,
+        );
     }
     Ok(())
 }
@@ -2040,5 +2071,71 @@ mod tests {
         assert!(!dst.join(".regia").exists());
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn upgrade_project_copy_migrates_third_person_copy_without_modifying_sample() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let sample = workspace.join("samples/third_person");
+        let sample_manifest_before =
+            std::fs::read_to_string(sample.join("Regia.toml")).expect("sample manifest");
+        let copy = regia_test_utils::unique_temp_dir("editor-smoke-upgrade-third-person");
+        copy_project(&sample, &copy).expect("copy sample");
+
+        let before = regia_cli::upgrade_project::inspect_project(&copy).expect("inspect before");
+        assert!(
+            before.required,
+            "samples/third_person pins an older engine line and must require an upgrade before migration"
+        );
+
+        upgrade_project_copy(&copy).expect("upgrade project copy");
+
+        let after = regia_cli::upgrade_project::inspect_project(&copy).expect("inspect after");
+        assert!(
+            !after.required && after.files == 0,
+            "upgraded copy must open without another upgrade prompt: {after:?}"
+        );
+        let copy_manifest = std::fs::read_to_string(copy.join("Regia.toml")).expect("upgraded manifest");
+        let expected_pin = format!("engine = \"{}\"", regia_core::engine_version::CURRENT.line());
+        assert!(
+            copy_manifest.contains(&expected_pin),
+            "upgraded copy must pin current engine line `{expected_pin}`:\n{copy_manifest}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sample.join("Regia.toml")).expect("sample manifest after"),
+            sample_manifest_before,
+            "the committed sample manifest must stay untouched"
+        );
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn upgrade_project_copy_rejects_a_newer_engine_pin_and_keeps_current_projects_clean() {
+        let newer = regia_test_utils::unique_temp_dir("editor-smoke-upgrade-newer");
+        std::fs::write(
+            newer.join("Regia.toml"),
+            "[project]\nname = \"Future\"\nid = \"com.example.future\"\nengine = \"99.0\"\n",
+        )
+        .expect("newer manifest");
+        assert!(
+            upgrade_project_copy(&newer).is_err(),
+            "a project requiring a newer engine must still be refused"
+        );
+        let _ = std::fs::remove_dir_all(&newer);
+
+        let current = regia_test_utils::unique_temp_dir("editor-smoke-upgrade-current");
+        let manifest = format!(
+            "[project]\nname = \"Current\"\nid = \"com.example.current\"\nengine = \"{}\"\n",
+            regia_core::engine_version::CURRENT.line()
+        );
+        std::fs::write(current.join("Regia.toml"), &manifest).expect("current manifest");
+        upgrade_project_copy(&current).expect("current project stays ready");
+        assert!(
+            !current.join("Regia.toml.bak").exists(),
+            "an already current project should not be rewritten"
+        );
+        let _ = std::fs::remove_dir_all(&current);
     }
 }

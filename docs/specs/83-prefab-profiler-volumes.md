@@ -204,6 +204,66 @@ pair of captures gives byte-identical JSON. Agent: `profiler.compare { a, b, top
 editor's Compare tab lists the rows and colors the flame view of B by the inclusive change (grey unchanged, red slower,
 green faster, scaled by the largest change).
 
+### 4.5 Multi-frame timeline, range timer table and span search (ADR-14888)
+
+- **Multi-frame history and memory bound:** `FrameProfiler` retains up to `HISTORY_FRAMES` (300) timeline frames of at
+  most `MAX_TIMELINE_SPANS_PER_FRAME` (8,192) spans each (40 bytes per internal span record on 64-bit targets; measured
+  98.30 MB payload / 98.70 MB retained capacity at the cap, strictly under the 118 MB budget, with `end_frame` capping
+  buffer capacity growth at `MAX_TIMELINE_SPANS_PER_FRAME` and `FrameProfiler::timeline_memory_stats` reporting live and
+  capacity bytes). `timeline_frames_window` and
+  `timeline_frames_range` snapshot up to 300 retained frames under a single frame-state lock acquisition, and both
+  `profiler.timeline` and `editor.profiler_timeline` accept `frames` in 1–300 (default 1).
+- **Range timer table (`regia_telemetry::range_analysis::compute_range_table`):** aggregates every span intersecting a
+  `TimeRange` on a `TimelineStrip` into one row per span name (or `(thread, name)` when grouped by thread) with count,
+  inclusive total, direct-child exclusive total (subtracting only depth `d + 1` direct children on the same thread so
+  recursive names count every instance without double-subtracting), min, max, mean, deterministic lower-middle median
+  (`sorted[(n - 1) / 2]`), and longest/shortest `SpanRef` instances, all rounded to microseconds. Supports per-instance
+  aggregation (optional `clip_to_range` trimming boundary-crossing spans) and per-frame aggregation (summing instances
+  per intersecting whole frame, optional `include_empty_frames`), sorting by any column, substring filtering, and
+  grouping (`flat`, `thread`, `category`, `count_decade`). Ranges touching evicted frames are clamped and flagged with
+  `clipped: true`.
+- **Span search (`search_spans`, `step_search`):** matches span names by case-insensitive substring by default (with
+  `exact` and `case_sensitive` toggles) combined with optional `thread`, `min_ms`, `max_ms`, and time-range filters,
+  ordered by start time. Stepping supports `next`, `prev`, `first`, and `last` (`next` from no selection picks earliest,
+  `prev` picks latest; wrapping at ends is opt-in).
+- **Shared model and editor state:** `profiler.range_table` and `profiler.find` in `regia_agent`, together with
+  `editor.profiler_range_table`, `editor.profiler_select`, and `editor.profiler_find` in `regia_editor::profiler_range`,
+  all invoke the same `regia_telemetry::range_analysis` functions. In the editor, `RangeTableWorker` computes ranges
+  over 100 frames off the UI thread while keeping the last completed table visible with a busy flag, and
+  `thread_strip_layout_clamped` adds compact/normal/full per-thread depth clamping.
+
+The Timeline tab draws the retained strip as a frame strip above the per-thread bars. A drag on the frame strip sets the time range that fills the range timer table; a click selects one frame and Shift-click extends the frame range. The table lists each span with count, inclusive and exclusive totals, min, max, mean and median, and it is virtualized. Sorting, grouping, per-instance or per-frame aggregation, and a name filter use the same options as `editor.profiler_range_table`. Search steps matches with next and previous, optional wrap, and the same query as `editor.profiler_find`. Colors and sizes come from theme tokens. Range, zoom, search and highlight are view state and stay off the undo stack. GPU queue rows are not drawn on this tab until the strip carries GPU timings.
+
+### 4.6 Task dependency view (ADR-15118)
+
+One captured timeline frame can be read as a task graph (`regia_editor::task_graph`). The build does not change `FrameProfiler` or the per-span record. Nodes are the frame's spans. A node's id is the profiler's thread index and the span's position in that thread's span list. `max_nodes` defaults to 2,000 and is at most `MAX_TIMELINE_SPANS_PER_FRAME` (8,192). Spans past the cap are dropped in thread-index order, then span order, and the result sets `truncated`.
+
+- **contains:** on one thread, the open span of greatest depth still below this span. The parent stack drops spans that have already ended and spans at a depth greater than or equal to this span. A `contains` link is shown and is not a critical-path edge.
+- **follows:** on the same thread, the latest-ending other span whose end is at or before this span's start and that is not a `contains` ancestor. Ties take the higher span index. A `follows` link is a happens-before edge. When two spans each end at the other's start (two zero-length spans at one timestamp), only the edge from the lower span index to the higher one is kept, so the pair is not a cycle.
+- **waits:** a caller-supplied predecessor, at most 8,192 of them. The edge runs from the predecessor to the successor. It is a path edge only when the predecessor's end is at or before the successor's start. An overlapping or backward wait is still shown. A wait whose endpoint was truncated is skipped. A wait that names an id absent from the frame is refused by `editor.profiler_task_graph` (`profiler_bad_waits`).
+
+The critical path is the longest path on the DAG of `follows` edges plus time-eligible `waits`. Each node's weight is its exclusive duration: inclusive time minus the inclusive times of its direct `contains` children, saturating at 0 when those children overlap. The path uses `petgraph`'s topological sort. Ties prefer the higher weight, then fewer nodes, then the smaller node index. If an edge must be dropped to break a cycle, the dropped edge is a depth-first back edge, `cycle` is set, `critical_path` is empty, and the other links are still returned. An edge that does not close a cycle stays, including for layout ranks. `cycle` is a result flag, not a refused call.
+
+Per-core scheduling is an input, not a recording. A core run is a core index, a thread index, and a start and end. At most 8,192 runs are accepted. Runs are ordered by core, start, thread, then end. A context switch is two consecutive runs on the same core with different threads, stamped at the later start (overlapping runs included). A span's core is the run of that span's thread with the largest overlap; ties take the lower core index. A zero-length touch is not an overlap. A span with no overlap has a null core. With no runs, `schedule_recorded` is false, switches are empty, and no core is inferred. A run whose end is before its start is refused (`profiler_bad_core_runs`).
+
+Layout assigns an integer layer and order, not pixels. The layer is the earliest feasible rank on the dependency DAG (`follows` plus time-eligible waits), not on containment. Crossing reduction keeps the better of a barycenter sweep and a median sweep, then adjacent transposition while it reduces crossings. The median of four or more neighbor positions is rust-sugiyama 0.4.0's weighted central pair. Dummy vertices for edges that skip a layer stay internal. `order` is dense among the real nodes of a layer. When the edge list the transposition walks is longer than 4,096, transposition is skipped and the sweep order stands.
+
+`editor.profiler_task_graph` is read-only. It does not move the Timeline tab's held frame and does not poll a process source. Edit and play read the in-process profiler. A process or dev-build source answers from a timeline snapshot the panel already holds, or `profiler_no_timeline` when none is held. `frame` absent reads the newest in-process frame, or the held snapshot. `max_nodes` outside 1..=8192 is `profiler_bad_max_nodes`. A missing frame is `profiler_bad_frame`. The build runs under the `profiler_task_graph` tracing span. The call does not edit a document, so it stays off the undo stack.
+
+The Timeline tab draws this graph for the frame it is showing (`regia_editor::profiler_task_graph_ui`, ADR-15124). When several frames share the axis, the drawing uses the combined frame record. Four toggles hide `contains`, `follows` or `waits`, or keep only the longest chain. The link list, the layer canvas and the per-core rows are virtualized. Arrow keys move the selection while a link row has focus. Down on the last row stays there. An index past the end is not a row: Up lands on the last row and Down on the first. Colors come from theme tokens: the critical path uses `accents.active`, a `follows` link uses `widgets.link`, a `contains` link uses `muted`, a `waits` link uses `accents.select`, and a context-switch mark uses `accents.alert`. Surfaces use `panel`, `well` and `text`, and strokes use the focus-ring width. Row height and column width come from `interact_size`, so interface scale applies. The toggles and the selection are view state and stay off the undo stack. The tab does not record waits or core runs. With no core runs it shows that no core schedule was recorded for the frame. The paint sits in the `profiler_task_graph_paint` span and rebuilds the graph only when the frame, the waits or the core runs change.
+
+### 4.7 Caller and callee trees, and capture management (ADR-15117)
+
+Selecting a span in the range table shows who called it and what it called, aggregated over the active range. `regia_telemetry::call_tree::compute_call_trees` walks the same parent stack as the range table's direct-child exclusive time: spans on one thread sorted by start, then depth, then end; the parent is the open span whose depth is one less and whose interval contains the child's start. Callers are inverted from that chain. A caller's inclusive time is the selected span's time attributed through that caller, not the caller's own duration. Callee inclusive time is the callee's own duration. Exclusive time is inclusive minus the direct children's inclusive time, computed in nanoseconds before microsecond rounding. Children sort by inclusive time, then by name. Recursive names stay finite: each recorded instance is visited once and the walk stops at `depth` (1–32, default 8). Instances outside the range are dropped. A caller that starts before the range still counts when the selected instance intersects the range. `clip_to_range` trims each counted duration to the overlap. The same function backs `profiler.call_trees` and `editor.profiler_call_trees`. The trees are cached on the panel for the highlighted span, the range, the thread filter and the strip, so a steady repaint does not recompute them. Highlight, range and the cache are view state and stay off the undo stack.
+
+The Profiler's capture menu manages `.rprof.json` files under the project's `captures/` directory. It does not change the frozen `profile-capture` document. Bookmarks and screenshots are markers on the frame strip (view state, off the undo stack), not fields of the capture file. A screenshot writes `captures/shots/<name>.png` and a marker at the selected time; with no presented frame the file is an 8×8 solid PNG so the marker still has a file. Snapshot while recording writes a capture and leaves timeline recording on. The menu lists recent captures (at most 50 names, refreshed when the menu opens or when list is asked, not every frame). Rename and delete are one file-only command each on the editor's global undo stack: they restore the previous bytes and path and do not mark the level dirty. After recording stops, the menu offers open and reveal for the capture written last. Reveal with `launch` false returns the path and does not open a file browser. Paths must stay inside `captures/` (screenshots inside `captures/shots/`); `..`, a non-capture suffix, and a symlink that leaves that directory are refused.
+
+### 4.8 CSV export and log tab counts (ADR-15116)
+
+Frame history, the range timer table, the charted monitors, the GPU resource list, and the timeline spans inside the selected range each have an Export CSV control. Ctrl+S exports the focused table when the pointer is inside it and no text field is focused. The file is RFC 4180: a header row, CRLF line endings, a `.` decimal mark, UTF-8, one row per visible table row in the current sort. Filtered rows are left out. Timeline-span columns are thread, name, depth, start in milliseconds from the capture start, duration, and frame. A table of more than one million rows reports a size estimate and waits for confirmation before it writes. The same exports run headless through `profiler.export` and `editor.profiler_export` (`format` `csv`). `profiler.export` of `timeline_spans` keeps spans that intersect `start_ms`/`end_ms` or `frame_range`. The GPU resource list is `editor.profiler_export` only. A field that starts with `=`, `+`, `@`, tab, CR, or a `-` that is not a plain decimal is stored with a leading `'`. The write is not a document edit and stays off the undo stack. Capture files stay JSON.
+
+The Output Log dock tab shows the warning count and the error count ingested since the tab was last read. Opening the tab, opening the log drawer, or clearing the log resets both counts. The screen reader hears the same phrase as the tab's description. `editor.log_counts` reads those counts. They are view state and stay off the undo stack.
+
 ## 5. Determinism
 
 - Variant resolution and edit order are fixed (chain base-most first, edits in file order); derived guids come from
@@ -237,6 +297,20 @@ green faster, scaled by the largest change).
   started by `PieProcesses` is profiled over the protocol and the panel's top spans equal the child's
   `profiler.frame`; stopping shows `disconnected`), `tests/profiler_panel_span.rs` (one source read per repaint inside
   the `profiler_panel` span).
+- `regia_editor::task_graph`: containment and follows links for one frame, the longest exclusive-time
+  path, a wait cycle with an empty path, a node cap, and context switches from supplied core runs
+  (`task_links_for_a_frame`, `critical_path_is_the_longest_path`,
+  `a_cycle_in_wait_links_is_reported_and_has_no_critical_path`, `a_core_schedule_reports_context_switches`,
+  `nested_containment_is_not_the_critical_path`, `a_node_cap_drops_later_spans_and_sets_truncated`).
+  `editor.profiler_task_graph` returns those links (`editor_profiler_task_graph_returns_the_frames_task_links`)
+  and refuses `max_nodes` 0 (`editor_profiler_task_graph_refuses_a_bad_max_nodes`).
+- `regia_editor` tests `profiler_task_graph_ui`: the Timeline task-link panel shows a frame's links, the critical path and a context switch, keyboard toggles and arrow selection, at 100% and 200%, and a long list builds only the visible rows (`the_profiler_shows_task_links_for_a_frame`).
+
+- ADR-15117: `regia_telemetry::call_tree` (callers and callees of one span, range filter, depth cap, recursion);
+  `profiler.call_trees` refuses a missing span; `editor.profiler_call_trees` matches an opened capture;
+  `editor.profiler_capture_menu` snapshots while recording stays on, stores bookmark and screenshot markers,
+  lists, renames and deletes with file-only undo, and reveals without launching a file browser;
+  `tests/profiler_timeline_ui` shows Callers and Callees after a span row is selected.
 
 No golden images are added or changed.
 
@@ -256,6 +330,11 @@ relative path is refused when no project root is known: `no_project_root`).
   (default 8) and 2,000 nodes. Per-asset-type bytes, entity counts and the history are computed only when the panel
   or an agent asks (no per-frame cost); a process source costs one worker thread and four small requests per second
   on the profiled process.
+- Task graph: built on demand for one frame, at most 8,192 spans, under the `profiler_task_graph` span. It does
+  not scan the project and it does not run on the editor's per-frame tick. The panel paint is the
+  `profiler_task_graph_paint` span. The link list, the layer canvas and the context-switch list build only
+  the scroll window. The canvas draws a node only when it intersects the clip, and a link only when both ends
+  were drawn, including when the frame is past 64 nodes.
 
 ## 9. Out of scope
 

@@ -3,7 +3,7 @@
 A level's first frame uploads every new material texture and mesh. wgpu copies each
 `write_texture` / `write_buffer` into a staging buffer of its own and keeps it until the next
 submit, and the renderer submits once per frame. Before ADR-1346 the whole level's textures sat in
-staging at once, on top of the CPU copies the materials hold: the DO27 map pak (4.9 GiB of
+staging at once, on top of the CPU copies the materials hold: the partner map pak (4.9 GiB of
 textures) peaked at about 9 GiB of RSS.
 
 The staging flush bounds that. The renderer counts the bytes written on a thread since its last
@@ -61,7 +61,7 @@ normally already done. A smaller cap means more of them.
 
 Related: `seeing.memory_report` on the [seeing](seeing.md) page (GPU memory by category),
 `render.memory_budget` (load sets against a tier budget), and
-`docs/evidence/perf/memory-20261007.md` (the DO27 memory budgets).
+`docs/evidence/perf/memory-20261007.md` (the partner game memory budgets).
 
 ## Host memory budget (ADR-7891)
 

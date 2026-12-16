@@ -910,3 +910,185 @@ fn every_terrain_pass_draws_the_band() {
         view.cascades
     );
 }
+
+/// A decal layer stand-in: asks for the decal receiver every frame and keeps the receiver
+/// texture it is handed, for a readback after the frame.
+#[derive(Default)]
+struct ReceiverProbe {
+    receiver: std::sync::Mutex<Option<wgpu::Texture>>,
+}
+
+impl regia_render::TranslucentLayer for ReceiverProbe {
+    fn simulate(
+        &self,
+        _depth: &wgpu::TextureView,
+        _camera: &regia_render::LayerCamera,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) {
+    }
+
+    fn draw(&self, _pass: &mut wgpu::RenderPass<'_>, _format: wgpu::TextureFormat) {}
+
+    fn participates_in_hdr(&self) -> bool {
+        true
+    }
+
+    fn has_decals(&self) -> bool {
+        true
+    }
+
+    fn bind_decal_targets(&self, receiver: Option<&wgpu::TextureView>, _scene: Option<&wgpu::TextureView>) {
+        *self
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = receiver.map(|view| view.texture().clone());
+    }
+}
+
+/// The `Rgba8Unorm` receiver's texels, row-major, and its width.
+fn read_receiver(texture: &wgpu::Texture) -> (Vec<u8>, u32) {
+    let (d, q) = (&device().device, &device().queue);
+    let (w, h) = (texture.width(), texture.height());
+    let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("receiver readback"),
+        size: u64::from(row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    q.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    d.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    rx.recv().expect("map callback").expect("map");
+    let data = slice.get_mapped_range().expect("mapped range");
+    let mut texels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let start = (y * row) as usize;
+        texels.extend_from_slice(&data[start..start + (w * 4) as usize]);
+    }
+    drop(data);
+    readback.unmap();
+    (texels, w)
+}
+
+/// Pixels within 3 px of the projected ring.
+fn near_ring(vp: Mat4, ring: &[[f32; 3]]) -> BTreeSet<(u32, u32)> {
+    let mut near = BTreeSet::new();
+    let n = ring.len();
+    for i in 0..n {
+        let (a, b) = (Vec3::from_array(ring[i]), Vec3::from_array(ring[(i + 1) % n]));
+        for s in 0..8 {
+            let Some([sx, sy]) = project(vp, a.lerp(b, s as f32 / 8.0).to_array()) else {
+                continue;
+            };
+            for dy in -3..=3 {
+                for dx in -3..=3 {
+                    let (x, y) = (sx as i32 + dx, sy as i32 + dy);
+                    if x >= 0 && y >= 0 && x < W as i32 && y < H as i32 {
+                        near.insert((x as u32, y as u32));
+                    }
+                }
+            }
+        }
+    }
+    near
+}
+
+/// A projected decal over a mouth reads the band as ground: the decal receiver the frame hands a
+/// decal layer holds the terrain layer (0) and the heightfield's normal on the pixels the band
+/// covers (the zipper strip and skirt along the ring), not the receiver's clear (world +Y) and not
+/// the mesh layer of the tube or the void behind the cut. The ground here tilts about 8 degrees
+/// about +Z, so the heightfield normal's x component moves the receiver's green byte well away
+/// from the clear's 128. Without the band (the control) those pixels read the void behind the cut.
+#[test]
+fn a_decal_over_the_mouth_band_reads_ground() {
+    let map = map();
+    let ring = mouth(&map).layers.mouths()[0].rings[0].clone();
+    let (eye, target) = VIEWS[0];
+    let vp = view_proj(eye, target);
+    let near = near_ring(vp, &ring);
+    let mut runs = Vec::new();
+    for bands in [true, false] {
+        let probe = Arc::new(ReceiverProbe::default());
+        let mut rig = Rig::new(&map, bands, eye, target);
+        rig.renderer
+            .set_translucent_layers(vec![Arc::clone(&probe) as Arc<dyn regia_render::TranslucentLayer>]);
+        let mut colour = Vec::new();
+        for _ in 0..3 {
+            colour = rig.frame();
+        }
+        let texture = probe
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the frame handed the decal layer its receiver");
+        runs.push((colour, read_receiver(&texture), rig.stats.band_draws()));
+    }
+    let [
+        (with_band, (receiver, rw), counts),
+        (no_band, (control, cw), none),
+    ] = [runs.remove(0), runs.remove(0)];
+    println!("band draws with decals {counts:?}");
+    assert_eq!(counts.receiver, 3, "one decal receiver band draw a frame");
+    assert_eq!(none.receiver, 0, "no band, no receiver band draw");
+    // The pixels the band covers: void through the cut without it, ground with it.
+    let covered: Vec<(u32, u32)> = near
+        .iter()
+        .copied()
+        .filter(|&(x, y)| is_void(&no_band, x, y) && !is_void(&with_band, x, y))
+        .collect();
+    let reads_ground = |texels: &[u8], width: u32, (x, y): (u32, u32)| {
+        // The receiver may be smaller than the output (render scale): sample its matching texel.
+        let height = (texels.len() / 4) as u32 / width.max(1);
+        let rx = (x * width / W).min(width - 1);
+        let ry = (y * height / H).min(height - 1);
+        let i = ((ry * width + rx) * 4) as usize;
+        texels[i] == 0 && (i32::from(texels[i + 1]) - 128).abs() > 8
+    };
+    let ground = covered
+        .iter()
+        .filter(|&&p| reads_ground(&receiver, rw, p))
+        .count();
+    let control_ground = covered.iter().filter(|&&p| reads_ground(&control, cw, p)).count();
+    println!(
+        "band-covered pixels {}: receiver reads ground on {ground} with the band, {control_ground} without",
+        covered.len()
+    );
+    assert!(
+        covered.len() > 20,
+        "the view sees the band cover the cut's edge ({} pixels)",
+        covered.len()
+    );
+    assert!(
+        ground * 10 >= covered.len() * 9,
+        "the decal receiver reads ground on {ground} of {} band pixels",
+        covered.len()
+    );
+    assert!(
+        control_ground * 10 <= covered.len(),
+        "control: without the band the receiver does not read ground there ({control_ground} of {})",
+        covered.len()
+    );
+}

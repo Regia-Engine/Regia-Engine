@@ -28,11 +28,12 @@ fn nonplanar_interpolation_collides_as_rising_diagonal() {
     for interp in [
         HeightInterp::Bilinear,
         HeightInterp::BilinearDiff,
-        HeightInterp::Custom(CustomInterp {
-            height: |_, _, _| 7.0,
-            gradient: |_, _, _| [0.0, 0.0],
-            within_cell: false,
-        }),
+        HeightInterp::Custom(CustomInterp::named(
+            "test.constant_seven",
+            |_, _, _| 7.0,
+            |_, _, _| [0.0, 0.0],
+            false,
+        )),
     ] {
         let grid = HeightGrid::new(GridFrame::default(), interp, 2, 2, HEIGHTS.to_vec())
             .expect("valid test fixture");
@@ -54,7 +55,10 @@ fn nonplanar_interpolation_collides_as_rising_diagonal() {
 
 #[test]
 fn wrapped_and_custom_boundaries_are_rejected() {
-    for rule in [EdgeRule::Wrap, EdgeRule::Custom(EdgeRuleFn(|_, _| None))] {
+    for rule in [
+        EdgeRule::Wrap,
+        EdgeRule::Custom(EdgeRuleFn::named("test.none_edge", |_, _| None)),
+    ] {
         let grid = rising_grid().with_edge_rule(rule);
         assert!(HeightField::with_materials(grid.clone(), vec![]).is_none());
         assert!(HeightField::from_grid(grid.clone()).is_none());

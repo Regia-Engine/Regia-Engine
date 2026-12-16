@@ -59,7 +59,13 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         "regia_phys_core" => Layer::Foundation,
         // ADR-8877: the deterministic navigation, out of regia_nav (which re-exports it as `det`).
         "regia_nav_det" => Layer::Foundation,
-        "regia_platform" | "regia_dlss" | "regia_xess" | "regia_web_jobs" => Layer::Platform,
+        // Spec 122 § 1: integer voxel fields; no dependency on any other Regia crate (ADR-8116).
+        "regia_voxel_core" => Layer::Foundation,
+        // ADR-14443: feel recordings and tolerance comparison; serde and ron only, no ECS, GPU or platform crate.
+        "regia_feel" => Layer::Foundation,
+        "regia_platform" | "regia_dlss" | "regia_xess" | "regia_web_bridge" => Layer::Platform,
+        // Spec 141 § 4: the browser worker-job seam; no Regia crate, so any runtime layer may use it.
+        "regia_web_jobs" => Layer::Platform,
         "regia_scene" | "regia_asset" | "regia_input" => Layer::World,
         "regia_render" | "regia_physics" | "regia_audio" | "regia_animation" | "regia_ui"
         | "regia_terrain" | "regia_pick" | "regia_vfx" | "regia_nav" | "regia_matgraph" | "regia_pt"
@@ -67,7 +73,7 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" => Layer::Systems,
         "regia_framework" | "regia_agent" | "regia_steam" | "regia_ai" | "regia_crash" | "regia_quick"
         | "regia_telemetry" | "regia_procgen" | "regia_media" | "regia_script_lua" | "regia_configurator"
-        | "regia_web" | "regia_web_game" => Layer::Gameplay,
+        | "regia_web" | "regia_web_game" | "regia_update" => Layer::Gameplay,
         "regia" | "regia_dylib" => Layer::Umbrella,
         "regia_asset_pipeline" | "regia_templates" | "regia_release_chunks" | "render_lab" => Layer::Pipeline,
         "regia_cli" | "regia_editor" => Layer::Tools,
@@ -191,6 +197,8 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_agent", "regia_configurator"),
     // A render job's `product` block draws through the web player's core (ADR-2757).
     ("regia_agent", "regia_web"),
+    // `update.status` / `update.check` read and drive a game's `Updates` resource (book/agents/update.md).
+    ("regia_agent", "regia_update"),
     // The web player holds a configurator per open product (ADR-2541).
     ("regia_web", "regia_configurator"),
     // The product viewer's cook refuses recipes whose view_range the drag view would not accept (ADR-2540).
@@ -246,6 +254,10 @@ const RUNTIME_FORBIDDEN_EXACT: &[&str] = &[
     "ogg_next_sys",
     // USD import's reader: pipeline-only, never in a runtime crate or a shipped game (ADR-3235).
     "openusd",
+    // Editor-only shared UI libraries (ADR-14639, 03 § 2a): LAN discovery of co-editing sessions and
+    // "open with the OS handler". The egui add-ons are caught by the `egui` prefix below.
+    "mdns-sd",
+    "opener",
 ];
 const RUNTIME_FORBIDDEN_PREFIX: &[&str] = &["egui", "epaint", "transform-gizmo"];
 
@@ -729,6 +741,17 @@ mod tests {
     }
 
     #[test]
+    fn web_jobs_is_a_platform_crate_that_ships_in_games() {
+        assert_eq!(layer_of("regia_web_jobs"), Some(Layer::Platform));
+        assert!(Layer::Platform.ships_in_games());
+    }
+
+    #[test]
+    fn update_is_gameplay_layer() {
+        assert_eq!(layer_of("regia_update"), Some(Layer::Gameplay));
+    }
+
+    #[test]
     fn web_game_is_gameplay_layer() {
         assert_eq!(layer_of("regia_web_game"), Some(Layer::Gameplay));
         assert!(Layer::Gameplay.ships_in_games());
@@ -1053,6 +1076,36 @@ mod tests {
         let usd = t.add("openusd", "0.8.0", false);
         t.link(0, usd, false);
         assert_eq!(check_runtime_tree(&t).len(), 1);
+    }
+
+    #[test]
+    fn runtime_reaching_shared_editor_ui_libs_fails() {
+        // The editor-only shared UI libraries (03 § 2a): two by name, the egui add-ons by prefix.
+        for (name, version) in [
+            ("mdns-sd", "0.22.1"),
+            ("opener", "0.9.0"),
+            ("egui_extras", "0.36.2"),
+            ("egui_plot", "0.37.0"),
+            ("egui_kittest", "0.36.2"),
+        ] {
+            let mut t = tree("regia_scene");
+            let lib = t.add(name, version, false);
+            t.link(0, lib, false);
+            assert_eq!(
+                check_runtime_tree(&t).len(),
+                1,
+                "{name} must be runtime-forbidden"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_may_use_ebur128() {
+        // Loudness metering is runtime-safe (03 § 2a): pure Rust, no system library.
+        let mut t = tree("regia_audio");
+        let ebur = t.add("ebur128", "0.1.11", false);
+        t.link(0, ebur, false);
+        assert!(check_runtime_tree(&t).is_empty());
     }
 
     #[test]

@@ -6,17 +6,17 @@ networking, and you ship them to Linux, Windows, Android and the Steam Deck. Peo
 capabilities: the editor and every game can be driven through Regia's agent protocol and its MCP server. Everything
 runs on your own machine; Regia needs no account and sends nothing anywhere on its own.
 
-**Current release: v0.9.0 (pre-release).** Download it from
-[GitHub Releases](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.9.0) or
+**Current release: v0.9.1 (pre-release).** Download it from
+[GitHub Releases](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.9.1) or
 [regiaengine.com](https://regiaengine.com). Website: https://regiaengine.com
 
 ## Download
 
 | Platform | Download | Notes |
 |---|---|---|
-| Windows x86_64 | `regia-v0.9.0-windows-x64.zip` | DX12 or Vulkan; no runtime to install |
-| Linux x86_64 | `regia-v0.9.0-linux-x86_64.tar.gz` | Vulkan; glibc 2.31 or newer |
-| macOS Apple silicon | coming soon | [build from source](#install-by-hand) for now |
+| Windows x86_64 | `regia-v0.9.1-windows-x64.zip` | DX12 or Vulkan; no runtime to install |
+| Linux x86_64 | `regia-v0.9.1-linux-x86_64.tar.gz` | Vulkan; glibc 2.31 or newer |
+| macOS Apple silicon | `regia-v0.9.1-macos-arm64.dmg` | Metal; macOS 13 or newer; unsigned, so right-click the app and choose **Open** the first time |
 
 The archive holds the `regia` command-line tool and the editor. Check the file against `SHA256SUMS` on the release
 page. Prefer building from source? See [Install by hand](#install-by-hand).
@@ -74,16 +74,16 @@ What happens, what the assistant will and will not do, privacy and uninstalling:
 | iPhone and iPad (Metal) | no | yes, for testing, built on a Mac |
 
 **Known issues:** macOS builds are ad-hoc signed and not notarized. iOS is a test target; App Store shipping comes
-later. Full lists: the [v0.8.3 release notes](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.8.3) and
+later. Full lists: the [v0.9.1 release notes](https://github.com/Regia-Engine/Regia-Engine/releases/tag/v0.9.1) and
 earlier ones.
 
 ## Status and what is next
 
 Regia is pre-1.0: formats that are frozen come with migrators (`regia upgrade-project`), and every release lists its
-known issues. v0.8.1 fixes listen-server rate control and input and command delivery on thin links, keeps live network
-updates moving during join and resume, and cuts editor idle allocations. v0.8.2 fixes slow renderer tests on NVIDIA
-Linux hosts, and v0.8.3 updates dependencies for four security advisories and fixes minidump symbolization. Neither
-changes a content format, wire format or public API. Next is v0.9: a broad pass over the editor interface.
+known issues. v0.9.0 adds Regia Physics, the engine's own rigid-body solver, as an opt-in backend next to the default.
+v0.9.1 is the editor interface release: per-pane view state and saved layouts, profiling tools, a physics recorder,
+and new panels for materials, terrain, animation and audio. Next on the 0.9 line: the look of the editor and the
+renderer, then content tools and alpha readiness.
 
 ## Documentation
 

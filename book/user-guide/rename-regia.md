@@ -71,7 +71,7 @@ the renamed crates, and a level saved again names its settings by the new path).
   (hot reload). `regia package` and the editor set them; a build script of your own that set the
   `FERRITE_` names must set the `REGIA_` names, or crash reports say `unknown`.
 - **Variables read by the engine's own tests, samples and `cargo xtask`** (for example
-  `REGIA_DO27_CONTENT`, `REGIA_WRITE_EVIDENCE`): only the new names.
+  `REGIA_PARTNER_CONTENT`, `REGIA_WRITE_EVIDENCE`): only the new names.
 - **Telemetry in new logs**: the engine-build section of `summary.json` is the key `regia` and new log lines carry
   the target `regia::*`. Files written before the rename still read in the engine's own tools; an external dashboard
   must look up both spellings.

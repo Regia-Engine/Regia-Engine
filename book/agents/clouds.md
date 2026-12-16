@@ -76,6 +76,33 @@ Three switches on `CloudSettings`, **all off by default** (frames with them off 
   sky ambient) greys and dims with the layer's mean coverage and column depth, by up to 60 %
   under a full, thick overcast. Earth skies only: airless and Mars skies never change.
 
+The showcase demo opts into all three at startup (ADR-14420), including full cover in its
+player slider. Other applications retain the defaults.
+
+`render.get_clouds.direct_sun` separates direct-light diagnostics from sky/IBL brightness.
+The existing `shadow_map.built` field reports whether a map switch requests construction;
+`direct_sun.map_active` reports the most recently prepared view:
+
+| Field | Meaning |
+| --- | --- |
+| `mean_transmittance_estimate` | Estimated beam fraction from mean weather coverage and column opacity, 0..1; 1 for no cover or no extinction. This is a CPU estimate, not a GPU map readback or sky-light multiplier. |
+| `map_active` | The most recently prepared renderer view supplied the spatial map to direct-sun shading. False before rendering, on plain-sky tiers, or when the layer is inactive. |
+| `renderer_frame` | Renderer frame counter, 0 before any view is drawn. |
+| `renderer_settled` | At least one view has drawn, the current effective cloud settings match the extracted frame and the renderer (ignoring wind time/drift and normalizing airless coverage), and no sky rebuild is pending. |
+| `renderer_coverage` | Renderer coverage, or null without a renderer; an airless world can force this to zero. |
+| `physical_atmosphere` | Whether the active profile draws the physical atmosphere. |
+| `authored_illuminance_lux` | Extracted directional light strength, or null without one. Physical-atmosphere drawing can replace this light; it is not the transmitted surface illuminance. |
+
+`play.wait_until` and `play.expect` accept resource snapshots `Weather` (the weather state
+without the expensive aerial-table diagnostics) and `Clouds` (`render.get_clouds`). For a
+weather cut, step the simulation, draw a warm-up screenshot, then require
+`Weather.transitioning == false`, the requested `Clouds.coverage`,
+`Clouds.direct_sun.renderer_settled == true`, and a `renderer_frame` greater than the value
+recorded before the cut. This counter check proves a view was drawn after the request;
+`renderer_settled` alone does not. Gradual changes still need the map's 16 rendered-frame
+refresh interval, independently of simulation steps. These additions introduce no new
+error codes.
+
 The map is `R16Float`, `shadow_map_size` texels a side (512 by default) over
 `shadow_map_extent_m` (20 km, about 39 m a texel) around the camera. Each texel holds the sun's
 transmittance along the line through where it crosses the layer base: 16 samples of the same 3D
@@ -215,6 +242,10 @@ off.
   `cirrus_fiber`, `cirrus_fiber_scale_m`, `cirrus_shear_deg`, `cirrus_shear`, `cirrus_breakup` and
   `cirrus_hook` ([fibrous cirrus](cirrus-fibrous.md)); `cirrus_crisp` ([crisp cirrus](cirrus-crisp.md));
   and `clear_look_override` (below). Values are clamped to each field's range.
+- **Light switches** (ADR-3252, both off by default, a look change): `render.set_clouds` also takes
+  `delta_scaled_shadow?` and `two_stream_sky?`, and `render.get_clouds` reports them with a
+  `pt_compare` block (the broken-cloud rows measured against the path tracer). See
+  [Broken clouds in the path tracer and the cloud light switches](pt-cloud-field.md).
 - **Look override** (ADR-1492). When a `Weather` drives the layer (a showcase scene always has one),
   the weather step rewrites the genus layer's look every fixed step. The look fields given to
   `render.set_clouds` (`diffusion`, `erosion`, `breakup`, `breakup_scale_m`, `cirrus_*`) are therefore

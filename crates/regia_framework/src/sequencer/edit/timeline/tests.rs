@@ -15,6 +15,9 @@ fn float_track(name: &str, keys: &[(f32, f32)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -30,6 +33,9 @@ fn vec3_track(name: &str, keys: &[(f32, [f32; 3])]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -45,6 +51,9 @@ fn bool_track(name: &str, keys: &[(f32, bool)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -365,6 +374,9 @@ fn refused_batches_change_nothing_and_name_a_code() {
         }]),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     });
     assert_eq!(
         code(&mut with_clip, KeyBatch::Delete { keys: vec![k(3, 0)] }),
@@ -1008,6 +1020,9 @@ fn marks_fixture() -> Sequence {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
         ],
         ..Sequence::default()
@@ -1394,6 +1409,9 @@ fn audio_track(name: &str, spans: &[(f32, f32)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -1577,6 +1595,9 @@ fn event_track(name: &str, keys: &[(f32, &str)]) -> Track {
         ),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     }
 }
 
@@ -1834,6 +1855,9 @@ fn a_dropping_ripple_removes_the_removed_span_and_closes_the_gap() {
                 ]),
                 enabled: true,
                 locked: false,
+                folder: None,
+                pre_extrap: Default::default(),
+                post_extrap: Default::default(),
             },
         ],
         markers: vec![
@@ -1904,6 +1928,9 @@ fn a_dropping_ripple_refuses_a_straddling_section_or_an_emptied_track_and_a_grow
         keys: Channel::Sub(sections),
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     };
     // A section that starts in the span and runs past the point: trim it first.
     let straddling = Sequence {

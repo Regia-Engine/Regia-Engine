@@ -130,6 +130,30 @@ Cook, build the launcher and assemble a distributable ([Packaging](../user-guide
 | `--pipeline-caches DIR` | `<project>/pipeline-caches` when present | Desktop only: pre-built pipeline caches (`.fpc`) to ship in `content/pipelines/` |
 | `--sim` / `--device [UDID]` | `--sim` unless `[platforms.ios] sign_identity` is set | iOS only: the Simulator (ad-hoc signed) or iPhone and iPad hardware, signed with your own team; a UDID checks the profile lists that device ([iOS](../user-guide/ios.md)) |
 
+### `regia build-env`
+
+Print the environment variables `regia package` sets for the game's cargo build, for a game built by its own scripts ([Packaging with your own scripts](../user-guide/packaging-own-scripts.md)).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--project DIR` | `.` | Project directory (contains `Regia.toml`) |
+| `--profile NAME` | `shipping` | `shipping`, `release` (the shipping identity and path remaps for `cargo build --release`), `dev`, or a `[profiles.<name>]` entry of `Regia.toml` |
+| `--target TRIPLE` | this host | Target triple; Apple targets add `MACOSX_DEPLOYMENT_TARGET` or `IPHONEOS_DEPLOYMENT_TARGET` |
+| `--format kv\|sh\|ps1\|github\|args\|json` | `kv` | `NAME=value` lines, POSIX `export` lines, PowerShell `$env:` lines, `$GITHUB_ENV` lines, the `--config` arguments only, or one JSON object |
+| `--with-config` | off | Also print the `--config` values (path remaps, the engine's shipping profile) |
+| `--json` | off | One JSON object; a failure prints `{"ok": false, "error": {"code", "message"}}` ([agents](../agents/build-env-runtime-files.md)) |
+
+### `regia runtime-files`
+
+Copy the runtime files `regia package` would ship beside the game's executable (the DXC pair and licences, the Steamworks redistributable, DLSS and XeSS) from your SDK folders into a directory.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--platform windows\|linux\|macos` | (required) | Platform the game is packaged for |
+| `--project DIR` | `.` | Project directory; its `Cargo.toml` (or `launcher/Cargo.toml`) names the engine features |
+| `--out DIR` | (required) | Directory that holds the game's executable |
+| `--json` | off | One JSON object listing the staged and skipped files |
+
 ### `regia install-android`
 
 Package, install with `adb`, launch, and stream the app's logcat.
@@ -185,6 +209,19 @@ refused (another format version, another game or game version, no hook) or the h
 | Option | Meaning |
 |---|---|
 | `--json` | Print one JSON object: the verdict with `ok: true`, or `ok: false` and `error: { code, message }` |
+
+### `regia net desync-bisect [NAME=]PATH...`
+
+Find the first tick whose state hash differs across seat logs (the opt-in `regia::net::tick_hash` line, or a `hash` or
+`state_hash` field next to a tick) and print the last agreed tick, each seat's hash, the seats without one, and each
+seat's log around the tick ([Multi-seat logs](../agents/logs-multiseat.md),
+[Networking](../user-guide/networking.md#when-there-is-no-desync-bundle)). Exit code 0 when the seats agree, 1 on a
+divergence, 2 on bad input.
+
+| Option | Meaning |
+|---|---|
+| `--context N` | Ticks of log on either side of the divergence (default 5) |
+| `--json` | Print one JSON object (`regia.net.desync_bisect/1`), or `ok: false` and `error: { code, message }` |
 
 ### `regia steam upload`
 
@@ -255,8 +292,11 @@ playthrough (`regia test session FILE`). The desktop game still opens its window
 (`REGIA_SESSION_RENDER=0` is advisory, spec 41 § 2.8). Exit codes: 0 passed, 1 failed, 2 aborted or undecided,
 3 no tests ran, 4 harness or launch failure. Main flags: `--level`, `--filter GLOB`, `--tag TAG`,
 `--seed N`, `--param key=value`, `--report FILE` (JSON), `--junit FILE`, `--update-expected`,
-`--loop`, `--timeout-s` (single-shot status budget in seconds, default 60; the ready wait keeps
-its own 60 s), `--exe FILE`, `--platform desktop|android`.
+`--loop`, `--isolated` (reload the level before every test), `--preset NAME` (a saved preset in
+`config/test_presets.ron`, or a built-in `All`, `Failed last run`, `Smoke`; conflicts with
+`--filter`, `--tag` and `--loop`; `Failed last run` reads the previous `--report`), `--timeout-s`
+(single-shot status budget in seconds, default 60; the ready wait keeps its own 60 s), `--exe FILE`,
+`--platform desktop|android`.
 
 ### `regia engine`
 
@@ -308,6 +348,32 @@ prints the header and the seat table. `regia match verify <file>` checks the con
 reports the world load as `not checked: no game hook`. `regia match upgrade <file>` rewrites
 that one file in place. `regia upgrade-project` does not rewrite saves.
 
+### `regia input`
+
+Check input config files offline. `regia input lint <config.ron>` reports actions that share an input in one context
+(the rebind screen's clash rule), declared actions with no binding, bindings to undeclared actions, and keyboard layout
+presets that print no label or the same label for two bound keys; `--allow-shared CTX:KEY:A,B` declares an intended
+pair. `regia input diff <old> <new>` compares two configs or override files (changed, missing, extra and overlapping
+bindings); `--layout FROM:TO` compares printed labels instead of key codes. Both take `--json`; exit 0 clean, 1
+findings or differences, 2 a usage or read error. See [Input](../user-guide/input.md#checking-an-input-config).
+
+### `regia audio`
+
+`regia audio levels <file>...` decodes each file and prints its peak and RMS level in dBFS, clipped samples, and
+leading and trailing silence; `--peak-limit DB` (default -3), `--silence-db DB` (default -60), `--json`. Exit 1 when a
+file is over the limit or clips, 2 on a usage error or a file that cannot be decoded. See
+[Audio](../user-guide/audio.md#checking-levels-before-a-cook).
+
+### `regia update`
+
+Sign a game's self-update manifests (ADR-14850). `regia update keygen --out FILE` writes a new Ed25519 private
+key to a file only its owner can read (never over an existing file) and prints the public key as
+`ed25519:<hex>`. `regia update manifest --version V --protocol N --asset PLATFORM URL ARCHIVE ... --key-file FILE
+--out FILE` records each archive's size and SHA-256 and writes the signed manifest; `--key-env NAME` reads the key
+from an environment variable, and `--min-launcher`, `--halt`, `--message`, `--context` and `--local-test` set the
+rest. `regia update verify FILE --public-key KEY` checks a manifest against one or two trusted keys and prints what
+it offers. All three take `--json`. See [Ship self-updates](../how-to/ship-self-updates.md).
+
 ### Other subcommands
 
 `regia <command> --help` documents each one.
@@ -324,7 +390,7 @@ that one file in place. `regia upgrade-project` does not rewrite saves.
 | `regia procgen` | Procedural graphs: `graph check`, `import-scatter` |
 | `regia assets` | Query the cook's asset registry: `assets query`, `assets tags`; report and write a font subset: `assets font-subset`; content chunks: `assets chunks` (`--max-size SIZE`, `--max-total SIZE`, `--measure disk\|memory`: the size-budget gate, exit 1 over budget), `assets why`; signing: `assets keygen --out FILE`, `assets sign <manifest\|dir> --key FILE`; see [Signed content manifests](../agents/content-trust.md) |
 | `regia content` | Content chunks: cook a DLC or patch chunk against a frozen base |
-| `regia loc` | Localization: `gather`, `validate`, `pseudo`, `plural` |
+| `regia loc` | Localization: `gather`, `validate`, `pseudo`, `plural`, `lint-text` (spelling, emoji and case of player text; see [Localization](../user-guide/localization.md#checking-player-text-spelling-emoji-and-case)) |
 | `regia atlas` | Unwrap and pack a `.obj` mesh into a lightmap UV atlas |
 | `regia import` | Inspect an `.fbx` or `.obj` with its importer; `--out` writes the converted `.glb` |
 | `regia fracture` | Pre-fracture a closed mesh into Voronoi chunks and cook the destruction chunk asset |
@@ -343,10 +409,11 @@ that one file in place. `regia upgrade-project` does not rewrite saves.
 | `regia media` | `media encode <frames dir \| file.y4m> [file.wav] -o out.webm`: AV1 and Opus in WebM with Regia's own encoder, checked by the cook's validator; `--quality`, `--bitrate-kbps`, `--speed`, `--keyframe-interval`, `--audio-kbps`, `--threads`, `--json`; see [Video encoding](../agents/video-encode.md) |
 | `regia golden` | Golden proposals agents made: `list`, `accept <id>` (at a terminal, typing the golden's name), `reject <id>`; see [Golden images](../agents/goldens.md) |
 | `regia hooks` | The git pre-commit hook that runs `regia assets validate --staged` (the staged text assets parse from the index; the registry validators run over the staged paths when a cook exists): `hooks install [--force]`, `hooks uninstall [--force]`, `hooks status`, all with `--project DIR` and `--json`; see [Project health and staged validation](../agents/project-health.md) |
-| `regia terrain` | Mesh layers and passages: `passages import` (a DO27 `do27-tunnels/1` or `do27-tunnels-v2/1` description as `<map>.passages.ron`, `--meshlayers` with `--heightfield` adds the cooked ground to the summary), `passages export`, and `cook <map.meshlayers.ron>` (the cook report, `--json`); see [Mesh layers](../agents/terrain-mesh-layers-formats.md) |
-| `regia logs` | `logs triage PATH...`: stitch split tester uploads (JSONL, extracted folders, ZIPs, numbered ZIP parts) and report per-session exit state, frame and network summaries, event rates, gaps and storms; `--out NEW_DIR`, `--json`; see [Log stitching and triage](../agents/logs-triage.md). `logs perf-gate --thresholds FILE LOG...`: judge those summaries (or `--run DIR` trace captures) against frame-time, hitch, RSS and VRAM thresholds; `--baseline`, `--regression-pct`, `--res`, `--tier`, `--hitch-ms`, `--json`; exit 0 pass, 1 fail, 2 bad input; see [Performance gate](../agents/perf-gate.md) |
+| `regia terrain` | Mesh layers and passages: `passages import` (a partner game `partner-tunnels/1` or `partner-tunnels-v2/1` description as `<map>.passages.ron`, `--meshlayers` with `--heightfield` adds the cooked ground to the summary), `passages export`, and `cook <map.meshlayers.ron>` (the cook report, `--json`); see [Mesh layers](../agents/terrain-mesh-layers-formats.md) |
+| `regia logs` | `logs triage PATH...`: stitch split tester uploads (JSONL, extracted folders, ZIPs, numbered ZIP parts) and report per-session exit state, frame and network summaries, event rates, gaps and storms; `--out NEW_DIR`, `--json`; see [Log stitching and triage](../agents/logs-triage.md). `logs perf-gate --thresholds FILE LOG...`: judge those summaries (or `--run DIR` trace captures) against frame-time, hitch, RSS and VRAM thresholds; `--baseline`, `--regression-pct`, `--res`, `--tier`, `--hitch-ms`, `--json`; exit 0 pass, 1 fail, 2 bad input; see [Performance gate](../agents/perf-gate.md). `logs merge [NAME=]PATH...`: one timeline of every seat's log ordered by tick, then wall time, each line prefixed with its seat; `--grep RE`, `--from-tick N`, `--to-tick N`, `--output PATH`, `--json`. `logs rss-trend [NAME=]PATH...`: resident-memory slope per seat after the warmup; `--leak-mb-per-10min N` (default 50), `--warmup-min M` (default 5), `--json`; exit 0 ok, 1 leak, 2 bad input; see [Multi-seat logs](../agents/logs-multiseat.md) |
 | `regia contact-sheet` | A labeled JPEG grid and a luma CSV: `--frames`, `--dirs` or `--pairs BEFORE AFTER`, `--out`, `--cols`, `--max-width`, `--quality`, `--label`, `--roi`, `--no-metrics`. Exit 0 wrote the files. Exit 2 is `contact_sheet_usage`, `contact_sheet_io` or `contact_sheet_format`. See [Contact sheet, install tier and grounded placement](../agents/content-smalls.md) |
 | `regia rules` | Rule sets (`.rules.ron`, a match mode as data): `rules check <file>...` parses, checks and resolves each file and prints errors with their codes and field paths |
+| `regia feel` | Feel recordings (ADR-14792): `feel compare BEFORE AFTER --tol T [--json]` compares two `.feelrec` runs under a `.feeltol.ron` tolerance and exits 1 when a metric or channel moved past its limit; `feel record --scenario <name> --out FILE` records a built-in scenario ([Feel recordings and comparison](../agents/feel.md)) |
 | `regia nav` | `nav bake <project> [--level NAME] [--check]` cooks a streamed level's navigation cells, or compares them with the cooked cache and exits 1 when a file differs; see [Navigation authoring](../agents/navigation-authoring.md) |
 | `regia anim` | `anim synth <project> --database PATH --request FILE.json [--out PATH] [--preview] [--json]` composes a clip from the motion database that follows a root path and key poses, writes a cooked clip and prints the report; see [Motion synthesis](../agents/motion-synthesis.md) |
 

@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(inside, post.auto_exposure_ev100(0.18 * 1.2 * 10.0_f32.exp2()));
     }
 
-    /// The DO27 Europa repro (ADR-7969): band 10.5–11.5, bright threshold 250 cd/m², +1 EV snow
+    /// The partner game Europa repro (ADR-7969): band 10.5–11.5, bright threshold 250 cd/m², +1 EV snow
     /// bias and +1 EV compensation on a frame of sunlit ice that meters above the band.
     #[test]
     fn band_bounds_final_exposure_keeps_sunlit_ice_in_the_band() {
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn a_level_exposure_band_also_sets_the_fixed_exposure() {
         use regia_scene::level::LevelLook;
-        // Mobile Low runs without auto exposure: before, a DO27 map tuned with an EV100 band
+        // Mobile Low runs without auto exposure: before, a partner map tuned with an EV100 band
         // printed at the engine's default EV, blown to white.
         let mut post = PostSettings {
             auto_exposure: false,

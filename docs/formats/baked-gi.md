@@ -178,7 +178,7 @@ unchanged; how the volumes blend across their seams is in `book/agents/baked-gi-
 ## Bake description (`.ron`, provisional)
 
 `regia bake-gi map.bake.ron` reads `regia_pt::bake_desc::GiBakeDescription`. Not frozen yet: it
-gains `format_version` and a `check-formats` entry when DO27's cook adopts it (phase 3).
+gains `format_version` and a `check-formats` entry when a partner game's cook adopts it (phase 3).
 
 ```ron
 (

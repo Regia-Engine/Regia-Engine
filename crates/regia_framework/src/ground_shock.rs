@@ -4,7 +4,7 @@
 //! [`GroundShock`] turns a yield and a distance into two arrivals: the seismic wave (P wave,
 //! several km/s) and, later, the airblast (sound speed). Each becomes a [`MountShock`]: a damped
 //! oscillation of the camera's pitch, yaw and roll (and a tiny translation) that
-//! [`CameraDirector`](crate::camera::CameraDirector) plays back as a [`ShakePose`].
+//! `camera::CameraDirector` plays back as a [`ShakePose`].
 //!
 //! The chain, all original code over public relations (`docs/provenance.md`):
 //!

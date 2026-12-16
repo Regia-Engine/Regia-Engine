@@ -177,6 +177,7 @@ pub(crate) fn plan(
         target: target_rel.clone(),
         skin,
         bone_map: bone_map.clone(),
+        setup: current.retarget.as_ref().and_then(|r| r.setup.clone()),
     };
     let value = ron::to_string(&Some(retarget))
         .map_err(|e| RpcError::internal(format!("cannot write the retarget settings: {e}")))?;

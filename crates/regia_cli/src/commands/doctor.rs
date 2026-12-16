@@ -33,13 +33,15 @@ use crate::process;
 
 #[path = "doctor_ios.rs"]
 mod ios;
+#[path = "doctor_project.rs"]
+mod project;
 
 /// Version of the `--json` document.
 pub const DOCTOR_SCHEMA: u32 = 1;
 
 /// The platforms `--platform` accepts.
 pub const PLATFORMS: &[&str] = &[
-    "linux", "windows", "android", "macos", "ios", "deck", "gpu", "all",
+    "linux", "windows", "android", "macos", "ios", "deck", "gpu", "project", "all",
 ];
 
 /// The Apple Silicon target macOS packages build for (ADR-8821 item 1).
@@ -51,12 +53,15 @@ const MIN_ZIG: [u32; 2] = [0, 14];
 /// Arguments of `regia doctor`.
 #[derive(Debug, Clone, Args)]
 pub struct DoctorArgs {
-    /// Check a specific platform (`linux`, `windows`, `android`, `macos`, `ios`, `deck`, `all`), or `gpu`
-    /// for the GPU ray-tracing probe alone. Omit to check all that apply on this host (Android problems are warnings then, not failures).
+    /// Check a specific platform (`linux`, `windows`, `android`, `macos`, `ios`, `deck`, `all`), `gpu`
+    /// for the GPU ray-tracing probe alone, or `project` for the game project's root settings alone.
+    /// Omit to check all that apply on this host (Android problems are warnings then, not failures);
+    /// the `project` section joins when `--project` holds a `Regia.toml`.
     #[arg(long)]
     pub platform: Option<String>,
 
-    /// Project directory (looks for rust-toolchain.toml to pick the right Rust version).
+    /// Project directory (looks for rust-toolchain.toml to pick the right Rust version, and checks
+    /// the root settings of a game project: `Cargo.toml`, `.cargo/config.toml`).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
 
@@ -104,7 +109,7 @@ impl CheckStatus {
 /// One doctor check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    /// `host`, `rust`, `linux`, `windows`, `deck`, `macos`, `ios`, `android` or `gpu`.
+    /// `host`, `rust`, `linux`, `windows`, `deck`, `macos`, `ios`, `android`, `gpu` or `project`.
     pub section: &'static str,
     /// The tool or item checked (`rustc`, `cargo-xwin`, `zig`, ...).
     pub name: String,
@@ -1024,6 +1029,7 @@ enum Section {
     Ios,
     Android,
     Gpu,
+    Project,
 }
 
 impl Section {
@@ -1038,6 +1044,7 @@ impl Section {
             Self::Ios => "ios",
             Self::Android => "android",
             Self::Gpu => "gpu",
+            Self::Project => "project",
         }
     }
 
@@ -1052,6 +1059,7 @@ impl Section {
             Self::Ios => "iOS (iPhone and iPad)",
             Self::Android => "Android",
             Self::Gpu => "GPU ray tracing",
+            Self::Project => "Game project root settings",
         }
     }
 }
@@ -1075,6 +1083,7 @@ fn sections_for(platform: Option<&str>, host_os: &str) -> Result<Vec<Section>> {
         Some("deck") => vec![Section::Rust, Section::Deck],
         Some("android") => vec![Section::Rust, Section::Android],
         Some("gpu") => vec![Section::Gpu],
+        Some("project") => vec![Section::Project],
         Some("all") => vec![
             Section::Rust,
             host_desktop,
@@ -1117,7 +1126,7 @@ fn run_with(args: &DoctorArgs, probe: &dyn Probe, gpu_checks: fn() -> Vec<Check>
     if let Some(dir) = &args.verify_paks {
         return verify_paks(dir, args.json);
     }
-    let sections = sections_for(args.platform.as_deref(), probe.host_os())?;
+    let sections = sections_of(args, probe.host_os())?;
     let host = HostScan::of(probe);
     let mut checks = collect_checks(args, probe, gpu_checks, &sections, &host);
     let mut recommended = Recommended::of(&host.facts, &host.adapters);
@@ -1138,6 +1147,41 @@ fn run_with(args: &DoctorArgs, probe: &dyn Probe, gpu_checks: fn() -> Vec<Check>
         print!("{}", report_text(&checks, &sections, recommended.as_ref()));
     }
     finish(&checks)
+}
+
+/// The sections of a run: [`sections_for`] its `--platform`, plus `project` when no platform (or
+/// `all`) is given and `--project` is a game project.
+///
+/// # Errors
+/// An unknown platform name.
+fn sections_of(args: &DoctorArgs, host_os: &str) -> Result<Vec<Section>> {
+    let mut sections = sections_for(args.platform.as_deref(), host_os)?;
+    if matches!(args.platform.as_deref(), None | Some("all")) && is_game_project(&args.project) {
+        sections.push(Section::Project);
+        sections.sort();
+        sections.dedup();
+    }
+    Ok(sections)
+}
+
+/// Whether `project` is a game project (it holds a `Regia.toml`), so a plain `regia doctor` there
+/// checks its root settings too.
+fn is_game_project(project: &Path) -> bool {
+    project.join("Regia.toml").is_file()
+}
+
+/// The Cargo home whose `config.toml` a build reads last: `CARGO_HOME`, else `~/.cargo`.
+fn cargo_home(probe: &dyn Probe) -> Option<PathBuf> {
+    probe
+        .env("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            probe
+                .env("HOME")
+                .or_else(|| probe.env("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        })
 }
 
 /// The host facts and adapters of one run, probed once for the `host` section and `recommended`.
@@ -1168,10 +1212,21 @@ fn collect_checks(
     for section in sections {
         checks.extend(match section {
             Section::Host => check_host(probe, &host.facts, &host.adapters),
-            Section::Android => check_android(probe),
+            Section::Android => {
+                let mut android = check_android(probe);
+                android.extend(check_android_signing(
+                    probe,
+                    android_manifest_text(&args.project).as_deref(),
+                ));
+                android
+            }
             Section::Gpu => gpu_checks(),
             Section::Macos => check_macos(probe, project_notarizes(&args.project)),
             Section::Ios => ios::check_ios(probe, ios::project(&args.project).as_ref(), now_unix()),
+            Section::Project => project::check_project(
+                probe,
+                &project::ProjectFiles::load(&args.project, cargo_home(probe).as_deref()),
+            ),
             Section::Rust => {
                 let mut rust = checks_for(Section::Rust, probe);
                 rust.push(check_disk(probe, "rust", &args.project));
@@ -1450,7 +1505,7 @@ fn checks_for(section: Section, probe: &dyn Probe) -> Vec<Check> {
         Section::Deck => check_deck(probe),
         Section::Macos => check_macos(probe, false),
         Section::Ios => ios::check_ios(probe, None, now_unix()),
-        Section::Host | Section::Android | Section::Gpu => Vec::new(),
+        Section::Host | Section::Android | Section::Gpu | Section::Project => Vec::new(),
     }
 }
 
@@ -1718,7 +1773,7 @@ fn check_dxc_pair(probe: &dyn Probe) -> Check {
             CheckStatus::Warn,
             "dxc_pair_missing",
             "no dxcompiler.dll with dxil.dll (REGIA_DXC_DIR, the Windows SDK): Windows packages ship without them \
-             and Direct3D 12 falls back to FXC (ADR-1583)",
+             and Direct3D 12 falls back to FXC (Shader Model 5.1; slow cold shader compilation, ADR-14544)",
             package_dxc::MISSING_FIX,
         ),
     }
@@ -1913,6 +1968,102 @@ fn check_macos(probe: &dyn Probe, notarize: bool) -> Vec<Check> {
     out.push(check_spirv_val(s, probe));
     out.extend(check_editor_launcher(s, "macos", probe));
     out
+}
+
+/// The project's `Regia.toml` text, when `project` holds one and it reads.
+fn android_manifest_text(project: &Path) -> Option<String> {
+    let path = regia_core::brand::project_manifest(project)?;
+    std::fs::read_to_string(path).ok()
+}
+
+/// The fix line of the Android signing rows: the four keys `regia new` writes commented out, and
+/// where they are documented.
+const ANDROID_SIGNING_FIX: &str = "uncomment the signing lines under [platforms.android] in Regia.toml \
+     (keystore = \"env:REGIA_ANDROID_KEYSTORE\", keystore_password = \"env:REGIA_ANDROID_KEYSTORE_PASSWORD\", \
+     key_alias = \"env:REGIA_ANDROID_KEY_ALIAS\", key_password = \"env:REGIA_ANDROID_KEY_PASSWORD\") and set \
+     those variables; book: user-guide/packaging.md, Android release signing";
+
+/// The `release signing` row of the Android section, for a project whose `Regia.toml` (`manifest`)
+/// has a `[platforms.android]` table: a release package (`regia package --platform android
+/// --profile shipping`) needs a keystore, and AGP 8 never falls back to the debug key, so a project
+/// set up for Android without one fails only at its first release build. Warnings, not failures:
+/// dev packages sign with the debug key and need none.
+///
+/// - `android_keystore_missing`: no `keystore` key (or an empty one).
+/// - `android_keystore_env_unset`: `keystore = "env:VAR"` with `VAR` unset or empty.
+/// - `android_keystore_not_found`: the keystore path (literal, or the value of `env:VAR`) is
+///   relative or not a file.
+///
+/// No rows without a manifest or without the table (a project that does not ship on Android).
+fn check_android_signing(probe: &dyn Probe, manifest: Option<&str>) -> Vec<Check> {
+    let s = "android";
+    let name = "release signing";
+    let Some(table) = manifest.and_then(|text| toml::from_str::<toml::Table>(text).ok()) else {
+        return Vec::new();
+    };
+    let Some(android) = table
+        .get("platforms")
+        .and_then(|p| p.get("android"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Vec::new();
+    };
+    let keystore = android
+        .get("keystore")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if keystore.is_empty() {
+        return vec![Check::problem(
+            s,
+            name,
+            CheckStatus::Warn,
+            "android_keystore_missing",
+            "[platforms.android] sets no keystore: `regia package --platform android --profile shipping` \
+             fails (release builds are never debug-signed)",
+            ANDROID_SIGNING_FIX,
+        )];
+    }
+    let (path, source) = match keystore.strip_prefix("env:") {
+        Some(var) => {
+            let var = var.trim();
+            match probe.env(var) {
+                Some(value) => (value.trim().to_owned(), format!(" (from env:{var})")),
+                None => {
+                    return vec![Check::problem(
+                        s,
+                        name,
+                        CheckStatus::Warn,
+                        "android_keystore_env_unset",
+                        format!("keystore = \"env:{var}\" but {var} is not set: a release package fails"),
+                        format!("set {var} to the keystore path before `regia package --profile shipping`"),
+                    )];
+                }
+            }
+        }
+        None => (keystore.to_owned(), String::new()),
+    };
+    // The packager writes the resolved path verbatim into the generated Gradle project's
+    // `storeFile = file(...)`, and Gradle resolves a relative path against that module directory,
+    // so only a rooted path names the same file here and at signing time.
+    let rooted = Path::new(&path).has_root();
+    vec![if rooted && probe.is_file(Path::new(&path)) {
+        Check::ok(s, name, format!("keystore {path}{source}"))
+    } else {
+        let why = if rooted {
+            "is not a file"
+        } else {
+            "is relative (Gradle resolves it inside the generated project)"
+        };
+        Check::problem(
+            s,
+            name,
+            CheckStatus::Warn,
+            "android_keystore_not_found",
+            format!("keystore {path}{source} {why}: a release package fails"),
+            "point [platforms.android] keystore (or its env:VAR) at the absolute path of the .jks/.keystore file",
+        )
+    }]
 }
 
 /// The Android section: SDK, NDK, JDK, Gradle, adb, cargo-ndk and the Rust targets. Reads the real
@@ -2945,6 +3096,81 @@ mod tests {
     }
 
     #[test]
+    fn android_release_signing_warns_without_a_keystore() {
+        let fake = Fake::new("linux", &[]);
+        let codes_of = |probe: &Fake, manifest: Option<&str>| {
+            check_android_signing(probe, manifest)
+                .iter()
+                .map(|c| (c.code, c.status))
+                .collect::<Vec<_>>()
+        };
+        assert!(codes_of(&fake, None).is_empty(), "no manifest, no row");
+        assert!(
+            codes_of(&fake, Some("[project]\nname = \"partner-game\"\n")).is_empty(),
+            "no [platforms.android], no row"
+        );
+        let commented = "[project]\nname = \"partner-game\"\n\n[platforms.android]\nmin_sdk = 29\n\
+                         # keystore = \"env:REGIA_ANDROID_KEYSTORE\"\n";
+        assert_eq!(
+            codes_of(&fake, Some(commented)),
+            [("android_keystore_missing", CheckStatus::Warn)]
+        );
+        let rows = check_android_signing(&fake, Some(commented));
+        assert!(
+            rows[0]
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("REGIA_ANDROID_KEY_ALIAS")),
+            "{:?}",
+            rows[0].fix
+        );
+        let env = "[platforms.android]\nkeystore = \"env:REGIA_ANDROID_KEYSTORE\"\n";
+        assert_eq!(
+            codes_of(&fake, Some(env)),
+            [("android_keystore_env_unset", CheckStatus::Warn)]
+        );
+        let mut set = Fake::new("linux", &[]).var("REGIA_ANDROID_KEYSTORE", "/keys/upload.jks");
+        set.files.push(PathBuf::from("/keys/upload.jks"));
+        assert_eq!(codes_of(&set, Some(env)), [("ok", CheckStatus::Ok)]);
+        let literal = "[platforms.android]\nkeystore = \"/keys/upload.jks\"\n";
+        assert_eq!(
+            codes_of(&fake, Some(literal)),
+            [("android_keystore_not_found", CheckStatus::Warn)]
+        );
+        let mut present = Fake::new("linux", &[]);
+        present.files.push(PathBuf::from("/keys/upload.jks"));
+        assert_eq!(codes_of(&present, Some(literal)), [("ok", CheckStatus::Ok)]);
+    }
+
+    #[test]
+    fn android_release_signing_checks_the_resolved_keystore_file() {
+        let codes_of = |probe: &Fake, manifest: &str| {
+            check_android_signing(probe, Some(manifest))
+                .iter()
+                .map(|c| (c.code, c.status))
+                .collect::<Vec<_>>()
+        };
+        let env = "[platforms.android]\nkeystore = \"env:REGIA_ANDROID_KEYSTORE\"\n";
+        let dangling = Fake::new("linux", &[]).var("REGIA_ANDROID_KEYSTORE", "/keys/upload.jks");
+        assert_eq!(
+            codes_of(&dangling, env),
+            [("android_keystore_not_found", CheckStatus::Warn)],
+            "an env:VAR naming a missing file fails Gradle's signing step"
+        );
+        let mut relative = Fake::new("linux", &[]).var("REGIA_ANDROID_KEYSTORE", "keys/upload.jks");
+        relative.files.push(PathBuf::from("keys/upload.jks"));
+        assert_eq!(
+            codes_of(&relative, env),
+            [("android_keystore_not_found", CheckStatus::Warn)],
+            "Gradle resolves a relative storeFile inside the generated project, not the doctor's cwd"
+        );
+        let literal = "[platforms.android]\nkeystore = \"keys/upload.jks\"\n";
+        let rows = check_android_signing(&relative, Some(literal));
+        assert_eq!(rows[0].code, "android_keystore_not_found");
+        assert!(rows[0].detail.contains("relative"), "{:?}", rows[0].detail);
+    }
+
+    #[test]
     fn android_rust_checks_name_the_missing_targets() {
         let half = Fake::new(
             "linux",
@@ -3417,7 +3643,7 @@ mod tests {
 
     /// The whole report for `fake` (checks, JSON, text) as `run_with` builds it.
     fn report_of(fake: &Fake, args: &DoctorArgs) -> (Vec<Check>, Value, String) {
-        let sections = sections_for(args.platform.as_deref(), fake.host_os()).expect("sections");
+        let sections = sections_of(args, fake.host_os()).expect("sections");
         let host = HostScan::of(fake);
         let mut checks = collect_checks(args, fake, stub_gpu, &sections, &host);
         let mut rec = Recommended::of(&host.facts, &host.adapters);
@@ -3938,5 +4164,429 @@ mod tests {
             .args;
         assert!(args.redact);
         assert!(!Wrapper::try_parse_from(["x"]).expect("parse").args.redact);
+    }
+
+    /// Partner-game fixture trees for the `project` section (ADR-14773), built in a fresh temp
+    /// directory: `<dir>/engine` (a path engine with `vendor/naga` and `vendor/wgpu-hal`) beside
+    /// `<dir>/<name>`, the game.
+    mod partner_game {
+        use std::path::{Path, PathBuf};
+
+        use regia_templates::{ENGINE_CXXFLAGS, engine_cxxflags_line};
+
+        /// Writes `text` at `dir/rel`, making the directories.
+        pub(super) fn put(dir: &Path, rel: &str, text: &str) {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write fixture");
+        }
+
+        /// A fresh fixture root holding the path engine.
+        pub(super) fn root(tag: &str) -> PathBuf {
+            let dir = regia_test_utils::unique_temp_dir(tag);
+            for krate in ["regia", "regia_steam"] {
+                put(
+                    &dir,
+                    &format!("engine/crates/{krate}/Cargo.toml"),
+                    &format!("[package]\nname = \"{krate}\"\n"),
+                );
+            }
+            for krate in ["naga", "wgpu-hal"] {
+                put(
+                    &dir,
+                    &format!("engine/vendor/{krate}/Cargo.toml"),
+                    &format!("[package]\nname = \"{krate}\"\n"),
+                );
+            }
+            dir
+        }
+
+        /// The bare game: one binary depending on the path engine, nothing at the root.
+        pub(super) fn bare(dir: &Path, deps: &str) -> PathBuf {
+            let game = dir.join("partner-game-bare");
+            put(&game, "Regia.toml", "[project]\nname = \"partner-game\"\n");
+            put(
+                &game,
+                "Cargo.toml",
+                &format!(
+                    "[package]\nname = \"partner-game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}"
+                ),
+            );
+            put(&game, "src/main.rs", "fn main() {}\n");
+            game
+        }
+
+        /// The engine CXXFLAGS `[env]` table.
+        pub(super) fn env_table() -> String {
+            let mut out = String::from("[env]\n");
+            for (triple, value) in ENGINE_CXXFLAGS {
+                out.push_str(&engine_cxxflags_line(triple, value));
+                out.push('\n');
+            }
+            out
+        }
+
+        /// A config with every engine root setting.
+        pub(super) fn full_config() -> String {
+            format!(
+                "{}\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"--remap-path-prefix=/home=/builder\"]\n",
+                env_table()
+            )
+        }
+
+        /// The game every check passes on: `<dir>/partner-game-path`.
+        pub(super) fn path_game(dir: &Path) -> PathBuf {
+            let game = dir.join("partner-game-path");
+            put(&game, "Regia.toml", "[project]\nname = \"partner-game\"\n");
+            put(
+                &game,
+                "Cargo.toml",
+                "[package]\nname = \"partner-game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = { path = \"../engine/crates/regia\" }\n\n\
+                 [patch.crates-io]\nnaga = { path = \"../engine/vendor/naga\" }\n\
+                 wgpu-hal = { path = \"../engine/vendor/wgpu-hal\" }\n\n\
+                 [profile.dev.package.\"*\"]\nopt-level = 2\n",
+            );
+            put(&game, "src/main.rs", "fn main() {}\n");
+            put(
+                &game,
+                "build.rs",
+                "fn main() {\n    println!(\"cargo:rustc-link-arg-bins={}\", main_stack_link_arg(\"msvc\"));\n}\n",
+            );
+            put(&game, ".cargo/config.toml", &full_config());
+            game
+        }
+
+        /// A git-engine game whose patch lines name `patch_ref`, the dependency `tag = "v0.9.0"`.
+        pub(super) fn git_game(dir: &Path, patch_ref: &str) -> PathBuf {
+            let game = dir.join("partner-game-git");
+            let url = "https://example.invalid/regia.git";
+            put(&game, "Regia.toml", "[project]\nname = \"partner-game\"\n");
+            put(
+                &game,
+                "Cargo.toml",
+                &format!(
+                    "[package]\nname = \"partner-game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                     [dependencies]\nregia = {{ git = \"{url}\", tag = \"v0.9.0\" }}\n\n\
+                     [patch.crates-io]\nnaga = {{ git = \"{url}\", {patch_ref} }}\n\
+                     wgpu-hal = {{ git = \"{url}\", {patch_ref} }}\n"
+                ),
+            );
+            put(&game, "src/main.rs", "fn main() {}\n");
+            game
+        }
+    }
+
+    /// The `project` rows of `--platform project` on `game` (no CARGO_HOME config) as
+    /// `name → (status, code, fix)`.
+    fn project_rows(
+        fake: &Fake,
+        game: &Path,
+    ) -> BTreeMap<String, (&'static str, &'static str, Option<String>)> {
+        let mut args = json_args(Some("project"));
+        args.project = game.to_path_buf();
+        let (checks, json, _) = report_of(fake, &args);
+        assert_eq!(json["sections"], json!(["host", "project"]), "{json:#}");
+        checks
+            .into_iter()
+            .filter(|c| c.section == "project")
+            .map(|c| (c.name.clone(), (c.status.label(), c.code, c.fix)))
+            .collect()
+    }
+
+    /// A probe with no Cargo home (so no user config joins the chain).
+    fn project_fake() -> Fake {
+        Fake::new("linux", &[]).var("CARGO_HOME", "/nonexistent-regia-cargo-home")
+    }
+
+    #[test]
+    fn project_is_a_platform_with_host() -> Result<()> {
+        let names: Vec<_> = sections_for(Some("project"), "linux")?
+            .into_iter()
+            .map(Section::name)
+            .collect();
+        assert_eq!(names, ["host", "project"]);
+        assert!(PLATFORMS.contains(&"project"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_project_section_joins_a_plain_run_only_in_a_game_project() -> Result<()> {
+        let dir = partner_game::root("doctor-project-default");
+        let game = partner_game::bare(&dir, "regia = { path = \"../engine/crates/regia\" }\n");
+        let mut args = json_args(None);
+        args.project = game.clone();
+        assert!(sections_of(&args, "linux")?.contains(&Section::Project));
+        args.platform = Some("all".into());
+        assert!(sections_of(&args, "linux")?.contains(&Section::Project));
+        args.platform = Some("linux".into());
+        assert!(!sections_of(&args, "linux")?.contains(&Section::Project));
+        args.platform = None;
+        args.project = dir.join("engine");
+        assert!(!sections_of(&args, "linux")?.contains(&Section::Project));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bare_partner_game_fails_the_patch_table_and_warns_on_the_rest() {
+        let dir = partner_game::root("doctor-project-bare");
+        let game = partner_game::bare(&dir, "regia = { path = \"../engine/crates/regia\" }\n");
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(rows["patch_table"].0, "fail", "{rows:?}");
+        assert_eq!(rows["patch_table"].1, "patch_table_missing");
+        let fix = rows["patch_table"].2.clone().unwrap_or_default();
+        assert!(fix.starts_with("regia upgrade-project --write"), "{fix}");
+        assert!(
+            fix.contains("naga = { path = \"../engine/vendor/naga\" }"),
+            "{fix}"
+        );
+        assert_eq!(
+            (rows["cxxflags_env"].0, rows["cxxflags_env"].1),
+            ("warn", "cxxflags_missing")
+        );
+        assert!(
+            rows["cxxflags_env"].2.as_deref().is_some_and(
+                |fix| fix.contains("CXXFLAGS_x86_64_pc_windows_msvc = \"/UASTCENC_NO_INVARIANCE\"")
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(
+            (rows["path_remap"].0, rows["path_remap"].1),
+            ("warn", "path_remap_missing")
+        );
+        assert_eq!(
+            (rows["windows_stack"].0, rows["windows_stack"].1),
+            ("warn", "windows_stack_missing")
+        );
+        assert!(
+            rows["windows_stack"].2.as_deref().is_some_and(|fix| fix.contains(
+                "        Ok(\"msvc\") => println!(\"cargo:rustc-link-arg-bins=/STACK:8388608\"),\n"
+            ) && fix.contains("CARGO_CFG_TARGET_OS")),
+            "{rows:?}"
+        );
+        assert_eq!((rows["feature_sdks"].0, rows["feature_sdks"].1), ("ok", "ok"));
+        assert_eq!(
+            (rows["dev_opt_level"].0, rows["dev_opt_level"].1),
+            ("info", "dev_opt_level_unset")
+        );
+        // Every problem row names its fix.
+        for (name, (status, _, fix)) in &rows {
+            if matches!(*status, "warn" | "fail") {
+                assert!(fix.is_some(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_partner_game_with_every_root_setting_passes() {
+        let dir = partner_game::root("doctor-project-path");
+        let game = partner_game::path_game(&dir);
+        let rows = project_rows(&project_fake(), &game);
+        for name in [
+            "patch_table",
+            "cxxflags_env",
+            "path_remap",
+            "windows_stack",
+            "feature_sdks",
+            "dev_opt_level",
+        ] {
+            assert_eq!(rows[name].0, "ok", "{name}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_line_off_the_engine_path_fails_with_the_exact_line() {
+        let dir = partner_game::root("doctor-project-path-off");
+        let game = partner_game::path_game(&dir);
+        let manifest = std::fs::read_to_string(game.join("Cargo.toml")).expect("read");
+        let manifest = manifest.replace("../engine/vendor/naga", "../elsewhere/naga");
+        partner_game::put(&game, "Cargo.toml", &manifest);
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(
+            (rows["patch_table"].0, rows["patch_table"].1),
+            ("fail", "patch_table_mismatch"),
+            "{rows:?}"
+        );
+        let fix = rows["patch_table"].2.clone().unwrap_or_default();
+        assert!(
+            fix.contains("naga = { path = \"../engine/vendor/naga\" }"),
+            "{fix}"
+        );
+        assert!(!fix.contains("wgpu-hal"), "only the wrong line is named: {fix}");
+    }
+
+    #[test]
+    fn a_git_partner_game_passes_on_the_same_tag_and_fails_on_another_rev() {
+        let dir = partner_game::root("doctor-project-git");
+        let game = partner_game::git_game(&dir, "tag = \"v0.9.0\"");
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(rows["patch_table"].0, "ok", "{rows:?}");
+
+        let dir = partner_game::root("doctor-project-git-rev");
+        let game = partner_game::git_game(&dir, "rev = \"0123abcd\"");
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(
+            (rows["patch_table"].0, rows["patch_table"].1),
+            ("fail", "patch_table_mismatch"),
+            "{rows:?}"
+        );
+        let fix = rows["patch_table"].2.clone().unwrap_or_default();
+        assert!(
+            fix.contains("naga = { git = \"https://example.invalid/regia.git\", tag = \"v0.9.0\" }"),
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn a_parent_directory_cargo_config_counts() {
+        let dir = partner_game::root("doctor-project-parent");
+        // The game sits one level down in a workspace directory whose `.cargo/config.toml` holds
+        // the settings; Cargo reads it for builds in every directory under it.
+        let ws = dir.join("ws");
+        partner_game::put(&ws, ".cargo/config.toml", &partner_game::full_config());
+        let game = partner_game::bare(&ws, "regia = { path = \"../../engine/crates/regia\" }\n");
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(rows["cxxflags_env"].0, "ok", "{rows:?}");
+        assert_eq!(rows["path_remap"].0, "ok", "{rows:?}");
+        // A nearer config with another value overrides the parent's, and fails.
+        partner_game::put(
+            &game,
+            ".cargo/config.toml",
+            "[env]\nCXXFLAGS_x86_64_unknown_linux_gnu = \"-O2\"\n",
+        );
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(
+            (rows["cxxflags_env"].0, rows["cxxflags_env"].1),
+            ("fail", "cxxflags_differs"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["cxxflags_env"].2.as_deref().map(|fix| fix.lines().last()),
+            Some(Some(
+                "CXXFLAGS_x86_64_unknown_linux_gnu = \"-ffp-contract=off -UASTCENC_NO_INVARIANCE\""
+            ))
+        );
+    }
+
+    #[test]
+    fn a_cargo_home_config_counts_after_the_project_chain() {
+        let dir = partner_game::root("doctor-project-home");
+        let game = partner_game::bare(&dir, "regia = { path = \"../engine/crates/regia\" }\n");
+        let home = dir.join("cargo-home");
+        partner_game::put(
+            &home,
+            "config.toml",
+            "[build]\nrustflags = [\"--remap-path-prefix=/home/me=~\"]\n",
+        );
+        let fake = Fake::new("linux", &[]).var("CARGO_HOME", &home.to_string_lossy());
+        assert_eq!(project_rows(&fake, &game)["path_remap"].0, "ok");
+    }
+
+    #[test]
+    fn steamworks_without_its_sdk_fails_naming_the_variable() {
+        let dir = partner_game::root("doctor-project-steam");
+        let game = partner_game::bare(
+            &dir,
+            "regia = { path = \"../engine/crates/regia\" }\n\
+             regia_steam = { path = \"../engine/crates/regia_steam\", features = [\"steamworks\"] }\n",
+        );
+        let rows = project_rows(&project_fake(), &game);
+        assert_eq!(
+            (rows["feature_sdks"].0, rows["feature_sdks"].1),
+            ("fail", "feature_sdk_missing"),
+            "{rows:?}"
+        );
+        let mut args = json_args(Some("project"));
+        args.project = game.clone();
+        let (checks, _, _) = report_of(&project_fake(), &args);
+        let row = checks.iter().find(|c| c.name == "feature_sdks").expect("row");
+        assert!(row.detail.contains("STEAM_SDK_LOCATION"), "{row:?}");
+        // With the variable set it passes.
+        let fake = project_fake().var("STEAM_SDK_LOCATION", "/sdk/steamworks");
+        assert_eq!(project_rows(&fake, &game)["feature_sdks"].0, "ok");
+    }
+
+    #[test]
+    fn feature_sdks_read_dependency_and_own_feature_lists() {
+        let dir = partner_game::root("doctor-project-features");
+        let game = partner_game::bare(
+            &dir,
+            "regia = { path = \"../engine/crates/regia\", features = [\"dlss\", \"media-codecs-asm\"] }\n\n\
+             [features]\nupscale = [\"regia/xess\"]\n",
+        );
+        let rows = project_rows(&project_fake(), &game);
+        // nasm missing fails; the upscalers without SDKs only warn (they build a stub).
+        assert_eq!(rows["feature_sdks"].0, "fail", "{rows:?}");
+        let fake = Fake::new("linux", &[("nasm --version", "NASM version 2.16.03")])
+            .var("CARGO_HOME", "/nonexistent-regia-cargo-home");
+        let mut args = json_args(Some("project"));
+        args.project = game.clone();
+        let (checks, _, _) = report_of(&fake, &args);
+        let row = checks.iter().find(|c| c.name == "feature_sdks").expect("row");
+        assert_eq!(row.status, CheckStatus::Warn, "{row:?}");
+        for key in ["DLSS_SDK", "VULKAN_SDK", "XESS_SDK"] {
+            assert!(row.detail.contains(key), "{key}: {row:?}");
+        }
+        let fake = fake
+            .var("DLSS_SDK", "/sdk/dlss")
+            .var("VULKAN_SDK", "/sdk/vulkan")
+            .var("XESS_SDK", "/sdk/xess");
+        assert_eq!(project_rows(&fake, &game)["feature_sdks"].0, "ok");
+    }
+
+    #[test]
+    fn a_differing_cxxflags_line_fixes_only_that_triple() {
+        // `CXXFLAGS_aarch64_apple_ios` is a prefix of `CXXFLAGS_aarch64_apple_ios_sim`: the fix
+        // names the line that differs and no other.
+        let mut env = String::from("[env]\n");
+        for (triple, value) in regia_templates::ENGINE_CXXFLAGS {
+            let value = if *triple == "aarch64-apple-ios-sim" {
+                "-O2"
+            } else {
+                *value
+            };
+            env.push_str(&regia_templates::engine_cxxflags_line(triple, value));
+            env.push('\n');
+        }
+        let config = project::ConfigFile {
+            path: PathBuf::from("/game/.cargo/config.toml"),
+            table: env.parse().unwrap_or_default(),
+        };
+        let row = project::check_cxxflags_env(&[config]);
+        assert_eq!(row.code, "cxxflags_differs", "{row:?}");
+        let fix = row.fix.unwrap_or_default();
+        let lines: Vec<&str> = fix.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            ["CXXFLAGS_aarch64_apple_ios_sim = \"-ffp-contract=off -UASTCENC_NO_INVARIANCE\""],
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn project_codes_are_snake_case_and_problems_name_a_fix() {
+        let dir = partner_game::root("doctor-project-codes");
+        let games = [
+            partner_game::bare(
+                &dir,
+                "regia_steam = { path = \"../engine/crates/regia_steam\", features = [\"steamworks\"] }\n",
+            ),
+            partner_game::path_game(&dir),
+            partner_game::git_game(&dir, "branch = \"main\""),
+        ];
+        for game in &games {
+            let mut args = json_args(Some("project"));
+            args.project = game.clone();
+            let (checks, _, _) = report_of(&project_fake(), &args);
+            for c in checks.iter().filter(|c| c.section == "project") {
+                assert!(
+                    c.code.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'),
+                    "{c:?}"
+                );
+                if matches!(c.status, CheckStatus::Warn | CheckStatus::Fail) {
+                    assert!(c.fix.is_some(), "{c:?}");
+                }
+            }
+        }
     }
 }

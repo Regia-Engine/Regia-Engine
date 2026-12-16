@@ -64,7 +64,14 @@ when the policy allows. The connection closes when the app exits.
 
 `quit.request { "mode": "fast" }` skips the teardown: the windows are hidden at once, and a frame
 later a bounded flush runs and the process ends (see [fast quit and single
-instance](process-guards.md)).
+instance](process-guards.md)). A fast quit the app thread does not take within the request's deadline
+(30 s, or `timeout_ms` plus 5 s) still ends the process on both WebSocket and local transports: the
+answer is `F0006` "no answer within ... ms; the process ends now with exit code 5", and the process
+ends about 250 ms later with code 5 (the fast exit's deadline code) without its flush (ADR-14183,
+ADR-14627). Callers without `play` permission (or scoped tools without `quit.request` and `play`),
+requests already claimed by the app thread, and processes already inside a deliberate/fast exit
+flush keep the plain `F0006` and are not cut short. A clean quit keeps the plain `F0006` and the
+process runs on, since the game may refuse a clean quit.
 
 Every quit (this request, a closed window, `AppExit`, `regia::request_clean_exit`) runs the engine's
 clean exit: stop the pipeline warm, leave fullscreen, wait for the GPU (at most 1 s), drop the

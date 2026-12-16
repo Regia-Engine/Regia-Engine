@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT-0
-//! A dense DO27-style tactical HUD: resource bars, mission timer, objectives, a toast, a framed
+//! A dense partner-style tactical HUD: resource bars, mission timer, objectives, a toast, a framed
 //! minimap with unit markers, a chat/order log, unit cards, a command grid and a tooltip. Used
 //! for by-eye review at Deck/1080p/1440p/4K (`examples/ui_shots.rs`) and the UI cost bench
 //! (`tests/hud_cost.rs`). Every image is generated procedurally at startup.

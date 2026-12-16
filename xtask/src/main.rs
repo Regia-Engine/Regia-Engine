@@ -7,7 +7,7 @@
 //!   builds compile (spec 76 § 2, ADR-11115).
 //! - `check-net-core`: the ECS-free core of `regia_net` builds, links no ECS crate and runs the
 //!   two-client headless example without the `ecs` feature (spec 120 § 3.2 and § 15.5, ADR-8501).
-//! - `check-features [--list] [--set NAME] [--packages a,b] [--check]`: compile and lint every optional
+//! - `check-features [--list] [--set NAME] [--packages a,b] [--check] [--carry FILE]`: compile and lint every optional
 //!   Cargo feature set the default build never builds, one row at a time (ADR-2322, `docs/04` § 11).
 //! - `check-versions`: one version per coupled crate in runtime crates (`docs/03` § 2).
 //! - `duplicate-deps [--update]`: fail when `cargo tree -d --workspace -e normal` shows a crate
@@ -19,11 +19,15 @@
 //!   file (MPL-2.0; MIT-0 in samples and templates; a ported file's upstream id), ADR-10225.
 //! - `sbom [--profile engine|game] [--out FILE] [--timestamp]`: CycloneDX 1.5 bill of materials (ADR-2760).
 //! - `demo-notices [--check] [--verify DIR]`: the free demo's notices from the `showcase` tree, plus the offline/privacy rules (ADR-3111).
-//! - `downstream-check [--target T] [--mode plain|patched|both] [--build] [--engine git:<url>#<rev>] [--out DIR]`: a game
-//!   crate outside the engine workspace builds against the engine without and with the root patch table (ADR-12561).
+//! - `downstream-check [--target T] [--keep] [--template ID] [--seed DIR] [--regia EXE]`: a `regia new` project outside
+//!   the engine workspace checks against this checkout with the vendored wgpu-hal, passes `regia doctor --platform project`,
+//!   and gets its patch table and `[env]` back from `regia upgrade-project --write` (ADR-14840). `--scratch-games [--mode
+//!   plain|opt-out|patched|all] [--build] [--engine git:<url>#<rev>] [--out DIR]`: the scratch games instead; without
+//!   the root patch table the build must fail, with the `upstream-wgpu-hal` opt-out and with the table it must build
+//!   (ADR-12561, ADR-14772).
 //! - `build-times [--no-clean]`: measure the build budgets of `docs/03` § 6.
 //! - `check-exports`: dynamic-symbol budget for `regia_dylib` (ADR-015, `docs/06` § 5).
-//! - `android-pass --package <id>`: install, lifecycle, presets, DO27 map and thermal run on a device.
+//! - `android-pass --package <id>`: install, lifecycle, presets, partner map and thermal run on a device.
 //! - `android-budgets --run <dir> [--budgets <file>]`: one verdict per budget for a finished `android-pass` run.
 //! - `android-lifecycle --package <id>`: home/resume, rotation and leak check on a device (`specs/11` § 8).
 //! - `soak`: long-run stability sessions with budgets (`docs/06` § 4, M18).
@@ -52,7 +56,7 @@
 //!   `book/COVERAGE.md` row and a guide page (spec 96); `book-check` runs it too.
 //! - `agent-examples [--print-baseline]`: the JSON examples in the agent guide against the protocol (a ratchet over
 //!   `docs/ci/agent-examples.toml`).
-//! - `alpha-triage`: turn DO27 alpha session logs (Regia Engine telemetry JSONL and feedback bundles)
+//! - `alpha-triage`: turn a partner game alpha session logs (Regia Engine telemetry JSONL and feedback bundles)
 //!   into a triage report (markdown + JSON summary).
 //! - `manual [--check] [--no-mdbook]`: regenerate the reference pages, write `docs/manual/manual.html`, build the mdBook site.
 //!   `--check` is a preflight step (ADR-11269).
@@ -75,7 +79,7 @@
 //!   (ADR-11128), so a clean scan is a check of the typed tree; `--lexical-only` skips that pass.
 //! - `check-shaders`: create every engine shader module (render pipelines, plus terrain, UI, VFX and lookdev WGSL) under Vulkan validation, then run the DX12 and MSL checks (`xtask::dx12_shaders`) over the other crates' shaders; `--matrix [--json]` runs the shader permutation matrix (ADR-2644).
 //! - `golden-sheets --from <rev> --to <rev>`: contact sheets of every golden PNG that changed between two revisions.
-//! - `smoke`: engine side of the DO27 alpha smoke list (PASS / FAIL / N-A, JSON and Markdown).
+//! - `smoke`: engine side of the partner game alpha smoke list (PASS / FAIL / N-A, JSON and Markdown).
 //! - `editor-smoke [--only GLOB] [--skip GLOB] [--card N] [--windowed] [--keep-going]`: drive every editor panel,
 //!   menu item, command and action through the agent protocol and report what broke (ADR-7865).
 //!   `--scenes` runs only rows 19–21 (ultrawide, black sky, many units).
@@ -94,7 +98,7 @@
 //! - `dist --target windows|deck [--dry-run] [--from DIR] [--git REV] [--readme FILE] [--verify PATH]`: a test bundle (binaries,
 //!   licenses, README, pipeline caches, `dist-manifest.json`) as a zip (Windows) or tar (Steam Deck).
 //! - `demo-package [--scene DIR] [--targets windows,linux] [--app-id N] [--check] [--verify DIR]`: the free-camera demo as bundles, a
-//!   Steam depot folder, archives with checksums and the Deck check steps; fails on DO27 content or an unlicensed asset (ADR-2827).
+//!   Steam depot folder, archives with checksums and the Deck check steps; fails on partner content or an unlicensed asset (ADR-2827).
 //! - `flaky [--check] [--gate-args lvp|gpu]`: the flaky-test registry (`docs/ci/flaky-tests.toml`).
 //! - `check-ecology`: every `.biome.ron` validated for plausible ecology with its `.ecology.ron` (ADR-2456).
 //! - `binary-size [--target T] [--template ID] [--json] [--check] [--update]`: shipping binary size by crate against `docs/ci/size-budgets.toml` (ADR-3188).
@@ -129,6 +133,8 @@
 //!   runner, `cargo test -p` per package, deleting each package's test executables after it (ADR-11227).
 //! - `comment-lint [--check] [--by-dir] [--rule ID] [--path PREFIX]`: comments say what the code does and the
 //!   technical reason why; process narrative (who decided, which tool, review history, dates, SHAs) is a hit (ADR-12214).
+//! - `check-partner-names [--branch NAME]...`: no partner-game name in the tree's text or file names, or in the
+//!   given branch names; exit 1 on a hit (ADR-14223).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -181,7 +187,7 @@ enum Cmd {
     /// the `ecs` feature.
     CheckNetCore,
     /// Compile and lint every optional Cargo feature set the default workspace build never builds
-    /// (the feature matrix, ADR-2322); lists every failing row.
+    /// (the feature matrix, ADR-2322); --carry FILE reuses unchanged passes; lists every failing row.
     CheckFeatures(feature_matrix::Args),
     /// Compare the stable crates' public API with `docs/api-snapshots/`; fail on a removed or changed item.
     ApiSnapshot(api_snapshot::Args),
@@ -266,14 +272,15 @@ enum Cmd {
     AndroidLifecycle(android_lifecycle::Args),
     /// Check runtime crates and lint both Apple iOS targets on the Mac.
     IosCheck(xtask::ios_check::Args),
-    /// Build a game crate outside the engine workspace against the engine, without and with the
-    /// root `[patch.crates-io]` table (ADR-12561).
-    DownstreamCheck(xtask::downstream_check::Args),
+    /// Check a `regia new` project outside the engine workspace against this checkout: vendored
+    /// wgpu-hal, `regia doctor`, and `regia upgrade-project` restoring the root settings
+    /// (ADR-14840); `--scratch-games` builds the scratch games instead (ADR-12561).
+    DownstreamCheck(xtask::downstream_project::Args),
     /// Run core libtest executables inside an explicitly selected iOS Simulator.
     IosTestRunner(xtask::ios_test_runner::Args),
     /// Bundle and drive the iOS Simulator agent functional pass; retain per-row evidence.
     IosSimPass(xtask::ios_sim_pass::Args),
-    /// The one-command real-device pass: install, lifecycle, presets, DO27 map, thermal run.
+    /// The one-command real-device pass: install, lifecycle, presets, partner map, thermal run.
     AndroidPass(android_pass::Args),
     /// The verdict per budget of a finished `android-pass` run.
     AndroidBudgets(android_pass::budgets::Args),
@@ -300,10 +307,10 @@ enum Cmd {
     /// The Regia Editor's app icons (PNGs, .ico, .icns) from `crates/regia_editor/assets/icon/regia-editor.svg`
     /// (ADR-20000); `--check` compares instead of writing.
     EditorIcons(xtask::editor_icons::Args),
-    /// DO27's frame-time bench on its real maps: builds `lookdev`'s `do27_bench` in release and
-    /// runs it with these arguments (needs `REGIA_DO27_CONTENT`; see `samples/lookdev/src/bin/do27_bench.rs`).
-    BenchDo27 {
-        /// Arguments for `do27_bench` (`--maps`, `--tiers`, `--sizes`, `--out`, `--baseline`, ...).
+    /// a partner game's frame-time bench on its real maps: builds `lookdev`'s `partner_bench` in release and
+    /// runs it with these arguments (needs `REGIA_PARTNER_CONTENT`; see `samples/lookdev/src/bin/partner_bench.rs`).
+    BenchPartner {
+        /// Arguments for `partner_bench` (`--maps`, `--tiers`, `--sizes`, `--out`, `--baseline`, ...).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -426,11 +433,11 @@ enum Cmd {
     /// Check the v0.5.0 evidence ledger: every burn-down row, cited commit, evidence file
     /// and integration claim (`docs/release/v0.5.0-evidence-ledger.md`, ADR-4935).
     ReleaseLedger(xtask::release_ledger::Args),
-    /// Engine side of the DO27 alpha smoke list. Prints PASS / FAIL / N-A / REPORT and writes
+    /// Engine side of the partner game alpha smoke list. Prints PASS / FAIL / N-A / REPORT and writes
     /// `alpha-smoke.json` and `alpha-smoke.md`. Exit 1 when any row fails. A REPORT row
     /// is measured and printed and does not fail the run.
     ///
-    /// Hitches are `do27_chase --soak minute` on both DO27 maps (judge a release build:
+    /// Hitches are `partner_chase --soak minute` on both partner maps (judge a release build:
     /// debug frame times are not the alpha gate). The tunnel-interior plate writes the
     /// mouth screenshot. The whole run is meant to stay under 15 minutes on the 5080.
     Smoke(smoke::SmokeArgs),
@@ -445,7 +452,7 @@ enum Cmd {
     Coverage(coverage::Args),
     /// Mutation testing of named crates through `cargo mutants`, with a checked-in skip list (ADR-3389, `docs/06` § 20).
     Mutants(mutants::Args),
-    /// Nightly DO27 player sweep: cold launch, replay, quits, crash. Posts a markdown table.
+    /// Nightly a partner game player sweep: cold launch, replay, quits, crash. Posts a markdown table.
     PlayerSweep(player_sweep::SweepArgs),
     /// Player sweep scenes at the standard profiles; writes `sweep.csv` and `sweep.json` under `--out`.
     ///
@@ -455,7 +462,7 @@ enum Cmd {
     /// full and indirect, on one contact sheet, plus `summary.json`. `--read` prints its table.
     GiCompare(gi_compare::Args),
     /// Bench suite (`bindless`, `gi`, `baked-light`) on the card `REGIA_GPU_INDEX` selects, using a
-    /// prebuilt `do27_chase`; writes `gpu-bench.json` and `gpu-bench.md` under `--out`.
+    /// prebuilt `partner_chase`; writes `gpu-bench.json` and `gpu-bench.md` under `--out`.
     ///
     /// Builds nothing, holds `/tmp/regia-gpu-<n>.lock` then `/tmp/ferrite-gpu-<n>.lock` per run and refuses GPU 6. The baked-light
     /// suite reports `not available` on a build without the baked-GI runtime.
@@ -489,7 +496,7 @@ enum Cmd {
         #[arg(long)]
         symbols: Option<PathBuf>,
     },
-    /// Turn DO27 alpha session logs (Regia Engine telemetry JSONL and feedback bundles) into a
+    /// Turn a partner game alpha session logs (Regia Engine telemetry JSONL and feedback bundles) into a
     /// triage report: per-session frame-time tables, cross-session groups by GPU and preset,
     /// crash signatures and suspected engine issues. Markdown to stdout (or `--out`), JSON
     /// summary with `--json`.
@@ -501,7 +508,7 @@ enum Cmd {
     Dist(xtask::dist::Args),
     /// Build the free-camera demo for Linux and Windows (shipping profile, panic = abort) and lay it out
     /// for upload: the bundles, a Steam depot folder with steamcmd scripts, plain archives with
-    /// `CHECKSUMS.b3` and the Steam Deck check steps. Fails on any Direct Order 27 content path and on an
+    /// `CHECKSUMS.b3` and the Steam Deck check steps. Fails on any partner content path and on an
     /// asset with no licence row. Uploads nothing and reads no credential.
     DemoPackage(xtask::demo_package::Args),
     /// Stage a finished demo package (`cargo xtask demo-package`) into the steamcmd content layout:
@@ -598,6 +605,12 @@ enum Cmd {
     /// process narrative (who decided or asked, which tool, review history, dates, commit SHAs,
     /// release chatter). Exit 0 with the report; `--check` exits 1 on any hit (ADR-12214).
     CommentLint(xtask::comment_lint::Args),
+    /// No partner-game name in the tree: text, file names, and (`--branch NAME`) a branch name before
+    /// it is created. Exit 1 on any hit (ADR-14223).
+    CheckPartnerNames(xtask::partner_names::Args),
+    /// No game name in a built public export: file names, text, and binary content. Exit 1 on any
+    /// hit, with `file:line` (ADR-14227).
+    CheckPublicNames(xtask::partner_names::PublicArgs),
     /// Fail a test pass that wrote into the source tree: `snapshot --out FILE` lists every path before
     /// the tests, `check --snapshot FILE` walks again after them and names each added or removed path
     /// (ADR-12442).
@@ -777,9 +790,6 @@ fn run() -> Result<ExitCode> {
             let ported = notices::load_ported(&root)?;
             let mut problems = notices::validate_ported(&ported);
             problems.extend(notices::check_ported_files(&root, &ported));
-            let do27 = xtask::do27_ports::load(&root)?;
-            problems.extend(xtask::do27_ports::validate(&do27));
-            problems.extend(xtask::do27_ports::check_files(&root, &do27));
             let absorb = notices::load_absorb(&root)?;
             problems.extend(notices::validate_absorb(&root, &absorb));
             if !problems.is_empty() {
@@ -959,7 +969,7 @@ fn run() -> Result<ExitCode> {
             ExitCode::SUCCESS
         }
         Cmd::DownstreamCheck(args) => {
-            xtask::downstream_check::run(&args, &root)?;
+            xtask::downstream_project::run(&args, &root)?;
             ExitCode::SUCCESS
         }
         Cmd::IosTestRunner(args) => {
@@ -975,11 +985,19 @@ fn run() -> Result<ExitCode> {
         Cmd::MacPass(args) => mac_pass::run(&args, &root)?,
         Cmd::Soak(args) => return soak::run(&args, &root),
         Cmd::Budgets { command } => return soak::budgets_command(&command, &root),
-        Cmd::BenchDo27 { args } => {
+        Cmd::BenchPartner { args } => {
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
             let status = std::process::Command::new(cargo)
                 .current_dir(&root)
-                .args(["run", "--release", "-p", "lookdev", "--bin", "do27_bench", "--"])
+                .args([
+                    "run",
+                    "--release",
+                    "-p",
+                    "lookdev",
+                    "--bin",
+                    "partner_bench",
+                    "--",
+                ])
                 .args(&args)
                 .status()
                 .context("running cargo")?;
@@ -1147,6 +1165,8 @@ fn run() -> Result<ExitCode> {
         Cmd::PublicExport(args) => return xtask::public_export::run(&root, &args),
         Cmd::TestShard(args) => return xtask::test_shard::run(&root, &args),
         Cmd::CommentLint(args) => return xtask::comment_lint::run(&root, &args),
+        Cmd::CheckPartnerNames(args) => return xtask::partner_names::run(&root, &args),
+        Cmd::CheckPublicNames(args) => return xtask::partner_names::run_public(&args),
         Cmd::TreeGuard(args) => return xtask::tree_guard::run(&root, &args),
         Cmd::LevelLoad { path } => xtask::level_load::run(&path),
     })

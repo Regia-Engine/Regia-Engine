@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! K4 guard (plan row W-29; DO27's ruling on the Stage B known-issue plans, 2026-11-17: K4 is not
+//! K4 guard (plan row W-29; a partner game's ruling on the Stage B known-issue plans, 2026-11-17: K4 is not
 //! changed in Stage B). The host step reads the floor twice, in this order: the hover step
 //! (`regia_detsim::hover`, S-07) reads it at the pre-move XZ for the spring and the climb lead, and
 //! the ground pass (`compat::hover_ground::ground_hover_hull`'s arithmetic) reads it at the
@@ -7,7 +7,7 @@
 //! hull crosses it and as an echo of about `-h` on the next tick, after which the spring climbs
 //! back. This test pins that order and that the echo lasts exactly one tick, as a documented,
 //! measured property. Collapsing the two reads into one changes handling on every slope; it needs
-//! a DO27 handling lane with a parity run and its own sim-version bump, not this suite.
+//! A partner game handling lane with a parity run and its own sim-version bump, not this suite.
 
 use regia_detsim::float::det_max;
 use regia_detsim::hover::{self, HoverParams, HoverState};
@@ -19,7 +19,7 @@ fn floor(x: f32, h: f32) -> f32 {
     if x < 10.0 { 0.0 } else { h }
 }
 
-/// One host tick in DO27's order. Returns the displayed body height.
+/// One host tick in a partner game's order. Returns the displayed body height.
 fn host_tick(
     params: &HoverParams,
     s: &mut HoverState,

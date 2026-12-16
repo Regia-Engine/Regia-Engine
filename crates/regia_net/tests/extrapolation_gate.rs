@@ -24,7 +24,7 @@ use regia_scene::transform::Transform;
 const TAG_STATE: u8 = 7;
 const TAG_STATE_ENTROPY: u8 = 8;
 
-/// The gate the owner may make the default (spec 120 § 8.2: DO27's 2 cm).
+/// The gate the owner may make the default (spec 120 § 8.2: a partner game's 2 cm).
 const GATE_M: f32 = 0.02;
 
 fn setup_with(world: &mut World, gate: Option<f32>) {

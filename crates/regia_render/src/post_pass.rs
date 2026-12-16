@@ -250,9 +250,24 @@ impl PostChain {
     /// and the meter divide it out.
     /// Moves `other`'s shader module, layouts, samplers and per-format pipelines into a chain
     /// that has none yet (`FrameRenderer::adopt_warm_pipelines`); no frame state moves.
-    pub(crate) fn adopt_pipelines(&mut self, other: &mut PostChain) -> bool {
-        if self.module.is_some() || other.module.is_none() {
+    ///
+    /// With `keyed` (both chains built from the same shader epoch), a chain that has its own
+    /// module takes only the per-format pipelines `other` has and it lacks (a target format a
+    /// warm copy renderer drew into first): the post layout is the same descriptor on every
+    /// chain, which wgpu deduplicates into one layout per device.
+    pub(crate) fn adopt_pipelines(&mut self, other: &mut PostChain, keyed: bool) -> bool {
+        if other.module.is_none() {
             return false;
+        }
+        if self.module.is_some() {
+            if !keyed {
+                return false;
+            }
+            let before = self.pipelines.len();
+            for (key, pipeline) in other.pipelines.drain() {
+                self.pipelines.entry(key).or_insert(pipeline);
+            }
+            return self.pipelines.len() > before;
         }
         self.module = other.module.take();
         // Without it the first SGSR frame (Mobile High/Low, the Deck fallback) panics.

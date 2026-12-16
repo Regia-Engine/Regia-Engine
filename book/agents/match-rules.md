@@ -219,7 +219,7 @@ are `match_join_team`, naming the oldest ask's team.
 `launch_cancelled`, `launched`, `seat_left`. They are for the HUD feed, the announcer and the match log, and never feed back into
 the rules.
 
-Source: DO27's mode and flow code, adapted (ADR-8012 A-1, ADR-8102; `docs/ported-sources.toml`).
+Source: a partner game's mode and flow code, adapted (ADR-8012 A-1, ADR-8102; `docs/ported-sources.toml`).
 
 ## Linking the core from a simulation
 
@@ -230,14 +230,14 @@ in the framework; all five `rules.match_*` methods keep the same contract.
 The existing `match_rules_step` tracing span now has the module target
 `regia_rules::session`; update module-based tracing filters when switching.
 
-DO27 switch note (ADR-8239): replace the sim's `regia_framework` dependency with
+Partner switch note (ADR-8239): replace the sim's `regia_framework` dependency with
 `regia_rules` and import `regia_rules::session::MatchSession` and the other
 modules directly. Preserve S-14 compatibility values: `start_delay_ticks = 0`,
 `seat_slot_limit = Some(5)` for the alpha, and parse the game's mode names before
 falling back to `MatchMode::from_lobby_str`. No setting default, simulation
 operation, error code or serialization shape changes in this extraction.
 
-DO27 switch note (ADR-8332): pass the peer's real seat as the issuer on
+Partner switch note (ADR-8332): pass the peer's real seat as the issuer on
 `MatchSession::apply_from` (or `MatchFlow::apply_from`). `apply` remains the host
 issuer. Compat values, which are the defaults: `match_clock = Session`,
 `max_pauses_per_seat = None`, `max_pause_ticks_per_seat = None`. `max_join_asks`
@@ -354,12 +354,12 @@ ADR-10070). When the rule ends the match it reports the outcome's winner with `D
 `lives`), `Destroyed` (rule `structures`) or `Ended` (any other rule), and returns the `Outcome`; otherwise, or once the
 match is over, it returns `None` and changes nothing. Call it once per played step with the view every peer shares.
 
-DO27 switch note (ADR-8506): the compat values are the defaults, `touch_height = None`, `flag_return_ticks = None`,
+Partner switch note (ADR-8506): the compat values are the defaults, `touch_height = None`, `flag_return_ticks = None`,
 `capture_needs_home_flag = true`, plus `ctf_tick`/`step` with no drop check. The bits of S-14's 2000-step
 capture-the-flag session are unchanged with those values (test `defaults_keep_the_s14_twin_run_bits`). For tunnel
 and multi-floor maps we recommend a `touch_height` of about one floor's clearance (smaller than the floor-to-floor
 height), a `flag_return_ticks` (for example 1800, thirty seconds at 60 Hz), and a drop check over the map's kill
-volumes. That is a Stage B behavior change for DO27, and DO27 decides whether to adopt it.
+volumes. That is a Stage B behavior change for a partner game, and a partner game decides whether to adopt it.
 
 ## Teams, scores and friendly fire
 
@@ -544,7 +544,7 @@ and the flow each keep that many pending events. Past the cap, the oldest event 
 `flow.events_dropped`). A host that drains every step, which `MatchSession::step` does, never
 drops, so the counters stay 0 and the S-14 session bits are unchanged.
 
-DO27 switch note (ADR-8503): leave `max_pending_events` at 4096. Keep draining every step. No
+Partner switch note (ADR-8503): leave `max_pending_events` at 4096. Keep draining every step. No
 other setting default changes.
 
 ## Respawn
@@ -750,7 +750,7 @@ attack/defend zone rules name zone ids, which are map data, so the host sets the
 
 Switch note (S-14 defaults): nothing changes until a host loads a rule set. A bare skeleton id in a row still
 parses with `MatchMode::from_lobby_str` and falls back to `custom`, and an empty `rule_modes` keeps the session's
-shape and bits. DO27-compat value: no rule set, `rule_modes` empty.
+shape and bits. Partner-compat value: no rule set, `rule_modes` empty.
 
 ## Using the core from ECS
 
@@ -931,7 +931,7 @@ and `total`. Settings the director cannot play answer `match_wave_settings` with
 (at most 64), `too_many_waves` (256), `too_many_groups` (64), `players_team_zero`,
 `difficulty_not_ascending`, `difficulty_percent` (1 to 1000), `too_many_difficulty_rows` (64).
 
-Switch note: waves are off by default; DO27 has no co-op mode and keeps `waves` empty.
+Switch note: waves are off by default; a partner game has no co-op mode and keeps `waves` empty.
 
 ## Races
 
@@ -1155,7 +1155,7 @@ The host publishes the running mode and playlist as the lobby keys `regia.mode` 
 (`LobbyQuery::with_mode`, `LobbyQuery::with_playlist`; [Lobbies](net-lobbies.md)).
 
 Switch note (S-14 defaults): `order: in_order`, `no_repeat_last: 0`, rows without `weight` or gates, an empty
-`missing_content`: the rotation takes the rows exactly as S-14 did. DO27-compat value: those defaults.
+`missing_content`: the rotation takes the rows exactly as S-14 did. Partner-compat value: those defaults.
 
 ## Samples that play a mode
 

@@ -108,10 +108,19 @@ struct ClipboardEdit {
     label: String,
     before: CameraAsset,
     after: CameraAsset,
+    document: String,
 }
 
 impl ClipboardEdit {
-    fn set(world: &mut World, name: &str, expected: &CameraAsset, value: &CameraAsset) {
+    fn set(world: &mut World, name: &str, document: &str, expected: &CameraAsset, value: &CameraAsset) {
+        if let Some(panel) = world.get_resource::<CameraPanel>()
+            && panel
+                .docs
+                .get(name)
+                .is_none_or(|doc| doc.document() != document || doc.last != *expected)
+        {
+            return;
+        }
         let Some(mut assets) = world.get_resource_mut::<CameraAssets>() else {
             return;
         };
@@ -131,12 +140,15 @@ impl ClipboardEdit {
 }
 
 impl EditorCommand for ClipboardEdit {
+    fn touched(&self) -> Vec<crate::command::CommandTouch> {
+        vec![crate::command::CommandTouch::asset(&self.document, None)]
+    }
     fn apply(&mut self, world: &mut World) {
-        Self::set(world, &self.asset, &self.before, &self.after);
+        Self::set(world, &self.asset, &self.document, &self.before, &self.after);
     }
 
     fn revert(&mut self, world: &mut World) {
-        Self::set(world, &self.asset, &self.after, &self.before);
+        Self::set(world, &self.asset, &self.document, &self.after, &self.before);
     }
 
     fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
@@ -170,6 +182,7 @@ fn commit(
         label,
         before,
         after,
+        document: doc.document(),
     };
     command.apply(world);
     doc.last.clone_from(&command.after);
@@ -239,11 +252,18 @@ pub(super) fn run(
             };
             let nodes = kit::decode("camera", input)?;
             let graph = camera_graph::rig_graph(asset);
-            let destination = destination(&graph, &camera_graph::layout_graph(&graph), at);
+            let destination = super::canvas::clipboard_destination(world, &name, at)
+                .unwrap_or_else(|| destination(&graph, &camera_graph::layout_graph(&graph), at));
             let mut after = asset.clone();
             let added = insert(&mut after, destination, nodes)?;
             commit(panel, world, &name, kit::paste_label(), after)?;
             added
+        }
+        Action::AutoArrange => {
+            return Err(tr!(
+                "ed-camera-panel-fixed-layout",
+                "The camera diagram uses a fixed layout from pipeline order."
+            ));
         }
         Action::Duplicate => {
             let roots = roots(&picked(panel));
@@ -261,7 +281,11 @@ pub(super) fn run(
     if update_selection {
         select(panel, selected.clone());
     }
-    Ok(Outcome { selected, text })
+    Ok(Outcome {
+        selected,
+        text,
+        positions: None,
+    })
 }
 
 pub(crate) fn clipboard_action(world: &mut World, action: Action) -> Result<Outcome<NodeKey>, String> {

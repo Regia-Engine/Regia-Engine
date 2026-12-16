@@ -105,11 +105,8 @@ fn golden_hash(mode: Mode, steps: usize) -> (u64, usize, usize) {
     (mix.finish(), slept, woke)
 }
 
-/// Locked Strict golden of the 600-step start-asleep pile run: per-step sleep and wake events and
-/// the final world state (22 sleep and 21 wake events over the run). The value is under the
-/// `(R * I) * Rᵀ` inertia rotation order; with `Mat3::rotate_tensor` evaluating `R * (I * Rᵀ)` the
-/// same run gives `0x03dc_63dd_946d_8620` and the same event counts.
-const GOLDEN_SLEEP_MASS_600: u64 = 0x7455_46c1_0737_2fcd;
+/// Sleep and wake events across 600 steps and the final supported world state.
+const GOLDEN_SLEEP_MASS_600: u64 = 0x730c_b87c_0a16_5dac;
 
 #[test]
 fn strict_golden_start_asleep_pile_hit_600_steps() {

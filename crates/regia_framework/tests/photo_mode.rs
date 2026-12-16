@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Leashed photo mode through the plugin, without a GPU and without sleeps.
 //!
-//! The DO27 Python file is requirements only. Its constant-range, tick-format and
-//! no-clock checks are these tests. Its key-default, controls-page and `do27_` name
+//! The partner game Python file is requirements only. Its constant-range, tick-format and
+//! no-clock checks are these tests. Its key-default, controls-page and `partner_` name
 //! checks are dropped: the brief sends actions through the input map and names stills
 //! `<game>-<map>-t<tick>-<n>.png`.
 
@@ -156,7 +156,7 @@ fn photo_mode_never_writes_sim_input() {
 }
 
 #[test]
-fn do27_requirement_cases_hold_in_rust() {
+fn partner_requirement_cases_hold_in_rust() {
     use regia_framework::photo_mode::{
         APERTURE_DEFAULT_F, APERTURE_MAX_F, APERTURE_MIN_F, CAPTURE_MAX_DIM, EXPOSURE_MAX_EV,
         EXPOSURE_MIN_EV, FALLBACK_SIZE, FOCUS_DEFAULT_M, FOCUS_MAX_M, FOCUS_MIN_M, FOV_DEFAULT_DEG,
@@ -185,9 +185,9 @@ fn do27_requirement_cases_hold_in_rust() {
         "Instant::now",
         "unsafe",
         "ironreach",
-        "do27_",
+        "partner_",
         "/home/player",
-        "Pictures/DO27",
+        "Pictures/a partner game",
         "Shift+;",
     ] {
         assert!(!src.contains(banned), "{banned} must not be in the port");

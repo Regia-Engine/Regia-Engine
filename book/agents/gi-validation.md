@@ -83,7 +83,7 @@ seeing.compare { "a": { "job": 1 }, "b": "/tmp/frame_indirect.exr", "aov": "indi
 ```
 
 Here `b` is the frame's indirect light: its HDR capture minus the same frame with every indirect term off.
-`lookdev`'s `pt_plates` writes that for the DO27 parity plates. `seeing.compare` reports FLIP mean and p95
+`lookdev`'s `pt_plates` writes that for the partner parity plates. `seeing.compare` reports FLIP mean and p95
 (`flip_mean`, `flip_p95`), RMSE and `rel_rmse` over the whole image. The shadow bias and energy ratio above are
 test-side numbers: run the test, or mask the two EXRs yourself. There is no separate agent method for the table,
 and this page adds no error codes.

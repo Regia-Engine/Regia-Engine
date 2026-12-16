@@ -19,7 +19,7 @@
 //! tier (the hull close-up through the lab path) on worker threads. Saves the cache and prints
 //! `BOOT_GPU {json}`.
 //!
-//! `--late-map MB --mode inline|warm` is the DO27 first-scene stall without a
+//! `--late-map MB --mode inline|warm` is the partner game first-scene stall without a
 //! window: after the boot tier, `--game`'s frame plus `MB` MB of distinct map meshes
 //! ([`boot_probe::late_map`]) appears on a "menu" that showed no scene. `inline` draws its first
 //! 1920×1080 frame on this thread (v0.1.6: the frame compiles and uploads everything), `warm`
@@ -33,7 +33,7 @@
 //! `GameFrameWarm::host_tick` instead: `auto` is the size-threshold new-scene warm alone (a host
 //! that never prepares), `prepare` also calls `SceneReadiness::prepare` once the map is spawned
 //! and reports its `SceneReady`. `--late-map-split A,B` (with `auto` or `prepare`) spawns the map
-//! in two batches, `A` MB at tick 3 and `B` MB more at tick 6 (DO27 tester A1's order); the
+//! in two batches, `A` MB at tick 3 and `B` MB more at tick 6 (a partner game tester A1's order); the
 //! prepare is called after the second batch.
 //!
 //! `--load-budget MIB[,PIPELINES]` (ADR-7884) draws the map's frames under a deferring
@@ -392,7 +392,7 @@ fn menu_tick(device: &RenderDevice, view: &wgpu::TextureView) {
     let _ = device.device.poll(wgpu::PollType::Poll);
 }
 
-/// `--late-map`: the DO27 first-scene stall without a window (see the module docs).
+/// `--late-map`: the partner game first-scene stall without a window (see the module docs).
 fn run_late_map(
     cache_dir: Option<PathBuf>,
     profile: regia_render::RenderProfilePreset,

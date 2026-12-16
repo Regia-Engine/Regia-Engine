@@ -1390,7 +1390,7 @@ fn acceptance_scenes() {
                         e.shadow_bias.map_or(f32::NAN, |b| 1.0 + b),
                         "×",
                     )
-                    .note("specs/27 § 2.0 metric (tunnel_interior 2.56×, borehole 1.63× on DO27 maps)"),
+                    .note("specs/27 § 2.0 metric (tunnel_interior 2.56×, borehole 1.63× on partner maps)"),
                 );
             }
             rows.push(

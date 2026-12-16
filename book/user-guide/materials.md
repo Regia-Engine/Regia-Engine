@@ -131,7 +131,7 @@ uploads them. Clearcoat and anisotropy stay on the existing top-level fields.
 
 ## Glass, IOR and emission strength (format version 3)
 
-Version 3 adds the glTF material extensions DO27's hero assets use: `emissive_strength`,
+Version 3 adds the glTF material extensions a partner game's hero assets use: `emissive_strength`,
 `orm_packed` and `ior` on `base`, an optional `transmission` block (`KHR_materials_transmission`
 and `KHR_materials_volume`) and `alpha_cutoff` on `render_state`. A v2 file loads as v3 with
 emissive strength 1, packed ORM, IOR 1.5 (F0 0.04, as before), no transmission and cutoff 0.5.
@@ -176,7 +176,7 @@ forward pass then copies the opaque frame before the blended draws, and glass wi
 shows that copy bent by its normal across the view × thickness × (IOR − 1). A bend that leaves the
 screen, or lands on something in front of the glass, shows the unbent background. A thin wall
 (thickness 0) bends nothing, and with the flag off every frame is unchanged. Thickness is in the
-mesh's units: DO27's 12 mm X12 canopy bends the view by millimeters, a glass ball by a lot.
+mesh's units: a partner game's 12 mm X12 canopy bends the view by millimeters, a glass ball by a lot.
 
 With the refraction copy, panes seen through other panes are composited in depth order: a small
 pass records the nearest transmissive pane's depth and transmittance per pixel, and a pane behind
@@ -362,8 +362,8 @@ off by default, because a camera inside the volume (a cockpit inside its hull) w
 inside culled. `cargo run --release -p regia_asset_pipeline --example closed_double_sided --
 <dir> [--list]` reports what the setting would change in a content tree.
 
-`cargo run -p lookdev --bin cooked_runtime -- --asset hero/buildings/silo` cooks a DO27 hero
-asset from `REGIA_DO27_CONTENT`, mounts the pak without the source and prints the cooked/direct
+`cargo run -p lookdev --bin cooked_runtime -- --asset hero/buildings/silo` cooks a partner game hero
+asset from `REGIA_PARTNER_CONTENT`, mounts the pak without the source and prints the cooked/direct
 frame difference and texture memory.
 
 ## Provenance and `.meta`
@@ -408,3 +408,24 @@ normal_green = "directx"        # project default for normals without a GL/DX su
 [import.texture_sets.suffixes]
 base_color = ["diff"]           # extra words per slot, merged with the defaults
 ```
+
+## Shared material values
+
+A project can keep one named set of scalars and colors that many materials read. The asset is
+`.matparams.ron`. Create it from the content browser (Shared material values) or open one that
+already exists. The Shared Material Values panel edits the set name, a short description, and
+each entry: its name, its type (scalar, two, three, or four components, or a color), the
+default, a category, a tooltip, and an optional minimum, maximum, and step.
+
+A material graph reads an entry with a shared-value node. The node names the set and the
+entry. Changing the default in the panel updates every material that reads that entry while
+the editor is open, including the node's live swatch. Saving writes the `.matparams.ron`
+file. Game code can set the same entries at runtime; the file stores the defaults.
+
+Scope is project or level. Level scope applies while that level is loaded and is not written
+into the file. A set holds at most 64 entries. One material reads at most four sets.
+
+Deleting an entry that materials still read asks for confirmation. Confirm replaces those
+nodes with constants that keep the last default. Undo restores the entry and the nodes.
+Arrow Up and Arrow Down move through the entry list when you are not typing. Delete starts
+the removal. Escape dismisses the confirmation.

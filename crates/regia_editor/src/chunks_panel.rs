@@ -498,6 +498,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, root: Option<&Path>) 
         if panel.not_cooked {
             // Not cooked yet is a normal state: one plain sentence, the details on hover.
             ui.weak(NOT_COOKED_TEXT).on_hover_text(error);
+        } else if panel.error_code == Some("content_chunks_no_project") {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                tr!("ed-chunks-panel-no-project", "no project is open"),
+            );
         } else {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -658,7 +663,7 @@ fn budget_cell(ui: &mut egui::Ui, budget: Option<&BudgetEvaluation>, chunk: &str
         return;
     };
     let limit = row.limit.map_or_else(
-        || "no limit".to_owned(),
+        || tr!("ed-chunks-panel-no-limit", "no limit"),
         |l| format!("{} ({})", format_bytes(l.bytes), l.source.label()),
     );
     match (&row.measurement.evidence, row.over) {

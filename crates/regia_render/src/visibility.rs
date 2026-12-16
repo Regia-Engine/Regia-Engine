@@ -34,8 +34,10 @@
 //!   (`crate::occlusion_feedback`). An entity is visible when any view sees one of its draws: in
 //!   split screen a box behind a wall in one half but in plain sight in the other is visible. That
 //!   result lags: one frame when the GPU keeps up, never newer. A view without the cull (a texture
-//!   view, a frame without it) stays frustum-only for that view only. Draws the cull does not test
-//!   (blended, visibility-buffer clusters) are never in a result, so they stay frustum-only.
+//!   view, a frame without it) stays frustum-only for that view only. Blended draws are tested as
+//!   never-drawn entries after the depth instances, and visibility-buffer clusters fold in from the
+//!   cluster cull's bits (`crate::occlusion_feedback`). Draws the cull does not test (x-ray,
+//!   sky-layer and unbounded blended draws) are never in a result, so they stay frustum-only.
 //!   [`ViewVisibilityPerView`] holds each view's counts.
 //!
 //! Writes are change-checked, so a steady frame marks nothing changed, and the scratch lists and

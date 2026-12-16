@@ -247,6 +247,8 @@ pub struct ManifoldPoint {
     pub separation: f32,
     /// Normal impulse of the final sub-step (the warm start carried by feature id).
     pub normal_impulse: f32,
+    /// Estimated normal impulse balancing sustained loads at this feature, in N·s.
+    pub support_impulse: f32,
     /// Normal impulse summed over the step.
     pub total_normal_impulse: f32,
     /// Relative normal velocity before the solve.
@@ -266,10 +268,13 @@ pub struct ManifoldPoint {
 }
 
 /// The contact points between two shapes, world orientation (`b3Manifold`).
+///
+/// `point_count` sits first so contact classification reads it in the contact's leading cache line.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Manifold {
-    /// Points; the first `point_count` are valid.
-    pub points: [ManifoldPoint; MAX_MANIFOLD_POINTS],
+    /// Number of valid points, 0 to 4.
+    pub point_count: usize,
     /// Unit normal from A to B, world.
     pub normal: Vec3,
     /// Central twist friction impulse.
@@ -278,8 +283,8 @@ pub struct Manifold {
     pub friction_impulse: Vec3,
     /// Rolling resistance impulse.
     pub rolling_impulse: Vec3,
-    /// Number of valid points, 0 to 4.
-    pub point_count: usize,
+    /// Points; the first `point_count` are valid.
+    pub points: [ManifoldPoint; MAX_MANIFOLD_POINTS],
 }
 
 impl Manifold {
@@ -318,35 +323,44 @@ impl Default for CollideSettings {
     }
 }
 
+/// Heap-allocated overflow manifolds for multi-manifold contacts (`manifold_count > 1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MultiManifolds(pub(crate) Vec<Manifold>);
+
 /// The persistent interaction between two shapes (`b3Contact`, the narrowphase part).
+///
+/// Ordered hot-first for `prepare_layout`, `prepare_group`, and `store_group`; cold triangle-source
+/// caches (`multi_manifolds` and `mesh_cache`) are boxed so convex contacts carry only 16 bytes for
+/// them instead of 112 bytes inline.
+#[repr(C)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContactSim {
     /// Flag bits (`SIM_*`, `CONTACT_*`).
     pub flags: u32,
+    /// Mixed friction.
+    pub friction: f32,
     /// Number of valid manifolds (`0..=MAX_MANIFOLDS`).
     pub manifold_count: usize,
+    /// Mixed restitution.
+    pub restitution: f32,
+    /// Mixed rolling resistance.
+    pub rolling_resistance: f32,
     /// Inline manifold used when `manifold_count <= 1` (zero heap allocation for convex contacts).
     pub manifold: Manifold,
-    /// Contiguous manifold storage used when `manifold_count > 1` (up to [`MAX_MANIFOLDS`]).
-    pub(crate) multi_manifolds: Vec<Manifold>,
+    /// Relative tangent velocity, world.
+    pub tangent_velocity: Vec3,
     /// Body A rotation when the relative pose was cached.
     pub cached_rotation_a: Quaternion,
     /// Body B rotation when the relative pose was cached.
     pub cached_rotation_b: Quaternion,
     /// B in A when cached.
     pub cached_relative_pose: Transform,
-    /// Mixed friction.
-    pub friction: f32,
-    /// Mixed restitution.
-    pub restitution: f32,
-    /// Mixed rolling resistance.
-    pub rolling_resistance: f32,
-    /// Relative tangent velocity, world.
-    pub tangent_velocity: Vec3,
     /// GJK and SAT warm starts for convex pairs.
     pub cache: ContactCache,
+    /// Contiguous manifold storage used when `manifold_count > 1` (up to [`MAX_MANIFOLDS`]).
+    pub(crate) multi_manifolds: Option<Box<MultiManifolds>>,
     /// Per-triangle query and SAT/GJK cache for mesh and height-field contacts.
-    pub mesh_cache: Option<MeshContactCache>,
+    pub mesh_cache: Option<Box<MeshContactCache>>,
 }
 
 /// Default friction mixing: the geometric mean (`b3DefaultFrictionCallback`).
@@ -395,8 +409,10 @@ impl ContactSim {
 
     /// The active manifolds (`0..=MAX_MANIFOLDS`).
     pub fn manifolds(&self) -> &[Manifold] {
-        if self.manifold_count > 1 {
-            &self.multi_manifolds[..self.manifold_count]
+        if self.manifold_count > 1
+            && let Some(multi) = self.multi_manifolds.as_deref()
+        {
+            &multi.0[..self.manifold_count]
         } else {
             core::slice::from_ref(&self.manifold)
                 .split_at(self.manifold_count)
@@ -406,8 +422,10 @@ impl ContactSim {
 
     /// Mutable slice of the active manifolds (`0..=MAX_MANIFOLDS`).
     pub fn manifolds_mut(&mut self) -> &mut [Manifold] {
-        if self.manifold_count > 1 {
-            &mut self.multi_manifolds[..self.manifold_count]
+        if self.manifold_count > 1
+            && let Some(multi) = self.multi_manifolds.as_deref_mut()
+        {
+            &mut multi.0[..self.manifold_count]
         } else {
             core::slice::from_mut(&mut self.manifold)
                 .split_at_mut(self.manifold_count)
@@ -418,8 +436,10 @@ impl ContactSim {
     /// Mutable reference to manifold `index` (`0..self.manifold_count`).
     pub fn manifold_mut(&mut self, index: usize) -> &mut Manifold {
         debug_assert!(index < self.manifold_count);
-        if self.manifold_count > 1 {
-            &mut self.multi_manifolds[index]
+        if self.manifold_count > 1
+            && let Some(multi) = self.multi_manifolds.as_deref_mut()
+        {
+            &mut multi.0[index]
         } else {
             &mut self.manifold
         }
@@ -430,10 +450,13 @@ impl ContactSim {
         debug_assert!(count <= MAX_MANIFOLDS);
         self.manifold = Manifold::default();
         if count > 1 {
-            self.multi_manifolds.clear();
-            self.multi_manifolds.resize(count, Manifold::default());
-        } else {
-            self.multi_manifolds.clear();
+            let multi = self
+                .multi_manifolds
+                .get_or_insert_with(|| Box::new(MultiManifolds(Vec::new())));
+            multi.0.clear();
+            multi.0.resize(count, Manifold::default());
+        } else if let Some(multi) = self.multi_manifolds.as_deref_mut() {
+            multi.0.clear();
         }
         self.manifold_count = count;
     }
@@ -448,6 +471,19 @@ impl ContactSim {
 
         let dc = body_b.center - body_a.center;
 
+        if self.manifold_count == 1 {
+            let manifold = &mut self.manifold;
+            let normal = manifold.normal;
+            for mp in manifold.points.iter_mut().take(manifold.point_count) {
+                let r_a = mul_mv(matrix_a, mp.anchor_a);
+                let r_b = mul_mv(matrix_b, mp.anchor_b);
+                let dp = dc + (r_b - r_a);
+                mp.separation = mp.base_separation + dot(dp, normal);
+                mp.normal_velocity = 0.0;
+                mp.persisted = true;
+            }
+            return;
+        }
         for manifold in self.manifolds_mut() {
             let normal = manifold.normal;
             for mp in manifold.points.iter_mut().take(manifold.point_count) {
@@ -479,7 +515,7 @@ impl ContactSim {
         shape_b: &Shape,
         xf_b: Transform,
     ) -> bool {
-        self.compute_convex_manifold_inner(shape_a, xf_a, shape_b, xf_b, false)
+        self.compute_convex_manifold_inner(shape_a, xf_a, shape_b, xf_b, None, false)
     }
 
     fn compute_convex_manifold_inner(
@@ -488,10 +524,11 @@ impl ContactSim {
         xf_a: Transform,
         shape_b: &Shape,
         xf_b: Transform,
+        precomputed_b_to_a: Option<Transform>,
         use_wide_sat: bool,
     ) -> bool {
         let mut geom = LocalManifold::default();
-        let transform_b_to_a = inv_mul_transforms(xf_a, xf_b);
+        let transform_b_to_a = precomputed_b_to_a.unwrap_or_else(|| inv_mul_transforms(xf_a, xf_b));
 
         if use_wide_sat && let (Shape::Hull(a), Shape::Hull(b)) = (shape_a, shape_b) {
             crate::narrow::wide::collide_hulls_wide(&mut geom, a, b, transform_b_to_a, &mut self.cache.sat);
@@ -551,6 +588,7 @@ impl ContactSim {
             for pt1 in old_points.iter_mut().take(old_count) {
                 if pt2.feature_id == pt1.feature_id {
                     pt2.normal_impulse = pt1.normal_impulse;
+                    pt2.support_impulse = pt1.support_impulse;
                     pt2.persisted = true;
                     pt1.feature_id = u32::MAX;
                     break;
@@ -558,6 +596,7 @@ impl ContactSim {
             }
             if !pt2.persisted {
                 pt2.normal_impulse = 0.0;
+                pt2.support_impulse = 0.0;
             }
         }
         true
@@ -574,19 +613,28 @@ impl ContactSim {
         xf_b: Transform,
         flip: bool,
     ) -> bool {
-        self.update_convex_contact_inner(a, xf_a, b, xf_b, flip, false)
+        self.update_convex_contact_inner(a, xf_a, b, xf_b, None, flip, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_convex_contact_inner(
         &mut self,
         a: ContactShape<'_>,
         xf_a: Transform,
         b: ContactShape<'_>,
         xf_b: Transform,
+        precomputed_b_to_a: Option<Transform>,
         flip: bool,
         use_wide_sat: bool,
     ) -> bool {
-        let touching = self.compute_convex_manifold_inner(a.shape, xf_a, b.shape, xf_b, use_wide_sat);
+        let touching = self.compute_convex_manifold_inner(
+            a.shape,
+            xf_a,
+            b.shape,
+            xf_b,
+            precomputed_b_to_a,
+            use_wide_sat,
+        );
         if !touching {
             debug_assert_eq!(self.manifold_count, 0);
             return false;
@@ -649,7 +697,7 @@ impl ContactSim {
         body_b: &ContactBody,
         local_xf_b: Option<Transform>,
     ) -> bool {
-        self.update_inner(a, body_a, local_xf_a, b, body_b, local_xf_b, false)
+        self.update_inner(a, body_a, local_xf_a, b, body_b, local_xf_b, None, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -661,6 +709,7 @@ impl ContactSim {
         b: ContactShape<'_>,
         body_b: &ContactBody,
         local_xf_b: Option<Transform>,
+        precomputed_body_rel: Option<Transform>,
         use_wide_sat: bool,
     ) -> bool {
         let xf_a = match local_xf_a {
@@ -671,10 +720,15 @@ impl ContactSim {
             Some(t) => mul_transforms(body_b.transform, t),
             None => body_b.transform,
         };
+        let precomputed_b_to_a = if local_xf_a.is_none() && local_xf_b.is_none() {
+            precomputed_body_rel
+        } else {
+            None
+        };
 
         let touching = match COLLIDE_TABLE[a.shape.kind().index()][b.shape.kind().index()] {
             Some(PairEntry::Convex(_)) => {
-                self.update_convex_contact_inner(a, xf_a, b, xf_b, false, use_wide_sat)
+                self.update_convex_contact_inner(a, xf_a, b, xf_b, precomputed_b_to_a, false, use_wide_sat)
             }
             Some(PairEntry::TriangleSource) => {
                 let source_a: &dyn TriangleSource = match a.shape {
@@ -688,7 +742,9 @@ impl ContactSim {
                 let world_bounds_b = b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE);
                 let is_fast = body_a.is_fast || body_b.is_fast;
                 let mut prev = self.manifolds().to_vec();
-                let mesh_cache = self.mesh_cache.get_or_insert_with(MeshContactCache::default);
+                let mesh_cache = self
+                    .mesh_cache
+                    .get_or_insert_with(|| Box::new(MeshContactCache::default()));
                 let mut mix = MeshMaterialMix::default();
                 let hit = compute_mesh_manifolds(
                     source_a,
@@ -708,10 +764,15 @@ impl ContactSim {
                     self.manifold_count = prev.len();
                     if prev.len() > 1 {
                         self.manifold = prev[0];
-                        self.multi_manifolds = prev;
+                        match self.multi_manifolds.as_deref_mut() {
+                            Some(multi) => multi.0 = prev,
+                            None => self.multi_manifolds = Some(Box::new(MultiManifolds(prev))),
+                        }
                     } else {
                         self.manifold = prev[0];
-                        self.multi_manifolds.clear();
+                        if let Some(multi) = self.multi_manifolds.as_deref_mut() {
+                            multi.0.clear();
+                        }
                     }
                     self.friction = mix.friction;
                     self.restitution = mix.restitution;
@@ -750,8 +811,10 @@ impl ContactSim {
                     mp.anchor_b -= center_b;
                 }
             }
-            if self.manifold_count > 1 {
-                self.manifold = self.multi_manifolds[0];
+            if self.manifold_count > 1
+                && let Some(multi) = self.multi_manifolds.as_deref()
+            {
+                self.manifold = multi.0[0];
             }
             self.flags |= SIM_TOUCHING;
         } else {
@@ -833,20 +896,23 @@ impl ContactSim {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collide_inner(
+    /// Narrowphase step that defers reading `ContactShape` (material, geometry, hit flags) until
+    /// bounds overlap and recycling misses, avoiding cold shape cache-line reads on recycled pairs.
+    #[inline]
+    pub(crate) fn collide_deferred_shapes<'a, 'b>(
         &mut self,
-        a: ContactShape<'_>,
         body_a: &ContactBody,
-        local_xf_a: Option<Transform>,
-        b: ContactShape<'_>,
         body_b: &ContactBody,
-        local_xf_b: Option<Transform>,
         bounds_overlap: bool,
         settings: &CollideSettings,
         use_wide_sat: bool,
+        make_shapes: impl FnOnce() -> (
+            ContactShape<'a>,
+            Option<Transform>,
+            ContactShape<'b>,
+            Option<Transform>,
+        ),
     ) -> bool {
-        let _span = tracing::trace_span!("contact_collide").entered();
         if !bounds_overlap {
             self.flags |= SIM_DISJOINT;
             self.flags &= !SIM_TOUCHING;
@@ -866,6 +932,10 @@ impl ContactSim {
             recycle_distance_non_touching
         };
 
+        // Compute the relative pose once and reuse it for recycle checking, cache storage, and
+        // non-compound convex narrowphase.
+        let rel_xf = inv_mul_transforms(transform_a, transform_b);
+
         if !is_fast
             && recycle_distance > 0.0
             && self.flags & RELATIVE_TRANSFORM_VALID != 0
@@ -876,7 +946,6 @@ impl ContactSim {
             let angle_b = dot_quat(transform_b.q, self.cached_rotation_b);
             let angular_distance = min_f(angle_a * angle_a, angle_b * angle_b);
 
-            let xf = inv_mul_transforms(transform_a, transform_b);
             let xfc = self.cached_relative_pose;
             let max_extent_a = if body_a.is_static {
                 Vec3::ZERO
@@ -892,13 +961,13 @@ impl ContactSim {
 
             // Conservative advancement: distance + 2 * |modified_cross(|qr.v|, extent)| within
             // the tolerance.
-            let dist_squared = distance_squared(xf.p, xfc.p);
+            let dist_squared = distance_squared(rel_xf.p, xfc.p);
             if angular_distance > CONTACT_RECYCLE_ANGULAR_DISTANCE
                 && dist_squared < recycle_tolerance * recycle_tolerance
             {
                 let distance = sqrt_f(dist_squared);
                 let slack = recycle_tolerance - distance;
-                let qr = inv_mul_quat(xfc.q, xf.q);
+                let qr = inv_mul_quat(xfc.q, rel_xf.q);
                 let arc = modified_cross(abs_v(qr.v), max_extent);
                 let arc_sq = 4.0 * length_squared(arc);
                 if arc_sq < slack * slack {
@@ -919,10 +988,20 @@ impl ContactSim {
         self.flags &= !(SIM_RECYCLED | SIM_RECYCLE_HINT);
         self.cached_rotation_a = transform_a.q;
         self.cached_rotation_b = transform_b.q;
-        self.cached_relative_pose = inv_mul_transforms(transform_a, transform_b);
+        self.cached_relative_pose = rel_xf;
         self.flags |= RELATIVE_TRANSFORM_VALID;
 
-        let touching = self.update_inner(a, body_a, local_xf_a, b, body_b, local_xf_b, use_wide_sat);
+        let (a, local_xf_a, b, local_xf_b) = make_shapes();
+        let touching = self.update_inner(
+            a,
+            body_a,
+            local_xf_a,
+            b,
+            body_b,
+            local_xf_b,
+            Some(rel_xf),
+            use_wide_sat,
+        );
 
         let mut changed = false;
         if touching && !was_touching {
@@ -934,16 +1013,43 @@ impl ContactSim {
         }
 
         if touching {
-            for manifold in self.manifolds_mut() {
+            if self.manifold_count == 1 {
+                let manifold = &mut self.manifold;
                 for mp in manifold.points.iter_mut().take(manifold.point_count) {
                     mp.base_separation = mp.separation;
                 }
-            }
-            if self.manifold_count > 1 {
-                self.manifold = self.multi_manifolds[0];
+            } else {
+                for manifold in self.manifolds_mut() {
+                    for mp in manifold.points.iter_mut().take(manifold.point_count) {
+                        mp.base_separation = mp.separation;
+                    }
+                }
+                if self.manifold_count > 1
+                    && let Some(multi) = self.multi_manifolds.as_deref()
+                {
+                    self.manifold = multi.0[0];
+                }
             }
         }
         changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collide_inner(
+        &mut self,
+        a: ContactShape<'_>,
+        body_a: &ContactBody,
+        local_xf_a: Option<Transform>,
+        b: ContactShape<'_>,
+        body_b: &ContactBody,
+        local_xf_b: Option<Transform>,
+        bounds_overlap: bool,
+        settings: &CollideSettings,
+        use_wide_sat: bool,
+    ) -> bool {
+        self.collide_deferred_shapes(body_a, body_b, bounds_overlap, settings, use_wide_sat, || {
+            (a, local_xf_a, b, local_xf_b)
+        })
     }
 }
 
@@ -988,6 +1094,7 @@ impl StateHash for ManifoldPoint {
             anchor_b,
             separation,
             normal_impulse,
+            support_impulse,
             total_normal_impulse,
             normal_velocity,
             base_separation,
@@ -1001,6 +1108,7 @@ impl StateHash for ManifoldPoint {
         anchor_b.hash_into(mix);
         separation.hash_into(mix);
         normal_impulse.hash_into(mix);
+        support_impulse.hash_into(mix);
         total_normal_impulse.hash_into(mix);
         normal_velocity.hash_into(mix);
         base_separation.hash_into(mix);
@@ -1096,7 +1204,7 @@ fn get_quat(r: &mut DetReader<'_>) -> Result<Quaternion, DetStateError> {
 
 impl DetState for ManifoldPoint {
     const STATE_TAG: [u8; 8] = *b"phmanpt\0";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
 
     fn save(&self, w: &mut DetWriter) {
         let Self {
@@ -1104,6 +1212,7 @@ impl DetState for ManifoldPoint {
             anchor_b,
             separation,
             normal_impulse,
+            support_impulse,
             total_normal_impulse,
             normal_velocity,
             base_separation,
@@ -1117,6 +1226,7 @@ impl DetState for ManifoldPoint {
         put_vec3(w, anchor_b);
         w.f32(separation);
         w.f32(normal_impulse);
+        w.f32(support_impulse);
         w.f32(total_normal_impulse);
         w.f32(normal_velocity);
         w.f32(base_separation);
@@ -1133,6 +1243,7 @@ impl DetState for ManifoldPoint {
             anchor_b: get_vec3(r)?,
             separation: r.f32()?,
             normal_impulse: r.f32()?,
+            support_impulse: r.f32()?,
             total_normal_impulse: r.f32()?,
             normal_velocity: r.f32()?,
             base_separation: r.f32()?,
@@ -1147,7 +1258,7 @@ impl DetState for ManifoldPoint {
 
 impl DetState for Manifold {
     const STATE_TAG: [u8; 8] = *b"phmanif\0";
-    const STATE_VERSION: u32 = 1;
+    const STATE_VERSION: u32 = 2;
 
     fn save(&self, w: &mut DetWriter) {
         let Self {
@@ -1252,7 +1363,7 @@ impl DetState for ContactCache {
 
 impl DetState for ContactSim {
     const STATE_TAG: [u8; 8] = *b"phcontct";
-    const STATE_VERSION: u32 = 2;
+    const STATE_VERSION: u32 = 3;
 
     fn save(&self, w: &mut DetWriter) {
         let Self {
@@ -1303,15 +1414,16 @@ impl DetState for ContactSim {
             )));
         }
         let mut manifold = Manifold::default();
-        let mut multi_manifolds = Vec::new();
+        let mut multi_manifolds = None;
         if manifold_count == 1 {
             manifold = Manifold::load(r)?;
         } else if manifold_count > 1 {
-            multi_manifolds.reserve(manifold_count);
+            let mut list = Vec::with_capacity(manifold_count);
             for _ in 0..manifold_count {
-                multi_manifolds.push(Manifold::load(r)?);
+                list.push(Manifold::load(r)?);
             }
-            manifold = multi_manifolds[0];
+            manifold = list[0];
+            multi_manifolds = Some(Box::new(MultiManifolds(list)));
         }
         let cached_rotation_a = get_quat(r)?;
         let cached_rotation_b = get_quat(r)?;
@@ -1324,7 +1436,7 @@ impl DetState for ContactSim {
         let cache = ContactCache::load(r)?;
         let has_mesh_cache = r.bool()?;
         let mesh_cache = if has_mesh_cache {
-            Some(MeshContactCache::load(r)?)
+            Some(Box::new(MeshContactCache::load(r)?))
         } else {
             None
         };
@@ -1395,6 +1507,7 @@ mod tests {
             separation: -0.002,
             base_separation: -0.002,
             normal_impulse: 3.5,
+            support_impulse: 2.25,
             feature_id: 0x0102_0304,
             triangle_index: -1,
             ..ManifoldPoint::default()
@@ -1533,6 +1646,9 @@ mod tests {
         let mut moved = c.clone();
         moved.manifold.points[0].normal_impulse = 3.25;
         assert_ne!(hash_of(&moved), hash_of(&c));
+        let mut load = c.clone();
+        load.manifold.points[0].support_impulse += 1.0;
+        assert_ne!(hash_of(&load), hash_of(&c));
     }
 
     fn sorted_ids(c: &ContactSim) -> Vec<u32> {
@@ -1567,12 +1683,13 @@ mod tests {
                     c.manifold
                         .points()
                         .iter()
-                        .all(|p| !p.persisted && p.normal_impulse == 0.0)
+                        .all(|p| !p.persisted && p.normal_impulse == 0.0 && p.support_impulse == 0.0)
                 );
             } else {
                 assert_eq!(sorted_ids(&c), ids, "feature ids changed at step {step}");
                 for p in c.manifold.points() {
                     assert!(p.persisted, "step {step}");
+                    assert_eq!(p.support_impulse, 0.5 * p.normal_impulse);
                     // The impulse written below on the previous step, keyed by feature id.
                     assert_eq!(
                         p.normal_impulse,
@@ -1592,6 +1709,7 @@ mod tests {
             let manifold = &mut c.manifold;
             for p in manifold.points.iter_mut().take(manifold.point_count) {
                 p.normal_impulse = (p.feature_id & 0xffff) as f32 + step as f32;
+                p.support_impulse = 0.5 * p.normal_impulse;
             }
             c.flags &= !(SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING);
         }
@@ -1631,5 +1749,27 @@ mod tests {
         }
         // 59 steps of 0.1 mm stay inside the 5 cm tolerance.
         assert_eq!(recycled, 59);
+    }
+
+    #[test]
+    fn contact_sim_stays_compact_for_20k_cache_residency() {
+        let sim_size = core::mem::size_of::<ContactSim>();
+        let contact_size = core::mem::size_of::<crate::contact::Contact>();
+        assert!(
+            sim_size <= 432,
+            "ContactSim grew to {sim_size} bytes (> 432 B); keep cold triangle caches boxed"
+        );
+        assert!(
+            contact_size <= 496,
+            "Contact grew to {contact_size} bytes (> 496 B); keep hot contact records compact"
+        );
+        // Classification fields read by `prepare_layout` stay inside the leading 64-byte cache line.
+        assert!(core::mem::offset_of!(crate::contact::Contact, sim) <= 32);
+        assert!(
+            core::mem::offset_of!(crate::contact::Contact, sim)
+                + core::mem::offset_of!(ContactSim, manifold)
+                + core::mem::offset_of!(Manifold, point_count)
+                < 64
+        );
     }
 }

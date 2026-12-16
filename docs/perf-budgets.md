@@ -31,7 +31,7 @@ number. Every `cargo` command in a Command cell names a real package, test, exam
 The check runs no command and judges no number.
 
 **Hardware decision 3, default applied** (plan v07-to-v10 § 2.3 item H; S-17, O-11, P-08, W-23, KI-PL-001): budgets are
-measured on the hardware we have. The reference classes of `docs/06` § 3 and the DO27 tiers of spec 25 § 6 are
+measured on the hardware we have. The reference classes of `docs/06` § 3 and the partner game tiers of spec 25 § 6 are
 `no device` rows; none is owned. A farm device carries its own bar and does not stand in for a class. The 3080 Ti
 is faster than the desktop-reference class, so its pass is not a pass of that class. The N150 is the only Very Low
 promise (W-23 default: "promise on the N150 only").
@@ -46,15 +46,15 @@ promise (W-23 default: "promise on the N150 only").
 | `mac-m5` | MacBook Air M5, 32 GB, macOS 26.6 | `ssh the test Mac` (`~/regia-pass`, `caffeinate -s -w <pid>`) | macOS, a shipping platform (ADR-8821; `crates/regia_render/src/platform/macos.rs`); informational | yes |
 | `rtx5090` | RTX 5090, the build server (Threadripper 3990X, 128 threads, shared build-machine host) | lane cards idx 0/1/5 by UUID; CPU rows on the host | Showcase / Ultra (master-plan § 5.1) | yes |
 | `rtx5080` | RTX 5080, the test machine (Ryzen 9 9950X3D, 32 threads; Gen5 x8 link) | <host>, `~/bin/rig-slot.sh --card the test machine` | Desktop High reference, NVIDIA (spec 27 § 2.5) | yes |
-| `rtx3080ti` | RTX 3080 Ti, Windows a test machine | <lan-host> (`<build-dir>`, `<build-dir>`) | Nearest owned card to the DO27 mid tier; Windows native | yes |
-| `gtx1080` | GTX 1080 (Pascal), a test machine | <host> (no builds, prebuilt binaries only) | Old desktop, below the DO27 floor | yes |
+| `rtx3080ti` | RTX 3080 Ti, Windows a test machine | <lan-host> (`<build-dir>`, `<build-dir>`) | Nearest owned card to the partner game mid tier; Windows native | yes |
+| `gtx1080` | GTX 1080 (Pascal), a test machine | <host> (no builds, prebuilt binaries only) | Old desktop, below the partner game floor | yes |
 | `arc` | Intel Arc Pro B65, the build server | the build server, pregate card (lead's runs) | Intel desktop | yes |
 | `rx7900` | RX 7900 XTX (RADV), the workstation | maintainers' desktop: coordinated window only, no builds | Desktop High reference, AMD (spec 27 § 2.5) | yes |
 | `m1` | Apple M1, 8 GB | none | macOS budget floor (`06` § 3) | no device |
 | `desktop-ref` | 8-core CPU (Ryzen 7 5700X class), RTX 3060 / RX 6600 class, 16 GB | none | Desktop reference (`06` § 3-4) | no device |
 | `igpu-8gb` | 4-core laptop, integrated GPU (Iris Xe / Radeon 680M class), 8 GB shared | none | Desktop Low (`06` § 3); W-23, KI-PL-001 | no device |
-| `do27-floor` | RTX 3060 Ti / RX 6700 XT class | none | DO27 floor tier (spec 25 § 6, spec 26 § 4) | no device |
-| `do27-mid` | RTX 4070 / RX 7800 XT class | none | DO27 mid tier (spec 25 § 6, spec 26 § 4) | no device |
+| `partner-floor` | RTX 3060 Ti / RX 6700 XT class | none | A partner game floor tier (spec 25 § 6, spec 26 § 4) | no device |
+| `partner-mid` | RTX 4070 / RX 7800 XT class | none | A partner game mid tier (spec 25 § 6, spec 26 § 4) | no device |
 | `android-ref-adreno` | Snapdragon 865/888 class (Adreno 650/660), 6-8 GB | none | Android reference (`06` § 3), the Adreno side | no device |
 | `android-pixel6` | Pixel 6 class (Tensor G1, Mali-G78) | none (left the build machines 11-06) | Android floor named by plan item H | no device |
 | `android-low-adreno` | Snapdragon 680 class (Adreno 610) | none | Android low (`06` § 3) | no device |
@@ -92,11 +92,11 @@ promise (W-23 default: "promise on the N150 only").
 | Row | Device | Metric | Scene / tier | Bar | Source | Command | Baseline | Status |
 |---|---|---|---|---|---|---|---|---|
 | `deck.frame.showcase_40` | `deck` | `frame` | showcase `Deck` preset, 800p, 40 fps cap | p99 ≤ 25 ms ★ | spec 27 § 2.5 | `cargo xtask dist --target deck`, then `docs/evidence/deck/2026-11-14-v050rc5/deck-pass.sh` (G-04) | p50 25.0 / p99 25.2 ms, 0 hitches; forest demo worst p99 27.5 ms: v050rc5, 2026-11-14 (miss by 0.2 ms; demo 2.5 ms). PO-155 v0.9: 2026-12-01, base `4501beb2e0` (the build server release build, glibc 2.39 symbols), same Deck, SteamOS 3.8.16, on AC, load 0.1, Desktop Mode, nothing else running; `deck-pass.sh showcase 40` (the v050rc5 script, `SECS=300 WARM=20`) twice in separate sessions under `flock /tmp/regia-deck.lock`, read with its `summarize.py`: p50 / p95 / p99 / max 25.1 / 25.1 / 25.2 / 25.4 and 25.0 / 25.1 / 25.2 / 26.0 ms, 40.0 fps, 0 hitches, GPU 15.4 ms, CPU 5.7-5.8 ms. All 60 ten-second windows have p99 25.10-25.25 ms: present pacing at the 25 ms cap, not frame cost; verdict: owner row (old 25.2 ms, new 25.2 ms) | recorded |
-| `deck.frame.chase` | `deck` | `frame` | DO27 chase, High, 800p | p99 ≤ 23 ms ★ | master-plan § 5.1a | `vfx_lab --deck-check` from `cargo xtask dist --target deck` (DO27 chase needs DO27 content; the arena probe is the engine-only stand-in) | arena probe p50 13.40-13.94 / p99 18.01-18.15 ms: v050rc5 | recorded |
-| `deck.first-frame` | `deck` | `first-frame` | showcase, cold pipeline cache | ≤ 3 s warm (`06` § 4); ≤ 12 s cold ★ | `06` § 4; master-plan § 5.1a | `docs/evidence/deck/2026-11-14-v050rc5/deck-run.sh` (G-04) | 16.5 s cold (v047, 2026-11-10); demo RC 41 s cold, 10.8 s warm | recorded |
-| `deck.memory` | `deck` | `memory` | showcase `Deck` preset, each cap | ≤ 1.5 GB RSS (`06` § 4); VRAM ≤ 6.0 GB ★ shared | `06` § 4; master-plan § 5.1a | `docs/evidence/deck/2026-11-14-v050rc5/deck-pass.sh` (G-04) | RSS 319-336 MB; 342 MB RAM / 249 MB VRAM: v050rc5 | recorded |
+| `deck.frame.chase` | `deck` | `frame` | A partner game chase, High, 800p | p99 ≤ 23 ms ★ | master-plan § 5.1a | `vfx_lab --deck-check` from `cargo xtask dist --target deck` (a partner game chase needs partner content; the arena probe is the engine-only stand-in) | arena probe p50 13.40-13.94 / p99 18.01-18.15 ms: v050rc5 | recorded |
+| `deck.first-frame` | `deck` | `first-frame` | showcase, cold pipeline cache | ≤ 3 s warm (`06` § 4); ≤ 12 s cold ★ | `06` § 4; master-plan § 5.1a | `docs/evidence/deck/2026-11-14-v050rc5/deck-run.sh` (G-04) | 16.5 s cold (v047, 2026-11-10); demo RC 41 s cold, 10.8 s warm. Deck v0.9: 2026-12-02, same Deck, SteamOS 3.8.16, on AC, Desktop Mode, under `flock /tmp/regia-deck.lock`; `boot: first_present` of the showcase sessions of `deck-pass.sh memory`, each started from empty engine and Mesa caches (cold, `SteamDeck=1`) and then again with them (warm). Base `4501beb2e0` and head `d387b3c212` run alternately: base cold 8.69 / 9.11 / 9.02 s, warm 1.89 / 1.96 / 1.88 s; head cold 12.34 / 12.43 / 11.49 / 12.34 s, warm 1.99 / 2.06 / 1.88 / 2.00 s. Warm meets 3 s in every run; cold meets 12 s at the base but misses it at head in 3 of 4 runs. The cold pipeline compile grew from 93.6-95.7 s to 120.0-125.6 s on the creating threads for the same 128-132 pipelines. The cause is not isolated: the base is `4501beb2e0`, not the lane's parent, so the change carries every merge between the two builds, and it is consistent with the merged shader work or with allocator contention during the compile (the base with `MALLOC_ARENA_MAX=2` gave an 11.93 s first present and a 117.3 s compile). The heap release (ADR-12485) runs after the compile summary and after the first present, so it is not in that time. The demo RC figures are the forest demo, another scene; verdict: owner row (old 16.5 s cold; new 11.49-12.43 s cold at head, 8.69-9.11 s at base; warm 1.88-2.06 s) | recorded |
+| `deck.memory` | `deck` | `memory` | showcase `Deck` preset, each cap | ≤ 1.5 GB RSS (`06` § 4); VRAM ≤ 6.0 GB ★ shared | `06` § 4; master-plan § 5.1a | `docs/evidence/deck/2026-11-14-v050rc5/deck-pass.sh` (G-04) | RSS 319-336 MB; 342 MB RAM / 249 MB VRAM: v050rc5. Deck v0.9: 2026-12-02, same Deck, SteamOS 3.8.16, Desktop Mode, nothing else running, under `flock /tmp/regia-deck.lock`; `deck-pass.sh memory` (the v050rc5 method, `MEM_SECS=45`) started from empty engine and Mesa caches (the first launch after install; the v050rc5 number was a warm start). Base `4501beb2e0`: the first (Steam) session held VmRSS 1629 MB after the pipeline warm (1551 MB with `MALLOC_ARENA_MAX=2`), the warm desktop session 320-363 MB: a miss. The driver's freed shader-compile heap stayed mapped; head `d387b3c212` returns it after the warm drains (ADR-12485): first session 565 / 498 / 609 / 606 MB in four passes (`heap released after pipeline warm: RSS 2114 MB -> 573 MB`; 1814 -> 505, 2097 -> 620, 2062 -> 616 MB), warm session 322-329 MB; base again in the same alternation: first session 1827 / 1781 MB; VRAM 797 MiB, GTT 688-715 MiB. The compile burst's peak is VmHWM 1.93-2.12 GB at head, 1.73-1.85 GB at base on the default arenas (1586 and 1861 MB on the `MALLOC_ARENA_MAX=2` and gdb passes). The matrix's memory metric is peak RSS, so the settled improvement does not close the 1.5 GB bar (ADR-13266); verdict: owner row (old RSS 319-336 MB from a warm start; new cold peak 1.93-2.12 GB, settled cold RSS 498-609 MB; `deck-pass.sh memory` from empty caches, head build) | recorded |
 | `deck.load.sample_level` | `deck` | `load` | sample level | ≤ 1.5 s | `06` § 4 | G-01 | - | tool gap G-01 |
-| `deck.load.teleport_fill` | `deck` | `load` | 2 km teleport, full resolution | ≤ 2.0 s ★, 0 frames > 33 ms ★ | master-plan § 5.1a | `cargo xtask stream-bench` | 1.541-1.558 s (fill met; frames over 33 ms missed): v0.2.17, 2026-11-07 | recorded |
+| `deck.load.teleport_fill` | `deck` | `load` | 2 km teleport, full resolution | ≤ 2.0 s ★, 0 frames > 33 ms ★ | master-plan § 5.1a | `cargo xtask stream-bench` | 1.541-1.558 s (fill met; frames over 33 ms missed): v0.2.17, 2026-11-07. Deck v0.9: 2026-12-02, head `d387b3c212`, same Deck under `flock /tmp/regia-deck.lock`; `deck-pass.sh streambench` (`RUNS=2`, the `teleport_bench` of `stream_world`'s acceptance test at 1280x800, `SteamDeck=1`, bound off and on): fill 1.699-1.813 s, 54-55 fill frames, 26-29 over 33 ms, worst 51.6-53.7 ms, 0 over 66 ms, 116 loads, 0 holes, 0 residency timeouts. The stream's apply and plan are 6.3 % of the fill's time and the slowest frames issue no load; 8-9 of the 60 settled frames before the teleport are already over 33 ms (settled mean 21.2-22.3 ms), so the slow frames are the headless bench's render cost, not the stream; verdict: owner row (old 23-24 frames over 33 ms, worst 46.6-47.7 ms; new 26-29, worst 51.6-53.7 ms; fill met, old 1.541-1.558 s, new 1.699-1.813 s) | recorded |
 | `deck.ai-tick` | `deck` | `ai-tick` | 900 units, thread CPU clock | p99 ≤ 8.3 ms | ADR-8561 | `cargo build --release -p regia_detsim --example scale_soak`, copy to the Deck, `scale_soak --ai --verify --pass-line-ns 8300000` | p50 6.52 / p99 6.77 ms, inside (1.5 ms margin); oracle ok, hash `f57d2a2a3876beb8`; Deck load 0.4, on AC: 2026-11-20 | baseline |
 | `deck.net-tick.client` | `deck` | `net-tick` | 500 interpolated proxies | mean ≤ 0.3 ms | spec 74 § 14 | `cargo build --release -p regia_net --example net_interp_bench`, run on the Deck | mean 0.090 / worst 0.143 ms: 2026-11-20 | baseline |
 | `deck.input-latency` | `deck` | `input-latency` | showcase `Deck` preset, 40 fps cap | ≤ 2 display intervals ★ | proposed ★ (ADR-10119) | G-02 | - | tool gap G-02 |
@@ -135,7 +135,7 @@ promise (W-23 default: "promise on the N150 only").
 | `rtx5090.frame.showcase_ultra_4k` | `rtx5090` | `frame` | showcase table, Ultra, 3840x2160 | p99 ≤ 16.7 ms ★ (4K60) | master-plan § 5.1 ("4K60 measured"); spec 27 § 2.5 | `cargo xtask showcase-table --tiers ultra --size 3840x2160` on an exclusive card | only 1440p recorded: Ultra p50/p99 worst view 17.14 / 72.26 ms at load 230-255 (rc5, "pass/fail evidence, not card numbers") | owed |
 | `rtx5090.frame.sweep_high` | `rtx5090` | `frame` | player sweep replay, `high` profile, 1440p | p99 ≤ 5.5 ms ★ (Desktop High; no Showcase bar at 1440p) | spec 27 § 2.5 | `cargo xtask nightly-sweep --replay-seconds 60` | p50 / p95 / p99 8.12 / 12.91 / 16.10 ms, card idx 0, host load 230-255: rc5, 2026-11-14 (miss; loaded host) | recorded |
 | `rtx5090.first-frame` | `rtx5090` | `first-frame` | player sweep cold first launch | ≤ 3 s | `06` § 4 | `cargo xtask nightly-sweep` (cold row) | - (the rc5 round records pass/fail only) | owed |
-| `rtx5090.memory` | `rtx5090` | `memory` | `samples/sim_bridge` soak | ≤ 1.5 GB peak RSS | `06` § 4; `budgets/default.ron` | `cargo xtask soak` | DO27 chase RSS 1.41 GiB (High and Ultra): 2026-11-02 | recorded |
+| `rtx5090.memory` | `rtx5090` | `memory` | `samples/sim_bridge` soak | ≤ 1.5 GB peak RSS | `06` § 4; `budgets/default.ron` | `cargo xtask soak` | A partner game chase RSS 1.41 GiB (High and Ultra): 2026-11-02 | recorded |
 | `rtx5090.load.level_10k_cooked` | `rtx5090` | `load` | 10k-entity cooked level, CPU (host 3990X) | ≤ 50 ms | spec 14 A2; `docs/perf/budgets.ron` | `cargo xtask perf-budgets --filter level_10k` | 116.24 ms at build-machine load (miss): 2026-11-05 | recorded |
 | `rtx5090.load.teleport_fill` | `rtx5090` | `load` | 2 km teleport | ≤ 2.0 s ★ | master-plan § 5.1a | `cargo xtask stream-bench` | 1.455-2.624 s: 2026-11-03 | recorded |
 | `rtx5090.ai-tick` | `rtx5090` | `ai-tick` | 900 units, host CPU (3990X) | p99 ≤ 4.0 ms (host line) | ADR-8561 (`PASS_LINE_HOST_NS`) | `cargo run --release -p regia_detsim --example scale_soak -- --ai --verify` | p50 6.66 / p99 7.98 ms at host load about 290: `docs/evidence/det-scale-soak-ai/the build server-default.json`, 2026-11-18 (an idle-host run is owed) | recorded |
@@ -165,7 +165,7 @@ promise (W-23 default: "promise on the N150 only").
 
 | Row | Device | Metric | Scene / tier | Bar | Source | Command | Baseline | Status |
 |---|---|---|---|---|---|---|---|---|
-| `rtx3080ti.frame.showcase_high` | `rtx3080ti` | `frame` | showcase table, High, 2560x1440 | p99 ≤ 10.5 ms ★ (DO27 mid tier; the 3080 Ti is the nearest owned card, not the class) | master-plan § 5.1a | `cargo xtask showcase-table --tiers high --size 2560x1440` (Windows build) | Linux Desktop High 1440p `frame_ms` 11.56 ms: v0.2.4, 2026-10-28 | recorded |
+| `rtx3080ti.frame.showcase_high` | `rtx3080ti` | `frame` | showcase table, High, 2560x1440 | p99 ≤ 10.5 ms ★ (a partner game mid tier; the 3080 Ti is the nearest owned card, not the class) | master-plan § 5.1a | `cargo xtask showcase-table --tiers high --size 2560x1440` (Windows build) | Linux Desktop High 1440p `frame_ms` 11.56 ms: v0.2.4, 2026-10-28 | recorded |
 | `rtx3080ti.frame.deck_check` | `rtx3080ti` | `frame` | `vfx_lab --deck-check`, Vulkan and DX12, 60 Hz | p99 ≤ 1.05 × 16.67 ms ★ (holds the vsync slot) | proposed ★ (ADR-10119), the presented rule of `06` § 4 (ADR-4947) | `cargo xtask windows-pass` | Vulkan p50 16.75 / p99 17.13 ms (GPU 4.55); DX12 16.75 / 17.25 ms (GPU 5.33): v0.5.0-rc1, 2026-11-12 | recorded |
 | `rtx3080ti.first-frame` | `rtx3080ti` | `first-frame` | DX12 warm run | ≤ 3 s | `06` § 4 | `cargo xtask windows-pass` | 5.1 s to the first DX12 frame, warm (miss): rc1. PO-155 v0.9: 2026-12-01, base `4501beb2e0`, MSVC release `vfx_lab`, the `windows-pass` DX12 sequence: fresh pipeline cache, cold 3 s, warm 3 s, measured 60 s of `vfx_lab --deck-check --cap 60`, `REGIA_GPU_INDEX=1`, DXC pair beside the exe; two passes. The first present is now 0.91 s, but it draws no scene (`bound_reason: no_scene`); the first frame that draws the scene (`boot: first_game_frame`) is 21.6 / 18.6 s, the 3 s cold and warm runs never reach it, and the deck-check max frame (the v0.8 reading) is 72.7 ms only because the scene arrives behind boot frames. Vulkan on the same card: first scene frame 1.96 / 2.01 s. Worse than v0.8 on DX12 (presents `bound_reason: no_scene` boot frames while pipelines warm); verdict: owner row (old 5.1 s, new 18.6-21.6 s to the first scene frame) | recorded |
 | `rtx3080ti.memory` | `rtx3080ti` | `memory` | `samples/sim_bridge` soak, Windows | ≤ 1.5 GB peak RSS | `06` § 4 | `cargo xtask soak` (Windows build) | - | owed |
@@ -178,7 +178,7 @@ promise (W-23 default: "promise on the N150 only").
 
 | Row | Device | Metric | Scene / tier | Bar | Source | Command | Baseline | Status |
 |---|---|---|---|---|---|---|---|---|
-| `gtx1080.frame.sweep_low_1080` | `gtx1080` | `frame` | player sweep replay, `low` profile, 1920x1080 | p99 ≤ 16.7 ms ★ (1080p60 at Low; the card is below the DO27 floor) | proposed ★ (ADR-10119); master-plan § 5.1 "needs a budget row" | `cargo xtask nightly-sweep --replay-seconds 60` (binaries built on the build server, ADR-1362 1080p profiles) | p50 / p95 / p99 28.07 / 31.87 / 33.78 ms: integ-v043, 2026-11-09 (miss) | recorded |
+| `gtx1080.frame.sweep_low_1080` | `gtx1080` | `frame` | player sweep replay, `low` profile, 1920x1080 | p99 ≤ 16.7 ms ★ (1080p60 at Low; the card is below the partner game floor) | proposed ★ (ADR-10119); master-plan § 5.1 "needs a budget row" | `cargo xtask nightly-sweep --replay-seconds 60` (binaries built on the build server, ADR-1362 1080p profiles) | p50 / p95 / p99 28.07 / 31.87 / 33.78 ms: integ-v043, 2026-11-09 (miss) | recorded |
 | `gtx1080.frame.sweep_high_1440` | `gtx1080` | `frame` | player sweep replay, `high` profile, 2560x1440 | p99 ≤ 33.3 ms ★ (30 fps) | proposed ★ (ADR-10119) | `cargo xtask nightly-sweep --replay-seconds 60` | 86.02 / 93.09 / 95.03 ms (A/B rerun p99 89.95): integ-v043 (miss) | recorded |
 | `gtx1080.first-frame` | `gtx1080` | `first-frame` | player sweep cold first launch | ≤ 3 s | `06` § 4 | `cargo xtask nightly-sweep` (cold row) | - | owed |
 | `gtx1080.memory` | `gtx1080` | `memory` | `samples/sim_bridge` soak | ≤ 1.5 GB peak RSS | `06` § 4 | `cargo xtask soak` (prebuilt binaries) | - | owed |
@@ -204,7 +204,7 @@ promise (W-23 default: "promise on the N150 only").
 
 | Row | Device | Metric | Scene / tier | Bar | Source | Command | Baseline | Status |
 |---|---|---|---|---|---|---|---|---|
-| `rx7900.frame.sweep_high` | `rx7900` | `frame` | player sweep replay, `high` profile, 1440p | p99 ≤ 7.0 ms (DO27's bar) | spec 27 § 2.5 | `cargo xtask nightly-sweep --replay-seconds 60` (coordinated window, prebuilt binaries) | p50 / p95 / p99 7.84 / 9.70 / 10.27 ms at load 3: rc5, 2026-11-14 (miss). PO-155 v0.9: not re-measured: RX 7900 rows are lead-only on the workstation (coordinated window); verdict: owner row (old 10.27 ms, new: owed to the lead's 7900 window) | recorded |
+| `rx7900.frame.sweep_high` | `rx7900` | `frame` | player sweep replay, `high` profile, 1440p | p99 ≤ 7.0 ms (a partner game's bar) | spec 27 § 2.5 | `cargo xtask nightly-sweep --replay-seconds 60` (coordinated window, prebuilt binaries) | p50 / p95 / p99 7.84 / 9.70 / 10.27 ms at load 3: rc5, 2026-11-14 (miss). PO-155 v0.9: not re-measured: RX 7900 rows are lead-only on the workstation (coordinated window); verdict: owner row (old 10.27 ms, new: owed to the lead's 7900 window) | recorded |
 | `rx7900.frame.showcase_high` | `rx7900` | `frame` | showcase table, High, 2560x1440, worst view | p99 ≤ 7.0 ms | spec 27 § 2.5 | `cargo xtask showcase-table --tiers high --size 2560x1440` | p50 / p99 14.44 / 19.06 ms (worst p99 21.11): rc5 (miss). PO-155 v0.9: not re-measured: RX 7900 rows are lead-only on the workstation (coordinated window); verdict: owner row (old 19.06 ms, new: owed to the lead's 7900 window) | recorded |
 | `rx7900.frame.showcase_1080` | `rx7900` | `frame` | showcase table, High, 1920x1080 | p99 ≤ 4.5 ms ★ | spec 27 § 2.5 | `cargo xtask showcase-table --tiers high --size 1920x1080` | - | owed |
 | `rx7900.first-frame` | `rx7900` | `first-frame` | player sweep cold first launch | ≤ 3 s | `06` § 4 | `cargo xtask nightly-sweep` (cold row) | - | owed |
@@ -241,20 +241,20 @@ The Bar cell keeps the class's bar, so the row can run the day a device arrives.
 | `igpu-8gb.ai-tick` | `igpu-8gb` | `ai-tick` | 900 units | p99 ≤ 8.3 ms | ADR-8561 | as `igpu-8gb.frame` | - | no device |
 | `igpu-8gb.net-tick` | `igpu-8gb` | `net-tick` | 500 interpolated proxies | mean ≤ 0.3 ms | spec 74 § 14 | as `igpu-8gb.frame` | - | no device |
 | `igpu-8gb.input-latency` | `igpu-8gb` | `input-latency` | 60 Hz display | ≤ 2 display intervals ★ | proposed ★ (ADR-10119) | as `igpu-8gb.frame` | - | no device |
-| `do27-floor.frame` | `do27-floor` | `frame` | DO27 chase, High, 1080p | p99 ≤ 15.0 ms (1080p60) | master-plan § 5.1a; spec 26 § 4 | buy the class (Project question) | - | no device |
-| `do27-floor.first-frame` | `do27-floor` | `first-frame` | cold pipeline cache | ≤ 8 s ★ to first frame | master-plan § 5.1a | as `do27-floor.frame` | - | no device |
-| `do27-floor.memory` | `do27-floor` | `memory` | whole process | VRAM ≤ 6.0 GB ★; RSS ≤ 1.5 GB | master-plan § 5.1a; `06` § 4 | as `do27-floor.frame` | - | no device |
-| `do27-floor.load` | `do27-floor` | `load` | 2 km teleport | ≤ 2.0 s ★ | master-plan § 5.1a | as `do27-floor.frame` | - | no device |
-| `do27-floor.ai-tick` | `do27-floor` | `ai-tick` | CPU main thread, 200 NPCs | ≤ 4.0 ms ★ | master-plan § 5.1a | as `do27-floor.frame` | - | no device |
-| `do27-floor.net-tick` | `do27-floor` | `net-tick` | 500 interpolated proxies | mean ≤ 0.3 ms | spec 74 § 14 | as `do27-floor.frame` | - | no device |
-| `do27-floor.input-latency` | `do27-floor` | `input-latency` | 60 Hz display | ≤ 2 display intervals ★ | proposed ★ (ADR-10119) | as `do27-floor.frame` | - | no device |
-| `do27-mid.frame` | `do27-mid` | `frame` | DO27 chase, High, 1440p | p99 ≤ 10.5 ms (1440p90) | master-plan § 5.1a; spec 26 § 4 | buy the class (Project question) | - | no device |
-| `do27-mid.first-frame` | `do27-mid` | `first-frame` | cold pipeline cache | ≤ 8 s ★ | master-plan § 5.1a | as `do27-mid.frame` | - | no device |
-| `do27-mid.memory` | `do27-mid` | `memory` | whole process | VRAM ≤ 9.0 GB ★; RSS ≤ 1.5 GB | master-plan § 5.1a; `06` § 4 | as `do27-mid.frame` | - | no device |
-| `do27-mid.load` | `do27-mid` | `load` | 2 km teleport | ≤ 2.0 s ★ | master-plan § 5.1a | as `do27-mid.frame` | - | no device |
-| `do27-mid.ai-tick` | `do27-mid` | `ai-tick` | CPU main thread, 200 NPCs | ≤ 4.0 ms ★ | master-plan § 5.1a | as `do27-mid.frame` | - | no device |
-| `do27-mid.net-tick` | `do27-mid` | `net-tick` | 500 interpolated proxies | mean ≤ 0.3 ms | spec 74 § 14 | as `do27-mid.frame` | - | no device |
-| `do27-mid.input-latency` | `do27-mid` | `input-latency` | 144 Hz display | ≤ 2 display intervals ★ | proposed ★ (ADR-10119) | as `do27-mid.frame` | - | no device |
+| `partner-floor.frame` | `partner-floor` | `frame` | A partner game chase, High, 1080p | p99 ≤ 15.0 ms (1080p60) | master-plan § 5.1a; spec 26 § 4 | buy the class (Project question) | - | no device |
+| `partner-floor.first-frame` | `partner-floor` | `first-frame` | cold pipeline cache | ≤ 8 s ★ to first frame | master-plan § 5.1a | as `partner-floor.frame` | - | no device |
+| `partner-floor.memory` | `partner-floor` | `memory` | whole process | VRAM ≤ 6.0 GB ★; RSS ≤ 1.5 GB | master-plan § 5.1a; `06` § 4 | as `partner-floor.frame` | - | no device |
+| `partner-floor.load` | `partner-floor` | `load` | 2 km teleport | ≤ 2.0 s ★ | master-plan § 5.1a | as `partner-floor.frame` | - | no device |
+| `partner-floor.ai-tick` | `partner-floor` | `ai-tick` | CPU main thread, 200 NPCs | ≤ 4.0 ms ★ | master-plan § 5.1a | as `partner-floor.frame` | - | no device |
+| `partner-floor.net-tick` | `partner-floor` | `net-tick` | 500 interpolated proxies | mean ≤ 0.3 ms | spec 74 § 14 | as `partner-floor.frame` | - | no device |
+| `partner-floor.input-latency` | `partner-floor` | `input-latency` | 60 Hz display | ≤ 2 display intervals ★ | proposed ★ (ADR-10119) | as `partner-floor.frame` | - | no device |
+| `partner-mid.frame` | `partner-mid` | `frame` | A partner game chase, High, 1440p | p99 ≤ 10.5 ms (1440p90) | master-plan § 5.1a; spec 26 § 4 | buy the class (Project question) | - | no device |
+| `partner-mid.first-frame` | `partner-mid` | `first-frame` | cold pipeline cache | ≤ 8 s ★ | master-plan § 5.1a | as `partner-mid.frame` | - | no device |
+| `partner-mid.memory` | `partner-mid` | `memory` | whole process | VRAM ≤ 9.0 GB ★; RSS ≤ 1.5 GB | master-plan § 5.1a; `06` § 4 | as `partner-mid.frame` | - | no device |
+| `partner-mid.load` | `partner-mid` | `load` | 2 km teleport | ≤ 2.0 s ★ | master-plan § 5.1a | as `partner-mid.frame` | - | no device |
+| `partner-mid.ai-tick` | `partner-mid` | `ai-tick` | CPU main thread, 200 NPCs | ≤ 4.0 ms ★ | master-plan § 5.1a | as `partner-mid.frame` | - | no device |
+| `partner-mid.net-tick` | `partner-mid` | `net-tick` | 500 interpolated proxies | mean ≤ 0.3 ms | spec 74 § 14 | as `partner-mid.frame` | - | no device |
+| `partner-mid.input-latency` | `partner-mid` | `input-latency` | 144 Hz display | ≤ 2 display intervals ★ | proposed ★ (ADR-10119) | as `partner-mid.frame` | - | no device |
 | `android-ref-adreno.frame` | `android-ref-adreno` | `frame` | arena, Mobile High, frame work | p99 ≤ 16.6 ms | `06` § 4; `budgets/android-reference.ron` | buy the class (Project question), then `cargo xtask android-pass` | - | no device |
 | `android-ref-adreno.first-frame` | `android-ref-adreno` | `first-frame` | cold start; first start after install | ≤ 5 s | `06` § 4 | as `android-ref-adreno.frame` | - | no device |
 | `android-ref-adreno.memory` | `android-ref-adreno` | `memory` | arena | ≤ 700 MB PSS | `06` § 4 | as `android-ref-adreno.frame` | - | no device |
@@ -306,7 +306,7 @@ needed. The binaries are release builds of `4cf3c2caa` (`git archive` tree, Rust
 ## Project question
 
 **Hardware decision 3 (S-17, O-11, P-08, W-23, KI-PL-001): which reference hardware does v0.8 measure on?** The build machines
-owns none of the `docs/06` § 3 reference classes and none of the DO27 tiers. Exit bar 4 needs every row measured, so
+owns none of the `docs/06` § 3 reference classes and none of the partner game tiers. Exit bar 4 needs every row measured, so
 each `no device` row needs either a purchase or a ruling that drops it from the matrix.
 
 Default: budgets are measured on the hardware we have. Every `no device` row is dropped from exit bar 4 and listed as
@@ -323,7 +323,7 @@ commands):
 2. An 8 GB integrated-GPU laptop (Iris Xe or Radeon 680M class). It closes `igpu-8gb.*`, KI-PL-001 and the W-23
    question of a second Very Low device.
 3. An RTX 3060 / RX 6600 class card for a farm desktop. It closes `desktop-ref.*`, and with a 3060 Ti it also closes
-   `do27-floor.*`, the class DO27's own gates use.
+   `partner-floor.*`, the class a partner game's own gates use.
 4. An M1 8 GB Mac (used). It closes `m1.*` and gives the "M1 to M6" Apple budgets of plan item A a floor row.
 5. A Snapdragon 8-series phone (Adreno 650 class or later). It closes `android-ref-adreno.*`, the Adreno driver side
    that the Mali-only farm cannot see.

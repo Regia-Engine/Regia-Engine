@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Behavior scenarios adapted from Direct Order 27 ir-sim/src/gait.rs,
-//! commit d6ed37677 (regia-absorb-1), ADR-8012. Synthetic settings replace game content.
+//! Gait behavior scenarios (ADR-8012). The settings are synthetic.
 
 use regia_animation::gait::{
     GaitParams, GaitPatternSet, GaitPosture, GaitState, MAX_LEGS, leg_array, step_gait,

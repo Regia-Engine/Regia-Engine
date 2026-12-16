@@ -494,10 +494,8 @@ fn kinematic_hash(mode: Mode, steps: usize) -> u64 {
     world.state_hash()
 }
 
-/// The Strict state hash of [`kinematic_scene`] after 600 steps, locked from x86-64 and aarch64
-/// (ADR-14304: folds `WorldDef` physics settings and sorted pair keys; ADR-14732: world inverse
-/// inertia rotated as `(R * I) * R^T`, Box3D's association order).
-const GOLDEN_KINEMATIC_600: u64 = 0x7dab_e4b4_23a0_ae83;
+/// The Strict state hash of [`kinematic_scene`] after 600 steps, including moving support.
+const GOLDEN_KINEMATIC_600: u64 = 0xfee9_bb6f_62fd_f9df;
 
 #[test]
 fn strict_golden_hash_of_kinematic_scene() {

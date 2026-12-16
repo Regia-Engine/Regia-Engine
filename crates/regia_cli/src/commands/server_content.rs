@@ -1334,6 +1334,7 @@ mod tests {
             project: p.0.clone(),
             out: Some(out.clone()),
             steam: false,
+            allow_steam_stub: false,
             abis: Vec::new(),
             glibc: Some("host".into()),
             pipeline_caches: None,

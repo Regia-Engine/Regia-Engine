@@ -18,7 +18,7 @@
 //! streaming cook (`cook_tiled_texture`) writes ASTC 4×4 tiles with the same astcenc encoder, and
 //! this function does not call it on Android: a whole-image material array is the image's mip
 //! chain, and the tests here pin that encoder. Normals are encoded as two channels decoded like BC5 (`.rg`, the layout the
-//! terrain shader reads): 1.9° mean / 7.6° p99 angle error at 4×4 on DO27's layer normals,
+//! terrain shader reads): 1.9° mean / 7.6° p99 angle error at 4×4 on a partner game's layer normals,
 //! against 1.6° / 5.9° for astcenc's `X X X Y` normal mode and 1.4° / 5.2° for BC5.
 //!
 //! The thread's [`crate::TexturePolicy`] ([`crate::with_texture_policy`], ADR-2063) applies as it

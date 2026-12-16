@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/state/desync_fold.rs lines 307-350, commit
-// d6ed37677, tag regia-absorb-1), ADR-8012: the shape of the per-system injection nudges (a 1/16 m
-// position step, a 2^-10 gravity step, a sentinel map key, a counter bump), mark adapt (ADR-8047) onto a
-// fixture state. The fixture sim itself is original test code.
 
-//! A small deterministic lockstep sim for the ported desync-hash tests (a stand-in of DO27's game
-//! state, which does not come with the port). Thirteen systems, the same names the ported tests use.
+//! A small deterministic lockstep sim for desync-hash tests, with thirteen named systems.
 //! Each system's state feeds only itself in the step, except bodies: a body's velocity (`physics`)
 //! moves its position (`units`, `pilots`, `projectiles`, `buildings`), as in a real sim.
 

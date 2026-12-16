@@ -52,25 +52,25 @@ impl Group {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::View => "View / Show",
-            Self::Transform => "Transform",
-            Self::Snap => "Snap",
-            Self::Camera => "Camera",
-            Self::Tools => "Tools",
-            Self::Select => "Select",
+            Self::View => tr!("ed-viewport-overlays-group-view", "View / Show"),
+            Self::Transform => tr!("ed-viewport-overlays-group-transform", "Transform"),
+            Self::Snap => tr!("ed-viewport-overlays-group-snap", "Snap"),
+            Self::Camera => tr!("ed-viewport-overlays-group-camera", "Camera"),
+            Self::Tools => tr!("ed-viewport-overlays-group-tools", "Tools"),
+            Self::Select => tr!("ed-viewport-overlays-group-select", "Select"),
         }
     }
 
     fn glyph(self) -> &'static str {
         match self {
-            Self::View => "V",
-            Self::Transform => "T",
+            Self::View => "V",      // l10n: verbatim
+            Self::Transform => "T", // l10n: verbatim
             Self::Snap => "#",
-            Self::Camera => "C",
+            Self::Camera => "C", // l10n: verbatim
             Self::Tools => "+",
-            Self::Select => "S",
+            Self::Select => "S", // l10n: verbatim
         }
     }
 
@@ -731,15 +731,13 @@ pub(crate) fn show(
                     // A named toolbar for screen readers: a reader announces the group as focus enters
                     // it, and its controls are told apart from same-named ones elsewhere (the Tools
                     // group's button and the Tools menu; ADR-13109).
-                    crate::a11y_bridge::region(
-                        ui,
-                        egui::accesskit::Role::Toolbar,
-                        &tr!(
+                    crate::a11y_bridge::region_lazy(ui, egui::accesskit::Role::Toolbar, || {
+                        tr!(
                             "ed-viewport-overlays-overlay",
                             "{ $label } overlay",
                             label = group.label()
-                        ),
-                    );
+                        )
+                    });
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_width((width - 16.0).max(4.0));
                         ui.horizontal(|ui| {
@@ -749,12 +747,16 @@ pub(crate) fn show(
                             // keyboard moves the group through the Layout menu (ADR-13109).
                             let drag = ui
                                 .add(egui::Label::new("::").sense(egui::Sense::DRAG))
-                                .on_hover_text(tr!(
-                                    "ed-viewport-overlays-drag-overlay-keyboard-overlays-layout",
-                                    "Drag { $label } overlay; keyboard: Overlays → { $label } → Layout",
-                                    label = group.label()
-                                ));
-                            crate::a11y_bridge::name_node(&drag, &format!("Drag {} overlay", group.label()));
+                                .on_hover_ui(|ui| {
+                                    ui.label(tr!(
+                                        "ed-viewport-overlays-drag-overlay-keyboard-overlays-layout",
+                                        "Drag { $label } overlay; keyboard: Overlays → { $label } → Layout",
+                                        label = group.label()
+                                    ));
+                                });
+                            crate::a11y_bridge::name_node_lazy(&drag, || {
+                                format!("Drag {} overlay", group.label())
+                            });
                             if drag.dragged() && first_pass {
                                 pending.push(
                                 json!({"action":"set", "pane":pane, "group":group.key(), "dock":"floating",
@@ -772,12 +774,16 @@ pub(crate) fn show(
                                         group_controls(ui, world, group, pane, &mut pending, &mut controls);
                                     });
                             });
-                            crate::a11y_bridge::name_node(&menu, &format!("{} overlay", group.label()));
-                            menu.on_hover_text(tr!(
-                                "ed-viewport-overlays-overlay",
-                                "{ $label } overlay",
-                                label = group.label()
-                            ));
+                            crate::a11y_bridge::name_node_lazy(&menu, || {
+                                format!("{} overlay", group.label())
+                            });
+                            menu.on_hover_ui(|ui| {
+                                ui.label(tr!(
+                                    "ed-viewport-overlays-overlay",
+                                    "{ $label } overlay",
+                                    label = group.label()
+                                ));
+                            });
                         });
                         // A scroll area must be a separate vertical child: inside a wrapped
                         // header row its painted controls can extend beyond the frame response.

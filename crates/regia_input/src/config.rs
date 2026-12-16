@@ -139,6 +139,29 @@ pub enum InputSource {
     /// [`ActionKind`]. An `Axis1D` binding of stick Y reads 0 from [`crate::Actions::axis1d`]
     /// until [`Swizzle::Yxz`] moves y onto x. Rebind inserts that swizzle.
     GamepadAxis(regia_platform::GamepadAxis),
+    /// A gamepad's gyroscope: `(yaw rate, pitch rate, 0)` in rad/s, x positive when the pad turns
+    /// right and y positive when its far edge rises, for `Axis2D` and `Axis3D`; the yaw rate alone on
+    /// x for `Axis1D`; "turning" (any nonzero rate) for `Button`. Zero on a pad without a gyroscope.
+    /// The rate holds until the pad's next sample ([`crate::PadGyro`]). A [`Modifier::Scale`] sets
+    /// the sensitivity and a [`Trigger::Chord`] limits aiming to while a button is held: the chord
+    /// gates the action's phase ([`crate::Actions::pressed`]), not its value.
+    GamepadGyro {
+        /// The frame the rates are read in.
+        space: GyroSpace,
+    },
+}
+
+/// The frame a [`InputSource::GamepadGyro`] binding reads the pad's turn rate in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum GyroSpace {
+    /// The pad's own axes: yaw about the axis out of its face, pitch about its left-right axis.
+    /// Natural for a pad held flat; a tilted pad mixes roll into the turn.
+    #[default]
+    Local,
+    /// Yaw about the gravity-up axis the pad's accelerometer reports, pitch about the pad's
+    /// left-right axis: turning the body turns the view however the pad is tilted. Reads as
+    /// `Local` from a source without an accelerometer.
+    World,
 }
 
 impl InputSource {
@@ -182,12 +205,20 @@ impl InputSource {
         Self::GamepadAxis(axis)
     }
 
+    /// A gamepad's gyroscope read in `space` (see [`InputSource::GamepadGyro`]).
+    pub fn gamepad_gyro(space: GyroSpace) -> Self {
+        Self::GamepadGyro { space }
+    }
+
     /// The device class this source reads from.
     pub fn class(&self) -> DeviceClass {
         match self {
             Self::Key(_) | Self::Keys2D { .. } => DeviceClass::Keyboard,
             Self::MouseButton(_) | Self::MouseDelta => DeviceClass::Mouse,
-            Self::GamepadButton(_) | Self::GamepadStick(_) | Self::GamepadAxis(_) => DeviceClass::Gamepad,
+            Self::GamepadButton(_)
+            | Self::GamepadStick(_)
+            | Self::GamepadAxis(_)
+            | Self::GamepadGyro { .. } => DeviceClass::Gamepad,
         }
     }
 
@@ -236,6 +267,14 @@ impl InputSource {
                 }
                 _ => Vec3::new(devices.axis(*axis), 0.0, 0.0),
             },
+            Self::GamepadGyro { space } => {
+                let rate = devices.gyro(*space);
+                match kind {
+                    ActionKind::Button => binary(rate != Vec2::ZERO),
+                    ActionKind::Axis1D => Vec3::new(rate.x, 0.0, 0.0),
+                    _ => Vec3::new(rate.x, rate.y, 0.0),
+                }
+            }
             Self::Keys2D {
                 up,
                 down,
@@ -258,6 +297,24 @@ impl InputSource {
                     _ => Vec3::new(axis.x, axis.y, 0.0),
                 }
             }
+        }
+    }
+
+    /// Whether the device recorded a press edge of this source during the current frame: a key or
+    /// mouse button that went down, or a gamepad button that crossed the press threshold upwards
+    /// on an allowed pad. True even when the source was also down at the previous evaluation (a
+    /// release and a press between two evaluations). OS key auto-repeat is not a press edge.
+    /// Composite and analog sources (`Keys2D`, sticks, axes, gyroscope, mouse motion) have no press edge.
+    pub(crate) fn device_just_pressed(&self, devices: &Devices) -> bool {
+        match self {
+            Self::Key(key) => devices.keyboard.just_pressed(key.as_str()),
+            Self::MouseButton(button) => devices.mouse.just_pressed(*button),
+            Self::GamepadButton(button) => devices.button_just_pressed(*button),
+            Self::MouseDelta
+            | Self::GamepadStick(_)
+            | Self::GamepadAxis(_)
+            | Self::GamepadGyro { .. }
+            | Self::Keys2D { .. } => false,
         }
     }
 }
@@ -714,6 +771,53 @@ pub struct InputConfig {
     /// `GameSettings.input.sensitivity` and `invert_y` stay for the game to read (ADR-3464).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub look_actions: Vec<String>,
+    /// Renamed actions, old name to new name. A saved rebinding
+    /// ([`InputOverrides`](crate::InputOverrides)) that names an old action applies to the new
+    /// one, and the next save writes the new name. Chains (`A -> B -> C`) resolve to the last
+    /// name; a loop is refused on load ([`Self::validate_action_aliases`]). Omitted from the RON
+    /// while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_aliases: BTreeMap<String, String>,
+}
+
+/// Follows `aliases` from `action` to its current name. A name whose chain loops (or leads into a
+/// loop) has no current name and is returned unchanged; [`alias_cycle`] reports such a loop.
+pub(crate) fn follow_aliases<'a>(aliases: &'a BTreeMap<String, String>, action: &'a str) -> &'a str {
+    let mut name = action;
+    // A chain without a loop takes at most one step per alias.
+    for _ in 0..=aliases.len() {
+        match aliases.get(name) {
+            Some(next) => name = next,
+            None => return name,
+        }
+    }
+    action
+}
+
+/// The names along the first alias chain (old names in sorted order) that loops or leads into a
+/// loop, ending with the repeated name; `None` when every chain ends at a current name.
+pub(crate) fn alias_cycle(aliases: &BTreeMap<String, String>) -> Option<Vec<&str>> {
+    // Names already known to reach a current name, so each alias is walked once.
+    let mut ends: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for start in aliases.keys() {
+        let mut visited: Vec<&str> = vec![start.as_str()];
+        let mut on_walk: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::from([start.as_str()]);
+        let mut name: &str = start;
+        while let Some(next) = aliases.get(name) {
+            let next = next.as_str();
+            if ends.contains(next) {
+                break;
+            }
+            visited.push(next);
+            if !on_walk.insert(next) {
+                return Some(visited);
+            }
+            name = next;
+        }
+        ends.extend(visited);
+    }
+    None
 }
 
 /// The player's look scale, copied from `GameSettings.input` by the settings plugin.
@@ -900,9 +1004,50 @@ impl InputConfig {
         self.actions.get(name).copied()
     }
 
-    /// Parses a config from RON (`config/input.ron`). Errors carry the source snippet.
+    /// The current name of `action`: follows [`Self::action_aliases`] (chains included) and
+    /// returns `action` itself when it is not an old name, or when its chain loops.
+    #[must_use]
+    pub fn resolve_action_alias<'a>(&'a self, action: &'a str) -> &'a str {
+        follow_aliases(&self.action_aliases, action)
+    }
+
+    /// Logs one warning when a saved override names `action` but the config neither declares it
+    /// nor lists it as an old name in [`Self::action_aliases`].
+    fn warn_if_unknown_action(&self, context: &str, action: &str) {
+        if !self.actions.contains_key(action) && !self.action_aliases.contains_key(action) {
+            tracing::warn!(
+                target: "regia_input",
+                "input override for undeclared action {action:?} in context {context:?}; applied as \
+                 saved (declare the action, or add an action_aliases entry if it was renamed)"
+            );
+        }
+    }
+
+    /// Parses a config from RON (`config/input.ron`). Errors carry the source snippet. A config
+    /// whose [`Self::action_aliases`] loop is refused ([`Self::validate_action_aliases`]).
     pub fn from_ron(ron: &str) -> Result<Self, String> {
-        ron::from_str(ron).map_err(|e| format!("input config RON: {e}"))
+        let config: Self = ron::from_str(ron).map_err(|e| format!("input config RON: {e}"))?;
+        config.validate_action_aliases()?;
+        Ok(config)
+    }
+
+    /// Checks that every [`Self::action_aliases`] chain ends at a current name.
+    ///
+    /// # Errors
+    /// A chain loops or leads into a loop; the message lists the names along it. Such names are
+    /// never renamed ([`Self::resolve_action_alias`] returns them unchanged).
+    pub fn validate_action_aliases(&self) -> Result<(), String> {
+        match alias_cycle(&self.action_aliases) {
+            Some(names) => Err(format!(
+                "input config: action_aliases cycle {}",
+                names
+                    .iter()
+                    .map(|n| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Serialises the config to canonical RON, returning the serialisation error.
@@ -929,12 +1074,29 @@ impl InputConfig {
     /// its slot's devices. Returns how many overrides were applied.
     pub fn merge_overrides(&mut self, overrides: &crate::rebind::InputOverrides) -> usize {
         let mut applied = 0;
+        // Old action names map to their current names first, so a rebinding saved before a
+        // rename replaces the renamed action's bindings.
+        let renamed;
+        let overrides = if self.action_aliases.is_empty() {
+            overrides
+        } else {
+            let mut copy = overrides.clone();
+            copy.apply_action_aliases(&self.action_aliases);
+            renamed = copy;
+            &renamed
+        };
         for (context, actions) in &overrides.contexts {
-            let Some(ctx) = self.contexts.get_mut(context) else {
+            if !self.contexts.contains_key(context) {
                 tracing::warn!(
                     target: "regia_input",
                     "input override for unknown context {context:?}; ignored"
                 );
+                continue;
+            }
+            for action in actions.keys() {
+                self.warn_if_unknown_action(context, action);
+            }
+            let Some(ctx) = self.contexts.get_mut(context) else {
                 continue;
             };
             for (action, binding) in actions {
@@ -953,11 +1115,17 @@ impl InputConfig {
             }
         }
         for (context, actions) in &overrides.slots {
-            let Some(ctx) = self.contexts.get_mut(context) else {
+            if !self.contexts.contains_key(context) {
                 tracing::warn!(
                     target: "regia_input",
                     "input override for unknown context {context:?}; ignored"
                 );
+                continue;
+            }
+            for action in actions.keys() {
+                self.warn_if_unknown_action(context, action);
+            }
+            let Some(ctx) = self.contexts.get_mut(context) else {
                 continue;
             };
             for (action, by_slot) in actions {

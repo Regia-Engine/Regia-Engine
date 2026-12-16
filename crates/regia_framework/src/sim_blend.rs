@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/present.rs, commit c9513623f), ADR-8012.
 
 //! The sim bridge's presentation settings and per-kind blend policy
-//! (`docs/specs/25-sim-bridge-and-do27.md` § 3, ADR-8456).
+//! (`docs/specs/25-sim-bridge.md` § 3, ADR-8456).
 //!
 //! A sim that publishes its last two frames as one pair (a
 //! [`ThreadedSimHost`](crate::sim_host::ThreadedSimHost), or any
@@ -27,10 +26,8 @@
 //! [`SimBridgeSettings::handedness`] converts the sim's frame once at the boundary, before the
 //! blend (`crate::sim_coords`).
 //!
-//! The blend is adapted from Direct Order 27's `shell-regia/game/src/present.rs` (`blend_frames`,
-//! `lerp`, `lerp_angle`, SHA c9513623f, regia-absorb-4): its single policy became the per-kind
-//! [`BlendPolicy`], and the teleport snap is new (named issue: a lerp across a respawn drew the
-//! entity sliding through the world for one tick).
+//! The blend policy is per kind ([`BlendPolicy`]). The teleport snap is there because a lerp across a
+//! respawn draws the entity sliding through the world for one tick.
 
 use std::time::Duration;
 
@@ -44,13 +41,13 @@ use crate::sim_coords::SimHandedness;
 #[cfg(doc)]
 use crate::sim_host::PublishedFrames;
 
-/// A blend weight at or above this draws `curr` exactly (bit for bit): DO27's threshold.
+/// A blend weight at or above this draws `curr` exactly (bit for bit): a partner game's threshold.
 pub const BLEND_CURR_AT: f32 = 0.999;
 
-/// A blend weight at or below this draws `prev` exactly: DO27's threshold.
+/// A blend weight at or below this draws `prev` exactly: a partner game's threshold.
 pub const BLEND_PREV_AT: f32 = 0.001;
 
-/// The default presentation delay: one 60 Hz tick (DO27 draws one tick behind the newest publish).
+/// The default presentation delay: one 60 Hz tick (a partner game draws one tick behind the newest publish).
 pub const DEFAULT_PRESENTATION_DELAY: Duration = crate::sim_host::DEFAULT_TICK;
 
 /// How the bridge poses one kind between the two published frames.
@@ -93,7 +90,7 @@ pub struct SimBridgeSettings {
     /// The sim's handedness; applied once to every snapshot pose and placed event.
     pub handedness: SimHandedness,
     /// A [`BlendPolicy::Lerp`] entity whose position moves more than this (metres) between the two
-    /// published frames snaps to `curr`. `None` (the default, DO27's behavior) never snaps.
+    /// published frames snaps to `curr`. `None` (the default, a partner game's behavior) never snaps.
     pub teleport_distance: Option<f32>,
     /// How far behind the newest publish the presentation draws (one tick by default).
     pub presentation_delay: Duration,

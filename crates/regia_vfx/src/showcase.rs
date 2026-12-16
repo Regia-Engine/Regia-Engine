@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The DO27 reference effect set (spec `26` § 6: "DO27 event set authored as `.vfx.ron`").
+//! The partner game reference effect set (spec `26` § 6: "a partner game event set authored as `.vfx.ron`").
 //!
-//! These are the effects the DO27 event router needs (spec `25` § 4 VFX row): muzzle, tracer,
+//! These are the effects the partner game event router needs (spec `25` § 4 VFX row): muzzle, tracer,
 //! impact, explosion, exhaust, dust, sparks, weather, plus smoke (the "smoke budget"). They are
 //! in code so the evidence suite (`samples/vfx_lab --evidence`, the offscreen GPU tests) and
-//! games have one canonical, always-available set; DO27's own generators will author `.vfx.ron`
+//! games have one canonical, always-available set; a partner game's own generators will author `.vfx.ron`
 //! files with the same names and serialise through [`VfxSystemDef::to_ron`] (`docs/formats/
 //! vfx-ron.md`).
 //!
@@ -75,7 +75,7 @@ pub(crate) fn hot_streak_ramp() -> Vec<ColorKey> {
     ]
 }
 
-/// The DO27 event set: muzzle, tracer, impact, explosion, exhaust, dust, sparks, weather, smoke.
+/// The partner game event set: muzzle, tracer, impact, explosion, exhaust, dust, sparks, weather, smoke.
 ///
 /// Effects play in the instance frame: local +Z is the "fire" direction for directional
 /// velocities written as `(0, 0, -1)` (e.g. the muzzle cone) — spawn the instance with
@@ -94,7 +94,7 @@ pub fn showcase_effects() -> Vec<VfxSystemDef> {
     ]
 }
 
-/// The muzzle flash (DO27 "muzzle"): a small additive hot core (the star), saturated flame
+/// The muzzle flash (a partner game "muzzle"): a small additive hot core (the star), saturated flame
 /// tongues drawn *over* the scene, a bore of stretched sparks and a lit wisp.
 ///
 /// Daylight on bright ice: additive light on a near-white background only clips it to white, so
@@ -111,6 +111,8 @@ pub fn muzzle_flash() -> VfxSystemDef {
                 distances: vec![20.0, 80.0],
                 rate_scale: vec![1.0, 0.5, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -327,7 +329,7 @@ pub fn muzzle_flash() -> VfxSystemDef {
     }
 }
 
-/// Engine exhaust: a rate-driven smoke plume with curl turbulence (DO27 "exhaust").
+/// Engine exhaust: a rate-driven smoke plume with curl turbulence (a partner game "exhaust").
 pub fn exhaust() -> VfxSystemDef {
     VfxSystemDef {
         version: VFX_FORMAT_VERSION,
@@ -336,6 +338,8 @@ pub fn exhaust() -> VfxSystemDef {
             bounds: None,
             budget: 4096,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "smoke".into(),
@@ -401,7 +405,7 @@ pub fn exhaust() -> VfxSystemDef {
     }
 }
 
-/// A vehicle dust trail: per-distance spawns behind a moving instance (DO27 "dust").
+/// A vehicle dust trail: per-distance spawns behind a moving instance (a partner game "dust").
 pub fn dust_trail() -> VfxSystemDef {
     VfxSystemDef {
         version: VFX_FORMAT_VERSION,
@@ -410,6 +414,8 @@ pub fn dust_trail() -> VfxSystemDef {
             bounds: None,
             budget: 2048,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "dust".into(),
@@ -457,7 +463,7 @@ pub fn dust_trail() -> VfxSystemDef {
     }
 }
 
-/// A tracer round: one in-air ribbon of velocity-stretched sparks (DO27 "tracer").
+/// A tracer round: one in-air ribbon of velocity-stretched sparks (a partner game "tracer").
 ///
 /// Drag stays low so the quad is several metres long. A soft disc on that quad is a
 /// camera-facing ribbon in the air, not a ground smear. The spark glyph is only a few
@@ -474,6 +480,8 @@ pub fn tracer() -> VfxSystemDef {
             bounds: None,
             budget: 1024,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "core".into(),
@@ -531,7 +539,7 @@ pub fn tracer() -> VfxSystemDef {
     }
 }
 
-/// A bullet impact: spark burst + flash (DO27 "impact"). Best paired with an impact decal.
+/// A bullet impact: spark burst + flash (a partner game "impact"). Best paired with an impact decal.
 pub fn impact() -> VfxSystemDef {
     VfxSystemDef {
         version: VFX_FORMAT_VERSION,
@@ -543,6 +551,8 @@ pub fn impact() -> VfxSystemDef {
                 distances: vec![30.0],
                 rate_scale: vec![1.0, 0.3],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -639,7 +649,7 @@ pub fn impact() -> VfxSystemDef {
 }
 
 /// An explosion is one fire body with layers around it, not one soft sphere and not a pile
-/// of cards (DO27 "explosion").
+/// of cards (a partner game "explosion").
 ///
 /// 1. A white-yellow flash for the first 80 ms, with a point light of the same window.
 /// 2. The fire body: five large `FireballAnim` cards around one centre. Each frame is a whole
@@ -666,6 +676,8 @@ pub fn explosion() -> VfxSystemDef {
                 distances: vec![40.0, 120.0],
                 rate_scale: vec![1.0, 0.5, 0.1],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -1017,7 +1029,7 @@ pub fn explosion() -> VfxSystemDef {
     }
 }
 
-/// Continuous electric/ground sparks (DO27 "scrap sparks", mine arming).
+/// Continuous electric/ground sparks (a partner game "scrap sparks", mine arming).
 pub fn sparks() -> VfxSystemDef {
     VfxSystemDef {
         version: VFX_FORMAT_VERSION,
@@ -1026,6 +1038,8 @@ pub fn sparks() -> VfxSystemDef {
             bounds: None,
             budget: 2048,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "sparks".into(),
@@ -1086,7 +1100,7 @@ pub fn sparks() -> VfxSystemDef {
 }
 
 /// Weather: rain streaks falling through a volume above the effect origin, with a soft
-/// ground-mist emitter (DO27 "weather"). Spawn the instance high above the area, e.g. at
+/// ground-mist emitter (a partner game "weather"). Spawn the instance high above the area, e.g. at
 /// `(0, 8, 0)`, with the default orientation.
 pub fn weather() -> VfxSystemDef {
     VfxSystemDef {
@@ -1096,6 +1110,8 @@ pub fn weather() -> VfxSystemDef {
             bounds: None,
             budget: 8192,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -1200,7 +1216,7 @@ pub fn weather() -> VfxSystemDef {
     }
 }
 
-/// A persistent smoke column of lit puffs (DO27 "smoke budget"). The base is the same
+/// A persistent smoke column of lit puffs (a partner game "smoke budget"). The base is the same
 /// lit sheet, warmer and slower. There is no additive disc on the ground.
 pub fn smoke() -> VfxSystemDef {
     VfxSystemDef {
@@ -1215,6 +1231,8 @@ pub fn smoke() -> VfxSystemDef {
                 distances: vec![60.0, 160.0, 600.0],
                 rate_scale: vec![1.0, 0.5, 0.25, 0.0],
             }),
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![
             EmitterDef {
@@ -1344,7 +1362,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn showcase_set_is_the_do27_event_set() {
+    fn showcase_set_is_the_partner_event_set() {
         let effects = showcase_effects();
         let names: Vec<&str> = effects.iter().map(|e| e.name.as_str()).collect();
         for expected in [
@@ -1358,9 +1376,12 @@ mod tests {
             "weather",
             "smoke",
         ] {
-            assert!(names.contains(&expected), "missing DO27 effect {expected}");
+            assert!(
+                names.contains(&expected),
+                "missing a partner game effect {expected}"
+            );
         }
-        assert_eq!(names.len(), 9, "exactly the DO27 event set");
+        assert_eq!(names.len(), 9, "exactly the partner game event set");
     }
 
     #[test]

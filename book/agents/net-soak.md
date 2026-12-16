@@ -82,7 +82,7 @@ same run on every machine.
 
 - joins in the first seconds;
 - sends one input per server tick through the engine's own loop (`NetClient::due_input_ticks`: every tick once, up
-  to its tick estimate plus the lead steered from the server's input feedback, ADR-8077), with redundancy 15 (DO27's
+  to its tick estimate plus the lead steered from the server's input feedback, ADR-8077), with redundancy 15 (a partner game's
   setting). Most inputs
   have no command tail. 15 % carry 8 to 64 bytes and 3 % carry 0.5 to 1 KiB. Every eighth client (index 2, 10, ...)
   sends a 548 B to 1 KiB tail on every tick from 20 % to 30 % of the run;
@@ -167,6 +167,7 @@ The twenty profiles of spec 120 § 15.1 (ADR-8030). Unless a row says otherwise,
 | `congested+bulk` | `congested` plus the bulk transfer at half the run (any replication profile takes the `+bulk` suffix) | `rpc_p95_with_bulk` |
 | `lockstep-mix+action` | `lockstep-mix` on the same links with the action input mix: half the seats change their aim on any tick (only `lockstep-mix` takes the `+action` suffix) | `desync_zero`, `lockstep_upload` |
 | `lockstep-mix+bots` | `lockstep-mix` on the same links with the wander-fire bot mix: a seeded heading held 60 to 180 frames, a fire pulse every 120 to 300 frames, and a lead on a hull inside 200 m (only `lockstep-mix` takes the `+bots` suffix; ADR-8409). The gate runs it once, at 40 seats for 600 s | `desync_zero`, `lockstep_upload` |
+| `lockstep-mix+rejoin` | `lockstep-mix` with one seat that drops 8 s after the frame clock starts and returns on its transport resume ticket once the server holds its peer dormant (only `lockstep-mix` takes the `+rejoin` suffix; a nightly row at 8 seats in both server modes, ADR-14071). Its run needs about 40 virtual seconds | `desync_zero`, `lockstep_upload`; `reconnect_within_grace` is judged on it |
 
 A mixed profile gives client `i` its share by a smooth weighted round robin over the index. The order is fixed, and
 any first `n` clients hold the shares as closely as whole clients allow: 40 `mixed` clients are exactly 16/10/6/4/2/2.
@@ -402,7 +403,12 @@ The bars on a lockstep run:
 
 - `involuntary_disconnects` fails when a seat's connection ended. `no_wedged_client` fails when a seat never
   connected, stepped more than 60 frames fewer than the host built, or was dropped as lagging.
-  `reconnect_within_grace` passes as not applicable (the lockstep workload never rejoins).
+  `reconnect_within_grace` passes as not applicable on every lockstep profile but `lockstep-mix+rejoin`. That row
+  (nightly, 8 seats, both server modes; `--profiles lockstep-mix+rejoin` for a custom run of at least 40 virtual
+  seconds) drops the last seat 8 s after the frame clock starts and returns it on its transport resume ticket once
+  the server holds its peer dormant. The bar then judges the return: connected within 3 s of `link_up_ms`, the
+  host resumed the seat on `PeerResumed`, and the seat stepped to the live edge again. A seat that lagged while it
+  was out and came back is not listed as wedged, and its `timeout` removal is not a divergence removal.
 - `desync_zero` and `lockstep_upload` are judged from the `lockstep` block. `lockstep_upload` is judged up to the
   seat count it is stated for on the run's input mix (`LOCKSTEP_UPLOAD_SEATS_ORDERS`, `LOCKSTEP_UPLOAD_SEATS_ACTION`
   in `regia_net_soak::report`); beyond it the bar is skipped with the reason and the measured numbers. A custom run
@@ -433,7 +439,8 @@ it once it is on. The build machines gate script runs the same command as its ow
 The gate set is every replication profile and `congested+bulk` at 8 clients, plus `bad-wifi`, `mobile-4g`, `flappy`,
 `hostile` and the spec 120 replication profiles at 32 clients, and `mixed` at 40. `lockstep-mix` runs at 8, 32 and
 40 seats, `lockstep-mix+action` at 16, 24 and 40, and `lockstep-mix+bots` at 40 seats for 600 s. It also runs `good-wifi` and `congested` at 8
-clients on a listen server. That is 61 runs. Each run is 60 virtual seconds, or longer where a profile's schedule
+clients on a listen server, and `listen-uplink` at 64 clients on a listen server (the full host's start, where the
+last peers in each flush could wedge). That is 62 runs. Each run is 60 virtual seconds, or longer where a profile's schedule
 needs it (`rtt-step` 180 s, `long-outage` 120 s, the orders and action lockstep runs 300 s: the length `lockstep_upload` is stated
 over; the bots row is 600 s); `cgnat` runs at least 10 clients. The nightly set is every profile at 8, 32, 64 and 128
 clients in both server modes, 300 virtual seconds each (or more, as above); the lockstep profiles run at up to 40

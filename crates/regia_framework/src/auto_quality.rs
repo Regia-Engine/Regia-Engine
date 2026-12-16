@@ -193,8 +193,12 @@ pub struct AdapterOverride(pub AdapterProfile);
 /// and physical size, and the physical size of the monitor it is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProbeDisplay {
-    /// The host asked for fullscreen (`WindowMode::BorderlessFullscreen`).
+    /// The host asked for fullscreen (`WindowMode::BorderlessFullscreen` or
+    /// `WindowMode::ExclusiveFullscreen`).
     pub fullscreen: bool,
+    /// The fullscreen asked for is exclusive (`WindowMode::ExclusiveFullscreen`): the monitor
+    /// switched to a video mode, so its size is that mode's size.
+    pub exclusive: bool,
     /// The window's physical size now.
     pub window_size: Option<[u32; 2]>,
     /// The monitor's physical size.
@@ -202,13 +206,14 @@ pub struct ProbeDisplay {
 }
 
 impl ProbeDisplay {
-    /// `windowed` / `borderless_fullscreen`, or empty without a window.
+    /// `windowed` / `borderless_fullscreen` / `exclusive_fullscreen`, or empty without a window.
     #[must_use]
     pub fn mode_name(&self) -> &'static str {
-        match (self.window_size, self.fullscreen) {
-            (None, false) => "",
-            (_, true) => "borderless_fullscreen",
-            (Some(_), false) => "windowed",
+        match (self.window_size, self.fullscreen, self.exclusive) {
+            (None, false, _) => "",
+            (_, true, true) => "exclusive_fullscreen",
+            (_, true, false) => "borderless_fullscreen",
+            (Some(_), false, _) => "windowed",
         }
     }
 
@@ -241,12 +246,7 @@ pub fn current_display(world: &mut World) -> ProbeDisplay {
     }
     let window = {
         let mut q = world.query_filtered::<&regia_platform::Window, With<regia_platform::PrimaryWindow>>();
-        q.iter(world).next().map(|w| {
-            (
-                w.mode == regia_platform::WindowMode::BorderlessFullscreen,
-                w.physical_size,
-            )
-        })
+        q.iter(world).next().map(|w| (w.mode, w.physical_size))
     };
     let monitor_size = world
         .get_resource::<regia_platform::WindowHandles>()
@@ -256,7 +256,9 @@ pub fn current_display(world: &mut World) -> ProbeDisplay {
             Some([size.width, size.height])
         });
     ProbeDisplay {
-        fullscreen: window.is_some_and(|(f, _)| f),
+        fullscreen: window.is_some_and(|(mode, _)| mode.is_fullscreen()),
+        exclusive: window
+            .is_some_and(|(mode, _)| matches!(mode, regia_platform::WindowMode::ExclusiveFullscreen(_))),
         window_size: window.map(|(_, (w, h))| [w, h]),
         monitor_size,
     }

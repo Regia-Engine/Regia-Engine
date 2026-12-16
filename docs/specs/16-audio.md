@@ -103,7 +103,7 @@
   loop sets keyed by a parameter, one-shots), per-layer volume/pitch/filter driven by **parameters**
   through curves (e.g. engine RPM ← speed, hover whine ← throttle, strain ← slope).
 - Parameters set from Rust (`patch.set("speed", v)`) or bound to reflected fields (sim-bridge snapshot
-  fields in DO27). Parameter changes are slewed on the game thread and handed to kira as short tweens,
+  fields in a partner game). Parameter changes are slewed on the game thread and handed to kira as short tweens,
   so the audio thread always interpolates (no zipper noise; ADR-5614).
 - *As built (ADR-7226, `.audiopatch.ron` v2, [`docs/formats/audio-patch-v2.md`](../formats/audio-patch-v2.md)):*
   layers are `sound` loops, `keys` loop sets, `one_shot` layers (round-robin sounds fired when a smoothed
@@ -143,7 +143,7 @@
 - Voice-line playback helpers used by announcers: per-id rotation without repeats in the last N plays
   (N = 2, fixed),
   priority classes where higher pre-empts lower and at most one low-priority line queued, automatic
-  ducking rules (DO27: game −6 dB under announcer, 300 ms release; voice chat exempt).
+  ducking rules (a partner game: game −6 dB under announcer, 300 ms release; voice chat exempt).
   A caller may name a variation index; that clip plays, and rotation does not draw another.
   An index outside the bank is refused and the line already playing stays up. Agent surface:
   `audio.announce` (`book/agents/audio-announcer.md`).
@@ -154,7 +154,7 @@
 - Voice chat (codec, packet format, jitter buffer, channels, moderation) lives in `regia_audio::voice_chat`
   (`docs/specs/59-voice-chat.md`, ADR-1647); the network glue is the `VoiceChatTransport` trait, implemented
   by `regia_net::voice` (ADR-1911). A game that
-  prefers its own voice core (DO27 routes voice through its own) ignores `VoiceChatPlugin` and uses only
+  prefers its own voice core (a partner game routes voice through its own) ignores `VoiceChatPlugin` and uses only
   the capture and playback baseline here (a `VoiceStream` source type playing decoded frames with
   jitter buffering).
 - 3D positioning for the baseline `VoiceStream` (built, post-v0.5.0): the stream takes a
@@ -169,7 +169,7 @@
 - Android: requires `RECORD_AUDIO` permission request flow (JNI) — prompt only when the game asks.
 
 ## 3d. Audio zones (reverb presets, distance scale, rock occlusion, mouth routing)
-ADR-250, DO27 ask 8. All of it lives in `regia_audio`; none of it needs physics or terrain crates.
+ADR-250, partner ask 8. All of it lives in `regia_audio`; none of it needs physics or terrain crates.
 - **Zone** (`AudioReverbZone`): shape box, sphere, capsule (axis = local Y) or global; `preset`
   (`custom`, `tube`, `mine_gallery`, `open`) fills `send_db` (wet), `feedback` (decay), `damping`,
   `stereo_width`, `fade_distance` (blend distance), `distance_scale` and `cavity`. Overlapping zones
@@ -178,7 +178,7 @@ ADR-250, DO27 ask 8. All of it lives in `regia_audio`; none of it needs physics 
 - **Distance scale**: an emitter and listener that share a zone hear the emitter at `distance / scale`
   (`scaled_range` stretches `min_distance`, `max_distance` and the rolloff, so every curve and the air
   absorption follow). A zone's share is the lower of the two memberships, so the scale fades out over the
-  blend distance. Tube and gallery presets use 1.5 (DO27 ask 8: about 1.5x further underground).
+  blend distance. Tube and gallery presets use 1.5 (partner ask 8: about 1.5x further underground).
 - **Rock occlusion**: the host installs a `RockField` (ground height at `(x, z)`, `None` in a hole or
   off the map) on `AudioRockField`. `rock_thickness` marches listener to emitter (1 m step, at most 256
   samples) and sums the length below the surface that is not inside a `cavity` zone. `RockTuning` maps it:
@@ -217,7 +217,7 @@ an optional Schroeder coda, a post-coda gain; no tracks, no allocation on the au
   steel): delay `r / v`, absorption `exp(−π f r / (Q v))` as a low-pass at `f_c = ln√2 · Q v / (π r)`,
   and a coda whose 60 dB decay is `ln 1000 · Q / (π · 100 Hz)` (clamped 0.15–8 s; dry high-Q
   regolith rings, wet soil thuds). Explosions on air worlds arrive through rock/ice before the air
-  wave. `EmitterCategory` presets cover DO27's list: coupled impacts, explosions, collapses,
+  wave. `EmitterCategory` presets cover a partner game's list: coupled impacts, explosions, collapses,
   footsteps, landings, machinery, hull landings/scrapes, planted weapons; weak hull hover; air-only
   projectiles; radio/UI bypass; cockpit and body.
 - **Listener coupling** (`ListenerCoupling` on the listener, written by gameplay from physics
@@ -468,7 +468,7 @@ spheres, caves, tunnels, twelve materials) ships for tests, the demo and hand-pl
   cave rings longer than its mouth; walking in changes log-RT60 by under 3 % per frame; image sources land on the
   wall's delay within 1.5 ms; budgets are never exceeded; renders are deterministic.
 
-### Host timing and speech priority (ADR-11063, partner request R63/R64/R65/R73)
+### Host timing and speech priority (ADR-11063, partner requests R63/R64/R65/R73)
 
 Zero-fade `set_bus_volume` submits the composed level immediately; snapshot volume/mute and
 current ducking remain authoritative. Nonzero fades advance with ticks. Positional source gain

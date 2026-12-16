@@ -11,7 +11,7 @@
 //! on every target.
 
 use crate::float::{det_max, det_min};
-use crate::geom::height::{HeightGrid, normal as height_normal};
+use crate::geom::height::{HeightGrid, HeightHookResolver, NoHeightHooks, normal as height_normal};
 use crate::geom::poly2::{polygon_contains, segment_distance};
 use crate::geom::tri_source::{
     HeightSurface, SourceTriangle, TriangleSource, height_bounds, height_is_convex_vertex,
@@ -20,7 +20,14 @@ use crate::geom::tri_source::{
 use crate::geom::tris::{GroundHit, LayeredGroundParams, StaticTriSet};
 use crate::hash::{Mix, StateHash};
 use crate::linalg::{Aabb, Vec3};
-use crate::state::{DetReader, DetState, DetStateError, DetWriter};
+use crate::state::{self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter, SnapshotKind};
+
+/// Current [`DetState`] snapshot layout version for [`LayeredTerrain`] (ADR-15910).
+pub const LAYERED_TERRAIN_SNAPSHOT_VERSION: u32 = 3;
+
+/// Oldest [`LayeredTerrain`] snapshot version accepted by [`LayeredTerrain::restore_with_hooks`]
+/// and [`upgrade_layered_terrain_snapshot`].
+pub const MIN_LAYERED_TERRAIN_SNAPSHOT_VERSION: u32 = 2;
 
 /// A ground surface: height, slope and a conservative "is this ray segment above every sample" test.
 ///
@@ -337,7 +344,7 @@ impl TerrainHeight for LayeredTerrain {
         if top.terrain {
             return Some(self.grid.gradient_with(x, z, None));
         }
-        if top.normal[1].abs() <= 1e-6 {
+        if top.normal[1].is_nan() || top.normal[1].abs() <= 1e-6 {
             return None;
         }
         Some([-top.normal[0] / top.normal[1], -top.normal[2] / top.normal[1]])
@@ -449,28 +456,23 @@ impl StateHash for LayeredTerrain {
     }
 }
 
-impl DetState for LayeredTerrain {
-    const STATE_TAG: [u8; 8] = *b"lyrter01";
-    const STATE_VERSION: u32 = 2;
-
-    fn save(&self, w: &mut DetWriter) {
-        self.grid.save(w);
-        self.layers.save(w);
-        w.f32(self.rule.step_up);
-        w.u8(match self.rule.tie_order {
-            FloorTieOrder::LayerFirst => 0,
-            FloorTieOrder::TerrainFirst => 1,
-        });
-        w.u8(match self.rule.hole_mode {
-            HoleMaskMode::CellAndPolygon => 0,
-            HoleMaskMode::CellOnly => 1,
-            HoleMaskMode::PolygonOnly => 2,
-        });
-        w.bool(self.rule.custom_select.is_some());
+impl LayeredTerrain {
+    /// Decode a v3 [`LayeredTerrain`] body, resolving any custom [`HeightGrid`] hook through
+    /// `resolver` (ADR-15910).
+    pub fn load_with_hooks<R: HeightHookResolver + ?Sized>(
+        r: &mut DetReader<'_>,
+        resolver: &R,
+    ) -> Result<Self, DetStateError> {
+        let grid = HeightGrid::load_with_hooks(r, resolver)?;
+        Self::load_tail(r, grid)
     }
 
-    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
-        let grid = HeightGrid::load(r)?;
+    fn load_v2(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        let grid = HeightGrid::load_v2(r)?;
+        Self::load_tail(r, grid)
+    }
+
+    fn load_tail(r: &mut DetReader<'_>, grid: HeightGrid) -> Result<Self, DetStateError> {
         let layers = StaticTriSet::load(r)?;
         let step_up = r.f32()?;
         let tie_order = match r.u8()? {
@@ -499,5 +501,100 @@ impl DetState for LayeredTerrain {
                 custom_select: None,
             },
         })
+    }
+
+    /// Restore a framed [`LayeredTerrain`] snapshot under [`DetReadLimits::DEFAULT`], resolving any
+    /// v3 custom [`HeightGrid`] hooks through `resolver` (ADR-15910).
+    pub fn restore_with_hooks<R: HeightHookResolver + ?Sized>(
+        bytes: &[u8],
+        resolver: &R,
+    ) -> Result<(u64, Self), DetStateError> {
+        Self::restore_with_hooks_with_limits(bytes, DetReadLimits::DEFAULT, resolver)
+    }
+
+    /// [`LayeredTerrain::restore_with_hooks`] with explicit [`DetReadLimits`].
+    pub fn restore_with_hooks_with_limits<R: HeightHookResolver + ?Sized>(
+        bytes: &[u8],
+        limits: DetReadLimits,
+        resolver: &R,
+    ) -> Result<(u64, Self), DetStateError> {
+        let _span = tracing::trace_span!("layered_terrain.restore_with_hooks", len = bytes.len()).entered();
+        let (tick, version, mut body) = state::open_frame_upto(
+            bytes,
+            limits,
+            SnapshotKind::State,
+            <Self as DetState>::STATE_TAG,
+            LAYERED_TERRAIN_SNAPSHOT_VERSION,
+        )?;
+        let terrain = if version == LAYERED_TERRAIN_SNAPSHOT_VERSION {
+            Self::load_with_hooks(&mut body, resolver)?
+        } else if version >= MIN_LAYERED_TERRAIN_SNAPSHOT_VERSION {
+            Self::load_v2(&mut body)?
+        } else {
+            return Err(DetStateError::BadVersion {
+                found: version,
+                expected: LAYERED_TERRAIN_SNAPSHOT_VERSION,
+            });
+        };
+        body.finish()?;
+        Ok((tick, terrain))
+    }
+}
+
+/// Migrate a framed [`LayeredTerrain`] snapshot to [`LAYERED_TERRAIN_SNAPSHOT_VERSION`] at the
+/// same tick (ADR-15910).
+pub fn upgrade_layered_terrain_snapshot(bytes: &[u8]) -> Result<Vec<u8>, DetStateError> {
+    upgrade_layered_terrain_snapshot_with_limits(bytes, DetReadLimits::DEFAULT)
+}
+
+/// [`upgrade_layered_terrain_snapshot`] with explicit [`DetReadLimits`].
+pub fn upgrade_layered_terrain_snapshot_with_limits(
+    bytes: &[u8],
+    limits: DetReadLimits,
+) -> Result<Vec<u8>, DetStateError> {
+    let _span = tracing::trace_span!("layered_terrain.upgrade_snapshot", len = bytes.len()).entered();
+    let (tick, version, mut body) = state::open_frame_upto(
+        bytes,
+        limits,
+        SnapshotKind::State,
+        <LayeredTerrain as DetState>::STATE_TAG,
+        LAYERED_TERRAIN_SNAPSHOT_VERSION,
+    )?;
+    if version == LAYERED_TERRAIN_SNAPSHOT_VERSION {
+        return Ok(bytes.to_vec());
+    }
+    if version < MIN_LAYERED_TERRAIN_SNAPSHOT_VERSION {
+        return Err(DetStateError::BadVersion {
+            found: version,
+            expected: LAYERED_TERRAIN_SNAPSHOT_VERSION,
+        });
+    }
+    let terrain = LayeredTerrain::load_v2(&mut body)?;
+    body.finish()?;
+    state::snapshot(&terrain, tick)
+}
+
+impl DetState for LayeredTerrain {
+    const STATE_TAG: [u8; 8] = *b"lyrter01";
+    const STATE_VERSION: u32 = LAYERED_TERRAIN_SNAPSHOT_VERSION;
+
+    fn save(&self, w: &mut DetWriter) {
+        self.grid.save(w);
+        self.layers.save(w);
+        w.f32(self.rule.step_up);
+        w.u8(match self.rule.tie_order {
+            FloorTieOrder::LayerFirst => 0,
+            FloorTieOrder::TerrainFirst => 1,
+        });
+        w.u8(match self.rule.hole_mode {
+            HoleMaskMode::CellAndPolygon => 0,
+            HoleMaskMode::CellOnly => 1,
+            HoleMaskMode::PolygonOnly => 2,
+        });
+        w.bool(self.rule.custom_select.is_some());
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Self::load_with_hooks(r, &NoHeightHooks)
     }
 }

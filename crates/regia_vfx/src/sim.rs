@@ -732,6 +732,9 @@ pub struct VfxInstance {
     palette: Vec<Mat4>,
     /// CPU ribbon tracks, by emitter index (v7; empty for other render modes).
     pub(crate) ribbons: Vec<crate::ribbon::RibbonTrack>,
+    /// `true` while an external clock (such as a sequencer effect track) owns this instance's
+    /// stepping, so wall-clock scene updates skip it.
+    externally_driven: bool,
 }
 
 /// Unit vector perpendicular to the unit `forward`, as close to `hint` as possible; falls back
@@ -797,6 +800,7 @@ impl VfxInstance {
             meshes: Vec::new(),
             palette: Vec::new(),
             ribbons: Vec::new(),
+            externally_driven: false,
         }
     }
 
@@ -881,6 +885,24 @@ impl VfxInstance {
     /// Stable instance id.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Deterministic seed this instance was spawned with.
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Marks whether an external clock (such as a sequence effect track) owns stepping this
+    /// instance. Wall-clock [`crate::scene::VfxScene::update`] skips externally driven instances.
+    pub fn set_externally_driven(&mut self, driven: bool) {
+        self.externally_driven = driven;
+    }
+
+    /// `true` when an external clock steps this instance instead of the wall-clock scene update.
+    #[must_use]
+    pub fn is_externally_driven(&self) -> bool {
+        self.externally_driven
     }
 
     /// Index of the system definition this instance plays.
@@ -1627,6 +1649,8 @@ mod tests {
                 bounds: None,
                 budget,
                 lod: None,
+                parameters: Vec::new(),
+                param_bindings: Vec::new(),
             },
             emitters: vec![EmitterDef {
                 name: "e".into(),

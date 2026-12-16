@@ -1,7 +1,7 @@
 # Editor extensions: panels, commands, settings, viewport tools and hooks (`editor.extension_*`)
 
-ADR-9850, ADR-7791, ADR-13147. Code: `regia_editor::extension::{actions, context, settings, viewport_tools, hooks, loc_sources,
-new_dialog, presets}`. Spec: `docs/specs/57-plugin-extension-api.md` § 3.3
+ADR-9850, ADR-7791, ADR-13147, ADR-14939. Code: `regia_editor::extension::{actions, context, settings, viewport_tools, hooks, loc_sources,
+new_dialog, presets, browser, document_hooks}`. Spec: `docs/specs/57-plugin-extension-api.md` § 3.3
 item 3, § 5.1. Enabling, granting and reloading extensions is on the [Extensions](plugins.md) page.
 
 An editor extension (a `[[code]]` entry with `audience = ["editor"]`) registers its editor UI through
@@ -20,9 +20,25 @@ An editor extension (a `[[code]]` entry with `audience = ["editor"]`) registers 
 | `register_workspace(WorkspaceDesc { id, title, layout, mode })` | a task workspace in the switcher with an extension mark (ADR-8197) | `editor_workspace` |
 | `register_loc_gather_source(LocGatherSourceDesc { id, title, suffixes, scan })` | a localization gather source for the extension's own file format: gather passes each project file whose name ends in one of `suffixes` to `scan`, and its keys reach each locale's `gathered.ftl` (ADR-13147) | `loc_gather_source` |
 | `register_asset_validator(Box<dyn Validator>)` | an asset check with a project switch; findings appear in Problems (ADR-13370) | `asset_validator` |
+| `register_browser_column(BrowserColumnDesc { id, title, width, value })` | a Content Browser list column after the built-in ones; `value` gets each shown asset's project-relative path and answers a `BrowserCell` (text, number or icon). The column menu (right-click a header) hides and shows it (ADR-14939) | `browser_column` |
+| `register_browser_badge(BrowserBadgeDesc { id, title, badge })` | a state badge on the Content Browser's tiles and at the end of each list row's name; `badge` answers a `BrowserBadge { icon, tint, tooltip }` or nothing. A tile shows at most two extension badges (ADR-14939) | `browser_badge` |
+| `register_browser_drop_handler(BrowserDropHandlerDesc { id, title, suffixes, drop })` | an import for OS file kinds the editor does not import itself: files dropped on the Content Browser (or passed to `editor.import_files`) whose extension is in `suffixes` go to `drop` with the target folder. Needs the `asset_importer` capability instead of `editor_panel`. Built-in file kinds are refused; when two extensions name the same kind, the first registered takes it (ADR-14939) | `browser_drop_handler` |
+| `register_browser_source_root(BrowserSourceRootDesc { id, title, path })` | a read-only folder outside the project the extension lists for the Content Browser (`path` absolute) (ADR-14939) | `browser_source_root` |
+| `register_document_hook(DocumentHookDesc { id, title, flush, unsaved, save_state, restore_state })` | document lifecycle hooks: `flush` runs before every level save, `unsaved` is asked whenever the editor lists unsaved documents (Save All, closing the editor), `save_state` and `restore_state` keep per-level extension state. At least one callback (ADR-14939) | `document_hook` |
 
-Every id is `<extension id>.<name>`. All of them need the `editor_panel` capability: request it in
+An extension that registers an inspector for a type may also call
+`register_field_labels(type_path, vec!["field".into(), "nested.field".into()])` (up to `MAX_FIELD_LABELS`, 256 paths)
+to list the reflected fields its widget shows. The Inspector's search, **Modified only**, **Differs only** and Pin to
+top then work on that type: while a filter is on, or a field is pinned, the listed fields draw as reflected rows (the
+widget draws again once the filters are off). Only the extension that owns the type's inspector may list its fields
+(`RegistrationConflict` otherwise); an empty list or an empty path is refused (`Invalid`). The list is owned like the
+other registrations, so a reload or a disable removes it. A type without a list keeps its widget and is hidden by
+the filters.
+
+Every id is `<extension id>.<name>`. All of them except `register_browser_drop_handler` need the
+`editor_panel` capability: request it in
 `regia-plugin.toml` and grant it in the project's `Regia.toml` (`[extensions.grants] my_ext = ["editor_panel"]`). The
+drop handler claims `asset_importer` instead (see its row). The
 registrations are owned by the extension: `plugin.info` lists them by kind, and a reload or a disable removes them.
 An action's `run` returns `Ok(status line)` or `Err(message)`; an asset tool's `run` gets the project-relative path and
 the file and returns `Ok(json)` or `Err(message)`. A panic in either is caught and reported as the `*_failed` code; the
@@ -330,6 +346,10 @@ panel shows without a window; take a screenshot of the docked tab for the look.
 | `extension_preset_not_found` | the extension has no preset of that name in that scope |
 | `extension_preset_no_settings` | the extension declares no setting in that scope |
 | `extension_validator_not_found` | no live extension validator has that id |
+| `content_extension_bad_params` | `editor.content_extensions` or `editor.content_extension_columns` got a parameter of the wrong type, more than 500 paths, or an instance past 7 |
+| `content_extension_unknown_column` | `show` or `hide` names no live extension column |
+| `document_hook_bad_params` | `editor.extension_flush` got an `id` that is not a string |
+| `document_hook_unknown` | no active extension registered that document hook |
 | `F0002` | a required string parameter is missing |
 
 
@@ -442,6 +462,80 @@ kinds and keys may be added, so ignore ones you do not know. The `RegistrationKi
 `EditorEventHandler` and `EditorStartup` are new. Code that matches on `RegistrationKind`
 exhaustively needs an arm for them.
 
+## Content Browser extension points (ADR-14939)
+
+Columns, badges, drop handlers and source roots registered with the calls above show in every Content Browser.
+
+- **Columns** follow the built-in columns in registration order, at `width` points (0 picks 90; 40 to 400). Each
+  cell is asked once per asset and kept until the content index changes (an import, a rename, a file change on disk)
+  or an extension is enabled, disabled or reloaded, so a value function may read files. Hidden columns are view state
+  for the session: they are not saved and not on the undo stack.
+- **Badges** draw in the bottom-left corner of a tile and at the right end of a list row's name; hovering the name
+  lists them. `tint` is one of `Neutral`, `Accent`, `Ok`, `Warn` and `Error` and takes its color from the theme.
+- **A callback that panics** shows `!` in its cell, with the panic text on hover. After three panics the column, badge
+  or drop handler is off until the editor restarts, and the browser keeps drawing.
+- **Drop handlers** get the dropped files and the absolute target folder (created first) and answer the
+  project-relative paths they made; the import report lists them with the built-in imports.
+- **Source roots** are listed by `editor.content_extensions`; the folder tree does not show them yet.
+
+<!-- ignore-reason: a fragment of an extension's `build`; the compiled example is crates/regia_editor/tests/extension_browser_document_hooks.rs -->
+```rust,ignore
+editor.register_browser_column(BrowserColumnDesc {
+    id: "quests.steps".into(),
+    title: "Steps".into(),
+    width: 0.0,
+    value: Arc::new(|rel| BrowserCell::Number(count_steps(rel) as f64)),
+})?;
+editor.register_browser_badge(BrowserBadgeDesc {
+    id: "quests.unfinished".into(),
+    title: "Quest has open steps".into(),
+    badge: Arc::new(|rel| has_open_steps(rel).then(|| BrowserBadge {
+        icon: "?".into(),
+        tint: BadgeTint::Warn,
+        tooltip: "Open steps".into(),
+    })),
+})?;
+```
+
+## Document lifecycle hooks (ADR-14939)
+
+A hook with `flush` is run before every level save (Save, Save As, Save All, saving on close, the agent's `editor.save_level`), so an
+edit the extension still holds (a text field being typed into, a buffered tool stroke) reaches the level before the
+file is written. `unsaved` answers `Some(detail)` while the extension holds such an edit: the hook then appears in
+Save All as its own row (Save on it flushes and saves the level) and in the list the editor shows before it closes.
+A hook that panics is counted as unsaved, so a close still asks.
+
+`save_state` answers bytes to keep for the level just saved (at most 16 MiB; `None` removes them) and
+`restore_state` gets them back when that level opens. They are kept per user under
+`.regia/extension_state/<hook id>/<level path>.bin`, outside the level file, so they do not travel with the level
+through version control.
+
+## `editor.content_extensions`
+
+Read-only. `{ paths?, instance? }`: `paths` is up to 500 project-relative asset paths, `instance` the Content Browser
+(0 to 7, default 0). Answers `{ instance, columns: [{ id, title, width, owner, extension, shown, failures, disabled,
+last_error }], badges: [{ id, title, owner, extension, failures, disabled, last_error }], drop_handlers: [{ id, title,
+suffixes, shadowed, owner, extension, failures, disabled, last_error }], source_roots: [{ id, title, path, owner,
+extension, read_only }], rows: [{ path, cells: { <column id>: { kind, text, value? , error? } }, badges: [{ icon, tint,
+tooltip }], badge_errors }] }`. A cell's `kind` is `text`, `number`, `icon`, `error` (it panicked) or `disabled` (off
+after three panics); `text` is what the list shows. `shadowed` lists the suffixes an earlier handler takes.
+
+## `editor.content_extension_columns`
+
+Mutating (`assets`). `{ show?: [id], hide?: [id], instance? }` shows or hides extension columns in one Content
+Browser, as the column menu does, and answers `{ instance, columns: [live ids], shown: [ids] }`.
+
+## `editor.extension_document_hooks`
+
+Read-only. Answers `{ hooks: [{ id, title, owner, extension, flush, reports_unsaved, level_state, unsaved,
+unsaved_detail, last_error }] }`: `flush`, `reports_unsaved` and `level_state` say which callbacks the hook has.
+
+## `editor.extension_flush`
+
+Mutating (`assets`). `{ id? }` runs one hook's `flush` (every hook without `id`) without saving and answers
+`{ flushed: [ids], failed: [{ id, error }], unsaved: [ids still unsaved] }`.
+
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -466,4 +560,8 @@ editor.extension_loc_sources
 editor.extension_new {"id": "<id>"}
 editor.extension_presets
 editor.extension_validators
+editor.content_extensions {"paths": ["<path>"]}
+editor.content_extension_columns {"show": ["<id>"]}
+editor.extension_document_hooks
+editor.extension_flush {"id": "<id>"}
 ```

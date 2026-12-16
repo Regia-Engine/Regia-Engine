@@ -19,6 +19,12 @@ live instances of that prefab follow unless they already override the same item.
 only and does not write the file. The menu bar's Prefab menu runs Apply all and Revert all on the selected instance
 without opening the window (below).
 
+A field row's Revert drops the override that currently gives the field its value (when a wildcard entry and a
+`via`-scoped one cover one field: the last one in the instance's list, as the loader applies them) and restores
+every copy that entry addressed. When another override of the field remains, the field shows what that one gives,
+so the live level equals a save and a reload of it. **Revert all** drops every override behind its rows, in one
+undo step (ADR-14386).
+
 **Apply to** chooses where an Apply writes. Each field row has its own valid targets:
 
 | Target | When it is offered | What Apply writes |
@@ -75,9 +81,10 @@ the method below) opens the prefab
 of an instance in prefab edit mode without leaving the level:
 
 - the rest of the level stays drawn, dimmed and read-only: it cannot be picked or selected and is not in the Outliner
-  (the dim is an editor-only tint, nothing of it is saved; empty entities keep their proxy cubes, dimmed too);
+  (the dim is an editor-only tint, nothing of it is saved; empty entities keep their proxy cubes and context terrain
+  draws dimmed too);
 - levels opened beside the host are dimmed and cannot be picked either; the close takes that off again (a lock you set
-  on one of their entities stays);
+  on one of their entities stays, and an instance opened in place from another open level becomes visible again on close);
 - the prefab's contents are pickable in the viewport and listed in the Outliner as roots;
 - a level save (File ▸ Save level, Save level as, `editor.save_level`) is refused until the prefab is closed: the level in the world carries the session's state (the hidden instance), and the undo history is the prefab's;
 - the prefab's contents are plain editable entities placed at the instance's world transform; the instance itself is
@@ -145,8 +152,6 @@ with the editor's UI scale and uses theme colors only.
 - Revert of a removed component on an instance of a variant puts back the value the variant resolves to (its own edits over its base chain); the files are not written (ADR-12418). Revert of a removed child on a variant instance still reads only the variant file (`prefab_template_missing`).
 - Apply of an added child is refused when its subtree holds a prefab instance (`prefab_child_nested`) and when its parent is not an entity of the prefab (`prefab_child_parent`): the instance root holds the prefab's one root, so a child beside that root has no place in the file; a child of another added child goes in with its parent's Apply (ADR-12418).
 - Apply always writes a prefab document or is refused. There is no Apply that changes only the session: the instance's override list is that state, and Revert drops it (ADR-12418).
-- The terrain of the context is drawn at full brightness: the terrain draw has no per-entity tint yet (ADR-8128). It
-  cannot be picked.
 
 ## Logic in a prefab
 

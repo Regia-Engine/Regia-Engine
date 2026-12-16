@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Glass front layer (`frame.rs` "glass front layer", `lab_forward.wgsl` `front_layer_weight`).
 //!
-//! Two parallel dark transmissive panes (transmittance ≈ 0.018, DO27's smoked canopy) under a
+//! Two parallel dark transmissive panes (transmittance ≈ 0.018, a partner game's smoked canopy) under a
 //! sun mirrored into the camera, with screen-space refraction on (Desktop High):
 //! - the far pane's own reflection is seen through the near pane's transmittance, so adding it
 //!   behind the near pane changes the pixel by a few percent of what it shows alone (before:

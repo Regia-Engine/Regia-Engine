@@ -422,6 +422,18 @@ impl Plugin for DemoPlugin {
         .init_resource::<capture::PendingShots>()
         // The scene's scripted weather changes would undo the sliders: the demo owns the weather.
         .insert_resource(crate::app::DirectorWeatherOff);
+        // Couple the drawn cloud deck to the direct beam, fog and ground bounce. Apply once
+        // so later agent edits to these switches remain authoritative.
+        if !app.world().contains_resource::<regia_render::CloudSettings>() {
+            let clouds = regia_vfx::level_clouds(app.world().get_resource::<LevelSettings>());
+            app.insert_resource(clouds);
+        }
+        {
+            let mut clouds = app.world_mut().resource_mut::<regia_render::CloudSettings>();
+            clouds.shadow_map = true;
+            clouds.fog_coupling = true;
+            clouds.overcast_ibl = true;
+        }
         // The time of day lives on the level: make sure the level holds one so the renderer follows the slider.
         if let Some(mut level) = app.world_mut().get_resource_mut::<LevelSettings>() {
             level.atmosphere.time_of_day = Some(tod);

@@ -59,11 +59,11 @@ The graph adds no bus-tree capability the dock lacks; adding and removing buses 
 
 ### 2.2 The patch view [REG]
 
-A `.audiopatch.ron` v2 asset opens as a graph: parameter nodes on the left, layer nodes (`loop`, `keys`, `one_shot`,
+A `.audiopatch.ron` asset opens as a graph: parameter nodes on the left, layer nodes (`loop`, `keys`, `one_shot`,
 `granular`) in the middle with their volume/pitch/filter curves drawn on the parameter wires, the patch's bus as the
 output node. Editing a patch through the canvas writes the file with `AudioPatchDef::{from_ron, to_ron}` — the same
-serializer the loader uses — at version 2 only. A v1 patch is offered a one-way upgrade (the migrator the runtime
-already ships); the panel never writes a v1 file [REG formats, ADR-7226].
+serializer the loader uses — at the current version (v3, ADR-10469). The editor offers the runtime's existing
+migrator for explicit upgrade of an older patch [REG formats, ADR-7226, ADR-14366].
 
 ### 2.3 The modulation layer [NEW]
 
@@ -166,7 +166,7 @@ contract. The build changes add tests for each.
 | Data | File | Format | Change |
 |---|---|---|---|
 | Bus tree, effect chains, sends, snapshots | `config/audio.ron` | `audio-buses` v1 [REG] | none — edited through the existing mixer ops |
-| Patch parameters and layers | `<project>/*.audiopatch.ron` | `audiopatch` v2 [REG] | none — written with the runtime serializer |
+| Patch parameters and layers | `<project>/*.audiopatch.ron` | `audiopatch` v3 [REG] | none — written with the runtime serializer |
 | Modulators, modulations, canvas layout | `config/audio_graph.ron` | **`dsp-graph` v1 [NEW]** | new file, format batch 3 |
 
 `dsp-graph` v1 (`AudioGraphDef`, parsed with `from_ron` before any typed field — the version is peeked first and
@@ -220,7 +220,7 @@ Editor preferences: none new (the panel keeps no state beyond the file; `view` i
 ## 5. The editor panel (`Panel::DspGraph`, module `regia_editor::dsp`)
 
 Desktop only, following the graph-panel baseline (spec 67 § 1: document state in a world resource, `egui-snarl`
-canvas, agent and panel edit the same document, every edit a snapshot command on the shared `UndoStack`, panel
+canvas via the shared graph kit, agent and panel edit the same document, every edit a snapshot command on the shared `UndoStack`, panel
 capture for tests). Module layout: `dsp/doc.rs` (`DspGraphDoc` resource: the open `AudioGraphDef`, the mixer model it
 reads, dirty flags per written file, selection), `panel.rs`, `mixer_view.rs`, `patch_view.rs`, `agent.rs`.
 
@@ -279,7 +279,7 @@ by the build changes, which also set the final names if a name moves, per the AD
 | `editor.dsp_open` | read | `{ path? }` | opens the panel (no `path`: the mixer view of `config/audio.ron`); `{ graph_hash, modulators, modulations, errors }` |
 | `editor.dsp_new` | assets | `{ path? }` | creates `config/audio_graph.ron` (or the given project path) with an empty graph; fails if it exists (`dsp_file_exists`) |
 | `editor.dsp_get` | read | `{}` | the document: modulators, modulations, layout keys, dirty flags, validation errors, live values (play world when running) |
-| `editor.dsp_edit` | edit_scene | `{ ops: [...] (≤ 512) }` | ops: `add_modulator {kind, name, fields}`, `remove_modulator {name}`, `set_modulator {name, fields}`, `add_modulation {target, from, amount, curve?}`, `remove_modulation {index}`, `set_amount {index, amount}`, `set_curve {index, points}`, `add_note {text, at}`, `move_node {key, at}`, `set_view {chain\|free}`, `mixer_*` (the chain/send/snapshot ops of `editor.audio_mixer_chain`/`_send`/`_snapshot`, forwarded), `patch_set {patch, ops}` (layer/parameter edits through the v2 serializer). One undo entry per call; `{ graph_hash, errors }` |
+| `editor.dsp_edit` | edit_scene | `{ ops: [...] (≤ 512) }` | ops: `add_modulator {kind, name, fields}`, `remove_modulator {name}`, `set_modulator {name, fields}`, `add_modulation {target, from, amount, curve?}`, `remove_modulation {index}`, `set_amount {index, amount}`, `set_curve {index, points}`, `add_note {text, at}`, `move_node {key, at}`, `set_view {chain\|free}`, `mixer_*` (the chain/send/snapshot ops of `editor.audio_mixer_chain`/`_send`/`_snapshot`, forwarded), `patch_set {patch, ops}` (layer/parameter edits through the current patch serializer). One undo entry per call; `{ graph_hash, errors }` |
 | `editor.dsp_compile` | read | `{}` | validation only: `{ ok, errors: [{code, message, target?, modulator?}], diff: [{file, bytes_written}] }` — the dry run of Write targets, writes nothing |
 | `editor.dsp_save` | assets | `{}` | Write targets; `{ written: [{path, bytes}], untouched: [path] }` |
 | `editor.dsp_audition` | read | `{ frames?, probe?, taps: [...] }` | § 7; `heavy` |
@@ -385,3 +385,19 @@ None blocking. Questions recorded for the plan's decision 4 (due 2026-12-09):
 2. Modulators on game time (this spec) or on the audio clock (musical-phase-locked LFOs, needs audio-thread
    evaluation or clock-read handoff — a larger lane). Default here: game time.
 3. Whether widening the live-target set (§ 13) is wanted in v0.8 at all.
+
+## 16. Shared canvas projection (FX-04, ADR-14366)
+
+The DSP panel uses the shared graph kit (spec 19 § 10.10). Its editor model projects the Audio Mixer model, the open DSP document, and the selected patch into the nodes and wires the canvas needs. Mixer controls use the existing mixer commands and their global undo. The mixer projection has bus, send-bus and modulator nodes. Chain view lists ordered effects on their bus. Free view expands the effects into inline nodes and retains their bus and slot for edits. Sends and control routes retain their authored endpoints and values. Bus meters use the existing mixer meter taps.
+
+`editor.audio_mixer_chain { op: "move", bus, index, to, to_bus? }` moves an effect between ordinary mixer buses when `to_bus` names a different bus. `to` is the destination insertion slot and may equal the destination chain length. Both chains change in one global undo entry, with the effect's parameters and bypass state intact.
+
+The patch projection has parameter and layer nodes plus an output for the patch bus. Separate wires carry volume, pitch and filter polylines. Crossfade and one-shot trigger dependencies have their own wire kinds. Graph identities are local to the view. The patch view uses declaration indices to distinguish repeated labels and resolves parameter references by declaration name. Wires with unresolved endpoints are omitted from the canvas, while the source document retains its values for diagnosis. The patch projection is prepared from the definition during asset open, so reading the view never scans assets or reloads the file.
+
+The format in § 2.2 is now `audiopatch` v3 (ADR-10469). Inspecting a patch reports the stored version and does not rewrite it. Older supported bodies can be read in the canvas. An explicit upgrade is required before editing older versions, and any eventual write uses `AudioPatchDef::to_ron` at the current frozen version. Newer or undecodable bodies remain available as inspector diagnostics.
+
+`editor.dsp_canvas { view?: "mixer" | "patch" }` is a read method. Mixer is the default and follows the DSP document's chain/free presentation when one is open. Patch reads the asset already selected through `editor.audio_patch_open` or `editor.open_asset`. The method does not modify the document, view selection or undo stack.
+
+## 17. DSP Graph dock (ADR-15103)
+
+Opening a `.audiopatch.ron` asset focuses the DSP Graph dock. The dock draws the mixer projection and the open patch on the shared node canvas. Pan, zoom, selection, framing and reroute points are view state: they are not written into the document and they are not undo entries. A node move uses the DSP document command. A patch parameter or layer edit uses `editor.audio_patch_edit`. That method requires `upgrade` before it writes an older file, and the write uses the current serializer. Opening a patch does not migrate and does not write. A clean document whose file changed on disk is replaced in memory with no undo entry. A dirty document keeps its edits until the user takes the other copy, and that replace is one undo entry. Node buttons, zoom and the check-file actions are keyboard controls. Theme scale sizes the meter bars. `editor.capture_panel` with `dsp_graph` draws this dock. A Content Browser double-click uses the same open. When the stored version is older than the current serializer and the body can be edited, the dock shows Upgrade patch. Activating it is `editor.audio_patch_edit` with `upgrade` true, one global undo entry, and then parameter and layer edits save.

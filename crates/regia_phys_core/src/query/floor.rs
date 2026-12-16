@@ -329,6 +329,183 @@ impl DetState for GroundRule {
     }
 }
 
+/// Host classification of one floor triangle or body floor.
+///
+/// The id on [`SurfaceTag::Ground`] and [`SurfaceTag::Hazard`] is a host value. This crate stores
+/// it and does not apply damage, friction, or a name. [`SurfaceTag::Ground`]`(0)` is the untagged
+/// floor every existing query reports. [`SurfaceTag::Opening`] is an indexed triangle that is not
+/// a support.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceTag {
+    /// Supporting ground. `0` is the historical untagged floor.
+    Ground(u16),
+    /// Supporting floor whose host id names a hazard. The engine applies no effect from the id.
+    Hazard(u16),
+    /// Indexed triangle that must not be selected as a support.
+    Opening,
+}
+
+impl Default for SurfaceTag {
+    fn default() -> Self {
+        Self::Ground(0)
+    }
+}
+
+impl SurfaceTag {
+    /// Whether a controller may stand on this tag.
+    ///
+    /// Only [`SurfaceTag::Opening`] refuses support. Ground and hazard tags support, including
+    /// untagged [`SurfaceTag::Ground`]`(0)`.
+    #[inline]
+    #[must_use]
+    pub const fn supports(self) -> bool {
+        !matches!(self, Self::Opening)
+    }
+
+    /// Whether this is the historical untagged floor.
+    #[inline]
+    #[must_use]
+    pub const fn is_untagged(self) -> bool {
+        matches!(self, Self::Ground(0))
+    }
+
+    /// Three little-endian bytes mixed into a ground fingerprint: class, then the id.
+    ///
+    /// `0` is ground, `1` is hazard, `2` is an opening. This is not a snapshot format.
+    #[inline]
+    #[must_use]
+    pub const fn fingerprint_bytes(self) -> [u8; 3] {
+        match self {
+            Self::Ground(id) => {
+                let bytes = id.to_le_bytes();
+                [0, bytes[0], bytes[1]]
+            }
+            Self::Hazard(id) => {
+                let bytes = id.to_le_bytes();
+                [1, bytes[0], bytes[1]]
+            }
+            Self::Opening => [2, 0, 0],
+        }
+    }
+}
+
+impl StateHash for SurfaceTag {
+    fn hash_into(&self, mix: &mut Mix) {
+        match *self {
+            Self::Ground(id) => {
+                mix.u64(0);
+                mix.u64(u64::from(id));
+            }
+            Self::Hazard(id) => {
+                mix.u64(1);
+                mix.u64(u64::from(id));
+            }
+            Self::Opening => mix.u64(2),
+        }
+    }
+}
+
+impl DetState for SurfaceTag {
+    const STATE_TAG: [u8; 8] = *b"surftag\0";
+    const STATE_VERSION: u32 = 1;
+
+    fn save(&self, w: &mut DetWriter) {
+        match *self {
+            Self::Ground(id) => {
+                w.u8(0);
+                w.u16(id);
+            }
+            Self::Hazard(id) => {
+                w.u8(1);
+                w.u16(id);
+            }
+            Self::Opening => w.u8(2),
+        }
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        match r.u8()? {
+            0 => Ok(Self::Ground(r.u16()?)),
+            1 => Ok(Self::Hazard(r.u16()?)),
+            2 => Ok(Self::Opening),
+            v => Err(DetStateError::BadValue {
+                detail: format!("invalid SurfaceTag class {v}"),
+            }),
+        }
+    }
+}
+
+/// Linear motion and host tag of a body counted as floor.
+///
+/// `linear` is the body's centre-of-mass velocity in metres per second, world axes, x then y then
+/// z. Hover rise reads `linear[1]` only. The rim speed of a rotating platform is not derived here;
+/// a host that needs it overrides [`crate::query::unified::BodyQueryBackend::floor_motion`].
+/// `tag` defaults to untagged ground. The engine does not read `user_data` for a tag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorMotion {
+    /// Centre-of-mass linear velocity, metres per second, world x, y, z.
+    pub linear: [f32; 3],
+    /// Host tag of this body floor. Untagged ground when the backend has no tag.
+    pub tag: SurfaceTag,
+}
+
+impl Default for FloorMotion {
+    fn default() -> Self {
+        Self {
+            linear: [0.0; 3],
+            tag: SurfaceTag::Ground(0),
+        }
+    }
+}
+
+impl FloorMotion {
+    /// Zero velocity and untagged ground.
+    #[inline]
+    #[must_use]
+    pub const fn stationary() -> Self {
+        Self {
+            linear: [0.0; 3],
+            tag: SurfaceTag::Ground(0),
+        }
+    }
+
+    /// Centre-of-mass velocity with untagged ground.
+    #[inline]
+    #[must_use]
+    pub const fn from_linear(linear: [f32; 3]) -> Self {
+        Self {
+            linear,
+            tag: SurfaceTag::Ground(0),
+        }
+    }
+}
+
+impl StateHash for FloorMotion {
+    fn hash_into(&self, mix: &mut Mix) {
+        self.linear.hash_into(mix);
+        self.tag.hash_into(mix);
+    }
+}
+
+impl DetState for FloorMotion {
+    const STATE_TAG: [u8; 8] = *b"flrmotn\0";
+    const STATE_VERSION: u32 = 1;
+
+    fn save(&self, w: &mut DetWriter) {
+        w.f32(self.linear[0]);
+        w.f32(self.linear[1]);
+        w.f32(self.linear[2]);
+        self.tag.save(w);
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Ok(Self {
+            linear: [r.f32()?, r.f32()?, r.f32()?],
+            tag: SurfaceTag::load(r)?,
+        })
+    }
+}
+
 /// Multi-level floor query over a world's ground geometry.
 ///
 /// Every method takes `&self`, mutates no saved state and returns identical results at any worker
@@ -367,6 +544,16 @@ pub trait FloorQuery {
     /// Multi-level layer index of `pos` (`[x, y, z]` meters): `0` on open ground above all roofs,
     /// `1..` under one or more roofs or terrain cover.
     fn layer_of_point(&self, pos: [f32; 3]) -> u32;
+
+    /// Host surface classification of an already selected floor sample.
+    ///
+    /// The default is untagged ground ([`SurfaceTag::Ground`]`(0)`). A query that stores a
+    /// per-triangle tag slice or a body-floor tag overrides this. The tag is not part of
+    /// [`FloorSample`]'s hash or snapshot.
+    fn surface_tag(&self, sample: &FloorSample) -> SurfaceTag {
+        let _ = sample;
+        SurfaceTag::Ground(0)
+    }
 }
 
 /// Which floor layer wins inside the search band of [`FloorUnderParams`].

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Inertialized transitions on DO27's pilot rig: before/after captures and a CPU cost
+//! Inertialized transitions on a partner game's pilot rig: before/after captures and a CPU cost
 //! comparison against cross-fades (ADR-203, `book/user-guide/inertialization.md`).
 //!
-//! `REGIA_DO27_CONTENT=<do27-content> cargo run --release -p regia_asset_pipeline
+//! `REGIA_PARTNER_CONTENT=<partner-content> cargo run --release -p regia_asset_pipeline
 //!  --example inertialize_capture -- <out-dir> [characters]`
 //!
 //! Loads `pilots/anims/pilot.glb` (skeleton + clips) and `pilots/anims/body.animgraph.ron`
@@ -11,7 +11,7 @@
 //! 1. **Captures** three switches with the graph as authored (cross-fades, snapped layer
 //!    weight) and with every transition set to `Inertialize` at max(duration, 0.15 s) (and the aim layer's
 //!    `weight_inertialize = 0.15`): walk → aim (FireWeight 0 → 1), run → air → land, and
-//!    run → death (DO27's 0.05 s cross-fade). For each it writes `<name>.csv` (per frame: a
+//!    run → death (a partner game's 0.05 s cross-fade). For each it writes `<name>.csv` (per frame: a
 //!    joint's angle from bind and its angular speed, both modes) and `<name>.png`: top panel
 //!    the joint's angle from bind (degrees), bottom panel its angular speed (deg/s); red =
 //!    cross-fade, blue = inertialized, grey verticals = parameter changes. `<name>_strip.png` is
@@ -49,8 +49,9 @@ fn run() -> Result<(), String> {
     let out = PathBuf::from(args.next().unwrap_or_else(|| "inertialize-out".into()));
     let characters: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(256);
     std::fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    let content = regia_core::brand::env_var("REGIA_DO27_CONTENT")
-        .map_err(|_| "REGIA_DO27_CONTENT is not set (DO27's read-only content drop)".to_string())?;
+    let content = regia_core::brand::env_var("REGIA_PARTNER_CONTENT").map_err(|_| {
+        "REGIA_PARTNER_CONTENT is not set (a partner game's read-only content drop)".to_string()
+    })?;
     let anims = Path::new(&content).join("pilots/anims");
     let glb = std::fs::read(anims.join("pilot.glb")).map_err(|e| format!("pilot.glb: {e}"))?;
     let imported = import_gltf_animation(&glb, &GltfAnimSettings::default()).map_err(|e| e.to_string())?;

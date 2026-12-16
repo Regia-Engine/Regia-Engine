@@ -69,7 +69,28 @@ pub struct OverlayTokens {
     pub audio_cone: Color32,
     /// Reverb zone outline.
     pub reverb_zone: Color32,
+    /// The hover pre-highlight ring (painted at half strength over the picture).
+    pub selection_hover: Color32,
+    /// The selection outline of a locked entity.
+    pub selection_locked: Color32,
+    /// The transform gizmo's hovered or dragged handle. Fully transparent draws the handle in its
+    /// own axis color at full opacity instead.
+    pub gizmo_hover: Color32,
+    /// The transform gizmo's size in points (its axis length); [`GIZMO_SIZE_RANGE`].
+    pub gizmo_size: f32,
+    /// The opacity of the transform gizmo's handles the pointer is not on, 0..=1
+    /// ([`GIZMO_OPACITY_RANGE`]).
+    pub gizmo_opacity: f32,
 }
+
+/// The transform gizmo's size range in points (`overlay.gizmo_size`).
+pub const GIZMO_SIZE_RANGE: std::ops::RangeInclusive<f32> = 20.0..=300.0;
+/// The transform gizmo's opacity range (`overlay.gizmo_opacity`).
+pub const GIZMO_OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.1..=1.0;
+/// The transform gizmo's default size in points.
+pub const DEFAULT_GIZMO_SIZE: f32 = 75.0;
+/// The transform gizmo's default opacity of handles the pointer is not on.
+pub const DEFAULT_GIZMO_OPACITY: f32 = 0.7;
 
 impl OverlayTokens {
     /// The colors the overlays had before tokens (also the `pub const`s in `overlays`,
@@ -93,12 +114,17 @@ impl OverlayTokens {
             audio_max: Color32::from_rgb(40, 110, 160),
             audio_cone: Color32::from_rgb(240, 140, 220),
             reverb_zone: Color32::from_rgb(170, 120, 240),
+            selection_hover: Color32::from_rgb(255, 150, 20),
+            selection_locked: Color32::from_rgb(150, 150, 165),
+            gizmo_hover: Color32::TRANSPARENT,
+            gizmo_size: DEFAULT_GIZMO_SIZE,
+            gizmo_opacity: DEFAULT_GIZMO_OPACITY,
         }
     }
 
     /// Every color the overlays paint, so captures can skip them when measuring the picture.
     #[must_use]
-    pub fn colors(&self) -> [Color32; 16] {
+    pub fn colors(&self) -> [Color32; 19] {
         [
             self.grid_major,
             self.grid_minor,
@@ -116,6 +142,9 @@ impl OverlayTokens {
             self.audio_max,
             self.audio_cone,
             self.reverb_zone,
+            self.selection_hover,
+            self.selection_locked,
+            self.gizmo_hover,
         ]
     }
 }
@@ -769,7 +798,7 @@ impl ThemeTokens {
             "error": hex(self.error),
             "lit_edge": hex(self.lit_edge),
             "flat": self.flat,
-            "overlay": colors_json(&OVERLAY_KEYS, &self.overlay.colors()),
+            "overlay": self.overlay.to_json(),
             "widgets": colors_json(&WIDGET_KEYS, &self.widgets.colors()),
             "accents": colors_json(&ACCENT_KEYS, &self.accents.colors()),
             "data_kinds": colors_json(&DATA_KIND_KEYS, &self.data_kinds),
@@ -789,7 +818,7 @@ impl Default for ThemeTokens {
     }
 }
 
-const OVERLAY_KEYS: [&str; 16] = [
+const OVERLAY_KEYS: [&str; 19] = [
     "grid_major",
     "grid_minor",
     "selection_outline",
@@ -806,6 +835,9 @@ const OVERLAY_KEYS: [&str; 16] = [
     "audio_max",
     "audio_cone",
     "reverb_zone",
+    "selection_hover",
+    "selection_locked",
+    "gizmo_hover",
 ];
 const WIDGET_KEYS: [&str; 11] = [
     "idle",
@@ -839,7 +871,7 @@ const ACCENT_KEYS: [&str; 15] = [
 ];
 
 impl OverlayTokens {
-    fn slots(&mut self) -> [&mut Color32; 16] {
+    fn slots(&mut self) -> [&mut Color32; 19] {
         [
             &mut self.grid_major,
             &mut self.grid_minor,
@@ -857,11 +889,56 @@ impl OverlayTokens {
             &mut self.audio_max,
             &mut self.audio_cone,
             &mut self.reverb_zone,
+            &mut self.selection_hover,
+            &mut self.selection_locked,
+            &mut self.gizmo_hover,
         ]
     }
 
     fn merge(&mut self, object: &Map<String, Value>) -> Result<(), String> {
-        merge_slots(&OVERLAY_KEYS, self.slots(), object)
+        let number = |key: &str, range: &std::ops::RangeInclusive<f32>| -> Result<Option<f32>, String> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_f64()
+                    .map(|v| v as f32)
+                    .filter(|v| range.contains(v))
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "theme key `overlay.{key}`: expected a number from {} to {}",
+                            range.start(),
+                            range.end()
+                        )
+                    }),
+            }
+        };
+        let size = number("gizmo_size", &GIZMO_SIZE_RANGE)?;
+        let opacity = number("gizmo_opacity", &GIZMO_OPACITY_RANGE)?;
+        merge_slots(&OVERLAY_KEYS, self.slots(), object)?;
+        // A theme written before the hover token existed sets only the outline; its hover ring
+        // keeps following the outline color.
+        if object.contains_key("selection_outline") && !object.contains_key("selection_hover") {
+            self.selection_hover = self.selection_outline;
+        }
+        if let Some(size) = size {
+            self.gizmo_size = size;
+        }
+        if let Some(opacity) = opacity {
+            self.gizmo_opacity = opacity;
+        }
+        Ok(())
+    }
+
+    /// The `overlay` section of [`ThemeTokens::to_json`]: every color key, then the gizmo's size
+    /// and opacity. `self` is `Copy`, so the method takes it by value.
+    fn to_json(self) -> Value {
+        let mut out = colors_json(&OVERLAY_KEYS, &self.colors());
+        if let Value::Object(map) = &mut out {
+            map.insert("gizmo_size".to_owned(), json!(self.gizmo_size));
+            map.insert("gizmo_opacity".to_owned(), json!(self.gizmo_opacity));
+        }
+        out
     }
 }
 
@@ -2185,6 +2262,62 @@ impl DiagnosticColors {
     }
 }
 
+/// User overrides of the selection and transform gizmo look (Preferences ▸ Appearance; `None`
+/// keeps the theme's).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OverlayOverrides {
+    /// The selection outline (`overlay.selection_outline`).
+    pub selection: Option<Color32>,
+    /// The hover pre-highlight ring (`overlay.selection_hover`).
+    pub selection_hover: Option<Color32>,
+    /// The selection outline of a locked entity (`overlay.selection_locked`).
+    pub selection_locked: Option<Color32>,
+    /// The gizmo's hovered or dragged handle (`overlay.gizmo_hover`).
+    pub gizmo_hover: Option<Color32>,
+    /// The gizmo's size in points (`overlay.gizmo_size`), clamped to [`GIZMO_SIZE_RANGE`].
+    pub gizmo_size: Option<f32>,
+    /// The opacity of handles the pointer is not on (`overlay.gizmo_opacity`), clamped to
+    /// [`GIZMO_OPACITY_RANGE`].
+    pub gizmo_opacity: Option<f32>,
+}
+
+impl OverlayOverrides {
+    /// Writes the overrides into `tokens.overlay`.
+    pub fn apply_to(&self, tokens: &mut ThemeTokens) {
+        let overlay = &mut tokens.overlay;
+        if let Some(c) = self.selection {
+            overlay.selection_outline = c;
+        }
+        if let Some(c) = self.selection_hover {
+            overlay.selection_hover = c;
+        }
+        if let Some(c) = self.selection_locked {
+            overlay.selection_locked = c;
+        }
+        if let Some(c) = self.gizmo_hover {
+            overlay.gizmo_hover = c;
+        }
+        if let Some(size) = self.gizmo_size {
+            overlay.gizmo_size = size.clamp(*GIZMO_SIZE_RANGE.start(), *GIZMO_SIZE_RANGE.end());
+        }
+        if let Some(opacity) = self.gizmo_opacity {
+            overlay.gizmo_opacity = opacity.clamp(*GIZMO_OPACITY_RANGE.start(), *GIZMO_OPACITY_RANGE.end());
+        }
+    }
+
+    /// Puts every token [`Self::apply_to`] may write back to its value in `base` (the theme before
+    /// any override), so a cleared override restores the theme's value.
+    pub fn restore_slots(base: &ThemeTokens, tokens: &mut ThemeTokens) {
+        let (from, to) = (&base.overlay, &mut tokens.overlay);
+        to.selection_outline = from.selection_outline;
+        to.selection_hover = from.selection_hover;
+        to.selection_locked = from.selection_locked;
+        to.gizmo_hover = from.gizmo_hover;
+        to.gizmo_size = from.gizmo_size;
+        to.gizmo_opacity = from.gizmo_opacity;
+    }
+}
+
 /// The severity of a diagnostic, for [`diagnostic_color`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticLevel {
@@ -2893,6 +3026,69 @@ mod tests {
         assert_eq!(o.audio_max, egui::Color32::from_rgb(40, 110, 160));
         assert_eq!(o.audio_cone, egui::Color32::from_rgb(240, 140, 220));
         assert_eq!(o.reverb_zone, egui::Color32::from_rgb(170, 120, 240));
+        // The hover ring was the outline at half strength; the default keeps those pixels.
+        assert_eq!(o.selection_hover, o.selection_outline);
+        assert_eq!(o.gizmo_hover, egui::Color32::TRANSPARENT);
+    }
+
+    /// VPD-07: the gizmo and selection look keys round-trip through the theme JSON, an older
+    /// theme without them keeps the defaults (its hover ring following its outline), and a value
+    /// out of range is refused.
+    #[test]
+    fn vpd07_gizmo_look_keys_round_trip_and_are_checked() {
+        let mut t = ThemeTokens::regia_default();
+        t.overlay.selection_hover = Color32::from_rgb(1, 2, 3);
+        t.overlay.selection_locked = Color32::from_rgb(4, 5, 6);
+        t.overlay.gizmo_hover = Color32::from_rgb(7, 8, 9);
+        t.overlay.gizmo_size = 120.0;
+        t.overlay.gizmo_opacity = 0.4;
+        let json = t.to_json();
+        assert_eq!(json["overlay"]["gizmo_size"], json!(120.0));
+        assert_eq!(json["overlay"]["selection_locked"], json!("#040506"));
+        let back = ThemeTokens::from_json(&json.to_string()).expect("round trip");
+        assert_eq!(back.overlay, t.overlay);
+
+        let old = ThemeTokens::from_json(&json!({"overlay": {"selection_outline": "#102030"}}).to_string())
+            .expect("older theme");
+        assert_eq!(old.overlay.selection_hover, Color32::from_rgb(16, 32, 48));
+        assert_eq!(old.overlay.gizmo_size, DEFAULT_GIZMO_SIZE);
+        assert_eq!(old.overlay.gizmo_opacity, DEFAULT_GIZMO_OPACITY);
+        assert_eq!(
+            old.overlay.selection_locked,
+            OverlayTokens::regia_default().selection_locked
+        );
+
+        for bad in [
+            json!({"overlay": {"gizmo_size": 5.0}}),
+            json!({"overlay": {"gizmo_size": "big"}}),
+            json!({"overlay": {"gizmo_opacity": 1.5}}),
+        ] {
+            let err = ThemeTokens::from_json(&bad.to_string()).expect_err("refused");
+            assert!(err.contains("overlay.gizmo_"), "{err}");
+        }
+    }
+
+    /// VPD-07: Preferences overrides write the overlay look and a cleared override restores the
+    /// theme's value.
+    #[test]
+    fn vpd07_overlay_overrides_apply_and_restore() {
+        let base = ThemeTokens::regia_default();
+        let mut t = base.clone();
+        let o = OverlayOverrides {
+            selection: Some(Color32::from_rgb(9, 9, 9)),
+            selection_locked: Some(Color32::from_rgb(8, 8, 8)),
+            gizmo_size: Some(1000.0),
+            gizmo_opacity: Some(0.5),
+            ..OverlayOverrides::default()
+        };
+        o.apply_to(&mut t);
+        assert_eq!(t.overlay.selection_outline, Color32::from_rgb(9, 9, 9));
+        assert_eq!(t.overlay.selection_locked, Color32::from_rgb(8, 8, 8));
+        assert_eq!(t.overlay.gizmo_size, *GIZMO_SIZE_RANGE.end());
+        assert_eq!(t.overlay.gizmo_opacity, 0.5);
+        assert_eq!(t.overlay.selection_hover, base.overlay.selection_hover);
+        OverlayOverrides::restore_slots(&base, &mut t);
+        assert_eq!(t, base);
     }
 
     #[test]
@@ -3194,7 +3390,7 @@ mod tests {
     fn color_slots_cover_every_color_key_of_the_json_shape() {
         let mut t = ThemeTokens::regia_default();
         let keys: Vec<String> = t.color_slots_mut().into_iter().map(|(k, _)| k).collect();
-        assert_eq!(keys.len(), 14 + 11 + 9 + 16 + 10);
+        assert_eq!(keys.len(), 14 + 11 + 9 + 19 + 10);
         let json = ThemeTokens::regia_default().to_json();
         for key in &keys {
             let found = match key.split_once('.') {

@@ -35,8 +35,9 @@ pub(super) struct PrepassInputs<'a> {
     pub(super) trims: bool,
     pub(super) in_pass_stamps: bool,
     /// The prepass culls in two phases (`crate::prepass_occlusion`): phase 1's and phase 2's
-    /// command buffers (one `DrawIndexedIndirect` per depth instance), and the first depth
-    /// instance's slot in the instance object buffer. `None`: every instance draws.
+    /// command buffers (one `DrawIndexedIndirect` per cull entry; the passes draw the depth
+    /// instances' range only, never the blended draws' test entries after it), and the first
+    /// depth instance's slot in the instance object buffer. `None`: every instance draws.
     pub(super) two_phase: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     /// Slot of the first depth-prepass instance (with [`Self::two_phase`]).
     pub(super) depth_base: u32,

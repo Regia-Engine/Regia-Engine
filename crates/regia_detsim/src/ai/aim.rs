@@ -1,24 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/aim.rs, commit c9513623f, tag regia-absorb-4;
-// ir-sim/src/ai/mod.rs lines 320-321, 961-1000 and 1059-1072), ADR-8012.
-// Mark: adapt (aim.rs lines 1-441, plan row S-11, ADR-8462). The lead solve, the ballistic arc, the seeker lock,
-// the slot choice, the aim error and the fire gate are DO27's code apart from rustfmt, doc comments and these named
-// changes:
-// - DO27's weapon stem tables (`weapon_role`, `projectile_speed`: game content) are not copied: a slot of the read
-//   view carries its `role` and `projectile_speed` (the host fills them from its weapon table) instead of a stem;
-// - the read-view types the gate reads (`Stance`, `AmmoSlotView`, `AmmoView`, `AimError`, `FireIntent`; DO27's
-//   `mod.rs`) move here; the unit view is `ShooterView`, the four fields of DO27's unit view the gate reads (its
-//   position, weapons-free flag, stance and ammo) plus the mortar range setting; `Stance::from_code` (DO27's order
-//   book) is not copied;
-// - the mortar minimum range (DO27's 90 m constant, `MORTAR_MIN_RANGE_M`) is also a setting
-//   (`ShooterView::mortar_min_range_m`, `choose_slot_with`), with DO27's value as the default;
-// - the fire gate takes its target as one `FireTarget` (DO27's five target arguments) and its line of sight as any
-//   S-10 `LineOfSight` (DO27's `Option<&TerrainSampler>`; `None` is still open field), which also removes DO27's
-//   `#[allow(clippy::too_many_arguments)]`;
-// - the five float `max` calls go through `regia_detsim::float::det_max` (ADR-8085: the same bits away from a zero
-//   or NaN result; lockstep crates deny std `max`); `crate::math` is libm 0.2.16 (DO27's bits);
-// - the tests build the slots from the inlined numbers of DO27's tables (a cannon: direct, 120 m/s, 0-150 m; a
-//   seeker: 200 m/s, 30-200 m; a mortar: 90 m/s, 90-300 m) and DO27's game names are dropped.
 
 //! Aim and fire.
 //!
@@ -374,7 +354,7 @@ mod tests {
     use super::*;
     use crate::ai::OpenField;
 
-    /// A cannon: direct, 120 m/s, 0-150 m (DO27's default band and its cannon's speed).
+    /// A cannon: direct, 120 m/s, 0-150 m (a partner game's default band and its cannon's speed).
     fn cannon(ammo: Option<(u32, u32)>) -> Option<AmmoSlotView> {
         Some(AmmoSlotView {
             role: WeaponRole::Direct,
@@ -533,7 +513,7 @@ mod tests {
         assert!(out.is_none(), "dry slot → no fire");
     }
 
-    /// Not in DO27: the gate's other holds (no line of sight, hold fire, not weapons-free) and the mortar range as
+    /// Not in a partner game: the gate's other holds (no line of sight, hold fire, not weapons-free) and the mortar range as
     /// a setting.
     #[test]
     fn fire_gate_holds_behind_a_wall_and_on_orders() {
@@ -614,7 +594,7 @@ mod tests {
         assert!(!seeker_can_lock(true, 300.0, [30.0, 200.0]), "too far to lock");
     }
 
-    /// Not in DO27: an unreachable target gets the 45° loft, and the nearest in-band sighting is picked from the
+    /// Not in a partner game: an unreachable target gets the 45° loft, and the nearest in-band sighting is picked from the
     /// board in entity-id order.
     #[test]
     fn out_of_reach_lofts_and_nearest_in_band_picks_the_closest() {

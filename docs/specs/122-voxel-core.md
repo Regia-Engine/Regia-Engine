@@ -1,34 +1,34 @@
 # Spec 122 — Integer voxel core for deformable terrain (`regia_voxel_core`)
 
-Status: proposed (ADR-8116, design work item do27-voxel-core-design, 2026-11-16). Nothing below is built. Line: later (v0.6
-or after; DO27 does not need it for its next alpha). The public API is semver-versioned and **DO27 signs off on it and
-on every change** (ADR-8012 A-5, spec 25 § 7.10). Sign-off state: § 18 (not signed yet). Build changes wait for the
-sign-off (§ 19).
-Park or signature (O-VOXEL, ADR-10625 point 4): DO27's
-signature is due by 2026-12-12; without it the voxel core is parked in writing, and no V-lane (§ 19) starts before one
-of the two. The voxel-named code in the tree is not this crate: the cooked voxel far proxies (`.fvox`; cooked by
-`crates/regia_asset_pipeline/src/voxel_far_cook.rs`, drawn by `crates/regia_render/src/visbuffer/voxel_far.rs`; ADR-2445)
-and the HLOD voxel table of a streamed level (`crates/regia_world/src/hlod_voxels.rs`; ADR-3253). `crates/regia_voxel_core`
-does not exist, and `voxel-field` stays in `docs/formats/proposed-formats.ron` until the signature or the park.
+Status: proposed (ADR-8116, design work item partner-voxel-core-design, 2026-11-16). V-01 is built (below). Line: later (v0.6
+or after; the partner game does not need it for its next alpha). The public API is semver-versioned and **the partner game signs off on it and
+on every change** (ADR-8012 A-5, spec 25 § 7.10). Sign-off state: § 18 (signed by a partner game at its commit `3f3f3594c7`,
+2026-12-08, on the answers sent at `d4c4a75c1c`). Build changes wait for the sign-off (§ 19).
+O-VOXEL (ADR-10625 point 4): signed on 2026-12-08, before its 2026-12-12 date: the voxel core is
+not parked in writing. V-01 (§ 3 to § 9) is built as `crates/regia_voxel_core`; § 10 onward (V-02 to V-08)
+is not. The other voxel-named code in the tree is not this crate: the cooked voxel far proxies (`.fvox`; cooked by
+`crates/regia_asset_pipeline/src/voxel_far_cook.rs`, drawn by `crates/regia_render/src/visbuffer/voxel_far.rs`;
+ADR-2445) and the HLOD voxel table of a streamed level (`crates/regia_world/src/hlod_voxels.rs`; ADR-3253).
+`voxel-field` stays in `docs/formats/proposed-formats.ron` until V-02 registers it.
 
 Citations of Regia code and docs are `file:line` at `75e59c830` (the world-geometry-design-ff head). Spec 121 is the
-world geometry contract this design extends (signed with exceptions E1-E7, amendment 1 pending DO27's re-sign, ADR-8084).
+world geometry contract this design extends (signed with exceptions E1-E7, amendment 1 pending a partner game's re-sign, ADR-8084).
 
-Related: spec 25 § 7.10 (the proposed boundary), `book/user-guide/do27-interface-contract.md` § 9 (the 2026-10-17
+Related: spec 25 § 7.10 (the proposed boundary), the partner interface notes § 9 (the 2026-10-17
 agreement), spec 121 (`regia_world_geom`: one source of query, collision and bake), spec 26 § 2a (terrain mesh layers:
 seam, streaming, LOD, lighting, picks), spec 12 § 4a (frozen content formats).
 
 ## 1. Need and scope
 
-DO27's deformable terrain stage D2 ("dig through, carve overhangs") needs a field that the lockstep sim owns and edits,
+A partner game's deformable terrain stage D2 ("dig through, carve overhangs") needs a field that the lockstep sim owns and edits,
 that is bit-identical on every machine and thread count, and that the engine meshes and draws. D1 (craters and berms on
 the ground lattice) is spec 121 § 6 and stays there. Tunnels, overhangs and stacked levels that never change are
 spec 121's canonical triangles. D2 is what neither can do: changing the topology of rock at run time.
 
-The 2026-10-17 agreement (`book/user-guide/do27-interface-contract.md:635-677`) fixed the boundary: a pure-Rust crate,
-no GPU, an integer-only API, a fixed-point CSG op log that replays bit-identically, a frozen file with a migrator, DO27
+The 2026-10-17 agreement (partner interface notes) fixed the boundary: a pure-Rust crate,
+no GPU, an integer-only API, a fixed-point CSG op log that replays bit-identically, a frozen file with a migrator, a partner game
 signing every API change, and a 1.5 GB go/no-go memory gate. Since then, ADR-8019 (spec 121) put sim collision in the
-engine: the voxel core's answers must come through the same query DO27's sim already calls (`support`, `segment`,
+engine: the voxel core's answers must come through the same query a partner game's sim already calls (`support`, `segment`,
 `push_disc`), not beside it. This spec does both:
 
 1. **`regia_voxel_core`** (new crate, § 3 to § 10, § 13): the field, the ops, the op log, replay, the hashes, the integer
@@ -54,7 +54,7 @@ Not in scope: engine-physics colliders for hosts that want them (later, § 17); 
 | World geometry contract | spec 121: the mm conversions (`:70-83`), the lattice and ground tiles (`:85-154`), `GeomState` copy-on-write blocks (`:377-384`), the O(1) state hash (`:613-636`), the canonical section rule (`:1080-1109`), the query rules (`:677-724`), the handshake versions (`:581-587`, `:1273-1282`) | the query, the hash fold, the handshake and the cook the voxel core joins (§ 11) |
 | D2 hooks | spec 121 § 1 (`:44`), § 5.7 (`:868-870`); spec 26 § 2a.1 (`docs/specs/26-terrain-vfx-highend.md:97-99`), § 2a.9 Volume source (`:400-402`), § 2a.13 (`:456-458`) | the voxel core must reuse the blocker, edit and layer contracts |
 | Mesh layer contract | spec 26 § 2a.3 (`TerrainMeshLayers`, `sync_state`, `:139-224`), § 2a.4 (lattice cut, ring, band, skirt, ring attach, `:226-296`), § 2a.5 (chunk LOD by the terrain's ranges, residency, `:298-318`) | a voxel volume is a mesh layer with run-time chunks (§ 12.2) |
-| Sim-to-presentation edits | spec 25 § 7.4 `TerrainHeightEdits` (`docs/specs/25-sim-bridge-and-do27.md:200-226`) | the shape of the voxel hand-off (§ 12.3) |
+| Sim-to-presentation edits | spec 25 § 7.4 `TerrainHeightEdits` (`docs/specs/25-sim-bridge.md:200-226`) | the shape of the voxel hand-off (§ 12.3) |
 | The name `.fvox` | taken: the cooked voxel far proxy, magic `FVOX`, v4 (`docs/formats/voxel-far.md:1-30`, spec 12 § 4a row `docs/specs/12-assets.md:292`, `crates/regia_render/src/visbuffer/voxel_far.rs:1347`) | the voxel core's file is renamed `.voxfield` (§ 13, ADR-8116) |
 | Proposed-format register | `docs/formats/proposed-formats.ron`, checked by `xtask/src/proposed_formats.rs` | `voxel-field` is registered there by this design (§ 13.6) |
 | BLAKE3 | workspace dependency (`Cargo.toml:99`) | `field_hash` (§ 8.1); no new dependency |
@@ -90,7 +90,7 @@ Not in scope: engine-physics colliders for hosts that want them (later, § 17); 
 ## 4. Model
 
 - **Volume.** An axis-aligned box of whole bricks with its own voxel lattice. A map has 0 to 64 volumes. Volumes never
-  overlap and never touch (the cook refuses it, `voxel_volumes_touch`); DO27 authors one larger volume instead of two
+  overlap and never touch (the cook refuses it, `voxel_volumes_touch`); a partner game authors one larger volume instead of two
   adjacent ones.
 - **Voxel edge** `voxel_mm` is one of 125, 250, 500 or 1000 mm, per volume. These are dyadic in metres (1/8, 1/4,
   1/2, 1), so the mesher's chunk welding is exact (`volume_mesh.rs:79-81`).
@@ -101,13 +101,13 @@ Not in scope: engine-physics colliders for hosts that want them (later, § 17); 
 - **Distance.** `i16` in field units of 1/4096 voxel (`DIST_ONE` = 4096), clamped to ±4 voxels (`DIST_CLAMP` =
   16 384). Negative is solid, zero or positive is air (the mesher's sign convention, `volume_mesh.rs:20-24`). At
   250 mm a unit is 0.061 mm.
-- **Material.** `u8`. 0 is air; solid voxels carry 1 to 255. The host owns the meaning (DO27: rock types and dig
+- **Material.** `u8`. 0 is air; solid voxels carry 1 to 255. The host owns the meaning (a partner game: rock types and dig
   hardness); the engine maps ids to render materials (§ 12.4).
 - **Brick.** 8 × 8 × 8 lattice points (`BRICK_EDGE` = 8; 512 voxels; 1536 bytes dense). A brick slot is `Air` (every
   voxel `+DIST_CLAMP`, material 0), `Solid(m)` (every voxel `−DIST_CLAMP`, material `m`) or `Dense`. Bricks own their
   points once: there is no apron (the 2026-10-17 starting point had a one-voxel apron, which would duplicate voxels
   in the hash and the file and make one voxel write up to eight bricks; readers read across bricks instead).
-  `BRICK_EDGE` is 8 and not the 32 of spec 25 § 7.10 because of the memory measurement in § 14 (ADR-8116; DO27
+  `BRICK_EDGE` is 8 and not the 32 of spec 25 § 7.10 because of the memory measurement in § 14 (ADR-8116; a partner game
   question Q2).
 - **Volume size.** 1 to 128 bricks per axis (up to 1024 lattice points: 256 m at 250 mm, 512 m at 500 mm). A voxel's
   linear index `i + nx · (j + ny · k)` is below 2^30.
@@ -189,6 +189,15 @@ pub struct Voxel {
     pub material: Material,
 }
 
+/// 512 stored voxels as two arrays (1536 bytes, § 14.1), local index `x + 8 * (y + 8 * z)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenseBrick {
+    /// Distances.
+    pub dist: [i16; 512],
+    /// Materials.
+    pub material: [Material; 512],
+}
+
 /// A read view of one brick slot.
 #[derive(Clone, Copy, Debug)]
 pub enum BrickView<'a> {
@@ -197,7 +206,7 @@ pub enum BrickView<'a> {
     /// Every voxel `-DIST_CLAMP` with this material.
     Solid(Material),
     /// 512 stored voxels, local index `x + 8 * (y + 8 * z)`.
-    Dense(&'a [Voxel; 512]),
+    Dense(&'a DenseBrick),
 }
 
 /// A sparse integer signed-distance field over one or more volumes. `Clone` is O(brick slots) and shares every dense
@@ -468,11 +477,11 @@ and one the op left unchanged collapses back here. `OpReport::dirty` lists the b
 
 Little-endian. `VXOL` (4 bytes), `version: u32` (1), `count: u32`, then `count` records of 32 bytes: `mode: u8`
 (0 carve, 1 fill, 2 paint), `material: u8` (0 for carve), `shape: u8` (0 sphere, 1 capsule, 2 box), `reserved: u8`
-(0), then seven `i32`: sphere `cx, cy, cz, r, 0, 0, 0`; capsule `ax, ay, az, bx, by, bz, r`; box
+(0), then seven `i32`: sphere `c.x, c.y, c.z, r, 0, 0, 0`; capsule `a.x, a.y, a.z, b.x, b.y, b.z, r`; box
 `min x, y, z, max x, y, z, 0`. `decode` refuses a newer version (`oplog_newer_version`), an unknown mode or shape, a
 non-zero reserved or padding field, a record that fails § 6.4 (`oplog_bad_op`, with its index) and trailing bytes
 (`oplog_corrupt`). Like spec 121's `GeomState` snapshot (`docs/specs/121-world-geometry.md:629-633`), a change that
-stores it as a file registers it as a format first. DO27's replays record inputs and re-run the sim, so they do not
+stores it as a file registers it as a format first. A partner game's replays record inputs and re-run the sim, so they do not
 need it.
 
 ### 7.2 Replay
@@ -582,7 +591,7 @@ at `PROBE_HEIGHTS = 3` heights (`band.lo + (band.hi − band.lo) · {1, 2, 3} / 
 then direction index). A ray from centre `c` ends at `c + (dir · r) >> 14` (arithmetic shift, floor). Each ray uses § 10.3 from the **current** centre (each probe sees the position the previous
 one left, as T3's disc push sees each wall, spec 121 § 5.4); a hit at distance `s < r` moves the centre by `r − s`
 against the ray. One pass, no iteration. The two constants are a performance and fit choice that V-03 measures; a
-change before DO27's sign-off is free, after it is a § 18 change with a bits-version bump.
+change before a partner game's sign-off is free, after it is a § 18 change with a bits-version bump.
 
 ## 11. The world geometry plug-in (`regia_world_geom`, D2 amendment, proposed)
 
@@ -649,7 +658,7 @@ pub struct VoxelLook {
    (`voxel_volume_too_large`), or if the LOD-0 ground inside the footprint is not at least `rim + 1` lattice points
    above the box bottom and below its top (`voxel_ground_outside_box`).
 2. **Layers.** A canonical triangle (spec 121 § 9.2) is either wholly inside a volume's box, wholly outside it, or
-   the cook fails (`layer_crosses_voxel_volume`). DO27 authors a volume around a whole tunnel system, or not at all.
+   the cook fails (`layer_crosses_voxel_volume`). A partner game authors a volume around a whole tunnel system, or not at all.
    Triangles inside a volume move into its field (item 4) and leave the canonical set. The sections, portals and
    zones cooked from them stay (exposure, reverb and VisCells of the authored passages; digs do not update them).
    A blocker plug inside a volume is refused (`blocker_in_voxel_volume`; Q6: a collapse inside a volume is a `Fill`
@@ -678,7 +687,7 @@ pub struct VoxelLook {
    and at every ring-edge midpoint, the height of the ground lattice and the floor of the field's column (§ 10.2)
    differ by at most `voxel_seam_mm` (default 10 mm, a `GeomSettings` field).
    The step is fixed forever by the frozen rim. It is a cook error, reported with the worst point and value. 10 mm is
-   well inside DO27's 50 mm per-tick hop gate (spec 121 E3); voxelization of the planar lattice triangles is exact to
+   well inside a partner game's 50 mm per-tick hop gate (spec 121 E3); voxelization of the planar lattice triangles is exact to
    a field unit away from their creases, and the measured value goes in `terrain.bake_report`.
 7. **Outputs.** `<map>.voxfield` (§ 13), written once per cook. The cooked `<map>.meshlayers` canonical section (spec
    121 § 9.2) gains, after the blocker plugs: `u32` volume count, then per volume its `VolumeSpec` fields, its hole id,
@@ -933,7 +942,7 @@ design to its spec (`xtask/src/proposed_formats.rs`).
 
 ### 14.2 Measured brick counts (synthetic volumes)
 
-The design change counted dense bricks on synthetic volumes after DO27's volume list (2026-10-17: The Cinder Steps 12
+The design change counted dense bricks on synthetic volumes after a partner game's volume list (2026-10-17: The Cinder Steps 12
 to 14 volumes of 128 to 256 m tubes, 64 to 128 m decks, 64 m collapse sites; Shackleton 3 to 6 of 128 to 256 m; the
 Switchbacks retrofit 8 to 10 of 256 m). The model: a ground with a 10 % slope and ±1.5 m undulation, 64 m tall boxes,
 10 m tubes 14 to 22 m under the ground, two stacked 60 × 6 × 60 m decks; a brick is dense when any of its points is
@@ -954,7 +963,7 @@ for the two-tube volume).
 
 ### 14.3 Worst-case maps at 250 mm, before any dig
 
-| Map (DO27's list) | 8³ bricks | 32³ bricks |
+| Map (a partner game's list) | 8³ bricks | 32³ bricks |
 |---|---|---|
 | Switchbacks retrofit, 10 × 256 m tube volumes | 594 + 20 = 614 MiB | 1 577 MiB: **over 1.5 GB** |
 | The Cinder Steps, 6 × 256 m tubes + 4 × 128 m decks + 4 × 64 m sites | 356 + 78 + 17 + 14 = 465 MiB | 1 172 MiB |
@@ -968,18 +977,25 @@ the Switchbacks retrofit).
 
 ### 14.4 The gate
 
-- **It is per map, not per preset.** Every lockstep peer holds the same field, so a Deck or LOW client cannot hold a
-  smaller one. The 2026-10-17 "lower for Deck and LOW" applies to render meshes only (they stream and LOD, § 12.2).
-  The cook enforces the per-map field cap (`voxel_over_budget`, default 1.5 GiB of `resident_bytes` at cook) and the
-  sim reports `resident_bytes` live; DO27 caps digging per match (its rules) with the growth figure above.
-- **Recommended cap: 1 GiB per map** (DO27 and project question Q9): the worst listed map is 614 MiB at 250 mm before
-  digging, and 1 GiB leaves about 3600 disjoint 3 m digs of headroom (about 1400 at 768 MiB), well inside the Deck's
-  16 GB.
+- **It is per map, not per preset.** Every peer holds the same whole field, so a Deck or LOW client cannot hold a
+  smaller one. Reason note (2026-12-08, § 18): The partner game moves its netcode from lockstep to state sync before D2. The
+  reason still holds: under state sync every client receives and keeps the authoritative field (it collides against it
+  and predicts digs on it), and `field_hash` and `state_term` remain the check that two machines hold the same field.
+  The integer core stays, because saves, replays and the cook's checks still need ops that give the same bytes on
+  every machine and thread count. The 2026-10-17 "lower for Deck and LOW" applies to render meshes only (they stream
+  and LOD, § 12.2). The cook enforces the field cap (`voxel_over_budget` when a map's `resident_bytes` at cook is over
+  it) and the sim reports `resident_bytes` live; the partner game caps digging per match (its rules) with the growth figure above.
+- **The cap is a per-project setting** (Q9, signed 2026-12-02): `Regia.toml` `[terrain] voxel_field_cap_mib`, one
+  value for every map of the project and every preset. Engine default 1024 MiB (`DEFAULT_FIELD_CAP_BYTES`): the worst
+  listed map is 614 MiB at 250 mm before digging, and 1 GiB leaves about 3600 disjoint 3 m digs of headroom (about
+  1400 at 768 MiB), well inside the Deck's 16 GB. The partner game sets 512 MiB (its lowest target has a 2.5 GB whole-process
+  budget).
 - **Go or no-go measurement** (work item V-08, right after V-01): build the three maps' volumes from ops on synthetic
   ground with the real crate, report `resident_bytes`, brick counts, `apply` cost per op size and the growth over a
-  10 000-op dig log, on the build server and on the Deck. Go when the worst map is under the cap with 1000 digs of headroom and
-  a 3 m carve applies in ≤ 1 ms on the Deck; otherwise no-go with the numbers, and the fallback is 500 mm voxels for
-  the large volumes (a per-volume source setting, no code change).
+  10 000-op dig log, on the build server, on the Deck and under a low-RAM profile (a 2.5 GB whole-process budget). Go when the
+  worst map is under the cap with 1000 digs of headroom and a 3 m carve applies in ≤ 1 ms on the Deck; otherwise
+  no-go with the numbers, and the fallback is 500 mm voxels for the large volumes (a per-volume source setting, no
+  code change).
 
 ### 14.5 Render memory (presentation; per preset)
 
@@ -999,7 +1015,7 @@ index data if all of it were LOD 0; LOD 1 and 2 divide by 4 and 16. Chunk reside
 | `terrain.bake_report` | gains the § 11.5 checks, `voxel_ring_step` values and the § 14 figures | as spec 121 |
 
 CLI (V-02): `regia voxel hash <file.voxfield>` prints `field_hash`, brick counts and `resident_bytes`; `regia voxel
-replay <base.voxfield> <log.vxol> [--threads N]` prints the replayed `field_hash` and `state_term`, so DO27 can run
+replay <base.voxfield> <log.vxol> [--threads N]` prints the replayed `field_hash` and `state_term`, so a partner game can run
 the equal-hash check on its own machines (the 2026-10-17 note).
 
 ## 16. Acceptance (each fails on the base: the crate and the methods do not exist)
@@ -1024,13 +1040,52 @@ cones (Q1); GPU editing; volumes that touch; layers crossing a volume; lightmaps
 volumes (W-20's layered nav reads `walkable_spans`, which sees voxel floors through the column; the dirty-tile hookup
 is a follow-up lane once W-20 exists).
 
-## 18. DO27 sign-off
+## 18. Partner sign-off
 
-**Sign-off record** (the build changes read this line before they start): not signed. DO27 signs a spec revision with
-its answers to the questions below (the work report carries them with recommended answers); every later API change
-adds a dated line here and bumps the crate's minor version (0.x until DO27 adopts it, then semver).
+**Sign-off record** (the build changes read this line before they start): Signed: a partner game's commit 3f3f3594c7, 2026-12-08,
+with the owner's go; it signs the answers sent 2026-12-02 at d4c4a75c1c: Q1-Q9 all yes, notes in the dated lines
+below. The partner game signs a spec revision with its answers to the questions below (the work report carries them with
+recommended answers); every later API change adds a dated line here and bumps the crate's minor version (0.x until
+the partner game adopts it, then semver).
 
-Questions for DO27:
+- 2026-12-02 Q2: the voxel edge is selectable per volume (`VolumeSpec::voxel_mm`, § 4); 250 mm is the default and a
+  host may put any volume at 500 mm (the partner game puts its large tube volumes at 500 mm where needed). No API change: the
+  field already carries one edge per volume.
+- 2026-12-02 Q3: authoring volumes on a map is the host's map change, not an engine one. The V-05 retrofit fixture is
+  built on the current pad layout of the map it retrofits.
+- 2026-12-02 Q4: V-03 adds a parity check: a disc hovering next to a volume wall gets the same push (§ 10.4) as next to
+  the same wall on open ground outside any volume (§ 19 V-03).
+- 2026-12-02 Q9: the field cap is a per-project setting, the same for every preset (§ 14.4): `Regia.toml`
+  `[terrain] voxel_field_cap_mib`, engine default 1024 MiB (`regia_voxel_core::DEFAULT_FIELD_CAP_BYTES`); the partner game sets
+  512 MiB. V-08 adds a low-RAM run (a 2.5 GB whole-process budget profile) next to the Deck run (§ 19 V-08).
+  Render budgets per preset come from V-07's measurement.
+- 2026-12-08 sign-off: The partner game signs at its commit 3f3f3594c7 with the owner's go; Q1-Q9 as answered 2026-12-02, plus:
+  - Q4: the V-03 parity check above compares the probe push next to a carved volume wall with the open-ground push
+    at equal clearance.
+  - Q6: any carve may clear rubble. The engine does not tie rubble to one op or one material: a `Carve` removes
+    whatever material it covers, and a collapse is a `Fill` (Q6); which material counts as rubble is the host's
+    rule. No API change.
+  - Q9: confirmed as the per-project setting of § 14.4 (engine default 1 GiB); the partner game sets 512 MiB for its lowest
+    tier; V-08 adds the low-RAM run.
+  - Note, no API change: The partner game moves its netcode to state sync before D2, so § 14.4's reason for one cap per map is
+    restated there; the integer core (§ 3 to § 9) stays as signed. Adding volumes to the partner game's existing maps is a map
+    change the partner game's owner schedules.
+- 2026-12-02 (general): the engine API stays general; host rules (dig hardness, dig caps per match, rubble) stay in
+  the host.
+- 2026-12-02 V-01 (ADR-12517): `BrickView::Dense` borrows a `DenseBrick` (`dist: [i16; 512]`,
+  `material: [Material; 512]`, the 1536 bytes of § 14.1) instead of a `[Voxel; 512]`, which pads to 2048 bytes;
+  `write_brick` still takes `&[Voxel; 512]`. Additions: `BRICK_VOXELS`, `MAX_VOLUME_ID`, `MIN_RIM`, `MAX_COORD_MM`,
+  `DEFAULT_FIELD_CAP_BYTES`, `OPLOG_VERSION`, `Voxel::{AIR, solid, is_canonical}`, `VolumeSpec::{points, box_mm}`,
+  `Op::validate`, `Shape::{validate, bounds_mm, distance}`, `OpLog::new`, `FromIterator<Op> for OpLog`,
+  `Material::AIR`, `DenseBrick::{uniform, voxel}`, `BrickView::voxel`, `FieldError::code`, `OpError::code`,
+  `OpLogError::code`, `ReplayError::code`.
+- 2026-12-08 validation: `VoxelField::new` refuses a volume whose `below` is 0 (air) or whose `above` is not 0
+  with `FieldError::BadVolume` (`voxel_bad_volume`), as § 4 states ("`below` ≥ 1: solid rock under the box;
+  `above` = 0: air over it"). The § 5 sketch's "(0 = air)" comments on the two fields are read with § 4, and the
+  `BadVolume` list keeps "materials". No new API item and no bit moves: every fixture volume has `below` 1 and
+  `above` 0. A host that passed such a volume got a field before this line and gets the error after it.
+
+Questions for a partner game:
 
 1. Q1 op set: carve, fill and paint with sphere, capsule and axis-aligned box. Anything else D2 needs at launch?
 2. Q2 brick and voxel size: 8³ bricks; 250 mm by default, 500 mm for volumes over 256 m.
@@ -1047,17 +1102,17 @@ Questions for DO27:
 
 | Lane | Builds | Sections | After |
 |---|---|---|---|
-| V-01 | the crate: model, ops, apply and threads, op log, replay, hashes | § 3 to § 9 | DO27's sign-off |
+| V-01 | the crate: model, ops, apply and threads, op log, replay, hashes | § 3 to § 9 | A partner game's sign-off |
 | V-02 | `.voxfield` v1, migrator table, `upgrade-project`, fuzz targets, CLI, registration | § 13, § 15 CLI | V-01 |
-| V-03 | integer column, segment and disc probe, vector tables | § 10 | V-01 |
+| V-03 | integer column, segment and disc probe, vector tables; the Q4 parity check (a disc hovering next to a volume wall is pushed as next to the same wall on open ground) | § 10 | V-01 |
 | V-04 | `VoxelSdf`, chunk meshing by stride, materials, render-to-sim bound | § 12.1 | V-01 |
 | V-05 | world geometry cook: source field, voxelization, footprint hole, rim, checks, canonical section | § 11.1, § 11.2, § 11.5 | V-02, spec 121 W-06 and W-10 |
 | V-06 | world geometry queries, state, snapshot, handshake term | § 11.3, § 11.4 | V-03, V-05, spec 121 W-11 and W-12 |
 | V-07 | the volume as a mesh layer: run-time chunks, sync, band at LOD 0, agent methods, book | § 12.2 to § 12.4, § 15 | V-04, V-06, spec 26 work items 15-02 and 15-04 |
-| V-08 | the memory and cost gate | § 14.4 | V-01 |
+| V-08 | the memory and cost gate, against the per-project cap (default 1 GiB, the partner game 512 MiB); runs on the build server, the Deck and a low-RAM profile (2.5 GB whole-process budget) | § 14.4 | V-01 |
 
-The briefs are staged as `queue/staged/do27-adopt/followups/16-0N-<lane>.job` (V-01 = 16-01
-`do27-voxel-core-field` … V-08 = 16-08 `do27-voxel-memory-gate`). Critical path after DO27's sign-off: V-01, then V-02
+The briefs are staged as `queue/staged/partner-adopt/followups/16-0N-<lane>.job` (V-01 = 16-01
+`partner-voxel-core-field` … V-08 = 16-08 `partner-voxel-memory-gate`). Critical path after a partner game's sign-off: V-01, then V-02
 and V-03 (V-04 and V-08 in parallel), then V-05 once spec 121's W-06 and W-10 have merged, V-06 once W-11 and W-12 have
 merged, and V-07 once the mesh-layer work items 15-02 and 15-04 have merged: about 29 serial work hours.
 

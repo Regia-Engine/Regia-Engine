@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Session tests (spec 120 § 7.4, ADR-8212): DO27's lockstep session scenarios on the virtual-time
+//! Session tests (spec 120 § 7.4, ADR-8212): a partner game's lockstep session scenarios on the virtual-time
 //! rig: silent seats, agreed leave and match end, the timeout policy and its start grace, late join
 //! and reconnect through a catch-up. Seeded, virtual time, no wall clock.
 

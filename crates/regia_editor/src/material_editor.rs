@@ -75,6 +75,11 @@ pub struct MaterialEditorState {
     recorded_gesture: Option<u64>,
     /// The gesture of the last edit [`sync_shared_history`] moved to the shared history.
     synced_gesture: Option<u64>,
+    /// Convert to graph was pressed: the shell, which has world access, writes and opens the
+    /// graph (`crate::material_convert::finish_panel_request`) and clears this.
+    pub convert_request: Option<crate::material_convert::PanelConvertRequest>,
+    /// Analyze materials… was pressed: the shell opens the material analyzer and clears this.
+    pub analyze_request: bool,
 }
 
 /// One Material panel edit on the shared editor history: the material before and after.
@@ -313,6 +318,8 @@ impl Default for MaterialEditorState {
             history_request: None,
             recorded_gesture: None,
             synced_gesture: None,
+            convert_request: None,
+            analyze_request: false,
         }
     }
 }
@@ -817,12 +824,24 @@ pub fn load_preview_mesh(path: &Path, vertex_cap: usize) -> Result<PreviewGeomet
     std::hash::Hash::hash(&path, &mut hash);
     std::hash::Hash::hash(&vertices.len(), &mut hash);
     std::hash::Hash::hash(&indices.len(), &mut hash);
-    let key = std::hash::Hasher::finish(&hash) | (1 << 63);
+    let key = project_mesh_key(std::hash::Hasher::finish(&hash));
     Ok(PreviewGeometry {
         key,
         vertices,
         indices,
     })
+}
+
+/// Top byte of a project mesh's preview key. Bit 63 keeps it apart from the `Arc` address keys
+/// other submitters use (user-space addresses have a clear top byte). A fixed byte keeps it out
+/// of the renderer's reserved ranges: top byte `0xFE` (`regia_render::EPHEMERAL_KEY`) and `0xFF`
+/// (`regia_render::SHADOW_LOD_MESH_TAG`, a shadow-only draw the colour pass skips).
+const PROJECT_MESH_KEY_TAG: u64 = 0x80 << 56;
+
+/// The renderer mesh key of a project mesh whose identity hashes to `hash`: the low 56 bits of
+/// the hash under [`PROJECT_MESH_KEY_TAG`].
+pub(crate) const fn project_mesh_key(hash: u64) -> u64 {
+    PROJECT_MESH_KEY_TAG | (hash & ((1 << 56) - 1))
 }
 
 /// Gives every vertex whose normal is zero (the file had none) the area-weighted sum of its
@@ -1412,6 +1431,23 @@ pub fn material_editor_panel(
         {
             let _ = state.open(&path);
         }
+        if crate::agent_parity::action_enabled(
+            ui,
+            state.path.is_some(),
+            &crate::agent_parity::MATERIAL_CONVERT_TO_GRAPH,
+            None,
+        )
+        .clicked()
+            && let Some(path) = state.path.clone()
+        {
+            state.convert_request = Some(crate::material_convert::PanelConvertRequest {
+                material: state.material.clone(),
+                source: path,
+            });
+        }
+        if crate::agent_parity::action_button(ui, &crate::agent_parity::MATERIAL_ANALYZE).clicked() {
+            state.analyze_request = true;
+        }
     });
 }
 
@@ -1457,6 +1493,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         dir
+    }
+
+    /// A project mesh key never lands in the renderer's reserved top bytes, whatever its hash.
+    /// A path whose hash had a `0xFF` top byte drew as a shadow-only mesh (an empty preview).
+    #[test]
+    fn project_mesh_keys_avoid_the_renderers_reserved_top_bytes() {
+        let edges = [
+            0,
+            u64::MAX,
+            regia_render::EPHEMERAL_KEY,
+            regia_render::SHADOW_LOD_MESH_TAG,
+            regia_render::SHADOW_LOD_MESH_TAG | 0x1234,
+            // The key hash of the path that rendered an empty preview.
+            0xff9b_8298_9047_c25f,
+        ];
+        let spread = (0..4096u64).map(|n| n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        for hash in edges.into_iter().chain(spread) {
+            let key = project_mesh_key(hash);
+            let top = key >> 56;
+            assert_eq!(top, 0x80, "{hash:016x} -> {key:016x}");
+            assert_ne!(top, regia_render::EPHEMERAL_KEY >> 56);
+            assert_ne!(top, regia_render::SHADOW_LOD_MESH_TAG >> 56);
+            assert!(!regia_render::is_asset_mesh_key(key));
+            assert_eq!(key << 8, hash << 8, "the low 56 bits of the hash stay");
+        }
     }
 
     #[test]

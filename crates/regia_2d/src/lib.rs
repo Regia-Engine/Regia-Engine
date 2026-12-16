@@ -32,6 +32,7 @@ pub mod frame_clip;
 pub mod grid;
 mod plugin;
 pub mod render;
+pub mod scene_tiles;
 pub mod sprite;
 pub mod stamp;
 pub mod tile_data;
@@ -54,6 +55,10 @@ pub use frame_clip::{
 pub use plugin::{
     Frame2dStats, SPRITE_OVERLAY_ORDER, Sprite2dPlugin, SpritePass, SpritePassState, decode_atlas,
     decode_tilemap, extract_2d_frame, load_2d_assets, sprite_overlay,
+};
+pub use scene_tiles::{
+    MAX_SCENE_TILE_INSTANCES, SceneTileInstance, SceneTilePrefabs, resolve_scene_tile_path,
+    scene_tile_transform, sync_scene_tiles,
 };
 pub use sprite::{Sprite, SpriteAssets, SpriteSource, TileMap, View2d};
 pub use tilemap::{

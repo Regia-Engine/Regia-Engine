@@ -400,11 +400,16 @@ pub const PREF_TINT: &str = "play.tint";
 /// The start menu's label for `start`.
 fn start_label(start: PlayStart, starts: &[(Guid, String)]) -> String {
     match start {
-        PlayStart::PlayerStart => "From player start".to_owned(),
-        PlayStart::Camera => "From editor camera".to_owned(),
+        PlayStart::PlayerStart => tr!("ed-pie-controls-start-player-start", "From player start"),
+        PlayStart::Camera => tr!("ed-pie-controls-start-editor-camera", "From editor camera"),
         PlayStart::Entity(guid) => starts.iter().find(|(g, _)| *g == guid).map_or_else(
-            || "From player start (gone)".to_owned(),
-            |(_, name)| format!("From {name}"),
+            || {
+                tr!(
+                    "ed-pie-controls-start-player-start-gone",
+                    "From player start (gone)"
+                )
+            },
+            |(_, name)| tr!("ed-pie-controls-start-entity", "From { $name }", name = name),
         ),
         PlayStart::Point(_) => tr!("ed-pie-controls-from-a-clicked-point", "From a clicked point"),
     }
@@ -422,9 +427,15 @@ pub fn toolbar_controls(ui: &mut egui::Ui, world: &mut World, status: &crate::pi
         .get_resource::<PlayStartChoice>()
         .map(|c| c.0)
         .unwrap_or_default();
-    let starts = player_starts(world);
+    let menu_label = if matches!(choice, PlayStart::Entity(_)) {
+        let starts = player_starts(world);
+        format!("⚑ {}", start_label(choice, &starts))
+    } else {
+        format!("⚑ {}", start_label(choice, &[]))
+    };
     let mark = |on: bool| if on { "● " } else { "○ " };
-    ui.menu_button(format!("⚑ {}", start_label(choice, &starts)), |ui| {
+    ui.menu_button(menu_label, |ui| {
+        let starts = player_starts(world);
         let mut picked = None;
         if action_button_text(
             ui,

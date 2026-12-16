@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT-0
 //! Scatter evidence: Bore Twelve- and Switchbacks-like terrain shots with the rock scatter on
 //! and off, rendered on the runtime frame path (`FrameRenderer` + the shared terrain draw +
-//! scatter instances through the GPU cull), the way the DO27 shell draws a map.
+//! scatter instances through the GPU cull), the way the partner shell draws a map.
 //!
 //! The scatter comes from the checked-in `scatter/{mars,europa}.scatter.ron` (format v2). Their
-//! mesh paths name DO27's rock set; until those glTFs ship, [`rock_library`] binds seeded
+//! mesh paths name a partner game's rock set; until those glTFs ship, [`rock_library`] binds seeded
 //! procedural rocks to the same paths, so swapping in the real assets is a library change only.
 
 use regia_core::glam::Vec3;
@@ -224,7 +224,7 @@ impl ScatterStage {
             Planet::Mars => AtmospherePreset::Mars,
             Planet::Europa => AtmospherePreset::Airless,
         };
-        // A DO27 level overrides the planet's sun strength (`LevelAtmosphere::sun_illuminance_lux`)
+        // A partner level overrides the planet's sun strength (`LevelAtmosphere::sun_illuminance_lux`)
         // so the sky and the ground bounce integrate the same sun the scene is lit by.
         let mut atmosphere = AtmosphereParameters::from_preset(preset);
         atmosphere.sun_illuminance = sun_for(planet, &scene).2;

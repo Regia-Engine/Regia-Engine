@@ -13,7 +13,7 @@ Two renderer health readings on one page (`FrameRenderer::draw_integrity`, W2.2)
   does not take it (its mesh lost the bound after collection), the draw is drawn per object
   instead: the renderer builds its object entry after the cull, counts it and warns once per
   object (`opaque draw missed by the GPU cull`). This was the v0.1.13 `object entry` panic, seen
-  when DO27 drew one pilot mesh rigid for a hand-built pilot and skinned for another pilot in the
+  when a partner game drew one pilot mesh rigid for a hand-built pilot and skinned for another pilot in the
   same frame. Later versions skipped the draw instead, so the pilot vanished. ADR-4577 fixed that
   cause (the cache keeps the bound); ADR-8028 makes any other cause draw the pilot.
 - **Skinned bounds.** A skinned mesh (characters, mechs) is frustum-culled by a conservative bound
@@ -90,7 +90,7 @@ JSON `data` value is:
 
 ## Check it
 
-Call `render.draw_integrity` after a long play session (DO27: several minutes with AI wingmen) and
+Call `render.draw_integrity` after a long play session (a partner game: several minutes with AI wingmen) and
 after memory-pressure events: `healthy` must still be `true` (`skipped_draws_total`,
 `objects_rebuilt_total` and `cull_missed_draws_total` 0).
 

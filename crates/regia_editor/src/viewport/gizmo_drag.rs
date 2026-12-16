@@ -33,15 +33,17 @@ pub(crate) struct ModalStatus {
     pub(crate) constraint: Option<Constraint>,
     /// Its typed amount, as typed.
     pub(crate) typed: String,
+    /// The active field of the typed entry (0-based), cycled by Tab.
+    pub(crate) field: usize,
 }
 
 /// Why an `editor.modal_transform` step was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModalError {
     /// No keyboard transform is running.
     NotLive,
-    /// The typed amount is not a finite number.
-    BadAmount,
+    /// The typed amount failed parsing or does not fit the active tool.
+    BadAmount(super::typed_entry::TypedEntryError),
 }
 
 #[derive(Default, Resource)]
@@ -79,10 +81,11 @@ impl LevelGizmoDrag {
             .unwrap_or_default()
     }
 
-    /// Queues a keyboard transform for the active pane; the select tool has none.
+    /// Queues a keyboard transform for the active pane; the select tool has none, and the
+    /// combined tool is not one operation (a keyboard transform names move, rotate or scale).
     /// Any live preview is canceled first so the new request starts on the next frame.
     pub(crate) fn request_modal(world: &mut World, mode: GizmoMode) -> bool {
-        if mode == GizmoMode::Select {
+        if matches!(mode, GizmoMode::Select | GizmoMode::Combined) {
             return false;
         }
         if Self::previewing(world) {
@@ -111,6 +114,7 @@ impl LevelGizmoDrag {
             live: drag.map(|drag| drag.mode),
             constraint: drag.and_then(|drag| drag.constraint),
             typed: drag.map(|drag| drag.number.clone()).unwrap_or_default(),
+            field: drag.map_or(0, |drag| drag.field),
         }
     }
 
@@ -146,20 +150,17 @@ impl LevelGizmoDrag {
         if let Some(amount) = amount
             && !amount.is_empty()
         {
-            let value = (amount.len() <= 32)
-                .then(|| amount.parse::<f32>().ok())
-                .flatten()
-                .filter(|value| value.is_finite());
-            match value {
-                Some(value) if drag.mode != GizmoMode::Scale || value > 0.0 => {}
-                _ => return Err(ModalError::BadAmount),
-            }
+            // The typed entry parses the richer grammar too: coordinates, relative offsets, polar
+            // and units. Each mode accepts only its own forms and unit dimension.
+            let entry = super::typed_entry::parse(amount).map_err(ModalError::BadAmount)?;
+            validate_entry(drag.mode, &entry).map_err(ModalError::BadAmount)?;
         }
         for key in keys {
             drag.constraint = Some(Constraint::press(drag.constraint, *key, drag.space));
         }
         if let Some(amount) = amount {
             amount.clone_into(&mut drag.number);
+            drag.field = drag.field.min(drag.field_count().saturating_sub(1));
         }
         let settings = world.get_resource::<GizmoState>().cloned().unwrap_or_default();
         let length = world
@@ -322,6 +323,8 @@ struct PointerDrag {
     units_per_point: f32,
     handle_size: f32,
     number: String,
+    /// The typed entry's active field (0-based), cycled by Tab within the field count.
+    field: usize,
     /// Whether Alt was down at the last input pass, so a press while dragging copies is one tap.
     alt_down: bool,
     /// The last measured step, drawn beside the gizmo.
@@ -401,6 +404,7 @@ impl PointerDrag {
             units_per_point,
             handle_size: start.handle_size.max(1.0),
             number: String::new(),
+            field: 0,
             alt_down: start.alt,
             readout: None,
             vertex_offsets,
@@ -431,6 +435,32 @@ impl PointerDrag {
         !self.number.is_empty()
     }
 
+    /// How many fields the current typed text parses to, so Tab cycles within them.
+    fn field_count(&self) -> usize {
+        super::typed_entry::parse(&self.number).map_or(1, |entry| entry.field_count())
+    }
+
+    /// The typed entry's world-space translation for a coordinate form (absolute, relative or
+    /// polar), or `None` for an amount or angle (which move along the constraint axis instead).
+    /// `mask` is the constraint's axis mask in world space.
+    fn coordinate_motion(&self, entry: &super::typed_entry::TypedEntry, mask: Vec3) -> Option<Vec3> {
+        let motion = match entry {
+            super::typed_entry::TypedEntry::Absolute(position) => {
+                mask * (*position - self.edit.frame.translation)
+            }
+            super::typed_entry::TypedEntry::Relative(offset) => mask * *offset,
+            super::typed_entry::TypedEntry::Polar { distance, angle_deg } => {
+                // Angle zero is the view's right, positive toward the view's up, in the view plane.
+                let angle = angle_deg.to_radians();
+                let right = self.view_axes * Vec3::X;
+                let up = self.view_axes * Vec3::Y;
+                mask * ((right * angle.cos() + up * angle.sin()) * *distance)
+            }
+            _ => return None,
+        };
+        motion.is_finite().then_some(motion)
+    }
+
     fn input(&mut self, event: &egui::Event) -> bool {
         match event {
             egui::Event::Key {
@@ -450,6 +480,18 @@ impl PointerDrag {
                     }
                     egui::Key::Backspace => {
                         self.number.pop();
+                        self.field = self.field.min(self.field_count().saturating_sub(1));
+                        return true;
+                    }
+                    egui::Key::Tab => {
+                        let count = self.field_count();
+                        if count > 1 {
+                            self.field = if modifiers.shift {
+                                (self.field + count - 1) % count
+                            } else {
+                                (self.field + 1) % count
+                            };
+                        }
                         return true;
                     }
                     _ => return false,
@@ -463,13 +505,13 @@ impl PointerDrag {
                 }
                 true
             }
-            egui::Event::Text(text)
-                if !text.is_empty()
-                    && text
-                        .bytes()
-                        .all(|ch| ch.is_ascii_digit() || matches!(ch, b'.' | b'-')) =>
-            {
-                self.number.extend(text.chars().take(32 - self.number.len()));
+            egui::Event::Text(text) if !text.is_empty() && accepts_entry_text(&self.number, text) => {
+                for ch in text.chars() {
+                    if self.number.len() + ch.len_utf8() > super::typed_entry::MAX_ENTRY_LEN {
+                        break;
+                    }
+                    self.number.push(ch);
+                }
                 true
             }
             _ => false,
@@ -528,7 +570,7 @@ impl PointerDrag {
                 GizmoMode::Translate => handle_basis.inverse() * raw.translation,
                 GizmoMode::Rotate => handle_basis.inverse() * raw.rotation.to_scaled_axis(),
                 GizmoMode::Scale => raw.scale - Vec3::ONE,
-                GizmoMode::Select => Vec3::ZERO,
+                GizmoMode::Select | GizmoMode::Combined => Vec3::ZERO,
             };
             (handle_basis, motion)
         } else {
@@ -548,11 +590,8 @@ impl PointerDrag {
         };
         let mut snapped = false;
         if self.typed() {
-            let value = self
-                .number
-                .parse::<f32>()
-                .ok()
-                .filter(|value| value.is_finite())?;
+            let entry = super::typed_entry::parse(&self.number).ok()?;
+            validate_entry(self.mode, &entry).ok()?;
             let mask = match (self.constraint, self.modal, self.mode) {
                 (Some(constraint), ..) => constraint.mask(),
                 // A typed keyboard scale is uniform and a typed keyboard rotation turns about the
@@ -562,10 +601,29 @@ impl PointerDrag {
                 _ => Vec3::select(motion.abs().cmpgt(Vec3::splat(1e-5)), Vec3::ONE, Vec3::ZERO),
             };
             if self.mode == GizmoMode::Scale {
-                let delta = crate::viewport_ops::drag_session::numeric_scale(mask, value, scale_basis)?;
+                let factor = match entry {
+                    super::typed_entry::TypedEntry::Amount { value, unit: None } => value,
+                    _ => return None,
+                };
+                let delta = crate::viewport_ops::drag_session::numeric_scale(mask, factor, scale_basis)?;
                 let readout = DragReadout::measure(self.mode, Vec3::ZERO, delta.scale, false, length);
                 return Some((delta, readout));
             }
+            // Absolute, relative and polar coordinates set a position or offset directly. The
+            // constraint's axis mask (all axes when unconstrained) picks which components change.
+            if self.mode == GizmoMode::Translate {
+                let coord_mask = self.constraint.map_or(Vec3::ONE, Constraint::mask);
+                if let Some(world_motion) = self.coordinate_motion(&entry, coord_mask) {
+                    let delta = self.edit.world_delta(world_motion, Quat::IDENTITY, Vec3::ONE);
+                    let readout = DragReadout::measure(self.mode, world_motion, Vec3::ONE, false, length);
+                    return Some((delta, readout));
+                }
+            }
+            let value = match self.mode {
+                GizmoMode::Translate => entry.distance_meters(),
+                GizmoMode::Rotate => entry.angle_degrees(),
+                _ => None,
+            }?;
             motion = numeric_motion(self.mode, self.constraint, mask, motion, value)?;
         } else if !self.modal && settings.snaps(self.mode, command) {
             (motion, snapped) = snap_motion(self.mode, settings, motion);
@@ -596,7 +654,7 @@ impl PointerDrag {
                 (self.view_axes, Vec3::Z * angle)
             }
             GizmoMode::Scale => (Quat::IDENTITY, Vec3::splat(self.screen_scale(pointer) - 1.0)),
-            GizmoMode::Select => (Quat::IDENTITY, Vec3::ZERO),
+            GizmoMode::Select | GizmoMode::Combined => (Quat::IDENTITY, Vec3::ZERO),
         }
     }
 
@@ -658,7 +716,7 @@ impl PointerDrag {
                 spin / self.handle_size
             }
             GizmoMode::Scale => mask * ((drag.x - drag.y) / self.handle_size).max(-0.999),
-            GizmoMode::Select => Vec3::ZERO,
+            GizmoMode::Select | GizmoMode::Combined => Vec3::ZERO,
         }
     }
 
@@ -835,6 +893,96 @@ const MODAL_MIN_RADIUS: f32 = 8.0;
 /// The smallest keyboard scale factor, so the pointer on the pivot never collapses the selection.
 const MODAL_MIN_SCALE: f32 = 1e-3;
 
+/// Checks that a parsed entry's form and unit dimension fit the active transform tool.
+fn validate_entry(
+    mode: GizmoMode,
+    entry: &super::typed_entry::TypedEntry,
+) -> Result<(), super::typed_entry::TypedEntryError> {
+    use super::typed_entry::{TypedEntry, TypedEntryError, Unit};
+    match (mode, entry) {
+        (
+            GizmoMode::Translate,
+            TypedEntry::Absolute(_)
+            | TypedEntry::Relative(_)
+            | TypedEntry::Polar { .. }
+            | TypedEntry::Amount {
+                unit: None | Some(Unit::Length { .. }),
+                ..
+            },
+        ) => Ok(()),
+        (
+            GizmoMode::Translate,
+            TypedEntry::Angle { .. }
+            | TypedEntry::Amount {
+                unit: Some(Unit::Angle { .. }),
+                ..
+            },
+        ) => Err(TypedEntryError {
+            code: "typed_unit_mismatch",
+            message: "a move drag takes a distance or coordinates, not an angle".to_owned(),
+        }),
+        (
+            GizmoMode::Rotate,
+            TypedEntry::Angle { .. }
+            | TypedEntry::Amount {
+                unit: None | Some(Unit::Angle { .. }),
+                ..
+            },
+        ) => Ok(()),
+        (GizmoMode::Rotate, _) => Err(TypedEntryError {
+            code: "typed_unit_mismatch",
+            message: "a rotate drag takes an angle, not a length or coordinates".to_owned(),
+        }),
+        (GizmoMode::Scale, TypedEntry::Amount { value, unit: None }) if *value > 0.0 => Ok(()),
+        (GizmoMode::Scale, TypedEntry::Amount { unit: None, .. }) => Err(TypedEntryError {
+            code: "typed_syntax",
+            message: "a scale factor must be positive".to_owned(),
+        }),
+        (GizmoMode::Scale, _) => Err(TypedEntryError {
+            code: "typed_unit_mismatch",
+            message: "a scale drag takes a bare positive factor".to_owned(),
+        }),
+        _ => Err(TypedEntryError {
+            code: "typed_syntax",
+            message: "this tool does not accept a typed entry".to_owned(),
+        }),
+    }
+}
+
+/// Whether `ch` can start a typed entry (digits, sign, decimal point, or grammar prefix).
+fn is_entry_start_char(ch: char) -> bool {
+    ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | '@' | '<')
+}
+
+/// Whether `ch` belongs to the typed-entry alphabet: digits, grammar punctuation, `°`, or a
+/// unit/exponent letter (`c d e f g i k m n t`). The axis letters `x`, `y` and `z` are excluded
+/// so a stray text event beside the X, Y or Z key never pollutes the typed number; a unit
+/// therefore never spells `yd` (yards) via the keyboard, while `mm cm m km in ft mi deg °` type.
+fn is_entry_char(ch: char) -> bool {
+    ch.is_ascii_digit()
+        || matches!(ch, '.' | '-' | '+' | ',' | '@' | '<' | '°')
+        || matches!(
+            ch.to_ascii_lowercase(),
+            'c' | 'd' | 'e' | 'f' | 'g' | 'i' | 'k' | 'm' | 'n' | 't'
+        )
+}
+
+/// Whether `text` is a valid keystroke chunk for the current typed buffer: every character must
+/// belong to the entry alphabet, and an empty buffer only begins typed mode on a valid start
+/// character so stray hotkeys never hijack an untyped pointer drag.
+fn accepts_entry_text(current: &str, text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let first_ok = if current.is_empty() {
+        is_entry_start_char(first)
+    } else {
+        is_entry_char(first)
+    };
+    first_ok && chars.all(is_entry_char)
+}
+
 /// The visible pane and its selected transform target.
 pub(super) struct GizmoPane<'a> {
     pub(super) id: DragPane,
@@ -885,11 +1033,10 @@ pub(super) fn level_gizmo(
         && crate::command_palette::hold_chord(world, "gizmo.pivot_offset").is_some_and(|chord| {
             crate::editor_keymap::chord_held(ui.ctx(), chord, crate::editor_keymap::physical_keys(world))
         });
-    let modes = match pane.settings.mode {
-        _ if pivot_held => transform_gizmo_egui::GizmoMode::all_translate(),
-        GizmoMode::Translate | GizmoMode::Select => transform_gizmo_egui::GizmoMode::all_translate(),
-        GizmoMode::Rotate => transform_gizmo_egui::GizmoMode::all_rotate(),
-        GizmoMode::Scale => transform_gizmo_egui::GizmoMode::all_scale(),
+    let modes = if pivot_held {
+        transform_gizmo_egui::GizmoMode::all_translate()
+    } else {
+        pane.settings.mode.handle_modes()
     };
     let space = live.map_or(pane.settings.space, |drag| drag.space);
     let shown = live.map_or_else(|| idle_pose(world, &pane), |drag| drag.raw);
@@ -907,7 +1054,7 @@ pub(super) fn level_gizmo(
             if pivot_held {
                 GizmoMode::Translate
             } else {
-                pane.settings.mode
+                live.map_or(pane.settings.mode, |drag| drag.mode)
             },
             command,
         ),
@@ -915,6 +1062,8 @@ pub(super) fn level_gizmo(
         snap_angle: pane.settings.snap_angle_deg.to_radians(),
         snap_scale: pane.settings.snap_scale,
         pixels_per_point: ui.ctx().pixels_per_point(),
+        // Axis colors, size, idle opacity and hover color come from the theme (ADR-13270).
+        visuals: super::gizmo_visuals(&crate::theme::tokens(world).overlay),
         ..*gizmo.config()
     });
     let enabled =
@@ -924,8 +1073,12 @@ pub(super) fn level_gizmo(
         // A pane hidden during cancellation can still have a held handle in its picker.
         super::gizmo_update(ui, gizmo, response, &target, false, false);
     }
-    let updated = super::gizmo_update(ui, gizmo, response, &target, enabled, live.is_some() && release)
-        .and_then(|(_, updated)| updated.first().and_then(super::transform_from_gizmo));
+    let sample = super::gizmo_update(ui, gizmo, response, &target, enabled, live.is_some() && release);
+    // The combined tool draws every handle family; the grabbed handle names the operation.
+    let grabbed = sample.as_ref().map_or(pane.settings.mode, |(result, _)| {
+        grabbed_mode(pane.settings.mode, result)
+    });
+    let updated = sample.and_then(|(_, updated)| updated.first().and_then(super::transform_from_gizmo));
     if live.is_none()
         && let Some(raw) = updated
     {
@@ -953,7 +1106,7 @@ pub(super) fn level_gizmo(
                         edit,
                         DragStart {
                             pane: pane.id,
-                            mode: pane.settings.mode,
+                            mode: grabbed,
                             modal: false,
                             view: pane.view,
                             rect,
@@ -1046,6 +1199,20 @@ pub(super) fn level_gizmo(
     }
     if state.live.is_some() || state.suppressed() {
         world.insert_resource(state);
+    }
+}
+
+/// The single operation a handle drag performs: the tool itself, or for the combined tool the
+/// family of the handle the gizmo reports as grabbed.
+pub(crate) fn grabbed_mode(tool: GizmoMode, result: &transform_gizmo_egui::GizmoResult) -> GizmoMode {
+    use transform_gizmo_egui::GizmoResult;
+    if tool != GizmoMode::Combined {
+        return tool;
+    }
+    match result {
+        GizmoResult::Translation { .. } => GizmoMode::Translate,
+        GizmoResult::Rotation { .. } | GizmoResult::Arcball { .. } => GizmoMode::Rotate,
+        GizmoResult::Scale { .. } => GizmoMode::Scale,
     }
 }
 
@@ -1281,4 +1448,42 @@ fn vertex_snap(
         );
     }
     Some(target.position - offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use transform_gizmo_egui::GizmoResult;
+
+    #[test]
+    fn combined_tool_takes_the_grabbed_handle_family() {
+        let translation = GizmoResult::Translation {
+            delta: [1.0, 0.0, 0.0].into(),
+            total: [1.0, 0.0, 0.0].into(),
+        };
+        let rotation = GizmoResult::Rotation {
+            axis: [0.0, 1.0, 0.0].into(),
+            delta: 0.1,
+            total: 0.1,
+            is_view_axis: false,
+        };
+        let arcball = GizmoResult::Arcball {
+            delta: [0.0, 0.0, 0.0, 1.0].into(),
+            total: [0.0, 0.0, 0.0, 1.0].into(),
+        };
+        let scale = GizmoResult::Scale {
+            total: [2.0, 2.0, 2.0].into(),
+        };
+        let combined = GizmoMode::Combined;
+        assert_eq!(grabbed_mode(combined, &translation), GizmoMode::Translate);
+        assert_eq!(grabbed_mode(combined, &rotation), GizmoMode::Rotate);
+        assert_eq!(grabbed_mode(combined, &arcball), GizmoMode::Rotate);
+        assert_eq!(grabbed_mode(combined, &scale), GizmoMode::Scale);
+        // A single-family tool keeps its own mode whatever the gizmo reports.
+        for tool in [GizmoMode::Translate, GizmoMode::Rotate, GizmoMode::Scale] {
+            for result in [&translation, &rotation, &arcball, &scale] {
+                assert_eq!(grabbed_mode(tool, result), tool);
+            }
+        }
+    }
 }

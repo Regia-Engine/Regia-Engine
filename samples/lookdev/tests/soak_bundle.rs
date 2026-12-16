@@ -28,10 +28,10 @@ fn open_lists_the_maps_sorted() {
     assert_eq!(bundle.root(), root.as_path());
 }
 
-/// A DO27 content root (`REGIA_DO27_CONTENT`): the maps sit under `maps/`, which is where the
-/// chase loads them from. `do27_chase --content <root>` and the nightly sweep pass this form.
+/// A partner content root (`REGIA_PARTNER_CONTENT`): the maps sit under `maps/`, which is where the
+/// chase loads them from. `partner_chase --content <root>` and the nightly sweep pass this form.
 #[test]
-fn open_accepts_a_do27_content_root_with_maps_under_maps() {
+fn open_accepts_a_partner_content_root_with_maps_under_maps() {
     let root = regia_test_utils::unique_temp_dir("soak_bundle_content_root");
     for map in ["switchbacks", "bore_twelve"] {
         let dir = root.join("maps").join(map);

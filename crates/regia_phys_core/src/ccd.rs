@@ -75,7 +75,8 @@ use crate::hash::{Mix, StateHash};
 use crate::island::DISABLED_SET;
 use crate::linalg::{Aabb, Transform, Vec3, mul_sub};
 use crate::narrow::distance::{
-    ShapeProxy, Sweep, ToiInput, ToiOutput, ToiState, get_proxy_support, get_sweep_transform, time_of_impact,
+    ShapeProxy, Sweep, ToiInput, ToiOutput, ToiState, get_point_support, get_proxy_support,
+    get_sweep_transform, time_of_impact,
 };
 use crate::narrow::hull::transform_aabb;
 use crate::narrow::vec_math::{
@@ -1030,6 +1031,7 @@ pub(crate) fn solve_continuous(
 
     let gravity = world.def.gravity;
     let fast_body = &mut world.bodies[fast_id as usize];
+    let mut fat_changed = false;
 
     if ctx.fraction < 1.0 {
         let q = nlerp(sweep.q1, sweep.q2, ctx.fraction);
@@ -1062,6 +1064,7 @@ pub(crate) fn solve_continuous(
         fast_body.shape.aabb = aabb;
         if !fast_body.shape.fat_aabb.contains(aabb) {
             fast_body.shape.fat_aabb = aabb.inflate(fast_body.shape.aabb_margin);
+            fat_changed = true;
         }
 
         if let Some((target_id, target_shape, fast_shape, point, normal)) = ctx.hit_target {
@@ -1082,7 +1085,11 @@ pub(crate) fn solve_continuous(
         fast_body.shape.aabb = box2;
         if !fast_body.shape.fat_aabb.contains(box2) {
             fast_body.shape.fat_aabb = box2.inflate(fast_body.shape.aabb_margin);
+            fat_changed = true;
         }
+    }
+    if fat_changed {
+        world.mark_proxy_dirty(fast_id);
     }
 
     // Keep only sensor crossings strictly before the final solid hit.
@@ -1095,6 +1102,261 @@ pub(crate) fn solve_continuous(
     stats.max_distance_iterations = stats.max_distance_iterations.max(ctx.distance_iterations);
     stats.max_push_back_iterations = stats.max_push_back_iterations.max(ctx.push_back_iterations);
     stats.max_root_iterations = stats.max_root_iterations.max(ctx.root_iterations);
+}
+
+/// Earliest solid time of impact of `body_id` along the sweep from its post-step pose
+/// (`center0`, `rotation0`) to its current pose.
+///
+/// The query is the same one [`solve_continuous`] uses: non-bullets sweep static shapes, bullets
+/// also sweep kinematic and non-bullet dynamic shapes, and a shape moves only when
+/// [`is_shape_fast`] says so (a bullet shape always sweeps). Sensors do not reduce the fraction.
+/// An enabled joint partner is skipped before the query. The body is not written.
+///
+/// Returns `Some(fraction)` when `0 <= fraction < 1`. A fraction of 0 means the sweep already
+/// touches a solid and the correction moves deeper into it, so the pose is put back at the sweep
+/// start. A miss, or a contact the correction does not deepen, stays `None`.
+pub(crate) fn projection_toi_fraction(
+    world: &World,
+    body_id: i32,
+    targets: &ContinuousTargets,
+) -> Option<f32> {
+    let fast_body = world.bodies.get(body_id as usize)?;
+    if !fast_body.alive
+        || fast_body.body_type != BodyType::Dynamic
+        || !fast_body.continuous
+        || fast_body.shape.query_only
+        || fast_body.shape.is_sensor
+    {
+        return None;
+    }
+    let base = fast_body.center0;
+    let sweep = make_relative_sweep(fast_body, base);
+    let mut ctx = ContinuousContext {
+        fast_id: body_id,
+        fast_shape: 0,
+        sweep,
+        base,
+        fraction: 1.0,
+        hit_target: None,
+        sensor_hits: [None; MAX_CONTINUOUS_SENSOR_HITS],
+        sensor_count: 0,
+        distance_iterations: 0,
+        push_back_iterations: 0,
+        root_iterations: 0,
+    };
+    for fast_index in 0..part_count(&fast_body.shape.geometry) {
+        let (shape, local) = shape_part(&fast_body.shape.geometry, fast_index);
+        if !shape_supports_continuous_sweep(shape) {
+            continue;
+        }
+        let part_sweep = local.map_or(sweep, |xf| child_sweep(&sweep, xf));
+        let chord = 2.0 * inv_mul_quat(part_sweep.q1, part_sweep.q2).v.length();
+        let centroid = shape_local_centroid(shape);
+        if !fast_body.is_bullet
+            && !is_shape_fast(
+                shape,
+                get_sweep_transform(&part_sweep, 0.0).apply(centroid),
+                get_sweep_transform(&part_sweep, 1.0).apply(centroid),
+                chord,
+                fast_body.safety_factor,
+            )
+        {
+            continue;
+        }
+        let relative_box = sweep_bounds(shape, &part_sweep);
+        let swept_box = Aabb {
+            lower: relative_box.lower + base,
+            upper: relative_box.upper + base,
+        };
+        ctx.fast_shape = fast_index;
+        ctx.sweep = part_sweep;
+        ctx.sensor_count = 0;
+        ctx.sensor_hits.fill(None);
+        for ids in [&targets.static_ids, &targets.kinematic_ids, &targets.dynamic_ids]
+            .into_iter()
+            .take(if fast_body.is_bullet { 3 } else { 1 })
+        {
+            for &other_id in ids {
+                if world.shares_enabled_joint(body_id, other_id) {
+                    continue;
+                }
+                if world.bodies[other_id as usize].shape.fat_aabb.overlaps(swept_box) {
+                    continuous_query_callback(world, other_id, &mut ctx);
+                }
+            }
+        }
+    }
+    if ctx.fraction < 1.0 {
+        return Some(ctx.fraction);
+    }
+    // The callback ignores a fraction of 0. A correction that starts in contact and moves deeper
+    // would otherwise be kept in full.
+    if initial_contact_deepens(world, body_id, targets) {
+        Some(0.0)
+    } else {
+        None
+    }
+}
+
+/// True when `body_id` already touches a non-partner solid at the sweep start and its corrected
+/// pose moves the near surface more than [`LINEAR_SLOP`] further into that solid.
+fn initial_contact_deepens(world: &World, body_id: i32, targets: &ContinuousTargets) -> bool {
+    let fast_body = &world.bodies[body_id as usize];
+    let base = fast_body.center0;
+    let sweep = make_relative_sweep(fast_body, base);
+    for fast_index in 0..part_count(&fast_body.shape.geometry) {
+        let (shape, local) = shape_part(&fast_body.shape.geometry, fast_index);
+        if !shape_supports_continuous_sweep(shape) {
+            continue;
+        }
+        let part_sweep = local.map_or(sweep, |xf| child_sweep(&sweep, xf));
+        let chord = 2.0 * inv_mul_quat(part_sweep.q1, part_sweep.q2).v.length();
+        let centroid = shape_local_centroid(shape);
+        if !fast_body.is_bullet
+            && !is_shape_fast(
+                shape,
+                get_sweep_transform(&part_sweep, 0.0).apply(centroid),
+                get_sweep_transform(&part_sweep, 1.0).apply(centroid),
+                chord,
+                fast_body.safety_factor,
+            )
+        {
+            continue;
+        }
+        let relative_box = sweep_bounds(shape, &part_sweep);
+        let swept_box = Aabb {
+            lower: relative_box.lower + base,
+            upper: relative_box.upper + base,
+        };
+        for ids in [&targets.static_ids, &targets.kinematic_ids, &targets.dynamic_ids]
+            .into_iter()
+            .take(if fast_body.is_bullet { 3 } else { 1 })
+        {
+            for &other_id in ids {
+                if world.shares_enabled_joint(body_id, other_id) {
+                    continue;
+                }
+                let other_body = &world.bodies[other_id as usize];
+                if other_body.shape.is_sensor || !other_body.shape.fat_aabb.overlaps(swept_box) {
+                    continue;
+                }
+                let body_sweep = make_relative_sweep(other_body, base);
+                for target_index in 0..part_count(&other_body.shape.geometry) {
+                    let (target_shape, target_local) = shape_part(&other_body.shape.geometry, target_index);
+                    if other_body.body_type != BodyType::Static
+                        && matches!(target_shape, Shape::Mesh(_) | Shape::HeightField(_))
+                    {
+                        continue;
+                    }
+                    let sweep_a = target_local.map_or(body_sweep, |xf| child_sweep(&body_sweep, xf));
+                    let output = shape_toi(
+                        target_shape,
+                        shape,
+                        &sweep_a,
+                        &part_sweep,
+                        1.0,
+                        false,
+                        fast_body.safety_factor,
+                    );
+                    if output.fraction != 0.0
+                        || !matches!(
+                            output.state,
+                            ToiState::Hit | ToiState::Overlapped | ToiState::Failed
+                        )
+                    {
+                        continue;
+                    }
+                    if support_moves_into(shape, &part_sweep, output.normal) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the near surface of `shape` moves more than [`LINEAR_SLOP`] against `outward_normal`
+/// between the sweep endpoints. `outward_normal` points from the solid toward the body.
+///
+/// The caller has already seen an overlapping time of impact (`fraction == 0` in a `Hit`,
+/// `Overlapped` or `Failed` state). A degenerate normal still means a contact that the correction
+/// moves through, so it is treated as deepening (drop the correction) rather than kept, so a deep
+/// overlap cannot be pushed through a wall the query could not measure (ADR-15123).
+fn support_moves_into(shape: &Shape, sweep: &Sweep, outward_normal: Vec3) -> bool {
+    if !outward_normal.is_finite() || outward_normal.length_squared() <= 0.0 {
+        return true;
+    }
+    let into = -outward_normal;
+    let Some(start) = surface_support(shape, sweep, 0.0, into) else {
+        return false;
+    };
+    let Some(end) = surface_support(shape, sweep, 1.0, into) else {
+        return false;
+    };
+    dot(end - start, outward_normal) < -LINEAR_SLOP
+}
+
+/// World-space surface point of `shape` furthest along `direction` at sweep fraction `t`.
+fn surface_support(shape: &Shape, sweep: &Sweep, t: f32, direction: Vec3) -> Option<Vec3> {
+    let unit = direction.normalize();
+    if unit == Vec3::ZERO {
+        return None;
+    }
+    let xf = get_sweep_transform(sweep, t);
+    let local = inv_rotate_vector(xf.q, unit);
+    let (point, radius) = match shape {
+        Shape::Sphere(sphere) => (sphere.center, sphere.radius),
+        Shape::Capsule(capsule) => {
+            let points = [capsule.center1, capsule.center2];
+            let index = get_point_support(&points, local);
+            (points[index], capsule.radius)
+        }
+        Shape::Hull(hull) => {
+            if hull.points.is_empty() {
+                return None;
+            }
+            let index = get_point_support(&hull.points, local);
+            (hull.points[index], 0.0)
+        }
+        Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_) | Shape::Compound(_) => return None,
+    };
+    Some(transform_point(xf, point) + unit.scale(radius))
+}
+
+/// Place `body` at `fraction` along its sweep from the post-step pose to the current pose.
+///
+/// The velocity and the sweep start (`center0`, `rotation0`) stay, so a later pass still sweeps
+/// from the pose the step left. `had_time_of_impact` is set so the next step's contact floor
+/// matches a continuous hit. A fraction of 0 restores that sweep start, because the shapes
+/// already touch and the correction would move the body deeper. `fraction` must lie in `[0, 1)`.
+pub(crate) fn rewind_projected_body(body: &mut Body, fraction: f32) {
+    debug_assert!((0.0..1.0).contains(&fraction));
+    let (transform, center, q) = if fraction == 0.0 {
+        let q = body.rotation0;
+        let center = body.center0;
+        (Transform::new(center - q.rotate(body.local_center), q), center, q)
+    } else {
+        let base = body.center0;
+        let sweep = make_relative_sweep(body, base);
+        let q = nlerp(sweep.q1, sweep.q2, fraction);
+        let c = Vec3::lerp(sweep.c1, sweep.c2, fraction);
+        let origin = c - q.rotate(sweep.local_center);
+        (Transform::new(base + origin, q), base + c, q)
+    };
+    body.transform = transform;
+    body.center = center;
+    body.had_time_of_impact = true;
+    body.inv_inertia_world = body.world_inv_inertia_at(q);
+    let aabb = body
+        .shape
+        .geometry
+        .compute_aabb(transform)
+        .inflate(SPECULATIVE_DISTANCE);
+    body.shape.aabb = aabb;
+    if !body.shape.fat_aabb.contains(aabb) {
+        body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+    }
 }
 
 #[cfg(test)]

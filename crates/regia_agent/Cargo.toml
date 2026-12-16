@@ -73,6 +73,8 @@ regia_terrain = { workspace = true }
 # The meshlayers formats' fuzz targets (spec 121 § 9, ADR-8112); the terrain.* world-geometry methods later (W-28);
 # `stage_b` for `geometry.body_probe` (W-30, ADR-8323; the feature is additive and never changes compat bits).
 regia_world_geom = { workspace = true, features = ["stage_b"] }
+# The feel recording and tolerance formats' fuzz targets (ADR-14443); `feel.compare` and `feel.record` (ADR-14792).
+regia_feel = { workspace = true }
 regia_pick = { workspace = true }
 regia_matgraph = { workspace = true }
 # `procgen.*` (specs/62 § 9). `pipeline`: the agent is a dev tool (shipping builds leave it out), so it may
@@ -86,6 +88,8 @@ regia_fluid = { workspace = true, features = ["physics"] }
 # an offline tool, so it is opt-in and never in a shipped game.
 regia_pt = { workspace = true, optional = true }
 regia_asset = { workspace = true }
+# `update.status` / `update.check` read and drive a game's `Updates` resource (book/agents/update.md).
+regia_update = { workspace = true }
 regia_input = { workspace = true }
 regia_quick = { workspace = true }
 regia_net = { workspace = true, features = ["voice"] }
@@ -114,6 +118,8 @@ regia_phys_core = { workspace = true }
 # `bake_export`: the input hash of a level's bake (ADR-310) and the `.bake.ron` writer.
 blake3 = { workspace = true }
 ron = { workspace = true }
+# `web_bridge`: serves a browser game's development facade behind the agent endpoint (spec 141 § 10, ADR-11328).
+regia_web_bridge = { workspace = true }
 
 [dev-dependencies]
 # The `sim.tick_profile` dispatcher test builds a ManualClock profiler (ADR-8498).
@@ -124,6 +130,9 @@ regia_viewer_pack = { workspace = true, features = ["cook"] }
 # and, for `tests/dispatch_fuzz.rs` (ADR-538), the shared seed-stable mutators.
 regia_test_utils = { workspace = true }
 regia_macros = { workspace = true }
+# Signs the manifests `tests/update_methods.rs` serves; `semver` names the versions there.
+regia_update = { workspace = true, features = ["signing"] }
+semver = { workspace = true }
 # Writes cooked skeleton and clip fixtures for the `assets.skin_check` tests.
 postcard = { workspace = true }
 sim_bridge = { workspace = true }
@@ -140,7 +149,7 @@ uuid = { workspace = true }
 serde_json = { workspace = true }
 # Records real spans into a frame profiler for the `profiler.*` tests (ADR-2323).
 tracing-subscriber = { workspace = true }
-# `tests/audio_portal_sound.rs` cooks DO27's Switchbacks layout fixture (W-25, ADR-8416), and so
+# `tests/audio_portal_sound.rs` cooks a partner game's Switchbacks layout fixture (W-25, ADR-8416), and so
 # does the `terrain.*` dispatcher e2e (spec 121 § 12, ADR-8386); `fixtures` stays off production builds.
 regia_world_geom = { workspace = true, features = ["stage_b", "fixtures"] }
 # (wgpu is a normal dependency above: the tests also build `regia_render::hwrt` reports for the

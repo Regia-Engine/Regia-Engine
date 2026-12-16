@@ -851,6 +851,317 @@ fn snapshot(def: &VfxSystemDef, particles: &[Particle], origin: Vec3, time: f32)
     ProbeSnapshot { time, emitters }
 }
 
+/// Applies named scalar and color parameter overrides onto a copy of `def`, resolving
+/// `.vfx.ron` v9 [`crate::format::SystemModule::parameters`] and
+/// [`crate::format::SystemModule::param_bindings`].
+///
+/// Supported binding targets: `spawn.rate`, `spawn.count_scale`, `spawn.burst`, `init.size`,
+/// `init.lifetime`, `init.color`, `update.drag`, `update.gravity_y`, `render.alpha_scale`,
+/// `render.emissive`. Scalar values are clamped to the parameter's declared `range` when present.
+/// `spawn.burst` writes only a burst emitter. `init.lifetime` sets both ends of the lifetime range.
+#[must_use]
+pub fn apply_param_overrides(
+    def: &VfxSystemDef,
+    float_params: &std::collections::BTreeMap<String, f32>,
+    color_params: &std::collections::BTreeMap<String, [f32; 4]>,
+) -> VfxSystemDef {
+    if float_params.is_empty() && color_params.is_empty() {
+        return def.clone();
+    }
+    let mut out = def.clone();
+    for binding in &def.system.param_bindings {
+        let param_def = def.system.parameters.iter().find(|p| p.name == binding.param);
+        let float_val = float_params.get(&binding.param).copied().map(|v| {
+            if let Some(range) = param_def.and_then(|p| p.range) {
+                v.clamp(range.min, range.max)
+            } else {
+                v
+            }
+        });
+        let color_val = color_params.get(&binding.param).copied();
+        if float_val.is_none() && color_val.is_none() {
+            continue;
+        }
+        for emitter in &mut out.emitters {
+            if !binding.emitter.is_empty() && emitter.name != binding.emitter {
+                continue;
+            }
+            if let Some(v) = float_val
+                && v.is_finite()
+            {
+                match binding.target.as_str() {
+                    "spawn.rate" => {
+                        if let crate::format::SpawnMode::Rate(ref mut r) = emitter.spawn.mode {
+                            *r = v.max(0.0);
+                        }
+                    }
+                    "spawn.count_scale" => {
+                        emitter.spawn.count_scale = v.max(0.0);
+                    }
+                    "spawn.burst" => {
+                        if let crate::format::SpawnMode::Burst(ref mut count) = emitter.spawn.mode {
+                            *count = if v <= 0.0 {
+                                0
+                            } else if v >= u32::MAX as f32 {
+                                u32::MAX
+                            } else {
+                                v.round() as u32
+                            };
+                        }
+                    }
+                    "init.size" => {
+                        let s = v.max(1.0e-4);
+                        emitter.init.size = crate::format::RangeDef::from(s);
+                    }
+                    "init.lifetime" => {
+                        emitter.spawn.lifetime = crate::format::RangeDef::from(v.max(1.0e-4));
+                    }
+                    "update.drag" => {
+                        emitter.update.drag = v.max(0.0);
+                    }
+                    "update.gravity_y" => {
+                        emitter.update.gravity.1 = v;
+                    }
+                    "render.alpha_scale" => {
+                        emitter.render.alpha_scale = v.max(0.0);
+                    }
+                    "render.emissive" => {
+                        emitter.render.emissive = v.max(0.0);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(c) = color_val
+                && c.iter().all(|ch| ch.is_finite())
+                && binding.target == "init.color"
+            {
+                let hex = format!(
+                    "#{:02x}{:02x}{:02x}{:02x}",
+                    (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+                emitter.init.color = vec![ColorKey { t: 0.0, color: hex }];
+            }
+        }
+    }
+    out
+}
+
+/// Spawn attributes of one live particle, for checks that a field is read at birth or every step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleReadback {
+    /// Emitter index in the effect.
+    pub emitter: u32,
+    /// Age in seconds after the last step.
+    pub age: f32,
+    /// Size stored when the particle was born.
+    pub size: f32,
+    /// Velocity length after the last step.
+    pub speed: f32,
+}
+
+/// Step-by-step deterministic CPU particle simulator driven by fixed steps (ADR-14895).
+///
+/// Wraps the same seeded [`VfxInstance::schedule`] and kinematic integrator as [`probe_steps`],
+/// exposing exact live particle counts, state hashes and software-rasterized preview frames for
+/// sequence effect-track scrubbing and verification.
+pub struct DeterministicEffectSim {
+    run: ProbeRun,
+    settings: ProbeSettings,
+    steps: u64,
+}
+
+impl DeterministicEffectSim {
+    /// Creates a fresh deterministic simulation at step 0 with `settings`.
+    #[must_use]
+    pub fn new(def: &VfxSystemDef, settings: ProbeSettings, origin: Vec3, forward: Vec3) -> Self {
+        let mut run = ProbeRun::for_def(def, settings, origin, forward);
+        run.forces = true;
+        Self {
+            run,
+            settings,
+            steps: 0,
+        }
+    }
+
+    /// Advances the simulation by one fixed step (`settings.dt`).
+    pub fn step(&mut self, def: &VfxSystemDef, origin: Vec3, forward: Vec3) {
+        self.run.step(def, self.settings, origin, forward);
+        self.steps = self.steps.saturating_add(1);
+    }
+
+    /// Stops emitting new particles while letting existing live particles finish their lifetimes.
+    pub fn stop_spawning(&mut self) {
+        self.run.instance.stop();
+    }
+
+    /// `true` while emitters are still spawning particles.
+    #[must_use]
+    pub fn is_spawning(&self) -> bool {
+        self.run.instance.is_active()
+    }
+
+    /// Current simulated age in seconds.
+    #[must_use]
+    pub fn age(&self) -> f32 {
+        self.run.instance.age()
+    }
+
+    /// Number of fixed steps executed since creation.
+    #[must_use]
+    pub fn step_count(&self) -> u64 {
+        self.steps
+    }
+
+    /// Exact number of currently live particles across all emitters.
+    #[must_use]
+    pub fn live_particles(&self) -> u32 {
+        u32::try_from(self.run.particles.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Spawn attributes of every live particle. `size` is the size stored at birth, not the
+    /// over-life scale. `speed` is the velocity length after the last step.
+    #[must_use]
+    pub fn particle_readback(&self) -> Vec<ParticleReadback> {
+        self.run
+            .particles
+            .iter()
+            .map(|p| ParticleReadback {
+                emitter: u32::try_from(p.emitter).unwrap_or(u32::MAX),
+                age: p.age,
+                size: p.size,
+                speed: p.vel.length(),
+            })
+            .collect()
+    }
+
+    /// Deterministic FNV-1a 64-bit hash over live particle count and every live particle's exact
+    /// emitter, position, velocity, age, lifetime, size and base color.
+    #[must_use]
+    pub fn state_hash(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mix = |mut h: u64, bytes: &[u8]| -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            h
+        };
+        let norm = |v: f32| -> u32 { if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() } };
+        let mut h = mix(OFFSET, &(self.run.particles.len() as u64).to_le_bytes());
+        for p in &self.run.particles {
+            h = mix(h, &(p.emitter as u32).to_le_bytes());
+            for f in [
+                p.pos.x, p.pos.y, p.pos.z, p.vel.x, p.vel.y, p.vel.z, p.age, p.life, p.size, p.color[0],
+                p.color[1], p.color[2], p.color[3],
+            ] {
+                h = mix(h, &norm(f).to_le_bytes());
+            }
+        }
+        h
+    }
+
+    /// Evaluates every live particle's current drawn attributes (position, size, alpha, RGB).
+    #[must_use]
+    pub fn particles(&self, def: &VfxSystemDef) -> Vec<ProbeParticle> {
+        self.run
+            .particles
+            .iter()
+            .filter_map(|p| {
+                let emitter = def.emitters.get(p.emitter)?;
+                let u = &emitter.update;
+                let life = (p.age / p.life.max(1e-6)).clamp(0.0, 1.0);
+                let tint = lut_color(&u.color_over_life, life);
+                Some(ProbeParticle {
+                    emitter: p.emitter,
+                    position: p.pos,
+                    size: p.size * lut_scalar(&u.size_over_life, life, 1.0),
+                    alpha: p.color[3]
+                        * lut_scalar(&u.alpha_over_life, life, 1.0)
+                        * emitter.render.alpha_scale,
+                    rgb: [p.color[0] * tint[0], p.color[1] * tint[1], p.color[2] * tint[2]],
+                })
+            })
+            .collect()
+    }
+
+    /// Deterministically rasterizes the live particles into an RGBA8 buffer from camera `(eye,
+    /// target, fov_y)` so two runs with the same simulation state produce bit-identical images.
+    #[must_use]
+    pub fn render_rgba(
+        &self,
+        def: &VfxSystemDef,
+        width: u32,
+        height: u32,
+        eye: Vec3,
+        target: Vec3,
+        fov_y: f32,
+    ) -> Vec<u8> {
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let (chunks, _) = rgba.as_chunks_mut::<4>();
+        for px in chunks {
+            px[3] = 255;
+        }
+        let fwd = (target - eye).normalize_or_zero();
+        if fwd == Vec3::ZERO {
+            return rgba;
+        }
+        let up_hint = if fwd.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        let right = fwd.cross(up_hint).normalize_or_zero();
+        let up = right.cross(fwd).normalize_or_zero();
+        let f_y = 0.5 * h as f32 / (fov_y.clamp(0.1, 3.0) * 0.5).tan();
+        let cx = 0.5 * w as f32;
+        let cy = 0.5 * h as f32;
+        let particles = self.particles(def);
+        for p in &particles {
+            let rel = p.position - eye;
+            let z = rel.dot(fwd);
+            if z <= 0.05 {
+                continue;
+            }
+            let x = rel.dot(right);
+            let y = rel.dot(up);
+            let sx = cx + (x / z) * f_y;
+            let sy = cy - (y / z) * f_y;
+            let radius = ((p.size * 0.5 / z) * f_y).clamp(1.0, 64.0);
+            let min_x = (sx - radius).floor().max(0.0) as usize;
+            let max_x = (sx + radius).ceil().min((w - 1) as f32) as usize;
+            let min_y = (sy - radius).floor().max(0.0) as usize;
+            let max_y = (sy + radius).ceil().min((h - 1) as f32) as usize;
+            let r2 = radius * radius;
+            let a_base = p.alpha.clamp(0.0, 1.0);
+            if a_base <= 1e-4 {
+                continue;
+            }
+            for py in min_y..=max_y {
+                let dy = py as f32 + 0.5 - sy;
+                for px in min_x..=max_x {
+                    let dx = px as f32 + 0.5 - sx;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let falloff = (1.0 - (d2 / r2).sqrt()).clamp(0.0, 1.0);
+                    let alpha = (a_base * falloff).clamp(0.0, 1.0);
+                    let idx = (py * w + px) * 4;
+                    for c in 0..3 {
+                        let dst = f32::from(rgba[idx + c]) / 255.0;
+                        let src = p.rgb[c].clamp(0.0, 1.0);
+                        let blended = dst * (1.0 - alpha) + src * alpha;
+                        rgba[idx + c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+        rgba
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

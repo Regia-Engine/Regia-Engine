@@ -21,11 +21,13 @@
 //!   for the word: a built family can still have an unbuilt plan row (`lobby-keys` 2 → 3 and
 //!   `rules-ron`'s `allow_save` are proposed and not in the code), and `rig-graph` and
 //!   `modeling-document` keep the word for their design ADR beside an as-built status.
-//! * **Voxel** (catalog rows FI-30, SP-05). Spec 122's status stays a park-or-signature note
-//!   (O-VOXEL, ADR-10625 point 4). The note names the voxel-named code that exists (the cooked far
-//!   proxy, the HLOD volumes) so that "Nothing below is built" is read of the core, the
-//!   volume-mesh page documents the dual-contouring mesher and not a voxel core, and no voxel core
-//!   crate or frozen `voxel-field` format may appear before the signature or the park.
+//! * **Voxel** (catalog rows FI-30, SP-05). Spec 122's status is the park-or-signature note
+//!   (O-VOXEL, ADR-10625 point 4), now resolved by the signature that § 18 records. The note
+//!   names the voxel-named code that is not the core (the cooked far proxy, the HLOD volumes) and
+//!   says that only V-01, `crates/regia_voxel_core`, is built. The crate may exist only while
+//!   § 18 records a signature, no frozen `voxel-field` format may appear before V-02 registers it,
+//!   and the volume-mesh page documents the dual-contouring mesher and says the rest of spec 122
+//!   is not built.
 //!
 //! The tests read the tree as it is. Nothing here changes code, a format or an agent surface.
 
@@ -153,7 +155,7 @@ const MAC_ROWS: &[MacRow] = &[
     },
     MacRow {
         file: "docs/versions.md",
-        needle: "and the DO27 track remains separate.",
+        needle: "and the partner game track remains separate.",
         cites: PLATFORM_MACOS,
     },
     MacRow {
@@ -654,12 +656,12 @@ const SPEC_ROWS: &[SpecRow] = &[
         cites: &["crates/regia_editor/src/procgen/mod.rs"],
     },
     SpecRow {
-        file: "docs/specs/25-sim-bridge-and-do27.md",
+        file: "docs/specs/25-sim-bridge.md",
         needle: Some("| 10 | Deterministic sim kit |"),
         cites: &["crates/regia_detsim/src/lib.rs", "xtask/src/det_scan.rs"],
     },
     SpecRow {
-        file: "docs/specs/25-sim-bridge-and-do27.md",
+        file: "docs/specs/25-sim-bridge.md",
         needle: Some("| 11 | World geometry for the sim |"),
         cites: &["crates/regia_world_geom/src/lib.rs"],
     },
@@ -721,24 +723,41 @@ fn status_block(spec: &str) -> &str {
     &rest[..rest.find("\n\n").unwrap_or(rest.len())]
 }
 
-/// What is wrong with the voxel status note: it stays a park-or-signature note, it names the
-/// voxel-named code that exists, and no voxel core or frozen `voxel-field` format appears.
+/// The voxel core crate (spec 122 V-01); it may exist only once § 18 records a partner game's signature.
+const VOXEL_CORE: &str = "crates/regia_voxel_core";
+
+/// What is wrong with the voxel status note: it resolves the park-or-signature item by the
+/// signature § 18 records, it names the voxel-named code that is not the core, the core crate
+/// exists only with that signature, and no frozen `voxel-field` format appears.
 fn voxel_problems(root: &Path) -> Vec<String> {
     let spec = read(root, VOXEL_SPEC);
     let status = status_block(&spec);
     let mut problems = Vec::new();
-    for said in ["Status: proposed", "Nothing below is built"] {
+    for said in ["Status: proposed", "V-01 is built", "is not."] {
         if !status.contains(said) {
             problems.push(format!("{VOXEL_SPEC}: the status no longer says {said:?}"));
         }
     }
-    for said in ["O-VOXEL", "ADR-10625", "2026-12-12", "parked in writing"] {
+    for said in [
+        "O-VOXEL",
+        "ADR-10625",
+        "2026-12-12",
+        "signed on",
+        "not parked in writing",
+    ] {
         if !status.contains(said) {
             problems.push(format!(
-                "{VOXEL_SPEC}: the status is not a park-or-signature note, it lacks {said:?}"
+                "{VOXEL_SPEC}: the status does not resolve the park-or-signature note, it lacks {said:?}"
             ));
         }
     }
+    let signed = match one_line(&spec, VOXEL_SPEC, "**Sign-off record**") {
+        Ok(line) => line.contains("Signed:"),
+        Err(problem) => {
+            problems.push(problem);
+            false
+        }
+    };
     for path in VOXEL_BUILT {
         if !status.contains(path) {
             problems.push(format!("{VOXEL_SPEC}: the status does not name {path}"));
@@ -747,10 +766,19 @@ fn voxel_problems(root: &Path) -> Vec<String> {
             problems.push(format!("{path} is not a file in the tree"));
         }
     }
-    if root.join("crates/regia_voxel_core").exists() {
-        problems.push(
-            "crates/regia_voxel_core exists: no voxel core before O-VOXEL is signed or parked".to_owned(),
-        );
+    let core_built = root.join(VOXEL_CORE).join("Cargo.toml").is_file();
+    if core_built && !signed {
+        problems.push(format!(
+            "{VOXEL_CORE} exists but {VOXEL_SPEC} § 18 records no signature: no voxel core before O-VOXEL is signed"
+        ));
+    }
+    if !core_built {
+        problems.push(format!(
+            "{VOXEL_SPEC}: the status says V-01 is built, but {VOXEL_CORE} is not a crate in the tree"
+        ));
+    }
+    if !status.contains(&format!("`{VOXEL_CORE}`")) {
+        problems.push(format!("{VOXEL_SPEC}: the status does not name `{VOXEL_CORE}`"));
     }
     let hashes = read(root, FORMAT_HASHES);
     if hashes.contains("\"voxel-field\"") {
@@ -762,13 +790,13 @@ fn voxel_problems(root: &Path) -> Vec<String> {
     if !register.contains("name: \"voxel-field\"") {
         problems.push("docs/formats/proposed-formats.ron no longer lists `voxel-field`".to_owned());
     }
-    // The volume-mesh page documents the dual-contouring mesher, which is built, and says the
-    // voxel core is not; voxel terrain stays partial on that page until the core exists.
+    // The volume-mesh page documents the dual-contouring mesher, which is built, and says only
+    // the core crate of spec 122 is; voxel terrain stays partial on that page until the rest exists.
     let page = read(root, VOLUME_MESH_PAGE);
     for said in [
         "`regia_terrain::volume_mesh`",
         "`regia_voxel_core`",
-        "That crate is not in",
+        "The rest of spec 122 is not in",
     ] {
         if !page.contains(said) {
             problems.push(format!("{VOLUME_MESH_PAGE} no longer says {said:?}"));

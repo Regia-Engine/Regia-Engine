@@ -867,7 +867,21 @@ fn label(
 /// player start icons).
 #[must_use]
 pub fn overlays(world: &World, view: &ViewCamera, size: Vec2) -> Vec<OverlayShape> {
+    overlays_with_depth(world, view, size, None)
+}
+
+/// [`overlays`] for the shown state of the match-rules kind (VPD-05): with `depth`, an objective
+/// or a heat marker whose anchor (flag base, top center of a hill or zone, heat position) a nearer
+/// surface covers is left out whole.
+#[must_use]
+pub fn overlays_with_depth(
+    world: &World,
+    view: &ViewCamera,
+    size: Vec2,
+    depth: Option<&crate::overlays::OverlayDepth>,
+) -> Vec<OverlayShape> {
     let _span = tracing::trace_span!(target: "regia_editor", "match_rules_overlay").entered();
+    let covered = |anchor: Vec3| depth.is_some_and(|d| d.covers_point(view, size, anchor, None));
     let mut out = Vec::new();
     let state = world.get_resource::<MatchPlayState>();
     let live = state.and_then(|s| s.live.as_ref());
@@ -885,6 +899,9 @@ pub fn overlays(world: &World, view: &ViewCamera, size: Vec2) -> Vec<OverlayShap
         match objective.kind {
             ObjectiveKind::Flag => {
                 let base = Vec3::from_array(objective.base_position);
+                if covered(base) {
+                    continue;
+                }
                 let color = tint(objective.team_id);
                 let (u, v) = (Vec3::X * radius, Vec3::Z * radius);
                 crate::overlays::push_world_circle(&mut out, view, size, base, u, v, color);
@@ -942,12 +959,15 @@ pub fn overlays(world: &World, view: &ViewCamera, size: Vec2) -> Vec<OverlayShap
                     continue;
                 };
                 let (min, max) = (Vec3::from_array(volume.min), Vec3::from_array(volume.max));
+                let center = Vec3::new((min.x + max.x) * 0.5, max.y, (min.z + max.z) * 0.5);
+                if covered(center) {
+                    continue;
+                }
                 let owner = objective.zone.map_or(0, |z| z.owner);
                 let color = tint(owner);
                 for (a, b) in box_edges(min, max) {
                     crate::overlays::push_line(&mut out, view, size, a, b, color);
                 }
-                let center = Vec3::new((min.x + max.x) * 0.5, max.y, (min.z + max.z) * 0.5);
                 let mut text = format!("{} {}", objective.kind.as_str(), objective.entity_id);
                 if let Some(zone) = objective.zone {
                     let ring = ((max.x - min.x).min(max.z - min.z) * 0.5).max(0.25);
@@ -980,6 +1000,9 @@ pub fn overlays(world: &World, view: &ViewCamera, size: Vec2) -> Vec<OverlayShap
             scores.iter().copied().max().unwrap_or(0),
         );
         for heat in &live.heat {
+            if covered(heat.position) {
+                continue;
+            }
             let color = if heat.eligible {
                 // In i128: a saturating `Scored` weight makes legal scores of i64::MIN and
                 // i64::MAX, whose span does not fit an i64.

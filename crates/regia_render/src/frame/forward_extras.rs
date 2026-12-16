@@ -43,8 +43,8 @@ impl PipelineKey {
 
 impl FrameRenderer {
     /// How this renderer composes the forward shader's per-frame blocks: the process's mode
-    /// ([`crate::forward_variants::forward_variant_mode`]: per frame on Adreno) unless
-    /// [`Self::set_forward_variant_mode`] set one.
+    /// ([`crate::forward_variants::forward_variant_mode`]: per frame, full with
+    /// `REGIA_FORWARD_VARIANTS=0`) unless [`Self::set_forward_variant_mode`] set one.
     #[must_use]
     pub fn forward_variant_mode(&self) -> ForwardVariantMode {
         self.forward_variant_override
@@ -71,15 +71,21 @@ impl FrameRenderer {
     }
 
     /// The blocks the renderer's current state uses (`baked_lit`: the baked volume lights the
-    /// frame).
-    fn forward_extras_used(&self, baked_lit: bool) -> ForwardExtras {
+    /// frame; `pane_trace`: reflection occlusion is on).
+    fn forward_extras_used_with(&self, baked_lit: bool, pane_trace: bool) -> ForwardExtras {
         crate::frame_extras(&FrameExtrasInputs {
             view_mode: self.uploaded_view_mode(),
             far_band: far_band_of(&self.mesh_occluder_block),
             mesh_occluders: self.mesh_occluder_block.header[0] > 0.5,
             baked_volume: baked_lit && self.baked_gi.shading_buffers().is_some(),
-            pane_trace: self.forward_pane_trace,
+            pane_trace,
         })
+    }
+
+    /// The blocks the renderer's current state uses (`baked_lit`: the baked volume lights the
+    /// frame), using the last frame's reflection-occlusion bit (`false` before any frame).
+    fn forward_extras_used(&self, baked_lit: bool) -> ForwardExtras {
+        self.forward_extras_used_with(baked_lit, self.forward_pane_trace.unwrap_or(false))
     }
 
     /// The blocks a keyed forward pipeline composes for a frame using `used`. On Adreno a set
@@ -97,8 +103,8 @@ impl FrameRenderer {
     /// The frame's pick (recorded for [`Self::forward_variants_report`]); `pane_trace`: the frame
     /// has reflection occlusion on (its panes trace their reflection).
     pub(super) fn select_forward_extras(&mut self, baked_lit: bool, pane_trace: bool) -> ForwardExtras {
-        self.forward_pane_trace = pane_trace;
-        let used = self.forward_extras_used(baked_lit);
+        self.forward_pane_trace = Some(pane_trace);
+        let used = self.forward_extras_used_with(baked_lit, pane_trace);
         let composed = self.keyed_forward_extras(used);
         self.forward_extras_last = (used, composed);
         composed
@@ -108,6 +114,28 @@ impl FrameRenderer {
     /// pipelines ahead of it.
     pub(super) fn forward_extras_next(&self) -> ForwardExtras {
         self.keyed_forward_extras(self.forward_extras_used(self.baked_gi.shading_buffers().is_some()))
+    }
+
+    /// Every per-frame block set the next frame may compose from the current state, for prewarms
+    /// that may run before the first frame has reported `scene.quality.reflection_occlusion`.
+    /// Once a frame has rendered (`forward_pane_trace` is `Some`), returns only that frame's
+    /// reflection-occlusion state; before any frame, derives both `false` and `true` through the
+    /// same selection path as [`Self::select_forward_extras`] and deduplicates them.
+    pub(super) fn prewarm_forward_extras(&self) -> Vec<ForwardExtras> {
+        let baked_lit = self.baked_gi.shading_buffers().is_some();
+        let pane_values: &[bool] = match self.forward_pane_trace {
+            Some(true) => &[true],
+            Some(false) => &[false],
+            None => &[false, true],
+        };
+        let mut out = Vec::with_capacity(pane_values.len());
+        for &pane_trace in pane_values {
+            let composed = self.keyed_forward_extras(self.forward_extras_used_with(baked_lit, pane_trace));
+            if !out.contains(&composed) {
+                out.push(composed);
+            }
+        }
+        out
     }
 
     /// The per-frame forward variants: the mode, the last frame's blocks and the forward
@@ -166,6 +194,41 @@ mod probe_capture_selection {
             ForwardExtras::EXTRA_LIGHTS,
             "probe capture uploads view_mode.x = 0, so DEBUG_VIEWS is off and EXTRA_LIGHTS stays; \
              got {face:?}"
+        );
+    }
+
+    #[test]
+    fn prewarm_forward_extras_covers_both_pane_trace_states_before_first_frame() {
+        let mut renderer = FrameRenderer::new();
+        renderer.set_forward_variant_mode(Some(crate::ForwardVariantMode::PerFrame));
+        assert_eq!(
+            renderer.prewarm_forward_extras(),
+            vec![ForwardExtras::NONE, ForwardExtras::PANE_TRACE],
+            "before the first frame, prewarm covers both reflection_occlusion states"
+        );
+
+        let drawn = renderer.select_forward_extras(false, true);
+        assert_eq!(drawn, ForwardExtras::PANE_TRACE);
+        assert_eq!(
+            renderer.prewarm_forward_extras(),
+            vec![ForwardExtras::PANE_TRACE],
+            "after a frame with reflection_occlusion on, prewarm narrows to its state"
+        );
+
+        let drawn = renderer.select_forward_extras(false, false);
+        assert_eq!(drawn, ForwardExtras::NONE);
+        assert_eq!(
+            renderer.prewarm_forward_extras(),
+            vec![ForwardExtras::NONE],
+            "after a frame with reflection_occlusion off, prewarm narrows to its state"
+        );
+
+        let mut full = FrameRenderer::new();
+        full.set_forward_variant_mode(Some(crate::ForwardVariantMode::Full));
+        assert_eq!(
+            full.prewarm_forward_extras(),
+            vec![ForwardExtras::ALL],
+            "full mode deduplicates both pane-trace states to ALL"
         );
     }
 }

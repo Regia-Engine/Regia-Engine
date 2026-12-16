@@ -3,7 +3,7 @@
 Before a large map is baked ([Baking GI from meshes](baked-gi-bake.md)), check what its probe layout will cost:
 how many probes, how big the `.fgiv` volume will be, whether the unsplit volume fits one portable binding, how many
 rays the bake starts, and how much memory it needs. The `bake_sizing` tool answers these on a synthetic stand-in
-for a large DO27 map, with no DO27 content. It also runs a timed bake of the same level on a GPU. Design: ADR-1099.
+for a large partner map, with no partner content. It also runs a timed bake of the same level on a GPU. Design: ADR-1099.
 Numbers and the recommended layout for Bore-Twelve-sized maps: `docs/research/bake-sizing-bore-twelve.md`.
 
 ## Commands

@@ -270,9 +270,10 @@ fn po019_terrain_create_plus_open_world_draws_in_viewport() {
 
     // Camera above the center of the terrain looking straight down at it, with grid/proxies off.
     let mut layout = ViewportLayout::default();
-    layout.show.grid = false;
-    layout.show.proxies = false;
-    layout.show.icons = false;
+    let show = &mut layout.display_mut(0).show;
+    show.grid = false;
+    show.proxies = false;
+    show.icons = false;
     layout.game_view = true;
     world.insert_resource(layout);
     let camera = EditorCamera {

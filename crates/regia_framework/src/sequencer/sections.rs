@@ -32,8 +32,8 @@
 //! ```
 
 use super::asset::{
-    AudioSection, AudioSpatial, Channel, ClipSection, MAX_SECTIONS, SubRepeat, SubSection, TimeScaleMode,
-    Track, VideoSection, VideoTarget,
+    AudioSection, AudioSpatial, Channel, ClipSection, EffectSection, MAX_SECTIONS, SubRepeat, SubSection,
+    TimeScaleMode, Track, VideoSection, VideoTarget,
 };
 use super::edit::EditError;
 
@@ -48,10 +48,12 @@ pub enum Section {
     Sub(SubSection),
     /// A video section (v4).
     Video(VideoSection),
+    /// A particle-effect section (v7, ADR-14432, ADR-14895).
+    Effect(EffectSection),
 }
 
 impl Section {
-    /// The channel kind this section belongs to (`Clip`, `Audio`, `Sub` or `Video`).
+    /// The channel kind this section belongs to (`Clip`, `Audio`, `Sub`, `Video` or `Effect`).
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -59,6 +61,7 @@ impl Section {
             Self::Audio(_) => "Audio",
             Self::Sub(_) => "Sub",
             Self::Video(_) => "Video",
+            Self::Effect(_) => "Effect",
         }
     }
 }
@@ -220,6 +223,32 @@ pub enum SectionEdit {
         /// Wrap instead of holding the last frame.
         looping: bool,
     },
+    /// Pin an explicit deterministic seed on an effect section (`0` derives the seed from the
+    /// section's stable identifier, ADR-14895).
+    EffectSeed {
+        /// Section index.
+        index: usize,
+        /// Explicit seed, or `0` to derive from section identity.
+        seed: u64,
+    },
+    /// Set (`Some`) or clear (`None`) a scalar parameter override on an effect section.
+    EffectFloatParam {
+        /// Section index.
+        index: usize,
+        /// Declared effect parameter name.
+        name: String,
+        /// Override value, or `None` to remove.
+        value: Option<f32>,
+    },
+    /// Set (`Some`) or clear (`None`) a linear RGBA color parameter override on an effect section.
+    EffectColorParam {
+        /// Section index.
+        index: usize,
+        /// Declared effect parameter name.
+        name: String,
+        /// Override RGBA value, or `None` to remove.
+        value: Option<[f32; 4]>,
+    },
 }
 
 fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, EditError> {
@@ -227,6 +256,25 @@ fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, EditEr
         code,
         message: message.into(),
     })
+}
+
+/// Refuses overlapping sections on an effect track (two sections whose `[start, end)` spans
+/// intersect). Touching endpoints (`a.end == b.start`) are allowed.
+fn check_effect_overlap(sections: &[EffectSection]) -> Result<(), EditError> {
+    for (i, a) in sections.iter().enumerate() {
+        for (j, b) in sections.iter().enumerate().skip(i + 1) {
+            if a.start < b.end && b.start < a.end {
+                return refuse(
+                    "seq_section_overlap",
+                    format!(
+                        "effect sections {i} ({}..{}) and {j} ({}..{}) overlap on the same track",
+                        a.start, a.end, b.start, b.end
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The timing fields every section kind shares, borrowed mutably.
@@ -278,6 +326,14 @@ fn timing_of(channel: &mut Channel, index: usize) -> Option<Timing<'_>> {
             scale: 1.0,
             ramps: None,
         }),
+        Channel::Effect(s) => s.get_mut(index).map(|s| Timing {
+            start: &mut s.start,
+            end: &mut s.end,
+            offset: &mut s.offset,
+            speed: None,
+            scale: 1.0,
+            ramps: None,
+        }),
         Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => None,
     }
 }
@@ -314,6 +370,9 @@ pub fn apply_section_edit(channel: &mut Channel, edit: SectionEdit) -> Result<Op
     }
     let mut edited = channel.clone();
     let selected = edit_sections(&mut edited, edit)?;
+    if let Channel::Effect(ref sections) = edited {
+        check_effect_overlap(sections)?;
+    }
     // The format's own rules, on a stand-in track (the target only has to be non-empty).
     let check = Track {
         name: "section".into(),
@@ -322,6 +381,9 @@ pub fn apply_section_edit(channel: &mut Channel, edit: SectionEdit) -> Result<Op
         keys: edited,
         enabled: true,
         locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
     };
     if let Err(e) = check.validate() {
         return refuse("seq_section_out_of_range", e.to_string());
@@ -371,6 +433,7 @@ fn edit_sections(channel: &mut Channel, edit: SectionEdit) -> Result<Option<usiz
                 (Channel::Audio(list), Section::Audio(s)) => list.push(s),
                 (Channel::Sub(list), Section::Sub(s)) => list.push(s),
                 (Channel::Video(list), Section::Video(s)) => list.push(s),
+                (Channel::Effect(list), Section::Effect(s)) => list.push(s),
                 (other, _) => {
                     return refuse(
                         "seq_section_wrong_kind",
@@ -405,6 +468,13 @@ fn edit_sections(channel: &mut Channel, edit: SectionEdit) -> Result<Option<usiz
                     (s.end, s.start) = (start + (s.end - s.start), start);
                     list.push(s);
                 }
+                Channel::Effect(list) => {
+                    let mut s = list[index].clone();
+                    (s.end, s.start) = (start + (s.end - s.start), start);
+                    // Reset seed to 0 so the copy derives a distinct seed from its new identifier.
+                    s.seed = 0;
+                    list.push(s);
+                }
                 Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => {}
             }
             Ok(Some(len))
@@ -428,6 +498,9 @@ fn edit_sections(channel: &mut Channel, edit: SectionEdit) -> Result<Option<usiz
                     list.remove(index);
                 }
                 Channel::Video(list) => {
+                    list.remove(index);
+                }
+                Channel::Effect(list) => {
                     list.remove(index);
                 }
                 Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => {}
@@ -459,6 +532,7 @@ fn edit_sections(channel: &mut Channel, edit: SectionEdit) -> Result<Option<usiz
                 Channel::Audio(list) => list[index].sound = name,
                 Channel::Sub(list) => list[index].sequence = name,
                 Channel::Video(list) => list[index].video = name,
+                Channel::Effect(list) => list[index].effect = name,
                 Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => {}
             }
             Ok(Some(index))
@@ -526,6 +600,68 @@ fn edit_sections(channel: &mut Channel, edit: SectionEdit) -> Result<Option<usiz
                 );
             };
             list[index].looping = looping;
+            Ok(Some(index))
+        }
+        SectionEdit::EffectSeed { index, seed } => {
+            check_index(index)?;
+            let Channel::Effect(list) = channel else {
+                return refuse("seq_section_wrong_kind", "only an effect section has a seed");
+            };
+            list[index].seed = seed;
+            Ok(Some(index))
+        }
+        SectionEdit::EffectFloatParam { index, name, value } => {
+            check_index(index)?;
+            let Channel::Effect(list) = channel else {
+                return refuse(
+                    "seq_section_wrong_kind",
+                    "only an effect section has effect parameter overrides",
+                );
+            };
+            if name.trim().is_empty() {
+                return refuse("seq_section_out_of_range", "parameter name must not be empty");
+            }
+            match value {
+                Some(v) => {
+                    if !v.is_finite() {
+                        return refuse(
+                            "seq_section_out_of_range",
+                            format!("parameter `{name}` value {v} must be finite"),
+                        );
+                    }
+                    list[index].float_params.insert(name, v);
+                }
+                None => {
+                    list[index].float_params.remove(&name);
+                }
+            }
+            Ok(Some(index))
+        }
+        SectionEdit::EffectColorParam { index, name, value } => {
+            check_index(index)?;
+            let Channel::Effect(list) = channel else {
+                return refuse(
+                    "seq_section_wrong_kind",
+                    "only an effect section has effect parameter overrides",
+                );
+            };
+            if name.trim().is_empty() {
+                return refuse("seq_section_out_of_range", "parameter name must not be empty");
+            }
+            match value {
+                Some(c) => {
+                    if !c.iter().all(|ch| ch.is_finite()) {
+                        return refuse(
+                            "seq_section_out_of_range",
+                            format!("color parameter `{name}` components must be finite"),
+                        );
+                    }
+                    list[index].color_params.insert(name, c);
+                }
+                None => {
+                    list[index].color_params.remove(&name);
+                }
+            }
             Ok(Some(index))
         }
         SectionEdit::SubBinding { index, from, to } => {
@@ -655,6 +791,9 @@ fn edit_timing(
         | SectionEdit::Repeat { .. }
         | SectionEdit::VideoTarget { .. }
         | SectionEdit::VideoLoop { .. }
+        | SectionEdit::EffectSeed { .. }
+        | SectionEdit::EffectFloatParam { .. }
+        | SectionEdit::EffectColorParam { .. }
         | SectionEdit::SubBinding { .. } => {}
     }
     if let Some((r, f)) = ramps {
@@ -687,6 +826,11 @@ pub fn section_spans(channel: &Channel) -> Option<Vec<SectionSpan>> {
             .iter()
             .enumerate()
             .map(|(index, s)| span(index, s.start, s.end, &s.video, 0.0, 0.0))
+            .collect(),
+        Channel::Effect(list) => list
+            .iter()
+            .enumerate()
+            .map(|(index, s)| span(index, s.start, s.end, &s.effect, 0.0, 0.0))
             .collect(),
         Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Event(_) => return None,
     };

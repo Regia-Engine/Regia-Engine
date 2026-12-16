@@ -12,7 +12,7 @@ report, and how an agent scores the same rows on a live frame through `seeing.re
 ## What the suite measures
 
 The suite is `crates/regia_pt/tests/spec27_calibration.rs`. Every test in it is `#[ignore]`d, so the merge gate
-does not run it. The scenes are built in the file or taken from `regia_test_utils`, with no fetched or DO27
+does not run it. The scenes are built in the file or taken from `regia_test_utils`, with no fetched or partner
 content.
 
 The real-time frame has no AOVs, so the suite isolates each technique with two frames that differ only in that

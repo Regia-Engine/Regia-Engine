@@ -62,6 +62,15 @@ pub enum DebugViewMode {
     /// What occludes the image-based light: red = diffuse visibility, green = specular visibility,
     /// blue = the share of the image the ground plane replaced ([`crate::EnvGroundPlane`]).
     ImageLightOcclusion,
+    /// Only the image-based light's diffuse term: `diffuse · irradiance · diffuse occlusion`,
+    /// without the specular reflection, the sun, the local lights and emission. Scene-referred
+    /// (radiance), so it sums with [`Self::SpecularIbl`] to [`Self::ImageLight`] before exposure.
+    DiffuseIbl,
+    /// Only the image-based light's specular term: the prefiltered reflection and the enclosure
+    /// bounce with their occlusion, without the diffuse irradiance, the sun, the local lights and
+    /// emission. Scene-referred (radiance), so it sums with [`Self::DiffuseIbl`] to
+    /// [`Self::ImageLight`] before exposure.
+    SpecularIbl,
     /// Lightmap density: a checker with one cell per lightmap texel, coloured by the entry's density
     /// scale (`specs/lightmaps.md` § 3; [`crate::lightmap_debug`], ADR-2656).
     LightmapDensity,

@@ -270,7 +270,11 @@ impl Fold<'_> {
                 );
                 self.neutral(name, mixed)
             }
-            Node::Call { .. } | Node::Input(_) => self.neutral(name, Value::splat(0.0)),
+            Node::SharedParam { ty, .. } => self.neutral(name, Value::new([0.0; 4], ty.width())),
+            Node::NamedRerouteDecl { input, .. } => e(self, input),
+            Node::Call { .. } | Node::Input(_) | Node::NamedRerouteUse(_) => {
+                self.neutral(name, Value::splat(0.0))
+            }
         }
     }
 

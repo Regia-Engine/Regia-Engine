@@ -588,6 +588,11 @@ pub enum NewAssetKind {
     /// An empty `.logic.ron` logic graph at format v1: no rules, locals or world boards; the bytes
     /// the Logic Graph panel saves for an empty graph (spec 102 § 6).
     LogicGraph,
+    /// An empty `.matparams.ron` shared material values set (scalars and colors many materials read).
+    SharedMaterialValues,
+    /// A `.matlayer.ron` layer asset named after the file: a `tint` color and a `roughness` value
+    /// wired to its surface, ready to stack in a material (spec 80 § 14, ADR-15152).
+    MaterialLayer,
 }
 
 impl NewAssetKind {
@@ -626,11 +631,13 @@ impl NewAssetKind {
             Self::MotionDatabase => "motion_database",
             Self::Biome => "biome",
             Self::LogicGraph => "logic_graph",
+            Self::SharedMaterialValues => "shared_material_values",
+            Self::MaterialLayer => "material_layer",
         }
     }
 
     /// Every kind, in the Content Browser's New menu order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::Material,
         Self::Prefab,
         Self::Level,
@@ -662,6 +669,8 @@ impl NewAssetKind {
         Self::MotionDatabase,
         Self::Biome,
         Self::LogicGraph,
+        Self::SharedMaterialValues,
+        Self::MaterialLayer,
         Self::Folder,
     ];
 
@@ -700,6 +709,8 @@ impl NewAssetKind {
             Self::MotionDatabase => "Motion database",
             Self::Biome => "Biome",
             Self::LogicGraph => "Logic graph",
+            Self::SharedMaterialValues => "Shared material values",
+            Self::MaterialLayer => "Material layer",
         }
     }
 
@@ -741,11 +752,13 @@ impl NewAssetKind {
             "motion_database" => Ok(Self::MotionDatabase),
             "biome" => Ok(Self::Biome),
             "logic_graph" => Ok(Self::LogicGraph),
+            "shared_material_values" => Ok(Self::SharedMaterialValues),
+            "material_layer" => Ok(Self::MaterialLayer),
             other => Err(format!(
                 "unknown asset kind {other:?} (material, prefab, level, anim_graph, sound_cue, ui_layout, \
                  data_asset, folder, material_graph, material_function, sequence, shot_list, attribute_set, effect, ability, material_instance, \
                  procgen_graph, vfx_system, conversation, curve_table, chooser, data_table, montage, cloth, soft_body, camera, smart_object, \
-                 tilemap, motion_database, biome, logic_graph)"
+                 tilemap, motion_database, biome, logic_graph, shared_material_values, material_layer)"
             )),
         }
     }
@@ -785,6 +798,8 @@ impl NewAssetKind {
             Self::MotionDatabase => Some(crate::mm_db_editor::MOTIONDB_EXTENSION),
             Self::Biome => Some("biome.ron"),
             Self::LogicGraph => Some("logic.ron"),
+            Self::SharedMaterialValues => Some("matparams.ron"),
+            Self::MaterialLayer => Some("matlayer.ron"),
         }
     }
 }
@@ -898,10 +913,13 @@ pub fn create_asset(project_root: &Path, kind: NewAssetKind, path: &str) -> Resu
             let function = regia_matgraph::MaterialFunction {
                 format_version: regia_matgraph::MATFUNC_FORMAT_VERSION,
                 name: stem,
-                inputs: vec![regia_matgraph::FunctionInput {
-                    name: "x".into(),
-                    ty: regia_matgraph::ValueType::Vec3,
-                }],
+                category: String::new(),
+                description: String::new(),
+                expose_to_library: false,
+                inputs: vec![regia_matgraph::FunctionInput::new(
+                    "x",
+                    regia_matgraph::ValueType::Vec3,
+                )],
                 nodes: BTreeMap::from([("x".to_string(), regia_matgraph::Node::Input("x".into()))]),
                 outputs: BTreeMap::from([("out".to_string(), "x".to_string())]),
             };
@@ -975,8 +993,41 @@ pub fn create_asset(project_root: &Path, kind: NewAssetKind, path: &str) -> Resu
                 .map_err(|e| format!("logic graph serialize: {e}"))?;
             write_text(&full, &text)?;
         }
+        NewAssetKind::SharedMaterialValues => {
+            let text = regia_matgraph::MaterialParamSet::new(stem)
+                .to_ron()
+                .map_err(|e| format!("shared material values serialize: {e}"))?;
+            write_text(&full, &text)?;
+        }
+        NewAssetKind::MaterialLayer => write_text(&full, &new_material_layer_text(&stem)?)?,
     }
     Ok(format!("assets/{rel}"))
+}
+
+/// The text of a new `.matlayer.ron` named `stem`: a `tint` color and a `roughness` value wired to
+/// its base color and roughness, so the layer composes (a layer with no wired output does not).
+///
+/// # Errors
+///
+/// The layer cannot be serialized.
+pub fn new_material_layer_text(stem: &str) -> Result<String, String> {
+    use regia_matgraph::{MaterialLayer, Node, ParamDecl, ParamValue};
+    let mut layer = MaterialLayer::new(stem);
+    layer
+        .params
+        .push(ParamDecl::new("tint", ParamValue::Color([0.8, 0.8, 0.8])));
+    layer
+        .params
+        .push(ParamDecl::new("roughness", ParamValue::Float(0.5)));
+    layer.nodes.insert("tint".into(), Node::Param("tint".into()));
+    layer
+        .nodes
+        .insert("roughness".into(), Node::Param("roughness".into()));
+    layer.output.base_color = Some("tint".into());
+    layer.output.roughness = Some("roughness".into());
+    layer
+        .to_ron()
+        .map_err(|e| format!("material layer serialize: {e}"))
 }
 
 /// The text of a new procgen graph, VFX system, conversation, curve table, chooser or data table, at
@@ -1731,6 +1782,8 @@ pub fn content_browser_panel(
         if response.has_focus() {
             search_candidates = crate::asset_search::active_completions(ui.ctx(), response.id, &state.search);
         }
+        let search_instance = crate::panel_instances::drawing_instance(world);
+        crate::panel_instances::set_content_search(world, search_instance, &state.search);
         ui.separator();
         // A running import locks Import…, so a second click cannot replace (and orphan) it (ADR-8705).
         let importing = world
@@ -1874,6 +1927,7 @@ pub fn content_browser_panel(
         }
         ui.separator();
         filter_menu(ui, world, &state.search);
+        crate::content_columns::toolbar_controls(ui, world, state, view.grid);
         crate::content_favorites::settings_menu(ui, world, state);
         // The browser's status line goes to the notification center (LAY-03).
         if let Some(toast) = state.toast.take() {
@@ -1906,14 +1960,35 @@ pub fn content_browser_panel(
 
     // The cached index (scanned once, re-checked against folder times once a second) instead
     // of two full tree walks per frame.
+    let instance = crate::panel_instances::drawing_instance(world);
+    crate::content_columns::ensure_settings(world, state.project_root.as_deref());
+    crate::content_columns::snapshot_instance_prefs(world, instance);
+    let prefs = crate::content_columns::prefs_for(world, instance);
     let collection = world
         .get_resource::<crate::content_favorites::ContentNav>()
         .and_then(|nav| nav.collection.clone());
-    let (folders, visible) = match &collection {
+    let (folders, visible_raw) = match &collection {
         // A collection lists its members instead of a folder (ADR-7759).
         Some(name) => crate::content_collections::panel_view(world, state, name),
-        None => crate::content_index::panel_view(world, state),
+        None => crate::content_index::panel_view_with_flat(world, state, prefs.flat_view),
     };
+    let generation = world
+        .get_resource::<crate::content_index::ContentIndex>()
+        .map_or(0, |index| index.generation);
+    let mut row_facts = world
+        .remove_resource::<crate::content_columns::RowFactsCache>()
+        .unwrap_or_default();
+    row_facts.defer_reads = true;
+    if prefs.needs_disk_facts(view_before.grid) {
+        row_facts.ensure_paths(state.project_root.as_deref(), generation, &visible_raw);
+    } else {
+        row_facts.begin(state.project_root.as_deref(), generation);
+    }
+    if row_facts.pending() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let visible = crate::content_columns::sort_rows(&visible_raw, &prefs, &row_facts, world);
     let full_search = world
         .get_resource::<crate::content_index::ContentFilter>()
         .map_or_else(
@@ -1953,23 +2028,30 @@ pub fn content_browser_panel(
     };
 
     // Each Content Browser instance has its own folder pane (P-003; the plain id for the first).
-    egui::Panel::left(crate::panel_instances::scoped_id(world, "content-folders"))
-        .resizable(true)
-        .default_size(200.0)
-        .show(ui, |ui| {
-            crate::content_library::folder_root(ui, world, state);
-            crate::content_index::engine_root_pane(ui, world, state);
-            // Favorites, collections and the collapsible folder tree (ADR-7759); the folder row under
-            // the pointer is the target of an OS file drop (3222).
-            if let Some(folder) = crate::content_favorites::folder_pane(ui, world, state, &folders) {
-                drop_folder = Some(folder);
-            }
-        });
+    // Flat view hides the folder tree so the asset list takes the full width (AST-13, ADR-13687).
+    if !prefs.flat_view {
+        egui::Panel::left(crate::panel_instances::scoped_id(world, "content-folders"))
+            .resizable(true)
+            .default_size(200.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(crate::panel_instances::scoped_id(world, "content-folders-scroll"))
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        crate::content_library::folder_root(ui, world, state);
+                        crate::content_index::engine_root_pane(ui, world, state);
+                        // Favorites, collections and the collapsible folder tree (ADR-7759); the folder row under
+                        // the pointer is the target of an OS file drop (3222).
+                        if let Some(folder) =
+                            crate::content_favorites::folder_pane(ui, world, state, &folders)
+                        {
+                            drop_folder = Some(folder);
+                        }
+                    });
+            });
+    }
 
     // Provenance and review badges (ADR-2428), read once per index generation for the rows on screen.
-    let generation = world
-        .get_resource::<crate::content_index::ContentIndex>()
-        .map_or(0, |index| index.generation);
     let mut badges = world
         .remove_resource::<crate::content_provenance::ProvenanceBadges>()
         .unwrap_or_default();
@@ -2128,46 +2210,199 @@ pub fn content_browser_panel(
             );
             return;
         }
+        // Sticky column headers and the rows share one horizontal scroll. The Name column
+        // stays at least its minimum; a narrow dock scrolls Kind through Triangles into view
+        // instead of clipping them (AST-03, ADR-13687).
+        // Columns and badges extensions registered (ADR-14939).
+        let ext = crate::extension::browser::BrowserFrame::begin(world, instance);
+        let layout = crate::content_columns::list_column_layout_with(
+            ui,
+            &prefs,
+            ext.shown_width(ui.spacing().item_spacing.x),
+        );
+        let header_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
+        let hscroll_id = ui.id().with("content-list-hscroll");
+        let h_off = ui.ctx().data(|d| d.get_temp::<f32>(hscroll_id)).unwrap_or(0.0);
+        let header_out = egui::ScrollArea::horizontal()
+            .id_salt("content-list-header-h")
+            .max_width(header_w)
+            .horizontal_scroll_offset(h_off)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.set_min_width(layout.content_w);
+                crate::content_columns::list_header_row_with(
+                    ui,
+                    world,
+                    state.project_root.as_deref(),
+                    layout.name_w,
+                    &ext,
+                );
+            });
+        ui.separator();
         // Only the rows in view are laid out (a folder of thousands of assets stays cheap).
         let row_height = ui.spacing().interact_size.y;
         let offset_id = ui.id().with("content-list-offset");
         let keyed_row = keyed.and_then(|path| visible.iter().position(|(p, _)| *p == path));
-        let scroll = keep_in_view(ui, keyed_row, row_height + ui.spacing().item_spacing.y, offset_id);
+        let scroll = keep_in_view(ui, keyed_row, row_height + ui.spacing().item_spacing.y, offset_id)
+            .auto_shrink([false, false])
+            .hscroll(true)
+            .horizontal_scroll_offset(header_out.state.offset.x);
+        // A floating horizontal scroll bar senses clicks and drags over a strip at the bottom of
+        // the area, drawn on top of the rows. When the columns overflow, a blank bottom margin as
+        // tall as that strip keeps the last row clear of it, so a click anywhere on the last row
+        // (a short folder, or a long one scrolled to the end) reaches the row.
+        let bar = ui.spacing().scroll;
+        let scroll = if bar.floating && layout.content_w > header_w {
+            let mut margin = bar.content_margin;
+            let strip = (bar.bar_width + bar.bar_outer_margin).ceil() as i8;
+            margin.bottom = margin.bottom.saturating_add(strip);
+            scroll.content_margin(margin)
+        } else {
+            scroll
+        };
+        let name_col_w = layout.name_w;
+        let member_colors = crate::content_collections::member_colors(world);
         let output = scroll.show_rows(ui, row_height, visible.len(), |ui, rows| {
+            let _icons_span = tracing::debug_span!(target: "regia_editor", "content_list_icons").entered();
+            let panel = crate::theme::tokens(world).panel;
+            let sat = crate::icon_set::saturation(world);
+            let icon_side = crate::icon_set::row_icon_side(ui, row_height);
+            // The icon is an atom of the row's button, so a click, drag or double-click on it acts
+            // on the row like one on the name.
+            let icon_atom = egui::Id::new("content-row-icon");
+            ui.set_min_width(layout.content_w);
             let mut boxes = BoxHits::begin(ui);
             for (rel, kind) in visible.get(rows).unwrap_or_default() {
-                let label = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or(rel);
+                let label = crate::content_columns::display_label(rel, &state.folder, prefs.flat_view);
                 let chosen = selection_has(world, rel);
                 let badge = badges.get(rel).cloned();
                 let text = match &badge {
-                    Some(badge) => format!("{} {label}   {}", kind_icon(*kind), badge.text),
-                    None => format!("{} {label}", kind_icon(*kind)),
+                    Some(badge) => format!("{label}   {}", badge.text),
+                    None => label.to_string(),
                 };
                 // The revision-control letter (ADR-7837).
                 let text = crate::vcs::decorate_row(world, rel, text);
-                let mut response = ui.selectable_label(chosen, text);
-                // The unsaved dot and its spoken name (P-147, ADR-8147).
-                if is_unsaved_asset(world, ui.ctx().cumulative_frame_nr(), rel) {
-                    paint_unsaved_dot(ui, response.rect, None);
-                    let spoken = asset_spoken_name(label, true);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, &spoken)
-                    });
-                }
-                boxes.item(response.rect, rel);
-                if response.hovered()
-                    && let Some(root) = state.project_root.clone()
-                {
-                    let provenance = badge.as_ref().map(|b| format!("{}\n{}", b.text, b.hover));
-                    let tip = crate::content_actions::tooltip_text(world, &root, rel, provenance.as_deref());
-                    response = response.on_hover_text(tip);
-                }
-                asset_item(ui, world, state, open, (rel, *kind), &listed, &response);
+                let ext_badges = ext.badges_of(world, rel);
+                let row_out = ui.horizontal(|ui| {
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(name_col_w, row_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(name_col_w);
+                                ui.set_max_width(name_col_w);
+                                let icon_id = crate::icon_set::for_asset_path(rel);
+                                let row = egui::Button::selectable(
+                                    chosen,
+                                    (
+                                        egui::Atom::custom(icon_atom, egui::vec2(icon_side, icon_side)),
+                                        text,
+                                    ),
+                                )
+                                .atom_ui(ui);
+                                let icon_rect = row.rect(icon_atom);
+                                let mut response = row.response;
+                                if let Some(icon_rect) = icon_rect {
+                                    // The icon sits on the button's own fill: the selection fill when chosen, the
+                                    // hover fill under the pointer, else the bare panel.
+                                    let visuals = ui.visuals();
+                                    let (bg, fg) = if chosen {
+                                        (visuals.selection.bg_fill, visuals.selection.stroke.color)
+                                    } else if response.hovered() || response.is_pointer_button_down_on() {
+                                        let state = ui.style().interact(&response);
+                                        (state.weak_bg_fill, state.fg_stroke.color)
+                                    } else {
+                                        (panel, visuals.text_color())
+                                    };
+                                    let color = crate::icon_set::icon_color_on(icon_id, panel, sat, bg, fg);
+                                    crate::icon_set::paint(ui.painter(), icon_rect, icon_id, color);
+                                }
+                                // The colors of the collections listing the asset (AST-16).
+                                if let Some(colors) = member_colors.get(rel.as_str()) {
+                                    let cell = egui::Rect::from_min_size(
+                                        response.rect.min,
+                                        egui::vec2(name_col_w, response.rect.height()),
+                                    );
+                                    crate::content_collections::paint_member_colors(ui, cell, colors, true);
+                                }
+                                // The unsaved dot and its spoken name (P-147, ADR-8147).
+                                if is_unsaved_asset(world, ui.ctx().cumulative_frame_nr(), rel) {
+                                    paint_unsaved_dot(ui, response.rect, None);
+                                    let spoken = asset_spoken_name(label, true);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::SelectableLabel,
+                                            true,
+                                            chosen,
+                                            &spoken,
+                                        )
+                                    });
+                                }
+                                if response.hovered()
+                                    && let Some(root) = state.project_root.clone()
+                                {
+                                    let provenance =
+                                        badge.as_ref().map(|b| format!("{}\n{}", b.text, b.hover));
+                                    let mut tip = crate::content_actions::tooltip_text(
+                                        world,
+                                        &root,
+                                        rel,
+                                        provenance.as_deref(),
+                                    );
+                                    if let Some(lines) =
+                                        crate::extension::browser::badge_tooltip(&ext_badges.0, &ext_badges.1)
+                                    {
+                                        tip = format!("{tip}\n{lines}");
+                                    }
+                                    response = response.on_hover_text(tip);
+                                }
+                                // Extension badges at the right end of the Name cell.
+                                crate::extension::browser::paint_badges(
+                                    ui,
+                                    &ext_badges.0,
+                                    egui::pos2(ui.max_rect().right() - 4.0, response.rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    -1.0,
+                                    &egui::TextStyle::Small.resolve(ui.style()),
+                                );
+                                if ui.available_width() > 0.0 {
+                                    let (_, fill_rect) =
+                                        ui.allocate_space(egui::vec2(ui.available_width(), row_height));
+                                    let fill = ui.interact(
+                                        fill_rect,
+                                        ui.id().with(("name-fill", rel)),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    response = response.union(fill);
+                                }
+                                response
+                            },
+                        )
+                        .inner;
+                    let response = match crate::content_columns::draw_trailing_cells(
+                        ui,
+                        world,
+                        rel,
+                        &prefs,
+                        row_facts.get(rel),
+                    ) {
+                        Some(trailing) => response.union(trailing),
+                        None => response,
+                    };
+                    let response = match crate::extension::browser::list_cells(ui, world, &ext, rel) {
+                        Some(cells) => response.union(cells),
+                        None => response,
+                    };
+                    asset_item(ui, world, state, open, (rel, *kind), &listed, &response);
+                });
+                boxes.item(row_out.response.rect, rel);
             }
             boxes.finish(ui, world);
         });
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(offset_id, output.state.offset.y));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(offset_id, output.state.offset.y);
+            d.insert_temp(hscroll_id, output.state.offset.x);
+        });
     });
     badges.dispatch();
     if badges.pending() {
@@ -2175,6 +2410,9 @@ pub fn content_browser_panel(
             .request_repaint_after(std::time::Duration::from_millis(50));
     }
     world.insert_resource(badges);
+    // The package import and export windows queue their requests for `run_pending` below (ADR-15234).
+    crate::asset_package::preview::show_windows(ui.ctx(), world);
+    world.insert_resource(row_facts);
     // Thumbnail refresh and capture, package export and import, asked for by the menus above (ADR-7788).
     if let Some(line) =
         crate::thumb_cache::run_pending(world).or_else(|| crate::asset_package::run_pending(world))
@@ -2439,16 +2677,6 @@ impl Default for ContentView {
     }
 }
 
-/// The list icon of an asset kind.
-fn kind_icon(kind: ContentKind) -> &'static str {
-    match kind {
-        ContentKind::Level => "\u{1f5fa}",
-        ContentKind::Prefab => "\u{1f4e6}",
-        ContentKind::Mesh => "\u{25b6}",
-        ContentKind::Other => "\u{00b7}",
-    }
-}
-
 /// `name` cut to about `max_chars` characters with an ellipsis.
 fn elide(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
@@ -2485,13 +2713,22 @@ fn asset_grid(
     // next and the rows last in view live in egui memory (grid_keys). The keyboard cursor's tile
     // row stays in view too (ADR-7822); a focus move scrolls first.
     let (want, shown) = grid_keys::load(ui);
+    let member_colors = crate::content_collections::member_colors(world);
     let offset_id = ui.id().with("content-grid-offset");
     let mut area = keep_in_view(ui, keyed.map(|i| i / columns), cell.y + spacing.y, offset_id);
     if let Some(offset) = grid_keys::scroll_for(want, columns, shown, cell.y + spacing.y) {
         area = area.vertical_scroll_offset(offset);
     }
     let mut moved_to = None;
+    let panel = crate::theme::tokens(world).panel;
+    let sat = crate::icon_set::saturation(world);
+    // Badges extensions registered (ADR-14939), in the tile's bottom-left corner.
+    let ext = crate::extension::browser::BrowserFrame::begin(
+        world,
+        crate::panel_instances::drawing_instance(world),
+    );
     let output = area.show_rows(ui, cell.y, rows, |ui, row_range| {
+        let _icons_span = tracing::debug_span!(target: "regia_editor", "content_grid_icons").entered();
         grid_keys::store_shown(ui, row_range.clone());
         let mut boxes = BoxHits::begin(ui);
         for row in row_range {
@@ -2538,13 +2775,18 @@ fn asset_grid(
                                 egui::Image::new((texture, picture.size())).paint_at(ui, picture.shrink(2.0));
                             }
                             None => {
-                                ui.painter().text(
+                                let icon_id = crate::icon_set::for_asset_path(rel);
+                                let fg = if chosen {
+                                    visuals.selection.stroke.color
+                                } else {
+                                    text_color
+                                };
+                                let color = crate::icon_set::icon_color_on(icon_id, panel, sat, fill, fg);
+                                let icon_rect = egui::Rect::from_center_size(
                                     picture.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    kind_icon(*kind),
-                                    egui::FontId::proportional(tile * 0.35),
-                                    text_color,
+                                    egui::vec2(tile * 0.45, tile * 0.45),
                                 );
+                                crate::icon_set::paint(ui.painter(), icon_rect, icon_id, color);
                             }
                         }
                         // Animation clips loop on hover or keyboard focus (spec addendum § 8.8, ADR-7788).
@@ -2564,6 +2806,10 @@ fn asset_grid(
                             font.clone(),
                             text_color,
                         );
+                        // The colors of the collections listing the asset (AST-16).
+                        if let Some(colors) = member_colors.get(rel.as_str()) {
+                            crate::content_collections::paint_member_colors(ui, picture, colors, false);
+                        }
                         // A corner mark for a policy problem or a pending review (ADR-2428).
                         if let Some(badge) = badges.get(rel) {
                             let mark = if badge.policy_errors > 0 {
@@ -2593,10 +2839,19 @@ fn asset_grid(
                             egui::StrokeKind::Outside,
                         );
                     }
+                    let ext_badges = ext.badges_of(world, rel);
                     // The revision-control letter in the top-left corner (ADR-7837).
                     if ui.is_rect_visible(rect) {
                         let picture = egui::Rect::from_min_size(rect.min, egui::vec2(tile, tile));
                         crate::vcs::paint_tile_badge(ui, world, rel, picture, &font);
+                        crate::extension::browser::paint_badges(
+                            ui,
+                            &ext_badges.0,
+                            picture.left_bottom() + egui::vec2(4.0, -4.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            1.0,
+                            &font,
+                        );
                         if unsaved {
                             paint_unsaved_dot(ui, rect, Some(picture));
                         }
@@ -2607,8 +2862,13 @@ fn asset_grid(
                     {
                         // Kind, sizes, triangles/dimensions/length, referencers, provenance (ADR-7822).
                         let provenance = badges.get(rel).map(|b| format!("{}\n{}", b.text, b.hover));
-                        let tip =
+                        let mut tip =
                             crate::content_actions::tooltip_text(world, &root, rel, provenance.as_deref());
+                        if let Some(lines) =
+                            crate::extension::browser::badge_tooltip(&ext_badges.0, &ext_badges.1)
+                        {
+                            tip = format!("{tip}\n{lines}");
+                        }
                         response.on_hover_text(tip);
                     }
                 }
@@ -2629,21 +2889,21 @@ fn asset_grid(
 /// column at a time, scrolling the target into view; the focused tile draws the focus ring and
 /// becomes the selected asset.
 mod grid_keys {
-    /// The memory id of the grid's keyboard state.
-    fn id() -> egui::Id {
-        egui::Id::new("content-grid-keys")
+    /// The memory id of this grid instance's keyboard state.
+    fn id(ui: &egui::Ui) -> egui::Id {
+        ui.id().with("content-grid-keys")
     }
 
     /// `(tile to focus this frame, rows laid out last frame)`.
     pub(super) fn load(ui: &egui::Ui) -> (Option<usize>, std::ops::Range<usize>) {
-        ui.data(|d| d.get_temp::<(Option<usize>, std::ops::Range<usize>)>(id()))
+        ui.data(|d| d.get_temp::<(Option<usize>, std::ops::Range<usize>)>(id(ui)))
             .unwrap_or((None, 0..0))
     }
 
     /// Remembers the rows in view.
     pub(super) fn store_shown(ui: &egui::Ui, shown: std::ops::Range<usize>) {
         ui.data_mut(|d| {
-            let entry = d.get_temp_mut_or_default::<(Option<usize>, std::ops::Range<usize>)>(id());
+            let entry = d.get_temp_mut_or_default::<(Option<usize>, std::ops::Range<usize>)>(id(ui));
             entry.1 = shown;
             entry.0 = None;
         });
@@ -2652,7 +2912,7 @@ mod grid_keys {
     /// Remembers the tile to focus on the next frame.
     pub(super) fn store_want(ui: &egui::Ui, want: Option<usize>) {
         ui.data_mut(|d| {
-            d.get_temp_mut_or_default::<(Option<usize>, std::ops::Range<usize>)>(id())
+            d.get_temp_mut_or_default::<(Option<usize>, std::ops::Range<usize>)>(id(ui))
                 .0 = want
         });
     }
@@ -3195,6 +3455,13 @@ fn asset_item(
             ui.ctx().copy_text(rel.to_string());
             ui.close();
         }
+        // Copy ▸ project path, disk path, asset id, reference: one line per selected asset.
+        if let Some(root) = state.project_root.clone() {
+            let paths = crate::content_copy::menu_paths(world, rel);
+            if let Some(toast) = copy_submenu(ui, &root, &paths, false) {
+                state.toast = Some(toast);
+            }
+        }
         // Spec 19 § 3 "select by asset": every level entity whose fields reference this asset.
         if ui
             .button(tr!("ed-content-select-in-level", "Select in level"))
@@ -3258,6 +3525,14 @@ fn asset_item(
             }
             ui.close();
         }
+        // Open outside the editor: project files only (the read-only engine library and virtual
+        // roots have no folder of their own to open).
+        if let Some(root) = state.project_root.clone()
+            && rel.starts_with("assets/")
+            && let Some(toast) = open_external_items(ui, world, &root, rel, false)
+        {
+            state.toast = Some(toast);
+        }
         if ui
             .button(tr!("ed-content-reimport-forget-cache", "Reimport (forget cache)"))
             .clicked()
@@ -3295,11 +3570,7 @@ fn asset_item(
                     | crate::import_settings_panel::ImporterKind::Fbx
                     | crate::import_settings_panel::ImporterKind::Obj
             )
-        }) && crate::agent_parity::action_menu_item(
-            ui,
-            &crate::agent_parity::CONTENT_REIMPORT_WITH_OPTIONS,
-        )
-        .clicked()
+        }) && reimport_menu_item(ui, crate::import_dialog::reimport_pending(world, rel)).clicked()
         {
             if let Some(root) = state.project_root.clone()
                 && let Err(error) = crate::import_dialog::open_for_reimport(world, &root, rel)
@@ -3389,6 +3660,26 @@ fn asset_item(
                 ui.close();
             }
         }
+        // Edit UV layout on a `.model.ron` or mesh asset (WLD-19, ADR-14893).
+        let lower_uv = rel.to_ascii_lowercase();
+        if (lower_uv.ends_with(".model.ron") || lower_uv.ends_with(".glb") || lower_uv.ends_with(".gltf"))
+            && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_EDIT_UV_LAYOUT)
+                .clicked()
+        {
+            if let Some(root) = state.project_root.clone() {
+                let disk = root.join(rel);
+                let outcome = if lower_uv.ends_with(".model.ron") {
+                    crate::uv_editor::open_model_document(world, rel, &disk)
+                } else {
+                    crate::uv_editor::open_readonly_mesh_asset(world, rel, &disk)
+                };
+                state.toast = Some(match outcome {
+                    Ok(_) => format!("Opened {rel} in UV Editor"),
+                    Err(e) => e.message,
+                });
+            }
+            ui.close();
+        }
         // Edit in grid on a data asset (ADR-7787): the folder's assets of its type in the Bulk Edit grid.
         if rel.ends_with(&format!(".{}", crate::data_asset::DATA_ASSET_EXTENSION))
             && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_EDIT_IN_GRID).clicked()
@@ -3396,6 +3687,30 @@ fn asset_item(
             if let Some(root) = state.project_root.clone() {
                 state.toast = Some(crate::bulk_edit_panel::edit_assets_in_grid(world, &root, rel));
             }
+            ui.close();
+        }
+        // Convert a single-file level to one file per entity with readable names (ADR-14901, ADR-15014).
+        if rel.ends_with(".level.ron")
+            && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_CONVERT_LEVEL_DIR)
+                .clicked()
+            && crate::asset_package::first_click_in_frame(world, ui.ctx().cumulative_frame_nr())
+        {
+            state.toast = Some(
+                match crate::level_storage::convert_level_storage(
+                    world,
+                    Some(rel),
+                    crate::level_storage::LevelStorageMode::DirReadable,
+                    false,
+                ) {
+                    Ok(report) => tr!(
+                        "ed-content-converted-level-storage",
+                        "Converted { $from } to { $to }",
+                        from = rel,
+                        to = report.path
+                    ),
+                    Err(err) => err.message,
+                },
+            );
             ui.close();
         }
         // The file's revision history in the Revision Control window (ADR-7837).
@@ -3462,11 +3777,47 @@ fn asset_item(
     }
 }
 
+/// The Re-import with options… item. `pending` (import settings edited in the Import settings
+/// panel and not applied) adds a marker to the label and a hover hint: that re-import writes them.
+fn reimport_menu_item(ui: &mut egui::Ui, pending: bool) -> egui::Response {
+    let action = &crate::agent_parity::CONTENT_REIMPORT_WITH_OPTIONS;
+    if !pending {
+        return crate::agent_parity::action_menu_item(ui, action);
+    }
+    let text = format!(
+        "{} {}",
+        action.label_text(),
+        tr!("ed-content-reimport-pending-mark", "(settings pending)")
+    );
+    crate::agent_parity::action_button_text(ui, action, text).on_hover_text(tr!(
+        "ed-content-reimport-pending-hint",
+        "The Import settings panel holds edits for this source that are not applied. This re-import starts from them and writes them."
+    ))
+}
+
 /// A folder row's menu (spec 32 § 8, ADR-7725): Validate, Reference graph, Size map and Audit,
 /// scoped to what is under the folder. The action runs after the panel draws, as a file row's.
-pub(crate) fn folder_context_menu(response: &egui::Response, state: &mut ContentBrowserState, folder: &str) {
+pub(crate) fn folder_context_menu(
+    response: &egui::Response,
+    world: &World,
+    state: &mut ContentBrowserState,
+    folder: &str,
+) {
     use crate::agent_parity as parity;
     response.context_menu(|ui| {
+        // A folder copies its paths only (it has no id), and opens in a terminal or the file
+        // manager.
+        if let Some(root) = state.project_root.clone() {
+            if let Some(toast) = copy_submenu(ui, &root, &[folder.to_owned()], true) {
+                state.toast = Some(toast);
+            }
+            if folder.starts_with("assets/")
+                && let Some(toast) = open_external_items(ui, world, &root, folder, true)
+            {
+                state.toast = Some(toast);
+            }
+            ui.separator();
+        }
         let actions = [
             (
                 &parity::CONTENT_FOLDER_VALIDATE,
@@ -3492,6 +3843,68 @@ pub(crate) fn folder_context_menu(response: &egui::Response, state: &mut Content
             }
         }
     });
+}
+
+/// The Copy submenu for `paths` (one line per item, path order); a folder offers the path forms
+/// only. Answers the toast line when something was copied or refused.
+fn copy_submenu(ui: &mut egui::Ui, root: &Path, paths: &[String], folder: bool) -> Option<String> {
+    use crate::content_copy_forms::{CopyForm, copy_text};
+    let mut toast = None;
+    ui.menu_button(tr!("ed-content-copy", "Copy"), |ui| {
+        for form in CopyForm::ALL {
+            if folder && !form.folder_ok() {
+                continue;
+            }
+            if ui.button(form.label()).clicked() {
+                toast = Some(match copy_text(root, paths, form) {
+                    Ok(text) => {
+                        let lines = text.lines().count();
+                        ui.ctx().copy_text(text);
+                        tr!(
+                            "ed-content-copied-lines",
+                            "Copied { $count ->\n    [one] { $count } line\n   *[other] { $count } lines\n}",
+                            count = lines
+                        )
+                    }
+                    Err(err) => err.message,
+                });
+                ui.close();
+            }
+        }
+    });
+    toast
+}
+
+/// Open in terminal (folders, and a file's folder) and Open in external program (files) for a
+/// project item. Answers the toast line after a click.
+fn open_external_items(
+    ui: &mut egui::Ui,
+    world: &World,
+    root: &Path,
+    rel: &str,
+    folder: bool,
+) -> Option<String> {
+    use crate::content_external::{OpenHow, open_from_menu};
+    let mut toast = None;
+    if ui
+        .button(tr!("ed-content-open-in-terminal", "Open folder in terminal"))
+        .clicked()
+    {
+        toast = Some(open_from_menu(world, root, rel, OpenHow::Terminal));
+        ui.close();
+    }
+    if !folder
+        && ui
+            .button(tr!(
+                "ed-content-open-in-external-program",
+                "Open in external program"
+            ))
+            .clicked()
+    {
+        toast = Some(open_from_menu(world, root, rel, OpenHow::Program));
+        ui.close();
+    }
+    toast
 }
 
 /// The pointer ray of the viewport pane under the cursor this frame.
@@ -3530,13 +3943,24 @@ pub fn handle_viewport_drop(
     let drag = (*payload).clone();
     egui::DragAndDrop::clear_payload(ctx);
     let root = state.project_root.clone()?;
-    // An asset no drop places (not a material or a sound) gives no toast, as `ContentKind::Other`
-    // documents.
-    if matches!(drag.kind, ContentKind::Other) && !is_material_path(&drag.path) && !is_sound_path(&drag.path)
+    // An asset no drop places (not a material, a sound or a texture) gives no toast, as
+    // `ContentKind::Other` documents.
+    if matches!(drag.kind, ContentKind::Other)
+        && !is_material_path(&drag.path)
+        && !is_sound_path(&drag.path)
+        && !regia_asset_pipeline::texture_lint::is_texture_path(&drag.path)
     {
         return None;
     }
-    Some(apply_content_drop(world, open, &root, &drag.path, drag.kind))
+    // The held modifiers pick the drop's variant (ADR-14938): Shift parents under the selection,
+    // Alt puts a material on the whole object.
+    let choice = crate::content_place::DropChoice::from_modifiers(ctx.input(|i| i.modifiers));
+    let toast =
+        crate::content_place::apply_content_drop_with(world, open, &root, &drag.path, drag.kind, choice);
+    if let Some(at) = ctx.input(|i| i.pointer.latest_pos()) {
+        crate::content_place::place_offer_at(world, at);
+    }
+    Some(toast)
 }
 
 /// Places `path` (project-relative, `assets/...`) the way a viewport drop does.
@@ -3579,7 +4003,8 @@ pub fn apply_content_drop(
     }
 }
 
-fn is_material_path(path: &str) -> bool {
+/// Whether `path` names a material, material graph or material instance asset.
+pub(crate) fn is_material_path(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     path.ends_with(".material.ron") || path.ends_with(".matgraph.ron") || path.ends_with(".matinst.ron")
 }
@@ -3725,7 +4150,8 @@ fn drop_bounds(world: &World, kind: ContentKind, path: &str) -> (Vec3, Vec3) {
     }
 }
 
-fn file_stem_name(path: &str, fallback: &str) -> String {
+/// The file stem of `path` (an entity name for a placed asset), else `fallback`.
+pub(crate) fn file_stem_name(path: &str, fallback: &str) -> String {
     Path::new(path)
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -3744,11 +4170,19 @@ fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
     let name = file_stem_name(path, "Mesh");
     let (position, _) = drop_position(world);
     let guid = Guid::new_random();
-    match mesh_spawn_command(world, guid, &name, position, path, full) {
+    match mesh_spawn_command(
+        world,
+        guid,
+        &name,
+        Transform::from_translation(position),
+        path,
+        full,
+    ) {
         Ok(mut command) => {
             command.apply(world);
             push_command(world, command);
             crate::mesh_source::resolve_mesh_sources(world);
+            crate::create_picks::record_placed(world, crate::create_picks::Placed::Asset(path.to_string()));
             let collider_note = if world_has_collider(world, guid) {
                 " with a collider"
             } else {
@@ -3763,16 +4197,18 @@ fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
     }
 }
 
-fn mesh_spawn_command(
+/// The spawn command for a mesh asset: [`MeshSource`] plus the import's collider when its
+/// `.meta` asks for collision.
+pub(crate) fn mesh_spawn_command(
     world: &World,
     guid: Guid,
     name: &str,
-    position: Vec3,
+    transform: Transform,
     path: &str,
     full: &Path,
 ) -> Result<SpawnEntities, crate::command::CommandError> {
     let mesh = MeshSource::new(path, "");
-    let command = SpawnEntities::new_entity(world, guid, name, Transform::from_translation(position))?
+    let command = SpawnEntities::new_entity(world, guid, name, transform)?
         .with_component(world, mesh.as_partial_reflect())?;
     match collider_for_import(full) {
         Some(collider) => command.with_component(world, collider.as_partial_reflect()),
@@ -3857,10 +4293,17 @@ fn assign_dropped_material(world: &mut World, path: &str) -> String {
 fn place_sound(world: &mut World, path: &str) -> String {
     let name = file_stem_name(path, "Sound");
     let (position, _) = drop_position(world);
-    match sound_spawn_command(world, Guid::new_random(), &name, position, path) {
+    match sound_spawn_command(
+        world,
+        Guid::new_random(),
+        &name,
+        Transform::from_translation(position),
+        path,
+    ) {
         Ok(mut command) => {
             command.apply(world);
             push_command(world, command);
+            crate::create_picks::record_placed(world, crate::create_picks::Placed::Asset(path.to_string()));
             format!("Spawned {name}")
         }
         Err(err) => {
@@ -3870,18 +4313,19 @@ fn place_sound(world: &mut World, path: &str) -> String {
     }
 }
 
-fn sound_spawn_command(
+/// The spawn command for a sound asset: an [`regia_audio::AudioEmitter`] playing `path`.
+pub(crate) fn sound_spawn_command(
     world: &World,
     guid: Guid,
     name: &str,
-    position: Vec3,
+    transform: Transform,
     path: &str,
 ) -> Result<SpawnEntities, crate::command::CommandError> {
     let emitter = regia_audio::AudioEmitter {
         sound_name: path.to_string(),
         ..regia_audio::AudioEmitter::default()
     };
-    SpawnEntities::new_entity(world, guid, name, Transform::from_translation(position))?
+    SpawnEntities::new_entity(world, guid, name, transform)?
         .with_component(world, emitter.as_partial_reflect())
 }
 
@@ -3896,12 +4340,21 @@ pub(crate) fn spawn_child_asset(
     let guid = Guid::new_random();
     let command = match kind {
         ChildAsset::Prefab => return spawn_prefab_at(world, full, Vec3::ZERO, Some(parent)),
-        ChildAsset::Mesh => {
-            mesh_spawn_command(world, guid, &file_stem_name(path, "Mesh"), Vec3::ZERO, path, full)
-        }
-        ChildAsset::Sound => {
-            sound_spawn_command(world, guid, &file_stem_name(path, "Sound"), Vec3::ZERO, path)
-        }
+        ChildAsset::Mesh => mesh_spawn_command(
+            world,
+            guid,
+            &file_stem_name(path, "Mesh"),
+            Transform::default(),
+            path,
+            full,
+        ),
+        ChildAsset::Sound => sound_spawn_command(
+            world,
+            guid,
+            &file_stem_name(path, "Sound"),
+            Transform::default(),
+            path,
+        ),
     };
     let mut command = command.map_err(|err| err.to_string())?;
     let level = world
@@ -3966,6 +4419,51 @@ fn spawn_prefab_at(
     translation: Vec3,
     parent: Option<Entity>,
 ) -> Result<Entity, String> {
+    // The active level while several are open (P-097, ADR-7792), else the open one.
+    let level = match parent {
+        Some(parent) => world
+            .get::<regia_scene::level::LevelMember>(parent)
+            .map(|member| member.level()),
+        None => crate::level_io::spawn_target_level(world),
+    };
+    // The editor is not lockstep: it draws the root guid from OS entropy (a lockstep game
+    // passes a guid from its sim RNG instead, so both peers derive the same member guids).
+    let root = spawn_prefab_instance(
+        world,
+        path,
+        Transform::from_translation(translation),
+        Guid::new_random(),
+        level,
+        parent,
+    )?;
+    // Undo entry: the spawn already happened; SpawnedRoots snapshots it now and reverts by
+    // despawning (redo re-spawns from the snapshot).
+    let mut command = SpawnedRoots {
+        entities: vec![root.to_bits()],
+        snapshot: None,
+    };
+    command.apply(world);
+    world
+        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+        .push(Box::new(command));
+    Ok(root)
+}
+
+/// Registers the prefab or variant file at `path` and spawns one instance with root guid
+/// `guid`, local `transform`, in `level`, under `parent`. The root is named after the file stem.
+/// Pushes no undo entry: the caller wraps the root in a [`SpawnedRoots`].
+///
+/// # Errors
+///
+/// The prefab file cannot be read, parsed, baked or spawned.
+pub(crate) fn spawn_prefab_instance(
+    world: &mut World,
+    path: &Path,
+    transform: Transform,
+    guid: Guid,
+    level: Option<regia_scene::level::LevelId>,
+    parent: Option<Entity>,
+) -> Result<Entity, String> {
     // A variant registers itself and its base chain (ADR-2323); a prefab is baked here.
     let asset = if crate::prefab_variant_edit::is_variant_path(path) {
         crate::prefab_variant_edit::register_prefab_file(world, path).map_err(|e| e.to_string())?
@@ -3985,30 +4483,13 @@ fn spawn_prefab_at(
             .insert(template);
         asset
     };
-    // The active level while several are open (P-097, ADR-7792), else the open one.
-    let level = match parent {
-        Some(parent) => world
-            .get::<regia_scene::level::LevelMember>(parent)
-            .map(|member| member.level()),
-        None => crate::level_io::spawn_target_level(world),
-    };
     let opts = SpawnOptions {
         level,
         persistent: false,
         unknown_types: Default::default(),
     };
-    // The editor is not lockstep: it draws the root guid from OS entropy (a lockstep game
-    // passes a guid from its sim RNG instead, so both peers derive the same member guids).
     let root = world
-        .spawn_prefab(
-            asset,
-            Some(Transform {
-                translation,
-                ..Transform::default()
-            }),
-            &opts,
-            Guid::new_random(),
-        )
+        .spawn_prefab(asset, Some(transform), &opts, guid)
         .map_err(|e| format!("prefab spawn: {e}"))?;
     // The wrapper carries the file's stem as its name, so the outliner and the agent surface
     // can address the instance (prefab-internal entities are nameless by design — the template
@@ -4033,16 +4514,6 @@ fn spawn_prefab_at(
     // instance's its own, in the instance's overrides, before the undo entry snapshots it
     // (ADR-7716).
     crate::shapes::renumber_instance_captures(world, root);
-    // Undo entry: the spawn already happened; SpawnedRoots snapshots it now and reverts by
-    // despawning (redo re-spawns from the snapshot).
-    let mut command = SpawnedRoots {
-        entities: vec![root.to_bits()],
-        snapshot: None,
-    };
-    command.apply(world);
-    world
-        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
-        .push(Box::new(command));
     Ok(root)
 }
 
@@ -4050,7 +4521,13 @@ fn spawn_prefab_at(
 /// despawn command whose revert re-serializes the instantiated subtree).
 fn spawn_prefab_from_file(world: &mut World, path: &Path, display: &str, at: Vec3) -> Option<String> {
     match spawn_prefab_asset(world, path, at) {
-        Ok(_) => Some(format!("Spawned prefab {display}")),
+        Ok(_) => {
+            crate::create_picks::record_placed(
+                world,
+                crate::create_picks::Placed::Asset(display.to_string()),
+            );
+            Some(format!("Spawned prefab {display}"))
+        }
         Err(err) => {
             tracing::error!(target: "regia_editor", "prefab drop: {err}");
             Some(format!("Prefab spawn failed: {err}"))
@@ -4401,6 +4878,43 @@ mod tests {
         delete_asset(&root, "assets/map.level.ron").expect("delete level");
         assert!(!root.join("assets/map.level.ron").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A material graph that names a `.matlayer.ron` in its layer list blocks deletion of that
+    /// layer asset, and the refusal names the graph.
+    #[test]
+    fn delete_lists_a_material_that_references_a_layer_asset() {
+        let root = regia_test_utils::unique_temp_dir("layer-delete-refs");
+        std::fs::create_dir_all(root.join("assets/materials")).expect("assets dir");
+        std::fs::write(
+            root.join("assets/materials/coat.matlayer.ron"),
+            "( version: 1, name: \"coat\", nodes: {} )",
+        )
+        .expect("layer");
+        std::fs::write(
+            root.join("assets/materials/painted.matgraph.ron"),
+            r#"( version: 7, name: "painted", layers: [ ( name: "coat", layer: "assets/materials/coat.matlayer.ron" ) ] )"#,
+        )
+        .expect("graph");
+        // A longer path that continues through the layer path is not a reference.
+        std::fs::write(
+            root.join("assets/materials/note.ron"),
+            r#"( note: "other/materials/coat.matlayer.ron" )"#,
+        )
+        .expect("note");
+
+        let referencers = find_referencers(&root, "assets/materials/coat.matlayer.ron");
+        assert_eq!(
+            referencers,
+            ["assets/materials/painted.matgraph.ron"],
+            "{referencers:?}"
+        );
+        match delete_asset(&root, "assets/materials/coat.matlayer.ron") {
+            Err(refusers) => assert_eq!(refusers, ["assets/materials/painted.matgraph.ron"]),
+            other => panic!("delete must refuse: {other:?}"),
+        }
+        assert!(root.join("assets/materials/coat.matlayer.ron").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 

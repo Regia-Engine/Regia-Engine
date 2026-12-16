@@ -2,7 +2,7 @@
 //! Import-time mesh cleaning: coincident duplicate triangles.
 //!
 //! Some exported meshes carry the same triangle twice: the same three corner positions with
-//! the same winding, often with a different UV layout on the second copy (DO27's X-11/X-12/
+//! the same winding, often with a different UV layout on the second copy (a partner game's X-11/X-12/
 //! X-31 cargo box has every panel twice, the copy's UVs transposed and stretched 3.6:1). Two
 //! coplanar triangles fight in the depth test: the raster shows whichever copy wins per pixel,
 //! in bands that shift with the interpolation, while a path tracer shows the first one its
@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn a_second_copy_of_a_panel_with_other_vertices_is_dropped() {
-        // The DO27 box: the panel twice, the copy on its own vertices (its UVs differ).
+        // The partner game box: the panel twice, the copy on its own vertices (its UVs differ).
         let mut positions = quad();
         positions.extend(quad());
         let mut indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];

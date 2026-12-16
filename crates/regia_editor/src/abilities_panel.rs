@@ -1489,10 +1489,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
     let source = panel.snapshot.source;
     crate::data_panels::header(
         ui,
-        "Abilities",
-        match source {
-            Source::Edit => "edit world",
-            Source::Play => "play world (live)",
+        &tr!("ed-abilities-panel-abilities", "Abilities"),
+        &match source {
+            Source::Edit => tr!("ed-abilities-panel-source-edit", "edit world"),
+            Source::Play => tr!("ed-abilities-panel-source-play", "play world (live)"),
         },
     );
     ui.horizontal(|ui| {
@@ -1511,12 +1511,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
     let mut ops: Vec<Value> = Vec::new();
     let mut pin: Option<Option<Entity>> = None;
     egui::ComboBox::from_id_salt("abilities-entity")
-        .selected_text(
-            panel
-                .snapshot
-                .entity
-                .map_or_else(|| "no entity".to_owned(), |e| entity_label(&panel.snapshot, e)),
-        )
+        .selected_text(panel.snapshot.entity.map_or_else(
+            || tr!("ed-abilities-panel-no-entity", "no entity"),
+            |e| entity_label(&panel.snapshot, e),
+        ))
         .show_ui(ui, |ui| {
             if ui
                 .selectable_label(
@@ -1632,9 +1630,9 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("abilities-apply-effect")
             .selected_text(if panel.effect_input.is_empty() {
-                "effect…"
+                tr!("ed-abilities-panel-effect-placeholder", "effect…")
             } else {
-                panel.effect_input.as_str()
+                panel.effect_input.clone()
             })
             .show_ui(ui, |ui| {
                 crate::virtual_list::rows(
@@ -1687,9 +1685,9 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("abilities-grant")
             .selected_text(if panel.grant_input.is_empty() {
-                "ability…"
+                tr!("ed-abilities-panel-ability-placeholder", "ability…")
             } else {
-                panel.grant_input.as_str()
+                panel.grant_input.clone()
             })
             .show_ui(ui, |ui| {
                 // A screenful at a time (ADR-7306): every ability asset of the project.

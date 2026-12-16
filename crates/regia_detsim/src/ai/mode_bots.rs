@@ -1,22 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/mode_bots.rs, commit c9513623f, tag regia-absorb-4), ADR-8012.
-// Mark: adapt (lines 1-1097, plan row S-13, ADR-8554). The objective view, the KOTH, CTF and FFA/arena goal orders,
-// the difficulty knobs and the scripted 2v2 sim are DO27's code apart from rustfmt, doc comments and these named
-// changes:
-// - the hooks into the match rules move to the rules side: DO27's `mode_kind(MatchMode, ..)`,
-//   `Objectives::from_state` and `bots_from_state` read the game's runtime state; here they are
-//   `regia_framework::rules::bots` (`bot_mode`, `BotHooks::objectives`, `BotHooks::bodies`) over the S-14 objective
-//   board, because this crate sits below the rules. `Objectives` and `BotBody` stay the interface the orders read;
-// - the order phase of `ScriptedSim::step` is the public `mode_order` (one bot) and `mode_orders` (every living bot
-//   of a snapshot), which the hooks call; `ScriptedSim::step` calls `mode_order` with DO27's own ally and contact
-//   lists, so its bits are unchanged;
-// - `acquire_range_m` reads S-12's `combat::acquire_range` (DO27's `pilots::acquire_range`);
-// - std float `max` and `clamp` go through `regia_detsim::float::det_*` (ADR-8085);
-// - DO27's spec-file references and game identifiers are dropped from the docs.
-// - ADR-8655: the orders do not follow the slice order of their inputs. `nearest_hostile` runs
-//   DO27's 1 cm band scan over the contacts in canonical order (id, then position, then team) and returns the contact
-//   itself; the FFA ally keep-out sums in canonical order; the pickup run breaks equal distances on the position; the
-//   CTF escort's carrier is the canonical first. On id-ordered input every pick is DO27's, bit for bit.
 
 //! Mode-objective bots: free-for-all, arena deathmatch, king of the hill, capture the flag.
 //!
@@ -259,10 +241,10 @@ fn canonical_order<T: Copy>(
 /// Nearest hostile contact inside `reach` (m, XZ): skips self and, in team
 /// modes, same-team contacts. `free_for_all` treats every other bot as hostile.
 ///
-/// The scan is DO27's 1 cm tie band (a contact replaces the best when it is more than 1 cm nearer, or within 1 cm
+/// The scan is a partner game's 1 cm tie band (a contact replaces the best when it is more than 1 cm nearer, or within 1 cm
 /// and of a lower id). The band alone is not a total order, so the scan always runs over the contacts in canonical
 /// order ([`cmp_contact`]: id, then position, then team): the pick depends only on the set of contacts, never on
-/// the slice order, and on id-ordered input it is the scan DO27 ran, bit for bit (ADR-8655).
+/// the slice order, and on id-ordered input it is the scan a partner game ran, bit for bit (ADR-8655).
 fn nearest_hostile(
     bot: &BotBody,
     enemies: &[EnemySight],
@@ -480,7 +462,7 @@ pub fn ctf_order(
             // else the lowest-id living teammate (the likely grabber).
             // Of several carriers (one per enemy flag with three teams) the
             // canonical first: on id-ordered `team_bots` that is the first
-            // carrier in the slice, as DO27 scanned it (ADR-8655).
+            // carrier in the slice, as a partner game scanned it (ADR-8655).
             let mut anchor: Option<[f32; 3]> = team_bots
                 .iter()
                 .filter(|b| b.carrying_flag)

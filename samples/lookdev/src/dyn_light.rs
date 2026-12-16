@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT-0
 //! `dyn_light`: are dynamic and skinned meshes lit like the terrain they stand on?
 //!
-//! A look-dev test plate on DO27's maps (Bore Twelve, the Switchbacks): a skinned mannequin in
+//! A look-dev test plate on a partner game's maps (Bore Twelve, the Switchbacks): a skinned mannequin in
 //! 0.18 grey, the same mannequin in charcoal (0.05) and a rigid vehicle hull (0.18), each 1, 3
 //! and 5 m in front of an eye-height camera, the sun from the camera's side, on the flattest
 //! sunlit ground near the map's mid plate camera. Each frame is drawn by the real-time renderer

@@ -9,8 +9,7 @@
 //! Retry counts, the publish gate, and the stable-size check are pure. They do not sleep
 //! and they do not read a clock. A size change restarts the equal-sample counter.
 //!
-//! Behavior follows the release-upload requirements at pin `c9513623f` (`regia-absorb-4`).
-//! Python was not copied. This module builds the ordered plan only.
+//! This module builds the ordered plan without sending it.
 
 use std::fs;
 use std::path::{Path, PathBuf};

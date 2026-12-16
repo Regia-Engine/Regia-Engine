@@ -1,10 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/modes/mod.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt (lines 68-207: the kind tags, the touch radius and limit defaults, the hill volume, the
-// objective record and the XZ distance). Named issues: an objective owns its position (the game's
-// entity store is no longer reached into; the host mirrors it onto its entity), the four-team range
-// and the objective cap are settings, the kind tag is an enum with the same strings, and scores,
-// match-over and events live on one board instead of the game's runtime state.
 
 //! Objective entities: flags and hills, the units that touch them, and the board that keeps the
 //! match's objectives, team scores, the match-over flag and the events of the last steps.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `phys_v2` per-platform determinism legs (ADR-15073): four small, deterministic scenes, each
-//! hashed in `Mode::Strict` and printed as one parseable line, so the platform lanes can run the
+//! hashed under four execution configurations and printed as parseable lines, so platform checks run the
 //! one test binary on x86_64 Linux, Windows, the Steam Deck, macOS aarch64 and Android aarch64 and
 //! compare the digests bit for bit.
 //!
@@ -13,11 +13,11 @@
 //! | `ragdoll_pile_fixed_digest` | six humanoid ragdolls piled two deep, the state hash after 60 steps |
 //! | `wagon_fixed_digest` | a Box3D wagon trotting with a steering switch, the world+wagon mixed hash after 120 steps |
 //!
-//! Each digest is asserted equal between two `Strict` runs and between `Strict` and `Fast`, then
-//! against a pinned constant recorded on x86_64 Linux. The pin is the cross-platform golden: every target
-//! must print the same value. Every scene pins its step to the scalar reference collider (see
-//! [`world_with_ground`]), so `Mode::Fast` runs the same target-independent kernel as `Mode::Strict` and
-//! the equality is not left to the architecture-selected wide collider.
+//! Each scene prints Strict, scalar-width Fast, native-width Fast and native-width Fast with
+//! scalar SAT before asserting parity, positive Fast wide-row counts in contact scenes and the
+//! unchanged Strict pin. The wagon uses suspension constraints and has no contact rows in this run.
+//! A native-width-only mismatch isolates the wide SAT; a mismatch with scalar SAT also enabled
+//! implicates the solver path. Row counts accumulate over the scene, including frames before sleep.
 //!
 //! Run the one binary: `cargo test -p regia_phys_core --test phys2_platform_legs -- --nocapture`.
 //! The parseable lines are the `PHYS2_LEG` prefix; compare them across targets.
@@ -39,24 +39,105 @@ const DT: f32 = 1.0 / 60.0;
 /// Prefix of every parseable line this binary prints.
 const LEG_PREFIX: &str = "PHYS2_LEG";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Digest {
+    hash: u64,
+    snapshot: Option<(u64, usize)>,
+}
+
+#[derive(Default)]
+struct Rows {
+    wide: usize,
+    scalar: usize,
+}
+
+impl Rows {
+    fn record(&mut self, world: &World) {
+        let stats = world.last_solve_stats();
+        self.wide += stats.wide_rows;
+        self.scalar += stats.scalar_rows;
+    }
+
+    fn finish(self, hash: u64) -> LegResult {
+        LegResult {
+            digest: Digest { hash, snapshot: None },
+            rows: self,
+        }
+    }
+}
+
+struct LegResult {
+    digest: Digest,
+    rows: Rows,
+}
+
+/// Print every configuration before checking any result, including a mismatched Fast digest.
+fn check_legs(scene: &str, run: fn(Mode, ExecConfig) -> LegResult, pin: Digest, has_contacts: bool) {
+    let scalar = ExecConfig {
+        wide_solver: true,
+        worker_count: 1,
+        simd_width: SimdWidth::Scalar4,
+        force_scalar_sat: false,
+    };
+    let native = ExecConfig {
+        simd_width: SimdWidth::Auto,
+        worker_count: if cfg!(feature = "parallel") { 4 } else { 1 },
+        ..scalar
+    };
+    let variants = [
+        ("strict", Mode::Strict, scalar),
+        ("fast_scalar", Mode::Fast, scalar),
+        ("fast_native", Mode::Fast, native),
+        (
+            "fast_native_scalar_sat",
+            Mode::Fast,
+            ExecConfig {
+                force_scalar_sat: true,
+                ..native
+            },
+        ),
+    ];
+    let results = variants.map(|(_, mode, exec)| run(mode, exec));
+    for ((name, _, exec), result) in variants.iter().zip(&results) {
+        let snapshot = result
+            .digest
+            .snapshot
+            .map_or_else(String::new, |(fnv, len)| format!(" fnv={fnv:#018x} len={len}"));
+        println!(
+            "{LEG_PREFIX} {scene} variant={name} hash={:#018x}{snapshot} wide_rows={} scalar_rows={} workers={}",
+            result.digest.hash, result.rows.wide, result.rows.scalar, exec.worker_count,
+        );
+    }
+    let repeated = run(Mode::Strict, scalar);
+    assert_eq!(results[0].digest, repeated.digest, "two Strict runs diverged");
+    assert_eq!(
+        results[0].rows.wide + results[0].rows.scalar > 0,
+        has_contacts,
+        "{scene}: unexpected contact coverage"
+    );
+    for ((name, mode, _), result) in variants.iter().zip(&results) {
+        if *mode == Mode::Fast && has_contacts {
+            assert!(
+                result.rows.wide > 0,
+                "{scene}/{name}: no contact rows used the wide solver"
+            );
+        }
+        assert_eq!(
+            result.digest, results[0].digest,
+            "{scene}/{name}: Fast diverged from Strict"
+        );
+        assert_eq!(result.digest, pin, "{scene}/{name}: golden moved");
+    }
+}
+
 /// Builds a world in `mode` with a ground half-space, no sleep until the scene says otherwise.
-fn world_with_ground(mode: Mode, enable_sleep: bool) -> World {
+fn world_with_ground(mode: Mode, exec: ExecConfig, enable_sleep: bool) -> World {
     let mut world = World::new(WorldDef {
         mode,
         enable_sleep,
         ..WorldDef::default()
     });
-    // Pin every scene to the scalar reference collider (`SimdWidth::Scalar4`). The scenes' box
-    // bodies are `Shape::Hull`s, so box-box contacts are Hull-Hull pairs that a `Mode::Fast` step
-    // would otherwise route through the wide SAT, which `SimdWidth::Auto` dispatch picks per
-    // architecture (NEON, AVX2, SSE2). Pinning to scalar makes `Mode::Fast` run the same
-    // target-independent kernel as `Mode::Strict`, so the single pinned digest is stable on every
-    // platform. `Mode::Strict` ignores execution settings, so this never changes a Strict digest.
-    world.set_exec_config(ExecConfig {
-        wide_solver: false,
-        worker_count: 1,
-        simd_width: SimdWidth::Scalar4,
-    });
+    world.set_exec_config(exec);
     world
 }
 
@@ -87,8 +168,8 @@ fn zone_force(x: f32, z: f32) -> Vec3 {
 
 /// 500 dynamic unit boxes in a 10×10×5 grid, four constant force zones, 240 steps; folds every
 /// step's [`StateHash`] (FNV-style) so the digest covers the whole run.
-fn run_many_bodies(mode: Mode) -> u64 {
-    let mut world = world_with_ground(mode, true);
+fn run_many_bodies(mode: Mode, exec: ExecConfig) -> LegResult {
+    let mut world = world_with_ground(mode, exec, true);
     ground(&mut world);
     let half = 0.3;
     let mut ids = Vec::with_capacity(500);
@@ -109,6 +190,7 @@ fn run_many_bodies(mode: Mode) -> u64 {
             }
         }
     }
+    let mut rows = Rows::default();
     let mut fold = 0xcbf2_9ce4_8422_2325u64;
     for _ in 0..240 {
         for &id in &ids {
@@ -116,22 +198,24 @@ fn run_many_bodies(mode: Mode) -> u64 {
             world.apply_force(id, zone_force(p.x, p.z), p, false);
         }
         world.step(DT);
+        rows.record(&world);
         fold ^= world.state_hash();
         fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    fold
+    rows.finish(fold)
 }
 
 #[test]
 fn many_bodies_four_zones_fixed_digest() {
-    let strict = run_many_bodies(Mode::Strict);
-    let again = run_many_bodies(Mode::Strict);
-    assert_eq!(strict, again, "two Strict runs diverged");
-    let fast = run_many_bodies(Mode::Fast);
-    assert_eq!(strict, fast, "Fast diverged from Strict");
-    println!("{LEG_PREFIX} many_bodies_four_zones hash={strict:#018x}");
-    const PIN: u64 = 0xbf4f_8e39_5c27_a26c;
-    assert_eq!(strict, PIN, "golden moved: {strict:#018x}");
+    check_legs(
+        "many_bodies_four_zones",
+        run_many_bodies,
+        Digest {
+            hash: 0x91c6_abc5_c519_0727,
+            snapshot: None,
+        },
+        true,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -139,8 +223,8 @@ fn many_bodies_four_zones_fixed_digest() {
 // ---------------------------------------------------------------------------
 
 /// The small mixed-shape scene snapshot at step 30.
-fn snapshot_scene(mode: Mode) -> World {
-    let mut world = world_with_ground(mode, true);
+fn snapshot_scene(mode: Mode, exec: ExecConfig) -> World {
+    let mut world = world_with_ground(mode, exec, true);
     ground(&mut world);
     let mut box_shape = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
     box_shape.density = 1000.0;
@@ -176,30 +260,34 @@ fn snapshot_scene(mode: Mode) -> World {
 }
 
 /// The FNV-1a of the framed snapshot bytes and the state hash, at step 30.
-fn run_snapshot(mode: Mode) -> (u64, u64, usize) {
-    let mut world = snapshot_scene(mode);
+fn run_snapshot(mode: Mode, exec: ExecConfig) -> LegResult {
+    let mut world = snapshot_scene(mode, exec);
+    let mut rows = Rows::default();
     for _ in 0..30 {
         world.step(DT);
+        rows.record(&world);
     }
     let bytes = world.save_snapshot().expect("save snapshot");
-    (snap::fnv1a(&bytes), world.state_hash(), bytes.len())
+    LegResult {
+        digest: Digest {
+            hash: world.state_hash(),
+            snapshot: Some((snap::fnv1a(&bytes), bytes.len())),
+        },
+        rows,
+    }
 }
 
 #[test]
 fn world_snapshot_byte_identity_digest() {
-    let strict = run_snapshot(Mode::Strict);
-    let again = run_snapshot(Mode::Strict);
-    assert_eq!(strict, again, "two Strict runs diverged");
-    let fast = run_snapshot(Mode::Fast);
-    assert_eq!(strict, fast, "Fast diverged from Strict");
-    println!(
-        "{LEG_PREFIX} world_snapshot_byte_identity fnv={:#018x} hash={:#018x} len={}",
-        strict.0, strict.1, strict.2
+    check_legs(
+        "world_snapshot_byte_identity",
+        run_snapshot,
+        Digest {
+            hash: 0x8dd5_0422_192e_1494,
+            snapshot: Some((0x6586_cc16_b4ca_69fd, 5708)),
+        },
+        true,
     );
-    const PIN_FNV: u64 = 0x2670_ea60_c6ee_39cd;
-    const PIN_HASH: u64 = 0x812f_e9fa_c063_dec6;
-    assert_eq!(strict.0, PIN_FNV, "fnv golden moved: {:#018x}", strict.0);
-    assert_eq!(strict.1, PIN_HASH, "hash golden moved: {:#018x}", strict.1);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,9 +295,9 @@ fn world_snapshot_byte_identity_digest() {
 // ---------------------------------------------------------------------------
 
 /// Six humanoid ragdolls piled two deep (3×2 footprint × 2 layers) on the ground; 60 steps.
-fn run_ragdoll_pile(mode: Mode) -> u64 {
+fn run_ragdoll_pile(mode: Mode, exec: ExecConfig) -> LegResult {
     let profile = JointProfile::JOINT_HEAVY;
-    let mut world = world_with_ground(mode, true);
+    let mut world = world_with_ground(mode, exec, true);
     let mut ground_shape = ShapeDef::new(Shape::half_space(Vec3::Y, 0.0));
     ground_shape.material.friction = 0.75;
     world
@@ -225,22 +313,25 @@ fn run_ragdoll_pile(mode: Mode) -> u64 {
             .create_ragdoll(&mut world, idx as u32)
             .expect("pile ragdoll");
     }
+    let mut rows = Rows::default();
     for _ in 0..60 {
         world.step_with_math(DT, &PinnedLibm);
+        rows.record(&world);
     }
-    world.state_hash()
+    rows.finish(world.state_hash())
 }
 
 #[test]
 fn ragdoll_pile_fixed_digest() {
-    let strict = run_ragdoll_pile(Mode::Strict);
-    let again = run_ragdoll_pile(Mode::Strict);
-    assert_eq!(strict, again, "two Strict runs diverged");
-    let fast = run_ragdoll_pile(Mode::Fast);
-    assert_eq!(strict, fast, "Fast diverged from Strict");
-    println!("{LEG_PREFIX} ragdoll_pile hash={strict:#018x}");
-    const PIN: u64 = 0x5fca_4771_7569_7c44;
-    assert_eq!(strict, PIN, "golden moved: {strict:#018x}");
+    check_legs(
+        "ragdoll_pile",
+        run_ragdoll_pile,
+        Digest {
+            hash: 0xe479_3082_cb00_4fb8,
+            snapshot: None,
+        },
+        true,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -249,9 +340,9 @@ fn ragdoll_pile_fixed_digest() {
 
 /// A wagon on flat ground, trotting with a steering switch at step 60; the world+wagon mixed
 /// hash after 120 steps.
-fn run_wagon(mode: Mode) -> u64 {
+fn run_wagon(mode: Mode, exec: ExecConfig) -> LegResult {
     let math = PinnedLibm;
-    let mut world = world_with_ground(mode, true);
+    let mut world = world_with_ground(mode, exec, true);
     let ground_shape = ShapeDef::new(Shape::half_space(Vec3::Y, 0.0));
     world
         .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, ground_shape))
@@ -261,6 +352,7 @@ fn run_wagon(mode: Mode) -> u64 {
         ..WagonDef::default()
     };
     let mut wagon = Wagon::create(&mut world, &def, &math).expect("wagon");
+    let mut rows = Rows::default();
     for i in 0..120 {
         let input = WagonInput {
             gait: WagonGait::Trot,
@@ -268,21 +360,23 @@ fn run_wagon(mode: Mode) -> u64 {
             brake: false,
         };
         wagon.step(&mut world, input, DT, &math);
+        rows.record(&world);
     }
     let mut m = Mix::new(u64::from_le_bytes(*b"PHYS2WAG"));
     world.hash_into(&mut m);
     wagon.hash_into(&mut m);
-    m.finish()
+    rows.finish(m.finish())
 }
 
 #[test]
 fn wagon_fixed_digest() {
-    let strict = run_wagon(Mode::Strict);
-    let again = run_wagon(Mode::Strict);
-    assert_eq!(strict, again, "two Strict runs diverged");
-    let fast = run_wagon(Mode::Fast);
-    assert_eq!(strict, fast, "Fast diverged from Strict");
-    println!("{LEG_PREFIX} wagon hash={strict:#018x}");
-    const PIN: u64 = 0x8386_6648_9227_229d;
-    assert_eq!(strict, PIN, "golden moved: {strict:#018x}");
+    check_legs(
+        "wagon",
+        run_wagon,
+        Digest {
+            hash: 0x8386_6648_9227_229d,
+            snapshot: None,
+        },
+        false,
+    );
 }

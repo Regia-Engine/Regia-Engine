@@ -9,7 +9,7 @@
 
 Both live in `regia_detsim::ai` (re-exported as `regia_ai::det`); the hooks live in `regia_framework::rules::bots`
 (ADR-8554). All of it is lockstep code: the same inputs give the same bits on every peer, and
-`cargo xtask det-scan` checks it. The code has the same bits as Direct Order 27's sim (copied under ADR-8012), so
+`cargo xtask det-scan` checks it. The code has the same bits as a partner game's sim (copied under ADR-8012), so
 a game moving its AI onto Regia keeps its checksums. A game's resource economy stays in the game.
 
 ## Formations
@@ -148,7 +148,7 @@ overlay.
 
 ## Tests
 
-- `cargo test -p regia_detsim --test ai_wingman`: Direct Order 27's wingman acceptance (spacing within ±20 %
+- `cargo test -p regia_detsim --test ai_wingman`: a partner game's wingman acceptance (spacing within ±20 %
   standing and while the leader moves, every slot clear of the leader's lane, no friendly fire into the player's
   line, every command resolving on the first tick through the real motor, ten escorts settling clear, Re-up
   routing, fighting withdrawals).

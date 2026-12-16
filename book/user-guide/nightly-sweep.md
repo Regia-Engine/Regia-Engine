@@ -7,13 +7,13 @@ agent-protocol surface.
 
 ## Scenes and profiles
 
-| Scene | `do27_chase` run |
+| Scene | `partner_chase` run |
 |---|---|
 | `cold` | first launch, empty pipeline cache, 2 frames |
 | `replay` | `--replay-seconds` of play (default 120, 30 s warm-up; under 30 s uses a 2-frame warm-up) on the warm cache |
 | `quit` | 1 frame on the warm cache, then a clean exit |
 
-| Profile | Extra `do27_chase` arguments |
+| Profile | Extra `partner_chase` arguments |
 |---|---|
 | `high` | none (host defaults, native resolution) |
 | `mid` | `--tier mid` |
@@ -33,7 +33,7 @@ missing or unreadable summary is a `fail` row. The crash test stays in `player-s
 ## Running it
 
 ```sh
-cargo xtask nightly-sweep --out target/nightly-sweep --content /path/to/do27-content
+cargo xtask nightly-sweep --out target/nightly-sweep --content /path/to/partner-content
 ```
 
 | Flag | Meaning |
@@ -41,8 +41,8 @@ cargo xtask nightly-sweep --out target/nightly-sweep --content /path/to/do27-con
 | `--out DIR` | required; receives `sweep.csv`, `sweep.json`, and `<profile>/<scene>/{summary.json,run.log}` |
 | `--profiles LIST` | comma list of `high`, `mid`, `low`, `high-1080p`, `mid-1080p`, `low-1080p`, or `1080p` for the last three (default `high,mid,low`) |
 | `--replay-seconds N` | measured seconds of each replay (default 120) |
-| `--bin PATH` | prebuilt `do27_chase`; otherwise built with `cargo build --release -p lookdev --bin do27_chase` |
-| `--content DIR` | DO27 content root (the directory holding `maps/<map>/level.ron`); otherwise `REGIA_DO27_CONTENT` |
+| `--bin PATH` | prebuilt `partner_chase`; otherwise built with `cargo build --release -p lookdev --bin partner_chase` |
+| `--content DIR` | Partner content root (the directory holding `maps/<map>/level.ron`); otherwise `REGIA_PARTNER_CONTENT` |
 | `--timeout-seconds N` | per-launch ceiling (default 900) |
 | `--date D` | date written to the JSON (default `date +%F`) |
 | `--dry-run` | write the planned rows, launch nothing |
@@ -57,13 +57,13 @@ not driving and starts held-view reuse, which would add a one-off bind-group cos
 (default 600 s) does not shorten its replay but prints how many seconds of it are parked, and takes `--size WxH` for the
 cold, replay and quit launches.
 
-The `cold` and `quit` scenes run with `--warmup 0`, so `do27_chase` prints `verdict: n/a (no warm-up frames ...)` for
+The `cold` and `quit` scenes run with `--warmup 0`, so `partner_chase` prints `verdict: n/a (no warm-up frames ...)` for
 them instead of a spec 27 § 2.4 pass or fail: the first frames create every pipeline and bind group. The replay rows
 keep the verdict.
 
 `--replay-seconds` is simulated time at 60 Hz: the replay measures `N x 60` frames, so its wall time
 (`seconds` in the output) is shorter than `N` on a card faster than 60 fps. Each child runs in the workspace, or in
-`--out` when the workspace is not on the machine, so a copied `xtask` and `do27_chase` pair runs on a test box that has
+`--out` when the workspace is not on the machine, so a copied `xtask` and `partner_chase` pair runs on a test box that has
 no source tree (ADR-1336).
 
 ## Output

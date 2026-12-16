@@ -1,4 +1,4 @@
-# Hitches (`play.hitch_report`, the DO27 soak)
+# Hitches (`play.hitch_report`, the partner game soak)
 
 `specs/27` § 2.4 makes zero hitches a hard gate: after a 2 s warm-up, no pipeline or bind group is
 created on the frame path, no frame blocks on the GPU, no frame is over 50 ms, at most 0.1 % of
@@ -10,7 +10,7 @@ frames are over 2 × p50, p99/p50 ≤ 1.3, p99.9/p50 ≤ 2.0, and the longest fr
 {"jsonrpc":"2.0","id":1,"method":"play.hitch_report","params":{"seconds":60,"warmup_s":2,"drive":"chase","timeout_ms":62000}}
 ```
 
-The reply arrives after `warmup_s + seconds`. Omit `timeout_ms` and the connection waits exactly 30000 ms, then answers `F0006` while the measurement continues; a second call is `F0017`. A present `timeout_ms` waits that many milliseconds (at most 24 h) plus a 5 s grace. Set it to at least `(warmup_s + seconds) × 1000` (62000 here; the grace is extra). Each frame's interval is `RealTime::raw_delta()` (not clamped to 250 ms, so a 4.7 s stall reads 4700 ms; what a
+The reply arrives after `warmup_s + seconds`. Omit `timeout_ms` and the connection waits exactly 30000 ms, then answers `F0006` while the measurement continues. The next call replaces that orphaned report and starts its own; `F0017` comes only while a running report's caller still waits. A present `timeout_ms` waits that many milliseconds (at most 24 h) plus a 5 s grace. Set it to at least `(warmup_s + seconds) × 1000` (62000 here; the grace is extra). Each frame's interval is `RealTime::raw_delta()` (not clamped to 250 ms, so a 4.7 s stall reads 4700 ms; what a
 player sees); CPU and GPU times come from the `RuntimeRenderer`, each publication once (KI-RN-026, ADR-10193): a
 frame that rendered nothing or whose timestamp readback is still pending records no CPU or GPU value (0, absent)
 instead of the previous sample again, `cpu` and `gpu` are percentiles over the fresh samples only, and
@@ -30,6 +30,10 @@ was written. `gi probes` there is the probe update alone; the irradiance screen 
 (`gi lookup`, node `ssao`, which records it). `gpu_passes.stamps_outside_nodes` lists every timestamp written outside
 its node's record site (`[{ query, owner, written_in }]`); it is empty on a correct frame, and anything there means
 a pass time mixes in another node's work. `gpu_passes` is `null` without timestamp queries.
+`gpu_passes.forward_split` splits `forward_ms` at the stamps it already has (ADR-12523): `shared_ms` (the shared
+draw's colour: terrain and its grass), `refraction_copy_ms`, `glass_front_layer_ms`, `translucent_ms` (glass and the
+other blended draws), and `rest_ms`, what is left (opaque meshes, the sky, and the lighting work recorded before the
+forward pass inside the same interval). The in-pass parts read 0 on a device without in-pass timestamps.
 `gpu_passes.timestamp_mode` is how the stamps were written (ADR-8828): `between_passes`, or `pass_boundaries` on
 a device that samples timestamps only at pass boundaries (the times are converted to ms with the timestamp period
 wgpu reports). Metal on an Apple GPU is not timed (ADR-10943): its stage-boundary stamps read 0 there, so
@@ -85,7 +89,7 @@ resource. Only one report runs at a time (`F0017`).
 | `inline_sky_bakes` > 0, 40–80 ms frames on sun moves or 10 m camera height changes | Atmosphere tables and the sky IBL integrated on the CPU inside the frame | `FrameRenderer::set_async_sky(true)` (on by default in `RuntimeRenderer`) |
 | Long frames on camera cuts with `scatter update` time | A cut asks for a whole region's scatter tiles at once | `ScatterField::set_tile_budget(12)` (nearest tiles first) |
 | One 50–300 ms frame about half a second after spawn, nearly all `scatter update`, only on CPUs with ≤ 12 threads and with the GPU probes on (Desktop High/Ultra) | Before ADR-176 (scatter stall): `ScatterField::update` waited for a needed tile's background placement, queued on the async pool (cpus / 4 threads) behind the probes' brick bakes | Fixed: a needed tile still queued is placed on the caller (`ScatterStreamStats::replaced_tiles`); `update` never waits for the pool. If it comes back, look for a new `block_on` of pool work on the frame thread |
-| 100–600 ms frames with CPU ≈ normal, no creates, no run-queue wait, and one or two **major** page faults (`do27_chase` CSV `major_faults`, `spawn_major_faults`), on spawns; only on a box short of memory | The spawn read data nothing else read for seconds (the terrain heights where the effect lands) and the OS had swapped it out | Data a frame may read at any point registers a `regia_core::residency::ResidentRegion` (`TerrainMap` does); `regia_app::ResidencyPlugin` (in `DefaultPlugins`) keeps it paged in. Reproduce on a loaded box, or with `do27_chase --memory-squeeze MB[:MS][:file]` / `SPAWN_SOAK_SQUEEZE` (mind: a few MiB/s already thrashes) |
+| 100–600 ms frames with CPU ≈ normal, no creates, no run-queue wait, and one or two **major** page faults (`partner_chase` CSV `major_faults`, `spawn_major_faults`), on spawns; only on a box short of memory | The spawn read data nothing else read for seconds (the terrain heights where the effect lands) and the OS had swapped it out | Data a frame may read at any point registers a `regia_core::residency::ResidentRegion` (`TerrainMap` does); `regia_app::ResidencyPlugin` (in `DefaultPlugins`) keeps it paged in. Reproduce on a loaded box, or with `partner_chase --memory-squeeze MB[:MS][:file]` / `SPAWN_SOAK_SQUEEZE` (mind: a few MiB/s already thrashes) |
 | `bind_groups`/`buffers` > 0 on spawn frames in the runtime, labels `gpu cull`, `instance objects`, `velocity objects` | Spawned objects pushed the per-instance buffers past a power of two | `RuntimeRenderer` reserves 1024 draws (`RUNTIME_INSTANCE_RESERVE`); call `RuntimeRenderer::reserve_instances(n)` at level load for more |
 | Every ~20 s a burst of `sssr *`, `spd depth`, `spd params`, `spd unused level` creates (≈ 70 MB of textures at 1440p), with an `sssr probe` bind group ~150 frames before it | Before ADR-168: the stochastic SSR pass went dormant when nothing glossy was in view, freed its targets, and re-allocated them on the wake | Fixed: dormant keeps the targets (≈ 185 MiB at 1440p, ≈ 416 MiB at 4K) and zeroes them on the wake. If these labels come back, something freed them: `FrameRenderer::trim_memory()` / `regia_render::signal_memory_pressure()` (the OS low-memory event) do on purpose, a resize or quality change does too |
 | `pipelines`/`bind_groups`/`buffers` = 1 each on the first dust or smoke spawn, labels `vfx soft composite`, `vfx soft composite bg`, `vfx soft composite params` | Before midplay-creates: the soft-particle layer built its composite pipeline and bind group on its first soft particle | Fixed: built on the first HDR frame that enables the layer (warm-up), whether or not soft particles are alive |
@@ -125,12 +129,12 @@ The normal protocol call on a running app continues to measure real frame interv
 {"jsonrpc":"2.0","id":2,"method":"play.hitch_report","params":{"seconds":60,"warmup_s":3,"drive":"spawns","timeout_ms":63000}}
 ```
 
-The spawn path carries spans for a profiler or `do27_chase --slow-spans`: `vfx_spawn`,
+The spawn path carries spans for a profiler or `partner_chase --slow-spans`: `vfx_spawn`,
 `vfx_schedule`, `vfx_upload`, `decal_spawn`/`decal_update`, `scene_spawn`, `prefab_instantiate`,
 `cooked_scene_spawn`, `level_spawn`, `asset_load` (with `kind`), `mesh_upload` and `material_upload`
 (the renderer's first sight of a mesh or material), `audio_drain`, `audio_start_voice`,
 `audio_start_emitter`, and the existing `sync_added_bodies` (physics) and `ScatterField::update`
-(scatter re-tile). In `do27_chase` the soak's spawn step is the top-level `soak_spawn` span and the
+(scatter re-tile). In `partner_chase` the soak's spawn step is the top-level `soak_spawn` span and the
 `spawn_ms` column.
 
 `SPAWN_SOAK_SPANS=1` on the arena test times every span per frame and prints, per span, the mean
@@ -139,9 +143,9 @@ spawn frames with the frame before each. Read the entries before blaming the spa
 spawn lands on the frame after a long one, which also runs more fixed physics steps (2026-10-08 on
 a loaded 5090: 1.5 steps against 0.87, every span ≈ 25 % slower; `spawn_drive` itself 0.06 ms).
 
-## The DO27 soak (look-dev)
+## The partner game soak (look-dev)
 
-`do27_chase --soak long|minute` drives every region of both DO27 maps through the full runtime
+`partner_chase --soak long|minute` drives every region of both partner maps through the full runtime
 frame (a boustrophedon over 84 % of each map after the road), cuts to the UE plate cameras and to
 teleports every 12 s, jumps the time of day every 20 s, and spawns VFX plus a decal every 4 s (`--spawn-every-s S` for a spawn burst). It
 prints this same report per map; `--timeline-dir DIR` writes `<map>.csv` (one row per frame:
@@ -152,14 +156,14 @@ them). `--bare` reproduces the frame path of 2026-10-07 (no prewarm, no tile bud
 workload. On a shared machine, read that floor before blaming the engine for CPU-side spikes.
 
 To find creates the counters cannot see (a crate holding a raw `wgpu::Device`), build with
-`cargo run -p lookdev --features wgpu-spans --bin do27_chase -- --census ...`. Every
+`cargo run -p lookdev --features wgpu-spans --bin partner_chase -- --census ...`. Every
 `Device::create_*` inside a frame is printed with its call chain. `--slow-spans MS` prints the span
 breakdown of every frame longer than `MS`.
 
-## Soak on a DO27 bundle (lookdev harness)
+## Soak on a partner game bundle (lookdev harness)
 
-This is a developer harness, not an agent method. `do27_chase --soak minute --content <bundle>` runs the hitch soak on a
-DO27 content bundle named on the command line (read-only; `REGIA_DO27_CONTENT` is the fallback).
+This is a developer harness, not an agent method. `partner_chase --soak minute --content <bundle>` runs the hitch soak on a
+partner content bundle named on the command line (read-only; `REGIA_PARTNER_CONTENT` is the fallback).
 `--hitch-csv <path>` writes one row per measured frame (`frame,t_s,wall_ms,ratio,hitch,events`); `hitch` is 1 when the
 frame took more than twice the run's median. `--camera-path orbit|line|figure8` replaces the plate-camera cuts with a
 deterministic path. An output path inside the bundle is refused.
@@ -167,7 +171,7 @@ deterministic path. An output path inside the bundle is refused.
 ## Held views and plate cameras (ADR-2585)
 
 A held camera freezes after 32 frames on a TAAU tier: the screen-space passes stop and post reads the resolve's last
-output. A hitch after a cut to a plate camera is checked with a drive like the soak's, without DO27 content:
+output. A hitch after a cut to a plate camera is checked with a drive like the soak's, without partner content:
 `cargo test -p regia_render --test warm_drive_creates` (a warm-up, a held camera until it freezes, a cut back to moving
 frames, a second held camera; it asserts zero bind groups and pipelines after the warm-up, by label). On lavapipe the
 same drive reproduced the soak's `hist bg` ×3 + `post bg` on the second hold before the fix. The fade overlay, HDR

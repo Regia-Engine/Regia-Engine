@@ -21,7 +21,7 @@
 //! clusters cast too ([`crate::visbuffer::VisBufferSettings::cluster_shadows`]).
 //! [`ClusterLodHandoff`] counts the meshes handed over.
 //!
-//! **Shadow LOD hint** (ADR-1622, DO27 request DO-6): a [`ShadowLodHint`] on a chained entity
+//! **Shadow LOD hint** (ADR-1622, partner request DO-6): a [`ShadowLodHint`] on a chained entity
 //! bounds the LOD its shadow draws use: `max_lod` caps how coarse the shadow may get (a hero
 //! object whose coarse shadow would pop or self-shadow badly), `min_lod` keeps the shadow at or
 //! below a level of detail (a busy prop whose fine shadow costs more than it shows). The colour

@@ -243,6 +243,24 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
         &[bytes("query", 1024)],
     ),
+    c(
+        "agent.find_tool",
+        r#"{"query":"shadow","limit":20}"#,
+        &[],
+        &[bytes("query", 1024)],
+    ),
+    c(
+        "agent.describe_tool",
+        r#"{"name":"scene.spawn"}"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "agent.call_tool",
+        r#"{"name":"scene.spawn","params":{}}"#,
+        &["F0003"],
+        &[],
+    ),
     c("agent.guide", r#"{ "topic": "testing" }"#, &["F0003"], &[]),
     c("agent.schema", r#"{ "method": "scene.spawn" }"#, &["F0003"], &[]),
     c("agent.changes", r#"{ "since": 0, "limit": 200 }"#, &[], &[]),
@@ -653,7 +671,7 @@ pub const CONTRACTS: &[MethodContract] = &[
     ),
     heavy(
         "feedback.capture",
-        r#"{ "category": "visual", "note": "hull flickers at the gate", "screenshot": true }"#,
+        r#"{ "category": "visual", "note": "hull flickers at the gate", "screenshot": true, "include": ["logs", "content"] }"#,
         &["F0003"],
         &[bytes("note", 65536)],
     ),
@@ -662,6 +680,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "name": "feedback-2026-10-11_14-02-31-visual.zip" }"#,
         &["F0003"],
         &[],
+    ),
+    c(
+        "privacy.scrub_preview",
+        r#"{ "text": "(\n    token: \"tok-1234\",\n    volume: 0.5,\n)", "mode": "settings" }"#,
+        &[],
+        &[bytes("text", 262_144), bytes("mode", 16)],
     ),
     c(
         "telemetry.get_last_summary",
@@ -1192,6 +1216,40 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c("render.get_csm_splits", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_csm_splits",
+        r#"{"splits": [5, 15, 40, 100]}"#,
+        &["F0003"],
+        &[],
+    ),
+    c("render.get_ambient_tint", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_ambient_tint",
+        r#"{"rgb": [1.0, 0.85, 0.7]}"#,
+        &["F0003"],
+        &[],
+    ),
+    c("render.get_ambient_color", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_ambient_color",
+        r#"{"rgb": [0.0, 0.0, 1.0]}"#,
+        &["F0003"],
+        &[],
+    ),
+    c("render.material_quality", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_material_quality",
+        r#"{"level": "low"}"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "render.prewarm_material_quality",
+        r#"{"levels": ["high", "low"]}"#,
+        &["F0003"],
+        &[],
+    ),
     c("render.get_gi_mode", r#"{}"#, &["F0003"], &[]),
     c("level.get_baked_gi", r#"{}"#, &[], &[]),
     c("render.problems", r#"{}"#, &["F0003"], &[]),
@@ -1523,6 +1581,31 @@ pub const CONTRACTS: &[MethodContract] = &[
             range("max_hull_vertices", 0.0, 4096.0),
         ],
     ),
+    c(
+        "feel.compare",
+        r#"{ "before": "feel/hover-accel.feelrec", "after": "feel/hover-accel.after.feelrec", "tolerance": "feel/hover-accel.feeltol.ron" }"#,
+        &[
+            "F0003",
+            "feel_compare_invalid",
+            "feel_io",
+            "feel_recording_invalid",
+            "feel_recording_version",
+            "feel_tolerance_invalid",
+            "feel_tolerance_version",
+        ],
+        &[],
+    ),
+    c(
+        "feel.record",
+        r#"{ "start": { "scenario": "hover-accel", "channels": ["speed", "yaw_rate"] } }"#,
+        &[
+            "feel_io",
+            "feel_record_invalid",
+            "feel_recorder_missing",
+            "feel_recording_invalid",
+        ],
+        &[],
+    ),
     c("physics.vehicles", r#"{ "entity": 4294967310 }"#, &["F0003"], &[]),
     c(
         "physics.vehicle_input",
@@ -1578,6 +1661,44 @@ pub const CONTRACTS: &[MethodContract] = &[
     c(
         "physics.debug_draw",
         r#"{ "on": true, "kinds": ["contacts", "joints", "com"] }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "physics.record_start",
+        r#"{ "channels": ["bodies", "contacts", "queries"], "source": "local", "cap_bytes": 268435456 }"#,
+        &["F0003"],
+        &[],
+    ),
+    c("physics.record_stop", r#"{}"#, &["F0003"], &[]),
+    c("physics.recorder_status", r#"{}"#, &["F0003"], &[]),
+    c(
+        "physics.capture_seek",
+        r#"{ "step": 120, "max_bodies": 16 }"#,
+        &["F0003"],
+        &[range("max_bodies", 0.0, 4096.0)],
+    ),
+    c(
+        "physics.capture_query",
+        r#"{ "step": 120, "entity": 4294967301 }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "physics.capture_list_queries",
+        r#"{ "kind": "ray", "hit": false }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "physics.capture_open",
+        r#"{ "path": "capture.physrec" }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "physics.capture_save",
+        r#"{ "path": "capture.physrec" }"#,
         &["F0003"],
         &[],
     ),
@@ -2315,7 +2436,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         "render.set_studio_environment",
         r#"{ "kind": "gradient", "zenith": [2400.0, 4200.0, 8000.0], "horizon": [2600.0, 2800.0, 3000.0], "ground": [600.0, 600.0, 600.0] }"#,
         &["F0003"],
-        &[range("falloff", 0.05, 16.0)],
+        &[range("falloff", 0.05, 16.0), range("yaw", -6.3, 6.3)],
     ),
     c("render.get_studio_environment", r#"{}"#, &["F0003"], &[]),
     c(
@@ -2387,6 +2508,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "segments": [{ "from": [-142.8, -286.0], "to": [-170.0, -256.0], "width_m": 20.0 }] }"#,
         &["F0003"],
         &[items("shapes", 64), items("segments", 64)],
+    ),
+    c(
+        "terrain.set_underside",
+        r#"{ "shapes": [{ "rect": { "center": [0.0, 0.0], "half_extents": [14.0, 14.0], "rotation_radians": 0.0 } }] }"#,
+        &["F0003"],
+        &[items("shapes", 64)],
     ),
     c(
         "terrain.load_holes",
@@ -2558,7 +2685,7 @@ pub const CONTRACTS: &[MethodContract] = &[
     c("coroutines.list", r#"{}"#, &["F0003"], &[]),
     heavy(
         "replay.load",
-        r#"{ "path": "saved/replays/1760000000000-ironreach-tdm.do27replay" }"#,
+        r#"{ "path": "saved/replays/1760000000000-ironreach-tdm.matchreplay" }"#,
         &[],
         &[],
     ),
@@ -2799,6 +2926,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[range("softness", 0.0, 0.5)],
     ),
+    c("render.capture_frame", r#"{}"#, &[], &[]),
     c(
         "render.capture_plan",
         r#"{ "preset": "showcase_4k60", "name": "forest", "duration_s": 20 }"#,
@@ -3058,6 +3186,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c(
+        "render.set_anisotropy",
+        r#"{ "anisotropy": "4" }"#,
+        &["F0003"],
+        &[],
+    ),
     c("audio.medium", r#"{}"#, &["F0013"], &[]),
     c(
         "audio.propagation",
@@ -3253,6 +3387,7 @@ pub const CONTRACTS: &[MethodContract] = &[
     c("render.set_valley_mist", r#"{}"#, &[], &[]),
     c("render.get_weather", r#"{}"#, &[], &[]),
     c("render.set_weather", r#"{}"#, &[], &[]),
+    c("render.weather_volumes", r#"{}"#, &[], &[]),
     c("render.scene_wind", r#"{}"#, &[], &[]),
     c(
         "render.set_scene_wind",
@@ -5243,6 +5378,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "base_url": "http://127.0.0.1:9/game" }"#,
         &[
             "chunk_base_mismatch",
+            "content_manifest_rollback",
             "content_signature_invalid",
             "content_signature_missing",
             "manifest_missing",
@@ -6182,12 +6318,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[range("top", 1.0, 5000.0)],
     ),
-    // F0003 without a profiler or while the timeline is off (ADR-7325).
+    // F0003 without a profiler or while the timeline is off (ADR-7325, ADR-14888).
     c(
         "profiler.timeline",
         r#"{ "max_spans": 1000 }"#,
         &["F0003"],
-        &[range("max_spans", 1.0, 100000.0), range("frames", 1.0, 8.0)],
+        &[range("max_spans", 1.0, 100000.0), range("frames", 1.0, 300.0)],
     ),
     // Answers without a profiler (frame numbers read 0); F0002 bad_names, bad_since_mark and
     // bad_modules are universal.
@@ -6196,6 +6332,32 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "names": ["enemies_alive"], "since_mark": 0, "modules": true }"#,
         &[],
         &[],
+    ),
+    // F0003 without a profiler or while the timeline is off (ADR-14888).
+    c(
+        "profiler.range_table",
+        r#"{ "mode": "instance", "sort": "inclusive", "limit": 50 }"#,
+        &["F0003"],
+        &[range("frames", 1.0, 300.0), range("limit", 1.0, 5000.0)],
+    ),
+    c(
+        "profiler.find",
+        r#"{ "query": "render", "direction": "next", "limit": 50 }"#,
+        &["F0003"],
+        &[range("frames", 1.0, 300.0), range("limit", 1.0, 5000.0)],
+    ),
+    // F0003 without a profiler or while the timeline is off (ADR-15117).
+    c(
+        "profiler.call_trees",
+        r#"{ "span": "sim", "depth": 8 }"#,
+        &["F0003"],
+        &[range("frames", 1.0, 300.0), range("depth", 1.0, 32.0)],
+    ),
+    c(
+        "profiler.export",
+        r#"{ "table": "frame_history", "format": "csv" }"#,
+        &["F0003"],
+        &[range("frames", 1.0, 300.0), range("max_spans", 1.0, 100000.0)],
     ),
     c(
         "world.hlod_proxy",
@@ -6693,7 +6855,7 @@ pub const CONTRACTS: &[MethodContract] = &[
     ),
     c(
         "configurator.contract_check",
-        r#"{ "document": { "schema": "jewelry.build/1" }, "interface": "build" }"#,
+        r#"{ "document": { "schema": "jewelry.build/2" }, "interface": "build" }"#,
         &["F0003"],
         &[],
     ),
@@ -6815,7 +6977,15 @@ pub const CONTRACTS: &[MethodContract] = &[
     c(
         "looks.cut",
         r#"{ "cut_type": "round_brilliant", "width_mm": 3.0 }"#,
-        &["looks_bad_size", "looks_missing_param", "looks_unknown_cut"],
+        &[
+            "looks_bad_size",
+            "looks_bad_value",
+            "looks_material_missing_field",
+            "looks_material_not_drawable",
+            "looks_material_unknown_cut",
+            "looks_missing_param",
+            "looks_unknown_cut",
+        ],
         &[],
     ),
     heavy(
@@ -6936,6 +7106,19 @@ pub const CONTRACTS: &[MethodContract] = &[
             "asset_ids_write_failed",
             "path_outside_project",
         ],
+        &[],
+    ),
+    // The asset path redirect table `assets/.redirects.ron` (ADR-14445).
+    c(
+        "assets.redirects",
+        r#"{ "to": "assets/rock.png" }"#,
+        &["redirects_invalid"],
+        &[],
+    ),
+    c(
+        "assets.remove_redirect",
+        r#"{ "from": "assets/old/rock.png" }"#,
+        &["redirects_invalid", "redirects_write_failed"],
         &[],
     ),
     c(
@@ -7097,6 +7280,7 @@ pub const CONTRACTS: &[MethodContract] = &[
             "bad_params",
             "chunk_base_mismatch",
             "chunk_in_use",
+            "content_manifest_rollback",
             "content_signature_invalid",
             "content_signature_missing",
             "manifest_missing",
@@ -7104,6 +7288,21 @@ pub const CONTRACTS: &[MethodContract] = &[
             "source_unreachable",
         ],
         &[bytes("base_url", 4096)],
+    ),
+    c(
+        "content.adopt_dlc",
+        r#"{ "chunk": "hats", "base_url": "http://127.0.0.1:9/game" }"#,
+        &[
+            "bad_params",
+            "chunk_in_use",
+            "content_signature_invalid",
+            "content_signature_missing",
+            "io",
+            "manifest_missing",
+            "source_not_supported",
+            "source_unreachable",
+        ],
+        &[bytes("chunk", 64), bytes("base_url", 4096)],
     ),
     c("render.frame_work", r#"{}"#, &[], &[]),
     // Trailers (book/agents/trailers.md, ADR-3281).
@@ -8345,6 +8544,11 @@ pub const CONTRACTS: &[MethodContract] = &[
         "detsim.walker_simulate",
         r#"{ "steps": 120, "inputs": [{ "move_z": -1.0, "ticks": 60 }, { "jump": true }] }"#,
         &[
+            "character_bad_dt",
+            "character_bad_input",
+            "character_bad_params",
+            "character_bad_result",
+            "character_bad_state",
             "walker_bad_inputs",
             "walker_bad_params",
             "walker_bad_steps",
@@ -8571,6 +8775,8 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("render.dynres", r#"{}"#, &[], &[]),
+    // Present timestamps for frame pacing (ADR-14604).
+    c("render.present_times", r#"{}"#, &[], &[]),
     // The runtime renderer's per-frame load budget (ADR-7884).
     c(
         "render.load_budget",
@@ -8788,6 +8994,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "layout": "colemak" }"#,
         &["keyboard_layout_bad_params"],
         &[bytes("layout", 32)],
+    ),
+    c(
+        "input.keyboard_keymap",
+        r#"{ "logical": "a" }"#,
+        &["F0013", "keyboard_keymap_bad_params"],
+        &[bytes("logical", 64), bytes("physical", 64)],
     ),
     // Leashed photo mode (ADR-8415, book/agents/photo-mode.md).
     c("photo.enter", r#"{}"#, &["photo_not_allowed"], &[]),
@@ -9627,6 +9839,99 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003", "foliage_not_a_plant", "foliage_unknown_bone"],
         &[],
     ),
+    // Conversations over the network (ADR-3243).
+    c(
+        "net.conversation_state",
+        r#"{ "history": 8 }"#,
+        &["F0003", "net_conversation_not_installed"],
+        &[range("history", 0.0, 256.0)],
+    ),
+    // The pipeline manifest recorder (ADR-14654).
+    c("render.pipeline_manifest", "{}", &[], &[]),
+    c(
+        "render.pipeline_manifest_record",
+        r#"{ "path": "manifests/opening.rpman", "tags": ["main_menu"] }"#,
+        &["F0011"],
+        &[items("tags", 64), bytes("path", 4096)],
+    ),
+    c(
+        "render.pipeline_manifest_stop",
+        r#"{ "entries": true }"#,
+        &[],
+        &[],
+    ),
+    // Planar reflection views (ADR-14607).
+    c("render.planar_reflections", "{}", &[], &[]),
+    // Pipeline manifest replay (ADR-14836): draws every recorded frame on the warm helpers.
+    heavy(
+        "render.pipeline_manifest_replay",
+        r#"{ "path": "manifests/opening.rpman" }"#,
+        &["F0011"],
+        &[bytes("path", 4096)],
+    ),
+    // Focus-loss audio policy (book/agents/audio-focus.md).
+    c("audio.state", r#"{}"#, &["F0013"], &[]),
+    c(
+        "audio.set_focus_policy",
+        r#"{ "policy": "duck", "db": -12.0 }"#,
+        &["F0013", "audio_focus_policy_bad_params"],
+        &[range("db", -100.0, 0.0)],
+    ),
+    c("destruction.box_cut_stats", r#"{}"#, &["F0003"], &[]),
+    heavy(
+        "material.tint_preview",
+        r#"{ "entity": 4294967301, "base_color": [0.5, 1.0, 0.0, 0.75], "emissive": [1.0, 0.0, 0.5], "emissive_intensity": 2.0 }"#,
+        &["F0003"],
+        &[items("base_color", 4), items("emissive", 3)],
+    ),
+    c(
+        "render.shared_value_get",
+        "{}",
+        &["shared_value_unknown_entry", "shared_value_unknown_set"],
+        &[],
+    ),
+    c(
+        "render.shared_value_set",
+        r#"{ "set": "weather", "entry": "tint", "value": [0.0, 1.0, 0.0] }"#,
+        &[
+            "shared_value_non_finite",
+            "shared_value_type_mismatch",
+            "shared_value_unknown_entry",
+            "shared_value_unknown_set",
+        ],
+        &[],
+    ),
+    c(
+        "render.shared_value_reset",
+        r#"{ "set": "weather" }"#,
+        &["shared_value_unknown_set"],
+        &[],
+    ),
+    // Synthetic heightfield bake report (ADR-15252). Not terrain.bake_report.
+    heavy(
+        "terrain.build_report",
+        r#"{ "resolution": 8, "steps": ["mountains", "droplet", "thermal"], "seed": 1, "platform": "desktop" }"#,
+        &["limit_exceeded", "unknown_step"],
+        &[
+            range("resolution", 2.0, 65_535.0),
+            items("steps", 8),
+            range("droplets", 0.0, 64.0),
+            range("max_steps", 0.0, 128.0),
+            range("thermal_iterations", 0.0, 4.0),
+        ],
+    ),
+    c(
+        "terrain.estimate",
+        r#"{ "resolution": 8, "steps": ["mountains"], "platform": "android" }"#,
+        &["unknown_step"],
+        &[
+            range("resolution", 2.0, 65_535.0),
+            items("steps", 8),
+            range("droplets", 0.0, 64.0),
+            range("max_steps", 0.0, 128.0),
+            range("thermal_iterations", 0.0, 4.0),
+        ],
+    ),
     c(
         "physics.debris_replay",
         r#"{"origin":[0,1,0],"velocity":[0,-2,0],"gravity":[0,0,0],"age":1,"tick_hz":1,"floor_point":[0,0,0],"floor_normal":[0,1,0],"restitution":0,"rest_speed":1,"max_ticks":10,"max_impacts":4,"normal_tolerance":0.001}"#,
@@ -9704,11 +10009,185 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
         &[items("inputs", 3_600)],
     ),
+    // Hover hulls as phys_core seam controllers with real per-part convex hulls (ADR-15574,
+    // book/agents/hover-hull-seam.md).
+    c(
+        "detsim.hover_hull_seam",
+        r#"{ "hull_types": [{ "half_length": 2.0, "half_width": 2.0, "mass_kg": 2000.0, "shape": { "parts": [{ "name": "chassis", "center": [0.0, -0.15, 0.0], "half": [2.0, 0.35, 2.0] }, { "name": "turret", "center": [0.0, 1.2, 0.0], "half": [0.4, 1.0, 0.5] }] } }], "hulls": [{ "pos": [0.0, -4.0], "input": [1.0, 0.0, 0.0] }], "bodies": [{ "entity_id": 100, "body_type": "dynamic", "pos": [0.0, 2.4, 1.0], "mass_kg": 60.0, "shape": { "sphere": { "radius": 0.2 } } }], "steps": 60 }"#,
+        &["hover_bad_input", "hover_bad_params", "hover_steps_limit"],
+        &[],
+    ),
+    // Spec hover (book/agents/det-hover-spec.md, ADR-15575). `steps` and `dt` are checked by the
+    // handler (hover_spec_steps_limit, hover_spec_bad_input), not by a contract limit.
+    heavy(
+        "detsim.hover_spec_step",
+        r#"{ "input": { "throttle": 1.0 }, "steps": 4 }"#,
+        &[
+            "hover_spec_bad_input",
+            "hover_spec_bad_params",
+            "hover_spec_steps_limit",
+        ],
+        &[],
+    ),
+    // Deterministic vehicle seats, APC boarding/unloading and pilot ejection (ADR-15582, book/agents/phys-seats.md).
+    c(
+        "detsim.seats_step",
+        r#"{ "config": { "passenger_count": 2 }, "script": [ { "at_tick": 0, "action": "board", "occupant": 1 }, { "at_tick": 5, "action": "eject", "occupant": 1 } ], "steps": 120 }"#,
+        &["seats_bad_params", "seats_steps_limit"],
+        &[items("script", 256)],
+    ),
+    heavy(
+        "physics.wreck_simulate",
+        r#"{ "steps": 90, "pickup_tick": 40, "collector": [6,9,0], "radius_m": 10 }"#,
+        &[],
+        &[
+            range("steps", 0.0, 600.0),
+            items("collector", 3),
+            range("restitution", 0.0, 1.0),
+        ],
+    ),
+    c(
+        "detsim.hover_fleet_disc_collide",
+        r#"{ "preset": "compat", "hull_types": [ { "radius_m": 2.5, "mass_kg": 30000.0 } ], "hulls": [ { "id": 10, "pos": [-15.0, 0.0], "yaw": 1.5707964, "input": [1.0, 0.0, 0.0] }, { "id": 20, "pos": [0.0, -15.0], "input": [1.0, 0.0, 0.0] } ], "steps": 120 }"#,
+        &["hover_bad_input", "hover_bad_params", "hover_steps_limit"],
+        &[],
+    ),
+    c(
+        "physics.hull_model_import",
+        r#"{ "parts": [{ "name": "box", "points": [[-1,-1,-1],[1,-1,-1],[-1,1,-1],[1,1,-1],[-1,-1,1],[1,-1,1],[-1,1,1],[1,1,1]] }] }"#,
+        &[
+            "hull_model_bad_bytes",
+            "hull_model_bad_magic",
+            "hull_model_empty",
+            "hull_sat_bad_params",
+        ],
+        &[
+            bytes("bytes_hex", 2 * 1024 * 1024),
+            bytes("magic_hex", 16),
+            items("parts", 128),
+        ],
+    ),
+    heavy(
+        "physics.hull_sat_step",
+        r#"{ "preset": "hover_legacy", "bodies": [{ "id": 1, "position": [0, 1, 0], "shape": { "kind": "sphere", "radius": 1.5 } }], "steps": 1 }"#,
+        &[
+            "hull_model_bad_bytes",
+            "hull_model_bad_magic",
+            "hull_model_empty",
+            "hull_sat_bad_params",
+            "hull_sat_steps_limit",
+        ],
+        &[items("bodies", 128), items("ground_impacts", 128)],
+    ),
+    heavy(
+        "physics.v2_walker_gait_simulate",
+        r#"{ "scenario": "flat_walk", "steps": 60 }"#,
+        &[],
+        &[items("inputs", 3_600)],
+    ),
+    // Framework hover contacts on HoverSeam (ADR-15613, book/agents/det-hover-contacts.md).
+    c(
+        "detsim.hover_contact_inspect",
+        r#"{}"#,
+        &["hover_bad_input", "hover_bad_params", "hover_steps_limit"],
+        &[],
+    ),
+    c(
+        "detsim.hover_contact_step",
+        r#"{ "hulls": [{ "pos": [0.0, 0.0], "input": [1.0, 0.0, 0.0] }, { "pos": [0.0, 6.0] }], "obstacles": [{ "id": 1, "centre": [0.0, 1.0, 12.0], "half": [4.0, 2.0, 0.5] }], "steps": 1, "dt": 0.016666668, "floor_y": 0.0, "mode": "strict" }"#,
+        &["hover_bad_input", "hover_bad_params", "hover_steps_limit"],
+        &[],
+    ),
+    c(
+        "detsim.hover_contact_assert",
+        r#"{ "hulls": [{ "pos": [0.0, 0.0], "input": [1.0, 0.0, 0.0] }], "steps": 1, "mode": "strict", "expect": { "max_events": 10 } }"#,
+        &[
+            "hover_bad_input",
+            "hover_bad_params",
+            "hover_contact_assert",
+            "hover_steps_limit",
+        ],
+        &[],
+    ),
+    // Swept-sphere hits against convex hull parts (ADR-15628, book/agents/projectile-hulls.md).
+    c(
+        "detsim.projectile_hull_cast",
+        r#"{ "from": [0.0, 0.0, 5.0], "to": [0.0, 0.0, -5.0], "radius": 0.05, "hulls": [{ "body": 1, "parts": [{ "center": [0.0, 0.0, 0.0], "half": [1.0, 1.0, 1.0] }] }] }"#,
+        &["projectile_hull_bad_input", "projectile_hull_limit"],
+        &[],
+    ),
+    // Layered trimesh, ceiling, moving-body and tagged hover (ADR-15612, book/agents/hover-layered.md).
+    c(
+        "detsim.hover_layered",
+        r#"{ "kind": "ramp", "steps": 30, "mode": "strict" }"#,
+        &["hover_bad_input", "hover_bad_params", "hover_steps_limit"],
+        &[range("steps", 1.0, 240.0)],
+    ),
+    c("physics.presentation_state", "{}", &[], &[]),
+    heavy(
+        "physics.presentation_preview",
+        r#"{ "position": [0,3,0], "impulse": [1,0,0], "steps": 1 }"#,
+        &["presentation_preview_invalid"],
+        &[
+            items("position", 3),
+            items("impulse", 3),
+            range("steps", 0.0, 120.0),
+        ],
+    ),
+    // Rigid grapple and carried cargo on a hover seam (ADR-15625, book/agents/hover-tow-carry.md).
+    c(
+        "detsim.hover_tow_attach",
+        r#"{ "hulls": [{ "pos": [0, 0], "mass_kg": 1000 }, { "pos": [0, -6], "mass_kg": 500 }], "tow": { "tug": 0, "target": 1, "mass_limit_kg": 2000, "offset": [0, 0, -4] }, "steps": 2 }"#,
+        &[
+            "tow_already_linked",
+            "tow_bad_input",
+            "tow_bad_params",
+            "tow_dead_hull",
+            "tow_mass_gate",
+            "tow_not_linked",
+            "tow_same_hull",
+            "tow_steps_limit",
+            "tow_unknown_slot",
+        ],
+        &[],
+    ),
+    c(
+        "detsim.hover_tow_detach",
+        r#"{ "hulls": [{ "pos": [0, 0], "mass_kg": 1000 }, { "pos": [0, -6], "mass_kg": 500 }], "tow": { "tug": 0, "target": 1, "mass_limit_kg": 2000, "offset": [0, 0, -4] }, "hold_steps": 0, "release_steps": 0, "detach_what": "tow" }"#,
+        &[
+            "tow_already_linked",
+            "tow_bad_input",
+            "tow_bad_params",
+            "tow_dead_hull",
+            "tow_mass_gate",
+            "tow_not_linked",
+            "tow_same_hull",
+            "tow_steps_limit",
+            "tow_unknown_slot",
+        ],
+        &[],
+    ),
+    c(
+        "detsim.hover_tow_state",
+        r#"{ "hulls": [{ "pos": [0, 0], "mass_kg": 1000 }], "steps": 1 }"#,
+        &[
+            "tow_already_linked",
+            "tow_bad_input",
+            "tow_bad_params",
+            "tow_dead_hull",
+            "tow_mass_gate",
+            "tow_not_linked",
+            "tow_same_hull",
+            "tow_steps_limit",
+            "tow_unknown_slot",
+        ],
+        &[],
+    ),
 ];
 
 /// Contracts of the built-in extension methods (ADR-1809): the `curves.*`, `chooser.*`,
 /// `abilities.*`, `physics.cloth_*`, `render.breadcrumbs` and `telemetry.*` trace methods
-/// (ADR-2307) that `AgentPlugin` installs on the world's
+/// (ADR-2307) and the `update.*` methods (ADR-14850) that `AgentPlugin` installs on the world's
 /// `AgentExtension` (see `crate::install_builtin_extensions`). They are not in
 /// [`crate::schema::METHODS`], so they are kept apart from [`CONTRACTS`]; their lowercase codes are
 /// documented on their book pages (`book/agents/curve-tables.md`, `choosers.md`, `abilities.md`,
@@ -10239,6 +10718,8 @@ pub const EXTENSION_CONTRACTS: &[MethodContract] = &[
         ],
         &[],
     ),
+    c("update.status", r#"{}"#, &["invalid_value", "unknown_field"], &[]),
+    c("update.check", r#"{}"#, &["invalid_value", "unknown_field"], &[]),
 ];
 
 // Host-side editor contracts: data only, with no runtime dependency on the editor.
@@ -10249,6 +10730,8 @@ const FRAME_DEBUGGER_CONTRACTS: &[MethodContract] = &[
         r#"{"action":"start"}"#,
         &[
             "capture_no_play_window",
+            "capture_no_session",
+            "capture_session_unreachable",
             "capture_unknown_pass",
             "frame_capture_action",
             "frame_capture_budget",
@@ -10427,6 +10910,26 @@ pub const WORLD_TOOL_HOST_CONTRACTS: &[MethodContract] = &[
         r#"{"op":"copy","rect":[0,0,16,16]}"#,
         &["terrain_region_invalid"],
         &[items("rect", 4), items("at", 2), bytes("path", 4096)],
+    ),
+    heavy(
+        "editor.terrain_mask",
+        r#"{"op":"paint","center":[0.0,0.0],"radius":8.0,"strength":1.0}"#,
+        &[
+            "terrain_mask_no_terrain",
+            "terrain_mask_bad_op",
+            "terrain_mask_bad_params",
+            "terrain_mask_stroke_active",
+        ],
+        &[
+            items("center", 2),
+            items("to", 2),
+            items("path", 4096),
+            items("rect", 4),
+            range("radius", 0.01, 4096.0),
+            range("hardness", 0.0, 1.0),
+            range("strength", 0.0, 1.0),
+            range("value", 0.0, 1.0),
+        ],
     ),
     heavy(
         "editor.terrain_spline",
@@ -10981,6 +11484,7 @@ mod tests {
             "scene.serialize",
             "package.parity",
             "physics.v2_vehicle_simulate",
+            "physics.v2_walker_gait_simulate",
         ] {
             assert_eq!(contract(name).map(|c| c.cost), Some(Cost::Heavy), "{name}");
         }

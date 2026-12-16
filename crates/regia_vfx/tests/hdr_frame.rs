@@ -89,6 +89,8 @@ fn puff() -> VfxSystemDef {
             bounds: None,
             budget: 8,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "puff".into(),
@@ -629,7 +631,7 @@ fn hdr_trail_is_as_bright_as_the_display_trail() {
 /// the receiver's light: multiply never prints brighter than the ground, and paint prints
 /// at most the ground × the albedo ratio (paint luma over the 0.45 reference ground, capped
 /// at 2×), in sun and in shade. A paint composite with a light floor of its own glows in
-/// shade (DO27's road read as a glowing ochre ribbon).
+/// shade (a partner game's road read as a glowing ochre ribbon).
 #[test]
 fn bright_decal_is_never_brighter_than_its_ground_at_ev11() {
     let _gpu = SERIAL_GPU

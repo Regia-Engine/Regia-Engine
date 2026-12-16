@@ -874,6 +874,19 @@ impl ToolHost {
             .map_or(ToolStatus::Stopped, |runtime| runtime.status.clone())
     }
 
+    /// The manifests of tools whose process is live (running or stopping), in discovery order
+    /// (ADR-15305: `agent.schema` lists their provided methods only while they run).
+    #[must_use]
+    pub fn running_manifests(&self) -> Vec<&ToolManifest> {
+        self.discovered
+            .iter()
+            .filter_map(|tool| {
+                let manifest = tool.manifest.as_ref().ok()?;
+                self.status(&manifest.id).is_live().then_some(manifest)
+            })
+            .collect()
+    }
+
     /// Whether any tool runs a task or has a call in flight.
     #[must_use]
     pub fn is_busy(&self) -> bool {

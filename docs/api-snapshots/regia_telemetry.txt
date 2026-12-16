@@ -209,6 +209,23 @@ UnknownBound::classify	pub fn classify(_: bool, _: bool, _: bool, _: bool) -> Se
 UnknownBound::name	pub fn name(self) -> &'static str
 WindowWatch	pub struct WindowWatch { .. }
 WindowWatch impl Default	derive(Default)
+call_tree	pub mod call_tree
+call_tree::CallTreeNode	pub struct CallTreeNode { pub name: String, pub count: u64, pub inclusive_ms: f64, pub exclusive_ms: f64, pub children: Vec<CallTreeNode> }
+call_tree::CallTreeNode impl Clone	derive(Clone)
+call_tree::CallTreeNode impl Debug	derive(Debug)
+call_tree::CallTreeNode impl Deserialize	derive(Deserialize)
+call_tree::CallTreeNode impl PartialEq	derive(PartialEq)
+call_tree::CallTreeNode impl Serialize	derive(Serialize)
+call_tree::CallTrees	pub struct CallTrees { pub span: String, pub range_ns: (u64, u64), pub depth: usize, pub callers: CallTreeNode, pub callees: CallTreeNode }
+call_tree::CallTrees impl Clone	derive(Clone)
+call_tree::CallTrees impl Debug	derive(Debug)
+call_tree::CallTrees impl Deserialize	derive(Deserialize)
+call_tree::CallTrees impl PartialEq	derive(PartialEq)
+call_tree::CallTrees impl Serialize	derive(Serialize)
+call_tree::DEFAULT_CALL_TREE_DEPTH	pub const DEFAULT_CALL_TREE_DEPTH: usize
+call_tree::MAX_CALL_TREE_DEPTH	pub const MAX_CALL_TREE_DEPTH: usize
+call_tree::child_named	pub fn child_named<'a>(_: &'a CallTreeNode, _: &str) -> Option<&'a CallTreeNode>
+call_tree::compute_call_trees	pub fn compute_call_trees(_: &TimelineStrip, _: Option<TimeRange>, _: &str, _: usize, _: Option<&[String]>, _: bool) -> CallTrees
 counters	pub mod counters
 counters::CounterListing	pub struct CounterListing { pub names: Vec<String>, pub dropped_names: u64 }
 counters::CounterListing impl Clone	derive(Clone)
@@ -255,6 +272,50 @@ counters::note_mark	pub fn note_mark(_: &str, _: &str)
 counters::note_mark_on	pub fn note_mark_on(_: &regia_core::profiling::FrameProfiler, _: &str, _: &str)
 counters::series	pub fn series(_: &str) -> Option<CounterSeries>
 counters::summarize	pub fn summarize(_: impl IntoIterator<Item = f64>) -> Option<Summary>
+csv_table	pub mod csv_table
+csv_table::CsvError	pub struct CsvError { pub message: String }
+csv_table::CsvError impl Debug	derive(Debug)
+csv_table::CsvError impl Display	impl Display for CsvError
+csv_table::CsvError impl Error	impl Error for CsvError
+csv_table::CsvError impl From	impl From<csv::Error> for CsvError
+csv_table::CsvError impl From	impl From<io::Error> for CsvError
+csv_table::FRAME_HISTORY_HEADERS	pub const FRAME_HISTORY_HEADERS: [&str; 4]
+csv_table::FrameHistoryRow	pub struct FrameHistoryRow { pub index: u64, pub ms: f64, pub hitch: bool, pub spans: Vec<(String, f64)> }
+csv_table::FrameHistoryRow impl Clone	derive(Clone)
+csv_table::FrameHistoryRow impl Debug	derive(Debug)
+csv_table::FrameHistoryRow impl PartialEq	derive(PartialEq)
+csv_table::GPU_MEMORY_HEADERS	pub const GPU_MEMORY_HEADERS: [&str; 12]
+csv_table::GpuMemoryCsvRow	pub struct GpuMemoryCsvRow { pub label: String, pub kind: String, pub format: String, pub usage: String, pub width: String, pub height: String, pub layers: String, pub mips: String, pub bytes: u64, pub count: u32, pub owner: String, pub category: String }
+csv_table::GpuMemoryCsvRow impl Clone	derive(Clone)
+csv_table::GpuMemoryCsvRow impl Debug	derive(Debug)
+csv_table::GpuMemoryCsvRow impl Eq	derive(Eq)
+csv_table::GpuMemoryCsvRow impl PartialEq	derive(PartialEq)
+csv_table::HITCH_FACTOR	pub const HITCH_FACTOR: f64
+csv_table::HITCH_MIN_MS	pub const HITCH_MIN_MS: f64
+csv_table::LARGE_EXPORT_ROWS	pub const LARGE_EXPORT_ROWS: usize
+csv_table::MONITOR_HEADERS	pub const MONITOR_HEADERS: [&str; 5]
+csv_table::MonitorCsvRow	pub struct MonitorCsvRow { pub counter: String, pub last: Option<f64>, pub min: Option<f64>, pub max: Option<f64>, pub avg: Option<f64> }
+csv_table::MonitorCsvRow impl Clone	derive(Clone)
+csv_table::MonitorCsvRow impl Debug	derive(Debug)
+csv_table::MonitorCsvRow impl PartialEq	derive(PartialEq)
+csv_table::RANGE_HEADERS	pub const RANGE_HEADERS: [&str; 11]
+csv_table::TIMELINE_SPAN_HEADERS	pub const TIMELINE_SPAN_HEADERS: [&str; 6]
+csv_table::estimate_bytes	pub fn estimate_bytes(_: usize, _: usize) -> u64
+csv_table::format_ms	pub fn format_ms(_: f64) -> String
+csv_table::frame_history_csv	pub fn frame_history_csv(_: &[FrameHistoryRow]) -> Result<String, CsvError>
+csv_table::frame_is_hitch	pub fn frame_is_hitch(_: f64, _: f64) -> bool
+csv_table::gpu_memory_csv	pub fn gpu_memory_csv(_: &[GpuMemoryCsvRow]) -> Result<String, CsvError>
+csv_table::hitch_threshold_ms	pub fn hitch_threshold_ms(_: &[f64]) -> f64
+csv_table::is_crlf	pub fn is_crlf(_: &str) -> bool
+csv_table::median_ms	pub fn median_ms(_: &[f64]) -> f64
+csv_table::monitors_csv	pub fn monitors_csv(_: &[MonitorCsvRow]) -> Result<String, CsvError>
+csv_table::needs_size_confirm	pub fn needs_size_confirm(_: usize) -> bool
+csv_table::parse_csv_table	pub fn parse_csv_table(_: &str) -> Result<(Vec<String>, Vec<Vec<String>>), CsvError>
+csv_table::range_rows_csv	pub fn range_rows_csv(_: &[RangeTableRow]) -> Result<String, CsvError>
+csv_table::records_to_csv	pub fn records_to_csv<R, F>(_: &[&str], _: R) -> Result<String, CsvError> where R: IntoIterator<Item = F>, F: IntoIterator, F::Item: AsRef<[u8]>
+csv_table::require_csv_format	pub fn require_csv_format(_: Option<&str>) -> Result<bool, &'static str>
+csv_table::timeline_spans_csv	pub fn timeline_spans_csv(_: &TimelineStrip, _: Option<TimeRange>, _: Option<&[String]>) -> Result<(String, usize), CsvError>
+csv_table::write_csv_file	pub fn write_csv_file(_: &Path, _: &str) -> Result<(), CsvError>
 detect_previous_exit	pub fn detect_previous_exit(_: &SummaryPaths) -> Option<PreviousExit>
 detect_previous_exit	pub use summary::detect_previous_exit
 hitch_floor_ms	pub fn hitch_floor_ms(_: &crate::TelemetryOptions, _: f32) -> f32
@@ -379,6 +440,142 @@ profile_compare::SpanPresence impl Eq	derive(Eq)
 profile_compare::SpanPresence impl PartialEq	derive(PartialEq)
 profile_compare::SpanPresence impl Serialize	derive(Serialize)
 profile_compare::compare	pub fn compare(_: &ProfileCapture, _: &ProfileCapture) -> CaptureDiff
+range_analysis	pub mod range_analysis
+range_analysis::JumpKind	pub enum JumpKind { Longest, Shortest }
+range_analysis::JumpKind impl Clone	derive(Clone)
+range_analysis::JumpKind impl Copy	derive(Copy)
+range_analysis::JumpKind impl Debug	derive(Debug)
+range_analysis::JumpKind impl Deserialize	derive(Deserialize)
+range_analysis::JumpKind impl Eq	derive(Eq)
+range_analysis::JumpKind impl PartialEq	derive(PartialEq)
+range_analysis::JumpKind impl Serialize	derive(Serialize)
+range_analysis::JumpKind::as_str	pub const fn as_str(self) -> &'static str
+range_analysis::JumpKind::parse	pub fn parse(_: &str) -> Option<Self>
+range_analysis::RangeAggregationMode	pub enum RangeAggregationMode { PerInstance, PerFrame }
+range_analysis::RangeAggregationMode impl Clone	derive(Clone)
+range_analysis::RangeAggregationMode impl Copy	derive(Copy)
+range_analysis::RangeAggregationMode impl Debug	derive(Debug)
+range_analysis::RangeAggregationMode impl Default	derive(Default)
+range_analysis::RangeAggregationMode impl Deserialize	derive(Deserialize)
+range_analysis::RangeAggregationMode impl Eq	derive(Eq)
+range_analysis::RangeAggregationMode impl PartialEq	derive(PartialEq)
+range_analysis::RangeAggregationMode impl Serialize	derive(Serialize)
+range_analysis::RangeAggregationMode::as_str	pub const fn as_str(self) -> &'static str
+range_analysis::RangeAggregationMode::parse	pub fn parse(_: &str) -> Option<Self>
+range_analysis::RangeGroupMode	pub enum RangeGroupMode { Flat, Thread, Category, CountDecade }
+range_analysis::RangeGroupMode impl Clone	derive(Clone)
+range_analysis::RangeGroupMode impl Copy	derive(Copy)
+range_analysis::RangeGroupMode impl Debug	derive(Debug)
+range_analysis::RangeGroupMode impl Default	derive(Default)
+range_analysis::RangeGroupMode impl Deserialize	derive(Deserialize)
+range_analysis::RangeGroupMode impl Eq	derive(Eq)
+range_analysis::RangeGroupMode impl PartialEq	derive(PartialEq)
+range_analysis::RangeGroupMode impl Serialize	derive(Serialize)
+range_analysis::RangeGroupMode::as_str	pub const fn as_str(self) -> &'static str
+range_analysis::RangeGroupMode::parse	pub fn parse(_: &str) -> Option<Self>
+range_analysis::RangeSortColumn	pub enum RangeSortColumn { Name, Count, InclusiveTotal, ExclusiveTotal, Min, Max, Mean, Median }
+range_analysis::RangeSortColumn impl Clone	derive(Clone)
+range_analysis::RangeSortColumn impl Copy	derive(Copy)
+range_analysis::RangeSortColumn impl Debug	derive(Debug)
+range_analysis::RangeSortColumn impl Default	derive(Default)
+range_analysis::RangeSortColumn impl Deserialize	derive(Deserialize)
+range_analysis::RangeSortColumn impl Eq	derive(Eq)
+range_analysis::RangeSortColumn impl PartialEq	derive(PartialEq)
+range_analysis::RangeSortColumn impl Serialize	derive(Serialize)
+range_analysis::RangeSortColumn::as_str	pub const fn as_str(self) -> &'static str
+range_analysis::RangeSortColumn::parse	pub fn parse(_: &str) -> Option<Self>
+range_analysis::RangeTable	pub struct RangeTable { pub range: TimeRange, pub range_ms: (f64, f64), pub clipped: bool, pub mode: RangeAggregationMode, pub include_empty_frames: bool, pub clip_to_range: bool, pub sort: RangeSortColumn, pub descending: bool, pub group: RangeGroupMode, pub frames_in_range: usize, pub total_spans_in_range: u64, pub rows: Vec<RangeTableRow> }
+range_analysis::RangeTable impl Clone	derive(Clone)
+range_analysis::RangeTable impl Debug	derive(Debug)
+range_analysis::RangeTable impl Deserialize	derive(Deserialize)
+range_analysis::RangeTable impl PartialEq	derive(PartialEq)
+range_analysis::RangeTable impl Serialize	derive(Serialize)
+range_analysis::RangeTableOptions	pub struct RangeTableOptions { pub mode: RangeAggregationMode, pub include_empty_frames: bool, pub clip_to_range: bool, pub sort: RangeSortColumn, pub descending: bool, pub group: RangeGroupMode, pub filter: Option<String>, pub threads: Option<Vec<String>> }
+range_analysis::RangeTableOptions impl Clone	derive(Clone)
+range_analysis::RangeTableOptions impl Debug	derive(Debug)
+range_analysis::RangeTableOptions impl Default	impl Default for RangeTableOptions
+range_analysis::RangeTableOptions impl Deserialize	derive(Deserialize)
+range_analysis::RangeTableOptions impl Eq	derive(Eq)
+range_analysis::RangeTableOptions impl PartialEq	derive(PartialEq)
+range_analysis::RangeTableOptions impl Serialize	derive(Serialize)
+range_analysis::RangeTableRow	pub struct RangeTableRow { pub name: String, pub group: Option<String>, pub threads: Vec<String>, pub count: u64, pub frames_present: usize, pub inclusive_total_ms: f64, pub exclusive_total_ms: f64, pub min_ms: f64, pub max_ms: f64, pub mean_ms: f64, pub median_ms: f64, pub longest: SpanRef, pub shortest: SpanRef }
+range_analysis::RangeTableRow impl Clone	derive(Clone)
+range_analysis::RangeTableRow impl Debug	derive(Debug)
+range_analysis::RangeTableRow impl Deserialize	derive(Deserialize)
+range_analysis::RangeTableRow impl PartialEq	derive(PartialEq)
+range_analysis::RangeTableRow impl Serialize	derive(Serialize)
+range_analysis::SearchCursor	pub struct SearchCursor { pub thread: String, pub start_ns: u64, pub end_ns: u64, pub depth: u16 }
+range_analysis::SearchCursor impl Clone	derive(Clone)
+range_analysis::SearchCursor impl Debug	derive(Debug)
+range_analysis::SearchCursor impl Deserialize	derive(Deserialize)
+range_analysis::SearchCursor impl Eq	derive(Eq)
+range_analysis::SearchCursor impl PartialEq	derive(PartialEq)
+range_analysis::SearchCursor impl Serialize	derive(Serialize)
+range_analysis::SearchDirection	pub enum SearchDirection { Next, Prev, First, Last }
+range_analysis::SearchDirection impl Clone	derive(Clone)
+range_analysis::SearchDirection impl Copy	derive(Copy)
+range_analysis::SearchDirection impl Debug	derive(Debug)
+range_analysis::SearchDirection impl Default	derive(Default)
+range_analysis::SearchDirection impl Deserialize	derive(Deserialize)
+range_analysis::SearchDirection impl Eq	derive(Eq)
+range_analysis::SearchDirection impl PartialEq	derive(PartialEq)
+range_analysis::SearchDirection impl Serialize	derive(Serialize)
+range_analysis::SearchDirection::as_str	pub const fn as_str(self) -> &'static str
+range_analysis::SearchDirection::parse	pub fn parse(_: &str) -> Option<Self>
+range_analysis::SearchStep	pub struct SearchStep { pub index: usize, pub total: usize, pub span: SpanRef, pub wrapped: bool }
+range_analysis::SearchStep impl Clone	derive(Clone)
+range_analysis::SearchStep impl Debug	derive(Debug)
+range_analysis::SearchStep impl Deserialize	derive(Deserialize)
+range_analysis::SearchStep impl PartialEq	derive(PartialEq)
+range_analysis::SearchStep impl Serialize	derive(Serialize)
+range_analysis::SearchStep::label	pub fn label(&self) -> String
+range_analysis::SpanRef	pub struct SpanRef { pub name: String, pub thread: String, pub thread_index: usize, pub span_index: usize, pub frame: Option<u64>, pub start_ns: u64, pub end_ns: u64, pub duration_ms: f64, pub depth: u16 }
+range_analysis::SpanRef impl Clone	derive(Clone)
+range_analysis::SpanRef impl Debug	derive(Debug)
+range_analysis::SpanRef impl Deserialize	derive(Deserialize)
+range_analysis::SpanRef impl PartialEq	derive(PartialEq)
+range_analysis::SpanRef impl Serialize	derive(Serialize)
+range_analysis::SpanRef::as_cursor	pub fn as_cursor(&self) -> SearchCursor
+range_analysis::SpanRef::duration_ns	pub const fn duration_ns(&self) -> u64
+range_analysis::SpanSearchQuery	pub struct SpanSearchQuery { pub query: String, pub exact: bool, pub case_sensitive: bool, pub thread: Option<String>, pub min_ms: Option<f64>, pub max_ms: Option<f64>, pub range: Option<TimeRange> }
+range_analysis::SpanSearchQuery impl Clone	derive(Clone)
+range_analysis::SpanSearchQuery impl Debug	derive(Debug)
+range_analysis::SpanSearchQuery impl Default	derive(Default)
+range_analysis::SpanSearchQuery impl Deserialize	derive(Deserialize)
+range_analysis::SpanSearchQuery impl PartialEq	derive(PartialEq)
+range_analysis::SpanSearchQuery impl Serialize	derive(Serialize)
+range_analysis::TimeRange	pub struct TimeRange { pub start_ns: u64, pub end_ns: u64 }
+range_analysis::TimeRange impl Clone	derive(Clone)
+range_analysis::TimeRange impl Copy	derive(Copy)
+range_analysis::TimeRange impl Debug	derive(Debug)
+range_analysis::TimeRange impl Default	derive(Default)
+range_analysis::TimeRange impl Deserialize	derive(Deserialize)
+range_analysis::TimeRange impl Eq	derive(Eq)
+range_analysis::TimeRange impl PartialEq	derive(PartialEq)
+range_analysis::TimeRange impl Serialize	derive(Serialize)
+range_analysis::TimeRange::clamp_to_strip	pub fn clamp_to_strip(self, _: &TimelineStrip) -> (Self, bool)
+range_analysis::TimeRange::duration_ms	pub fn duration_ms(self) -> f64
+range_analysis::TimeRange::duration_ns	pub const fn duration_ns(self) -> u64
+range_analysis::TimeRange::for_frames	pub fn for_frames(_: &TimelineStrip, _: u64, _: u64) -> (Self, bool)
+range_analysis::TimeRange::for_strip	pub fn for_strip(_: &TimelineStrip) -> Self
+range_analysis::TimeRange::from_ms	pub fn from_ms(_: f64, _: f64) -> Self
+range_analysis::TimeRange::new	pub const fn new(_: u64, _: u64) -> Self
+range_analysis::all_instances_of	pub fn all_instances_of(_: &TimelineStrip, _: &str, _: Option<TimeRange>) -> Vec<SpanRef>
+range_analysis::append_gpu_queue_rows	pub fn append_gpu_queue_rows(_: &mut TimelineStrip, _: &[(u64, Vec<GpuPassTime>)])
+range_analysis::compute_range_table	pub fn compute_range_table(_: &TimelineStrip, _: Option<TimeRange>, _: bool, _: &RangeTableOptions) -> RangeTable
+range_analysis::count_decade_label	pub fn count_decade_label(_: u64) -> String
+range_analysis::format_rows_tsv	pub fn format_rows_tsv(_: &[RangeTableRow]) -> String
+range_analysis::frame_for_timestamp	pub fn frame_for_timestamp(_: &[CaptureStripFrame], _: u64) -> Option<u64>
+range_analysis::jump_to_instance	pub fn jump_to_instance(_: &TimelineStrip, _: &str, _: JumpKind, _: Option<TimeRange>) -> Option<SpanRef>
+range_analysis::lower_middle_median_ns	pub fn lower_middle_median_ns(_: &mut[u64]) -> u64
+range_analysis::ns_to_ms_rounded	pub fn ns_to_ms_rounded(_: u64) -> f64
+range_analysis::round_ms_3	pub fn round_ms_3(_: f64) -> f64
+range_analysis::search_spans	pub fn search_spans(_: &TimelineStrip, _: &SpanSearchQuery) -> Vec<SpanRef>
+range_analysis::span_category_prefix	pub fn span_category_prefix(_: &str) -> String
+range_analysis::span_intersects_range	pub fn span_intersects_range(_: &CaptureSpan, _: TimeRange) -> bool
+range_analysis::span_series_over_frames	pub fn span_series_over_frames(_: &TimelineStrip, _: &str) -> Vec<(u64, f64)>
+range_analysis::step_search	pub fn step_search(_: &[SpanRef], _: Option<&SearchCursor>, _: SearchDirection, _: bool) -> Option<SearchStep>
+range_analysis::strip_extent_ns	pub fn strip_extent_ns(_: &TimelineStrip) -> u64
 render_scale_permille	pub fn render_scale_permille(_: &FrameExtent) -> u32
 request_summary	pub fn request_summary(_: &mut World, _: &'static str)
 target	pub mod target

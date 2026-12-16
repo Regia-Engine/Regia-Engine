@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Cliff relief: real geometry on steep faces (terrain-look round 8, ADR-075).
 //!
-//! DO27's switchbacks walls read smoother than UE's sculpted cliffs because the relief on
+//! A partner game's switchbacks walls read smoother than UE's sculpted cliffs because the relief on
 //! them was shading only: the silhouette of a cliff against the sky was the smooth
 //! heightfield. `TerrainRelief::cliff_relief` moves CDLOD vertices on steep faces along the
 //! face normal (buttresses, fractured blocks, ledges, flutes) and draws near steep nodes with a
@@ -42,7 +42,7 @@ fn device() -> &'static RenderDevice {
 /// Wall width of the steep butte: 60 m over 6 m, a smoothstep profile up to ~86°.
 const STEEP_WALL_M: f32 = 6.0;
 /// Wall width of the drivable-limit butte: 60 m over 30 m, at most rise/run 3 (~72°), under
-/// DO27's hover drive limit (rise/run 4).
+/// a partner game's hover drive limit (rise/run 4).
 const HOVER_WALL_M: f32 = 30.0;
 
 /// A 60 m butte (walls between r = 24 m and 24 m + `wall_m`) on flat ground, 300 m map at
@@ -403,7 +403,7 @@ fn hover_shot(cliff_relief: f32) -> &'static Shot {
 
 #[test]
 fn faces_under_the_hover_drive_limit_are_only_carved_into() {
-    // DO27's hulls may press against or slide down faces up to rise/run 4 (~76°): relief there
+    // A partner game's hulls may press against or slide down faces up to rise/run 4 (~76°): relief there
     // only carves into the rock, so no relief vertex lies outside the undisplaced surface. With
     // the butte against the far-plane sky, relief on may only turn terrain into sky, never sky
     // into terrain; the rim is still broken (inward carving), so the silhouette roughens.

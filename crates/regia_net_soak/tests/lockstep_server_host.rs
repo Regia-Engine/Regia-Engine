@@ -142,7 +142,7 @@ fn headless_observer_host_runs_40_seats_without_ecs() {
     let settings = settings();
     assert_eq!(
         settings.max_seats, 40,
-        "the default seat count is DO27's load-test cap"
+        "the default seat count is a partner game's load-test cap"
     );
     let mut m = Match::new(40, &settings);
     // The 41st seat is refused with a named code.

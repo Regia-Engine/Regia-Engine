@@ -7,7 +7,7 @@
 //! Used by [`crate::Mode::Strict`] and as the architecture-independent fallback/oracle for every
 //! hardware SIMD backend.
 
-use super::{BodyStateW, QuatW, SimdWide, Vec3W};
+use super::{BodyStateW, BodyVelW, QuatW, SimdWide, Vec3W};
 use crate::linalg::Vec3;
 use crate::linalg::sqrt;
 use crate::solver::BodyState;
@@ -22,10 +22,22 @@ pub(crate) struct ScalarW4;
 pub(crate) struct ScalarW8;
 
 macro_rules! impl_scalar_wide {
-    ($name:ident, $n:literal) => {
+    ($name:ident, $n:literal, [$($i:literal),+]) => {
         impl SimdWide for $name {
             const LANES: usize = $n;
             type Float = [f32; $n];
+            type Indices = [i32; $n];
+            type Lanes = [f32; $n];
+
+            #[inline(always)]
+            fn zero_indices() -> Self::Indices {
+                [0; $n]
+            }
+
+            #[inline(always)]
+            fn splat_lanes(value: f32) -> Self::Lanes {
+                [value; $n]
+            }
 
             #[inline(always)]
             fn zero() -> Self::Float {
@@ -157,6 +169,7 @@ macro_rules! impl_scalar_wide {
                 out
             }
 
+            #[cfg(test)]
             #[inline(always)]
             fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float {
                 let mut out = [0.0; $n];
@@ -226,80 +239,71 @@ macro_rules! impl_scalar_wide {
                 (m.to_bits() & mask) as usize
             }
 
-            #[inline(always)]
-            fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32]) -> BodyStateW<Self> {
-                let mut vx = [0.0; $n];
-                let mut vy = [0.0; $n];
-                let mut vz = [0.0; $n];
-                let mut wx = [0.0; $n];
-                let mut wy = [0.0; $n];
-                let mut wz = [0.0; $n];
-                let mut dpx = [0.0; $n];
-                let mut dpy = [0.0; $n];
-                let mut dpz = [0.0; $n];
-                let mut dqx = [0.0; $n];
-                let mut dqy = [0.0; $n];
-                let mut dqz = [0.0; $n];
-                let mut dqs = [0.0; $n];
-                for (lane, &idx) in indices.iter().take($n).enumerate() {
-                    let s = states.read_body_1based(idx);
-                    vx[lane] = s.v.x;
-                    vy[lane] = s.v.y;
-                    vz[lane] = s.v.z;
-                    wx[lane] = s.w.x;
-                    wy[lane] = s.w.y;
-                    wz[lane] = s.w.z;
-                    dpx[lane] = s.dp.x;
-                    dpy[lane] = s.dp.y;
-                    dpz[lane] = s.dp.z;
-                    dqx[lane] = s.dq.v.x;
-                    dqy[lane] = s.dq.v.y;
-                    dqz[lane] = s.dq.v.z;
-                    dqs[lane] = s.dq.s;
-                }
+            // Keep the per-body transpose outside the arithmetic loop. The row kernel then
+            // consumes contiguous component arrays instead of extending each gather's live range.
+            #[inline(never)]
+            fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyStateW<Self> {
+                let s = [$(states.read_body_1based(indices[$i])),+];
                 BodyStateW {
-                    v: Vec3W {
-                        x: vx,
-                        y: vy,
-                        z: vz,
-                    },
-                    w: Vec3W {
-                        x: wx,
-                        y: wy,
-                        z: wz,
+                    vel: BodyVelW {
+                        v: Vec3W {
+                            x: [$(s[$i].v.x),+],
+                            y: [$(s[$i].v.y),+],
+                            z: [$(s[$i].v.z),+],
+                        },
+                        w: Vec3W {
+                            x: [$(s[$i].w.x),+],
+                            y: [$(s[$i].w.y),+],
+                            z: [$(s[$i].w.z),+],
+                        },
                     },
                     dp: Vec3W {
-                        x: dpx,
-                        y: dpy,
-                        z: dpz,
+                        x: [$(s[$i].dp.x),+],
+                        y: [$(s[$i].dp.y),+],
+                        z: [$(s[$i].dp.z),+],
                     },
                     dq: QuatW {
                         v: Vec3W {
-                            x: dqx,
-                            y: dqy,
-                            z: dqz,
+                            x: [$(s[$i].dq.v.x),+],
+                            y: [$(s[$i].dq.v.y),+],
+                            z: [$(s[$i].dq.v.z),+],
                         },
-                        s: dqs,
+                        s: [$(s[$i].dq.s),+],
                     },
                 }
             }
 
-            #[inline(always)]
-            fn scatter_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32], body: &BodyStateW<Self>) {
-                for (lane, &idx) in indices.iter().take($n).enumerate() {
-                    if idx == 0 {
-                        continue;
-                    }
-                    states.write_body_vel_1based(
-                        idx,
-                        Vec3::new(body.v.x[lane], body.v.y[lane], body.v.z[lane]),
-                        Vec3::new(body.w.x[lane], body.w.y[lane], body.w.z[lane]),
-                    );
+            #[inline(never)]
+            fn gather_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices) -> BodyVelW<Self> {
+                let s = [$(states.read_body_vel_1based(indices[$i])),+];
+                BodyVelW {
+                    v: Vec3W {
+                        x: [$(s[$i].0.x),+],
+                        y: [$(s[$i].0.y),+],
+                        z: [$(s[$i].0.z),+],
+                    },
+                    w: Vec3W {
+                        x: [$(s[$i].1.x),+],
+                        y: [$(s[$i].1.y),+],
+                        z: [$(s[$i].1.z),+],
+                    },
                 }
+            }
+
+            // Materialize the component arrays before splitting them back into individual bodies.
+            #[inline(never)]
+            fn scatter_vel(states: SyncSlice<'_, BodyState>, indices: &Self::Indices, vel: &BodyVelW<Self>) {
+                $(
+                    states.write_body_vel_1based(
+                        indices[$i],
+                        Vec3::new(vel.v.x[$i], vel.v.y[$i], vel.v.z[$i]),
+                        Vec3::new(vel.w.x[$i], vel.w.y[$i], vel.w.z[$i]),
+                    );
+                )+
             }
         }
     };
 }
 
-impl_scalar_wide!(ScalarW4, 4);
-impl_scalar_wide!(ScalarW8, 8);
+impl_scalar_wide!(ScalarW4, 4, [0, 1, 2, 3]);
+impl_scalar_wide!(ScalarW8, 8, [0, 1, 2, 3, 4, 5, 6, 7]);

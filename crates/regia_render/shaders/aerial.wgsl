@@ -131,7 +131,21 @@ fn apply_aerial(
     sun_irradiance: vec3<f32>,
     sky_scale: f32,
 ) -> vec3<f32> {
+#ifdef FORWARD_TRIM
+#ifdef FORWARD_LITE_LOW
     if (params.w < 0.5 || params.x <= 0.0) {
+#else
+#ifdef FORWARD_LITE_HIGH
+    if (params.w < 0.5 || params.x <= 0.0) {
+#else
+    // Adreno full forward shader (ADR-12073): `w` is 0, 1 or 2 (`FogSettings::params_vec4`), and
+    // `w != 1` (off, or the linear band) draws no fog, as `fog_transmittance` gives it there.
+    if (params.w != 1.0 || params.x <= 0.0) {
+#endif
+#endif
+#else
+    if (params.w < 0.5 || params.x <= 0.0) {
+#endif
         return scene_rgb;
     }
     let view = world - camera;
@@ -139,7 +153,20 @@ fn apply_aerial(
     if (len <= 0.0) {
         return scene_rgb;
     }
+#ifdef FORWARD_TRIM
+#ifdef FORWARD_LITE_LOW
     let transmittance = fog_transmittance(camera, world, params);
+#else
+#ifdef FORWARD_LITE_HIGH
+    let transmittance = fog_transmittance(camera, world, params);
+#else
+    // Exponential only past the test above: the expression without the call.
+    let transmittance = exp(-height_fog_optical_depth(camera, world, params));
+#endif
+#endif
+#else
+    let transmittance = fog_transmittance(camera, world, params);
+#endif
     let inscatter = haze_inscatter(view / len, to_sun, sun_irradiance, sky_scale) * tint;
     return mix(inscatter, scene_rgb, transmittance);
 }
@@ -158,7 +185,21 @@ fn apply_aerial_under_clouds(
     sky_scale: f32,
     sun_lit: f32,
 ) -> vec3<f32> {
+#ifdef FORWARD_TRIM
+#ifdef FORWARD_LITE_LOW
     if (params.w < 0.5 || params.x <= 0.0) {
+#else
+#ifdef FORWARD_LITE_HIGH
+    if (params.w < 0.5 || params.x <= 0.0) {
+#else
+    // Adreno full forward shader (ADR-12073): `w` is 0, 1 or 2 (`FogSettings::params_vec4`), and
+    // `w != 1` (off, or the linear band) draws no fog, as `fog_transmittance` gives it there.
+    if (params.w != 1.0 || params.x <= 0.0) {
+#endif
+#endif
+#else
+    if (params.w < 0.5 || params.x <= 0.0) {
+#endif
         return scene_rgb;
     }
     let view = world - camera;
@@ -166,7 +207,20 @@ fn apply_aerial_under_clouds(
     if (len <= 0.0) {
         return scene_rgb;
     }
+#ifdef FORWARD_TRIM
+#ifdef FORWARD_LITE_LOW
     let transmittance = fog_transmittance(camera, world, params);
+#else
+#ifdef FORWARD_LITE_HIGH
+    let transmittance = fog_transmittance(camera, world, params);
+#else
+    // Exponential only past the test above: the expression without the call.
+    let transmittance = exp(-height_fog_optical_depth(camera, world, params));
+#endif
+#endif
+#else
+    let transmittance = fog_transmittance(camera, world, params);
+#endif
     let inscatter = haze_inscatter_under_clouds(view / len, to_sun, sun_irradiance, sky_scale, sun_lit) * tint;
     return mix(inscatter, scene_rgb, transmittance);
 }

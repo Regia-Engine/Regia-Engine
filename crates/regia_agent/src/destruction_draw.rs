@@ -7,12 +7,12 @@
 
 use regia_app::prelude::*;
 use regia_framework::destruction_draw::{
-    BreakHeat, DestructionDrawSettings, DestructionDrawStats, DestructionMeshes, HostChunk, HostChunkDraw,
-    HostChunkHeat,
+    BoxCutCache, BoxCutStats, BreakHeat, DestructionDrawSettings, DestructionDrawStats, DestructionMeshes,
+    HostChunk, HostChunkDraw, HostChunkHeat,
 };
 use regia_framework::destruction_fx::HostChunkSocket;
 use regia_physics::destruction::Destruction;
-use regia_render::RenderOverride;
+use regia_render::{MeshRenderer, RenderOverride};
 use serde_json::{Value, json};
 
 use crate::protocol::RpcError;
@@ -91,13 +91,14 @@ pub(crate) fn destruction_draw(world: &mut World, params: &Value) -> Result<Valu
     let mut host_surface_draws = 0;
     let mut host_cut_draws = 0;
     let mut hot_cuts = 0;
-    for (part, over) in world
-        .query::<(&HostChunkDraw, Option<&RenderOverride>)>()
+    for (part, mr, over) in world
+        .query::<(&HostChunkDraw, &MeshRenderer, Option<&RenderOverride>)>()
         .iter(world)
     {
         if part.cut {
             host_cut_draws += 1;
-            hot_cuts += usize::from(over.is_some_and(|o| o.emissive.is_some()));
+            let mat_glow = mr.material.emissive != [0.0; 3] && mr.material.emissive_intensity > 0.0;
+            hot_cuts += usize::from(over.is_some_and(|o| o.emissive.is_some()) || mat_glow);
         } else {
             host_surface_draws += 1;
         }
@@ -132,6 +133,42 @@ pub(crate) fn destruction_draw(world: &mut World, params: &Value) -> Result<Valu
             "missing": stats.missing,
         },
     }))
+}
+
+fn box_cut_stats_json(stats: BoxCutStats, idle_seconds: f32, upload_budget_tris: u64) -> Value {
+    json!({
+        "sets_cached": stats.sets_cached,
+        "pending": stats.pending,
+        "triangles": stats.triangles,
+        "last_cut_ms": stats.last_cut_ms,
+        "pinned_keys": stats.pinned_keys,
+        "pending_upload_parts": stats.pending_upload_parts,
+        "idle_seconds": idle_seconds,
+        "upload_budget_tris": upload_budget_tris,
+    })
+}
+
+/// Predicate snapshot of [`BoxCutCache`] for `play.wait_until` and `play.expect`.
+pub(crate) fn box_cut_snapshot(world: &World) -> Value {
+    match world.get_resource::<BoxCutCache>() {
+        Some(cache) => box_cut_stats_json(cache.stats(), cache.idle_seconds, cache.upload_budget_tris),
+        None => box_cut_stats_json(BoxCutStats::default(), 0.0, 0),
+    }
+}
+
+/// `destruction.box_cut_stats {}`: runtime box-cut cache counters (`book/agents/destruction-box-cut.md`).
+pub(crate) fn box_cut_stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let Some(cache) = world.get_resource::<BoxCutCache>() else {
+        return Err(RpcError::not_found(
+            "no BoxCutCache resource in this app",
+            "add regia_framework::destruction_draw::DestructionDrawPlugin or insert BoxCutCache",
+        ));
+    };
+    Ok(box_cut_stats_json(
+        cache.stats(),
+        cache.idle_seconds,
+        cache.upload_budget_tris,
+    ))
 }
 
 #[cfg(test)]
@@ -215,5 +252,20 @@ mod tests {
         );
         let v = destruction_draw(world, &json!({})).expect("status");
         assert_eq!(v["mesh_sets"], json!(["wall"]));
+    }
+
+    #[test]
+    fn box_cut_stats_reports_missing_and_cached_sets() {
+        let mut app = App::new();
+        let err = box_cut_stats(app.world_mut(), &json!({})).expect_err("no cache");
+        assert_eq!(err.code, crate::protocol::NOT_FOUND);
+        assert_eq!(regia_code(&err).as_deref(), Some("F0003"));
+
+        app.add_plugins(DestructionDrawPlugin);
+        let v = box_cut_stats(app.world_mut(), &json!({})).expect("empty stats");
+        assert_eq!(v["sets_cached"], 0);
+        assert_eq!(v["pending"], 0);
+        assert_eq!(v["triangles"], 0);
+        assert!(v["last_cut_ms"].as_f64().is_some());
     }
 }

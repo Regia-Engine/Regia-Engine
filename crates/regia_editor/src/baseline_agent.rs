@@ -637,17 +637,24 @@ fn layout_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                     "run the editor binary",
                 )
             })?,
+        // Only the built-in workspace that declares the active mode writes the mode's file.
+        "mode" => crate::workspaces::mode_layout_save_file(world)?,
         _ => {
             return Err(bad(
                 "bad_scope",
-                "`scope` is \"project\" or \"user\"",
+                "`scope` is \"project\", \"user\" or \"mode\"",
                 "project is the default",
             ));
         }
     };
-    let doc = world
-        .get_resource::<LayoutSnapshot>()
-        .map(|s| s.doc.clone())
+    let doc = (scope == "mode")
+        .then(|| {
+            world
+                .get_resource::<crate::workspaces::CanonicalLayoutSnapshot>()
+                .map(|s| s.doc.clone())
+        })
+        .flatten()
+        .or_else(|| world.get_resource::<LayoutSnapshot>().map(|s| s.doc.clone()))
         .ok_or_else(|| {
             bad(
                 "no_layout",
@@ -661,7 +668,7 @@ fn layout_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     Ok(out)
 }
 
-/// `editor.layout_apply { layout | open | reload }`.
+/// `editor.layout_apply { layout | open | hide | reload }`.
 fn layout_apply(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut queued = Vec::new();
     if let Some(layout) = params.get("layout").filter(|v| !v.is_null()) {
@@ -675,15 +682,15 @@ fn layout_apply(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }
     if let Some(open) = params.get("open").filter(|v| !v.is_null()) {
         let id = open.as_str().unwrap_or_default();
-        let panel = crate::shell::Panel::from_id(id).ok_or_else(|| {
-            bad(
-                "unknown_panel",
-                format!("no panel has the id {id:?}"),
-                "ids such as preferences, project_settings, content",
-            )
-        })?;
+        let panel = crate::workspaces::resolve_panel_id(world, id, true)?;
         LayoutRequests::push(world, LayoutRequest::Open(panel));
         queued.push(json!({ "open": id }));
+    }
+    if let Some(hide) = params.get("hide").filter(|v| !v.is_null()) {
+        let id = hide.as_str().unwrap_or_default();
+        let panel = crate::workspaces::resolve_panel_id(world, id, false)?;
+        LayoutRequests::push(world, LayoutRequest::Hide(panel));
+        queued.push(json!({ "hide": id }));
     }
     if params.get("reload").and_then(Value::as_bool) == Some(true) {
         LayoutRequests::push(world, LayoutRequest::Reload);
@@ -693,7 +700,7 @@ fn layout_apply(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         return Err(bad(
             "bad_layout_request",
             "nothing to do",
-            "pass layout, open or reload",
+            "pass layout, open, hide or reload",
         ));
     }
     let mut out = layout_reply(world);
@@ -704,8 +711,15 @@ fn layout_apply(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 /// `editor.layout_reset`.
 fn layout_reset(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     LayoutRequests::push(world, LayoutRequest::Reset);
+    // The queued reset deletes the active workspace's layout override on its frame: named here as
+    // of this call, so the reply and the frame read one published view.
+    let deletes: Vec<String> = match crate::workspaces::active_layout_override_file(world) {
+        Some(path) => vec![path.display().to_string()],
+        None => Vec::new(),
+    };
     let mut out = layout_reply(world);
     out["queued"] = json!(["reset"]);
+    out["deletes"] = json!(deletes);
     Ok(out)
 }
 
@@ -972,12 +986,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.layout_save",
                 tool: "layout_save",
-                description: "Save the shown dock layout into the project (.regia/editor_layout.ron) or as the user's default layout.",
+                description: "Save the shown dock layout into the project (.regia/editor_layout.ron) or as the user's default, or save the canonical workspace layout as the active mode's override, including profile-hidden panels (only on the built-in workspace that declares the mode).",
                 params: &[ParamSchema {
                     name: "scope",
                     kind: "string",
                     required: false,
-                    description: "\"project\" (default) or \"user\".",
+                    description: "\"project\" (default), \"user\", or \"mode\" (refused with bad_scope in World mode, in Modeling mode, or on a workspace other than the one declaring the active mode).",
                 }],
                 result: "the editor.layout_get result plus saved_to",
                 mutating: true,
@@ -989,7 +1003,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.layout_apply",
                 tool: "layout_apply",
-                description: "Change the dock layout on the next frame: show a layout (the shape editor.layout_get returns, validated now), bring a panel forward by id, or reload the saved layout.",
+                description: "Change the dock layout on the next frame: show a layout (the shape editor.layout_get returns, validated now), bring a panel forward by id (restoring its hidden slot when remembered), hide a panel by id while remembering its slot, or reload the saved layout.",
                 params: &[
                     ParamSchema {
                         name: "layout",
@@ -1001,7 +1015,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "open",
                         kind: "string",
                         required: false,
-                        description: "A panel id to bring forward (added when closed), e.g. \"preferences\".",
+                        description: "A panel id (or utility:<id>) to bring forward, restoring its hidden slot when closed, e.g. \"preferences\".",
+                    },
+                    ParamSchema {
+                        name: "hide",
+                        kind: "string",
+                        required: false,
+                        description: "A panel id (or utility:<id>) to hide while remembering its exact dock slot.",
                     },
                     ParamSchema {
                         name: "reload",
@@ -1020,9 +1040,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.layout_reset",
                 tool: "layout_reset",
-                description: "Return the dock to the built-in layout on the next frame (the saved files are not touched).",
+                description: "Return the dock to the built-in layout on the next frame. The active workspace's layout override file (the mode's layouts/modes/<mode>.editor_layout.ron, or layouts/modes/ws_<workspace>.editor_layout.ron for another built-in World-mode workspace) is deleted and listed in deletes; the project layout and the named layouts are not touched.",
                 params: &[],
-                result: "the editor.layout_get result plus queued",
+                result: "the editor.layout_get result plus queued and deletes",
                 mutating: true,
                 permission: Permission::EditScene,
             },

@@ -35,10 +35,11 @@
 use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
 
-/// Current `.shots.ron` version. v3 (ADR-8640, the v0.6 format bump): a camera path or look-at
-/// track may keep keys past its shot's end (a shortened Catmull-Rom shot keeps its tail keys as
-/// control keys); the shape is unchanged, the number fences such files off from older builds.
-pub const SHOT_SEQUENCE_FORMAT_VERSION: u32 = 3;
+/// Current `.shots.ron` version. v3 (ADR-8640): a camera path or look-at track may keep keys past
+/// its shot's end (Catmull-Rom control keys). v4 (ADR-14432; PO-235 / KI-ED-092, SEQ-09): scalar
+/// and rotation tracks may also keep keys past the shot's end as Smooth-ease control keys, and a
+/// [`Shot`] may hold alternate [`ShotTake`]s with an optional [`Shot::active_take`].
+pub const SHOT_SEQUENCE_FORMAT_VERSION: u32 = 4;
 
 /// Vertical field of view, degrees, of a shot with an empty `fov` track (the renderer's default
 /// camera).
@@ -217,6 +218,19 @@ pub struct ShotCamera {
     pub rotation: Vec<RotationKey>,
 }
 
+/// One alternate take of a [`Shot`] (`.shots.ron` v4, SEQ-09): a named camera/duration variant
+/// that can be switched into playback without overwriting other takes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShotTake {
+    /// Unique, non-empty take name within the shot (e.g. `"take_01"`, `"wide"`).
+    pub name: String,
+    /// Optional duration override in seconds, greater than zero (`None` uses the shot's duration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f32>,
+    /// The camera motion and lens of this take.
+    pub camera: ShotCamera,
+}
+
 /// One shot: a camera move of fixed duration and its fades.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shot {
@@ -235,6 +249,35 @@ pub struct Shot {
     /// Linear RGB of the fade, black by default.
     #[serde(default = "black")]
     pub fade_color: [f32; 3],
+    /// Alternate takes of this shot (v4, SEQ-09; left out of the file when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<ShotTake>,
+    /// Name of the active take in [`Self::takes`] (v4, SEQ-09; `None` plays [`Self::camera`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_take: Option<String>,
+}
+
+impl Shot {
+    /// The active [`ShotCamera`]: the matching take's camera when [`Self::active_take`] names a
+    /// take in [`Self::takes`], otherwise the shot's primary [`Self::camera`].
+    #[must_use]
+    pub fn effective_camera(&self) -> &ShotCamera {
+        self.active_take
+            .as_deref()
+            .and_then(|name| self.takes.iter().find(|t| t.name == name))
+            .map_or(&self.camera, |t| &t.camera)
+    }
+
+    /// The active duration in seconds: the matching take's duration override if set, otherwise
+    /// [`Self::duration`].
+    #[must_use]
+    pub fn effective_duration(&self) -> f32 {
+        self.active_take
+            .as_deref()
+            .and_then(|name| self.takes.iter().find(|t| t.name == name))
+            .and_then(|t| t.duration)
+            .unwrap_or(self.duration)
+    }
 }
 
 /// The `.shots.ron` document: shots played back to back.
@@ -356,38 +399,68 @@ impl Shot {
         if self.fade_color.iter().any(|c| !(0.0..=1.0).contains(c)) {
             return invalid(format!("fade_color {:?} must be in [0, 1]", self.fade_color));
         }
-        let camera = &self.camera;
-        check_path_keys(name, "path.keys", &camera.path.keys, self.duration)?;
-        match &camera.path.look_at {
-            LookAt::Heading => {}
-            LookAt::Point(p) => {
-                if p.iter().any(|v| !v.is_finite()) {
-                    return invalid(format!("look_at point {p:?} is not finite"));
-                }
-                if p.iter().any(|v| v.abs() > MAX_PATH_COORDINATE) {
+        validate_camera(name, &self.camera, self.duration)?;
+        let mut take_names = std::collections::BTreeSet::new();
+        for take in &self.takes {
+            if take.name.is_empty() {
+                return invalid("a take has an empty name".into());
+            }
+            if !take_names.insert(take.name.as_str()) {
+                return invalid(format!("duplicate take name `{}`", take.name));
+            }
+            let take_duration = match take.duration {
+                Some(d) if d.is_finite() && d > 0.0 => d,
+                Some(d) => {
                     return invalid(format!(
-                        "look_at point {p:?} is farther than {MAX_PATH_COORDINATE} m"
+                        "take `{}` duration {d} must be greater than zero",
+                        take.name
                     ));
                 }
-            }
-            LookAt::Track(keys) => check_path_keys(name, "look_at track", keys, self.duration)?,
+                None => self.duration,
+            };
+            validate_camera(&format!("{name}/{}", take.name), &take.camera, take_duration)?;
         }
-        check_rotation_keys(name, &camera.rotation, self.duration)?;
-        check_track(name, "fov", &camera.fov, self.duration, 1.0, 170.0)?;
-        check_track(name, "roll", &camera.roll, self.duration, -3600.0, 3600.0)?;
-        if let Some(dof) = &camera.dof {
-            check_track(
-                name,
-                "dof.focus_distance",
-                &dof.focus_distance,
-                self.duration,
-                1.0e-3,
-                1.0e6,
-            )?;
-            check_track(name, "dof.aperture", &dof.aperture, self.duration, 0.1, 128.0)?;
+        if let Some(active) = &self.active_take
+            && !take_names.contains(active.as_str())
+        {
+            return invalid(format!("active_take `{active}` does not exist in takes"));
         }
         Ok(())
     }
+}
+
+fn validate_camera(name: &str, camera: &ShotCamera, duration: f32) -> Result<(), ShotSequenceError> {
+    let invalid = |m: String| Err(ShotSequenceError::Invalid(format!("shot `{name}`: {m}")));
+    check_path_keys(name, "path.keys", &camera.path.keys, duration)?;
+    match &camera.path.look_at {
+        LookAt::Heading => {}
+        LookAt::Point(p) => {
+            if p.iter().any(|v| !v.is_finite()) {
+                return invalid(format!("look_at point {p:?} is not finite"));
+            }
+            if p.iter().any(|v| v.abs() > MAX_PATH_COORDINATE) {
+                return invalid(format!(
+                    "look_at point {p:?} is farther than {MAX_PATH_COORDINATE} m"
+                ));
+            }
+        }
+        LookAt::Track(keys) => check_path_keys(name, "look_at track", keys, duration)?,
+    }
+    check_rotation_keys(name, &camera.rotation, duration)?;
+    check_track(name, "fov", &camera.fov, duration, 1.0, 170.0)?;
+    check_track(name, "roll", &camera.roll, duration, -3600.0, 3600.0)?;
+    if let Some(dof) = &camera.dof {
+        check_track(
+            name,
+            "dof.focus_distance",
+            &dof.focus_distance,
+            duration,
+            1.0e-3,
+            1.0e6,
+        )?;
+        check_track(name, "dof.aperture", &dof.aperture, duration, 0.1, 128.0)?;
+    }
+    Ok(())
 }
 
 fn check_path_keys(
@@ -428,12 +501,14 @@ fn check_path_keys(
     Ok(())
 }
 
-fn check_rotation_keys(shot: &str, keys: &[RotationKey], duration: f32) -> Result<(), ShotSequenceError> {
+fn check_rotation_keys(shot: &str, keys: &[RotationKey], _duration: f32) -> Result<(), ShotSequenceError> {
     let invalid = |m: String| Err(ShotSequenceError::Invalid(format!("shot `{shot}`: rotation {m}")));
     let mut last = f32::NEG_INFINITY;
     for key in keys {
-        if !key.time.is_finite() || key.time < 0.0 || key.time > duration {
-            return invalid(format!("key time {} is outside 0..={duration}", key.time));
+        // v4 (PO-235, KI-ED-092, ADR-14432): keys may sit past the shot's end as control keys for
+        // a Smooth-eased segment trimmed before the cut; the shot clock never reaches them.
+        if !key.time.is_finite() || key.time < 0.0 {
+            return invalid(format!("key time {} is negative or not finite", key.time));
         }
         if key.time <= last {
             return invalid(format!(
@@ -459,15 +534,17 @@ fn check_track(
     shot: &str,
     what: &str,
     track: &Track,
-    duration: f32,
+    _duration: f32,
     min: f32,
     max: f32,
 ) -> Result<(), ShotSequenceError> {
     let invalid = |m: String| Err(ShotSequenceError::Invalid(format!("shot `{shot}`: {what} {m}")));
     let mut last = f32::NEG_INFINITY;
     for key in &track.0 {
-        if !key.time.is_finite() || key.time < 0.0 || key.time > duration {
-            return invalid(format!("key time {} is outside 0..={duration}", key.time));
+        // v4 (PO-235, KI-ED-092, ADR-14432): keys may sit past the shot's end as control keys for
+        // a Smooth-eased segment trimmed before the cut; the shot clock never reaches them.
+        if !key.time.is_finite() || key.time < 0.0 {
+            return invalid(format!("key time {} is negative or not finite", key.time));
         }
         if key.time <= last {
             return invalid(format!(
@@ -502,6 +579,11 @@ fn shot_sequence_migrations() -> &'static [VersionStep<ShotSequence>] {
             to: 3,
             migrate: |_| Ok(()),
         },
+        VersionStep {
+            from: 3,
+            to: 4,
+            migrate: |_| Ok(()),
+        },
     ]
 }
 
@@ -519,6 +601,7 @@ pub fn shot_sequence_schema_fingerprint() -> String {
     regia_core::schema::join_field_lists(&[
         serde_field_names::<ShotSequence>(),
         serde_field_names::<Shot>(),
+        serde_field_names::<ShotTake>(),
         serde_field_names::<ShotCamera>(),
         serde_field_names::<RotationKey>(),
         serde_field_names::<CameraPath>(),
@@ -563,6 +646,8 @@ pub(crate) mod fixtures {
             fade_in: 0.0,
             fade_out: 0.0,
             fade_color: black(),
+            takes: Vec::new(),
+            active_take: None,
         }
     }
 
@@ -706,7 +791,14 @@ mod tests {
         };
         let unit = [0.0, 0.0, 0.0, 1.0];
         assert!(bad(vec![key(0.0, unit), key(0.0, unit)]).contains("strictly increase"));
-        assert!(bad(vec![key(3.0, unit)]).contains("outside"));
+        assert!(bad(vec![key(-1.0, unit)]).contains("negative"));
+        // v4: a key past the shot's end is a control key, not an error.
+        let mut seq = sequence(vec![shot("a", 2.0)]);
+        seq.shots[0].camera.rotation = vec![key(0.0, unit), key(3.0, unit)];
+        assert!(
+            seq.validate().is_ok(),
+            "a rotation key past the end is a v4 control key"
+        );
         assert!(bad(vec![key(0.0, [0.0; 4])]).contains("quaternion"));
         assert!(bad(vec![key(0.0, [f32::NAN, 0.0, 0.0, 1.0])]).contains("quaternion"));
         assert!(bad(vec![key(0.0, [0.0; 4])]).contains("shot `a`"));
@@ -789,8 +881,8 @@ mod tests {
         assert!(fp.contains("rotation"), "rotation missing from {fp}");
         assert_eq!(
             shot_sequence_migration_sources(),
-            [1, 2],
-            "v2 migrates from v1, v3 from v2"
+            [1, 2, 3],
+            "v2 migrates from v1, v3 from v2, v4 from v3"
         );
     }
 
@@ -802,16 +894,22 @@ mod tests {
         let v2 = r#"(version: 2, shots: [(name: "s", duration: 2.0,
             camera: (path: (keys: [(time: 0.0, position: (0.0, 0.0, 0.0)), (time: 2.0, position: (1.0, 0.0, 0.0))])))])"#;
         let seq = ShotSequence::from_ron(v2).expect("v2 loads");
-        assert_eq!(seq.version, 3, "a v2 file migrates to v3");
+        assert_eq!(
+            seq.version, SHOT_SEQUENCE_FORMAT_VERSION,
+            "a v2 file migrates to the current version"
+        );
         let saved = seq.to_ron().expect("serializes");
-        assert!(saved.contains("version: 3"), "{saved}");
+        assert!(
+            saved.contains(&format!("version: {SHOT_SEQUENCE_FORMAT_VERSION}")),
+            "{saved}"
+        );
         let again = ShotSequence::from_ron(&saved).expect("v3 re-parses");
         assert_eq!(again, seq);
         assert_eq!(again.to_ron().expect("serializes"), saved, "idempotent");
         // A v2 file a v0.6 dev build wrote after ADR-8640 (a tail key at 3 s in a 2 s shot).
         let v2_tail = v2.replace("(time: 2.0, position: (1.0", "(time: 3.0, position: (1.0");
         let seq = ShotSequence::from_ron(&v2_tail).expect("a v2 file with tail keys loads");
-        assert_eq!(seq.version, 3);
+        assert_eq!(seq.version, SHOT_SEQUENCE_FORMAT_VERSION);
         // The corpus v3 file: a Catmull-Rom path key and a look-at key past the shot's end.
         let v3 = include_str!("../../../regia_agent/tests/fixtures/format-corpus/shots/v3.shots.ron");
         let seq = ShotSequence::from_ron(v3).expect("v3 with tail keys loads");

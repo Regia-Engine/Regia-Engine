@@ -121,6 +121,9 @@ struct CloudGpu {
     // Crisp cirrus (ADR-1516): x = crisp amount (0: the ADR-1509 sheet), y = sheet samples per
     // march texel (1 when not crisp), zw unused.
     cirrus_crisp: vec4<f32>,
+    // Default-off light switches (ADR-3252, `clouds::cloud_fix_row`): x = the delta-scaled sun
+    // shadow's optical-depth scale (0: plain Beer–Lambert, the expression before the switch).
+    fix: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: CloudGpu;
@@ -1911,6 +1914,16 @@ fn column_depth(xz: vec2<f32>) -> f32 {
     return od * u.layer.z * sat(w.x);
 }
 
+// The screen-space shadow's sun transmittance through the weather column at `xz`: Beer–Lambert
+// on `COLUMN_FILL` of the column depth, delta-scaled when `u.fix.x` is set (ADR-3252).
+fn column_transmit(xz: vec2<f32>) -> f32 {
+    let depth = column_depth(xz) * COLUMN_FILL;
+    if (u.fix.x > 0.0) {
+        return exp(-depth * u.fix.x);
+    }
+    return exp(-depth);
+}
+
 fn projected_xz(ground_xz: vec2<f32>, ground_y: f32) -> vec2<f32> {
     let mid = 0.5 * (u.layer.x + u.layer.y);
     let rise = mid - ground_y;
@@ -1953,7 +1966,7 @@ fn fs_cloud_ground(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.pos.xy / res;
     let ground_xz = (uv - vec2<f32>(0.5)) * u.wind.w;
     let xz = projected_xz(ground_xz, 0.0);
-    let transmit = exp(-column_depth(xz) * COLUMN_FILL);
+    let transmit = column_transmit(xz);
     let shade = mix(transmit, 1.0, u.draw.w);
     return encode_color(vec3<f32>(0.62, 0.58, 0.50) * shade);
 }
@@ -1998,6 +2011,9 @@ fn shadow_map_transmittance(xz: vec2<f32>) -> f32 {
     for (var i = 0; i < SHADOW_MAP_STEPS; i++) {
         let t = t0 + (f32(i) + 0.5) * dt;
         od += density_at(o + to_sun * t, false) * dt;
+    }
+    if (u.fix.x > 0.0) {
+        return exp(-od * u.layer.z * u.fix.x);
     }
     return exp(-od * u.layer.z);
 }
@@ -2055,7 +2071,7 @@ fn fs_cloud_shadow(in: VsOut) -> @location(0) vec4<f32> {
     let h = u.inv_view_proj * vec4<f32>(ndc, depth, 1.0);
     let world = h.xyz / h.w;
     let xz = projected_xz(world.xz, world.y);
-    let transmit = exp(-column_depth(xz) * COLUMN_FILL);
+    let transmit = column_transmit(xz);
     let shade = mix(transmit, 1.0, u.draw.w);
     return vec4<f32>(0.0, 0.0, 0.0, clamp(shade, 0.0, 1.0));
 }

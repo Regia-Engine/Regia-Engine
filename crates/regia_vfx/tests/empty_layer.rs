@@ -4,7 +4,7 @@
 //! pixels, no target with a lazy layer), and the first effect after idle frames creates nothing
 //! (`specs/27` § 2.4).
 //!
-//! The DO27 chase measured the layer with nothing in it at +0.25 to +0.30 ms of GPU post,
+//! The partner game chase measured the layer with nothing in it at +0.25 to +0.30 ms of GPU post,
 //! +181 heap allocations per frame and +128 MiB (`docs/perf-log.md`, `vfx-layer` rows): the
 //! frame copied the HDR image for it, ran its decal and HDR passes and simulated its pool every
 //! frame. The allocation count is `empty_layer_alloc.rs` (its own binary: a counting allocator).
@@ -75,6 +75,8 @@ fn puff(lifetime: f32) -> VfxSystemDef {
             bounds: None,
             budget: 8,
             lod: None,
+            parameters: Vec::new(),
+            param_bindings: Vec::new(),
         },
         emitters: vec![EmitterDef {
             name: "puff".into(),

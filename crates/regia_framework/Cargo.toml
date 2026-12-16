@@ -170,6 +170,11 @@ required-features = ["net"]
 name = "net_vehicle"
 required-features = ["net"]
 
+# Scripted server replay of a facade vehicle on both physics backends (ADR-15624).
+[[test]]
+name = "net_vehicle_replay"
+required-features = ["net"]
+
 # Hover hulls in the predicted schedule (spec 73 § 9.2, ADR-8819).
 [[test]]
 name = "net_hover"
@@ -238,4 +243,12 @@ required-features = ["net"]
 # Crowd promotion over the loopback transport (ADR-10992).
 [[test]]
 name = "crowd_promotion_net"
+required-features = ["net"]
+
+[[test]]
+name = "net_conversation"
+required-features = ["net"]
+
+[[test]]
+name = "net_conversation_fuzz"
 required-features = ["net"]

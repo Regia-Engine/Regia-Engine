@@ -473,8 +473,8 @@ fn a_zero_realtime_tick_is_refused() {
     assert!(matches!(err, Some(SimHostError::InvalidSettings(_))), "{err:?}");
 }
 
-/// Frames built by `Default` for this sim only (one counter per test, so parallel tests do not
-/// share it).
+/// Frames built by `Default` for [`RecycleSim`] only. No other sim may use [`RecycleFrame`]: tests run
+/// in parallel threads of one process, so another host's frames would land in this count.
 static RECYCLE_DEFAULTS: AtomicUsize = AtomicUsize::new(0);
 
 struct RecycleFrame(u64);
@@ -519,6 +519,11 @@ fn a_steady_host_recycles_its_frame_buffers() {
     );
 }
 
+/// Frame of [`ProfiledSim`]; its own type keeps the profiled host's frames out of
+/// [`RECYCLE_DEFAULTS`].
+#[derive(Default)]
+struct ProfiledFrame(u64);
+
 /// A sim that profiles with a [`regia_detsim::profile::TickProfiler`] and publishes through
 /// `tick_profile_into`; it counts the steps on which the host handed back the stored report.
 struct ProfiledSim {
@@ -528,7 +533,7 @@ struct ProfiledSim {
 }
 
 impl FixedStepSim for ProfiledSim {
-    type Frame = RecycleFrame;
+    type Frame = ProfiledFrame;
     type Event = ();
 
     fn step(&mut self, _input: &BridgeInput) {
@@ -545,7 +550,7 @@ impl FixedStepSim for ProfiledSim {
         self.tick
     }
 
-    fn write_frame(&self, out: &mut RecycleFrame) {
+    fn write_frame(&self, out: &mut ProfiledFrame) {
         out.0 = self.tick;
     }
 

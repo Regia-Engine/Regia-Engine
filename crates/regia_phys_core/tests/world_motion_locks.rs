@@ -332,8 +332,8 @@ fn older_versions_are_refused_and_world_complete_needs_no_version_word() {
     assert_eq!(loaded.state_hash(), world.state_hash());
     assert_eq!(loaded.user_data(cube), 5);
 
-    // Versions 2 and 3 and versions past this build stay refused.
-    for bad in [2u32, 3, WORLD_SNAPSHOT_VERSION + 1] {
+    // Older versions and versions past this build stay refused.
+    for bad in [2u32, 3, 4, WORLD_SNAPSHOT_VERSION + 1] {
         let mut b = current.clone();
         b[0..4].copy_from_slice(&bad.to_le_bytes());
         assert!(matches!(
@@ -435,4 +435,52 @@ fn recorded_world_complete_commands_replay_to_identical_hashes() {
     assert_eq!(replayed.state_hash(), final_hash);
     assert_eq!(replayed.user_data(ball), 1234);
     assert_eq!(replayed.contact_recycle_distance(), 0.0);
+}
+
+#[test]
+fn full_motion_lock_holds_infinite_mass_for_joints_and_anchor_projection() {
+    use regia_phys_core::joint::{JointDef, SixDofAxis, SixDofJointDef};
+
+    let mut world = World::new(WorldDef::default());
+    // Light foot (small box) locked on all axes, joined to a much heavier body pulled by gravity.
+    let foot = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.0, 1.0, 0.0),
+            ShapeDef::new(Shape::cuboid(0.05, 0.05, 0.05)),
+        ))
+        .unwrap();
+    let heavy = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(0.0, 1.5, 0.0),
+            ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5)),
+        ))
+        .unwrap();
+    world.set_motion_locks(foot, MotionLocks::ALL);
+    let mut def = SixDofJointDef {
+        base: JointDef {
+            local_frame_a: Transform::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            local_frame_b: Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+            collide_connected: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    def.make_fixed_axis(SixDofAxis::TranslationX);
+    def.make_fixed_axis(SixDofAxis::TranslationY);
+    def.make_fixed_axis(SixDofAxis::TranslationZ);
+    world.create_six_dof_joint(foot, heavy, &def).unwrap();
+
+    for _ in 0..30 {
+        world.step(DT);
+        world.project_locked_anchors(4);
+    }
+    assert_eq!(world.position(foot), Vec3::new(0.0, 1.0, 0.0));
+    assert_eq!(world.linear_velocity(foot), Vec3::ZERO);
+    assert!(
+        (world.position(heavy).y - 1.5).abs() < 0.01,
+        "heavy body stays anchored to the locked foot: {:?}",
+        world.position(heavy)
+    );
 }

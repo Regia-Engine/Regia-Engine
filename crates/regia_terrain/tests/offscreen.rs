@@ -76,10 +76,10 @@ fn ridge_map() -> TerrainMap {
     TerrainMap::from_heights(n, n, heights, width, 44.0, -6.0).expect("valid ridge")
 }
 
-/// DO27-style height sample generator: 256×256 samples at 1 m spacing (255 m world
-/// width), gentle hill + ripples, metre heights clamped to the DO27 0..32 m range
+/// Partner-style height sample generator: 256×256 samples at 1 m spacing (255 m world
+/// width), gentle hill + ripples, metre heights clamped to the partner game 0..32 m range
 /// (65535/32 m per count).
-fn do27_samples() -> Vec<u16> {
+fn partner_samples() -> Vec<u16> {
     let n = 256u32;
     let width = 255.0f32;
     let mut samples = Vec::with_capacity((n * n) as usize);
@@ -1123,7 +1123,7 @@ fn ridge_sun_side_brighter_than_shadow_side() {
 }
 
 // ---------------------------------------------------------------------------
-// DO27-style check: 16-bit PNG heightfield, 1 m spacing, 65535/32 m per count
+// partner-style check: 16-bit PNG heightfield, 1 m spacing, 65535/32 m per count
 // ---------------------------------------------------------------------------
 
 /// Encodes samples as a 16-bit grayscale PNG in memory (the format the asset pipeline's
@@ -1163,9 +1163,9 @@ fn decode_gray16_png(bytes: &[u8]) -> (Vec<u16>, u32, u32) {
 }
 
 #[test]
-fn do27_style_16bit_png_heightfield_renders() {
-    // Generate a DO27-style heightfield: 256×256 at 1 m spacing, 65535/32 m per count.
-    let samples = do27_samples();
+fn partner_style_16bit_png_heightfield_renders() {
+    // Generate a partner-style heightfield: 256×256 at 1 m spacing, 65535/32 m per count.
+    let samples = partner_samples();
     let png_bytes = encode_gray16_png(&samples, 256, 256);
     let (decoded, width, height) = decode_gray16_png(&png_bytes);
     assert_eq!((width, height), (256, 256));
@@ -1176,15 +1176,15 @@ fn do27_style_16bit_png_heightfield_renders() {
         height,
         samples: decoded,
     };
-    // 256×256 samples at 1 m spacing (world width 255 m), DO27 height scale 65535/32.
-    let map = TerrainMap::new(&heightfield, 255.0, 32.0, 0.0).expect("valid do27 map");
+    // 256×256 samples at 1 m spacing (world width 255 m), a partner game height scale 65535/32.
+    let map = TerrainMap::new(&heightfield, 255.0, 32.0, 0.0).expect("valid partner map");
     assert_eq!(map.width(), 256);
     assert_eq!(map.height(), 256);
-    assert!((map.height_scale() - 32.0).abs() < 0.001, "DO27 scale");
+    assert!((map.height_scale() - 32.0).abs() < 0.001, "partner scale");
     assert_eq!(map.height_offset(), 0.0);
     assert!((map.sample_spacing() - 1.0).abs() < 1e-4, "1 m spacing");
 
-    let do27_camera = TerrainCamera {
+    let partner_camera = TerrainCamera {
         position: [0.0, 45.0, 90.0],
         target: [0.0, 6.0, 0.0],
         fov_y_radians: 1.0,
@@ -1192,20 +1192,20 @@ fn do27_style_16bit_png_heightfield_renders() {
         near: 0.5,
         far: 3000.0,
     };
-    let do27_frame = frame_from(&do27_camera, &default_tod());
+    let partner_frame = frame_from(&partner_camera, &default_tod());
 
-    let mut gpu = TerrainGpu::new(device(), &map, &layers(), &config(), 4, None, None).expect("do27 gpu");
-    let cam_xz = [do27_frame.camera_pos[0], do27_frame.camera_pos[2]];
+    let mut gpu = TerrainGpu::new(device(), &map, &layers(), &config(), 4, None, None).expect("partner gpu");
+    let cam_xz = [partner_frame.camera_pos[0], partner_frame.camera_pos[2]];
     let pyr = MinMaxPyramid::build(&map, 4).expect("pyramid");
     let selection = select_nodes(&map, &pyr, &config(), 4, cam_xz, None);
-    let pixels =
-        render_offscreen(&mut gpu, device(), &do27_frame, &selection, W, H, CLEAR).expect("do27 render");
+    let pixels = render_offscreen(&mut gpu, device(), &partner_frame, &selection, W, H, CLEAR)
+        .expect("partner render");
 
     // The render must contain terrain, and the shading must stay inside the extremes.
     let terrain = terrain_pixels(&pixels);
     assert!(
         terrain.len() > 100,
-        "DO27 map must render terrain ({} terrain px)",
+        "partner map must render terrain ({} terrain px)",
         terrain.len()
     );
     let near_white = terrain
@@ -1219,11 +1219,11 @@ fn do27_style_16bit_png_heightfield_renders() {
     let n = terrain.len() as f64;
     assert!(
         (near_white as f64 / n) < 0.02,
-        "DO27 map: near-white pixels ({near_white}) > 2% of terrain"
+        "partner map: near-white pixels ({near_white}) > 2% of terrain"
     );
     assert!(
         (near_black as f64 / n) < 0.02,
-        "DO27 map: near-black pixels ({near_black}) > 2% of terrain"
+        "partner map: near-black pixels ({near_black}) > 2% of terrain"
     );
 }
 

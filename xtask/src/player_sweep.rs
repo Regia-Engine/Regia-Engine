@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `cargo xtask player-sweep` — the nightly DO27 player sweep (roadmap item 8).
+//! `cargo xtask player-sweep` — the nightly a partner game player sweep (roadmap item 8).
 //!
-//! Four scenarios, each a child `do27_chase` so a crash does not kill the sweep:
+//! Four scenarios, each a child `partner_chase` so a crash does not kill the sweep:
 //! a cold first launch (empty pipeline cache), a replay (default 10 minutes),
 //! five clean quits, and a crash test. Each child writes spec 28 `summary.json`.
 //!
@@ -26,7 +26,7 @@ pub struct SweepArgs {
     #[arg(long, default_value_t = 600.0)]
     pub replay_seconds: f64,
     /// Output size `WxH` for the cold, replay and quit launches (`1920x1080` for cards judged at
-    /// 1080p). Omitted: `do27_chase` uses 2560x1440.
+    /// 1080p). Omitted: `partner_chase` uses 2560x1440.
     #[arg(long)]
     pub size: Option<String>,
     /// Clean short launches after the replay.
@@ -35,13 +35,13 @@ pub struct SweepArgs {
     /// Do not probe or launch on remote machines.
     #[arg(long)]
     pub local_only: bool,
-    /// Write the table without building or launching `do27_chase`.
+    /// Write the table without building or launching `partner_chase`.
     #[arg(long)]
     pub dry_run: bool,
-    /// `do27_chase` binary. When omitted, this builds `-p lookdev --bin do27_chase --release`.
+    /// `partner_chase` binary. When omitted, this builds `-p lookdev --bin partner_chase --release`.
     #[arg(long)]
     pub bin: Option<PathBuf>,
-    /// DO27 content directory. When omitted, `REGIA_DO27_CONTENT` is used.
+    /// Partner content directory. When omitted, `REGIA_PARTNER_CONTENT` is used.
     #[arg(long)]
     pub content: Option<PathBuf>,
     /// Per-launch ceiling, seconds (`timeout`). The replay needs more than its measured seconds.
@@ -659,7 +659,7 @@ fn execute_machine(
                     status: "fail".to_owned(),
                     exit_code: String::new(),
                     summary: String::new(),
-                    note: "REGIA_DO27_CONTENT is not a directory".to_owned(),
+                    note: "REGIA_PARTNER_CONTENT is not a directory".to_owned(),
                 },
             );
             any_fail = true;
@@ -817,7 +817,7 @@ fn judge(code: i32, summary: Option<&str>, expect_panic: bool) -> (String, Strin
     ("fail".to_owned(), format!("exit clean={clean:?} panic={panic:?}"))
 }
 
-/// Inputs for one `do27_chase` child. One struct so the launcher stays under the argument cap.
+/// Inputs for one `partner_chase` child. One struct so the launcher stays under the argument cap.
 #[derive(Copy, Clone)]
 struct ChildLaunch<'a> {
     args: &'a SweepArgs,
@@ -849,7 +849,7 @@ fn launch_child(job: &ChildLaunch<'_>) -> Result<i32> {
     let timeout = args.timeout_seconds.max(1).to_string();
     let mut cmd = match &machine.place {
         Place::Local { .. } => {
-            let bin = bin.context("local sweep has no do27_chase binary")?;
+            let bin = bin.context("local sweep has no partner_chase binary")?;
             let mut cmd = Command::new("timeout");
             cmd.arg("--signal=TERM").arg(&timeout).arg(bin);
             if let Some(dir) = crate::sweep::launch_dir(workspace) {
@@ -874,7 +874,7 @@ fn launch_child(job: &ChildLaunch<'_>) -> Result<i32> {
             let root = std::env::var("REGIA_SWEEP_REMOTE_ROOT").context("REGIA_SWEEP_REMOTE_ROOT")?;
             let remote_content =
                 std::env::var("REGIA_SWEEP_REMOTE_CONTENT").context("REGIA_SWEEP_REMOTE_CONTENT")?;
-            let remote_bin = format!("{root}/target/release/do27_chase");
+            let remote_bin = format!("{root}/target/release/partner_chase");
             let remote_cache = format!(
                 "target/player-sweep/{}/{}",
                 machine.id,
@@ -888,7 +888,7 @@ fn launch_child(job: &ChildLaunch<'_>) -> Result<i32> {
                 .map(|index| format!("REGIA_GPU_INDEX={index} "))
                 .unwrap_or_default();
             let mut remote = format!(
-                "cd {} && mkdir -p {} && rm -f {} && env REGIA_PIPELINE_CACHE_DIR={} REGIA_DO27_CONTENT={} {gpu}VK_LOADER_DRIVERS_SELECT='*nvidia*' timeout --signal=TERM {} {}",
+                "cd {} && mkdir -p {} && rm -f {} && env REGIA_PIPELINE_CACHE_DIR={} REGIA_PARTNER_CONTENT={} {gpu}VK_LOADER_DRIVERS_SELECT='*nvidia*' timeout --signal=TERM {} {}",
                 shell_quote(&root),
                 shell_quote(remote_summary.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(".")),
                 shell_quote(&remote_summary),
@@ -917,7 +917,7 @@ fn launch_child(job: &ChildLaunch<'_>) -> Result<i32> {
     if matches!(machine.place, Place::Local { .. }) {
         cmd.args(&launch.args);
         if let Some(content) = resolve_content(args.content.as_deref()) {
-            cmd.env("REGIA_DO27_CONTENT", content);
+            cmd.env("REGIA_PARTNER_CONTENT", content);
         }
         cmd.env("REGIA_PIPELINE_CACHE_DIR", cache_dir);
         if let Some(index) = gpu_index {
@@ -980,7 +980,7 @@ fn resolve_content(flag: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = flag {
         return path.is_dir().then(|| path.to_path_buf());
     }
-    std::env::var_os("REGIA_DO27_CONTENT")
+    std::env::var_os("REGIA_PARTNER_CONTENT")
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
 }
@@ -990,18 +990,18 @@ fn ensure_bin(workspace: &Path, bin: Option<&Path>) -> Result<PathBuf> {
         if bin.is_file() {
             return Ok(bin.to_path_buf());
         }
-        bail!("{} is not a do27_chase binary", bin.display());
+        bail!("{} is not a partner_chase binary", bin.display());
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(workspace)
-        .args(["build", "--release", "-p", "lookdev", "--bin", "do27_chase"])
+        .args(["build", "--release", "-p", "lookdev", "--bin", "partner_chase"])
         .status()
-        .context("building do27_chase")?;
+        .context("building partner_chase")?;
     if !status.success() {
-        bail!("building do27_chase failed");
+        bail!("building partner_chase failed");
     }
-    let path = workspace.join("target/release/do27_chase");
+    let path = workspace.join("target/release/partner_chase");
     if !path.is_file() {
         bail!("{} was not produced", path.display());
     }

@@ -189,7 +189,7 @@ pub enum Panel {
     /// Instance 0 is the plain variant ([`Panel::Outliner`], [`Panel::Content`], [`Panel::Inspector`]).
     Instance(InstancedPanel, u8),
     /// A utility panel (ADR-8189): a UI-designer document with a logic graph or Lua driver, by
-    /// panel id and title (Window ▸ Utility Panels). Not saved in layouts.
+    /// panel id and title (Window ▸ Utility Panels). Saved in layouts as `utility:<id>` (v4).
     UtilityPanel(&'static str, &'static str),
     /// The Utility AI editor: `.utility.ron` and `.detutility.ron` options, considerations, curve
     /// plots, preview and the live decision.
@@ -212,6 +212,23 @@ pub enum Panel {
     /// `regia_2d::SpriteClip`) with a sheet grid picker, frame strip, duration timeline and
     /// playback preview (ADR-13688).
     SpriteClip,
+    /// The Shared Material Values panel: a `.matparams.ron` set of scalars and colors that
+    /// many materials read (ADR-14897).
+    SharedMaterialValues,
+    /// The 2D UV Editor panel: interactive UV canvas, seams, unwrap, pack, align/distribute,
+    /// multi-channel switcher and level checker previews (WLD-19, ADR-14250, ADR-14893).
+    UvEditor,
+    /// The Sessions panel: live and lost game instances in four groups, LAN discovery, a manual
+    /// address, and the Tracy hand-off (ADR-15242).
+    Sessions,
+    /// The Render Queue panel: ordered batch rendering of sequences and `.render_job.ron` files
+    /// (`.render_queue.ron` v1, ADR-14896).
+    RenderQueue,
+    /// The Tag Manager: the declared gameplay tag tree with add, rename, delete and comment
+    /// edits, usages and the unknown-tag clean-up (ADR-13416).
+    TagManager,
+    /// The Physics Recorder panel: record during play, scrub the capture, and open a `.physrec` file (ADR-15324).
+    PhysicsRecorder,
 }
 
 /// The highest instance number of an instanced panel (`outliner#7`): instance 0 and seven more.
@@ -464,6 +481,12 @@ impl Panel {
             Self::ConsoleVars => "Console Variables",
             Self::ApiReference => "API Reference",
             Self::SpriteClip => "Sprite Clip",
+            Self::SharedMaterialValues => "Shared Material Values",
+            Self::UvEditor => "UV Editor",
+            Self::Sessions => "Sessions",
+            Self::RenderQueue => "Render Queue",
+            Self::TagManager => "Tag Manager",
+            Self::PhysicsRecorder => "Physics Recorder",
         }
     }
 
@@ -560,6 +583,8 @@ pub struct EditorShell {
     layout_restored_for: Option<Option<std::path::PathBuf>>,
     /// Where the shown layout came from.
     layout_source: crate::editor_layout::LayoutSource,
+    /// A replaced layout may differ only in panels hidden by the current profile.
+    layout_snapshot_dirty: bool,
     /// What the last restore dropped or added.
     layout_report: crate::editor_layout::RestoreReport,
     /// The preferences generation the shell last read (autosave interval).
@@ -635,6 +660,7 @@ impl EditorShell {
             browser: crate::project::ProjectBrowserState::default(),
             layout_restored_for: None,
             layout_source: crate::editor_layout::LayoutSource::Default,
+            layout_snapshot_dirty: true,
             layout_report: crate::editor_layout::RestoreReport::default(),
             prefs_seen: None,
             pending_reports: Vec::new(),
@@ -864,8 +890,9 @@ impl EditorShell {
 
     /// The documents with edits that are not on disk: the level (its undo stack), the Material
     /// panel's material, the Project Settings' `Regia.toml`, the UI designer's document, and
-    /// each open material graph, function or instance. A material-graph edit does not mark the
-    /// level dirty. A close asks before dropping any of them, not only the level stack.
+    /// each open material graph, function or instance, and each extension document hook that
+    /// reports unsaved edits. A material-graph edit does not mark the level dirty. A close asks
+    /// before dropping any of them, not only the level stack.
     #[must_use]
     pub fn unsaved_documents(&self, world: &World) -> Vec<String> {
         let mut out = Vec::new();
@@ -903,6 +930,12 @@ impl EditorShell {
                 None => UNTITLED_SHOT_LIST.to_string(),
             });
         }
+        // Edits extensions hold outside the world (ADR-14939).
+        out.extend(
+            crate::extension::document_hooks::unsaved(world)
+                .into_iter()
+                .map(|hook| format!("{} ({})", hook.title, hook.detail)),
+        );
         out
     }
 
@@ -1170,6 +1203,13 @@ impl EditorShell {
                 );
             }
         }
+        // The panel's Convert to graph and Analyze materials… need world access (MAT-16, AST-22).
+        if let Some(request) = self.material.convert_request.take() {
+            self.material.toast = crate::material_convert::finish_panel_request(world, &request);
+        }
+        if std::mem::take(&mut self.material.analyze_request) {
+            crate::material_analyzer::open_window(world);
+        }
         self.publish_material_status(world);
     }
 
@@ -1183,7 +1223,8 @@ impl EditorShell {
         }
     }
 
-    /// Brings `panel`'s tab forward, adding it to the focused tab group when it is closed.
+    /// Brings `panel`'s tab forward, restoring its last hidden dock slot when remembered, else
+    /// adding it to the focused tab group when it is closed.
     pub fn open_panel(&mut self, panel: Panel) {
         // Another tab maximized: the panel opens in the restored dock, never in the one-tab dock
         // that a restore would drop (ADR-7753).
@@ -1194,7 +1235,11 @@ impl EditorShell {
             Some(path) => {
                 let _ = self.dock.set_active_tab(path);
             }
-            None => self.dock.push_to_focused_leaf(panel),
+            None => {
+                if !self.views.restore_hidden_slot(&mut self.dock, panel, true) {
+                    self.dock.push_to_focused_leaf(panel);
+                }
+            }
         }
     }
 
@@ -1220,7 +1265,10 @@ impl EditorShell {
     #[must_use]
     pub fn layout(&self) -> crate::editor_layout::LayoutDoc {
         // A maximized tab shows alone; the layout is the dock it replaced (ADR-7753).
-        crate::editor_layout::LayoutDoc::from_dock_with(self.views.base_dock(&self.dock), &self.window_rects)
+        crate::editor_layout::LayoutDoc::from_dock_with(
+            self.views.base_dock(&self.dock),
+            self.views.base_rects(&self.window_rects),
+        )
     }
 
     /// The shown layout with each open panel instance's state ([`Self::layout`] plus `instances`,
@@ -1458,7 +1506,10 @@ impl EditorShell {
     /// Replaces the dock and republishes the snapshot on the next frame.
     fn set_layout(&mut self, dock: DockState<Panel>, source: crate::editor_layout::LayoutSource) {
         self.dock = dock;
+        self.window_rects = crate::workspaces::restored_window_rects(&self.dock);
         self.views.forget_maximize();
+        self.views.clear_hidden_slots();
+        self.layout_snapshot_dirty = true;
         self.clamp_floating = true;
         self.layout_source = source;
     }
@@ -1483,6 +1534,7 @@ impl EditorShell {
         }
         crate::editor_prefs::persist_prefs(world);
         crate::editor_keymap::persist_keymap(world);
+        crate::workspaces::sync_workspace_modes(world);
     }
 
     /// Restores the saved layout of the open project (or the user's default) once per project,
@@ -1541,13 +1593,19 @@ impl EditorShell {
         for request in requests.pending {
             match request {
                 LayoutRequest::Reset => {
-                    self.set_layout(crate::editor_layout::default_dock(), LayoutSource::Default)
+                    self.views.clear_active_mode_layout(world);
+                    self.set_layout(crate::editor_layout::default_dock(), LayoutSource::Default);
+                    self.views.note_baseline(&self.dock);
                 }
                 LayoutRequest::Apply(doc) => match doc.to_dock() {
                     Ok((mut dock, mut report)) => {
                         let gone =
                             crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
                         report.dropped.extend(gone);
+                        let before = self
+                            .views
+                            .persistent_snapshot(&self.dock, &self.window_rects, world);
+                        self.views.note_applied_geometry(&before, &doc);
                         self.set_layout(dock, LayoutSource::Session);
                         self.layout_report = report;
                         // The instances' own state comes back with their tabs (ADR-8105 (a)).
@@ -1559,8 +1617,12 @@ impl EditorShell {
                     self.layout_restored_for = None;
                     self.set_layout(crate::editor_layout::default_dock(), LayoutSource::Default);
                     self.restore_layout_once(world);
+                    self.views.note_baseline(&self.dock);
                 }
                 LayoutRequest::Open(panel) => self.open_panel(panel),
+                LayoutRequest::Hide(panel) => {
+                    self.views.hide_panel(&mut self.dock, &self.window_rects, panel);
+                }
                 LayoutRequest::NewInstance(panel) => self.open_new_instance(panel),
                 LayoutRequest::SaveProject => self.toast = self.save_layout(world, false),
                 LayoutRequest::SaveUser => self.toast = self.save_layout(world, true),
@@ -1607,12 +1669,28 @@ impl EditorShell {
     /// Publishes [`crate::editor_layout::LayoutSnapshot`] when the dock changed.
     fn publish_layout(&mut self, world: &mut World) {
         let fingerprint = crate::editor_layout::dock_fingerprint(&self.dock)
+            ^ crate::editor_layout::dock_extras_fingerprint(&self.dock)
             ^ crate::editor_layout::rects_fingerprint(&self.window_rects)
             ^ crate::panel_instances::PanelInstanceStates::revision_of(world).rotate_left(17);
         let current = world.get_resource::<crate::editor_layout::LayoutSnapshot>();
-        if current.is_some_and(|s| s.fingerprint == fingerprint && s.source == self.layout_source) {
+        let unchanged =
+            current.is_some_and(|s| s.fingerprint == fingerprint && s.source == self.layout_source);
+        let same_workspace = world
+            .get_resource::<crate::workspaces::CanonicalLayoutSnapshot>()
+            .is_some_and(|snapshot| {
+                snapshot.workspace == self.views.workspace() && snapshot.mode == self.views.mode()
+            });
+        if unchanged && same_workspace && !self.layout_snapshot_dirty {
             return;
         }
+        self.layout_snapshot_dirty = false;
+        world.insert_resource(crate::workspaces::CanonicalLayoutSnapshot {
+            workspace: self.views.workspace().to_owned(),
+            mode: self.views.mode(),
+            doc: self
+                .views
+                .persistent_snapshot(&self.dock, &self.window_rects, world),
+        });
         world.insert_resource(crate::editor_layout::LayoutSnapshot {
             doc: self.layout_with(world),
             fingerprint,
@@ -1657,6 +1735,9 @@ impl EditorShell {
         let root = self.project_root()?;
         // The main window and its documents, for the next start of this project (ADR-7753).
         self.save_window_state(world, &root);
+        // Any customized per-mode layout override persists across restarts (ADR-14111).
+        self.views
+            .save_mode_layout_on_exit(&self.dock, &self.window_rects, world);
         if !on {
             return None;
         }
@@ -1875,6 +1956,7 @@ impl EditorShell {
         }
 
         self.restore_layout_once(world);
+        self.views.sync_startup_mode(&mut self.dock, world);
         self.apply_layout_requests(world);
         // Each open panel instance's state, for the layout file and `editor.layout_get` (P-003).
         self.sync_instances(&ctx, world);
@@ -1885,10 +1967,27 @@ impl EditorShell {
             // A tab in an OS window is not under the main window's pointer (ADR-7821).
             .filter(|tab| !self.os.holds(&self.dock, *tab));
         crate::workspaces::handle_view_keys(&ctx, world, hovered);
-        if let Some(line) = self.views.apply_requests(&mut self.dock, world) {
+        // The floating windows' last drawn rectangles: a switch saves them with the dock it parks.
+        if let Some(line) = self
+            .views
+            .apply_requests_with_rects(&mut self.dock, &self.window_rects, world)
+        {
             self.toast = line;
         }
-        self.views.sync_profile(&mut self.dock, world);
+        if world
+            .get_resource::<crate::workspaces::ViewStatus>()
+            .is_none_or(|status| {
+                status.workspace != self.views.workspace() || status.mode != self.views.mode()
+            })
+        {
+            self.clamp_floating = true;
+        }
+        let profile_revision = self.views.profile_revision();
+        self.views
+            .sync_profile_with_rects(&mut self.dock, &self.window_rects, world);
+        if profile_revision != self.views.profile_revision() {
+            self.clamp_floating = true;
+        }
         // Floated panels as OS windows (ADR-7821): requests, then a serial per floated surface.
         let os_active = crate::os_windows::os_mode_active(&ctx, world);
         self.apply_os_window_requests(&ctx, world);
@@ -1912,6 +2011,8 @@ impl EditorShell {
         self.mode2d_focus(world);
         self.sync_extension_tabs(world);
         self.sync_game_tabs(world);
+        // Complete baseline initialization without discarding queued edits after a dock switch.
+        self.views.settle_baseline(&self.dock);
         self.sync_api_reference_tab(&ctx, world);
         self.sync_material_panel(world);
         // The asset editors' preview scenes: agent patches in, the panels' settings out (ADR-7771).
@@ -1941,6 +2042,7 @@ impl EditorShell {
             self.os.fill_rects(&mut self.window_rects);
             self.clamp_floating = false;
         }
+        let automatic_floating = self.clamp_floating;
         if self.clamp_floating {
             let size = ctx.content_rect().size();
             let moved = crate::editor_layout::clamp_floating_windows(
@@ -1954,6 +2056,9 @@ impl EditorShell {
             self.clamp_floating =
                 !crate::editor_layout::floating_windows_shown(&self.dock, &self.window_rects);
         }
+        // Unread log counts update even when the Output Log tab is closed. Focusing that
+        // tab marks them read. View state: the counts stay off the undo stack.
+        crate::log_panel::sync_tab_counts(&mut self.log, world, focused == Some(Panel::OutputLog));
         // The dock borrows `self`. It ends before the modals, which borrow the shell again.
         let dock_rect;
         {
@@ -1990,7 +2095,7 @@ impl EditorShell {
                 .get_resource_mut::<crate::asset_panels::AssetPanels>()
                 .and_then(|mut panels| panels.take_selected())
             {
-                content.reveal(&asset);
+                let _ = crate::content_columns::apply_sync_to_asset(world, content, instances, &asset);
             }
 
             // Reborrow `world` so the modals can use it after this block. `play` is moved
@@ -2010,6 +2115,7 @@ impl EditorShell {
                 in_os_window: false,
                 instances,
                 tabs,
+                rects: &self.window_rects,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
             if dock_has_window(dock) {
@@ -2028,6 +2134,10 @@ impl EditorShell {
             if os.active() {
                 os.park(dock);
             }
+            // While a tab is dragged only the areas that accept it light up, and a drop on a
+            // refusing area is undone (ADR-13290).
+            let drop_guard =
+                crate::dock_targets::DropGuard::begin(ui.ctx(), viewer.world, dock, &mut dock_style);
             dock_rect = egui::CentralPanel::default()
                 .show(ui, |ui| {
                     let close_buttons = viewer.tabs.show_close_buttons();
@@ -2035,6 +2145,9 @@ impl EditorShell {
                         .style(dock_style)
                         .show_close_buttons(close_buttons)
                         .show_inside(ui, &mut viewer);
+                    if let Some(guard) = drop_guard {
+                        guard.end(dock);
+                    }
                     crate::workspaces::tab_overflow_buttons(ui, viewer.world, dock, bar_height);
                 })
                 .response
@@ -2043,6 +2156,12 @@ impl EditorShell {
                 os.unpark(dock);
             }
             crate::workspaces::DockGroups::refresh(viewer.world, dock);
+        }
+        if self
+            .views
+            .drain_closed_tabs_with_dock(&mut self.dock, &self.window_rects, world)
+        {
+            crate::workspaces::DockGroups::refresh(world, &self.dock);
         }
         // The open drawer over the dock area (ADR-7754): the Content Browser's own state, or the
         // Output Log with the console line.
@@ -2107,6 +2226,17 @@ impl EditorShell {
         for command in std::mem::take(&mut self.settings.manifest_undo) {
             crate::closure_settings::push_manifest_undo(world, command);
         }
+        self.window_rects = crate::editor_layout::read_window_rects(&ctx, &self.dock);
+        if os_active {
+            self.os.fill_rects(&mut self.window_rects);
+        }
+        let screen = ctx.content_rect().size();
+        self.views.observe_window_rects(
+            &self.dock,
+            &self.window_rects,
+            [screen.x, screen.y],
+            automatic_floating,
+        );
         // The dock may have been rearranged this frame; agents and the menus read the snapshot.
         self.publish_layout(world);
         self.views.publish(world);
@@ -2324,7 +2454,13 @@ impl EditorShell {
                 // The browser's template picker; `editor.new_project` and `regia new` take the
                 // same ids.
                 let template = self.browser.template.clone();
-                crate::project::create_and_open(world, &name, &parent, &template)
+                let mut opened = crate::project::create_and_open(world, &name, &parent, &template);
+                if self.browser.revision_control
+                    && let Ok(project) = &mut opened
+                {
+                    crate::project::set_up_revision_control(world, project);
+                }
+                opened
             }
             None => return,
         };
@@ -2360,6 +2496,8 @@ impl EditorShell {
         crate::dcc_feed::accept_prompts(ctx, world);
         // The Profiler window (View → Profiler, ADR-2323) floats over the dock.
         crate::profiler_panel::window(ctx, world);
+        // Session discovery and claim heartbeats run whether or not the Sessions tab is open.
+        crate::sessions_panel::pump(world);
         // Navigation bake (Tools → Navigation bake, ADR-8431).
         crate::nav_bake_panel::window(ctx, world);
         crate::frame_debugger::window(ctx, world);
@@ -2371,6 +2509,8 @@ impl EditorShell {
         crate::render_debug_panel::window(ctx, world);
         // The Asset Jobs window (View → Asset Jobs, ADR-7788); an error click filters the Output Log.
         crate::asset_jobs_panel::window(ctx, world);
+        // The Preview sun and sky popup (Quick settings or Show ▸ Preview sun and sky…, ADR-13270).
+        crate::preview_sun::window(ctx, world);
         if let Some(focus) = world.remove_resource::<crate::asset_jobs_panel::LogFocus>() {
             self.log.contains = focus.0;
         }
@@ -2680,7 +2820,7 @@ impl EditorShell {
                         {
                             world.insert_resource(crate::code_reload::CompileRequest(true));
                         }
-                        let label = code.label();
+                        let label = code.display_label();
                         match code.state {
                             Some(crate::hot_reload::CompileState::Error(_)) => {
                                 ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.error_text, label);
@@ -3038,6 +3178,16 @@ impl EditorShell {
                             "Edit/Paste at original position",
                             clip,
                         ),
+                        (
+                            &crate::agent_parity::EDIT_PASTE_AS_SIBLING,
+                            "Edit/Paste as sibling",
+                            clip && any,
+                        ),
+                        (
+                            &crate::agent_parity::EDIT_PASTE_REPLACING,
+                            "Edit/Paste replacing selection",
+                            clip && any,
+                        ),
                         (&crate::agent_parity::EDIT_DUPLICATE, "Edit/Duplicate", any),
                         (&crate::agent_parity::EDIT_DELETE, "Edit/Delete", any),
                         (&crate::agent_parity::EDIT_SELECT_ALL, "Edit/Select all", true),
@@ -3096,6 +3246,13 @@ impl EditorShell {
                             }
                             ui.close();
                         }
+                    }
+                });
+                // Object ▸ Enable Virtual Geometry: the selection's eligible meshes, one undo step.
+                crate::agent_parity::menu(ui, "Object", |ui| {
+                    if let Some(message) = crate::virtual_geometry::object_menu(ui, world) {
+                        toast = message;
+                        ui.close();
                     }
                 });
                 crate::agent_parity::menu(ui, "View", |ui| {
@@ -3500,9 +3657,10 @@ impl EditorShell {
         if let Some(refusal) = crate::prefab_edit::level_save_refusal(world) {
             return format!("Save refused: {refusal}");
         }
+        let default_name = crate::level_storage::default_save_level_filename(world);
         let Some(path) = crate::file_dialog::FileDialog::new()
-            .add_filter("Regia Engine level", &["ron"])
-            .set_file_name("untitled.level.ron")
+            .add_filter("Regia Engine level", &["ron", "d"])
+            .set_file_name(default_name)
             .save_file()
         else {
             return String::new();
@@ -3589,9 +3747,10 @@ impl EditorShell {
             .unwrap_or_else(|| level_io::new_level(world));
         let before = open.clone();
         if open.path.is_none() {
+            let default_name = crate::level_storage::default_save_level_filename(world);
             match crate::file_dialog::FileDialog::new()
-                .add_filter("Regia Engine level", &["ron"])
-                .set_file_name("untitled.level.ron")
+                .add_filter("Regia Engine level", &["ron", "d"])
+                .set_file_name(default_name)
                 .save_file()
             {
                 Some(path) => open.path = Some(path),
@@ -3772,6 +3931,8 @@ impl EditorShell {
         crate::terrain_tool::frame_effects(world);
         // Terrain splines whose spline or transform changed re-deform their terrain.
         crate::terrain_spline::frame_effects(world);
+        // Water splines: rebuild changed water bodies, carve shapes that settled, restore removed carves.
+        crate::water_spline::frame_effects(world);
         // Polygon modeling (ADR-10879): the frame's preview rebuild; nothing while the mode is off.
         crate::modeling::frame_effects(world);
         // Procedural graphs: hot-reload poll, preview quiet period, visualization, tool re-runs.
@@ -3798,6 +3959,14 @@ impl EditorShell {
             self.toast = toast;
         }
         world.insert_resource(open);
+        // The viewport's place menu and a dropped texture's material offer (ADR-14938): edits of
+        // the edit world, so play closes them.
+        if playing {
+            world.remove_resource::<crate::content_place::PlaceMenu>();
+            world.remove_resource::<crate::content_place::TextureMaterialOffer>();
+        } else if let Some(toast) = crate::content_place::popups_ui(ctx, world) {
+            self.toast = toast;
+        }
         // Files dropped from the OS (spec addendum § 8.7, ADR-7788).
         let root = self.content.project_root.clone();
         if let Some(toast) = crate::os_drop::handle_os_drops(ctx, world, root.as_deref(), playing) {
@@ -4211,6 +4380,14 @@ impl EditorShell {
         };
         let mut temp = DockState::new(Vec::new());
         *temp.main_surface_mut() = tree;
+        let log_focused = self
+            .dock
+            .find_active_focused()
+            .is_some_and(|(_, tab)| *tab == Panel::OutputLog)
+            || temp
+                .find_active_focused()
+                .is_some_and(|(_, tab)| *tab == Panel::OutputLog);
+        crate::log_panel::sync_tab_counts(&mut self.log, world, log_focused);
         {
             let EditorShell {
                 log,
@@ -4237,6 +4414,7 @@ impl EditorShell {
                 in_os_window: true,
                 instances,
                 tabs,
+                rects: &self.window_rects,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
             crate::workspaces::reserve_tab_buttons(&mut dock_style);
@@ -4290,6 +4468,9 @@ struct PanelViewer<'a> {
     instances: &'a mut crate::panel_instances::ShellInstances,
     /// Tab tint, close buttons and labels for this draw (ADR-13317).
     tabs: crate::tab_appearance::TabFrame,
+    /// The floating windows' last drawn rectangles, kept for a tab closed by its button so it
+    /// reopens where its window was (ADR-14111).
+    rects: &'a crate::editor_layout::WindowRects,
 }
 
 impl PanelViewer<'_> {
@@ -4484,18 +4665,30 @@ fn mirrors_panel(panel: &Panel) -> bool {
             | Panel::RigGraph
             | Panel::DspGraph
             | Panel::SpriteClip
+            | Panel::UvEditor
+            | Panel::RenderQueue
     )
 }
 
 impl TabViewer for PanelViewer<'_> {
     type Tab = Panel;
 
+    fn allowed_in_windows(&self, tab: &mut Self::Tab) -> bool {
+        // A panel that refuses the window zone stays docked (ADR-13290).
+        crate::dock_targets::accepted_zones(*tab).contains(crate::dock_targets::DockZone::Window)
+    }
+
     fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
         egui::Id::new(*tab)
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        self.tabs.appearance.title(*tab).into()
+        if *tab == Panel::OutputLog {
+            let base = self.tabs.appearance.title(*tab);
+            crate::log_panel::dock_tab_title(&base, self.log).into()
+        } else {
+            self.tabs.appearance.title_widget(*tab)
+        }
     }
 
     // Close buttons follow the tab preference; see `TabFrame` for why the answer depends on the
@@ -4516,6 +4709,10 @@ impl TabViewer for PanelViewer<'_> {
         // Closing a Game tab stops its stream; the process keeps running (ADR-7831).
         if let Panel::GameView(role) = tab {
             crate::pie_process_view::close(self.world, *role, false);
+        } else {
+            // Remember the closed tab's exact dock slot, a floating one with its window's last
+            // drawn rectangle, so reopening it restores it there (ADR-14111).
+            crate::workspaces::note_closed_tab(self.world, *tab, self.rects);
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -4538,17 +4735,28 @@ impl TabViewer for PanelViewer<'_> {
 
     fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
         crate::workspaces::tab_drag_dwell(self.world, *tab, response);
+        crate::dock_targets::note_tab_drag(self.world, *tab, response);
         crate::workspaces::note_tab_rect(self.world, *tab, response);
         // Screen readers: the tab and its close area get a role and a name (KI-ED-108). The name
-        // is the panel's full name even when the label shows only its icon.
+        // is built lazily inside `name_dock_tab` only while AccessKit collects nodes.
         let panel = *tab;
-        crate::a11y_bridge::name_dock_tab(
-            response,
-            || panel.display_title(),
-            self.tabs.shows_close_button(*tab),
-        );
+        let log = &*self.log;
+        let tab_title = || {
+            if panel == Panel::OutputLog {
+                crate::log_panel::dock_tab_title(&panel.display_title(), log)
+            } else {
+                panel.display_title()
+            }
+        };
+        crate::a11y_bridge::name_dock_tab(response, tab_title, self.tabs.shows_close_button(*tab));
+        if panel == Panel::OutputLog {
+            let phrase = crate::log_panel::reader_description(self.log);
+            response.ctx.accesskit_node_builder(response.id, |node| {
+                node.set_description(phrase);
+            });
+        }
         if self.tabs.appearance.label == crate::tab_appearance::TabLabel::Icon {
-            response.clone().on_hover_text(panel.display_title());
+            response.clone().on_hover_text(tab_title());
         }
         self.tabs.drawn();
     }
@@ -4556,7 +4764,8 @@ impl TabViewer for PanelViewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         self.tabs.drawn();
         // Each dock panel is a named pane for screen readers (ADR-7746).
-        crate::a11y_bridge::region(ui, egui::accesskit::Role::Pane, &tab.display_title());
+        let panel = *tab;
+        crate::a11y_bridge::region_lazy(ui, egui::accesskit::Role::Pane, || panel.display_title());
         // Every panel's draw time, for `editor.panel_timings` (ADR-7306).
         let _timer = crate::panel_timings::PanelTimer::start(tab.title());
         if let Some(mut observation) = self
@@ -4794,6 +5003,14 @@ impl PanelViewer<'_> {
             Panel::ConsoleVars => crate::console_vars_panel::console_vars_panel(ui, self.world),
             Panel::ApiReference => crate::api_reference_panel::api_reference_panel(ui, self.world),
             Panel::SpriteClip => crate::sprite_clip_editor::panel::sprite_clip_panel(ui, self.world),
+            Panel::SharedMaterialValues => {
+                crate::matgraph_editor::shared_values_panel::shared_values_panel(ui, self.world)
+            }
+            Panel::UvEditor => crate::uv_editor::panel::uv_editor_panel(ui, self.world),
+            Panel::Sessions => crate::sessions_panel::show(ui, self.world),
+            Panel::RenderQueue => crate::render_queue_panel::render_queue_panel(ui, self.world),
+            Panel::TagManager => crate::tag_manager::tag_manager_panel(ui, self.world),
+            Panel::PhysicsRecorder => crate::physics_recorder_panel::show(ui, self.world),
         }
     }
 }

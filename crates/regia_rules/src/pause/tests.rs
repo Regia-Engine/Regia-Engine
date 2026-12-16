@@ -32,10 +32,10 @@ impl Rng {
     }
 }
 
-/// Direct Order 27's policy (§ 5.4) at 60 Hz, with its role table: the host and two commanders may
+/// A partner game's policy (§ 5.4) at 60 Hz, with its role table: the host and two commanders may
 /// pause, two wingmen may not.
-fn do27_ledger() -> PauseLedger {
-    let mut ledger = PauseLedger::new(do27_example().resolve(60));
+fn partner_ledger() -> PauseLedger {
+    let mut ledger = PauseLedger::new(partner_example().resolve(60));
     let mut roles = PauseRoles {
         host: Some(HOST),
         ..PauseRoles::default()
@@ -60,13 +60,13 @@ fn pause(name: &str) -> PauseCtl {
     }
 }
 
-/// DO27's rules as a policy (spec 124 § 16 row 1): the host and the commanders pause directly, the
+/// A partner game's rules as a policy (spec 124 § 16 row 1): the host and the commanders pause directly, the
 /// count budget refuses the fourth pause, the time budget times out mid-pause with the long
 /// countdown, a resume by the pauser gives the short one, a wingman asks the holders, and requests
 /// decline, expire and cool down.
 #[test]
-fn do27_rules_as_policy() {
-    let mut ledger = do27_ledger();
+fn partner_rules_as_policy() {
+    let mut ledger = partner_ledger();
     // `min_running_s` (5 s = 300 ticks) holds the first pause back: the world has to run first.
     run(&mut ledger, 0, 300);
     let at = 300;
@@ -462,7 +462,7 @@ fn arrival_order_does_not_matter() {
     }
 
     let reference = {
-        let mut ledger = do27_ledger();
+        let mut ledger = partner_ledger();
         for (tick, inputs) in &ticks {
             let mut batch = inputs.clone();
             ledger.step(*tick, &mut batch, true);
@@ -473,7 +473,7 @@ fn arrival_order_does_not_matter() {
 
     let mut rng = Rng::new(0xA11C_E7A1);
     for permutation in 0..1_000u64 {
-        let mut ledger = do27_ledger();
+        let mut ledger = partner_ledger();
         for (tick, inputs) in &ticks {
             let mut batch = inputs.clone();
             // A seeded shuffle of the tick's inputs.
@@ -517,11 +517,11 @@ fn refusal_codes_are_the_spec_list() {
     }
 }
 
-/// The policies the property test runs under: DO27's, the engine default, an auto-resume timer, a
+/// The policies the property test runs under: a partner game's, the engine default, an auto-resume timer, a
 /// vote with an anyone-after rule, a resume-on-leave rule, and the local one.
 fn stream_policies() -> Vec<PausePolicy> {
     vec![
-        do27_example(),
+        partner_example(),
         PausePolicy::network_default(),
         PausePolicy {
             auto_resume_after_s: Some(30.0),
@@ -754,7 +754,7 @@ fn resolve_ceils_seconds_into_ticks() {
     assert_eq!(ticks(f32::NAN), 0);
     assert_eq!(ticks(f32::INFINITY), 0, "not finite reads as zero");
 
-    let policy = do27_example();
+    let policy = partner_example();
     let resolved = policy.resolve(60);
     assert_eq!(resolved.budget.max_total_ticks, Some(36_000), "600 s at 60 Hz");
     assert_eq!(resolved.countdown.resume_ticks, 180);
@@ -845,7 +845,7 @@ fn policy_sources_precedence() {
 /// identity gets its row back (spec 124 § 5.3).
 #[test]
 fn budget_rows_follow_identities() {
-    let mut ledger = do27_ledger();
+    let mut ledger = partner_ledger();
     let ada = PauseIdentity([1; 32]);
     let bev = PauseIdentity([2; 32]);
     ledger.set_occupant(CMD1, Some(ada));
@@ -876,12 +876,12 @@ fn budget_rows_follow_identities() {
 /// The digest changes when the state does, and equals itself when it does not.
 #[test]
 fn the_digest_tracks_the_state() {
-    let mut ledger = do27_ledger();
+    let mut ledger = partner_ledger();
     run(&mut ledger, 0, 300);
     let running = ledger.digest();
     // The same tick, replayed idle, keeps the digest (the arrival order of nothing).
     {
-        let mut idle = do27_ledger();
+        let mut idle = partner_ledger();
         idle.ctl_tick = ledger.ctl_tick;
         assert_eq!(idle.digest(), running, "equal states digest equal");
     }
@@ -898,7 +898,7 @@ fn the_digest_tracks_the_state() {
 /// tested in `regia_framework::ruleset_file`); the default policy is the engine's networked default.
 #[test]
 fn the_policy_round_trips_through_serde() {
-    let policy = do27_example();
+    let policy = partner_example();
     let text = serde_json::to_string(&policy).expect("serialize");
     let back: PausePolicy = serde_json::from_str(&text).expect("deserialize");
     assert_eq!(back, policy);

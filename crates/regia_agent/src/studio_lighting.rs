@@ -151,6 +151,9 @@ pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
         },
         "background": renderer.studio_background().name(),
         "authority": renderer.environment_authority().name(),
+        "yaw": renderer.studio_env_yaw(),
+        "yaw_camera_relative": renderer.studio_env_yaw_camera_relative(),
+        "yaw_changes": renderer.studio_env_yaw_changes(),
     }))
 }
 
@@ -261,6 +264,8 @@ fn debug_view_name(mode: regia_render::DebugViewMode) -> &'static str {
         M::CloudShadowMap => "cloud_shadow_map",
         M::ImageLight => "image_light",
         M::ImageLightOcclusion => "image_light_occlusion",
+        M::DiffuseIbl => "diffuse_ibl",
+        M::SpecularIbl => "specular_ibl",
         M::LightmapDensity => "lightmap_density",
         M::LightmapOnly => "lightmap_only",
         M::LightmapInvalid => "lightmap_invalid",
@@ -285,7 +290,7 @@ fn debug_view_name(mode: regia_render::DebugViewMode) -> &'static str {
 }
 
 /// The names `render.set_debug_view` takes.
-const DEBUG_VIEWS: [&str; 29] = [
+const DEBUG_VIEWS: [&str; 31] = [
     "lit",
     "wireframe",
     "uv_checker",
@@ -294,6 +299,8 @@ const DEBUG_VIEWS: [&str; 29] = [
     "cloud_shadow_map",
     "image_light",
     "image_light_occlusion",
+    "diffuse_ibl",
+    "specular_ibl",
     "lightmap_density",
     "lightmap_only",
     "lightmap_invalid",

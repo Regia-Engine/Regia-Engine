@@ -1,21 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/hover.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt. The step, the hop, the lean, the flight rules and every test are DO27's, the arithmetic in the same order
-// (DO27's switch pins depend on it). Named changes (ADR-8079, ADR-8164):
-//   1. ADR-8012 A-8: the retail-baseline parameter names are neutral names (the map is in docs/ported-sources.toml),
-//      `HoverPhysicsParams` is `HoverParams` and `step_physics{,_world,_tuned}` is `step{,_world,_tuned}`.
-//   2. `Default` read DO27's hull class table. The table, and every number DO27 measured from a baseline game, stay in
-//      DO27 (ADR-8012 A-8, P4): the default is `HoverParams::DEFAULT_HULL`, an engine-authored hull (ADR-8164), and the
-//      measured release-drop, roll-spring and cushion constants the step read from DO27's handling file are
-//      `HoverParams` fields, so a game passes its own at runtime (the fan-grip and lift numbers already were
-//      `ClimbTuning` / `FlightRules` fields; their defaults are Regia's too).
-//   3. `ClimbTuning::active()` read DO27's handling file. A host picks the flight rules (`FlightMode`, a match
-//      setting) and calls `step_tuned`; `step`/`step_world` fly the default air-time rules, as DO27's shipped file did.
-//   4. serde derives are behind the crate's `serde` feature; DO27 names are gone from the doc comments and tests.
-//   5. Std float `min`/`max`/`clamp` are `crate::float::det_*` (ADR-8085): a zero result is `+0` on every host.
-//   6. ADR-8349: the model limits (hop, air steer, thresholds, crest, lookahead, grade and attitude limits) are the
-//      fields of `HoverLimits` (`HoverLimits::DEFAULT` = the old constants, read in the same order), the world is a
-//      `WorldPhysics`, and `step_with` takes one value per concern; `step`, `step_world` and `step_tuned` wrap it.
 
 //! The lockstep hover step (ADR-8079, plan row S-07): a pure
 //! [`step(params, state, input, floor, dt)`](step) for a hover hull.
@@ -76,6 +59,7 @@ mod handshake;
 pub mod host;
 mod limits;
 mod scenario;
+pub mod spec;
 pub mod tuning;
 mod validate;
 
@@ -844,7 +828,7 @@ pub fn step_world(
 /// calls [`step_with`], which takes the world and the limits as values.
 #[expect(
     clippy::too_many_arguments,
-    reason = "DO27's signature, kept for the switch (ADR-8079): a params struct would change every call site in its sim"
+    reason = "Positional arguments preserve the existing call shape (ADR-8079)."
 )]
 pub fn step_tuned(
     params: &HoverParams,
@@ -913,7 +897,7 @@ fn state_is_finite(s: &HoverState) -> bool {
 /// finite (book page `det-hover.md`, "Bad input").
 #[expect(
     clippy::too_many_arguments,
-    reason = "the step_tuned signature plus the report: DO27's call sites keep their shape (ADR-8079)"
+    reason = "The tuned step and report preserve positional call compatibility (ADR-8079)."
 )]
 pub fn try_step_tuned(
     params: &HoverParams,
@@ -1163,7 +1147,7 @@ fn step_body(
     // (`limits.lat_straighten_grip`): a hull driving straight bites, one sliding through a held turn drifts at the slip
     // `lat_grip` sets. The grip stays OFF for a commanded strafe (the strafe key is pushing the hull the way it is already
     // sliding) and for a pure coast, where the two-stage stop drag owns the curve.
-    // `signum` is sign-sensitive: the canonical zero keeps a -0 slip from flipping the test (DO27 DET_FLOAT, ADR-8085).
+    // `signum` is sign-sensitive: the canonical zero keeps a -0 slip from flipping the test (a partner game DET_FLOAT, ADR-8085).
     let strafe_commands_this_slide = strafe.abs() >= 0.05 && strafe * canonical(lat_speed).signum() > 0.0;
     if params.lat_grip > 0.0 && (throttle.abs() >= 0.05 || steer.abs() > 0.05) && !strafe_commands_this_slide
     {
@@ -1469,7 +1453,13 @@ fn step_body(
         if altitude_error >= 0.0 {
             // Air time: the fans push up at a finite rate, so a hull meeting a ramp at speed rises over it instead of being
             // thrown.
-            let mut lift = params.height_spring * altitude_error - damp * state.vertical_vel;
+            let mut lift = regia_phys_core::hover::spring_accel(
+                params.height_spring,
+                altitude_error,
+                damp,
+                state.vertical_vel,
+                None,
+            );
             if flight.lift_accel_max > 0.0 {
                 lift = det_min(lift, flight.lift_accel_max);
             }
@@ -1497,7 +1487,13 @@ fn step_body(
                 // Air time: spring and damper together, never pulling down harder than `fall` nor pushing up harder than the
                 // fans.
                 let mut acc = det_max(
-                    params.height_spring * altitude_error - damp * state.vertical_vel,
+                    regia_phys_core::hover::spring_accel(
+                        params.height_spring,
+                        altitude_error,
+                        damp,
+                        state.vertical_vel,
+                        None,
+                    ),
                     -fall,
                 );
                 if flight.lift_accel_max > 0.0 {
@@ -1693,3 +1689,6 @@ mod tests;
 
 #[cfg(test)]
 mod tests_limits;
+
+/// Typed physics-core entry point for the deterministic hover law.
+pub mod integrator;

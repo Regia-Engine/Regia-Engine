@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/handling.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt. Lines 494-573: the model limits `hover.rs` imports that DO27 did not measure (crest, lookahead, ride
-// ceiling, cliff, grade, overspeed, air-attitude and free-roll limits), values and arithmetic unchanged. Named changes:
-// the doc comments no longer cite DO27's files; the hull class table above them (lines 1-493) stays in DO27; and every
-// constant DO27's text says was measured from a baseline game (the lift cap, the fan grip, the release-drop time
-// constant, the roll spring and the cushion constants) is not copied (ADR-8012 A-8, P4; ADR-8164): those are
-// `HoverParams` / `ClimbTuning` / `FlightRules` fields with Regia's own defaults. ADR-8349: the limits the step reads
-// directly are `HoverLimits` fields now (`HoverLimits::DEFAULT` holds these values); the constants here stay one release as
-// deprecated aliases, and the four that only seed `ClimbTuning` / `FlightRules` defaults stay as they are.
 
 //! The hover model's default limits (ADR-8079, ADR-8164, ADR-8349).
 //!

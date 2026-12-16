@@ -209,7 +209,7 @@ impl OwnerSnapshot {
         self.len
     }
 
-    /// Whether no owner was ever entered.
+    /// Whether no owner was ever entered, or counting is off ([`owner_snapshot`]).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -248,9 +248,16 @@ impl OwnerSnapshot {
 }
 
 /// Reads every registered owner's counters. Allocation-free.
+///
+/// With counting off ([`super::counting_enabled`] is `false`) it is the empty
+/// [`OwnerSnapshot::default`], as [`super::snapshot`] is the untracked one: the owner rows would
+/// otherwise hold only what was counted before [`super::disable_counting`].
 #[must_use]
 pub fn owner_snapshot() -> OwnerSnapshot {
     let mut out = OwnerSnapshot::default();
+    if !super::counting_enabled() {
+        return out;
+    }
     let next = usize::from(NEXT_OWNER.load(Ordering::Acquire)).min(MAX_OWNERS);
     for id in 1..next {
         let Some((subsystem, name)) = OWNER_INFO[id].get().copied() else {

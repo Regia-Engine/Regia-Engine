@@ -139,6 +139,38 @@ impl TabAppearance {
         }
     }
 
+    /// Cached [`egui::WidgetText`] for [`Self::title`], backed by `Arc<RichText>` so steady frames
+    /// reuse tab titles without allocating per dock tab.
+    #[must_use]
+    pub(crate) fn title_widget(self, panel: Panel) -> egui::WidgetText {
+        struct Cache {
+            generation: u64,
+            label: TabLabel,
+            entries: std::collections::HashMap<Panel, egui::WidgetText>,
+        }
+        thread_local! {
+            static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache {
+                generation: u64::MAX,
+                label: TabLabel::Text,
+                entries: std::collections::HashMap::new(),
+            });
+        }
+        let generation = crate::l10n::generation();
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.generation != generation || cache.label != self.label {
+                cache.entries.clear();
+                cache.generation = generation;
+                cache.label = self.label;
+            }
+            cache
+                .entries
+                .entry(panel)
+                .or_insert_with(|| egui::WidgetText::from(egui::RichText::new(self.title(panel))))
+                .clone()
+        })
+    }
+
     /// Whether a tab shows its close button, given whether it is its group's active tab.
     #[must_use]
     pub fn closeable(self, active: bool) -> bool {
@@ -267,7 +299,11 @@ pub fn tab_kind(panel: Panel) -> TabKind {
         | Panel::WorldMap
         | Panel::Layers
         | Panel::Mode2d => TabKind::Level,
-        Panel::Material | Panel::MaterialGraph | Panel::LookDev => TabKind::Material,
+        Panel::Material
+        | Panel::MaterialGraph
+        | Panel::LookDev
+        | Panel::SharedMaterialValues
+        | Panel::UvEditor => TabKind::Material,
         Panel::AnimGraph
         | Panel::AnimClip
         | Panel::AnimSkeleton
@@ -298,7 +334,8 @@ pub fn tab_kind(panel: Panel) -> TabKind {
         | Panel::Localization
         | Panel::Cameras
         | Panel::Shots
-        | Panel::SeqCurves => TabKind::Data,
+        | Panel::SeqCurves
+        | Panel::RenderQueue => TabKind::Data,
         Panel::Terrain | Panel::Biome | Panel::ProcGraph | Panel::Kit => TabKind::Terrain,
         _ => TabKind::Tool,
     }

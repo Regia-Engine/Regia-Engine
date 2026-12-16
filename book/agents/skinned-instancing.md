@@ -102,7 +102,7 @@ On a crowd scene, `render.stats` should show `skinned.instanced` equal to `skinn
 masked). Pixels match with the switch on and off; a difference is a bug worth reporting (the
 mesh, its material and the camera).
 
-The measurement harness: `CHASE_UNITS=170 CHASE_SKINNED=1 do27_chase` skins the chase's units with
+The measurement harness: `CHASE_UNITS=170 CHASE_SKINNED=1 partner_chase` skins the chase's units with
 two joints and gives every copy one mesh key; `CHASE_SKINNED_INSTANCING=0` draws them one by one.
 It prints the units' counters at the end of warm-up and the usual `cpu render_into` and
 `cpu encode` rows ([performance and benches](../user-guide/perf-benches.md)).

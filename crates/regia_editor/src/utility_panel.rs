@@ -416,6 +416,9 @@ pub fn resolve_restored_tabs(
             }
         }
     }
+    if dock.main_surface().tabs().next().is_none() {
+        dock.main_surface_mut().push_to_focused_leaf(Panel::Viewport);
+    }
     removed
 }
 

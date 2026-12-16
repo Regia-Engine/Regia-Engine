@@ -575,7 +575,7 @@ enum Motion {
 }
 
 /// The bench scene at `step`: a 24 m ground, 1 200 static boxes (the scenery a whole-cascade
-/// redraw pays for) and a 170-unit crowd (the DO27 chase count) moving as `motion` says.
+/// redraw pays for) and a 170-unit crowd (the partner game chase count) moving as `motion` says.
 fn bench_scene(step: usize, motion: Motion) -> LabScene {
     let step_pose = if motion == Motion::Standing { 0 } else { step };
     let unit = unit_mesh();

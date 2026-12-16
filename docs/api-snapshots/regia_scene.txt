@@ -182,6 +182,71 @@ cooked::SpawnedRange impl Debug	derive(Debug)
 cooked::SpawnedRange impl Default	derive(Default)
 cooked::cook_scene	pub fn cook_scene(_: &World, _: &SceneFile) -> Result<(CookedScene, Vec<String>), SceneSpawnError>
 cooked::round_trip_cooked	pub fn round_trip_cooked(_: &mut World, _: &SceneFile, _: &SpawnOptions) -> Result<(CookedScene, SpawnedScene), SceneSpawnError>
+effect_inputs	pub mod effect_inputs
+effect_inputs::EFFECT_INPUT_OVERRIDES_PATH	pub const EFFECT_INPUT_OVERRIDES_PATH: &str
+effect_inputs::EffectInputOverrides	pub struct EffectInputOverrides { pub applied: Vec<SavedEffectInput>, pub orphans: Vec<SavedEffectInput> }
+effect_inputs::EffectInputOverrides impl Clone	derive(Clone)
+effect_inputs::EffectInputOverrides impl Component	derive(Component)
+effect_inputs::EffectInputOverrides impl Debug	derive(Debug)
+effect_inputs::EffectInputOverrides impl Default	derive(Default)
+effect_inputs::EffectInputOverrides impl Deserialize	derive(Deserialize)
+effect_inputs::EffectInputOverrides impl PartialEq	derive(PartialEq)
+effect_inputs::EffectInputOverrides impl Reflect	derive(Reflect)
+effect_inputs::EffectInputOverrides impl Serialize	derive(Serialize)
+effect_inputs::EffectInputOverrides::from_components	pub fn from_components(_: &SceneEntity) -> Option<Result<Self, SceneFormatError>>
+effect_inputs::EffectInputOverrides::is_empty	pub fn is_empty(&self) -> bool
+effect_inputs::LEVEL_EFFECT_INPUTS_PATH	pub const LEVEL_EFFECT_INPUTS_PATH: &str
+effect_inputs::LevelEffectInputs	pub struct LevelEffectInputs { pub copies: Vec<PlacedEffectCopy> }
+effect_inputs::LevelEffectInputs impl Clone	derive(Clone)
+effect_inputs::LevelEffectInputs impl Debug	derive(Debug)
+effect_inputs::LevelEffectInputs impl Default	derive(Default)
+effect_inputs::LevelEffectInputs impl Deserialize	derive(Deserialize)
+effect_inputs::LevelEffectInputs impl PartialEq	derive(PartialEq)
+effect_inputs::LevelEffectInputs impl Reflect	derive(Reflect)
+effect_inputs::LevelEffectInputs impl Resource	derive(Resource)
+effect_inputs::LevelEffectInputs impl Serialize	derive(Serialize)
+effect_inputs::LevelEffectInputs::editor_copy	pub fn editor_copy(&self, _: &str) -> Option<&PlacedEffectCopy>
+effect_inputs::LevelEffectInputs::from_scene	pub fn from_scene(_: &SceneFile) -> Option<Result<Self, SceneFormatError>>
+effect_inputs::LevelEffectInputs::is_empty	pub fn is_empty(&self) -> bool
+effect_inputs::LevelEffectInputs::upsert_editor_copy	pub fn upsert_editor_copy(&mut self, _: &str, _: EffectInputOverrides)
+effect_inputs::LevelEffectInputs::write_to	pub fn write_to(&self, _: &mut SceneFile) -> Result<(), SceneFormatError>
+effect_inputs::PlacedEffectCopy	pub struct PlacedEffectCopy { pub id: u128, pub asset: String, pub overrides: EffectInputOverrides }
+effect_inputs::PlacedEffectCopy impl Clone	derive(Clone)
+effect_inputs::PlacedEffectCopy impl Debug	derive(Debug)
+effect_inputs::PlacedEffectCopy impl Default	derive(Default)
+effect_inputs::PlacedEffectCopy impl Deserialize	derive(Deserialize)
+effect_inputs::PlacedEffectCopy impl PartialEq	derive(PartialEq)
+effect_inputs::PlacedEffectCopy impl Reflect	derive(Reflect)
+effect_inputs::PlacedEffectCopy impl Serialize	derive(Serialize)
+effect_inputs::SavedEffectInput	pub struct SavedEffectInput { pub name: String, pub kind: SavedEffectInputKind, pub number: f32, pub color: [f32; 4], pub curve: Vec<SavedEffectKey> }
+effect_inputs::SavedEffectInput impl Clone	derive(Clone)
+effect_inputs::SavedEffectInput impl Debug	derive(Debug)
+effect_inputs::SavedEffectInput impl Default	derive(Default)
+effect_inputs::SavedEffectInput impl Deserialize	derive(Deserialize)
+effect_inputs::SavedEffectInput impl PartialEq	derive(PartialEq)
+effect_inputs::SavedEffectInput impl Reflect	derive(Reflect)
+effect_inputs::SavedEffectInput impl Serialize	derive(Serialize)
+effect_inputs::SavedEffectInputKind	pub enum SavedEffectInputKind { Float, Color, Curve }
+effect_inputs::SavedEffectInputKind impl Clone	derive(Clone)
+effect_inputs::SavedEffectInputKind impl Copy	derive(Copy)
+effect_inputs::SavedEffectInputKind impl Debug	derive(Debug)
+effect_inputs::SavedEffectInputKind impl Default	derive(Default)
+effect_inputs::SavedEffectInputKind impl Deserialize	derive(Deserialize)
+effect_inputs::SavedEffectInputKind impl Eq	derive(Eq)
+effect_inputs::SavedEffectInputKind impl Hash	derive(Hash)
+effect_inputs::SavedEffectInputKind impl PartialEq	derive(PartialEq)
+effect_inputs::SavedEffectInputKind impl Reflect	derive(Reflect)
+effect_inputs::SavedEffectInputKind impl Serialize	derive(Serialize)
+effect_inputs::SavedEffectKey	pub struct SavedEffectKey { pub t: f32, pub v: f32 }
+effect_inputs::SavedEffectKey impl Clone	derive(Clone)
+effect_inputs::SavedEffectKey impl Copy	derive(Copy)
+effect_inputs::SavedEffectKey impl Debug	derive(Debug)
+effect_inputs::SavedEffectKey impl Default	derive(Default)
+effect_inputs::SavedEffectKey impl Deserialize	derive(Deserialize)
+effect_inputs::SavedEffectKey impl PartialEq	derive(PartialEq)
+effect_inputs::SavedEffectKey impl Reflect	derive(Reflect)
+effect_inputs::SavedEffectKey impl Serialize	derive(Serialize)
+effect_inputs::copy_id_for_asset	pub fn copy_id_for_asset(_: &str) -> u128
 entity_data	pub mod entity_data
 entity_data::EMBEDDED_PREFIX	pub const EMBEDDED_PREFIX: &str
 entity_data::EmbeddedAsset	pub struct EmbeddedAsset { pub name: String, pub text: String }
@@ -366,10 +431,15 @@ format::SceneMigration	pub struct SceneMigration { pub from: u32, pub to: u32, p
 format::SceneMigration impl Clone	derive(Clone)
 format::SceneMigration impl Copy	derive(Copy)
 format::SceneMigration impl Debug	derive(Debug)
+format::SceneValues	pub struct SceneValues { pub header: ron::Value, pub entities: Vec<ron::Value> }
+format::SceneValues impl Clone	derive(Clone)
+format::SceneValues impl Debug	derive(Debug)
+format::SceneValues impl PartialEq	derive(PartialEq)
 format::builtin_migrations	pub fn builtin_migrations() -> &'static[SceneMigration]
 format::migrate_to_latest	pub fn migrate_to_latest(_: &mut SceneFile) -> Result<u32, SceneFormatError>
 format::scene_migration_sources	pub fn scene_migration_sources() -> Vec<u32>
 format::scene_schema_fingerprint	pub fn scene_schema_fingerprint() -> String
+format::scene_values_from_ron_str	pub fn scene_values_from_ron_str(_: &str) -> Result<SceneValues, ron::error::SpannedError>
 hierarchy	pub mod hierarchy
 hierarchy::CHILD_ORDER_PATH	pub const CHILD_ORDER_PATH: &str
 hierarchy::ChildOrder	pub struct ChildOrder(pub Vec<String>);
@@ -1329,15 +1399,27 @@ level_dir::EntityFile impl Debug	derive(Debug)
 level_dir::EntityFile impl Deserialize	derive(Deserialize)
 level_dir::EntityFile impl PartialEq	derive(PartialEq)
 level_dir::EntityFile impl Serialize	derive(Serialize)
+level_dir::EntityNaming	pub enum EntityNaming { Guid, Readable }
+level_dir::EntityNaming impl Clone	derive(Clone)
+level_dir::EntityNaming impl Copy	derive(Copy)
+level_dir::EntityNaming impl Debug	derive(Debug)
+level_dir::EntityNaming impl Default	derive(Default)
+level_dir::EntityNaming impl Deserialize	derive(Deserialize)
+level_dir::EntityNaming impl Eq	derive(Eq)
+level_dir::EntityNaming impl PartialEq	derive(PartialEq)
+level_dir::EntityNaming impl Serialize	derive(Serialize)
+level_dir::EntityNaming::as_str	pub fn as_str(self) -> &'static str
+level_dir::EntityNaming::is_guid	pub fn is_guid(&self) -> bool
+level_dir::EntityNaming::parse	pub fn parse(_: &str) -> Option<Self>
 level_dir::HEADER_FILE	pub const HEADER_FILE: &str
 level_dir::LEVEL_DIR_FORMAT_VERSION	pub const LEVEL_DIR_FORMAT_VERSION: u32
 level_dir::LEVEL_DIR_SUFFIX	pub const LEVEL_DIR_SUFFIX: &str
 level_dir::LEVEL_FILE_SUFFIX	pub const LEVEL_FILE_SUFFIX: &str
-level_dir::LevelDirError	pub enum LevelDirError { AmbiguousLevelForm { file: PathBuf, dir: PathBuf }, NotFound(PathBuf), EntityFileMismatch { path: PathBuf, guid: Guid }, DuplicateEntity { guid: Guid, first: PathBuf, second: PathBuf }, MixedSceneVersions(String), UnsupportedVersion { path: PathBuf, found: u32, supported: u32 }, Parse { path: PathBuf, message: String }, Invalid(SceneFormatError), Io { path: PathBuf, source: std::io::Error, written: Vec<PathBuf> } }
+level_dir::LevelDirError	pub enum LevelDirError { AmbiguousLevelForm { file: PathBuf, dir: PathBuf }, NotFound(PathBuf), EntityFileMismatch { path: PathBuf, guid: Guid }, DuplicateEntity { guid: Guid, first: PathBuf, second: PathBuf }, MixedSceneVersions(String), UnsupportedVersion { path: PathBuf, found: u32, supported: u32 }, Parse { path: PathBuf, message: String }, Invalid(SceneFormatError), NamingUnknown(PathBuf), Io { path: PathBuf, source: std::io::Error, written: Vec<PathBuf> } }
 level_dir::LevelDirError impl Debug	derive(Debug)
 level_dir::LevelDirError impl Error	derive(Error)
 level_dir::LevelDirError::reason	pub fn reason(&self) -> &'static str
-level_dir::LevelDirFile	pub struct LevelDirFile { pub format_version: u32, pub scene_format_version: u32, pub resources: BTreeMap<String, Box<ron::value::RawValue>> }
+level_dir::LevelDirFile	pub struct LevelDirFile { pub format_version: u32, pub scene_format_version: u32, pub resources: BTreeMap<String, Box<ron::value::RawValue>>, pub entity_naming: EntityNaming }
 level_dir::LevelDirFile impl Clone	derive(Clone)
 level_dir::LevelDirFile impl Debug	derive(Debug)
 level_dir::LevelDirFile impl Deserialize	derive(Deserialize)
@@ -1378,26 +1460,44 @@ level_dir::LevelForm impl Debug	derive(Debug)
 level_dir::LevelForm impl Eq	derive(Eq)
 level_dir::LevelForm impl PartialEq	derive(PartialEq)
 level_dir::LevelForm::as_str	pub fn as_str(self) -> &'static str
+level_dir::ParsedEntityPath	pub struct ParsedEntityPath { pub level_dir: PathBuf, pub shard: String, pub slug: Option<String>, pub guid: Guid }
+level_dir::ParsedEntityPath impl Clone	derive(Clone)
+level_dir::ParsedEntityPath impl Debug	derive(Debug)
+level_dir::ParsedEntityPath impl Eq	derive(Eq)
+level_dir::ParsedEntityPath impl PartialEq	derive(PartialEq)
+level_dir::ParsedEntityPath::display_name	pub fn display_name(&self) -> String
+level_dir::ParsedEntityPath::short_guid	pub fn short_guid(&self) -> String
 level_dir::containing_level_dir	pub fn containing_level_dir(_: &Path) -> Option<PathBuf>
 level_dir::entity_file_text	pub fn entity_file_text(_: &SceneEntity) -> Result<String, LevelDirError>
 level_dir::entity_rel_path	pub fn entity_rel_path(_: Guid) -> PathBuf
+level_dir::entity_rel_path_for	pub fn entity_rel_path_for(_: &SceneEntity, _: EntityNaming) -> PathBuf
+level_dir::extract_guid_hex_from_stem	pub fn extract_guid_hex_from_stem(_: &str) -> Option<&str>
 level_dir::guid_hex	pub fn guid_hex(_: Guid) -> String
 level_dir::header_text	pub fn header_text(_: &SceneFile) -> Result<String, LevelDirError>
+level_dir::header_text_with_naming	pub fn header_text_with_naming(_: &SceneFile, _: EntityNaming) -> Result<String, LevelDirError>
 level_dir::is_upgrade_stage_dir_name	pub fn is_upgrade_stage_dir_name(_: &str) -> bool
+level_dir::level_dir_migration_sources	pub fn level_dir_migration_sources() -> Vec<u32>
 level_dir::level_dir_schema_fingerprint	pub fn level_dir_schema_fingerprint() -> String
 level_dir::level_dir_versions	pub fn level_dir_versions(_: &Path) -> Result<(u32, u32, u32), LevelDirError>
 level_dir::level_form	pub fn level_form(_: &Path) -> Result<LevelForm, LevelDirError>
 level_dir::level_paths	pub fn level_paths(_: &Path) -> (PathBuf, PathBuf)
 level_dir::merge_level_dir	pub fn merge_level_dir(_: &Path, _: &Path) -> Result<(), LevelDirError>
 level_dir::parse_entity_file	pub fn parse_entity_file(_: &Path, _: &str) -> Result<EntityFile, LevelDirError>
+level_dir::parse_entity_file_path	pub fn parse_entity_file_path(_: &Path) -> Option<ParsedEntityPath>
 level_dir::parse_header	pub fn parse_header(_: &Path, _: &str) -> Result<LevelDirFile, LevelDirError>
 level_dir::read_level_as_stored	pub fn read_level_as_stored(_: &Path) -> Result<SceneFile, LevelDirError>
 level_dir::read_level_dir	pub fn read_level_dir(_: &Path) -> Result<(SceneFile, LevelDirReport), LevelDirError>
+level_dir::read_level_dir_naming	pub fn read_level_dir_naming(_: &Path) -> Result<EntityNaming, LevelDirError>
 level_dir::read_level_source	pub fn read_level_source(_: &Path) -> Result<SceneFile, LevelDirError>
+level_dir::resolve_existing_naming	pub fn resolve_existing_naming(_: &Path) -> Result<Option<EntityNaming>, LevelDirError>
+level_dir::sanitize_entity_slug	pub fn sanitize_entity_slug(_: &str) -> String
 level_dir::split_level_file	pub fn split_level_file(_: &Path, _: &Path) -> Result<LevelDirWriteReport, LevelDirError>
+level_dir::split_level_file_with_naming	pub fn split_level_file_with_naming(_: &Path, _: &Path, _: EntityNaming) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::upgrade_level_dir	pub fn upgrade_level_dir(_: &Path) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir	pub fn write_level_dir(_: &Path, _: &SceneFile) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir_dirty	pub fn write_level_dir_dirty(_: &Path, _: &SceneFile, _: &LevelDirtySet) -> Result<LevelDirWriteReport, LevelDirError>
+level_dir::write_level_dir_dirty_with_naming	pub fn write_level_dir_dirty_with_naming(_: &Path, _: &SceneFile, _: &LevelDirtySet, _: EntityNaming) -> Result<LevelDirWriteReport, LevelDirError>
+level_dir::write_level_dir_with_naming	pub fn write_level_dir_with_naming(_: &Path, _: &SceneFile, _: EntityNaming) -> Result<LevelDirWriteReport, LevelDirError>
 level_folders	pub mod level_folders
 level_folders::LEVEL_FOLDERS_PATH	pub const LEVEL_FOLDERS_PATH: &str
 level_folders::LevelFolders	pub struct LevelFolders { pub paths: Vec<String> }
@@ -1832,6 +1932,14 @@ prelude::PrefabLink	pub use prefab::PrefabLink
 prelude::PrefabOverride	pub use format::PrefabOverride
 prelude::PrefabWorldExt	pub use prefab::PrefabWorldExt
 prelude::PreviousGlobalTransform	pub use PreviousGlobalTransform
+prelude::PropagationMode	pub enum PropagationMode { Snapshot, ChangeTicks }
+prelude::PropagationMode impl Clone	derive(Clone)
+prelude::PropagationMode impl Copy	derive(Copy)
+prelude::PropagationMode impl Debug	derive(Debug)
+prelude::PropagationMode impl Default	derive(Default)
+prelude::PropagationMode impl Eq	derive(Eq)
+prelude::PropagationMode impl PartialEq	derive(PartialEq)
+prelude::PropagationMode impl Resource	derive(Resource)
 prelude::SCENE_FORMAT_VERSION	pub use format::SCENE_FORMAT_VERSION
 prelude::SceneEntity	pub use format::SceneEntity
 prelude::SceneFile	pub use format::SceneFile
@@ -1888,6 +1996,7 @@ propagate::PropagationCache	pub struct PropagationCache { .. }
 propagate::PropagationCache impl Default	derive(Default)
 propagate::PropagationCache impl Resource	derive(Resource)
 propagate::PropagationCache::last_run	pub fn last_run(&self) -> PropagationStats
+propagate::PropagationMode	pub use prelude::PropagationMode
 propagate::PropagationStats	pub struct PropagationStats { pub tracked: usize, pub changed: usize, pub roots: usize, pub visited: usize, pub recomputed: usize, pub settled: usize, pub snapshot_gets: usize, pub affines: usize }
 propagate::PropagationStats impl Clone	derive(Clone)
 propagate::PropagationStats impl Copy	derive(Copy)

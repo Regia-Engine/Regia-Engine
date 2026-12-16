@@ -36,6 +36,38 @@ lit terrain.
 | 15 | `occlusion_texture` | R layers' ORM occlusion, G screen-space AO, B 1 |
 | 16 | `normal` | rgb: shading normal as 0.5 + 0.5·n |
 
+## Cost views
+
+These views time the terrain's forward cost. They draw the wrong picture on purpose. Each one switches one term of the shared colour
+pass off. Run `play.hitch_report` with each view and compare `gpu_passes.forward_split.shared_ms` with the baseline, view 70.
+The difference is what that term costs. Views 70–95 run the full shader, as the lit terrain does when a ground look is on
+(ADR-1491). Compare them with view 70, not with view 0, because the shipped shader compiles these switches out. They keep the terrain
+virtual texture's surface where it hits. `terrain.set_debug_view` accepts them by number or name. `terrain.get_debug_view`
+lists only the views above, and it shows a selected cost view by its id and name.
+
+| id | name | switched off |
+|---|---|---|
+| 70 | `cost_baseline` | nothing (the full shader) |
+| 71 | `cost_probes` | the irradiance probes (`engine_gi`) |
+| 72 | `cost_sky_map` | the sky irradiance map's directional sky and ground ambient |
+| 73 | `cost_mesh_occluders` | the mesh occluder boxes' ambient |
+| 74 | `cost_contact` | the rock contact occlusion |
+| 75 | `cost_sun_specular` | the sun's GGX lobe and glints |
+| 76 | `cost_sky_reflection` | the sky reflection |
+| 77 | `cost_local_lights` | point, spot and extra directional lights |
+| 78 | `cost_vt_cached` | every surface term the virtual texture's split mode caches (83, 86, 87, 88) |
+| 79–89 | `cost_footprint_normal`, `cost_layers`, `cost_mid_detail`, `cost_strata`, `cost_cliff_relief`, `cost_rock`, `cost_talus`, `cost_relief_march`, `cost_cavity`, `cost_horizon`, `cost_macro` | one surface term each |
+| 90 | `cost_stochastic` | stochastic anti-tiling (one tap per layer) |
+| 91 | `cost_height_blend` | the height blend |
+| 92 | `cost_tiling_ab` | both 90 and 91 |
+| 93 | `cost_cascade_shadow` | the cascade sun shadow (sun visibility 1) |
+| 94 | `cost_ground_sun` | the cascade taps for the sunlit ground in front of a sloped face |
+| 95 | `cost_fill` | the planet-shine fill |
+| 98 | `cost_surface_probe` | the layers. A flat grey surface instead, with the virtual texture bypassed. The shipped shader keeps this switch, so compare it with view 0 |
+
+Example: `{ "view": "cost_cascade_shadow" }`, then `play.hitch_report { "seconds": 4 }`. Repeat for `cost_baseline` and take
+the difference of the medians.
+
 ## Reading the numbers
 
 On the HDR target, a value of 1 prints like a white Lambert surface in full sun (`E_sun / π`, the scale `dbg_k`). The

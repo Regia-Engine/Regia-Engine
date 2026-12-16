@@ -331,7 +331,7 @@ pub fn recorder_ui(ui: &mut egui::Ui, editor: &mut AnimEditor) {
             let field = ui.add(
                 egui::DragValue::new(&mut capacity)
                     .range(1..=MAX_CAPACITY)
-                    .suffix(" frames"),
+                    .suffix(tr!("ed-anim-recorder-frames-suffix", " frames")),
             );
             crate::a11y_audit::name(
                 field,

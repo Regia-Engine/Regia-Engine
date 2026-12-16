@@ -30,4 +30,14 @@ Each type handle keeps one id, so a type is decorated everywhere or nowhere: a t
 variable also uses keeps its layout and is still reported by the engine's layout scan, as before. The HLSL, MSL,
 GLSL and WGSL writers and the front ends are unchanged. A naga bump re-applies the patch on the new source, or drops
 it once upstream writes Function/Private types without explicit layout (gfx-rs/wgpu#7696).
-Entries in `docs/decisions.md`: ADR-10117.
+## The `links` key and API level (ADR-14772)
+
+`Cargo.toml` carries `links = "regia_naga"` and `build.rs` prints `cargo:api=1`, each marked
+`Regia patch (ADR-14772)`. Cargo hands the value to direct dependents' build scripts as `DEP_REGIA_NAGA_API`;
+upstream naga has no `links` key, so the variable is missing in a build that took naga from crates.io (a game
+whose root `Cargo.toml` lacks the engine's `[patch.crates-io]` table). `regia_render`'s build script reads it,
+sets `cfg(regia_vendored_naga)` and stops such a native build unless its `upstream-wgpu-hal` feature is on.
+Level 1 means the SPIR-V fix above. A naga bump re-applies both lines; the API level rises when a later patch
+adds something `regia_render` calls.
+
+Entries in `docs/decisions.md`: ADR-10117, ADR-14772.

@@ -148,6 +148,9 @@ pub struct Audio {
     snapshots: SnapshotStack,
     duck: DuckEngine,
     duck_rules: Vec<crate::ducking::DuckRule>,
+    /// Additive master-bus attenuation applied while the primary window is unfocused under
+    /// [`crate::AudioFocusPolicy::Duck`], in dB (`<= 0.0`).
+    focus_duck_db: f32,
     pub(crate) voices: VoiceManager,
     /// Host-owned loops that survive an output suspend, keyed by their stable voice id.
     persistent_loops: HashSet<SoundInstanceId>,
@@ -213,6 +216,8 @@ pub struct Audio {
     streams: streams::StreamWatch,
     /// The render-out mixdown running on its own offline mixer (`audio/mixdown.rs`, ADR-1520).
     mixdown: Option<mixdown::MixdownState>,
+    /// The running mixdown's ambience hold (ADR-14742).
+    mixdown_ambience: mixdown::MixdownAmbience,
     /// A resume that arrived while a mixdown held the bus tree on its own mixer: applied by
     /// `end_mixdown` on the restored output. Resuming mid-take would rebuild the buses on the
     /// mixdown's mixer and drop the render-out stem taps.
@@ -221,8 +226,8 @@ pub struct Audio {
     /// surface hidden or the slow-frame throttle): an audio-session interruption that ends must
     /// leave the output to the gate (spec 140 § 6.4, ADR-10925).
     gate_held: bool,
-    /// The sample rate of the output the settings opened (the stream watch's rate outside a
-    /// mixdown).
+    /// The sample rate the output mixer runs at: the device's own rate for a device output, the
+    /// settings' rate offline (the stream watch's rate outside a mixdown).
     output_sample_rate: u32,
     /// Entities in the current [`Audio::sync_emitter_frames`] call. Cleared and refilled so the
     /// set is not allocated every frame.
@@ -288,8 +293,10 @@ impl Audio {
             settings
         };
         let mut backend = OutputBackend::open(settings);
+        // A device runs at its own default rate, which need not be `settings.sample_rate`.
+        let output_rate = backend.opened_sample_rate().unwrap_or(settings.sample_rate);
         let conv = crate::bus::ConvolutionContext {
-            sample_rate: settings.sample_rate,
+            sample_rate: output_rate,
             ..crate::bus::ConvolutionContext::default()
         };
         let buses = backend
@@ -329,6 +336,7 @@ impl Audio {
             debug_muted: HashSet::new(),
             duck: DuckEngine::new(&settings.duck_rules),
             duck_rules: settings.duck_rules.clone(),
+            focus_duck_db: 0.0,
             bus_layout: settings.buses.clone(),
             backend,
             buses,
@@ -379,11 +387,11 @@ impl Audio {
             suspended: false,
             rng: regia_core::math::Rng::new(CUE_SEED),
             propagation: propagation_impl::PropagationState::default(),
-            streams: streams::StreamWatch::new(settings.sample_rate),
+            streams: streams::StreamWatch::new(output_rate),
             mixdown: None,
             resume_after_mixdown: false,
             gate_held: false,
-            output_sample_rate: settings.sample_rate,
+            output_sample_rate: output_rate,
             sync_live: HashSet::new(),
             patch_weights: Vec::new(),
             patch_order: Vec::new(),
@@ -392,6 +400,7 @@ impl Audio {
             convolution: convolution::ConvolutionState::default(),
             stretch: stretch::StretchState::default(),
             ambience_files: ambience_files::AmbienceFiles::default(),
+            mixdown_ambience: mixdown::MixdownAmbience::Live,
             lowpass: lowpass_voice::LowpassVoices::default(),
             dsp: crate::dsp::DspRuntime::default(),
             activation_hold: crate::web_unlock::OneShotHold::default(),
@@ -435,6 +444,32 @@ impl Audio {
     /// Replaces the activation hold's bounds (a smaller capacity drops the oldest now).
     pub fn set_one_shot_hold_bounds(&mut self, bounds: crate::OneShotHoldBounds) {
         self.activation_hold.set_bounds(bounds);
+    }
+
+    /// The sample rate the output mixer runs at, in Hz: the opened device's own rate (its default
+    /// configuration, which need not match [`AudioSettings::sample_rate`]), or the settings' rate
+    /// for the offline renderer. A resume onto another device updates it, and so does the next
+    /// [`Self::tick`] after the output moved to a device with another rate on its own.
+    #[must_use]
+    pub fn output_sample_rate(&self) -> u32 {
+        self.output_sample_rate
+    }
+
+    /// Picks up a rate change the output made without a suspend: the cpal backend reopens its
+    /// stream on the new default device and reports that device's rate to the mixer, which the
+    /// backend records. One relaxed load per tick. A running mixdown keeps the stream watch on
+    /// its own rate; `end_mixdown` restores the output's.
+    fn follow_output_rate(&mut self) {
+        let Some(rate) = self.backend.opened_sample_rate() else {
+            return;
+        };
+        if rate == self.output_sample_rate {
+            return;
+        }
+        self.output_sample_rate = rate;
+        if self.mixdown.is_none() {
+            self.streams.set_sample_rate(rate);
+        }
     }
 
     // --------------------------------------------------------------- one-shots (M3 slice API)
@@ -789,12 +824,15 @@ impl Audio {
         blend.target_db = self.snapshots.target_volume_db(bus, db);
         blend.rate_db_per_sec = rate_for(blend.current_db, blend.target_db, fade.as_secs_f32());
         if fade.is_zero() {
+            let focus_offset = self.focus_duck_offset(bus);
+            let muted = self.snapshots.target_mute(bus).unwrap_or(self.bus_mix[bus].muted);
+            let duck_offset = self.duck.offsets().get(bus).copied().unwrap_or(0.0);
+            let blend = self.bus_mix.get_mut(bus).expect("bus checked above");
             blend.current_db = blend.target_db;
-            let muted = self.snapshots.target_mute(bus).unwrap_or(blend.muted);
             let db = if muted {
                 -100.0
             } else {
-                blend.current_db + self.duck.offsets().get(bus).copied().unwrap_or(0.0)
+                blend.current_db + duck_offset + focus_offset
             };
             self.buses.set_volume(bus, db, Duration::ZERO);
             blend.last_applied_db = db;
@@ -2245,6 +2283,11 @@ impl Audio {
         if !self.backend.resume() {
             return false;
         }
+        // The re-opened device may run at another rate (a different default device).
+        if let Some(rate) = self.backend.opened_sample_rate() {
+            self.output_sample_rate = rate;
+            self.streams.set_sample_rate(rate);
+        }
         // Anything started while suspended played on the old tracks, which the rebuild drops.
         self.suspend_persistent_voices();
         let conv = self.convolution_context(self.output_sample_rate);
@@ -2312,6 +2355,67 @@ impl Audio {
         }
     }
 
+    /// Additive master-bus attenuation currently applied for window focus loss, in dB (`0.0` when
+    /// not ducked, negative while ducked).
+    #[must_use]
+    pub fn focus_duck_db(&self) -> f32 {
+        self.focus_duck_db
+    }
+
+    /// Sets the additive master-bus focus-loss attenuation in dB (clamped to `-100.0..=0.0`;
+    /// non-finite values reset to `0.0`). Applied immediately to the root bus without changing the
+    /// user's saved bus volume.
+    pub fn set_focus_duck_db(&mut self, db: f32) {
+        let clamped = if db.is_finite() {
+            db.clamp(-100.0, 0.0)
+        } else {
+            0.0
+        };
+        if (self.focus_duck_db - clamped).abs() <= f32::EPSILON {
+            return;
+        }
+        self.focus_duck_db = clamped;
+        let root_bus = self.master_bus_name().map(str::to_owned);
+        let Some(bus) = root_bus else {
+            return;
+        };
+        let muted = self.muted_now(&bus);
+        let duck_offset = self.duck.offsets().get(&bus).copied().unwrap_or(0.0);
+        let Some(blend) = self.bus_mix.get_mut(&bus) else {
+            return;
+        };
+        let applied = if muted {
+            -100.0
+        } else {
+            blend.current_db + duck_offset + clamped
+        };
+        self.buses.set_volume(&bus, applied, Duration::ZERO);
+        blend.last_applied_db = applied;
+        blend.volume_revision = blend.volume_revision.wrapping_add(1);
+    }
+
+    /// Name of the layout's master/root bus (`"Master"` when present, otherwise the first root bus).
+    fn master_bus_name(&self) -> Option<&str> {
+        if self.bus_mix.contains_key("Master") {
+            Some("Master")
+        } else {
+            self.bus_layout
+                .buses
+                .iter()
+                .find(|b| b.parent.is_none() && self.bus_mix.contains_key(&b.name))
+                .map(|b| b.name.as_str())
+        }
+    }
+
+    /// Focus-loss attenuation for `bus`: [`Self::focus_duck_db`] on the root bus, `0.0` elsewhere.
+    fn focus_duck_offset(&self, bus: &str) -> f32 {
+        if self.focus_duck_db != 0.0 && self.master_bus_name() == Some(bus) {
+            self.focus_duck_db
+        } else {
+            0.0
+        }
+    }
+
     /// Pushes the current bus state onto freshly built bus tracks (which start at the layout's
     /// defaults): the composed volume or mute of every bus, then every filter cutoff and send
     /// level from the active snapshot, falling back to the layout's authored values where the
@@ -2322,10 +2426,15 @@ impl Audio {
         let names: Vec<String> = self.bus_mix.keys().cloned().collect();
         for bus in &names {
             let muted = self.muted_now(bus);
+            let focus_offset = self.focus_duck_offset(bus);
             let Some(blend) = self.bus_mix.get_mut(bus) else {
                 continue;
             };
-            let db = if muted { -100.0 } else { blend.current_db };
+            let db = if muted {
+                -100.0
+            } else {
+                blend.current_db + focus_offset
+            };
             self.buses.set_volume(bus, db, Duration::ZERO);
             blend.last_applied_db = db;
             blend.volume_revision = blend.volume_revision.wrapping_add(1);
@@ -2354,7 +2463,8 @@ impl Audio {
     }
 
     /// The output gate's pause as of its last run (see the `gate_held` field).
-    pub(crate) fn gate_held(&self) -> bool {
+    #[must_use]
+    pub fn gate_held(&self) -> bool {
         self.gate_held
     }
 
@@ -2528,6 +2638,7 @@ impl Audio {
         }
         self.now_secs += dt;
         self.announcer.advance(dt);
+        self.follow_output_rate();
         // Streams: did one run dry since the last tick? (Before voice bookkeeping moves them.)
         self.watch_streams(dt);
 
@@ -2578,6 +2689,10 @@ impl Audio {
         // the 0.05 dB gate fires so a steady mix does not clone bus names.
         self.duck.advance(dt, &self.duck_rules, self.voices.activity());
         let mut pending_buses: Vec<(String, f32)> = Vec::new();
+        let master_bus = (self.focus_duck_db != 0.0)
+            .then(|| self.master_bus_name().map(str::to_owned))
+            .flatten();
+        let focus_duck_db = self.focus_duck_db;
         {
             let offsets = self.duck.offsets();
             let snapshots = &self.snapshots;
@@ -2590,12 +2705,17 @@ impl Audio {
                     blend.current_db -= step;
                 }
                 let duck_offset = offsets.get(bus).copied().unwrap_or(0.0);
+                let focus_offset = if master_bus.as_deref() == Some(bus.as_str()) {
+                    focus_duck_db
+                } else {
+                    0.0
+                };
                 // An active snapshot's mute override beats the host mute (`audio-buses` v1).
                 let muted = snapshots.target_mute(bus).unwrap_or(blend.muted);
                 let final_db = if muted {
                     -100.0
                 } else {
-                    blend.current_db + duck_offset
+                    blend.current_db + duck_offset + focus_offset
                 };
                 // `last_applied_db` starts as NaN (nothing applied yet): NaN arithmetic is never
                 // `> 0.05`, so the first application must be checked for explicitly.
@@ -3900,10 +4020,14 @@ mod lowpass_voice;
 // One-shot and granular patch layers, the patch state for tools (`.audiopatch.ron` v2, ADR-7226).
 mod patch_layers;
 
+// The output rate follows the opened device (ADR-14509).
+#[cfg(test)]
+mod output_rate_tests;
+
 // The gameplay pause of the mixer (ADR-10105).
 mod game_pause;
-pub use game_pause::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE};
-pub use mixdown::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownBlock, MixdownSettings};
+pub use game_pause::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE, GamePauseSource};
+pub use mixdown::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownAmbience, MixdownBlock, MixdownSettings};
 pub use patch_layers::{PatchInfo, PatchLayerInfo, PatchParamInfo};
 
 // The DSP graph runtime's mixer view and the `Audio::dsp_*` methods (spec 130 § 6, ADR-10768).

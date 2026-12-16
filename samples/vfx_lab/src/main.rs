@@ -3,16 +3,16 @@
 //!
 //! - `cargo run -p vfx_lab` — the CPU acceptance suite (format round-trip, deterministic
 //!   spawns, budgets, LOD, decals, shake, trails, ECS plugin).
-//! - `cargo run -p vfx_lab -- --evidence <dir>` — offscreen evidence: one PNG per DO27
+//! - `cargo run -p vfx_lab -- --evidence <dir>` — offscreen evidence: one PNG per partner game
 //!   effect (+ decal, trail, camera shake) plus a contact sheet and `metrics.txt`
 //!   (used for `docs/evidence/m14/`).
 //! - `cargo run -p vfx_lab -- --bench [file]` — the `specs/26` § 6 particle budget with
 //!   GPU timestamps (desktop High 100k @1080p; mobile High 10k @720p).
 //! - `cargo run -p vfx_lab -- --sort-bench [file]` — the alpha sort, radix against bitonic,
-//!   on the smoke stress and a DO27 barrage (explosions + dust), interleaved twice.
+//!   on the smoke stress and a partner game barrage (explosions + dust), interleaved twice.
 //! - `cargo run -p vfx_lab -- --smoke-bench [file]` — the lit-puff cost: three showcase smoke
 //!   columns filling a 2560×1440 frame (desktop High), VFX draw GPU time, three runs.
-//! - `cargo run -p vfx_lab -- --combat-bench [file]` — a DO27 firefight (hover washes, muzzles,
+//! - `cargo run -p vfx_lab -- --combat-bench [file]` — a partner game firefight (hover washes, muzzles,
 //!   tracers, 30 hits a second) on Europa and on Mars at 2560×1440, VFX GPU time, three runs.
 //! - `cargo run -p vfx_lab -- --decals <dir>` — offscreen scorch, pad marking and tyre ruts.
 //! - `cargo run -p vfx_lab -- --window [--exit-after-frames N] [--screenshot PATH]` —
@@ -268,7 +268,7 @@ fn run_smoke_bench(out: Option<PathBuf>) -> i32 {
     i32::from(!ok)
 }
 
-/// Combat bench: the DO27 firefight on Europa and on Mars at 2560×1440 with the soft-particle
+/// Combat bench: the partner game firefight on Europa and on Mars at 2560×1440 with the soft-particle
 /// layer at full, half and quarter resolution, three runs each.
 fn run_combat_bench(out: Option<PathBuf>) -> i32 {
     use vfx_lab::bench::BenchShot;
@@ -368,8 +368,8 @@ fn run_sort_bench(out: Option<PathBuf>) -> i32 {
     };
     let cases = [
         (
-            "DO27 barrage, desktop High pool (100k)",
-            BenchShot::Do27Barrage,
+            "a partner game barrage, desktop High pool (100k)",
+            BenchShot::PartnerBarrage,
             regia_vfx::VfxProfile::desktop_high(),
         ),
         (

@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/winplat.rs,
-// commit d6ed37677, regia-absorb-1), ADR-8012; adapted under ADR-8156.
-// Portions copied from Direct Order 27 (shell-regia/game/src/single_instance.rs, commit c9513623f), ADR-8012.
 //! Windows services through `windows-sys`.
 
 use std::ffi::OsStr;
@@ -432,6 +429,8 @@ mod alt_menu_native;
 
 /// The display-settings request winit 0.30 makes for an exclusive video mode: resolution, color
 /// depth and refresh rate in whole hertz (winit reports `dmDisplayFrequency * 1000` millihertz).
+/// Only the windowed build asks for exclusive modes; a window-less build has no caller.
+#[cfg(any(has_window, test))]
 fn exclusive_devmode(
     size: (u32, u32),
     bit_depth: u16,

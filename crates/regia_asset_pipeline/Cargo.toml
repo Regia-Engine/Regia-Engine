@@ -133,7 +133,7 @@ uuid = { workspace = true }
 image = { workspace = true }
 regia_render = { workspace = true }
 regia_asset = { workspace = true, features = ["dev-assets"] }
-# Terrain mesh layer cook tests: the Stage A passage fixtures (DO27 layouts as data).
+# Terrain mesh layer cook tests: the Stage A passage fixtures (a partner game layouts as data).
 regia_world_geom = { workspace = true, features = ["fixtures", "stage_b"] }
 # The `https://` shared cook cache test serves the cache over rustls with a self-signed
 # certificate only the test's agent trusts (same pins as regia_asset's and regia_crash's tests).

@@ -19,7 +19,7 @@
 //! earlier piece in iteration order; every comparison is on `f32` in a fixed order.
 
 use crate::collide::CollideBody;
-use crate::collide::pair::sphere_part;
+use crate::collide::pair::sphere_part_with_face_slack;
 use crate::collide::pool::{Apart, Geom, Skips, WorldPart, balls_meet_along, segment_part};
 use crate::collide::sat::{Supports, least, support};
 use crate::float::det_min;
@@ -151,8 +151,23 @@ fn earlier(best: &mut Option<(f32, Vec3)>, hit: Option<(f32, Vec3)>) {
 /// lies within `face_slack` of every other face plane.
 #[must_use]
 pub fn sphere_piece(q: Vec3, d: Vec3, r: f32, part: &WorldPart, face_slack: f32) -> Option<(f32, Vec3)> {
+    sphere_piece_with_sphere_face_slack(q, d, r, part, face_slack, 0.0)
+}
+
+/// [`sphere_piece`] with an explicit relative face-foot tolerance `sphere_face_slack` for the
+/// initial-overlap check (`sphere_part_with_face_slack`). Passing `0.0` matches [`sphere_piece`]
+/// bit for bit.
+#[must_use]
+pub fn sphere_piece_with_sphere_face_slack(
+    q: Vec3,
+    d: Vec3,
+    r: f32,
+    part: &WorldPart,
+    face_slack: f32,
+    sphere_face_slack: f32,
+) -> Option<(f32, Vec3)> {
     segment_part(q, d, Vec3::ZERO, part, r)?;
-    if sphere_part(q, r, part).is_some() {
+    if sphere_part_with_face_slack(q, r, part, sphere_face_slack).is_some() {
         return None;
     }
     let mut best = None;
@@ -257,6 +272,20 @@ pub fn swept_contact(
     supports: &mut Supports,
     params: &SweepParams,
 ) -> Option<(Vec3, f32)> {
+    swept_contact_with_face_slack(a, b, supports, params, 0.0)
+}
+
+/// [`swept_contact`] with an explicit `sphere_face_slack` forwarded to
+/// [`sphere_piece_with_sphere_face_slack`] for the initial sphere-vs-part overlap guard. Passing
+/// `0.0` matches [`swept_contact`] bit for bit.
+#[must_use]
+pub fn swept_contact_with_face_slack(
+    a: &Swept<'_>,
+    b: &Swept<'_>,
+    supports: &mut Supports,
+    params: &SweepParams,
+    sphere_face_slack: f32,
+) -> Option<(Vec3, f32)> {
     let da = a.position - a.start;
     let db = b.position - b.start;
     let travel = da - db;
@@ -281,12 +310,23 @@ pub fn swept_contact(
                 if b.skip_in.is_some_and(|s| p.contains(s - b.position)) {
                     continue;
                 }
-                earlier(&mut best, sphere_piece(q, travel, *radius, p, params.face_slack));
+                earlier(
+                    &mut best,
+                    sphere_piece_with_sphere_face_slack(
+                        q,
+                        travel,
+                        *radius,
+                        p,
+                        params.face_slack,
+                        sphere_face_slack,
+                    ),
+                );
             }
             best
         }
         (Geom::Parts(..), Geom::Sphere { .. }) => {
-            return swept_contact(b, a, supports, params).map(|(n, depth)| (n.scale(-1.0), depth));
+            return swept_contact_with_face_slack(b, a, supports, params, sphere_face_slack)
+                .map(|(n, depth)| (n.scale(-1.0), depth));
         }
         (Geom::Parts(pa, ball_a), Geom::Parts(pb, ball_b)) => {
             let rel = b.start - a.start;

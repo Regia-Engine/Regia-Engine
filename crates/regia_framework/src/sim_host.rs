@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (shell-regia/game/src/present.rs, commit d6ed37677), ADR-8012.
 
-//! Threaded fixed-step host for an external simulation (`docs/specs/25-sim-bridge-and-do27.md` § 3,
+//! Threaded fixed-step host for an external simulation (`docs/specs/25-sim-bridge.md` § 3,
 //! ADR-8083).
 //!
 //! A [`FixedStepSim`] is a deterministic simulation that advances one fixed tick at a time. A
@@ -90,9 +89,7 @@
 //! tick `T` clears the ring and records the restored state under `T`, so no row of the old timeline
 //! is compared (ADR-8621).
 //!
-//! Adapted from Direct Order 27's presentation clock (`shell-regia/game/src/present.rs`, SHA
-//! d6ed37677, regia-absorb-1; see `docs/ported-sources.toml`), with its game hooks removed and its
-//! caps turned into [`SimHostSettings`].
+//! [`SimHostSettings`] bounds presentation-clock work independently of game content.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

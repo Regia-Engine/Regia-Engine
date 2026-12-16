@@ -89,7 +89,11 @@ impl ProjectSettingsState {
         self.table = Some(table);
         self.dirty = false;
         self.loaded_revision = crate::closure_settings::manifest_revision();
-        self.toast = format!("loaded {}", path.display());
+        self.toast = tr!(
+            "ed-project-settings-loaded",
+            "loaded { $path }",
+            path = path.display().to_string()
+        );
         Ok(())
     }
 
@@ -893,7 +897,11 @@ fn budget_field(
         .unwrap_or_else(|| state.content_budget(target, chunk, key));
     ui.horizontal(|ui| {
         ui.label(label);
-        let hint = if key == "measure" { "disk" } else { "no limit" };
+        let hint = if key == "measure" {
+            tr!("ed-project-settings-budget-measure-disk", "disk")
+        } else {
+            tr!("ed-project-settings-budget-no-limit", "no limit")
+        };
         if ui
             .add(
                 egui::TextEdit::singleline(&mut text)

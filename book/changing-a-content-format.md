@@ -11,7 +11,7 @@ format's shape. Nothing in it changes the format's *current* shape.
 
 Regia Engine's game content formats (`.material.ron`, `.level.ron`, `.prefab.ron`, `.ui.ron`,
 `.vfx.ron`, `.animgraph.ron`, `.cue.ron`, `.audiopatch.ron`, `.terrain.layers.ron`, `.scatter.ron`,
-`.meta`, save files and paks) are **frozen**: DO27's artists produce assets in them in parallel with
+`.meta`, save files and paks) are **frozen**: a partner game's artists produce assets in them in parallel with
 the engine, so a format must never change in a way that invalidates already-authored files. Every
 format carries a `version` (or `format_version`) field, and a loader rejects a *newer* version with a
 clear error and runs registered *migrators* for an older one (`docs/specs/12-assets.md` § 4a).

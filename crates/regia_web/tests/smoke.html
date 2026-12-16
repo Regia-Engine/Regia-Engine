@@ -179,7 +179,7 @@ async function run() {
   check("options_shape", groups.every((g) => g.group && g.kind && Array.isArray(g.values)), groups);
   const names = groups.map((g) => g.group);
   check("options_has_groups", ["Material", "Gem", "Gem Size"].every((n) => names.includes(n)), names);
-  check("build_shape", viewer.build().schema === "jewelry.build/1", viewer.build());
+  check("build_shape", viewer.build().schema === "jewelry.build/2", viewer.build());
 
   // Everything visual runs in deterministic mode: a frame comes only from step(), and the canvas is read in
   // the task that drew it.

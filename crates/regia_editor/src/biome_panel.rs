@@ -146,6 +146,9 @@ pub struct BiomePanel {
     history_request: Option<bool>,
     /// Counts `merge` chains: an edit of the same chain joins the shared entry.
     gesture: u64,
+    /// Documents whose unsaved edits an open or new with `discard` dropped: their entries leave
+    /// the shared history when the call ends, so an undo cannot bring the dropped edits back.
+    fenced: Vec<String>,
 }
 
 /// One biome edit on the shared editor history: the definition before and after.
@@ -266,10 +269,18 @@ fn with_shared<T>(
     panel.shared = depths.is_some();
     panel.shared_depths = depths.unwrap_or_default();
     let out = f(&mut panel, project.as_deref());
+    let fenced = std::mem::take(&mut panel.fenced);
     if panel.shared {
         remember_biome(world, &panel);
         let merging = panel.merging.is_some();
         let mut stack = world.resource_mut::<crate::command::UndoStack>();
+        if !fenced.is_empty() {
+            stack.prune(|command| {
+                (command as &dyn std::any::Any)
+                    .downcast_ref::<BiomeEdit>()
+                    .is_some_and(|edit| fenced.contains(&edit.path))
+            });
+        }
         for command in panel.pending.drain(..) {
             if command.gesture.is_none() {
                 stack.seal();
@@ -459,6 +470,13 @@ impl BiomePanel {
     }
 
     fn reset(&mut self, path: &str, def: BiomeDef, saved: Option<BiomeDef>) {
+        // Only `discard` lets a dirty definition reach here: its edits are dropped for good.
+        if self.dirty()
+            && let Some(old) = self.path.take()
+        {
+            self.pending.retain(|edit| edit.path != old);
+            self.fenced.push(old);
+        }
         self.path = Some(path.to_owned());
         self.def = Some(def);
         self.saved = saved;
@@ -1409,13 +1427,20 @@ fn draw(
     edits: &mut Vec<Value>,
     action: &mut FormAction,
 ) {
-    crate::data_panels::header(ui, "Biome", "layers · entries · filters · grass (.biome.ron)");
+    crate::data_panels::header(
+        ui,
+        &tr!("ed-biome-panel-biome", "Biome"),
+        &tr!(
+            "ed-biome-panel-header-detail",
+            "layers · entries · filters · grass (.biome.ron)"
+        ),
+    );
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("biome-panel-files")
             .selected_text(if panel.path_input.is_empty() {
-                "pick a .biome.ron"
+                tr!("ed-biome-panel-pick-a-biome-file", "pick a .biome.ron")
             } else {
-                panel.path_input.as_str()
+                panel.path_input.clone()
             })
             .show_ui(ui, |ui| {
                 // Listed only while the list is open: the project's files are read from disk.
